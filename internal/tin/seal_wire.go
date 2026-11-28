@@ -14,7 +14,7 @@ import "fmt"
 // and the eight position checkpoints ride as u16, saturating at 0xFFFF
 // exactly like the in-memory directory.
 //
-//	magic "tinS" (4) | version u8 (=2)
+//	magic "tinS" (4) | version u8 (=1)
 //	n u32 | occ u64 | nBlocks u32
 //	first[nBlocks] u64
 //	per block: rows-1 u8 | idW cntW posW baseW u8 | maxTF u32 | minDocLen u32 |
@@ -26,7 +26,7 @@ import "fmt"
 // allocation, unmarshal one per slice.
 const (
 	sealWireMagic   = "tinS"
-	sealWireVersion = 2
+	sealWireVersion = 1
 )
 
 // sealWireLen reports the exact marshaled size.

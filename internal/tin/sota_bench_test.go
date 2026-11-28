@@ -211,8 +211,9 @@ func TestSnapshotWireMalformedFrontCodedDict(t *testing.T) {
 	}
 
 	cases := map[string][]byte{
-		"oldVersion": sign(header(1, 0)),
-		"hugeNDict":  sign(header(snapshotWireVersion, 0xFFFFFFFF)),
+		"zeroVersion":   sign(header(0, 0)),
+		"futureVersion": sign(header(snapshotWireVersion+1, 0)),
+		"hugeNDict":     sign(header(snapshotWireVersion, 0xFFFFFFFF)),
 		"prefixExceedsPrev": func() []byte {
 			b := header(snapshotWireVersion, 1)
 			b = binary.AppendUvarint(b, 5) // pfx=5 when prev is empty

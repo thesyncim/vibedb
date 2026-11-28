@@ -483,18 +483,61 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db4.Close()
 	docs4, _ := db4.Collection("docs")
 	snap4, err := docs4.Snapshot()
 	if err != nil {
+		_ = db4.Close()
 		t.Fatal(err)
 	}
-	defer snap4.Close()
 	hits4, err := docs4.TinSearch(snap4, "/body", "emerald", 10)
+	_ = snap4.Close()
 	if err != nil || len(hits4) != 1 || hits4[0].Key != "doc-000" {
+		_ = db4.Close()
 		t.Fatalf("TinSearch after crafted liveRows: hits=%+v err=%v", hits4, err)
 	}
 	if docs4.tinFullBuilds != 1 {
+		_ = db4.Close()
 		t.Fatalf("expected fallback full build on crafted liveRows, got tinFullBuilds=%d", docs4.tinFullBuilds)
+	}
+	if err := db4.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Re-signed sidecar with unsupported versions (0 and tinSidecarVersion+1) must fail closed.
+	for _, badVer := range []byte{0, tinSidecarVersion + 1} {
+		rawVer, err := os.ReadFile(matches[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		verMetaLen := binary.LittleEndian.Uint32(rawVer[5:9])
+		rawVer[4] = badVer
+		verCRC := crc32.Checksum(rawVer[:verMetaLen], tinSidecarCRCTable)
+		binary.LittleEndian.PutUint32(rawVer[verMetaLen:verMetaLen+tinSidecarCRCSize], verCRC)
+		if err := os.WriteFile(matches[0], rawVer, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dbVer, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		docsVer, _ := dbVer.Collection("docs")
+		snapVer, err := docsVer.Snapshot()
+		if err != nil {
+			_ = dbVer.Close()
+			t.Fatal(err)
+		}
+		hitsVer, err := docsVer.TinSearch(snapVer, "/body", "emerald", 10)
+		_ = snapVer.Close()
+		if err != nil || len(hitsVer) != 1 || hitsVer[0].Key != "doc-000" {
+			_ = dbVer.Close()
+			t.Fatalf("TinSearch after unsupported version %d: hits=%+v err=%v", badVer, hitsVer, err)
+		}
+		if docsVer.tinFullBuilds != 1 {
+			_ = dbVer.Close()
+			t.Fatalf("version %d: expected fallback full build, got tinFullBuilds=%d", badVer, docsVer.tinFullBuilds)
+		}
+		if err := dbVer.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

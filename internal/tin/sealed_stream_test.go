@@ -490,7 +490,17 @@ func TestSealedStreamCorruptBlocksAndOffsets(t *testing.T) {
 		}
 	}
 
-	// Locate alpha's term entry in directory (v2 header: nTerms at 32:36, dictOff at 40:48).
+	// 0b. Re-signed unsupported versions (0 and streamVersion+1) must fail closed.
+	for _, badVer := range []uint32{0, streamVersion + 1} {
+		bad := append([]byte(nil), good...)
+		binary.LittleEndian.PutUint32(bad[4:8], badVer)
+		resignStreamCRC(bad)
+		if _, err := OpenSealedAt(bytes.NewReader(bad), int64(len(bad))); err == nil {
+			t.Fatalf("expected error for unsupported stream version %d", badVer)
+		}
+	}
+
+	// Locate alpha's term entry in directory (header: nTerms at 32:36, dictOff at 40:48).
 	nTerms := binary.LittleEndian.Uint32(good[32:36])
 	var alphaDirOff int
 	var alphaMetaOff uint64

@@ -256,7 +256,7 @@ func TestBlockColumnarLZ4CompressionAndRoundTrip(t *testing.T) {
 	veryLongVal := bytes.Repeat([]byte("01234567"), 2200) // 17600B -> 3-byte uvarint
 
 	rows := make([][]Cell, numRows)
-	var rawLegacySize int = blockHeaderLegacy
+	var rawLegacySize int = 12 // baseline 12-byte row-major header
 	for r := range numRows {
 		row := make([]Cell, numCols)
 		row[0] = Cell{Bytes: []byte(fmt.Sprintf(`"tenant-%08d"`, r%8))}
@@ -477,51 +477,8 @@ func TestBlockDecoderWarmPathZeroAllocs(t *testing.T) {
 	}
 }
 
-func TestBlockLegacyVBXBCompatibility(t *testing.T) {
-	// Construct a valid legacy "VBXB" block with 2 rows x 2 columns.
-	var legacy []byte
-	legacy = binary.BigEndian.AppendUint32(legacy, blockMagicLegacy)
-	legacy = binary.BigEndian.AppendUint32(legacy, 2) // cols
-	legacy = binary.BigEndian.AppendUint32(legacy, 2) // rows
-	// Row 0: ["hi", null]
-	legacy = append(legacy, 1)
-	legacy = binary.BigEndian.AppendUint32(legacy, 2)
-	legacy = append(legacy, "hi"...)
-	legacy = append(legacy, 0)
-	// Row 1: [null, "42"]
-	legacy = append(legacy, 0)
-	legacy = append(legacy, 1)
-	legacy = binary.BigEndian.AppendUint32(legacy, 2)
-	legacy = append(legacy, "42"...)
-
-	block, err := OpenBlock(legacy)
-	if err != nil {
-		t.Fatalf("OpenBlock legacy: %v", err)
-	}
-	if block.Columns() != 2 || block.Rows() != 2 || block.Compressed() {
-		t.Fatalf("legacy shape = %dx%d compressed=%v", block.Rows(), block.Columns(), block.Compressed())
-	}
-	row := make([]Cell, 2)
-	if !block.NextInto(row) || row[0].Null || string(row[0].Bytes) != "hi" || !row[1].Null {
-		t.Fatalf("row 0 = %+v", row)
-	}
-	if !block.NextInto(row) || !row[0].Null || row[1].Null || string(row[1].Bytes) != "42" {
-		t.Fatalf("row 1 = %+v", row)
-	}
-	if block.NextInto(row) {
-		t.Fatal("expected EOF")
-	}
-
-	// Malformed legacy kind byte must fail.
-	bad := bytes.Clone(legacy)
-	bad[blockHeaderLegacy] = 2
-	if _, err := OpenBlock(bad); !errors.Is(err, ErrBlockData) {
-		t.Fatalf("malformed legacy = %v, want ErrBlockData", err)
-	}
-}
-
-func TestOpenBlockV2RejectsMalformedData(t *testing.T) {
-	// Build a valid compressed VBX2 block.
+func TestOpenBlockColumnarRejectsMalformedData(t *testing.T) {
+	// Build a valid compressed VBXB block.
 	var builder BlockBuilder
 	if err := builder.Reset(nil, 2, 64, 64<<10); err != nil {
 		t.Fatal(err)
@@ -540,7 +497,7 @@ func TestOpenBlockV2RejectsMalformedData(t *testing.T) {
 		t.Fatal("expected compressed test fixture")
 	}
 
-	// Build a valid uncompressed VBX2 block (1 row, 1 col).
+	// Build a valid uncompressed VBXB block (1 row, 1 col).
 	if err := builder.Reset(nil, 1, 1, 64); err != nil {
 		t.Fatal(err)
 	}
@@ -556,6 +513,8 @@ func TestOpenBlockV2RejectsMalformedData(t *testing.T) {
 		want error
 	}{
 		{"bad_flags", func() []byte { d := bytes.Clone(rawValid); d[12] = 0x02; return d }(), ErrBlockData},
+		{"bad_version_zero", func() []byte { d := bytes.Clone(rawValid); d[13] = 0; return d }(), ErrBlockData},
+		{"bad_version_future", func() []byte { d := bytes.Clone(rawValid); d[13] = blockVersion + 1; return d }(), ErrBlockData},
 		{"nonzero_reserved", func() []byte { d := bytes.Clone(rawValid); d[15] = 1; return d }(), ErrBlockData},
 		{"lz4_zero_rows", func() []byte {
 			d := bytes.Clone(compValid)
@@ -593,9 +552,10 @@ func TestOpenBlockV2RejectsMalformedData(t *testing.T) {
 		{"overlong_uvarint_length", func() []byte {
 			// 1 col, 1 row, bitset=0x01, overlong uvarint [0x80, 0x00] for len 0
 			d := make([]byte, blockHeader+3)
-			binary.BigEndian.PutUint32(d[0:4], blockMagicV2)
+			binary.BigEndian.PutUint32(d[0:4], blockMagic)
 			binary.BigEndian.PutUint32(d[4:8], 1)
 			binary.BigEndian.PutUint32(d[8:12], 1)
+			d[13] = blockVersion
 			d[blockHeader] = 0x01
 			d[blockHeader+1] = 0x80
 			d[blockHeader+2] = 0x00
@@ -603,9 +563,10 @@ func TestOpenBlockV2RejectsMalformedData(t *testing.T) {
 		}(), ErrBlockData},
 		{"zero_rows_trailing_bytes", func() []byte {
 			d := make([]byte, blockHeader+1)
-			binary.BigEndian.PutUint32(d[0:4], blockMagicV2)
+			binary.BigEndian.PutUint32(d[0:4], blockMagic)
 			binary.BigEndian.PutUint32(d[4:8], 1)
 			binary.BigEndian.PutUint32(d[8:12], 0)
+			d[13] = blockVersion
 			return d
 		}(), ErrBlockData},
 	}
@@ -625,7 +586,6 @@ func TestOpenBlockV2RejectsMalformedData(t *testing.T) {
 
 func FuzzExchangeBlockCodec(f *testing.F) {
 	f.Add([]byte(nil))
-	f.Add([]byte("VBX2"))
 	f.Add([]byte("VBXB"))
 	{
 		var builder BlockBuilder
@@ -767,19 +727,21 @@ func FuzzExchangeBlockCodec(f *testing.F) {
 	})
 }
 
-func TestOpenBlockV2RejectsAllocationAmplificationZeroAllocs(t *testing.T) {
+func TestOpenBlockRejectsAllocationAmplificationZeroAllocs(t *testing.T) {
 	// 16-byte uncompressed header claiming 65,536 columns x 1 row with 0 payload bytes.
 	uncomp := make([]byte, blockHeader)
-	binary.BigEndian.PutUint32(uncomp[0:4], blockMagicV2)
+	binary.BigEndian.PutUint32(uncomp[0:4], blockMagic)
 	binary.BigEndian.PutUint32(uncomp[4:8], MaxBlockColumns)
 	binary.BigEndian.PutUint32(uncomp[8:12], 1)
+	uncomp[13] = blockVersion
 
 	// 21-byte compressed header claiming 65,536 columns x 1 row with uncompressedLen < minPayload.
 	comp := make([]byte, blockHeader+5)
-	binary.BigEndian.PutUint32(comp[0:4], blockMagicV2)
+	binary.BigEndian.PutUint32(comp[0:4], blockMagic)
 	binary.BigEndian.PutUint32(comp[4:8], MaxBlockColumns)
 	binary.BigEndian.PutUint32(comp[8:12], 1)
 	comp[12] = blockFlagLZ4
+	comp[13] = blockVersion
 	binary.BigEndian.PutUint32(comp[16:20], MaxBlockColumns-1)
 
 	var dec BlockDecoder
@@ -1073,7 +1035,7 @@ func BenchmarkExchangeBlockCodec(b *testing.B) {
 	for _, wl := range workloads {
 		rows, rawCellBytes := makeBenchmarkRows(wl.rows, wl.cols, wl.nullEvery, wl.incompressible)
 		var legacyBytes int
-		legacyBytes = blockHeaderLegacy
+		legacyBytes = 12 // baseline 12-byte row-major header
 		for _, row := range rows {
 			for _, cell := range row {
 				if cell.Null {

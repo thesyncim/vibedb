@@ -15,7 +15,7 @@ evaluation deployment must provide externally.
 | Online 3 → 4 → 3 node scaling | Qualified (Linux) | `seamless-scale-in-out.yml` (`shared-runner`) | [Scaling](scaling.md) |
 | Automatic hot-shard split | Qualified (Linux, launcher) | `dev-hot-split.yml` | [Hot-shard splits](hot-shard-splits.md) |
 | Live backup & fresh-identity restore | Restore serving/failover qualified (Linux) | `restore-rf3-external.yml` | [Backup & restore](backup-restore.md) |
-| Continuous PITR WAL archiving & replay | Development | `internal/pitr` tests (`"VPIT"` v2 LZ4, SHA-256 chain, zero-dep S3 SigV4 / FS) | [Backup & restore](backup-restore.md) |
+| Continuous PITR WAL archiving & replay | Development | `internal/pitr` tests (`"VPIT"` LZ4, SHA-256 chain, zero-dep S3 SigV4 / FS) | [Backup & restore](backup-restore.md) |
 | Interactive multi-shard 2PC & HLC global MVCC | Development | `internal/hlc`, `internal/distributedtxn` tests | [Distributed transactions](../design/distributed-transactions.md) |
 | Distributed FTS & RF3 distributed DML | Development | `gateway`, `shardservice`, `internal/tin` tests (global BM25, CAS-fenced DML) | [Search](../api/search.md) |
 | Single schema generation rollout | Development | Unit & process tests | [Schema rollouts](schema-rollouts.md) |

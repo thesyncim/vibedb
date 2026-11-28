@@ -216,15 +216,16 @@ func TestPrimaryExactPackRejectsCorruption(t *testing.T) {
 		}
 	}
 	mutate("magic", func(b []byte) { b[0] ^= 1 })
-	mutate("legacy version", func(b []byte) { b[5] = 1 })
+	mutate("zero version", func(b []byte) { b[5] = 0 })
+	mutate("future version", func(b []byte) { b[5] = primaryExactPackVersion + 1 })
 	mutate("reserved header", func(b []byte) { b[28] = 1 })
 	mutate("oversized decoded", func(b []byte) { binary.LittleEndian.PutUint32(b[8:], PrimaryExactPackMaxDecodedBytes) })
 	mutate("max int32 decoded", func(b []byte) { binary.LittleEndian.PutUint32(b[8:], 0x7fffffff) })
 	mutate("body", func(b []byte) { b[len(b)-1] ^= 0xff })
-	legacy := append([]byte(nil), wire...)
-	legacy[5] = 1
-	if validPrimaryExactPackFraming(legacy) {
-		t.Fatal("validPrimaryExactPackFraming accepted legacy v1 pack")
+	unsupported := append([]byte(nil), wire...)
+	unsupported[5] = primaryExactPackVersion + 1
+	if validPrimaryExactPackFraming(unsupported) {
+		t.Fatal("validPrimaryExactPackFraming accepted unsupported version pack")
 	}
 	overflowDecoded := make([]byte, PrimaryExactPackHeaderBytes+1)
 	copy(overflowDecoded, primaryExactPackMagic)
