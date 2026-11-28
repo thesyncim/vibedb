@@ -45,15 +45,17 @@ const wandExhausted = DocID(math.MaxUint64)
 // current block number (open and sealed alike, in 128-row units), and
 // that block's upper bound with the kid's boost folded in.
 type wandCursor struct {
-	p     *postings
-	idfV  float64
-	avg   float64
-	boost float64
-	doc   DocID
-	ub    float64
-	idx   int // open row
-	blk   int // current 128-row block, open or sealed
-	wrow  int // sealed row within blk
+	p      *postings
+	idfV   float64
+	avg    float64
+	boost  float64
+	doc    DocID
+	ub     float64
+	blkEnd DocID // upper bound on docs in current block (wandExhausted on last block)
+	idx    int   // open row
+	blk    int   // current 128-row block, open or sealed
+	wrow   int   // sealed row within blk
+	kidIdx int   // original query-kid order for bit-identical multi-shard sums
 }
 
 // scoreOrTopK routes an all-term OR through WAND under the index's own
@@ -78,6 +80,19 @@ func (ix *Index) scoreOrTopK(q Query, topK int, out []Scored) ([]Scored, bool) {
 // the shared view's document frequency (global for one index).
 func (ix *Index) scoreOrWandTopK(kids []Query, boost float64, topK int, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
+	return ix.scoreOrWandTopKImpl(kids, boost, topK, out, nDocs, avg, df, true)
+}
+
+// scoreOrWandTopKAlways runs Block-Max WAND unconditionally for all-term ORs
+// under caller-supplied global corpus statistics (used by distributed shard
+// search so no shard ever declines a valid all-term OR).
+func (ix *Index) scoreOrWandTopKAlways(kids []Query, boost float64, topK int, out []Scored,
+	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
+	return ix.scoreOrWandTopKImpl(kids, boost, topK, out, nDocs, avg, df, false)
+}
+
+func (ix *Index) scoreOrWandTopKImpl(kids []Query, boost float64, topK int, out []Scored,
+	nDocs int, avg float64, df func(term uint64) int, gate bool) ([]Scored, bool) {
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, false
 	}
@@ -97,29 +112,27 @@ func (ix *Index) scoreOrWandTopK(kids []Query, boost float64, topK int, out []Sc
 	if total == 0 || nDocs == 0 {
 		return out, true
 	}
-	if total > wandGateMinDocs && smallest*present > total/wandGatePre {
+	if gate && total > wandGateMinDocs && smallest*present > total/wandGatePre {
 		return out, false
 	}
 	curs := ix.wandCurs[:0]
-	for _, k := range kids {
+	for ki, k := range kids {
 		p := ix.post[k.Term]
 		if p == nil || p.docCount() == 0 {
 			continue
 		}
-		c := wandCursor{p: p, idfV: idf(nDocs, df(k.Term)), avg: avg, boost: k.boostOf()}
+		c := wandCursor{p: p, idfV: idf(nDocs, df(k.Term)), avg: avg, boost: k.boostOf(), kidIdx: ki}
 		ix.wandEnter(&c)
 		curs = append(curs, c)
 	}
 	ix.wandCurs = curs[:0]
 	h := ix.topHeap[:0]
 	for {
-		// Cursors stay sorted by document; the exhausted tail sorts
-		// last, so the loop ends when the head is exhausted. k is
-		// tiny (query kids), so insertion sort beats heap bookkeeping.
-		// Strict less keeps equal docs stable and the walk
-		// deterministic.
+		// Cursors stay sorted by (doc ASC, kidIdx ASC): equal docs always
+		// sum in original query-kid order regardless of prior cursor motion,
+		// so sharded and single-node WAND sums are bit-for-bit identical.
 		for i := 1; i < len(curs); i++ {
-			for j := i; j > 0 && curs[j].doc < curs[j-1].doc; j-- {
+			for j := i; j > 0 && (curs[j].doc < curs[j-1].doc || (curs[j].doc == curs[j-1].doc && curs[j].kidIdx < curs[j-1].kidIdx)); j-- {
 				curs[j], curs[j-1] = curs[j-1], curs[j]
 			}
 		}
@@ -127,6 +140,7 @@ func (ix *Index) scoreOrWandTopK(kids []Query, boost float64, topK int, out []Sc
 			break
 		}
 		var pivot DocID
+		pivotIdx := 0
 		if len(h) < topK {
 			pivot = curs[0].doc
 		} else {
@@ -148,12 +162,35 @@ func (ix *Index) scoreOrWandTopK(kids []Query, boost float64, topK int, out []Sc
 				cum += curs[i].ub
 				if cum > bar {
 					pivot = curs[i].doc
+					pivotIdx = i
 					break
 				}
 			}
 			if pivot == wandExhausted {
-				// No block left can beat the threshold.
-				break
+				// Current blocks cannot beat the threshold, but a later
+				// block on an active cursor may hold higher frequencies.
+				// Jump past the earliest current block end; terminate
+				// once every active cursor is on its final block.
+				minEnd := wandExhausted
+				for i := range curs {
+					if curs[i].doc == wandExhausted {
+						break
+					}
+					if curs[i].blkEnd < minEnd {
+						minEnd = curs[i].blkEnd
+					}
+				}
+				if minEnd == wandExhausted {
+					break
+				}
+				target := minEnd + 1
+				for i := range curs {
+					if curs[i].doc >= target {
+						break
+					}
+					ix.wandAdvance(&curs[i], target)
+				}
+				continue
 			}
 		}
 		if curs[0].doc == pivot {
@@ -174,17 +211,40 @@ func (ix *Index) scoreOrWandTopK(kids []Query, boost float64, topK int, out []Sc
 				ix.wandAdvance(&curs[j], pivot+1)
 			}
 		} else {
+			// Never skip past a cursor's current block boundary without
+			// re-evaluating the next block's upper bound.
+			target := pivot
+			for i := 0; i < pivotIdx; i++ {
+				if curs[i].blkEnd < target {
+					target = curs[i].blkEnd + 1
+				}
+			}
 			for i := range curs {
-				if curs[i].doc >= pivot {
+				if curs[i].doc >= target {
 					break
 				}
-				ix.wandAdvance(&curs[i], pivot)
+				ix.wandAdvance(&curs[i], target)
 			}
 		}
 	}
 	ix.topHeap = h[:0]
 	sortScored(h)
 	return append(out, h...), true
+}
+
+func wandOpenBlkEnd(p *postings, blk int) DocID {
+	b1 := (blk + 1) * sealedBlockRows
+	if b1 >= len(p.ids) {
+		return wandExhausted
+	}
+	return p.ids[b1-1]
+}
+
+func wandSealedBlkEnd(s *sealedPostings, blk int) DocID {
+	if blk+1 >= len(s.blk) {
+		return wandExhausted
+	}
+	return DocID(s.first[blk+1]) - 1
 }
 
 // wandEnter positions a cursor at its first row and bounds that block.
@@ -195,10 +255,12 @@ func (ix *Index) wandEnter(c *wandCursor) {
 		if len(p.ids) == 0 {
 			c.doc = wandExhausted
 			c.ub = 0
+			c.blkEnd = wandExhausted
 			return
 		}
 		c.doc = p.ids[0]
 		c.ub = ix.wandOpenBound(c)
+		c.blkEnd = wandOpenBlkEnd(p, 0)
 		return
 	}
 	s := p.sealed
@@ -208,12 +270,14 @@ func (ix *Index) wandEnter(c *wandCursor) {
 		if len(ids) > 0 {
 			c.doc = ids[0]
 			c.ub = ix.wandSealedBound(c, ids)
+			c.blkEnd = wandSealedBlkEnd(s, c.blk)
 			return
 		}
 		c.blk++
 	}
 	c.doc = wandExhausted
 	c.ub = 0
+	c.blkEnd = wandExhausted
 }
 
 // wandOpenBound bounds the cursor's current 128-row block: peak offset
@@ -271,16 +335,36 @@ func (ix *Index) wandAdvance(c *wandCursor, target DocID) {
 		if lo >= len(p.ids) {
 			c.doc = wandExhausted
 			c.ub = 0
+			c.blkEnd = wandExhausted
 			return
 		}
 		c.doc = p.ids[lo]
 		if nb := lo / sealedBlockRows; nb != c.blk {
 			c.blk = nb
 			c.ub = ix.wandOpenBound(c)
+			c.blkEnd = wandOpenBlkEnd(p, nb)
 		}
 		return
 	}
 	s := p.sealed
+	// Binary-search forward across sealed block firstDocIDs without decoding
+	// skipped intermediate blocks.
+	if c.blk+1 < len(s.blk) && DocID(s.first[c.blk+1]) <= target {
+		lo, hi := c.blk+1, len(s.blk)
+		for lo < hi {
+			m := lo + (hi-lo)/2
+			if DocID(s.first[m]) <= target {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		c.blk = lo - 1
+		c.wrow = 0
+		ids, _, _ := ix.sealedBlock(s, c.blk)
+		c.ub = ix.wandSealedBound(c, ids)
+		c.blkEnd = wandSealedBlkEnd(s, c.blk)
+	}
 	for {
 		ids, _, _ := ix.sealedBlock(s, c.blk)
 		lo, hi := c.wrow, len(ids)
@@ -302,6 +386,7 @@ func (ix *Index) wandAdvance(c *wandCursor, target DocID) {
 		if c.blk >= len(s.blk) {
 			c.doc = wandExhausted
 			c.ub = 0
+			c.blkEnd = wandExhausted
 			return
 		}
 		ids, _, _ = ix.sealedBlock(s, c.blk)
@@ -310,6 +395,7 @@ func (ix *Index) wandAdvance(c *wandCursor, target DocID) {
 		}
 		c.doc = ids[0]
 		c.ub = ix.wandSealedBound(c, ids)
+		c.blkEnd = wandSealedBlkEnd(s, c.blk)
 	}
 }
 

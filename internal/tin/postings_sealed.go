@@ -304,24 +304,22 @@ func (p *postings) openSealed() {
 	p.ids, p.off, p.pos, p.sealed = ids, off, pos, nil
 }
 
-// sealedAppendIDs streams every document id into out with no temporary
-// buffer: the running id plus one pulled delta per document. The document
-// count is known, so out grows once instead of per doubling.
+// sealedAppendIDs streams every document id into out using width-specialized
+// block bit-unpacking and SIMD prefix-sum (zero heap allocations when out has
+// capacity).
 func (s *sealedPostings) sealedAppendIDs(out []DocID) []DocID {
-	if need := len(out) + int(s.n); cap(out) < need {
-		grown := make([]DocID, len(out), need)
-		copy(grown, out)
-		out = grown
-	}
+	base := len(out)
+	out = extendN(out, int(s.n))
+	var deltas [sealedBlockRows]uint32
+	pos := base
 	for b := range s.blk {
 		bl := &s.blk[b]
-		idR := packReaderAt(s.ids, bl.idOff)
-		id := DocID(s.first[b])
-		out = append(out, id)
-		for k := uint32(1); k < bl.rows; k++ {
-			id += DocID(idR.next(bl.idW))
-			out = append(out, id)
+		rows := int(bl.rows)
+		if rows > 1 {
+			unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
 		}
+		prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], out[pos:pos+rows])
+		pos += rows
 	}
 	return out
 }
@@ -361,21 +359,17 @@ func (ix *Index) sealedBlock(s *sealedPostings, b int) ([]DocID, []uint32, []uin
 	ix.blkVictim++
 	e := &ix.blk[v]
 	bl := &s.blk[b]
-	idR := packReaderAt(s.ids, bl.idOff)
-	cntR := packReaderAt(s.cnts, bl.cntOff)
-	baseR := packReaderAt(s.bases, bl.baseOff)
-	ids := e.ids[:0]
-	cnts := e.cnt[:0]
-	bases := e.base[:0]
-	id := DocID(s.first[b])
-	for k := uint32(0); k < bl.rows; k++ {
-		if k > 0 {
-			id += DocID(idR.next(bl.idW))
-		}
-		ids = append(ids, id)
-		cnts = append(cnts, cntR.next(bl.cntW))
-		bases = append(bases, baseR.next(bl.baseW))
+	rows := int(bl.rows)
+	ids := extendN(e.ids[:0], rows)
+	cnts := extendN(e.cnt[:0], rows)
+	bases := extendN(e.base[:0], rows)
+	var deltas [sealedBlockRows]uint32
+	if rows > 1 {
+		unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
 	}
+	prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], ids)
+	unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts)
+	unpackBlock(s.bases, bl.baseOff, bl.baseW, rows, bases)
 	e.ids, e.cnt, e.base = ids, cnts, bases
 	e.src, e.num = s, b
 	return ids, cnts, bases
@@ -585,21 +579,45 @@ func (ix *Index) sealedScoreGather(
 	s *sealedPostings,
 	tf, dl []float64,
 ) ([]DocID, []float64, []float64) {
-	ids := ix.decIDs[:0]
+	n := int(s.n)
+	ids := extendN(ix.decIDs[:0], n)
+	tfBase := len(tf)
+	dlBase := len(dl)
+	tf = extendN(tf, n)
+	dl = extendN(dl, n)
+	var deltas [sealedBlockRows]uint32
+	var cnts [sealedBlockRows]uint32
+	var larr []uint32
+	var lbase uint64
+	var lkey uint32
+	lok := false
+	pos := 0
 	for b := range s.blk {
 		bl := &s.blk[b]
-		idR := packReaderAt(s.ids, bl.idOff)
-		cntR := packReaderAt(s.cnts, bl.cntOff)
-		id := DocID(s.first[b])
-		for k := uint32(0); k < bl.rows; k++ {
-			if k > 0 {
-				id += DocID(idR.next(bl.idW))
-			}
-			c := cntR.next(bl.cntW)
-			ids = append(ids, id)
-			tf = append(tf, float64(c))
-			dl = append(dl, float64(ix.docLength(id)))
+		rows := int(bl.rows)
+		if rows > 1 {
+			unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
 		}
+		prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], ids[pos:pos+rows])
+		unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts[:rows])
+		u32ToF64(cnts[:rows], tf[tfBase+pos:tfBase+pos+rows])
+		dlDst := dl[dlBase+pos : dlBase+pos+rows]
+		for k, id := range ids[pos : pos+rows] {
+			key := uint32(uint64(id) >> 32)
+			slot := uint64(id) & 0xffffffff
+			if lok && key == lkey {
+				if d := slot - lbase; d < uint64(len(larr)) {
+					dlDst[k] = float64(larr[d])
+					continue
+				}
+			}
+			dlDst[k] = float64(ix.docLength(id))
+			lok = ix.lenCacheOK
+			lkey = ix.lenCacheKey
+			larr = ix.lenCacheArr
+			lbase = ix.lenCacheBase
+		}
+		pos += rows
 	}
 	ix.decIDs = ids
 	return ids, tf, dl

@@ -18,10 +18,106 @@ func mix(h uint64, b byte) uint64 {
 }
 
 // scanString streams (hash, 0-based position) pairs for text's tokens,
-// folding on the fly. It allocates nothing: substrings share text's backing
-// and runes decode into stack values.
+// folding on the fly. It allocates nothing: substrings share text's backing,
+// runes decode into stack values, and emit is called directly without wrapping.
 func scanString(text string, emit func(hash uint64, pos uint32)) {
-	scanStringRec(text, nil, func(h uint64, p uint32, _ []byte) { emit(h, p) })
+	var h uint64 = fnvOffset
+	var pos uint32
+	inWord := false
+	flush := func() {
+		if !inWord {
+			return
+		}
+		emit(h, pos)
+		pos++
+		inWord = false
+		h = fnvOffset
+	}
+	i, n := 0, len(text)
+	for i < n {
+		c := text[i]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			h, pos, inWord = feedEmit(r, size, h, pos, inWord, emit)
+			i += size
+			continue
+		}
+		b := scanTab[c]
+		if b == 0 {
+			flush()
+			i++
+			continue
+		}
+		if !inWord {
+			h = fnvOffset
+			inWord = true
+		}
+		for i < n {
+			c := text[i]
+			if c >= utf8.RuneSelf {
+				break
+			}
+			b := scanTab[c]
+			if b == 0 {
+				break
+			}
+			h = mix(h, b)
+			i++
+		}
+	}
+	flush()
+}
+
+// feedEmit mirrors scanner.feed without storing a closure in a heap-escaping struct.
+func feedEmit(r rune, size int, h uint64, pos uint32, inWord bool, emit func(uint64, uint32)) (uint64, uint32, bool) {
+	if r < utf8.RuneSelf {
+		if b := foldByte(byte(r)); wordClass[b] {
+			if !inWord {
+				h = fnvOffset
+				inWord = true
+			}
+			return mix(h, b), pos, inWord
+		}
+		if inWord {
+			emit(h, pos)
+			pos++
+		}
+		return fnvOffset, pos, false
+	}
+	if r < 256 {
+		if f := latinFold[byte(r)]; f != 0 {
+			if !inWord {
+				h = fnvOffset
+				inWord = true
+			}
+			return mix(h, f), pos, inWord
+		}
+	}
+	if r == utf8.RuneError && size <= 1 {
+		if inWord {
+			emit(h, pos)
+			pos++
+		}
+		return fnvOffset, pos, false
+	}
+	l := unicode.ToLower(r)
+	if !unicode.IsLetter(l) && !unicode.IsDigit(l) {
+		if inWord {
+			emit(h, pos)
+			pos++
+		}
+		return fnvOffset, pos, false
+	}
+	var enc [utf8.UTFMax]byte
+	n := utf8.EncodeRune(enc[:], l)
+	for _, b := range enc[:n] {
+		if !inWord {
+			h = fnvOffset
+			inWord = true
+		}
+		h = mix(h, b)
+	}
+	return h, pos, inWord
 }
 
 // scanStringRec is scanString with optional spelling capture: when spell is
