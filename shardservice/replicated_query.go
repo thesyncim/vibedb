@@ -77,7 +77,7 @@ func (l *replicatedSQLLease) Release() {
 		l.bytes = 0
 		l.directSQL = nil
 		l.pointCut = raftservice.LinearizablePointReadCut{}
-		l.dataCut = raftservice.LinearizableDataReadCut{}
+		_ = l.dataCut.Close()
 		if cap(l.pointBuf) > maxPooledPointReadScratchBytes {
 			l.pointBuf = nil
 		} else {
@@ -167,7 +167,11 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
 	if _, dataOK := owner.(replicatedSQLReadOwner); !dataOK {
 		followerOK := false
 		if inner.ReadPolicy == ReadStale {
-			_, followerOK = owner.(ReplicatedSQLFollowerReadOwner)
+			if _, ok := owner.(ReplicatedSQLFollowerReadOwner); ok {
+				followerOK = true
+			} else if _, ok := owner.(replicatedSQLFollowerReadIntoOwner); ok {
+				followerOK = true
+			}
 		}
 		// A canonical single-key request can use the narrow point lane without
 		// requiring the complete data-cut interface. Other requests still need
@@ -357,6 +361,10 @@ type ReplicatedSQLFollowerReadOwner interface {
 	ReadFollowerData(context.Context, raftservice.ServingFence) (*ReplicatedFollowerDataCut, error)
 }
 
+type replicatedSQLFollowerReadIntoOwner interface {
+	ReadFollowerDataInto(context.Context, raftservice.FollowerDataReadRequest, *raftservice.LinearizableDataReadCut) error
+}
+
 type replicatedSQLPointReadOwner interface {
 	ReadLinearizablePointInto(context.Context, raftservice.LinearizablePointReadRequest, *raftservice.LinearizablePointReadCut) error
 }
@@ -434,6 +442,12 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				return refuse(ReplicatedRefusalUnavailable)
 			}
 			wireState = candidate
+			if authorize != nil && !authorize(refreshed) {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
+			if !replicatedSQLRequestMatchesState(request, inner, refreshed) {
+				return refuse(ReplicatedRefusalStaleFence)
+			}
 		}
 		readApplied := wireState.Applied
 		if readApplied == 0 {
@@ -475,7 +489,15 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		if inner.ExecutionMode != ExecutionReadOnly {
 			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadStale is only valid for read-only requests"))
 		}
-		closedCut, cutErr := admitFollowerReadCut(server.closedTimestamps.Load(), ClosedTimestampGroupID(request.Fence.Group), inner.ReadCut)
+		tracker := server.closedTimestamps.Load()
+		if tracker == nil {
+			if provider, ok := owner.(interface {
+				ClosedTimestampTracker() *hlc.ClosedTimestampTracker
+			}); ok {
+				tracker = provider.ClosedTimestampTracker()
+			}
+		}
+		closedCut, cutErr := admitFollowerReadCut(tracker, ClosedTimestampGroupID(request.Fence.Group), inner.ReadCut)
 		if cutErr != nil {
 			var ae *AdmissionError
 			if errors.As(cutErr, &ae) {
@@ -556,6 +578,13 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 	if inner.ReadPolicy == ReadStale {
 		if followerOwner, ok := owner.(ReplicatedSQLFollowerReadOwner); ok {
 			followerCut, err = followerOwner.ReadFollowerData(ctx, dataFence)
+		} else if followerIntoOwner, ok := owner.(replicatedSQLFollowerReadIntoOwner); ok {
+			err = followerIntoOwner.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
+				Fence:      dataFence,
+				Capability: request.Capability,
+				ReadCut:    observedTS,
+				Authorize:  authorize,
+			}, cut)
 		} else if dataOwner, ok := owner.(replicatedSQLReadOwner); ok {
 			dataAuthorize := authorize
 			if directAuthorize != nil {
@@ -587,6 +616,8 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 	quorum.End()
 	if err != nil {
 		switch {
+		case errors.Is(err, raftservice.ErrReadCutNotClosed):
+			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, ErrReadCutNotClosed.Error()))
 		case errors.Is(err, raftmodel.ErrNotLeader), errors.Is(err, raftmodel.ErrReadLeadershipLost):
 			return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
 				ReplicatedNotLeader, ReplicatedRefusalNone), false
@@ -594,8 +625,14 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			return refuse(ReplicatedRefusalStaleFence)
 		case errors.Is(err, raftservice.ErrServingAuthorization):
 			return refuse(ReplicatedRefusalUnavailable)
+		case errors.Is(err, replicatedstate.ErrReadBehind):
+			return refuse(ReplicatedRefusalReadBehind)
+		case errors.Is(err, replicatedstate.ErrReadBufferBound):
+			return refuse(ReplicatedRefusalReadBufferBound)
 		case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
 			return refuse(ReplicatedRefusalReadIntentActive)
+		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
+			return refuse(ReplicatedRefusalAdmissionBound)
 		default:
 			return refuse(ReplicatedRefusalUnavailable)
 		}
@@ -627,9 +664,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			cutState := cut.State()
 			wireState = replicatedWireState(cutState)
 			if !replicatedSQLRequestMatchesState(request, inner, cutState) ||
+				cutState.Status.MemberID != cutState.Identity.MemberID ||
 				(inner.ReadPolicy != ReadStale &&
-					(cutState.Status.MemberID != cutState.Identity.MemberID ||
-						cutState.Status.LeaderID != cutState.Identity.MemberID)) {
+					cutState.Status.LeaderID != cutState.Identity.MemberID) {
 				return refuse(ReplicatedRefusalStaleFence)
 			}
 		}

@@ -188,6 +188,8 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 	defer putReplicatedCall(call)
 	preferred := route.Replicas[0].Member
 	fallbackToLeader := false
+	var skippedFollowers [ServingReplicaCount]uint64
+	skippedCount := 0
 	var joined error
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -199,7 +201,7 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 		)
 		targetedFollower := false
 		if req.ReadPolicy == shardservice.ReadStale && !fallbackToLeader {
-			endpoint, state, err = executor.discoverFollowerOrReplica(ctx, route, attempt, serviceauthz.CapabilityDataRead)
+			endpoint, state, err = executor.discoverFollowerOrReplica(ctx, route, attempt, serviceauthz.CapabilityDataRead, skippedFollowers[:skippedCount])
 			targetedFollower = err == nil && state.LeaderID != state.Fence.MemberID
 		} else {
 			endpoint, state, err = executor.discoverLeader(ctx, route, preferred, serviceauthz.CapabilityDataRead)
@@ -257,6 +259,15 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				return nil, nil, ErrReplicatedRoute
 			}
 			if result.Kind == shardservice.ResponseError {
+				if targetedFollower && result.ErrorKind == shardservice.ErrorReadCutNotClosed && attempt+1 < executor.maxAttempts {
+					if skippedCount < len(skippedFollowers) {
+						skippedFollowers[skippedCount] = endpoint.Member
+						skippedCount++
+					}
+					preferred = response.State.LeaderID
+					joined = errors.Join(joined, shardError(result))
+					continue
+				}
 				return nil, nil, shardError(result)
 			}
 			if execution, ok := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt); ok && !execution.skipObservations {
@@ -282,6 +293,15 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 			if !validReplicatedReadRefusal(response, response.Refusal) {
 				return nil, nil, ErrReplicatedRoute
 			}
+			if response.Refusal == shardservice.ReplicatedRefusalReadBehind && targetedFollower && attempt+1 < executor.maxAttempts {
+				if skippedCount < len(skippedFollowers) {
+					skippedFollowers[skippedCount] = endpoint.Member
+					skippedCount++
+				}
+				preferred = response.State.LeaderID
+				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				continue
+			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
 				return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
 			}
@@ -304,6 +324,7 @@ func (executor *ReplicatedExecutor) discoverFollowerOrReplica(
 	route ReplicatedRoute,
 	attempt int,
 	capability serviceauthz.Capability,
+	skipFollowers []uint64,
 ) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, error) {
 	if len(route.Replicas) == 0 {
 		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, ErrReplicatedRoute
@@ -318,6 +339,9 @@ func (executor *ReplicatedExecutor) discoverFollowerOrReplica(
 	start := attempt % n
 	for i := 0; i < n; i++ {
 		candidate := route.Replicas[(start+i)%n]
+		if slices.Contains(skipFollowers, candidate.Member) {
+			continue
+		}
 		resp, observed, err := executor.probeReplicated(ctx, route, candidate, capability)
 		if err != nil {
 			joined = errors.Join(joined, err)
