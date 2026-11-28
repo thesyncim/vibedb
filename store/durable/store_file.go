@@ -427,6 +427,10 @@ type Collection struct {
 	primaryLeafMerges               atomic.Uint64
 	primaryUnderfilledKeys          [primaryLeafMergeBudgetPerFold][]byte
 	primaryUnderfilledCount         int
+	primaryEmptyKeys                [primaryLeafEmptyReclaimBudgetPerFold][]byte
+	primaryEmptyCount               int
+	observedFileSize                uint64
+	lastFlushReclaimGen             uint64
 	primaryStructuralActive         bool
 	primaryMacroSplits              atomic.Uint64
 	primaryTabletRoutingRebuilds    atomic.Uint64

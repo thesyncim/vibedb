@@ -13,8 +13,14 @@ func (c *Collection) checkpointBufferedLocked() error {
 	if err := c.flushBufferedPublishedLocked(); err != nil {
 		return err
 	}
-	if !c.closed && !c.primaryStructuralActive && c.checkpointGroup.Load() == nil && c.primaryUnderfilledCount > 0 {
-		c.mergeUnderfilledPrimaryLeavesLocked()
+	if !c.closed && !c.primaryStructuralActive && c.checkpointGroup.Load() == nil {
+		if c.primaryEmptyCount > 0 {
+			c.reclaimEmptyPrimaryLeavesLocked()
+		}
+		if c.primaryUnderfilledCount > 0 {
+			c.mergeUnderfilledPrimaryLeavesLocked()
+		}
+		c.reclaimTrailingSpaceLocked()
 	}
 	return nil
 }
@@ -64,5 +70,8 @@ func (c *Collection) completePhysicalDurabilityLocked(generation uint64) error {
 	// free set durable, and the recycled redo header proves recovery cannot need
 	// an older logical suffix. Filesystem deallocation is optional and never
 	// mutates allocator metadata, but it must not run before either fence.
-	return c.punchNewPhysicalGenerationLocked(generation)
+	if err := c.punchNewPhysicalGenerationLocked(generation); err != nil {
+		return err
+	}
+	return c.truncateTailIfSafeLocked()
 }

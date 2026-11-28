@@ -1,0 +1,1015 @@
+package durable
+
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+const (
+	// tailReclaimMinFileBytes avoids extra metadata-only root advances for
+	// tiny stores where the normal two-generation COW footprint of the 64 KiB
+	// primary root and routing path already accounts for ~200-256 KiB.
+	tailReclaimMinFileBytes = 512 << 10
+	// tailReclaimMinBytes avoids extra metadata-only root advances for tiny
+	// files or trivial churn.
+	tailReclaimMinBytes = 64 << 10
+	// tailRelocateMinFreeBytes requires meaningful free space before
+	// relocating high-offset live leaves into low-offset holes.
+	tailRelocateMinFreeBytes = 128 << 10
+	// tailRelocateMaxLeaves bounds how many high-offset leaves one checkpoint
+	// boundary may relocate into low-offset holes so latency stays O(1).
+	tailRelocateMaxLeaves = 4
+	// tailOverflowScanMaxLeaves bounds how many resident leaves are inspected
+	// when searching for high-offset PageOverflow chains pinning the file tail.
+	tailOverflowScanMaxLeaves = 16
+	// tailRelocateMaxOverflowPages bounds how many PageOverflow extents one
+	// tail-relocation transaction may copy into low-offset holes.
+	tailRelocateMaxOverflowPages = 32
+	// tailReclaimMaxRootAdvances bounds metadata-only root advances performed
+	// at one checkpoint boundary: enough to lift pending retirements after
+	// relocation, fold any high-offset free-log pages, trim the coalesced tail
+	// extent, and advance the alternate superblock slot so ftruncate is
+	// power-safe in a single Flush.
+	tailReclaimMaxRootAdvances = 5
+)
+
+func (c *Collection) canTrimTailFreeExtent(
+	tx *storeio.WriteTransaction, state *fileStoreState, foldLimit int,
+) bool {
+	if c == nil || tx == nil || state == nil ||
+		c.options.PhysicalCapacityBytes != 0 ||
+		c.options.MaterializationDamageGranule != 0 ||
+		c.exactRootRecoveryFloor.Load() != 0 ||
+		c.freeNonResident != 0 ||
+		state.root.MigrationManifestOffset != 0 ||
+		len(c.reusable) == 0 {
+		return false
+	}
+	limit := c.freeFoldPageLimitFor(foldLimit)
+	// Bound worst-case dirty segments after this commit's retirements and the
+	// tail-trim edit, and ensure tx has page headroom for the forced fold so
+	// trimming never fails a user commit with ErrTooManyPages.
+	estSegments := max(
+		len(c.freeSegments)+2,
+		freeLogPageCount(
+			len(c.reusable)+int(c.reclaimer.PendingCount())+len(c.retireScratch)+
+				len(c.freeIndexPages)+len(c.freeDeltaPages)+len(c.freeSegments),
+			c.freeImagePerPage,
+		),
+	)
+	worstDirty := min(estSegments, c.freeDirtySegments()+len(c.retireScratch)+1)
+	if worstDirty >= limit {
+		return false
+	}
+	needPages := min(estSegments, limit) +
+		storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages
+	return tx.RemainingPages() >= needPages
+}
+
+func (c *Collection) tailTrimFloorLocked(state *fileStoreState) uint64 {
+	var floor uint64
+	if extent, ok := storeio.StateRootPageCatalogExtent(state.root); ok {
+		floor = max(floor, extent.Offset+extent.Length)
+	}
+	for _, extent := range c.retireScratch {
+		floor = max(floor, extent.Offset+extent.Length)
+	}
+	for _, ref := range c.freeDeltaPages {
+		floor = max(floor, ref.Offset+uint64(ref.Length))
+	}
+	for _, ref := range c.freeIndexPages {
+		floor = max(floor, ref.Offset+uint64(ref.Length))
+	}
+	for _, seg := range c.freeSegments {
+		floor = max(floor, seg.Ref.Offset+uint64(seg.Ref.Length))
+	}
+	return floor
+}
+
+// truncateTailIfSafeLocked shrinks the underlying OS file to MaxDurableFileEnd
+// once BOTH physical superblock slots are durable at or below that offset, the
+// recovery journal is recycled past the durable generation, and no active
+// reader or snapshot can address bytes beyond it.
+//
+// The caller holds c.writer.Lock(). Because c.observedFileSize tracks the
+// highest known file size, the common steady-state path performs zero syscalls.
+func (c *Collection) truncateTailIfSafeLocked() error {
+	if c == nil || c.file == nil || c.committer == nil {
+		return nil
+	}
+	state := c.state.Load()
+	if state != nil && state.fileEnd > c.observedFileSize {
+		c.observedFileSize = state.fileEnd
+	}
+	maxDurable := c.committer.MaxDurableFileEnd()
+	if maxDurable == 0 {
+		return nil
+	}
+	if maxDurable > c.observedFileSize {
+		c.observedFileSize = maxDurable
+		return nil
+	}
+	if maxDurable == c.observedFileSize {
+		return nil
+	}
+	if c.options.PhysicalCapacityBytes != 0 ||
+		c.options.MaterializationDamageGranule != 0 ||
+		c.exactRootRecoveryFloor.Load() != 0 {
+		return nil
+	}
+	durableGen := c.committer.DurableGeneration()
+	if durableGen == 0 ||
+		(c.journalEnabled() && c.journal.BaseGeneration() < durableGen) {
+		return nil
+	}
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	logical := c.state.Load()
+	activeReaders := c.anyActiveReaders()
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	if activeReaders || logical == nil || logical.fileEnd > maxDurable {
+		return nil
+	}
+	info, err := c.file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() < 0 || uint64(info.Size()) <= maxDurable {
+		if info.Size() >= 0 {
+			c.observedFileSize = uint64(info.Size())
+		}
+		return nil
+	}
+	if err := c.file.Truncate(int64(maxDurable)); err != nil {
+		return err
+	}
+	c.observedFileSize = maxDurable
+	return nil
+}
+
+func (c *Collection) trailingReusableBytesLocked(fileEnd uint64) uint64 {
+	if len(c.reusable) == 0 {
+		return 0
+	}
+	last := c.reusable[len(c.reusable)-1]
+	if last.Length != 0 && last.Offset+last.Length == fileEnd {
+		return last.Length
+	}
+	return 0
+}
+
+func (c *Collection) totalReusableBytesLocked() uint64 {
+	var total uint64
+	for _, extent := range c.reusable {
+		total += extent.Length
+	}
+	return total
+}
+
+func (c *Collection) hasHighFreeLogPagesLocked(fileEnd uint64) bool {
+	if len(c.reusable) == 0 {
+		return false
+	}
+	last := c.reusable[len(c.reusable)-1]
+	if last.Length < tailRelocateMinFreeBytes {
+		return false
+	}
+	tailStart := last.Offset + last.Length
+	for _, ref := range c.freeDeltaPages {
+		if ref.Offset >= tailStart && ref.Offset+uint64(ref.Length) <= fileEnd {
+			return true
+		}
+	}
+	for _, ref := range c.freeIndexPages {
+		if ref.Offset >= tailStart && ref.Offset+uint64(ref.Length) <= fileEnd {
+			return true
+		}
+	}
+	for _, seg := range c.freeSegments {
+		if seg.Ref.Offset >= tailStart && seg.Ref.Offset+uint64(seg.Ref.Length) <= fileEnd {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Collection) markHighFreeSegmentsDirtyLocked(fileEnd uint64) {
+	if len(c.reusable) == 0 {
+		return
+	}
+	last := c.reusable[len(c.reusable)-1]
+	if last.Length < tailRelocateMinFreeBytes {
+		return
+	}
+	tailStart := last.Offset + last.Length
+	for i, seg := range c.freeSegments {
+		if seg.Ref.Offset >= tailStart && seg.Ref.Offset+uint64(seg.Ref.Length) <= fileEnd {
+			if !c.freeDirtyAll && i < len(c.freeDirty) && !c.freeDirty[i] {
+				c.freeDirty[i] = true
+				c.freeDirtyCount++
+			}
+		}
+	}
+}
+
+func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool {
+	if state == nil || state.root.MigrationManifestOffset != 0 {
+		return false
+	}
+	if maxDurable := c.committer.MaxDurableFileEnd(); maxDurable > state.fileEnd &&
+		maxDurable-state.fileEnd >= tailReclaimMinBytes {
+		return true
+	}
+	if state.fileEnd < tailReclaimMinFileBytes {
+		return false
+	}
+	if c.trailingReusableBytesLocked(state.fileEnd) >= tailReclaimMinBytes {
+		return true
+	}
+	if c.hasHighFreeLogPagesLocked(state.fileEnd) {
+		return true
+	}
+	pendingBytes := c.reclaimer.Stats().PendingBytes
+	if pendingBytes >= tailRelocateMinFreeBytes && pendingBytes >= state.fileEnd/4 {
+		return true
+	}
+	if pendingBytes > 0 &&
+		c.totalReusableBytesLocked()+pendingBytes >= state.fileEnd/2 {
+		return true
+	}
+	return false
+}
+
+// reclaimTrailingSpaceLocked performs up to tailReclaimMaxRootAdvances bounded
+// O(1) metadata-only root advances at a checkpoint boundary when bulk deletes
+// or churn left substantial unpinned space at the file tail. No background
+// goroutines are used, no live documents are scanned, and active snapshots
+// immediately veto the pass.
+func (c *Collection) reclaimTrailingSpaceLocked() {
+	if c == nil || c.closed || c.file == nil || c.committer == nil ||
+		c.onlineMigrationObserver != nil ||
+		c.options.PhysicalCapacityBytes != 0 ||
+		c.options.MaterializationDamageGranule != 0 ||
+		c.exactRootRecoveryFloor.Load() != 0 {
+		return
+	}
+	prev := c.primaryStructuralActive
+	c.primaryStructuralActive = true
+	defer func() { c.primaryStructuralActive = prev }()
+
+	// First lift any heavy pending retirements into c.reusable (at most 2
+	// passes: 1 to advance FallbackGeneration past RetiredGeneration and 1 to
+	// promote the unpinned extents into c.reusable) so low holes are visible
+	// before deciding whether tail leaves should relocate.
+	for range 2 {
+		if c.closed || c.leases.AnyActive() {
+			return
+		}
+		state := c.state.Load()
+		if state == nil || state.fileEnd < tailReclaimMinFileBytes {
+			break
+		}
+		pendingBytes := c.reclaimer.Stats().PendingBytes
+		if !((pendingBytes >= tailRelocateMinFreeBytes && pendingBytes >= state.fileEnd/4) ||
+			(pendingBytes > 0 &&
+				c.totalReusableBytesLocked()+pendingBytes >= state.fileEnd/2)) {
+			break
+		}
+		beforePending := c.reclaimer.Stats().PendingBytes
+		beforeFallback := c.committer.FallbackGeneration()
+		if err := c.advanceFreeReclaimRootLocked(); err != nil {
+			break
+		}
+		if c.reclaimer.Stats().PendingBytes == beforePending &&
+			c.committer.FallbackGeneration() == beforeFallback {
+			break
+		}
+	}
+
+	// Opportunistically pull up to tailRelocateMaxLeaves high-offset leaves
+	// (and their routing path) down into low-offset free holes when at least
+	// half the file is free space.
+	c.relocateTailLeavesLocked()
+
+	for range tailReclaimMaxRootAdvances {
+		if c.closed || c.leases.AnyActive() {
+			return
+		}
+		state := c.state.Load()
+		if !c.shouldAdvanceTailReclaimLocked(state) {
+			return
+		}
+		beforeFileEnd := state.fileEnd
+		beforeMaxDurable := c.committer.MaxDurableFileEnd()
+		beforePending := c.reclaimer.Stats().PendingBytes
+		beforeFallback := c.committer.FallbackGeneration()
+		if err := c.advanceFreeReclaimRootLocked(); err != nil {
+			return
+		}
+		afterState := c.state.Load()
+		if afterState == nil {
+			return
+		}
+		if afterState.fileEnd == beforeFileEnd &&
+			c.committer.MaxDurableFileEnd() == beforeMaxDurable &&
+			c.reclaimer.Stats().PendingBytes == beforePending &&
+			c.committer.FallbackGeneration() == beforeFallback {
+			return
+		}
+	}
+}
+
+func (c *Collection) relocateTailLeavesLocked() {
+	if c.freeNonResident != 0 {
+		return
+	}
+	for range tailRelocateMaxLeaves {
+		if c.closed || c.leases.AnyActive() {
+			return
+		}
+		state := c.state.Load()
+		if state == nil || state.root.MigrationManifestOffset != 0 ||
+			state.root.PrimaryRoot == (storeio.PageRef{}) {
+			return
+		}
+		reusableBytes := c.totalReusableBytesLocked()
+		if reusableBytes < tailRelocateMinFreeBytes || reusableBytes < state.fileEnd/2 {
+			return
+		}
+		moved, err := c.relocateHighestTailLeafLocked(state)
+		if err != nil || !moved {
+			return
+		}
+	}
+}
+
+func (c *Collection) hasLowerHoleForOverflowLocked(
+	head storeio.PageRef, fileEnd uint64,
+) bool {
+	if head.Offset < fileEnd/2 {
+		return false
+	}
+	want := uint64(head.Length)
+	for _, ext := range c.reusable {
+		if ext.Offset+want+tailRelocateMinFreeBytes >= head.Offset {
+			return false
+		}
+		if ext.Length >= want {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved bool, err error) {
+	router := c.primaryRouter.Load()
+	if router == nil || router.Len() == 0 || len(c.reusable) == 0 {
+		return false, nil
+	}
+	var target storeio.ResidentPrimaryRoute
+	var maxEnd uint64
+	for rank := range router.Len() {
+		route, ok := router.RouteAtRank(rank)
+		if !ok {
+			continue
+		}
+		end := route.Ref.Offset + uint64(route.Ref.Length)
+		if end > maxEnd {
+			maxEnd = end
+			target = route
+		}
+	}
+	_, targetFloor, _ := router.ResolveBucketFloor(target.Bucket)
+	if len(targetFloor) == 0 {
+		targetFloor = []byte{0}
+	}
+	rootEnd := state.root.PrimaryRoot.Offset + uint64(state.root.PrimaryRoot.Length)
+	highestLive := max(maxEnd, rootEnd)
+	// Require a free hole near the front that can meaningfully pull the
+	// highest live page (leaf, primary root, or overflow chain) down toward
+	// DataStart.
+	lowOffset := c.reusable[0].Offset
+	overflowDriven := false
+	if highestLive <= lowOffset+tailRelocateMinFreeBytes {
+		// All leaves and PrimaryRoot are already at low offsets. When >=50% of
+		// the file is free yet the trailing free extent is small, high-offset
+		// PageOverflow chains owned by a surviving leaf may be pinning the tail.
+		if c.trailingReusableBytesLocked(state.fileEnd) >= state.fileEnd/4 {
+			return false, nil
+		}
+		bounds := c.primaryLeafBounds(state)
+		var maxOverflowEnd uint64
+		var overflowTarget storeio.ResidentPrimaryRoute
+		scanLimit := min(router.Len(), tailOverflowScanMaxLeaves)
+		for rank := range scanLimit {
+			route, ok := router.RouteAtRank(rank)
+			if !ok {
+				continue
+			}
+			lease, acqErr := c.cache.Acquire(route.Ref)
+			if acqErr != nil {
+				continue
+			}
+			page := lease.Page()
+			if storeio.PrimaryLeafClass(page) == storeio.CommonPrimaryLeafCompact {
+				if stripe, ok := storeio.AdmittedCompactPrimaryStripe(
+					page, c.storeID, route.Bucket,
+				); ok && stripe.HasOverflowRows() {
+					for row := range stripe.Len() {
+						ref, isOv := stripe.OverflowRef(row)
+						if !isOv || !c.hasLowerHoleForOverflowLocked(ref, state.fileEnd) {
+							continue
+						}
+						end := ref.Offset + uint64(ref.Length)
+						if end > maxOverflowEnd {
+							maxOverflowEnd = end
+							overflowTarget = route
+						}
+					}
+				}
+			} else {
+				view := storeio.AdmittedCommonPrimaryLeaf(
+					page, c.storeID, route.Bucket, bounds,
+				)
+				if view.HasOverflowRows() {
+					it := view.AllRows()
+					for {
+						_, raw, isOverflow, ok := it.NextRawBorrowed()
+						if !ok {
+							break
+						}
+						if !isOverflow {
+							continue
+						}
+						ref := storeio.DecodePrimaryOverflowRef(raw)
+						if !c.hasLowerHoleForOverflowLocked(ref, state.fileEnd) {
+							continue
+						}
+						end := ref.Offset + uint64(ref.Length)
+						if end > maxOverflowEnd {
+							maxOverflowEnd = end
+							overflowTarget = route
+						}
+					}
+				}
+			}
+			lease.Release()
+		}
+		if maxOverflowEnd <= lowOffset+tailRelocateMinFreeBytes {
+			return false, nil
+		}
+		target = overflowTarget
+		_, targetFloor, _ = router.ResolveBucketFloor(target.Bucket)
+		if len(targetFloor) == 0 {
+			targetFloor = []byte{0}
+		}
+		highestLive = maxOverflowEnd
+		overflowDriven = true
+	}
+	// Ensure a low hole can actually hold the primary root (64 KiB) or target leaf.
+	needBytes := max(uint64(target.Ref.Length), uint64(storeio.GlobalTabletCatalogRootBytes))
+	if overflowDriven {
+		needBytes = uint64(c.options.PageSize)
+	}
+	hasLowHole := false
+	for _, ext := range c.reusable {
+		if ext.Offset+needBytes+tailReclaimMinBytes >= highestLive {
+			break
+		}
+		if ext.Length >= needBytes {
+			hasLowHole = true
+			break
+		}
+	}
+	if !hasLowHole {
+		return false, nil
+	}
+
+	var path filePrimaryMutationPath
+	if err := c.acquirePrimaryRoutingPath(&path, state, targetFloor, target); err != nil {
+		return false, err
+	}
+	defer path.Release()
+
+	generation := state.root.Generation + 1
+	if generation == 0 || generation >= uint64(1)<<48 {
+		return false, storeio.ErrGenerationOrder
+	}
+	c.retireScratch = c.retireScratch[:0]
+	tx, err := c.beginWriteTransaction(
+		c.options.maxTransactionPages,
+		storeio.WriteTransactionOptions{
+			StoreID: c.storeID, Generation: generation,
+			PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
+			NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
+			ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
+		},
+	)
+	if err != nil {
+		return false, err
+	}
+	reserved := false
+	defer func() {
+		if err != nil {
+			if reserved {
+				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
+			}
+			err = errors.Join(err, tx.Abort())
+		}
+	}()
+
+	var (
+		leafPage          storeio.TransactionPage
+		retiredOverflows  []storeio.PageRef
+		oldMaxOverflowEnd uint64
+		newMaxOverflowEnd uint64
+	)
+	leafBounds := c.primaryLeafBounds(state)
+	freeFoldReserve := c.freeFoldPageLimitFor(c.freeFoldLimit) +
+		storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages + 12
+	overflowBudget := min(tailRelocateMaxOverflowPages, max(0, tx.RemainingPages()-freeFoldReserve))
+	srcLeafPage := path.leafLease.Page()
+	if storeio.PrimaryLeafClass(srcLeafPage) == storeio.CommonPrimaryLeafCompact {
+		stripe, ok := storeio.AdmittedCompactPrimaryStripe(
+			srcLeafPage, c.storeID, path.leafRoute.Bucket,
+		)
+		if !ok {
+			err = storeio.ErrCommonPrimaryLeafCorrupt
+			return false, err
+		}
+		needsOverflowReloc := false
+		if overflowBudget > 0 && stripe.HasOverflowRows() {
+			for row := range stripe.Len() {
+				if ref, isOv := stripe.OverflowRef(row); isOv &&
+					c.hasLowerHoleForOverflowLocked(ref, state.fileEnd) {
+					needsOverflowReloc = true
+					break
+				}
+			}
+		}
+		if needsOverflowReloc {
+			records, renderErr := stripe.RenderRecordsWithScratch(
+				c.primaryLeafMutationScratch,
+			)
+			if renderErr != nil {
+				err = renderErr
+				return false, err
+			}
+			for row := range records {
+				if overflowBudget <= 0 || !records[row].Value.IsOverflow() {
+					continue
+				}
+				head := records[row].Value.Overflow
+				if !c.hasLowerHoleForOverflowLocked(head, state.fileEnd) {
+					continue
+				}
+				extents, cErr := c.collectPrimaryOverflowExtents(nil, head, leafBounds)
+				if cErr != nil {
+					err = cErr
+					return false, err
+				}
+				if len(extents) == 0 || len(extents) > overflowBudget {
+					continue
+				}
+				resolved, rErr := c.appendPrimaryOverflowValue(
+					c.overflowValueScratch[:0], head, leafBounds,
+				)
+				if rErr != nil {
+					err = rErr
+					return false, err
+				}
+				c.overflowValueScratch = resolved
+				newHead, sErr := c.stagePrimaryOverflowChainLow(tx, resolved, generation)
+				if sErr != nil {
+					err = sErr
+					return false, err
+				}
+				for _, ext := range extents {
+					oldMaxOverflowEnd = max(oldMaxOverflowEnd, ext.Offset+uint64(ext.Length))
+				}
+				for _, staged := range c.overflowChainScratch {
+					ref := staged.Ref()
+					newMaxOverflowEnd = max(newMaxOverflowEnd, ref.Offset+uint64(ref.Length))
+				}
+				records[row].Value.Overflow = newHead
+				retiredOverflows = append(retiredOverflows, extents...)
+				overflowBudget -= len(extents)
+			}
+			leafHeader := stripe.Header()
+			leafHeader.Generation = generation
+			image, encErr := storeio.EncodeBestCompactPrimaryStripe(
+				c.primaryLeafScratch, leafHeader, c.storeID,
+				records, c.primaryUnifiedBuilder,
+			)
+			if encErr != nil {
+				err = encErr
+				return false, err
+			}
+			leafPage, err = tx.AllocateLow(
+				storeio.PagePrimaryLeaf, uint32(len(image)), path.leafRoute.Ref.LogicalID,
+			)
+			if err != nil {
+				return false, err
+			}
+			copy(leafPage.Bytes(), image)
+		} else {
+			leafPage, err = tx.AllocateLow(
+				storeio.PagePrimaryLeaf, path.leafRoute.Ref.Length, path.leafRoute.Ref.LogicalID,
+			)
+			if err != nil {
+				return false, err
+			}
+			if err = storeio.CopyPageWithGeneration(
+				leafPage.Bytes(), srcLeafPage, generation,
+			); err != nil {
+				return false, err
+			}
+		}
+	} else {
+		leafPage, err = tx.AllocateLow(
+			storeio.PagePrimaryLeaf, path.leafRoute.Ref.Length, path.leafRoute.Ref.LogicalID,
+		)
+		if err != nil {
+			return false, err
+		}
+		leafView := storeio.AdmittedCommonPrimaryLeaf(
+			srcLeafPage, c.storeID, path.leafRoute.Bucket, leafBounds,
+		)
+		if overflowBudget > 0 && leafView.HasOverflowRows() {
+			header := path.leafLease.Header()
+			header.Generation = generation
+			payload, initErr := storeio.InitPage(leafPage.Bytes(), header)
+			if initErr != nil {
+				err = initErr
+				return false, err
+			}
+			copy(payload, path.leafLease.Payload())
+			if err = leafView.RewriteOverflowRefs(
+				payload, func(head storeio.PageRef) (storeio.PageRef, error) {
+					if overflowBudget <= 0 || !c.hasLowerHoleForOverflowLocked(head, state.fileEnd) {
+						return head, nil
+					}
+					extents, cErr := c.collectPrimaryOverflowExtents(nil, head, leafBounds)
+					if cErr != nil {
+						return storeio.PageRef{}, cErr
+					}
+					if len(extents) == 0 || len(extents) > overflowBudget {
+						return head, nil
+					}
+					resolved, rErr := c.appendPrimaryOverflowValue(
+						c.overflowValueScratch[:0], head, leafBounds,
+					)
+					if rErr != nil {
+						return storeio.PageRef{}, rErr
+					}
+					c.overflowValueScratch = resolved
+					newHead, sErr := c.stagePrimaryOverflowChainLow(tx, resolved, generation)
+					if sErr != nil {
+						return storeio.PageRef{}, sErr
+					}
+					for _, ext := range extents {
+						oldMaxOverflowEnd = max(oldMaxOverflowEnd, ext.Offset+uint64(ext.Length))
+					}
+					for _, staged := range c.overflowChainScratch {
+						ref := staged.Ref()
+						newMaxOverflowEnd = max(newMaxOverflowEnd, ref.Offset+uint64(ref.Length))
+					}
+					retiredOverflows = append(retiredOverflows, extents...)
+					overflowBudget -= len(extents)
+					return newHead, nil
+				},
+			); err != nil {
+				return false, err
+			}
+			if _, err = storeio.SealPage(leafPage.Bytes()); err != nil {
+				return false, err
+			}
+		} else {
+			if err = storeio.CopyPageWithGeneration(
+				leafPage.Bytes(), srcLeafPage, generation,
+			); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err = leafPage.Stage(); err != nil {
+		return false, err
+	}
+	nextLeaf := leafPage.Ref()
+
+	anchorPage, err := tx.AllocateLow(
+		storeio.PagePrimaryAnchor,
+		storeio.SegmentedTabletRouterAnchorPageBytes,
+		path.anchorRoute.Ref.LogicalID,
+	)
+	if err != nil {
+		return false, err
+	}
+	cow, err := path.tablet.RewriteHandle(
+		c.primaryRootScratch,
+		anchorPage.Bytes(),
+		generation, path.leafRoute, nextLeaf,
+		path.leafRoute.Zone, anchorPage.Ref(), &path.anchor,
+	)
+	if err != nil {
+		return false, err
+	}
+	if err = anchorPage.Stage(); err != nil {
+		return false, err
+	}
+
+	tabletPage, err := tx.AllocateLow(
+		storeio.PageTabletRoute,
+		storeio.GlobalTabletCatalogTabletBytes,
+		path.tabletRoute.Ref.LogicalID,
+	)
+	if err != nil {
+		return false, err
+	}
+	locator, ok := path.tablet.LocatorRef()
+	if !ok {
+		return false, storeio.ErrGlobalTabletCatalogCorrupt
+	}
+	var retiredLocator storeio.PageRef
+	if locator != (storeio.PageRef{}) && locator.Offset > lowOffset+tailRelocateMinFreeBytes {
+		locatorLease, locErr := c.cache.Acquire(locator)
+		if locErr != nil {
+			err = locErr
+			return false, err
+		}
+		locatorPage, locAllocErr := tx.AllocateLow(
+			locator.Kind, locator.Length, locator.LogicalID,
+		)
+		if locAllocErr != nil {
+			locatorLease.Release()
+			err = locAllocErr
+			return false, err
+		}
+		locCopyErr := storeio.CopyPageWithGeneration(
+			locatorPage.Bytes(), locatorLease.Page(), generation,
+		)
+		locatorLease.Release()
+		if locCopyErr != nil {
+			err = locCopyErr
+			return false, err
+		}
+		if err = locatorPage.Stage(); err != nil {
+			return false, err
+		}
+		retiredLocator = locator
+		locator = locatorPage.Ref()
+	}
+	bounds := c.primaryMutationBounds(tx)
+	if _, err = storeio.EncodeGlobalTabletCatalogTabletRoot(
+		tabletPage.Bytes(),
+		storeio.PageHeader{
+			StoreID: c.storeID, Generation: generation,
+			LogicalID: tabletPage.Ref().LogicalID,
+			PageSize:  storeio.GlobalTabletCatalogTabletBytes,
+			PayloadLength: storeio.GlobalTabletCatalogRootHeader +
+				storeio.SegmentedTabletRouterRootBytes,
+			Kind: storeio.PageTabletRoute,
+		},
+		bounds, locator, cow.Root,
+	); err != nil {
+		return false, err
+	}
+	if err = tabletPage.Stage(); err != nil {
+		return false, err
+	}
+
+	catalogPage, err := tx.AllocateLow(
+		storeio.PagePrimaryCatalog,
+		storeio.GlobalTabletCatalogNodeBytes,
+		path.catalogLease.Header().LogicalID,
+	)
+	if err != nil {
+		return false, err
+	}
+	bounds = c.primaryMutationBounds(tx)
+	if _, err = path.catalog.RewriteHandle(
+		catalogPage.Bytes(), generation, bounds,
+		path.tabletRoute.ID, tabletPage.Ref(),
+	); err != nil {
+		return false, err
+	}
+	if err = catalogPage.Stage(); err != nil {
+		return false, err
+	}
+
+	childID := path.catalogRoute.ID
+	childRef := catalogPage.Ref()
+	if path.hasBranch {
+		branchPage, allocateErr := tx.AllocateLow(
+			storeio.PagePrimaryCatalog,
+			storeio.GlobalTabletCatalogNodeBytes,
+			path.branchLease.Header().LogicalID,
+		)
+		if allocateErr != nil {
+			err = allocateErr
+			return false, err
+		}
+		bounds = c.primaryMutationBounds(tx)
+		if _, err = path.branch.RewriteHandle(
+			branchPage.Bytes(), generation, bounds,
+			path.catalogRoute.ID, catalogPage.Ref(),
+		); err != nil {
+			return false, err
+		}
+		if err = branchPage.Stage(); err != nil {
+			return false, err
+		}
+		childID = path.rootRoute.ID
+		childRef = branchPage.Ref()
+	}
+
+	rootPage, err := tx.AllocateLow(
+		storeio.PagePrimaryCatalog,
+		storeio.GlobalTabletCatalogRootBytes,
+		state.root.PrimaryRoot.LogicalID,
+	)
+	if err != nil {
+		return false, err
+	}
+	bounds = c.primaryMutationBounds(tx)
+	if _, err = path.root.RewriteHandle(
+		rootPage.Bytes(), generation, bounds, childID, childRef,
+	); err != nil {
+		return false, err
+	}
+	if err = rootPage.Stage(); err != nil {
+		return false, err
+	}
+	if !router.CanUpdateLeaf(target, nextLeaf, generation) {
+		err = storeio.ErrSegmentedTabletRouterCorrupt
+		return false, err
+	}
+	// Check every newly allocated page in the relocation so we never commit a
+	// relocation that spilled above highestLive (or grew fileEnd).
+	newMaxEnd := max(
+		nextLeaf.Offset+uint64(nextLeaf.Length),
+		anchorPage.Ref().Offset+uint64(anchorPage.Ref().Length),
+		tabletPage.Ref().Offset+uint64(tabletPage.Ref().Length),
+		catalogPage.Ref().Offset+uint64(catalogPage.Ref().Length),
+		childRef.Offset+uint64(childRef.Length),
+		rootPage.Ref().Offset+uint64(rootPage.Ref().Length),
+	)
+	if retiredLocator != (storeio.PageRef{}) {
+		newMaxEnd = max(newMaxEnd, locator.Offset+uint64(locator.Length))
+	}
+	if len(retiredOverflows) > 0 {
+		if newMaxOverflowEnd >= oldMaxOverflowEnd || newMaxEnd > state.fileEnd {
+			_ = tx.Abort()
+			return false, nil
+		}
+	} else if overflowDriven || newMaxEnd >= highestLive {
+		_ = tx.Abort()
+		return false, nil
+	}
+
+	for _, ref := range [...]storeio.PageRef{
+		path.leafRoute.Ref,
+		path.anchorRoute.Ref,
+		path.tabletRoute.Ref,
+		path.catalogRef,
+	} {
+		if err = c.appendPrimaryRetirement(state, ref); err != nil {
+			return false, err
+		}
+	}
+	for _, ref := range retiredOverflows {
+		if err = c.appendPrimaryRetirement(state, ref); err != nil {
+			return false, err
+		}
+	}
+	if retiredLocator != (storeio.PageRef{}) {
+		if err = c.appendPrimaryRetirement(state, retiredLocator); err != nil {
+			return false, err
+		}
+	}
+	if path.hasBranch {
+		if err = c.appendPrimaryRetirement(state, path.branchRef); err != nil {
+			return false, err
+		}
+	}
+	if err = c.appendPrimaryRetirement(state, state.root.PrimaryRoot); err != nil {
+		return false, err
+	}
+
+	freeLog, err := c.syncFreeLogFor(tx, state, c.freeFoldLimit)
+	if err != nil {
+		return false, err
+	}
+	nextState, nextInline, err := c.stagePrimaryState(
+		tx, state, generation, rootPage.Ref(),
+		freeLog.head, freeLog.inline, state.root.DocumentCount,
+	)
+	if err != nil {
+		return false, err
+	}
+	if err = c.reserveFileRetirements(); err != nil {
+		return false, err
+	}
+	reserved = true
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	if err = tx.PublishInline(nextState.root, nextInline); err == nil {
+		router.UpdateLeaf(target, nextLeaf, generation)
+		c.pageValidator.update(nextState)
+		c.publishFileState(nextState)
+	}
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	if err != nil {
+		return false, err
+	}
+	reserved = false
+	c.finalizeReusable()
+	c.commitFreeLog(freeLog)
+	c.inlineFree = nextInline
+	if err = c.flushPublishedPhysicalLocked(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (c *Collection) advanceFreeReclaimRootLocked() (err error) {
+	state := c.state.Load()
+	if state == nil || c.closed {
+		return ErrClosed
+	}
+	if !c.shouldAdvanceTailReclaimLocked(state) {
+		return nil
+	}
+	if err := c.refreshReusableFor(
+		state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit,
+	); err != nil {
+		return err
+	}
+	generation := state.root.Generation + 1
+	if generation == 0 || generation >= uint64(1)<<48 {
+		return storeio.ErrGenerationOrder
+	}
+	c.retireScratch = c.retireScratch[:0]
+	tx, err := c.beginWriteTransaction(
+		c.options.singleDocumentTransactionPages,
+		storeio.WriteTransactionOptions{
+			StoreID: c.storeID, Generation: generation,
+			PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
+			NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
+			ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
+			ReusablePromoter: c.reusableExtentPromoter(),
+		},
+	)
+	if err != nil {
+		return err
+	}
+	reserved := false
+	defer func() {
+		if err != nil {
+			if reserved {
+				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
+			}
+			err = errors.Join(err, tx.Abort())
+		}
+	}()
+	if c.hasHighFreeLogPagesLocked(state.fileEnd) {
+		c.markHighFreeSegmentsDirtyLocked(state.fileEnd)
+		c.freeFoldRequired = true
+	}
+	freeLog, err := c.syncFreeLogFor(tx, state, c.options.freeFoldLimit)
+	if err != nil {
+		return err
+	}
+	next := &fileStoreState{
+		root: state.root, fileEnd: tx.FileEnd(), freeHead: freeLog.head,
+	}
+	next.root.Generation = generation
+	next.root.NextLogicalID = tx.NextLogicalID()
+	nextInline := *freeLog.inline
+	if err = c.reserveFileRetirements(); err != nil {
+		return err
+	}
+	reserved = true
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	if err = tx.PublishInline(next.root, nextInline); err == nil {
+		if router := c.primaryRouter.Load(); router != nil {
+			router.AdvanceGeneration(generation)
+		}
+		c.pageValidator.update(next)
+		c.publishFileState(next)
+	}
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	if err != nil {
+		return err
+	}
+	reserved = false
+	c.finalizeReusable()
+	c.commitFreeLog(freeLog)
+	c.inlineFree = nextInline
+	return c.flushPublishedPhysicalLocked()
+}

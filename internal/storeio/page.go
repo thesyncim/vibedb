@@ -175,6 +175,21 @@ func sealPage(page []byte, validatePadding bool) (uint32, error) {
 	return checksum, nil
 }
 
+// CopyPageWithGeneration copies a validated page image into dst, updates its
+// Generation header field, and re-seals its page checksum.
+func CopyPageWithGeneration(dst, src []byte, generation uint64) error {
+	if _, _, err := OpenPage(src); err != nil {
+		return err
+	}
+	if len(dst) != len(src) || generation == 0 || generation >= uint64(1)<<48 {
+		return ErrInvalidWrite
+	}
+	copy(dst, src)
+	binary.LittleEndian.PutUint64(dst[24:32], generation)
+	_, err := SealPage(dst)
+	return err
+}
+
 // OpenPage verifies and decodes one physical page, returning a capacity-clipped
 // payload view that borrows src. Unknown kinds, non-canonical reserved
 // bytes, impossible lengths, and checksum failures are rejected before a

@@ -28,6 +28,10 @@ const (
 	// reclaim sparse leaves incrementally on the write path without stalling.
 	primaryLeafMergeBudgetPerFold = 8
 
+	// primaryLeafEmptyReclaimBudgetPerFold bounds opportunistic inline empty
+	// leaf removals performed at the end of one fold/checkpoint.
+	primaryLeafEmptyReclaimBudgetPerFold = 64
+
 	// primaryLeafMergeMaxExtent limits merge candidates to leaves at or below
 	// 8 KiB so large active leaves are never considered underfilled.
 	primaryLeafMergeMaxExtent = 8 << 10
@@ -1837,6 +1841,37 @@ func primaryLeafIsUnderfilled(rows, payloadBytes, extentBytes int) bool {
 		return false
 	}
 	return payloadBytes*8 <= extentBytes*3
+}
+
+func (c *Collection) recordEmptyPrimaryLeafLocked(key []byte) {
+	if len(key) == 0 || c.primaryEmptyCount >= primaryLeafEmptyReclaimBudgetPerFold {
+		return
+	}
+	slot := c.primaryEmptyCount
+	c.primaryEmptyKeys[slot] = append(c.primaryEmptyKeys[slot][:0], key...)
+	c.primaryEmptyCount++
+}
+
+// reclaimEmptyPrimaryLeavesLocked removes up to
+// primaryLeafEmptyReclaimBudgetPerFold leaves that became empty during the
+// preceding batch or overlay fold. Best-effort: a skipped or failed removal
+// leaves the already-durable fold intact.
+func (c *Collection) reclaimEmptyPrimaryLeavesLocked() {
+	count := c.primaryEmptyCount
+	c.primaryEmptyCount = 0
+	if count == 0 || c.closed {
+		return
+	}
+	prev := c.primaryStructuralActive
+	c.primaryStructuralActive = true
+	defer func() { c.primaryStructuralActive = prev }()
+	for i := 0; i < count; i++ {
+		key := c.primaryEmptyKeys[i]
+		if len(key) == 0 {
+			continue
+		}
+		_ = c.structuralRemoveEmptyPrimaryLeaf(key)
+	}
 }
 
 func (c *Collection) recordUnderfilledPrimaryLeafLocked(key []byte) {

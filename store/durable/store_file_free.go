@@ -469,6 +469,12 @@ func (c *Collection) syncFreeLogFor(
 	c.freeNewSegments = c.freeNewSegments[:0]
 	c.freeNewIndex = c.freeNewIndex[:0]
 	c.freeNewDelta = c.freeNewDelta[:0]
+	forceFold := false
+	if c.canTrimTailFreeExtent(tx, state, foldLimit) {
+		if trimmed := tx.TrimTailFreeExtent(c.tailTrimFloorLocked(state)); trimmed > 0 {
+			forceFold = true
+		}
+	}
 	// The extents this commit retires are free space the moment it publishes,
 	// fenced only by their generation, so they belong in the durable set now.
 	// They used to live in the reclaimer's memory until the fence lifted, which
@@ -488,7 +494,7 @@ func (c *Collection) syncFreeLogFor(
 	// head is not a micro-optimisation: writing an empty delta every commit
 	// would drive the chain to its fold threshold, and rewrite the whole image,
 	// for no change at all.
-	if !c.freeFoldRequired && len(c.freeDeltas) == 0 {
+	if !c.freeFoldRequired && !forceFold && len(c.freeDeltas) == 0 {
 		return freeLogCommit{
 			head: state.freeHead, inline: &c.nextInlineFree,
 		}, nil
@@ -498,7 +504,7 @@ func (c *Collection) syncFreeLogFor(
 	// chain it truncates is what described those segments' changes. So the
 	// number of dirty segments is also a fold trigger: letting it drift past the
 	// fold reserve would leave a commit that must fold and cannot.
-	if c.freeFoldRequired ||
+	if c.freeFoldRequired || forceFold ||
 		c.freeDirtySegments() >= c.freeFoldPageLimitFor(foldLimit)/2 {
 		return c.foldFreeLog(tx, state, live, foldLimit)
 	}
@@ -518,7 +524,7 @@ func (c *Collection) syncFreeLogFor(
 	// unstaged delta pages and could not publish.
 	room := storeio.FreeLogMaxChainPages - len(c.freeDeltaPages)
 	need := freeLogPageCount(
-		c.inlineFree.Len()+len(c.freeDeltas)+storeio.FreeLogMaxDeltaPages,
+		c.inlineFree.Len()+len(c.freeDeltas)+2*storeio.FreeLogMaxDeltaPages,
 		c.freeDeltaPerPage,
 	)
 	if need > min(room, storeio.FreeLogMaxDeltaPages) ||
@@ -565,17 +571,22 @@ func (c *Collection) foldFreeLog(
 	state *fileStoreState,
 	liveCount, foldLimit int,
 ) (freeLogCommit, error) {
-	if liveCount == 0 && len(c.retireScratch) == 0 && c.reclaimer.PendingCount() == 0 {
-		// An empty free set is fully described by publishing no free reference
-		// at all: a replay of nothing is the empty set, which is the right
-		// answer rather than a missing one.
-		if err := c.retireFreeLogPages(state, true); err != nil {
-			return freeLogCommit{}, err
-		}
+	if liveCount == 0 && len(c.retireScratch) == 0 && c.reclaimer.PendingCount() == 0 &&
+		len(c.freeIndexPages) == 0 && len(c.freeDeltaPages) == 0 && len(c.freeSegments) == 0 {
+		// An empty free set with no on-disk free-log pages to retire is fully
+		// described by publishing no free reference at all: a replay of nothing
+		// is the empty set, which is the right answer rather than a missing one.
 		c.nextInlineFree = storeio.NewInlineFreeDelta(storeio.PageRef{}, storeio.PageRef{})
 		return freeLogCommit{
 			inline: &c.nextInlineFree, changed: true, folded: true,
 		}, nil
+	}
+	if liveCount == 0 && c.freeNonResident == 0 &&
+		len(c.retireScratch) == 0 && c.reclaimer.PendingCount() == 0 {
+		// Every resident extent was consumed or trimmed, so no existing segment
+		// page can be carried forward; retire all of them and record their
+		// retirements in the new fold image.
+		c.freeDirtyAll = true
 	}
 	if c.freeImageScratchInUse {
 		return freeLogCommit{}, fmt.Errorf(
@@ -1216,7 +1227,7 @@ func (c *Collection) writeFreeSegments(
 		c.freeFoldPages = pages[:0]
 	}()
 	for range plan.rebuilt {
-		page, err := tx.Allocate(storeio.PageFreeImage, uint32(c.options.PageSize), 0)
+		page, err := tx.AllocateLow(storeio.PageFreeImage, uint32(c.options.PageSize), 0)
 		if err != nil {
 			return err
 		}
@@ -1279,7 +1290,7 @@ func (c *Collection) writeFreeIndex(tx *storeio.WriteTransaction) (storeio.PageR
 	for i := range pageCount {
 		lower := i * c.freeIndexPerPage
 		upper := min(lower+c.freeIndexPerPage, len(segments))
-		page, err := tx.Allocate(storeio.PageFreeIndex, uint32(c.options.PageSize), 0)
+		page, err := tx.AllocateLow(storeio.PageFreeIndex, uint32(c.options.PageSize), 0)
 		if err != nil {
 			return storeio.PageRef{}, err
 		}
@@ -1342,7 +1353,7 @@ func (c *Collection) writeFreeDeltaChain(
 			return freeLogCommit{}, storeio.ErrRetiredExtentCapacity
 		}
 		for allocated < need {
-			page, allocErr := tx.Allocate(storeio.PageFreeDelta, uint32(c.options.PageSize), 0)
+			page, allocErr := tx.AllocateLow(storeio.PageFreeDelta, uint32(c.options.PageSize), 0)
 			if allocErr != nil {
 				return freeLogCommit{}, allocErr
 			}
@@ -1423,10 +1434,10 @@ func (c *Collection) appendFreeAllocationDeltas(
 		clear(c.freeAllocMark)
 		c.freeAllocStamp = 1
 	}
-	// Walk the journal newest first and keep one record per extent. An extent
-	// allocated from several times in one commit needs a single record saying
-	// where it ended up, not one per allocation.
-	for i := len(edits) - 1; i >= start; i-- {
+	// Walk the journal oldest first so the first edit for each index carries
+	// the exact pre-transaction offset on disk while c.reusable[index] holds
+	// the final post-transaction extent.
+	for i := start; i < len(edits); i++ {
 		index := int(edits[i].Index)
 		if index >= len(c.freeAllocMark) || index >= len(c.reusable) {
 			return dst, fmt.Errorf("%w: reuse journal index", storeio.ErrInvalidWrite)
@@ -1435,17 +1446,24 @@ func (c *Collection) appendFreeAllocationDeltas(
 			continue
 		}
 		c.freeAllocMark[index] = c.freeAllocStamp
+		origOffset := edits[i].Before.Offset
 		if current := c.reusable[index]; current.Length != 0 {
+			if current.Offset != origOffset {
+				c.markFreeDirty(origOffset)
+				dst = append(dst, storeio.FreeDelta{
+					Op: storeio.FreeOpDelete, Extent: storeio.FreeExtent{Offset: origOffset},
+				})
+			}
 			c.markFreeDirty(current.Offset)
 			dst = append(dst, storeio.FreeDelta{Op: storeio.FreeOpSet, Extent: current})
 			continue
 		}
-		c.markFreeDirty(edits[i].Before.Offset)
+		c.markFreeDirty(origOffset)
 		// The extent was consumed whole. Its transaction-local entry retains the
 		// offset so lazy promotion can remap rollback ranks; the journal remains
 		// authoritative and finalize removes the zero-length entry.
 		dst = append(dst, storeio.FreeDelta{
-			Op: storeio.FreeOpDelete, Extent: storeio.FreeExtent{Offset: edits[i].Before.Offset},
+			Op: storeio.FreeOpDelete, Extent: storeio.FreeExtent{Offset: origOffset},
 		})
 	}
 	return dst, nil

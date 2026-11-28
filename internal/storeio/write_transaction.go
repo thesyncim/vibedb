@@ -425,7 +425,14 @@ func (t *WriteTransaction) StageBuiltMaterializationTarget(
 // Allocate reserves one append-only extent. logicalID zero allocates a new
 // logical identity; non-zero rewrites that logical page at the new generation.
 func (t *WriteTransaction) Allocate(kind PageKind, length uint32, logicalID uint64) (TransactionPage, error) {
-	return t.allocate(kind, length, logicalID, 0)
+	return t.allocate(kind, length, logicalID, 0, false)
+}
+
+// AllocateLow is like Allocate but carves from the low-offset start of the
+// lowest-offset fitting reusable extent so relocated pages pack tightly toward
+// DataStart, freeing contiguous space at the file tail for truncation.
+func (t *WriteTransaction) AllocateLow(kind PageKind, length uint32, logicalID uint64) (TransactionPage, error) {
+	return t.allocate(kind, length, logicalID, 0, true)
 }
 
 // AllocateNear is Allocate with a placement hint: a preferred file offset,
@@ -438,10 +445,10 @@ func (t *WriteTransaction) Allocate(kind PageKind, length uint32, logicalID uint
 // never changes which requests can be satisfied — only where a reused extent is
 // taken from.
 func (t *WriteTransaction) AllocateNear(kind PageKind, length uint32, logicalID, hint uint64) (TransactionPage, error) {
-	return t.allocate(kind, length, logicalID, hint)
+	return t.allocate(kind, length, logicalID, hint, false)
 }
 
-func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hint uint64) (TransactionPage, error) {
+func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hint uint64, lowEnd bool) (TransactionPage, error) {
 	validLength := validPhysicalPageSize(length)
 	if kind == PageOverflow || kind == PagePrimaryLeaf || kind == PagePrimaryExactPack || kind == PagePrimaryExactInventory {
 		validLength = validPageExtentSize(kind, length)
@@ -471,7 +478,7 @@ func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hin
 	} else if logicalID >= t.nextID {
 		return TransactionPage{}, fmt.Errorf("%w: replacement logical id", ErrInvalidWrite)
 	}
-	offset, reused, err := t.allocatePhysicalNear(length, hint)
+	offset, reused, err := t.allocatePhysicalNear(length, hint, lowEnd)
 	if err != nil {
 		return TransactionPage{}, err
 	}
@@ -549,8 +556,8 @@ func variableTransactionExtent(kind PageKind) bool {
 // physical neighbourhood. Every other case, including a hinted request with no
 // nearby resident fit, defers to allocatePhysical so the promoter and file-tail
 // append still serve requests the resident set cannot.
-func (t *WriteTransaction) allocatePhysicalNear(length uint32, hint uint64) (uint64, bool, error) {
-	if hint != 0 && t.reuseEnabled && t.options.ReusableIndex != nil {
+func (t *WriteTransaction) allocatePhysicalNear(length uint32, hint uint64, lowEnd bool) (uint64, bool, error) {
+	if !lowEnd && hint != 0 && t.reuseEnabled && t.options.ReusableIndex != nil {
 		want := uint64(length)
 		if index, found := t.options.ReusableIndex.NearestFit(
 			t.options.Reusable, want, hint,
@@ -558,25 +565,14 @@ func (t *WriteTransaction) allocatePhysicalNear(length uint32, hint uint64) (uin
 			return t.allocateFromReusable(index, t.options.Reusable[index], want)
 		}
 	}
-	return t.allocatePhysical(length)
+	return t.allocatePhysical(length, lowEnd)
 }
 
-// allocatePhysical takes the first extent large enough, scanning the whole
-// reusable set from its lowest offset. A transaction is no longer confined to
-// one extent: the free log records a commit's complete diff however many
-// extents it touched, so there is nothing left to bound. Confining it was what
-// made a store with plenty of free space in several extents grow the file to
-// satisfy a request none of them could serve alone.
-//
-// First fit rather than best fit, and from the low end, because it concentrates
-// allocation into the extents nearest the start of the file and leaves the high
-// ones whole. Best fit would spread small allocations across every extent and
-// so widen each commit's diff for no gain in packing.
-func (t *WriteTransaction) allocatePhysical(length uint32) (uint64, bool, error) {
+func (t *WriteTransaction) allocatePhysical(length uint32, lowEnd bool) (uint64, bool, error) {
 	want := uint64(length)
 	if t.reuseEnabled {
 		index, found := t.firstReusableFit(want)
-		if t.options.ReusablePromoter != nil {
+		if !lowEnd && t.options.ReusablePromoter != nil {
 			before := ^uint64(0)
 			if found {
 				before = t.options.Reusable[index].Offset
@@ -600,7 +596,7 @@ func (t *WriteTransaction) allocatePhysical(length uint32) (uint64, bool, error)
 			}
 		}
 		if found {
-			return t.allocateFromReusable(index, t.options.Reusable[index], want)
+			return t.allocateFromReusableEnd(index, t.options.Reusable[index], want, lowEnd)
 		}
 	}
 	if want > maxSuperblockFileOffset-t.fileEnd {
@@ -637,6 +633,10 @@ func (t *WriteTransaction) firstReusableFit(want uint64) (int, bool) {
 }
 
 func (t *WriteTransaction) allocateFromReusable(index int, extent FreeExtent, want uint64) (uint64, bool, error) {
+	return t.allocateFromReusableEnd(index, extent, want, false)
+}
+
+func (t *WriteTransaction) allocateFromReusableEnd(index int, extent FreeExtent, want uint64, lowEnd bool) (uint64, bool, error) {
 	layout, err := MutableStoreLayout(t.options.PageSize)
 	if err != nil {
 		return 0, false, err
@@ -651,15 +651,28 @@ func (t *WriteTransaction) allocateFromReusable(index int, extent FreeExtent, wa
 		return 0, false, ErrTooManyPages
 	}
 	t.reuseEdits = append(t.reuseEdits, ReuseEdit{Index: uint32(index), Before: extent})
-	offset := extent.Offset + extent.Length - want
-	extent.Length -= want
-	if extent.Length == 0 {
-		// Keep the offset while the transaction is active. A lazy promotion may
-		// insert an earlier extent and remap rollback records by offset; the
-		// zero length still makes this entry unavailable to the allocator and
-		// finalize removes it after publication.
-		extent = FreeExtent{
-			Offset: extent.Offset, RetiredGeneration: extent.RetiredGeneration,
+	var offset uint64
+	if lowEnd {
+		offset = extent.Offset
+		extent.Length -= want
+		if extent.Length == 0 {
+			extent = FreeExtent{
+				Offset: extent.Offset, RetiredGeneration: extent.RetiredGeneration,
+			}
+		} else {
+			extent.Offset += want
+		}
+	} else {
+		offset = extent.Offset + extent.Length - want
+		extent.Length -= want
+		if extent.Length == 0 {
+			// Keep the offset while the transaction is active. A lazy promotion may
+			// insert an earlier extent and remap rollback records by offset; the
+			// zero length still makes this entry unavailable to the allocator and
+			// finalize removes it after publication.
+			extent = FreeExtent{
+				Offset: extent.Offset, RetiredGeneration: extent.RetiredGeneration,
+			}
 		}
 	}
 	t.options.Reusable[index] = extent
@@ -673,27 +686,44 @@ func (t *WriteTransaction) allocateFromReusable(index int, extent FreeExtent, wa
 }
 
 // remapReuseEdits restores journal ranks after a promoter inserts or evicts
-// untouched extents. Consumed entries retain their offset until finalize, so
-// the remap is exact even when an allocation took an extent whole.
+// untouched extents. Consumed entries retain their offset until finalize, and
+// low-end allocations shift an extent's Offset within [Before.Offset,
+// Before.Offset+Before.Length), so binary search on Before.Offset matches the
+// exact surviving entry in either case because reusable extents are disjoint.
 func (t *WriteTransaction) remapReuseEdits() error {
 	for i := range t.reuseEdits {
-		offset := t.reuseEdits[i].Before.Offset
+		before := t.reuseEdits[i].Before
 		lo, hi := 0, len(t.options.Reusable)
 		for lo < hi {
 			middle := int(uint(lo+hi) >> 1)
-			if t.options.Reusable[middle].Offset < offset {
+			if t.options.Reusable[middle].Offset < before.Offset {
 				lo = middle + 1
 			} else {
 				hi = middle
 			}
 		}
 		if lo == len(t.options.Reusable) ||
-			t.options.Reusable[lo].Offset != offset {
+			t.options.Reusable[lo].Offset < before.Offset ||
+			(t.options.Reusable[lo].Offset != before.Offset &&
+				t.options.Reusable[lo].Offset >= before.Offset+before.Length) {
 			return fmt.Errorf("%w: promoted reusable extent journal", ErrInvalidWrite)
 		}
 		t.reuseEdits[i].Index = uint32(lo)
 	}
 	return nil
+}
+
+// RemainingPages returns how many additional pages can still be allocated in
+// this transaction before hitting ErrTooManyPages.
+func (t *WriteTransaction) RemainingPages() int {
+	if t == nil || !t.active || t.batch == nil {
+		return 0
+	}
+	used := t.allocated + int(t.batch.materializationPatchCount)
+	if used >= len(t.batch.pages) {
+		return 0
+	}
+	return len(t.batch.pages) - used
 }
 
 // DisableReuse seals allocator edits for this transaction. Subsequent pages
@@ -731,6 +761,52 @@ func (t *WriteTransaction) FileEnd() uint64 {
 		return 0
 	}
 	return t.fileEnd
+}
+
+// TrimTailFreeExtent reclaims the trailing unallocated reusable extent when it
+// ends exactly at t.fileEnd, lowering t.fileEnd to its start offset and
+// recording the removal in t.reuseEdits so the free log and abort rollback stay
+// exact. Returns the number of bytes trimmed, or 0 when no trailing extent
+// qualifies.
+func (t *WriteTransaction) TrimTailFreeExtent(minFileEnd uint64) uint64 {
+	if t == nil || !t.active || t.options.PhysicalHighWaterBytes != 0 ||
+		len(t.options.Reusable) == 0 || len(t.reuseEdits) == cap(t.reuseEdits) {
+		return 0
+	}
+	layout, err := MutableStoreLayout(t.options.PageSize)
+	if err != nil {
+		return 0
+	}
+	floor := max(layout.DataStart, minFileEnd)
+	index := len(t.options.Reusable) - 1
+	for index >= 0 && t.options.Reusable[index].Length == 0 {
+		index--
+	}
+	if index < 0 {
+		return 0
+	}
+	tail := t.options.Reusable[index]
+	if tail.Offset < floor || tail.Offset+tail.Length != t.fileEnd {
+		return 0
+	}
+	for i := 0; i < t.allocated; i++ {
+		w := *t.writeAt(i)
+		if w.Offset >= 0 && uint64(w.Offset)+uint64(w.Length) > tail.Offset {
+			return 0
+		}
+	}
+	t.reuseEdits = append(t.reuseEdits, ReuseEdit{Index: uint32(index), Before: tail})
+	t.options.Reusable[index] = FreeExtent{
+		Offset: tail.Offset, RetiredGeneration: tail.RetiredGeneration,
+	}
+	if t.options.ReusableIndex != nil &&
+		!t.options.ReusableIndex.Update(t.options.Reusable, index) {
+		t.options.Reusable[index] = tail
+		t.reuseEdits = t.reuseEdits[:len(t.reuseEdits)-1]
+		return 0
+	}
+	t.fileEnd = tail.Offset
+	return tail.Length
 }
 
 // NextLogicalID returns the prospective logical high-water mark.

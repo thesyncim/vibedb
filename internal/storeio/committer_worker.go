@@ -265,6 +265,7 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 			return
 		}
 		if latest.rootGeneration != 0 {
+			c.slotFileEnd[rootSlot].Store(latest.rootFileEnd)
 			c.nextRootSlot.Store(rootSlot ^ 1)
 			fallback := c.durable.Load()
 			if fallback == 0 {
@@ -671,6 +672,7 @@ func (c *Committer) release(batch *Batch) {
 	batch.bufferIndexes = batch.bufferIndexes[:0]
 	batch.root = Write{}
 	batch.rootGeneration = 0
+	batch.rootFileEnd = 0
 	batch.journal = Write{}
 	batch.journalSequence = 0
 	batch.journalSlot = 0

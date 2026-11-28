@@ -2411,7 +2411,13 @@ func (c *Collection) buildPrimaryBatchLeaf(
 		}
 		image = encoded
 	}
-	if (leaf.docDelta < 0 || len(final) < stripe.Len()) && len(final) > 0 && c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
+	if len(final) == 0 && stripe.Len() > 0 && c.primaryEmptyCount < primaryLeafEmptyReclaimBudgetPerFold {
+		slot := c.primaryEmptyCount
+		if key, ok := stripe.AppendKey(c.primaryEmptyKeys[slot][:0], 0); ok && len(key) > 0 {
+			c.primaryEmptyKeys[slot] = key
+			c.primaryEmptyCount++
+		}
+	} else if (leaf.docDelta < 0 || len(final) < stripe.Len()) && len(final) > 0 && c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
 		if hdr, _, hdrErr := storeio.OpenPage(image); hdrErr == nil &&
 			primaryLeafIsUnderfilled(len(final), int(hdr.PayloadLength), len(image)) {
 			c.recordUnderfilledPrimaryLeafLocked(final[0].Key)
