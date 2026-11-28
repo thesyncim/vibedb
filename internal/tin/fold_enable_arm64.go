@@ -8,4 +8,5 @@ func init() {
 	foldASCIIImpl = foldASCIIWide
 	foldASCIIBytesImpl = foldASCIIWideBytes
 	bm25Impl = bm25Wide
+	simdPostingsEnabled = true
 }

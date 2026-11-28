@@ -9,8 +9,70 @@ package tin
 // offers no wider integer lanes). So the scalar spelling stands alone —
 // no dispatch, no dead kernel. See BenchmarkIntersectScalar; re-measure
 // before reviving a wide path.
+// gallopIntersectRatio selects exponential galloping search over linear merge
+// when one sorted list is at least 16x longer than the other.
+const gallopIntersectRatio = 16
+
 func intersectInto(a, b []DocID, out []DocID) []DocID {
+	na, nb := len(a), len(b)
+	if na == 0 || nb == 0 {
+		return out
+	}
+	if nb >= gallopIntersectRatio*na {
+		return intersectGallop(a, b, out)
+	}
+	if na >= gallopIntersectRatio*nb {
+		return intersectGallop(b, a, out)
+	}
 	return intersectScalar(a, b, out)
+}
+
+// intersectGallop intersects short sorted slice small against much longer
+// sorted slice large using exponential galloping + binary search. Safe even
+// when out aliases small or large because the write cursor never overtakes
+// the read cursor in either input.
+func intersectGallop(small, large []DocID, out []DocID) []DocID {
+	j, nl := 0, len(large)
+	for _, target := range small {
+		if j >= nl {
+			break
+		}
+		if large[j] > target {
+			continue
+		}
+		if large[j] == target {
+			out = append(out, target)
+			j++
+			continue
+		}
+		// Exponential gallop forward from j to bracket target (overflow-safe on 32-bit).
+		step := 1
+		lo := j
+		for step < nl-lo && large[lo+step] < target {
+			lo += step
+			step <<= 1
+		}
+		hi := nl
+		if step < nl-lo {
+			hi = lo + step
+		}
+		// Binary search in [lo+1, hi).
+		lo++
+		for lo < hi {
+			m := lo + (hi-lo)/2
+			if large[m] < target {
+				lo = m + 1
+			} else {
+				hi = m
+			}
+		}
+		j = lo
+		if j < nl && large[j] == target {
+			out = append(out, target)
+			j++
+		}
+	}
+	return out
 }
 
 // intersectScalar intersects two sorted lists into out. out may alias a

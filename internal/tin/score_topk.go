@@ -155,6 +155,8 @@ func (ix *Index) scoreSealedTopK(s *sealedPostings, idfV, avg, boost float64, to
 	var lbase uint64
 	var lkey uint32
 	lok := false
+	var deltas [sealedBlockRows]uint32
+	var cnts [sealedBlockRows]uint32
 	for b := range s.blk {
 		bl := &s.blk[b]
 		rows := int(bl.rows)
@@ -164,22 +166,17 @@ func (ix *Index) scoreSealedTopK(s *sealedPostings, idfV, avg, boost float64, to
 			blockSkippable(idfV, avg, boost, float64(uint64(1)<<bl.cntW-1), ix.minDocLen, h[0].Score) {
 			continue
 		}
-		idR := packReaderAt(s.ids, bl.idOff)
-		cntR := packReaderAt(s.cnts, bl.cntOff)
-		id := DocID(s.first[b])
 		base := len(ids)
-		// Stores by index into one bulk extension per block: the
-		// decode loop carries no append bounds checks.
 		ids = extendN(ids, rows)
 		tf = extendN(tf[:0], rows)
 		dl = extendN(dl[:0], rows)
-		for k := 0; k < rows; k++ {
-			if k > 0 {
-				id += DocID(idR.next(bl.idW))
-			}
-			c := cntR.next(bl.cntW)
-			ids[base+k] = id
-			tf[k] = float64(c)
+		if rows > 1 {
+			unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+		}
+		prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], ids[base:base+rows])
+		unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts[:rows])
+		u32ToF64(cnts[:rows], tf)
+		for k, id := range ids[base : base+rows] {
 			key := uint32(uint64(id) >> 32)
 			slot := uint64(id) & 0xffffffff
 			if lok && key == lkey {
