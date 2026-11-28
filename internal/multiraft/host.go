@@ -150,6 +150,11 @@ type Limits struct {
 	MaxOutboxItems  int
 	MaxOutboxBytes  int64
 	MaxPendingTicks int
+	// IdleQuiescenceTicks controls how many consecutive idle logical ticks a
+	// fully caught-up group must observe before entering idle quiescence and
+	// skipping periodic tick fanout. Zero selects DefaultIdleQuiescenceTicks;
+	// negative values (IdleQuiescenceDisabled) disable idle quiescence.
+	IdleQuiescenceTicks int
 }
 
 // ProgressKind identifies the one scheduler operation attempted by RunOne.
@@ -476,6 +481,17 @@ type groupState struct {
 	schemaTransitionFenced bool
 	trackedLeaderTerm      uint64
 	commitMetrics          raftmodel.CommitMetrics
+	activeIdx              int
+	idleQuiescent          bool
+	idleTicks              int
+	idleLastCommit         uint64
+	idleLastApplied        uint64
+	idleLastTerm           uint64
+	idleLastLeader         uint64
+	idleHeartbeatAge       int
+	idleReadIndexPending   int
+	idleReadIndexTerm      uint64
+	idleReadIndexLeader    uint64
 }
 
 type outboundItem struct {
@@ -533,8 +549,13 @@ type Host struct {
 	limits       Limits
 	groups       map[raftmember.GroupKey]*groupState
 	order        []*groupState
+	activeOrder  []*groupState
 	runnable     []*groupState
 	runnableHead int
+
+	quiescenceTicks  int
+	quiescentGroups  int
+	activeGroupCount atomic.Int32
 
 	queueItems  int
 	queueBytes  int64
@@ -606,9 +627,10 @@ func newHost(
 		return nil, err
 	}
 	host := &Host{
-		limits: limits,
-		groups: make(map[raftmember.GroupKey]*groupState),
-		settle: settle, serving: serving,
+		limits:          limits,
+		groups:          make(map[raftmember.GroupKey]*groupState),
+		quiescenceTicks: resolveIdleQuiescenceTicks(limits.IdleQuiescenceTicks),
+		settle:          settle, serving: serving,
 		asyncNotify: make(chan struct{}, 1),
 	}
 	if serving.Settle != nil {
@@ -681,6 +703,7 @@ func (host *Host) addRuntime(runtime memberRuntime) error {
 				host.groups[key] = &groupState{
 					key: key, memberID: identity.MemberID, sourceOwner: owner,
 					sourceToken: sourceToken, sourceClaimed: true, retiring: true,
+					activeIdx: -1,
 				}
 				host.order = append(host.order, host.groups[key])
 			}
@@ -691,12 +714,14 @@ func (host *Host) addRuntime(runtime memberRuntime) error {
 		key: key, identity: identity, memberID: identity.MemberID, runtime: runtime,
 		sourceOwner: owner, sourceToken: sourceToken,
 		sourceClaimed: host.serving.ClaimSource != nil,
+		activeIdx:     -1,
 	}
 	if provider, ok := runtime.(commitMetricsRuntime); ok {
 		group.commitMetrics = provider.CommitMetrics()
 	}
 	host.groups[key] = group
 	host.order = append(host.order, group)
+	host.addToActive(group)
 	host.snapshotRev++
 	if pipelined, ok := runtime.(pipelinedRuntime); ok && pipelined.Pipelined() {
 		pipelined.SetPipelinedWake(func() { host.signalAsync(group) })
@@ -748,6 +773,7 @@ func (host *Host) WakePipelined() {
 		// edge, so a racing append completion cannot be lost.
 		group.asyncQueued.Store(false)
 		if group.runtime != nil && group.failure == nil && !group.retiring {
+			host.recordActivity(group)
 			host.wake(group)
 		}
 		group = next
@@ -799,6 +825,13 @@ func (host *Host) Remove(key raftmember.GroupKey) error {
 		}
 		host.finishTrackedGroup(group, ProposalGroupRemoved)
 		group.retiring = true
+		host.removeFromActive(group)
+		if group.idleQuiescent {
+			group.idleQuiescent = false
+			if host.quiescentGroups > 0 {
+				host.quiescentGroups--
+			}
+		}
 		host.snapshotRev++
 	}
 	if group.runtime != nil {
@@ -898,6 +931,25 @@ func (host *Host) measureInbound(group *groupState, message *pb.Message) (int, e
 }
 
 func (host *Host) enqueueOwnedMessage(group *groupState, message *pb.Message, size int) {
+	if group.idleQuiescent {
+		// Once quiescent, any incoming message un-quiesces immediately except a
+		// trailing same-term empty-context MsgHeartbeatResp on a quiescent
+		// leader (the reply to the leader's own final pre-quiescence heartbeat).
+		// Even that reply is still stepped into RawNode via host.wake(group).
+		if !(group.idleLastLeader == group.memberID &&
+			message.GetType() == pb.MsgHeartbeatResp &&
+			len(message.GetContext()) == 0 &&
+			group.idleLastTerm != 0 &&
+			message.GetTerm() == group.idleLastTerm) {
+			host.recordActivity(group)
+		}
+	} else if isIdleKeepaliveMessage(group, message) {
+		if message.GetType() == pb.MsgHeartbeat {
+			group.idleHeartbeatAge = 0
+		}
+	} else {
+		host.recordActivity(group)
+	}
 	group.messages.push(queuedMessage{message: message, size: int64(size)})
 	host.chargeInput(group, int64(size))
 	host.wake(group)
@@ -950,6 +1002,7 @@ func (host *Host) enqueueProposal(
 		data: append([]byte(nil), data...), token: token, tracked: tracked,
 	})
 	host.chargeInput(group, int64(len(data)))
+	host.recordActivity(group)
 	host.wake(group)
 	return nil
 }
@@ -1013,6 +1066,7 @@ func (host *Host) adoptAuthorityMessage(
 	owned := *message
 	group.messages.push(queuedMessage{authority: &owned, authoritySource: source, size: int64(size)})
 	host.chargeInput(group, int64(size))
+	host.recordActivity(group)
 	host.wake(group)
 	return nil
 }
@@ -1032,6 +1086,7 @@ func (host *Host) StartReadAuthorityRound(key raftmember.GroupKey) error {
 	if err := runtime.StartReadAuthorityRound(); err != nil {
 		return err
 	}
+	host.recordActivity(group)
 	host.wake(group)
 	return nil
 }
@@ -1053,6 +1108,7 @@ func (host *Host) EnsureReadAuthorityRound(key raftmember.GroupKey) error {
 		return err
 	}
 	if pending, ok := runtime.(authorityOutboundPendingRuntime); !ok || pending.AuthorityOutboundPending() {
+		host.recordActivity(group)
 		host.wake(group)
 	}
 	return nil
@@ -1397,11 +1453,13 @@ func (host *Host) offerPointReadAuthority(group *groupState) bool {
 		// non-destructive pending probe the serialized Owner must receive a
 		// conservative wake after a successful Ensure. Signal the coalesced
 		// async edge as well so a sleeping scheduler observes that wake.
+		host.recordActivity(group)
 		host.wake(group)
 		host.signalAsync(group)
 		return true
 	}
 	if pending.AuthorityOutboundPending() {
+		host.recordActivity(group)
 		host.wake(group)
 		host.signalAsync(group)
 	}
@@ -1423,6 +1481,7 @@ func (host *Host) ProposeControl(key raftmember.GroupKey, data []byte) error {
 	if len(data) > raftmodel.MaxProposalBytes {
 		return fmt.Errorf("%w: proposal exceeds bound", raftmodel.ErrAdmissionBound)
 	}
+	host.recordActivity(group)
 	err = group.runtime.Propose(data)
 	host.finishDirectControl(group, err)
 	return err
@@ -1437,6 +1496,7 @@ func (host *Host) ProposeConfChange(key raftmember.GroupKey, change pb.ConfChang
 	if err != nil {
 		return err
 	}
+	host.recordActivity(group)
 	err = group.runtime.ProposeConfChange(change)
 	host.finishDirectControl(group, err)
 	return err
@@ -1449,7 +1509,15 @@ func (host *Host) ReadIndex(key raftmember.GroupKey, context []byte) error {
 	if err != nil {
 		return err
 	}
+	host.recordActivity(group)
 	err = group.runtime.ReadIndex(context)
+	if err == nil {
+		group.idleReadIndexPending++
+		if status, statusErr := group.runtime.Status(); statusErr == nil {
+			group.idleReadIndexTerm = status.Term
+			group.idleReadIndexLeader = status.LeaderID
+		}
+	}
 	host.finishDirectControl(group, err)
 	return err
 }
@@ -1587,6 +1655,7 @@ func (host *Host) PrepareLeaderTransfer(
 	guard, err := group.runtime.PrepareLeaderTransfer(transferee)
 	host.finishDirectControl(group, err)
 	if err == nil {
+		host.recordActivity(group)
 		host.wake(group)
 	}
 	return guard, err
@@ -1627,6 +1696,7 @@ func (host *Host) TransferLeader(
 		// through its separate narrow lifecycle path.
 		return ErrGroupBusy
 	}
+	host.recordActivity(group)
 	err = group.runtime.TransferLeader(guard)
 	host.finishDirectControl(group, err)
 	if err == nil {
@@ -1645,6 +1715,7 @@ func (host *Host) CancelLeaderTransfer(
 	if err != nil {
 		return err
 	}
+	host.recordActivity(group)
 	err = group.runtime.CancelLeaderTransfer(guard)
 	host.finishDirectControl(group, err)
 	return err
@@ -1674,7 +1745,9 @@ func (host *Host) finishDirectControl(group *groupState, controlErr error) {
 }
 
 // RequestTick retains one exact logical tick. Tick debt is bounded, counted as
-// queue items, and serviced one tick per scheduling turn.
+// queue items, and serviced one tick per scheduling turn. An idle-quiescent
+// group skips ticking without error until substantive activity or WakeGroup
+// resumes it.
 func (host *Host) RequestTick(key raftmember.GroupKey) error {
 	group, err := host.lookup(key)
 	if err != nil {
@@ -1682,6 +1755,9 @@ func (host *Host) RequestTick(key raftmember.GroupKey) error {
 	}
 	if group.schemaQuiescing {
 		return ErrGroupBusy
+	}
+	if group.idleQuiescent {
+		return nil
 	}
 	if group.ticks >= host.limits.MaxPendingTicks {
 		return ErrQueueFull
@@ -1747,6 +1823,13 @@ func (host *Host) QuiesceSQLGeneration(key raftmember.GroupKey) error {
 	}
 	group.schemaQuiesced = true
 	group.runnable = false
+	host.removeFromActive(group)
+	if group.idleQuiescent {
+		group.idleQuiescent = false
+		if host.quiescentGroups > 0 {
+			host.quiescentGroups--
+		}
+	}
 	host.snapshotRev++
 	return nil
 }
@@ -1792,6 +1875,8 @@ func (host *Host) InstallSQLGeneration(
 	group.schemaQuiesced = false
 	group.schemaQuiescing = false
 	group.schemaTransitionFenced = false
+	host.addToActive(group)
+	host.recordActivity(group)
 	host.snapshotRev++
 	host.wake(group)
 	return nil
@@ -1812,6 +1897,7 @@ func (host *Host) RequestCampaign(key raftmember.GroupKey) error {
 	}
 	group.campaigns++
 	host.chargeInput(group, 0)
+	host.recordActivity(group)
 	host.wake(group)
 	return nil
 }
@@ -2033,6 +2119,17 @@ func (host *Host) RunOne() (Progress, bool, error) {
 				ReadOutcomes: ready.ReadOutcomes,
 			}
 			host.observeCommitProgress(group, &progress)
+			if len(ready.ReadOutcomes) != 0 {
+				if len(ready.ReadOutcomes) >= group.idleReadIndexPending {
+					group.idleReadIndexPending = 0
+				} else {
+					group.idleReadIndexPending -= len(ready.ReadOutcomes)
+				}
+				host.recordActivity(group)
+			} else if ready.Applied.Len() != 0 || ready.ProposalCount != 0 ||
+				progress.CommitAdvancements != 0 || progress.CommittedEntries != 0 {
+				host.recordActivity(group)
+			}
 			return progress, true, nil
 		}
 		if group.lateJoinUsed {
@@ -2045,6 +2142,7 @@ func (host *Host) RunOne() (Progress, bool, error) {
 
 		progress, consumed, inputErr := host.runInput(group)
 		if !consumed {
+			host.maybeEnterIdleQuiescence(group)
 			continue
 		}
 		if errors.Is(inputErr, raftmember.ErrRuntimeFailed) || errors.Is(inputErr, raftmember.ErrRuntimeClosed) {
@@ -2195,6 +2293,17 @@ func (host *Host) purgeGroup(group *groupState) {
 	group.items = 0
 	group.bytes = 0
 	group.runnable = false
+	group.idleTicks = 0
+	group.idleReadIndexPending = 0
+	group.idleReadIndexTerm = 0
+	group.idleReadIndexLeader = 0
+	host.removeFromActive(group)
+	if group.idleQuiescent {
+		group.idleQuiescent = false
+		if host.quiescentGroups > 0 {
+			host.quiescentGroups--
+		}
+	}
 }
 
 func (host *Host) runInput(group *groupState) (result Progress, consumed bool, resultErr error) {
@@ -2384,6 +2493,9 @@ func (host *Host) runInputBounded(
 			if errors.Is(tickErr, raftmember.ErrAuthorityElectionBlocked) {
 				tickErr = nil
 			}
+			if tickErr == nil {
+				host.noteIdleTick(group)
+			}
 			return progress, true, tickErr
 		case inputCampaign:
 			if group.campaigns == 0 {
@@ -2393,6 +2505,7 @@ func (host *Host) runInputBounded(
 			host.releaseInput(group, 0)
 			group.nextClass = (class + 1) % inputClassCount
 			progress.Kind = ProgressCampaign
+			host.recordActivity(group)
 			return progress, true, group.runtime.Campaign()
 		}
 	}
@@ -2540,7 +2653,17 @@ func (host *Host) clearQueues() {
 		group.campaigns = 0
 		group.items = 0
 		group.bytes = 0
+		group.activeIdx = -1
+		group.idleQuiescent = false
+		group.idleTicks = 0
+		group.idleReadIndexPending = 0
+		group.idleReadIndexTerm = 0
+		group.idleReadIndexLeader = 0
 	}
+	clear(host.activeOrder)
+	host.activeOrder = nil
+	host.activeGroupCount.Store(0)
+	host.quiescentGroups = 0
 	host.queueItems = 0
 	host.queueBytes = 0
 	host.outbox.clear()
