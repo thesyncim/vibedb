@@ -47,9 +47,10 @@ const (
 	msgDataRow         = 'D'
 	msgEmptyQuery      = 'I'
 	msgErrorResponse   = 'E'
-	msgNoData          = 'n'
-	msgNoticeResponse  = 'N'
-	msgParameterDesc   = 't'
+	msgNoData               = 'n'
+	msgNoticeResponse       = 'N'
+	msgNotificationResponse = 'A'
+	msgParameterDesc        = 't'
 	msgParameterStatus = 'S'
 	msgParseComplete   = '1'
 	msgPortalSuspended = 's'
@@ -109,6 +110,7 @@ const (
 	oidJSON    = 114
 	oidJSONB   = 3802
 	oidNumeric = 1700
+	oidVoid    = 2278
 )
 
 // Limits. Every one of these bounds an allocation that a remote peer would

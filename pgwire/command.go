@@ -67,6 +67,10 @@ const (
 	kindShow
 	kindDiscard
 	kindCopy
+	kindListen
+	kindUnlisten
+	kindNotify
+	kindPGNotify
 	// kindUnknown is a leading token that is not a statement keyword at all,
 	// which is a syntax error rather than a missing feature.
 	kindUnknown
@@ -96,10 +100,6 @@ var unsupportedStatements = map[string]string{
 	"DECLARE": "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
 	"FETCH":   "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
 	"MOVE":    "cursors are not supported: the extended query protocol's portals are the row-at-a-time mechanism here",
-
-	"LISTEN":   "asynchronous notification is not supported",
-	"NOTIFY":   "asynchronous notification is not supported",
-	"UNLISTEN": "asynchronous notification is not supported",
 
 	"LOCK": "there is no lock manager: readers never block and there is nothing to lock against",
 	"CALL": "there are no stored procedures",
@@ -173,6 +173,12 @@ func classifyCancelable(
 		return kindDiscard, "", nil
 	case strings.EqualFold(word, "COPY"):
 		return kindCopy, "", nil
+	case strings.EqualFold(word, "LISTEN"):
+		return kindListen, "", nil
+	case strings.EqualFold(word, "UNLISTEN"):
+		return kindUnlisten, "", nil
+	case strings.EqualFold(word, "NOTIFY"):
+		return kindNotify, "", nil
 	}
 	// Preserve the protocol taxonomy for callers that inspect classification,
 	// while still handing the statement to the shared SQL front end. That front

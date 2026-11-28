@@ -120,6 +120,7 @@ var (
 	typeVarchar = columnType{oid: oidVarchar, size: -1}
 	typeName    = columnType{oid: oidName, size: 64}
 	typeBPChar  = columnType{oid: oidBPChar, size: -1}
+	typeVoid    = columnType{oid: oidVoid, size: 4}
 )
 
 // A column is one entry in a RowDescription.

@@ -184,6 +184,7 @@ type Server struct {
 	backend          Backend
 	opts             Options
 	stmtStats        *stmtStatsRegistry
+	notifyHub        *notifyHub
 
 	mu            sync.Mutex
 	sessions      map[int32]*session
@@ -299,6 +300,7 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		backend:   backend,
 		opts:      opts,
 		stmtStats: newStmtStatsRegistry(opts.MaxStatementStats),
+		notifyHub: newNotifyHub(),
 		sessions:  map[int32]*session{},
 		conns:     map[net.Conn]struct{}{},
 		listeners: map[net.Listener]struct{}{},
