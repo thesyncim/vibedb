@@ -56,6 +56,8 @@ const (
 	// document bound. Keep primaryKeyReadMarker on its original grammar so
 	// zero-bound candidate requests remain byte-for-byte compatible.
 	primaryKeyReadExtendedMarker = 0xe5
+	ftsStatsMarker               = 0xe6
+	ftsGlobalScoreMarker         = 0xe7
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -144,6 +146,10 @@ var errBadRowBatch = errors.New("shardservice: frame carries an invalid row batc
 var errBadExchange = errors.New("shardservice: frame carries an invalid exchange command")
 
 var errBadRepartition = errors.New("shardservice: frame carries an invalid repartition producer")
+
+var errBadFTSStats = errors.New("shardservice: frame carries an invalid FTS stats request or reply")
+
+var errBadFTSGlobalScore = errors.New("shardservice: frame carries an invalid FTS global score request")
 
 // errNegativeDuration reports a request deadline encoded as a negative
 // duration.
@@ -975,6 +981,24 @@ func ValidateRequest(req *ShardRequest) error {
 			req.MaxResultBytes == 0)) {
 		return errBadRowBatch
 	}
+	if !req.FTSStats.canonical() || (req.FTSStats.present() &&
+		(req.SQL != "" || len(req.Params) != 0 || len(req.ParamTypes) != 0 ||
+			req.ExecutionMode != ExecutionReadOnly || mutationCapture ||
+			req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
+			req.PrimaryKeyRead.present() || req.PartialAggregate ||
+			req.RowBatch.present() || req.Repartition.present() ||
+			req.Exchange.present() || req.Transaction.Operation != TransactionNone ||
+			req.FTSGlobalScore.present())) {
+		return errBadFTSStats
+	}
+	if !req.FTSGlobalScore.canonical() || (req.FTSGlobalScore.present() &&
+		(req.SQL == "" || req.ExecutionMode != ExecutionReadOnly || mutationCapture ||
+			req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
+			req.PartialAggregate || req.RowBatch.present() ||
+			req.Repartition.present() || req.Exchange.present() ||
+			req.Transaction.Operation != TransactionNone || req.FTSStats.present())) {
+		return errBadFTSGlobalScore
+	}
 	if req.HasMinPosition {
 		if err := req.MinPosition.Validate(); err != nil {
 			return err
@@ -1141,6 +1165,31 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 	}
 	if len(req.ParamTypes) != 0 {
 		if err := add(1 + 4 + len(req.ParamTypes)); err != nil {
+			return 0, err
+		}
+	}
+	if req.FTSStats.present() {
+		if err := add(1 + 4); err != nil {
+			return 0, err
+		}
+		if err := addString(req.FTSStats.Table); err != nil {
+			return 0, err
+		}
+		if err := addString(req.FTSStats.Path); err != nil {
+			return 0, err
+		}
+		if err := addString(req.FTSStats.Query); err != nil {
+			return 0, err
+		}
+	}
+	if req.FTSGlobalScore.present() {
+		if err := add(1 + 1 + 4 + 4 + 4 + len(req.FTSGlobalScore.ScoreCols)*4); err != nil {
+			return 0, err
+		}
+		if err := addString(req.FTSGlobalScore.Query); err != nil {
+			return 0, err
+		}
+		if err := addBytes(req.FTSGlobalScore.GlobalStats); err != nil {
 			return 0, err
 		}
 	}
@@ -1759,6 +1808,35 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 	if req.MutationImageCapture {
 		e.u8(mutationImageMarker)
 	}
+	if req.FTSStats.present() {
+		e.u8(ftsStatsMarker)
+		e.str(req.FTSStats.Table)
+		e.str(req.FTSStats.Path)
+		e.str(req.FTSStats.Query)
+		e.u32(req.FTSStats.ShardID)
+	}
+	if req.FTSGlobalScore.present() {
+		e.u8(ftsGlobalScoreMarker)
+		var flags uint8
+		if req.FTSGlobalScore.StripTextCol {
+			flags |= 1 << 0
+		}
+		if req.FTSGlobalScore.OrderByScore {
+			flags |= 1 << 1
+		}
+		if req.FTSGlobalScore.ScoreAsc {
+			flags |= 1 << 2
+		}
+		e.u8(flags)
+		e.u32(uint32(req.FTSGlobalScore.TextCol))
+		e.u32(req.FTSGlobalScore.TopK)
+		e.u32(uint32(len(req.FTSGlobalScore.ScoreCols)))
+		for _, c := range req.FTSGlobalScore.ScoreCols {
+			e.u32(uint32(c))
+		}
+		e.str(req.FTSGlobalScore.Query)
+		e.bytes(req.FTSGlobalScore.GlobalStats)
+	}
 	return e.err
 }
 
@@ -1985,6 +2063,40 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		d.u8()
 		req.MutationImageCapture = true
 	}
+	if len(d.b) != 0 && d.b[0] == ftsStatsMarker {
+		d.u8()
+		req.FTSStats.Table = d.str()
+		req.FTSStats.Path = d.str()
+		req.FTSStats.Query = d.str()
+		req.FTSStats.ShardID = d.u32()
+		if d.bad() || !req.FTSStats.present() || !req.FTSStats.canonical() {
+			return errBadFTSStats
+		}
+	}
+	if len(d.b) != 0 && d.b[0] == ftsGlobalScoreMarker {
+		d.u8()
+		flags := d.u8()
+		if flags&^0x07 != 0 {
+			return errBadFTSGlobalScore
+		}
+		req.FTSGlobalScore.StripTextCol = flags&(1<<0) != 0
+		req.FTSGlobalScore.OrderByScore = flags&(1<<1) != 0
+		req.FTSGlobalScore.ScoreAsc = flags&(1<<2) != 0
+		req.FTSGlobalScore.TextCol = int32(d.u32())
+		req.FTSGlobalScore.TopK = d.u32()
+		count := d.count(4, maxColumns)
+		if count > 0 {
+			req.FTSGlobalScore.ScoreCols = make([]int32, count)
+			for i := range req.FTSGlobalScore.ScoreCols {
+				req.FTSGlobalScore.ScoreCols[i] = int32(d.u32())
+			}
+		}
+		req.FTSGlobalScore.Query = d.str()
+		req.FTSGlobalScore.GlobalStats = d.slice()
+		if d.bad() || !req.FTSGlobalScore.present() || !req.FTSGlobalScore.canonical() {
+			return errBadFTSGlobalScore
+		}
+	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture
 	}
@@ -2038,6 +2150,24 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			req.Transaction.Operation != TransactionNone || req.MaxRows == 0 ||
 			req.MaxResultBytes == 0)) {
 		return errBadRowBatch
+	}
+	if !req.FTSStats.canonical() || (req.FTSStats.present() &&
+		(req.SQL != "" || len(req.Params) != 0 || len(req.ParamTypes) != 0 ||
+			req.ExecutionMode != ExecutionReadOnly || mutationCapture ||
+			req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
+			req.PrimaryKeyRead.present() || req.PartialAggregate ||
+			req.RowBatch.present() || req.Repartition.present() ||
+			req.Exchange.present() || req.Transaction.Operation != TransactionNone ||
+			req.FTSGlobalScore.present())) {
+		return errBadFTSStats
+	}
+	if !req.FTSGlobalScore.canonical() || (req.FTSGlobalScore.present() &&
+		(req.SQL == "" || req.ExecutionMode != ExecutionReadOnly || mutationCapture ||
+			req.DocumentScan.present() || req.GlobalIndexLookup.present() ||
+			req.PartialAggregate || req.RowBatch.present() ||
+			req.Repartition.present() || req.Exchange.present() ||
+			req.Transaction.Operation != TransactionNone || req.FTSStats.present())) {
+		return errBadFTSGlobalScore
 	}
 	return nil
 }

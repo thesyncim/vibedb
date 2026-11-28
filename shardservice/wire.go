@@ -170,6 +170,64 @@ func (r DocumentScanRequest) canonical() bool {
 		bytes.IndexByte(r.Relation, 0) < 0 && len(r.After) <= maxFrameBody
 }
 
+// FTSStatsRequest asks a shard to collect exact shard-local BM25 corpus
+// statistics (tin.ShardStats) for (Table, Path, Query) over its local snapshot.
+type FTSStatsRequest struct {
+	Table   string
+	Path    string
+	Query   string
+	ShardID uint32
+}
+
+func (r FTSStatsRequest) present() bool { return r.Table != "" }
+
+func (r FTSStatsRequest) canonical() bool {
+	if !r.present() {
+		return r.Path == "" && r.Query == "" && r.ShardID == 0
+	}
+	return len(r.Table) <= 1<<16-1 && utf8.ValidString(r.Table) &&
+		len(r.Path) > 0 && len(r.Path) <= 1<<16-1 && r.Path[0] == '/' && utf8.ValidString(r.Path) &&
+		len(r.Query) <= maxFrameBody && utf8.ValidString(r.Query)
+}
+
+// FTSGlobalScoreRequest instructs the shard to score matching rows from its SQL
+// query under exact cluster-wide tin.GlobalStats, populate ScoreCols, optionally
+// sort/prune to TopK, and optionally strip the hidden TextCol.
+type FTSGlobalScoreRequest struct {
+	Query        string
+	GlobalStats  []byte
+	ScoreCols    []int32
+	TextCol      int32
+	StripTextCol bool
+	OrderByScore bool
+	ScoreAsc     bool
+	TopK         uint32
+}
+
+func (r FTSGlobalScoreRequest) present() bool { return len(r.GlobalStats) != 0 }
+
+func (r FTSGlobalScoreRequest) canonical() bool {
+	if !r.present() {
+		return r.Query == "" && len(r.ScoreCols) == 0 && r.TextCol == 0 &&
+			!r.StripTextCol && !r.OrderByScore && !r.ScoreAsc && r.TopK == 0
+	}
+	if len(r.GlobalStats) > maxFrameBody || len(r.Query) > maxFrameBody || !utf8.ValidString(r.Query) {
+		return false
+	}
+	if r.TextCol < 0 || len(r.ScoreCols) > maxColumns {
+		return false
+	}
+	for _, c := range r.ScoreCols {
+		if c < 0 {
+			return false
+		}
+	}
+	if (r.TopK > 0 || r.ScoreAsc) && !r.OrderByScore {
+		return false
+	}
+	return true
+}
+
 func (r PrimaryKeyReadRequest) present() bool {
 	return len(r.PrimaryPath) != 0 || len(r.Keys) != 0
 }
@@ -593,6 +651,12 @@ type ShardRequest struct {
 	// Transaction selects the transaction path. Its zero value is absent and
 	// preserves the ordinary autocommit encoding and execution path.
 	Transaction TransactionRequest
+
+	// FTSStats selects Phase-1 distributed full-text BM25 statistics collection.
+	FTSStats FTSStatsRequest
+	// FTSGlobalScore selects Phase-2 distributed full-text global BM25 scoring
+	// and optional Top-K pruning on the shard.
+	FTSGlobalScore FTSGlobalScoreRequest
 }
 
 func (r *ShardRequest) mutationCapturePresent() bool {

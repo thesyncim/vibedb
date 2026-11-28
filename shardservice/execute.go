@@ -213,13 +213,14 @@ func sealedRequestCapability(request *ShardRequest) (serviceauthz.Capability, bo
 	if request.mutationCapturePresent() {
 		return serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite, true
 	}
-	if request.Exchange.present() || request.GlobalIndexLookup.present() || request.DocumentScan.present() {
+	if request.Exchange.present() || request.GlobalIndexLookup.present() || request.DocumentScan.present() || request.FTSStats.present() {
 		return serviceauthz.CapabilityDataRead, true
 	}
 	if request.SQL != "" {
 		capability := serviceauthz.SQLCapability(request.SQL)
 		if request.Repartition.present() || request.PrimaryKeyRead.present() ||
-			request.PartialAggregate || request.RowBatch.present() {
+			request.PartialAggregate || request.RowBatch.present() ||
+			request.FTSGlobalScore.present() {
 			capability |= serviceauthz.CapabilityDataRead
 		}
 		return capability, true
@@ -347,7 +348,8 @@ func (c *shardConn) handleAdmitted(req *ShardRequest, write func(*ShardResponse)
 		return write(classifyError(err))
 	}
 	if req.Transaction.Operation != TransactionNone {
-		if req.GlobalIndexLookup.present() || req.PrimaryKeyRead.present() || req.mutationCapturePresent() || req.DocumentScan.present() {
+		if req.GlobalIndexLookup.present() || req.PrimaryKeyRead.present() || req.mutationCapturePresent() ||
+			req.DocumentScan.present() || req.FTSStats.present() || req.FTSGlobalScore.present() {
 			return write(NewErrorResponse(ErrorMalformedRequest,
 				"shardservice: a transaction command cannot carry an index read envelope"))
 		}
@@ -415,6 +417,9 @@ func (c *shardConn) handleAdmitted(req *ShardRequest, write func(*ShardResponse)
 	}
 	if req.DocumentScan.present() {
 		return write(c.executeDocumentScan(req))
+	}
+	if req.FTSStats.present() {
+		return write(c.executeFTSStats(req))
 	}
 	return c.execute(req, write)
 }
@@ -1589,7 +1594,11 @@ func (c *shardConn) execute(
 		if req.RowBatch.present() {
 			return c.executeQueryBatches(ctx, prep, columns, args, req.PrimaryKeyRead, req.RowBatch, write)
 		}
-		return write(c.executeQuery(ctx, prep, columns, args, req.PrimaryKeyRead))
+		resp := c.executeQuery(ctx, prep, columns, args, req.PrimaryKeyRead)
+		if req.FTSGlobalScore.present() && resp.Kind == ResponseRows {
+			resp = c.applyFTSGlobalScore(req, resp)
+		}
+		return write(resp)
 	}
 	return write(c.executeExec(ctx, prep, args))
 }

@@ -69,6 +69,7 @@ type plan struct {
 	aggHeaders   []string
 	repartition  bool
 	groupLocal   bool
+	fts          *boundFTSPlan
 	physical     *queryplanner.Plan
 	planning     queryplanner.OptimizerStatistics
 }
@@ -263,6 +264,7 @@ func (e *Executor) routeContextCached(
 	pl.aggHeaders = bound.aggHeaders
 	pl.repartition = physicalPlanContains(physical, queryplanner.OpRepartition)
 	pl.groupLocal = bound.groupLocal
+	pl.fts = bound.fts
 	pl.physical = physical
 	pl.planning = planning
 	return pl, nil

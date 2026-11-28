@@ -366,6 +366,7 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 		"DocumentScan": true, "Repartition": true, "PartialAggregate": true,
 		"RowBatch": true, "Exchange": true,
 		"Transaction": true,
+		"FTSStats":    true, "FTSGlobalScore": true,
 	})
 	assertNoPlanField(t, "ShardRequest", reqFields)
 
