@@ -2389,7 +2389,14 @@ func (c *Collection) materializePrimaryParentsOnceLocked() (err error) {
 					copy(page.Bytes(), image)
 					renderErr = page.Stage()
 				}
-				if renderErr == nil && len(records) > 0 && len(records) < stripe.Len() &&
+				if renderErr == nil && len(records) == 0 && stripe.Len() > 0 &&
+					c.primaryEmptyCount < primaryLeafEmptyReclaimBudgetPerFold {
+					slot := c.primaryEmptyCount
+					if key, ok := stripe.AppendKey(c.primaryEmptyKeys[slot][:0], 0); ok && len(key) > 0 {
+						c.primaryEmptyKeys[slot] = key
+						c.primaryEmptyCount++
+					}
+				} else if renderErr == nil && len(records) > 0 && len(records) < stripe.Len() &&
 					c.primaryUnderfilledCount < primaryLeafMergeBudgetPerFold {
 					if hdr, _, hdrErr := storeio.OpenPage(image); hdrErr == nil &&
 						primaryLeafIsUnderfilled(len(records), int(hdr.PayloadLength), len(image)) {

@@ -182,6 +182,7 @@ type Batch struct {
 	bufferIndexes                 []uint32
 	root                          Write
 	rootGeneration                uint64
+	rootFileEnd                   uint64
 	journal                       Write
 	journalSequence               uint64
 	journalSlot                   uint32
@@ -372,6 +373,7 @@ type Committer struct {
 	// deliberately independent of generation parity: a grouped commit can
 	// publish generation N+2 directly over durable generation N.
 	nextRootSlot      atomic.Uint32
+	slotFileEnd       [superblockCopies]atomic.Uint64
 	failure           atomic.Pointer[commitFailure]
 	callbacks         atomic.Pointer[committerCallbacks]
 	frameCache        atomic.Pointer[PageCache]
@@ -980,6 +982,29 @@ func (c *Committer) InitializeRecovery(
 	c.fallback.Store(fallbackGeneration)
 	c.nextRootSlot.Store(uint32(rootSlot ^ 1))
 	return nil
+}
+
+// InitializeRecoveryFileEnd seeds the durable FileEnd for both physical
+// superblock slots after Open recovery so MaxDurableFileEnd never under-reports
+// the alternate slot before it is overwritten.
+func (c *Committer) InitializeRecoveryFileEnd(
+	rootSlot int, rootFileEnd, fallbackFileEnd uint64,
+) {
+	if c == nil || rootSlot < 0 || rootSlot >= superblockCopies {
+		return
+	}
+	c.slotFileEnd[rootSlot].Store(rootFileEnd)
+	c.slotFileEnd[rootSlot^1].Store(fallbackFileEnd)
+}
+
+// MaxDurableFileEnd returns the maximum FileEnd currently persisted across both
+// physical superblock slots. Truncating the backing file to at least this value
+// preserves both the selected root and the alternate recovery fallback.
+func (c *Committer) MaxDurableFileEnd() uint64 {
+	if c == nil {
+		return 0
+	}
+	return max(c.slotFileEnd[0].Load(), c.slotFileEnd[1].Load())
 }
 
 // Wait blocks until generation is durable and its owner lifecycle callback has

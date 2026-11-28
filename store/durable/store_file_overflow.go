@@ -196,6 +196,18 @@ func (c *Collection) admitBufferedPrimaryOverflowChain(
 func (c *Collection) stagePrimaryOverflowChain(
 	tx *storeio.WriteTransaction, value []byte, generation uint64,
 ) (storeio.PageRef, error) {
+	return c.stagePrimaryOverflowChainWithPlacement(tx, value, generation, false)
+}
+
+func (c *Collection) stagePrimaryOverflowChainLow(
+	tx *storeio.WriteTransaction, value []byte, generation uint64,
+) (storeio.PageRef, error) {
+	return c.stagePrimaryOverflowChainWithPlacement(tx, value, generation, true)
+}
+
+func (c *Collection) stagePrimaryOverflowChainWithPlacement(
+	tx *storeio.WriteTransaction, value []byte, generation uint64, lowEnd bool,
+) (storeio.PageRef, error) {
 	quantum := uint32(c.options.PageSize)
 	maxExtent := uint32(c.options.MaxPageSize)
 	perPage := int(maxExtent) - primaryOverflowPageOverhead
@@ -217,7 +229,15 @@ func (c *Collection) stagePrimaryOverflowChain(
 		if extent < quantum {
 			extent = quantum
 		}
-		page, err := tx.Allocate(storeio.PageOverflow, extent, 0)
+		var (
+			page storeio.TransactionPage
+			err  error
+		)
+		if lowEnd {
+			page, err = tx.AllocateLow(storeio.PageOverflow, extent, 0)
+		} else {
+			page, err = tx.Allocate(storeio.PageOverflow, extent, 0)
+		}
 		if err != nil {
 			return storeio.PageRef{}, err
 		}

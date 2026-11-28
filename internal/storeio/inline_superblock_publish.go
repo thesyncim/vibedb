@@ -28,6 +28,7 @@ func (b *Batch) SetInlineSuperblock(root InlineSuperblock) error {
 	b.root.Offset = offset
 	b.root.Length = root.PageSize
 	b.rootGeneration = root.Generation
+	b.rootFileEnd = root.FileEnd
 	return nil
 }
 

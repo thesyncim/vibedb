@@ -274,6 +274,16 @@ func openCollection(
 		_ = collection.closeResources()
 		return nil, err
 	}
+	fallbackFileEnd := inline.FileEnd
+	if info, statErr := file.Stat(); statErr == nil && info.Size() > 0 {
+		fileBytes := uint64(info.Size())
+		collection.observedFileSize = fileBytes
+		if fallbackGeneration != root.Generation && fileBytes > fallbackFileEnd {
+			fallbackFileEnd = fileBytes
+		}
+	}
+	collection.committer.InitializeRecoveryFileEnd(rootSlot, inline.FileEnd, fallbackFileEnd)
+	collection.lastFlushReclaimGen = root.Generation
 	if recovery.JournalSequence != 0 {
 		if err := collection.committer.InitializeMaterializationRecovery(
 			recovery.JournalSequence, recovery.JournalSlot,

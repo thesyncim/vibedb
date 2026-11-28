@@ -194,6 +194,14 @@ func (c *Collection) Flush() error {
 		deltaLane := c.bufferedJournalDeltaLane()
 		handled, err := c.checkpointBufferedJournalDeltaLocked()
 		if err != nil || handled {
+			if err == nil && !c.closed && !c.primaryStructuralActive &&
+				c.checkpointGroup.Load() == nil &&
+				!c.packedLogicalCutPending() &&
+				(c.primaryUnifiedOverlay == nil || !c.primaryUnifiedOverlay.hasPending()) {
+				if st := c.state.Load(); st != nil && c.committer.DurableGeneration() >= st.root.Generation {
+					c.reclaimTrailingSpaceLocked()
+				}
+			}
 			return err
 		}
 		if deltaLane {
@@ -233,7 +241,24 @@ func (c *Collection) Flush() error {
 	if c.closed {
 		return ErrClosed
 	}
-	return c.completePhysicalDurabilityLocked(generation)
+	if err := c.completePhysicalDurabilityLocked(generation); err != nil {
+		return err
+	}
+	if !c.primaryStructuralActive && c.checkpointGroup.Load() == nil {
+		if c.primaryEmptyCount > 0 {
+			c.reclaimEmptyPrimaryLeavesLocked()
+		}
+		if c.primaryUnderfilledCount > 0 {
+			c.mergeUnderfilledPrimaryLeavesLocked()
+		}
+		if st := c.state.Load(); st != nil && st.root.Generation > c.lastFlushReclaimGen {
+			c.reclaimTrailingSpaceLocked()
+			if after := c.state.Load(); after != nil {
+				c.lastFlushReclaimGen = after.root.Generation
+			}
+		}
+	}
+	return nil
 }
 
 // Close fences every publication and releases bounded I/O resources. It does

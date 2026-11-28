@@ -638,6 +638,7 @@ func (c *Committer) commitMaterialized(device Device, batch *Batch) error {
 	}
 
 	if batch.rootGeneration != 0 {
+		c.slotFileEnd[rootSlot].Store(batch.rootFileEnd)
 		c.nextRootSlot.Store(rootSlot ^ 1)
 		// The older physical root can reference the canonical bytes just
 		// overwritten. The retained capsule makes it crash-recoverable, but it

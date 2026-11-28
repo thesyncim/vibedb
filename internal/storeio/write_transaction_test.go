@@ -620,3 +620,106 @@ func TestWriteTransactionIndexedPromotionRemapsAbortJournal(t *testing.T) {
 		t.Fatalf("index after abort = %d, %v, want 0, true", rank, ok)
 	}
 }
+
+func TestWriteTransactionAllocateLowPromotionRemapsAbortJournal(t *testing.T) {
+	committer, _, _ := newPortableCommitter(t, 8, 4)
+	defer committer.Close()
+	pageSize := uint64(testSuperblockPageSize)
+	reusable := make([]FreeExtent, 2, 4)
+	// First extent is 2 pages so AllocateLow(1 page) shifts its Offset from
+	// 8*pageSize to 9*pageSize rather than consuming it whole.
+	reusable[0] = FreeExtent{
+		Offset: 8 * pageSize, Length: 2 * pageSize, RetiredGeneration: 1,
+	}
+	reusable[1] = FreeExtent{
+		Offset: 20 * pageSize, Length: 2 * pageSize, RetiredGeneration: 1,
+	}
+	storage := make([]uint64, FreeExtentIndexCapacity(cap(reusable)))
+	var index FreeExtentIndex
+	if !index.Rebuild(reusable, storage) {
+		t.Fatal("index rebuild failed")
+	}
+	promoter := &writeTransactionPromotionProbe{
+		reusable: reusable, index: &index, storage: storage, pageSize: pageSize,
+	}
+	tx, err := BeginWriteTransaction(committer, nil, 4, WriteTransactionOptions{
+		StoreID: testStoreID, Generation: 3, PageSize: testSuperblockPageSize,
+		FileEnd: 32 * pageSize, NextLogicalID: 2,
+		Reusable: reusable, ReuseJournal: make([]ReuseEdit, 0, 4),
+		ReusableIndex: &index, ReusablePromoter: promoter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := tx.AllocateLow(PageIndexPosting, testSuperblockPageSize, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := first.Ref().Offset, 8*pageSize; got != want {
+		t.Fatalf("AllocateLow offset = %d, want %d", got, want)
+	}
+	// Second allocation requests 2 pages, triggering ReusablePromoter which
+	// inserts a new extent at index 0 and calls remapReuseEdits on the
+	// low-shifted extent at 9*pageSize.
+	second, err := tx.Allocate(PagePrimaryLeaf, 2*testSuperblockPageSize, 0)
+	if err != nil {
+		t.Fatalf("Allocate after AllocateLow + promotion: %v", err)
+	}
+	if got, want := second.Ref().Offset, 4*pageSize; got != want {
+		t.Fatalf("promoted allocation offset = %d, want %d", got, want)
+	}
+	if edits := tx.ReuseEdits(); len(edits) != 2 ||
+		edits[0].Index != 1 || edits[1].Index != 0 {
+		t.Fatalf("remapped reuse journal = %+v, want indexes [1 0]", edits)
+	}
+	if err := tx.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	want := []FreeExtent{
+		{Offset: 4 * pageSize, Length: 2 * pageSize, RetiredGeneration: 1},
+		{Offset: 8 * pageSize, Length: 2 * pageSize, RetiredGeneration: 1},
+		{Offset: 20 * pageSize, Length: 2 * pageSize, RetiredGeneration: 1},
+	}
+	if !slices.Equal(promoter.reusable, want) {
+		t.Fatalf("abort restored %+v, want %+v", promoter.reusable, want)
+	}
+}
+
+func TestWriteTransactionTrimTailFreeExtentAndAbort(t *testing.T) {
+	committer, _, _ := newPortableCommitter(t, 8, 4)
+	defer committer.Close()
+	pageSize := uint64(testSuperblockPageSize)
+	reusable := []FreeExtent{
+		{Offset: 8 * pageSize, Length: 2 * pageSize, RetiredGeneration: 1},
+		{Offset: 16 * pageSize, Length: 16 * pageSize, RetiredGeneration: 1},
+	}
+	storage := make([]uint64, FreeExtentIndexCapacity(cap(reusable)))
+	var index FreeExtentIndex
+	if !index.Rebuild(reusable, storage) {
+		t.Fatal("index rebuild failed")
+	}
+	tx, err := BeginWriteTransaction(committer, nil, 4, WriteTransactionOptions{
+		StoreID: testStoreID, Generation: 3, PageSize: testSuperblockPageSize,
+		FileEnd: 32 * pageSize, NextLogicalID: 2,
+		Reusable: reusable, ReuseJournal: make([]ReuseEdit, 0, 4),
+		ReusableIndex: &index,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tx.RemainingPages(); got != 4 {
+		t.Fatalf("RemainingPages() = %d, want 4", got)
+	}
+	if trimmed := tx.TrimTailFreeExtent(12 * pageSize); trimmed != 16*pageSize {
+		t.Fatalf("TrimTailFreeExtent() = %d, want %d", trimmed, 16*pageSize)
+	}
+	if got, want := tx.FileEnd(), 16*pageSize; got != want {
+		t.Fatalf("FileEnd after trim = %d, want %d", got, want)
+	}
+	if err := tx.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if reusable[1].Length != 16*pageSize {
+		t.Fatalf("abort did not restore trimmed tail extent: %+v", reusable)
+	}
+}
