@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -94,6 +95,11 @@ type Options struct {
 	// Disabled (zero overhead) when SlowQueryThreshold <= 0 or observer is nil.
 	SlowQueryThreshold time.Duration
 	SlowQueryObserver  SlowQueryObserver
+	// Clock is an optional Hybrid Logical Clock used to mint shared ReadCut
+	// timestamps across multi-group scatter-gather reads and to causally track
+	// observed shard timestamps. Nil initializes a default clock with
+	// hlc.DefaultMaxOffset.
+	Clock *hlc.Clock
 }
 
 // ResourceAdmissionGuard enforces process-level memory and disk free-space
@@ -121,6 +127,7 @@ type Executor struct {
 	resourceGuard      ResourceAdmissionGuard
 	slowQueryThreshold time.Duration
 	slowQueryObserver  SlowQueryObserver
+	clock              atomic.Pointer[hlc.Clock]
 	// planSnap serves lock-free concurrent reads from an immutable COW map
 	// snapshot; planMu serializes cold publications and evictions only.
 	planSnap  atomic.Pointer[executorPlanSnapshot]
@@ -146,19 +153,49 @@ func NewExecutor(client ShardTransport, catalog *CatalogHolder, opts Options) *E
 	if maxRetry < 0 {
 		maxRetry = 0
 	}
-	return &Executor{
-		client:            client,
-		catalog:           catalog,
-		profiles:          profiles,
-		refresh:           opts.Refresh,
-		maxRetry:          maxRetry,
-		routers:           newRouterPool(),
-		internalAuthority: opts.InternalAuthority,
+	exec := &Executor{
+		client:             client,
+		catalog:            catalog,
+		profiles:           profiles,
+		refresh:            opts.Refresh,
+		maxRetry:           maxRetry,
+		routers:            newRouterPool(),
+		internalAuthority:  opts.InternalAuthority,
 		pressure:           opts.Pressure,
 		resourceGuard:      opts.ResourceGuard,
 		slowQueryThreshold: opts.SlowQueryThreshold,
 		slowQueryObserver:  opts.SlowQueryObserver,
 	}
+	if opts.Clock != nil {
+		exec.clock.Store(opts.Clock)
+	} else {
+		exec.clock.Store(hlc.NewClock(nil, hlc.DefaultMaxOffset))
+	}
+	return exec
+}
+
+// HLCClock returns the executor's lock-free Hybrid Logical Clock, initializing
+// a default clock lazily if the executor was zero-constructed.
+func (e *Executor) HLCClock() *hlc.Clock {
+	return e.hlcClock()
+}
+
+func (e *Executor) hlcClock() *hlc.Clock {
+	if c := e.clock.Load(); c != nil {
+		return c
+	}
+	fresh := hlc.NewClock(nil, hlc.DefaultMaxOffset)
+	if e.clock.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return e.clock.Load()
+}
+
+func (e *Executor) observeShardTimestamp(ts hlc.Timestamp) {
+	if ts.IsEmpty() {
+		return
+	}
+	_, _ = e.hlcClock().Update(ts)
 }
 
 // Metrics returns a snapshot of the executor's route and fan-out counters.
@@ -177,6 +214,11 @@ type Query struct {
 	ParamTypes []sqldriver.ParamType `json:",omitempty"`
 
 	Class OperationClass
+
+	// ReadCut optionally pins an explicit HLC read cut for session or
+	// closed-timestamp follower reads. When zero, multi-group scatter-gather
+	// reads mint a single shared ReadCut from the executor's HLC clock.
+	ReadCut hlc.Timestamp
 }
 
 // Result is a distributed read's merged outcome plus the routing metadata a
@@ -185,6 +227,10 @@ type Query struct {
 type Result struct {
 	// Observations records independent RF3 group cuts, not a global MVCC timestamp.
 	Observations []ReplicatedGroupReadObservation
+	// ReadCut is the shared HLC read cut propagated to target shards (when set).
+	ReadCut hlc.Timestamp
+	// ObservedTimestamp is the highest HLC timestamp observed from target shards.
+	ObservedTimestamp hlc.Timestamp
 	Kind          shardservice.ResponseKind
 	Columns       []shardservice.Column
 	Rows          [][]shardservice.Cell
@@ -1166,6 +1212,9 @@ func (e *Executor) dispatch(ctx context.Context, pl *plan, p Profile) (*Result, 
 			}
 			return e.fanout(ctx, pl, p)
 		}
+		if p.ReadPolicy == shardservice.ReadStale {
+			return e.fanout(ctx, pl, p)
+		}
 		return e.snapshotFanout(ctx, pl, p)
 	}
 }
@@ -1222,6 +1271,8 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	if err != nil {
 		return nil, err
 	}
+	obsTS := resp.ObservedTimestamp()
+	e.observeShardTimestamp(obsTS)
 	if attempt, ok := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt); ok &&
 		attempt.directTarget != nil && attempt.directTarget.Populated {
 		rows := uint64(attempt.directTarget.RowCount)
@@ -1230,7 +1281,7 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 			return nil, err
 		}
 		e.metrics.observeResult(rows, bytes)
-		return &Result{Kind: resp.Kind}, nil
+		return &Result{Kind: resp.Kind, ReadCut: call.req.ReadCut, ObservedTimestamp: obsTS}, nil
 	}
 	rows := uint64(len(resp.Rows))
 	bytes := responseBytes(resp)
@@ -1238,7 +1289,15 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		return nil, err
 	}
 	e.metrics.observeResult(rows, bytes)
-	return &Result{Kind: resp.Kind, Columns: resp.Columns, Rows: resp.Rows, TypedCells: typedCells, RowsAffected: resp.RowsAffected}, nil
+	return &Result{
+		Kind:              resp.Kind,
+		ReadCut:           call.req.ReadCut,
+		ObservedTimestamp: obsTS,
+		Columns:           resp.Columns,
+		Rows:              resp.Rows,
+		TypedCells:        typedCells,
+		RowsAffected:      resp.RowsAffected,
+	}, nil
 }
 
 func (e *Executor) captureIndexedMutation(
@@ -1305,10 +1364,11 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 	results := make([]*shardservice.ShardResponse, len(pl.calls))
 
 	var (
-		mu         sync.Mutex
-		firstErr   error
-		totalRows  uint64
-		totalBytes uint64
+		mu            sync.Mutex
+		firstErr      error
+		totalRows     uint64
+		totalBytes    uint64
+		maxObservedTS hlc.Timestamp
 	)
 	fail := func(err error) {
 		mu.Lock()
@@ -1339,10 +1399,15 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 					return
 				}
 				results[i] = resp
+				obsTS := resp.ObservedTimestamp()
+				e.observeShardTimestamp(obsTS)
 
 				rows := uint64(len(resp.Rows))
 				b := responseBytes(resp)
 				mu.Lock()
+				if maxObservedTS.Less(obsTS) {
+					maxObservedTS = obsTS
+				}
 				totalRows += rows
 				totalBytes += b
 				over := checkAggregate(p, totalRows, totalBytes)
@@ -1393,7 +1458,13 @@ func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, er
 		return nil, err
 	}
 	e.metrics.observeResult(totalRows, totalBytes)
-	return &Result{Kind: shardservice.ResponseRows, Columns: columns, Rows: rows}, nil
+	return &Result{
+		Kind:              shardservice.ResponseRows,
+		ReadCut:           pl.readCut,
+		ObservedTimestamp: maxObservedTS,
+		Columns:           columns,
+		Rows:              rows,
+	}, nil
 }
 
 const (
@@ -1498,9 +1569,10 @@ func (e *Executor) fanoutGroupedBatches(
 	}()
 
 	var (
-		columns    []shardservice.Column
-		totalRows  uint64
-		totalBytes uint64
+		columns       []shardservice.Column
+		totalRows     uint64
+		totalBytes    uint64
+		maxObservedTS hlc.Timestamp
 	)
 	for shard := range streams {
 		shardRows := 0
@@ -1512,6 +1584,12 @@ func (e *Executor) fanoutGroupedBatches(
 						fail(streamErr)
 					}
 					goto nextShard
+				}
+				if obsTS := batch.ObservedTimestamp(); !obsTS.IsEmpty() {
+					e.observeShardTimestamp(obsTS)
+					if maxObservedTS.Less(obsTS) {
+						maxObservedTS = obsTS
+					}
 				}
 				if batch.RowBatch.Sequence == 0 {
 					if columns == nil {
@@ -1597,7 +1675,13 @@ finished:
 		return nil, err
 	}
 	e.metrics.observeResult(totalRows, totalBytes)
-	return &Result{Kind: shardservice.ResponseRows, Columns: columns, Rows: rows}, nil
+	return &Result{
+		Kind:              shardservice.ResponseRows,
+		ReadCut:           pl.readCut,
+		ObservedTimestamp: maxObservedTS,
+		Columns:           columns,
+		Rows:              rows,
+	}, nil
 }
 
 func distributedRowBatch(req *shardservice.ShardRequest) shardservice.RowBatchRequest {

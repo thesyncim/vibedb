@@ -807,7 +807,7 @@ func transactionRequest(
 		Distribution: template.Distribution, Shard: template.Shard,
 		AllocationGeneration: template.AllocationGeneration,
 		RoutingVersion:       template.RoutingVersion, OwnershipEpoch: template.OwnershipEpoch,
-		ReadPolicy: profile.ReadPolicy, ExecutionMode: shardservice.ExecutionReadWrite,
+		ReadPolicy: shardservice.ReadStrong, ExecutionMode: shardservice.ExecutionReadWrite,
 		Deadline: profile.PerShardDeadline, MaxRows: profile.PerShardRows,
 		MaxResultBytes: profile.PerShardBytes,
 		Transaction:    transaction,

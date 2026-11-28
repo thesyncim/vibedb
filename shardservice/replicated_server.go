@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -55,6 +56,8 @@ type ReplicatedServer struct {
 	requestTimeout                     time.Duration
 	frames                             replicatedFrameByteBudget
 	sqlHints                           replicatedSQLBudgetHints
+	hlcClock                           atomic.Pointer[hlc.Clock]
+	closedTimestamps                   atomic.Pointer[hlc.ClosedTimestampTracker]
 	authorization                      *serviceauthz.Gate
 	directory                          atomic.Pointer[serviceauthz.ServiceDirectoryGate]
 	serviceDirectoryRequired           atomic.Bool
@@ -90,6 +93,51 @@ type ReplicatedServer struct {
 	proposalInvalidDeterministicApplied atomic.Uint64
 	proposalInvalidDeterministicState   atomic.Uint64
 	semanticDispatch                    atomic.Uint64
+}
+
+// BindHLCClock installs the Hybrid Logical Clock used by replicated SQL
+// session reads and multi-group ReadCut observation.
+func (server *ReplicatedServer) BindHLCClock(clock *hlc.Clock) {
+	if server == nil {
+		return
+	}
+	server.hlcClock.Store(clock)
+}
+
+// HLCClock returns the currently bound HLC clock, or nil if none is bound.
+func (server *ReplicatedServer) HLCClock() *hlc.Clock {
+	if server == nil {
+		return nil
+	}
+	return server.hlcClock.Load()
+}
+
+func (server *ReplicatedServer) ensureHLCClock() *hlc.Clock {
+	if c := server.hlcClock.Load(); c != nil {
+		return c
+	}
+	fresh := hlc.NewClock(nil, hlc.DefaultMaxOffset)
+	if server.hlcClock.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return server.hlcClock.Load()
+}
+
+// BindClosedTimestampTracker installs the closed-timestamp watermark tracker
+// used to admit ReadStale follower (and leader) SQL reads without ReadIndex.
+func (server *ReplicatedServer) BindClosedTimestampTracker(tracker *hlc.ClosedTimestampTracker) {
+	if server == nil {
+		return
+	}
+	server.closedTimestamps.Store(tracker)
+}
+
+// ClosedTimestampTracker returns the currently bound closed-timestamp tracker.
+func (server *ReplicatedServer) ClosedTimestampTracker() *hlc.ClosedTimestampTracker {
+	if server == nil {
+		return nil
+	}
+	return server.closedTimestamps.Load()
 }
 
 // BindAuthorization installs the sole production authorization gate before
@@ -849,7 +897,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirect(
 		_, fusedPoint = server.owner.(replicatedSQLPointReadOwner)
 	}
 	fusedData := request.Operation == ReplicatedQueryLeader && query != nil &&
-		queryValidated && !fusedPoint
+		queryValidated && !fusedPoint && query.ReadPolicy != ReadStale
 	if fusedData {
 		_, hasRead := server.owner.(replicatedSQLReadOwner)
 		_, hasPoint := server.owner.(replicatedSQLPointReadOwner)

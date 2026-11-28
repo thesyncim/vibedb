@@ -1596,26 +1596,36 @@ func TestServerReadOnlyIntentRejectsMutations(t *testing.T) {
 	}
 }
 
-// TestServerReservedReadPoliciesFailClosed proves wire-valid future policies do
-// not silently receive strong-read behavior without their promised metadata.
+// TestServerReservedReadPoliciesFailClosed proves ReadStale fails closed when
+// no closed timestamp has been established (and ReadStale writes fail closed
+// with UnsupportedReadPolicy), while ReadSession is admitted and returns an
+// observed HLC timestamp.
 func TestServerReservedReadPoliciesFailClosed(t *testing.T) {
 	srv, _ := newServer(t, Options{})
 	conn := dial(t, srv)
 
-	tests := []struct {
-		policy ReadPolicy
-		want   ErrorKind
-	}{
-		{ReadSession, ErrorPositionUnsupported},
-		{ReadStale, ErrorUnsupportedReadPolicy},
+	stale := ownedRequest(`SELECT 1`)
+	stale.ReadPolicy = ReadStale
+	stale.ExecutionMode = ExecutionReadOnly
+	resp := roundTrip(t, conn, stale)
+	if resp.Kind != ResponseError || resp.ErrorKind != ErrorReadCutNotClosed {
+		t.Fatalf("unclosed ReadStale = %+v, want ReadCutNotClosed", resp)
 	}
-	for _, tc := range tests {
-		req := ownedRequest(`SELECT 1`)
-		req.ReadPolicy = tc.policy
-		resp := roundTrip(t, conn, req)
-		if resp.Kind != ResponseError || resp.ErrorKind != tc.want {
-			t.Fatalf("policy %s = %+v, want %s", tc.policy, resp, tc.want)
-		}
+
+	staleWrite := ownedRequest(`SELECT 1`)
+	staleWrite.ReadPolicy = ReadStale
+	staleWrite.ExecutionMode = ExecutionReadWrite
+	resp = roundTrip(t, conn, staleWrite)
+	if resp.Kind != ResponseError || resp.ErrorKind != ErrorUnsupportedReadPolicy {
+		t.Fatalf("ReadStale write = %+v, want UnsupportedReadPolicy", resp)
+	}
+
+	session := ownedRequest(`SELECT 1`)
+	session.ReadPolicy = ReadSession
+	session.ExecutionMode = ExecutionReadOnly
+	resp = roundTrip(t, conn, session)
+	if resp.Kind != ResponseRows || resp.ObservedTimestamp().IsEmpty() {
+		t.Fatalf("ReadSession = %+v, want ResponseRows with ObservedTimestamp", resp)
 	}
 }
 
@@ -1632,13 +1642,6 @@ func TestServerMinimumPositionRejectedBeforeSQL(t *testing.T) {
 	resp := roundTrip(t, conn, req)
 	if resp.Kind != ResponseError || resp.ErrorKind != ErrorPositionUnsupported {
 		t.Fatalf("minimum-position request = %+v, want PositionUnsupported", resp)
-	}
-
-	session := ownedRequest(`this is also intentionally not SQL`)
-	session.ReadPolicy = ReadSession
-	resp = roundTrip(t, conn, session)
-	if resp.Kind != ResponseError || resp.ErrorKind != ErrorPositionUnsupported {
-		t.Fatalf("session-read request = %+v, want PositionUnsupported", resp)
 	}
 }
 

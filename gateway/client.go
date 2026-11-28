@@ -34,6 +34,9 @@ var (
 	// ErrReadPolicyUnsupported reports a consistency policy the shard cannot
 	// currently prove.
 	ErrReadPolicyUnsupported = errors.New("gateway: shard does not support the requested read policy")
+	// ErrReadCutNotClosed reports a closed-timestamp follower read whose
+	// requested HLC ReadCut exceeds the target replica's closed timestamp.
+	ErrReadCutNotClosed = errors.New("gateway: read cut exceeds replica closed timestamp")
 	// ErrPositionUnsupported reports that a shard has no replicated apply log
 	// against which it can prove a requested session minimum.
 	ErrPositionUnsupported = errors.New("gateway: shard does not support logical positions")
@@ -159,6 +162,8 @@ func sentinelFor(kind shardservice.ErrorKind) error {
 		return ErrExchangeClosed
 	case shardservice.ErrorUnauthorized:
 		return ErrUnauthorized
+	case shardservice.ErrorReadCutNotClosed:
+		return ErrReadCutNotClosed
 	default:
 		return ErrUnexpectedError
 	}

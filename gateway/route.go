@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -58,6 +59,7 @@ type plan struct {
 	version      distribution.RoutingVersion
 	generation   uint64
 	scatter      ScatterReason
+	readCut      hlc.Timestamp
 	calls        []shardCall
 	inlineCall   [1]shardCall
 	order        []OrderKey
@@ -182,6 +184,10 @@ func (e *Executor) routeContextCached(
 		}
 	}()
 	partialAggregate := len(route.Targets) > 1 && len(bound.groupKeys) != 0
+	readCut := q.ReadCut
+	if readCut.IsEmpty() && (len(route.Targets) > 1 || p.ReadPolicy == shardservice.ReadSession) {
+		readCut = e.hlcClock().Now()
+	}
 	for i := range route.Targets {
 		t := route.Targets[i]
 		bucketBits, accessScopes := readAccessScopes(bound, t)
@@ -203,6 +209,7 @@ func (e *Executor) routeContextCached(
 			RoutingVersion:       route.RoutingVersion,
 			OwnershipEpoch:       t.OwnershipEpoch,
 			ReadPolicy:           p.ReadPolicy,
+			ReadCut:              readCut,
 			ExecutionMode:        shardservice.ExecutionReadOnly,
 			Deadline:             p.PerShardDeadline,
 			MaxRows:              p.PerShardRows,
@@ -254,6 +261,7 @@ func (e *Executor) routeContextCached(
 	pl.version = route.RoutingVersion
 	pl.generation = snap.Generation()
 	pl.scatter = scatterReason(route.Kind, bound.constraints)
+	pl.readCut = readCut
 	pl.calls = calls
 	pl.order = bound.order
 	pl.limit = bound.limit

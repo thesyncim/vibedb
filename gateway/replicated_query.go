@@ -115,6 +115,9 @@ func (transport *ReplicatedSQLTransport) DoBatches(ctx context.Context, address 
 		if sequence == 0 {
 			batch.Columns = result.Columns
 		}
+		if batch.RowBatch.Final {
+			batch.SetObservedTimestamp(result.ObservedTimestamp())
+		}
 		if err := consume(batch); err != nil {
 			return err
 		}
@@ -184,12 +187,23 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 	call.DirectSQL = directTarget
 	defer putReplicatedCall(call)
 	preferred := route.Replicas[0].Member
+	fallbackToLeader := false
 	var joined error
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		endpoint, state, err := executor.discoverLeader(ctx, route, preferred, serviceauthz.CapabilityDataRead)
+		var (
+			endpoint ReplicatedEndpoint
+			state    shardservice.ReplicatedMemberState
+		)
+		targetedFollower := false
+		if req.ReadPolicy == shardservice.ReadStale && !fallbackToLeader {
+			endpoint, state, err = executor.discoverFollowerOrReplica(ctx, route, attempt, serviceauthz.CapabilityDataRead)
+			targetedFollower = err == nil && state.LeaderID != state.Fence.MemberID
+		} else {
+			endpoint, state, err = executor.discoverLeader(ctx, route, preferred, serviceauthz.CapabilityDataRead)
+		}
 		if err != nil {
 			joined = errors.Join(joined, err)
 			if terminalReplicatedDiscoveryError(err) {
@@ -204,7 +218,9 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 		call.Request.Fence = state.Fence
 		reply, err := executor.doReplicatedCall(ctx, endpoint, call)
 		if err != nil {
-			executor.leaderHints.invalidate(route, endpoint, state)
+			if !targetedFollower {
+				executor.leaderHints.invalidate(route, endpoint, state)
+			}
 			joined = errors.Join(joined, err)
 			preferred = 0
 			continue
@@ -217,7 +233,9 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 			return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if validReplicatedUnavailableWithoutState(response) {
-			executor.leaderHints.invalidate(route, endpoint, state)
+			if !targetedFollower {
+				executor.leaderHints.invalidate(route, endpoint, state)
+			}
 			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
 			preferred = 0
 			continue
@@ -246,13 +264,19 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				execution.observations = append(execution.observations, ReplicatedGroupReadObservation{Group: route.Group, RouteID: replicatedRouteID(route), Applied: response.ReadApplied, Retries: attempt})
 				execution.mu.Unlock()
 			}
-			executor.leaderHints.publish(route, endpoint, response.State)
+			if response.State.LeaderID == response.State.Fence.MemberID {
+				executor.leaderHints.publish(route, endpoint, response.State)
+			}
 			return result, reply.TypedCells, nil
 		case shardservice.ReplicatedNotLeader:
 			if !validReplicatedNonterminalResponse(response) {
 				return nil, nil, ErrReplicatedRoute
 			}
-			executor.leaderHints.invalidate(route, endpoint, state)
+			if targetedFollower {
+				fallbackToLeader = true
+			} else {
+				executor.leaderHints.invalidate(route, endpoint, state)
+			}
 			preferred = response.State.LeaderID
 		case shardservice.ReplicatedRefusal:
 			if !validReplicatedReadRefusal(response, response.Refusal) {
@@ -261,11 +285,64 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
 				return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
 			}
-			executor.leaderHints.invalidate(route, endpoint, state)
+			if !targetedFollower {
+				executor.leaderHints.invalidate(route, endpoint, state)
+			}
 			preferred = response.State.LeaderID
 		default:
 			return nil, nil, ErrReplicatedRoute
 		}
 	}
 	return nil, nil, errors.Join(ErrReplicatedLeader, joined)
+}
+
+// discoverFollowerOrReplica probes replicas in route for a closed-timestamp
+// ReadStale query, preferring a follower replica to offload the leader while
+// falling back to any live replica (including the leader) if no follower answers.
+func (executor *ReplicatedExecutor) discoverFollowerOrReplica(
+	ctx context.Context,
+	route ReplicatedRoute,
+	attempt int,
+	capability serviceauthz.Capability,
+) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, error) {
+	if len(route.Replicas) == 0 {
+		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, ErrReplicatedRoute
+	}
+	var (
+		leaderEndpoint ReplicatedEndpoint
+		leaderState    shardservice.ReplicatedMemberState
+		haveLeader     bool
+		joined         error
+	)
+	n := len(route.Replicas)
+	start := attempt % n
+	for i := 0; i < n; i++ {
+		candidate := route.Replicas[(start+i)%n]
+		resp, observed, err := executor.probeReplicated(ctx, route, candidate, capability)
+		if err != nil {
+			joined = errors.Join(joined, err)
+			continue
+		}
+		if validReplicatedUnauthorizedWithoutState(resp) {
+			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, &ReplicatedRefusalError{Code: resp.Refusal}
+		}
+		if resp == nil || !validReplicatedResponseState(resp) {
+			continue
+		}
+		if resp.State.Fence.Group != route.Group ||
+			resp.State.Fence.AllocationGeneration != route.AllocationGeneration ||
+			!replicatedObservedCommandMatches(route, resp.State.Fence.Command) {
+			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, ErrStaleGeneration
+		}
+		if resp.State.LeaderID != resp.State.Fence.MemberID {
+			return observed, resp.State, nil
+		}
+		if !haveLeader {
+			leaderEndpoint, leaderState, haveLeader = observed, resp.State, true
+		}
+	}
+	if haveLeader {
+		return leaderEndpoint, leaderState, nil
+	}
+	return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined)
 }
