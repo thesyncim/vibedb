@@ -52,7 +52,8 @@ var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
 }()
 
 var (
-	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences")
+	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants")
+	roleMetaFields           = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles")
 	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
 	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")
@@ -290,6 +291,14 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 	if len(catalog.Sequences) != 0 {
 		w = w.RawUnchecked(`,"sequences":`)
 		w = appendCatalogSequences(w, catalog.Sequences)
+	}
+	if len(catalog.Roles) != 0 {
+		w = w.RawUnchecked(`,"roles":`)
+		w = appendCatalogRoles(w, catalog.Roles)
+	}
+	if len(catalog.Grants) != 0 {
+		w = w.RawUnchecked(`,"grants":`)
+		w = appendCatalogGrants(w, catalog.Grants)
 	}
 	if catalog.ShardStore != nil {
 		w = w.RawUnchecked(`,"shard_store":`)
@@ -679,6 +688,10 @@ func decodeCatalogFile(c *vibejson.DecodeCursor, dst *catalogFile) error {
 			err = decodeReplicatedApplyMetaVibe(c, decoded.ReplicatedChildApply)
 		case 8:
 			err = decodeCatalogSequences(c, &decoded.Sequences)
+		case 9:
+			err = decodeCatalogRoles(c, &decoded.Roles)
+		case 10:
+			err = decodeCatalogGrants(c, &decoded.Grants)
 		}
 		if err != nil {
 			return err

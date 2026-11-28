@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -29,6 +30,7 @@ const (
 	maxCatalogViewColumns      = 1024
 	maxCatalogViewDependencies = 1024
 	maxCatalogSequences        = 512
+	maxCatalogRoles            = 256
 )
 
 // maxCatalogTables bounds both the in-memory catalog and the descriptors an
@@ -52,6 +54,8 @@ type catalogFile struct {
 	Tables               map[string]*tableMeta         `json:"tables"`
 	Views                map[string]*viewMeta          `json:"views,omitempty"`
 	Sequences            map[string]*sequenceMeta      `json:"sequences,omitempty"`
+	Roles                map[string]*roleMeta          `json:"roles,omitempty"`
+	Grants               map[string]map[string]uint8   `json:"grants,omitempty"`
 	ShardStore           *ShardStoreIdentity           `json:"shard_store,omitempty"`
 	ShardStoreFence      *ShardStoreFence              `json:"shard_store_fence,omitempty"`
 	ReplicatedShardStore *ReplicatedShardStoreIdentity `json:"replicated_shard_store,omitempty"`
@@ -329,6 +333,9 @@ type database struct {
 	// publication can affect prepared dependency identity. It is protected by
 	// mu and deliberately independent of durable data generations.
 	layoutEpoch *catalogLayoutEpoch
+	// rbac holds the immutable copy-on-write flattened privilege snapshot for
+	// lock-free O(1), 0-alloc RBAC enforcement on hot read/write paths.
+	rbac atomic.Pointer[rbacSnapshot]
 	// servingClaim is an in-process exclusion guard for one shard service over
 	// this writer-owning catalog. Its coordinates are also checked against the
 	// durable ShardStoreFence before the pointer is installed.
@@ -779,6 +786,9 @@ func openDatabaseWithShardStorePolicy(
 		return nil, err
 	}
 	if err := d.loadSequenceCatalog(); err != nil {
+		return nil, err
+	}
+	if err := d.loadRBACCatalogLocked(); err != nil {
 		return nil, err
 	}
 	if err := d.openCatalogCollectionsWithTransactionsLocked(shardPolicy.openOptions); err != nil {
@@ -1813,6 +1823,9 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	if err := checkCatalogSequenceCount(len(catalog.Sequences)); err != nil {
 		return maxCatalogBytes + 1, err
 	}
+	if err := checkCatalogRoleCount(len(catalog.Roles)); err != nil {
+		return maxCatalogBytes + 1, err
+	}
 	size := 256
 	add := func(part int) bool {
 		if part < 0 || part > maxCatalogBytes-size {
@@ -1994,7 +2007,40 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			return size, catalogSizeError(size)
 		}
 	}
+	for name, meta := range catalog.Roles {
+		if !add(encodedJSONStringBytes(name) + 256) {
+			return size, catalogSizeError(size)
+		}
+		if meta == nil {
+			continue
+		}
+		for _, parent := range meta.InRoles {
+			if !add(encodedJSONStringBytes(parent) + 32) {
+				return size, catalogSizeError(size)
+			}
+		}
+	}
+	for role, tableGrants := range catalog.Grants {
+		if !add(encodedJSONStringBytes(role) + 64) {
+			return size, catalogSizeError(size)
+		}
+		for tbl := range tableGrants {
+			if !add(encodedJSONStringBytes(tbl) + 32) {
+				return size, catalogSizeError(size)
+			}
+		}
+	}
 	return size, nil
+}
+
+func checkCatalogRoleCount(roles int) error {
+	if roles <= maxCatalogRoles {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: catalog has %d roles, maximum is %d",
+		ErrTooManyRoles, roles, maxCatalogRoles,
+	)
 }
 
 func checkCatalogSequenceCount(sequences int) error {

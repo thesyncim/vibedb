@@ -578,6 +578,8 @@ func (d *database) dropMaterializedViewLocked(
 	retiredBefore := len(d.retired)
 	meta := d.catalog.Tables[name]
 	storagePath := d.tablePathForMeta(meta)
+	savedGrants := cloneCatalogGrants(d.catalog.Grants)
+	grantsChanged := d.removeObjectGrantsLocked(name)
 	delete(d.catalog.Tables, name)
 	delete(d.tables, name)
 	if retire {
@@ -589,6 +591,9 @@ func (d *database) dropMaterializedViewLocked(
 	}
 	published, persistErr := d.persistCatalogLocked()
 	if persistErr != nil && !published {
+		if grantsChanged {
+			d.catalog.Grants = savedGrants
+		}
 		d.catalog.Tables[name] = meta
 		d.tables[name] = t
 		d.retired = d.retired[:retiredBefore]
@@ -601,6 +606,9 @@ func (d *database) dropMaterializedViewLocked(
 			}
 		}
 		return nil, errors.Join(persistErr, adoptErr)
+	}
+	if grantsChanged {
+		d.publishRBACSnapshotLocked()
 	}
 	d.advanceLayoutEpochLocked()
 	if persistErr != nil {

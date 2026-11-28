@@ -453,16 +453,27 @@ func (d *database) dropViewLocked(
 		return nil, err
 	}
 	previousPending := d.catalogWritePending
+	savedGrants := cloneCatalogGrants(d.catalog.Grants)
+	grantsChanged := d.removeObjectGrantsLocked(drop.Name)
 	delete(d.catalog.Views, drop.Name)
 	published, err := d.persistCatalogLocked()
 	if err != nil {
 		if !published {
+			if grantsChanged {
+				d.catalog.Grants = savedGrants
+			}
 			d.catalog.Views[drop.Name] = meta
 			d.catalogWritePending = previousPending
 		} else {
+			if grantsChanged {
+				d.publishRBACSnapshotLocked()
+			}
 			d.advanceLayoutEpochLocked()
 		}
 		return nil, err
+	}
+	if grantsChanged {
+		d.publishRBACSnapshotLocked()
 	}
 	d.advanceLayoutEpochLocked()
 	return result{}, nil

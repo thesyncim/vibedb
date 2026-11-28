@@ -22,6 +22,9 @@ func (p *Parser) parseDrop(dst *Statement) error {
 	case tokenTextEqual(p.tok, "SEQUENCE"):
 		dst.Kind, dst.DropSequence = KindDropSequence, &p.dropSeq
 		return p.parseDropSequence()
+	case tokenTextEqual(p.tok, "ROLE"), tokenTextEqual(p.tok, "USER"):
+		dst.Kind, dst.DropRole = KindDropRole, &p.dropRole
+		return p.parseDropRole()
 	case p.atKeyword(kwMaterialized):
 		p.advance()
 		if err := p.expectKeyword(kwView, "VIEW after MATERIALIZED"); err != nil {
@@ -372,7 +375,7 @@ func recognizedDropObjectKind(value string) bool {
 	switch strings.ToUpper(value) {
 	case "VIEW", "MATERIALIZED", "SCHEMA", "DATABASE",
 		"TYPE", "DOMAIN", "FUNCTION", "PROCEDURE", "TRIGGER", "POLICY",
-		"ROLE", "USER", "EXTENSION", "COLLATION":
+		"EXTENSION", "COLLATION":
 		return true
 	default:
 		return false

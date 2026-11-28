@@ -358,11 +358,27 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 				}
 			}
 		}
-		_, err := d.persistCatalogLocked()
-		if err == nil {
-			d.advanceLayoutEpochLocked()
+		savedGrants := cloneCatalogGrants(d.catalog.Grants)
+		grantsChanged := d.renameObjectGrantsLocked(definition.Table, definition.NewName)
+		published, err := d.persistCatalogLocked()
+		if err != nil {
+			if !published {
+				if grantsChanged {
+					d.catalog.Grants = savedGrants
+				}
+			} else {
+				if grantsChanged {
+					d.publishRBACSnapshotLocked()
+				}
+				d.advanceLayoutEpochLocked()
+			}
+			return err
 		}
-		return err
+		if grantsChanged {
+			d.publishRBACSnapshotLocked()
+		}
+		d.advanceLayoutEpochLocked()
+		return nil
 	default:
 		return fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", definition.Action)
 	}

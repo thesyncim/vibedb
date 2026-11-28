@@ -55,6 +55,9 @@ type stmt struct {
 	// placeholders only. It remains nil for the scalar-only path.
 	paramPositions []int
 	dependencies   []physicalDependency
+	rbacChecks     []rbacRequirement
+	rbacSuperuser  bool
+	rbacAction     string
 	explain        bool
 	analyze        bool
 	closed         bool
@@ -176,7 +179,7 @@ func (s *stmt) preflightExec(got int) error {
 	if s.closed {
 		return errors.New("vibedb: statement is closed")
 	}
-	if s.tree != nil && isSavepointKind(s.tree.Kind) {
+	if s.tree != nil && (isSavepointKind(s.tree.Kind) || isRBACStatementKind(s.tree.Kind)) {
 		return s.checkArgumentCount(got)
 	}
 	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil {
@@ -226,6 +229,9 @@ func (s *stmt) Close() error {
 	s.paramTypeTargetDefaults = nil
 	s.paramPositions = nil
 	s.dependencies = nil
+	s.rbacChecks = nil
+	s.rbacSuperuser = false
+	s.rbacAction = ""
 	s.explain = false
 	s.analyze = false
 	s.conn = nil
@@ -239,6 +245,9 @@ func (s *stmt) Query(values []sqldriver.Value) (sqldriver.Rows, error) {
 		return nil, errors.New("vibedb: statement is closed")
 	}
 	if s.mutationCTE {
+		if err := s.checkRBAC(); err != nil {
+			return nil, err
+		}
 		named := make([]sqldriver.NamedValue, len(values))
 		for i, v := range values {
 			named[i] = sqldriver.NamedValue{Ordinal: i + 1, Value: v}
@@ -269,9 +278,15 @@ func (s *stmt) QueryContext(
 		return nil, errors.New("vibedb: statement is closed")
 	}
 	if s.mutationCTE {
+		if err := s.checkRBAC(); err != nil {
+			return nil, err
+		}
 		return s.conn.queryMutationCTE(ctx, s.text, s.tree.Select, values)
 	}
 	if s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil {
+		if err := s.checkRBAC(); err != nil {
+			return nil, err
+		}
 		if err := s.checkArgumentCount(len(values)); err != nil {
 			return nil, err
 		}
@@ -339,6 +354,9 @@ func (s *stmt) queryRowsCandidates(
 	}
 	if s.conn.open {
 		return nil, errors.New("vibedb: close the current rows before querying again on this connection")
+	}
+	if err := s.checkRBAC(); err != nil {
+		return nil, err
 	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
@@ -1235,6 +1253,15 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.conn.open {
 		return nil, errors.New("vibedb: close the current rows before executing another statement on this connection")
+	}
+	if s.tree != nil && (s.tree.Kind == sqlast.KindSetRole || s.tree.Kind == sqlast.KindResetRole) {
+		return s.conn.execRBACStatement(ctx, s.tree)
+	}
+	if err := s.checkRBAC(); err != nil {
+		return nil, err
+	}
+	if s.tree != nil && isRBACStatementKind(s.tree.Kind) {
+		return s.conn.execRBACStatement(ctx, s.tree)
 	}
 	if s.tree != nil && s.tree.Kind == sqlast.KindCreateTable && s.tree.CreateTable != nil && s.tree.CreateTable.AsQuery != nil {
 		return s.conn.execCreateTableAsSelect(ctx, s.tree.CreateTable, args)

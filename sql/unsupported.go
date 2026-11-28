@@ -43,8 +43,6 @@ var unsupportedStatements = map[string]string{
 	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
 	"COPY":    "COPY is not supported: the wire endpoint does not implement the copy subprotocol",
 
-	"GRANT":   "there is no SQL privilege catalog: connection authentication authorizes the configured database as one unit",
-	"REVOKE":  "there is no SQL privilege catalog: connection authentication authorizes the configured database as one unit",
 	"COMMENT": "catalog comments are not stored by the bounded SQL catalog",
 	"VACUUM":  "storage maintenance is the owning application's, not a client's",
 	"REINDEX": "storage maintenance is the owning application's, not a client's",

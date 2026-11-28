@@ -83,13 +83,23 @@ func KindOf(src string) Kind {
 	case tokenTextEqual(tok, "MERGE"):
 		return KindMerge
 	case tok.kw == kwCreate:
-		if next := lx.next(); next.kind == tokIdent && tokenTextEqual(next, "SEQUENCE") {
-			return KindCreateSequence
+		if next := lx.next(); next.kind == tokIdent {
+			if tokenTextEqual(next, "SEQUENCE") {
+				return KindCreateSequence
+			}
+			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
+				return KindCreateRole
+			}
 		}
 		return KindCreateTable
 	case tokenTextEqual(tok, "ALTER"):
-		if next := lx.next(); next.kind == tokIdent && tokenTextEqual(next, "SEQUENCE") {
-			return KindAlterSequence
+		if next := lx.next(); next.kind == tokIdent {
+			if tokenTextEqual(next, "SEQUENCE") {
+				return KindAlterSequence
+			}
+			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
+				return KindAlterRole
+			}
 		}
 		return KindAlterTable
 	case tok.kw == kwDrop:
@@ -99,6 +109,9 @@ func KindOf(src string) Kind {
 			}
 			if tokenTextEqual(next, "SEQUENCE") {
 				return KindDropSequence
+			}
+			if tokenTextEqual(next, "ROLE") || tokenTextEqual(next, "USER") {
+				return KindDropRole
 			}
 		}
 		return KindDropTable
@@ -114,6 +127,14 @@ func KindOf(src string) Kind {
 		return KindRefreshMaterializedView
 	case tok.kw == kwAnalyze || tokenTextEqual(tok, "ANALYSE"):
 		return KindAnalyze
+	case tokenTextEqual(tok, "GRANT"):
+		return KindGrant
+	case tokenTextEqual(tok, "REVOKE"):
+		return KindRevoke
+	case tok.kw == kwSet:
+		return KindSetRole
+	case tokenTextEqual(tok, "RESET"):
+		return KindResetRole
 	}
 	return KindSelect
 }
@@ -174,6 +195,18 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 	case p.atKeyword(kwAnalyze) || tokenTextEqual(p.tok, "ANALYSE"):
 		dst.Kind, dst.AnalyzeStmt = KindAnalyze, &p.analyze
 		return p.parseAnalyze()
+	case tokenTextEqual(p.tok, "GRANT"):
+		dst.Kind, dst.Grant = KindGrant, &p.grant
+		return p.parseGrant()
+	case tokenTextEqual(p.tok, "REVOKE"):
+		dst.Kind, dst.Revoke = KindRevoke, &p.revoke
+		return p.parseRevoke()
+	case p.atKeyword(kwSet):
+		dst.Kind, dst.SetRole = KindSetRole, &p.setRole
+		return p.parseSetRole()
+	case tokenTextEqual(p.tok, "RESET"):
+		dst.Kind, dst.ResetRole = KindResetRole, &p.resetRole
+		return p.parseResetRole()
 	case p.atKeyword(kwValues), p.atKeyword(kwTable):
 		dst.Kind, dst.Select = KindSelect, &p.sel
 		p.out = &p.sel

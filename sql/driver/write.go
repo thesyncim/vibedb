@@ -427,6 +427,8 @@ func (d *database) dropTableLockedContext(
 	for _, seqName := range ownedSeqNames {
 		delete(d.catalog.Sequences, seqName)
 	}
+	savedGrants := cloneCatalogGrants(d.catalog.Grants)
+	grantsChanged := d.removeObjectGrantsLocked(name)
 	delete(d.catalog.Tables, name)
 	delete(d.tables, name)
 	if retire {
@@ -439,6 +441,9 @@ func (d *database) dropTableLockedContext(
 	published, err := d.persistCatalogLocked()
 	if err != nil {
 		if !published {
+			if grantsChanged {
+				d.catalog.Grants = savedGrants
+			}
 			for otherName, prevFKs := range savedFKs {
 				if otherTable := d.tables[otherName]; otherTable != nil && otherTable.meta != nil {
 					otherTable.meta.ForeignKeys = prevFKs
@@ -459,9 +464,15 @@ func (d *database) dropTableLockedContext(
 				err = errors.Join(err, adoptErr)
 			}
 		} else {
+			if grantsChanged {
+				d.publishRBACSnapshotLocked()
+			}
 			d.advanceLayoutEpochLocked()
 		}
 		return nil, err
+	}
+	if grantsChanged {
+		d.publishRBACSnapshotLocked()
 	}
 	if len(ownedSeqNames) > 0 {
 		d.seqMu.Lock()
