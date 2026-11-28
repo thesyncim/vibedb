@@ -1,6 +1,7 @@
 package query
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -80,16 +81,27 @@ func TestExactAggregatesSurviveDurableParallelSpill(t *testing.T) {
 }
 
 func TestCorruptExactAggregateSpillReturnsError(t *testing.T) {
-	tests := []diskNumberAcc{
-		{SumSet: true, SumCoeff: "not-a-number", SumScale: "0"},
-		{SumSet: true, SumCoeff: "1", SumScale: "not-an-exponent"},
+	tests := []struct {
+		coeff string
+		scale string
+	}{
+		{coeff: "not-a-number", scale: "0"},
+		{coeff: "1", scale: "not-an-exponent"},
 	}
-	for _, number := range tests {
+	for _, tc := range tests {
+		var buf []byte
+		buf = binary.AppendVarint(buf, 0)                      // count
+		buf = append(buf, spillAggModeNumber)                  // mode = numberAcc
+		buf = binary.AppendVarint(buf, 1)                      // n
+		buf = append(buf, spillNumFlagSumSet|spillNumFlagSumIsBig)
+		buf = appendSpillString(buf, tc.coeff)
+		buf = appendSpillString(buf, tc.scale)
+		buf = appendSpillScalar(buf, scalar{}) // extreme
+
 		var budget aggregateBudget
 		budget.begin(defaultAggregateBytes)
-		if _, err := aggregateFromDisk(
-			diskAgg{Num: &number}, &budget,
-		); !errors.Is(err, ErrSpillCorrupt) {
+		dec := spillDecoder{b: buf}
+		if _, err := dec.readAgg(aggSum, &budget); !errors.Is(err, ErrSpillCorrupt) {
 			t.Fatalf(
 				"corrupt aggregate spill error = %v, want ErrSpillCorrupt",
 				err,
