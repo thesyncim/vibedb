@@ -73,8 +73,8 @@ func lowerPublicRelations(text string, check func() error) (string, bool, error)
 		if ddl && expectTable && !quoted && (strings.EqualFold(word, "IF") || strings.EqualFold(word, "NOT") || strings.EqualFold(word, "EXISTS")) {
 			continue
 		}
-		expectTable = !quoted && (strings.EqualFold(word, "FROM") || strings.EqualFold(word, "JOIN") || strings.EqualFold(word, "UPDATE") || strings.EqualFold(word, "INTO") ||
-			ddl && (strings.EqualFold(word, "TABLE") || strings.EqualFold(word, "TRUNCATE") || strings.EqualFold(word, "INDEX") || indexDDL && strings.EqualFold(word, "ON")))
+		expectTable = !quoted && (strings.EqualFold(word, "FROM") || strings.EqualFold(word, "JOIN") || strings.EqualFold(word, "UPDATE") || strings.EqualFold(word, "INTO") || strings.EqualFold(word, "USING") ||
+			ddl && (strings.EqualFold(word, "TABLE") || strings.EqualFold(word, "TRUNCATE") || strings.EqualFold(word, "INDEX") || strings.EqualFold(word, "SEQUENCE") || strings.EqualFold(word, "REFERENCES") || indexDDL && strings.EqualFold(word, "ON")))
 	}
 	if lowered == nil {
 		return text, false, nil
