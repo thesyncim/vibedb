@@ -1,19 +1,96 @@
 # VibeDB
 
-VibeDB is a JSON document database written in Go. Embed it in-process for
-canonical JSON storage, exact secondary indexes, BM25 full-text search, typed
-queries, and serializable transactions—or expose it via `database/sql` and the
-PostgreSQL v3 wire protocol. The same storage engine also runs as a replicated
-RF3 cluster with embedded gateways, independent Multi-Raft groups, exactly-once
-writes, online hot-shard splits, and online scale-out/scale-in.
+VibeDB is a pure-Go, GC-invisible, SIMD-accelerated SQL, JSON/JSONB, and
+full-text search database with **zero background compactor**—delivering
+predictable tail latency through automatic inline O(live) space
+reclamation and power-safe `ftruncate` tail truncation. Embed it in-process via
+native Go or `database/sql`, expose it over the PostgreSQL v3 wire protocol
+(`pgwire`), or run the same storage engine as a horizontally scalable Multi-Raft
+RF3 cluster.
 
 [Get started](docs/getting-started.md) · [Docs](docs/README.md) ·
 [APIs](docs/api/README.md) · [Design](docs/design/README.md) ·
-[Operations](docs/operations/README.md) · [Reference](docs/reference/README.md)
+[Operations](docs/operations/README.md) · [Reference](docs/reference/README.md) ·
+[Benchmarks](docs/performance.md)
 
 > **Status:** Pre-release development software. APIs, wire protocols, and disk
 > formats may change between commits. Pin a revision and keep binaries and data
 > on the same build; see [stability and compatibility](docs/status.md).
+
+## Why VibeDB
+
+### SQL and PostgreSQL compatibility
+
+- **Rich SQL DDL & DML:** Sequences (`SERIAL`, `IDENTITY`, `nextval`), foreign
+  keys with all five `ON DELETE`/`ON UPDATE` actions and `SAVEPOINT` atomicity,
+  `GENERATED ALWAYS AS (...) STORED` columns, `MERGE INTO ... RETURNING`,
+  `CREATE OR REPLACE VIEW`, materialized views, and `ANALYZE` with O(1)
+  HyperLogLog cardinality statistics.
+- **PostgreSQL v3 wire (`pgwire`):** `psql`, `pgx`, `lib/pq`, and JDBC support
+  with TLS + SCRAM-SHA-256, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify` pub/sub,
+  `COPY FROM`/`COPY TO`, native zero-alloc binary/text `DataRow` streaming,
+  `pg_stat_activity`, `pg_stat_statements`, and ORM/`psql` catalog introspection
+  (`pg_sequences`, `pg_matviews`, `information_schema.*`).
+- **Durable access control:** Persistent SQL roles and lock-free copy-on-write
+  table-level RBAC (`CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`, `SET ROLE`).
+
+### Storage, compression, and GC-invisibility
+
+- **Typed columnar & compact extents:** `VCS1` finer leaf extents (`4–64 KiB`,
+  **24.1%** disk/RAM savings) and `VCS2` typed columnar stripes
+  ([`internal/columnbatch`](internal/columnbatch): **26.8×** smaller than JSON,
+  **69 GB/s** SIMD `SumFloat64` / **39 GB/s** `SumInt64`, **0 Go pointers/cell**).
+- **Zero-`encoding/json` JSON/JSONB:** Powered by `vibejson` across all library
+  packages with canonical JSON encoding and zero standard-library `encoding/json`
+  usage in library code.
+- **Zero background compactor:** Automatic inline O(live) space
+  reclamation (25% dead-space trigger) and power-safe `ftruncate` tail
+  truncation eliminate compaction pauses; hot engine metadata lives in flat
+  zero-pointer slabs (`journalDeltaDescs`, `primaryLiveTable`,
+  `primaryExactEpoch`).
+- **Hardware SIMD & compact keys:** Hardware SIMD CRC32C (**53.7 GB/s** on ARM64
+  PMULL / AMD64 PCLMUL), base-100 packed order-preserving keys
+  ([`internal/orderedkey`](internal/orderedkey) and
+  [`distribution/tuple.go`](distribution/tuple.go)), and [`internal/tin`](internal/tin)
+  full-text search (`RWMutex` concurrent readers, `d-1`/`tf-1` bitpacking, exact
+  Block-Max WAND, **173×** faster cached distributed FTS stats).
+
+### Horizontal scalability and durability
+
+- **High-density Multi-Raft RF3:** Quiescent idle ranges (**50,800×** faster at
+  1,024 idle groups), sharded `raftserve.Registry` (**5.51×** at 16 cores),
+  per-peer sharded `rafttransport` (**1.79 GB/s**, 0 allocs), **20.3×** LZ4
+  `NodeStore` WAL compression, **38.2×** single-pass LZ4 snapshots, and
+  **43.8×** `"VBX2"` columnar LZ4 exchange blocks.
+- **Elastic topology & distributed transactions:** Up to **4,096** groups/shards,
+  parallel shard-disjoint hot-shard splits and rebalance, active-standby
+  controller leases ([`internal/controllerlease`](internal/controllerlease)),
+  exactly-once write recovery, and interactive multi-shard 2PC with HLC global
+  MVCC ([`internal/hlc`](internal/hlc),
+  [`internal/distributedtxn`](internal/distributedtxn); **7.73×** group-commit
+  journal IOPS).
+- **Cloud-native operations:** Continuous PITR
+  ([`internal/pitr`](internal/pitr) `"VPIT"` v2: **1.55 GB/s** LZ4, **9.14×**
+  compression, SHA-256 chain, zero-dep S3 SigV4), zero-dep OpenTelemetry
+  OTLP/HTTP tracing ([`internal/tracing`](internal/tracing)), and a zero-dep
+  Kubernetes reconciling operator ([`internal/k8soperator`](internal/k8soperator)).
+- **Power-safe durability:** Domain-separated SHA-256 integrity envelopes
+  (`.catalog`/`.sequences`), crash-ordered online compaction, torn-EOF tail
+  recovery (`seglog` and `distributedtxn`), and ancestor directory `fsync`s.
+
+### Verification and ground-truth oracles
+
+- **SQLancer metamorphic & differential oracles** ([`internal/sqloracle`](internal/sqloracle)):
+  TLP, NoREC, DQP, DML-interleaved index/FK/sequence/generated-column/`MERGE`
+  oracles, and `pgwire` differential checking.
+- **SQLLogicTest** ([`internal/sqllogictest`](internal/sqllogictest)): embedded
+  ground-truth corpus and external 7M-query runner hook.
+- **Live PostgreSQL 18.6 differential oracle** ([`integration/pgcompat`](integration/pgcompat/README.md)):
+  grammar-guided `vibedb-pgdiff` oracle plus pinned PG 18.6 regression suite.
+- **TPC-H, Chaos DST, and fuzzing:** 14-query TPC-H ground-truth suite
+  ([`internal/tpch`](internal/tpch)), Multi-Raft Chaos DST
+  ([`internal/raftsim`](internal/raftsim)), and **125** Go fuzz targets (see
+  [testing strategy](docs/development/testing-strategy.md)).
 
 ## Quick start (embedded Go)
 
@@ -66,12 +143,12 @@ close semantics.
 
 | Interface | Use for | Guide |
 | --- | --- | --- |
-| Native Go (`vibedb`) | Embedded JSON collections, exact indexes, serializable transactions | [Native API](docs/api/native.md) |
-| Full-text search (`tin`) | Incremental BM25 TINQL search (`==>`, `SCORE()`) with `.tin` sidecar | [Search](docs/api/search.md) |
+| Native Go (`vibedb`) | Embedded JSON collections, exact indexes, serializable transactions, zero-compactor inline reclamation | [Native API](docs/api/native.md) |
+| Full-text search (`tin`) | Embedded & distributed BM25 TINQL search (`==>`, `SCORE()`), SIMD Block-Max WAND, `.tin` sidecars | [Search](docs/api/search.md) |
 | Typed queries (`query`) | Reusable compiled plans, explicit snapshots, bounded workspaces | [Query API](docs/api/query.md) |
-| `database/sql` | Embedded SQL tables, DDL, and Go connection pooling | [SQL API](docs/api/sql.md) |
-| PostgreSQL wire (`pgwire`) | `psql`, `pgx`, `lib/pq`, JDBC; TLS + SCRAM, `pg_stat_activity`, `pg_stat_statements` | [pgwire](docs/api/pgwire.md) |
-| RF3 cluster | Replicated SQL across physical nodes with embedded gateways | [Local cluster](docs/operations/local-cluster.md) |
+| `database/sql` | Embedded SQL tables, sequences, FKs, generated cols, views/matviews, `MERGE`, RBAC, Go connection pooling | [SQL API](docs/api/sql.md) |
+| PostgreSQL wire (`pgwire`) | `psql`, `pgx`, `lib/pq`, JDBC; TLS + SCRAM, `LISTEN`/`NOTIFY`, `COPY`, binary `DataRow`, `pg_stat_*` | [pgwire](docs/api/pgwire.md) |
+| RF3 cluster | Multi-Raft RF3 SQL, HLC global MVCC 2PC, distributed FTS, continuous PITR, online splits & scaling | [Local cluster](docs/operations/local-cluster.md) |
 
 SQL uses the VibeDB dialect, not full PostgreSQL; check the
 [SQL reference](docs/reference/sql.md) before porting queries.
@@ -80,46 +157,56 @@ SQL uses the VibeDB dialect, not full PostgreSQL; check the
 
 ```mermaid
 flowchart LR
-    Client["Go / SQL / pgwire"] --> Frontend["Gateway / Frontend<br/>catalog pin, planning, request ID"]
+    Client["Go / SQL / pgwire"] --> Frontend["Gateway / Frontend<br/>catalog pin, planning, HLC, request ID"]
     Frontend --> Local["Execution lanes & RF3 Raft groups<br/>catalog, request ledger, data shards"]
-    Local --> Log["Shared node log (one sync / wave)"]
-    Local --> Store["Durable collections<br/>immutable generations, exact & tin indexes"]
-    Local <--> Peers["Peer nodes (mTLS)"]
+    Local --> Log["Shared node log (LZ4 WAL, one sync / wave)"]
+    Local --> Store["Durable collections<br/>VCS1/VCS2, inline reclaim, exact & tin indexes"]
+    Local <--> Peers["Peer nodes (mTLS, sharded transport)"]
 ```
 
 - **Embedded engine:** Readers pin immutable generations; mutations publish
-  documents and exact indexes atomically; multi-collection transactions are
-  serializable and crash-atomic.
+  documents and exact indexes atomically; inline O(live) reclamation
+  and `ftruncate` keep disk footprint tight without a background compactor;
+  multi-collection transactions are serializable and crash-atomic.
 - **Distributed cluster:** Every shard, the catalog, and the request ledger is
-  an independent RF3 Raft group sharing a physical node's WAL and execution
-  lanes. Durable request identities give exactly-once write recovery.
-  Active-standby controller leases (`internal/controllerlease`) drive replica
-  moves, hot-shard splits, and scale-out/scale-in without downtime.
-- **Observability & operations:** Prometheus `/metrics`, `/healthz`, `/readyz`
-  (gateway, RF3 Raft, `ResourceGuard` watermarks, controller lease, version
-  window, `pgwire` sessions, `pg_stat_statements`); slow-query observer;
-  `vibedb cluster` operator CLI (`init-operator`, `init-node`, `rotate-cert`,
-  `policy`, `version --check-peers`, `join`, `rebalance`, `decommission`,
-  `status`).
+  an independent RF3 Raft group (up to 4,096 groups/shards with quiescent idle
+  ranges) sharing a physical node's LZ4-compressed WAL and execution lanes.
+  Durable request identities give exactly-once write recovery, interactive
+  multi-shard transactions use HLC global MVCC with 2PC recovery, and
+  active-standby controller leases drive parallel shard-disjoint splits,
+  rebalance, and scale-out/scale-in without downtime.
+- **Observability & operations:** Prometheus `/metrics`, `/healthz`, `/readyz`,
+  zero-dep OpenTelemetry OTLP/HTTP tracing, `ResourceGuard` admission
+  watermarks, slow-query observer, `pg_stat_activity`/`pg_stat_statements`,
+  continuous `"VPIT"` v2 PITR archiving, Kubernetes reconciling operator, and
+  the `vibedb cluster` operator CLI (`init-operator`, `init-node`,
+  `rotate-cert`, `policy`, `version --check-peers`, `join`, `rebalance`,
+  `decommission`, `status`).
 
-Read [Architecture](docs/architecture.md) and the
-[Design guide](docs/design/README.md) for invariants and failure models.
+Read [Architecture](docs/architecture.md), the
+[Design guide](docs/design/README.md), and
+[Deployment readiness](docs/operations/production-readiness.md) for invariants,
+failure models, and operator evidence levels.
 
 ## Key boundaries
 
 - **No cross-build format stability yet:** Rolling mixed-build upgrades and
   cross-build restore are not qualified end-to-end (use
   `vibedb cluster version --check-peers` for pre-flight window checks).
-- **Per-group consistency:** No global MVCC snapshot across Raft groups.
+- **Multi-group read cuts:** Default non-transactional multi-group RF3 reads
+  combine independent per-group cuts; interactive multi-shard transactions
+  (`internal/distributedtxn`) provide HLC global MVCC `ReadCut` (`internal/hlc`)
+  with 2PC recovery.
 - **Online splits:** Base-relation splits are process-qualified; global-index
   and repeated descendant splits are not yet end-to-end qualified.
-- **Full-text search:** Active `tin` index stays memory-resident (persisted to a
-  checksummed `.tin` sidecar for zero-scan reopen); distributed `==>` is not
-  qualified.
+- **Full-text search:** Active `tin` postings stay memory-resident (persisted to
+  a checksummed `.tin` sidecar for zero-scan reopen); distributed `==>` and
+  global BM25 `SCORE()` are development-grade.
 - **PostgreSQL wire:** Covers selected client flows, not full PostgreSQL SQL,
   catalog, or extension compatibility.
 
-See [stability and compatibility](docs/status.md), the generated
+See [stability and compatibility](docs/status.md),
+[defaults and limits](docs/reference/limits.md), the generated
 [embedded capability matrix](docs/capabilities.md), and the
 [distributed feature ledger](docs/distributed-feature-state.md).
 
@@ -132,6 +219,7 @@ make test
 
 `make` enables `GOEXPERIMENT=simd`; pass `GOEXPERIMENT=nosimd` for portable
 builds (see [SIMD](docs/simd.md)). Read [Contributing](CONTRIBUTING.md), the
-[developer guide](docs/development/README.md), and [Security](SECURITY.md).
-No project license is published; third-party notices in `LICENSE-*` apply to
-their incorporated work.
+[developer guide](docs/development/README.md), the
+[repository map](docs/development/repository-map.md), and
+[Security](SECURITY.md). No project license is published; third-party notices in
+`LICENSE-*` apply to their incorporated work.
