@@ -357,8 +357,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 1064 before verdict/sort skipping: the program gains the
 		// restricting plan pointer (8 bytes), matched against the
 		// executing Workspace so foreign plans never skip.
-		if got := unsafe.Sizeof(statementScalar{}); got != 1072 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1072", got)
+		// 1072 before sequences: the program gains the borrowed
+		// SequenceProvider interface (16 bytes), cleared on return.
+		if got := unsafe.Sizeof(statementScalar{}); got != 1088 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1088", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -369,8 +371,10 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 	case 4:
 		// 440 before verdict/sort skipping: the program gains a 4-byte
 		// restricting plan pointer.
-		if got := unsafe.Sizeof(statementScalar{}); got != 444 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 444", got)
+		// 444 before sequences: the program gains the 8-byte borrowed
+		// SequenceProvider interface.
+		if got := unsafe.Sizeof(statementScalar{}); got != 452 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 452", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)
