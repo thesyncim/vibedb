@@ -1948,3 +1948,267 @@ func BenchmarkCompactPrimaryStripePointRead(b *testing.B) {
 		}
 	}
 }
+
+func compactPrimaryFrontKeyTestPage(t testing.TB, count int) (CompactPrimaryStripeView, []CommonPrimaryLeafRecord) {
+	t.Helper()
+	records := make([]CommonPrimaryLeafRecord, count)
+	for i := range count {
+		key := fmt.Sprintf("tenant/%02d/doc:%04d/shard-%c:%02x", i/128, i, 'a'+(i%26), (i*37)&0xff)
+		records[i] = CommonPrimaryLeafRecord{
+			Key:   []byte(key),
+			Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"id":%d,"tag":"v%d"}`, i, i%7)},
+		}
+	}
+	builder := NewUnifiedPrimaryLeafBuilder()
+	payload, err := BuildCompactPrimaryStripePayload(records, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extent := int(physicalPageQuantum)
+	for extent < PageHeaderSize+len(payload)+PageTrailerSize {
+		extent <<= 1
+	}
+	storeID := unifiedTestStoreID()
+	page, err := EncodeCompactPrimaryStripe(
+		make([]byte, extent),
+		CommonPrimaryLeafHeader{
+			StoreID: storeID, Generation: 1, Bucket: 0, PageSize: uint32(extent),
+		},
+		records, builder,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	view, err := OpenCompactPrimaryStripe(
+		page, storeID, 0,
+		PageRef{
+			Offset: 4096, Length: uint32(extent), LogicalID: logicalID,
+			Generation: 1, Kind: PagePrimaryLeaf,
+		},
+		1, unifiedTestBounds(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view, records
+}
+
+func TestCompactPrimaryStripeFindKeyFrontRestartBlocks(t *testing.T) {
+	view, records := compactPrimaryFrontKeyTestPage(t, 520)
+	if view.key.kind != compactStreamFront {
+		t.Fatalf("key stream kind=%v, want compactStreamFront (%v)", view.key.kind, compactStreamFront)
+	}
+	for wantRow, rec := range records {
+		gotRow, ok := view.FindKey(rec.Key)
+		if !ok || gotRow != wantRow {
+			t.Fatalf("FindKey(%q) = (%d, %v), want (%d, true)", rec.Key, gotRow, ok, wantRow)
+		}
+	}
+	// Missing keys: empty, before first, between rows, around restart boundaries, after last.
+	missing := [][]byte{
+		nil,
+		{},
+		[]byte("tenant/00/doc:0000/shard-a:0"),
+		[]byte("tenant/00/doc:0000/shard-a:00z"),
+		[]byte("tenant/00/doc:0063/shard-z:ff"),
+		[]byte("tenant/00/doc:0064/shard-a:00"),
+		[]byte("tenant/00/doc:0064/shard-z:ff"),
+		[]byte("tenant/99/doc:9999/shard-z:ff"),
+	}
+	for _, key := range missing {
+		if row, ok := view.FindKey(key); ok {
+			t.Fatalf("FindKey(%q) = (%d, true), want false", key, row)
+		}
+	}
+}
+
+func BenchmarkCompactPrimaryStripeFindKeyFront(b *testing.B) {
+	view, records := compactPrimaryFrontKeyTestPage(b, 4096)
+	if view.key.kind != compactStreamFront {
+		b.Fatalf("key stream kind=%v, want compactStreamFront (%v)", view.key.kind, compactStreamFront)
+	}
+	key := records[3077].Key
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		row, ok := view.FindKey(key)
+		if !ok || row != 3077 {
+			b.Fatalf("FindKey = (%d, %v), want (3077, true)", row, ok)
+		}
+	}
+}
+
+func TestCompactPrimaryStripeFindKeyRestartStreams(t *testing.T) {
+	for _, rows := range []int{1, 64, 65, 193} {
+		// Sorted integer keys (1000..1000+rows*3) keep lexicographic and numeric order identical.
+		ints := make([]int64, rows)
+		intKeys := make([][]byte, rows)
+		for i := range rows {
+			ints[i] = int64(1000 + i*3)
+			intKeys[i] = AppendCanonicalInt(nil, ints[i])
+		}
+		alphaKeys := make([][]byte, rows)
+		for i := range rows {
+			alphaKeys[i] = []byte(fmt.Sprintf("k%04d-aa", i*2))
+		}
+		cases := []struct {
+			name   string
+			kind   uint8
+			keys   [][]byte
+			encode func() compactStreamEncoding
+			miss   [][]byte
+		}{
+			{
+				name:   fmt.Sprintf("delta/%d", rows),
+				kind:   compactStreamDelta,
+				keys:   intKeys,
+				encode: func() compactStreamEncoding { return encodeCompactDelta(ints) },
+				miss: [][]byte{
+					[]byte("0999"),
+					[]byte("1001"),
+					AppendCanonicalInt(nil, int64(1000+63*3+1)),
+					AppendCanonicalInt(nil, int64(1000+64*3+1)),
+					AppendCanonicalInt(nil, int64(1000+rows*3)),
+				},
+			},
+			{
+				name: fmt.Sprintf("deltaPack/%d", rows),
+				kind: compactStreamDeltaPack,
+				keys: intKeys,
+				encode: func() compactStreamEncoding {
+					var s compactStreamScratch
+					return s.encodeDeltaPack(0, ints)
+				},
+				miss: [][]byte{
+					[]byte("0999"),
+					[]byte("1001"),
+					AppendCanonicalInt(nil, int64(1000+63*3+1)),
+					AppendCanonicalInt(nil, int64(1000+64*3+1)),
+					AppendCanonicalInt(nil, int64(1000+rows*3)),
+				},
+			},
+			{
+				name: fmt.Sprintf("alphabet/%d", rows),
+				kind: compactStreamAlphabet,
+				keys: alphaKeys,
+				encode: func() compactStreamEncoding {
+					var s compactStreamScratch
+					enc, ok := s.encodeAlphabet(0, alphaKeys, 0)
+					if !ok {
+						t.Fatal("encodeAlphabet rejected keys")
+					}
+					return enc
+				},
+				miss: [][]byte{
+					[]byte("k0000-a"),
+					[]byte("k0001-aa"),
+					[]byte("k0127-aa"),
+					[]byte("k0129-aa"),
+					[]byte("k9999-zz"),
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				raw, err := tc.encode().appendBinary(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stream, ok := admittedCompactStream(raw)
+				if !ok || stream.kind != tc.kind {
+					t.Fatalf("admittedCompactStream ok=%v kind=%d, want %d", ok, stream.kind, tc.kind)
+				}
+				view := CompactPrimaryStripeView{rows: rows, key: stream}
+				for wantRow, key := range tc.keys {
+					gotRow, found := view.FindKey(key)
+					if !found || gotRow != wantRow {
+						t.Fatalf("FindKey(%q) = (%d, %v), want (%d, true)", key, gotRow, found, wantRow)
+					}
+				}
+				for _, key := range tc.miss {
+					if gotRow, found := view.FindKey(key); found {
+						t.Fatalf("FindKey(%q) = (%d, true), want false", key, gotRow)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestCompactPrimaryStripeFindKeyFrontMalformedDoesNotPanic(t *testing.T) {
+	malformed := [][]byte{
+		{},
+		{1, 2},
+		{0xff, 0xff, 0xff, 0xff},
+		{4, 0, 0, 0, 0xff},                               // truncated uvarint length
+		{4, 0, 0, 0, 50, 'a'},                            // length exceeds remaining
+		{4, 0, 0, 0, 2, 'a', 'b'},                        // truncated delta row 1
+		{4, 0, 0, 0, 2, 'a', 'b', 0xf1, 'c'},             // prefix (15) > len(candidate) (2)
+		{4, 0, 0, 0, 2, 'a', 'b', 0x0f, 'c'},             // suffix (15) > remaining
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 0xff},            // truncated escape prefix uvarint
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 1, 0xff},         // truncated escape suffix uvarint
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 10, 1, 'c'},      // escape prefix > len(candidate)
+		{4, 0, 0, 0, 2, 'a', 'b', 0xff, 1, 10, 'c'},      // escape suffix > remaining
+	}
+	for i, data := range malformed {
+		view := CompactPrimaryStripeView{
+			rows: 2,
+			key: compactStreamView{
+				kind:  compactStreamFront,
+				count: 2,
+				data:  data,
+			},
+		}
+		if row, ok := view.FindKey([]byte("z")); ok {
+			t.Fatalf("case %d: FindKey unexpectedly matched row=%d", i, row)
+		}
+	}
+}
+
+func TestCompactPrimaryStripeValidateManyShapes(t *testing.T) {
+	// More than 64 distinct shapes exercises the heap-fallback path in validate().
+	const rows = 70
+	records := make([]CommonPrimaryLeafRecord, rows)
+	for i := range rows {
+		records[i] = CommonPrimaryLeafRecord{
+			Key:   []byte(fmt.Sprintf("k/%04d", i)),
+			Value: CommonPrimaryLeafValue{Inline: []byte(fmt.Sprintf(`{"f%02d":%d}`, i, i))},
+		}
+	}
+	builder := NewUnifiedPrimaryLeafBuilder()
+	payload, err := BuildCompactPrimaryStripePayload(records, builder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extent := int(physicalPageQuantum)
+	for extent < PageHeaderSize+len(payload)+PageTrailerSize {
+		extent <<= 1
+	}
+	storeID := unifiedTestStoreID()
+	page, err := EncodeCompactPrimaryStripe(
+		make([]byte, extent),
+		CommonPrimaryLeafHeader{
+			StoreID: storeID, Generation: 1, Bucket: 0, PageSize: uint32(extent),
+		},
+		records, builder,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logicalID, _ := CommonPrimaryLeafLogicalID(0)
+	view, err := OpenCompactPrimaryStripe(
+		page, storeID, 0,
+		PageRef{
+			Offset: 4096, Length: uint32(extent), LogicalID: logicalID,
+			Generation: 1, Kind: PagePrimaryLeaf,
+		},
+		1, unifiedTestBounds(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.shapeCount <= 64 {
+		t.Fatalf("shapeCount=%d, want > 64 to cover heap fallback", view.shapeCount)
+	}
+}

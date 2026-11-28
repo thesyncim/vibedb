@@ -30,8 +30,8 @@ func TestPageChecksumPCLMUL8MatchesStandardLibrary(t *testing.T) {
 }
 
 func TestPageChecksumAVX512MatchesStandardLibrary(t *testing.T) {
-	if !archsimd.X86.AVX512() || !archsimd.X86.AVX512VPCLMULQDQ() {
-		t.Skip("AVX-512 plus VPCLMULQDQ unavailable")
+	if !archsimd.X86.AVX512() || !archsimd.X86.AVX512VPCLMULQDQ() || !xsyscpu.X86.HasPCLMULQDQ {
+		t.Skip("AVX-512 plus VPCLMULQDQ and PCLMULQDQ unavailable")
 	}
 	table := crc32.MakeTable(crc32.Castagnoli)
 	data := make([]byte, (128<<10)+63)

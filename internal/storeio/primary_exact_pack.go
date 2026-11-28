@@ -148,23 +148,30 @@ func (e *PrimaryExactPackEncoder) encode(dst []byte, physicalQuantum int, allowL
 	codec := byte(primaryExactPackRaw)
 	body := e.frame
 	if allowLZ4 {
-		bound := lz4.CompressBlockBound(decodedBytes)
-		if cap(e.compressed) < bound {
+		rawUsed := PrimaryExactPackEnvelopeBytes + PrimaryExactPackHeaderBytes + decodedBytes
+		raw, rawOK := primaryExactPackRoundUp(rawUsed, physicalQuantum)
+		minCompressed, minOK := primaryExactPackRoundUp(PrimaryExactPackEnvelopeBytes+PrimaryExactPackHeaderBytes+1, physicalQuantum)
+		if !rawOK || !minOK {
 			return dst, ErrPrimaryExactPackBounds
 		}
-		e.compressed = e.compressed[:bound]
-		n, err := e.compressor.CompressBlock(e.frame, e.compressed)
-		if err != nil {
-			return dst, ErrPrimaryExactPackBounds
-		}
-		if n > 0 {
-			raw, rawOK := primaryExactPackRoundUp(PrimaryExactPackEnvelopeBytes+PrimaryExactPackHeaderBytes+decodedBytes, physicalQuantum)
-			compressed, compressedOK := primaryExactPackRoundUp(PrimaryExactPackEnvelopeBytes+PrimaryExactPackHeaderBytes+n, physicalQuantum)
-			if !rawOK || !compressedOK {
+		if raw > minCompressed {
+			bound := lz4.CompressBlockBound(decodedBytes)
+			if cap(e.compressed) < bound {
 				return dst, ErrPrimaryExactPackBounds
 			}
-			if compressed < raw {
-				codec, body = primaryExactPackLZ4, e.compressed[:n]
+			e.compressed = e.compressed[:bound]
+			n, err := e.compressor.CompressBlock(e.frame, e.compressed)
+			if err != nil {
+				return dst, ErrPrimaryExactPackBounds
+			}
+			if n > 0 {
+				compressed, compressedOK := primaryExactPackRoundUp(PrimaryExactPackEnvelopeBytes+PrimaryExactPackHeaderBytes+n, physicalQuantum)
+				if !compressedOK {
+					return dst, ErrPrimaryExactPackBounds
+				}
+				if compressed < raw {
+					codec, body = primaryExactPackLZ4, e.compressed[:n]
+				}
 			}
 		}
 	}
@@ -183,7 +190,7 @@ func (e *PrimaryExactPackEncoder) encode(dst []byte, physicalQuantum int, allowL
 	binary.LittleEndian.PutUint32(pack[12:], uint32(len(body)))
 	binary.LittleEndian.PutUint32(pack[16:], uint32(dirBytes))
 	binary.LittleEndian.PutUint32(pack[20:], uint32(total))
-	binary.LittleEndian.PutUint32(pack[24:], crc32.Checksum(e.frame, primaryExactPackCRCTable))
+	binary.LittleEndian.PutUint32(pack[24:], PageChecksum(e.frame))
 	copy(pack[PrimaryExactPackHeaderBytes:], body)
 	return dst, nil
 }
@@ -262,7 +269,7 @@ func (d *PrimaryExactPackDecoder) Open(src []byte) error {
 		}
 		frame = d.workspace
 	}
-	if crc32.Checksum(frame, primaryExactPackCRCTable) != binary.LittleEndian.Uint32(src[24:]) {
+	if PageChecksum(frame) != binary.LittleEndian.Uint32(src[24:]) {
 		return bad()
 	}
 	dir := frame[:dirBytes]

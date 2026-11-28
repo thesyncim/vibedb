@@ -6,6 +6,8 @@ import (
 	"hash/crc32"
 	"simd/archsimd"
 	"unsafe"
+
+	xsyscpu "golang.org/x/sys/cpu"
 )
 
 // The folding schedule and constants are generated from the CRC32C polynomial
@@ -46,19 +48,33 @@ var (
 	crc32cFold16PCLMUL           = [2]uint64{0xf20c0dfe, 0x493c7d27}
 )
 
+var (
+	pageChecksumHasAVX512VPCLMUL = archsimd.X86.AVX512() &&
+		archsimd.X86.AVX512VPCLMULQDQ() &&
+		xsyscpu.X86.HasPCLMULQDQ
+	pageChecksumHasAVXPCLMUL = archsimd.X86.AVX() && xsyscpu.X86.HasPCLMULQDQ
+)
+
 func pageChecksum(data []byte) uint32 {
-	// Keep the standard library's hardware-aware CRC32C path authoritative.
-	// The pure-Go SIMD bodies remain directly correctness- and ISA-tested
-	// candidates, but feature availability alone does not select one for every
-	// durable write.
+	if len(data) >= 256 {
+		if pageChecksumHasAVX512VPCLMUL {
+			return pageChecksumAVX512(data)
+		}
+		if pageChecksumHasAVXPCLMUL {
+			return pageChecksumPCLMUL8(data)
+		}
+	} else if len(data) >= 128 && pageChecksumHasAVXPCLMUL {
+		return pageChecksumPCLMUL8(data)
+	}
 	return crc32.Checksum(data, pageChecksumTable)
 }
 
 // pageChecksumPCLMUL8 folds eight independent 128-bit streams. Eight streams
 // cover 4 KiB and 64 KiB pages without a scalar tail and hide PCLMUL latency on
-// ordinary AVX-era amd64 CPUs. It remains a directly tested candidate rather
-// than a dispatched tier. Any future dispatch requires an exact PCLMUL
-// capability check; AVX alone does not imply PCLMUL.
+// ordinary AVX-era amd64 CPUs. Callers must verify both AVX and PCLMULQDQ via
+// runtime CPUID and len(data) >= 128.
+//
+//go:noinline
 func pageChecksumPCLMUL8(data []byte) uint32 {
 	base := unsafe.SliceData(data)
 	x0 := loadCRC32CBlock128(base, 0).
@@ -122,7 +138,11 @@ func pageChecksumPCLMUL8(data []byte) uint32 {
 // pageChecksumAVX512 folds four independent 512-bit streams with VPCLMULQDQ.
 // A final 128-bit PCLMUL stage reduces the residue; only a sub-256-byte tail
 // uses the standard CRC32C updater. Everything is Go SIMD intrinsics and stack
-// values: this package owns no assembly implementation.
+// values: this package owns no assembly implementation. Callers must verify
+// AVX-512, AVX512VPCLMULQDQ, and PCLMULQDQ via runtime CPUID and
+// len(data) >= 256.
+//
+//go:noinline
 func pageChecksumAVX512(data []byte) uint32 {
 	base := unsafe.SliceData(data)
 	x0 := loadCRC32CBlock(base, 0).
