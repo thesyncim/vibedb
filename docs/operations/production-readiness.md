@@ -13,10 +13,10 @@ evaluation deployment must provide externally.
 | Local RF3 start, SQL write, restart | Development | `ci.yml` (`portable-rf3`, Linux & macOS) | [Local cluster](local-cluster.md) |
 | Process kills, partitions, exact replay | Qualified (Linux) | `durable-rf3-external.yml`, `durable-rf3-multirelation.yml` | [Node failure](node-failure.md) |
 | Online 3 → 4 → 3 node scaling | Qualified (Linux) | `seamless-scale-in-out.yml` (`shared-runner`) | [Scaling](scaling.md) |
-| Automatic hot-shard split | Qualified (Linux, launcher) | `dev-hot-split.yml` | [Hot-shard splits](hot-shard-splits.md) |
+| Automatic hot-shard split | Qualified (Linux, base-relation launcher) / Unit-qualified (descendant & global-index) | `dev-hot-split.yml`, `internal/splitcontroller`, `internal/rangesplit`, `internal/replicatedstate`, `sql/driver` | [Hot-shard splits](hot-shard-splits.md) |
 | Live backup & fresh-identity restore | Restore serving/failover qualified (Linux) | `restore-rf3-external.yml` | [Backup & restore](backup-restore.md) |
 | Continuous PITR WAL archiving & replay | Development | `internal/pitr` tests (`"VPIT"` LZ4, SHA-256 chain, zero-dep S3 SigV4 / FS) | [Backup & restore](backup-restore.md) |
-| Interactive multi-shard 2PC & HLC global MVCC | Development | `internal/hlc`, `internal/distributedtxn` tests | [Distributed transactions](../design/distributed-transactions.md) |
+| Interactive multi-shard 2PC, HLC global MVCC & RF3 follower reads | Development | `internal/hlc`, `internal/distributedtxn`, `internal/raftservice`, `shardservice`, `gateway` tests (`ReadStale` follower reads & closed-timestamp propagation) | [Distributed transactions](../design/distributed-transactions.md) |
 | Distributed FTS & RF3 distributed DML | Development | `gateway`, `shardservice`, `internal/tin` tests (global BM25, CAS-fenced DML) | [Search](../api/search.md) |
 | Single schema generation rollout | Development | Unit & process tests | [Schema rollouts](schema-rollouts.md) |
 | Kubernetes Kind topology & reconciling operator | Qualified (Kind) / Development (operator) | `ci.yml` (`kubernetes-rf3`), `internal/k8soperator` tests | [Kubernetes](kubernetes.md) |
