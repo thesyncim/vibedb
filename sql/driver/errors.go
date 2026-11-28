@@ -182,7 +182,39 @@ var (
 	// not contain every shard-key column. Per-shard uniqueness would otherwise
 	// stop being global uniqueness, so the placement is refused when it is bound.
 	ErrShardKeyNotLocal = errors.New("vibedb: unique or primary key does not contain every shard-key column")
+	// ErrPermissionDenied reports an operation refused by SQL role-based access
+	// control (PostgreSQL SQLSTATE 42501).
+	ErrPermissionDenied = errors.New("vibedb: permission denied")
+	// ErrRoleNotFound reports a statement naming a SQL role absent from the
+	// durable catalog (PostgreSQL SQLSTATE 42704).
+	ErrRoleNotFound = errors.New("vibedb: role does not exist")
+	// ErrRoleExists reports CREATE ROLE without IF NOT EXISTS naming an
+	// existing role (PostgreSQL SQLSTATE 42710).
+	ErrRoleExists = errors.New("vibedb: role already exists")
+	// ErrRoleCycle reports a role membership grant that would create a cycle
+	// (PostgreSQL SQLSTATE 0LP01).
+	ErrRoleCycle = errors.New("vibedb: role membership cycle detected")
+	// ErrTooManyRoles bounds the durable SQL role catalog.
+	ErrTooManyRoles = errors.New("vibedb: SQL catalog exceeds the role-count bound")
 )
+
+// PermissionDeniedError is a typed RBAC refusal carrying PostgreSQL SQLSTATE
+// 42501 and unwrapping to ErrPermissionDenied.
+type PermissionDeniedError struct {
+	Detail string
+}
+
+func (e *PermissionDeniedError) Error() string {
+	if e == nil || e.Detail == "" {
+		return ErrPermissionDenied.Error()
+	}
+	return fmt.Sprintf("%v: %s", ErrPermissionDenied, e.Detail)
+}
+
+func (e *PermissionDeniedError) Unwrap() error { return ErrPermissionDenied }
+
+// SQLState returns PostgreSQL SQLSTATE 42501 (insufficient_privilege).
+func (e *PermissionDeniedError) SQLState() string { return "42501" }
 
 // tableDependencyError preserves the source location of a physical relation
 // across prepare-time validation and execution-time catalog revalidation. It

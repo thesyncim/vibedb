@@ -66,6 +66,20 @@ const (
 	// KindAnalyze is an ANALYZE [table] statement, carried in
 	// [Statement.AnalyzeStmt].
 	KindAnalyze
+	// KindCreateRole is CREATE ROLE / CREATE USER, carried in [Statement.CreateRole].
+	KindCreateRole
+	// KindAlterRole is ALTER ROLE / ALTER USER, carried in [Statement.AlterRole].
+	KindAlterRole
+	// KindDropRole is DROP ROLE / DROP USER, carried in [Statement.DropRole].
+	KindDropRole
+	// KindGrant is GRANT, carried in [Statement.Grant].
+	KindGrant
+	// KindRevoke is REVOKE, carried in [Statement.Revoke].
+	KindRevoke
+	// KindSetRole is SET ROLE, carried in [Statement.SetRole].
+	KindSetRole
+	// KindResetRole is RESET ROLE, carried in [Statement.ResetRole].
+	KindResetRole
 )
 
 // String answers the statement's leading keyword.
@@ -111,6 +125,20 @@ func (k Kind) String() string {
 		return "REFRESH MATERIALIZED VIEW"
 	case KindAnalyze:
 		return "ANALYZE"
+	case KindCreateRole:
+		return "CREATE ROLE"
+	case KindAlterRole:
+		return "ALTER ROLE"
+	case KindDropRole:
+		return "DROP ROLE"
+	case KindGrant:
+		return "GRANT"
+	case KindRevoke:
+		return "REVOKE"
+	case KindSetRole:
+		return "SET ROLE"
+	case KindResetRole:
+		return "RESET ROLE"
 	}
 	return "SELECT"
 }
@@ -160,6 +188,13 @@ type Statement struct {
 	Merge                   *MergeStmt
 	RefreshMaterializedView *RefreshMaterializedViewStmt
 	AnalyzeStmt             *AnalyzeStmt
+	CreateRole              *CreateRoleStmt
+	AlterRole               *AlterRoleStmt
+	DropRole                *DropRoleStmt
+	Grant                   *GrantStmt
+	Revoke                  *RevokeStmt
+	SetRole                 *SetRoleStmt
+	ResetRole               *ResetRoleStmt
 }
 
 // ReturnsRows reports whether this parsed statement must execute through a
@@ -224,7 +259,9 @@ func (s *Statement) Params() int {
 	case KindCreateTable, KindCreateIndex, KindAlterTable, KindDropTable, KindTruncate, KindDropIndex,
 		KindCreateView, KindDropView, KindRefreshMaterializedView, KindAnalyze,
 		KindCreateSequence, KindAlterSequence, KindDropSequence,
-		KindSavepoint, KindReleaseSavepoint, KindRollbackToSavepoint:
+		KindSavepoint, KindReleaseSavepoint, KindRollbackToSavepoint,
+		KindCreateRole, KindAlterRole, KindDropRole, KindGrant, KindRevoke,
+		KindSetRole, KindResetRole:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the
 		// statement is prepared, so there is nothing left for a bind to supply.

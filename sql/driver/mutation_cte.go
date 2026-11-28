@@ -41,7 +41,20 @@ func (c *conn) queryMutationCTE(
 		end   int
 		sql   string
 	}
-	var reps []replacement
+	type preparedMutation struct {
+		cte  *sqlast.CommonTableExpr
+		stmt *stmt
+	}
+	var prepared []preparedMutation
+	closePrepared := func() {
+		for _, pm := range prepared {
+			if pm.stmt != nil {
+				_ = pm.stmt.Close()
+			}
+		}
+	}
+	// Prepare and check RBAC on ALL mutation CTEs before executing the first
+	// one so an unauthorized later CTE never leaves an earlier CTE committed.
 	for i := range sel.With.CTEs {
 		cte := &sel.With.CTEs[i]
 		if cte.MutationSQL == "" {
@@ -49,14 +62,27 @@ func (c *conn) queryMutationCTE(
 		}
 		subStmt, err := c.prepareContext(ctx, cte.MutationSQL)
 		if err != nil {
+			closePrepared()
 			return nil, err
 		}
+		if err := subStmt.checkRBAC(); err != nil {
+			_ = subStmt.Close()
+			closePrepared()
+			return nil, err
+		}
+		prepared = append(prepared, preparedMutation{cte: cte, stmt: subStmt})
+	}
+	defer closePrepared()
+
+	var reps []replacement
+	for pi := range prepared {
+		cte := prepared[pi].cte
+		subStmt := prepared[pi].stmt
 		var cols []string
 		var matRows [][]sqldriver.Value
 		if subStmt.tree.ReturnsRows() {
 			r, qErr := subStmt.QueryContext(ctx, nil)
 			if qErr != nil {
-				_ = subStmt.Close()
 				return nil, qErr
 			}
 			cols = append([]string(nil), r.Columns()...)
@@ -68,7 +94,6 @@ func (c *conn) queryMutationCTE(
 				}
 				if nErr != nil {
 					_ = r.Close()
-					_ = subStmt.Close()
 					return nil, nErr
 				}
 				matRows = append(matRows, row)
@@ -76,11 +101,11 @@ func (c *conn) queryMutationCTE(
 			_ = r.Close()
 		} else {
 			if _, eErr := subStmt.ExecContext(ctx, nil); eErr != nil {
-				_ = subStmt.Close()
 				return nil, eErr
 			}
 		}
 		_ = subStmt.Close()
+		prepared[pi].stmt = nil
 
 		// Build a pure SELECT replacement for this CTE body.
 		var b strings.Builder

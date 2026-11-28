@@ -312,6 +312,7 @@ type conn struct {
 	// default single-store path.
 	routing    *distribution.Router
 	seqSession connSeqSession
+	activeRole string
 }
 
 var (
@@ -597,10 +598,14 @@ func (c *conn) prepareContextMode(
 		params:     tree.Params(),
 		paramKinds: statementParamKinds(tree),
 	}
+	populateStatementRBAC(s, tree)
 	s.paramPositions = statementDocumentParamPositions(tree, s.paramKinds)
 	queryParameterTypes, err := queryParameterTypes(parameterTypes, s.paramKinds)
 	if err != nil {
 		return nil, err
+	}
+	if isRBACStatementKind(tree.Kind) {
+		return s, nil
 	}
 	if tree.Kind == sqlast.KindCreateView || tree.Kind == sqlast.KindDropView ||
 		tree.Kind == sqlast.KindRefreshMaterializedView || tree.Kind == sqlast.KindAnalyze {
@@ -889,6 +894,7 @@ func (c *conn) Close() error {
 	c.rowset = rows{closed: true}
 	c.tx = nil
 	c.routing = nil
+	c.activeRole = ""
 	return err
 }
 

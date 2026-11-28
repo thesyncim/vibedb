@@ -147,6 +147,13 @@ type Parser struct {
 	createSeq             CreateSequenceStmt
 	alterSeq              AlterSequenceStmt
 	dropSeq               DropSequenceStmt
+	createRole            CreateRoleStmt
+	alterRole             AlterRoleStmt
+	dropRole              DropRoleStmt
+	grant                 GrantStmt
+	revoke                RevokeStmt
+	setRole               SetRoleStmt
+	resetRole             ResetRoleStmt
 	allowTrailingWithData bool
 	trailingWithDataPos   int
 

@@ -49,6 +49,12 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case tokenTextEqual(p.tok, "SEQUENCE"):
 		dst.Kind, dst.CreateSequence = KindCreateSequence, &p.createSeq
 		return p.parseCreateSequence()
+	case tokenTextEqual(p.tok, "ROLE"):
+		dst.Kind, dst.CreateRole = KindCreateRole, &p.createRole
+		return p.parseCreateRole(false)
+	case tokenTextEqual(p.tok, "USER"):
+		dst.Kind, dst.CreateRole = KindCreateRole, &p.createRole
+		return p.parseCreateRole(true)
 	case p.atKeyword(kwMaterialized):
 		position := p.tok.pos
 		p.advance()
@@ -82,7 +88,7 @@ func (p *Parser) parseCreate(dst *Statement) error {
 func isUnsupportedCreateObject(name string) bool {
 	switch asciiUpper(name) {
 	case "SCHEMA", "TYPE", "DOMAIN", "FUNCTION", "PROCEDURE",
-		"TRIGGER", "EXTENSION", "ROLE", "USER", "POLICY", "DATABASE",
+		"TRIGGER", "EXTENSION", "POLICY", "DATABASE",
 		"PUBLICATION", "SUBSCRIPTION", "TABLESPACE", "COLLATION",
 		"AGGREGATE", "OPERATOR", "RULE", "SERVER", "FOREIGN", "TEMP", "TEMPORARY", "UNLOGGED":
 		return true
@@ -118,8 +124,11 @@ func (p *Parser) parseAlter(dst *Statement) error {
 	case tokenTextEqual(p.tok, "SEQUENCE"):
 		dst.Kind, dst.AlterSequence = KindAlterSequence, &p.alterSeq
 		return p.parseAlterSequence()
+	case tokenTextEqual(p.tok, "ROLE"), tokenTextEqual(p.tok, "USER"):
+		dst.Kind, dst.AlterRole = KindAlterRole, &p.alterRole
+		return p.parseAlterRole()
 	default:
-		return p.featureNotSupportedHere("ALTER supports TABLE and SEQUENCE in the bounded catalog subset")
+		return p.featureNotSupportedHere("ALTER supports TABLE, SEQUENCE, and ROLE in the bounded catalog subset")
 	}
 }
 
