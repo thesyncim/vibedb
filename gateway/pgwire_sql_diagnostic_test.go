@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"path/filepath"
@@ -131,7 +132,7 @@ func sqlDiagnosticSingleRow(t *testing.T, messages map[byte][][]byte) string {
 	return string(rows[0][6:])
 }
 
-func seedSQLDiagnosticEmbeddedDatabase(t *testing.T, database *sqldriver.Database) {
+func seedSQLDiagnosticEmbeddedDatabase(t *testing.T, database *sqldriver.Database, tenantID string) {
 	t.Helper()
 	session, err := database.NewSession(t.Context())
 	if err != nil {
@@ -140,7 +141,7 @@ func seedSQLDiagnosticEmbeddedDatabase(t *testing.T, database *sqldriver.Databas
 	defer session.Close()
 	for _, statement := range []string{
 		`CREATE TABLE messages (tenant_id STRING PRIMARY KEY, n INTEGER NOT NULL)`,
-		`INSERT INTO messages (tenant_id, n) VALUES ('a1', 1)`,
+		fmt.Sprintf(`INSERT INTO messages (tenant_id, n) VALUES ('%s', 1)`, tenantID),
 	} {
 		prepared, err := session.Prepare(t.Context(), statement)
 		if err != nil {
@@ -155,6 +156,8 @@ func seedSQLDiagnosticEmbeddedDatabase(t *testing.T, database *sqldriver.Databas
 }
 
 func TestPostgreSQLGatewayRuntimeDiagnosticsMatchEmbeddedAndRecover(t *testing.T) {
+	shardAKeys, _ := twoShardSeedKeys(t)
+	tenantID := shardAKeys[0]
 	client, _ := newTwoShardCluster(t, 3)
 	t.Cleanup(func() { _ = client.Close() })
 	executor := NewExecutor(client, NewCatalogHolder(twoShardSnapshot(t, 1, 3)), Options{})
@@ -179,7 +182,7 @@ func TestPostgreSQLGatewayRuntimeDiagnosticsMatchEmbeddedAndRecover(t *testing.T
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = database.Close() })
-	seedSQLDiagnosticEmbeddedDatabase(t, database)
+	seedSQLDiagnosticEmbeddedDatabase(t, database, tenantID)
 	embeddedServer, err := pgwire.NewServer(
 		database, pgwire.Options{Auth: pgwire.Trust(), Database: "app"},
 	)
@@ -198,16 +201,16 @@ func TestPostgreSQLGatewayRuntimeDiagnosticsMatchEmbeddedAndRecover(t *testing.T
 		redactText string
 	}{
 		{
-			name: "division_by_zero", sql: `SELECT n / 0 FROM messages WHERE tenant_id = 'a1'`,
+			name: "division_by_zero", sql: fmt.Sprintf(`SELECT n / 0 FROM messages WHERE tenant_id = '%s'`, tenantID),
 			state: "22012", position: 10,
 		},
 		{
-			name: "numeric_range", sql: `SELECT CAST(CAST(n AS TEXT) || 'e999999999999999999999' AS NUMERIC) FROM messages WHERE tenant_id = 'a1'`,
+			name: "numeric_range", sql: fmt.Sprintf(`SELECT CAST(CAST(n AS TEXT) || 'e999999999999999999999' AS NUMERIC) FROM messages WHERE tenant_id = '%s'`, tenantID),
 			state: "22003", position: 8,
 		},
 		{
-			name: "invalid_typed_input", sql: `SELECT CAST(tenant_id AS BOOLEAN) FROM messages WHERE tenant_id = 'a1'`,
-			state: "22P02", position: 8, redactText: "a1",
+			name: "invalid_typed_input", sql: fmt.Sprintf(`SELECT CAST(tenant_id AS BOOLEAN) FROM messages WHERE tenant_id = '%s'`, tenantID),
+			state: "22P02", position: 8, redactText: tenantID,
 		},
 	}
 	for _, test := range tests {
@@ -237,7 +240,7 @@ func TestPostgreSQLGatewayRuntimeDiagnosticsMatchEmbeddedAndRecover(t *testing.T
 			for name, session := range map[string]sqlDiagnosticWireSession{
 				"gateway": gateway, "embedded": embedded,
 			} {
-				recovery := session.query(t, `SELECT n FROM messages WHERE tenant_id = 'a1'`)
+				recovery := session.query(t, fmt.Sprintf(`SELECT n FROM messages WHERE tenant_id = '%s'`, tenantID))
 				sqlDiagnosticReadyIdle(t, recovery)
 				if value := sqlDiagnosticSingleRow(t, recovery); value != "1" {
 					t.Fatalf("%s recovery row = %q, want 1", name, value)

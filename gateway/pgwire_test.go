@@ -3,9 +3,11 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -279,9 +281,29 @@ func TestPostgreSQLPreparedReadReusesPhysicalPlanAndResultStorage(t *testing.T) 
 	defer statement.Close()
 	prepared := statement.(*postgresStatement)
 	session := backendSession.(*postgresSession)
+	snap := executor.catalog.Current()
+	manifest, ok := snap.Manifest("data")
+	if !ok {
+		t.Fatal("missing data manifest")
+	}
+	mapper := distribution.NewNativeMapper(1)
+	sameShardKeys := make([]string, 0, 2)
+	for i := 0; i < 10000 && len(sameShardKeys) < 2; i++ {
+		candidate := fmt.Sprintf("k%d", i)
+		p, err := mapper.PointFor([]distribution.Scalar{distribution.NewString(candidate)})
+		if err != nil {
+			t.Fatalf("PointFor(%q): %v", candidate, err)
+		}
+		if id, ok := manifest.ResolvePoint(p); ok && id == "left" {
+			sameShardKeys = append(sameShardKeys, candidate)
+		}
+	}
+	if len(sameShardKeys) != 2 {
+		t.Fatalf("found %d keys for shard left, want 2", len(sameShardKeys))
+	}
 	var rows pgwire.BackendRows
 	var physical *queryplanner.Plan
-	for execution, key := range []string{"a", "z", "a"} {
+	for execution, key := range []string{sameShardKeys[0], sameShardKeys[1], sameShardKeys[0]} {
 		if err := statement.QueryInto(t.Context(), []any{key}, &rows); err != nil {
 			t.Fatal(err)
 		}

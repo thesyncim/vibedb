@@ -94,10 +94,41 @@ func twoShardSnapshot(t *testing.T, gen uint64, version distribution.RoutingVers
 	return snap
 }
 
+// twoShardSeedKeys returns two keys routed to "-80" (seeded with n=1, n=3) and
+// two keys routed to "80-" (seeded with n=2, n=4) under the current native
+// mapper. Deriving keys from the live manifest and mapper keeps SQL routing and
+// physical shard seeding consistent across tuple-codec changes.
+func twoShardSeedKeys(t testing.TB) (shardA [2]string, shardB [2]string) {
+	t.Helper()
+	manifest := testManifest(t, 1)
+	mapper := distribution.NewNativeMapper(1)
+	pick := func(want distribution.ShardID, prefix string) [2]string {
+		var out [2]string
+		found := 0
+		for i := 1; i < 10000 && found < 2; i++ {
+			key := fmt.Sprintf("%s%d", prefix, i)
+			p, err := mapper.PointFor([]distribution.Scalar{distribution.NewString(key)})
+			if err != nil {
+				t.Fatalf("PointFor(%q): %v", key, err)
+			}
+			if id, ok := manifest.ResolvePoint(p); ok && id == want {
+				out[found] = key
+				found++
+			}
+		}
+		if found < 2 {
+			t.Fatalf("found %d keys for shard %s, want 2", found, want)
+		}
+		return out
+	}
+	return pick("-80", "a"), pick("80-", "b")
+}
+
 // newTwoShardCluster wires two shard nodes (owning -80 and 80- at routing
 // version) plus a client dialing them, and seeds the messages table on each.
 func newTwoShardCluster(t *testing.T, version distribution.RoutingVersion) (*Client, map[string]shardNode) {
 	t.Helper()
+	shardAKeys, shardBKeys := twoShardSeedKeys(t)
 	nodes := map[string]shardNode{
 		"shard-a": newShardNode(t, "shard-a", shardservice.Ownership{Distribution: "tenant_data", Shard: "-80", AllocationGeneration: 1, Epoch: 7, RoutingVersion: version}),
 		"shard-b": newShardNode(t, "shard-b", shardservice.Ownership{Distribution: "tenant_data", Shard: "80-", AllocationGeneration: 2, Epoch: 9, RoutingVersion: version}),
@@ -105,12 +136,12 @@ func newTwoShardCluster(t *testing.T, version distribution.RoutingVersion) (*Cli
 	c := NewClient(dialer(nodes))
 	ddl := seedStmt{sql: `CREATE TABLE messages (tenant_id STRING PRIMARY KEY, n INTEGER NOT NULL)`}
 	seed(t, c, nodes["shard-a"], ddl,
-		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam("a1"), shardservice.NumberParam("1")}},
-		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam("a3"), shardservice.NumberParam("3")}},
+		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam(shardAKeys[0]), shardservice.NumberParam("1")}},
+		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam(shardAKeys[1]), shardservice.NumberParam("3")}},
 	)
 	seed(t, c, nodes["shard-b"], ddl,
-		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam("b2"), shardservice.NumberParam("2")}},
-		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam("b4"), shardservice.NumberParam("4")}},
+		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam(shardBKeys[0]), shardservice.NumberParam("2")}},
+		seedStmt{sql: `INSERT INTO messages (tenant_id, n) VALUES (?, ?)`, params: []shardservice.Param{shardservice.StringParam(shardBKeys[1]), shardservice.NumberParam("4")}},
 	)
 	return c, nodes
 }

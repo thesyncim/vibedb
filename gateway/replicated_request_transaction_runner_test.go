@@ -783,7 +783,7 @@ func (w *conflictWitnessRunnerWaves) RunStagedWave(
 		return DurableRequestWaveResult{}, err
 	}
 	control := controlView.Command()
-	shard := string(wave.LogicalTarget.Shard)
+	shard := strings.Clone(string(wave.LogicalTarget.Shard))
 	switch control.Operation {
 	case distributedtxn.ReplicatedBeginPrepareManifestCoordinator:
 		w.coordinatorShard = shard
