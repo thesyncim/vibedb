@@ -328,9 +328,7 @@ func pinnedLayoutToken(conn *conn) *catalogLayoutIdentity {
 	if conn == nil || conn.db == nil || conn.tx != nil {
 		return nil
 	}
-	conn.db.mu.RLock()
-	defer conn.db.mu.RUnlock()
-	return layoutIdentityToken(conn.db.layoutEpoch)
+	return layoutIdentityToken(conn.db.layoutEpoch.Load())
 }
 
 // Begin starts a transaction at the requested isolation level. Read Committed
@@ -672,9 +670,7 @@ func (p *Prepared) pinLayout(before *catalogLayoutIdentity) {
 	if conn.tx != nil || conn.db == nil {
 		return
 	}
-	conn.db.mu.RLock()
-	after := layoutIdentityToken(conn.db.layoutEpoch)
-	conn.db.mu.RUnlock()
+	after := layoutIdentityToken(conn.db.layoutEpoch.Load())
 	if after == before {
 		p.layout = before
 	}
@@ -707,12 +703,10 @@ func (p *Prepared) LayoutCurrent() bool {
 	}
 	conn := p.session.conn
 	db := conn.db
-	db.mu.RLock()
-	defer db.mu.RUnlock()
 	if conn.tx != nil {
 		return layoutIdentityToken(conn.tx.layoutEpoch) == p.layout
 	}
-	return layoutIdentityToken(db.layoutEpoch) == p.layout
+	return layoutIdentityToken(db.layoutEpoch.Load()) == p.layout
 }
 
 // Kind reports the parsed statement kind. Call it before Close; sql.Kind has no

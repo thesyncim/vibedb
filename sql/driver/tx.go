@@ -142,6 +142,24 @@ func (c *conn) beginTx(
 	transaction := &tx{
 		conn: c, readOnly: options.ReadOnly, isolation: isolation,
 	}
+	if isolation == IsolationReadCommitted {
+		// Read Committed owns no table leases, overlays, or conflict-clock
+		// registrations until a statement names a physical dependency. The
+		// immutable layout epoch loaded atomically is the complete O(1) BEGIN fence.
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, err
+		}
+		if c.db.closedAtomic.Load() {
+			return nil, sqldriver.ErrBadConn
+		}
+		epoch := c.db.layoutEpoch.Load()
+		if epoch == nil {
+			return nil, sqldriver.ErrBadConn
+		}
+		transaction.layoutEpoch = epoch
+		transaction.views = epoch.views
+		return transaction, nil
+	}
 	if err := lockContext(ctx, &c.db.mu); err != nil {
 		return nil, err
 	}
@@ -149,17 +167,8 @@ func (c *conn) beginTx(
 	if c.db.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	transaction.layoutEpoch = c.db.layoutEpoch
+	transaction.layoutEpoch = c.db.layoutEpoch.Load()
 	transaction.views = transaction.layoutEpoch.views
-	if isolation == IsolationReadCommitted {
-		// Read Committed owns no table leases, overlays, or conflict-clock
-		// registrations until a statement names a physical dependency. The
-		// immutable layout epoch above is the complete O(1) BEGIN fence.
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, err
-		}
-		return transaction, nil
-	}
 	if names, ok := pinnedReadTables(c.pinnedNames[:0], scope, transaction.layoutEpoch); ok {
 		// A single-statement read pin leases only its executable closure:
 		// the driving collection plus the physical dependencies the join
@@ -444,7 +453,7 @@ func (t *tx) refreshStatementCut(
 		db.mu.Unlock()
 		return joinRefreshError(primary, cleanupErr)
 	}
-	if db.layoutEpoch != t.layoutEpoch {
+	if db.layoutEpoch.Load() != t.layoutEpoch {
 		for i := range viewDependencies {
 			dependency := &viewDependencies[i]
 			if t.views[dependency.name] != dependency.meta ||
@@ -2781,13 +2790,15 @@ func (t *tx) finish() {
 	t.releaseSnapshots()
 	if t.conn != nil {
 		connection := t.conn
-		connection.db.mu.Lock()
-		for _, state := range t.tables {
-			if state.conflicts != nil {
-				state.conflicts.finish(state.conflictRevision)
+		if !t.readOnly && len(t.tables) > 0 {
+			connection.db.mu.Lock()
+			for _, state := range t.tables {
+				if state.conflicts != nil {
+					state.conflicts.finish(state.conflictRevision)
+				}
 			}
+			connection.db.mu.Unlock()
 		}
-		connection.db.mu.Unlock()
 		if connection.tx == t {
 			connection.tx = nil
 		}

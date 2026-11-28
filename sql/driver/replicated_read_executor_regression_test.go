@@ -806,7 +806,7 @@ func TestReplicatedReadReuseLayoutReplacementDoesNotReuseStaleSlot(t *testing.T)
 	core := f.claim.database
 	core.mu.Lock()
 	oldTables := core.tables
-	oldEpoch := core.layoutEpoch
+	oldEpoch := core.layoutEpoch.Load()
 	oldTable := oldTables["docs"]
 	if oldTable == nil || oldEpoch == nil {
 		core.mu.Unlock()
@@ -823,7 +823,7 @@ func TestReplicatedReadReuseLayoutReplacementDoesNotReuseStaleSlot(t *testing.T)
 	}
 	replacedTables["docs"] = &replacement
 	core.tables = replacedTables
-	core.layoutEpoch = newCatalogLayoutEpoch(replacedTables, core.catalog.Views)
+	core.layoutEpoch.Store(newCatalogLayoutEpoch(replacedTables, core.catalog.Views))
 	core.mu.Unlock()
 
 	next := acquireReplicatedReadReuseData(
@@ -832,25 +832,29 @@ func TestReplicatedReadReuseLayoutReplacementDoesNotReuseStaleSlot(t *testing.T)
 	if next.slot == warmSlot {
 		_ = next.Abort(ErrReplicatedReadLeaseClosed)
 		core.mu.Lock()
-		core.tables, core.layoutEpoch = oldTables, oldEpoch
+		core.tables = oldTables
+		core.layoutEpoch.Store(oldEpoch)
 		core.mu.Unlock()
 		t.Fatal("replaced table incarnation reused the stale prepared slot")
 	}
 	if err := queryReplicatedReadReuseData(t, next, values, f.rows); err != nil {
 		_ = next.Abort(err)
 		core.mu.Lock()
-		core.tables, core.layoutEpoch = oldTables, oldEpoch
+		core.tables = oldTables
+		core.layoutEpoch.Store(oldEpoch)
 		core.mu.Unlock()
 		t.Fatal(err)
 	}
 	if err := next.Finish(nil); err != nil {
 		core.mu.Lock()
-		core.tables, core.layoutEpoch = oldTables, oldEpoch
+		core.tables = oldTables
+		core.layoutEpoch.Store(oldEpoch)
 		core.mu.Unlock()
 		t.Fatalf("finish replacement-layout lease: %v", err)
 	}
 	core.mu.Lock()
-	core.tables, core.layoutEpoch = oldTables, oldEpoch
+	core.tables = oldTables
+	core.layoutEpoch.Store(oldEpoch)
 	core.mu.Unlock()
 }
 
