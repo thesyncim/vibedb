@@ -595,7 +595,8 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 	if e == nil {
 		t.Fatal("nil scalar node")
 	}
-	if e.Kind != ScalarCase && (len(e.Whens) != 0 || e.Else != nil) {
+	if e.Kind != ScalarCase && e.Kind != ScalarFunc && e.Kind != ScalarPredicate &&
+		(len(e.Whens) != 0 || e.Else != nil) {
 		t.Fatalf("non-CASE scalar retained CASE payload: %+v", e)
 	}
 	if e.TypedConstant && e.Kind != ScalarCast {
@@ -666,6 +667,19 @@ func checkScalarInvariants(t *testing.T, s *SelectStmt, e *ScalarExpr, outer *La
 		}
 		if e.Else != nil {
 			total += checkScalarInvariants(t, s, e.Else, outer)
+		}
+		return total
+	case ScalarPredicate:
+		if e.Left != nil || e.Right != nil || e.Path != nil || e.Else != nil ||
+			len(e.Whens) != 1 || e.Whens[0].Predicate == nil ||
+			e.Whens[0].Match != nil || e.Whens[0].Result != nil {
+			t.Fatalf("scalar predicate has invalid payload: %+v", e)
+		}
+		return checkExprScoped(t, s, e.Whens[0].Predicate, false, outer)
+	case ScalarFunc:
+		total := 0
+		for i := range e.Whens {
+			total += checkScalarInvariants(t, s, e.Whens[i].Result, outer)
 		}
 		return total
 	default:

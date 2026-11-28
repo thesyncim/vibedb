@@ -162,7 +162,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 			return nil, err
 		}
 		if left.Kind == ScalarPath && !scalarContinues(p.tok) {
-			if p.inCaseTruth() && caseTruthTerminator(p.tok) {
+			if p.atBooleanTruthTerminator() {
 				node := p.exprs.one()
 				*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: left, Pos: pos}
 				return node, nil
@@ -178,7 +178,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 			return nil, err
 		}
 		if left.Kind == ScalarPath && !scalarContinues(p.tok) {
-			if p.inCaseTruth() && caseTruthTerminator(p.tok) {
+			if p.atBooleanTruthTerminator() {
 				node := p.exprs.one()
 				*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: left, Pos: pos}
 				return node, nil
@@ -215,7 +215,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 			if scalarContinues(p.tok) {
 				col := ResultColumn{Path: firstPath, Pos: firstPos}
 				firstExpr, err = p.parseScalarCondition(ctx, p.scalarFromColumn(col), firstPos)
-			} else if p.inCaseTruth() && caseTruthTerminator(p.tok) {
+			} else if p.atBooleanTruthTerminator() {
 				node := p.exprs.one()
 				*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: p.scalarFromColumn(ResultColumn{Path: firstPath, Pos: firstPos}), Pos: firstPos}
 				firstExpr = node
@@ -274,7 +274,14 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if p.atKeyword(kwIs) {
+		notPredTail := false
+		if p.atKeyword(kwNot) {
+			peek := p.lx
+			next := peek.next()
+			notPredTail = next.kind == tokIdent &&
+				(next.kw == kwIn || next.kw == kwBetween || next.kw == kwSimilar)
+		}
+		if _, isCmp := comparisonOp(p.tok.kind); isCmp || p.atKeyword(kwIs) || p.atKeyword(kwIn) || p.atKeyword(kwBetween) || notPredTail {
 			left := p.newScalar(ScalarLiteral, pos)
 			left.Value = value
 			return p.parseScalarCondition(ctx, left, pos)
@@ -355,7 +362,7 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 		column := ResultColumn{Agg: agg, Path: path, Pos: leafPos}
 		return p.parseScalarCondition(ctx, p.scalarFromColumn(column), leafPos)
 	}
-	if p.inCaseTruth() && caseTruthTerminator(p.tok) {
+	if p.atBooleanTruthTerminator() {
 		node := p.exprs.one()
 		*node = Expr{
 			Kind: ExprScalarTruth, Column: -1,
@@ -402,7 +409,7 @@ func (p *Parser) parseTypedHeadPrimary(ctx exprContext) (*Expr, error) {
 		column := ResultColumn{Path: path, Pos: leafPos}
 		return p.parseScalarCondition(ctx, p.scalarFromColumn(column), leafPos)
 	}
-	if p.inCaseTruth() && caseTruthTerminator(p.tok) {
+	if p.atBooleanTruthTerminator() {
 		node := p.exprs.one()
 		*node = Expr{
 			Kind: ExprScalarTruth, Column: -1,
@@ -443,7 +450,7 @@ func (p *Parser) parseScalarCondition(
 	if err != nil {
 		return nil, err
 	}
-	if p.inCaseTruth() && caseTruthTerminator(p.tok) || predicateTruthTerminator(p.tok) {
+	if p.atBooleanTruthTerminator() || predicateTruthTerminator(p.tok) {
 		if value, typed := directTypedConstantOperand(left); typed && value.Kind == OperandBool {
 			node := p.exprs.one()
 			*node = Expr{
@@ -491,12 +498,28 @@ func (p *Parser) parseScalarCondition(
 		p.advance() // SIMILAR
 		return p.parseSimilarToTail(scalarCtx, left, pos, false)
 	}
+	if p.atKeyword(kwIn) {
+		p.advance() // IN
+		return p.parseScalarInTail(scalarCtx, left, pos, false)
+	}
+	if p.atKeyword(kwBetween) {
+		p.advance() // BETWEEN
+		return p.parseScalarBetweenTail(scalarCtx, left, pos, false)
+	}
 	if p.acceptKeyword(kwNot) {
 		if p.atKeyword(kwSimilar) {
 			p.advance() // SIMILAR
 			return p.parseSimilarToTail(scalarCtx, left, pos, true)
 		}
-		return nil, p.errHere("expected SIMILAR TO after NOT on a computed scalar expression")
+		if p.atKeyword(kwIn) {
+			p.advance() // IN
+			return p.parseScalarInTail(scalarCtx, left, pos, true)
+		}
+		if p.atKeyword(kwBetween) {
+			p.advance() // BETWEEN
+			return p.parseScalarBetweenTail(scalarCtx, left, pos, true)
+		}
+		return nil, p.errHere("expected IN, BETWEEN, or SIMILAR TO after NOT on a computed scalar expression")
 	}
 	op, ok := comparisonOp(p.tok.kind)
 	if !ok {
@@ -644,7 +667,7 @@ func (p *Parser) parseLeafTail(
 	path *PathExpr,
 	pos int,
 ) (*Expr, error) {
-	if predicateTruthTerminator(p.tok) {
+	if predicateTruthTerminator(p.tok) || p.atBooleanTruthTerminator() {
 		node := p.exprs.one()
 		*node = Expr{Kind: ExprScalarTruth, Column: -1, Pos: pos, ScalarLeft: p.scalarFromColumn(ResultColumn{Agg: agg, Path: path, Pos: pos})}
 		return node, nil
@@ -1959,6 +1982,95 @@ func (p *Parser) parseBetweenTail(agg AggKind, path *PathExpr, pos int, negated 
 	e := p.exprs.one()
 	*e = Expr{Kind: ExprBetween, Negated: negated, Agg: agg, Column: -1, Path: path, List: list, Pos: pos}
 	return e, nil
+}
+
+func (p *Parser) parseScalarInTail(
+	scalarCtx scalarExprContext,
+	left *ScalarExpr,
+	pos int,
+	negated bool,
+) (*Expr, error) {
+	if err := p.expect(tokLParen, "'(' after IN"); err != nil {
+		return nil, err
+	}
+	if p.tok.kind == tokRParen {
+		return nil, p.errHere("IN () has no alternatives; an empty membership matches nothing, so the statement is a mistake rather than a filter")
+	}
+	base := len(p.kidStack)
+	count := 0
+	for {
+		item, err := p.parseScalarExpression(scalarCtx)
+		if err != nil {
+			p.kidStack = p.kidStack[:base]
+			return nil, err
+		}
+		cmp := p.exprs.one()
+		*cmp = Expr{Kind: ExprScalarCompare, Op: OpEq, Column: -1, ScalarLeft: left, ScalarRight: item, Pos: pos}
+		p.kidStack = append(p.kidStack, cmp)
+		count++
+		if count > maxClauseItems {
+			p.kidStack = p.kidStack[:base]
+			return nil, p.errfHere("an IN list may hold at most %d items", maxClauseItems)
+		}
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	if err := p.expect(tokRParen, "')' after IN list"); err != nil {
+		p.kidStack = p.kidStack[:base]
+		return nil, err
+	}
+	var out *Expr
+	if count == 1 {
+		out = p.kidStack[base]
+	} else {
+		out = p.newBoolean(ExprOr, base, pos)
+	}
+	p.kidStack = p.kidStack[:base]
+	if negated {
+		kids := p.kids.allocDirty(1)
+		kids[0] = out
+		notNode := p.exprs.one()
+		*notNode = Expr{Kind: ExprNot, Column: -1, Kids: kids, Pos: pos}
+		return notNode, nil
+	}
+	return out, nil
+}
+
+func (p *Parser) parseScalarBetweenTail(
+	scalarCtx scalarExprContext,
+	left *ScalarExpr,
+	pos int,
+	negated bool,
+) (*Expr, error) {
+	lo, err := p.parseScalarExpression(scalarCtx)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword(kwAnd, "AND between the bounds of BETWEEN"); err != nil {
+		return nil, err
+	}
+	hi, err := p.parseScalarExpression(scalarCtx)
+	if err != nil {
+		return nil, err
+	}
+	ge := p.exprs.one()
+	*ge = Expr{Kind: ExprScalarCompare, Op: OpGe, Column: -1, ScalarLeft: left, ScalarRight: lo, Pos: pos}
+	le := p.exprs.one()
+	*le = Expr{Kind: ExprScalarCompare, Op: OpLe, Column: -1, ScalarLeft: left, ScalarRight: hi, Pos: pos}
+	kids := p.kids.allocDirty(2)
+	kids[0], kids[1] = ge, le
+	out := p.exprs.one()
+	*out = Expr{Kind: ExprAnd, Column: -1, Kids: kids, Pos: pos}
+	if negated {
+		notKids := p.kids.allocDirty(1)
+		notKids[0] = out
+		notNode := p.exprs.one()
+		*notNode = Expr{Kind: ExprNot, Column: -1, Kids: notKids, Pos: pos}
+		return notNode, nil
+	}
+	return out, nil
 }
 
 // parseContainsTail parses '@>' and the JSON document that follows it.

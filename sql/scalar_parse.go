@@ -44,6 +44,7 @@ type scalarParserState struct {
 	depth       int
 	caseItems   int
 	caseTruth   int
+	selectTruth int
 	arguments   []*ScalarExpr
 	sized       bool
 }
@@ -60,6 +61,7 @@ func (s *scalarParserState) reset() {
 	s.depth = 0
 	s.caseItems = 0
 	s.caseTruth = 0
+	s.selectTruth = 0
 	clear(s.arguments)
 	s.arguments = s.arguments[:0]
 }
@@ -76,6 +78,129 @@ func (p *Parser) newScalar(kind ScalarExprKind, pos int) *ScalarExpr {
 	node := p.scalarState().nodes.one()
 	*node = ScalarExpr{Kind: kind, Pos: pos}
 	return node
+}
+
+func (p *Parser) newScalarPredicate(pred *Expr, pos int) *ScalarExpr {
+	node := p.newScalar(ScalarPredicate, pos)
+	arms := p.scalarState().whenRuns.allocDirty(1)
+	arms[0] = ScalarWhen{Predicate: pred, Pos: pos}
+	node.Whens = arms
+	return node
+}
+
+func (p *Parser) inSelectTruth() bool {
+	return p.scalar != nil && p.scalar.selectTruth != 0
+}
+
+func (p *Parser) atBooleanTruthTerminator() bool {
+	return (p.inCaseTruth() && caseTruthTerminator(p.tok)) ||
+		(p.inSelectTruth() && selectTruthTerminator(p.tok))
+}
+
+func (p *Parser) booleanContinues() bool {
+	switch p.tok.kind {
+	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe:
+		return true
+	case tokIdent:
+		switch p.tok.kw {
+		case kwAnd, kwOr, kwIs, kwIn, kwBetween, kwNot, kwLike, kwIlike:
+			// PostgreSQL allows these keywords as BareColLabel when they end a
+			// SELECT item (e.g. `SELECT 1 and`). They continue a boolean
+			// expression only when followed by another expression token rather
+			// than a SELECT-item or clause boundary.
+			peek := p.lx
+			next := peek.next()
+			return !selectAliasFollows(next)
+		}
+	}
+	return false
+}
+
+func selectAliasFollows(tok token) bool {
+	switch tok.kind {
+	case tokEOF, tokSemicolon, tokComma, tokRParen:
+		return true
+	case tokIdent:
+		switch tok.kw {
+		case kwFrom, kwWhere, kwGroup, kwHaving, kwOrder, kwLimit, kwOffset,
+			kwUnion, kwIntersect, kwExcept, kwWindow, kwReturning, kwInto:
+			return true
+		}
+	}
+	return false
+}
+
+func selectTruthTerminator(tok token) bool {
+	switch tok.kind {
+	case tokEOF, tokSemicolon, tokComma, tokRParen, tokQuotedIdent:
+		return true
+	case tokIdent:
+		switch tok.kw {
+		case kwIs, kwNot, kwIn, kwBetween, kwLike, kwIlike, kwSimilar:
+			return false
+		default:
+			return true
+		}
+	default:
+		return false
+	}
+}
+
+func (p *Parser) parseSelectPredicate() (*ScalarExpr, error) {
+	pos := p.tok.pos
+	state := p.scalarState()
+	state.selectTruth++
+	pred, err := p.parseExpr(ctxWhere)
+	state.selectTruth--
+	if err != nil {
+		return nil, err
+	}
+	return p.newScalarPredicate(pred, pos), nil
+}
+
+func (p *Parser) continueSelectPredicate(
+	leftCol ResultColumn,
+	leftScalar *ScalarExpr,
+) (*ScalarExpr, error) {
+	pos := leftCol.Pos
+	if leftScalar != nil {
+		pos = leftScalar.Pos
+	}
+	state := p.scalarState()
+	state.selectTruth++
+
+	var first *Expr
+	var err error
+	if p.atKeyword(kwAnd) || p.atKeyword(kwOr) {
+		if leftScalar != nil && leftScalar.Kind == ScalarPredicate && leftScalar.Predicate() != nil {
+			first = leftScalar.Predicate()
+		} else if leftScalar != nil && leftScalar.Kind == ScalarLiteral && leftScalar.Value.Kind == OperandBool {
+			node := p.exprs.one()
+			*node = Expr{Kind: ExprConstant, Column: -1, Value: leftScalar.Value, Pos: pos}
+			first = node
+		} else {
+			if leftScalar == nil {
+				leftScalar = p.scalarFromColumn(leftCol)
+			}
+			node := p.exprs.one()
+			*node = Expr{Kind: ExprScalarTruth, Column: -1, ScalarLeft: leftScalar, Pos: pos}
+			first = node
+		}
+	} else if leftScalar == nil {
+		first, err = p.parseLeafTail(ctxWhere, leftCol.Agg, leftCol.Path, pos)
+	} else {
+		first, err = p.parseScalarCondition(ctxWhere, leftScalar, pos)
+	}
+	if err != nil {
+		state.selectTruth--
+		return nil, err
+	}
+	pred, err := p.finishParenBoolExpr(ctxWhere, first)
+	state.selectTruth--
+	if err != nil {
+		return nil, err
+	}
+	return p.newScalarPredicate(pred, pos), nil
 }
 
 func scalarStarts(tok token) bool {
@@ -608,9 +733,29 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 				"scalar subqueries are not supported in UPDATE SET; compute the value before the mutation",
 			)
 		}
+		if ctx == scalarSelect && p.atKeyword(kwNot) {
+			expr, err := p.parseSelectPredicate()
+			if err != nil {
+				return nil, err
+			}
+			if err := p.expect(tokRParen, "')' after scalar expression"); err != nil {
+				return nil, err
+			}
+			return expr, nil
+		}
 		expr, err := p.parseScalarExpression(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if ctx == scalarSelect && p.booleanContinues() {
+			if expr.Kind == ScalarPath && expr.Path != nil {
+				expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
+			} else {
+				expr, err = p.continueSelectPredicate(ResultColumn{Pos: expr.Pos}, expr)
+			}
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err := p.expect(tokRParen, "')' after scalar expression"); err != nil {
 			return nil, err

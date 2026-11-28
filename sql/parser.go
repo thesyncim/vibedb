@@ -1073,6 +1073,19 @@ func (p *Parser) tryScore(ctx scalarExprContext) (*ScalarExpr, token, scoreState
 func (p *Parser) parseResultColumn() (ResultColumn, error) {
 	col := ResultColumn{Pos: p.tok.pos}
 	standaloneStar := false
+	if p.atKeyword(kwNot) {
+		expr, err := p.parseSelectPredicate()
+		if err != nil {
+			return col, err
+		}
+		col.Scalar = expr
+		alias, err := p.parseColumnAlias(true)
+		if err != nil {
+			return col, err
+		}
+		col.Alias = alias
+		return col, nil
+	}
 	if _, _, known := scalarTypedStringHead(p.tok); known {
 		return p.parseTypedHeadResultColumn(col)
 	}
@@ -1080,6 +1093,16 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 		expr, err := p.parseScalarExpression(scalarSelect)
 		if err != nil {
 			return col, err
+		}
+		if p.booleanContinues() {
+			if expr.Kind == ScalarPath && expr.Path != nil {
+				expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
+			} else {
+				expr, err = p.continueSelectPredicate(col, expr)
+			}
+			if err != nil {
+				return col, err
+			}
 		}
 		col.Scalar = expr
 		alias, err := p.parseColumnAlias(true)
@@ -1203,6 +1226,25 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 		}
 		col.Agg, col.Path, col.Scalar = AggNone, nil, expr
 	}
+	if p.booleanContinues() {
+		if col.Window != nil {
+			return col, newFeatureNotSupportedError(
+				p.lx.src, p.tok.pos,
+				"boolean operations over a window result are not supported by the scalar execution slice yet",
+			)
+		}
+		if col.AggDistinct || col.AggFilter != nil || col.AggSeparator != "" {
+			return col, newFeatureNotSupportedError(
+				p.lx.src, p.tok.pos,
+				"boolean operations over DISTINCT, FILTER, or STRING_AGG aggregates are not supported by the scalar execution slice yet",
+			)
+		}
+		expr, err := p.continueSelectPredicate(col, col.Scalar)
+		if err != nil {
+			return col, err
+		}
+		col.Agg, col.Path, col.Scalar = AggNone, nil, expr
+	}
 	alias, err := p.parseColumnAlias(!standaloneStar)
 	if err != nil {
 		return col, err
@@ -1245,6 +1287,13 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 			}
 			col.Path, col.Scalar = nil, expr
 		}
+		if p.booleanContinues() {
+			expr, err := p.continueSelectPredicate(col, col.Scalar)
+			if err != nil {
+				return col, err
+			}
+			col.Path, col.Scalar = nil, expr
+		}
 		alias, err := p.parseColumnAlias(true)
 		if err != nil {
 			return col, err
@@ -1271,6 +1320,12 @@ func (p *Parser) parseTypedHeadResultColumn(col ResultColumn) (ResultColumn, err
 	expr, err := p.continueScalarExpression(cast, scalarSelect)
 	if err != nil {
 		return col, err
+	}
+	if p.booleanContinues() {
+		expr, err = p.continueSelectPredicate(col, expr)
+		if err != nil {
+			return col, err
+		}
 	}
 	col.Scalar = expr
 	alias, err := p.parseColumnAlias(true)

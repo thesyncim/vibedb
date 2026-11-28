@@ -176,7 +176,7 @@ SELECT id, lbl FROM labeled
 4	other
 6	two
 
-# Recursive CTE: generate sequence 1..5 from seed row
+# Recursive CTE: generate sequence 1..5 from seed row (literal anchor)
 query I
 WITH RECURSIVE cnt(n) AS (
     SELECT 1 FROM c1 WHERE x = 1
@@ -190,6 +190,33 @@ SELECT n FROM cnt ORDER BY n
 3
 4
 5
+
+# Recursive CTE: dynamic table column anchor UNION ALL numeric recursive term
+query I
+WITH RECURSIVE cnt(n) AS (
+    SELECT x FROM c1 WHERE x = 1
+    UNION ALL
+    SELECT n + 1 FROM cnt WHERE n < 5
+)
+SELECT n FROM cnt ORDER BY n
+----
+1
+2
+3
+4
+5
+
+# Regular UNION ALL combining dynamic table column with numeric expression
+query I
+SELECT x FROM c1
+UNION ALL
+SELECT x + 10 FROM c1
+ORDER BY 1
+----
+1
+2
+11
+12
 
 # Recursive CTE: hierarchy traversal
 statement ok
