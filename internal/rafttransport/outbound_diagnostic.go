@@ -96,7 +96,7 @@ func (transport *OrdinaryTransport) recordPeerFailure(
 	if transport == nil || peer == nil {
 		return
 	}
-	transport.mu.Lock()
+	peer.mu.Lock()
 	if len(frame) == 0 {
 		switch {
 		case peer.directFrame != nil:
@@ -110,8 +110,11 @@ func (transport *OrdinaryTransport) recordPeerFailure(
 			frame = peer.queue[peer.head].buffer.bytes
 		}
 	}
-	peer.lastFailure = peerFailureFromFrame(peer.node, phase, frame, err)
-	transport.mu.Unlock()
+	failure := peerFailureFromFrame(peer.node, phase, frame, err)
+	peer.mu.Unlock()
+	peer.failureMu.Lock()
+	peer.lastFailure = failure
+	peer.failureMu.Unlock()
 }
 
 // outboundFrameMetadata extracts protobuf metadata only after the frame

@@ -70,19 +70,29 @@ type outboundFrame struct {
 	buffer *pooledFrameBuffer
 }
 
-type boundedFrameBufferCache struct {
-	mu sync.Mutex
+const frameCacheShards = 16
 
-	maxFrames  int
-	maxBytes   int64
-	retain     int
+type frameBufferShard struct {
+	mu         sync.Mutex
 	free       [bits.UintSize]*pooledFrameBuffer
 	freeFramed [bits.UintSize]*pooledFrameBuffer
-	freeFrames int
+	freeCount  atomic.Int32
+	_          [64]byte
+}
 
-	ownedFrames int
-	ownedBytes  int64
-	closed      bool
+type boundedFrameBufferCache struct {
+	maxFrames int
+	maxBytes  int64
+	retain    int
+
+	closed atomic.Bool
+	// owned packs ownedFrames (upper 24 bits) and ownedBytes (lower 40 bits)
+	// into one atomic.Uint64 so frame+byte reservation is a single CAS and
+	// never transiently starves concurrent callers on bytes exhaustion.
+	owned     atomic.Uint64
+	nextShard atomic.Uint64
+
+	shards [frameCacheShards]frameBufferShard
 }
 
 func newBoundedFrameBufferCache(maxFrames int, maxBytes int64, retain int) boundedFrameBufferCache {
@@ -131,10 +141,14 @@ func (cache *boundedFrameBufferCache) get(size int) (*pooledFrameBuffer, error) 
 		return nil, ErrInvalidTransport
 	}
 	capacity, class, cacheable := frameBufferCapacity(size, cache.retain)
-	return cache.getStorage(size, capacity, class, cacheable, false)
+	return cache.getStorage(size, capacity, class, cacheable, false, -1)
 }
 
 func (cache *boundedFrameBufferCache) getFramed(frameSize int) (*pooledFrameBuffer, error) {
+	return cache.getFramedShard(frameSize, -1)
+}
+
+func (cache *boundedFrameBufferCache) getFramedShard(frameSize int, shard int) (*pooledFrameBuffer, error) {
 	if cache == nil || frameSize <= 0 ||
 		frameSize > int(^uint(0)>>1)-StreamRecordHeaderBytes {
 		return nil, ErrInvalidTransport
@@ -144,12 +158,150 @@ func (cache *boundedFrameBufferCache) getFramed(frameSize int) (*pooledFrameBuff
 		return nil, ErrInvalidTransport
 	}
 	capacity, class, cacheable := framedFrameCapacity(frameSize, cache.retain)
-	return cache.getStorage(storageSize, capacity, class, cacheable, true)
+	return cache.getStorage(storageSize, capacity, class, cacheable, true, shard)
+}
+
+func (cache *boundedFrameBufferCache) popFromShard(
+	shard *frameBufferShard,
+	class int,
+	framed bool,
+) *pooledFrameBuffer {
+	var buffer *pooledFrameBuffer
+	if framed {
+		buffer = shard.freeFramed[class]
+		if buffer != nil {
+			shard.freeFramed[class] = buffer.next
+		}
+	} else {
+		buffer = shard.free[class]
+		if buffer != nil {
+			shard.free[class] = buffer.next
+		}
+	}
+	if buffer != nil {
+		buffer.next = nil
+		shard.freeCount.Add(-1)
+	}
+	return buffer
+}
+
+func (cache *boundedFrameBufferCache) tryPopCached(
+	class int,
+	framed bool,
+	hint int,
+) *pooledFrameBuffer {
+	if hint >= 0 {
+		start := hint & (frameCacheShards - 1)
+		shard := &cache.shards[start]
+		if shard.freeCount.Load() > 0 {
+			shard.mu.Lock()
+			buffer := cache.popFromShard(shard, class, framed)
+			shard.mu.Unlock()
+			if buffer != nil {
+				return buffer
+			}
+		}
+		for offset := 1; offset < frameCacheShards; offset++ {
+			s := &cache.shards[(start+offset)&(frameCacheShards-1)]
+			if s.freeCount.Load() <= 0 {
+				continue
+			}
+			s.mu.Lock()
+			buffer := cache.popFromShard(s, class, framed)
+			s.mu.Unlock()
+			if buffer != nil {
+				return buffer
+			}
+		}
+		return nil
+	}
+	// Unhinted lookup: try uncontended shards first, then blocking scan.
+	for i := range cache.shards {
+		s := &cache.shards[i]
+		if s.freeCount.Load() <= 0 {
+			continue
+		}
+		if s.mu.TryLock() {
+			buffer := cache.popFromShard(s, class, framed)
+			s.mu.Unlock()
+			if buffer != nil {
+				return buffer
+			}
+		}
+	}
+	for i := range cache.shards {
+		s := &cache.shards[i]
+		if s.freeCount.Load() <= 0 {
+			continue
+		}
+		s.mu.Lock()
+		buffer := cache.popFromShard(s, class, framed)
+		s.mu.Unlock()
+		if buffer != nil {
+			return buffer
+		}
+	}
+	return nil
+}
+
+func (cache *boundedFrameBufferCache) reserveOwned(capacity int64) bool {
+	delta := (uint64(1) << globalQueueFrameShift) | uint64(capacity)
+	maxFrames := uint64(cache.maxFrames)
+	maxBytes := uint64(cache.maxBytes)
+	for {
+		cur := cache.owned.Load()
+		curFrames := cur >> globalQueueFrameShift
+		curBytes := cur & globalQueueBytesMask
+		if curFrames >= maxFrames || uint64(capacity) > maxBytes-curBytes {
+			return false
+		}
+		if cache.owned.CompareAndSwap(cur, cur+delta) {
+			return true
+		}
+	}
+}
+
+func (cache *boundedFrameBufferCache) releaseOwned(frames, capacity int64) {
+	delta := (uint64(frames) << globalQueueFrameShift) | uint64(capacity)
+	cache.owned.Add(^delta + 1)
+}
+
+func (cache *boundedFrameBufferCache) evictOneFree() bool {
+	for class := bits.UintSize - 1; class >= 0; class-- {
+		for i := range cache.shards {
+			s := &cache.shards[i]
+			if s.freeCount.Load() <= 0 {
+				continue
+			}
+			s.mu.Lock()
+			var buffer *pooledFrameBuffer
+			if b := s.free[class]; b != nil {
+				s.free[class] = b.next
+				buffer = b
+			} else if b := s.freeFramed[class]; b != nil {
+				s.freeFramed[class] = b.next
+				buffer = b
+			}
+			if buffer != nil {
+				buffer.next = nil
+				capBytes := int64(buffer.ownedCapacity())
+				s.freeCount.Add(-1)
+				cache.releaseOwned(1, capBytes)
+				buffer.bytes = nil
+				buffer.record = nil
+				s.mu.Unlock()
+				return true
+			}
+			s.mu.Unlock()
+		}
+	}
+	return false
 }
 
 func (cache *boundedFrameBufferCache) getStorage(
 	size, capacity, class int,
 	cacheable, framed bool,
+	hint int,
 ) (*pooledFrameBuffer, error) {
 	if cache == nil || size <= 0 || capacity < size {
 		return nil, ErrInvalidTransport
@@ -157,27 +309,15 @@ func (cache *boundedFrameBufferCache) getStorage(
 	if int64(capacity) > cache.maxBytes {
 		return nil, ErrBackpressure
 	}
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if cache.closed {
+	if cache.closed.Load() {
 		return nil, ErrTransportClosed
 	}
 	if cacheable {
-		var buffer *pooledFrameBuffer
-		if framed {
-			buffer = cache.freeFramed[class]
-			if buffer != nil {
-				cache.freeFramed[class] = buffer.next
+		if buffer := cache.tryPopCached(class, framed, hint); buffer != nil {
+			if cache.closed.Load() {
+				cache.put(buffer)
+				return nil, ErrTransportClosed
 			}
-		} else {
-			buffer = cache.free[class]
-			if buffer != nil {
-				cache.free[class] = buffer.next
-			}
-		}
-		if buffer != nil {
-			buffer.next = nil
-			cache.freeFrames--
 			if framed {
 				buffer.record = buffer.record[:size]
 				buffer.bytes = buffer.record[StreamRecordHeaderBytes:size]
@@ -187,51 +327,34 @@ func (cache *boundedFrameBufferCache) getStorage(
 			return buffer, nil
 		}
 	}
-	for cache.freeFrames != 0 &&
-		(cache.ownedFrames == cache.maxFrames ||
-			int64(capacity) > cache.maxBytes-cache.ownedBytes) {
-		cache.evictFree()
-	}
-	if cache.ownedFrames == cache.maxFrames ||
-		int64(capacity) > cache.maxBytes-cache.ownedBytes {
-		return nil, ErrBackpressure
-	}
-	buffer := &pooledFrameBuffer{framed: framed}
-	if framed {
-		buffer.record = make([]byte, size, capacity)
-		buffer.bytes = buffer.record[StreamRecordHeaderBytes:size]
-	} else {
-		buffer.bytes = make([]byte, size, capacity)
-	}
-	cache.ownedFrames++
-	cache.ownedBytes += int64(capacity)
-	return buffer, nil
-}
-
-func (cache *boundedFrameBufferCache) evictFree() {
-	for class := len(cache.free) - 1; class >= 0; class-- {
-		buffer := cache.free[class]
-		if buffer != nil {
-			cache.free[class] = buffer.next
-			cache.releaseEvicted(buffer)
-			return
+	for {
+		if cache.closed.Load() {
+			return nil, ErrTransportClosed
 		}
-		buffer = cache.freeFramed[class]
-		if buffer != nil {
-			cache.freeFramed[class] = buffer.next
-			cache.releaseEvicted(buffer)
-			return
+		if cache.reserveOwned(int64(capacity)) {
+			if cache.closed.Load() {
+				cache.releaseOwned(1, int64(capacity))
+				return nil, ErrTransportClosed
+			}
+			var shardIdx uint8
+			if hint >= 0 {
+				shardIdx = uint8(hint & (frameCacheShards - 1))
+			} else {
+				shardIdx = uint8(cache.nextShard.Add(1) & (frameCacheShards - 1))
+			}
+			buffer := &pooledFrameBuffer{framed: framed, shard: shardIdx}
+			if framed {
+				buffer.record = make([]byte, size, capacity)
+				buffer.bytes = buffer.record[StreamRecordHeaderBytes:size]
+			} else {
+				buffer.bytes = make([]byte, size, capacity)
+			}
+			return buffer, nil
+		}
+		if !cache.evictOneFree() {
+			return nil, ErrBackpressure
 		}
 	}
-}
-
-func (cache *boundedFrameBufferCache) releaseEvicted(buffer *pooledFrameBuffer) {
-	buffer.next = nil
-	cache.freeFrames--
-	cache.ownedFrames--
-	cache.ownedBytes -= int64(buffer.ownedCapacity())
-	buffer.bytes = nil
-	buffer.record = nil
 }
 
 func (cache *boundedFrameBufferCache) put(buffer *pooledFrameBuffer) {
@@ -250,44 +373,76 @@ func (cache *boundedFrameBufferCache) put(buffer *pooledFrameBuffer) {
 			buffer.bytes = buffer.bytes[:0]
 		}
 	}
-	cache.mu.Lock()
-	if cache.closed || !cacheable {
-		cache.ownedFrames--
-		cache.ownedBytes -= int64(capacity)
+	if !cacheable || cache.closed.Load() {
+		cache.releaseOwned(1, int64(capacity))
 		buffer.bytes = nil
 		buffer.record = nil
-		cache.mu.Unlock()
 		return
 	}
 	_, class, validClass := frameBufferCapacity(capacity, cache.retain)
 	if !validClass {
-		cache.ownedFrames--
-		cache.ownedBytes -= int64(capacity)
+		cache.releaseOwned(1, int64(capacity))
 		buffer.bytes = nil
-		cache.mu.Unlock()
+		buffer.record = nil
+		return
+	}
+	shard := &cache.shards[buffer.shard&(frameCacheShards-1)]
+	shard.mu.Lock()
+	if cache.closed.Load() {
+		shard.mu.Unlock()
+		cache.releaseOwned(1, int64(capacity))
+		buffer.bytes = nil
+		buffer.record = nil
 		return
 	}
 	if buffer.framed {
-		buffer.next = cache.freeFramed[class]
-		cache.freeFramed[class] = buffer
+		buffer.next = shard.freeFramed[class]
+		shard.freeFramed[class] = buffer
 	} else {
-		buffer.next = cache.free[class]
-		cache.free[class] = buffer
+		buffer.next = shard.free[class]
+		shard.free[class] = buffer
 	}
-	cache.freeFrames++
-	cache.mu.Unlock()
+	shard.freeCount.Add(1)
+	shard.mu.Unlock()
 }
 
 func (cache *boundedFrameBufferCache) close() {
 	if cache == nil {
 		return
 	}
-	cache.mu.Lock()
-	cache.closed = true
-	for cache.freeFrames != 0 {
-		cache.evictFree()
+	cache.closed.Store(true)
+	for i := range cache.shards {
+		s := &cache.shards[i]
+		s.mu.Lock()
+		var freedFrames, freedBytes int64
+		for class := range s.free {
+			for b := s.free[class]; b != nil; {
+				next := b.next
+				b.next = nil
+				freedFrames++
+				freedBytes += int64(b.ownedCapacity())
+				b.bytes = nil
+				b.record = nil
+				b = next
+			}
+			s.free[class] = nil
+			for b := s.freeFramed[class]; b != nil; {
+				next := b.next
+				b.next = nil
+				freedFrames++
+				freedBytes += int64(b.ownedCapacity())
+				b.bytes = nil
+				b.record = nil
+				b = next
+			}
+			s.freeFramed[class] = nil
+		}
+		if freedFrames != 0 {
+			s.freeCount.Add(-int32(freedFrames))
+			cache.releaseOwned(freedFrames, freedBytes)
+		}
+		s.mu.Unlock()
 	}
-	cache.mu.Unlock()
 }
 
 func (cache *boundedFrameBufferCache) stats() (
@@ -299,11 +454,19 @@ func (cache *boundedFrameBufferCache) stats() (
 	if cache == nil {
 		return 0, 0, 0, true
 	}
-	cache.mu.Lock()
-	ownedFrames, ownedBytes = cache.ownedFrames, cache.ownedBytes
-	freeFrames, closed = cache.freeFrames, cache.closed
-	cache.mu.Unlock()
-	return ownedFrames, ownedBytes, freeFrames, closed
+	for i := range cache.shards {
+		freeFrames += int(cache.shards[i].freeCount.Load())
+	}
+	packed := cache.owned.Load()
+	ownedFrames = int(packed >> globalQueueFrameShift)
+	ownedBytes = int64(packed & globalQueueBytesMask)
+	if freeFrames > ownedFrames {
+		freeFrames = ownedFrames
+	}
+	return ownedFrames,
+		ownedBytes,
+		freeFrames,
+		cache.closed.Load()
 }
 
 type ordinaryPeerState uint8
@@ -320,20 +483,32 @@ func (s ordinaryPeerState) isRetiring() bool {
 }
 
 type ordinaryPeer struct {
-	node   NodeID
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	// state is protected by OrdinaryTransport.mu. It distinguishes a ready
-	// queue (whose done channel has no worker owner) from a running worker, and
-	// preserves that distinction across retirement so releaseRetiredPeer never
-	// deadlocks or double-closes done.
+	node       NodeID
+	cacheShard uint8
+	ctx        context.Context
+	cancel     context.CancelFunc
+	done       chan struct{}
+
+	// mu protects all mutable queue, reservation, in-flight, connection, state,
+	// and lastFailure fields for this peer. When both OrdinaryTransport.mu and
+	// peer.mu are acquired, OrdinaryTransport.mu is always acquired first.
+	mu      sync.Mutex
+	resCond *sync.Cond
+	// state distinguishes a ready queue (whose done channel has no worker
+	// owner) from a running worker, and preserves that distinction across
+	// retirement so releaseRetiredPeer never deadlocks or double-closes done.
 	state ordinaryPeerState
 
 	queue []outboundFrame
 	head  int
 	count int
 	bytes int64
+	// Atomic mirrors of queue/reservation totals for lock-free Stats() and
+	// worker wake/coalesce checks. Updated under peer.mu.
+	queuedCount        atomic.Int32
+	queuedBytes        atomic.Int64
+	reservedCount      atomic.Int32
+	reservedBytesStats atomic.Int64
 
 	reservedFrames int
 	reservedBytes  int64
@@ -356,13 +531,21 @@ type ordinaryPeer struct {
 	connections   atomic.Uint64
 	sentFrames    atomic.Uint64
 	sentBytes     atomic.Uint64
+	failureMu     sync.Mutex
 	lastFailure   PeerFailure
+	_             [64]byte
 }
 
 const (
 	transportReady uint32 = iota
 	transportRunning
 	transportClosed
+
+	// globalQueue packs globalFrames (upper 24 bits, max 16M >> 65536) and
+	// globalBytes (lower 40 bits, max 1 TiB >> 1 GiB) into one atomic.Uint64
+	// so reserving and releasing both counters is a single atomic operation.
+	globalQueueFrameShift = 40
+	globalQueueBytesMask  = (uint64(1) << globalQueueFrameShift) - 1
 )
 
 // OrdinaryTransport is a bounded, fail-fast outbound ordinary-message lane.
@@ -379,15 +562,21 @@ type OrdinaryTransport struct {
 	writeDeadline DeadlineFunc
 	frames        boundedFrameBufferCache
 
-	peers    []*ordinaryPeer
-	byNode   map[NodeID]*ordinaryPeer
-	workerWG sync.WaitGroup
+	// peers and byNode are mutated only under mu. Hot-path lookups read the
+	// immutable COW map published in byNodeSnap without acquiring mu.
+	peers      []*ordinaryPeer
+	byNode     map[NodeID]*ordinaryPeer
+	byNodeSnap atomic.Pointer[map[NodeID]*ordinaryPeer]
+	workerWG   sync.WaitGroup
 
-	mu           sync.Mutex
-	reservations *sync.Cond
-	activeSends  int
-	globalFrames int
-	globalBytes  int64
+	// mu serializes cold control-plane peer membership changes.
+	mu sync.Mutex
+	// enforceGlobalBytes is a monotonic latch enabled only when the sum of
+	// configured per-peer byte limits exceeds queueLimits.GlobalBytes. While
+	// false, per-peer limits mathematically bound global frames and bytes, so
+	// hot-path Send/commitPeerBatch touch zero shared cache lines.
+	enforceGlobalBytes atomic.Bool
+	globalQueue        atomic.Uint64
 
 	// beforeEncode is a test-only scheduling seam. Production leaves it nil.
 	beforeEncode func()
@@ -423,24 +612,53 @@ func NewOrdinaryTransport(options OrdinaryTransportOptions) (*OrdinaryTransport,
 		byNode:  make(map[NodeID]*ordinaryPeer, len(options.Peers)),
 		started: make(chan struct{}), ctx: ctx, cancel: cancel,
 	}
-	transport.reservations = sync.NewCond(&transport.mu)
 	for _, node := range options.Peers {
 		peer := transport.newPeer(node)
 		transport.peers = append(transport.peers, peer)
 		transport.byNode[node] = peer
 	}
+	if int64(len(transport.peers))*options.Queue.PerPeerBytes > options.Queue.GlobalBytes {
+		transport.enforceGlobalBytes.Store(true)
+	}
+	transport.publishByNodeLocked()
 	return transport, nil
+}
+
+func peerCacheShard(node NodeID) uint8 {
+	var h uint8
+	for _, b := range node {
+		h ^= b
+	}
+	return h & (frameCacheShards - 1)
+}
+
+func (transport *OrdinaryTransport) publishByNodeLocked() {
+	snap := make(map[NodeID]*ordinaryPeer, len(transport.byNode))
+	for k, v := range transport.byNode {
+		snap[k] = v
+	}
+	transport.byNodeSnap.Store(&snap)
+}
+
+func (transport *OrdinaryTransport) lookupPeer(node NodeID) *ordinaryPeer {
+	if snap := transport.byNodeSnap.Load(); snap != nil {
+		return (*snap)[node]
+	}
+	return nil
 }
 
 func (transport *OrdinaryTransport) newPeer(node NodeID) *ordinaryPeer {
 	peerCtx, cancel := context.WithCancel(transport.ctx)
-	return &ordinaryPeer{
-		node: node, ctx: peerCtx, cancel: cancel, done: make(chan struct{}),
+	peer := &ordinaryPeer{
+		node: node, cacheShard: peerCacheShard(node),
+		ctx: peerCtx, cancel: cancel, done: make(chan struct{}),
 		queue:         make([]outboundFrame, transport.queueLimits.PerPeerFrames),
 		wake:          make(chan struct{}, 1),
 		batchFrames:   make([]*pooledFrameBuffer, transport.coalesce.MaxFrames),
 		releaseFrames: make([]*pooledFrameBuffer, transport.coalesce.MaxFrames),
 	}
+	peer.resCond = sync.NewCond(&peer.mu)
+	return peer
 }
 
 func validateOrdinaryTransportOptions(options OrdinaryTransportOptions, retain int) error {
@@ -599,11 +817,13 @@ func (transport *OrdinaryTransport) AddPeer(node NodeID) error {
 	transport.reclaimUnusedPeers(node)
 	transport.mu.Lock()
 	if existing := transport.byNode[node]; existing != nil {
-		if existing.state.isRetiring() {
-			transport.mu.Unlock()
+		existing.mu.Lock()
+		retiring := existing.state.isRetiring()
+		existing.mu.Unlock()
+		transport.mu.Unlock()
+		if retiring {
 			return ErrBackpressure
 		}
-		transport.mu.Unlock()
 		return nil
 	}
 	if transport.state.Load() == transportClosed || context.Cause(transport.ctx) != nil {
@@ -624,11 +844,36 @@ func (transport *OrdinaryTransport) AddPeer(node NodeID) error {
 	peer := transport.newPeer(node)
 	transport.peers = append(transport.peers, peer)
 	transport.byNode[node] = peer
+	if !transport.enforceGlobalBytes.Load() &&
+		int64(len(transport.peers))*transport.queueLimits.PerPeerBytes > transport.queueLimits.GlobalBytes {
+		transport.enableGlobalBytesLocked()
+	}
+	transport.publishByNodeLocked()
 	if transport.state.Load() == transportRunning {
 		transport.startPeerLocked(peer)
 	}
 	transport.mu.Unlock()
 	return nil
+}
+
+// enableGlobalBytesLocked atomically snapshots all existing peer queues into
+// globalQueue and latches enforceGlobalBytes=true while holding every peer.mu.
+// Caller must hold transport.mu.
+func (transport *OrdinaryTransport) enableGlobalBytesLocked() {
+	for _, p := range transport.peers {
+		p.mu.Lock()
+	}
+	var frames, bytes int64
+	for _, p := range transport.peers {
+		frames += int64(p.count + p.reservedFrames)
+		bytes += p.bytes + p.reservedBytes
+	}
+	packed := (uint64(frames) << globalQueueFrameShift) | uint64(bytes)
+	transport.globalQueue.Store(packed)
+	transport.enforceGlobalBytes.Store(true)
+	for _, p := range transport.peers {
+		p.mu.Unlock()
+	}
 }
 
 // EnrollPeer atomically publishes a physical enrollment. Outbound queues are
@@ -698,13 +943,17 @@ func (transport *OrdinaryTransport) reclaimUnusedPeers(keep NodeID) {
 	transport.registry.dynamicMu.Lock()
 	transport.mu.Lock()
 	for _, peer := range transport.peers {
-		if peer.node != keep && !peer.state.isRetiring() && !transport.registry.peerReplicates(peer.node) {
-			if peer.state == peerRunning {
-				peer.state = peerRetiringRunning
-			} else {
-				peer.state = peerRetiringUnstarted
+		if peer.node != keep && !transport.registry.peerReplicates(peer.node) {
+			peer.mu.Lock()
+			if !peer.state.isRetiring() {
+				if peer.state == peerRunning {
+					peer.state = peerRetiringRunning
+				} else {
+					peer.state = peerRetiringUnstarted
+				}
+				retired = append(retired, peer)
 			}
-			retired = append(retired, peer)
+			peer.mu.Unlock()
 		}
 	}
 	transport.mu.Unlock()
@@ -719,9 +968,9 @@ func (transport *OrdinaryTransport) reclaimUnusedPeers(keep NodeID) {
 // into a successor queue or escape the shared frame/byte accounting.
 func (transport *OrdinaryTransport) releaseRetiredPeer(peer *ordinaryPeer) {
 	peer.cancel()
-	transport.mu.Lock()
+	peer.mu.Lock()
 	connection, state := peer.connection, peer.state
-	transport.mu.Unlock()
+	peer.mu.Unlock()
 	if connection != nil {
 		_ = connection.Close()
 	}
@@ -731,11 +980,13 @@ func (transport *OrdinaryTransport) releaseRetiredPeer(peer *ordinaryPeer) {
 	} else {
 		close(peer.done)
 	}
-	transport.mu.Lock()
+	peer.mu.Lock()
 	for peer.reservedFrames != 0 {
-		transport.reservations.Wait()
+		peer.resCond.Wait()
 	}
 	var buffers []*pooledFrameBuffer
+	var drainedFrames int64
+	var drainedBytes int64
 	for peer.count != 0 {
 		frame := peer.queue[peer.head].buffer
 		peer.queue[peer.head] = outboundFrame{}
@@ -743,10 +994,17 @@ func (transport *OrdinaryTransport) releaseRetiredPeer(peer *ordinaryPeer) {
 		peer.count--
 		frameBytes := int64(frame.ownedCapacity())
 		peer.bytes -= frameBytes
-		transport.globalFrames--
-		transport.globalBytes -= frameBytes
+		drainedFrames++
+		drainedBytes += frameBytes
 		buffers = append(buffers, frame)
 	}
+	peer.queuedCount.Store(0)
+	peer.queuedBytes.Store(0)
+	if drainedFrames != 0 && transport.enforceGlobalBytes.Load() {
+		transport.releaseGlobal(drainedFrames, drainedBytes)
+	}
+	peer.mu.Unlock()
+	transport.mu.Lock()
 	if transport.byNode[peer.node] == peer {
 		delete(transport.byNode, peer.node)
 		for index, candidate := range transport.peers {
@@ -757,6 +1015,7 @@ func (transport *OrdinaryTransport) releaseRetiredPeer(peer *ordinaryPeer) {
 				break
 			}
 		}
+		transport.publishByNodeLocked()
 	}
 	transport.mu.Unlock()
 	for _, buffer := range buffers {
@@ -784,10 +1043,16 @@ func (transport *OrdinaryTransport) peerCapacityAvailableLocked() bool {
 }
 
 func (transport *OrdinaryTransport) startPeerLocked(peer *ordinaryPeer) {
-	if peer == nil || peer.state != peerReady {
+	if peer == nil {
+		return
+	}
+	peer.mu.Lock()
+	if peer.state != peerReady {
+		peer.mu.Unlock()
 		return
 	}
 	peer.state = peerRunning
+	peer.mu.Unlock()
 	transport.workerWG.Add(1)
 	go func() {
 		defer transport.workerWG.Done()
@@ -831,6 +1096,8 @@ func (transport *OrdinaryTransport) RetirePeerWithProof(proof PeerRetirementProo
 			// is still safe; there is no worker or pending frame to join.
 			return nil
 		}
+		peer.mu.Lock()
+		defer peer.mu.Unlock()
 		if peer.state.isRetiring() {
 			return ErrPeerConflict
 		}
@@ -883,7 +1150,7 @@ func (transport *OrdinaryTransport) Send(outbound raftmember.OutboundMessage) er
 	if err != nil {
 		return outboundFailure(outbound, err)
 	}
-	storage, err := transport.frames.getFramed(plan.frameSize)
+	storage, err := transport.frames.getFramedShard(plan.frameSize, int(peer.cacheShard))
 	if err != nil {
 		transport.unwindReservation(peer, ownedSize)
 		if !errors.Is(err, ErrTransportClosed) && !errors.Is(err, ErrBackpressure) {
@@ -919,43 +1186,63 @@ func (transport *OrdinaryTransport) Send(outbound raftmember.OutboundMessage) er
 	return nil
 }
 
+func (transport *OrdinaryTransport) reserveGlobal(frameBytes int64) bool {
+	delta := (uint64(1) << globalQueueFrameShift) | uint64(frameBytes)
+	maxFrames := uint64(transport.queueLimits.GlobalFrames)
+	maxBytes := uint64(transport.queueLimits.GlobalBytes)
+	for {
+		cur := transport.globalQueue.Load()
+		curFrames := cur >> globalQueueFrameShift
+		curBytes := cur & globalQueueBytesMask
+		if curFrames >= maxFrames || uint64(frameBytes) > maxBytes-curBytes {
+			return false
+		}
+		if transport.globalQueue.CompareAndSwap(cur, cur+delta) {
+			return true
+		}
+	}
+}
+
+func (transport *OrdinaryTransport) releaseGlobal(frames, frameBytes int64) {
+	delta := (uint64(frames) << globalQueueFrameShift) | uint64(frameBytes)
+	transport.globalQueue.Add(^delta + 1)
+}
+
 func (transport *OrdinaryTransport) reserveOutbound(
 	plan outboundFramePlan,
 	ownedSize int,
 ) (*ordinaryPeer, error) {
 	frameBytes := int64(ownedSize)
-	transport.mu.Lock()
-	peer := transport.byNode[plan.destination]
+	peer := transport.lookupPeer(plan.destination)
 	if peer == nil {
-		transport.mu.Unlock()
 		if err := transport.AddPeer(plan.destination); err != nil {
 			return nil, err
 		}
-		transport.mu.Lock()
-		peer = transport.byNode[plan.destination]
+		peer = transport.lookupPeer(plan.destination)
 		if peer == nil {
-			transport.mu.Unlock()
 			return nil, ErrBackpressure
 		}
 	}
+	peer.mu.Lock()
 	closed := transport.state.Load() != transportRunning || context.Cause(transport.ctx) != nil
 	if closed || peer.state.isRetiring() ||
 		peer.count+peer.reservedFrames >= len(peer.queue) ||
-		frameBytes > transport.queueLimits.PerPeerBytes-peer.bytes-peer.reservedBytes ||
-		transport.globalFrames >= transport.queueLimits.GlobalFrames ||
-		frameBytes > transport.queueLimits.GlobalBytes-transport.globalBytes {
-		transport.mu.Unlock()
+		frameBytes > transport.queueLimits.PerPeerBytes-peer.bytes-peer.reservedBytes {
+		peer.mu.Unlock()
 		if closed {
 			return nil, ErrTransportClosed
 		}
 		return nil, ErrBackpressure
 	}
+	if transport.enforceGlobalBytes.Load() && !transport.reserveGlobal(frameBytes) {
+		peer.mu.Unlock()
+		return nil, ErrBackpressure
+	}
 	peer.reservedFrames++
 	peer.reservedBytes += frameBytes
-	transport.activeSends++
-	transport.globalFrames++
-	transport.globalBytes += frameBytes
-	transport.mu.Unlock()
+	peer.reservedCount.Store(int32(peer.reservedFrames))
+	peer.reservedBytesStats.Store(peer.reservedBytes)
+	peer.mu.Unlock()
 	return peer, nil
 }
 
@@ -973,29 +1260,25 @@ func (transport *OrdinaryTransport) publishReservation(
 		return ErrInvalidTransport
 	}
 	frameBytes := int64(ownedSize)
-	transport.mu.Lock()
-	if peer.reservedFrames <= 0 || peer.reservedBytes < frameBytes ||
-		transport.activeSends <= 0 {
-		transport.mu.Unlock()
+	peer.mu.Lock()
+	if peer.reservedFrames <= 0 || peer.reservedBytes < frameBytes {
+		peer.mu.Unlock()
 		transport.cancel(ErrInvalidTransport)
 		return ErrInvalidTransport
 	}
 	peer.reservedFrames--
 	peer.reservedBytes -= frameBytes
-	transport.activeSends--
-	if transport.activeSends == 0 || peer.reservedFrames == 0 {
-		transport.reservations.Broadcast()
+	peer.reservedCount.Store(int32(peer.reservedFrames))
+	peer.reservedBytesStats.Store(peer.reservedBytes)
+	if peer.reservedFrames == 0 {
+		peer.resCond.Broadcast()
 	}
 	closed := transport.state.Load() != transportRunning || context.Cause(transport.ctx) != nil
 	if closed || peer.state.isRetiring() {
-		if transport.globalFrames <= 0 || transport.globalBytes < frameBytes {
-			transport.mu.Unlock()
-			transport.cancel(ErrInvalidTransport)
-			return ErrInvalidTransport
+		if transport.enforceGlobalBytes.Load() {
+			transport.releaseGlobal(1, frameBytes)
 		}
-		transport.globalFrames--
-		transport.globalBytes -= frameBytes
-		transport.mu.Unlock()
+		peer.mu.Unlock()
 		if closed {
 			return ErrTransportClosed
 		}
@@ -1005,37 +1288,44 @@ func (transport *OrdinaryTransport) publishReservation(
 	peer.queue[tail] = outboundFrame{buffer: storage}
 	peer.count++
 	peer.bytes += frameBytes
-	transport.mu.Unlock()
+	peer.queuedCount.Store(int32(peer.count))
+	peer.queuedBytes.Store(peer.bytes)
+	peer.mu.Unlock()
 	return nil
 }
 
 func (transport *OrdinaryTransport) unwindReservation(peer *ordinaryPeer, ownedSize int) {
 	frameBytes := int64(ownedSize)
-	transport.mu.Lock()
-	if peer.reservedFrames <= 0 || peer.reservedBytes < frameBytes ||
-		transport.activeSends <= 0 ||
-		transport.globalFrames <= 0 || transport.globalBytes < frameBytes {
-		transport.mu.Unlock()
+	peer.mu.Lock()
+	if peer.reservedFrames <= 0 || peer.reservedBytes < frameBytes {
+		peer.mu.Unlock()
 		transport.cancel(ErrInvalidTransport)
 		return
 	}
 	peer.reservedFrames--
 	peer.reservedBytes -= frameBytes
-	transport.activeSends--
-	transport.globalFrames--
-	transport.globalBytes -= frameBytes
-	if transport.activeSends == 0 || peer.reservedFrames == 0 {
-		transport.reservations.Broadcast()
+	peer.reservedCount.Store(int32(peer.reservedFrames))
+	peer.reservedBytesStats.Store(peer.reservedBytes)
+	if peer.reservedFrames == 0 {
+		peer.resCond.Broadcast()
 	}
-	transport.mu.Unlock()
+	if transport.enforceGlobalBytes.Load() {
+		transport.releaseGlobal(1, frameBytes)
+	}
+	peer.mu.Unlock()
 }
 
 func (transport *OrdinaryTransport) waitForActiveSends() {
 	transport.mu.Lock()
-	for transport.activeSends != 0 {
-		transport.reservations.Wait()
-	}
+	peers := append([]*ordinaryPeer(nil), transport.peers...)
 	transport.mu.Unlock()
+	for _, peer := range peers {
+		peer.mu.Lock()
+		for peer.reservedFrames != 0 {
+			peer.resCond.Wait()
+		}
+		peer.mu.Unlock()
+	}
 }
 
 func (peer *ordinaryPeer) notify() {
@@ -1265,21 +1555,15 @@ func (transport *OrdinaryTransport) reconnectDelay(failures uint32) time.Duratio
 }
 
 func (transport *OrdinaryTransport) peerHasFrames(peer *ordinaryPeer) bool {
-	transport.mu.Lock()
-	hasFrames := peer.count != 0
-	transport.mu.Unlock()
-	return hasFrames
+	return peer.queuedCount.Load() != 0
 }
 
 func (transport *OrdinaryTransport) shouldDelayCoalesce(peer *ordinaryPeer) bool {
-	transport.mu.Lock()
-	delay := peer.count == 1 && transport.coalesce.MaxFrames > 1
-	transport.mu.Unlock()
-	return delay
+	return peer.queuedCount.Load() == 1 && transport.coalesce.MaxFrames > 1
 }
 
 func (transport *OrdinaryTransport) buildPeerBatch(peer *ordinaryPeer) ([]byte, int) {
-	transport.mu.Lock()
+	peer.mu.Lock()
 	frames := 0
 	wireBytes := 0
 	ownedBytes := int64(0)
@@ -1297,7 +1581,7 @@ func (transport *OrdinaryTransport) buildPeerBatch(peer *ordinaryPeer) ([]byte, 
 	}
 	peer.inFlightFrames = frames
 	peer.inFlightBytes = ownedBytes
-	transport.mu.Unlock()
+	peer.mu.Unlock()
 	if frames == 1 {
 		frame := peer.batchFrames[0]
 		if frame != nil && frame.framed &&
@@ -1340,20 +1624,21 @@ func (transport *OrdinaryTransport) releasePeerBatch(peer *ordinaryPeer) {
 			peer.writeBuffer = peer.writeBuffer[:0]
 		}
 	}
-	transport.mu.Lock()
+	peer.mu.Lock()
 	peer.inFlightFrames = 0
 	peer.inFlightBytes = 0
-	transport.mu.Unlock()
+	peer.mu.Unlock()
 }
 
 func (transport *OrdinaryTransport) commitPeerBatch(peer *ordinaryPeer, frames int) {
-	transport.mu.Lock()
+	peer.mu.Lock()
 	if frames > peer.count || frames > len(peer.releaseFrames) {
-		transport.mu.Unlock()
+		peer.mu.Unlock()
 		transport.cancel(ErrInvalidTransport)
 		return
 	}
 	var sentBytes uint64
+	var freedBytes int64
 	for index := range frames {
 		frame := peer.queue[peer.head].buffer
 		peer.queue[peer.head] = outboundFrame{}
@@ -1361,13 +1646,17 @@ func (transport *OrdinaryTransport) commitPeerBatch(peer *ordinaryPeer, frames i
 		peer.count--
 		frameBytes := int64(frame.ownedCapacity())
 		peer.bytes -= frameBytes
-		transport.globalFrames--
-		transport.globalBytes -= frameBytes
+		freedBytes += frameBytes
 		sentBytes += uint64(len(frame.bytes))
 		peer.releaseFrames[index] = frame
 	}
+	peer.queuedCount.Store(int32(peer.count))
+	peer.queuedBytes.Store(peer.bytes)
 	remaining := peer.count != 0
-	transport.mu.Unlock()
+	if transport.enforceGlobalBytes.Load() {
+		transport.releaseGlobal(int64(frames), freedBytes)
+	}
+	peer.mu.Unlock()
 	if transport.beforeFrameReturn != nil {
 		transport.beforeFrameReturn()
 	}
@@ -1386,23 +1675,27 @@ func (transport *OrdinaryTransport) setConnection(
 	peer *ordinaryPeer,
 	connection PeerConnection,
 ) {
-	transport.mu.Lock()
+	peer.mu.Lock()
 	peer.connection = connection
-	transport.mu.Unlock()
+	peer.mu.Unlock()
 }
 
 func (transport *OrdinaryTransport) clearConnection(peer *ordinaryPeer) {
-	transport.mu.Lock()
+	peer.mu.Lock()
 	peer.connection = nil
-	transport.mu.Unlock()
+	peer.mu.Unlock()
 }
 
 func (transport *OrdinaryTransport) drainQueues() {
 	var connections []PeerConnection
 	var buffers []*pooledFrameBuffer
+	var drainedFrames int64
+	var drainedBytes int64
 	transport.mu.Lock()
-	buffers = make([]*pooledFrameBuffer, 0, transport.globalFrames)
+	queuedFrames, _ := transport.GlobalQueueStats()
+	buffers = make([]*pooledFrameBuffer, 0, max(0, queuedFrames))
 	for _, peer := range transport.peers {
+		peer.mu.Lock()
 		if peer.connection != nil {
 			connections = append(connections, peer.connection)
 			peer.connection = nil
@@ -1414,13 +1707,19 @@ func (transport *OrdinaryTransport) drainQueues() {
 			peer.count--
 			frameBytes := int64(frame.ownedCapacity())
 			peer.bytes -= frameBytes
-			transport.globalFrames--
-			transport.globalBytes -= frameBytes
+			drainedFrames++
+			drainedBytes += frameBytes
 			buffers = append(buffers, frame)
 		}
+		peer.queuedCount.Store(0)
+		peer.queuedBytes.Store(0)
 		clear(peer.writeBuffer)
 		peer.writeBuffer = nil
 		peer.directFrame = nil
+		peer.mu.Unlock()
+	}
+	if drainedFrames != 0 && transport.enforceGlobalBytes.Load() {
+		transport.releaseGlobal(drainedFrames, drainedBytes)
 	}
 	transport.mu.Unlock()
 	for _, connection := range connections {
@@ -1448,28 +1747,31 @@ type PeerStats struct {
 	LastFailure    PeerFailure
 }
 
-// Stats reports one configured peer without allocating.
+// Stats reports one configured peer without allocating or contending with the
+// peer's outbound send/worker queue mutex.
 func (transport *OrdinaryTransport) Stats(node NodeID) (PeerStats, error) {
 	if transport == nil {
 		return PeerStats{}, ErrNodeNotFound
 	}
-	transport.mu.Lock()
-	peer := transport.byNode[node]
+	peer := transport.lookupPeer(node)
 	if peer == nil {
-		transport.mu.Unlock()
 		return PeerStats{}, ErrNodeNotFound
 	}
-	queuedFrames, queuedBytes := peer.count, peer.bytes
-	reservedFrames, reservedBytes := peer.reservedFrames, peer.reservedBytes
+	peer.failureMu.Lock()
 	lastFailure := peer.lastFailure
-	transport.mu.Unlock()
+	peer.failureMu.Unlock()
 	return PeerStats{
-		QueuedFrames: queuedFrames, QueuedBytes: queuedBytes,
-		ReservedFrames: reservedFrames, ReservedBytes: reservedBytes,
-		DialAttempts: peer.dialAttempts.Load(), DialFailures: peer.dialFailures.Load(),
-		WriteFailures: peer.writeFailures.Load(), Connections: peer.connections.Load(),
-		SentFrames: peer.sentFrames.Load(), SentBytes: peer.sentBytes.Load(),
-		LastFailure: lastFailure,
+		QueuedFrames:   int(peer.queuedCount.Load()),
+		QueuedBytes:    peer.queuedBytes.Load(),
+		ReservedFrames: int(peer.reservedCount.Load()),
+		ReservedBytes:  peer.reservedBytesStats.Load(),
+		DialAttempts:   peer.dialAttempts.Load(),
+		DialFailures:   peer.dialFailures.Load(),
+		WriteFailures:  peer.writeFailures.Load(),
+		Connections:    peer.connections.Load(),
+		SentFrames:     peer.sentFrames.Load(),
+		SentBytes:      peer.sentBytes.Load(),
+		LastFailure:    lastFailure,
 	}, nil
 }
 
@@ -1478,8 +1780,15 @@ func (transport *OrdinaryTransport) GlobalQueueStats() (frames int, bytes int64)
 	if transport == nil {
 		return 0, 0
 	}
-	transport.mu.Lock()
-	frames, bytes = transport.globalFrames, transport.globalBytes
-	transport.mu.Unlock()
+	if transport.enforceGlobalBytes.Load() {
+		packed := transport.globalQueue.Load()
+		return int(packed >> globalQueueFrameShift), int64(packed & globalQueueBytesMask)
+	}
+	if snap := transport.byNodeSnap.Load(); snap != nil {
+		for _, peer := range *snap {
+			frames += int(peer.queuedCount.Load()) + int(peer.reservedCount.Load())
+			bytes += peer.queuedBytes.Load() + peer.reservedBytesStats.Load()
+		}
+	}
 	return frames, bytes
 }

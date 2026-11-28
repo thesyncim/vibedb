@@ -74,7 +74,8 @@ func TestOrdinaryTransportRepeatedReplacementReclaimsQueues(t *testing.T) {
 			transport.mu.Lock()
 			defer transport.mu.Unlock()
 			peer := transport.byNode[testNode(byte(target))]
-			return peer != nil && peer.sentFrames.Load() == 1 && transport.globalFrames == 0 && transport.globalBytes == 0
+			gf, gb := transport.GlobalQueueStats()
+			return peer != nil && peer.sentFrames.Load() == 1 && gf == 0 && gb == 0
 		})
 		for offset, conf := range []*pb.ConfState{
 			{Voters: voters[:], Learners: []uint64{target}},
@@ -139,9 +140,13 @@ func TestQueueReclamationJoinsWorkerAndEncoderBeforeReuse(t *testing.T) {
 	<-entered
 	transport.mu.Lock()
 	old := transport.byNode[testNode(2)]
+	old.mu.Lock()
 	if old.count != 1 || old.reservedFrames != 1 {
+		old.mu.Unlock()
+		transport.mu.Unlock()
 		t.Fatal("missing queued and encoder-owned frames")
 	}
+	old.mu.Unlock()
 	transport.mu.Unlock()
 	publishQueueTestReplacement(t, registry, group)
 	newSend := make(chan error, 1)
@@ -149,8 +154,8 @@ func TestQueueReclamationJoinsWorkerAndEncoderBeforeReuse(t *testing.T) {
 		newSend <- transport.Send(raftmember.OutboundMessage{Group: group, From: 1, To: 4, Message: frameTestMessage(pb.MsgHeartbeat, 1, 4)})
 	}()
 	transportTestEventually(t, func() bool {
-		transport.mu.Lock()
-		defer transport.mu.Unlock()
+		old.mu.Lock()
+		defer old.mu.Unlock()
 		return old.state.isRetiring()
 	})
 	transport.mu.Lock()
@@ -171,13 +176,22 @@ func TestQueueReclamationJoinsWorkerAndEncoderBeforeReuse(t *testing.T) {
 		t.Fatal("old worker survived replacement")
 	}
 	transport.mu.Lock()
+	old.mu.Lock()
 	if transport.byNode[testNode(2)] != nil || old.count != 0 || old.reservedFrames != 0 || old.bytes != 0 || old.reservedBytes != 0 {
+		old.mu.Unlock()
+		transport.mu.Unlock()
 		t.Fatal("old queue retained frames or reservations")
 	}
+	old.mu.Unlock()
 	current := transport.byNode[testNode(4)]
-	if transport.globalFrames != 1 || transport.globalBytes != current.bytes || current.count != 1 || len(transport.peers) != 2 {
+	current.mu.Lock()
+	gf, gb := transport.GlobalQueueStats()
+	if gf != 1 || gb != current.bytes || current.count != 1 || len(transport.peers) != 2 {
+		current.mu.Unlock()
+		transport.mu.Unlock()
 		t.Fatal("replacement escaped the shared queue accounting")
 	}
+	current.mu.Unlock()
 	transport.mu.Unlock()
 }
 

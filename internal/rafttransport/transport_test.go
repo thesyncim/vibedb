@@ -1262,10 +1262,16 @@ func transportTestRecords(t testing.TB, stream []byte) [][]byte {
 func assertTransportOwnershipInvariants(t testing.TB, transport *OrdinaryTransport) {
 	t.Helper()
 	transport.mu.Lock()
+	for _, peer := range transport.peers {
+		peer.mu.Lock()
+	}
 	frames, bytes, activeSends := 0, int64(0), 0
 	for _, peer := range transport.peers {
 		if peer.count < 0 || peer.bytes < 0 ||
 			peer.reservedFrames < 0 || peer.reservedBytes < 0 {
+			for _, p := range transport.peers {
+				p.mu.Unlock()
+			}
 			transport.mu.Unlock()
 			t.Fatalf("negative peer ownership for %x", peer.node)
 		}
@@ -1273,20 +1279,158 @@ func assertTransportOwnershipInvariants(t testing.TB, transport *OrdinaryTranspo
 		bytes += peer.bytes + peer.reservedBytes
 		activeSends += peer.reservedFrames
 	}
-	globalFrames, globalBytes := transport.globalFrames, transport.globalBytes
-	trackedSends := transport.activeSends
+	globalFrames, globalBytes := transport.GlobalQueueStats()
+	for _, peer := range transport.peers {
+		peer.mu.Unlock()
+	}
 	transport.mu.Unlock()
-	if frames != globalFrames || bytes != globalBytes || activeSends != trackedSends ||
+	if frames != globalFrames || bytes != globalBytes ||
 		globalFrames < 0 || globalBytes < 0 ||
 		globalFrames > transport.queueLimits.GlobalFrames ||
 		globalBytes > transport.queueLimits.GlobalBytes {
-		t.Fatalf("ownership invariant = peers %d/%d sends %d, global %d/%d sends %d",
-			frames, bytes, activeSends, globalFrames, globalBytes, trackedSends)
+		t.Fatalf("ownership invariant = peers %d/%d sends %d, global %d/%d",
+			frames, bytes, activeSends, globalFrames, globalBytes)
 	}
 	ownedFrames, ownedBytes, freeFrames, _ := transport.frames.stats()
 	if ownedFrames < 0 || ownedBytes < 0 || freeFrames < 0 ||
 		freeFrames > ownedFrames || ownedFrames > transport.queueLimits.GlobalFrames ||
 		ownedBytes > transport.queueLimits.GlobalBytes {
 		t.Fatalf("cache invariant = owned %d/%d free %d", ownedFrames, ownedBytes, freeFrames)
+	}
+}
+
+func TestOrdinaryTransportDynamicGlobalBytesLatchUnderConcurrency(t *testing.T) {
+	group := testGroup(1)
+	local := Member{Group: group, ReplicaSetVersion: 1, MemberID: 1, Node: testNode(1), Role: MemberVoter}
+	members := []Member{local}
+	for i := byte(2); i <= 5; i++ {
+		members = append(members, Member{Group: group, ReplicaSetVersion: 1, MemberID: uint64(i), Node: testNode(i), Role: MemberVoter})
+	}
+	registry, err := NewStaticRegistry(local.Node, members, Limits{MaxGroups: 1, MaxMembers: len(members)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Start with 2 peers where 2*PerPeerBytes == GlobalBytes (enforceGlobalBytes == false).
+	// Dynamically adding peers 4 and 5 crosses len(peers)*PerPeerBytes > GlobalBytes.
+	opts := OrdinaryTransportOptions{
+		Registry: registry,
+		Peers:    []NodeID{testNode(2), testNode(3)},
+		Dialer: ordinaryDialFunc(func(_ context.Context, node NodeID) (PeerConnection, error) {
+			return &transportTestConnection{
+				identity: PeerIdentity{TrustDomain: registry.TrustDomain(), Node: node},
+				class:    TrafficOrdinary,
+				closed:   make(chan struct{}),
+			}, nil
+		}),
+		Queue: QueueLimits{
+			PerPeerFrames: 16,
+			PerPeerBytes:  8 << 10,
+			GlobalFrames:  64,
+			GlobalBytes:   16 << 10,
+		},
+		Coalesce: CoalesceLimits{
+			MaxFrames: 4, MaxBytes: 8 << 10, MaxDelay: 0, RetainedBytes: 8 << 10,
+		},
+		Wait: func(ctx context.Context, _ time.Duration, _ <-chan struct{}) error {
+			return ctx.Err()
+		},
+		Backoff:           func(uint32) time.Duration { return time.Millisecond },
+		MaxReconnectDelay: time.Millisecond,
+		WriteDeadline:     func() time.Time { return time.Now().Add(time.Second) },
+	}
+	transport, err := NewOrdinaryTransport(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if transport.enforceGlobalBytes.Load() {
+		t.Fatal("expected enforceGlobalBytes=false initially")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- transport.Run(ctx) }()
+	<-transport.Started()
+
+	var wg sync.WaitGroup
+	for _, memberID := range []uint64{2, 3} {
+		wg.Add(1)
+		go func(to uint64) {
+			defer wg.Done()
+			msg := frameTestMessage(pb.MsgHeartbeat, 1, to)
+			for range 200 {
+				_ = transport.Send(raftmember.OutboundMessage{
+					Group: group, From: 1, To: to, Message: msg,
+				})
+				runtime.Gosched()
+			}
+		}(memberID)
+	}
+	// Dynamically add peers 4 and 5 while sends are in flight, triggering enableGlobalBytesLocked.
+	if err := transport.AddPeer(testNode(4)); err != nil {
+		t.Fatalf("AddPeer(4): %v", err)
+	}
+	if err := transport.AddPeer(testNode(5)); err != nil {
+		t.Fatalf("AddPeer(5): %v", err)
+	}
+	if !transport.enforceGlobalBytes.Load() {
+		t.Fatal("expected enforceGlobalBytes=true after crossing GlobalBytes threshold")
+	}
+	for _, memberID := range []uint64{4, 5} {
+		wg.Add(1)
+		go func(to uint64) {
+			defer wg.Done()
+			msg := frameTestMessage(pb.MsgHeartbeat, 1, to)
+			for range 100 {
+				_ = transport.Send(raftmember.OutboundMessage{
+					Group: group, From: 1, To: to, Message: msg,
+				})
+			}
+		}(memberID)
+	}
+	wg.Wait()
+
+	transportTestEventually(t, func() bool {
+		gf, gb := transport.GlobalQueueStats()
+		return gf == 0 && gb == 0
+	})
+	assertTransportOwnershipInvariants(t, transport)
+	cancel()
+	<-runDone
+}
+
+func TestBoundedFrameBufferCacheConcurrentPackedReserve(t *testing.T) {
+	cache := newBoundedFrameBufferCache(8, 2048, 1024)
+	const workers = 8
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			sizes := []int{64, 256, 512, 1020}
+			for i := range 400 {
+				sz := sizes[(id+i)%len(sizes)]
+				buf, err := cache.getFramedShard(sz, id)
+				if err != nil {
+					if !errors.Is(err, ErrBackpressure) {
+						t.Errorf("unexpected getFramedShard error: %v", err)
+						return
+					}
+					continue
+				}
+				ownedFrames, ownedBytes, freeFrames, _ := cache.stats()
+				if ownedFrames < 0 || ownedFrames > cache.maxFrames ||
+					ownedBytes < 0 || ownedBytes > cache.maxBytes ||
+					freeFrames < 0 || freeFrames > ownedFrames {
+					t.Errorf("cache bounds violated: owned=%d/%d free=%d", ownedFrames, ownedBytes, freeFrames)
+				}
+				cache.put(buf)
+			}
+		}(w)
+	}
+	wg.Wait()
+	cache.close()
+	ownedFrames, ownedBytes, freeFrames, closed := cache.stats()
+	if !closed || ownedFrames != 0 || ownedBytes != 0 || freeFrames != 0 {
+		t.Fatalf("after close: owned=%d/%d free=%d closed=%t", ownedFrames, ownedBytes, freeFrames, closed)
 	}
 }

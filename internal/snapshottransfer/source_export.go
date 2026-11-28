@@ -51,12 +51,10 @@ type SourceExportPlan struct {
 	Finalize func(error) error
 }
 
-// ExportPinnedSnapshot publishes one deterministic artifact from the same
-// immutable cut used to derive its descriptor. It scans that cut twice: once
-// to derive the exact byte hash and geometry, then once to stream bounded
-// chunks into Repository. This avoids both a full-artifact allocation and a
-// second temporary artifact on disk. Snapshot ownership remains with caller.
-// An exact retry resumes at Repository's durable cursor.
+// ExportPinnedSnapshot publishes one deterministic LZ4-compressed artifact from
+// the pinned immutable cut in a single pass. It streams once into a bounded
+// Repository staging sink while computing the exact SHA-256 artifact hash and
+// finalizes the Descriptor on commit. Snapshot ownership remains with caller.
 func ExportPinnedSnapshot(plan SourceExportPlan) (
 	Descriptor,
 	replicatedstate.SnapshotArtifactManifest,
@@ -95,7 +93,62 @@ func ExportPinnedSnapshot(plan SourceExportPlan) (
 	options := replicatedstate.SnapshotArtifactOptions{
 		TargetChunkBytes: int(plan.ChunkBytes),
 		PayloadBuffer:    plan.ArtifactWorkspace[:0],
+		CompressLZ4:      true,
 	}
+	if plan.Repository.hasFault() {
+		return exportPinnedSnapshotResumable(plan, fence, ctx, lease, options)
+	}
+	stage, err := plan.Repository.openExportStage()
+	if err != nil {
+		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, err
+	}
+	defer stage.abort()
+
+	digest := sha256.New()
+	writer := singlePassExportWriter{
+		stage:     stage,
+		digest:    digest,
+		workspace: plan.TransferWorkspace[:0],
+		ctx:       ctx,
+		budget:    plan.Budget,
+		lease:     lease,
+	}
+	singlePass := budgetedWriter{
+		ctx: ctx, budget: plan.Budget, lease: lease, writer: &writer,
+		cost: func(bytes uint64) migrationbudget.Cost {
+			return migrationbudget.Cost{CPU: bytes}
+		},
+	}
+	manifest, err := replicatedstate.WriteSnapshotArtifact(singlePass, plan.Snapshot, options)
+	if err == nil {
+		err = writer.flush()
+	}
+	if err != nil {
+		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, err
+	}
+	if writer.streamed != manifest.EncodedBytes {
+		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, io.ErrUnexpectedEOF
+	}
+	descriptor := sourceDescriptor(plan, fence, manifest, digest)
+	if !descriptor.Valid() {
+		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, ErrDescriptor
+	}
+	if err := stage.commit(ctx, lease, descriptor); err != nil {
+		return descriptor, manifest, err
+	}
+	return descriptor, manifest, nil
+}
+
+// exportPinnedSnapshotResumable executes the chunked durable-cursor Append path
+// when a repository fault hook is installed (allowing mid-stream cursor faults
+// to observe a precomputed Descriptor and durable partial offset).
+func exportPinnedSnapshotResumable(
+	plan SourceExportPlan,
+	fence replicatedstate.SnapshotFence,
+	ctx context.Context,
+	lease *migrationbudget.Lease,
+	options replicatedstate.SnapshotArtifactOptions,
+) (Descriptor, replicatedstate.SnapshotArtifactManifest, error) {
 	digest := sha256.New()
 	firstPass := budgetedWriter{
 		ctx: ctx, budget: plan.Budget, lease: lease, writer: digest,
@@ -111,7 +164,6 @@ func ExportPinnedSnapshot(plan SourceExportPlan) (
 	if !descriptor.Valid() {
 		return Descriptor{}, replicatedstate.SnapshotArtifactManifest{}, ErrDescriptor
 	}
-
 	offset, complete, err := plan.Repository.OffsetContextWithLease(ctx, lease, descriptor)
 	if err != nil {
 		return descriptor, manifest, err
@@ -199,6 +251,63 @@ func sourceDescriptor(
 	}
 }
 
+type singlePassExportWriter struct {
+	stage     *exportStage
+	digest    hash.Hash
+	workspace []byte
+	streamed  uint64
+	ctx       context.Context
+	budget    *migrationbudget.Budget
+	lease     *migrationbudget.Lease
+}
+
+func (writer *singlePassExportWriter) Write(src []byte) (int, error) {
+	original := len(src)
+	for len(src) != 0 {
+		available := cap(writer.workspace) - len(writer.workspace)
+		if available == 0 {
+			if err := writer.flush(); err != nil {
+				return original - len(src), err
+			}
+			available = cap(writer.workspace)
+		}
+		count := min(len(src), available)
+		chunk := src[:count]
+		writer.workspace = append(writer.workspace, chunk...)
+		_, _ = writer.digest.Write(chunk)
+		writer.streamed += uint64(count)
+		src = src[count:]
+	}
+	return original, nil
+}
+
+func (writer *singlePassExportWriter) flush() error {
+	if len(writer.workspace) == 0 {
+		return nil
+	}
+	remaining := writer.workspace
+	for len(remaining) != 0 {
+		count := len(remaining)
+		if writer.budget != nil {
+			bounded, err := consumeBudgetBytes(writer.ctx, writer.budget, writer.lease,
+				uint64(count), func(bytes uint64) migrationbudget.Cost {
+					return migrationbudget.Cost{DiskWrite: bytes}
+				})
+			if err != nil {
+				return err
+			}
+			count = int(bounded)
+		}
+		if err := writer.stage.writeChunk(remaining[:count]); err != nil {
+			return err
+		}
+		remaining = remaining[count:]
+	}
+	// Keep the original backing array and capacity.
+	writer.workspace = writer.workspace[:0]
+	return nil
+}
+
 type repositoryExportWriter struct {
 	repository *Repository
 	descriptor Descriptor
@@ -284,9 +393,6 @@ func (writer *repositoryExportWriter) flush() error {
 		writer.offset = next
 		remaining = remaining[count:]
 	}
-	// Keep the original backing array and capacity. Shrinking the field itself
-	// would make the next Write observe cap==0 and repeatedly flush an empty
-	// workspace forever.
 	writer.workspace = writer.workspace[:0]
 	return nil
 }

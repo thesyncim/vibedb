@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -403,4 +404,107 @@ func newTransportBenchmarkConnection(
 
 func (connection *transportBenchmarkConnection) Write(buffer []byte) (int, error) {
 	return len(buffer), nil
+}
+
+// BenchmarkOrdinaryTransportMultiPeerFanout measures parallel Send + batch
+// build + write + commit across 16 independent peers. Run with -cpu=1,4,16
+// to observe multi-core scaling under per-peer sharded locking.
+func BenchmarkOrdinaryTransportMultiPeerFanout(b *testing.B) {
+	const numPeers = 16
+	group := testGroup(199)
+	local := testNode(1)
+	members := make([]Member, 0, numPeers+1)
+	members = append(members, Member{
+		Group: group, ReplicaSetVersion: 1, MemberID: 1, Node: local, Role: MemberVoter,
+	})
+	remoteNodes := make([]NodeID, numPeers)
+	for i := range numPeers {
+		node := testNode(byte(i + 2))
+		remoteNodes[i] = node
+		members = append(members, Member{
+			Group: group, ReplicaSetVersion: 1, MemberID: uint64(i + 2), Node: node, Role: MemberVoter,
+		})
+	}
+	registry, err := NewStaticRegistry(local, members, Limits{MaxGroups: 1, MaxMembers: len(members)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	conns := make([]*transportBenchmarkConnection, numPeers)
+	for i, node := range remoteNodes {
+		conns[i] = newTransportBenchmarkConnection(registry, node)
+	}
+	dialer := ordinaryDialFunc(func(_ context.Context, node NodeID) (PeerConnection, error) {
+		for i, n := range remoteNodes {
+			if n == node {
+				return conns[i], nil
+			}
+		}
+		return nil, io.ErrClosedPipe
+	})
+	options := OrdinaryTransportOptions{
+		Registry: registry,
+		Peers:    remoteNodes,
+		Dialer:   dialer,
+		Queue: QueueLimits{
+			PerPeerFrames: 64,
+			PerPeerBytes:  4 << 20,
+			GlobalFrames:  numPeers * 64,
+			GlobalBytes:   int64(numPeers) * (4 << 20),
+		},
+		Coalesce: CoalesceLimits{
+			MaxFrames:     16,
+			MaxBytes:      256 << 10,
+			RetainedBytes: 64 << 10,
+		},
+		Wait:              WaitWithTimer,
+		Backoff:           func(uint32) time.Duration { return 0 },
+		MaxReconnectDelay: time.Second,
+		WriteDeadline:     func() time.Time { return time.Now().Add(time.Second) },
+	}
+	transport, err := NewOrdinaryTransport(options)
+	if err != nil {
+		b.Fatal(err)
+	}
+	transport.state.Store(transportRunning)
+
+	peers := make([]*ordinaryPeer, numPeers)
+	outbounds := make([]raftmember.OutboundMessage, numPeers)
+	for i, node := range remoteNodes {
+		peers[i] = transport.lookupPeer(node)
+		outbounds[i] = raftmember.OutboundMessage{
+			Group:   group,
+			From:    1,
+			To:      uint64(i + 2),
+			Message: frameTestMessage(pb.MsgHeartbeat, 1, uint64(i+2)),
+		}
+		if err := transport.Send(outbounds[i]); err != nil {
+			b.Fatal(err)
+		}
+		transport.commitPeerBatch(peers[i], 1)
+	}
+	planned, err := registry.preflightOutbound(outbounds[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	var workerSeq atomic.Uint64
+	b.ReportAllocs()
+	b.SetBytes(int64(planned.frameSize + StreamRecordHeaderBytes))
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		idx := int(workerSeq.Add(1)-1) % numPeers
+		peer := peers[idx]
+		outbound := outbounds[idx]
+		conn := conns[idx]
+		for pb.Next() {
+			if err := transport.Send(outbound); err != nil {
+				b.Fatal(err)
+			}
+			batch, frames := transport.buildPeerBatch(peer)
+			if frames == 0 || writeFull(conn, batch) != nil {
+				b.Fatal("fanout write failed")
+			}
+			transport.releasePeerBatch(peer)
+			transport.commitPeerBatch(peer, frames)
+		}
+	})
 }

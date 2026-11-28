@@ -316,7 +316,6 @@ type StaticRegistry struct {
 	_                 [64]byte
 	dynamicMu         sync.Mutex
 	dynamic           atomic.Pointer[dynamicEnrollment]
-	canonical         frameBufferPool
 }
 
 // registryReadSnapshot is a pre-merged, immutable copy-on-write read view of
@@ -505,7 +504,6 @@ func NewStaticRegistry(local NodeID, members []Member, limits Limits) (*StaticRe
 		localMembers: make(map[raftmember.GroupKey]uint64),
 		digests:      make(map[raftmember.GroupKey][sha256.Size]byte),
 		authorities:  make(map[raftmember.GroupKey]*authoritySlot),
-		canonical:    frameBufferPool{retain: DefaultRetainedFrameBytes},
 	}
 	registry.directoryRevision = 1
 	registry.dynamic.Store(&dynamicEnrollment{directoryRevision: registry.directoryRevision})
@@ -771,7 +769,6 @@ func newEmptyRegistry(
 		localMembers:      make(map[raftmember.GroupKey]uint64),
 		digests:           make(map[raftmember.GroupKey][sha256.Size]byte),
 		authorities:       make(map[raftmember.GroupKey]*authoritySlot),
-		canonical:         frameBufferPool{retain: DefaultRetainedFrameBytes},
 		directoryRevision: 1,
 	}
 	registry.peerDigest = physicalPeerDigest(registry.physical)
