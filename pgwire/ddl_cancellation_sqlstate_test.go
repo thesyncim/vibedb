@@ -42,7 +42,9 @@ func (*ddlReplacementGateContext) Deadline() (time.Time, bool) {
 func (*ddlReplacementGateContext) Done() <-chan struct{} { return nil }
 
 func (c *ddlReplacementGateContext) Err() error {
-	if ddlCurrentStackContains("sql/driver.(*database).buildReplacementStorageLocked") {
+	if ddlCurrentStackContains(
+		"sql/driver.(*database).buildReplacementStorageWithGeneratedLocked",
+	) {
 		c.enterOnce.Do(func() {
 			close(c.entered)
 			<-c.release
@@ -147,7 +149,7 @@ func TestDDLInstalledCancelFlagStopsPrePublicationBuilds(t *testing.T) {
 			statement: `DROP INDEX target_idx ON docs`,
 			setup:     []string{`CREATE INDEX target_idx ON docs(extra)`},
 			frame: "sql/driver.(*database)." +
-				"buildReplacementStorageLocked",
+				"buildReplacementStorageWithGeneratedLocked",
 			match: 1,
 			verify: func(t *testing.T, c *testClient) {
 				t.Helper()
@@ -473,17 +475,21 @@ func ddlStartReplacementBlocker(
 		done <- execErr
 	}()
 
+	finished := false
 	var finishOnce sync.Once
 	finish := func() {
 		finishOnce.Do(func() {
 			gate.unblock()
-			select {
-			case execErr := <-done:
-				if execErr != nil {
-					t.Errorf("DDL blocker: %v", execErr)
+			if !finished {
+				select {
+				case execErr := <-done:
+					finished = true
+					if execErr != nil {
+						t.Errorf("DDL blocker: %v", execErr)
+					}
+				case <-time.After(10 * time.Second):
+					t.Error("DDL blocker did not finish after release")
 				}
-			case <-time.After(10 * time.Second):
-				t.Error("DDL blocker did not finish after release")
 			}
 			if closeErr := prepared.Close(); closeErr != nil {
 				t.Errorf("close DDL blocker statement: %v", closeErr)
@@ -499,6 +505,7 @@ func ddlStartReplacementBlocker(
 	case <-gate.entered:
 		return finish
 	case execErr := <-done:
+		finished = true
 		t.Fatalf("DDL blocker finished before replacement-copy gate: %v", execErr)
 	case <-time.After(5 * time.Second):
 		t.Fatal("DDL blocker did not reach replacement copying")
