@@ -310,6 +310,10 @@ func openCollection(
 		return nil, err
 	}
 	collection.initializeFileState(state)
+	if err := collection.reconcileOnlineMigrationOnOpenLocked(state); err != nil {
+		_ = collection.closeResources()
+		return nil, err
+	}
 	// A root that names a journal must pair, replay, and recycle it before the
 	// collection is reachable. A non-zero JournalID is authoritative regardless of
 	// the caller's option: the store may have acknowledged mutations only the

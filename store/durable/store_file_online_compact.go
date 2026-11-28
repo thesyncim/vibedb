@@ -25,6 +25,73 @@ type onlineCompactionBuild struct {
 	documents uint64
 }
 
+func onlineMigrationTargetRootExactMatch(
+	root storeio.StateRoot, manifest storeio.GenerationMigrationManifest,
+) bool {
+	return manifest.Phase >= storeio.GenerationMigrationReady &&
+		manifest.TargetPrimaryRoot != (storeio.PageRef{}) &&
+		root.Generation >= manifest.TargetGeneration &&
+		(manifest.CapturedSequence == 0 || root.Generation > manifest.CapturedSequence) &&
+		root.PrimaryRoot == manifest.TargetPrimaryRoot &&
+		root.ExactIndexRoot == manifest.TargetExactIndexRoot &&
+		root.PageCatalogHead == manifest.TargetCatalogHead
+}
+
+func onlineMigrationTargetRootInstalled(
+	root storeio.StateRoot, manifest storeio.GenerationMigrationManifest,
+) bool {
+	if manifest.Phase < storeio.GenerationMigrationReady {
+		return false
+	}
+	// While the manifest is still Ready (not yet Published), only an exact
+	// match against the staged TargetPrimaryRoot proves the target superblock
+	// was installed. A foreground write on top of SourcePrimaryRoot after
+	// reopen also mutates PrimaryRoot and advances Generation, and must NEVER
+	// be mistaken for an installed target generation.
+	if manifest.Phase == storeio.GenerationMigrationReady {
+		return onlineMigrationTargetRootExactMatch(root, manifest)
+	}
+	if root.Generation < manifest.TargetGeneration {
+		return false
+	}
+	if manifest.CapturedSequence != 0 && root.Generation <= manifest.CapturedSequence {
+		return false
+	}
+	if root.PrimaryRoot == manifest.SourcePrimaryRoot {
+		return false
+	}
+	return true
+}
+
+// reconcileOnlineMigrationOnOpenLocked closes the crash window between durable
+// target-superblock publication and advancing the migration manifest from Ready
+// to Published. Because it runs at open before journal replay or any foreground
+// write can mutate PrimaryRoot, an exact match against TargetPrimaryRoot is
+// unambiguous.
+func (c *Collection) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState) error {
+	if state == nil || state.root.MigrationManifestOffset == 0 {
+		return nil
+	}
+	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
+		c.file, int64(state.root.MigrationManifestOffset),
+	)
+	if err != nil {
+		return err
+	}
+	manifest, err := manifestStore.Load()
+	if err != nil {
+		return err
+	}
+	if manifest.Phase == storeio.GenerationMigrationReady &&
+		onlineMigrationTargetRootExactMatch(state.root, manifest) {
+		manifest.Phase = storeio.GenerationMigrationPublished
+		if err := manifestStore.Advance(manifest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func emptyMigrationPublicationDescriptor() ([]byte, error) {
 	return storeio.EncodePublicationDescriptor(make([]byte, 4096), nil)
 }
@@ -298,7 +365,13 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 		if err != nil {
 			return total, err
 		}
-		if manifest.Phase == storeio.GenerationMigrationPublished {
+		if onlineMigrationTargetRootInstalled(state.root, manifest) {
+			if manifest.Phase != storeio.GenerationMigrationPublished {
+				manifest.Phase = storeio.GenerationMigrationPublished
+				if err := manifestStore.Advance(manifest); err != nil {
+					return total, err
+				}
+			}
 			total.SourceFileEnd = manifest.SourceFileEnd
 			total.InstalledFileEnd = state.fileEnd
 			total.StagingAllocatedBytes = manifest.StagingAllocatedBytes
@@ -306,9 +379,11 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 			total.StagingExtentCount = manifest.StagingExtentCount
 			return total, c.retirePublishedOnlineMigration()
 		}
-		// Copying/Ready without a published root is a crash-abandoned generation.
-		// Its authenticated extent chain makes whole-reservation cleanup exact;
-		// begin a fresh source cut after clearing it.
+		// Copying/Ready — or a Published manifest whose target superblock never
+		// became durable on disk — without an installed target root is a
+		// crash-abandoned generation. Its authenticated extent chain makes
+		// whole-reservation cleanup exact; begin a fresh source cut after
+		// clearing it.
 		if err := c.abandonOnlineMigration(); err != nil {
 			return total, err
 		}
@@ -357,7 +432,7 @@ func (c *Collection) abandonOnlineMigration() error {
 	if err != nil {
 		return err
 	}
-	if manifest.Phase == storeio.GenerationMigrationPublished {
+	if onlineMigrationTargetRootInstalled(state.root, manifest) {
 		return storeio.ErrPublicationConflict
 	}
 	retired := make([]storeio.FreeExtent, 0, min(cap(c.retireScratch), int(manifest.StagingExtentCount)+1))
@@ -389,6 +464,14 @@ func (c *Collection) retirePublishedOnlineMigration() error {
 	if err != nil {
 		return err
 	}
+	manifest, err := manifestStore.Load()
+	if err != nil {
+		return err
+	}
+	if manifest.Phase != storeio.GenerationMigrationPublished ||
+		!onlineMigrationTargetRootInstalled(state.root, manifest) {
+		return storeio.ErrPublicationConflict
+	}
 	driver := storeio.GenerationMigrationRetirementDriver{
 		Manifest: manifestStore, Cache: c.cache, File: c.file,
 		Scratch:  make([]byte, c.options.MaxPageSize),
@@ -405,7 +488,7 @@ func (c *Collection) retirePublishedOnlineMigration() error {
 			break
 		}
 	}
-	manifest, err := manifestStore.Load()
+	manifest, err = manifestStore.Load()
 	if err != nil {
 		return err
 	}
@@ -722,6 +805,18 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	c.publishFileState(nextState)
 	c.endReaderFence()
 	c.snapshotGate.Unlock()
+	// Make the target superblock durable on disk BEFORE marking the migration
+	// manifest Published. Otherwise a power loss between manifest sync and
+	// superblock durability would leave a Published manifest paired with the
+	// older source superblock on reopen.
+	if c.deferredCanonicalLane() {
+		err = c.flushPublishedPhysicalLocked()
+	} else {
+		err = c.waitPublished(generation)
+	}
+	if err != nil {
+		return report, err
+	}
 	published, err := manifestStore.Load()
 	if err != nil {
 		return report, err
@@ -730,16 +825,11 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	if err := manifestStore.Advance(published); err != nil {
 		return report, err
 	}
-	if c.deferredCanonicalLane() {
-		err = c.flushPublishedPhysicalLocked()
-	} else {
-		err = c.waitPublished(generation)
-	}
 	report.InstalledFileEnd = nextState.fileEnd
 	report.StagingAllocatedBytes = published.StagingAllocatedBytes
 	report.StagingUsedBytes = published.StagingUsedBytes
 	report.StagingExtentCount = published.StagingExtentCount
-	return report, err
+	return report, nil
 }
 
 func (c *Collection) clearOnlineMigrationObserver() {

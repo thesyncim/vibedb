@@ -8,12 +8,16 @@ import (
 	"path/filepath"
 )
 
-func syncRecoveryJournalParent(path string) error {
-	directory, err := os.Open(filepath.Dir(path))
+func syncDir(dir string) error {
+	directory, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
 	syncErr := directory.Sync()
 	closeErr := directory.Close()
 	return errors.Join(syncErr, closeErr)
+}
+
+func syncRecoveryJournalParent(path string) error {
+	return syncDir(filepath.Dir(path))
 }

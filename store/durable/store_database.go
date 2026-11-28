@@ -232,6 +232,19 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 	if dirMode == 0 {
 		dirMode = 0o700
 	}
+	createdAncestors := 0
+	for probe := filepath.Clean(dir); ; {
+		_, statErr := os.Stat(probe)
+		if !errors.Is(statErr, os.ErrNotExist) {
+			break
+		}
+		createdAncestors++
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			break
+		}
+		probe = parent
+	}
 	if err := os.MkdirAll(dir, dirMode); err != nil {
 		return nil, err
 	}
@@ -244,6 +257,19 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		return nil, err
 	}
 	dir = filepath.Clean(dir)
+	if err := syncDir(dir); err != nil {
+		return nil, err
+	}
+	for cur, remaining := dir, createdAncestors; remaining > 0; remaining-- {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		if err := syncDir(parent); err != nil {
+			return nil, err
+		}
+		cur = parent
+	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
@@ -513,6 +539,15 @@ func (d *Database) CreateCollection(name string, options Options) (*Collection, 
 	if err != nil {
 		_ = file.Close()
 		_ = os.Remove(path)
+		return nil, err
+	}
+	if err := syncDir(d.dir); err != nil {
+		_ = collection.closeResources()
+		_ = file.Close()
+		_ = os.Remove(path)
+		if collection.journalEnabled() {
+			_ = os.Remove(RecoveryJournalPath(path))
+		}
 		return nil, err
 	}
 	if log := lookupDatabaseTxnLog(d); log != nil {

@@ -14,12 +14,13 @@ import (
 // already validated by their encoder; pages read back from storage receive the
 // same typed validation before any zero-copy admitted view can observe them.
 type fileStorePageValidator struct {
-	fileEnd        atomic.Uint64
-	nextLogicalID  atomic.Uint64
-	generation     atomic.Uint64
-	pageSize       uint32
-	indexHighWater atomic.Uint32
-	groupScratch   sync.Pool
+	fileEnd           atomic.Uint64
+	nextLogicalID     atomic.Uint64
+	generation        atomic.Uint64
+	pageSize          uint32
+	indexHighWater    atomic.Uint32
+	groupScratch      sync.Pool
+	exactPackDecoders sync.Pool
 }
 
 func newFileStorePageValidator(pageSize, indexHighWater uint32) *fileStorePageValidator {
@@ -214,11 +215,18 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 			return err
 		}
 		bounds := storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()}
-		var decoder storeio.PrimaryExactPackDecoder
+		decoder, _ := v.exactPackDecoders.Get().(*storeio.PrimaryExactPackDecoder)
+		if decoder == nil {
+			decoder = &storeio.PrimaryExactPackDecoder{}
+		}
+		defer func() {
+			decoder.Reset()
+			v.exactPackDecoders.Put(decoder)
+		}()
 		if err := decoder.Prepare(storeio.PrimaryExactPackMaxPayloadBytes - storeio.PrimaryExactPackHeaderBytes); err != nil {
 			return err
 		}
-		return storeio.OpenPrimaryExactPackPage(page, ref, bounds, &decoder)
+		return storeio.OpenPrimaryExactPackPage(page, ref, bounds, decoder)
 	case storeio.PagePrimaryExactInventory:
 		header, _, err := storeio.OpenPage(page)
 		if err != nil {

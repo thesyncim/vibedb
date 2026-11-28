@@ -145,6 +145,9 @@ func (c *Collection) truncateTailIfSafeLocked() error {
 	if err := c.file.Truncate(int64(maxDurable)); err != nil {
 		return err
 	}
+	if err := c.file.Sync(); err != nil {
+		return err
+	}
 	c.observedFileSize = maxDurable
 	return nil
 }

@@ -210,3 +210,529 @@ func TestCompactOnlineInstallsReopenableServingRoot(t *testing.T) {
 		t.Fatalf("reopened rows=%d", rows)
 	}
 }
+
+func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t *testing.T) {
+	verifyAllRows := func(t *testing.T, coll *Collection, want map[string][]byte) {
+		t.Helper()
+		snap, err := coll.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		got := make(map[string][]byte, len(want))
+		if err := snap.RangeRaw(func(k, v []byte) error {
+			got[string(k)] = append([]byte(nil), v...)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("live rows=%d want=%d", len(got), len(want))
+		}
+		for k, wantV := range want {
+			if !bytes.Equal(got[k], wantV) {
+				t.Fatalf("key %q value mismatch", k)
+			}
+		}
+	}
+
+	snapshotMap := func(t *testing.T, coll *Collection) map[string][]byte {
+		t.Helper()
+		snap, err := coll.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		want := make(map[string][]byte, 1000)
+		if err := snap.RangeRaw(func(k, v []byte) error {
+			want[string(k)] = append([]byte(nil), v...)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return want
+	}
+
+	t.Run("source_generation_below_target", func(t *testing.T) {
+		file, _ := buildPrimaryOpenTestFile(t)
+		collection, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotMap(t, collection)
+
+		collection.writer.Lock()
+		manifestStore, manifest, err := collection.beginOnlineGenerationMigrationLocked()
+		collection.writer.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := collection.state.Load()
+		if state.root.Generation != manifest.SourceGeneration ||
+			state.root.Generation >= manifest.TargetGeneration {
+			t.Fatalf("unexpected pre-crash state gen=%d source=%d target=%d",
+				state.root.Generation, manifest.SourceGeneration, manifest.TargetGeneration)
+		}
+		// Simulate the P0 bug window: manifest reached GenerationMigrationPublished
+		// while only the SourceGeneration superblock survived on disk.
+		ready := manifest
+		ready.Phase = storeio.GenerationMigrationReady
+		ready.CapturedSequence = state.root.Generation
+		ready.AppliedSequence = state.root.Generation
+		ready.TargetPrimaryRoot = storeio.PageRef{
+			Offset:     state.fileEnd,
+			Length:     uint32(collection.options.PageSize),
+			LogicalID:  state.root.NextLogicalID,
+			Generation: manifest.TargetGeneration,
+			Kind:       storeio.PagePrimaryCatalog,
+		}
+		if err := manifestStore.Advance(ready); err != nil {
+			t.Fatal(err)
+		}
+		published, err := manifestStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		published.Phase = storeio.GenerationMigrationPublished
+		if err := manifestStore.Advance(published); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Guard check: direct retirement must refuse while source root is active.
+		if err := reopened.retirePublishedOnlineMigration(); err == nil {
+			t.Fatal("retirePublishedOnlineMigration succeeded while source root is active")
+		}
+		// CompactOnline must abandon the unpublished manifest and preserve all
+		// live source data instead of retiring SourcePrimaryRoot.
+		if _, err := reopened.CompactOnline(); err != nil {
+			t.Fatalf("CompactOnline recovery failed: %v", err)
+		}
+		if after := reopened.state.Load(); after.root.MigrationManifestOffset != 0 {
+			t.Fatalf("MigrationManifestOffset=%d want 0", after.root.MigrationManifestOffset)
+		}
+		verifyAllRows(t, reopened, want)
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := Verify(file); err != nil || !report.OK() {
+			t.Fatalf("Verify failed: report=%+v err=%v", report, err)
+		}
+		reopened2, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.Close()
+		verifyAllRows(t, reopened2, want)
+	})
+
+	t.Run("after_staging_grow_captured_sequence_matches_root", func(t *testing.T) {
+		file, _ := buildPrimaryOpenTestFile(t)
+		collection, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotMap(t, collection)
+
+		collection.writer.Lock()
+		manifestStore, _, err := collection.beginOnlineGenerationMigrationLocked()
+		collection.writer.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, linked, err := collection.growOnlineMigrationStaging(manifestStore, 64<<10, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := collection.state.Load()
+		if state.root.Generation < linked.TargetGeneration ||
+			state.root.PrimaryRoot != linked.SourcePrimaryRoot {
+			t.Fatalf("unexpected post-grow state=%+v manifest=%+v", state.root, linked)
+		}
+		// Manifest reaches Published while the superblock is still at the
+		// post-grow source root (Generation == CapturedSequence >= TargetGeneration).
+		ready := linked
+		ready.Phase = storeio.GenerationMigrationReady
+		ready.CapturedSequence = state.root.Generation
+		ready.AppliedSequence = state.root.Generation
+		ready.TargetPrimaryRoot = storeio.PageRef{
+			Offset:     data.Offset,
+			Length:     uint32(collection.options.PageSize),
+			LogicalID:  data.FirstLogicalID,
+			Generation: linked.TargetGeneration,
+			Kind:       storeio.PagePrimaryCatalog,
+		}
+		if err := manifestStore.Advance(ready); err != nil {
+			t.Fatal(err)
+		}
+		published, err := manifestStore.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		published.Phase = storeio.GenerationMigrationPublished
+		if err := manifestStore.Advance(published); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reopened.CompactOnline(); err != nil {
+			t.Fatalf("CompactOnline recovery after staging grow failed: %v", err)
+		}
+		if after := reopened.state.Load(); after.root.MigrationManifestOffset != 0 {
+			t.Fatalf("MigrationManifestOffset=%d want 0", after.root.MigrationManifestOffset)
+		}
+		verifyAllRows(t, reopened, want)
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := Verify(file); err != nil || !report.OK() {
+			t.Fatalf("Verify failed: report=%+v err=%v", report, err)
+		}
+		reopened2, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.Close()
+		verifyAllRows(t, reopened2, want)
+	})
+
+	t.Run("ready_manifest_after_durable_target_superblock", func(t *testing.T) {
+		file, _ := buildPrimaryOpenTestFile(t)
+		collection, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotMap(t, collection)
+
+		collection.writer.Lock()
+		manifestStore, manifest, err := collection.beginOnlineGenerationMigrationLocked()
+		if err != nil {
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		snap, err := collection.pinSnapshotLocked()
+		collection.writer.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		build, err := collection.buildOnlineCompactionGeneration(snap, manifestStore, manifest)
+		if closeErr := snap.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		collection.writer.Lock()
+		current := collection.state.Load()
+		generation := current.root.Generation + 1
+		tx, err := collection.beginWriteTransaction(1, storeio.WriteTransactionOptions{
+			StoreID: collection.storeID, Generation: generation,
+			PageSize: uint32(collection.options.PageSize), FileEnd: current.fileEnd,
+			NextLogicalID: current.root.NextLogicalID,
+		})
+		if err != nil {
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		target := current.root
+		target.Generation = generation
+		target.PrimaryRoot = build.primary
+		target.ExactIndexRoot = build.exact
+		if build.catalog.Head != (storeio.PageRef{}) {
+			target.PageCatalogHead = build.catalog.Head
+			target.PageCatalogDigest = build.catalog.Digest
+			target.PageCatalogBytes = build.catalog.Bytes
+		}
+		descriptor, err := emptyMigrationPublicationDescriptor()
+		if err != nil {
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		ready, err := manifestStore.Load()
+		if err != nil {
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		ready.Phase = storeio.GenerationMigrationReady
+		ready.CapturedSequence = current.root.Generation
+		ready.AppliedSequence = current.root.Generation
+		ready.TargetPrimaryRoot = build.primary
+		ready.TargetExactIndexRoot = build.exact
+		ready.TargetCatalogHead = build.catalog.Head
+		if err := manifestStore.Advance(ready); err != nil {
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		nextState := &fileStoreState{root: target, fileEnd: current.fileEnd, freeHead: current.freeHead}
+		collection.snapshotGate.Lock()
+		collection.beginReaderFence()
+		if err := storeio.PublishStagedStateConditional(tx, current.root, target, collection.inlineFree, descriptor); err != nil {
+			collection.endReaderFence()
+			collection.snapshotGate.Unlock()
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		build.router.AdvanceGeneration(generation)
+		collection.primaryRouter.Store(build.router)
+		collection.pageValidator.update(nextState)
+		collection.publishFileState(nextState)
+		collection.endReaderFence()
+		collection.snapshotGate.Unlock()
+		if collection.deferredCanonicalLane() {
+			err = collection.flushPublishedPhysicalLocked()
+		} else {
+			err = collection.waitPublished(generation)
+		}
+		collection.writer.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Crash before manifestStore.Advance(GenerationMigrationPublished):
+		// target superblock is durable on disk while manifest is still Ready.
+		if err := collection.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := reopened.CompactOnline(); err != nil {
+			t.Fatalf("CompactOnline recovery after durable target superblock failed: %v", err)
+		}
+		if after := reopened.state.Load(); after.root.MigrationManifestOffset != 0 {
+			t.Fatalf("MigrationManifestOffset=%d want 0", after.root.MigrationManifestOffset)
+		}
+		verifyAllRows(t, reopened, want)
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := Verify(file); err != nil || !report.OK() {
+			t.Fatalf("Verify failed: report=%+v err=%v", report, err)
+		}
+		reopened2, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.Close()
+		verifyAllRows(t, reopened2, want)
+	})
+
+	t.Run("ready_manifest_before_target_superblock_with_foreground_write_after_reopen", func(t *testing.T) {
+		file, _ := buildPrimaryOpenTestFile(t)
+		collection, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotMap(t, collection)
+
+		collection.writer.Lock()
+		manifestStore, _, err := collection.beginOnlineGenerationMigrationLocked()
+		collection.writer.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, linked, err := collection.growOnlineMigrationStaging(manifestStore, 64<<10, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := collection.state.Load()
+		ready := linked
+		ready.Phase = storeio.GenerationMigrationReady
+		ready.CapturedSequence = state.root.Generation
+		ready.AppliedSequence = state.root.Generation
+		ready.TargetPrimaryRoot = storeio.PageRef{
+			Offset:     data.Offset,
+			Length:     uint32(collection.options.PageSize),
+			LogicalID:  data.FirstLogicalID,
+			Generation: linked.TargetGeneration,
+			Kind:       storeio.PagePrimaryCatalog,
+		}
+		if err := manifestStore.Advance(ready); err != nil {
+			t.Fatal(err)
+		}
+		// Crash after Ready manifest was synced, BEFORE target superblock was durable.
+		if err := collection.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Normal foreground write after reopen mutates PrimaryRoot and advances
+		// Generation past CapturedSequence while sharing pages with SourcePrimaryRoot.
+		postCrashVal := []byte(`{"post_crash":true}`)
+		if _, err := reopened.Put([]byte("post-crash-key"), postCrashVal); err != nil {
+			t.Fatal(err)
+		}
+		want["post-crash-key"] = postCrashVal
+		if _, err := reopened.CompactOnline(); err != nil {
+			t.Fatalf("CompactOnline after post-crash foreground write failed: %v", err)
+		}
+		if after := reopened.state.Load(); after.root.MigrationManifestOffset != 0 {
+			t.Fatalf("MigrationManifestOffset=%d want 0", after.root.MigrationManifestOffset)
+		}
+		verifyAllRows(t, reopened, want)
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := Verify(file); err != nil || !report.OK() {
+			t.Fatalf("Verify failed: report=%+v err=%v", report, err)
+		}
+		reopened2, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.Close()
+		verifyAllRows(t, reopened2, want)
+	})
+
+	t.Run("ready_manifest_after_durable_target_superblock_with_foreground_write_after_reopen", func(t *testing.T) {
+		file, _ := buildPrimaryOpenTestFile(t)
+		collection, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := snapshotMap(t, collection)
+
+		collection.writer.Lock()
+		manifestStore, manifest, err := collection.beginOnlineGenerationMigrationLocked()
+		if err != nil {
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		snap, err := collection.pinSnapshotLocked()
+		collection.writer.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		build, err := collection.buildOnlineCompactionGeneration(snap, manifestStore, manifest)
+		if closeErr := snap.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		collection.writer.Lock()
+		current := collection.state.Load()
+		generation := current.root.Generation + 1
+		tx, err := collection.beginWriteTransaction(1, storeio.WriteTransactionOptions{
+			StoreID: collection.storeID, Generation: generation,
+			PageSize: uint32(collection.options.PageSize), FileEnd: current.fileEnd,
+			NextLogicalID: current.root.NextLogicalID,
+		})
+		if err != nil {
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		target := current.root
+		target.Generation = generation
+		target.PrimaryRoot = build.primary
+		target.ExactIndexRoot = build.exact
+		if build.catalog.Head != (storeio.PageRef{}) {
+			target.PageCatalogHead = build.catalog.Head
+			target.PageCatalogDigest = build.catalog.Digest
+			target.PageCatalogBytes = build.catalog.Bytes
+		}
+		descriptor, err := emptyMigrationPublicationDescriptor()
+		if err != nil {
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		ready, err := manifestStore.Load()
+		if err != nil {
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		ready.Phase = storeio.GenerationMigrationReady
+		ready.CapturedSequence = current.root.Generation
+		ready.AppliedSequence = current.root.Generation
+		ready.TargetPrimaryRoot = build.primary
+		ready.TargetExactIndexRoot = build.exact
+		ready.TargetCatalogHead = build.catalog.Head
+		if err := manifestStore.Advance(ready); err != nil {
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		nextState := &fileStoreState{root: target, fileEnd: current.fileEnd, freeHead: current.freeHead}
+		collection.snapshotGate.Lock()
+		collection.beginReaderFence()
+		if err := storeio.PublishStagedStateConditional(tx, current.root, target, collection.inlineFree, descriptor); err != nil {
+			collection.endReaderFence()
+			collection.snapshotGate.Unlock()
+			_ = tx.Abort()
+			collection.writer.Unlock()
+			t.Fatal(err)
+		}
+		build.router.AdvanceGeneration(generation)
+		collection.primaryRouter.Store(build.router)
+		collection.pageValidator.update(nextState)
+		collection.publishFileState(nextState)
+		collection.endReaderFence()
+		collection.snapshotGate.Unlock()
+		if collection.deferredCanonicalLane() {
+			err = collection.flushPublishedPhysicalLocked()
+		} else {
+			err = collection.waitPublished(generation)
+		}
+		collection.writer.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Crash after target superblock is durable, BEFORE manifest Published advance.
+		if err := collection.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		reopened, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		postCrashVal := []byte(`{"post_crash_on_target":true}`)
+		if _, err := reopened.Put([]byte("post-crash-target-key"), postCrashVal); err != nil {
+			t.Fatal(err)
+		}
+		want["post-crash-target-key"] = postCrashVal
+		if _, err := reopened.CompactOnline(); err != nil {
+			t.Fatalf("CompactOnline after durable target + foreground write failed: %v", err)
+		}
+		if after := reopened.state.Load(); after.root.MigrationManifestOffset != 0 {
+			t.Fatalf("MigrationManifestOffset=%d want 0", after.root.MigrationManifestOffset)
+		}
+		verifyAllRows(t, reopened, want)
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if report, err := Verify(file); err != nil || !report.OK() {
+			t.Fatalf("Verify failed: report=%+v err=%v", report, err)
+		}
+		reopened2, err := Open(file, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.Close()
+		verifyAllRows(t, reopened2, want)
+	})
+}
