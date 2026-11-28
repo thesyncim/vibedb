@@ -334,26 +334,45 @@ func (authority *ReplicatedCatalogAuthority) readCatalogCut(ctx context.Context)
 	}
 }
 
+func (authority *ReplicatedCatalogAuthority) readCatalogTriple(ctx context.Context) (
+	head, genesis, witness ReplicatedPointResult,
+	headErr, genesisErr, witnessErr error,
+) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		genesis, genesisErr = authority.readRaw(
+			ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
+		)
+	}()
+	go func() {
+		defer wg.Done()
+		witness, witnessErr = authority.readRaw(
+			ctx, replicatedCatalogHeadWitnessKey, uint32(maxReplicatedCatalogBytes),
+		)
+	}()
+	head, headErr = authority.readRaw(
+		ctx, replicatedCatalogHeadKey, uint32(maxReplicatedCatalogBytes),
+	)
+	wg.Wait()
+	return head, genesis, witness, headErr, genesisErr, witnessErr
+}
+
 func (authority *ReplicatedCatalogAuthority) readCatalogCutOnce(ctx context.Context) (replicatedCatalogCut, error) {
-	result, err := authority.readRaw(ctx, replicatedCatalogHeadKey, uint32(maxReplicatedCatalogBytes))
+	result, genesisResult, witnessResult, err, genesisErr, witnessErr := authority.readCatalogTriple(ctx)
 	if err != nil {
 		return replicatedCatalogCut{}, err
 	}
 	if !result.Found {
-		genesis, genesisErr := authority.readRaw(
-			ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
-		)
 		if genesisErr != nil {
 			return replicatedCatalogCut{}, genesisErr
 		}
-		if !genesis.Found {
-			witness, witnessErr := authority.readRaw(
-				ctx, replicatedCatalogHeadWitnessKey, uint32(maxReplicatedCatalogBytes),
-			)
+		if !genesisResult.Found {
 			if witnessErr != nil {
 				return replicatedCatalogCut{}, witnessErr
 			}
-			if !witness.Found {
+			if !witnessResult.Found {
 				return replicatedCatalogCut{}, ErrReplicatedCatalogMissing
 			}
 		}
@@ -370,6 +389,19 @@ func (authority *ReplicatedCatalogAuthority) readCatalogCutOnce(ctx context.Cont
 		if !result.Found {
 			return replicatedCatalogCut{}, ErrReplicatedCatalogConflict
 		}
+		// If genesis or witness linearized before the atomic genesis
+		// publication while head now sees it, refresh any missing proof so it
+		// linearizes after the observed head.
+		if !genesisResult.Found || genesisErr != nil {
+			genesisResult, genesisErr = authority.readRaw(
+				ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
+			)
+		}
+		if !witnessResult.Found || witnessErr != nil {
+			witnessResult, witnessErr = authority.readRaw(
+				ctx, replicatedCatalogHeadWitnessKey, uint32(maxReplicatedCatalogBytes),
+			)
+		}
 	}
 	payload, err := openTypedControlPlaneDocument(result.Value,
 		replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes)
@@ -380,11 +412,16 @@ func (authority *ReplicatedCatalogAuthority) readCatalogCutOnce(ctx context.Cont
 	if err != nil {
 		return replicatedCatalogCut{}, err
 	}
-	genesisResult, err := authority.readRaw(
-		ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
-	)
-	if err != nil || !genesisResult.Found {
-		return replicatedCatalogCut{}, errors.Join(err, ErrReplicatedCatalogConflict)
+	// Parallel reads can observe head after an atomic genesis publication while
+	// genesis linearized just before it. Re-read genesis once after head before
+	// declaring a missing-genesis conflict.
+	if genesisErr == nil && !genesisResult.Found {
+		genesisResult, genesisErr = authority.readRaw(
+			ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
+		)
+	}
+	if genesisErr != nil || !genesisResult.Found {
+		return replicatedCatalogCut{}, errors.Join(genesisErr, ErrReplicatedCatalogConflict)
 	}
 	var genesisHead []byte
 	if snapshot.Generation() == 1 {
@@ -393,28 +430,38 @@ func (authority *ReplicatedCatalogAuthority) readCatalogCutOnce(ctx context.Cont
 	if validateReplicatedCatalogGenesis(genesisResult.Value, genesisHead) != nil {
 		return replicatedCatalogCut{}, ErrReplicatedCatalogConflict
 	}
-	witnessResult, err := authority.readRaw(ctx, replicatedCatalogHeadWitnessKey,
-		uint32(maxReplicatedCatalogBytes))
-	if err != nil {
-		return replicatedCatalogCut{}, err
+	if witnessErr != nil {
+		return replicatedCatalogCut{}, witnessErr
 	}
 	if !witnessResult.Found || len(witnessResult.Value) > maxReplicatedCatalogHeadWitnessBytes ||
 		validateReplicatedCatalogHeadWitness(witnessResult.Value, snapshot.Generation(), result.Value) != nil {
-		latest, readErr := authority.readRaw(ctx, replicatedCatalogHeadKey, uint32(maxReplicatedCatalogBytes))
-		if readErr != nil {
-			return replicatedCatalogCut{}, readErr
+		// Parallel reads can observe witness from the generation just before
+		// head. Re-read witness once so it linearizes after head before
+		// checking whether head has advanced further or is corrupt.
+		witnessResult, witnessErr = authority.readRaw(
+			ctx, replicatedCatalogHeadWitnessKey, uint32(maxReplicatedCatalogBytes),
+		)
+		if witnessErr != nil {
+			return replicatedCatalogCut{}, witnessErr
 		}
-		if latest.Found && !bytes.Equal(latest.Value, result.Value) {
-			payload, openErr := openTypedControlPlaneDocument(latest.Value,
-				replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes)
-			if openErr == nil {
-				advanced, decodeErr := OpenSnapshotDocument(payload)
-				if decodeErr == nil && advanced.Generation() > snapshot.Generation() {
-					return replicatedCatalogCut{}, errCatalogReadAdvanced
+		if !witnessResult.Found || len(witnessResult.Value) > maxReplicatedCatalogHeadWitnessBytes ||
+			validateReplicatedCatalogHeadWitness(witnessResult.Value, snapshot.Generation(), result.Value) != nil {
+			latest, readErr := authority.readRaw(ctx, replicatedCatalogHeadKey, uint32(maxReplicatedCatalogBytes))
+			if readErr != nil {
+				return replicatedCatalogCut{}, readErr
+			}
+			if latest.Found && !bytes.Equal(latest.Value, result.Value) {
+				payload, openErr := openTypedControlPlaneDocument(latest.Value,
+					replicatedCatalogHeadDocumentID[:], maxReplicatedCatalogBytes)
+				if openErr == nil {
+					advanced, decodeErr := OpenSnapshotDocument(payload)
+					if decodeErr == nil && advanced.Generation() > snapshot.Generation() {
+						return replicatedCatalogCut{}, errCatalogReadAdvanced
+					}
 				}
 			}
+			return replicatedCatalogCut{}, ErrReplicatedCatalogConflict
 		}
-		return replicatedCatalogCut{}, ErrReplicatedCatalogConflict
 	}
 	return replicatedCatalogCut{
 		head: result.Value, witness: witnessResult.Value,
@@ -665,23 +712,38 @@ func (authority *ReplicatedCatalogAuthority) Publish(
 	if authority.session.Status().Pending {
 		return ErrReplicatedCatalogPending
 	}
-	currentResult, err := authority.readRaw(
-		ctx, replicatedCatalogHeadKey, uint32(maxReplicatedCatalogBytes),
-	)
-	if err != nil {
-		return err
-	}
-	currentWitness, err := authority.readRaw(
-		ctx, replicatedCatalogHeadWitnessKey, uint32(maxReplicatedCatalogBytes),
-	)
-	if err != nil {
-		return err
-	}
-	genesisResult, err := authority.readRaw(
-		ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
-	)
-	if err != nil {
-		return err
+	var currentResult, currentWitness, genesisResult ReplicatedPointResult
+	if expectedGeneration == 0 {
+		currentResult, err = authority.readRaw(
+			ctx, replicatedCatalogHeadKey, uint32(maxReplicatedCatalogBytes),
+		)
+		if err != nil {
+			return err
+		}
+		currentWitness, err = authority.readRaw(
+			ctx, replicatedCatalogHeadWitnessKey, uint32(maxReplicatedCatalogBytes),
+		)
+		if err != nil {
+			return err
+		}
+		genesisResult, err = authority.readRaw(
+			ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
+		)
+		if err != nil {
+			return err
+		}
+	} else {
+		var headErr, genesisErr, witnessErr error
+		currentResult, genesisResult, currentWitness, headErr, genesisErr, witnessErr = authority.readCatalogTriple(ctx)
+		if headErr != nil {
+			return headErr
+		}
+		if witnessErr != nil {
+			return witnessErr
+		}
+		if genesisErr != nil {
+			return genesisErr
+		}
 	}
 	authority.scratch = authority.scratch[:0]
 	authority.scratch, err = appendReplicatedCatalogDocument(
@@ -733,6 +795,17 @@ func (authority *ReplicatedCatalogAuthority) Publish(
 		if current.Generation() == 1 {
 			genesisHead = currentResult.Value
 		}
+		if expectedGeneration > 0 && !genesisResult.Found {
+			// Parallel reads can observe head after an atomic genesis
+			// publication while genesis linearized just before it. Re-read
+			// genesis once after head before declaring a conflict.
+			genesisResult, err = authority.readRaw(
+				ctx, replicatedCatalogGenesisKey, uint32(maxReplicatedCatalogGenesisBytes),
+			)
+			if err != nil {
+				return err
+			}
+		}
 		if !genesisResult.Found ||
 			validateReplicatedCatalogGenesis(genesisResult.Value, genesisHead) != nil {
 			return ErrReplicatedCatalogConflict
@@ -750,7 +823,22 @@ func (authority *ReplicatedCatalogAuthority) Publish(
 		if !currentWitness.Found || validateReplicatedCatalogHeadWitness(
 			currentWitness.Value, current.Generation(), currentResult.Value,
 		) != nil {
-			return ErrReplicatedCatalogConflict
+			if expectedGeneration > 0 {
+				// Parallel reads can observe witness from the generation just
+				// before head. Re-read witness once so it linearizes after
+				// head before declaring a conflict.
+				currentWitness, err = authority.readRaw(
+					ctx, replicatedCatalogHeadWitnessKey, uint32(maxReplicatedCatalogBytes),
+				)
+				if err != nil {
+					return err
+				}
+			}
+			if !currentWitness.Found || validateReplicatedCatalogHeadWitness(
+				currentWitness.Value, current.Generation(), currentResult.Value,
+			) != nil {
+				return ErrReplicatedCatalogConflict
+			}
 		}
 		headDigest, witnessDigest := sha256.Sum256(currentResult.Value), sha256.Sum256(currentWitness.Value)
 		mutations = append(mutations,

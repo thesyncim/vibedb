@@ -17,7 +17,7 @@ import (
 type OperationClass uint8
 
 const (
-	// ClassInteractive is the default profile: targeted-only routes, low
+	// ClassInteractive is the default profile: targeted-only routes, bounded
 	// concurrency, and tight caps and deadlines. An all-shard scatter is refused.
 	ClassInteractive OperationClass = iota
 	// ClassBatch permits explicitly bounded scatter with higher concurrency and
@@ -141,7 +141,7 @@ func DefaultProfiles() map[OperationClass]Profile {
 	return map[OperationClass]Profile{
 		ClassInteractive: {
 			Policy:                  distribution.NewRoutePolicy(distribution.AdmissionTargetedOnly, distribution.RouteLimits{}),
-			MaxConcurrency:          4,
+			MaxConcurrency:          32,
 			MaxAggregateRows:        50_000,
 			MaxAggregateBytes:       16 << 20,
 			PerShardRows:            50_000,

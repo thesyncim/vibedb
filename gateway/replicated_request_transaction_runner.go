@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -434,6 +435,11 @@ func (progress *durableDistributedProgress) prepare(
 			ordinal++
 			continue
 		}
+		if progress.ordinal < progress.next {
+			progress.ordinal++
+			ordinal++
+			continue
+		}
 		route, _, err := progress.resolve(ctx, logical)
 		if err != nil {
 			return err
@@ -465,6 +471,8 @@ func (progress *durableDistributedProgress) prepare(
 	return errors.Join(progress.execution.Targets.Err())
 }
 
+const recoverPreparedPrefixWindow = 32
+
 func (progress *durableDistributedProgress) recoverPreparedPrefix(
 	ctx context.Context,
 	manifestCommands uint64,
@@ -479,6 +487,66 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 	if err := progress.execution.Targets.Reset(); err != nil {
 		return err
 	}
+	type recoveryOutcome struct {
+		result ReplicatedTransactionRecoveryResult
+		err    error
+	}
+	windowCap := int(min(completed, recoverPreparedPrefixWindow))
+	routes := make([]ReplicatedRoute, 0, windowCap)
+	outcomes := make([]recoveryOutcome, windowCap)
+	request := replicatedstate.TransactionRecoveryReadRequest{
+		Kind:           replicatedstate.TransactionRecoveryLookupTarget,
+		ID:             progress.execution.Recipe.Identity.ID,
+		MinimumApplied: 1,
+		MaxRows:        1,
+		MaxBytes:       replicatedstate.TransactionRecoverySummaryBytes,
+	}
+	flushWindow := func() error {
+		n := len(routes)
+		if n == 0 {
+			return nil
+		}
+		if n == 1 {
+			outcomes[0].result, outcomes[0].err = progress.runner.recovery.ReadTransactionRecovery(ctx, routes[0], request)
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(n)
+			for i := range n {
+				go func(idx int, route ReplicatedRoute) {
+					defer wg.Done()
+					outcomes[idx].result, outcomes[idx].err = progress.runner.recovery.ReadTransactionRecovery(ctx, route, request)
+				}(i, routes[i])
+			}
+			wg.Wait()
+		}
+		for i := range n {
+			if outcomes[i].err != nil {
+				return outcomes[i].err
+			}
+			result := outcomes[i].result
+			if len(result.Records) == 0 {
+				progress.state.conflict = true
+			} else if len(result.Records) != 1 || result.Records[0].ID != progress.execution.Recipe.Identity.ID ||
+				result.Records[0].Role != distributedtxn.ReplicatedRoleTarget {
+				return ErrDurableRequestConflict
+			} else {
+				switch distributedtxn.TargetState(result.Records[0].State) {
+				case distributedtxn.TargetPrepared:
+				case distributedtxn.TargetReleased, distributedtxn.TargetAborted:
+					// A fused prepare conflict (ResultIndexConflict) persists a
+					// compact TargetReleased witness (rev=3), and a partial abort
+					// may already have transitioned a target to TargetAborted or
+					// TargetReleased. Preserve the abort branch so decide() aborts
+					// the coordinator and finish() unlocks earlier prepared targets.
+					progress.state.conflict = true
+				default:
+					return ErrDurableRequestConflict
+				}
+			}
+		}
+		routes = routes[:0]
+		return nil
+	}
 	var ordinal, checked uint64
 	for progress.execution.Targets.Next() && checked < completed {
 		logical := progress.execution.Targets.Current()
@@ -488,38 +556,22 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 		}
 		route, _, err := progress.resolve(ctx, logical)
 		if err != nil {
+			if flushErr := flushWindow(); flushErr != nil {
+				return flushErr
+			}
 			return err
 		}
-		result, readErr := progress.runner.recovery.ReadTransactionRecovery(ctx, route,
-			replicatedstate.TransactionRecoveryReadRequest{
-				Kind: replicatedstate.TransactionRecoveryLookupTarget,
-				ID:   progress.execution.Recipe.Identity.ID, MinimumApplied: 1,
-				MaxRows: 1, MaxBytes: replicatedstate.TransactionRecoverySummaryBytes,
-			})
-		if readErr != nil {
-			return readErr
-		}
-		if len(result.Records) == 0 {
-			progress.state.conflict = true
-		} else if len(result.Records) != 1 || result.Records[0].ID != progress.execution.Recipe.Identity.ID ||
-			result.Records[0].Role != distributedtxn.ReplicatedRoleTarget {
-			return ErrDurableRequestConflict
-		} else {
-			switch distributedtxn.TargetState(result.Records[0].State) {
-			case distributedtxn.TargetPrepared:
-			case distributedtxn.TargetReleased, distributedtxn.TargetAborted:
-				// A fused prepare conflict (ResultIndexConflict) persists a
-				// compact TargetReleased witness (rev=3), and a partial abort
-				// may already have transitioned a target to TargetAborted or
-				// TargetReleased. Preserve the abort branch so decide() aborts
-				// the coordinator and finish() unlocks earlier prepared targets.
-				progress.state.conflict = true
-			default:
-				return ErrDurableRequestConflict
-			}
-		}
+		routes = append(routes, cloneDurableRequestRoute(route))
 		checked++
 		ordinal++
+		if len(routes) == windowCap {
+			if err = flushWindow(); err != nil {
+				return err
+			}
+		}
+	}
+	if err := flushWindow(); err != nil {
+		return err
 	}
 	if err := progress.execution.Targets.Err(); err != nil {
 		return err
@@ -568,9 +620,18 @@ func (progress *durableDistributedProgress) finish(
 	if err := progress.execution.Targets.Reset(); err != nil {
 		return err
 	}
+	wavesPerTarget := uint64(1)
+	if progress.state.branch == durableDistributedAborted {
+		wavesPerTarget = 2
+	}
 	var ordinal uint32
 	for progress.execution.Targets.Next() {
 		logical := progress.execution.Targets.Current()
+		if progress.ordinal+wavesPerTarget <= progress.next {
+			progress.ordinal += wavesPerTarget
+			ordinal++
+			continue
+		}
 		route, _, err := progress.resolve(ctx, logical)
 		if err != nil {
 			return err
