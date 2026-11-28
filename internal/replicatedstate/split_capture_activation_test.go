@@ -491,3 +491,178 @@ func TestSplitCaptureActivationRetiredEpochReplayIdempotentAndFailClosed(t *test
 		t.Fatalf("re-applying retired RecordOwnership at new index err=%v, want ErrOwnershipTransition", err)
 	}
 }
+
+type finishableTestCapture struct {
+	sessionLeaseCapture
+	stopped bool
+}
+
+func (c *finishableTestCapture) CaptureStopped() bool { return c.stopped }
+
+func (c *finishableTestCapture) Finish(_ State, publish func(key, value []byte) error) error {
+	if c.stopped {
+		return ErrTransitionCapture
+	}
+	if err := publish(captureFinishSentinelKey[:], []byte("finish-sentinel")); err != nil {
+		return err
+	}
+	c.stopped = true
+	return nil
+}
+
+func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
+	f := newCapturedRelationBundleFixture(t)
+	var captures int
+	var active *finishableTestCapture
+	makeFactory := func() func(SplitCaptureActivation) (TransitionCapture, error) {
+		return func(a SplitCaptureActivation) (TransitionCapture, error) {
+			captures++
+			active = &finishableTestCapture{
+				sessionLeaseCapture: sessionLeaseCapture{
+					target: TransitionCaptureTarget{Name: TransitionCaptureCollectionName, Collection: f.capture.Collection},
+				},
+			}
+			return active, nil
+		}
+	}
+	f.machine.options.TransitionCaptureFactory = makeFactory()
+	conf := &pb.ConfState{Voters: []uint64{1, 2}}
+	if _, err := f.machine.ApplyConfiguration(raftmodel.ApplyMeta{
+		Index: 3, Term: 2, Type: pb.EntryConfChange,
+	}, conf); err != nil {
+		t.Fatalf("apply conf: %v", err)
+	}
+	openProto := commandValue(f.machine.state.Binding, 1)
+	openProto.AuthorityClass = replication.CommandAuthorityTopology
+	openProto.ReplicaSetVersion = f.machine.state.ReplicaSetVersion
+	openProto.ClientID = id128(99)
+	_, _, sessionEpoch := applySessionOpen(t, f.machine, 4, openProto)
+
+	stateN := cloneState(f.machine.state)
+	nested := splitcapture.Command{
+		Operation: [32]byte{7}, PlanDigest: [32]byte{8}, PartitionerDigest: [32]byte{9},
+		RelationManifestDigest: [32]byte{10}, LineageDigest: [32]byte{11},
+		BindingDigest: SplitCaptureBindingDigest(stateN.Binding),
+		PriorEntryDigest: stateN.LastEntryDigest, PriorDataChainDigest: stateN.DataChainDigest,
+		PriorApplied: stateN.Applied, PriorTerm: stateN.LastTerm,
+		SourceGeneration: stateN.Binding.RouteGeneration, SchemaGeneration: stateN.Binding.SchemaGeneration,
+		Spec: []byte("finishable-spec"),
+	}
+	body, err := splitcapture.AppendCommand(nil, nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := openProto
+	cmd.Kind = replication.CommandSplitCaptureActivate
+	cmd.ClientEpoch = sessionEpoch
+	cmd.ClientSequence = 2
+	cmd.Batches = nil
+	cmd.SplitCaptureActivation = body
+	cmd.Fingerprint = sha256.Sum256(body)
+	if _, err := f.machine.ApplyNormal(normalMeta(5), encodeCommand(t, cmd)); err != nil {
+		t.Fatal(err)
+	}
+	if captures != 1 || f.machine.ActiveTransitionCapture() != active {
+		t.Fatalf("captures=%d active=%v", captures, f.machine.ActiveTransitionCapture())
+	}
+
+	// Seal ownership (epoch N -> N+1): finishable capture MUST stay attached!
+	initialEpoch := f.machine.state.Binding.OwnershipEpoch
+	transition := testOwnershipTransition(f.machine.state.Binding, f.machine.state.ReplicaSetVersion)
+	encoded, err := AppendOwnershipTransition(nil, transition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.machine.ApplyNormal(normalMeta(6), encoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := f.machine.SplitCaptureActivation(); found {
+		t.Fatal("retired activation still reported after ownership bump")
+	}
+	if f.machine.ActiveTransitionCapture() != active {
+		t.Fatal("finishable capture was prematurely detached on ownership bump")
+	}
+
+	// Post-seal writes (e.g. retained prune) MUST still be captured!
+	for idx := uint64(7); idx <= 10; idx++ {
+		if _, err := f.machine.ApplyNormal(normalMeta(idx), nil); err != nil {
+			t.Fatalf("post-seal apply %d: %v", idx, err)
+		}
+	}
+	if active.current != 10 {
+		t.Fatalf("post-seal capture head=%d, want 10", active.current)
+	}
+
+	// Crash & reopen post-seal BEFORE FinishTransitionCapture: factory MUST re-attach!
+	reopenOpts := f.options
+	reopenOpts.TransitionCaptureFactory = makeFactory()
+	reopened, err := OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
+	if err != nil {
+		t.Fatalf("reopen post-seal pre-finish: %v", err)
+	}
+	if captures != 2 || reopened.ActiveTransitionCapture() != active {
+		t.Fatalf("post-seal reopen did not re-attach finishable capture: captures=%d active=%v", captures, reopened.ActiveTransitionCapture())
+	}
+	if reopened.splitCaptureActivation != nil {
+		t.Fatalf("post-seal reopen left stale splitCaptureActivation populated: %+v", reopened.splitCaptureActivation)
+	}
+	if _, err := reopened.ApplyNormal(normalMeta(11), nil); err != nil {
+		t.Fatal(err)
+	}
+	if active.current != 11 {
+		t.Fatalf("post-reopen post-seal capture head=%d, want 11", active.current)
+	}
+
+	// Finish capture atomically at current head: writes finish sentinel and detaches m.capture.
+	if err := reopened.FinishTransitionCaptureAtHead(active); err != nil {
+		t.Fatalf("FinishTransitionCaptureAtHead: %v", err)
+	}
+	if reopened.ActiveTransitionCapture() != nil || !active.CaptureStopped() {
+		t.Fatal("FinishTransitionCaptureAtHead did not detach or stop capture")
+	}
+
+	// Crash & reopen specifically BETWEEN FinishTransitionCaptureAtHead and the
+	// first ReclaimRetiredSplitCapture batch: factory MUST NOT resurrect capture!
+	beforeFinishReopen := captures
+	reopenOpts = f.options
+	reopenOpts.TransitionCaptureFactory = makeFactory()
+	reopened, err = OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
+	if err != nil {
+		t.Fatalf("reopen post-finish pre-reclaim: %v", err)
+	}
+	if captures != beforeFinishReopen || reopened.ActiveTransitionCapture() != nil || reopened.splitCaptureActivation != nil {
+		t.Fatalf("post-finish pre-reclaim reopen resurrected capture: captures=%d->%d active=%v activation=%v",
+			beforeFinishReopen, captures, reopened.ActiveTransitionCapture(), reopened.splitCaptureActivation)
+	}
+
+	var zeroKey [8]byte
+	hdrRaw, found, err := f.capture.Collection.AppendRaw(nil, zeroKey[:])
+	if err != nil || !found {
+		t.Fatalf("read capture header: found=%v err=%v", found, err)
+	}
+	hdrDigest := sha256.Sum256(hdrRaw)
+
+	// Reclaim 1 entry at a time and crash/reopen after EVERY SINGLE BATCH!
+	for step := 0; step < 32; step++ {
+		done, err := reopened.ReclaimRetiredSplitCapture(hdrDigest, initialEpoch, 1)
+		if err != nil {
+			t.Fatalf("reclaim step %d: %v", step, err)
+		}
+		if done {
+			break
+		}
+		beforeCaptures := captures
+		reopenOpts := f.options
+		reopenOpts.TransitionCaptureFactory = makeFactory()
+		reopened, err = OpenBundle(f.binding, testBootstrap(), f.system, relationBundleCollections(f.base, f.global, f.index, RelationGlobalIndex), f.log, reopenOpts)
+		if err != nil {
+			t.Fatalf("reopen mid-reclaim step %d (len=%d): %v", step, f.capture.Collection.Len(), err)
+		}
+		if captures != beforeCaptures || reopened.ActiveTransitionCapture() != nil {
+			t.Fatalf("mid-reclaim reopen step %d resurrected capture: captures=%d->%d active=%v", step, beforeCaptures, captures, reopened.ActiveTransitionCapture())
+		}
+	}
+	if f.capture.Collection.Len() != 0 {
+		t.Fatalf("capture collection not empty after reclaim: len=%d", f.capture.Collection.Len())
+	}
+}

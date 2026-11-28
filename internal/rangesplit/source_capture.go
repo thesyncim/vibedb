@@ -189,6 +189,21 @@ func (c *SourceCapture) CaptureStopped() bool {
 	return c != nil && c.stopped.Load()
 }
 
+// VerifyCaptureHeaderDigest validates raw capture header bytes (key 0 of the
+// reserved capture collection) against this exact partitioner and returns its
+// SHA-256 digest for fencing retired-capture reclamation after crash/reopen.
+func (p *Partitioner) VerifyCaptureHeaderDigest(raw []byte) ([sha256.Size]byte, error) {
+	if p == nil || p.program == nil {
+		return [sha256.Size]byte{}, ErrSourceCapture
+	}
+	checker := SourceCapture{partitioner: p, placement: p.program.Digest()}
+	var workspace SourceCaptureWorkspace
+	if _, _, err := checker.decodeHeader(raw, &workspace); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(raw), nil
+}
+
 // HeaderDigest returns the SHA-256 digest of the durable capture header record
 // for fencing retired-capture reclamation.
 func (c *SourceCapture) HeaderDigest() ([sha256.Size]byte, bool) {

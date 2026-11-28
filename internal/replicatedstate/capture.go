@@ -164,6 +164,30 @@ func (m *Machine) FinishTransitionCapture(capture FinishingTransitionCapture, ex
 	if m.capture != capture || m.state.Applied != expectedApplied || capture.Target() != m.captureTarget {
 		return ErrTransitionCapture
 	}
+	return m.finishTransitionCaptureLocked(capture)
+}
+
+// FinishTransitionCaptureAtHead durably finishes the currently attached
+// capture at the state machine's current applied publication under the apply
+// mutex. This avoids a TOCTOU race with concurrent post-cutover writes on a
+// live retained shard while still letting capture.Finish authenticate the
+// exact current state.
+func (m *Machine) FinishTransitionCaptureAtHead(capture FinishingTransitionCapture) error {
+	if m == nil || capture == nil {
+		return ErrTransitionCapture
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkUsable(); err != nil {
+		return err
+	}
+	if m.capture != capture || capture.Target() != m.captureTarget {
+		return ErrTransitionCapture
+	}
+	return m.finishTransitionCaptureLocked(capture)
+}
+
+func (m *Machine) finishTransitionCaptureLocked(capture FinishingTransitionCapture) error {
 	published := false
 	finishErr := capture.Finish(cloneState(m.state), func(key, value []byte) error {
 		if published || len(key) == 0 || len(value) == 0 {
@@ -292,6 +316,16 @@ func validReservedTransitionCaptureTarget(
 		}
 	}
 	return true
+}
+
+// ActiveTransitionCapture returns the currently attached transition capture, if any.
+func (m *Machine) ActiveTransitionCapture() TransitionCapture {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.capture
 }
 
 // BeginTransitionCapture installs a source capture at one exact publication.

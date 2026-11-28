@@ -443,9 +443,18 @@ func OpenBundle(
 	m.transactionIntents = openedTransactions.intents
 	m.transactionIntentKeys = openedTransactions.intentKeys
 	activeActivation := openedTransactions.activation
+	var retiredCaptureActivation *SplitCaptureActivation
 	if activeActivation != nil &&
-		activeActivation.Command.BindingDigest != SplitCaptureBindingDigest(state.Binding) &&
-		(m.reservedCaptureTarget.Collection == nil || m.reservedCaptureTarget.Collection.Len() == 0) {
+		activeActivation.Command.BindingDigest != SplitCaptureBindingDigest(state.Binding) {
+		if m.reservedCaptureTarget.Collection != nil && m.reservedCaptureTarget.Collection.Len() > 1 {
+			_, finished, finishErr := m.reservedCaptureTarget.Collection.AppendRaw(nil, captureFinishSentinelKey[:])
+			if finishErr != nil {
+				return nil, finishErr
+			}
+			if !finished {
+				retiredCaptureActivation = activeActivation
+			}
+		}
 		activeActivation = nil
 	}
 	m.splitCaptureActivation = activeActivation
@@ -464,6 +473,21 @@ func OpenBundle(
 		}
 		if err := m.beginTransitionCapture(capture); err != nil {
 			return nil, err
+		}
+	} else if retiredCaptureActivation != nil {
+		if options.TransitionCaptureFactory == nil || options.TransitionCapture != nil {
+			return nil, ErrSplitCaptureActivation
+		}
+		capture, captureErr := options.TransitionCaptureFactory(*retiredCaptureActivation)
+		if captureErr != nil || capture == nil {
+			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
+		}
+		// Match retireSplitCaptureOnOwnershipEpochLocked: only finishable
+		// captures stay attached past ownership-epoch seal.
+		if _, finishable := capture.(FinishingTransitionCapture); finishable {
+			if err := m.beginTransitionCapture(capture); err != nil {
+				return nil, err
+			}
 		}
 	} else if options.TransitionCapture != nil {
 		if err := m.beginTransitionCapture(options.TransitionCapture); err != nil {

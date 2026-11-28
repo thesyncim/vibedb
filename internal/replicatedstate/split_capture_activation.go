@@ -163,8 +163,13 @@ func (m *Machine) retireSplitCaptureOnOwnershipEpochLocked() {
 	}
 	m.splitCaptureActivation = nil
 	if m.capture != nil {
-		m.capture = nil
-		m.captureBuffer = nil
-		m.captureChanges = nil
+		// Finishable captures (such as rangesplit.SourceCapture) must stay
+		// attached past ownership-epoch seal so post-seal retained-range prune
+		// and concurrent retained writes are captured until FinishTransitionCapture.
+		if _, finishable := m.capture.(FinishingTransitionCapture); !finishable {
+			m.capture = nil
+			m.captureBuffer = nil
+			m.captureChanges = nil
+		}
 	}
 }
