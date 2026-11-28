@@ -802,6 +802,7 @@ func (c *Collection) resolvePrimaryExactState(
 					break
 				}
 				tiles := terms[string(key)]
+				wasNil := tiles == nil
 				emitted := false
 				mi := match.MaskIterator()
 				for {
@@ -827,7 +828,7 @@ func (c *Collection) resolvePrimaryExactState(
 					tiles[tileID] |= mask.Bits
 					emitted = true
 				}
-				if emitted {
+				if emitted && wasNil {
 					terms[string(key)] = tiles
 				}
 			}
@@ -842,7 +843,8 @@ func (c *Collection) resolvePrimaryExactState(
 			entryIdx := uint32(i + 1)
 			entry := &epoch.termEntries[i]
 			terms := byIndex[entry.indexID]
-			term := string(epoch.termBytesFor(entry))
+			termBytes := epoch.termBytesFor(entry)
+			var ownedTerm string
 			clear(seenTiles)
 			for recIdx := pendingTermHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
 				record := &epoch.termRecords[recIdx-1]
@@ -857,19 +859,22 @@ func (c *Collection) resolvePrimaryExactState(
 				if record.gen < rebaseFloorAt(record.tileID) {
 					bits = 0 // pre-rebase record: superseded slot assignment
 				}
-				tiles := terms[term]
+				tiles := terms[string(termBytes)]
 				if bits == 0 {
 					if tiles != nil {
 						delete(tiles, record.tileID)
 						if len(tiles) == 0 {
-							delete(terms, term)
+							delete(terms, string(termBytes))
 						}
 					}
 					continue
 				}
 				if tiles == nil {
 					tiles = make(map[uint32]uint64)
-					terms[term] = tiles
+					if ownedTerm == "" && len(termBytes) != 0 {
+						ownedTerm = string(termBytes)
+					}
+					terms[ownedTerm] = tiles
 				}
 				tiles[record.tileID] = bits
 			}

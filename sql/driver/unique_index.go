@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // compiledUniqueIndex is the mutation-side view of one logical unique exact
@@ -168,6 +170,12 @@ func mapDurableUniqueConstraintError(err error) error {
 	return fmt.Errorf("%w: %w", ErrUniqueConstraint, err)
 }
 
+type uniquePostimageRep struct {
+	key      string
+	document []byte
+	oldCount int
+}
+
 // validateUniquePostimages proves that replacing every affected key with the
 // supplied final documents leaves each logical unique index injective. It
 // checks statement-local siblings first, then probes the immutable pre-write
@@ -188,6 +196,80 @@ func validateUniquePostimages(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+
+	var workspace durable.IndexWorkspace
+	defer workspace.Release()
+	var masks []store.Mask
+	var raw []byte
+
+	// Fast path for single-row INSERT/UPDATE (the dominant OLTP path):
+	// avoid finalByKey, affected, owners, representatives, and oldCounts maps
+	// and encode tuples into stack buffers with zero heap allocations.
+	if len(postimages) == 1 &&
+		(len(affectedKeys) == 0 || (len(affectedKeys) == 1 && affectedKeys[0] == postimages[0].key)) {
+		key := postimages[0].key
+		document := postimages[0].document
+		var tupleBuf [128]byte
+		var oldTupleBuf [128]byte
+		var oldLoaded, oldFound bool
+		for _, index := range compiled {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], document, index)
+			if err != nil {
+				return err
+			}
+			if !present || snapshot == nil {
+				continue
+			}
+			if !oldLoaded {
+				raw, oldFound, err = snapshot.AppendRaw(raw[:0], byteview.Bytes(key))
+				if err != nil {
+					return err
+				}
+				oldLoaded = true
+			}
+			oldCount := 0
+			if oldFound {
+				oldTuple, oldPresent, tupleErr := appendUniqueTupleKey(oldTupleBuf[:0], raw, index)
+				if tupleErr != nil {
+					return tupleErr
+				}
+				if oldPresent && bytes.Equal(oldTuple, tuple) {
+					oldCount = 1
+				}
+			}
+			var values [store.MaxIndexColumns]vibejson.Index
+			var entries [store.MaxIndexColumns]vibejson.IndexEntry
+			probe, probePresent, probeErr := uniqueProbeValues(
+				document, index, &values, &entries,
+			)
+			if probeErr != nil {
+				return probeErr
+			}
+			if !probePresent {
+				continue
+			}
+			masks, err = snapshot.AppendIndexMasksInto(
+				masks[:0], &workspace, index.name, probe...,
+			)
+			if err != nil {
+				return fmt.Errorf(
+					"vibedb: probe unique index %q: %w", index.name, err,
+				)
+			}
+			matches := 0
+			for _, mask := range masks {
+				matches += bits.OnesCount64(mask.Bits)
+			}
+			if matches > oldCount {
+				return uniqueConstraintError(index.name, key)
+			}
+		}
+		return nil
+	}
+
 	finalByKey := make(map[string][]byte, len(postimages))
 	for i := range postimages {
 		finalByKey[postimages[i].key] = postimages[i].document
@@ -203,61 +285,69 @@ func validateUniquePostimages(
 		affected[key] = struct{}{}
 	}
 
-	var workspace durable.IndexWorkspace
-	defer workspace.Release()
-	var masks []store.Mask
-	var raw []byte
+	var tupleBuf [128]byte
+	var tupleArena []byte
+	var reps []uniquePostimageRep
 	for _, index := range compiled {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		owners := make(map[string]string, len(finalByKey))
-		representatives := make(map[string]seedDocument, len(finalByKey))
+		tupleArena = tupleArena[:0]
+		reps = reps[:0]
+		byTuple := make(map[string]int, len(finalByKey))
 		for key, document := range finalByKey {
-			tuple, present, err := appendUniqueTupleKey(nil, document, index)
+			tuple, present, err := appendUniqueTupleKey(tupleBuf[:0], document, index)
 			if err != nil {
 				return err
 			}
 			if !present {
 				continue
 			}
-			identity := string(tuple)
-			if owner, duplicate := owners[identity]; duplicate && owner != key {
-				return uniqueConstraintError(index.name, key)
+			if idx, duplicate := byTuple[string(tuple)]; duplicate {
+				if reps[idx].key != key {
+					return uniqueConstraintError(index.name, key)
+				}
+				reps[idx].document = document
+				continue
 			}
-			owners[identity] = key
-			representatives[identity] = seedDocument{key: key, document: document}
+			start := len(tupleArena)
+			tupleArena = append(tupleArena, tuple...)
+			identity := byteview.String(tupleArena[start:len(tupleArena):len(tupleArena)])
+			byTuple[identity] = len(reps)
+			reps = append(reps, uniquePostimageRep{key: key, document: document})
 		}
-		if snapshot == nil || len(representatives) == 0 {
+		if snapshot == nil || len(reps) == 0 {
 			continue
 		}
 
-		oldCounts := make(map[string]int, len(affected))
 		for key := range affected {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
 			var found bool
-			raw, found, err = snapshot.AppendRaw(raw[:0], []byte(key))
+			raw, found, err = snapshot.AppendRaw(raw[:0], byteview.Bytes(key))
 			if err != nil {
 				return err
 			}
 			if !found {
 				continue
 			}
-			tuple, present, tupleErr := appendUniqueTupleKey(nil, raw, index)
+			tuple, present, tupleErr := appendUniqueTupleKey(tupleBuf[:0], raw, index)
 			if tupleErr != nil {
 				return tupleErr
 			}
 			if present {
-				oldCounts[string(tuple)]++
+				if idx, needed := byTuple[string(tuple)]; needed {
+					reps[idx].oldCount++
+				}
 			}
 		}
 
-		for identity, representative := range representatives {
+		for i := range reps {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
+			representative := &reps[i]
 			var values [store.MaxIndexColumns]vibejson.Index
 			var entries [store.MaxIndexColumns]vibejson.IndexEntry
 			probe, present, probeErr := uniqueProbeValues(
@@ -281,7 +371,7 @@ func validateUniquePostimages(
 			for _, mask := range masks {
 				matches += bits.OnesCount64(mask.Bits)
 			}
-			if matches > oldCounts[identity] {
+			if matches > representative.oldCount {
 				return uniqueConstraintError(index.name, representative.key)
 			}
 		}

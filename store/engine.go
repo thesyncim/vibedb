@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Options fixes the representation of chunks created by a collection. The
@@ -205,6 +206,11 @@ type State struct {
 	secondary  []storeIndexSnapshot
 }
 
+type chunkKeySpan struct {
+	off uint32
+	len uint32
+}
+
 // Chunk is the unit of document storage and copy-on-write publication: up to
 // MaxChunkDocuments documents addressed by an eight-bit slot, plus the ordering
 // permutation, liveness mask, and zone-pruning summary that let scans and index
@@ -213,7 +219,7 @@ type State struct {
 // the whole chunk rather than editing it in place.
 type Chunk struct {
 	Docs       Segment
-	keys       []string
+	keySpans   []chunkKeySpan
 	keyBytes   []byte
 	mappedKeys *storeMappedKeys
 	mappedBase uint64
@@ -547,6 +553,49 @@ func chunkKeysCap(old *Chunk, live uint64, replaceSlot int) int {
 	return n
 }
 
+func populateChunkKeys(
+	chunk, old *Chunk,
+	live uint64,
+	replaceSlot int,
+	key string,
+) {
+	// In-place replacement of an existing heap chunk leaves every key unchanged:
+	// share the immutable noscan keySpans/keyBytes directly with zero allocation.
+	if old != nil && old.keySpans != nil && live == old.Live &&
+		(replaceSlot < 0 || old.Key(replaceSlot) == key) {
+		chunk.keySpans = old.keySpans
+		chunk.keyBytes = old.keyBytes
+		return
+	}
+	n := chunkKeysCap(old, live, replaceSlot)
+	totalBytes := 0
+	for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		if slot == replaceSlot {
+			totalBytes += len(key)
+		} else {
+			totalBytes += len(old.Key(slot))
+		}
+	}
+	keySpans := make([]chunkKeySpan, n)
+	keyBytes := make([]byte, totalBytes)
+	pos := 0
+	for bitsLeft := live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
+		slot := bits.TrailingZeros64(bitsLeft)
+		var k string
+		if slot == replaceSlot {
+			k = key
+		} else {
+			k = old.Key(slot)
+		}
+		copy(keyBytes[pos:], k)
+		keySpans[slot] = chunkKeySpan{off: uint32(pos), len: uint32(len(k))}
+		pos += len(k)
+	}
+	chunk.keySpans = keySpans
+	chunk.keyBytes = keyBytes
+}
+
 // buildStoreChunk is the single bounded rebuild primitive used by inserts,
 // replacements, deletes, index backfill, and index reclaim.
 // live is the exact post-edit slot mask. replaceSlot selects one slot whose
@@ -567,24 +616,9 @@ func buildStoreChunk(
 		return nil, nil
 	}
 	chunk := &Chunk{
-		keys: make([]string, chunkKeysCap(old, live, replaceSlot)),
+		Live: live,
 	}
 	prepareStoreSegment(&chunk.Docs, options, postings, old, live, replaceSlot, len(src))
-	if old != nil {
-		for bitsLeft := old.Live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
-			slot := bits.TrailingZeros64(bitsLeft)
-			chunk.keys[slot] = old.Key(slot)
-		}
-	}
-	chunk.Live = live
-	if old != nil {
-		for removed := old.Live &^ live; removed != 0; removed &= removed - 1 {
-			chunk.keys[bits.TrailingZeros64(removed)] = ""
-		}
-	}
-	if replaceSlot >= 0 {
-		chunk.keys[replaceSlot] = key
-	}
 	for bitsLeft := chunk.Live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
 		i := bits.TrailingZeros64(bitsLeft)
 		var ord int
@@ -603,6 +637,7 @@ func buildStoreChunk(
 	if chunk.Count == 0 {
 		return nil, nil
 	}
+	populateChunkKeys(chunk, old, live, replaceSlot, key)
 	// The chunk is complete and about to be published immutable: no further
 	// document can be indexed into it, so its ingest-only working state is
 	// released before it acquires the lifetime of the generation holding it.
@@ -628,26 +663,11 @@ func buildStoreChunkSchema(
 		return nil, nil
 	}
 	chunk := &Chunk{
-		keys: make([]string, chunkKeysCap(old, live, replaceSlot)),
+		Live: live,
 	}
 	prepareStoreSegment(
 		&chunk.Docs, options, postings, old, live, replaceSlot, len(src),
 	)
-	if old != nil {
-		for bitsLeft := old.Live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
-			slot := bits.TrailingZeros64(bitsLeft)
-			chunk.keys[slot] = old.Key(slot)
-		}
-	}
-	chunk.Live = live
-	if old != nil {
-		for removed := old.Live &^ live; removed != 0; removed &= removed - 1 {
-			chunk.keys[bits.TrailingZeros64(removed)] = ""
-		}
-	}
-	if replaceSlot >= 0 {
-		chunk.keys[replaceSlot] = key
-	}
 	for bitsLeft := chunk.Live; bitsLeft != 0; bitsLeft &= bitsLeft - 1 {
 		i := bits.TrailingZeros64(bitsLeft)
 		var ord int
@@ -668,6 +688,7 @@ func buildStoreChunkSchema(
 	if chunk.Count == 0 {
 		return nil, nil
 	}
+	populateChunkKeys(chunk, old, live, replaceSlot, key)
 	chunk.Docs.sealIngest()
 	return chunk, nil
 }
@@ -717,11 +738,12 @@ func rebuildStoreChunkSchema(
 }
 
 // Key returns the document key stored at the given physical slot. The result
-// is borrowed: it aliases the chunk's owned key slice or the underlying mapped
+// is borrowed: it aliases the chunk's owned key arena or the underlying mapped
 // source and stays valid only while this chunk generation is reachable.
 func (c *Chunk) Key(slot int) string {
-	if c.keys != nil {
-		return c.keys[slot]
+	if c.keySpans != nil {
+		span := c.keySpans[slot]
+		return byteview.String(c.keyBytes[span.off : span.off+span.len])
 	}
 	return c.mappedKeys.keyAt(c.mappedBase, c.Ord[slot])
 }
@@ -818,10 +840,9 @@ func (c *Collection) Put(key string, src []byte) (created bool, err error) {
 		return false, err
 	}
 	// Validation is complete and publication cannot fail. Only now take key
-	// ownership, so malformed JSON and schema violations do not allocate a
-	// transient key that is immediately discarded.
+	// ownership for the HAMT directory, so malformed JSON and schema violations
+	// do not allocate a transient key that is immediately discarded.
 	key = strings.Clone(key)
-	chunk.keys[slot] = key
 	next := *state
 	next.Generation++
 	next.Count++

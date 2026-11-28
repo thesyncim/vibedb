@@ -1286,7 +1286,7 @@ func (c *conn) insertLocked(
 			candidate := candidates[i]
 			var found bool
 			scratch, found, err = snapshot.AppendRaw(
-				scratch[:0], []byte(candidate.key),
+				scratch[:0], byteview.Bytes(candidate.key),
 			)
 			if err != nil {
 				return nil, err
@@ -1566,7 +1566,7 @@ func (c *conn) insertSelectLocked(
 		c.insertSeen[key] = struct{}{}
 		if tree.OnConflictDoNothing && t.collection != nil {
 			var found bool
-			found, err = t.collection.ContainsKey([]byte(key))
+			found, err = t.collection.ContainsKey(byteview.Bytes(key))
 			if err != nil {
 				c.pointRaw = conflictScratch
 				return nil, err
@@ -1892,7 +1892,7 @@ func (c *conn) rejectExistingSeeds(
 				return err
 			}
 		}
-		found, err := collection.ContainsKey([]byte(seed.key))
+		found, err := collection.ContainsKey(byteview.Bytes(seed.key))
 		if err != nil {
 			return err
 		}
@@ -1908,12 +1908,12 @@ func putSeedsAtomic(collection *durable.Collection, seeds []seedDocument) error 
 	case 0:
 		return nil
 	case 1:
-		_, err := collection.Put([]byte(seeds[0].key), seeds[0].document)
+		_, err := collection.Put(byteview.Bytes(seeds[0].key), seeds[0].document)
 		return mapDurableUniqueConstraintError(err)
 	}
 	return mapDurableUniqueConstraintError(collection.Update(func(batch *durable.WriteBatch) error {
 		for _, seed := range seeds {
-			if err := batch.Put([]byte(seed.key), seed.document); err != nil {
+			if err := batch.Put(byteview.Bytes(seed.key), seed.document); err != nil {
 				return err
 			}
 		}
@@ -2553,16 +2553,14 @@ func tableDocumentKey(t *table, document []byte, maxKeyBytes int) (string, error
 	if len(t.primaries) <= 1 {
 		return documentKey(document, t.meta.PrimaryKey, t.primary, maxKeyBytes)
 	}
-	var buf []byte
+	var scratch [128]byte
+	buf := scratch[:0]
 	for i, cp := range t.primaries {
-		part, err := documentKey(document, t.meta.PrimaryKeys[i], cp, maxKeyBytes)
+		var err error
+		buf, _, err = appendDocumentKey(buf, document, t.meta.PrimaryKeys[i], cp, maxKeyBytes-len(buf))
 		if err != nil {
 			return "", err
 		}
-		if len(buf)+len(part) > maxKeyBytes {
-			return "", durable.ErrKeyTooLarge
-		}
-		buf = append(buf, part...)
 	}
 	return string(buf), nil
 }
@@ -2577,13 +2575,23 @@ func appendTableDocumentKeyBudgeted(
 	if len(t.primaries) <= 1 {
 		return appendDocumentKeyBudgeted(dst, document, t.meta.PrimaryKey, t.primary, maxKeyBytes, budget)
 	}
-	key, err := tableDocumentKey(t, document, maxKeyBytes)
-	if err != nil {
-		return dst, "", 0, err
-	}
 	start := len(dst)
-	dst = append(dst, key...)
-	return dst, string(dst[start:]), int64(len(key)), nil
+	remaining := maxKeyBytes
+	var totalCharge int64
+	for i, cp := range t.primaries {
+		var charge int64
+		var err error
+		dst, _, charge, err = appendDocumentKeyBudgeted(dst, document, t.meta.PrimaryKeys[i], cp, remaining, budget)
+		if err != nil {
+			if budget != nil && totalCharge > 0 {
+				budget.release(totalCharge)
+			}
+			return dst[:start], "", 0, err
+		}
+		totalCharge += charge
+		remaining = maxKeyBytes - (len(dst) - start)
+	}
+	return dst, byteview.String(dst[start:]), totalCharge, nil
 }
 
 func documentKey(
@@ -2592,57 +2600,12 @@ func documentKey(
 	primary vibejson.CompiledPointer,
 	maxKeyBytes int,
 ) (string, error) {
-	value, found, err := primary.GetRaw(document)
+	var scratch [128]byte
+	buf, _, err := appendDocumentKey(scratch[:0], document, pointer, primary, maxKeyBytes)
 	if err != nil {
-		return "", fmt.Errorf("vibedb: invalid JSON document: %w", err)
+		return "", err
 	}
-	if !found {
-		return "", fmt.Errorf("vibedb: primary key path %q is missing", pointer)
-	}
-	if value.IsNull() {
-		return "", fmt.Errorf("vibedb: primary key path %q is null", pointer)
-	}
-	switch value.Kind() {
-	case jsondoc.String:
-		raw := value.Bytes()
-		size, ok := orderedkey.JSONStringEncodedSize(raw)
-		if !ok {
-			return "", fmt.Errorf(
-				"vibedb: primary key path %q has an invalid JSON string",
-				pointer,
-			)
-		}
-		if size > maxKeyBytes {
-			return "", durable.ErrKeyTooLarge
-		}
-		key, _ := orderedkey.AppendJSONString(
-			nil, raw, orderedkey.Ascending,
-		)
-		return string(key), nil
-	case jsondoc.Bool:
-		if maxKeyBytes < 1 {
-			return "", durable.ErrKeyTooLarge
-		}
-		boolean, _ := value.Bool()
-		key, _ := orderedkey.AppendBool(nil, boolean, orderedkey.Ascending)
-		return string(key), nil
-	case jsondoc.Number:
-		number, _ := value.NumberBytes()
-		size, ok := orderedkey.NumberEncodedSize(number)
-		if !ok {
-			return "", fmt.Errorf(
-				"vibedb: primary key path %q is not a valid JSON number",
-				pointer,
-			)
-		}
-		if size > maxKeyBytes {
-			return "", durable.ErrKeyTooLarge
-		}
-		key, _ := orderedkey.AppendNumber(nil, number, orderedkey.Ascending)
-		return string(key), nil
-	default:
-		return "", fmt.Errorf("vibedb: primary key path %q must hold a JSON string, number, or bool", pointer)
-	}
+	return string(buf), nil
 }
 
 // appendDocumentKey is documentKey with caller-owned packed storage. It is the
@@ -2966,11 +2929,11 @@ func (c *conn) updateLockedReturning(
 	switch len(keys) {
 	case 0:
 	case 1:
-		_, mutationErr = t.collection.Put([]byte(keys[0]), document)
+		_, mutationErr = t.collection.Put(byteview.Bytes(keys[0]), document)
 	default:
 		mutationErr = t.collection.Update(func(batch *durable.WriteBatch) error {
 			for _, key := range keys {
-				if err := batch.Put([]byte(key), document); err != nil {
+				if err := batch.Put(byteview.Bytes(key), document); err != nil {
 					return err
 				}
 			}
@@ -3064,7 +3027,7 @@ func (c *conn) updateColumnsLockedReturning(
 			}
 			var found bool
 			scratch, found, err = snapshot.AppendRaw(
-				scratch[:0], []byte(key),
+				scratch[:0], byteview.Bytes(key),
 			)
 			if err != nil {
 				return nil, err
@@ -3228,14 +3191,14 @@ func (c *conn) deleteLockedReturning(
 	case 0:
 	case 1:
 		var deleted bool
-		deleted, mutationErr = t.collection.Delete([]byte(keys[0]))
+		deleted, mutationErr = t.collection.Delete(byteview.Bytes(keys[0]))
 		if !deleted {
 			affected = 0
 		}
 	default:
 		mutationErr = t.collection.Update(func(batch *durable.WriteBatch) error {
 			for _, key := range keys {
-				if err := batch.Delete([]byte(key)); err != nil {
+				if err := batch.Delete(byteview.Bytes(key)); err != nil {
 					return err
 				}
 			}
@@ -3269,7 +3232,7 @@ func (c *conn) loadReturningDocuments(t *table, keys []string) error {
 	}
 	defer snapshot.Close()
 	for _, key := range keys {
-		raw, found, err := snapshot.AppendRaw(c.pointRaw[:0], []byte(key))
+		raw, found, err := snapshot.AppendRaw(c.pointRaw[:0], byteview.Bytes(key))
 		if err != nil {
 			return err
 		}
@@ -3540,7 +3503,7 @@ func (c *conn) matchingKeysLocked(
 				}
 			}
 			var found bool
-			scratch, found, err = t.collection.AppendRaw(scratch[:0], []byte(key))
+			scratch, found, err = t.collection.AppendRaw(scratch[:0], byteview.Bytes(key))
 			if err != nil {
 				c.pointRaw = scratch
 				return nil, err

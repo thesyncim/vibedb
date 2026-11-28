@@ -3,6 +3,7 @@ package driver
 import (
 	"github.com/thesyncim/vibedb/internal/txnclock"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // txConflictHistoryKeys caps retained per-table conflict history independently
@@ -97,19 +98,45 @@ func (c *txConflictClock) recordWriteIfNoActive() bool {
 	return true
 }
 
+type seedBinaryKeys []seedDocument
+
+func (s seedBinaryKeys) Len() int           { return len(s) }
+func (s seedBinaryKeys) Key(index int) []byte { return byteview.Bytes(s[index].key) }
+
 func (c *txConflictClock) recordSeeds(seeds []seedDocument) {
 	if len(seeds) == 0 {
 		return
 	}
-	keys := make([]string, len(seeds))
-	for i := range seeds {
-		keys[i] = seeds[i].key
+	if c.recordWriteIfNoActive() {
+		return
 	}
-	c.recordKeys(keys)
+	if len(seeds) <= 16 {
+		var stack [16]string
+		for i := range seeds {
+			stack[i] = seeds[i].key
+		}
+		c.recordKeys(stack[:len(seeds)])
+		return
+	}
+	c.recordBinary(seedBinaryKeys(seeds))
 }
 
 func (c *txConflictClock) recordTransaction(state *txTable) {
-	keys := make([]string, 0, len(state.order))
+	if len(state.order) == 0 {
+		return
+	}
+	if len(c.clock.Active) == 0 {
+		for _, key := range state.order {
+			mutation := state.pending[key]
+			if mutation.existed || !mutation.remove {
+				c.recordWriteIfNoActive()
+				return
+			}
+		}
+		return
+	}
+	var stack [16]string
+	keys := stack[:0]
 	for _, key := range state.order {
 		mutation := state.pending[key]
 		if mutation.existed || !mutation.remove {

@@ -393,8 +393,10 @@ func validatePrimaryBulkUnique(
 	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
+	var termArena []byte
 	for _, indexID := range indexIDs {
 		exact := options.indexes[indexID]
+		termArena = termArena[:0]
 		seen := make(map[string]struct{}, len(records))
 		for i := range records {
 			term, present, termErr := appendOnlineIndexDocumentTerm(
@@ -414,14 +416,15 @@ func validatePrimaryBulkUnique(
 			if containsNull {
 				continue
 			}
-			identity := string(term)
-			if _, exists := seen[identity]; exists {
+			if _, exists := seen[string(term)]; exists {
 				return fmt.Errorf(
 					"%w: duplicate bulk term",
 					store.ErrUniqueIndexViolation,
 				)
 			}
-			seen[identity] = struct{}{}
+			start := len(termArena)
+			termArena = append(termArena, term...)
+			seen[byteview.String(termArena[start:len(termArena):len(termArena)])] = struct{}{}
 		}
 	}
 	return nil
