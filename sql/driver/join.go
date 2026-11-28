@@ -37,9 +37,9 @@ type physicalDependency struct {
 }
 
 // materializeDurableJoinSource copies one already-consistent durable catalog
-// cut into the heap executor that supports fan-out. It measures the complete
-// input first, so an oversized join fails before a Query starts executing and
-// before any heap collection is built.
+// cut into the heap executor that supports fan-out. It checks the admission
+// budget incrementally in a single pass, aborting immediately with
+// ErrJoinMaterializationTooLarge if exceeded.
 func (c *conn) materializeDurableJoinSource(
 	ctx context.Context,
 	catalog *durable.DatabaseSnapshot,
@@ -145,13 +145,6 @@ func (c *conn) materializeJoinRows(
 	if err != nil {
 		return query.Source{}, err
 	}
-	budget := joinMaterializationBudget{limit: limit}
-	if err := rows(func(table string, key, document []byte) error {
-		return budget.add(table, key, document)
-	}); err != nil {
-		return query.Source{}, err
-	}
-
 	var database store.Database
 	collections := make(map[string]*store.Collection, len(dependencies))
 	for _, dependency := range dependencies {
@@ -161,10 +154,21 @@ func (c *conn) materializeJoinRows(
 		}
 		collections[dependency.name] = collection
 	}
+	budget := joinMaterializationBudget{limit: limit}
+	var lastTable string
+	var lastCollection *store.Collection
 	if err := rows(func(table string, key, document []byte) error {
-		collection := collections[table]
-		if collection == nil {
-			return fmt.Errorf("vibedb: join materializer lost table %q", table)
+		if err := budget.add(table, key, document); err != nil {
+			return err
+		}
+		collection := lastCollection
+		if collection == nil || table != lastTable {
+			collection = collections[table]
+			if collection == nil {
+				return fmt.Errorf("vibedb: join materializer lost table %q", table)
+			}
+			lastTable = table
+			lastCollection = collection
 		}
 		_, err := collection.Put(string(key), document)
 		return err
