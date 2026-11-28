@@ -68,3 +68,81 @@ jobs:
           path: ${{ runner.temp }}/postgresql-compatibility
           if-no-files-found: error
           retention-days: 30
+
+  live-differential:
+    name: PostgreSQL 18.6 live differential oracle (pgdiff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: pgdiff-ci-password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+      - name: Run pgdiff unit & self-differential tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd integration/pgcompat
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Run live PostgreSQL 18.6 differential fuzzer
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/pgdiff-evidence"
+          mkdir -p "${out_dir}"
+          work_dir="$(mktemp -d)"
+          server_pid=""
+          cleanup() {
+            if [[ -n "${server_pid}" ]]; then
+              kill -TERM "${server_pid}" 2>/dev/null || true
+              wait "${server_pid}" 2>/dev/null || true
+            fi
+            rm -rf "${work_dir}"
+          }
+          trap cleanup EXIT INT TERM
+
+          (cd integration/pgcompat && go build -o "${work_dir}/vibedb-pgtest-server" ./cmd/vibedb-pgtest-server)
+          (cd integration/pgcompat && go build -o "${work_dir}/vibedb-pgdiff" ./cmd/vibedb-pgdiff)
+
+          ready_file="${work_dir}/ready"
+          "${work_dir}/vibedb-pgtest-server" \
+            -catalog "${work_dir}/catalog.vdb" \
+            -ready-file "${ready_file}" \
+            >"${out_dir}/server.log" 2>&1 &
+          server_pid=$!
+          for _ in {1..200}; do
+            [[ -s "${ready_file}" ]] && break
+            sleep 0.05
+          done
+          [[ -s "${ready_file}" ]] || { echo "vibedb-pgtest-server did not become ready" >&2; exit 1; }
+          vibe_addr="$(tr -d '\r\n' < "${ready_file}")"
+
+          "${work_dir}/vibedb-pgdiff" \
+            --postgres-dsn "postgres://postgres:pgdiff-ci-password@127.0.0.1:5432/postgres?sslmode=disable" \
+            --vibedb-dsn "postgres://regress@${vibe_addr}/regression?sslmode=disable" \
+            --seeds 10 \
+            --queries 50 \
+            --json-report "${out_dir}/pgdiff-report.json"
+      - name: Upload pgdiff evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgresql-18.6-pgdiff-${{ github.sha }}
+          path: ${{ runner.temp }}/pgdiff-evidence
+          if-no-files-found: warn
+          retention-days: 30
