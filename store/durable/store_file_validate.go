@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -17,14 +18,15 @@ type fileStorePageValidator struct {
 	nextLogicalID  atomic.Uint64
 	generation     atomic.Uint64
 	pageSize       uint32
-	indexHighWater uint32
+	indexHighWater atomic.Uint32
 	groupScratch   sync.Pool
 }
 
 func newFileStorePageValidator(pageSize, indexHighWater uint32) *fileStorePageValidator {
 	v := &fileStorePageValidator{
-		pageSize: pageSize, indexHighWater: indexHighWater,
+		pageSize: pageSize,
 	}
+	v.indexHighWater.Store(indexHighWater)
 	v.groupScratch.New = func() any {
 		scratch := make([]byte, 0, pageSize)
 		return &scratch
@@ -41,6 +43,9 @@ func (v *fileStorePageValidator) update(state *fileStoreState) {
 	v.fileEnd.Store(state.fileEnd)
 	v.nextLogicalID.Store(state.root.NextLogicalID)
 	v.generation.Store(state.root.Generation)
+	if state.root.IndexCount > v.indexHighWater.Load() {
+		v.indexHighWater.Store(state.root.IndexCount)
+	}
 }
 
 // advanceGeneration publishes the logical admission ceiling for an overlay-only
@@ -152,9 +157,16 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 		)
 		return err
 	case storeio.PagePrimaryExactRoot:
-		header, _, err := storeio.OpenPage(page)
+		header, payload, err := storeio.OpenPage(page)
 		if err != nil {
 			return err
+		}
+		highWater := v.indexHighWater.Load()
+		indexCount := highWater
+		if len(payload) >= 8 {
+			if declared := binary.LittleEndian.Uint32(payload[4:8]); declared != 0 && declared <= highWater {
+				indexCount = declared
+			}
 		}
 		_, err = storeio.OpenPrimaryExactRootPage(
 			page, ref, storeio.PrimaryExactIndexBounds{
@@ -162,7 +174,7 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 				AllocationQuantum: v.pageSize,
 				MaxPageSize:       storeio.MaxPhysicalPageSize,
-				IndexCount:        v.indexHighWater,
+				IndexCount:        indexCount,
 			},
 		)
 		return err
@@ -177,7 +189,7 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 				AllocationQuantum: v.pageSize,
 				MaxPageSize:       storeio.MaxPhysicalPageSize,
-				IndexCount:        v.indexHighWater,
+				IndexCount:        v.indexHighWater.Load(),
 			},
 		)
 		return err
@@ -192,7 +204,7 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 				FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 				AllocationQuantum: v.pageSize,
 				MaxPageSize:       storeio.MaxPhysicalPageSize,
-				IndexCount:        v.indexHighWater,
+				IndexCount:        v.indexHighWater.Load(),
 			},
 		)
 		return err
@@ -201,7 +213,7 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 		if err != nil {
 			return err
 		}
-		bounds := storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater}
+		bounds := storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()}
 		var decoder storeio.PrimaryExactPackDecoder
 		if err := decoder.Prepare(storeio.PrimaryExactPackMaxPayloadBytes - storeio.PrimaryExactPackHeaderBytes); err != nil {
 			return err
@@ -212,7 +224,7 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 		if err != nil {
 			return err
 		}
-		_, err = storeio.OpenPrimaryExactInventoryPage(page, ref, storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater})
+		_, err = storeio.OpenPrimaryExactInventoryPage(page, ref, storeio.PrimaryExactIndexBounds{StoreID: header.StoreID, Generation: v.generation.Load(), FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(), AllocationQuantum: v.pageSize, MaxPageSize: storeio.MaxPhysicalPageSize, IndexCount: v.indexHighWater.Load()})
 		return err
 	default:
 		// validPageKind is intentionally private to storeio, so this default is

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -804,5 +805,403 @@ func TestOnlineCreateIndexMatchesCanonicalAggregation(t *testing.T) {
 			t.Fatalf("published online leaf %d differs from canonical aggregation",
 				leafAt)
 		}
+	}
+}
+
+func TestOnlineCreateIndexFreeSetFoldAfterLoad(t *testing.T) {
+	t.Run("forced_fold_on_catalog_replacement", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "forced_fold_index.vjc")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := Options{
+			Backend: BackendPortable, ResidentBytes: 16 << 20,
+			MaxBatchDocuments: 1,
+		}
+		collection, err := Create(file, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for row := range 250 {
+			raw := fmt.Appendf(
+				nil, `{"id":%d,"a":"a%02d","b":"b%02d","c":"c%02d","d":%d}`,
+				row, row%17, row%19, row%23, row%29,
+			)
+			if _, err := collection.Put(
+				fmt.Appendf(nil, "k%05d", row), raw,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		defs := []store.IndexDefinition{
+			{Name: "idx_a", Paths: []string{"/a"}},
+			{Name: "idx_b", Paths: []string{"/b"}},
+			{Name: "idx_c", Paths: []string{"/c"}},
+			{Name: "idx_d", Paths: []string{"/d"}},
+		}
+		for _, def := range defs {
+			// Force the free-log fold to fire on the exact commit that replaces
+			// the canonical page catalog.
+			collection.writer.Lock()
+			collection.freeFoldRequired = true
+			collection.writer.Unlock()
+			if _, err := collection.CreateIndex(def); err != nil {
+				t.Fatalf("CreateIndex(%s) during forced fold: %v", def.Name, err)
+			}
+		}
+		if err := collection.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopenFile, err := os.OpenFile(path, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Verify(reopenFile); err != nil {
+			t.Fatalf("Verify after CreateIndex: %v", err)
+		}
+		reopened, err := Open(reopenFile, options)
+		if err != nil {
+			t.Fatalf("Open after CreateIndex fold: %v", err)
+		}
+		defer func() {
+			if closeErr := reopened.Close(); closeErr != nil {
+				t.Fatalf("Close reopened: %v", closeErr)
+			}
+		}()
+		if reopened.Len() != 250 {
+			t.Fatalf("reopened.Len() = %d, want 250", reopened.Len())
+		}
+	})
+
+	t.Run("natural_load_then_many_indexes", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "natural_load_many_indexes.vjc")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := Options{
+			Backend: BackendPortable, ResidentBytes: 16 << 20,
+			MaxBatchDocuments: 1,
+		}
+		collection, err := Create(file, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for row := range 600 {
+			raw := fmt.Appendf(
+				nil, `{"id":%d,"c0":%d,"c1":%d,"c2":%d,"c3":%d,"c4":%d,"c5":%d}`,
+				row, row%11, row%13, row%17, row%19, row%23, row%29,
+			)
+			if _, err := collection.Put(
+				fmt.Appendf(nil, "row-%06d", row), raw,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range 6 {
+			def := store.IndexDefinition{
+				Name:  fmt.Sprintf("idx_c%d", i),
+				Paths: []string{fmt.Sprintf("/c%d", i)},
+			}
+			if _, err := collection.CreateIndex(def); err != nil {
+				t.Fatalf("CreateIndex(%s): %v", def.Name, err)
+			}
+		}
+		if err := collection.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopenFile, err := os.OpenFile(path, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Verify(reopenFile); err != nil {
+			t.Fatalf("Verify after natural CreateIndex sequence: %v", err)
+		}
+		reopened, err := Open(reopenFile, options)
+		if err != nil {
+			t.Fatalf("Open after natural CreateIndex sequence: %v", err)
+		}
+		defer func() {
+			if closeErr := reopened.Close(); closeErr != nil {
+				t.Fatalf("Close reopened: %v", closeErr)
+			}
+		}()
+	})
+
+	t.Run("crash_at_every_write_point_during_fold", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "crash_fold_index.vjc")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := testFileStoreOptions()
+		options.Durability = DurabilityAsyncVisible
+		options.ResidentBytes = 16 << 20
+		options.MaxBatchDocuments = 1
+		collection, err := Create(file, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if closeErr := collection.Close(); closeErr != nil {
+				t.Fatalf("Close: %v", closeErr)
+			}
+		}()
+		for row := range 120 {
+			raw := fmt.Appendf(
+				nil, `{"id":%d,"a":"a%02d","b":"b%02d"}`,
+				row, row%13, row%17,
+			)
+			if _, err := collection.Put(
+				fmt.Appendf(nil, "k%05d", row), raw,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := collection.CreateIndex(store.IndexDefinition{
+			Name: "idx_a", Paths: []string{"/a"},
+		}); err != nil {
+			t.Fatalf("CreateIndex(idx_a): %v", err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		oldGen := collection.Generation()
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection.writer.Lock()
+		collection.freeFoldRequired = true
+		collection.writer.Unlock()
+		if _, err := collection.CreateIndex(store.IndexDefinition{
+			Name: "idx_b", Paths: []string{"/b"},
+		}); err != nil {
+			t.Fatalf("CreateIndex(idx_b) during forced fold: %v", err)
+		}
+		newGen := collection.Generation()
+		if newGen != oldGen+1 {
+			t.Fatalf("expected single commit: oldGen=%d newGen=%d", oldGen, newGen)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		torn := tearCommitAtEveryWritePoint(
+			t, options, before, after, oldGen, newGen, "create-index-fold",
+		)
+		if torn == 0 {
+			t.Fatal("expected torn images for CreateIndex fold commit")
+		}
+	})
+
+	t.Run("multipage_catalog_fold_crash_safety", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "multipage_catalog_fold.vjc")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := testFileStoreOptions()
+		options.Durability = DurabilityAsyncVisible
+		options.ResidentBytes = 16 << 20
+		options.MaxBatchDocuments = 1
+		collection, err := Create(file, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if closeErr := collection.Close(); closeErr != nil {
+				t.Fatalf("Close: %v", closeErr)
+			}
+		}()
+		for row := range 40 {
+			raw := fmt.Appendf(nil, `{"id":%d,"v":%d}`, row, row%7)
+			if _, err := collection.Put(
+				fmt.Appendf(nil, "m%04d", row), raw,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Add enough long-named alias indexes on /v to force the canonical
+		// page catalog to span multiple segments (count > 1).
+		suffix := strings.Repeat("x", 96)
+		for i := range 64 {
+			def := store.IndexDefinition{
+				Name:  fmt.Sprintf("idx_%02d_%s", i, suffix),
+				Paths: []string{"/v"},
+			}
+			if _, err := collection.CreateIndex(def); err != nil {
+				t.Fatalf("CreateIndex(%d): %v", i, err)
+			}
+			count, ok := collection.options.pageCatalog.SegmentCountFor(
+				uint32(collection.options.PageSize),
+			)
+			if ok && count > 1 {
+				break
+			}
+		}
+		beforeCount, ok := collection.options.pageCatalog.SegmentCountFor(
+			uint32(collection.options.PageSize),
+		)
+		if !ok || beforeCount <= 1 {
+			t.Fatalf("expected multi-page canonical catalog, got count=%d ok=%v", beforeCount, ok)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		oldGen := collection.Generation()
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		collection.writer.Lock()
+		collection.freeFoldRequired = true
+		collection.writer.Unlock()
+		if _, err := collection.CreateIndex(store.IndexDefinition{
+			Name:  "idx_final_multipage_fold_" + suffix,
+			Paths: []string{"/v"},
+		}); err != nil {
+			t.Fatalf("CreateIndex(multipage fold): %v", err)
+		}
+		newGen := collection.Generation()
+		if newGen != oldGen+1 {
+			t.Fatalf("expected single commit: oldGen=%d newGen=%d", oldGen, newGen)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		torn := tearCommitAtEveryWritePoint(
+			t, options, before, after, oldGen, newGen, "create-index-multipage-fold",
+		)
+		if torn == 0 {
+			t.Fatal("expected torn images for multipage CreateIndex fold commit")
+		}
+	})
+}
+
+func TestOnlineCreateIndexEvictedExactRootAdmission(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "evicted_exact_root.vjc")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := testFileStoreOptions()
+	options.Durability = DurabilityAsyncVisible
+	options.ResidentBytes = 16 << 20
+	collection, err := Create(file, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := collection.Close(); closeErr != nil {
+			t.Fatalf("Close: %v", closeErr)
+		}
+	}()
+
+	const docs = 64
+	for row := range docs {
+		raw := fmt.Appendf(
+			nil, `{"id":%d,"a":"a%02d","b":"b%02d","c":"c%02d"}`,
+			row, row%8, row%8, row%8,
+		)
+		if _, err := collection.Put(
+			fmt.Appendf(nil, "k%04d", row), raw,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := collection.CreateIndex(store.IndexDefinition{
+		Name: "idx_a", Paths: []string{"/a"},
+	}); err != nil {
+		t.Fatalf("CreateIndex(idx_a): %v", err)
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	gen1State := collection.state.Load()
+	if gen1State.root.IndexCount != 1 || gen1State.root.ExactIndexRoot == (storeio.PageRef{}) {
+		t.Fatalf("gen1 exact root = %+v count=%d", gen1State.root.ExactIndexRoot, gen1State.root.IndexCount)
+	}
+	snap1, err := collection.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := snap1.Close(); closeErr != nil {
+			t.Fatalf("snap1.Close: %v", closeErr)
+		}
+	}()
+
+	if _, err := collection.CreateIndex(store.IndexDefinition{
+		Name: "idx_b", Paths: []string{"/b"},
+	}); err != nil {
+		t.Fatalf("CreateIndex(idx_b): %v", err)
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	gen2State := collection.state.Load()
+	if gen2State.root.IndexCount != 2 || gen2State.root.ExactIndexRoot == (storeio.PageRef{}) {
+		t.Fatalf("gen2 exact root = %+v count=%d", gen2State.root.ExactIndexRoot, gen2State.root.IndexCount)
+	}
+
+	// Evict both historical and current exact roots so Acquire must reload them
+	// from storage and run fileStorePageValidator.validate.
+	collection.cache.Invalidate(gen1State.root.ExactIndexRoot)
+	collection.cache.Invalidate(gen2State.root.ExactIndexRoot)
+
+	lease1, err := collection.cache.Acquire(gen1State.root.ExactIndexRoot)
+	if err != nil {
+		t.Fatalf("Acquire evicted historical 1-index exact root: %v", err)
+	}
+	root1, err := storeio.OpenPrimaryExactRootPage(
+		lease1.Page(), gen1State.root.ExactIndexRoot, collection.primaryExactBounds(gen1State),
+	)
+	lease1.Release()
+	if err != nil {
+		t.Fatalf("OpenPrimaryExactRootPage(gen1): %v", err)
+	}
+	if root1.Len() != 1 {
+		t.Fatalf("gen1 root Len() = %d, want 1", root1.Len())
+	}
+
+	lease2, err := collection.cache.Acquire(gen2State.root.ExactIndexRoot)
+	if err != nil {
+		t.Fatalf("Acquire evicted current 2-index exact root: %v", err)
+	}
+	root2, err := storeio.OpenPrimaryExactRootPage(
+		lease2.Page(), gen2State.root.ExactIndexRoot, collection.primaryExactBounds(gen2State),
+	)
+	lease2.Release()
+	if err != nil {
+		t.Fatalf("OpenPrimaryExactRootPage(gen2): %v", err)
+	}
+	if root2.Len() != 2 {
+		t.Fatalf("gen2 root Len() = %d, want 2", root2.Len())
+	}
+
+	// Pinned gen-1 snapshot still queries idx_a cleanly after cache eviction.
+	needle := primaryExactTestNeedle(t, `"a03"`)
+	masks, err := snap1.AppendIndexMasks(nil, "idx_a", needle)
+	if err != nil {
+		t.Fatalf("snap1.AppendIndexMasks(idx_a): %v", err)
+	}
+	if len(masks) == 0 {
+		t.Fatal("snap1.AppendIndexMasks(idx_a) returned empty masks")
+	}
+
+	// Evict gen-2 exact root again and create a 3rd index so
+	// stageOnlineExactRootLocked must reload gen-2's root from disk.
+	collection.cache.Invalidate(gen2State.root.ExactIndexRoot)
+	if _, err := collection.CreateIndex(store.IndexDefinition{
+		Name: "idx_c", Paths: []string{"/c"},
+	}); err != nil {
+		t.Fatalf("CreateIndex(idx_c) after evicting exact root: %v", err)
+	}
+	if got := collection.state.Load().root.IndexCount; got != 3 {
+		t.Fatalf("IndexCount after CreateIndex(idx_c) = %d, want 3", got)
 	}
 }

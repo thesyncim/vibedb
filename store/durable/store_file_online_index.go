@@ -1413,8 +1413,19 @@ catalogAddsName:
 	if err != nil {
 		return err
 	}
+	// stageOnlineCatalogLocked has already retired the outgoing catalog run
+	// into c.retireScratch and staged the replacement run at catalogHead.
+	// Evaluate free-log fold protection and tail-trim floors against the
+	// incoming catalog run while keeping the outgoing Generation/FileEnd/
+	// NextLogicalID so retirement fences and on-disk segment bounds remain
+	// anchored to the pre-commit state.
+	freeLogState := *state
+	freeLogState.root.PageCatalogHead = catalogHead
+	freeLogState.root.PageCatalogBytes =
+		uint32(candidate.pageCatalog.CanonicalSize())
+	freeLogState.root.PageCatalogDigest = candidate.pageCatalog.Digest()
 	freeLog, err := c.syncFreeLogFor(
-		tx, state, c.options.freeFoldLimit,
+		tx, &freeLogState, c.options.freeFoldLimit,
 	)
 	if err != nil {
 		return err

@@ -2,6 +2,7 @@ package query
 
 import (
 	"errors"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -286,6 +287,123 @@ func TestExactAverageWarmAllocations(t *testing.T) {
 		t.Fatalf("warmed exact AVG allocated %.2f times per run", got)
 	}
 	assertAggregateJSON(t, exec.Result, "avg(n)", "2")
+}
+
+func TestExactAverageTrailingZeroNormalization(t *testing.T) {
+	// Reproduces the 10x decimal-shift bug when normalizeBig strips trailing
+	// zeros from a big coefficient and increments scale while leaving s.parse
+	// un-truncated.
+	cases := []struct {
+		name string
+		sum  string
+		rows int
+		want string
+	}{
+		{
+			// 10.61 / 215 = 0.0493488372093023255813953488372093023...
+			// 34th significant digit is '0', stripped by normalizeBig().
+			name: "tpch_lt_0_1_trailing_zero",
+			sum:  "10.61",
+			rows: 215,
+			want: "0.0493488372093023255813953488372093",
+		},
+		{
+			name: "negative_lt_0_1_trailing_zero",
+			sum:  "-10.61",
+			rows: 215,
+			want: "-0.0493488372093023255813953488372093",
+		},
+		{
+			name: "lt_0_01_trailing_zero",
+			sum:  "1.061",
+			rows: 215,
+			want: "0.00493488372093023255813953488372093",
+		},
+		{
+			name: "gt_1_trailing_zero",
+			sum:  "10610",
+			rows: 215,
+			want: "49.3488372093023255813953488372093",
+		},
+		{
+			// 1 / 7000000000000000000000000000000000 * 7... pick a small
+			// denominator whose 34-digit quotient ends in two zeros:
+			// 10000 / 3333333333333333333333333333333333? Simpler:
+			// 100 / 299 -> 0.334448160535117056856187290969899665...
+			// 10.61 / 215 has 1 trailing zero; 3000000000000000000000000000000000 / 3 = 10^33 (demotes).
+			// 1000000000000000000000000000000100 / 3 -> ...333333333333333333333333333333366.666...
+			// 1000000000000000000000000000000000 + 300 = ...300 / 3 = ...100 (exact, 2 trailing zeros, 32 digits -> stays big!)
+			name: "exact_big_multiple_trailing_zeros",
+			sum:  "3000000000000000000000000000000300",
+			rows: 3,
+			want: "1000000000000000000000000000000100",
+		},
+		{
+			// Rounding carry produces 3 trailing zeros in a 34-digit quotient
+			// that stays big (>18 digits) and is < 0.1; before the fix this
+			// shifted by 10^3 (1000x too large).
+			name: "rounding_carry_multiple_trailing_zeros_lt_0_1",
+			sum:  "0.030000000000000000000000000000029999",
+			rows: 3,
+			want: "0.01000000000000000000000000000001",
+		},
+		{
+			// Scientific-notation AVG (< 0.1 scaled by 1e-5000) with trailing zero.
+			name: "scientific_lt_0_1_trailing_zero",
+			sum:  "10.61e-5000",
+			rows: 215,
+			want: "493488372093023255813953488372093e-5034",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			docs := make([]string, tc.rows)
+			docs[0] = `{"n":` + tc.sum + `}`
+			for i := 1; i < tc.rows; i++ {
+				docs[i] = `{"n":0}`
+			}
+			result, err := Select(Avg("n")).Run(FromSegment(aggregateSegment(t, docs...)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertAggregateJSON(t, result, "avg(n)", tc.want)
+
+			// Verify against exact big.Rat within 0.5 ULP of 34 significant digits.
+			num, ok := new(big.Rat).SetString(tc.sum)
+			if !ok {
+				t.Fatalf("invalid sum %q", tc.sum)
+			}
+			exact := new(big.Rat).Quo(num, big.NewRat(int64(tc.rows), 1))
+			gotCell, _ := result.Column("avg(n)")
+			gotRat, ok := new(big.Rat).SetString(string(gotCell.Cells[0].JSON()))
+			if !ok {
+				t.Fatalf("invalid avg JSON %q", string(gotCell.Cells[0].JSON()))
+			}
+			diff := new(big.Rat).Sub(gotRat, exact)
+			diff.Abs(diff)
+			// Relative error must be <= 1e-33 (34 significant digits half-even).
+			absExact := new(big.Rat).Abs(exact)
+			rel := new(big.Rat).Quo(diff, absExact)
+			maxRel, _ := new(big.Rat).SetString("1e-33")
+			if rel.Cmp(maxRel) > 0 {
+				t.Fatalf("avg(n) = %s, relative error %s exceeds 1e-33 vs exact %s",
+					string(gotCell.Cells[0].JSON()), rel.FloatString(40), exact.FloatString(40))
+			}
+		})
+	}
+
+	t.Run("big_sum_trailing_zero_fixed_and_scientific", func(t *testing.T) {
+		result, err := Select(Sum("a"), Sum("b")).Run(FromSegment(aggregateSegment(t,
+			`{"a":100000000000000000001,"b":100000000000000000001e5000}`,
+			`{"a":100000000000000000009,"b":100000000000000000009e5000}`,
+		)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertAggregateJSON(t, result, "sum(a)", "200000000000000000010")
+		assertAggregateJSON(t, result, "sum(b)", "20000000000000000001e5001")
+	})
 }
 
 func aggregateSegment(t testing.TB, documents ...string) *store.Segment {
