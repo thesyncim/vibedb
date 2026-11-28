@@ -84,7 +84,8 @@ func (m *Machine) SplitCaptureActivation() (SplitCaptureActivation, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.splitCaptureActivation == nil {
+	if m.splitCaptureActivation == nil ||
+		m.splitCaptureActivation.Command.BindingDigest != SplitCaptureBindingDigest(m.state.Binding) {
 		return SplitCaptureActivation{}, false
 	}
 	a := *m.splitCaptureActivation
@@ -98,6 +99,7 @@ func (m *Machine) planSplitCaptureActivation(plan commandPlan, command replicati
 		return commandPlan{}, err
 	}
 	c := nested.Command
+	bindingDigest := SplitCaptureBindingDigest(state.Binding)
 	raw, found, err := snapshot.appendRaw(nil, splitCaptureActivationKey[:])
 	if err != nil {
 		return commandPlan{}, err
@@ -107,14 +109,19 @@ func (m *Machine) planSplitCaptureActivation(plan commandPlan, command replicati
 		if openErr != nil {
 			return commandPlan{}, openErr
 		}
-		if existing.Command.Operation != c.Operation || existing.Command.PlanDigest != c.PlanDigest || existing.Command.PartitionerDigest != c.PartitionerDigest || existing.Command.RelationManifestDigest != c.RelationManifestDigest || existing.Command.LineageDigest != c.LineageDigest || !bytes.Equal(existing.Command.Spec, c.Spec) {
-			plan.resultCode = ResultIndexConflict
+		if existing.Command.BindingDigest == bindingDigest {
+			if existing.Command.Operation != c.Operation || existing.Command.PlanDigest != c.PlanDigest || existing.Command.PartitionerDigest != c.PartitionerDigest || existing.Command.RelationManifestDigest != c.RelationManifestDigest || existing.Command.LineageDigest != c.LineageDigest || !bytes.Equal(existing.Command.Spec, c.Spec) {
+				plan.resultCode = ResultIndexConflict
+				return plan, nil
+			}
+			plan.resultCode = ResultApplied
 			return plan, nil
 		}
-		plan.resultCode = ResultApplied
-		return plan, nil
+		// Existing activation belongs to a prior retired epoch/binding. Fall
+		// through to validate the new epoch's cut and atomically supersede
+		// splitCaptureActivationKey once the new activation is admitted.
 	}
-	if c.PriorApplied != state.Applied || c.PriorTerm != state.LastTerm || c.PriorEntryDigest != state.LastEntryDigest || c.PriorDataChainDigest != state.DataChainDigest || c.SourceGeneration != state.Binding.RouteGeneration || c.SchemaGeneration != state.Binding.SchemaGeneration || c.BindingDigest != SplitCaptureBindingDigest(state.Binding) {
+	if c.PriorApplied != state.Applied || c.PriorTerm != state.LastTerm || c.PriorEntryDigest != state.LastEntryDigest || c.PriorDataChainDigest != state.DataChainDigest || c.SourceGeneration != state.Binding.RouteGeneration || c.SchemaGeneration != state.Binding.SchemaGeneration || c.BindingDigest != bindingDigest {
 		// Ordinary writes may win the race between observing a cut and ordered
 		// proposal. Settle a retryable refusal without activating capture or
 		// poisoning the state machine; never accept a different prior cut.
@@ -126,6 +133,7 @@ func (m *Machine) planSplitCaptureActivation(plan commandPlan, command replicati
 		return commandPlan{}, err
 	}
 	plan.systemRows = append(plan.systemRows, transactionRowMutation{key: splitCaptureActivationKey[:], value: value})
+	plan.splitCaptureActivated = true
 	plan.resultCode = ResultApplied
 	return plan, nil
 }
@@ -147,4 +155,16 @@ func (m *Machine) activateAppliedSplitCapture(command replication.CommandView, a
 	}
 	m.splitCaptureActivation = &a
 	return m.beginTransitionCapture(capture)
+}
+
+func (m *Machine) retireSplitCaptureOnOwnershipEpochLocked() {
+	if m.splitCaptureActivation == nil {
+		return
+	}
+	m.splitCaptureActivation = nil
+	if m.capture != nil {
+		m.capture = nil
+		m.captureBuffer = nil
+		m.captureChanges = nil
+	}
 }

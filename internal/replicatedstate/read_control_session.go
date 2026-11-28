@@ -63,5 +63,8 @@ func (s *ReadSnapshot) SplitCaptureActivation() (SplitCaptureActivation, bool, e
 	if err != nil || activation.Applied > s.state.Applied {
 		return SplitCaptureActivation{}, false, errors.Join(err, ErrInconsistentSnapshot)
 	}
+	if activation.Command.BindingDigest != SplitCaptureBindingDigest(s.state.Binding) {
+		return SplitCaptureActivation{}, false, nil
+	}
 	return activation, true, nil
 }

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
@@ -157,6 +158,7 @@ const (
 	requestFenceCommittedSchemaGeneration
 	requestReadAuthorityValidate
 	requestWakeGroup
+	requestAdvanceClosedTimestamp
 )
 
 const (
@@ -287,6 +289,8 @@ type ownerRequest struct {
 	apply                 *sqldriver.ReplicatedApply
 	schemaSQL             sqldriver.ReplicatedShardStoreIdentity
 	schemaApply           sqldriver.ReplicatedApplyIdentity
+	closedTimestamp       hlc.Timestamp
+	closedApplied         uint64
 }
 
 type ownerReply struct {
@@ -332,9 +336,11 @@ type readRequest struct {
 	delivery            *readDelivery
 	authorize           ProposalAuthorization
 	routeReleaseCommand []byte
-	authorityEligible   bool
-	forceReadIndex      bool
-	authorityFallback   bool
+	authorityEligible    bool
+	forceReadIndex       bool
+	authorityFallback    bool
+	checkClosedTimestamp bool
+	readCut              hlc.Timestamp
 }
 
 type readAuthorization struct {
@@ -932,6 +938,7 @@ type Owner struct {
 	failure              error
 	replySlotPool        sync.Pool
 	readDeliveryPool     sync.Pool
+	closedTimestamps     atomic.Pointer[hlc.ClosedTimestampTracker]
 }
 
 type ownerLifecycleState uint8
@@ -1040,6 +1047,8 @@ type ownerMember struct {
 	permit            *servingFencePermit
 	pointReadSlot     *pointReadViewSlot
 	ownershipProposal *ownershipProposal
+	closedTimestamp   hlc.Timestamp
+	closedApplied     uint64
 }
 
 type pendingLeaderTransfer struct {
@@ -2318,7 +2327,21 @@ func (owner *Owner) handle(request ownerRequest) error {
 			break
 		}
 		if request.kind == requestReadFollower {
-			if status.Applied < request.read.minimumApplied {
+			minApplied := request.read.minimumApplied
+			if request.read.checkClosedTimestamp {
+				if member.closedTimestamp.IsEmpty() || member.closedApplied == 0 {
+					reply.err = ErrReadCutNotClosed
+					break
+				}
+				if !request.read.readCut.IsEmpty() && !request.read.readCut.LessEq(member.closedTimestamp) {
+					reply.err = ErrReadCutNotClosed
+					break
+				}
+				if member.closedApplied > minApplied {
+					minApplied = member.closedApplied
+				}
+			}
+			if status.Applied < minApplied {
 				reply.err = replicatedstate.ErrReadBehind
 				break
 			}
@@ -2327,7 +2350,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 				break
 			}
 			reply.read = readAuthorization{source: member.read,
-				minimumApplied: request.read.minimumApplied, generation: member.generation,
+				minimumApplied: minApplied, generation: member.generation,
 				state: serving}
 			break
 		}
@@ -2415,10 +2438,43 @@ func (owner *Owner) handle(request ownerRequest) error {
 		}
 		// The reply is settled only by the matching quorum barrier.
 		return nil
+	case requestAdvanceClosedTimestamp:
+		member, found := owner.members[request.group]
+		if !found || member.state == memberRetiring || !member.generation.active() {
+			reply.err = ErrServingFence
+			break
+		}
+		status, err := owner.host.Status(request.group)
+		if err != nil {
+			reply.err = err
+			break
+		}
+		if status.MemberID != member.identity.MemberID {
+			reply.err = ErrServingFence
+			break
+		}
+		if status.Applied < request.closedApplied {
+			reply.err = replicatedstate.ErrReadBehind
+			break
+		}
+		if request.closedTimestamp.LessEq(member.closedTimestamp) {
+			reply.committed = false
+			break
+		}
+		member.closedTimestamp = request.closedTimestamp
+		if request.closedApplied > member.closedApplied {
+			member.closedApplied = request.closedApplied
+		}
+		owner.storeOwnerMember(request.group, member)
+		if tracker := owner.closedTimestamps.Load(); tracker != nil {
+			tracker.Advance(ClosedTimestampGroupID(request.group), request.closedTimestamp)
+		}
+		reply.committed = true
 	default:
 		reply.err = ErrInvalidOwner
 	}
-	if (request.kind == requestReadLinear || request.kind == requestReadTransaction ||
+	if (request.kind == requestReadLinear || request.kind == requestReadFollower ||
+		request.kind == requestReadTransaction ||
 		request.kind == requestReadRequestLedger || request.kind == requestReadExecutionPin ||
 		request.kind == requestReadRouteGate || request.kind == requestReadRouteReleaseReceipt) &&
 		request.read.delivery != nil {
@@ -2540,7 +2596,10 @@ func (owner *Owner) fenceCommittedSchemaGeneration(request ownerRequest) error {
 	// The committed schema fence changes serving eligibility even if the Host
 	// rejects the corresponding direct control; the old permit stays revoked.
 	owner.revokeServingFencePermit(request.group)
+	owner.removeClosedTimestamp(request.group)
 	member.generation.fence()
+	member.closedTimestamp = hlc.Timestamp{}
+	member.closedApplied = 0
 	if err = owner.host.FenceCommittedSchemaGeneration(request.group); err != nil {
 		return err
 	}
@@ -2582,6 +2641,8 @@ func (owner *Owner) installSchemaGeneration(request ownerRequest) error {
 	member.command.SchemaGeneration = binding.Authority.SchemaGeneration
 	member.command.RelationManifestDigest = manifest
 	member.generation = &ownerGeneration{}
+	member.closedTimestamp = hlc.Timestamp{}
+	member.closedApplied = 0
 	owner.storeOwnerMember(request.group, member)
 	return nil
 }
@@ -2682,6 +2743,7 @@ func (owner *Owner) removeExecutionGroupNow(
 	// Host has closed the Runtime and released its applied-source ownership.
 	// Withdraw transport admission before deleting serving metadata.
 	withdraw()
+	owner.removeClosedTimestamp(group)
 	delete(owner.members, group)
 	for index, key := range owner.groups {
 		if key == group {
@@ -3091,6 +3153,7 @@ func (owner *Owner) retireReplica(request ownerRequest) error {
 	if err := owner.host.Remove(request.group); err != nil {
 		return err
 	}
+	owner.removeClosedTimestamp(request.group)
 	delete(owner.members, request.group)
 	for index, group := range owner.groups {
 		if group != request.group {
@@ -3754,6 +3817,7 @@ func (owner *Owner) stop(cause error) error {
 	// those paths may release lower-level Runtime state but must never leave a
 	// caller with a usable permit during shutdown.
 	owner.revokeAllServingFencePermits()
+	owner.clearAllClosedTimestamps()
 	// Resolve retained pre-admission transfers while the Host is still live so
 	// their exact guards can be canceled. A dispatched transfer is already
 	// synchronous and therefore cannot remain in this collection.
