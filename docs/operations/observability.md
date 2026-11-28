@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Observability
 
-VibeDB exposes four observation surfaces. All counters are process-local and
+VibeDB exposes five observation surfaces. All counters are process-local and
 reset on restart; derive rates and alerting externally.
 
 ## Observation surfaces
@@ -10,6 +10,7 @@ reset on restart; derive rates and alerting externally.
 | Surface | Endpoint / trigger | What it exposes |
 | --- | --- | --- |
 | **Prometheus & probes** | `-metrics-http-listen` (`/metrics`, `/healthz`, `/readyz`) on `vibedb-gateway serve` and `vibedb-shard serve-node` | Prometheus v0.0.4 metrics, cumulative read/write histograms, and drain-aware readiness |
+| **OpenTelemetry tracing** | `internal/tracing` (OTLP/HTTP exporter + W3C `traceparent`) | Zero-dependency distributed tracing with zero allocations when disabled |
 | **SQL live introspection** | `pg_stat_activity`, `pg_stat_statements`, `pg_stat_statements_reset()` over `pgwire` | Active sessions, backend PIDs, and lock-free normalized SQL latency/call/row stats |
 | **Slow-query observer** | `-slow-query-threshold <duration>` | Structured stderr log entries for reads/writes exceeding the latency threshold |
 | **Native `metrics` RPC & `SIGUSR1`** | `{"op":"metrics"}` (mTLS, `topology` capability) / `kill -USR1 <serve-node-pid>` | JSON gateway/RF3/controller snapshot; detached `<node-dir>/rf3-diagnostics.json` |
@@ -81,3 +82,4 @@ run `vibedb cluster status --json`.
 - HTTP `/metrics`, `/healthz`, `/readyz`: [internal/gatewayruntime/http_observability.go](../../internal/gatewayruntime/http_observability.go), [serve_metrics.go](../../internal/gatewayruntime/serve_metrics.go)
 - Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
+- OpenTelemetry tracing: [internal/tracing/tracer.go](../../internal/tracing/tracer.go), [internal/tracing/otlp_exporter.go](../../internal/tracing/otlp_exporter.go), [internal/tracing/traceparent.go](../../internal/tracing/traceparent.go)

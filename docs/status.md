@@ -10,13 +10,13 @@ keep binaries, documentation, and data directories on the same build.
 
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
-| Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, and `pgwire`; SHA-256-checksummed `.tin` sidecars | Active index is memory-resident; transactions with staged writes reject `==>`; distributed `==>` not qualified |
+| Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, automatic inline O(live) space reclamation & tail truncation (zero background compactor) | API and disk format can change |
+| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); SHA-256-checksummed `.tin` sidecars | Active index is memory-resident; transactions with staged writes reject `==>` |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
-| `database/sql` | Embedded VibeDB SQL, DDL, transactions, savepoints | Bounded dialect; see [SQL reference](reference/sql.md) |
-| PostgreSQL wire (`pgwire`) | Selected v3 flows, TLS + SCRAM, `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend` | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups, exactly-once writes, fused distributed transactions, online splits, online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades or global MVCC snapshot |
-| Kubernetes helpers | Fixed disposable Kind qualification topology | Manifest rendering/validation only; no reconciling operator |
+| `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO`, transactions, savepoints | Bounded dialect; see [SQL reference](reference/sql.md) |
+| PostgreSQL wire (`pgwire`) | Selected v3 flows, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, ORM/`psql` catalog introspection (`pg_sequences`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend` | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups, exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), continuous PITR WAL archiving (`internal/pitr`), zero-dep OTLP/HTTP tracing (`internal/tracing`), online splits, online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| Kubernetes | Disposable Kind qualification helper (`cmd/vibedb-operator`) and zero-dep reconciling operator for `VibeDBCluster` (`internal/k8soperator`) | Kind lane validates static topology; reconciling operator lacks multi-zone production qualification |
 
 Generated ledgers link features directly to code and tests:
 [embedded capabilities](capabilities.md) and
@@ -61,8 +61,11 @@ See [durability](durability.md) for per-platform sync barriers.
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA, while
   external CA lifecycle and multi-host process supervision remain
   operator-provided.
-- **No global MVCC cut:** Multi-group reads combine independent per-group cuts;
-  follower applied-floor reads are weaker than linearizable reads.
+- **Multi-group read cuts:** Default non-transactional multi-group RF3 reads
+  combine independent per-group cuts (and follower applied-floor reads are
+  weaker than linearizable reads); interactive multi-shard transactions
+  (`internal/distributedtxn`) provide HLC global MVCC `ReadCut` (`internal/hlc`)
+  with 2PC recovery.
 - **Resource bounds:** `internal/resourceguard` (`gateway.Options.ResourceGuard`)
   enforces process memory and disk admission watermarks; hard OS-level RSS and
   FD ceilings still require host/container limits. See
@@ -74,9 +77,14 @@ See [durability](durability.md) for per-platform sync barriers.
   for every workflow's bounds, runner, and pass criteria. Note that
   `seamless-scale-in-out.yml` runs the `shared-runner` profile in CI, not the
   stricter `dedicated` hardware latency targets.
-- **PostgreSQL 18.6 harness:** The nightly harness in
-  [`integration/pgcompat`](../integration/pgcompat/README.md) tracks semantic
-  differences; it does not certify upstream PostgreSQL compatibility.
+- **Ground-truth & differential verification:** SQLancer metamorphic and
+  DML-interleaved oracles (`internal/sqloracle`), SQLLogicTest runner and
+  embedded corpus (`internal/sqllogictest`), live PostgreSQL 18.6
+  grammar-guided differential oracle (`integration/pgcompat` `vibedb-pgdiff`,
+  tracking semantic differences rather than certifying upstream PG parity; see
+  [`integration/pgcompat`](../integration/pgcompat/README.md)), 14-query TPC-H
+  correctness and analytical suite (`internal/tpch`), and Multi-Raft Chaos DST
+  fuzzer (`internal/raftsim`).
 - **Benchmarks:** See [performance](performance.md) and
   [benchmark methods](benchmarks/README.md). The
   [competitive registry](../bench/competitive/RESULTS.md) has no endorsed

@@ -109,18 +109,23 @@ if cur.Next() {
 
 ## Distributed RF3 differences
 
-RF3 SQL via the gateway is **autocommit-only** for writes (`INSERT VALUES`,
-`ON CONFLICT DO NOTHING/UPDATE`, `DELETE`, exact-PK `UPDATE` without
-`RETURNING`, `ORDER BY`/`LIMIT`, nested targets, or PK moves). Computed
-top-level `UPDATE` assignments evaluate once against a committed preimage and
-retain a SHA-256-guarded postimage for idempotent replay. See
-[SQL reference](../reference/sql.md#update-and-delete).
+RF3 SQL via the gateway is **autocommit-only** for SQL writes (`INSERT VALUES`,
+branch-aware `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and exact-PK
+or non-PK `UPDATE`/`DELETE` without `RETURNING`, `ORDER BY`/`LIMIT`, nested
+targets, or PK moves). Computed top-level `UPDATE` assignments and non-PK
+mutations evaluate against a committed preimage with old-length + SHA-256 CAS
+fencing for idempotent replay. Interactive multi-shard transactions with HLC
+global MVCC live in `internal/distributedtxn`. See
+[SQL reference](../reference/sql.md#update-delete-and-merge).
 
 ## Limitations
 
 - Single-process catalog lock; fixed synchronous durability (no buffered mode).
-- Single-column primary keys only; no `DEFAULT`, `CHECK`, `FOREIGN KEY`,
-  sequences, generated columns, or DDL inside transactions.
+- DDL inside transactions, triggers, stored procedures, and collations are
+  unsupported (composite primary keys up to 4 columns, `DEFAULT`, `CHECK`,
+  `FOREIGN KEY`, sequences/`SERIAL`/identity, `GENERATED ... STORED`, views,
+  materialized views, `ANALYZE`, `MERGE INTO`, and SQL roles/RBAC are supported;
+  see [SQL reference](../reference/sql.md)).
 
 ## Source map
 

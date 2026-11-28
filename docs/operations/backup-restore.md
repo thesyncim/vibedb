@@ -75,14 +75,22 @@ confirms it via a separate `ReadIndex` read, and installs process-local serving
 grants (a restarted replica re-observes before serving). On interruption, rerun
 the byte-identical manifest and journals.
 
+## Continuous PITR WAL archiving
+
+For continuous point-in-time recovery, `internal/pitr` provides SHA-256-chained
+WAL segment archiving, point-in-time replay, and a zero-dependency object store
+supporting both local filesystem (`store_file.go`) and S3 SigV4 (`store_s3.go`)
+backends.
+
 ## Rules and limitations
 
 - A learner snapshot or live filesystem copy is **not** a backup.
-- Copying backups off-host, scheduling, and target plan assembly remain
+- Copying live RF3 backups off-host, scheduling, and target plan assembly remain
   operator-provided. No RPO/RTO or cross-build restore is provided.
 
 ## Source map
 
 - Backup: [internal/clusterbackup/repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go), [internal/gatewayruntime/serve_backup.go](../../internal/gatewayruntime/serve_backup.go)
+- Continuous PITR: [internal/pitr/pitr.go](../../internal/pitr/pitr.go), [internal/pitr/archive.go](../../internal/pitr/archive.go), [internal/pitr/store_s3.go](../../internal/pitr/store_s3.go)
 - Restore: [internal/clusterrestore/controller.go](../../internal/clusterrestore/controller.go), [cmd/vibedb-shard/adopt_restored_rf3.go](../../cmd/vibedb-shard/adopt_restored_rf3.go)
 - CI gate: [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml)

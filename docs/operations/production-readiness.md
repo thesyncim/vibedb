@@ -15,8 +15,13 @@ evaluation deployment must provide externally.
 | Online 3 → 4 → 3 node scaling | Qualified (Linux) | `seamless-scale-in-out.yml` (`shared-runner`) | [Scaling](scaling.md) |
 | Automatic hot-shard split | Qualified (Linux, launcher) | `dev-hot-split.yml` | [Hot-shard splits](hot-shard-splits.md) |
 | Live backup & fresh-identity restore | Restore serving/failover qualified (Linux) | `restore-rf3-external.yml` | [Backup & restore](backup-restore.md) |
+| Continuous PITR WAL archiving & replay | Development | `internal/pitr` tests (SHA-256 chain, zero-dep S3 SigV4 / FS) | [Backup & restore](backup-restore.md) |
+| Interactive multi-shard 2PC & HLC global MVCC | Development | `internal/hlc`, `internal/distributedtxn` tests | [Distributed transactions](../design/distributed-transactions.md) |
+| Distributed FTS & RF3 distributed DML | Development | `gateway`, `shardservice`, `internal/tin` tests (global BM25, CAS-fenced DML) | [Search](../api/search.md) |
 | Single schema generation rollout | Development | Unit & process tests | [Schema rollouts](schema-rollouts.md) |
-| Fixed Kubernetes Kind topology | Qualified (Kind only) | `ci.yml` (`kubernetes-rf3`) | [Kubernetes](kubernetes.md) |
+| Kubernetes Kind topology & reconciling operator | Qualified (Kind) / Development (operator) | `ci.yml` (`kubernetes-rf3`), `internal/k8soperator` tests | [Kubernetes](kubernetes.md) |
+| OpenTelemetry OTLP/HTTP tracing | Development | `internal/tracing` tests (zero-dep, zero-alloc when disabled) | [Observability](observability.md) |
+| Ground-truth & differential verification | Development / Nightly CI | `internal/sqloracle`, `internal/sqllogictest`, `integration/pgcompat` (`vibedb-pgdiff`), `internal/tpch`, `internal/raftsim` | [Testing strategy](../development/testing-strategy.md) |
 | Embedded backup, verify, salvage, repack | Development | `cmd/vibedb-verify` tests | [Embedded backup](embedded-backup.md), [Verification](verification.md) |
 | Rolling mixed-build upgrades | Not supported | Pre-flight version check only (`cluster version`) | [Upgrades](upgrades.md) |
 
@@ -28,13 +33,21 @@ assigned RF3 groups, and an embedded frontend.
 
 - **Six mTLS endpoints per node:** Raft peer, RF3 native, snapshot transfer,
   replica control, gateway control, and frontend native client listener.
-- **PostgreSQL wire:** Loopback Trust by default, or remote TLS +
-  SCRAM-SHA-256 (`PGTLSConfig` + `PGUsers` with SQL-only capabilities).
+- **PostgreSQL wire & SQL RBAC:** Loopback Trust by default, or remote TLS +
+  SCRAM-SHA-256 (`PGTLSConfig` + `PGUsers` with SQL-only capabilities), plus
+  durable SQL roles and lock-free COW table-level RBAC (`CREATE`/`ALTER`/
+  `DROP ROLE`, `GRANT`/`REVOKE`, `SET ROLE`).
+- **Storage space reclamation:** Durable files perform automatic inline O(live)
+  space reclamation and file tail truncation on commit (no background compactor
+  thread, predictable tail latency).
 - **Controller HA:** CAS-fenced active-standby controller lease failover
   (`internal/controllerlease`) is wired into `gatewayruntime` and `serve-node`.
 - **PKI & policy tooling:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy (show|grant|revoke)` manage credentials and
   capabilities from an existing cluster CA.
+- **Observability & tracing:** Prometheus `/metrics`, `/healthz`, `/readyz`,
+  slow-query logging, `pg_stat_*`, and zero-dep OpenTelemetry OTLP/HTTP tracing
+  with W3C `traceparent` (`internal/tracing`).
 
 ## Operator responsibilities
 
@@ -51,3 +64,4 @@ assigned RF3 groups, and an embedded frontend.
 ## Source map
 
 - [cmd/vibedb-shard/serve_node.go](../../cmd/vibedb-shard/serve_node.go) · [cmd/vibedb/cluster_dev_physical.go](../../cmd/vibedb/cluster_dev_physical.go) · [internal/serviceauthz/load.go](../../internal/serviceauthz/load.go)
+- [internal/pitr/pitr.go](../../internal/pitr/pitr.go) · [internal/tracing/tracer.go](../../internal/tracing/tracer.go) · [internal/k8soperator/reconciler.go](../../internal/k8soperator/reconciler.go) · [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go)

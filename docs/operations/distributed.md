@@ -48,8 +48,11 @@ flowchart LR
 | Deterministic abort (guard/intent conflict) | Durably rejected | Mint new identity for a new attempt |
 
 Leader reads are linearizable per group (`ReadIndex` or quorum read authority);
-follower reads guarantee only the requested applied floor; multi-group reads
-combine independent cuts. Active transaction intents fail reads closed.
+follower reads guarantee only the requested applied floor; default
+non-transactional multi-group reads combine independent cuts (interactive
+multi-shard transactions in `internal/distributedtxn` coordinate an HLC global
+MVCC `ReadCut` via `internal/hlc`). Active transaction intents fail reads
+closed.
 
 ## Failure quick-reference
 

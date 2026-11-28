@@ -4,8 +4,10 @@
 
 `deploy/kubernetes/qualify-kind.sh` creates a disposable 4-node Kind cluster
 (1 control plane, 3 workers, pinned K8s `v1.34.8`) and validates a fixed RF3
-topology across rolling StatefulSet restarts. `vibedb-operator` is a manifest
-renderer and bootstrap helper only—not a reconciling Kubernetes operator.
+topology across rolling StatefulSet restarts. For this Kind lane,
+`cmd/vibedb-operator` (`internal/kubeoperator`) acts as a manifest renderer and
+bootstrap helper; a zero-dependency reconciling Kubernetes operator for
+`VibeDBCluster` lives in `internal/k8soperator`.
 
 ## Topology and checks
 
@@ -49,10 +51,11 @@ state_dir="$(mktemp -d)" && chmod 0700 "$state_dir"
 
 - Distroless non-root image (`UID/GID 65532`), dropped capabilities, seccomp
   `RuntimeDefault`, read-only Secrets/ConfigMaps, PDBs, and shard anti-affinity.
-- Does **not** provide a reconciling controller, CPU/memory limits,
-  NetworkPolicies, production PKI, mixed-build upgrades, or multi-zone failure
-  qualification. Run in CI by the `kubernetes-rf3` job in `.github/workflows/ci.yml`.
+- The Kind qualification lane does **not** exercise `internal/k8soperator`
+  reconciliation in a live cluster, CPU/memory limits, NetworkPolicies,
+  production PKI, mixed-build upgrades, or multi-zone failure qualification.
+  Run in CI by the `kubernetes-rf3` job in `.github/workflows/ci.yml`.
 
 ## Source map
 
-- [deploy/kubernetes/qualify-kind.sh](../../deploy/kubernetes/qualify-kind.sh) · [Dockerfile](../../deploy/kubernetes/Dockerfile) · [cmd/vibedb-operator/](../../cmd/vibedb-operator) · [internal/kubeoperator/render.go](../../internal/kubeoperator/render.go)
+- [deploy/kubernetes/qualify-kind.sh](../../deploy/kubernetes/qualify-kind.sh) · [Dockerfile](../../deploy/kubernetes/Dockerfile) · [cmd/vibedb-operator/](../../cmd/vibedb-operator) · [internal/kubeoperator/render.go](../../internal/kubeoperator/render.go) · [internal/k8soperator/reconciler.go](../../internal/k8soperator/reconciler.go)
