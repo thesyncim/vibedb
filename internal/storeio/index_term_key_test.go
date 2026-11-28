@@ -398,3 +398,286 @@ func BenchmarkAppendIndexTermKeyCompoundAndRoute(b *testing.B) {
 	}
 	_ = route
 }
+
+func TestIndexTermPrefixBoundsLexicalOrderAndDisambiguation(t *testing.T) {
+	// Include tricky prefixes: empty string, "a", "a\u0000", "ab", "b",
+	// plus null, false, true, negative/zero/positive numbers.
+	firstCols := []IndexTermComponent{
+		indexTerm(IndexTermNull, "null"),
+		indexTerm(IndexTermBool, "false"),
+		indexTerm(IndexTermBool, "true"),
+		indexTerm(IndexTermNumber, "-10"),
+		indexTerm(IndexTermNumber, "0"),
+		indexTerm(IndexTermNumber, "10"),
+		indexTerm(IndexTermString, `""`),
+		indexTerm(IndexTermString, `"a"`),
+		indexTerm(IndexTermString, `"a\u0000"`),
+		indexTerm(IndexTermString, `"ab"`),
+		indexTerm(IndexTermString, `"b"`),
+	}
+	secondCols := []IndexTermComponent{
+		indexTerm(IndexTermNull, "null"),
+		indexTerm(IndexTermBool, "false"),
+		indexTerm(IndexTermBool, "true"),
+		indexTerm(IndexTermNumber, "-1"),
+		indexTerm(IndexTermNumber, "0"),
+		indexTerm(IndexTermNumber, "5"),
+		indexTerm(IndexTermNumber, "10"),
+		indexTerm(IndexTermString, `""`),
+		indexTerm(IndexTermString, `"z"`),
+	}
+
+	type tuple struct {
+		c0, c1 int
+		key    []byte
+	}
+	var all []tuple
+	for i, c0 := range firstCols {
+		for j, c1 := range secondCols {
+			all = append(all, tuple{
+				c0: i, c1: j,
+				key: mustIndexTermKey(t, c0, c1),
+			})
+		}
+	}
+
+	// Verify 1-component prefix equality bounds [lower, upper).
+	for i, c0 := range firstCols {
+		lower, ok := AppendIndexTermPrefixLower(nil, []IndexTermComponent{c0})
+		if !ok {
+			t.Fatalf("AppendIndexTermPrefixLower(%d) failed", i)
+		}
+		upper, ok := AppendIndexTermPrefixUpper(nil, []IndexTermComponent{c0})
+		if !ok {
+			t.Fatalf("AppendIndexTermPrefixUpper(%d) failed", i)
+		}
+		if bytes.Compare(lower, upper) >= 0 {
+			t.Fatalf("prefix %d: lower %x >= upper %x", i, lower, upper)
+		}
+		if ValidIndexTermKey(lower) || ValidIndexTermKey(upper) {
+			t.Fatalf("prefix bounds must not validate as complete canonical keys")
+		}
+		for _, item := range all {
+			inRange := bytes.Compare(item.key, lower) >= 0 && bytes.Compare(item.key, upper) < 0
+			want := item.c0 == i
+			if inRange != want {
+				t.Fatalf("prefix c0=%d on (%d,%d): inRange=%v want=%v", i, item.c0, item.c1, inRange, want)
+			}
+			if item.c0 < i && bytes.Compare(item.key, lower) >= 0 {
+				t.Fatalf("tuple (%d,%d) not < lower(%d)", item.c0, item.c1, i)
+			}
+			if item.c0 > i && bytes.Compare(item.key, upper) < 0 {
+				t.Fatalf("tuple (%d,%d) not >= upper(%d)", item.c0, item.c1, i)
+			}
+		}
+	}
+
+	// Verify prefix + trailing range across all 4 inclusivity combinations.
+	for i, c0 := range firstCols {
+		for loIdx := 0; loIdx < len(secondCols); loIdx++ {
+			for hiIdx := loIdx; hiIdx < len(secondCols); hiIdx++ {
+				for _, loInc := range []bool{true, false} {
+					for _, hiInc := range []bool{true, false} {
+						loComp := []IndexTermComponent{c0, secondCols[loIdx]}
+						hiComp := []IndexTermComponent{c0, secondCols[hiIdx]}
+						var lower, upper []byte
+						var ok bool
+						if loInc {
+							lower, ok = AppendIndexTermPrefixLower(nil, loComp)
+						} else {
+							lower, ok = AppendIndexTermPrefixUpper(nil, loComp)
+						}
+						if !ok {
+							t.Fatal("lower bound failed")
+						}
+						if hiInc {
+							upper, ok = AppendIndexTermPrefixUpper(nil, hiComp)
+						} else {
+							upper, ok = AppendIndexTermPrefixLower(nil, hiComp)
+						}
+						if !ok {
+							t.Fatal("upper bound failed")
+						}
+						for _, item := range all {
+							inRange := bytes.Compare(lower, upper) < 0 &&
+								bytes.Compare(item.key, lower) >= 0 &&
+								bytes.Compare(item.key, upper) < 0
+							want := item.c0 == i &&
+								(item.c1 > loIdx || (loInc && item.c1 == loIdx)) &&
+								(item.c1 < hiIdx || (hiInc && item.c1 == hiIdx))
+							if inRange != want {
+								t.Fatalf(
+									"range c0=%d c1 in [%d(%v), %d(%v)] on (%d,%d): got=%v want=%v",
+									i, loIdx, loInc, hiIdx, hiInc, item.c0, item.c1, inRange, want,
+								)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestIndexTermPrefixBoundsRejectInvalidWithoutPartialAppend(t *testing.T) {
+	payload := strings.Repeat("x", IndexTermMaxKeyBytes-5)
+	boundary := indexTerm(IndexTermString, `"`+payload+`"`)
+	lower, ok := AppendIndexTermPrefixLower(nil, []IndexTermComponent{boundary})
+	if !ok || len(lower) != IndexTermMaxKeyBytes-1 {
+		t.Fatalf("boundary prefix lower = (%d,%v), want (%d,true)", len(lower), ok, IndexTermMaxKeyBytes-1)
+	}
+	upper, ok := AppendIndexTermPrefixUpper(nil, []IndexTermComponent{boundary})
+	if !ok || len(upper) != IndexTermMaxKeyBytes {
+		t.Fatalf("boundary prefix upper = (%d,%v), want (%d,true)", len(upper), ok, IndexTermMaxKeyBytes)
+	}
+
+	tooLarge := indexTerm(IndexTermString, `"`+payload+"x"+`"`)
+	badCases := [][]IndexTermComponent{
+		nil,
+		{indexTerm(IndexTermArray, "[]")},
+		{tooLarge},
+		{
+			indexTerm(IndexTermNull, "null"),
+			indexTerm(IndexTermNull, "null"),
+			indexTerm(IndexTermNull, "null"),
+			indexTerm(IndexTermNull, "null"),
+			indexTerm(IndexTermNull, "null"),
+		},
+	}
+	for i, components := range badCases {
+		backing := make([]byte, 3, 64)
+		copy(backing, "pre")
+		before := append([]byte(nil), backing...)
+		if got, ok := AppendIndexTermPrefixLower(backing, components); ok || len(got) != len(backing) || !bytes.Equal(got, before) {
+			t.Fatalf("case %d lower mutated dst: (%x,%v)", i, got, ok)
+		}
+		if got, ok := AppendIndexTermPrefixUpper(backing, components); ok || len(got) != len(backing) || !bytes.Equal(got, before) {
+			t.Fatalf("case %d upper mutated dst: (%x,%v)", i, got, ok)
+		}
+	}
+}
+
+func TestIndexTermPrefixBoundsOnVJTLLeafRange(t *testing.T) {
+	// Build a real VJTL leaf with 3-column compound keys (region, status, score)
+	// and verify leaf.Range(lower, upper) returns exact matching compound keys.
+	regions := []string{`"ap"`, `"eu"`, `"us"`, `"us-east"`}
+	statuses := []string{`"active"`, `"paused"`}
+	scores := []string{"1", "5", "10", "20"}
+
+	var terms []IndexTermLeafTerm
+	var live [TermPostingTileChunks]uint64
+	live[0] = 1
+	storeID := indexTermLeafTestStoreID()
+	posting := buildIndexTermLeafPosting(t, 1, &live, &live)
+	lookup := func(tileID uint32) *[TermPostingTileChunks]uint64 {
+		if tileID == 1 {
+			return &live
+		}
+		return nil
+	}
+
+	for _, r := range regions {
+		for _, st := range statuses {
+			for _, sc := range scores {
+				k := mustIndexTermKey(t,
+					indexTerm(IndexTermString, r),
+					indexTerm(IndexTermString, st),
+					indexTerm(IndexTermNumber, sc),
+				)
+				rec, ok := OpenIndexTermKeyRecord(storeID, k)
+				if !ok {
+					t.Fatalf("OpenIndexTermKeyRecord failed for %x", k)
+				}
+				terms = append(terms, IndexTermLeafTerm{
+					Key:      rec,
+					Postings: []IndexTermLeafPosting{posting},
+				})
+			}
+		}
+	}
+	encoded, err := AppendIndexTermLeaf(nil, storeID, terms)
+	if err != nil {
+		t.Fatalf("AppendIndexTermLeaf: %v", err)
+	}
+	view, err := OpenIndexTermLeaf(encoded, storeID, lookup)
+	if err != nil {
+		t.Fatalf("OpenIndexTermLeaf: %v", err)
+	}
+
+	// 1) Prefix equality: region = "us" (must NOT match "us-east")
+	lo, ok := AppendIndexTermPrefixLower(nil, []IndexTermComponent{indexTerm(IndexTermString, `"us"`)})
+	if !ok {
+		t.Fatal("prefix lower failed")
+	}
+	hi, ok := AppendIndexTermPrefixUpper(nil, []IndexTermComponent{indexTerm(IndexTermString, `"us"`)})
+	if !ok {
+		t.Fatal("prefix upper failed")
+	}
+	count := 0
+	it := view.Range(lo, hi)
+	for {
+		k, _, next := it.Next()
+		if !next {
+			break
+		}
+		if !bytes.HasPrefix(k, lo) {
+			t.Fatalf("unexpected key %x outside prefix %x", k, lo)
+		}
+		count++
+	}
+	if count != len(statuses)*len(scores) {
+		t.Fatalf("region=\"us\" count = %d, want %d", count, len(statuses)*len(scores))
+	}
+
+	// 2) 2-column prefix + trailing range: region = "us" AND status = "active" AND score > 1 AND score <= 10
+	lo, ok = AppendIndexTermPrefixUpper(nil, []IndexTermComponent{
+		indexTerm(IndexTermString, `"us"`),
+		indexTerm(IndexTermString, `"active"`),
+		indexTerm(IndexTermNumber, "1"),
+	})
+	if !ok {
+		t.Fatal("prefix range lower failed")
+	}
+	hi, ok = AppendIndexTermPrefixUpper(nil, []IndexTermComponent{
+		indexTerm(IndexTermString, `"us"`),
+		indexTerm(IndexTermString, `"active"`),
+		indexTerm(IndexTermNumber, "10"),
+	})
+	if !ok {
+		t.Fatal("prefix range upper failed")
+	}
+	count = 0
+	it = view.Range(lo, hi)
+	for {
+		_, _, next := it.Next()
+		if !next {
+			break
+		}
+		count++
+	}
+	if count != 2 { // scores 5 and 10
+		t.Fatalf("us/active/(1,10] count = %d, want 2", count)
+	}
+}
+
+func TestIndexTermPrefixBoundsZeroAllocs(t *testing.T) {
+	components := []IndexTermComponent{
+		indexTerm(IndexTermString, `"us-west"`),
+		indexTerm(IndexTermNumber, "42"),
+	}
+	dst := make([]byte, 0, 64)
+	allocs := testing.AllocsPerRun(100, func() {
+		var ok bool
+		dst, ok = AppendIndexTermPrefixLower(dst[:0], components)
+		if !ok {
+			panic("lower failed")
+		}
+		dst, ok = AppendIndexTermPrefixUpper(dst[:0], components)
+		if !ok {
+			panic("upper failed")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("prefix bounds allocated %.2f times, want 0", allocs)
+	}
+}

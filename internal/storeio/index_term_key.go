@@ -17,8 +17,9 @@ const (
 	// residual document recheck instead of forcing an unbounded index key.
 	IndexTermMaxKeyBytes = 4096
 
-	indexTermKeyVersion    = byte(DevelopmentFormatVersion)
-	indexTermKeyTerminator = byte(0)
+	indexTermKeyVersion               = byte(DevelopmentFormatVersion)
+	indexTermKeyTerminator            = byte(0)
+	indexTermKeyPrefixUpperTerminator = byte(0xff)
 )
 
 // IndexTermKind is the JSON family carried by one canonical index component.
@@ -98,15 +99,7 @@ func IndexTermKeyEncodedSize(components []IndexTermComponent) (int, bool) {
 	return size, true
 }
 
-// AppendIndexTermKey appends one versioned, prefix-free canonical scalar tuple.
-// Components use orderedkey's type order (null, false, true, number, string)
-// and are concatenated in declared tuple order. The trailing byte makes a
-// shorter tuple distinct from, and sort before, every tuple that extends it.
-//
-// False rejects an empty or over-wide tuple, a non-ascending component,
-// malformed or mismatched JSON, a container, or an oversized canonical key.
-// On failure the returned slice is exactly dst; no partial append is exposed.
-func AppendIndexTermKey(dst []byte, components []IndexTermComponent) ([]byte, bool) {
+func appendIndexTermPrefixBody(dst []byte, components []IndexTermComponent) ([]byte, bool) {
 	original := dst
 	if len(components) == 0 || len(components) > IndexTermMaxComponents {
 		return original, false
@@ -148,7 +141,56 @@ func AppendIndexTermKey(dst []byte, components []IndexTermComponent) ([]byte, bo
 			return original, false
 		}
 	}
+	return dst, true
+}
+
+// AppendIndexTermKey appends one versioned, prefix-free canonical scalar tuple.
+// Components use orderedkey's type order (null, false, true, number, string)
+// and are concatenated in declared tuple order. The trailing byte makes a
+// shorter tuple distinct from, and sort before, every tuple that extends it.
+//
+// False rejects an empty or over-wide tuple, a non-ascending component,
+// malformed or mismatched JSON, a container, or an oversized canonical key.
+// On failure the returned slice is exactly dst; no partial append is exposed.
+func AppendIndexTermKey(dst []byte, components []IndexTermComponent) ([]byte, bool) {
+	original := dst
+	start := len(dst)
+	dst, ok := appendIndexTermPrefixBody(dst, components)
+	if !ok {
+		return original, false
+	}
 	dst = append(dst, indexTermKeyTerminator)
+	if len(dst)-start > IndexTermMaxKeyBytes {
+		return original, false
+	}
+	return dst, true
+}
+
+// AppendIndexTermPrefixLower appends the inclusive lower bound for every
+// canonical tuple whose leading components equal components. Because every
+// orderedkey component is prefix-free, the same bytes also act as the
+// exclusive upper bound for a strict `<` comparison on the final component.
+// On failure the returned slice is exactly dst; no partial append is exposed.
+func AppendIndexTermPrefixLower(dst []byte, components []IndexTermComponent) ([]byte, bool) {
+	return appendIndexTermPrefixBody(dst, components)
+}
+
+// AppendIndexTermPrefixUpper appends the exclusive upper bound for every
+// canonical tuple whose leading components equal components. Ascending
+// orderedkey component tags all have their high bit clear (< 0x80) and the
+// tuple terminator is 0x00, so appending 0xff sorts strictly after every tuple
+// with this prefix and strictly before every tuple with a greater prefix. The
+// same bytes also act as the inclusive lower bound for a strict `>` comparison
+// on the final component.
+// On failure the returned slice is exactly dst; no partial append is exposed.
+func AppendIndexTermPrefixUpper(dst []byte, components []IndexTermComponent) ([]byte, bool) {
+	original := dst
+	start := len(dst)
+	dst, ok := appendIndexTermPrefixBody(dst, components)
+	if !ok {
+		return original, false
+	}
+	dst = append(dst, indexTermKeyPrefixUpperTerminator)
 	if len(dst)-start > IndexTermMaxKeyBytes {
 		return original, false
 	}
