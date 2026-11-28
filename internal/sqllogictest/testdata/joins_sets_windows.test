@@ -1,0 +1,256 @@
+# Joins (INNER/LEFT/RIGHT/FULL/CROSS), Set operations (UNION/INTERSECT/EXCEPT [ALL]),
+# CTEs (WITH / WITH RECURSIVE), and Window functions.
+
+statement ok
+CREATE TABLE left_t (
+    id INTEGER PRIMARY KEY,
+    k INTEGER,
+    lv TEXT
+)
+
+statement ok
+CREATE TABLE right_t (
+    id INTEGER PRIMARY KEY,
+    k INTEGER,
+    rv TEXT
+)
+
+statement ok
+INSERT INTO left_t (id, k, lv) VALUES
+    (1, 10, 'L1'),
+    (2, 20, 'L2'),
+    (3, 30, 'L3'),
+    (4, NULL, 'L4')
+
+statement ok
+INSERT INTO right_t (id, k, rv) VALUES
+    (1, 20, 'R2a'),
+    (2, 20, 'R2b'),
+    (3, 40, 'R4'),
+    (4, NULL, 'R5')
+
+# INNER JOIN (NULL keys must NOT match!)
+query ITT rowsort
+SELECT l.k, l.lv, r.rv
+FROM left_t l
+INNER JOIN right_t r ON l.k = r.k
+----
+20	L2	R2a
+20	L2	R2b
+
+# LEFT OUTER JOIN
+query ITT rowsort
+SELECT l.id, l.lv, r.rv
+FROM left_t l
+LEFT JOIN right_t r ON l.k = r.k
+----
+1	L1	NULL
+2	L2	R2a
+2	L2	R2b
+3	L3	NULL
+4	L4	NULL
+
+# RIGHT OUTER JOIN
+query ITT rowsort
+SELECT r.id, l.lv, r.rv
+FROM left_t l
+RIGHT JOIN right_t r ON l.k = r.k
+----
+1	L2	R2a
+2	L2	R2b
+3	NULL	R4
+4	NULL	R5
+
+# FULL OUTER JOIN
+query TT rowsort
+SELECT l.lv, r.rv
+FROM left_t l
+FULL OUTER JOIN right_t r ON l.k = r.k
+----
+L1	NULL
+L2	R2a
+L2	R2b
+L3	NULL
+L4	NULL
+NULL	R4
+NULL	R5
+
+# CROSS JOIN
+statement ok
+CREATE TABLE c1 (x INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE c2 (y TEXT PRIMARY KEY)
+
+statement ok
+INSERT INTO c1 (x) VALUES (1), (2)
+
+statement ok
+INSERT INTO c2 (y) VALUES ('a'), ('b'), ('c')
+
+query IT rowsort
+SELECT c1.x, c2.y FROM c1 CROSS JOIN c2
+----
+1	a
+1	b
+1	c
+2	a
+2	b
+2	c
+
+# Set operations: UNION, UNION ALL, INTERSECT, INTERSECT ALL, EXCEPT, EXCEPT ALL
+statement ok
+CREATE TABLE set_a (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+CREATE TABLE set_b (id INTEGER PRIMARY KEY, v INTEGER)
+
+statement ok
+INSERT INTO set_a (id, v) VALUES (1, 1), (2, 2), (3, 2), (4, 3), (5, NULL), (6, 2)
+
+statement ok
+INSERT INTO set_b (id, v) VALUES (1, 2), (2, 2), (3, 3), (4, 3), (5, 4), (6, NULL)
+
+query I rowsort
+SELECT v FROM set_a UNION SELECT v FROM set_b
+----
+1
+2
+3
+4
+NULL
+
+query I rowsort
+SELECT v FROM set_a UNION ALL SELECT v FROM set_b
+----
+1
+2
+2
+2
+2
+2
+3
+3
+3
+4
+NULL
+NULL
+
+query I rowsort
+SELECT v FROM set_a INTERSECT SELECT v FROM set_b
+----
+2
+3
+NULL
+
+# INTERSECT ALL preserves bag multiplicity: min(3, 2) = 2 copies of 2
+query I rowsort
+SELECT v FROM set_a INTERSECT ALL SELECT v FROM set_b
+----
+2
+2
+3
+NULL
+
+query I rowsort
+SELECT v FROM set_a EXCEPT SELECT v FROM set_b
+----
+1
+
+# EXCEPT ALL subtracts bag multiplicity: 3 - 2 = 1 copy of 2, plus 1
+query I rowsort
+SELECT v FROM set_a EXCEPT ALL SELECT v FROM set_b
+----
+1
+2
+
+# Non-recursive CTE (chained)
+query IT rowsort
+WITH
+    hi AS (SELECT id, v FROM set_a WHERE v >= 2),
+    labeled AS (SELECT id, CASE WHEN v = 2 THEN 'two' ELSE 'other' END AS lbl FROM hi)
+SELECT id, lbl FROM labeled
+----
+2	two
+3	two
+4	other
+6	two
+
+# Recursive CTE: generate sequence 1..5 from seed row
+query I
+WITH RECURSIVE cnt(n) AS (
+    SELECT 1 FROM c1 WHERE x = 1
+    UNION ALL
+    SELECT n + 1 FROM cnt WHERE n < 5
+)
+SELECT n FROM cnt ORDER BY n
+----
+1
+2
+3
+4
+5
+
+# Recursive CTE: hierarchy traversal
+statement ok
+CREATE TABLE org (id INTEGER PRIMARY KEY, parent_id INTEGER, name TEXT)
+
+statement ok
+INSERT INTO org (id, parent_id, name) VALUES
+    (1, NULL, 'ceo'),
+    (2, 1, 'vp_eng'),
+    (3, 1, 'vp_ops'),
+    (4, 2, 'staff_eng')
+
+query ITI
+WITH RECURSIVE tree(id, name, depth) AS (
+    SELECT id, name, 0 FROM org WHERE parent_id IS NULL
+    UNION ALL
+    SELECT o.id, o.name, t.depth + 1
+    FROM org o
+    INNER JOIN tree t ON o.parent_id = t.id
+)
+SELECT id, name, depth FROM tree ORDER BY id
+----
+1	ceo	0
+2	vp_eng	1
+3	vp_ops	1
+4	staff_eng	2
+
+# Window functions: ROW_NUMBER, RANK, DENSE_RANK, LAG, LEAD, SUM OVER
+statement ok
+CREATE TABLE scores (
+    id INTEGER PRIMARY KEY,
+    grp TEXT,
+    pts INTEGER
+)
+
+statement ok
+INSERT INTO scores (id, grp, pts) VALUES
+    (1, 'A', 10),
+    (2, 'A', 20),
+    (3, 'A', 20),
+    (4, 'A', 30),
+    (5, 'B', 5),
+    (6, 'B', 15)
+
+query ITIIIIIII
+SELECT
+    id,
+    grp,
+    pts,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY pts, id),
+    RANK() OVER (PARTITION BY grp ORDER BY pts),
+    DENSE_RANK() OVER (PARTITION BY grp ORDER BY pts),
+    LAG(pts) OVER (PARTITION BY grp ORDER BY pts, id),
+    LEAD(pts) OVER (PARTITION BY grp ORDER BY pts, id),
+    SUM(pts) OVER (PARTITION BY grp ORDER BY pts, id)
+FROM scores
+ORDER BY grp, id
+----
+1	A	10	1	1	1	NULL	20	10
+2	A	20	2	2	2	10	20	30
+3	A	20	3	2	2	20	30	50
+4	A	30	4	4	3	20	NULL	80
+5	B	5	1	1	1	NULL	15	5
+6	B	15	2	2	2	5	NULL	20
