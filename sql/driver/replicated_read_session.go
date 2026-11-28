@@ -77,7 +77,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 	}
 	transaction := &tx{
 		conn: &reader.conn, readOnly: true, isolation: IsolationRepeatableRead,
-		borrowedSnapshots: true, layoutEpoch: a.database.layoutEpoch,
+		borrowedSnapshots: true, layoutEpoch: a.database.layoutEpoch.Load(),
 		tables: make(map[string]*txTable, int(base.RelationCount)),
 	}
 	transaction.views = transaction.layoutEpoch.views

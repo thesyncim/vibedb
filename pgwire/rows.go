@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"encoding/binary"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/query"
@@ -386,35 +387,37 @@ func appendUint64(dst []byte, v uint64) []byte {
 		byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 }
 
-// A rowEncoder holds the per-row storage a session reuses across every row of
-// every result set it serves.
-//
-// Both fields exist because a DataRow needs each value's length before the
-// value, and every encoder here appends: the values are laid down end to end in
-// values, spans records where each one stopped, and the message is written from
-// the two. Retaining them across rows is what makes an encoded row free of
-// allocation once a session has served one result set, which is the same
-// steady-state argument the executor and the database/sql driver make.
-type rowEncoder struct {
-	values []byte
-	spans  []int32
+// columnsHaveFixedWireWidth reports whether every column in cols has a tiny
+// fixed maximum wire encoding (int8 <= 20 bytes, bool = 1 byte), making it
+// mathematically impossible for any row to exceed maxDataRowBytes.
+func columnsHaveFixedWireWidth(cols []column) bool {
+	for i := range cols {
+		switch cols[i].typ.oid {
+		case oidInt8, oidBool:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
-// nullSpan marks a column that is SQL NULL, which the protocol encodes as a
-// length of -1 and no bytes. It is a sentinel in the span list rather than a
-// parallel bool slice because -1 is already the wire's own spelling for it.
-const nullSpan = int32(-1)
+// A rowEncoder encodes DataRow messages directly into the session writer's
+// scratch buffer, backpatching each 4-byte field length and the 4-byte message
+// length in place without an intermediate per-row copy.
+type rowEncoder struct{}
 
-// row writes one DataRow.
-func (e *rowEncoder) row(w *writer, cells []query.Cell, cols []column, formats []int16) error {
-	e.values = e.values[:0]
-	e.spans = e.spans[:0]
+// appendDataRow appends one complete msgDataRow frame directly onto dst,
+// backpatching the 4-byte field lengths and the 4-byte message length in place.
+// On any error dst is returned truncated back to its original length so no
+// partial DataRow ever enters the buffer.
+func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int16) ([]byte, error) {
+	msgStart := len(dst)
 	if len(cells) != len(cols) {
-		return newError(sqlstateInternalError,
+		return dst, newError(sqlstateInternalError,
 			"the executor returned a row whose width does not match its result schema")
 	}
 	if len(cells) > maxResultColumns {
-		return newError(sqlstateProgramLimitExceeded,
+		return dst, newError(sqlstateProgramLimitExceeded,
 			"a result row has too many columns for the PostgreSQL protocol boundary")
 	}
 	// The body begins with the column count and one length word per column.
@@ -424,42 +427,49 @@ func (e *rowEncoder) row(w *writer, cells []query.Cell, cols []column, formats [
 	// must not amplify a tiny SELECT into an unbounded backend allocation.
 	framing := 2 + 4*len(cells)
 	if framing > maxDataRowBytes {
-		return newError(sqlstateProgramLimitExceeded,
+		return dst, newError(sqlstateProgramLimitExceeded,
 			"a result row has too many columns for the PostgreSQL message bound")
 	}
+	rem := maxDataRowBytes - framing
+	dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(len(cells)>>8), byte(len(cells)))
 	for i := range cells {
 		if cells[i].IsNull() {
-			e.spans = append(e.spans, nullSpan)
+			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
 			continue
 		}
-		if payload := cells[i].Payload(); len(payload) > maxDataRowBytes-framing-len(e.values) {
-			return newError(sqlstateProgramLimitExceeded,
+		if payload := cells[i].Payload(); len(payload) > rem {
+			return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
 				"a result row exceeds the PostgreSQL message bound")
 		}
+		lenPos := len(dst)
+		dst = append(dst, 0, 0, 0, 0)
+		valStart := len(dst)
 		var err error
-		e.values, err = appendCell(e.values, cells[i], cols[i].typ, formatFor(formats, i))
+		dst, err = appendCell(dst, cells[i], cols[i].typ, formatFor(formats, i))
 		if err != nil {
-			return err
+			return dst[:msgStart], err
 		}
-		if len(e.values) > maxDataRowBytes-framing {
-			return newError(sqlstateProgramLimitExceeded,
+		valLen := len(dst) - valStart
+		if valLen > rem {
+			return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
 				"a result row exceeds the PostgreSQL message bound")
 		}
-		e.spans = append(e.spans, int32(len(e.values)))
+		rem -= valLen
+		binary.BigEndian.PutUint32(dst[lenPos:valStart], uint32(valLen))
 	}
-	w.begin(msgDataRow)
-	w.int16(len(cells))
-	prev := int32(0)
-	for _, end := range e.spans {
-		if end == nullSpan {
-			w.int32(-1)
-			continue
-		}
-		w.int32(end - prev)
-		w.raw(e.values[prev:end])
-		prev = end
+	binary.BigEndian.PutUint32(dst[msgStart+1:msgStart+5], uint32(len(dst)-msgStart-1))
+	return dst, nil
+}
+
+// row writes one DataRow directly into w.buf and hands it to the buffered writer.
+func (e *rowEncoder) row(w *writer, cells []query.Cell, cols []column, formats []int16) error {
+	buf, err := appendDataRow(w.buf[:0], cells, cols, formats)
+	if err != nil {
+		w.buf = buf[:0]
+		return err
 	}
-	w.end()
+	w.buf = buf
+	w.write(w.buf)
 	return nil
 }
 

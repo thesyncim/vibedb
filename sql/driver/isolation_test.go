@@ -263,7 +263,7 @@ func TestCatalogLayoutEpochAdvancesForEveryLayoutKind(t *testing.T) {
 	epoch := func() *catalogLayoutEpoch {
 		connection.db.mu.RLock()
 		defer connection.db.mu.RUnlock()
-		return connection.db.layoutEpoch
+		return connection.db.layoutEpoch.Load()
 	}
 	previous := epoch()
 	publish := func(name, statement string, args []sqldriver.NamedValue) {

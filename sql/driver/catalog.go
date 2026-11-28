@@ -302,6 +302,7 @@ type database struct {
 	catalogFencePending  bool
 	tableDirFencePending bool
 	closed               bool
+	closedAtomic         atomic.Bool
 	closeDone            bool
 	// txnLog is the caller-owned decision log for multi-table commits. Initial
 	// recovery opens the complete hidden+user collection set as one private
@@ -330,9 +331,10 @@ type database struct {
 	// write path is unchanged.
 	cluster *clusterRouting
 	// layoutEpoch changes whenever a retained table, view, or index layout
-	// publication can affect prepared dependency identity. It is protected by
-	// mu and deliberately independent of durable data generations.
-	layoutEpoch *catalogLayoutEpoch
+	// publication can affect prepared dependency identity. Published atomically
+	// under mu via copy-on-publish so lock-free readers (LayoutCurrent,
+	// ReusableForParse, READ COMMITTED beginTx) can load it without db.mu.
+	layoutEpoch atomic.Pointer[catalogLayoutEpoch]
 	// rbac holds the immutable copy-on-write flattened privilege snapshot for
 	// lock-free O(1), 0-alloc RBAC enforcement on hot read/write paths.
 	rbac atomic.Pointer[rbacSnapshot]
@@ -378,7 +380,7 @@ type database struct {
 }
 
 func (d *database) advanceLayoutEpochLocked() {
-	d.layoutEpoch = newCatalogLayoutEpoch(d.tables, d.catalog.Views)
+	d.layoutEpoch.Store(newCatalogLayoutEpoch(d.tables, d.catalog.Views))
 }
 
 func openDatabase(path string) (*database, error) {
@@ -419,8 +421,7 @@ func openDatabaseWithShardStorePolicy(
 	d := &database{
 		path: absolute, dataDir: absolute + ".tables", lockFile: lockFile,
 		catalog: catalogFile{Version: catalogVersion, Tables: make(map[string]*tableMeta)},
-		tables:  make(map[string]*table), syncDir: syncDir,
-		layoutEpoch:                newCatalogLayoutEpoch(nil, nil),
+		tables:                     make(map[string]*table), syncDir: syncDir,
 		txnLimits:                  defaultDriverTxnLimits(),
 		replicatedSeedRecovery:     shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
 		replicatedSeedPending:      shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
@@ -433,6 +434,7 @@ func openDatabaseWithShardStorePolicy(
 		schemaCatalogCAS:           shardPolicy.schemaCatalogCAS,
 		schemaSourceRecovery:       shardPolicy.schemaSourceRecovery,
 	}
+	d.layoutEpoch.Store(newCatalogLayoutEpoch(nil, nil))
 	d.catalog.Views = make(map[string]*viewMeta)
 	d.catalog.Sequences = make(map[string]*sequenceMeta)
 	d.sequences = make(map[string]*runtimeSequence)
@@ -2310,6 +2312,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		d.checkpointGroup = nil
 	}
 	d.closed = true
+	d.closedAtomic.Store(true)
 	retryable := false
 	if d.replicatedApplyCollection != nil {
 		closeErr, completed := d.collectionCloseState(d.replicatedApplyCollection)

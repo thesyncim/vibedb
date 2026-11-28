@@ -129,7 +129,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 		conn:        &reader.conn,
 		readOnly:    true,
 		isolation:   IsolationRepeatableRead,
-		layoutEpoch: a.database.layoutEpoch,
+		layoutEpoch: a.database.layoutEpoch.Load(),
 		tables:      map[string]*txTable{state.name: state},
 	}
 	transaction.views = transaction.layoutEpoch.views
@@ -217,11 +217,12 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: live replicated relation metadata differs", ErrReplicatedApplyMismatch)
 	}
-	if a.database.layoutEpoch == nil {
+	epoch := a.database.layoutEpoch.Load()
+	if epoch == nil {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: live catalog layout is unavailable", ErrReplicatedApplyMismatch)
 	}
-	layout, ok := a.database.layoutEpoch.tables[base.UserTable]
+	layout, ok := epoch.tables[base.UserTable]
 	if !ok || layout.incarnation != table || layout.primaryKey != base.UserPrimaryKey ||
 		layout.schema != table.schema {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},

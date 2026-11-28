@@ -134,7 +134,7 @@ func TestReplicatedReadReusePublicationBetweenLookupAndAttach(t *testing.T) {
 			ctx := &readReuseReviewContext{Context: context.Background(), once: func() {
 				core := f.claim.database
 				core.mu.Lock()
-				core.layoutEpoch = newCatalogLayoutEpoch(core.tables, core.catalog.Views)
+				core.layoutEpoch.Store(newCatalogLayoutEpoch(core.tables, core.catalog.Views))
 				core.mu.Unlock()
 			}}
 			lease, err := f.claim.AcquireReplicatedDataRead(ctx, &f.cut, replicatedReadReuseScoreSQL, params, false, replicatedReadReuseOptions())

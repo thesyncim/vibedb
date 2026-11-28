@@ -149,7 +149,7 @@ type session struct {
 	// in flight at once on one connection instead of serializing one at a time
 	// behind the read loop. directCreated bounds total pool membership;
 	// directPending is the ordered, not-yet-answered queue for this connection.
-	directPool    chan BackendSession
+	directPool    chan *directPooledSession
 	directCreated int
 	directPending []*pendingDirectExec
 	activeRoleSet bool
@@ -198,17 +198,115 @@ const (
 	pendingDirectReadyForQuery
 )
 
+// directPreparedCacheMaxEntries bounds the per-pooled-session prepared
+// statement cache for pipelined async DML writes.
+const directPreparedCacheMaxEntries = 32
+
+// directPooledSession pairs one borrowed BackendSession with a small FIFO
+// cache of prepared statements validated by BackendStatementParseReuser
+// (layoutEpoch). Each pooled session is owned by at most one goroutine at a
+// time, so its cache needs no lock.
+type directPooledSession struct {
+	sess  BackendSession
+	cache map[string]BackendStatement
+	order []string
+}
+
+func (p *directPooledSession) getOrPrepare(ctx context.Context, text string) (st BackendStatement, cached bool, err error) {
+	if p.cache != nil {
+		if existing, ok := p.cache[text]; ok {
+			if reuser, ok := existing.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
+				return existing, true, nil
+			}
+			p.evict(text)
+		}
+	}
+	st, err = p.sess.Prepare(ctx, text)
+	if err != nil {
+		return nil, false, err
+	}
+	if reuser, ok := st.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
+		p.store(text, st)
+		return st, true, nil
+	}
+	return st, false, nil
+}
+
+func (p *directPooledSession) store(text string, st BackendStatement) {
+	if p.cache == nil {
+		p.cache = make(map[string]BackendStatement, 8)
+	}
+	if _, exists := p.cache[text]; exists {
+		p.evict(text)
+	}
+	for len(p.order) >= directPreparedCacheMaxEntries && len(p.order) > 0 {
+		victim := p.order[0]
+		copy(p.order, p.order[1:])
+		p.order[len(p.order)-1] = ""
+		p.order = p.order[:len(p.order)-1]
+		if old, ok := p.cache[victim]; ok {
+			_ = old.Close()
+			delete(p.cache, victim)
+		}
+	}
+	p.cache[text] = st
+	p.order = append(p.order, text)
+}
+
+func (p *directPooledSession) evict(text string) {
+	if p.cache == nil {
+		return
+	}
+	if old, ok := p.cache[text]; ok {
+		_ = old.Close()
+		delete(p.cache, text)
+		for i, k := range p.order {
+			if k == text {
+				copy(p.order[i:], p.order[i+1:])
+				p.order[len(p.order)-1] = ""
+				p.order = p.order[:len(p.order)-1]
+				break
+			}
+		}
+	}
+}
+
+func (p *directPooledSession) clearCache() {
+	if p == nil {
+		return
+	}
+	for k, st := range p.cache {
+		_ = st.Close()
+		delete(p.cache, k)
+	}
+	clear(p.order)
+	p.order = p.order[:0]
+}
+
+func (p *directPooledSession) close() error {
+	if p == nil {
+		return nil
+	}
+	p.clearCache()
+	p.cache = nil
+	p.order = nil
+	if p.sess != nil {
+		return p.sess.Close()
+	}
+	return nil
+}
+
 // pendingDirectExec is one queued, not-yet-written response for a
 // direct-pipeline-deferred statement, answered in submission order by
 // drainDirectPending.
 type pendingDirectExec struct {
 	kind pendingDirectKind
-	// done, sess, text, tag, and err apply only to pendingDirectExecResult.
-	done chan struct{}
-	sess BackendSession
-	text string
-	tag  string
-	err  error
+	// done, pooled, text, tag, and err apply only to pendingDirectExecResult.
+	done   chan struct{}
+	pooled *directPooledSession
+	text   string
+	tag    string
+	err    error
 	// txStatus applies only to pendingDirectReadyForQuery.
 	txStatus byte
 }
@@ -356,6 +454,7 @@ type portal struct {
 	// state tracks the portal's explicit execution lifecycle; row is the next
 	// row ordinal sent.
 	state         portalState
+	rowsVerified  bool
 	row           int
 	execStart     time.Time
 	runtime       BackendRows
@@ -392,6 +491,7 @@ func (p *portal) resetForBind(name string, stmt *prepared) {
 	p.stmt = stmt
 	p.retainedBytes = 0
 	p.state = portalBound
+	p.rowsVerified = false
 	p.row = 0
 }
 
@@ -622,13 +722,18 @@ func (s *session) release() {
 	// retains the request for automatic recovery" outcome-unknown contract).
 	// Wait so every borrowed BackendSession can be closed below, not leaked.
 	for _, pending := range s.directPending {
-		<-pending.done
+		if pending.done != nil {
+			<-pending.done
+		}
+		if pending.pooled != nil {
+			_ = pending.pooled.close()
+		}
 	}
 	s.directPending = nil
 	if s.directPool != nil {
 		close(s.directPool)
 		for pooled := range s.directPool {
-			_ = pooled.Close()
+			_ = pooled.close()
 		}
 		s.directPool = nil
 	}
@@ -2218,13 +2323,13 @@ func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
 // means the pool is at capacity; the caller falls back to the ordinary
 // synchronous path rather than wait, so a single connection never queues more
 // concurrent direct writes than the backend provisioned lanes for.
-func (s *session) acquireDirectSession() (BackendSession, error) {
+func (s *session) acquireDirectSession() (*directPooledSession, error) {
 	if s.directPool == nil {
-		s.directPool = make(chan BackendSession, directPipelineDepth)
+		s.directPool = make(chan *directPooledSession, directPipelineDepth)
 	}
 	select {
-	case sess := <-s.directPool:
-		return sess, nil
+	case pooled := <-s.directPool:
+		return pooled, nil
 	default:
 	}
 	if s.directCreated >= directPipelineDepth {
@@ -2235,7 +2340,7 @@ func (s *session) acquireDirectSession() (BackendSession, error) {
 		return nil, err
 	}
 	s.directCreated++
-	return sess, nil
+	return &directPooledSession{sess: sess}, nil
 }
 
 // executeRuntimeExecAsync submits an eligible autocommit mutation on a
@@ -2269,11 +2374,11 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	if s.takeCancel() {
 		return true, s.queryCanceledError()
 	}
-	sess, err := s.acquireDirectSession()
+	pooled, err := s.acquireDirectSession()
 	if err != nil {
 		return true, err
 	}
-	if sess == nil {
+	if pooled == nil {
 		if err := s.drainDirectPendingIfAny(); err != nil {
 			return true, err
 		}
@@ -2286,7 +2391,7 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	// stmt.sql is the original client text, kept only for error messages.
 	text, kind := stmt.lowered, stmt.runtime.Kind()
 	rawSQL, srv, dbName, userName := stmt.sql, s.server, s.database, s.user
-	pending := &pendingDirectExec{kind: pendingDirectExecResult, done: make(chan struct{}), sess: sess, text: rawSQL}
+	pending := &pendingDirectExec{kind: pendingDirectExecResult, done: make(chan struct{}), pooled: pooled, text: rawSQL}
 	go func() {
 		defer close(pending.done)
 		execStart := time.Now()
@@ -2296,21 +2401,43 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 		// serialization_failure, guarantees nothing was applied. The
 		// single-lane synchronous path never had a concurrent lane to lose
 		// that race against, so it never needed to retry; concurrent lanes
-		// do. Re-preparing (not just re-executing) gets a fresh plan against
-		// current catalog state for each attempt.
+		// do. On attempt 0 we reuse the pooled session's cached preparation
+		// when ReusableForParse() (layoutEpoch) still holds; retries evict
+		// and re-prepare fresh against current catalog state.
 		const maxSerializationRetries = 8
 		for attempt := 0; ; attempt++ {
-			prepared, prepErr := sess.Prepare(context.Background(), text)
+			var (
+				prepared BackendStatement
+				cached   bool
+				prepErr  error
+			)
+			if attempt == 0 {
+				prepared, cached, prepErr = pooled.getOrPrepare(context.Background(), text)
+			} else {
+				pooled.evict(text)
+				prepared, prepErr = pooled.sess.Prepare(context.Background(), text)
+			}
 			if prepErr != nil {
 				pending.err = prepErr
 				return
 			}
 			result, execErr := prepared.Exec(context.Background(), args)
-			_ = prepared.Close()
 			if execErr == nil {
+				if !cached {
+					if reuser, ok := prepared.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
+						pooled.store(text, prepared)
+					} else {
+						_ = prepared.Close()
+					}
+				}
 				srv.recordStatementStat(dbName, userName, rawSQL, time.Since(execStart), result.RowsAffected)
 				pending.tag = runtimeCommandTag(kind, result.RowsAffected)
 				return
+			}
+			if cached {
+				pooled.evict(text)
+			} else {
+				_ = prepared.Close()
 			}
 			if pg, ok := classifiedProtocolError(asPGErrorIn(execErr, text)); ok &&
 				pg.code == sqlstateSerializationFailure && attempt < maxSerializationRetries {
@@ -2487,7 +2614,7 @@ func (s *session) drainDirectPending() error {
 			s.w.noData()
 		case pendingDirectExecResult:
 			<-item.done
-			s.directPool <- item.sess
+			s.directPool <- item.pooled
 			if item.err != nil {
 				pg, ok := classifiedProtocolError(asPGErrorIn(item.err, item.text))
 				if !ok {
@@ -2640,35 +2767,101 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 		// Resuming a suspended runtime portal.
 	}
 
+	const dataRowStageFlushBytes = retainedBuffer
+
+	staging := !p.rowsVerified
+	if staging {
+		s.w.buf = s.w.buf[:0]
+	}
 	sent := 0
 	for p.runtime.Next() {
 		if s.takeCancel() {
+			if staging {
+				s.w.buf = s.w.buf[:0]
+			}
 			cancelPortal(p)
 			return s.queryCanceledError()
 		}
 		cells := s.rowCellsRuntime(&p.runtime, len(p.stmt.cols))
-		if err := s.rows.row(s.w, cells, p.stmt.cols, p.formats); err != nil {
-			cancelPortal(p)
-			return err
+		if staging {
+			var err error
+			s.w.buf, err = appendDataRow(s.w.buf, cells, p.stmt.cols, p.formats)
+			if err != nil {
+				s.w.buf = s.w.buf[:0]
+				cancelPortal(p)
+				return err
+			}
+		} else {
+			if err := s.rows.row(s.w, cells, p.stmt.cols, p.formats); err != nil {
+				cancelPortal(p)
+				return err
+			}
 		}
 		sent++
 		p.row++
 		if s.takeCancel() {
+			if staging {
+				s.w.buf = s.w.buf[:0]
+			}
 			cancelPortal(p)
 			return s.queryCanceledError()
 		}
 		if limit > 0 && int32(sent) >= limit {
+			if staging {
+				if !columnsHaveFixedWireWidth(p.stmt.cols) {
+					if snap := p.runtime.Snapshot(); snap.Next() {
+						if err := checkDataRows(p.runtime.Snapshot(), p.stmt.cols, p.formats); err != nil {
+							s.w.buf = s.w.buf[:0]
+							cancelPortal(p)
+							return err
+						}
+					}
+				}
+				p.rowsVerified = true
+				if len(s.w.buf) > 0 {
+					s.w.write(s.w.buf)
+					s.w.buf = s.w.buf[:0]
+				}
+			}
 			s.w.portalSuspended()
 			return nil
 		}
+		if staging && len(s.w.buf) >= dataRowStageFlushBytes {
+			if !columnsHaveFixedWireWidth(p.stmt.cols) {
+				if snap := p.runtime.Snapshot(); snap.Next() {
+					if err := checkDataRows(p.runtime.Snapshot(), p.stmt.cols, p.formats); err != nil {
+						s.w.buf = s.w.buf[:0]
+						cancelPortal(p)
+						return err
+					}
+				}
+			}
+			p.rowsVerified = true
+			staging = false
+			s.w.write(s.w.buf)
+			s.w.buf = s.w.buf[:0]
+		}
 	}
 	if s.takeCancel() {
+		if staging {
+			s.w.buf = s.w.buf[:0]
+		}
 		cancelPortal(p)
 		return s.queryCanceledError()
 	}
 	p.state = portalExhausted
 	if err := p.runtime.Close(); err != nil {
+		if staging {
+			s.w.buf = s.w.buf[:0]
+		}
 		return asPGErrorIn(err, p.stmt.sql)
+	}
+	if staging {
+		p.rowsVerified = true
+		if len(s.w.buf) > 0 {
+			s.w.write(s.w.buf)
+			s.w.buf = s.w.buf[:0]
+		}
 	}
 	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(p.execStart), int64(p.row))
 	if kind == sqlast.KindSelect {
@@ -2681,13 +2874,18 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 
 func (s *session) startRuntime(p *portal) error {
 	s.invalidateRuntimePortals(p)
+	if len(p.stmt.cols) > maxResultColumns {
+		return newError(sqlstateProgramLimitExceeded,
+			"a result row has too many columns for the PostgreSQL protocol boundary")
+	}
+	if 2+4*len(p.stmt.cols) > maxDataRowBytes {
+		return newError(sqlstateProgramLimitExceeded,
+			"a result row has too many columns for the PostgreSQL message bound")
+	}
 	if err := p.stmt.runtime.QueryInto(p.operationContext(), p.args, &p.runtime); err != nil {
 		return err
 	}
-	if err := checkDataRows(p.runtime.Snapshot(), p.stmt.cols, p.formats); err != nil {
-		_ = p.runtime.Close()
-		return err
-	}
+	p.rowsVerified = false
 	p.state = portalActiveRuntime
 	return nil
 }
@@ -2749,7 +2947,24 @@ func (s *session) discardAll() {
 	s.statementBytes = 0
 	s.statementBindBytes = 0
 	s.clearSimpleCache()
+	s.clearDirectPoolCaches()
 	s.unlistenAll()
+}
+
+func (s *session) clearDirectPoolCaches() {
+	if s.directPool == nil {
+		return
+	}
+	n := len(s.directPool)
+	for i := 0; i < n; i++ {
+		select {
+		case pooled := <-s.directPool:
+			pooled.clearCache()
+			s.directPool <- pooled
+		default:
+			return
+		}
+	}
 }
 
 // applySet assigns or resets a run-time parameter, announcing the change when

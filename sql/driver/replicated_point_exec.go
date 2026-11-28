@@ -78,7 +78,7 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	p.key = append(p.key[:0], key...)
 	p.raw = append(p.raw[:0], raw...)
 	p.found, p.table, p.path = found, reader.pointProof.base.UserTable, reader.pointProof.base.UserPrimaryKey
-	p.maxKeyBytes, p.layout = layout.limits.MaxKeyBytes, layoutIdentityToken(a.database.layoutEpoch)
+	p.maxKeyBytes, p.layout = layout.limits.MaxKeyBytes, layoutIdentityToken(a.database.layoutEpoch.Load())
 	reader.conn.pointRead = p
 	reader.conn.exec.Options = options
 	reader.session.state = SessionIdle

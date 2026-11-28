@@ -976,7 +976,7 @@ func (a *ReplicatedApply) readReuseKey(
 	if base == nil {
 		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 	}
-	if relation == 0 || layoutIdentityToken(a.database.layoutEpoch) == nil {
+	if relation == 0 || layoutIdentityToken(a.database.layoutEpoch.Load()) == nil {
 		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 	}
 	var table *table
@@ -1004,7 +1004,7 @@ func (a *ReplicatedApply) readReuseKey(
 		relation: relation, primaryPath: primaryPath,
 		schemaGeneration: uint64(base.Binding.Authority.SchemaGeneration),
 		allocationGen:    uint64(base.Binding.AllocationGeneration),
-		layoutToken:      layoutIdentityToken(a.database.layoutEpoch),
+		layoutToken:      layoutIdentityToken(a.database.layoutEpoch.Load()),
 		manifestDigest:   manifest,
 	}, nil
 }
@@ -1021,7 +1021,7 @@ func (a *ReplicatedApply) readReuseDataKey(
 		return replicatedReadReuseKey{}, err
 	}
 	base := a.database.catalog.ReplicatedShardStore
-	if base == nil || layoutIdentityToken(a.database.layoutEpoch) == nil {
+	if base == nil || layoutIdentityToken(a.database.layoutEpoch.Load()) == nil {
 		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
 	}
 	var relation replication.RelationID
@@ -1050,7 +1050,7 @@ func (a *ReplicatedApply) readReuseDataKey(
 		relation: relation, primaryPath: primaryPath,
 		schemaGeneration: uint64(base.Binding.Authority.SchemaGeneration),
 		allocationGen:    uint64(base.Binding.AllocationGeneration),
-		layoutToken:      layoutIdentityToken(a.database.layoutEpoch),
+		layoutToken:      layoutIdentityToken(a.database.layoutEpoch.Load()),
 		manifestDigest:   manifest,
 	}, nil
 }
@@ -1083,7 +1083,7 @@ func (a *ReplicatedApply) bindReplicatedReadReuseKey(
 		return key, err
 	}
 	base := a.database.catalog.ReplicatedShardStore
-	if base == nil || layoutIdentityToken(a.database.layoutEpoch) != key.layoutToken ||
+	if base == nil || layoutIdentityToken(a.database.layoutEpoch.Load()) != key.layoutToken ||
 		uint64(base.Binding.Authority.SchemaGeneration) != key.schemaGeneration ||
 		uint64(base.Binding.AllocationGeneration) != key.allocationGen ||
 		key.relation == 0 || int(key.relation) > len(base.Relations) ||
