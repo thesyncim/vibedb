@@ -54,6 +54,20 @@ import (
 // convert in place, but capability selection remains a backend property fixed
 // at compile time, so each concrete entry point states its own and the compiler
 // checks the claim.
+type prefixRangeIndexSource interface {
+	AppendIndexPrefixCandidateMasks(
+		dst []store.Mask,
+		name string,
+		prefix ...vibejson.Index,
+	) ([]store.Mask, bool, error)
+	AppendIndexPrefixRangeCandidateMasks(
+		dst []store.Mask,
+		name string,
+		prefix []vibejson.Index,
+		span store.IndexRange,
+	) ([]store.Mask, bool, error)
+}
+
 type sourceCaps struct {
 	// live is the heap snapshot's own live-row universe, held concrete
 	// rather than as a LiveMaskSource interface: boxing the Snapshot value
@@ -62,9 +76,10 @@ type sourceCaps struct {
 	// deliberately declines it — materializing that universe needs real
 	// page I/O). hasLive distinguishes a provided universe from the zero
 	// caps a durable source passes.
-	live    store.Snapshot
-	hasLive bool
-	ranges  store.RangeIndexSource
+	live         store.Snapshot
+	hasLive      bool
+	ranges       store.RangeIndexSource
+	prefixRanges prefixRangeIndexSource
 }
 
 func snapshotCandidateMasks[S store.IndexSource](p *plan, snapshot S, caps sourceCaps, w *Workspace, requireExact bool) ([]store.Mask, bool, error) {
@@ -298,15 +313,99 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 	}
 }
 
+type compoundPlan struct {
+	index     store.IndexInfo
+	prefixLen int
+	eqLeaves  [store.MaxIndexColumns]*compiledPredicate
+	span      store.IndexRange
+	hasRange  bool
+	fullExact bool
+}
+
+func compoundPlanTier(plan compoundPlan) int {
+	switch {
+	case plan.hasRange && plan.span.HasLower && plan.span.HasUpper:
+		return 3
+	case plan.hasRange:
+		return 2
+	case plan.fullExact:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func betterCompoundPlan(cand, best compoundPlan) bool {
+	if best.index.ColumnCount == 0 {
+		return true
+	}
+	if cand.prefixLen != best.prefixLen {
+		return cand.prefixLen > best.prefixLen
+	}
+	candTier, bestTier := compoundPlanTier(cand), compoundPlanTier(best)
+	if candTier != bestTier {
+		return candTier > bestTier
+	}
+	return cand.index.ColumnCount < best.index.ColumnCount
+}
+
 func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
+	if p.hasEmptyConjunct(w) {
+		return nil, true, true, nil
+	}
+
 	var acc []store.Mask
 	have := false
 	allExact := true
+
+	var compound compoundPlan
+	haveCompound := false
+	allowPrefixRange := !requireExact && caps.prefixRanges != nil
+	if plan, ok := p.bestCompoundPlanInto(paths, indexes, w, allowPrefixRange, &w.needleScratch); ok {
+		compoundMasks := w.nextStoreMasks()
+		var bounded bool
+		var err error
+		switch {
+		case plan.fullExact:
+			if requireExact {
+				compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+			} else {
+				compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...)
+			}
+			bounded = true
+		case plan.hasRange:
+			var prefix []vibejson.Index
+			if plan.prefixLen > 0 {
+				prefix = w.needleScratch[:plan.prefixLen]
+			}
+			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixRangeCandidateMasks(
+				compoundMasks, plan.index.Name, prefix, plan.span,
+			)
+		default:
+			compoundMasks, bounded, err = caps.prefixRanges.AppendIndexPrefixCandidateMasks(
+				compoundMasks, plan.index.Name, w.needleScratch[:plan.prefixLen]...,
+			)
+		}
+		if err != nil {
+			return nil, false, false, err
+		}
+		if bounded {
+			w.storeIndexProbes++
+			w.keepStoreMasks(compoundMasks)
+			acc, have = compoundMasks, true
+			haveCompound = true
+			compound = plan
+			allExact = plan.fullExact && requireExact
+		} else {
+			allExact = false
+		}
+	}
+
 	var rangePath string
 	haveRange := false
 	if !requireExact && caps.ranges != nil {
 		if index, span, ok := p.bestRangeIndex(
-			paths, indexes, w,
+			paths, indexes, w, compound, haveCompound,
 		); ok {
 			candidate := w.nextStoreMasks()
 			var bounded bool
@@ -320,42 +419,72 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 			if bounded {
 				w.storeIndexProbes++
 				w.keepStoreMasks(candidate)
-				acc, have = candidate, true
+				if have {
+					acc = intersectStoreMasks(w.nextStoreMasks(), acc, candidate)
+					w.keepStoreMasks(acc)
+				} else {
+					acc, have = candidate, true
+				}
 				allExact = false
 				rangePath, haveRange = index.Columns[0], true
 			}
 		}
 	}
-	var compound store.IndexInfo
-	if index, count, ok := p.bestCompoundIndexInto(paths, indexes, w, &w.needleScratch); ok {
-		compound = index
-		compoundMasks := w.nextStoreMasks()
-		var err error
-		if requireExact {
-			compoundMasks, err = snapshot.AppendIndexMasks(compoundMasks, index.Name, w.needleScratch[:count]...)
-		} else {
-			compoundMasks, err = snapshot.AppendIndexCandidateMasks(compoundMasks, index.Name, w.needleScratch[:count]...)
-		}
-		if err != nil {
-			return nil, false, false, err
-		}
-		w.storeIndexProbes++
-		w.keepStoreMasks(compoundMasks)
-		if have {
-			acc = intersectStoreMasks(w.nextStoreMasks(), acc, compoundMasks)
-			w.keepStoreMasks(acc)
-		} else {
-			acc, have = compoundMasks, true
-		}
-		allExact = allExact && requireExact
+
+	var err error
+	acc, have, allExact, err = evalAndLeaves(
+		p, snapshot, caps, paths, indexes, w, requireExact,
+		compound, haveCompound, rangePath, haveRange,
+		acc, have, allExact,
+	)
+	if err != nil {
+		return nil, false, false, err
 	}
+	if !have {
+		return nil, false, false, nil
+	}
+	return acc, true, allExact, nil
+}
+
+func evalAndLeaves[S store.IndexSource](
+	p *compiledPredicate,
+	snapshot S,
+	caps sourceCaps,
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+	requireExact bool,
+	compound compoundPlan,
+	haveCompound bool,
+	rangePath string,
+	haveRange bool,
+	acc []store.Mask,
+	have bool,
+	allExact bool,
+) ([]store.Mask, bool, bool, error) {
 	for _, kid := range p.kids {
-		if haveRange && kid != nil &&
-			(kid.kind == predCmp || kid.kind == predCmpBound) &&
-			orderedRangeOp(kid.op) && kid.indexPath(paths) == rangePath {
+		if kid == nil {
 			continue
 		}
-		if kid.coveredEquality(paths, compound) {
+		if kid.kind == predAnd {
+			var err error
+			acc, have, allExact, err = evalAndLeaves(
+				kid, snapshot, caps, paths, indexes, w, requireExact,
+				compound, haveCompound, rangePath, haveRange,
+				acc, have, allExact,
+			)
+			if err != nil {
+				return nil, false, false, err
+			}
+			continue
+		}
+		if haveRange && (kid.kind == predCmp || kid.kind == predCmpBound) &&
+			orderedRangeOp(kid.op) && kid.indexPath(paths) == rangePath {
+			if _, present, bindable := kid.comparisonNeedle(w); bindable && present {
+				continue
+			}
+		}
+		if haveCompound && kid.coveredByCompoundPlan(paths, compound, w) {
 			continue
 		}
 		rows, bounded, exact, err := candidatesFor(kid, snapshot, caps, paths, indexes, w, requireExact)
@@ -374,20 +503,19 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 		acc = intersectStoreMasks(w.nextStoreMasks(), acc, rows)
 		w.keepStoreMasks(acc)
 	}
-	if !have {
-		return nil, false, false, nil
-	}
-	return acc, true, allExact, nil
+	return acc, have, allExact, nil
 }
 
-// bestRangeIndex folds the tightest direct lower and upper conjuncts over one
-// ready single-column index into one physical span. BETWEEN and authored
+// bestRangeIndex folds the tightest lower and upper conjuncts over one ready
+// single-column index into one physical span. BETWEEN and authored
 // `x >= a AND x < b` therefore walk and union the selected term run once,
 // rather than materializing two broad posting unions and intersecting them.
 func (p *compiledPredicate) bestRangeIndex(
 	paths []compiledPath,
 	indexes []store.IndexInfo,
 	w *Workspace,
+	compound compoundPlan,
+	haveCompound bool,
 ) (
 	store.IndexInfo,
 	store.IndexRange,
@@ -401,43 +529,16 @@ func (p *compiledPredicate) bestRangeIndex(
 			index.ColumnCount != 1 {
 			continue
 		}
-		var lower, upper *compiledPredicate
-		var lowerValue, upperValue scalar
-		for _, kid := range p.kids {
-			if kid == nil ||
-				(kid.kind != predCmp && kid.kind != predCmpBound) ||
-				!orderedRangeOp(kid.op) || kid.indexPath(paths) != index.Columns[0] {
-				continue
-			}
-			value, present, bindable := kid.comparisonScalar(w)
-			if !bindable || !present {
-				continue
-			}
-			switch kid.op {
-			case Gt, Ge:
-				if lower == nil || compareScalar(value, lowerValue) > 0 ||
-					compareScalar(value, lowerValue) == 0 && kid.op == Gt && lower.op == Ge {
-					lower, lowerValue = kid, value
-				}
-			case Lt, Le:
-				if upper == nil || compareScalar(value, upperValue) < 0 ||
-					compareScalar(value, upperValue) == 0 && kid.op == Lt && upper.op == Le {
-					upper, upperValue = kid, value
-				}
-			}
-		}
-		if lower == nil || upper == nil {
+		if haveCompound && compound.hasRange &&
+			compound.prefixLen < int(compound.index.ColumnCount) &&
+			compound.index.Columns[compound.prefixLen] == index.Columns[0] {
 			continue
 		}
-		lowerNeedle, lowerPresent, lowerBindable := lower.comparisonNeedle(w)
-		upperNeedle, upperPresent, upperBindable := upper.comparisonNeedle(w)
-		if !lowerBindable || !lowerPresent || !upperBindable || !upperPresent {
+		span, ok := p.findRangeBounds(index.Columns[0], paths, w)
+		if !ok || !span.HasLower || !span.HasUpper {
 			continue
 		}
-		return index, store.IndexRange{
-			Lower: lowerNeedle, HasLower: true, LowerInclusive: lower.op == Ge,
-			Upper: upperNeedle, HasUpper: true, UpperInclusive: upper.op == Le,
-		}, true
+		return index, span, true
 	}
 	return store.IndexInfo{}, store.IndexRange{}, false
 }
@@ -476,6 +577,65 @@ func singleColumnIndex(path string, indexes []store.IndexInfo) (store.IndexInfo,
 		}
 	}
 	return store.IndexInfo{}, false
+}
+
+func (p *compiledPredicate) usesPrefixRangeWorkspace(
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+) bool {
+	if p == nil {
+		return false
+	}
+	switch p.kind {
+	case predCmp, predCmpBound:
+		return orderedRangeOp(p.op)
+	case predContains:
+		return p.containPlan != nil && p.containPlan.usesPrefixRangeWorkspace(paths, indexes, w)
+	case predAnd:
+		var scratch [store.MaxIndexColumns]vibejson.Index
+		if plan, ok := p.bestCompoundPlanInto(paths, indexes, w, true, &scratch); ok && !plan.fullExact {
+			return true
+		}
+		for _, kid := range p.kids {
+			if kid.usesPrefixRangeWorkspace(paths, indexes, w) {
+				return true
+			}
+		}
+		return false
+	case predOr, predNot:
+		for _, kid := range p.kids {
+			if kid.usesPrefixRangeWorkspace(paths, indexes, w) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (p *compiledPredicate) hasEmptyConjunct(w *Workspace) bool {
+	if p == nil {
+		return false
+	}
+	switch p.kind {
+	case predAnd:
+		for _, kid := range p.kids {
+			if kid.hasEmptyConjunct(w) {
+				return true
+			}
+		}
+		return false
+	case predCmp, predCmpBound:
+		_, present, bindable := p.comparisonNeedle(w)
+		return bindable && !present
+	case predIn, predInBound, predSQLInBound:
+		lits, _, bindable := p.membership(w)
+		return bindable && len(lits) == 0
+	default:
+		return false
+	}
 }
 
 // singleColumnTinIndex reports the Ready full-text declaration covering one
@@ -769,7 +929,8 @@ func (p *compiledPredicate) canBoundWithRanges(
 		// stays accurate on the EXPLAIN path too.
 		return singleColumnTinIndex(p.indexPath(paths), indexes)
 	case predAnd:
-		if _, _, ok := p.bestCompoundIndex(paths, indexes, w); ok {
+		var scratch [store.MaxIndexColumns]vibejson.Index
+		if _, ok := p.bestCompoundPlanInto(paths, indexes, w, ranges, &scratch); ok {
 			return true
 		}
 		for _, kid := range p.kids {
@@ -839,9 +1000,9 @@ func (p *compiledPredicate) canAnswerExactly(paths []compiledPath, indexes []sto
 		if len(p.kids) == 0 {
 			return false
 		}
-		compound, _, _ := p.bestCompoundIndex(paths, indexes, w)
+		compound, eqLeaves, _ := p.bestCompoundIndex(paths, indexes, w)
 		for _, kid := range p.kids {
-			if kid.coveredEquality(paths, compound) {
+			if kid.coveredEquality(eqLeaves, int(compound.ColumnCount)) {
 				continue
 			}
 			if !kid.canAnswerExactly(paths, indexes, w) {
@@ -893,10 +1054,10 @@ func (p *compiledPredicate) maxExactProbeColumns(
 		}
 		return p.containPlan.maxExactProbeColumns(paths, indexes, w)
 	case predAnd:
-		compound, _, _ := p.bestCompoundIndex(paths, indexes, w)
+		compound, eqLeaves, _ := p.bestCompoundIndex(paths, indexes, w)
 		width := int(compound.ColumnCount)
 		for _, kid := range p.kids {
-			if kid.coveredEquality(paths, compound) {
+			if kid.coveredEquality(eqLeaves, int(compound.ColumnCount)) {
 				continue
 			}
 			width = max(
@@ -919,76 +1080,330 @@ func (p *compiledPredicate) maxExactProbeColumns(
 	}
 }
 
-func (p *compiledPredicate) coveredEquality(paths []compiledPath, compound store.IndexInfo) bool {
-	if compound.ColumnCount < 2 ||
-		(p.kind != predCmp && p.kind != predCmpBound) || p.op != Eq {
+func (p *compiledPredicate) coveredByCompoundPlan(
+	paths []compiledPath,
+	plan compoundPlan,
+	w *Workspace,
+) bool {
+	if p == nil || (p.kind != predCmp && p.kind != predCmpBound) {
 		return false
 	}
-	path := p.indexPath(paths)
-	for i := 0; i < int(compound.ColumnCount); i++ {
-		if compound.Columns[i] == path {
+	_, present, bindable := p.comparisonNeedle(w)
+	if !bindable || !present {
+		return false
+	}
+	if p.op == Eq {
+		for i := 0; i < plan.prefixLen; i++ {
+			if plan.eqLeaves[i] == p {
+				return true
+			}
+		}
+		return false
+	}
+	if plan.hasRange && orderedRangeOp(p.op) &&
+		plan.prefixLen < int(plan.index.ColumnCount) &&
+		plan.index.Columns[plan.prefixLen] == p.indexPath(paths) {
+		return true
+	}
+	return false
+}
+
+func (p *compiledPredicate) bestCompoundPlanInto(
+	paths []compiledPath,
+	indexes []store.IndexInfo,
+	w *Workspace,
+	allowPrefixRange bool,
+	dst *[store.MaxIndexColumns]vibejson.Index,
+) (compoundPlan, bool) {
+	var best compoundPlan
+	var bestValues [store.MaxIndexColumns]vibejson.Index
+	for _, index := range indexes {
+		if index.Kind != store.IndexExact || index.State != store.IndexReady || index.ColumnCount < 2 {
+			continue
+		}
+		var values [store.MaxIndexColumns]vibejson.Index
+		var eqLeaves [store.MaxIndexColumns]*compiledPredicate
+		prefixLen := 0
+		for prefixLen < int(index.ColumnCount) {
+			value, leaf, ok := p.findEquality(index.Columns[prefixLen], paths, w)
+			if !ok {
+				break
+			}
+			values[prefixLen] = value
+			eqLeaves[prefixLen] = leaf
+			prefixLen++
+		}
+		fullExact := prefixLen == int(index.ColumnCount)
+		if !allowPrefixRange {
+			if !fullExact {
+				continue
+			}
+			cand := compoundPlan{
+				index:     index,
+				prefixLen: prefixLen,
+				eqLeaves:  eqLeaves,
+				fullExact: true,
+			}
+			if betterCompoundPlan(cand, best) {
+				best, bestValues = cand, values
+			}
+			continue
+		}
+		var span store.IndexRange
+		hasRange := false
+		if !fullExact {
+			span, hasRange = p.findRangeBounds(index.Columns[prefixLen], paths, w)
+			// A lower-bound-only range (>, >= without an upper scalar bound)
+			// accepts JSON containers (arrays/objects) under evalCmp's total
+			// order, but durable exact indexes omit containers. Require an
+			// upper scalar bound so containers are excluded by the predicate.
+			if hasRange && !span.HasUpper {
+				span, hasRange = store.IndexRange{}, false
+			}
+		}
+		if !fullExact {
+			// Soundness gate: durable compound exact indexes omit documents where
+			// any indexed column is missing or non-scalar. Probing a compound
+			// prefix or prefix+range is therefore a valid candidate superset only
+			// when the conjunction guarantees every remaining trailing column is a
+			// present scalar (e.g. prefix equality + range on the last column, or
+			// an IN/equality/range constraint on each trailing column).
+			trailingStart := prefixLen
+			if hasRange {
+				trailingStart++
+			}
+			allTrailingScalar := true
+			for i := trailingStart; i < int(index.ColumnCount); i++ {
+				if !p.requiresPresentScalar(index.Columns[i], paths, w) {
+					allTrailingScalar = false
+					break
+				}
+			}
+			if !allTrailingScalar {
+				continue
+			}
+			switch {
+			case prefixLen >= 2:
+				// Multi-column equality prefix (with or without trailing range).
+			case prefixLen == 1 && hasRange:
+				// Single-column equality prefix plus trailing range.
+			case prefixLen == 1 && !hasRange:
+				// Single-column equality prefix with proven-scalar trailing columns
+				// (e.g. c1 = ? AND c2 IN (...)); defer to a dedicated single-column
+				// index on c1 when one exists.
+				if _, ok := singleColumnIndex(index.Columns[0], indexes); ok {
+					continue
+				}
+			case prefixLen == 0 && hasRange:
+				// Leading-column range on a compound index with proven-scalar
+				// trailing columns; defer to a single-column index on c1 when one exists.
+				if _, ok := singleColumnIndex(index.Columns[0], indexes); ok {
+					continue
+				}
+			default:
+				continue
+			}
+		}
+		cand := compoundPlan{
+			index:     index,
+			prefixLen: prefixLen,
+			eqLeaves:  eqLeaves,
+			span:      span,
+			hasRange:  hasRange,
+			fullExact: fullExact,
+		}
+		if betterCompoundPlan(cand, best) {
+			best, bestValues = cand, values
+		}
+	}
+	if best.index.ColumnCount == 0 {
+		return compoundPlan{}, false
+	}
+	*dst = bestValues
+	return best, true
+}
+
+// requiresPresentScalar reports whether p can only evaluate to true when path
+// is present in the document and holds a scalar value (not missing, array, or
+// object). Compound durable exact indexes omit documents with any missing or
+// non-scalar column, so prefix/range probes are sound only when every
+// unconstrained trailing column satisfies this proof.
+func (p *compiledPredicate) requiresPresentScalar(
+	path string,
+	paths []compiledPath,
+	w *Workspace,
+) bool {
+	if p == nil {
+		return false
+	}
+	switch p.kind {
+	case predCmp, predCmpBound:
+		// Eq, Lt, and Le against a non-NULL scalar are false for missing, null,
+		// and JSON containers (arrays/objects sort above all scalars). Gt and Ge
+		// alone accept containers, so they do not prove a scalar value.
+		if (p.op != Eq && p.op != Lt && p.op != Le) || p.indexPath(paths) != path {
+			return false
+		}
+		_, present, bindable := p.comparisonNeedle(w)
+		return bindable && present
+	case predIn, predInBound, predSQLInBound:
+		if p.indexPath(paths) != path {
+			return false
+		}
+		lits, needles, bindable := p.membership(w)
+		return bindable && len(lits) > 0 && len(needles) == len(lits)
+	case predContains:
+		return p.containPlan != nil && p.containPlan.requiresPresentScalar(path, paths, w)
+	case predAnd:
+		for _, kid := range p.kids {
+			if kid.requiresPresentScalar(path, paths, w) {
+				return true
+			}
+		}
+		return false
+	case predOr:
+		if len(p.kids) == 0 {
+			return false
+		}
+		for _, kid := range p.kids {
+			if !kid.requiresPresentScalar(path, paths, w) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *compiledPredicate) findRangeBounds(
+	path string,
+	paths []compiledPath,
+	w *Workspace,
+) (store.IndexRange, bool) {
+	var lower, upper *compiledPredicate
+	var lowerValue, upperValue scalar
+	p.collectRangeBounds(path, paths, w, &lower, &lowerValue, &upper, &upperValue)
+	if lower == nil && upper == nil {
+		return store.IndexRange{}, false
+	}
+	var span store.IndexRange
+	if lower != nil {
+		needle, present, bindable := lower.comparisonNeedle(w)
+		if !bindable || !present {
+			return store.IndexRange{}, false
+		}
+		span.Lower = needle
+		span.HasLower = true
+		span.LowerInclusive = lower.op == Ge
+	}
+	if upper != nil {
+		needle, present, bindable := upper.comparisonNeedle(w)
+		if !bindable || !present {
+			return store.IndexRange{}, false
+		}
+		span.Upper = needle
+		span.HasUpper = true
+		span.UpperInclusive = upper.op == Le
+	}
+	return span, span.HasLower || span.HasUpper
+}
+
+func (p *compiledPredicate) collectRangeBounds(
+	path string,
+	paths []compiledPath,
+	w *Workspace,
+	lower **compiledPredicate,
+	lowerValue *scalar,
+	upper **compiledPredicate,
+	upperValue *scalar,
+) {
+	if p == nil {
+		return
+	}
+	if p.kind == predAnd {
+		for _, kid := range p.kids {
+			kid.collectRangeBounds(path, paths, w, lower, lowerValue, upper, upperValue)
+		}
+		return
+	}
+	if (p.kind != predCmp && p.kind != predCmpBound) ||
+		!orderedRangeOp(p.op) || p.indexPath(paths) != path {
+		return
+	}
+	if _, present, bindable := p.comparisonNeedle(w); !bindable || !present {
+		return
+	}
+	value, present, bindable := p.comparisonScalar(w)
+	if !bindable || !present {
+		return
+	}
+	switch p.op {
+	case Gt, Ge:
+		if *lower == nil || compareScalar(value, *lowerValue) > 0 ||
+			compareScalar(value, *lowerValue) == 0 && p.op == Gt && (*lower).op == Ge {
+			*lower, *lowerValue = p, value
+		}
+	case Lt, Le:
+		if *upper == nil || compareScalar(value, *upperValue) < 0 ||
+			compareScalar(value, *upperValue) == 0 && p.op == Lt && (*upper).op == Le {
+			*upper, *upperValue = p, value
+		}
+	}
+}
+
+func (p *compiledPredicate) coveredEquality(eqLeaves [store.MaxIndexColumns]*compiledPredicate, count int) bool {
+	if count < 2 || p == nil {
+		return false
+	}
+	for i := 0; i < count; i++ {
+		if eqLeaves[i] == p {
 			return true
 		}
 	}
 	return false
 }
 
-// bestCompoundIndex is the value-returning form used by canBound/
-// canAnswerExactly, which only need the chosen index (or just whether one
-// exists) and never spread the values through a generic variadic call, so
-// the local array it builds is never at risk of the escape this file's
-// header documents.
-func (p *compiledPredicate) bestCompoundIndex(paths []compiledPath, indexes []store.IndexInfo, w *Workspace) (store.IndexInfo, [store.MaxIndexColumns]vibejson.Index, bool) {
+// bestCompoundIndex is the value-returning form used by canAnswerExactly and
+// maxExactProbeColumns, returning the chosen full-arity index and the exact
+// equality leaves that supplied its columns.
+func (p *compiledPredicate) bestCompoundIndex(paths []compiledPath, indexes []store.IndexInfo, w *Workspace) (store.IndexInfo, [store.MaxIndexColumns]*compiledPredicate, bool) {
 	var best store.IndexInfo
-	var bestValues [store.MaxIndexColumns]vibejson.Index
+	var bestLeaves [store.MaxIndexColumns]*compiledPredicate
 	for _, index := range indexes {
 		if index.Kind != store.IndexExact || index.State != store.IndexReady || index.ColumnCount < 2 || index.ColumnCount <= best.ColumnCount {
 			continue
 		}
-		var values [store.MaxIndexColumns]vibejson.Index
+		var leaves [store.MaxIndexColumns]*compiledPredicate
 		matched := true
 		for i := 0; i < int(index.ColumnCount); i++ {
-			value, ok := p.findEquality(index.Columns[i], paths, w)
+			_, leaf, ok := p.findEquality(index.Columns[i], paths, w)
 			if !ok {
 				matched = false
 				break
 			}
-			values[i] = value
+			leaves[i] = leaf
 		}
 		if matched {
-			best, bestValues = index, values
+			best, bestLeaves = index, leaves
 		}
 	}
-	return best, bestValues, best.ColumnCount != 0
+	return best, bestLeaves, best.ColumnCount != 0
 }
 
-// bestCompoundIndexInto is bestCompoundIndex writing into a caller-owned
-// buffer (a Workspace's needleScratch) instead of returning a fresh array —
-// the form the generic andCandidatesFor uses, so its later
-// `dst[:count]...` spread passes an already-existing slice into the
-// store.IndexSource call.
-func (p *compiledPredicate) bestCompoundIndexInto(paths []compiledPath, indexes []store.IndexInfo, w *Workspace, dst *[store.MaxIndexColumns]vibejson.Index) (store.IndexInfo, int, bool) {
-	best, bestValues, ok := p.bestCompoundIndex(paths, indexes, w)
-	if !ok {
-		return best, 0, false
-	}
-	*dst = bestValues
-	return best, int(best.ColumnCount), true
-}
-
-func (p *compiledPredicate) findEquality(path string, paths []compiledPath, w *Workspace) (vibejson.Index, bool) {
+func (p *compiledPredicate) findEquality(path string, paths []compiledPath, w *Workspace) (vibejson.Index, *compiledPredicate, bool) {
 	if (p.kind == predCmp || p.kind == predCmpBound) && p.op == Eq && p.indexPath(paths) == path {
 		value, present, bindable := p.equalityNeedle(w)
-		return value, present && bindable
+		return value, p, present && bindable
 	}
 	if p.kind == predAnd {
 		for _, kid := range p.kids {
-			if value, ok := kid.findEquality(path, paths, w); ok {
-				return value, true
+			if value, leaf, ok := kid.findEquality(path, paths, w); ok {
+				return value, leaf, true
 			}
 		}
 	}
-	return vibejson.Index{}, false
+	return vibejson.Index{}, nil, false
 }
 
 func intersectStoreMasks(dst, a, b []store.Mask) []store.Mask {
