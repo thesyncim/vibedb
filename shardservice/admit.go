@@ -1,16 +1,35 @@
 package shardservice
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 )
 
-// ErrUnsupportedReadPolicy reports a consistency policy the leader-only shard
-// cannot currently prove. Session and stale replica reads remain reserved until
-// requests carry the required session/applied-position metadata.
+// ErrUnsupportedReadPolicy reports a consistency policy the shard cannot honor
+// (for example an unknown ReadPolicy enum value or a stale write).
 var ErrUnsupportedReadPolicy = errors.New("shardservice: unsupported read policy")
+
+// ErrReadCutNotClosed reports a ReadStale (closed-timestamp follower read)
+// whose requested HLC ReadCut exceeds this replica's closed-timestamp watermark,
+// or for which no closed timestamp has been established yet.
+var ErrReadCutNotClosed = errors.New("shardservice: read cut exceeds closed timestamp")
+
+var errReadCutNotClosedAdmission = &AdmissionError{
+	Kind:     ErrorReadCutNotClosed,
+	Message:  ErrReadCutNotClosed.Error(),
+	sentinel: ErrReadCutNotClosed,
+}
+
+var errUnsupportedReadPolicyAdmission = &AdmissionError{
+	Kind:     ErrorUnsupportedReadPolicy,
+	Message:  ErrUnsupportedReadPolicy.Error(),
+	sentinel: ErrUnsupportedReadPolicy,
+}
 
 // Position admission sentinels. These failures are deliberately distinct from
 // routing-version and ownership-epoch refusals: a gateway must not refresh or
@@ -172,21 +191,124 @@ func (o Ownership) Admit(req *ShardRequest) error {
 			sentinel: ErrPositionUnsupported,
 		}
 	}
-	if req.ReadPolicy == ReadSession {
-		return &AdmissionError{
-			Kind:     ErrorPositionUnsupported,
-			Message:  "shardservice: session reads cannot be proved without a replicated apply log and applied position",
-			sentinel: ErrPositionUnsupported,
-		}
-	}
-	if req.ReadPolicy != ReadStrong {
+	if !req.ReadPolicy.valid() {
 		return &AdmissionError{
 			Kind: ErrorUnsupportedReadPolicy,
 			Message: fmt.Sprintf(
-				"shardservice: read policy %s is not supported by a leader-only shard",
+				"shardservice: read policy %s is not supported",
 				req.ReadPolicy),
 			sentinel: ErrUnsupportedReadPolicy,
 		}
 	}
+	if req.ReadPolicy == ReadStale && req.ExecutionMode == ExecutionReadWrite {
+		return &AdmissionError{
+			Kind:     ErrorUnsupportedReadPolicy,
+			Message:  "shardservice: ReadStale is only valid for read-only requests",
+			sentinel: ErrUnsupportedReadPolicy,
+		}
+	}
 	return nil
+}
+
+// ClosedTimestampGroupID derives a deterministic, zero-allocation uint64 key
+// for a Raft group in an hlc.ClosedTimestampTracker.
+func ClosedTimestampGroupID(group raftmember.GroupKey) uint64 {
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	h := offset64
+	mix := func(b []byte) {
+		for _, c := range b {
+			h ^= uint64(c)
+			h *= prime64
+		}
+	}
+	mix(group.ClusterID[:])
+	mix(group.ClusterIncarnation[:])
+	var epoch [8]byte
+	binary.BigEndian.PutUint64(epoch[:], group.TopologyRecoveryEpoch)
+	mix(epoch[:])
+	mix(group.ShardIncarnation[:])
+	mix(group.GroupID[:])
+	return h
+}
+
+// ShardClosedTimestampGroupID derives a deterministic, zero-allocation uint64
+// key for a single-shard Server's Ownership coordinates in a shared
+// hlc.ClosedTimestampTracker so distinct shards never collide on the same
+// AllocationGeneration.
+func ShardClosedTimestampGroupID(cfg Ownership) uint64 {
+	const (
+		offset64 = uint64(14695981039346656037)
+		prime64  = uint64(1099511628211)
+	)
+	h := offset64
+	mixStr := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= prime64
+		}
+		h ^= 0xff
+		h *= prime64
+	}
+	mixStr(string(cfg.Distribution))
+	mixStr(string(cfg.Shard))
+	var gen [8]byte
+	binary.BigEndian.PutUint64(gen[:], uint64(cfg.AllocationGeneration))
+	for _, c := range gen {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+// admitFollowerReadCut validates a ReadStale request against tracker for
+// groupID. On success it returns a zero-uncertainty ClosedReadCut
+// (MaxTS == ReadTS) with zero heap allocations. If no closed timestamp is
+// established or requested exceeds the closed timestamp, it fails closed with
+// ErrorReadCutNotClosed (ErrReadCutNotClosed).
+func admitFollowerReadCut(
+	tracker *hlc.ClosedTimestampTracker,
+	groupID uint64,
+	requested hlc.Timestamp,
+) (hlc.ReadCut, error) {
+	if tracker == nil {
+		return hlc.ReadCut{}, errReadCutNotClosedAdmission
+	}
+	closedTS := tracker.SafeFollowerReadTS(groupID)
+	if closedTS.IsEmpty() {
+		return hlc.ReadCut{}, errReadCutNotClosedAdmission
+	}
+	if requested.IsEmpty() {
+		return hlc.NewClosedReadCut(closedTS), nil
+	}
+	if !requested.LessEq(closedTS) {
+		return hlc.ReadCut{}, errReadCutNotClosedAdmission
+	}
+	return hlc.NewClosedReadCut(requested), nil
+}
+
+// admitSessionReadCut advances clock causally with requested (if non-empty) or
+// mints a fresh local timestamp (if empty), guaranteeing the returned observed
+// timestamp is >= requested and strictly monotonic.
+func admitSessionReadCut(clock *hlc.Clock, requested hlc.Timestamp) (hlc.Timestamp, error) {
+	if clock == nil {
+		return hlc.Timestamp{}, errUnsupportedReadPolicyAdmission
+	}
+	if requested.IsEmpty() {
+		return clock.Now(), nil
+	}
+	obs, err := clock.Update(requested)
+	if err != nil {
+		return hlc.Timestamp{}, &AdmissionError{
+			Kind:     ErrorReadCutNotClosed,
+			Message:  fmt.Sprintf("shardservice: session read cut rejected: %v", err),
+			sentinel: err,
+		}
+	}
+	return obs, nil
 }

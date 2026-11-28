@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -310,6 +311,52 @@ func (c *shardConn) handle(req *ShardRequest, write func(*ShardResponse) error) 
 			return write(ae.Response())
 		}
 		return write(NewErrorResponse(ErrorMalformedRequest, err.Error()))
+	}
+	var observedTS hlc.Timestamp
+	switch req.ReadPolicy {
+	case ReadStale:
+		cut, err := admitFollowerReadCut(c.server.closedTimestamps, c.server.closedGroupID, req.ReadCut)
+		if err != nil {
+			var ae *AdmissionError
+			if errors.As(err, &ae) {
+				return write(ae.Response())
+			}
+			return write(NewErrorResponse(ErrorReadCutNotClosed, err.Error()))
+		}
+		observedTS = cut.ReadTS
+	case ReadSession:
+		obs, err := admitSessionReadCut(c.server.clock, req.ReadCut)
+		if err != nil {
+			var ae *AdmissionError
+			if errors.As(err, &ae) {
+				return write(ae.Response())
+			}
+			return write(NewErrorResponse(ErrorReadCutNotClosed, err.Error()))
+		}
+		observedTS = obs
+	case ReadStrong:
+		if !req.ReadCut.IsEmpty() {
+			obs, err := admitSessionReadCut(c.server.clock, req.ReadCut)
+			if err != nil {
+				var ae *AdmissionError
+				if errors.As(err, &ae) {
+					return write(ae.Response())
+				}
+				return write(NewErrorResponse(ErrorReadCutNotClosed, err.Error()))
+			}
+			observedTS = obs
+		}
+	}
+	if !observedTS.IsEmpty() {
+		baseWrite := write
+		write = func(resp *ShardResponse) error {
+			if resp != nil && resp.Kind != ResponseError &&
+				(resp.Kind != ResponseRowBatch || resp.RowBatch.Final) &&
+				resp.ObservedTimestamp().IsEmpty() {
+				resp.SetObservedTimestamp(observedTS)
+			}
+			return baseWrite(resp)
+		}
 	}
 	if req.Exchange.present() {
 		return write(c.executeExchange(req))

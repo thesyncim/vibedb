@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -344,11 +345,13 @@ type ReadPolicy uint8
 
 const (
 	// ReadStrong serves from the shard leader under its ownership/replication
-	// authority. It is the only policy the current service honors; the zero value is safe.
+	// authority. It is the zero value so callers that omit a policy are strong.
 	ReadStrong ReadPolicy = iota
-	// ReadSession is reserved and refused; no session-read serving path exists.
+	// ReadSession serves causal session-consistent reads at or after the
+	// request's HLC ReadCut, advancing the shard's HLC causally.
 	ReadSession
-	// ReadStale is reserved and refused; no stale-read serving path exists.
+	// ReadStale serves closed-timestamp follower (or leader) reads without
+	// requiring a linearizable ReadIndex when ReadCut <= ClosedTimestamp.
 	ReadStale
 )
 
@@ -596,8 +599,12 @@ type ShardRequest struct {
 	HasMinPosition bool
 	MinPosition    Position
 
-	// ReadPolicy selects the consistency contract; the current service honors only ReadStrong.
+	// ReadPolicy selects the consistency contract (ReadStrong, ReadSession, or ReadStale).
 	ReadPolicy ReadPolicy
+	// ReadCut optionally carries a shared Hybrid Logical Clock timestamp for
+	// multi-group snapshot reads, causal session reads, and closed-timestamp
+	// follower reads. Its zero value is absent and emits 0 bytes on the wire.
+	ReadCut hlc.Timestamp
 	// ExecutionMode fences mutation authority. Its zero value is read-only;
 	// direct shard writers must opt into ExecutionReadWrite explicitly.
 	ExecutionMode ExecutionMode
@@ -996,6 +1003,10 @@ const (
 	ErrorExchangeClosed
 	// ErrorUnauthorized is a definite pre-execution policy refusal.
 	ErrorUnauthorized
+	// ErrorReadCutNotClosed reports a closed-timestamp follower read whose
+	// requested HLC ReadCut exceeds the replica's closed timestamp (or no closed
+	// timestamp has been established).
+	ErrorReadCutNotClosed
 )
 
 // String renders the kind name for diagnostics.
@@ -1043,13 +1054,15 @@ func (k ErrorKind) String() string {
 		return "ExchangeClosed"
 	case ErrorUnauthorized:
 		return "Unauthorized"
+	case ErrorReadCutNotClosed:
+		return "ReadCutNotClosed"
 	default:
 		return "Invalid"
 	}
 }
 
 // valid reports whether k names a real error member.
-func (k ErrorKind) valid() bool { return k >= ErrorNotOwner && k <= ErrorUnauthorized }
+func (k ErrorKind) valid() bool { return k >= ErrorNotOwner && k <= ErrorReadCutNotClosed }
 
 // Column is one result column's metadata: its name and a PostgreSQL-style type
 // OID the codec treats as opaque.
@@ -1068,6 +1081,10 @@ type Cell = exchange.Cell
 // completion count, or a typed error frame, selected by Kind.
 type ShardResponse struct {
 	Kind ResponseKind
+	// observedWallHi, observedWallLo, and observedLogical pack an optional
+	// 12-byte HLC ObservedTimestamp into existing struct alignment padding so
+	// legacy ShardResponse size and field offsets stay byte-for-byte unchanged.
+	observedWallHi uint32
 
 	// Columns and Rows are set only for ResponseRows. Every row holds exactly
 	// len(Columns) cells.
@@ -1076,14 +1093,16 @@ type ShardResponse struct {
 	// RowBatch is present only for ResponseRowBatch. Sequence starts at zero and
 	// Final terminates the request stream. ColumnCount gives continuation frames
 	// an independently decodable row arity without repeating column names.
-	RowBatch RowBatchReply
+	RowBatch       RowBatchReply
+	observedWallLo uint32
 
 	// RowsAffected is set only for ResponseCompletion.
 	RowsAffected int64
 
 	// ErrorKind and ErrorMessage are set only for ResponseError.
-	ErrorKind    ErrorKind
-	ErrorMessage string
+	ErrorKind       ErrorKind
+	observedLogical int32
+	ErrorMessage    string
 
 	// HasReadPosition selects ReadPosition on a row response and proves the
 	// applied log cut from which the rows were read. The current leader-only
@@ -1100,6 +1119,28 @@ type ShardResponse struct {
 	Transaction TransactionReply
 	// Exchange is present only on a successful exchange completion response.
 	Exchange ExchangeReply
+}
+
+// ObservedTimestamp returns the serving shard's HLC timestamp carried on r,
+// or the zero Timestamp when absent.
+func (r *ShardResponse) ObservedTimestamp() hlc.Timestamp {
+	if r == nil {
+		return hlc.Timestamp{}
+	}
+	wall := int64(uint64(r.observedWallHi)<<32 | uint64(r.observedWallLo))
+	return hlc.Timestamp{WallTime: wall, Logical: r.observedLogical}
+}
+
+// SetObservedTimestamp records the serving shard's HLC timestamp on r so the
+// gateway can advance its clock causally without enlarging ShardResponse.
+func (r *ShardResponse) SetObservedTimestamp(ts hlc.Timestamp) {
+	if r == nil {
+		return
+	}
+	u := uint64(ts.WallTime)
+	r.observedWallHi = uint32(u >> 32)
+	r.observedWallLo = uint32(u)
+	r.observedLogical = ts.Logical
 }
 
 // ExchangeReply acknowledges a mailbox command or carries one pull result.

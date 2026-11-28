@@ -79,10 +79,10 @@ func TestAdmit(t *testing.T) {
 			wantIs:   distribution.ErrOwnershipEpoch,
 		},
 		{
-			name:     "session_read_reserved",
+			name:     "session_read_admitted",
 			mutate:   func(r *ShardRequest) { r.ReadPolicy = ReadSession },
-			wantKind: ErrorPositionUnsupported,
-			wantIs:   ErrPositionUnsupported,
+			wantKind: ErrorInvalid,
+			wantIs:   nil,
 		},
 		{
 			name: "matching_minimum_reserved",
@@ -129,8 +129,23 @@ func TestAdmit(t *testing.T) {
 			wantIs:   errNonCanonicalPosition,
 		},
 		{
-			name:     "stale_read_reserved",
+			name:     "stale_read_admitted",
 			mutate:   func(r *ShardRequest) { r.ReadPolicy = ReadStale },
+			wantKind: ErrorInvalid,
+			wantIs:   nil,
+		},
+		{
+			name: "stale_write_rejected",
+			mutate: func(r *ShardRequest) {
+				r.ReadPolicy = ReadStale
+				r.ExecutionMode = ExecutionReadWrite
+			},
+			wantKind: ErrorUnsupportedReadPolicy,
+			wantIs:   ErrUnsupportedReadPolicy,
+		},
+		{
+			name:     "unknown_read_policy_rejected",
+			mutate:   func(r *ShardRequest) { r.ReadPolicy = ReadPolicy(9) },
 			wantKind: ErrorUnsupportedReadPolicy,
 			wantIs:   ErrUnsupportedReadPolicy,
 		},

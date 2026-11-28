@@ -318,7 +318,10 @@ func TestClientErrorMapping(t *testing.T) {
 		{"stale_allocation", func(r *shardservice.ShardRequest) { r.AllocationGeneration++ }, shardservice.ErrorShardAllocation, distribution.ErrShardAllocation},
 		{"stale_routing_version", func(r *shardservice.ShardRequest) { r.RoutingVersion = 99 }, shardservice.ErrorRoutingVersion, distribution.ErrRoutingVersion},
 		{"stale_epoch", func(r *shardservice.ShardRequest) { r.OwnershipEpoch = 99 }, shardservice.ErrorOwnershipEpoch, distribution.ErrOwnershipEpoch},
-		{"session_position_unsupported", func(r *shardservice.ShardRequest) { r.ReadPolicy = shardservice.ReadSession }, shardservice.ErrorPositionUnsupported, ErrPositionUnsupported},
+		{"session_position_unsupported", func(r *shardservice.ShardRequest) {
+			r.HasMinPosition = true
+			r.MinPosition = sessionPosition("tenant_data", "-80", 7, 40)
+		}, shardservice.ErrorPositionUnsupported, ErrPositionUnsupported},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

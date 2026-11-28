@@ -357,7 +357,7 @@ func TestAcceptanceNoSerializedPlan(t *testing.T) {
 		"Authority": true,
 		"SQL":       true, "Params": true, "ParamTypes": true, "Distribution": true, "Shard": true,
 		"AllocationGeneration": true, "RoutingVersion": true, "OwnershipEpoch": true,
-		"HasMinPosition": true, "MinPosition": true, "ReadPolicy": true,
+		"HasMinPosition": true, "MinPosition": true, "ReadPolicy": true, "ReadCut": true,
 		"ExecutionMode": true,
 		"Deadline":      true, "MaxResultBytes": true, "MaxRows": true,
 		"BucketBits": true, "AccessScopes": true, "ReadFenceID": true,

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -158,6 +159,22 @@ func encodeSQLReadError(response *ShardResponse, limit int) ([]byte, error) {
 		return nil, err
 	}
 	return encoded.Bytes(), nil
+}
+
+func stampEncodedSQLObservedTimestamp(encoded []byte, ts hlc.Timestamp, limit int) ([]byte, error) {
+	if ts.IsEmpty() || len(encoded) < 5 {
+		return encoded, nil
+	}
+	extra := 1 + hlc.BinarySize
+	if len(encoded)+extra > min(limit, maxFrameBody+5) {
+		return nil, errSQLReadFrameBound
+	}
+	out := make([]byte, len(encoded), len(encoded)+extra)
+	copy(out, encoded)
+	out = append(out, observedTimestampMarker)
+	out = ts.AppendBinary(out)
+	binary.BigEndian.PutUint32(out[1:5], uint32(len(out)-1))
+	return out, nil
 }
 
 // materializeSQLReadCursor materializes an owned, detached ShardResponse and

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -164,14 +165,20 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
 	}
 	owner := any(server.owner)
 	if _, dataOK := owner.(replicatedSQLReadOwner); !dataOK {
+		followerOK := false
+		if inner.ReadPolicy == ReadStale {
+			_, followerOK = owner.(ReplicatedSQLFollowerReadOwner)
+		}
 		// A canonical single-key request can use the narrow point lane without
 		// requiring the complete data-cut interface. Other requests still need
 		// their ordinary snapshot source below.
-		if !replicatedSQLPointReadEligible(inner) {
+		if !followerOK && !replicatedSQLPointReadEligible(inner) {
 			return refuse(ReplicatedRefusalUnavailable)
 		}
-		if _, pointOK := owner.(replicatedSQLPointReadOwner); !pointOK {
-			return refuse(ReplicatedRefusalUnavailable)
+		if !followerOK {
+			if _, pointOK := owner.(replicatedSQLPointReadOwner); !pointOK {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
 		}
 	}
 	if owner == nil {
@@ -331,6 +338,25 @@ type replicatedSQLReadOwner interface {
 	ReadLinearizableDataInto(context.Context, raftservice.LinearizableDataReadRequest, *raftservice.LinearizableDataReadCut) error
 }
 
+// ReplicatedFollowerDataCut is a locally acquired follower (or leader) SQL
+// snapshot cut used for closed-timestamp ReadStale queries without a Raft
+// ReadIndex round-trip.
+type ReplicatedFollowerDataCut struct {
+	State  raftservice.ServingState
+	Source interface {
+		NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+	}
+	Data  *replicatedstate.DataReadCut
+	Close func() error
+}
+
+// ReplicatedSQLFollowerReadOwner is an optional owner interface that serves
+// local follower (or leader) data snapshots without a Raft ReadIndex round-trip
+// once the requested ReadCut has been validated against ClosedTimestampTracker.
+type ReplicatedSQLFollowerReadOwner interface {
+	ReadFollowerData(context.Context, raftservice.ServingFence) (*ReplicatedFollowerDataCut, error)
+}
+
 type replicatedSQLPointReadOwner interface {
 	ReadLinearizablePointInto(context.Context, raftservice.LinearizablePointReadRequest, *raftservice.LinearizablePointReadCut) error
 }
@@ -371,7 +397,7 @@ func replicatedSQLPointReadEligible(req *ShardRequest) bool {
 		!req.PrimaryKeyRead.livePointEligible() {
 		return false
 	}
-	return req.ExecutionMode == ExecutionReadOnly && req.ReadPolicy == ReadStrong &&
+	return req.ExecutionMode == ExecutionReadOnly && (req.ReadPolicy == ReadStrong || req.ReadPolicy == ReadSession) &&
 		req.Transaction.Operation == 0 && req.Exchange.Operation == 0 &&
 		!req.Repartition.present() && !req.DocumentScan.present() &&
 		!req.GlobalIndexLookup.present() && !req.mutationCapturePresent() &&
@@ -393,6 +419,93 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 	refuse := func(code ReplicatedRefusalCode) (*ReplicatedResponse, bool) {
 		return server.fusedPointRefusalResponse(ctx, request, fusedPoint, &wireState,
 			ReplicatedRefusal, code), false
+	}
+	sqlErrorResponse := func(errResp *ShardResponse) (*ReplicatedResponse, bool) {
+		if !validReplicatedMemberState(wireState) {
+			if !fusedPoint || server.owner == nil || ctx == nil || context.Cause(ctx) != nil {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
+			refreshed, probeErr := server.owner.Probe(ctx, request.Fence.Group)
+			if probeErr != nil {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
+			candidate := replicatedWireState(refreshed)
+			if !validReplicatedMemberState(candidate) {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
+			wireState = candidate
+		}
+		readApplied := wireState.Applied
+		if readApplied == 0 {
+			readApplied = 1
+			wireState.Applied = 1
+		}
+		if semanticDirect {
+			if !replicatedSQLResponseFits(errResp, budget.resultBytes) {
+				return refuse(ReplicatedRefusalReadBufferBound)
+			}
+			response := &ReplicatedResponse{
+				Kind: ReplicatedQueryResult, HasState: true, State: wireState,
+				ReadApplied: readApplied, sqlResult: errResp, sqlOwned: true,
+			}
+			if !validReplicatedResponse(response) {
+				return refuse(ReplicatedRefusalUnavailable)
+			}
+			return response, false
+		}
+		encoded, encErr := encodeSQLReadError(errResp, budget.resultBytes)
+		if encErr != nil {
+			return refuse(ReplicatedRefusalReadBufferBound)
+		}
+		response := &ReplicatedResponse{
+			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
+			ReadApplied: readApplied, Value: encoded,
+		}
+		if !validReplicatedResponse(response) {
+			return refuse(ReplicatedRefusalUnavailable)
+		}
+		return response, false
+	}
+	if !inner.ReadPolicy.valid() {
+		return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, ErrUnsupportedReadPolicy.Error()))
+	}
+	var observedTS hlc.Timestamp
+	switch inner.ReadPolicy {
+	case ReadStale:
+		if inner.ExecutionMode != ExecutionReadOnly {
+			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadStale is only valid for read-only requests"))
+		}
+		closedCut, cutErr := admitFollowerReadCut(server.closedTimestamps.Load(), ClosedTimestampGroupID(request.Fence.Group), inner.ReadCut)
+		if cutErr != nil {
+			var ae *AdmissionError
+			if errors.As(cutErr, &ae) {
+				return sqlErrorResponse(ae.Response())
+			}
+			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
+		}
+		observedTS = closedCut.ReadTS
+	case ReadSession:
+		obs, cutErr := admitSessionReadCut(server.ensureHLCClock(), inner.ReadCut)
+		if cutErr != nil {
+			var ae *AdmissionError
+			if errors.As(cutErr, &ae) {
+				return sqlErrorResponse(ae.Response())
+			}
+			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
+		}
+		observedTS = obs
+	case ReadStrong:
+		if !inner.ReadCut.IsEmpty() {
+			obs, cutErr := admitSessionReadCut(server.ensureHLCClock(), inner.ReadCut)
+			if cutErr != nil {
+				var ae *AdmissionError
+				if errors.As(cutErr, &ae) {
+					return sqlErrorResponse(ae.Response())
+				}
+				return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
+			}
+			observedTS = obs
+		}
 	}
 	charge, chargeOK := budget.reservationBytesChecked(0)
 	pointRead := replicatedSQLPointReadEligible(inner)
@@ -426,13 +539,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		if pointOwner, ok := owner.(replicatedSQLPointReadOwner); ok {
 			return server.executeReplicatedPointQueryTierCall(
 				ctx, request, state, inner, pointOwner, budget, maximum,
-				authorize, directAuthorize, fusedPoint, semanticDirect, lease, &retained,
+				authorize, directAuthorize, fusedPoint, semanticDirect, observedTS, lease, &retained,
 			)
 		}
-	}
-	dataOwner, ok := owner.(replicatedSQLReadOwner)
-	if !ok {
-		return refuse(ReplicatedRefusalUnavailable)
 	}
 	cut := &lease.dataCut
 	quorum := trace.StartRegion(ctx, "sql.read.quorum")
@@ -440,14 +549,41 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 	if fusedPoint {
 		dataFence = replicatedServingFence(request.Fence)
 	}
-	dataAuthorize := authorize
-	if directAuthorize != nil {
-		dataAuthorize = nil
+	var (
+		err         error
+		followerCut *ReplicatedFollowerDataCut
+	)
+	if inner.ReadPolicy == ReadStale {
+		if followerOwner, ok := owner.(ReplicatedSQLFollowerReadOwner); ok {
+			followerCut, err = followerOwner.ReadFollowerData(ctx, dataFence)
+		} else if dataOwner, ok := owner.(replicatedSQLReadOwner); ok {
+			dataAuthorize := authorize
+			if directAuthorize != nil {
+				dataAuthorize = nil
+			}
+			err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
+				Fence: dataFence, Capability: request.Capability,
+				Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
+			}, cut)
+		} else {
+			quorum.End()
+			return refuse(ReplicatedRefusalUnavailable)
+		}
+	} else {
+		dataOwner, ok := owner.(replicatedSQLReadOwner)
+		if !ok {
+			quorum.End()
+			return refuse(ReplicatedRefusalUnavailable)
+		}
+		dataAuthorize := authorize
+		if directAuthorize != nil {
+			dataAuthorize = nil
+		}
+		err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
+			Fence: dataFence, Capability: request.Capability,
+			Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
+		}, cut)
 	}
-	err := dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
-		Fence: dataFence, Capability: request.Capability,
-		Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
-	}, cut)
 	quorum.End()
 	if err != nil {
 		switch {
@@ -464,24 +600,51 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			return refuse(ReplicatedRefusalUnavailable)
 		}
 	}
-	defer cut.Close()
-	if fusedPoint {
-		cutState := cut.State()
-		wireState = replicatedWireState(cutState)
-		if !replicatedSQLRequestMatchesState(request, inner, cutState) ||
-			cutState.Status.MemberID != cutState.Identity.MemberID ||
-			cutState.Status.LeaderID != cutState.Identity.MemberID {
-			return refuse(ReplicatedRefusalStaleFence)
+	var (
+		source interface {
+			NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
 		}
-	}
-	source, ok := cut.Source().(interface {
-		NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
-	})
-	if !ok {
-		return refuse(ReplicatedRefusalUnavailable)
+		dataCut     *replicatedstate.DataReadCut
+		readApplied uint64
+	)
+	if followerCut != nil {
+		if followerCut.Close != nil {
+			defer followerCut.Close()
+		}
+		if followerCut.Source == nil || followerCut.Data == nil {
+			return refuse(ReplicatedRefusalUnavailable)
+		}
+		source = followerCut.Source
+		dataCut = followerCut.Data
+		readApplied = dataCut.Fence().Applied
+		if readApplied == 0 {
+			readApplied = followerCut.State.Status.Applied
+		}
+		wireState = replicatedWireState(followerCut.State)
+	} else {
+		defer cut.Close()
+		if fusedPoint {
+			cutState := cut.State()
+			wireState = replicatedWireState(cutState)
+			if !replicatedSQLRequestMatchesState(request, inner, cutState) ||
+				(inner.ReadPolicy != ReadStale &&
+					(cutState.Status.MemberID != cutState.Identity.MemberID ||
+						cutState.Status.LeaderID != cutState.Identity.MemberID)) {
+				return refuse(ReplicatedRefusalStaleFence)
+			}
+		}
+		var sourceOK bool
+		source, sourceOK = cut.Source().(interface {
+			NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
+		})
+		if !sourceOK {
+			return refuse(ReplicatedRefusalUnavailable)
+		}
+		dataCut = cut.Data()
+		readApplied = dataCut.Fence().Applied
 	}
 	execution := trace.StartRegion(ctx, "sql.read.execute")
-	res, err := executeFencedSQLBudget(ctx, source, cut.Data(), inner, budget, lease, semanticDirect)
+	res, err := executeFencedSQLBudget(ctx, source, dataCut, inner, budget, lease, semanticDirect)
 	execution.End()
 	if err != nil {
 		if ctx.Err() == nil && (budget.canGrow(err, maximum) ||
@@ -514,18 +677,34 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			res = fencedSQLResult{encoded: encoded}
 		}
 	}
-	wireState = replicatedReadState(wireState, request.Fence, cut.Data().Fence().Applied)
+	if err == nil && !observedTS.IsEmpty() {
+		if semanticDirect {
+			if res.semantic != nil && res.semantic.Kind != ResponseError {
+				res.semantic.SetObservedTimestamp(observedTS)
+			}
+		} else {
+			stamped, stampErr := stampEncodedSQLObservedTimestamp(res.encoded, observedTS, budget.resultBytes)
+			if stampErr != nil {
+				if ctx.Err() == nil && budget.resultBytes < int(request.MaxValueBytes) {
+					return nil, true
+				}
+				return refuse(ReplicatedRefusalReadBufferBound)
+			}
+			res.encoded = stamped
+		}
+	}
+	wireState = replicatedReadState(wireState, request.Fence, readApplied)
 	var response *ReplicatedResponse
 	if semanticDirect {
 		response = &ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-			ReadApplied: cut.Data().Fence().Applied,
+			ReadApplied: readApplied,
 			sqlResult:   res.semantic, typedCells: res.typed, sqlOwned: true, readLease: lease,
 		}
 	} else {
 		response = &ReplicatedResponse{
 			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-			ReadApplied: cut.Data().Fence().Applied, Value: res.encoded, readLease: lease,
+			ReadApplied: readApplied, Value: res.encoded, readLease: lease,
 		}
 	}
 	if !validReplicatedResponse(response) {
@@ -546,6 +725,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	authorize raftservice.ProposalAuthorization,
 	concurrentAuthorize raftservice.ConcurrentReadAuthorization,
 	fusedPoint, semanticDirect bool,
+	observedTS hlc.Timestamp,
 	lease *replicatedSQLLease,
 	retained *bool,
 ) (*ReplicatedResponse, bool) {
@@ -659,6 +839,22 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 			res = fencedSQLResult{encoded: encoded}
 		}
 	}
+	if err == nil && !observedTS.IsEmpty() {
+		if semanticDirect {
+			if res.semantic != nil && res.semantic.Kind != ResponseError {
+				res.semantic.SetObservedTimestamp(observedTS)
+			}
+		} else {
+			stamped, stampErr := stampEncodedSQLObservedTimestamp(res.encoded, observedTS, budget.resultBytes)
+			if stampErr != nil {
+				if ctx.Err() == nil && budget.resultBytes < int(request.MaxValueBytes) {
+					return nil, true
+				}
+				return refuse(ReplicatedRefusalReadBufferBound)
+			}
+			res.encoded = stamped
+		}
+	}
 	wireState = replicatedReadState(wireState, request.Fence, point.Fence.Applied)
 	var response *ReplicatedResponse
 	if semanticDirect {
@@ -757,6 +953,9 @@ func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
 	if !take(8) {
 		return false
 	}
+	if !response.ObservedTimestamp().IsEmpty() && !take(1+hlc.BinarySize) {
+		return false
+	}
 	switch response.Kind {
 	case ResponseRows:
 		if len(response.Columns) > maxColumns || len(response.Rows) > maxRows || response.ErrorKind != 0 || response.ErrorMessage != "" {
@@ -810,7 +1009,7 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		}
 	}()
 	maxBytes := budget.resultBytes
-	if req.ExecutionMode != ExecutionReadOnly || req.ReadPolicy != ReadStrong ||
+	if req.ExecutionMode != ExecutionReadOnly || !req.ReadPolicy.valid() ||
 		req.Transaction.Operation != 0 || req.Exchange.Operation != 0 || req.Repartition.present() ||
 		req.DocumentScan.present() || req.GlobalIndexLookup.present() || req.mutationCapturePresent() ||
 		!req.ReadFenceID.IsZero() || req.HasMinPosition || req.RowBatch.present() {
@@ -905,7 +1104,7 @@ func executeFencedSQLPointBudget(
 		}
 	}()
 	maxBytes := budget.resultBytes
-	if req.ExecutionMode != ExecutionReadOnly || req.ReadPolicy != ReadStrong ||
+	if req.ExecutionMode != ExecutionReadOnly || !req.ReadPolicy.valid() ||
 		req.Transaction.Operation != 0 || req.Exchange.Operation != 0 || req.Repartition.present() ||
 		req.DocumentScan.present() || req.GlobalIndexLookup.present() || req.mutationCapturePresent() ||
 		!req.ReadFenceID.IsZero() || req.HasMinPosition || req.RowBatch.present() {

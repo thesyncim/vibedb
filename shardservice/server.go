@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -115,6 +116,19 @@ type Options struct {
 	// controller delivery remain the caller's responsibility.
 	HotRecorder *autosplit.Recorder
 
+	// Clock is an optional Hybrid Logical Clock for causal ReadSession reads
+	// and multi-group ReadCut timestamp observation. Nil initializes a default
+	// clock with hlc.DefaultMaxOffset.
+	Clock *hlc.Clock
+	// ClosedTimestamps is an optional closed-timestamp watermark tracker for
+	// ReadStale follower/closed-timestamp reads. Nil initializes an empty
+	// tracker so ReadStale fails closed until a watermark is advanced.
+	ClosedTimestamps *hlc.ClosedTimestampTracker
+	// ClosedTimestampGroupID selects the tracker key for this shard. Zero
+	// defaults to ShardClosedTimestampGroupID(Ownership) so distinct shards
+	// sharing a tracker never collide on the same AllocationGeneration.
+	ClosedTimestampGroupID uint64
+
 	// OnError is called with every connection-terminating error, including the
 	// ordinary ones (a peer that closed its connection). It is the only logging
 	// hook. The connection is released before the hook runs, so it may
@@ -135,10 +149,13 @@ type Server struct {
 	journal     *distributedtxn.Journal
 	readFences  *readFenceSet
 	exchanges   *exchange.Registry
-	ftsCache    *ftsIndexCache
-	hotRecorder *autosplit.Recorder
-	ownership   Ownership
-	opts        Options
+	ftsCache         *ftsIndexCache
+	hotRecorder      *autosplit.Recorder
+	clock            *hlc.Clock
+	closedTimestamps *hlc.ClosedTimestampTracker
+	closedGroupID    uint64
+	ownership        Ownership
+	opts             Options
 
 	// baseCtx is the parent of every request context; cancel fires on Close so a
 	// graceful shutdown cancels in-flight executions rather than waiting them out.
@@ -259,6 +276,18 @@ func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, er
 			claim.Close(),
 		)
 	}
+	clock := opts.Clock
+	if clock == nil {
+		clock = hlc.NewClock(nil, hlc.DefaultMaxOffset)
+	}
+	closedTimestamps := opts.ClosedTimestamps
+	if closedTimestamps == nil {
+		closedTimestamps = hlc.NewClosedTimestampTracker()
+	}
+	closedGroupID := opts.ClosedTimestampGroupID
+	if closedGroupID == 0 {
+		closedGroupID = ShardClosedTimestampGroupID(cfg)
+	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	server := &Server{
 		db:         db,
@@ -269,21 +298,42 @@ func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, er
 			MaxMailboxes:           opts.MaxExchangeMailboxes,
 			MaxReservedBufferBytes: opts.MaxExchangeBufferBytes,
 		}),
-		ftsCache:       newFTSIndexCache(),
-		hotRecorder:    opts.HotRecorder,
-		ownership:      cfg,
-		opts:           opts,
-		baseCtx:        baseCtx,
-		cancel:         cancel,
-		conns:          map[net.Conn]struct{}{},
-		listeners:      map[net.Listener]struct{}{},
-		closeDone:      make(chan struct{}),
-		journalCompact: make(chan struct{}, 1),
+		ftsCache:         newFTSIndexCache(),
+		hotRecorder:      opts.HotRecorder,
+		clock:            clock,
+		closedTimestamps: closedTimestamps,
+		closedGroupID:    closedGroupID,
+		ownership:        cfg,
+		opts:             opts,
+		baseCtx:          baseCtx,
+		cancel:           cancel,
+		conns:            map[net.Conn]struct{}{},
+		listeners:        map[net.Listener]struct{}{},
+		closeDone:        make(chan struct{}),
+		journalCompact:   make(chan struct{}, 1),
 	}
 	server.maintenanceWG.Add(1)
 	go server.runJournalCompactor()
 	server.scheduleJournalCompaction()
 	return server, nil
+}
+
+// Clock returns the shard server's Hybrid Logical Clock.
+func (s *Server) Clock() *hlc.Clock { return s.clock }
+
+// ClosedTimestamps returns the shard server's closed-timestamp watermark tracker.
+func (s *Server) ClosedTimestamps() *hlc.ClosedTimestampTracker { return s.closedTimestamps }
+
+// ClosedTimestampGroupID returns the tracker group key used for this shard.
+func (s *Server) ClosedTimestampGroupID() uint64 { return s.closedGroupID }
+
+// AdvanceClosedTimestamp monotonically advances this shard's closed-timestamp
+// watermark, enabling ReadStale reads at or below ts.
+func (s *Server) AdvanceClosedTimestamp(ts hlc.Timestamp) bool {
+	if s == nil || s.closedTimestamps == nil {
+		return false
+	}
+	return s.closedTimestamps.Advance(s.closedGroupID, ts)
 }
 
 var (

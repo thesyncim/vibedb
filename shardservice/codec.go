@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -58,6 +59,8 @@ const (
 	primaryKeyReadExtendedMarker = 0xe5
 	ftsStatsMarker               = 0xe6
 	ftsGlobalScoreMarker         = 0xe7
+	readCutMarker                = 0xe8
+	observedTimestampMarker      = 0xe9
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -151,6 +154,10 @@ var errBadFTSStats = errors.New("shardservice: frame carries an invalid FTS stat
 
 var errBadFTSGlobalScore = errors.New("shardservice: frame carries an invalid FTS global score request")
 
+var errBadReadCut = errors.New("shardservice: frame carries an invalid HLC read cut")
+
+var errBadObservedTimestamp = errors.New("shardservice: frame carries an invalid HLC observed timestamp")
+
 // errNegativeDuration reports a request deadline encoded as a negative
 // duration.
 var errNegativeDuration = errors.New("shardservice: request deadline is negative")
@@ -180,6 +187,8 @@ func (e *encbuf) u32(v uint32) { e.b = binary.BigEndian.AppendUint32(e.b, v) }
 func (e *encbuf) u64(v uint64) { e.b = binary.BigEndian.AppendUint64(e.b, v) }
 
 func (e *encbuf) fixed16(v [16]byte) { e.b = append(e.b, v[:]...) }
+
+func (e *encbuf) hlcTimestamp(ts hlc.Timestamp) { e.b = ts.AppendBinary(e.b) }
 
 // bytes appends a uint32 length prefix and the raw bytes, bounding the length.
 func (e *encbuf) bytes(p []byte) {
@@ -296,6 +305,20 @@ func (d *deccur) fixed8() [8]byte {
 	copy(v[:], d.b[:len(v)])
 	d.b = d.b[len(v):]
 	return v
+}
+
+func (d *deccur) hlcTimestamp() hlc.Timestamp {
+	if len(d.b) < hlc.BinarySize {
+		d.fail(errTruncated)
+		return hlc.Timestamp{}
+	}
+	ts, err := hlc.DecodeBinary(d.b[:hlc.BinarySize])
+	if err != nil {
+		d.fail(errBadReadCut)
+		return hlc.Timestamp{}
+	}
+	d.b = d.b[hlc.BinarySize:]
+	return ts
 }
 
 func (d *deccur) fixed32() [32]byte {
@@ -1198,6 +1221,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 			return 0, err
 		}
 	}
+	if !req.ReadCut.IsEmpty() {
+		if err := add(1 + hlc.BinarySize); err != nil {
+			return 0, err
+		}
+	}
 	return total + 5, nil // tag and four-byte length are included in the frame header
 }
 
@@ -1837,6 +1865,10 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.str(req.FTSGlobalScore.Query)
 		e.bytes(req.FTSGlobalScore.GlobalStats)
 	}
+	if !req.ReadCut.IsEmpty() {
+		e.u8(readCutMarker)
+		e.hlcTimestamp(req.ReadCut)
+	}
 	return e.err
 }
 
@@ -2097,6 +2129,17 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 			return errBadFTSGlobalScore
 		}
 	}
+	if len(d.b) != 0 && d.b[0] == readCutMarker {
+		d.u8()
+		ts := d.hlcTimestamp()
+		if d.bad() {
+			return d.why
+		}
+		if ts.IsEmpty() {
+			return errBadReadCut
+		}
+		req.ReadCut = ts
+	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture
 	}
@@ -2316,6 +2359,10 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 		e.u8(transactionMarker)
 		encodeTransactionReply(&e, resp.Transaction)
 	}
+	if obs := resp.ObservedTimestamp(); !obs.IsEmpty() {
+		e.u8(observedTimestampMarker)
+		e.hlcTimestamp(obs)
+	}
 	if e.err != nil {
 		return e.err
 	}
@@ -2499,6 +2546,17 @@ func decodeResponseBody(body []byte) (*ShardResponse, error) {
 		if err != nil {
 			return nil, err
 		}
+	}
+	if len(d.b) != 0 && d.b[0] == observedTimestampMarker {
+		d.u8()
+		ts := d.hlcTimestamp()
+		if d.bad() {
+			return nil, d.why
+		}
+		if ts.IsEmpty() {
+			return nil, errBadObservedTimestamp
+		}
+		resp.SetObservedTimestamp(ts)
 	}
 	if resp.Exchange.present() && resp.Transaction.Role != TransactionRoleNone {
 		return nil, errBadExchange
