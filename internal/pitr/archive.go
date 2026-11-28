@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibejson"
@@ -128,4 +129,28 @@ func backupManifestObjectKey(baseLSN uint64, backupID string) string {
 
 func walSegmentObjectKey(firstLSN, lastLSN, segmentID uint64) string {
 	return fmt.Sprintf("%s%020d-%020d-%020d.wal", prefixWAL, firstLSN, lastLSN, segmentID)
+}
+
+func parseWALSegmentObjectKey(key string) (firstLSN, lastLSN, segmentID uint64, ok bool) {
+	// Canonical format from walSegmentObjectKey: "wal/%020d-%020d-%020d.wal" (62-byte body).
+	if !strings.HasPrefix(key, prefixWAL) || !strings.HasSuffix(key, ".wal") {
+		return 0, 0, 0, false
+	}
+	body := key[len(prefixWAL) : len(key)-len(".wal")]
+	if len(body) != 62 || body[20] != '-' || body[41] != '-' {
+		return 0, 0, 0, false
+	}
+	f, err := strconv.ParseUint(body[0:20], 10, 64)
+	if err != nil || f == 0 {
+		return 0, 0, 0, false
+	}
+	l, err := strconv.ParseUint(body[21:41], 10, 64)
+	if err != nil || l < f {
+		return 0, 0, 0, false
+	}
+	segID, err := strconv.ParseUint(body[42:62], 10, 64)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return f, l, segID, true
 }

@@ -591,3 +591,131 @@ func TestS3SigV4OfficialAWSVectors(t *testing.T) {
 		}
 	})
 }
+
+func TestS3SigV4SigningKeyCacheAndPutWithSHA256(t *testing.T) {
+	ctx := context.Background()
+	tr := newMockS3Transport("cache-bkt", true, 10)
+
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	store, err := NewS3Store(S3Config{
+		Endpoint:        "http://127.0.0.1:9000",
+		Region:          "us-east-1",
+		Bucket:          "cache-bkt",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		UsePathStyle:    true,
+		Transport:       tr,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curTime
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Precomputed SHA-256 PUT succeeds and populates daily key cache.
+	payload := []byte("prehashed-s3-payload-content")
+	sumHex := sha256Hex(payload)
+	if err := store.PutWithSHA256(ctx, "wal/seg1.wal", payload, sumHex); err != nil {
+		t.Fatalf("PutWithSHA256: %v", err)
+	}
+	entryDay1 := store.signingKey.Load()
+	if entryDay1 == nil || entryDay1.dateStamp != "20260615" {
+		t.Fatalf("expected cached signing key for 20260615, got %+v", entryDay1)
+	}
+
+	// Subsequent same-day requests reuse the exact same cached key pointer.
+	if _, err := store.Get(ctx, "wal/seg1.wal"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if _, err := store.Head(ctx, "wal/seg1.wal"); err != nil {
+		t.Fatalf("Head: %v", err)
+	}
+	if got := store.signingKey.Load(); got != entryDay1 {
+		t.Fatalf("expected same-day requests to reuse cached signing key pointer")
+	}
+
+	// Day rollover refreshes the cached signing key.
+	clockMu.Lock()
+	curTime = time.Date(2026, 6, 16, 0, 0, 1, 0, time.UTC)
+	clockMu.Unlock()
+
+	if _, err := store.Head(ctx, "wal/seg1.wal"); err != nil {
+		t.Fatalf("Head after day rollover: %v", err)
+	}
+	entryDay2 := store.signingKey.Load()
+	if entryDay2 == nil || entryDay2 == entryDay1 || entryDay2.dateStamp != "20260616" {
+		t.Fatalf("expected refreshed signing key for 20260616, got %+v", entryDay2)
+	}
+
+	// Invalid precomputed SHA-256 rejected fail-closed.
+	if err := store.PutWithSHA256(ctx, "wal/bad.wal", payload, "not-a-sha256"); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("invalid precomputed sha256: got %v, want ErrCorrupted", err)
+	}
+	// Empty payload with non-empty-hash rejected fail-closed.
+	if err := store.PutWithSHA256(ctx, "wal/empty.wal", nil, sumHex); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("empty payload with wrong sha256: got %v, want ErrCorrupted", err)
+	}
+	// Empty payload with exact emptyPayloadSHA256 succeeds.
+	if err := store.PutWithSHA256(ctx, "wal/empty.wal", nil, emptyPayloadSHA256); err != nil {
+		t.Fatalf("empty payload with emptyPayloadSHA256: %v", err)
+	}
+
+	// MemoryStore.PutWithSHA256 enforces the same fail-closed empty-payload digest check.
+	mem := NewMemoryStore()
+	if err := mem.PutWithSHA256(ctx, "wal/empty.wal", nil, sumHex); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("MemoryStore empty payload with wrong sha256: got %v, want ErrCorrupted", err)
+	}
+	if err := mem.PutWithSHA256(ctx, "wal/empty.wal", nil, emptyPayloadSHA256); err != nil {
+		t.Fatalf("MemoryStore empty payload with emptyPayloadSHA256: %v", err)
+	}
+}
+
+func BenchmarkS3SignV4Cached(b *testing.B) {
+	fixedTime := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	store, err := NewS3Store(S3Config{
+		Endpoint:        "http://127.0.0.1:9000",
+		Region:          "us-east-1",
+		Bucket:          "bench-bkt",
+		AccessKeyID:     "AKIAIOSFODNN7EXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		UsePathStyle:    true,
+		Now:             func() time.Time { return fixedTime },
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("a"), 16*1024)
+	precomputed := sha256Hex(payload)
+	ctx := context.Background()
+
+	// Warm up daily signing key cache.
+	if _, err := store.newSignedRequest(ctx, http.MethodPut, "wal/seg.wal", nil, payload, precomputed); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("PrehashedCachedKey", func(b *testing.B) {
+		b.SetBytes(int64(len(payload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.newSignedRequest(ctx, http.MethodPut, "wal/seg.wal", nil, payload, precomputed); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("RehashCachedKey", func(b *testing.B) {
+		b.SetBytes(int64(len(payload)))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := store.newSignedRequest(ctx, http.MethodPut, "wal/seg.wal", nil, payload, ""); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

@@ -3,6 +3,7 @@ package pitr
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sort"
@@ -14,20 +15,26 @@ import (
 type Archiver struct {
 	store ObjectStore
 
-	mu          sync.Mutex
-	initialized bool
-	hasLast     bool
-	lastHeader  SegmentHeader
-	lastSHA256  [32]byte
-	decoder     *SegmentDecoder
+	mu               sync.Mutex
+	initialized      bool
+	hasLast          bool
+	lastHeader       SegmentHeader
+	lastSHA256       [32]byte
+	inFlightFirstLSN map[uint64]chan struct{}
 }
 
 // NewArchiver creates a new Archiver backed by store.
 func NewArchiver(store ObjectStore) *Archiver {
 	return &Archiver{
-		store:   store,
-		decoder: NewSegmentDecoder(),
+		store: store,
 	}
+}
+
+func putObjectWithSHA256(ctx context.Context, store ObjectStore, key string, data []byte, digestHex string) error {
+	if pp, ok := store.(PrehashedPutter); ok && digestHex != "" {
+		return pp.PutWithSHA256(ctx, key, data, digestHex)
+	}
+	return store.Put(ctx, key, data)
 }
 
 // ArchiveBaseBackup uploads content-addressed artifacts (deduplicating any blobs
@@ -45,9 +52,6 @@ func (a *Archiver) ArchiveBaseBackup(
 	if err := validateBackupID(backupID); err != nil {
 		return nil, err
 	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
 
 	seenPaths := make(map[string]struct{}, len(artifacts))
 	manifestArtifacts := make([]BackupArtifact, 0, len(artifacts))
@@ -69,12 +73,12 @@ func (a *Archiver) ArchiveBaseBackup(
 			if !errors.Is(err, ErrNotFound) {
 				return nil, fmt.Errorf("pitr: head blob %q: %w", bKey, err)
 			}
-			if err := a.store.Put(ctx, bKey, art.Data); err != nil {
+			if err := putObjectWithSHA256(ctx, a.store, bKey, art.Data, digest); err != nil {
 				return nil, fmt.Errorf("pitr: put blob %q: %w", bKey, err)
 			}
 		} else if info.Size != int64(len(art.Data)) {
 			// Re-upload if an existing blob has an unexpected size.
-			if err := a.store.Put(ctx, bKey, art.Data); err != nil {
+			if err := putObjectWithSHA256(ctx, a.store, bKey, art.Data, digest); err != nil {
 				return nil, fmt.Errorf("pitr: repair blob %q: %w", bKey, err)
 			}
 		}
@@ -123,16 +127,14 @@ func (a *Archiver) NextChainState(ctx context.Context) (nextSegmentID uint64, ne
 	if err := ctx.Err(); err != nil {
 		return 0, 0, [32]byte{}, err
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	if err := a.ensureChainLoadedLocked(ctx); err != nil {
+	hasLast, lastHeader, lastSHA256, err := a.ensureChainLoaded(ctx)
+	if err != nil {
 		return 0, 0, [32]byte{}, err
 	}
-	if !a.hasLast {
+	if !hasLast {
 		return 1, 1, [32]byte{}, nil
 	}
-	return a.lastHeader.SegmentID + 1, a.lastHeader.LastLSN + 1, a.lastSHA256, nil
+	return lastHeader.SegmentID + 1, lastHeader.LastLSN + 1, lastSHA256, nil
 }
 
 // ArchiveWALSegment verifies and stores a binary WAL segment, enforcing strict
@@ -144,25 +146,55 @@ func (a *Archiver) ArchiveWALSegment(ctx context.Context, encodedSegment []byte)
 		return SegmentHeader{}, [32]byte{}, err
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	// Validate the full segment (header, SHA-256, decompression, and every record's framing/LSNs).
-	hdr, sum, err := a.decoder.Decode(encodedSegment, nil)
+	// Validate the binary header + trailing SHA-256 and compute the full-object
+	// SHA-256 in a single pass without decompressing or holding a.mu.
+	hdr, sum, fullSum, err := decodeSegmentHeaderWithFullSHA(encodedSegment)
 	if err != nil {
 		return SegmentHeader{}, [32]byte{}, err
 	}
 
-	if err := a.ensureChainLoadedLocked(ctx); err != nil {
+	// Serialize concurrent archival attempts for the same FirstLSN without holding
+	// a.mu across waits or object-store I/O, preventing conflicting writes or
+	// overlapping LSN ranges from racing past Head/chain checks.
+	releaseSlot, err := a.acquireFirstLSNSlot(ctx, hdr.FirstLSN)
+	if err != nil {
+		return SegmentHeader{}, [32]byte{}, err
+	}
+	defer releaseSlot()
+
+	hasLast, lastHeader, lastSHA256, err := a.ensureChainLoaded(ctx)
+	if err != nil {
 		return SegmentHeader{}, [32]byte{}, err
 	}
 
 	segKey := walSegmentObjectKey(hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID)
+	fullSumHex := hex.EncodeToString(fullSum[:])
 
-	// Check for idempotent retry of an already-archived segment.
-	existing, err := a.store.Get(ctx, segKey)
+	// Check for idempotent retry or conflict via Head (avoiding full object download).
+	info, err := a.store.Head(ctx, segKey)
 	if err == nil {
-		_, existingSum, decErr := a.decoder.DecodeHeader(existing)
+		if info.Size != int64(len(encodedSegment)) {
+			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment %q already exists with different size (%d != %d)", ErrConflict, segKey, info.Size, len(encodedSegment))
+		}
+		if isValidSHA256Hex(info.ETag) {
+			if info.ETag == fullSumHex {
+				return hdr, sum, nil
+			}
+			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment %q already exists with different sha256", ErrConflict, segKey)
+		}
+		if hasLast && lastHeader.SegmentID == hdr.SegmentID && lastHeader.FirstLSN == hdr.FirstLSN && lastHeader.LastLSN == hdr.LastLSN {
+			if lastSHA256 == sum {
+				return hdr, sum, nil
+			}
+			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment %q already exists with different sha256", ErrConflict, segKey)
+		}
+		// Rare cross-archiver retry/conflict where ETag does not carry SHA-256:
+		// fall back to Get to verify exact segment checksum fail-closed.
+		existing, getErr := a.store.Get(ctx, segKey)
+		if getErr != nil {
+			return SegmentHeader{}, [32]byte{}, fmt.Errorf("pitr: read existing segment %q: %w", segKey, getErr)
+		}
+		_, existingSum, decErr := decodeSegmentHeader(existing)
 		if decErr != nil {
 			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: existing segment %q corrupted: %v", ErrCorrupted, segKey, decErr)
 		}
@@ -175,11 +207,11 @@ func (a *Archiver) ArchiveWALSegment(ctx context.Context, encodedSegment []byte)
 	}
 
 	// Enforce LSN continuity and cryptographic chaining against the latest archived segment.
-	if a.hasLast {
-		if hdr.FirstLSN != a.lastHeader.LastLSN+1 {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: expected FirstLSN=%d, got %d", ErrLSNGap, a.lastHeader.LastLSN+1, hdr.FirstLSN)
+	if hasLast {
+		if hdr.FirstLSN != lastHeader.LastLSN+1 {
+			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: expected FirstLSN=%d, got %d", ErrLSNGap, lastHeader.LastLSN+1, hdr.FirstLSN)
 		}
-		if hdr.PrevSegmentSHA256 != a.lastSHA256 {
+		if hdr.PrevSegmentSHA256 != lastSHA256 {
 			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: PrevSegmentSHA256 does not match prior segment", ErrChainBroken)
 		}
 	} else {
@@ -209,60 +241,107 @@ func (a *Archiver) ArchiveWALSegment(ctx context.Context, encodedSegment []byte)
 		}
 	}
 
-	if err := a.store.Put(ctx, segKey, encodedSegment); err != nil {
+	if err := putObjectWithSHA256(ctx, a.store, segKey, encodedSegment, fullSumHex); err != nil {
 		return SegmentHeader{}, [32]byte{}, fmt.Errorf("pitr: put wal segment %q: %w", segKey, err)
 	}
 
-	a.hasLast = true
-	a.lastHeader = hdr
-	a.lastSHA256 = sum
+	a.mu.Lock()
+	if !a.hasLast || hdr.LastLSN > a.lastHeader.LastLSN {
+		a.hasLast = true
+		a.lastHeader = hdr
+		a.lastSHA256 = sum
+	}
+	a.mu.Unlock()
 	return hdr, sum, nil
+}
+
+func (a *Archiver) acquireFirstLSNSlot(ctx context.Context, firstLSN uint64) (func(), error) {
+	for {
+		a.mu.Lock()
+		if a.inFlightFirstLSN == nil {
+			a.inFlightFirstLSN = make(map[uint64]chan struct{})
+		}
+		waitCh, busy := a.inFlightFirstLSN[firstLSN]
+		if !busy {
+			done := make(chan struct{})
+			a.inFlightFirstLSN[firstLSN] = done
+			a.mu.Unlock()
+			return func() {
+				a.mu.Lock()
+				delete(a.inFlightFirstLSN, firstLSN)
+				close(done)
+				a.mu.Unlock()
+			}, nil
+		}
+		a.mu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // PruneBefore safely deletes obsolete backups, unreferenced content-addressed blobs,
 // and obsolete WAL segments before cutoffLSN.
 func (a *Archiver) PruneBefore(ctx context.Context, cutoffLSN uint64) (PruneResult, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	// Ensure the current WAL chain tip is cached before pruning so continuous
 	// archiving can still advance NextChainState and verify PrevSegmentSHA256
 	// even if PruneBefore deletes all existing WAL segments.
-	if err := a.ensureChainLoadedLocked(ctx); err != nil {
+	if _, _, _, err := a.ensureChainLoaded(ctx); err != nil {
 		return PruneResult{}, err
 	}
 
 	return PruneBefore(ctx, a.store, cutoffLSN)
 }
 
-func (a *Archiver) ensureChainLoadedLocked(ctx context.Context) error {
+func (a *Archiver) ensureChainLoaded(ctx context.Context) (hasLast bool, lastHeader SegmentHeader, lastSHA256 [32]byte, err error) {
+	a.mu.Lock()
 	if a.initialized {
-		return nil
+		hasLast = a.hasLast
+		lastHeader = a.lastHeader
+		lastSHA256 = a.lastSHA256
+		a.mu.Unlock()
+		return hasLast, lastHeader, lastSHA256, nil
 	}
+	a.mu.Unlock()
+
 	objs, err := a.store.List(ctx, prefixWAL)
 	if err != nil {
-		return fmt.Errorf("pitr: list existing wal segments: %w", err)
+		return false, SegmentHeader{}, [32]byte{}, fmt.Errorf("pitr: list existing wal segments: %w", err)
 	}
-	if len(objs) == 0 {
+	var loadedHasLast bool
+	var loadedHeader SegmentHeader
+	var loadedSHA [32]byte
+	if len(objs) > 0 {
+		// Objects are sorted lexicographically by FirstLSN; the last entry is the latest segment.
+		lastKey := objs[len(objs)-1].Key
+		raw, err := a.store.Get(ctx, lastKey)
+		if err != nil {
+			return false, SegmentHeader{}, [32]byte{}, fmt.Errorf("pitr: load latest wal segment %q: %w", lastKey, err)
+		}
+		hdr, sum, err := decodeSegmentHeader(raw)
+		if err != nil {
+			return false, SegmentHeader{}, [32]byte{}, fmt.Errorf("pitr: verify latest wal segment %q: %w", lastKey, err)
+		}
+		loadedHasLast = true
+		loadedHeader = hdr
+		loadedSHA = sum
+	}
+
+	a.mu.Lock()
+	if !a.initialized {
 		a.initialized = true
-		a.hasLast = false
-		return nil
+		a.hasLast = loadedHasLast
+		a.lastHeader = loadedHeader
+		a.lastSHA256 = loadedSHA
 	}
-	// Objects are sorted lexicographically by FirstLSN; the last entry is the latest segment.
-	lastKey := objs[len(objs)-1].Key
-	raw, err := a.store.Get(ctx, lastKey)
-	if err != nil {
-		return fmt.Errorf("pitr: load latest wal segment %q: %w", lastKey, err)
-	}
-	hdr, sum, err := a.decoder.DecodeHeader(raw)
-	if err != nil {
-		return fmt.Errorf("pitr: verify latest wal segment %q: %w", lastKey, err)
-	}
-	a.initialized = true
-	a.hasLast = true
-	a.lastHeader = hdr
-	a.lastSHA256 = sum
-	return nil
+	hasLast = a.hasLast
+	lastHeader = a.lastHeader
+	lastSHA256 = a.lastSHA256
+	a.mu.Unlock()
+	return hasLast, lastHeader, lastSHA256, nil
 }
 
 // RecoveryTargetKind selects how a PITR recovery stops.
@@ -361,16 +440,21 @@ func (r *Replayer) Recover(
 			if len(walObjs) == 0 {
 				return RecoveryResult{}, fmt.Errorf("%w: target LSN %d exceeds archive LSN %d", ErrTargetOutOfRange, target.LSN, selected.manifest.BaseLSN)
 			}
-			lastRaw, err := r.store.Get(ctx, walObjs[len(walObjs)-1].Key)
-			if err != nil {
-				return RecoveryResult{}, fmt.Errorf("pitr: read latest wal segment %q: %w", walObjs[len(walObjs)-1].Key, err)
+			lastKey := walObjs[len(walObjs)-1].Key
+			_, lastLSN, _, keyOK := parseWALSegmentObjectKey(lastKey)
+			if !keyOK {
+				lastRaw, err := r.store.Get(ctx, lastKey)
+				if err != nil {
+					return RecoveryResult{}, fmt.Errorf("pitr: read latest wal segment %q: %w", lastKey, err)
+				}
+				lastHdr, _, err := decodeSegmentHeader(lastRaw)
+				if err != nil {
+					return RecoveryResult{}, fmt.Errorf("pitr: segment %q: %w", lastKey, err)
+				}
+				lastLSN = lastHdr.LastLSN
 			}
-			lastHdr, _, err := NewSegmentDecoder().DecodeHeader(lastRaw)
-			if err != nil {
-				return RecoveryResult{}, fmt.Errorf("pitr: segment %q: %w", walObjs[len(walObjs)-1].Key, err)
-			}
-			if lastHdr.LastLSN < target.LSN {
-				return RecoveryResult{}, fmt.Errorf("%w: target LSN %d exceeds archive LSN %d", ErrTargetOutOfRange, target.LSN, lastHdr.LastLSN)
+			if lastLSN < target.LSN {
+				return RecoveryResult{}, fmt.Errorf("%w: target LSN %d exceeds archive LSN %d", ErrTargetOutOfRange, target.LSN, lastLSN)
 			}
 		}
 	}
@@ -417,7 +501,8 @@ func (r *Replayer) Recover(
 		return res, nil
 	}
 
-	decoder := NewSegmentDecoder()
+	decoder := getPooledDecoder()
+	defer putPooledDecoder(decoder)
 	var prevHdr SegmentHeader
 	var prevSHA [32]byte
 	hasPrev := false
@@ -428,15 +513,27 @@ func (r *Replayer) Recover(
 		if err := ctx.Err(); err != nil {
 			return RecoveryResult{}, err
 		}
+
+		// Parse (FirstLSN, LastLSN, SegmentID) from object key to skip segments
+		// entirely at or before BaseLSN without downloading or hashing them.
+		keyFirst, keyLast, keySegID, keyOK := parseWALSegmentObjectKey(obj.Key)
+		if keyOK && keyLast <= selected.manifest.BaseLSN {
+			continue
+		}
+
 		raw, err := r.store.Get(ctx, obj.Key)
 		if err != nil {
 			return RecoveryResult{}, fmt.Errorf("pitr: read wal segment %q: %w", obj.Key, err)
 		}
 
-		// Verify header and checksum first, and enforce chain continuity across all retained segments.
+		// Verify header and SHA-256 exactly ONCE per segment.
 		hdr, sum, err := decoder.DecodeHeader(raw)
 		if err != nil {
 			return RecoveryResult{}, fmt.Errorf("pitr: segment %q: %w", obj.Key, err)
+		}
+		if keyOK && (hdr.FirstLSN != keyFirst || hdr.LastLSN != keyLast || hdr.SegmentID != keySegID) {
+			return RecoveryResult{}, fmt.Errorf("%w: segment %q key metadata (%d,%d,%d) != header (%d,%d,%d)",
+				ErrCorrupted, obj.Key, keyFirst, keyLast, keySegID, hdr.FirstLSN, hdr.LastLSN, hdr.SegmentID)
 		}
 		if hasPrev {
 			if hdr.FirstLSN != prevHdr.LastLSN+1 {
@@ -450,7 +547,7 @@ func (r *Replayer) Recover(
 		prevSHA = sum
 		hasPrev = true
 
-		// Skip segments entirely at or before BaseLSN (their headers/chain were still verified above).
+		// Skip segments entirely at or before BaseLSN (fallback when key did not parse).
 		if hdr.LastLSN <= selected.manifest.BaseLSN {
 			continue
 		}
@@ -464,12 +561,12 @@ func (r *Replayer) Recover(
 		}
 
 		segmentContributed := false
-		_, _, err = decoder.Decode(raw, func(rec WALRecord) error {
+		err = decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
 			if rec.LSN <= selected.manifest.BaseLSN {
 				return nil
 			}
 			if stopped {
-				// Keep letting Decode validate remaining records in this segment fail-closed.
+				// Keep letting decodePayload validate remaining records in this segment fail-closed.
 				return nil
 			}
 			switch target.Kind {
@@ -630,20 +727,23 @@ func PruneBefore(ctx context.Context, store ObjectStore, cutoffLSN uint64) (Prun
 	if err != nil {
 		return res, fmt.Errorf("pitr: list wal segments for pruning: %w", err)
 	}
-	decoder := NewSegmentDecoder()
 	for _, obj := range walObjs {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		raw, err := store.Get(ctx, obj.Key)
-		if err != nil {
-			return res, fmt.Errorf("pitr: read wal segment %q for pruning: %w", obj.Key, err)
+		_, lastLSN, _, ok := parseWALSegmentObjectKey(obj.Key)
+		if !ok {
+			raw, err := store.Get(ctx, obj.Key)
+			if err != nil {
+				return res, fmt.Errorf("pitr: read wal segment %q for pruning: %w", obj.Key, err)
+			}
+			hdr, _, err := decodeSegmentHeader(raw)
+			if err != nil {
+				return res, fmt.Errorf("pitr: verify wal segment %q for pruning: %w", obj.Key, err)
+			}
+			lastLSN = hdr.LastLSN
 		}
-		hdr, _, err := decoder.DecodeHeader(raw)
-		if err != nil {
-			return res, fmt.Errorf("pitr: verify wal segment %q for pruning: %w", obj.Key, err)
-		}
-		if hdr.LastLSN <= minRetainedBaseLSN {
+		if lastLSN <= minRetainedBaseLSN {
 			if err := store.Delete(ctx, obj.Key); err != nil {
 				return res, fmt.Errorf("pitr: delete obsolete wal segment %q: %w", obj.Key, err)
 			}
