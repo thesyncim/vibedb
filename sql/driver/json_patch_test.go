@@ -26,6 +26,7 @@ func TestAppendJSONStringParityWithStdlib(t *testing.T) {
 		"ctrl:\x00\x01\x07\x0b\x1f",
 		"unicode: café 🚀 日本語",
 		"separators:\u2028and\u2029end",
+		"invalid_utf8:\xff\x80\xfe_tail",
 		"long_unquoted_prefix_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_then\"escape",
 	}
 	for _, s := range cases {
@@ -40,6 +41,18 @@ func TestAppendJSONStringParityWithStdlib(t *testing.T) {
 		gotLen := jsonStringEncodedLen(byteview.Bytes(s))
 		if gotLen != len(got) {
 			t.Fatalf("jsonStringEncodedLen(%q) = %d, want %d", s, gotLen, len(got))
+		}
+		// Exact-capacity safety: appendJSONString and appendJSONStringBytes must
+		// fit within jsonStringEncodedLen without reallocating.
+		exact := make([]byte, 0, gotLen)
+		out := appendJSONString(exact, s)
+		if !bytes.Equal(out, want) || cap(out) != gotLen {
+			t.Fatalf("appendJSONString exact-cap(%q): len=%d cap=%d wantCap=%d", s, len(out), cap(out), gotLen)
+		}
+		exactBytes := make([]byte, 0, gotLen)
+		outBytes := appendJSONStringBytes(exactBytes, []byte(s))
+		if !bytes.Equal(outBytes, want) || cap(outBytes) != gotLen {
+			t.Fatalf("appendJSONStringBytes exact-cap(%q): len=%d cap=%d wantCap=%d", s, len(outBytes), cap(outBytes), gotLen)
 		}
 	}
 }

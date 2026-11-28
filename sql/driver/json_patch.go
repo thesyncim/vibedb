@@ -18,8 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-const jsonHexLower = "0123456789abcdef"
-
 var (
 	jsonNullBytes  = []byte("null")
 	jsonTrueBytes  = []byte("true")
@@ -27,64 +25,15 @@ var (
 )
 
 // appendJSONString appends s as a quoted, HTML-safe RFC 8259 JSON string to dst
-// using vibejson's SIMD string scanner for the unescaped prefix fast path.
+// using vibejson's SWAR+SIMD string encoder.
 func appendJSONString(dst []byte, s string) []byte {
-	return appendJSONStringBytes(dst, byteview.Bytes(s))
+	return vibejson.AppendStringHTML(dst, s)
 }
 
 // appendJSONStringBytes appends raw as a quoted, HTML-safe RFC 8259 JSON string
 // to dst, matching encoding/json.Marshal escaping semantics.
 func appendJSONStringBytes(dst, raw []byte) []byte {
-	dst = append(dst, '"')
-	for cursor := 0; cursor < len(raw); {
-		special := scanner.IndexHTMLStringSpecial(raw, cursor)
-		dst = append(dst, raw[cursor:special]...)
-		if special == len(raw) {
-			break
-		}
-		b := raw[special]
-		if b < utf8.RuneSelf {
-			switch b {
-			case '"':
-				dst = append(dst, '\\', '"')
-			case '\\':
-				dst = append(dst, '\\', '\\')
-			case '\b':
-				dst = append(dst, '\\', 'b')
-			case '\f':
-				dst = append(dst, '\\', 'f')
-			case '\n':
-				dst = append(dst, '\\', 'n')
-			case '\r':
-				dst = append(dst, '\\', 'r')
-			case '\t':
-				dst = append(dst, '\\', 't')
-			case '<':
-				dst = append(dst, `\u003c`...)
-			case '>':
-				dst = append(dst, `\u003e`...)
-			case '&':
-				dst = append(dst, `\u0026`...)
-			default:
-				dst = append(dst, '\\', 'u', '0', '0', jsonHexLower[b>>4], jsonHexLower[b&0x0f])
-			}
-			cursor = special + 1
-			continue
-		}
-		r, width := utf8.DecodeRune(raw[special:])
-		switch {
-		case r == '\u2028':
-			dst = append(dst, `\u2028`...)
-		case r == '\u2029':
-			dst = append(dst, `\u2029`...)
-		case r == utf8.RuneError && width == 1:
-			dst = append(dst, `\ufffd`...)
-		default:
-			dst = append(dst, raw[special:special+width]...)
-		}
-		cursor = special + width
-	}
-	return append(dst, '"')
+	return vibejson.AppendStringHTML(dst, byteview.String(raw))
 }
 
 // jsonStringEncodedLen returns the exact byte length produced by
@@ -109,9 +58,12 @@ func jsonStringEncodedLen(raw []byte) int {
 			continue
 		}
 		r, width := utf8.DecodeRune(raw[special:])
-		if r == '\u2028' || r == '\u2029' || (r == utf8.RuneError && width == 1) {
+		switch {
+		case r == '\u2028' || r == '\u2029':
 			total += 6
-		} else {
+		case r == utf8.RuneError && width == 1:
+			total += 3
+		default:
 			total += width
 		}
 		cursor = special + width
@@ -122,11 +74,7 @@ func jsonStringEncodedLen(raw []byte) int {
 // validJSONNumber reports whether value is strictly a single RFC 8259 JSON
 // number with no surrounding whitespace or trailing bytes.
 func validJSONNumber(value string) bool {
-	if value == "" {
-		return false
-	}
-	_, ok := (vibejson.RawValue{Src: byteview.Bytes(value)}).NumberBytes()
-	return ok
+	return vibejson.ValidNumber(byteview.Bytes(value))
 }
 
 // appendScalarJSON appends a SQL driver scalar value as JSON to dst without

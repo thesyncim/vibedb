@@ -29,10 +29,6 @@ type defaultFieldSlot struct {
 	replace     bool
 }
 
-func isJSONWhitespace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
 // applyColumnDefaults injects declared DEFAULT column values into a JSON object
 // document for any top-level column missing from document. When the table has
 // no declared defaults or all defaulted columns are already present, this is a
@@ -216,15 +212,8 @@ func applyColumnDefaultsAndIdentityOnly(
 			totalBytes += missing - 1
 		}
 	} else {
-		openIdx := 0
-		for openIdx < len(document) && isJSONWhitespace(document[openIdx]) {
-			openIdx++
-		}
-		closeIdx := len(document) - 1
-		for closeIdx > openIdx && isJSONWhitespace(document[closeIdx]) {
-			closeIdx--
-		}
-		prefix = document[openIdx:closeIdx]
+		trimmed := (vibejson.RawValue{Src: document}).TrimSpace().Src
+		prefix = trimmed[:len(trimmed)-1]
 		totalBytes = len(prefix) + 1 + missing // prefix + '}' + one comma per injected field
 	}
 	for i := range slots {

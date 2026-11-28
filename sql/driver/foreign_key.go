@@ -386,7 +386,7 @@ func (d *database) columnReferencedByForeignKeyLocked(tableName, colPtr string) 
 // appendOrderedScalarFromRaw appends the canonical orderedkey representation of
 // a single JSON scalar value (bool, number, or string) to dst.
 func appendOrderedScalarFromRaw(dst []byte, raw []byte) ([]byte, bool) {
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := (vibejson.RawValue{Src: raw}).TrimSpace().Src
 	if len(trimmed) == 0 {
 		return dst, false
 	}

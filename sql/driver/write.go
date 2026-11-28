@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
@@ -2387,7 +2386,7 @@ func appendFlatInsertNumber(
 	w vibejson.TrustedAppender,
 	raw []byte,
 ) (vibejson.TrustedAppender, error) {
-	if _, ok := (vibejson.RawValue{Src: raw}).NumberBytes(); !ok {
+	if !vibejson.ValidNumber(raw) {
 		return w, fmt.Errorf("vibedb: invalid JSON number %q", raw)
 	}
 	return w.RawBytesUnchecked(raw), nil
@@ -2400,7 +2399,7 @@ func flatInsertRawValueBytes(value vibejson.RawValue) ([]byte, bool) {
 	if raw, ok := value.NumberBytes(); ok {
 		return raw, true
 	}
-	raw := bytes.TrimSpace(value.Bytes())
+	raw := value.TrimSpace().Src
 	if len(raw) > 0 && (raw[0] == '{' || raw[0] == '[') && vibejson.Valid(raw) {
 		return raw, true
 	}
