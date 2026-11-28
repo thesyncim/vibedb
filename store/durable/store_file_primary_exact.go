@@ -808,62 +808,250 @@ const (
 	primaryExactRangeMaxMaskMergeWork = 1 << 20
 )
 
-// appendPrimaryExactRangeMasks walks only canonical terms in [lower, upper),
-// resolves every term through the same snapshot-generation overlay rule as an
-// equality probe, and unions its ordered posting masks. The resident exact
-// leaves already persist prefix-compressed ordered keys, so this adds no second
-// index copy or leaf grammar.
+// AppendIndexPrefixCandidateMasks probes an ordered exact index using a
+// 1..N-component equality prefix. Returned masks are a candidate superset; a
+// false bound result leaves dst unchanged and requests a scan.
+func (s *Snapshot) AppendIndexPrefixCandidateMasks(
+	dst []store.Mask,
+	name string,
+	prefix ...vibejson.Index,
+) ([]store.Mask, bool, error) {
+	var workspace IndexWorkspace
+	return s.AppendIndexPrefixCandidateMasksInto(dst, &workspace, name, prefix...)
+}
+
+// AppendIndexPrefixCandidateMasksInto is the reusable-workspace form of
+// AppendIndexPrefixCandidateMasks.
+func (s *Snapshot) AppendIndexPrefixCandidateMasksInto(
+	dst []store.Mask,
+	workspace *IndexWorkspace,
+	name string,
+	prefix ...vibejson.Index,
+) ([]store.Mask, bool, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return dst, false, ErrClosed
+	}
+	if workspace == nil {
+		var local IndexWorkspace
+		workspace = &local
+	}
+	return s.appendPrimaryExactPrefixRangeMasks(
+		dst, workspace, name, prefix, store.IndexRange{},
+	)
+}
+
+// AppendIndexPrefixRangeCandidateMasks probes an ordered exact index using an
+// optional equality prefix (0..N-1 components) plus an optional scalar range on
+// the next column. Returned masks are a candidate superset; a false bound
+// result leaves dst unchanged and requests a scan.
+func (s *Snapshot) AppendIndexPrefixRangeCandidateMasks(
+	dst []store.Mask,
+	name string,
+	prefix []vibejson.Index,
+	span store.IndexRange,
+) ([]store.Mask, bool, error) {
+	var workspace IndexWorkspace
+	return s.AppendIndexPrefixRangeCandidateMasksInto(
+		dst, &workspace, name, prefix, span,
+	)
+}
+
+// AppendIndexPrefixRangeCandidateMasksInto is the reusable-workspace form of
+// AppendIndexPrefixRangeCandidateMasks.
+func (s *Snapshot) AppendIndexPrefixRangeCandidateMasksInto(
+	dst []store.Mask,
+	workspace *IndexWorkspace,
+	name string,
+	prefix []vibejson.Index,
+	span store.IndexRange,
+) ([]store.Mask, bool, error) {
+	if s == nil || s.collection == nil || s.state == nil {
+		return dst, false, ErrClosed
+	}
+	if workspace == nil {
+		var local IndexWorkspace
+		workspace = &local
+	}
+	return s.appendPrimaryExactPrefixRangeMasks(
+		dst, workspace, name, prefix, span,
+	)
+}
+
+// AppendIndexPrefixCandidateMasks unions the ordered exact terms matching a
+// 1..N-component equality prefix with retained private scratch.
+func (s *IndexSession) AppendIndexPrefixCandidateMasks(
+	dst []store.Mask,
+	name string,
+	prefix ...vibejson.Index,
+) ([]store.Mask, bool, error) {
+	if s == nil || s.snapshot == nil {
+		return dst, false, ErrClosed
+	}
+	out, bounded, err := s.snapshot.AppendIndexPrefixCandidateMasksInto(
+		dst, &s.workspace, name, prefix...,
+	)
+	s.accumulate()
+	return out, bounded, err
+}
+
+// AppendIndexPrefixRangeCandidateMasks unions the ordered exact terms matching
+// an optional equality prefix plus trailing scalar range with retained private
+// scratch.
+func (s *IndexSession) AppendIndexPrefixRangeCandidateMasks(
+	dst []store.Mask,
+	name string,
+	prefix []vibejson.Index,
+	span store.IndexRange,
+) ([]store.Mask, bool, error) {
+	if s == nil || s.snapshot == nil {
+		return dst, false, ErrClosed
+	}
+	out, bounded, err := s.snapshot.AppendIndexPrefixRangeCandidateMasksInto(
+		dst, &s.workspace, name, prefix, span,
+	)
+	s.accumulate()
+	return out, bounded, err
+}
+
+// appendPrimaryExactRangeMasks walks only canonical terms in [lower, upper) on
+// the leading column of a single-column or compound ordered exact index.
 func (s *Snapshot) appendPrimaryExactRangeMasks(
 	dst []store.Mask,
 	workspace *IndexWorkspace,
 	name string,
 	span store.IndexRange,
 ) ([]store.Mask, bool, error) {
+	return s.appendPrimaryExactPrefixRangeMasks(dst, workspace, name, nil, span)
+}
+
+// appendPrimaryExactPrefixRangeMasks walks only canonical terms matching an
+// optional equality prefix (0..N-1 components) and optional trailing scalar
+// range [lower, upper) on the next component, resolves every term through the
+// same snapshot-generation overlay rule as an equality probe, and unions its
+// ordered posting masks. The resident exact leaves already persist
+// prefix-compressed ordered keys, so this adds no second index copy or leaf
+// grammar.
+func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
+	dst []store.Mask,
+	workspace *IndexWorkspace,
+	name string,
+	prefix []vibejson.Index,
+	span store.IndexRange,
+) ([]store.Mask, bool, error) {
 	workspace.lastProbe = IndexProbeStats{}
-	if !span.HasLower && !span.HasUpper {
+	hasRange := span.HasLower || span.HasUpper
+	if len(prefix) == 0 && !hasRange {
 		return dst, false, nil
 	}
 	indexID, ok := s.indexNameIDs[name]
 	if !ok {
 		return dst, false, store.ErrIndexNotFound
 	}
-	if int(indexID) >= len(s.indexes) || s.indexes[indexID].N != 1 {
+	if int(indexID) >= len(s.indexes) || s.indexes[indexID].N == 0 {
 		return dst, false, store.ErrIndexArity
 	}
 	exact := s.indexes[indexID]
+	prefixLen := len(prefix)
+	if hasRange {
+		if prefixLen >= int(exact.N) {
+			return dst, false, store.ErrIndexArity
+		}
+	} else if prefixLen > int(exact.N) {
+		return dst, false, store.ErrIndexArity
+	}
+
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
-	var one [1]vibejson.Index
-	var lower, upper []byte
-	if span.HasLower {
-		one[0] = span.Lower
-		key, err := appendPrimaryExactNeedleTerm(
-			workspace.rangeLower[:0], components[:], exact, one[:],
+	for i := range prefix {
+		component, ok := primaryExactComponent(prefix[i].Root().Raw())
+		if !ok {
+			return dst, false, store.ErrIndexScalar
+		}
+		components[i] = component
+	}
+
+	// Full-arity pure prefix equality resolves directly to one exact term lookup.
+	if !hasRange && prefixLen == int(exact.N) {
+		key, ok := storeio.AppendIndexTermKey(
+			workspace.needle[:0], components[:prefixLen],
 		)
+		if cap(key) > cap(workspace.needle) {
+			workspace.needle = key
+		}
+		if !ok {
+			return dst, false, store.ErrIndexScalar
+		}
+		out, err := s.appendPrimaryExactMasksKey(dst, workspace, indexID, key)
 		if err != nil {
 			return dst, false, err
 		}
-		if !span.LowerInclusive {
-			// Canonical tuple keys are prefix-free. Appending one zero byte is
-			// their immediate lexical successor and excludes only the endpoint.
-			key = append(key, 0)
+		return out, true, nil
+	}
+
+	var lower, upper []byte
+	if span.HasLower {
+		component, ok := primaryExactComponent(span.Lower.Root().Raw())
+		if !ok {
+			return dst, false, store.ErrIndexScalar
+		}
+		components[prefixLen] = component
+		var key []byte
+		if span.LowerInclusive {
+			key, ok = storeio.AppendIndexTermPrefixLower(
+				workspace.rangeLower[:0], components[:prefixLen+1],
+			)
+		} else {
+			key, ok = storeio.AppendIndexTermPrefixUpper(
+				workspace.rangeLower[:0], components[:prefixLen+1],
+			)
+		}
+		if !ok {
+			return dst, false, store.ErrIndexScalar
+		}
+		workspace.rangeLower = key
+		lower = key
+	} else if prefixLen > 0 {
+		key, ok := storeio.AppendIndexTermPrefixLower(
+			workspace.rangeLower[:0], components[:prefixLen],
+		)
+		if !ok {
+			return dst, false, store.ErrIndexScalar
 		}
 		workspace.rangeLower = key
 		lower = key
 	}
+
 	if span.HasUpper {
-		one[0] = span.Upper
-		key, err := appendPrimaryExactNeedleTerm(
-			workspace.rangeUpper[:0], components[:], exact, one[:],
-		)
-		if err != nil {
-			return dst, false, err
+		component, ok := primaryExactComponent(span.Upper.Root().Raw())
+		if !ok {
+			return dst, false, store.ErrIndexScalar
 		}
+		components[prefixLen] = component
+		var key []byte
 		if span.UpperInclusive {
-			key = append(key, 0)
+			key, ok = storeio.AppendIndexTermPrefixUpper(
+				workspace.rangeUpper[:0], components[:prefixLen+1],
+			)
+		} else {
+			key, ok = storeio.AppendIndexTermPrefixLower(
+				workspace.rangeUpper[:0], components[:prefixLen+1],
+			)
+		}
+		if !ok {
+			return dst, false, store.ErrIndexScalar
+		}
+		workspace.rangeUpper = key
+		upper = key
+	} else if prefixLen > 0 {
+		key, ok := storeio.AppendIndexTermPrefixUpper(
+			workspace.rangeUpper[:0], components[:prefixLen],
+		)
+		if !ok {
+			return dst, false, store.ErrIndexScalar
 		}
 		workspace.rangeUpper = key
 		upper = key
 	}
+
 	if len(lower) != 0 && len(upper) != 0 && bytes.Compare(lower, upper) >= 0 {
 		return dst, true, nil
 	}
