@@ -436,6 +436,7 @@ func (c *Collection) closeResourcesLocked() (bool, error) {
 			c.writeFile = nil
 			c.rememberCloseError(writeFile.Close())
 		}
+		c.rememberCloseError(c.closeTinSidecars())
 		c.closePhase = closePhaseFiles
 	}
 	if c.closePhase < closePhaseBlocks {

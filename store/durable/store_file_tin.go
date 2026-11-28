@@ -2,7 +2,9 @@ package durable
 
 import (
 	"fmt"
+	"os"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
@@ -46,15 +48,44 @@ type tinDefSpec struct {
 // leaf PageRefs and key sets at its generation so later generations can
 // maintain postings incrementally by diffing only changed leaves.
 type tinSnapshotBuild struct {
-	generation   uint64
-	indexes      map[string]*tin.Index
-	keys         [][]byte
-	slots        *tinSlotMap
-	paths        []tinDefSpec
-	keyToOrdinal map[string]uint64
-	leafRefs     map[storeio.BucketID]storeio.PageRef
-	bucketKeys   map[storeio.BucketID][][]byte
-	liveRows     int
+	generation    uint64
+	indexes       map[string]*tin.Index
+	readers       map[string]*tin.SealedReader
+	materializeMu sync.Mutex
+	keys          [][]byte
+	slots         *tinSlotMap
+	paths         []tinDefSpec
+	keyToOrdinal  map[string]uint64
+	leafRefs      map[storeio.BucketID]storeio.PageRef
+	bucketKeys    map[storeio.BucketID][][]byte
+	liveRows      int
+}
+
+// ensureIndex returns the in-memory *tin.Index for name, lazily materializing
+// it from the on-disk streaming SealedReader if the build was opened from a
+// sidecar and has not yet hydrated postings into Go heap.
+func (b *tinSnapshotBuild) ensureIndex(name string) (*tin.Index, error) {
+	if b == nil {
+		return nil, store.ErrIndexNotFound
+	}
+	b.materializeMu.Lock()
+	defer b.materializeMu.Unlock()
+	if ix, ok := b.indexes[name]; ok && ix != nil {
+		return ix, nil
+	}
+	sr, ok := b.readers[name]
+	if !ok || sr == nil {
+		return nil, store.ErrIndexNotFound
+	}
+	ix, err := sr.MaterializeIndex()
+	if err != nil {
+		return nil, err
+	}
+	if b.indexes == nil {
+		b.indexes = make(map[string]*tin.Index, len(b.readers))
+	}
+	b.indexes[name] = ix
+	return ix, nil
 }
 
 // TinHit is one ranked full-text hit: the document key and its BM25 score.
@@ -97,11 +128,7 @@ func (c *Collection) TinIndex(snap *Snapshot, name string) (*tin.Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	ix, ok := build.indexes[name]
-	if !ok {
-		return nil, store.ErrIndexNotFound
-	}
-	return ix, nil
+	return build.ensureIndex(name)
 }
 
 // TinIndexForPath returns the tin index built over the snapshot's generation
@@ -114,11 +141,7 @@ func (c *Collection) TinIndexForPath(snap *Snapshot, path string) (*tin.Index, e
 	if err != nil {
 		return nil, err
 	}
-	ix, ok := build.indexes[name]
-	if !ok {
-		return nil, store.ErrIndexNotFound
-	}
-	return ix, nil
+	return build.ensureIndex(name)
 }
 
 // tinBuildForPath resolves the definition covering path to its catalog name
@@ -187,13 +210,19 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 		}
 	}
 	var (
-		build       *tinSnapshotBuild
-		incremental bool
-		persistedOK bool
+		build         *tinSnapshotBuild
+		incremental   bool
+		persistedOK   bool
+		openedSidecar *os.File
 	)
 	if base == nil && !c.tinSidecarLoaded && c.tinSidecarPath != "" && len(paths) > 0 {
 		c.tinSidecarLoaded = true
-		if persisted, loadErr := loadTinSnapshotBuild(c.tinSidecarPath, snap.state.root.StoreID, paths); loadErr == nil {
+		if persisted, f, loadErr := openTinSnapshotBuild(c.tinSidecarPath, snap.state.root.StoreID, paths); loadErr == nil {
+			if c.tinSidecarFile != nil {
+				_ = c.tinSidecarFile.Close()
+			}
+			c.tinSidecarFile = f
+			openedSidecar = f
 			if persisted.generation == generation && tinLeafRefsMatchRouter(snap, persisted.leafRefs) {
 				build = persisted
 				persistedOK = true
@@ -221,6 +250,10 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 			c.tinFullBuilds++
 		} else {
 			c.tinIncrementalBuilds++
+		}
+		if openedSidecar != nil && len(build.readers) == 0 && c.tinSidecarFile == openedSidecar {
+			c.tinSidecarFile = nil
+			_ = openedSidecar.Close()
 		}
 		if c.tinSidecarPath != "" && build.leafRefs != nil && len(paths) > 0 {
 			_ = saveTinSnapshotBuild(c.tinSidecarPath, snap.state.root.StoreID, build)
@@ -391,10 +424,19 @@ func buildTinSnapshotIncremental(
 	}
 	if len(changedRoutes) == 0 && len(removedBuckets) == 0 {
 		// No leaf changed across this generation boundary: share the immutable
-		// base build directly under the new generation stamp.
+		// base data under the new generation stamp, but give the new build its
+		// own indexes map so concurrent lazy ensureIndex calls on base and the
+		// derived build never race on a shared map under separate mutexes.
+		base.materializeMu.Lock()
+		indexesCopy := make(map[string]*tin.Index, len(base.indexes))
+		for k, v := range base.indexes {
+			indexesCopy[k] = v
+		}
+		base.materializeMu.Unlock()
 		return &tinSnapshotBuild{
 			generation:   generation,
-			indexes:      base.indexes,
+			indexes:      indexesCopy,
+			readers:      base.readers,
 			keys:         base.keys,
 			slots:        base.slots,
 			paths:        paths,
@@ -464,8 +506,8 @@ func buildTinSnapshotIncremental(
 	// relocate into another changed bucket.
 	indexes := make(map[string]*tin.Index, len(paths))
 	for _, p := range paths {
-		prevIx := base.indexes[p.name]
-		if prevIx == nil {
+		prevIx, err := base.ensureIndex(p.name)
+		if err != nil || prevIx == nil {
 			return nil, false, nil
 		}
 		indexes[p.name] = prevIx.Clone()
@@ -573,8 +615,11 @@ func buildTinSnapshotIncremental(
 // TinSearch is the Go API for full-text search over one path: it resolves
 // the tin index covering path in the snapshot's generation, parses tinql
 // against that generation's index, and returns up to topK hits by BM25
-// score. A missing index reports store.ErrIndexNotFound and an invalid
-// query reports its TINQL parse error; topK <= 0 returns no hits.
+// score. When backed by a streaming on-disk SealedReader, supported queries
+// (single-term, AND, OR, prefix/wildcard, phrase) stream directly from disk
+// via io.ReaderAt without hydrating postings into Go heap. A missing index
+// reports store.ErrIndexNotFound and an invalid query reports its TINQL parse
+// error; topK <= 0 returns no hits.
 func (c *Collection) TinSearch(
 	snap *Snapshot,
 	path, tinql string,
@@ -587,15 +632,37 @@ func (c *Collection) TinSearch(
 	if err != nil {
 		return nil, err
 	}
-	ix, ok := build.indexes[name]
-	if !ok {
-		return nil, store.ErrIndexNotFound
+	var scored []tin.Scored
+	if sr := build.readers[name]; sr != nil {
+		q, err := sr.ParseTINQL(tinql)
+		if err != nil {
+			return nil, err
+		}
+		res, _, handled, err := sr.Score(q, topK, nil, nil)
+		if err == nil && handled {
+			scored = res
+		} else {
+			ix, err := build.ensureIndex(name)
+			if err != nil {
+				return nil, err
+			}
+			q, err := ix.ParseTINQL(tinql)
+			if err != nil {
+				return nil, err
+			}
+			scored = ix.Score(q, topK, nil)
+		}
+	} else {
+		ix, err := build.ensureIndex(name)
+		if err != nil {
+			return nil, err
+		}
+		q, err := ix.ParseTINQL(tinql)
+		if err != nil {
+			return nil, err
+		}
+		scored = ix.Score(q, topK, nil)
 	}
-	q, err := ix.ParseTINQL(tinql)
-	if err != nil {
-		return nil, err
-	}
-	scored := ix.Score(q, topK, nil)
 	hits := make([]TinHit, 0, len(scored))
 	for _, hit := range scored {
 		if uint64(hit.Doc) >= uint64(len(build.keys)) {

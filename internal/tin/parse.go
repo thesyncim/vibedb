@@ -32,7 +32,11 @@ import (
 func (ix *Index) ParseTINQL(input string) (Query, error) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
-	p := &tinParser{ix: ix, s: input}
+	return parseTINQLWithDict(ix, input)
+}
+
+func parseTINQLWithDict(dict dictExpander, input string) (Query, error) {
+	p := &tinParser{ix: dict, s: input}
 	p.skipWS()
 	if p.eof() {
 		return Query{Op: OpOr}, nil
@@ -72,7 +76,7 @@ func hasSyntax(s string) bool {
 }
 
 type tinParser struct {
-	ix  *Index
+	ix  dictExpander
 	s   string
 	pos int
 	// noImplicit disables juxtaposition-AND inside [...] lists, where
@@ -1115,7 +1119,7 @@ func (p *tinParser) scanFuzzyHashes(term uint64) ([]uint64, error) {
 	}
 	p.expanded = true
 	// The dictionary spelling of the exact term anchors the neighborhood.
-	spell, ok := p.ix.dict[term]
+	spell, ok := p.ix.dictLookup(term)
 	if !ok {
 		return nil, nil
 	}
