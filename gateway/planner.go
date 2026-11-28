@@ -98,6 +98,9 @@ type PreparedPlan struct {
 	// indexes on the driving table. Bind selects at most one complete key domain;
 	// the ordinary base-shard route remains preferred when it is already a point.
 	readGlobalIndexes []preparedGlobalIndexRead
+	// fts holds the compile-once distributed full-text plan when this SELECT
+	// uses ==> with SCORE() and qualifies for two-phase global-BM25 execution.
+	fts *preparedFTSPlan
 }
 
 type preparedGlobalIndexRead struct {
@@ -133,6 +136,7 @@ type BoundPlan struct {
 	aggHeaders      []string
 	globalIndex     *boundGlobalIndexRead
 	globalEmpty     bool
+	fts             *boundFTSPlan
 
 	spec         distribution.DistributionSpec
 	manifest     *distribution.Manifest
@@ -338,14 +342,19 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 		}
 	}
 
-	plan.order, plan.multiReason = planOrder(selectStmt, plan.multiReason)
+	if ftsPlan, ftsOrder, ftsOK := planDistributedFTS(selectStmt, sqlText); ftsOK {
+		plan.fts = ftsPlan
+		plan.order = ftsOrder
+	} else {
+		plan.order, plan.multiReason = planOrder(selectStmt, plan.multiReason)
+	}
 	plan.aggregates, plan.groupKeys, plan.aggHeaders, plan.multiReason =
 		planDistributedAggregates(selectStmt, plan.multiReason)
 	plan.limit = selectStmt.Limit
 	plan.offset = selectStmt.Offset
 	plan.alwaysReason = allRouteSemanticBoundary(selectStmt, plan.alwaysReason)
 	plan.multiReason = multiShardSemanticBoundary(
-		selectStmt, plan.multiReason, len(plan.aggregates) != 0, len(plan.groupKeys) != 0,
+		selectStmt, plan.multiReason, len(plan.aggregates) != 0, len(plan.groupKeys) != 0, plan.fts != nil,
 	)
 	plan.emptyReason = emptyRouteSemanticBoundary(selectStmt, len(plan.aggregates) != 0,
 		len(plan.groupKeys) != 0, plan.multiReason)
@@ -407,6 +416,13 @@ func (p *PreparedPlan) BindInto(args []any, dst *BoundPlan) error {
 			return err
 		}
 	}
+	var boundFTS *boundFTSPlan
+	if p.fts != nil {
+		boundFTS, err = p.fts.bind(args)
+		if err != nil {
+			return err
+		}
+	}
 	*dst = BoundPlan{
 		generation: p.generation, table: p.table,
 		tables:          p.tables,
@@ -416,6 +432,7 @@ func (p *PreparedPlan) BindInto(args []any, dst *BoundPlan) error {
 		aggregates: p.aggregates, groupKeys: p.groupKeys,
 		aggHeaders:  p.aggHeaders,
 		globalIndex: globalIndex, globalEmpty: globalEmpty,
+		fts:  boundFTS,
 		spec: p.spec, manifest: p.manifest,
 		alwaysReason: p.alwaysReason, emptyReason: p.emptyReason, multiReason: p.multiReason,
 	}
@@ -651,6 +668,7 @@ func multiShardSemanticBoundary(
 	reason string,
 	aggregateSupported bool,
 	groupedAggregateSupported bool,
+	ftsSupported bool,
 ) string {
 	switch {
 	case stmt.Distinct && !groupedAggregateSupported:
@@ -661,11 +679,11 @@ func multiShardSemanticBoundary(
 		return firstPlanReason(reason, "HAVING requires global aggregate evaluation")
 	case len(stmt.Windows) != 0:
 		return firstPlanReason(reason, "window functions require global partition planning")
-	case stmt.Offset != nil && !groupedAggregateSupported:
+	case stmt.Offset != nil && !groupedAggregateSupported && !ftsSupported:
 		return firstPlanReason(reason, "OFFSET requires distributed top-k rewriting")
 	case aggregateSupported && !groupedAggregateSupported && stmt.Limit != nil:
 		return firstPlanReason(reason, "aggregate LIMIT requires coordinator-side rewriting")
-	case selectHasScore(stmt):
+	case selectHasScore(stmt) && !ftsSupported:
 		return firstPlanReason(reason, "SCORE() requires global corpus BM25 statistics")
 	}
 	if aggregateSupported {

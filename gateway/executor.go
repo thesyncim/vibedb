@@ -1293,6 +1293,9 @@ func validMutationImageCaptureColumns(columns []shardservice.Column) bool {
 // once a cap is hit, and merges the results. The partial-result policy is
 // fail-closed: any shard failure fails the whole operation.
 func (e *Executor) fanout(ctx context.Context, pl *plan, p Profile) (*Result, error) {
+	if pl.fts != nil {
+		return e.fanoutFTS(ctx, pl, p)
+	}
 	if len(pl.aggregates) != 0 && len(pl.groupKeys) != 0 {
 		return e.fanoutGroupedBatches(ctx, pl, p)
 	}
