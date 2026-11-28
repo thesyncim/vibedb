@@ -156,6 +156,7 @@ const (
 	requestSchemaLeadershipTransfer
 	requestFenceCommittedSchemaGeneration
 	requestReadAuthorityValidate
+	requestWakeGroup
 )
 
 const (
@@ -993,6 +994,15 @@ type asyncOwnerHost interface {
 	WakePipelined()
 }
 
+type activeTickHost interface {
+	HasActiveGroups() bool
+	RequestTickActive() (int, int, error)
+}
+
+type wakeGroupHost interface {
+	WakeGroup(raftmember.GroupKey) error
+}
+
 type MembershipAuthority interface {
 	CurrentTransitionGrant(raftmember.GroupKey) (membershipgrant.Grant, bool, error)
 	PublishCommittedAuthority(raftmember.GroupKey, uint64, *pb.ConfState) error
@@ -1543,7 +1553,12 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		}
 		return nil
 	}
+	activeHost, hasActiveTick := owner.host.(activeTickHost)
 	offerTicks := func() error {
+		if hasActiveTick {
+			_, _, err := activeHost.RequestTickActive()
+			return err
+		}
 		for _, group := range owner.groups {
 			switch err := owner.host.RequestTick(group); err {
 			case nil:
@@ -2209,6 +2224,12 @@ func (owner *Owner) handle(request ownerRequest) error {
 		reply.err = owner.quiesceSchemaGeneration(request)
 	case requestInstallSchemaGeneration:
 		reply.err = owner.installSchemaGeneration(request)
+	case requestWakeGroup:
+		if wakeHost, ok := owner.host.(wakeGroupHost); ok {
+			reply.err = wakeHost.WakeGroup(request.group)
+		} else {
+			reply.err = owner.host.RequestTick(request.group)
+		}
 	case requestReadAuthorityValidate:
 		member, found := owner.members[request.group]
 		if !found || request.authorityGeneration == nil ||
@@ -4648,6 +4669,28 @@ func (owner *Owner) Campaign(ctx context.Context, group raftmember.GroupKey) err
 		kind: requestCampaign, group: group,
 	})
 	return err
+}
+
+// WakeGroup immediately un-quiesces one idle group through the serialized lane
+// so periodic ticking and Ready progress resume on the very next cycle.
+func (owner *Owner) WakeGroup(ctx context.Context, group raftmember.GroupKey) error {
+	_, err := owner.enqueue(ctx, ownerRequest{
+		kind: requestWakeGroup, group: group,
+	})
+	return err
+}
+
+// hasActiveGroups reports whether this lane has at least one non-quiescent
+// group that needs periodic tick fanout. It is safe to call concurrently from
+// ExecutionOwners.fanoutTicks.
+func (owner *Owner) hasActiveGroups() bool {
+	if owner == nil {
+		return false
+	}
+	if host, ok := owner.host.(activeTickHost); ok {
+		return host.HasActiveGroups()
+	}
+	return true
 }
 
 // ApplyMembership serializes one fixed-size metadata-authorized control

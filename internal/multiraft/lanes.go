@@ -422,6 +422,45 @@ func (lane *ExecutionLane) RequestTick(key raftmember.GroupKey) error {
 	}
 	return lane.set.RequestTick(key)
 }
+func (lane *ExecutionLane) HasActiveGroups() bool {
+	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
+		return false
+	}
+	if lane.set.state.Load() != executionLanesOpen {
+		return false
+	}
+	return lane.set.lanes[lane.index].host.HasActiveGroups()
+}
+func (lane *ExecutionLane) RequestTickActive() (int, int, error) {
+	if lane == nil || lane.set == nil {
+		return 0, 0, ErrHostClosed
+	}
+	return lane.set.requestTickActiveLane(lane.index)
+}
+func (lane *ExecutionLane) WakeGroup(key raftmember.GroupKey) error {
+	if err := lane.accepts(key); err != nil {
+		return err
+	}
+	return lane.set.WakeGroup(key)
+}
+func (lane *ExecutionLane) IsIdleQuiescent(key raftmember.GroupKey) (bool, error) {
+	if err := lane.accepts(key); err != nil {
+		return false, err
+	}
+	return lane.set.IsIdleQuiescent(key)
+}
+func (lane *ExecutionLane) IdleQuiescentCount() int {
+	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
+		return 0
+	}
+	entry := &lane.set.lanes[lane.index]
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if lane.set.state.Load() != executionLanesOpen {
+		return 0
+	}
+	return entry.host.IdleQuiescentCount()
+}
 func (lane *ExecutionLane) RequestCampaign(key raftmember.GroupKey) error {
 	if err := lane.accepts(key); err != nil {
 		return err
@@ -999,6 +1038,96 @@ func (set *ExecutionLanes) CancelLeaderTransfer(
 
 func (set *ExecutionLanes) RequestTick(key raftmember.GroupKey) error {
 	return set.withGroup(key, func(host *Host) error { return host.RequestTick(key) })
+}
+
+func (set *ExecutionLanes) SetIdleQuiescenceTicks(ticks int) {
+	if set == nil {
+		return
+	}
+	for index := range set.lanes {
+		lane := &set.lanes[index]
+		lane.mu.Lock()
+		if set.state.Load() == executionLanesOpen {
+			lane.host.SetIdleQuiescenceTicks(ticks)
+		}
+		lane.mu.Unlock()
+	}
+}
+
+func (set *ExecutionLanes) HasActiveGroups() bool {
+	if set == nil || set.state.Load() != executionLanesOpen {
+		return false
+	}
+	for index := range set.lanes {
+		if set.lanes[index].host.HasActiveGroups() {
+			return true
+		}
+	}
+	return false
+}
+
+func (set *ExecutionLanes) requestTickActiveLane(laneIndex int) (int, int, error) {
+	if set == nil || set.state.Load() != executionLanesOpen {
+		return 0, 0, ErrHostClosed
+	}
+	if laneIndex < 0 || laneIndex >= len(set.lanes) {
+		return 0, 0, ErrExecutionLane
+	}
+	lane := &set.lanes[laneIndex]
+	if !lane.host.HasActiveGroups() {
+		return 0, 0, nil
+	}
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	lane.counters.calls.Add(1)
+	if set.state.Load() != executionLanesOpen {
+		lane.counters.rejected.Add(1)
+		return 0, 0, ErrHostClosed
+	}
+	ticked, skipped, err := lane.host.RequestTickActive()
+	if err != nil {
+		lane.counters.failures.Add(1)
+	}
+	return ticked, skipped, err
+}
+
+func (set *ExecutionLanes) WakeGroup(key raftmember.GroupKey) error {
+	return set.withGroup(key, func(host *Host) error { return host.WakeGroup(key) })
+}
+
+func (set *ExecutionLanes) IsIdleQuiescent(key raftmember.GroupKey) (bool, error) {
+	lane, err := set.laneFor(key)
+	if err != nil {
+		return false, err
+	}
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	lane.counters.calls.Add(1)
+	if set.state.Load() != executionLanesOpen {
+		lane.counters.rejected.Add(1)
+		return false, ErrHostClosed
+	}
+	quiescent, err := lane.host.IsIdleQuiescent(key)
+	if err != nil {
+		lane.counters.rejected.Add(1)
+	}
+	return quiescent, err
+}
+
+func (set *ExecutionLanes) IdleQuiescentCount() int {
+	if set == nil || set.state.Load() != executionLanesOpen {
+		return 0
+	}
+	total := 0
+	for index := range set.lanes {
+		lane := &set.lanes[index]
+		lane.mu.Lock()
+		if set.state.Load() == executionLanesOpen {
+			total += lane.host.IdleQuiescentCount()
+		}
+		lane.mu.Unlock()
+	}
+	return total
 }
 
 func (set *ExecutionLanes) RequestCampaign(key raftmember.GroupKey) error {

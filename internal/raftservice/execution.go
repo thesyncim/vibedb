@@ -327,7 +327,10 @@ func (owners *ExecutionOwners) fanoutTicks(ctx context.Context) {
 				owners.pulse = nil
 				continue
 			}
-			for _, tick := range owners.ticks {
+			for lane, tick := range owners.ticks {
+				if !owners.owners[lane].hasActiveGroups() {
+					continue
+				}
 				select {
 				case tick <- struct{}{}:
 				default:
@@ -357,6 +360,13 @@ func (owners *ExecutionOwners) Campaign(ctx context.Context, group raftmember.Gr
 		return err
 	}
 	return owner.Campaign(ctx, group)
+}
+func (owners *ExecutionOwners) WakeGroup(ctx context.Context, group raftmember.GroupKey) error {
+	owner, err := owners.owner(group)
+	if err != nil {
+		return err
+	}
+	return owner.WakeGroup(ctx, group)
 }
 func (owners *ExecutionOwners) SubmitOwned(ctx context.Context, fence ServingFence, data []byte) (Result, error) {
 	owner, err := owners.owner(fence.Group)
