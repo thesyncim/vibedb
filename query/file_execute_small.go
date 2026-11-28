@@ -527,7 +527,7 @@ func (p *plan) prepareFileRawRows(
 			}
 			need += escaped
 		}
-		return ctx.classifyColumns(cols, text, need, w)
+		return ctx.classifyColumns(p, cols, text, need, false, w)
 	}
 	w.text, w.lateText = w.text[:0], w.lateText[:0]
 	if err := classify(p.filterCols, &w.text); err != nil {

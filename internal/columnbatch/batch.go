@@ -468,6 +468,36 @@ func (c *Column) DynamicBytes(row int) []byte {
 	return c.Arena[off : off+length]
 }
 
+// ViewInt64 configures c as a zero-copy TypeInt64 view over vals and an
+// optional null bitset (required when hasNulls is true, with length >=
+// NullWords(len(vals))). len(vals) must be <= MaxBatchRows.
+func (c *Column) ViewInt64(vals []int64, nulls []uint64, hasNulls bool) {
+	if len(vals) > MaxBatchRows {
+		panic("columnbatch: view row limit exceeded")
+	}
+	c.Type = TypeInt64
+	c.Scale = 0
+	c.Rows = len(vals)
+	c.I64 = vals
+	c.Nulls = nulls
+	c.hasNulls = hasNulls
+}
+
+// ViewFloat64 configures c as a zero-copy TypeFloat64 view over vals and an
+// optional null bitset (required when hasNulls is true, with length >=
+// NullWords(len(vals))). len(vals) must be <= MaxBatchRows.
+func (c *Column) ViewFloat64(vals []float64, nulls []uint64, hasNulls bool) {
+	if len(vals) > MaxBatchRows {
+		panic("columnbatch: view row limit exceeded")
+	}
+	c.Type = TypeFloat64
+	c.Scale = 0
+	c.Rows = len(vals)
+	c.F64 = vals
+	c.Nulls = nulls
+	c.hasNulls = hasNulls
+}
+
 // resizeNulls resizes Nulls to NullWords(rows) without allocating if capacity suffices.
 func (c *Column) resizeNulls(rows int) {
 	nw := NullWords(rows)

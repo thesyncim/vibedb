@@ -398,6 +398,9 @@ func checkedSubInt64(a, b int64) (int64, bool) {
 }
 
 func (s *decimalSum) add(value scalar, lease *aggregateLease, budget *aggregateBudget) error {
+	if value.isInt && len(value.num) == 0 {
+		return s.addCompact(value.ival, 0, intDigits64(value.ival), lease, budget)
+	}
 	// Before parsing a wide exponent or coefficient, reserve a conservative
 	// multiple of its spelling. This bounds every math/big temporary as well as
 	// the retained coefficient and parse buffer.
@@ -561,17 +564,28 @@ func detachAggregateExtremes(accs []aggAcc, columns []planColumn) {
 			continue
 		}
 		n := accs[i].num
-		if n == nil || n.n == 0 || len(n.extreme.num) == 0 {
+		if n == nil || n.n == 0 {
 			continue
 		}
-		n.owned = append(n.owned[:0], n.extreme.num...)
+		if len(n.extreme.num) == 0 {
+			if !n.extreme.isInt {
+				continue
+			}
+			n.owned = strconv.AppendInt(n.owned[:0], n.extreme.ival, 10)
+		} else {
+			n.owned = append(n.owned[:0], n.extreme.num...)
+		}
 		n.extreme.num = n.owned
 		n.extreme.raw = n.owned
 	}
 }
 
 func copyAggregateExtreme(dst *numberAcc, src scalar) {
-	dst.owned = append(dst.owned[:0], src.num...)
+	if len(src.num) == 0 && src.isInt {
+		dst.owned = strconv.AppendInt(dst.owned[:0], src.ival, 10)
+	} else {
+		dst.owned = append(dst.owned[:0], src.num...)
+	}
 	dst.extreme = src
 	dst.extreme.num = dst.owned
 	dst.extreme.raw = dst.owned

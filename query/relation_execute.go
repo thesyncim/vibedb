@@ -96,6 +96,7 @@ func (ctx *execCtx) extractRelationValues(
 		if err := cancellationCheckpoint(w.cancel, at); err != nil {
 			return err
 		}
+		ctx.invalidateDenseCol(column)
 		ordinal, root, suffix, err := relationPath(p.valuePaths[column], spool)
 		if err != nil {
 			return err
@@ -170,6 +171,7 @@ func (ctx *execCtx) extractRelationNums(
 		}
 		if root {
 			ctx.nums[column].vals = spool.columns[ordinal]
+			ctx.nums[column].denseInt = false
 			continue
 		}
 		raws, err := appendRelationPathColumn(
@@ -259,6 +261,7 @@ func (p *plan) unbindRelationRoots(ctx *execCtx) {
 	for column, path := range p.numPaths {
 		if len(path.pointer.Tokens) == 1 && column < len(ctx.nums) {
 			ctx.nums[column].vals = nil
+			ctx.nums[column].denseInt = false
 		}
 	}
 }
