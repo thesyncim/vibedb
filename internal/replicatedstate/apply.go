@@ -52,7 +52,8 @@ type commandPlan struct {
 	resultCode         uint32
 	affectedRows       int64
 	refusal            error
-	writeSession       bool
+	writeSession          bool
+	splitCaptureActivated bool
 	writeAuthority     bool
 	deleteAuthority    bool
 	writeSlot          bool
@@ -391,6 +392,7 @@ func (m *Machine) applyNormal(meta raftmodel.ApplyMeta, data []byte, completion 
 		if err := m.persistTransitionRows(next, nil, commandPlan{}, rows); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		m.retireSplitCaptureOnOwnershipEpochLocked()
 		return clonePublication(m.publication), nil
 	}
 	if kind == RecordSchema {
@@ -503,7 +505,7 @@ func (m *Machine) applyNormal(meta raftmodel.ApplyMeta, data []byte, completion 
 	if err := m.persistTransitionRows(next, plan.changes, plan, plan.systemRows); err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
-	if command.Kind() == replication.CommandSplitCaptureActivate && plan.resultCode == ResultApplied && !plan.conflict && !plan.exactDuplicate && m.capture == nil {
+	if command.Kind() == replication.CommandSplitCaptureActivate && plan.splitCaptureActivated && plan.resultCode == ResultApplied && !plan.conflict && !plan.exactDuplicate && m.capture == nil {
 		if err := m.activateAppliedSplitCapture(command, meta.Index); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}

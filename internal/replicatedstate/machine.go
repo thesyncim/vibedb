@@ -442,17 +442,23 @@ func OpenBundle(
 	m.publication = publicationFromState(state)
 	m.transactionIntents = openedTransactions.intents
 	m.transactionIntentKeys = openedTransactions.intentKeys
-	m.splitCaptureActivation = openedTransactions.activation
+	activeActivation := openedTransactions.activation
+	if activeActivation != nil &&
+		activeActivation.Command.BindingDigest != SplitCaptureBindingDigest(state.Binding) &&
+		(m.reservedCaptureTarget.Collection == nil || m.reservedCaptureTarget.Collection.Len() == 0) {
+		activeActivation = nil
+	}
+	m.splitCaptureActivation = activeActivation
 	m.routeGate = openedRouteGate
 	if sourceRecovery {
 		m.schemaTransitioned = true
 		return m, nil
 	}
-	if openedTransactions.activation != nil {
+	if activeActivation != nil {
 		if options.TransitionCaptureFactory == nil || options.TransitionCapture != nil {
 			return nil, ErrSplitCaptureActivation
 		}
-		capture, captureErr := options.TransitionCaptureFactory(*openedTransactions.activation)
+		capture, captureErr := options.TransitionCaptureFactory(*activeActivation)
 		if captureErr != nil || capture == nil {
 			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
 		}
