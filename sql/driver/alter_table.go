@@ -82,6 +82,19 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
+		var addedFK *foreignKeyMeta
+		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.ForeignKey != nil {
+			prospectiveMeta := cloneTableMeta(t.meta)
+			prospectiveMeta.Schema = schemaMetaFrom(schema)
+			fk, fkErr := d.buildForeignKeyMetaLocked(definition.Table, prospectiveMeta, *alt.Column.ForeignKey, t.meta.ForeignKeys)
+			if fkErr != nil {
+				return fkErr
+			}
+			if valErr := d.validateExistingRowsForForeignKeyLocked(ctx, definition.Table, t, fk); valErr != nil {
+				return valErr
+			}
+			addedFK = &fk
+		}
 		var prevFields []schemaFieldMeta
 		if t.meta != nil && t.meta.Schema != nil {
 			prevFields = append(prevFields, t.meta.Schema.Fields...)
@@ -91,10 +104,33 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		); err != nil {
 			return err
 		}
-		return d.attachAddedColumnMetadataLocked(definition.Table, statement.Tree().AlterTable, prevFields)
+		if err := d.attachAddedColumnMetadataLocked(definition.Table, statement.Tree().AlterTable, prevFields); err != nil {
+			return err
+		}
+		if addedFK != nil {
+			cur := d.tables[definition.Table]
+			if cur != nil && cur.meta != nil {
+				prev := cur.meta.ForeignKeys
+				cur.meta.ForeignKeys = append(cur.meta.ForeignKeys, *addedFK)
+				if published, pErr := d.persistCatalogLocked(); pErr != nil {
+					if !published {
+						cur.meta.ForeignKeys = prev
+					}
+					return pErr
+				}
+				d.advanceLayoutEpochLocked()
+			}
+		}
+		return nil
 	case sqlast.AlterDropColumn:
 		if definition.Field.Path == t.meta.PrimaryKey {
 			return fmt.Errorf("vibedb: ALTER TABLE cannot drop primary key column %q", definition.Field.Path)
+		}
+		if refTable, fkName := d.columnReferencedByForeignKeyLocked(definition.Table, definition.Field.Path); fkName != "" {
+			return fmt.Errorf(
+				"%w: cannot drop column %q of table %q because foreign key constraint %q on table %q depends on it",
+				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, fkName, refTable,
+			)
 		}
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			return append(fields[:idx], fields[idx+1:]...), nil
@@ -209,7 +245,32 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		return nil
 	case sqlast.AlterAddConstraint:
-		if alt := statement.Tree().AlterTable; alt != nil && t.meta != nil && alt.Column.CheckSQL != "" {
+		alt := statement.Tree().AlterTable
+		if alt == nil || t.meta == nil {
+			return nil
+		}
+		if alt.ForeignKey != nil {
+			fk, fkErr := d.buildForeignKeyMetaLocked(definition.Table, t.meta, *alt.ForeignKey, t.meta.ForeignKeys)
+			if fkErr != nil {
+				return fkErr
+			}
+			if valErr := d.validateExistingRowsForForeignKeyLocked(ctx, definition.Table, t, fk); valErr != nil {
+				return valErr
+			}
+			prev := t.meta.ForeignKeys
+			t.meta.ForeignKeys = append(t.meta.ForeignKeys, fk)
+			if published, pErr := d.persistCatalogLocked(); pErr != nil {
+				if !published {
+					t.meta.ForeignKeys = prev
+				} else {
+					d.advanceLayoutEpochLocked()
+				}
+				return pErr
+			}
+			d.advanceLayoutEpochLocked()
+			return nil
+		}
+		if alt.Column.CheckSQL != "" {
 			t.meta.Checks = append(t.meta.Checks, alt.Column.CheckSQL)
 			if _, err := d.persistCatalogLocked(); err != nil {
 				return err
@@ -218,6 +279,38 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		return nil
 	case sqlast.AlterDropConstraint:
+		alt := statement.Tree().AlterTable
+		if alt == nil || t.meta == nil {
+			return nil
+		}
+		cname := alt.NewName
+		idx := -1
+		for i := range t.meta.ForeignKeys {
+			if t.meta.ForeignKeys[i].Name == cname {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			if definition.IfExists || alt.IfExists {
+				return nil
+			}
+			return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, cname, definition.Table)
+		}
+		prev := t.meta.ForeignKeys
+		next := make([]foreignKeyMeta, 0, len(prev)-1)
+		next = append(next, prev[:idx]...)
+		next = append(next, prev[idx+1:]...)
+		t.meta.ForeignKeys = next
+		if published, pErr := d.persistCatalogLocked(); pErr != nil {
+			if !published {
+				t.meta.ForeignKeys = prev
+			} else {
+				d.advanceLayoutEpochLocked()
+			}
+			return pErr
+		}
+		d.advanceLayoutEpochLocked()
 		return nil
 	case sqlast.AlterRenameTable:
 		if _, exists := d.tables[definition.NewName]; exists {
@@ -229,7 +322,20 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			d.catalog.Tables[definition.NewName] = d.catalog.Tables[definition.Table]
 			delete(d.catalog.Tables, definition.Table)
 		}
+		for _, otherTable := range d.tables {
+			if otherTable == nil || otherTable.meta == nil {
+				continue
+			}
+			for i := range otherTable.meta.ForeignKeys {
+				if otherTable.meta.ForeignKeys[i].RefTable == definition.Table {
+					otherTable.meta.ForeignKeys[i].RefTable = definition.NewName
+				}
+			}
+		}
 		_, err := d.persistCatalogLocked()
+		if err == nil {
+			d.advanceLayoutEpochLocked()
+		}
 		return err
 	default:
 		return fmt.Errorf("vibedb: unsupported ALTER TABLE action %d", definition.Action)
@@ -477,6 +583,30 @@ func (d *database) updateRenamedColumnMetadataLocked(
 			meta.OwnerColumn = newColName
 			updatedSeqs = append(updatedSeqs, name)
 			changed = true
+		}
+	}
+	oldPtr := "/" + oldColName
+	for i := range t.meta.ForeignKeys {
+		for j := range t.meta.ForeignKeys[i].Columns {
+			if t.meta.ForeignKeys[i].Columns[j] == oldPtr {
+				t.meta.ForeignKeys[i].Columns[j] = newPtr
+				changed = true
+			}
+		}
+	}
+	for _, otherTable := range d.tables {
+		if otherTable == nil || otherTable.meta == nil {
+			continue
+		}
+		for i := range otherTable.meta.ForeignKeys {
+			if otherTable.meta.ForeignKeys[i].RefTable == tableName {
+				for j := range otherTable.meta.ForeignKeys[i].RefColumns {
+					if otherTable.meta.ForeignKeys[i].RefColumns[j] == oldPtr {
+						otherTable.meta.ForeignKeys[i].RefColumns[j] = newPtr
+						changed = true
+					}
+				}
+			}
 		}
 	}
 	if !changed {

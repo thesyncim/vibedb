@@ -566,7 +566,7 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 		`DROP FUNCTION public.f(integer, text)`,
 		`DROP TRIGGER trg ON docs`,
 		`DROP DATABASE old_db WITH (FORCE)`,
-		`DROP TABLE docs CASCADE`,
+		`DROP TABLE docs, other`,
 		`DROP INDEX by_kind CASCADE`,
 		`DROP INDEX by_kind ON docs CASCADE`,
 		`TRUNCATE TABLE docs RESTART IDENTITY`,

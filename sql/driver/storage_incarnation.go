@@ -203,6 +203,9 @@ func storageIdentityValid(identity string) bool {
 
 func cloneTableMeta(source *tableMeta) *tableMeta {
 	clone := *source
+	if len(source.PrimaryKeys) != 0 {
+		clone.PrimaryKeys = append([]string(nil), source.PrimaryKeys...)
+	}
 	if source.Schema != nil {
 		schema := *source.Schema
 		schema.Fields = append([]schemaFieldMeta(nil), source.Schema.Fields...)
@@ -214,6 +217,23 @@ func cloneTableMeta(source *tableMeta) *tableMeta {
 			Name:   source.Indexes[i].Name,
 			Paths:  append([]string(nil), source.Indexes[i].Paths...),
 			Unique: source.Indexes[i].Unique,
+			Method: source.Indexes[i].Method,
+		}
+	}
+	if len(source.Checks) != 0 {
+		clone.Checks = append([]string(nil), source.Checks...)
+	}
+	if len(source.ForeignKeys) != 0 {
+		clone.ForeignKeys = make([]foreignKeyMeta, len(source.ForeignKeys))
+		for i := range source.ForeignKeys {
+			clone.ForeignKeys[i] = foreignKeyMeta{
+				Name:       source.ForeignKeys[i].Name,
+				Columns:    append([]string(nil), source.ForeignKeys[i].Columns...),
+				RefTable:   source.ForeignKeys[i].RefTable,
+				RefColumns: append([]string(nil), source.ForeignKeys[i].RefColumns...),
+				OnDelete:   source.ForeignKeys[i].OnDelete,
+				OnUpdate:   source.ForeignKeys[i].OnUpdate,
+			}
 		}
 	}
 	return &clone
@@ -239,6 +259,12 @@ func (d *database) truncateTableStorageLockedContext(
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
+	if childTable, fkName := d.firstReferencingForeignKeyLocked(name, true); childTable != "" {
+		return fmt.Errorf(
+			"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
+			ErrDependentObjects, name, fkName, childTable,
+		)
+	}
 	return d.replaceTableStorageLockedContext(
 		ctx, name, t.meta.Indexes, t.schema, false,
 	)
@@ -257,15 +283,29 @@ func (d *database) dropIndexStorageLockedContext(
 	}
 	indexes := make([]indexMeta, 0, len(t.meta.Indexes))
 	found := false
+	var dropped indexMeta
 	for i := range t.meta.Indexes {
 		if t.meta.Indexes[i].Name == indexName {
 			found = true
+			dropped = t.meta.Indexes[i]
 			continue
 		}
 		indexes = append(indexes, t.meta.Indexes[i])
 	}
 	if !found {
 		return fmt.Errorf("%w: %q", ErrIndexNotFound, indexName)
+	}
+	if dropped.Unique && dropped.Method == "" {
+		prospective := cloneTableMeta(t.meta)
+		prospective.Indexes = indexes
+		for _, ref := range d.referencingForeignKeysLocked(tableName) {
+			if _, _, _, stillBacked := matchUniqueBacking(prospective, ref.fk.RefColumns); !stillBacked {
+				return fmt.Errorf(
+					"%w: cannot drop index %q on table %q because foreign key constraint %q on table %q depends on it",
+					ErrDependentObjects, indexName, tableName, ref.fk.Name, ref.childTable,
+				)
+			}
+		}
 	}
 	return d.replaceTableStorageLockedContext(
 		ctx, tableName, indexes, t.schema, true,
@@ -357,7 +397,7 @@ func (d *database) replaceTableStorageLockedContext(
 	preserveSchemaFieldMetadata(meta.Schema, old.meta.Schema)
 	meta.Materialized = false
 	candidate := &table{
-		meta: meta, schema: schema, primary: old.primary,
+		meta: meta, schema: schema, primary: old.primary, primaries: old.primaries,
 	}
 	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
 		return fmt.Errorf("vibedb: replacement table %q: %w", name, err)

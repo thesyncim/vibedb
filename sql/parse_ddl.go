@@ -135,13 +135,14 @@ func (p *Parser) parseAlterTableBody() error {
 		p.advance()
 		if tokenTextEqual(p.tok, "CONSTRAINT") {
 			p.advance()
-			if _, err := p.parseAliasName("a constraint name"); err != nil {
+			cname, err := p.parseAliasName("a constraint name")
+			if err != nil {
 				return err
 			}
-			return p.parseAlterAddConstraint()
+			return p.parseAlterAddConstraint(cname)
 		}
 		if p.atKeyword(kwUnique) || tokenTextEqual(p.tok, "CHECK") || tokenTextEqual(p.tok, "FOREIGN") {
-			return p.parseAlterAddConstraint()
+			return p.parseAlterAddConstraint("")
 		}
 		if tokenTextEqual(p.tok, "COLUMN") {
 			p.advance()
@@ -316,8 +317,9 @@ func (p *Parser) parseAlterTableBody() error {
 	return p.resolvePaths()
 }
 
-func (p *Parser) parseAlterAddConstraint() error {
+func (p *Parser) parseAlterAddConstraint(constraintName string) error {
 	p.alter.Action = AlterAddConstraint
+	p.alter.NewName = constraintName
 	switch {
 	case p.atKeyword(kwUnique):
 		if _, err := p.parseColumnPathList("UNIQUE"); err != nil {
@@ -331,9 +333,11 @@ func (p *Parser) parseAlterAddConstraint() error {
 		p.alter.Column.CheckExpr = chk
 		p.alter.Column.CheckSQL = chkSQL
 	case tokenTextEqual(p.tok, "FOREIGN"):
-		if err := p.parseForeignKeyConstraint(); err != nil {
+		fk, err := p.parseForeignKeyConstraint(constraintName)
+		if err != nil {
 			return err
 		}
+		p.alter.ForeignKey = &fk
 	default:
 		return p.errHere("expected UNIQUE, CHECK, or FOREIGN KEY in ADD CONSTRAINT")
 	}
@@ -402,11 +406,14 @@ func (p *Parser) parseTableItems() error {
 	columns := p.cols[:0]
 	keys := p.keyPaths[:0]
 	for {
+		var constraintName string
 		if tokenTextEqual(p.tok, "CONSTRAINT") {
 			p.advance()
-			if _, err := p.parseAliasName("a constraint name"); err != nil {
+			cname, err := p.parseAliasName("a constraint name")
+			if err != nil {
 				return err
 			}
+			constraintName = cname
 		}
 		if p.atKeyword(kwPrimary) {
 			pos := p.tok.pos
@@ -433,9 +440,11 @@ func (p *Parser) parseTableItems() error {
 			p.tbl.CheckConstraints = append(p.tbl.CheckConstraints, chk)
 			p.tbl.CheckSQLs = append(p.tbl.CheckSQLs, chkSQL)
 		} else if tokenTextEqual(p.tok, "FOREIGN") {
-			if err := p.parseForeignKeyConstraint(); err != nil {
+			fk, err := p.parseForeignKeyConstraint(constraintName)
+			if err != nil {
 				return err
 			}
+			p.tbl.ForeignKeys = append(p.tbl.ForeignKeys, fk)
 		} else if err := p.rejectTableConstraint(); err != nil {
 			return err
 		} else {
@@ -453,6 +462,11 @@ func (p *Parser) parseTableItems() error {
 				}
 				p.tbl.PrimaryKeyPos = column.Pos
 				keys = append(keys, column.Path)
+			}
+			if column.ForeignKey != nil {
+				fk := *column.ForeignKey
+				fk.Columns = []*PathExpr{column.Path}
+				p.tbl.ForeignKeys = append(p.tbl.ForeignKeys, fk)
 			}
 		}
 		if p.tok.kind != tokComma {
@@ -525,17 +539,26 @@ func (p *Parser) parseCheckConstraint() (*Expr, string, error) {
 	return expr, sqlText, nil
 }
 
-func (p *Parser) parseForeignKeyConstraint() error {
+func (p *Parser) parseForeignKeyConstraint(constraintName string) (ForeignKeyDef, error) {
+	fk := ForeignKeyDef{
+		Name: constraintName,
+		Pos:  p.tok.pos,
+	}
 	p.advance() // FOREIGN
 	if err := p.expectKeyword(kwKey, "KEY after FOREIGN"); err != nil {
-		return err
+		return ForeignKeyDef{}, err
 	}
 	if err := p.expect(tokLParen, "'(' after FOREIGN KEY"); err != nil {
-		return err
+		return ForeignKeyDef{}, err
 	}
 	for {
-		if _, err := p.parsePath(false); err != nil {
-			return err
+		colPath, err := p.parsePath(false)
+		if err != nil {
+			return ForeignKeyDef{}, err
+		}
+		fk.Columns = append(fk.Columns, colPath)
+		if len(fk.Columns) > maxIndexColumns {
+			return ForeignKeyDef{}, p.errfAt(colPath.Pos, "FOREIGN KEY may name at most %d columns", maxIndexColumns)
 		}
 		if p.tok.kind != tokComma {
 			break
@@ -543,26 +566,39 @@ func (p *Parser) parseForeignKeyConstraint() error {
 		p.advance()
 	}
 	if err := p.expect(tokRParen, "')'"); err != nil {
-		return err
+		return ForeignKeyDef{}, err
 	}
 	if !tokenTextEqual(p.tok, "REFERENCES") {
-		return p.errHere("expected REFERENCES after FOREIGN KEY (...)")
+		return ForeignKeyDef{}, p.errHere("expected REFERENCES after FOREIGN KEY (...)")
 	}
-	_, err := p.parseReferencesClause()
-	return err
+	refTable, refCols, onDelete, onUpdate, err := p.parseReferencesClause()
+	if err != nil {
+		return ForeignKeyDef{}, err
+	}
+	fk.RefTable = refTable
+	fk.RefColumns = refCols
+	fk.OnDelete = onDelete
+	fk.OnUpdate = onUpdate
+	return fk, nil
 }
 
-func (p *Parser) parseReferencesClause() (string, error) {
+func (p *Parser) parseReferencesClause() (string, []*PathExpr, ReferentialAction, ReferentialAction, error) {
 	p.advance() // REFERENCES
 	refTable, _, err := p.parseCollectionName()
 	if err != nil {
-		return "", err
+		return "", nil, ReferentialNoAction, ReferentialNoAction, err
 	}
+	var refCols []*PathExpr
 	if p.tok.kind == tokLParen {
 		p.advance()
 		for {
-			if _, err := p.parsePath(false); err != nil {
-				return "", err
+			colPath, err := p.parsePath(false)
+			if err != nil {
+				return "", nil, ReferentialNoAction, ReferentialNoAction, err
+			}
+			refCols = append(refCols, colPath)
+			if len(refCols) > maxIndexColumns {
+				return "", nil, ReferentialNoAction, ReferentialNoAction, p.errfAt(colPath.Pos, "REFERENCES may name at most %d columns", maxIndexColumns)
 			}
 			if p.tok.kind != tokComma {
 				break
@@ -570,36 +606,66 @@ func (p *Parser) parseReferencesClause() (string, error) {
 			p.advance()
 		}
 		if err := p.expect(tokRParen, "')'"); err != nil {
-			return "", err
+			return "", nil, ReferentialNoAction, ReferentialNoAction, err
 		}
 	}
+	var onDelete, onUpdate ReferentialAction
+	seenDelete, seenUpdate := false, false
 	for p.atKeyword(kwOn) {
 		p.advance() // ON
-		if p.atKeyword(kwDelete) || p.atKeyword(kwUpdate) {
+		isDelete := false
+		if p.atKeyword(kwDelete) {
+			if seenDelete {
+				return "", nil, ReferentialNoAction, ReferentialNoAction, p.errHere("ON DELETE specified more than once in REFERENCES")
+			}
+			seenDelete = true
+			isDelete = true
+			p.advance()
+		} else if p.atKeyword(kwUpdate) {
+			if seenUpdate {
+				return "", nil, ReferentialNoAction, ReferentialNoAction, p.errHere("ON UPDATE specified more than once in REFERENCES")
+			}
+			seenUpdate = true
 			p.advance()
 		} else {
-			return "", p.errHere("expected DELETE or UPDATE after ON in REFERENCES")
+			return "", nil, ReferentialNoAction, ReferentialNoAction, p.errHere("expected DELETE or UPDATE after ON in REFERENCES")
 		}
+		var action ReferentialAction
 		switch {
-		case tokenTextEqual(p.tok, "CASCADE"), tokenTextEqual(p.tok, "RESTRICT"):
+		case tokenTextEqual(p.tok, "CASCADE"):
+			action = ReferentialCascade
+			p.advance()
+		case tokenTextEqual(p.tok, "RESTRICT"):
+			action = ReferentialRestrict
 			p.advance()
 		case tokenTextEqual(p.tok, "NO"):
 			p.advance()
 			if !tokenTextEqual(p.tok, "ACTION") {
-				return "", p.errHere("expected ACTION after NO")
+				return "", nil, ReferentialNoAction, ReferentialNoAction, p.errHere("expected ACTION after NO")
 			}
+			action = ReferentialNoAction
 			p.advance()
 		case p.atKeyword(kwSet):
 			p.advance()
-			if !p.atKeyword(kwNull) && !p.atKeyword(kwDefault) {
-				return "", p.errHere("expected NULL or DEFAULT after SET")
+			if p.atKeyword(kwNull) {
+				action = ReferentialSetNull
+				p.advance()
+			} else if p.atKeyword(kwDefault) {
+				action = ReferentialSetDefault
+				p.advance()
+			} else {
+				return "", nil, ReferentialNoAction, ReferentialNoAction, p.errHere("expected NULL or DEFAULT after SET")
 			}
-			p.advance()
 		default:
-			return "", p.errHere("expected referential action (CASCADE, RESTRICT, NO ACTION, SET NULL, SET DEFAULT)")
+			return "", nil, ReferentialNoAction, ReferentialNoAction, p.errHere("expected referential action (CASCADE, RESTRICT, NO ACTION, SET NULL, SET DEFAULT)")
+		}
+		if isDelete {
+			onDelete = action
+		} else {
+			onUpdate = action
 		}
 	}
-	return refTable, nil
+	return refTable, refCols, onDelete, onUpdate, nil
 }
 
 func (p *Parser) parsePrimaryKeyList(dst []*PathExpr) ([]*PathExpr, error) {
@@ -657,6 +723,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 		column.Type = kind | TypeNull
 	}
 	var nullability uint8
+	var colConstraintName string
 	for {
 		switch {
 		case p.atKeyword(kwNot):
@@ -673,6 +740,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			if column.Type == 0 {
 				return column, p.errAt(column.Pos, "a column whose type is NULL cannot also be NOT NULL")
 			}
+			colConstraintName = ""
 		case p.atKeyword(kwNull):
 			if nullability != 0 {
 				return column, p.errHere("NULL and NOT NULL are contradictory column constraints")
@@ -691,6 +759,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			column.Required = false
 			column.Type |= TypeNull
 			column.explicitNull = true
+			colConstraintName = ""
 		case p.atKeyword(kwPrimary):
 			p.advance()
 			if err := p.expectKeyword(kwKey, "KEY after PRIMARY"); err != nil {
@@ -708,6 +777,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			if column.Type == 0 {
 				return column, p.errAt(column.Pos, "a PRIMARY KEY cannot have the type NULL")
 			}
+			colConstraintName = ""
 		case p.atKeyword(kwDefault):
 			if column.Identity != IdentityNone {
 				return column, p.errHere("multiple default values specified for column: cannot combine DEFAULT and GENERATED AS IDENTITY")
@@ -727,6 +797,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			if defStart >= 0 && defEnd >= defStart && defEnd <= len(p.lx.src) {
 				column.DefaultSQL = strings.TrimSpace(p.lx.src[defStart:defEnd])
 			}
+			colConstraintName = ""
 		case tokenTextEqual(p.tok, "GENERATED"):
 			if column.Identity != IdentityNone {
 				return column, p.errHere("multiple identity specifications for column")
@@ -778,9 +849,11 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			column.IdentityOptions = idOpts
 			column.Required = true
 			column.Type &^= TypeNull
+			colConstraintName = ""
 		case p.atKeyword(kwUnique):
 			p.advance()
 			column.Unique = true
+			colConstraintName = ""
 		case tokenTextEqual(p.tok, "CHECK"):
 			chk, chkSQL, err := p.parseCheckConstraint()
 			if err != nil {
@@ -788,17 +861,31 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			}
 			column.CheckExpr = chk
 			column.CheckSQL = chkSQL
+			colConstraintName = ""
 		case tokenTextEqual(p.tok, "REFERENCES"):
-			ref, err := p.parseReferencesClause()
+			refPos := p.tok.pos
+			ref, refCols, onDelete, onUpdate, err := p.parseReferencesClause()
 			if err != nil {
 				return column, err
 			}
 			column.References = ref
+			column.ForeignKey = &ForeignKeyDef{
+				Name:       colConstraintName,
+				Columns:    []*PathExpr{column.Path},
+				RefTable:   ref,
+				RefColumns: refCols,
+				OnDelete:   onDelete,
+				OnUpdate:   onUpdate,
+				Pos:        refPos,
+			}
+			colConstraintName = ""
 		case tokenTextEqual(p.tok, "CONSTRAINT"):
 			p.advance()
-			if _, err := p.parseAliasName("a constraint name"); err != nil {
+			cname, err := p.parseAliasName("a constraint name")
+			if err != nil {
 				return column, err
 			}
+			colConstraintName = cname
 		case p.atKeyword(kwCollate):
 			return column, p.errHere("COLLATE is not supported: strings compare by decoded content")
 		default:

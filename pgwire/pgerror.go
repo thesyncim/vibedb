@@ -78,6 +78,8 @@ const (
 	sqlstateTooManyConnections            = "53300"
 	sqlstateQueryCanceled                 = "57014"
 	sqlstateUniqueViolation               = "23505"
+	sqlstateForeignKeyViolation           = "23503"
+	sqlstateInvalidForeignKey             = "42830"
 	sqlstateCheckViolation                = "23514"
 	sqlstateSerializationFailure          = "40001"
 	sqlstateStatementCompletionUnknown    = "40003"
@@ -462,15 +464,21 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 			result.withHint(hinted.SQLHint())
 		}
 		return result
-	case errors.Is(err, sqldriver.ErrIndexExists):
+	case errors.Is(err, sqldriver.ErrIndexExists),
+		errors.Is(err, sqldriver.ErrConstraintExists):
 		return newError(sqlstateDuplicateObject, err.Error())
-	case errors.Is(err, sqldriver.ErrIndexNotFound):
+	case errors.Is(err, sqldriver.ErrIndexNotFound),
+		errors.Is(err, sqldriver.ErrConstraintNotFound):
 		return newError(sqlstateUndefinedObject, err.Error())
 	case errors.Is(err, sqldriver.ErrIndexAmbiguous):
 		return newError(sqlstateAmbiguousAlias, err.Error())
 	case errors.Is(err, sqldriver.ErrDuplicatePrimaryKey),
 		errors.Is(err, sqldriver.ErrUniqueConstraint):
 		return newError(sqlstateUniqueViolation, err.Error())
+	case errors.Is(err, sqldriver.ErrForeignKeyViolation):
+		return newError(sqlstateForeignKeyViolation, err.Error())
+	case errors.Is(err, sqldriver.ErrInvalidForeignKey):
+		return newError(sqlstateInvalidForeignKey, err.Error())
 	case errors.Is(err, store.ErrSchemaViolation),
 		errors.Is(err, sqldriver.ErrCheckViolation):
 		return newError(sqlstateCheckViolation, err.Error())

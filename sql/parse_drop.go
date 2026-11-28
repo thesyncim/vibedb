@@ -56,19 +56,15 @@ func (p *Parser) parseDropTable() error {
 		}
 	}
 	behavior := p.acceptDropBehavior()
-	if multiple || behavior == dropCascade {
+	if multiple {
 		if err := p.expectEnd(); err != nil {
 			return err
 		}
-		if multiple {
-			return p.featureNotSupportedHere(
-				"DROP TABLE of multiple tables is not supported",
-			)
-		}
 		return p.featureNotSupportedHere(
-			"DROP TABLE CASCADE is not supported; remove dependencies explicitly",
+			"DROP TABLE of multiple tables is not supported",
 		)
 	}
+	p.drop.Cascade = behavior == dropCascade
 	if err := p.rejectAlias(); err != nil {
 		return err
 	}

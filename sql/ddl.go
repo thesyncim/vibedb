@@ -162,6 +162,9 @@ type CreateTableStmt struct {
 	// CheckConstraints holds table-level CHECK (...) constraints.
 	CheckConstraints []*Expr
 	CheckSQLs        []string
+	// ForeignKeys holds all table-level and column-level FOREIGN KEY
+	// constraints in declaration order.
+	ForeignKeys []ForeignKeyDef
 	// AsQuery holds the source SELECT for CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
 	AsQuery    *SelectStmt
 	AsQuerySQL string
@@ -227,6 +230,8 @@ type ColumnDef struct {
 	CheckSQL  string
 	// References records an inline REFERENCES target table name.
 	References string
+	// ForeignKey records an inline REFERENCES constraint definition, if present.
+	ForeignKey *ForeignKeyDef
 	Pos        int
 
 	// explicitNull distinguishes a nullable column (the SQL default) from one
@@ -234,6 +239,45 @@ type ColumnDef struct {
 	// implicitly nullable column required, but must reject a contradictory
 	// explicit NULL constraint.
 	explicitNull bool
+}
+
+// ReferentialAction identifies the ON DELETE or ON UPDATE behavior of a
+// FOREIGN KEY constraint.
+type ReferentialAction uint8
+
+const (
+	ReferentialNoAction ReferentialAction = iota
+	ReferentialRestrict
+	ReferentialCascade
+	ReferentialSetNull
+	ReferentialSetDefault
+)
+
+// String returns the canonical SQL spelling of a referential action.
+func (a ReferentialAction) String() string {
+	switch a {
+	case ReferentialRestrict:
+		return "RESTRICT"
+	case ReferentialCascade:
+		return "CASCADE"
+	case ReferentialSetNull:
+		return "SET NULL"
+	case ReferentialSetDefault:
+		return "SET DEFAULT"
+	default:
+		return "NO ACTION"
+	}
+}
+
+// ForeignKeyDef represents a column-level or table-level FOREIGN KEY constraint.
+type ForeignKeyDef struct {
+	Name       string
+	Columns    []*PathExpr
+	RefTable   string
+	RefColumns []*PathExpr
+	OnDelete   ReferentialAction
+	OnUpdate   ReferentialAction
+	Pos        int
 }
 
 // AlterTableAction identifies the specific ALTER TABLE operation.
@@ -258,6 +302,7 @@ type AlterTableStmt struct {
 	Action      AlterTableAction
 	Table       string
 	Column      ColumnDef
+	ForeignKey  *ForeignKeyDef
 	NewName     string
 	IfNotExists bool
 	IfExists    bool
