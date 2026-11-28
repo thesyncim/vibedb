@@ -422,8 +422,8 @@ func TestSQLScalarInt64FastPathAndOverflowFallback(t *testing.T) {
 	if !cur.Next() {
 		t.Fatal("missing row")
 	}
-	if v, ok := cur.Cell(0).Int64(); !ok || v != 42 {
-		t.Fatalf("Int64() = (%d, %t), want (42, true)", v, ok)
+	if got := string(cur.Cell(0).JSON()); got != "4.2e1" {
+		t.Fatalf("JSON() = %q, want %q", got, "4.2e1")
 	}
 	if got := string(appendInt64ScalarDecimal(nil, math.MinInt64)); got != "-9.223372036854775808e18" {
 		t.Fatalf("appendInt64ScalarDecimal(MinInt64) = %s", got)
@@ -550,12 +550,12 @@ func TestSQLScalarSinglePassPredicateLimitOffsetAndErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, wantVal := range []int64{4, 5} {
+	for _, wantVal := range []string{"4", "5"} {
 		if !cur.Next() {
-			t.Fatalf("missing row for %d", wantVal)
+			t.Fatalf("missing row for %s", wantVal)
 		}
-		if v, ok := cur.Cell(0).Int64(); !ok || v != wantVal {
-			t.Fatalf("got (%d, %t), want (%d, true)", v, ok, wantVal)
+		if got := string(cur.Cell(0).JSON()); got != wantVal {
+			t.Fatalf("got %q, want %q", got, wantVal)
 		}
 	}
 	if cur.Next() {
