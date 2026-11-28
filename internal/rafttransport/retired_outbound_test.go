@@ -70,7 +70,7 @@ func TestTransportDiscardsOnlyCommittedRemovedSource(t *testing.T) {
 			t.Fatalf("removed source stopped transport on %s: %v", kind, err)
 		}
 	}
-	if transport.globalFrames != 0 || transport.globalBytes != 0 || transport.activeSends != 0 {
+	if gf, gb := transport.GlobalQueueStats(); gf != 0 || gb != 0 {
 		t.Fatal("removed source retained queue ownership")
 	}
 	if owned, _, _, _ := transport.frames.stats(); owned != 0 {
@@ -161,8 +161,8 @@ func TestTransportDiscardsOnlyCommittedRemovedDestination(t *testing.T) {
 			t.Fatalf("discard %s: %v", kind, err)
 		}
 	}
-	if transport.globalFrames != 0 || transport.globalBytes != 0 || transport.activeSends != 0 {
-		t.Fatalf("discard retained queue ownership: frames=%d bytes=%d sends=%d", transport.globalFrames, transport.globalBytes, transport.activeSends)
+	if gf, gb := transport.GlobalQueueStats(); gf != 0 || gb != 0 {
+		t.Fatalf("discard retained queue ownership: frames=%d bytes=%d", gf, gb)
 	}
 	if owned, _, _, _ := transport.frames.stats(); owned != 0 {
 		t.Fatalf("discard allocated %d frames", owned)

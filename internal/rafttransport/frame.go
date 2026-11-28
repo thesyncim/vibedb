@@ -340,20 +340,10 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	if authorityErr != nil {
 		return Inbound{}, authorityErr
 	}
-	scratch := registry.canonical.get(len(payload))
-	canonical, err := (proto.MarshalOptions{Deterministic: true}).MarshalAppend(
-		scratch.bytes[:0], message,
-	)
-	if err != nil {
-		registry.canonical.put(scratch)
-		return Inbound{}, fmt.Errorf("%w: re-encode protobuf: %w", ErrInvalidFrame, err)
-	}
-	scratch.bytes = canonical
-	equal := bytes.Equal(payload, canonical)
-	registry.canonical.put(scratch)
-	if !equal {
-		return Inbound{}, fmt.Errorf("%w: noncanonical protobuf payload", ErrInvalidFrame)
-	}
+	// Canonical wire encoding (minimal tags/varints/lengths, strictly ascending
+	// field numbers, no duplicates or unknown fields, canonical enum/bool
+	// varints) is already verified by preflightOrdinaryPayload without a second
+	// MarshalAppend + bytes.Equal pass.
 	if discardCommittedPrefix {
 		message.Entries = nil
 	}

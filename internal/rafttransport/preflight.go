@@ -8,10 +8,14 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// preflightOrdinaryPayload rejects hostile protobuf graph shapes without
-// allocating message, entry, snapshot, response, or unknown-field objects.
+// preflightOrdinaryPayload rejects hostile and noncanonical protobuf graph
+// shapes without allocating message, entry, snapshot, response, or
+// unknown-field objects. Together with proto.Unmarshal (DiscardUnknown: false)
+// and MeasureOrdinaryMessage, it proves exact canonical deterministic proto2
+// wire encoding for pb.Message and pb.Entry without a second marshal pass.
 func preflightOrdinaryPayload(payload []byte) error {
 	var seen uint16
+	var lastNumber protowire.Number
 	var messageType uint64
 	var term uint64
 	entryCount := 0
@@ -28,13 +32,21 @@ func preflightOrdinaryPayload(payload []byte) error {
 		if number < 1 || number > 14 {
 			return fmt.Errorf("%w: unknown protobuf field %d", ErrInvalidFrame, number)
 		}
-		if number != 7 {
+		if number == 7 {
+			if number < lastNumber {
+				return fmt.Errorf("%w: noncanonical protobuf field order", ErrInvalidFrame)
+			}
+		} else {
 			bit := uint16(1) << number
 			if seen&bit != 0 {
 				return fmt.Errorf("%w: duplicate protobuf field %d", ErrInvalidFrame, number)
 			}
+			if number <= lastNumber {
+				return fmt.Errorf("%w: noncanonical protobuf field order", ErrInvalidFrame)
+			}
 			seen |= bit
 		}
+		lastNumber = number
 
 		switch number {
 		case 1, 2, 3, 4, 5, 6, 8, 10, 11:
@@ -45,11 +57,14 @@ func preflightOrdinaryPayload(payload []byte) error {
 			if err != nil {
 				return err
 			}
+			if number == 1 {
+				if uint64(int64(int32(value))) != value {
+					return fmt.Errorf("%w: noncanonical enum varint", ErrInvalidFrame)
+				}
+				messageType = value
+			}
 			if number == 10 && value > 1 {
 				return fmt.Errorf("%w: non-boolean reject field", ErrInvalidFrame)
-			}
-			if number == 1 {
-				messageType = value
 			}
 			if number == 4 {
 				term = value
@@ -103,6 +118,7 @@ func preflightOrdinaryPayload(payload []byte) error {
 
 func preflightEntry(payload []byte) (int64, error) {
 	var seen uint8
+	var lastNumber protowire.Number
 	dataBytes := int64(0)
 	for len(payload) != 0 {
 		number, wireType, tagBytes, err := consumeCanonicalTag(payload)
@@ -117,15 +133,22 @@ func preflightEntry(payload []byte) (int64, error) {
 		if seen&bit != 0 {
 			return 0, fmt.Errorf("%w: duplicate entry field %d", ErrInvalidFrame, number)
 		}
+		if number <= lastNumber {
+			return 0, fmt.Errorf("%w: noncanonical entry field order", ErrInvalidFrame)
+		}
 		seen |= bit
+		lastNumber = number
 		switch number {
 		case 1, 2, 3:
 			if wireType != protowire.VarintType {
 				return 0, wrongWireType(number, wireType)
 			}
-			_, consumed, err := consumeCanonicalVarint(payload)
+			value, consumed, err := consumeCanonicalVarint(payload)
 			if err != nil {
 				return 0, err
+			}
+			if number == 1 && uint64(int64(int32(value))) != value {
+				return 0, fmt.Errorf("%w: noncanonical entry enum varint", ErrInvalidFrame)
 			}
 			payload = payload[consumed:]
 		case 4:

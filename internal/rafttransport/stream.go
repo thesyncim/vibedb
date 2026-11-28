@@ -338,6 +338,7 @@ type pooledFrameBuffer struct {
 	bytes  []byte
 	record []byte
 	framed bool
+	shard  uint8
 	next   *pooledFrameBuffer
 }
 

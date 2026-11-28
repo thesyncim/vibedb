@@ -892,3 +892,212 @@ func TestSnapshotArtifactHistoricalSessionFenceGrammar(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotArtifactLZ4CompressionRoundTripDeterminismAndResume(t *testing.T) {
+	_, snapshot := snapshotArtifactFixture(t)
+	rawBytes, rawManifest := writeSnapshotArtifactFixture(t, snapshot)
+
+	var firstBuf, secondBuf bytes.Buffer
+	opts := SnapshotArtifactOptions{
+		TargetChunkBytes: MinSnapshotArtifactChunkBytes,
+		CompressLZ4:      true,
+	}
+	firstManifest, err := WriteSnapshotArtifact(&firstBuf, snapshot, opts)
+	if err != nil {
+		t.Fatalf("WriteSnapshotArtifact LZ4 #1: %v", err)
+	}
+	secondManifest, err := WriteSnapshotArtifact(&secondBuf, snapshot, opts)
+	if err != nil {
+		t.Fatalf("WriteSnapshotArtifact LZ4 #2: %v", err)
+	}
+	lz4Bytes := firstBuf.Bytes()
+	if !bytes.Equal(lz4Bytes, secondBuf.Bytes()) || firstManifest.Digest != secondManifest.Digest {
+		t.Fatal("LZ4 snapshot artifact is not deterministic")
+	}
+	if len(lz4Bytes) >= len(rawBytes) {
+		t.Fatalf("LZ4 artifact not smaller: lz4=%d raw=%d", len(lz4Bytes), len(rawBytes))
+	}
+	if firstManifest.ImageDigest != rawManifest.ImageDigest ||
+		firstManifest.CaptureImageDigest != rawManifest.CaptureImageDigest ||
+		firstManifest.UserRows != rawManifest.UserRows ||
+		firstManifest.SystemRows != rawManifest.SystemRows {
+		t.Fatalf("LZ4 manifest mismatch: lz4=%+v raw=%+v", firstManifest, rawManifest)
+	}
+
+	// Verify full decode matches source rows identically.
+	var decodedRows []snapshotArtifactRow
+	var savedCursorBytes []byte
+	var resumeOffset uint64
+	verified, err := VerifySnapshotArtifact(bytes.NewReader(lz4Bytes), SnapshotArtifactCallbacks{
+		Row: func(collection SnapshotArtifactCollection, key, value []byte) error {
+			decodedRows = append(decodedRows, snapshotArtifactRow{
+				collection: collection, key: bytes.Clone(key), value: bytes.Clone(value),
+			})
+			return nil
+		},
+		Chunk: func(checkpoint SnapshotArtifactCheckpoint, next *SnapshotArtifactCursor) error {
+			if checkpoint.Sequence == 1 {
+				encoded, encErr := AppendSnapshotArtifactCursor(nil, next)
+				if encErr != nil {
+					return encErr
+				}
+				savedCursorBytes = encoded
+				resumeOffset = next.Offset()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("VerifySnapshotArtifact LZ4: %v", err)
+	}
+	if verified.Digest != firstManifest.Digest || verified.EncodedBytes != uint64(len(lz4Bytes)) {
+		t.Fatalf("verified LZ4 manifest mismatch: got=%+v want=%+v", verified, firstManifest)
+	}
+	wantRows := collectSnapshotArtifactSourceRows(t, snapshot)
+	if len(decodedRows) != len(wantRows) {
+		t.Fatalf("decoded rows=%d want=%d", len(decodedRows), len(wantRows))
+	}
+	for i := range decodedRows {
+		if decodedRows[i].collection != wantRows[i].collection ||
+			!bytes.Equal(decodedRows[i].key, wantRows[i].key) ||
+			!bytes.Equal(decodedRows[i].value, wantRows[i].value) {
+			t.Fatalf("LZ4 row[%d] mismatch", i)
+		}
+	}
+
+	// Verify persisted cursor resume works seamlessly across LZ4 chunks.
+	cursor, err := OpenSnapshotArtifactCursor(savedCursorBytes)
+	if err != nil {
+		t.Fatalf("OpenSnapshotArtifactCursor: %v", err)
+	}
+	resumed, _, err := ContinueSnapshotArtifact(
+		bytes.NewReader(lz4Bytes[resumeOffset:]), cursor, SnapshotArtifactCallbacks{},
+	)
+	if err != nil {
+		t.Fatalf("ContinueSnapshotArtifact LZ4: %v", err)
+	}
+	if resumed.Digest != firstManifest.Digest || resumed.ImageDigest != rawManifest.ImageDigest {
+		t.Fatalf("resumed LZ4 manifest mismatch: got=%+v want=%+v", resumed, firstManifest)
+	}
+
+	// Corrupt a compressed chunk payload byte -> must fail digest check.
+	corrupt := bytes.Clone(lz4Bytes)
+	corrupt[len(corrupt)-snapshotArtifactFooterBytes-sha256.Size-1] ^= 0x80
+	if _, err := VerifySnapshotArtifact(bytes.NewReader(corrupt), SnapshotArtifactCallbacks{}); !errors.Is(err, ErrSnapshotArtifact) {
+		t.Fatalf("corrupted LZ4 payload err=%v, want ErrSnapshotArtifact", err)
+	}
+}
+
+func TestSnapshotArtifactLZ4IncompressibleFallbackAndMixedResume(t *testing.T) {
+	fixture := newMachineFixture(t)
+	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	open := commandValue(fixture.binding, 1)
+	applySessionOpen(t, fixture.machine, 2, open)
+
+	// Write alternating incompressible (high-entropy SHA-256 chain) and highly
+	// compressible values so the artifact contains both flags==0 and flags==1 chunks.
+	var prng [sha256.Size]byte
+	prng = sha256.Sum256([]byte("incompressible-seed"))
+	for i := uint64(1); i <= 6; i++ {
+		var val []byte
+		if i%2 == 1 {
+			// High-entropy hex string (incompressible by LZ4).
+			raw := make([]byte, 0, 1200)
+			for len(raw) < 1200 {
+				prng = sha256.Sum256(prng[:])
+				raw = append(raw, fmt.Sprintf("%x", prng)...)
+			}
+			val = []byte(fmt.Sprintf(`{"rand":"%s"}`, raw[:1200]))
+		} else {
+			val = []byte(fmt.Sprintf(`{"rep":"%s"}`, bytes.Repeat([]byte("abcdefgh"), 200)))
+		}
+		key := []byte(fmt.Sprintf("mix-%02d", i))
+		cmd := testCommand(fixture.binding, i, replication.Mutation{
+			Kind: replication.MutationPut, Key: key, Value: val,
+		})
+		if _, err := fixture.machine.ApplyNormal(normalMeta(i+2), cmd); err != nil {
+			t.Fatalf("ApplyNormal(%d): %v", i+2, err)
+		}
+	}
+	snapshot, err := fixture.machine.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snapshot.Close()
+
+	rawBytes, rawManifest := writeSnapshotArtifactFixture(t, snapshot)
+	var lz4Buf bytes.Buffer
+	lz4Manifest, err := WriteSnapshotArtifact(&lz4Buf, snapshot, SnapshotArtifactOptions{
+		TargetChunkBytes: MinSnapshotArtifactChunkBytes,
+		CompressLZ4:      true,
+	})
+	if err != nil {
+		t.Fatalf("WriteSnapshotArtifact mixed LZ4: %v", err)
+	}
+	if lz4Manifest.ImageDigest != rawManifest.ImageDigest ||
+		lz4Manifest.UserRows != rawManifest.UserRows {
+		t.Fatalf("mixed LZ4 manifest mismatch: lz4=%+v raw=%+v", lz4Manifest, rawManifest)
+	}
+	if lz4Manifest.Chunks < 2 {
+		t.Fatalf("expected >= 2 chunks, got %d", lz4Manifest.Chunks)
+	}
+	lz4Bytes := lz4Buf.Bytes()
+	_ = rawBytes
+
+	// Verify full decode + mid-stream cursor resume across mixed chunks.
+	var savedCursor []byte
+	var resumeOffset uint64
+	var decoded []snapshotArtifactRow
+	verified, err := VerifySnapshotArtifact(bytes.NewReader(lz4Bytes), SnapshotArtifactCallbacks{
+		Row: func(collection SnapshotArtifactCollection, key, value []byte) error {
+			decoded = append(decoded, snapshotArtifactRow{
+				collection: collection, key: bytes.Clone(key), value: bytes.Clone(value),
+			})
+			return nil
+		},
+		Chunk: func(checkpoint SnapshotArtifactCheckpoint, next *SnapshotArtifactCursor) error {
+			if checkpoint.Sequence == 1 {
+				enc, encErr := AppendSnapshotArtifactCursor(nil, next)
+				if encErr != nil {
+					return encErr
+				}
+				savedCursor = enc
+				resumeOffset = next.Offset()
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("VerifySnapshotArtifact mixed LZ4: %v", err)
+	}
+	if verified.Digest != lz4Manifest.Digest {
+		t.Fatalf("digest mismatch: got=%x want=%x", verified.Digest, lz4Manifest.Digest)
+	}
+	wantRows := collectSnapshotArtifactSourceRows(t, snapshot)
+	if len(decoded) != len(wantRows) {
+		t.Fatalf("decoded=%d want=%d", len(decoded), len(wantRows))
+	}
+	for i := range decoded {
+		if decoded[i].collection != wantRows[i].collection ||
+			!bytes.Equal(decoded[i].key, wantRows[i].key) ||
+			!bytes.Equal(decoded[i].value, wantRows[i].value) {
+			t.Fatalf("mixed LZ4 row[%d] mismatch", i)
+		}
+	}
+
+	cursor, err := OpenSnapshotArtifactCursor(savedCursor)
+	if err != nil {
+		t.Fatalf("OpenSnapshotArtifactCursor: %v", err)
+	}
+	resumed, _, err := ContinueSnapshotArtifact(
+		bytes.NewReader(lz4Bytes[resumeOffset:]), cursor, SnapshotArtifactCallbacks{},
+	)
+	if err != nil {
+		t.Fatalf("ContinueSnapshotArtifact mixed LZ4: %v", err)
+	}
+	if resumed.Digest != lz4Manifest.Digest || resumed.ImageDigest != rawManifest.ImageDigest {
+		t.Fatalf("resumed mixed LZ4 mismatch: got=%+v want=%+v", resumed, lz4Manifest)
+	}
+}

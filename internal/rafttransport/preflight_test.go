@@ -73,6 +73,14 @@ func TestPreflightRejectsMalformedAndNoncanonicalProtobuf(t *testing.T) {
 	entryDuplicate := wireVarint(nil, 2, 5)
 	entryDuplicate = wireVarint(entryDuplicate, 2, 5)
 	entryNoncanonical := []byte{0x10, 0x85, 0x00}
+	entryOutOfOrder := wireVarint(nil, 3, 8)
+	entryOutOfOrder = wireVarint(entryOutOfOrder, 2, 5)
+	entryNoncanonicalEnum := wireVarint(nil, 1, (uint64(1)<<32)|uint64(pb.EntryNormal))
+	msgOutOfOrder := wireVarint(nil, 2, 11)
+	msgOutOfOrder = wireVarint(msgOutOfOrder, 1, uint64(pb.MsgHeartbeat))
+	msgEntriesAfterCommit := wireVarint(nil, 1, uint64(pb.MsgApp))
+	msgEntriesAfterCommit = wireVarint(msgEntriesAfterCommit, 8, 7)
+	msgEntriesAfterCommit = wireBytes(msgEntriesAfterCommit, 7, nil)
 
 	tests := []struct {
 		name    string
@@ -83,6 +91,10 @@ func TestPreflightRejectsMalformedAndNoncanonicalProtobuf(t *testing.T) {
 		{name: "noncanonical tag", payload: []byte{0x88, 0x00, 0x03}},
 		{name: "noncanonical varint", payload: []byte{0x08, 0x83, 0x00}},
 		{name: "noncanonical length", payload: []byte{0x62, 0x80, 0x00}},
+		{name: "noncanonical message enum high bits", payload: wireVarint(nil, 1, (uint64(1)<<32)|uint64(pb.MsgHeartbeat))},
+		{name: "noncanonical message enum 32bit neg", payload: wireVarint(nil, 1, 0xffffffff)},
+		{name: "noncanonical message field order", payload: msgOutOfOrder},
+		{name: "noncanonical entries after commit", payload: msgEntriesAfterCommit},
 		{name: "duplicate singular message field", payload: []byte{0x08, 0x03, 0x08, 0x03}},
 		{name: "invalid boolean", payload: wireVarint(nil, 10, 2)},
 		{name: "malformed tag", payload: []byte{0x80}},
@@ -92,6 +104,8 @@ func TestPreflightRejectsMalformedAndNoncanonicalProtobuf(t *testing.T) {
 		{name: "entry wrong wire type", payload: wireBytes(nil, 7, entryWrongWire)},
 		{name: "entry duplicate field", payload: wireBytes(nil, 7, entryDuplicate)},
 		{name: "entry noncanonical varint", payload: wireBytes(nil, 7, entryNoncanonical)},
+		{name: "entry out of order", payload: wireBytes(nil, 7, entryOutOfOrder)},
+		{name: "entry noncanonical enum", payload: wireBytes(nil, 7, entryNoncanonicalEnum)},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
