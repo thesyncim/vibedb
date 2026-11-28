@@ -104,7 +104,7 @@ func (retirer *TerminalSplitOperationRetirer) RetireTerminalOperation(
 		retirer.routes.retire(operation, digest)
 	}
 	if retirer.data != nil {
-		if err = retirer.data.retire(operation, digest); err != nil {
+		if err = retirer.data.retireTerminal(operation, digest); err != nil {
 			return errors.Join(ErrSplitOperationRetirement, err)
 		}
 	}

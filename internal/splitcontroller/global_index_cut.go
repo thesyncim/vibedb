@@ -39,6 +39,16 @@ func (p *Plan) validateGlobalIndexCut(snapshot *replicatedstate.ReadSnapshot) er
 			replication.RelationID(relation.Relation), p.source.Range, [32]byte(p.operation),
 		)
 		if err != nil {
+			if p.source.OwnershipEpoch > 1 && snapshot.Fence().Binding.OwnedRange == p.source.Range {
+				relSnap, ok := snapshot.Relation(replication.RelationID(relation.Relation))
+				if !ok || relSnap == nil {
+					return errors.Join(ErrTopologyConflict, err)
+				}
+				if rowErr := validateGlobalIndexRows(relation, p.source.Range, childRanges[:p.childCount], relSnap.RangeRaw); rowErr != nil {
+					return errors.Join(ErrTopologyConflict, rowErr)
+				}
+				continue
+			}
 			return errors.Join(ErrTopologyConflict, err)
 		}
 	}

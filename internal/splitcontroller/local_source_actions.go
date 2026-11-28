@@ -120,6 +120,13 @@ type splitSourceRuntime interface {
 	RangeSplitCaptureCount() (uint64, error)
 }
 
+type splitSourceCaptureReclaimer interface {
+	ActiveRangeSplitCapture(*rangesplit.Partitioner) (*rangesplit.SourceCapture, error)
+	FinishRangeSplitCapture(*rangesplit.SourceCapture) error
+	ReclaimRetiredSplitCapture([32]byte, uint64, int) (bool, error)
+	RangeSplitCaptureHeaderDigest(*rangesplit.Partitioner) ([32]byte, bool, error)
+}
+
 type machineSplitSourceRuntime struct {
 	machine *replicatedstate.Machine
 	capture *durable.Collection
@@ -132,6 +139,12 @@ func (runtime machineSplitSourceRuntime) RangeSplitSnapshot() (*replicatedstate.
 func (runtime machineSplitSourceRuntime) BeginRangeSplitCapture(
 	partitioner *rangesplit.Partitioner,
 ) (*rangesplit.SourceCapture, error) {
+	if active, ok := runtime.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture); ok && active != nil {
+		if active.PartitionerDigest() != partitioner.Digest() {
+			return nil, replicatedstate.ErrSplitCaptureActivation
+		}
+		return active, nil
+	}
 	capture, err := rangesplit.NewSourceCapture(
 		partitioner, replicatedstate.TransitionCaptureCollectionName, runtime.capture,
 	)
@@ -150,6 +163,55 @@ func (runtime machineSplitSourceRuntime) RangeSplitRelationManifestDigest() ([32
 
 func (runtime machineSplitSourceRuntime) RangeSplitCaptureCount() (uint64, error) {
 	return runtime.capture.Len(), nil
+}
+
+func (runtime machineSplitSourceRuntime) ActiveRangeSplitCapture(
+	partitioner *rangesplit.Partitioner,
+) (*rangesplit.SourceCapture, error) {
+	if partitioner == nil {
+		return nil, ErrInvalidPlan
+	}
+	attached := runtime.machine.ActiveTransitionCapture()
+	if attached == nil {
+		return nil, nil
+	}
+	active, ok := attached.(*rangesplit.SourceCapture)
+	if !ok || active == nil || active.PartitionerDigest() != partitioner.Digest() {
+		return nil, replicatedstate.ErrSplitCaptureActivation
+	}
+	return active, nil
+}
+
+func (runtime machineSplitSourceRuntime) FinishRangeSplitCapture(
+	capture *rangesplit.SourceCapture,
+) error {
+	return runtime.machine.FinishTransitionCaptureAtHead(capture)
+}
+
+func (runtime machineSplitSourceRuntime) ReclaimRetiredSplitCapture(
+	header [32]byte,
+	sourceOwnershipEpoch uint64,
+	limit int,
+) (bool, error) {
+	return runtime.machine.ReclaimRetiredSplitCapture(header, sourceOwnershipEpoch, limit)
+}
+
+func (runtime machineSplitSourceRuntime) RangeSplitCaptureHeaderDigest(
+	partitioner *rangesplit.Partitioner,
+) ([32]byte, bool, error) {
+	if partitioner == nil || runtime.capture == nil {
+		return [32]byte{}, false, ErrRuntimeStore
+	}
+	var zero [8]byte
+	raw, found, err := runtime.capture.AppendRaw(nil, zero[:])
+	if err != nil || !found {
+		return [32]byte{}, false, err
+	}
+	digest, err := partitioner.VerifyCaptureHeaderDigest(raw)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	return digest, true, nil
 }
 
 func NewLocalSourceActions(
@@ -188,7 +250,15 @@ func (a *LocalSourceActions) ExecuteStartCapture(plan *Plan) (*rangesplit.Source
 	if err != nil {
 		return nil, err
 	}
-	placementErr := plan.validateGlobalIndexCut(cut)
+	cutState := cut.State()
+	initialBinding := plan.sourceBindingInitial(cutState.Binding)
+	sealedBinding := plan.sourceBindingSealed(cutState.Binding)
+	var placementErr error
+	if initialBinding {
+		placementErr = plan.validateGlobalIndexCut(cut)
+	} else if !sealedBinding {
+		placementErr = ErrTopologyConflict
+	}
 	closeErr := cut.Close()
 	if placementErr != nil || closeErr != nil {
 		return nil, errors.Join(placementErr, closeErr)
@@ -197,6 +267,9 @@ func (a *LocalSourceActions) ExecuteStartCapture(plan *Plan) (*rangesplit.Source
 	stored, revision, hasStored, err := a.store.LoadSourceCaptureDescriptor(plan.partitioner)
 	if err != nil {
 		return nil, err
+	}
+	if sealedBinding && !hasStored {
+		return nil, ErrTopologyConflict
 	}
 	if a.active == nil {
 		captureCount, countErr := a.runtime.RangeSplitCaptureCount()
@@ -491,6 +564,92 @@ func (a *LocalSourceActions) ExecuteCertifyCutover(
 		return rangesplit.CutoverCertificate{}, err
 	}
 	return certificate, nil
+}
+
+const defaultCaptureReclaimBatchLimit = 64
+
+// ExecuteFinishAndReclaimCapture finishes (if not already stopped) and reclaims
+// one bounded batch of the retired split capture collection after the split has
+// advanced the source's ownership epoch and reached terminal completion.
+// Calling this repeatedly until done==true leaves the reserved capture
+// collection empty and ready for a descendant split.
+func (a *LocalSourceActions) ExecuteFinishAndReclaimCapture(
+	plan *Plan,
+	limit int,
+) (bool, error) {
+	if a == nil || plan == nil || plan.operation != a.store.operation {
+		return false, ErrInvalidPlan
+	}
+	if limit <= 0 {
+		limit = defaultCaptureReclaimBatchLimit
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	reclaimer, ok := a.runtime.(splitSourceCaptureReclaimer)
+	if !ok {
+		a.active = nil
+		return true, nil
+	}
+	cut, err := a.runtime.RangeSplitSnapshot()
+	if err != nil {
+		return false, err
+	}
+	cutState := cut.State()
+	closeErr := cut.Close()
+	if closeErr != nil {
+		return false, closeErr
+	}
+	if !plan.sourceBindingSealed(cutState.Binding) {
+		return false, ErrTopologyConflict
+	}
+	captureCount, err := a.runtime.RangeSplitCaptureCount()
+	if err != nil {
+		return false, err
+	}
+	if captureCount == 0 {
+		a.active = nil
+		return true, nil
+	}
+	if a.active == nil {
+		active, activeErr := reclaimer.ActiveRangeSplitCapture(plan.partitioner)
+		if activeErr != nil {
+			return false, activeErr
+		}
+		a.active = active
+	}
+	if a.active != nil && !a.active.CaptureStopped() {
+		if err := reclaimer.FinishRangeSplitCapture(a.active); err != nil {
+			return false, err
+		}
+	}
+	var headerDigest [32]byte
+	if a.active != nil {
+		var hasHeader bool
+		headerDigest, hasHeader = a.active.HeaderDigest()
+		if !hasHeader {
+			return false, ErrRuntimeStore
+		}
+	} else {
+		var found bool
+		headerDigest, found, err = reclaimer.RangeSplitCaptureHeaderDigest(plan.partitioner)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			a.active = nil
+			return true, nil
+		}
+	}
+	done, err := reclaimer.ReclaimRetiredSplitCapture(
+		headerDigest, uint64(plan.source.OwnershipEpoch), limit,
+	)
+	if err != nil {
+		return false, err
+	}
+	if done {
+		a.active = nil
+	}
+	return done, nil
 }
 
 func (a *LocalSourceActions) verifyArtifactSet(plan *Plan, set rangesplit.ChildArtifactSet) error {

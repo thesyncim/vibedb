@@ -211,6 +211,31 @@ func (registry *DynamicSplitData) AuthorizeTail(
 	return false
 }
 
+func (registry *DynamicSplitData) retireTerminal(operation OperationID, digest [32]byte) error {
+	if registry == nil {
+		return nil
+	}
+	registry.mu.RLock()
+	var source *LocalSourceActions
+	var plan *Plan
+	if entry := registry.entries[operation]; entry != nil && entry.planDigest == digest {
+		source, plan = entry.source, entry.plan
+	}
+	registry.mu.RUnlock()
+	if source != nil && plan != nil {
+		for {
+			done, err := source.ExecuteFinishAndReclaimCapture(plan, defaultCaptureReclaimBatchLimit)
+			if err != nil {
+				return err
+			}
+			if done {
+				break
+			}
+		}
+	}
+	return registry.retire(operation, digest)
+}
+
 func (registry *DynamicSplitData) retire(operation OperationID, digest [32]byte) error {
 	if registry == nil {
 		return nil

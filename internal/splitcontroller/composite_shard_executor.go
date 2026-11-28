@@ -225,6 +225,9 @@ func (executor *CompositeShardActionExecutor) ExecuteAuthorizedSplitAction(
 		}
 		return options.Lifecycle.ExecuteAdoptChildRuntime(ctx, plan)
 	case ActionPruneRetained:
+		if _, openErr := options.Source.ExecuteStartCapture(plan); openErr != nil {
+			return openErr
+		}
 		proposer := options.Prune
 		release := func() error { return nil }
 		if options.PruneFactory != nil {

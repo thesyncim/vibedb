@@ -9,6 +9,8 @@ import (
 
 var errCaptureReclaimBatchFull = errors.New("capture reclamation batch complete")
 
+var captureFinishSentinelKey = [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+
 // ReclaimRetiredTransitionCapture removes one bounded batch from the reserved
 // replica-local capture collection. The caller must first authenticate completed
 // schema lineage and the release of old-generation readers. The header digest
@@ -65,9 +67,25 @@ func (m *Machine) reclaimRetiredCaptureLocked(header [32]byte, limit int) (bool,
 	if limit < 1 {
 		return false, ErrTransitionCapture
 	}
+	_, hasFinish, finishErr := target.Collection.AppendRaw(nil, captureFinishSentinelKey[:])
+	if finishErr != nil {
+		return false, errors.Join(finishErr, ErrTransitionCapture)
+	}
 	keys := make([][8]byte, 0, limit)
 	if target.Collection.Len() == 1 {
 		keys = append(keys, zero)
+	} else if hasFinish && target.Collection.Len() == 2 {
+		if limit >= 2 {
+			// Delete the finish sentinel and header atomically when the batch
+			// budget allows it.
+			keys = append(keys, zero, captureFinishSentinelKey)
+		} else {
+			// Under MaxBatchDocuments==1, delete the finish sentinel first and
+			// the header on the next call. A retired-epoch capture with Len()==1
+			// is unambiguously in its final header-delete step because any live
+			// post-seal capture has at least header + RecordOwnership (Len>=2).
+			keys = append(keys, captureFinishSentinelKey)
+		}
 	} else {
 		// An ephemeral current-generation scan reads pending deletes directly;
 		// a leased Snapshot would force their physical materialization first.
@@ -76,10 +94,11 @@ func (m *Machine) reclaimRetiredCaptureLocked(header [32]byte, limit int) (bool,
 				if len(key) != len(zero) {
 					return ErrTransitionCapture
 				}
-				if [8]byte(key) == zero {
+				k := [8]byte(key)
+				if k == zero || (hasFinish && k == captureFinishSentinelKey) {
 					return nil
 				}
-				keys = append(keys, [8]byte(key))
+				keys = append(keys, k)
 				if len(keys) == limit {
 					return errCaptureReclaimBatchFull
 				}

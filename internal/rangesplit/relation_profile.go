@@ -139,6 +139,9 @@ func (p *Partitioner) bindRelationDigest() {
 	if p.bundle == nil {
 		return
 	}
+	if p.geometryDigest == ([sha256.Size]byte{}) {
+		p.geometryDigest = p.digest
+	}
 	const domain = "vibedb/range-split/bound-relations\x00"
 	var raw [len(domain) + 2*sha256.Size]byte
 	at := copy(raw[:], domain)
