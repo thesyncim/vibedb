@@ -292,17 +292,59 @@ func (c *Collection) ensureOrdinaryBufferedRecoveryJournal() error {
 	return c.ensureOrdinaryBufferedRecoveryJournalLocked()
 }
 
-// newBufferedJournalDeltaEntryScratch retains the complete fixed framing
+// journalDeltaDesc is a pointer-free descriptor for one overlay publication
+// referencing primaryUnifiedOverlay.arena. Retaining []journalDeltaDesc instead
+// of []storeio.RecoveryBatchEntry eliminates 65,536 permanently pinned GC
+// pointers per ordinary buffered-visible collection.
+type journalDeltaDesc struct {
+	keyOff uint32
+	keyLen uint32
+	valOff uint32
+	valLen uint32
+	kind   uint16
+}
+
+// journalDeltaStackBatchCap is the stack-allocated RecoveryBatchEntry window
+// used to reconstruct slices transiently during delta journal flushes without
+// retaining pointer-bearing scratch on Collection.
+const journalDeltaStackBatchCap = 128
+
+// newBufferedJournalDeltaDescScratch retains the complete pointer-free framing
 // window only for stores that can emit ordinary buffered overlay deltas. The
 // returned slice intentionally has full length and capacity; callers reset it
 // to length zero while preserving an allocation-free append ceiling.
-func newBufferedJournalDeltaEntryScratch(
+func newBufferedJournalDeltaDescScratch(
 	options normalizedFileStoreOptions,
-) []storeio.RecoveryBatchEntry {
+) []journalDeltaDesc {
 	if !bufferedJournalDeltaEntryScratchEnabled(options) {
 		return nil
 	}
-	return make([]storeio.RecoveryBatchEntry, primaryUnifiedOverlayRecords)
+	return make([]journalDeltaDesc, primaryUnifiedOverlayRecords)
+}
+
+func materializeJournalDeltaEntries(
+	dst []storeio.RecoveryBatchEntry,
+	arena []byte,
+	descs []journalDeltaDesc,
+) []storeio.RecoveryBatchEntry {
+	if cap(dst) < len(descs) {
+		dst = make([]storeio.RecoveryBatchEntry, len(descs))
+	} else {
+		dst = dst[:len(descs)]
+	}
+	for i, desc := range descs {
+		keyEnd := desc.keyOff + desc.keyLen
+		entry := storeio.RecoveryBatchEntry{
+			Kind: desc.kind,
+			Key:  arena[desc.keyOff:keyEnd:keyEnd],
+		}
+		if desc.valLen != 0 {
+			valEnd := desc.valOff + desc.valLen
+			entry.Value = arena[desc.valOff:valEnd:valEnd]
+		}
+		dst[i] = entry
+	}
+	return dst
 }
 
 func bufferedJournalDeltaEntryScratchEnabled(
@@ -1688,55 +1730,88 @@ func (c *Collection) bufferedJournalDeltaStateEligible(
 // watermark; the durable watermark remains unchanged until an explicit Flush
 // fences the journal. complete=false is a conservative physical-fallback
 // signal, including a gap, structural staging, or bounded journal capacity.
+// preparedBufferedJournalDelta carries a prepared delta batch's pointer-free
+// arena descriptors plus an optional transient heap-materialized slice when
+// len(descs) > journalDeltaStackBatchCap so the prepare + append pair
+// materializes large batches only once (while keeping <= 128-entry batches
+// purely stack-allocated with zero heap allocations).
+type preparedBufferedJournalDelta struct {
+	descs           []journalDeltaDesc
+	overflowEntries []storeio.RecoveryBatchEntry
+}
+
 func (c *Collection) prepareBufferedJournalDeltaLocked(
 	after, target uint64,
 ) (
-	entries []storeio.RecoveryBatchEntry,
+	prepared preparedBufferedJournalDelta,
 	plan storeio.RecoveryBatchPlan,
 	complete bool,
 	err error,
 ) {
 	if target == after {
-		return nil, storeio.RecoveryBatchPlan{}, true, nil
+		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, true, nil
 	}
 	if target < after ||
 		after < c.journalDeltaGeneration.Load() {
-		return nil, storeio.RecoveryBatchPlan{}, false,
+		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false,
 			storeio.ErrGenerationOrder
 	}
 	if !c.bufferedJournalDeltaStateEligible(after) {
-		return nil, storeio.RecoveryBatchPlan{}, false, nil
+		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, nil
 	}
-	if c.journalDeltaEntries == nil {
+	if c.journalDeltaDescs == nil {
 		// This framing window is needed only by a foreground Flush that found a
 		// consecutive overlay delta. Read-only opens and stores that close without
 		// a logical delta never materialize it.
-		c.journalDeltaEntries = newBufferedJournalDeltaEntryScratch(c.options)
+		c.journalDeltaDescs = newBufferedJournalDeltaDescScratch(c.options)
 	}
-	entries, covered, entryErr :=
-		c.primaryUnifiedOverlay.checkpointEntries(
-			c.journalDeltaEntries[:0], after, target,
+	descs, covered, entryErr :=
+		c.primaryUnifiedOverlay.checkpointDescs(
+			c.journalDeltaDescs[:0], after, target,
 		)
 	if entryErr != nil {
-		return nil, storeio.RecoveryBatchPlan{}, false, entryErr
+		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, entryErr
 	}
-	if !covered || len(entries) == 0 {
-		return nil, storeio.RecoveryBatchPlan{}, false, nil
+	if !covered || len(descs) == 0 {
+		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, nil
+	}
+	var entries []storeio.RecoveryBatchEntry
+	var overflowEntries []storeio.RecoveryBatchEntry
+	if len(descs) <= journalDeltaStackBatchCap {
+		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
+		entries = materializeJournalDeltaEntries(
+			stackEntries[:0], c.primaryUnifiedOverlay.arena, descs,
+		)
+	} else {
+		overflowEntries = materializeJournalDeltaEntries(
+			nil, c.primaryUnifiedOverlay.arena, descs,
+		)
+		entries = overflowEntries
 	}
 	plan, planErr := c.journal.PrepareDeltaBatch(entries)
 	if planErr != nil {
-		return nil, storeio.RecoveryBatchPlan{}, false, planErr
+		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, planErr
 	}
 	if !c.journal.PreparedBatchFits(plan) {
-		return nil, storeio.RecoveryBatchPlan{}, false, nil
+		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, nil
 	}
-	return entries, plan, true, nil
+	return preparedBufferedJournalDelta{
+		descs:           descs,
+		overflowEntries: overflowEntries,
+	}, plan, true, nil
 }
 
 func (c *Collection) appendPreparedBufferedJournalDeltaLocked(
-	target uint64, entries []storeio.RecoveryBatchEntry,
+	target uint64, prepared preparedBufferedJournalDelta,
 	plan storeio.RecoveryBatchPlan,
 ) (complete bool, err error) {
+	entries := prepared.overflowEntries
+	if entries == nil {
+		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
+		entries = materializeJournalDeltaEntries(
+			stackEntries[:0], c.primaryUnifiedOverlay.arena, prepared.descs,
+		)
+	}
 	if _, appendErr := c.journal.AppendPreparedDeltaBatch(
 		target, entries, plan,
 	); appendErr != nil {
@@ -1746,9 +1821,9 @@ func (c *Collection) appendPreparedBufferedJournalDeltaLocked(
 		return false, c.poisonJournalCommitOutcomeUnknown(appendErr)
 	}
 	c.journalDeltaAppendedGeneration.Store(target)
-	c.journalDeltaRecords.Add(uint64(len(entries)))
+	c.journalDeltaRecords.Add(uint64(len(prepared.descs)))
 	c.journalDeltaBytes.Add(uint64(plan.PaddedSize()))
-	c.journalDeltaBatchRecords.observe(uint64(len(entries)))
+	c.journalDeltaBatchRecords.observe(uint64(len(prepared.descs)))
 	c.journalDeltaBatchBytes.observe(uint64(plan.PaddedSize()))
 	return true, nil
 }

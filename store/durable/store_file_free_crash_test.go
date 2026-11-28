@@ -181,7 +181,9 @@ func tearCommitAtEveryWritePoint(
 	for _, cut := range changedPageCrashCuts(before, after, dataStart, pageSize) {
 		image := make([]byte, max(len(before), len(after)))
 		copy(image, before)
-		copy(image[dataStart:dataStart+cut], after[dataStart:dataStart+cut])
+		if end := min(dataStart+cut, len(after)); end > dataStart {
+			copy(image[dataStart:end], after[dataStart:end])
+		}
 		assertCrashImageFreeSetIsDead(t, image, options, oldGeneration, newGeneration,
 			fmt.Sprintf("%s/data-cut-%d", label, cut))
 		checked++

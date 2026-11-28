@@ -1,0 +1,513 @@
+package durable
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+func typeContainsPointer(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Chan,
+		reflect.Func, reflect.Interface, reflect.Map, reflect.Slice,
+		reflect.String:
+		return true
+	case reflect.Array:
+		return typeContainsPointer(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if typeContainsPointer(t.Field(i).Type) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// TestGCInvisibleSlabPointerAudit pins the zero-pointer invariant on the
+// collection's journal delta scratch, primaryLiveTable slots, and
+// primaryExactEpoch overlay slabs so future edits cannot silently reintroduce
+// tens of thousands of GC-scanned pointers.
+func TestGCInvisibleSlabPointerAudit(t *testing.T) {
+	zeroPointerTypes := []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{"journalDeltaDesc", reflect.TypeFor[journalDeltaDesc]()},
+		{"primaryLiveTableSlot", reflect.TypeFor[primaryLiveTableSlot]()},
+		{"primaryExactTermRecord", reflect.TypeFor[primaryExactTermRecord]()},
+		{"primaryExactTileRecord", reflect.TypeFor[primaryExactTileRecord]()},
+		{"primaryExactTermEntry", reflect.TypeFor[primaryExactTermEntry]()},
+		{"primaryExactTileEntry", reflect.TypeFor[primaryExactTileEntry]()},
+		{"primaryExactTermLink", reflect.TypeFor[primaryExactTermLink]()},
+		{"primaryExactTileLink", reflect.TypeFor[primaryExactTileLink]()},
+	}
+	for _, tc := range zeroPointerTypes {
+		if typeContainsPointer(tc.typ) {
+			t.Errorf("%s contains Go pointers; expected 0 pointers (noscan slab)", tc.name)
+		}
+	}
+
+	epochType := reflect.TypeFor[primaryExactEpoch]()
+	slabFields := []string{
+		"termTable", "tileTable",
+		"termEntries", "tileEntries",
+		"termRecords", "tileRecords",
+		"termBytes",
+	}
+	for _, fieldName := range slabFields {
+		field, ok := epochType.FieldByName(fieldName)
+		if !ok {
+			t.Fatalf("primaryExactEpoch missing field %q", fieldName)
+		}
+		if field.Type.Kind() != reflect.Slice {
+			t.Fatalf("primaryExactEpoch.%s kind = %v, want slice", fieldName, field.Type.Kind())
+		}
+		if typeContainsPointer(field.Type.Elem()) {
+			t.Errorf("primaryExactEpoch.%s element %v contains Go pointers; expected noscan slice",
+				fieldName, field.Type.Elem())
+		}
+	}
+
+	// Verify memory footprint savings of primaryLiveTableSlot vs legacy 512 B
+	// *[64]uint64 per live tile.
+	if got := unsafe.Sizeof(primaryLiveTableSlot{}); got > 16 {
+		t.Errorf("sizeof(primaryLiveTableSlot) = %d, want <= 16", got)
+	}
+	if got := unsafe.Sizeof(journalDeltaDesc{}); got > 24 {
+		t.Errorf("sizeof(journalDeltaDesc) = %d, want <= 24", got)
+	}
+}
+
+// TestPrimaryLiveTableZeroAllocPatch verifies that primaryLiveTable stores
+// chunk-0 masks inline with zero per-tile heap allocations on patch/word and
+// preserves probe chains across dead tombstones.
+func TestPrimaryLiveTableZeroAllocPatch(t *testing.T) {
+	initial := make(map[uint32]uint64, 64)
+	for i := range uint32(64) {
+		initial[i*4] = uint64(1) << (i & 63)
+	}
+	table := newPrimaryLiveTableWords(initial)
+	if got := table.word(0); got != 1 {
+		t.Fatalf("initial table.word(0) = %#x, want 1", got)
+	}
+
+	// Grow room for patch stress.
+	big := &primaryLiveTable{
+		slots: make([]primaryLiveTableSlot, 512),
+	}
+	for tileID, word := range initial {
+		big.insert(tileID, word)
+	}
+
+	// Verify dead tombstone preserves linear-probe chains and returns 0 word.
+	big.patch(0, 0)
+	if got := big.word(0); got != 0 {
+		t.Fatalf("tombstoned tile word = %#x, want 0", got)
+	}
+	if tile := big.lookup(0); tile != &primaryExactZeroLiveTile {
+		t.Fatalf("tombstoned tile lookup = %p, want &primaryExactZeroLiveTile", tile)
+	}
+	for i := uint32(1); i < 64; i++ {
+		want := uint64(1) << (i & 63)
+		if got := big.word(i * 4); got != want {
+			t.Fatalf("tile %d word = %#x, want %#x", i*4, got, want)
+		}
+	}
+
+	// Revive tombstoned tile and verify 0 allocations on patch and word.
+	allocs := testing.AllocsPerRun(1000, func() {
+		big.patch(0, 0xdeadbeef)
+		if big.word(0) != 0xdeadbeef {
+			t.Fatal("unexpected word after patch")
+		}
+		big.patch(0, 0)
+	})
+	if allocs != 0 {
+		t.Fatalf("primaryLiveTable patch+word allocated %.2f times, want 0", allocs)
+	}
+
+	// Verify admitLookup performs 0 allocations for live & tombstoned tiles.
+	var scratch [storeio.TermPostingTileChunks]uint64
+	admit := big.admitLookup(&scratch)
+	admitAllocs := testing.AllocsPerRun(1000, func() {
+		m := admit(4)
+		if m == nil || m[0] != (uint64(1)<<1) {
+			t.Fatal("unexpected admitLookup result")
+		}
+		if admit(999999) != nil {
+			t.Fatal("absent tile returned non-nil")
+		}
+	})
+	if admitAllocs != 0 {
+		t.Fatalf("primaryLiveTable.admitLookup allocated %.2f times, want 0", admitAllocs)
+	}
+}
+
+// TestPrimaryExactEpochSlabLockFreeConcurrency exercises concurrent lock-free
+// readers probing the flat uint32-indexed primaryExactEpoch slabs while a
+// single writer publishes entries and chains records under -race.
+func TestPrimaryExactEpochSlabLockFreeConcurrency(t *testing.T) {
+	epoch := newPrimaryExactEpoch(1)
+	live := make(map[uint32]uint64, 64)
+	for tile := range uint32(64) {
+		live[tile] = ^uint64(0)
+	}
+	epoch.live = newPrimaryLiveTableWords(live)
+
+	var publishedGen atomic.Uint64
+	const totalWrites = 256
+	const numReaders = 4
+
+	var wg sync.WaitGroup
+	wg.Add(numReaders)
+	for r := range numReaders {
+		go func(readerID int) {
+			defer wg.Done()
+			for {
+				gen := publishedGen.Load()
+				for k := range 32 {
+					term := []byte(fmt.Sprintf("term-%02d", k))
+					hash := primaryExactTermChainHash(
+						storeio.IndexTermRouteHash([16]byte{}, term), 0,
+					)
+					if entryIdx := epoch.lookupTermEntry(hash, 0, term); entryIdx != primaryExactNilIdx {
+						entry := &epoch.termEntries[entryIdx-1]
+						for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
+							rec := &epoch.termRecords[recIdx-1]
+							if rec.gen <= gen && rec.bits == 0 {
+								t.Errorf("reader %d saw zero bits at gen %d", readerID, rec.gen)
+								return
+							}
+						}
+					}
+					tileID := uint32(k)
+					_ = epoch.resolveLiveWord(tileID, gen, epoch.tileRecordCount.Load() != 0)
+					_ = epoch.rebaseFloor(tileID, gen)
+				}
+				if gen >= totalWrites {
+					return
+				}
+			}
+		}(r)
+	}
+
+	// Single writer publishing term and tile records into the flat slabs.
+	for g := uint64(1); g <= totalWrites; g++ {
+		k := int(g % 32)
+		term := []byte(fmt.Sprintf("term-%02d", k))
+		hash := primaryExactTermChainHash(
+			storeio.IndexTermRouteHash([16]byte{}, term), 0,
+		)
+		entryIdx, ok := epoch.reserveTermEntry(hash, 0, term)
+		if !ok {
+			t.Fatalf("reserveTermEntry failed at gen %d", g)
+		}
+		recIdx, ok := epoch.allocTermRecord()
+		if !ok {
+			t.Fatalf("allocTermRecord failed at gen %d", g)
+		}
+		prevHead := epoch.termEntries[entryIdx-1].head.Load()
+		epoch.termRecords[recIdx-1] = primaryExactTermRecord{
+			gen:    g,
+			bits:   uint64(1) << (g & 63),
+			tileID: uint32(k),
+			next:   prevHead,
+		}
+		epoch.termEntries[entryIdx-1].head.Store(recIdx)
+		epoch.termRecordCount.Add(1)
+
+		tileEntryIdx, ok := epoch.reserveTileEntry(uint32(k))
+		if !ok {
+			t.Fatalf("reserveTileEntry failed at gen %d", g)
+		}
+		tileRecIdx, ok := epoch.allocTileRecord()
+		if !ok {
+			t.Fatalf("allocTileRecord failed at gen %d", g)
+		}
+		prevTileHead := epoch.tileEntries[tileEntryIdx-1].head.Load()
+		epoch.tileRecords[tileRecIdx-1] = primaryExactTileRecord{
+			gen:     g,
+			live:    ^uint64(0),
+			tileID:  uint32(k),
+			next:    prevTileHead,
+			rebased: g%32 == 0,
+		}
+		epoch.tileEntries[tileEntryIdx-1].head.Store(tileRecIdx)
+		epoch.tileRecordCount.Add(1)
+
+		publishedGen.Store(g)
+	}
+
+	wg.Wait()
+
+	// Verify reset clears all tables cleanly for epoch reuse across multiple
+	// churn cycles with disjoint terms/tiles and no stale uint32 handles.
+	for cycle := range 3 {
+		epoch.reset()
+		if epoch.termRecordCount.Load() != 0 || epoch.tileRecordCount.Load() != 0 || epoch.tileEntryCount.Load() != 0 {
+			t.Fatalf("cycle %d: reset did not zero atomic counters", cycle)
+		}
+		if epoch.lookupTileEntry(0) != primaryExactNilIdx {
+			t.Fatalf("cycle %d: reset did not clear tileTable", cycle)
+		}
+		staleTerm := []byte("term-00")
+		staleHash := primaryExactTermChainHash(
+			storeio.IndexTermRouteHash([16]byte{}, staleTerm), 0,
+		)
+		if epoch.lookupTermEntry(staleHash, 0, staleTerm) != primaryExactNilIdx {
+			t.Fatalf("cycle %d: reset left stale termTable entry", cycle)
+		}
+
+		// Re-populate with cycle-distinct terms and tiles and verify isolation.
+		baseGen := uint64((cycle + 1) * 1000)
+		for i := range 16 {
+			term := []byte(fmt.Sprintf("cycle-%d-term-%02d", cycle, i))
+			hash := primaryExactTermChainHash(
+				storeio.IndexTermRouteHash([16]byte{}, term), 0,
+			)
+			entryIdx, ok := epoch.reserveTermEntry(hash, 0, term)
+			if !ok {
+				t.Fatalf("cycle %d: reserveTermEntry failed", cycle)
+			}
+			recIdx, ok := epoch.allocTermRecord()
+			if !ok {
+				t.Fatalf("cycle %d: allocTermRecord failed", cycle)
+			}
+			prev := epoch.termEntries[entryIdx-1].head.Load()
+			if prev != primaryExactNilIdx {
+				t.Fatalf("cycle %d: fresh entry had stale head %d", cycle, prev)
+			}
+			epoch.termRecords[recIdx-1] = primaryExactTermRecord{
+				gen:    baseGen + uint64(i),
+				bits:   uint64(1) << (i & 63),
+				tileID: uint32(100*cycle + i),
+				next:   prev,
+			}
+			epoch.termEntries[entryIdx-1].head.Store(recIdx)
+			epoch.termRecordCount.Add(1)
+		}
+		if got := epoch.termRecordCount.Load(); got != 16 {
+			t.Fatalf("cycle %d: termRecordCount = %d, want 16", cycle, got)
+		}
+	}
+}
+
+// TestJournalDeltaLargeBatchOverflowAndReplay exercises
+// materializeJournalDeltaEntries above journalDeltaStackBatchCap (128 entries)
+// through a real buffered-visible delta Flush + Reopen round-trip, and verifies
+// checkpointDescs rejects uint32 offset wraparound fail-closed.
+func TestJournalDeltaLargeBatchOverflowAndReplay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large_delta_batch.vdb")
+	opts := Options{
+		Durability:         DurabilityBufferedVisible,
+		Backend:            BackendPortable,
+		CheckpointStrength: CheckpointFilesystem,
+		MaxDocumentBytes:   4096,
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll, err := Create(file, opts)
+	if err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	defer coll.Close()
+
+	// Seed and flush once so the lazy recovery journal is rooted.
+	if _, err := coll.Put([]byte("seed"), []byte(`{"n":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := coll.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Emit > journalDeltaStackBatchCap (128) mutations in one delta window,
+	// mixing puts and deletes so both descriptor kinds exercise the transient
+	// heap fallback path.
+	const totalPuts = journalDeltaStackBatchCap + 80
+	const totalDeletes = 20
+	for i := range totalPuts {
+		key := fmt.Appendf(nil, "big-batch-%04d", i)
+		val := fmt.Appendf(nil, `{"i":%d}`, i)
+		if _, err := coll.Put(key, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range totalDeletes {
+		key := fmt.Appendf(nil, "big-batch-%04d", i)
+		if _, err := coll.Delete(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := coll.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if coll.journalDeltaDescs == nil {
+		t.Fatal("expected journalDeltaDescs to be materialized after delta flush")
+	}
+
+	// Reopen and verify every surviving put and delete persisted cleanly.
+	if err := coll.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopenedFile, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(reopenedFile, opts)
+	if err != nil {
+		_ = reopenedFile.Close()
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	for i := range totalDeletes {
+		key := fmt.Appendf(nil, "big-batch-%04d", i)
+		if _, ok, err := reopened.AppendRaw(nil, key); err != nil {
+			t.Fatal(err)
+		} else if ok {
+			t.Fatalf("deleted key %q unexpectedly present after reopen", key)
+		}
+	}
+	for i := totalDeletes; i < totalPuts; i++ {
+		key := fmt.Appendf(nil, "big-batch-%04d", i)
+		want := fmt.Sprintf(`{"i":%d}`, i)
+		got, ok, err := reopened.AppendRaw(nil, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok || string(got) != want {
+			t.Fatalf("AppendRaw(%q) = (%q, %v), want (%q, true)", key, got, ok, want)
+		}
+	}
+
+	// Verify checkpointDescs rejects uint32 keyOffset+keyLen wraparound.
+	overlay := &primaryUnifiedOverlay{
+		arena:   make([]byte, 64),
+		records: make([]primaryUnifiedOverlayRecord, 1),
+	}
+	overlay.records[0] = primaryUnifiedOverlayRecord{
+		generation: 1,
+		kind:       primaryUnifiedOverlayPut,
+		keyOffset:  ^uint32(0) - 1,
+		keyLen:     4,
+		valueOff:   0,
+		valueLen:   4,
+	}
+	overlay.count.Store(1)
+	var scratch [4]journalDeltaDesc
+	if _, _, err := overlay.checkpointDescs(scratch[:0], 0, 1); err != storeio.ErrCommonPrimaryLeafCorrupt {
+		t.Fatalf("checkpointDescs uint32 overflow err = %v, want ErrCommonPrimaryLeafCorrupt", err)
+	}
+}
+
+// TestInlineSpaceReclaimQuarterWasteThreshold verifies that lowering the inline
+// tailReclaim threshold from 50% to 25% reclaims space at Flush() when ~35% of
+// a >512 KiB collection is deleted (below the legacy 50% trigger) without any
+// background compactor.
+func TestInlineSpaceReclaimQuarterWasteThreshold(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "quarter_reclaim.vdb")
+	opts := Options{
+		Durability:         DurabilityBufferedVisible,
+		Backend:            BackendPortable,
+		CheckpointStrength: CheckpointFilesystem,
+		MaxDocumentBytes:   4096,
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll, err := Create(file, opts)
+	if err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	defer coll.Close()
+
+	// Populate enough data to exceed tailReclaimMinFileBytes (512 KiB) cleanly.
+	const totalDocs = 1500
+	payload := make([]byte, 1024)
+	for i := range payload {
+		payload[i] = 'a' + byte(i%26)
+	}
+	doc := []byte(fmt.Sprintf(`{"pad":%q}`, string(payload)))
+	for i := range totalDocs {
+		key := fmt.Appendf(nil, "k-%06d", i)
+		if _, err := coll.Put(key, doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := coll.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeSize := beforeInfo.Size()
+	if beforeSize < tailReclaimMinFileBytes*2 {
+		t.Fatalf("populated file size = %d, want >= %d", beforeSize, tailReclaimMinFileBytes*2)
+	}
+
+	// Delete ~38% of keys from the low half (above 25% new threshold, below 50%
+	// old threshold) so high-offset leaves pin the tail until relocated.
+	const deleteDocs = 570
+	for i := range deleteDocs {
+		key := fmt.Appendf(nil, "k-%06d", i)
+		if _, err := coll.Delete(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Flush a couple of checkpoint boundaries to allow bounded O(1) tail
+	// relocation (up to tailRelocateMaxLeaves per checkpoint) to pull tail
+	// leaves down into the low holes and truncate the file.
+	for round := range 4 {
+		key := fmt.Appendf(nil, "k-%06d", deleteDocs+round)
+		if _, err := coll.Put(key, doc); err != nil {
+			t.Fatal(err)
+		}
+		if err := coll.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterInfo.Size() >= beforeSize {
+		t.Fatalf("file did not shrink under ~38%% delete waste: before=%d after=%d",
+			beforeSize, afterInfo.Size())
+	}
+}
+
+func BenchmarkPrimaryLiveTableWordAndPatch(b *testing.B) {
+	live := make(map[uint32]uint64, 1024)
+	for i := range uint32(1024) {
+		live[i*4] = 0x5555555555555555
+	}
+	table := newPrimaryLiveTableWords(live)
+	b.ReportAllocs()
+	b.ResetTimer()
+	var sink uint64
+	for i := range b.N {
+		tile := uint32(i&1023) * 4
+		table.patch(tile, uint64(i)|1)
+		sink ^= table.word(tile)
+	}
+	if sink == 0xdeadbeefdeadbeef {
+		b.Fatal("unreachable")
+	}
+}

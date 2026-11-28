@@ -938,24 +938,19 @@ func (b *onlineIndexBuild) prepareResident(
 	if fresh == nil {
 		return primaryExactPrepared{}, storeio.ErrInvalidWrite
 	}
-	var live map[uint32]*[storeio.TermPostingTileChunks]uint64
+	var live map[uint32]uint64
 	if currentEpoch != nil && currentEpoch.live != nil {
-		live = make(map[uint32]*[storeio.TermPostingTileChunks]uint64, len(currentEpoch.live.slots))
+		live = make(map[uint32]uint64, len(currentEpoch.live.slots))
 		for at := range currentEpoch.live.slots {
 			slot := &currentEpoch.live.slots[at]
-			if slot.mask != nil {
-				live[slot.tileID] = slot.mask
+			if slot.occupied && slot.word != 0 {
+				live[slot.tileID] = slot.word
 			}
 		}
 		for bucketID, bucket := range b.buckets {
 			for quadrant, bits := range bucket.live {
 				tileID := uint32(bucketID)<<2 | uint32(quadrant)
-				mask := live[tileID]
-				var got uint64
-				if mask != nil {
-					got = mask[0]
-				}
-				if got != bits {
+				if live[tileID] != bits {
 					return primaryExactPrepared{},
 						storeio.ErrPrimaryExactIndexCorrupt
 				}
@@ -970,25 +965,23 @@ func (b *onlineIndexBuild) prepareResident(
 				}
 			}
 		}
-		live = make(map[uint32]*[storeio.TermPostingTileChunks]uint64, liveCount)
-		liveSlab := make([][storeio.TermPostingTileChunks]uint64, liveCount)
-		slabAt := 0
+		live = make(map[uint32]uint64, liveCount)
 		for bucketID, bucket := range b.buckets {
 			for quadrant, bits := range bucket.live {
 				if bits == 0 {
 					continue
 				}
 				tileID := uint32(bucketID)<<2 | uint32(quadrant)
-				mask := &liveSlab[slabAt]
-				slabAt++
-				mask[0] = bits
-				live[tileID] = mask
+				live[tileID] = bits
 			}
 		}
 	}
-	fresh.live = newPrimaryLiveTable(live)
+	fresh.live = newPrimaryLiveTableWords(live)
 	terms, err := c.buildOnlineIndexTerms(
-		b.buckets, fresh.live.lookup,
+		b.buckets, func(tileID uint32) bool {
+			_, ok := fresh.live.lookupWord(tileID)
+			return ok
+		},
 	)
 	if err != nil {
 		return primaryExactPrepared{}, err
@@ -1035,7 +1028,7 @@ func (b *onlineIndexBuild) prepareResident(
 // merge heap (one entry per leaf), and the final cutter input.
 func (c *Collection) buildOnlineIndexTerms(
 	buckets map[storeio.BucketID]onlineIndexBucket,
-	liveLookup storeio.IndexTermLeafLiveLookup,
+	hasLive func(tileID uint32) bool,
 ) ([]storeio.IndexTermLeafTerm, error) {
 	totalContributions := 0
 	totalPostings := 0
@@ -1115,8 +1108,7 @@ func (c *Collection) buildOnlineIndexTerms(
 					continue
 				}
 				tileID := uint32(source.bucket)<<2 | uint32(quadrant)
-				liveMask := liveLookup(tileID)
-				if liveMask == nil {
+				if !hasLive(tileID) {
 					return nil, storeio.ErrPrimaryExactIndexCorrupt
 				}
 				// Ordered-primary postings are chunk-0-only by construction.
@@ -1128,7 +1120,8 @@ func (c *Collection) buildOnlineIndexTerms(
 						TileID: tileID,
 						Rows:   uint16(mathbits.OnesCount64(bits)),
 					},
-					Live: liveMask, Chunk0Bits: bits, Chunk0Only: true,
+					Live:       &primaryExactChunk0LiveSentinel,
+					Chunk0Bits: bits, Chunk0Only: true,
 				})
 			}
 			source.at++
@@ -1262,7 +1255,9 @@ func (c *Collection) encodeOnlineIndexBuckets(
 	buckets map[storeio.BucketID]onlineIndexBucket,
 	liveLookup storeio.IndexTermLeafLiveLookup,
 ) ([]byte, error) {
-	terms, err := c.buildOnlineIndexTerms(buckets, liveLookup)
+	terms, err := c.buildOnlineIndexTerms(buckets, func(tileID uint32) bool {
+		return liveLookup(tileID) != nil
+	})
 	if err != nil {
 		return nil, err
 	}
