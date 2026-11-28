@@ -291,6 +291,7 @@ type ownerRequest struct {
 	schemaApply           sqldriver.ReplicatedApplyIdentity
 	closedTimestamp       hlc.Timestamp
 	closedApplied         uint64
+	closedTerm            uint64
 }
 
 type ownerReply struct {
@@ -939,6 +940,7 @@ type Owner struct {
 	replySlotPool        sync.Pool
 	readDeliveryPool     sync.Pool
 	closedTimestamps     atomic.Pointer[hlc.ClosedTimestampTracker]
+	closedTSPropagator   atomic.Pointer[closedTimestampPropagator]
 }
 
 type ownerLifecycleState uint8
@@ -1006,6 +1008,10 @@ type activeTickHost interface {
 	RequestTickActive() (int, int, error)
 }
 
+type idleQuiescenceHost interface {
+	IsIdleQuiescent(raftmember.GroupKey) (bool, error)
+}
+
 type wakeGroupHost interface {
 	WakeGroup(raftmember.GroupKey) error
 }
@@ -1047,8 +1053,13 @@ type ownerMember struct {
 	permit            *servingFencePermit
 	pointReadSlot     *pointReadViewSlot
 	ownershipProposal *ownershipProposal
-	closedTimestamp   hlc.Timestamp
-	closedApplied     uint64
+	closedTimestamp    hlc.Timestamp
+	closedApplied      uint64
+	lastClosedEmitTS   hlc.Timestamp
+	lastClosedEmitWall int64
+	lastClosedEmitTerm uint64
+	pendingWriteTS     hlc.Timestamp
+	pendingWriteTerm   uint64
 }
 
 type pendingLeaderTransfer struct {
@@ -1565,8 +1576,14 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 	activeHost, hasActiveTick := owner.host.(activeTickHost)
 	offerTicks := func() error {
 		if hasActiveTick {
-			_, _, err := activeHost.RequestTickActive()
-			return err
+			ticked, _, err := activeHost.RequestTickActive()
+			if err != nil {
+				return err
+			}
+			if ticked > 0 {
+				owner.maybeEmitActiveClosedTimestamps()
+			}
+			return nil
 		}
 		for _, group := range owner.groups {
 			switch err := owner.host.RequestTick(group); err {
@@ -1578,6 +1595,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				return err
 			}
 		}
+		owner.maybeEmitActiveClosedTimestamps()
 		return nil
 	}
 	defer func() {
@@ -1721,6 +1739,9 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 					return owner.stop(err)
 				}
 				owner.finishReadOutcomes(progress.ReadOutcomes)
+				if progress.CommitAdvancements > 0 || progress.AppliedCount > 0 {
+					owner.maybeEmitClosedTimestamp(progress.Group)
+				}
 				if progress.Kind == multiraft.ProgressProposal {
 					if err := admitIngressTurn(); err != nil {
 						return owner.stop(err)
@@ -2044,8 +2065,27 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.err = &NotLeaderError{Status: status}
 			break
 		}
+		prop := owner.closedTSPropagator.Load()
+		hadPendingBeforeEnqueue := false
+		var admitTS hlc.Timestamp
+		if prop != nil {
+			if owner.registry != nil {
+				hadPendingBeforeEnqueue = owner.registry.GroupHasPendingProposals(request.group)
+			}
+			admitTS = prop.clock.Now()
+		}
 		reply.waiter, reply.err = owner.registry.Enqueue(owner.host, request.group, request.data)
 		if reply.err == nil {
+			if prop != nil {
+				if !hadPendingBeforeEnqueue {
+					member.pendingWriteTS = admitTS
+					member.pendingWriteTerm = status.Term
+					owner.storeOwnerMember(request.group, member)
+				} else if member.pendingWriteTerm == status.Term && !member.pendingWriteTS.IsEmpty() && admitTS.Less(member.pendingWriteTS) {
+					member.pendingWriteTS = admitTS
+					owner.storeOwnerMember(request.group, member)
+				}
+			}
 			reply.waiter, reply.err = handoffProposalWaiter(request.delivery, reply.waiter)
 		}
 	case requestInbound:
@@ -2453,6 +2493,10 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.err = ErrServingFence
 			break
 		}
+		if request.closedTerm != 0 && status.Term != request.closedTerm {
+			reply.err = &NotLeaderError{Status: status}
+			break
+		}
 		if status.Applied < request.closedApplied {
 			reply.err = replicatedstate.ErrReadBehind
 			break
@@ -2460,6 +2504,14 @@ func (owner *Owner) handle(request ownerRequest) error {
 		if request.closedTimestamp.LessEq(member.closedTimestamp) {
 			reply.committed = false
 			break
+		}
+		if prop := owner.closedTSPropagator.Load(); prop != nil && prop.clock != nil {
+			if prop.clock.Peek().Less(request.closedTimestamp) {
+				if _, err := prop.clock.Update(request.closedTimestamp); err != nil && request.closedTerm != 0 {
+					reply.err = err
+					break
+				}
+			}
 		}
 		member.closedTimestamp = request.closedTimestamp
 		if request.closedApplied > member.closedApplied {
@@ -2600,10 +2652,15 @@ func (owner *Owner) fenceCommittedSchemaGeneration(request ownerRequest) error {
 	member.generation.fence()
 	member.closedTimestamp = hlc.Timestamp{}
 	member.closedApplied = 0
+	member.lastClosedEmitTS = hlc.Timestamp{}
+	member.lastClosedEmitWall = 0
+	member.lastClosedEmitTerm = 0
+	member.pendingWriteTS = hlc.Timestamp{}
+	member.pendingWriteTerm = 0
+	owner.storeOwnerMember(request.group, member)
 	if err = owner.host.FenceCommittedSchemaGeneration(request.group); err != nil {
 		return err
 	}
-	owner.storeOwnerMember(request.group, member)
 	return nil
 }
 
@@ -2630,6 +2687,7 @@ func (owner *Owner) installSchemaGeneration(request ownerRequest) error {
 	// Host closes the old SQL handles so a concurrent cut cannot pass the old
 	// permit while installation is in progress or fails.
 	owner.revokeServingFencePermit(request.group)
+	owner.removeClosedTimestamp(request.group)
 	if err := owner.host.InstallSQLGeneration(
 		request.group, request.database, request.apply, request.schemaSQL, request.schemaApply,
 	); err != nil {
@@ -2643,6 +2701,11 @@ func (owner *Owner) installSchemaGeneration(request ownerRequest) error {
 	member.generation = &ownerGeneration{}
 	member.closedTimestamp = hlc.Timestamp{}
 	member.closedApplied = 0
+	member.lastClosedEmitTS = hlc.Timestamp{}
+	member.lastClosedEmitWall = 0
+	member.lastClosedEmitTerm = 0
+	member.pendingWriteTS = hlc.Timestamp{}
+	member.pendingWriteTerm = 0
 	owner.storeOwnerMember(request.group, member)
 	return nil
 }
