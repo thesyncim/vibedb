@@ -52,7 +52,10 @@ own service identity.
 
 - External CA lifecycle, HSM/KMS integration, and multi-host secret
   distribution are operator-provided.
-- Capabilities are cluster-wide per principal (no per-table or row-level ACLs).
+- Cluster mTLS capabilities (`serviceauthz`) are cluster-wide per principal
+  (embedded SQL separately provides durable roles and lock-free COW table-level
+  RBAC via `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`, and `SET ROLE`;
+  row-level ACLs are not supported).
 - Directory revocation does not sever already-open streams.
 
 ## Source map

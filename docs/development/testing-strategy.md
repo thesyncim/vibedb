@@ -10,10 +10,10 @@ satisfy the [evidence table](../../CONTRIBUTING.md#match-evidence-to-the-change)
 | Layer | Proves | Where |
 | --- | --- | --- |
 | Unit & table tests | Codec grammar, validation, planner, bounded queues | Every package |
-| Differential oracles | SIMD vs portable, heap vs durable, Vitess golden vectors | `storeio`, `query`, `raftstore`, `x/vitessroute` |
+| Differential & ground-truth oracles | SIMD vs portable, heap vs durable, Vitess golden vectors; SQLancer metamorphic & DML-interleaved oracles (TLP/NoREC/DQP + `pgwire` diff); SQLLogicTest runner & embedded corpus; live PostgreSQL 18.6 grammar-guided diff (`vibedb-pgdiff`); 14-query TPC-H ground-truth suite | `storeio`, `query`, `raftstore`, `x/vitessroute`, `internal/sqloracle`, `internal/sqllogictest`, `integration/pgcompat`, `internal/tpch` |
 | Fuzz targets | Malformed-input rejection & valid round-trips (73 `Fuzz*` files) | `query`, `replicatedstate`, `storeio`, `sql` (run locally; seed corpora run in CI) |
 | Crash-point & fault devices | Atomic recovery across every write/barrier/sync + reopen | `storeio` (`FaultDevice`, `FaultJournal`), `store/durable`, `clusterrestore` |
-| Deterministic Raft sim | Replayable Raft faults without wall time | `internal/raftsim`, `raftmodel`, `raftstore` |
+| Deterministic Raft & Chaos DST | Replayable Raft faults and Multi-Raft chaos fuzzing without wall time | `internal/raftsim` (`chaos.go`), `raftmodel`, `raftstore` |
 | `testing/synctest` bubbles | Virtual-time retries, backoffs, leases without `time.Sleep` | `raftservice`, `gatewayruntime`, `gateway`, `cmd/vibedb-shard` |
 | Allocation & race / `checkptr` | Zero/bounded allocs (`testing.AllocsPerRun`, `bench/gate`); race-free & safe `unsafe` | Storage, distributed, LATERAL race lanes; `packed-simd` |
 | External-process qualifications | Shipped binaries under `SIGKILL`/`SIGSTOP`/TCP proxies (`rf3PeerProxy`) with resource bounds | `internal/gatewayruntime`, `cmd/vibedb-shard` (Linux CI gates reject skips) |

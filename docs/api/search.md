@@ -116,9 +116,14 @@ flowchart LR
   overflow rows, or schema changes. Durable collections persist sealed postings
   in a SHA-256-checksummed `.tin` sidecar (failing closed to a full scan on
   corruption).
-- **Optimizations:** In-memory snapshots with ≥32,768 docs and `GOMAXPROCS >= 2`
-  search up to 8 segments in parallel; lone `==>` with `ORDER BY SCORE() DESC
-  LIMIT k` reads ranked top-K directly.
+- **Optimizations & distributed FTS:** SIMD AVX2/NEON BM25 and postings decode,
+  Block-Max WAND pruning, and zero-alloc streaming sealed postings accelerate
+  single-node search; in-memory snapshots with ≥32,768 docs and
+  `GOMAXPROCS >= 2` search up to 8 segments in parallel, and lone `==>` with
+  `ORDER BY SCORE() DESC LIMIT k` reads ranked top-K directly. Across RF3
+  shards, `gateway` and `shardservice` execute distributed `==>` and `SCORE()`
+  with exact global BM25 statistics (`gateway/distributed_fts.go`,
+  `shardservice/fts.go`, `internal/tin/distributed.go`).
 - **Transactions:** `==>` / `query.Match` is **refused** on any collection or
   table with staged writes in an active transaction (commit/rollback first),
   and on `FromSegment` / `FromValidatedRaw` sources.
@@ -132,8 +137,10 @@ flowchart LR
   folding only.
 - **Unbounded expansion:** Wildcards, regexes, and fuzzy terms scan the full
   vocabulary per query.
-- **Unqualified in RF3:** Schema carries tin declarations, but distributed
-  `==>` execution is not qualified. No snippets, highlighting, or facets.
+- **No snippets or facets:** Highlighting, snippets, and faceted counts are not
+  implemented (distributed `==>`/`SCORE()` is implemented in `gateway` and
+  `shardservice` with exact global BM25, though not yet in a separate Linux
+  multi-process chaos gate).
 
 ## Source map
 

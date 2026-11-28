@@ -74,8 +74,10 @@ count, and replication factor are independent.
   program through route-gate pins and fused prepare/decide/apply waves.
 - **Distributed reads:** Leader reads provide per-group linearizability via
   `ReadIndex` or quorum read authority; follower reads enforce an applied-index
-  floor. Multi-group reads combine independent per-group cuts (no global MVCC
-  timestamp).
+  floor. Default non-transactional multi-group reads combine independent
+  per-group cuts, while interactive multi-shard transactions
+  (`internal/distributedtxn`) coordinate HLC global MVCC `ReadCut` snapshots
+  (`internal/hlc`).
 - **Topology changes:** Replica moves, seamless 3↔4 scaling, and hot-shard
   splits are durable, catalog-fenced operations driven by CAS-fenced
   active-standby controller leases (`internal/controllerlease`), moving state

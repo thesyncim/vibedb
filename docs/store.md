@@ -47,6 +47,11 @@ file descriptors, page geometry, `OpaqueValues`, or I/O backends.
 - **Snapshots & open cost:** Close snapshots promptly (`SnapshotInto` reuses
   storage) or retired extents will block writers. Opening an exact-indexed
   collection rebuilds its resident index epoch from persisted leaves.
+- **Inline space reclamation & tail truncation:** Commits and checkpoint
+  boundaries perform automatic inline O(live) space reclamation—reclaiming empty
+  primary leaves, relocating bounded high-offset live leaves/overflow pages into
+  low-offset holes, and issuing power-safe `ftruncate` tail truncation with zero
+  background compactor threads (`store_file_tail_reclaim.go`).
 - **Multi-collection commits:** `Database.Update` uses `K+1` syncs (`K`
   conditional prepares + `txn.vtm` decision; defaults: 16 collections, 256
   docs, 67,174,400 B). `ErrCommitOutcomeUnknown` poisons writes until full
@@ -69,4 +74,4 @@ and lifetime rules.
 ## Source map
 
 - Heap: [store/engine.go](../store/engine.go), [store_builder.go](../store/store_builder.go), [store_database_txn.go](../store/store_database_txn.go)
-- Durable: [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_open.go](../store/durable/store_file_open.go), [store_file_batch.go](../store/durable/store_file_batch.go), [store_database_txn.go](../store/durable/store_database_txn.go), [store_file_verify.go](../store/durable/store_file_verify.go)
+- Durable: [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_open.go](../store/durable/store_file_open.go), [store_file_batch.go](../store/durable/store_file_batch.go), [store_file_tail_reclaim.go](../store/durable/store_file_tail_reclaim.go), [store_database_txn.go](../store/durable/store_database_txn.go), [store_file_verify.go](../store/durable/store_file_verify.go)

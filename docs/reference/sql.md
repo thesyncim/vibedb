@@ -17,9 +17,10 @@ here is unsupported.
 | Family | Statements |
 | --- | --- |
 | Query | `SELECT`, `VALUES`, `TABLE`, `UNION`, `INTERSECT`, `EXCEPT`, `EXPLAIN [ANALYZE]` |
-| DML | `INSERT`, `UPDATE`, `DELETE` (with `RETURNING`, `UPDATE ... FROM`, `DELETE ... USING`, modifying CTEs) |
-| DDL | `CREATE TABLE [AS SELECT]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [UNIQUE] INDEX [... USING tin]`, `DROP INDEX`, `CREATE VIEW`, `DROP VIEW` |
-| Wire & Tx | `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, wire `COPY ... FROM STDIN / TO STDOUT` |
+| DML | `INSERT` (`OVERRIDING {SYSTEM\|USER} VALUE`, `ON CONFLICT`), `UPDATE` (`UPDATE ... FROM`), `DELETE` (`DELETE ... USING`), `MERGE INTO`, `RETURNING`, modifying CTEs |
+| DDL & Maintenance | `CREATE TABLE [AS SELECT]`, `ALTER TABLE`, `DROP TABLE [CASCADE\|RESTRICT]`, `TRUNCATE`, `CREATE [UNIQUE] INDEX [... USING tin]`, `DROP INDEX`, `CREATE [OR REPLACE] VIEW`, `DROP VIEW`, `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, `CREATE`/`ALTER`/`DROP SEQUENCE`, `ANALYZE` |
+| Roles & RBAC | `CREATE`/`ALTER`/`DROP ROLE` (`USER`), `GRANT`, `REVOKE`, `SET ROLE`, `RESET ROLE` |
+| Wire & Tx | `BEGIN`/`START TRANSACTION`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `pgwire` `COPY ... FROM STDIN / TO STDOUT`, `pgwire` `LISTEN`/`UNLISTEN`/`NOTIFY` & `pg_notify()` |
 
 DDL cannot run inside a transaction and operates on one object per statement.
 
@@ -41,21 +42,36 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
 
 - **Types:** `NULL`, `BOOL`/`BOOLEAN`, `NUMBER`/`DECIMAL`/`NUMERIC`/`FLOAT`/
   `REAL`/`DOUBLE`, `INTEGER`/`INT`/`INT2`/`INT4`/`INT8`/`BIGINT`/`SMALLINT`/
-  `TINYINT`, `STRING`/`TEXT`/`VARCHAR`/`CLOB`, `ARRAY`, `OBJECT`, `ANY`/`JSON`,
-  `TIMESTAMP`/`INTERVAL`.
+  `TINYINT`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `STRING`/`TEXT`/`VARCHAR`/
+  `CLOB`, `ARRAY`, `OBJECT`, `ANY`/`JSON`, `TIMESTAMP`/`INTERVAL`.
 - **Table constraints & DDL:** Composite primary keys (up to 4 columns),
-  `UNIQUE`, `DEFAULT`, `CHECK` (`23514`), `ALTER TABLE` (`ADD`/`DROP`/`RENAME`/
-  `SET TYPE`/`SET NOT NULL`/`DROP NOT NULL`/`SET DEFAULT`/`DROP DEFAULT`/
+  `UNIQUE`, `DEFAULT`, `CHECK` (`23514`), `FOREIGN KEY ... REFERENCES` (all 5
+  `ON DELETE`/`ON UPDATE` actions: `NO ACTION`, `RESTRICT`, `CASCADE`,
+  `SET NULL`, `SET DEFAULT`, atomic multi-table and `SAVEPOINT` enforcement,
+  `DROP TABLE CASCADE|RESTRICT`, `pgwire` SQLSTATE `23503`),
+  `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`, `GENERATED ALWAYS AS (...)
+  STORED` columns, `ALTER TABLE` (`ADD`/`DROP`/`RENAME`/`SET TYPE`/
+  `SET NOT NULL`/`DROP NOT NULL`/`SET DEFAULT`/`DROP DEFAULT`/
   `ADD CONSTRAINT CHECK`/`RENAME TO`), `CREATE TABLE ... AS SELECT`, and
   `CREATE INDEX` options (`WHERE`, expression, `INCLUDE`, `DESC`/`NULLS`).
-  `FOREIGN KEY`, sequences, generated columns, and collations are unsupported.
+  Collations remain unsupported.
+- **Sequences:** Durable `CREATE`/`ALTER`/`DROP SEQUENCE` with `nextval()`,
+  `currval()`, `setval()`, and `lastval()`, backing `SMALLSERIAL`/`SERIAL`/
+  `BIGSERIAL` and `GENERATED ... AS IDENTITY` columns.
 - **Exact indexes:** 1–4 scalar paths (omits null/missing; unique rejects
   duplicate non-null tuples).
 - **Full-text (`USING tin`):** Single string path for `==>` and `SCORE()` (max
-  64 per catalog; `UNIQUE` refused; incremental `.tin` sidecar). See
-  [search](../api/search.md).
-- **Views:** Durable read-only views (no params, no `CREATE OR REPLACE`, no
-  materialized views; expansion cap: depth 32, 1,024 refs, 16 MiB).
+  64 per catalog; `UNIQUE` refused; incremental `.tin` sidecar; SIMD AVX2/NEON
+  and Block-Max WAND; distributed `==>`/`SCORE()` with exact global BM25 in
+  RF3 gateway). See [search](../api/search.md).
+- **Views, materialized views, and `ANALYZE`:** Durable read-only
+  `CREATE [OR REPLACE] VIEW` (no params; expansion cap: depth 32, 1,024 refs,
+  16 MiB), durable `CREATE`/`REFRESH`/`DROP MATERIALIZED VIEW`, and `ANALYZE`
+  (O(1)-memory HyperLogLog table/column statistics).
+- **Roles & RBAC:** Durable `CREATE`/`ALTER`/`DROP ROLE`, `GRANT`/`REVOKE`
+  table-level privileges (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`,
+  `ALL`) and role membership, and `SET ROLE`/`RESET ROLE` backed by lock-free
+  COW snapshots.
 
 ## INSERT and upsert
 
@@ -70,24 +86,32 @@ RETURNING id, balance;
   predicates and composite PK targets in embedded SQL; branch-aware
   `ON CONFLICT DO NOTHING/UPDATE` with global indexes in RF3 SQL).
 - Qualify current-row fields with the table name/alias and incoming fields with
-  `EXCLUDED`. `INSERT ... SELECT` and `INSERT ... DEFAULT VALUES` are supported
-  in embedded SQL.
+  `EXCLUDED`. `INSERT ... SELECT`, `INSERT ... DEFAULT VALUES`, and
+  `OVERRIDING {SYSTEM | USER} VALUE` (for identity columns) are supported in
+  embedded SQL.
 
-## UPDATE and DELETE
+## UPDATE, DELETE, and MERGE
 
 ```sql
 UPDATE accounts AS a SET balance = a.balance + ? WHERE a.id = ? RETURNING id, balance;
 DELETE FROM accounts WHERE active = FALSE ORDER BY id LIMIT 100 RETURNING id;
+MERGE INTO accounts AS t USING staging AS s ON t.id = s.id
+WHEN MATCHED AND s.closed THEN DELETE
+WHEN MATCHED THEN UPDATE SET balance = t.balance + s.delta
+WHEN NOT MATCHED THEN INSERT (id, balance) VALUES (s.id, s.delta)
+RETURNING t.id, t.balance;
 ```
 
-- Embedded SQL supports `UPDATE ... FROM`, `DELETE ... USING`, data-modifying
-  CTEs, `ORDER BY ... LIMIT`, and `RETURNING`. Primary keys cannot be modified
-  in place.
-- **RF3 gateway boundary:** Autocommit-only for writes; exact-PK `UPDATE`
-  (whole-doc or declared top-level computed scalar assignments guarded by
-  old-length + SHA-256 CAS), `INSERT VALUES` (including branch-aware
-  `ON CONFLICT`), and `DELETE`; `ORDER BY`/`LIMIT` and nested targets remain
-  fenced on RF3 mutations.
+- Embedded SQL supports `UPDATE ... FROM`, `DELETE ... USING`, SQL:2003 /
+  PostgreSQL 15+ `MERGE INTO` (`WHEN [NOT] MATCHED [AND ...] THEN UPDATE |
+  DELETE | INSERT | DO NOTHING`), data-modifying CTEs, `ORDER BY ... LIMIT`,
+  and `RETURNING`. Primary keys cannot be modified in place.
+- **RF3 gateway boundary:** Autocommit SQL writes support `INSERT VALUES`
+  (including branch-aware `ON CONFLICT`), `INSERT ... SELECT`, and exact-PK or
+  non-PK `UPDATE`/`DELETE` guarded by old-length + SHA-256 CAS fencing;
+  `ORDER BY`/`LIMIT` and nested targets remain fenced on RF3 mutations.
+  Interactive multi-shard transactions with HLC global MVCC live in
+  `internal/distributedtxn`.
 
 ## SELECT, expressions, and predicates
 
@@ -119,21 +143,26 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `NTILE`, `PERCENT_RANK`,
   `CUME_DIST`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, aggregate `OVER` with
   `ROWS`/`GROUPS`/`RANGE` frames and `EXCLUDE`).
-- **Virtual tables (`pgwire`):** `pg_stat_activity`, `pg_stat_statements`,
-  `pg_stat_statements_reset()`, `pg_cancel_backend(pid)`,
-  `pg_terminate_backend(pid)`, plus queryable `information_schema` /
-  `pg_catalog` views.
+- **Virtual tables & pub/sub (`pgwire`):** `pg_stat_activity`,
+  `pg_stat_statements`, `pg_stat_statements_reset()`, `pg_cancel_backend(pid)`,
+  `pg_terminate_backend(pid)`, `pg_tables`, `pg_views`, `pg_indexes`,
+  `pg_sequences`, and `information_schema.{tables,columns,views,sequences,
+  table_constraints,key_column_usage,referential_constraints}`; asynchronous
+  `LISTEN`, `UNLISTEN`, `NOTIFY`, and `pg_notify(channel, payload)` (wired in
+  `pgwire` only).
 
 ## Limits and unsupported families
 
 - **Limits:** SQL ≤16 MiB; ≤65,536 params (32,767 in `pgwire`); depth 64
   (subqueries 32); ≤1,024 items/list; savepoints ≤64; Tx ≤64 docs/table, ≤16
   tables / 256 docs / ~64 MiB; default result 100,000 rows / 64 MiB.
-- **Unsupported:** `MERGE`, `REPLACE`, file-path `COPY`, `GRANT`/`REVOKE`,
-  `VACUUM`, `ANALYZE`, `REINDEX`, `CLUSTER`, `LISTEN`/`NOTIFY`, `CALL`, `DO`,
-  stored procedures, triggers, foreign keys, sequences, materialized views.
+- **Unsupported:** `REPLACE`, file-path `COPY`, `VACUUM`, `REINDEX`, `CLUSTER`,
+  `LOCK`, `CALL`, `DO`, `COMMENT`, SQL-level `PREPARE`/`EXECUTE`/`DEALLOCATE`,
+  SQL cursors (`DECLARE`/`FETCH`/`MOVE`), stored procedures, triggers, and
+  collations (`LISTEN`/`UNLISTEN`/`NOTIFY` are `pgwire`-only and refused in
+  embedded `database/sql`).
 
 ## Source map
 
-- Parser: [sql/parser.go](../../sql/parser.go), [sql/lexer.go](../../sql/lexer.go), [sql/parse_dml.go](../../sql/parse_dml.go), [sql/parse_ddl.go](../../sql/parse_ddl.go)
-- Execution & RF3: [sql/driver/write.go](../../sql/driver/write.go), [sql/driver/tx.go](../../sql/driver/tx.go), [gateway/replicated_sql_transaction.go](../../gateway/replicated_sql_transaction.go)
+- Parser: [sql/parser.go](../../sql/parser.go), [sql/lexer.go](../../sql/lexer.go), [sql/parse_dml.go](../../sql/parse_dml.go), [sql/parse_ddl.go](../../sql/parse_ddl.go), [sql/merge.go](../../sql/merge.go), [sql/parse_sequence.go](../../sql/parse_sequence.go), [sql/parse_rbac.go](../../sql/parse_rbac.go)
+- Execution & RF3: [sql/driver/write.go](../../sql/driver/write.go), [sql/driver/tx.go](../../sql/driver/tx.go), [sql/driver/foreign_key.go](../../sql/driver/foreign_key.go), [sql/driver/matview.go](../../sql/driver/matview.go), [sql/driver/analyze.go](../../sql/driver/analyze.go), [sql/driver/rbac.go](../../sql/driver/rbac.go), [gateway/replicated_sql_dml.go](../../gateway/replicated_sql_dml.go), [gateway/replicated_sql_transaction.go](../../gateway/replicated_sql_transaction.go)

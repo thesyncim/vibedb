@@ -9,10 +9,18 @@ serializable transactions, see [transactions](../transactions.md).
 
 ## Scope and roles
 
-An RF3 distributed transaction is a single atomic **write program** (`exec_batch`
-or one PostgreSQL autocommit statement). Every participant applies or none
-does. There are no interactive multi-statement RF3 transactions, read-set
-validation, or global timestamps.
+RF3 supports two distributed transaction surfaces:
+
+- **Fused write-program transactions (SQL wire / `exec_batch`):** A single
+  atomic write program (`exec_batch` or one PostgreSQL autocommit statement)
+  driven by the request ledger. Every participant applies or none does.
+- **Interactive multi-shard transactions (`internal/distributedtxn` +
+  `internal/hlc`):** A Go coordinator supporting multi-statement `Read`/`Write`,
+  savepoints (`Savepoint`/`RollbackTo`/`ReleaseSavepoint`), HLC global MVCC
+  `ReadCut` snapshots with uncertainty-window restarts, and 2PC commit/abort
+  recovery.
+
+In the fused write-program lane:
 
 - **Coordinator group:** One participant group that stores the transaction
   control record and canonical manifest, fusing its own prepare into `Begin`.
@@ -67,12 +75,16 @@ lane).
 
 ## Limitations
 
-- Atomic write programs only (no interactive RF3 `BEGIN`/`COMMIT`).
-- Targets prepare sequentially (latency scales linearly with participant count).
+- The SQL/`pgwire` RF3 path exposes autocommit atomic write programs only;
+  interactive multi-shard `BEGIN`/`COMMIT` with HLC global MVCC is currently
+  exposed via the `internal/distributedtxn` Go coordinator.
+- Targets prepare sequentially in the fused write-program lane (latency scales
+  linearly with participant count).
 - Group-granular SQL read refusal while any intent is active on a group.
 
 ## Source map
 
 - Codecs & apply: [internal/distributedtxn/replicated_codec.go](../../internal/distributedtxn/replicated_codec.go), [internal/replicatedstate/transaction_apply.go](../../internal/replicatedstate/transaction_apply.go)
+- Interactive 2PC & HLC MVCC: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go), [internal/hlc/clock.go](../../internal/hlc/clock.go)
 - Runner & recovery: [gateway/replicated_request_transaction_runner.go](../../gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](../../gateway/replicated_transaction_recovery.go)
 - Process tests: [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml), [`owner_rf3_multigroup_transaction_test.go`](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go)

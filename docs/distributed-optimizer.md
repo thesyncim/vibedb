@@ -48,8 +48,10 @@ for the execution pipeline.
 
 ## Limitations
 
-- Statistics collection is an explicit Go maintenance API (no automatic
-  background scheduler or SQL `ANALYZE` command yet).
+- Embedded SQL supports `ANALYZE` for O(1)-memory HyperLogLog table/column
+  statistics (`sql/driver/analyze.go`), while distributed partition statistics
+  publication remains an explicit Go maintenance API (no automatic background
+  scheduler yet).
 - Global-index ranking does not yet cost-compare every global index against a
   full base-table scan; general broadcast/shuffle join reordering and range
   selectivity costing remain future work.

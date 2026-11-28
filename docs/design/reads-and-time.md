@@ -2,8 +2,11 @@
 
 [Documentation](../README.md) / [Design](README.md) / Reads and time
 
-Every RF3 read observes a cut of one Raft group. VibeDB has no global MVCC
-timestamp, so multi-group reads return independent per-group cuts.
+Every single-group RF3 read observes a cut of one Raft group. Default
+non-transactional multi-group reads return independent per-group cuts, while
+interactive multi-shard transactions (`internal/distributedtxn`) coordinate a
+global MVCC `ReadCut` using a lock-free Hybrid Logical Clock and closed-timestamp
+tracker (`internal/hlc`).
 
 ## Read modes
 
@@ -58,7 +61,9 @@ and process `SIGSTOP`/resume.
 
 ## Limitations
 
-- No global MVCC snapshot or bounded-staleness follower reads.
+- Default non-transactional multi-group reads still use independent per-group
+  cuts (global MVCC `ReadCut` is provided by `internal/hlc` +
+  `internal/distributedtxn` for interactive multi-shard transactions).
 - Read authority is Linux-only and adds up to `D` to crash failover latency.
 - Live process UTC stepping is not injected by the clock-fault matrix.
 
@@ -66,4 +71,5 @@ and process `SIGSTOP`/resume.
 
 - Data reads: [internal/raftservice/data_read.go](../../internal/raftservice/data_read.go), [gateway/replicated_sql_read.go](../../gateway/replicated_sql_read.go)
 - Read authority: [internal/raftauthority/authority.go](../../internal/raftauthority/authority.go), [clock_linux.go](../../internal/raftauthority/clock_linux.go), [internal/raftmember/read_authority.go](../../internal/raftmember/read_authority.go)
+- HLC global MVCC & interactive 2PC: [internal/hlc/clock.go](../../internal/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../internal/hlc/mvcc_cut.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go)
 - Conflict clock: [internal/txnclock/clock.go](../../internal/txnclock/clock.go)

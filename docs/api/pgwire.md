@@ -48,7 +48,8 @@ psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
 | Simple & extended query | Bounded multi-statement simple batches; `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`; named/unnamed statements & portals; `$1`..`$32767` params (do not mix `$n` and `?`) |
 | Embedded transactions | `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`; Read Committed, Repeatable Read, Serializable; `READ ONLY`/`WRITE` |
 | Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout`, out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
-| Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_tables`, `pg_views`, `pg_indexes`, `information_schema.{tables,columns,views}` |
+| Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_tables`, `pg_views`, `pg_indexes`, `pg_sequences`, `information_schema.{tables,columns,views,sequences,table_constraints,key_column_usage,referential_constraints}` |
+| Pub/sub notifications | `LISTEN`, `UNLISTEN`, `NOTIFY`, and `pg_notify(channel, payload)` (`pgwire`-only) |
 | Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | `search_path` (`public`), `application_name`, `client_encoding` (`UTF8`), `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `standard_conforming_strings` (`on`), `bytea_output`, `statement_timeout`, `idle_in_transaction_session_timeout` |
 | Discovery shims | Exact captured queries for `psql` 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`, `\du`, `\dv`), GoLand, and JDBC |
 
@@ -67,14 +68,15 @@ SELECT pg_terminate_backend(12345);
 SELECT pg_stat_statements_reset();
 ```
 
-- **RF3 gateway backend:** Autocommit-only for writes (`INSERT VALUES`,
-  branch-aware `ON CONFLICT DO NOTHING/UPDATE`, `DELETE`, exact-PK `UPDATE`
-  without `RETURNING`). Explicit multi-statement write transactions are
-  rejected.
-- **Errors & SQLSTATEs:** `42601` syntax, `0A000` unsupported, `23505` unique,
-  `40001` serialization, `54000` resource cap, `57014` cancellation/timeout,
-  `08P01` protocol violation, `40003` unknown outcome (reconnect and reconcile;
-  never blind-retry).
+- **RF3 gateway backend:** Autocommit-only for SQL writes (`INSERT VALUES`,
+  branch-aware `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and
+  exact-PK or non-PK `UPDATE`/`DELETE` with CAS fencing, without `RETURNING`).
+  Explicit multi-statement write transactions are rejected on the SQL wire path.
+- **Errors & SQLSTATEs:** `42601` syntax, `0A000` unsupported, `23503` foreign
+  key violation, `23505` unique, `23514` check constraint, `40001`
+  serialization, `54000` resource cap, `57014` cancellation/timeout, `08P01`
+  protocol violation, `40003` unknown outcome (reconnect and reconcile; never
+  blind-retry).
 
 ## Parameters, results, and default bounds
 
@@ -94,9 +96,10 @@ SELECT pg_stat_statements_reset();
 
 ## Limitations
 
-- Not PostgreSQL: no file-path `COPY`, logical replication, `LISTEN`/`NOTIFY`,
-  large objects, extensions, materialized views, holdable cursors, or arbitrary
-  `pg_catalog` joins.
+- Not PostgreSQL: no file-path `COPY`, logical replication, large objects,
+  extensions, holdable cursors, or arbitrary `pg_catalog` joins (`LISTEN`/
+  `UNLISTEN`/`NOTIFY`/`pg_notify`, materialized views, sequences, foreign keys,
+  generated columns, `MERGE INTO`, and RBAC are supported).
 - `RowDescription` reports zero table OID and attribute number.
 - Tested in CI with `pgx` v5, `lib/pq`, `psql` 18.4, and JDBC 42.7.3.
 
