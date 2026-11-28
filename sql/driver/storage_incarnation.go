@@ -236,7 +236,28 @@ func cloneTableMeta(source *tableMeta) *tableMeta {
 			}
 		}
 	}
+	if source.MaterializedView != nil {
+		mv := *source.MaterializedView
+		mv.Columns = cloneStrings(source.MaterializedView.Columns)
+		mv.Outputs = cloneStrings(source.MaterializedView.Outputs)
+		clone.MaterializedView = &mv
+	}
+	if source.Stats != nil {
+		clone.Stats = cloneTableStats(source.Stats)
+	}
 	return &clone
+}
+
+func cloneTableStats(source *TableStats) *TableStats {
+	if source == nil {
+		return nil
+	}
+	cloned := *source
+	if len(source.Columns) != 0 {
+		cloned.Columns = make([]ColumnStats, len(source.Columns))
+		copy(cloned.Columns, source.Columns)
+	}
+	return &cloned
 }
 
 func (d *database) checkRetirementCapacityLocked(add int) error {

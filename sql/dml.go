@@ -60,6 +60,12 @@ const (
 	KindDropSequence
 	// KindMerge is a MERGE INTO statement, carried in [Statement.Merge].
 	KindMerge
+	// KindRefreshMaterializedView is a REFRESH MATERIALIZED VIEW statement,
+	// carried in [Statement.RefreshMaterializedView].
+	KindRefreshMaterializedView
+	// KindAnalyze is an ANALYZE [table] statement, carried in
+	// [Statement.AnalyzeStmt].
+	KindAnalyze
 )
 
 // String answers the statement's leading keyword.
@@ -101,6 +107,10 @@ func (k Kind) String() string {
 		return "DROP SEQUENCE"
 	case KindMerge:
 		return "MERGE"
+	case KindRefreshMaterializedView:
+		return "REFRESH MATERIALIZED VIEW"
+	case KindAnalyze:
+		return "ANALYZE"
 	}
 	return "SELECT"
 }
@@ -144,10 +154,12 @@ type Statement struct {
 	Savepoint           *SavepointStmt
 	ReleaseSavepoint    *SavepointStmt
 	RollbackToSavepoint *SavepointStmt
-	CreateSequence      *CreateSequenceStmt
-	AlterSequence       *AlterSequenceStmt
-	DropSequence        *DropSequenceStmt
-	Merge               *MergeStmt
+	CreateSequence          *CreateSequenceStmt
+	AlterSequence           *AlterSequenceStmt
+	DropSequence            *DropSequenceStmt
+	Merge                   *MergeStmt
+	RefreshMaterializedView *RefreshMaterializedViewStmt
+	AnalyzeStmt             *AnalyzeStmt
 }
 
 // ReturnsRows reports whether this parsed statement must execute through a
@@ -187,6 +199,10 @@ func (s *Statement) Table() string {
 		return s.CreateView.Name
 	case KindDropView:
 		return s.DropView.Name
+	case KindRefreshMaterializedView:
+		return s.RefreshMaterializedView.Name
+	case KindAnalyze:
+		return s.AnalyzeStmt.Table
 	}
 	if s.Select == nil || len(s.Select.From) == 0 {
 		return ""
@@ -206,7 +222,8 @@ func (s *Statement) Params() int {
 	case KindMerge:
 		return s.Merge.Params
 	case KindCreateTable, KindCreateIndex, KindAlterTable, KindDropTable, KindTruncate, KindDropIndex,
-		KindCreateView, KindDropView,
+		KindCreateView, KindDropView, KindRefreshMaterializedView, KindAnalyze,
+		KindCreateSequence, KindAlterSequence, KindDropSequence,
 		KindSavepoint, KindReleaseSavepoint, KindRollbackToSavepoint:
 		// A DDL statement has no placeholders. A schema is not data: a type, a
 		// path, and a table name are all compiled into the definition when the

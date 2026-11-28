@@ -2,8 +2,23 @@ package sql
 
 import "strings"
 
-func (p *Parser) parseCreateView(materializedPos int) error {
-	p.view = CreateViewStmt{Materialized: materializedPos >= 0}
+func (p *Parser) parseCreateView(materializedPos int, orReplace bool) error {
+	p.view = CreateViewStmt{
+		Materialized: materializedPos >= 0,
+		OrReplace:    orReplace,
+	}
+	if p.acceptKeyword(kwIf) {
+		if err := p.expectKeyword(kwNot, "NOT after IF"); err != nil {
+			return err
+		}
+		if err := p.expectKeyword(kwExists, "EXISTS after IF NOT"); err != nil {
+			return err
+		}
+		if orReplace {
+			return p.errHere("CREATE OR REPLACE VIEW cannot be combined with IF NOT EXISTS")
+		}
+		p.view.IfNotExists = true
+	}
 	name, pos, err := p.parseViewName()
 	if err != nil {
 		return err
@@ -20,6 +35,13 @@ func (p *Parser) parseCreateView(materializedPos int) error {
 	p.view.QueryPos = p.tok.pos
 	p.out = &p.sel
 	*p.out = SelectStmt{}
+	if materializedPos >= 0 {
+		p.allowTrailingWithData = true
+		p.trailingWithDataPos = -1
+		defer func() {
+			p.allowTrailingWithData = false
+		}()
+	}
 	if err := p.parseStatement(); err != nil {
 		return err
 	}
@@ -33,15 +55,48 @@ func (p *Parser) parseCreateView(materializedPos int) error {
 			"stored view definitions cannot contain parameters; place the predicate and its placeholder in the statement that reads the view",
 		)
 	}
-	p.view.QuerySQL = p.internString(normalizedViewQuery(
-		p.lx.src[p.view.QueryPos:],
-	))
-	if materializedPos >= 0 {
-		return newFeatureNotSupportedError(
-			p.lx.src, materializedPos,
-			"CREATE MATERIALIZED VIEW requires one atomic publication spanning refreshed rows and durable catalog metadata; that cross-object commit primitive is not available",
-		)
+	queryEnd := len(p.lx.src)
+	if materializedPos >= 0 && p.trailingWithDataPos >= 0 {
+		queryEnd = p.trailingWithDataPos
 	}
+	p.view.QuerySQL = p.internString(normalizedViewQuery(
+		p.lx.src[p.view.QueryPos:queryEnd],
+	))
+	return nil
+}
+
+func (p *Parser) parseTrailingWithData() error {
+	p.trailingWithDataPos = p.tok.pos
+	p.advance() // WITH
+	if p.acceptKeyword(kwNot) {
+		return p.errHere("expected DATA or NO DATA after WITH")
+	}
+	withNoData := false
+	if tokenTextEqual(p.tok, "NO") {
+		withNoData = true
+		p.advance()
+	}
+	if !tokenTextEqual(p.tok, "DATA") {
+		return p.errHere("expected DATA or NO DATA after WITH")
+	}
+	p.advance()
+	p.view.WithNoData = withNoData
+	return nil
+}
+
+func (s *setExpressionParser) parseTrailingWithData() error {
+	s.owner.trailingWithDataPos = s.tok.pos
+	s.advance() // WITH
+	withNoData := false
+	if tokenTextEqual(s.tok, "NO") {
+		withNoData = true
+		s.advance()
+	}
+	if !tokenTextEqual(s.tok, "DATA") {
+		return s.errHere("expected DATA or NO DATA after WITH")
+	}
+	s.advance()
+	s.owner.view.WithNoData = withNoData
 	return nil
 }
 
@@ -85,9 +140,8 @@ func (p *Parser) parseViewColumnNames() error {
 	return nil
 }
 
-func (p *Parser) parseDropView() error {
-	p.dropView = DropViewStmt{}
-	p.advance() // VIEW
+func (p *Parser) parseDropView(materialized bool) error {
+	p.dropView = DropViewStmt{Materialized: materialized}
 	if p.acceptKeyword(kwIf) {
 		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
 			return err
@@ -110,6 +164,12 @@ func (p *Parser) parseDropView() error {
 		if err := p.expectEnd(); err != nil {
 			return err
 		}
+		if materialized {
+			return newFeatureNotSupportedError(
+				p.lx.src, position,
+				"DROP MATERIALIZED VIEW CASCADE is not supported; drop dependent views explicitly in dependency order",
+			)
+		}
 		return newFeatureNotSupportedError(
 			p.lx.src, position,
 			"DROP VIEW CASCADE is not supported; drop dependent views explicitly in dependency order",
@@ -118,12 +178,8 @@ func (p *Parser) parseDropView() error {
 	return p.expectEnd()
 }
 
-// parseUnsupportedRefreshView validates PostgreSQL's complete materialized
-// view refresh shape before returning the typed refusal. Malformed REFRESH text
-// therefore remains 42601 while every valid variant is the same positioned
-// 0A000 as CREATE/DROP MATERIALIZED VIEW.
-func (p *Parser) parseUnsupportedRefreshView() error {
-	position := p.tok.pos
+func (p *Parser) parseRefreshMaterializedView() error {
+	p.refreshMatView = RefreshMaterializedViewStmt{}
 	p.advance() // REFRESH
 	if err := p.expectKeyword(kwMaterialized, "MATERIALIZED after REFRESH"); err != nil {
 		return err
@@ -132,14 +188,18 @@ func (p *Parser) parseUnsupportedRefreshView() error {
 		return err
 	}
 	if tokenTextEqual(p.tok, "CONCURRENTLY") {
+		p.refreshMatView.Concurrently = true
 		p.advance()
 	}
-	if err := p.consumeUnsupportedQualifiedName("a materialized view name"); err != nil {
+	name, pos, err := p.parseViewName()
+	if err != nil {
 		return err
 	}
+	p.refreshMatView.Name, p.refreshMatView.Pos = name, pos
 	if tokenTextEqual(p.tok, "WITH") {
 		p.advance()
 		if tokenTextEqual(p.tok, "NO") {
+			p.refreshMatView.WithNoData = true
 			p.advance()
 		}
 		if !tokenTextEqual(p.tok, "DATA") {
@@ -147,13 +207,21 @@ func (p *Parser) parseUnsupportedRefreshView() error {
 		}
 		p.advance()
 	}
-	if err := p.expectEnd(); err != nil {
+	return p.expectEnd()
+}
+
+func (p *Parser) parseAnalyze() error {
+	p.analyze = AnalyzeStmt{Pos: p.tok.pos}
+	p.advance() // ANALYZE / ANALYSE
+	if p.tok.kind == tokEOF || p.tok.kind == tokSemicolon {
+		return p.expectEnd()
+	}
+	name, pos, err := p.parseCollectionName()
+	if err != nil {
 		return err
 	}
-	return newFeatureNotSupportedError(
-		p.lx.src, position,
-		"REFRESH MATERIALIZED VIEW requires one atomic publication spanning refreshed rows and durable catalog metadata; that cross-object commit primitive is not available",
-	)
+	p.analyze.Table, p.analyze.Pos = name, pos
+	return p.expectEnd()
 }
 
 func (p *Parser) parseViewName() (string, int, error) {

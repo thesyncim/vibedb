@@ -164,7 +164,7 @@ func checkAnyStatement(t *testing.T, s *Statement) {
 		s.Select != nil, s.Insert != nil, s.Update != nil, s.Delete != nil,
 		s.CreateTable != nil, s.CreateIndex != nil, s.DropTable != nil,
 		s.Truncate != nil, s.DropIndex != nil, s.CreateView != nil,
-		s.DropView != nil,
+		s.DropView != nil, s.RefreshMaterializedView != nil, s.AnalyzeStmt != nil,
 	} {
 		if present {
 			bodies++
@@ -173,7 +173,7 @@ func checkAnyStatement(t *testing.T, s *Statement) {
 	if bodies != 1 {
 		t.Fatalf("an accepted statement carries %d bodies, want exactly 1", bodies)
 	}
-	if s.Table() == "" && s.Kind != KindDropIndex &&
+	if s.Table() == "" && s.Kind != KindDropIndex && s.Kind != KindAnalyze &&
 		!(s.Kind == KindSelect && s.Select != nil && s.Select.Set != nil) &&
 		!isSourceIndependentSelect(t, s) {
 		t.Fatal("an accepted statement names no collection")
@@ -233,6 +233,14 @@ func checkAnyStatement(t *testing.T, s *Statement) {
 	case KindDropView:
 		if s.DropView == nil || s.DropView.Name == "" {
 			t.Fatal("KindDropView with no view name")
+		}
+	case KindRefreshMaterializedView:
+		if s.RefreshMaterializedView == nil || s.RefreshMaterializedView.Name == "" {
+			t.Fatal("KindRefreshMaterializedView with no view name")
+		}
+	case KindAnalyze:
+		if s.AnalyzeStmt == nil {
+			t.Fatal("KindAnalyze with no AnalyzeStmt")
 		}
 	default:
 		t.Fatalf("unknown statement kind %d", s.Kind)

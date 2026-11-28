@@ -137,15 +137,9 @@ func TestViewMaterializationAndCascadeAreStructurallyTypedRefusals(t *testing.T)
 		source string
 		at     string
 	}{
-		{
-			"CREATE MATERIALIZED VIEW latest AS SELECT id FROM docs",
-			"MATERIALIZED",
-		},
-		{"DROP MATERIALIZED VIEW IF EXISTS latest RESTRICT", "MATERIALIZED"},
 		{"DROP VIEW latest CASCADE", "CASCADE"},
-		{"REFRESH MATERIALIZED VIEW latest", "REFRESH"},
-		{"REFRESH MATERIALIZED VIEW CONCURRENTLY public.latest WITH DATA", "REFRESH"},
-		{"REFRESH MATERIALIZED VIEW latest WITH NO DATA", "REFRESH"},
+		{"DROP MATERIALIZED VIEW latest CASCADE", "CASCADE"},
+		{"CREATE OR REPLACE TABLE latest (id TEXT PRIMARY KEY)", "TABLE"},
 	}
 	for _, test := range tests {
 		t.Run(test.source, func(t *testing.T) {
@@ -164,12 +158,17 @@ func TestViewMaterializationAndCascadeAreStructurallyTypedRefusals(t *testing.T)
 	for _, source := range []string{
 		"CREATE MATERIALIZED latest AS SELECT id FROM docs",
 		"CREATE MATERIALIZED VIEW latest AS SELECT FROM docs",
+		"CREATE MATERIALIZED VIEW latest AS SELECT id FROM docs WITH",
+		"CREATE MATERIALIZED VIEW latest AS SELECT id FROM docs WITH MAYBE DATA",
+		"CREATE OR REPLACE VIEW IF NOT EXISTS latest AS SELECT id FROM docs",
 		"DROP MATERIALIZED latest",
 		"DROP MATERIALIZED VIEW",
 		"DROP VIEW latest CASCADE trailing",
+		"DROP MATERIALIZED VIEW latest CASCADE trailing",
 		"REFRESH latest",
 		"REFRESH MATERIALIZED latest",
 		"REFRESH MATERIALIZED VIEW",
+		"REFRESH MATERIALIZED VIEW public.latest",
 		"REFRESH MATERIALIZED VIEW latest WITH",
 		"REFRESH MATERIALIZED VIEW latest WITH MAYBE DATA",
 	} {
@@ -181,6 +180,126 @@ func TestViewMaterializationAndCascadeAreStructurallyTypedRefusals(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestCreateOrReplaceViewAST(t *testing.T) {
+	stmt, err := ParseStatement(`CREATE OR REPLACE VIEW active_docs (doc_id) AS SELECT id FROM docs WHERE active = true`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stmt.Kind != KindCreateView || stmt.CreateView == nil {
+		t.Fatalf("stmt = %#v, want KindCreateView", stmt)
+	}
+	v := stmt.CreateView
+	if !v.OrReplace || v.Materialized || v.IfNotExists || v.Name != "active_docs" {
+		t.Fatalf("CreateView = %+v", *v)
+	}
+	if len(v.Columns) != 1 || v.Columns[0] != "doc_id" {
+		t.Fatalf("Columns = %v", v.Columns)
+	}
+	if v.QuerySQL != "SELECT id FROM docs WHERE active = true" {
+		t.Fatalf("QuerySQL = %q", v.QuerySQL)
+	}
+}
+
+func TestMaterializedViewAndAnalyzeAST(t *testing.T) {
+	t.Run("create_matview_default", func(t *testing.T) {
+		stmt, err := ParseStatement(`CREATE MATERIALIZED VIEW mv_docs AS SELECT id, name FROM docs`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stmt.Kind != KindCreateView || stmt.CreateView == nil || !stmt.CreateView.Materialized ||
+			stmt.CreateView.WithNoData || stmt.CreateView.IfNotExists || stmt.CreateView.Name != "mv_docs" {
+			t.Fatalf("stmt = %+v", stmt.CreateView)
+		}
+		if stmt.CreateView.QuerySQL != "SELECT id, name FROM docs" {
+			t.Fatalf("QuerySQL = %q", stmt.CreateView.QuerySQL)
+		}
+	})
+	t.Run("create_matview_if_not_exists_with_no_data", func(t *testing.T) {
+		stmt, err := ParseStatement(`CREATE MATERIALIZED VIEW IF NOT EXISTS mv_docs (a, b) AS SELECT id, name FROM docs WITH NO DATA`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := stmt.CreateView
+		if v == nil || !v.Materialized || !v.IfNotExists || !v.WithNoData || v.Name != "mv_docs" {
+			t.Fatalf("CreateView = %+v", v)
+		}
+		if v.QuerySQL != "SELECT id, name FROM docs" {
+			t.Fatalf("QuerySQL = %q, want without WITH NO DATA", v.QuerySQL)
+		}
+	})
+	t.Run("create_matview_set_op_with_data", func(t *testing.T) {
+		stmt, err := ParseStatement(`CREATE MATERIALIZED VIEW mv_union AS SELECT id FROM a UNION ALL SELECT id FROM b WITH DATA`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := stmt.CreateView
+		if v == nil || !v.Materialized || v.WithNoData || v.QuerySQL != "SELECT id FROM a UNION ALL SELECT id FROM b" {
+			t.Fatalf("CreateView = %+v", v)
+		}
+	})
+	t.Run("create_matview_cte_and_order_limit_with_no_data", func(t *testing.T) {
+		stmt, err := ParseStatement(`CREATE MATERIALIZED VIEW mv_cte AS WITH c AS (SELECT id FROM docs) SELECT id FROM c ORDER BY id LIMIT 5 WITH NO DATA`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := stmt.CreateView
+		if v == nil || !v.Materialized || !v.WithNoData || v.QuerySQL != "WITH c AS (SELECT id FROM docs) SELECT id FROM c ORDER BY id LIMIT 5" {
+			t.Fatalf("CreateView = %+v", v)
+		}
+	})
+	t.Run("refresh_matview", func(t *testing.T) {
+		stmt, err := ParseStatement(`REFRESH MATERIALIZED VIEW CONCURRENTLY mv_docs WITH NO DATA`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stmt.Kind != KindRefreshMaterializedView || stmt.RefreshMaterializedView == nil {
+			t.Fatalf("stmt = %#v", stmt)
+		}
+		r := stmt.RefreshMaterializedView
+		if r.Name != "mv_docs" || !r.Concurrently || !r.WithNoData {
+			t.Fatalf("RefreshMaterializedView = %+v", *r)
+		}
+		if KindOf(`REFRESH MATERIALIZED VIEW mv_docs`) != KindRefreshMaterializedView {
+			t.Fatalf("KindOf(REFRESH) = %v", KindOf(`REFRESH MATERIALIZED VIEW mv_docs`))
+		}
+	})
+	t.Run("drop_matview", func(t *testing.T) {
+		stmt, err := ParseStatement(`DROP MATERIALIZED VIEW IF EXISTS mv_docs RESTRICT`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stmt.Kind != KindDropView || stmt.DropView == nil || !stmt.DropView.Materialized ||
+			!stmt.DropView.IfExists || !stmt.DropView.Restrict || stmt.DropView.Name != "mv_docs" {
+			t.Fatalf("DropView = %+v", stmt.DropView)
+		}
+	})
+	t.Run("analyze", func(t *testing.T) {
+		for _, tc := range []struct {
+			src   string
+			table string
+		}{
+			{`ANALYZE`, ""},
+			{`ANALYSE;`, ""},
+			{`ANALYZE docs`, "docs"},
+			{`ANALYSE "my docs"`, "my docs"},
+		} {
+			stmt, err := ParseStatement(tc.src)
+			if err != nil {
+				t.Fatalf("%q: %v", tc.src, err)
+			}
+			if stmt.Kind != KindAnalyze || stmt.AnalyzeStmt == nil || stmt.AnalyzeStmt.Table != tc.table {
+				t.Fatalf("%q: stmt = %#v", tc.src, stmt)
+			}
+			if KindOf(tc.src) != KindAnalyze {
+				t.Fatalf("KindOf(%q) = %v, want KindAnalyze", tc.src, KindOf(tc.src))
+			}
+			if stmt.ReturnsRows() || stmt.Params() != 0 {
+				t.Fatalf("%q: unexpected ReturnsRows/Params", tc.src)
+			}
+		}
+	})
 }
 
 func TestViewGrammarRefusesAmbiguousOrUnboundedNames(t *testing.T) {

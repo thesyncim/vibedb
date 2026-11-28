@@ -53,7 +53,10 @@ var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
 
 var (
 	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences")
-	tableMetaFields          = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys")
+	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats")
+	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
+	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")
+	columnStatsFields          = vibejson.MakeFieldSet("name", "null_count", "non_null_count", "distinct_estimate", "min_json", "max_json")
 	foreignKeyMetaFields     = vibejson.MakeFieldSet("name", "columns", "ref_table", "ref_columns", "on_delete", "on_update")
 	viewMetaFields           = vibejson.MakeFieldSet("query", "columns", "outputs", "view_dependencies", "table_dependencies")
 	sequenceMetaFields       = vibejson.MakeFieldSet("increment", "min_value", "max_value", "start", "cache", "cycle", "is_called", "persisted_value", "generation", "owner_table", "owner_column", "data_type")
@@ -453,6 +456,64 @@ func appendTableMeta(w vibejson.TrustedAppender, m tableMeta) vibejson.TrustedAp
 			w = appendForeignKeyMeta(w, m.ForeignKeys[i])
 		}
 		w = w.RawByteUnchecked(']')
+	}
+	if m.MaterializedView != nil {
+		w = w.RawUnchecked(`,"materialized_view":`)
+		w = appendMaterializedViewMeta(w, *m.MaterializedView)
+	}
+	if m.Stats != nil {
+		w = w.RawUnchecked(`,"stats":`)
+		w = appendTableStats(w, *m.Stats)
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendMaterializedViewMeta(w vibejson.TrustedAppender, mv materializedViewMeta) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"query":`).String(mv.Query)
+	if len(mv.Columns) != 0 {
+		w = w.RawUnchecked(`,"columns":`)
+		w = appendStringArray(w, mv.Columns)
+	}
+	w = w.RawUnchecked(`,"outputs":`)
+	w = appendStringArray(w, mv.Outputs)
+	if mv.Populated {
+		w = w.RawUnchecked(`,"populated":true`)
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendTableStats(w vibejson.TrustedAppender, st TableStats) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"row_count":`).Uint(st.RowCount).
+		RawUnchecked(`,"updated_unix_nano":`).Int(st.UpdatedUnixNano)
+	if len(st.Columns) != 0 {
+		w = w.RawUnchecked(`,"columns":[`)
+		for i := range st.Columns {
+			if i != 0 {
+				w = w.RawByteUnchecked(',')
+			}
+			w = appendColumnStats(w, st.Columns[i])
+		}
+		w = w.RawByteUnchecked(']')
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendColumnStats(w vibejson.TrustedAppender, col ColumnStats) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"name":`).String(col.Name)
+	if col.NullCount != 0 {
+		w = w.RawUnchecked(`,"null_count":`).Uint(col.NullCount)
+	}
+	if col.NonNullCount != 0 {
+		w = w.RawUnchecked(`,"non_null_count":`).Uint(col.NonNullCount)
+	}
+	if col.DistinctEstimate != 0 {
+		w = w.RawUnchecked(`,"distinct_estimate":`).Uint(col.DistinctEstimate)
+	}
+	if col.MinJSON != "" {
+		w = w.RawUnchecked(`,"min_json":`).String(col.MinJSON)
+	}
+	if col.MaxJSON != "" {
+		w = w.RawUnchecked(`,"max_json":`).String(col.MaxJSON)
 	}
 	return w.RawByteUnchecked('}')
 }
@@ -855,6 +916,165 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 			err = decodeStringListVibe(c, &decoded.Checks, 64, "check constraints")
 		case 8:
 			err = decodeForeignKeyListVibe(c, &decoded.ForeignKeys)
+		case 9:
+			decoded.MaterializedView = new(materializedViewMeta)
+			err = decodeMaterializedViewMetaVibe(c, decoded.MaterializedView)
+		case 10:
+			decoded.Stats = new(TableStats)
+			err = decodeTableStatsVibe(c, decoded.Stats)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodeMaterializedViewMetaVibe(c *vibejson.DecodeCursor, dst *materializedViewMeta) error {
+	if err := c.BeginObject("materialized view metadata"); err != nil {
+		return errors.New("vibedb: SQL catalog materialized_view must be a JSON object")
+	}
+	var decoded materializedViewMeta
+	var seen uint64
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		index, known := materializedViewMetaFields.Lookup(name, true)
+		if !known {
+			return unknownCatalogMember("materialized view metadata", name)
+		}
+		if err := markCatalogField(&seen, index, "materialized view metadata", name); err != nil {
+			return err
+		}
+		switch index {
+		case 0:
+			err = decodeBoundedCatalogString(c, &decoded.Query, maxCatalogViewQueryBytes, "materialized view query")
+		case 1:
+			err = decodeStringListVibe(c, &decoded.Columns, maxCatalogViewColumns, "materialized view columns")
+		case 2:
+			err = decodeStringListVibe(c, &decoded.Outputs, maxCatalogViewColumns, "materialized view outputs")
+		case 3:
+			err = c.Bool(&decoded.Populated)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodeTableStatsVibe(c *vibejson.DecodeCursor, dst *TableStats) error {
+	if err := c.BeginObject("table stats"); err != nil {
+		return errors.New("vibedb: SQL catalog stats must be a JSON object")
+	}
+	var decoded TableStats
+	var seen uint64
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		index, known := tableStatsFields.Lookup(name, true)
+		if !known {
+			return unknownCatalogMember("table stats", name)
+		}
+		if err := markCatalogField(&seen, index, "table stats", name); err != nil {
+			return err
+		}
+		switch index {
+		case 0:
+			err = c.Uint(&decoded.RowCount)
+		case 1:
+			err = c.Int(&decoded.UpdatedUnixNano)
+		case 2:
+			err = decodeColumnStatsListVibe(c, &decoded.Columns)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodeColumnStatsListVibe(c *vibejson.DecodeCursor, dst *[]ColumnStats) error {
+	null, err := c.Null()
+	if err != nil {
+		return err
+	}
+	if null {
+		*dst = nil
+		return nil
+	}
+	if err := c.BeginArray("column stats"); err != nil {
+		return errors.New("vibedb: SQL catalog stats columns must be a JSON array")
+	}
+	var out []ColumnStats
+	for first := true; ; first = false {
+		ok, err := c.NextElement(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		if len(out) >= 1024 {
+			return errors.New("vibedb: SQL catalog column stats count exceeds bound")
+		}
+		var col ColumnStats
+		if err := decodeColumnStatsVibe(c, &col); err != nil {
+			return err
+		}
+		out = append(out, col)
+	}
+	*dst = out
+	return nil
+}
+
+func decodeColumnStatsVibe(c *vibejson.DecodeCursor, dst *ColumnStats) error {
+	if err := c.BeginObject("column stats entry"); err != nil {
+		return errors.New("vibedb: SQL catalog column stats entry must be a JSON object")
+	}
+	var decoded ColumnStats
+	var seen uint64
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		index, known := columnStatsFields.Lookup(name, true)
+		if !known {
+			return unknownCatalogMember("column stats entry", name)
+		}
+		if err := markCatalogField(&seen, index, "column stats entry", name); err != nil {
+			return err
+		}
+		switch index {
+		case 0:
+			err = decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "column stats name")
+		case 1:
+			err = c.Uint(&decoded.NullCount)
+		case 2:
+			err = c.Uint(&decoded.NonNullCount)
+		case 3:
+			err = c.Uint(&decoded.DistinctEstimate)
+		case 4:
+			err = decodeBoundedCatalogString(c, &decoded.MinJSON, maxCatalogBytes, "column stats min")
+		case 5:
+			err = decodeBoundedCatalogString(c, &decoded.MaxJSON, maxCatalogBytes, "column stats max")
 		}
 		if err != nil {
 			return err

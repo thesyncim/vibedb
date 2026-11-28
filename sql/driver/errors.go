@@ -34,6 +34,15 @@ var (
 	// different kind, such as DROP VIEW applied to a table. IF EXISTS does not
 	// suppress this error because the named object exists.
 	ErrWrongObjectType = errors.New("vibedb: wrong SQL relation object type")
+	// ErrMaterializedViewNotFound reports a statement naming a materialized view
+	// absent from the durable SQL catalog.
+	ErrMaterializedViewNotFound = errors.New("vibedb: SQL materialized view does not exist")
+	// ErrMaterializedViewExists reports CREATE MATERIALIZED VIEW without IF NOT
+	// EXISTS naming an existing relation.
+	ErrMaterializedViewExists = errors.New("vibedb: SQL materialized view already exists")
+	// ErrMaterializedViewNotPopulated reports SELECT or ANALYZE on a materialized
+	// view that has not been populated (PostgreSQL SQLSTATE 55000).
+	ErrMaterializedViewNotPopulated = errors.New("vibedb: materialized view has not been populated")
 	// ErrIndexExists reports CREATE INDEX without IF NOT EXISTS naming an
 	// existing index.
 	ErrIndexExists = errors.New("vibedb: SQL index already exists")
