@@ -1661,7 +1661,7 @@ func RoundTripReplicated(
 	request *ReplicatedRequest,
 ) (*ReplicatedResponse, error) {
 	var enc FrameEncoder
-	return roundTripReplicated(ctx, conn, conn, request, &enc)
+	return roundTripReplicated(ctx, conn, conn, request, &enc, nil)
 }
 
 // RoundTripReplicated performs one exact request/response exchange using this
@@ -1675,7 +1675,7 @@ func (f *FrameEncoder) RoundTripReplicated(
 	if f == nil {
 		return nil, ErrReplicatedWire
 	}
-	return roundTripReplicated(ctx, conn, conn, request, f)
+	return roundTripReplicated(ctx, conn, conn, request, f, nil)
 }
 
 // RoundTripReplicatedReader is RoundTripReplicated reading responses from r
@@ -1690,7 +1690,25 @@ func (f *FrameEncoder) RoundTripReplicatedReader(
 	if f == nil || r == nil {
 		return nil, ErrReplicatedWire
 	}
-	return roundTripReplicated(ctx, conn, r, request, f)
+	return roundTripReplicated(ctx, conn, r, request, f, nil)
+}
+
+// RoundTripReplicatedReaderCachedDeadline is RoundTripReplicatedReader that
+// tracks the deadline currently installed on conn in *installedDeadline so
+// consecutive round trips sharing the same deadline (or no deadline) avoid
+// redundant SetDeadline calls. The caller exclusively holds conn, r, f, and
+// installedDeadline.
+func (f *FrameEncoder) RoundTripReplicatedReaderCachedDeadline(
+	ctx context.Context,
+	conn net.Conn,
+	r io.Reader,
+	request *ReplicatedRequest,
+	installedDeadline *time.Time,
+) (*ReplicatedResponse, error) {
+	if f == nil || r == nil {
+		return nil, ErrReplicatedWire
+	}
+	return roundTripReplicated(ctx, conn, r, request, f, installedDeadline)
 }
 
 // roundTripReplicated is RoundTripReplicated with an explicit encoder for the
@@ -1701,14 +1719,25 @@ func roundTripReplicated(
 	r io.Reader,
 	request *ReplicatedRequest,
 	enc *FrameEncoder,
+	installedDeadline *time.Time,
 ) (*ReplicatedResponse, error) {
 	if ctx == nil || conn == nil || r == nil || request == nil {
 		return nil, ErrReplicatedWire
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetDeadline(deadline); err != nil {
+		if installedDeadline == nil || !installedDeadline.Equal(deadline) {
+			if err := conn.SetDeadline(deadline); err != nil {
+				return nil, err
+			}
+			if installedDeadline != nil {
+				*installedDeadline = deadline
+			}
+		}
+	} else if installedDeadline != nil && !installedDeadline.IsZero() {
+		if err := conn.SetDeadline(time.Time{}); err != nil {
 			return nil, err
 		}
+		*installedDeadline = time.Time{}
 	}
 	// Uncancellable contexts need no trip arm: the callback could never fire.
 	if ctx.Done() != nil {
@@ -1720,6 +1749,9 @@ func roundTripReplicated(
 		defer func() {
 			if !stop() {
 				<-cancelDone
+				if installedDeadline != nil {
+					*installedDeadline = time.Unix(0, 1)
+				}
 			}
 		}()
 	}

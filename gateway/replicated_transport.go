@@ -3,6 +3,7 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
@@ -24,6 +25,11 @@ const (
 	AbsoluteMaxReplicatedPoolWaiters     = 65536
 	AbsoluteMaxReplicatedHandshakes      = 65536
 	AbsoluteMaxReplicatedConnectionAge   = 24 * time.Hour
+
+	// DefaultReplicatedMaxPerEndpoint and DefaultReplicatedMaxIdlePerEndpoint
+	// provide recommended per-endpoint stream budgets for high-fanout clusters.
+	DefaultReplicatedMaxPerEndpoint     = 64
+	DefaultReplicatedMaxIdlePerEndpoint = 32
 )
 
 // RawReplicatedDial opens one owned TCP-like stream. Authentication is always
@@ -61,26 +67,26 @@ type AuthenticatedReplicatedClientOptions struct {
 	MaxLifetime            time.Duration
 }
 
-const replicatedTransportReadBufferBytes = 32 << 10
+const (
+	replicatedTransportReadBufferBytes = 32 << 10
+	replicatedEndpointShards           = 128
+)
+
+var replicatedDeadlineDirtySentinel = time.Unix(0, 1)
 
 type pooledReplicatedConn struct {
-	conn                         rafttransport.PeerConnection
-	reader                       *bufio.Reader
-	encoder                      shardservice.FrameEncoder
-	endpoint                     replicatedTransportEndpoint
-	created                      time.Time
-	lastUsed                     time.Time
-	generation                   uint64
-	control                      bool
-	idle                         bool
-	endpointOlder, endpointNewer *pooledReplicatedConn
-	globalOlder, globalNewer     *pooledReplicatedConn
-}
-
-type replicatedIdleEndpoint struct {
-	oldest *pooledReplicatedConn
-	newest *pooledReplicatedConn
-	count  int
+	conn            rafttransport.PeerConnection
+	reader          *bufio.Reader
+	encoder         shardservice.FrameEncoder
+	endpoint        replicatedTransportEndpoint
+	pool            *replicatedEndpointPool
+	created         time.Time
+	lastUsed        time.Time
+	deadline        time.Time
+	generation      uint64
+	activeIdx       int
+	control         bool
+	deadlineUnknown bool
 }
 
 // replicatedTransportEndpoint is the physical authenticated pool key. Shard
@@ -91,45 +97,97 @@ type replicatedTransportEndpoint struct {
 	address string
 }
 
-// AuthenticatedReplicatedClient owns a bounded exclusive LIFO connection pool.
-// One checked-out stream carries exactly one request at a time. Any transport,
-// framing, deadline, cancellation, identity, or deadline-reset error poisons it.
+type replicatedEndpointPool struct {
+	mu              sync.Mutex
+	endpoint        replicatedTransportEndpoint
+	count           int
+	dataInUse       int
+	idle            []*pooledReplicatedConn
+	active          []*pooledReplicatedConn
+	removed         bool
+	strictDataQuota bool
+	reusedSinceRing bool
+	reuses          uint64
+	idleLen         atomic.Int64
+
+	// Intrusive doubly-linked list links for client.idleRing (protected by client.mu).
+	ringPrev *replicatedEndpointPool
+	ringNext *replicatedEndpointPool
+	inRing   bool
+	_        [64]byte
+}
+
+type replicatedEndpointShard struct {
+	mu sync.RWMutex
+	m  map[replicatedTransportEndpoint]*replicatedEndpointPool
+	_  [96]byte
+}
+
+func replicatedEndpointHash(ep replicatedTransportEndpoint) uint64 {
+	h := binary.LittleEndian.Uint64(ep.node[0:8]) ^ (binary.LittleEndian.Uint64(ep.node[8:16]) * 0x9e3779b97f4a7c15)
+	h ^= uint64(len(ep.address)) * 0xbf58476d1ce4e5b9
+	for i := 0; i < len(ep.address); i++ {
+		h ^= uint64(ep.address[i])
+		h *= 0x100000001b3
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return h
+}
+
+// AuthenticatedReplicatedClient owns a bounded exclusive LIFO connection pool
+// sharded per physical endpoint. One checked-out stream carries exactly one
+// request at a time. Any transport, framing, deadline, cancellation, identity,
+// or deadline-reset error poisons it.
 type AuthenticatedReplicatedClient struct {
-	mu                 sync.Mutex
-	tls                *rafttransport.PeerTLS
-	dial               RawReplicatedDial
-	authenticate       func(context.Context, net.Conn, rafttransport.NodeID, rafttransport.TrafficClass, rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error)
-	handshakeDeadline  rafttransport.DeadlineFunc
+	// Read-mostly configuration and control state.
 	maxConnections     int
 	maxPerEndpoint     int
 	maxIdlePerEndpoint int
 	maxHandshakes      int
 	maxWaiters         int
-	maxIdleAge         time.Duration
-	maxLifetime        time.Duration
-	generation         uint64
-	closed             bool
-	total              int
-	handshakes         int
-	dataHandshakes     int
-	peakHandshakes     int
-	waiters            int
-	controlWaiters     int
-	dataWaiters        int
-	dataInUse          int
 	controlReserve     int
 	handshakeReserve   int
 	waiterReserve      int
-	perEndpoint        map[replicatedTransportEndpoint]int
-	idle               map[replicatedTransportEndpoint]replicatedIdleEndpoint
-	idleOldest         *pooledReplicatedConn
-	idleNewest         *pooledReplicatedConn
-	idleCount          int
-	active             map[*pooledReplicatedConn]struct{}
-	wake               chan struct{}
+	maxIdleAge         time.Duration
+	maxLifetime        time.Duration
+	dial               RawReplicatedDial
+	handshakeDeadline  rafttransport.DeadlineFunc
+	closed             atomic.Bool
+	strictDataQuota    atomic.Bool
+	generation         atomic.Uint64
+	waiters            atomic.Int64
 
+	_ [64]byte
+
+	// Hot atomic counter enforcing global data checkout quota.
+	dataInUse atomic.Int64
+
+	_ [56]byte
+
+	// Per-endpoint pool directory sharded across fixed RWMutex buckets.
+	shards [replicatedEndpointShards]replicatedEndpointShard
+
+	// Global slow-path mutex: endpoint creation/pruning/eviction, handshakes,
+	// waiter registration/wakeup, RotateTLS, Close, and Stats.
+	// Lock order is strictly: client.mu -> (shard.mu | ep.mu).
+	mu             sync.Mutex
+	tls            *rafttransport.PeerTLS
+	authenticate   func(context.Context, net.Conn, rafttransport.NodeID, rafttransport.TrafficClass, rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error)
+	handshakes     int
+	dataHandshakes int
+	peakHandshakes int
+	controlWaiters int
+	dataWaiters    int
+	endpointCount  int
+	idleRingHead   *replicatedEndpointPool
+	idleRingTail   *replicatedEndpointPool
+	wake           chan struct{}
+
+	total             atomic.Int64
 	dials             atomic.Uint64
-	reuses            atomic.Uint64
+	retiredReuses     atomic.Uint64
 	poisoned          atomic.Uint64
 	rejected          atomic.Uint64
 	handshakeFailures atomic.Uint64
@@ -183,19 +241,25 @@ func NewAuthenticatedReplicatedClient(options AuthenticatedReplicatedClientOptio
 		options.MaxIdleAge > options.MaxLifetime {
 		return nil, ErrReplicatedTLSProfile
 	}
-	return &AuthenticatedReplicatedClient{
-		tls: options.TLS, dial: options.Dial, handshakeDeadline: options.HandshakeDeadline,
-		authenticate:   options.TLS.Client,
-		maxConnections: options.MaxConnections, maxPerEndpoint: options.MaxPerEndpoint,
-		maxIdlePerEndpoint: options.MaxIdlePerEndpoint, maxHandshakes: maxHandshakes,
-		controlReserve: controlReserve, handshakeReserve: handshakeReserve,
-		waiterReserve: waiterReserve,
-		maxWaiters:    options.MaxWaiters,
-		maxIdleAge:    options.MaxIdleAge, maxLifetime: options.MaxLifetime, generation: 1,
-		perEndpoint: make(map[replicatedTransportEndpoint]int),
-		idle:        make(map[replicatedTransportEndpoint]replicatedIdleEndpoint), wake: make(chan struct{}),
-		active: make(map[*pooledReplicatedConn]struct{}),
-	}, nil
+	client := &AuthenticatedReplicatedClient{
+		tls:                options.TLS,
+		dial:               options.Dial,
+		handshakeDeadline:  options.HandshakeDeadline,
+		authenticate:       options.TLS.Client,
+		maxConnections:     options.MaxConnections,
+		maxPerEndpoint:     options.MaxPerEndpoint,
+		maxIdlePerEndpoint: options.MaxIdlePerEndpoint,
+		maxHandshakes:      maxHandshakes,
+		controlReserve:     controlReserve,
+		handshakeReserve:   handshakeReserve,
+		waiterReserve:      waiterReserve,
+		maxWaiters:         options.MaxWaiters,
+		maxIdleAge:         options.MaxIdleAge,
+		maxLifetime:        options.MaxLifetime,
+		wake:               make(chan struct{}),
+	}
+	client.generation.Store(1)
+	return client, nil
 }
 
 func validAuthenticatedEndpoint(endpoint ReplicatedEndpoint) bool {
@@ -203,40 +267,176 @@ func validAuthenticatedEndpoint(endpoint ReplicatedEndpoint) bool {
 		endpoint.StoreID != ([16]byte{}) && endpoint.NodeIncarnation != 0 && endpoint.Address != ""
 }
 
-func (client *AuthenticatedReplicatedClient) signalLocked() {
-	if client.waiters == 0 {
-		return
-	}
-	close(client.wake)
-	client.wake = make(chan struct{})
+func (client *AuthenticatedReplicatedClient) shardFor(physical replicatedTransportEndpoint) *replicatedEndpointShard {
+	return &client.shards[replicatedEndpointHash(physical)&(replicatedEndpointShards-1)]
 }
 
-func (client *AuthenticatedReplicatedClient) closeLocked(connection *pooledReplicatedConn) {
-	if connection == nil {
+func (client *AuthenticatedReplicatedClient) lookupEndpoint(physical replicatedTransportEndpoint) *replicatedEndpointPool {
+	shard := client.shardFor(physical)
+	shard.mu.RLock()
+	ep := shard.m[physical]
+	shard.mu.RUnlock()
+	return ep
+}
+
+func (client *AuthenticatedReplicatedClient) getOrCreateEndpointLocked(physical replicatedTransportEndpoint) *replicatedEndpointPool {
+	shard := client.shardFor(physical)
+	shard.mu.RLock()
+	ep := shard.m[physical]
+	shard.mu.RUnlock()
+	if ep != nil {
+		return ep
+	}
+	ep = &replicatedEndpointPool{
+		endpoint:        physical,
+		strictDataQuota: client.strictDataQuota.Load(),
+	}
+	shard.mu.Lock()
+	if existing := shard.m[physical]; existing != nil {
+		shard.mu.Unlock()
+		return existing
+	}
+	if shard.m == nil {
+		shard.m = make(map[replicatedTransportEndpoint]*replicatedEndpointPool)
+	}
+	shard.m[physical] = ep
+	shard.mu.Unlock()
+	client.appendRingLocked(ep)
+	return ep
+}
+
+func (client *AuthenticatedReplicatedClient) deleteEndpointFromShard(ep *replicatedEndpointPool) {
+	shard := client.shardFor(ep.endpoint)
+	shard.mu.Lock()
+	if shard.m[ep.endpoint] == ep {
+		delete(shard.m, ep.endpoint)
+	}
+	shard.mu.Unlock()
+}
+
+func (client *AuthenticatedReplicatedClient) appendRingLocked(ep *replicatedEndpointPool) {
+	if ep == nil || ep.inRing {
 		return
 	}
-	client.unlinkIdleLocked(connection)
-	_ = connection.conn.Close()
-	client.total--
-	client.perEndpoint[connection.endpoint]--
-	if client.perEndpoint[connection.endpoint] == 0 {
-		delete(client.perEndpoint, connection.endpoint)
+	ep.ringPrev = client.idleRingTail
+	ep.ringNext = nil
+	if client.idleRingTail == nil {
+		client.idleRingHead = ep
+	} else {
+		client.idleRingTail.ringNext = ep
 	}
+	client.idleRingTail = ep
+	ep.inRing = true
+	client.endpointCount++
+}
+
+func (client *AuthenticatedReplicatedClient) unlinkRingLocked(ep *replicatedEndpointPool) {
+	if ep == nil || !ep.inRing {
+		return
+	}
+	if ep.ringPrev == nil {
+		client.idleRingHead = ep.ringNext
+	} else {
+		ep.ringPrev.ringNext = ep.ringNext
+	}
+	if ep.ringNext == nil {
+		client.idleRingTail = ep.ringPrev
+	} else {
+		ep.ringNext.ringPrev = ep.ringPrev
+	}
+	ep.ringPrev, ep.ringNext = nil, nil
+	ep.inRing = false
+	client.endpointCount--
+}
+
+func (client *AuthenticatedReplicatedClient) ensureWakeLocked() chan struct{} {
+	if client.wake == nil {
+		client.wake = make(chan struct{})
+	}
+	return client.wake
+}
+
+func (client *AuthenticatedReplicatedClient) signalLocked() {
+	if client.waiters.Load() == 0 {
+		return
+	}
+	if client.wake != nil {
+		close(client.wake)
+		client.wake = make(chan struct{})
+	}
+}
+
+func (client *AuthenticatedReplicatedClient) signalWaiters() {
+	client.mu.Lock()
 	client.signalLocked()
+	client.mu.Unlock()
+}
+
+func (client *AuthenticatedReplicatedClient) tryAcquireDataSlot() bool {
+	limit := int64(client.maxConnections - client.controlReserve)
+	if limit <= 0 {
+		return false
+	}
+	for {
+		cur := client.dataInUse.Load()
+		if cur >= limit {
+			return false
+		}
+		if client.dataInUse.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (client *AuthenticatedReplicatedClient) enterStrictDataQuotaLocked() {
+	if client.strictDataQuota.Load() {
+		return
+	}
+	client.strictDataQuota.Store(true)
+	for ep := client.idleRingHead; ep != nil; ep = ep.ringNext {
+		ep.mu.Lock()
+		if !ep.strictDataQuota {
+			ep.strictDataQuota = true
+			if ep.dataInUse != 0 {
+				client.dataInUse.Add(int64(ep.dataInUse))
+			}
+		}
+		ep.mu.Unlock()
+	}
 }
 
 func (client *AuthenticatedReplicatedClient) releaseHandshakeReservationLocked(
-	physical replicatedTransportEndpoint, control bool,
+	ep *replicatedEndpointPool, control bool,
 ) {
 	client.handshakes--
 	if !control {
 		client.dataHandshakes--
-		client.dataInUse--
 	}
-	client.total--
-	client.perEndpoint[physical]--
-	if client.perEndpoint[physical] == 0 {
-		delete(client.perEndpoint, physical)
+	client.total.Add(-1)
+	var reuses uint64
+	ep.mu.Lock()
+	ep.count--
+	var decGlobal bool
+	if !control {
+		ep.dataInUse--
+		decGlobal = ep.strictDataQuota
+	}
+	empty := ep.count == 0 && !ep.removed
+	if empty {
+		ep.removed = true
+		reuses = ep.reuses
+		ep.reuses = 0
+	}
+	ep.mu.Unlock()
+	if decGlobal {
+		client.dataInUse.Add(-1)
+	}
+	if reuses != 0 {
+		client.retiredReuses.Add(reuses)
+	}
+	if empty {
+		client.unlinkRingLocked(ep)
+		client.deleteEndpointFromShard(ep)
 	}
 	client.signalLocked()
 }
@@ -245,79 +445,170 @@ func (client *AuthenticatedReplicatedClient) acquire(ctx context.Context, endpoi
 	return client.acquireClass(ctx, endpoint, false)
 }
 
-func (client *AuthenticatedReplicatedClient) linkIdleLocked(connection *pooledReplicatedConn) {
-	endpoint := client.idle[connection.endpoint]
-	connection.endpointOlder = endpoint.newest
-	if endpoint.newest == nil {
-		endpoint.oldest = connection
-	} else {
-		endpoint.newest.endpointNewer = connection
+func (client *AuthenticatedReplicatedClient) seedIdleConnLocked(connection *pooledReplicatedConn) {
+	ep := client.getOrCreateEndpointLocked(connection.endpoint)
+	connection.pool = ep
+	connection.activeIdx = -1
+	ep.mu.Lock()
+	ep.count++
+	ep.idle = append(ep.idle, connection)
+	ep.idleLen.Add(1)
+	ep.mu.Unlock()
+	if client.total.Add(1) > int64(client.maxConnections-client.controlReserve) {
+		client.enterStrictDataQuotaLocked()
 	}
-	endpoint.newest = connection
-	endpoint.count++
-	client.idle[connection.endpoint] = endpoint
-
-	connection.globalOlder = client.idleNewest
-	if client.idleNewest == nil {
-		client.idleOldest = connection
-	} else {
-		client.idleNewest.globalNewer = connection
-	}
-	client.idleNewest = connection
-	client.idleCount++
-	connection.idle = true
-}
-
-func (client *AuthenticatedReplicatedClient) unlinkIdleLocked(connection *pooledReplicatedConn) {
-	if connection == nil || !connection.idle {
-		return
-	}
-	endpoint := client.idle[connection.endpoint]
-	if connection.endpointOlder == nil {
-		endpoint.oldest = connection.endpointNewer
-	} else {
-		connection.endpointOlder.endpointNewer = connection.endpointNewer
-	}
-	if connection.endpointNewer == nil {
-		endpoint.newest = connection.endpointOlder
-	} else {
-		connection.endpointNewer.endpointOlder = connection.endpointOlder
-	}
-	endpoint.count--
-	if endpoint.count == 0 {
-		delete(client.idle, connection.endpoint)
-	} else {
-		client.idle[connection.endpoint] = endpoint
-	}
-
-	if connection.globalOlder == nil {
-		client.idleOldest = connection.globalNewer
-	} else {
-		connection.globalOlder.globalNewer = connection.globalNewer
-	}
-	if connection.globalNewer == nil {
-		client.idleNewest = connection.globalOlder
-	} else {
-		connection.globalNewer.globalOlder = connection.globalOlder
-	}
-	connection.endpointOlder, connection.endpointNewer = nil, nil
-	connection.globalOlder, connection.globalNewer = nil, nil
-	connection.idle = false
-	client.idleCount--
 }
 
 func (client *AuthenticatedReplicatedClient) evictOldestIdleLocked() bool {
-	oldest := client.idleOldest
-	if oldest == nil {
+	if client.idleRingHead == nil {
 		return false
 	}
-	client.closeLocked(oldest)
-	client.idleEvictions.Add(1)
-	return true
+	maxSteps := client.endpointCount * 2
+	if maxSteps < 1 {
+		maxSteps = 1
+	}
+	for steps := 0; steps < maxSteps && client.idleRingHead != nil; steps++ {
+		ep := client.idleRingHead
+		client.unlinkRingLocked(ep)
+		ep.mu.Lock()
+		if len(ep.idle) == 0 {
+			if ep.count == 0 {
+				ep.removed = true
+				reuses := ep.reuses
+				ep.reuses = 0
+				ep.mu.Unlock()
+				if reuses != 0 {
+					client.retiredReuses.Add(reuses)
+				}
+				client.deleteEndpointFromShard(ep)
+				continue
+			}
+			ep.mu.Unlock()
+			client.appendRingLocked(ep)
+			continue
+		}
+		if ep.reusedSinceRing && steps < client.endpointCount {
+			ep.reusedSinceRing = false
+			ep.mu.Unlock()
+			client.appendRingLocked(ep)
+			continue
+		}
+		victim := ep.idle[0]
+		copy(ep.idle, ep.idle[1:])
+		ep.idle[len(ep.idle)-1] = nil
+		ep.idle = ep.idle[:len(ep.idle)-1]
+		ep.idleLen.Add(-1)
+		ep.count--
+		empty := ep.count == 0
+		var reuses uint64
+		if empty {
+			ep.removed = true
+			reuses = ep.reuses
+			ep.reuses = 0
+		}
+		ep.mu.Unlock()
+		if reuses != 0 {
+			client.retiredReuses.Add(reuses)
+		}
+		if empty {
+			client.deleteEndpointFromShard(ep)
+		} else {
+			client.appendRingLocked(ep)
+		}
+		_ = victim.conn.Close()
+		client.total.Add(-1)
+		client.idleEvictions.Add(1)
+		client.signalLocked()
+		return true
+	}
+	return false
+}
+
+func (client *AuthenticatedReplicatedClient) hasAnyIdle() bool {
+	client.mu.Lock()
+	for ep := client.idleRingHead; ep != nil; ep = ep.ringNext {
+		if ep.idleLen.Load() > 0 {
+			client.mu.Unlock()
+			return true
+		}
+	}
+	client.mu.Unlock()
+	return false
+}
+
+func (client *AuthenticatedReplicatedClient) tryAcquireIdleFromEndpoint(
+	ep *replicatedEndpointPool, now time.Time, control bool,
+) (conn *pooledReplicatedConn, closedErr error, expiredCount int, becameEmpty bool) {
+	var firstExpired *pooledReplicatedConn
+	var moreExpired []*pooledReplicatedConn
+
+	ep.mu.Lock()
+	if client.closed.Load() {
+		ep.mu.Unlock()
+		return nil, ErrReplicatedTLSProfile, 0, false
+	}
+	if ep.removed {
+		ep.mu.Unlock()
+		return nil, nil, 0, false
+	}
+	curGen := client.generation.Load()
+	for len(ep.idle) > 0 {
+		last := len(ep.idle) - 1
+		candidate := ep.idle[last]
+		ep.idle[last] = nil
+		ep.idle = ep.idle[:last]
+		ep.idleLen.Add(-1)
+		if candidate.generation != curGen ||
+			now.Sub(candidate.lastUsed) > client.maxIdleAge ||
+			now.Sub(candidate.created) > client.maxLifetime {
+			ep.count--
+			expiredCount++
+			if firstExpired == nil {
+				firstExpired = candidate
+			} else {
+				moreExpired = append(moreExpired, candidate)
+			}
+			continue
+		}
+		if !control {
+			if ep.strictDataQuota && !client.tryAcquireDataSlot() {
+				ep.idle = append(ep.idle, candidate)
+				ep.idleLen.Add(1)
+				break
+			}
+			ep.dataInUse++
+		}
+		candidate.control = control
+		candidate.activeIdx = len(ep.active)
+		ep.active = append(ep.active, candidate)
+		ep.reusedSinceRing = true
+		ep.reuses++
+		conn = candidate
+		break
+	}
+	if expiredCount > 0 {
+		client.total.Add(-int64(expiredCount))
+		becameEmpty = ep.count == 0 && !ep.removed
+	}
+	ep.mu.Unlock()
+
+	if firstExpired != nil {
+		_ = firstExpired.conn.Close()
+		for _, c := range moreExpired {
+			_ = c.conn.Close()
+		}
+	}
+	return conn, nil, expiredCount, becameEmpty
 }
 
 func (client *AuthenticatedReplicatedClient) acquireClass(
 	ctx context.Context, endpoint ReplicatedEndpoint, control bool,
+) (*pooledReplicatedConn, error) {
+	return client.acquireClassInternal(ctx, endpoint, control, false)
+}
+
+func (client *AuthenticatedReplicatedClient) acquireClassInternal(
+	ctx context.Context, endpoint ReplicatedEndpoint, control bool, manageDeadline bool,
 ) (*pooledReplicatedConn, error) {
 	if client == nil || ctx == nil || !validAuthenticatedEndpoint(endpoint) {
 		return nil, ErrReplicatedTLSProfile
@@ -325,194 +616,389 @@ func (client *AuthenticatedReplicatedClient) acquireClass(
 	physical := replicatedTransportEndpoint{node: endpoint.Node, address: endpoint.Address}
 	for {
 		now := time.Now()
+		if client.closed.Load() {
+			return nil, ErrReplicatedTLSProfile
+		}
+
+		// Fast path: check per-endpoint idle stack without touching client.mu.
+		if ep := client.lookupEndpoint(physical); ep != nil {
+			conn, closedErr, expiredCount, becameEmpty := client.tryAcquireIdleFromEndpoint(ep, now, control)
+			if expiredCount > 0 {
+				if becameEmpty {
+					client.maybePruneEmptyEndpoint(ep)
+				}
+				if client.waiters.Load() > 0 {
+					client.signalWaiters()
+				}
+			}
+			if closedErr != nil {
+				return nil, closedErr
+			}
+			if conn != nil {
+				if !client.prepareAcquiredDeadline(conn, manageDeadline) {
+					continue
+				}
+				return conn, nil
+			}
+		}
+
+		// Slow path: coordinate global admission, eviction, dial/handshake, or waiting.
 		client.mu.Lock()
-		if client.closed {
+		if client.closed.Load() {
 			client.mu.Unlock()
 			return nil, ErrReplicatedTLSProfile
 		}
-		dataCheckoutAvailable := control || client.dataInUse < client.maxConnections-client.controlReserve
-		endpointIdle := client.idle[physical]
-		for dataCheckoutAvailable && endpointIdle.newest != nil {
-			connection := endpointIdle.newest
-			client.unlinkIdleLocked(connection)
-			if connection.generation != client.generation ||
-				now.Sub(connection.lastUsed) > client.maxIdleAge || now.Sub(connection.created) > client.maxLifetime {
-				client.closeLocked(connection)
-				endpointIdle = client.idle[physical]
-				continue
-			}
-			client.active[connection] = struct{}{}
-			connection.control = control
-			if !control {
-				client.dataInUse++
-			}
-			client.reuses.Add(1)
-			client.mu.Unlock()
-			return connection, nil
-		}
-		dataHandshakeAvailable := control || client.dataHandshakes < client.maxHandshakes-client.handshakeReserve
-		canCreate := dataCheckoutAvailable && dataHandshakeAvailable &&
-			client.perEndpoint[physical] < client.maxPerEndpoint && client.handshakes < client.maxHandshakes
-		if canCreate && client.total >= client.maxConnections {
-			client.evictOldestIdleLocked()
-		}
-		if canCreate && client.total < client.maxConnections {
-			client.total++
-			client.perEndpoint[physical]++
-			client.handshakes++
-			if !control {
-				client.dataHandshakes++
-				client.dataInUse++
-			}
-			if client.handshakes > client.peakHandshakes {
-				client.peakHandshakes = client.handshakes
-			}
-			authenticate, generation := client.authenticate, client.generation
-			client.mu.Unlock()
-			raw, err := client.dial(ctx, endpoint.Address)
-			if err == nil && raw == nil {
-				err = ErrReplicatedTLSProfile
-			}
-			if err != nil {
-				if raw != nil {
-					_ = raw.Close()
-				}
-				client.mu.Lock()
-				client.releaseHandshakeReservationLocked(physical, control)
-				client.mu.Unlock()
-				client.handshakeFailures.Add(1)
-				return nil, err
-			}
-			authenticated, err := authenticate(ctx, raw, endpoint.Node, rafttransport.TrafficShardNative, client.handshakeDeadline)
-			if err == nil && (authenticated == nil || authenticated.PeerIdentity().Node != endpoint.Node ||
-				authenticated.TrafficClass() != rafttransport.TrafficShardNative) {
-				if authenticated != nil {
-					_ = authenticated.Close()
-				}
-				err = ErrReplicatedTLSProfile
-			}
-			if err != nil {
-				client.mu.Lock()
-				client.releaseHandshakeReservationLocked(physical, control)
-				client.mu.Unlock()
-				client.handshakeFailures.Add(1)
-				return nil, err
-			}
-			client.mu.Lock()
-			client.handshakes--
-			if !control {
-				client.dataHandshakes--
-			}
-			client.signalLocked()
-			if client.closed || generation != client.generation {
-				_ = authenticated.Close()
-				client.total--
-				if !control {
-					client.dataInUse--
-				}
-				client.perEndpoint[physical]--
-				if client.perEndpoint[physical] == 0 {
-					delete(client.perEndpoint, physical)
+		ep := client.lookupEndpoint(physical)
+		if ep != nil {
+			conn, closedErr, expiredCount, becameEmpty := client.tryAcquireIdleFromEndpoint(ep, now, control)
+			if expiredCount > 0 {
+				if becameEmpty {
+					client.pruneEmptyEndpointLocked(ep)
+					ep = nil
 				}
 				client.signalLocked()
+			}
+			if closedErr != nil {
 				client.mu.Unlock()
-				return nil, ErrReplicatedTLSProfile
+				return nil, closedErr
 			}
-			connection := &pooledReplicatedConn{
-				conn:       authenticated,
-				reader:     bufio.NewReaderSize(authenticated, replicatedTransportReadBufferBytes),
-				endpoint:   physical,
-				created:    now,
-				lastUsed:   now,
-				generation: generation,
-				control:    control,
+			if conn != nil {
+				client.mu.Unlock()
+				if !client.prepareAcquiredDeadline(conn, manageDeadline) {
+					continue
+				}
+				return conn, nil
 			}
-			client.active[connection] = struct{}{}
-			client.mu.Unlock()
-			client.dials.Add(1)
-			return connection, nil
 		}
-		if client.waiters >= client.maxWaiters ||
+		if !client.strictDataQuota.Load() && client.total.Load() >= int64(client.maxConnections-client.controlReserve) {
+			client.enterStrictDataQuotaLocked()
+		}
+		epCount := 0
+		if ep != nil {
+			ep.mu.Lock()
+			epCount = ep.count
+			ep.mu.Unlock()
+		}
+		dataCheckoutAvailable := control || !client.strictDataQuota.Load() ||
+			client.dataInUse.Load() < int64(client.maxConnections-client.controlReserve)
+		handshakeRoom := (control || client.dataHandshakes < client.maxHandshakes-client.handshakeReserve) &&
+			client.handshakes < client.maxHandshakes
+		epRoom := epCount < client.maxPerEndpoint
+		canCreate := dataCheckoutAvailable && handshakeRoom && epRoom
+		if canCreate && client.total.Load() >= int64(client.maxConnections) {
+			client.evictOldestIdleLocked()
+		}
+		if canCreate && client.total.Load() < int64(client.maxConnections) {
+			strict := client.strictDataQuota.Load()
+			if !control && strict && !client.tryAcquireDataSlot() {
+				canCreate = false
+			}
+			if canCreate {
+				ep = client.getOrCreateEndpointLocked(physical)
+				client.total.Add(1)
+				ep.mu.Lock()
+				ep.count++
+				if !control {
+					ep.dataInUse++
+				}
+				ep.mu.Unlock()
+				client.handshakes++
+				if !control {
+					client.dataHandshakes++
+				}
+				if client.handshakes > client.peakHandshakes {
+					client.peakHandshakes = client.handshakes
+				}
+				authenticate, generation := client.authenticate, client.generation.Load()
+				client.mu.Unlock()
+
+				raw, err := client.dial(ctx, endpoint.Address)
+				if err == nil && raw == nil {
+					err = ErrReplicatedTLSProfile
+				}
+				if err != nil {
+					if raw != nil {
+						_ = raw.Close()
+					}
+					client.mu.Lock()
+					client.releaseHandshakeReservationLocked(ep, control)
+					client.mu.Unlock()
+					client.handshakeFailures.Add(1)
+					return nil, err
+				}
+				authenticated, err := authenticate(ctx, raw, endpoint.Node, rafttransport.TrafficShardNative, client.handshakeDeadline)
+				if err == nil && (authenticated == nil || authenticated.PeerIdentity().Node != endpoint.Node ||
+					authenticated.TrafficClass() != rafttransport.TrafficShardNative) {
+					if authenticated != nil {
+						_ = authenticated.Close()
+					}
+					err = ErrReplicatedTLSProfile
+				}
+				if err != nil {
+					client.mu.Lock()
+					client.releaseHandshakeReservationLocked(ep, control)
+					client.mu.Unlock()
+					client.handshakeFailures.Add(1)
+					return nil, err
+				}
+				client.mu.Lock()
+				client.handshakes--
+				if !control {
+					client.dataHandshakes--
+				}
+				client.signalLocked()
+				if client.closed.Load() || generation != client.generation.Load() {
+					_ = authenticated.Close()
+					client.total.Add(-1)
+					var reuses uint64
+					var decGlobal bool
+					ep.mu.Lock()
+					ep.count--
+					if !control {
+						ep.dataInUse--
+						decGlobal = ep.strictDataQuota
+					}
+					empty := ep.count == 0 && !ep.removed
+					if empty {
+						ep.removed = true
+						reuses = ep.reuses
+						ep.reuses = 0
+					}
+					ep.mu.Unlock()
+					if decGlobal {
+						client.dataInUse.Add(-1)
+					}
+					if reuses != 0 {
+						client.retiredReuses.Add(reuses)
+					}
+					if empty {
+						client.unlinkRingLocked(ep)
+						client.deleteEndpointFromShard(ep)
+					}
+					client.signalLocked()
+					client.mu.Unlock()
+					return nil, ErrReplicatedTLSProfile
+				}
+				connection := &pooledReplicatedConn{
+					conn:            authenticated,
+					reader:          bufio.NewReaderSize(authenticated, replicatedTransportReadBufferBytes),
+					endpoint:        physical,
+					pool:            ep,
+					created:         now,
+					lastUsed:        now,
+					deadline:        replicatedDeadlineDirtySentinel,
+					generation:      generation,
+					control:         control,
+					deadlineUnknown: !manageDeadline,
+				}
+				ep.mu.Lock()
+				connection.activeIdx = len(ep.active)
+				ep.active = append(ep.active, connection)
+				ep.mu.Unlock()
+				client.mu.Unlock()
+				client.dials.Add(1)
+				return connection, nil
+			}
+		}
+
+		curWaiters := int(client.waiters.Load())
+		if curWaiters >= client.maxWaiters ||
 			!control && client.dataWaiters >= client.maxWaiters-client.waiterReserve {
 			client.rejected.Add(1)
 			client.mu.Unlock()
 			return nil, ErrReplicatedTransportBound
 		}
-		wake := client.wake
-		client.waiters++
+		wake := client.ensureWakeLocked()
+		client.waiters.Add(1)
 		if control {
 			client.controlWaiters++
 		} else {
 			client.dataWaiters++
 		}
 		client.mu.Unlock()
+
+		// Re-check after publishing waiters++ to prevent missed wakeups from
+		// concurrent lock-free fast-path releases or expirations.
+		if client.closed.Load() {
+			client.decrementWaiter(control)
+			return nil, ErrReplicatedTLSProfile
+		}
+		dataRoom := control || !client.strictDataQuota.Load() ||
+			client.dataInUse.Load() < int64(client.maxConnections-client.controlReserve)
+		if dataRoom {
+			curEp := client.lookupEndpoint(physical)
+			var curEpIdle, curEpCount int
+			if curEp != nil {
+				curEp.mu.Lock()
+				curEpIdle = len(curEp.idle)
+				curEpCount = curEp.count
+				curEp.mu.Unlock()
+			}
+			if curEpIdle > 0 {
+				client.decrementWaiter(control)
+				continue
+			}
+			if handshakeRoom && curEpCount < client.maxPerEndpoint &&
+				(client.total.Load() < int64(client.maxConnections) || client.hasAnyIdle()) {
+				client.decrementWaiter(control)
+				continue
+			}
+		}
+
 		select {
 		case <-ctx.Done():
-			client.mu.Lock()
-			client.waiters--
-			if control {
-				client.controlWaiters--
-			} else {
-				client.dataWaiters--
-			}
-			client.mu.Unlock()
+			client.decrementWaiter(control)
 			return nil, context.Cause(ctx)
 		case <-wake:
-			client.mu.Lock()
-			client.waiters--
-			if control {
-				client.controlWaiters--
-			} else {
-				client.dataWaiters--
-			}
-			client.mu.Unlock()
+			client.decrementWaiter(control)
 		}
 	}
 }
 
+func (client *AuthenticatedReplicatedClient) decrementWaiter(control bool) {
+	client.mu.Lock()
+	client.waiters.Add(-1)
+	if control {
+		client.controlWaiters--
+	} else {
+		client.dataWaiters--
+	}
+	client.mu.Unlock()
+}
+
+func (client *AuthenticatedReplicatedClient) prepareAcquiredDeadline(conn *pooledReplicatedConn, manageDeadline bool) bool {
+	if manageDeadline {
+		conn.deadlineUnknown = false
+		return true
+	}
+	if !conn.deadline.IsZero() {
+		if err := conn.conn.SetDeadline(time.Time{}); err != nil {
+			client.releaseWithDeadlineState(conn, false, false)
+			return false
+		}
+		conn.deadline = time.Time{}
+	}
+	conn.deadlineUnknown = true
+	return true
+}
+
 func (client *AuthenticatedReplicatedClient) release(connection *pooledReplicatedConn, healthy bool) {
+	client.releaseWithDeadlineState(connection, healthy, true)
+}
+
+func (client *AuthenticatedReplicatedClient) releaseWithDeadlineState(
+	connection *pooledReplicatedConn, healthy bool, clearDeadline bool,
+) {
 	if connection == nil {
 		return
 	}
-	if healthy {
-		healthy = connection.conn.SetDeadline(time.Time{}) == nil
+	if healthy && (clearDeadline || connection.deadlineUnknown) {
+		if !connection.deadline.IsZero() || connection.deadlineUnknown {
+			healthy = connection.conn.SetDeadline(time.Time{}) == nil
+			if healthy {
+				connection.deadline = time.Time{}
+				connection.deadlineUnknown = false
+			}
+		}
 	}
 	now := time.Now()
-	client.mu.Lock()
-	delete(client.active, connection)
-	if !connection.control {
-		client.dataInUse--
+	ep := connection.pool
+	if ep == nil {
+		_ = connection.conn.Close()
+		return
 	}
+	ep.mu.Lock()
+	if idx := connection.activeIdx; idx >= 0 && idx < len(ep.active) && ep.active[idx] == connection {
+		last := len(ep.active) - 1
+		if idx != last {
+			moved := ep.active[last]
+			ep.active[idx] = moved
+			moved.activeIdx = idx
+		}
+		ep.active[last] = nil
+		ep.active = ep.active[:last]
+		connection.activeIdx = -1
+	}
+	wasControl := connection.control
 	connection.control = false
-	endpointIdle := client.idle[connection.endpoint]
-	idleAtEndpoint := endpointIdle.count
-	if !healthy || connection.generation != client.generation || now.Sub(connection.created) > client.maxLifetime ||
-		idleAtEndpoint >= client.maxIdlePerEndpoint {
-		client.closeLocked(connection)
-		client.mu.Unlock()
-		if !healthy {
-			client.poisoned.Add(1)
+	var decGlobal bool
+	if !wasControl {
+		ep.dataInUse--
+		decGlobal = ep.strictDataQuota
+	}
+	keep := healthy && !client.closed.Load() &&
+		connection.generation == client.generation.Load() &&
+		now.Sub(connection.created) <= client.maxLifetime &&
+		len(ep.idle) < client.maxIdlePerEndpoint
+	if keep {
+		connection.lastUsed = now
+		ep.idle = append(ep.idle, connection)
+		ep.idleLen.Add(1)
+		if decGlobal {
+			client.dataInUse.Add(-1)
+		}
+		ep.mu.Unlock()
+		if client.waiters.Load() > 0 {
+			client.signalWaiters()
 		}
 		return
 	}
-	connection.lastUsed = now
-	client.linkIdleLocked(connection)
-	client.signalLocked()
+	ep.count--
+	becameEmpty := ep.count == 0 && !ep.removed
+	if decGlobal {
+		client.dataInUse.Add(-1)
+	}
+	client.total.Add(-1)
+	ep.mu.Unlock()
+	_ = connection.conn.Close()
+	if !healthy {
+		client.poisoned.Add(1)
+	}
+	if becameEmpty {
+		client.maybePruneEmptyEndpoint(ep)
+	}
+	if client.waiters.Load() > 0 {
+		client.signalWaiters()
+	}
+}
+
+func (client *AuthenticatedReplicatedClient) maybePruneEmptyEndpoint(ep *replicatedEndpointPool) {
+	client.mu.Lock()
+	client.pruneEmptyEndpointLocked(ep)
 	client.mu.Unlock()
+}
+
+func (client *AuthenticatedReplicatedClient) pruneEmptyEndpointLocked(ep *replicatedEndpointPool) {
+	ep.mu.Lock()
+	if ep.count != 0 || ep.removed {
+		ep.mu.Unlock()
+		return
+	}
+	ep.removed = true
+	reuses := ep.reuses
+	ep.reuses = 0
+	ep.mu.Unlock()
+	if reuses != 0 {
+		client.retiredReuses.Add(reuses)
+	}
+	client.unlinkRingLocked(ep)
+	client.deleteEndpointFromShard(ep)
 }
 
 func (client *AuthenticatedReplicatedClient) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint, request *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
 	control := request != nil && replicatedCapabilityUsesControlReserve(request.Capability)
-	connection, err := client.acquireClass(ctx, endpoint, control)
+	connection, err := client.acquireClassInternal(ctx, endpoint, control, true)
 	if err != nil {
 		return nil, err
 	}
-	response, err := connection.encoder.RoundTripReplicatedReader(ctx, connection.conn, connection.reader, request)
+	response, err := connection.encoder.RoundTripReplicatedReaderCachedDeadline(
+		ctx, connection.conn, connection.reader, request, &connection.deadline,
+	)
 	identityMismatch := err == nil && response != nil && response.HasState &&
 		(response.State.Fence.MemberID != endpoint.Member || response.State.Fence.StoreID != endpoint.StoreID ||
 			response.State.Fence.NodeIncarnation != endpoint.NodeIncarnation)
 	healthy := err == nil && !identityMismatch && context.Cause(ctx) == nil && connection.reader.Buffered() == 0
-	client.release(connection, healthy)
+	client.releaseWithDeadlineState(connection, healthy, false)
 	if identityMismatch {
 		return nil, ErrReplicatedRoute
 	}
@@ -525,6 +1011,45 @@ func replicatedCapabilityUsesControlReserve(capability serviceauthz.Capability) 
 		serviceauthz.CapabilityRequestLedger|serviceauthz.CapabilityExecutionPin) != 0
 }
 
+func (client *AuthenticatedReplicatedClient) drainAllEndpointsLocked() {
+	for ep := client.idleRingHead; ep != nil; {
+		next := ep.ringNext
+		ep.mu.Lock()
+		for _, conn := range ep.active {
+			_ = conn.conn.Close()
+		}
+		closedIdle := len(ep.idle)
+		for i, conn := range ep.idle {
+			_ = conn.conn.Close()
+			ep.idle[i] = nil
+		}
+		ep.idle = ep.idle[:0]
+		if closedIdle > 0 {
+			ep.idleLen.Add(-int64(closedIdle))
+			ep.count -= closedIdle
+		}
+		empty := ep.count == 0
+		var reuses uint64
+		if empty {
+			ep.removed = true
+			reuses = ep.reuses
+			ep.reuses = 0
+		}
+		ep.mu.Unlock()
+		if closedIdle > 0 {
+			client.total.Add(-int64(closedIdle))
+		}
+		if reuses != 0 {
+			client.retiredReuses.Add(reuses)
+		}
+		if empty {
+			client.unlinkRingLocked(ep)
+			client.deleteEndpointFromShard(ep)
+		}
+		ep = next
+	}
+}
+
 // RotateTLS atomically publishes a new profile and drains every idle stream.
 // Checked-out old-generation streams are closed when returned.
 func (client *AuthenticatedReplicatedClient) RotateTLS(profile *rafttransport.PeerTLS) error {
@@ -532,7 +1057,7 @@ func (client *AuthenticatedReplicatedClient) RotateTLS(profile *rafttransport.Pe
 		return ErrReplicatedTLSProfile
 	}
 	client.mu.Lock()
-	if client.closed {
+	if client.closed.Load() || client.tls == nil {
 		client.mu.Unlock()
 		return ErrReplicatedTLSProfile
 	}
@@ -542,13 +1067,8 @@ func (client *AuthenticatedReplicatedClient) RotateTLS(profile *rafttransport.Pe
 	}
 	client.tls = profile
 	client.authenticate = profile.Client
-	client.generation++
-	for connection := range client.active {
-		_ = connection.conn.Close()
-	}
-	for client.idleOldest != nil {
-		client.closeLocked(client.idleOldest)
-	}
+	client.generation.Add(1)
+	client.drainAllEndpointsLocked()
 	client.signalLocked()
 	client.mu.Unlock()
 	return nil
@@ -561,18 +1081,13 @@ func (client *AuthenticatedReplicatedClient) Close() error {
 		return ErrReplicatedTLSProfile
 	}
 	client.mu.Lock()
-	if client.closed {
+	if client.closed.Load() {
 		client.mu.Unlock()
 		return nil
 	}
-	client.closed = true
-	client.generation++
-	for connection := range client.active {
-		_ = connection.conn.Close()
-	}
-	for client.idleOldest != nil {
-		client.closeLocked(client.idleOldest)
-	}
+	client.closed.Store(true)
+	client.generation.Add(1)
+	client.drainAllEndpointsLocked()
 	client.signalLocked()
 	client.mu.Unlock()
 	return nil
@@ -583,16 +1098,33 @@ func (client *AuthenticatedReplicatedClient) Stats() AuthenticatedReplicatedClie
 		return AuthenticatedReplicatedClientStats{}
 	}
 	client.mu.Lock()
-	stats := AuthenticatedReplicatedClientStats{Connections: client.total, Idle: client.idleCount,
-		Waiters: client.waiters, Handshakes: client.handshakes,
-		ControlWaiters: client.controlWaiters, DataWaiters: client.dataWaiters,
-		DataInUse: client.dataInUse, ReservedControlConnections: client.controlReserve,
-		ReservedControlHandshakes: client.handshakeReserve,
-		ReservedControlWaiters:    client.waiterReserve,
-		PeakHandshakes:            client.peakHandshakes, MaxHandshakes: client.maxHandshakes,
-		Generation: client.generation}
+	var idle, dataInUse int
+	reuses := client.retiredReuses.Load()
+	for ep := client.idleRingHead; ep != nil; ep = ep.ringNext {
+		ep.mu.Lock()
+		idle += len(ep.idle)
+		dataInUse += ep.dataInUse
+		reuses += ep.reuses
+		ep.mu.Unlock()
+	}
+	stats := AuthenticatedReplicatedClientStats{
+		Connections:                int(client.total.Load()),
+		Idle:                       idle,
+		Waiters:                    int(client.waiters.Load()),
+		Handshakes:                 client.handshakes,
+		ControlWaiters:             client.controlWaiters,
+		DataWaiters:                client.dataWaiters,
+		DataInUse:                  dataInUse,
+		ReservedControlConnections: client.controlReserve,
+		ReservedControlHandshakes:  client.handshakeReserve,
+		ReservedControlWaiters:     client.waiterReserve,
+		PeakHandshakes:             client.peakHandshakes,
+		MaxHandshakes:              client.maxHandshakes,
+		Generation:                 client.generation.Load(),
+		Reuses:                     reuses,
+	}
 	client.mu.Unlock()
-	stats.Dials, stats.Reuses = client.dials.Load(), client.reuses.Load()
+	stats.Dials = client.dials.Load()
 	stats.Poisoned, stats.Rejected = client.poisoned.Load(), client.rejected.Load()
 	stats.HandshakeFailures = client.handshakeFailures.Load()
 	stats.IdleEvictions = client.idleEvictions.Load()

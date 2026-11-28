@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
 )
+
+var reducerBlockDecoderPool = sync.Pool{
+	New: func() any { return new(exchange.BlockDecoder) },
+}
 
 // executeExchangeReduce drains one hash partition, combines equal grouped
 // partials locally, and transfers the final rows into a second local mailbox.
@@ -45,6 +50,8 @@ func (c *shardConn) executeExchangeReduce(
 	if err != nil {
 		return reducerError(err)
 	}
+	decoder := reducerBlockDecoderPool.Get().(*exchange.BlockDecoder)
+	defer reducerBlockDecoderPool.Put(decoder)
 	row := make([]exchange.Cell, len(command.Kinds))
 	for {
 		batch, pullErr := input.Pull(ctx)
@@ -55,7 +62,7 @@ func (c *shardConn) executeExchangeReduce(
 			return reducerError(pullErr)
 		}
 		if batch.Rows != 0 {
-			block, openErr := exchange.OpenBlock(batch.Data)
+			block, openErr := decoder.Open(batch.Data)
 			if openErr != nil || block.Columns() != uint32(len(command.Kinds)) ||
 				block.Rows() != batch.Rows {
 				return reducerError(errors.Join(exchange.ErrBlockData, openErr))
