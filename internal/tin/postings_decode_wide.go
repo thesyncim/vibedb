@@ -20,6 +20,58 @@ func u32ToF64(src []uint32, dst []float64) {
 	u32ToF64Scalar(src, dst)
 }
 
+// u32ToF64Plus1 converts uint32 values x into float64(x)+1 using the SIMD
+// magic-constant interleave with bias = (1<<52)-1 (zero extra instructions).
+func u32ToF64Plus1(src []uint32, dst []float64) {
+	if simdPostingsEnabled {
+		u32ToF64Plus1Wide(src, dst)
+		return
+	}
+	u32ToF64Plus1Scalar(src, dst)
+}
+
+// addOneU32 increments every element of dst by 1 using Uint32x4 SIMD when enabled.
+func addOneU32(dst []uint32) {
+	if simdPostingsEnabled && len(dst) >= 4 {
+		ones := archsimd.BroadcastUint32x4(1)
+		i := 0
+		for ; i+4 <= len(dst); i += 4 {
+			v := archsimd.LoadUint32x4(dst[i : i+4])
+			v.Add(ones).Store(dst[i : i+4])
+		}
+		for ; i < len(dst); i++ {
+			dst[i]++
+		}
+		return
+	}
+	addOneU32Scalar(dst)
+}
+
+// u32ToF64Plus1Wide converts uint32 counts (stored as tf-1) to float64(x)+1
+// four per iteration using the exact IEEE-754 2^52 magic-constant interleave:
+//
+//	float64(x) + 1 == math.Float64frombits(0x43300000_00000000 | uint64(x)) - ((1<<52) - 1)
+func u32ToF64Plus1Wide(src []uint32, dst []float64) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	magicHi := archsimd.BroadcastUint32x4(0x43300000)
+	bias := archsimd.BroadcastFloat64x2((1 << 52) - 1)
+	i := 0
+	for ; i+4 <= n; i += 4 {
+		v := archsimd.LoadUint32x4(src[i : i+4])
+		lo := v.InterleaveLo(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+		hi := v.InterleaveHi(magicHi).ReshapeToUint64s().BitsToFloat64().Sub(bias)
+		lo.Store(dst[i : i+2])
+		hi.Store(dst[i+2 : i+4])
+	}
+	for ; i < n; i++ {
+		dst[i] = float64(src[i]) + 1
+	}
+}
+
 // u32ToF64Wide converts uint32 counts/lengths to float64 four per iteration
 // using the exact IEEE-754 2^52 magic-constant interleave:
 //

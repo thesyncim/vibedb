@@ -14,10 +14,10 @@ import "fmt"
 // and the eight position checkpoints ride as u16, saturating at 0xFFFF
 // exactly like the in-memory directory.
 //
-//	magic "tinS" (4) | version u8 (=1)
+//	magic "tinS" (4) | version u8 (=2)
 //	n u32 | occ u64 | nBlocks u32
 //	first[nBlocks] u64
-//	per block: rows-1 u8 | idW cntW posW baseW u8 |
+//	per block: rows-1 u8 | idW cntW posW baseW u8 | maxTF u32 | minDocLen u32 |
 //	  idOff cntOff posOff baseOff u32 | posCkpt[8] u16
 //	idsLen u32 | ids[] u32 | cntsLen u32 | cnts[] u32 |
 //	basesLen u32 | bases[] u32 | posLen u32 | pos[] u32
@@ -26,12 +26,12 @@ import "fmt"
 // allocation, unmarshal one per slice.
 const (
 	sealWireMagic   = "tinS"
-	sealWireVersion = 1
+	sealWireVersion = 2
 )
 
 // sealWireLen reports the exact marshaled size.
 func sealWireLen(s *sealedPostings) int {
-	const blkDir = 1 + 4 + 16 + sealedCkptPerBlock*2
+	const blkDir = 1 + 4 + 8 + 16 + sealedCkptPerBlock*2
 	return 4 + 1 + 4 + 8 + 4 +
 		8*len(s.first) +
 		blkDir*len(s.blk) +
@@ -71,6 +71,8 @@ func MarshalSealed(s *sealedPostings) ([]byte, error) {
 		bl := &s.blk[i]
 		out = append(out, byte(bl.rows-1))
 		out = append(out, bl.idW, bl.cntW, bl.posW, bl.baseW)
+		putU32(bl.maxTF)
+		putU32(bl.minDocLen)
 		putU32(bl.idOff)
 		putU32(bl.cntOff)
 		putU32(bl.posOff)
@@ -110,10 +112,10 @@ func UnmarshalSealed(b []byte) (*sealedPostings, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	// A block costs 8 first-bytes plus a 37-byte directory minimum,
+	// A block costs 8 first-bytes plus a 45-byte directory minimum,
 	// so this bounds both makes by the bytes actually present.
-	const minDir = 8 + 37
-	if nb == 0 || nb > len(r.b)/minDir {
+	const minDir = 8 + 45
+	if nb <= 0 || nb > len(r.b)/minDir {
 		return nil, fmt.Errorf("tin seal wire: bad block count %d", nb)
 	}
 	s.first = make([]uint64, nb)
@@ -126,6 +128,7 @@ func UnmarshalSealed(b []byte) (*sealedPostings, error) {
 		bl := &s.blk[i]
 		bl.rows = uint32(r.byte()) + 1
 		bl.idW, bl.cntW, bl.posW, bl.baseW = r.byte(), r.byte(), r.byte(), r.byte()
+		bl.maxTF, bl.minDocLen = r.u32(), r.u32()
 		bl.idOff, bl.cntOff = r.u32(), r.u32()
 		bl.posOff, bl.baseOff = r.u32(), r.u32()
 		for j := range bl.posCkpt {
@@ -135,11 +138,12 @@ func UnmarshalSealed(b []byte) (*sealedPostings, error) {
 			return nil, r.err
 		}
 		if bl.rows == 0 || bl.rows > sealedBlockRows ||
-			bl.idW == 0 || bl.idW > 32 || bl.cntW == 0 || bl.cntW > 32 ||
-			bl.posW == 0 || bl.posW > 32 {
-			return nil, fmt.Errorf("tin seal wire: bad block %d", i)
-		}
-		if bl.baseW == 0 || bl.baseW > 32 {
+			bl.idW > 32 || bl.cntW > 32 ||
+			bl.posW == 0 || bl.posW > 32 ||
+			bl.baseW == 0 || bl.baseW > 32 ||
+			bl.maxTF == 0 ||
+			(bl.cntW == 0 && bl.maxTF != 1) ||
+			(bl.idW == 0 && bl.rows > 1 && uint64(bl.rows-1) > ^uint64(0)-s.first[i]) {
 			return nil, fmt.Errorf("tin seal wire: bad block %d", i)
 		}
 		rows += uint64(bl.rows)
@@ -160,7 +164,7 @@ func UnmarshalSealed(b []byte) (*sealedPostings, error) {
 		}
 		// Bound the claim by the bytes actually remaining, before the
 		// make: a corrupt length must fail closed, never over-allocate.
-		if n > len(r.b)/4 {
+		if n < 0 || n > len(r.b)/4 {
 			r.err = fmt.Errorf("tin seal wire: bad %s length %d", name, n)
 			return nil
 		}
@@ -179,6 +183,18 @@ func UnmarshalSealed(b []byte) (*sealedPostings, error) {
 	}
 	for i := range s.blk {
 		bl := &s.blk[i]
+		if bl.idW > 0 && bl.rows > 1 {
+			idEnd := uint64(bl.idOff) + (uint64(bl.rows-1)*uint64(bl.idW)+31)/32
+			if idEnd > uint64(len(s.ids)) {
+				return nil, fmt.Errorf("tin seal wire: block %d ids escape stream", i)
+			}
+		}
+		if bl.cntW > 0 {
+			cntEnd := uint64(bl.cntOff) + (uint64(bl.rows)*uint64(bl.cntW)+31)/32
+			if cntEnd > uint64(len(s.cnts)) {
+				return nil, fmt.Errorf("tin seal wire: block %d cnts escape stream", i)
+			}
+		}
 		baseEnd := uint64(bl.baseOff) + (uint64(bl.rows)*uint64(bl.baseW)+31)/32
 		if baseEnd > uint64(len(s.bases)) {
 			return nil, fmt.Errorf("tin seal wire: block %d bases escape stream", i)

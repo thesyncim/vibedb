@@ -178,7 +178,7 @@ func TestSealWireRejects(t *testing.T) {
 		}
 	}
 	// Field offsets from the layout: header 21, first 8/block,
-	// directory 37/block (rows 1, widths 4, offsets 16, ckpts 16).
+	// directory 45/block (rows 1, widths 4, maxTF 4, minDocLen 4, offsets 16, ckpts 16).
 	blk0 := 21 + 8*nb
 	corrupt := func(mut func([]byte)) []byte {
 		b := bytes.Clone(good)
@@ -189,30 +189,44 @@ func TestSealWireRejects(t *testing.T) {
 		"empty": {},
 		"short": good[:3],
 		"magic": corrupt(func(b []byte) { b[0] ^= 0xff }),
-		// The format is unreleased: exactly one version exists,
-		// so any other version byte fails closed.
-		"version":    corrupt(func(b []byte) { b[4] = 2 }),
-		"zeroBlocks": corrupt(func(b []byte) { b[17], b[18], b[19], b[20] = 0, 0, 0, 0 }),
-		"hugeBlocks": corrupt(func(b []byte) { b[17], b[18], b[19], b[20] = 0xff, 0xff, 0xff, 0xff }),
-		"zeroWidth":  corrupt(func(b []byte) { b[blk0+1] = 0 }),
-		"wideWidth":  corrupt(func(b []byte) { b[blk0+2] = 33 }),
+		// The format is unreleased: only sealWireVersion (2) is accepted,
+		// so older (1) and newer (3) version bytes fail closed.
+		"oldVersion":    corrupt(func(b []byte) { b[4] = 1 }),
+		"futureVersion": corrupt(func(b []byte) { b[4] = 3 }),
+		"zeroBlocks":    corrupt(func(b []byte) { b[17], b[18], b[19], b[20] = 0, 0, 0, 0 }),
+		"hugeBlocks":    corrupt(func(b []byte) { b[17], b[18], b[19], b[20] = 0xff, 0xff, 0xff, 0xff }),
+		"wideIdWidth":   corrupt(func(b []byte) { b[blk0+1] = 33 }),
+		"wideWidth":     corrupt(func(b []byte) { b[blk0+2] = 33 }),
+		"zeroPosWidth":  corrupt(func(b []byte) { b[blk0+3] = 0 }),
 		// baseW sits fourth in the widths; both directions fail.
 		"zeroBaseWidth": corrupt(func(b []byte) { b[blk0+4] = 0 }),
 		"wideBaseWidth": corrupt(func(b []byte) { b[blk0+4] = 33 }),
+		"zeroMaxTF":     corrupt(func(b []byte) { b[blk0+5], b[blk0+6], b[blk0+7], b[blk0+8] = 0, 0, 0, 0 }),
+		"zeroCntWBadMaxTF": corrupt(func(b []byte) {
+			b[blk0+2] = 0
+			b[blk0+5], b[blk0+6], b[blk0+7], b[blk0+8] = 2, 0, 0, 0
+		}),
+		"contigOverflow": corrupt(func(b []byte) {
+			// first[0] = math.MaxUint64, idW = 0, rows > 1 => wrap-around.
+			for j := 0; j < 8; j++ {
+				b[21+j] = 0xff
+			}
+			b[blk0+1] = 0
+		}),
 		// rows rides as rows-1: 0xff decodes to 256 rows, over the
 		// 128-row cap.
 		"badRows": corrupt(func(b []byte) { b[blk0] = 0xff }),
 		"badOff": corrupt(func(b []byte) {
-			b[blk0+5], b[blk0+6], b[blk0+7], b[blk0+8] = 0xff, 0xff, 0xff, 0xff
+			b[blk0+13], b[blk0+14], b[blk0+15], b[blk0+16] = 0xff, 0xff, 0xff, 0xff
 		}),
 		"badBaseOff": corrupt(func(b []byte) {
-			b[blk0+17], b[blk0+18], b[blk0+19], b[blk0+20] = 0xff, 0xff, 0xff, 0xff
+			b[blk0+25], b[blk0+26], b[blk0+27], b[blk0+28] = 0xff, 0xff, 0xff, 0xff
 		}),
 		"truncTail": good[:len(good)-1],
 		"truncMid":  good[:len(good)/2],
 	}
 	// A stream length claiming gigabytes with no bytes behind it.
-	idsLen := blk0 + 37*nb
+	idsLen := blk0 + 45*nb
 	huge := corrupt(func(b []byte) {
 		b[idsLen], b[idsLen+1], b[idsLen+2], b[idsLen+3] = 0xff, 0xff, 0xff, 0xff
 	})

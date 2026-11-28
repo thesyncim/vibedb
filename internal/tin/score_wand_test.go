@@ -32,13 +32,10 @@ func wandCorpus() *Index {
 // streamOrTopK is the pre-WAND oracle: Score's own fallback (full
 // scoreInto plus topKScored), replicated exactly.
 func streamOrTopK(ix *Index, q Query, topK int) []Scored {
-	ix.scratchS = ix.scratchS[:0]
-	ix.scoreInto(q, &ix.scratchS)
-	s := ix.scratchS
-	s = topKScored(s, topK)
-	out := append([]Scored(nil), s...)
-	ix.scratchS = ix.scratchS[:0]
-	return out
+	var acc []Scored
+	ix.scoreInto(q, &acc)
+	s := topKScored(acc, topK)
+	return append([]Scored(nil), s...)
 }
 
 // TestScoreOrWandTopKExact proves WAND ranks like streaming: identical

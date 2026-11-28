@@ -38,8 +38,8 @@ type Segment struct {
 // lengths, and statistics a receiver needs. It takes the index lock like
 // any other reader.
 func (ix *Index) ExportSegment() *Segment {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
 	seg := &Segment{
 		Dict:   make(map[uint64]string, len(ix.dict)),
 		Lens:   make(map[DocID]uint32, len(ix.docs)),

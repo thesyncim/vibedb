@@ -16,7 +16,10 @@
 // pgwire exposure.
 package tin
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // DocID identifies an indexed document. It is opaque to the index: callers
 // map it to their row identity.
@@ -37,10 +40,11 @@ const (
 // Index is an in-memory positional inverted index over folded term hashes.
 //
 // The zero value is not usable; build with NewIndex. An Index is safe for
-// concurrent use: Add and Remove take the write lock, Match and Score take
-// the same lock because they may lazily sort postings first.
+// concurrent use: Add, Remove, and Seal take the exclusive write lock, while
+// Match, Score, ParseTINQL, and other readers take the shared read lock with
+// pooled per-query scratch so concurrent queries scale linearly across cores.
 type Index struct {
-	mu sync.Mutex
+	mu sync.RWMutex
 
 	docs     map[DocID]docMeta
 	post     map[uint64]*postings
@@ -60,70 +64,6 @@ type Index struct {
 	// maxSpell bounds fuzzy DP scratch; it only grows with the vocabulary.
 	maxSpell int
 
-	// scratchS stages one Score call's hits; scoring only appends, so
-	// sharing it across the query tree is safe.
-	scratchS []Scored
-	// scoreTF/scoreDL/scoreOut stage term frequencies, document lengths, and
-	// kernel outputs for BM25; gathered scalar, computed wide, drained
-	// immediately, so sequential scoring calls safely share them.
-	scoreTF  []float64
-	scoreDL  []float64
-	scoreOut []float64
-	// topHeap stages the bounded worst-first heap for single-term top-K
-	// scoring; capacity persists across calls under the index lock.
-	topHeap []Scored
-	// andKeep/andSums/andDL stage a selective AND's intersection, its
-	// accumulated scores, and its lengths; andPTF/andPDL stage one
-	// kid's paired-slot frequencies and lengths, index-aligned with
-	// the keep set so kid scores accumulate in place.
-	andKeep []DocID
-	andSums []float64
-	andDL   []float64
-	andPTF  []float64
-	andPDL  []float64
-	// andKids stages the shortest-first kid order; andOther stages a
-	// merge-gated sibling decode; andPos/andPoss stage per-list
-	// position lanes for the keep set.
-	andKids  []Query
-	andOther []DocID
-	andPos   []int
-	andPoss  [][]int
-	// decIDs stages sealed document ids for scoring gathers; decPos stages
-	// one sealed row's positions for span expansion. Both are sequential
-	// staging under the index lock, never retained across calls.
-	decIDs []DocID
-	decPos []uint32
-	// blk caches decoded sealed blocks for random lookups (phrase slots)
-	// with a round-robin victim; blkVictim counts evictions. Same lock
-	// discipline as the decode staging above.
-	blk       [sealedBlkCacheEntries]sealedBlkCache
-	blkVictim uint64
-	// termLists stages resolved postings for layout-aware conjunctions,
-	// reused across calls under the same lock.
-	termLists []*postings
-	// wandCurs stages WAND traversal cursors, reused across calls under
-	// the same lock; cursor state never escapes the call.
-	wandCurs []wandCursor
-	// matchKeep stages scoreInto's all-term keep set under the same
-	// lock; filterScored consumes it before any nested use.
-	matchKeep []DocID
-	// matchCands/matchSlotLists/matchChainSlots/matchPosStage stage one
-	// matchPhraseDocs call: anchor candidates, per-slot position tails,
-	// chain slots, and decoded position bytes. All are consumed
-	// synchronously before any nested phrase use; the keep set itself
-	// rides caller-owned out.
-	matchCands      []DocID
-	matchSlotLists  [][]uint32
-	matchChainSlots []uint32
-	matchPosStage   []uint32
-	// matchOther stages a merge-gated sibling decode for matchTermsInto,
-	// warm across calls under the same lock; the keep set itself always
-	// rides caller-owned out, never this lane.
-	matchOther []DocID
-	// missSrc/missBlk remembers the last uncached block probe so the
-	// second same-block lookup fills the block cache (see sealedFindRow).
-	missSrc *sealedPostings
-	missBlk int
 	// docLens indexes document lengths by DocID high bits (the store's
 	// chunk address, or zero for raw sequential ids), each with its own
 	// base-anchored dense array. Packed (chunk, slot) ids land in tiny
@@ -135,20 +75,120 @@ type Index struct {
 	// map stays the source of truth for everything the arrays do not
 	// cover.
 	docLens map[uint32]*docLenChunk
-	// lenCache memoizes the last chunk's array: hot scoring walks
-	// doc-sorted postings, so consecutive lookups almost always hit the
-	// same chunk and skip the map entirely. The cache names a backing
-	// array, and every mutation writes through that same backing (appends
-	// only ever extend it), so a cached probe can never observe a torn
-	// value — at worst a grown array serves one slow map fallback.
-	lenCacheOK   bool
-	lenCacheKey  uint32
-	lenCacheArr  []uint32
-	lenCacheBase uint64
 	// minDocLen is the shortest length ever noted. Removals can only
 	// leave it stale-low, which keeps block score upper bounds valid
 	// (conservative); clearing every document re-establishes it.
 	minDocLen uint32
+
+	// hotScratch caches one warm queryScratch per Index for deterministic
+	// zero-allocation steady-state queries (including across GC cycles and
+	// under -race where sync.Pool drops puts); concurrent readers beyond 1
+	// use the per-P queryScratchPool with zero lock contention.
+	hotScratch atomic.Pointer[queryScratch]
+}
+
+// queryScratch holds per-query mutable staging buffers pooled via
+// queryScratchPool so concurrent readers under Index.mu.RLock execute with
+// zero lock contention and zero steady-state heap allocations.
+type queryScratch struct {
+	scratchS        []Scored
+	scoreTF         []float64
+	scoreDL         []float64
+	scoreOut        []float64
+	topHeap         []Scored
+	andKeep         []DocID
+	andSums         []float64
+	andDL           []float64
+	andPTF          []float64
+	andPDL          []float64
+	andKids         []Query
+	andOther        []DocID
+	andPos          []int
+	andPoss         [][]int
+	decIDs          []DocID
+	decPos          []uint32
+	blk             [sealedBlkCacheEntries]sealedBlkCache
+	blkVictim       uint64
+	termLists       []*postings
+	wandCurs        []wandCursor
+	matchKeep       []DocID
+	matchCands      []DocID
+	matchSlotLists  [][]uint32
+	matchChainSlots []uint32
+	matchPosStage   []uint32
+	matchOther      []DocID
+	missSrc         *sealedPostings
+	missBlk         int
+	// Per-query memoized length chunk cache (race-free under RLock).
+	lenCacheOK   bool
+	lenCacheKey  uint32
+	lenCacheArr  []uint32
+	lenCacheBase uint64
+}
+
+var queryScratchPool = sync.Pool{
+	New: func() any { return new(queryScratch) },
+}
+
+func (ix *Index) getQueryScratch() *queryScratch {
+	if ix.hotScratch.Load() != nil {
+		if sc := ix.hotScratch.Swap(nil); sc != nil {
+			return sc
+		}
+	}
+	return queryScratchPool.Get().(*queryScratch)
+}
+
+func (ix *Index) putQueryScratch(sc *queryScratch) {
+	// Clear pointer-bearing fields so pooled scratch never pins old Indexes
+	// or posting lists across GC cycles.
+	sc.lenCacheOK = false
+	sc.lenCacheArr = nil
+	sc.missSrc = nil
+	for i := range sc.blk {
+		sc.blk[i].src = nil
+	}
+	if len(sc.termLists) > 0 {
+		clear(sc.termLists)
+		sc.termLists = sc.termLists[:0]
+	}
+	if len(sc.andKids) > 0 {
+		clear(sc.andKids)
+		sc.andKids = sc.andKids[:0]
+	}
+	if len(sc.andPoss) > 0 {
+		clear(sc.andPoss)
+		sc.andPoss = sc.andPoss[:0]
+	}
+	if len(sc.matchSlotLists) > 0 {
+		clear(sc.matchSlotLists)
+		sc.matchSlotLists = sc.matchSlotLists[:0]
+	}
+	if cap(sc.wandCurs) > 0 {
+		clear(sc.wandCurs[:cap(sc.wandCurs)])
+		sc.wandCurs = sc.wandCurs[:0]
+	}
+	if ix.hotScratch.Load() == nil && ix.hotScratch.CompareAndSwap(nil, sc) {
+		return
+	}
+	queryScratchPool.Put(sc)
+}
+
+// rlockSorted acquires a shared read lock on ix, ensuring all posting lists
+// are sorted. In steady state (ix.sorted == true, including all sealed
+// indexes) this takes only RLock with zero exclusive-lock contention.
+func (ix *Index) rlockSorted() {
+	ix.mu.RLock()
+	if ix.sorted {
+		return
+	}
+	for !ix.sorted {
+		ix.mu.RUnlock()
+		ix.mu.Lock()
+		ix.ensureSorted()
+		ix.mu.Unlock()
+		ix.mu.RLock()
+	}
 }
 
 // docLenChunk is one dense length run: slots base..base+len(arr)-1.
@@ -180,28 +220,37 @@ func (ix *Index) noteDocLength(id DocID, length uint32) {
 		c.arr[d] = length
 	} else if d == uint64(len(c.arr)) {
 		c.arr = append(c.arr, length)
-		if ix.lenCacheOK && ix.lenCacheKey == key {
-			ix.lenCacheArr = c.arr
-		}
 	}
 }
 
-// docLength returns id's length: one cached array probe while scoring
-// walks a chunk run, one map probe at each chunk crossing, and the docs
-// map for ids no dense run covers.
+// docLength returns id's length without mutating Index (safe under RLock).
 func (ix *Index) docLength(id DocID) uint32 {
 	key := uint32(uint64(id) >> 32)
 	slot := uint64(id) & 0xffffffff
-	if ix.lenCacheOK && ix.lenCacheKey == key {
-		if d := slot - ix.lenCacheBase; d < uint64(len(ix.lenCacheArr)) {
-			return ix.lenCacheArr[d]
+	if c := ix.docLens[key]; c != nil {
+		if d := slot - c.base; d < uint64(len(c.arr)) {
+			return c.arr[d]
+		}
+	}
+	return ix.docs[id].length
+}
+
+// docLength returns id's length using per-query chunk memoization: one cached
+// array probe while scoring walks a chunk run, one map probe at each chunk
+// crossing, and the docs map for ids no dense run covers.
+func (sc *queryScratch) docLength(ix *Index, id DocID) uint32 {
+	key := uint32(uint64(id) >> 32)
+	slot := uint64(id) & 0xffffffff
+	if sc.lenCacheOK && sc.lenCacheKey == key {
+		if d := slot - sc.lenCacheBase; d < uint64(len(sc.lenCacheArr)) {
+			return sc.lenCacheArr[d]
 		}
 	}
 	if c := ix.docLens[key]; c != nil {
-		ix.lenCacheOK = true
-		ix.lenCacheKey = key
-		ix.lenCacheArr = c.arr
-		ix.lenCacheBase = c.base
+		sc.lenCacheOK = true
+		sc.lenCacheKey = key
+		sc.lenCacheArr = c.arr
+		sc.lenCacheBase = c.base
 		if d := slot - c.base; d < uint64(len(c.arr)) {
 			return c.arr[d]
 		}
@@ -246,8 +295,8 @@ func NewIndex() *Index {
 
 // Docs returns the number of indexed documents.
 func (ix *Index) Docs() int {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
 	return ix.nDocs
 }
 
@@ -257,9 +306,8 @@ func (ix *Index) Docs() int {
 // terms touched by the mutation, leaving ix and all untouched sealed lists
 // unmodified and safe for concurrent readers.
 func (ix *Index) Clone() *Index {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.ensureSorted()
+	ix.rlockSorted()
+	defer ix.mu.RUnlock()
 	cp := &Index{
 		docs:      make(map[DocID]docMeta, len(ix.docs)),
 		post:      make(map[uint64]*postings, len(ix.post)),
@@ -503,7 +551,7 @@ func (ix *Index) Seal() {
 		// Adopt the packed form only when it shrinks: the block
 		// directory costs ~52 bytes, so rare-term lists stay open.
 		// Compression never regresses space, by construction.
-		if s := sealPostings(p); s != nil && s.sealedBytes() < openBytesOf(p) {
+		if s := sealPostingsWithLens(p, ix); s != nil && s.sealedBytes() < openBytesOf(p) {
 			p.sealed = s
 			p.ids, p.off, p.pos = nil, nil, nil
 		}

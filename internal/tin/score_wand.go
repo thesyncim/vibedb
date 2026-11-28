@@ -58,14 +58,21 @@ type wandCursor struct {
 	kidIdx int   // original query-kid order for bit-identical multi-shard sums
 }
 
-// scoreOrTopK routes an all-term OR through WAND under the index's own
-// corpus statistics, mirroring scoreAndTopK.
+// scoreOrTopK is a convenience wrapper for tests calling WAND directly.
 func (ix *Index) scoreOrTopK(q Query, topK int, out []Scored) ([]Scored, bool) {
+	sc := ix.getQueryScratch()
+	defer ix.putQueryScratch(sc)
+	return ix.scoreOrTopKWithScratch(sc, q, topK, out)
+}
+
+// scoreOrTopKWithScratch routes an all-term OR through WAND under the index's
+// own corpus statistics, mirroring scoreAndTopK.
+func (ix *Index) scoreOrTopKWithScratch(sc *queryScratch, q Query, topK int, out []Scored) ([]Scored, bool) {
 	kids := q.Kids
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, false
 	}
-	return ix.scoreOrWandTopK(kids, q.boostOf(), topK, out, ix.nDocs,
+	return ix.scoreOrWandTopK(sc, kids, q.boostOf(), topK, out, ix.nDocs,
 		float64(ix.tokens)/float64(max(ix.nDocs, 1)), func(term uint64) int {
 			if p := ix.post[term]; p != nil {
 				return p.docCount()
@@ -78,20 +85,20 @@ func (ix *Index) scoreOrTopK(q Query, topK int, out []Scored) ([]Scored, bool) {
 // reporting false when the shape or selectivity favors streaming:
 // unexpanded term kids only, topK > 0, and the pre-gate must pass. df is
 // the shared view's document frequency (global for one index).
-func (ix *Index) scoreOrWandTopK(kids []Query, boost float64, topK int, out []Scored,
+func (ix *Index) scoreOrWandTopK(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
-	return ix.scoreOrWandTopKImpl(kids, boost, topK, out, nDocs, avg, df, true)
+	return ix.scoreOrWandTopKImpl(sc, kids, boost, topK, out, nDocs, avg, df, true)
 }
 
 // scoreOrWandTopKAlways runs Block-Max WAND unconditionally for all-term ORs
 // under caller-supplied global corpus statistics (used by distributed shard
 // search so no shard ever declines a valid all-term OR).
-func (ix *Index) scoreOrWandTopKAlways(kids []Query, boost float64, topK int, out []Scored,
+func (ix *Index) scoreOrWandTopKAlways(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
-	return ix.scoreOrWandTopKImpl(kids, boost, topK, out, nDocs, avg, df, false)
+	return ix.scoreOrWandTopKImpl(sc, kids, boost, topK, out, nDocs, avg, df, false)
 }
 
-func (ix *Index) scoreOrWandTopKImpl(kids []Query, boost float64, topK int, out []Scored,
+func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int, gate bool) ([]Scored, bool) {
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, false
@@ -115,18 +122,18 @@ func (ix *Index) scoreOrWandTopKImpl(kids []Query, boost float64, topK int, out 
 	if gate && total > wandGateMinDocs && smallest*present > total/wandGatePre {
 		return out, false
 	}
-	curs := ix.wandCurs[:0]
+	curs := sc.wandCurs[:0]
 	for ki, k := range kids {
 		p := ix.post[k.Term]
 		if p == nil || p.docCount() == 0 {
 			continue
 		}
 		c := wandCursor{p: p, idfV: idf(nDocs, df(k.Term)), avg: avg, boost: k.boostOf(), kidIdx: ki}
-		ix.wandEnter(&c)
+		ix.wandEnter(sc, &c)
 		curs = append(curs, c)
 	}
-	ix.wandCurs = curs[:0]
-	h := ix.topHeap[:0]
+	sc.wandCurs = curs[:0]
+	h := sc.topHeap[:0]
 	for {
 		// Cursors stay sorted by (doc ASC, kidIdx ASC): equal docs always
 		// sum in original query-kid order regardless of prior cursor motion,
@@ -188,7 +195,7 @@ func (ix *Index) scoreOrWandTopKImpl(kids []Query, boost float64, topK int, out 
 					if curs[i].doc >= target {
 						break
 					}
-					ix.wandAdvance(&curs[i], target)
+					ix.wandAdvance(sc, &curs[i], target)
 				}
 				continue
 			}
@@ -196,11 +203,11 @@ func (ix *Index) scoreOrWandTopKImpl(kids []Query, boost float64, topK int, out 
 		if curs[0].doc == pivot {
 			// Candidate: every cursor at the pivot contributes its
 			// exact kid score; the document length probes once.
-			dl := float64(ix.docLength(pivot))
+			dl := float64(sc.docLength(ix, pivot))
 			sum := 0.0
 			i := 0
 			for i < len(curs) && curs[i].doc == pivot {
-				sum += bm25One(curs[i].idfV, avg, curs[i].boost, ix.wandFreq(&curs[i]), dl)
+				sum += bm25One(curs[i].idfV, avg, curs[i].boost, ix.wandFreq(sc, &curs[i]), dl)
 				i++
 			}
 			c := Scored{Doc: pivot, Score: sum * boost}
@@ -208,7 +215,7 @@ func (ix *Index) scoreOrWandTopKImpl(kids []Query, boost float64, topK int, out 
 				h = heapPush(h, topK, c)
 			}
 			for j := 0; j < i; j++ {
-				ix.wandAdvance(&curs[j], pivot+1)
+				ix.wandAdvance(sc, &curs[j], pivot+1)
 			}
 		} else {
 			// Never skip past a cursor's current block boundary without
@@ -223,11 +230,11 @@ func (ix *Index) scoreOrWandTopKImpl(kids []Query, boost float64, topK int, out 
 				if curs[i].doc >= target {
 					break
 				}
-				ix.wandAdvance(&curs[i], target)
+				ix.wandAdvance(sc, &curs[i], target)
 			}
 		}
 	}
-	ix.topHeap = h[:0]
+	sc.topHeap = h[:0]
 	sortScored(h)
 	return append(out, h...), true
 }
@@ -248,7 +255,7 @@ func wandSealedBlkEnd(s *sealedPostings, blk int) DocID {
 }
 
 // wandEnter positions a cursor at its first row and bounds that block.
-func (ix *Index) wandEnter(c *wandCursor) {
+func (ix *Index) wandEnter(sc *queryScratch, c *wandCursor) {
 	p := c.p
 	if p.sealed == nil {
 		c.idx, c.blk = 0, 0
@@ -259,21 +266,17 @@ func (ix *Index) wandEnter(c *wandCursor) {
 			return
 		}
 		c.doc = p.ids[0]
-		c.ub = ix.wandOpenBound(c)
+		c.ub = ix.wandOpenBound(sc, c)
 		c.blkEnd = wandOpenBlkEnd(p, 0)
 		return
 	}
 	s := p.sealed
 	c.blk, c.wrow = 0, 0
-	for c.blk < len(s.blk) {
-		ids, _, _ := ix.sealedBlock(s, c.blk)
-		if len(ids) > 0 {
-			c.doc = ids[0]
-			c.ub = ix.wandSealedBound(c, ids)
-			c.blkEnd = wandSealedBlkEnd(s, c.blk)
-			return
-		}
-		c.blk++
+	if len(s.blk) > 0 {
+		c.doc = DocID(s.first[0])
+		c.ub = ix.wandSealedBound(c)
+		c.blkEnd = wandSealedBlkEnd(s, 0)
+		return
 	}
 	c.doc = wandExhausted
 	c.ub = 0
@@ -282,7 +285,7 @@ func (ix *Index) wandEnter(c *wandCursor) {
 
 // wandOpenBound bounds the cursor's current 128-row block: peak offset
 // delta over minimum probed length, through the shared blockBound.
-func (ix *Index) wandOpenBound(c *wandCursor) float64 {
+func (ix *Index) wandOpenBound(sc *queryScratch, c *wandCursor) float64 {
 	p := c.p
 	b0 := c.blk * sealedBlockRows
 	b1 := b0 + sealedBlockRows
@@ -294,32 +297,28 @@ func (ix *Index) wandOpenBound(c *wandCursor) float64 {
 		if f := p.off[i+1] - p.off[i]; f > maxTF {
 			maxTF = f
 		}
-		if d := ix.docLength(p.ids[i]); minLen == 0 || d < minLen {
+		if d := sc.docLength(ix, p.ids[i]); minLen == 0 || d < minLen {
 			minLen = d
 		}
 	}
 	return blockBound(c.idfV, c.avg, c.boost, float64(maxTF), minLen)
 }
 
-// wandSealedBound bounds the cursor's current sealed block over its
-// decoded ids: the count width caps every frequency for free, lengths
-// probe per row. ids is this block's just-decoded array, consumed
-// immediately under the no-hold rule.
-func (ix *Index) wandSealedBound(c *wandCursor, ids []DocID) float64 {
-	s := c.p.sealed
-	maxTF := float64(uint64(1)<<s.blk[c.blk].cntW - 1)
-	minLen := uint32(0)
-	for _, id := range ids {
-		if d := ix.docLength(id); minLen == 0 || d < minLen {
-			minLen = d
-		}
+// wandSealedBound bounds the cursor's current sealed block in O(1) using the
+// exact (maxTF, minDocLen) recorded at seal time — zero docID unpacking and
+// zero docLength probes.
+func (ix *Index) wandSealedBound(c *wandCursor) float64 {
+	bl := &c.p.sealed.blk[c.blk]
+	minLen := bl.minDocLen
+	if minLen == 0 {
+		minLen = ix.minDocLen
 	}
-	return blockBound(c.idfV, c.avg, c.boost, maxTF, minLen)
+	return blockBound(c.idfV, c.avg, c.boost, float64(bl.maxTF), minLen)
 }
 
 // wandAdvance moves a cursor to the first document at or past target,
 // rebounding on block changes. Forward-only, like the traversal.
-func (ix *Index) wandAdvance(c *wandCursor, target DocID) {
+func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 	p := c.p
 	if p.sealed == nil {
 		lo, hi := c.idx, len(p.ids)
@@ -341,7 +340,7 @@ func (ix *Index) wandAdvance(c *wandCursor, target DocID) {
 		c.doc = p.ids[lo]
 		if nb := lo / sealedBlockRows; nb != c.blk {
 			c.blk = nb
-			c.ub = ix.wandOpenBound(c)
+			c.ub = ix.wandOpenBound(sc, c)
 			c.blkEnd = wandOpenBlkEnd(p, nb)
 		}
 		return
@@ -361,12 +360,29 @@ func (ix *Index) wandAdvance(c *wandCursor, target DocID) {
 		}
 		c.blk = lo - 1
 		c.wrow = 0
-		ids, _, _ := ix.sealedBlock(s, c.blk)
-		c.ub = ix.wandSealedBound(c, ids)
+		c.ub = ix.wandSealedBound(c)
 		c.blkEnd = wandSealedBlkEnd(s, c.blk)
+		if first := DocID(s.first[c.blk]); first == target {
+			c.doc = first
+			return
+		}
 	}
-	for {
-		ids, _, _ := ix.sealedBlock(s, c.blk)
+	bl := &s.blk[c.blk]
+	if bl.idW == 0 {
+		// Contiguous block: O(1) arithmetic seek with zero unpacking.
+		first := DocID(s.first[c.blk])
+		if target <= first {
+			c.wrow = 0
+			c.doc = first
+			return
+		}
+		if uint64(target-first) < uint64(bl.rows) {
+			c.wrow = int(target - first)
+			c.doc = target
+			return
+		}
+	} else {
+		ids, _, _ := ix.sealedBlock(sc, s, c.blk)
 		lo, hi := c.wrow, len(ids)
 		for lo < hi {
 			m := lo + (hi-lo)/2
@@ -381,31 +397,34 @@ func (ix *Index) wandAdvance(c *wandCursor, target DocID) {
 			c.doc = ids[lo]
 			return
 		}
-		c.blk++
-		c.wrow = 0
-		if c.blk >= len(s.blk) {
-			c.doc = wandExhausted
-			c.ub = 0
-			c.blkEnd = wandExhausted
-			return
-		}
-		ids, _, _ = ix.sealedBlock(s, c.blk)
-		if len(ids) == 0 {
-			continue
-		}
-		c.doc = ids[0]
-		c.ub = ix.wandSealedBound(c, ids)
-		c.blkEnd = wandSealedBlkEnd(s, c.blk)
 	}
+	// Target fell past the end of c.blk; since s.first[c.blk+1] > target,
+	// the next block's first doc is guaranteed >= target with zero unpacking.
+	c.blk++
+	c.wrow = 0
+	if c.blk >= len(s.blk) {
+		c.doc = wandExhausted
+		c.ub = 0
+		c.blkEnd = wandExhausted
+		return
+	}
+	c.doc = DocID(s.first[c.blk])
+	c.ub = ix.wandSealedBound(c)
+	c.blkEnd = wandSealedBlkEnd(s, c.blk)
 }
 
 // wandFreq reads a cursor's frequency at its current document: the
-// offset delta on open lists, the decoded count on sealed ones.
-func (ix *Index) wandFreq(c *wandCursor) float64 {
+// offset delta on open lists, 1 immediately on cntW==0 sealed blocks,
+// or the decoded count on variable-TF sealed blocks.
+func (ix *Index) wandFreq(sc *queryScratch, c *wandCursor) float64 {
 	p := c.p
 	if p.sealed == nil {
 		return float64(p.off[c.idx+1] - p.off[c.idx])
 	}
-	_, cnt, _ := ix.sealedBlock(p.sealed, c.blk)
+	s := p.sealed
+	if s.blk[c.blk].cntW == 0 {
+		return 1
+	}
+	_, cnt, _ := ix.sealedBlock(sc, s, c.blk)
 	return float64(cnt[c.wrow])
 }
