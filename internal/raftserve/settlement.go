@@ -75,7 +75,10 @@ type appliedBatchView interface {
 // published range. Replay entries without a local waiter are accepted. All
 // matched attempts become visible together after the complete range validates.
 func (registry *Registry) SettleAppliedBatch(batch raftmember.AppliedBatch) error {
-	return settleAppliedBatch(registry, batch)
+	if registry == nil {
+		return ErrRegistryClosed
+	}
+	return settleAppliedBatch(registry.shardForGroup(batch.Group()), batch)
 }
 
 func (registry *Registry) settleOwnedAppliedBatch(
@@ -113,6 +116,7 @@ func settleAppliedBatchWithOwner[Batch appliedBatchView](
 	if registry == nil {
 		return ErrRegistryClosed
 	}
+	registry = registry.shardForGroup(batch.Group())
 	registry.settleMu.Lock()
 	defer registry.settleMu.Unlock()
 	if err := validateBatchSource(batch); err != nil {

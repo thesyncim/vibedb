@@ -61,9 +61,9 @@ func TestStartReclaimDeadPrefixReturnsBeforePhysicalCleanup(t *testing.T) {
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		e.writeMu.Lock()
+		e.metaMu.Lock()
 		done, cleanupErr := e.cleanupTicket == nil && e.log.metadata.slot.ReclaimPhase == reclaimNone, e.cleanupErr
-		e.writeMu.Unlock()
+		e.metaMu.Unlock()
 		if cleanupErr != nil {
 			t.Fatal(cleanupErr)
 		}
@@ -125,9 +125,9 @@ func TestAsyncReclaimDetachesReadersAndAllowsRotation(t *testing.T) {
 		held.Close()
 		t.Fatal("reclaim did not create a cleaner ticket")
 	}
-	e.writeMu.Lock()
+	e.metaMu.Lock()
 	slot, state := e.log.metadata.slot, e.log.state
-	e.writeMu.Unlock()
+	e.metaMu.Unlock()
 	if slot.ReclaimPhase != reclaimDurable || state.AnchorID != removed[1].ID {
 		held.Close()
 		t.Fatalf("logical cut not installed: slot=%+v state=%+v", slot, state)
@@ -292,9 +292,9 @@ func TestReclaimEntryPointsShareUnifiedCleanupPath(t *testing.T) {
 					}
 				}
 			}
-			e.writeMu.Lock()
+			e.metaMu.Lock()
 			slot, state := e.log.metadata.slot, e.log.state
-			e.writeMu.Unlock()
+			e.metaMu.Unlock()
 			if slot.ReclaimPhase != reclaimNone || slot.RetiredCount != 0 || state.AnchorID != removed[1].ID {
 				t.Fatalf("cleanup outcome=%+v state=%+v", slot, state)
 			}
