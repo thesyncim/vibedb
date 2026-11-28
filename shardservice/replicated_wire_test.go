@@ -1456,3 +1456,291 @@ func encodeUncheckedReplicatedResponse(t testing.TB, response *ReplicatedRespons
 	}
 	return encoded.Bytes()
 }
+
+func TestEncodeReplicatedResponseDirectSQLResultMatchesCanonical(t *testing.T) {
+	state := replicatedWireState(testReplicatedServingState())
+	cases := []struct {
+		name string
+		sql  *ShardResponse
+	}{
+		{
+			name: "rows",
+			sql: RowsResponse(
+				[]Column{
+					{Name: "very_long_column_name_exceeding_default_heuristic_width", TypeOID: pgOIDJSON},
+					{Name: "note", TypeOID: pgOIDJSON},
+				},
+				[][]Cell{
+					{{Bytes: []byte("1")}, {Bytes: []byte(`"alpha"`)}},
+					{{Bytes: []byte("2")}, {Null: true}},
+				},
+			),
+		},
+		{
+			name: "error",
+			sql:  NewErrorResponse(ErrorMalformedRequest, "bad sql syntax"),
+		},
+	}
+	var reused FrameEncoder
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var inner bytes.Buffer
+			if err := EncodeResponse(&inner, tc.sql); err != nil {
+				t.Fatal(err)
+			}
+			wantResp := &ReplicatedResponse{
+				Kind:        ReplicatedQueryResult,
+				HasState:    true,
+				State:       state,
+				ReadApplied: state.Applied,
+				Value:       inner.Bytes(),
+			}
+			var want bytes.Buffer
+			if err := EncodeReplicatedResponse(&want, wantResp); err != nil {
+				t.Fatal(err)
+			}
+			directResp := &ReplicatedResponse{
+				Kind:        ReplicatedQueryResult,
+				HasState:    true,
+				State:       state,
+				ReadApplied: state.Applied,
+				sqlResult:   tc.sql,
+			}
+			var got bytes.Buffer
+			if err := reused.EncodeReplicatedResponse(&got, directResp); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Fatalf("direct sqlResult encoding mismatch: got %d bytes want %d bytes", got.Len(), want.Len())
+			}
+			if directResp.sqlResult != tc.sql || len(directResp.Value) != 0 {
+				t.Fatal("EncodeReplicatedResponse mutated caller response")
+			}
+			// Warm FrameEncoder must emit 0 allocations for direct sqlResult encoding.
+			allocs := testing.AllocsPerRun(50, func() {
+				if err := reused.EncodeReplicatedResponse(io.Discard, directResp); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("warm FrameEncoder.EncodeReplicatedResponse(sqlResult) allocs = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestReadReplicatedRequestFrameReusedBufferOwnershipAndScrub(t *testing.T) {
+	fence := testReplicatedFence()
+	authority := serviceauthz.Authority{Node: rafttransport.NodeID{1}, Generation: 1}
+	proposeReq := &ReplicatedRequest{
+		Operation:  ReplicatedPropose,
+		Authority:  authority,
+		Capability: serviceauthz.CapabilityDataWrite,
+		Fence:      fence,
+		Command:    testReplicatedCommandValue(t, fence, []byte("owned-command-payload")),
+	}
+	var proposeWire bytes.Buffer
+	if err := EncodeReplicatedRequest(&proposeWire, proposeReq); err != nil {
+		t.Fatal(err)
+	}
+	readBuf := make([]byte, 0, 4096)
+	decoded, body, fromScratch, _, err := decodeReplicatedRequestInto(
+		bytes.NewReader(proposeWire.Bytes()), nil, readBuf, true,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fromScratch {
+		t.Fatal("expected small proposal to reuse provided readBuf")
+	}
+	// Scrubbing body (as serveReplicatedConn does after RPC) must not corrupt
+	// the detached proposal command.
+	clear(body)
+	if !bytes.Equal(decoded.Command, proposeReq.Command) || cap(decoded.Command) != len(decoded.Command) {
+		t.Fatalf("proposal command corrupted or unclipped after readBuf scrub: len=%d cap=%d", len(decoded.Command), cap(decoded.Command))
+	}
+
+	// Standalone DecodeReplicatedRequest must also detach payloads from pooled
+	// scratch so back-to-back decodes never alias.
+	readReqA := &ReplicatedRequest{
+		Operation:      ReplicatedReadLeader,
+		Authority:      authority,
+		Capability:     serviceauthz.CapabilityDataRead,
+		Fence:          fence,
+		Relation:       1,
+		Key:            []byte("key-alpha-1111"),
+		MinimumApplied: 1,
+		MaxValueBytes:  1024,
+	}
+	readReqB := &ReplicatedRequest{
+		Operation:      ReplicatedReadLeader,
+		Authority:      authority,
+		Capability:     serviceauthz.CapabilityDataRead,
+		Fence:          fence,
+		Relation:       1,
+		Key:            []byte("key-bravo-2222"),
+		MinimumApplied: 1,
+		MaxValueBytes:  1024,
+	}
+	var wireA, wireB bytes.Buffer
+	if err := EncodeReplicatedRequest(&wireA, readReqA); err != nil {
+		t.Fatal(err)
+	}
+	if err := EncodeReplicatedRequest(&wireB, readReqB); err != nil {
+		t.Fatal(err)
+	}
+	gotA, err := DecodeReplicatedRequest(bytes.NewReader(wireA.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotB, err := DecodeReplicatedRequest(bytes.NewReader(wireB.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotA.Key, readReqA.Key) || !bytes.Equal(gotB.Key, readReqB.Key) {
+		t.Fatalf("standalone decode aliased pooled scratch: A=%q B=%q", gotA.Key, gotB.Key)
+	}
+
+	// Empty slice fields (such as ReplicatedMembership.Command) must normalize
+	// to nil so they never pin a pooled scratch backing array.
+	memberReq := &ReplicatedRequest{
+		Operation:  ReplicatedMembership,
+		Authority:  authority,
+		Capability: serviceauthz.CapabilityMembership,
+		Fence:      fence,
+		Membership: ReplicatedMembershipRequest{
+			Kind:                      raftservice.MembershipPromoteVoter,
+			TransitionID:              [16]byte{1, 2, 3},
+			MetadataEpoch:             7,
+			CatalogGeneration:         1,
+			ExpectedReplicaSetVersion: 2,
+			SourceMember:              fence.MemberID,
+			TargetMember:              fence.MemberID + 1,
+		},
+	}
+	var memberWire bytes.Buffer
+	if err := EncodeReplicatedRequest(&memberWire, memberReq); err != nil {
+		t.Fatal(err)
+	}
+	gotMember, err := DecodeReplicatedRequest(bytes.NewReader(memberWire.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotMember.Command != nil || gotMember.Key != nil || gotMember.BatchRead != nil || gotMember.Query != nil {
+		t.Fatalf("expected nil empty slices on decoded membership request, got Command=%v", gotMember.Command != nil)
+	}
+
+	// Reusable connection readBuf should grow geometrically up to
+	// maxFrameArenaBytes when requests increase in size, rather than
+	// reallocating exact size on every slightly larger frame.
+	var connBuf []byte
+	for _, payloadLen := range []int{64, 5000, 5100, 9000} {
+		req := &ReplicatedRequest{
+			Operation:  ReplicatedPropose,
+			Authority:  authority,
+			Capability: serviceauthz.CapabilityDataWrite,
+			Fence:      fence,
+			Command:    testReplicatedCommandValue(t, fence, bytes.Repeat([]byte{'c'}, payloadLen)),
+		}
+		var wire bytes.Buffer
+		if err := EncodeReplicatedRequest(&wire, req); err != nil {
+			t.Fatal(err)
+		}
+		got, body, fromScratch, _, err := decodeReplicatedRequestInto(
+			bytes.NewReader(wire.Bytes()), nil, connBuf, true,
+		)
+		if err != nil {
+			t.Fatalf("payloadLen=%d decode err=%v", payloadLen, err)
+		}
+		if payloadLen == 5100 && !fromScratch {
+			t.Fatalf("payloadLen=%d expected geometric capacity headroom to reuse connBuf (cap=%d)", payloadLen, cap(connBuf))
+		}
+		clear(body)
+		if !bytes.Equal(got.Command, req.Command) || cap(got.Command) != len(got.Command) {
+			t.Fatalf("payloadLen=%d command mismatch after body scrub", payloadLen)
+		}
+		if cap(body) <= maxFrameArenaBytes {
+			connBuf = body[:0]
+		}
+	}
+}
+
+func BenchmarkEncodeReplicatedResponseSQLResult(b *testing.B) {
+	state := replicatedWireState(testReplicatedServingState())
+	rows := make([][]Cell, 32)
+	for i := range rows {
+		rows[i] = []Cell{
+			{Bytes: []byte(`"key-00000001"`)},
+			{Bytes: []byte("42")},
+		}
+	}
+	sqlResp := RowsResponse([]Column{
+		{Name: "id", TypeOID: pgOIDJSON},
+		{Name: "score", TypeOID: pgOIDJSON},
+	}, rows)
+	response := &ReplicatedResponse{
+		Kind:        ReplicatedQueryResult,
+		HasState:    true,
+		State:       state,
+		ReadApplied: state.Applied,
+		sqlResult:   sqlResp,
+	}
+	var enc FrameEncoder
+	if err := enc.EncodeReplicatedResponse(io.Discard, response); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := enc.EncodeReplicatedResponse(io.Discard, response); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkReadReplicatedRequestFrame(b *testing.B) {
+	fence := testReplicatedFence()
+	authority := serviceauthz.Authority{Node: rafttransport.NodeID{1}, Generation: 1}
+	pointRead := &ReplicatedRequest{
+		Operation:      ReplicatedReadLeader,
+		Authority:      authority,
+		Capability:     serviceauthz.CapabilityDataRead,
+		Fence:          fence,
+		Relation:       1,
+		Key:            []byte("point-key"),
+		MinimumApplied: 1,
+		MaxValueBytes:  4096,
+	}
+	var wire bytes.Buffer
+	if err := EncodeReplicatedRequest(&wire, pointRead); err != nil {
+		b.Fatal(err)
+	}
+	raw := wire.Bytes()
+
+	b.Run("reused_readbuf", func(b *testing.B) {
+		var reader bytes.Reader
+		readBuf := make([]byte, 0, 4096)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reader.Reset(raw)
+			body, _, _, _, err := readReplicatedRequestFrameInto(&reader, nil, readBuf, true)
+			if err != nil {
+				b.Fatal(err)
+			}
+			clear(body)
+		}
+	})
+
+	b.Run("fresh_alloc", func(b *testing.B) {
+		var reader bytes.Reader
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			reader.Reset(raw)
+			if _, _, _, err := readReplicatedRequestFrame(&reader, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
