@@ -1940,6 +1940,113 @@ func (a *ReplicatedApply) RangeSplitCaptureCount() (uint64, error) {
 	return a.database.replicatedCaptureCollection.Len(), nil
 }
 
+// ActiveRangeSplitCapture returns the currently attached split capture when it
+// matches partitioner, nil when no capture is attached, or an error if another
+// capture is active or the apply handle is unusable.
+func (a *ReplicatedApply) ActiveRangeSplitCapture(
+	partitioner *rangesplit.Partitioner,
+) (*rangesplit.SourceCapture, error) {
+	if a == nil || a.database == nil {
+		return nil, ErrReplicatedApplyClosed
+	}
+	if partitioner == nil {
+		return nil, ErrReplicatedApplyMismatch
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return nil, err
+	}
+	attached := a.machine.ActiveTransitionCapture()
+	if attached == nil {
+		return nil, nil
+	}
+	active, ok := attached.(*rangesplit.SourceCapture)
+	if !ok || active == nil || active.PartitionerDigest() != partitioner.Digest() {
+		return nil, replicatedstate.ErrSplitCaptureActivation
+	}
+	return active, nil
+}
+
+// FinishRangeSplitCapture durably finishes and detaches the active split
+// capture at the current applied publication so retired capture records can be
+// reclaimed and subsequent descendant splits or schema captures can attach.
+func (a *ReplicatedApply) FinishRangeSplitCapture(
+	capture *rangesplit.SourceCapture,
+) error {
+	if a == nil || a.database == nil {
+		return ErrReplicatedApplyClosed
+	}
+	if capture == nil {
+		return replicatedstate.ErrTransitionCapture
+	}
+	a.database.mu.Lock()
+	defer a.database.mu.Unlock()
+	if err := a.checkLocked(); err != nil {
+		return err
+	}
+	if err := a.machine.FinishTransitionCaptureAtHead(capture); err != nil {
+		return err
+	}
+	if a.rangeSplitCapture == capture {
+		a.rangeSplitCapture = nil
+	}
+	return nil
+}
+
+// ReclaimRetiredSplitCapture removes one bounded batch of records from the
+// retired split capture collection once the capture is detached and the
+// shard's ownership epoch has advanced past sourceOwnershipEpoch.
+func (a *ReplicatedApply) ReclaimRetiredSplitCapture(
+	header [32]byte,
+	sourceOwnershipEpoch uint64,
+	limit int,
+) (bool, error) {
+	if a == nil || a.database == nil {
+		return false, ErrReplicatedApplyClosed
+	}
+	a.database.mu.Lock()
+	defer a.database.mu.Unlock()
+	if err := a.checkLocked(); err != nil {
+		return false, err
+	}
+	if a.database.replicatedCaptureCollection == nil {
+		return false, ErrReplicatedApplyMismatch
+	}
+	return a.machine.ReclaimRetiredSplitCapture(header, sourceOwnershipEpoch, limit)
+}
+
+// RangeSplitCaptureHeaderDigest verifies the persisted split capture header
+// against partitioner and returns its SHA-256 digest for fenced reclamation.
+func (a *ReplicatedApply) RangeSplitCaptureHeaderDigest(
+	partitioner *rangesplit.Partitioner,
+) ([32]byte, bool, error) {
+	if a == nil || a.database == nil {
+		return [32]byte{}, false, ErrReplicatedApplyClosed
+	}
+	if partitioner == nil {
+		return [32]byte{}, false, ErrReplicatedApplyMismatch
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return [32]byte{}, false, err
+	}
+	if a.database.replicatedCaptureCollection == nil {
+		return [32]byte{}, false, ErrReplicatedApplyMismatch
+	}
+	var zero [8]byte
+	raw, found, err := a.database.replicatedCaptureCollection.AppendRaw(nil, zero[:])
+	if err != nil || !found {
+		return [32]byte{}, false, err
+	}
+	digest, err := partitioner.VerifyCaptureHeaderDigest(raw)
+	if err != nil {
+		return [32]byte{}, false, err
+	}
+	return digest, true, nil
+}
+
 // BuildBundleSnapshotBase captures and certifies the hidden apply image plus
 // every fixed bundle relation at one database-snapshot cut. The certificate is
 // small; the durable member images are transported under its authenticated

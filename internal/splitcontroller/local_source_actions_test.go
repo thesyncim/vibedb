@@ -8,7 +8,13 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	pb "go.etcd.io/raft/v3/raftpb"
+)
+
+var (
+	_ splitSourceRuntime          = (*sqldriver.ReplicatedApply)(nil)
+	_ splitSourceCaptureReclaimer = (*sqldriver.ReplicatedApply)(nil)
 )
 
 func TestLocalSourceActionsRecoverCaptureAndPublishImmutableArtifacts(t *testing.T) {

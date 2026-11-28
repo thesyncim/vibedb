@@ -44,8 +44,13 @@ measure and supply real capacity numbers for realistic workloads.
 
 - Automatic only (no manual split, pause, cancel, or cold-shard merge).
 - Each child consumes a group slot on 3 nodes (64-group manifest ceiling).
-- Cannot split a single hot key or the request-ledger group; globally indexed
-  splits are not yet end-to-end process-qualified.
+- Cannot split a single hot key or the request-ledger group; repeated
+  descendant splits (retained and non-retained children) and unique/non-unique
+  global-index splits with atomic capture retirement and crash/reopen recovery
+  are qualified across `internal/splitcontroller`, `internal/rangesplit`,
+  `internal/replicatedstate`, and `sql/driver`, while multi-process Linux
+  launcher qualification for global-index and descendant splits is the
+  remaining ops step.
 
 ## Source map
 

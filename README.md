@@ -196,11 +196,19 @@ failure models, and operator evidence levels.
 - **Multi-group read cuts & follower reads:** Multi-group scatter-gather reads
   propagate a shared `hlc.ReadCut` snapshot (`internal/hlc`), interactive
   multi-shard transactions (`internal/distributedtxn`) provide HLC global MVCC
-  with 2PC recovery, and `shardservice` admits `ReadStale` closed-timestamp
-  follower reads and causal `ReadSession` reads (live 3-node Raft RF3 follower
-  reads still await `internal/raftservice.Owner` wiring).
-- **Online splits:** Base-relation splits are process-qualified; global-index
-  and repeated descendant splits are not yet end-to-end qualified.
+  with 2PC recovery, and live 3-node Raft RF3 clusters support automatic
+  leader-to-follower closed-timestamp propagation (`internal/raftservice`,
+  `181 ns/op, 0 allocs/op`, quiescent-safe) and zero-alloc `ReadStale` SQL
+  follower reads (`shardservice` + `gateway`, `1,918 ns/op, 0 allocs/op`, with
+  lagging-follower skip and leader fallback) alongside causal `ReadSession`
+  reads.
+- **Online splits:** Base-relation splits are Linux process-qualified
+  (`dev-hot-split.yml`), and repeated descendant splits (retained and
+  non-retained children) plus unique/non-unique global-index splits with atomic
+  capture retirement and crash/reopen recovery are qualified across
+  `internal/splitcontroller`, `internal/rangesplit`, `internal/replicatedstate`,
+  and `sql/driver`; multi-process Linux launcher qualification for global-index
+  and descendant splits is the remaining ops step.
 - **Full-text search:** `tin` FTS streams on-disk postings via `io.ReaderAt`
   `SealedReader` `.tin` sidecars (~93.3% / 14.9× lower Go heap vs full-heap
   hydration, with lazy hydration on mutation); distributed `==>` and global
