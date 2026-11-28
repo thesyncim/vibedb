@@ -1,9 +1,13 @@
 package durable
 
 import (
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
+	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/store"
@@ -160,5 +164,337 @@ func TestDurableTinPersistsAcrossReopenZeroScanAndIncrementalCatchup(t *testing.
 	remaining, _ := filepath.Glob(filepath.Join(dir, "*.tin"))
 	if len(remaining) != 0 {
 		t.Fatalf("DropCollection left .tin sidecar(s) behind: %v", remaining)
+	}
+}
+
+func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
+	dir := t.TempDir()
+	db1, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := testDatabaseOptions()
+	options.Indexes = []store.IndexDefinition{
+		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
+	}
+	docs1, err := db1.CreateCollection("docs", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 800; i++ {
+		var body string
+		switch {
+		case i%40 == 0:
+			body = fmt.Sprintf("luxury vintage timepiece sapphire crystal %04d", i)
+		case i%25 == 0:
+			body = fmt.Sprintf("luxury mechanical timepiece watch %04d", i)
+		case i%17 == 0:
+			body = fmt.Sprintf("sapphire blue gemstone archive %04d", i)
+		default:
+			body = fmt.Sprintf("ordinary archive document filler words %04d", i)
+		}
+		mustPut(t, docs1, fmt.Sprintf("doc-%04d", i), fmt.Sprintf(`{"body":%q}`, body))
+	}
+
+	queries := []string{
+		"luxury",
+		"luxury AND timepiece",
+		"luxury OR sapphire",
+		"time*",
+		`"luxury vintage"`,
+		`"luxury timepiece"~2`,
+	}
+	snap1, err := docs1.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantByQuery := make(map[string][]TinHit, len(queries))
+	for _, q := range queries {
+		hits, err := docs1.TinSearch(snap1, "/body", q, 25)
+		if err != nil {
+			t.Fatalf("initial TinSearch(%q): %v", q, err)
+		}
+		wantByQuery[q] = hits
+	}
+	wantComplex, err := docs1.TinSearch(snap1, "/body", "luxury AND NOT sapphire", 25)
+	if err != nil {
+		t.Fatalf("initial complex TinSearch: %v", err)
+	}
+	if err := snap1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: all supported streaming queries must serve directly from io.ReaderAt
+	// with ZERO posting hydration into Go heap (build.indexes["body_tin"] == nil).
+	db2, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs2, ok := db2.Collection("docs")
+	if !ok {
+		t.Fatal("missing docs collection after reopen")
+	}
+	snap2, err := docs2.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range queries {
+		got, err := docs2.TinSearch(snap2, "/body", q, 25)
+		if err != nil {
+			t.Fatalf("reopened TinSearch(%q): %v", q, err)
+		}
+		want := wantByQuery[q]
+		if len(got) != len(want) {
+			t.Fatalf("reopened %q: len=%d, want %d", q, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].Key != want[i].Key || math.Abs(got[i].Score-want[i].Score) > 1e-12 {
+				t.Fatalf("reopened %q rank %d: got %+v, want %+v", q, i, got[i], want[i])
+			}
+		}
+	}
+
+	// Concurrent -race streaming queries must keep build.indexes["body_tin"] == nil.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 15; iter++ {
+				q := queries[(id+iter)%len(queries)]
+				if _, err := docs2.TinSearch(snap2, "/body", q, 10); err != nil {
+					t.Errorf("concurrent TinSearch(%q): %v", q, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	build, ok := docs2.tinBuilds[snap2.Generation()]
+	if !ok || build == nil {
+		t.Fatal("expected cached tinSnapshotBuild for reopened generation")
+	}
+	if build.readers["body_tin"] == nil {
+		t.Fatal("expected streaming SealedReader to be populated")
+	}
+	if build.indexes["body_tin"] != nil {
+		t.Fatal("expected zero heap hydration (build.indexes[body_tin] == nil) after streaming queries")
+	}
+	if docs2.tinSidecarFile == nil {
+		t.Fatal("expected open sidecar file handle while collection is open")
+	}
+
+	// Complex AND NOT query seamlessly falls back to lazy materialization.
+	gotComplex, err := docs2.TinSearch(snap2, "/body", "luxury AND NOT sapphire", 25)
+	if err != nil {
+		t.Fatalf("reopened complex TinSearch: %v", err)
+	}
+	if len(gotComplex) != len(wantComplex) {
+		t.Fatalf("complex len=%d, want %d", len(gotComplex), len(wantComplex))
+	}
+	for i := range wantComplex {
+		if gotComplex[i].Key != wantComplex[i].Key || math.Abs(gotComplex[i].Score-wantComplex[i].Score) > 1e-12 {
+			t.Fatalf("complex rank %d: got %+v, want %+v", i, gotComplex[i], wantComplex[i])
+		}
+	}
+	if build.indexes["body_tin"] == nil {
+		t.Fatal("expected lazy materialization after complex AND NOT fallback")
+	}
+
+	if err := snap2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if docs2.tinSidecarFile != nil {
+		t.Fatal("expected Collection.Close() to close and clear tinSidecarFile")
+	}
+
+	// Single-bit corruption inside the embedded "tinF" stream must fail closed to a full rebuild.
+	matches, err := filepath.Glob(filepath.Join(dir, "*.tin"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 .tin sidecar, got %v (err=%v)", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)-16] ^= 0x01
+	if err := os.WriteFile(matches[0], raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db3, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db3.Close()
+	docs3, _ := db3.Collection("docs")
+	snap3, err := docs3.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap3.Close()
+	gotAfterCorrupt, err := docs3.TinSearch(snap3, "/body", "luxury", 25)
+	if err != nil {
+		t.Fatalf("TinSearch after 1-bit stream corruption: %v", err)
+	}
+	if len(gotAfterCorrupt) != len(wantByQuery["luxury"]) {
+		t.Fatalf("after 1-bit corruption len=%d, want %d", len(gotAfterCorrupt), len(wantByQuery["luxury"]))
+	}
+	if docs3.tinFullBuilds != 1 {
+		t.Fatalf("expected fallback full build on 1-bit stream corruption, got tinFullBuilds=%d", docs3.tinFullBuilds)
+	}
+}
+
+func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
+	dir := t.TempDir()
+	db1, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := testDatabaseOptions()
+	options.Indexes = []store.IndexDefinition{
+		{Name: "body_tin", Paths: []string{"/body"}, Kind: store.IndexTin},
+	}
+	docs1, err := db1.CreateCollection("docs", options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 64; i++ {
+		if _, err := docs1.Put(
+			[]byte(fmt.Sprintf("doc-%03d", i)),
+			[]byte(fmt.Sprintf(`{"body":"quantum sapphire engine doc %03d"}`, i)),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap1, err := docs1.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := docs1.TinSearch(snap1, "/body", "quantum", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := snap1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Reopen, obtain sidecar-backed base build, derive zero-leaf-change build via
+	// buildTinSnapshotIncremental, and race ensureIndex concurrently on both.
+	db2, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs2, ok := db2.Collection("docs")
+	if !ok {
+		t.Fatal("missing docs collection")
+	}
+	snap2, err := docs2.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseBuild, _, err := docs2.tinBuildForPath(snap2, "/body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseBuild.indexes["body_tin"] != nil {
+		t.Fatal("expected unhydrated sidecar baseBuild")
+	}
+	derived, inc, err := buildTinSnapshotIncremental(snap2, baseBuild, baseBuild.paths)
+	if err != nil || !inc || derived == nil {
+		t.Fatalf("expected zero-leaf incremental share, got inc=%v err=%v", inc, err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if _, err := baseBuild.ensureIndex("body_tin"); err != nil {
+			t.Errorf("baseBuild.ensureIndex: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := derived.ensureIndex("body_tin"); err != nil {
+			t.Errorf("derived.ensureIndex: %v", err)
+		}
+	}()
+	wg.Wait()
+	if err := snap2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Reopen, mutate BEFORE calling TinSearch so the on-disk sidecar is stale
+	// and used as an incremental base; after rebuild, tinSidecarFile must be closed.
+	db3, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs3, _ := db3.Collection("docs")
+	if _, err := docs3.Put([]byte("doc-000"), []byte(`{"body":"updated emerald engine doc 000"}`)); err != nil {
+		t.Fatal(err)
+	}
+	snap3, err := docs3.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits, err := docs3.TinSearch(snap3, "/body", "emerald", 10)
+	if err != nil || len(hits) != 1 || hits[0].Key != "doc-000" {
+		t.Fatalf("stale sidecar incremental TinSearch: hits=%+v err=%v", hits, err)
+	}
+	if docs3.tinSidecarFile != nil {
+		t.Fatal("expected stale tinSidecarFile to be closed immediately after incremental rebuild")
+	}
+	if err := snap3.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db3.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Re-signed sidecar with crafted liveRows = 0xFFFFFFFF must fail closed without OOM/panic.
+	matches, err := filepath.Glob(filepath.Join(dir, "*.tin"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 .tin sidecar, got %v (err=%v)", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaLen := binary.LittleEndian.Uint32(raw[5:9])
+	// liveRows sits at tinSidecarPrefix (9) + storeID (16) + generation (8) = offset 33.
+	binary.LittleEndian.PutUint32(raw[33:37], 0xFFFFFFFF)
+	newCRC := crc32.Checksum(raw[:metaLen], tinSidecarCRCTable)
+	binary.LittleEndian.PutUint32(raw[metaLen:metaLen+tinSidecarCRCSize], newCRC)
+	if err := os.WriteFile(matches[0], raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db4, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db4.Close()
+	docs4, _ := db4.Collection("docs")
+	snap4, err := docs4.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap4.Close()
+	hits4, err := docs4.TinSearch(snap4, "/body", "emerald", 10)
+	if err != nil || len(hits4) != 1 || hits4[0].Key != "doc-000" {
+		t.Fatalf("TinSearch after crafted liveRows: hits=%+v err=%v", hits4, err)
+	}
+	if docs4.tinFullBuilds != 1 {
+		t.Fatalf("expected fallback full build on crafted liveRows, got tinFullBuilds=%d", docs4.tinFullBuilds)
 	}
 }

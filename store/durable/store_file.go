@@ -146,6 +146,7 @@ type Collection struct {
 	tinMu                sync.Mutex
 	tinBuilds            map[uint64]*tinSnapshotBuild
 	tinSidecarPath       string
+	tinSidecarFile       *os.File
 	tinSidecarLoaded     bool
 	tinFullBuilds        uint64
 	tinIncrementalBuilds uint64

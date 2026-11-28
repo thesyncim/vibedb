@@ -68,6 +68,22 @@ func foldPattern(pat string) string {
 	return string(out)
 }
 
+// dictExpander abstracts the read-only dictionary lookup and expansion surface
+// needed by ParseTINQL so both in-memory Index and on-disk SealedReader share
+// the exact same TINQL parser.
+type dictExpander interface {
+	dictLookup(term uint64) (string, bool)
+	expandWildcard(folded string) ([]uint64, error)
+	expandFuzzy(spell string, prefix, dist int) []uint64
+	expandRange(lo, hi *string) []uint64
+	expandRegexp(re *regexp.Regexp) []uint64
+}
+
+func (ix *Index) dictLookup(term uint64) (string, bool) {
+	spell, ok := ix.dict[term]
+	return spell, ok
+}
+
 // posted reports whether hash has a live posting list.
 func (ix *Index) posted(hash uint64) bool {
 	p := ix.post[hash]

@@ -3,8 +3,10 @@ package tin
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -457,6 +459,11 @@ func TestSealedStreamTopKOrWANDParityAndSkipping(t *testing.T) {
 	}
 }
 
+func resignStreamCRC(b []byte) {
+	c := crc32.Checksum(b[:len(b)-streamCRCSize], streamCRCTable)
+	binary.LittleEndian.PutUint32(b[len(b)-streamCRCSize:], c)
+}
+
 func TestSealedStreamCorruptBlocksAndOffsets(t *testing.T) {
 	ix := NewIndex()
 	for i := 1; i <= 200; i++ {
@@ -474,8 +481,17 @@ func TestSealedStreamCorruptBlocksAndOffsets(t *testing.T) {
 	good := buf.Bytes()
 	hAlpha, _ := FoldTerm("alpha")
 
-	// Locate alpha's term entry in directory.
-	nTerms := binary.LittleEndian.Uint32(good[28:32])
+	// 0. Any single-bit flip anywhere in the file must fail closed on OpenSealedAt via CRC32C.
+	for _, pos := range []int{0, 12, streamHeaderSize + 4, len(good) / 2, len(good) - 8, len(good) - 1} {
+		corrupt := append([]byte(nil), good...)
+		corrupt[pos] ^= 0x01
+		if _, err := OpenSealedAt(bytes.NewReader(corrupt), int64(len(corrupt))); err == nil {
+			t.Fatalf("expected CRC32C rejection for bit-flip at byte %d", pos)
+		}
+	}
+
+	// Locate alpha's term entry in directory (v2 header: nTerms at 32:36, dictOff at 40:48).
+	nTerms := binary.LittleEndian.Uint32(good[32:36])
 	var alphaDirOff int
 	var alphaMetaOff uint64
 	for i := uint32(0); i < nTerms; i++ {
@@ -487,44 +503,48 @@ func TestSealedStreamCorruptBlocksAndOffsets(t *testing.T) {
 		}
 	}
 
-	// 1. OpenSealedAt rejects corrupt termMetaOff / nBlocks.
+	// 1. Even with a re-signed valid CRC32C, OpenSealedAt rejects corrupt termMetaOff / nBlocks.
 	badDir := append([]byte(nil), good...)
 	binary.LittleEndian.PutUint32(badDir[alphaDirOff+20:alphaDirOff+24], 0xFFFFFFFF)
+	resignStreamCRC(badDir)
 	if _, err := OpenSealedAt(bytes.NewReader(badDir), int64(len(badDir))); err == nil {
 		t.Fatal("expected error for huge nBlocks in term directory")
 	}
 
-	// 2. OpenSealedAt rejects non-monotonic dict offsets.
-	dictOff := binary.LittleEndian.Uint64(good[32:40])
+	// 2. Even with a re-signed valid CRC32C, OpenSealedAt rejects non-monotonic dict offsets.
+	dictOff := binary.LittleEndian.Uint64(good[40:48])
 	nDict := binary.LittleEndian.Uint32(good[dictOff : dictOff+4])
 	if nDict >= 2 {
 		badDict := append([]byte(nil), good...)
 		offPos := int(dictOff) + 4 + int(nDict)*8
 		binary.LittleEndian.PutUint32(badDict[offPos+4:offPos+8], 99)
 		binary.LittleEndian.PutUint32(badDict[offPos+8:offPos+12], 1)
+		resignStreamCRC(badDict)
 		if _, err := OpenSealedAt(bytes.NewReader(badDict), int64(len(badDict))); err == nil {
 			t.Fatal("expected error for non-monotonic dict offsets")
 		}
 	}
 
-	// 3. Corrupt block header fields must return errors (never panic).
+	// 3. Corrupt block header fields (even with re-signed file CRC) must return errors (never panic).
 	mutations := []struct {
 		name   string
 		mutate func(b []byte)
 	}{
 		{"rows=0", func(b []byte) { b[alphaMetaOff+8] = 0 }},
 		{"rows=129", func(b []byte) { b[alphaMetaOff+8] = 129 }},
-		{"idW=0", func(b []byte) { b[alphaMetaOff+9] = 0 }},
 		{"idW=33", func(b []byte) { b[alphaMetaOff+9] = 33 }},
-		{"cntW=0", func(b []byte) { b[alphaMetaOff+10] = 0; b[alphaMetaOff+11] = 0 }},
-		{"idsWords=0", func(b []byte) { binary.LittleEndian.PutUint16(b[alphaMetaOff+24:alphaMetaOff+26], 0) }},
-		{"cntsWords=0", func(b []byte) { b[alphaMetaOff+11] = 0; binary.LittleEndian.PutUint16(b[alphaMetaOff+26:alphaMetaOff+28], 0) }},
-		{"payloadRelOff=OOB", func(b []byte) { binary.LittleEndian.PutUint32(b[alphaMetaOff+20:alphaMetaOff+24], 0xFFFFFFF0) }},
+		{"idW=0_nonzero_words", func(b []byte) { b[alphaMetaOff+9] = 0; binary.LittleEndian.PutUint16(b[alphaMetaOff+14:alphaMetaOff+16], 1) }},
+		{"cntW=33", func(b []byte) { b[alphaMetaOff+10] = 33 }},
+		{"cntW=0_nonzero_words", func(b []byte) { b[alphaMetaOff+10] = 0; binary.LittleEndian.PutUint16(b[alphaMetaOff+16:alphaMetaOff+18], 1) }},
+		{"cntsWords=0_with_cntW", func(b []byte) { b[alphaMetaOff+10] = 2; binary.LittleEndian.PutUint16(b[alphaMetaOff+16:alphaMetaOff+18], 0) }},
+		{"payloadRelOff=OOB", func(b []byte) { binary.LittleEndian.PutUint32(b[alphaMetaOff+28:alphaMetaOff+32], 0xFFFFFFF0) }},
+		{"payloadCRC_mismatch", func(b []byte) { b[alphaMetaOff+36] ^= 0xFF }},
 	}
 	for _, tc := range mutations {
 		t.Run(tc.name, func(t *testing.T) {
 			mut := append([]byte(nil), good...)
 			tc.mutate(mut)
+			resignStreamCRC(mut)
 			sr, err := OpenSealedAt(bytes.NewReader(mut), int64(len(mut)))
 			if err != nil {
 				return // rejected at open is also fine
@@ -532,6 +552,309 @@ func TestSealedStreamCorruptBlocksAndOffsets(t *testing.T) {
 			var scratch SealedReadScratch
 			if _, _, err := sr.TopKTerm(hAlpha, 1.0, 10, &scratch, nil); err == nil {
 				t.Fatalf("expected error for corrupt block %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestSealedStreamFullQueryParityConcurrentAndMaterialize(t *testing.T) {
+	ix := NewIndex()
+	docs := []string{
+		"rust systems programming memory safety zero cost abstractions",
+		"golang concurrent systems programming garbage collection channels",
+		"database storage engine btree lsm tree compaction durability",
+		"full text search inverted index bm25 ranking block max wand",
+		"rust database storage engine zero copy io readerat streaming",
+		"systems programming rust memory safety systems programming",
+		"prefixing prefixed prefixer prefix search wildcard matching",
+		"luxury vintage timepiece sapphire crystal mechanical watch",
+		"timepiece luxury vintage watch sapphire",
+		"common filler words repeated common filler words",
+	}
+	for i := 0; i < 600; i++ {
+		text := docs[i%len(docs)]
+		if i%37 == 0 {
+			text += " rareneedle"
+		}
+		if i%73 == 0 {
+			text += " rust systems programming"
+		}
+		ix.Add(DocID(i+1), text)
+	}
+	ix.Seal()
+
+	var buf bytes.Buffer
+	if _, err := WriteSealedStream(ix, &buf); err != nil {
+		t.Fatalf("WriteSealedStream: %v", err)
+	}
+	sr, err := OpenSealedAt(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("OpenSealedAt: %v", err)
+	}
+	if !sr.HasPositions() {
+		t.Fatal("expected HasPositions() == true")
+	}
+
+	// Verify O(1) GlobalStats & TermStats & CollectShardStatsFromSealed.
+	docCount, totalTokens := sr.GlobalStats()
+	if docCount != uint64(ix.nDocs) || totalTokens != ix.tokens {
+		t.Fatalf("GlobalStats=(%d,%d), want (%d,%d)", docCount, totalTokens, ix.nDocs, ix.tokens)
+	}
+	hRust, _ := FoldTerm("rust")
+	hMissing, _ := FoldTerm("nonexistenttermxyz")
+	if df, ok := sr.TermStats(hRust); !ok || df != uint64(ix.post[hRust].docCount()) {
+		t.Fatalf("TermStats(rust)=(%d,%v), want (%d,true)", df, ok, ix.post[hRust].docCount())
+	}
+	if df, ok := sr.TermStats(hMissing); ok || df != 0 {
+		t.Fatalf("TermStats(missing)=(%d,%v), want (0,false)", df, ok)
+	}
+	var ssMem, ssStream ShardStats
+	CollectShardStats(7, ix, []uint64{hRust, hMissing}, &ssMem)
+	CollectShardStatsFromSealed(7, sr, []uint64{hRust, hMissing}, &ssStream)
+	if ssMem.DocCount != ssStream.DocCount || ssMem.TotalDocLen != ssStream.TotalDocLen || len(ssMem.TermDFs) != len(ssStream.TermDFs) {
+		t.Fatalf("CollectShardStats mismatch: mem=%+v stream=%+v", ssMem, ssStream)
+	}
+	for i := range ssMem.TermDFs {
+		if ssMem.TermDFs[i] != ssStream.TermDFs[i] {
+			t.Fatalf("TermDF[%d] mismatch: mem=%+v stream=%+v", i, ssMem.TermDFs[i], ssStream.TermDFs[i])
+		}
+	}
+
+	// Verify exact parity across BM25 TopK, AND, OR, prefix, wildcard, fuzzy, range, phrase, slop.
+	queries := []struct {
+		tinql string
+		topK  int
+	}{
+		{"rust", 10},
+		{"rust", 0},
+		{"rareneedle", 20},
+		{"rust AND systems", 15},
+		{"rust AND systems AND programming", 10},
+		{"rareneedle AND common", 10},
+		{"rust AND nonexistenttermxyz", 10},
+		{"rust OR golang OR sapphire", 15},
+		{"rust^2.5 OR database^0.5", 10},
+		{"prefix*", 20},
+		{"sys* AND prog*", 10},
+		{`"systems programming"`, 15},
+		{`"systems programming"`, 0},
+		{`"rust programming"~2`, 15},
+		{`"luxury _ timepiece"`, 10},
+		{`"[rust golang] systems"`, 10},
+		{`"nonexistent phrase"`, 10},
+	}
+
+	for _, tc := range queries {
+		t.Run(tc.tinql, func(t *testing.T) {
+			qMem, err := ix.ParseTINQL(tc.tinql)
+			if err != nil {
+				t.Fatalf("ix.ParseTINQL(%q): %v", tc.tinql, err)
+			}
+			qStream, err := sr.ParseTINQL(tc.tinql)
+			if err != nil {
+				t.Fatalf("sr.ParseTINQL(%q): %v", tc.tinql, err)
+			}
+			want := ix.Score(qMem, tc.topK, nil)
+			got, _, handled, err := sr.Score(qStream, tc.topK, nil, nil)
+			if err != nil {
+				t.Fatalf("sr.Score(%q): %v", tc.tinql, err)
+			}
+			if !handled {
+				t.Fatalf("expected sr.Score(%q) to handle query directly", tc.tinql)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("len=%d, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i].Doc != want[i].Doc || math.Abs(got[i].Score-want[i].Score) > 1e-12 {
+					t.Fatalf("rank %d: got %+v, want %+v", i, got[i], want[i])
+				}
+			}
+		})
+	}
+
+	// Verify concurrent -race safety across 8 goroutines using pooled nil scratch.
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 25; iter++ {
+				tc := queries[(id+iter)%len(queries)]
+				q, err := sr.ParseTINQL(tc.tinql)
+				if err != nil {
+					t.Errorf("concurrent ParseTINQL(%q): %v", tc.tinql, err)
+					return
+				}
+				if _, _, handled, err := sr.Score(q, tc.topK, nil, nil); err != nil || !handled {
+					t.Errorf("concurrent Score(%q): handled=%v err=%v", tc.tinql, handled, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Verify MaterializeIndex() produces a 100% faithful mutable Index (including Remove & Add).
+	mat, err := sr.MaterializeIndex()
+	if err != nil {
+		t.Fatalf("MaterializeIndex: %v", err)
+	}
+	for _, tc := range queries {
+		q1, _ := ix.ParseTINQL(tc.tinql)
+		q2, _ := mat.ParseTINQL(tc.tinql)
+		w := ix.Score(q1, tc.topK, nil)
+		g := mat.Score(q2, tc.topK, nil)
+		if len(g) != len(w) {
+			t.Fatalf("MaterializeIndex %q: len=%d, want %d", tc.tinql, len(g), len(w))
+		}
+		for i := range w {
+			if g[i].Doc != w[i].Doc || math.Abs(g[i].Score-w[i].Score) > 1e-12 {
+				t.Fatalf("MaterializeIndex %q rank %d: got %+v, want %+v", tc.tinql, i, g[i], w[i])
+			}
+		}
+	}
+	// Mutate materialized index (Remove + Add + Seal) and verify it behaves identically.
+	mat.Remove(DocID(1))
+	ixClone := ix.Clone()
+	ixClone.Remove(DocID(1))
+	mat.Add(DocID(9999), "brandnew unique sapphire quantum")
+	ixClone.Add(DocID(9999), "brandnew unique sapphire quantum")
+	mat.Seal()
+	ixClone.Seal()
+	for _, tinql := range []string{"rust", "quantum", `"systems programming"`} {
+		q1, _ := ixClone.ParseTINQL(tinql)
+		q2, _ := mat.ParseTINQL(tinql)
+		w := ixClone.Score(q1, 10, nil)
+		g := mat.Score(q2, 10, nil)
+		if len(g) != len(w) {
+			t.Fatalf("mutated MaterializeIndex %q: len=%d, want %d", tinql, len(g), len(w))
+		}
+		for i := range w {
+			if g[i].Doc != w[i].Doc || math.Abs(g[i].Score-w[i].Score) > 1e-12 {
+				t.Fatalf("mutated MaterializeIndex %q rank %d: got %+v, want %+v", tinql, i, g[i], w[i])
+			}
+		}
+	}
+}
+
+func TestSealedStreamEdgeCasesAndHardenedValidation(t *testing.T) {
+	// 1. Large document (>65,535 tokens, saturating posCkpt) + empty-Alts phrase slot.
+	ix := NewIndex()
+	var big strings.Builder
+	big.WriteString("needlealpha ")
+	for i := 0; i < 70000; i++ {
+		big.WriteString("pad ")
+	}
+	big.WriteString("needlealpha needlebeta")
+	ix.Add(DocID(1), big.String())
+	ix.Add(DocID(2), "needlealpha needlebeta")
+	ix.Seal()
+
+	var buf bytes.Buffer
+	if _, err := WriteSealedStream(ix, &buf); err != nil {
+		t.Fatalf("WriteSealedStream: %v", err)
+	}
+	good := buf.Bytes()
+	sr, err := OpenSealedAt(bytes.NewReader(good), int64(len(good)))
+	if err != nil {
+		t.Fatalf("OpenSealedAt: %v", err)
+	}
+
+	// Phrase match at >70,000 token offset must match both docs identically.
+	qPh, err := sr.ParseTINQL(`"needlealpha needlebeta"`)
+	if err != nil {
+		t.Fatalf("ParseTINQL: %v", err)
+	}
+	wantPh := ix.Score(qPh, 10, nil)
+	gotPh, _, handled, err := sr.Score(qPh, 10, nil, nil)
+	if err != nil || !handled {
+		t.Fatalf("sr.Score large phrase: handled=%v err=%v", handled, err)
+	}
+	if len(gotPh) != len(wantPh) || len(gotPh) != 2 {
+		t.Fatalf("large phrase len=%d want=%d", len(gotPh), len(wantPh))
+	}
+	for i := range wantPh {
+		if gotPh[i].Doc != wantPh[i].Doc || math.Abs(gotPh[i].Score-wantPh[i].Score) > 1e-12 {
+			t.Fatalf("large phrase rank %d: got %+v want %+v", i, gotPh[i], wantPh[i])
+		}
+	}
+
+	// MaterializeIndex on >65,535-token doc must preserve exact phrase positions.
+	mat, err := sr.MaterializeIndex()
+	if err != nil {
+		t.Fatalf("MaterializeIndex large doc: %v", err)
+	}
+	gotMat := mat.Score(qPh, 10, nil)
+	if len(gotMat) != len(wantPh) {
+		t.Fatalf("MaterializeIndex large phrase len=%d want=%d", len(gotMat), len(wantPh))
+	}
+
+	// Non-Any slot with empty Alts must return 0 hits (NOT All-Any all docs).
+	for _, ph := range [][]PhrasePos{
+		{{Any: false, Alts: nil}},
+		{{Any: true}, {Any: false, Alts: nil}},
+	} {
+		gotEmpty, _, err := sr.TopKPhrase(ph, 0, 1.0, 10, nil, nil)
+		if err != nil {
+			t.Fatalf("TopKPhrase empty-alts err: %v", err)
+		}
+		if len(gotEmpty) != 0 {
+			t.Fatalf("TopKPhrase empty-alts returned %d hits (%+v), want 0", len(gotEmpty), gotEmpty)
+		}
+	}
+
+	// 2. Re-signed structural corruption: nDict=0xFFFFFFFF, unsorted term dir, bad baseW/posW/posWords.
+	dictOff := binary.LittleEndian.Uint64(good[40:48])
+	badNDict := append([]byte(nil), good...)
+	binary.LittleEndian.PutUint32(badNDict[dictOff:dictOff+4], 0xFFFFFFFF)
+	resignStreamCRC(badNDict)
+	if _, err := OpenSealedAt(bytes.NewReader(badNDict), int64(len(badNDict))); err == nil {
+		t.Fatal("expected error for nDict=0xFFFFFFFF")
+	}
+
+	nTerms := binary.LittleEndian.Uint32(good[32:36])
+	if nTerms >= 2 {
+		unsortedDir := append([]byte(nil), good...)
+		h0 := binary.LittleEndian.Uint64(unsortedDir[streamHeaderSize : streamHeaderSize+8])
+		binary.LittleEndian.PutUint64(unsortedDir[streamHeaderSize+streamTermDirSize:streamHeaderSize+streamTermDirSize+8], h0)
+		resignStreamCRC(unsortedDir)
+		if _, err := OpenSealedAt(bytes.NewReader(unsortedDir), int64(len(unsortedDir))); err == nil {
+			t.Fatal("expected error for unsorted/duplicate term directory hashes")
+		}
+	}
+
+	hNeedle, _ := FoldTerm("needlealpha")
+	var needleMetaOff uint64
+	for i := uint32(0); i < nTerms; i++ {
+		off := streamHeaderSize + int(i)*streamTermDirSize
+		if binary.LittleEndian.Uint64(good[off:off+8]) == hNeedle {
+			needleMetaOff = binary.LittleEndian.Uint64(good[off+8 : off+16])
+			break
+		}
+	}
+	posMut := []struct {
+		name   string
+		mutate func(b []byte)
+	}{
+		{"baseW=0", func(b []byte) { b[needleMetaOff+11] = 0 }},
+		{"posW=33", func(b []byte) { b[needleMetaOff+12] = 33 }},
+		{"posWords=0xFFFFFFFF", func(b []byte) { binary.LittleEndian.PutUint32(b[needleMetaOff+32:needleMetaOff+36], 0xFFFFFFFF) }},
+	}
+	for _, tc := range posMut {
+		t.Run(tc.name, func(t *testing.T) {
+			mut := append([]byte(nil), good...)
+			tc.mutate(mut)
+			resignStreamCRC(mut)
+			msr, err := OpenSealedAt(bytes.NewReader(mut), int64(len(mut)))
+			if err != nil {
+				return
+			}
+			if _, _, err := msr.TopKPhrase(qPh.Phrase, 0, 1.0, 10, nil, nil); err == nil {
+				t.Fatalf("TopKPhrase %s: expected error, got nil", tc.name)
+			}
+			if _, err := msr.MaterializeIndex(); err == nil {
+				t.Fatalf("MaterializeIndex %s: expected error, got nil", tc.name)
 			}
 		})
 	}

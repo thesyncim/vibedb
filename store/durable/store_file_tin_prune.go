@@ -92,9 +92,9 @@ func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
 	if err != nil {
 		return nil, err
 	}
-	ix, ok := build.indexes[name]
-	if !ok || ix == nil {
-		return nil, store.ErrIndexNotFound
+	ix, err := build.ensureIndex(name)
+	if err != nil {
+		return nil, err
 	}
 	return &TinBuild{index: ix, slots: build.slots}, nil
 }
