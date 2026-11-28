@@ -89,6 +89,7 @@ type shardConn struct {
 	// request synchronously, so one shell scrubbed per iteration replaces
 	// the pool with zero borrow/return traffic.
 	reqShell        ShardRequest
+	fts             ftsConnScratch
 	writeCancel     context.CancelFunc
 	writeToken      uint64
 	responseBatched bool
@@ -1406,6 +1407,7 @@ func (c *shardConn) executeTargetMutation(
 	affected, err := c.sess.CommitDistributedTarget(
 		ctx, outer.Transaction.ID, outer.Transaction.Revision, rowsAffected,
 	)
+	c.server.invalidateFTSCache()
 	if err != nil {
 		return classifyError(err)
 	}
@@ -1643,6 +1645,9 @@ func (c *shardConn) executeQuery(
 	} else {
 		err = prep.QueryInto(ctx, args, &cur)
 	}
+	if prep.Kind() != sqlast.KindSelect {
+		c.server.invalidateFTSCache()
+	}
 	if err != nil {
 		return classifyError(err)
 	}
@@ -1684,6 +1689,9 @@ func (c *shardConn) executeQueryBatches(
 		)
 	} else {
 		err = prep.QueryInto(ctx, args, &cur)
+	}
+	if prep.Kind() != sqlast.KindSelect {
+		c.server.invalidateFTSCache()
 	}
 	if err != nil {
 		return write(classifyError(err))
@@ -1800,6 +1808,7 @@ func (c *shardConn) executeExec(
 	args []any,
 ) *ShardResponse {
 	result, err := prep.Exec(ctx, args)
+	c.server.invalidateFTSCache()
 	if err != nil {
 		return classifyError(err)
 	}

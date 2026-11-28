@@ -1,10 +1,15 @@
 package shardservice
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"math"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/tin"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -17,24 +22,217 @@ const (
 	ftsBM25B  = 0.75
 	// idf(1, 1) = ln(1 + (1 - 1 + 0.5) / (1 + 0.5)) = ln(4/3).
 	ftsOneDocIDF = 0.2876820724517809 // math.Log(4.0 / 3.0)
+
+	ftsNoDocID = tin.DocID(math.MaxUint64)
+	// ftsMaxCachedTextBytes caps the retained text->DocID lookup map per cached
+	// (table, path) entry so huge corpora still cache the compressed tin.Index
+	// for O(terms) Phase-1 stats without unbounded heap retention.
+	ftsMaxCachedTextBytes = 64 << 20
 )
 
-// executeFTSStats collects exact shard-local BM25 corpus statistics
-// (tin.ShardStats) for (Table, Path, Query) over the shard's snapshot and
-// returns the compact binary wire encoding in resp.FTSStats.Stats.
-func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
-	if req.ExecutionMode != ExecutionReadOnly || req.SQL != "" || len(req.Params) != 0 ||
-		!req.FTSStats.present() || !req.FTSStats.canonical() {
-		return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS stats request")
-	}
-	ptr, err := vibejson.CompilePointer(req.FTSStats.Path)
-	if err != nil {
-		return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS JSON pointer: "+err.Error())
-	}
-	ctx, cancel := c.server.requestContext(req)
-	defer cancel()
+// ftsCacheKey identifies one cached per-shard tin.Index.
+type ftsCacheKey struct {
+	table string
+	path  string
+}
 
+// ftsCacheEntry holds a compiled, sealed tin.Index for (table, path) at a
+// specific shard mutation generation, plus an optional text->DocID lookup table
+// mapping each distinct document text to its smallest DocID in ix.
+type ftsCacheEntry struct {
+	ix        *tin.Index
+	textToDoc map[string]tin.DocID
+}
+
+// ftsCacheSnapshot is an immutable copy-on-write snapshot of cached FTS indexes
+// valid for a single shard mutation generation.
+type ftsCacheSnapshot struct {
+	gen     uint64
+	entries map[ftsCacheKey]*ftsCacheEntry
+}
+
+// ftsIndexCache is a generation-invalidated, lock-free-read atomic COW cache of
+// compiled tin.Index instances per (table, path).
+//
+// Warm reads perform a single atomic pointer load and map lookup with zero
+// locks and zero allocations. Mutations call invalidate() after committing to
+// the shard database and before replying to the client, bumping gen and
+// dropping all cached entries so stale reads are impossible.
+type ftsIndexCache struct {
+	// builds is first to guarantee 8-byte alignment on 32-bit targets.
+	builds atomic.Uint64
+	mu     sync.Mutex
+	snap   atomic.Pointer[ftsCacheSnapshot]
+}
+
+func newFTSIndexCache() *ftsIndexCache {
+	c := &ftsIndexCache{}
+	c.snap.Store(&ftsCacheSnapshot{gen: 1})
+	return c
+}
+
+// get returns the cached entry for key (or nil on miss) together with the
+// mutation generation observed by this lookup.
+func (c *ftsIndexCache) get(key ftsCacheKey) (*ftsCacheEntry, uint64) {
+	if c == nil {
+		return nil, 0
+	}
+	snap := c.snap.Load()
+	if snap == nil {
+		return nil, 0
+	}
+	return snap.entries[key], snap.gen
+}
+
+// putIfGen publishes entry under key only if the cache is still at gen.
+// If a concurrent write advanced the generation while entry was being built,
+// entry is returned uncached so a stale snapshot can never poison the cache.
+func (c *ftsIndexCache) putIfGen(key ftsCacheKey, gen uint64, entry *ftsCacheEntry) *ftsCacheEntry {
+	if c == nil {
+		return entry
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cur := c.snap.Load()
+	if cur == nil || cur.gen != gen {
+		return entry
+	}
+	if existing := cur.entries[key]; existing != nil {
+		return existing
+	}
+	next := make(map[ftsCacheKey]*ftsCacheEntry, len(cur.entries)+1)
+	for k, v := range cur.entries {
+		next[k] = v
+	}
+	next[key] = entry
+	c.snap.Store(&ftsCacheSnapshot{gen: cur.gen, entries: next})
+	return entry
+}
+
+// invalidate advances the mutation generation and drops all cached entries.
+func (c *ftsIndexCache) invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	cur := c.snap.Load()
+	var nextGen uint64 = 1
+	if cur != nil {
+		nextGen = cur.gen + 1
+	}
+	c.snap.Store(&ftsCacheSnapshot{gen: nextGen})
+	c.mu.Unlock()
+}
+
+// generation returns the current shard FTS cache mutation generation.
+func (c *ftsIndexCache) generation() uint64 {
+	if c == nil {
+		return 0
+	}
+	if snap := c.snap.Load(); snap != nil {
+		return snap.gen
+	}
+	return 0
+}
+
+// buildCount returns the cumulative number of full table scans performed to
+// populate the cache.
+func (c *ftsIndexCache) buildCount() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.builds.Load()
+}
+
+// matchSQL resolves the cached entry matching req.SQL's FROM table and FTS
+// match path (or projected text column when no `==>` operator is present).
+// Returns nil if no matching cached entry exists.
+func (c *ftsIndexCache) matchSQL(sqlText, textColName string) *ftsCacheEntry {
+	if c == nil {
+		return nil
+	}
+	snap := c.snap.Load()
+	if snap == nil || len(snap.entries) == 0 {
+		return nil
+	}
+	table, alias := ftsExtractFromTableAndAlias(sqlText)
+	if table == "" {
+		return nil
+	}
+	// Match against the exact `<path> ==>` operand when present so we never
+	// bind to a different cached column on the same table.
+	if matchPath := ftsExtractMatchPath(sqlText); matchPath != "" {
+		for k, v := range snap.entries {
+			if k.table == table && ftsPathMatchesJSONPointer(matchPath, table, alias, k.path) {
+				return v
+			}
+		}
+		return nil
+	}
+	// Fallback when SQL has no `==>` operator: match by projected text column.
+	if textColName != "" && textColName != "__fts_text" {
+		for k, v := range snap.entries {
+			if k.table == table && ftsPathMatchesJSONPointer(textColName, table, alias, k.path) {
+				return v
+			}
+		}
+		return nil
+	}
+	var (
+		matched *ftsCacheEntry
+		count   int
+	)
+	for k, v := range snap.entries {
+		if k.table == table {
+			matched = v
+			count++
+		}
+	}
+	if count == 1 {
+		return matched
+	}
+	return nil
+}
+
+// invalidateFTSCache invalidates the server's cached FTS indexes after a
+// committed mutation. Safe on nil server or cache.
+func (s *Server) invalidateFTSCache() {
+	if s != nil && s.ftsCache != nil {
+		s.ftsCache.invalidate()
+	}
+}
+
+// ftsConnScratch holds per-connection reusable buffers for FTS Phase-1 stats
+// and Phase-2 global scoring. Each shardConn is single-goroutine, so no locks
+// are needed.
+type ftsConnScratch struct {
+	ss        tin.ShardStats
+	gs        tin.GlobalStats
+	encBuf    []byte
+	scoredBuf []tin.Scored
+	rowDocIDs []tin.DocID
+	scores    []float64
+	order     []int
+	numArena  []byte
+	statsCols [1]Column
+	statsCell [1]Cell
+	statsRow  [1][]Cell
+	statsResp ShardResponse
+}
+
+// buildFTSCacheEntry performs one paginated document scan over table, indexes
+// all non-null text values at ptr into a sealed tin.Index, and builds a bounded
+// text->DocID map for Phase-2 global scoring.
+func (c *shardConn) buildFTSCacheEntry(
+	ctx context.Context,
+	table string,
+	ptr vibejson.CompiledPointer,
+) (*ftsCacheEntry, *ShardResponse) {
 	ix := tin.NewIndex()
+	textToDoc := make(map[string]tin.DocID)
+	textBytes := 0
+	trackText := true
+
 	var (
 		after []byte
 		docID tin.DocID
@@ -45,10 +243,10 @@ func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
 	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return classifyError(err)
+			return nil, classifyError(err)
 		}
 		next, complete, scanErr := c.sess.ScanDocumentsAfter(
-			ctx, req.FTSStats.Table, after, scanPageRows, scanPageBytes,
+			ctx, table, after, scanPageRows, scanPageBytes,
 			func(_, document []byte) error {
 				val, parseErr := vibejson.Parse(document)
 				if parseErr != nil {
@@ -66,15 +264,26 @@ func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
 					return nil
 				}
 				ix.AddBytes(docID, byteview.Bytes(text))
+				if trackText {
+					if _, exists := textToDoc[text]; !exists {
+						if textBytes+len(text) > ftsMaxCachedTextBytes {
+							trackText = false
+							textToDoc = nil
+						} else {
+							textToDoc[strings.Clone(text)] = docID
+							textBytes += len(text)
+						}
+					}
+				}
 				docID++
 				return nil
 			},
 		)
 		if scanErr != nil {
 			if errors.Is(scanErr, sqldriver.ErrDocumentScanPageTooSmall) {
-				return NewErrorResponse(ErrorResourceLimit, scanErr.Error())
+				return nil, NewErrorResponse(ErrorResourceLimit, scanErr.Error())
 			}
-			return classifyError(scanErr)
+			return nil, classifyError(scanErr)
 		}
 		if complete {
 			break
@@ -82,30 +291,78 @@ func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
 		after = next
 	}
 
-	q, err := ix.ParseTINQL(req.FTSStats.Query)
+	ix.Seal()
+	if c.server != nil && c.server.ftsCache != nil {
+		c.server.ftsCache.builds.Add(1)
+	}
+	return &ftsCacheEntry{
+		ix:        ix,
+		textToDoc: textToDoc,
+	}, nil
+}
+
+// executeFTSStats collects exact shard-local BM25 corpus statistics
+// (tin.ShardStats) for (Table, Path, Query) over the shard's snapshot and
+// returns the compact binary wire encoding in resp.Rows[0][0].Bytes.
+//
+// On warm reads, stats are served directly from the generation-invalidated
+// cached tin.Index in O(query terms) with zero document scans.
+func (c *shardConn) executeFTSStats(req *ShardRequest) *ShardResponse {
+	if req.ExecutionMode != ExecutionReadOnly || req.SQL != "" || len(req.Params) != 0 ||
+		!req.FTSStats.present() || !req.FTSStats.canonical() {
+		return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS stats request")
+	}
+	if err := c.server.baseCtx.Err(); err != nil {
+		return classifyError(err)
+	}
+
+	key := ftsCacheKey{table: req.FTSStats.Table, path: req.FTSStats.Path}
+	entry, gen := c.server.ftsCache.get(key)
+	if entry == nil {
+		ptr, err := vibejson.CompilePointer(req.FTSStats.Path)
+		if err != nil {
+			return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS JSON pointer: "+err.Error())
+		}
+		ctx, cancel := c.server.requestContext(req)
+		built, errResp := c.buildFTSCacheEntry(ctx, req.FTSStats.Table, ptr)
+		cancel()
+		if errResp != nil {
+			return errResp
+		}
+		entry = c.server.ftsCache.putIfGen(key, gen, built)
+	}
+
+	q, err := entry.ix.ParseTINQL(req.FTSStats.Query)
 	if err != nil {
 		return classifyError(err)
 	}
 
-	var ss tin.ShardStats
 	if ftsIsPureTermQuery(q) {
 		var termBuf [16]uint64
 		terms := ftsExtractSortedUniqueTerms(q, termBuf[:0])
-		tin.CollectShardStats(req.FTSStats.ShardID, ix, terms, &ss)
+		tin.CollectShardStats(req.FTSStats.ShardID, entry.ix, terms, &c.fts.ss)
 	} else {
-		ftsCollectPreorderShardStats(req.FTSStats.ShardID, ix, q, &ss)
+		ftsCollectPreorderShardStats(req.FTSStats.ShardID, entry.ix, q, &c.fts.ss)
 	}
 
-	encoded := ss.AppendEncode(nil)
-	return RowsResponse(
-		[]Column{{Name: "__fts_stats", TypeOID: pgOIDJSON}},
-		[][]Cell{{{Bytes: encoded}}},
-	)
+	c.fts.encBuf = c.fts.ss.AppendEncode(c.fts.encBuf[:0])
+	c.fts.statsCols[0] = Column{Name: "__fts_stats", TypeOID: pgOIDJSON}
+	c.fts.statsCell[0] = Cell{Bytes: c.fts.encBuf}
+	c.fts.statsRow[0] = c.fts.statsCell[:]
+	c.fts.statsResp = ShardResponse{
+		Kind:    ResponseRows,
+		Columns: c.fts.statsCols[:],
+		Rows:    c.fts.statsRow[:],
+	}
+	return &c.fts.statsResp
 }
 
 // applyFTSGlobalScore scores resp.Rows under the exact cluster-wide
 // tin.GlobalStats carried by req.FTSGlobalScore, populates ScoreCols,
 // optionally sorts and prunes to TopK, and optionally strips the hidden TextCol.
+//
+// On warm reads, pure-term queries execute Block-Max WAND directly against the
+// shard's cached sealed tin.Index without rebuilding an index over resp.Rows.
 func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) *ShardResponse {
 	cfg := &req.FTSGlobalScore
 	numCols := len(resp.Columns)
@@ -118,88 +375,198 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		}
 	}
 
-	var gs tin.GlobalStats
-	if err := gs.Decode(cfg.GlobalStats); err != nil {
+	if err := c.fts.gs.Decode(cfg.GlobalStats); err != nil {
 		return NewErrorResponse(ErrorMalformedRequest, "shardservice: invalid FTS GlobalStats: "+err.Error())
 	}
 
-	if len(resp.Rows) == 0 {
+	n := len(resp.Rows)
+	textCol := int(cfg.TextCol)
+	if n == 0 {
 		if cfg.StripTextCol {
-			resp.Columns = removeColumnAt(resp.Columns, int(cfg.TextCol))
+			resp.Columns = removeColumnAt(resp.Columns, textCol)
 		}
 		return resp
 	}
 
-	// Extract unescaped text for every matching row and build a local tin.Index
-	// over the matching rows only (O(matched), never O(corpus)).
-	texts := make([]string, len(resp.Rows))
-	hasText := make([]bool, len(resp.Rows))
-	ix := tin.NewIndex()
-	textCol := int(cfg.TextCol)
-	for i, row := range resp.Rows {
-		if textCol >= len(row) || row[textCol].Null {
-			continue
-		}
-		val, err := vibejson.Parse(row[textCol].Bytes)
-		if err != nil {
-			continue
-		}
-		if s, ok := val.Text(); ok {
-			texts[i] = s
-			hasText[i] = true
-			ix.AddBytes(tin.DocID(i), byteview.Bytes(s))
-		}
+	if cap(c.fts.scores) < n {
+		c.fts.scores = make([]float64, n)
+	} else {
+		c.fts.scores = c.fts.scores[:n]
+		clear(c.fts.scores)
 	}
+	scores := c.fts.scores
+	gs := &c.fts.gs
 
-	q, err := ix.ParseTINQL(cfg.Query)
-	if err != nil {
-		return classifyError(err)
-	}
-
-	scores := make([]float64, len(resp.Rows))
 	if gs.DocCount > 0 {
 		scoredFast := false
-		if ftsIsPureTermQuery(q) {
-			if scored, ok := tin.SearchShardWithGlobalStats(ix, q, len(resp.Rows), &gs, nil); ok {
-				for _, hit := range scored {
-					if int(hit.Doc) < len(scores) {
-						scores[hit.Doc] = hit.Score
+
+		// Fast path: reuse the shard's cached sealed tin.Index with Block-Max WAND.
+		var textColName string
+		if textCol < len(resp.Columns) {
+			textColName = resp.Columns[textCol].Name
+		}
+		if entry := c.server.ftsCache.matchSQL(req.SQL, textColName); entry != nil && entry.textToDoc != nil {
+			q, err := entry.ix.ParseTINQL(cfg.Query)
+			if err != nil {
+				return classifyError(err)
+			}
+			if ftsIsPureTermQuery(q) {
+				if cap(c.fts.rowDocIDs) < n {
+					c.fts.rowDocIDs = make([]tin.DocID, n)
+				} else {
+					c.fts.rowDocIDs = c.fts.rowDocIDs[:n]
+				}
+				rowDocIDs := c.fts.rowDocIDs
+				allFound := true
+				for i, row := range resp.Rows {
+					if textCol >= len(row) || row[textCol].Null {
+						rowDocIDs[i] = ftsNoDocID
+						continue
+					}
+					raw := row[textCol].Bytes
+					if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+						inner := raw[1 : len(raw)-1]
+						if bytes.IndexByte(inner, '\\') < 0 && bytes.IndexByte(inner, '"') < 0 {
+							if id, found := entry.textToDoc[string(inner)]; found {
+								rowDocIDs[i] = id
+								continue
+							}
+							allFound = false
+							break
+						}
+					}
+					val, parseErr := vibejson.Parse(raw)
+					if parseErr != nil {
+						rowDocIDs[i] = ftsNoDocID
+						continue
+					}
+					s, ok := val.Text()
+					if !ok {
+						rowDocIDs[i] = ftsNoDocID
+						continue
+					}
+					if id, found := entry.textToDoc[s]; found {
+						rowDocIDs[i] = id
+					} else {
+						allFound = false
+						break
 					}
 				}
-				scoredFast = true
+				if allFound {
+					// When pruning to TopK descending, probe Block-Max WAND with K+1
+					// hits so we skip the bulk of the posting lists while proving no
+					// unvisited doc can tie or beat the K-th result.
+					if cfg.OrderByScore && !cfg.ScoreAsc && cfg.TopK > 0 && uint64(n) > uint64(cfg.TopK) {
+						wantK := int(cfg.TopK)
+						searchK := wantK + 1
+						if wantK == math.MaxInt {
+							searchK = wantK
+						}
+						if scored, ok := tin.SearchShardWithGlobalStats(entry.ix, q, searchK, gs, c.fts.scoredBuf[:0]); ok {
+							c.fts.scoredBuf = scored
+							ftsPopulateScoresFromHits(scored, rowDocIDs, scores)
+							if len(scored) < searchK {
+								// All matching docs in the shard were returned.
+								scoredFast = true
+							} else {
+								cutoff := scored[searchK-1].Score
+								order := c.fts.order[:0]
+								for i := range resp.Rows {
+									if scores[i] > cutoff {
+										order = append(order, i)
+									}
+								}
+								c.fts.order = order
+								if len(order) >= wantK {
+									sort.SliceStable(order, func(a, b int) bool {
+										return scores[order[a]] > scores[order[b]]
+									})
+									return c.finishFTSOrdered(resp, cfg, scores, order[:wantK])
+								}
+								clear(scores)
+							}
+						}
+					}
+					if !scoredFast {
+						if scored, ok := tin.SearchShardWithGlobalStats(entry.ix, q, entry.ix.Docs(), gs, c.fts.scoredBuf[:0]); ok {
+							c.fts.scoredBuf = scored
+							ftsPopulateScoresFromHits(scored, rowDocIDs, scores)
+							scoredFast = true
+						}
+					}
+				}
 			}
 		}
+
+		// Fallback path: build a local tin.Index over matching rows only
+		// (cache miss, newly written text, or non-pure-term TINQL query).
 		if !scoredFast {
-			for i := range resp.Rows {
-				if hasText[i] {
-					scores[i] = ftsScoreDocWithGlobalStats(byteview.Bytes(texts[i]), q, &gs)
+			texts := make([]string, n)
+			hasText := make([]bool, n)
+			ix := tin.NewIndex()
+			for i, row := range resp.Rows {
+				if textCol >= len(row) || row[textCol].Null {
+					continue
+				}
+				val, err := vibejson.Parse(row[textCol].Bytes)
+				if err != nil {
+					continue
+				}
+				if s, ok := val.Text(); ok {
+					texts[i] = s
+					hasText[i] = true
+					ix.AddBytes(tin.DocID(i), byteview.Bytes(s))
+				}
+			}
+
+			q, err := ix.ParseTINQL(cfg.Query)
+			if err != nil {
+				return classifyError(err)
+			}
+
+			if ftsIsPureTermQuery(q) {
+				searchK := n
+				topKPrune := cfg.OrderByScore && !cfg.ScoreAsc && cfg.TopK > 0 && uint64(n) > uint64(cfg.TopK)
+				if topKPrune {
+					searchK = int(cfg.TopK)
+				}
+				if scored, ok := tin.SearchShardWithGlobalStats(ix, q, searchK, gs, c.fts.scoredBuf[:0]); ok {
+					c.fts.scoredBuf = scored
+					if topKPrune && len(scored) == searchK {
+						order := c.fts.order[:0]
+						for _, hit := range scored {
+							idx := int(hit.Doc)
+							scores[idx] = hit.Score
+							order = append(order, idx)
+						}
+						c.fts.order = order
+						return c.finishFTSOrdered(resp, cfg, scores, order)
+					}
+					for _, hit := range scored {
+						if int(hit.Doc) < len(scores) {
+							scores[hit.Doc] = hit.Score
+						}
+					}
+					scoredFast = true
+				}
+			}
+			if !scoredFast {
+				for i := range resp.Rows {
+					if hasText[i] {
+						scores[i] = ftsScoreDocWithGlobalStats(byteview.Bytes(texts[i]), q, gs)
+					}
 				}
 			}
 		}
 	}
 
-	// Format exact global BM25 scores into every SCORE() output column.
-	var numArena []byte
-	if len(cfg.ScoreCols) > 0 {
-		numArena = make([]byte, 0, len(resp.Rows)*24)
-		for i := range resp.Rows {
-			sc := scores[i]
-			if math.IsNaN(sc) || math.IsInf(sc, 0) {
-				sc = 0
-			}
-			start := len(numArena)
-			numArena = strconv.AppendFloat(numArena, sc, 'f', -1, 64)
-			formatted := numArena[start:len(numArena):len(numArena)]
-			for _, col := range cfg.ScoreCols {
-				resp.Rows[i][col] = Cell{Bytes: formatted}
-			}
-		}
-	}
-
-	// Optionally sort by global score and prune to shard-local TopK.
 	if cfg.OrderByScore {
-		n := len(resp.Rows)
-		order := make([]int, n)
+		if cap(c.fts.order) < n {
+			c.fts.order = make([]int, n)
+		} else {
+			c.fts.order = c.fts.order[:n]
+		}
+		order := c.fts.order
 		for i := range order {
 			order[i] = i
 		}
@@ -216,13 +583,10 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		if cfg.TopK > 0 && uint64(keep) > uint64(cfg.TopK) {
 			keep = int(cfg.TopK)
 		}
-		sorted := make([][]Cell, keep)
-		for i := 0; i < keep; i++ {
-			sorted[i] = resp.Rows[order[i]]
-		}
-		resp.Rows = sorted
+		return c.finishFTSOrdered(resp, cfg, scores, order[:keep])
 	}
 
+	c.formatFTSScoreCols(resp.Rows, cfg.ScoreCols, scores)
 	if cfg.StripTextCol {
 		resp.Columns = removeColumnAt(resp.Columns, textCol)
 		for i := range resp.Rows {
@@ -230,6 +594,428 @@ func (c *shardConn) applyFTSGlobalScore(req *ShardRequest, resp *ShardResponse) 
 		}
 	}
 	return resp
+}
+
+// finishFTSOrdered materializes the kept rows in order, formats ScoreCols only
+// for those kept rows, and strips TextCol when requested.
+func (c *shardConn) finishFTSOrdered(
+	resp *ShardResponse,
+	cfg *FTSGlobalScoreRequest,
+	scores []float64,
+	order []int,
+) *ShardResponse {
+	keep := len(order)
+	sorted := make([][]Cell, keep)
+	if len(cfg.ScoreCols) > 0 {
+		need := keep * 24
+		if cap(c.fts.numArena) < need {
+			c.fts.numArena = make([]byte, 0, need)
+		}
+		numArena := c.fts.numArena[:0]
+		for i, rowIdx := range order {
+			row := resp.Rows[rowIdx]
+			sc := scores[rowIdx]
+			if math.IsNaN(sc) || math.IsInf(sc, 0) {
+				sc = 0
+			}
+			start := len(numArena)
+			numArena = strconv.AppendFloat(numArena, sc, 'f', -1, 64)
+			formatted := numArena[start:len(numArena):len(numArena)]
+			for _, col := range cfg.ScoreCols {
+				row[col] = Cell{Bytes: formatted}
+			}
+			sorted[i] = row
+		}
+		c.fts.numArena = numArena
+	} else {
+		for i, rowIdx := range order {
+			sorted[i] = resp.Rows[rowIdx]
+		}
+	}
+	resp.Rows = sorted
+	if cfg.StripTextCol {
+		textCol := int(cfg.TextCol)
+		resp.Columns = removeColumnAt(resp.Columns, textCol)
+		for i := range resp.Rows {
+			resp.Rows[i] = removeCellAt(resp.Rows[i], textCol)
+		}
+	}
+	return resp
+}
+
+func (c *shardConn) formatFTSScoreCols(rows [][]Cell, scoreCols []int32, scores []float64) {
+	if len(scoreCols) == 0 {
+		return
+	}
+	need := len(rows) * 24
+	if cap(c.fts.numArena) < need {
+		c.fts.numArena = make([]byte, 0, need)
+	}
+	numArena := c.fts.numArena[:0]
+	for i := range rows {
+		sc := scores[i]
+		if math.IsNaN(sc) || math.IsInf(sc, 0) {
+			sc = 0
+		}
+		start := len(numArena)
+		numArena = strconv.AppendFloat(numArena, sc, 'f', -1, 64)
+		formatted := numArena[start:len(numArena):len(numArena)]
+		for _, col := range scoreCols {
+			rows[i][col] = Cell{Bytes: formatted}
+		}
+	}
+	c.fts.numArena = numArena
+}
+
+// ftsPopulateScoresFromHits maps tin.Scored hits from a cached index onto
+// resp.Rows via rowDocIDs. Uses zero-alloc linear scan for small hit sets
+// (typical Top-K) and a compact hash map for larger sets.
+func ftsPopulateScoresFromHits(scored []tin.Scored, rowDocIDs []tin.DocID, scores []float64) {
+	if len(scored) == 0 {
+		return
+	}
+	if len(scored) <= 16 {
+		for i, docID := range rowDocIDs {
+			if docID == ftsNoDocID {
+				continue
+			}
+			for _, hit := range scored {
+				if hit.Doc == docID {
+					scores[i] = hit.Score
+					break
+				}
+			}
+		}
+		return
+	}
+	byDoc := make(map[tin.DocID]float64, len(scored))
+	for _, hit := range scored {
+		byDoc[hit.Doc] = hit.Score
+	}
+	for i, docID := range rowDocIDs {
+		if docID == ftsNoDocID {
+			continue
+		}
+		if sc, ok := byDoc[docID]; ok {
+			scores[i] = sc
+		}
+	}
+}
+
+// ftsSkipSQLIgnored advances past a single-quoted string literal, double-quoted
+// identifier, line comment (`-- ...`), or block comment (`/* ... */`) starting
+// at sqlText[i]. Returns (newIndex, true) if something was skipped.
+func ftsSkipSQLIgnored(sqlText string, i int) (int, bool) {
+	n := len(sqlText)
+	switch sqlText[i] {
+	case '\'':
+		i++
+		for i < n {
+			if sqlText[i] == '\'' {
+				i++
+				if i < n && sqlText[i] == '\'' {
+					i++
+					continue
+				}
+				break
+			}
+			i++
+		}
+		return i, true
+	case '"':
+		i++
+		for i < n {
+			if sqlText[i] == '"' {
+				i++
+				if i < n && sqlText[i] == '"' {
+					i++
+					continue
+				}
+				break
+			}
+			i++
+		}
+		return i, true
+	case '-':
+		if i+1 < n && sqlText[i+1] == '-' {
+			i += 2
+			for i < n && sqlText[i] != '\n' {
+				i++
+			}
+			return i, true
+		}
+	case '/':
+		if i+1 < n && sqlText[i+1] == '*' {
+			i += 2
+			for i+1 < n && !(sqlText[i] == '*' && sqlText[i+1] == '/') {
+				i++
+			}
+			if i+1 < n {
+				i += 2
+			} else {
+				i = n
+			}
+			return i, true
+		}
+	}
+	return i, false
+}
+
+// ftsReadSQLIdent reads one SQL identifier (unquoted or double-quoted without
+// escaped inner quotes) starting at sqlText[j] after skipping leading spaces.
+// Returns (ident, nextIndex, ok).
+func ftsReadSQLIdent(sqlText string, j int) (string, int, bool) {
+	n := len(sqlText)
+	for j < n && ftsIsSpace(sqlText[j]) {
+		j++
+	}
+	if j >= n {
+		return "", j, false
+	}
+	if sqlText[j] == '"' {
+		j++
+		start := j
+		for j < n {
+			if sqlText[j] == '"' {
+				if j+1 < n && sqlText[j+1] == '"' {
+					return "", j, false
+				}
+				return sqlText[start:j], j + 1, j > start
+			}
+			j++
+		}
+		return "", j, false
+	}
+	start := j
+	for j < n && ftsIsIdentChar(sqlText[j]) {
+		j++
+	}
+	return sqlText[start:j], j, j > start
+}
+
+func ftsIsClauseKeyword(tok string) bool {
+	return strings.EqualFold(tok, "WHERE") ||
+		strings.EqualFold(tok, "ORDER") ||
+		strings.EqualFold(tok, "GROUP") ||
+		strings.EqualFold(tok, "HAVING") ||
+		strings.EqualFold(tok, "LIMIT") ||
+		strings.EqualFold(tok, "OFFSET") ||
+		strings.EqualFold(tok, "FETCH") ||
+		strings.EqualFold(tok, "JOIN") ||
+		strings.EqualFold(tok, "INNER") ||
+		strings.EqualFold(tok, "LEFT") ||
+		strings.EqualFold(tok, "RIGHT") ||
+		strings.EqualFold(tok, "FULL") ||
+		strings.EqualFold(tok, "CROSS") ||
+		strings.EqualFold(tok, "ON") ||
+		strings.EqualFold(tok, "USING") ||
+		strings.EqualFold(tok, "UNION") ||
+		strings.EqualFold(tok, "INTERSECT") ||
+		strings.EqualFold(tok, "EXCEPT") ||
+		strings.EqualFold(tok, "SET") ||
+		strings.EqualFold(tok, "VALUES") ||
+		strings.EqualFold(tok, "RETURNING")
+}
+
+// ftsExtractFromTableAndAlias extracts the first top-level FROM table
+// identifier and optional table alias from sqlText without allocating.
+func ftsExtractFromTableAndAlias(sqlText string) (table, alias string) {
+	n := len(sqlText)
+	depth := 0
+	var prevNonSpace byte
+	for i := 0; i < n; {
+		if next, skipped := ftsSkipSQLIgnored(sqlText, i); skipped {
+			prevNonSpace = sqlText[i]
+			i = next
+			continue
+		}
+		c := sqlText[i]
+		switch c {
+		case '(':
+			depth++
+			prevNonSpace = c
+			i++
+			continue
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			prevNonSpace = c
+			i++
+			continue
+		}
+		if depth == 0 && prevNonSpace != '.' && (c == 'F' || c == 'f') && i+4 <= n &&
+			(i == 0 || !ftsIsIdentChar(sqlText[i-1])) &&
+			strings.EqualFold(sqlText[i:i+4], "FROM") &&
+			(i+4 == n || !ftsIsIdentChar(sqlText[i+4])) {
+			tbl, next, ok := ftsReadSQLIdent(sqlText, i+4)
+			if !ok {
+				return "", ""
+			}
+			tok, afterTok, hasTok := ftsReadSQLIdent(sqlText, next)
+			if !hasTok {
+				return tbl, ""
+			}
+			if strings.EqualFold(tok, "AS") {
+				al, _, okAl := ftsReadSQLIdent(sqlText, afterTok)
+				if okAl {
+					return tbl, al
+				}
+				return tbl, ""
+			}
+			if !ftsIsClauseKeyword(tok) {
+				return tbl, tok
+			}
+			return tbl, ""
+		}
+		if !ftsIsSpace(c) {
+			prevNonSpace = c
+		}
+		i++
+	}
+	return "", ""
+}
+
+// ftsExtractMatchPath extracts the full dotted SQL path immediately preceding
+// the first unquoted `==>` operator in sqlText without allocating.
+func ftsExtractMatchPath(sqlText string) string {
+	n := len(sqlText)
+	idx := -1
+	for i := 0; i < n; {
+		if next, skipped := ftsSkipSQLIgnored(sqlText, i); skipped {
+			i = next
+			continue
+		}
+		if sqlText[i] == '=' && i+2 < n && sqlText[i+1] == '=' && sqlText[i+2] == '>' {
+			idx = i
+			break
+		}
+		i++
+	}
+	if idx <= 0 {
+		return ""
+	}
+	end := idx
+	for end > 0 && ftsIsSpace(sqlText[end-1]) {
+		end--
+	}
+	if end == 0 {
+		return ""
+	}
+	pos := end
+	for {
+		if pos == 0 {
+			return ""
+		}
+		if sqlText[pos-1] == '"' {
+			pos--
+			segEnd := pos
+			for pos > 0 && sqlText[pos-1] != '"' {
+				pos--
+			}
+			if pos == 0 || pos == segEnd {
+				return ""
+			}
+			pos-- // include opening '"'
+		} else {
+			segEnd := pos
+			for pos > 0 && ftsIsIdentChar(sqlText[pos-1]) {
+				pos--
+			}
+			if pos == segEnd {
+				return ""
+			}
+		}
+		// Check for a preceding `.` separating dotted path segments.
+		j := pos
+		for j > 0 && ftsIsSpace(sqlText[j-1]) {
+			j--
+		}
+		if j > 0 && sqlText[j-1] == '.' {
+			j--
+			for j > 0 && ftsIsSpace(sqlText[j-1]) {
+				j--
+			}
+			pos = j
+			continue
+		}
+		break
+	}
+	return sqlText[pos:end]
+}
+
+// ftsPathMatchesJSONPointer reports whether sqlPath (e.g. `body`, `d.body`,
+// `meta.body`, `d.meta.body`, `"meta"."body"`) refers to jsonPtr (e.g. `/body`,
+// `/meta/body`) on table/alias, with zero allocations.
+func ftsPathMatchesJSONPointer(sqlPath, table, alias, jsonPtr string) bool {
+	if len(jsonPtr) < 2 || jsonPtr[0] != '/' {
+		return false
+	}
+	if ftsDottedEqualsPointer(sqlPath, jsonPtr[1:]) {
+		return true
+	}
+	first, rest, hasMore := ftsSplitFirstSQLPathSeg(sqlPath)
+	if !hasMore {
+		return false
+	}
+	if (alias != "" && first == alias) || (table != "" && first == table) {
+		return ftsDottedEqualsPointer(rest, jsonPtr[1:])
+	}
+	return false
+}
+
+func ftsSplitFirstSQLPathSeg(sqlPath string) (seg, rest string, hasMore bool) {
+	seg, next, ok := ftsReadSQLIdent(sqlPath, 0)
+	if !ok {
+		return "", "", false
+	}
+	for next < len(sqlPath) && ftsIsSpace(sqlPath[next]) {
+		next++
+	}
+	if next < len(sqlPath) && sqlPath[next] == '.' {
+		return seg, sqlPath[next+1:], true
+	}
+	return seg, "", false
+}
+
+func ftsDottedEqualsPointer(sqlPath, ptrNoLeadingSlash string) bool {
+	pos := 0
+	ptr := ptrNoLeadingSlash
+	for {
+		seg, next, ok := ftsReadSQLIdent(sqlPath, pos)
+		if !ok {
+			return false
+		}
+		slash := strings.IndexByte(ptr, '/')
+		var want string
+		if slash < 0 {
+			want = ptr
+		} else {
+			want = ptr[:slash]
+		}
+		if seg != want {
+			return false
+		}
+		for next < len(sqlPath) && ftsIsSpace(sqlPath[next]) {
+			next++
+		}
+		if slash < 0 {
+			return next == len(sqlPath)
+		}
+		if next >= len(sqlPath) || sqlPath[next] != '.' {
+			return false
+		}
+		pos = next + 1
+		ptr = ptr[slash+1:]
+	}
+}
+
+func ftsIsIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func ftsIsSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 func removeColumnAt(cols []Column, idx int) []Column {
