@@ -40,11 +40,107 @@ type laneCounters struct {
 	_          [32]byte
 }
 
+// laneGroupSnapshotEntry is the immutable per-group value snapshot published
+// for lock-free concurrent lane reads. Storing pure value copies rather than a
+// live Runtime pointer avoids any data race with concurrent Remove, Close,
+// QuiesceSQLGeneration, or InstallSQLGeneration mutating Runtime.apply.
+type laneGroupSnapshotEntry struct {
+	policy     uint64
+	protection uint64
+	ownership  uint64
+	schema     uint64
+	routing    uint64
+	generation uint64
+	ok         bool
+}
+
+// laneGroupSnapshot is an immutable copy-on-write snapshot of one lane's active
+// groups, published under executionLane.mu and read lock-free via atomic.Pointer.
+type laneGroupSnapshot struct {
+	closed bool
+	groups map[raftmember.GroupKey]laneGroupSnapshotEntry
+}
+
 type executionLane struct {
-	mu       sync.RWMutex
-	host     *Host
-	counters laneCounters
-	_        [160]byte
+	mu          sync.RWMutex
+	host        *Host
+	counters    laneCounters
+	snapshotRev uint64
+	_           [24]byte
+	snapshot    atomic.Pointer[laneGroupSnapshot]
+	_           [120]byte
+}
+
+func captureGroupSnapshotEntry(group *groupState) (laneGroupSnapshotEntry, bool) {
+	if group == nil || group.failure != nil || group.retiring || group.schemaQuiesced || group.runtime == nil {
+		return laneGroupSnapshotEntry{}, false
+	}
+	source, ok := group.runtime.(logicalEpochRuntime)
+	if !ok {
+		return laneGroupSnapshotEntry{}, false
+	}
+	policy, protection, ownership, schema, routing, generation, published := source.PublishedLogicalEpochs()
+	if !published {
+		return laneGroupSnapshotEntry{}, false
+	}
+	return laneGroupSnapshotEntry{
+		policy:     policy,
+		protection: protection,
+		ownership:  ownership,
+		schema:     schema,
+		routing:    routing,
+		generation: generation,
+		ok:         true,
+	}, true
+}
+
+func (lane *executionLane) syncSnapshotLocked() {
+	if lane.host == nil || lane.host.closed {
+		if existing := lane.snapshot.Load(); existing == nil || !existing.closed {
+			lane.snapshot.Store(&laneGroupSnapshot{closed: true})
+		}
+		if lane.host != nil {
+			lane.snapshotRev = lane.host.snapshotRev
+		}
+		return
+	}
+	if lane.host.snapshotRev == lane.snapshotRev && lane.snapshot.Load() != nil {
+		return
+	}
+	groups := make(map[raftmember.GroupKey]laneGroupSnapshotEntry, len(lane.host.groups))
+	for key, group := range lane.host.groups {
+		if entry, ok := captureGroupSnapshotEntry(group); ok {
+			groups[key] = entry
+		}
+	}
+	lane.snapshot.Store(&laneGroupSnapshot{groups: groups})
+	lane.snapshotRev = lane.host.snapshotRev
+}
+
+func (lane *executionLane) syncGroupEpochsLocked(key raftmember.GroupKey) {
+	lane.syncSnapshotLocked()
+	if key == (raftmember.GroupKey{}) || lane.host == nil || lane.host.closed {
+		return
+	}
+	snap := lane.snapshot.Load()
+	if snap == nil || snap.closed {
+		return
+	}
+	nextEntry, nextOK := captureGroupSnapshotEntry(lane.host.groups[key])
+	prevEntry, prevOK := snap.groups[key]
+	if nextOK == prevOK && (!nextOK || nextEntry == prevEntry) {
+		return
+	}
+	groups := make(map[raftmember.GroupKey]laneGroupSnapshotEntry, len(snap.groups)+1)
+	for k, v := range snap.groups {
+		groups[k] = v
+	}
+	if nextOK {
+		groups[key] = nextEntry
+	} else {
+		delete(groups, key)
+	}
+	lane.snapshot.Store(&laneGroupSnapshot{groups: groups})
 }
 
 // ExecutionLanes routes each group to one immutable single-owner Host lane.
@@ -482,7 +578,9 @@ func (lane *ExecutionLane) Close() error {
 	l := &lane.set.lanes[lane.index]
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.host.Close()
+	err := l.host.Close()
+	l.syncSnapshotLocked()
+	return err
 }
 
 // ExecutionLaneStats is an allocation-free snapshot when supplied through
@@ -542,6 +640,7 @@ func newExecutionLanes(count int, build func() (*Host, error)) (*ExecutionLanes,
 			return nil, err
 		}
 		set.lanes[index].host = host
+		set.lanes[index].syncSnapshotLocked()
 	}
 	return set, nil
 }
@@ -605,6 +704,7 @@ func (set *ExecutionLanes) addRuntime(runtime memberRuntime) error {
 	if err != nil {
 		lane.counters.rejected.Add(1)
 	}
+	lane.syncSnapshotLocked()
 	return err
 }
 
@@ -635,6 +735,7 @@ func (set *ExecutionLanes) withGroup(
 	if err != nil {
 		lane.counters.rejected.Add(1)
 	}
+	lane.syncSnapshotLocked()
 	return err
 }
 
@@ -647,7 +748,14 @@ func (set *ExecutionLanes) QuiesceSQLGeneration(key raftmember.GroupKey) error {
 	if err != nil {
 		return err
 	}
-	return lane.host.QuiesceSQLGeneration(key)
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	if set.state.Load() != executionLanesOpen {
+		return ErrHostClosed
+	}
+	err = lane.host.QuiesceSQLGeneration(key)
+	lane.syncSnapshotLocked()
+	return err
 }
 func (set *ExecutionLanes) FenceCommittedSchemaGeneration(key raftmember.GroupKey) error {
 	lane, err := set.laneFor(key)
@@ -676,7 +784,14 @@ func (set *ExecutionLanes) InstallSQLGeneration(
 	if err != nil {
 		return err
 	}
-	return lane.host.InstallSQLGeneration(key, database, apply, expectedSQL, expectedApply)
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	if set.state.Load() != executionLanesOpen {
+		return ErrHostClosed
+	}
+	err = lane.host.InstallSQLGeneration(key, database, apply, expectedSQL, expectedApply)
+	lane.syncSnapshotLocked()
+	return err
 }
 
 func (set *ExecutionLanes) EnqueueMessage(key raftmember.GroupKey, message *pb.Message) error {
@@ -977,12 +1092,15 @@ func (set *ExecutionLanes) PublishedLogicalEpochs(
 	if err != nil {
 		return 0, 0, 0, 0, 0, 0, false
 	}
-	lane.mu.Lock()
-	defer lane.mu.Unlock()
-	if set.state.Load() != executionLanesOpen || lane.host == nil {
+	snap := lane.snapshot.Load()
+	if snap == nil || snap.closed {
 		return 0, 0, 0, 0, 0, 0, false
 	}
-	return lane.host.PublishedLogicalEpochs(key)
+	entry, found := snap.groups[key]
+	if !found || !entry.ok {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return entry.policy, entry.protection, entry.ownership, entry.schema, entry.routing, entry.generation, true
 }
 
 func (set *ExecutionLanes) SnapshotBaseCertificate(
@@ -1085,7 +1203,10 @@ func (set *ExecutionLanes) RunOne(index int) (Progress, bool, error) {
 	}
 	progress, done, err := lane.host.RunOne()
 	if done {
+		lane.syncGroupEpochsLocked(progress.Group)
 		lane.counters.progressed.Add(1)
+	} else {
+		lane.syncSnapshotLocked()
 	}
 	if err != nil {
 		lane.counters.failures.Add(1)
@@ -1179,6 +1300,7 @@ func (set *ExecutionLanes) Close() error {
 		lane := &set.lanes[index]
 		if lane.host != nil {
 			joined = errors.Join(joined, lane.host.Close())
+			lane.syncSnapshotLocked()
 		}
 	}
 	if joined == nil {

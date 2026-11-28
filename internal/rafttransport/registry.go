@@ -311,9 +311,126 @@ type StaticRegistry struct {
 	localMembers      map[raftmember.GroupKey]uint64
 	digests           map[raftmember.GroupKey][sha256.Size]byte
 	authorities       map[raftmember.GroupKey]*authoritySlot
+	_                 [64]byte
+	readSnap          atomic.Pointer[registryReadSnapshot]
+	_                 [64]byte
 	dynamicMu         sync.Mutex
 	dynamic           atomic.Pointer[dynamicEnrollment]
 	canonical         frameBufferPool
+}
+
+// registryReadSnapshot is a pre-merged, immutable copy-on-write read view of
+// static + dynamic enrollment state. Writers publish a fresh snapshot under
+// dynamicMu while hot-path readers perform a single atomic pointer load and
+// one map lookup with zero allocations and no mutex contention.
+type registryReadSnapshot struct {
+	nodes                map[memberKey]NodeID
+	members              map[nodeKey]uint64
+	localMembers         map[raftmember.GroupKey]uint64
+	physical             map[NodeID]PhysicalPeer
+	digests              map[raftmember.GroupKey][sha256.Size]byte
+	legacyDigests        map[raftmember.GroupKey][sha256.Size]byte
+	authorities          map[raftmember.GroupKey]*authoritySlot
+	peerDigest           [sha256.Size]byte
+	hasDynamicPeerDigest bool
+	directoryRevision    uint64
+}
+
+func (registry *StaticRegistry) buildReadSnapshot(current *dynamicEnrollment) *registryReadSnapshot {
+	snap := &registryReadSnapshot{
+		nodes:             make(map[memberKey]NodeID, len(registry.nodes)),
+		members:           registry.members,
+		localMembers:      registry.localMembers,
+		physical:          registry.physical,
+		digests:           registry.digests,
+		authorities:       registry.authorities,
+		directoryRevision: registry.currentDirectoryRevision(current),
+	}
+	for k, rec := range registry.nodes {
+		if !registry.memberIsRetired(current, k) {
+			snap.nodes[k] = rec.node
+		}
+	}
+	if current != nil {
+		for k, rec := range current.nodes {
+			if !registry.memberIsRetired(current, k) {
+				snap.nodes[k] = rec.node
+			}
+		}
+		if len(current.members) > 0 || len(current.retiredMembers) > 0 {
+			snap.members = make(map[nodeKey]uint64, len(registry.members)+len(current.members))
+			for k, memberID := range registry.members {
+				snap.members[k] = memberID
+			}
+			for k, memberID := range current.members {
+				snap.members[k] = memberID
+			}
+			if len(current.retiredMembers) > 0 {
+				for k, memberID := range snap.members {
+					if registry.memberIsRetired(current, memberKey{group: k.group, memberID: memberID}) {
+						delete(snap.members, k)
+					}
+				}
+			}
+		}
+		if len(current.localMembers) > 0 {
+			snap.localMembers = make(map[raftmember.GroupKey]uint64, len(registry.localMembers)+len(current.localMembers))
+			for k, memberID := range registry.localMembers {
+				snap.localMembers[k] = memberID
+			}
+			for k, memberID := range current.localMembers {
+				snap.localMembers[k] = memberID
+			}
+		}
+		if len(current.physical) > 0 || len(current.purgedPhysical) > 0 {
+			snap.physical = make(map[NodeID]PhysicalPeer, len(registry.physical)+len(current.physical))
+			for k, peer := range registry.physical {
+				snap.physical[k] = peer
+			}
+			for k, peer := range current.physical {
+				snap.physical[k] = peer
+			}
+			for k := range current.purgedPhysical {
+				delete(snap.physical, k)
+			}
+		}
+		if len(current.digests) > 0 {
+			snap.digests = make(map[raftmember.GroupKey][sha256.Size]byte, len(registry.digests)+len(current.digests))
+			for k, digest := range registry.digests {
+				snap.digests[k] = digest
+			}
+			for k, digest := range current.digests {
+				snap.digests[k] = digest
+			}
+		}
+		if len(current.legacyDigests) > 0 {
+			snap.legacyDigests = make(map[raftmember.GroupKey][sha256.Size]byte, len(current.legacyDigests))
+			for k, digest := range current.legacyDigests {
+				snap.legacyDigests[k] = digest
+			}
+		}
+		if len(current.authorities) > 0 {
+			snap.authorities = make(map[raftmember.GroupKey]*authoritySlot, len(registry.authorities)+len(current.authorities))
+			for k, slot := range current.authorities {
+				snap.authorities[k] = slot
+			}
+			// Static authority slots take precedence over dynamic overlay, matching authoritySlot.
+			for k, slot := range registry.authorities {
+				snap.authorities[k] = slot
+			}
+		}
+		if current.peerDigest != ([sha256.Size]byte{}) {
+			snap.peerDigest = current.peerDigest
+			snap.hasDynamicPeerDigest = true
+		}
+	}
+	return snap
+}
+
+func (registry *StaticRegistry) publishDynamic(next *dynamicEnrollment) {
+	snap := registry.buildReadSnapshot(next)
+	registry.dynamic.Store(next)
+	registry.readSnap.Store(snap)
 }
 
 // dynamicEnrollment is a copy-on-write overlay for groups adopted after
@@ -480,6 +597,7 @@ func NewStaticRegistry(local NodeID, members []Member, limits Limits) (*StaticRe
 		registry.authorities[group] = slot
 		first = last
 	}
+	registry.publishDynamic(registry.dynamic.Load())
 	return registry, nil
 }
 
@@ -561,7 +679,7 @@ func NewStaticRegistryWithDirectory(
 	registry.physical = physical
 	registry.peerDigest = physicalPeerDigest(physical)
 	registry.directoryRevision = directoryRevision
-	registry.dynamic.Store(&dynamicEnrollment{
+	registry.publishDynamic(&dynamicEnrollment{
 		physical:          clonePhysicalPeers(physical),
 		peerDigest:        registry.peerDigest,
 		directoryRevision: directoryRevision,
@@ -590,7 +708,7 @@ func NewNodeRegistryWithDirectory(local NodeID, members []Member, peers []Physic
 	current.memberCount = len(registry.nodes)
 	registry.nodes, registry.members, registry.physical = nil, nil, nil
 	registry.localMembers, registry.digests, registry.authorities = nil, nil, nil
-	registry.dynamic.Store(current)
+	registry.publishDynamic(current)
 	return registry, nil
 }
 
@@ -657,7 +775,7 @@ func newEmptyRegistry(
 		directoryRevision: 1,
 	}
 	registry.peerDigest = physicalPeerDigest(registry.physical)
-	registry.dynamic.Store(&dynamicEnrollment{directoryRevision: registry.directoryRevision})
+	registry.publishDynamic(&dynamicEnrollment{directoryRevision: registry.directoryRevision})
 	return registry, nil
 }
 
@@ -988,7 +1106,7 @@ func (registry *StaticRegistry) enrollPeerWithCommitContext(
 			return err
 		}
 	}
-	registry.dynamic.Store(next)
+	registry.publishDynamic(next)
 	return nil
 }
 
@@ -1152,7 +1270,7 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 				return err
 			}
 		}
-		registry.dynamic.Store(next)
+		registry.publishDynamic(next)
 		return nil
 	}
 	base, successor := registry.certifiedEnrollmentBase(intent.Group, intent.Grant, intent.ExpectedRosterDigest)
@@ -1277,7 +1395,7 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 			return err
 		}
 	}
-	registry.dynamic.Store(next)
+	registry.publishDynamic(next)
 	return nil
 }
 
@@ -1511,7 +1629,7 @@ func (registry *StaticRegistry) installGroup(
 	published := false
 	publish := func() {
 		if !published {
-			registry.dynamic.Store(next)
+			registry.publishDynamic(next)
 			published = true
 		}
 	}
@@ -1578,7 +1696,7 @@ func (registry *StaticRegistry) RemoveGroup(
 	withdrawn := false
 	withdraw := func() {
 		if !withdrawn {
-			registry.dynamic.Store(next)
+			registry.publishDynamic(next)
 			withdrawn = true
 		}
 	}
@@ -1774,6 +1892,12 @@ func (registry *StaticRegistry) dynamicAuthority(group raftmember.GroupKey) *aut
 }
 
 func (registry *StaticRegistry) authoritySlot(group raftmember.GroupKey) *authoritySlot {
+	if registry == nil {
+		return nil
+	}
+	if snap := registry.readSnap.Load(); snap != nil {
+		return snap.authorities[group]
+	}
 	if slot := registry.staticAuthority(group); slot != nil {
 		return slot
 	}
@@ -2253,6 +2377,13 @@ func (registry *StaticRegistry) PhysicalPeer(node NodeID) (PhysicalPeer, error) 
 	if registry == nil || node == (NodeID{}) {
 		return PhysicalPeer{}, ErrNodeNotFound
 	}
+	if snap := registry.readSnap.Load(); snap != nil {
+		peer, ok := snap.physical[node]
+		if !ok {
+			return PhysicalPeer{}, ErrNodeNotFound
+		}
+		return peer, nil
+	}
 	peer, ok := registry.physicalPeerFrom(registry.dynamic.Load(), node)
 	if !ok {
 		return PhysicalPeer{}, ErrNodeNotFound
@@ -2344,6 +2475,12 @@ func (registry *StaticRegistry) PeerDirectoryDigest() [sha256.Size]byte {
 	if registry == nil {
 		return [sha256.Size]byte{}
 	}
+	if snap := registry.readSnap.Load(); snap != nil {
+		if snap.hasDynamicPeerDigest {
+			return snap.peerDigest
+		}
+		return registry.peerDigest
+	}
 	current := registry.dynamic.Load()
 	if current != nil && current.peerDigest != ([sha256.Size]byte{}) {
 		return current.peerDigest
@@ -2356,6 +2493,9 @@ func (registry *StaticRegistry) PeerDirectoryDigest() [sha256.Size]byte {
 func (registry *StaticRegistry) PeerDirectoryRevision() uint64 {
 	if registry == nil {
 		return 0
+	}
+	if snap := registry.readSnap.Load(); snap != nil {
+		return snap.directoryRevision
 	}
 	return registry.currentDirectoryRevision(registry.dynamic.Load())
 }
@@ -2506,7 +2646,7 @@ func (registry *StaticRegistry) RetirePhysicalPeer(
 			return err
 		}
 	}
-	registry.dynamic.Store(next)
+	registry.publishDynamic(next)
 	return nil
 }
 
@@ -2549,7 +2689,7 @@ func (registry *StaticRegistry) ForgetRetiredPeer(proof PeerRetirementProof) err
 	}
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	next.peerDigest = physicalPeerDigest(registry.mergedPhysical(next))
-	registry.dynamic.Store(next)
+	registry.publishDynamic(next)
 	return nil
 }
 
@@ -2601,7 +2741,7 @@ func (registry *StaticRegistry) CompleteRosterHandoff(
 	delete(next.legacyDigests, proof.Group)
 	delete(next.legacyMembers, proof.Group)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
-	registry.dynamic.Store(next)
+	registry.publishDynamic(next)
 	return nil
 }
 
@@ -2718,7 +2858,7 @@ func (registry *StaticRegistry) RetireMember(
 			return err
 		}
 	}
-	registry.dynamic.Store(next)
+	registry.publishDynamic(next)
 	return nil
 }
 
@@ -2726,6 +2866,13 @@ func (registry *StaticRegistry) RetireMember(
 func (registry *StaticRegistry) LocalMember(group raftmember.GroupKey) (uint64, error) {
 	if registry == nil {
 		return 0, ErrGroupNotFound
+	}
+	if snap := registry.readSnap.Load(); snap != nil {
+		memberID, ok := snap.localMembers[group]
+		if !ok {
+			return 0, ErrGroupNotFound
+		}
+		return memberID, nil
 	}
 	view := registry.dynamic.Load()
 	memberID, ok := uint64(0), false
@@ -2747,6 +2894,13 @@ func (registry *StaticRegistry) Node(group raftmember.GroupKey, memberID uint64)
 		return NodeID{}, ErrMemberNotFound
 	}
 	key := memberKey{group: group, memberID: memberID}
+	if snap := registry.readSnap.Load(); snap != nil {
+		node, ok := snap.nodes[key]
+		if !ok {
+			return NodeID{}, ErrMemberNotFound
+		}
+		return node, nil
+	}
 	view := registry.dynamic.Load()
 	if registry.memberIsRetired(view, key) {
 		return NodeID{}, ErrMemberNotFound
@@ -2811,6 +2965,13 @@ func (registry *StaticRegistry) Member(group raftmember.GroupKey, node NodeID) (
 		return 0, ErrNodeNotFound
 	}
 	key := nodeKey{group: group, node: node}
+	if snap := registry.readSnap.Load(); snap != nil {
+		memberID, ok := snap.members[key]
+		if !ok {
+			return 0, ErrNodeNotFound
+		}
+		return memberID, nil
+	}
 	view := registry.dynamic.Load()
 	memberID, ok := uint64(0), false
 	if view != nil {
@@ -2831,6 +2992,10 @@ func (registry *StaticRegistry) Member(group raftmember.GroupKey, node NodeID) (
 func (registry *StaticRegistry) rosterDigest(group raftmember.GroupKey) ([sha256.Size]byte, bool) {
 	if registry == nil {
 		return [sha256.Size]byte{}, false
+	}
+	if snap := registry.readSnap.Load(); snap != nil {
+		digest, ok := snap.digests[group]
+		return digest, ok
 	}
 	view := registry.dynamic.Load()
 	digest, ok := [sha256.Size]byte{}, false
@@ -2860,6 +3025,12 @@ func (registry *StaticRegistry) AcceptsRosterDigest(
 ) bool {
 	if registry == nil || digest == ([sha256.Size]byte{}) {
 		return false
+	}
+	if snap := registry.readSnap.Load(); snap != nil {
+		if current, found := snap.digests[group]; found && current == digest {
+			return true
+		}
+		return snap.legacyDigests[group] == digest
 	}
 	if current, found := registry.rosterDigest(group); found && current == digest {
 		return true

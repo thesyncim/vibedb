@@ -12,17 +12,33 @@ import (
 
 var ErrReplicatedAuthentication = errors.New("shardservice: replicated peer authentication failed")
 
+// replicatedServerTLSSnapshot is the immutable copy-on-write state published on
+// construction and Rotate so hot-path readers (snapshot, LocalIdentity, Stats,
+// and fail-fast admission checks) never contend on ReplicatedServerTLS.mu.
+type replicatedServerTLSSnapshot struct {
+	tls           *rafttransport.PeerTLS
+	allow         map[rafttransport.NodeID]struct{}
+	localIdentity rafttransport.PeerIdentity
+	generation    uint64
+}
+
 // ReplicatedServerTLS is the mandatory mTLS capability for a native RF3
 // listener. Its allowlist is an immutable set of certificate-bound gateway
 // NodeIDs; no subject strings or unauthenticated connection fallback exists.
 type ReplicatedServerTLS struct {
-	mu                sync.Mutex
-	tls               *rafttransport.PeerTLS
-	allow             map[rafttransport.NodeID]struct{}
-	generation        uint64
-	generationAtomic  atomic.Uint64
-	active            map[net.Conn]uint64
-	localBindings     map[*replicatedLocalBinding]struct{}
+	state            atomic.Pointer[replicatedServerTLSSnapshot]
+	generationAtomic atomic.Uint64
+	activeCount      atomic.Int64
+	_                [40]byte // isolate read-mostly atomics from mu
+
+	mu            sync.Mutex
+	tls           *rafttransport.PeerTLS
+	allow         map[rafttransport.NodeID]struct{}
+	generation    uint64
+	active        map[net.Conn]uint64
+	localBindings map[*replicatedLocalBinding]struct{}
+
+	_                 [64]byte // isolate hot atomic counters from write-side mu
 	authenticated     atomic.Uint64
 	authRejected      atomic.Uint64
 	handshakeRejected atomic.Uint64
@@ -44,6 +60,12 @@ func NewReplicatedServerTLS(profile *rafttransport.PeerTLS, allowed []rafttransp
 		active:        make(map[net.Conn]uint64),
 		localBindings: make(map[*replicatedLocalBinding]struct{}),
 	}
+	capability.state.Store(&replicatedServerTLSSnapshot{
+		tls:           profile,
+		allow:         allow,
+		localIdentity: profile.LocalIdentity(),
+		generation:    1,
+	})
 	capability.generationAtomic.Store(1)
 	return capability, nil
 }
@@ -66,9 +88,14 @@ func replicatedGatewayAllowlist(nodes []rafttransport.NodeID) (map[rafttransport
 }
 
 func (capability *ReplicatedServerTLS) snapshot() (*rafttransport.PeerTLS, uint64) {
-	capability.mu.Lock()
-	defer capability.mu.Unlock()
-	return capability.tls, capability.generation
+	if capability == nil {
+		return nil, 0
+	}
+	snap := capability.state.Load()
+	if snap == nil {
+		return nil, 0
+	}
+	return snap.tls, snap.generation
 }
 
 // LocalIdentity returns the certificate-bound identity of the storage service
@@ -78,8 +105,11 @@ func (capability *ReplicatedServerTLS) LocalIdentity() rafttransport.PeerIdentit
 	if capability == nil {
 		return rafttransport.PeerIdentity{}
 	}
-	profile, _ := capability.snapshot()
-	return profile.LocalIdentity()
+	snap := capability.state.Load()
+	if snap == nil {
+		return rafttransport.PeerIdentity{}
+	}
+	return snap.localIdentity
 }
 
 func (capability *ReplicatedServerTLS) admit(connection rafttransport.PeerConnection, generation uint64) bool {
@@ -87,6 +117,15 @@ func (capability *ReplicatedServerTLS) admit(connection rafttransport.PeerConnec
 		return false
 	}
 	identity := connection.PeerIdentity()
+	// Lock-free fail-fast check against the immutable COW snapshot before
+	// acquiring mu to register the active connection.
+	snap := capability.state.Load()
+	if snap == nil || generation != snap.generation {
+		return false
+	}
+	if _, allowed := snap.allow[identity.Node]; !allowed {
+		return false
+	}
 	capability.mu.Lock()
 	defer capability.mu.Unlock()
 	if generation != capability.generation {
@@ -96,12 +135,14 @@ func (capability *ReplicatedServerTLS) admit(connection rafttransport.PeerConnec
 		return false
 	}
 	capability.active[connection] = generation
+	capability.activeCount.Store(int64(len(capability.active)))
 	return true
 }
 
 func (capability *ReplicatedServerTLS) release(connection net.Conn) {
 	capability.mu.Lock()
 	delete(capability.active, connection)
+	capability.activeCount.Store(int64(len(capability.active)))
 	capability.mu.Unlock()
 }
 
@@ -115,6 +156,7 @@ func (capability *ReplicatedServerTLS) closeActive() {
 		_ = connection.Close()
 		delete(capability.active, connection)
 	}
+	capability.activeCount.Store(0)
 	capability.mu.Unlock()
 }
 
@@ -126,13 +168,20 @@ func (capability *ReplicatedServerTLS) Rotate(profile *rafttransport.PeerTLS, al
 	if capability == nil || profile == nil || profile.LocalIdentity().Node == (rafttransport.NodeID{}) || err != nil {
 		return ErrReplicatedAuthentication
 	}
+	localIdentity := profile.LocalIdentity()
 	capability.mu.Lock()
-	if profile.LocalIdentity() != capability.tls.LocalIdentity() {
+	if localIdentity != capability.tls.LocalIdentity() {
 		capability.mu.Unlock()
 		return ErrReplicatedAuthentication
 	}
 	capability.tls, capability.allow = profile, allow
 	capability.generation++
+	capability.state.Store(&replicatedServerTLSSnapshot{
+		tls:           profile,
+		allow:         allow,
+		localIdentity: localIdentity,
+		generation:    capability.generation,
+	})
 	capability.generationAtomic.Store(capability.generation)
 	for binding := range capability.localBindings {
 		binding.cancel()
@@ -142,6 +191,7 @@ func (capability *ReplicatedServerTLS) Rotate(profile *rafttransport.PeerTLS, al
 		_ = connection.Close()
 		delete(capability.active, connection)
 	}
+	capability.activeCount.Store(0)
 	capability.mu.Unlock()
 	return nil
 }
@@ -150,10 +200,17 @@ func (capability *ReplicatedServerTLS) Stats() ReplicatedServerTLSStats {
 	if capability == nil {
 		return ReplicatedServerTLSStats{}
 	}
-	capability.mu.Lock()
-	generation, active := capability.generation, len(capability.active)
-	capability.mu.Unlock()
-	return ReplicatedServerTLSStats{Authenticated: capability.authenticated.Load(), AuthenticationRejected: capability.authRejected.Load(), HandshakeRejected: capability.handshakeRejected.Load(), Generation: generation, Active: active}
+	var generation uint64
+	if snap := capability.state.Load(); snap != nil {
+		generation = snap.generation
+	}
+	return ReplicatedServerTLSStats{
+		Authenticated:          capability.authenticated.Load(),
+		AuthenticationRejected: capability.authRejected.Load(),
+		HandshakeRejected:      capability.handshakeRejected.Load(),
+		Generation:             generation,
+		Active:                 int(capability.activeCount.Load()),
+	}
 }
 
 // ServeAuthenticated is the production RF3 listener. Raw connection and TLS

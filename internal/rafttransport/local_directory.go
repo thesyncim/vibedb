@@ -62,6 +62,6 @@ func (registry *StaticRegistry) BindLocalPeerContext(ctx context.Context, intent
 	merged := registry.mergedPhysical(current)
 	merged[registry.local] = intent.Peer
 	next.peerDigest = physicalPeerDigest(merged)
-	registry.dynamic.Store(next)
+	registry.publishDynamic(next)
 	return nil
 }

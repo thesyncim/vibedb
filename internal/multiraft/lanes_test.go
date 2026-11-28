@@ -786,3 +786,198 @@ func BenchmarkExecutionLanesHotShardIsolation(b *testing.B) {
 		b.Fatal(err)
 	}
 }
+
+type fakeEpochState struct {
+	policy     uint64
+	ownership  uint64
+	generation uint64
+}
+
+type fakeLogicalEpochRuntime struct {
+	*fakeRuntime
+	// apply is intentionally non-atomic (matching raftmember.Runtime.apply) so
+	// -race immediately catches any lock-free reader touching Runtime directly
+	// while Close or QuiesceSQLGeneration mutates it.
+	apply *fakeEpochState
+}
+
+func (r *fakeLogicalEpochRuntime) PublishedLogicalEpochs() (policy, protection, ownership, schema, routing, generation uint64, ok bool) {
+	if r == nil || r.apply == nil {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return r.apply.policy, 0, r.apply.ownership, 0, 0, r.apply.generation, r.apply.ownership != 0
+}
+
+func (r *fakeLogicalEpochRuntime) Close() error {
+	r.apply = nil
+	return r.fakeRuntime.Close()
+}
+
+func (r *fakeLogicalEpochRuntime) QuiesceSQLGeneration() error {
+	r.apply = nil
+	return r.fakeRuntime.QuiesceSQLGeneration()
+}
+
+func (r *fakeLogicalEpochRuntime) Tick() error {
+	if r.apply != nil {
+		r.apply.policy++
+	}
+	return r.fakeRuntime.Tick()
+}
+
+func TestExecutionLanesPublishedLogicalEpochsConcurrent(t *testing.T) {
+	set, err := NewExecutionLanes(4, testHostLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := set.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+	}()
+	const groups = 16
+	runtimes := make([]*fakeLogicalEpochRuntime, groups)
+	for i := range runtimes {
+		rt := &fakeLogicalEpochRuntime{
+			fakeRuntime: newFakeRuntime(byte(i + 1)),
+			apply: &fakeEpochState{
+				policy:     uint64(i + 1),
+				ownership:  uint64(i + 100),
+				generation: 1,
+			},
+		}
+		if err := set.addRuntime(rt); err != nil {
+			t.Fatal(err)
+		}
+		runtimes[i] = rt
+	}
+	churnKey := newFakeRuntime(200).identity.Group
+	churnLane, err := set.Lane(churnKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for !stop.Load() {
+				rt := runtimes[(worker*3)%groups]
+				p, _, o, _, _, gen, ok := set.PublishedLogicalEpochs(rt.identity.Group)
+				if ok && (p == 0 || o == 0 || gen == 0) {
+					t.Errorf("unexpected zero epoch: p=%d o=%d gen=%d", p, o, gen)
+					return
+				}
+				// Concurrently read the churned group while it is added,
+				// progressed, quiesced, removed, and closed.
+				cp, _, co, _, _, cgen, cok := set.PublishedLogicalEpochs(churnKey)
+				if cok && (cp == 0 || co == 0 || cgen == 0) {
+					t.Errorf("unexpected zero churn epoch: p=%d o=%d gen=%d", cp, co, cgen)
+					return
+				}
+			}
+		}(g)
+	}
+	// Mutate snapshots concurrently via Add/RunOne/Quiesce/Remove on churnKey.
+	for round := 0; round < 20; round++ {
+		churn := &fakeLogicalEpochRuntime{
+			fakeRuntime: newFakeRuntime(200),
+			apply: &fakeEpochState{
+				policy:     7,
+				ownership:  77,
+				generation: uint64(round + 1),
+			},
+		}
+		if err := set.addRuntime(churn); err != nil {
+			t.Fatal(err)
+		}
+		p, _, o, _, _, _, ok := set.PublishedLogicalEpochs(churnKey)
+		if !ok || p != 7 || o != 77 {
+			t.Fatalf("churn epochs=(%d,%d,%v), want (7,77,true)", p, o, ok)
+		}
+		if err := set.RequestTick(churnKey); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			_, progressed, runErr := set.RunOne(churnLane)
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+			if !progressed {
+				break
+			}
+		}
+		p, _, o, _, _, _, ok = set.PublishedLogicalEpochs(churnKey)
+		if !ok || p != 8 || o != 77 {
+			t.Fatalf("post-RunOne churn epochs=(%d,%d,%v), want (8,77,true)", p, o, ok)
+		}
+		if round%2 == 0 {
+			if err := set.QuiesceSQLGeneration(churnKey); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, _, _, _, ok := set.PublishedLogicalEpochs(churnKey); ok {
+				t.Fatal("quiesced group still visible in PublishedLogicalEpochs snapshot")
+			}
+		}
+		if err := set.Remove(churnKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, _, _, ok := set.PublishedLogicalEpochs(churnKey); ok {
+			t.Fatal("removed group still visible in PublishedLogicalEpochs snapshot")
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+}
+
+func BenchmarkExecutionLanesLookupParallel(b *testing.B) {
+	limits := testHostLimits()
+	limits.MaxGroups = 256
+	set, err := NewExecutionLanes(16, limits)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = set.Close() }()
+	keys := make([]raftmember.GroupKey, 64)
+	for i := range keys {
+		rt := &fakeLogicalEpochRuntime{
+			fakeRuntime: newFakeRuntime(byte(i + 1)),
+			apply: &fakeEpochState{
+				policy:     uint64(i + 1),
+				ownership:  uint64(i + 100),
+				generation: 1,
+			},
+		}
+		if err := set.addRuntime(rt); err != nil {
+			b.Fatal(err)
+		}
+		keys[i] = rt.identity.Group
+	}
+	b.Run("Lane", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := 0
+			for pb.Next() {
+				if _, err := set.Lane(keys[idx&63]); err != nil {
+					b.Fatal(err)
+				}
+				idx++
+			}
+		})
+	})
+	b.Run("PublishedLogicalEpochs", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := 0
+			for pb.Next() {
+				if _, _, _, _, _, _, ok := set.PublishedLogicalEpochs(keys[idx&63]); !ok {
+					b.Fatal("expected published logical epochs")
+				}
+				idx++
+			}
+		})
+	})
+}
