@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,6 +39,11 @@ type S3Config struct {
 	Now             func() time.Time
 }
 
+type sigV4KeyCacheEntry struct {
+	dateStamp string
+	key       [sha256.Size]byte
+}
+
 // S3Store is a pure-Go, zero-external-dependency S3-compatible ObjectStore
 // implementing AWS Signature Version 4 (SigV4).
 type S3Store struct {
@@ -51,6 +57,7 @@ type S3Store struct {
 	usePathStyle    bool
 	client          *http.Client
 	now             func() time.Time
+	signingKey      atomic.Pointer[sigV4KeyCacheEntry]
 }
 
 // NewS3Store validates cfg and creates a new S3Store.
@@ -165,12 +172,33 @@ func (s *S3Store) buildURL(objectKey string, query url.Values) (*url.URL, string
 	return &u, rawPath
 }
 
-func (s *S3Store) newSignedRequest(ctx context.Context, method, objectKey string, query url.Values, body []byte) (*http.Request, error) {
+func (s *S3Store) getSigningKey(dateStamp string) []byte {
+	if cached := s.signingKey.Load(); cached != nil && cached.dateStamp == dateStamp {
+		return cached.key[:]
+	}
+	derived := deriveSigV4SigningKey(s.secretAccessKey, dateStamp, s.region, s3ServiceName)
+	entry := &sigV4KeyCacheEntry{dateStamp: dateStamp}
+	copy(entry.key[:], derived)
+	s.signingKey.Store(entry)
+	return entry.key[:]
+}
+
+func (s *S3Store) newSignedRequest(ctx context.Context, method, objectKey string, query url.Values, body []byte, precomputedSHA256 string) (*http.Request, error) {
 	u, rawPath := s.buildURL(objectKey, query)
 
 	var bodyReader io.Reader
 	payloadHash := emptyPayloadSHA256
-	if len(body) > 0 {
+	if precomputedSHA256 != "" {
+		if !isValidSHA256Hex(precomputedSHA256) {
+			return nil, fmt.Errorf("%w: invalid precomputed sha256 digest", ErrCorrupted)
+		}
+		if len(body) > 0 {
+			bodyReader = bytes.NewReader(body)
+			payloadHash = precomputedSHA256
+		} else if precomputedSHA256 != emptyPayloadSHA256 {
+			return nil, fmt.Errorf("%w: precomputed sha256 does not match empty payload", ErrCorrupted)
+		}
+	} else if len(body) > 0 {
 		bodyReader = bytes.NewReader(body)
 		sum := sha256.Sum256(body)
 		payloadHash = hex.EncodeToString(sum[:])
@@ -190,18 +218,27 @@ func (s *S3Store) newSignedRequest(ctx context.Context, method, objectKey string
 		req.Header.Set("X-Amz-Security-Token", s.sessionToken)
 	}
 
-	signV4(req, payloadHash, s.accessKeyID, s.secretAccessKey, s.region, s.now().UTC())
+	now := s.now().UTC()
+	dateStamp := now.Format("20060102")
+	signingKey := s.getSigningKey(dateStamp)
+	signV4WithKey(req, payloadHash, s.accessKeyID, signingKey, s.region, now, dateStamp)
 	return req, nil
 }
 
 func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
+	return s.PutWithSHA256(ctx, key, data, "")
+}
+
+// PutWithSHA256 uploads data to key using a caller-provided lowercase hex SHA-256
+// digest for X-Amz-Content-Sha256, avoiding redundant hashing of the PUT body.
+func (s *S3Store) PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodPut, s.fullKey(key), nil, data)
+	req, err := s.newSignedRequest(ctx, http.MethodPut, s.fullKey(key), nil, data, sha256HexDigest)
 	if err != nil {
 		return fmt.Errorf("pitr: s3 put request: %w", err)
 	}
@@ -226,7 +263,7 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodGet, s.fullKey(key), nil, nil)
+	req, err := s.newSignedRequest(ctx, http.MethodGet, s.fullKey(key), nil, nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("pitr: s3 get request: %w", err)
 	}
@@ -260,7 +297,7 @@ func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	if err := ValidateKey(key); err != nil {
 		return ObjectInfo{}, err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodHead, s.fullKey(key), nil, nil)
+	req, err := s.newSignedRequest(ctx, http.MethodHead, s.fullKey(key), nil, nil, "")
 	if err != nil {
 		return ObjectInfo{}, fmt.Errorf("pitr: s3 head request: %w", err)
 	}
@@ -309,7 +346,7 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	req, err := s.newSignedRequest(ctx, http.MethodDelete, s.fullKey(key), nil, nil)
+	req, err := s.newSignedRequest(ctx, http.MethodDelete, s.fullKey(key), nil, nil, "")
 	if err != nil {
 		return fmt.Errorf("pitr: s3 delete request: %w", err)
 	}
@@ -366,7 +403,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 			q.Set("continuation-token", continuationToken)
 		}
 
-		req, err := s.newSignedRequest(ctx, http.MethodGet, "", q, nil)
+		req, err := s.newSignedRequest(ctx, http.MethodGet, "", q, nil, "")
 		if err != nil {
 			return nil, fmt.Errorf("pitr: s3 list request: %w", err)
 		}
@@ -435,8 +472,13 @@ func s3StatusError(op, key string, resp *http.Response) error {
 // signV4 signs req in-place using AWS Signature Version 4 for service "s3".
 func signV4(req *http.Request, payloadHash, accessKey, secretKey, region string, now time.Time) {
 	now = now.UTC()
-	amzDate := now.Format("20060102T150405Z")
 	dateStamp := now.Format("20060102")
+	signingKey := deriveSigV4SigningKey(secretKey, dateStamp, region, s3ServiceName)
+	signV4WithKey(req, payloadHash, accessKey, signingKey, region, now, dateStamp)
+}
+
+func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey []byte, region string, now time.Time, dateStamp string) {
+	amzDate := now.Format("20060102T150405Z")
 
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
@@ -501,7 +543,6 @@ func signV4(req *http.Request, payloadHash, accessKey, secretKey, region string,
 		hex.EncodeToString(canonicalReqSum[:]),
 	}, "\n")
 
-	signingKey := deriveSigV4SigningKey(secretKey, dateStamp, region, s3ServiceName)
 	signature := hex.EncodeToString(hmacSHA256(signingKey, []byte(stringToSign)))
 
 	authHeader := fmt.Sprintf("%s Credential=%s/%s, SignedHeaders=%s, Signature=%s",

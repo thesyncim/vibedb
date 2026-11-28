@@ -49,6 +49,13 @@ type ObjectStore interface {
 	List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 }
 
+// PrehashedPutter is an optional ObjectStore extension for backends that can
+// accept a caller-precomputed lowercase hex SHA-256 digest of data to avoid
+// redundant hashing (e.g., S3 SigV4 X-Amz-Content-Sha256 or ETag generation).
+type PrehashedPutter interface {
+	PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error
+}
+
 // ValidateKey validates an object key against path traversal and malformed segments.
 func ValidateKey(key string) error {
 	if key == "" {
@@ -114,16 +121,32 @@ func NewMemoryStore() *MemoryStore {
 }
 
 func (m *MemoryStore) Put(ctx context.Context, key string, data []byte) error {
+	return m.PutWithSHA256(ctx, key, data, "")
+}
+
+// PutWithSHA256 stores data at key using a caller-precomputed lowercase hex SHA-256
+// digest as ETag when provided, avoiding redundant hashing of data.
+func (m *MemoryStore) PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
+	etag := sha256HexDigest
+	if etag == "" {
+		sum := sha256.Sum256(data)
+		etag = hex.EncodeToString(sum[:])
+	} else {
+		if !isValidSHA256Hex(etag) {
+			return ErrCorrupted
+		}
+		if len(data) == 0 && etag != emptyPayloadSHA256 {
+			return ErrCorrupted
+		}
+	}
 	copied := make([]byte, len(data))
 	copy(copied, data)
-	sum := sha256.Sum256(copied)
-	etag := hex.EncodeToString(sum[:])
 
 	m.mu.Lock()
 	m.objects[key] = memoryObject{

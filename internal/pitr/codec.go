@@ -2,27 +2,29 @@ package pitr
 
 import (
 	"bytes"
-	"compress/flate"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"io"
+	"hash"
+	"sync"
+
+	"github.com/pierrec/lz4/v4"
 )
 
 const (
-	segmentFormatVersion = uint8(1)
+	segmentFormatVersion = uint8(2)
 
-	// SegmentHeaderSize is the fixed binary header length in bytes.
-	SegmentHeaderSize = 88
+	// SegmentHeaderSize is the fixed binary header length in bytes (v2).
+	SegmentHeaderSize = 92
 	// SegmentChecksumSize is the trailing SHA-256 digest length in bytes.
 	SegmentChecksumSize = sha256.Size
 	// MinSegmentSize is the minimum valid encoded segment length (header + checksum).
 	MinSegmentSize = SegmentHeaderSize + SegmentChecksumSize
 
-	recordHeaderSize = 8 + 8 + 1 + 4 + 4 // LSN + Timestamp + Kind + KeyLen + ValLen = 25 bytes
-
-	// DefaultMaxDecompressedSize caps flate decompression to prevent zip-bomb OOM.
+	// DefaultMaxDecompressedSize caps LZ4 decompression to prevent decompression-bomb OOM.
 	DefaultMaxDecompressedSize = 64 * 1024 * 1024
+
+	maxPooledDecompressBuf = 4 * 1024 * 1024
 )
 
 var segmentMagic = [4]byte{'V', 'P', 'I', 'T'}
@@ -31,8 +33,11 @@ var segmentMagic = [4]byte{'V', 'P', 'I', 'T'}
 type CompressionKind uint8
 
 const (
-	CompressionNone  CompressionKind = 0
-	CompressionFlate CompressionKind = 1
+	CompressionNone CompressionKind = 0
+	CompressionLZ4  CompressionKind = 1
+
+	// DefaultCompression is the default segment compression algorithm (LZ4 block).
+	DefaultCompression = CompressionLZ4
 )
 
 // RecordKind identifies the mutation type of a WAL record.
@@ -66,9 +71,11 @@ type SegmentHeader struct {
 	PrevSegmentSHA256 [32]byte
 	RecordCount       uint32
 	PayloadLen        uint32
+	UncompressedLen   uint32
 }
 
-// SegmentEncoder encodes WAL records into a compact, SHA-256-verified binary segment.
+// SegmentEncoder encodes WAL records into a compact, SHA-256-verified v2 binary segment
+// using delta-varint record framing and optional LZ4 block compression.
 // A SegmentEncoder is reusable across segments via Reset to avoid per-segment heap allocations.
 type SegmentEncoder struct {
 	segmentID    uint64
@@ -76,14 +83,15 @@ type SegmentEncoder struct {
 	compression  CompressionKind
 	firstLSN     uint64
 	lastLSN      uint64
+	lastTS       int64
 	minTimestamp int64
 	maxTimestamp int64
 	recordCount  uint32
 
 	rawBuf  []byte
 	outBuf  []byte
-	compBuf bytes.Buffer
-	flateW  *flate.Writer
+	compBuf []byte
+	lz4Comp lz4.Compressor
 }
 
 // NewSegmentEncoder creates a reusable SegmentEncoder.
@@ -98,16 +106,17 @@ func (e *SegmentEncoder) Reset(segmentID uint64, prevSHA256 [32]byte, compressio
 	e.compression = compression
 	e.firstLSN = 0
 	e.lastLSN = 0
+	e.lastTS = 0
 	e.minTimestamp = 0
 	e.maxTimestamp = 0
 	e.recordCount = 0
 	e.rawBuf = e.rawBuf[:0]
 	e.outBuf = e.outBuf[:0]
-	e.compBuf.Reset()
+	e.compBuf = e.compBuf[:0]
 }
 
-// AppendRecord appends a single WAL record to the segment buffer with zero per-record heap allocations
-// once the underlying buffer has sufficient capacity.
+// AppendRecord appends a single WAL record to the segment buffer using delta-varint
+// framing with zero per-record heap allocations once the underlying buffer has capacity.
 func (e *SegmentEncoder) AppendRecord(rec WALRecord) error {
 	if rec.LSN == 0 {
 		return fmt.Errorf("%w: record LSN must be > 0", ErrCorrupted)
@@ -126,6 +135,12 @@ func (e *SegmentEncoder) AppendRecord(rec WALRecord) error {
 	if uint64(len(rec.Key)) > uint64(^uint32(0)) || uint64(len(rec.Value)) > uint64(^uint32(0)) {
 		return fmt.Errorf("%w: record key or value exceeds uint32 length", ErrCorrupted)
 	}
+	if e.recordCount == ^uint32(0) {
+		return fmt.Errorf("%w: segment record count exceeds uint32", ErrCorrupted)
+	}
+
+	lsnDelta := rec.LSN - e.lastLSN
+	tsDelta := rec.TimestampUnixNano - e.lastTS
 
 	if e.recordCount == 0 {
 		e.firstLSN = rec.LSN
@@ -140,47 +155,57 @@ func (e *SegmentEncoder) AppendRecord(rec WALRecord) error {
 		}
 	}
 	e.lastLSN = rec.LSN
+	e.lastTS = rec.TimestampUnixNano
 	e.recordCount++
 
-	e.rawBuf = binary.LittleEndian.AppendUint64(e.rawBuf, rec.LSN)
-	e.rawBuf = binary.LittleEndian.AppendUint64(e.rawBuf, uint64(rec.TimestampUnixNano))
+	e.rawBuf = binary.AppendUvarint(e.rawBuf, lsnDelta)
+	e.rawBuf = binary.AppendVarint(e.rawBuf, tsDelta)
 	e.rawBuf = append(e.rawBuf, byte(rec.Kind))
-	e.rawBuf = binary.LittleEndian.AppendUint32(e.rawBuf, uint32(len(rec.Key)))
+	e.rawBuf = binary.AppendUvarint(e.rawBuf, uint64(len(rec.Key)))
+	e.rawBuf = binary.AppendUvarint(e.rawBuf, uint64(len(rec.Value)))
 	e.rawBuf = append(e.rawBuf, rec.Key...)
-	e.rawBuf = binary.LittleEndian.AppendUint32(e.rawBuf, uint32(len(rec.Value)))
 	e.rawBuf = append(e.rawBuf, rec.Value...)
 	return nil
 }
 
-// Finalize encodes the header, payload (optionally compressed), and trailing SHA-256 digest.
+// Finalize encodes the v2 header, payload (optionally LZ4-compressed), and trailing SHA-256 digest.
+// If CompressionLZ4 is requested but the payload does not shrink, Finalize automatically stores
+// the segment uncompressed (CompressionNone) to avoid expansion and decode overhead.
 // The returned byte slice aliases the encoder's internal buffer until the next Reset or Finalize.
 func (e *SegmentEncoder) Finalize() ([]byte, [32]byte, error) {
 	if e.recordCount == 0 {
 		return nil, [32]byte{}, ErrEmptySegment
 	}
+	if uint64(len(e.rawBuf)) > uint64(^uint32(0)) {
+		return nil, [32]byte{}, fmt.Errorf("%w: uncompressed payload exceeds uint32 length", ErrCorrupted)
+	}
 
+	effectiveComp := e.compression
 	var payload []byte
 	switch e.compression {
 	case CompressionNone:
 		payload = e.rawBuf
-	case CompressionFlate:
-		e.compBuf.Reset()
-		if e.flateW == nil {
-			w, err := flate.NewWriter(&e.compBuf, flate.DefaultCompression)
-			if err != nil {
-				return nil, [32]byte{}, fmt.Errorf("pitr: create flate writer: %w", err)
-			}
-			e.flateW = w
+	case CompressionLZ4:
+		bound := lz4.CompressBlockBound(len(e.rawBuf))
+		if bound <= 0 {
+			return nil, [32]byte{}, fmt.Errorf("%w: lz4 compress bound overflow", ErrCorrupted)
+		}
+		if cap(e.compBuf) < bound {
+			e.compBuf = make([]byte, bound)
 		} else {
-			e.flateW.Reset(&e.compBuf)
+			e.compBuf = e.compBuf[:bound]
 		}
-		if _, err := e.flateW.Write(e.rawBuf); err != nil {
-			return nil, [32]byte{}, fmt.Errorf("pitr: compress segment: %w", err)
+		n, err := e.lz4Comp.CompressBlock(e.rawBuf, e.compBuf)
+		if err != nil {
+			return nil, [32]byte{}, fmt.Errorf("pitr: lz4 compress segment: %w", err)
 		}
-		if err := e.flateW.Close(); err != nil {
-			return nil, [32]byte{}, fmt.Errorf("pitr: flush compressed segment: %w", err)
+		if n > 0 && n < len(e.rawBuf) {
+			payload = e.compBuf[:n]
+		} else {
+			// Incompressible payload: store raw to avoid expansion and decode cost.
+			effectiveComp = CompressionNone
+			payload = e.rawBuf
 		}
-		payload = e.compBuf.Bytes()
 	default:
 		return nil, [32]byte{}, fmt.Errorf("%w: unsupported compression %d", ErrCorrupted, e.compression)
 	}
@@ -196,10 +221,10 @@ func (e *SegmentEncoder) Finalize() ([]byte, [32]byte, error) {
 		e.outBuf = e.outBuf[:totalLen]
 	}
 
-	// Write fixed 88-byte header.
+	// Write fixed 92-byte v2 header.
 	copy(e.outBuf[0:4], segmentMagic[:])
 	e.outBuf[4] = segmentFormatVersion
-	e.outBuf[5] = byte(e.compression)
+	e.outBuf[5] = byte(effectiveComp)
 	binary.LittleEndian.PutUint16(e.outBuf[6:8], 0)
 	binary.LittleEndian.PutUint64(e.outBuf[8:16], e.segmentID)
 	binary.LittleEndian.PutUint64(e.outBuf[16:24], e.firstLSN)
@@ -209,6 +234,7 @@ func (e *SegmentEncoder) Finalize() ([]byte, [32]byte, error) {
 	copy(e.outBuf[48:80], e.prevSHA256[:])
 	binary.LittleEndian.PutUint32(e.outBuf[80:84], e.recordCount)
 	binary.LittleEndian.PutUint32(e.outBuf[84:88], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(e.outBuf[88:92], uint32(len(e.rawBuf)))
 
 	// Write payload.
 	copy(e.outBuf[SegmentHeaderSize:SegmentHeaderSize+len(payload)], payload)
@@ -226,8 +252,6 @@ type SegmentDecoder struct {
 	MaxDecompressedSize int
 
 	decompressBuf []byte
-	byteReader    bytes.Reader
-	flateReader   io.ReadCloser
 }
 
 // NewSegmentDecoder creates a reusable SegmentDecoder with DefaultMaxDecompressedSize.
@@ -237,6 +261,31 @@ func NewSegmentDecoder() *SegmentDecoder {
 	}
 }
 
+var decoderPool = sync.Pool{
+	New: func() any {
+		return NewSegmentDecoder()
+	},
+}
+
+func getPooledDecoder() *SegmentDecoder {
+	d := decoderPool.Get().(*SegmentDecoder)
+	d.MaxDecompressedSize = DefaultMaxDecompressedSize
+	return d
+}
+
+func putPooledDecoder(d *SegmentDecoder) {
+	if cap(d.decompressBuf) > maxPooledDecompressBuf {
+		d.decompressBuf = nil
+	}
+	decoderPool.Put(d)
+}
+
+var sha256Pool = sync.Pool{
+	New: func() any {
+		return sha256.New()
+	},
+}
+
 func (d *SegmentDecoder) maxDecompressed() int {
 	if d.MaxDecompressedSize > 0 {
 		return d.MaxDecompressedSize
@@ -244,59 +293,76 @@ func (d *SegmentDecoder) maxDecompressed() int {
 	return DefaultMaxDecompressedSize
 }
 
-// DecodeHeader validates the binary header and trailing SHA-256 checksum without decoding records.
-func (d *SegmentDecoder) DecodeHeader(data []byte) (SegmentHeader, [32]byte, error) {
+func parseSegmentHeaderFields(data []byte) (SegmentHeader, error) {
 	if len(data) < MinSegmentSize {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: segment too short (%d bytes)", ErrCorrupted, len(data))
+		return SegmentHeader{}, fmt.Errorf("%w: segment too short (%d bytes)", ErrCorrupted, len(data))
 	}
 	if data[0] != segmentMagic[0] || data[1] != segmentMagic[1] || data[2] != segmentMagic[2] || data[3] != segmentMagic[3] {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: bad segment magic", ErrCorrupted)
+		return SegmentHeader{}, fmt.Errorf("%w: bad segment magic", ErrCorrupted)
 	}
 	version := data[4]
 	if version != segmentFormatVersion {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: unsupported segment version %d", ErrCorrupted, version)
+		return SegmentHeader{}, fmt.Errorf("%w: unsupported segment version %d", ErrCorrupted, version)
 	}
 	comp := CompressionKind(data[5])
-	if comp != CompressionNone && comp != CompressionFlate {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: unsupported compression %d", ErrCorrupted, comp)
+	if comp != CompressionNone && comp != CompressionLZ4 {
+		return SegmentHeader{}, fmt.Errorf("%w: unsupported compression %d", ErrCorrupted, comp)
 	}
 	if binary.LittleEndian.Uint16(data[6:8]) != 0 {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: non-zero reserved header bytes", ErrCorrupted)
+		return SegmentHeader{}, fmt.Errorf("%w: non-zero reserved header bytes", ErrCorrupted)
 	}
 
 	hdr := SegmentHeader{
-		Version:      version,
-		Compression:  comp,
-		SegmentID:    binary.LittleEndian.Uint64(data[8:16]),
-		FirstLSN:     binary.LittleEndian.Uint64(data[16:24]),
-		LastLSN:      binary.LittleEndian.Uint64(data[24:32]),
-		MinTimestamp: int64(binary.LittleEndian.Uint64(data[32:40])),
-		MaxTimestamp: int64(binary.LittleEndian.Uint64(data[40:48])),
-		RecordCount:  binary.LittleEndian.Uint32(data[80:84]),
-		PayloadLen:   binary.LittleEndian.Uint32(data[84:88]),
+		Version:         version,
+		Compression:     comp,
+		SegmentID:       binary.LittleEndian.Uint64(data[8:16]),
+		FirstLSN:        binary.LittleEndian.Uint64(data[16:24]),
+		LastLSN:         binary.LittleEndian.Uint64(data[24:32]),
+		MinTimestamp:    int64(binary.LittleEndian.Uint64(data[32:40])),
+		MaxTimestamp:    int64(binary.LittleEndian.Uint64(data[40:48])),
+		RecordCount:     binary.LittleEndian.Uint32(data[80:84]),
+		PayloadLen:      binary.LittleEndian.Uint32(data[84:88]),
+		UncompressedLen: binary.LittleEndian.Uint32(data[88:92]),
 	}
 	copy(hdr.PrevSegmentSHA256[:], data[48:80])
 
 	if hdr.RecordCount == 0 {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: zero record count", ErrCorrupted)
+		return SegmentHeader{}, fmt.Errorf("%w: zero record count", ErrCorrupted)
 	}
 	if hdr.FirstLSN == 0 || hdr.LastLSN < hdr.FirstLSN {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: invalid LSN range [%d, %d]", ErrCorrupted, hdr.FirstLSN, hdr.LastLSN)
+		return SegmentHeader{}, fmt.Errorf("%w: invalid LSN range [%d, %d]", ErrCorrupted, hdr.FirstLSN, hdr.LastLSN)
 	}
 	lsnSpan := hdr.LastLSN - hdr.FirstLSN
 	if lsnSpan > uint64(hdr.RecordCount)-1 {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: LSN range [%d, %d] has gaps for %d records", ErrLSNGap, hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
+		return SegmentHeader{}, fmt.Errorf("%w: LSN range [%d, %d] has gaps for %d records", ErrLSNGap, hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
 	}
 	if lsnSpan < uint64(hdr.RecordCount)-1 {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: LSN range [%d, %d] too small for %d records", ErrCorrupted, hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
+		return SegmentHeader{}, fmt.Errorf("%w: LSN range [%d, %d] too small for %d records", ErrCorrupted, hdr.FirstLSN, hdr.LastLSN, hdr.RecordCount)
 	}
 	if hdr.MaxTimestamp < hdr.MinTimestamp {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: invalid timestamp range [%d, %d]", ErrCorrupted, hdr.MinTimestamp, hdr.MaxTimestamp)
+		return SegmentHeader{}, fmt.Errorf("%w: invalid timestamp range [%d, %d]", ErrCorrupted, hdr.MinTimestamp, hdr.MaxTimestamp)
 	}
 
 	actualPayloadLen := uint64(len(data) - MinSegmentSize)
 	if uint64(hdr.PayloadLen) != actualPayloadLen {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: payload length mismatch: header=%d actual=%d", ErrCorrupted, hdr.PayloadLen, actualPayloadLen)
+		return SegmentHeader{}, fmt.Errorf("%w: payload length mismatch: header=%d actual=%d", ErrCorrupted, hdr.PayloadLen, actualPayloadLen)
+	}
+	if hdr.UncompressedLen == 0 {
+		return SegmentHeader{}, fmt.Errorf("%w: zero uncompressed payload length", ErrCorrupted)
+	}
+	if hdr.Compression == CompressionNone && hdr.UncompressedLen != hdr.PayloadLen {
+		return SegmentHeader{}, fmt.Errorf("%w: uncompressed length %d != raw payload length %d", ErrCorrupted, hdr.UncompressedLen, hdr.PayloadLen)
+	}
+	if hdr.Compression == CompressionLZ4 && hdr.PayloadLen == 0 {
+		return SegmentHeader{}, fmt.Errorf("%w: empty lz4 payload", ErrCorrupted)
+	}
+	return hdr, nil
+}
+
+func decodeSegmentHeader(data []byte) (SegmentHeader, [32]byte, error) {
+	hdr, err := parseSegmentHeaderFields(data)
+	if err != nil {
+		return SegmentHeader{}, [32]byte{}, err
 	}
 
 	checksumOffset := len(data) - SegmentChecksumSize
@@ -308,77 +374,145 @@ func (d *SegmentDecoder) DecodeHeader(data []byte) (SegmentHeader, [32]byte, err
 	return hdr, expectedSum, nil
 }
 
+// decodeSegmentHeaderWithFullSHA verifies the segment header and trailing SHA-256
+// and also returns the full-object SHA-256 (header + payload + trailer) in a single
+// streaming SHA-256 pass over the payload.
+func decodeSegmentHeaderWithFullSHA(data []byte) (SegmentHeader, [32]byte, [32]byte, error) {
+	hdr, err := parseSegmentHeaderFields(data)
+	if err != nil {
+		return SegmentHeader{}, [32]byte{}, [32]byte{}, err
+	}
+
+	checksumOffset := len(data) - SegmentChecksumSize
+	h := sha256Pool.Get().(hash.Hash)
+	h.Reset()
+	_, _ = h.Write(data[:checksumOffset])
+	var bodySum [sha256.Size]byte
+	h.Sum(bodySum[:0])
+	if !bytes.Equal(bodySum[:], data[checksumOffset:]) {
+		sha256Pool.Put(h)
+		return SegmentHeader{}, [32]byte{}, [32]byte{}, fmt.Errorf("%w: segment sha256 checksum mismatch", ErrCorrupted)
+	}
+	_, _ = h.Write(data[checksumOffset:])
+	var fullSum [sha256.Size]byte
+	h.Sum(fullSum[:0])
+	sha256Pool.Put(h)
+
+	return hdr, bodySum, fullSum, nil
+}
+
+// DecodeHeader validates the binary header and trailing SHA-256 checksum without decoding records.
+func (d *SegmentDecoder) DecodeHeader(data []byte) (SegmentHeader, [32]byte, error) {
+	return decodeSegmentHeader(data)
+}
+
 // Decode verifies the segment header and SHA-256 checksum, decompresses the payload if needed,
 // and streams every WALRecord to fn with zero per-record heap allocations.
 func (d *SegmentDecoder) Decode(data []byte, fn func(WALRecord) error) (SegmentHeader, [32]byte, error) {
-	hdr, sum, err := d.DecodeHeader(data)
+	hdr, sum, err := decodeSegmentHeader(data)
 	if err != nil {
 		return SegmentHeader{}, [32]byte{}, err
 	}
+	if err := d.decodePayload(data, hdr, fn); err != nil {
+		return hdr, sum, err
+	}
+	return hdr, sum, nil
+}
 
+// decodePayload decompresses (if needed) and decodes records from an already-verified segment.
+// Callers MUST have validated data and hdr via DecodeHeader before calling decodePayload.
+func (d *SegmentDecoder) decodePayload(data []byte, hdr SegmentHeader, fn func(WALRecord) error) error {
 	rawPayload := data[SegmentHeaderSize : len(data)-SegmentChecksumSize]
 	var payload []byte
 
 	switch hdr.Compression {
 	case CompressionNone:
 		payload = rawPayload
-	case CompressionFlate:
-		decompressed, err := d.decompressFlate(rawPayload)
+	case CompressionLZ4:
+		decompressed, err := d.decompressLZ4(rawPayload, hdr.UncompressedLen)
 		if err != nil {
-			return SegmentHeader{}, [32]byte{}, err
+			return err
 		}
 		payload = decompressed
 	default:
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: unsupported compression %d", ErrCorrupted, hdr.Compression)
+		return fmt.Errorf("%w: unsupported compression %d", ErrCorrupted, hdr.Compression)
 	}
 
 	offset := 0
 	var prevLSN uint64
+	var prevTS int64
 	var actualMinTS, actualMaxTS int64
 
 	for i := uint32(0); i < hdr.RecordCount; i++ {
-		if len(payload)-offset < recordHeaderSize {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: truncated record %d header", ErrCorrupted, i)
+		if offset >= len(payload) {
+			return fmt.Errorf("%w: truncated record %d header", ErrCorrupted, i)
 		}
-		lsn := binary.LittleEndian.Uint64(payload[offset : offset+8])
-		ts := int64(binary.LittleEndian.Uint64(payload[offset+8 : offset+16]))
-		kind := RecordKind(payload[offset+16])
-		keyLen := binary.LittleEndian.Uint32(payload[offset+17 : offset+21])
-		offset += 21
 
-		if uint64(len(payload)-offset) < uint64(keyLen)+4 {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: truncated record %d key", ErrCorrupted, i)
+		lsnDelta, n := binary.Uvarint(payload[offset:])
+		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+			return fmt.Errorf("%w: invalid record %d LSN varint", ErrCorrupted, i)
+		}
+		offset += n
+		if lsnDelta > ^uint64(0)-prevLSN {
+			return fmt.Errorf("%w: record %d LSN overflow", ErrCorrupted, i)
+		}
+		lsn := prevLSN + lsnDelta
+
+		tsDelta, n := binary.Varint(payload[offset:])
+		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+			return fmt.Errorf("%w: invalid record %d timestamp varint", ErrCorrupted, i)
+		}
+		offset += n
+		ts := prevTS + tsDelta
+
+		if offset >= len(payload) {
+			return fmt.Errorf("%w: truncated record %d kind", ErrCorrupted, i)
+		}
+		kind := RecordKind(payload[offset])
+		offset++
+
+		keyLen, n := binary.Uvarint(payload[offset:])
+		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+			return fmt.Errorf("%w: invalid record %d key length varint", ErrCorrupted, i)
+		}
+		offset += n
+
+		valLen, n := binary.Uvarint(payload[offset:])
+		if n <= 0 || (n > 1 && payload[offset+n-1] == 0) {
+			return fmt.Errorf("%w: invalid record %d value length varint", ErrCorrupted, i)
+		}
+		offset += n
+
+		if keyLen > uint64(^uint32(0)) || valLen > uint64(^uint32(0)) {
+			return fmt.Errorf("%w: record %d key or value length exceeds uint32", ErrCorrupted, i)
+		}
+		rem := uint64(len(payload) - offset)
+		if keyLen > rem || valLen > rem-keyLen {
+			return fmt.Errorf("%w: truncated record %d key/value", ErrCorrupted, i)
 		}
 		key := payload[offset : offset+int(keyLen)]
 		offset += int(keyLen)
-
-		valLen := binary.LittleEndian.Uint32(payload[offset : offset+4])
-		offset += 4
-
-		if uint64(len(payload)-offset) < uint64(valLen) {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: truncated record %d value", ErrCorrupted, i)
-		}
 		val := payload[offset : offset+int(valLen)]
 		offset += int(valLen)
 
 		if lsn == 0 {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: record %d has LSN 0", ErrCorrupted, i)
+			return fmt.Errorf("%w: record %d has LSN 0", ErrCorrupted, i)
 		}
 		if kind != RecordPut && kind != RecordDelete {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: record %d has invalid kind %d", ErrCorrupted, i, kind)
+			return fmt.Errorf("%w: record %d has invalid kind %d", ErrCorrupted, i, kind)
 		}
 		if i == 0 {
 			if lsn != hdr.FirstLSN {
-				return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: first record LSN %d != header FirstLSN %d", ErrCorrupted, lsn, hdr.FirstLSN)
+				return fmt.Errorf("%w: first record LSN %d != header FirstLSN %d", ErrCorrupted, lsn, hdr.FirstLSN)
 			}
 			actualMinTS = ts
 			actualMaxTS = ts
 		} else {
 			if lsn <= prevLSN {
-				return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: non-monotonic LSN %d after %d", ErrCorrupted, lsn, prevLSN)
+				return fmt.Errorf("%w: non-monotonic LSN %d after %d", ErrCorrupted, lsn, prevLSN)
 			}
 			if lsn != prevLSN+1 {
-				return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: non-contiguous LSN %d after %d", ErrLSNGap, lsn, prevLSN)
+				return fmt.Errorf("%w: non-contiguous LSN %d after %d", ErrLSNGap, lsn, prevLSN)
 			}
 			if ts < actualMinTS {
 				actualMinTS = ts
@@ -388,9 +522,10 @@ func (d *SegmentDecoder) Decode(data []byte, fn func(WALRecord) error) (SegmentH
 			}
 		}
 		if i == hdr.RecordCount-1 && lsn != hdr.LastLSN {
-			return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: last record LSN %d != header LastLSN %d", ErrCorrupted, lsn, hdr.LastLSN)
+			return fmt.Errorf("%w: last record LSN %d != header LastLSN %d", ErrCorrupted, lsn, hdr.LastLSN)
 		}
 		prevLSN = lsn
+		prevTS = ts
 
 		if fn != nil {
 			if err := fn(WALRecord{
@@ -400,55 +535,38 @@ func (d *SegmentDecoder) Decode(data []byte, fn func(WALRecord) error) (SegmentH
 				Key:               key,
 				Value:             val,
 			}); err != nil {
-				return hdr, sum, err
+				return err
 			}
 		}
 	}
 
 	if offset != len(payload) {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: %d trailing payload bytes after %d records", ErrCorrupted, len(payload)-offset, hdr.RecordCount)
+		return fmt.Errorf("%w: %d trailing payload bytes after %d records", ErrCorrupted, len(payload)-offset, hdr.RecordCount)
 	}
 	if actualMinTS != hdr.MinTimestamp || actualMaxTS != hdr.MaxTimestamp {
-		return SegmentHeader{}, [32]byte{}, fmt.Errorf("%w: header timestamp bounds [%d, %d] != actual [%d, %d]", ErrCorrupted, hdr.MinTimestamp, hdr.MaxTimestamp, actualMinTS, actualMaxTS)
+		return fmt.Errorf("%w: header timestamp bounds [%d, %d] != actual [%d, %d]", ErrCorrupted, hdr.MinTimestamp, hdr.MaxTimestamp, actualMinTS, actualMaxTS)
 	}
 
-	return hdr, sum, nil
+	return nil
 }
 
-func (d *SegmentDecoder) decompressFlate(src []byte) ([]byte, error) {
-	d.byteReader.Reset(src)
-	if d.flateReader == nil {
-		d.flateReader = flate.NewReader(&d.byteReader)
-	} else {
-		if resetter, ok := d.flateReader.(flate.Resetter); ok {
-			if err := resetter.Reset(&d.byteReader, nil); err != nil {
-				return nil, fmt.Errorf("%w: reset flate reader: %v", ErrCorrupted, err)
-			}
-		} else {
-			d.flateReader = flate.NewReader(&d.byteReader)
-		}
-	}
-
+func (d *SegmentDecoder) decompressLZ4(src []byte, uncompressedLen uint32) ([]byte, error) {
 	maxSize := d.maxDecompressed()
-	d.decompressBuf = d.decompressBuf[:0]
-	var scratch [4096]byte
-	for {
-		n, err := d.flateReader.Read(scratch[:])
-		if n > 0 {
-			if len(d.decompressBuf)+n > maxSize {
-				return nil, fmt.Errorf("%w: decompressed segment exceeds limit %d", ErrCorrupted, maxSize)
-			}
-			d.decompressBuf = append(d.decompressBuf, scratch[:n]...)
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: flate decompress: %v", ErrCorrupted, err)
-		}
+	if uint64(uncompressedLen) > uint64(maxSize) {
+		return nil, fmt.Errorf("%w: decompressed segment length %d exceeds limit %d", ErrCorrupted, uncompressedLen, maxSize)
 	}
-	if err := d.flateReader.Close(); err != nil {
-		return nil, fmt.Errorf("%w: close flate reader: %v", ErrCorrupted, err)
+	targetLen := int(uncompressedLen)
+	if cap(d.decompressBuf) < targetLen {
+		d.decompressBuf = make([]byte, targetLen)
+	} else {
+		d.decompressBuf = d.decompressBuf[:targetLen]
 	}
-	return d.decompressBuf, nil
+	n, err := lz4.UncompressBlock(src, d.decompressBuf)
+	if err != nil {
+		return nil, fmt.Errorf("%w: lz4 decompress: %v", ErrCorrupted, err)
+	}
+	if n != targetLen {
+		return nil, fmt.Errorf("%w: lz4 decompressed length %d != header %d", ErrCorrupted, n, targetLen)
+	}
+	return d.decompressBuf[:n], nil
 }
