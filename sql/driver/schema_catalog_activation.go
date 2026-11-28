@@ -692,6 +692,13 @@ func (a *ReplicatedApply) PublishReplicatedSchemaCatalog() (published bool, err 
 		}
 		return true, nil
 	}
+	envelopedTarget := wrapCatalogEnvelope(targetRaw)
+	if len(envelopedTarget) > maxCatalogBytes {
+		return false, fmt.Errorf(
+			"%w: encoded catalog is %d bytes, maximum is %d",
+			ErrCatalogTooLarge, len(envelopedTarget), maxCatalogBytes,
+		)
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(d.path), "."+filepath.Base(d.path)+".schema-*")
 	if err != nil {
 		return false, err
@@ -705,7 +712,7 @@ func (a *ReplicatedApply) PublishReplicatedSchemaCatalog() (published bool, err 
 		}
 	}()
 	if err = tmp.Chmod(0o600); err == nil {
-		_, err = tmp.Write(targetRaw)
+		_, err = tmp.Write(envelopedTarget)
 	}
 	if err == nil {
 		err = tmp.Sync()

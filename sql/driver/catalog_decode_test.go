@@ -139,7 +139,7 @@ func TestCatalogOpenRejectsInvalidUTF8BeforeJSONNormalization(t *testing.T) {
 			"fields":[{"path":"/id","types":16,"required":true}]
 		}
 	}}}`)...)
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	database, err := openDatabase(path)

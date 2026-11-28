@@ -1640,15 +1640,15 @@ func TestReplicatedCatalogStrictRootAndProfileDecode(t *testing.T) {
 			if err := database.Close(); err != nil {
 				t.Fatal(err)
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
+			raw, exists, err := readCatalogFile(path)
+			if err != nil || !exists {
+				t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 			}
 			changed := mutation.edit(string(raw))
 			if changed == string(raw) {
 				t.Fatal("catalog mutation pattern did not match")
 			}
-			if err := os.WriteFile(path, []byte(changed), 0o600); err != nil {
+			if err := os.WriteFile(path, wrapCatalogEnvelope([]byte(changed)), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			_, err = OpenReplicatedShardStore(path, identity)

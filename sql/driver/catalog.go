@@ -1173,7 +1173,11 @@ func readCatalogFile(path string) ([]byte, bool, error) {
 			ErrCatalogTooLarge, path, maxCatalogBytes,
 		)
 	}
-	return raw, true, nil
+	payload, err := unwrapCatalogEnvelope(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("vibedb: read SQL catalog %s: %w", path, err)
+	}
+	return payload, true, nil
 }
 
 // canonicalCatalogPath gives the catalog, writer lock, and table directory one
@@ -1730,10 +1734,11 @@ func (d *database) persistCatalogLocked() (published bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	raw, err := appendCatalogJSON(make([]byte, 0, bound), d.catalog)
+	payload, err := appendCatalogJSON(make([]byte, 0, bound), d.catalog)
 	if err != nil {
 		return false, err
 	}
+	raw := wrapCatalogEnvelope(payload)
 	if len(raw) > maxCatalogBytes {
 		// checkCatalogSize is deliberately conservative, so reaching this
 		// branch means its structural allowance needs to be strengthened.
@@ -1828,7 +1833,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	if err := checkCatalogRoleCount(len(catalog.Roles)); err != nil {
 		return maxCatalogBytes + 1, err
 	}
-	size := 256
+	size := 256 + integrityEnvelopeHeaderBytes
 	add := func(part int) bool {
 		if part < 0 || part > maxCatalogBytes-size {
 			size = maxCatalogBytes + 1

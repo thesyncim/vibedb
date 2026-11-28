@@ -47,7 +47,7 @@ func TestOpenRepairsLaggingMaterializationCatalogEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -79,9 +79,12 @@ func TestOpenRepairsLaggingMaterializationCatalogEntry(t *testing.T) {
 
 func readMaterializationRecoveryCatalog(t *testing.T, path string) catalogFile {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	raw, exists, err := readCatalogFile(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !exists {
+		t.Fatalf("catalog %s does not exist", path)
 	}
 	var catalog catalogFile
 	if err := json.Unmarshal(raw, &catalog); err != nil {

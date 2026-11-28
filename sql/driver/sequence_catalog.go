@@ -3,6 +3,7 @@ package driver
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -154,6 +155,41 @@ func (d *database) sequenceStatePath() string {
 	return d.path + ".sequences"
 }
 
+func readSequenceStateFile(path string) ([]byte, bool, error) {
+	file, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("vibedb: read SQL sequence state: %w", err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, false, fmt.Errorf("vibedb: read SQL sequence state: %w", err)
+	}
+	if info.Size() > maxSequenceStateFileBytes {
+		_ = file.Close()
+		return nil, false, fmt.Errorf("vibedb: SQL sequence state file exceeds %d bytes", maxSequenceStateFileBytes)
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(file, maxSequenceStateFileBytes+1))
+	closeErr := file.Close()
+	if readErr != nil {
+		return nil, false, fmt.Errorf("vibedb: read SQL sequence state: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, false, fmt.Errorf("vibedb: read SQL sequence state: %w", closeErr)
+	}
+	if len(raw) > maxSequenceStateFileBytes {
+		return nil, false, fmt.Errorf("vibedb: SQL sequence state file exceeds %d bytes", maxSequenceStateFileBytes)
+	}
+	payload, err := unwrapSequenceEnvelope(raw)
+	if err != nil {
+		return nil, false, fmt.Errorf("vibedb: read SQL sequence state %s: %w", path, err)
+	}
+	return payload, true, nil
+}
+
 func (d *database) loadSequenceCatalog() error {
 	d.seqMu.Lock()
 	defer d.seqMu.Unlock()
@@ -168,17 +204,13 @@ func (d *database) loadSequenceCatalog() error {
 	}
 
 	var diskState map[string]seqStateEntry
-	raw, err := os.ReadFile(d.sequenceStatePath())
+	payload, exists, err := readSequenceStateFile(d.sequenceStatePath())
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("vibedb: read SQL sequence state: %w", err)
-		}
-	} else if len(raw) > 0 {
-		if len(raw) > maxSequenceStateFileBytes {
-			return fmt.Errorf("vibedb: SQL sequence state file exceeds %d bytes", maxSequenceStateFileBytes)
-		}
+		return err
+	}
+	if exists {
 		var parsed seqStateFileVibe
-		if err := seqStateVibeDecoder.Decode(raw, &parsed); err != nil {
+		if err := seqStateVibeDecoder.Decode(payload, &parsed); err != nil {
 			return fmt.Errorf("vibedb: decode SQL sequence state: %w", err)
 		}
 		diskState = map[string]seqStateEntry(parsed)
@@ -245,15 +277,25 @@ func validateSequenceMeta(name string, meta *sequenceMeta) error {
 func (d *database) persistSequenceStateLocked() error {
 	path := d.sequenceStatePath()
 	if len(d.seqPersisted) == 0 {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(path); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			return err
+		}
+		if err := d.directorySync(filepath.Dir(path)); err != nil {
+			return fmt.Errorf("%w: sync SQL sequence state directory: %w", durable.ErrCommitOutcomeUnknown, err)
 		}
 		return nil
 	}
 	v := seqStateFileVibe(d.seqPersisted)
-	raw, err := seqStateVibeEncoder.AppendJSON(make([]byte, 0, len(d.seqPersisted)*96+8), &v)
+	payload, err := seqStateVibeEncoder.AppendJSON(make([]byte, 0, len(d.seqPersisted)*96+8), &v)
 	if err != nil {
 		return err
+	}
+	raw := wrapSequenceEnvelope(payload)
+	if len(raw) > maxSequenceStateFileBytes {
+		return fmt.Errorf("vibedb: SQL sequence state file exceeds %d bytes", maxSequenceStateFileBytes)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {

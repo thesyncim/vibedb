@@ -138,7 +138,7 @@ func TestReplicatedSchemaObservationsFenceAuthorityAndResumeExactSource(t *testi
 	if err := writeReplicatedSchemaActivation(path+".tables", activation); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, source, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, published, err := ObservePublishedReplicatedSchemaTransition(path); err != nil || published {
@@ -167,7 +167,7 @@ func TestReplicatedSchemaObservationsFenceAuthorityAndResumeExactSource(t *testi
 	if err := os.WriteFile(filepath.Join(path+".tables", replicatedSchemaActivationName), activationRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, target, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(target), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	injected := errors.New("schema publication fence unavailable")
