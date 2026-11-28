@@ -179,15 +179,15 @@ func (c *Collection) deriveBucketExactContribution(
 
 // primaryExactTermLink is one prepared chain-head publication: head's
 // next-chain was threaded onto entry's current chain during the fallible
-// prepare, and the install stores head with one atomic write.
+// prepare, and the install stores headIdx with one atomic write.
 type primaryExactTermLink struct {
-	entry *primaryExactTermEntry
-	head  *primaryExactTermRecord
+	entryIdx uint32 // 1-based index into epoch.termEntries
+	headIdx  uint32 // 1-based index into epoch.termRecords
 }
 
 type primaryExactTileLink struct {
-	entry *primaryExactTileEntry
-	head  *primaryExactTileRecord
+	entryIdx uint32 // 1-based index into epoch.tileEntries
+	headIdx  uint32 // 1-based index into epoch.tileRecords
 }
 
 // primaryExactPrepared is a prepared exact-index effect not yet installed.
@@ -245,19 +245,20 @@ func (c *Collection) installPrimaryExactResidentLocked(
 		}
 		return
 	}
+	epoch := c.primaryEpoch
 	for i := range prepared.termLinks {
 		link := &prepared.termLinks[i]
-		link.entry.head.Store(link.head)
+		epoch.termEntries[link.entryIdx-1].head.Store(link.headIdx)
 	}
 	for i := range prepared.tileLinks {
 		link := &prepared.tileLinks[i]
-		link.entry.head.Store(link.head)
+		epoch.tileEntries[link.entryIdx-1].head.Store(link.headIdx)
 	}
 	if prepared.termRecordsAdded != 0 {
-		c.primaryEpoch.termRecordCount.Add(prepared.termRecordsAdded)
+		epoch.termRecordCount.Add(prepared.termRecordsAdded)
 	}
 	if prepared.tileRecordsAdded != 0 {
-		c.primaryEpoch.tileRecordCount.Add(prepared.tileRecordsAdded)
+		epoch.tileRecordCount.Add(prepared.tileRecordsAdded)
 	}
 	c.exactTermLinkScratch = prepared.termLinks[:0]
 	c.exactTileLinkScratch = prepared.tileLinks[:0]
@@ -297,33 +298,33 @@ func (c *Collection) emitPrimaryExactTermRecord(
 	chainHash uint64, indexID uint32, term []byte,
 	tileID uint32, gen, bits uint64,
 ) bool {
-	entry, ok := epoch.reserveTermEntry(chainHash, indexID, term)
+	entryIdx, ok := epoch.reserveTermEntry(chainHash, indexID, term)
 	if !ok {
 		return false
 	}
-	record, ok := epoch.allocTermRecord()
+	recIdx, ok := epoch.allocTermRecord()
 	if !ok {
 		return false
 	}
-	next := entry.head.Load()
+	nextIdx := epoch.termEntries[entryIdx-1].head.Load()
 	for i := range prepared.termLinks {
-		if prepared.termLinks[i].entry == entry {
-			next = prepared.termLinks[i].head
+		if prepared.termLinks[i].entryIdx == entryIdx {
+			nextIdx = prepared.termLinks[i].headIdx
 			break
 		}
 	}
-	*record = primaryExactTermRecord{
-		next: next, gen: gen, bits: bits, tileID: tileID,
+	epoch.termRecords[recIdx-1] = primaryExactTermRecord{
+		next: nextIdx, gen: gen, bits: bits, tileID: tileID,
 	}
 	for i := range prepared.termLinks {
-		if prepared.termLinks[i].entry == entry {
-			prepared.termLinks[i].head = record
+		if prepared.termLinks[i].entryIdx == entryIdx {
+			prepared.termLinks[i].headIdx = recIdx
 			prepared.termRecordsAdded++
 			return true
 		}
 	}
 	prepared.termLinks = append(prepared.termLinks, primaryExactTermLink{
-		entry: entry, head: record,
+		entryIdx: entryIdx, headIdx: recIdx,
 	})
 	prepared.termRecordsAdded++
 	return true
@@ -333,33 +334,33 @@ func (c *Collection) emitPrimaryExactTileRecord(
 	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
 	tileID uint32, gen, live uint64, rebased bool,
 ) bool {
-	entry, ok := epoch.reserveTileEntry(tileID)
+	entryIdx, ok := epoch.reserveTileEntry(tileID)
 	if !ok {
 		return false
 	}
-	record, ok := epoch.allocTileRecord()
+	recIdx, ok := epoch.allocTileRecord()
 	if !ok {
 		return false
 	}
-	next := entry.head.Load()
+	nextIdx := epoch.tileEntries[entryIdx-1].head.Load()
 	for i := range prepared.tileLinks {
-		if prepared.tileLinks[i].entry == entry {
-			next = prepared.tileLinks[i].head
+		if prepared.tileLinks[i].entryIdx == entryIdx {
+			nextIdx = prepared.tileLinks[i].headIdx
 			break
 		}
 	}
-	*record = primaryExactTileRecord{
-		next: next, gen: gen, live: live, tileID: tileID, rebased: rebased,
+	epoch.tileRecords[recIdx-1] = primaryExactTileRecord{
+		next: nextIdx, gen: gen, live: live, tileID: tileID, rebased: rebased,
 	}
 	for i := range prepared.tileLinks {
-		if prepared.tileLinks[i].entry == entry {
-			prepared.tileLinks[i].head = record
+		if prepared.tileLinks[i].entryIdx == entryIdx {
+			prepared.tileLinks[i].headIdx = recIdx
 			prepared.tileRecordsAdded++
 			return true
 		}
 	}
 	prepared.tileLinks = append(prepared.tileLinks, primaryExactTileLink{
-		entry: entry, head: record,
+		entryIdx: entryIdx, headIdx: recIdx,
 	})
 	prepared.tileRecordsAdded++
 	return true
@@ -388,18 +389,20 @@ func (c *Collection) resolvePrimaryExactTermTileBitsPrepared(
 	tileID uint32,
 ) (uint64, error) {
 	rebase := uint64(0)
-	if entry := epoch.lookupTileEntry(tileID); entry != nil {
-		for record := pendingTileHead(prepared, entry); record != nil; record = record.next {
+	if entryIdx := epoch.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
+		for recIdx := pendingTileHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
+			record := &epoch.tileRecords[recIdx-1]
 			if record.rebased {
 				rebase = record.gen
 				break
 			}
 		}
 	}
-	if entry := epoch.lookupTermEntry(
+	if entryIdx := epoch.lookupTermEntry(
 		chainHash, indexID, keyRecord.Canonical,
-	); entry != nil {
-		for record := pendingTermHead(prepared, entry); record != nil; record = record.next {
+	); entryIdx != primaryExactNilIdx {
+		for recIdx := pendingTermHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
+			record := &epoch.termRecords[recIdx-1]
 			if record.tileID != tileID {
 				continue
 			}
@@ -446,9 +449,9 @@ func resolvePrimaryExactLiveWordPrepared(
 	prepared *primaryExactPrepared,
 	tileID uint32,
 ) uint64 {
-	if entry := epoch.lookupTileEntry(tileID); entry != nil {
-		for record := pendingTileHead(prepared, entry); record != nil; record = record.next {
-			return record.live
+	if entryIdx := epoch.lookupTileEntry(tileID); entryIdx != primaryExactNilIdx {
+		for recIdx := pendingTileHead(epoch, prepared, entryIdx); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
+			return epoch.tileRecords[recIdx-1].live
 		}
 	}
 	return epoch.live.word(tileID)

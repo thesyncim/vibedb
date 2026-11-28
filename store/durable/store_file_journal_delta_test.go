@@ -171,7 +171,7 @@ func TestBufferedJournalDeltaEntryScratchEligibility(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			scratch := newBufferedJournalDeltaEntryScratch(normalized)
+			scratch := newBufferedJournalDeltaDescScratch(normalized)
 			if len(scratch) != test.want || cap(scratch) != test.want {
 				t.Fatalf("journal delta scratch len/cap = %d/%d, want %d/%d",
 					len(scratch), cap(scratch), test.want, test.want)
@@ -189,7 +189,7 @@ func TestBufferedJournalDeltaEntryScratchIsLazy(t *testing.T) {
 		t, t.TempDir(), 128, options,
 	)
 	defer coll.Close()
-	if coll.journalDeltaEntries != nil {
+	if coll.journalDeltaDescs != nil {
 		t.Fatal("read-only open allocated journal delta entry scratch")
 	}
 	key := []byte(templateHeavyOverlayKey(0))
@@ -204,13 +204,13 @@ func TestBufferedJournalDeltaEntryScratchIsLazy(t *testing.T) {
 		t.Fatalf("first valid mutation did not mint lazy journal: enabled=%t id=%x buffered=%t recovery=%t",
 			coll.journalEnabled(), coll.journalID, coll.buffered(), coll.options.RecoveryJournal)
 	}
-	if coll.journalDeltaEntries != nil {
+	if coll.journalDeltaDescs != nil {
 		t.Fatal("overlay publication allocated checkpoint-only journal scratch")
 	}
 	if err := coll.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if coll.journalDeltaEntries != nil {
+	if coll.journalDeltaDescs != nil {
 		t.Fatal("first flush rooted lazy journal but allocated delta scratch")
 	}
 	if durable := coll.durableState.Load(); durable == nil ||
@@ -231,7 +231,7 @@ func TestBufferedJournalDeltaEntryScratchIsLazy(t *testing.T) {
 	if err := coll.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if got := len(coll.journalDeltaEntries); got != primaryUnifiedOverlayRecords {
+	if got := len(coll.journalDeltaDescs); got != primaryUnifiedOverlayRecords {
 		t.Fatalf(
 			"journal delta entry scratch = %d records, want %d",
 			got, primaryUnifiedOverlayRecords,

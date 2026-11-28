@@ -114,10 +114,10 @@ func TestCreateFromPrimaryExactIndex(t *testing.T) {
 	corruptTile := uint32(0)
 	corruptBit := uint64(0)
 	for _, slot := range primary.primaryEpoch.live.slots {
-		if slot.mask == nil {
+		if !slot.occupied {
 			continue
 		}
-		if dead := ^slot.mask[0]; dead != 0 {
+		if dead := ^slot.word; dead != 0 {
 			corruptTile = slot.tileID
 			corruptBit = dead & -dead
 			break

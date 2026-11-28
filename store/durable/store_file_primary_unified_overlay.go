@@ -1787,6 +1787,63 @@ func (o *primaryUnifiedOverlay) sortLatestBucketRecords(
 	return n, nil
 }
 
+// checkpointDescs exposes every raw overlay publication in
+// (afterGeneration, targetGeneration] in generation order as pointer-free
+// arena descriptors.
+func (o *primaryUnifiedOverlay) checkpointDescs(
+	dst []journalDeltaDesc,
+	afterGeneration, targetGeneration uint64,
+) (descs []journalDeltaDesc, complete bool, err error) {
+	dst = dst[:0]
+	if o == nil || targetGeneration <= afterGeneration {
+		return dst, targetGeneration == afterGeneration, nil
+	}
+	count := min(int(o.count.Load()), len(o.records))
+	expected := afterGeneration + 1
+	for i := 0; i < count; i++ {
+		record := &o.records[i]
+		if record.generation <= afterGeneration {
+			continue
+		}
+		if record.generation > targetGeneration {
+			break
+		}
+		if record.generation != expected || len(dst) == cap(dst) {
+			return dst[:0], false, nil
+		}
+		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
+		valueEnd := uint64(record.valueOff) + uint64(record.valueLen)
+		if record.keyLen == 0 ||
+			keyEnd > uint64(len(o.arena)) ||
+			valueEnd > uint64(len(o.arena)) {
+			return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		desc := journalDeltaDesc{
+			keyOff: record.keyOffset,
+			keyLen: uint32(record.keyLen),
+		}
+		switch record.kind {
+		case primaryUnifiedOverlayPut:
+			if record.valueLen == 0 {
+				return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			desc.kind = storeio.RecoveryRecordKindPut
+			desc.valOff = record.valueOff
+			desc.valLen = record.valueLen
+		case primaryUnifiedOverlayDelete:
+			if record.valueLen != 0 {
+				return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			desc.kind = storeio.RecoveryRecordKindDelete
+		default:
+			return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		dst = append(dst, desc)
+		expected++
+	}
+	return dst, expected == targetGeneration+1, nil
+}
+
 // checkpointEntries exposes every raw overlay publication in
 // (afterGeneration, targetGeneration] in generation order as one recovery
 // journal batch. It deliberately does not coalesce repeated keys: the ordinary
@@ -1825,11 +1882,11 @@ func (o *primaryUnifiedOverlay) checkpointEntries(
 		if record.generation != expected || len(dst) == cap(dst) {
 			return dst[:0], false, nil
 		}
-		keyEnd := record.keyOffset + uint32(record.keyLen)
-		valueEnd := record.valueOff + record.valueLen
+		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
+		valueEnd := uint64(record.valueOff) + uint64(record.valueLen)
 		if record.keyLen == 0 ||
-			keyEnd > uint32(len(o.arena)) ||
-			valueEnd > uint32(len(o.arena)) {
+			keyEnd > uint64(len(o.arena)) ||
+			valueEnd > uint64(len(o.arena)) {
 			return dst[:0], false, storeio.ErrCommonPrimaryLeafCorrupt
 		}
 		entry := storeio.RecoveryBatchEntry{

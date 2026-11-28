@@ -108,15 +108,12 @@ func (c *Collection) primaryExactActive() bool {
 
 func (c *Collection) derivePrimaryLiveFromRouter(
 	router *storeio.ResidentPrimaryRouter, state *fileStoreState,
-) (map[uint32]*[storeio.TermPostingTileChunks]uint64, error) {
+) (map[uint32]uint64, error) {
 	if router == nil {
 		return nil, storeio.ErrPrimaryExactIndexCorrupt
 	}
 	routeCount := router.Len()
-	live := make(
-		map[uint32]*[storeio.TermPostingTileChunks]uint64, routeCount*4,
-	)
-	liveSlab := make([][storeio.TermPostingTileChunks]uint64, 0, routeCount*4)
+	live := make(map[uint32]uint64, routeCount*4)
 	for rank := 0; rank < routeCount; rank++ {
 		route, ok := router.RouteAtRank(rank)
 		if !ok {
@@ -153,13 +150,7 @@ func (c *Collection) derivePrimaryLiveFromRouter(
 				continue
 			}
 			tileID := uint32(route.Bucket)<<2 | uint32(quadrant)
-			mask := live[tileID]
-			if mask == nil {
-				liveSlab = append(liveSlab, [storeio.TermPostingTileChunks]uint64{})
-				mask = &liveSlab[len(liveSlab)-1]
-				live[tileID] = mask
-			}
-			mask[0] |= bits
+			live[tileID] |= bits
 		}
 	}
 	return live, nil
@@ -356,12 +347,16 @@ func (c *Collection) buildPrimaryExactEpoch(
 		return nil, err
 	}
 	epoch := newPrimaryExactEpoch(root.Len())
-	epoch.live = newPrimaryLiveTable(live)
+	epoch.live = newPrimaryLiveTableWords(live)
 	epoch.baseGen = state.root.Generation
 	// Views close over this epoch's flat table, not the collection field: a
 	// fold installs a fresh epoch by swapping the pointer, and a snapshot
 	// that captured this one must keep reading the table its views were
-	// admitted against.
+	// admitted against. Use a zero-allocation scratch lookup during initial
+	// OpenIndexTermLeaf admission, then rebind each admitted view to the
+	// race-free table.lookup before publishing.
+	var admitTile [storeio.TermPostingTileChunks]uint64
+	admitLookup := epoch.live.admitLookup(&admitTile)
 	liveLookup := epoch.live.lookup
 	var entries []storeio.PrimaryExactCatalogEntry
 	var prefixArena []byte
@@ -385,10 +380,13 @@ func (c *Collection) buildPrimaryExactEpoch(
 		}
 		resident := &epoch.exact[indexID]
 		leaves, leafErr := c.hydratePrimaryExactLeaves(
-			uint32(indexID), entries, bounds, liveLookup,
+			uint32(indexID), entries, bounds, admitLookup,
 		)
 		if leafErr != nil {
 			return nil, leafErr
+		}
+		for at := range leaves {
+			leaves[at].view = leaves[at].view.WithLive(liveLookup)
 		}
 		resident.leaves = leaves
 	}
@@ -563,9 +561,9 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		RouteHash: storeio.IndexTermRouteHash(s.collection.storeID, key),
 		Canonical: key,
 	}
-	var entry *primaryExactTermEntry
+	var entryIdx uint32
 	if epoch.termRecordCount.Load() != 0 {
-		entry = epoch.lookupTermEntry(
+		entryIdx = epoch.lookupTermEntry(
 			primaryExactTermChainHash(keyRecord.RouteHash, uint32(indexID)),
 			uint32(indexID), key,
 		)
@@ -591,7 +589,7 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		leafAt = 0
 	}
 
-	if entry == nil && !overlayTiles {
+	if entryIdx == primaryExactNilIdx && !overlayTiles {
 		// Post-fold fast path: no record can affect this probe, so the base
 		// is the whole answer and the only overlay cost was the two counter
 		// loads and one empty table probe above.
@@ -647,8 +645,9 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 	if workspace != nil {
 		overlay = workspace.overlayTiles[:0]
 	}
-	if entry != nil {
-		for record := entry.head.Load(); record != nil; record = record.next {
+	if entryIdx != primaryExactNilIdx {
+		for recIdx := epoch.termEntries[entryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
+			record := &epoch.termRecords[recIdx-1]
 			if record.gen > atGen {
 				continue
 			}
@@ -765,17 +764,18 @@ func (s *Snapshot) appendPrimaryExactMasksKey(
 		h ^= h >> 16
 		for slot := h & liveMask; ; slot = (slot + 1) & liveMask {
 			entry := &liveSlots[slot]
-			if entry.mask == nil {
+			if !entry.occupied {
 				break
 			}
 			if entry.tileID == tileID {
-				live = entry.mask[0]
+				live = entry.word
 				break
 			}
 		}
 		if overlayTiles {
-			if entry := epoch.lookupTileEntry(tileID); entry != nil {
-				for record := entry.head.Load(); record != nil; record = record.next {
+			if tileEntryIdx := epoch.lookupTileEntry(tileID); tileEntryIdx != primaryExactNilIdx {
+				for recIdx := epoch.tileEntries[tileEntryIdx-1].head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.tileRecords[recIdx-1].next {
+					record := &epoch.tileRecords[recIdx-1]
 					if record.gen <= atGen {
 						live = record.live
 						break
@@ -952,8 +952,12 @@ func (s *Snapshot) appendPrimaryExactRangeMasks(
 	// above and are skipped to avoid duplicate physical work.
 	if epoch.termRecordCount.Load() != 0 {
 		for slot := range epoch.termTable {
-			entry := epoch.termTable[slot].Load()
-			if entry == nil || entry.indexID != indexID {
+			entryIdx := epoch.termTable[slot].Load()
+			if entryIdx == primaryExactNilIdx {
+				continue
+			}
+			entry := &epoch.termEntries[entryIdx-1]
+			if entry.indexID != indexID {
 				continue
 			}
 			key := epoch.termBytesFor(entry)
@@ -961,7 +965,7 @@ func (s *Snapshot) appendPrimaryExactRangeMasks(
 				primaryExactResidentHasTerm(
 					resident, s.collection.storeID, key,
 				) ||
-				!primaryExactEntryVisible(entry, s.state.root.Generation) {
+				!primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
 				continue
 			}
 			bounded, err := appendTerm(key)
@@ -1000,9 +1004,11 @@ func primaryExactRangeContains(key, lower, upper []byte) bool {
 		(len(upper) == 0 || bytes.Compare(key, upper) < 0)
 }
 
-func primaryExactEntryVisible(entry *primaryExactTermEntry, atGen uint64) bool {
-	for record := entry.head.Load(); record != nil; record = record.next {
-		if record.gen <= atGen {
+func primaryExactEntryVisible(
+	epoch *primaryExactEpoch, entry *primaryExactTermEntry, atGen uint64,
+) bool {
+	for recIdx := entry.head.Load(); recIdx != primaryExactNilIdx; recIdx = epoch.termRecords[recIdx-1].next {
+		if epoch.termRecords[recIdx-1].gen <= atGen {
 			return true
 		}
 	}
@@ -1258,6 +1264,107 @@ func buildPrimaryExactTerms(
 		out[termAt] = storeio.IndexTermLeafTerm{Key: record, Postings: postings}
 	}
 	return out, nil
+}
+
+func buildPrimaryExactTermsWords(
+	storeID [16]byte,
+	terms map[string]map[uint32]uint64,
+	live map[uint32]uint64,
+) ([]storeio.IndexTermLeafTerm, error) {
+	if len(terms) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(terms))
+	totalPostings := 0
+	maxTiles := 0
+	for key, tileMap := range terms {
+		keys = append(keys, key)
+		totalPostings += len(tileMap)
+		if len(tileMap) > maxTiles {
+			maxTiles = len(tileMap)
+		}
+	}
+	slices.Sort(keys)
+	out := make([]storeio.IndexTermLeafTerm, len(keys))
+	postingSlab := make([]storeio.IndexTermLeafPosting, totalPostings)
+	tiles := make([]uint32, 0, maxTiles)
+	slabAt := 0
+	for termAt, key := range keys {
+		record, ok := storeio.OpenIndexTermKeyRecord(storeID, byteview.Bytes(key))
+		if !ok {
+			return nil, fmt.Errorf(
+				"%w: canonical exact term", storeio.ErrInvalidWrite,
+			)
+		}
+		tileMap := terms[key]
+		tiles = tiles[:0]
+		for tileID := range tileMap {
+			tiles = append(tiles, tileID)
+		}
+		slices.Sort(tiles)
+		postings := postingSlab[slabAt : slabAt+len(tiles) : slabAt+len(tiles)]
+		slabAt += len(tiles)
+		for postingAt, tileID := range tiles {
+			maskBits := tileMap[tileID]
+			if _, ok := live[tileID]; !ok {
+				return nil, storeio.ErrPrimaryExactIndexCorrupt
+			}
+			postings[postingAt] = storeio.IndexTermLeafPosting{
+				Posting: storeio.TermPosting{
+					TileID: tileID,
+					Rows:   uint16(bits.OnesCount64(maskBits)),
+				},
+				Live:       &primaryExactChunk0LiveSentinel,
+				Chunk0Bits: maskBits, Chunk0Only: true,
+			}
+		}
+		out[termAt] = storeio.IndexTermLeafTerm{Key: record, Postings: postings}
+	}
+	return out, nil
+}
+
+func (c *Collection) encodePrimaryExactLeavesWords(
+	terms map[string]map[uint32]uint64,
+	live map[uint32]uint64,
+	table *primaryLiveTable,
+) ([]primaryExactLeaf, error) {
+	ordered, err := buildPrimaryExactTermsWords(c.storeID, terms, live)
+	if err != nil || len(ordered) == 0 {
+		return nil, err
+	}
+	budget := storeio.IndexTermLeafPackCutBudget(uint32(c.options.MaxPageSize))
+	var admitTile [storeio.TermPostingTileChunks]uint64
+	admitLookup := table.admitLookup(&admitTile)
+	liveLookup := table.lookup
+	var leaves []primaryExactLeaf
+	err = storeio.CutIndexTermLeaves(
+		ordered, budget,
+		func(leafTerms []storeio.IndexTermLeafTerm, piece bool) error {
+			encoded, encErr := storeio.AppendIndexTermLeaf(
+				nil, c.storeID, leafTerms,
+			)
+			if encErr != nil {
+				return encErr
+			}
+			view, viewErr := storeio.OpenIndexTermLeaf(
+				encoded, c.storeID, admitLookup,
+			)
+			if viewErr != nil {
+				return viewErr
+			}
+			view = view.WithLive(liveLookup)
+			leaf, leafErr := c.newPrimaryExactResidentLeaf(encoded, view, piece)
+			if leafErr != nil {
+				return leafErr
+			}
+			leaves = append(leaves, leaf)
+			return nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return leaves, nil
 }
 
 // encodePrimaryExactLeaves cuts and encodes one physical index's full term

@@ -251,7 +251,7 @@ type Collection struct {
 	// (AppendIndexTermLeaf copies everything), so reuse is safe and keeps
 	// the steady-state fold free of resolve-side allocation.
 	foldChangedTiles   []primaryExactProbeTile
-	foldEntryScratch   []*primaryExactTermEntry
+	foldEntryScratch   []uint32
 	foldTileScratch    []primaryExactProbeTile
 	foldTermScratch    []storeio.IndexTermLeafTerm
 	foldPostingScratch []storeio.IndexTermLeafPosting
@@ -346,12 +346,13 @@ type Collection struct {
 	// before a device-silent fold. A later explicit Flush syncs every append
 	// through this watermark with one fence, then advances the durable watermark.
 	journalDeltaAppendedGeneration atomic.Uint64
-	// journalDeltaEntries is fixed writer-owned framing scratch for one cheap
-	// checkpoint. Only the ordinary buffered delta lane retains it; stores that
-	// cannot emit an overlay delta leave the slice nil instead of carrying its
-	// pointer-rich backing array. The VCS1 overlay itself is capped at this
-	// record count, so every eligible interval still fits without allocation.
-	journalDeltaEntries []storeio.RecoveryBatchEntry
+	// journalDeltaDescs is fixed writer-owned, pointer-free framing scratch for
+	// one cheap checkpoint. Storing uint32 offsets into the overlay arena rather
+	// than []byte slices eliminates 65,536 permanently pinned GC pointers per
+	// buffered-visible collection; RecoveryBatchEntry slices are reconstructed
+	// transiently only during flush. Only the ordinary buffered delta lane
+	// retains it; stores that cannot emit an overlay delta leave the slice nil.
+	journalDeltaDescs []journalDeltaDesc
 	// writeTransaction and the point-mutation scratch below are protected by
 	// writer, so no transaction can overlap a Reset.
 	writeTransaction storeio.WriteTransaction

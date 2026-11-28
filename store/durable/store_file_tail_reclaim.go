@@ -17,6 +17,11 @@ const (
 	// tailRelocateMinFreeBytes requires meaningful free space before
 	// relocating high-offset live leaves into low-offset holes.
 	tailRelocateMinFreeBytes = 128 << 10
+	// tailRelocateQuarterMinFreeBytes requires at least 256 KiB of reusable
+	// space before opportunistic tail relocation triggers in the 25%-50% waste
+	// band, keeping normal 2-generation COW turnover on small (~512-768 KiB)
+	// overwrite-churn files from thrashing leaf relocations.
+	tailRelocateQuarterMinFreeBytes = 256 << 10
 	// tailRelocateMaxLeaves bounds how many high-offset leaves one checkpoint
 	// boundary may relocate into low-offset holes so latency stays O(1).
 	tailRelocateMaxLeaves = 4
@@ -217,6 +222,17 @@ func (c *Collection) markHighFreeSegmentsDirtyLocked(fileEnd uint64) {
 	}
 }
 
+func tailRelocateThresholdMet(reusableBytes, fileEnd uint64) bool {
+	if fileEnd < tailReclaimMinFileBytes || reusableBytes < tailRelocateMinFreeBytes {
+		return false
+	}
+	if reusableBytes >= fileEnd/2 {
+		return true
+	}
+	return reusableBytes >= tailRelocateQuarterMinFreeBytes &&
+		reusableBytes >= fileEnd/4
+}
+
 func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool {
 	if state == nil || state.root.MigrationManifestOffset != 0 {
 		return false
@@ -239,7 +255,7 @@ func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool 
 		return true
 	}
 	if pendingBytes > 0 &&
-		c.totalReusableBytesLocked()+pendingBytes >= state.fileEnd/2 {
+		tailRelocateThresholdMet(c.totalReusableBytesLocked()+pendingBytes, state.fileEnd) {
 		return true
 	}
 	return false
@@ -277,7 +293,7 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 		pendingBytes := c.reclaimer.Stats().PendingBytes
 		if !((pendingBytes >= tailRelocateMinFreeBytes && pendingBytes >= state.fileEnd/4) ||
 			(pendingBytes > 0 &&
-				c.totalReusableBytesLocked()+pendingBytes >= state.fileEnd/2)) {
+				tailRelocateThresholdMet(c.totalReusableBytesLocked()+pendingBytes, state.fileEnd))) {
 			break
 		}
 		beforePending := c.reclaimer.Stats().PendingBytes
@@ -293,7 +309,7 @@ func (c *Collection) reclaimTrailingSpaceLocked() {
 
 	// Opportunistically pull up to tailRelocateMaxLeaves high-offset leaves
 	// (and their routing path) down into low-offset free holes when at least
-	// half the file is free space.
+	// a quarter of the file is free space.
 	c.relocateTailLeavesLocked()
 
 	for range tailReclaimMaxRootAdvances {
@@ -338,7 +354,7 @@ func (c *Collection) relocateTailLeavesLocked() {
 			return
 		}
 		reusableBytes := c.totalReusableBytesLocked()
-		if reusableBytes < tailRelocateMinFreeBytes || reusableBytes < state.fileEnd/2 {
+		if !tailRelocateThresholdMet(reusableBytes, state.fileEnd) {
 			return
 		}
 		moved, err := c.relocateHighestTailLeafLocked(state)
@@ -396,7 +412,7 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 	lowOffset := c.reusable[0].Offset
 	overflowDriven := false
 	if highestLive <= lowOffset+tailRelocateMinFreeBytes {
-		// All leaves and PrimaryRoot are already at low offsets. When >=50% of
+		// All leaves and PrimaryRoot are already at low offsets. When >=25% of
 		// the file is free yet the trailing free extent is small, high-offset
 		// PageOverflow chains owned by a surviving leaf may be pinning the tail.
 		if c.trailingReusableBytesLocked(state.fileEnd) >= state.fileEnd/4 {
