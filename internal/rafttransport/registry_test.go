@@ -1,9 +1,12 @@
 package rafttransport
 
 import (
+	"crypto/sha256"
 	"errors"
 	"math"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -543,4 +546,186 @@ func testGroupInDomain(domain raftmember.GroupKey, seed int) raftmember.GroupKey
 	group.ClusterID = domain.ClusterID
 	group.ClusterIncarnation = domain.ClusterIncarnation
 	return group
+}
+
+func BenchmarkTransportRegistryLookupParallel(b *testing.B) {
+	const groupCount = 64
+	domain := testGroup(1)
+	local := testNode(1)
+	peer2 := testNode(2)
+	peer3 := testNode(3)
+	members := make([]Member, 0, groupCount*3)
+	groups := make([]raftmember.GroupKey, groupCount)
+	for i := 0; i < groupCount; i++ {
+		g := testGroupInDomain(domain, i+1)
+		groups[i] = g
+		members = append(members,
+			Member{Group: g, ReplicaSetVersion: 1, MemberID: 1, Node: local, Role: MemberVoter},
+			Member{Group: g, ReplicaSetVersion: 1, MemberID: 2, Node: peer2, Role: MemberVoter},
+			Member{Group: g, ReplicaSetVersion: 1, MemberID: 3, Node: peer3, Role: MemberVoter},
+		)
+	}
+	registry, err := NewStaticRegistry(local, members, Limits{MaxGroups: 128, MaxMembers: 512})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Node", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := 0
+			for pb.Next() {
+				if _, err := registry.Node(groups[idx&63], 2); err != nil {
+					b.Fatal(err)
+				}
+				idx++
+			}
+		})
+	})
+	b.Run("Member", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := 0
+			for pb.Next() {
+				if _, err := registry.Member(groups[idx&63], peer2); err != nil {
+					b.Fatal(err)
+				}
+				idx++
+			}
+		})
+	})
+	b.Run("PhysicalPeer", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := registry.PhysicalPeer(peer2); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	})
+	b.Run("Role", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			idx := 0
+			for pb.Next() {
+				if _, err := registry.Role(groups[idx&63], 2); err != nil {
+					b.Fatal(err)
+				}
+				idx++
+			}
+		})
+	})
+}
+
+func TestStaticRegistryConcurrentCOWReadWrite(t *testing.T) {
+	domain := testGroup(1)
+	local := testNode(1)
+	peer2 := testNode(2)
+	peer3 := testNode(3)
+	staticGroup := testGroupInDomain(domain, 1)
+	members := []Member{
+		{Group: staticGroup, ReplicaSetVersion: 1, MemberID: 1, Node: local, Role: MemberVoter},
+		{Group: staticGroup, ReplicaSetVersion: 1, MemberID: 2, Node: peer2, Role: MemberVoter},
+		{Group: staticGroup, ReplicaSetVersion: 1, MemberID: 3, Node: peer3, Role: MemberVoter},
+	}
+	registry, err := NewStaticRegistry(local, members, Limits{MaxGroups: 16, MaxMembers: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticDigest, ok := registry.RosterDigest(staticGroup)
+	if !ok {
+		t.Fatal("missing static roster digest")
+	}
+	churnGroup := testGroupInDomain(domain, 9)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if id, err := registry.LocalMember(staticGroup); err != nil || id != 1 {
+					t.Errorf("LocalMember(static) = (%d, %v)", id, err)
+					return
+				}
+				if node, err := registry.Node(staticGroup, 2); err != nil || node != peer2 {
+					t.Errorf("Node(static, 2) = (%x, %v)", node, err)
+					return
+				}
+				if memberID, err := registry.Member(staticGroup, peer2); err != nil || memberID != 2 {
+					t.Errorf("Member(static, peer2) = (%d, %v)", memberID, err)
+					return
+				}
+				if _, err := registry.PhysicalPeer(peer2); err != nil {
+					t.Errorf("PhysicalPeer(peer2) = %v", err)
+					return
+				}
+				if role, err := registry.Role(staticGroup, 2); err != nil || role != MemberVoter {
+					t.Errorf("Role(static, 2) = (%v, %v)", role, err)
+					return
+				}
+				if !registry.AcceptsRosterDigest(staticGroup, staticDigest) {
+					t.Errorf("AcceptsRosterDigest(static) = false")
+					return
+				}
+				if registry.PeerDirectoryDigest() == ([sha256.Size]byte{}) {
+					t.Errorf("zero PeerDirectoryDigest")
+					return
+				}
+				_ = registry.PeerDirectoryRevision()
+				// Also probe the churned group concurrently with InstallGroup/RemoveGroup.
+				_, _ = registry.LocalMember(churnGroup)
+				_, _ = registry.Node(churnGroup, 1)
+				_, _ = registry.Node(churnGroup, 2)
+				_, _ = registry.Member(churnGroup, peer2)
+				_, _ = registry.Role(churnGroup, 1)
+				_ = registry.AcceptsRosterDigest(churnGroup, staticDigest)
+			}
+		}()
+	}
+
+	allow := EnrollmentVerifierFunc(allowEnrollment)
+	for round := 0; round < 16; round++ {
+		churnMembers := []Member{
+			{Group: churnGroup, ReplicaSetVersion: 1, MemberID: 1, Node: local, Role: MemberVoter},
+			{Group: churnGroup, ReplicaSetVersion: 1, MemberID: 2, Node: peer2},
+		}
+		if err := registry.InstallGroup(churnMembers, func(publish func()) error { publish(); return nil }); err != nil {
+			t.Fatalf("round %d InstallGroup: %v", round, err)
+		}
+		roster, ok := registry.RosterDigest(churnGroup)
+		if !ok {
+			t.Fatalf("round %d missing churnGroup roster digest", round)
+		}
+		intent := dynamicPeerIntent(registry, peer2, byte(round+10), churnGroup, 2, roster)
+		if err := registry.EnrollMember(intent, allow); err != nil {
+			t.Fatalf("round %d EnrollMember: %v", round, err)
+		}
+		if err := registry.RetireMember(MemberRetirementProof{
+			Group:             churnGroup,
+			MemberID:          2,
+			Node:              peer2,
+			AuthorityVersion:  1,
+			RosterDigest:      roster,
+			DirectoryRevision: registry.PeerDirectoryRevision(),
+		}); err != nil {
+			t.Fatalf("round %d RetireMember: %v", round, err)
+		}
+		if _, err := registry.Node(churnGroup, 2); !errors.Is(err, ErrMemberNotFound) {
+			t.Fatalf("round %d retired node still visible: %v", round, err)
+		}
+		if _, err := registry.Member(churnGroup, peer2); !errors.Is(err, ErrNodeNotFound) {
+			t.Fatalf("round %d retired member still visible: %v", round, err)
+		}
+		if err := registry.RemoveGroup(churnGroup, func(withdraw func()) error { withdraw(); return nil }); err != nil {
+			t.Fatalf("round %d RemoveGroup: %v", round, err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
 }

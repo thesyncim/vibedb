@@ -547,6 +547,7 @@ type Host struct {
 	serving     ServingSinks
 	asyncNotify chan struct{}
 	asyncReady  atomic.Pointer[groupState]
+	snapshotRev uint64
 	closed      bool
 }
 
@@ -696,6 +697,7 @@ func (host *Host) addRuntime(runtime memberRuntime) error {
 	}
 	host.groups[key] = group
 	host.order = append(host.order, group)
+	host.snapshotRev++
 	if pipelined, ok := runtime.(pipelinedRuntime); ok && pipelined.Pipelined() {
 		pipelined.SetPipelinedWake(func() { host.signalAsync(group) })
 	}
@@ -797,6 +799,7 @@ func (host *Host) Remove(key raftmember.GroupKey) error {
 		}
 		host.finishTrackedGroup(group, ProposalGroupRemoved)
 		group.retiring = true
+		host.snapshotRev++
 	}
 	if group.runtime != nil {
 		if err := group.runtime.Close(); err != nil {
@@ -808,6 +811,7 @@ func (host *Host) Remove(key raftmember.GroupKey) error {
 		return err
 	}
 	delete(host.groups, key)
+	host.snapshotRev++
 	for index, candidate := range host.order {
 		if candidate != group {
 			continue
@@ -1743,6 +1747,7 @@ func (host *Host) QuiesceSQLGeneration(key raftmember.GroupKey) error {
 	}
 	group.schemaQuiesced = true
 	group.runnable = false
+	host.snapshotRev++
 	return nil
 }
 
@@ -1787,6 +1792,7 @@ func (host *Host) InstallSQLGeneration(
 	group.schemaQuiesced = false
 	group.schemaQuiescing = false
 	group.schemaTransitionFenced = false
+	host.snapshotRev++
 	host.wake(group)
 	return nil
 }
@@ -2172,6 +2178,7 @@ func (host *Host) purgeGroup(group *groupState) {
 	if group == nil {
 		return
 	}
+	host.snapshotRev++
 	for {
 		proposal, ok := group.proposals.pop()
 		if !ok {
@@ -2560,6 +2567,7 @@ func (host *Host) Close() error {
 			return errors.Join(ErrGroupBusy, raftmember.ErrResultSettlementPending)
 		}
 		host.closed = true
+		host.snapshotRev++
 		host.clearQueues()
 	}
 	var closeErr error

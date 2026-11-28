@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,4 +161,101 @@ func TestReplicatedGatewayAllowlistRequiresUniqueBinaryNodes(t *testing.T) {
 			t.Fatalf("input %v error = %v", input, err)
 		}
 	}
+}
+
+func TestReplicatedServerTLSConcurrentSnapshotAndRotate(t *testing.T) {
+	authority := newShardTLSAuthority(t)
+	serverIdentity := shardPeerIdentity(9, 41)
+	firstIdentity := shardPeerIdentity(9, 61)
+	secondIdentity := shardPeerIdentity(9, 81)
+	serverProfile := authority.profile(t, serverIdentity)
+	replacementProfile := authority.profile(t, serverIdentity)
+	capability, err := NewReplicatedServerTLS(serverProfile, []rafttransport.NodeID{firstIdentity.Node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if id := capability.LocalIdentity(); id != serverIdentity {
+					t.Errorf("LocalIdentity=%+v want %+v", id, serverIdentity)
+					return
+				}
+				profile, gen := capability.snapshot()
+				if profile == nil || gen == 0 {
+					t.Errorf("invalid snapshot profile=%v gen=%d", profile, gen)
+					return
+				}
+				stats := capability.Stats()
+				if stats.Generation == 0 {
+					t.Errorf("invalid stats generation=%d", stats.Generation)
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		p := replacementProfile
+		allowed := []rafttransport.NodeID{secondIdentity.Node}
+		if i%2 == 1 {
+			p = serverProfile
+			allowed = []rafttransport.NodeID{firstIdentity.Node}
+		}
+		if err := capability.Rotate(p, allowed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+	if got := capability.Stats().Generation; got != 17 {
+		t.Fatalf("generation=%d want 17", got)
+	}
+}
+
+func BenchmarkReplicatedServerTLSReadParallel(b *testing.B) {
+	authority := newShardTLSAuthority(b)
+	serverIdentity := shardPeerIdentity(11, 41)
+	gatewayIdentity := shardPeerIdentity(11, 61)
+	serverProfile := authority.profile(b, serverIdentity)
+	capability, err := NewReplicatedServerTLS(serverProfile, []rafttransport.NodeID{gatewayIdentity.Node})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("LocalIdentity", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if id := capability.LocalIdentity(); id.Node == (rafttransport.NodeID{}) {
+					b.Fatal("zero local identity")
+				}
+			}
+		})
+	})
+	b.Run("Snapshot", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if profile, gen := capability.snapshot(); profile == nil || gen == 0 {
+					b.Fatal("empty snapshot")
+				}
+			}
+		})
+	})
+	b.Run("Stats", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if stats := capability.Stats(); stats.Generation == 0 {
+					b.Fatal("zero generation")
+				}
+			}
+		})
+	})
 }
