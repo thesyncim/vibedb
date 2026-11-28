@@ -169,6 +169,93 @@ func TestFileStorePageValidatorCoversMetadataAndOverflowKinds(t *testing.T) {
 	}
 }
 
+func TestFileStorePageValidatorTracksOnlineIndexHighWater(t *testing.T) {
+	const (
+		pageSize      = uint32(testAdmissionPageSize)
+		fileEnd       = uint64(64 * testAdmissionPageSize)
+		nextLogicalID = uint64(100)
+	)
+	storeID := [16]byte{4, 5, 6}
+	validator := newFileStorePageValidator(pageSize, 0)
+	validator.update(&fileStoreState{
+		fileEnd: fileEnd,
+		root: storeio.StateRoot{
+			Generation:    2,
+			NextLogicalID: nextLogicalID,
+			IndexCount:    0,
+		},
+	})
+
+	encodeRoot := func(gen, logical uint64, count int) ([]byte, storeio.PageRef) {
+		entries := make([]storeio.PrimaryExactRootEntry, count)
+		page, err := storeio.EncodePrimaryExactRootPage(
+			make([]byte, pageSize), storeID, gen, logical, entries,
+		)
+		if err != nil {
+			t.Fatalf("EncodePrimaryExactRootPage(%d): %v", count, err)
+		}
+		ref := storeio.PageRef{
+			Offset: (logical + 4) * uint64(pageSize), LogicalID: logical,
+			Generation: gen, Length: pageSize, Kind: storeio.PagePrimaryExactRoot,
+		}
+		return page, ref
+	}
+
+	root1, ref1 := encodeRoot(2, 40, 1)
+	root2, ref2 := encodeRoot(3, 41, 2)
+	root3, ref3 := encodeRoot(4, 42, 3)
+
+	// Before any index is published, exact roots must fail closed.
+	if err := validator.validate(root1, ref1); !errors.Is(err, storeio.ErrPrimaryExactIndexCorrupt) {
+		t.Fatalf("expected corrupt error when indexHighWater=0, got %v", err)
+	}
+
+	// Publishing the first online index raises the high-water mark to 1.
+	validator.update(&fileStoreState{
+		fileEnd: fileEnd,
+		root: storeio.StateRoot{
+			Generation:    3,
+			NextLogicalID: nextLogicalID,
+			IndexCount:    1,
+		},
+	})
+	if err := validator.validate(root1, ref1); err != nil {
+		t.Fatalf("valid 1-index root rejected after update(1): %v", err)
+	}
+	if err := validator.validate(root2, ref2); !errors.Is(err, storeio.ErrPrimaryExactIndexCorrupt) {
+		t.Fatalf("2-index root should be rejected when indexHighWater=1, got %v", err)
+	}
+
+	// Publishing a second online index raises the high-water mark to 2: both
+	// the new 2-index root and a historical 1-index root remain admissible,
+	// while a 3-index root and a corrupt 0-count root are rejected.
+	validator.update(&fileStoreState{
+		fileEnd: fileEnd,
+		root: storeio.StateRoot{
+			Generation:    4,
+			NextLogicalID: nextLogicalID,
+			IndexCount:    2,
+		},
+	})
+	if err := validator.validate(root1, ref1); err != nil {
+		t.Fatalf("historical 1-index root rejected after update(2): %v", err)
+	}
+	if err := validator.validate(root2, ref2); err != nil {
+		t.Fatalf("valid 2-index root rejected after update(2): %v", err)
+	}
+	if err := validator.validate(root3, ref3); !errors.Is(err, storeio.ErrPrimaryExactIndexCorrupt) {
+		t.Fatalf("3-index root should be rejected when indexHighWater=2, got %v", err)
+	}
+	corruptZero := append([]byte(nil), root2...)
+	binary.LittleEndian.PutUint32(corruptZero[storeio.PageHeaderSize+4:], 0)
+	if _, err := storeio.SealPage(corruptZero); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.validate(corruptZero, ref2); !errors.Is(err, storeio.ErrPrimaryExactIndexCorrupt) {
+		t.Fatalf("zero-count exact root should be rejected, got %v", err)
+	}
+}
+
 func pageAdmissionKindName(kind storeio.PageKind) string {
 	return "kind-" + string(rune('A'+kind-1))
 }

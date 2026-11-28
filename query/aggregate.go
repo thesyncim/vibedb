@@ -515,7 +515,8 @@ func (s *decimalSum) normalizeBig() {
 	}
 	zeros := len(s.parse) - end
 	if zeros != 0 {
-		if _, ok := s.coeff.SetString(byteview.String(s.parse[:end]), 10); !ok {
+		s.parse = s.parse[:end]
+		if _, ok := s.coeff.SetString(byteview.String(s.parse), 10); !ok {
 			panic("query: normalized aggregate coefficient became invalid")
 		}
 		s.tmp.SetInt64(int64(zeros))
