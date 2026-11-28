@@ -56,7 +56,7 @@ func compilePath(spec string) (compiledPath, error) {
 		}, nil
 	}
 	if strings.IndexByte(spec, '.') < 0 {
-		pointer, err := vibejson.CompilePointer("/" + escapePointerSegment(spec))
+		pointer, err := vibejson.CompilePointer(pointerFromDotted(spec))
 		if err != nil {
 			return compiledPath{}, err
 		}
@@ -111,21 +111,21 @@ func pointerFromDotted(spec string) string {
 		b.WriteByte('/')
 		dot := strings.IndexByte(rest, '.')
 		if dot < 0 {
-			b.WriteString(escapePointerSegment(rest))
+			writeEscapedPointerSegment(&b, rest)
 			return b.String()
 		}
-		b.WriteString(escapePointerSegment(rest[:dot]))
+		writeEscapedPointerSegment(&b, rest[:dot])
 		rest = rest[dot+1:]
 	}
 }
 
-// escapePointerSegment applies RFC 6901's token escapes: ~ becomes ~0 and /
-// becomes ~1.
-func escapePointerSegment(seg string) string {
+// writeEscapedPointerSegment writes seg into b using RFC 6901's token escapes:
+// ~ becomes ~0 and / becomes ~1.
+func writeEscapedPointerSegment(b *strings.Builder, seg string) {
 	if !strings.ContainsAny(seg, "~/") {
-		return seg
+		b.WriteString(seg)
+		return
 	}
-	var b strings.Builder
 	for i := 0; i < len(seg); i++ {
 		switch seg[i] {
 		case '~':
@@ -136,7 +136,6 @@ func escapePointerSegment(seg string) string {
 			b.WriteByte(seg[i])
 		}
 	}
-	return b.String()
 }
 
 // appendEscapedPointerSegment is escapePointerSegment into a caller-owned

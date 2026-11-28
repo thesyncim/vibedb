@@ -431,10 +431,11 @@ func writeSQLPath(b *strings.Builder, p *sqlast.PathExpr) {
 	if p == nil {
 		return
 	}
+	var numBuf [20]byte
 	for i, seg := range p.Segments {
 		if seg.IsIndex {
 			b.WriteByte('[')
-			b.WriteString(strconv.Itoa(seg.Index))
+			b.Write(strconv.AppendInt(numBuf[:0], int64(seg.Index), 10))
 			b.WriteByte(']')
 			continue
 		}

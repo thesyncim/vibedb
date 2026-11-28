@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // DurableSQLDirectPlan is a client-owned durable recipe, not a server cache.
@@ -128,7 +129,7 @@ func preparedDirectEligibleWithSnapshot(snapshot *Snapshot, queries []Query, tar
 	if snapshot == nil {
 		return statement.Update.Filter != nil && statement.Update.Filter.Where != nil
 	}
-	entry, ok := snapshot.replicatedTableAtBytes([]byte(statement.Update.Table))
+	entry, ok := snapshot.replicatedTableAtBytes(byteview.Bytes(statement.Update.Table))
 	if !ok {
 		return false
 	}

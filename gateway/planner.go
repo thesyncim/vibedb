@@ -600,17 +600,18 @@ func joinProvesColocation(on *sqlast.JoinCond, source int, placements []distribu
 		return false
 	}
 	joined := placements[source]
+	var buf [64]byte
 	for ordinal, column := range joined.Columns {
 		matched := false
 		for _, key := range on.Keys {
 			if key.Right == nil || key.Right.Source != source ||
-				string(key.Right.AppendPointer(nil)) != column || key.Left == nil ||
+				string(key.Right.AppendPointer(buf[:0])) != column || key.Left == nil ||
 				key.Left.Source < 0 || key.Left.Source >= source {
 				continue
 			}
 			left := placements[key.Left.Source]
 			if ordinal < len(left.Columns) &&
-				string(key.Left.AppendPointer(nil)) == left.Columns[ordinal] {
+				string(key.Left.AppendPointer(buf[:0])) == left.Columns[ordinal] {
 				matched = true
 				break
 			}

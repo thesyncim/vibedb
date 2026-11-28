@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -219,5 +220,163 @@ func TestClassifyErrorCarriesKnownSQLDiagnosticsOnly(t *testing.T) {
 	resource := classifyError(query.ErrResultBudget)
 	if resource.ErrorKind != ErrorResourceLimit || resource.ErrorMessage != query.ErrResultBudget.Error() {
 		t.Fatalf("resource classification changed: %+v", resource)
+	}
+}
+
+func TestShardResponseLayoutMatchesLegacyOn32And64Bit(t *testing.T) {
+	type fieldSpec struct {
+		name string
+		typ  reflect.Type
+	}
+	var sizeAlign func(typ reflect.Type, word, maxAlign uintptr) (uintptr, uintptr)
+	sizeAlign = func(typ reflect.Type, word, maxAlign uintptr) (uintptr, uintptr) {
+		switch typ.Kind() {
+		case reflect.Bool, reflect.Int8, reflect.Uint8:
+			return 1, 1
+		case reflect.Int16, reflect.Uint16:
+			return 2, 2
+		case reflect.Int32, reflect.Uint32, reflect.Float32:
+			return 4, 4
+		case reflect.Int64, reflect.Uint64, reflect.Float64:
+			a := uintptr(8)
+			if a > maxAlign {
+				a = maxAlign
+			}
+			return 8, a
+		case reflect.Int, reflect.Uint, reflect.Uintptr, reflect.Pointer, reflect.UnsafePointer, reflect.Chan, reflect.Map, reflect.Func:
+			return word, word
+		case reflect.String:
+			return 2 * word, word
+		case reflect.Slice:
+			return 3 * word, word
+		case reflect.Array:
+			es, ea := sizeAlign(typ.Elem(), word, maxAlign)
+			return es * uintptr(typ.Len()), ea
+		case reflect.Struct:
+			var offset uintptr
+			var align uintptr = 1
+			for i := 0; i < typ.NumField(); i++ {
+				fs, fa := sizeAlign(typ.Field(i).Type, word, maxAlign)
+				if fa > align {
+					align = fa
+				}
+				if fa > 1 {
+					offset = (offset + fa - 1) &^ (fa - 1)
+				}
+				offset += fs
+			}
+			if align > 1 {
+				offset = (offset + align - 1) &^ (align - 1)
+			}
+			return offset, align
+		default:
+			t.Fatalf("unsupported kind %v in %v", typ.Kind(), typ)
+			return 0, 1
+		}
+	}
+
+	computeLayout := func(fields []fieldSpec, word, maxAlign uintptr) (uintptr, map[string]uintptr) {
+		var offset uintptr
+		var align uintptr = 1
+		offsets := make(map[string]uintptr, len(fields))
+		for _, f := range fields {
+			fs, fa := sizeAlign(f.typ, word, maxAlign)
+			if fa > align {
+				align = fa
+			}
+			if fa > 1 {
+				offset = (offset + fa - 1) &^ (fa - 1)
+			}
+			offsets[f.name] = offset
+			offset += fs
+		}
+		if align > 1 {
+			offset = (offset + align - 1) &^ (align - 1)
+		}
+		return offset, offsets
+	}
+
+	actualType := reflect.TypeOf(ShardResponse{})
+	var legacyFields []fieldSpec
+	var fields32, fields64 []fieldSpec
+	for i := 0; i < actualType.NumField(); i++ {
+		f := actualType.Field(i)
+		switch f.Name {
+		case "observedA":
+			fields32 = append(fields32, fieldSpec{f.Name, reflect.TypeOf(false)})
+			fields64 = append(fields64, fieldSpec{f.Name, reflect.TypeOf(uint32(0))})
+		case "observedB":
+			fields32 = append(fields32, fieldSpec{f.Name, reflect.TypeOf(struct{}{})})
+			fields64 = append(fields64, fieldSpec{f.Name, reflect.TypeOf(uint32(0))})
+		case "observedC":
+			fields32 = append(fields32, fieldSpec{f.Name, reflect.TypeOf(struct{}{})})
+			fields64 = append(fields64, fieldSpec{f.Name, reflect.TypeOf(int32(0))})
+		default:
+			spec := fieldSpec{f.Name, f.Type}
+			legacyFields = append(legacyFields, spec)
+			fields32 = append(fields32, spec)
+			fields64 = append(fields64, spec)
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		word     uintptr
+		maxAlign uintptr
+		fields   []fieldSpec
+	}{
+		{name: "32bit-386", word: 4, maxAlign: 4, fields: fields32},
+		{name: "64bit-amd64-arm64", word: 8, maxAlign: 8, fields: fields64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantSize, wantOffsets := computeLayout(legacyFields, tc.word, tc.maxAlign)
+			gotSize, gotOffsets := computeLayout(tc.fields, tc.word, tc.maxAlign)
+			if gotSize != wantSize {
+				t.Fatalf("%s ShardResponse size = %d, want legacy %d", tc.name, gotSize, wantSize)
+			}
+			for _, lf := range legacyFields {
+				if gotOffsets[lf.name] != wantOffsets[lf.name] {
+					t.Fatalf("%s field %s offset = %d, want legacy %d", tc.name, lf.name, gotOffsets[lf.name], wantOffsets[lf.name])
+				}
+			}
+			// Cross-check our ABI calculator against the host architecture's actual layout.
+			if unsafe.Sizeof(uintptr(0)) == tc.word {
+				if gotSize != actualType.Size() {
+					t.Fatalf("ABI model size = %d, host actual = %d", gotSize, actualType.Size())
+				}
+				for _, lf := range legacyFields {
+					hostField, _ := actualType.FieldByName(lf.name)
+					if gotOffsets[lf.name] != hostField.Offset {
+						t.Fatalf("ABI model field %s offset = %d, host actual = %d", lf.name, gotOffsets[lf.name], hostField.Offset)
+					}
+				}
+			}
+		})
+	}
+
+	// Verify ObservedTimestamp round-trip, overwrite, clear, and nil safety.
+	var nilResp *ShardResponse
+	if !nilResp.ObservedTimestamp().IsEmpty() {
+		t.Fatal("nil ShardResponse returned non-empty ObservedTimestamp")
+	}
+	nilResp.SetObservedTimestamp(hlc.Timestamp{WallTime: 1, Logical: 1})
+
+	resp := CompletionResponse(1)
+	if !resp.ObservedTimestamp().IsEmpty() {
+		t.Fatalf("fresh response ObservedTimestamp = %v, want empty", resp.ObservedTimestamp())
+	}
+	ts1 := hlc.Timestamp{WallTime: 1_700_000_000_123_456_789, Logical: 42}
+	resp.SetObservedTimestamp(ts1)
+	if got := resp.ObservedTimestamp(); !got.Equal(ts1) {
+		t.Fatalf("ObservedTimestamp = %v, want %v", got, ts1)
+	}
+	ts2 := hlc.Timestamp{WallTime: -1, Logical: -7}
+	resp.SetObservedTimestamp(ts2)
+	if got := resp.ObservedTimestamp(); !got.Equal(ts2) {
+		t.Fatalf("overwritten ObservedTimestamp = %v, want %v", got, ts2)
+	}
+	resp.SetObservedTimestamp(hlc.Timestamp{})
+	if got := resp.ObservedTimestamp(); !got.IsEmpty() {
+		t.Fatalf("cleared ObservedTimestamp = %v, want empty", got)
 	}
 }

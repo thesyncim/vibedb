@@ -504,8 +504,8 @@ func (j *statementRelationJoin) preparePath(path *sqlast.PathExpr) (relationJoin
 	}
 	prepared.root = len(segments) == 0
 	if !prepared.root {
-		var data []byte
-		data = appendRelationJoinPointer(data, segments)
+		var buf [64]byte
+		data := appendRelationJoinPointer(buf[:0], segments)
 		prepared.spec = string(data)
 		compiled, err := vibejson.CompilePointer(prepared.spec)
 		if err != nil {

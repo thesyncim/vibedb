@@ -1081,10 +1081,12 @@ type Cell = exchange.Cell
 // completion count, or a typed error frame, selected by Kind.
 type ShardResponse struct {
 	Kind ResponseKind
-	// observedWallHi, observedWallLo, and observedLogical pack an optional
-	// 12-byte HLC ObservedTimestamp into existing struct alignment padding so
-	// legacy ShardResponse size and field offsets stay byte-for-byte unchanged.
-	observedWallHi uint32
+	// observedA, observedB, and observedC pack an optional 12-byte HLC
+	// ObservedTimestamp into existing 64-bit alignment padding (uint32/uint32/int32)
+	// or a 1-byte presence flag + zero-sized slots (bool/struct{}/struct{}) on
+	// 32-bit targets so legacy ShardResponse size and every field offset stay
+	// byte-for-byte unchanged on all architectures.
+	observedA observedSlotA
 
 	// Columns and Rows are set only for ResponseRows. Every row holds exactly
 	// len(Columns) cells.
@@ -1093,16 +1095,16 @@ type ShardResponse struct {
 	// RowBatch is present only for ResponseRowBatch. Sequence starts at zero and
 	// Final terminates the request stream. ColumnCount gives continuation frames
 	// an independently decodable row arity without repeating column names.
-	RowBatch       RowBatchReply
-	observedWallLo uint32
+	RowBatch  RowBatchReply
+	observedB observedSlotB
 
 	// RowsAffected is set only for ResponseCompletion.
 	RowsAffected int64
 
 	// ErrorKind and ErrorMessage are set only for ResponseError.
-	ErrorKind       ErrorKind
-	observedLogical int32
-	ErrorMessage    string
+	ErrorKind    ErrorKind
+	observedC    observedSlotC
+	ErrorMessage string
 
 	// HasReadPosition selects ReadPosition on a row response and proves the
 	// applied log cut from which the rows were read. The current leader-only
@@ -1119,28 +1121,6 @@ type ShardResponse struct {
 	Transaction TransactionReply
 	// Exchange is present only on a successful exchange completion response.
 	Exchange ExchangeReply
-}
-
-// ObservedTimestamp returns the serving shard's HLC timestamp carried on r,
-// or the zero Timestamp when absent.
-func (r *ShardResponse) ObservedTimestamp() hlc.Timestamp {
-	if r == nil {
-		return hlc.Timestamp{}
-	}
-	wall := int64(uint64(r.observedWallHi)<<32 | uint64(r.observedWallLo))
-	return hlc.Timestamp{WallTime: wall, Logical: r.observedLogical}
-}
-
-// SetObservedTimestamp records the serving shard's HLC timestamp on r so the
-// gateway can advance its clock causally without enlarging ShardResponse.
-func (r *ShardResponse) SetObservedTimestamp(ts hlc.Timestamp) {
-	if r == nil {
-		return
-	}
-	u := uint64(ts.WallTime)
-	r.observedWallHi = uint32(u >> 32)
-	r.observedWallLo = uint32(u)
-	r.observedLogical = ts.Logical
 }
 
 // ExchangeReply acknowledges a mailbox command or carries one pull result.

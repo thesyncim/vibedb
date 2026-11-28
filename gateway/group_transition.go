@@ -19,6 +19,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -645,7 +646,10 @@ func DigestRouteFor(snapshot *Snapshot, distributionName distribution.Distributi
 	return DigestRoute(manifest, shard)
 }
 
-type digestWriter struct{ h hash.Hash }
+type digestWriter struct {
+	h   hash.Hash
+	buf [8]byte
+}
 
 func (writer *digestWriter) ensure() {
 	if writer.h == nil {
@@ -655,19 +659,17 @@ func (writer *digestWriter) ensure() {
 
 func (writer *digestWriter) bytes(value []byte) {
 	writer.ensure()
-	var length [8]byte
-	binary.BigEndian.PutUint64(length[:], uint64(len(value)))
-	_, _ = writer.h.Write(length[:])
+	binary.BigEndian.PutUint64(writer.buf[:], uint64(len(value)))
+	_, _ = writer.h.Write(writer.buf[:])
 	_, _ = writer.h.Write(value)
 }
 
-func (writer *digestWriter) string(value string) { writer.bytes([]byte(value)) }
+func (writer *digestWriter) string(value string) { writer.bytes(byteview.Bytes(value)) }
 
 func (writer *digestWriter) u64(value uint64) {
 	writer.ensure()
-	var raw [8]byte
-	binary.BigEndian.PutUint64(raw[:], value)
-	_, _ = writer.h.Write(raw[:])
+	binary.BigEndian.PutUint64(writer.buf[:], value)
+	_, _ = writer.h.Write(writer.buf[:])
 }
 
 func (writer *digestWriter) group(group raftmember.GroupKey) {

@@ -1702,6 +1702,8 @@ func sameColumns(a, b []shardservice.Column) bool {
 	return true
 }
 
+var zeroCountCellBytes = []byte{'0'}
+
 func emptyAggregateResult(pl *plan) *Result {
 	const oidJSON int32 = 114
 	columns := make([]shardservice.Column, len(pl.aggregates))
@@ -1714,7 +1716,7 @@ func emptyAggregateResult(pl *plan) *Result {
 	row := make([]shardservice.Cell, len(pl.aggregates))
 	for i := range pl.aggregates {
 		if pl.aggregates[i] == sqlast.AggCount {
-			row[i].Bytes = []byte("0")
+			row[i].Bytes = zeroCountCellBytes
 		} else {
 			row[i].Null = true
 		}

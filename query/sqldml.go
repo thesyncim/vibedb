@@ -12,6 +12,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // ErrInsertSelectShape reports an INSERT query source that cannot supply one
@@ -1808,7 +1809,7 @@ func (d *DMLStatement) LowerIndex() (IndexDefinition, error) {
 		for _, pointer := range paths {
 			binary.BigEndian.PutUint64(size[:], uint64(len(pointer)))
 			_, _ = hash.Write(size[:])
-			_, _ = hash.Write([]byte(pointer))
+			_, _ = hash.Write(byteview.Bytes(pointer))
 		}
 		prefix := "idx_"
 		if stmt.Unique {
