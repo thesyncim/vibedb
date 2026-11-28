@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/shardservice"
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 var ErrDurableSQLRequest = errors.New("gateway: durable RF3 SQL request is unavailable")
@@ -237,6 +238,33 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		}
 	}
 	defer lease.release()
+	if err == nil && handled && len(targets) == 0 {
+		// An exact retry of an already-committed non-PK UPDATE/DELETE or
+		// INSERT ... SELECT may now match zero rows in Phase 1. Check the
+		// read-only request ledger before short-circuiting so retries return
+		// their authentic committed outcome while fresh 0-row matches still
+		// emit zero Raft proposals.
+		replayResult, found, replayErr := executor.Replay(opctx, key)
+		if found {
+			admitted = true
+			return replayResult, replayErr
+		}
+		if replayErr != nil {
+			return DurableSQLRequestResult{}, fmt.Errorf(
+				"gateway: durable SQL replay: %w", errors.Join(replayErr, ErrDurableSQLRequest),
+			)
+		}
+		return DurableSQLRequestResult{
+			Key:    key,
+			Direct: true,
+			Result: &Result{
+				Kind:         shardservice.ResponseCompletion,
+				RowsAffected: 0,
+				RouteKind:    distribution.RouteTargeted,
+				Generation:   lease.generation,
+			},
+		}, nil
+	}
 	if err != nil || !handled || len(targets) == 0 {
 		if err != nil {
 			// Planning happens before the fused ledger Create. An exact retry can
@@ -441,6 +469,12 @@ func directSQLMutationEligible(
 			replication.MutationDelete, replication.MutationPutAbsent, replication.MutationPutIfAbsent,
 			replication.MutationPutConflict, replication.MutationJSONInt64Delta:
 		default:
+			return false
+		}
+	}
+	if strings.Contains(strings.ToUpper(queries[0].SQL), "SELECT") {
+		if statement, err := sqlast.ParseStatement(queries[0].SQL); err == nil &&
+			statement.Kind == sqlast.KindInsert && statement.Insert != nil && statement.Insert.Source != nil {
 			return false
 		}
 	}

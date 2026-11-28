@@ -95,7 +95,7 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 	if err != nil {
 		return nil, err
 	}
-	if !handled || !preparedDirectEligible(queries, targets) {
+	if !handled || !preparedDirectEligibleWithSnapshot(lease.snapshot, queries, targets) {
 		return nil, ErrDurableSQLDirectIneligible
 	}
 	if contextErr := context.Cause(opctx); contextErr != nil {
@@ -105,19 +105,38 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 }
 
 func preparedDirectEligible(queries []Query, targets []ReplicatedTransactionTarget) bool {
+	return preparedDirectEligibleWithSnapshot(nil, queries, targets)
+}
+
+func preparedDirectEligibleWithSnapshot(snapshot *Snapshot, queries []Query, targets []ReplicatedTransactionTarget) bool {
 	if directSQLMutationEligible(queries, targets) {
 		return true
 	}
-	// RF3 UPDATE lowering already requires exactly one primary-key equality,
-	// with no subquery, ORDER BY, LIMIT, RETURNING or primary-key movement. Its
-	// one preimage guard therefore covers the complete row read set. Do not
-	// extend this to scans, multi-key reads or a missing preimage: omitted keys
-	// need absence guards, and PutPresent is not an absence guard.
+	// Only an exact primary-key equality UPDATE (no scan, ORDER BY, LIMIT, or
+	// RETURNING) has a single-row preimage guard covering its complete read set.
+	// Do not extend this to scans, multi-key reads or a missing preimage:
+	// omitted keys need absence guards, and PutPresent is not an absence guard.
 	if len(queries) != 1 || !preparedDirectFullRowGuard(targets) {
 		return false
 	}
 	statement, err := sqlast.ParseStatement(queries[0].SQL)
-	return err == nil && statement.Kind == sqlast.KindUpdate
+	if err != nil || statement.Kind != sqlast.KindUpdate || statement.Update == nil ||
+		statement.Update.Returning != nil || len(statement.Update.OrderBy) != 0 ||
+		statement.Update.Limit != nil {
+		return false
+	}
+	if snapshot == nil {
+		return statement.Update.Filter != nil && statement.Update.Filter.Where != nil
+	}
+	entry, ok := snapshot.replicatedTableAtBytes([]byte(statement.Update.Table))
+	if !ok {
+		return false
+	}
+	profile, ok := snapshot.replicatedTableProfileAt(entry)
+	if !ok {
+		return false
+	}
+	return replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKey)
 }
 
 func preparedDirectFullRowGuard(targets []ReplicatedTransactionTarget) bool {
@@ -140,9 +159,13 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 	plan *DurableSQLDirectPlan,
 	priorUnknown bool,
 ) (DurableSQLRequestResult, error) {
+	var snap *Snapshot
+	if executor != nil && executor.planner != nil && executor.planner.catalog != nil {
+		snap = executor.planner.catalog.Current()
+	}
 	if executor == nil || executor.data == nil || ctx == nil || plan == nil || plan.Key != key || !key.Valid() ||
 		len(tenant) == 0 || requestledger.Digest(sha256.Sum256(tenant)) != key.TenantDigest || plan.CatalogGeneration == 0 ||
-		plan.RequestDigest != replicatedSQLTransactionRequestDigest(queries) || !preparedDirectEligible(queries, []ReplicatedTransactionTarget{plan.Target}) {
+		plan.RequestDigest != replicatedSQLTransactionRequestDigest(queries) || !preparedDirectEligibleWithSnapshot(snap, queries, []ReplicatedTransactionTarget{plan.Target}) {
 		return DurableSQLRequestResult{}, ErrDurableSQLRequest
 	}
 	profile, err := executor.profile(queries)

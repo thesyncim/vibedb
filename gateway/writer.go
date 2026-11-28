@@ -199,6 +199,7 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 		if ins == nil {
 			return &PlanError{Reason: "malformed insert statement", cause: ErrDistributedWriteUnsupported}
 		}
+		wholeDocIns = len(ins.Columns) == 0
 		if ins.Source != nil {
 			plan.alwaysReason = "INSERT with a query source requires a distributed source plan"
 			break
@@ -207,7 +208,6 @@ func (s *Snapshot) prepareWrite(plan *PreparedPlan, source string) error {
 			plan.alwaysReason = "an INSERT requires at least one VALUES row"
 			break
 		}
-		wholeDocIns = len(ins.Columns) == 0
 	case sqlast.KindUpdate:
 		upd := stmt.Update
 		if upd == nil {
