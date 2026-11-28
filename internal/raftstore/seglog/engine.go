@@ -1,6 +1,7 @@
 package seglog
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -3149,6 +3150,9 @@ func (e *Engine) rebuild() error {
 		}
 		total, headerErr := inspectWaveHeader(frameHeader)
 		if headerErr != nil {
+			if !pendingSeal && off >= sealMarker && e.isTornActiveTail(off, scanEnd) {
+				break
+			}
 			return headerErr
 		}
 		if total > remaining {
@@ -3164,6 +3168,9 @@ func (e *Engine) rebuild() error {
 		}
 		id, digest, batches, parseErr := decodeWaveFrameForEngine(frame, e.sequence+1, e)
 		if parseErr != nil {
+			if !pendingSeal && off >= sealMarker && isTornWavePayload(frame, off) && e.isTornActiveTail(off, scanEnd) {
+				break
+			}
 			return fmt.Errorf("rebuild decode active segment %d sequence %d: %w", header.ID, e.sequence+1, parseErr)
 		}
 		events, applyErr := e.eventsForDecoded(batches, off, e.sequence+1, id, digest)
@@ -3222,6 +3229,98 @@ func inspectWaveHeader(header []byte) (uint64, error) {
 		return 0, ErrCorrupt
 	}
 	return total, nil
+}
+
+func isAllZeroBytes(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return len(data) > 0
+}
+
+func trailingZeroBytes(data []byte) int {
+	n := 0
+	for i := len(data) - 1; i >= 0 && data[i] == 0; i-- {
+		n++
+	}
+	return n
+}
+
+// isTornWavePayload distinguishes an un-acked EOF wave whose inode size grew
+// before payload blocks hit disk (unwritten zero-filled digest/body/tail,
+// including 512-byte sector / 4 KiB block boundary tears leaving < 16 trailing
+// zero bytes) from bit-rot inside a previously committed complete wave.
+func isTornWavePayload(frame []byte, off uint64) bool {
+	if len(frame) < 72 {
+		return false
+	}
+	if isAllZeroBytes(frame[recordHeaderBytes:72]) || isAllZeroBytes(frame[72:]) {
+		return true
+	}
+	tz := trailingZeroBytes(frame[recordHeaderBytes:])
+	if tz >= 16 {
+		return true
+	}
+	return tz > 0 && (off+uint64(len(frame)-tz))%512 == 0
+}
+
+// isTornActiveTail verifies that [off, scanEnd) can be a single un-acked torn
+// wave write at EOF and does not precede any subsequent valid wave frame.
+func (e *Engine) isTornActiveTail(off, scanEnd uint64) bool {
+	const maxTornActiveTailBytes = maxRecordBytes + (64 << 10)
+	if scanEnd <= off || scanEnd-off > maxTornActiveTailBytes {
+		return false
+	}
+	var marker [4]byte
+	binary.LittleEndian.PutUint16(marker[0:2], RecordWave)
+	binary.LittleEndian.PutUint16(marker[2:4], canonicalFormatMarker)
+	const scanChunkBytes = 64 << 10
+	buf := make([]byte, scanChunkBytes)
+	candHeader := make([]byte, recordHeaderBytes)
+	pos := off + 5 // cand = pos - 4 >= off + 1
+	for pos < scanEnd {
+		toRead := min(uint64(len(buf)), scanEnd-pos)
+		n, err := e.log.active.ReadAt(buf[:toRead], int64(pos))
+		if n <= 0 {
+			return false
+		}
+		window := buf[:n]
+		search := 0
+		for search < len(window) {
+			idx := bytes.Index(window[search:], marker[:])
+			if idx < 0 {
+				break
+			}
+			cand := pos + uint64(search+idx) - 4
+			if cand > off && scanEnd-cand >= recordHeaderBytes {
+				if _, readErr := e.log.active.ReadAt(candHeader, int64(cand)); readErr == nil {
+					if total, hdrErr := inspectWaveHeader(candHeader); hdrErr == nil && total <= scanEnd-cand {
+						seq := binary.LittleEndian.Uint64(candHeader[8:16])
+						if seq > e.sequence {
+							candFrame := make([]byte, total)
+							copy(candFrame, candHeader)
+							if _, readErr := e.log.active.ReadAt(candFrame[recordHeaderBytes:], int64(cand+recordHeaderBytes)); readErr == nil {
+								if _, _, _, decErr := decodeWaveFrameForEngine(candFrame, seq, e); decErr == nil {
+									return false
+								}
+							}
+						}
+					}
+				}
+			}
+			search += idx + 1
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false
+		}
+		if pos+uint64(n) >= scanEnd || n <= 3 {
+			break
+		}
+		pos += uint64(n) - 3
+	}
+	return true
 }
 
 func decodeWaveFrame(frame []byte, expectedSequence uint64) (WaveID, [32]byte, []ReadyBatch, error) {

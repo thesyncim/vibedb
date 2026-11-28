@@ -1,9 +1,7 @@
 package distributedtxn
 
 import (
-	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"io"
 	"os"
 	"slices"
@@ -66,11 +64,17 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 		return true
 	}
 	for _, record := range j.coordinators {
-		if record == nil || len(record.stage) == 0 || !add(len(record.stage)) {
+		if record == nil {
 			return total, false
 		}
 		if record.status.CoordinatorState == CoordinatorRetired {
+			if !record.hasStage() || !add(compactedCoordinatorTombstoneBytes) {
+				return total, false
+			}
 			continue
+		}
+		if len(record.stage) == 0 || !add(len(record.stage)) {
+			return total, false
 		}
 		if record.hasManifest {
 			manifest := j.manifests[record.status.ID]
@@ -100,12 +104,22 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 		}
 	}
 	for _, record := range j.targets {
-		if record == nil || !add(len(record.stage)) {
+		if record == nil {
 			return total, false
 		}
 		if record.status.TargetState == TargetAborted ||
 			record.status.TargetState == TargetReleased {
+			payload := 0
+			if record.hasStage() {
+				payload = compactedTargetTombstoneBytes
+			}
+			if !add(payload) {
+				return total, false
+			}
 			continue
+		}
+		if !add(len(record.stage)) {
+			return total, false
 		}
 		transitions := int(record.status.Revision) - 1
 		for range transitions {
@@ -121,10 +135,11 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 // canonical generation and atomically installs it at the original path.
 //
 // Active coordinator manifests and target mutation stages remain intact:
-// recovery still needs them. Retired coordinator manifests and superseded
-// transition entries do not. Terminal records retain their byte-exact stage in
-// one compact entry, preserving delayed retry and lookup semantics without an
-// unsafe time- or process-local tombstone horizon.
+// recovery still needs them. Retired coordinator manifests, terminal stage
+// payloads, and superseded transition entries do not. Terminal records retain
+// only fixed-size digest tombstones in one compact entry, preserving delayed
+// idempotent retry and conflict detection without an unsafe time- or
+// process-local tombstone horizon.
 func (j *Journal) Compact() error {
 	if j == nil {
 		return ErrJournalClosed
@@ -202,10 +217,38 @@ func (j *Journal) Compact() error {
 	old := j.file
 	j.file = file
 	j.retainedBytes = retained
+	j.pruneCompactedTombstonesLocked()
 	if currentClosed {
 		return nil
 	}
 	return old.Close()
+}
+
+func (j *Journal) pruneCompactedTombstonesLocked() {
+	for _, record := range j.coordinators {
+		if record == nil || record.status.CoordinatorState != CoordinatorRetired {
+			continue
+		}
+		if digest, ok := record.stageHash(); ok {
+			record.stageDigest = digest
+			record.stageDigested = true
+		}
+		record.stage = nil
+		record.manifest = ManifestDescriptor{}
+	}
+	for _, record := range j.targets {
+		if record == nil ||
+			(record.status.TargetState != TargetAborted && record.status.TargetState != TargetReleased) {
+			continue
+		}
+		if digest, ok := record.stageHash(); ok {
+			record.stageDigest = digest
+			record.stageDigested = true
+		}
+		record.stage = nil
+		record.scopes = nil
+		record.bucketBits = 0
+	}
 }
 
 func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
@@ -227,16 +270,7 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 			uint64(len(payload)) > MaxTargetRecordBytes {
 			return ErrTooLarge
 		}
-		entry := make([]byte, int(entryBytes))
-		copy(entry[:4], journalEntryMagic[:])
-		entry[4], entry[5] = byte(kind), state
-		binary.LittleEndian.PutUint32(entry[8:12], uint32(len(payload)))
-		binary.LittleEndian.PutUint64(entry[12:20], revision)
-		copy(entry[20:36], id[:])
-		copy(entry[journalEntryHeaderBytes:], payload)
-		binary.LittleEndian.PutUint32(
-			entry[len(entry)-4:], crc32.Checksum(entry[:len(entry)-4], castagnoli),
-		)
+		entry := encodeJournalEntry(kind, state, revision, id, payload)
 		n, err := file.Write(entry)
 		if err != nil {
 			return err
@@ -250,15 +284,28 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 
 	for _, id := range coordinatorIDs {
 		record := j.coordinators[id]
-		if record == nil || len(record.stage) == 0 {
+		if record == nil {
 			return 0, ErrCorrupt
 		}
 		state := record.status.CoordinatorState
 		if state == CoordinatorRetired {
-			if err := write(journalCompactedCoordinator, byte(state), record.status.Revision, id, record.stage); err != nil {
+			digest, ok := record.stageHash()
+			if !ok {
+				return 0, ErrCorrupt
+			}
+			var tombstone [compactedCoordinatorTombstoneBytes]byte
+			copy(tombstone[:4], compactedCoordinatorTombstoneMagic[:])
+			if record.hasManifest {
+				tombstone[4] = 1
+			}
+			copy(tombstone[5:37], digest[:])
+			if err := write(journalCompactedCoordinator, byte(state), record.status.Revision, id, tombstone[:]); err != nil {
 				return 0, err
 			}
 			continue
+		}
+		if len(record.stage) == 0 {
+			return 0, ErrCorrupt
 		}
 		stageKind := journalCoordinatorStage
 		if record.hasManifest {
@@ -312,7 +359,15 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 		}
 		state := record.status.TargetState
 		if state == TargetAborted || state == TargetReleased {
-			if err := write(journalCompactedTarget, byte(state), record.status.Revision, id, record.stage); err != nil {
+			var payload []byte
+			if digest, ok := record.stageHash(); ok {
+				var tombstone [compactedTargetTombstoneBytes]byte
+				copy(tombstone[:4], compactedTargetTombstoneMagic[:])
+				copy(tombstone[4:36], digest[:])
+				copy(tombstone[36:68], record.status.MutationDigest[:])
+				payload = tombstone[:]
+			}
+			if err := write(journalCompactedTarget, byte(state), record.status.Revision, id, payload); err != nil {
 				return 0, err
 			}
 			continue

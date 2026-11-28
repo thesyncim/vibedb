@@ -502,9 +502,21 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 		if len(result.Records) == 0 {
 			progress.state.conflict = true
 		} else if len(result.Records) != 1 || result.Records[0].ID != progress.execution.Recipe.Identity.ID ||
-			result.Records[0].Role != distributedtxn.ReplicatedRoleTarget ||
-			distributedtxn.TargetState(result.Records[0].State) != distributedtxn.TargetPrepared {
+			result.Records[0].Role != distributedtxn.ReplicatedRoleTarget {
 			return ErrDurableRequestConflict
+		} else {
+			switch distributedtxn.TargetState(result.Records[0].State) {
+			case distributedtxn.TargetPrepared:
+			case distributedtxn.TargetReleased, distributedtxn.TargetAborted:
+				// A fused prepare conflict (ResultIndexConflict) persists a
+				// compact TargetReleased witness (rev=3), and a partial abort
+				// may already have transitioned a target to TargetAborted or
+				// TargetReleased. Preserve the abort branch so decide() aborts
+				// the coordinator and finish() unlocks earlier prepared targets.
+				progress.state.conflict = true
+			default:
+				return ErrDurableRequestConflict
+			}
 		}
 		checked++
 		ordinal++

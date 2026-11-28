@@ -3,6 +3,7 @@ package distributedtxn
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -15,16 +16,20 @@ import (
 )
 
 var (
-	ErrJournalClosed   = errors.New("distributed transaction journal is closed")
-	ErrJournalConflict = errors.New("distributed transaction journal identity conflicts with durable state")
-	ErrJournalNotFound = errors.New("distributed transaction journal identity was not found")
-	ErrJournalBusy     = errors.New("distributed transaction journal has another active participant")
-	ErrOutcomeUnknown  = errors.New("distributed transaction journal durability outcome is unknown")
-	journalEntryMagic  = [4]byte{'V', 'T', 'J', '1'}
+	ErrJournalClosed                   = errors.New("distributed transaction journal is closed")
+	ErrJournalConflict                 = errors.New("distributed transaction journal identity conflicts with durable state")
+	ErrJournalNotFound                 = errors.New("distributed transaction journal identity was not found")
+	ErrJournalBusy                     = errors.New("distributed transaction journal has another active participant")
+	ErrOutcomeUnknown                  = errors.New("distributed transaction journal durability outcome is unknown")
+	journalEntryMagic                  = [4]byte{'V', 'T', 'J', '1'}
+	compactedCoordinatorTombstoneMagic = [4]byte{'V', 'T', 'C', 'T'}
+	compactedTargetTombstoneMagic      = [4]byte{'V', 'T', 'T', 'T'}
 )
 
 const (
-	journalEntryHeaderBytes = 36
+	journalEntryHeaderBytes            = 40
+	compactedCoordinatorTombstoneBytes = 4 + 1 + 32
+	compactedTargetTombstoneBytes      = 4 + 32 + 32
 
 	// MaxRetainedJournalBytes is one live journal generation's finite on-disk
 	// admission bound. Appends stay within the generation until canonical
@@ -78,12 +83,35 @@ type Status struct {
 }
 
 type journalRecord struct {
-	status      Status
-	stage       []byte
-	bucketBits  uint8
-	scopes      []IntentScope
-	manifest    ManifestDescriptor
-	hasManifest bool
+	status        Status
+	stage         []byte
+	stageDigest   Digest
+	stageDigested bool
+	bucketBits    uint8
+	scopes        []IntentScope
+	manifest      ManifestDescriptor
+	hasManifest   bool
+}
+
+func (r *journalRecord) matchesStage(raw []byte) bool {
+	if len(r.stage) > 0 {
+		return bytes.Equal(r.stage, raw)
+	}
+	if r.stageDigested {
+		return r.stageDigest == sha256.Sum256(raw)
+	}
+	return false
+}
+
+func (r *journalRecord) hasStage() bool {
+	return len(r.stage) > 0 || r.stageDigested
+}
+
+func (r *journalRecord) stageHash() (Digest, bool) {
+	if len(r.stage) > 0 {
+		return sha256.Sum256(r.stage), true
+	}
+	return r.stageDigest, r.stageDigested
 }
 
 type journalManifest struct {
@@ -271,6 +299,97 @@ func OpenJournal(path string) (*Journal, error) {
 	return j, nil
 }
 
+func encodeJournalEntry(kind journalEntryKind, state byte, revision uint64, id ID, payload []byte) []byte {
+	entryBytes := journalEncodedEntryBytes(len(payload))
+	entry := make([]byte, int(entryBytes))
+	copy(entry[:4], journalEntryMagic[:])
+	entry[4], entry[5] = byte(kind), state
+	binary.LittleEndian.PutUint32(entry[8:12], uint32(len(payload)))
+	binary.LittleEndian.PutUint64(entry[12:20], revision)
+	copy(entry[20:36], id[:])
+	binary.LittleEndian.PutUint32(entry[36:40], crc32.Checksum(entry[:36], castagnoli))
+	copy(entry[journalEntryHeaderBytes:], payload)
+	binary.LittleEndian.PutUint32(entry[len(entry)-4:], crc32.Checksum(entry[:len(entry)-4], castagnoli))
+	return entry
+}
+
+func validJournalEntryHeader(header []byte) (int64, bool, bool) {
+	if len(header) < journalEntryHeaderBytes ||
+		!equal4(header[:4], journalEntryMagic) ||
+		binary.LittleEndian.Uint16(header[6:8]) != 0 ||
+		binary.LittleEndian.Uint32(header[36:40]) != crc32.Checksum(header[:36], castagnoli) {
+		return 0, false, false
+	}
+	payloadBytes := int64(binary.LittleEndian.Uint32(header[8:12]))
+	if payloadBytes < 0 || payloadBytes > MaxTargetRecordBytes {
+		return payloadBytes, true, false
+	}
+	return payloadBytes, true, true
+}
+
+func (j *Journal) isTornEOFTail(offset, size int64) bool {
+	remaining := size - offset
+	// Allow up to one 64 KiB filesystem block of EOF-extension slack beyond
+	// the maximum valid entry size.
+	const maxTornEOFTailBytes = int64(journalEntryHeaderBytes) + MaxTargetRecordBytes + 4 + (64 << 10)
+	if remaining <= 0 || remaining > maxTornEOFTailBytes {
+		return false
+	}
+	// A torn EOF tail cannot precede any subsequent valid committed entry.
+	// Scan [offset+1, size) for any valid VTJ1 entry; if one exists, the
+	// corruption at offset is mid-log bit-rot and must fail closed.
+	const scanChunkBytes = 64 << 10
+	buf := make([]byte, scanChunkBytes)
+	var candHeader [journalEntryHeaderBytes]byte
+	pos := offset + 1
+	for pos < size {
+		toRead := min(int64(len(buf)), size-pos)
+		n, err := j.file.ReadAt(buf[:toRead], pos)
+		if n <= 0 {
+			return false
+		}
+		window := buf[:n]
+		search := 0
+		for search < len(window) {
+			idx := bytes.Index(window[search:], journalEntryMagic[:])
+			if idx < 0 {
+				break
+			}
+			cand := pos + int64(search+idx)
+			if size-cand >= journalEntryHeaderBytes {
+				if _, readErr := j.file.ReadAt(candHeader[:], cand); readErr == nil {
+					payloadBytes, _, ok := validJournalEntryHeader(candHeader[:])
+					if ok {
+						entryBytes := int64(journalEntryHeaderBytes) + payloadBytes + 4
+						if cand+entryBytes <= size {
+							candEntry := make([]byte, entryBytes)
+							if _, readErr := j.file.ReadAt(candEntry, cand); readErr == nil &&
+								binary.LittleEndian.Uint32(candEntry[len(candEntry)-4:]) ==
+									crc32.Checksum(candEntry[:len(candEntry)-4], castagnoli) {
+								return false
+							}
+						}
+					}
+				}
+			}
+			search += idx + 1
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false
+		}
+		if pos+int64(n) >= size {
+			break
+		}
+		// Overlap by 3 bytes so a 4-byte magic spanning chunk boundaries is not missed.
+		step := int64(n) - 3
+		if step <= 0 {
+			break
+		}
+		pos += step
+	}
+	return true
+}
+
 func (j *Journal) recover() error {
 	info, err := j.file.Stat()
 	if err != nil {
@@ -292,16 +411,22 @@ func (j *Journal) recover() error {
 		if _, err := j.file.ReadAt(header[:], offset); err != nil {
 			return err
 		}
-		if !equal4(header[:4], journalEntryMagic) {
-			return ErrCorrupt
-		}
-		payloadBytes := int64(binary.LittleEndian.Uint32(header[8:12]))
-		entryBytes := int64(journalEntryHeaderBytes) + payloadBytes + 4
-		if payloadBytes < 0 || payloadBytes > MaxTargetRecordBytes {
+		payloadBytes, headerCRCValid, sizeValid := validJournalEntryHeader(header[:])
+		if headerCRCValid && !sizeValid {
 			return ErrTooLarge
 		}
+		if !headerCRCValid {
+			if j.isTornEOFTail(offset, size) {
+				return j.truncateTornTail(offset)
+			}
+			return ErrCorrupt
+		}
+		entryBytes := int64(journalEntryHeaderBytes) + payloadBytes + 4
 		if entryBytes > remaining {
-			return j.truncateTornTail(offset)
+			if j.isTornEOFTail(offset, size) {
+				return j.truncateTornTail(offset)
+			}
+			return ErrCorrupt
 		}
 		entry := make([]byte, entryBytes)
 		if _, err := j.file.ReadAt(entry, offset); err != nil {
@@ -309,7 +434,7 @@ func (j *Journal) recover() error {
 		}
 		if binary.LittleEndian.Uint32(entry[len(entry)-4:]) !=
 			crc32.Checksum(entry[:len(entry)-4], castagnoli) {
-			if entryBytes == remaining {
+			if entryBytes == remaining || j.isTornEOFTail(offset, size) {
 				return j.truncateTornTail(offset)
 			}
 			return ErrCorrupt
@@ -434,9 +559,8 @@ func (j *Journal) replayCoordinatorPulse(id ID, revision uint64, pulse uint8) er
 	return nil
 }
 
-// replayCompactedCoordinator restores a retired coordinator without replaying
-// its (potentially very large) segmented target manifest. The immutable
-// stage remains byte-exact so late lookup and retry behavior is unchanged.
+// replayCompactedCoordinator restores a retired coordinator tombstone without
+// replaying its (potentially very large) segmented target manifest or full stage.
 func (j *Journal) replayCompactedCoordinator(
 	id ID,
 	revision uint64,
@@ -445,6 +569,23 @@ func (j *Journal) replayCompactedCoordinator(
 ) error {
 	if id.IsZero() || revision != 3 || state != CoordinatorRetired || j.coordinators[id] != nil {
 		return ErrCorrupt
+	}
+	if len(raw) == compactedCoordinatorTombstoneBytes && equal4(raw[:4], compactedCoordinatorTombstoneMagic) {
+		flags := raw[4]
+		if flags > 1 {
+			return ErrCorrupt
+		}
+		var stageDigest Digest
+		copy(stageDigest[:], raw[5:37])
+		j.coordinators[id] = &journalRecord{
+			status: Status{
+				Role: RoleCoordinator, ID: id, Revision: revision, CoordinatorState: state,
+			},
+			stageDigest:   stageDigest,
+			stageDigested: true,
+			hasManifest:   flags == 1,
+		}
+		return nil
 	}
 	if len(raw) >= 4 && equal4(raw[:4], coordinatorMagic) {
 		var scratch [MaxInlineTargets]TransactionTargetRef
@@ -469,9 +610,7 @@ func (j *Journal) replayCompactedCoordinator(
 	return nil
 }
 
-// replayCompactedTarget restores a terminal target in one entry.
-// Keeping its original stage bytes preserves exact retry and read behavior;
-// only superseded state-transition entries are removed.
+// replayCompactedTarget restores a terminal target tombstone in one compact entry.
 func (j *Journal) replayCompactedTarget(
 	id ID,
 	revision uint64,
@@ -489,6 +628,24 @@ func (j *Journal) replayCompactedTarget(
 		j.targets[id] = &journalRecord{status: Status{
 			Role: RoleTarget, ID: id, Revision: revision, TargetState: state,
 		}}
+		return nil
+	}
+	if len(raw) == compactedTargetTombstoneBytes && equal4(raw[:4], compactedTargetTombstoneMagic) {
+		if (state == TargetAborted && (revision < 2 || revision > 3)) ||
+			(state == TargetReleased && (revision < 3 || revision > 4)) {
+			return ErrCorrupt
+		}
+		var stageDigest, mutationDigest Digest
+		copy(stageDigest[:], raw[4:36])
+		copy(mutationDigest[:], raw[36:68])
+		j.targets[id] = &journalRecord{
+			status: Status{
+				Role: RoleTarget, ID: id, Revision: revision,
+				TargetState: state, MutationDigest: mutationDigest,
+			},
+			stageDigest:   stageDigest,
+			stageDigested: true,
+		}
 		return nil
 	}
 	var scopes [MaxIntentScopes]IntentScope
@@ -773,14 +930,7 @@ func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision u
 		entryBytes > uint64(^uint(0)>>1) || payloadBytes > MaxTargetRecordBytes {
 		return ErrTooLarge
 	}
-	entry := make([]byte, int(entryBytes))
-	copy(entry[:4], journalEntryMagic[:])
-	entry[4], entry[5] = byte(kind), state
-	binary.LittleEndian.PutUint32(entry[8:12], uint32(len(payload)))
-	binary.LittleEndian.PutUint64(entry[12:20], revision)
-	copy(entry[20:36], id[:])
-	copy(entry[journalEntryHeaderBytes:], payload)
-	binary.LittleEndian.PutUint32(entry[len(entry)-4:], crc32.Checksum(entry[:len(entry)-4], castagnoli))
+	entry := encodeJournalEntry(kind, state, revision, id, payload)
 	n, err := j.file.Write(entry)
 	if err == nil && n != len(entry) {
 		err = io.ErrShortWrite
@@ -805,7 +955,7 @@ func (j *Journal) StageCoordinator(raw []byte) (Status, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if prior := j.coordinators[record.ID]; prior != nil {
-		if bytes.Equal(prior.stage, raw) {
+		if !prior.hasManifest && prior.matchesStage(raw) {
 			return prior.status, nil
 		}
 		return Status{}, ErrJournalConflict
@@ -945,7 +1095,7 @@ func (j *Journal) StageManifestCoordinator(raw []byte) (Status, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if prior := j.coordinators[record.ID]; prior != nil {
-		if prior.hasManifest && bytes.Equal(prior.stage, raw) {
+		if prior.hasManifest && prior.matchesStage(raw) {
 			return prior.status, nil
 		}
 		return Status{}, ErrJournalConflict
@@ -1024,7 +1174,7 @@ func (j *Journal) StageTarget(raw []byte) (Status, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if prior := j.targets[record.ID]; prior != nil {
-		if bytes.Equal(prior.stage, raw) {
+		if prior.matchesStage(raw) {
 			return prior.status, nil
 		}
 		return Status{}, ErrJournalConflict
@@ -1334,7 +1484,7 @@ func (j *Journal) Target(id ID) (TargetRecord, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	record := j.targets[id]
-	if record == nil {
+	if record == nil || len(record.stage) == 0 {
 		return TargetRecord{}, ErrJournalNotFound
 	}
 	return OpenTarget(record.stage)
@@ -1361,7 +1511,7 @@ func (j *Journal) Coordinator(id ID) (CoordinatorRecord, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	record := j.coordinators[id]
-	if record == nil {
+	if record == nil || len(record.stage) == 0 {
 		return CoordinatorRecord{}, ErrJournalNotFound
 	}
 	return OpenCoordinator(record.stage)
@@ -1372,7 +1522,7 @@ func (j *Journal) ManifestCoordinator(id ID) (ManifestCoordinatorRecord, error) 
 	j.mu.RLock()
 	defer j.mu.RUnlock()
 	record := j.coordinators[id]
-	if record == nil || !record.hasManifest {
+	if record == nil || !record.hasManifest || len(record.stage) == 0 {
 		return ManifestCoordinatorRecord{}, ErrJournalNotFound
 	}
 	return OpenManifestCoordinator(record.stage)

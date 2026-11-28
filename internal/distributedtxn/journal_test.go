@@ -3,7 +3,9 @@ package distributedtxn
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"os"
 	"path/filepath"
 	"testing"
@@ -509,6 +511,237 @@ func TestJournalDropsTornFinalEntry(t *testing.T) {
 	if status, ok := j.Status(id); !ok || status.TargetState != TargetStaged {
 		t.Fatalf("status after torn recovery = %+v,%v", status, ok)
 	}
+}
+
+func TestJournalRecoverTruncatesTornEOFEveryByteOffset(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "source.vtj")
+	j, err := OpenJournal(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1 := journalID(11)
+	if _, err := j.StageTarget(journalTarget(t, id1, []byte("committed-entry-1"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.TransitionTarget(id1, 1, TargetAborted); err != nil {
+		t.Fatal(err)
+	}
+	info1, err := os.Stat(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixLen := info1.Size()
+
+	id2 := journalID(12)
+	if _, err := j.StageTarget(journalTarget(t, id2, bytes.Repeat([]byte("z"), 128))); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fullBytes, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := fullBytes[:prefixLen]
+	entry2 := fullBytes[prefixLen:]
+
+	// 1. Short-write cut at every byte offset of entry2 [1 .. len(entry2)-1].
+	for cut := 1; cut < len(entry2); cut++ {
+		p := filepath.Join(dir, "short.vtj")
+		buf := append(append([]byte(nil), prefix...), entry2[:cut]...)
+		if err := os.WriteFile(p, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := OpenJournal(p)
+		if err != nil {
+			t.Fatalf("short cut %d/%d failed: %v", cut, len(entry2), err)
+		}
+		if st, ok := rec.TargetStatus(id1); !ok || st.TargetState != TargetAborted {
+			t.Fatalf("short cut %d lost entry1: %+v %v", cut, st, ok)
+		}
+		if _, ok := rec.TargetStatus(id2); ok {
+			t.Fatalf("short cut %d invented entry2", cut)
+		}
+		if rec.Usage().RetainedBytes != uint64(prefixLen) {
+			t.Fatalf("short cut %d retained=%d want=%d", cut, rec.Usage().RetainedBytes, prefixLen)
+		}
+		_ = rec.Close()
+	}
+
+	// 2. EOF-extended-with-zeros cut at every byte offset [0 .. len(entry2)-1]
+	//    (simulates filesystem updating inode size before data sectors flush).
+	for cut := 0; cut < len(entry2); cut++ {
+		p := filepath.Join(dir, "zeroext.vtj")
+		tail := make([]byte, len(entry2))
+		copy(tail, entry2[:cut])
+		buf := append(append([]byte(nil), prefix...), tail...)
+		if err := os.WriteFile(p, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := OpenJournal(p)
+		if err != nil {
+			t.Fatalf("zero-ext cut %d/%d failed: %v", cut, len(entry2), err)
+		}
+		if st, ok := rec.TargetStatus(id1); !ok || st.TargetState != TargetAborted {
+			t.Fatalf("zero-ext cut %d lost entry1: %+v %v", cut, st, ok)
+		}
+		if _, ok := rec.TargetStatus(id2); ok {
+			t.Fatalf("zero-ext cut %d invented entry2", cut)
+		}
+		if rec.Usage().RetainedBytes != uint64(prefixLen) {
+			t.Fatalf("zero-ext cut %d retained=%d want=%d", cut, rec.Usage().RetainedBytes, prefixLen)
+		}
+		_ = rec.Close()
+	}
+
+	// 3. Torn EOF header cases: bad magic, implausible payloadBytes, and
+	//    unaligned block-extended torn body (remaining > entryBytes).
+	cases := map[string][]byte{
+		"bad_magic_header": bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef}, 16),
+		"implausible_len": func() []byte {
+			b := append([]byte(nil), entry2...)
+			b[8], b[9], b[10], b[11] = 0xff, 0xff, 0xff, 0x7f
+			return b
+		}(),
+		"unaligned_block_extended_body": func() []byte {
+			b := append([]byte(nil), entry2...)
+			b[len(b)-1] ^= 0xff // bad CRC
+			return append(b, make([]byte, 4096)...)
+		}(),
+	}
+	for name, tail := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(dir, name+".vtj")
+			buf := append(append([]byte(nil), prefix...), tail...)
+			if err := os.WriteFile(p, buf, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rec, err := OpenJournal(p)
+			if err != nil {
+				t.Fatalf("%s failed: %v", name, err)
+			}
+			defer rec.Close()
+			if st, ok := rec.TargetStatus(id1); !ok || st.TargetState != TargetAborted {
+				t.Fatalf("%s lost entry1: %+v %v", name, st, ok)
+			}
+			if rec.Usage().RetainedBytes != uint64(prefixLen) {
+				t.Fatalf("%s retained=%d want=%d", name, rec.Usage().RetainedBytes, prefixLen)
+			}
+		})
+	}
+}
+
+func TestJournalRecoverRejectsMidLogBitRot(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "midlog.vtj")
+	j, err := OpenJournal(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1 := journalID(21)
+	if _, err := j.StageTarget(journalTarget(t, id1, []byte("entry-1-payload"))); err != nil {
+		t.Fatal(err)
+	}
+	info1, err := os.Stat(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry1Len := int(info1.Size())
+	if _, err := j.TransitionTarget(id1, 1, TargetPrepared); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, offset := range map[string]int{
+		"magic":      0,
+		"kind":       4,
+		"length":     8,
+		"header_crc": 36,
+		"payload":    journalEntryHeaderBytes + 4,
+		"entry_crc":  entry1Len - 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			mutated := append([]byte(nil), original...)
+			mutated[offset] ^= 0x01
+			p := filepath.Join(dir, name+".vtj")
+			if err := os.WriteFile(p, mutated, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenJournal(p); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("mid-log %s bit-rot err=%v, want ErrCorrupt", name, err)
+			}
+		})
+	}
+}
+
+func TestJournalRecoverRejectsOversizedCRCValidHeaderAndExcessTail(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "base.vtj")
+	j, err := OpenJournal(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1 := journalID(31)
+	if _, err := j.StageTarget(journalTarget(t, id1, []byte("entry-1"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	prefix, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("crc_valid_oversized_header_at_eof", func(t *testing.T) {
+		var hdr [journalEntryHeaderBytes]byte
+		copy(hdr[:4], journalEntryMagic[:])
+		hdr[4] = byte(journalTargetStage)
+		hdr[5] = byte(TargetStaged)
+		binary.LittleEndian.PutUint32(hdr[8:12], MaxTargetRecordBytes+1)
+		binary.LittleEndian.PutUint64(hdr[12:20], 1)
+		id2 := journalID(32)
+		copy(hdr[20:36], id2[:])
+		binary.LittleEndian.PutUint32(hdr[36:40], crc32.Checksum(hdr[:36], castagnoli))
+
+		p := filepath.Join(dir, "oversized.vtj")
+		buf := append(append([]byte(nil), prefix...), hdr[:]...)
+		if err := os.WriteFile(p, buf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenJournal(p); !errors.Is(err, ErrTooLarge) {
+			t.Fatalf("oversized CRC-valid header err=%v, want ErrTooLarge", err)
+		}
+	})
+
+	t.Run("trailing_garbage_exceeds_max_torn_tail", func(t *testing.T) {
+		p := filepath.Join(dir, "excess_garbage.vtj")
+		if err := os.WriteFile(p, prefix, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(p, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		excessSize := int64(len(prefix)) + int64(journalEntryHeaderBytes) + MaxTargetRecordBytes + 4 + (128 << 10)
+		if err := f.Truncate(excessSize); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenJournal(p); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("excess trailing garbage err=%v, want ErrCorrupt", err)
+		}
+	})
 }
 
 func BenchmarkJournalStatus(b *testing.B) {
