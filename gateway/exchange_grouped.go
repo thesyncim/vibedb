@@ -23,6 +23,13 @@ type groupedExchangeLimits struct {
 
 const exchangeJSONOID int32 = 114
 
+var (
+	groupedExchangeBlockDecoderPool = sync.Pool{
+		New: func() any { return new(exchange.BlockDecoder) },
+	}
+	emptyNonNullCellBytes = []byte{}
+)
+
 func makeGroupedExchangeLimits(profile Profile, partitions int, columns int) (groupedExchangeLimits, error) {
 	if partitions < 2 || partitions > int(exchange.MaxProducers) || columns <= 0 ||
 		columns > shardservice.MaxExchangeReducerColumns || profile.MaxAggregateRows == 0 ||
@@ -255,6 +262,8 @@ func consumeReducedPartition(
 	totals *exchangeResultTotals,
 	rows *[][]shardservice.Cell,
 ) error {
+	decoder := groupedExchangeBlockDecoderPool.Get().(*exchange.BlockDecoder)
+	defer groupedExchangeBlockDecoderPool.Put(decoder)
 	var hasAck bool
 	var ackProducer uint16
 	var ackSequence uint32
@@ -270,7 +279,7 @@ func consumeReducedPartition(
 		if batch.Rows == 0 {
 			continue
 		}
-		block, err := exchange.OpenBlock(batch.Data)
+		block, err := decoder.Open(batch.Data)
 		if err != nil || block.Columns() != uint32(columns) || block.Rows() != batch.Rows {
 			return errors.Join(ErrMergeSchema, err)
 		}
@@ -293,6 +302,28 @@ func consumeReducedPartition(
 		}
 		if err := totals.add(profile, uint64(batch.Rows), valueBytes); err != nil {
 			return err
+		}
+		// Cell bytes decoded from an LZ4-compressed block borrow the decoder's
+		// reusable decompression buffer; pack them into one owned slice before
+		// the next batch or pool return overwrites it.
+		if block.Compressed() {
+			var owned []byte
+			if valueBytes > 0 {
+				owned = make([]byte, valueBytes)
+			}
+			offset := 0
+			for i := range cells {
+				if cells[i].Null {
+					continue
+				}
+				if len(cells[i].Bytes) == 0 {
+					cells[i].Bytes = emptyNonNullCellBytes
+					continue
+				}
+				n := copy(owned[offset:], cells[i].Bytes)
+				cells[i].Bytes = owned[offset : offset+n : offset+n]
+				offset += n
+			}
 		}
 		*rows = append(*rows, partitionRows...)
 	}
