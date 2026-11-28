@@ -2174,6 +2174,9 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		// turn that durable success into a 57014 failure.
 	}
 	p.state = portalExhausted
+	if runtimeKindIsDDL(kind) {
+		s.server.recordCatalogDDLWithProbe(p.stmt.sql, s.probeSequenceCurrval)
+	}
 	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(execStart), result.RowsAffected)
 	s.w.commandComplete(runtimeCommandTag(kind, result.RowsAffected))
 	return nil
@@ -2492,6 +2495,8 @@ func runtimeCommandTag(kind sqlast.Kind, rows int64) string {
 		return fmt.Sprintf("UPDATE %d", rows)
 	case sqlast.KindDelete:
 		return fmt.Sprintf("DELETE %d", rows)
+	case sqlast.KindMerge:
+		return fmt.Sprintf("MERGE %d", rows)
 	case sqlast.KindCreateTable:
 		return "CREATE TABLE"
 	case sqlast.KindCreateIndex:

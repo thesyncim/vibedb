@@ -397,7 +397,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	switch {
 	case errors.Is(err, query.ErrCanceled):
 		return queryCanceled()
-	case errors.Is(err, query.ErrCardinalityViolation):
+	case errors.Is(err, query.ErrCardinalityViolation),
+		errors.Is(err, sqldriver.ErrMergeCardinality):
 		return newError(sqlstateCardinalityViolation, err.Error())
 	case errors.Is(err, query.ErrParameterType):
 		return newError(sqlstateDatatypeMismatch, err.Error())
@@ -442,6 +443,8 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	case errors.Is(err, sqldriver.ErrIdentityAlwaysViolation):
 		return newError(sqlstateGeneratedAlways, err.Error()).
 			withHint("Use OVERRIDING SYSTEM VALUE to override.")
+	case errors.Is(err, sqldriver.ErrGeneratedColumnWrite):
+		return newError(sqlstateGeneratedAlways, err.Error())
 	case errors.Is(err, sqldriver.ErrTooManySequences):
 		return newError(sqlstateProgramLimitExceeded, err.Error())
 	case errors.Is(err, sqldriver.ErrViewChanged):

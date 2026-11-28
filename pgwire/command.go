@@ -81,7 +81,6 @@ const (
 // a reader of the message can act on, which is the whole reason the table
 // exists instead of a default branch saying "unsupported statement".
 var unsupportedStatements = map[string]string{
-	"MERGE":   "MERGE is not in the bounded mutation subset; use explicit INSERT, UPDATE, or DELETE",
 	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
 
 	"GRANT":   "there is no SQL privilege catalog: connection authentication authorizes the configured database as one unit",
@@ -142,7 +141,8 @@ func classifyCancelable(
 		strings.EqualFold(word, "WITH"):
 		return kindSelect, "", nil
 	case strings.EqualFold(word, "INSERT"), strings.EqualFold(word, "UPDATE"),
-		strings.EqualFold(word, "DELETE"), strings.EqualFold(word, "CREATE"),
+		strings.EqualFold(word, "DELETE"), strings.EqualFold(word, "MERGE"),
+		strings.EqualFold(word, "CREATE"),
 		strings.EqualFold(word, "ALTER"), strings.EqualFold(word, "DROP"), strings.EqualFold(word, "TRUNCATE"):
 		return kindCatalogSQL, "", nil
 	case strings.EqualFold(word, "BEGIN"), strings.EqualFold(word, "START"):

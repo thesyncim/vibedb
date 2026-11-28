@@ -2,7 +2,9 @@ package pgwire
 
 import (
 	"context"
+	"errors"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,7 +14,10 @@ import (
 
 // virtualCatalogShim answers ad-hoc SELECT queries against standard PostgreSQL
 // catalog views (information_schema.tables, information_schema.columns,
-// information_schema.views, pg_tables, pg_views, pg_indexes) on the cold
+// information_schema.views, information_schema.sequences,
+// information_schema.table_constraints, information_schema.key_column_usage,
+// information_schema.referential_constraints, pg_tables, pg_views, pg_indexes,
+// pg_sequences, pg_stat_activity, pg_stat_statements) on the cold
 // parse-failure path. It never runs on successful SQL queries.
 func (s *session) virtualCatalogShim(
 	text string,
@@ -37,6 +42,10 @@ func (s *session) virtualCatalogShim(
 		allCols, allRows = buildStatActivityRows(s.server)
 	case "pg_catalog.pg_stat_statements", "pg_stat_statements":
 		allCols, allRows = buildStatStatementsRows(s.server)
+	case "pg_catalog.pg_sequences", "pg_sequences", "information_schema.sequences":
+		meta := s.server.catalogMetaSnapshot()
+		seqs := s.probeSequenceLastValues(meta)
+		allCols, allRows = buildSequenceCatalogRows(q.table, s.database, s.user, seqs)
 	default:
 		tables, err := s.sql.Tables(s.operationContext())
 		if err != nil {
@@ -50,7 +59,8 @@ func (s *session) virtualCatalogShim(
 				views = v
 			}
 		}
-		allCols, allRows = buildVirtualCatalogRows(q.table, s.database, s.user, tables, views)
+		meta := s.server.catalogMetaSnapshot()
+		allCols, allRows = buildVirtualCatalogRowsWithMeta(q.table, s.database, s.user, tables, views, meta)
 	}
 	if len(allCols) == 0 {
 		return nil, false, nil
@@ -69,10 +79,24 @@ func (s *session) virtualCatalogShim(
 			if !exists {
 				return nil, false, nil
 			}
-			var val string
-			if row[idx] != nil {
-				val = *row[idx]
+			if pred.isNullCheck {
+				isNull := row[idx] == nil
+				if pred.negated {
+					if isNull {
+						match = false
+						break
+					}
+				} else if !isNull {
+					match = false
+					break
+				}
+				continue
 			}
+			if row[idx] == nil {
+				match = false
+				break
+			}
+			val := *row[idx]
 			if pred.negated {
 				if val == pred.val {
 					match = false
@@ -144,7 +168,12 @@ const (
 
 func virtualCatalogSortMode(col string) virtualCatalogSortKind {
 	switch col {
-	case "pid", "queryid", "calls", "rows":
+	case "pid", "queryid", "calls", "rows",
+		"ordinal_position", "position_in_unique_constraint",
+		"start_value", "min_value", "max_value",
+		"minimum_value", "maximum_value",
+		"increment_by", "increment", "cache_size", "last_value",
+		"numeric_precision":
 		return virtualSortInt64
 	case "total_exec_time", "min_exec_time", "max_exec_time", "mean_exec_time":
 		return virtualSortFloat64
@@ -210,9 +239,10 @@ type virtualCatalogProj struct {
 }
 
 type virtualCatalogPred struct {
-	col     string
-	val     string
-	negated bool
+	col         string
+	val         string
+	negated     bool
+	isNullCheck bool
 }
 
 type virtualCatalogQuery struct {
@@ -255,9 +285,14 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 	case "information_schema.tables",
 		"information_schema.columns",
 		"information_schema.views",
+		"information_schema.sequences",
+		"information_schema.table_constraints",
+		"information_schema.key_column_usage",
+		"information_schema.referential_constraints",
 		"pg_catalog.pg_tables", "pg_tables",
 		"pg_catalog.pg_views", "pg_views",
 		"pg_catalog.pg_indexes", "pg_indexes",
+		"pg_catalog.pg_sequences", "pg_sequences",
 		"pg_catalog.pg_stat_activity", "pg_stat_activity",
 		"pg_catalog.pg_stat_statements", "pg_stat_statements":
 	default:
@@ -342,6 +377,25 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			if clause == "" {
 				continue
 			}
+			clauseUpper := strings.ToUpper(clause)
+			if strings.HasSuffix(clauseUpper, " IS NOT NULL") {
+				col := strings.TrimSpace(clause[:len(clause)-len(" IS NOT NULL")])
+				if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
+					col = col[dot+1:]
+				}
+				col = strings.ToLower(strings.Trim(col, `"`))
+				q.preds = append(q.preds, virtualCatalogPred{col: col, isNullCheck: true, negated: true})
+				continue
+			}
+			if strings.HasSuffix(clauseUpper, " IS NULL") {
+				col := strings.TrimSpace(clause[:len(clause)-len(" IS NULL")])
+				if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
+					col = col[dot+1:]
+				}
+				col = strings.ToLower(strings.Trim(col, `"`))
+				q.preds = append(q.preds, virtualCatalogPred{col: col, isNullCheck: true})
+				continue
+			}
 			var col, val string
 			var negated bool
 			if idx := strings.Index(clause, "<>"); idx >= 0 {
@@ -353,14 +407,19 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 			} else {
 				return virtualCatalogQuery{}, false
 			}
-			if len(val) < 2 || val[0] != '\'' || val[len(val)-1] != '\'' {
+			if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+				val = strings.ReplaceAll(val[1:len(val)-1], "''", "'")
+			} else if strings.EqualFold(val, "true") {
+				val = "true"
+			} else if strings.EqualFold(val, "false") {
+				val = "false"
+			} else if _, err := strconv.ParseInt(val, 10, 64); err != nil {
 				return virtualCatalogQuery{}, false
 			}
 			if dot := strings.LastIndexByte(col, '.'); dot >= 0 {
 				col = col[dot+1:]
 			}
 			col = strings.ToLower(strings.Trim(col, `"`))
-			val = strings.ReplaceAll(val[1:len(val)-1], "''", "'")
 			q.preds = append(q.preds, virtualCatalogPred{col: col, val: val, negated: negated})
 		}
 	}
@@ -484,10 +543,263 @@ func buildStatStatementsRows(srv *Server) ([]column, [][]*string) {
 	return cols, rows
 }
 
+func (s *session) probeSequenceCurrval(name string) (int64, bool) {
+	if s == nil || s.sql == nil || s.sql.State() != sqldriver.SessionIdle {
+		return 0, false
+	}
+	ctx := s.operationContext()
+	escaped := strings.ReplaceAll(name, "'", "''")
+	stmt, err := s.sql.Prepare(ctx, "SELECT currval('"+escaped+"')")
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = stmt.Close() }()
+	var rows BackendRows
+	if err := stmt.QueryInto(ctx, nil, &rows); err != nil {
+		return 0, false
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		return 0, false
+	}
+	cell := rows.Cell(0)
+	if val, ok := cell.Int64(); ok {
+		return val, true
+	}
+	if !cell.IsNull() {
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(string(cell.JSON())), 10, 64); err == nil {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
+func (s *session) probeSequenceLastValues(meta *catalogMetadataSnapshot) []catalogSequenceMeta {
+	if meta == nil || len(meta.sequences) == 0 {
+		return nil
+	}
+	ctx := s.operationContext()
+	live := make([]catalogSequenceMeta, 0, len(meta.sequences))
+	for _, seq := range meta.sequences {
+		escaped := strings.ReplaceAll(seq.Name, "'", "''")
+		stmt, err := s.sql.Prepare(ctx, "SELECT currval('"+escaped+"')")
+		if err != nil {
+			live = append(live, seq)
+			continue
+		}
+		var rows BackendRows
+		qErr := stmt.QueryInto(ctx, nil, &rows)
+		if qErr == nil {
+			if rows.Next() {
+				cell := rows.Cell(0)
+				val, ok := cell.Int64()
+				if !ok && !cell.IsNull() {
+					if parsed, pErr := strconv.ParseInt(strings.TrimSpace(string(cell.JSON())), 10, 64); pErr == nil {
+						val, ok = parsed, true
+					}
+				}
+				if ok {
+					if !seq.restarted || val != seq.preRestartLast {
+						seq.HasLast = true
+						seq.LastValue = val
+						seq.restarted = false
+						s.server.updateSequenceLastValue(seq.Name, val)
+					}
+				}
+			}
+			_ = rows.Close()
+			_ = stmt.Close()
+			live = append(live, seq)
+			continue
+		}
+		_ = stmt.Close()
+		if errors.Is(qErr, sqldriver.ErrSequenceNotFound) {
+			s.server.deleteCatalogSequence(seq.Name)
+			continue
+		}
+		live = append(live, seq)
+	}
+	return live
+}
+
+func buildSequenceCatalogRows(
+	tableName, database, user string,
+	seqs []catalogSequenceMeta,
+) ([]column, [][]*string) {
+	switch tableName {
+	case "pg_catalog.pg_sequences", "pg_sequences":
+		cols := textCols(
+			"schemaname",
+			"sequencename",
+			"sequenceowner",
+			"data_type",
+			"start_value",
+			"min_value",
+			"max_value",
+			"increment_by",
+			"cycle",
+			"cache_size",
+			"last_value",
+		)
+		rows := make([][]*string, 0, len(seqs))
+		for _, seq := range seqs {
+			cycleStr := "false"
+			if seq.Cycle {
+				cycleStr = "true"
+			}
+			var lastPtr *string
+			if seq.HasLast {
+				lastPtr = strPtr(strconv.FormatInt(seq.LastValue, 10))
+			}
+			rows = append(rows, []*string{
+				strPtr("public"),
+				strPtr(seq.Name),
+				strPtr(user),
+				strPtr(seq.DataType),
+				strPtr(strconv.FormatInt(seq.StartValue, 10)),
+				strPtr(strconv.FormatInt(seq.MinValue, 10)),
+				strPtr(strconv.FormatInt(seq.MaxValue, 10)),
+				strPtr(strconv.FormatInt(seq.IncrementBy, 10)),
+				strPtr(cycleStr),
+				strPtr(strconv.FormatInt(seq.CacheSize, 10)),
+				lastPtr,
+			})
+		}
+		return cols, rows
+	case "information_schema.sequences":
+		cols := textCols(
+			"sequence_catalog",
+			"sequence_schema",
+			"sequence_name",
+			"data_type",
+			"numeric_precision",
+			"numeric_precision_radix",
+			"numeric_scale",
+			"start_value",
+			"minimum_value",
+			"maximum_value",
+			"increment",
+			"cycle_option",
+		)
+		rows := make([][]*string, 0, len(seqs))
+		for _, seq := range seqs {
+			cycleOpt := "NO"
+			if seq.Cycle {
+				cycleOpt = "YES"
+			}
+			rows = append(rows, []*string{
+				strPtr(database),
+				strPtr("public"),
+				strPtr(seq.Name),
+				strPtr(seq.DataType),
+				strPtr(catalogSequenceNumericPrecision(seq.DataType)),
+				strPtr("2"),
+				strPtr("0"),
+				strPtr(strconv.FormatInt(seq.StartValue, 10)),
+				strPtr(strconv.FormatInt(seq.MinValue, 10)),
+				strPtr(strconv.FormatInt(seq.MaxValue, 10)),
+				strPtr(strconv.FormatInt(seq.IncrementBy, 10)),
+				strPtr(cycleOpt),
+			})
+		}
+		return cols, rows
+	default:
+		return nil, nil
+	}
+}
+
 func buildVirtualCatalogRows(
 	tableName, database, user string,
 	tables []sqldriver.TableInfo,
 	views []sqldriver.ViewInfo,
+) ([]column, [][]*string) {
+	return buildVirtualCatalogRowsWithMeta(tableName, database, user, tables, views, nil)
+}
+
+func tablePrimaryKeyColumns(t sqldriver.TableInfo, meta *catalogMetadataSnapshot) []string {
+	if meta != nil {
+		if tm, ok := meta.tables[t.Name]; ok && len(tm.PrimaryKey) > 0 {
+			return tm.PrimaryKey
+		}
+	}
+	if t.PrimaryKey != "" {
+		return []string{strings.TrimPrefix(t.PrimaryKey, "/")}
+	}
+	return nil
+}
+
+func tableUniqueConstraints(t sqldriver.TableInfo, meta *catalogMetadataSnapshot) []catalogUniqueMeta {
+	var out []catalogUniqueMeta
+	seenCols := make(map[string]struct{})
+	if meta != nil {
+		if tm, ok := meta.tables[t.Name]; ok {
+			for _, u := range tm.Uniques {
+				key := strings.Join(u.Columns, "\x00")
+				seenCols[key] = struct{}{}
+				out = append(out, u)
+			}
+		}
+	}
+	for _, idx := range t.Indexes {
+		if !idx.Unique {
+			continue
+		}
+		cols := make([]string, len(idx.Paths))
+		for i, p := range idx.Paths {
+			cols[i] = strings.TrimPrefix(p, "/")
+		}
+		key := strings.Join(cols, "\x00")
+		if _, exists := seenCols[key]; exists {
+			continue
+		}
+		seenCols[key] = struct{}{}
+		out = append(out, catalogUniqueMeta{Name: idx.Name, Columns: cols})
+	}
+	return out
+}
+
+func sameColumnSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if slices.Equal(a, b) {
+		return true
+	}
+	for _, col := range a {
+		if !slices.Contains(b, col) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveReferencedUniqueConstraint(
+	refTable string,
+	refCols []string,
+	tableByName map[string]sqldriver.TableInfo,
+	meta *catalogMetadataSnapshot,
+) (string, []string) {
+	t, ok := tableByName[refTable]
+	if !ok {
+		return refTable + "_pkey", nil
+	}
+	pkCols := tablePrimaryKeyColumns(t, meta)
+	if len(refCols) == 0 || sameColumnSet(refCols, pkCols) {
+		return refTable + "_pkey", pkCols
+	}
+	for _, u := range tableUniqueConstraints(t, meta) {
+		if sameColumnSet(refCols, u.Columns) {
+			return u.Name, u.Columns
+		}
+	}
+	return refTable + "_pkey", pkCols
+}
+
+func buildVirtualCatalogRowsWithMeta(
+	tableName, database, user string,
+	tables []sqldriver.TableInfo,
+	views []sqldriver.ViewInfo,
+	meta *catalogMetadataSnapshot,
 ) ([]column, [][]*string) {
 	switch tableName {
 	case "information_schema.tables":
@@ -501,23 +813,68 @@ func buildVirtualCatalogRows(
 		}
 		return cols, rows
 	case "information_schema.columns":
-		cols := textCols("table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "is_nullable", "data_type")
+		cols := textCols(
+			"table_catalog",
+			"table_schema",
+			"table_name",
+			"column_name",
+			"ordinal_position",
+			"column_default",
+			"is_nullable",
+			"data_type",
+			"is_identity",
+			"identity_generation",
+			"is_generated",
+			"generation_expression",
+		)
 		var rows [][]*string
 		for _, t := range tables {
+			var tm catalogTableMeta
+			hasTM := false
+			if meta != nil {
+				tm, hasTM = meta.tables[t.Name]
+			}
 			for i, c := range t.Columns {
 				nullable := "YES"
 				if c.Required {
 					nullable = "NO"
 				}
 				colName := strings.TrimPrefix(c.Path, "/")
+				var colDefault, idGen, genExpr *string
+				isIdentity := "NO"
+				isGenerated := "NEVER"
+				if hasTM {
+					if cm, ok := tm.Columns[colName]; ok {
+						if cm.DefaultSQL != "" {
+							colDefault = strPtr(cm.DefaultSQL)
+						}
+						if cm.IsIdentity {
+							isIdentity = "YES"
+							if cm.IdentityGeneration != "" {
+								idGen = strPtr(cm.IdentityGeneration)
+							}
+						}
+						if cm.IsGenerated {
+							isGenerated = "ALWAYS"
+							if cm.GenerationExpr != "" {
+								genExpr = strPtr(cm.GenerationExpr)
+							}
+						}
+					}
+				}
 				rows = append(rows, []*string{
 					strPtr(database),
 					strPtr("public"),
 					strPtr(t.Name),
 					strPtr(colName),
 					strPtr(strconv.Itoa(i + 1)),
+					colDefault,
 					strPtr(nullable),
 					strPtr(strings.ToLower(c.Types.String())),
+					strPtr(isIdentity),
+					idGen,
+					strPtr(isGenerated),
+					genExpr,
 				})
 			}
 		}
@@ -527,6 +884,153 @@ func buildVirtualCatalogRows(
 		rows := make([][]*string, 0, len(views))
 		for _, v := range views {
 			rows = append(rows, []*string{strPtr(database), strPtr("public"), strPtr(v.Name), strPtr(v.Query)})
+		}
+		return cols, rows
+	case "information_schema.table_constraints":
+		cols := textCols(
+			"constraint_catalog",
+			"constraint_schema",
+			"constraint_name",
+			"table_catalog",
+			"table_schema",
+			"table_name",
+			"constraint_type",
+			"is_deferrable",
+			"initially_deferred",
+			"enforced",
+		)
+		var rows [][]*string
+		appendRow := func(cName, tName, cType string) {
+			rows = append(rows, []*string{
+				strPtr(database),
+				strPtr("public"),
+				strPtr(cName),
+				strPtr(database),
+				strPtr("public"),
+				strPtr(tName),
+				strPtr(cType),
+				strPtr("NO"),
+				strPtr("NO"),
+				strPtr("YES"),
+			})
+		}
+		for _, t := range tables {
+			if pkCols := tablePrimaryKeyColumns(t, meta); len(pkCols) > 0 {
+				appendRow(t.Name+"_pkey", t.Name, "PRIMARY KEY")
+			}
+			for _, u := range tableUniqueConstraints(t, meta) {
+				appendRow(u.Name, t.Name, "UNIQUE")
+			}
+			if meta != nil {
+				if tm, ok := meta.tables[t.Name]; ok {
+					for _, fk := range tm.ForeignKeys {
+						appendRow(fk.Name, t.Name, "FOREIGN KEY")
+					}
+					for _, chk := range tm.Checks {
+						appendRow(chk.Name, t.Name, "CHECK")
+					}
+				}
+			}
+		}
+		return cols, rows
+	case "information_schema.key_column_usage":
+		cols := textCols(
+			"constraint_catalog",
+			"constraint_schema",
+			"constraint_name",
+			"table_catalog",
+			"table_schema",
+			"table_name",
+			"column_name",
+			"ordinal_position",
+			"position_in_unique_constraint",
+		)
+		var rows [][]*string
+		appendKCU := func(cName, tName, colName string, ord int, posInUnique *string) {
+			rows = append(rows, []*string{
+				strPtr(database),
+				strPtr("public"),
+				strPtr(cName),
+				strPtr(database),
+				strPtr("public"),
+				strPtr(tName),
+				strPtr(colName),
+				strPtr(strconv.Itoa(ord)),
+				posInUnique,
+			})
+		}
+		tableByName := make(map[string]sqldriver.TableInfo, len(tables))
+		for _, t := range tables {
+			tableByName[t.Name] = t
+		}
+		for _, t := range tables {
+			if pkCols := tablePrimaryKeyColumns(t, meta); len(pkCols) > 0 {
+				for i, col := range pkCols {
+					appendKCU(t.Name+"_pkey", t.Name, col, i+1, nil)
+				}
+			}
+			for _, u := range tableUniqueConstraints(t, meta) {
+				for i, col := range u.Columns {
+					appendKCU(u.Name, t.Name, col, i+1, nil)
+				}
+			}
+			if meta != nil {
+				if tm, ok := meta.tables[t.Name]; ok {
+					for _, fk := range tm.ForeignKeys {
+						_, refUniqueCols := resolveReferencedUniqueConstraint(fk.RefTable, fk.RefColumns, tableByName, meta)
+						for i, col := range fk.Columns {
+							pos := i + 1
+							if i < len(fk.RefColumns) {
+								if idx := slices.Index(refUniqueCols, fk.RefColumns[i]); idx >= 0 {
+									pos = idx + 1
+								}
+							}
+							appendKCU(fk.Name, t.Name, col, i+1, strPtr(strconv.Itoa(pos)))
+						}
+					}
+				}
+			}
+		}
+		return cols, rows
+	case "information_schema.referential_constraints":
+		cols := textCols(
+			"constraint_catalog",
+			"constraint_schema",
+			"constraint_name",
+			"unique_constraint_catalog",
+			"unique_constraint_schema",
+			"unique_constraint_name",
+			"match_option",
+			"update_rule",
+			"delete_rule",
+		)
+		if meta == nil {
+			return cols, nil
+		}
+		tableByName := make(map[string]sqldriver.TableInfo, len(tables))
+		for _, t := range tables {
+			tableByName[t.Name] = t
+		}
+		var rows [][]*string
+		for _, t := range tables {
+			tm, ok := meta.tables[t.Name]
+			if !ok {
+				continue
+			}
+			for _, fk := range tm.ForeignKeys {
+				uniqName, _ := resolveReferencedUniqueConstraint(fk.RefTable, fk.RefColumns, tableByName, meta)
+				rows = append(rows, []*string{
+					strPtr(database),
+					strPtr("public"),
+					strPtr(fk.Name),
+					strPtr(database),
+					strPtr("public"),
+					strPtr(uniqName),
+					strPtr("NONE"),
+					strPtr(fk.OnUpdate),
+					strPtr(fk.OnDelete),
+				})
+			}
 		}
 		return cols, rows
 	case "pg_catalog.pg_tables", "pg_tables":
