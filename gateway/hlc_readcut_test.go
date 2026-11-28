@@ -303,6 +303,8 @@ type mockReadStaleRoundTripper struct {
 	route               ReplicatedRoute
 	leaderMember        uint64
 	followerNotLeader   bool
+	unclosedMembers     map[uint64]bool
+	readBehindMembers   map[uint64]bool
 	observedTS          hlc.Timestamp
 	leaderQueryCalls    atomic.Int64
 	followerQueryCalls  atomic.Int64
@@ -350,6 +352,28 @@ func (m *mockReadStaleRoundTripper) DoReplicated(
 				State:    st,
 			}, nil
 		}
+	}
+	if m.readBehindMembers[ep.Member] {
+		return &shardservice.ReplicatedResponse{
+			Kind:     shardservice.ReplicatedRefusal,
+			Refusal:  shardservice.ReplicatedRefusalReadBehind,
+			HasState: true,
+			State:    st,
+		}, nil
+	}
+	if m.unclosedMembers[ep.Member] {
+		errResp := shardservice.NewErrorResponse(shardservice.ErrorReadCutNotClosed, shardservice.ErrReadCutNotClosed.Error())
+		var buf bytes.Buffer
+		if err := shardservice.EncodeResponse(&buf, errResp); err != nil {
+			return nil, err
+		}
+		return &shardservice.ReplicatedResponse{
+			Kind:        shardservice.ReplicatedQueryResult,
+			HasState:    true,
+			State:       st,
+			ReadApplied: st.Applied,
+			Value:       buf.Bytes(),
+		}, nil
 	}
 	resp := shardservice.RowsResponse([]shardservice.Column{{Name: "id", TypeOID: 25}}, nil)
 	resp.SetObservedTimestamp(m.observedTS)
@@ -464,6 +488,99 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		}
 		if rt.followerQueryCalls.Load() != 1 || rt.leaderQueryCalls.Load() != 1 {
 			t.Fatalf("calls: follower=%d leader=%d, want 1/1",
+				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
+		}
+	})
+
+	t.Run("LaggingFollowerReadCutNotClosedTriesHealthyFollower", func(t *testing.T) {
+		rt := &mockReadStaleRoundTripper{
+			route:           route,
+			leaderMember:    1,
+			unclosedMembers: map[uint64]bool{2: true},
+			observedTS:      ts,
+		}
+		re, err := NewReplicatedExecutor(rt, 3, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		if err != nil {
+			t.Fatalf("QuerySQLDirect(ReadStale lagging follower) = %v", err)
+		}
+		if !resp.ObservedTimestamp().Equal(ts) {
+			t.Fatalf("ObservedTimestamp = %v, want %v", resp.ObservedTimestamp(), ts)
+		}
+		if rt.followerQueryCalls.Load() != 2 || rt.leaderQueryCalls.Load() != 0 {
+			t.Fatalf("calls: follower=%d leader=%d, want 2/0",
+				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
+		}
+	})
+
+	t.Run("LaggingFollowerReadBehindTriesHealthyFollower", func(t *testing.T) {
+		rt := &mockReadStaleRoundTripper{
+			route:             route,
+			leaderMember:      1,
+			readBehindMembers: map[uint64]bool{2: true},
+			observedTS:        ts,
+		}
+		re, err := NewReplicatedExecutor(rt, 3, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		if err != nil {
+			t.Fatalf("QuerySQLDirect(ReadStale read-behind follower) = %v", err)
+		}
+		if !resp.ObservedTimestamp().Equal(ts) {
+			t.Fatalf("ObservedTimestamp = %v, want %v", resp.ObservedTimestamp(), ts)
+		}
+		if rt.followerQueryCalls.Load() != 2 || rt.leaderQueryCalls.Load() != 0 {
+			t.Fatalf("calls: follower=%d leader=%d, want 2/0",
+				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
+		}
+	})
+
+	t.Run("AllFollowersLaggingFallsBackToLeader", func(t *testing.T) {
+		rt := &mockReadStaleRoundTripper{
+			route:           route,
+			leaderMember:    1,
+			unclosedMembers: map[uint64]bool{2: true, 3: true},
+			observedTS:      ts,
+		}
+		re, err := NewReplicatedExecutor(rt, 3, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
+		if err != nil {
+			t.Fatalf("QuerySQLDirect(ReadStale all followers lagging) = %v", err)
+		}
+		if !resp.ObservedTimestamp().Equal(ts) {
+			t.Fatalf("ObservedTimestamp = %v, want %v", resp.ObservedTimestamp(), ts)
+		}
+		if rt.followerQueryCalls.Load() != 2 || rt.leaderQueryCalls.Load() != 1 {
+			t.Fatalf("calls: follower=%d leader=%d, want 2/1",
+				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
+		}
+	})
+
+	t.Run("AllReplicasUnclosedFailsClosed", func(t *testing.T) {
+		rt := &mockReadStaleRoundTripper{
+			route:           route,
+			leaderMember:    1,
+			unclosedMembers: map[uint64]bool{1: true, 2: true, 3: true},
+			observedTS:      ts,
+		}
+		re, err := NewReplicatedExecutor(rt, 3, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = re.QuerySQLDirect(t.Context(), route, req, nil)
+		if !errors.Is(err, ErrReadCutNotClosed) {
+			t.Fatalf("QuerySQLDirect(all unclosed) err = %v, want ErrReadCutNotClosed", err)
+		}
+		if rt.followerQueryCalls.Load() != 2 || rt.leaderQueryCalls.Load() != 1 {
+			t.Fatalf("calls: follower=%d leader=%d, want 2/1",
 				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
 		}
 	})

@@ -896,24 +896,31 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirect(
 	if fusedPoint {
 		_, fusedPoint = server.owner.(replicatedSQLPointReadOwner)
 	}
-	fusedData := request.Operation == ReplicatedQueryLeader && query != nil &&
-		queryValidated && !fusedPoint && query.ReadPolicy != ReadStale
-	if fusedData {
-		_, hasRead := server.owner.(replicatedSQLReadOwner)
-		_, hasPoint := server.owner.(replicatedSQLPointReadOwner)
-		fusedData = hasRead && hasPoint
+	fusedData := false
+	if request.Operation == ReplicatedQueryLeader && query != nil && queryValidated && !fusedPoint {
+		if query.ReadPolicy == ReadStale {
+			_, hasLegacyFollower := server.owner.(ReplicatedSQLFollowerReadOwner)
+			_, hasFollowerInto := server.owner.(replicatedSQLFollowerReadIntoOwner)
+			fusedData = !hasLegacyFollower && hasFollowerInto
+		} else {
+			_, hasRead := server.owner.(replicatedSQLReadOwner)
+			_, hasPoint := server.owner.(replicatedSQLPointReadOwner)
+			fusedData = hasRead && hasPoint
+		}
 	}
 	fusedQuery := fusedPoint || fusedData
 	fusedRead := replicatedReadOperation(request.Operation) || fusedQuery
 	var readAuthorize raftservice.ProposalAuthorization
-	if fusedRead || request.Operation == ReplicatedQueryLeader {
+	if (fusedRead || request.Operation == ReplicatedQueryLeader) &&
+		(server.serving != nil || (authenticated && server.transition != nil)) {
 		readAuthorize = func(candidate raftservice.ServingState) bool {
 			return server.serving == nil || server.serving(candidate) ||
 				(authenticated && server.transition != nil && server.transition(candidate, request))
 		}
 	}
 	var concurrentReadAuthorize raftservice.ConcurrentReadAuthorization
-	if fusedQuery && server.serving != nil && server.concurrentServing != nil &&
+	if fusedQuery && (query == nil || query.ReadPolicy != ReadStale) &&
+		server.serving != nil && server.concurrentServing != nil &&
 		(!authenticated || server.transition == nil || server.concurrentTransition != nil) {
 		concurrentReadAuthorize = func(candidate raftservice.ServingState) bool {
 			return server.concurrentServing(candidate) ||
