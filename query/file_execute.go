@@ -1699,15 +1699,9 @@ func (p *plan) makeFilePartial(
 	case p.singleRow:
 		accs := resize(slot.accs, len(p.columns))
 		resetAggs(accs)
-		for at, row := range selected {
-			if err := cancellationCheckpoint(w.cancel, at); err != nil {
-				part.err = err
-				return part
-			}
-			if err := p.accumulate(accs, ctx, row, budget); err != nil {
-				part.err = err
-				return part
-			}
+		if err := p.accumulateColumnBatch(accs, ctx, selected, false, budget, w); err != nil {
+			part.err = err
+			return part
 		}
 		slot.accs, part.accs = accs, accs
 		part.bytes = int64(len(accs)) * aggAccStructBytes

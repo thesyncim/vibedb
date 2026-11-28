@@ -274,6 +274,7 @@ func (ctx *execCtx) sizeFilterColumns(p *plan, w *Workspace) {
 	ctx.values = resize(ctx.values, len(p.valuePaths))
 	for _, c := range p.filterCols {
 		ctx.values[c] = resize(ctx.values[c], ctx.rows)
+		ctx.invalidateDenseCol(c)
 	}
 }
 

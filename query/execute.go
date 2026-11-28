@@ -276,9 +276,14 @@ func (w *Workspace) clearBorrowedViews() {
 		clear(w.ctx.values[i])
 		w.ctx.values[i] = w.ctx.values[i][:0]
 	}
+	if w.ctx.cb != nil {
+		for i := range w.ctx.cb.denseCols {
+			w.ctx.cb.denseCols[i].reset()
+		}
+		w.ctx.cb.sel = w.ctx.cb.sel[:0]
+	}
 	for i := range w.ctx.nums {
-		clear(w.ctx.nums[i].vals)
-		w.ctx.nums[i].vals = w.ctx.nums[i].vals[:0]
+		w.ctx.nums[i].reset()
 	}
 	for i := range w.pairValues {
 		clear(w.pairValues[i])
@@ -355,10 +360,16 @@ type execCtx struct {
 	rows   int
 	values [][]scalar
 	nums   []numColumn
+	cb     *columnBatchScratch
 }
 
 type numColumn struct {
-	vals []scalar
+	vals     []scalar
+	i64      []int64
+	nulls    []uint64
+	rows     int
+	hasNulls bool
+	denseInt bool
 }
 
 // An evalScratch is everything a predicate mutates while evaluating a row, as
@@ -656,6 +667,9 @@ func (p *plan) runInto(dst *Result, s *store.Segment, w *Workspace, workers int)
 		// it back. Materialize first, exactly as a scan always did.
 		if err := ctx.extract(p, sourceRows, w); err != nil {
 			return err
+		}
+		if p.singleRow && !p.grouped && !p.requiresSQLDomainScan() && len(p.joins) == 0 && (compact || candidates == nil) {
+			return p.runAggregateDenseInto(dst, ctx, w)
 		}
 		selected, err := p.selectRows(ctx, candidates, compact, w)
 		if err != nil {
@@ -1198,10 +1212,15 @@ func (ctx *execCtx) compactOnto(
 	if cancel == nil {
 		for _, c := range p.filterCols {
 			col := ctx.values[c]
-			for i, row := range selected {
-				col[i] = col[row]
+			if len(col) > 0 {
+				for i, row := range selected {
+					col[i] = col[row]
+				}
+				ctx.values[c] = col[:len(selected)]
 			}
-			ctx.values[c] = col[:len(selected)]
+			if denseCols := ctx.denseColsSlice(); c < len(denseCols) && denseCols[c].valid {
+				denseCols[c].compactOnto(selected)
+			}
 		}
 		ctx.rows = len(selected)
 		for i := range selected {
@@ -1211,13 +1230,18 @@ func (ctx *execCtx) compactOnto(
 	}
 	for _, c := range p.filterCols {
 		col := ctx.values[c]
-		for i, row := range selected {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
-				return selected, err
+		if len(col) > 0 {
+			for i, row := range selected {
+				if err := cancellationCheckpoint(cancel, i); err != nil {
+					return selected, err
+				}
+				col[i] = col[row]
 			}
-			col[i] = col[row]
+			ctx.values[c] = col[:len(selected)]
 		}
-		ctx.values[c] = col[:len(selected)]
+		if denseCols := ctx.denseColsSlice(); c < len(denseCols) && denseCols[c].valid {
+			denseCols[c].compactOnto(selected)
+		}
 	}
 	ctx.rows = len(selected)
 	for i := range selected {
@@ -1324,13 +1348,27 @@ func (ctx *execCtx) extractValues(p *plan, cols []int, rows []int, gather bool, 
 			return err
 		}
 		w.raws[c] = raws
+		ctx.invalidateDenseCol(c)
+		if populateDense, skipScalar := p.columnBatchValueColMode(c); populateDense {
+			cb := ctx.ensureCB()
+			cb.denseCols = resize(cb.denseCols, len(p.valuePaths))
+			d, ok, denseErr := classifyDenseIntColumn(cb.denseCols[c], raws, w.cancel)
+			cb.denseCols[c] = d
+			if denseErr != nil {
+				return denseErr
+			}
+			if ok && skipScalar {
+				ctx.values[c] = ctx.values[c][:0]
+				continue
+			}
+		}
 		escaped, err := escapedTextBytesCancelable(raws, w.cancel)
 		if err != nil {
 			return err
 		}
 		textNeed += escaped
 	}
-	return ctx.classifyColumns(cols, text, textNeed, w)
+	return ctx.classifyColumns(p, cols, text, textNeed, true, w)
 }
 
 func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols []int, rows []store.Location, gather bool, text *[]byte, w *Workspace) error {
@@ -1380,7 +1418,7 @@ func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols
 		}
 		textNeed += escaped
 	}
-	return ctx.classifyColumns(cols, text, textNeed, w)
+	return ctx.classifyColumns(p, cols, text, textNeed, false, w)
 }
 
 // escapedTextBytes is the exact decoded-text budget a column needs: only a
@@ -1417,7 +1455,7 @@ func escapedTextBytesCancelable(raws []vibejson.RawValue, cancel *CancelFlag) (i
 	return need, nil
 }
 
-func (ctx *execCtx) classifyColumns(cols []int, text *[]byte, textNeed int, w *Workspace) error {
+func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed int, denseReady bool, w *Workspace) error {
 	if err := w.joinPairBudget.admitText(textNeed); err != nil {
 		return err
 	}
@@ -1427,29 +1465,86 @@ func (ctx *execCtx) classifyColumns(cols []int, text *[]byte, textNeed int, w *W
 	if cap(*text) < textNeed {
 		*text = make([]byte, 0, growCap(cap(*text), textNeed))
 	}
+	skippedAny := false
 	if w.cancel == nil {
 		for _, c := range cols {
 			raws := w.raws[c]
+			if populateDense, skipScalar := p.columnBatchValueColMode(c); populateDense {
+				cb := ctx.ensureCB()
+				cb.denseCols = resize(cb.denseCols, len(p.valuePaths))
+				if denseReady && cb.denseCols[c].valid {
+					if skipScalar {
+						skippedAny = true
+						continue
+					}
+				} else {
+					cb.denseCols[c].valid = false
+					d, ok, _ := classifyDenseIntColumn(cb.denseCols[c], raws, nil)
+					cb.denseCols[c] = d
+					if ok && skipScalar {
+						ctx.values[c] = ctx.values[c][:0]
+						skippedAny = true
+						continue
+					}
+				}
+			} else {
+				ctx.invalidateDenseCol(c)
+			}
 			col := resize(ctx.values[c], len(raws))
 			for j, r := range raws {
 				col[j] = classifyRawInto(r, text)
 			}
 			ctx.values[c] = col
 		}
-		return nil
-	}
-	for _, c := range cols {
-		raws := w.raws[c]
-		col := resize(ctx.values[c], len(raws))
-		for j, r := range raws {
-			if err := cancellationCheckpoint(w.cancel, j); err != nil {
-				return err
+	} else {
+		for _, c := range cols {
+			raws := w.raws[c]
+			if populateDense, skipScalar := p.columnBatchValueColMode(c); populateDense {
+				cb := ctx.ensureCB()
+				cb.denseCols = resize(cb.denseCols, len(p.valuePaths))
+				if denseReady && cb.denseCols[c].valid {
+					if skipScalar {
+						skippedAny = true
+						continue
+					}
+				} else {
+					cb.denseCols[c].valid = false
+					d, ok, err := classifyDenseIntColumn(cb.denseCols[c], raws, w.cancel)
+					cb.denseCols[c] = d
+					if err != nil {
+						return err
+					}
+					if ok && skipScalar {
+						ctx.values[c] = ctx.values[c][:0]
+						skippedAny = true
+						continue
+					}
+				}
+			} else {
+				ctx.invalidateDenseCol(c)
 			}
-			col[j] = classifyRawInto(r, text)
+			col := resize(ctx.values[c], len(raws))
+			for j, r := range raws {
+				if err := cancellationCheckpoint(w.cancel, j); err != nil {
+					return err
+				}
+				col[j] = classifyRawInto(r, text)
+			}
+			ctx.values[c] = col
 		}
-		ctx.values[c] = col
+		if err := w.checkCanceled(); err != nil {
+			return err
+		}
 	}
-	return w.checkCanceled()
+	if skippedAny && p.where != nil && p.where.isColumnBatchShape() && !p.where.canColumnBatchFilter(ctx.denseColsSlice(), 0) {
+		denseCols := ctx.denseColsSlice()
+		for _, c := range cols {
+			if c < len(denseCols) && denseCols[c].valid && len(ctx.values[c]) == 0 && p.where.referencesCol(c) {
+				ctx.values[c] = denseCols[c].materializeScalars(ctx.values[c])
+			}
+		}
+	}
+	return nil
 }
 
 func (ctx *execCtx) extractNums(p *plan, rows []int, gather bool, w *Workspace) error {
@@ -1545,44 +1640,11 @@ func (ctx *execCtx) numericColumn(dst numColumn, cp compiledPath, rows []int, ga
 }
 
 func numericRaws(dst numColumn, raws []vibejson.RawValue) numColumn {
-	vals := resize(dst.vals, len(raws))
-	clear(vals)
-	for i, r := range raws {
-		if r.Kind() == document.Number {
-			raw := r.Bytes()
-			value := scalar{kind: kindNumber, num: raw, raw: raw}
-			if integer, ok := r.Int64(); ok {
-				value.isInt, value.ival = true, integer
-			}
-			vals[i] = value
-		}
-	}
-	return numColumn{vals: vals}
+	return numericRawsDense(dst, raws)
 }
 
 func numericRawsCancelable(dst numColumn, raws []vibejson.RawValue, cancel *CancelFlag) (numColumn, error) {
-	if cancel == nil {
-		return numericRaws(dst, raws), nil
-	}
-	vals := resize(dst.vals, len(raws))
-	clear(vals)
-	for i, r := range raws {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
-			return numColumn{vals: vals}, err
-		}
-		if r.Kind() == document.Number {
-			raw := r.Bytes()
-			value := scalar{kind: kindNumber, num: raw, raw: raw}
-			if integer, ok := r.Int64(); ok {
-				value.isInt, value.ival = true, integer
-			}
-			vals[i] = value
-		}
-	}
-	if err := cancellationError(cancel); err != nil {
-		return numColumn{vals: vals}, err
-	}
-	return numColumn{vals: vals}, nil
+	return numericRawsDenseCancelable(dst, raws, cancel)
 }
 
 func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Workspace) ([]int, error) {
@@ -1609,6 +1671,18 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 				selected = append(selected, row)
 			}
 		case compact || candidates == nil:
+			if p.where.canColumnBatchFilter(ctx.denseColsSlice(), 0) {
+				const spanRows = cancellationCheckMask + 1
+				for lo := 0; lo < ctx.rows; lo += spanRows {
+					if err := cancellationError(cancel); err != nil {
+						w.selected = selected
+						return nil, w.eval.errorOr(err)
+					}
+					end := min(lo+spanRows, ctx.rows)
+					selected, _ = p.where.selectSpanColumnBatch(selected, ctx, lo, end)
+				}
+				break
+			}
 			var err error
 			selected, err = selectSpanCancelable(
 				p.where, selected, ctx.values, 0, ctx.rows, &w.eval, cancel,
@@ -1618,6 +1692,18 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 				return nil, err
 			}
 		default:
+			if denseCols := ctx.denseColsSlice(); p.where.canColumnBatchFilter(denseCols, 0) {
+				for i, row := range candidates {
+					if err := cancellationCheckpoint(cancel, i); err != nil {
+						w.selected = selected
+						return nil, w.eval.errorOr(err)
+					}
+					if p.where.evalDense(denseCols, row) {
+						selected = append(selected, row)
+					}
+				}
+				break
+			}
 			for i, row := range candidates {
 				if err := cancellationCheckpoint(cancel, i); err != nil {
 					w.selected = selected
@@ -1643,6 +1729,10 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 		// A dense scan is where the per-row dispatch is worth hoisting, and it
 		// is the only shape that can be: a candidate list is already a sparse
 		// walk whose cost is the indirection, not the switch.
+		if out, ok := p.where.selectSpanColumnBatch(selected, ctx, 0, ctx.rows); ok {
+			selected = out
+			break
+		}
 		if out, ok := p.where.selectSpan(selected, ctx.values, 0, ctx.rows); ok {
 			selected = out
 			break
@@ -1653,6 +1743,14 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 			}
 		}
 	default:
+		if denseCols := ctx.denseColsSlice(); p.where.canColumnBatchFilter(denseCols, 0) {
+			for _, row := range candidates {
+				if p.where.evalDense(denseCols, row) {
+					selected = append(selected, row)
+				}
+			}
+			break
+		}
 		for _, row := range candidates {
 			if p.where.eval(ctx.values, row, &w.eval) {
 				selected = append(selected, row)
@@ -1759,16 +1857,30 @@ func (p *plan) compareRows(ctx *execCtx, a, b int) int {
 	return 0
 }
 
+func (p *plan) runAggregateDenseInto(dst *Result, ctx *execCtx, w *Workspace) error {
+	w.accs = resize(w.accs, len(p.columns))
+	resetAggs(w.accs)
+	if err := p.accumulateColumnBatch(w.accs, ctx, nil, true, &w.aggregateBudget, w); err != nil {
+		return err
+	}
+	rows := 1
+	if p.hasLimit && p.limit == 0 {
+		rows = 0
+	}
+	if err := prepareResult(dst, p, rows); err != nil {
+		return err
+	}
+	if rows != 0 {
+		return p.fillAggregateCells(dst, 0, w.accs, nil, w)
+	}
+	return nil
+}
+
 func (p *plan) runAggregateInto(dst *Result, ctx *execCtx, selected []int, w *Workspace) error {
 	w.accs = resize(w.accs, len(p.columns))
 	resetAggs(w.accs)
-	for i, row := range selected {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
-			return err
-		}
-		if err := p.accumulate(w.accs, ctx, row, &w.aggregateBudget); err != nil {
-			return err
-		}
+	if err := p.accumulateColumnBatch(w.accs, ctx, selected, false, &w.aggregateBudget, w); err != nil {
+		return err
 	}
 	rows := 1
 	if p.hasLimit && p.limit == 0 {
@@ -1902,12 +2014,18 @@ func (p *plan) accumulate(accs []aggAcc, ctx *execCtx, row int, budget *aggregat
 			// COUNT(path) follows SQL's COUNT(expr): both an absent path and
 			// an explicit JSON null are excluded. `present` intentionally has
 			// different semantics for EXISTS/IS PRESENT predicates.
-			if col.value < 0 || ctx.values[col.value][row].kind != kindNull {
+			if col.value < 0 {
+				accs[c].count++
+			} else if denseCols := ctx.denseColsSlice(); col.value < len(denseCols) && denseCols[col.value].valid {
+				if !denseCols[col.value].isNull(row) {
+					accs[c].count++
+				}
+			} else if ctx.values[col.value][row].kind != kindNull {
 				accs[c].count++
 			}
 		case aggSum, aggAvg, aggMin, aggMax:
-			nc := ctx.nums[col.num]
-			value := nc.vals[row]
+			nc := &ctx.nums[col.num]
+			value := nc.scalarAt(row)
 			if value.kind != kindNumber {
 				continue
 			}
@@ -2251,6 +2369,7 @@ func (ctx *execCtx) nullExtendJoined(p *plan, j *planJoin, w *Workspace) {
 	}
 	w.pairNums = resize(w.pairNums, len(ctx.nums))
 	for _, col := range j.innerNums {
+		ctx.nums[col].materializeScalars()
 		src := ctx.nums[col].vals
 		dst := resize(w.pairNums[col], pairs)
 		clear(dst)
