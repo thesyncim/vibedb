@@ -2,13 +2,16 @@ package raftstore
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
@@ -523,8 +526,11 @@ func TestNodeStoreEmptyAndOversizeExtentPacking(t *testing.T) {
 			t.Fatalf("all-empty wave paid an extent: %+v blob=%d", wave.Batches[0].Entries[0], len(wave.Blob))
 		}
 		if calls == 2 {
-			want := 40<<10 + store.crypto.aead.Overhead()
-			if len(wave.Blob) != want || wave.Batches[0].Entries[0].ExtentBytes != uint64(want) || wave.Batches[0].Entries[1].ExtentBytes != uint64(want) || wave.Batches[1].Entries[0].ExtentBytes != 0 {
+			maxUncompressed := 40<<10 + store.crypto.aead.Overhead()
+			got := uint64(len(wave.Blob))
+			if len(wave.Blob) <= store.crypto.aead.Overhead() || len(wave.Blob) >= maxUncompressed ||
+				wave.Batches[0].Entries[0].ExtentBytes != got || wave.Batches[0].Entries[1].ExtentBytes != got ||
+				wave.Batches[1].Entries[0].ExtentBytes != 0 {
 				t.Fatalf("oversize/empty packing blob=%d batches=%+v", len(wave.Blob), wave.Batches)
 			}
 		}
@@ -797,5 +803,394 @@ func TestNodeStoreEmptyReopenThenEnroll(t *testing.T) {
 	defer store.Close()
 	if _, found := store.GroupByID(descriptor.GroupID); !found {
 		t.Fatal("enrolled group was not recovered")
+	}
+}
+
+func TestNodeStoreReadsDecoupledFromPersistFsync(t *testing.T) {
+	if DefaultNodeReaderSlots != 32 {
+		t.Fatalf("DefaultNodeReaderSlots = %d, want 32", DefaultNodeReaderSlots)
+	}
+	dir := filepath.Join(t.TempDir(), "node")
+	options := NodeStoreOptions{MaxWaveBytes: 1 << 20, MaxSegmentEvents: 64, RecentWaves: 16, MaxEntriesPerGroup: 16, MaxGroups: 8}
+	d1 := testGroupDescriptor(10)
+	store, err := CreateNodeStore(dir, testNodeIdentity(), testKey(), []NodeBootstrap{{Descriptor: d1, Snapshot: nodeSnapshot(10, 1, 1)}}, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err = store.BeginIncarnations([]uint64{1}); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"op":"insert","table":"orders","values":[{"id":1,"customer":"alice","amount":12345,"status":"confirmed"}]}`
+	if err = store.Group(1).Persist(raftmodel.PersistBatch{
+		NodeIncarnation: 1, ReadyID: 1, MustSync: true,
+		Entries:   []*pb.Entry{typedEntry(2, 2, pb.EntryNormal, payload)},
+		HardState: hard(2, 2),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	store.persistWaveTest = func(wave seglog.Wave) error {
+		close(entered)
+		<-release
+		return store.engine.PersistWave(wave)
+	}
+
+	persistDone := make(chan error, 1)
+	go func() {
+		persistDone <- store.Group(1).Persist(raftmodel.PersistBatch{
+			NodeIncarnation: 1, ReadyID: 2, MustSync: true,
+			Entries:   []*pb.Entry{typedEntry(3, 2, pb.EntryNormal, payload)},
+			HardState: hard(2, 3),
+		})
+	}()
+
+	<-entered
+	readDone := make(chan error, 1)
+	go func() {
+		view := store.Group(1)
+		if _, err := view.Descriptor(); err != nil {
+			readDone <- fmt.Errorf("Descriptor: %w", err)
+			return
+		}
+		if _, err := store.GroupDescriptors(); err != nil {
+			readDone <- fmt.Errorf("GroupDescriptors: %w", err)
+			return
+		}
+		if _, ok := store.GroupByID(d1.GroupID); !ok {
+			readDone <- errors.New("GroupByID returned false")
+			return
+		}
+		if term, err := view.Term(2); err != nil || term != 2 {
+			readDone <- fmt.Errorf("Term: %d %w", term, err)
+			return
+		}
+		cipherBuf := make([]byte, options.MaxWaveBytes)
+		plainBuf := make([]byte, options.MaxWaveBytes)
+		entry, err := view.ReadEntryInto(2, cipherBuf, plainBuf)
+		if err != nil || string(entry.Data) != payload {
+			readDone <- fmt.Errorf("ReadEntryInto: err=%v len=%d", err, len(entry.Data))
+			return
+		}
+		if _, _, err := view.InitialState(); err != nil {
+			readDone <- fmt.Errorf("InitialState: %w", err)
+			return
+		}
+		if _, err := view.Snapshot(); err != nil {
+			readDone <- fmt.Errorf("Snapshot: %w", err)
+			return
+		}
+		entries, err := view.Entries(2, 3, ^uint64(0))
+		if err != nil || len(entries) != 1 || string(entries[0].GetData()) != payload {
+			readDone <- fmt.Errorf("Entries: err=%v count=%d", err, len(entries))
+			return
+		}
+		readDone <- nil
+	}()
+
+	select {
+	case readErr := <-readDone:
+		if readErr != nil {
+			close(release)
+			t.Fatal(readErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("GroupView reads stalled behind in-flight persistWave fsync")
+	}
+
+	close(release)
+	if persistErr := <-persistDone; persistErr != nil {
+		t.Fatalf("persistWave after release: %v", persistErr)
+	}
+}
+
+func TestNodeStoreLZ4CompressionRoundTripAndEdgeCases(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	options := NodeStoreOptions{MaxWaveBytes: 1 << 20, MaxSegmentEvents: 64, RecentWaves: 16, MaxEntriesPerGroup: 16, ReaderSlots: 2}
+	store, err := CreateNodeStore(dir, testNodeIdentity(), testKey(), []NodeBootstrap{{Descriptor: testGroupDescriptor(10), Snapshot: nodeSnapshot(10, 1, 1)}}, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.BeginIncarnations([]uint64{1}); err != nil {
+		t.Fatal(err)
+	}
+
+	jsonSQL := string(bytes.Repeat([]byte(`{"sql":"INSERT INTO accounts(id,tenant,balance,currency,updated_at) VALUES (1001,'acme',98765,'USD','2026-11-28T19:00:00Z')"}`), 16))
+	randomRaw := make([]byte, 1024)
+	if _, err = rand.Read(randomRaw); err != nil {
+		t.Fatal(err)
+	}
+	adversarialIncompressible := append([]byte{0x00, 'V', 'Z', '4', 0x01, 0x00, 0x01, 0x00, 0x00}, randomRaw[:64]...)
+	adversarialCompressible := append([]byte{0x00, 'V', 'Z', '4', 0x00}, bytes.Repeat([]byte("SELECT * FROM users WHERE id = 1;"), 12)...)
+
+	var lastBlobLen int
+	store.persistWaveTest = func(wave seglog.Wave) error {
+		lastBlobLen = len(wave.Blob)
+		return store.engine.PersistWave(wave)
+	}
+
+	rawTotal := len(jsonSQL) + len(randomRaw) + len(adversarialIncompressible) + len(adversarialCompressible)
+	if err = store.Group(1).Persist(raftmodel.PersistBatch{
+		NodeIncarnation: 1, ReadyID: 1, MustSync: true,
+		Entries: []*pb.Entry{
+			typedEntry(2, 2, pb.EntryNormal, jsonSQL),
+			typedEntry(3, 2, pb.EntryNormal, string(randomRaw)),
+			typedEntry(4, 2, pb.EntryNormal, string(adversarialIncompressible)),
+			typedEntry(5, 2, pb.EntryNormal, string(adversarialCompressible)),
+			typedEntry(6, 2, pb.EntryNormal, ""),
+		},
+		HardState: hard(2, 6),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// JSON/SQL + compressible entries should shrink total blob well below rawTotal.
+	if lastBlobLen >= rawTotal/2 {
+		t.Fatalf("expected >=2x compression on mixed wave: raw=%d blob=%d", rawTotal, lastBlobLen)
+	}
+
+	// Verify ReadEntryInto zero-alloc on compressed entry!
+	view := store.Group(1)
+	cipherBuf := make([]byte, options.MaxWaveBytes)
+	plainBuf := make([]byte, options.MaxWaveBytes)
+	if _, err = view.ReadEntryInto(2, cipherBuf, plainBuf); err != nil {
+		t.Fatal(err)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		got, readErr := view.ReadEntryInto(2, cipherBuf, plainBuf)
+		if readErr != nil || string(got.Data) != jsonSQL {
+			panic("compressed ReadEntryInto mismatch")
+		}
+	}); allocs != 0 {
+		t.Fatalf("compressed ReadEntryInto allocs/run = %v, want 0", allocs)
+	}
+
+	// Reopen and verify every single entry decodes bit-for-bit identically.
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenNodeStore(dir, testNodeIdentity(), testKey(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	want := []string{jsonSQL, string(randomRaw), string(adversarialIncompressible), string(adversarialCompressible), ""}
+	entries, err := store.Group(1).Entries(2, 7, ^uint64(0))
+	if err != nil || len(entries) != len(want) {
+		t.Fatalf("reopen Entries = %d, %v", len(entries), err)
+	}
+	for i, expected := range want {
+		if string(entries[i].GetData()) != expected {
+			t.Fatalf("entry %d mismatch: got len %d want len %d", i+2, len(entries[i].GetData()), len(expected))
+		}
+		got, readErr := store.Group(1).ReadEntryInto(uint64(i+2), cipherBuf, plainBuf)
+		if readErr != nil || string(got.Data) != expected {
+			t.Fatalf("reopen ReadEntryInto(%d) mismatch: err=%v got len %d want len %d", i+2, readErr, len(got.Data), len(expected))
+		}
+	}
+}
+
+func BenchmarkNodeStoreWALCompression(b *testing.B) {
+	dir := filepath.Join(b.TempDir(), "node")
+	options := NodeStoreOptions{
+		MaxWaveBytes:       1 << 20,
+		MaxSegmentEvents:   4096,
+		RecentWaves:        1024,
+		MaxEntriesPerGroup: DefaultNodeMaxEntriesPerGroup,
+		ReaderSlots:        DefaultNodeReaderSlots,
+		MaxGroups:          8,
+	}
+	store, err := CreateNodeStore(dir, testNodeIdentity(), testKey(), []NodeBootstrap{{Descriptor: testGroupDescriptor(10), Snapshot: nodeSnapshot(10, 1, 1)}}, options)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer store.Close()
+	store.SetDataSyncForTesting(func(*os.File) error { return nil })
+	if _, err = store.BeginIncarnations([]uint64{1}); err != nil {
+		b.Fatal(err)
+	}
+
+	// Realistic 4 KiB JSON/SQL Raft payload.
+	payload := bytes.Repeat([]byte(`{"tx":4201,"sql":"UPDATE orders SET status='shipped', updated_at='2026-11-28T19:15:00Z' WHERE tenant_id='tenant-0042' AND order_id=987654;"}`), 28)
+	var compressedBytes int64
+	store.persistWaveTest = func(wave seglog.Wave) error {
+		compressedBytes += int64(len(wave.Blob))
+		return store.engine.PersistWave(wave)
+	}
+
+	var rawBytes int64
+	idx := uint64(2)
+	readyID := uint64(1)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e := &pb.Entry{
+			Index: uint64Pointer(idx),
+			Term:  uint64Pointer(2),
+			Type:  pb.EntryNormal.Enum(),
+			Data:  payload,
+		}
+		if err := store.Group(1).Persist(raftmodel.PersistBatch{
+			NodeIncarnation: 1, ReadyID: readyID, MustSync: true,
+			Entries:   []*pb.Entry{e},
+			HardState: hard(2, idx),
+		}); err != nil {
+			b.Fatal(err)
+		}
+		rawBytes += int64(len(payload))
+		idx++
+		readyID++
+	}
+	b.StopTimer()
+	if compressedBytes > 0 {
+		b.ReportMetric(float64(rawBytes)/float64(compressedBytes), "compression-ratio")
+		b.ReportMetric(float64(rawBytes)/float64(b.N), "raw-B/op")
+		b.ReportMetric(float64(compressedBytes)/float64(b.N), "wal-B/op")
+	}
+}
+
+func TestNodeStoreReadsDecoupledFromCommitHintFlushAndConcurrentClose(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	options := NodeStoreOptions{MaxWaveBytes: 1 << 20, MaxSegmentEvents: 128, RecentWaves: 64, MaxEntriesPerGroup: 16, MaxGroups: 8}
+	d1 := testGroupDescriptor(10)
+	store, err := CreateNodeStore(dir, testNodeIdentity(), testKey(), []NodeBootstrap{{Descriptor: d1, Snapshot: nodeSnapshot(10, 1, 1)}}, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(store.readSlots) != DefaultNodeReaderSlots {
+		t.Fatalf("cap(readSlots) = %d, want %d", cap(store.readSlots), DefaultNodeReaderSlots)
+	}
+	if _, err = store.BeginIncarnations([]uint64{1}); err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"op":"update","table":"items","value":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`
+	if err = store.Group(1).Persist(raftmodel.PersistBatch{
+		NodeIncarnation: 1, ReadyID: 1, MustSync: true,
+		Entries:   []*pb.Entry{typedEntry(2, 2, pb.EntryNormal, payload)},
+		HardState: hard(2, 1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Defer a volatile commit hint (MustSync=false, no entries).
+	if err = store.Group(1).Persist(raftmodel.PersistBatch{
+		NodeIncarnation: 1, ReadyID: 2, MustSync: false,
+		HardState: hard(2, 2),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger a commit-hint flush via PublishGroupCheckpoint and block inside PersistWave.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	store.persistWaveTest = func(wave seglog.Wave) error {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+		return store.engine.PersistWave(wave)
+	}
+
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- store.publishGroupCheckpointSequenced(1, nodeSnapshot(10, 2, 2))
+	}()
+
+	<-entered
+	readDone := make(chan error, 1)
+	go func() {
+		view := store.Group(1)
+		if _, err := view.Descriptor(); err != nil {
+			readDone <- err
+			return
+		}
+		if _, _, err := view.InitialState(); err != nil {
+			readDone <- err
+			return
+		}
+		cipherBuf := make([]byte, options.MaxWaveBytes)
+		plainBuf := make([]byte, options.MaxWaveBytes)
+		entry, err := view.ReadEntryInto(2, cipherBuf, plainBuf)
+		if err != nil || string(entry.Data) != payload {
+			readDone <- fmt.Errorf("ReadEntryInto: err=%v len=%d", err, len(entry.Data))
+			return
+		}
+		readDone <- nil
+	}()
+
+	select {
+	case readErr := <-readDone:
+		if readErr != nil {
+			close(release)
+			t.Fatal(readErr)
+		}
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("GroupView reads stalled behind commit-hint flush fdatasync")
+	}
+
+	close(release)
+	if flushErr := <-flushDone; flushErr != nil {
+		t.Fatalf("PublishGroupCheckpoint: %v", flushErr)
+	}
+
+	// Stress concurrent readers racing with Close() under -race.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			view := store.Group(1)
+			cipherBuf := make([]byte, options.MaxWaveBytes)
+			plainBuf := make([]byte, options.MaxWaveBytes)
+			<-start
+			for j := 0; j < 200; j++ {
+				_, _ = view.Descriptor()
+				_, _, _ = view.InitialState()
+				_, _ = view.Term(2)
+				_, _ = view.ReadEntryInto(2, cipherBuf, plainBuf)
+				_, _ = view.Entries(2, 3, ^uint64(0))
+			}
+		}()
+	}
+	close(start)
+	time.Sleep(time.Millisecond)
+	if closeErr := store.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+	wg.Wait()
+}
+
+func TestNodeStoreAdversarialMagicOverflowReturnsErrBounds(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	const maxWave = 64 << 10
+	options := NodeStoreOptions{MaxWaveBytes: maxWave, MaxSegmentEvents: 64, RecentWaves: 16, MaxEntriesPerGroup: 16, MaxGroups: 8}
+	store, err := CreateNodeStore(dir, testNodeIdentity(), testKey(), []NodeBootstrap{{Descriptor: testGroupDescriptor(10), Snapshot: nodeSnapshot(10, 1, 1)}}, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err = store.BeginIncarnations([]uint64{1}); err != nil {
+		t.Fatal(err)
+	}
+	// Construct an incompressible entry of exact size maxWave - aead.Overhead()
+	// starting with the magic prefix so escaping adds 5 bytes and exceeds maxWave.
+	exactMax := maxWave - store.crypto.aead.Overhead()
+	raw := make([]byte, exactMax)
+	if _, err = rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	copy(raw[:4], nodeExtentMagic[:])
+	err = store.Group(1).Persist(raftmodel.PersistBatch{
+		NodeIncarnation: 1, ReadyID: 1, MustSync: true,
+		Entries:   []*pb.Entry{typedEntry(2, 2, pb.EntryNormal, string(raw))},
+		HardState: hard(2, 2),
+	})
+	if !errors.Is(err, ErrBounds) {
+		t.Fatalf("adversarial magic overflow err = %v, want ErrBounds", err)
 	}
 }
