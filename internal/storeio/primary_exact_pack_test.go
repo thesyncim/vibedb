@@ -111,8 +111,67 @@ func TestPrimaryExactPackBounds(t *testing.T) {
 			if len(wire) != PrimaryExactPackHeaderBytes+len(tc.sizes)*PrimaryExactPackMemberBytes+total {
 				t.Fatalf("len=%d", len(wire))
 			}
+			var decoder PrimaryExactPackDecoder
+			if err := decoder.Prepare(PrimaryExactPackMaxPayloadBytes - PrimaryExactPackHeaderBytes); err != nil {
+				t.Fatal(err)
+			}
+			if err := decoder.Open(wire); err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if decoder.MemberCount() != len(tc.sizes) {
+				t.Fatalf("member count=%d, want %d", decoder.MemberCount(), len(tc.sizes))
+			}
+			for i, size := range tc.sizes {
+				got, err := decoder.Member(i, uint32(i+1))
+				if err != nil {
+					t.Fatalf("member %d: %v", i, err)
+				}
+				if len(got) != size || cap(got) != size || got[0] != byte(i+1) || got[size-1] != byte(i+1) {
+					t.Fatalf("member %d mismatch: len=%d cap=%d", i, len(got), cap(got))
+				}
+			}
 		})
 	}
+	t.Run("max_members", func(t *testing.T) {
+		var encoder PrimaryExactPackEncoder
+		if err := encoder.Prepare(PrimaryExactPackMaxMembers, PrimaryExactPackMaxMembers); err != nil {
+			t.Fatal(err)
+		}
+		var one [1]byte
+		for i := range PrimaryExactPackMaxMembers {
+			one[0] = byte(i)
+			if err := encoder.Append(uint32(i+1), one[:]); err != nil {
+				t.Fatalf("append %d: %v", i, err)
+			}
+		}
+		if err := encoder.Append(uint32(PrimaryExactPackMaxMembers+1), one[:]); !errors.Is(err, ErrPrimaryExactPackBounds) {
+			t.Fatalf("overflow member append: %v", err)
+		}
+		wire, err := encoder.Encode(make([]byte, 0, PrimaryExactPackMaxDecodedBytes), PrimaryExactPackMaxDecodedBytes)
+		if err != nil {
+			t.Fatalf("encode max members: %v", err)
+		}
+		wantWire := PrimaryExactPackHeaderBytes + PrimaryExactPackMaxMembers*(PrimaryExactPackMemberBytes+1)
+		if len(wire) != wantWire {
+			t.Fatalf("len=%d, want %d", len(wire), wantWire)
+		}
+		var decoder PrimaryExactPackDecoder
+		if err := decoder.Prepare(PrimaryExactPackMaxPayloadBytes - PrimaryExactPackHeaderBytes); err != nil {
+			t.Fatal(err)
+		}
+		if err := decoder.Open(wire); err != nil {
+			t.Fatalf("open max members: %v", err)
+		}
+		if decoder.MemberCount() != PrimaryExactPackMaxMembers {
+			t.Fatalf("count=%d, want %d", decoder.MemberCount(), PrimaryExactPackMaxMembers)
+		}
+		for _, idx := range []int{0, PrimaryExactPackMaxMembers / 2, PrimaryExactPackMaxMembers - 1} {
+			got, err := decoder.Member(idx, uint32(idx+1))
+			if err != nil || len(got) != 1 || cap(got) != 1 || got[0] != byte(idx) {
+				t.Fatalf("member %d: got=%v err=%v", idx, got, err)
+			}
+		}
+	})
 	var encoder PrimaryExactPackEncoder
 	if err := encoder.Prepare(1, maxSingle); err != nil {
 		t.Fatal(err)
@@ -157,9 +216,28 @@ func TestPrimaryExactPackRejectsCorruption(t *testing.T) {
 		}
 	}
 	mutate("magic", func(b []byte) { b[0] ^= 1 })
+	mutate("legacy version", func(b []byte) { b[5] = 1 })
 	mutate("reserved header", func(b []byte) { b[28] = 1 })
 	mutate("oversized decoded", func(b []byte) { binary.LittleEndian.PutUint32(b[8:], PrimaryExactPackMaxDecodedBytes) })
+	mutate("max int32 decoded", func(b []byte) { binary.LittleEndian.PutUint32(b[8:], 0x7fffffff) })
 	mutate("body", func(b []byte) { b[len(b)-1] ^= 0xff })
+	legacy := append([]byte(nil), wire...)
+	legacy[5] = 1
+	if validPrimaryExactPackFraming(legacy) {
+		t.Fatal("validPrimaryExactPackFraming accepted legacy v1 pack")
+	}
+	overflowDecoded := make([]byte, PrimaryExactPackHeaderBytes+1)
+	copy(overflowDecoded, primaryExactPackMagic)
+	overflowDecoded[4] = primaryExactPackLZ4
+	overflowDecoded[5] = primaryExactPackVersion
+	binary.LittleEndian.PutUint16(overflowDecoded[6:], 1)
+	binary.LittleEndian.PutUint32(overflowDecoded[8:], 0x7fffffff)
+	binary.LittleEndian.PutUint32(overflowDecoded[12:], 1)
+	binary.LittleEndian.PutUint32(overflowDecoded[16:], PrimaryExactPackMemberBytes)
+	binary.LittleEndian.PutUint32(overflowDecoded[20:], uint32(len(overflowDecoded)))
+	if validPrimaryExactPackFraming(overflowDecoded) {
+		t.Fatal("validPrimaryExactPackFraming accepted 0x7fffffff decoded size")
+	}
 	if err := decoder.Open(wire[:len(wire)-1]); !errors.Is(err, ErrPrimaryExactPackCorrupt) {
 		t.Fatalf("truncated: %v", err)
 	}
@@ -203,9 +281,10 @@ func TestPrimaryExactPackRejectsMalformedRawDirectoryAndSmallOutput(t *testing.T
 		name   string
 		mutate func([]byte)
 	}{
-		{"gap", func(body []byte) { binary.LittleEndian.PutUint32(body[4:], 1) }},
-		{"empty", func(body []byte) { binary.LittleEndian.PutUint32(body[8:], 0) }},
-		{"reserved", func(body []byte) { binary.LittleEndian.PutUint32(body[12:], 1) }},
+		{"gap", func(body []byte) { binary.LittleEndian.PutUint16(body[4:], 1) }},
+		{"empty", func(body []byte) { binary.LittleEndian.PutUint16(body[6:], 0) }},
+		{"overflow", func(body []byte) { binary.LittleEndian.PutUint16(body[6:], 0xffff) }},
+		{"short_total", func(body []byte) { binary.LittleEndian.PutUint16(body[PrimaryExactPackMemberBytes+6:], 1) }},
 	} {
 		bad := append([]byte(nil), wire...)
 		body := bad[PrimaryExactPackHeaderBytes:]

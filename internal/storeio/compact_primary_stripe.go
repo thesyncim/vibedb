@@ -477,11 +477,10 @@ func encodeCompactPrimaryStripePayload(
 }
 
 // compactPrimaryStripeExtentClass quantizes a compact leaf's required byte size
-// into coarse power-of-two size classes (4, 8, 16, 32, 64 KiB). Power-of-two
-// classes eliminate the 11 intermediate odd 4-KiB multiples (12, 20, 24, 28,
-// 36, 40, 44, 48, 52, 56, 60 KiB) whose retired holes cannot be reused cleanly
-// by adjacent growths on the write path, preventing permanent free-list
-// fragmentation while keeping 4 KiB-multiple on-disk compatibility intact.
+// into 4 KiB-aligned size classes (4, 8, 12, 16, 24, 32, 48, 64 KiB). Adding
+// the midpoint classes (12, 24, 48 KiB) bounds per-step slack to <=1.5x above
+// 8 KiB while keeping every extent a multiple of the 4 KiB physical quantum for
+// PageCache zone-run allocation and offset-coalescing free-log reuse.
 func compactPrimaryStripeExtentClass(need int) int {
 	if need <= 4<<10 {
 		return 4 << 10
@@ -489,11 +488,20 @@ func compactPrimaryStripeExtentClass(need int) int {
 	if need <= 8<<10 {
 		return 8 << 10
 	}
+	if need <= 12<<10 {
+		return 12 << 10
+	}
 	if need <= 16<<10 {
 		return 16 << 10
 	}
+	if need <= 24<<10 {
+		return 24 << 10
+	}
 	if need <= 32<<10 {
 		return 32 << 10
+	}
+	if need <= 48<<10 {
+		return 48 << 10
 	}
 	if need <= CommonPrimaryLeafMaxExtentBytes {
 		return CommonPrimaryLeafMaxExtentBytes
@@ -502,7 +510,7 @@ func compactPrimaryStripeExtentClass(need int) int {
 }
 
 // EncodeBestCompactPrimaryStripe encodes a complete mutation/checkpoint row
-// set at its smallest coarse power-of-two extent class (4/8/16/32/64 KiB).
+// set at its smallest extent class (4/8/12/16/24/32/48/64 KiB).
 func EncodeBestCompactPrimaryStripe(
 	dst []byte,
 	header CommonPrimaryLeafHeader,

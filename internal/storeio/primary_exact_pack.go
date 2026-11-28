@@ -12,12 +12,12 @@ import (
 const (
 	PrimaryExactPackMaxDecodedBytes = 64 << 10
 	PrimaryExactPackHeaderBytes     = 32
-	PrimaryExactPackMemberBytes     = 16
+	PrimaryExactPackMemberBytes     = 8
 	PrimaryExactPackEnvelopeBytes   = PageHeaderSize + PageTrailerSize
 	PrimaryExactPackMaxPayloadBytes = PrimaryExactPackMaxDecodedBytes - PrimaryExactPackEnvelopeBytes
 	PrimaryExactPackMaxMembers      = (PrimaryExactPackMaxPayloadBytes - PrimaryExactPackHeaderBytes) / (PrimaryExactPackMemberBytes + 1)
 	primaryExactPackMagic           = "VXP1"
-	primaryExactPackVersion         = 1
+	primaryExactPackVersion         = 2
 	primaryExactPackRaw             = 0
 	primaryExactPackLZ4             = 1
 )
@@ -33,7 +33,10 @@ type PrimaryExactPackMember struct {
 	IndexID uint32
 	Leaf    []byte
 }
-type primaryExactPackMemberMeta struct{ indexID, offset, length uint32 }
+type primaryExactPackMemberMeta struct {
+	indexID        uint32
+	offset, length uint16
+}
 
 // PrimaryExactPackEncoder builds a page-enveloped pack bounded to 64 KiB.
 // The header remains plain; the directory and opaque canonical leaves form one
@@ -76,7 +79,7 @@ func (e *PrimaryExactPackEncoder) Append(indexID uint32, leaf []byte) error {
 	}
 	offset := len(e.leaves)
 	e.leaves = append(e.leaves, leaf...)
-	e.members = append(e.members, primaryExactPackMemberMeta{indexID, uint32(offset), uint32(len(leaf))})
+	e.members = append(e.members, primaryExactPackMemberMeta{indexID, uint16(offset), uint16(len(leaf))})
 	return nil
 }
 
@@ -116,7 +119,7 @@ func validPrimaryExactPackFraming(pack []byte) bool {
 	total := int(binary.LittleEndian.Uint32(pack[20:]))
 	if count < 1 || count > PrimaryExactPackMaxMembers ||
 		dirBytes != count*PrimaryExactPackMemberBytes || dirBytes >= decoded ||
-		PrimaryExactPackEnvelopeBytes+PrimaryExactPackHeaderBytes+decoded > PrimaryExactPackMaxDecodedBytes ||
+		decoded > PrimaryExactPackMaxPayloadBytes-PrimaryExactPackHeaderBytes ||
 		stored < 1 || total != len(pack) ||
 		uint64(PrimaryExactPackHeaderBytes)+uint64(stored) != uint64(total) {
 		return false
@@ -137,12 +140,11 @@ func (e *PrimaryExactPackEncoder) encode(dst []byte, physicalQuantum int, allowL
 		return dst, ErrPrimaryExactPackBounds
 	}
 	e.frame = e.frame[:decodedBytes]
-	clear(e.frame[:dirBytes])
 	for i, m := range e.members {
 		x := e.frame[i*PrimaryExactPackMemberBytes:]
 		binary.LittleEndian.PutUint32(x, m.indexID)
-		binary.LittleEndian.PutUint32(x[4:], m.offset)
-		binary.LittleEndian.PutUint32(x[8:], m.length)
+		binary.LittleEndian.PutUint16(x[4:], m.offset)
+		binary.LittleEndian.PutUint16(x[6:], m.length)
 	}
 	copy(e.frame[dirBytes:], e.leaves)
 	codec := byte(primaryExactPackRaw)
@@ -250,7 +252,7 @@ func (d *PrimaryExactPackDecoder) Open(src []byte) error {
 	stored := int(binary.LittleEndian.Uint32(src[12:]))
 	dirBytes := int(binary.LittleEndian.Uint32(src[16:]))
 	total := int(binary.LittleEndian.Uint32(src[20:]))
-	if count < 1 || count > PrimaryExactPackMaxMembers || dirBytes != count*PrimaryExactPackMemberBytes || dirBytes >= decoded || PrimaryExactPackEnvelopeBytes+PrimaryExactPackHeaderBytes+decoded > PrimaryExactPackMaxDecodedBytes || stored < 1 || total != len(src) || uint64(PrimaryExactPackHeaderBytes)+uint64(stored) != uint64(total) {
+	if count < 1 || count > PrimaryExactPackMaxMembers || dirBytes != count*PrimaryExactPackMemberBytes || dirBytes >= decoded || decoded > PrimaryExactPackMaxPayloadBytes-PrimaryExactPackHeaderBytes || stored < 1 || total != len(src) || uint64(PrimaryExactPackHeaderBytes)+uint64(stored) != uint64(total) {
 		return bad()
 	}
 	body, frame := src[PrimaryExactPackHeaderBytes:], src[PrimaryExactPackHeaderBytes:]
@@ -276,8 +278,8 @@ func (d *PrimaryExactPackDecoder) Open(src []byte) error {
 	previous, leafBytes := uint32(0), decoded-dirBytes
 	for i := 0; i < count; i++ {
 		x := dir[i*PrimaryExactPackMemberBytes:]
-		offset, length := binary.LittleEndian.Uint32(x[4:]), binary.LittleEndian.Uint32(x[8:])
-		if offset != previous || length == 0 || uint64(offset)+uint64(length) > uint64(leafBytes) || binary.LittleEndian.Uint32(x[12:]) != 0 {
+		offset, length := uint32(binary.LittleEndian.Uint16(x[4:])), uint32(binary.LittleEndian.Uint16(x[6:]))
+		if offset != previous || length == 0 || uint64(offset)+uint64(length) > uint64(leafBytes) {
 			return bad()
 		}
 		previous = offset + length
@@ -303,7 +305,7 @@ func (d *PrimaryExactPackDecoder) Member(ordinal int, expectedIndexID uint32) ([
 	if binary.LittleEndian.Uint32(x) != expectedIndexID {
 		return nil, ErrPrimaryExactPackIndex
 	}
-	offset, length := int(binary.LittleEndian.Uint32(x[4:])), int(binary.LittleEndian.Uint32(x[8:]))
+	offset, length := int(binary.LittleEndian.Uint16(x[4:])), int(binary.LittleEndian.Uint16(x[6:]))
 	return d.leaves[offset : offset+length : offset+length], nil
 }
 func (d *PrimaryExactPackDecoder) Codec() string {
