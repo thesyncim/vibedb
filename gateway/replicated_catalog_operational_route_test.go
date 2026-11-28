@@ -540,13 +540,25 @@ type catalogReadFenceRaceClient struct {
 func (client *catalogReadFenceRaceClient) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint,
 	request *shardservice.ReplicatedRequest,
 ) (*shardservice.ReplicatedResponse, error) {
-	if request.Operation == shardservice.ReplicatedReadLeader && !client.changed {
-		client.changed = true
-		client.state.Fence.Command.ReplicaSetVersion++
-		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal,
-			Refusal: shardservice.ReplicatedRefusalStaleFence, HasState: true, State: client.state}, nil
+	if request.Operation == shardservice.ReplicatedReadLeader {
+		client.mu.Lock()
+		if !client.changed {
+			client.changed = true
+			client.state.Fence.Command.ReplicaSetVersion++
+			state := client.state
+			client.mu.Unlock()
+			return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal,
+				Refusal: shardservice.ReplicatedRefusalStaleFence, HasState: true, State: state}, nil
+		}
+		client.mu.Unlock()
 	}
 	return client.catalogAuthorityClient.DoReplicated(ctx, endpoint, request)
+}
+
+func (client *catalogReadFenceRaceClient) didChange() bool {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	return client.changed
 }
 
 func TestCatalogOperationalReadRediscoversMembershipChangedAfterProbe(t *testing.T) {
@@ -554,7 +566,7 @@ func TestCatalogOperationalReadRediscoversMembershipChangedAfterProbe(t *testing
 	raced := &catalogReadFenceRaceClient{catalogAuthorityClient: client}
 	authority.executor.client = raced
 	got, err := authority.Read(t.Context())
-	if err != nil || got.Generation() != current.Generation() || !raced.changed {
+	if err != nil || got.Generation() != current.Generation() || !raced.didChange() {
 		t.Fatalf("catalog read stranded between probe and membership apply: %v", err)
 	}
 }
