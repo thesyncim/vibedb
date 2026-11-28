@@ -37,7 +37,7 @@ payloads/arenas, not total OS RSS.
 | Resource | Value | Kind |
 | --- | ---: | --- |
 | Virtual buckets | 20 bits (1,048,576; range 8–24) | default / hard |
-| Route candidates / targeted shards / manifest delta | 256 / 64 / 64 shards | default / hard |
+| Route candidates / targeted shards / manifest delta | 256 / 4,096 / 64 shards | default / hard |
 | Catalog file / NDJSON request line | 16 MiB / 1 MiB | hard |
 | Native RF3 reads: concurrency / bytes / scatter | 256 (max 65,536) / 256 MiB (max 64 GiB) / 16 (max 1,024) | default / hard |
 
@@ -51,7 +51,7 @@ payloads/arenas, not total OS RSS.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
-| Serving replicas / manifest groups / execution lanes | 3 / 64 / 8 (power of two, 1–64) | invariant / hard / default |
+| Serving replicas / manifest groups / execution lanes | 3 / 4,096 / 8 (power of two, 1–64) | invariant / hard / default |
 | Node-log segment / max wave | 32 MiB / 20 MiB | default |
 | RF3 native conns / handshakes / frame pool / timeout | 64 / 16 / 112 MiB (max 1 GiB) / 15 s (max 5 min) | default / hard |
 | RF3 SQL req / result / work / rows / reservation | 1 MiB / 4 MiB / 8 MiB / 100,000 / 40 MiB | hard |

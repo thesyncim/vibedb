@@ -46,9 +46,9 @@ flowchart TD
 
 ## Internal package groups
 
-- **Storage & encoding:** `storeio`, `storekey`, `storemem`, `orderedkey`,
-  `collectionname`, `buildgate`, `tin` (full-text search), `txnclock`,
-  `pginput`, `benchcorpus`.
+- **Storage & encoding:** `storeio`, `storekey`, `storemem`, `columnbatch`,
+  `orderedkey`, `collectionname`, `buildgate`, `tin` (full-text search),
+  `txnclock`, `pginput`, `benchcorpus`.
 - **Raft & replication:** `raftmodel`, `raftsim`, `raftstore` (+ `seglog`),
   `raftmember`, `multiraft`, `raftservice`, `raftserve`, `raftauthority`,
   `rafttransport`, `replication`, `replicatedstate`, `requestledger`,
@@ -74,6 +74,6 @@ flowchart TD
 | --- | --- |
 | `bench/competitive` | Competitive harness (bbolt, Badger, Pebble, SQLite); generated `COVERAGE.md` |
 | `integration/pgclient` | `pgx` v5, `lib/pq`, and `psql` 18.4 client tests |
-| `integration/pgcompat` | Pinned PostgreSQL 18.6 regression corpus runner (nightly CI) |
+| `integration/pgcompat` | Live PostgreSQL 18.6 differential oracle (`vibedb-pgdiff`) and pinned regression corpus runner |
 | `x/vitessroute` | Optional Vitess `xxhash`/`multicol` differential oracle (run locally) |
 | `integration/jdbc`, `deploy/kubernetes`, `scripts/` | Manual JDBC probes, Kind qualification, CI/bench/docs scripts |

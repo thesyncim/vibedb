@@ -78,7 +78,7 @@ vibedb cluster status       --profile <f> --operation <64-hex> [--json] [--wait 
 
 | Subcommand | Purpose |
 | --- | --- |
-| `prepare-node-rf3` / `prepare-node-group-rf3` | Prepare a physical node (shared node log + 0..64 groups) or add one group |
+| `prepare-node-rf3` / `prepare-node-group-rf3` | Prepare a physical node (shared node log + 0..4,096 groups) or add one group |
 | `serve-node` | Serve a prepared physical node with embedded frontend |
 | `prepare-rf3` / `serve-rf3` / `bootstrap-rf3` / `adopt-restored-rf3` | Prepare, serve, cold-bootstrap, or adopt standalone RF3 member(s) |
 | `init` / `serve` | Static development shard (non-RF3) |
