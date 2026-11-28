@@ -1123,6 +1123,11 @@ func TestUnsupportedSQLTaxonomyMatchesDatabaseSQL(t *testing.T) {
 				expectError(t, c.query(`COPY docs TO '/tmp/out'`), sqlstateFeatureNotSupported)
 				return
 			}
+			if tc.ID == "listen" {
+				// LISTEN / UNLISTEN / NOTIFY are supported at the pgwire protocol layer.
+				execSimpleExpectTag(t, c, text, "LISTEN")
+				return
+			}
 			if tc.ID == "cte" {
 				// Ordinary and bounded recursive CTE execution are supported.
 				// Keep this cross-adapter taxonomy case on a valid standard

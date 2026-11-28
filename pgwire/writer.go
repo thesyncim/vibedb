@@ -157,6 +157,14 @@ func (w *writer) commandComplete(tag string) {
 	w.end()
 }
 
+func (w *writer) notificationResponse(pid int32, channel, payload string) {
+	w.begin(msgNotificationResponse)
+	w.int32(pid)
+	w.str(channel)
+	w.str(payload)
+	w.end()
+}
+
 func (w *writer) copyInResponse(overallFormat byte, colCount int) {
 	w.begin(msgCopyInResponse)
 	w.byte(overallFormat)

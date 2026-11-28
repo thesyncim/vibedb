@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -151,6 +152,21 @@ type session struct {
 	directPool    chan BackendSession
 	directCreated int
 	directPending []*pendingDirectExec
+
+	// Asynchronous LISTEN / NOTIFY state. notifyMu protects notifyQueue,
+	// notifyDropped, notifyWaiting, notifyWoken, and notifyClosed.
+	notifyMu           sync.Mutex
+	notifyPending      atomic.Bool
+	notifyQueue        []notification
+	notifyDrain        []notification
+	notifyDropped      uint64
+	notifyWaiting      bool
+	notifyWoken        bool
+	notifyClosed       bool
+	notifyListenCount  int
+	txPendingNotifies  []queuedNotify
+	txPendingListens   []txListenOp
+	txNotifySavepoints []txNotifySavepoint
 }
 
 // directPipelineDepth bounds concurrent in-flight direct writes per
@@ -251,6 +267,10 @@ type prepared struct {
 	set setCommand
 	// copy is the decoded COPY FROM STDIN / TO STDOUT command.
 	copy *copyCommand
+	// notify is the decoded LISTEN, UNLISTEN, or NOTIFY command.
+	notify *notifyCommand
+	// pgNotify is the decoded SELECT pg_notify(...) command.
+	pgNotify *pgNotifyCommand
 	// cols is the RowDescription, empty for a statement that returns no rows.
 	cols []column
 	// tag is the CommandComplete tag for a statement with no row count.
@@ -583,6 +603,18 @@ func (s *session) serve() error {
 
 // release drops everything the session owns. It runs once, on every exit path.
 func (s *session) release() {
+	if s.server != nil && s.server.notifyHub != nil {
+		s.server.notifyHub.unsubscribeAll(s)
+	}
+	s.notifyMu.Lock()
+	s.notifyClosed = true
+	clear(s.notifyQueue)
+	s.notifyQueue = nil
+	s.notifyPending.Store(false)
+	s.notifyMu.Unlock()
+	s.notifyListenCount = 0
+	s.discardTxNotifications()
+
 	// Every pending direct write already ran, or is running, against its own
 	// borrowed session and its own committed-or-not raft proposal: closing this
 	// connection does not cancel it (matching this backend's documented "server
@@ -976,14 +1008,67 @@ func (s *session) nextAuthReply() ([]byte, error) {
 // fails.
 func (s *session) loop() error {
 	for {
+		txStatus := s.transactionStatus()
+		idleClean := txStatus == statusIdle && !s.failed && len(s.directPending) == 0 && s.w.bw.Buffered() == 0
+		if idleClean && s.notifyPending.Load() {
+			if err := s.flushNotifications(); err != nil {
+				return err
+			}
+		}
 		readTimeout := s.server.opts.IdleTimeout
 		idleInTx := false
-		if s.transactionStatus() != statusIdle {
+		if txStatus != statusIdle {
 			if txTimeout := s.durationParam("idle_in_transaction_session_timeout"); txTimeout > 0 {
 				if readTimeout <= 0 || txTimeout < readTimeout {
 					readTimeout = txTimeout
 					idleInTx = true
 				}
+			}
+		}
+		if idleClean && s.notifyListenCount > 0 && s.r.buffered() == 0 {
+			var idleDeadline time.Time
+			if readTimeout > 0 {
+				idleDeadline = time.Now().Add(readTimeout)
+			}
+			for s.r.buffered() == 0 {
+				s.notifyMu.Lock()
+				if len(s.notifyQueue) > 0 {
+					s.notifyMu.Unlock()
+					if err := s.flushNotifications(); err != nil {
+						return err
+					}
+					continue
+				}
+				_ = s.conn.SetReadDeadline(idleDeadline)
+				s.notifyWaiting = true
+				s.notifyWoken = false
+				s.notifyMu.Unlock()
+
+				_, peekErr := s.r.br.Peek(1)
+
+				s.notifyMu.Lock()
+				s.notifyWaiting = false
+				woken := s.notifyWoken
+				s.notifyWoken = false
+				s.notifyMu.Unlock()
+
+				if peekErr == nil {
+					break
+				}
+				var ne net.Error
+				if woken && errors.As(peekErr, &ne) && ne.Timeout() {
+					if err := s.flushNotifications(); err != nil {
+						return err
+					}
+					if !idleDeadline.IsZero() && !time.Now().Before(idleDeadline) {
+						return peekErr
+					}
+					continue
+				}
+				if s.terminated || errors.Is(peekErr, io.EOF) {
+					return nil
+				}
+				return peekErr
 			}
 		}
 		deadline(s.conn, s.conn.SetReadDeadline, readTimeout)
@@ -1095,13 +1180,13 @@ func (s *session) simpleQuery(sql string) error {
 	if preflightErr != nil {
 		s.markTransactionFailed()
 		s.w.errorResponse(asPGErrorIn(preflightErr, sql))
-		s.w.readyForQuery(s.transactionStatus())
+		s.writeReadyForQuery()
 		return s.flush()
 	}
 	if implicit {
 		if err := s.sql.Begin(s.operationContext(), sqldriver.TxOptions{}); err != nil {
 			s.w.errorResponse(asPGError(err))
-			s.w.readyForQuery(s.transactionStatus())
+			s.writeReadyForQuery()
 			return s.flush()
 		}
 		s.transactionIsolation = sqldriver.IsolationDefault
@@ -1160,8 +1245,12 @@ func (s *session) simpleQuery(sql string) error {
 			if err := s.sql.Rollback(s.operationContext()); err != nil {
 				s.reportTransactionCompletionError(err)
 			}
+			s.discardTxNotifications()
 		} else if err := s.sql.Commit(s.operationContext()); err != nil {
 			s.reportTransactionCompletionError(err)
+			s.discardTxNotifications()
+		} else {
+			s.commitTxNotifications()
 		}
 		// A cancel racing with the indivisible commit/rollback step cannot
 		// replace the storage outcome that operation returned (including an
@@ -1174,8 +1263,16 @@ func (s *session) simpleQuery(sql string) error {
 	// next message; earlier checkpoints already turned every cancel seen
 	// before a reversible outcome into 57014.
 	_ = s.takeCancel()
-	s.w.readyForQuery(s.transactionStatus())
+	s.writeReadyForQuery()
 	return s.flush()
+}
+
+func (s *session) writeReadyForQuery() {
+	status := s.transactionStatus()
+	if status == statusIdle {
+		s.writePendingNotifications()
+	}
+	s.w.readyForQuery(status)
 }
 
 // reportTransactionCompletionError is the shared simple/extended commit
@@ -1193,6 +1290,7 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 	catalogSQL := false
 	ddl := false
 	dml := false
+	notifyOp := false
 	sessionChange := false
 	txCount := 0
 	beginCount := 0
@@ -1239,6 +1337,8 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			}
 		case kindSet, kindReset, kindDiscard:
 			sessionChange = true
+		case kindListen, kindUnlisten, kindNotify:
+			notifyOp = true
 		case kindBegin:
 			txCount++
 			beginCount++
@@ -1300,7 +1400,7 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 		}
 		return false, nil
 	}
-	return s.sql.State() == sqldriver.SessionIdle && catalogSQL, nil
+	return s.sql.State() == sqldriver.SessionIdle && (catalogSQL || notifyOp), nil
 }
 
 func (s *session) destroyUnnamed() {
@@ -1337,7 +1437,8 @@ func (s *session) runSimple(text string) error {
 	}
 	p := &portal{session: s, stmt: stmt}
 	defer p.release()
-	if stmt.runtime != nil && stmt.runtime.NumParams() != 0 {
+	if (stmt.runtime != nil && stmt.runtime.NumParams() != 0) ||
+		(stmt.kind == kindPGNotify && stmt.wireParams != 0) {
 		return newError(sqlstateSyntaxError,
 			"a statement with placeholders cannot be run through the simple query "+
 				"protocol; use Parse and Bind, which every client library exposes")
@@ -1470,10 +1571,53 @@ func (s *session) prepare(
 		}
 		p.copy = cmd
 		return p, nil
+
+	case kindListen:
+		cmd, err := parseListenCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, asPGErrorIn(err, text)
+		}
+		p.notify = cmd
+		p.tag = "LISTEN"
+		return p, nil
+
+	case kindUnlisten:
+		cmd, err := parseUnlistenCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, asPGErrorIn(err, text)
+		}
+		p.notify = cmd
+		p.tag = "UNLISTEN"
+		return p, nil
+
+	case kindNotify:
+		cmd, err := parseNotifyCancelable(text, s.cancelCheck)
+		if err != nil {
+			return nil, asPGErrorIn(err, text)
+		}
+		p.notify = cmd
+		p.tag = "NOTIFY"
+		return p, nil
 	}
 
-	// A SELECT tries the compatibility shim before the stored-row front end.
+	// A SELECT tries pg_notify() and the compatibility shim before the stored-row front end.
 	if kind == kindSelect {
+		if pgCmd, wireParams, ok, err := parsePGNotifySelectCancelable(text, s.cancelCheck); err != nil {
+			return nil, asPGErrorIn(err, text)
+		} else if ok {
+			p.kind = kindPGNotify
+			p.pgNotify = pgCmd
+			p.wireParams = wireParams
+			if wireParams > 0 {
+				p.paramTypes = make([]sqldriver.ParamType, wireParams)
+				for i := range p.paramTypes {
+					p.paramTypes[i] = sqldriver.ParamTypeText
+				}
+			}
+			p.cols = []column{{name: pgCmd.alias, typ: typeVoid}}
+			p.tag = "SELECT 1"
+			return p, nil
+		}
 		shim := shimFunctions{database: s.database, user: s.user, pid: s.pid, server: s.server}
 		fixed, ok, err := shim.parseFixedSelectCancelable(
 			text, s.cancelCheck,
@@ -1857,6 +2001,18 @@ func (s *session) execute(p *portal, limit int32) error {
 	case stmt.kind == kindCopy:
 		return s.executeCopy(stmt.copy)
 
+	case stmt.kind == kindListen:
+		return s.executeListen(stmt.notify)
+
+	case stmt.kind == kindUnlisten:
+		return s.executeUnlisten(stmt.notify)
+
+	case stmt.kind == kindNotify:
+		return s.executeNotify(stmt.notify)
+
+	case stmt.kind == kindPGNotify:
+		return s.executePGNotify(p, limit)
+
 	case stmt.fixed != nil:
 		return s.executeFixed(p, limit)
 
@@ -1917,14 +2073,19 @@ func (s *session) executeTransaction(stmt *prepared) error {
 			err = nil
 			tag = "ROLLBACK"
 			s.restoreTxParams(true)
+			s.discardTxNotifications()
 		} else if err == nil {
 			s.restoreTxParams(false)
+			s.commitTxNotifications()
+		} else {
+			s.discardTxNotifications()
 		}
 		s.implicitExtended = false
 	case kindRollback:
 		s.closeRuntimePortals()
 		err = s.sql.Rollback(s.operationContext())
 		s.restoreTxParams(true)
+		s.discardTxNotifications()
 		s.implicitExtended = false
 	}
 	pendingCancel := s.takeCancel()
@@ -1958,12 +2119,21 @@ func (s *session) executeSavepoint(stmt *prepared) error {
 	switch stmt.kind {
 	case kindSavepoint:
 		err = s.sql.Savepoint(s.operationContext(), name)
+		if err == nil {
+			s.recordNotifySavepoint(name)
+		}
 	case kindReleaseSavepoint:
 		err = s.sql.ReleaseSavepoint(s.operationContext(), name)
+		if err == nil {
+			s.releaseNotifySavepoint(name)
+		}
 	case kindRollbackToSavepoint:
 		// ROLLBACK TO recovers SessionFailedTransaction to SessionInTransaction
 		// at the runtime; ReadyForQuery then reports T rather than E.
 		err = s.sql.RollbackTo(s.operationContext(), name)
+		if err == nil {
+			s.rollbackNotifySavepoint(name)
+		}
 	default:
 		return newError(sqlstateInternalError, "invalid savepoint command kind")
 	}
@@ -2305,6 +2475,9 @@ func (s *session) drainDirectPending() error {
 				s.w.commandComplete(item.tag)
 			}
 		case pendingDirectReadyForQuery:
+			if item.txStatus == statusIdle {
+				s.writePendingNotifications()
+			}
 			s.w.readyForQuery(item.txStatus)
 		}
 	}
@@ -2499,6 +2672,7 @@ func (s *session) discardAll() {
 	s.statementBytes = 0
 	s.statementBindBytes = 0
 	s.clearSimpleCache()
+	s.unlistenAll()
 }
 
 // applySet assigns or resets a run-time parameter, announcing the change when

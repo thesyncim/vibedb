@@ -169,8 +169,14 @@ func (s *session) finishExtendedBatch() error {
 		switch s.sql.State() {
 		case sqldriver.SessionFailedTransaction:
 			err = s.sql.Rollback(s.operationContext())
+			s.discardTxNotifications()
 		case sqldriver.SessionInTransaction:
 			err = s.sql.Commit(s.operationContext())
+			if err == nil {
+				s.commitTxNotifications()
+			} else {
+				s.discardTxNotifications()
+			}
 		}
 		if err != nil {
 			s.reportTransactionCompletionError(err)
@@ -206,14 +212,14 @@ func (s *session) finishExtendedBatch() error {
 	// with, so the fallback for the single-connection case stays exactly the
 	// immediate answer it always was.
 	if len(s.directPending) == 0 {
-		s.w.readyForQuery(s.transactionStatus())
+		s.writeReadyForQuery()
 		return s.flush()
 	}
 	if s.r.buffered() == 0 {
 		if err := s.drainDirectPending(); err != nil {
 			return err
 		}
-		s.w.readyForQuery(s.transactionStatus())
+		s.writeReadyForQuery()
 		return s.flush()
 	}
 	// More is already buffered: let the read loop reach it instead of
