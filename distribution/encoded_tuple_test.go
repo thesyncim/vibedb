@@ -39,10 +39,14 @@ func TestCanonicalTuplePrefixLenFailsClosed(t *testing.T) {
 	cases := [][]byte{
 		nil,
 		{tagString},
-		{tagString, 0x81, 0x00, 'x'}, // overlong uvarint
-		{tagNumber, numberFormPositive, weightFormZero, 1, '0'},
-		{tagNumber, numberFormPositive, weightFormPositive, 1, '0', 1, '1'},
-		{tagNumber, numberFormPositive, weightFormZero, 2, '1'},
+		{tagString, 'x'},             // unterminated string
+		{tagString, 'x', 0x00},       // truncated terminator
+		{tagString, 'x', 0x00, 0x01}, // invalid escape byte
+		{tagNumber},                  // missing sign byte
+		{tagNumber, 0x99},            // invalid sign byte
+		{tagNumber, 0x30, 0x81, 0x01, 0x01, 0x00}, // leading-zero base-100 pair
+		{tagNumber, 0x30, 0x81, 0x01, 0x0b, 0x01, 0x00}, // trailing-zero base-100 pair
+		{tagNumber, 0x30, 0x81, 0x01, 0x0b},             // unterminated number
 		append(append([]byte(nil), valid...), byte(0xff)),
 	}
 	for index, raw := range cases {
