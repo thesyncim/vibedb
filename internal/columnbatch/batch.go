@@ -1,6 +1,6 @@
 // Package columnbatch provides a GC-invisible vectorized columnar batch
 // representation, SIMD-accelerated selection-vector filter/aggregate/hash
-// kernels, and the VCS2 typed columnar binary stripe codec.
+// kernels, and the typed columnar binary stripe codec.
 //
 // Strict GC invisibility: every column stores values in flat scalar slices
 // ([]uint64, []int64, []float64, []uint8, []byte) with zero Go pointers per

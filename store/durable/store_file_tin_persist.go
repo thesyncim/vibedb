@@ -16,7 +16,7 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-// Durable streaming sidecar persistence for Tin full-text builds ("vdbT" v2).
+// Durable streaming sidecar persistence for Tin full-text builds ("vdbT").
 //
 // Each durable collection with tin declarations persists its latest build to
 // `<collection-primary-path>.tin` via atomic write-temp + fsync + rename.
@@ -24,12 +24,12 @@ import (
 //   - A compact metadata header keyed by StoreID, generation, declared
 //     (name, path) specs, ordinal keys/slots, per-bucket primary leaf
 //     PageRefs, and an offset/length table for each declared index's embedded
-//     "tinF" v2 streaming section, protected by a hardware-accelerated CRC32C.
-//   - Immediately following the metadata CRC32C, one "tinF" v2 streaming
+//     "tinF" streaming section, protected by a hardware-accelerated CRC32C.
+//   - Immediately following the metadata CRC32C, one "tinF" streaming
 //     section per declared index (each protected by its own CRC32C).
 //
 // On reopen, openTinSnapshotBuild opens the sidecar *os.File, reads ONLY the
-// metadata header, verifies its CRC32C, and opens each embedded "tinF" v2
+// metadata header, verifies its CRC32C, and opens each embedded "tinF"
 // section via tin.OpenSealedAt(io.NewSectionReader(f, off, len), len):
 //   - Zero posting bytes are hydrated into Go heap!
 //   - Read-only TinSearch queries stream directly from disk via SealedReader
@@ -42,7 +42,7 @@ import (
 const (
 	tinSidecarSuffix  = ".tin"
 	tinSidecarMagic   = "vdbT"
-	tinSidecarVersion = 2
+	tinSidecarVersion = 1
 	tinSidecarPrefix  = 4 + 1 + 4 // magic(4) + version(1) + metaLen(4)
 	tinSidecarCRCSize = 4
 )
@@ -242,7 +242,7 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, streamBufs
 	return out, nil
 }
 
-// openTinSnapshotBuild opens a streaming "vdbT" v2 sidecar file without
+// openTinSnapshotBuild opens a streaming "vdbT" sidecar file without
 // hydrating any posting lists into Go heap. The caller owns the returned
 // *os.File and must close it when no longer referenced (e.g. Collection.Close).
 func openTinSnapshotBuild(

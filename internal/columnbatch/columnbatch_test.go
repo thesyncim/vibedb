@@ -318,7 +318,7 @@ func TestHashColumn64DeterministicAndComposite(t *testing.T) {
 	}
 }
 
-func TestVCS2RoundTripAllEncodingsAndZeroAllocWarmDecode(t *testing.T) {
+func TestStripeRoundTripAllEncodingsAndZeroAllocWarmDecode(t *testing.T) {
 	const rows = 517 // non-multiple of 64 to exercise tail bits!
 	specs := []ColSpec{
 		{Name: "seq_id", Type: TypeInt64},               // DeltaFOR (delta mode)
@@ -430,7 +430,7 @@ func TestVCS2RoundTripAllEncodingsAndZeroAllocWarmDecode(t *testing.T) {
 	}
 }
 
-func TestVCS2EmptyBatchRoundTrip(t *testing.T) {
+func TestStripeEmptyBatchRoundTrip(t *testing.T) {
 	src := GetBatch()
 	defer PutBatch(src)
 	src.ResetSchema(ColSpec{Name: "id", Type: TypeInt64}, ColSpec{Name: "s", Type: TypeBytes})
@@ -448,7 +448,7 @@ func TestVCS2EmptyBatchRoundTrip(t *testing.T) {
 	assertBatchesEqual(t, src, dst)
 }
 
-func TestVCS2FailClosedCorruption(t *testing.T) {
+func TestStripeFailClosedCorruption(t *testing.T) {
 	src := GetBatch()
 	defer PutBatch(src)
 	src.ResetSchema(
@@ -497,10 +497,13 @@ func TestVCS2FailClosedCorruption(t *testing.T) {
 		t.Fatalf("expected ErrBadMagic, got %v", err)
 	}
 
-	badVer := slices.Clone(encoded)
-	badVer[4] = 99
-	if err := DecodeBatchInto(dst, badVer); !errors.Is(err, ErrBadVersion) {
-		t.Fatalf("expected ErrBadVersion, got %v", err)
+	for _, unsupportedVer := range []uint8{0, StripeVersion + 1, 99} {
+		badVer := slices.Clone(encoded)
+		badVer[4] = unsupportedVer
+		binary.LittleEndian.PutUint32(badVer[12:16], computeStripeCRC(badVer))
+		if err := DecodeBatchInto(dst, badVer); !errors.Is(err, ErrBadVersion) {
+			t.Fatalf("version %d: expected ErrBadVersion, got %v", unsupportedVer, err)
+		}
 	}
 
 	badFlags := slices.Clone(encoded)
@@ -511,13 +514,13 @@ func TestVCS2FailClosedCorruption(t *testing.T) {
 
 	tooManyRows := slices.Clone(encoded)
 	binary.LittleEndian.PutUint32(tooManyRows[8:12], MaxBatchRows+1)
-	binary.LittleEndian.PutUint32(tooManyRows[12:16], computeVCS2CRC(tooManyRows))
+	binary.LittleEndian.PutUint32(tooManyRows[12:16], computeStripeCRC(tooManyRows))
 	if err := DecodeBatchInto(dst, tooManyRows); !errors.Is(err, ErrBoundsExceeded) {
 		t.Fatalf("expected ErrBoundsExceeded, got %v", err)
 	}
 }
 
-func buildCraftedVCS2(rows uint32, cols ...struct {
+func buildCraftedStripe(rows uint32, cols ...struct {
 	name    string
 	colType ColType
 	enc     Encoding
@@ -526,7 +529,7 @@ func buildCraftedVCS2(rows uint32, cols ...struct {
 	payload []byte
 }) []byte {
 	var buf []byte
-	buf = append(buf, 'V', 'C', 'S', '2', VCS2Version, 0)
+	buf = append(buf, StripeMagic[0], StripeMagic[1], StripeMagic[2], StripeMagic[3], StripeVersion, 0)
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(cols)))
 	buf = binary.LittleEndian.AppendUint32(buf, rows)
 	buf = binary.LittleEndian.AppendUint32(buf, 0) // CRC placeholder
@@ -537,11 +540,11 @@ func buildCraftedVCS2(rows uint32, cols ...struct {
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(c.payload)))
 		buf = append(buf, c.payload...)
 	}
-	binary.LittleEndian.PutUint32(buf[12:16], computeVCS2CRC(buf))
+	binary.LittleEndian.PutUint32(buf[12:16], computeStripeCRC(buf))
 	return buf
 }
 
-func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
+func TestStripeCraftedValidCRCEdgeCases(t *testing.T) {
 	type craftedCol = struct {
 		name    string
 		colType ColType
@@ -559,7 +562,7 @@ func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
 		p = binary.LittleEndian.AppendUint32(p, 0xFFFFFFFF) // dictCountU32
 		p = binary.LittleEndian.AppendUint32(p, 0)          // dictArenaLenU32
 		p = append(p, 0)                                    // bw
-		stream := buildCraftedVCS2(1, craftedCol{
+		stream := buildCraftedStripe(1, craftedCol{
 			name: "s", colType: TypeBytes, enc: EncDict, flags: colFlagAllValid, payload: p,
 		})
 		if err := DecodeBatchInto(dst, stream); !errors.Is(err, ErrCorruptStream) {
@@ -575,7 +578,7 @@ func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
 		var p []byte
 		p = binary.LittleEndian.AppendUint32(p, 0x80000001)
 		p = append(p, make([]byte, 10)...)
-		stream := buildCraftedVCS2(4, craftedCol{
+		stream := buildCraftedStripe(4, craftedCol{
 			name: "x", colType: ct, enc: EncRLE, flags: colFlagAllValid, payload: p,
 		})
 		if err := DecodeBatchInto(dst, stream); !errors.Is(err, ErrCorruptStream) {
@@ -624,7 +627,7 @@ func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
 		indices := make([]uint32, rows)
 		indices[rows-1] = rows // out of bounds!
 		p = packUint32(p, indices, 13)
-		stream := buildCraftedVCS2(rows, craftedCol{
+		stream := buildCraftedStripe(rows, craftedCol{
 			name: "d", colType: TypeBytes, enc: EncDict, flags: colFlagAllValid, payload: p,
 		})
 		if err := DecodeBatchInto(dst, stream); !errors.Is(err, ErrCorruptStream) {
@@ -657,7 +660,7 @@ func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
 		var lz4Payload []byte
 		lz4Payload = binary.LittleEndian.AppendUint32(lz4Payload, uint32(len(raw)))
 		lz4Payload = append(lz4Payload, comp[:n]...)
-		stream := buildCraftedVCS2(1, craftedCol{
+		stream := buildCraftedStripe(1, craftedCol{
 			name: "dyn", colType: TypeDynamic, enc: EncLZ4, flags: colFlagAllValid, payload: lz4Payload,
 		})
 		if err := DecodeBatchInto(dst, stream); !errors.Is(err, ErrCorruptStream) {
@@ -671,7 +674,7 @@ func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
 		raw = binary.LittleEndian.AppendUint32(raw, 0)
 		raw = append(raw, uint8(DynNull))
 		raw = binary.LittleEndian.AppendUint64(raw, 0)
-		stream := buildCraftedVCS2(1, craftedCol{
+		stream := buildCraftedStripe(1, craftedCol{
 			name: "dyn", colType: TypeDynamic, enc: EncRaw, flags: colFlagAllValid, payload: raw,
 		})
 		if err := DecodeBatchInto(dst, stream); !errors.Is(err, ErrCorruptStream) {
@@ -683,7 +686,7 @@ func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
 	{
 		var p0 []byte
 		p0 = binary.LittleEndian.AppendUint64(p0, 42)
-		stream := buildCraftedVCS2(4,
+		stream := buildCraftedStripe(4,
 			craftedCol{name: "ok", colType: TypeInt64, enc: EncConst, flags: colFlagAllValid, payload: p0},
 			craftedCol{name: "bad", colType: TypeInt64, enc: EncConst, flags: colFlagAllValid, payload: []byte{1, 2}}, // truncated!
 		)
@@ -696,7 +699,7 @@ func TestVCS2CraftedValidCRCEdgeCases(t *testing.T) {
 	}
 }
 
-func TestVCS2DeltaFORWithNullsAndDynamicSetNull(t *testing.T) {
+func TestStripeDeltaFORWithNullsAndDynamicSetNull(t *testing.T) {
 	b := GetBatch()
 	defer PutBatch(b)
 	b.ResetSchema(
@@ -756,7 +759,7 @@ func TestVCS2DeltaFORWithNullsAndDynamicSetNull(t *testing.T) {
 	}
 }
 
-func TestVCS2CompressionRatioVsJSON(t *testing.T) {
+func TestStripeCompressionRatioVsJSON(t *testing.T) {
 	type eventRow struct {
 		ID        int64   `json:"id"`
 		Timestamp int64   `json:"ts"`
@@ -819,21 +822,21 @@ func TestVCS2CompressionRatioVsJSON(t *testing.T) {
 		jsonTotal += len(rawJSON) + 1 // NDJSON newline
 	}
 
-	vcs2Bytes, err := EncodeBatch(nil, b)
+	stripeBytes, err := EncodeBatch(nil, b)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	rawInt64Bytes := rows * 8 * 4 // 4 int64/decimal columns
-	ratioVsJSON := float64(jsonTotal) / float64(len(vcs2Bytes))
-	t.Logf("4096-row analytical batch: JSON=%d B, VCS2=%d B (%.2fx smaller than JSON; 4x raw int64 alone=%d B)",
-		jsonTotal, len(vcs2Bytes), ratioVsJSON, rawInt64Bytes)
+	ratioVsJSON := float64(jsonTotal) / float64(len(stripeBytes))
+	t.Logf("4096-row analytical batch: JSON=%d B, VCSB=%d B (%.2fx smaller than JSON; 4x raw int64 alone=%d B)",
+		jsonTotal, len(stripeBytes), ratioVsJSON, rawInt64Bytes)
 	if ratioVsJSON < 5.0 {
 		t.Fatalf("expected >=5x compression vs JSON, got %.2fx", ratioVsJSON)
 	}
 }
 
-func FuzzVCS2BatchCodec(f *testing.F) {
+func FuzzStripeBatchCodec(f *testing.F) {
 	// Seed with valid encoded batches.
 	b := GetBatch()
 	b.ResetSchema(
@@ -855,7 +858,7 @@ func FuzzVCS2BatchCodec(f *testing.F) {
 		f.Add(seed)
 	}
 	PutBatch(b)
-	f.Add([]byte("VCS2"))
+	f.Add([]byte("VCSB"))
 	f.Add([]byte{})
 
 	f.Fuzz(func(t *testing.T, data []byte) {

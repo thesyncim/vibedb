@@ -15,7 +15,7 @@ import (
 //
 // Layout (little-endian):
 //
-//	magic "tinI" (4) | version u8 (=2)
+//	magic "tinI" (4) | version u8 (=1)
 //	nDocs u32 | tokens u64 | minDocLen u32
 //	dict: nDict u32 | [ prefixLen uvarint | suffixLen uvarint | suffix bytes ]...
 //	  (sorted in spellIdx order; FNV-1a/64 term hashes are recomputed on decode)
@@ -26,7 +26,7 @@ import (
 //	crc32c (4 bytes LE over all preceding bytes)
 const (
 	snapshotWireMagic   = "tinI"
-	snapshotWireVersion = 2
+	snapshotWireVersion = 1
 )
 
 var snapshotCRC32CTable = crc32.MakeTable(crc32.Castagnoli)

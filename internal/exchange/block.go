@@ -10,9 +10,8 @@ import (
 )
 
 const (
-	blockMagicLegacy   uint32 = 0x56425842 // "VBXB" (legacy row-major v1)
-	blockHeaderLegacy         = 12
-	blockMagicV2       uint32 = 0x56425832 // "VBX2" (columnar + optional LZ4 v2)
+	blockMagic         uint32 = 0x56425842 // "VBXB" (columnar + optional LZ4 v1)
+	blockVersion       uint8  = 1
 	blockHeader               = 16
 	blockFlagLZ4       uint8  = 1 << 0
 	minLZ4CompressSize        = 64
@@ -146,7 +145,7 @@ type colBuilder struct {
 }
 
 // BlockBuilder appends rows into reusable column-major streams and emits
-// compact "VBX2" blocks (packed null bitsets, uvarint lengths, contiguous
+// compact "VBXB" blocks (packed null bitsets, uvarint lengths, contiguous
 // column data, and optional LZ4 block compression). Reset retains caller
 // output storage and internal column buffers so warm-path encoding performs
 // zero allocations.
@@ -282,7 +281,7 @@ func (b *BlockBuilder) AppendRow(row []Cell) error {
 	return nil
 }
 
-// Bytes returns the complete "VBX2" block and its row count. The bytes remain
+// Bytes returns the complete "VBXB" block and its row count. The bytes remain
 // owned by the builder and may be reused by the next Reset only after the
 // transport has synchronously consumed them.
 func (b *BlockBuilder) Bytes() ([]byte, uint32) {
@@ -301,11 +300,11 @@ func (b *BlockBuilder) Bytes() ([]byte, uint32) {
 		b.out = b.out[:totalUncompressed]
 	}
 
-	binary.BigEndian.PutUint32(b.out[0:4], blockMagicV2)
+	binary.BigEndian.PutUint32(b.out[0:4], blockMagic)
 	binary.BigEndian.PutUint32(b.out[4:8], b.columns)
 	binary.BigEndian.PutUint32(b.out[8:12], b.rows)
 	b.out[12] = 0
-	b.out[13] = 0
+	b.out[13] = blockVersion
 	b.out[14] = 0
 	b.out[15] = 0
 
@@ -377,9 +376,7 @@ type Block struct {
 	columns    uint32
 	rows       uint32
 	row        uint32
-	offset     int
 	compressed bool
-	legacy     bool
 	inlineCols [inlineBlockColumns]colCursor
 	extraCols  []colCursor
 }
@@ -393,22 +390,10 @@ func OpenBlock(data []byte) (Block, error) {
 }
 
 func openBlock(data []byte, dec *BlockDecoder) (Block, error) {
-	if len(data) < blockHeaderLegacy || len(data) > int(MaxBatchBytes) {
+	if len(data) < blockHeader || len(data) > int(MaxBatchBytes) {
 		return Block{}, ErrBlockData
 	}
-	magic := binary.BigEndian.Uint32(data[0:4])
-	switch magic {
-	case blockMagicV2:
-		return openBlockV2(data, dec)
-	case blockMagicLegacy:
-		return openBlockLegacy(data)
-	default:
-		return Block{}, ErrBlockData
-	}
-}
-
-func openBlockV2(data []byte, dec *BlockDecoder) (Block, error) {
-	if len(data) < blockHeader {
+	if binary.BigEndian.Uint32(data[0:4]) != blockMagic {
 		return Block{}, ErrBlockData
 	}
 	columns := binary.BigEndian.Uint32(data[4:8])
@@ -418,7 +403,7 @@ func openBlockV2(data []byte, dec *BlockDecoder) (Block, error) {
 		return Block{}, ErrBlockLimit
 	}
 	flags := data[12]
-	if flags&^blockFlagLZ4 != 0 || data[13] != 0 || data[14] != 0 || data[15] != 0 {
+	if flags&^blockFlagLZ4 != 0 || data[13] != blockVersion || data[14] != 0 || data[15] != 0 {
 		return Block{}, ErrBlockData
 	}
 
@@ -553,48 +538,6 @@ func openBlockV2(data []byte, dec *BlockDecoder) (Block, error) {
 	return b, nil
 }
 
-func openBlockLegacy(data []byte) (Block, error) {
-	columns := binary.BigEndian.Uint32(data[4:8])
-	rows := binary.BigEndian.Uint32(data[8:12])
-	if columns == 0 || columns > MaxBlockColumns || rows > MaxBatchRows ||
-		uint64(columns)*uint64(rows) > MaxBlockCells {
-		return Block{}, ErrBlockLimit
-	}
-	offset := blockHeaderLegacy
-	for range uint64(columns) * uint64(rows) {
-		if offset >= len(data) {
-			return Block{}, ErrBlockData
-		}
-		kind := data[offset]
-		offset++
-		switch kind {
-		case 0:
-		case 1:
-			if len(data)-offset < 4 {
-				return Block{}, ErrBlockData
-			}
-			size := binary.BigEndian.Uint32(data[offset:])
-			offset += 4
-			if uint64(size) > uint64(len(data)-offset) {
-				return Block{}, ErrBlockData
-			}
-			offset += int(size)
-		default:
-			return Block{}, ErrBlockData
-		}
-	}
-	if offset != len(data) {
-		return Block{}, ErrBlockData
-	}
-	return Block{
-		data:    data,
-		columns: columns,
-		rows:    rows,
-		offset:  blockHeaderLegacy,
-		legacy:  true,
-	}, nil
-}
-
 func (b *Block) Columns() uint32 {
 	if b == nil {
 		return 0
@@ -622,22 +565,6 @@ func (b *Block) Compressed() bool {
 func (b *Block) NextInto(row []Cell) bool {
 	if b == nil || b.row == b.rows || len(row) != int(b.columns) {
 		return false
-	}
-	if b.legacy {
-		for i := range row {
-			kind := b.data[b.offset]
-			b.offset++
-			if kind == 0 {
-				row[i] = Cell{Null: true}
-				continue
-			}
-			size := int(binary.BigEndian.Uint32(b.data[b.offset:]))
-			b.offset += 4
-			row[i] = Cell{Bytes: b.data[b.offset : b.offset+size : b.offset+size]}
-			b.offset += size
-		}
-		b.row++
-		return true
 	}
 
 	var cols []colCursor

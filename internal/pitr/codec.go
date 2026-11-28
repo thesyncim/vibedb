@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	segmentFormatVersion = uint8(2)
+	segmentFormatVersion = uint8(1)
 
-	// SegmentHeaderSize is the fixed binary header length in bytes (v2).
+	// SegmentHeaderSize is the fixed binary header length in bytes.
 	SegmentHeaderSize = 92
 	// SegmentChecksumSize is the trailing SHA-256 digest length in bytes.
 	SegmentChecksumSize = sha256.Size
@@ -74,7 +74,7 @@ type SegmentHeader struct {
 	UncompressedLen   uint32
 }
 
-// SegmentEncoder encodes WAL records into a compact, SHA-256-verified v2 binary segment
+// SegmentEncoder encodes WAL records into a compact, SHA-256-verified binary segment
 // using delta-varint record framing and optional LZ4 block compression.
 // A SegmentEncoder is reusable across segments via Reset to avoid per-segment heap allocations.
 type SegmentEncoder struct {
@@ -168,7 +168,7 @@ func (e *SegmentEncoder) AppendRecord(rec WALRecord) error {
 	return nil
 }
 
-// Finalize encodes the v2 header, payload (optionally LZ4-compressed), and trailing SHA-256 digest.
+// Finalize encodes the header, payload (optionally LZ4-compressed), and trailing SHA-256 digest.
 // If CompressionLZ4 is requested but the payload does not shrink, Finalize automatically stores
 // the segment uncompressed (CompressionNone) to avoid expansion and decode overhead.
 // The returned byte slice aliases the encoder's internal buffer until the next Reset or Finalize.
@@ -221,7 +221,7 @@ func (e *SegmentEncoder) Finalize() ([]byte, [32]byte, error) {
 		e.outBuf = e.outBuf[:totalLen]
 	}
 
-	// Write fixed 92-byte v2 header.
+	// Write fixed 92-byte header.
 	copy(e.outBuf[0:4], segmentMagic[:])
 	e.outBuf[4] = segmentFormatVersion
 	e.outBuf[5] = byte(effectiveComp)

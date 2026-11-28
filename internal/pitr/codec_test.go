@@ -252,7 +252,7 @@ func TestSegmentCodecDeltaVarintAndEdgeCases(t *testing.T) {
 	})
 
 	t.Run("NonCanonicalOverlongVarintRejected", func(t *testing.T) {
-		// Craft a raw v2 segment with an overlong uvarint [0x81, 0x00] for LSN=1.
+		// Craft a raw segment with an overlong uvarint [0x81, 0x00] for LSN=1.
 		var payload []byte
 		payload = append(payload, 0x81, 0x00) // non-canonical uvarint for 1
 		payload = binary.AppendVarint(payload, 100)
@@ -365,13 +365,15 @@ func TestSegmentCodecCorruptionAndValidation(t *testing.T) {
 		t.Fatalf("bad lz4 block: got %v, want ErrCorrupted", err)
 	}
 
-	// Re-signed v1 version rejected.
-	badVer := append([]byte(nil), valid...)
-	badVer[4] = 1
-	verSum := sha256.Sum256(badVer[:len(badVer)-SegmentChecksumSize])
-	copy(badVer[len(badVer)-SegmentChecksumSize:], verSum[:])
-	if _, _, err := dec.DecodeHeader(badVer); !errors.Is(err, ErrCorrupted) {
-		t.Fatalf("v1 segment version: got %v, want ErrCorrupted", err)
+	// Re-signed unsupported versions rejected.
+	for _, unsupportedVer := range []uint8{0, segmentFormatVersion + 1} {
+		badVer := append([]byte(nil), valid...)
+		badVer[4] = unsupportedVer
+		verSum := sha256.Sum256(badVer[:len(badVer)-SegmentChecksumSize])
+		copy(badVer[len(badVer)-SegmentChecksumSize:], verSum[:])
+		if _, _, err := dec.DecodeHeader(badVer); !errors.Is(err, ErrCorrupted) {
+			t.Fatalf("unsupported segment version %d: got %v, want ErrCorrupted", unsupportedVer, err)
+		}
 	}
 
 	// Re-signed segment with header LSN span larger than RecordCount (internal LSN gap).

@@ -12,13 +12,13 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
-// VCS2 format constants.
+// Columnar stripe format constants.
 const (
-	VCS2Version uint8 = 1
+	StripeVersion uint8 = 1
 
-	vcs2HeaderSize   = 16
-	vcs2MaxColName   = 256
-	vcs2MaxArenaSize = 64 << 20 // 64 MiB fail-closed cap per column
+	stripeHeaderSize   = 16
+	stripeMaxColName   = 256
+	stripeMaxArenaSize = 64 << 20 // 64 MiB fail-closed cap per column
 
 	colFlagAllValid uint8 = 1 << 0
 	colFlagAllNull  uint8 = 1 << 1
@@ -26,11 +26,11 @@ const (
 )
 
 var (
-	vcs2Magic   = [4]byte{'V', 'C', 'S', '2'}
+	StripeMagic = [4]byte{'V', 'C', 'S', 'B'}
 	crc32cTable = crc32.MakeTable(crc32.Castagnoli)
 )
 
-// Encoding identifies the physical encoding of a column stripe in VCS2.
+// Encoding identifies the physical encoding of a column stripe.
 type Encoding uint8
 
 const (
@@ -67,23 +67,23 @@ func (e Encoding) String() string {
 
 // Codec sentinel errors.
 var (
-	ErrCorruptStream   = errors.New("columnbatch: corrupt VCS2 stream")
-	ErrBadMagic        = errors.New("columnbatch: invalid VCS2 magic")
-	ErrBadVersion      = errors.New("columnbatch: unsupported VCS2 version")
-	ErrBadFlags        = errors.New("columnbatch: unsupported VCS2 flags")
-	ErrBadCRC          = errors.New("columnbatch: VCS2 CRC32C mismatch")
+	ErrCorruptStream   = errors.New("columnbatch: corrupt stripe stream")
+	ErrBadMagic        = errors.New("columnbatch: invalid stripe magic")
+	ErrBadVersion      = errors.New("columnbatch: unsupported stripe version")
+	ErrBadFlags        = errors.New("columnbatch: unsupported stripe flags")
+	ErrBadCRC          = errors.New("columnbatch: stripe CRC32C mismatch")
 	ErrInvalidBatch    = errors.New("columnbatch: invalid batch")
 	ErrInvalidColumn   = errors.New("columnbatch: invalid column metadata")
 	ErrInvalidEncoding = errors.New("columnbatch: invalid column encoding")
-	ErrBoundsExceeded  = errors.New("columnbatch: VCS2 bounds exceeded")
+	ErrBoundsExceeded  = errors.New("columnbatch: stripe bounds exceeded")
 )
 
-func computeVCS2CRC(buf []byte) uint32 {
+func computeStripeCRC(buf []byte) uint32 {
 	h := crc32.Update(0, crc32cTable, buf[:12])
-	return crc32.Update(h, crc32cTable, buf[vcs2HeaderSize:])
+	return crc32.Update(h, crc32cTable, buf[stripeHeaderSize:])
 }
 
-// EncodeBatch encodes b into the VCS2 binary stripe format, appending to dst
+// EncodeBatch encodes b into the canonical binary stripe format, appending to dst
 // and returning the extended slice. Callers may pass dst[:0] to reuse buffers.
 func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 	if b == nil {
@@ -103,15 +103,15 @@ func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 		if col.Rows != b.Rows {
 			return nil, fmt.Errorf("%w: col %d rows=%d want %d", ErrInvalidColumn, i, col.Rows, b.Rows)
 		}
-		if len(col.Name) > vcs2MaxColName {
+		if len(col.Name) > stripeMaxColName {
 			return nil, fmt.Errorf("%w: col %d name too long", ErrInvalidColumn, i)
 		}
 	}
 
 	start := len(dst)
-	dst = append(dst, make([]byte, vcs2HeaderSize)...)
-	copy(dst[start:start+4], vcs2Magic[:])
-	dst[start+4] = VCS2Version
+	dst = append(dst, make([]byte, stripeHeaderSize)...)
+	copy(dst[start:start+4], StripeMagic[:])
+	dst[start+4] = StripeVersion
 	dst[start+5] = 0 // flags
 	binary.LittleEndian.PutUint16(dst[start+6:start+8], uint16(len(b.Cols)))
 	binary.LittleEndian.PutUint32(dst[start+8:start+12], uint32(b.Rows))
@@ -127,7 +127,7 @@ func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 		}
 	}
 
-	crc := computeVCS2CRC(dst[start:])
+	crc := computeStripeCRC(dst[start:])
 	binary.LittleEndian.PutUint32(dst[start+12:start+16], crc)
 	return dst, nil
 }
@@ -814,20 +814,20 @@ func packUint32(dst []byte, vals []uint32, bw int) []byte {
 	return dst
 }
 
-// DecodeBatchInto decodes a VCS2 binary stripe into dst, reusing all backing
+// DecodeBatchInto decodes a binary stripe into dst, reusing all backing
 // buffers in dst to achieve 0 B/op, 0 allocs/op on warm decode.
 // All bounds, 32-bit integer safety, and CRC32C checks are fail-closed.
 func DecodeBatchInto(dst *Batch, src []byte) error {
 	if dst == nil {
 		return ErrInvalidBatch
 	}
-	if len(src) < vcs2HeaderSize {
+	if len(src) < stripeHeaderSize {
 		return ErrCorruptStream
 	}
-	if src[0] != vcs2Magic[0] || src[1] != vcs2Magic[1] || src[2] != vcs2Magic[2] || src[3] != vcs2Magic[3] {
+	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
 		return ErrBadMagic
 	}
-	if src[4] != VCS2Version {
+	if src[4] != StripeVersion {
 		return ErrBadVersion
 	}
 	if src[5] != 0 {
@@ -840,7 +840,7 @@ func DecodeBatchInto(dst *Batch, src []byte) error {
 	if int(colsU16) > MaxBatchCols || rowsU32 > MaxBatchRows {
 		return ErrBoundsExceeded
 	}
-	if gotCRC := computeVCS2CRC(src); gotCRC != wantCRC {
+	if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
 		return ErrBadCRC
 	}
 
@@ -858,7 +858,7 @@ func DecodeBatchInto(dst *Batch, src []byte) error {
 		copy(dst.Cols, old)
 	}
 
-	pos := vcs2HeaderSize
+	pos := stripeHeaderSize
 	for i := 0; i < numCols; i++ {
 		if pos+2 > len(src) {
 			dst.Reset()
@@ -866,7 +866,7 @@ func DecodeBatchInto(dst *Batch, src []byte) error {
 		}
 		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
 		pos += 2
-		if nameLen > vcs2MaxColName || pos+nameLen+8 > len(src) {
+		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
 			dst.Reset()
 			return ErrCorruptStream
 		}
@@ -988,7 +988,7 @@ func decodeColumn(batch *Batch, col *Column, enc Encoding, colFlags uint8, rows 
 			return ErrCorruptStream
 		}
 		rawLenU32 := binary.LittleEndian.Uint32(data[:4])
-		if rawLenU32 == 0 || uint64(rawLenU32) > vcs2MaxArenaSize {
+		if rawLenU32 == 0 || uint64(rawLenU32) > stripeMaxArenaSize {
 			return ErrBoundsExceeded
 		}
 		rawLen := int(rawLenU32)
@@ -1395,7 +1395,7 @@ func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data [
 		}
 		dictCountU32 := binary.LittleEndian.Uint32(data[0:4])
 		dictArenaLenU32 := binary.LittleEndian.Uint32(data[4:8])
-		if dictCountU32 == 0 || dictCountU32 > uint32(rows) || uint64(dictArenaLenU32) > vcs2MaxArenaSize {
+		if dictCountU32 == 0 || dictCountU32 > uint32(rows) || uint64(dictArenaLenU32) > stripeMaxArenaSize {
 			return ErrCorruptStream
 		}
 		dictCount := int(dictCountU32)
@@ -1464,7 +1464,7 @@ func decodeRawBytesColumn(col *Column, rows int, data []byte) error {
 		return ErrCorruptStream
 	}
 	arenaLenU32 := binary.LittleEndian.Uint32(data[:4])
-	if uint64(arenaLenU32) > vcs2MaxArenaSize {
+	if uint64(arenaLenU32) > stripeMaxArenaSize {
 		return ErrBoundsExceeded
 	}
 	arenaLen := int(arenaLenU32)
@@ -1498,7 +1498,7 @@ func decodeRawDynamicColumn(col *Column, rows int, data []byte) error {
 		return ErrCorruptStream
 	}
 	arenaLenU32 := binary.LittleEndian.Uint32(data[:4])
-	if uint64(arenaLenU32) > vcs2MaxArenaSize {
+	if uint64(arenaLenU32) > stripeMaxArenaSize {
 		return ErrBoundsExceeded
 	}
 	arenaLen := int(arenaLenU32)

@@ -189,10 +189,10 @@ func TestSealWireRejects(t *testing.T) {
 		"empty": {},
 		"short": good[:3],
 		"magic": corrupt(func(b []byte) { b[0] ^= 0xff }),
-		// The format is unreleased: only sealWireVersion (2) is accepted,
-		// so older (1) and newer (3) version bytes fail closed.
-		"oldVersion":    corrupt(func(b []byte) { b[4] = 1 }),
-		"futureVersion": corrupt(func(b []byte) { b[4] = 3 }),
+		// The format is unreleased: only sealWireVersion (1) is accepted,
+		// so zero (0) and newer (2) version bytes fail closed.
+		"zeroVersion":   corrupt(func(b []byte) { b[4] = 0 }),
+		"futureVersion": corrupt(func(b []byte) { b[4] = 2 }),
 		"zeroBlocks":    corrupt(func(b []byte) { b[17], b[18], b[19], b[20] = 0, 0, 0, 0 }),
 		"hugeBlocks":    corrupt(func(b []byte) { b[17], b[18], b[19], b[20] = 0xff, 0xff, 0xff, 0xff }),
 		"wideIdWidth":   corrupt(func(b []byte) { b[blk0+1] = 33 }),

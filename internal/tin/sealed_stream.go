@@ -12,7 +12,7 @@ import (
 	"sync"
 )
 
-// Streaming on-disk sealed index format ("tinF" v2) and io.ReaderAt reader.
+// Streaming on-disk sealed index format ("tinF") and io.ReaderAt reader.
 //
 // Unlike Index (which holds all posting lists in RAM), SealedReader maps a
 // serialized .tinF file via io.ReaderAt and loads ONLY the fixed header,
@@ -22,7 +22,7 @@ import (
 // bound BEFORE issuing ReadAt, skipping threshold-cold blocks with zero I/O
 // and zero decoding.
 //
-// Format v2 improvements over v1:
+// Format highlights:
 //   - Hardware-accelerated CRC32C (Castagnoli) full-file integrity checksum
 //     verified on OpenSealedAt (streaming with a 32 KiB pooled buffer, 0
 //     retained posting heap) PLUS per-block payloadCRC verified on ReadAt.
@@ -39,7 +39,7 @@ import (
 // File layout (little-endian):
 //
 //	Header (56 bytes):
-//	  magic "tinF" (4) | version u32 (=2) | flags u32 | minDocLen u32
+//	  magic "tinF" (4) | version u32 (=1) | flags u32 | minDocLen u32
 //	  nDocs u64 | tokens u64 | nTerms u32 | pad u32
 //	  dictOff u64 | docLenOff u64
 //	Term directory (at offset 56, nTerms * 24 bytes, sorted by hash):
@@ -58,7 +58,7 @@ import (
 //	  fileCRC32C u32 (Castagnoli CRC32C over [0 : size-4])
 const (
 	streamMagic       = "tinF"
-	streamVersion     = 2
+	streamVersion     = 1
 	streamHeaderSize  = 56
 	streamTermDirSize = 24
 	streamBlkHdrSize  = 40
@@ -223,7 +223,7 @@ func releaseScratch(scratch *SealedReadScratch, pooled bool) {
 	}
 }
 
-// WriteSealedStream serializes ix into the space-optimized streaming .tinF v2
+// WriteSealedStream serializes ix into the space-optimized streaming .tinF
 // format with d-1/tf-1 bit-packing, positional streams, per-block payloadCRC,
 // and a trailing file-wide CRC32C checksum.
 func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
@@ -635,7 +635,7 @@ func verifyStreamFileCRC(r io.ReaderAt, size int64) error {
 	return nil
 }
 
-// OpenSealedAt opens a streaming .tinF v2 index backed by r, verifying its
+// OpenSealedAt opens a streaming .tinF index backed by r, verifying its
 // CRC32C integrity checksum while retaining ONLY the header, term directory,
 // doc-length table, and CompactDict in RAM (0 posting bytes retained in heap).
 func OpenSealedAt(r io.ReaderAt, size int64) (*SealedReader, error) {

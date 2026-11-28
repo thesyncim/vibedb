@@ -17,7 +17,7 @@ const (
 	PrimaryExactPackMaxPayloadBytes = PrimaryExactPackMaxDecodedBytes - PrimaryExactPackEnvelopeBytes
 	PrimaryExactPackMaxMembers      = (PrimaryExactPackMaxPayloadBytes - PrimaryExactPackHeaderBytes) / (PrimaryExactPackMemberBytes + 1)
 	primaryExactPackMagic           = "VXP1"
-	primaryExactPackVersion         = 2
+	primaryExactPackVersion         = 1
 	primaryExactPackRaw             = 0
 	primaryExactPackLZ4             = 1
 )

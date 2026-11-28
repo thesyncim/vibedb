@@ -121,7 +121,7 @@ func BenchmarkHashColumn64_Int64_4096(b *testing.B) {
 	benchSinkHash = hashes
 }
 
-func BenchmarkVCS2Encode_4096(b *testing.B) {
+func BenchmarkStripeEncode_4096(b *testing.B) {
 	batch := makeBenchAnalyticalBatch()
 	defer PutBatch(batch)
 	buf, err := EncodeBatch(nil, batch)
@@ -141,7 +141,7 @@ func BenchmarkVCS2Encode_4096(b *testing.B) {
 	benchSinkBytes = buf
 }
 
-func BenchmarkVCS2DecodeInto_Warm_4096(b *testing.B) {
+func BenchmarkStripeDecodeInto_Warm_4096(b *testing.B) {
 	batch := makeBenchAnalyticalBatch()
 	defer PutBatch(batch)
 	encoded, err := EncodeBatch(nil, batch)

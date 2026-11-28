@@ -37,7 +37,7 @@ RF3 cluster.
 ### Storage, compression, and GC-invisibility
 
 - **Typed columnar & compact extents:** `VCS1` finer leaf extents (`4–64 KiB`,
-  **24.1%** disk/RAM savings) and `VCS2` typed columnar stripes
+  **24.1%** disk/RAM savings) and `VCSB` typed columnar stripes
   ([`internal/columnbatch`](internal/columnbatch): **26.8×** smaller than JSON,
   **69 GB/s** SIMD `SumFloat64` / **39 GB/s** `SumInt64`, **0 Go pointers/cell**).
 - **Zero-`encoding/json` JSON/JSONB:** Powered by `vibejson` across all library
@@ -61,7 +61,7 @@ RF3 cluster.
   1,024 idle groups), sharded `raftserve.Registry` (**5.51×** at 16 cores),
   per-peer sharded `rafttransport` (**1.79 GB/s**, 0 allocs), **20.3×** LZ4
   `NodeStore` WAL compression, **38.2×** single-pass LZ4 snapshots, and
-  **43.8×** `"VBX2"` columnar LZ4 exchange blocks.
+  **43.8×** `"VBXB"` columnar LZ4 exchange blocks.
 - **Elastic topology & distributed transactions:** Up to **4,096** groups/shards,
   parallel shard-disjoint hot-shard splits and rebalance, active-standby
   controller leases ([`internal/controllerlease`](internal/controllerlease)),
@@ -70,7 +70,7 @@ RF3 cluster.
   [`internal/distributedtxn`](internal/distributedtxn); **7.73×** group-commit
   journal IOPS).
 - **Cloud-native operations:** Continuous PITR
-  ([`internal/pitr`](internal/pitr) `"VPIT"` v2: **1.55 GB/s** LZ4, **9.14×**
+  ([`internal/pitr`](internal/pitr) `"VPIT"`: **1.55 GB/s** LZ4, **9.14×**
   compression, SHA-256 chain, zero-dep S3 SigV4), zero-dep OpenTelemetry
   OTLP/HTTP tracing ([`internal/tracing`](internal/tracing)), and a zero-dep
   Kubernetes reconciling operator ([`internal/k8soperator`](internal/k8soperator)).
@@ -160,7 +160,7 @@ flowchart LR
     Client["Go / SQL / pgwire"] --> Frontend["Gateway / Frontend<br/>catalog pin, planning, HLC, request ID"]
     Frontend --> Local["Execution lanes & RF3 Raft groups<br/>catalog, request ledger, data shards"]
     Local --> Log["Shared node log (LZ4 WAL, one sync / wave)"]
-    Local --> Store["Durable collections<br/>VCS1/VCS2, inline reclaim, exact & tin indexes"]
+    Local --> Store["Durable collections<br/>VCS1/VCSB, inline reclaim, exact & tin indexes"]
     Local <--> Peers["Peer nodes (mTLS, sharded transport)"]
 ```
 
@@ -178,7 +178,7 @@ flowchart LR
 - **Observability & operations:** Prometheus `/metrics`, `/healthz`, `/readyz`,
   zero-dep OpenTelemetry OTLP/HTTP tracing, `ResourceGuard` admission
   watermarks, slow-query observer, `pg_stat_activity`/`pg_stat_statements`,
-  continuous `"VPIT"` v2 PITR archiving, Kubernetes reconciling operator, and
+  continuous `"VPIT"` PITR archiving, Kubernetes reconciling operator, and
   the `vibedb cluster` operator CLI (`init-operator`, `init-node`,
   `rotate-cert`, `policy`, `version --check-peers`, `join`, `rebalance`,
   `decommission`, `status`).
@@ -193,15 +193,18 @@ failure models, and operator evidence levels.
 - **No cross-build format stability yet:** Rolling mixed-build upgrades and
   cross-build restore are not qualified end-to-end (use
   `vibedb cluster version --check-peers` for pre-flight window checks).
-- **Multi-group read cuts:** Default non-transactional multi-group RF3 reads
-  combine independent per-group cuts; interactive multi-shard transactions
-  (`internal/distributedtxn`) provide HLC global MVCC `ReadCut` (`internal/hlc`)
-  with 2PC recovery.
+- **Multi-group read cuts & follower reads:** Multi-group scatter-gather reads
+  propagate a shared `hlc.ReadCut` snapshot (`internal/hlc`), interactive
+  multi-shard transactions (`internal/distributedtxn`) provide HLC global MVCC
+  with 2PC recovery, and `shardservice` admits `ReadStale` closed-timestamp
+  follower reads and causal `ReadSession` reads (live 3-node Raft RF3 follower
+  reads still await `internal/raftservice.Owner` wiring).
 - **Online splits:** Base-relation splits are process-qualified; global-index
   and repeated descendant splits are not yet end-to-end qualified.
-- **Full-text search:** Active `tin` postings stay memory-resident (persisted to
-  a checksummed `.tin` sidecar for zero-scan reopen); distributed `==>` and
-  global BM25 `SCORE()` are development-grade.
+- **Full-text search:** `tin` FTS streams on-disk postings via `io.ReaderAt`
+  `SealedReader` `.tin` sidecars (~93.3% / 14.9× lower Go heap vs full-heap
+  hydration, with lazy hydration on mutation); distributed `==>` and global
+  BM25 `SCORE()` are development-grade.
 - **PostgreSQL wire:** Covers selected client flows, not full PostgreSQL SQL,
   catalog, or extension compatibility.
 
