@@ -40,7 +40,6 @@ func NewFeatureNotSupportedError(
 // pgwire maps that same type and reason to 0A000; neither adapter owns a second
 // opinion about the feature boundary.
 var unsupportedStatements = map[string]string{
-	"MERGE":   "MERGE is not in the bounded mutation subset; use explicit INSERT, UPDATE, or DELETE",
 	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
 	"COPY":    "COPY is not supported: the wire endpoint does not implement the copy subprotocol",
 

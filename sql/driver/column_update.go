@@ -225,6 +225,8 @@ func applyColumnAssignments(
 			}
 			value = []byte("null")
 			hasExcluded = true
+		} else if assignments[i].Value.Kind == sqlast.OperandDefault {
+			value = jsonNullBytes
 		} else {
 			var err error
 			value, err = encodeAssignmentScalar(assignments[i].Value, args)
@@ -750,14 +752,20 @@ func validateDeclaredColumnAssignment(
 	meta *tableMeta,
 	assignment sqlast.UpdateAssignment,
 ) error {
-	if declaredTopLevelColumn(meta, assignment.Column) {
-		return nil
+	if !declaredTopLevelColumn(meta, assignment.Column) {
+		return &query.RelationColumnError{
+			Relation: table,
+			Column:   assignment.Column,
+			Pos:      assignment.Pos,
+		}
 	}
-	return &query.RelationColumnError{
-		Relation: table,
-		Column:   assignment.Column,
-		Pos:      assignment.Pos,
+	if isGeneratedColumn(meta, assignment.Column) && assignment.Value.Kind != sqlast.OperandDefault {
+		return fmt.Errorf(
+			"%w: column %q can only be updated to DEFAULT",
+			ErrGeneratedColumnWrite, assignment.Column,
+		)
 	}
+	return nil
 }
 
 func declaredTopLevelColumn(meta *tableMeta, column string) bool {
@@ -796,7 +804,7 @@ func validateColumnAssignmentBindings(
 				assignments[i].Column,
 			)
 		}
-		if assignments[i].Value.Kind == sqlast.OperandExcluded {
+		if assignments[i].Value.Kind == sqlast.OperandExcluded || assignments[i].Value.Kind == sqlast.OperandDefault {
 			continue
 		}
 		if _, err := encodeAssignmentScalar(assignments[i].Value, args); err != nil {

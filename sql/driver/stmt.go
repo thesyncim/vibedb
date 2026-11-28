@@ -182,7 +182,7 @@ func (s *stmt) preflightExec(got int) error {
 	if s.mutation == nil && (s.views == nil || s.views.ddl == nil) && s.seqDDL == nil {
 		return errors.New("vibedb: SELECT returns rows; use Query")
 	}
-	if s.query != nil {
+	if s.query != nil || (s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil) {
 		return fmt.Errorf("vibedb: %s RETURNING returns rows; use Query", s.tree.Kind)
 	}
 	return s.checkArgumentCount(got)
@@ -270,6 +270,20 @@ func (s *stmt) QueryContext(
 	}
 	if s.mutationCTE {
 		return s.conn.queryMutationCTE(ctx, s.text, s.tree.Select, values)
+	}
+	if s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil {
+		if err := s.checkArgumentCount(len(values)); err != nil {
+			return nil, err
+		}
+		if err := checkSQLNamedValues(values); err != nil {
+			return nil, err
+		}
+		args, err := s.conn.values(values)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(args)
+		return s.conn.queryMergeReturningContext(ctx, s.tree.Merge, args)
 	}
 	if s.query == nil {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
@@ -1195,6 +1209,12 @@ func (s *stmt) exec(ctx context.Context, args []any) (sqldriver.Result, error) {
 	}
 	if s.tree != nil && s.tree.Kind == sqlast.KindCreateTable && s.tree.CreateTable != nil && s.tree.CreateTable.AsQuery != nil {
 		return s.conn.execCreateTableAsSelect(ctx, s.tree.CreateTable, args)
+	}
+	if s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil {
+		if err := s.conn.requireDirectWriteAllowed(); err != nil {
+			return nil, err
+		}
+		return s.conn.execMergeContext(ctx, s.tree.Merge, args)
 	}
 	if s.tree != nil && isSavepointKind(s.tree.Kind) {
 		if s.conn.tx == nil {

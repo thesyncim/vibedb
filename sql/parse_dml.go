@@ -78,6 +78,8 @@ func KindOf(src string) Kind {
 		return KindUpdate
 	case tok.kw == kwDelete:
 		return KindDelete
+	case tokenTextEqual(tok, "MERGE"):
+		return KindMerge
 	case tok.kw == kwCreate:
 		if next := lx.next(); next.kind == tokIdent && tokenTextEqual(next, "SEQUENCE") {
 			return KindCreateSequence
@@ -139,6 +141,9 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 	case p.atKeyword(kwDelete):
 		dst.Kind, dst.Delete = KindDelete, &p.del
 		return p.parseDelete()
+	case tokenTextEqual(p.tok, "MERGE"):
+		dst.Kind, dst.Merge = KindMerge, &p.merge
+		return p.parseMerge()
 	case p.atKeyword(kwCreate):
 		return p.parseCreate(dst)
 	case tokenTextEqual(p.tok, "ALTER"):
@@ -511,6 +516,15 @@ func (p *Parser) parseConflictAssignment() (
 			p.errfHere("expected '=' after %s", path.Spec())
 	}
 	p.advance()
+	if p.atKeyword(kwDefault) {
+		defPos := p.tok.pos
+		p.advance()
+		return Operand{}, false, UpdateAssignment{
+			Column: column,
+			Pos:    path.Pos,
+			Value:  Operand{Kind: OperandDefault, Pos: defPos},
+		}, nil
+	}
 
 	pendingBase := len(p.pending)
 	expr, err := p.parseScalarExpression(scalarUpdate)
@@ -1274,6 +1288,15 @@ func (p *Parser) parseAssignment() (Operand, bool, UpdateAssignment, error) {
 		return Operand{}, false, UpdateAssignment{}, p.errfHere("expected '=' after %s", path.Spec())
 	}
 	p.advance()
+	if p.atKeyword(kwDefault) {
+		defPos := p.tok.pos
+		p.advance()
+		return Operand{}, false, UpdateAssignment{
+			Column: column,
+			Pos:    path.Pos,
+			Value:  Operand{Kind: OperandDefault, Pos: defPos},
+		}, nil
+	}
 	expr, err := p.parseScalarExpression(scalarUpdate)
 	if err != nil {
 		return Operand{}, false, UpdateAssignment{}, p.normalizeUpdateScalarError(err)

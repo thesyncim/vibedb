@@ -225,6 +225,11 @@ type ColumnDef struct {
 	HasDefault  bool
 	DefaultExpr *ScalarExpr
 	DefaultSQL  string
+	// HasGenerated, GeneratedExpr, and GeneratedSQL record a
+	// GENERATED ALWAYS AS (expr) STORED column definition.
+	HasGenerated  bool
+	GeneratedExpr *ScalarExpr
+	GeneratedSQL  string
 	// CheckExpr records an inline CHECK (...) predicate.
 	CheckExpr *Expr
 	CheckSQL  string

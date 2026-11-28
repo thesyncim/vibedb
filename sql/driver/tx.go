@@ -1373,6 +1373,18 @@ func (t *tx) execMutationCore(
 				if !matched {
 					continue
 				}
+				if state.incarnation != nil && state.incarnation.meta != nil {
+					finalDocument, err = applyUpdateAssignmentDefaults(finalDocument, conflictUpdate.Assignments, state.incarnation.meta, limits.MaxDocumentBytes, &t.conn.seqSession)
+					if err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+					finalDocument, err = applyGeneratedColumns(finalDocument, state.incarnation.meta, limits.MaxDocumentBytes, false)
+					if err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+				}
 				if err := validateDocument(
 					state.schema, finalDocument, limits.MaxDocumentBytes,
 					&state.validationTape,
@@ -1380,16 +1392,27 @@ func (t *tx) execMutationCore(
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
+				if state.incarnation != nil && state.incarnation.meta != nil {
+					if err := validateCheckConstraints(state.incarnation.meta, finalDocument); err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+				}
 				if err := t.conn.checkUpsertShardKeyImmutable(
 					tableName, scratch, finalDocument,
 				); err != nil {
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
-				finalKey, err := documentKey(
-					finalDocument, state.primaryKey, state.primary,
-					limits.MaxKeyBytes,
-				)
+				var finalKey string
+				if state.incarnation != nil {
+					finalKey, err = tableDocumentKey(state.incarnation, finalDocument, limits.MaxKeyBytes)
+				} else {
+					finalKey, err = documentKey(
+						finalDocument, state.primaryKey, state.primary,
+						limits.MaxKeyBytes,
+					)
+				}
 				if err != nil {
 					t.conn.pointRaw = scratch
 					return nil, err
@@ -1497,6 +1520,18 @@ func (t *tx) execMutationCore(
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
+				if state.incarnation != nil && state.incarnation.meta != nil {
+					document, err = applyUpdateAssignmentDefaults(document, assignments, state.incarnation.meta, limits.MaxDocumentBytes, &t.conn.seqSession)
+					if err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+					document, err = applyGeneratedColumns(document, state.incarnation.meta, limits.MaxDocumentBytes, false)
+					if err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+				}
 				if err := validateDocument(
 					state.schema, document, limits.MaxDocumentBytes,
 					&state.validationTape,
@@ -1504,14 +1539,25 @@ func (t *tx) execMutationCore(
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
+				if state.incarnation != nil && state.incarnation.meta != nil {
+					if err := validateCheckConstraints(state.incarnation.meta, document); err != nil {
+						t.conn.pointRaw = scratch
+						return nil, err
+					}
+				}
 				if err := t.conn.routeUpdate(statement, args, document); err != nil {
 					t.conn.pointRaw = scratch
 					return nil, err
 				}
-				newKey, err := documentKey(
-					document, state.primaryKey, state.primary,
-					limits.MaxKeyBytes,
-				)
+				var newKey string
+				if state.incarnation != nil {
+					newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
+				} else {
+					newKey, err = documentKey(
+						document, state.primaryKey, state.primary,
+						limits.MaxKeyBytes,
+					)
+				}
 				if err != nil {
 					t.conn.pointRaw = scratch
 					return nil, err
@@ -1579,9 +1625,14 @@ func (t *tx) execMutationCore(
 				return nil, err
 			}
 		}
-		newKey, err := documentKey(
-			document, state.primaryKey, state.primary, limits.MaxKeyBytes,
-		)
+		var newKey string
+		if state.incarnation != nil {
+			newKey, err = tableDocumentKey(state.incarnation, document, limits.MaxKeyBytes)
+		} else {
+			newKey, err = documentKey(
+				document, state.primaryKey, state.primary, limits.MaxKeyBytes,
+			)
+		}
 		if err != nil {
 			return nil, err
 		}
