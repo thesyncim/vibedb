@@ -10,6 +10,8 @@ type DropTableStmt struct {
 	Table string
 	// IfExists makes dropping an absent table a successful no-op.
 	IfExists bool
+	// Cascade drops dependent foreign key constraints referencing Table.
+	Cascade bool
 	// Pos is the byte offset of the collection name.
 	Pos int
 }

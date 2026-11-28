@@ -355,6 +355,14 @@ func (d *database) dropTableLockedContext(
 			ErrDependentObjects, name, dependent,
 		)
 	}
+	if !drop.Cascade {
+		if childTable, fkName := d.firstReferencingForeignKeyLocked(name, true); childTable != "" {
+			return nil, fmt.Errorf(
+				"%w: table %q is referenced by foreign key constraint %q on table %q; drop the constraint or use DROP TABLE ... CASCADE",
+				ErrDependentObjects, name, fkName, childTable,
+			)
+		}
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -392,6 +400,30 @@ func (d *database) dropTableLockedContext(
 			ownedSeqMetas[seqName] = seqMeta
 		}
 	}
+	var savedFKs map[string][]foreignKeyMeta
+	if drop.Cascade {
+		for otherName, otherTable := range d.tables {
+			if otherName == name || otherTable == nil || otherTable.meta == nil || len(otherTable.meta.ForeignKeys) == 0 {
+				continue
+			}
+			var remaining []foreignKeyMeta
+			changed := false
+			for i := range otherTable.meta.ForeignKeys {
+				if otherTable.meta.ForeignKeys[i].RefTable == name {
+					changed = true
+					continue
+				}
+				remaining = append(remaining, otherTable.meta.ForeignKeys[i])
+			}
+			if changed {
+				if savedFKs == nil {
+					savedFKs = make(map[string][]foreignKeyMeta)
+				}
+				savedFKs[otherName] = otherTable.meta.ForeignKeys
+				otherTable.meta.ForeignKeys = remaining
+			}
+		}
+	}
 	for _, seqName := range ownedSeqNames {
 		delete(d.catalog.Sequences, seqName)
 	}
@@ -407,6 +439,11 @@ func (d *database) dropTableLockedContext(
 	published, err := d.persistCatalogLocked()
 	if err != nil {
 		if !published {
+			for otherName, prevFKs := range savedFKs {
+				if otherTable := d.tables[otherName]; otherTable != nil && otherTable.meta != nil {
+					otherTable.meta.ForeignKeys = prevFKs
+				}
+			}
 			for seqName, seqMeta := range ownedSeqMetas {
 				d.catalog.Sequences[seqName] = seqMeta
 			}
@@ -626,6 +663,13 @@ func (d *database) createTableLockedContext(
 		Indexes:     uniqueIndexes,
 		Checks:      checkSQLs,
 		Storage:     storage,
+	}
+	if ct := statement.Tree().CreateTable; ct != nil && len(ct.ForeignKeys) > 0 {
+		fks, fkErr := d.buildForeignKeysMetaLocked(definition.Name, meta, ct.ForeignKeys)
+		if fkErr != nil {
+			return nil, fkErr
+		}
+		meta.ForeignKeys = fks
 	}
 	candidate := &table{
 		meta: meta, schema: definition.Schema, primary: primary, primaries: tablePrimaries,
@@ -1284,6 +1328,12 @@ func (c *conn) insertLocked(
 	if err := validateTableUniquePostimages(ctx, t, seeds, nil); err != nil {
 		return nil, err
 	}
+	fkUpsertCascade := conflictUpdate != nil && c.db.hasReferencingForeignKeysLocked(tree.Table)
+	if !fkUpsertCascade {
+		if err := c.db.validateInsertForeignKeysAutocommitLocked(ctx, tree.Table, t, seeds); err != nil {
+			return nil, err
+		}
+	}
 	if returning != nil {
 		if returned == nil {
 			return nil, errors.New("vibedb: internal RETURNING cursor is nil")
@@ -1301,6 +1351,17 @@ func (c *conn) insertLocked(
 			return nil, err
 		}
 		*returned = cursor
+	}
+	if fkUpsertCascade {
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, err
+		}
+		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, tree.Table, t, seeds); handled {
+			if fkErr != nil {
+				return nil, fkErr
+			}
+			return result{affected: int64(len(seeds))}, nil
+		}
 	}
 	if t.collection == nil {
 		if err := contextCheckpoint(ctx); err != nil {
@@ -1533,6 +1594,9 @@ func (c *conn) insertSelectLocked(
 		return nil, err
 	}
 	if err := validateTableUniquePostimages(ctx, t, seeds, nil); err != nil {
+		return nil, err
+	}
+	if err := c.db.validateInsertForeignKeysAutocommitLocked(ctx, tree.Table, t, seeds); err != nil {
 		return nil, err
 	}
 	if returning != nil {
@@ -2830,6 +2894,18 @@ func (c *conn) updateLockedReturning(
 	if t.collection == nil {
 		return result{}, nil
 	}
+	if len(keys) != 0 {
+		fkSeeds := make([]seedDocument, len(keys))
+		for i, k := range keys {
+			fkSeeds[i] = seedDocument{key: k, document: document}
+		}
+		if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, fkSeeds); handled {
+			if fkErr != nil {
+				return nil, fkErr
+			}
+			return result{affected: int64(len(keys))}, nil
+		}
+	}
 	beforeGeneration := t.collection.Generation()
 	var mutationErr error
 	switch len(keys) {
@@ -2959,9 +3035,7 @@ func (c *conn) updateColumnsLockedReturning(
 			if err := c.routeUpdate(statement, args, document); err != nil {
 				return nil, err
 			}
-			newKey, err := documentKey(
-				document, t.meta.PrimaryKey, t.primary, limits.MaxKeyBytes,
-			)
+			newKey, err := tableDocumentKey(t, document, limits.MaxKeyBytes)
 			if err != nil {
 				return nil, err
 			}
@@ -3004,6 +3078,12 @@ func (c *conn) updateColumnsLockedReturning(
 	}
 	if len(seeds) == 0 {
 		return result{}, nil
+	}
+	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, seeds); handled {
+		if fkErr != nil {
+			return nil, fkErr
+		}
+		return result{affected: int64(len(seeds))}, nil
 	}
 	beforeGeneration := t.collection.Generation()
 	mutationErr := putSeedsAtomic(t.collection, seeds)
@@ -3071,6 +3151,12 @@ func (c *conn) deleteLockedReturning(
 	}
 	if t.collection == nil {
 		return result{}, nil
+	}
+	if handled, fkAffected, fkErr := c.commitDeleteWithFKAutocommitLocked(ctx, statement.Collection(), t, keys); handled {
+		if fkErr != nil {
+			return nil, fkErr
+		}
+		return result{affected: fkAffected}, nil
 	}
 	beforeGeneration := t.collection.Generation()
 	affected := len(keys)
@@ -3304,6 +3390,12 @@ func (c *conn) updateFromJoinLockedReturning(
 		*returned = retCur
 	}
 	if t.collection == nil || len(seeds) == 0 {
+		return result{affected: int64(len(seeds))}, nil
+	}
+	if handled, fkErr := c.commitUpdateWithFKAutocommitLocked(ctx, statement.Collection(), t, seeds); handled {
+		if fkErr != nil {
+			return nil, fkErr
+		}
 		return result{affected: int64(len(seeds))}, nil
 	}
 	beforeGeneration := t.collection.Generation()

@@ -87,14 +87,24 @@ type viewMeta struct {
 }
 
 type tableMeta struct {
-	PrimaryKey                 string      `json:"primary_key"`
-	PrimaryKeys                []string    `json:"primary_keys,omitempty"`
-	Schema                     *schemaMeta `json:"schema,omitempty"`
-	Indexes                    []indexMeta `json:"indexes,omitempty"`
-	Checks                     []string    `json:"checks,omitempty"`
-	Storage                    string      `json:"storage,omitempty"`
-	Materialized               bool        `json:"materialized,omitempty"`
-	SealedRecoveryJournalBytes uint64      `json:"sealed_recovery_journal_bytes,omitempty"`
+	PrimaryKey                 string           `json:"primary_key"`
+	PrimaryKeys                []string         `json:"primary_keys,omitempty"`
+	Schema                     *schemaMeta      `json:"schema,omitempty"`
+	Indexes                    []indexMeta      `json:"indexes,omitempty"`
+	Checks                     []string         `json:"checks,omitempty"`
+	ForeignKeys                []foreignKeyMeta `json:"foreign_keys,omitempty"`
+	Storage                    string           `json:"storage,omitempty"`
+	Materialized               bool             `json:"materialized,omitempty"`
+	SealedRecoveryJournalBytes uint64           `json:"sealed_recovery_journal_bytes,omitempty"`
+}
+
+type foreignKeyMeta struct {
+	Name       string   `json:"name"`
+	Columns    []string `json:"columns"`
+	RefTable   string   `json:"ref_table"`
+	RefColumns []string `json:"ref_columns"`
+	OnDelete   string   `json:"on_delete,omitempty"`
+	OnUpdate   string   `json:"on_update,omitempty"`
 }
 
 type schemaMeta struct {
@@ -1863,6 +1873,26 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			}
 			for _, path := range index.Paths {
 				if !add(encodedJSONStringBytes(path) + 64) {
+					return size, catalogSizeError(size)
+				}
+			}
+		}
+		for i := range meta.ForeignKeys {
+			fk := &meta.ForeignKeys[i]
+			part := encodedJSONStringBytes(fk.Name) +
+				encodedJSONStringBytes(fk.RefTable) +
+				encodedJSONStringBytes(fk.OnDelete) +
+				encodedJSONStringBytes(fk.OnUpdate) + 256
+			if !add(part) {
+				return size, catalogSizeError(size)
+			}
+			for _, col := range fk.Columns {
+				if !add(encodedJSONStringBytes(col) + 32) {
+					return size, catalogSizeError(size)
+				}
+			}
+			for _, col := range fk.RefColumns {
+				if !add(encodedJSONStringBytes(col) + 32) {
 					return size, catalogSizeError(size)
 				}
 			}

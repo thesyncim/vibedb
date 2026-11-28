@@ -1711,7 +1711,11 @@ func (t *tx) execMutationCore(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	t.applyResolvedMutations(state, staged)
+	if handled, err := t.commitTxStagedWithFK(ctx, tableName, state, staged); err != nil {
+		return nil, err
+	} else if !handled {
+		t.applyResolvedMutations(state, staged)
+	}
 	return result{affected: int64(len(staged))}, nil
 }
 
@@ -2477,6 +2481,9 @@ func (t *tx) Commit() error {
 		); err != nil {
 			return err
 		}
+	}
+	if err := t.validateForeignKeysAtCommitLocked(dirty); err != nil {
+		return err
 	}
 
 	if len(dirty) == 1 && t.distributedTarget == nil {

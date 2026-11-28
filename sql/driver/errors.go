@@ -56,6 +56,20 @@ var (
 	// adapters can retain the violated secondary-index identity while mapping
 	// both errors to SQLSTATE 23505.
 	ErrUniqueConstraint = errors.New("vibedb: unique index constraint violation")
+	// ErrForeignKeyViolation reports an INSERT, UPDATE, DELETE, or ALTER TABLE
+	// ADD FOREIGN KEY that violates a referential integrity constraint
+	// (PostgreSQL SQLSTATE 23503).
+	ErrForeignKeyViolation = errors.New("vibedb: foreign key constraint violation")
+	// ErrInvalidForeignKey reports a CREATE TABLE or ALTER TABLE ADD FOREIGN KEY
+	// whose referenced columns do not match a PRIMARY KEY or UNIQUE constraint
+	// or have mismatched column counts (PostgreSQL SQLSTATE 42830).
+	ErrInvalidForeignKey = errors.New("vibedb: invalid foreign key definition")
+	// ErrConstraintNotFound reports ALTER TABLE DROP CONSTRAINT naming a
+	// constraint absent from the table (PostgreSQL SQLSTATE 42704).
+	ErrConstraintNotFound = errors.New("vibedb: constraint does not exist")
+	// ErrConstraintExists reports CREATE TABLE or ALTER TABLE ADD CONSTRAINT
+	// naming a constraint that already exists on the table (PostgreSQL SQLSTATE 42710).
+	ErrConstraintExists = errors.New("vibedb: constraint already exists")
 	// ErrUpsertCardinality reports an ON CONFLICT DO UPDATE candidate batch
 	// whose canonical primary key occurs more than once. Updating the same row
 	// twice in one statement is order-dependent, so the complete statement is

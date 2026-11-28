@@ -53,7 +53,8 @@ var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
 
 var (
 	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences")
-	tableMetaFields          = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks")
+	tableMetaFields          = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys")
+	foreignKeyMetaFields     = vibejson.MakeFieldSet("name", "columns", "ref_table", "ref_columns", "on_delete", "on_update")
 	viewMetaFields           = vibejson.MakeFieldSet("query", "columns", "outputs", "view_dependencies", "table_dependencies")
 	sequenceMetaFields       = vibejson.MakeFieldSet("increment", "min_value", "max_value", "start", "cache", "cycle", "is_called", "persisted_value", "generation", "owner_table", "owner_column", "data_type")
 	schemaMetaFields         = vibejson.MakeFieldSet("root", "fields")
@@ -443,6 +444,32 @@ func appendTableMeta(w vibejson.TrustedAppender, m tableMeta) vibejson.TrustedAp
 		w = w.RawUnchecked(`,"checks":`)
 		w = appendStringArray(w, m.Checks)
 	}
+	if len(m.ForeignKeys) != 0 {
+		w = w.RawUnchecked(`,"foreign_keys":[`)
+		for i := range m.ForeignKeys {
+			if i != 0 {
+				w = w.RawByteUnchecked(',')
+			}
+			w = appendForeignKeyMeta(w, m.ForeignKeys[i])
+		}
+		w = w.RawByteUnchecked(']')
+	}
+	return w.RawByteUnchecked('}')
+}
+
+func appendForeignKeyMeta(w vibejson.TrustedAppender, fk foreignKeyMeta) vibejson.TrustedAppender {
+	w = w.RawUnchecked(`{"name":`).String(fk.Name).
+		RawUnchecked(`,"columns":`)
+	w = appendStringArray(w, fk.Columns)
+	w = w.RawUnchecked(`,"ref_table":`).String(fk.RefTable).
+		RawUnchecked(`,"ref_columns":`)
+	w = appendStringArray(w, fk.RefColumns)
+	if fk.OnDelete != "" {
+		w = w.RawUnchecked(`,"on_delete":`).String(fk.OnDelete)
+	}
+	if fk.OnUpdate != "" {
+		w = w.RawUnchecked(`,"on_update":`).String(fk.OnUpdate)
+	}
 	return w.RawByteUnchecked('}')
 }
 
@@ -823,6 +850,85 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 			err = decodeStringListVibe(c, &decoded.PrimaryKeys, 4, "primary keys")
 		case 7:
 			err = decodeStringListVibe(c, &decoded.Checks, 64, "check constraints")
+		case 8:
+			err = decodeForeignKeyListVibe(c, &decoded.ForeignKeys)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	*dst = decoded
+	return nil
+}
+
+func decodeForeignKeyListVibe(c *vibejson.DecodeCursor, dst *[]foreignKeyMeta) error {
+	null, err := c.Null()
+	if err != nil {
+		return err
+	}
+	if null {
+		*dst = nil
+		return nil
+	}
+	if err := c.BeginArray("foreign keys"); err != nil {
+		return errors.New("vibedb: SQL catalog foreign_keys must be a JSON array")
+	}
+	var out []foreignKeyMeta
+	for first := true; ; first = false {
+		ok, err := c.NextElement(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		if len(out) >= 128 {
+			return errors.New("vibedb: SQL catalog foreign key count exceeds bound")
+		}
+		var fk foreignKeyMeta
+		if err := decodeForeignKeyMetaVibe(c, &fk); err != nil {
+			return err
+		}
+		out = append(out, fk)
+	}
+	*dst = out
+	return nil
+}
+
+func decodeForeignKeyMetaVibe(c *vibejson.DecodeCursor, dst *foreignKeyMeta) error {
+	if err := c.BeginObject("foreign key metadata"); err != nil {
+		return errors.New("vibedb: SQL catalog foreign key metadata must be a JSON object")
+	}
+	var decoded foreignKeyMeta
+	var seen uint64
+	for first := true; ; first = false {
+		name, ok, err := c.NextField(first)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		index, known := foreignKeyMetaFields.Lookup(name, true)
+		if !known {
+			return unknownCatalogMember("foreign key metadata", name)
+		}
+		if err := markCatalogField(&seen, index, "foreign key metadata", name); err != nil {
+			return err
+		}
+		switch index {
+		case 0:
+			err = decodeBoundedCatalogString(c, &decoded.Name, maxCatalogTableNameBytes, "foreign key name")
+		case 1:
+			err = decodeStringListVibe(c, &decoded.Columns, 16, "foreign key columns")
+		case 2:
+			err = decodeBoundedCatalogString(c, &decoded.RefTable, maxCatalogTableNameBytes, "foreign key ref_table")
+		case 3:
+			err = decodeStringListVibe(c, &decoded.RefColumns, 16, "foreign key ref_columns")
+		case 4:
+			err = decodeBoundedCatalogString(c, &decoded.OnDelete, 32, "foreign key on_delete")
+		case 5:
+			err = decodeBoundedCatalogString(c, &decoded.OnUpdate, 32, "foreign key on_update")
 		}
 		if err != nil {
 			return err
