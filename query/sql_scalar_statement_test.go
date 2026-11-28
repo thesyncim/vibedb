@@ -3,8 +3,11 @@ package query
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/store"
 )
 
 func TestSQLScalarNodeProgramObservesCancellation(t *testing.T) {
@@ -340,5 +343,296 @@ func TestSQLScalarFilteredOrderedConcurrentStatements(t *testing.T) {
 	close(errorsOut)
 	for err := range errorsOut {
 		t.Fatal(err)
+	}
+}
+
+func TestSQLScalarInt64FastPathAndOverflowFallback(t *testing.T) {
+	segment := mustSegment(t,
+		`{"id":1,"a":9223372036854775807,"b":1,"c":-9223372036854775808,"d":10000000000,"e":7,"f":3}`,
+		`{"id":2,"a":10,"b":20,"c":-5,"d":3,"e":null,"f":4}`,
+	)
+
+	tests := []struct {
+		name string
+		sql  string
+		row0 string
+		row1 string
+	}{
+		{"add_overflow", `SELECT a + b FROM docs`, `9.223372036854775808e18`, `3e1`},
+		{"sub_overflow", `SELECT c - b FROM docs`, `-9.223372036854775809e18`, `-2.5e1`},
+		{"neg_min_int64", `SELECT -c FROM docs`, `9.223372036854775808e18`, `5`},
+		{"mul_min_int64_neg1", `SELECT c * -1 FROM docs`, `9.223372036854775808e18`, `5`},
+		{"mul_overflow_max", `SELECT a * 2 FROM docs`, `1.8446744073709551614e19`, `2e1`},
+		{"mul_overflow_pow10", `SELECT d * d FROM docs`, `1e20`, `9`},
+		{"overflow_then_back", `SELECT (a + b) - 1 FROM docs`, `9.223372036854775807e18`, `2.9e1`},
+		{"mixed_int_and_decimal", `SELECT (f * 2) + 0.5 FROM docs`, `6.5`, `8.5`},
+		{"mixed_decimal_and_int", `SELECT 0.25 + (f + 1) FROM docs`, `4.25`, `5.25`},
+		{"int_then_div", `SELECT (f + 1) / 2 FROM docs`, `2`, `2.5`},
+		{"int_then_mod", `SELECT (f * 3) % 4 FROM docs`, `1`, `0`},
+		{"null_propagation", `SELECT e + f FROM docs`, `1e1`, `null`},
+		{"cast_text_from_int_expr", `SELECT CAST(f * 10 + 2 AS TEXT) FROM docs`, `"3.2e1"`, `"4.2e1"`},
+		{"cast_numeric_from_int_expr", `SELECT CAST(f + 5 AS NUMERIC) FROM docs`, `8`, `9`},
+		{"func_abs_from_int_expr", `SELECT ABS(f - 10) FROM docs`, `7`, `6`},
+		{"coalesce_from_int_expr", `SELECT COALESCE(e + 1, f * 2) FROM docs`, `8`, `8`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := PrepareStatement(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stmt.Release()
+			var exec Exec
+			defer exec.Release()
+			cur, err := stmt.RunInto(&exec, FromSegment(segment), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cur.Next() {
+				t.Fatal("missing row 0")
+			}
+			if got := string(cur.Cell(0).JSON()); compareNumberOrJSON(got, tc.row0) != 0 {
+				t.Fatalf("row 0 = %s, want %s", got, tc.row0)
+			}
+			if !cur.Next() {
+				t.Fatal("missing row 1")
+			}
+			if got := string(cur.Cell(0).JSON()); compareNumberOrJSON(got, tc.row1) != 0 {
+				t.Fatalf("row 1 = %s, want %s", got, tc.row1)
+			}
+			if cur.Next() {
+				t.Fatal("unexpected row 2")
+			}
+		})
+	}
+
+	// Verify Int64() accessor works on computed int64 outputs.
+	stmt, err := PrepareStatement(`SELECT id + f * 10 FROM docs WHERE id = 2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+	var exec Exec
+	defer exec.Release()
+	cur, err := stmt.RunInto(&exec, FromSegment(segment), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cur.Next() {
+		t.Fatal("missing row")
+	}
+	if v, ok := cur.Cell(0).Int64(); !ok || v != 42 {
+		t.Fatalf("Int64() = (%d, %t), want (42, true)", v, ok)
+	}
+	if got := string(appendInt64ScalarDecimal(nil, math.MinInt64)); got != "-9.223372036854775808e18" {
+		t.Fatalf("appendInt64ScalarDecimal(MinInt64) = %s", got)
+	}
+}
+
+func TestSQLScalarDirectNativeIntCastAndConcatFormatting(t *testing.T) {
+	// Native integer cells (such as COUNT(*), where cellInteger is set and
+	// cell.raw is nil) must materialize as plain base-10 integers ("12"),
+	// not scientific notation ("1.2e1"), when passed to CAST or CONCAT.
+	docs := make([]string, 12)
+	for i := range docs {
+		docs[i] = fmt.Sprintf(`{"g":"a","n":%d}`, i+1)
+	}
+	segment := mustSegment(t, docs...)
+
+	tests := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"cast_count_text", `SELECT CAST(COUNT(*) AS TEXT) FROM docs`, `"12"`},
+		{"cast_unary_plus_count_text", `SELECT CAST(+COUNT(*) AS TEXT) FROM docs`, `"12"`},
+		{"concat_count", `SELECT CONCAT(COUNT(*), ' items') FROM docs`, `"12 items"`},
+		{"cast_grouped_count_text", `SELECT CAST(COUNT(*) AS TEXT) FROM docs GROUP BY g`, `"12"`},
+		{"cast_sum_int_text", `SELECT CAST(SUM(n) AS TEXT) FROM docs`, `"78"`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := PrepareStatement(tc.sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stmt.Release()
+			var exec Exec
+			defer exec.Release()
+			cur, err := stmt.RunInto(&exec, FromSegment(segment), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cur.Next() {
+				t.Fatal("missing row 0")
+			}
+			if got := string(cur.Cell(0).JSON()); got != tc.want {
+				t.Fatalf("got %s, want %s", got, tc.want)
+			}
+			if cur.Next() {
+				t.Fatal("unexpected extra row")
+			}
+		})
+	}
+}
+
+func compareNumberOrJSON(got, want string) int {
+	if got == want {
+		return 0
+	}
+	if len(got) > 0 && len(want) > 0 &&
+		(got[0] == '-' || (got[0] >= '0' && got[0] <= '9')) &&
+		(want[0] == '-' || (want[0] >= '0' && want[0] <= '9')) {
+		return compareNumberBytes([]byte(got), []byte(want))
+	}
+	return 1
+}
+
+func TestSQLScalarSinglePassPredicateLimitOffsetAndErrors(t *testing.T) {
+	// Row 1 (x=0) would divide by zero in projection if not filtered out.
+	// Row 2 (x=0, flag=1) would divide by zero if not skipped by OFFSET.
+	// Row 5 (x=0, flag=1) would divide by zero if LIMIT didn't stop early.
+	segment := mustSegment(t,
+		`{"id":1,"flag":0,"x":0}`,
+		`{"id":2,"flag":1,"x":0}`,
+		`{"id":3,"flag":1,"x":2}`,
+		`{"id":4,"flag":1,"x":4}`,
+		`{"id":5,"flag":1,"x":0}`,
+	)
+
+	stmt, err := PrepareStatement(`SELECT id, 8 / x AS q FROM docs WHERE flag + 0 = 1 LIMIT 2 OFFSET 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Release()
+	var exec Exec
+	defer exec.Release()
+	cur, err := stmt.RunInto(&exec, FromSegment(segment), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := [][2]string{{`3`, `4`}, {`4`, `2`}}
+	for i, w := range want {
+		if !cur.Next() {
+			t.Fatalf("missing row %d", i)
+		}
+		if got0, got1 := string(cur.Cell(0).JSON()), string(cur.Cell(1).JSON()); got0 != w[0] || got1 != w[1] {
+			t.Fatalf("row %d = (%s, %s), want (%s, %s)", i, got0, got1, w[0], w[1])
+		}
+	}
+	if cur.Next() {
+		t.Fatal("unexpected extra row")
+	}
+
+	// LIMIT 0 must not evaluate predicates or projections.
+	limitZero, err := PrepareStatement(`SELECT 1 / x FROM docs WHERE 1 / x > 0 LIMIT 0`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer limitZero.Release()
+	cur, err = limitZero.RunInto(&exec, FromSegment(segment), nil)
+	if err != nil {
+		t.Fatalf("LIMIT 0 error: %v", err)
+	}
+	if cur.Next() {
+		t.Fatal("LIMIT 0 returned a row")
+	}
+
+	// No-predicate path with OFFSET > inputRows and with LIMIT.
+	noPred, err := PrepareStatement(`SELECT id + 1 FROM docs LIMIT 2 OFFSET 2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer noPred.Release()
+	cur, err = noPred.RunInto(&exec, FromSegment(segment), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantVal := range []int64{4, 5} {
+		if !cur.Next() {
+			t.Fatalf("missing row for %d", wantVal)
+		}
+		if v, ok := cur.Cell(0).Int64(); !ok || v != wantVal {
+			t.Fatalf("got (%d, %t), want (%d, true)", v, ok, wantVal)
+		}
+	}
+	if cur.Next() {
+		t.Fatal("unexpected extra row")
+	}
+
+	// Reuse across segments of varying sizes (checks r.sel reset and no stale cells).
+	segSmall := mustSegment(t, `{"id":10,"flag":1,"x":2}`)
+	segEmpty := mustSegment(t, `{"id":20,"flag":0,"x":2}`)
+	reuseStmt, err := PrepareStatement(`SELECT id + x FROM docs WHERE flag + 0 = 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reuseStmt.Release()
+	var reuseExec Exec
+	defer reuseExec.Release()
+	for _, tc := range []struct {
+		seg  *store.Segment
+		want int
+	}{
+		{segment, 4},
+		{segSmall, 1},
+		{segEmpty, 0},
+		{segment, 4},
+	} {
+		c, runErr := reuseStmt.RunInto(&reuseExec, FromSegment(tc.seg), nil)
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+		count := 0
+		for c.Next() {
+			count++
+		}
+		if count != tc.want {
+			t.Fatalf("count = %d, want %d", count, tc.want)
+		}
+	}
+}
+
+func BenchmarkSQLScalarFilterAndArithmetic10k(b *testing.B) {
+	const numRows = 10_000
+	seg := &store.Segment{}
+	for i := range numRows {
+		doc := fmt.Appendf(nil, `{"a":%d,"b":%d,"c":%d}`, i, i%100, (i%7)+1)
+		if _, err := seg.Append(doc); err != nil {
+			b.Fatal(err)
+		}
+	}
+	stmt, err := PrepareStatement(`SELECT a + b * c AS total FROM docs WHERE a + b >= 5000 AND c > 2`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer stmt.Release()
+
+	var exec Exec
+	defer exec.Release()
+	cur, err := stmt.RunInto(&exec, FromSegment(seg), nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	wantRows := 0
+	for cur.Next() {
+		wantRows++
+	}
+	if wantRows == 0 {
+		b.Fatal("expected matching rows")
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		cur, err = stmt.RunInto(&exec, FromSegment(seg), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if exec.Result.RowCount != wantRows {
+			b.Fatalf("RowCount = %d, want %d", exec.Result.RowCount, wantRows)
+		}
 	}
 }
