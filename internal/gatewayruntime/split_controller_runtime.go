@@ -179,15 +179,32 @@ func runServingSplitControllerWithLease(
 ) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var highestEpoch uint64
 	runServingSplitControllerLoop(ctx, func(ctx context.Context) (splitcontroller.ControllerPass, error) {
+		passCtx := ctx
+		var leaseEpoch uint64
 		if elector != nil {
-			if _, ok := elector.Lease(); !ok {
+			epoch, ok := elector.Lease()
+			if !ok {
 				return splitcontroller.ControllerPass{}, nil
 			}
+			if highestEpoch != 0 {
+				if err := controllerlease.Guard(epoch, highestEpoch); err != nil {
+					return splitcontroller.ControllerPass{}, err
+				}
+			}
+			highestEpoch = epoch
+			leaseEpoch = epoch
+			passCtx = controllerlease.WithEpoch(ctx, epoch)
 		}
 		started := time.Now()
-		pass, err := splitcontroller.RunDirectControllerPass(ctx, directory, controller)
-		gatewayControllerMetricsFromContext(ctx).observeSplit(pass, err, time.Since(started))
+		pass, err := splitcontroller.RunDirectControllerPass(passCtx, directory, controller)
+		if err == nil && elector != nil {
+			if verifyErr := elector.VerifyEpoch(leaseEpoch); verifyErr != nil {
+				err = verifyErr
+			}
+		}
+		gatewayControllerMetricsFromContext(passCtx).observeSplit(pass, err, time.Since(started))
 		return pass, err
 	}, func(ctx context.Context) bool {
 		select {

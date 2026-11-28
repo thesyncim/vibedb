@@ -452,7 +452,7 @@ type rf3ReadAuthorityGroupMember struct {
 
 type rf3ReadAuthorityCacheValue struct {
 	incarnation uint64
-	seen        time.Time
+	seen        time.Duration
 }
 
 type rf3ReadAuthorityProbeConnection struct {
@@ -486,10 +486,14 @@ type rf3ReadAuthorityIncarnationCache struct {
 	nextGeneration uint64
 	closed         bool
 	connections    map[rafttransport.NodeID]*rf3ReadAuthorityProbeConnection
-	profile        *rafttransport.PeerTLS
-	authority      serviceauthz.Authority
-	ttl            time.Duration
-	cursors        map[rafttransport.NodeID]uint32
+	profile          *rafttransport.PeerTLS
+	authority        serviceauthz.Authority
+	ttl              time.Duration
+	clock            *raftauthority.CheckedClock
+	defaultClockOnce sync.Once
+	defaultClock     *raftauthority.CheckedClock
+	defaultClockErr  error
+	cursors          map[rafttransport.NodeID]uint32
 	// probeOverride is test-only dependency injection. Production leaves it
 	// nil, which selects the authenticated ReplicatedProbe implementation.
 	probeOverride func(context.Context, rf3ReadAuthorityProbeTarget) bool
@@ -530,6 +534,10 @@ func newRF3ReadAuthorityCache(
 		len(groups) == 0 || len(groups) != len(runtimes) {
 		return nil, errRF3ReadAuthority
 	}
+	clock, err := newRF3ReadAuthorityClock()
+	if err != nil {
+		return nil, err
+	}
 	cache := &rf3ReadAuthorityIncarnationCache{
 		values:        make(map[rf3ReadAuthorityCacheKey]rf3ReadAuthorityCacheValue),
 		targets:       make(map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityProbeTarget),
@@ -542,6 +550,7 @@ func newRF3ReadAuthorityCache(
 		profile:       profile,
 		authority:     serviceauthz.Authority{Node: profile.LocalIdentity().Node, Generation: authPolicy.Generation()},
 		ttl:           rf3ReadAuthorityCacheTTL,
+		clock:         clock,
 	}
 	registrations := make([]rf3ReadAuthorityGroupTargets, 0, len(groups))
 	for index := range groups {
@@ -740,7 +749,10 @@ func (cache *rf3ReadAuthorityIncarnationCache) RegisterGroups(
 		cache.groups = make(map[raftmember.GroupKey]uint64)
 	}
 	cache.nodeAddresses = nodeAddresses
-	now := time.Now()
+	now, clockErr := cache.elapsedNow()
+	if clockErr != nil {
+		return nil, clockErr
+	}
 	for index, group := range groups {
 		registration := registrations[index]
 		cache.registrations[registration.generation] = registration
@@ -842,8 +854,42 @@ func (cache *rf3ReadAuthorityIncarnationCache) UnregisterGroups(
 	return nil
 }
 
+type rf3FallbackMonotonicClock struct {
+	origin time.Time
+}
+
+func (c rf3FallbackMonotonicClock) Now() (time.Duration, error) {
+	return time.Since(c.origin), nil
+}
+
+func (cache *rf3ReadAuthorityIncarnationCache) elapsedNow() (time.Duration, error) {
+	if cache == nil {
+		return 0, errRF3ReadAuthority
+	}
+	clock := cache.clock
+	if clock == nil {
+		cache.defaultClockOnce.Do(func() {
+			clock, err := newRF3ReadAuthorityClock()
+			if errors.Is(err, raftauthority.ErrClockUnavailable) {
+				// Direct struct-literal unit tests on non-Linux hosts leave
+				// cache.clock nil; production construction in
+				// newRF3ReadAuthorityCache strictly requires a qualified
+				// CLOCK_BOOTTIME CheckedClock and fails closed if unavailable.
+				clock = raftauthority.NewCheckedClock(rf3FallbackMonotonicClock{origin: time.Now()})
+				err = nil
+			}
+			cache.defaultClock, cache.defaultClockErr = clock, err
+		})
+		if cache.defaultClockErr != nil {
+			return 0, cache.defaultClockErr
+		}
+		clock = cache.defaultClock
+	}
+	return clock.Now()
+}
+
 func (cache *rf3ReadAuthorityIncarnationCache) putValueLocked(
-	key rf3ReadAuthorityCacheKey, incarnation uint64, seen time.Time,
+	key rf3ReadAuthorityCacheKey, incarnation uint64, seen time.Duration,
 ) {
 	if incarnation == 0 {
 		return
@@ -866,6 +912,10 @@ func (cache *rf3ReadAuthorityIncarnationCache) putProbe(
 	if cache == nil || incarnation == 0 {
 		return false
 	}
+	now, err := cache.elapsedNow()
+	if err != nil {
+		return false
+	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.closed {
@@ -875,7 +925,7 @@ func (cache *rf3ReadAuthorityIncarnationCache) putProbe(
 	if !ok || current != target {
 		return false
 	}
-	cache.putValueLocked(target.key, incarnation, time.Now())
+	cache.putValueLocked(target.key, incarnation, now)
 	return true
 }
 
@@ -895,7 +945,11 @@ func (cache *rf3ReadAuthorityIncarnationCache) Lookup(group raftmember.GroupKey,
 	if !ok || value.incarnation == 0 {
 		return 0, false, nil
 	}
-	age := time.Since(value.seen)
+	now, err := cache.elapsedNow()
+	if err != nil {
+		return 0, false, err
+	}
+	age := now - value.seen
 	if age < 0 || age > cache.ttl {
 		return 0, false, nil
 	}

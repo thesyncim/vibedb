@@ -163,6 +163,17 @@ func TestControllerRetainedStateIsFixedAndBounded(t *testing.T) {
 	}
 }
 
+func TestDefaultPolicyAllowsParallelDisjointOperations(t *testing.T) {
+	policy := DefaultPolicy()
+	if policy.Split.MaxBatch < 8 || policy.Split.MaxPerDistribution < 4 || policy.Move.MaxMoves < 8 {
+		t.Fatalf("DefaultPolicy() still serialized: Split=(MaxBatch=%d, MaxPerDistribution=%d) Move=(MaxMoves=%d)",
+			policy.Split.MaxBatch, policy.Split.MaxPerDistribution, policy.Move.MaxMoves)
+	}
+	if policy.Move.MaxMovesPerSourceNode == 0 || policy.Move.MaxMovesPerTargetNode == 0 {
+		t.Fatalf("DefaultPolicy() missing per-node move bounds: %+v", policy.Move)
+	}
+}
+
 func hotPolicy() Policy {
 	policy := DefaultPolicy()
 	policy.Tracker = autosplit.TrackerPolicy{WindowCount: 2, RequiredWindows: 2,

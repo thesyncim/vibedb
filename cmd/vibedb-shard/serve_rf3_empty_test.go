@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -39,9 +40,11 @@ func TestRF3EmptyTransportRegistrySupportsEveryTransitioningGroup(t *testing.T) 
 				}
 			}
 			for index := 0; index <= maxRF3ManifestGroups; index++ {
+				var groupID [16]byte
+				binary.BigEndian.PutUint32(groupID[:4], uint32(index+1))
 				group := raftmember.GroupKey{
 					ClusterID: domain.ClusterID, ClusterIncarnation: domain.ClusterIncarnation,
-					TopologyRecoveryEpoch: 1, ShardIncarnation: [16]byte{3}, GroupID: [16]byte{byte(index + 1)},
+					TopologyRecoveryEpoch: 1, ShardIncarnation: [16]byte{3}, GroupID: groupID,
 				}
 				roster := make([]rafttransport.Member, rf3ManifestMembers+1)
 				for member := range roster {

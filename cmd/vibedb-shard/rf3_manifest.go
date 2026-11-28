@@ -24,10 +24,10 @@ import (
 )
 
 const (
-	maxRF3ManifestBytes       = 4 << 20
+	maxRF3ManifestBytes       = 16 << 20
 	maxRF3ManifestStringBytes = 4 << 10
 	rf3ManifestMembers        = 3
-	maxRF3ManifestGroups      = 64
+	maxRF3ManifestGroups      = 4096
 )
 
 var errInvalidRF3Manifest = errors.New("vibedb-shard: invalid RF3 manifest")

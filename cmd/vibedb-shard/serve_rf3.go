@@ -63,9 +63,19 @@ const (
 	// bundle until its authenticated drain completes. Keep artifact and journal
 	// cardinality equal; a smaller artifact directory would reject valid DDL
 	// while the bounded durable operation journal still had capacity.
-	rf3SchemaInstallArtifacts = rf3SchemaInstallRecords
-	rf3SchemaInstallDiskBytes = 1 << 30
+	rf3SchemaInstallArtifacts   = rf3SchemaInstallRecords
+	rf3SchemaInstallDiskBytes   = 1 << 30
+	rf3MinInboundStreams        = 256
+	rf3MinTransportGlobalFrames = 4096
+	rf3ControlMaxConnections    = 256
+	rf3ControlMaxHandshakes     = 32
+	rf3NativeMaxConnections     = 512
+	rf3NativeMaxHandshakes      = 64
 )
+
+func rf3MaxInboundStreams(remotePeerCount int) int {
+	return min(max(rf3MinInboundStreams, remotePeerCount*2), raftservice.AbsoluteMaxInboundPeerStreams)
+}
 
 // A variable keeps the production default immutable in behavior while letting
 // the external command qualification compress ten-minute maintenance windows
@@ -840,7 +850,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	}
 	peer, err := raftservice.NewAuthenticatedExecutionPeerRuntime(raftservice.AuthenticatedExecutionPeerOptions{
 		Registry: transportRegistry, TLS: profile, Dial: rf3RegistryPeerDialer(transportRegistry), Listener: peerListener,
-		HandshakeDeadline: deadline, MaxInboundStreams: 8,
+		HandshakeDeadline: deadline, MaxInboundStreams: rf3MaxInboundStreams(len(remoteNodes)),
 		Execution: raftservice.ExecutionOptions{
 			Registry: servingRegistry, Lanes: lanes,
 			Members:                    identities,
@@ -1298,7 +1308,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	controlDone := make(chan error, 1)
 	go func() {
 		controlDone <- controlTLS.Serve(controlCtx, controlAdmission, servicetls.Limits{
-			MaxConnections: 32, MaxHandshakes: 8, HandshakeDeadline: deadline,
+			MaxConnections: rf3ControlMaxConnections, MaxHandshakes: rf3ControlMaxHandshakes, HandshakeDeadline: deadline,
 		}, func(ctx context.Context, connection rafttransport.PeerConnection) {
 			if err := controlMux.Serve(ctx, connection); err != nil && ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "RF3 control request failed: %v\n", err)
@@ -1331,7 +1341,8 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		nativeAddress = nativeListener.Addr().String()
 		go func() {
 			nativeDone <- server.ServeAuthenticated(
-				nativeCtx, nativeAdmission, nativeTLS, deadline, 64, 16,
+				nativeCtx, nativeAdmission, nativeTLS, deadline,
+				rf3NativeMaxConnections, rf3NativeMaxHandshakes,
 			)
 		}()
 	}
@@ -2277,10 +2288,21 @@ func rf3CurrentFenceMatchesProfile(
 }
 
 func rf3RegistryLimitsForGroups(groups int) raftserve.Limits {
+	maxIdentitiesByBytes := int(raftserve.AbsoluteMaxRetainedCompletionBytes / int64(replicatedstate.MaxCompletionEnvelopeBytes))
+	identities := min(32*groups, raftserve.AbsoluteMaxOutstandingIdentities, maxIdentitiesByBytes)
+	attempts := min(max(64*groups, identities), raftserve.AbsoluteMaxOutstandingAttempts)
+	waiters := min(max(64*groups, identities), raftserve.AbsoluteMaxWaiters)
+	retainedBytes := min(
+		int64(identities)*int64(replicatedstate.MaxCompletionEnvelopeBytes),
+		raftserve.AbsoluteMaxRetainedCompletionBytes,
+	)
 	return raftserve.Limits{
-		MaxGroups: groups, MaxOutstandingIdentities: 32 * groups,
-		MaxOutstandingAttempts: 64 * groups, MaxWaiters: 64 * groups, MaxAttemptsPerIdentity: 4,
-		MaxRetainedCompletionBytes: int64(32*groups) * int64(replicatedstate.MaxCompletionEnvelopeBytes),
+		MaxGroups:                  groups,
+		MaxOutstandingIdentities:   identities,
+		MaxOutstandingAttempts:     attempts,
+		MaxWaiters:                 waiters,
+		MaxAttemptsPerIdentity:     4,
+		MaxRetainedCompletionBytes: retainedBytes,
 	}
 }
 
@@ -2315,12 +2337,15 @@ func rf3TransportOptions(
 			// follower can retain one without making a valid proposal fatal.
 			PerPeerFrames: 32, PerPeerBytes: 32 << 20,
 			// Frame slots cover each distinct remote, including enrolled
-			// learners and multigroup rosters. The shared byte admission
-			// ceiling stays fixed; more peers do not multiply payload memory.
-			// Queues are allocated on authorized sends after durable role
-			// recovery. Historical bootstrap/enrollment identities reserve no
-			// slots; queues with no current group participants are reclaimed.
-			GlobalFrames: max(96, 32*len(peers)), GlobalBytes: 64 << 20,
+			// learners, multigroup rosters, and dynamic cluster scale-out
+			// (at least rf3MinTransportGlobalFrames / PerPeerFrames = 128 peers
+			// before startup roster growth). The shared byte admission ceiling
+			// stays fixed; more peers do not multiply payload memory. Queues
+			// are allocated on authorized sends after durable role recovery.
+			// Historical bootstrap/enrollment identities reserve no slots;
+			// queues with no current group participants are reclaimed.
+			GlobalFrames: min(rafttransport.AbsoluteMaxQueuedFrames, max(rf3MinTransportGlobalFrames, 32*len(peers))),
+			GlobalBytes:  64 << 20,
 		},
 		Coalesce: rafttransport.CoalesceLimits{
 			MaxFrames: 8,

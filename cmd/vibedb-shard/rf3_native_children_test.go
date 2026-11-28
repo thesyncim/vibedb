@@ -143,9 +143,22 @@ func TestRF3NativeChildRequiresCurrentVoterRegistry(t *testing.T) {
 func TestRF3NativeChildCapacityAndConcurrentSnapshots(t *testing.T) {
 	registry, _, _, states := nativeAuthorityFixture(t, maxRF3ManifestGroups)
 	inventory := testRF3AdoptedInventory(t)
-	if err := inventory.recordNativeChild(testRF3AdoptedEntry(1), rf3AdoptedRuntime{identity: states[1].Identity}); err != nil {
+	limit := maxRF3ManifestGroups - len(inventory.manifest.groupBundles())
+	const tailSteps = 8
+	seedCount := limit - tailSteps
+	seeded := new([maxRF3ManifestGroups]rf3AdoptedGroupEntry)
+	seededRuntimes := make(map[raftmember.GroupKey]rf3AdoptedRuntime, seedCount)
+	seededSnapshot := make(rf3NativeChildren, seedCount)
+	for index := 1; index <= seedCount; index++ {
+		seeded[index-1] = testRF3AdoptedEntry(index)
+		seededRuntimes[states[index].Identity.Group] = rf3AdoptedRuntime{identity: states[index].Identity}
+		seededSnapshot[states[index].Identity.Group] = states[index].Identity
+	}
+	if err := inventory.save(seeded); err != nil {
 		t.Fatal(err)
 	}
+	inventory.runtimes = seededRuntimes
+	inventory.nativeChildren.Store(&seededSnapshot)
 	var readers sync.WaitGroup
 	for reader := 0; reader < 4; reader++ {
 		readers.Add(1)
@@ -159,15 +172,14 @@ func TestRF3NativeChildCapacityAndConcurrentSnapshots(t *testing.T) {
 			}
 		}()
 	}
-	limit := maxRF3ManifestGroups - len(inventory.manifest.groupBundles())
-	for index := 2; index <= limit; index++ {
-		if err := inventory.recordNativeChild(testRF3AdoptedEntry(byte(index)), rf3AdoptedRuntime{identity: states[index].Identity}); err != nil {
+	for index := seedCount + 1; index <= limit; index++ {
+		if err := inventory.recordNativeChild(testRF3AdoptedEntry(index), rf3AdoptedRuntime{identity: states[index].Identity}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	readers.Wait()
 	before := inventory.nativeChildren.Load()
-	if err := inventory.recordNativeChild(testRF3AdoptedEntry(byte(limit+1)), rf3AdoptedRuntime{identity: states[limit+1].Identity}); err == nil {
+	if err := inventory.recordNativeChild(testRF3AdoptedEntry(limit+1), rf3AdoptedRuntime{identity: states[limit+1].Identity}); err == nil {
 		t.Fatal("native child capacity exceeded")
 	}
 	if len(*before) != limit || inventory.nativeChildren.Load() != before || inventory.liveCount() != limit {

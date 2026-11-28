@@ -12,7 +12,7 @@ import (
 
 var errInvalidBootstrapRF3Manifest = errors.New("vibedb-shard: invalid RF3 bootstrap manifest")
 
-const maxBootstrapRF3ManifestGroups = 64
+const maxBootstrapRF3ManifestGroups = maxRF3ManifestGroups
 
 type bootstrapRF3Manifest struct {
 	MemberManifest        string

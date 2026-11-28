@@ -16,7 +16,7 @@ type RouteLimits struct {
 // bounded, never unlimited, so a zero-value policy fails closed.
 const (
 	DefaultMaxCandidateMappings = 256
-	DefaultMaxTargetShards      = 64
+	DefaultMaxTargetShards      = 4096
 )
 
 // withDefaults returns the limits with every non-positive field replaced by its

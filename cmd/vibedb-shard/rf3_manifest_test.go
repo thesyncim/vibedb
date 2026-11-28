@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -611,5 +612,113 @@ func TestRF3GroupedManifestKeepsEmptyNodeExplicit(t *testing.T) {
 	legacy := rf3Manifest{}
 	if got := legacy.groupBundles(); len(got) != 1 {
 		t.Fatalf("legacy fallback bundles = %#v", got)
+	}
+}
+
+func TestRF3ManifestAcceptsMoreThan64Groups(t *testing.T) {
+	if maxRF3ManifestGroups < 4096 {
+		t.Fatalf("maxRF3ManifestGroups = %d, want >= 4096", maxRF3ManifestGroups)
+	}
+	const groupCount = 128
+	nodeLog := &rf3NodeLogManifest{
+		Format:          1,
+		Path:            "/srv/vibedb/node-log",
+		KeyID:           "production-key-1",
+		KeyMaterialPath: "/run/secrets/vibedb-wal-key",
+	}
+	var b strings.Builder
+	b.WriteByte('[')
+	for i := 0; i < groupCount; i++ {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{
+			"wal": {
+				"path": "/srv/vibedb/g%04d/member.wal",
+				"key_id": "production-key-1",
+				"key_material_path": "/run/secrets/vibedb-wal-key",
+				"max_file_bytes": 268435456,
+				"max_record_bytes": 8388608,
+				"max_records": 4096,
+				"max_entries": 16384,
+				"max_live_bytes": 134217728
+			},
+			"sql": {
+				"path": "/srv/vibedb/g%04d/member.vdb",
+				"identity_path": "/srv/vibedb/g%04d/member-sql-identity.json",
+				"apply_identity_path": "/srv/vibedb/g%04d/member-apply-identity.json"
+			},
+			"route": {
+				"cluster_id": "0102030405060708090a0b0c0d0e0f10",
+				"cluster_incarnation": "1112131415161718191a1b1c1d1e1f20",
+				"topology_recovery_epoch": 3,
+				"shard_incarnation": "2122232425262728292a2b2c2d2e%04x",
+				"group_id": "3132333435363738393a3b3c3d3e%04x",
+				"distribution": "docs",
+				"shard": "s%d",
+				"allocation_generation": 5,
+				"member_id": 1,
+				"store_id": "4142434445464748494a4b4c4d4e%04x",
+				"member_root": "/srv/vibedb/g%04d",
+				"split_runtime_root": "/srv/vibedb/g%04d/split-runtime",
+				"membership_grant_path": "/srv/vibedb/g%04d/membership-grant"
+			},
+			"child_registry": {
+				"root": "/srv/vibedb/g%04d/split-children",
+				"max_operations": 8,
+				"stage_checkpoint_bytes": 33554432,
+				"table": "docs",
+				"create_table": "CREATE TABLE docs (PRIMARY KEY (id))",
+				"wal": {
+					"key_id": "production-key-1",
+					"key_material_path": "/run/secrets/vibedb-wal-key",
+					"max_file_bytes": 268435456,
+					"max_record_bytes": 8388608,
+					"max_records": 4096,
+					"max_entries": 16384,
+					"max_live_bytes": 134217728
+				},
+				"apply": {
+					"max_sessions": 32,
+					"retry_window": 8,
+					"max_collections": 16,
+					"max_documents": 1024,
+					"max_bytes": 402653184,
+					"request_ledger_capacity_bytes": 0,
+					"request_ledger_cleanup_reserve_bytes": 0,
+					"request_ledger_range_start": "",
+					"request_ledger_range_end": "",
+					"request_ledger_range_identity": "",
+					"format": 0,
+					"shard_key": "id",
+					"tuple_version": 1,
+					"mapper_version": 1
+				},
+				"static_bootstrap_path": "/srv/vibedb/g%04d/split-children/static-bootstrap.pb",
+				"replica_set_version": 1,
+				"members": [
+					{"member_id": 1, "node_id": "0102030405060708090a0b0c0d0e0f10", "peer_address": "10.0.0.1:7400"},
+					{"member_id": 2, "node_id": "1112131415161718191a1b1c1d1e1f20", "peer_address": "10.0.0.2:7400"},
+					{"member_id": 3, "node_id": "2122232425262728292a2b2c2d2e2f30", "peer_address": "10.0.0.3:7400"}
+				]
+			},
+			"members": [
+				{"member_id": 1, "node_id": "0102030405060708090a0b0c0d0e0f10", "peer_address": "10.0.0.1:7400"},
+				{"member_id": 2, "node_id": "1112131415161718191a1b1c1d1e1f20", "peer_address": "10.0.0.2:7400"},
+				{"member_id": 3, "node_id": "2122232425262728292a2b2c2d2e2f30", "peer_address": "10.0.0.3:7400"}
+			]
+		}`, i, i, i, i, i+1, i+1, i, i+1, i, i, i, i, i)
+	}
+	b.WriteByte(']')
+	doc, err := vibejson.Parse([]byte(b.String()))
+	if err != nil {
+		t.Fatalf("parse 128-group json: %v", err)
+	}
+	groups, err := parseRF3ManifestGroups(doc.Node(), nodeLog)
+	if err != nil {
+		t.Fatalf("parseRF3ManifestGroups(128 groups) failed: %v", err)
+	}
+	if len(groups) != groupCount {
+		t.Fatalf("len(groups) = %d, want %d", len(groups), groupCount)
 	}
 }

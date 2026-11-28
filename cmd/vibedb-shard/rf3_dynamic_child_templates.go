@@ -22,9 +22,10 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// 64 is a persisted discriminator, not a position in the startup manifest.
-// Dynamic entries are addressed by their complete operation/child identity.
-const rf3DynamicTemplateSlot = 64
+// maxRF3ManifestGroups is a persisted discriminator strictly outside [0, maxRF3ManifestGroups),
+// not a position in the startup manifest. Dynamic entries are addressed by their
+// complete operation/child identity.
+const rf3DynamicTemplateSlot = maxRF3ManifestGroups
 const rf3DynamicTemplateBytes = 512 << 10
 
 // This catalog has no historical directory scan or resident history index.

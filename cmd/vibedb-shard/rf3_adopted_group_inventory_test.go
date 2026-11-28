@@ -22,9 +22,17 @@ func testRF3AdoptedInventory(t *testing.T) *rf3AdoptedGroupInventory {
 	return inventory
 }
 
-func testRF3AdoptedEntry(index byte) rf3AdoptedGroupEntry {
-	return rf3AdoptedGroupEntry{operation: [32]byte{index}, receipt: [32]byte{index, 1}, plan: [32]byte{index, 2},
-		certificate: [32]byte{index, 3}, cutover: [32]byte{index, 4}, group: 1, child: 1}
+func testRF3AdoptedEntry(index int) rf3AdoptedGroupEntry {
+	id := func(tag byte) [32]byte {
+		var out [32]byte
+		binary.BigEndian.PutUint32(out[:4], uint32(index))
+		out[4] = tag
+		return out
+	}
+	return rf3AdoptedGroupEntry{
+		operation: id(0), receipt: id(1), plan: id(2),
+		certificate: id(3), cutover: id(4), group: 1, child: 1,
+	}
 }
 
 func TestRF3AdoptedInventoryCrashCutBeforeAndAfterPublish(t *testing.T) {
@@ -83,10 +91,16 @@ func TestRF3AdoptedInventoryCrashCutBeforeAndAfterPublish(t *testing.T) {
 
 func TestRF3AdoptedInventoryCapacityIncludesDurablePendingSlots(t *testing.T) {
 	inventory := testRF3AdoptedInventory(t)
-	for index := 1; index <= maxRF3ManifestGroups-len(inventory.manifest.groupBundles()); index++ {
-		if err := inventory.record(testRF3AdoptedEntry(byte(index))); err != nil {
-			t.Fatal(err)
-		}
+	limit := maxRF3ManifestGroups - len(inventory.manifest.groupBundles())
+	seeded := new([maxRF3ManifestGroups]rf3AdoptedGroupEntry)
+	for index := 1; index < limit; index++ {
+		seeded[index-1] = testRF3AdoptedEntry(index)
+	}
+	if err := inventory.save(seeded); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.record(testRF3AdoptedEntry(limit)); err != nil {
+		t.Fatal(err)
 	}
 	var slots [maxRF3SplitChildOperations]rf3GroupChildPrepareSlot
 	slots[0].certificates[0] = testRF3AdoptedEntry(1).certificate
@@ -97,7 +111,7 @@ func TestRF3AdoptedInventoryCapacityIncludesDurablePendingSlots(t *testing.T) {
 	if err := inventory.checkCapacity(slots); !errors.Is(err, errRF3SplitChildRegistryBound) {
 		t.Fatal("pending allocation escaped live cap", err)
 	}
-	if err := inventory.record(testRF3AdoptedEntry(254)); !errors.Is(err, errRF3SplitChildRegistryBound) {
+	if err := inventory.record(testRF3AdoptedEntry(limit + 1)); !errors.Is(err, errRF3SplitChildRegistryBound) {
 		t.Fatal("inventory exceeded process cap", err)
 	}
 }

@@ -294,3 +294,44 @@ func TestElectorConcurrentContentionSingleLeader(t *testing.T) {
 		t.Fatalf("expected failover acquisitions >= 2, got %d", acquisitions.Load())
 	}
 }
+
+func TestElectorVerifyEpochAndContextPropagation(t *testing.T) {
+	store := NewMemoryStore()
+	clock := newFakeClock(time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC))
+	elector, err := NewElector(store, Config{
+		Key:           "vibedb/controller/split",
+		Holder:        "frontend-1",
+		LeaseTTL:      10 * time.Second,
+		RenewInterval: 3 * time.Second,
+		RetryInterval: 2 * time.Second,
+		Clock:         clock.Now,
+	})
+	if err != nil {
+		t.Fatalf("NewElector: %v", err)
+	}
+	if err := elector.VerifyEpoch(1); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("VerifyEpoch before acquisition = %v, want ErrStaleEpoch", err)
+	}
+	ok, epoch, err := elector.Step(t.Context())
+	if err != nil || !ok || epoch != 1 {
+		t.Fatalf("Step = (%v, %d, %v), want (true, 1, nil)", ok, epoch, err)
+	}
+	if err := elector.VerifyEpoch(1); err != nil {
+		t.Fatalf("VerifyEpoch(1) = %v, want nil", err)
+	}
+	if err := elector.VerifyEpoch(2); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("VerifyEpoch(2) = %v, want ErrStaleEpoch", err)
+	}
+	ctx := WithEpoch(t.Context(), epoch)
+	if got, found := EpochFromContext(ctx); !found || got != epoch {
+		t.Fatalf("EpochFromContext = (%d, %v), want (%d, true)", got, found, epoch)
+	}
+	if got, found := EpochFromContext(t.Context()); found || got != 0 {
+		t.Fatalf("EpochFromContext(plain) = (%d, %v), want (0, false)", got, found)
+	}
+	// Advancing clock to TTL must cause VerifyEpoch to fail closed immediately.
+	clock.Advance(10 * time.Second)
+	if err := elector.VerifyEpoch(1); !errors.Is(err, ErrStaleEpoch) {
+		t.Fatalf("VerifyEpoch after TTL = %v, want ErrStaleEpoch", err)
+	}
+}

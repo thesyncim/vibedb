@@ -244,11 +244,12 @@ type Elector struct {
 	store Store
 	cfg   Config
 
-	mu           sync.Mutex
-	holding      bool
-	record       LeaseRecord
-	leaderCancel context.CancelFunc
-	leaderDone   chan struct{}
+	mu            sync.Mutex
+	holding       bool
+	record        LeaseRecord
+	localDeadline time.Time
+	leaderCancel  context.CancelFunc
+	leaderDone    chan struct{}
 }
 
 // NewElector validates cfg and constructs an Elector bound to store.
@@ -265,16 +266,49 @@ func NewElector(store Store, cfg Config) (*Elector, error) {
 	}, nil
 }
 
+func (e *Elector) localExpiredLocked(now time.Time) bool {
+	if !e.holding || e.record.IsExpired(now) {
+		return true
+	}
+	// When Clock is time.Now (production), localDeadline carries Go's monotonic
+	// clock reading so now.Sub(localDeadline) >= 0 expires after LeaseTTL even
+	// if NTP steps the wall clock backward. Deterministic test clocks without a
+	// monotonic reading fall back cleanly to wall-time subtraction.
+	if !e.localDeadline.IsZero() && now.Sub(e.localDeadline) >= 0 {
+		return true
+	}
+	return false
+}
+
 // Lease reports whether this Elector currently holds a valid, unexpired lease
-// and returns its monotonic fencing epoch. It fails closed as soon as the local
-// clock reaches or passes the committed lease deadline.
+// and returns its monotonic fencing epoch. It fails closed as soon as either
+// the wall-clock deadline or the monotonic local deadline elapses.
 func (e *Elector) Lease() (uint64, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.holding || e.record.IsExpired(e.cfg.Clock()) {
+	if e.localExpiredLocked(e.cfg.Clock()) {
 		return 0, false
 	}
 	return e.record.Epoch, true
+}
+
+// VerifyEpoch reports whether this Elector still holds a valid, unexpired
+// lease at exactly expectedEpoch.
+func (e *Elector) VerifyEpoch(expectedEpoch uint64) error {
+	if e == nil {
+		return fmt.Errorf("%w: nil elector", ErrStaleEpoch)
+	}
+	if expectedEpoch == 0 {
+		return fmt.Errorf("%w: zero epoch", ErrStaleEpoch)
+	}
+	current, ok := e.Lease()
+	if !ok {
+		return fmt.Errorf("%w: lease not held or expired (expected epoch %d)", ErrStaleEpoch, expectedEpoch)
+	}
+	if current != expectedEpoch {
+		return fmt.Errorf("%w: active epoch %d != expected %d", ErrStaleEpoch, current, expectedEpoch)
+	}
+	return nil
 }
 
 // Status returns a snapshot of the Elector's current leadership state suitable
@@ -283,7 +317,7 @@ func (e *Elector) Status() Status {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := e.cfg.Clock()
-	leader := e.holding && !e.record.IsExpired(now)
+	leader := !e.localExpiredLocked(now)
 	return Status{
 		Holder:            e.cfg.Holder,
 		Epoch:             e.record.Epoch,
@@ -300,30 +334,35 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 		return false, 0, err
 	}
 
+	now := e.cfg.Clock()
+
 	e.mu.Lock()
 	holding := e.holding
 	current := e.record
+	expired := e.localExpiredLocked(now)
 	e.mu.Unlock()
-
-	now := e.cfg.Clock()
 
 	// If we think we are leader but our local deadline already elapsed, step
 	// down immediately before touching the store so we never act past TTL.
-	if holding && current.IsExpired(now) {
+	if holding && expired {
 		e.stepDown()
 		holding = false
 	}
 
 	if holding {
+		localDeadline := now.Add(e.cfg.LeaseTTL)
 		next := LeaseRecord{
 			Holder:            e.cfg.Holder,
 			Epoch:             current.Epoch,
-			ExpiresAtUnixNano: now.Add(e.cfg.LeaseTTL).UnixNano(),
+			ExpiresAtUnixNano: localDeadline.UnixNano(),
 		}
 		swapped, _, err := e.store.CompareAndSwap(ctx, e.cfg.Key, &current, next)
 		if err != nil {
 			// If our local deadline elapsed while the RPC was in flight, step down.
-			if current.IsExpired(e.cfg.Clock()) {
+			e.mu.Lock()
+			expiredNow := e.localExpiredLocked(e.cfg.Clock())
+			e.mu.Unlock()
+			if expiredNow {
 				e.stepDown()
 			}
 			epoch, ok := e.Lease()
@@ -335,13 +374,15 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 			return false, 0, nil
 		}
 		// Check deadline again after RPC returns (in case renewal took longer than TTL).
-		if next.IsExpired(e.cfg.Clock()) {
+		after := e.cfg.Clock()
+		if next.IsExpired(after) || after.Sub(localDeadline) >= 0 {
 			e.stepDown()
 			return false, 0, nil
 		}
 		e.mu.Lock()
 		if e.holding && e.record == current {
 			e.record = next
+			e.localDeadline = localDeadline
 			epoch := next.Epoch
 			e.mu.Unlock()
 			return true, epoch, nil
@@ -369,10 +410,11 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 		nextEpoch = existing.Epoch + 1
 		expected = &existing
 	}
+	localDeadline := now.Add(e.cfg.LeaseTTL)
 	next := LeaseRecord{
 		Holder:            e.cfg.Holder,
 		Epoch:             nextEpoch,
-		ExpiresAtUnixNano: now.Add(e.cfg.LeaseTTL).UnixNano(),
+		ExpiresAtUnixNano: localDeadline.UnixNano(),
 	}
 	swapped, observed, err := e.store.CompareAndSwap(ctx, e.cfg.Key, expected, next)
 	if err != nil {
@@ -381,14 +423,15 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 	if !swapped {
 		return false, observed.Epoch, nil
 	}
-	if next.IsExpired(e.cfg.Clock()) {
+	after := e.cfg.Clock()
+	if next.IsExpired(after) || after.Sub(localDeadline) >= 0 {
 		return false, 0, nil
 	}
-	e.becomeLeader(ctx, next)
+	e.becomeLeader(ctx, next, localDeadline)
 	return true, next.Epoch, nil
 }
 
-func (e *Elector) becomeLeader(parent context.Context, rec LeaseRecord) {
+func (e *Elector) becomeLeader(parent context.Context, rec LeaseRecord, localDeadline time.Time) {
 	e.mu.Lock()
 	if e.leaderCancel != nil {
 		e.leaderCancel()
@@ -397,6 +440,7 @@ func (e *Elector) becomeLeader(parent context.Context, rec LeaseRecord) {
 	done := make(chan struct{})
 	e.holding = true
 	e.record = rec
+	e.localDeadline = localDeadline
 	e.leaderCancel = cancel
 	e.leaderDone = done
 	onAcquire := e.cfg.OnAcquire
@@ -422,6 +466,7 @@ func (e *Elector) stepDown() {
 	cancel := e.leaderCancel
 	done := e.leaderDone
 	e.holding = false
+	e.localDeadline = time.Time{}
 	e.leaderCancel = nil
 	e.leaderDone = nil
 	onLose := e.cfg.OnLose
@@ -508,4 +553,24 @@ func Guard(candidateEpoch, minEpoch uint64) error {
 		return fmt.Errorf("%w: epoch %d < required %d", ErrStaleEpoch, candidateEpoch, minEpoch)
 	}
 	return nil
+}
+
+type leaseEpochContextKey struct{}
+
+// WithEpoch attaches the leader's monotonic fencing epoch to ctx so downstream
+// control-plane passes and handlers can inspect or enforce lease fencing.
+func WithEpoch(ctx context.Context, epoch uint64) context.Context {
+	if ctx == nil || epoch == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, leaseEpochContextKey{}, epoch)
+}
+
+// EpochFromContext returns the monotonic controller lease epoch carried by ctx.
+func EpochFromContext(ctx context.Context) (uint64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	epoch, ok := ctx.Value(leaseEpochContextKey{}).(uint64)
+	return epoch, ok && epoch != 0
 }
