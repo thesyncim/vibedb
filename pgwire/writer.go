@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"encoding/binary"
 	"io"
+	"strconv"
+
+	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
 // The backend message writer.
@@ -154,6 +157,29 @@ func (w *writer) readyForQuery(status byte) {
 func (w *writer) commandComplete(tag string) {
 	w.begin(msgCommandComplete)
 	w.str(tag)
+	w.end()
+}
+
+func (w *writer) commandCompleteCount(prefix string, count int64) {
+	w.begin(msgCommandComplete)
+	w.buf = append(w.buf, prefix...)
+	w.buf = strconv.AppendInt(w.buf, count, 10)
+	w.buf = append(w.buf, 0)
+	w.end()
+}
+
+func (w *writer) commandCompleteSelect(rows int) {
+	w.commandCompleteCount("SELECT ", int64(rows))
+}
+
+func (w *writer) commandCompleteCopy(rows int64) {
+	w.commandCompleteCount("COPY ", rows)
+}
+
+func (w *writer) commandCompleteRuntime(kind sqlast.Kind, rows int64, src string) {
+	w.begin(msgCommandComplete)
+	w.buf = appendRuntimeCommandTag(w.buf, kind, rows, src)
+	w.buf = append(w.buf, 0)
 	w.end()
 }
 

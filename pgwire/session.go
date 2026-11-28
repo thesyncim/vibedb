@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -301,12 +302,13 @@ func (p *directPooledSession) close() error {
 // drainDirectPending.
 type pendingDirectExec struct {
 	kind pendingDirectKind
-	// done, pooled, text, tag, and err apply only to pendingDirectExecResult.
-	done   chan struct{}
-	pooled *directPooledSession
-	text   string
-	tag    string
-	err    error
+	// done, pooled, text, stmtKind, rows, and err apply only to pendingDirectExecResult.
+	done     chan struct{}
+	pooled   *directPooledSession
+	text     string
+	stmtKind sqlast.Kind
+	rows     int64
+	err      error
 	// txStatus applies only to pendingDirectReadyForQuery.
 	txStatus byte
 }
@@ -2262,7 +2264,7 @@ func (s *session) executeSavepoint(stmt *prepared) error {
 func (s *session) executeRuntimeExec(p *portal) error {
 	kind := p.stmt.runtime.Kind()
 	if p.state == portalExhausted {
-		s.w.commandComplete(runtimeCommandTagForSQL(kind, 0, p.stmt.sql))
+		s.w.commandCompleteRuntime(kind, 0, p.stmt.sql)
 		return nil
 	}
 	if s.takeCancel() {
@@ -2297,7 +2299,7 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		s.server.recordCatalogDDLWithProbe(p.stmt.sql, s.probeSequenceCurrval)
 	}
 	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(execStart), result.RowsAffected)
-	s.w.commandComplete(runtimeCommandTagForSQL(kind, result.RowsAffected, p.stmt.sql))
+	s.w.commandCompleteRuntime(kind, result.RowsAffected, p.stmt.sql)
 	return nil
 }
 
@@ -2431,7 +2433,8 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 					}
 				}
 				srv.recordStatementStat(dbName, userName, rawSQL, time.Since(execStart), result.RowsAffected)
-				pending.tag = runtimeCommandTag(kind, result.RowsAffected)
+				pending.stmtKind = kind
+				pending.rows = result.RowsAffected
 				return
 			}
 			if cached {
@@ -2622,7 +2625,7 @@ func (s *session) drainDirectPending() error {
 				}
 				s.w.errorResponse(pg)
 			} else {
-				s.w.commandComplete(item.tag)
+				s.w.commandCompleteRuntime(item.stmtKind, item.rows, "")
 			}
 		case pendingDirectReadyForQuery:
 			if item.txStatus == statusIdle {
@@ -2634,68 +2637,68 @@ func (s *session) drainDirectPending() error {
 	return s.flush()
 }
 
-func runtimeCommandTag(kind sqlast.Kind, rows int64) string {
-	return runtimeCommandTagForSQL(kind, rows, "")
-}
-
-func runtimeCommandTagForSQL(kind sqlast.Kind, rows int64, src string) string {
+func appendRuntimeCommandTag(dst []byte, kind sqlast.Kind, rows int64, src string) []byte {
 	switch kind {
 	case sqlast.KindInsert:
-		return fmt.Sprintf("INSERT 0 %d", rows)
+		dst = append(dst, "INSERT 0 "...)
+		return strconv.AppendInt(dst, rows, 10)
 	case sqlast.KindUpdate:
-		return fmt.Sprintf("UPDATE %d", rows)
+		dst = append(dst, "UPDATE "...)
+		return strconv.AppendInt(dst, rows, 10)
 	case sqlast.KindDelete:
-		return fmt.Sprintf("DELETE %d", rows)
+		dst = append(dst, "DELETE "...)
+		return strconv.AppendInt(dst, rows, 10)
 	case sqlast.KindMerge:
-		return fmt.Sprintf("MERGE %d", rows)
+		dst = append(dst, "MERGE "...)
+		return strconv.AppendInt(dst, rows, 10)
 	case sqlast.KindCreateTable:
-		return "CREATE TABLE"
+		return append(dst, "CREATE TABLE"...)
 	case sqlast.KindCreateIndex:
-		return "CREATE INDEX"
+		return append(dst, "CREATE INDEX"...)
 	case sqlast.KindAlterTable:
-		return "ALTER TABLE"
+		return append(dst, "ALTER TABLE"...)
 	case sqlast.KindDropTable:
-		return "DROP TABLE"
+		return append(dst, "DROP TABLE"...)
 	case sqlast.KindTruncate:
-		return "TRUNCATE TABLE"
+		return append(dst, "TRUNCATE TABLE"...)
 	case sqlast.KindDropIndex:
-		return "DROP INDEX"
+		return append(dst, "DROP INDEX"...)
 	case sqlast.KindCreateView:
 		if isMaterializedViewSQL(src) {
-			return "CREATE MATERIALIZED VIEW"
+			return append(dst, "CREATE MATERIALIZED VIEW"...)
 		}
-		return "CREATE VIEW"
+		return append(dst, "CREATE VIEW"...)
 	case sqlast.KindDropView:
 		if isMaterializedViewSQL(src) {
-			return "DROP MATERIALIZED VIEW"
+			return append(dst, "DROP MATERIALIZED VIEW"...)
 		}
-		return "DROP VIEW"
+		return append(dst, "DROP VIEW"...)
 	case sqlast.KindRefreshMaterializedView:
-		return "REFRESH MATERIALIZED VIEW"
+		return append(dst, "REFRESH MATERIALIZED VIEW"...)
 	case sqlast.KindAnalyze:
-		return "ANALYZE"
+		return append(dst, "ANALYZE"...)
 	case sqlast.KindCreateRole:
-		return "CREATE ROLE"
+		return append(dst, "CREATE ROLE"...)
 	case sqlast.KindAlterRole:
-		return "ALTER ROLE"
+		return append(dst, "ALTER ROLE"...)
 	case sqlast.KindDropRole:
-		return "DROP ROLE"
+		return append(dst, "DROP ROLE"...)
 	case sqlast.KindGrant:
-		return "GRANT"
+		return append(dst, "GRANT"...)
 	case sqlast.KindRevoke:
-		return "REVOKE"
+		return append(dst, "REVOKE"...)
 	case sqlast.KindSetRole:
-		return "SET"
+		return append(dst, "SET"...)
 	case sqlast.KindResetRole:
-		return "RESET"
+		return append(dst, "RESET"...)
 	case sqlast.KindCreateSequence:
-		return "CREATE SEQUENCE"
+		return append(dst, "CREATE SEQUENCE"...)
 	case sqlast.KindAlterSequence:
-		return "ALTER SEQUENCE"
+		return append(dst, "ALTER SEQUENCE"...)
 	case sqlast.KindDropSequence:
-		return "DROP SEQUENCE"
+		return append(dst, "DROP SEQUENCE"...)
 	default:
-		return kind.String()
+		return append(dst, kind.String()...)
 	}
 }
 
@@ -2740,9 +2743,9 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 	switch p.state {
 	case portalExhausted:
 		if kind == sqlast.KindSelect {
-			s.w.commandComplete(commandTag(0))
+			s.w.commandCompleteSelect(0)
 		} else {
-			s.w.commandComplete(runtimeCommandTag(kind, 0))
+			s.w.commandCompleteRuntime(kind, 0, "")
 		}
 		return nil
 	case portalInvalidated:
@@ -2865,9 +2868,9 @@ func (s *session) executeRuntimeQuery(p *portal, limit int32) error {
 	}
 	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(p.execStart), int64(p.row))
 	if kind == sqlast.KindSelect {
-		s.w.commandComplete(commandTag(p.row))
+		s.w.commandCompleteSelect(p.row)
 	} else {
-		s.w.commandComplete(runtimeCommandTag(kind, int64(p.row)))
+		s.w.commandCompleteRuntime(kind, int64(p.row), "")
 	}
 	return nil
 }

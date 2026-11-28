@@ -157,3 +157,97 @@ func TestShardStmtCacheEndToEndInvalidation(t *testing.T) {
 		t.Fatalf("post-recreate read rows = %+v, want one row with n = 7", got.Rows)
 	}
 }
+
+func TestShardStmtCacheKeyZeroAlloc(t *testing.T) {
+	srv, _ := newServer(t, Options{})
+	conn := dial(t, srv)
+	exec(t, conn, ownedRequest(ddlDocs))
+
+	sess, err := srv.db.NewSession(context.Background())
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	c := &shardConn{server: srv, sess: sess}
+	ctx := context.Background()
+
+	sqlBuf := []byte(`SELECT name FROM docs WHERE id = ? AND n > ?`)
+	paramTypes := []sqldriver.ParamType{sqldriver.ParamTypeText, sqldriver.ParamTypeUnspecified}
+	first, _, release, err := c.prepareCached(ctx, string(sqlBuf), paramTypes, false)
+	if err != nil {
+		t.Fatalf("prepareCached: %v", err)
+	}
+	release()
+
+	// Verify prepareCached cache hit allocates 0 bytes for parameterized lookup
+	// (including stack sigScratch staying on the stack, not escaping to heap).
+	const sqlLit = `SELECT name FROM docs WHERE id = ? AND n > ?`
+	allocs := testing.AllocsPerRun(1000, func() {
+		prep, _, rel, prepErr := c.prepareCached(ctx, sqlLit, paramTypes, false)
+		if prepErr != nil {
+			t.Fatalf("prepareCached hit: %v", prepErr)
+		}
+		if prep != first {
+			t.Fatal("expected cache hit")
+		}
+		rel()
+	})
+	if allocs != 0 {
+		t.Fatalf("prepareCached cache hit: got %.2f allocs/run, want 0", allocs)
+	}
+
+	// Verify shardStmtCacheKey map probe also allocates 0 bytes.
+	keyAllocs := testing.AllocsPerRun(1000, func() {
+		var sigScratch [64]byte
+		key, ok := shardStmtCacheKey(sqlLit, paramTypes, false, sigScratch[:0])
+		if !ok {
+			t.Fatal("expected cacheable key")
+		}
+		if entry, hit := c.stmtCache[key]; !hit || entry.prep != first {
+			t.Fatal("expected cache hit")
+		}
+	})
+	if keyAllocs != 0 {
+		t.Fatalf("shardStmtCacheKey map probe: got %.2f allocs/run, want 0", keyAllocs)
+	}
+
+	// Verify storeStmt cloned key strings so mutating a caller's scratch does not corrupt the cache.
+	var scratch [64]byte
+	key, ok := shardStmtCacheKey(sqlLit, paramTypes, false, scratch[:0])
+	if !ok {
+		t.Fatal("expected cacheable key")
+	}
+	if _, hit := c.stmtCache[key]; !hit {
+		t.Fatal("expected cache hit before scratch mutation")
+	}
+	for i := range scratch {
+		scratch[i] = 0xff
+	}
+	var freshScratch [64]byte
+	key2, _ := shardStmtCacheKey(sqlLit, paramTypes, false, freshScratch[:0])
+	if entry, hit := c.stmtCache[key2]; !hit || entry.prep != first {
+		t.Fatal("cache entry corrupted after mutating caller scratch")
+	}
+}
+
+func BenchmarkShardStmtCacheKeyLookup(b *testing.B) {
+	paramTypes := []sqldriver.ParamType{sqldriver.ParamTypeText, sqldriver.ParamTypeUnspecified, sqldriver.ParamTypeBool}
+	const sqlLit = `SELECT name FROM docs WHERE id = ? AND n > ? AND active = ?`
+	var initScratch [64]byte
+	initKey, _ := shardStmtCacheKey(sqlLit, paramTypes, false, initScratch[:0])
+	cache := map[shardStmtKey]*cachedStmt{
+		{sql: sqlLit, params: string([]byte(initKey.params)), partial: false}: {},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var sigScratch [64]byte
+		key, ok := shardStmtCacheKey(sqlLit, paramTypes, false, sigScratch[:0])
+		if !ok {
+			b.Fatal("not cacheable")
+		}
+		if _, hit := cache[key]; !hit {
+			b.Fatal("miss")
+		}
+	}
+}

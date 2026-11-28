@@ -262,15 +262,16 @@ func applyColumnAssignments(
 		if !ok {
 			return nil, errors.New("vibedb: EXCLUDED requires an object document")
 		}
-		keyText := make([]byte, 0, 64)
+		var keyScratch [64]byte
+		keyText := keyScratch[:0]
 		for {
 			key, value, ok := candidateIter.NextRaw()
 			if !ok {
 				break
 			}
-			var column string
+			var keyBytes []byte
 			if raw, clean := key.StringBytes(); clean {
-				column = string(raw)
+				keyBytes = raw
 			} else {
 				var textErr error
 				keyText, _, textErr = key.AppendText(keyText[:0])
@@ -279,11 +280,11 @@ func applyColumnAssignments(
 						"vibedb: decode EXCLUDED column name: %w", textErr,
 					)
 				}
-				column = string(keyText)
+				keyBytes = keyText
 			}
 			for i := range assignments {
 				if assignments[i].Value.Kind == sqlast.OperandExcluded &&
-					assignments[i].Value.Text == column {
+					assignments[i].Value.Text == string(keyBytes) {
 					// Candidate JSON follows the engine's established
 					// last-occurrence-wins lookup rule. The borrowed bytes
 					// remain live until this materialization returns.
@@ -315,20 +316,21 @@ func applyColumnAssignments(
 		return nil, errors.New("vibedb: column UPDATE requires an object document")
 	}
 	memberCount, _ := root.ObjectLen()
-	keyText := make([]byte, 0, 64)
+	var keyScratch [64]byte
+	keyText := keyScratch[:0]
 	for member := 0; ; member++ {
 		key, _, ok := iter.Next()
 		if !ok {
 			break
 		}
-		var column string
+		var keyBytes []byte
 		if raw, clean := key.StringBytes(); clean {
-			column = string(raw)
+			keyBytes = raw
 		} else {
 			keyText, _ = key.AppendText(keyText[:0])
-			column = string(keyText)
+			keyBytes = keyText
 		}
-		if assignment, assigned := byColumn[column]; assigned {
+		if assignment, assigned := byColumn[string(keyBytes)]; assigned {
 			// JSON lookup semantics are last-occurrence-wins. Replacing only the
 			// effective member preserves every shadowed duplicate byte-for-byte.
 			materialized[assignment].lastMember = member
