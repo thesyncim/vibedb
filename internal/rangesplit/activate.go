@@ -84,12 +84,84 @@ func (s *ChildStage) PrepareReplicatedChild(
 	)
 }
 
+// ChildBundleActivationTarget is the prepared local identity and hidden state
+// store for one independent multi-relation child Raft group. Relations must
+// match the exact dense non-serving collections owned by ChildStage.
+type ChildBundleActivationTarget struct {
+	Binding         replicatedstate.Binding
+	StaticBootstrap *pb.Snapshot
+	System          replicatedstate.CollectionTarget
+	Relations       []replicatedstate.RelationCollection
+	TxnLog          *durable.TxnLog
+	MachineOptions  replicatedstate.Options
+	ArtifactOptions replicatedstate.SnapshotArtifactOptions
+}
+
+// InitializeReplicatedChildBundle binds an authenticated sealed multi-relation
+// child image to a standard replicated-state bundle snapshot base.
+func (s *ChildStage) InitializeReplicatedChildBundle(
+	certificate CutoverCertificate,
+	target ChildBundleActivationTarget,
+) (
+	machine *replicatedstate.Machine,
+	base *pb.Snapshot,
+	manifest replicatedstate.SnapshotArtifactManifest,
+	err error,
+) {
+	prepared, err := s.PrepareReplicatedChildBundle(certificate, target)
+	if err != nil {
+		return nil, nil, replicatedstate.SnapshotArtifactManifest{}, err
+	}
+	return prepared.Initialize()
+}
+
+// PrepareReplicatedChildBundle authenticates the sealed multi-relation child
+// and prepares its replicated-state bundle snapshot base without granting
+// serving authority.
+func (s *ChildStage) PrepareReplicatedChildBundle(
+	certificate CutoverCertificate,
+	target ChildBundleActivationTarget,
+) (*replicatedstate.StagedSnapshotPreparation, error) {
+	if s == nil || len(target.Relations) < 2 {
+		return nil, ErrChildStage
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.validActivationLocked(certificate, target.Binding) ||
+		len(target.Relations) != len(s.collections) {
+		return nil, ErrChildStage
+	}
+	for ordinal, rel := range target.Relations {
+		profile, ok := s.partitioner.Relation(rel.Relation)
+		if !ok || int(rel.Relation) != ordinal+1 || rel.Kind != profile.Kind ||
+			rel.Name != profile.Collection || rel.GlobalIndex != profile.GlobalIndex ||
+			rel.Target.Collection != s.collections[ordinal] {
+			return nil, ErrChildStage
+		}
+	}
+	if s.sealedRoot == ([sha256.Size]byte{}) || !s.matchesSealedIdentitiesLocked() {
+		return nil, ErrChildStage
+	}
+	entryDigest := childActivationEntryDigest(
+		certificate, s.cursor.child, target.Binding,
+	)
+	return replicatedstate.PrepareStagedSnapshotBundle(
+		target.Binding, target.StaticBootstrap, target.System, target.Relations,
+		target.TxnLog, target.MachineOptions,
+		replicatedstate.StagedSnapshotCut{
+			Applied: certificate.cut.Applied, Term: certificate.cut.Term,
+			EntryDigest: entryDigest,
+		},
+		target.ArtifactOptions,
+	)
+}
+
 func (s *ChildStage) validActivationLocked(
 	certificate CutoverCertificate,
 	binding replicatedstate.Binding,
 ) bool {
 	return s.validActivationCoordinatesLocked(certificate, binding) &&
-		s.sealedVerified && s.collection.MatchesDurableImage(s.sealedIdentity)
+		s.sealedVerified && s.matchesSealedIdentitiesLocked()
 }
 
 // CheckActivationCoordinates validates the sealed cursor, cutover
@@ -105,7 +177,7 @@ func (s *ChildStage) CheckActivationCoordinates(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.sealedVerified || !s.collection.MatchesDurableImage(s.sealedIdentity) ||
+	if !s.sealedVerified || !s.matchesSealedIdentitiesLocked() ||
 		!s.validActivationCoordinatesLocked(certificate, binding) {
 		return ErrChildStage
 	}

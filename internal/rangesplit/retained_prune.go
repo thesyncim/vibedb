@@ -164,9 +164,7 @@ func NewCertifiedRetainedPruner(
 	persistedCursor []byte,
 ) (*RetainedPruner, error) {
 	if partitioner == nil || authority.manifest == nil ||
-		// Bundle cleanup remains fenced until cutover verification certifies
-		// every relation image and captured transitions carry explicit IDs.
-		partitioner.RelationCount() != 1 ||
+		partitioner.RelationCount() == 0 ||
 		authority.operation == ([sha256.Size]byte{}) || authority.cutover != certificate.Digest() ||
 		partitioner.ValidateRetainedPruneAuthority(
 			authority.manifest, authority.generation, certificate,
@@ -607,7 +605,8 @@ func (p *RetainedPruner) confirmOrAdvancePending(
 		}
 		for index := range entry.Transitions {
 			transition := &entry.Transitions[index]
-			if !transition.BeforeWitness.Present || transition.After != nil {
+			relation, relOK := p.partitioner.resolveTransitionRelation(transition.Relation)
+			if !relOK || relation != p.cursor.relation || !transition.BeforeWitness.Present || transition.After != nil {
 				pruneEntry = false
 				break
 			}
@@ -831,11 +830,12 @@ func (p *RetainedPruner) retainedEntry(
 ) bool {
 	for index := range entry.Transitions {
 		transition := &entry.Transitions[index]
-		if !transition.BeforeWitness.Present && transition.After == nil {
+		relation, ok := p.partitioner.resolveTransitionRelation(transition.Relation)
+		if !ok || (!transition.BeforeWitness.Present && transition.After == nil) {
 			return false
 		}
 		if !p.retainedBefore(transition.BeforeWitness) ||
-			!p.retainedDocument(transition.After, workspace) {
+			!p.retainedRow(relation, transition.Key, transition.After, workspace) {
 			return false
 		}
 	}
@@ -847,14 +847,16 @@ func (p *RetainedPruner) retainedBefore(witness TailBeforeWitness) bool {
 		p.partitioner.childFor(witness.Point) == int(p.partitioner.retained)
 }
 
-func (p *RetainedPruner) retainedDocument(
+func (p *RetainedPruner) retainedRow(
+	relation replication.RelationID,
+	key []byte,
 	document []byte,
 	workspace *RetainedPruneWorkspace,
 ) bool {
 	if document == nil {
 		return true
 	}
-	point, err := p.partitioner.program.Point(document, &workspace.document)
+	point, err := p.partitioner.RelationPoint(relation, key, document, &workspace.document)
 	return err == nil && p.partitioner.childFor(point) == int(p.partitioner.retained)
 }
 

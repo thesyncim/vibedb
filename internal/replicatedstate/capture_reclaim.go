@@ -23,10 +23,33 @@ func (m *Machine) ReclaimRetiredTransitionCapture(header [32]byte, sourceSchema 
 	if err := m.checkUsable(); err != nil {
 		return false, err
 	}
-	target := m.reservedCaptureTarget
-	if !m.initialized || m.capture != nil || target.Collection == nil || sourceSchema >= m.binding.SchemaGeneration {
+	if !m.initialized || m.capture != nil || m.reservedCaptureTarget.Collection == nil || sourceSchema >= m.binding.SchemaGeneration {
 		return false, ErrTransitionCapture
 	}
+	return m.reclaimRetiredCaptureLocked(header, limit)
+}
+
+// ReclaimRetiredSplitCapture removes one bounded batch from the reserved
+// replica-local capture collection after a completed split's capture has been
+// durably finished and detached. It is fenced by the exact header digest and
+// requires the shard's ownership epoch to have advanced past the source epoch.
+func (m *Machine) ReclaimRetiredSplitCapture(header [32]byte, sourceOwnershipEpoch uint64, limit int) (bool, error) {
+	if m == nil || header == ([32]byte{}) || sourceOwnershipEpoch == 0 || limit < 1 || limit > 1024 {
+		return false, ErrTransitionCapture
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkUsable(); err != nil {
+		return false, err
+	}
+	if !m.initialized || m.capture != nil || m.reservedCaptureTarget.Collection == nil || sourceOwnershipEpoch >= m.binding.OwnershipEpoch {
+		return false, ErrTransitionCapture
+	}
+	return m.reclaimRetiredCaptureLocked(header, limit)
+}
+
+func (m *Machine) reclaimRetiredCaptureLocked(header [32]byte, limit int) (bool, error) {
+	target := m.reservedCaptureTarget
 	var zero [8]byte
 	raw, found, err := target.Collection.AppendRaw(nil, zero[:])
 	if err != nil || !found || sha256.Sum256(raw) != header {

@@ -40,10 +40,11 @@ type TailBeforeWitness struct {
 
 // TailTransition is one exact final key transition observed while applying a
 // source entry. Before is accepted only as borrowed construction input; a
-// durable captured transition instead carries BeforeWitness. After remains a
-// valid JSON document because child puts need its exact bytes. Input keys must
-// be strictly byte ordered and distinct.
+// durable captured transition instead carries BeforeWitness. After carries the
+// exact stored value (JSON for base relations, opaque bytes for global indexes).
+// Input transitions must be strictly ordered by (Relation, Key) and distinct.
 type TailTransition struct {
+	Relation      replication.RelationID
 	Key           []byte
 	Before        []byte
 	BeforeWitness TailBeforeWitness
@@ -371,14 +372,17 @@ func (p *Partitioner) TranslateTailEntry(
 	workspace.prepareTailHashes(p, cursor, entry)
 	workspace.stats = TailStats{}
 	stats := &workspace.stats
+	var previousRelation replication.RelationID
 	var previousKey []byte
+	multiRelation := p.RelationCount() > 1
 	for ordinal := range entry.Transitions {
 		transition := &entry.Transitions[ordinal]
-		if !validTailTransition(transition, previousKey) {
+		relation, ok := p.resolveTransitionRelation(transition.Relation)
+		if !ok || !validTailTransition(transition, relation, previousRelation, previousKey) {
 			return cursor, TailStats{}, ErrTailEntry
 		}
 		route := tailRoute{before: tailChildMissing, after: tailChildMissing}
-		before, err := p.tailBeforeWitness(transition, &workspace.document)
+		before, err := p.tailBeforeWitness(relation, transition, &workspace.document)
 		if err != nil {
 			return cursor, TailStats{}, err
 		}
@@ -394,7 +398,7 @@ func (p *Partitioner) TranslateTailEntry(
 			if transition.Before != nil && bytes.Equal(transition.Before, transition.After) {
 				route.after = route.before
 			} else {
-				point, err := p.program.Point(transition.After, &workspace.document)
+				point, err := p.RelationPoint(relation, transition.Key, transition.After, &workspace.document)
 				if err != nil {
 					return cursor, TailStats{}, fmt.Errorf("%w: after placement", ErrTailEntry)
 				}
@@ -406,7 +410,7 @@ func (p *Partitioner) TranslateTailEntry(
 			}
 		}
 		workspace.routes[ordinal] = route
-		workspace.hashTransition(transition, before, route)
+		workspace.hashTransition(transition, relation, multiRelation, before, route)
 		if route.after != tailChildMissing {
 			child := int(route.after)
 			if !addTailOperation(stats, child, transition.Key, transition.After) {
@@ -423,6 +427,7 @@ func (p *Partitioner) TranslateTailEntry(
 			operation, _ := tailOperationForChild(transition, route, uint8(child))
 			workspace.hashTailOperation(child, operation)
 		}
+		previousRelation = relation
 		previousKey = transition.Key
 	}
 	workspace.finishTailHashes(p.childCount, stats)
@@ -517,12 +522,12 @@ func (p *Partitioner) VerifyTailBatch(
 	var operations, bytesCount uint64
 	for iterator.Next() {
 		operation := iterator.Operation()
-		if !validTailOperation(operation, previous) || operation.Relation != 1 ||
+		if !validTailOperation(operation, previous) || int(operation.Relation) > p.RelationCount() ||
 			operation.BeforeWitness.Present && p.childFor(operation.BeforeWitness.Point) != int(batch.Child) {
 			return ErrTailEntry
 		}
 		if operation.Kind == replication.MutationPut {
-			point, err := p.program.Point(operation.Value, &workspace.document)
+			point, err := p.RelationPoint(operation.Relation, operation.Key, operation.Value, &workspace.document)
 			if err != nil || p.childFor(point) != int(batch.Child) {
 				return ErrTailEntry
 			}
@@ -648,14 +653,36 @@ func validTailBatchCoordinates(batch TailBatch) bool {
 			batch.AfterDataChainDigest == batch.BeforeDataChainDigest)
 }
 
-func validTailTransition(transition *TailTransition, previousKey []byte) bool {
-	if transition == nil || len(transition.Key) == 0 ||
+func (p *Partitioner) resolveTransitionRelation(relation replication.RelationID) (replication.RelationID, bool) {
+	if p == nil {
+		return 0, false
+	}
+	if relation == 0 {
+		if p.RelationCount() == 1 {
+			return 1, true
+		}
+		return 0, false
+	}
+	if int(relation) > p.RelationCount() {
+		return 0, false
+	}
+	return relation, true
+}
+
+func validTailTransition(
+	transition *TailTransition,
+	relation replication.RelationID,
+	previousRelation replication.RelationID,
+	previousKey []byte,
+) bool {
+	if transition == nil || relation == 0 || len(transition.Key) == 0 ||
 		len(transition.Key) > replication.MaxMutationKeyBytes ||
 		transition.Before == nil && !transition.BeforeWitness.Present && transition.After == nil ||
 		transition.Before != nil && transition.BeforeWitness.Present ||
 		len(transition.Before) > replication.MaxMutationValueBytes ||
 		len(transition.After) > replication.MaxMutationValueBytes ||
-		previousKey != nil && bytes.Compare(previousKey, transition.Key) >= 0 {
+		previousKey != nil && (relation < previousRelation ||
+			relation == previousRelation && bytes.Compare(previousKey, transition.Key) >= 0) {
 		return false
 	}
 	if transition.Before != nil && len(transition.Before) == 0 ||
@@ -673,6 +700,7 @@ func validTailTransition(transition *TailTransition, previousKey []byte) bool {
 }
 
 func (p *Partitioner) tailBeforeWitness(
+	relation replication.RelationID,
 	transition *TailTransition,
 	workspace *distribution.DocumentPointWorkspace,
 ) (TailBeforeWitness, error) {
@@ -682,7 +710,7 @@ func (p *Partitioner) tailBeforeWitness(
 		}
 		return transition.BeforeWitness, nil
 	}
-	point, err := p.program.Point(transition.Before, workspace)
+	point, err := p.RelationPoint(relation, transition.Key, transition.Before, workspace)
 	if err != nil {
 		return TailBeforeWitness{}, fmt.Errorf("%w: before placement", ErrTailEntry)
 	}
@@ -766,10 +794,16 @@ func (w *TailWorkspace) prepareTailHashes(
 
 func (w *TailWorkspace) hashTransition(
 	transition *TailTransition,
+	relation replication.RelationID,
+	multiRelation bool,
 	before TailBeforeWitness,
 	route tailRoute,
 ) {
 	h := w.hashers[0]
+	if multiRelation {
+		binary.LittleEndian.PutUint16(w.fixed[:2], uint16(relation))
+		_, _ = h.Write(w.fixed[:2])
+	}
 	w.hashFrame(h, transition.Key)
 	w.hashBeforeWitness(h, before)
 	w.hashOptionalFrame(h, transition.After)

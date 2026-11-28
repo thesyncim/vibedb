@@ -24,6 +24,7 @@ var ErrSourceCapture = errors.New("rangesplit: invalid source transition capture
 var (
 	sourceCaptureHeaderDomain = []byte("vibedb/range-split/source-capture-header\x00")
 	sourceCaptureEntryDomain  = []byte("vibedb/range-split/source-capture-entry\x00")
+	sourceCaptureFinishDomain = []byte("vibedb/range-split/source-capture-finish\x00")
 )
 
 const (
@@ -34,11 +35,14 @@ const (
 
 	sourceCaptureHeaderKind = uint8(1)
 	sourceCaptureEntryKind  = uint8(2)
+	sourceCaptureFinishKind = uint8(3)
 	sourceCaptureHeaderKey  = uint64(0)
+	sourceCaptureFinishKey  = uint64(math.MaxUint64)
 
 	sourceCaptureEnvelopeBytes         = 16
 	sourceCaptureHeaderFixedBytes      = 264
 	sourceCaptureEntryFixedBytes       = 248
+	sourceCaptureFinishFixedBytes      = 224
 	sourceCaptureTransitionHeaderBytes = 56
 
 	sourceCaptureBeforePresent = uint8(1 << 0)
@@ -81,16 +85,18 @@ type sourceCapturePublication struct {
 type SourceCapture struct {
 	mu sync.Mutex
 
-	partitioner *Partitioner
-	placement   [sha256.Size]byte
-	target      replicatedstate.TransitionCaptureTarget
-	base        ChildArtifactSourceCut
-	current     sourceCapturePublication
-	encode      SourceCaptureWorkspace
-	key         [8]byte
-	pending     uint64
-	begun       atomic.Bool
-	head        atomic.Uint64
+	partitioner  *Partitioner
+	placement    [sha256.Size]byte
+	target       replicatedstate.TransitionCaptureTarget
+	base         ChildArtifactSourceCut
+	current      sourceCapturePublication
+	headerDigest [sha256.Size]byte
+	encode       SourceCaptureWorkspace
+	key          [8]byte
+	pending      uint64
+	begun        atomic.Bool
+	stopped      atomic.Bool
+	head         atomic.Uint64
 }
 
 // SourceCaptureWorkspace owns all raw read, transition, and SHA state. Reuse it
@@ -171,11 +177,79 @@ func (c *SourceCapture) Target() replicatedstate.TransitionCaptureTarget {
 	return c.target
 }
 
+// CaptureAllRelations implements replicatedstate.RelationTransitionCapture.
+// Single-relation splits keep the base-relation-only stream; bound multi-relation
+// bundles opt into all relations so global-index mutations are captured atomically.
+func (c *SourceCapture) CaptureAllRelations() bool {
+	return c != nil && c.partitioner != nil && c.partitioner.RelationCount() > 1
+}
+
+// CaptureStopped implements replicatedstate.StoppableTransitionCapture.
+func (c *SourceCapture) CaptureStopped() bool {
+	return c != nil && c.stopped.Load()
+}
+
+// HeaderDigest returns the SHA-256 digest of the durable capture header record
+// for fencing retired-capture reclamation.
+func (c *SourceCapture) HeaderDigest() ([sha256.Size]byte, bool) {
+	if c == nil || !c.begun.Load() {
+		return [sha256.Size]byte{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.headerDigest == ([sha256.Size]byte{}) {
+		return [sha256.Size]byte{}, false
+	}
+	return c.headerDigest, true
+}
+
+// Finish implements replicatedstate.FinishingTransitionCapture. It durably
+// records capture termination at an exact post-seal publication so the shard
+// can detach this capture and later begin a descendant split.
+func (c *SourceCapture) Finish(
+	state replicatedstate.State,
+	publish func(key, value []byte) error,
+) error {
+	if c == nil || publish == nil {
+		return ErrSourceCapture
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.begun.Load() || c.stopped.Load() || c.pending != 0 ||
+		!publicationMatchesState(c.current, state) {
+		return ErrSourceCapture
+	}
+	retained := c.partitioner.children[c.partitioner.retained]
+	if c.current.ownershipEpoch != uint64(retained.OwnershipEpoch) ||
+		c.current.routingVersion != uint64(c.partitioner.target) ||
+		(c.partitioner.targetGeneration != 0 && c.current.routeGeneration != c.partitioner.targetGeneration) {
+		return ErrSourceCapture
+	}
+	record := c.appendFinish(c.encode.raw[:0], c.current, &c.encode)
+	if len(record) > c.target.Collection.MaxDocumentBytes() {
+		return ErrSourceCapture
+	}
+	binary.BigEndian.PutUint64(c.key[:], sourceCaptureFinishKey)
+	if err := publish(c.key[:], record); err != nil {
+		return err
+	}
+	c.encode.raw = record
+	c.stopped.Store(true)
+	return nil
+}
+
+func (c *SourceCapture) maxTransitions() uint64 {
+	if c != nil && c.partitioner != nil && c.partitioner.RelationCount() > 1 {
+		return replication.MaxMutations
+	}
+	return replicatedstate.MaxDistinctMutations
+}
+
 // MaxEncodedBytes returns the exact raw-binary size implied by bounds.
 func (c *SourceCapture) MaxEncodedBytes(
 	bounds replicatedstate.TransitionCaptureBounds,
 ) (int, error) {
-	if c == nil || bounds.Transitions > replicatedstate.MaxDistinctMutations {
+	if c == nil || bounds.Transitions > c.maxTransitions() {
 		return 0, ErrSourceCapture
 	}
 	if bounds.KeyBytes > bounds.Transitions*replication.MaxMutationKeyBytes ||
@@ -231,6 +305,7 @@ func (c *SourceCapture) Begin(
 			return err
 		}
 		c.encode.raw = header
+		c.headerDigest = sha256.Sum256(header)
 		c.base = cut
 		c.current = publicationFromState(state)
 		c.begun.Store(true)
@@ -255,7 +330,7 @@ func (c *SourceCapture) AppendTransition(
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.begun.Load() || c.pending != 0 || !c.transitionFollowsCurrent(transition) {
+	if !c.begun.Load() || c.stopped.Load() || c.pending != 0 || !c.transitionFollowsCurrent(transition) {
 		return dst, ErrSourceCapture
 	}
 	record, err := c.appendEntry(dst, transition, &c.encode)
@@ -273,7 +348,7 @@ func (c *SourceCapture) Published(transition replicatedstate.CapturedTransition)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.begun.Load() || c.pending != transition.Applied ||
+	if !c.begun.Load() || c.stopped.Load() || c.pending != transition.Applied ||
 		!c.transitionFollowsCurrent(transition) {
 		return ErrSourceCapture
 	}
@@ -481,11 +556,15 @@ func (c *SourceCapture) appendEntry(
 	}
 	workspace.record.Transitions = nil
 	defer workspace.releaseTransitions()
+	multiRelation := c.partitioner.RelationCount() > 1
+	var previousRelation replication.RelationID
 	var previous []byte
 	for index := 0; index < transition.MutationCount(); index++ {
 		mutation := transition.Mutation(index)
-		if len(mutation.Key) == 0 || len(mutation.Key) > replication.MaxMutationKeyBytes ||
-			previous != nil && bytes.Compare(previous, mutation.Key) >= 0 ||
+		relation, relOK := c.partitioner.resolveTransitionRelation(mutation.Relation)
+		if !relOK || len(mutation.Key) == 0 || len(mutation.Key) > replication.MaxMutationKeyBytes ||
+			previous != nil && (relation < previousRelation ||
+				relation == previousRelation && bytes.Compare(previous, mutation.Key) >= 0) ||
 			mutation.Before == nil && mutation.After == nil ||
 			mutation.Before != nil && (len(mutation.Before) == 0 ||
 				len(mutation.Before) > replication.MaxMutationValueBytes) ||
@@ -493,13 +572,14 @@ func (c *SourceCapture) appendEntry(
 				len(mutation.After) > replication.MaxMutationValueBytes) {
 			return dst, ErrSourceCapture
 		}
-		witness, witnessErr := c.captureBeforeWitness(mutation.Before, workspace)
+		witness, witnessErr := c.captureBeforeWitness(relation, mutation.Key, mutation.Before, workspace)
 		if witnessErr != nil {
 			return dst, witnessErr
 		}
 		workspace.transitions[index] = TailTransition{
-			Key: mutation.Key, BeforeWitness: witness, After: mutation.After,
+			Relation: relation, Key: mutation.Key, BeforeWitness: witness, After: mutation.After,
 		}
+		previousRelation = relation
 		previous = mutation.Key
 	}
 	record := &workspace.record
@@ -548,6 +628,9 @@ func (c *SourceCapture) appendEntry(
 		if mutation.After != nil {
 			header[0] |= sourceCaptureAfterPresent
 		}
+		if multiRelation {
+			binary.LittleEndian.PutUint16(header[2:4], uint16(mutation.Relation))
+		}
 		binary.LittleEndian.PutUint32(header[4:8], uint32(len(mutation.Key)))
 		binary.LittleEndian.PutUint32(header[8:12], mutation.BeforeWitness.DocumentBytes)
 		binary.LittleEndian.PutUint32(header[12:16], uint32(len(mutation.After)))
@@ -572,13 +655,15 @@ func (workspace *SourceCaptureWorkspace) releaseTransitions() {
 }
 
 func (c *SourceCapture) captureBeforeWitness(
+	relation replication.RelationID,
+	key []byte,
 	document []byte,
 	workspace *SourceCaptureWorkspace,
 ) (TailBeforeWitness, error) {
 	if document == nil {
 		return TailBeforeWitness{}, nil
 	}
-	point, err := c.partitioner.program.Point(document, &workspace.document)
+	point, err := c.partitioner.RelationPoint(relation, key, document, &workspace.document)
 	if err != nil || len(document) == 0 || len(document) > replication.MaxMutationValueBytes {
 		return TailBeforeWitness{}, errors.Join(ErrSourceCapture, err)
 	}
@@ -600,9 +685,11 @@ func (c *SourceCapture) recover(
 	workspace *SourceCaptureWorkspace,
 ) error {
 	publication := sourceCapturePublication{}
+	var headerDigest [sha256.Size]byte
 	seenHeader := false
+	seenFinish := false
 	err := c.target.Collection.RangeRawCurrent(func(key, value []byte) error {
-		if len(key) != 8 {
+		if len(key) != 8 || seenFinish {
 			return ErrSourceCapture
 		}
 		applied := binary.BigEndian.Uint64(key)
@@ -614,7 +701,14 @@ func (c *SourceCapture) recover(
 			if err != nil {
 				return err
 			}
-			c.base, publication, seenHeader = cut, initial, true
+			c.base, publication, headerDigest, seenHeader = cut, initial, sha256.Sum256(value), true
+			return nil
+		}
+		if applied == sourceCaptureFinishKey {
+			if err := c.decodeFinish(value, publication, workspace); err != nil {
+				return err
+			}
+			seenFinish = true
 			return nil
 		}
 		if applied == 0 || publication.applied == math.MaxUint64 ||
@@ -634,9 +728,30 @@ func (c *SourceCapture) recover(
 		publication = publicationFromEntry(record)
 		return nil
 	})
-	if err != nil || !seenHeader || !publicationMatchesState(publication, state) {
+	if err != nil || !seenHeader {
 		return errors.Join(ErrSourceCapture, err)
 	}
+	if seenFinish {
+		if state.Binding.Distribution != string(c.partitioner.source.Distribution) ||
+			state.Binding.Shard != string(c.partitioner.source.Shard) ||
+			state.Binding.AllocationGeneration != uint64(c.partitioner.source.AllocationGeneration) ||
+			publication.applied > state.Applied ||
+			publication.term > state.LastTerm ||
+			publication.ownershipEpoch > state.Binding.OwnershipEpoch ||
+			publication.routingVersion > state.Binding.RoutingVersion ||
+			publication.routeGeneration > state.Binding.RouteGeneration ||
+			(publication.applied == state.Applied && !publicationMatchesState(publication, state)) {
+			return ErrSourceCapture
+		}
+		c.headerDigest = headerDigest
+		c.current = publication
+		c.stopped.Store(true)
+		return nil
+	}
+	if !publicationMatchesState(publication, state) {
+		return ErrSourceCapture
+	}
+	c.headerDigest = headerDigest
 	c.current = publication
 	return nil
 }
@@ -717,7 +832,7 @@ func (c *SourceCapture) decodeEntry(
 		return sourceCaptureEntry{}, ErrSourceCapture
 	}
 	transitionCount := uint64(binary.LittleEndian.Uint32(raw[16:20]))
-	if transitionCount > replicatedstate.MaxDistinctMutations {
+	if transitionCount > c.maxTransitions() {
 		return sourceCaptureEntry{}, ErrSourceCapture
 	}
 	maximumBytes := uint64(sourceCaptureEntryFixedBytes) +
@@ -754,6 +869,8 @@ func (c *SourceCapture) decodeEntry(
 		workspace.transitions = workspace.transitions[:count]
 	}
 	cursor := sourceCaptureEntryFixedBytes
+	multiRelation := c.partitioner.RelationCount() > 1
+	var previousRelation replication.RelationID
 	var previous []byte
 	for index := 0; index < count; index++ {
 		if len(raw)-cursor < sourceCaptureTransitionHeaderBytes {
@@ -761,6 +878,19 @@ func (c *SourceCapture) decodeEntry(
 		}
 		header := raw[cursor : cursor+sourceCaptureTransitionHeaderBytes]
 		flags := header[0]
+		rawRelation := replication.RelationID(binary.LittleEndian.Uint16(header[2:4]))
+		var relation replication.RelationID
+		if multiRelation {
+			if rawRelation == 0 || int(rawRelation) > c.partitioner.RelationCount() {
+				return sourceCaptureEntry{}, ErrSourceCapture
+			}
+			relation = rawRelation
+		} else {
+			if rawRelation != 0 {
+				return sourceCaptureEntry{}, ErrSourceCapture
+			}
+			relation = 1
+		}
 		keyBytes := uint64(binary.LittleEndian.Uint32(header[4:8]))
 		beforeBytes := uint64(binary.LittleEndian.Uint32(header[8:12]))
 		afterBytes := uint64(binary.LittleEndian.Uint32(header[12:16]))
@@ -771,7 +901,7 @@ func (c *SourceCapture) decodeEntry(
 		var beforeDigest [sha256.Size]byte
 		copy(beforeDigest[:], header[24:56])
 		if flags == 0 || flags&^sourceCapturePresenceMask != 0 ||
-			header[1] != 0 || binary.LittleEndian.Uint16(header[2:4]) != 0 ||
+			header[1] != 0 ||
 			keyBytes == 0 || keyBytes > replication.MaxMutationKeyBytes ||
 			beforePresent != (beforeBytes != 0) || afterPresent != (afterBytes != 0) ||
 			beforeBytes > replication.MaxMutationValueBytes ||
@@ -794,18 +924,23 @@ func (c *SourceCapture) decodeEntry(
 		if afterPresent {
 			after = raw[keyEnd:afterEnd:afterEnd]
 		}
-		if previous != nil && bytes.Compare(previous, key) >= 0 ||
-			after != nil && vibejson.Validate(after) != nil {
+		relProfile, relOK := c.partitioner.Relation(relation)
+		if !relOK ||
+			previous != nil && (relation < previousRelation ||
+				relation == previousRelation && bytes.Compare(previous, key) >= 0) ||
+			after != nil && relProfile.Kind == replicatedstate.RelationJSON && vibejson.Validate(after) != nil {
 			return sourceCaptureEntry{}, ErrSourceCapture
 		}
 		workspace.transitions[index] = TailTransition{
-			Key: key,
+			Relation: relation,
+			Key:      key,
 			BeforeWitness: TailBeforeWitness{
 				Present: beforePresent, Point: beforePoint, DocumentBytes: uint32(beforeBytes),
 				Digest: beforeDigest,
 			},
 			After: after,
 		}
+		previousRelation = relation
 		previous = key
 		cursor = afterEnd
 	}
@@ -887,12 +1022,95 @@ func (c *SourceCapture) hashEntry(
 	_, _ = h.Write(record.EntryDigest[:])
 	_, _ = h.Write(record.BeforeDataChainDigest[:])
 	_, _ = h.Write(record.AfterDataChainDigest[:])
+	multiRelation := c.partitioner.RelationCount() > 1
 	for index := range record.Transitions {
 		transition := &record.Transitions[index]
+		if multiRelation {
+			binary.LittleEndian.PutUint16(workspace.size[:2], uint16(transition.Relation))
+			_, _ = h.Write(workspace.size[:2])
+		}
 		hashTailFrame(h, &workspace.size, transition.Key)
 		hashBeforeWitness(h, &workspace.fixed, transition.BeforeWitness)
 		hashOptionalCaptureFrame(h, &workspace.size, transition.After)
 	}
+	_ = h.Sum(workspace.digest[:0])
+	return workspace.digest
+}
+
+func (c *SourceCapture) appendFinish(
+	dst []byte,
+	publication sourceCapturePublication,
+	workspace *SourceCaptureWorkspace,
+) []byte {
+	digest := c.hashFinish(publication, workspace)
+	var frame []byte
+	dst, frame = appendSourceCaptureEnvelope(dst, sourceCaptureFinishKind, sourceCaptureFinishFixedBytes)
+	copy(frame[24:56], c.partitioner.digest[:])
+	copy(frame[56:88], c.placement[:])
+	copy(frame[88:120], publication.dataChainDigest[:])
+	copy(frame[120:152], publication.entryDigest[:])
+	copy(frame[152:184], digest[:])
+	binary.LittleEndian.PutUint64(frame[184:192], publication.applied)
+	binary.LittleEndian.PutUint64(frame[192:200], publication.term)
+	binary.LittleEndian.PutUint64(frame[200:208], publication.ownershipEpoch)
+	binary.LittleEndian.PutUint64(frame[208:216], publication.routingVersion)
+	binary.LittleEndian.PutUint64(frame[216:224], publication.routeGeneration)
+	return dst
+}
+
+func (c *SourceCapture) decodeFinish(
+	raw []byte,
+	publication sourceCapturePublication,
+	workspace *SourceCaptureWorkspace,
+) error {
+	if !validSourceCaptureEnvelope(raw, sourceCaptureFinishKind, sourceCaptureFinishFixedBytes) ||
+		len(raw) != sourceCaptureFinishFixedBytes ||
+		binary.LittleEndian.Uint64(raw[16:24]) != 0 {
+		return ErrSourceCapture
+	}
+	var plan, placement, dataChain, entry, digest [sha256.Size]byte
+	copy(plan[:], raw[24:56])
+	copy(placement[:], raw[56:88])
+	copy(dataChain[:], raw[88:120])
+	copy(entry[:], raw[120:152])
+	copy(digest[:], raw[152:184])
+	got := sourceCapturePublication{
+		applied:         binary.LittleEndian.Uint64(raw[184:192]),
+		term:            binary.LittleEndian.Uint64(raw[192:200]),
+		ownershipEpoch:  binary.LittleEndian.Uint64(raw[200:208]),
+		routingVersion:  binary.LittleEndian.Uint64(raw[208:216]),
+		routeGeneration: binary.LittleEndian.Uint64(raw[216:224]),
+		entryDigest:     entry,
+		dataChainDigest: dataChain,
+	}
+	retained := c.partitioner.children[c.partitioner.retained]
+	if plan != c.partitioner.digest || placement != c.placement || got != publication ||
+		got.ownershipEpoch != uint64(retained.OwnershipEpoch) ||
+		got.routingVersion != uint64(c.partitioner.target) ||
+		(c.partitioner.targetGeneration != 0 && got.routeGeneration != c.partitioner.targetGeneration) ||
+		digest != c.hashFinish(got, workspace) {
+		return ErrSourceCapture
+	}
+	return nil
+}
+
+func (c *SourceCapture) hashFinish(
+	publication sourceCapturePublication,
+	workspace *SourceCaptureWorkspace,
+) [sha256.Size]byte {
+	h := captureHasher(workspace)
+	_, _ = h.Write(sourceCaptureFinishDomain)
+	_, _ = h.Write(c.partitioner.digest[:])
+	_, _ = h.Write(c.placement[:])
+	fixed := workspace.fixed[:0]
+	fixed = append(fixed, publication.dataChainDigest[:]...)
+	fixed = append(fixed, publication.entryDigest[:]...)
+	fixed = binary.LittleEndian.AppendUint64(fixed, publication.applied)
+	fixed = binary.LittleEndian.AppendUint64(fixed, publication.term)
+	fixed = binary.LittleEndian.AppendUint64(fixed, publication.ownershipEpoch)
+	fixed = binary.LittleEndian.AppendUint64(fixed, publication.routingVersion)
+	fixed = binary.LittleEndian.AppendUint64(fixed, publication.routeGeneration)
+	_, _ = h.Write(fixed)
 	_ = h.Sum(workspace.digest[:0])
 	return workspace.digest
 }
