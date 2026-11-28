@@ -74,6 +74,53 @@ func TestWriteBatchNoscanPosTableEdgeCases(t *testing.T) {
 	}
 }
 
+func TestWriteBatchResetReuseDeduplicatesFirstKey(t *testing.T) {
+	b := &WriteBatch{
+		active:       true,
+		maxDocuments: 64,
+		maxBytes:     4096,
+	}
+	// Populate >= 2 distinct keys so posTable is allocated.
+	if err := b.Put("k1", []byte(`{"v":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Put("k2", []byte(`{"v":2}`)); err != nil {
+		t.Fatal(err)
+	}
+	if b.Len() != 2 {
+		t.Fatalf("initial Len() = %d, want 2", b.Len())
+	}
+
+	// Reset and reuse: overwriting the very first key must deduplicate.
+	b.reset()
+	if err := b.Put("a", []byte(`{"v":10}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Put("a", []byte(`{"v":11}`)); err != nil {
+		t.Fatal(err)
+	}
+	if b.Len() != 1 {
+		t.Fatalf("after reset + duplicate first key: Len() = %d, want 1", b.Len())
+	}
+	if got := string(b.value(b.entries[0])); got != `{"v":11}` {
+		t.Fatalf("after reset + duplicate first key: value = %q, want %q", got, `{"v":11}`)
+	}
+
+	// Add a second distinct key, then update the first key again: must still find entries[0].
+	if err := b.Put("b", []byte(`{"v":20}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Put("a", []byte(`{"v":12}`)); err != nil {
+		t.Fatal(err)
+	}
+	if b.Len() != 2 {
+		t.Fatalf("after reset + second key + update first key: Len() = %d, want 2", b.Len())
+	}
+	if got := string(b.value(b.entries[0])); got != `{"v":12}` {
+		t.Fatalf("entries[0] value = %q, want %q", got, `{"v":12}`)
+	}
+}
+
 func BenchmarkStoreChunkReplace(b *testing.B) {
 	c := &Collection{}
 	doc := []byte(`{"id":7,"name":"alice","score":42,"active":true}`)

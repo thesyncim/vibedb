@@ -140,25 +140,28 @@ func (b *WriteBatch) Delete(key string) error {
 // transaction — never buy index storage while repeat-key replacement keeps
 // exact deduplication semantics with zero string or pointer allocations.
 func (b *WriteBatch) positionOf(key string) (int, bool) {
-	if len(b.posTable) != 0 {
-		mask := uint64(len(b.posTable) - 1)
-		slot := maphash.String(b.posSeed, key) & mask
-		for {
-			idx := b.posTable[slot]
-			if idx == 0 {
-				return 0, false
-			}
-			at := int(idx - 1)
-			if b.keyView(b.entries[at]) == key {
-				return at, true
-			}
-			slot = (slot + 1) & mask
+	if len(b.entries) == 0 {
+		return 0, false
+	}
+	if len(b.entries) == 1 {
+		if b.keyView(b.entries[0]) == key {
+			return 0, true
 		}
+		return 0, false
 	}
-	if len(b.entries) == 1 && b.keyView(b.entries[0]) == key {
-		return 0, true
+	mask := uint64(len(b.posTable) - 1)
+	slot := maphash.String(b.posSeed, key) & mask
+	for {
+		idx := b.posTable[slot]
+		if idx == 0 {
+			return 0, false
+		}
+		at := int(idx - 1)
+		if b.keyView(b.entries[at]) == key {
+			return at, true
+		}
+		slot = (slot + 1) & mask
 	}
-	return 0, false
 }
 
 func (b *WriteBatch) posInsert(key string, index int) {
@@ -206,6 +209,11 @@ func (b *WriteBatch) record(key string, src []byte, remove bool) error {
 		if len(b.posTable) == 0 {
 			b.posSeed = maphash.MakeSeed()
 			b.growPosTable(defaultHeapBatchPositionSlots)
+		} else if len(b.entries) == 2 {
+			// posTable may have been retained and cleared by reset(); seed both
+			// initial entries now that the batch crossed the single-entry fast path.
+			b.posInsert(b.keyView(b.entries[0]), 0)
+			b.posInsert(b.keyView(b.entries[1]), 1)
 		} else if len(b.entries)*2 > len(b.posTable) {
 			b.growPosTable(len(b.posTable) * 2)
 		} else {

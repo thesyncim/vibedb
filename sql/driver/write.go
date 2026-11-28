@@ -2581,7 +2581,9 @@ func appendTableDocumentKeyBudgeted(
 	for i, cp := range t.primaries {
 		var charge int64
 		var err error
-		dst, _, charge, err = appendDocumentKeyBudgeted(dst, document, t.meta.PrimaryKeys[i], cp, remaining, budget)
+		dst, _, charge, err = appendDocumentKeyBudgetedPart(
+			dst, document, t.meta.PrimaryKeys[i], cp, remaining, budget, i == 0,
+		)
 		if err != nil {
 			if budget != nil && totalCharge > 0 {
 				budget.release(totalCharge)
@@ -2682,6 +2684,20 @@ func appendDocumentKeyBudgeted(
 	maxKeyBytes int,
 	budget *insertSelectIntermediateBudget,
 ) ([]byte, string, int64, error) {
+	return appendDocumentKeyBudgetedPart(
+		dst, document, pointer, primary, maxKeyBytes, budget, true,
+	)
+}
+
+func appendDocumentKeyBudgetedPart(
+	dst []byte,
+	document []byte,
+	pointer string,
+	primary vibejson.CompiledPointer,
+	maxKeyBytes int,
+	budget *insertSelectIntermediateBudget,
+	includeMapOverhead bool,
+) ([]byte, string, int64, error) {
 	value, found, err := primary.GetRaw(document)
 	if err != nil {
 		return dst, "", 0, fmt.Errorf("vibedb: invalid JSON document: %w", err)
@@ -2723,7 +2739,10 @@ func appendDocumentKeyBudgeted(
 	if encoded > maxKeyBytes {
 		return dst, "", 0, durable.ErrKeyTooLarge
 	}
-	charge := insertSelectSeenKeyBytesLen(encoded)
+	charge := int64(encoded)
+	if includeMapOverhead {
+		charge = insertSelectSeenKeyBytesLen(encoded)
+	}
 	if err := budget.admit(charge); err != nil {
 		return dst, "", 0, err
 	}

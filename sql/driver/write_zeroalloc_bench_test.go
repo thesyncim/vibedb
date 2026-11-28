@@ -184,3 +184,96 @@ func BenchmarkDriverDocumentShardKeyNumeric(b *testing.B) {
 		}
 	}
 }
+
+func TestAppendTableDocumentKeyBudgetedCompositeExactCharge(t *testing.T) {
+	cp1, err := vibejson.CompilePointer("/tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp2, err := vibejson.CompilePointer("/id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbl := &table{
+		meta:      &tableMeta{PrimaryKey: "/id", PrimaryKeys: []string{"/tenant", "/id"}},
+		primary:   cp2,
+		primaries: []vibejson.CompiledPointer{cp1, cp2},
+	}
+	doc := []byte(`{"tenant":"acme","id":42}`)
+
+	var budget insertSelectIntermediateBudget
+	budget.limit = 1024
+	dst, key, charge, err := appendTableDocumentKeyBudgeted(nil, doc, tbl, 256, &budget)
+	if err != nil {
+		t.Fatalf("appendTableDocumentKeyBudgeted: %v", err)
+	}
+	wantCharge := insertSelectSeenKeyBytesLen(len(key))
+	if charge != wantCharge {
+		t.Fatalf("composite PK budget charge = %d, want %d (len(key)=%d)", charge, wantCharge, len(key))
+	}
+	if budget.used != wantCharge {
+		t.Fatalf("budget.used = %d, want %d", budget.used, wantCharge)
+	}
+	if len(dst) != len(key) {
+		t.Fatalf("len(dst) = %d, want %d", len(dst), len(key))
+	}
+}
+
+func TestValidateUniquePostimagesSingleRowFastPathEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "u_edge.vdb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	coll, err := durable.Create(f, durable.Options{
+		Indexes: []store.IndexDefinition{
+			{Name: "idx_email", Paths: []string{"/email"}, Unique: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coll.Close()
+
+	keyA, _ := primaryScalarKey(int64(1))
+	keyB, _ := primaryScalarKey(int64(2))
+	if _, err := coll.Put([]byte(keyA), []byte(`{"id":1,"email":"same@example.com"}`)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := coll.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	indexes := []indexMeta{{Name: "idx_email", Paths: []string{"/email"}, Unique: true}}
+	ctx := context.Background()
+
+	// 1. Delete keyA and insert keyB with keyA's email: single postimage, different affectedKey -> must succeed.
+	if err := validateUniquePostimages(
+		ctx, indexes, snap,
+		[]seedDocument{{key: keyB, document: []byte(`{"id":2,"email":"same@example.com"}`)}},
+		[]string{keyA},
+	); err != nil {
+		t.Fatalf("delete A + insert B with A's unique value should succeed, got: %v", err)
+	}
+
+	// 2. Self-update keyA keeping same email -> takes fast path, must succeed.
+	if err := validateUniquePostimages(
+		ctx, indexes, snap,
+		[]seedDocument{{key: keyA, document: []byte(`{"id":1,"email":"same@example.com"}`)}},
+		[]string{keyA},
+	); err != nil {
+		t.Fatalf("self-update A keeping email should succeed, got: %v", err)
+	}
+
+	// 3. Insert keyB colliding with keyA -> takes fast path, must fail.
+	if err := validateUniquePostimages(
+		ctx, indexes, snap,
+		[]seedDocument{{key: keyB, document: []byte(`{"id":2,"email":"same@example.com"}`)}},
+		nil,
+	); err == nil {
+		t.Fatal("insert B colliding with A should fail with unique constraint error")
+	}
+}
