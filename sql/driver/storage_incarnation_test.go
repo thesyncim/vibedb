@@ -450,9 +450,9 @@ func TestCatalogRejectsEmptyStorageIdentity(t *testing.T) {
 	if err := database.close(); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	raw, exists, err := readCatalogFile(path)
+	if err != nil || !exists {
+		t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 	}
 	var catalog catalogFile
 	if err := json.Unmarshal(raw, &catalog); err != nil {
@@ -463,7 +463,7 @@ func TestCatalogRejectsEmptyStorageIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if reopened, openErr := openDatabase(path); openErr == nil {
@@ -639,7 +639,7 @@ func TestOpenRejectsInvalidAndDuplicateStorageIdentities(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(path, raw, 0o600); err != nil {
+			if err := os.WriteFile(path, wrapCatalogEnvelope(raw), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			database, err := openDatabase(path)

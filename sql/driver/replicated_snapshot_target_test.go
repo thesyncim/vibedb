@@ -73,9 +73,9 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			if _, err = database.NewSession(context.Background()); !errors.Is(err, ErrReplicatedChildStageBusy) {
 				t.Fatalf("unfenced target: %v", err)
 			}
-			raw, err := os.ReadFile(core.path)
-			if err != nil {
-				t.Fatal(err)
+			raw, exists, err := readCatalogFile(core.path)
+			if err != nil || !exists {
+				t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 			}
 			var decoded catalogFileVibe
 			if err = decodeCatalogJSON(raw, &decoded); err != nil || decoded.ReplicatedApply != nil || decoded.ReplicatedChildApply == nil || decoded.ReplicatedChildApply.identity() != reserved {
@@ -106,7 +106,7 @@ func TestReplicatedSnapshotTargetHostIdentityBeforeRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = os.WriteFile(path, raw, 0o600); err != nil {
+		if err = os.WriteFile(path, wrapCatalogEnvelope(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		for _, mutate := range []func(*ReplicatedShardStoreIdentity, *ReplicatedApplyIdentity){

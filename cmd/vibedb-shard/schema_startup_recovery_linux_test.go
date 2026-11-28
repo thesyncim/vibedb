@@ -79,8 +79,12 @@ func prepareSchemaStartupTarget(t *testing.T, member *rf3testfixture.PreparedMem
 		if err != nil {
 			t.Fatal(err)
 		}
+		payload, err := sqldriver.UnwrapCatalogEnvelope(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var catalog schemaStartupCatalog
-		if err := vibejson.Unmarshal(raw, &catalog); err != nil {
+		if err := vibejson.Unmarshal(payload, &catalog); err != nil {
 			t.Fatal(err)
 		}
 		return catalog

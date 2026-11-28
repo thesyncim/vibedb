@@ -98,7 +98,17 @@ func DescribeReplicatedSchemaCatalog(path string) (ReplicatedSchemaCatalogDescri
 func openReplicatedSchemaCatalogImage(
 	raw []byte,
 ) (catalogFile, ReplicatedSchemaCatalogImage, error) {
-	if len(raw) == 0 || len(raw) > maxCatalogBytes || !utf8.Valid(raw) {
+	if len(raw) == 0 || len(raw) > maxCatalogBytes {
+		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
+	}
+	if bytes.HasPrefix(raw, catalogEnvelopeMagic[:]) {
+		unwrapped, err := unwrapCatalogEnvelope(raw)
+		if err != nil {
+			return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
+		}
+		raw = unwrapped
+	}
+	if len(raw) == 0 || !utf8.Valid(raw) {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, ErrReplicatedSchemaCatalogImage
 	}
 	var decoded catalogFileVibe

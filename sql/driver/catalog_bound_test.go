@@ -188,7 +188,7 @@ func TestOpenRejectsTableCountBeforeOpeningMaterializedHandles(t *testing.T) {
 	if len(raw) > maxCatalogBytes {
 		t.Fatalf("table-count fixture is %d bytes, larger than byte bound", len(raw))
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

@@ -15,9 +15,9 @@ func TestReplicatedSchemaCatalogImageCanonicalWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	raw, exists, err := readCatalogFile(path)
+	if err != nil || !exists {
+		t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 	}
 	witness, err := ValidateReplicatedSchemaCatalogImage(raw)
 	if err != nil {
@@ -58,6 +58,28 @@ func TestReplicatedSchemaCatalogImageCanonicalWitness(t *testing.T) {
 	changed[len(changed)-1] = ' '
 	if _, err = ValidateReplicatedSchemaCatalogImage(changed); !errors.Is(err, ErrReplicatedSchemaCatalogImage) {
 		t.Fatalf("truncated image error = %v", err)
+	}
+
+	// On-disk enveloped catalogs must unwrap to the exact same canonical witness
+	// and fail closed on any single-bit corruption or non-canonical payload.
+	onDisk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelopedWitness, err := ValidateReplicatedSchemaCatalogImage(onDisk)
+	if err != nil {
+		t.Fatalf("ValidateReplicatedSchemaCatalogImage(on-disk envelope): %v", err)
+	}
+	if envelopedWitness != witness {
+		t.Fatalf("enveloped witness = %+v, want %+v", envelopedWitness, witness)
+	}
+	corruptEnvelope := bytes.Clone(onDisk)
+	corruptEnvelope[len(corruptEnvelope)-1] ^= 0x01
+	if _, err = ValidateReplicatedSchemaCatalogImage(corruptEnvelope); !errors.Is(err, ErrReplicatedSchemaCatalogImage) || !errors.Is(err, ErrCatalogCorrupt) {
+		t.Fatalf("corrupted enveloped image error = %v, want ErrReplicatedSchemaCatalogImage + ErrCatalogCorrupt", err)
+	}
+	if _, err = ValidateReplicatedSchemaCatalogImage(wrapCatalogEnvelope(noncanonical)); !errors.Is(err, ErrReplicatedSchemaCatalogImage) {
+		t.Fatalf("noncanonical enveloped image error = %v, want ErrReplicatedSchemaCatalogImage", err)
 	}
 	if err = claim.Close(); err != nil {
 		t.Fatal(err)

@@ -68,9 +68,9 @@ func TestChildReservationRetrySettlesCatalogBeforeAcknowledging(t *testing.T) {
 			if err != nil || !found || got != reserved {
 				t.Fatalf("settled reservation: %+v %t %v", got, found, err)
 			}
-			raw, err := os.ReadFile(core.path)
-			if err != nil {
-				t.Fatal(err)
+			raw, exists, err := readCatalogFile(core.path)
+			if err != nil || !exists {
+				t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 			}
 			var reopened catalogFileVibe
 			if err := decodeCatalogJSON(raw, &reopened); err != nil {

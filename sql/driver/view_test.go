@@ -594,9 +594,9 @@ func TestCatalogViewMetadataStrictDecodeAndSemanticReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	raw, exists, err := readCatalogFile(path)
+	if err != nil || !exists {
+		t.Fatalf("read catalog: exists=%t err=%v", exists, err)
 	}
 	var decoded catalogFile
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -607,19 +607,19 @@ func TestCatalogViewMetadataStrictDecodeAndSemanticReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, semanticCorruption, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(semanticCorruption), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := openDatabase(path); err == nil || !strings.Contains(err.Error(), "metadata does not match") {
 		t.Fatalf("semantically corrupt view reopen = %v", err)
 	}
-	if err := os.WriteFile(path, raw, 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	corrupt := strings.Replace(
 		string(raw), `"outputs":[`, `"unknown":true,"outputs":[`, 1,
 	)
-	if err := os.WriteFile(path, []byte(corrupt), 0o600); err != nil {
+	if err := os.WriteFile(path, wrapCatalogEnvelope([]byte(corrupt)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := openDatabase(path); err == nil || !strings.Contains(err.Error(), "unknown member") {

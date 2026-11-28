@@ -126,6 +126,14 @@ var (
 	// encoding exceeds the bounded metadata budget. The catalog is rejected
 	// before an unbounded read or JSON encoding allocation.
 	ErrCatalogTooLarge = errors.New("vibedb: SQL catalog exceeds the metadata size bound")
+	// ErrCatalogCorrupt reports a SQL catalog file whose domain-separated
+	// SHA-256 integrity envelope is missing, truncated, malformed, or fails
+	// checksum verification.
+	ErrCatalogCorrupt = errors.New("vibedb: SQL catalog integrity check failed")
+	// ErrSequenceStateCorrupt reports a SQL sequence state file (.sequences)
+	// whose domain-separated SHA-256 integrity envelope is missing, truncated,
+	// malformed, or fails checksum verification.
+	ErrSequenceStateCorrupt = errors.New("vibedb: SQL sequence state integrity check failed")
 	// ErrTooManyTables reports a catalog whose table count would exceed the
 	// database's bounded metadata and eagerly opened durable-handle budget.
 	ErrTooManyTables = errors.New("vibedb: SQL catalog exceeds the table-count bound")
