@@ -130,6 +130,7 @@ type Parser struct {
 	conflict         InsertConflictUpdate
 	upd              UpdateStmt
 	del              DeleteStmt
+	merge            MergeStmt
 	tbl              CreateTableStmt
 	idx              CreateIndexStmt
 	alter            AlterTableStmt

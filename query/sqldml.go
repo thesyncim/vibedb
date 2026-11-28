@@ -100,6 +100,8 @@ const (
 	DMLUpdate
 	// DMLDelete removes documents.
 	DMLDelete
+	// DMLMerge executes a SQL:2003 MERGE INTO statement.
+	DMLMerge
 	// DDLCreateTable declares a collection, with or without a schema.
 	DDLCreateTable
 	// DDLCreateIndex declares an index over one or more paths.
@@ -123,6 +125,8 @@ func (k DMLKind) String() string {
 		return "UPDATE"
 	case DMLDelete:
 		return "DELETE"
+	case DMLMerge:
+		return "MERGE"
 	case DDLCreateTable:
 		return "CREATE TABLE"
 	case DDLCreateIndex:
@@ -375,6 +379,8 @@ func PrepareParsedDMLWithParameterTypes(
 		d.kind = DDLTruncate
 	case sqlast.KindDropIndex:
 		d.kind = DDLDropIndex
+	case sqlast.KindMerge:
+		d.kind = DMLMerge
 	default:
 		return nil, fmt.Errorf(
 			"query: PrepareParsedDML was given unsupported statement kind %d",

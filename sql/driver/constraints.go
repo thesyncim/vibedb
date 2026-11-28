@@ -54,6 +54,22 @@ func applyColumnDefaultsAndIdentity(
 	overriding sqlast.InsertOverriding,
 	seqProvider query.SequenceProvider,
 ) ([]byte, error) {
+	doc, err := applyColumnDefaultsAndIdentityOnly(
+		document, meta, maxDocumentBytes, overriding, seqProvider,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return applyGeneratedColumns(doc, meta, maxDocumentBytes, true)
+}
+
+func applyColumnDefaultsAndIdentityOnly(
+	document []byte,
+	meta *tableMeta,
+	maxDocumentBytes int,
+	overriding sqlast.InsertOverriding,
+	seqProvider query.SequenceProvider,
+) ([]byte, error) {
 	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 {
 		return document, nil
 	}

@@ -1508,6 +1508,10 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err != nil {
 				return err
 			}
+			patched, err = applyGeneratedColumns(patched, childTable.meta, limits.MaxDocumentBytes, false)
+			if err != nil {
+				return err
+			}
 			if err := validateDocument(childTable.schema, patched, limits.MaxDocumentBytes, &p.insertTape); err != nil {
 				return err
 			}

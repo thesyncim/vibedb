@@ -327,7 +327,7 @@ func TestRejectsMutationsTheEngineCannotExecute(t *testing.T) {
 		{"mutation OFFSET", `DELETE FROM t WHERE a = 1 LIMIT 5 OFFSET 1`, -1, "does not support OFFSET"},
 		{"a bare INSERT target alias", `INSERT INTO t x VALUES (?)`, -1, "VALUES or SELECT"},
 
-		{"MERGE", `MERGE INTO t USING u ON (t.a = u.a)`, 0, "MERGE"},
+		{"MERGE without WHEN", `MERGE INTO t USING u ON (t.a = u.a)`, -1, "WHEN"},
 		{"REPLACE", `REPLACE INTO t VALUES ('k', ?)`, 0, "REPLACE"},
 	})
 }

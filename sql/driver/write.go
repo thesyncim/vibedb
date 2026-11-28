@@ -581,16 +581,23 @@ func (d *database) createTableLockedContext(
 	var checkSQLs []string
 	var createdSequences map[string]*sequenceMeta
 	if ct := statement.Tree().CreateTable; ct != nil {
+		if err := validateGeneratedColumnDefs(ct.Columns); err != nil {
+			return nil, err
+		}
 		if schemaMetaVal != nil {
 			defaultByPath := make(map[string]string)
 			identityByPath := make(map[string]string)
 			identitySeqByPath := make(map[string]string)
+			generatedByPath := make(map[string]string)
 			for _, col := range ct.Columns {
 				if col.Path != nil {
 					colPath := string(col.Path.AppendPointer(nil))
 					colName := strings.TrimPrefix(colPath, "/")
 					if col.HasDefault && col.DefaultSQL != "" {
 						defaultByPath[colPath] = col.DefaultSQL
+					}
+					if col.HasGenerated && col.GeneratedSQL != "" {
+						generatedByPath[colPath] = col.GeneratedSQL
 					}
 					if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
 						if createdSequences == nil {
@@ -636,6 +643,9 @@ func (d *database) createTableLockedContext(
 				}
 				if idSeq, ok := identitySeqByPath[p]; ok {
 					schemaMetaVal.Fields[i].IdentitySequence = idSeq
+				}
+				if genSQL, ok := generatedByPath[p]; ok {
+					schemaMetaVal.Fields[i].GeneratedExpr = genSQL
 				}
 			}
 		} else {
@@ -1282,6 +1292,14 @@ func (c *conn) insertLocked(
 				}
 				if !matched {
 					continue
+				}
+				finalDocument, err = applyUpdateAssignmentDefaults(finalDocument, conflictUpdate.Assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession)
+				if err != nil {
+					return nil, err
+				}
+				finalDocument, err = applyGeneratedColumns(finalDocument, t.meta, limits.MaxDocumentBytes, false)
+				if err != nil {
+					return nil, err
 				}
 				if err := validateDocument(
 					t.schema, finalDocument, limits.MaxDocumentBytes,
@@ -3024,6 +3042,14 @@ func (c *conn) updateColumnsLockedReturning(
 			if err != nil {
 				return nil, err
 			}
+			document, err = applyUpdateAssignmentDefaults(document, assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession)
+			if err != nil {
+				return nil, err
+			}
+			document, err = applyGeneratedColumns(document, t.meta, limits.MaxDocumentBytes, false)
+			if err != nil {
+				return nil, err
+			}
 			if err := validateDocument(
 				t.schema, document, limits.MaxDocumentBytes, &c.insertTape,
 			); err != nil {
@@ -3349,6 +3375,10 @@ func (c *conn) updateFromJoinLockedReturning(
 			}
 		}
 		patched, err := patchJSONObject(oldDoc, patches, limits.MaxDocumentBytes)
+		if err != nil {
+			return nil, err
+		}
+		patched, err = applyGeneratedColumns(patched, t.meta, limits.MaxDocumentBytes, false)
 		if err != nil {
 			return nil, err
 		}

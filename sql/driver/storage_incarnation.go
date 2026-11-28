@@ -367,6 +367,20 @@ func (d *database) replaceTableStorageLockedContext(
 	schema *store.Schema,
 	copyDocuments bool,
 ) error {
+	return d.replaceTableStorageWithGeneratedLockedContext(
+		ctx, name, indexes, schema, copyDocuments, "", "",
+	)
+}
+
+func (d *database) replaceTableStorageWithGeneratedLockedContext(
+	ctx context.Context,
+	name string,
+	indexes []indexMeta,
+	schema *store.Schema,
+	copyDocuments bool,
+	addedGeneratedPath string,
+	addedGeneratedExpr string,
+) error {
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
 	}
@@ -395,6 +409,14 @@ func (d *database) replaceTableStorageLockedContext(
 	meta.Indexes = cloneIndexMeta(indexes)
 	meta.Schema = schemaMetaFrom(schema)
 	preserveSchemaFieldMetadata(meta.Schema, old.meta.Schema)
+	if addedGeneratedPath != "" && addedGeneratedExpr != "" && meta.Schema != nil {
+		for i := range meta.Schema.Fields {
+			if meta.Schema.Fields[i].Path == addedGeneratedPath {
+				meta.Schema.Fields[i].GeneratedExpr = addedGeneratedExpr
+				break
+			}
+		}
+	}
 	meta.Materialized = false
 	candidate := &table{
 		meta: meta, schema: schema, primary: old.primary, primaries: old.primaries,
@@ -403,8 +425,8 @@ func (d *database) replaceTableStorageLockedContext(
 		return fmt.Errorf("vibedb: replacement table %q: %w", name, err)
 	}
 	if old.collection != nil {
-		if err := d.buildReplacementStorageLocked(
-			ctx, name, old, candidate, copyDocuments,
+		if err := d.buildReplacementStorageWithGeneratedLocked(
+			ctx, name, old, candidate, copyDocuments, addedGeneratedExpr != "",
 		); err != nil {
 			return err
 		}
@@ -543,6 +565,19 @@ func (d *database) buildReplacementStorageLocked(
 	candidate *table,
 	copyDocuments bool,
 ) error {
+	return d.buildReplacementStorageWithGeneratedLocked(
+		ctx, name, old, candidate, copyDocuments, false,
+	)
+}
+
+func (d *database) buildReplacementStorageWithGeneratedLocked(
+	ctx context.Context,
+	name string,
+	old *table,
+	candidate *table,
+	copyDocuments bool,
+	recomputeGenerated bool,
+) error {
 	if err := d.ensureDataDir(); err != nil {
 		return err
 	}
@@ -588,7 +623,15 @@ func (d *database) buildReplacementStorageLocked(
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
 				}
-				entryBytes := len(key) + len(document)
+				docCopy := append([]byte(nil), document...)
+				if recomputeGenerated {
+					var genErr error
+					docCopy, genErr = applyGeneratedColumns(docCopy, candidate.meta, collection.MaxDocumentBytes(), false)
+					if genErr != nil {
+						return genErr
+					}
+				}
+				entryBytes := len(key) + len(docCopy)
 				if entryBytes > collection.MaxBatchBytes() {
 					return durable.ErrBatchTooLarge
 				}
@@ -599,7 +642,7 @@ func (d *database) buildReplacementStorageLocked(
 					}
 				}
 				batch = append(batch, seedDocument{
-					key: string(key), document: append([]byte(nil), document...),
+					key: string(key), document: docCopy,
 				})
 				batchBytes += entryBytes
 				return nil

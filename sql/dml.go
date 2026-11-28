@@ -58,6 +58,8 @@ const (
 	KindAlterSequence
 	// KindDropSequence is DROP SEQUENCE, carried in [Statement.DropSequence].
 	KindDropSequence
+	// KindMerge is a MERGE INTO statement, carried in [Statement.Merge].
+	KindMerge
 )
 
 // String answers the statement's leading keyword.
@@ -97,6 +99,8 @@ func (k Kind) String() string {
 		return "ALTER SEQUENCE"
 	case KindDropSequence:
 		return "DROP SEQUENCE"
+	case KindMerge:
+		return "MERGE"
 	}
 	return "SELECT"
 }
@@ -143,6 +147,7 @@ type Statement struct {
 	CreateSequence      *CreateSequenceStmt
 	AlterSequence       *AlterSequenceStmt
 	DropSequence        *DropSequenceStmt
+	Merge               *MergeStmt
 }
 
 // ReturnsRows reports whether this parsed statement must execute through a
@@ -151,7 +156,8 @@ func (s *Statement) ReturnsRows() bool {
 	return s != nil && (s.Kind == KindSelect ||
 		s.Kind == KindInsert && s.Insert != nil && s.Insert.Returning != nil ||
 		s.Kind == KindUpdate && s.Update != nil && s.Update.Returning != nil ||
-		s.Kind == KindDelete && s.Delete != nil && s.Delete.Returning != nil)
+		s.Kind == KindDelete && s.Delete != nil && s.Delete.Returning != nil ||
+		s.Kind == KindMerge && s.Merge != nil && s.Merge.Returning != nil)
 }
 
 // Table answers the collection the statement reads or writes.
@@ -163,6 +169,8 @@ func (s *Statement) Table() string {
 		return s.Update.Table
 	case KindDelete:
 		return s.Delete.Table
+	case KindMerge:
+		return s.Merge.TargetTable
 	case KindCreateTable:
 		return s.CreateTable.Table
 	case KindCreateIndex:
@@ -195,6 +203,8 @@ func (s *Statement) Params() int {
 		return s.Update.Params
 	case KindDelete:
 		return s.Delete.Params
+	case KindMerge:
+		return s.Merge.Params
 	case KindCreateTable, KindCreateIndex, KindAlterTable, KindDropTable, KindTruncate, KindDropIndex,
 		KindCreateView, KindDropView,
 		KindSavepoint, KindReleaseSavepoint, KindRollbackToSavepoint:

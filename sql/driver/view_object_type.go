@@ -170,6 +170,14 @@ func tableTargetRequiringBaseRelation(statement *sqlast.Statement) (viewTableTar
 				pos:  statement.Delete.Pos,
 			}, true
 		}
+	case sqlast.KindMerge:
+		if statement.Merge != nil {
+			return viewTableTarget{
+				operation: "MERGE", name: statement.Merge.TargetTable,
+				hint: "merge into a base table instead; views are read-only",
+				pos:  statement.Merge.Pos,
+			}, true
+		}
 	}
 	return viewTableTarget{}, false
 }

@@ -602,6 +602,18 @@ func (s *stmt) captureMutationImagesInto(
 				if materializeErr != nil {
 					return materializeErr
 				}
+				replacement, materializeErr = applyUpdateAssignmentDefaults(
+					replacement, assignments, t.meta, limits.MaxDocumentBytes, &s.conn.seqSession,
+				)
+				if materializeErr != nil {
+					return materializeErr
+				}
+				replacement, materializeErr = applyGeneratedColumns(
+					replacement, t.meta, limits.MaxDocumentBytes, false,
+				)
+				if materializeErr != nil {
+					return materializeErr
+				}
 				replacement, materializeErr = canonicalMutationCapturePostimage(
 					replacement, limits.MaxDocumentBytes,
 				)
@@ -612,6 +624,9 @@ func (s *stmt) captureMutationImagesInto(
 					t.schema, replacement, limits.MaxDocumentBytes,
 					&s.conn.insertTape,
 				); err != nil {
+					return err
+				}
+				if err := validateCheckConstraints(t.meta, replacement); err != nil {
 					return err
 				}
 				routeScratch, err = s.conn.routeUpdateInto(
@@ -994,6 +1009,14 @@ func (s *stmt) captureInsertConflictImagesLocked(
 				after:  beforeCopy,
 			})
 			continue
+		}
+		finalDoc, err = applyUpdateAssignmentDefaults(finalDoc, conflictUpdate.Assignments, t.meta, limits.MaxDocumentBytes, &c.seqSession)
+		if err != nil {
+			return err
+		}
+		finalDoc, err = applyGeneratedColumns(finalDoc, t.meta, limits.MaxDocumentBytes, false)
+		if err != nil {
+			return err
 		}
 		if err := validateDocument(t.schema, finalDoc, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return err

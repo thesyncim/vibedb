@@ -82,6 +82,11 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
+		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.HasGenerated {
+			if err := validateAddedGeneratedColumn(t.meta.Schema, alt.Column); err != nil {
+				return err
+			}
+		}
 		var addedFK *foreignKeyMeta
 		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.ForeignKey != nil {
 			prospectiveMeta := cloneTableMeta(t.meta)
@@ -99,8 +104,14 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if t.meta != nil && t.meta.Schema != nil {
 			prevFields = append(prevFields, t.meta.Schema.Fields...)
 		}
-		if err := d.replaceTableStorageLockedContext(
+		var addedGeneratedPath, addedGeneratedExpr string
+		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.HasGenerated && alt.Column.Path != nil {
+			addedGeneratedPath = string(alt.Column.Path.AppendPointer(nil))
+			addedGeneratedExpr = alt.Column.GeneratedSQL
+		}
+		if err := d.replaceTableStorageWithGeneratedLockedContext(
 			ctx, definition.Table, t.meta.Indexes, schema, true,
+			addedGeneratedPath, addedGeneratedExpr,
 		); err != nil {
 			return err
 		}
@@ -130,6 +141,12 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			return fmt.Errorf(
 				"%w: cannot drop column %q of table %q because foreign key constraint %q on table %q depends on it",
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, fkName, refTable,
+			)
+		}
+		if genCol := columnReferencedByGenerated(t.meta, definition.Field.Path); genCol != "" {
+			return fmt.Errorf(
+				"%w: cannot drop column %q of table %q because generated column %q depends on it",
+				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
 			)
 		}
 		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
@@ -182,6 +199,12 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if definition.Field.Path == t.meta.PrimaryKey {
 			return fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", definition.Field.Path)
 		}
+		if genCol := columnReferencedByGenerated(t.meta, definition.Field.Path); genCol != "" {
+			return fmt.Errorf(
+				"%w: cannot rename column %q of table %q because generated column %q depends on it",
+				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
+			)
+		}
 		newPtr := "/" + definition.NewName
 		var renamedMeta schemaFieldMeta
 		if t.meta != nil && t.meta.Schema != nil {
@@ -219,6 +242,9 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			ptr := string(alt.Column.Path.AppendPointer(nil))
 			for i := range t.meta.Schema.Fields {
 				if t.meta.Schema.Fields[i].Path == ptr {
+					if t.meta.Schema.Fields[i].GeneratedExpr != "" {
+						return fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
+					}
 					t.meta.Schema.Fields[i].DefaultSQL = alt.Column.DefaultSQL
 					if _, err := d.persistCatalogLocked(); err != nil {
 						return err
@@ -403,7 +429,7 @@ func (d *database) attachAddedColumnMetadataLocked(
 	if len(prevFields) > 0 {
 		prevByPath := make(map[string]schemaFieldMeta, len(prevFields))
 		for _, pf := range prevFields {
-			if pf.DefaultSQL != "" || pf.Identity != "" || pf.IdentitySequence != "" {
+			if pf.DefaultSQL != "" || pf.Identity != "" || pf.IdentitySequence != "" || pf.GeneratedExpr != "" {
 				prevByPath[pf.Path] = pf
 			}
 		}
@@ -412,6 +438,7 @@ func (d *database) attachAddedColumnMetadataLocked(
 				t.meta.Schema.Fields[i].DefaultSQL = pf.DefaultSQL
 				t.meta.Schema.Fields[i].Identity = pf.Identity
 				t.meta.Schema.Fields[i].IdentitySequence = pf.IdentitySequence
+				t.meta.Schema.Fields[i].GeneratedExpr = pf.GeneratedExpr
 				changed = true
 			}
 		}
@@ -428,6 +455,10 @@ func (d *database) attachAddedColumnMetadataLocked(
 			}
 			if col.HasDefault && col.DefaultSQL != "" {
 				t.meta.Schema.Fields[i].DefaultSQL = col.DefaultSQL
+				changed = true
+			}
+			if col.HasGenerated && col.GeneratedSQL != "" {
+				t.meta.Schema.Fields[i].GeneratedExpr = col.GeneratedSQL
 				changed = true
 			}
 			if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
@@ -501,7 +532,7 @@ func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 	}
 	byPath := make(map[string]schemaFieldMeta, len(src.Fields))
 	for _, f := range src.Fields {
-		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" {
+		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" || f.GeneratedExpr != "" {
 			byPath[f.Path] = f
 		}
 	}
@@ -513,6 +544,7 @@ func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 			dst.Fields[i].DefaultSQL = prev.DefaultSQL
 			dst.Fields[i].Identity = prev.Identity
 			dst.Fields[i].IdentitySequence = prev.IdentitySequence
+			dst.Fields[i].GeneratedExpr = prev.GeneratedExpr
 		}
 	}
 }
@@ -566,12 +598,13 @@ func (d *database) updateRenamedColumnMetadataLocked(
 		return nil
 	}
 	changed := false
-	if oldField.DefaultSQL != "" || oldField.Identity != "" || oldField.IdentitySequence != "" {
+	if oldField.DefaultSQL != "" || oldField.Identity != "" || oldField.IdentitySequence != "" || oldField.GeneratedExpr != "" {
 		for i := range t.meta.Schema.Fields {
 			if t.meta.Schema.Fields[i].Path == newPtr {
 				t.meta.Schema.Fields[i].DefaultSQL = oldField.DefaultSQL
 				t.meta.Schema.Fields[i].Identity = oldField.Identity
 				t.meta.Schema.Fields[i].IdentitySequence = oldField.IdentitySequence
+				t.meta.Schema.Fields[i].GeneratedExpr = oldField.GeneratedExpr
 				changed = true
 				break
 			}

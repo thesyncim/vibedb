@@ -1,0 +1,564 @@
+package driver
+
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/thesyncim/vibejson"
+	jsondoc "github.com/thesyncim/vibejson/document"
+
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
+)
+
+// ErrGeneratedColumnWrite reports an attempt to explicitly insert or update a
+// non-DEFAULT value into a GENERATED ALWAYS AS (...) STORED column (PG 428C9).
+var ErrGeneratedColumnWrite = errors.New("vibedb: cannot insert or update a generated column")
+
+type genColSlot struct {
+	key     string
+	exprSQL string
+	value   []byte
+	present bool
+}
+
+func hasGeneratedColumns(meta *tableMeta) bool {
+	if meta == nil || meta.Schema == nil {
+		return false
+	}
+	for i := range meta.Schema.Fields {
+		if meta.Schema.Fields[i].GeneratedExpr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func isGeneratedColumn(meta *tableMeta, colName string) bool {
+	if meta == nil || meta.Schema == nil || colName == "" {
+		return false
+	}
+	ptr := string(appendUpdateColumnPointer(nil, colName))
+	for i := range meta.Schema.Fields {
+		if meta.Schema.Fields[i].Path == ptr && meta.Schema.Fields[i].GeneratedExpr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// validateGeneratedColumnDefs validates all GENERATED ALWAYS AS (...) STORED
+// columns in a CREATE TABLE statement at DDL time.
+func validateGeneratedColumnDefs(columns []sqlast.ColumnDef) error {
+	var genSet map[string]struct{}
+	var knownCols map[string]struct{}
+	for i := range columns {
+		if columns[i].Path == nil {
+			continue
+		}
+		colName := strings.TrimPrefix(string(columns[i].Path.AppendPointer(nil)), "/")
+		if knownCols == nil {
+			knownCols = make(map[string]struct{}, len(columns))
+		}
+		knownCols[colName] = struct{}{}
+		if !columns[i].HasGenerated {
+			continue
+		}
+		if genSet == nil {
+			genSet = make(map[string]struct{})
+		}
+		genSet[colName] = struct{}{}
+	}
+	if len(genSet) == 0 {
+		return nil
+	}
+	for i := range columns {
+		if !columns[i].HasGenerated || columns[i].Path == nil {
+			continue
+		}
+		colName := strings.TrimPrefix(string(columns[i].Path.AppendPointer(nil)), "/")
+		if err := validateSingleGeneratedExpr(colName, columns[i].GeneratedSQL, columns[i].GeneratedExpr, genSet, knownCols); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateAddedGeneratedColumn validates a GENERATED ALWAYS AS (...) STORED
+// column being added via ALTER TABLE ADD COLUMN.
+func validateAddedGeneratedColumn(existing *schemaMeta, col sqlast.ColumnDef) error {
+	if !col.HasGenerated || col.Path == nil {
+		return nil
+	}
+	colName := strings.TrimPrefix(string(col.Path.AppendPointer(nil)), "/")
+	genSet := map[string]struct{}{colName: {}}
+	knownCols := map[string]struct{}{colName: {}}
+	if existing != nil {
+		for i := range existing.Fields {
+			name := strings.TrimPrefix(existing.Fields[i].Path, "/")
+			if name == "" || strings.Contains(name, "/") {
+				continue
+			}
+			knownCols[name] = struct{}{}
+			if existing.Fields[i].GeneratedExpr != "" {
+				genSet[name] = struct{}{}
+			}
+		}
+	}
+	return validateSingleGeneratedExpr(colName, col.GeneratedSQL, col.GeneratedExpr, genSet, knownCols)
+}
+
+func validateSingleGeneratedExpr(
+	colName string,
+	exprSQL string,
+	exprAST *sqlast.ScalarExpr,
+	genSet map[string]struct{},
+	knownCols map[string]struct{},
+) error {
+	if strings.TrimSpace(exprSQL) == "" {
+		return fmt.Errorf("vibedb: generated column %q has an empty generation expression", colName)
+	}
+	if exprAST != nil {
+		if err := validateGeneratedScalarAST(colName, exprAST, genSet, knownCols); err != nil {
+			return err
+		}
+	}
+	stmt, err := query.PrepareStatement("SELECT (" + exprSQL + ") FROM _gen")
+	if err != nil {
+		return fmt.Errorf("vibedb: invalid generation expression for column %q: %w", colName, err)
+	}
+	stmt.Release()
+	return nil
+}
+
+func validateGeneratedScalarAST(colName string, expr *sqlast.ScalarExpr, genSet, knownCols map[string]struct{}) error {
+	if expr == nil {
+		return nil
+	}
+	switch expr.Kind {
+	case sqlast.ScalarAggregate:
+		return fmt.Errorf("vibedb: generation expression for column %q cannot contain aggregate functions", colName)
+	case sqlast.ScalarScore:
+		return fmt.Errorf("vibedb: generation expression for column %q cannot use SCORE()", colName)
+	case sqlast.ScalarPath:
+		if err := checkGeneratedPathRef(colName, expr.Path, genSet, knownCols); err != nil {
+			return err
+		}
+	}
+	if err := validateGeneratedScalarAST(colName, expr.Left, genSet, knownCols); err != nil {
+		return err
+	}
+	if err := validateGeneratedScalarAST(colName, expr.Right, genSet, knownCols); err != nil {
+		return err
+	}
+	if err := validateGeneratedScalarAST(colName, expr.Else, genSet, knownCols); err != nil {
+		return err
+	}
+	for i := range expr.Whens {
+		w := &expr.Whens[i]
+		if err := validateGeneratedPredAST(colName, w.Predicate, genSet, knownCols); err != nil {
+			return err
+		}
+		if err := validateGeneratedScalarAST(colName, w.Match, genSet, knownCols); err != nil {
+			return err
+		}
+		if err := validateGeneratedScalarAST(colName, w.Result, genSet, knownCols); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateGeneratedPredAST(colName string, expr *sqlast.Expr, genSet, knownCols map[string]struct{}) error {
+	if expr == nil {
+		return nil
+	}
+	if expr.Subquery != nil {
+		return fmt.Errorf("vibedb: generation expression for column %q cannot contain subqueries", colName)
+	}
+	if expr.Path != nil {
+		if err := checkGeneratedPathRef(colName, expr.Path, genSet, knownCols); err != nil {
+			return err
+		}
+	}
+	if expr.RightPath != nil {
+		if err := checkGeneratedPathRef(colName, expr.RightPath, genSet, knownCols); err != nil {
+			return err
+		}
+	}
+	if err := validateGeneratedScalarAST(colName, expr.ScalarLeft, genSet, knownCols); err != nil {
+		return err
+	}
+	if err := validateGeneratedScalarAST(colName, expr.ScalarRight, genSet, knownCols); err != nil {
+		return err
+	}
+	for i := range expr.Kids {
+		if err := validateGeneratedPredAST(colName, expr.Kids[i], genSet, knownCols); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkGeneratedPathRef(colName string, path *sqlast.PathExpr, genSet, knownCols map[string]struct{}) error {
+	if path == nil || len(path.Segments) == 0 {
+		return nil
+	}
+	ref := path.Segments[0].Key
+	if ref == "" {
+		return nil
+	}
+	if ref == colName {
+		return fmt.Errorf("vibedb: cannot use generated column %q in its own generation expression", colName)
+	}
+	if _, isGen := genSet[ref]; isGen {
+		return fmt.Errorf("vibedb: cannot use generated column %q in generation expression for column %q", ref, colName)
+	}
+	if knownCols != nil {
+		if _, ok := knownCols[ref]; !ok {
+			return fmt.Errorf("vibedb: generation expression for column %q references unknown column %q", colName, ref)
+		}
+	}
+	return nil
+}
+
+// columnReferencedByGenerated returns the name of the first generated column on
+// meta whose expression references colPath (e.g. "/price"), or "" if none does.
+func columnReferencedByGenerated(meta *tableMeta, colPath string) string {
+	if meta == nil || meta.Schema == nil {
+		return ""
+	}
+	targetCol := strings.TrimPrefix(colPath, "/")
+	if targetCol == "" {
+		return ""
+	}
+	for i := range meta.Schema.Fields {
+		f := meta.Schema.Fields[i]
+		if f.GeneratedExpr == "" || f.Path == colPath {
+			continue
+		}
+		var p sqlast.Parser
+		var stmt sqlast.Statement
+		if err := p.ParseStatement(&stmt, "SELECT ("+f.GeneratedExpr+") FROM _gen"); err != nil {
+			continue
+		}
+		if stmt.Select != nil && len(stmt.Select.Columns) > 0 {
+			col := stmt.Select.Columns[0]
+			if scalarReferencesColumn(col.Scalar, targetCol) || pathReferencesColumn(col.Path, targetCol) {
+				return strings.TrimPrefix(f.Path, "/")
+			}
+		}
+	}
+	return ""
+}
+
+func pathReferencesColumn(path *sqlast.PathExpr, targetCol string) bool {
+	return path != nil && len(path.Segments) > 0 && path.Segments[0].Key == targetCol
+}
+
+func scalarReferencesColumn(expr *sqlast.ScalarExpr, targetCol string) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Kind == sqlast.ScalarPath && pathReferencesColumn(expr.Path, targetCol) {
+		return true
+	}
+	if scalarReferencesColumn(expr.Left, targetCol) ||
+		scalarReferencesColumn(expr.Right, targetCol) ||
+		scalarReferencesColumn(expr.Else, targetCol) {
+		return true
+	}
+	for i := range expr.Whens {
+		w := &expr.Whens[i]
+		if predReferencesColumn(w.Predicate, targetCol) ||
+			scalarReferencesColumn(w.Match, targetCol) ||
+			scalarReferencesColumn(w.Result, targetCol) {
+			return true
+		}
+	}
+	return false
+}
+
+func predReferencesColumn(expr *sqlast.Expr, targetCol string) bool {
+	if expr == nil {
+		return false
+	}
+	if pathReferencesColumn(expr.Path, targetCol) || pathReferencesColumn(expr.RightPath, targetCol) {
+		return true
+	}
+	if scalarReferencesColumn(expr.ScalarLeft, targetCol) || scalarReferencesColumn(expr.ScalarRight, targetCol) {
+		return true
+	}
+	for i := range expr.Kids {
+		if predReferencesColumn(expr.Kids[i], targetCol) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyGeneratedColumns evaluates all GENERATED ALWAYS AS (...) STORED columns
+// declared in meta against document and materializes their computed values into
+// the JSON object. When rejectExplicit is true (INSERT paths), any generated
+// column already present in document is rejected with ErrGeneratedColumnWrite.
+// When rejectExplicit is false (UPDATE paths), existing generated column values
+// are overwritten with freshly recomputed values.
+func applyGeneratedColumns(
+	document []byte,
+	meta *tableMeta,
+	maxDocumentBytes int,
+	rejectExplicit bool,
+) ([]byte, error) {
+	if !hasGeneratedColumns(meta) {
+		return document, nil
+	}
+	var slotsBuf [16]genColSlot
+	slots := slotsBuf[:0]
+	for i := range meta.Schema.Fields {
+		f := meta.Schema.Fields[i]
+		if f.GeneratedExpr == "" {
+			continue
+		}
+		key := strings.TrimPrefix(f.Path, "/")
+		if key == "" || strings.Contains(key, "/") {
+			continue
+		}
+		slots = append(slots, genColSlot{
+			key:     key,
+			exprSQL: f.GeneratedExpr,
+		})
+	}
+	if len(slots) == 0 {
+		return document, nil
+	}
+
+	idx, poolBuf, err := buildPooledJSONIndex(document)
+	if err != nil {
+		return document, nil
+	}
+	defer releasePooledJSONIndex(poolBuf)
+	root := idx.Root()
+	iter, isObj := root.ObjectIter()
+	if !isObj {
+		return document, nil
+	}
+	var keyScratch [64]byte
+	keyText := keyScratch[:0]
+	for {
+		key, _, hasNext := iter.NextRaw()
+		if !hasNext {
+			break
+		}
+		var keyBytes []byte
+		if raw, clean := key.StringBytes(); clean {
+			keyBytes = raw
+		} else {
+			var textErr error
+			keyText, _, textErr = key.AppendText(keyText[:0])
+			if textErr != nil {
+				return nil, textErr
+			}
+			keyBytes = keyText
+		}
+		for j := range slots {
+			if string(keyBytes) == slots[j].key {
+				if rejectExplicit {
+					return nil, fmt.Errorf(
+						"%w: cannot insert a non-DEFAULT value into column %q",
+						ErrGeneratedColumnWrite, slots[j].key,
+					)
+				}
+				slots[j].present = true
+				break
+			}
+		}
+	}
+
+	// Evaluate all generated expressions in a single SELECT against document.
+	var sb strings.Builder
+	sb.WriteString("SELECT ")
+	for i := range slots {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteByte('(')
+		sb.WriteString(slots[i].exprSQL)
+		sb.WriteByte(')')
+	}
+	sb.WriteString(" FROM _gen")
+
+	stmt, err := query.PrepareStatement(sb.String())
+	if err != nil {
+		return nil, fmt.Errorf("vibedb: compile generated column expressions: %w", err)
+	}
+	defer stmt.Release()
+
+	var rawSrc query.ValidatedRawSource
+	rawSrc.Bind(document)
+	src := query.FromValidatedRaw(&rawSrc)
+	var exec query.Exec
+	defer exec.Release()
+
+	cur, err := stmt.RunInto(&exec, src, nil)
+	if err != nil {
+		return nil, fmt.Errorf("vibedb: evaluate generated columns: %w", err)
+	}
+	if !cur.Next() {
+		for i := range slots {
+			slots[i].value = jsonNullBytes
+		}
+	} else {
+		for i := range slots {
+			cell := cur.Cell(i)
+			if cell.IsNull() {
+				slots[i].value = jsonNullBytes
+				continue
+			}
+			raw := cell.JSON()
+			if cell.Kind() == query.TypeNumber {
+				if integer, ok := canonicalComputedInteger(raw, maxDocumentBytes); ok {
+					raw = integer
+				}
+			}
+			cp := make([]byte, len(raw))
+			copy(cp, raw)
+			slots[i].value = cp
+		}
+	}
+
+	return rewriteJSONObjectWithGeneratedSlots(root, slots, maxDocumentBytes)
+}
+
+func rewriteJSONObjectWithGeneratedSlots(
+	root vibejson.Node,
+	slots []genColSlot,
+	maxDocumentBytes int,
+) ([]byte, error) {
+	iter, isObj := root.ObjectIter()
+	if !isObj && root.Kind() != jsondoc.Null {
+		return nil, errors.New("vibedb: generated column target is not a JSON object")
+	}
+	out := make([]byte, 0, 128)
+	out = append(out, '{')
+	wrote := 0
+	var keyScratch [64]byte
+	keyText := keyScratch[:0]
+	if isObj {
+		for {
+			key, val, hasNext := iter.NextRaw()
+			if !hasNext {
+				break
+			}
+			var keyStr string
+			if raw, clean := key.StringBytes(); clean {
+				keyStr = string(raw)
+			} else {
+				var textErr error
+				keyText, _, textErr = key.AppendText(keyText[:0])
+				if textErr != nil {
+					return nil, textErr
+				}
+				keyStr = string(keyText)
+			}
+			if wrote > 0 {
+				out = append(out, ',')
+			}
+			out = appendJSONString(out, keyStr)
+			out = append(out, ':')
+			replaced := false
+			for i := range slots {
+				if slots[i].key == keyStr {
+					out = append(out, slots[i].value...)
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				out = append(out, val.Bytes()...)
+			}
+			wrote++
+		}
+	}
+	for i := range slots {
+		if slots[i].present {
+			continue
+		}
+		if wrote > 0 {
+			out = append(out, ',')
+		}
+		out = appendJSONString(out, slots[i].key)
+		out = append(out, ':')
+		out = append(out, slots[i].value...)
+		wrote++
+	}
+	out = append(out, '}')
+	if maxDocumentBytes > 0 && len(out) > maxDocumentBytes {
+		return nil, durable.ErrDocumentTooLarge
+	}
+	return out, nil
+}
+
+// applyUpdateAssignmentDefaults evaluates declared DEFAULT expressions (or
+// identity/serial sequences) for any UPDATE / ON CONFLICT DO UPDATE assignment
+// of the form `col = DEFAULT` on non-generated columns, patching them into
+// document. Generated columns set to DEFAULT are left for applyGeneratedColumns.
+func applyUpdateAssignmentDefaults(
+	document []byte,
+	assignments []sqlast.UpdateAssignment,
+	meta *tableMeta,
+	maxDocumentBytes int,
+	seqProvider query.SequenceProvider,
+) ([]byte, error) {
+	if meta == nil || meta.Schema == nil || len(assignments) == 0 {
+		return document, nil
+	}
+	var patchesBuf [8]jsonObjectPatch
+	patches := patchesBuf[:0]
+	for i := range assignments {
+		if assignments[i].Value.Kind != sqlast.OperandDefault {
+			continue
+		}
+		ptr := string(appendUpdateColumnPointer(nil, assignments[i].Column))
+		for j := range meta.Schema.Fields {
+			f := meta.Schema.Fields[j]
+			if f.Path != ptr {
+				continue
+			}
+			if f.GeneratedExpr != "" {
+				break
+			}
+			if f.Identity != "" && f.IdentitySequence != "" {
+				if seqProvider == nil {
+					return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: sequence provider unavailable", assignments[i].Column)
+				}
+				v, err := seqProvider.NextVal(f.IdentitySequence)
+				if err != nil {
+					return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: %w", assignments[i].Column, err)
+				}
+				patches = append(patches, jsonObjectPatch{
+					column: assignments[i].Column,
+					value:  strconv.AppendInt(nil, v, 10),
+				})
+				break
+			}
+			if f.DefaultSQL != "" {
+				val, err := evalDefaultExpressionJSON(f.DefaultSQL, maxDocumentBytes, seqProvider)
+				if err != nil {
+					return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", assignments[i].Column, err)
+				}
+				patches = append(patches, jsonObjectPatch{
+					column: assignments[i].Column,
+					value:  val,
+				})
+			}
+			break
+		}
+	}
+	if len(patches) == 0 {
+		return document, nil
+	}
+	return patchJSONObject(document, patches, maxDocumentBytes)
+}
