@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -9,6 +10,7 @@ import (
 )
 
 func TestReviewSharedPlanProfileAdmission(t *testing.T) {
+	shardAKeys, _ := twoShardSeedKeys(t)
 	client, _ := newTwoShardCluster(t, 3)
 	t.Cleanup(func() { _ = client.Close() })
 	profiles := DefaultProfiles()
@@ -18,7 +20,7 @@ func TestReviewSharedPlanProfileAdmission(t *testing.T) {
 	executor := NewExecutor(
 		client, NewCatalogHolder(twoShardSnapshot(t, 1, 3)), Options{Profiles: profiles},
 	)
-	q := Query{SQL: `SELECT n FROM messages WHERE tenant_id = 'a1'`, Class: ClassInteractive}
+	q := Query{SQL: fmt.Sprintf(`SELECT n FROM messages WHERE tenant_id = '%s'`, shardAKeys[0]), Class: ClassInteractive}
 	if _, err := executor.Query(t.Context(), q); !errors.Is(err, queryplanner.ErrNoPlan) {
 		t.Fatalf("cold low-profile query error = %v, want planner.ErrNoPlan", err)
 	}
@@ -69,6 +71,7 @@ func TestReviewSharedPlanPartitionAdmission(t *testing.T) {
 }
 
 func TestReviewSharedPlanSameTargetParameterAdmission(t *testing.T) {
+	shardAKeys, _ := twoShardSeedKeys(t)
 	client, _ := newTwoShardCluster(t, 3)
 	t.Cleanup(func() { _ = client.Close() })
 	executor := NewExecutor(client, NewCatalogHolder(twoShardSnapshot(t, 1, 3)), Options{})
@@ -76,7 +79,7 @@ func TestReviewSharedPlanSameTargetParameterAdmission(t *testing.T) {
 		SQL:   `SELECT n FROM messages WHERE tenant_id = ? ORDER BY n LIMIT ?`,
 		Class: ClassInteractive,
 		Params: []shardservice.Param{
-			shardservice.StringParam("a1"), shardservice.NumberParam("1"),
+			shardservice.StringParam(shardAKeys[0]), shardservice.NumberParam("1"),
 		},
 	}
 	first, err := executor.Query(t.Context(), q)
@@ -98,7 +101,7 @@ func TestReviewSharedPlanSameTargetParameterAdmission(t *testing.T) {
 	// change the bound execution. The shared physical plan may be reused only
 	// after the exact target and admission context have been revalidated.
 	q.Params = []shardservice.Param{
-		shardservice.StringParam("a3"), shardservice.NumberParam("0"),
+		shardservice.StringParam(shardAKeys[1]), shardservice.NumberParam("0"),
 	}
 	second, err := executor.Query(t.Context(), q)
 	if err != nil {

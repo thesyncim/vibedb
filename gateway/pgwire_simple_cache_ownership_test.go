@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -51,8 +52,9 @@ func TestPostgreSQLSimpleCacheOwnsSplitStatementSQL(t *testing.T) {
 
 	// The second statement is cached from a substring whose source pointer is
 	// past the beginning of the reader's reused message body.
-	const a1 = `    SELECT n FROM messages WHERE tenant_id = 'a1'`
-	first := `SELECT n FROM messages WHERE tenant_id = 'a3';` + a1
+	shardAKeys, _ := twoShardSeedKeys(t)
+	a1 := fmt.Sprintf(`    SELECT n FROM messages WHERE tenant_id = '%s'`, shardAKeys[0])
+	first := fmt.Sprintf(`SELECT n FROM messages WHERE tenant_id = '%s';`, shardAKeys[1]) + a1
 	if got := diagnosticWireRows(t, session.query(t, first)); !equalStrings(got, []string{"3", "1"}) {
 		t.Fatalf("split-query rows = %v, want [3 1]", got)
 	}
@@ -60,7 +62,7 @@ func TestPostgreSQLSimpleCacheOwnsSplitStatementSQL(t *testing.T) {
 	// Overwrite the old source span with a larger, distinct payload, then send
 	// the exact cached key from offset zero. A borrowed compiled SQL string must
 	// still execute the a1 plan and return row 1.
-	churn := strings.Repeat(" ", 256) + `SELECT n FROM messages WHERE tenant_id = 'a3'`
+	churn := strings.Repeat(" ", 256) + fmt.Sprintf(`SELECT n FROM messages WHERE tenant_id = '%s'`, shardAKeys[1])
 	if got := diagnosticWireRows(t, session.query(t, churn)); !equalStrings(got, []string{"3"}) {
 		t.Fatalf("churn rows = %v, want [3]", got)
 	}
