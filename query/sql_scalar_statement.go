@@ -1639,13 +1639,7 @@ func (r *statementScalar) resultCell(value statementScalarValue, arena *[]byte) 
 		} else if value.value.isInt {
 			*arena = appendInt64ScalarDecimal(*arena, value.value.ival)
 		}
-		flag := cellNumberRaw
-		var word uint64
-		if value.value.isInt {
-			flag |= cellInteger
-			word = uint64(value.value.ival)
-		}
-		return Cell{kind: TypeNumber, flag: flag, word: word, raw: (*arena)[start:len(*arena):len(*arena)]}
+		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: (*arena)[start:len(*arena):len(*arena)]}
 	case kindString:
 		textStart := len(*arena)
 		*arena = append(*arena, value.value.sval...)
