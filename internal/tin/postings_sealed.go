@@ -53,16 +53,20 @@ type sealedPostings struct {
 	pos   []uint32
 }
 
-// sealedBlock directories one 128-row block. idW, cntW, posW, baseW are the
-// packed bit widths (1..32); idOff, cntOff, posOff, baseOff are word offsets
-// into the streams; posCkpt holds the delta-stream bit offsets (relative to
-// posOff) of rows 0, 16, ..., 112 as u16, saturating at 0xFFFF (see
-// sealedCkptEvery). Counts and bases need no checkpoints: fixed-width
-// codes seek arithmetically.
+// sealedBlock directories one 128-row block. idW and cntW are the packed bit
+// widths (0..32: idW=0 means contiguous docIDs with delta=1, cntW=0 means all
+// rows have tf=1); posW and baseW are 1..32. maxTF and minDocLen hold exact
+// per-block BM25 upper-bound statistics computed at seal time so Block-Max
+// WAND and single-term Top-K skip non-competitive blocks in O(1) without
+// unpacking docIDs or probing docLength. idOff, cntOff, posOff, baseOff are
+// word offsets into the streams; posCkpt holds the delta-stream bit offsets
+// (relative to posOff) of rows 0, 16, ..., 112 as u16, saturating at 0xFFFF.
 type sealedBlock struct {
 	rows            uint32
 	idW, cntW, posW uint8
 	baseW           uint8
+	maxTF           uint32
+	minDocLen       uint32
 	idOff, cntOff   uint32
 	posOff, baseOff uint32
 	posCkpt         [sealedCkptPerBlock]uint16
@@ -118,8 +122,11 @@ func packWidthOf(x uint32) uint8 {
 	return uint8(bits.Len32(x))
 }
 
-// packAppend appends vals at width w to out.
+// packAppend appends vals at width w to out. When w == 0, nothing is written.
 func packAppend(vals []uint32, w uint8, out []uint32) []uint32 {
+	if w == 0 || len(vals) == 0 {
+		return out
+	}
 	acc := uint64(0)
 	fill := uint(0)
 	for _, v := range vals {
@@ -137,10 +144,17 @@ func packAppend(vals []uint32, w uint8, out []uint32) []uint32 {
 	return out
 }
 
-// sealPostings compresses p, which must be sorted. It returns nil — leaving
-// the list open — when an id gap escapes 32 bits (heap DocIDs are arbitrary
-// uint64; dense build ordinals never do).
+// sealPostings compresses p, which must be sorted, without per-block document
+// length bounds (minDocLen stays 0 so readers fall back to ix.minDocLen).
+// It returns nil — leaving the list open — when an id gap escapes 32 bits.
 func sealPostings(p *postings) *sealedPostings {
+	return sealPostingsWithLens(p, nil)
+}
+
+// sealPostingsWithLens compresses p, recording exact per-block (maxTF, minDocLen)
+// when ix is non-nil. DocID deltas encode as d-1 (so contiguous runs use idW=0)
+// and term frequencies encode as tf-1 (so tf==1 blocks use cntW=0, costing 0 bits).
+func sealPostingsWithLens(p *postings, ix *Index) *sealedPostings {
 	n := len(p.ids)
 	if n == 0 || p.sealed != nil {
 		return nil
@@ -154,6 +168,7 @@ func sealPostings(p *postings) *sealedPostings {
 	}
 	var deltas [sealedBlockRows]uint32
 	var freqs [sealedBlockRows]uint32
+	var freqsM1 [sealedBlockRows]uint32
 	var baseVals [sealedBlockRows]uint32
 	gapsBuf := make([]uint32, 0, 1024)
 	for b := range nb {
@@ -166,17 +181,28 @@ func sealPostings(p *postings) *sealedPostings {
 		bl := &s.blk[b]
 		bl.rows = uint32(rows)
 		s.first[b] = uint64(p.ids[start])
-		// Widths pass over id deltas (block-first ids stay raw in first),
-		// frequencies, position gaps, and per-document bases: a base is
-		// one document length, so the block width stays narrow while
-		// long-document corpora still encode exactly.
-		idW, cntW, posW, baseW := uint8(1), uint8(1), uint8(1), uint8(1)
+		// Widths pass over d-1 id deltas (block-first ids stay raw in first),
+		// tf-1 frequencies, position gaps, and per-document bases.
+		idW, cntW := uint8(0), uint8(0)
+		posW, baseW := uint8(1), uint8(1)
+		maxTF := uint32(0)
+		minDL := uint32(0)
 		for i := range rows {
 			g := i + start
 			c := p.off[g+1] - p.off[g]
 			freqs[i] = c
-			if w := packWidth(c); w > cntW {
+			if c > maxTF {
+				maxTF = c
+			}
+			cm1 := c - 1
+			freqsM1[i] = cm1
+			if w := packWidthOf(cm1); w > cntW {
 				cntW = w
+			}
+			if ix != nil {
+				if dl := ix.docLength(p.ids[g]); minDL == 0 || dl < minDL {
+					minDL = dl
+				}
 			}
 			baseVals[i] = p.pos[p.off[g]]
 			if w := packWidth(baseVals[i]); w > baseW {
@@ -187,8 +213,9 @@ func sealPostings(p *postings) *sealedPostings {
 				if d >= 1<<32 {
 					return nil
 				}
-				deltas[i-1] = uint32(d)
-				if w := packWidth(uint32(d)); w > idW {
+				dm1 := uint32(d - 1)
+				deltas[i-1] = dm1
+				if w := packWidthOf(dm1); w > idW {
 					idW = w
 				}
 			}
@@ -200,13 +227,19 @@ func sealPostings(p *postings) *sealedPostings {
 			}
 		}
 		bl.idW, bl.cntW, bl.posW, bl.baseW = idW, cntW, posW, baseW
-		// Pack pass: id deltas skip the block-first raw id; counts and
-		// bases stream whole at their widths; gaps pack at posW with
-		// checkpoints.
+		bl.maxTF = maxTF
+		bl.minDocLen = minDL
+		// Pack pass: id deltas (d-1) skip the block-first raw id and write
+		// 0 words when idW==0; counts (tf-1) write 0 words when cntW==0;
+		// bases and position gaps pack at their widths unchanged.
 		bl.idOff = uint32(len(s.ids))
-		s.ids = packAppend(deltas[:rows-1], idW, s.ids)
+		if idW > 0 {
+			s.ids = packAppend(deltas[:rows-1], idW, s.ids)
+		}
 		bl.cntOff = uint32(len(s.cnts))
-		s.cnts = packAppend(freqs[:rows], cntW, s.cnts)
+		if cntW > 0 {
+			s.cnts = packAppend(freqsM1[:rows], cntW, s.cnts)
+		}
 		bl.baseOff = uint32(len(s.bases))
 		s.bases = packAppend(baseVals[:rows], baseW, s.bases)
 		bl.posOff = uint32(len(s.pos))
@@ -238,8 +271,8 @@ func (s *sealedPostings) sealedBytes() uint64 {
 	if s == nil {
 		return 0
 	}
-	// rows(4) + widths(4) + offsets(16) + checkpoints(8x2).
-	const blockDir = 4 + 4 + 16 + sealedCkptPerBlock*2
+	// rows(4) + widths(4) + maxTF(4) + minDocLen(4) + offsets(16) + checkpoints(8x2).
+	const blockDir = 4 + 4 + 8 + 16 + sealedCkptPerBlock*2
 	return uint64(8*len(s.first) +
 		4*(len(s.ids)+len(s.cnts)+len(s.bases)+len(s.pos)) +
 		blockDir*len(s.blk))
@@ -282,9 +315,16 @@ func (p *postings) openSealed() {
 		posBit := uint32(0)
 		for k := uint32(0); k < bl.rows; k++ {
 			if k > 0 {
-				id += DocID(idR.next(bl.idW))
+				if bl.idW == 0 {
+					id++
+				} else {
+					id += DocID(idR.next(bl.idW)) + 1
+				}
 			}
-			c := cntR.next(bl.cntW)
+			c := uint32(1)
+			if bl.cntW > 0 {
+				c = cntR.next(bl.cntW) + 1
+			}
 			ids = append(ids, id)
 			cur := baseR.next(bl.baseW)
 			pos = append(pos, cur)
@@ -305,8 +345,8 @@ func (p *postings) openSealed() {
 }
 
 // sealedAppendIDs streams every document id into out using width-specialized
-// block bit-unpacking and SIMD prefix-sum (zero heap allocations when out has
-// capacity).
+// block bit-unpacking and prefix-sum (zero heap allocations when out has
+// capacity). Contiguous blocks (idW==0) fill arithmetically without reading ids.
 func (s *sealedPostings) sealedAppendIDs(out []DocID) []DocID {
 	base := len(out)
 	out = extendN(out, int(s.n))
@@ -315,10 +355,14 @@ func (s *sealedPostings) sealedAppendIDs(out []DocID) []DocID {
 	for b := range s.blk {
 		bl := &s.blk[b]
 		rows := int(bl.rows)
-		if rows > 1 {
-			unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+		if bl.idW == 0 {
+			fillContigDocIDs(DocID(s.first[b]), out[pos:pos+rows])
+		} else {
+			if rows > 1 {
+				unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+			}
+			prefixSumDocIDsPlus1(DocID(s.first[b]), deltas[:rows-1], out[pos:pos+rows])
 		}
-		prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], out[pos:pos+rows])
 		pos += rows
 	}
 	return out
@@ -345,30 +389,34 @@ type sealedBlkCache struct {
 }
 
 // sealedBlock decodes one block's ids, frequencies, and position bases
-// into index-owned staging, returning them. Phrase lookups visit candidate
+// into query-owned staging, returning them. Phrase lookups visit candidate
 // documents in ascending order, so same-term consecutive lookups usually
 // hit the cached block and pay a binary search instead of a fresh prefix
 // decode, and the row fetch behind them finds its base already decoded.
-func (ix *Index) sealedBlock(s *sealedPostings, b int) ([]DocID, []uint32, []uint32) {
-	for i := range ix.blk {
-		if ix.blk[i].src == s && ix.blk[i].num == b {
-			return ix.blk[i].ids, ix.blk[i].cnt, ix.blk[i].base
+func (ix *Index) sealedBlock(sc *queryScratch, s *sealedPostings, b int) ([]DocID, []uint32, []uint32) {
+	for i := range sc.blk {
+		if sc.blk[i].src == s && sc.blk[i].num == b {
+			return sc.blk[i].ids, sc.blk[i].cnt, sc.blk[i].base
 		}
 	}
-	v := ix.blkVictim % sealedBlkCacheEntries
-	ix.blkVictim++
-	e := &ix.blk[v]
+	v := sc.blkVictim % sealedBlkCacheEntries
+	sc.blkVictim++
+	e := &sc.blk[v]
 	bl := &s.blk[b]
 	rows := int(bl.rows)
 	ids := extendN(e.ids[:0], rows)
 	cnts := extendN(e.cnt[:0], rows)
 	bases := extendN(e.base[:0], rows)
 	var deltas [sealedBlockRows]uint32
-	if rows > 1 {
-		unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+	if bl.idW == 0 {
+		fillContigDocIDs(DocID(s.first[b]), ids)
+	} else {
+		if rows > 1 {
+			unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+		}
+		prefixSumDocIDsPlus1(DocID(s.first[b]), deltas[:rows-1], ids)
 	}
-	prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], ids)
-	unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts)
+	unpackBlockPlus1(s.cnts, bl.cntOff, bl.cntW, rows, cnts)
 	unpackBlock(s.bases, bl.baseOff, bl.baseW, rows, bases)
 	e.ids, e.cnt, e.base = ids, cnts, bases
 	e.src, e.num = s, b
@@ -381,7 +429,7 @@ func (ix *Index) sealedBlock(s *sealedPostings, b int) ([]DocID, []uint32, []uin
 // stepping through distinct blocks) scan linearly with early exit instead
 // of paying a full block decode nobody reuses, while repeated lookups
 // (phrase slots, gallop runs) decode once and search from then on.
-func (ix *Index) sealedFindRow(s *sealedPostings, doc DocID) (int, bool) {
+func (ix *Index) sealedFindRow(sc *queryScratch, s *sealedPostings, doc DocID) (int, bool) {
 	lo, hi := 0, len(s.first)
 	for lo < hi {
 		m := lo + (hi-lo)/2
@@ -395,17 +443,17 @@ func (ix *Index) sealedFindRow(s *sealedPostings, doc DocID) (int, bool) {
 		return 0, false
 	}
 	b := lo - 1
-	for i := range ix.blk {
-		if ix.blk[i].src == s && ix.blk[i].num == b {
-			return binaryBlockRow(b, ix.blk[i].ids, doc)
+	for i := range sc.blk {
+		if sc.blk[i].src == s && sc.blk[i].num == b {
+			return binaryBlockRow(b, sc.blk[i].ids, doc)
 		}
 	}
-	if ix.missSrc == s && ix.missBlk == b {
-		ix.missSrc = nil
-		ids, _, _ := ix.sealedBlock(s, b)
+	if sc.missSrc == s && sc.missBlk == b {
+		sc.missSrc = nil
+		ids, _, _ := ix.sealedBlock(sc, s, b)
 		return binaryBlockRow(b, ids, doc)
 	}
-	ix.missSrc, ix.missBlk = s, b
+	sc.missSrc, sc.missBlk = s, b
 	return linearBlockRow(s, b, doc)
 }
 
@@ -431,11 +479,18 @@ func binaryBlockRow(b int, ids []DocID, doc DocID) (int, bool) {
 // it — usually well before the 128th row.
 func linearBlockRow(s *sealedPostings, b int, doc DocID) (int, bool) {
 	bl := &s.blk[b]
+	first := DocID(s.first[b])
+	if bl.idW == 0 {
+		if doc >= first && uint64(doc-first) < uint64(bl.rows) {
+			return b*sealedBlockRows + int(doc-first), true
+		}
+		return 0, false
+	}
 	idR := packReaderAt(s.ids, bl.idOff)
-	id := DocID(s.first[b])
+	id := first
 	for k := uint32(0); k < bl.rows; k++ {
 		if k > 0 {
-			id += DocID(idR.next(bl.idW))
+			id += DocID(idR.next(bl.idW)) + 1
 		}
 		if id == doc {
 			return b*sealedBlockRows + int(k), true
@@ -451,9 +506,9 @@ func linearBlockRow(s *sealedPostings, b int, doc DocID) (int, bool) {
 // frequency comes from cached counts and the delta bit offset accumulates
 // from the checkpoint over cached prefix counts, so only the row's own
 // gaps decode.
-func (ix *Index) sealedRowAt(s *sealedPostings, b, wrow int, out []uint32) []uint32 {
+func (ix *Index) sealedRowAt(sc *queryScratch, s *sealedPostings, b, wrow int, out []uint32) []uint32 {
 	bl := &s.blk[b]
-	_, cnts, bases := ix.sealedBlock(s, b)
+	_, cnts, bases := ix.sealedBlock(sc, s, b)
 	c := cnts[wrow]
 	base := bases[wrow]
 	anchor := wrow / sealedCkptEvery * sealedCkptEvery
@@ -490,13 +545,20 @@ func (s *sealedPostings) decodeGaps(bl *sealedBlock, posBit, base, c uint32, out
 	return out
 }
 
-// sealedRowPositions appends doc's positions to stage and returns the new
+// sealedRowPositions is a test convenience wrapper around sealedRowPositionsWithScratch.
+func (ix *Index) sealedRowPositions(s *sealedPostings, doc DocID, stage []uint32) ([]uint32, []uint32, bool) {
+	sc := ix.getQueryScratch()
+	defer ix.putQueryScratch(sc)
+	return ix.sealedRowPositionsWithScratch(sc, s, doc, stage)
+}
+
+// sealedRowPositionsWithScratch appends doc's positions to stage and returns the new
 // tail plus the extended stage, or false when doc is absent: one
 // block-index search, one cache probe, one binary search, one checkpointed
 // delta decode. It fuses sealedFindRow plus sealedRowAt so phrase lookups
 // pay the index and cache exactly once. Callers must use the extended
 // stage from here on: the tail aliases it.
-func (ix *Index) sealedRowPositions(s *sealedPostings, doc DocID, stage []uint32) ([]uint32, []uint32, bool) {
+func (ix *Index) sealedRowPositionsWithScratch(sc *queryScratch, s *sealedPostings, doc DocID, stage []uint32) ([]uint32, []uint32, bool) {
 	lo, hi := 0, len(s.first)
 	for lo < hi {
 		m := lo + (hi-lo)/2
@@ -510,14 +572,14 @@ func (ix *Index) sealedRowPositions(s *sealedPostings, doc DocID, stage []uint32
 		return nil, stage, false
 	}
 	b := lo - 1
-	for i := range ix.blk {
-		if ix.blk[i].src == s && ix.blk[i].num == b {
-			row, ok := binaryBlockRow(b, ix.blk[i].ids, doc)
+	for i := range sc.blk {
+		if sc.blk[i].src == s && sc.blk[i].num == b {
+			row, ok := binaryBlockRow(b, sc.blk[i].ids, doc)
 			if !ok {
 				return nil, stage, false
 			}
 			base := len(stage)
-			out := ix.sealedRowAt(s, b, row%sealedBlockRows, stage)
+			out := ix.sealedRowAt(sc, s, b, row%sealedBlockRows, stage)
 			return out[base:], out, true
 		}
 	}
@@ -525,13 +587,13 @@ func (ix *Index) sealedRowPositions(s *sealedPostings, doc DocID, stage []uint32
 	// probes, a positions lookup always wants the block's counts next,
 	// so the fill always pays; alternating terms would defeat a
 	// miss-twice heuristic here.
-	ids, _, _ := ix.sealedBlock(s, b)
+	ids, _, _ := ix.sealedBlock(sc, s, b)
 	row, ok := binaryBlockRow(b, ids, doc)
 	if !ok {
 		return nil, stage, false
 	}
 	base := len(stage)
-	out := ix.sealedRowAt(s, b, row%sealedBlockRows, stage)
+	out := ix.sealedRowAt(sc, s, b, row%sealedBlockRows, stage)
 	return out[base:], out, true
 }
 
@@ -549,9 +611,16 @@ func (ix *Index) sealedTermSpans(s *sealedPostings, out []spanHit, posBuf []uint
 		posBit := uint32(0)
 		for k := uint32(0); k < bl.rows; k++ {
 			if k > 0 {
-				id += DocID(idR.next(bl.idW))
+				if bl.idW == 0 {
+					id++
+				} else {
+					id += DocID(idR.next(bl.idW)) + 1
+				}
 			}
-			c := cntR.next(bl.cntW)
+			c := uint32(1)
+			if bl.cntW > 0 {
+				c = cntR.next(bl.cntW) + 1
+			}
 			pos := posBuf[:0]
 			cur := baseR.next(bl.baseW)
 			pos = append(pos, cur)
@@ -571,16 +640,17 @@ func (ix *Index) sealedTermSpans(s *sealedPostings, out []spanHit, posBuf []uint
 	return out
 }
 
-// sealedScoreGather stages a sealed term's document ids into the index-owned
+// sealedScoreGather stages a sealed term's document ids into the query-owned
 // decIDs buffer while gathering frequencies and lengths into tf/dl, so the
 // shared BM25 tail runs unchanged. Callers must not retain decIDs past the
 // drain: later sealed calls reuse it.
 func (ix *Index) sealedScoreGather(
+	sc *queryScratch,
 	s *sealedPostings,
 	tf, dl []float64,
 ) ([]DocID, []float64, []float64) {
 	n := int(s.n)
-	ids := extendN(ix.decIDs[:0], n)
+	ids := extendN(sc.decIDs[:0], n)
 	tfBase := len(tf)
 	dlBase := len(dl)
 	tf = extendN(tf, n)
@@ -595,12 +665,20 @@ func (ix *Index) sealedScoreGather(
 	for b := range s.blk {
 		bl := &s.blk[b]
 		rows := int(bl.rows)
-		if rows > 1 {
-			unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+		if bl.idW == 0 {
+			fillContigDocIDs(DocID(s.first[b]), ids[pos:pos+rows])
+		} else {
+			if rows > 1 {
+				unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+			}
+			prefixSumDocIDsPlus1(DocID(s.first[b]), deltas[:rows-1], ids[pos:pos+rows])
 		}
-		prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], ids[pos:pos+rows])
-		unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts[:rows])
-		u32ToF64(cnts[:rows], tf[tfBase+pos:tfBase+pos+rows])
+		if bl.cntW == 0 {
+			fillOnesF64(tf[tfBase+pos : tfBase+pos+rows])
+		} else {
+			unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts[:rows])
+			u32ToF64Plus1(cnts[:rows], tf[tfBase+pos:tfBase+pos+rows])
+		}
 		dlDst := dl[dlBase+pos : dlBase+pos+rows]
 		for k, id := range ids[pos : pos+rows] {
 			key := uint32(uint64(id) >> 32)
@@ -611,14 +689,14 @@ func (ix *Index) sealedScoreGather(
 					continue
 				}
 			}
-			dlDst[k] = float64(ix.docLength(id))
-			lok = ix.lenCacheOK
-			lkey = ix.lenCacheKey
-			larr = ix.lenCacheArr
-			lbase = ix.lenCacheBase
+			dlDst[k] = float64(sc.docLength(ix, id))
+			lok = sc.lenCacheOK
+			lkey = sc.lenCacheKey
+			larr = sc.lenCacheArr
+			lbase = sc.lenCacheBase
 		}
 		pos += rows
 	}
-	ix.decIDs = ids
+	sc.decIDs = ids
 	return ids, tf, dl
 }

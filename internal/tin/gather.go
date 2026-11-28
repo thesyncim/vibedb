@@ -70,7 +70,7 @@ func gatherSegGlobals(shards []Shard, terms []uint64) SegGlobals {
 		if ix == nil {
 			continue
 		}
-		ix.mu.Lock()
+		ix.mu.RLock()
 		g.nDocs += ix.nDocs
 		tokens += ix.tokens
 		for _, t := range terms {
@@ -78,7 +78,7 @@ func gatherSegGlobals(shards []Shard, terms []uint64) SegGlobals {
 				g.df[t] += p.docCount()
 			}
 		}
-		ix.mu.Unlock()
+		ix.mu.RUnlock()
 	}
 	if g.nDocs > 0 {
 		g.avg = float64(tokens) / float64(g.nDocs)
@@ -95,22 +95,23 @@ func (ix *Index) ScorePinned(q Query, topK int, out []Scored, gs *SegGlobals) ([
 	if gs == nil || topK <= 0 {
 		return out, false
 	}
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.ensureSorted()
+	ix.rlockSorted()
+	defer ix.mu.RUnlock()
+	sc := ix.getQueryScratch()
+	defer ix.putQueryScratch(sc)
 	switch q.Op {
 	case OpTerm:
 		// gs covers q's own terms, so a missing key means the term is
 		// absent everywhere: df 0, and the nil list below contributes
 		// nothing.
-		return ix.scoreSingleTopKCore(ix.post[q.Term], gs.nDocs, gs.avg,
+		return ix.scoreSingleTopKCore(sc, ix.post[q.Term], gs.nDocs, gs.avg,
 			gs.df[q.Term], q.boostOf(), topK, out)
 	case OpAnd:
 		kids := q.Kids
 		if len(kids) == 0 || !allTerms(kids) {
 			return out, false
 		}
-		return ix.scoreAndTopKCore(kids, q.boostOf(), topK, out, gs.nDocs,
+		return ix.scoreAndTopKCore(sc, kids, q.boostOf(), topK, out, gs.nDocs,
 			gs.avg, func(term uint64) int { return gs.df[term] })
 	}
 	return out, false
@@ -129,9 +130,10 @@ func (ix *Index) ScorePinnedFull(q Query, out []Scored, gs *SegGlobals) ([]Score
 	if gs == nil {
 		return out, false
 	}
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.ensureSorted()
+	ix.rlockSorted()
+	defer ix.mu.RUnlock()
+	sc := ix.getQueryScratch()
+	defer ix.putQueryScratch(sc)
 	switch q.Op {
 	case OpTerm:
 		p := ix.post[q.Term]
@@ -144,13 +146,13 @@ func (ix *Index) ScorePinnedFull(q Query, out []Scored, gs *SegGlobals) ([]Score
 		}
 		// topK covers the shard's whole list, so the heap never fills and
 		// no sealed block is ever skipped: the run is the full ranking.
-		return ix.scoreSingleTopKCore(p, gs.nDocs, gs.avg, gs.df[q.Term], q.boostOf(), n, out)
+		return ix.scoreSingleTopKCore(sc, p, gs.nDocs, gs.avg, gs.df[q.Term], q.boostOf(), n, out)
 	case OpAnd:
 		kids := q.Kids
 		if len(kids) == 0 || !allTerms(kids) {
 			return out, false
 		}
-		return ix.scoreAndFull(kids, q.boostOf(), out, gs.nDocs, gs.avg,
+		return ix.scoreAndFull(sc, kids, q.boostOf(), out, gs.nDocs, gs.avg,
 			func(term uint64) int { return gs.df[term] })
 	}
 	return out, false

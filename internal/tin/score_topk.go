@@ -33,7 +33,7 @@ package tin
 // reporting false when the query falls outside the fast path (missing
 // term, empty index, or topK outside 1..nHits-1, which the old pipeline
 // serves directly).
-func (ix *Index) scoreSingleTopK(term uint64, boost float64, topK int, out []Scored) ([]Scored, bool) {
+func (ix *Index) scoreSingleTopK(sc *queryScratch, term uint64, boost float64, topK int, out []Scored) ([]Scored, bool) {
 	p := ix.post[term]
 	if p == nil || ix.nDocs == 0 {
 		return out, false
@@ -42,7 +42,7 @@ func (ix *Index) scoreSingleTopK(term uint64, boost float64, topK int, out []Sco
 	if topK <= 0 || topK >= n {
 		return out, false
 	}
-	return ix.scoreSingleTopKCore(p, ix.nDocs, float64(ix.tokens)/float64(ix.nDocs), n,
+	return ix.scoreSingleTopKCore(sc, p, ix.nDocs, float64(ix.tokens)/float64(ix.nDocs), n,
 		boost, topK, out)
 }
 
@@ -52,19 +52,19 @@ func (ix *Index) scoreSingleTopK(term uint64, boost float64, topK int, out []Sco
 // routed wrapper it never declines, since a shard's shortfall still
 // merges exactly. Callers guarantee topK > 0: the heap root read below
 // needs a nonempty heap once full.
-func (ix *Index) scoreSingleTopKCore(p *postings, nDocs int, avg float64, df int,
+func (ix *Index) scoreSingleTopKCore(sc *queryScratch, p *postings, nDocs int, avg float64, df int,
 	boost float64, topK int, out []Scored) ([]Scored, bool) {
 	if p == nil || nDocs == 0 {
 		return out, true
 	}
 	idfV := idf(nDocs, df)
-	h := ix.topHeap[:0]
+	h := sc.topHeap[:0]
 	if p.sealed == nil {
-		h = ix.scoreOpenTopK(p, idfV, avg, boost, topK, h)
+		h = ix.scoreOpenTopK(sc, p, idfV, avg, boost, topK, h)
 	} else {
-		h = ix.scoreSealedTopK(p.sealed, idfV, avg, boost, topK, h)
+		h = ix.scoreSealedTopK(sc, p.sealed, idfV, avg, boost, topK, h)
 	}
-	ix.topHeap = h[:0]
+	sc.topHeap = h[:0]
 	sortScored(h)
 	return append(out, h...), true
 }
@@ -138,19 +138,13 @@ func heapPush(h []Scored, k int, c Scored) []Scored {
 }
 
 // scoreSealedTopK scores one sealed term into the heap, skipping blocks
-// whose count width already proves them threshold-cold.
-func (ix *Index) scoreSealedTopK(s *sealedPostings, idfV, avg, boost float64, topK int, h []Scored) []Scored {
+// whose exact (maxTF, minDocLen) bound already proves them threshold-cold.
+func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg, boost float64, topK int, h []Scored) []Scored {
 	skip := boost >= 0
-	// Chunk staging rides the index-owned kernel scratch (heap buffers
-	// shared with scoreTerm): stack arrays would escape through the
-	// indirect kernel call and allocate per block.
-	tf := ix.scoreTF[:0]
-	dl := ix.scoreDL[:0]
-	sc := ix.scoreOut[:0]
-	ids := ix.decIDs[:0]
-	// Hoisted length-cache probe, mirroring scoreOpenTopK: decoded ids
-	// walk document order, so rows share one dense length array; the
-	// slow path is docLength itself.
+	tf := qsc.scoreTF[:0]
+	dl := qsc.scoreDL[:0]
+	sc := qsc.scoreOut[:0]
+	ids := qsc.decIDs[:0]
 	var larr []uint32
 	var lbase uint64
 	var lkey uint32
@@ -160,22 +154,33 @@ func (ix *Index) scoreSealedTopK(s *sealedPostings, idfV, avg, boost float64, to
 	for b := range s.blk {
 		bl := &s.blk[b]
 		rows := int(bl.rows)
-		// cntW is the width of the block's peak frequency, so
-		// (1<<cntW)-1 caps every frequency in the block for free.
+		// Use exact per-block (maxTF, minDocLen) recorded at seal time.
+		minLen := bl.minDocLen
+		if minLen == 0 {
+			minLen = ix.minDocLen
+		}
 		if skip && len(h) == topK &&
-			blockSkippable(idfV, avg, boost, float64(uint64(1)<<bl.cntW-1), ix.minDocLen, h[0].Score) {
+			blockSkippable(idfV, avg, boost, float64(bl.maxTF), minLen, h[0].Score) {
 			continue
 		}
 		base := len(ids)
 		ids = extendN(ids, rows)
 		tf = extendN(tf[:0], rows)
 		dl = extendN(dl[:0], rows)
-		if rows > 1 {
-			unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+		if bl.idW == 0 {
+			fillContigDocIDs(DocID(s.first[b]), ids[base:base+rows])
+		} else {
+			if rows > 1 {
+				unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+			}
+			prefixSumDocIDsPlus1(DocID(s.first[b]), deltas[:rows-1], ids[base:base+rows])
 		}
-		prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], ids[base:base+rows])
-		unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts[:rows])
-		u32ToF64(cnts[:rows], tf)
+		if bl.cntW == 0 {
+			fillOnesF64(tf)
+		} else {
+			unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, cnts[:rows])
+			u32ToF64Plus1(cnts[:rows], tf)
+		}
 		for k, id := range ids[base : base+rows] {
 			key := uint32(uint64(id) >> 32)
 			slot := uint64(id) & 0xffffffff
@@ -185,11 +190,11 @@ func (ix *Index) scoreSealedTopK(s *sealedPostings, idfV, avg, boost float64, to
 					continue
 				}
 			}
-			dl[k] = float64(ix.docLength(id))
-			lok = ix.lenCacheOK
-			lkey = ix.lenCacheKey
-			larr = ix.lenCacheArr
-			lbase = ix.lenCacheBase
+			dl[k] = float64(qsc.docLength(ix, id))
+			lok = qsc.lenCacheOK
+			lkey = qsc.lenCacheKey
+			larr = qsc.lenCacheArr
+			lbase = qsc.lenCacheBase
 		}
 		sc = bm25Scores(idfV, avg, boost, tf, dl, sc[:0])
 		for i, id := range ids[base:] {
@@ -201,23 +206,20 @@ func (ix *Index) scoreSealedTopK(s *sealedPostings, idfV, avg, boost float64, to
 			}
 		}
 	}
-	ix.decIDs = ids
-	ix.scoreTF, ix.scoreDL, ix.scoreOut = tf[:0], dl[:0], sc[:0]
+	qsc.decIDs = ids
+	qsc.scoreTF, qsc.scoreDL, qsc.scoreOut = tf[:0], dl[:0], sc[:0]
 	return h
 }
 
 // scoreOpenTopK scores one open term into the heap, tracking each 128-row
 // chunk's peak frequency while filling and skipping threshold-cold chunks
 // before touching lengths or the kernel.
-func (ix *Index) scoreOpenTopK(p *postings, idfV, avg, boost float64, topK int, h []Scored) []Scored {
+func (ix *Index) scoreOpenTopK(qsc *queryScratch, p *postings, idfV, avg, boost float64, topK int, h []Scored) []Scored {
 	skip := boost >= 0
-	tf := ix.scoreTF[:0]
-	dl := ix.scoreDL[:0]
-	sc := ix.scoreOut[:0]
+	tf := qsc.scoreTF[:0]
+	dl := qsc.scoreDL[:0]
+	sc := qsc.scoreOut[:0]
 	var ids [sealedBlockRows]DocID
-	// Hoisted length-cache probe: scoring walks DocID order, so rows of
-	// a chunk share one dense length array; the slow path is docLength
-	// itself, which keeps the shared cache fields evolving identically.
 	var larr []uint32
 	var lbase uint64
 	var lkey uint32
@@ -250,11 +252,11 @@ func (ix *Index) scoreOpenTopK(p *postings, idfV, avg, boost float64, topK int, 
 					continue
 				}
 			}
-			dl[i] = float64(ix.docLength(id))
-			lok = ix.lenCacheOK
-			lkey = ix.lenCacheKey
-			larr = ix.lenCacheArr
-			lbase = ix.lenCacheBase
+			dl[i] = float64(qsc.docLength(ix, id))
+			lok = qsc.lenCacheOK
+			lkey = qsc.lenCacheKey
+			larr = qsc.lenCacheArr
+			lbase = qsc.lenCacheBase
 		}
 		if skip && len(h) == topK &&
 			blockSkippable(idfV, avg, boost, float64(maxF), ix.minDocLen, h[0].Score) {
@@ -270,6 +272,6 @@ func (ix *Index) scoreOpenTopK(p *postings, idfV, avg, boost float64, topK int, 
 			}
 		}
 	}
-	ix.scoreTF, ix.scoreDL, ix.scoreOut = tf[:0], dl[:0], sc[:0]
+	qsc.scoreTF, qsc.scoreDL, qsc.scoreOut = tf[:0], dl[:0], sc[:0]
 	return h
 }

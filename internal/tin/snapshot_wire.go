@@ -1,43 +1,67 @@
 package tin
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"sort"
 )
 
 // Snapshot wire format for persisting a complete tin.Index across process
 // restarts. Every section is length-prefixed and bounds-checked before
-// allocation, and the entire payload is protected by a trailing SHA-256
-// digest so any truncation, corruption, or version mismatch fails closed.
+// allocation, and the entire payload is protected by a trailing CRC32C
+// (Castagnoli) checksum so any truncation, corruption, or version mismatch
+// fails closed.
 //
 // Layout (little-endian):
 //
-//	magic "tinI" (4) | version u8 (=1)
+//	magic "tinI" (4) | version u8 (=2)
 //	nDocs u32 | tokens u64 | minDocLen u32
-//	dict: nDict u32 | [ hash u64 | spellLen u32 | spell bytes ]...
+//	dict: nDict u32 | [ prefixLen uvarint | suffixLen uvarint | suffix bytes ]...
+//	  (sorted in spellIdx order; FNV-1a/64 term hashes are recomputed on decode)
 //	docs: nDocs u32 | [ docID u64 | length u32 | nTerms u32 | terms[nTerms] u64 ]...
 //	post: nPost u32 | [ hash u64 | kind u8 (1=sealed, 0=open) | payload ]...
 //	  sealed payload: byteLen u32 | MarshalSealed bytes
 //	  open payload:   n u32 | ids[n] u64 | off[n+1] u32 | nPos u32 | pos[nPos] u32
-//	sha256 (32 bytes over all preceding bytes)
+//	crc32c (4 bytes LE over all preceding bytes)
 const (
 	snapshotWireMagic   = "tinI"
-	snapshotWireVersion = 1
+	snapshotWireVersion = 2
 )
 
-// MarshalSnapshot encodes ix into a self-contained, SHA-256-checksummed byte
+var snapshotCRC32CTable = crc32.MakeTable(crc32.Castagnoli)
+
+func fnv64aBytes(b []byte) uint64 {
+	var h uint64 = fnvOffset
+	for _, c := range b {
+		h = mix(h, c)
+	}
+	return h
+}
+
+func commonPrefixLen(a, b string) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+// MarshalSnapshot encodes ix into a self-contained, CRC32C-checksummed byte
 // slice that UnmarshalSnapshot restores directly without re-tokenizing or
-// re-scanning documents. Sealed posting lists are written in their compact
-// bit-packed form via MarshalSealed.
+// re-scanning documents. The sorted vocabulary is front-coded (prefixLen +
+// suffixLen uvarints + suffix bytes) and sealed posting lists are written in
+// their compact bit-packed form via MarshalSealed.
 func (ix *Index) MarshalSnapshot() ([]byte, error) {
 	if ix == nil {
 		return nil, fmt.Errorf("tin snapshot wire: nil index")
 	}
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.ensureSorted()
+	ix.rlockSorted()
+	defer ix.mu.RUnlock()
 
 	out := make([]byte, 0, 256+len(ix.docs)*32+len(ix.post)*64)
 	out = append(out, snapshotWireMagic...)
@@ -46,12 +70,16 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 	out = binary.LittleEndian.AppendUint64(out, ix.tokens)
 	out = binary.LittleEndian.AppendUint32(out, ix.minDocLen)
 
-	// Dictionary in deterministic spellIdx order.
+	// Front-coded dictionary in deterministic sorted spellIdx order.
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(ix.spellIdx)))
+	prevSpell := ""
 	for _, entry := range ix.spellIdx {
-		out = binary.LittleEndian.AppendUint64(out, entry.hash)
-		out = binary.LittleEndian.AppendUint32(out, uint32(len(entry.spell)))
-		out = append(out, entry.spell...)
+		pfx := commonPrefixLen(prevSpell, entry.spell)
+		sfx := entry.spell[pfx:]
+		out = binary.AppendUvarint(out, uint64(pfx))
+		out = binary.AppendUvarint(out, uint64(len(sfx)))
+		out = append(out, sfx...)
+		prevSpell = entry.spell
 	}
 
 	// Documents in deterministic DocID order.
@@ -105,22 +133,21 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 		}
 	}
 
-	sum := sha256.Sum256(out)
-	out = append(out, sum[:]...)
+	sum := crc32.Checksum(out, snapshotCRC32CTable)
+	out = binary.LittleEndian.AppendUint32(out, sum)
 	return out, nil
 }
 
 // UnmarshalSnapshot decodes a byte slice produced by MarshalSnapshot,
-// verifying the trailing SHA-256 digest and every structural bound before
+// verifying the trailing CRC32C checksum and every structural bound before
 // allocating. Any mismatch, truncation, or corruption fails closed.
 func UnmarshalSnapshot(b []byte) (*Index, error) {
-	if len(b) < 4+1+sha256.Size {
+	if len(b) < 4+1+4 {
 		return nil, fmt.Errorf("tin snapshot wire: truncated")
 	}
-	payload := b[:len(b)-sha256.Size]
-	wantSum := b[len(b)-sha256.Size:]
-	gotSum := sha256.Sum256(payload)
-	if string(gotSum[:]) != string(wantSum) {
+	payload := b[:len(b)-4]
+	wantSum := binary.LittleEndian.Uint32(b[len(b)-4:])
+	if gotSum := crc32.Checksum(payload, snapshotCRC32CTable); gotSum != wantSum {
 		return nil, fmt.Errorf("tin snapshot wire: checksum mismatch")
 	}
 	r := &sealReader{b: payload}
@@ -138,21 +165,37 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	if nDict > len(r.b)/12 {
+	if nDict < 0 || nDict > len(r.b)/2 {
 		return nil, fmt.Errorf("tin snapshot wire: bad dict count %d", nDict)
 	}
 	ix := NewIndex()
+	ix.dict = make(map[uint64]string, nDict)
 	ix.spellIdx = make([]spellEntry, nDict)
+	prev := make([]byte, 0, 64)
 	for i := 0; i < nDict; i++ {
-		h := r.u64()
-		slen := int(r.u32())
+		pfx, n1 := binary.Uvarint(r.b)
+		if n1 <= 0 {
+			return nil, fmt.Errorf("tin snapshot wire: bad dict prefix varint")
+		}
+		r.b = r.b[n1:]
+		sfxLen, n2 := binary.Uvarint(r.b)
+		if n2 <= 0 {
+			return nil, fmt.Errorf("tin snapshot wire: bad dict suffix varint")
+		}
+		r.b = r.b[n2:]
+		if pfx > uint64(len(prev)) || sfxLen > uint64(len(r.b)) {
+			return nil, fmt.Errorf("tin snapshot wire: bad dict entry (%d, %d)", pfx, sfxLen)
+		}
+		sfx := r.bytes(int(sfxLen))
 		if r.err != nil {
 			return nil, r.err
 		}
-		if slen > len(r.b) {
-			return nil, fmt.Errorf("tin snapshot wire: bad spell len %d", slen)
+		prev = append(prev[:pfx], sfx...)
+		spell := string(prev)
+		if i > 0 && spell <= ix.spellIdx[i-1].spell {
+			return nil, fmt.Errorf("tin snapshot wire: unsorted dict entry %d", i)
 		}
-		spell := string(r.bytes(slen))
+		h := fnv64aBytes(prev)
 		ix.dict[h] = spell
 		ix.spellIdx[i] = spellEntry{spell: spell, hash: h}
 		if len(spell) > ix.maxSpell {
@@ -164,7 +207,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	if docCount != nDocs || docCount > len(r.b)/16 {
+	if docCount < 0 || docCount != nDocs || docCount > len(r.b)/16 {
 		return nil, fmt.Errorf("tin snapshot wire: bad doc count %d (header %d)", docCount, nDocs)
 	}
 	ix.docs = make(map[DocID]docMeta, docCount)
@@ -175,7 +218,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 		if r.err != nil {
 			return nil, r.err
 		}
-		if nTerms > len(r.b)/8 {
+		if nTerms < 0 || nTerms > len(r.b)/8 {
 			return nil, fmt.Errorf("tin snapshot wire: bad doc terms count %d", nTerms)
 		}
 		var terms []uint64
@@ -199,7 +242,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
-	if nPost > len(r.b)/9 {
+	if nPost < 0 || nPost > len(r.b)/9 {
 		return nil, fmt.Errorf("tin snapshot wire: bad postings count %d", nPost)
 	}
 	ix.post = make(map[uint64]*postings, nPost)
@@ -212,7 +255,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 		switch kind {
 		case 1:
 			blen := int(r.u32())
-			if r.err != nil || blen > len(r.b) {
+			if r.err != nil || blen < 0 || blen > len(r.b) {
 				return nil, fmt.Errorf("tin snapshot wire: bad sealed length %d", blen)
 			}
 			sb := r.bytes(blen)
@@ -227,7 +270,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 				return nil, r.err
 			}
 			// Need n*8 bytes for ids + (n+1)*4 bytes for off + 4 bytes for nPos.
-			if n > len(r.b)/12 || len(r.b) < n*8+(n+1)*4+4 {
+			if n < 0 || n > len(r.b)/12 || len(r.b) < n*8+(n+1)*4+4 {
 				return nil, fmt.Errorf("tin snapshot wire: bad open list count %d", n)
 			}
 			ids := make([]DocID, n)
@@ -239,7 +282,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 				off[j] = r.u32()
 			}
 			nPos := int(r.u32())
-			if r.err != nil || nPos > len(r.b)/4 {
+			if r.err != nil || nPos < 0 || nPos > len(r.b)/4 {
 				return nil, fmt.Errorf("tin snapshot wire: bad open pos count %d", nPos)
 			}
 			pos := make([]uint32, nPos)

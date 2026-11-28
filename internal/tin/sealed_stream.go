@@ -182,9 +182,8 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 	if ix == nil {
 		return 0, fmt.Errorf("tin stream: nil index")
 	}
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	ix.ensureSorted()
+	ix.rlockSorted()
+	defer ix.mu.RUnlock()
 
 	// Collect sorted posting hashes.
 	termHashes := make([]uint64, 0, len(ix.post))
@@ -224,11 +223,15 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 			for b := range s.blk {
 				bl := &s.blk[b]
 				rows := int(bl.rows)
-				if rows > 1 {
-					unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+				if bl.idW == 0 {
+					fillContigDocIDs(DocID(s.first[b]), openIDs[pos:pos+rows])
+				} else {
+					if rows > 1 {
+						unpackBlock(s.ids, bl.idOff, bl.idW, rows-1, deltas[:rows-1])
+					}
+					prefixSumDocIDsPlus1(DocID(s.first[b]), deltas[:rows-1], openIDs[pos:pos+rows])
 				}
-				prefixSumDocIDs(DocID(s.first[b]), deltas[:rows-1], openIDs[pos:pos+rows])
-				unpackBlock(s.cnts, bl.cntOff, bl.cntW, rows, openFreqs[pos:pos+rows])
+				unpackBlockPlus1(s.cnts, bl.cntOff, bl.cntW, rows, openFreqs[pos:pos+rows])
 				pos += rows
 			}
 		}

@@ -14,6 +14,14 @@ func u32ToF64(src []uint32, dst []float64) {
 	u32ToF64Scalar(src, dst)
 }
 
+func u32ToF64Plus1(src []uint32, dst []float64) {
+	u32ToF64Plus1Scalar(src, dst)
+}
+
+func addOneU32(dst []uint32) {
+	addOneU32Scalar(dst)
+}
+
 func unpackBlock8Wide(src []uint32, n int, dst []uint32) {
 	i, wi := 0, 0
 	for ; i+4 <= n; i += 4 {

@@ -30,8 +30,8 @@ import (
 // that matches nothing, per TIN's rule; explicit empty syntax (`""`, `[]`)
 // is a parse error.
 func (ix *Index) ParseTINQL(input string) (Query, error) {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
 	p := &tinParser{ix: ix, s: input}
 	p.skipWS()
 	if p.eof() {

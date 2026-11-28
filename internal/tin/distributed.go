@@ -271,7 +271,7 @@ func CollectShardStats(shardID uint32, ix *Index, terms []uint64, dst *ShardStat
 		}
 		return
 	}
-	ix.mu.Lock()
+	ix.mu.RLock()
 	dst.DocCount = uint64(ix.nDocs)
 	dst.TotalDocLen = ix.tokens
 	dst.TermDFs = extendN(dst.TermDFs[:0], len(terms))
@@ -282,7 +282,7 @@ func CollectShardStats(shardID uint32, ix *Index, terms []uint64, dst *ShardStat
 		}
 		dst.TermDFs[i] = TermDF{Term: t, DF: df}
 	}
-	ix.mu.Unlock()
+	ix.mu.RUnlock()
 }
 
 // MergeGlobalStats merges N ShardStats into dst, computing exact cluster-wide
@@ -387,31 +387,32 @@ func SearchShardWithGlobalStats(
 	if ix == nil || gs.DocCount == 0 {
 		return out, true
 	}
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
+	ix.rlockSorted()
+	defer ix.mu.RUnlock()
 	if ix.nDocs == 0 {
 		return out, true
 	}
-	ix.ensureSorted()
+	sc := ix.getQueryScratch()
+	defer ix.putQueryScratch(sc)
 	nDocs := int(gs.DocCount)
 	avg := gs.AvgDocLen
 
 	switch q.Op {
 	case OpTerm:
-		return ix.scoreSingleTopKCore(ix.post[q.Term], nDocs, avg, gs.DF(q.Term), q.boostOf(), topK, out)
+		return ix.scoreSingleTopKCore(sc, ix.post[q.Term], nDocs, avg, gs.DF(q.Term), q.boostOf(), topK, out)
 	case OpAnd:
 		kids := q.Kids
 		if len(kids) == 0 || !allTerms(kids) {
 			return out, false
 		}
 		base := len(out)
-		res, ok := ix.scoreAndTopKCore(kids, q.boostOf(), topK, out, nDocs, avg, gs.DF)
+		res, ok := ix.scoreAndTopKCore(sc, kids, q.boostOf(), topK, out, nDocs, avg, gs.DF)
 		if ok {
 			return res, true
 		}
 		// Unselective AND on this shard: run full gateless AND under exact
 		// global stats and truncate to topK so distributed search never fails.
-		res, ok = ix.scoreAndFull(kids, q.boostOf(), out[:base], nDocs, avg, gs.DF)
+		res, ok = ix.scoreAndFull(sc, kids, q.boostOf(), out[:base], nDocs, avg, gs.DF)
 		if !ok {
 			return out[:base], false
 		}
@@ -424,7 +425,7 @@ func SearchShardWithGlobalStats(
 		if len(kids) == 0 || !allTerms(kids) {
 			return out, false
 		}
-		return ix.scoreOrWandTopKAlways(kids, q.boostOf(), topK, out, nDocs, avg, gs.DF)
+		return ix.scoreOrWandTopKAlways(sc, kids, q.boostOf(), topK, out, nDocs, avg, gs.DF)
 	default:
 		return out, false
 	}

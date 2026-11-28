@@ -35,10 +35,9 @@ func (ix *Index) RefreshScoreStats(q Query, st *ScoreStats) *ScoreStats {
 	if st == nil {
 		st = &ScoreStats{}
 	}
-	ix.mu.Lock()
-	ix.ensureSorted()
+	ix.rlockSorted()
 	nDocs, tokens := ix.nDocs, ix.tokens
-	ix.mu.Unlock()
+	ix.mu.RUnlock()
 	st.nDocs = nDocs
 	if nDocs == 0 {
 		st.avg = 0
@@ -53,12 +52,12 @@ func (ix *Index) RefreshScoreStats(q Query, st *ScoreStats) *ScoreStats {
 			// A term's document frequency is its postings count:
 			// the same length a full Match would append, without
 			// walking the list.
-			ix.mu.Lock()
+			ix.mu.RLock()
 			n := 0
 			if p := ix.post[q.Term]; p != nil {
 				n = p.docCount()
 			}
-			ix.mu.Unlock()
+			ix.mu.RUnlock()
 			st.idfs = append(st.idfs, idf(nDocs, n))
 		case OpPhrase,
 			OpThen, OpNear, OpWithin,
@@ -94,10 +93,10 @@ func RefreshSegmentedStats(shards []Shard, q Query, st *ScoreStats) *ScoreStats 
 		if ix == nil {
 			continue
 		}
-		ix.mu.Lock()
+		ix.mu.RLock()
 		nDocs += ix.nDocs
 		tokens += ix.tokens
-		ix.mu.Unlock()
+		ix.mu.RUnlock()
 	}
 	st.nDocs = nDocs
 	if nDocs == 0 {
@@ -116,11 +115,11 @@ func RefreshSegmentedStats(shards []Shard, q Query, st *ScoreStats) *ScoreStats 
 				if ix == nil {
 					continue
 				}
-				ix.mu.Lock()
+				ix.mu.RLock()
 				if p := ix.post[q.Term]; p != nil {
 					n += p.docCount()
 				}
-				ix.mu.Unlock()
+				ix.mu.RUnlock()
 			}
 			st.idfs = append(st.idfs, idf(nDocs, n))
 		case OpPhrase,
