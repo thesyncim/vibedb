@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,7 @@ type catalogAuthorityClient struct {
 	wantAuthority     serviceauthz.Authority
 	readMaximums      []uint32
 	onRead            func([]byte)
+	onAfterRead       func([]byte)
 }
 
 func TestReplicatedCatalogAttestedRouteSeedReceiptStagesAndPromotes(t *testing.T) {
@@ -1447,7 +1449,11 @@ func (client *catalogAuthorityClient) DoReplicated(
 		value, found := client.rows[string(request.Key)]
 		value = append([]byte(nil), value...)
 		state := client.state
+		onAfterRead := client.onAfterRead
 		client.mu.Unlock()
+		if onAfterRead != nil {
+			onAfterRead(request.Key)
+		}
 		kind := shardservice.ReplicatedReadMissing
 		if found {
 			kind = shardservice.ReplicatedReadFound
@@ -2793,5 +2799,288 @@ func TestRouteSeedRejectsDelayedReceiptWithoutSealingAuthority(t *testing.T) {
 	}
 	if got, err := authority.Read(t.Context()); err != nil || got.Generation() != next.Generation() {
 		t.Fatalf("fresh read after stale receipt: %v", err)
+	}
+}
+
+func TestReplicatedCatalogCutOnceReadsTripleInParallel(t *testing.T) {
+	authority, client, current := newCatalogAuthorityFixture(t)
+	var inFlight, maxInFlight atomic.Int32
+	barrier := make(chan struct{})
+	client.onRead = func(_ []byte) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur == 3 {
+			close(barrier)
+		} else {
+			select {
+			case <-barrier:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		inFlight.Add(-1)
+	}
+	cut, err := authority.readCatalogCutOnce(t.Context())
+	if err != nil {
+		t.Fatalf("parallel readCatalogCutOnce: %v", err)
+	}
+	if cut.snapshot.Generation() != current.Generation() {
+		t.Fatalf("generation = %d, want %d", cut.snapshot.Generation(), current.Generation())
+	}
+	if got := maxInFlight.Load(); got != 3 {
+		t.Fatalf("readCatalogCutOnce maxInFlight = %d, want 3", got)
+	}
+
+	// Verify Publish(expectedGeneration > 0) also reads the catalog triple concurrently.
+	inFlight.Store(0)
+	maxInFlight.Store(0)
+	barrier = make(chan struct{})
+	client.onRead = func(_ []byte) {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if cur == 3 {
+			close(barrier)
+		} else {
+			select {
+			case <-barrier:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		inFlight.Add(-1)
+	}
+	next := testCatalogAuthoritySnapshot(t, current.Generation()+1)
+	if err := authority.Publish(t.Context(), current.Generation(), next); err != nil {
+		t.Fatalf("parallel Publish: %v", err)
+	}
+	if got := maxInFlight.Load(); got != 3 {
+		t.Fatalf("Publish maxInFlight = %d, want 3", got)
+	}
+}
+
+func TestReplicatedCatalogCutOnceParallelStraddleEdgeCases(t *testing.T) {
+	t.Run("witness_linearized_before_head_refreshes", func(t *testing.T) {
+		publisher, client, current := newCatalogAuthorityFixture(t)
+		reader := newCatalogAuthorityPeer(t, publisher, NewCatalogHolder(nil), 0x92)
+		next := testCatalogAuthoritySnapshot(t, current.Generation()+1)
+		// Deterministically force witness to read Gen N (onAfterRead) BEFORE
+		// head triggers the Gen N+1 publication and reads Gen N+1.
+		headReady := make(chan struct{})
+		witnessDone := make(chan struct{})
+		var witnessReads atomic.Int32
+		client.onAfterRead = func(key []byte) {
+			if bytes.Equal(key, replicatedCatalogHeadWitnessKey) && witnessReads.Add(1) == 1 {
+				close(witnessDone)
+			}
+		}
+		client.onRead = func(key []byte) {
+			if !bytes.Equal(key, replicatedCatalogHeadKey) {
+				return
+			}
+			select {
+			case <-witnessDone:
+			case <-time.After(2 * time.Second):
+			}
+			client.mu.Lock()
+			client.onRead = nil
+			client.onAfterRead = nil
+			client.mu.Unlock()
+			if err := publisher.Publish(context.Background(), current.Generation(), next); err != nil {
+				t.Errorf("concurrent publish failed: %v", err)
+			}
+			close(headReady)
+		}
+		observed, err := reader.Read(t.Context())
+		<-headReady
+		if err != nil || observed == nil || observed.Generation() != next.Generation() {
+			t.Fatalf("witness-before-head straddle: observed=%v err=%v", observed, err)
+		}
+	})
+
+	t.Run("genesis_linearized_before_head_refreshes", func(t *testing.T) {
+		source, client, _ := newCatalogAuthorityFixture(t)
+		emptyCatalogAuthorityRows(client)
+		genesis := testCatalogAuthoritySnapshot(t, 1)
+		reader := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x93)
+		publisher := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x94)
+		genesisDone := make(chan struct{})
+		var genesisReads atomic.Int32
+		client.onAfterRead = func(key []byte) {
+			if bytes.Equal(key, replicatedCatalogGenesisKey) && genesisReads.Add(1) == 1 {
+				close(genesisDone)
+			}
+		}
+		client.onRead = func(key []byte) {
+			if !bytes.Equal(key, replicatedCatalogHeadKey) {
+				return
+			}
+			select {
+			case <-genesisDone:
+			case <-time.After(2 * time.Second):
+			}
+			client.mu.Lock()
+			client.onRead = nil
+			client.onAfterRead = nil
+			client.mu.Unlock()
+			if err := publisher.Publish(context.Background(), 0, genesis); err != nil {
+				t.Errorf("concurrent genesis publish failed: %v", err)
+			}
+		}
+		observed, err := reader.Read(t.Context())
+		if err != nil || observed == nil || observed.Generation() != 1 {
+			t.Fatalf("genesis-before-head straddle: observed=%v err=%v", observed, err)
+		}
+	})
+}
+
+func TestReplicatedCatalogPublishParallelStraddleEdgeCases(t *testing.T) {
+	t.Run("witness_linearized_before_head_succeeds", func(t *testing.T) {
+		source, client, current := newCatalogAuthorityFixture(t)
+		genNext := testCatalogAuthoritySnapshot(t, current.Generation()+1)
+		genAfter := testCatalogAuthoritySnapshot(t, current.Generation()+2)
+		peerA := newCatalogAuthorityPeer(t, source, NewCatalogHolder(genNext), 0x95)
+		peerB := newCatalogAuthorityPeer(t, source, NewCatalogHolder(current), 0x96)
+		witnessDone := make(chan struct{})
+		var witnessReads atomic.Int32
+		client.onAfterRead = func(key []byte) {
+			if bytes.Equal(key, replicatedCatalogHeadWitnessKey) && witnessReads.Add(1) == 1 {
+				close(witnessDone)
+			}
+		}
+		client.onRead = func(key []byte) {
+			if !bytes.Equal(key, replicatedCatalogHeadKey) {
+				return
+			}
+			select {
+			case <-witnessDone:
+			case <-time.After(2 * time.Second):
+			}
+			client.mu.Lock()
+			client.onRead = nil
+			client.onAfterRead = nil
+			client.mu.Unlock()
+			if err := peerB.Publish(context.Background(), current.Generation(), genNext); err != nil {
+				t.Errorf("peerB publish genNext failed: %v", err)
+			}
+		}
+		if err := peerA.Publish(t.Context(), genNext.Generation(), genAfter); err != nil {
+			t.Fatalf("peerA Publish under witness-before-head straddle: %v", err)
+		}
+		got, err := peerB.Read(t.Context())
+		if err != nil || got.Generation() != genAfter.Generation() {
+			t.Fatalf("post-publish read: got=%v err=%v", got, err)
+		}
+	})
+
+	t.Run("genesis_linearized_before_head_succeeds", func(t *testing.T) {
+		source, client, _ := newCatalogAuthorityFixture(t)
+		emptyCatalogAuthorityRows(client)
+		gen1 := testCatalogAuthoritySnapshot(t, 1)
+		gen2 := testCatalogAuthoritySnapshot(t, 2)
+		peerA := newCatalogAuthorityPeer(t, source, NewCatalogHolder(gen1), 0x97)
+		peerB := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x98)
+		genesisDone := make(chan struct{})
+		var genesisReads atomic.Int32
+		client.onAfterRead = func(key []byte) {
+			if bytes.Equal(key, replicatedCatalogGenesisKey) && genesisReads.Add(1) == 1 {
+				close(genesisDone)
+			}
+		}
+		client.onRead = func(key []byte) {
+			if !bytes.Equal(key, replicatedCatalogHeadKey) {
+				return
+			}
+			select {
+			case <-genesisDone:
+			case <-time.After(2 * time.Second):
+			}
+			client.mu.Lock()
+			client.onRead = nil
+			client.onAfterRead = nil
+			client.mu.Unlock()
+			if err := peerB.Publish(context.Background(), 0, gen1); err != nil {
+				t.Errorf("peerB publish gen1 failed: %v", err)
+			}
+		}
+		if err := peerA.Publish(t.Context(), 1, gen2); err != nil {
+			t.Fatalf("peerA Publish under genesis-before-head straddle: %v", err)
+		}
+		got, err := peerB.Read(t.Context())
+		if err != nil || got.Generation() != 2 {
+			t.Fatalf("post-publish read: got=%v err=%v", got, err)
+		}
+	})
+}
+
+func TestReplicatedCatalogParallelReadPublishStress(t *testing.T) {
+	publisher, _, current := newCatalogAuthorityFixture(t)
+	readerA := newCatalogAuthorityPeer(t, publisher, NewCatalogHolder(nil), 0x99)
+	readerB := newCatalogAuthorityPeer(t, publisher, NewCatalogHolder(nil), 0x9a)
+	const updates = 30
+	ctx := t.Context()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	for _, reader := range []*ReplicatedCatalogAuthority{readerA, readerB} {
+		wg.Add(1)
+		go func(r *ReplicatedCatalogAuthority) {
+			defer wg.Done()
+			var lastGen uint64
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				cut, err := r.readCatalogCutOnce(ctx)
+				if errors.Is(err, errCatalogReadAdvanced) {
+					continue
+				}
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if cut.snapshot.Generation() < lastGen {
+					errCh <- errors.New("non-monotonic generation observed")
+					return
+				}
+				lastGen = cut.snapshot.Generation()
+			}
+		}(reader)
+	}
+	gen := current.Generation()
+	for range updates {
+		next := testCatalogAuthoritySnapshot(t, gen+1)
+		if err := publisher.Publish(ctx, gen, next); err != nil {
+			close(done)
+			wg.Wait()
+			t.Fatalf("publish gen %d: %v", gen+1, err)
+		}
+		gen++
+	}
+	close(done)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent reader failed: %v", err)
+	}
+}
+
+func BenchmarkReplicatedCatalogCutOnceParallel(b *testing.B) {
+	authority, _, _ := newCatalogAuthorityFixture(&testing.T{})
+	ctx := b.Context()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := authority.readCatalogCutOnce(ctx); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -911,5 +913,193 @@ func TestDurableRequestDistributedRunnerRecoversPrepareConflictWitnessBeforeDeci
 				}
 			}
 		})
+	}
+}
+
+type parallelRecoveryReader struct {
+	fn func(ctx context.Context, route ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error)
+}
+
+func (r parallelRecoveryReader) ReadTransactionRecovery(
+	ctx context.Context,
+	route ReplicatedRoute,
+	read replicatedstate.TransactionRecoveryReadRequest,
+) (ReplicatedTransactionRecoveryResult, error) {
+	return r.fn(ctx, route, read)
+}
+
+func newParallelRecoveryProgress(
+	tb testing.TB,
+	targetCount int,
+	reader durableDistributedRecoveryReader,
+) (*durableDistributedProgress, []string) {
+	tb.Helper()
+	execution := typedExecutionFixtureCount(tb, targetCount)
+	_, _, baseRoute := lifecycleRunnerFixture(tb)
+	var shards []string
+	if err := execution.Targets.Reset(); err != nil {
+		tb.Fatal(err)
+	}
+	for execution.Targets.Next() {
+		shards = append(shards, strings.Clone(string(execution.Targets.Current().Shard)))
+	}
+	return &durableDistributedProgress{
+		runner: &DurableRequestDistributedRunner{
+			resolver: distributedRunnerResolver{base: baseRoute},
+			recovery: reader,
+		},
+		execution: execution,
+		next:      uint64(targetCount), // manifestCommands=1, so completed = targetCount - 1
+	}, shards
+}
+
+func TestDurableRequestRecoverPreparedPrefixParallelAndDeterministic(t *testing.T) {
+	t.Run("parallel_concurrency_and_multi_window", func(t *testing.T) {
+		const targetCount = 41 // 40 non-coordinator targets -> 2 windows (32 + 8)
+		var inFlight, maxInFlight, calls atomic.Int32
+		barrier := make(chan struct{})
+		reader := parallelRecoveryReader{
+			fn: func(_ context.Context, route ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
+				calls.Add(1)
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if cur == recoverPreparedPrefixWindow {
+					close(barrier)
+				} else if cur < recoverPreparedPrefixWindow {
+					select {
+					case <-barrier:
+					case <-time.After(100 * time.Millisecond):
+					}
+				}
+				inFlight.Add(-1)
+				return ReplicatedTransactionRecoveryResult{
+					Complete: true,
+					Records: []replicatedstate.TransactionRecoveryRecord{{
+						ID:    read.ID,
+						Role:  distributedtxn.ReplicatedRoleTarget,
+						State: uint8(distributedtxn.TargetPrepared),
+					}},
+				}, nil
+			},
+		}
+		progress, _ := newParallelRecoveryProgress(t, targetCount, reader)
+		if err := progress.recoverPreparedPrefix(t.Context(), 1); err != nil {
+			t.Fatalf("recoverPreparedPrefix: %v", err)
+		}
+		if progress.state.conflict {
+			t.Fatal("unexpected conflict on all-prepared prefix")
+		}
+		if got := calls.Load(); got != targetCount-1 {
+			t.Fatalf("recovery probes = %d, want %d", got, targetCount-1)
+		}
+		if got := maxInFlight.Load(); got < 2 || got > recoverPreparedPrefixWindow {
+			t.Fatalf("maxInFlight = %d, want in [2, %d]", got, recoverPreparedPrefixWindow)
+		}
+	})
+
+	t.Run("deterministic_error_precedence_by_target_index", func(t *testing.T) {
+		errLow := errors.New("target-02-failure")
+		errHigh := errors.New("target-08-failure")
+		highDone := make(chan struct{})
+		var shardLow, shardHigh, shardMissing string
+		reader := parallelRecoveryReader{
+			fn: func(_ context.Context, route ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
+				switch string(route.Shard) {
+				case shardHigh:
+					close(highDone)
+					return ReplicatedTransactionRecoveryResult{}, errHigh
+				case shardLow:
+					// Deliberately return AFTER shardHigh to prove index-order error precedence.
+					<-highDone
+					return ReplicatedTransactionRecoveryResult{}, errLow
+				case shardMissing:
+					return ReplicatedTransactionRecoveryResult{Complete: true}, nil // missing -> conflict
+				default:
+					return ReplicatedTransactionRecoveryResult{
+						Complete: true,
+						Records: []replicatedstate.TransactionRecoveryRecord{{
+							ID:    read.ID,
+							Role:  distributedtxn.ReplicatedRoleTarget,
+							State: uint8(distributedtxn.TargetPrepared),
+						}},
+					}, nil
+				}
+			},
+		}
+		progress, shards := newParallelRecoveryProgress(t, 12, reader)
+		// Pick three non-coordinator shards in ascending ordinal order.
+		var nonCoord []string
+		for i, s := range shards {
+			if uint32(i) == progress.execution.Recipe.Identity.CoordinatorOrdinal {
+				continue
+			}
+			nonCoord = append(nonCoord, s)
+		}
+		shardMissing, shardLow, shardHigh = nonCoord[0], nonCoord[1], nonCoord[7]
+		err := progress.recoverPreparedPrefix(t.Context(), 1)
+		if !errors.Is(err, errLow) {
+			t.Fatalf("recoverPreparedPrefix err = %v, want %v", err, errLow)
+		}
+	})
+
+	t.Run("detects_conflict_witness_in_parallel", func(t *testing.T) {
+		var conflictShard string
+		reader := parallelRecoveryReader{
+			fn: func(_ context.Context, route ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
+				state := distributedtxn.TargetPrepared
+				if string(route.Shard) == conflictShard {
+					state = distributedtxn.TargetReleased
+				}
+				return ReplicatedTransactionRecoveryResult{
+					Complete: true,
+					Records: []replicatedstate.TransactionRecoveryRecord{{
+						ID:    read.ID,
+						Role:  distributedtxn.ReplicatedRoleTarget,
+						State: uint8(state),
+					}},
+				}, nil
+			},
+		}
+		progress, shards := newParallelRecoveryProgress(t, 12, reader)
+		for i, s := range shards {
+			if uint32(i) != progress.execution.Recipe.Identity.CoordinatorOrdinal {
+				conflictShard = s
+			}
+		}
+		if err := progress.recoverPreparedPrefix(t.Context(), 1); err != nil {
+			t.Fatalf("recoverPreparedPrefix: %v", err)
+		}
+		if !progress.state.conflict {
+			t.Fatal("expected conflict=true for TargetReleased witness")
+		}
+	})
+}
+
+func BenchmarkDurableRequestRecoverPreparedPrefixParallel(b *testing.B) {
+	reader := parallelRecoveryReader{
+		fn: func(_ context.Context, _ ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
+			return ReplicatedTransactionRecoveryResult{
+				Complete: true,
+				Records: []replicatedstate.TransactionRecoveryRecord{{
+					ID:    read.ID,
+					Role:  distributedtxn.ReplicatedRoleTarget,
+					State: uint8(distributedtxn.TargetPrepared),
+				}},
+			}, nil
+		},
+	}
+	progress, _ := newParallelRecoveryProgress(b, 17, reader)
+	ctx := b.Context()
+	b.ResetTimer()
+	for b.Loop() {
+		progress.state.conflict = false
+		if err := progress.recoverPreparedPrefix(ctx, 1); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
