@@ -27,8 +27,11 @@ const (
 	AbsoluteMaxAttemptsPerIdentity           = 64
 	AbsoluteMaxRetainedCompletionBytes int64 = 128 << 20
 
-	tenantSlotBytes     = replication.MaxIdentityBytes
-	completionSlotBytes = replicatedstate.MaxCompletionEnvelopeBytes
+	tenantSlotBytes       = replication.MaxIdentityBytes
+	completionSlotBytes   = replicatedstate.MaxCompletionEnvelopeBytes
+	maxRegistryShards     = 64
+	minShardedGroups      = 16
+	minIdentitiesPerShard = 32
 )
 
 const noIndex = ^uint32(0)
@@ -225,6 +228,11 @@ type ProposalEnqueuer interface {
 	) error
 }
 
+type paddedRegistryShard struct {
+	registry Registry
+	_        [64]byte
+}
+
 // Registry owns bounded waiter identities for one or more serialized Host
 // lanes. Live Hosts sharing a Registry must own disjoint GroupKeys. Replacing a
 // GroupKey owner requires fencing old ingress, terminating and closing the old
@@ -239,6 +247,10 @@ type Registry struct {
 	hashMask       uint64
 	registryID     uint64
 	nextOwnerEpoch uint64
+
+	shardSeed maphash.Seed
+	shardMask uint64
+	shards    []paddedRegistryShard
 
 	table             []positionSlot
 	groupTable        []pendingGroupSlot
@@ -258,32 +270,84 @@ type Registry struct {
 	closed      bool
 }
 
-// NewRegistry allocates every retained table, identity byte, completion byte,
-// and waiter wake channel before any proposal can be registered.
-func NewRegistry(limits Limits) (*Registry, error) {
-	completionBytes, tenantBytes, tableSize, groupTableSize, err := validateLimits(limits)
-	if err != nil {
-		return nil, err
+func chooseRegistryShardCount(limits Limits) int {
+	if limits.MaxGroups < minShardedGroups {
+		return 1
 	}
-	registryID, err := allocateRegistryID()
-	if err != nil {
-		return nil, err
+	shards := maxRegistryShards
+	for shards > 1 {
+		perIdentities := limits.MaxOutstandingIdentities / shards
+		perAttempts := limits.MaxOutstandingAttempts / shards
+		perWaiters := limits.MaxWaiters / shards
+		perCompletion := limits.MaxRetainedCompletionBytes / int64(shards)
+		if limits.MaxGroups >= shards &&
+			perIdentities >= minIdentitiesPerShard &&
+			perAttempts >= perIdentities &&
+			perAttempts >= limits.MaxAttemptsPerIdentity &&
+			perWaiters >= perIdentities &&
+			int64(perIdentities)*int64(completionSlotBytes) <= perCompletion {
+			return shards
+		}
+		shards >>= 1
 	}
-	registry := &Registry{
-		limits:            limits,
-		seed:              maphash.MakeSeed(),
-		hashMask:          math.MaxUint64,
-		registryID:        registryID,
-		table:             make([]positionSlot, tableSize),
-		groupTable:        make([]pendingGroupSlot, groupTableSize),
-		entries:           make([]entryRecord, limits.MaxOutstandingIdentities),
-		attempts:          make([]attemptRecord, limits.MaxOutstandingAttempts),
-		waiters:           make([]waiterRecord, limits.MaxWaiters),
-		tenantArena:       make([]byte, tenantBytes),
-		completionArena:   make([]byte, completionBytes),
-		settlementScratch: make([]byte, completionSlotBytes),
-		freeEntry:         0, freeAttempt: 0, freeWaiter: 0,
+	return 1
+}
+
+func shardLimitsForIndex(limits Limits, shards, index int) Limits {
+	perGroups := min(limits.MaxGroups, max(16, (limits.MaxGroups/shards)*2))
+	perIdentities := limits.MaxOutstandingIdentities / shards
+	if index < limits.MaxOutstandingIdentities%shards {
+		perIdentities++
 	}
+	perAttempts := limits.MaxOutstandingAttempts / shards
+	if index < limits.MaxOutstandingAttempts%shards {
+		perAttempts++
+	}
+	perWaiters := limits.MaxWaiters / shards
+	if index < limits.MaxWaiters%shards {
+		perWaiters++
+	}
+	perCompletion := limits.MaxRetainedCompletionBytes / int64(shards)
+	if int64(index) < limits.MaxRetainedCompletionBytes%int64(shards) {
+		perCompletion++
+	}
+	if needed := int64(perIdentities) * int64(completionSlotBytes); perCompletion < needed {
+		perCompletion = needed
+	}
+	return Limits{
+		MaxGroups:                  perGroups,
+		MaxOutstandingIdentities:   perIdentities,
+		MaxOutstandingAttempts:     perAttempts,
+		MaxWaiters:                 perWaiters,
+		MaxAttemptsPerIdentity:     limits.MaxAttemptsPerIdentity,
+		MaxRetainedCompletionBytes: perCompletion,
+	}
+}
+
+func initRegistryState(
+	registry *Registry,
+	limits Limits,
+	registryID uint64,
+	completionBytes int,
+	tenantBytes int,
+	tableSize int,
+	groupTableSize int,
+) {
+	registry.limits = limits
+	registry.seed = maphash.MakeSeed()
+	registry.hashMask = math.MaxUint64
+	registry.registryID = registryID
+	registry.table = make([]positionSlot, tableSize)
+	registry.groupTable = make([]pendingGroupSlot, groupTableSize)
+	registry.entries = make([]entryRecord, limits.MaxOutstandingIdentities)
+	registry.attempts = make([]attemptRecord, limits.MaxOutstandingAttempts)
+	registry.waiters = make([]waiterRecord, limits.MaxWaiters)
+	registry.tenantArena = make([]byte, tenantBytes)
+	registry.completionArena = make([]byte, completionBytes)
+	registry.settlementScratch = make([]byte, completionSlotBytes)
+	registry.freeEntry = 0
+	registry.freeAttempt = 0
+	registry.freeWaiter = 0
 	for index := range registry.entries {
 		registry.entries[index].freeOrGroupNext = nextFree(index, len(registry.entries))
 		registry.entries[index].groupPrevious = noIndex
@@ -313,6 +377,90 @@ func NewRegistry(limits Limits) (*Registry, error) {
 	registry.stats.GroupTableCapacity = len(registry.groupTable)
 	registry.stats.TenantArenaBytes = len(registry.tenantArena)
 	registry.stats.CompletionArenaBytes = len(registry.completionArena)
+}
+
+func (registry *Registry) shardForGroup(group raftmember.GroupKey) *Registry {
+	if len(registry.shards) == 0 {
+		return registry
+	}
+	hash := hashGroup(registry.shardSeed, group)
+	return &registry.shards[hash&registry.shardMask].registry
+}
+
+func (registry *Registry) settleOwnedAppliedBatchSharded(
+	owner raftmember.AppliedSourceOwner,
+	token raftmember.AppliedSourceToken,
+	batch raftmember.AppliedBatch,
+) error {
+	if registry == nil {
+		return ErrRegistryClosed
+	}
+	return registry.shardForGroup(owner.Group).settleOwnedAppliedBatch(owner, token, batch)
+}
+
+// NewRegistry allocates every retained table, identity byte, completion byte,
+// and waiter wake channel before any proposal can be registered.
+func NewRegistry(limits Limits) (*Registry, error) {
+	completionBytes, tenantBytes, tableSize, groupTableSize, err := validateLimits(limits)
+	if err != nil {
+		return nil, err
+	}
+	registryID, err := allocateRegistryID()
+	if err != nil {
+		return nil, err
+	}
+	shardCount := chooseRegistryShardCount(limits)
+	if shardCount == 1 {
+		registry := &Registry{}
+		initRegistryState(
+			registry, limits, registryID,
+			completionBytes, tenantBytes, tableSize, groupTableSize,
+		)
+		return registry, nil
+	}
+	type validatedShardPlan struct {
+		limits         Limits
+		completion     int
+		tenant         int
+		table          int
+		groupTable     int
+	}
+	var plans [maxRegistryShards]validatedShardPlan
+	for index := 0; index < shardCount; index++ {
+		sLimits := shardLimitsForIndex(limits, shardCount, index)
+		sComp, sTenant, sTable, sGroupTable, err := validateLimits(sLimits)
+		if err != nil {
+			registry := &Registry{}
+			initRegistryState(
+				registry, limits, registryID,
+				completionBytes, tenantBytes, tableSize, groupTableSize,
+			)
+			return registry, nil
+		}
+		plans[index] = validatedShardPlan{
+			limits:     sLimits,
+			completion: sComp,
+			tenant:     sTenant,
+			table:      sTable,
+			groupTable: sGroupTable,
+		}
+	}
+	registry := &Registry{
+		limits:     limits,
+		seed:       maphash.MakeSeed(),
+		hashMask:   math.MaxUint64,
+		registryID: registryID,
+		shardSeed:  maphash.MakeSeed(),
+		shardMask:  uint64(shardCount - 1),
+		shards:     make([]paddedRegistryShard, shardCount),
+	}
+	for index := range registry.shards {
+		plan := plans[index]
+		initRegistryState(
+			&registry.shards[index].registry, plan.limits, registryID,
+			plan.completion, plan.tenant, plan.table, plan.groupTable,
+		)
+	}
 	return registry, nil
 }
 
@@ -376,6 +524,9 @@ func (registry *Registry) Enqueue(
 ) (Waiter, error) {
 	if registry == nil {
 		return Waiter{}, ErrRegistryClosed
+	}
+	if len(registry.shards) != 0 {
+		return registry.shardForGroup(group).Enqueue(host, group, data)
 	}
 	if host == nil {
 		return Waiter{}, multiraft.ErrHostClosed
@@ -621,6 +772,10 @@ func (registry *Registry) settleProposalAdmission(
 	if registry == nil {
 		return
 	}
+	if len(registry.shards) != 0 {
+		registry.shardForGroup(admission.Group).settleProposalAdmission(admission)
+		return
+	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	if registry.closed || registry.failure != nil {
@@ -727,6 +882,9 @@ func (registry *Registry) TerminateGroup(
 	if registry == nil {
 		return ErrRegistryClosed
 	}
+	if len(registry.shards) != 0 {
+		return registry.shardForGroup(group).TerminateGroup(group, reason)
+	}
 	registry.settleMu.Lock()
 	defer registry.settleMu.Unlock()
 	registry.mu.Lock()
@@ -753,6 +911,10 @@ func (registry *Registry) settleProposalGroupTermination(
 	termination multiraft.ProposalGroupTermination,
 ) {
 	if registry == nil {
+		return
+	}
+	if len(registry.shards) != 0 {
+		registry.shardForGroup(termination.Group).settleProposalGroupTermination(termination)
 		return
 	}
 	registry.settleMu.Lock()
@@ -1164,6 +1326,9 @@ func (registry *Registry) claimAppliedSource(
 	if registry == nil {
 		return raftmember.AppliedSourceToken{}, ErrRegistryClosed
 	}
+	if len(registry.shards) != 0 {
+		return registry.shardForGroup(owner.Group).claimAppliedSource(owner)
+	}
 	if !validAppliedSourceOwner(owner) {
 		return raftmember.AppliedSourceToken{}, ErrSourceOwnerMismatch
 	}
@@ -1235,6 +1400,9 @@ func (registry *Registry) releaseAppliedSource(
 ) error {
 	if registry == nil {
 		return ErrRegistryClosed
+	}
+	if len(registry.shards) != 0 {
+		return registry.shardForGroup(owner.Group).releaseAppliedSource(owner, token)
 	}
 	registry.settleMu.Lock()
 	defer registry.settleMu.Unlock()
@@ -1464,6 +1632,9 @@ func (registry *Registry) hasPendingOwnedGroup(
 	if registry == nil {
 		return true
 	}
+	if len(registry.shards) != 0 {
+		return registry.shardForGroup(owner.Group).hasPendingOwnedGroup(owner, token)
+	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	if registry.closed || registry.failure != nil {
@@ -1483,6 +1654,9 @@ func (registry *Registry) hasPendingOwnedGroup(
 func (registry *Registry) GroupHasPendingProposals(group raftmember.GroupKey) bool {
 	if registry == nil {
 		return true
+	}
+	if len(registry.shards) != 0 {
+		return registry.shardForGroup(group).GroupHasPendingProposals(group)
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
@@ -1504,6 +1678,9 @@ func (registry *Registry) GroupHasPendingProposals(group raftmember.GroupKey) bo
 func (registry *Registry) hasPendingGroup(group raftmember.GroupKey) bool {
 	if registry == nil {
 		return true
+	}
+	if len(registry.shards) != 0 {
+		return registry.shardForGroup(group).hasPendingGroup(group)
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
@@ -2283,35 +2460,93 @@ func (registry *Registry) Stats() Stats {
 	if registry == nil {
 		return Stats{}
 	}
+	if len(registry.shards) != 0 {
+		var total Stats
+		total.GroupCapacity = registry.limits.MaxGroups
+		for index := range registry.shards {
+			shard := &registry.shards[index].registry
+			shard.mu.Lock()
+			s := shard.stats
+			shard.mu.Unlock()
+			total.OutstandingGroups += s.OutstandingGroups
+			total.OutstandingIdentities += s.OutstandingIdentities
+			total.OutstandingAttempts += s.OutstandingAttempts
+			total.Waiters += s.Waiters
+			total.RetainedCompletionBytes += s.RetainedCompletionBytes
+			total.PeakIdentities += s.PeakIdentities
+			total.PeakGroups += s.PeakGroups
+			total.PeakAttempts += s.PeakAttempts
+			total.PeakWaiters += s.PeakWaiters
+			total.PeakCompletionBytes += s.PeakCompletionBytes
+			total.IdentityCapacity += s.IdentityCapacity
+			total.AttemptCapacity += s.AttemptCapacity
+			total.WaiterCapacity += s.WaiterCapacity
+			total.TableCapacity += s.TableCapacity
+			total.GroupTableCapacity += s.GroupTableCapacity
+			total.PendingGroups += s.PendingGroups
+			total.PendingAdmittedAttempts += s.PendingAdmittedAttempts
+			total.LiveSourceOwners += s.LiveSourceOwners
+			total.TenantArenaBytes += s.TenantArenaBytes
+			total.CompletionArenaBytes += s.CompletionArenaBytes
+			total.LastLookupProbes = max(total.LastLookupProbes, s.LastLookupProbes)
+			total.PeakLookupProbes = max(total.PeakLookupProbes, s.PeakLookupProbes)
+		}
+		return total
+	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	return registry.stats
 }
 
-// Close releases every waiter and retained byte. Callers must first close the
-// associated Host successfully. A Host close blocked on result settlement must
-// remain paired with an open Registry so RunOne can retry that settlement.
-func (registry *Registry) Close() error {
-	if registry == nil {
-		return nil
-	}
-	registry.settleMu.Lock()
-	defer registry.settleMu.Unlock()
-	registry.mu.Lock()
-	if registry.closed {
-		registry.mu.Unlock()
-		return nil
-	}
-	if registry.stats.LiveSourceOwners != 0 {
-		registry.mu.Unlock()
-		return ErrSourceOwnersLive
-	}
-	registry.mu.Unlock()
-	if err := registry.settlementLookup.Release(); err != nil {
-		return err
-	}
+func (registry *Registry) closeSharded() error {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
+	if registry.closed {
+		return nil
+	}
+	for index := range registry.shards {
+		shard := &registry.shards[index].registry
+		shard.settleMu.Lock()
+		shard.mu.Lock()
+	}
+	unlockAll := func() {
+		for index := len(registry.shards) - 1; index >= 0; index-- {
+			shard := &registry.shards[index].registry
+			shard.mu.Unlock()
+			shard.settleMu.Unlock()
+		}
+	}
+	for index := range registry.shards {
+		if registry.shards[index].registry.stats.LiveSourceOwners != 0 {
+			unlockAll()
+			return ErrSourceOwnersLive
+		}
+	}
+	for index := range registry.shards {
+		shard := &registry.shards[index].registry
+		if shard.closed {
+			continue
+		}
+		shard.mu.Unlock()
+		err := shard.settlementLookup.Release()
+		shard.mu.Lock()
+		if err != nil {
+			unlockAll()
+			return err
+		}
+	}
+	for index := range registry.shards {
+		shard := &registry.shards[index].registry
+		if !shard.closed {
+			shard.resetClosedLocked()
+		}
+	}
+	registry.closed = true
+	unlockAll()
+	return nil
+}
+
+func (registry *Registry) resetClosedLocked() {
 	registry.closed = true
 	for index := range registry.waiters {
 		if registry.waiters[index].active {
@@ -2361,6 +2596,36 @@ func (registry *Registry) Close() error {
 	registry.stats.PendingGroups = 0
 	registry.stats.PendingAdmittedAttempts = 0
 	registry.stats.LiveSourceOwners = 0
+}
+
+// Close releases every waiter and retained byte. Callers must first close the
+// associated Host successfully. A Host close blocked on result settlement must
+// remain paired with an open Registry so RunOne can retry that settlement.
+func (registry *Registry) Close() error {
+	if registry == nil {
+		return nil
+	}
+	if len(registry.shards) != 0 {
+		return registry.closeSharded()
+	}
+	registry.settleMu.Lock()
+	defer registry.settleMu.Unlock()
+	registry.mu.Lock()
+	if registry.closed {
+		registry.mu.Unlock()
+		return nil
+	}
+	if registry.stats.LiveSourceOwners != 0 {
+		registry.mu.Unlock()
+		return ErrSourceOwnersLive
+	}
+	registry.mu.Unlock()
+	if err := registry.settlementLookup.Release(); err != nil {
+		return err
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	registry.resetClosedLocked()
 	return nil
 }
 
@@ -2574,6 +2839,29 @@ func (waiter Waiter) Cancel() bool {
 	return registry.requestWaiterReleaseLocked(waiter.index)
 }
 
+func (registry *Registry) checkOpenForHostLocked() error {
+	if registry.closed {
+		return ErrRegistryClosed
+	}
+	if registry.failure != nil {
+		return registry.failure
+	}
+	for index := range registry.shards {
+		shard := &registry.shards[index].registry
+		shard.mu.Lock()
+		closed := shard.closed
+		failure := shard.failure
+		shard.mu.Unlock()
+		if closed {
+			return ErrRegistryClosed
+		}
+		if failure != nil {
+			return failure
+		}
+	}
+	return nil
+}
+
 // NewHost constructs a Host wired to this registry's settlement sink. Every
 // live Host constructed from one Registry must own disjoint GroupKeys. Before a
 // replacement Host admits the same GroupKey, callers must fence ingress,
@@ -2585,14 +2873,11 @@ func (registry *Registry) NewHost(limits multiraft.Limits) (*multiraft.Host, err
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	if registry.closed {
-		return nil, ErrRegistryClosed
-	}
-	if registry.failure != nil {
-		return nil, registry.failure
+	if err := registry.checkOpenForHostLocked(); err != nil {
+		return nil, err
 	}
 	return multiraft.NewHostWithServingSinks(limits, multiraft.ServingSinks{
-		Settle:          registry.settleOwnedAppliedBatch,
+		Settle:          registry.settleOwnedAppliedBatchSharded,
 		Proposals:       registry.settleProposalAdmission,
 		ProposalGroups:  registry.settleProposalGroupTermination,
 		ProposalPending: registry.hasPendingOwnedGroup,
@@ -2609,17 +2894,16 @@ func (registry *Registry) NewExecutionLanes(count int, limits multiraft.Limits) 
 	}
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	if registry.closed {
-		return nil, ErrRegistryClosed
-	}
-	if registry.failure != nil {
-		return nil, registry.failure
+	if err := registry.checkOpenForHostLocked(); err != nil {
+		return nil, err
 	}
 	return multiraft.NewExecutionLanesWithServingSinks(count, limits, multiraft.ServingSinks{
-		Settle: registry.settleOwnedAppliedBatch, Proposals: registry.settleProposalAdmission,
+		Settle:          registry.settleOwnedAppliedBatchSharded,
+		Proposals:       registry.settleProposalAdmission,
 		ProposalGroups:  registry.settleProposalGroupTermination,
-		ProposalPending: registry.hasPendingOwnedGroup, ClaimSource: registry.claimAppliedSource,
-		ReleaseSource: registry.releaseAppliedSource,
+		ProposalPending: registry.hasPendingOwnedGroup,
+		ClaimSource:     registry.claimAppliedSource,
+		ReleaseSource:   registry.releaseAppliedSource,
 	})
 }
 

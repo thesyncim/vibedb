@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pierrec/lz4/v4"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -36,7 +37,7 @@ const (
 	DefaultNodeReclaimMinSegments = 2
 	DefaultNodeRecentWaves        = 4 << 10
 	DefaultNodeMaxEntriesPerGroup = raftmodel.MaxMessageEntries
-	DefaultNodeReaderSlots        = 4
+	DefaultNodeReaderSlots        = 32
 	DefaultNodeMaxGroups          = 4 << 10
 )
 
@@ -102,7 +103,30 @@ type GroupIncarnation struct {
 	GroupID, Incarnation uint64
 }
 
-const nodeDataExtentBytes = 32 << 10
+const (
+	nodeDataExtentBytes        = 32 << 10
+	nodeExtentCodecRaw         = 0
+	nodeExtentCodecLZ4         = 1
+	nodeExtentHeaderRawBytes   = 5
+	nodeExtentHeaderLZ4Bytes   = 9
+	nodeExtentMinCompressBytes = 16
+)
+
+var nodeExtentMagic = [4]byte{0x00, 'V', 'Z', '4'}
+
+type nodeReadWorkspace struct {
+	cryptoWork    objectCryptoWorkspace
+	aad           [40]byte
+	nonce         [12]byte
+	cipherBuf     []byte
+	plainBuf      []byte
+	lz4Buf        []byte
+	cachedBatch   seglog.WaveID
+	cachedSegment uint64
+	cachedOffset  uint64
+	cachedExtent  uint64
+	cacheValid    bool
+}
 
 type pageEntryRef struct{ batch, entry uint32 }
 
@@ -126,6 +150,7 @@ type NodeStore struct {
 	coordinates                               map[uint64]nodeLogCoordinates
 	coordinateFailure                         atomic.Pointer[nodeCoordinateFailure]
 	mu                                        sync.Mutex
+	stateMu                                   sync.RWMutex
 	catalogMu                                 sync.Mutex
 	maintenance                               sync.WaitGroup
 	dir                                       string
@@ -144,7 +169,10 @@ type NodeStore struct {
 	cryptoWork                                objectCryptoWorkspace
 	groupAAD                                  [40]byte
 	groupNonce                                [12]byte
-	plainArena, cipherArena                   []byte
+	plainArena, packedArena, cipherArena      []byte
+	lz4Scratch                                []byte
+	lz4Compressor                             lz4.Compressor
+	readSlots                                 chan *nodeReadWorkspace
 	readPlain                                 []byte
 	readyDigest                               readyDigestWorkspace
 	cachedBatch                               seglog.WaveID
@@ -390,6 +418,7 @@ func OpenNodeStore(dir string, expected NodeIdentity, key Key, options NodeStore
 	}
 	if err == nil {
 		store.cipherArena = make([]byte, 0, options.MaxWaveBytes)
+		store.initReadAndCompressWorkspaces(options.MaxWaveBytes)
 		store.readyDigest = newReadyDigestWorkspace()
 		store.pageRefs = make([]pageEntryRef, 0, options.MaxSegmentEvents)
 		store.waveEntryArena = make([]seglog.Entry, options.MaxSegmentEvents)
@@ -472,10 +501,166 @@ func (s *NodeStore) reserve(options NodeStoreOptions, bootstraps []NodeBootstrap
 		return err
 	}
 	s.cipherArena = make([]byte, 0, options.MaxWaveBytes)
+	s.initReadAndCompressWorkspaces(options.MaxWaveBytes)
 	s.readyDigest = newReadyDigestWorkspace()
 	s.pageRefs = make([]pageEntryRef, 0, options.MaxSegmentEvents)
 	s.waveEntryArena = make([]seglog.Entry, options.MaxSegmentEvents)
 	s.seriesEntryArena = make([]*pb.Entry, options.MaxSegmentEvents)
+	return nil
+}
+
+func (s *NodeStore) initReadAndCompressWorkspaces(maxWaveBytes int) {
+	s.packedArena = make([]byte, 0, maxWaveBytes)
+	s.lz4Scratch = make([]byte, lz4.CompressBlockBound(nodeDataExtentBytes))
+	slots := int(min(s.bounds.readerSlots, uint64(DefaultNodeReaderSlots*4)))
+	if slots < 1 {
+		slots = DefaultNodeReaderSlots
+	}
+	s.readSlots = make(chan *nodeReadWorkspace, slots)
+	s.readSlots <- &nodeReadWorkspace{
+		cryptoWork: newObjectCryptoWorkspace(s.crypto.dataKey, s.crypto.nonceKey),
+	}
+}
+
+// flushCommitHintsDecoupledLocked flushes pending commit hints while holding
+// s.mu (the persist mutex) WITHOUT holding s.stateMu across disk fdatasync.
+// s.stateMu is acquired only for fast in-memory map reads/deletes and poison
+// publication.
+func (s *NodeStore) flushCommitHintsDecoupledLocked(groups []uint64) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	if len(groups) > MaxPersistGroupBatches {
+		return ErrBounds
+	}
+	var batches [MaxPersistGroupBatches]seglog.ReadyBatch
+	var hard [MaxPersistGroupBatches]seglog.HardState
+	var canonical [32 + MaxPersistGroupBatches*40]byte
+	offset := copy(canonical[:], "vibedb/node-commit-hints/v1")
+	count := 0
+	s.stateMu.RLock()
+	if len(s.commitHints) == 0 {
+		s.stateMu.RUnlock()
+		return nil
+	}
+	for _, group := range groups {
+		hint, ok := s.commitHints[group]
+		if !ok {
+			continue
+		}
+		state, ok := s.engine.Summary(group)
+		if !ok || state.NodeIncarnation != hint.incarnation || hint.readyID <= state.ReadyID || hint.readyID-state.ReadyID >= seglog.MaximumReadySpan {
+			s.stateMu.RUnlock()
+			return ErrInvalid
+		}
+		hard[count] = hint.hard
+		batches[count] = seglog.ReadyBatch{GroupID: group, NodeIncarnation: hint.incarnation, ReadyID: hint.readyID, ReadySpan: hint.readyID - state.ReadyID, ReadyDigest: hint.digest, Hard: &hard[count]}
+		binary.LittleEndian.PutUint64(canonical[offset:], group)
+		binary.LittleEndian.PutUint64(canonical[offset+8:], hint.incarnation)
+		binary.LittleEndian.PutUint64(canonical[offset+16:], hint.readyID)
+		copy(canonical[offset+24:], hint.digest[:])
+		offset += 40
+		count++
+	}
+	s.stateMu.RUnlock()
+	if count == 0 {
+		return nil
+	}
+	if err := s.proveNamespace(); err != nil {
+		s.poisonWithStateLock(err)
+		return errors.Join(ErrPersistenceUnknown, err)
+	}
+	digest := sha256.Sum256(canonical[:offset])
+	var id seglog.WaveID
+	copy(id[:], digest[:16])
+	wave := seglog.Wave{ID: id, Batches: batches[:count]}
+	var err error
+	if s.persistWaveTest != nil {
+		err = s.persistWaveTest(wave)
+	} else {
+		err = s.engine.PersistWave(wave)
+	}
+	if err != nil {
+		if fatal := s.engine.FatalError(); fatal != nil {
+			s.poisonWithStateLock(fatal)
+			return errors.Join(ErrPersistenceUnknown, err, fatal)
+		}
+		if errors.Is(err, seglog.ErrBackpressure) {
+			return errors.Join(ErrDurabilityBackpressure, err)
+		}
+		return errors.Join(ErrInvalid, err)
+	}
+	if err = s.proveNamespace(); err != nil {
+		s.poisonWithStateLock(err)
+		return errors.Join(ErrPersistenceUnknown, err)
+	}
+	s.stateMu.Lock()
+	for _, batch := range batches[:count] {
+		delete(s.commitHints, batch.GroupID)
+		s.publishCoordinatesLocked(batch.GroupID, nil, nil)
+	}
+	s.stateMu.Unlock()
+	return nil
+}
+
+func (s *NodeStore) flushAllCommitHintsDecoupledLocked() error {
+	for {
+		var groups [MaxPersistGroupBatches]uint64
+		count := 0
+		s.stateMu.RLock()
+		for group := range s.commitHints {
+			groups[count] = group
+			count++
+			if count == len(groups) {
+				break
+			}
+		}
+		s.stateMu.RUnlock()
+		if count == 0 {
+			return nil
+		}
+		slices.Sort(groups[:count])
+		if err := s.flushCommitHintsDecoupledLocked(groups[:count]); err != nil {
+			return err
+		}
+	}
+}
+
+func (s *NodeStore) getReadWorkspace() *nodeReadWorkspace {
+	select {
+	case ws := <-s.readSlots:
+		return ws
+	default:
+		return &nodeReadWorkspace{
+			cryptoWork: newObjectCryptoWorkspace(s.crypto.dataKey, s.crypto.nonceKey),
+		}
+	}
+}
+
+func (s *NodeStore) putReadWorkspace(ws *nodeReadWorkspace) {
+	ws.cacheValid = false
+	select {
+	case s.readSlots <- ws:
+	default:
+	}
+}
+
+func (s *NodeStore) poisonWithStateLock(err error) {
+	s.stateMu.Lock()
+	s.poisonLocked(err)
+	s.stateMu.Unlock()
+}
+
+func (s *NodeStore) usableReadLocked() error {
+	if s.closed || s.closing {
+		return ErrClosed
+	}
+	if s.poisoned != nil {
+		return errors.Join(ErrPersistenceUnknown, s.poisoned)
+	}
+	if failure := s.coordinateFailure.Load(); failure != nil {
+		return failure.err
+	}
 	return nil
 }
 
@@ -744,15 +929,15 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 		return ErrClosed
 	}
 	if err := s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
 	descriptor, registered := s.descriptorForLogKey(group)
 	if !registered || validateSnapshotBase(snapshot, descriptor.MemberID) != nil {
 		return ErrInvalid
 	}
-	if err := s.flushCommitHintsLocked([]uint64{group}); err != nil {
-		return err
+	if flushErr := s.flushCommitHintsDecoupledLocked([]uint64{group}); flushErr != nil {
+		return flushErr
 	}
 	metadata, ok := s.engine.Metadata(group)
 	if !ok {
@@ -809,7 +994,7 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 	}
 	if err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonLocked(fatal)
+			s.poisonWithStateLock(fatal)
 			return errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
 		if errors.Is(err, seglog.ErrBackpressure) {
@@ -818,7 +1003,7 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 		return errors.Join(ErrInvalid, err)
 	}
 	if err = s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
 	s.publishCoordinatesLocked(group, nil, nil)
@@ -1198,11 +1383,11 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 		return errors.Join(ErrPersistenceUnknown, s.poisoned)
 	}
 	if err := s.engine.PublishedFailure(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
 	if err := s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return err
 	}
 	if len(ready) == 0 || len(ready) > MaxPersistGroupBatches {
@@ -1294,8 +1479,8 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 		}
 	}
 	if overflowCount != 0 {
-		if err := s.flushCommitHintsLocked(overflowGroups[:overflowCount]); err != nil {
-			return err
+		if flushErr := s.flushCommitHintsDecoupledLocked(overflowGroups[:overflowCount]); flushErr != nil {
+			return flushErr
 		}
 	}
 	var deferred [MaxPersistGroupBatches]nodeCommitHint
@@ -1369,18 +1554,20 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 		return nil
 	}
 	if mappedCount == 0 {
+		s.stateMu.Lock()
 		for i := range ready {
 			if deferGroup[i] {
 				s.publishCommitHintLocked(ready[i].GroupID, deferred[i])
 			}
 		}
+		s.stateMu.Unlock()
 		return nil
 	}
 	s.plainArena = s.plainArena[:plainOffset]
+	s.stageEntryPayloadsLocked(mappedCount)
 	if err := s.packWaveExtents(id, mappedCount); err != nil {
 		return err
 	}
-	s.stageEntryPayloadsLocked(mappedCount)
 	wave := seglog.Wave{ID: id, Batches: s.waveBatches[:mappedCount], Blob: s.cipherArena}
 	var persistErr error
 	if s.persistWaveTest != nil {
@@ -1390,7 +1577,7 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 	}
 	if persistErr != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonLocked(fatal)
+			s.poisonWithStateLock(fatal)
 			return errors.Join(ErrPersistenceUnknown, persistErr, fatal)
 		}
 		if errors.Is(persistErr, seglog.ErrBackpressure) {
@@ -1399,9 +1586,10 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 		return errors.Join(ErrInvalid, persistErr)
 	}
 	if err := s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
+	s.stateMu.Lock()
 	for index := 0; index < mappedCount; index++ {
 		batch := &s.waveBatches[index]
 		delete(s.commitHints, batch.GroupID)
@@ -1414,11 +1602,38 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 		}
 	}
 	s.cacheValid = false
+	s.stateMu.Unlock()
 	return nil
 }
 
+func (s *NodeStore) appendPackedEntry(raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	if len(raw) >= nodeExtentMinCompressBytes && uint64(len(raw)) <= math.MaxUint32 {
+		bound := lz4.CompressBlockBound(len(raw))
+		if len(s.lz4Scratch) < bound {
+			s.lz4Scratch = make([]byte, bound)
+		}
+		n, err := s.lz4Compressor.CompressBlock(raw, s.lz4Scratch[:bound])
+		if err == nil && n > 0 && nodeExtentHeaderLZ4Bytes+n < len(raw) {
+			s.packedArena = append(s.packedArena, nodeExtentMagic[0], nodeExtentMagic[1], nodeExtentMagic[2], nodeExtentMagic[3], nodeExtentCodecLZ4)
+			s.packedArena = binary.LittleEndian.AppendUint32(s.packedArena, uint32(len(raw)))
+			s.packedArena = append(s.packedArena, s.lz4Scratch[:n]...)
+			return
+		}
+	}
+	if len(raw) >= len(nodeExtentMagic) &&
+		raw[0] == nodeExtentMagic[0] && raw[1] == nodeExtentMagic[1] &&
+		raw[2] == nodeExtentMagic[2] && raw[3] == nodeExtentMagic[3] {
+		s.packedArena = append(s.packedArena, nodeExtentMagic[0], nodeExtentMagic[1], nodeExtentMagic[2], nodeExtentMagic[3], nodeExtentCodecRaw)
+	}
+	s.packedArena = append(s.packedArena, raw...)
+}
+
 // packWaveExtents packs caller-sorted group data into entry-aligned shared
-// pages. The tag is paid once per page, including pages shared by tiny groups;
+// pages, transparently LZ4-compressing entries that shrink before AEAD sealing.
+// The tag is paid once per page, including pages shared by tiny groups;
 // an entry larger than the target receives one dedicated extent.
 func (s *NodeStore) packWaveExtents(id seglog.WaveID, batches int) error {
 	s.pageRefs = s.pageRefs[:0]
@@ -1464,6 +1679,15 @@ func (s *NodeStore) packWaveExtents(id seglog.WaveID, batches int) error {
 		if plainEnd > uint64(len(s.plainArena)) || plainStart > plainEnd {
 			return ErrBounds
 		}
+		s.packedArena = s.packedArena[:0]
+		for i := first; i < last; i++ {
+			entry := &s.waveBatches[s.pageRefs[i].batch].Entries[s.pageRefs[i].entry]
+			raw := s.plainArena[entry.DataOffset : entry.DataOffset+entry.DataBytes]
+			packedStart := uint64(len(s.packedArena))
+			s.appendPackedEntry(raw)
+			entry.DataOffset = packedStart
+			entry.DataBytes = uint64(len(s.packedArena)) - packedStart
+		}
 		extentOffset := uint64(len(s.cipherArena))
 		aad := &s.groupAAD
 		logID := s.engine.LogID()
@@ -1472,11 +1696,13 @@ func (s *NodeStore) packWaveExtents(id seglog.WaveID, batches int) error {
 		binary.LittleEndian.PutUint64(aad[32:40], extentID)
 		nonceDigest := sha256.Sum256(aad[:])
 		s.groupNonce = s.cryptoWork.deriveObjectNonce("node-page", extentID, nonceDigest)
-		s.cipherArena = s.crypto.aead.Seal(s.cipherArena, s.groupNonce[:], s.plainArena[plainStart:plainEnd], aad[:])
+		s.cipherArena = s.crypto.aead.Seal(s.cipherArena, s.groupNonce[:], s.packedArena, aad[:])
+		if uint64(len(s.cipherArena)) > s.bounds.maxWaveBytes {
+			return ErrBounds
+		}
 		extentBytes := uint64(len(s.cipherArena)) - extentOffset
 		for i := first; i < last; i++ {
 			entry := &s.waveBatches[s.pageRefs[i].batch].Entries[s.pageRefs[i].entry]
-			entry.DataOffset -= plainStart
 			entry.ExtentID, entry.ExtentOffset, entry.ExtentBytes = extentID, extentOffset, extentBytes
 		}
 		first = last
@@ -1569,11 +1795,11 @@ func (s *NodeStore) persistIncarnationsLocked(requests []GroupIncarnation) error
 		return ErrInvalid
 	}
 	if err := s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return err
 	}
-	if err := s.flushAllCommitHintsLocked(); err != nil {
-		return err
+	if flushErr := s.flushAllCommitHintsDecoupledLocked(); flushErr != nil {
+		return flushErr
 	}
 	mapped := 0
 	var canonical [MaxPersistGroupBatches * 16]byte
@@ -1605,13 +1831,13 @@ func (s *NodeStore) persistIncarnationsLocked(requests []GroupIncarnation) error
 	copy(id[:], digest[:16])
 	if err := s.engine.PersistWave(seglog.Wave{ID: id, Batches: s.waveBatches[:mapped]}); err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonLocked(fatal)
+			s.poisonWithStateLock(fatal)
 			return errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
 		return errors.Join(ErrInvalid, err)
 	}
 	if err := s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
 	return nil
@@ -1850,15 +2076,16 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 	}
 	if err = s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:waveCount], Blob: s.cipherArena}); err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
-			s.poisonLocked(fatal)
+			s.poisonWithStateLock(fatal)
 			return GroupIncarnation{}, errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
 		return GroupIncarnation{}, err
 	}
 	if err = s.proveNamespace(); err != nil {
-		s.poisonLocked(err)
+		s.poisonWithStateLock(err)
 		return GroupIncarnation{}, errors.Join(ErrPersistenceUnknown, err)
 	}
+	s.stateMu.Lock()
 	s.descriptors = append(s.descriptors, descriptor)
 	if !found {
 		s.descriptorOrder = append(s.descriptorOrder, 0)
@@ -1871,6 +2098,7 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 	if previous.LogKey != 0 {
 		s.publishCoordinatesLocked(previous.LogKey, nil, nil)
 	}
+	s.stateMu.Unlock()
 	return GroupIncarnation{GroupID: descriptor.LogKey, Incarnation: incarnation}, nil
 }
 
@@ -1904,9 +2132,9 @@ func (s *NodeStore) GroupDescriptors() ([]GroupDescriptor, error) {
 	if s == nil {
 		return nil, ErrInvalid
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.usable(); err != nil {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	if err := s.usableReadLocked(); err != nil {
 		return nil, err
 	}
 	return slices.Clone(s.descriptors), nil
@@ -1925,8 +2153,8 @@ func (s *NodeStore) descriptorForLogKey(group uint64) (GroupDescriptor, bool) {
 }
 
 func (s *NodeStore) GroupByID(groupID [16]byte) (*GroupView, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	position, found := slices.BinarySearchFunc(s.descriptorOrder, groupID, func(index uint32, target [16]byte) int {
 		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
 	})
@@ -1937,9 +2165,9 @@ func (s *NodeStore) GroupByID(groupID [16]byte) (*GroupView, bool) {
 }
 
 func (v *GroupView) Descriptor() (GroupDescriptor, error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return GroupDescriptor{}, err
 	}
 	d, ok := v.store.descriptorForLogKey(v.group)
@@ -1950,9 +2178,9 @@ func (v *GroupView) Descriptor() (GroupDescriptor, error) {
 }
 
 func (v *GroupView) NodeIncarnation() (uint64, error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return 0, err
 	}
 	state, ok := v.store.engine.Summary(v.group)
@@ -1966,9 +2194,9 @@ func (v *GroupView) NodeIncarnation() (uint64, error) {
 // incarnation. A recovered runtime that retains that certified incarnation
 // must continue after this cursor instead of reusing ReadyID one.
 func (v *GroupView) ReadyCursor() (incarnation, readyID uint64, err error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return 0, 0, err
 	}
 	state, ok := v.store.engine.Summary(v.group)
@@ -1985,9 +2213,9 @@ func (v *GroupView) ReadyCursor() (incarnation, readyID uint64, err error) {
 // NodeIdentity returns the immutable physical-node identity authenticated by
 // this group view's owning node log.
 func (v *GroupView) NodeIdentity() (NodeIdentity, error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return NodeIdentity{}, err
 	}
 	if _, ok := v.store.descriptorForLogKey(v.group); !ok {
@@ -1999,9 +2227,9 @@ func (v *GroupView) NodeIdentity() (NodeIdentity, error) {
 // CapacityProfile returns the authenticated immutable checkpoint base and the
 // exact per-group entry-index capacity sealed into NODEMETA.
 func (v *GroupView) CapacityProfile() (CapacityProfile, error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return CapacityProfile{}, err
 	}
 	state, ok := v.store.engine.Metadata(v.group)
@@ -2110,13 +2338,16 @@ func (s *NodeStore) Close() error {
 		return s.closeErr
 	}
 	s.mu.Lock()
+	s.stateMu.Lock()
 	if s.closed {
+		s.stateMu.Unlock()
 		s.mu.Unlock()
 		close(done)
 		return s.closeErr
 	}
 	s.closing = true
 	sequencer := s.sequencer
+	s.stateMu.Unlock()
 	s.mu.Unlock()
 	var err error
 	if sequencer != nil {
@@ -2126,13 +2357,15 @@ func (s *NodeStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.poisoned == nil {
-		err = errors.Join(err, s.flushAllCommitHintsLocked())
+		err = errors.Join(err, s.flushAllCommitHintsDecoupledLocked())
 	}
+	s.stateMu.Lock()
 	s.closed = true
 	s.closing = false
 	if s.engine != nil {
 		err = errors.Join(err, s.engine.Close())
 	}
+	s.stateMu.Unlock()
 	if s.metaFile != nil {
 		err = errors.Join(err, s.metaFile.Close())
 	}
@@ -2151,9 +2384,9 @@ func (v *GroupView) Term(index uint64) (uint64, error) {
 	if term, found, err := v.cachedTerm(index); found {
 		return term, err
 	}
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return 0, err
 	}
 	_, term, compacted, ok, lookupErr := v.store.engine.LookupExact(v.group, index)
@@ -2176,9 +2409,9 @@ func (v *GroupView) FirstIndex() (uint64, error) {
 // ReadEntryInto authenticates and decrypts exactly the containing group batch.
 // It does not decode or copy values from any other group or wave.
 func (v *GroupView) ReadEntryInto(index uint64, ciphertext, plaintext []byte) (BorrowedEntry, error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return BorrowedEntry{}, err
 	}
 	loc, _, compacted, ok, lookupErr := v.store.engine.LookupExact(v.group, index)
@@ -2204,18 +2437,23 @@ func (v *GroupView) ReadEntryInto(index uint64, ciphertext, plaintext []byte) (B
 	if err != nil {
 		return BorrowedEntry{}, err
 	}
-	aad := &v.store.groupAAD
+	ws := v.store.getReadWorkspace()
+	defer v.store.putReadWorkspace(ws)
 	logID := v.store.engine.LogID()
-	copy(aad[:16], logID[:])
-	copy(aad[16:32], loc.BatchID[:])
-	binary.LittleEndian.PutUint64(aad[32:40], loc.ExtentID)
-	nonceDigest := sha256.Sum256(aad[:])
-	v.store.groupNonce = v.store.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
-	plain, err := v.store.crypto.aead.Open(plaintext[:0], v.store.groupNonce[:], ciphertext, aad[:])
+	copy(ws.aad[:16], logID[:])
+	copy(ws.aad[16:32], loc.BatchID[:])
+	binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
+	nonceDigest := sha256.Sum256(ws.aad[:])
+	ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
+	plain, err := v.store.crypto.aead.Open(plaintext[:0], ws.nonce[:], ciphertext, ws.aad[:])
 	if err != nil || loc.DataOffset > uint64(len(plain)) || loc.DataBytes > uint64(len(plain))-loc.DataOffset {
 		return BorrowedEntry{}, ErrCorrupt
 	}
-	return BorrowedEntry{Index: loc.Index, Term: loc.Term, Type: loc.Type, Data: plain[loc.DataOffset : loc.DataOffset+loc.DataBytes]}, nil
+	decoded, err := v.store.decodeExtentEntryInto(plain[loc.DataOffset:loc.DataOffset+loc.DataBytes], plaintext, ws)
+	if err != nil {
+		return BorrowedEntry{}, err
+	}
+	return BorrowedEntry{Index: loc.Index, Term: loc.Term, Type: loc.Type, Data: decoded}, nil
 }
 func (v *GroupView) LastIndex() (uint64, error) {
 	cut, err := v.logCoordinates()
@@ -2230,9 +2468,9 @@ func (v *GroupView) LogBounds() (last, commit uint64, err error) {
 }
 
 func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return nil, nil, err
 	}
 	state, ok := v.store.engine.Metadata(v.group)
@@ -2248,9 +2486,9 @@ func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
 	return &pb.HardState{Term: &term, Vote: &vote, Commit: &commit}, cloneConfState(snapshot.GetMetadata().GetConfState()), nil
 }
 func (v *GroupView) Snapshot() (*pb.Snapshot, error) {
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return nil, err
 	}
 	state, ok := v.store.engine.Metadata(v.group)
@@ -2263,9 +2501,9 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 	if entries, found, err := v.cachedEntries(lo, hi, maxSize); found {
 		return entries, err
 	}
-	v.store.mu.Lock()
-	defer v.store.mu.Unlock()
-	if err := v.store.usable(); err != nil {
+	v.store.stateMu.RLock()
+	defer v.store.stateMu.RUnlock()
+	if err := v.store.usableReadLocked(); err != nil {
 		return nil, err
 	}
 	state, ok := v.store.engine.Metadata(v.group)
@@ -2279,6 +2517,8 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 	if hi < lo || hi > state.LastIndex+1 {
 		return nil, raft.ErrUnavailable
 	}
+	ws := v.store.getReadWorkspace()
+	defer v.store.putReadWorkspace(ws)
 	result := make([]*pb.Entry, 0, hi-lo)
 	var size uint64
 	for index := lo; index < hi; index++ {
@@ -2292,7 +2532,7 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 		if !found {
 			return nil, raft.ErrUnavailable
 		}
-		entry, err := v.store.readEntry(v.group, loc)
+		entry, err := v.store.readEntryWithWorkspace(ws, loc)
 		if err != nil {
 			return nil, err
 		}
@@ -2306,16 +2546,93 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 	return result, nil
 }
 
+func (s *NodeStore) decodeExtentEntryInto(entryBytes []byte, dst []byte, ws *nodeReadWorkspace) ([]byte, error) {
+	if len(entryBytes) < len(nodeExtentMagic) ||
+		entryBytes[0] != nodeExtentMagic[0] || entryBytes[1] != nodeExtentMagic[1] ||
+		entryBytes[2] != nodeExtentMagic[2] || entryBytes[3] != nodeExtentMagic[3] {
+		return entryBytes, nil
+	}
+	if len(entryBytes) < nodeExtentHeaderRawBytes {
+		return nil, ErrCorrupt
+	}
+	switch entryBytes[4] {
+	case nodeExtentCodecRaw:
+		return entryBytes[nodeExtentHeaderRawBytes:], nil
+	case nodeExtentCodecLZ4:
+		if len(entryBytes) < nodeExtentHeaderLZ4Bytes {
+			return nil, ErrCorrupt
+		}
+		origLen := uint64(binary.LittleEndian.Uint32(entryBytes[5:9]))
+		if origLen == 0 || origLen > s.bounds.maxWaveBytes || origLen > uint64(math.MaxInt) {
+			return nil, ErrCorrupt
+		}
+		if uint64(cap(dst)) < origLen {
+			return nil, ErrBounds
+		}
+		comp := entryBytes[nodeExtentHeaderLZ4Bytes:]
+		if cap(ws.lz4Buf) < len(comp) {
+			ws.lz4Buf = make([]byte, len(comp))
+		}
+		ws.lz4Buf = ws.lz4Buf[:len(comp)]
+		copy(ws.lz4Buf, comp)
+		out := dst[:int(origLen)]
+		n, err := lz4.UncompressBlock(ws.lz4Buf, out)
+		if err != nil || uint64(n) != origLen {
+			return nil, ErrCorrupt
+		}
+		return out, nil
+	default:
+		return nil, ErrCorrupt
+	}
+}
+
+func (s *NodeStore) decodeExtentEntryAlloc(entryBytes []byte) ([]byte, error) {
+	if len(entryBytes) < len(nodeExtentMagic) ||
+		entryBytes[0] != nodeExtentMagic[0] || entryBytes[1] != nodeExtentMagic[1] ||
+		entryBytes[2] != nodeExtentMagic[2] || entryBytes[3] != nodeExtentMagic[3] {
+		return append([]byte(nil), entryBytes...), nil
+	}
+	if len(entryBytes) < nodeExtentHeaderRawBytes {
+		return nil, ErrCorrupt
+	}
+	switch entryBytes[4] {
+	case nodeExtentCodecRaw:
+		return append([]byte(nil), entryBytes[nodeExtentHeaderRawBytes:]...), nil
+	case nodeExtentCodecLZ4:
+		if len(entryBytes) < nodeExtentHeaderLZ4Bytes {
+			return nil, ErrCorrupt
+		}
+		origLen := uint64(binary.LittleEndian.Uint32(entryBytes[5:9]))
+		if origLen == 0 || origLen > s.bounds.maxWaveBytes || origLen > uint64(math.MaxInt) {
+			return nil, ErrCorrupt
+		}
+		out := make([]byte, int(origLen))
+		n, err := lz4.UncompressBlock(entryBytes[nodeExtentHeaderLZ4Bytes:], out)
+		if err != nil || uint64(n) != origLen {
+			return nil, ErrCorrupt
+		}
+		return out, nil
+	default:
+		return nil, ErrCorrupt
+	}
+}
+
 func (s *NodeStore) readEntry(group uint64, loc seglog.EntryLocation) (*pb.Entry, error) {
+	ws := s.getReadWorkspace()
+	defer s.putReadWorkspace(ws)
+	return s.readEntryWithWorkspace(ws, loc)
+}
+
+func (s *NodeStore) readEntryWithWorkspace(ws *nodeReadWorkspace, loc seglog.EntryLocation) (*pb.Entry, error) {
 	if loc.Bytes == 0 {
 		index, term, entryType := loc.Index, loc.Term, loc.Type
 		return &pb.Entry{Index: &index, Term: &term, Type: &entryType}, nil
 	}
-	if !s.cacheValid || s.cachedSegment != loc.SegmentID || s.cachedOffset != loc.Offset || s.cachedBatch != loc.BatchID || s.cachedExtent != loc.ExtentID {
+	if !ws.cacheValid || ws.cachedSegment != loc.SegmentID || ws.cachedOffset != loc.Offset || ws.cachedBatch != loc.BatchID || ws.cachedExtent != loc.ExtentID {
 		if err := s.engine.PrepareSegment(loc.SegmentID); err != nil {
 			return nil, err
 		}
-		if loc.Bytes > uint64(cap(s.cipherArena)) {
+		if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
 			return nil, ErrBounds
 		}
 		overhead := uint64(s.crypto.aead.Overhead())
@@ -2323,35 +2640,37 @@ func (s *NodeStore) readEntry(group uint64, loc seglog.EntryLocation) (*pb.Entry
 			return nil, ErrCorrupt
 		}
 		plainBytes := loc.Bytes - overhead
-		if plainBytes > uint64(cap(s.readPlain)) {
-			if plainBytes > uint64(math.MaxInt) {
-				return nil, ErrBounds
-			}
-			s.readPlain = make([]byte, 0, int(plainBytes))
+		if uint64(cap(ws.cipherBuf)) < loc.Bytes {
+			ws.cipherBuf = make([]byte, int(loc.Bytes))
 		}
-		ciphertext, err := s.engine.ReadLocation(loc, s.cipherArena[:loc.Bytes])
+		if uint64(cap(ws.plainBuf)) < plainBytes {
+			ws.plainBuf = make([]byte, 0, int(plainBytes))
+		}
+		ciphertext, err := s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
 		if err != nil {
 			return nil, err
 		}
-		aad := &s.groupAAD
 		logID := s.engine.LogID()
-		copy(aad[:16], logID[:])
-		copy(aad[16:32], loc.BatchID[:])
-		binary.LittleEndian.PutUint64(aad[32:40], loc.ExtentID)
-		nonceDigest := sha256.Sum256(aad[:])
-		s.groupNonce = s.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
-		s.readPlain, err = s.crypto.aead.Open(s.readPlain[:0], s.groupNonce[:], ciphertext, aad[:])
+		copy(ws.aad[:16], logID[:])
+		copy(ws.aad[16:32], loc.BatchID[:])
+		binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
+		nonceDigest := sha256.Sum256(ws.aad[:])
+		ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
+		ws.plainBuf, err = s.crypto.aead.Open(ws.plainBuf[:0], ws.nonce[:], ciphertext, ws.aad[:])
 		if err != nil {
-			s.cacheValid = false
+			ws.cacheValid = false
 			return nil, ErrCorrupt
 		}
-		s.cachedSegment, s.cachedOffset, s.cachedBatch, s.cachedExtent, s.cacheValid = loc.SegmentID, loc.Offset, loc.BatchID, loc.ExtentID, true
+		ws.cachedSegment, ws.cachedOffset, ws.cachedBatch, ws.cachedExtent, ws.cacheValid = loc.SegmentID, loc.Offset, loc.BatchID, loc.ExtentID, true
 	}
-	if loc.DataOffset > uint64(len(s.readPlain)) || loc.DataBytes > uint64(len(s.readPlain))-loc.DataOffset {
+	if loc.DataOffset > uint64(len(ws.plainBuf)) || loc.DataBytes > uint64(len(ws.plainBuf))-loc.DataOffset {
 		return nil, ErrCorrupt
 	}
+	data, err := s.decodeExtentEntryAlloc(ws.plainBuf[loc.DataOffset : loc.DataOffset+loc.DataBytes])
+	if err != nil {
+		return nil, err
+	}
 	term, index, entryType := loc.Term, loc.Index, loc.Type
-	data := append([]byte(nil), s.readPlain[loc.DataOffset:loc.DataOffset+loc.DataBytes]...)
 	return &pb.Entry{Term: &term, Index: &index, Type: &entryType, Data: data}, nil
 }
 
@@ -2394,7 +2713,9 @@ func (s *NodeStore) loadCheckpointForMember(group, memberID uint64, cp seglog.Ch
 	binary.LittleEndian.PutUint64(aad[24:32], cp.Index)
 	binary.LittleEndian.PutUint64(aad[32:40], cp.Term)
 	copy(aad[40:56], cp.ID[:])
-	wantNonce := s.cryptoWork.deriveObjectNonce("node-checkpoint", group, digest)
+	ws := s.getReadWorkspace()
+	wantNonce := ws.cryptoWork.deriveObjectNonce("node-checkpoint", group, digest)
+	s.putReadWorkspace(ws)
 	if nonce != wantNonce {
 		return nil, ErrCorrupt
 	}
