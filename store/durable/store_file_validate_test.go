@@ -256,6 +256,55 @@ func TestFileStorePageValidatorTracksOnlineIndexHighWater(t *testing.T) {
 	}
 }
 
+func TestFileStorePageValidatorPoolsExactPackDecoder(t *testing.T) {
+	const (
+		pageSize      = uint32(testAdmissionPageSize)
+		fileEnd       = uint64(64 * testAdmissionPageSize)
+		nextLogicalID = uint64(100)
+	)
+	storeID := [16]byte{1, 2, 3}
+	validator := newFileStorePageValidator(pageSize, 4)
+	validator.generation.Store(3)
+	validator.fileEnd.Store(fileEnd)
+	validator.nextLogicalID.Store(nextLogicalID)
+
+	var encoder storeio.PrimaryExactPackEncoder
+	if err := encoder.Prepare(2, 512); err != nil {
+		t.Fatal(err)
+	}
+	for i := uint32(0); i < 2; i++ {
+		if err := encoder.Append(i, []byte{byte(i + 1), 2, 3, 4}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pack, err := encoder.EncodeRaw(make([]byte, 0, 1024), int(pageSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := storeio.PageRef{
+		Offset:     8 * uint64(pageSize),
+		LogicalID:  40,
+		Generation: 3,
+		Length:     pageSize,
+		Kind:       storeio.PagePrimaryExactPack,
+	}
+	page := make([]byte, pageSize)
+	if _, err := storeio.EncodePrimaryExactPackPage(page, storeID, 3, ref.LogicalID, pack); err != nil {
+		t.Fatal(err)
+	}
+	if err := validator.validate(page, ref); err != nil {
+		t.Fatalf("validate PagePrimaryExactPack: %v", err)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := validator.validate(page, ref); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs >= 1 {
+		t.Fatalf("PagePrimaryExactPack validate allocs/run = %.2f, want < 1 (pooled decoder)", allocs)
+	}
+}
+
 func pageAdmissionKindName(kind storeio.PageKind) string {
 	return "kind-" + string(rune('A'+kind-1))
 }

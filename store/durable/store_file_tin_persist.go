@@ -108,7 +108,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return nil
+	return syncDir(dir)
 }
 
 func loadTinSnapshotBuild(
