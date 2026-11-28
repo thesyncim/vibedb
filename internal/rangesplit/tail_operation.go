@@ -16,7 +16,11 @@ import (
 const tailBatchOperationHeaderBytes = 56
 
 func tailOperationForChild(transition *TailTransition, route tailRoute, child uint8) (TailOperation, bool) {
-	operation := TailOperation{Relation: 1, Key: transition.Key}
+	relation := transition.Relation
+	if relation == 0 {
+		relation = 1
+	}
+	operation := TailOperation{Relation: relation, Key: transition.Key}
 	if route.before == child {
 		operation.BeforeWitness = route.witness
 	}

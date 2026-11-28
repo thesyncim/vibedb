@@ -18,6 +18,7 @@ type LocalChildActions struct {
 
 	store           *DurableRuntimeStore
 	collection      *durable.Collection
+	collections     []*durable.Collection
 	checkpointBytes uint64
 }
 
@@ -34,7 +35,40 @@ func NewLocalChildActions(
 		return nil, ErrRuntimeStore
 	}
 	return &LocalChildActions{
-		store: store, collection: collection, checkpointBytes: checkpointBytes,
+		store: store, collection: collection, collections: []*durable.Collection{collection},
+		checkpointBytes: checkpointBytes,
+	}, nil
+}
+
+// NewLocalChildBundleActions owns one dense non-serving multi-relation child
+// bundle (Relation 1 at index 0, global index relations at 1..) and its typed
+// manifest-bound progress record.
+func NewLocalChildBundleActions(
+	store *DurableRuntimeStore,
+	collections []*durable.Collection,
+	checkpointBytes uint64,
+) (*LocalChildActions, error) {
+	if store == nil || len(collections) == 0 {
+		return nil, ErrRuntimeStore
+	}
+	if checkpointBytes != 0 && checkpointBytes < rangesplit.MaxChildArtifactChunkBytes {
+		return nil, ErrRuntimeStore
+	}
+	owned := make([]*durable.Collection, len(collections))
+	for i, col := range collections {
+		if col == nil || !col.SupportsUpdate() || !col.HasSynchronousDurability() || col.HasOpaqueValues() {
+			return nil, ErrRuntimeStore
+		}
+		for prior := 0; prior < i; prior++ {
+			if owned[prior] == col {
+				return nil, ErrRuntimeStore
+			}
+		}
+		owned[i] = col
+	}
+	return &LocalChildActions{
+		store: store, collection: owned[0], collections: owned,
+		checkpointBytes: checkpointBytes,
 	}, nil
 }
 
@@ -146,8 +180,12 @@ func (a *LocalChildActions) openStage(
 			return nil, 0, errors.Join(ErrRuntimeStore, err)
 		}
 	}
-	stage, err := rangesplit.NewChildStageWithOptions(
-		plan.partitioner, set.Children[child], a.collection, raw,
+	collections := a.collections
+	if len(collections) == 0 && a.collection != nil {
+		collections = []*durable.Collection{a.collection}
+	}
+	stage, err := rangesplit.NewChildStageBundleWithOptions(
+		plan.partitioner, set.Children[child], collections, raw,
 		rangesplit.ChildStageOptions{CheckpointBytes: a.checkpointBytes},
 	)
 	if err != nil {

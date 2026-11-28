@@ -297,3 +297,54 @@ func testManifestDigest(marker string) [32]byte {
 	copy(digest[:], marker)
 	return digest
 }
+
+func TestNewLocalChildBundleActionsValidation(t *testing.T) {
+	plan, _, _, _ := testPlan(t)
+	db, err := durable.OpenDatabase(t.TempDir(), durable.DatabaseOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	baseCol, err := db.CreateCollection("docs", durable.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxCol, err := db.CreateCollection("docs_idx", durable.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opaqueCol, err := db.CreateCollection("opaque", durable.Options{OpaqueValues: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenDurableRuntimeStore(
+		t.TempDir(), plan.OperationID(), testManifestDigest("bundle-validation"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := NewLocalChildBundleActions(store, nil, 0); !errors.Is(err, ErrRuntimeStore) {
+		t.Fatalf("empty bundle accepted: %v", err)
+	}
+	if _, err := NewLocalChildBundleActions(store, []*durable.Collection{opaqueCol, idxCol}, 0); !errors.Is(err, ErrRuntimeStore) {
+		t.Fatalf("opaque base relation accepted: %v", err)
+	}
+	if _, err := NewLocalChildBundleActions(store, []*durable.Collection{baseCol, opaqueCol}, 0); !errors.Is(err, ErrRuntimeStore) {
+		t.Fatalf("opaque index relation accepted: %v", err)
+	}
+	if _, err := NewLocalChildBundleActions(store, []*durable.Collection{baseCol, baseCol}, 0); !errors.Is(err, ErrRuntimeStore) {
+		t.Fatalf("duplicate collection accepted: %v", err)
+	}
+	if _, err := NewLocalChildBundleActions(store, []*durable.Collection{baseCol, nil}, 0); !errors.Is(err, ErrRuntimeStore) {
+		t.Fatalf("nil relation collection accepted: %v", err)
+	}
+	actions, err := NewLocalChildBundleActions(store, []*durable.Collection{baseCol, idxCol}, 0)
+	if err != nil {
+		t.Fatalf("valid bundle rejected: %v", err)
+	}
+	if len(actions.collections) != 2 {
+		t.Fatalf("bundle collections=%d want 2", len(actions.collections))
+	}
+}

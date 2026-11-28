@@ -9,6 +9,7 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -50,22 +51,29 @@ type childStageImageWorkspace struct {
 
 type childStageImageScan struct {
 	stage       *ChildStage
+	relation    replication.RelationID
 	workspace   *childStageImageWorkspace
 	cursor      *ChildStageCursor
 	accumulator childStageImageAccumulator
 }
 
-func (s *ChildStage) accumulateArtifactRows(cursor *ChildStageCursor, rows ChildArtifactRows) error {
-	if s == nil || cursor == nil || cursor.phase != ChildStageArtifact {
+func (s *ChildStage) accumulateArtifactRows(
+	cursor *ChildStageCursor,
+	relation replication.RelationID,
+	rows ChildArtifactRows,
+) error {
+	if s == nil || cursor == nil || cursor.phase != ChildStageArtifact ||
+		relation == 0 || int(relation) > s.partitioner.RelationCount() {
 		return ErrChildStage
 	}
+	multiRelation := s.partitioner.RelationCount() > 1
 	accumulator := childStageImageAccumulator{
 		rows: cursor.imageRows, bytes: cursor.imageBytes, root: cursor.imageDigest,
 	}
 	iterator := rows.Iterator()
 	for iterator.remaining != 0 {
 		key, value, ok := iterator.Next()
-		if !ok || accumulator.addRow(&s.image, key, value) != nil {
+		if !ok || accumulator.addRelationRow(&s.image, relation, multiRelation, key, value) != nil {
 			return ErrChildStage
 		}
 	}
@@ -78,6 +86,7 @@ func (s *ChildStage) accumulateTailBatch(cursor *ChildStageCursor, batch TailBat
 	if s == nil || cursor == nil || cursor.phase != ChildStageTail {
 		return ErrChildStage
 	}
+	multiRelation := s.partitioner.RelationCount() > 1
 	accumulator := childStageImageAccumulator{
 		rows: cursor.imageRows, bytes: cursor.imageBytes, root: cursor.imageDigest,
 	}
@@ -86,14 +95,14 @@ func (s *ChildStage) accumulateTailBatch(cursor *ChildStageCursor, batch TailBat
 		operation := iterator.Operation()
 		before := operation.BeforeWitness
 		if before.Present {
-			if err := accumulator.removeWitness(
-				&s.image, operation.Key, before.DocumentBytes, before.Digest,
+			if err := accumulator.removeRelationWitness(
+				&s.image, operation.Relation, multiRelation, operation.Key, before.DocumentBytes, before.Digest,
 			); err != nil {
 				return errors.Join(ErrChildStage, err)
 			}
 		}
 		if operation.Value != nil {
-			if accumulator.addRow(&s.image, operation.Key, operation.Value) != nil {
+			if accumulator.addRelationRow(&s.image, operation.Relation, multiRelation, operation.Key, operation.Value) != nil {
 				return ErrChildStage
 			}
 		}
@@ -107,15 +116,27 @@ func (s *ChildStage) accumulateTailBatch(cursor *ChildStageCursor, batch TailBat
 }
 
 func (a *childStageImageAccumulator) addRow(workspace *childStageImageWorkspace, key, value []byte) error {
+	return a.addRelationRow(workspace, 1, false, key, value)
+}
+
+func (a *childStageImageAccumulator) addRelationRow(
+	workspace *childStageImageWorkspace,
+	relation replication.RelationID,
+	multiRelation bool,
+	key, value []byte,
+) error {
 	if workspace == nil || len(value) == 0 {
 		return ErrChildStage
 	}
 	workspace.value = sha256.Sum256(value)
-	return a.addWitness(workspace, key, uint32(len(value)), workspace.value)
+	return a.addWitness(workspace, relation, multiRelation, key, uint32(len(value)), workspace.value)
 }
 
 func (a *childStageImageAccumulator) addWitness(
-	workspace *childStageImageWorkspace, key []byte, valueBytes uint32,
+	workspace *childStageImageWorkspace,
+	relation replication.RelationID,
+	multiRelation bool,
+	key []byte, valueBytes uint32,
 	valueDigest [sha256.Size]byte,
 ) error {
 	rowBytes := uint64(len(key)) + uint64(valueBytes)
@@ -123,7 +144,7 @@ func (a *childStageImageAccumulator) addWitness(
 		a.rows == math.MaxUint64 || a.bytes > math.MaxUint64-rowBytes {
 		return ErrChildStage
 	}
-	digest := childStageRowDigest(workspace, key, valueBytes, valueDigest)
+	digest := childStageRowDigest(workspace, relation, multiRelation, key, valueBytes, valueDigest)
 	addChildStageDigest(&a.root, digest)
 	a.rows++
 	a.bytes += rowBytes
@@ -134,11 +155,21 @@ func (a *childStageImageAccumulator) removeWitness(
 	workspace *childStageImageWorkspace, key []byte, valueBytes uint32,
 	valueDigest [sha256.Size]byte,
 ) error {
+	return a.removeRelationWitness(workspace, 1, false, key, valueBytes, valueDigest)
+}
+
+func (a *childStageImageAccumulator) removeRelationWitness(
+	workspace *childStageImageWorkspace,
+	relation replication.RelationID,
+	multiRelation bool,
+	key []byte, valueBytes uint32,
+	valueDigest [sha256.Size]byte,
+) error {
 	rowBytes := uint64(len(key)) + uint64(valueBytes)
 	if a == nil || len(key) == 0 || valueBytes == 0 || a.rows == 0 || a.bytes < rowBytes {
 		return ErrChildStage
 	}
-	digest := childStageRowDigest(workspace, key, valueBytes, valueDigest)
+	digest := childStageRowDigest(workspace, relation, multiRelation, key, valueBytes, valueDigest)
 	subtractChildStageDigest(&a.root, digest)
 	a.rows--
 	a.bytes -= rowBytes
@@ -146,7 +177,10 @@ func (a *childStageImageAccumulator) removeWitness(
 }
 
 func childStageRowDigest(
-	workspace *childStageImageWorkspace, key []byte, valueBytes uint32,
+	workspace *childStageImageWorkspace,
+	relation replication.RelationID,
+	multiRelation bool,
+	key []byte, valueBytes uint32,
 	valueDigest [sha256.Size]byte,
 ) [sha256.Size]byte {
 	if workspace.hasher == nil {
@@ -155,6 +189,10 @@ func childStageRowDigest(
 	h := workspace.hasher
 	h.Reset()
 	_, _ = h.Write(childStageRowDomain)
+	if multiRelation {
+		binary.LittleEndian.PutUint16(workspace.size[:2], uint16(relation))
+		_, _ = h.Write(workspace.size[:2])
+	}
 	hashTailFrame(h, &workspace.size, key)
 	binary.LittleEndian.PutUint64(workspace.size[:], uint64(valueBytes))
 	_, _ = h.Write(workspace.size[:])
@@ -247,22 +285,28 @@ func (s *ChildStage) terminalImageDigest(
 // corruption or out-of-band mutation without putting an O(rows) scan on the
 // normal split seal path.
 func (s *ChildStage) verifySealedImage(cursor *ChildStageCursor) (resultErr error) {
-	if s == nil || s.collection == nil {
+	if s == nil || len(s.collections) == 0 {
 		return ErrChildStage
 	}
 	workspace := &s.image
-	if err := s.collection.SnapshotInto(&workspace.snapshot); err != nil {
-		return err
-	}
-	defer func() { resultErr = errors.Join(resultErr, workspace.snapshot.Close()) }()
 	if err := s.beginImageProof(cursor); err != nil {
 		return err
 	}
 	defer s.cancelImageProof()
-	buffer, err := workspace.snapshot.RangeRawBuffer(workspace.scratch, workspace.visit)
-	workspace.scratch = buffer
-	if err != nil {
-		return err
+	for ordinal, collection := range s.collections {
+		if collection == nil {
+			return ErrChildStage
+		}
+		workspace.scan.relation = replication.RelationID(ordinal + 1)
+		if err := collection.SnapshotInto(&workspace.snapshot); err != nil {
+			return err
+		}
+		buffer, err := workspace.snapshot.RangeRawBuffer(workspace.scratch, workspace.visit)
+		workspace.scratch = buffer
+		closeErr := workspace.snapshot.Close()
+		if err != nil || closeErr != nil {
+			return errors.Join(err, closeErr)
+		}
 	}
 	return s.finishImageProof()
 }
@@ -313,12 +357,12 @@ func (s *ChildStage) cancelImageProof() {
 }
 
 func (s *childStageImageScan) visitRow(key, document []byte) error {
-	if s.stage == nil || s.workspace == nil || s.cursor == nil {
+	if s.stage == nil || s.workspace == nil || s.cursor == nil || s.relation == 0 {
 		return ErrChildStage
 	}
-	point, err := s.stage.partitioner.program.Point(document, &s.workspace.document)
+	point, err := s.stage.partitioner.RelationPoint(s.relation, key, document, &s.workspace.document)
 	if err != nil || s.stage.partitioner.childFor(point) != int(s.stage.expected.Child) {
 		return errors.Join(ErrChildStage, err)
 	}
-	return s.accumulator.addRow(s.workspace, key, document)
+	return s.accumulator.addRelationRow(s.workspace, s.relation, s.stage.partitioner.RelationCount() > 1, key, document)
 }

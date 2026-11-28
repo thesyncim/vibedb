@@ -125,6 +125,7 @@ type ChildArtifactWorkspace struct {
 // receiver should commit the rows and this checkpoint atomically in Rows.
 type ChildArtifactCheckpoint struct {
 	Child        uint8
+	Relation     replication.RelationID
 	Sequence     uint64
 	Rows         uint64
 	PayloadBytes uint64
@@ -200,6 +201,8 @@ type childArtifactWriter struct {
 	payload          []byte
 	headerBuffer     []byte
 	child            uint8
+	relation         replication.RelationID
+	multiRelation    bool
 	chunkRows        uint32
 	chunks           uint64
 	rows             uint64
@@ -224,7 +227,7 @@ func (p *Partitioner) WriteChildArtifacts(
 	options ChildArtifactOptions,
 	workspace *ChildArtifactWorkspace,
 ) (ChildArtifactSet, error) {
-	if p == nil || p.RelationCount() != 1 || snapshot == nil || workspace == nil {
+	if p == nil || p.RelationCount() == 0 || snapshot == nil || workspace == nil {
 		return ChildArtifactSet{}, ErrInvalidPartition
 	}
 	if p.bundle != nil {
@@ -233,11 +236,106 @@ func (p *Partitioner) WriteChildArtifacts(
 			return ChildArtifactSet{}, ErrSourceFence
 		}
 	}
-	user, ok := snapshot.Collection(p.collection)
-	if !ok || user == nil {
-		return ChildArtifactSet{}, ErrInvalidPartition
+	if p.RelationCount() == 1 {
+		user, ok := snapshot.Collection(p.collection)
+		if !ok || user == nil {
+			return ChildArtifactSet{}, ErrInvalidPartition
+		}
+		return p.writeChildArtifacts(snapshot.State(), user.RangeRaw, options, workspace)
 	}
-	return p.writeChildArtifacts(snapshot.State(), user.RangeRaw, options, workspace)
+	if snapshot.RelationCount() != p.RelationCount() {
+		return ChildArtifactSet{}, ErrSourceFence
+	}
+	return p.writeChildBundleArtifacts(snapshot, options, workspace)
+}
+
+func (p *Partitioner) writeChildBundleArtifacts(
+	snapshot *replicatedstate.ReadSnapshot,
+	options ChildArtifactOptions,
+	workspace *ChildArtifactWorkspace,
+) (ChildArtifactSet, error) {
+	state := snapshot.State()
+	if !p.matchesSource(state) {
+		return ChildArtifactSet{}, ErrSourceFence
+	}
+	target, err := normalizeChildArtifactTarget(options.TargetChunkBytes)
+	if err != nil {
+		return ChildArtifactSet{}, err
+	}
+	cut := sourceCut(state)
+	for child := 0; child < int(p.childCount); child++ {
+		writer := &workspace.writers[child]
+		if child == int(p.retained) {
+			if options.Writers[child] != nil {
+				return ChildArtifactSet{}, ErrInvalidPartition
+			}
+			workspace.sinks[child] = nil
+			*writer = childArtifactWriter{}
+			continue
+		}
+		if options.Writers[child] == nil {
+			return ChildArtifactSet{}, ErrInvalidPartition
+		}
+		if err := writer.prepare(
+			p, uint8(child), cut, target, options.Writers[child],
+			options.PayloadBuffers[child],
+		); err != nil {
+			return ChildArtifactSet{}, err
+		}
+		if workspace.bound[child] != writer {
+			workspace.sinks[child] = writer.accept
+			workspace.bound[child] = writer
+		}
+	}
+	for child := 0; child < int(p.childCount); child++ {
+		if child == int(p.retained) {
+			continue
+		}
+		if err := workspace.writers[child].writeHeader(); err != nil {
+			return ChildArtifactSet{}, err
+		}
+	}
+	stats := PartitionStats{
+		PlanDigest: p.digest, SourceDigest: state.DataChainDigest,
+		SourceBase: state.SnapshotBaseDigest, SourceEntry: state.LastEntryDigest,
+		SourceApplied: state.Applied, SourceTerm: state.LastTerm,
+		RouteGeneration: state.Binding.RouteGeneration,
+	}
+	for rel := replication.RelationID(1); int(rel) <= p.RelationCount(); rel++ {
+		collection, ok := snapshot.Relation(rel)
+		if !ok || collection == nil {
+			return ChildArtifactSet{}, ErrInvalidPartition
+		}
+		for child := 0; child < int(p.childCount); child++ {
+			if child == int(p.retained) {
+				continue
+			}
+			if err := workspace.writers[child].setRelation(rel); err != nil {
+				return ChildArtifactSet{}, err
+			}
+		}
+		if err := p.partitionRelationRows(
+			rel, state, collection.RangeRaw, workspace.sinks[:p.childCount], &workspace.partition, &stats,
+		); err != nil {
+			return ChildArtifactSet{}, err
+		}
+	}
+	set := ChildArtifactSet{Partition: stats}
+	for child := 0; child < int(p.childCount); child++ {
+		if child == int(p.retained) {
+			continue
+		}
+		writer := &workspace.writers[child]
+		if writer.rows != stats.Rows[child] || writer.rowBytes != stats.Bytes[child] {
+			return ChildArtifactSet{}, ErrChildArtifact
+		}
+		manifest, err := writer.finish(p, cut)
+		if err != nil {
+			return ChildArtifactSet{}, err
+		}
+		set.Children[child] = manifest
+	}
+	return set, nil
 }
 
 func (p *Partitioner) writeChildArtifacts(
@@ -357,6 +455,7 @@ func (w *childArtifactWriter) prepare(
 	}
 	*w = childArtifactWriter{
 		w: output, target: target, payload: buffer, headerBuffer: reusableHeader, child: child,
+		relation: 1, multiRelation: p.RelationCount() > 1,
 	}
 	if reusableHasher == nil {
 		reusableHasher = sha256.New()
@@ -383,6 +482,21 @@ func (w *childArtifactWriter) writeHeader() error {
 		return err
 	}
 	w.encodedBytes = uint64(len(header))
+	return nil
+}
+
+func (w *childArtifactWriter) setRelation(relation replication.RelationID) error {
+	if relation == 0 || relation < w.relation {
+		return ErrChildArtifact
+	}
+	if relation == w.relation {
+		return nil
+	}
+	if err := w.flush(); err != nil {
+		return err
+	}
+	w.relation = relation
+	w.previousKeyBytes = 0
 	return nil
 }
 
@@ -441,12 +555,16 @@ func (w *childArtifactWriter) flush() error {
 	}
 	total := childArtifactChunkHeaderBytes + len(w.payload) + sha256.Size
 	header := w.chunkHeader[:]
+	clear(header)
 	copy(header[0:8], childArtifactChunkMagic[:])
 	binary.LittleEndian.PutUint16(header[8:10], childArtifactFormat)
 	binary.LittleEndian.PutUint16(header[10:12], childArtifactChunkHeaderBytes)
 	binary.LittleEndian.PutUint32(header[12:16], uint32(total))
 	binary.LittleEndian.PutUint64(header[16:24], w.chunks)
 	header[24] = w.child
+	if w.multiRelation {
+		binary.LittleEndian.PutUint16(header[26:28], uint16(w.relation))
+	}
 	binary.LittleEndian.PutUint32(header[28:32], w.chunkRows)
 	binary.LittleEndian.PutUint32(header[32:36], uint32(len(w.payload)))
 	copy(header[48:80], w.previousDigest[:])
@@ -622,7 +740,7 @@ func (p *Partitioner) VerifyChildArtifact(
 	callbacks ChildArtifactCallbacks,
 	workspace *ChildArtifactVerifyWorkspace,
 ) (ChildArtifactManifest, error) {
-	if p == nil || p.RelationCount() != 1 || r == nil || int(child) >= int(p.childCount) || child == p.retained {
+	if p == nil || p.RelationCount() == 0 || r == nil || int(child) >= int(p.childCount) || child == p.retained {
 		return ChildArtifactManifest{}, ErrInvalidPartition
 	}
 	if workspace == nil {
@@ -644,6 +762,7 @@ func (p *Partitioner) VerifyChildArtifact(
 	}
 	workspace.previousKey = [replication.MaxMutationKeyBytes]byte{}
 	previousKeyBytes := 0
+	var previousRelation replication.RelationID
 	for {
 		magic := workspace.recordMagic[:]
 		if err := readChildArtifactBytes(r, magic, "record magic"); err != nil {
@@ -656,8 +775,8 @@ func (p *Partitioner) VerifyChildArtifact(
 			if err := readChildArtifactBytes(r, header[8:], "chunk header"); err != nil {
 				return ChildArtifactManifest{}, err
 			}
-			rows, payloadBytes, err := validateChildArtifactChunkHeader(
-				header, child, manifest.Chunks, manifest.LastChunkDigest,
+			chunkRelation, rows, payloadBytes, err := p.validateChildArtifactChunkHeader(
+				header, child, previousRelation, manifest.Chunks, manifest.LastChunkDigest,
 			)
 			if err != nil {
 				return ChildArtifactManifest{}, err
@@ -684,8 +803,11 @@ func (p *Partitioner) VerifyChildArtifact(
 			}
 			candidateKey := workspace.previousKey
 			candidateKeyBytes := previousKeyBytes
+			if chunkRelation != previousRelation {
+				candidateKeyBytes = 0
+			}
 			rowBytes, err := p.validateChildArtifactRows(
-				child, rows, payload, candidateKey[:], &candidateKeyBytes, &workspace.document,
+				child, chunkRelation, rows, payload, candidateKey[:], &candidateKeyBytes, &workspace.document,
 			)
 			if err != nil {
 				return ChildArtifactManifest{}, err
@@ -698,7 +820,7 @@ func (p *Partitioner) VerifyChildArtifact(
 				return ChildArtifactManifest{}, fmt.Errorf("%w: counters", ErrChildArtifactBound)
 			}
 			checkpoint := ChildArtifactCheckpoint{
-				Child: child, Sequence: manifest.Chunks, Rows: rows,
+				Child: child, Relation: chunkRelation, Sequence: manifest.Chunks, Rows: rows,
 				PayloadBytes: uint64(payloadBytes),
 				EndOffset:    manifest.EncodedBytes + chunkBytes, Digest: storedDigest,
 			}
@@ -709,6 +831,7 @@ func (p *Partitioner) VerifyChildArtifact(
 			}
 			workspace.previousKey = candidateKey
 			previousKeyBytes = candidateKeyBytes
+			previousRelation = chunkRelation
 			manifest.Chunks++
 			manifest.Rows += rows
 			manifest.RowBytes += rowBytes
@@ -859,19 +982,33 @@ func (p *Partitioner) readChildArtifactHeader(
 	return cut, target, storedDigest, total, nil
 }
 
-func validateChildArtifactChunkHeader(
+func (p *Partitioner) validateChildArtifactChunkHeader(
 	header []byte,
 	child uint8,
+	previousRelation replication.RelationID,
 	expectedSequence uint64,
 	previousDigest [sha256.Size]byte,
-) (uint64, int, error) {
+) (replication.RelationID, uint64, int, error) {
 	if len(header) != childArtifactChunkHeaderBytes ||
 		!bytes.Equal(header[0:8], childArtifactChunkMagic[:]) ||
 		binary.LittleEndian.Uint16(header[8:10]) != childArtifactFormat ||
 		binary.LittleEndian.Uint16(header[10:12]) != childArtifactChunkHeaderBytes ||
-		header[24] != child || !allChildArtifactZero(header[25:28]) ||
+		header[24] != child || header[25] != 0 ||
 		!allChildArtifactZero(header[36:48]) || !allChildArtifactZero(header[80:96]) {
-		return 0, 0, fmt.Errorf("%w: chunk header", ErrChildArtifact)
+		return 0, 0, 0, fmt.Errorf("%w: chunk header", ErrChildArtifact)
+	}
+	rawRelation := replication.RelationID(binary.LittleEndian.Uint16(header[26:28]))
+	var chunkRelation replication.RelationID
+	if p.RelationCount() > 1 {
+		if rawRelation == 0 || int(rawRelation) > p.RelationCount() || rawRelation < previousRelation {
+			return 0, 0, 0, fmt.Errorf("%w: chunk relation", ErrChildArtifact)
+		}
+		chunkRelation = rawRelation
+	} else {
+		if rawRelation != 0 {
+			return 0, 0, 0, fmt.Errorf("%w: chunk header", ErrChildArtifact)
+		}
+		chunkRelation = 1
 	}
 	sequence := binary.LittleEndian.Uint64(header[16:24])
 	rows := uint64(binary.LittleEndian.Uint32(header[28:32]))
@@ -883,13 +1020,14 @@ func validateChildArtifactChunkHeader(
 		payloadBytes > MaxChildArtifactChunkBytes ||
 		total != childArtifactChunkHeaderBytes+payloadBytes+sha256.Size ||
 		storedPrevious != previousDigest {
-		return 0, 0, fmt.Errorf("%w: chunk sequence or bounds", ErrChildArtifact)
+		return 0, 0, 0, fmt.Errorf("%w: chunk sequence or bounds", ErrChildArtifact)
 	}
-	return rows, int(payloadBytes), nil
+	return chunkRelation, rows, int(payloadBytes), nil
 }
 
 func (p *Partitioner) validateChildArtifactRows(
 	child uint8,
+	relation replication.RelationID,
 	rows uint64,
 	payload []byte,
 	previousKey []byte,
@@ -917,7 +1055,7 @@ func (p *Partitioner) validateChildArtifactRows(
 		if *previousKeyBytes != 0 && bytes.Compare(previousKey[:*previousKeyBytes], key) >= 0 {
 			return 0, fmt.Errorf("%w: rows not strictly ordered", ErrChildArtifact)
 		}
-		point, err := p.program.Point(value, document)
+		point, err := p.RelationPoint(relation, key, value, document)
 		if err != nil || p.childFor(point) != int(child) {
 			return 0, fmt.Errorf("%w: row placement", ErrChildArtifact)
 		}

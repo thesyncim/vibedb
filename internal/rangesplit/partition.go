@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 var (
@@ -58,6 +59,7 @@ type PartitionWorkspace struct {
 
 type partitionScan struct {
 	partitioner *Partitioner
+	relation    replication.RelationID
 	sinks       []RowSink
 	document    *distribution.DocumentPointWorkspace
 	stats       PartitionStats
@@ -206,6 +208,7 @@ func (p *Partitioner) partitionRows(
 		}
 	}
 	workspace.scan.partitioner = p
+	workspace.scan.relation = 1
 	workspace.scan.sinks = sinks
 	workspace.scan.document = &workspace.document
 	workspace.scan.stats = PartitionStats{
@@ -229,8 +232,42 @@ func (p *Partitioner) partitionRows(
 	return stats, nil
 }
 
+func (p *Partitioner) partitionRelationRows(
+	relation replication.RelationID,
+	state replicatedstate.State,
+	rangeRows func(func(key, value []byte) error) error,
+	sinks []RowSink,
+	workspace *PartitionWorkspace,
+	stats *PartitionStats,
+) error {
+	if p == nil || relation == 0 || int(relation) > p.RelationCount() || rangeRows == nil ||
+		workspace == nil || stats == nil || len(sinks) != int(p.childCount) || !p.matchesSource(state) {
+		return ErrSourceFence
+	}
+	for child, sink := range sinks {
+		if sink == nil && child != int(p.retained) {
+			return ErrInvalidPartition
+		}
+	}
+	workspace.scan.partitioner = p
+	workspace.scan.relation = relation
+	workspace.scan.sinks = sinks
+	workspace.scan.document = &workspace.document
+	workspace.scan.stats = *stats
+	if workspace.visit == nil || workspace.bound != &workspace.scan {
+		workspace.visit = workspace.scan.visitRow
+		workspace.bound = &workspace.scan
+	}
+	err := rangeRows(workspace.visit)
+	*stats = workspace.scan.stats
+	workspace.scan.partitioner = nil
+	workspace.scan.sinks = nil
+	workspace.scan.document = nil
+	return err
+}
+
 func (s *partitionScan) visitRow(key, value []byte) error {
-	point, err := s.partitioner.program.Point(value, s.document)
+	point, err := s.partitioner.RelationPoint(s.relation, key, value, s.document)
 	if err != nil {
 		return err
 	}

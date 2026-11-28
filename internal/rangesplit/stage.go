@@ -8,6 +8,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -44,6 +45,7 @@ type ChildStage struct {
 	partitioner *Partitioner
 	expected    ChildArtifactManifest
 	collection  *durable.Collection
+	collections []*durable.Collection
 	cursor      *ChildStageCursor
 	// A receipt-save error requires an actual persisted-cursor reload. A
 	// successful later callback cannot establish what an earlier failure saved.
@@ -53,10 +55,11 @@ type ChildStage struct {
 	// Activation reuses that proof instead of scanning the image again.
 	sealedVerified bool
 	// sealedRoot is the order-independent logical image root authenticated by
-	// imageDigest. sealedIdentity fences that proof to the exact durable store
-	// generation and rooted physical graph through activation.
-	sealedRoot     [sha256.Size]byte
-	sealedIdentity durable.ImageIdentity
+	// imageDigest. sealedIdentity / sealedIdentities fence that proof to the exact
+	// durable store generation and rooted physical graph through activation.
+	sealedRoot       [sha256.Size]byte
+	sealedIdentity   durable.ImageIdentity
+	sealedIdentities []durable.ImageIdentity
 
 	checkpointBytes uint64
 	persistedOffset uint64
@@ -90,15 +93,66 @@ func NewChildStageWithOptions(
 	persistedCursor []byte,
 	options ChildStageOptions,
 ) (*ChildStage, error) {
+	if partitioner == nil || partitioner.RelationCount() != 1 {
+		return nil, ErrChildStage
+	}
+	return NewChildStageBundleWithOptions(
+		partitioner, expected, []*durable.Collection{collection}, persistedCursor, options,
+	)
+}
+
+// NewChildStageBundle creates one multi-relation stage with the default
+// artifact replay bound. collections must match partitioner.RelationCount() in
+// dense relation order (Relation 1 at index 0, Relation 2 at index 1, ...).
+func NewChildStageBundle(
+	partitioner *Partitioner,
+	expected ChildArtifactManifest,
+	collections []*durable.Collection,
+	persistedCursor []byte,
+) (*ChildStage, error) {
+	return NewChildStageBundleWithOptions(
+		partitioner, expected, collections, persistedCursor, ChildStageOptions{},
+	)
+}
+
+// NewChildStageBundleWithOptions creates one stage over one or more dense
+// relations with an explicit replay bound.
+func NewChildStageBundleWithOptions(
+	partitioner *Partitioner,
+	expected ChildArtifactManifest,
+	collections []*durable.Collection,
+	persistedCursor []byte,
+	options ChildStageOptions,
+) (*ChildStage, error) {
 	checkpointBytes := options.CheckpointBytes
 	if checkpointBytes == 0 {
 		checkpointBytes = DefaultChildStageCheckpointBytes
 	}
 	if checkpointBytes < MaxChildArtifactChunkBytes ||
 		validateExpectedChildArtifact(partitioner, expected) != nil ||
-		collection == nil || !collection.SupportsUpdate() ||
-		!collection.HasSynchronousDurability() {
+		len(collections) == 0 || len(collections) != partitioner.RelationCount() {
 		return nil, ErrChildStage
+	}
+	owned := make([]*durable.Collection, len(collections))
+	var rows uint64
+	for i, col := range collections {
+		relProfile, ok := partitioner.Relation(replication.RelationID(i + 1))
+		if !ok || col == nil || !col.SupportsUpdate() || !col.HasSynchronousDurability() ||
+			col.HasOpaqueValues() ||
+			(relProfile.Kind == replicatedstate.RelationGlobalIndex && (col.HasIndexes() || col.HasSchema())) {
+			return nil, ErrChildStage
+		}
+		for prior := 0; prior < i; prior++ {
+			if owned[prior] == col {
+				return nil, ErrChildStage
+			}
+		}
+		owned[i] = col
+		colRows := col.Len()
+		if rows > math.MaxUint64-colRows {
+			return nil, ErrChildStage
+		}
+		rows += colRows
 	}
 	var cursor *ChildStageCursor
 	var err error
@@ -108,14 +162,13 @@ func NewChildStageWithOptions(
 			return nil, ErrChildStage
 		}
 	}
-	rows := collection.Len()
 	if cursor == nil || cursor.phase == ChildStageArtifact {
 		if rows > expected.Rows || cursor != nil && rows < cursor.artifactRows {
 			return nil, ErrChildStage
 		}
 	}
 	stage := &ChildStage{
-		partitioner: partitioner, expected: expected, collection: collection,
+		partitioner: partitioner, expected: expected, collection: owned[0], collections: owned,
 		cursor: cursor, checkpointBytes: checkpointBytes,
 	}
 	if cursor != nil {
@@ -124,15 +177,42 @@ func NewChildStageWithOptions(
 			return nil, ErrChildStage
 		}
 		if cursor.phase == ChildStageSealed {
-			identity, ok := collection.DurableImageIdentity()
-			if !ok {
+			if !stage.captureSealedIdentitiesLocked() {
 				return nil, ErrChildStage
 			}
-			stage.sealedIdentity = identity
 			stage.sealedVerified = true
 		}
 	}
 	return stage, nil
+}
+
+func (s *ChildStage) captureSealedIdentitiesLocked() bool {
+	if len(s.collections) == 0 {
+		return false
+	}
+	identities := make([]durable.ImageIdentity, len(s.collections))
+	for i, col := range s.collections {
+		identity, ok := col.DurableImageIdentity()
+		if !ok {
+			return false
+		}
+		identities[i] = identity
+	}
+	s.sealedIdentities = identities
+	s.sealedIdentity = identities[0]
+	return true
+}
+
+func (s *ChildStage) matchesSealedIdentitiesLocked() bool {
+	if len(s.sealedIdentities) != len(s.collections) || len(s.collections) == 0 {
+		return false
+	}
+	for i, col := range s.collections {
+		if !col.MatchesDurableImage(s.sealedIdentities[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Cursor returns a detached current durable cursor.
@@ -212,10 +292,10 @@ func (s *ChildStage) ReceiveArtifact(
 			if checkpoint.Sequence != working.artifactChunks {
 				return ErrChildStage
 			}
-			if err := s.applyArtifactRows(rows); err != nil {
+			if err := s.applyArtifactRows(checkpoint.Relation, rows); err != nil {
 				return err
 			}
-			if err := s.accumulateArtifactRows(&working, rows); err != nil {
+			if err := s.accumulateArtifactRows(&working, checkpoint.Relation, rows); err != nil {
 				return err
 			}
 			working.artifactChunks++
@@ -348,19 +428,19 @@ func (s *ChildStage) ApplyTailBatch(
 		// publishes its descriptor; folding it later would invalidate the exact
 		// image identity retained below. This folds only the bounded journal,
 		// without rescanning the child rows or weakening the image fence.
-		if err := s.collection.Flush(); err != nil {
-			return err
+		for _, col := range s.collections {
+			if err := col.Flush(); err != nil {
+				return err
+			}
 		}
 	}
 	if err := s.persistCursor(&next, persist); err != nil {
 		return err
 	}
 	if sealed {
-		identity, ok := s.collection.DurableImageIdentity()
-		if !ok {
+		if !s.captureSealedIdentitiesLocked() {
 			return ErrChildStage
 		}
-		s.sealedIdentity = identity
 		s.sealedVerified = true
 	}
 	return nil
@@ -418,13 +498,17 @@ func (s *ChildStage) persistCursor(
 	return nil
 }
 
-func (s *ChildStage) applyArtifactRows(rows ChildArtifactRows) error {
+func (s *ChildStage) applyArtifactRows(relation replication.RelationID, rows ChildArtifactRows) error {
+	if relation == 0 || int(relation) > len(s.collections) || s.collections[relation-1] == nil {
+		return ErrChildStage
+	}
+	target := s.collections[relation-1]
 	iterator := rows.Iterator()
 	var pendingKey, pendingValue []byte
 	pending := false
 	for pending || iterator.remaining != 0 {
 		added := 0
-		err := s.collection.Update(func(batch *durable.WriteBatch) error {
+		err := target.Update(func(batch *durable.WriteBatch) error {
 			for pending || iterator.remaining != 0 {
 				if !pending {
 					var ok bool
@@ -467,9 +551,14 @@ func (s *ChildStage) applyTailOperations(batch TailBatch) error {
 			pending = iterator.Operation()
 			hasPending = true
 		}
+		targetRel := pending.Relation
+		if targetRel == 0 || int(targetRel) > len(s.collections) || s.collections[targetRel-1] == nil {
+			return ErrChildStage
+		}
+		target := s.collections[targetRel-1]
 		added := 0
-		err := s.collection.Update(func(write *durable.WriteBatch) error {
-			for hasPending {
+		err := target.Update(func(write *durable.WriteBatch) error {
+			for hasPending && pending.Relation == targetRel {
 				var err error
 				switch pending.Kind {
 				case replication.MutationPut:
@@ -514,10 +603,15 @@ func (s *ChildStage) validateDestinationArtifact() error {
 	if err := writer.writeHeader(); err != nil {
 		return err
 	}
-	buffer, err := s.collection.RangeRawCurrentBuffer(s.scanBuffer, writer.accept)
-	s.scanBuffer = buffer
-	if err != nil {
-		return err
+	for ordinal, col := range s.collections {
+		if err := writer.setRelation(replication.RelationID(ordinal + 1)); err != nil {
+			return err
+		}
+		buffer, err := col.RangeRawCurrentBuffer(s.scanBuffer, writer.accept)
+		s.scanBuffer = buffer
+		if err != nil {
+			return err
+		}
 	}
 	manifest, err := writer.finish(s.partitioner, s.expected.Source)
 	if err != nil {

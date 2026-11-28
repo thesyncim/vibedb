@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
@@ -19,32 +20,56 @@ func (s *ChildStage) verifyTailPreimages(batch TailBatch, resuming bool) error {
 	if batch.Operations == 0 {
 		return nil
 	}
-	if err := s.collection.SnapshotInto(&s.image.snapshot); err != nil {
-		return err
-	}
-	defer s.image.snapshot.Close()
+	var openRelation replication.RelationID
+	defer func() {
+		if openRelation != 0 {
+			_ = s.image.snapshot.Close()
+		}
+	}()
 	iterator := batch.Iterator()
 	for iterator.Next() {
 		operation := iterator.Operation()
-		if operation.Relation != 1 {
+		if operation.Relation == 0 || int(operation.Relation) > len(s.collections) {
+			return ErrChildStage
+		}
+		target := s.collections[operation.Relation-1]
+		if target == nil {
+			return ErrChildStage
+		}
+		if operation.Relation != openRelation {
+			if openRelation != 0 {
+				if err := s.image.snapshot.Close(); err != nil {
+					return err
+				}
+				openRelation = 0
+			}
+			if err := target.SnapshotInto(&s.image.snapshot); err != nil {
+				return err
+			}
+			openRelation = operation.Relation
+		}
+		relProfile, relOK := s.partitioner.Relation(operation.Relation)
+		if !relOK {
 			return ErrChildStage
 		}
 		if operation.Kind == replication.MutationPut {
-			if len(operation.Value) > s.collection.MaxDocumentBytes() {
+			if len(operation.Value) > target.MaxDocumentBytes() {
 				return ErrChildStage
 			}
-			// Source capture must supply the exact stored logical spelling, not
-			// merely equivalent JSON: inline encoding canonicalizes documents.
-			needed, err := vibejson.RequiredIndexEntries(operation.Value)
-			if err != nil {
-				return ErrChildStage
-			}
-			if cap(s.image.canonicalEntries) < needed {
-				s.image.canonicalEntries = make([]vibejson.IndexEntry, needed)
-			}
-			index, err := vibejson.BuildIndex(operation.Value, s.image.canonicalEntries[:needed])
-			if err != nil || !storeio.IndexIsCanonical(index, &s.image.canonical) {
-				return fmt.Errorf("%w: noncanonical tail after image", ErrChildStage)
+			if relProfile.Kind == replicatedstate.RelationJSON {
+				// Source capture must supply the exact stored logical spelling, not
+				// merely equivalent JSON: inline encoding canonicalizes documents.
+				needed, err := vibejson.RequiredIndexEntries(operation.Value)
+				if err != nil {
+					return ErrChildStage
+				}
+				if cap(s.image.canonicalEntries) < needed {
+					s.image.canonicalEntries = make([]vibejson.IndexEntry, needed)
+				}
+				index, err := vibejson.BuildIndex(operation.Value, s.image.canonicalEntries[:needed])
+				if err != nil || !storeio.IndexIsCanonical(index, &s.image.canonical) {
+					return fmt.Errorf("%w: noncanonical tail after image", ErrChildStage)
+				}
 			}
 		}
 		value, found, err := s.image.snapshot.AppendRaw(s.image.scratch[:0], operation.Key)
@@ -52,7 +77,7 @@ func (s *ChildStage) verifyTailPreimages(batch TailBatch, resuming bool) error {
 		if err != nil {
 			return err
 		}
-		if len(value) > s.collection.MaxDocumentBytes() {
+		if len(value) > target.MaxDocumentBytes() {
 			return ErrChildStage
 		}
 		before := operation.BeforeWitness
