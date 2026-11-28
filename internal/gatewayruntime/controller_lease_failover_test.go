@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 )
@@ -113,4 +114,62 @@ func TestServingSplitControllerGatedByControllerLeaseFailover(t *testing.T) {
 	}
 	cancel()
 	wg.Wait()
+}
+
+type epochCapturingSplitDirectory struct {
+	observedEpoch atomic.Uint64
+	calls         atomic.Int64
+}
+
+func (d *epochCapturingSplitDirectory) Read(context.Context) (*gateway.Snapshot, error) {
+	return nil, nil
+}
+
+func (d *epochCapturingSplitDirectory) ReadOperationIDs(ctx context.Context) ([][32]byte, error) {
+	if epoch, ok := controllerlease.EpochFromContext(ctx); ok {
+		d.observedEpoch.Store(epoch)
+	}
+	d.calls.Add(1)
+	return nil, nil
+}
+
+func (*epochCapturingSplitDirectory) ReadOperation(context.Context, [32]byte) (gateway.ReplicatedOperationRecord, error) {
+	return gateway.ReplicatedOperationRecord{}, gateway.ErrReplicatedOperationMissing
+}
+
+func TestServingSplitControllerWithLeaseForwardsEpoch(t *testing.T) {
+	store := controllerlease.NewMemoryStore()
+	elector, err := controllerlease.NewElector(store, controllerlease.Config{
+		Key:           "vibedb/controller/split",
+		Holder:        "frontend-epoch-test",
+		LeaseTTL:      5 * time.Second,
+		RenewInterval: time.Second,
+		RetryInterval: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, epoch, err := elector.Step(t.Context())
+	if err != nil || !ok || epoch != 1 {
+		t.Fatalf("elector.Step = (%v, %d, %v), want (true, 1, nil)", ok, epoch, err)
+	}
+	dir := &epochCapturingSplitDirectory{}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runServingSplitControllerWithLease(ctx, dir, &splitcontroller.ControllerService{}, 10*time.Millisecond, elector, func(string, ...any) {})
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for dir.calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if dir.calls.Load() == 0 {
+		t.Fatal("split controller never invoked directory while lease was held")
+	}
+	if got := dir.observedEpoch.Load(); got != epoch {
+		t.Fatalf("directory observed lease epoch = %d, want %d", got, epoch)
+	}
 }

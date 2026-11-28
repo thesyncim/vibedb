@@ -80,7 +80,7 @@ func openRF3AdoptedGroupInventory(manifest rf3Manifest) (*rf3AdoptedGroupInvento
 	}
 	info, err = root.Lstat("adopted-groups.state")
 	if errors.Is(err, os.ErrNotExist) {
-		if err = result.save(result.entries); err != nil {
+		if err = result.save(&result.entries); err != nil {
 			return fail(err)
 		}
 		return result, nil
@@ -92,8 +92,8 @@ func openRF3AdoptedGroupInventory(manifest rf3Manifest) (*rf3AdoptedGroupInvento
 	if err != nil {
 		return fail(err)
 	}
-	var raw [rf3AdoptedInventoryBytes]byte
-	_, err = io.ReadFull(file, raw[:])
+	raw := make([]byte, rf3AdoptedInventoryBytes)
+	_, err = io.ReadFull(file, raw)
 	if err = errors.Join(err, file.Close()); err != nil {
 		return fail(err)
 	}
@@ -136,7 +136,7 @@ func openRF3AdoptedGroupInventory(manifest rf3Manifest) (*rf3AdoptedGroupInvento
 	}
 	if rebind {
 		result.manifest = manifest
-		if err := result.save(result.entries); err != nil {
+		if err := result.save(&result.entries); err != nil {
 			return fail(err)
 		}
 	}
@@ -168,15 +168,15 @@ func (inventory *rf3AdoptedGroupInventory) liveCount() int {
 	return count
 }
 
-func (inventory *rf3AdoptedGroupInventory) save(entries [maxRF3ManifestGroups]rf3AdoptedGroupEntry) error {
-	if inventory == nil || inventory.root == nil || inventory.failed {
+func (inventory *rf3AdoptedGroupInventory) save(entries *[maxRF3ManifestGroups]rf3AdoptedGroupEntry) error {
+	if inventory == nil || inventory.root == nil || inventory.failed || entries == nil {
 		return errRF3Serving
 	}
-	var raw [rf3AdoptedInventoryBytes]byte
+	raw := make([]byte, rf3AdoptedInventoryBytes)
 	copy(raw[:8], "VDBLIVEG")
 	copy(raw[8:40], inventory.manifest.Digest[:])
 	binary.LittleEndian.PutUint64(raw[40:48], uint64(len(inventory.manifest.groupBundles())))
-	for index, entry := range entries {
+	for index, entry := range *entries {
 		if !inventory.validEntry(entry) {
 			return errRF3Serving
 		}
@@ -199,7 +199,7 @@ func (inventory *rf3AdoptedGroupInventory) save(entries [maxRF3ManifestGroups]rf
 	if err != nil {
 		return err
 	}
-	n, err := file.Write(raw[:])
+	n, err := file.Write(raw)
 	if err == nil && n != len(raw) {
 		err = io.ErrShortWrite
 	}
@@ -216,7 +216,7 @@ func (inventory *rf3AdoptedGroupInventory) save(entries [maxRF3ManifestGroups]rf
 	if err = errors.Join(directory.Sync(), directory.Close()); err != nil {
 		return err
 	}
-	inventory.entries, inventory.failed = entries, false
+	inventory.entries, inventory.failed = *entries, false
 	return nil
 }
 
@@ -326,7 +326,7 @@ func (inventory *rf3AdoptedGroupInventory) record(entry rf3AdoptedGroupEntry) er
 	}
 	next := inventory.entries
 	next[empty] = entry
-	return inventory.save(next)
+	return inventory.save(&next)
 }
 
 // The preparer's durable slots already reserve not-yet-adopted groups. Count

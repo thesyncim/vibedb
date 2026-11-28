@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -119,7 +120,9 @@ func TestRF3DynamicLearnerRecoverySkipsOnlyCertifiedMissingHistory(t *testing.T)
 			root := t.TempDir()
 			intent := rf3RecoveryEnrollmentIntent()
 			for index := 0; index < test.count; index++ {
-				intent.IntentID = [32]byte{byte(index + 1)}
+				var intentID [32]byte
+				binary.BigEndian.PutUint32(intentID[:4], uint32(index+1))
+				intent.IntentID = intentID
 				proof := rf3ReservationProof(intent)
 				intent.Proof = &proof
 				reservation := rf3EnrollmentReservationPath(root, intent.IntentID)

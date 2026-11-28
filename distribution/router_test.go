@@ -603,3 +603,31 @@ func TestRouterReuseIsStable(t *testing.T) {
 		}
 	}
 }
+
+func TestRouteDefaultTargetLimitExceedsLegacy64Shards(t *testing.T) {
+	if DefaultMaxTargetShards < 4096 {
+		t.Fatalf("DefaultMaxTargetShards = %d, want >= 4096", DefaultMaxTargetShards)
+	}
+	// Build 130 contiguous shards using evenly spaced uint64 boundaries so a
+	// targeted range selecting 128 shards (> legacy 64 cap) is strictly below
+	// full-fanout scatter.
+	const shardCount = 130
+	bounds := make([]uint64, shardCount-1)
+	for i := range bounds {
+		bounds[i] = uint64(i+1) << 56
+	}
+	man := manifestFromBounds(t, bounds...)
+	// Range [bounds[0], bounds[128]) covers exactly 128 shards (s1..s128).
+	m := &programMapper{
+		arity: 1, prefixes: NewPrefixSet(1), ver: 1,
+		mapFn: fixedRange(kr(bounds[0], bounds[128])),
+	}
+	cons := BoundConstraints{finite(mustNumber("1"))}
+	got, err := NewRouter().Route(cons, m, man, NewRoutePolicy(AdmissionTargetedOnly, RouteLimits{}))
+	if err != nil {
+		t.Fatalf("128-shard targeted route rejected under default policy: %v", err)
+	}
+	if got.Kind != RouteTargeted || len(got.Targets) != 128 {
+		t.Fatalf("route = (%v, %d targets), want (RouteTargeted, 128)", got.Kind, len(got.Targets))
+	}
+}

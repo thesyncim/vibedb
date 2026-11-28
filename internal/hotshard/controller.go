@@ -64,13 +64,13 @@ func DefaultPolicy() Policy {
 		Tracker: autosplit.DefaultTrackerPolicy(), Split: topologyscheduler.DefaultPolicy(),
 		Move: topologyscheduler.DefaultReplicaMovePolicy(), MoveTriggerPressurePPM: 900_000,
 	}
-	// The current catalog authority publishes one global generation CAS at a
-	// time. Admit one topology operation per pressure cut; this is not a shard,
-	// transaction, or cluster-size ceiling. A later batch catalog transition can
-	// raise both without changing evidence collection.
-	policy.Split.MaxBatch = 1
-	policy.Split.MaxPerDistribution = 1
-	policy.Move.MaxMoves = 1
+	// Admit bounded parallel shard-disjoint splits and replica moves per
+	// pressure cut. Per-distribution split limits and per-node source/target
+	// move bounds (from topologyscheduler.DefaultReplicaMovePolicy) continue
+	// to cap blast radius and migration bandwidth.
+	policy.Split.MaxBatch = 8
+	policy.Split.MaxPerDistribution = 4
+	policy.Move.MaxMoves = 8
 	return policy
 }
 

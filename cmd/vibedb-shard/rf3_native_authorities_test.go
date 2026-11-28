@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -20,18 +21,22 @@ func nativeAuthorityFixture(t *testing.T, count int) (*rafttransport.StaticRegis
 	states := make([]raftservice.ServingState, count)
 	for index := range prepared {
 		group := serveRF3TestGroup()
-		group.GroupID[1] = byte(index + 1)
-		group.ShardIncarnation[1] = byte(index + 1)
+		binary.BigEndian.PutUint32(group.GroupID[1:5], uint32(index+1))
+		binary.BigEndian.PutUint32(group.ShardIncarnation[1:5], uint32(index+1))
+		var storeID [16]byte
+		binary.BigEndian.PutUint32(storeID[:4], uint32(index+1))
+		var relationDigest [32]byte
+		binary.BigEndian.PutUint32(relationDigest[:4], uint32(index+1))
 		binding := sqldriver.ReplicatedShardStoreBinding{
 			ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
 			TopologyRecoveryEpoch: group.TopologyRecoveryEpoch, ShardIncarnation: group.ShardIncarnation,
-			GroupID: group.GroupID, MemberID: 1, StoreID: [16]byte{byte(index + 1)},
+			GroupID: group.GroupID, MemberID: 1, StoreID: storeID,
 			Distribution: "data", Shard: "shard", AllocationGeneration: uint64(index + 1), Authority: rf3CommandAuthority(),
 		}
 		prepared[index] = preparedRF3Group{manifest: manifest, base: sqldriver.ReplicatedShardStoreIdentity{Binding: binding}}
 		identity := raftmember.RuntimeIdentity{Group: group, MemberID: binding.MemberID, StoreID: binding.StoreID,
 			Distribution: binding.Distribution, Shard: binding.Shard, AllocationGeneration: binding.AllocationGeneration,
-			NodeIncarnation: 1, RelationManifestDigest: [32]byte{byte(index + 1)}}
+			NodeIncarnation: 1, RelationManifestDigest: relationDigest}
 		states[index] = raftservice.ServingState{Identity: identity, Command: commandFenceFromPublication(binding.Authority, identity, 9)}
 		for _, member := range manifest.Members {
 			members = append(members, rafttransport.Member{Group: group, MemberID: member.MemberID,

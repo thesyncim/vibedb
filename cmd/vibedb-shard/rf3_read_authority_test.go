@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -198,7 +199,7 @@ func TestRF3ReadAuthorityIncarnationCacheIsMonotonicBoundedAndExpiring(t *testin
 	}
 	cache.mu.Lock()
 	value := cache.values[target.key]
-	value.seen = time.Now().Add(-2 * time.Minute)
+	value.seen -= 2 * time.Minute
 	cache.values[target.key] = value
 	cache.mu.Unlock()
 	if incarnation, ok, err := cache.Lookup(group, 2); err != nil || ok || incarnation != 0 {
@@ -324,5 +325,64 @@ func TestRF3ReadAuthorityRefreshRotatesPastDeadlineLimitedPrefix(t *testing.T) {
 	}
 	if incarnation, ok, err := cache.Lookup(healthyGroup, 1); err != nil || !ok || incarnation != 44 {
 		t.Fatalf("healthy group cache value = %d ok=%t err=%v, want authenticated refresh", incarnation, ok, err)
+	}
+}
+
+type fakeReadAuthorityElapsedClock struct {
+	mu  sync.Mutex
+	now time.Duration
+}
+
+func (c *fakeReadAuthorityElapsedClock) Now() (time.Duration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now, nil
+}
+
+func (c *fakeReadAuthorityElapsedClock) Set(d time.Duration) {
+	c.mu.Lock()
+	c.now = d
+	c.mu.Unlock()
+}
+
+func TestRF3ReadAuthorityIncarnationCacheExpiresWithCheckedClock(t *testing.T) {
+	group := raftmember.GroupKey{GroupID: [16]byte{7}, TopologyRecoveryEpoch: 1}
+	target := rf3ReadAuthorityProbeTarget{
+		key: rf3ReadAuthorityCacheKey{
+			group: group, member: 2, node: rafttransport.NodeID{2},
+			store: [16]byte{72}, allocation: 11,
+		},
+		allocation: 11, address: "127.0.0.1:7502",
+	}
+	rawClock := &fakeReadAuthorityElapsedClock{now: 10 * time.Second}
+	cache := &rf3ReadAuthorityIncarnationCache{
+		values: make(map[rf3ReadAuthorityCacheKey]rf3ReadAuthorityCacheValue),
+		targets: map[rf3ReadAuthorityGroupMember]rf3ReadAuthorityProbeTarget{
+			{group: group, member: 2}: target,
+		},
+		connections: make(map[rafttransport.NodeID]*rf3ReadAuthorityProbeConnection),
+		ttl:         rf3ReadAuthorityCacheTTL,
+		clock:       raftauthority.NewCheckedClock(rawClock),
+	}
+	if !cache.putProbe(target, 11) {
+		t.Fatal("putProbe failed")
+	}
+	// Valid at exact TTL boundary.
+	rawClock.Set(10*time.Second + rf3ReadAuthorityCacheTTL)
+	if incarnation, ok, err := cache.Lookup(group, 2); err != nil || !ok || incarnation != 11 {
+		t.Fatalf("Lookup at exact TTL = (%d, %v, %v), want (11, true, nil)", incarnation, ok, err)
+	}
+	// Simulates VM suspend advancing CLOCK_BOOTTIME past TTL: must expire cleanly.
+	rawClock.Set(10*time.Second + rf3ReadAuthorityCacheTTL + time.Nanosecond)
+	if incarnation, ok, err := cache.Lookup(group, 2); err != nil || ok || incarnation != 0 {
+		t.Fatalf("Lookup past CheckedClock TTL = (%d, %v, %v), want (0, false, nil)", incarnation, ok, err)
+	}
+	// Re-publish fresh incarnation, then simulate clock rollback: CheckedClock must fail closed.
+	if !cache.putProbe(target, 12) {
+		t.Fatal("putProbe(12) failed")
+	}
+	rawClock.Set(5 * time.Second)
+	if incarnation, ok, err := cache.Lookup(group, 2); !errors.Is(err, raftauthority.ErrClockRollback) || ok || incarnation != 0 {
+		t.Fatalf("Lookup on clock rollback = (%d, %v, %v), want (0, false, ErrClockRollback)", incarnation, ok, err)
 	}
 }

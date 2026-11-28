@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rebalance"
 )
+
+const defaultMaxConcurrentMoves = 8
 
 var ErrControllerConfig = errors.New("rebalanceexec: invalid replica move controller configuration")
 
@@ -365,6 +368,12 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		pass.AbandonmentBytes = abandoned.ScheduledBytes
 		failures = errors.Join(failures, abandonErr)
 	}
+	type moveWorkItem struct {
+		record   gateway.ReplicatedOperationRecord
+		group    raftmember.GroupKey
+		hasGroup bool
+	}
+	var work []moveWorkItem
 	for index := range ids {
 		if err = ctx.Err(); err != nil {
 			return pass, errors.Join(failures, err)
@@ -384,18 +393,40 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			continue
 		}
 		pass.Moves++
-		if record.State != gateway.ReplicatedOperationComplete &&
+		identity, inspectErr := rebalance.InspectReplicaMoveIntent(record.Intent)
+		if inspectErr == nil && record.State != gateway.ReplicatedOperationComplete &&
 			(!moveRecordFound || record.Revision > highestRevision.Revision) {
-			identity, inspectErr := rebalance.InspectReplicaMoveIntent(record.Intent)
-			if inspectErr == nil {
-				highestRevision = MoveControllerRecordDiagnostic{
-					OperationID: fmt.Sprintf("%x", record.ID),
-					GroupID:     fmt.Sprintf("%x", identity.Request.Group.GroupID),
-					Revision:    record.Revision, State: record.State, Cursor: record.Cursor,
-				}
-				moveRecordFound = true
+			highestRevision = MoveControllerRecordDiagnostic{
+				OperationID: fmt.Sprintf("%x", record.ID),
+				GroupID:     fmt.Sprintf("%x", identity.Request.Group.GroupID),
+				Revision:    record.Revision, State: record.State, Cursor: record.Cursor,
 			}
+			moveRecordFound = true
 		}
+		item := moveWorkItem{record: record}
+		if inspectErr == nil {
+			item.group = identity.Request.Group
+			item.hasGroup = true
+		}
+		work = append(work, item)
+	}
+	if len(work) == 0 {
+		return pass, failures
+	}
+
+	type moveWorkOutcome struct {
+		executed bool
+		action   rebalance.Action
+		stepErr  error
+		attempt  *MoveControllerAttemptDiagnostic
+	}
+	outcomes := make([]moveWorkOutcome, len(work))
+	executeItem := func(idx int) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			outcomes[idx] = moveWorkOutcome{stepErr: ctxErr}
+			return
+		}
+		record := work[idx].record
 		attempt := &MoveControllerAttemptDiagnostic{
 			StartedAt: time.Now().UTC(), OperationID: fmt.Sprintf("%x", record.ID),
 			Revision: record.Revision, State: record.State, Cursor: record.Cursor,
@@ -405,23 +436,97 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 		attempt.Action = action.Kind.String()
 		if stepErr != nil {
 			attempt.Error = stepErr.Error()
-			failures = errors.Join(failures, stepErr)
+		}
+		outcomes[idx] = moveWorkOutcome{
+			executed: true,
+			action:   action,
+			stepErr:  stepErr,
+			attempt:  attempt,
+		}
+	}
+
+	if len(work) == 1 {
+		executeItem(0)
+	} else {
+		// Partition active moves into shard-disjoint lanes by GroupKey so
+		// independent shards advance concurrently while any records sharing a
+		// group (or with uninspectable intent) remain strictly serialized.
+		laneIndexByGroup := make(map[raftmember.GroupKey]int, len(work))
+		lanes := make([][]int, 0, len(work))
+		unknownLane := -1
+		for idx, item := range work {
+			if item.hasGroup {
+				laneIdx, exists := laneIndexByGroup[item.group]
+				if !exists {
+					laneIdx = len(lanes)
+					laneIndexByGroup[item.group] = laneIdx
+					lanes = append(lanes, nil)
+				}
+				lanes[laneIdx] = append(lanes[laneIdx], idx)
+			} else {
+				if unknownLane < 0 {
+					unknownLane = len(lanes)
+					lanes = append(lanes, nil)
+				}
+				lanes[unknownLane] = append(lanes[unknownLane], idx)
+			}
+		}
+
+		concurrency := min(len(lanes), defaultMaxConcurrentMoves)
+		if concurrency <= 1 {
+			for _, lane := range lanes {
+				for _, idx := range lane {
+					executeItem(idx)
+				}
+			}
+		} else {
+			sem := make(chan struct{}, concurrency)
+			var wg sync.WaitGroup
+			for _, lane := range lanes {
+				lane := lane
+				sem <- struct{}{}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					for _, idx := range lane {
+						executeItem(idx)
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+
+	// Aggregate outcomes in deterministic directory order.
+	var ctxCancelReported bool
+	for idx, out := range outcomes {
+		if !out.executed {
+			if out.stepErr != nil && !ctxCancelReported {
+				failures = errors.Join(failures, out.stepErr)
+				ctxCancelReported = true
+			}
+			continue
+		}
+		record := work[idx].record
+		if out.stepErr != nil {
+			failures = errors.Join(failures, out.stepErr)
 			if reported == nil {
 				reported = make(map[[32]byte]string)
 			}
 			detail := fmt.Sprintf("move operation=%x revision=%d state=%d cursor=%x failure_at=%s: %v",
-				record.ID, record.Revision, record.State, record.Cursor, time.Now().UTC().Format(time.RFC3339Nano), stepErr)
+				record.ID, record.Revision, record.State, record.Cursor, out.attempt.FinishedAt.Format(time.RFC3339Nano), out.stepErr)
 			if len(detail) > 2048 {
 				detail = detail[:2048]
 			}
 			reported[record.ID] = detail
 		} else {
 			pass.Advanced++
-			if action.Kind == rebalance.ActionComplete {
+			if out.action.Kind == rebalance.ActionComplete {
 				pass.Completed++
 			}
 		}
-		controller.lastAttempt.Store(attempt)
+		controller.lastAttempt.Store(out.attempt)
 	}
 	return pass, failures
 }

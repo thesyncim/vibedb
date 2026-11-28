@@ -307,7 +307,7 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 				generation.base.UserTable, generation.identity.Group.GroupID, generation.identity.MemberID)
 		}
 		inventory.manifest = next
-		if err := inventory.save(inventory.entries); err != nil {
+		if err := inventory.save(&inventory.entries); err != nil {
 			return err
 		}
 		next.reloadPath, next.reloadSignals = current.reloadPath, current.reloadSignals
