@@ -16,13 +16,19 @@ func (p *Parser) parseDrop(dst *Statement) error {
 		dst.Kind, dst.DropIndex = KindDropIndex, &p.dropIndex
 		return p.parseDropIndex()
 	case p.atKeyword(kwView):
+		p.advance()
 		dst.Kind, dst.DropView = KindDropView, &p.dropView
-		return p.parseDropView()
+		return p.parseDropView(false)
 	case tokenTextEqual(p.tok, "SEQUENCE"):
 		dst.Kind, dst.DropSequence = KindDropSequence, &p.dropSeq
 		return p.parseDropSequence()
 	case p.atKeyword(kwMaterialized):
-		return p.parseUnsupportedDrop()
+		p.advance()
+		if err := p.expectKeyword(kwView, "VIEW after MATERIALIZED"); err != nil {
+			return err
+		}
+		dst.Kind, dst.DropView = KindDropView, &p.dropView
+		return p.parseDropView(true)
 	default:
 		if p.tok.kind == tokIdent && recognizedDropObjectKind(p.tok.text) {
 			return p.parseUnsupportedDrop()

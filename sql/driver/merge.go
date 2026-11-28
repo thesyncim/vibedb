@@ -125,6 +125,16 @@ func (c *conn) runMergeInternal(
 	if targetTbl == nil {
 		return 0, nil, nil, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
 	}
+	if targetTbl.meta.isMaterializedView() {
+		return 0, nil, nil, &wrongObjectTypeError{
+			operation: "MERGE",
+			name:      m.TargetTable,
+			actual:    "materialized view",
+			expected:  "table",
+			hint:      "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents",
+			pos:       m.Pos,
+		}
+	}
 	targetMeta := targetTbl.meta
 	limits, err := durable.NormalizeOptions(durableOptions(targetTbl))
 	if err != nil {

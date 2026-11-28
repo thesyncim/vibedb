@@ -1693,6 +1693,13 @@ func (c *conn) runInsertSourceLocked(
 					dependency.name, dependency.pos, false,
 				)
 			}
+			if table.meta.isUnpopulatedMatView() {
+				c.releaseJoinCatalog(collections)
+				return query.Cursor{}, 0, fmt.Errorf(
+					"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+					ErrMaterializedViewNotPopulated, dependency.name,
+				)
+			}
 			collections = append(collections, durable.NamedCollection{
 				Name: dependency.name, Collection: table.collection,
 			})
@@ -1737,6 +1744,12 @@ func (c *conn) runInsertSourceLocked(
 		return query.Cursor{}, 0, missingTableDependency(
 			statement.Collection(),
 			insertSourceDependencyPosition(plan, statement.Collection()), false,
+		)
+	}
+	if table.meta.isUnpopulatedMatView() {
+		return query.Cursor{}, 0, fmt.Errorf(
+			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+			ErrMaterializedViewNotPopulated, statement.Collection(),
 		)
 	}
 	if table.collection == nil {

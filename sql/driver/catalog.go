@@ -86,16 +86,52 @@ type viewMeta struct {
 	TableDependencies []string `json:"table_dependencies,omitempty"`
 }
 
+type materializedViewMeta struct {
+	Query     string   `json:"query"`
+	Columns   []string `json:"columns,omitempty"`
+	Outputs   []string `json:"outputs"`
+	Populated bool     `json:"populated,omitempty"`
+}
+
+// TableStats holds compact, persisted per-table and per-column statistics
+// produced by ANALYZE.
+type TableStats struct {
+	RowCount        uint64        `json:"row_count"`
+	UpdatedUnixNano int64         `json:"updated_unix_nano"`
+	Columns         []ColumnStats `json:"columns,omitempty"`
+}
+
+// ColumnStats holds bounded O(1)-memory streaming statistics for one top-level
+// column.
+type ColumnStats struct {
+	Name             string `json:"name"`
+	NullCount        uint64 `json:"null_count,omitempty"`
+	NonNullCount     uint64 `json:"non_null_count,omitempty"`
+	DistinctEstimate uint64 `json:"distinct_estimate,omitempty"`
+	MinJSON          string `json:"min_json,omitempty"`
+	MaxJSON          string `json:"max_json,omitempty"`
+}
+
 type tableMeta struct {
-	PrimaryKey                 string           `json:"primary_key"`
-	PrimaryKeys                []string         `json:"primary_keys,omitempty"`
-	Schema                     *schemaMeta      `json:"schema,omitempty"`
-	Indexes                    []indexMeta      `json:"indexes,omitempty"`
-	Checks                     []string         `json:"checks,omitempty"`
-	ForeignKeys                []foreignKeyMeta `json:"foreign_keys,omitempty"`
-	Storage                    string           `json:"storage,omitempty"`
-	Materialized               bool             `json:"materialized,omitempty"`
-	SealedRecoveryJournalBytes uint64           `json:"sealed_recovery_journal_bytes,omitempty"`
+	PrimaryKey                 string                `json:"primary_key"`
+	PrimaryKeys                []string              `json:"primary_keys,omitempty"`
+	Schema                     *schemaMeta           `json:"schema,omitempty"`
+	Indexes                    []indexMeta           `json:"indexes,omitempty"`
+	Checks                     []string              `json:"checks,omitempty"`
+	ForeignKeys                []foreignKeyMeta      `json:"foreign_keys,omitempty"`
+	Storage                    string                `json:"storage,omitempty"`
+	Materialized               bool                  `json:"materialized,omitempty"`
+	SealedRecoveryJournalBytes uint64                `json:"sealed_recovery_journal_bytes,omitempty"`
+	MaterializedView           *materializedViewMeta `json:"materialized_view,omitempty"`
+	Stats                      *TableStats           `json:"stats,omitempty"`
+}
+
+func (m *tableMeta) isMaterializedView() bool {
+	return m != nil && m.MaterializedView != nil
+}
+
+func (m *tableMeta) isUnpopulatedMatView() bool {
+	return m != nil && m.MaterializedView != nil && !m.MaterializedView.Populated
 }
 
 type foreignKeyMeta struct {
@@ -1895,6 +1931,32 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			}
 			for _, col := range fk.RefColumns {
 				if !add(encodedJSONStringBytes(col) + 32) {
+					return size, catalogSizeError(size)
+				}
+			}
+		}
+		if mv := meta.MaterializedView; mv != nil {
+			if !add(encodedJSONStringBytes(mv.Query) + 256) {
+				return size, catalogSizeError(size)
+			}
+			for _, values := range [...][]string{mv.Columns, mv.Outputs} {
+				for _, value := range values {
+					if !add(encodedJSONStringBytes(value) + 32) {
+						return size, catalogSizeError(size)
+					}
+				}
+			}
+		}
+		if st := meta.Stats; st != nil {
+			if !add(256) {
+				return size, catalogSizeError(size)
+			}
+			for i := range st.Columns {
+				col := &st.Columns[i]
+				part := encodedJSONStringBytes(col.Name) +
+					encodedJSONStringBytes(col.MinJSON) +
+					encodedJSONStringBytes(col.MaxJSON) + 256
+				if !add(part) {
 					return size, catalogSizeError(size)
 				}
 			}

@@ -45,7 +45,7 @@ func (p *Parser) parseCreate(dst *Statement) error {
 	case p.atKeyword(kwView):
 		p.advance()
 		dst.Kind, dst.CreateView = KindCreateView, &p.view
-		return p.parseCreateView(-1)
+		return p.parseCreateView(-1, false)
 	case tokenTextEqual(p.tok, "SEQUENCE"):
 		dst.Kind, dst.CreateSequence = KindCreateSequence, &p.createSeq
 		return p.parseCreateSequence()
@@ -56,10 +56,20 @@ func (p *Parser) parseCreate(dst *Statement) error {
 			return err
 		}
 		dst.Kind, dst.CreateView = KindCreateView, &p.view
-		return p.parseCreateView(position)
+		return p.parseCreateView(position, false)
 	case p.atKeyword(kwOr):
+		p.advance() // OR
+		if !tokenTextEqual(p.tok, "REPLACE") {
+			return p.errHere("expected REPLACE after OR")
+		}
+		p.advance() // REPLACE
+		if p.atKeyword(kwView) {
+			p.advance() // VIEW
+			dst.Kind, dst.CreateView = KindCreateView, &p.view
+			return p.parseCreateView(-1, true)
+		}
 		return p.featureNotSupportedHere(
-			"CREATE OR REPLACE VIEW is not supported because replacing a durable definition requires dependency-generation invalidation; use DROP VIEW followed by CREATE VIEW",
+			"CREATE OR REPLACE is only supported for VIEW",
 		)
 	case p.tok.kind == tokIdent && isUnsupportedCreateObject(p.tok.text):
 		return p.featureNotSupportedHere(

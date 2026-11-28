@@ -137,14 +137,18 @@ type Parser struct {
 	drop             DropTableStmt
 	truncate         TruncateStmt
 	dropIndex        DropIndexStmt
-	view             CreateViewStmt
-	dropView         DropViewStmt
-	savepoint        SavepointStmt
-	releaseSavepoint SavepointStmt
-	rollbackTo       SavepointStmt
-	createSeq        CreateSequenceStmt
-	alterSeq         AlterSequenceStmt
-	dropSeq          DropSequenceStmt
+	view                  CreateViewStmt
+	dropView              DropViewStmt
+	refreshMatView        RefreshMaterializedViewStmt
+	analyze               AnalyzeStmt
+	savepoint             SavepointStmt
+	releaseSavepoint      SavepointStmt
+	rollbackTo            SavepointStmt
+	createSeq             CreateSequenceStmt
+	alterSeq              AlterSequenceStmt
+	dropSeq               DropSequenceStmt
+	allowTrailingWithData bool
+	trailingWithDataPos   int
 
 	// DML filters and RETURNING projections reuse the clause buffers below.
 	// These retained copies keep a filter's slice headers valid while a
@@ -855,6 +859,11 @@ func (p *Parser) parseStatement() error {
 	}
 	if isSetOperatorToken(p.tok) {
 		return p.parseSetStatement(statementPos)
+	}
+	if p.allowTrailingWithData && tokenTextEqual(p.tok, "WITH") {
+		if err := p.parseTrailingWithData(); err != nil {
+			return err
+		}
 	}
 	if err := p.expectEnd(); err != nil {
 		return err

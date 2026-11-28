@@ -47,10 +47,8 @@ var unsupportedStatements = map[string]string{
 	"REVOKE":  "there is no SQL privilege catalog: connection authentication authorizes the configured database as one unit",
 	"COMMENT": "catalog comments are not stored by the bounded SQL catalog",
 	"VACUUM":  "storage maintenance is the owning application's, not a client's",
-	"ANALYZE": "storage maintenance is the owning application's, not a client's",
 	"REINDEX": "storage maintenance is the owning application's, not a client's",
 	"CLUSTER": "storage maintenance is the owning application's, not a client's",
-	"REFRESH": "there are no materialized views",
 
 	"PREPARE":    "SQL-level PREPARE is not supported: use the adapter's prepared-statement API",
 	"EXECUTE":    "SQL-level EXECUTE is not supported: use the adapter's prepared-statement API",

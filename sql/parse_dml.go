@@ -29,6 +29,8 @@ func (p *Parser) ParseStatement(dst *Statement, src string) error {
 	p.existsProjection = false
 	p.hiddenMutationTable = ""
 	p.hiddenMutationAlias = ""
+	p.allowTrailingWithData = false
+	p.trailingWithDataPos = -1
 	p.reset(src)
 	if err := p.parseAnyStatement(dst); err != nil {
 		// As in Parse, the half-parsed statement is thrown away rather than
@@ -108,6 +110,10 @@ func KindOf(src string) Kind {
 		return KindReleaseSavepoint
 	case tok.kw == kwRollback:
 		return KindRollbackToSavepoint
+	case tokenTextEqual(tok, "REFRESH"):
+		return KindRefreshMaterializedView
+	case tok.kw == kwAnalyze || tokenTextEqual(tok, "ANALYSE"):
+		return KindAnalyze
 	}
 	return KindSelect
 }
@@ -163,7 +169,11 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		dst.Kind, dst.RollbackToSavepoint = KindRollbackToSavepoint, &p.rollbackTo
 		return p.parseRollbackToSavepoint()
 	case tokenTextEqual(p.tok, "REFRESH"):
-		return p.parseUnsupportedRefreshView()
+		dst.Kind, dst.RefreshMaterializedView = KindRefreshMaterializedView, &p.refreshMatView
+		return p.parseRefreshMaterializedView()
+	case p.atKeyword(kwAnalyze) || tokenTextEqual(p.tok, "ANALYSE"):
+		dst.Kind, dst.AnalyzeStmt = KindAnalyze, &p.analyze
+		return p.parseAnalyze()
 	case p.atKeyword(kwValues), p.atKeyword(kwTable):
 		dst.Kind, dst.Select = KindSelect, &p.sel
 		p.out = &p.sel

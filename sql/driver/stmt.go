@@ -437,6 +437,15 @@ func (s *stmt) queryRowsCandidates(
 			if candidateRead {
 				return nil, errors.New("vibedb: candidate keys do not support catalog joins")
 			}
+			for _, dependency := range s.dependencies {
+				if st := s.conn.tx.tables[dependency.name]; st != nil && st.incarnation != nil &&
+					st.incarnation.meta.isUnpopulatedMatView() {
+					return nil, fmt.Errorf(
+						"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+						ErrMaterializedViewNotPopulated, dependency.name,
+					)
+				}
+			}
 			source, err := s.conn.materializeTransactionJoinSource(
 				ctx, s.conn.tx, s.query.Collection(), s.dependencies)
 			if err != nil {
@@ -455,6 +464,12 @@ func (s *stmt) queryRowsCandidates(
 		state, ok := s.conn.tx.tables[s.query.Collection()]
 		if !ok {
 			return nil, s.missingDependency(s.query.Collection(), true)
+		}
+		if state.incarnation != nil && state.incarnation.meta.isUnpopulatedMatView() {
+			return nil, fmt.Errorf(
+				"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+				ErrMaterializedViewNotPopulated, s.query.Collection(),
+			)
 		}
 		if candidateRead && !bytes.Equal(primaryPath, byteview.Bytes(state.primaryKey)) {
 			return nil, errors.New("vibedb: candidate primary path does not match the live table")
@@ -590,6 +605,13 @@ func (s *stmt) queryRowsCandidates(
 	if !ok {
 		s.conn.db.mu.RUnlock()
 		return nil, s.missingDependency(s.query.Collection(), false)
+	}
+	if t.meta.isUnpopulatedMatView() {
+		s.conn.db.mu.RUnlock()
+		return nil, fmt.Errorf(
+			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+			ErrMaterializedViewNotPopulated, s.query.Collection(),
+		)
 	}
 	if candidateRead && !bytes.Equal(primaryPath, byteview.Bytes(t.meta.PrimaryKey)) {
 		s.conn.db.mu.RUnlock()
@@ -933,6 +955,13 @@ func (s *stmt) snapshotCatalogDependenciesLocked(
 				missingTableDependency(
 					dependency.name, dependency.pos, false,
 				)
+		}
+		if t.meta.isUnpopulatedMatView() {
+			s.conn.releaseJoinCatalog(collections)
+			return nil, fmt.Errorf(
+				"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+				ErrMaterializedViewNotPopulated, dependency.name,
+			)
 		}
 		collections = append(collections, durable.NamedCollection{
 			Name: dependency.name, Collection: t.collection,

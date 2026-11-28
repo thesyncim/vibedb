@@ -264,7 +264,6 @@ func TestDatabaseSQLViewRefusalsAreTypedAndAtomic(t *testing.T) {
 		{`CREATE VIEW excess_aliases (a, b, c) AS SELECT id, n FROM docs`, query.ErrSQLViewColumnArity},
 		{`CREATE VIEW missing AS SELECT id FROM absent`, ErrTableNotFound},
 		{`CREATE VIEW self_ref AS SELECT id FROM self_ref`, query.ErrSQLViewCycle},
-		{`CREATE MATERIALIZED VIEW mat AS SELECT id FROM docs`, nil},
 	}
 	for _, test := range tests {
 		t.Run(test.source, func(t *testing.T) {
@@ -285,7 +284,7 @@ func TestDatabaseSQLViewRefusalsAreTypedAndAtomic(t *testing.T) {
 	}
 	for _, name := range []string{
 		"wild", "duplicate", "duplicate_prefix", "excess_aliases",
-		"missing", "self_ref", "mat",
+		"missing", "self_ref",
 	} {
 		if _, err := db.Exec(`DROP VIEW ` + name); !errors.Is(err, ErrViewNotFound) {
 			t.Fatalf("failed CREATE published %q: %v", name, err)

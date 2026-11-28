@@ -11,9 +11,11 @@ import (
 )
 
 type preparedViewDDL struct {
-	source string
-	create *sqlast.CreateViewStmt
-	drop   *sqlast.DropViewStmt
+	source  string
+	create  *sqlast.CreateViewStmt
+	drop    *sqlast.DropViewStmt
+	refresh *sqlast.RefreshMaterializedViewStmt
+	analyze *sqlast.AnalyzeStmt
 }
 
 func (c *conn) prepareViewDDL(
@@ -24,12 +26,42 @@ func (c *conn) prepareViewDDL(
 	prepared := &preparedViewDDL{source: source}
 	switch tree.Kind {
 	case sqlast.KindCreateView:
-		if tree.CreateView == nil || tree.CreateView.Materialized {
-			return nil, fmt.Errorf("vibedb: invalid ordinary CREATE VIEW descriptor")
+		if tree.CreateView == nil {
+			return nil, fmt.Errorf("vibedb: invalid CREATE VIEW descriptor")
 		}
 		prepared.create = tree.CreateView
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
+		}
+		if tree.CreateView.Materialized {
+			if tree.CreateView.IfNotExists {
+				if t, exists := c.db.tables[tree.CreateView.Name]; exists && t.meta.isMaterializedView() {
+					c.db.mu.RUnlock()
+					return prepared, nil
+				}
+			}
+			_, err := buildViewMeta(
+				ctx, c.exec.Options.Cancel,
+				tree.CreateView.Name,
+				tree.CreateView.QuerySQL,
+				tree.CreateView.Columns,
+				c.db.catalog.Views,
+				c.db.tables,
+				tree.CreateView.QueryPos,
+			)
+			c.db.mu.RUnlock()
+			if err != nil {
+				return nil, err
+			}
+			return prepared, nil
+		}
+		if tree.CreateView.OrReplace {
+			if t, exists := c.db.tables[tree.CreateView.Name]; exists {
+				c.db.mu.RUnlock()
+				return nil, wrongCreateOrReplaceViewObjectType(
+					tree.CreateView.Name, tree.CreateView.Pos, t,
+				)
+			}
 		}
 		_, err := buildViewMeta(
 			ctx, c.exec.Options.Cancel,
@@ -52,16 +84,82 @@ func (c *conn) prepareViewDDL(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		_, exists := c.db.catalog.Views[tree.DropView.Name]
-		_, tableExists := c.db.tables[tree.DropView.Name]
+		_, viewExists := c.db.catalog.Views[tree.DropView.Name]
+		tbl, tableExists := c.db.tables[tree.DropView.Name]
 		c.db.mu.RUnlock()
+		if tree.DropView.Materialized {
+			if viewExists {
+				return nil, wrongDropMaterializedViewObjectType(
+					tree.DropView.Name, tree.DropView.Pos, "view",
+				)
+			}
+			if tableExists && !tbl.meta.isMaterializedView() {
+				return nil, wrongDropMaterializedViewObjectType(
+					tree.DropView.Name, tree.DropView.Pos, "table",
+				)
+			}
+			if !tableExists && !tree.DropView.IfExists {
+				return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, tree.DropView.Name)
+			}
+			return prepared, nil
+		}
 		if tableExists {
 			return nil, wrongDropViewObjectType(
-				tree.DropView.Name, tree.DropView.Pos,
+				tree.DropView.Name, tree.DropView.Pos, tbl,
 			)
 		}
-		if !exists && !tree.DropView.IfExists {
+		if !viewExists && !tree.DropView.IfExists {
 			return nil, fmt.Errorf("%w: %q", ErrViewNotFound, tree.DropView.Name)
+		}
+	case sqlast.KindRefreshMaterializedView:
+		if tree.RefreshMaterializedView == nil {
+			return nil, fmt.Errorf("vibedb: invalid REFRESH MATERIALIZED VIEW descriptor")
+		}
+		prepared.refresh = tree.RefreshMaterializedView
+		if err := rlockContext(ctx, &c.db.mu); err != nil {
+			return nil, err
+		}
+		_, viewExists := c.db.catalog.Views[tree.RefreshMaterializedView.Name]
+		tbl, tableExists := c.db.tables[tree.RefreshMaterializedView.Name]
+		c.db.mu.RUnlock()
+		if viewExists {
+			return nil, wrongRefreshMaterializedViewObjectType(
+				tree.RefreshMaterializedView.Name, tree.RefreshMaterializedView.Pos, "view",
+			)
+		}
+		if !tableExists {
+			return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, tree.RefreshMaterializedView.Name)
+		}
+		if !tbl.meta.isMaterializedView() {
+			return nil, wrongRefreshMaterializedViewObjectType(
+				tree.RefreshMaterializedView.Name, tree.RefreshMaterializedView.Pos, "table",
+			)
+		}
+	case sqlast.KindAnalyze:
+		if tree.AnalyzeStmt == nil {
+			return nil, fmt.Errorf("vibedb: invalid ANALYZE descriptor")
+		}
+		prepared.analyze = tree.AnalyzeStmt
+		if tree.AnalyzeStmt.Table != "" {
+			if err := rlockContext(ctx, &c.db.mu); err != nil {
+				return nil, err
+			}
+			_, viewExists := c.db.catalog.Views[tree.AnalyzeStmt.Table]
+			_, tableExists := c.db.tables[tree.AnalyzeStmt.Table]
+			c.db.mu.RUnlock()
+			if viewExists {
+				return nil, &wrongObjectTypeError{
+					operation: "ANALYZE",
+					name:      tree.AnalyzeStmt.Table,
+					actual:    "view",
+					expected:  "table",
+					hint:      "ordinary views have no physical storage to analyze",
+					pos:       tree.AnalyzeStmt.Pos,
+				}
+			}
+			if !tableExists {
+				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.AnalyzeStmt.Table)
+			}
 		}
 	default:
 		return nil, fmt.Errorf("vibedb: statement is not view DDL")
@@ -83,6 +181,15 @@ func (c *conn) execViewDDL(
 	if c.tx != nil {
 		return nil, ErrDDLInTransaction
 	}
+	if prepared.create != nil && prepared.create.Materialized {
+		return c.execCreateMaterializedView(ctx, prepared.create)
+	}
+	if prepared.refresh != nil {
+		return c.execRefreshMaterializedView(ctx, prepared.refresh)
+	}
+	if prepared.analyze != nil {
+		return c.execAnalyze(ctx, prepared.analyze)
+	}
 	if err := lockContext(ctx, &c.db.mu); err != nil {
 		return nil, err
 	}
@@ -99,6 +206,9 @@ func (c *conn) execViewDDL(
 	if prepared.create != nil {
 		return c.db.createViewLocked(ctx, c.exec.Options.Cancel, prepared.create)
 	}
+	if prepared.drop != nil && prepared.drop.Materialized {
+		return c.db.dropMaterializedViewLocked(ctx, prepared.drop)
+	}
 	return c.db.dropViewLocked(ctx, prepared.drop)
 }
 
@@ -111,10 +221,69 @@ func (d *database) createViewLocked(
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
 	}
+	if definition.OrReplace {
+		if t, exists := d.tables[name]; exists {
+			return nil, wrongCreateOrReplaceViewObjectType(name, definition.Pos, t)
+		}
+		_, replacing := d.catalog.Views[name]
+		if !replacing {
+			if err := checkCatalogViewCount(len(d.catalog.Views) + 1); err != nil {
+				return nil, fmt.Errorf("vibedb: CREATE OR REPLACE VIEW %q: %w", name, err)
+			}
+		}
+		meta, err := buildViewMeta(
+			ctx, cancel, name, definition.QuerySQL, definition.Columns,
+			d.catalog.Views, d.tables,
+			definition.QueryPos,
+		)
+		if err != nil {
+			return nil, err
+		}
+		var updatedDependents map[string]*viewMeta
+		if replacing {
+			updatedDependents, err = d.revalidateDependentViewsLocked(ctx, cancel, name, meta)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := contextCheckpoint(ctx); err != nil {
+			return nil, err
+		}
+		previousPending := d.catalogWritePending
+		saved := make(map[string]*viewMeta, 1+len(updatedDependents))
+		if oldMeta, existed := d.catalog.Views[name]; existed {
+			saved[name] = oldMeta
+		}
+		d.catalog.Views[name] = meta
+		for depName, depMeta := range updatedDependents {
+			saved[depName] = d.catalog.Views[depName]
+			d.catalog.Views[depName] = depMeta
+		}
+		published, err := d.persistCatalogLocked()
+		if err != nil {
+			if !published {
+				if _, existed := saved[name]; !existed {
+					delete(d.catalog.Views, name)
+				}
+				for savedName, savedMeta := range saved {
+					d.catalog.Views[savedName] = savedMeta
+				}
+				d.catalogWritePending = previousPending
+			} else {
+				d.advanceLayoutEpochLocked()
+			}
+			return nil, err
+		}
+		d.advanceLayoutEpochLocked()
+		return result{}, nil
+	}
 	if _, exists := d.tables[name]; exists {
 		return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
 	}
 	if _, exists := d.catalog.Views[name]; exists {
+		if definition.IfNotExists {
+			return result{}, nil
+		}
 		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
 	}
 	if err := checkCatalogViewCount(len(d.catalog.Views) + 1); err != nil {
@@ -147,6 +316,116 @@ func (d *database) createViewLocked(
 	return result{}, nil
 }
 
+// revalidateDependentViewsLocked rebuilds every view that transitively depends
+// on replacedName against candidateMeta so persisted ViewDependencies,
+// TableDependencies, and Outputs stay consistent on reopen and any broken
+// dependent view rejects the replacement before publication.
+func (d *database) revalidateDependentViewsLocked(
+	ctx context.Context,
+	cancel *query.CancelFlag,
+	replacedName string,
+	candidateMeta *viewMeta,
+) (map[string]*viewMeta, error) {
+	// Collect transitive dependents via fixed-point expansion.
+	affected := map[string]bool{replacedName: true}
+	for {
+		added := false
+		for candidate, meta := range d.catalog.Views {
+			if affected[candidate] || meta == nil {
+				continue
+			}
+			for _, dep := range meta.ViewDependencies {
+				if affected[dep] {
+					affected[candidate] = true
+					added = true
+					break
+				}
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	delete(affected, replacedName)
+	if len(affected) == 0 {
+		return nil, nil
+	}
+	candidateViews := make(map[string]*viewMeta, len(d.catalog.Views))
+	for k, v := range d.catalog.Views {
+		candidateViews[k] = v
+	}
+	candidateViews[replacedName] = candidateMeta
+
+	// Topological sort of affected views (dependency before dependent) with
+	// deterministic lexicographical tie-breaking.
+	inDegree := make(map[string]int, len(affected))
+	dependentsOf := make(map[string][]string, len(affected))
+	for depName := range affected {
+		inDegree[depName] = 0
+	}
+	for depName := range affected {
+		meta := d.catalog.Views[depName]
+		if meta == nil {
+			continue
+		}
+		for _, dep := range meta.ViewDependencies {
+			if affected[dep] {
+				inDegree[depName]++
+				dependentsOf[dep] = append(dependentsOf[dep], depName)
+			}
+		}
+	}
+	ready := make([]string, 0, len(affected))
+	for depName, deg := range inDegree {
+		if deg == 0 {
+			ready = append(ready, depName)
+		}
+	}
+	sort.Strings(ready)
+	depNames := make([]string, 0, len(affected))
+	for len(ready) > 0 {
+		curr := ready[0]
+		ready = ready[1:]
+		depNames = append(depNames, curr)
+		for _, next := range dependentsOf[curr] {
+			inDegree[next]--
+			if inDegree[next] == 0 {
+				ready = append(ready, next)
+			}
+		}
+		sort.Strings(ready)
+	}
+	// Append any remaining nodes (defensive, cannot happen in a valid DAG).
+	if len(depNames) < len(affected) {
+		var rem []string
+		for depName, deg := range inDegree {
+			if deg > 0 {
+				rem = append(rem, depName)
+			}
+		}
+		sort.Strings(rem)
+		depNames = append(depNames, rem...)
+	}
+
+	updated := make(map[string]*viewMeta, len(depNames))
+	for _, depName := range depNames {
+		old := d.catalog.Views[depName]
+		rebuilt, err := buildViewMeta(
+			ctx, cancel, depName, old.Query, old.Columns,
+			candidateViews, d.tables, 0,
+		)
+		if err != nil {
+			return nil, fmt.Errorf(
+				"vibedb: cannot replace view %q because dependent view %q would become invalid: %w",
+				replacedName, depName, err,
+			)
+		}
+		candidateViews[depName] = rebuilt
+		updated[depName] = rebuilt
+	}
+	return updated, nil
+}
+
 func (d *database) dropViewLocked(
 	ctx context.Context,
 	drop *sqlast.DropViewStmt,
@@ -156,8 +435,8 @@ func (d *database) dropViewLocked(
 	}
 	meta, exists := d.catalog.Views[drop.Name]
 	if !exists {
-		if _, tableExists := d.tables[drop.Name]; tableExists {
-			return nil, wrongDropViewObjectType(drop.Name, drop.Pos)
+		if tbl, tableExists := d.tables[drop.Name]; tableExists {
+			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl)
 		}
 		if drop.IfExists {
 			return result{}, nil

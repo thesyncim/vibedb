@@ -602,7 +602,8 @@ func (c *conn) prepareContextMode(
 	if err != nil {
 		return nil, err
 	}
-	if tree.Kind == sqlast.KindCreateView || tree.Kind == sqlast.KindDropView {
+	if tree.Kind == sqlast.KindCreateView || tree.Kind == sqlast.KindDropView ||
+		tree.Kind == sqlast.KindRefreshMaterializedView || tree.Kind == sqlast.KindAnalyze {
 		var ddl *preparedViewDDL
 		ddl, err = c.prepareViewDDL(ctx, src, tree)
 		if err != nil {

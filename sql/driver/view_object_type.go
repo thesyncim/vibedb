@@ -32,13 +32,72 @@ func (e *wrongObjectTypeError) Unwrap() error   { return ErrWrongObjectType }
 func (e *wrongObjectTypeError) Position() int   { return e.pos }
 func (e *wrongObjectTypeError) SQLHint() string { return e.hint }
 
-func wrongDropViewObjectType(name string, pos int) error {
+func tableObjectKind(t *table) string {
+	if t != nil && t.meta.isMaterializedView() {
+		return "materialized view"
+	}
+	return "table"
+}
+
+func wrongDropViewObjectType(name string, pos int, t *table) error {
+	if t != nil && t.meta.isMaterializedView() {
+		return &wrongObjectTypeError{
+			operation: "DROP VIEW",
+			name:      name,
+			actual:    "materialized view",
+			expected:  "view",
+			hint:      "use DROP MATERIALIZED VIEW to remove a materialized view",
+			pos:       pos,
+		}
+	}
 	return &wrongObjectTypeError{
 		operation: "DROP VIEW",
 		name:      name,
 		actual:    "table",
 		expected:  "view",
 		hint:      "use DROP TABLE to remove a table",
+		pos:       pos,
+	}
+}
+
+func wrongCreateOrReplaceViewObjectType(name string, pos int, t *table) error {
+	actual := tableObjectKind(t)
+	hint := "CREATE OR REPLACE VIEW can only replace an ordinary view"
+	if actual == "materialized view" {
+		hint = "use DROP MATERIALIZED VIEW followed by CREATE MATERIALIZED VIEW, or REFRESH MATERIALIZED VIEW"
+	}
+	return &wrongObjectTypeError{
+		operation: "CREATE OR REPLACE VIEW",
+		name:      name,
+		actual:    actual,
+		expected:  "view",
+		hint:      hint,
+		pos:       pos,
+	}
+}
+
+func wrongDropMaterializedViewObjectType(name string, pos int, actual string) error {
+	hint := "use DROP TABLE to remove a table"
+	if actual == "view" {
+		hint = "use DROP VIEW to remove an ordinary view"
+	}
+	return &wrongObjectTypeError{
+		operation: "DROP MATERIALIZED VIEW",
+		name:      name,
+		actual:    actual,
+		expected:  "materialized view",
+		hint:      hint,
+		pos:       pos,
+	}
+}
+
+func wrongRefreshMaterializedViewObjectType(name string, pos int, actual string) error {
+	return &wrongObjectTypeError{
+		operation: "REFRESH MATERIALIZED VIEW",
+		name:      name,
+		actual:    actual,
+		expected:  "materialized view",
+		hint:      "REFRESH MATERIALIZED VIEW applies only to materialized views",
 		pos:       pos,
 	}
 }
@@ -200,6 +259,71 @@ func wrongViewTableTarget(
 	}
 }
 
+func wrongMaterializedViewTableTarget(
+	statement *sqlast.Statement,
+	tables map[string]*table,
+) error {
+	if statement == nil || len(tables) == 0 {
+		return nil
+	}
+	// CREATE INDEX and DROP INDEX are supported on materialized views.
+	if statement.Kind == sqlast.KindCreateIndex || statement.Kind == sqlast.KindDropIndex {
+		return nil
+	}
+	target, relevant := tableTargetRequiringBaseRelation(statement)
+	if !relevant {
+		return nil
+	}
+	t := tables[target.name]
+	if t == nil || !t.meta.isMaterializedView() {
+		return nil
+	}
+	hint := "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents"
+	if statement.Kind == sqlast.KindDropTable {
+		hint = "use DROP MATERIALIZED VIEW to remove a materialized view"
+	}
+	return &wrongObjectTypeError{
+		operation: target.operation,
+		name:      target.name,
+		actual:    "materialized view",
+		expected:  "table",
+		hint:      hint,
+		pos:       target.pos,
+	}
+}
+
+func wrongMaterializedViewTxTarget(
+	statement *sqlast.Statement,
+	tables map[string]*txTable,
+) error {
+	if statement == nil || len(tables) == 0 {
+		return nil
+	}
+	if statement.Kind == sqlast.KindCreateIndex || statement.Kind == sqlast.KindDropIndex {
+		return nil
+	}
+	target, relevant := tableTargetRequiringBaseRelation(statement)
+	if !relevant {
+		return nil
+	}
+	state := tables[target.name]
+	if state == nil || state.incarnation == nil || !state.incarnation.meta.isMaterializedView() {
+		return nil
+	}
+	hint := "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents"
+	if statement.Kind == sqlast.KindDropTable {
+		hint = "use DROP MATERIALIZED VIEW to remove a materialized view"
+	}
+	return &wrongObjectTypeError{
+		operation: target.operation,
+		name:      target.name,
+		actual:    "materialized view",
+		expected:  "table",
+		hint:      hint,
+		pos:       target.pos,
+	}
+}
+
 // validateViewStatementContext performs the exact view-catalog checks needed
 // before generic table validation. Ordinary SELECT preparation never enters
 // this path. INSERT enters only for its write target; its Source is deliberately
@@ -221,12 +345,18 @@ func (c *conn) validateViewStatementContext(
 			return errors.New("vibedb: transaction is finished")
 		}
 		views = c.tx.views
+		if err := wrongMaterializedViewTxTarget(statement, c.tx.tables); err != nil {
+			return err
+		}
 	} else {
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return err
 		}
 		defer c.db.mu.RUnlock()
 		views = c.db.catalog.Views
+		if err := wrongMaterializedViewTableTarget(statement, c.db.tables); err != nil {
+			return err
+		}
 	}
 	if err := wrongViewTableTarget(statement, views); err != nil {
 		return err
@@ -238,6 +368,9 @@ func (c *conn) validateViewStatementContext(
 // d.mu, so the object-kind decision and the following table operation observe
 // one catalog generation.
 func (d *database) validateViewTableTargetLocked(statement *sqlast.Statement) error {
+	if err := wrongMaterializedViewTableTarget(statement, d.tables); err != nil {
+		return err
+	}
 	if err := wrongViewTableTarget(statement, d.catalog.Views); err != nil {
 		return err
 	}
@@ -245,11 +378,17 @@ func (d *database) validateViewTableTargetLocked(statement *sqlast.Statement) er
 }
 
 func (t *tx) validateViewTableTarget(statement *sqlast.Statement) error {
+	if err := wrongMaterializedViewTxTarget(statement, t.tables); err != nil {
+		return err
+	}
 	if err := wrongViewTableTarget(statement, t.views); err != nil {
 		return err
 	}
 	t.conn.db.mu.RLock()
-	err := wrongViewTableTarget(statement, t.conn.db.catalog.Views)
+	err := wrongMaterializedViewTableTarget(statement, t.conn.db.tables)
+	if err == nil {
+		err = wrongViewTableTarget(statement, t.conn.db.catalog.Views)
+	}
 	if err == nil {
 		err = rejectReboundPreparedDMLViewReferences(statement, t.views)
 	}

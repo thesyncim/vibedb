@@ -261,6 +261,11 @@ func (p *Parser) parseSetStatement(start int) error {
 	if err != nil {
 		return err
 	}
+	if p.allowTrailingWithData && tokenTextEqual(sp.tok, "WITH") {
+		if err := sp.parseTrailingWithData(); err != nil {
+			return err
+		}
+	}
 	if err := sp.expectEnd(); err != nil {
 		return err
 	}
@@ -722,7 +727,8 @@ func (s *setExpressionParser) parseLeaf(scope *cteScope) (*SetExpr, error) {
 				s.tok.kind == tokEOF,
 				s.tok.kind == tokIdent &&
 					(s.tok.kw == kwOrder || s.tok.kw == kwLimit ||
-						s.tok.kw == kwOffset || s.tok.kw == kwFetch):
+						s.tok.kw == kwOffset || s.tok.kw == kwFetch ||
+						(s.owner.allowTrailingWithData && s.tok.pos > start && tokenTextEqual(s.tok, "WITH"))):
 				goto scanned
 			}
 		}

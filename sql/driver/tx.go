@@ -2014,6 +2014,15 @@ func (t *tx) runInsertSource(
 	}
 	requiresCatalog := statement.RequiresCatalog()
 	if requiresCatalog {
+		for _, dependency := range plan.dependencies {
+			if st := t.tables[dependency.name]; st != nil && st.incarnation != nil &&
+				st.incarnation.meta.isUnpopulatedMatView() {
+				return query.Cursor{}, 0, fmt.Errorf(
+					"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+					ErrMaterializedViewNotPopulated, dependency.name,
+				)
+			}
+		}
 		source, err := t.conn.materializeTransactionJoinSource(
 			ctx, t, statement.Collection(), plan.dependencies,
 		)
@@ -2021,6 +2030,13 @@ func (t *tx) runInsertSource(
 			return query.Cursor{}, 0, err
 		}
 		return statement.RunIntermediateInto(&t.conn.exec, source, args)
+	}
+	if st := t.tables[statement.Collection()]; st != nil && st.incarnation != nil &&
+		st.incarnation.meta.isUnpopulatedMatView() {
+		return query.Cursor{}, 0, fmt.Errorf(
+			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
+			ErrMaterializedViewNotPopulated, statement.Collection(),
+		)
 	}
 	source, err := t.querySource(statement.Collection())
 	if err != nil {
