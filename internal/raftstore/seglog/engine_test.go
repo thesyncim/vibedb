@@ -6,13 +6,16 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -695,9 +698,9 @@ func TestMetadataCheckpointSnapshotConcurrentWithReclaimFenceUpdate(t *testing.T
 	if err := e.WaitSeal(); err != nil {
 		t.Fatal(err)
 	}
-	e.writeMu.Lock()
+	e.metaMu.Lock()
 	e.log.metadata.needsHealing = true
-	e.writeMu.Unlock()
+	e.metaMu.Unlock()
 	entered := make(chan struct{})
 	start := make(chan struct{})
 	catalogCheckpointWriter = func(dir string, checkpoint catalogCheckpoint, key [32]byte) ([32]byte, error) {
@@ -2329,4 +2332,514 @@ func TestActiveSegmentPendingSealBelowDurableOffsetFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEngineReadsDoNotBlockOnPersistWaveSyncData(t *testing.T) {
+	dir := t.TempDir()
+	e, err := createTestEngine(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if err = e.Reserve(16<<10, 128, 64); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.ReserveReaders(2); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range []uint64{1, 2} {
+		if err = e.ReserveGroup(g, 32); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Wave 1 in segment 1, then rotate and seal so sealed-segment reads are exercised.
+	if err = e.PersistWave(Wave{
+		ID: waveID(1),
+		Batches: []ReadyBatch{
+			{GroupID: 1, Entries: []Entry{{Index: 1, Term: 1, Data: []byte("sealed-g1")}}},
+			{GroupID: 2, Entries: []Entry{{Index: 1, Term: 1, Data: []byte("sealed-g2")}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Rotate(nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.WaitSeal(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wave 2 in the active segment (segment 2).
+	if err = e.PersistWave(Wave{
+		ID: waveID(2),
+		Batches: []ReadyBatch{
+			{GroupID: 1, Entries: []Entry{{Index: 2, Term: 1, Data: []byte("active-g1")}}},
+			{GroupID: 2, Entries: []Entry{{Index: 2, Term: 1, Data: []byte("active-g2")}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var enteredOnce sync.Once
+	e.SetDataSyncForTesting(func(f *os.File) error {
+		enteredOnce.Do(func() { close(syncEntered) })
+		<-releaseSync
+		return syncActiveData(f)
+	})
+
+	persistDone := make(chan error, 1)
+	go func() {
+		persistDone <- e.PersistWave(Wave{
+			ID: waveID(3),
+			Batches: []ReadyBatch{
+				{GroupID: 1, Entries: []Entry{{Index: 3, Term: 1, Data: []byte("inflight-g1")}}},
+				{GroupID: 2, Entries: []Entry{{Index: 3, Term: 1, Data: []byte("inflight-g2")}}},
+			},
+		})
+	}()
+
+	select {
+	case <-syncEntered:
+	case <-time.After(5 * time.Second):
+		close(releaseSync)
+		t.Fatal("timed out waiting for PersistWave to enter syncData")
+	}
+
+	// While PersistWave is blocked inside syncData, concurrent readers on both
+	// sealed and active segments must complete immediately without stalling.
+	const readerWorkers = 8
+	readersDone := make(chan error, readerWorkers)
+	for worker := 0; worker < readerWorkers; worker++ {
+		go func(id int) {
+			buf := make([]byte, 64)
+			for iter := 0; iter < 16; iter++ {
+				groupID := uint64(1 + (id+iter)%2)
+				wantSealed := "sealed-g1"
+				wantActive := "active-g1"
+				if groupID == 2 {
+					wantSealed = "sealed-g2"
+					wantActive = "active-g2"
+				}
+
+				sum, ok := e.Summary(groupID)
+				if !ok || sum.LastIndex != 2 {
+					readersDone <- fmt.Errorf("Summary(%d) = %+v, %v; want LastIndex=2", groupID, sum, ok)
+					return
+				}
+				meta, ok := e.Metadata(groupID)
+				if !ok || meta.LastIndex != 2 || meta.FirstIndex != 1 {
+					readersDone <- fmt.Errorf("Metadata(%d) = %+v, %v; want [1..2]", groupID, meta, ok)
+					return
+				}
+				if seq, groups := e.AppendWitness(); seq != 2 || groups != 2 {
+					readersDone <- fmt.Errorf("AppendWitness() = (%d, %d); want (2, 2)", seq, groups)
+					return
+				}
+
+				// Sealed segment lookup + read.
+				_, data, term, compacted, found, lookupErr := e.LookupAndRead(groupID, 1, buf)
+				if lookupErr != nil || !found || compacted || term != 1 || string(data) != wantSealed {
+					readersDone <- fmt.Errorf("sealed LookupAndRead(%d,1) = %q term=%d compacted=%v found=%v err=%v", groupID, data, term, compacted, found, lookupErr)
+					return
+				}
+
+				// Active segment lookup + read.
+				loc, term, compacted, found, lookupErr := e.LookupExact(groupID, 2)
+				if lookupErr != nil || !found || compacted || term != 1 {
+					readersDone <- fmt.Errorf("active LookupExact(%d,2) = term=%d compacted=%v found=%v err=%v", groupID, term, compacted, found, lookupErr)
+					return
+				}
+				gotActive, readErr := e.ReadLocation(loc, buf)
+				if readErr != nil || string(gotActive) != wantActive {
+					readersDone <- fmt.Errorf("active ReadLocation(%d,2) = %q err=%v", groupID, gotActive, readErr)
+					return
+				}
+
+				// In-flight wave 3 must NOT be visible before syncData finishes.
+				if _, _, _, found3, err3 := e.LookupExact(groupID, 3); err3 != nil || found3 {
+					readersDone <- fmt.Errorf("in-flight LookupExact(%d,3) = found=%v err=%v; want not found", groupID, found3, err3)
+					return
+				}
+
+				gs, ok := e.Group(groupID)
+				if !ok || len(gs.Entries) != 2 {
+					readersDone <- fmt.Errorf("Group(%d) entries=%d ok=%v; want 2", groupID, len(gs.Entries), ok)
+					return
+				}
+			}
+			readersDone <- nil
+		}(worker)
+	}
+
+	deadline := time.After(5 * time.Second)
+	for worker := 0; worker < readerWorkers; worker++ {
+		select {
+		case rErr := <-readersDone:
+			if rErr != nil {
+				close(releaseSync)
+				<-persistDone
+				t.Fatal(rErr)
+			}
+		case <-deadline:
+			close(releaseSync)
+			<-persistDone
+			t.Fatal("seglog readers stalled while PersistWave was blocked in syncData")
+		}
+	}
+
+	close(releaseSync)
+	if err = <-persistDone; err != nil {
+		t.Fatalf("PersistWave(3) failed: %v", err)
+	}
+
+	// Verify wave 3 is now published and durable.
+	if seq, groups := e.AppendWitness(); seq != 3 || groups != 2 {
+		t.Fatalf("AppendWitness after release = (%d, %d), want (3, 2)", seq, groups)
+	}
+	buf := make([]byte, 64)
+	for _, tc := range []struct {
+		group uint64
+		want  string
+	}{{1, "inflight-g1"}, {2, "inflight-g2"}} {
+		sum, ok := e.Summary(tc.group)
+		if !ok || sum.LastIndex != 3 {
+			t.Fatalf("Summary(%d) after release = %+v, %v; want LastIndex=3", tc.group, sum, ok)
+		}
+		_, data, term, compacted, found, lookupErr := e.LookupAndRead(tc.group, 3, buf)
+		if lookupErr != nil || !found || compacted || term != 1 || string(data) != tc.want {
+			t.Fatalf("LookupAndRead(%d,3) = %q term=%d compacted=%v found=%v err=%v", tc.group, data, term, compacted, found, lookupErr)
+		}
+	}
+	if err = e.DeepVerify(); err != nil {
+		t.Fatalf("DeepVerify: %v", err)
+	}
+}
+
+func TestPersistWavePhase3DoesNotPoisonOnConcurrentReaderLeaseOrClose(t *testing.T) {
+	t.Run("leased_reader_evicts_sealed_segment_during_syncData", func(t *testing.T) {
+		dir := t.TempDir()
+		e, err := createTestEngine(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = e.Close() }()
+		if err = e.Reserve(16<<10, 64, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.ReserveReaders(1); err != nil {
+			t.Fatal(err)
+		}
+		for _, g := range []uint64{1, 2} {
+			if err = e.ReserveGroup(g, 32); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Segment 1: group 1 entries 1..3.
+		if err = e.PersistWave(Wave{
+			ID: waveID(1),
+			Batches: []ReadyBatch{{
+				GroupID: 1,
+				Entries: []Entry{
+					{Index: 1, Term: 1, Data: []byte("g1-1")},
+					{Index: 2, Term: 1, Data: []byte("g1-2")},
+					{Index: 3, Term: 1, Data: []byte("g1-3")},
+				},
+				Hard: &HardState{Term: 1, Commit: 2},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.Rotate(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.WaitSeal(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Segment 2: group 2 entry 1.
+		if err = e.PersistWave(Wave{
+			ID: waveID(2),
+			Batches: []ReadyBatch{{
+				GroupID: 2,
+				Entries: []Entry{{Index: 1, Term: 1, Data: []byte("g2-1")}},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.Rotate(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.WaitSeal(); err != nil {
+			t.Fatal(err)
+		}
+
+		// Gate syncData for wave 3 (ReplaceFrom=3 on group 1, whose predecessor index 2 is in sealed segment 1).
+		syncEntered := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var enteredOnce sync.Once
+		e.SetDataSyncForTesting(func(f *os.File) error {
+			enteredOnce.Do(func() { close(syncEntered) })
+			<-releaseSync
+			return syncActiveData(f)
+		})
+
+		persistDone := make(chan error, 1)
+		go func() {
+			persistDone <- e.PersistWave(Wave{
+				ID: waveID(3),
+				Batches: []ReadyBatch{{
+					GroupID:     1,
+					ReplaceFrom: 3,
+					Entries:     []Entry{{Index: 3, Term: 2, Data: []byte("g1-3-new")}},
+				}},
+			})
+		}()
+
+		select {
+		case <-syncEntered:
+		case <-time.After(5 * time.Second):
+			close(releaseSync)
+			t.Fatal("timed out waiting for PersistWave to enter syncData")
+		}
+
+		// While PersistWave is in syncData, acquire and hold a ReadLease on sealed segment 2,
+		// evicting segment 1 from the single reader slot and pinning that slot.
+		_, _, _, ok, lease, err := e.LookupExactLease(2, 1)
+		if err != nil || !ok {
+			close(releaseSync)
+			<-persistDone
+			t.Fatalf("LookupExactLease(2,1) = ok=%v err=%v", ok, err)
+		}
+		defer lease.Close()
+
+		close(releaseSync)
+		if err = <-persistDone; err != nil {
+			t.Fatalf("PersistWave(ReplaceFrom=3) failed while reader held lease on another segment: %v (FatalError=%v)", err, e.FatalError())
+		}
+		if err = e.FatalError(); err != nil {
+			t.Fatalf("engine poisoned: %v", err)
+		}
+		lease.Close()
+		if err = e.DeepVerify(); err != nil {
+			t.Fatalf("DeepVerify: %v", err)
+		}
+	})
+
+	t.Run("concurrent_close_during_syncData_with_sealed_predecessor", func(t *testing.T) {
+		dir := t.TempDir()
+		e, err := createTestEngine(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = e.Reserve(16<<10, 64, 64); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.ReserveReaders(1); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.ReserveGroup(1, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.PersistWave(Wave{
+			ID: waveID(1),
+			Batches: []ReadyBatch{{
+				GroupID: 1,
+				Entries: []Entry{
+					{Index: 1, Term: 1, Data: []byte("g1-1")},
+					{Index: 2, Term: 1, Data: []byte("g1-2")},
+					{Index: 3, Term: 1, Data: []byte("g1-3")},
+				},
+				Hard: &HardState{Term: 1, Commit: 2},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.Rotate(nil); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.WaitSeal(); err != nil {
+			t.Fatal(err)
+		}
+
+		syncEntered := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var enteredOnce sync.Once
+		e.SetDataSyncForTesting(func(f *os.File) error {
+			enteredOnce.Do(func() { close(syncEntered) })
+			<-releaseSync
+			return syncActiveData(f)
+		})
+
+		persistDone := make(chan error, 1)
+		go func() {
+			persistDone <- e.PersistWave(Wave{
+				ID: waveID(2),
+				Batches: []ReadyBatch{{
+					GroupID:       1,
+					TruncateIndex: 2,
+					TruncateTerm:  1,
+				}},
+			})
+		}()
+
+		select {
+		case <-syncEntered:
+		case <-time.After(5 * time.Second):
+			close(releaseSync)
+			t.Fatal("timed out waiting for PersistWave to enter syncData")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- e.Close()
+		}()
+		// Give Close time to mark closing=true and tear down readers before blocking on persistMu.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			e.metaMu.RLock()
+			closing := e.closing
+			e.metaMu.RUnlock()
+			if closing {
+				e.readerMu.Lock()
+				readersCleared := e.readers == nil
+				e.readerMu.Unlock()
+				if readersCleared {
+					break
+				}
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		close(releaseSync)
+		if err = <-persistDone; err != nil {
+			t.Fatalf("PersistWave(Truncate=2) failed during concurrent Close after syncData succeeded: %v", err)
+		}
+		if err = <-closeDone; err != nil {
+			t.Fatalf("Close failed: %v", err)
+		}
+
+		reopened, err := openTestEngine(dir)
+		if err != nil {
+			t.Fatalf("OpenEngine after concurrent Close: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+		meta, ok := reopened.Metadata(1)
+		if !ok || meta.TruncateIndex != 2 || meta.TruncateTerm != 1 {
+			t.Fatalf("recovered Metadata(1) = %+v, %v; want TruncateIndex=2 Term=1", meta, ok)
+		}
+		if err = reopened.DeepVerify(); err != nil {
+			t.Fatalf("DeepVerify reopened: %v", err)
+		}
+	})
+
+	t.Run("finishFrozenSeal_completes_during_syncData_with_zero_readers", func(t *testing.T) {
+		dir := t.TempDir()
+		e, err := createTestEngine(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = e.Close() }()
+		if err = e.Reserve(16<<10, 64, 64); err != nil {
+			t.Fatal(err)
+		}
+		// Deliberately keep zero reader slots: if Phase 3 tried to re-read
+		// the newly sealed segment 1, prepareSegmentRLocked would fail with ErrBounds.
+		if err = e.ReserveGroup(1, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err = e.PersistWave(Wave{
+			ID: waveID(1),
+			Batches: []ReadyBatch{{
+				GroupID: 1,
+				Entries: []Entry{
+					{Index: 1, Term: 1, Data: []byte("g1-1")},
+					{Index: 2, Term: 1, Data: []byte("g1-2")},
+					{Index: 3, Term: 1, Data: []byte("g1-3")},
+				},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Pause finishFrozenSeal until PersistWave is inside syncData.
+		sealEntered := make(chan struct{})
+		releaseSeal := make(chan struct{})
+		if err = e.Rotate(func(phase RotationPhase) error {
+			if phase == RotationSealFileClosed {
+				close(sealEntered)
+				<-releaseSeal
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-sealEntered:
+		case <-time.After(5 * time.Second):
+			close(releaseSeal)
+			t.Fatal("timed out waiting for background seal hook")
+		}
+
+		syncEntered := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var enteredOnce sync.Once
+		e.SetDataSyncForTesting(func(f *os.File) error {
+			enteredOnce.Do(func() { close(syncEntered) })
+			<-releaseSync
+			return syncActiveData(f)
+		})
+
+		persistDone := make(chan error, 1)
+		go func() {
+			persistDone <- e.PersistWave(Wave{
+				ID: waveID(2),
+				Batches: []ReadyBatch{{
+					GroupID:     1,
+					ReplaceFrom: 3,
+					Entries:     []Entry{{Index: 3, Term: 2, Data: []byte("g1-3-v2")}},
+				}},
+			})
+		}()
+
+		select {
+		case <-syncEntered:
+		case <-time.After(5 * time.Second):
+			close(releaseSeal)
+			close(releaseSync)
+			t.Fatal("timed out waiting for PersistWave to enter syncData")
+		}
+
+		// Let finishFrozenSeal finish and move segment 1 entries out of g.Entries into g.sealed.
+		close(releaseSeal)
+		if err = e.WaitSeal(); err != nil {
+			close(releaseSync)
+			<-persistDone
+			t.Fatalf("WaitSeal: %v", err)
+		}
+
+		// Now let PersistWave complete Phase 3.
+		close(releaseSync)
+		if err = <-persistDone; err != nil {
+			t.Fatalf("PersistWave(ReplaceFrom=3) failed after finishFrozenSeal completed during syncData: %v", err)
+		}
+		if err = e.FatalError(); err != nil {
+			t.Fatalf("engine poisoned: %v", err)
+		}
+		sum, ok := e.Summary(1)
+		if !ok || sum.LastIndex != 3 {
+			t.Fatalf("Summary(1) = %+v, %v; want LastIndex=3", sum, ok)
+		}
+		_, term, compacted, found, err := e.LookupExact(1, 3)
+		if err != nil || !found || compacted || term != 2 {
+			t.Fatalf("LookupExact(1,3) = term=%d compacted=%v found=%v err=%v; want term=2", term, compacted, found, err)
+		}
+		if err = e.DeepVerify(); err != nil {
+			t.Fatalf("DeepVerify: %v", err)
+		}
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -962,5 +963,88 @@ func TestRegistryTerminateGroupWaitsForStagedSettlement(t *testing.T) {
 	if outcome, ready, pollErr := waiter.Poll(); pollErr != nil || !ready ||
 		outcome.Code != OutcomeCompletion {
 		t.Fatalf("settlement lost to termination = %+v, %v, %v", outcome, ready, pollErr)
+	}
+}
+
+func TestShardedRegistryDirectSettleAppliedBatch(t *testing.T) {
+	var nilRegistry *Registry
+	if err := nilRegistry.SettleAppliedBatch(raftmember.AppliedBatch{}); !errors.Is(err, ErrRegistryClosed) {
+		t.Fatalf("nil SettleAppliedBatch = %v, want ErrRegistryClosed", err)
+	}
+
+	registry, err := NewRegistry(testShardedRegistryLimits(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(registry.shards) != maxRegistryShards {
+		t.Fatalf("shard count = %d, want %d", len(registry.shards), maxRegistryShards)
+	}
+
+	const groupCount = 8
+	cycles := make([]*realAppliedBatchSettlementCycle, groupCount)
+	shardsHit := make(map[*Registry]struct{}, groupCount)
+	for i := 0; i < groupCount; i++ {
+		cycles[i] = newRealAppliedBatchSettlementCycle(t, i+1)
+		shardsHit[registry.shardForGroup(cycles[i].group)] = struct{}{}
+	}
+	if len(shardsHit) < 2 {
+		t.Fatalf("expected groups to span multiple shards, only hit %d shard", len(shardsHit))
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, groupCount)
+	for i := 0; i < groupCount; i++ {
+		cycle := cycles[i]
+		wg.Add(1)
+		go func(idx int, c *realAppliedBatchSettlementCycle) {
+			defer wg.Done()
+			host := &testProposalHost{registry: registry, admit: true}
+			waiters := make([]Waiter, len(c.commands))
+			for j, cmd := range c.commands {
+				w, enqErr := registry.Enqueue(host, c.group, cmd)
+				if enqErr != nil {
+					errCh <- fmt.Errorf("group %d cmd %d enqueue: %w", idx, j, enqErr)
+					return
+				}
+				waiters[j] = w
+			}
+			if !registry.GroupHasPendingProposals(c.group) {
+				errCh <- fmt.Errorf("group %d missing pending proposals before settle", idx)
+				return
+			}
+			if settleErr := registry.SettleAppliedBatch(c.batch); settleErr != nil {
+				errCh <- fmt.Errorf("group %d SettleAppliedBatch: %w", idx, settleErr)
+				return
+			}
+			buf := make([]byte, 0, completionSlotBytes)
+			for j, w := range waiters {
+				outcome, waitErr := w.Wait(context.Background())
+				if waitErr != nil || outcome.Code != OutcomeCompletion {
+					errCh <- fmt.Errorf("group %d cmd %d wait: outcome=%+v err=%v", idx, j, outcome, waitErr)
+					return
+				}
+				completion, takenOutcome, takeErr := w.TakeCompletionInto(buf[:0])
+				if takeErr != nil || takenOutcome.Code != OutcomeCompletion || len(completion) == 0 {
+					errCh <- fmt.Errorf("group %d cmd %d take: outcome=%+v len=%d err=%v", idx, j, takenOutcome, len(completion), takeErr)
+					return
+				}
+			}
+			if registry.GroupHasPendingProposals(c.group) {
+				errCh <- fmt.Errorf("group %d still has pending proposals after settle", idx)
+				return
+			}
+		}(i, cycle)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	if err := registry.Close(); err != nil {
+		t.Fatalf("close sharded registry: %v", err)
+	}
+	if err := registry.SettleAppliedBatch(cycles[0].batch); !errors.Is(err, ErrRegistryClosed) {
+		t.Fatalf("SettleAppliedBatch after close = %v, want ErrRegistryClosed", err)
 	}
 }

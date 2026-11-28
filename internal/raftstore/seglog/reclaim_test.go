@@ -210,10 +210,10 @@ func TestReclaimDeleteFailuresRetainDurableQueue(t *testing.T) {
 			deadline := time.NewTimer(5 * time.Second)
 			defer deadline.Stop()
 			for {
-				engine.writeMu.Lock()
+				engine.metaMu.Lock()
 				phase := engine.log.metadata.slot.ReclaimPhase
 				ticket := engine.cleanupTicket
-				engine.writeMu.Unlock()
+				engine.metaMu.Unlock()
 				if phase == reclaimNone {
 					break
 				}
@@ -300,9 +300,9 @@ func TestReclaimRejectsNamespaceSubstitutionAfterExactFileValidation(t *testing.
 	if !errors.Is(engine.FatalError(), ErrCorrupt) {
 		t.Fatalf("namespace substitution did not poison handle: %v", engine.FatalError())
 	}
-	engine.writeMu.Lock()
+	engine.metaMu.Lock()
 	slot := engine.log.metadata.slot
-	engine.writeMu.Unlock()
+	engine.metaMu.Unlock()
 	if slot.ReclaimPhase != reclaimDurable || slot.RetiredCount == 0 {
 		t.Fatalf("durable retirement intent cleared: %+v", slot)
 	}
@@ -784,9 +784,9 @@ func TestCheckpointRetirementRejectsNamespaceSubstitution(t *testing.T) {
 	if !errors.Is(e.FatalError(), ErrCorrupt) {
 		t.Fatalf("checkpoint substitution did not poison handle: %v", e.FatalError())
 	}
-	e.writeMu.Lock()
+	e.metaMu.Lock()
 	slot := e.log.metadata.slot
-	e.writeMu.Unlock()
+	e.metaMu.Unlock()
 	if slot.RetiredCheckpointCount == 0 {
 		t.Fatal("checkpoint retirement intent cleared")
 	}
@@ -808,9 +808,9 @@ func TestCheckpointRetirementRejectsNamespaceSubstitution(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	reopened.writeMu.Lock()
+	reopened.metaMu.Lock()
 	reopenedSlot := reopened.log.metadata.slot
-	reopened.writeMu.Unlock()
+	reopened.metaMu.Unlock()
 	if reopenedSlot.RetiredCheckpointCount != 0 {
 		t.Fatalf("reopened checkpoint retirement not completed: %+v", reopenedSlot)
 	}
