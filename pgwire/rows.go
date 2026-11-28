@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"encoding/binary"
+	"math"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/query"
@@ -116,6 +117,7 @@ type columnType struct {
 var (
 	typeJSON    = columnType{oid: oidJSON, size: -1}
 	typeInt8    = columnType{oid: oidInt8, size: 8}
+	typeFloat8  = columnType{oid: oidFloat8, size: 8}
 	typeBool    = columnType{oid: oidBool, size: 1}
 	typeText    = columnType{oid: oidText, size: -1}
 	typeVarchar = columnType{oid: oidVarchar, size: -1}
@@ -253,9 +255,9 @@ func checkDataRows(cursor query.Cursor, cols []column, formats []int16) error {
 	return nil
 }
 
-// cellWireSize is the allocation-free size twin of appendCell. Keep the two
-// switches exhaustive together: preflight must reject every value appendCell
-// would reject, and must return exactly the number of bytes appendCell writes.
+// cellWireSize is the allocation-free size twin of appendDataRow. Keep the two
+// switches exhaustive together: preflight must reject every value appendDataRow
+// would reject, and must return exactly the number of bytes appendDataRow writes.
 func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 	switch typ.oid {
 	case oidInt8:
@@ -269,6 +271,18 @@ func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 		}
 		var scratch [32]byte
 		return len(strconv.AppendInt(scratch[:0], v, 10)), nil
+
+	case oidFloat8:
+		v, ok := cell.Float64()
+		if !ok {
+			return 0, newError(sqlstateInternalError,
+				"a column declared float8 produced a value that is not a number")
+		}
+		if format == formatBinary {
+			return 8, nil
+		}
+		var scratch [32]byte
+		return len(appendFloat8Text(scratch[:0], v)), nil
 
 	case oidJSON:
 		if payload := cell.Payload(); payload != nil {
@@ -313,87 +327,39 @@ func cellWireSize(cell query.Cell, typ columnType, format int16) (int, error) {
 	}
 }
 
-// appendCell appends one cell's wire encoding for the given declared type and
-// format, or reports that it cannot.
-//
-// It never guesses. A cell whose kind does not match the type the column was
-// declared as is an internal inconsistency between columnsFor and the executor,
-// and the only safe response is an error the client can see, because the
-// alternative is a value the client decodes successfully and reads wrongly.
-func appendCell(dst []byte, cell query.Cell, typ columnType, format int16) ([]byte, error) {
-	switch typ.oid {
-	case oidInt8:
-		v, ok := cell.Int64()
-		if !ok {
-			return dst, newError(sqlstateInternalError,
-				"a column declared int8 produced a value that is not an integer")
-		}
-		if format == formatBinary {
-			return appendUint64(dst, uint64(v)), nil
-		}
-		return strconv.AppendInt(dst, v, 10), nil
-
-	case oidJSON:
-		// Text and binary are the same bytes for json; see the file comment.
-		// The length check catches the one way this could go wrong quietly —
-		// a cell that renders to nothing would be sent as a zero-length value,
-		// which is not valid JSON and which a client would fail to parse far
-		// from here.
-		start := len(dst)
-		dst = cell.AppendJSON(dst)
-		if len(dst) == start {
-			return dst[:start], newError(sqlstateInternalError,
-				"a result cell produced no JSON encoding")
-		}
-		return dst, nil
-
-	case oidText, oidVarchar, oidName, oidBPChar:
-		text, ok := cell.TextBytes()
-		if !ok {
-			return dst, newError(sqlstateInternalError,
-				"a column declared string produced a value that is not a string")
-		}
-		return append(dst, text...), nil
-
-	case oidBool:
-		value, ok := cell.Bool()
-		if !ok {
-			return dst, newError(sqlstateInternalError,
-				"a column declared bool produced a value that is not boolean")
-		}
-		if format == formatBinary {
-			if value {
-				return append(dst, 1), nil
-			}
-			return append(dst, 0), nil
-		}
-		if value {
-			return append(dst, 't'), nil
-		}
-		return append(dst, 'f'), nil
-
-	default:
-		return dst, newError(sqlstateInternalError, "unhandled result column type")
-	}
+// appendUint32 appends v in big-endian order.
+func appendUint32(dst []byte, v uint32) []byte {
+	return append(dst, byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 }
 
-// appendUint64 appends v in big-endian order. It is written out rather than
-// taken from encoding/binary so this file has no import that could make a
-// reader wonder whether a different endianness is in play; the protocol is
-// big-endian everywhere and nowhere else.
+// appendUint64 appends v in big-endian order.
 func appendUint64(dst []byte, v uint64) []byte {
 	return append(dst,
 		byte(v>>56), byte(v>>48), byte(v>>40), byte(v>>32),
 		byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 }
 
+// appendFloat8Text appends PostgreSQL's float8 text representation of v.
+func appendFloat8Text(dst []byte, v float64) []byte {
+	switch {
+	case math.IsNaN(v):
+		return append(dst, "NaN"...)
+	case math.IsInf(v, 1):
+		return append(dst, "Infinity"...)
+	case math.IsInf(v, -1):
+		return append(dst, "-Infinity"...)
+	default:
+		return strconv.AppendFloat(dst, v, 'g', -1, 64)
+	}
+}
+
 // columnsHaveFixedWireWidth reports whether every column in cols has a tiny
-// fixed maximum wire encoding (int8 <= 20 bytes, bool = 1 byte), making it
-// mathematically impossible for any row to exceed maxDataRowBytes.
+// fixed maximum wire encoding (int8 <= 20 bytes, float8 <= 24 bytes, bool = 1 byte),
+// making it mathematically impossible for any row to exceed maxDataRowBytes.
 func columnsHaveFixedWireWidth(cols []column) bool {
 	for i := range cols {
 		switch cols[i].typ.oid {
-		case oidInt8, oidBool:
+		case oidInt8, oidFloat8, oidBool:
 		default:
 			return false
 		}
@@ -407,9 +373,10 @@ func columnsHaveFixedWireWidth(cols []column) bool {
 type rowEncoder struct{}
 
 // appendDataRow appends one complete msgDataRow frame directly onto dst,
-// backpatching the 4-byte field lengths and the 4-byte message length in place.
-// On any error dst is returned truncated back to its original length so no
-// partial DataRow ever enters the buffer.
+// writing known-length fields in one pass and backpatching variable computed
+// field lengths plus the 4-byte message length in place. On any error dst is
+// returned truncated back to its original length so no partial DataRow ever
+// enters the buffer.
 func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int16) ([]byte, error) {
 	msgStart := len(dst)
 	if len(cells) != len(cols) {
@@ -431,31 +398,163 @@ func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int1
 			"a result row has too many columns for the PostgreSQL message bound")
 	}
 	rem := maxDataRowBytes - framing
+	uniformFormat := int16(formatText)
+	perColFormat := false
+	switch len(formats) {
+	case 0:
+	case 1:
+		uniformFormat = formats[0]
+	default:
+		perColFormat = true
+	}
+
 	dst = append(dst, msgDataRow, 0, 0, 0, 0, byte(len(cells)>>8), byte(len(cells)))
 	for i := range cells {
-		if cells[i].IsNull() {
+		cell := cells[i]
+		if cell.IsNull() {
 			dst = append(dst, 0xff, 0xff, 0xff, 0xff)
 			continue
 		}
-		if payload := cells[i].Payload(); len(payload) > rem {
-			return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
-				"a result row exceeds the PostgreSQL message bound")
+		format := uniformFormat
+		if perColFormat && i < len(formats) {
+			format = formats[i]
 		}
-		lenPos := len(dst)
-		dst = append(dst, 0, 0, 0, 0)
-		valStart := len(dst)
-		var err error
-		dst, err = appendCell(dst, cells[i], cols[i].typ, formatFor(formats, i))
-		if err != nil {
-			return dst[:msgStart], err
+		switch cols[i].typ.oid {
+		case oidJSON:
+			if payload := cell.Payload(); payload != nil {
+				if len(payload) == 0 {
+					return dst[:msgStart], newError(sqlstateInternalError,
+						"a result cell produced no JSON encoding")
+				}
+				if len(payload) > rem {
+					return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+						"a result row exceeds the PostgreSQL message bound")
+				}
+				rem -= len(payload)
+				dst = appendUint32(dst, uint32(len(payload)))
+				dst = append(dst, payload...)
+				continue
+			}
+			lenPos := len(dst)
+			dst = append(dst, 0, 0, 0, 0)
+			valStart := len(dst)
+			dst = cell.AppendJSON(dst)
+			valLen := len(dst) - valStart
+			if valLen == 0 {
+				return dst[:msgStart], newError(sqlstateInternalError,
+					"a result cell produced no JSON encoding")
+			}
+			if valLen > rem {
+				return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+					"a result row exceeds the PostgreSQL message bound")
+			}
+			rem -= valLen
+			binary.BigEndian.PutUint32(dst[lenPos:valStart], uint32(valLen))
+
+		case oidInt8:
+			v, ok := cell.Int64()
+			if !ok {
+				return dst[:msgStart], newError(sqlstateInternalError,
+					"a column declared int8 produced a value that is not an integer")
+			}
+			if format == formatBinary {
+				if 8 > rem {
+					return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+						"a result row exceeds the PostgreSQL message bound")
+				}
+				rem -= 8
+				u := uint64(v)
+				dst = append(dst,
+					0, 0, 0, 8,
+					byte(u>>56), byte(u>>48), byte(u>>40), byte(u>>32),
+					byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
+				continue
+			}
+			lenPos := len(dst)
+			dst = append(dst, 0, 0, 0, 0)
+			valStart := len(dst)
+			dst = strconv.AppendInt(dst, v, 10)
+			valLen := len(dst) - valStart
+			if valLen > rem {
+				return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+					"a result row exceeds the PostgreSQL message bound")
+			}
+			rem -= valLen
+			binary.BigEndian.PutUint32(dst[lenPos:valStart], uint32(valLen))
+
+		case oidFloat8:
+			v, ok := cell.Float64()
+			if !ok {
+				return dst[:msgStart], newError(sqlstateInternalError,
+					"a column declared float8 produced a value that is not a number")
+			}
+			if format == formatBinary {
+				if 8 > rem {
+					return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+						"a result row exceeds the PostgreSQL message bound")
+				}
+				rem -= 8
+				u := math.Float64bits(v)
+				dst = append(dst,
+					0, 0, 0, 8,
+					byte(u>>56), byte(u>>48), byte(u>>40), byte(u>>32),
+					byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
+				continue
+			}
+			lenPos := len(dst)
+			dst = append(dst, 0, 0, 0, 0)
+			valStart := len(dst)
+			dst = appendFloat8Text(dst, v)
+			valLen := len(dst) - valStart
+			if valLen > rem {
+				return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+					"a result row exceeds the PostgreSQL message bound")
+			}
+			rem -= valLen
+			binary.BigEndian.PutUint32(dst[lenPos:valStart], uint32(valLen))
+
+		case oidBool:
+			v, ok := cell.Bool()
+			if !ok {
+				return dst[:msgStart], newError(sqlstateInternalError,
+					"a column declared bool produced a value that is not boolean")
+			}
+			if 1 > rem {
+				return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+					"a result row exceeds the PostgreSQL message bound")
+			}
+			rem--
+			if format == formatBinary {
+				var b byte
+				if v {
+					b = 1
+				}
+				dst = append(dst, 0, 0, 0, 1, b)
+				continue
+			}
+			b := byte('f')
+			if v {
+				b = 't'
+			}
+			dst = append(dst, 0, 0, 0, 1, b)
+
+		case oidText, oidVarchar, oidName, oidBPChar:
+			text, ok := cell.TextBytes()
+			if !ok {
+				return dst[:msgStart], newError(sqlstateInternalError,
+					"a column declared string produced a value that is not a string")
+			}
+			if len(text) > rem {
+				return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
+					"a result row exceeds the PostgreSQL message bound")
+			}
+			rem -= len(text)
+			dst = appendUint32(dst, uint32(len(text)))
+			dst = append(dst, text...)
+
+		default:
+			return dst[:msgStart], newError(sqlstateInternalError, "unhandled result column type")
 		}
-		valLen := len(dst) - valStart
-		if valLen > rem {
-			return dst[:msgStart], newError(sqlstateProgramLimitExceeded,
-				"a result row exceeds the PostgreSQL message bound")
-		}
-		rem -= valLen
-		binary.BigEndian.PutUint32(dst[lenPos:valStart], uint32(valLen))
 	}
 	binary.BigEndian.PutUint32(dst[msgStart+1:msgStart+5], uint32(len(dst)-msgStart-1))
 	return dst, nil
@@ -478,11 +577,10 @@ func (e *rowEncoder) row(w *writer, cells []query.Cell, cols []column, formats [
 // version(), a literal SELECT — which have no cells and no schemaless types.
 //
 // A text column needs no conversion in either format, because text's binary
-// encoding is its bytes unchanged. int8 and bool use their PostgreSQL binary
-// encodings when requested. int8 is converted back from its digits, which is
-// exact for every value that reached this path (they are all produced here
-// from an int64 in the first place) and is the only place in this package where
-// a value is re-parsed rather than carried.
+// encoding is its bytes unchanged. int8, float8, and bool use their PostgreSQL
+// binary encodings when requested. int8 and float8 are converted back from
+// their digits, which is exact for every value that reached this path and is
+// the only place in this package where a value is re-parsed rather than carried.
 func (w *writer) fixedRow(cols []column, values []*string, formats []int16) error {
 	if len(values) != len(cols) {
 		return newError(sqlstateInternalError,
@@ -510,6 +608,12 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				if _, err := strconv.ParseInt(*v, 10, 64); err != nil {
 					return newError(sqlstateInternalError,
 						"a fixed column declared int8 does not contain an int64")
+				}
+			case oidFloat8:
+				n = 8
+				if _, err := strconv.ParseFloat(*v, 64); err != nil {
+					return newError(sqlstateInternalError,
+						"a fixed column declared float8 does not contain a float64")
 				}
 			case oidBool:
 				n = 1
@@ -548,6 +652,11 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				n, _ := strconv.ParseInt(*v, 10, 64)
 				w.int32(8)
 				w.buf = appendUint64(w.buf, uint64(n))
+				continue
+			case oidFloat8:
+				f, _ := strconv.ParseFloat(*v, 64)
+				w.int32(8)
+				w.buf = appendUint64(w.buf, math.Float64bits(f))
 				continue
 			case oidBool:
 				w.int32(1)
