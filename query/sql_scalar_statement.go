@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"unsafe"
 
@@ -1145,6 +1146,9 @@ func (r *statementScalar) evalNodes(
 				return err
 			}
 		case statementScalarFunc:
+			for _, arg := range node.funcArgs {
+				materializeIntScalar(&r.values[arg], arena)
+			}
 			var err error
 			value, err = r.evalFunc(node, arena)
 			if err != nil {
@@ -1167,9 +1171,19 @@ func (r *statementScalar) evalNodes(
 				value = left
 				break
 			}
+			if left.value.isInt && left.value.ival != math.MinInt64 {
+				value.value = scalar{kind: kindNumber, isInt: true, ival: -left.value.ival}
+				break
+			}
+			leftNum := left.value.num
+			if len(leftNum) == 0 && left.value.isInt {
+				tmpStart := len(*arena)
+				*arena = strconv.AppendInt(*arena, left.value.ival, 10)
+				leftNum = (*arena)[tmpStart:len(*arena):len(*arena)]
+			}
 			start := len(*arena)
 			var err error
-			*arena, _, err = r.decimal.binary(sqlScalarSubtract, zeroNumberBytes, left.value.num, node.pos, *arena, budget)
+			*arena, _, err = r.decimal.binary(sqlScalarSubtract, zeroNumberBytes, leftNum, node.pos, *arena, budget)
 			if err != nil {
 				return err
 			}
@@ -1200,21 +1214,44 @@ func (r *statementScalar) evalNodes(
 			if left.value.kind != kindNumber || right.value.kind != kindNumber {
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 			}
+			if left.value.isInt && right.value.isInt {
+				if fast, ok := evalInt64Binary(node.op, left.value.ival, right.value.ival); ok {
+					value.value = scalar{kind: kindNumber, isInt: true, ival: fast}
+					break
+				}
+			}
 			op, ok := decimalOperation(node.op)
 			if !ok {
 				return fmt.Errorf("query: invalid scalar operation %d", node.op)
 			}
+			leftNum, rightNum := left.value.num, right.value.num
+			leftStart, leftEnd := -1, -1
+			if len(leftNum) == 0 && left.value.isInt {
+				leftStart = len(*arena)
+				*arena = strconv.AppendInt(*arena, left.value.ival, 10)
+				leftEnd = len(*arena)
+			}
+			if len(rightNum) == 0 && right.value.isInt {
+				rightStart := len(*arena)
+				*arena = strconv.AppendInt(*arena, right.value.ival, 10)
+				rightNum = (*arena)[rightStart:len(*arena):len(*arena)]
+			}
+			if leftStart >= 0 {
+				leftNum = (*arena)[leftStart:leftEnd:leftEnd]
+			}
 			start := len(*arena)
 			var err error
-			*arena, _, err = r.decimal.binary(op, left.value.num, right.value.num, node.pos, *arena, budget)
+			*arena, _, err = r.decimal.binary(op, leftNum, rightNum, node.pos, *arena, budget)
 			if err != nil {
 				return err
 			}
 			value.value = classifyComputedNumber((*arena)[start:])
 		case statementScalarCast:
+			left := r.values[node.left]
+			materializeIntScalar(&left, arena)
 			var err error
 			value, err = r.evalCast(
-				node, r.values[node.left], arena, budget,
+				node, left, arena, budget,
 				intermediate, intermediateCharge,
 			)
 			if err != nil {
@@ -1316,6 +1353,59 @@ func (r *statementScalar) clearValues() {
 
 var zeroNumberBytes = []byte("0")
 
+func evalInt64Binary(op sqlast.ScalarOp, a, b int64) (int64, bool) {
+	switch op {
+	case sqlast.ScalarAdd:
+		return checkedAddInt64(a, b)
+	case sqlast.ScalarSubtract:
+		return checkedSubInt64(a, b)
+	case sqlast.ScalarMultiply:
+		return checkedMulInt64(a, b)
+	default:
+		return 0, false
+	}
+}
+
+func appendInt64ScalarDecimal(dst []byte, v int64) []byte {
+	if v == 0 {
+		return append(dst, '0')
+	}
+	if v > -10 && v < 10 {
+		return strconv.AppendInt(dst, v, 10)
+	}
+	var buf [24]byte
+	raw := strconv.AppendInt(buf[:0], v, 10)
+	if raw[0] == '-' {
+		dst = append(dst, '-')
+		raw = raw[1:]
+	}
+	exponent := len(raw) - 1
+	for len(raw) > 1 && raw[len(raw)-1] == '0' {
+		raw = raw[:len(raw)-1]
+	}
+	dst = append(dst, raw[0])
+	if len(raw) > 1 {
+		dst = append(dst, '.')
+		dst = append(dst, raw[1:]...)
+	}
+	dst = append(dst, 'e')
+	return strconv.AppendInt(dst, int64(exponent), 10)
+}
+
+func materializeIntScalar(v *statementScalarValue, arena *[]byte) {
+	if v.value.kind == kindNumber && v.value.isInt && len(v.value.num) == 0 {
+		start := len(*arena)
+		if v.direct {
+			*arena = strconv.AppendInt(*arena, v.value.ival, 10)
+		} else {
+			*arena = appendInt64ScalarDecimal(*arena, v.value.ival)
+		}
+		raw := (*arena)[start:len(*arena):len(*arena)]
+		v.value.num = raw
+		v.value.raw = raw
+	}
+}
+
 func decimalOperation(op sqlast.ScalarOp) (sqlScalarArithmeticOp, bool) {
 	switch op {
 	case sqlast.ScalarAdd:
@@ -1365,7 +1455,7 @@ func scalarFromResultCell(cell Cell, scratch *[]byte) scalar {
 		if cell.flag&cellInteger != 0 {
 			value.isInt, value.ival = true, int64(cell.word)
 		}
-		if value.num == nil {
+		if value.num == nil && !value.isInt {
 			start := len(*scratch)
 			*scratch = cell.AppendJSON(*scratch)
 			value.num = (*scratch)[start:len(*scratch):len(*scratch)]
@@ -1472,6 +1562,14 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 		left, right := r.values[node.left].value, r.values[node.right].value
 		if left.kind == kindNull || right.kind == kindNull {
 			out = triUnknown
+		} else if left.kind == kindNumber && right.kind == kindNumber && left.isInt && right.isInt {
+			var sign int
+			if left.ival < right.ival {
+				sign = -1
+			} else if left.ival > right.ival {
+				sign = 1
+			}
+			out = boolTri(acceptSign(sign, Op(node.op)))
 		} else {
 			out = boolTri(acceptSign(compareScalar(left, right), Op(node.op)))
 		}
@@ -1536,8 +1634,18 @@ func (r *statementScalar) resultCell(value statementScalarValue, arena *[]byte) 
 		return Cell{kind: TypeBool, raw: falseBytes}
 	case kindNumber:
 		start := len(*arena)
-		*arena = append(*arena, value.value.num...)
-		return Cell{kind: TypeNumber, flag: cellNumberRaw, raw: (*arena)[start:len(*arena):len(*arena)]}
+		if len(value.value.num) != 0 {
+			*arena = append(*arena, value.value.num...)
+		} else if value.value.isInt {
+			*arena = appendInt64ScalarDecimal(*arena, value.value.ival)
+		}
+		flag := cellNumberRaw
+		var word uint64
+		if value.value.isInt {
+			flag |= cellInteger
+			word = uint64(value.value.ival)
+		}
+		return Cell{kind: TypeNumber, flag: flag, word: word, raw: (*arena)[start:len(*arena):len(*arena)]}
 	case kindString:
 		textStart := len(*arena)
 		*arena = append(*arena, value.value.sval...)
@@ -1606,41 +1714,63 @@ func (r *statementScalar) execute(
 		return r.executeOrdered(s, exec, frame, options, intermediateResource, inputRows)
 	}
 
-	// The first pass evaluates only the predicate prefix and determines the
-	// exact caller-visible cardinality before any output slice grows.
-	rows, skipped := 0, 0
-	for row := 0; row < inputRows; row++ {
-		// LIMIT is a semantic execution bound, not merely an output trim. Once
-		// enough admitted rows exist, neither later predicates nor projections
-		// may be evaluated (and their errors must remain unobserved).
-		if s.hasLimit && rows >= s.limit {
-			break
-		}
-		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
-			result.abortResult()
-			return Cursor{}, err
-		}
-		r.evalArena = r.evalArena[:0]
-		dynamicCharge := int64(0)
-		if err := r.evalNodes(
-			result, row, 0, r.predicateNodes, &r.evalArena,
-			&exec.Workspace.aggregateBudget, &frame.intermediate, &dynamicCharge,
-			options.Cancel,
-		); err != nil {
+	// Evaluate predicates once into a reusable selection vector so exact
+	// output cardinality is known before any output slice grows and predicates
+	// are never evaluated twice. Reusing exec.Workspace.selected avoids growing
+	// statementScalar and shares the warmed scan buffer.
+	hasPredicate := r.predicateNodes > 0 || len(r.predRoots) > 0
+	var rows, startRow int
+	var sel []int
+	if hasPredicate {
+		sel = exec.Workspace.selected[:0]
+		skipped := 0
+		for row := 0; row < inputRows; row++ {
+			// LIMIT is a semantic execution bound, not merely an output trim. Once
+			// enough admitted rows exist, neither later predicates nor projections
+			// may be evaluated (and their errors must remain unobserved).
+			if s.hasLimit && len(sel) >= s.limit {
+				break
+			}
+			if err := cancellationCheckpoint(options.Cancel, row); err != nil {
+				exec.Workspace.selected = sel
+				result.abortResult()
+				return Cursor{}, err
+			}
+			r.evalArena = r.evalArena[:0]
+			dynamicCharge := int64(0)
+			if err := r.evalNodes(
+				result, row, 0, r.predicateNodes, &r.evalArena,
+				&exec.Workspace.aggregateBudget, &frame.intermediate, &dynamicCharge,
+				options.Cancel,
+			); err != nil {
+				exec.Workspace.selected = sel
+				frame.intermediate.release(dynamicCharge)
+				result.abortResult()
+				return Cursor{}, err
+			}
+			keep := r.keep()
 			frame.intermediate.release(dynamicCharge)
+			if !keep {
+				continue
+			}
+			if skipped < s.offset {
+				skipped++
+				continue
+			}
+			sel = append(sel, row)
+		}
+		exec.Workspace.selected = sel
+		rows = len(sel)
+	} else {
+		if err := cancellationError(options.Cancel); err != nil {
 			result.abortResult()
 			return Cursor{}, err
 		}
-		keep := r.keep()
-		frame.intermediate.release(dynamicCharge)
-		if !keep {
-			continue
+		startRow = min(s.offset, inputRows)
+		rows = inputRows - startRow
+		if s.hasLimit && rows > s.limit {
+			rows = s.limit
 		}
-		if skipped < s.offset {
-			skipped++
-			continue
-		}
-		rows++
 	}
 
 	rowLimit, byteLimit, err := normalizeResultBudget(options)
@@ -1682,37 +1812,19 @@ func (r *statementScalar) execute(
 	}
 
 	r.resultArena = r.resultArena[:0]
-	outRow, skipped := 0, 0
-	for row := 0; row < inputRows && outRow < rows; row++ {
-		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
+	for outRow := 0; outRow < rows; outRow++ {
+		row := startRow + outRow
+		if hasPredicate {
+			row = sel[outRow]
+		}
+		if err := cancellationCheckpoint(options.Cancel, outRow); err != nil {
 			result.abortResult()
 			return Cursor{}, err
 		}
-		r.evalArena = r.evalArena[:0]
-		predicateCharge := int64(0)
-		if err := r.evalNodes(
-			result, row, 0, r.predicateNodes, &r.evalArena,
-			&exec.Workspace.aggregateBudget, &frame.intermediate, &predicateCharge,
-			options.Cancel,
-		); err != nil {
-			frame.intermediate.release(predicateCharge)
-			result.abortResult()
-			return Cursor{}, err
-		}
-		keep := r.keep()
-		frame.intermediate.release(predicateCharge)
-		if !keep {
-			continue
-		}
-		if skipped < s.offset {
-			skipped++
-			continue
-		}
-
 		// Every output expression owns a postorder node interval compiled after
-		// predicateNodes. Resetting the arena after WHERE/OFFSET therefore drops
-		// predicate temporaries without invalidating any output dependency, and
-		// guarantees filtered/skipped rows never evaluate projection errors.
+		// predicateNodes. Resetting the arena before output evaluation drops
+		// previous-row temporaries without invalidating any output dependency,
+		// and guarantees filtered/skipped rows never evaluate projection errors.
 		r.evalArena = r.evalArena[:0]
 		outputCharge := int64(0)
 		if err := r.evalNodes(
@@ -1737,7 +1849,6 @@ func (r *statementScalar) execute(
 			result.Columns[column].Cells[outRow] = cell
 		}
 		frame.intermediate.release(outputCharge)
-		outRow++
 	}
 	for column := range r.outputs {
 		cells := result.Columns[column].Cells
@@ -2235,6 +2346,9 @@ func (o *statementScalarOrdered) siftDown(h []scalarOrderEntry, down int) {
 func scalarOwnedBytes(value scalar) int64 {
 	switch value.kind {
 	case kindNumber:
+		if len(value.num) == 0 && value.isInt {
+			return 0
+		}
 		return int64(len(value.num))
 	case kindString:
 		return int64(len(value.sval))
@@ -2248,6 +2362,9 @@ func scalarOwnedBytes(value scalar) int64 {
 func ownScalar(value scalar, arena *[]byte) scalar {
 	switch value.kind {
 	case kindNumber:
+		if len(value.num) == 0 && value.isInt {
+			return value
+		}
 		start := len(*arena)
 		*arena = append(*arena, value.num...)
 		value.num = (*arena)[start:len(*arena):len(*arena)]

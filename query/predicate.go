@@ -1048,21 +1048,61 @@ func acceptMask(op Op) uint8 {
 	}
 }
 
+// canSelectSpan reports whether p and all of its conjunctive children are
+// supported by the hoisted span/selection-vector evaluator without needing
+// per-row evalScratch state.
+func (p *compiledPredicate) canSelectSpan() bool {
+	switch p.kind {
+	case predCmp, predIn, predExists, predIsNull, predIsString:
+		return true
+	case predAnd:
+		for _, kid := range p.kids {
+			if !kid.canSelectSpan() {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // selectSpan is eval applied to a range of one column in one pass, appending
 // the rows it accepts. Hoisting the predicate kind and the comparison operator out
 // of the row loop is the entire point: the generic path re-decides what kind of
 // predicate this is and which comparison it wants on every row of the scan, and
 // the answer is the same for all of them.
 //
-// It declines, returning false, for the shapes where that hoisting demonstrably
-// buys nothing: containment builds a structural index per row and a boolean
-// tree's cost is its operands rather than its dispatch, so both keep the
-// general path instead of growing a second implementation to hold in step with
-// it.
+// Conjunctive predAnd trees whose leaves are all supported are evaluated in
+// vectorized selection-vector fashion: the first leaf populates dst, and each
+// subsequent leaf filters the appended suffix of dst in-place, short-circuiting
+// as soon as no rows survive.
+//
+// It declines, returning false, for shapes that require per-row evalScratch
+// state or non-conjunctive boolean trees.
 func (p *compiledPredicate) selectSpan(dst []int, cols [][]scalar, lo, hi int) ([]int, bool) {
 	switch p.kind {
 	case predCmp:
 		col, lit, accept := cols[p.col][lo:hi], p.lit, acceptMask(p.op)
+		if lit.kind == kindNumber && lit.isInt {
+			litVal := lit.ival
+			for row, cell := range col {
+				if cell.kind == kindNumber && cell.isInt {
+					var sign int
+					if cell.ival < litVal {
+						sign = -1
+					} else if cell.ival > litVal {
+						sign = 1
+					}
+					if accept&(1<<uint(sign+1)) != 0 {
+						dst = append(dst, lo+row)
+					}
+				} else if cell.kind != kindNull && accept&(1<<uint(compareScalar(cell, lit)+1)) != 0 {
+					dst = append(dst, lo+row)
+				}
+			}
+			return dst, true
+		}
 		for row, cell := range col {
 			// A null or absent cell satisfies no comparison, the same rule
 			// evalCmp applies; test it with IsNull or Exists.
@@ -1103,6 +1143,29 @@ func (p *compiledPredicate) selectSpan(dst []int, cols [][]scalar, lo, hi int) (
 			}
 		}
 		return dst, true
+	case predAnd:
+		if !p.canSelectSpan() {
+			return dst, false
+		}
+		if len(p.kids) == 0 {
+			for row := lo; row < hi; row++ {
+				dst = append(dst, row)
+			}
+			return dst, true
+		}
+		base := len(dst)
+		dst, ok := p.kids[0].selectSpan(dst, cols, lo, hi)
+		if !ok {
+			return dst[:base], false
+		}
+		for _, kid := range p.kids[1:] {
+			if len(dst) == base {
+				return dst, true
+			}
+			kept := kid.filterSpan(dst[base:], cols)
+			dst = dst[:base+len(kept)]
+		}
+		return dst, true
 	default:
 		// predInBound declines with the rest. Hoisting would buy nothing: a
 		// join leaf's per-row cost is the membership search or the keyed probe
@@ -1110,6 +1173,96 @@ func (p *compiledPredicate) selectSpan(dst []int, cols [][]scalar, lo, hi int) (
 		// would need the evaluator scratch threaded through a signature that
 		// exists precisely to avoid carrying one.
 		return dst, false
+	}
+}
+
+// filterSpan filters row indices in sel in-place against p, returning the
+// surviving prefix of sel. Callers must ensure p.canSelectSpan() is true.
+func (p *compiledPredicate) filterSpan(sel []int, cols [][]scalar) []int {
+	switch p.kind {
+	case predCmp:
+		col, lit, accept := cols[p.col], p.lit, acceptMask(p.op)
+		w := 0
+		if lit.kind == kindNumber && lit.isInt {
+			litVal := lit.ival
+			for _, row := range sel {
+				cell := col[row]
+				if cell.kind == kindNumber && cell.isInt {
+					var sign int
+					if cell.ival < litVal {
+						sign = -1
+					} else if cell.ival > litVal {
+						sign = 1
+					}
+					if accept&(1<<uint(sign+1)) != 0 {
+						sel[w] = row
+						w++
+					}
+				} else if cell.kind != kindNull && accept&(1<<uint(compareScalar(cell, lit)+1)) != 0 {
+					sel[w] = row
+					w++
+				}
+			}
+			return sel[:w]
+		}
+		for _, row := range sel {
+			cell := col[row]
+			if cell.kind != kindNull && accept&(1<<uint(compareScalar(cell, lit)+1)) != 0 {
+				sel[w] = row
+				w++
+			}
+		}
+		return sel[:w]
+	case predIn:
+		col := cols[p.col]
+		w := 0
+		for _, row := range sel {
+			if p.member(col[row]) {
+				sel[w] = row
+				w++
+			}
+		}
+		return sel[:w]
+	case predExists:
+		col := cols[p.col]
+		w := 0
+		for _, row := range sel {
+			if present(col[row]) {
+				sel[w] = row
+				w++
+			}
+		}
+		return sel[:w]
+	case predIsNull:
+		col := cols[p.col]
+		w := 0
+		for _, row := range sel {
+			if col[row].kind == kindNull {
+				sel[w] = row
+				w++
+			}
+		}
+		return sel[:w]
+	case predIsString:
+		col := cols[p.col]
+		w := 0
+		for _, row := range sel {
+			if col[row].kind == kindString {
+				sel[w] = row
+				w++
+			}
+		}
+		return sel[:w]
+	case predAnd:
+		for _, kid := range p.kids {
+			if len(sel) == 0 {
+				return sel
+			}
+			sel = kid.filterSpan(sel, cols)
+		}
+		return sel
+	default:
+		return sel[:0]
 	}
 }
 
