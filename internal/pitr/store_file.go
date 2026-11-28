@@ -1,0 +1,254 @@
+package pitr
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const fileStoreTempPrefix = ".pitr-tmp-"
+
+// FileStore is a crash-safe local filesystem ObjectStore using atomic
+// temp-file write + fsync + rename + parent directory fsync.
+type FileStore struct {
+	root string
+}
+
+// NewFileStore creates a FileStore rooted at rootDir, creating the directory if needed.
+func NewFileStore(rootDir string) (*FileStore, error) {
+	if rootDir == "" {
+		return nil, fmt.Errorf("%w: empty root directory", ErrInvalidKey)
+	}
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("pitr: resolve file store root: %w", err)
+	}
+	if err := os.MkdirAll(absRoot, 0o750); err != nil {
+		return nil, fmt.Errorf("pitr: create file store root: %w", err)
+	}
+	return &FileStore{root: absRoot}, nil
+}
+
+func (f *FileStore) resolveKey(key string) (string, error) {
+	if err := ValidateKey(key); err != nil {
+		return "", err
+	}
+	target := filepath.Join(f.root, filepath.FromSlash(key))
+	rel, err := filepath.Rel(f.root, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", ErrInvalidKey
+	}
+	return target, nil
+}
+
+func (f *FileStore) Put(ctx context.Context, key string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target, err := f.resolveKey(key)
+	if err != nil {
+		return err
+	}
+	parent := filepath.Dir(target)
+	if err := os.MkdirAll(parent, 0o750); err != nil {
+		return fmt.Errorf("pitr: create parent directory: %w", err)
+	}
+
+	tmp, err := os.CreateTemp(parent, fileStoreTempPrefix)
+	if err != nil {
+		return fmt.Errorf("pitr: create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if len(data) > 0 {
+		n, err := tmp.Write(data)
+		if err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("pitr: write temp file: %w", err)
+		}
+		if n != len(data) {
+			_ = tmp.Close()
+			return fmt.Errorf("pitr: short write: %d != %d", n, len(data))
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("pitr: fsync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("pitr: close temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return fmt.Errorf("pitr: atomic rename: %w", err)
+	}
+	cleanup = false
+
+	if err := syncDir(parent); err != nil {
+		return fmt.Errorf("pitr: fsync parent directory: %w", err)
+	}
+	return nil
+}
+
+func (f *FileStore) Get(ctx context.Context, key string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	target, err := f.resolveKey(key)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("pitr: stat object %q: %w", key, err)
+	}
+	if info.IsDir() {
+		return nil, ErrNotFound
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("pitr: read object %q: %w", key, err)
+	}
+	return data, nil
+}
+
+func (f *FileStore) Head(ctx context.Context, key string) (ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return ObjectInfo{}, err
+	}
+	target, err := f.resolveKey(key)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ObjectInfo{}, ErrNotFound
+		}
+		return ObjectInfo{}, fmt.Errorf("pitr: stat object %q: %w", key, err)
+	}
+	if info.IsDir() {
+		return ObjectInfo{}, ErrNotFound
+	}
+	return ObjectInfo{
+		Key:     key,
+		Size:    info.Size(),
+		ModTime: info.ModTime().UTC(),
+	}, nil
+}
+
+func (f *FileStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target, err := f.resolveKey(key)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("pitr: stat object %q for delete: %w", key, err)
+	}
+	if info.IsDir() {
+		return nil
+	}
+	if err := os.Remove(target); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("pitr: delete object %q: %w", key, err)
+	}
+	if err := syncDir(filepath.Dir(target)); err != nil {
+		return fmt.Errorf("pitr: fsync parent directory after delete: %w", err)
+	}
+	return nil
+}
+
+func (f *FileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidatePrefix(prefix); err != nil {
+		return nil, err
+	}
+
+	var results []ObjectInfo
+	err := filepath.WalkDir(f.root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
+			return nil
+		}
+		rel, err := filepath.Rel(f.root, path)
+		if err != nil {
+			return err
+		}
+		key := filepath.ToSlash(rel)
+		if !strings.HasPrefix(key, prefix) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		results = append(results, ObjectInfo{
+			Key:     key,
+			Size:    info.Size(),
+			ModTime: info.ModTime().UTC(),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("pitr: list objects: %w", err)
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].Key < results[j].Key
+	})
+	return results, nil
+}
+
+func syncDir(dirPath string) error {
+	dir, err := os.Open(dirPath)
+	if err != nil {
+		return err
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
