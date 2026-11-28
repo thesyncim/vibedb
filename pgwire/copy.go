@@ -1321,11 +1321,31 @@ func convertCopyFieldSlot(raw []byte, col sqldriver.ColumnInfo, slot *copyValueS
 		}
 		slot.boolean = b
 		return &slot.boolean, nil
-	case sqlast.TypeObject, sqlast.TypeArray, sqlast.TypeObject | sqlast.TypeArray:
-		if err := vibejson.Validate(raw); err != nil {
+	case sqlast.TypeObject:
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' || vibejson.Validate(trimmed) != nil {
+			return nil, fmt.Errorf("invalid input syntax for type json object")
+		}
+		return vibejson.RawValue{Src: trimmed}, nil
+	case sqlast.TypeArray:
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '[' || vibejson.Validate(trimmed) != nil {
+			return nil, fmt.Errorf("invalid input syntax for type json array")
+		}
+		return vibejson.RawValue{Src: trimmed}, nil
+	case sqlast.TypeObject | sqlast.TypeArray:
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') || vibejson.Validate(trimmed) != nil {
 			return nil, fmt.Errorf("invalid input syntax for type json")
 		}
-		return vibejson.RawValue{Src: raw}, nil
+		return vibejson.RawValue{Src: trimmed}, nil
+	case sqlast.TypeAny &^ sqlast.TypeNull:
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && vibejson.Valid(trimmed) {
+			return vibejson.RawValue{Src: trimmed}, nil
+		}
+		slot.str = byteview.String(raw)
+		return &slot.str, nil
 	default:
 		slot.str = byteview.String(raw)
 		return &slot.str, nil

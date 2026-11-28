@@ -291,6 +291,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 		"information_schema.referential_constraints",
 		"pg_catalog.pg_tables", "pg_tables",
 		"pg_catalog.pg_views", "pg_views",
+		"pg_catalog.pg_matviews", "pg_matviews",
 		"pg_catalog.pg_indexes", "pg_indexes",
 		"pg_catalog.pg_sequences", "pg_sequences",
 		"pg_catalog.pg_stat_activity", "pg_stat_activity",
@@ -806,6 +807,9 @@ func buildVirtualCatalogRowsWithMeta(
 		cols := textCols("table_catalog", "table_schema", "table_name", "table_type")
 		rows := make([][]*string, 0, len(tables)+len(views))
 		for _, t := range tables {
+			if t.MaterializedView != nil {
+				continue
+			}
 			rows = append(rows, []*string{strPtr(database), strPtr("public"), strPtr(t.Name), strPtr("BASE TABLE")})
 		}
 		for _, v := range views {
@@ -1037,6 +1041,9 @@ func buildVirtualCatalogRowsWithMeta(
 		cols := textCols("schemaname", "tablename", "tableowner", "hasindexes")
 		rows := make([][]*string, 0, len(tables))
 		for _, t := range tables {
+			if t.MaterializedView != nil {
+				continue
+			}
 			hasIdx := "false"
 			if len(t.Indexes) > 0 || t.PrimaryKey != "" {
 				hasIdx = "true"
@@ -1049,6 +1056,32 @@ func buildVirtualCatalogRowsWithMeta(
 		rows := make([][]*string, 0, len(views))
 		for _, v := range views {
 			rows = append(rows, []*string{strPtr("public"), strPtr(v.Name), strPtr(user), strPtr(v.Query)})
+		}
+		return cols, rows
+	case "pg_catalog.pg_matviews", "pg_matviews":
+		cols := textCols("schemaname", "matviewname", "matviewowner", "tablespace", "hasindexes", "ispopulated", "definition")
+		var rows [][]*string
+		for _, t := range tables {
+			if t.MaterializedView == nil {
+				continue
+			}
+			hasIdx := "false"
+			if len(t.Indexes) > 0 {
+				hasIdx = "true"
+			}
+			populated := "false"
+			if t.MaterializedView.Populated {
+				populated = "true"
+			}
+			rows = append(rows, []*string{
+				strPtr("public"),
+				strPtr(t.Name),
+				strPtr(user),
+				nil,
+				strPtr(hasIdx),
+				strPtr(populated),
+				strPtr(t.MaterializedView.Query),
+			})
 		}
 		return cols, rows
 	case "pg_catalog.pg_indexes", "pg_indexes":

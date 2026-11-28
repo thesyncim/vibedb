@@ -338,9 +338,9 @@ func (c *conn) CheckNamedValue(value *sqldriver.NamedValue) error {
 	case query.Number:
 		return checkSQLParameterBytes(len(number))
 	case vibejson.RawValue:
-		raw, ok := number.NumberBytes()
+		raw, ok := flatInsertRawValueBytes(number)
 		if !ok {
-			return errors.New("vibedb: raw scalar parameters must be JSON numbers")
+			return errors.New("vibedb: raw scalar parameters must be JSON numbers, objects, or arrays")
 		}
 		return checkSQLParameterBytes(len(raw))
 	case float64:
@@ -759,6 +759,9 @@ func (c *conn) prepareContextMode(
 			s.query, err = query.PrepareParsedStatement(
 				src, tree.Delete.Returning,
 			)
+		} else if err == nil && tree.Kind == sqlast.KindMerge &&
+			tree.Merge != nil && tree.Merge.Returning != nil {
+			s.query, err = prepareMergeReturningQuery(tree.Merge)
 		}
 		if err == nil {
 			s.serialMutationSafe = serializableDirectMutationShape(tree) &&
