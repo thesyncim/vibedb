@@ -1,0 +1,156 @@
+name: Nightly continuous fuzzing
+
+on:
+  schedule:
+    # Run nightly at 04:17 UTC (staggered from PostgreSQL compatibility at 03:23 UTC).
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: Go fuzz duration per target (e.g. 10s, 20s, 1m)
+        required: true
+        default: '20s'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOEXPERIMENT: simd
+  GOTOOLCHAIN: local
+
+jobs:
+  fuzz:
+    name: Fuzz shard ${{ matrix.shard }}/${{ matrix.total_shards }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+        total_shards: [6]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-go-ci
+        id: go
+        with:
+          scope: nightly-fuzz-${{ matrix.shard }}
+      - name: Discover and run sharded Fuzz targets
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: ${{ matrix.total_shards }}
+          FUZZTIME: ${{ inputs.fuzztime || '20s' }}
+        run: |
+          set -euo pipefail
+          repro_dir="${RUNNER_TEMP}/fuzz-reproducers"
+          mkdir -p "${repro_dir}"
+          failure_log="${repro_dir}/failures-shard-${SHARD}.log"
+
+          # Validate fuzztime format before passing to go test (Go duration or Nx count).
+          if [[ ! "${FUZZTIME}" =~ ^(([0-9]+(ns|us|µs|ms|s|m|h))+|[0-9]+x)$ ]]; then
+            echo "Invalid fuzztime: ${FUZZTIME}" >&2
+            exit 1
+          fi
+
+          # Deterministically discover all (module_dir, package, Fuzz*) targets across
+          # every Go module in the repository using build-tag-aware `go list -json`
+          # so non-matching build-tagged test files are never selected.
+          mapfile -t targets < <(python3 - "${SHARD}" "${TOTAL_SHARDS}" <<'PY'
+          import json, os, re, subprocess, sys
+
+          shard = int(sys.argv[1])
+          total = int(sys.argv[2])
+          pat = re.compile(r'^func\s+(Fuzz[A-Za-z0-9_]+)\s*\(')
+
+          mod_dirs = []
+          for root, dirs, files in os.walk('.'):
+              dirs[:] = sorted(d for d in dirs if d not in ('.git', '.worktrees', 'vendor'))
+              if 'go.mod' in files:
+                  mod_dirs.append(root)
+
+          discovered = []
+          dec = json.JSONDecoder()
+          for mod_dir in sorted(mod_dirs):
+              out = subprocess.check_output(
+                  ['go', 'list', '-json', './...'],
+                  cwd=mod_dir,
+                  text=True,
+              )
+              pos = 0
+              while pos < len(out):
+                  while pos < len(out) and out[pos].isspace():
+                      pos += 1
+                  if pos >= len(out):
+                      break
+                  obj, pos = dec.raw_decode(out, pos)
+                  pkg = obj.get('ImportPath', '')
+                  pkg_dir = obj.get('Dir', '')
+                  if not pkg or not os.path.isdir(pkg_dir):
+                      continue
+                  test_files = sorted(
+                      list(obj.get('TestGoFiles', [])) + list(obj.get('XTestGoFiles', []))
+                  )
+                  for entry in test_files:
+                      path = os.path.join(pkg_dir, entry)
+                      with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+                          for src_line in fh:
+                              m = pat.match(src_line)
+                              if m:
+                                  discovered.append((mod_dir, pkg, m.group(1)))
+
+          discovered.sort()
+          for idx, (mod_dir, pkg, fn) in enumerate(discovered):
+              if idx % total == shard:
+                  print(f'{mod_dir}\t{pkg}\t{fn}')
+          PY
+          )
+
+          echo "Shard ${SHARD}/${TOTAL_SHARDS}: discovered ${#targets[@]} fuzz targets (fuzztime=${FUZZTIME})"
+          if [[ "${#targets[@]}" -eq 0 ]]; then
+            echo "No fuzz targets assigned to shard ${SHARD}" >&2
+            exit 1
+          fi
+
+          failed=0
+          for entry in "${targets[@]}"; do
+            IFS=$'\t' read -r mod_dir pkg target <<< "${entry}"
+            echo "::group::${pkg} ${target}"
+            if ! (cd "${mod_dir}" && go test -run='^$' -fuzz="^${target}$" -fuzztime="${FUZZTIME}" -timeout=5m "${pkg}"); then
+              echo "FAIL: ${mod_dir} ${pkg} ${target}" | tee -a "${failure_log}"
+              failed=$((failed + 1))
+            fi
+            echo "::endgroup::"
+          done
+
+          # Collect any newly generated or modified testdata/fuzz reproducers.
+          while IFS= read -r relpath; do
+            [[ -z "${relpath}" ]] && continue
+            if [[ -f "${relpath}" ]]; then
+              mkdir -p "${repro_dir}/$(dirname "${relpath}")"
+              cp "${relpath}" "${repro_dir}/${relpath}"
+            fi
+          done < <(git ls-files --others --modified -- '**/testdata/fuzz/**' 'testdata/fuzz/**')
+
+          if [[ "${failed}" -gt 0 ]]; then
+            echo "Shard ${SHARD} encountered ${failed} fuzz failure(s)." >&2
+            exit 1
+          fi
+      - name: Upload failing fuzz reproducers
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-reproducers-shard-${{ matrix.shard }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/fuzz-reproducers
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Save Go build cache
+        if: ${{ always() && steps.go.outputs.cache-key != '' && steps.go.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.go.outputs.cache-path }}
+          key: ${{ steps.go.outputs.cache-key }}
