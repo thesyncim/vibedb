@@ -1,4 +1,4 @@
-//go:build go1.27 && !go1.28 && goexperiment.simd && arm64 && darwin
+//go:build go1.27 && !go1.28 && goexperiment.simd && arm64
 
 package storeio
 
@@ -37,6 +37,8 @@ func pageChecksum(data []byte) uint32 {
 // second PMULL stage reduces the final residue; only a sub-64-byte tail uses
 // the standard CRC32C updater. Everything is Go SIMD intrinsics and stack
 // values: this package owns no assembly implementation.
+//
+//go:noinline
 func pageChecksumPMULL4(data []byte) uint32 {
 	base := unsafe.SliceData(data)
 	x0 := loadCRC32CBlock128(base, 0).
@@ -78,6 +80,8 @@ func pageChecksumPMULL4(data []byte) uint32 {
 // pageChecksumPMULL9 keeps nine independent polynomial streams in the arm64
 // vector register file. Besides hiding PMULL latency, its 144-byte stride makes
 // the vector body cover 4032 of every 4096 page bytes.
+//
+//go:noinline
 func pageChecksumPMULL9(data []byte) uint32 {
 	base := unsafe.SliceData(data)
 	x0 := loadCRC32CBlock128(base, 0).

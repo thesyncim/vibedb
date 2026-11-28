@@ -1375,7 +1375,13 @@ func (v *CompactPrimaryStripeView) validate(
 	corrupt := func(what string) error {
 		return fmt.Errorf("%w: compact stripe %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
-	shapeRows := make([]int, v.shapeCount)
+	var shapeRowsScratch [64]int
+	var shapeRows []int
+	if v.shapeCount <= len(shapeRowsScratch) {
+		shapeRows = shapeRowsScratch[:v.shapeCount]
+	} else {
+		shapeRows = make([]int, v.shapeCount)
+	}
 	var usedSlots [4]uint64
 	for row := 0; row < v.rows; row++ {
 		if len(v.slots) != 0 {
@@ -1957,11 +1963,18 @@ func (v *CompactPrimaryStripeView) RenderRecordsWithScratch(
 }
 
 func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
-	if v == nil || len(key) == 0 {
+	if v == nil || len(key) == 0 || v.rows == 0 {
 		return 0, false
 	}
 	if v.key.kind == compactStreamPrefixInt {
 		return v.key.findPrefixInteger(key)
+	}
+	if v.key.kind == compactStreamFront {
+		return v.findFrontKey(key)
+	}
+	switch v.key.kind {
+	case compactStreamDelta, compactStreamDeltaPack, compactStreamAlphabet:
+		return v.findRestartKey(key)
 	}
 	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
 	lo, hi := 0, v.rows
@@ -1982,6 +1995,141 @@ func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
 	}
 	candidate, ok := v.key.appendValue(scratch[:0], lo)
 	return lo, ok && bytes.Equal(candidate, key)
+}
+
+func (v *CompactPrimaryStripeView) findFrontKey(key []byte) (int, bool) {
+	data := v.key.data
+	numBlocks := (v.rows + compactStreamRestart - 1) / compactStreamRestart
+	if numBlocks*4 > len(data) {
+		return 0, false
+	}
+	loBlock, hiBlock := 0, numBlocks
+	for loBlock < hiBlock {
+		midBlock := int(uint(loBlock+hiBlock) >> 1)
+		cursor := int(binary.LittleEndian.Uint32(data[midBlock*4:]))
+		if cursor < 0 || cursor >= len(data) {
+			return 0, false
+		}
+		length, n, ok := readCompactUvarint(data[cursor:])
+		if !ok || length > uint64(len(data)-cursor-n) {
+			return 0, false
+		}
+		head := data[cursor+n : cursor+n+int(length)]
+		cmp := bytes.Compare(head, key)
+		if cmp == 0 {
+			return midBlock * compactStreamRestart, true
+		}
+		if cmp < 0 {
+			loBlock = midBlock + 1
+		} else {
+			hiBlock = midBlock
+		}
+	}
+	if loBlock == 0 {
+		return 0, false
+	}
+	block := loBlock - 1
+	rowStart := block * compactStreamRestart
+	rowEnd := min(rowStart+compactStreamRestart, v.rows)
+	if rowStart+1 >= rowEnd {
+		return 0, false
+	}
+	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
+	if cursor < 0 || cursor >= len(data) {
+		return 0, false
+	}
+	length, n, ok := readCompactUvarint(data[cursor:])
+	if !ok || length > uint64(len(data)-cursor-n) {
+		return 0, false
+	}
+	cursor += n
+	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
+	candidate := append(scratch[:0], data[cursor:cursor+int(length)]...)
+	cursor += int(length)
+	for row := rowStart + 1; row < rowEnd; row++ {
+		if cursor >= len(data) {
+			return 0, false
+		}
+		packed := data[cursor]
+		cursor++
+		prefix, suffix := int(packed>>4), int(packed&15)
+		if packed == 0xff {
+			p, pn, ok := readCompactUvarint(data[cursor:])
+			if !ok {
+				return 0, false
+			}
+			cursor += pn
+			s, sn, ok := readCompactUvarint(data[cursor:])
+			if !ok {
+				return 0, false
+			}
+			cursor += sn
+			if p > uint64(^uint(0)>>1) || s > uint64(^uint(0)>>1) {
+				return 0, false
+			}
+			prefix, suffix = int(p), int(s)
+		}
+		if prefix > len(candidate) || suffix > len(data)-cursor {
+			return 0, false
+		}
+		candidate = append(candidate[:prefix], data[cursor:cursor+suffix]...)
+		cursor += suffix
+		cmp := bytes.Compare(candidate, key)
+		if cmp == 0 {
+			return row, true
+		}
+		if cmp > 0 {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func (v *CompactPrimaryStripeView) findRestartKey(key []byte) (int, bool) {
+	numBlocks := (v.rows + compactStreamRestart - 1) / compactStreamRestart
+	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
+	loBlock, hiBlock := 0, numBlocks
+	for loBlock < hiBlock {
+		midBlock := int(uint(loBlock+hiBlock) >> 1)
+		row := midBlock * compactStreamRestart
+		candidate, ok := v.key.appendValue(scratch[:0], row)
+		if !ok {
+			return 0, false
+		}
+		cmp := bytes.Compare(candidate, key)
+		if cmp == 0 {
+			return row, true
+		}
+		if cmp < 0 {
+			loBlock = midBlock + 1
+		} else {
+			hiBlock = midBlock
+		}
+	}
+	if loBlock == 0 {
+		return 0, false
+	}
+	rowStart := (loBlock - 1) * compactStreamRestart
+	rowEnd := min(rowStart+compactStreamRestart, v.rows)
+	if rowStart+1 >= rowEnd {
+		return 0, false
+	}
+	state := compactStreamSequentialState{next: -1}
+	state.seek(&v.key, rowStart+1)
+	for row := rowStart + 1; row < rowEnd; row++ {
+		candidate, ok := state.appendValue(scratch[:0], &v.key, row)
+		if !ok {
+			return 0, false
+		}
+		cmp := bytes.Compare(candidate, key)
+		if cmp == 0 {
+			return row, true
+		}
+		if cmp > 0 {
+			return 0, false
+		}
+	}
+	return 0, false
 }
 
 func (v *CompactPrimaryStripeView) CountDictionaryHoleEqual(

@@ -319,3 +319,129 @@ func TestPrimaryExactPackPreparedZeroAlloc(t *testing.T) {
 		t.Fatalf("allocs/run=%v", got)
 	}
 }
+
+func TestPrimaryExactPackSkipsLZ4WithinSingleQuantum(t *testing.T) {
+	// Highly compressible payload that already fits inside a single 4 KiB
+	// physical extent must stay raw and must not require LZ4 scratch.
+	leaf := bytes.Repeat([]byte("compressible-leaf-"), 150) // 2700 bytes < 4096
+	var encoder PrimaryExactPackEncoder
+	if err := encoder.Prepare(1, len(leaf)); err != nil {
+		t.Fatal(err)
+	}
+	// Clear compressed scratch to prove LZ4 is not even invoked when raw fits
+	// inside the minimum physical quantum.
+	encoder.compressed = nil
+	if err := encoder.Append(11, leaf); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := encoder.Encode(make([]byte, 0, 4096), 4096)
+	if err != nil {
+		t.Fatalf("encode within single quantum: %v", err)
+	}
+	if wire[4] != primaryExactPackRaw {
+		t.Fatalf("codec=%d, want raw (%d)", wire[4], primaryExactPackRaw)
+	}
+	var decoder PrimaryExactPackDecoder
+	if err := decoder.Prepare(len(leaf) + PrimaryExactPackMemberBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := decoder.Open(wire); err != nil {
+		t.Fatal(err)
+	}
+	got, err := decoder.Member(0, 11)
+	if err != nil || !bytes.Equal(got, leaf) {
+		t.Fatalf("member mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestPrimaryExactPackQuantumBoundaryLZ4(t *testing.T) {
+	const quantum = 4096
+	overhead := PrimaryExactPackEnvelopeBytes + PrimaryExactPackHeaderBytes + PrimaryExactPackMemberBytes
+	exactFitLen := quantum - overhead
+	exactFitLeaf := bytes.Repeat([]byte{'a'}, exactFitLen)
+
+	// Exact quantum fit (rawUsed == 4096): must skip LZ4 completely.
+	var enc PrimaryExactPackEncoder
+	if err := enc.Prepare(1, exactFitLen+1); err != nil {
+		t.Fatal(err)
+	}
+	savedCompressed := enc.compressed
+	enc.compressed = nil
+	if err := enc.Append(7, exactFitLeaf); err != nil {
+		t.Fatal(err)
+	}
+	wire, err := enc.Encode(make([]byte, 0, quantum), quantum)
+	if err != nil {
+		t.Fatalf("exact quantum fit encode: %v", err)
+	}
+	if wire[4] != primaryExactPackRaw {
+		t.Fatalf("exact fit codec=%d, want raw (%d)", wire[4], primaryExactPackRaw)
+	}
+
+	// One byte over quantum (rawUsed == 4097): must run LZ4 and compress into 1 quantum.
+	enc.compressed = savedCompressed
+	enc.Reset()
+	overLeaf := bytes.Repeat([]byte{'a'}, exactFitLen+1)
+	if err := enc.Append(7, overLeaf); err != nil {
+		t.Fatal(err)
+	}
+	wire, err = enc.Encode(make([]byte, 0, 2*quantum), quantum)
+	if err != nil {
+		t.Fatalf("one byte over quantum encode: %v", err)
+	}
+	if wire[4] != primaryExactPackLZ4 {
+		t.Fatalf("one byte over quantum codec=%d, want lz4 (%d)", wire[4], primaryExactPackLZ4)
+	}
+}
+
+func BenchmarkPrimaryExactPackEncoderSmall4K(b *testing.B) {
+	leafA := bytes.Repeat([]byte("exact-leaf-a/"), 100)
+	leafB := bytes.Repeat([]byte("exact-leaf-b/"), 100)
+	var encoder PrimaryExactPackEncoder
+	if err := encoder.Prepare(2, len(leafA)+len(leafB)); err != nil {
+		b.Fatal(err)
+	}
+	wire := make([]byte, 0, PrimaryExactPackMaxDecodedBytes)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		encoder.Reset()
+		if err := encoder.Append(1, leafA); err != nil {
+			b.Fatal(err)
+		}
+		if err := encoder.Append(2, leafB); err != nil {
+			b.Fatal(err)
+		}
+		var err error
+		wire, err = encoder.Encode(wire[:0], 4096)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPrimaryExactPackEncoderCompressible8K(b *testing.B) {
+	leafA := bytes.Repeat([]byte("exact-leaf-a/"), 250)
+	leafB := bytes.Repeat([]byte("exact-leaf-b/"), 250)
+	var encoder PrimaryExactPackEncoder
+	if err := encoder.Prepare(2, len(leafA)+len(leafB)); err != nil {
+		b.Fatal(err)
+	}
+	wire := make([]byte, 0, PrimaryExactPackMaxDecodedBytes)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		encoder.Reset()
+		if err := encoder.Append(1, leafA); err != nil {
+			b.Fatal(err)
+		}
+		if err := encoder.Append(2, leafB); err != nil {
+			b.Fatal(err)
+		}
+		var err error
+		wire, err = encoder.Encode(wire[:0], 4096)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
