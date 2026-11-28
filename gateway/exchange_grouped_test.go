@@ -52,7 +52,7 @@ func TestConsumeReducedPartitionMultiBatchCompressedNoAliasing(t *testing.T) {
 	t.Cleanup(func() { _ = stage.Cancel(context.Background()) })
 
 	// Build 3 distinct LZ4-compressed batches (highly compressible payloads so
-	// BlockBuilder emits compressed VBX2 blocks).
+	// BlockBuilder emits compressed VBXB blocks).
 	const numBatches = 3
 	const rowsPerBatch = 32
 	var expected [][]shardservice.Cell
@@ -80,7 +80,7 @@ func TestConsumeReducedPartitionMultiBatchCompressedNoAliasing(t *testing.T) {
 			expected = append(expected, row)
 		}
 		data, count := builder.Bytes()
-		// Verify the test actually exercises the compressed VBX2 path.
+		// Verify the test actually exercises the compressed VBXB path.
 		probe, err := exchange.OpenBlock(data)
 		if err != nil {
 			t.Fatalf("OpenBlock probe: %v", err)

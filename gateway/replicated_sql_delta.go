@@ -9,6 +9,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // preparedDirectInt64Delta recognizes UPDATE shapes for which the replicated
@@ -223,12 +224,12 @@ func appendDirectPatchValueJSON(dst []byte, value any) ([]byte, bool) {
 		}
 		return strconv.AppendQuote(dst, *v), true
 	case []byte:
-		return strconv.AppendQuote(dst, string(v)), true
+		return strconv.AppendQuote(dst, byteview.String(v)), true
 	case *[]byte:
 		if v == nil {
 			return append(dst, "null"...), true
 		}
-		return strconv.AppendQuote(dst, string(*v)), true
+		return strconv.AppendQuote(dst, byteview.String(*v)), true
 	case vibejson.RawValue:
 		if len(v.Src) == 0 {
 			return dst, false
@@ -240,9 +241,10 @@ func appendDirectPatchValueJSON(dst []byte, value any) ([]byte, bool) {
 }
 
 func declaredIntegerColumn(info sqldriver.TableInfo, column string) bool {
-	pointer := appendJSONColumnPointer(nil, column)
+	var buf [64]byte
+	pointer := appendJSONColumnPointer(buf[:0], column)
 	for _, declared := range info.Columns {
-		if declared.Path == string(pointer) &&
+		if len(declared.Path) == len(pointer) && declared.Path == string(pointer) &&
 			declared.Types&sqlast.TypeInteger != 0 &&
 			declared.Types&sqlast.TypeNumber == 0 {
 			return true

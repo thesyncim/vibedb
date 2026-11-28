@@ -128,6 +128,11 @@ func replicatedSQLUpdateAssignsPrimary(update *sqlast.UpdateStmt, primary string
 	return false
 }
 
+var (
+	rf3SQLTypedCallerRequestDomain = []byte("vibedb/rf3-sql-typed-caller-request\x00")
+	rf3SQLCallerRequestDomain      = []byte("vibedb/rf3-sql-caller-request\x00")
+)
+
 // replicatedSQLTransactionRequestDigest binds a request ID to the exact caller
 // input before any catalog pin or SQL lowering. It is intentionally independent
 // of routes and catalog generations so an exact retry survives topology change.
@@ -139,9 +144,9 @@ func replicatedSQLTransactionRequestDigest(queries []Query) replication.Digest {
 		typed = typed || len(queries[queryIndex].ParamTypes) != 0
 	}
 	if typed {
-		_, _ = hasher.Write([]byte("vibedb/rf3-sql-typed-caller-request\x00"))
+		_, _ = hasher.Write(rf3SQLTypedCallerRequestDomain)
 	} else {
-		_, _ = hasher.Write([]byte("vibedb/rf3-sql-caller-request\x00"))
+		_, _ = hasher.Write(rf3SQLCallerRequestDomain)
 	}
 	var fixed [16]byte
 	binary.LittleEndian.PutUint64(fixed[:8], uint64(len(queries)))

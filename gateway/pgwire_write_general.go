@@ -53,6 +53,18 @@ func (p *postgresWriteStatement) execInsertSelect(
 	b.WriteString("INSERT INTO ")
 	b.WriteString(quoteSQLIdentifier(p.table))
 	b.WriteString(" VALUES ")
+	var colKeys [][]byte
+	var docArena []byte
+	if len(p.insertColumns) > 0 {
+		colKeys = make([][]byte, len(p.insertColumns))
+		for ci, colName := range p.insertColumns {
+			keyBytes, err := vibejson.Marshal(&colName)
+			if err != nil {
+				return nil, err
+			}
+			colKeys[ci] = keyBytes
+		}
+	}
 	docParams := make([]shardservice.Param, 0, len(sourceRes.Rows))
 	for i, row := range sourceRes.Rows {
 		if i > 0 {
@@ -63,32 +75,29 @@ func (p *postgresWriteStatement) execInsertSelect(
 			if len(row) != len(p.insertColumns) {
 				return nil, ErrMalformedRequest
 			}
-			var docBuf []byte
-			docBuf = append(docBuf, '{')
-			for ci, colName := range p.insertColumns {
+			start := len(docArena)
+			docArena = append(docArena, '{')
+			for ci := range p.insertColumns {
 				if ci > 0 {
-					docBuf = append(docBuf, ',')
+					docArena = append(docArena, ',')
 				}
-				keyBytes, err := vibejson.Marshal(&colName)
-				if err != nil {
-					return nil, err
-				}
-				docBuf = append(docBuf, keyBytes...)
-				docBuf = append(docBuf, ':')
+				docArena = append(docArena, colKeys[ci]...)
+				docArena = append(docArena, ':')
 				if row[ci].Null {
-					docBuf = append(docBuf, "null"...)
+					docArena = append(docArena, "null"...)
 				} else {
-					docBuf = append(docBuf, row[ci].Bytes...)
+					docArena = append(docArena, row[ci].Bytes...)
 				}
 			}
-			docBuf = append(docBuf, '}')
-			docParams = append(docParams, shardservice.DocumentParam(string(docBuf)))
+			docArena = append(docArena, '}')
+			end := len(docArena)
+			docParams = append(docParams, shardservice.DocumentBytesParam(docArena[start:end:end]))
 			continue
 		}
 		if len(row) != 1 || row[0].Null {
 			return nil, ErrMalformedRequest
 		}
-		docParams = append(docParams, shardservice.DocumentParam(string(row[0].Bytes)))
+		docParams = append(docParams, shardservice.DocumentBytesParam(row[0].Bytes))
 	}
 	if p.insertOnConflictDoNothing {
 		b.WriteString(" ON CONFLICT DO NOTHING")

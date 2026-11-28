@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"strings"
 
@@ -156,7 +157,7 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 				pkType = "BOOLEAN"
 			} else {
 				pkType = "DOUBLE PRECISION"
-				if !strings.ContainsAny(string(b), ".eE") {
+				if !bytes.ContainsAny(b, ".eE") {
 					pkType = "INTEGER"
 				}
 			}
@@ -194,33 +195,39 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 	insSQL.WriteString("INSERT INTO ")
 	insSQL.WriteString(quoteSQLIdentifier(ct.Table))
 	insSQL.WriteString(" VALUES ")
+	colKeys := make([][]byte, len(sourceRes.Columns))
+	for ci, col := range sourceRes.Columns {
+		colName := col.Name
+		keyBytes, err := vibejson.Marshal(&colName)
+		if err != nil {
+			return driver.Result{}, err
+		}
+		colKeys[ci] = keyBytes
+	}
+	var docArena []byte
 	docParams := make([]shardservice.Param, 0, len(sourceRes.Rows))
 	for i, row := range sourceRes.Rows {
 		if i > 0 {
 			insSQL.WriteString(", ")
 		}
 		insSQL.WriteString("(?)")
-		var docBuf []byte
-		docBuf = append(docBuf, '{')
-		for ci, col := range sourceRes.Columns {
+		start := len(docArena)
+		docArena = append(docArena, '{')
+		for ci := range sourceRes.Columns {
 			if ci > 0 {
-				docBuf = append(docBuf, ',')
+				docArena = append(docArena, ',')
 			}
-			colName := col.Name
-			keyBytes, err := vibejson.Marshal(&colName)
-			if err != nil {
-				return driver.Result{}, err
-			}
-			docBuf = append(docBuf, keyBytes...)
-			docBuf = append(docBuf, ':')
+			docArena = append(docArena, colKeys[ci]...)
+			docArena = append(docArena, ':')
 			if ci >= len(row) || row[ci].Null {
-				docBuf = append(docBuf, "null"...)
+				docArena = append(docArena, "null"...)
 			} else {
-				docBuf = append(docBuf, row[ci].Bytes...)
+				docArena = append(docArena, row[ci].Bytes...)
 			}
 		}
-		docBuf = append(docBuf, '}')
-		docParams = append(docParams, shardservice.DocumentParam(string(docBuf)))
+		docArena = append(docArena, '}')
+		end := len(docArena)
+		docParams = append(docParams, shardservice.DocumentBytesParam(docArena[start:end:end]))
 	}
 	res, err := s.backend.Write(ctx, s.authority, Query{
 		SQL: insSQL.String(), Params: docParams, Class: ClassBatch,

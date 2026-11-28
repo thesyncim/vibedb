@@ -505,7 +505,7 @@ func (p *postgresWriteStatement) QueryInto(ctx context.Context, args []any, rows
 		return err
 	}
 	for i, doc := range result.ReturningDocs {
-		if _, err := col.Put(fmt.Sprintf("%08d", i), doc); err != nil {
+		if _, err := col.Put(formatReturningDocID(i), doc); err != nil {
 			return err
 		}
 	}
@@ -548,10 +548,11 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		if len(args) != p.params {
 			return nil, ErrPlanParameters
 		}
+		var txParamBuf []byte
 		params := make([]shardservice.Param, len(args))
 		for i, value := range args {
 			var err error
-			params[i], err = postgresWriteParam(value, p.ParamKind(i) == driver.ParamDocument)
+			params[i], err = postgresWriteParamInto(value, p.ParamKind(i) == driver.ParamDocument, &txParamBuf)
 			if err != nil {
 				return nil, err
 			}
@@ -570,10 +571,11 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.flag.Canceled() {
 		return nil, query.ErrCanceled
 	}
+	s.paramTextBuf = s.paramTextBuf[:0]
 	params := make([]shardservice.Param, len(args))
 	for i, value := range args {
 		var err error
-		params[i], err = postgresWriteParam(value, p.ParamKind(i) == driver.ParamDocument)
+		params[i], err = postgresWriteParamInto(value, p.ParamKind(i) == driver.ParamDocument, &s.paramTextBuf)
 		if err != nil {
 			return nil, err
 		}
@@ -643,7 +645,25 @@ func postgresDMLParameterTypes(
 	return parameterTypes
 }
 
+func formatReturningDocID(i int) string {
+	if i >= 0 && i < 100_000_000 {
+		var buf [8]byte
+		v := i
+		for pos := 7; pos >= 0; pos-- {
+			buf[pos] = byte('0' + v%10)
+			v /= 10
+		}
+		return string(buf[:])
+	}
+	return fmt.Sprintf("%08d", i)
+}
+
 func postgresWriteParam(value any, document bool) (shardservice.Param, error) {
+	var buf []byte
+	return postgresWriteParamInto(value, document, &buf)
+}
+
+func postgresWriteParamInto(value any, document bool, textBuf *[]byte) (shardservice.Param, error) {
 	switch v := value.(type) {
 	case *string:
 		value = postgresParameterValue(v)
@@ -669,9 +689,15 @@ func postgresWriteParam(value any, document bool) (shardservice.Param, error) {
 	case []byte:
 		param = shardservice.StringBytesParam(v)
 	case int64:
-		param = shardservice.NumberParam(strconv.FormatInt(v, 10))
+		start := len(*textBuf)
+		*textBuf = strconv.AppendInt(*textBuf, v, 10)
+		end := len(*textBuf)
+		param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
 	case float64:
-		param = shardservice.NumberParam(strconv.FormatFloat(v, 'g', -1, 64))
+		start := len(*textBuf)
+		*textBuf = strconv.AppendFloat(*textBuf, v, 'g', -1, 64)
+		end := len(*textBuf)
+		param = shardservice.NumberBytesParam((*textBuf)[start:end:end])
 	case query.Number:
 		param = shardservice.NumberParam(string(v))
 	default:

@@ -8,6 +8,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 var ErrRetainedPruneCertificate = errors.New("gateway: invalid retained prune certificate")
@@ -101,8 +102,13 @@ func DistributionManifestDigest(manifest *distribution.Manifest) ([sha256.Size]b
 	}
 	hash := sha256.New()
 	_, _ = hash.Write(manifestDigestDomain)
-	writeRetainedPruneString(hash, string(manifest.Distribution()))
 	var scalar [8]byte
+	writeString := func(value string) {
+		binary.LittleEndian.PutUint64(scalar[:], uint64(len(value)))
+		_, _ = hash.Write(scalar[:])
+		_, _ = hash.Write(byteview.Bytes(value))
+	}
+	writeString(string(manifest.Distribution()))
 	binary.LittleEndian.PutUint64(scalar[:], uint64(manifest.Version()))
 	_, _ = hash.Write(scalar[:])
 	binary.LittleEndian.PutUint64(scalar[:], uint64(manifest.ShardCount()))
@@ -112,7 +118,7 @@ func DistributionManifestDigest(manifest *distribution.Manifest) ([sha256.Size]b
 		if !ok || !shard.Range.Valid() {
 			return [sha256.Size]byte{}, ErrRetainedPruneCertificate
 		}
-		writeRetainedPruneString(hash, string(shard.ID))
+		writeString(string(shard.ID))
 		binary.LittleEndian.PutUint64(scalar[:], uint64(shard.AllocationGeneration))
 		_, _ = hash.Write(scalar[:])
 		binary.LittleEndian.PutUint64(scalar[:], uint64(shard.Epoch))
@@ -120,26 +126,20 @@ func DistributionManifestDigest(manifest *distribution.Manifest) ([sha256.Size]b
 		_, _ = hash.Write(shard.Range.Start[:])
 		_, _ = hash.Write(shard.Range.End.Point[:])
 		if shard.Range.End.Max {
-			_, _ = hash.Write([]byte{1})
+			scalar[0] = 1
 		} else {
-			_, _ = hash.Write([]byte{0})
+			scalar[0] = 0
 		}
+		_, _ = hash.Write(scalar[:1])
 		binary.LittleEndian.PutUint64(scalar[:], uint64(len(shard.Leaders)))
 		_, _ = hash.Write(scalar[:])
 		for _, leader := range shard.Leaders {
-			writeRetainedPruneString(hash, string(leader))
+			writeString(string(leader))
 		}
 	}
 	var result [sha256.Size]byte
 	hash.Sum(result[:0])
 	return result, nil
-}
-
-func writeRetainedPruneString(hash interface{ Write([]byte) (int, error) }, value string) {
-	var size [8]byte
-	binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-	_, _ = hash.Write(size[:])
-	_, _ = hash.Write([]byte(value))
 }
 
 func RetainedRangeLineageDigest(
@@ -153,11 +153,11 @@ func RetainedRangeLineageDigest(
 	_, _ = hash.Write(targetManifest[:])
 	_, _ = hash.Write(retained.Start[:])
 	_, _ = hash.Write(retained.End.Point[:])
+	var flag [1]byte
 	if retained.End.Max {
-		_, _ = hash.Write([]byte{1})
-	} else {
-		_, _ = hash.Write([]byte{0})
+		flag[0] = 1
 	}
+	_, _ = hash.Write(flag[:])
 	var result [sha256.Size]byte
 	hash.Sum(result[:0])
 	return result
