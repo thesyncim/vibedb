@@ -160,7 +160,7 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 					return 0, err
 				}
 			} else {
-				arm.condition, err = r.compileCasePredicate(s, authored.Predicate)
+				arm.condition, err = r.compileCasePredicate(s, authored.Predicate, false)
 				if err != nil {
 					return 0, err
 				}
@@ -496,6 +496,8 @@ func scalarASTCaseDomain(s *Statement, expr *sqlast.ScalarExpr) scalarCaseDomain
 			candidate = merged
 		}
 		return candidate
+	case sqlast.ScalarPredicate:
+		return caseDomainBoolean
 	default:
 		return caseDomainDynamic
 	}
@@ -564,7 +566,7 @@ func (r *statementScalar) probeCasePredicate(
 ) (err error) {
 	mark := r.caseCompileMark()
 	defer r.rewindCaseCompile(mark)
-	_, err = r.compileCasePredicate(s, expr)
+	_, err = r.compileCasePredicate(s, expr, false)
 	if err == nil {
 		r.recordCaseSemanticDependencies(mark.dependencies)
 	}
@@ -716,7 +718,27 @@ func (r *statementScalar) compileCaseRange(
 	return statementScalarRange{start: start, end: int32(len(r.nodes)), root: root}, nil
 }
 
-func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) (int32, error) {
+func (r *statementScalar) compileScalarPredicate(s *Statement, expr *sqlast.ScalarExpr) (int32, error) {
+	pred := expr.Predicate()
+	if pred == nil {
+		return 0, fmt.Errorf("query: scalar predicate has no predicate expression")
+	}
+	root := int32(len(r.nodes))
+	r.nodes = append(r.nodes, statementScalarNode{
+		kind: statementScalarPredicateNode, left: -1, right: -1,
+		dependency: -1, caseIndex: -1, conditionalIndex: -1, skip: -1,
+		pos: expr.Pos,
+	})
+	predIdx, err := r.compileCasePredicate(s, pred, true)
+	if err != nil {
+		return 0, err
+	}
+	r.nodes[root].left = predIdx
+	r.nodes[root].skip = int32(len(r.nodes))
+	return root, nil
+}
+
+func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, allowLike bool) (int32, error) {
 	if expr == nil {
 		return 0, fmt.Errorf("query: nil searched CASE predicate")
 	}
@@ -731,7 +753,7 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			return 0, fmt.Errorf("query: malformed searched CASE boolean predicate")
 		}
 		for _, kid := range expr.Kids {
-			index, err := r.compileCasePredicate(s, kid)
+			index, err := r.compileCasePredicate(s, kid, allowLike)
 			if err != nil {
 				return 0, err
 			}
@@ -773,13 +795,85 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 				s.text, expr.Pos, "searched CASE comparison has irreconcilable static SQL types",
 			)
 		}
-	case sqlast.ExprIsNull:
+	case sqlast.ExprIsNull, sqlast.ExprIsMissing:
 		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
 		}
 		node.left, node.end = left, int32(len(r.nodes))
+	case sqlast.ExprIn:
+		if expr.Subquery != nil {
+			return 0, sqlast.NewFeatureNotSupportedError(
+				s.text, expr.Pos, "subqueries in scalar IN predicates require a correlated scalar-subquery stage",
+			)
+		}
+		node.start = int32(len(r.nodes))
+		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		if err != nil {
+			return 0, err
+		}
+		node.left = left
+		node.leftDom = r.nodeDomain(left)
+		for i := range expr.List {
+			item := r.compileCaseOperand(expr.List[i])
+			if caseDomainsConflict(node.leftDom, r.nodeDomain(item)) {
+				return 0, sqlast.NewFeatureNotSupportedError(
+					s.text, expr.Pos, "IN comparison has irreconcilable static SQL types",
+				)
+			}
+			node.kids = append(node.kids, item)
+		}
+		node.end = int32(len(r.nodes))
+	case sqlast.ExprBetween:
+		if len(expr.List) != 2 {
+			return 0, fmt.Errorf("query: malformed BETWEEN predicate with %d bounds", len(expr.List))
+		}
+		node.start = int32(len(r.nodes))
+		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		if err != nil {
+			return 0, err
+		}
+		low := r.compileCaseOperand(expr.List[0])
+		high := r.compileCaseOperand(expr.List[1])
+		node.left = left
+		node.leftDom = r.nodeDomain(left)
+		if caseDomainsConflict(node.leftDom, r.nodeDomain(low)) ||
+			caseDomainsConflict(node.leftDom, r.nodeDomain(high)) {
+			return 0, sqlast.NewFeatureNotSupportedError(
+				s.text, expr.Pos, "BETWEEN comparison has irreconcilable static SQL types",
+			)
+		}
+		node.kids = append(node.kids, low, high)
+		node.end = int32(len(r.nodes))
+	case sqlast.ExprLike:
+		if !allowLike {
+			return 0, sqlast.NewFeatureNotSupportedError(
+				s.text, expr.Pos,
+				"this searched CASE predicate is not executable yet; use boolean comparisons, IS NULL, AND, OR, or NOT",
+			)
+		}
+		node.start = int32(len(r.nodes))
+		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		if err != nil {
+			return 0, err
+		}
+		node.left = left
+		node.right = r.compileCaseOperand(expr.Value)
+		node.insensitive = expr.Insensitive
+		node.end = int32(len(r.nodes))
+		node.leftDom, node.rightDom = r.nodeDomain(node.left), r.nodeDomain(node.right)
+		if caseDomainsConflict(node.leftDom, caseDomainText) ||
+			caseDomainsConflict(node.rightDom, caseDomainText) {
+			return 0, sqlast.NewFeatureNotSupportedError(
+				s.text, expr.Pos, "LIKE predicate requires string operands",
+			)
+		}
+		if expr.Value.Kind == sqlast.OperandString {
+			if err := validateLikePattern(expr.Value.Text); err != nil {
+				return 0, fmt.Errorf("query: invalid LIKE pattern: %w", err)
+			}
+		}
 	case sqlast.ExprScalarCompare:
 		node.start = int32(len(r.nodes))
 		left, err := r.compileExpr(s, expr.ScalarLeft)
@@ -994,6 +1088,86 @@ func (r *statementScalar) evalCasePredicate(
 	switch node.kind {
 	case sqlast.ExprIsNull, sqlast.ExprScalarIsNull:
 		value = boolTri(left.value.kind == kindNull)
+	case sqlast.ExprIsMissing:
+		value = boolTri(left.direct && left.cell.flag == cellMissing)
+	case sqlast.ExprIn:
+		if left.value.kind == kindNull {
+			if len(node.kids) == 0 {
+				value = triFalse
+			} else {
+				value = triUnknown
+			}
+		} else {
+			hasNull := false
+			matched := false
+			for _, kid := range node.kids {
+				right := r.values[kid]
+				if right.value.kind == kindNull {
+					hasNull = true
+					continue
+				}
+				if err := scalarCaseComparable(
+					left, node.leftDom, right, r.nodeDomain(kid), node.pos,
+				); err != nil {
+					return triFalse, err
+				}
+				if compareScalar(left.value, right.value) == 0 {
+					matched = true
+					break
+				}
+			}
+			switch {
+			case matched:
+				value = triTrue
+			case hasNull:
+				value = triUnknown
+			default:
+				value = triFalse
+			}
+		}
+	case sqlast.ExprBetween:
+		low := r.values[node.kids[0]]
+		high := r.values[node.kids[1]]
+		ge := triUnknown
+		if left.value.kind != kindNull && low.value.kind != kindNull {
+			if err := scalarCaseComparable(
+				left, node.leftDom, low, r.nodeDomain(node.kids[0]), node.pos,
+			); err != nil {
+				return triFalse, err
+			}
+			ge = boolTri(compareScalar(left.value, low.value) >= 0)
+		}
+		le := triUnknown
+		if left.value.kind != kindNull && high.value.kind != kindNull {
+			if err := scalarCaseComparable(
+				left, node.leftDom, high, r.nodeDomain(node.kids[1]), node.pos,
+			); err != nil {
+				return triFalse, err
+			}
+			le = boolTri(compareScalar(left.value, high.value) <= 0)
+		}
+		switch {
+		case ge == triFalse || le == triFalse:
+			value = triFalse
+		case ge == triTrue && le == triTrue:
+			value = triTrue
+		default:
+			value = triUnknown
+		}
+	case sqlast.ExprLike:
+		right := r.values[node.right]
+		if left.value.kind == kindNull || right.value.kind == kindNull {
+			value = triUnknown
+		} else if right.value.kind != kindString {
+			return triFalse, &ScalarTypeError{
+				Pos: node.pos, Operation: "LIKE pattern",
+				Left: valueTypeOfScalar(right.value), Right: TypeString,
+			}
+		} else if err := validateLikePattern(right.value.sval); err != nil {
+			return triFalse, fmt.Errorf("query: invalid LIKE pattern: %w", err)
+		} else {
+			value = boolTri(left.value.kind == kindString && likeMatch(right.value.sval, left.value.sval, node.insensitive))
+		}
 	case sqlast.ExprScalarTruth:
 		if left.value.kind == kindNull {
 			value = triUnknown
@@ -1170,6 +1344,8 @@ func (r *statementScalar) nodeDomain(root int32) scalarCaseDomain {
 		return r.conditionals[node.conditionalIndex].domain
 	case statementScalarScore:
 		return caseDomainNumeric
+	case statementScalarPredicateNode:
+		return caseDomainBoolean
 	default:
 		return caseDomainDynamic
 	}

@@ -540,6 +540,10 @@ func dumpScalar(b *strings.Builder, e *ScalarExpr) {
 			dumpScalar(b, e.Else)
 		}
 		b.WriteString(" end")
+	case ScalarPredicate:
+		b.WriteString("pred(")
+		dumpExpr(b, e.Predicate())
+		b.WriteByte(')')
 	default:
 		fmt.Fprintf(b, "scalar-kind(%d)", e.Kind)
 	}

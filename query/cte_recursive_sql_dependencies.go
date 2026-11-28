@@ -201,6 +201,11 @@ func prepareRecursiveSQLCommonTypes(
 		if !resolved.active {
 			continue
 		}
+		if resolved.kind == setSQLDynamicType && canWidenDynamicSetSQL(left, right) {
+			definition.schema[column].Type = TypeAny
+			definition.schema[column].Representation = OutputJSON
+			continue
+		}
 		if resolved.kind == setSQLConflictingType ||
 			resolved.kind == setSQLDynamicType {
 			return nil, nil, setSQLCommonTypeError(

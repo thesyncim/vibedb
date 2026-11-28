@@ -73,6 +73,7 @@ const (
 	// Appended last so existing node numbering never shifts.
 	statementScalarScore
 	statementScalarFunc
+	statementScalarPredicateNode
 )
 
 type statementScalarNode struct {
@@ -108,6 +109,7 @@ type statementScalarPredicate struct {
 	kids        []int32
 	negated     bool
 	pathCompare bool
+	insensitive bool
 	pos         int
 	start       int32
 	end         int32
@@ -706,6 +708,8 @@ func (r *statementScalar) compileExpr(s *Statement, expr *sqlast.ScalarExpr) (in
 			kind: statementScalarFunc, dependency: -1, left: -1, right: -1,
 			pos: expr.Pos, funcName: expr.Value.Text, funcArgs: argNodes,
 		})
+	case sqlast.ScalarPredicate:
+		return r.compileScalarPredicate(s, expr)
 	default:
 		return 0, fmt.Errorf("query: invalid scalar expression kind %d", expr.Kind)
 	}
@@ -1046,6 +1050,8 @@ func (r *statementScalar) nodeType(root int32) ValueType {
 		return TypeNumber
 	case statementScalarFunc:
 		return builtinScalarFuncValueType(node.funcName)
+	case statementScalarPredicateNode:
+		return TypeBool
 	default:
 		return TypeAny
 	}
@@ -1098,6 +1104,8 @@ func (r *statementScalar) nodeRepresentation(root int32) OutputRepresentation {
 		return OutputSQLNumber
 	case statementScalarFunc:
 		return builtinScalarFuncRepresentation(node.funcName)
+	case statementScalarPredicateNode:
+		return OutputSQLBool
 	default:
 		return OutputJSON
 	}
@@ -1239,6 +1247,26 @@ func (r *statementScalar) evalNodes(
 			}
 			if node.skip <= int32(i) || int(node.skip) > end {
 				return fmt.Errorf("query: malformed scalar CASE program range")
+			}
+			i = int(node.skip) - 1
+		case statementScalarPredicateNode:
+			truth, err := r.evalCasePredicate(
+				result, row, node.left, arena, budget,
+				intermediate, intermediateCharge, cancel,
+			)
+			if err != nil {
+				return err
+			}
+			switch truth {
+			case triTrue:
+				value = statementScalarValue{value: scalar{kind: kindBool, bval: true}}
+			case triFalse:
+				value = statementScalarValue{value: scalar{kind: kindBool, bval: false}}
+			default:
+				value = statementScalarValue{value: scalar{kind: kindNull}}
+			}
+			if node.skip <= int32(i) || int(node.skip) > end {
+				return fmt.Errorf("query: malformed scalar predicate program range")
 			}
 			i = int(node.skip) - 1
 		}

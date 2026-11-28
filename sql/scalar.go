@@ -25,6 +25,11 @@ const (
 	// ScalarFunc is a built-in PostgreSQL scalar function call (LOWER, UPPER,
 	// LENGTH, ABS, ROUND, NOW, GEN_RANDOM_UUID, JSONB_TYPEOF, etc.).
 	ScalarFunc
+	// ScalarPredicate evaluates a SQL three-valued boolean predicate (*Expr) as
+	// a scalar value (true, false, or NULL for UNKNOWN). Its predicate is stored
+	// in Whens[0].Predicate so ScalarExpr keeps its 136-byte footprint and
+	// zero-alloc arena storage.
+	ScalarPredicate
 )
 
 // ScalarOp is an arithmetic, sign, concatenation, or conditional operation.
@@ -97,6 +102,15 @@ type ScalarExpr struct {
 	// owns exactly one of Predicate (searched) and Match (simple).
 	Whens []ScalarWhen
 	Else  *ScalarExpr
+}
+
+// Predicate returns the wrapped boolean predicate for a ScalarPredicate node,
+// or nil for any other kind.
+func (e *ScalarExpr) Predicate() *Expr {
+	if e == nil || e.Kind != ScalarPredicate || len(e.Whens) == 0 {
+		return nil
+	}
+	return e.Whens[0].Predicate
 }
 
 // ScalarWhen is one ordered CASE arm. Predicate retains SQL three-valued

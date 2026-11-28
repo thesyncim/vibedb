@@ -915,6 +915,26 @@ func mergeSetSQLKinds(left, right setSQLResolvedKind) setSQLResolvedKind {
 	return setSQLConflictingType
 }
 
+func canWidenDynamicSetSQL(left, right setSQLResolvedColumn) bool {
+	leftDynamic := left.kind == setSQLDynamicType && !left.active
+	rightDynamic := right.kind == setSQLDynamicType && !right.active
+	if !leftDynamic && !rightDynamic {
+		return false
+	}
+	if left.kind == setSQLConflictingType || right.kind == setSQLConflictingType {
+		return false
+	}
+	if left.kind == setSQLDynamicType && left.active ||
+		right.kind == setSQLDynamicType && right.active {
+		return false
+	}
+	if left.active && left.unknown&setSQLUnknownParameter != 0 ||
+		right.active && right.unknown&setSQLUnknownParameter != 0 {
+		return false
+	}
+	return true
+}
+
 func (r *statementSetSQL) resolveSetSQLBinary(
 	left, right setSQLLowered,
 	operation sqlast.SetOperation,
@@ -937,6 +957,14 @@ func (r *statementSetSQL) resolveSetSQLBinary(
 			result.active = true
 		}
 		if !result.active {
+			resolved[column] = result
+			continue
+		}
+		if result.kind == setSQLDynamicType && canWidenDynamicSetSQL(leftColumn, rightColumn) {
+			result.representation = OutputJSON
+			result.active = false
+			left.schema[column].Type = TypeAny
+			left.schema[column].Representation = OutputJSON
 			resolved[column] = result
 			continue
 		}
