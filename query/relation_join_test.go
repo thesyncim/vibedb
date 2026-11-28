@@ -837,3 +837,127 @@ func BenchmarkRelationJoinWarmed(b *testing.B) {
 		})
 	}
 }
+
+func TestRelationJoinSinglePassPairBufferBoundedByIntermediateBudget(t *testing.T) {
+	const sideRows = 200
+	db := &store.Database{}
+	aColl, err := db.CreateCollection("a", store.Options{ChunkDocuments: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bColl, err := db.CreateCollection("b", store.Options{ChunkDocuments: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < sideRows; i++ {
+		if _, err := aColl.Put(fmt.Sprintf("a-%d", i), []byte(fmt.Sprintf(`{"id":%d}`, i))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bColl.Put(fmt.Sprintf("b-%d", i), []byte(fmt.Sprintf(`{"id":%d}`, i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := db.Snapshot()
+	statement, err := PrepareStatement(`SELECT a.id, b.id FROM a CROSS JOIN b`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer statement.Release()
+
+	// Allow both 200-row operands to materialize, but cap the 40,000-pair cross
+	// product output well below full fan-out while JoinPairBytes is unlimited.
+	operandAllowance := relationSpoolRetainedBytes(sideRows, 1, sideRows*16) * 2
+	outputAllowance := relationSpoolRetainedBytes(16, 2, 0)
+	exec := Exec{
+		Options: ExecOptions{
+			JoinPairBytes:     -1,
+			IntermediateBytes: operandAllowance + outputAllowance + 64<<10,
+		},
+	}
+	_, err = statement.RunInto(&exec, FromDatabase(snap, statement.Collection()), nil)
+	var budgetErr *IntermediateBudgetError
+	if !errors.As(err, &budgetErr) {
+		t.Fatalf("error = %T %v, want *IntermediateBudgetError", err, err)
+	}
+	join := statement.relationJoin()
+	if cap(join.pairLeft) >= sideRows*sideRows/4 {
+		t.Fatalf("walkStage grew pairLeft cap=%d despite tight IntermediateBytes (want early abort)", cap(join.pairLeft))
+	}
+	if len(join.pairLeft) != 0 || len(join.pairRight) != 0 {
+		t.Fatalf("failed execution left non-empty pair buffers left=%d right=%d",
+			len(join.pairLeft), len(join.pairRight))
+	}
+}
+
+func BenchmarkRelationJoinSinglePass(b *testing.B) {
+	const (
+		leftRows  = 1000
+		rightRows = 1000
+	)
+	db := &store.Database{}
+	leftColl, err := db.CreateCollection("left_tbl", store.Options{ChunkDocuments: 64})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < leftRows; i++ {
+		doc := fmt.Sprintf(
+			`{"id":%d,"k":%d,"zone":"z%d","score":%d,"label":"left-%04d"}`,
+			i, i%250, i%4, i%100, i,
+		)
+		if _, err := leftColl.Put(fmt.Sprintf("l-%d", i), []byte(doc)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	rightColl, err := db.CreateCollection("right_tbl", store.Options{ChunkDocuments: 64})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < rightRows; i++ {
+		doc := fmt.Sprintf(
+			`{"id":%d,"k":%d,"zone":"z%d","score":%d,"keep":%t,"label":"right-%04d"}`,
+			i, i%250, i%4, (i*3)%100, i%2 == 0, i,
+		)
+		if _, err := rightColl.Put(fmt.Sprintf("r-%d", i), []byte(doc)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	snap := db.Snapshot()
+	for _, shape := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			"hash_residual",
+			`SELECT l.id, r.id FROM left_tbl l JOIN right_tbl r ON l.k = r.k AND l.zone = r.zone AND r.keep = TRUE AND l.score <= r.score`,
+		},
+		{
+			"full_using",
+			`SELECT k, l.label, r.label FROM left_tbl l FULL JOIN right_tbl r USING (k)`,
+		},
+		{
+			"right_residual",
+			`SELECT l.id, r.id FROM left_tbl l RIGHT JOIN right_tbl r ON l.k = r.k AND l.score <= r.score`,
+		},
+	} {
+		b.Run(shape.name, func(b *testing.B) {
+			statement, err := PrepareStatement(shape.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer statement.Release()
+			source := FromDatabase(snap, statement.Collection())
+			exec := Exec{Options: ExecOptions{IntermediateBytes: -1, JoinPairBytes: -1}}
+			if _, err := statement.RunInto(&exec, source, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := statement.RunInto(&exec, source, nil); err != nil {
+					b.Fatal(err)
+				}
+				sqlSink += exec.Result.RowCount
+			}
+		})
+	}
+}

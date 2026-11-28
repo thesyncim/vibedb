@@ -76,6 +76,75 @@ func TestRelationSpoolPublicationExactlyMatchesSizingPass(t *testing.T) {
 	}
 }
 
+func TestRelationSpoolSinglePassControlCharsEmptyAndTightBudget(t *testing.T) {
+	t.Run("empty cursor", func(t *testing.T) {
+		result := Result{Columns: make([]ResultColumn, 2), RowCount: 0}
+		stmt := Statement{outputs: 2}
+		var frame statementFrame
+		if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+			t.Fatal(err)
+		}
+		var spool relationSpool
+		charge, err := spool.materialize(stmt.cursor(&result), 2, &frame, nil, "empty spool")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer frame.intermediate.release(charge)
+		if spool.rows != 0 || len(spool.data) != 0 || spool.plannedData != 0 {
+			t.Fatalf("empty spool rows=%d data=%d planned=%d", spool.rows, len(spool.data), spool.plannedData)
+		}
+	})
+
+	t.Run("control chars and tight budget", func(t *testing.T) {
+		text := "\x00\x01\x1f\b\f\n\r\t\"\\"
+		result := Result{
+			Columns: []ResultColumn{
+				{Cells: []Cell{{kind: TypeString, text: text}}},
+			},
+			RowCount: 1,
+		}
+		stmt := Statement{outputs: 1}
+		var frame statementFrame
+		if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+			t.Fatal(err)
+		}
+		var spool relationSpool
+		exactCharge, err := spool.materialize(stmt.cursor(&result), 1, &frame, nil, "ctrl spool")
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame.intermediate.release(exactCharge)
+		wantRaw := `"\u0000\u0001\u001f\b\f\n\r\t\"\\"`
+		if got := string(spool.columns[0][0].raw); got != wantRaw {
+			t.Fatalf("raw = %q, want %q", got, wantRaw)
+		}
+		if got := spool.columns[0][0].sval; got != text {
+			t.Fatalf("sval = %q, want %q", got, text)
+		}
+		if len(spool.data) != spool.plannedData {
+			t.Fatalf("len(data)=%d != plannedData=%d", len(spool.data), spool.plannedData)
+		}
+
+		var tightFrame statementFrame
+		if err := tightFrame.begin(ExecOptions{IntermediateBytes: exactCharge - 1}); err != nil {
+			t.Fatal(err)
+		}
+		var rejected relationSpool
+		_, err = rejected.materialize(stmt.cursor(&result), 1, &tightFrame, nil, "ctrl spool")
+		var budgetErr *IntermediateBudgetError
+		if !errors.As(err, &budgetErr) {
+			t.Fatalf("tight budget err = %v, want *IntermediateBudgetError", err)
+		}
+		if cap(rejected.columns) != 0 || cap(rejected.data) != 0 || rejected.rows != 0 {
+			t.Fatalf("rejected spool retained cap columns=%d data=%d rows=%d",
+				cap(rejected.columns), cap(rejected.data), rejected.rows)
+		}
+		if tightFrame.intermediate.used != 0 {
+			t.Fatalf("rejected spool leaked budget used=%d", tightFrame.intermediate.used)
+		}
+	})
+}
+
 func TestRelationSpoolPublicationRefusesUnmeasuredGrowth(t *testing.T) {
 	var spool relationSpool
 	if err := spool.begin(1, 1, 1); err != nil {
@@ -431,6 +500,139 @@ func TestSQLRelationSpoolWarmExecutionIsAllocationFree(t *testing.T) {
 	if got := testing.AllocsPerRun(100, run); got != 0 {
 		t.Fatalf("warmed relation spool execution allocated %.1f times, want 0", got)
 	}
+}
+
+func TestRelationSpoolSinglePassHintBounds(t *testing.T) {
+	t.Run("limit scales dataHint proportionally", func(t *testing.T) {
+		const rowCount = 10000
+		cells := make([]Cell, rowCount)
+		for i := range cells {
+			cells[i] = Cell{kind: TypeString, text: "abc", raw: []byte(`"abc"`)}
+		}
+		res := Result{
+			Columns:         []ResultColumn{{Cells: cells}},
+			RowCount:        rowCount,
+			resultBytesUsed: 2_000_000,
+		}
+		stmt := Statement{outputs: 1}
+		cur := stmt.cursor(&res)
+		cur.left = 1 // LIMIT 1
+
+		var frame statementFrame
+		if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+			t.Fatal(err)
+		}
+		var spool relationSpool
+		charge, err := spool.materialize(cur, 1, &frame, nil, "limit hint spool")
+		if err != nil {
+			t.Fatalf("materialize: %v", err)
+		}
+		frame.intermediate.release(charge)
+		if spool.rows != 1 {
+			t.Fatalf("rows = %d, want 1", spool.rows)
+		}
+		if cap(spool.data) > 4096 {
+			t.Fatalf("LIMIT 1 over-allocated data cap=%d (resultBytesUsed=%d)", cap(spool.data), res.resultBytesUsed)
+		}
+		if cap(spool.columns[0]) > 4 {
+			t.Fatalf("LIMIT 1 over-allocated column cap=%d", cap(spool.columns[0]))
+		}
+	})
+
+	t.Run("having active avoids pre-allocating rejected rows", func(t *testing.T) {
+		const rowCount = 5000
+		idCells := make([]Cell, rowCount)
+		cntCells := make([]Cell, rowCount)
+		for i := range idCells {
+			idCells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i), raw: []byte("1")}
+			cntCells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: 1, raw: []byte("1")}
+		}
+		res := Result{
+			Columns:         []ResultColumn{{Cells: idCells}, {Cells: cntCells}},
+			RowCount:        rowCount,
+			resultBytesUsed: 1_000_000,
+		}
+		stmt, err := PrepareStatement(`SELECT id FROM docs GROUP BY id HAVING COUNT(*) < 0`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Release()
+		if !stmt.having.active {
+			t.Fatal("expected stmt.having.active to be true")
+		}
+		cur := stmt.cursor(&res)
+
+		var frame statementFrame
+		if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+			t.Fatal(err)
+		}
+		var spool relationSpool
+		charge, err := spool.materialize(cur, 1, &frame, nil, "having hint spool")
+		if err != nil {
+			t.Fatalf("materialize: %v", err)
+		}
+		frame.intermediate.release(charge)
+		if spool.rows != 0 {
+			t.Fatalf("rows = %d, want 0", spool.rows)
+		}
+		if cap(spool.columns[0]) != 0 || cap(spool.data) != 0 {
+			t.Fatalf("0-row HAVING pre-allocated columns=%d data=%d, want 0/0",
+				cap(spool.columns[0]), cap(spool.data))
+		}
+	})
+
+	t.Run("tight budget clamps dataHint after rowHintBytes", func(t *testing.T) {
+		const rowCount = 100
+		cells := make([]Cell, rowCount)
+		for i := range cells {
+			cells[i] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(i), raw: []byte("1")}
+		}
+		res := Result{
+			Columns:         []ResultColumn{{Cells: cells}},
+			RowCount:        rowCount,
+			resultBytesUsed: 100_000,
+		}
+		stmt := Statement{outputs: 1}
+		cur := stmt.cursor(&res)
+		cur.left = 2
+
+		// Budget fits column headers + 2 rows + 16 bytes payload.
+		limit := relationSpoolRetainedBytes(2, 1, 16)
+		var frame statementFrame
+		if err := frame.begin(ExecOptions{IntermediateBytes: limit}); err != nil {
+			t.Fatal(err)
+		}
+		var spool relationSpool
+		charge, err := spool.materialize(cur, 1, &frame, nil, "tight data hint")
+		if err != nil {
+			t.Fatalf("materialize: %v", err)
+		}
+		frame.intermediate.release(charge)
+		if cap(spool.data) > 16 {
+			t.Fatalf("data cap=%d exceeded remaining payload budget 16", cap(spool.data))
+		}
+	})
+
+	t.Run("zero columns allocates no data", func(t *testing.T) {
+		res := Result{
+			RowCount:        100,
+			resultBytesUsed: 100_000,
+		}
+		stmt := Statement{outputs: 0}
+		var frame statementFrame
+		if err := frame.begin(ExecOptions{IntermediateBytes: -1}); err != nil {
+			t.Fatal(err)
+		}
+		var spool relationSpool
+		charge, err := spool.materialize(stmt.cursor(&res), 0, &frame, nil, "zero col")
+		if err != nil {
+			t.Fatalf("materialize: %v", err)
+		}
+		frame.intermediate.release(charge)
+		if cap(spool.data) != 0 {
+			t.Fatalf("zero-column spool allocated data cap=%d, want 0", cap(spool.data))
+		}
+	})
 }
 
 func buildRelationSpoolForTest(t testing.TB, rows [][]string) relationSpool {

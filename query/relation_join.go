@@ -31,11 +31,13 @@ type statementRelationJoin struct {
 	activeBytes [2]int64
 	final       *relationSpool
 
-	buckets  []int32
-	next     []int32
-	hashes   []uint64
-	matched  []uint32
-	keyKinds []uint8
+	buckets   []int32
+	next      []int32
+	hashes    []uint64
+	matched   []uint32
+	pairLeft  []int32
+	pairRight []int32
+	keyKinds  []uint8
 	epoch    uint32
 	seed     maphash.Seed
 	seeded   bool
@@ -811,6 +813,9 @@ func (j *statementRelationJoin) runStage(
 		buildRows = left.rows
 		buildRight = false
 	}
+	if left.rows > math.MaxInt32 || right.rows > math.MaxInt32 {
+		return 0, 0, false, fmt.Errorf("query: generalized join operand row count overflows int32")
+	}
 	baseBytes, err := j.prepareStageWorkspace(
 		stage, left, right, buildRows, buildRight, pairLimit, options.Cancel,
 	)
@@ -820,8 +825,8 @@ func (j *statementRelationJoin) runStage(
 	hashed = len(stage.keys) != 0
 	var payload int64
 	pairs, err = j.walkStage(
-		stage, left, right, nil, args, options.Cancel,
-		pairLimit, baseBytes, &payload,
+		stage, left, right, args, options.Cancel,
+		pairLimit, baseBytes, frame.intermediate.limit, frame.intermediate.used, &payload,
 	)
 	if err != nil {
 		return 0, 0, hashed, err
@@ -845,19 +850,20 @@ func (j *statementRelationJoin) runStage(
 		frame.intermediate.release(charge)
 		return 0, 0, hashed, err
 	}
-	filled, err := j.walkStage(
-		stage, left, right, out, args, options.Cancel,
-		pairLimit, baseBytes, nil,
-	)
-	if err != nil || filled != pairs {
-		out.reset()
-		frame.intermediate.release(charge)
-		if err != nil {
+	for row := 0; row < pairs; row++ {
+		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
+			out.reset()
+			frame.intermediate.release(charge)
 			return 0, 0, hashed, err
 		}
-		return 0, 0, hashed, fmt.Errorf(
-			"query: generalized join changed between sizing and publication",
-		)
+		if err := j.writePair(
+			stage, left, right, out, row,
+			int(j.pairLeft[row]), int(j.pairRight[row]),
+		); err != nil {
+			out.reset()
+			frame.intermediate.release(charge)
+			return 0, 0, hashed, err
+		}
 	}
 	return charge, pairs, hashed, nil
 }
@@ -1252,33 +1258,53 @@ func (j *statementRelationJoin) keysMatch(
 func (j *statementRelationJoin) walkStage(
 	stage *relationJoinStage,
 	left, right *relationSpool,
-	out *relationSpool,
 	args []any,
 	cancel *CancelFlag,
 	pairLimit int64,
 	baseBytes int64,
+	intermediateLimit int64,
+	intermediateUsed int64,
 	payload *int64,
 ) (int, error) {
+	j.pairLeft = j.pairLeft[:0]
+	j.pairRight = j.pairRight[:0]
 	pairs := 0
+	hasUsing := len(stage.using) != 0 && payload != nil
 	emit := func(lrow, rrow int) error {
 		next, err := relationJoinNextPair(baseBytes, pairs, pairLimit)
 		if err != nil {
 			return err
 		}
-		if out != nil {
-			if err := j.writePair(stage, left, right, out, pairs, lrow, rrow); err != nil {
-				return err
-			}
-		} else if payload != nil {
+		nextPayload := int64(0)
+		if payload != nil {
+			nextPayload = *payload
+		}
+		if hasUsing {
 			for i := range stage.using {
 				value, err := j.usingValue(stage, left, right, i, lrow, rrow)
 				if err != nil {
 					return err
 				}
 				if relationJoinOwnsDecodedText(value) {
-					*payload = saturatedBytes(*payload, int64(len(value.sval)))
+					nextPayload = saturatedBytes(nextPayload, int64(len(value.sval)))
 				}
 			}
+		}
+		if intermediateLimit >= 0 {
+			charge := relationSpoolRetainedBytes(next, stage.outputColumns, nextPayload)
+			required := saturatedBytes(intermediateUsed, charge)
+			if charge == math.MaxInt64 || required > intermediateLimit {
+				return &IntermediateBudgetError{
+					Resource: "generalized join relation",
+					Bytes:    required,
+					Limit:    intermediateLimit,
+				}
+			}
+		}
+		j.pairLeft = append(j.pairLeft, int32(lrow))
+		j.pairRight = append(j.pairRight, int32(rrow))
+		if payload != nil {
+			*payload = nextPayload
 		}
 		pairs = next
 		return nil
@@ -1367,7 +1393,7 @@ func (j *statementRelationJoin) walkStage(
 					continue
 				}
 				found = true
-				if stage.ref.Join == sqlast.JoinFull && out == nil {
+				if stage.ref.Join == sqlast.JoinFull {
 					j.matched[rrow] = j.epoch
 				}
 				if err := emit(lrow, rrow); err != nil {
@@ -1392,7 +1418,7 @@ func (j *statementRelationJoin) walkStage(
 						continue
 					}
 					found = true
-					if stage.ref.Join == sqlast.JoinFull && out == nil {
+					if stage.ref.Join == sqlast.JoinFull {
 						j.matched[at] = j.epoch
 					}
 					if err := emit(lrow, int(at)); err != nil {
@@ -1409,6 +1435,9 @@ func (j *statementRelationJoin) walkStage(
 	}
 	if stage.ref.Join == sqlast.JoinFull {
 		for rrow := 0; rrow < right.rows; rrow++ {
+			if err := cancellationCheckpoint(cancel, rrow); err != nil {
+				return pairs, err
+			}
 			if j.matched[rrow] == j.epoch {
 				continue
 			}
@@ -1865,6 +1894,8 @@ func (j *statementRelationJoin) releaseExecution(frame *statementFrame) {
 		frame.intermediate.release(j.activeBytes[i])
 		j.activeBytes[i] = 0
 	}
+	j.pairLeft = j.pairLeft[:0]
+	j.pairRight = j.pairRight[:0]
 	j.final = nil
 }
 
@@ -1893,6 +1924,8 @@ func (j *statementRelationJoin) discardExecution() {
 		j.spools[i].reset()
 		j.activeBytes[i] = 0
 	}
+	j.pairLeft = j.pairLeft[:0]
+	j.pairRight = j.pairRight[:0]
 	j.final = nil
 }
 

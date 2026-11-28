@@ -1,9 +1,14 @@
 package driver
 
 import (
+	"context"
 	stdsql "database/sql"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 func seedJoinTables(t *testing.T, db *stdsql.DB) {
@@ -376,5 +381,139 @@ func TestJoinMaterializationBudgetRejectsBeforeBuild(t *testing.T) {
 	}
 	if budget.used != 0 {
 		t.Fatalf("rejected budget used = %d, want 0", budget.used)
+	}
+}
+
+func TestMaterializeJoinRowsSinglePassAndBudgetAbort(t *testing.T) {
+	deps := []physicalDependency{
+		{name: "users", pos: 0},
+		{name: "orders", pos: 1},
+	}
+
+	t.Run("single pass", func(t *testing.T) {
+		c := &conn{}
+		passes := 0
+		rows := func(visit joinRowVisitor) error {
+			passes++
+			if err := visit("users", []byte("u1"), []byte(`{"id":"u1"}`)); err != nil {
+				return err
+			}
+			return visit("orders", []byte("o1"), []byte(`{"id":"o1","user_id":"u1"}`))
+		}
+		if _, err := c.materializeJoinRows(deps, "users", rows); err != nil {
+			t.Fatalf("materializeJoinRows: %v", err)
+		}
+		if passes != 1 {
+			t.Fatalf("materializeJoinRows invoked row source %d times, want 1", passes)
+		}
+	})
+
+	t.Run("immediate budget abort", func(t *testing.T) {
+		c := &conn{}
+		c.exec.Options.MemoryBytes = driverMinimumQueryMemory
+		passes := 0
+		visited := 0
+		oversized := make([]byte, driverMinimumQueryMemory)
+		rows := func(visit joinRowVisitor) error {
+			passes++
+			visited++
+			if err := visit("users", []byte("u1"), []byte(`{"id":"u1"}`)); err != nil {
+				return err
+			}
+			visited++
+			if err := visit("orders", []byte("o1"), oversized); err != nil {
+				return err
+			}
+			visited++
+			return visit("orders", []byte("o2"), []byte(`{"id":"o2"}`))
+		}
+		_, err := c.materializeJoinRows(deps, "users", rows)
+		if !errors.Is(err, ErrJoinMaterializationTooLarge) {
+			t.Fatalf("error = %v, want ErrJoinMaterializationTooLarge", err)
+		}
+		if passes != 1 {
+			t.Fatalf("passes = %d, want 1", passes)
+		}
+		if visited != 2 {
+			t.Fatalf("visited = %d rows, want 2 (abort immediately on oversized row)", visited)
+		}
+	})
+}
+
+func BenchmarkDurableJoinMaterialize(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "bench-join.vdb")
+	db, err := stdsql.Open("vibedb", path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE users (PRIMARY KEY (id))`); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE orders (PRIMARY KEY (id))`); err != nil {
+		b.Fatal(err)
+	}
+	insertBatch := func(table string, count int, makeDoc func(int) string) {
+		for start := 0; start < count; start += 64 {
+			end := min(start+64, count)
+			tx, err := db.Begin()
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := start; i < end; i++ {
+				if _, err := tx.Exec(`INSERT INTO `+table+` VALUES (?)`, makeDoc(i)); err != nil {
+					_ = tx.Rollback()
+					b.Fatal(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	insertBatch("users", 500, func(i int) string {
+		return fmt.Sprintf(`{"id":"u%04d","name":"user-%04d","region":"r%d"}`, i, i, i%8)
+	})
+	insertBatch("orders", 2000, func(i int) string {
+		return fmt.Sprintf(`{"id":"o%05d","user_id":"u%04d","total":%d}`, i, i%500, (i%100)*10)
+	})
+	if err := db.Close(); err != nil {
+		b.Fatal(err)
+	}
+
+	raw, err := (Driver{}).Open(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	connection := raw.(*conn)
+	defer connection.Close()
+
+	ctx := context.Background()
+	connection.db.mu.RLock()
+	named := []durable.NamedCollection{
+		{Name: "users", Collection: connection.db.tables["users"].collection},
+		{Name: "orders", Collection: connection.db.tables["orders"].collection},
+	}
+	var catalog durable.DatabaseSnapshot
+	err = durable.SnapshotCollectionsIntoContext(ctx, &catalog, named)
+	connection.db.mu.RUnlock()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer catalog.Close()
+
+	deps := []physicalDependency{
+		{name: "users", pos: 0},
+		{name: "orders", pos: 1},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, err := connection.materializeDurableJoinSource(ctx, &catalog, "users", deps)
+		if err != nil {
+			b.Fatal(err)
+		}
 	}
 }
