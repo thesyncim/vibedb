@@ -135,6 +135,7 @@ type Server struct {
 	journal     *distributedtxn.Journal
 	readFences  *readFenceSet
 	exchanges   *exchange.Registry
+	ftsCache    *ftsIndexCache
 	hotRecorder *autosplit.Recorder
 	ownership   Ownership
 	opts        Options
@@ -268,6 +269,7 @@ func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, er
 			MaxMailboxes:           opts.MaxExchangeMailboxes,
 			MaxReservedBufferBytes: opts.MaxExchangeBufferBytes,
 		}),
+		ftsCache:       newFTSIndexCache(),
 		hotRecorder:    opts.HotRecorder,
 		ownership:      cfg,
 		opts:           opts,
@@ -461,6 +463,7 @@ func (s *Server) Close() error {
 	s.cancel()
 	s.readFences.close()
 	s.exchanges.Close()
+	s.invalidateFTSCache()
 	var err error
 	for _, l := range listeners {
 		if closeErr := l.Close(); closeErr != nil && err == nil {
