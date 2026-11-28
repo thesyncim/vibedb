@@ -2,8 +2,10 @@ package shardservice
 
 import (
 	"context"
+	"strings"
 
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Bounds for the per-connection prepared-statement cache. A served
@@ -30,6 +32,7 @@ func shardStmtCacheKey(
 	sqlText string,
 	parameterTypes []sqldriver.ParamType,
 	partialAggregate bool,
+	scratch []byte,
 ) (shardStmtKey, bool) {
 	if len(sqlText) == 0 || len(sqlText) > shardStmtCacheMaxSQL ||
 		len(parameterTypes) > maxParams {
@@ -37,11 +40,16 @@ func shardStmtCacheKey(
 	}
 	var signature string
 	if len(parameterTypes) != 0 {
-		types := make([]byte, len(parameterTypes))
+		types := scratch[:0]
+		if cap(types) < len(parameterTypes) {
+			types = make([]byte, len(parameterTypes))
+		} else {
+			types = types[:len(parameterTypes)]
+		}
 		for index, parameterType := range parameterTypes {
 			types[index] = byte(parameterType)
 		}
-		signature = string(types)
+		signature = byteview.String(types)
 	}
 	return shardStmtKey{sql: sqlText, params: signature, partial: partialAggregate}, true
 }
@@ -53,6 +61,8 @@ type cachedStmt struct {
 	prep    *sqldriver.Prepared
 	columns []Column
 }
+
+func noopStmtRelease() {}
 
 // prepareCached returns a prepared statement for one request, reusing the
 // connection's cached preparation when the SQL text, parameter types, and
@@ -73,11 +83,12 @@ func (c *shardConn) prepareCached(
 ) (*sqldriver.Prepared, []Column, func(), error) {
 	// A served connection is driven by one loop goroutine, so the cache
 	// needs no lock; entries live until session teardown closes them.
-	key, cacheable := shardStmtCacheKey(sqlText, parameterTypes, partialAggregate)
+	var sigScratch [64]byte
+	key, cacheable := shardStmtCacheKey(sqlText, parameterTypes, partialAggregate, sigScratch[:0])
 	if cacheable {
 		if entry, hit := c.stmtCache[key]; hit {
 			if entry.prep.LayoutCurrent() {
-				return entry.prep, entry.columns, func() {}, nil
+				return entry.prep, entry.columns, noopStmtRelease, nil
 			}
 			// A generation boundary retired this entry. Drop it before a
 			// fresh preparation replaces the slot below.
@@ -90,7 +101,7 @@ func (c *shardConn) prepareCached(
 	}
 	if cacheable && prep.LayoutCurrent() {
 		entry := c.storeStmt(key, prep)
-		return entry.prep, entry.columns, func() {}, nil
+		return entry.prep, entry.columns, noopStmtRelease, nil
 	}
 	return prep, nil, func() { _ = prep.Close() }, nil
 }
@@ -99,6 +110,16 @@ func (c *shardConn) prepareCached(
 // is full. A replaced entry is closed so its compiler arenas are released;
 // entries otherwise live until session teardown closes them.
 func (c *shardConn) storeStmt(key shardStmtKey, prep *sqldriver.Prepared) *cachedStmt {
+	// Clone key strings into a fresh struct on cache miss: key.params may alias
+	// the caller's stack scratch and key.sql may alias the decoded request frame.
+	// Constructing a new shardStmtKey (rather than mutating the parameter in
+	// place) lets Go's escape analysis prove that the caller's key and stack
+	// scratch do not escape.
+	owned := shardStmtKey{
+		sql:     strings.Clone(key.sql),
+		params:  strings.Clone(key.params),
+		partial: key.partial,
+	}
 	entry := &cachedStmt{prep: prep}
 	if prep.ReturnsRows() {
 		entry.columns = responseColumns(prep)
@@ -106,15 +127,15 @@ func (c *shardConn) storeStmt(key shardStmtKey, prep *sqldriver.Prepared) *cache
 	if c.stmtCache == nil {
 		c.stmtCache = make(map[shardStmtKey]*cachedStmt, shardStmtCacheMax)
 	}
-	if _, exists := c.stmtCache[key]; !exists {
+	if _, exists := c.stmtCache[owned]; !exists {
 		for len(c.stmtOrder) >= shardStmtCacheMax {
 			c.evictStmt(c.stmtOrder[0])
 		}
-		c.stmtOrder = append(c.stmtOrder, key)
-	} else if old := c.stmtCache[key]; old.prep != prep {
+		c.stmtOrder = append(c.stmtOrder, owned)
+	} else if old := c.stmtCache[owned]; old.prep != prep {
 		_ = old.prep.Close()
 	}
-	c.stmtCache[key] = entry
+	c.stmtCache[owned] = entry
 	return entry
 }
 

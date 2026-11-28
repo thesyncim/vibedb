@@ -821,7 +821,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 				}
 				startedTx = false
 			}
-			s.w.commandComplete(fmt.Sprintf("COPY %d", rowCount))
+			s.w.commandCompleteCopy(int64(rowCount))
 			return nil
 		case msgCopyFail:
 			rollbackIfNeeded()
@@ -903,7 +903,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 		return asPGError(err)
 	}
 	s.w.copyDone()
-	s.w.commandComplete(fmt.Sprintf("COPY %d", count))
+	s.w.commandCompleteCopy(int64(count))
 	return nil
 }
 

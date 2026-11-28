@@ -1498,7 +1498,7 @@ func evalArrayQuant(root vibejson.Node, left scalar, op Op, isAll bool) bool {
 	if !ok {
 		return isAll
 	}
-	var scratch [64]byte
+	var scratch []byte
 	for {
 		el, hasNext := it.Next()
 		if !hasNext {
@@ -1515,8 +1515,15 @@ func evalArrayQuant(root vibejson.Node, left scalar, op Op, isAll bool) bool {
 			bv, _ := el.Bool()
 			right = scalar{kind: kindBool, bval: bv}
 		case document.String:
-			decoded, _ := el.AppendText(scratch[:0])
-			right = scalar{kind: kindString, sval: string(decoded)}
+			if raw, clean := el.StringBytes(); clean {
+				right = scalar{kind: kindString, sval: byteview.String(raw)}
+			} else {
+				if scratch == nil {
+					scratch = make([]byte, 0, 64)
+				}
+				scratch, _ = el.AppendText(scratch[:0])
+				right = scalar{kind: kindString, sval: byteview.String(scratch)}
+			}
 		case document.Number:
 			raw := el.Raw().Bytes()
 			right = scalar{kind: kindNumber, num: raw}

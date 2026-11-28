@@ -417,9 +417,10 @@ func (c *compiler) compileJoin(j Join, index int, values *pathRegistry) (planJoi
 		}
 	}
 	ip := c.joinPlan(index)
-	// The column list is taken back before the plan is zeroed, so a warmed
-	// recompile refills it rather than allocating a new one.
+	// The column lists are taken back before the plan is zeroed, so a warmed
+	// recompile refills them rather than allocating new ones.
 	cols := ip.filterCols[:0]
+	outCols := ip.columns[:0]
 	*ip = plan{}
 	if j.hasWhere {
 		if ip.where, err = c.compilePredicate(j.where, inner); err != nil {
@@ -436,6 +437,14 @@ func (c *compiler) compileJoin(j Join, index int, values *pathRegistry) (planJoi
 		cols = append(cols, i)
 	}
 	ip.filterCols = cols
+	// Declare innerPath as an output column of the inner plan so
+	// columnBatchValueColMode preserves ctx.values[innerPath] for downstream
+	// join consumers (observeSQLInnerKinds, drainBuild, drainCollect, and file
+	// join collection) even when the inner WHERE is column-batch-eligible.
+	if innerPath != joinPrimaryKey {
+		outCols = append(outCols, planColumn{value: innerPath, agg: aggNone})
+	}
+	ip.columns = outCols
 	// The column lists this clause filled last time are carried into the fresh
 	// value rather than left behind with it. p.joins is rebuilt from a
 	// zero-length reslice of the compiler's retained array, so the planJoin at

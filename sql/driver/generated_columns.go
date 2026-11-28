@@ -452,25 +452,25 @@ func rewriteJSONObjectWithGeneratedSlots(
 			if !hasNext {
 				break
 			}
-			var keyStr string
+			var keyBytes []byte
 			if raw, clean := key.StringBytes(); clean {
-				keyStr = string(raw)
+				keyBytes = raw
 			} else {
 				var textErr error
 				keyText, _, textErr = key.AppendText(keyText[:0])
 				if textErr != nil {
 					return nil, textErr
 				}
-				keyStr = string(keyText)
+				keyBytes = keyText
 			}
 			if wrote > 0 {
 				out = append(out, ',')
 			}
-			out = appendJSONString(out, keyStr)
+			out = appendJSONStringBytes(out, keyBytes)
 			out = append(out, ':')
 			replaced := false
 			for i := range slots {
-				if slots[i].key == keyStr {
+				if slots[i].key == string(keyBytes) {
 					out = append(out, slots[i].value...)
 					replaced = true
 					break

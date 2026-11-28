@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // The shard-service codec: a big-endian length-prefixed framing mirroring
@@ -1906,9 +1907,9 @@ func decodeRequestBody(body []byte, req *ShardRequest) error {
 // decodeRequestFields fills a request shell from one decoded frame.
 func decodeRequestFields(d *deccur, req *ShardRequest) error {
 	var err error
-	req.SQL = d.str()
-	req.Distribution = distribution.DistributionName(d.str())
-	req.Shard = distribution.ShardID(d.str())
+	req.SQL = byteview.String(d.slice())
+	req.Distribution = distribution.DistributionName(byteview.String(d.slice()))
+	req.Shard = distribution.ShardID(byteview.String(d.slice()))
 	req.AllocationGeneration = distribution.ShardAllocationGeneration(d.u64())
 	req.RoutingVersion = distribution.RoutingVersion(d.u64())
 	req.OwnershipEpoch = distribution.OwnershipEpoch(d.u64())
@@ -2404,7 +2405,7 @@ func decodeResponseBody(body []byte) (*ShardResponse, error) {
 		if nc > 0 {
 			resp.Columns = make([]Column, nc)
 			for i := 0; i < nc; i++ {
-				resp.Columns[i].Name = d.str()
+				resp.Columns[i].Name = byteview.String(d.slice())
 				resp.Columns[i].TypeOID = int32(d.u32())
 			}
 		}
@@ -2460,7 +2461,7 @@ func decodeResponseBody(body []byte) (*ShardResponse, error) {
 		if resp.RowBatch.Sequence == 0 {
 			resp.Columns = make([]Column, nc)
 			for i := range resp.Columns {
-				resp.Columns[i].Name = d.str()
+				resp.Columns[i].Name = byteview.String(d.slice())
 				resp.Columns[i].TypeOID = int32(d.u32())
 			}
 		}

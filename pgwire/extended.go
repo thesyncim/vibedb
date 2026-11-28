@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -1639,6 +1638,3 @@ func nonFiniteBinary(name string) error {
 	return newError(sqlstateInvalidParameterValue, fmt.Sprintf(
 		"a binary %s parameter is non-finite; JSON numbers must be finite", name))
 }
-
-// commandTag renders the CommandComplete tag for a completed SELECT.
-func commandTag(rows int) string { return "SELECT " + strconv.Itoa(rows) }
