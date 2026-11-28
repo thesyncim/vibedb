@@ -10,10 +10,10 @@ func TestNativeMapperBucketGoldenVectors(t *testing.T) {
 		values []Scalar
 		want   VirtualBucket
 	}{
-		{name: "tenant", values: []Scalar{NewString("tenant-42")}, want: 1_048_478},
-		{name: "tenant-order", values: []Scalar{NewString("tenant-42"), NewString("order-0001")}, want: 335_763},
-		{name: "binary-boundary", values: []Scalar{NewString("a\x00b"), NewString("c")}, want: 123_683},
-		{name: "exact-number", values: []Scalar{bucketNumber(t, "50e-1"), NewString("row")}, want: 32_711},
+		{name: "tenant", values: []Scalar{NewString("tenant-42")}, want: 795_981},
+		{name: "tenant-order", values: []Scalar{NewString("tenant-42"), NewString("order-0001")}, want: 932_991},
+		{name: "binary-boundary", values: []Scalar{NewString("a\x00b"), NewString("c")}, want: 529_050},
+		{name: "exact-number", values: []Scalar{bucketNumber(t, "50e-1"), NewString("row")}, want: 605_762},
 	}
 	for _, test := range tests {
 		mapper := NewNativeMapper(len(test.values))

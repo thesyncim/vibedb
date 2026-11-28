@@ -1,6 +1,7 @@
 package orderedkey
 
 import (
+	"bytes"
 	"errors"
 	"strconv"
 	"unicode/utf8"
@@ -80,10 +81,25 @@ func maskAt(key []byte, off int) (tag, mask byte, err error) {
 	}
 }
 
+// base100Digits maps each base-100 pair 0..99 to its two ASCII decimal digits
+// without integer division in the hot decode loop.
+var base100Digits = [100][2]byte{
+	{'0', '0'}, {'0', '1'}, {'0', '2'}, {'0', '3'}, {'0', '4'}, {'0', '5'}, {'0', '6'}, {'0', '7'}, {'0', '8'}, {'0', '9'},
+	{'1', '0'}, {'1', '1'}, {'1', '2'}, {'1', '3'}, {'1', '4'}, {'1', '5'}, {'1', '6'}, {'1', '7'}, {'1', '8'}, {'1', '9'},
+	{'2', '0'}, {'2', '1'}, {'2', '2'}, {'2', '3'}, {'2', '4'}, {'2', '5'}, {'2', '6'}, {'2', '7'}, {'2', '8'}, {'2', '9'},
+	{'3', '0'}, {'3', '1'}, {'3', '2'}, {'3', '3'}, {'3', '4'}, {'3', '5'}, {'3', '6'}, {'3', '7'}, {'3', '8'}, {'3', '9'},
+	{'4', '0'}, {'4', '1'}, {'4', '2'}, {'4', '3'}, {'4', '4'}, {'4', '5'}, {'4', '6'}, {'4', '7'}, {'4', '8'}, {'4', '9'},
+	{'5', '0'}, {'5', '1'}, {'5', '2'}, {'5', '3'}, {'5', '4'}, {'5', '5'}, {'5', '6'}, {'5', '7'}, {'5', '8'}, {'5', '9'},
+	{'6', '0'}, {'6', '1'}, {'6', '2'}, {'6', '3'}, {'6', '4'}, {'6', '5'}, {'6', '6'}, {'6', '7'}, {'6', '8'}, {'6', '9'},
+	{'7', '0'}, {'7', '1'}, {'7', '2'}, {'7', '3'}, {'7', '4'}, {'7', '5'}, {'7', '6'}, {'7', '7'}, {'7', '8'}, {'7', '9'},
+	{'8', '0'}, {'8', '1'}, {'8', '2'}, {'8', '3'}, {'8', '4'}, {'8', '5'}, {'8', '6'}, {'8', '7'}, {'8', '8'}, {'8', '9'},
+	{'9', '0'}, {'9', '1'}, {'9', '2'}, {'9', '3'}, {'9', '4'}, {'9', '5'}, {'9', '6'}, {'9', '7'}, {'9', '8'}, {'9', '9'},
+}
+
 // numberSpan locates a number's parts starting at the sign byte. digitsStart and
-// digitsEnd bound the encoded digit run, excluding the terminator. The exponent
-// is variable-length, so its extent is discovered by decoding its header rather
-// than by skipping a fixed width.
+// digitsEnd bound the encoded base-100 digit-pair run, excluding the terminator.
+// The exponent is variable-length, so its extent is discovered by decoding its
+// header rather than by skipping a fixed width.
 func numberSpan(
 	key []byte,
 	i int,
@@ -100,31 +116,62 @@ func numberSpan(
 	if sign != tagNumberPositive && sign != tagNumberNegative {
 		return decodedExponent{}, 0, 0, 0, ErrMalformedKey
 	}
-	negative := sign == tagNumberNegative
-	// A negative number carries a complemented exponent on top of whatever the
-	// direction already applied, so the two complements compose into one mask.
-	expMask := mask
-	term := byte(0)
-	if negative {
-		expMask ^= 0xff
-		term = 11
+	// A negative number complements both its exponent and its base-100 mantissa
+	// (including the 0x00 -> 0xFF terminator) on top of the direction mask, so
+	// both complements compose into a single valMask.
+	valMask := mask
+	if sign == tagNumberNegative {
+		valMask ^= 0xff
 	}
-	adjusted, i, err = decodeExponent(key, i, expMask)
+	adjusted, i, err = decodeExponent(key, i, valMask)
 	if err != nil {
 		return decodedExponent{}, 0, 0, 0, err
 	}
 	digitsStart = i
 	for i < len(key) {
-		b := key[i] ^ mask
-		if b == term {
+		b := key[i] ^ valMask
+		if b == 0 {
 			return adjusted, digitsStart, i, i + 1, nil
 		}
-		if b < 1 || b > 10 {
+		if b > 100 {
 			return decodedExponent{}, 0, 0, 0, ErrMalformedKey
 		}
 		i++
 	}
 	return decodedExponent{}, 0, 0, 0, ErrKeyTruncated
+}
+
+// AscendingNumberEnd validates one canonical ascending number component
+// starting at key[off] and returns its end offset without decoding decimal text
+// or allocating. It rejects truncated, non-canonical, and malformed frames.
+func AscendingNumberEnd(key []byte, off int) (int, bool) {
+	if off < 0 || off >= len(key) || key[off] != tagNumber {
+		return 0, false
+	}
+	if off+1 >= len(key) {
+		return 0, false
+	}
+	sign := key[off+1]
+	if sign == tagNumberZero {
+		return off + 2, true
+	}
+	_, digitsStart, digitsEnd, end, err := numberSpan(key, off+1, 0x00)
+	if err != nil {
+		return 0, false
+	}
+	if digitsEnd <= digitsStart {
+		return 0, false
+	}
+	valMask := byte(0x00)
+	if sign == tagNumberNegative {
+		valMask = 0xff
+	}
+	firstPair := (key[digitsStart] ^ valMask) - 1
+	lastPair := (key[digitsEnd-1] ^ valMask) - 1
+	if firstPair < 10 || lastPair == 0 {
+		return 0, false
+	}
+	return end, true
 }
 
 // DecodeComponent decodes the component at key[off:], appending its payload to
@@ -174,20 +221,48 @@ func DecodeComponent(dst, key []byte, off int) (Component, []byte, int, error) {
 }
 
 func decodeString(dst, key []byte, i int, mask byte) ([]byte, int, error) {
-	for i < len(key) {
-		b := key[i] ^ mask
-		if b != 0 {
-			dst = append(dst, b)
-			i++
-			continue
+	if mask == 0x00 {
+		for i < len(key) {
+			idx := bytes.IndexByte(key[i:], 0)
+			if idx < 0 {
+				return dst, 0, ErrKeyTruncated
+			}
+			dst = append(dst, key[i:i+idx]...)
+			i += idx
+			if i+1 >= len(key) {
+				return dst, 0, ErrKeyTruncated
+			}
+			switch key[i+1] {
+			case 0x00:
+				return dst, i + 2, nil
+			case 0xff:
+				dst = append(dst, 0)
+				i += 2
+			default:
+				return dst, 0, ErrMalformedKey
+			}
 		}
+		return dst, 0, ErrKeyTruncated
+	}
+	// Descending: every byte is XORed with 0xff, so escaped/terminator lead byte
+	// 0x00 appears as 0xff, terminator 0x00,0x00 as 0xff,0xff, and escape
+	// 0x00,0xff as 0xff,0x00.
+	for i < len(key) {
+		idx := bytes.IndexByte(key[i:], 0xff)
+		if idx < 0 {
+			return dst, 0, ErrKeyTruncated
+		}
+		dstStart := len(dst)
+		dst = append(dst, key[i:i+idx]...)
+		invert(dst[dstStart:])
+		i += idx
 		if i+1 >= len(key) {
 			return dst, 0, ErrKeyTruncated
 		}
-		switch key[i+1] ^ mask {
-		case 0x00:
-			return dst, i + 2, nil
+		switch key[i+1] {
 		case 0xff:
+			return dst, i + 2, nil
+		case 0x00:
 			dst = append(dst, 0)
 			i += 2
 		default:
@@ -198,8 +273,9 @@ func decodeString(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 }
 
 // decodeNumber rebuilds canonical decimal text. The encoded form is a sign, an
-// order-preserving adjusted exponent, and the significant digits with leading
-// and trailing zeros already stripped, so the value is 0.<digits> * 10^adjusted.
+// order-preserving adjusted exponent, and base-100 packed significant digits
+// with leading and trailing zeros already stripped, so the value is
+// 0.<digits> * 10^adjusted.
 func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 	if i >= len(key) {
 		return dst, 0, ErrKeyTruncated
@@ -213,37 +289,40 @@ func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 		return dst, 0, err
 	}
 	negative := sign == tagNumberNegative
+	valMask := mask
+	if negative {
+		valMask ^= 0xff
+	}
 
-	n := digitsEnd - digitsStart
-	if n == 0 {
+	m := digitsEnd - digitsStart
+	if m == 0 {
 		// A non-zero sign with no digits has no decimal reading.
 		return dst, 0, ErrMalformedKey
 	}
-	digit := func(j int) byte {
-		b := key[digitsStart+j] ^ mask
-		if negative {
-			return '0' + (10 - b)
-		}
-		return '0' + (b - 1)
-	}
+	firstPair := (key[digitsStart] ^ valMask) - 1
+	lastPair := (key[digitsEnd-1] ^ valMask) - 1
 	// The encoder strips leading and trailing zeros, so a canonical key never
-	// carries them; rejecting them here keeps decode total on corrupted input
-	// instead of emitting text that re-encodes to different bytes.
-	if digit(0) == '0' || digit(n-1) == '0' {
+	// carries a leading zero (firstPair < 10) or a zero trailing pair
+	// (lastPair == 0). Rejecting them here keeps decode total on corrupted
+	// input instead of emitting text that re-encodes to different bytes.
+	if firstPair < 10 || lastPair == 0 {
 		return dst, 0, ErrMalformedKey
+	}
+	n := m * 2
+	if lastPair%10 == 0 {
+		n--
 	}
 
 	if negative {
 		dst = append(dst, '-')
 	}
+	pairs := key[digitsStart:digitsEnd]
 	if exponent.wide {
 		// 0.<digits> contributes no exponent adjustment when it is encoded,
 		// so this compact scientific spelling reproduces even an exponent far
 		// outside any machine integer without arithmetic or a temporary copy.
 		dst = append(dst, '0', '.')
-		for j := 0; j < n; j++ {
-			dst = append(dst, digit(j))
-		}
+		dst = appendDecodedPairs(dst, pairs, valMask, n)
 		dst = append(dst, 'e')
 		if exponent.negative {
 			dst = append(dst, '-')
@@ -257,29 +336,18 @@ func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 	switch {
 	case adjusted >= int64(n) && adjusted <= 21:
 		// Plain integer with trailing zeros: 0.125*10^5 is 12500.
-		for j := 0; j < n; j++ {
-			dst = append(dst, digit(j))
-		}
+		dst = appendDecodedPairs(dst, pairs, valMask, n)
 		for j := int64(n); j < adjusted; j++ {
 			dst = append(dst, '0')
 		}
 	case adjusted > 0 && adjusted < int64(n):
-		a := int(adjusted)
-		for j := 0; j < a; j++ {
-			dst = append(dst, digit(j))
-		}
-		dst = append(dst, '.')
-		for j := a; j < n; j++ {
-			dst = append(dst, digit(j))
-		}
+		dst = appendDecodedPairsWithDot(dst, pairs, valMask, n, int(adjusted))
 	case adjusted <= 0 && adjusted >= -6:
 		dst = append(dst, '0', '.')
 		for j := int64(0); j < -adjusted; j++ {
 			dst = append(dst, '0')
 		}
-		for j := 0; j < n; j++ {
-			dst = append(dst, digit(j))
-		}
+		dst = appendDecodedPairs(dst, pairs, valMask, n)
 	default:
 		// Scientific notation keeps extreme exponents compact. The spelling is
 		// "0.<digits>e<adjusted>" rather than the more usual
@@ -287,11 +355,54 @@ func decodeNumber(dst, key []byte, i int, mask byte) ([]byte, int, error) {
 		// adjusted itself: re-encoding "0.D" contributes a delta of zero, so no
 		// ±1 is needed, including at the machine-integer boundaries.
 		dst = append(dst, '0', '.')
-		for j := 0; j < n; j++ {
-			dst = append(dst, digit(j))
-		}
+		dst = appendDecodedPairs(dst, pairs, valMask, n)
 		dst = append(dst, 'e')
 		dst = strconv.AppendInt(dst, adjusted, 10)
 	}
 	return dst, end, nil
+}
+
+func appendDecodedPairs(dst, pairs []byte, valMask byte, n int) []byte {
+	last := len(pairs) - 1
+	for k := 0; k < last; k++ {
+		d := base100Digits[(pairs[k]^valMask)-1]
+		dst = append(dst, d[0], d[1])
+	}
+	d := base100Digits[(pairs[last]^valMask)-1]
+	if n&1 == 1 {
+		return append(dst, d[0])
+	}
+	return append(dst, d[0], d[1])
+}
+
+func appendDecodedPairsWithDot(dst, pairs []byte, valMask byte, n, dotAt int) []byte {
+	fullBefore := dotAt / 2
+	for k := 0; k < fullBefore; k++ {
+		d := base100Digits[(pairs[k]^valMask)-1]
+		dst = append(dst, d[0], d[1])
+	}
+	k := fullBefore
+	if dotAt&1 == 1 {
+		d := base100Digits[(pairs[k]^valMask)-1]
+		dst = append(dst, d[0], '.')
+		if k*2+1 < n {
+			dst = append(dst, d[1])
+		}
+		k++
+	} else {
+		dst = append(dst, '.')
+	}
+	last := len(pairs) - 1
+	for ; k < last; k++ {
+		d := base100Digits[(pairs[k]^valMask)-1]
+		dst = append(dst, d[0], d[1])
+	}
+	if k == last {
+		d := base100Digits[(pairs[last]^valMask)-1]
+		if n&1 == 1 {
+			return append(dst, d[0])
+		}
+		return append(dst, d[0], d[1])
+	}
+	return dst
 }

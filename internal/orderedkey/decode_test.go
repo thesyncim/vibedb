@@ -195,7 +195,7 @@ func TestDecodeRejectsMalformedWideExponent(t *testing.T) {
 		}
 		key = append(key, encodedLength[:]...)
 		key = append(key, digits...)
-		key = append(key, 2, 0) // coefficient "1"
+		key = append(key, 11, 0) // base-100 pair 10 (coefficient "1") + terminator
 		if header == expHeaderWideNegative {
 			invert(key[3 : 3+8+len(digits)])
 		}
@@ -222,20 +222,30 @@ func TestDecodeRejectsMalformedWideExponent(t *testing.T) {
 // accepting them would let two different byte strings decode to one value and
 // break the "equal values have equal keys" invariant callers index on.
 func TestDecodeRejectsNonCanonicalDigits(t *testing.T) {
-	build := func(digits ...byte) []byte {
+	build := func(pairs ...byte) []byte {
 		key := []byte{tagNumber, tagNumberPositive}
-		key = appendExponent(key, int64(len(digits)), false)
-		key = append(key, digits...)
+		key = appendExponent(key, int64(len(pairs)*2), false)
+		key = append(key, pairs...)
 		return append(key, 0)
 	}
-	for _, digits := range [][]byte{{1}, {1, 2}, {2, 1}, {1, 1}} {
-		if _, _, _, err := DecodeComponent(nil, build(digits...), 0); err == nil {
-			t.Fatalf("accepted non-canonical digits %v", digits)
+	for _, pairs := range [][]byte{
+		{1},      // pair 00 (leading & trailing zero)
+		{2},      // pair 01 (leading zero)
+		{10},     // pair 09 (leading zero)
+		{1, 11},  // leading pair 00
+		{11, 1},  // trailing pair 00
+		{101},    // pair > 99 (out of base-100 range)
+		{255},    // out of range
+	} {
+		if _, _, _, err := DecodeComponent(nil, build(pairs...), 0); err == nil {
+			t.Fatalf("accepted non-canonical pairs %v", pairs)
 		}
 	}
-	// A canonical digit run (no leading or trailing encoded 1, i.e. no '0').
-	if _, _, _, err := DecodeComponent(nil, build(2, 3), 0); err != nil {
-		t.Fatalf("rejected canonical digits: %v", err)
+	// Canonical base-100 runs: first pair >= 10 (byte >= 11), last pair != 0 (byte != 1).
+	for _, pairs := range [][]byte{{11}, {12}, {11, 2}, {24, 51}} {
+		if _, _, _, err := DecodeComponent(nil, build(pairs...), 0); err != nil {
+			t.Fatalf("rejected canonical pairs %v: %v", pairs, err)
+		}
 	}
 }
 

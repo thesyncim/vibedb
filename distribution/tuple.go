@@ -1,6 +1,11 @@
 package distribution
 
-import "encoding/binary"
+import (
+	"bytes"
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/orderedkey"
+)
 
 // TupleVersion identifies the current tuple codec. Column order, spelling,
 // type, mapper version, mapper parameters, and tuple version
@@ -48,30 +53,17 @@ func (tupleCodec) Version() TupleVersion {
 	return CurrentTupleVersion
 }
 
-// Every scalar encoding is self-delimiting: a leading tag byte selects String
-// or Number, and every variable-length field that follows carries an explicit
-// uvarint length, so concatenated scalars can never be misread across a
-// boundary. Tag 0x00 is reserved and never emitted, so a zeroed buffer can
+// Every scalar encoding is self-delimiting and strictly lexicographically
+// order-preserving: bytes.Compare(enc(t1), enc(t2)) matches SQL tuple ordering
+// (Number < String, exact numeric order for Numbers, unsigned byte order for
+// Strings). Tag 0x00 is reserved and never emitted, so a zeroed buffer can
 // never be mistaken for a valid scalar.
+//
+// Tag values match internal/orderedkey's ascending domain so global secondary
+// index keys and local ordered index keys share the same scalar wire format.
 const (
-	tagString byte = 0x01
-	tagNumber byte = 0x02
-)
-
-// numberForm follows tagNumber: zero folds every zero spelling (including
-// negative zero) into one canonical form, sign otherwise follows.
-const (
-	numberFormZero     byte = 0x00
-	numberFormPositive byte = 0x01
-	numberFormNegative byte = 0x02
-)
-
-// weightForm precedes a nonzero number's weight magnitude: zero means the
-// adjusted decimal weight is exactly 0 and no further weight bytes follow.
-const (
-	weightFormZero     byte = 0x00
-	weightFormPositive byte = 0x01
-	weightFormNegative byte = 0x02
+	tagNumber byte = 0x30
+	tagString byte = 0x40
 )
 
 func appendScalar(dst []byte, value Scalar) ([]byte, error) {
@@ -102,9 +94,8 @@ func appendTuple(dst []byte, values []Scalar) ([]byte, error) {
 // second tuple after the placement tuple (for example, a non-unique global
 // index key followed by its base-row locator).
 //
-// The result is false for a truncated, overlong-varint, non-canonical, or
-// unsupported scalar frame. Bytes after the requested prefix are deliberately
-// not inspected.
+// The result is false for a truncated, non-canonical, or unsupported scalar
+// frame. Bytes after the requested prefix are deliberately not inspected.
 func CanonicalTuplePrefixLen(raw []byte, arity int) (int, bool) {
 	if arity < 1 || arity > KeyspaceWidth {
 		return 0, false
@@ -126,127 +117,58 @@ func canonicalScalarEnd(raw []byte, at int) (int, bool) {
 	}
 	switch raw[at] {
 	case tagString:
-		length, next, ok := canonicalTupleUvarint(raw, at+1)
-		if !ok || length > uint64(len(raw)-next) {
-			return 0, false
+		i := at + 1
+		for i < len(raw) {
+			idx := bytes.IndexByte(raw[i:], 0)
+			if idx < 0 {
+				return 0, false
+			}
+			i += idx
+			if i+1 >= len(raw) {
+				return 0, false
+			}
+			switch raw[i+1] {
+			case 0x00:
+				return i + 2, true
+			case 0xff:
+				i += 2
+			default:
+				return 0, false
+			}
 		}
-		return next + int(length), true
+		return 0, false
 	case tagNumber:
-		if at+1 >= len(raw) {
-			return 0, false
-		}
-		form := raw[at+1]
-		if form == numberFormZero {
-			return at + 2, true
-		}
-		if form != numberFormPositive && form != numberFormNegative {
-			return 0, false
-		}
-		at += 2
-		if at >= len(raw) {
-			return 0, false
-		}
-		weightForm := raw[at]
-		at++
-		switch weightForm {
-		case weightFormZero:
-		case weightFormPositive, weightFormNegative:
-			length, next, ok := canonicalTupleUvarint(raw, at)
-			if !ok || length == 0 || length > uint64(len(raw)-next) {
-				return 0, false
-			}
-			end := next + int(length)
-			if raw[next] == '0' || !canonicalTupleDigits(raw[next:end]) {
-				return 0, false
-			}
-			at = end
-		default:
-			return 0, false
-		}
-		length, next, ok := canonicalTupleUvarint(raw, at)
-		if !ok || length == 0 || length > uint64(len(raw)-next) {
-			return 0, false
-		}
-		end := next + int(length)
-		// Significant digits are stripped at both ends by AppendScalar.
-		if raw[next] == '0' || raw[end-1] == '0' ||
-			!canonicalTupleDigits(raw[next:end]) {
-			return 0, false
-		}
-		return end, true
+		return orderedkey.AscendingNumberEnd(raw, at)
 	default:
 		return 0, false
 	}
 }
 
-func canonicalTupleUvarint(raw []byte, at int) (uint64, int, bool) {
-	if at < 0 || at >= len(raw) {
-		return 0, 0, false
-	}
-	value, width := binary.Uvarint(raw[at:])
-	if width <= 0 {
-		return 0, 0, false
-	}
-	var canonical [binary.MaxVarintLen64]byte
-	if binary.PutUvarint(canonical[:], value) != width {
-		return 0, 0, false
-	}
-	return value, at + width, true
-}
-
-func canonicalTupleDigits(raw []byte) bool {
-	for _, digit := range raw {
-		if digit < '0' || digit > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// appendStringScalar appends tag, uvarint(len(s)), and s's raw bytes
-// verbatim: no UTF-8 revalidation, escaping, or NUL handling, since the
-// explicit length prefix already makes the field self-delimiting.
+// appendStringScalar appends tagString, s's raw bytes with 0x00 escaped as
+// 0x00,0xff, and a 0x00,0x00 terminator. No UTF-8 validation is performed so
+// arbitrary binary String scalars remain accepted, while zero-free strings copy
+// in one bulk append via strings.IndexByte.
 func appendStringScalar(dst []byte, s string) []byte {
 	dst = append(dst, tagString)
-	dst = binary.AppendUvarint(dst, uint64(len(s)))
-	return append(dst, s...)
+	for {
+		idx := strings.IndexByte(s, 0)
+		if idx < 0 {
+			dst = append(dst, s...)
+			return append(dst, 0x00, 0x00)
+		}
+		dst = append(dst, s[:idx]...)
+		dst = append(dst, 0x00, 0xff)
+		s = s[idx+1:]
+	}
 }
 
-// appendNumberScalar appends tag, sign/zero form, and — for a nonzero
-// value — the canonical adjusted weight followed by uvarint(digit count) and
-// the concatenated trimmed significant digits (integer run then fraction
-// run). Spelling never participates: every equal-valued spelling reduces to
-// identical bytes through parseNumberSpelling's decomposition.
+// appendNumberScalar delegates to internal/orderedkey's ascending base-100
+// order-preserving decimal encoder. Equal-valued spellings canonicalize to
+// identical bytes and byte comparison matches exact numeric order.
 func appendNumberScalar(dst []byte, spelling string) ([]byte, error) {
-	var d numberDecimal
-	if err := parseNumberSpelling(spelling, &d); err != nil {
-		return dst, err
+	out, ok := orderedkey.AppendNumberString(dst, spelling, orderedkey.Ascending)
+	if !ok {
+		return dst, &InvalidNumberError{Spelling: spelling}
 	}
-	dst = append(dst, tagNumber)
-	if d.zero {
-		return append(dst, numberFormZero), nil
-	}
-	if d.neg {
-		dst = append(dst, numberFormNegative)
-	} else {
-		dst = append(dst, numberFormPositive)
-	}
-	dst = appendWeightField(dst, &d.weight)
-	dst = binary.AppendUvarint(dst, uint64(len(d.intDigits)+len(d.fracDigits)))
-	dst = append(dst, d.intDigits...)
-	return append(dst, d.fracDigits...), nil
-}
-
-func appendWeightField(dst []byte, w *numberWeight) []byte {
-	n := weightMagnitudeLen(w)
-	if n == 0 {
-		return append(dst, weightFormZero)
-	}
-	if w.neg {
-		dst = append(dst, weightFormNegative)
-	} else {
-		dst = append(dst, weightFormPositive)
-	}
-	dst = binary.AppendUvarint(dst, uint64(n))
-	return appendWeightMagnitude(dst, w)
+	return out, nil
 }

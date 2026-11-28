@@ -5,8 +5,10 @@
 package orderedkey
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -78,9 +80,9 @@ const (
 	expWideLengthBytes    int  = 8
 )
 
-type decimalExponent struct {
+type decimalExponent[S ~[]byte | ~string] struct {
 	negative bool
-	digits   []byte
+	digits   S
 }
 
 type magnitudeOperation uint8
@@ -96,12 +98,12 @@ const (
 // describing how to materialize a wide decimal magnitude directly into dst.
 // Keeping the operation rather than its result is what makes the wide path
 // allocation-free once the caller has reserved destination capacity.
-type adjustedExponent struct {
+type adjustedExponent[S ~[]byte | ~string] struct {
 	compact   bool
 	value     int64
 	negative  bool
 	digits    int
-	source    []byte
+	source    S
 	delta     uint64
 	operation magnitudeOperation
 }
@@ -279,9 +281,30 @@ func AppendBool(dst []byte, value bool, direction Direction) ([]byte, bool) {
 // bytes. Equivalent spellings such as 1, 1.0, and 1e0 produce identical keys;
 // finite JSON decimals never pass through float64.
 //
+// Significant mantissa digits are packed in base-100 (two decimal digits per
+// byte, 00..99 mapped to 1..100 with 0x00 terminator for positive numbers, and
+// bitwise-complemented 254..155 with 0xFF terminator for negative numbers).
+// Odd-length mantissas pad the final pair with a trailing zero, which stays
+// unambiguously distinguishable from even-length mantissas because canonical
+// mantissas never end in zero.
+//
 // False reports invalid JSON-number syntax or an invalid direction. Exponents
 // have JSON's full lexical range rather than an implementation-sized subset.
+//
+//go:noinline
 func AppendNumber(dst, number []byte, direction Direction) ([]byte, bool) {
+	return appendNumber(dst, number, direction)
+}
+
+// AppendNumberString is identical to AppendNumber but reads the JSON number
+// spelling directly from a string without allocating a temporary byte slice.
+//
+//go:noinline
+func AppendNumberString(dst []byte, number string, direction Direction) ([]byte, bool) {
+	return appendNumber(dst, number, direction)
+}
+
+func appendNumber[S ~[]byte | ~string](dst []byte, number S, direction Direction) ([]byte, bool) {
 	if direction > Descending {
 		return dst, false
 	}
@@ -305,33 +328,48 @@ func AppendNumber(dst, number []byte, direction Direction) ([]byte, bool) {
 	dst = append(dst, sign)
 	dst = appendAdjustedExponent(dst, adjusted, negative)
 
-	digitIndex := 0
-	for _, b := range number {
-		if b < '0' || b > '9' {
-			if b == 'e' || b == 'E' {
-				break
-			}
-			continue
-		}
-		if digitIndex >= first && digitIndex <= last {
-			digit := b - '0'
-			if negative {
-				// Reverse magnitude: digits 10..1 and terminator 11.
-				dst = append(dst, 10-digit)
-			} else {
-				// Forward magnitude: digits 1..10 and terminator 0.
-				dst = append(dst, digit+1)
-			}
-		}
-		digitIndex++
-	}
+	intStart := 0
 	if negative {
-		dst = append(dst, 11)
-	} else {
-		dst = append(dst, 0)
+		intStart = 1
 	}
+	xorMask := byte(0)
+	if negative {
+		xorMask = 0xff
+	}
+	// Forward magnitude: pairs 00..99 mapped to 1..100 (0x01..0x64) + 0x00.
+	// Negative magnitude: bitwise complement 254..155 (0xfe..0x9b) + 0xff.
+	switch {
+	case last < integerDigits:
+		dst = appendBase100Pairs(dst, number[intStart+first:intStart+last+1], xorMask)
+	case first >= integerDigits:
+		dst = appendBase100Pairs(dst, number[intStart+first+1:intStart+last+2], xorMask)
+	default:
+		intPart := number[intStart+first : intStart+integerDigits]
+		fracPart := number[intStart+integerDigits+1 : intStart+last+2]
+		i := 0
+		for ; i+1 < len(intPart); i += 2 {
+			dst = append(dst, ((intPart[i]-'0')*10+(intPart[i+1]-'0')+1)^xorMask)
+		}
+		if i < len(intPart) {
+			dst = append(dst, ((intPart[i]-'0')*10+(fracPart[0]-'0')+1)^xorMask)
+			fracPart = fracPart[1:]
+		}
+		dst = appendBase100Pairs(dst, fracPart, xorMask)
+	}
+	dst = append(dst, xorMask)
 	invertDescending(dst[start:], direction)
 	return dst, true
+}
+
+func appendBase100Pairs[S ~[]byte | ~string](dst []byte, digits S, xorMask byte) []byte {
+	i := 0
+	for ; i+1 < len(digits); i += 2 {
+		dst = append(dst, ((digits[i]-'0')*10+(digits[i+1]-'0')+1)^xorMask)
+	}
+	if i < len(digits) {
+		dst = append(dst, ((digits[i]-'0')*10+1)^xorMask)
+	}
+	return dst
 }
 
 // NumberEncodedSize reports the exact byte length AppendNumber would append.
@@ -351,7 +389,7 @@ func NumberEncodedSize(number []byte) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	coefficientBytes := last - first + 1
+	coefficientBytes := (last-first)/2 + 1
 	if exponentBytes > math.MaxInt-3 ||
 		coefficientBytes > math.MaxInt-3-exponentBytes {
 		return 0, false
@@ -359,12 +397,25 @@ func NumberEncodedSize(number []byte) (int, bool) {
 	return 3 + exponentBytes + coefficientBytes, true
 }
 
-func makeAdjustedExponent(explicit decimalExponent, delta int64) adjustedExponent {
+func makeAdjustedExponent[S ~[]byte | ~string](explicit decimalExponent[S], delta int64) adjustedExponent[S] {
+	var zero S
 	if len(explicit.digits) == 0 {
-		if delta >= 0 {
-			return finishAdjustedExponent(false, nil, uint64(delta), magnitudeDirect)
+		if delta != math.MinInt64 {
+			return adjustedExponent[S]{compact: true, value: delta}
 		}
-		return finishAdjustedExponent(true, nil, absInt64(delta), magnitudeDirect)
+		return finishAdjustedExponent(true, zero, absInt64(delta), magnitudeDirect)
+	}
+	if len(explicit.digits) <= 18 {
+		// Any <=18-digit decimal is < 10^18; combined with |delta| <= 8*10^18,
+		// the sum fits strictly within [-MaxInt64, +MaxInt64] with no overflow.
+		const maxFastDelta = 8_000_000_000_000_000_000
+		if delta >= -maxFastDelta && delta <= maxFastDelta {
+			v := int64(parseDecimalMagnitude(explicit.digits))
+			if explicit.negative {
+				v = -v
+			}
+			return adjustedExponent[S]{compact: true, value: v + delta}
+		}
 	}
 	if delta == 0 {
 		return finishAdjustedExponent(explicit.negative, explicit.digits, 0, magnitudeCopy)
@@ -383,7 +434,7 @@ func makeAdjustedExponent(explicit decimalExponent, delta int64) adjustedExponen
 
 	switch compareDecimalMagnitude(explicit.digits, deltaMagnitude) {
 	case 0:
-		return adjustedExponent{compact: true}
+		return adjustedExponent[S]{compact: true}
 	case -1:
 		// The explicit magnitude is smaller, so it necessarily fits uint64.
 		// The result inherits delta's sign and is already materialized as one
@@ -391,7 +442,7 @@ func makeAdjustedExponent(explicit decimalExponent, delta int64) adjustedExponen
 		// but finishAdjustedExponent also handles the theoretical 2^63 case.
 		explicitMagnitude := parseDecimalMagnitude(explicit.digits)
 		return finishAdjustedExponent(
-			deltaNegative, nil, deltaMagnitude-explicitMagnitude, magnitudeDirect,
+			deltaNegative, zero, deltaMagnitude-explicitMagnitude, magnitudeDirect,
 		)
 	default:
 		return finishAdjustedExponent(
@@ -400,24 +451,56 @@ func makeAdjustedExponent(explicit decimalExponent, delta int64) adjustedExponen
 	}
 }
 
-func finishAdjustedExponent(
+func finishAdjustedExponent[S ~[]byte | ~string](
 	negative bool,
-	source []byte,
+	source S,
 	delta uint64,
 	operation magnitudeOperation,
-) adjustedExponent {
+) adjustedExponent[S] {
+	switch operation {
+	case magnitudeCopy:
+		if len(source) > 19 {
+			// source has no leading zeros, so >19 decimal digits strictly exceeds MaxInt64.
+			return adjustedExponent[S]{
+				negative:  negative,
+				digits:    len(source),
+				source:    source,
+				operation: magnitudeCopy,
+			}
+		}
+	case magnitudeAdd:
+		if len(source) > 19 {
+			return adjustedExponent[S]{
+				negative:  negative,
+				digits:    addWideMeta(source, delta),
+				source:    source,
+				delta:     delta,
+				operation: magnitudeAdd,
+			}
+		}
+	case magnitudeSubtract:
+		if len(source) > 20 {
+			return adjustedExponent[S]{
+				negative:  negative,
+				digits:    subWideMeta(source, delta),
+				source:    source,
+				delta:     delta,
+				operation: magnitudeSubtract,
+			}
+		}
+	}
 	digits, magnitude, magnitudeOK := magnitudeMetadata(source, delta, operation)
 	if digits == 0 {
-		return adjustedExponent{compact: true}
+		return adjustedExponent[S]{compact: true}
 	}
 	if magnitudeOK && magnitude <= uint64(math.MaxInt64) {
 		value := int64(magnitude)
 		if negative {
 			value = -value
 		}
-		return adjustedExponent{compact: true, value: value}
+		return adjustedExponent[S]{compact: true, value: value}
 	}
-	return adjustedExponent{
+	return adjustedExponent[S]{
 		negative:  negative,
 		digits:    digits,
 		source:    source,
@@ -426,7 +509,7 @@ func finishAdjustedExponent(
 	}
 }
 
-func appendAdjustedExponent(dst []byte, adjusted adjustedExponent, negativeNumber bool) []byte {
+func appendAdjustedExponent[S ~[]byte | ~string](dst []byte, adjusted adjustedExponent[S], negativeNumber bool) []byte {
 	if adjusted.compact {
 		return appendExponent(dst, adjusted.value, negativeNumber)
 	}
@@ -450,7 +533,7 @@ func appendAdjustedExponent(dst []byte, adjusted adjustedExponent, negativeNumbe
 	return dst
 }
 
-func adjustedEncodedSize(adjusted adjustedExponent) (int, bool) {
+func adjustedEncodedSize[S ~[]byte | ~string](adjusted adjustedExponent[S]) (int, bool) {
 	if !adjusted.compact {
 		if adjusted.digits > math.MaxInt-1-expWideLengthBytes {
 			return 0, false
@@ -479,7 +562,7 @@ func absInt64(value int64) uint64 {
 	return uint64(-(value + 1)) + 1
 }
 
-func compareDecimalMagnitude(digits []byte, value uint64) int {
+func compareDecimalMagnitude[S ~[]byte | ~string](digits S, value uint64) int {
 	valueDigits := 1
 	for rest := value; rest >= 10; rest /= 10 {
 		valueDigits++
@@ -501,28 +584,28 @@ func compareDecimalMagnitude(digits []byte, value uint64) int {
 	}
 }
 
-func parseDecimalMagnitude(digits []byte) uint64 {
+func parseDecimalMagnitude[S ~[]byte | ~string](digits S) uint64 {
 	var value uint64
-	for _, digit := range digits {
-		value = value*10 + uint64(digit-'0')
+	for i := 0; i < len(digits); i++ {
+		value = value*10 + uint64(digits[i]-'0')
 	}
 	return value
 }
 
-type magnitudeCursor struct {
+type magnitudeCursor[S ~[]byte | ~string] struct {
 	sourceIndex int
-	source      []byte
+	source      S
 	delta       uint64
 	carry       int
 	operation   magnitudeOperation
 }
 
-func newMagnitudeCursor(
-	source []byte,
+func newMagnitudeCursor[S ~[]byte | ~string](
+	source S,
 	delta uint64,
 	operation magnitudeOperation,
-) magnitudeCursor {
-	return magnitudeCursor{
+) magnitudeCursor[S] {
+	return magnitudeCursor[S]{
 		sourceIndex: len(source) - 1,
 		source:      source,
 		delta:       delta,
@@ -531,7 +614,7 @@ func newMagnitudeCursor(
 }
 
 // next returns result digits from least to most significant.
-func (cursor *magnitudeCursor) next() (byte, bool) {
+func (cursor *magnitudeCursor[S]) next() (byte, bool) {
 	switch cursor.operation {
 	case magnitudeDirect:
 		if cursor.delta == 0 {
@@ -582,8 +665,8 @@ func (cursor *magnitudeCursor) next() (byte, bool) {
 	}
 }
 
-func magnitudeMetadata(
-	source []byte,
+func magnitudeMetadata[S ~[]byte | ~string](
+	source S,
 	delta uint64,
 	operation magnitudeOperation,
 ) (digits int, value uint64, valueOK bool) {
@@ -609,11 +692,22 @@ func magnitudeMetadata(
 	return digits, value, digits <= 19
 }
 
-func appendMagnitude(dst []byte, adjusted adjustedExponent) []byte {
-	start := len(dst)
-	for i := 0; i < adjusted.digits; i++ {
-		dst = append(dst, 0)
+func appendMagnitude[S ~[]byte | ~string](dst []byte, adjusted adjustedExponent[S]) []byte {
+	switch adjusted.operation {
+	case magnitudeCopy:
+		return append(dst, adjusted.source...)
+	case magnitudeAdd:
+		if len(adjusted.source) > 19 {
+			return appendWideAdd(dst, adjusted.source, adjusted.delta)
+		}
+	case magnitudeSubtract:
+		if len(adjusted.source) > 20 {
+			return appendWideSub(dst, adjusted.source, adjusted.delta)
+		}
 	}
+	dst = slices.Grow(dst, adjusted.digits)
+	start := len(dst)
+	dst = dst[:start+adjusted.digits]
 	cursor := newMagnitudeCursor(adjusted.source, adjusted.delta, adjusted.operation)
 	for position := 0; ; position++ {
 		digit, ok := cursor.next()
@@ -627,6 +721,143 @@ func appendMagnitude(dst []byte, adjusted adjustedExponent) []byte {
 	return dst
 }
 
+func decimalDigitCount(v uint64) int {
+	n := 1
+	for v >= 10 {
+		v /= 10
+		n++
+	}
+	return n
+}
+
+func addWideMeta[S ~[]byte | ~string](source S, delta uint64) int {
+	k := decimalDigitCount(delta)
+	prefixEnd := len(source) - k
+	rest := delta
+	carry := 0
+	for pos := k - 1; pos >= 0; pos-- {
+		sum := int(source[prefixEnd+pos]-'0') + int(rest%10) + carry
+		rest /= 10
+		carry = sum / 10
+	}
+	if carry == 0 {
+		return len(source)
+	}
+	p := prefixEnd - 1
+	for p >= 0 && source[p] == '9' {
+		p--
+	}
+	if p < 0 {
+		return len(source) + 1
+	}
+	return len(source)
+}
+
+func subWideMeta[S ~[]byte | ~string](source S, delta uint64) int {
+	k := decimalDigitCount(delta)
+	prefixEnd := len(source) - k
+	rest := delta
+	borrow := 0
+	for pos := k - 1; pos >= 0; pos-- {
+		diff := int(source[prefixEnd+pos]-'0') - int(rest%10) - borrow
+		rest /= 10
+		if diff < 0 {
+			borrow = 1
+		} else {
+			borrow = 0
+		}
+	}
+	if borrow == 0 {
+		return len(source)
+	}
+	p := prefixEnd - 1
+	for p >= 0 && source[p] == '0' {
+		p--
+	}
+	if p == 0 && source[0] == '1' {
+		return len(source) - 1
+	}
+	return len(source)
+}
+
+func appendWideAdd[S ~[]byte | ~string](dst []byte, source S, delta uint64) []byte {
+	var tail [20]byte
+	k := decimalDigitCount(delta)
+	prefixEnd := len(source) - k
+	rest := delta
+	carry := 0
+	for pos := k - 1; pos >= 0; pos-- {
+		sum := int(source[prefixEnd+pos]-'0') + int(rest%10) + carry
+		rest /= 10
+		tail[pos] = byte(sum%10) + '0'
+		carry = sum / 10
+	}
+	if carry == 0 {
+		dst = append(dst, source[:prefixEnd]...)
+		return append(dst, tail[:k]...)
+	}
+	p := prefixEnd - 1
+	for p >= 0 && source[p] == '9' {
+		p--
+	}
+	if p >= 0 {
+		dst = append(dst, source[:p]...)
+		dst = append(dst, source[p]+1)
+		dst = appendRepeatedByte(dst, '0', prefixEnd-p-1)
+	} else {
+		dst = append(dst, '1')
+		dst = appendRepeatedByte(dst, '0', prefixEnd)
+	}
+	return append(dst, tail[:k]...)
+}
+
+func appendWideSub[S ~[]byte | ~string](dst []byte, source S, delta uint64) []byte {
+	var tail [20]byte
+	k := decimalDigitCount(delta)
+	prefixEnd := len(source) - k
+	rest := delta
+	borrow := 0
+	for pos := k - 1; pos >= 0; pos-- {
+		diff := int(source[prefixEnd+pos]-'0') - int(rest%10) - borrow
+		rest /= 10
+		if diff < 0 {
+			diff += 10
+			borrow = 1
+		} else {
+			borrow = 0
+		}
+		tail[pos] = byte(diff) + '0'
+	}
+	if borrow == 0 {
+		dst = append(dst, source[:prefixEnd]...)
+		return append(dst, tail[:k]...)
+	}
+	p := prefixEnd - 1
+	for p >= 0 && source[p] == '0' {
+		p--
+	}
+	dst = append(dst, source[:p]...)
+	if middle := source[p] - 1; p > 0 || middle != '0' {
+		dst = append(dst, middle)
+	}
+	dst = appendRepeatedByte(dst, '9', prefixEnd-p-1)
+	return append(dst, tail[:k]...)
+}
+
+func appendRepeatedByte(dst []byte, b byte, n int) []byte {
+	if n <= 0 {
+		return dst
+	}
+	dst = slices.Grow(dst, n)
+	start := len(dst)
+	dst = dst[:start+n]
+	fill := dst[start:]
+	for i := range fill {
+		fill[i] = b
+	}
+	return dst
+}
+
 // AppendString appends decoded UTF-8 string bytes. Zero-zero terminates the
 // component; embedded zero is escaped as zero-0xff. This is prefix-free and
 // preserves byte order.
@@ -636,12 +867,22 @@ func AppendString(dst, decoded []byte, direction Direction) ([]byte, bool) {
 	}
 	start := len(dst)
 	dst = append(dst, tagString)
-	for _, b := range decoded {
-		dst = appendStringByte(dst, b)
-	}
+	dst = appendEscapedStringBytes(dst, decoded)
 	dst = append(dst, 0, 0)
 	invertDescending(dst[start:], direction)
 	return dst, true
+}
+
+func appendEscapedStringBytes(dst, decoded []byte) []byte {
+	for {
+		idx := bytes.IndexByte(decoded, 0)
+		if idx < 0 {
+			return append(dst, decoded...)
+		}
+		dst = append(dst, decoded[:idx]...)
+		dst = append(dst, 0, 0xff)
+		decoded = decoded[idx+1:]
+	}
 }
 
 // StringEncodedSize reports the exact byte length AppendString would append.
@@ -652,13 +893,16 @@ func StringEncodedSize(decoded []byte) (int, bool) {
 		return 0, false
 	}
 	size := 3 + len(decoded) // tag and two-byte terminator
-	for _, b := range decoded {
-		if b == 0 {
-			if size == math.MaxInt {
-				return 0, false
-			}
-			size++
+	for rem := decoded; len(rem) > 0; {
+		idx := bytes.IndexByte(rem, 0)
+		if idx < 0 {
+			break
 		}
+		if size == math.MaxInt {
+			return 0, false
+		}
+		size++
+		rem = rem[idx+1:]
 	}
 	return size, true
 }
@@ -820,41 +1064,55 @@ func invert(value []byte) {
 	}
 }
 
-// numberParts returns normalized decimal geometry without materializing a
-// digit buffer. first and last address the combined integer+fraction sequence;
-// first < 0 denotes zero.
-func numberParts(number []byte) (
+// numberParts validates RFC 8259 JSON number syntax and returns normalized
+// decimal geometry in a single pass without materializing a digit buffer.
+// first and last address the combined integer+fraction sequence; first < 0
+// denotes zero.
+func numberParts[S ~[]byte | ~string](number S) (
 	negative bool,
 	integerDigits, first, last int,
-	exponent decimalExponent,
+	exponent decimalExponent[S],
 	ok bool,
 ) {
-	if !validNumber(number) {
-		return false, 0, 0, 0, decimalExponent{}, false
+	if len(number) == 0 {
+		return false, 0, 0, 0, decimalExponent[S]{}, false
 	}
 	i := 0
-	if number[i] == '-' {
+	if number[0] == '-' {
 		negative = true
 		i++
+		if i == len(number) {
+			return false, 0, 0, 0, decimalExponent[S]{}, false
+		}
 	}
 	integerStart := i
-	for i < len(number) && number[i] >= '0' && number[i] <= '9' {
+	first, last = -1, -1
+	digitIndex := 0
+	if number[i] == '0' {
 		i++
+		digitIndex = 1
+		if i < len(number) && number[i] >= '0' && number[i] <= '9' {
+			return false, 0, 0, 0, decimalExponent[S]{}, false
+		}
+	} else if number[i] >= '1' && number[i] <= '9' {
+		first = 0
+		last = 0
+		i++
+		digitIndex = 1
+		for i < len(number) && number[i] >= '0' && number[i] <= '9' {
+			if number[i] != '0' {
+				last = digitIndex
+			}
+			digitIndex++
+			i++
+		}
+	} else {
+		return false, 0, 0, 0, decimalExponent[S]{}, false
 	}
 	integerDigits = i - integerStart
-	digitIndex := 0
-	first, last = -1, -1
-	for j := integerStart; j < i; j++ {
-		if number[j] != '0' {
-			if first < 0 {
-				first = digitIndex
-			}
-			last = digitIndex
-		}
-		digitIndex++
-	}
 	if i < len(number) && number[i] == '.' {
 		i++
+		fracStart := i
 		for i < len(number) && number[i] >= '0' && number[i] <= '9' {
 			if number[i] != '0' {
 				if first < 0 {
@@ -865,74 +1123,38 @@ func numberParts(number []byte) (
 			digitIndex++
 			i++
 		}
+		if i == fracStart {
+			return false, 0, 0, 0, decimalExponent[S]{}, false
+		}
 	}
 	if i == len(number) {
-		return negative, integerDigits, first, last, decimalExponent{}, true
+		return negative, integerDigits, first, last, decimalExponent[S]{}, true
+	}
+	if number[i] != 'e' && number[i] != 'E' {
+		return false, 0, 0, 0, decimalExponent[S]{}, false
 	}
 	i++ // e/E
-	if number[i] == '+' || number[i] == '-' {
+	if i < len(number) && (number[i] == '+' || number[i] == '-') {
 		exponent.negative = number[i] == '-'
 		i++
 	}
+	expStart := i
 	for i < len(number) && number[i] == '0' {
 		i++
 	}
-	if i < len(number) {
-		exponent.digits = number[i:]
+	sigStart := i
+	for i < len(number) && number[i] >= '0' && number[i] <= '9' {
+		i++
+	}
+	if i == expStart || i != len(number) {
+		return false, 0, 0, 0, decimalExponent[S]{}, false
+	}
+	if sigStart < i {
+		exponent.digits = number[sigStart:i]
 	} else {
 		exponent.negative = false
 	}
 	return negative, integerDigits, first, last, exponent, true
-}
-
-func validNumber(number []byte) bool {
-	if len(number) == 0 {
-		return false
-	}
-	i := 0
-	if number[i] == '-' {
-		i++
-		if i == len(number) {
-			return false
-		}
-	}
-	if number[i] == '0' {
-		i++
-		if i < len(number) && number[i] >= '0' && number[i] <= '9' {
-			return false
-		}
-	} else {
-		if number[i] < '1' || number[i] > '9' {
-			return false
-		}
-		for i < len(number) && number[i] >= '0' && number[i] <= '9' {
-			i++
-		}
-	}
-	if i < len(number) && number[i] == '.' {
-		i++
-		start := i
-		for i < len(number) && number[i] >= '0' && number[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return false
-		}
-	}
-	if i < len(number) && (number[i] == 'e' || number[i] == 'E') {
-		i++
-		if i < len(number) && (number[i] == '+' || number[i] == '-') {
-			i++
-		}
-		start := i
-		for i < len(number) && number[i] >= '0' && number[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return false
-		}
-	}
-	return i == len(number)
 }
 
 func decodeHex4(raw []byte, start int) (uint16, int, bool) {
