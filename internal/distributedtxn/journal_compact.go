@@ -146,7 +146,35 @@ func (j *Journal) Compact() error {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.closed {
+	for j.draining {
+		if j.closed || j.closing {
+			return ErrJournalClosed
+		}
+		ch := j.compactDone
+		if ch == nil {
+			ch = make(chan struct{})
+			j.compactDone = ch
+		}
+		j.mu.Unlock()
+		<-ch
+		j.mu.Lock()
+	}
+	if j.closed || j.closing {
+		return ErrJournalClosed
+	}
+	if j.sticky != nil {
+		return j.sticky
+	}
+	j.draining = true
+	defer func() {
+		j.draining = false
+		if j.compactDone != nil {
+			close(j.compactDone)
+			j.compactDone = nil
+		}
+	}()
+	j.drainInFlightLocked()
+	if j.closed || j.closing {
 		return ErrJournalClosed
 	}
 	if j.sticky != nil {
@@ -264,18 +292,19 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 	slices.SortFunc(targetIDs, compareJournalID)
 
 	var retained uint64
+	var entryBuf []byte
 	write := func(kind journalEntryKind, state byte, revision uint64, id ID, payload []byte) error {
 		entryBytes := journalEncodedEntryBytes(len(payload))
 		if retained > MaxRetainedJournalBytes || entryBytes > MaxRetainedJournalBytes-retained ||
 			uint64(len(payload)) > MaxTargetRecordBytes {
 			return ErrTooLarge
 		}
-		entry := encodeJournalEntry(kind, state, revision, id, payload)
-		n, err := file.Write(entry)
+		entryBuf = appendJournalEntry(entryBuf[:0], kind, state, revision, id, payload)
+		n, err := file.Write(entryBuf)
 		if err != nil {
 			return err
 		}
-		if n != len(entry) {
+		if n != len(entryBuf) {
 			return io.ErrShortWrite
 		}
 		retained += entryBytes

@@ -8,6 +8,8 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -762,4 +764,647 @@ func BenchmarkJournalStatus(b *testing.B) {
 			b.Fatal("missing status")
 		}
 	}
+}
+
+func journalIDFromUint64(n uint64) ID {
+	var id ID
+	binary.LittleEndian.PutUint64(id[:8], n)
+	binary.LittleEndian.PutUint64(id[8:], n^0x9e3779b97f4a7c15)
+	return id
+}
+
+func TestJournalGroupCommitSyncErrorPoisonsAllWaiters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	const batch2Waiters = 16
+	errInjectedSync := errors.New("injected fsync failure")
+
+	batch1Entered := make(chan struct{})
+	releaseBatch1 := make(chan struct{})
+	var syncCalls atomic.Int32
+	var batch2WriteBytes atomic.Int64
+	var lastSize atomic.Int64
+
+	j.mu.Lock()
+	j.syncHook = func(f *os.File) error {
+		call := syncCalls.Add(1)
+		if call == 1 {
+			if info, statErr := f.Stat(); statErr == nil {
+				lastSize.Store(info.Size())
+			}
+			close(batch1Entered)
+			<-releaseBatch1
+			return f.Sync()
+		}
+		if info, statErr := f.Stat(); statErr == nil {
+			batch2WriteBytes.Store(info.Size() - lastSize.Load())
+		}
+		return errInjectedSync
+	}
+	j.mu.Unlock()
+
+	// Start batch 1 leader and wait until it is inside Sync().
+	batch1ID := journalIDFromUint64(1)
+	batch1Raw := journalCoordinator(t, batch1ID)
+	batch1Done := make(chan error, 1)
+	go func() {
+		_, stageErr := j.StageCoordinator(batch1Raw)
+		batch1Done <- stageErr
+	}()
+	<-batch1Entered
+
+	// Launch 16 concurrent goroutines that will all coalesce into batch 2.
+	waiterIDs := make([]ID, batch2Waiters)
+	waiterRaws := make([][]byte, batch2Waiters)
+	for i := range batch2Waiters {
+		waiterIDs[i] = journalIDFromUint64(uint64(i + 100))
+		waiterRaws[i] = journalCoordinator(t, waiterIDs[i])
+	}
+	waiterErrs := make([]error, batch2Waiters)
+	var wg sync.WaitGroup
+	wg.Add(batch2Waiters)
+	for i := range batch2Waiters {
+		go func(idx int) {
+			defer wg.Done()
+			_, waiterErrs[idx] = j.StageCoordinator(waiterRaws[idx])
+		}(i)
+	}
+
+	// Wait until all 16 goroutines have enqueued into j.pendingOps.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		j.mu.Lock()
+		queued := len(j.pendingOps)
+		j.mu.Unlock()
+		if queued == batch2Waiters {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseBatch1)
+			t.Fatalf("timed out waiting for %d waiters to coalesce; got %d", batch2Waiters, queued)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release batch 1; batch 2 will immediately flush all 16 coalesced entries
+	// in a single Write + Sync and hit errInjectedSync.
+	close(releaseBatch1)
+	if err := <-batch1Done; err != nil {
+		t.Fatalf("batch 1 failed: %v", err)
+	}
+	wg.Wait()
+
+	if calls := syncCalls.Load(); calls != 2 {
+		t.Fatalf("syncCalls = %d, want 2 (1 for batch1 + 1 coalesced batch2)", calls)
+	}
+	wantBatch2Bytes := int64(batch2Waiters) * int64(journalEncodedEntryBytes(len(waiterRaws[0])))
+	if got := batch2WriteBytes.Load(); got != wantBatch2Bytes {
+		t.Fatalf("batch2 combined Write size = %d, want %d", got, wantBatch2Bytes)
+	}
+
+	// Every single waiter in batch 2 must receive ErrOutcomeUnknown + errInjectedSync,
+	// and none of their entries may be published in memory.
+	for i, werr := range waiterErrs {
+		if !errors.Is(werr, ErrOutcomeUnknown) || !errors.Is(werr, errInjectedSync) {
+			t.Fatalf("waiter[%d] err = %v, want ErrOutcomeUnknown + errInjectedSync", i, werr)
+		}
+		if _, ok := j.CoordinatorStatus(waiterIDs[i]); ok {
+			t.Fatalf("waiter[%d] was published in memory despite Sync failure", i)
+		}
+	}
+
+	// Batch 1 coordinator must still be visible.
+	if st, ok := j.CoordinatorStatus(batch1ID); !ok || st.CoordinatorState != CoordinatorStaging {
+		t.Fatalf("batch 1 coordinator status = %+v, %v", st, ok)
+	}
+
+	// All subsequent operations (stage, transition, compact) must see the sticky poison.
+	if _, err := j.StageCoordinator(journalCoordinator(t, journalIDFromUint64(999))); !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, errInjectedSync) {
+		t.Fatalf("subsequent StageCoordinator err = %v, want sticky poison", err)
+	}
+	if _, err := j.TransitionCoordinator(batch1ID, 1, CoordinatorCommitted); !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, errInjectedSync) {
+		t.Fatalf("subsequent TransitionCoordinator err = %v, want sticky poison", err)
+	}
+	if err := j.Compact(); !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, errInjectedSync) {
+		t.Fatalf("subsequent Compact err = %v, want sticky poison", err)
+	}
+}
+
+func TestJournalGroupCommitConcurrentCompactAndClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	const txnsPerWorker = 12
+	var committed sync.Map
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(worker int) {
+			defer wg.Done()
+			for k := range txnsPerWorker {
+				id := journalIDFromUint64(uint64(worker*1000 + k + 1))
+				raw := journalCoordinator(t, id)
+				if _, err := j.StageCoordinator(raw); err != nil {
+					if errors.Is(err, ErrJournalClosed) {
+						return
+					}
+					t.Errorf("StageCoordinator(%d,%d): %v", worker, k, err)
+					return
+				}
+				if _, err := j.TransitionCoordinator(id, 1, CoordinatorCommitted); err != nil {
+					if errors.Is(err, ErrJournalClosed) {
+						return
+					}
+					t.Errorf("TransitionCoordinator commit(%d,%d): %v", worker, k, err)
+					return
+				}
+				if _, err := j.TransitionCoordinator(id, 2, CoordinatorRetired); err != nil {
+					if errors.Is(err, ErrJournalClosed) {
+						return
+					}
+					t.Errorf("TransitionCoordinator retire(%d,%d): %v", worker, k, err)
+					return
+				}
+				committed.Store(id, true)
+			}
+		}(w)
+	}
+
+	// Concurrently compact while writers are active.
+	compactDone := make(chan struct{})
+	go func() {
+		defer close(compactDone)
+		for range 3 {
+			if err := j.Compact(); err != nil && !errors.Is(err, ErrJournalClosed) {
+				t.Errorf("Compact: %v", err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	<-compactDone
+	if err := j.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := OpenJournal(path)
+	if err != nil {
+		t.Fatalf("reopen after concurrent group-commit + compact: %v", err)
+	}
+	defer reopened.Close()
+
+	committedCount := 0
+	committed.Range(func(key, _ any) bool {
+		id := key.(ID)
+		st, ok := reopened.CoordinatorStatus(id)
+		if !ok || st.CoordinatorState != CoordinatorRetired || st.Revision != 3 {
+			t.Fatalf("recovered %x = %+v, %v; want Retired rev 3", id, st, ok)
+		}
+		committedCount++
+		return true
+	})
+	if committedCount != workers*txnsPerWorker {
+		t.Fatalf("committedCount = %d, want %d", committedCount, workers*txnsPerWorker)
+	}
+}
+
+func TestJournalGroupCommitSameIDAndOverlappingScopes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent conflicting transitions on the SAME coordinator ID.
+	id := journalIDFromUint64(777)
+	if _, err := j.StageCoordinator(journalCoordinator(t, id)); err != nil {
+		t.Fatal(err)
+	}
+	var wins atomic.Int32
+	var conflicts atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if _, err := j.TransitionCoordinator(id, 1, CoordinatorCommitted); err == nil {
+			wins.Add(1)
+		} else if errors.Is(err, ErrJournalConflict) {
+			conflicts.Add(1)
+		} else {
+			t.Errorf("unexpected commit err: %v", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		if _, err := j.TransitionCoordinator(id, 1, CoordinatorAborted); err == nil {
+			wins.Add(1)
+		} else if errors.Is(err, ErrJournalConflict) {
+			conflicts.Add(1)
+		} else {
+			t.Errorf("unexpected abort err: %v", err)
+		}
+	}()
+	wg.Wait()
+	if wins.Load() != 1 || conflicts.Load() != 1 {
+		t.Fatalf("same-ID race: wins=%d conflicts=%d, want 1 and 1", wins.Load(), conflicts.Load())
+	}
+
+	// 2. Concurrent overlapping StageTarget scopes: exactly one must succeed,
+	// the other must fail with ErrJournalBusy.
+	makeScopedTarget := func(tid ID, start, end uint32) []byte {
+		raw, encErr := AppendTarget(nil, TargetRecord{
+			ID: tid, State: TargetStaged, Revision: 1, RoutingVersion: 9,
+			AllocationGeneration: 4, OwnershipEpoch: 7,
+			CoordinatorDistribution: []byte("docs"), CoordinatorShard: []byte("-40"),
+			CoordinatorAllocation: 4, CoordinatorRoutingVersion: 9, CoordinatorOwnershipEpoch: 7,
+			BucketBits: 8, IntentScopes: []IntentScope{{Start: start, End: end}},
+			MutationDigest: journalDigest(tid[0] + 1), Mutation: []byte("m"),
+		})
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		return raw
+	}
+	rawA := makeScopedTarget(journalIDFromUint64(801), 0, 10)
+	rawB := makeScopedTarget(journalIDFromUint64(802), 5, 15)
+	var stageWins, stageBusy atomic.Int32
+	wg.Add(2)
+	for _, raw := range [][]byte{rawA, rawB} {
+		go func(payload []byte) {
+			defer wg.Done()
+			if _, err := j.StageTarget(payload); err == nil {
+				stageWins.Add(1)
+			} else if errors.Is(err, ErrJournalBusy) {
+				stageBusy.Add(1)
+			} else {
+				t.Errorf("unexpected StageTarget err: %v", err)
+			}
+		}(raw)
+	}
+	wg.Wait()
+	if stageWins.Load() != 1 || stageBusy.Load() != 1 {
+		t.Fatalf("overlapping StageTarget race: wins=%d busy=%d, want 1 and 1", stageWins.Load(), stageBusy.Load())
+	}
+
+	if err := j.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Reopening must replay cleanly without ErrCorrupt.
+	reopened, err := OpenJournal(path)
+	if err != nil {
+		t.Fatalf("reopen after same-ID/scope races: %v", err)
+	}
+	_ = reopened.Close()
+}
+
+func TestJournalGroupCommitCloseRacesCompactAndFailingBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	errInjected := errors.New("injected batch1 sync error")
+	batch1Entered := make(chan struct{})
+	releaseBatch1 := make(chan struct{})
+	var syncCalls atomic.Int32
+
+	j.mu.Lock()
+	j.syncHook = func(f *os.File) error {
+		if syncCalls.Add(1) == 1 {
+			close(batch1Entered)
+			<-releaseBatch1
+			return errInjected
+		}
+		return f.Sync()
+	}
+	j.mu.Unlock()
+
+	// 1. Start failing batch1.
+	batch1Err := make(chan error, 1)
+	go func() {
+		_, e := j.StageCoordinator(journalCoordinator(t, journalIDFromUint64(5001)))
+		batch1Err <- e
+	}()
+	<-batch1Entered
+
+	// 2. Queue 8 waiters into batch2 behind failing batch1.
+	const batch2Waiters = 8
+	waiterErrs := make([]error, batch2Waiters)
+	var batch2WG sync.WaitGroup
+	batch2WG.Add(batch2Waiters)
+	for i := range batch2Waiters {
+		raw := journalCoordinator(t, journalIDFromUint64(uint64(5100+i)))
+		go func(idx int, payload []byte) {
+			defer batch2WG.Done()
+			_, waiterErrs[idx] = j.StageCoordinator(payload)
+		}(i, raw)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		j.mu.Lock()
+		queued := len(j.pendingOps)
+		j.mu.Unlock()
+		if queued == batch2Waiters {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseBatch1)
+			t.Fatalf("timed out waiting for batch2 waiters: got %d", queued)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 3. Concurrently invoke 2 Compact() calls and 1 Close() while batch1 is in flight.
+	compactErr1 := make(chan error, 1)
+	compactErr2 := make(chan error, 1)
+	closeErr := make(chan error, 1)
+	go func() { compactErr1 <- j.Compact() }()
+	go func() { compactErr2 <- j.Compact() }()
+
+	// Wait until Compact() has entered draining, then invoke Close().
+	for {
+		j.mu.Lock()
+		draining := j.draining
+		j.mu.Unlock()
+		if draining {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseBatch1)
+			t.Fatal("timed out waiting for Compact to enter draining")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go func() { closeErr <- j.Close() }()
+	for {
+		j.mu.Lock()
+		closing := j.closing
+		j.mu.Unlock()
+		if closing {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseBatch1)
+			t.Fatal("timed out waiting for Close to enter closing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 4. Release batch1 and confirm clean drain without deadlock or race.
+	close(releaseBatch1)
+
+	if err := <-batch1Err; !errors.Is(err, ErrOutcomeUnknown) || !errors.Is(err, errInjected) {
+		t.Fatalf("batch1 err = %v, want ErrOutcomeUnknown + errInjected", err)
+	}
+	batch2WG.Wait()
+	for i, werr := range waiterErrs {
+		if !errors.Is(werr, ErrOutcomeUnknown) || !errors.Is(werr, errInjected) {
+			t.Fatalf("batch2 waiter[%d] err = %v, want ErrOutcomeUnknown + errInjected", i, werr)
+		}
+	}
+	if calls := syncCalls.Load(); calls != 1 {
+		t.Fatalf("syncCalls = %d, want 1 (batch2 must not write after batch1 poisoned sticky)", calls)
+	}
+	if err := <-closeErr; err != nil {
+		t.Fatalf("Close err = %v", err)
+	}
+	for idx, ch := range []chan error{compactErr1, compactErr2} {
+		if err := <-ch; !errors.Is(err, ErrJournalClosed) {
+			t.Fatalf("Compact[%d] err = %v, want ErrJournalClosed", idx, err)
+		}
+	}
+}
+
+func TestJournalGroupCommitConcurrentManifestNearLimit(t *testing.T) {
+	descriptor, pages := buildManifest(t, 16)
+	pageLen := uint64(len(pages[0]))
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	const numCoords = 6
+	coordIDs := make([]ID, numCoords)
+	for i := range numCoords {
+		coordIDs[i] = journalIDFromUint64(uint64(6000 + i))
+		raw, encErr := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
+			ID: coordIDs[i], State: CoordinatorStaging, Revision: 1,
+			CatalogGeneration: 11, RecoveryDeadline: 99, Manifest: descriptor,
+		})
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		if _, err := j.StageManifestCoordinator(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Leave room for exactly 2 manifest pages out of 6 concurrent callers.
+	j.mu.Lock()
+	j.manifestBytes = MaxActiveManifestBytes - 2*pageLen
+	j.mu.Unlock()
+
+	var okCount, tooLargeCount atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(numCoords)
+	for i := range numCoords {
+		go func(id ID) {
+			defer wg.Done()
+			targets := make([]TransactionTargetRef, MaxManifestPageTargets)
+			identities := make([]byte, MaxManifestPageTargets*MaxShardIdentityBytes*2)
+			_, stageErr := j.StageManifestSegment(id, pages[0], targets, identities)
+			if stageErr == nil {
+				okCount.Add(1)
+			} else if errors.Is(stageErr, ErrTooLarge) {
+				tooLargeCount.Add(1)
+			} else {
+				t.Errorf("StageManifestSegment(%x): unexpected err %v", id, stageErr)
+			}
+		}(coordIDs[i])
+	}
+	wg.Wait()
+
+	if okCount.Load() != 2 || tooLargeCount.Load() != numCoords-2 {
+		t.Fatalf("ok=%d tooLarge=%d, want 2 and %d", okCount.Load(), tooLargeCount.Load(), numCoords-2)
+	}
+	if usage := j.Usage(); usage.ActiveManifestBytes != MaxActiveManifestBytes {
+		t.Fatalf("ActiveManifestBytes = %d, want exact ceiling %d", usage.ActiveManifestBytes, MaxActiveManifestBytes)
+	}
+}
+
+func TestJournalGroupCommitBatchSizeCapPreservesTornTailBound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+
+	// Two 10 MiB targets together (~20 MiB) exceed maxGroupCommitBatchBytes (~16 MiB),
+	// so they must never coalesce into a single Write larger than isTornEOFTail's bound.
+	makeLargeTarget := func(id ID, scopeStart uint32) []byte {
+		mutation := make([]byte, 10<<20)
+		mutation[0] = id[0]
+		raw, encErr := AppendTarget(nil, TargetRecord{
+			ID: id, State: TargetStaged, Revision: 1, RoutingVersion: 9,
+			AllocationGeneration: 4, OwnershipEpoch: 7,
+			CoordinatorDistribution: []byte("docs"), CoordinatorShard: []byte("-40"),
+			CoordinatorAllocation: 4, CoordinatorRoutingVersion: 9, CoordinatorOwnershipEpoch: 7,
+			BucketBits: 8, IntentScopes: []IntentScope{{Start: scopeStart, End: scopeStart + 1}},
+			MutationDigest: journalDigest(id[0] + 1), Mutation: mutation,
+		})
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		return raw
+	}
+
+	raw1 := makeLargeTarget(journalIDFromUint64(7001), 0)
+	raw2 := makeLargeTarget(journalIDFromUint64(7002), 1)
+	raw3 := makeLargeTarget(journalIDFromUint64(7003), 2)
+
+	batch1Entered := make(chan struct{})
+	releaseBatch1 := make(chan struct{})
+	var syncCalls atomic.Int32
+	var maxWriteSize atomic.Int64
+	var lastSize atomic.Int64
+
+	j.mu.Lock()
+	j.syncHook = func(f *os.File) error {
+		call := syncCalls.Add(1)
+		if info, statErr := f.Stat(); statErr == nil {
+			prev := lastSize.Swap(info.Size())
+			delta := info.Size() - prev
+			for {
+				cur := maxWriteSize.Load()
+				if delta <= cur || maxWriteSize.CompareAndSwap(cur, delta) {
+					break
+				}
+			}
+		}
+		if call == 1 {
+			close(batch1Entered)
+			<-releaseBatch1
+		}
+		return f.Sync()
+	}
+	j.mu.Unlock()
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, e := j.StageTarget(raw1)
+		done1 <- e
+	}()
+	<-batch1Entered
+
+	// While batch1 is flushing, launch two 10 MiB targets concurrently.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, raw := range [][]byte{raw2, raw3} {
+		go func(payload []byte) {
+			defer wg.Done()
+			if _, e := j.StageTarget(payload); e != nil {
+				t.Errorf("StageTarget: %v", e)
+			}
+		}(raw)
+	}
+
+	// Wait until one of the 10 MiB targets is queued in pendingOps.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		j.mu.Lock()
+		queued := len(j.pendingOps)
+		j.mu.Unlock()
+		if queued >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseBatch1)
+			t.Fatal("timed out waiting for large target to enqueue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(releaseBatch1)
+	if err := <-done1; err != nil {
+		t.Fatalf("raw1: %v", err)
+	}
+	wg.Wait()
+
+	if calls := syncCalls.Load(); calls != 3 {
+		t.Fatalf("syncCalls = %d, want 3 (each 10 MiB target must stay within maxGroupCommitBatchBytes)", calls)
+	}
+	if got := uint64(maxWriteSize.Load()); got > maxGroupCommitBatchBytes {
+		t.Fatalf("max single Write size = %d > maxGroupCommitBatchBytes (%d)", got, maxGroupCommitBatchBytes)
+	}
+}
+
+func BenchmarkJournalConcurrentGroupCommit(b *testing.B) {
+	run := func(b *testing.B, workers int) {
+		path := filepath.Join(b.TempDir(), "bench.vtj")
+		j, err := OpenJournal(path)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer j.Close()
+
+		var syncCount atomic.Int64
+		j.mu.Lock()
+		j.syncHook = func(f *os.File) error {
+			syncCount.Add(1)
+			return f.Sync()
+		}
+		j.mu.Unlock()
+
+		// AbortTarget on a fresh ID (fence tombstone) is a 44-byte zero-payload
+		// durable append, isolating journal group-commit IOPS and encode-buffer reuse.
+		var seq atomic.Uint64
+		b.ReportAllocs()
+		b.ResetTimer()
+		if workers == 1 {
+			for range b.N {
+				id := journalIDFromUint64(seq.Add(1))
+				if _, err := j.AbortTarget(id, 1); err != nil {
+					b.Fatal(err)
+				}
+			}
+		} else {
+			var remaining atomic.Int64
+			remaining.Store(int64(b.N))
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for remaining.Add(-1) >= 0 {
+						id := journalIDFromUint64(seq.Add(1))
+						if _, err := j.AbortTarget(id, 1); err != nil {
+							b.Error(err)
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		b.StopTimer()
+		if syncs := syncCount.Load(); syncs > 0 {
+			b.ReportMetric(float64(b.N)/float64(syncs), "ops/fsync")
+		}
+	}
+
+	b.Run("SingleGoroutine", func(b *testing.B) { run(b, 1) })
+	b.Run("Concurrent16", func(b *testing.B) { run(b, 16) })
 }
