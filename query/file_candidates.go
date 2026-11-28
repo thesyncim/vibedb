@@ -25,7 +25,7 @@ func (p *plan) fileCandidateMasks(snapshot *durable.Snapshot, index *durable.Ind
 	// would read every primary page, so durable declines NOT rather than hiding
 	// a full scan behind a metadata capability.
 	masks, _, err := snapshotCandidateMasks(
-		p, index, sourceCaps{ranges: index}, w, false,
+		p, index, sourceCaps{ranges: index, prefixRanges: index}, w, false,
 	)
 	if err == nil {
 		err = w.checkCanceled()
@@ -62,6 +62,12 @@ func (p *plan) fileCandidateMasksBounded(
 	workspaceBytes := bound.CandidateWorkspaceBytes
 	if p.where.hasRangeComparison() {
 		workspaceBytes = max(workspaceBytes, bound.RangeWorkspaceBytes)
+	} else if bound.RangeWorkspaceBytes > workspaceBytes &&
+		memoryBytes >= bound.CatalogBytes {
+		w.storeIndexes = snapshot.AppendIndexes(w.storeIndexes[:0])
+		if p.where.usesPrefixRangeWorkspace(p.valuePaths, w.storeIndexes, w) {
+			workspaceBytes = bound.RangeWorkspaceBytes
+		}
 	}
 	planned := p.fileIndexPlanMemoryBytes(bound, workspaceBytes)
 	if memoryBytes < 0 || planned > memoryBytes {
