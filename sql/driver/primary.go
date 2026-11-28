@@ -32,8 +32,27 @@ func primaryPredicateKeys(
 // point predicate. Prepared SELECT statements cache this result, so their hot
 // path only binds operands and never renders the JSON path again.
 func isPrimaryPredicate(where *sqlast.Expr, primaryKey string) bool {
-	path, candidate := primaryPredicateIdentity(where)
-	return candidate && path == primaryKey
+	return isPrimaryPredicateMatch(where, primaryKey)
+}
+
+func isPrimaryPredicateMatch(where *sqlast.Expr, primaryKey string) bool {
+	if where == nil || where.Path == nil || where.RightPath != nil {
+		return false
+	}
+	switch where.Kind {
+	case sqlast.ExprCompare:
+		if where.Op != sqlast.OpEq || where.Subquery != nil {
+			return false
+		}
+	case sqlast.ExprIn:
+		if where.Negated || where.Subquery != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	var scratch [128]byte
+	return byteview.String(where.Path.AppendPointer(scratch[:0])) == primaryKey
 }
 
 // primaryPredicateIdentity captures the immutable shape and rendered path of a
@@ -55,7 +74,8 @@ func primaryPredicateIdentity(where *sqlast.Expr) (path string, candidate bool) 
 	if !candidate {
 		return "", false
 	}
-	return string(where.Path.AppendPointer(nil)), true
+	var scratch [128]byte
+	return string(where.Path.AppendPointer(scratch[:0])), true
 }
 
 // compilePrimaryPointPredicate recognizes a primary-key point leaf at the root
@@ -171,8 +191,7 @@ func collectPrimaryPointPredicate(
 	if expr.RightPath != nil || expr.Agg != sqlast.AggNone {
 		return
 	}
-	path, candidate := primaryPredicateIdentity(expr)
-	if !candidate || path != primaryPath {
+	if !isPrimaryPredicateMatch(expr, primaryPath) {
 		return
 	}
 	rank, keys := 0, 1
@@ -344,7 +363,8 @@ func (c *conn) bindPointPredicateKeys(
 // and numbers disjoint, and its exact-decimal encoding makes 1, 1.0, and 1e0
 // identify one row without a float64 conversion or a decode-after-encode pass.
 func primaryScalarKey(value any) (string, error) {
-	key, err := appendPrimaryScalarKey(nil, value)
+	var scratch [128]byte
+	key, err := appendPrimaryScalarKey(scratch[:0], value)
 	if err != nil {
 		return "", err
 	}
@@ -355,8 +375,9 @@ func boundedPrimaryScalarKey(
 	value any,
 	maxKeyBytes int,
 ) (string, bool, error) {
+	var scratch [128]byte
 	key, matchable, err := appendBoundedPrimaryScalarKey(
-		nil, value, maxKeyBytes)
+		scratch[:0], value, maxKeyBytes)
 	if err != nil || !matchable {
 		return "", matchable, err
 	}

@@ -1122,7 +1122,7 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 	if s.snapshot == nil {
 		return dst, false, nil
 	}
-	return s.snapshot.AppendRaw(dst, []byte(key))
+	return s.snapshot.AppendRaw(dst, byteview.Bytes(key))
 }
 
 func (s *txTable) contains(key string) (bool, error) {
@@ -1135,7 +1135,7 @@ func (s *txTable) contains(key string) (bool, error) {
 	if s.snapshot == nil {
 		return false, nil
 	}
-	return s.snapshot.ContainsKey([]byte(key))
+	return s.snapshot.ContainsKey(byteview.Bytes(key))
 }
 
 func (t *tx) execMutation(statement *query.DMLStatement, args []any) (sqldriver.Result, error) {
@@ -2188,7 +2188,7 @@ func (c *conn) matchingKeysTransaction(
 		if mutation.existed || mutation.remove {
 			continue
 		}
-		if err := filter.Add([]byte(key), mutation.document); err != nil {
+		if err := filter.Add(byteview.Bytes(key), mutation.document); err != nil {
 			return nil, err
 		}
 	}
@@ -2268,7 +2268,7 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 		t.trackSerializablePointRead(state, key)
 		if state.snapshot != nil {
 			raw, found, err := state.snapshot.AppendRaw(
-				state.existenceScratch[:0], []byte(key),
+				state.existenceScratch[:0], byteview.Bytes(key),
 			)
 			state.existenceScratch = raw[:0]
 			if err != nil {
@@ -2326,7 +2326,7 @@ func (t *tx) resolveStagedMutationsContext(
 			continue
 		}
 		raw, found, err := state.snapshot.AppendRaw(
-			state.existenceScratch[:0], []byte(mutation.key),
+			state.existenceScratch[:0], byteview.Bytes(mutation.key),
 		)
 		state.existenceScratch = raw[:0]
 		if err != nil {
@@ -2717,10 +2717,10 @@ func fillWriteBatchFromTxTable(batch *durable.WriteBatch, state *txTable) error 
 			continue
 		}
 		if entry.remove {
-			if err := batch.Delete([]byte(key)); err != nil {
+			if err := batch.Delete(byteview.Bytes(key)); err != nil {
 				return transactionBatchError(err)
 			}
-		} else if err := batch.Put([]byte(key), entry.document); err != nil {
+		} else if err := batch.Put(byteview.Bytes(key), entry.document); err != nil {
 			return transactionBatchError(err)
 		}
 	}
@@ -2741,10 +2741,11 @@ func (t *tx) validateWriteSet(
 		return err
 	}
 	defer live.Close()
-	var scratch []byte
+	scratch := state.existenceScratch[:0]
+	defer func() { state.existenceScratch = scratch[:0] }()
 	for _, key := range state.order {
 		entry := state.pending[key]
-		current, found, err := live.AppendRaw(scratch[:0], []byte(key))
+		current, found, err := live.AppendRaw(scratch[:0], byteview.Bytes(key))
 		if err != nil {
 			return err
 		}

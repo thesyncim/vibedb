@@ -254,7 +254,8 @@ func matchPlacementColumn(path *sqlast.PathExpr, placementColumns []string) (int
 	if path == nil || path.Source != 0 {
 		return 0, false
 	}
-	spelling := string(path.AppendPointer(nil))
+	var scratch [128]byte
+	spelling := byteview.String(path.AppendPointer(scratch[:0]))
 	for i, col := range placementColumns {
 		if spelling == col {
 			return i, true
@@ -524,12 +525,12 @@ func documentShardKey(
 				byteview.String(textScratch[start:]),
 			))
 		case jsondoc.Number:
-			number, ok := value.NumberText()
+			number, ok := value.NumberBytes()
 			if !ok {
 				return dst, textScratch, fmt.Errorf(
 					"vibedb: shard-key column %q is not a valid JSON number", column)
 			}
-			scalar, err := distribution.NewNumber(number)
+			scalar, err := distribution.NewNumber(byteview.String(number))
 			if err != nil {
 				return dst, textScratch, fmt.Errorf("vibedb: shard-key column %q: %w", column, err)
 			}

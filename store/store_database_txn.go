@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/storekey"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Multi-collection write (Memory / heap profile).
@@ -58,11 +59,10 @@ const (
 	// defaultHeapMaxTxnCollections mirrors durable.TxnLimits' default
 	// MaxCollections.
 	defaultHeapMaxTxnCollections = 16
-	// defaultHeapBatchPositionHint sizes the per-batch key-position index.
-	// The batch bound (maxDocuments) is enforced independently, so the hint
-	// only trades one regrowth on large batches against a max-sized map on
-	// every small commit.
-	defaultHeapBatchPositionHint = 8
+	// defaultHeapBatchPositionSlots sizes the initial flat noscan open-addressed
+	// key-position table once a batch holds two distinct keys. Power-of-two sizing
+	// keeps probing branch-light and avoids map/string allocations per key.
+	defaultHeapBatchPositionSlots = 16
 )
 
 // WriteBatch accumulates the mutations one target contributes to an
@@ -73,7 +73,8 @@ const (
 type WriteBatch struct {
 	collection   *Collection
 	entries      []writeBatchEntry
-	position     map[string]int
+	posSeed      maphash.Seed
+	posTable     []int32 // 1-based index into entries; 0 means empty
 	keys         []byte
 	values       []byte
 	active       bool
@@ -87,8 +88,8 @@ type writeBatchEntry struct {
 	remove                   bool
 }
 
-func (b *WriteBatch) key(entry writeBatchEntry) string {
-	return string(b.keys[entry.keyOffset : entry.keyOffset+entry.keyLength])
+func (b *WriteBatch) keyView(entry writeBatchEntry) string {
+	return byteview.String(b.keys[entry.keyOffset : entry.keyOffset+entry.keyLength])
 }
 
 func (b *WriteBatch) keyBytes(entry writeBatchEntry) []byte {
@@ -103,7 +104,7 @@ func (b *WriteBatch) reset() {
 	b.entries = b.entries[:0]
 	b.keys = b.keys[:0]
 	b.values = b.values[:0]
-	clear(b.position)
+	clear(b.posTable)
 }
 
 // Len reports how many distinct keys the batch will mutate.
@@ -133,20 +134,50 @@ func (b *WriteBatch) Delete(key string) error {
 	return b.record(key, nil, true)
 }
 
-// positionOf resolves a staged key to its entry. The position index exists
+// positionOf resolves a staged key to its entry. The position table exists
 // only once a batch holds two distinct keys; at most one entry compares
 // directly (a no-alloc byte compare), so single-key commits — the common
 // transaction — never buy index storage while repeat-key replacement keeps
-// exact map semantics.
+// exact deduplication semantics with zero string or pointer allocations.
 func (b *WriteBatch) positionOf(key string) (int, bool) {
-	if b.position != nil {
-		at, exists := b.position[key]
-		return at, exists
+	if len(b.entries) == 0 {
+		return 0, false
 	}
-	if len(b.entries) == 1 && string(b.keyBytes(b.entries[0])) == key {
-		return 0, true
+	if len(b.entries) == 1 {
+		if b.keyView(b.entries[0]) == key {
+			return 0, true
+		}
+		return 0, false
 	}
-	return 0, false
+	mask := uint64(len(b.posTable) - 1)
+	slot := maphash.String(b.posSeed, key) & mask
+	for {
+		idx := b.posTable[slot]
+		if idx == 0 {
+			return 0, false
+		}
+		at := int(idx - 1)
+		if b.keyView(b.entries[at]) == key {
+			return at, true
+		}
+		slot = (slot + 1) & mask
+	}
+}
+
+func (b *WriteBatch) posInsert(key string, index int) {
+	mask := uint64(len(b.posTable) - 1)
+	slot := maphash.String(b.posSeed, key) & mask
+	for b.posTable[slot] != 0 {
+		slot = (slot + 1) & mask
+	}
+	b.posTable[slot] = int32(index + 1)
+}
+
+func (b *WriteBatch) growPosTable(size int) {
+	b.posTable = make([]int32, size)
+	for i := range b.entries {
+		b.posInsert(b.keyView(b.entries[i]), i)
+	}
 }
 
 func (b *WriteBatch) record(key string, src []byte, remove bool) error {
@@ -175,11 +206,19 @@ func (b *WriteBatch) record(key string, src []byte, remove bool) error {
 	b.values = append(b.values, src...)
 	b.entries = append(b.entries, entry)
 	if len(b.entries) > 1 {
-		if b.position == nil {
-			b.position = make(map[string]int, defaultHeapBatchPositionHint)
-			b.position[string(b.keyBytes(b.entries[0]))] = 0
+		if len(b.posTable) == 0 {
+			b.posSeed = maphash.MakeSeed()
+			b.growPosTable(defaultHeapBatchPositionSlots)
+		} else if len(b.entries) == 2 {
+			// posTable may have been retained and cleared by reset(); seed both
+			// initial entries now that the batch crossed the single-entry fast path.
+			b.posInsert(b.keyView(b.entries[0]), 0)
+			b.posInsert(b.keyView(b.entries[1]), 1)
+		} else if len(b.entries)*2 > len(b.posTable) {
+			b.growPosTable(len(b.posTable) * 2)
+		} else {
+			b.posInsert(b.keyView(entry), len(b.entries)-1)
 		}
-		b.position[string(b.keyBytes(entry))] = len(b.entries) - 1
 	}
 	return nil
 }
@@ -191,7 +230,8 @@ func (b *WriteBatch) replaceValue(at int, src []byte) {
 	delta := len(src) - entry.valueLength
 	if delta > 0 {
 		oldLength := len(b.values)
-		b.values = append(b.values, make([]byte, delta)...)
+		b.values = slices.Grow(b.values, delta)
+		b.values = b.values[:oldLength+delta]
 		copy(b.values[oldEnd+delta:], b.values[oldEnd:oldLength])
 	} else if delta < 0 {
 		copy(b.values[start+len(src):], b.values[oldEnd:])
@@ -385,18 +425,16 @@ func orderTxnCollectionRefs(targets []*Collection) ([]*Collection, error) {
 		}
 		return strings.Compare(a.name, b.name)
 	})
-	seen := make(map[string]struct{}, len(ordered))
-	for _, collection := range ordered {
+	for i, collection := range ordered {
 		if collection == nil {
 			return nil, fmt.Errorf("%w: nil collection", ErrTxnCollection)
 		}
 		if collection.name == "" {
 			return nil, fmt.Errorf("%w: unnamed collection", ErrTxnCollection)
 		}
-		if _, dup := seen[collection.name]; dup {
+		if i > 0 && ordered[i-1].name == collection.name {
 			return nil, fmt.Errorf("%w: duplicate name %q", ErrTxnCollection, collection.name)
 		}
-		seen[collection.name] = struct{}{}
 	}
 	return ordered, nil
 }
@@ -434,7 +472,7 @@ func (c *Collection) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, er
 	free := cowStoreIDSet{src: &c.free}
 	edits := make([]heapChunkEdit, 0, len(batch.entries))
 	for _, entry := range batch.entries {
-		key := batch.key(entry)
+		key := batch.keyView(entry)
 		if entry.remove {
 			edit, ok, err := planDeleteEntry(c, &working, &free, key)
 			if err != nil {
@@ -541,7 +579,6 @@ func planPutEntry(
 		return heapChunkEdit{}, err
 	}
 	key = strings.Clone(key)
-	chunk.keys[slot] = key
 	state.Count++
 	loc = Location{Chunk: chunkID, Slot: uint8(slot)}
 	state.keys = storekey.Insert(state.keys, hash, key, loc)

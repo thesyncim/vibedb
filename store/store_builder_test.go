@@ -210,7 +210,7 @@ func TestStoreBuilderCompactsKeyDirectory(t *testing.T) {
 		t.Fatalf("power-of-two chunks did not select dense key refs: %+v", state.baseKeys)
 	}
 	state.Chunks.Each(func(_ uint32, chunk *Chunk) bool {
-		if chunk.keys != nil || chunk.keyBytes != nil || chunk.mappedKeys != state.baseKeys {
+		if chunk.keySpans != nil || chunk.keyBytes != nil || chunk.mappedKeys != state.baseKeys {
 			t.Fatalf("chunk retained heap key storage: %+v", chunk)
 		}
 		return true

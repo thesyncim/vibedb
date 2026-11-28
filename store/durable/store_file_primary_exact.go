@@ -1826,6 +1826,7 @@ func buildPrimaryExactIndexes(
 	}
 	var components [store.MaxIndexColumns]storeio.IndexTermComponent
 	var canonical [storeio.IndexTermMaxKeyBytes]byte
+	var termArena []byte
 	for row, record := range records {
 		placement := placements[row]
 		tileID := uint32(placement.Bucket)<<2 | uint32(placement.Slot>>6)
@@ -1845,7 +1846,9 @@ func buildPrimaryExactIndexes(
 			postings := indexTerms[string(key)]
 			if postings == nil {
 				postings = make(map[uint32]uint64)
-				indexTerms[string(key)] = postings
+				start := len(termArena)
+				termArena = append(termArena, key...)
+				indexTerms[byteview.String(termArena[start:len(termArena):len(termArena)])] = postings
 			}
 			postings[tileID] |= bit
 		}

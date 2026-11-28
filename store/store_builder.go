@@ -8,7 +8,6 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 var (
@@ -152,10 +151,9 @@ func (b *Builder) Append(key string, src []byte) error {
 	b.currentDocBytes += len(src)
 	keyStart := len(b.current.keyBytes)
 	b.current.keyBytes = append(b.current.keyBytes, key...)
-	storedKey := byteview.String(b.current.keyBytes[keyStart:])
 	b.keyBytes += len(key)
 	slot := int(b.current.Count)
-	b.current.keys[slot] = storedKey
+	b.current.keySpans[slot] = chunkKeySpan{off: uint32(keyStart), len: uint32(len(key))}
 	b.current.Ord[slot] = uint8(ord)
 	b.current.Live |= uint64(1) << uint(slot)
 	b.current.Count++
@@ -170,7 +168,7 @@ func (b *Builder) Append(key string, src []byte) error {
 
 func newStoreBuilderChunk(options Options, shapes []*ShapeRecord, sourceCapacity, entryCapacity int) *Chunk {
 	chunk := &Chunk{
-		keys: make([]string, options.ChunkDocuments),
+		keySpans: make([]chunkKeySpan, options.ChunkDocuments),
 	}
 	initChunkSegment(
 		&chunk.Docs, options.stateOptions(), options.Postings,
@@ -440,7 +438,7 @@ func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 	b.chunks.Each(func(id uint32, chunk *Chunk) bool {
 		for live := chunk.Live; live != 0; live &= live - 1 {
 			slot := bits.TrailingZeros64(live)
-			key := chunk.keys[slot]
+			key := chunk.Key(slot)
 			start := position
 			position += copy(base.source[position:], key)
 			ref := refBase + uint64(chunk.Ord[slot])
@@ -464,7 +462,7 @@ func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 	}
 	refBase = 0
 	b.chunks.Each(func(_ uint32, chunk *Chunk) bool {
-		chunk.keys = nil
+		chunk.keySpans = nil
 		chunk.keyBytes = nil
 		chunk.mappedKeys = base
 		chunk.mappedBase = refBase
@@ -570,5 +568,5 @@ func (b *Builder) keyAt(row uint64) (string, bool) {
 	if chunk == nil || slot >= int(chunk.Count) {
 		return "", false
 	}
-	return chunk.keys[slot], true
+	return chunk.Key(slot), true
 }
