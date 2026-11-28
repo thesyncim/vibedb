@@ -729,3 +729,187 @@ func TestDurableRequestDistributedRunnerStreamsMoreThan64Targets(t *testing.T) {
 		t.Fatalf("waves=%d rows=%d buffered=%d", ledger.head.NextStepOrdinal, terminal.plan.AffectedRows, execution.Targets.BufferedBytes())
 	}
 }
+
+type conflictWitnessRunnerWaves struct {
+	*distributedRunnerWaves
+	targetStates    map[string]distributedtxn.TargetState
+	targetRevisions map[string]uint64
+	conflictOnCall  int
+	prepareCalls    int
+	faultAfterPrep  int
+	unlockedShards  map[string]bool
+	coordinatorShard string
+}
+
+func (w *conflictWitnessRunnerWaves) ReadTransactionRecovery(
+	ctx context.Context,
+	route ReplicatedRoute,
+	read replicatedstate.TransactionRecoveryReadRequest,
+) (ReplicatedTransactionRecoveryResult, error) {
+	if read.Kind == replicatedstate.TransactionRecoveryLookupTarget {
+		if w.decisionSettled {
+			return ReplicatedTransactionRecoveryResult{}, errors.New("prepared state read after durable decision")
+		}
+		shard := string(route.Shard)
+		state, ok := w.targetStates[shard]
+		if !ok {
+			return ReplicatedTransactionRecoveryResult{Complete: true}, nil
+		}
+		return ReplicatedTransactionRecoveryResult{
+			Complete: true,
+			Records: []replicatedstate.TransactionRecoveryRecord{{
+				ID:       read.ID,
+				Role:     distributedtxn.ReplicatedRoleTarget,
+				State:    uint8(state),
+				Revision: w.targetRevisions[shard],
+			}},
+		}, nil
+	}
+	return w.distributedRunnerWaves.ReadTransactionRecovery(ctx, route, read)
+}
+
+func (w *conflictWitnessRunnerWaves) RunStagedWave(
+	ctx context.Context,
+	wave DurableRequestWave,
+) (DurableRequestWaveResult, error) {
+	command, err := replication.OpenCommand(wave.Command)
+	if err != nil {
+		return DurableRequestWaveResult{}, err
+	}
+	controlView, err := distributedtxn.OpenReplicatedCommand(command.TransactionBytes())
+	if err != nil {
+		return DurableRequestWaveResult{}, err
+	}
+	control := controlView.Command()
+	shard := string(wave.LogicalTarget.Shard)
+	switch control.Operation {
+	case distributedtxn.ReplicatedBeginPrepareManifestCoordinator:
+		w.coordinatorShard = shard
+		w.targetStates[shard] = distributedtxn.TargetPrepared
+		w.targetRevisions[shard] = 2
+	case distributedtxn.ReplicatedStagePrepareTarget:
+		w.prepareCalls++
+		if w.prepareCalls == w.conflictOnCall {
+			w.prepareConflict = true
+			// Match replicatedstate/transaction_apply.go: ResultIndexConflict
+			// persists a compact (TargetReleased, rev=3) conflict witness.
+			w.targetStates[shard] = distributedtxn.TargetReleased
+			w.targetRevisions[shard] = 3
+		} else {
+			w.targetStates[shard] = distributedtxn.TargetPrepared
+			w.targetRevisions[shard] = 2
+		}
+		res, runErr := w.distributedRunnerWaves.RunStagedWave(ctx, wave)
+		if runErr != nil {
+			return res, runErr
+		}
+		if w.prepareCalls == w.faultAfterPrep {
+			w.faultAfterPrep = 0
+			return DurableRequestWaveResult{}, errLifecycleRunnerFault
+		}
+		return res, nil
+	case distributedtxn.ReplicatedAbortReleaseTarget:
+		if control.ExpectedRevision == 2 && w.targetStates[shard] == distributedtxn.TargetPrepared {
+			w.targetStates[shard] = distributedtxn.TargetReleased
+			w.targetRevisions[shard] = 3
+			w.unlockedShards[shard] = true
+		}
+	}
+	return w.distributedRunnerWaves.RunStagedWave(ctx, wave)
+}
+
+func TestDurableRequestDistributedRunnerRecoversPrepareConflictWitnessBeforeDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		overrideState  distributedtxn.TargetState
+		overrideRev    uint64
+		wantConflict   bool
+	}{
+		{name: "target_released_conflict_witness"},
+		{name: "target_aborted_partial_abort", overrideState: distributedtxn.TargetAborted, overrideRev: 3},
+		{name: "corrupt_target_applied_rejected", overrideState: distributedtxn.TargetApplied, overrideRev: 3, wantConflict: true},
+		{name: "corrupt_target_staged_rejected", overrideState: distributedtxn.TargetStaged, overrideRev: 1, wantConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			execution := typedExecutionFixture(t) // 3 targets: coordinator=0, target1, target2
+			execution.Recipe.Contract.CommitFinalWaveCount, execution.Recipe.Contract.AbortFinalWaveCount = 8, 11
+			commitCursor := appendDurableDistributedState(nil, durableDistributedState{branch: durableDistributedCommitted})
+			abortCursor := appendDurableDistributedState(nil, durableDistributedState{branch: durableDistributedAborted})
+			execution.Recipe.Contract.CommitTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.CommitTransitionTag, commitCursor))
+			execution.Recipe.Contract.AbortTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.AbortTransitionTag, abortCursor))
+			_, head, route := lifecycleRunnerFixture(t)
+			execution, release := bindTypedExecutionPin(t, execution, route)
+			head.NextStepOrdinal, head.Revision = 0, 1
+			ledger := &distributedRunnerLedger{head: head}
+			waves := &conflictWitnessRunnerWaves{
+				distributedRunnerWaves: &distributedRunnerWaves{ledger: ledger},
+				targetStates:           make(map[string]distributedtxn.TargetState),
+				targetRevisions:        make(map[string]uint64),
+				unlockedShards:         make(map[string]bool),
+				conflictOnCall:         2, // target 1 prepares, target 2 hits ResultIndexConflict
+				faultAfterPrep:         2, // crash right after target 2 settles, BEFORE decide()
+			}
+			terminal := &distributedRunnerTerminal{}
+			authority := DurableRequestTerminalAuthority{CommitCursor: commitCursor, AbortCursor: abortCursor, AckToken: requestledger.AckToken{1}, Release: release}
+			runner, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves, distributedRunnerPayloads{}, terminal, distributedRunnerAuthority{value: authority})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// First run: coordinator + target 1 prepare, target 2 returns ResultIndexConflict
+			// and persists (TargetReleased, rev=3), then gateway crashes before decide().
+			if _, err = runner.RunTyped(context.Background(), execution); !errors.Is(err, errLifecycleRunnerFault) {
+				t.Fatalf("first run err=%v, want errLifecycleRunnerFault", err)
+			}
+			if waves.decisionSettled {
+				t.Fatal("coordinator decision should not be settled before crash")
+			}
+			// Verify earlier targets are still holding prepared intents before recovery.
+			preparedBefore := 0
+			var conflictShard string
+			for shard, state := range waves.targetStates {
+				switch state {
+				case distributedtxn.TargetPrepared:
+					preparedBefore++
+				case distributedtxn.TargetReleased:
+					conflictShard = shard
+				}
+			}
+			if preparedBefore != 2 || conflictShard == "" {
+				t.Fatalf("pre-crash targetStates=%+v, want 2 prepared and 1 released conflict witness", waves.targetStates)
+			}
+			if tc.overrideState != 0 {
+				waves.targetStates[conflictShard] = tc.overrideState
+				waves.targetRevisions[conflictShard] = tc.overrideRev
+			}
+
+			// Simulate fresh runner/process restart recovering from the undecided ledger cut.
+			if err = execution.Targets.Reset(); err != nil {
+				t.Fatal(err)
+			}
+			_, err = runner.RunTyped(context.Background(), execution)
+			if tc.wantConflict {
+				if !errors.Is(err, ErrDurableRequestConflict) {
+					t.Fatalf("recovery err=%v, want ErrDurableRequestConflict", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("recovery failed: %v", err)
+			}
+			if terminal.plan.Outcome != requestledger.OutcomeAborted || terminal.plan.AffectedRowsValid ||
+				terminal.plan.AffectedRows != 0 || ledger.head.NextStepOrdinal != 11 {
+				t.Fatalf("terminal=%+v waves=%d", terminal.plan, ledger.head.NextStepOrdinal)
+			}
+			// Prove earlier prepared targets (coordinator + target 1) had their intents unlocked!
+			if len(waves.unlockedShards) != 2 {
+				t.Fatalf("unlockedShards=%+v, want both earlier prepared targets unlocked", waves.unlockedShards)
+			}
+			for shard, state := range waves.targetStates {
+				if state == distributedtxn.TargetPrepared {
+					t.Fatalf("shard %s remained locked in TargetPrepared after abort recovery", shard)
+				}
+			}
+		})
+	}
+}

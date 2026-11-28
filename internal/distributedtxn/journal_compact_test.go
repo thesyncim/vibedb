@@ -95,8 +95,8 @@ func TestJournalCompactReclaimsRetiredManifestAndReopensExact(t *testing.T) {
 	if got, err := j.StageTarget(targetRaw); err != nil || got != released {
 		t.Fatalf("released participant retry = %+v, %v", got, err)
 	}
-	if got, err := j.TransactionTargetStage(targetID); err != nil || !bytes.Equal(got, targetRaw) {
-		t.Fatalf("terminal participant stage len=%d err=%v", len(got), err)
+	if got, err := j.TransactionTargetStage(targetID); err != nil || got != nil {
+		t.Fatalf("terminal compacted participant stage len=%d err=%v, want pruned nil", len(got), err)
 	}
 	if got, err := j.TransactionTargetStage(fenceID); err != nil || got != nil {
 		t.Fatalf("fence stage = %x, %v", got, err)
@@ -136,11 +136,238 @@ func TestJournalCompactReclaimsRetiredManifestAndReopensExact(t *testing.T) {
 	if got, ok := j.TargetStatus(fenceID); !ok || got != fenced {
 		t.Fatalf("reopened fence = %+v,%v", got, ok)
 	}
-	if got, err := j.TransactionTargetStage(targetID); err != nil || !bytes.Equal(got, targetRaw) {
-		t.Fatalf("reopened participant stage len=%d err=%v", len(got), err)
+	if got, err := j.TransactionTargetStage(targetID); err != nil || got != nil {
+		t.Fatalf("reopened compacted participant stage len=%d err=%v, want pruned nil", len(got), err)
 	}
-	if got, err := j.ManifestCoordinator(coordinatorID); err != nil || got.Manifest != descriptor {
-		t.Fatalf("reopened compact coordinator = %+v, %v", got, err)
+	if _, err := j.ManifestCoordinator(coordinatorID); !errors.Is(err, ErrJournalNotFound) {
+		t.Fatalf("reopened compacted retired coordinator = %v, want ErrJournalNotFound", err)
+	}
+	if got, err := j.StageManifestCoordinator(coordinatorRaw); err != nil || got != retired {
+		t.Fatalf("reopened retired coordinator retry = %+v, %v", got, err)
+	}
+	if got, err := j.StageTarget(targetRaw); err != nil || got != released {
+		t.Fatalf("reopened released participant retry = %+v, %v", got, err)
+	}
+}
+
+func TestJournalCompactShrinksLargeTerminalTombstones(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Stage large 1 MiB payloads for both TargetReleased and TargetAborted, plus
+	// an inline CoordinatorRetired tombstone, then compact and prove on-disk bytes
+	// shrink to minimal fixed-size tombstones while preserving idempotent retries.
+	releasedID := journalID(51)
+	releasedRaw := journalTarget(t, releasedID, bytes.Repeat([]byte("r"), 1<<20))
+	if _, err = j.StageTarget(releasedRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.TransitionTarget(releasedID, 1, TargetPrepared); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.TransitionTarget(releasedID, 2, TargetApplied); err != nil {
+		t.Fatal(err)
+	}
+	releasedStatus, err := j.TransitionTarget(releasedID, 3, TargetReleased)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	abortedID := journalID(52)
+	abortedRaw := journalTarget(t, abortedID, bytes.Repeat([]byte("a"), 1<<20))
+	if _, err = j.StageTarget(abortedRaw); err != nil {
+		t.Fatal(err)
+	}
+	abortedStatus, err := j.TransitionTarget(abortedID, 1, TargetAborted)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	coordID := journalID(53)
+	coordRaw := journalCoordinator(t, coordID)
+	if _, err = j.StageCoordinator(coordRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.TransitionCoordinator(coordID, 1, CoordinatorCommitted); err != nil {
+		t.Fatal(err)
+	}
+	retiredStatus, err := j.TransitionCoordinator(coordID, 2, CoordinatorRetired)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Size() < 2<<20 {
+		t.Fatalf("before size=%d, want >= 2 MiB", before.Size())
+	}
+	opp := j.CompactionOpportunity()
+	if !opp.Recommended || opp.ReclaimableBytes < 2<<20 {
+		t.Fatalf("compaction opportunity=%+v, want >= 2 MiB reclaimable", opp)
+	}
+	if err = j.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBytes := int64(
+		journalEncodedEntryBytes(compactedCoordinatorTombstoneBytes) +
+			2*journalEncodedEntryBytes(compactedTargetTombstoneBytes),
+	)
+	if after.Size() != wantBytes || int64(j.Usage().RetainedBytes) != wantBytes {
+		t.Fatalf("after size=%d retained=%d want=%d", after.Size(), j.Usage().RetainedBytes, wantBytes)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen and verify exact status, idempotent retry, and conflict rejection.
+	j, err = OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	if got, err := j.StageTarget(releasedRaw); err != nil || got != releasedStatus {
+		t.Fatalf("reopened released retry=%+v err=%v", got, err)
+	}
+	if got, err := j.StageTarget(abortedRaw); err != nil || got != abortedStatus {
+		t.Fatalf("reopened aborted retry=%+v err=%v", got, err)
+	}
+	if got, err := j.StageCoordinator(coordRaw); err != nil || got != retiredStatus {
+		t.Fatalf("reopened retired retry=%+v err=%v", got, err)
+	}
+	// Mutated payload with same ID must still conflict!
+	conflicting := journalTarget(t, releasedID, []byte("different-payload"))
+	if _, err := j.StageTarget(conflicting); !errors.Is(err, ErrJournalConflict) {
+		t.Fatalf("conflicting target retry err=%v, want ErrJournalConflict", err)
+	}
+}
+
+func TestJournalCompactMultipleCyclesWithMixedActiveAndPrunedTombstones(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transactions.vtj")
+	j, err := OpenJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cycle 1: active manifest coordinator + active target + fence + retired coordinator + released target.
+	descriptor, pages := buildManifest(t, 4097)
+	activeCoordID := journalID(61)
+	activeCoordRaw, err := AppendManifestCoordinator(nil, ManifestCoordinatorRecord{
+		ID: activeCoordID, State: CoordinatorStaging, Revision: 1,
+		CatalogGeneration: 17, RecoveryDeadline: 123, Manifest: descriptor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.StageManifestCoordinator(activeCoordRaw); err != nil {
+		t.Fatal(err)
+	}
+	targetsScratch := make([]TransactionTargetRef, MaxManifestPageTargets)
+	identitiesScratch := make([]byte, MaxManifestPageTargets*MaxShardIdentityBytes*2)
+	if _, err = j.StageManifestSegment(activeCoordID, pages[0], targetsScratch, identitiesScratch); err != nil {
+		t.Fatal(err)
+	}
+	releasedTargetID := journalID(65)
+	releasedTargetRaw := journalTarget(t, releasedTargetID, bytes.Repeat([]byte("x"), 64<<10))
+	if _, err = j.StageTarget(releasedTargetRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.TransitionTarget(releasedTargetID, 1, TargetPrepared); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.TransitionTarget(releasedTargetID, 2, TargetApplied); err != nil {
+		t.Fatal(err)
+	}
+	releasedStatus, err := j.TransitionTarget(releasedTargetID, 3, TargetReleased)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	activeTargetID := journalID(62)
+	activeTargetRaw := journalTarget(t, activeTargetID, []byte("active-target-stage"))
+	if _, err = j.StageTarget(activeTargetRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.TransitionTarget(activeTargetID, 1, TargetPrepared); err != nil {
+		t.Fatal(err)
+	}
+	fenceID := journalID(63)
+	fencedStatus, err := j.AbortTarget(fenceID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredCoordID := journalID(64)
+	retiredCoordRaw := journalCoordinator(t, retiredCoordID)
+	if _, err = j.StageCoordinator(retiredCoordRaw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.TransitionCoordinator(retiredCoordID, 1, CoordinatorAborted); err != nil {
+		t.Fatal(err)
+	}
+	retiredStatus, err := j.TransitionCoordinator(retiredCoordID, 2, CoordinatorRetired)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = j.Compact(); err != nil {
+		t.Fatalf("cycle 1 compact: %v", err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cycle 2: reopen, abort the previously active target, add another active target,
+	// and compact again over already-pruned tombstones.
+	j, err = OpenJournal(path)
+	if err != nil {
+		t.Fatalf("cycle 2 open: %v", err)
+	}
+	abortedActiveStatus, err := j.TransitionTarget(activeTargetID, 2, TargetAborted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextActiveTargetID := journalID(66)
+	nextActiveTargetRaw := journalTarget(t, nextActiveTargetID, bytes.Repeat([]byte("y"), 64<<10))
+	if _, err = j.StageTarget(nextActiveTargetRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.Compact(); err != nil {
+		t.Fatalf("cycle 2 compact: %v", err)
+	}
+	if err = j.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen after cycle 2 and verify all active records + pruned tombstones survive intact.
+	j, err = OpenJournal(path)
+	if err != nil {
+		t.Fatalf("cycle 3 open: %v", err)
+	}
+	defer j.Close()
+	if got, err := j.ManifestCoordinator(activeCoordID); err != nil || got.Manifest != descriptor {
+		t.Fatalf("active manifest coordinator=%+v err=%v", got, err)
+	}
+	if got, err := j.TransactionTargetStage(nextActiveTargetID); err != nil || !bytes.Equal(got, nextActiveTargetRaw) {
+		t.Fatalf("active target stage len=%d err=%v", len(got), err)
+	}
+	if got, ok := j.TargetStatus(fenceID); !ok || got != fencedStatus {
+		t.Fatalf("fence=%+v ok=%v", got, ok)
+	}
+	if got, err := j.StageCoordinator(retiredCoordRaw); err != nil || got != retiredStatus {
+		t.Fatalf("retired coord retry=%+v err=%v", got, err)
+	}
+	if got, err := j.StageTarget(releasedTargetRaw); err != nil || got != releasedStatus {
+		t.Fatalf("released target retry=%+v err=%v", got, err)
+	}
+	if got, err := j.StageTarget(activeTargetRaw); err != nil || got != abortedActiveStatus {
+		t.Fatalf("aborted target retry=%+v err=%v", got, err)
 	}
 }
 

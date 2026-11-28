@@ -2013,3 +2013,320 @@ func TestFinishFrozenSealPreservesGrownSpareBuildCapacity(t *testing.T) {
 		t.Fatalf("PersistWave across 9 groups after seal completion: %v", err)
 	}
 }
+
+func TestActiveSegmentTornHeaderAndPayloadEOFRecovery(t *testing.T) {
+	source := t.TempDir()
+	e, err := createTestEngine(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Reserve(4096, 16, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.ReserveGroup(1, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.PersistWave(Wave{
+		ID:      waveID(1),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 1, Term: 1, Data: []byte("committed-wave-1")}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wave1End := e.log.activeOffset
+	if err = e.PersistWave(Wave{
+		ID:      waveID(2),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 2, Term: 1, Data: bytes.Repeat([]byte("p"), 512)}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activeID, capacity := e.log.state.ActiveFileID, e.log.state.SegmentCapacity
+	wave2End := e.log.activeOffset
+	if err = e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wave2Len := int(wave2End - wave1End)
+
+	for name, corruptTail := range map[string]func(tail []byte){
+		"torn_header_zeros_after_eof_growth": func(tail []byte) {
+			clear(tail)
+		},
+		"torn_header_partial_bytes": func(tail []byte) {
+			clear(tail[12:])
+		},
+		"torn_payload_zero_digest_and_body": func(tail []byte) {
+			clear(tail[recordHeaderBytes:])
+		},
+		"torn_payload_partial_body_zero_tail": func(tail []byte) {
+			clear(tail[72+64:])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "clone")
+			cloneSeglogDir(t, source, dir, capacity)
+			path := segmentPath(dir, activeID)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tail := raw[wave1End : wave1End+uint64(wave2Len)]
+			corruptTail(tail)
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			recovered, err := openTestEngine(dir)
+			if err != nil {
+				t.Fatalf("open after %s: %v", name, err)
+			}
+			if recovered.Sequence() != 1 || recovered.log.activeOffset != wave1End {
+				_ = recovered.Close()
+				t.Fatalf("%s: seq=%d activeOffset=%d, want seq=1 offset=%d",
+					name, recovered.Sequence(), recovered.log.activeOffset, wave1End)
+			}
+			state, ok := recovered.Group(1)
+			if !ok || len(state.Entries) != 1 || state.Entries[0].Index != 1 {
+				_ = recovered.Close()
+				t.Fatalf("%s: recovered state=%+v ok=%v", name, state, ok)
+			}
+			// Verify subsequent writes + reopen succeed cleanly after truncation.
+			if err = recovered.Reserve(4096, 16, 16); err != nil {
+				_ = recovered.Close()
+				t.Fatalf("%s: post-recovery Reserve: %v", name, err)
+			}
+			if err = recovered.ReserveGroup(1, 16); err != nil {
+				_ = recovered.Close()
+				t.Fatalf("%s: post-recovery ReserveGroup: %v", name, err)
+			}
+			if err = recovered.PersistWave(Wave{
+				ID:      waveID(3),
+				Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 2, Term: 2, Data: []byte("post-recovery")}}}},
+			}); err != nil {
+				_ = recovered.Close()
+				t.Fatalf("%s: post-recovery PersistWave: %v", name, err)
+			}
+			if err = recovered.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := openTestEngine(dir)
+			if err != nil {
+				t.Fatalf("%s: reopen after post-recovery write: %v", name, err)
+			}
+			defer reopened.Close()
+			if reopened.Sequence() != 2 {
+				t.Fatalf("%s: reopened seq=%d, want 2", name, reopened.Sequence())
+			}
+		})
+	}
+}
+
+func TestActiveSegmentMidSegmentBitRotFailsClosed(t *testing.T) {
+	source := t.TempDir()
+	e, err := createTestEngine(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Reserve(4096, 16, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.ReserveGroup(1, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.PersistWave(Wave{
+		ID:      waveID(1),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 1, Term: 1, Data: bytes.Repeat([]byte("a"), 256)}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wave1End := e.log.activeOffset
+	if err = e.PersistWave(Wave{
+		ID:      waveID(2),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 2, Term: 1, Data: bytes.Repeat([]byte("b"), 256)}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activeID, capacity := e.log.state.ActiveFileID, e.log.state.SegmentCapacity
+	if err = e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, corrupt := range map[string]func(wave1 []byte){
+		"header_bit_rot": func(wave1 []byte) { wave1[8] ^= 0x01 },
+		"header_zeroed":  func(wave1 []byte) { clear(wave1[:recordHeaderBytes]) },
+		"payload_bit_rot": func(wave1 []byte) {
+			wave1[72] ^= 0x01
+		},
+		"payload_zeroed": func(wave1 []byte) {
+			clear(wave1[recordHeaderBytes:])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "clone")
+			cloneSeglogDir(t, source, dir, capacity)
+			path := segmentPath(dir, activeID)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			corrupt(raw[segmentHeaderBytes:wave1End])
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opened, openErr := openTestEngine(dir)
+			if opened != nil {
+				_ = opened.Close()
+			}
+			if !errors.Is(openErr, ErrCorrupt) {
+				t.Fatalf("mid-segment %s err=%v, want ErrCorrupt", name, openErr)
+			}
+		})
+	}
+}
+
+func TestActiveSegmentSectorBoundaryTornPayloadUnder16BytesRecovery(t *testing.T) {
+	// Measure the fixed per-wave overhead once so we can size Wave 2 directly
+	// to spill exactly 8 bytes past a 512-byte sector boundary.
+	probeDir := t.TempDir()
+	probe, err := createTestEngine(probeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = probe.Reserve(4096, 16, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = probe.ReserveGroup(1, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = probe.PersistWave(Wave{
+		ID:      waveID(1),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 1, Term: 1, Data: []byte("wave-1")}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = probe.PersistWave(Wave{
+		ID:      waveID(2),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 2, Term: 1, Data: bytes.Repeat([]byte("q"), 400)}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	probeEnd := probe.log.activeOffset
+	if err = probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Adjust payload length (staying in 2-byte varint range [128..16383]) so
+	// wave2End % 512 == 8.
+	delta := (512 + 8 - int(probeEnd%512)) % 512
+	payloadLen := 400 + delta
+
+	dir := t.TempDir()
+	e, err := createTestEngine(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Reserve(4096, 16, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.ReserveGroup(1, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.PersistWave(Wave{
+		ID:      waveID(1),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 1, Term: 1, Data: []byte("wave-1")}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wave1End := e.log.activeOffset
+	if err = e.PersistWave(Wave{
+		ID:      waveID(2),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 2, Term: 1, Data: bytes.Repeat([]byte("q"), payloadLen)}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activeID := e.log.state.ActiveFileID
+	wave2End := e.log.activeOffset
+	if err = e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sectorBoundary := (wave2End / 512) * 512
+	spill := wave2End - sectorBoundary
+	if spill != 8 || sectorBoundary <= wave1End+72 {
+		t.Fatalf("unexpected geometry: wave1End=%d sectorBoundary=%d wave2End=%d spill=%d",
+			wave1End, sectorBoundary, wave2End, spill)
+	}
+
+	path := segmentPath(dir, activeID)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Zero only the final 8 bytes (< 16) past the 512-byte sector boundary.
+	clear(raw[sectorBoundary:wave2End])
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	recovered, err := openTestEngine(dir)
+	if err != nil {
+		t.Fatalf("open after %d-byte sector-boundary tear failed: %v", spill, err)
+	}
+	defer recovered.Close()
+	if recovered.Sequence() != 1 || recovered.log.activeOffset != wave1End {
+		t.Fatalf("seq=%d activeOffset=%d, want seq=1 offset=%d",
+			recovered.Sequence(), recovered.log.activeOffset, wave1End)
+	}
+}
+
+func TestActiveSegmentPendingSealBelowDurableOffsetFailsClosed(t *testing.T) {
+	source := t.TempDir()
+	e, err := createTestEngine(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.Reserve(4096, 16, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.ReserveGroup(1, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err = e.PersistWave(Wave{
+		ID:      waveID(1),
+		Batches: []ReadyBatch{{GroupID: 1, Entries: []Entry{{Index: 1, Term: 1, Data: bytes.Repeat([]byte("s"), 256)}}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wave1End := e.log.activeOffset
+	activeID, capacity := e.log.state.ActiveFileID, e.log.state.SegmentCapacity
+	if err = e.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, corrupt := range map[string]func(wave1 []byte){
+		"zeroed_header_below_durable_offset":  func(wave1 []byte) { clear(wave1[:recordHeaderBytes]) },
+		"zeroed_payload_below_durable_offset": func(wave1 []byte) { clear(wave1[recordHeaderBytes:]) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "clone")
+			cloneSeglogDir(t, source, dir, capacity)
+			opened, err := openTestEngine(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer opened.Close()
+
+			path := segmentPath(dir, activeID)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			corrupt(raw[segmentHeaderBytes:wave1End])
+			if _, err := opened.log.active.WriteAt(raw[segmentHeaderBytes:wave1End], segmentHeaderBytes); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate pendingSeal == true (DurableOffset > segmentHeaderBytes)
+			// and verify rebuild() refuses to truncate below the committed floor.
+			opened.log.state.DurableOffset = wave1End
+			if rebuildErr := opened.rebuild(); !errors.Is(rebuildErr, ErrCorrupt) {
+				t.Fatalf("pendingSeal %s err=%v, want ErrCorrupt", name, rebuildErr)
+			}
+		})
+	}
+}
