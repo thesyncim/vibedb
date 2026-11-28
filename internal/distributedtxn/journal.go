@@ -30,6 +30,11 @@ const (
 	journalEntryHeaderBytes            = 40
 	compactedCoordinatorTombstoneBytes = 4 + 1 + 32
 	compactedTargetTombstoneBytes      = 4 + 32 + 32
+	maxRetainedJournalBufBytes         = 256 << 10
+	maxRetainedJournalOps              = 256
+	// maxGroupCommitBatchBytes keeps every coalesced Write within the single-entry
+	// torn-EOF-tail recovery bound (isTornEOFTail) and avoids 32-bit int overflow.
+	maxGroupCommitBatchBytes = uint64(journalEntryHeaderBytes) + MaxTargetRecordBytes + 4
 
 	// MaxRetainedJournalBytes is one live journal generation's finite on-disk
 	// admission bound. Appends stay within the generation until canonical
@@ -131,10 +136,49 @@ type barrierScope struct {
 	id    ID
 }
 
+type journalCommitBatch struct {
+	done chan struct{}
+	lead chan struct{}
+	err  error
+}
+
+type inFlightTargetScope struct {
+	id         ID
+	bucketBits uint8
+	scopes     []IntentScope
+	done       chan struct{}
+}
+
+type journalCommitOp struct {
+	kind       journalEntryKind
+	id         ID
+	entryBytes uint64
+	reserve    uint64
+	manifest   uint64
+
+	status       Status
+	raw          []byte
+	bucketBits   uint8
+	scopes       []IntentScope
+	manifestDesc ManifestDescriptor
+	coordNext    CoordinatorState
+	targetNext   TargetState
+	pulse        uint8
+
+	segIndex       uint32
+	segTargetCount uint32
+	segDigest      Digest
+	lastDist       [MaxShardIdentityBytes]byte
+	lastShard      [MaxShardIdentityBytes]byte
+	lastDistLen    uint8
+	lastShardLen   uint8
+}
+
 // Journal is one shard-local, append-only transaction journal. Stage payloads
-// are written once; state changes append fixed-size deltas. The in-memory index
-// is published only after fsync succeeds, and a sync failure poisons the handle
-// so callers must reopen and resolve the durable outcome from recovery.
+// are written once; state changes append fixed-size deltas. Concurrent appends
+// coalesce via flat-combining group commit into a single Write + fsync. The
+// in-memory index is published only after fsync succeeds, and a sync failure
+// poisons the handle for every waiter in the batch and all subsequent callers.
 type Journal struct {
 	mu             sync.RWMutex
 	file           *os.File
@@ -146,12 +190,32 @@ type Journal struct {
 	controlReserve uint64
 	sticky         error
 	closed         bool
+	closing        bool
+	draining       bool
 	barriers       int
 	globalBarriers int
 	barrierBits    uint8
 	barrierIndex   []barrierScope
 	barrierChanged chan struct{}
 	path           string
+
+	// Group-commit flat-combining state (protected by mu).
+	flushing              bool
+	inFlightOps           int
+	pendingRetainedBytes  uint64
+	pendingManifestBytes  uint64
+	pendingControlReserve uint64
+	inFlightIDs           map[ID]chan struct{}
+	inFlightTargets       []inFlightTargetScope
+	pendingBatch          *journalCommitBatch
+	pendingBuf            []byte
+	flushBuf              []byte
+	pendingOps            []journalCommitOp
+	flushOps              []journalCommitOp
+	directBuf             []byte
+	drainCh               chan struct{}
+	compactDone           chan struct{}
+	syncHook              func(*os.File) error
 }
 
 // JournalUsage is an exact byte-accounting snapshot. ControlReserveBytes is
@@ -210,11 +274,14 @@ func targetControlReserve(state TargetState) uint64 {
 
 func (j *Journal) admitsDataLocked(payloadBytes int, additionalReserve uint64) bool {
 	entryBytes := journalEncodedEntryBytes(payloadBytes)
-	if j.retainedBytes > MaxRetainedJournalBytes ||
-		j.controlReserve > MaxRetainedJournalBytes-j.retainedBytes {
+	retained := j.retainedBytes + j.pendingRetainedBytes
+	reserve := j.controlReserve + j.pendingControlReserve
+	if retained < j.retainedBytes || reserve < j.controlReserve ||
+		retained > MaxRetainedJournalBytes ||
+		reserve > MaxRetainedJournalBytes-retained {
 		return false
 	}
-	available := MaxRetainedJournalBytes - j.retainedBytes - j.controlReserve
+	available := MaxRetainedJournalBytes - retained - reserve
 	return entryBytes <= available && additionalReserve <= available-entryBytes
 }
 
@@ -284,6 +351,9 @@ func OpenJournal(path string) (*Journal, error) {
 		file: file, coordinators: make(map[ID]*journalRecord),
 		targets: make(map[ID]*journalRecord), manifests: make(map[ID]*journalManifest),
 		barrierChanged: make(chan struct{}), path: path,
+		inFlightIDs: make(map[ID]chan struct{}),
+		pendingBuf:  make([]byte, 0, 4096),
+		flushBuf:    make([]byte, 0, 4096),
 	}
 	if err := j.recover(); err != nil {
 		_ = file.Close()
@@ -299,18 +369,26 @@ func OpenJournal(path string) (*Journal, error) {
 	return j, nil
 }
 
-func encodeJournalEntry(kind journalEntryKind, state byte, revision uint64, id ID, payload []byte) []byte {
-	entryBytes := journalEncodedEntryBytes(len(payload))
-	entry := make([]byte, int(entryBytes))
+func appendJournalEntry(dst []byte, kind journalEntryKind, state byte, revision uint64, id ID, payload []byte) []byte {
+	entryBytes := int(journalEncodedEntryBytes(len(payload)))
+	start := len(dst)
+	dst = slices.Grow(dst, entryBytes)
+	dst = dst[:start+entryBytes]
+	entry := dst[start:]
 	copy(entry[:4], journalEntryMagic[:])
 	entry[4], entry[5] = byte(kind), state
+	entry[6], entry[7] = 0, 0
 	binary.LittleEndian.PutUint32(entry[8:12], uint32(len(payload)))
 	binary.LittleEndian.PutUint64(entry[12:20], revision)
 	copy(entry[20:36], id[:])
 	binary.LittleEndian.PutUint32(entry[36:40], crc32.Checksum(entry[:36], castagnoli))
 	copy(entry[journalEntryHeaderBytes:], payload)
 	binary.LittleEndian.PutUint32(entry[len(entry)-4:], crc32.Checksum(entry[:len(entry)-4], castagnoli))
-	return entry
+	return dst
+}
+
+func encodeJournalEntry(kind journalEntryKind, state byte, revision uint64, id ID, payload []byte) []byte {
+	return appendJournalEntry(nil, kind, state, revision, id, payload)
 }
 
 func validJournalEntryHeader(header []byte) (int64, bool, bool) {
@@ -916,8 +994,23 @@ func (j *Journal) removeBarrierLocked(id ID) {
 	j.barrierChanged = make(chan struct{})
 }
 
+func writeAndSyncJournalBuf(file *os.File, buf []byte, syncHook func(*os.File) error) error {
+	n, err := file.Write(buf)
+	if err == nil && n != len(buf) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		if syncHook != nil {
+			err = syncHook(file)
+		} else {
+			err = file.Sync()
+		}
+	}
+	return err
+}
+
 func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision uint64, id ID, payload []byte) error {
-	if j.closed {
+	if j.closed || j.closing {
 		return ErrJournalClosed
 	}
 	if j.sticky != nil {
@@ -930,13 +1023,10 @@ func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision u
 		entryBytes > uint64(^uint(0)>>1) || payloadBytes > MaxTargetRecordBytes {
 		return ErrTooLarge
 	}
-	entry := encodeJournalEntry(kind, state, revision, id, payload)
-	n, err := j.file.Write(entry)
-	if err == nil && n != len(entry) {
-		err = io.ErrShortWrite
-	}
-	if err == nil {
-		err = j.file.Sync()
+	j.directBuf = appendJournalEntry(j.directBuf[:0], kind, state, revision, id, payload)
+	err := writeAndSyncJournalBuf(j.file, j.directBuf, j.syncHook)
+	if cap(j.directBuf) > maxRetainedJournalBufBytes {
+		j.directBuf = nil
 	}
 	if err != nil {
 		j.sticky = errors.Join(ErrOutcomeUnknown, err)
@@ -946,6 +1036,331 @@ func (j *Journal) writeEntryLocked(kind journalEntryKind, state byte, revision u
 	return nil
 }
 
+func (j *Journal) waitForWriteGateLocked(id ID, entryBytes uint64) error {
+	for {
+		if j.closed || j.closing {
+			return ErrJournalClosed
+		}
+		if j.sticky != nil {
+			return j.sticky
+		}
+		if j.draining {
+			ch := j.compactDone
+			if ch == nil {
+				ch = make(chan struct{})
+				j.compactDone = ch
+			}
+			j.mu.Unlock()
+			<-ch
+			j.mu.Lock()
+			continue
+		}
+		if ch := j.inFlightIDs[id]; ch != nil {
+			j.mu.Unlock()
+			<-ch
+			j.mu.Lock()
+			continue
+		}
+		if j.pendingBatch != nil && len(j.pendingBuf) > 0 &&
+			(uint64(len(j.pendingBuf)) >= maxGroupCommitBatchBytes ||
+				entryBytes > maxGroupCommitBatchBytes-uint64(len(j.pendingBuf))) {
+			ch := j.pendingBatch.done
+			j.mu.Unlock()
+			<-ch
+			j.mu.Lock()
+			continue
+		}
+		return nil
+	}
+}
+
+func (j *Journal) waitForTargetStageGateLocked(id ID, entryBytes uint64, bucketBits uint8, scopes []IntentScope) error {
+	for {
+		if err := j.waitForWriteGateLocked(id, entryBytes); err != nil {
+			return err
+		}
+		if ch := j.inFlightTargetConflictLocked(bucketBits, scopes); ch != nil {
+			j.mu.Unlock()
+			<-ch
+			j.mu.Lock()
+			continue
+		}
+		return nil
+	}
+}
+
+func (j *Journal) inFlightTargetConflictLocked(bucketBits uint8, access []IntentScope) chan struct{} {
+	for i := range j.inFlightTargets {
+		t := &j.inFlightTargets[i]
+		if len(t.scopes) == 0 || len(access) == 0 || t.bucketBits != bucketBits {
+			return t.done
+		}
+		if scopesOverlap(t.scopes, access) {
+			return t.done
+		}
+	}
+	return nil
+}
+
+func scopesOverlap(a, b []IntentScope) bool {
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if a[i].End <= b[j].Start {
+			i++
+		} else if b[j].End <= a[i].Start {
+			j++
+		} else {
+			return true
+		}
+	}
+	return false
+}
+
+func (j *Journal) removeInFlightTargetsLocked(done chan struct{}) {
+	if len(j.inFlightTargets) == 0 {
+		return
+	}
+	write := 0
+	for i := range j.inFlightTargets {
+		if j.inFlightTargets[i].done == done {
+			continue
+		}
+		j.inFlightTargets[write] = j.inFlightTargets[i]
+		write++
+	}
+	clear(j.inFlightTargets[write:])
+	j.inFlightTargets = j.inFlightTargets[:write]
+}
+
+func (j *Journal) drainInFlightLocked() {
+	for j.flushing || j.inFlightOps > 0 || j.pendingBatch != nil {
+		ch := j.drainCh
+		if ch == nil {
+			ch = make(chan struct{})
+			j.drainCh = ch
+		}
+		j.mu.Unlock()
+		<-ch
+		j.mu.Lock()
+	}
+}
+
+func (j *Journal) commitOpAndUnlock(
+	op journalCommitOp,
+	state byte,
+	revision uint64,
+	payload []byte,
+) error {
+	payloadBytes := uint64(len(payload))
+	entryBytes := uint64(journalEntryHeaderBytes) + payloadBytes + 4
+	totalRetained := j.retainedBytes + j.pendingRetainedBytes
+	if totalRetained < j.retainedBytes ||
+		totalRetained > MaxRetainedJournalBytes ||
+		entryBytes > MaxRetainedJournalBytes-totalRetained ||
+		entryBytes > uint64(^uint(0)>>1) ||
+		payloadBytes > MaxTargetRecordBytes {
+		j.mu.Unlock()
+		return ErrTooLarge
+	}
+	op.entryBytes = entryBytes
+
+	batch := j.pendingBatch
+	isFirstInBatch := false
+	if batch == nil {
+		batch = &journalCommitBatch{
+			done: make(chan struct{}),
+		}
+		if j.flushing {
+			batch.lead = make(chan struct{}, 1)
+		}
+		j.pendingBatch = batch
+		isFirstInBatch = true
+	}
+
+	j.pendingBuf = appendJournalEntry(j.pendingBuf, op.kind, state, revision, op.id, payload)
+	j.pendingOps = append(j.pendingOps, op)
+
+	j.inFlightOps++
+	j.pendingRetainedBytes += entryBytes
+	j.pendingControlReserve += op.reserve
+	j.pendingManifestBytes += op.manifest
+	if j.inFlightIDs == nil {
+		j.inFlightIDs = make(map[ID]chan struct{})
+	}
+	j.inFlightIDs[op.id] = batch.done
+	if op.kind == journalTargetStage {
+		j.inFlightTargets = append(j.inFlightTargets, inFlightTargetScope{
+			id:         op.id,
+			bucketBits: op.bucketBits,
+			scopes:     op.scopes,
+			done:       batch.done,
+		})
+	}
+
+	if !j.flushing {
+		j.flushing = true
+		return j.flushPendingAsLeaderLocked()
+	}
+
+	j.mu.Unlock()
+	if isFirstInBatch {
+		<-batch.lead
+		j.mu.Lock()
+		return j.flushPendingAsLeaderLocked()
+	}
+	<-batch.done
+	return batch.err
+}
+
+func (j *Journal) flushPendingAsLeaderLocked() error {
+	batch := j.pendingBatch
+	j.pendingBatch = nil
+	j.flushBuf, j.pendingBuf = j.pendingBuf, j.flushBuf[:0]
+	j.flushOps, j.pendingOps = j.pendingOps, j.flushOps[:0]
+
+	var err error
+	if j.sticky != nil {
+		err = j.sticky
+	} else {
+		file := j.file
+		syncHook := j.syncHook
+		buf := j.flushBuf
+		j.mu.Unlock()
+
+		err = writeAndSyncJournalBuf(file, buf, syncHook)
+
+		j.mu.Lock()
+		if err != nil {
+			j.sticky = errors.Join(ErrOutcomeUnknown, err)
+			err = j.sticky
+		}
+	}
+
+	ops := j.flushOps
+	var batchRetained, batchReserve, batchManifest uint64
+	for i := range ops {
+		batchRetained += ops[i].entryBytes
+		batchReserve += ops[i].reserve
+		batchManifest += ops[i].manifest
+		delete(j.inFlightIDs, ops[i].id)
+	}
+	j.inFlightOps -= len(ops)
+	j.pendingRetainedBytes -= batchRetained
+	j.pendingControlReserve -= batchReserve
+	j.pendingManifestBytes -= batchManifest
+	j.removeInFlightTargetsLocked(batch.done)
+
+	if err != nil {
+		batch.err = err
+	} else {
+		j.retainedBytes += batchRetained
+		for i := range ops {
+			j.applyCommittedOpLocked(&ops[i])
+		}
+	}
+
+	clear(j.flushOps)
+	j.flushOps = j.flushOps[:0]
+	if cap(j.flushOps) > maxRetainedJournalOps {
+		j.flushOps = nil
+	}
+	if cap(j.flushBuf) > maxRetainedJournalBufBytes {
+		j.flushBuf = nil
+	}
+
+	close(batch.done)
+
+	if next := j.pendingBatch; next != nil {
+		next.lead <- struct{}{}
+	} else {
+		j.flushing = false
+		if j.inFlightOps == 0 && j.drainCh != nil {
+			close(j.drainCh)
+			j.drainCh = nil
+		}
+	}
+
+	j.mu.Unlock()
+	return batch.err
+}
+
+func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
+	switch op.kind {
+	case journalCoordinatorStage:
+		j.coordinators[op.id] = &journalRecord{
+			status: op.status,
+			stage:  bytes.Clone(op.raw),
+		}
+		j.controlReserve += op.reserve
+	case journalManifestSegment:
+		manifest := j.manifests[op.id]
+		if manifest == nil {
+			manifest = &journalManifest{}
+			j.manifests[op.id] = manifest
+		}
+		copy(manifest.lastDistribution[:], op.lastDist[:op.lastDistLen])
+		copy(manifest.lastShard[:], op.lastShard[:op.lastShardLen])
+		manifest.lastDistributionLen = op.lastDistLen
+		manifest.lastShardLen = op.lastShardLen
+		manifest.chain = appendManifestChain(manifest.chain, op.segIndex, op.segDigest)
+		manifest.targetCount += uint64(op.segTargetCount)
+		manifest.encodedBytes += op.manifest
+		manifest.segments = append(manifest.segments, bytes.Clone(op.raw))
+		j.manifestBytes += op.manifest
+	case journalManifestCoordinatorStage:
+		j.coordinators[op.id] = &journalRecord{
+			status: op.status, stage: bytes.Clone(op.raw),
+			manifest: op.manifestDesc, hasManifest: true,
+		}
+		j.manifests[op.id] = &journalManifest{}
+		j.controlReserve += op.reserve
+	case journalManifestCoordinatorSeal:
+		record := j.coordinators[op.id]
+		j.replaceControlReserveLocked(
+			coordinatorStatusControlReserve(record.status, true),
+			coordinatorControlReserve(op.coordNext, true),
+		)
+		record.status.Revision++
+		record.status.CoordinatorState = op.coordNext
+	case journalTargetStage:
+		j.targets[op.id] = &journalRecord{
+			status: op.status, stage: bytes.Clone(op.raw),
+			bucketBits: op.bucketBits, scopes: op.scopes,
+		}
+		j.controlReserve += op.reserve
+		j.addBarrierLocked(op.id, op.bucketBits, op.scopes)
+	case journalCoordinatorTransition:
+		record := j.coordinators[op.id]
+		j.replaceControlReserveLocked(
+			coordinatorStatusControlReserve(record.status, record.hasManifest),
+			coordinatorControlReserve(op.coordNext, record.hasManifest),
+		)
+		record.status.Revision++
+		record.status.CoordinatorState = op.coordNext
+		if op.coordNext == CoordinatorRetired {
+			j.releaseManifestLocked(op.id)
+		}
+	case journalCoordinatorPulse:
+		const pulseBytes = uint64(journalEntryHeaderBytes + 4)
+		record := j.coordinators[op.id]
+		j.controlReserve -= pulseBytes
+		record.status.RecoveryPulse = op.pulse
+	case journalTargetTransition:
+		record := j.targets[op.id]
+		j.replaceControlReserveLocked(
+			targetControlReserve(record.status.TargetState),
+			targetControlReserve(op.targetNext),
+		)
+		record.status.Revision++
+		record.status.TargetState = op.targetNext
+		if op.targetNext == TargetAborted || op.targetNext == TargetReleased {
+			j.removeBarrierLocked(op.id)
+		}
+	case journalTargetFence:
+		j.targets[op.id] = &journalRecord{status: op.status}
+	}
+}
+
 func (j *Journal) StageCoordinator(raw []byte) (Status, error) {
 	var arena [MaxInlineTargets]TransactionTargetRef
 	record, err := OpenCoordinatorInto(raw, arena[:])
@@ -953,25 +1368,36 @@ func (j *Journal) StageCoordinator(raw []byte) (Status, error) {
 		return Status{}, errors.Join(ErrCorrupt, err)
 	}
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(record.ID, journalEncodedEntryBytes(len(raw))); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	if prior := j.coordinators[record.ID]; prior != nil {
-		if !prior.hasManifest && prior.matchesStage(raw) {
-			return prior.status, nil
+		status := prior.status
+		ok := !prior.hasManifest && prior.matchesStage(raw)
+		j.mu.Unlock()
+		if ok {
+			return status, nil
 		}
 		return Status{}, ErrJournalConflict
 	}
 	reserve := coordinatorControlReserve(record.State, false)
 	if !j.admitsDataLocked(len(raw), reserve) {
+		j.mu.Unlock()
 		return Status{}, ErrTooLarge
 	}
-	if err := j.writeEntryLocked(journalCoordinatorStage, byte(record.State), record.Revision, record.ID, raw); err != nil {
-		return Status{}, err
-	}
-	owned := bytes.Clone(raw)
 	status := Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
 		CoordinatorState: record.State}
-	j.coordinators[record.ID] = &journalRecord{status: status, stage: owned}
-	j.controlReserve += reserve
+	err = j.commitOpAndUnlock(journalCommitOp{
+		kind:    journalCoordinatorStage,
+		id:      record.ID,
+		reserve: reserve,
+		status:  status,
+		raw:     raw,
+	}, byte(record.State), record.Revision, raw)
+	if err != nil {
+		return Status{}, err
+	}
 	return status, nil
 }
 
@@ -991,10 +1417,14 @@ func (j *Journal) StageManifestSegment(
 		return ManifestSegment{}, err
 	}
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(id, journalEncodedEntryBytes(len(raw))); err != nil {
+		j.mu.Unlock()
+		return ManifestSegment{}, err
+	}
 	coordinator := j.coordinators[id]
 	if coordinator == nil || !coordinator.hasManifest ||
 		coordinator.status.CoordinatorState != CoordinatorStaging {
+		j.mu.Unlock()
 		return ManifestSegment{}, ErrJournalConflict
 	}
 	manifest := j.manifests[id]
@@ -1005,20 +1435,26 @@ func (j *Journal) StageManifestSegment(
 	index := uint64(page.Segment.Index)
 	segmentCount := uint64(len(manifest.segments))
 	if index < segmentCount {
-		if bytes.Equal(manifest.segments[int(index)], raw) {
+		match := bytes.Equal(manifest.segments[int(index)], raw)
+		j.mu.Unlock()
+		if match {
 			return page.Segment, nil
 		}
 		return ManifestSegment{}, ErrJournalConflict
 	}
 	if index != segmentCount || page.Segment.FirstTarget != manifest.targetCount ||
 		!manifestPageWithinDescriptor(manifest, page, len(raw), coordinator.manifest) {
+		j.mu.Unlock()
 		return ManifestSegment{}, ErrJournalConflict
 	}
 	if !j.admitsDataLocked(len(raw), 0) {
+		j.mu.Unlock()
 		return ManifestSegment{}, ErrTooLarge
 	}
-	if j.manifestBytes > MaxActiveManifestBytes ||
-		uint64(len(raw)) > MaxActiveManifestBytes-j.manifestBytes {
+	usedManifest := j.manifestBytes + j.pendingManifestBytes
+	if usedManifest < j.manifestBytes || usedManifest > MaxActiveManifestBytes ||
+		uint64(len(raw)) > MaxActiveManifestBytes-usedManifest {
+		j.mu.Unlock()
 		return ManifestSegment{}, ErrTooLarge
 	}
 	first := &page.Targets[0]
@@ -1027,23 +1463,26 @@ func (j *Journal) StageManifestSegment(
 		manifest.lastShard[:manifest.lastShardLen],
 		first.Distribution, first.Shard,
 	) >= 0 {
+		j.mu.Unlock()
 		return ManifestSegment{}, ErrCorrupt
 	}
-	if err := j.writeEntryLocked(
-		journalManifestSegment, 0, uint64(page.Segment.Index)+1, id, raw,
-	); err != nil {
+	last := &page.Targets[len(page.Targets)-1]
+	op := journalCommitOp{
+		kind:           journalManifestSegment,
+		id:             id,
+		manifest:       uint64(len(raw)),
+		raw:            raw,
+		segIndex:       page.Segment.Index,
+		segTargetCount: page.Segment.TargetCount,
+		segDigest:      page.Segment.Digest,
+		lastDistLen:    uint8(len(last.Distribution)),
+		lastShardLen:   uint8(len(last.Shard)),
+	}
+	copy(op.lastDist[:], last.Distribution)
+	copy(op.lastShard[:], last.Shard)
+	if err := j.commitOpAndUnlock(op, 0, uint64(page.Segment.Index)+1, raw); err != nil {
 		return ManifestSegment{}, err
 	}
-	last := &page.Targets[len(page.Targets)-1]
-	copy(manifest.lastDistribution[:], last.Distribution)
-	copy(manifest.lastShard[:], last.Shard)
-	manifest.lastDistributionLen = uint8(len(last.Distribution))
-	manifest.lastShardLen = uint8(len(last.Shard))
-	manifest.chain = appendManifestChain(manifest.chain, page.Segment.Index, page.Segment.Digest)
-	manifest.targetCount += uint64(page.Segment.TargetCount)
-	manifest.encodedBytes += uint64(len(raw))
-	manifest.segments = append(manifest.segments, bytes.Clone(raw))
-	j.manifestBytes += uint64(len(raw))
 	return page.Segment, nil
 }
 
@@ -1093,32 +1532,40 @@ func (j *Journal) StageManifestCoordinator(raw []byte) (Status, error) {
 		return Status{}, errors.Join(ErrCorrupt, err)
 	}
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(record.ID, journalEncodedEntryBytes(len(raw))); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	if prior := j.coordinators[record.ID]; prior != nil {
-		if prior.hasManifest && prior.matchesStage(raw) {
-			return prior.status, nil
+		status := prior.status
+		ok := prior.hasManifest && prior.matchesStage(raw)
+		j.mu.Unlock()
+		if ok {
+			return status, nil
 		}
 		return Status{}, ErrJournalConflict
 	}
 	if manifest := j.manifests[record.ID]; manifest != nil && len(manifest.segments) != 0 {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
 	reserve := coordinatorControlReserve(record.State, true)
 	if !j.admitsDataLocked(len(raw), reserve) {
+		j.mu.Unlock()
 		return Status{}, ErrTooLarge
-	}
-	if err := j.writeEntryLocked(
-		journalManifestCoordinatorStage, byte(record.State), record.Revision, record.ID, raw,
-	); err != nil {
-		return Status{}, err
 	}
 	status := Status{Role: RoleCoordinator, ID: record.ID, Revision: record.Revision,
 		CoordinatorState: record.State}
-	j.coordinators[record.ID] = &journalRecord{
-		status: status, stage: bytes.Clone(raw), manifest: record.Manifest, hasManifest: true,
+	if err := j.commitOpAndUnlock(journalCommitOp{
+		kind:         journalManifestCoordinatorStage,
+		id:           record.ID,
+		reserve:      reserve,
+		status:       status,
+		raw:          raw,
+		manifestDesc: record.Manifest,
+	}, byte(record.State), record.Revision, raw); err != nil {
+		return Status{}, err
 	}
-	j.manifests[record.ID] = &journalManifest{}
-	j.controlReserve += reserve
 	return status, nil
 }
 
@@ -1131,38 +1578,47 @@ func (j *Journal) SealManifestCoordinator(
 	next CoordinatorState,
 ) (Status, error) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(id, journalEncodedEntryBytes(manifestDescriptorBytes)); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	record := j.coordinators[id]
 	if record == nil || !record.hasManifest {
+		j.mu.Unlock()
 		return Status{}, ErrJournalNotFound
 	}
 	if next == CoordinatorCommitted && j.manifestDescriptor(id) != record.manifest {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
 	if record.status.Revision == expected+1 && record.status.CoordinatorState == next {
-		return record.status, nil
+		status := record.status
+		j.mu.Unlock()
+		return status, nil
 	}
 	if record.status.Revision != expected ||
 		(next != CoordinatorCommitted && next != CoordinatorAborted) ||
 		!record.status.CoordinatorState.CanTransitionTo(next) {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
-	payload, err := appendManifestDescriptor(nil, record.manifest)
+	var descBuf [manifestDescriptorBytes]byte
+	payload, err := appendManifestDescriptor(descBuf[:0], record.manifest)
 	if err != nil {
+		j.mu.Unlock()
 		return Status{}, err
 	}
-	if err := j.writeEntryLocked(
-		journalManifestCoordinatorSeal, byte(next), expected+1, id, payload,
-	); err != nil {
+	nextStatus := record.status
+	nextStatus.Revision++
+	nextStatus.CoordinatorState = next
+	if err := j.commitOpAndUnlock(journalCommitOp{
+		kind:      journalManifestCoordinatorSeal,
+		id:        id,
+		coordNext: next,
+	}, byte(next), expected+1, payload); err != nil {
 		return Status{}, err
 	}
-	j.replaceControlReserveLocked(
-		coordinatorStatusControlReserve(record.status, true),
-		coordinatorControlReserve(next, true),
-	)
-	record.status.Revision++
-	record.status.CoordinatorState = next
-	return record.status, nil
+	return nextStatus, nil
 }
 
 func (j *Journal) StageTarget(raw []byte) (Status, error) {
@@ -1172,33 +1628,44 @@ func (j *Journal) StageTarget(raw []byte) (Status, error) {
 		return Status{}, errors.Join(ErrCorrupt, err)
 	}
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForTargetStageGateLocked(record.ID, journalEncodedEntryBytes(len(raw)), record.BucketBits, record.IntentScopes); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	if prior := j.targets[record.ID]; prior != nil {
-		if prior.matchesStage(raw) {
-			return prior.status, nil
+		status := prior.status
+		ok := prior.matchesStage(raw)
+		j.mu.Unlock()
+		if ok {
+			return status, nil
 		}
 		return Status{}, ErrJournalConflict
 	}
 	// Overlapping participants fail fast instead of waiting and forming a
 	// cross-shard deadlock. Disjoint bucket intervals may prepare concurrently.
 	if j.scopeConflictLocked(record.BucketBits, record.IntentScopes) {
+		j.mu.Unlock()
 		return Status{}, ErrJournalBusy
 	}
 	reserve := targetControlReserve(record.State)
 	if !j.admitsDataLocked(len(raw), reserve) {
+		j.mu.Unlock()
 		return Status{}, ErrTooLarge
-	}
-	if err := j.writeEntryLocked(journalTargetStage, byte(record.State), record.Revision, record.ID, raw); err != nil {
-		return Status{}, err
 	}
 	status := Status{Role: RoleTarget, ID: record.ID, Revision: record.Revision,
 		TargetState: record.State, MutationDigest: record.MutationDigest}
-	j.targets[record.ID] = &journalRecord{
-		status: status, stage: bytes.Clone(raw),
-		bucketBits: record.BucketBits, scopes: append([]IntentScope(nil), record.IntentScopes...),
+	scopesClone := append([]IntentScope(nil), record.IntentScopes...)
+	if err := j.commitOpAndUnlock(journalCommitOp{
+		kind:       journalTargetStage,
+		id:         record.ID,
+		reserve:    reserve,
+		status:     status,
+		raw:        raw,
+		bucketBits: record.BucketBits,
+		scopes:     scopesClone,
+	}, byte(record.State), record.Revision, raw); err != nil {
+		return Status{}, err
 	}
-	j.controlReserve += reserve
-	j.addBarrierLocked(record.ID, record.BucketBits, record.IntentScopes)
 	return status, nil
 }
 
@@ -1256,34 +1723,40 @@ func (j *Journal) TargetStatus(id ID) (Status, bool) {
 
 func (j *Journal) TransitionCoordinator(id ID, expected uint64, next CoordinatorState) (Status, error) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(id, journalEncodedEntryBytes(0)); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	record := j.coordinators[id]
 	if record == nil {
+		j.mu.Unlock()
 		return Status{}, ErrJournalNotFound
 	}
 	if record.status.Revision == expected+1 && record.status.CoordinatorState == next {
-		return record.status, nil
+		status := record.status
+		j.mu.Unlock()
+		return status, nil
 	}
 	if record.hasManifest && record.status.CoordinatorState == CoordinatorStaging &&
 		(next == CoordinatorCommitted || next == CoordinatorAborted) {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
 	if record.status.Revision != expected || !record.status.CoordinatorState.CanTransitionTo(next) {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
-	if err := j.writeEntryLocked(journalCoordinatorTransition, byte(next), expected+1, id, nil); err != nil {
+	nextStatus := record.status
+	nextStatus.Revision++
+	nextStatus.CoordinatorState = next
+	if err := j.commitOpAndUnlock(journalCommitOp{
+		kind:      journalCoordinatorTransition,
+		id:        id,
+		coordNext: next,
+	}, byte(next), expected+1, nil); err != nil {
 		return Status{}, err
 	}
-	j.replaceControlReserveLocked(
-		coordinatorStatusControlReserve(record.status, record.hasManifest),
-		coordinatorControlReserve(next, record.hasManifest),
-	)
-	record.status.Revision++
-	record.status.CoordinatorState = next
-	if next == CoordinatorRetired {
-		j.releaseManifestLocked(id)
-	}
-	return record.status, nil
+	return nextStatus, nil
 }
 
 // PulseCoordinator advances one durable logical recovery observation without
@@ -1291,36 +1764,50 @@ func (j *Journal) TransitionCoordinator(id ID, expected uint64, next Coordinator
 // supplies the maximum pulse, so no caller or wall clock can widen the lease.
 func (j *Journal) PulseCoordinator(id ID, expected uint64, next uint8) (Status, error) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(id, journalEncodedEntryBytes(0)); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	record := j.coordinators[id]
 	if record == nil {
+		j.mu.Unlock()
 		return Status{}, ErrJournalNotFound
 	}
 	limit, err := coordinatorRecoveryPulseLimit(record.stage, record.hasManifest)
 	if err != nil {
+		j.mu.Unlock()
 		return Status{}, err
 	}
 	if record.status.Revision != expected ||
 		record.status.CoordinatorState != CoordinatorStaging || next == 0 ||
 		next > limit {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
 	if record.status.RecoveryPulse >= next {
-		return record.status, nil
+		status := record.status
+		j.mu.Unlock()
+		return status, nil
 	}
 	if next != record.status.RecoveryPulse+1 {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
 	const pulseBytes = uint64(journalEntryHeaderBytes + 4)
 	if j.controlReserve < pulseBytes {
+		j.mu.Unlock()
 		return Status{}, ErrCorrupt
 	}
-	if err = j.writeEntryLocked(journalCoordinatorPulse, next, expected, id, nil); err != nil {
+	nextStatus := record.status
+	nextStatus.RecoveryPulse = next
+	if err = j.commitOpAndUnlock(journalCommitOp{
+		kind:  journalCoordinatorPulse,
+		id:    id,
+		pulse: next,
+	}, next, expected, nil); err != nil {
 		return Status{}, err
 	}
-	j.controlReserve -= pulseBytes
-	record.status.RecoveryPulse = next
-	return record.status, nil
+	return nextStatus, nil
 }
 
 func coordinatorRecoveryPulseLimit(stage []byte, manifest bool) (uint8, error) {
@@ -1346,30 +1833,35 @@ func coordinatorRecoveryPulseLimit(stage []byte, manifest bool) (uint8, error) {
 
 func (j *Journal) TransitionTarget(id ID, expected uint64, next TargetState) (Status, error) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(id, journalEncodedEntryBytes(0)); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	record := j.targets[id]
 	if record == nil {
+		j.mu.Unlock()
 		return Status{}, ErrJournalNotFound
 	}
 	if record.status.Revision == expected+1 && record.status.TargetState == next {
-		return record.status, nil
+		status := record.status
+		j.mu.Unlock()
+		return status, nil
 	}
 	if record.status.Revision != expected || !record.status.TargetState.CanTransitionTo(next) {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
-	if err := j.writeEntryLocked(journalTargetTransition, byte(next), expected+1, id, nil); err != nil {
+	nextStatus := record.status
+	nextStatus.Revision++
+	nextStatus.TargetState = next
+	if err := j.commitOpAndUnlock(journalCommitOp{
+		kind:       journalTargetTransition,
+		id:         id,
+		targetNext: next,
+	}, byte(next), expected+1, nil); err != nil {
 		return Status{}, err
 	}
-	j.replaceControlReserveLocked(
-		targetControlReserve(record.status.TargetState),
-		targetControlReserve(next),
-	)
-	record.status.Revision++
-	record.status.TargetState = next
-	if next == TargetAborted || next == TargetReleased {
-		j.removeBarrierLocked(id)
-	}
-	return record.status, nil
+	return nextStatus, nil
 }
 
 // AbortTarget aborts an existing staged/prepared target or durably
@@ -1377,44 +1869,50 @@ func (j *Journal) TransitionTarget(id ID, expected uint64, next TargetState) (St
 // fences a delayed StageTarget after recovery has chosen abort.
 func (j *Journal) AbortTarget(id ID, expected uint64) (Status, error) {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	if err := j.waitForWriteGateLocked(id, journalEncodedEntryBytes(0)); err != nil {
+		j.mu.Unlock()
+		return Status{}, err
+	}
 	record := j.targets[id]
 	if record == nil {
 		if id.IsZero() || expected != 1 {
+			j.mu.Unlock()
 			return Status{}, ErrJournalNotFound
-		}
-		if err := j.writeEntryLocked(
-			journalTargetFence, byte(TargetAborted), expected+1, id, nil,
-		); err != nil {
-			return Status{}, err
 		}
 		status := Status{
 			Role: RoleTarget, ID: id, Revision: expected + 1,
 			TargetState: TargetAborted,
 		}
-		j.targets[id] = &journalRecord{status: status}
+		if err := j.commitOpAndUnlock(journalCommitOp{
+			kind:   journalTargetFence,
+			id:     id,
+			status: status,
+		}, byte(TargetAborted), expected+1, nil); err != nil {
+			return Status{}, err
+		}
 		return status, nil
 	}
 	if record.status.Revision == expected+1 && record.status.TargetState == TargetAborted {
-		return record.status, nil
+		status := record.status
+		j.mu.Unlock()
+		return status, nil
 	}
 	if record.status.Revision != expected ||
 		!record.status.TargetState.CanTransitionTo(TargetAborted) {
+		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
-	if err := j.writeEntryLocked(
-		journalTargetTransition, byte(TargetAborted), expected+1, id, nil,
-	); err != nil {
+	nextStatus := record.status
+	nextStatus.Revision++
+	nextStatus.TargetState = TargetAborted
+	if err := j.commitOpAndUnlock(journalCommitOp{
+		kind:       journalTargetTransition,
+		id:         id,
+		targetNext: TargetAborted,
+	}, byte(TargetAborted), expected+1, nil); err != nil {
 		return Status{}, err
 	}
-	j.replaceControlReserveLocked(
-		targetControlReserve(record.status.TargetState),
-		targetControlReserve(TargetAborted),
-	)
-	record.status.Revision++
-	record.status.TargetState = TargetAborted
-	j.removeBarrierLocked(id)
-	return record.status, nil
+	return nextStatus, nil
 }
 
 // WaitNoTargetBarrier waits only for active target scopes that
@@ -1591,6 +2089,11 @@ func (j *Journal) Close() error {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.closed {
+		return nil
+	}
+	j.closing = true
+	j.drainInFlightLocked()
 	if j.closed {
 		return nil
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -758,6 +759,170 @@ func TestInteractiveBinaryCodecs(t *testing.T) {
 	badIntent.Op = WriteOpDelete
 	if _, err := AppendIntentRecord(nil, badIntent); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("expected ErrCorrupt on delete with value, got %v", err)
+	}
+}
+
+func TestDecisionRecordDeltaVarintEncoding(t *testing.T) {
+	// Verify 50-85%+ participant list size reduction vs fixed 8B/participant.
+	participants16 := make([]uint64, 16)
+	for i := range participants16 {
+		participants16[i] = uint64(i + 1)
+	}
+	rec16 := DecisionRecord{
+		TxnID:        99,
+		Status:       TxnDecisionCommitted,
+		CommitTS:     hlc.Timestamp{WallTime: 1700000000000, Logical: 5},
+		Participants: participants16,
+	}
+	enc16, err := AppendDecisionRecord(nil, rec16)
+	if err != nil {
+		t.Fatalf("AppendDecisionRecord(16): %v", err)
+	}
+	participantPayloadBytes := len(enc16) - decisionHeaderBytes - decisionTrailerSize
+	fixedBytes := len(participants16) * 8
+	if participantPayloadBytes != 16 {
+		t.Fatalf("16 consecutive participants encoded to %d bytes, want 16 (vs %d fixed)", participantPayloadBytes, fixedBytes)
+	}
+	// Verify zero-alloc decode with DecodeDecisionRecordInto.
+	var scratch [32]uint64
+	allocs := testing.AllocsPerRun(100, func() {
+		dec, decErr := DecodeDecisionRecordInto(enc16, scratch[:0])
+		if decErr != nil || len(dec.Participants) != 16 || dec.Participants[15] != 16 {
+			t.Fatalf("DecodeDecisionRecordInto failed: %+v, %v", dec, decErr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("DecodeDecisionRecordInto allocs = %v, want 0", allocs)
+	}
+
+	// Boundary participant lists: empty, zero, MaxUint64, max delta.
+	cases := [][]uint64{
+		nil,
+		{0},
+		{^uint64(0)},
+		{0, ^uint64(0)},
+		{^uint64(0) - 1, ^uint64(0)},
+		{1, 128, 16385, 1 << 30, 1 << 62},
+	}
+	for _, plist := range cases {
+		rec := DecisionRecord{
+			TxnID:        101,
+			Status:       TxnDecisionPending,
+			CommitTS:     hlc.Timestamp{WallTime: 1700000000001, Logical: 1},
+			Participants: plist,
+		}
+		raw, err := AppendDecisionRecord(nil, rec)
+		if err != nil {
+			t.Fatalf("AppendDecisionRecord(%v): %v", plist, err)
+		}
+		dec, err := DecodeDecisionRecord(raw)
+		if err != nil {
+			t.Fatalf("DecodeDecisionRecord(%v): %v", plist, err)
+		}
+		if len(dec.Participants) != len(plist) {
+			t.Fatalf("len mismatch for %v: got %v", plist, dec.Participants)
+		}
+		for i := range plist {
+			if dec.Participants[i] != plist[i] {
+				t.Fatalf("mismatch at %d for %v: got %d", i, plist, dec.Participants[i])
+			}
+		}
+	}
+
+	// Craft valid-CRC corrupt delta-uvarint payloads to verify fail-closed checks.
+	buildWithBody := func(count uint32, body []byte) []byte {
+		buf := make([]byte, decisionHeaderBytes+len(body)+decisionTrailerSize)
+		copy(buf[0:4], decisionMagic[:])
+		buf[4] = decisionFormatVersion
+		buf[5] = byte(TxnDecisionCommitted)
+		binary.LittleEndian.PutUint64(buf[8:16], 42)
+		_ = (hlc.Timestamp{WallTime: 100, Logical: 1}).AppendBinary(buf[16:16])
+		binary.LittleEndian.PutUint32(buf[28:32], count)
+		copy(buf[decisionHeaderBytes:], body)
+		bodyEnd := decisionHeaderBytes + len(body)
+		binary.LittleEndian.PutUint32(buf[bodyEnd:], crc32.Checksum(buf[:bodyEnd], castagnoli))
+		return buf
+	}
+
+	corruptCases := []struct {
+		name  string
+		count uint32
+		body  []byte
+	}{
+		{"overlong_varint", 1, []byte{0x81, 0x00}},
+		{"duplicate_zero_delta", 2, []byte{0x05, 0x00}},
+		{"uint64_delta_overflow", 2, []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x01}},
+		{"trailing_extra_byte", 1, []byte{0x01, 0x02}},
+		{"truncated_varint", 1, []byte{0x80}},
+		{"zero_count_with_body", 0, []byte{0x01}},
+	}
+	for _, tc := range corruptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := buildWithBody(tc.count, tc.body)
+			if _, err := DecodeDecisionRecord(raw); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("%s: got err=%v, want ErrCorrupt", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestDecisionRecordMaxParticipantsAndBounds(t *testing.T) {
+	// MaxDecisionParticipants (4096) with mixed small & large deltas, zero-alloc decode.
+	plist := make([]uint64, MaxDecisionParticipants)
+	for i := range plist {
+		plist[i] = uint64(i)*3 + 1
+	}
+	rec := DecisionRecord{
+		TxnID:        7777,
+		Status:       TxnDecisionCommitted,
+		CommitTS:     hlc.Timestamp{WallTime: 1700000000123, Logical: 9},
+		Participants: plist,
+	}
+	raw, err := AppendDecisionRecord(nil, rec)
+	if err != nil {
+		t.Fatalf("AppendDecisionRecord(max): %v", err)
+	}
+	payloadLen := len(raw) - decisionHeaderBytes - decisionTrailerSize
+	if payloadLen != MaxDecisionParticipants {
+		t.Fatalf("4096 small-delta participants encoded to %d bytes, want %d (vs %d fixed)",
+			payloadLen, MaxDecisionParticipants, MaxDecisionParticipants*8)
+	}
+
+	scratch := make([]uint64, 0, MaxDecisionParticipants)
+	allocs := testing.AllocsPerRun(50, func() {
+		dec, decErr := DecodeDecisionRecordInto(raw, scratch)
+		if decErr != nil || len(dec.Participants) != MaxDecisionParticipants ||
+			dec.Participants[0] != plist[0] || dec.Participants[MaxDecisionParticipants-1] != plist[MaxDecisionParticipants-1] {
+			t.Fatalf("DecodeDecisionRecordInto(max) failed: len=%d err=%v", len(dec.Participants), decErr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("DecodeDecisionRecordInto(max) allocs = %v, want 0", allocs)
+	}
+
+	// Crafted max-width 4096 * 10-byte uvarint payload with valid CRC must fail closed with ErrCorrupt.
+	maxBody := make([]byte, MaxDecisionParticipants*binary.MaxVarintLen64)
+	for i := range MaxDecisionParticipants {
+		off := i * binary.MaxVarintLen64
+		// Encode MaxUint64 (10 bytes) repeatedly -> overflows uint64 on participant 1.
+		for b := range 9 {
+			maxBody[off+b] = 0xff
+		}
+		maxBody[off+9] = 0x01
+	}
+	corrupt := make([]byte, decisionHeaderBytes+len(maxBody)+decisionTrailerSize)
+	copy(corrupt[0:4], decisionMagic[:])
+	corrupt[4] = decisionFormatVersion
+	corrupt[5] = byte(TxnDecisionCommitted)
+	binary.LittleEndian.PutUint64(corrupt[8:16], 8888)
+	_ = (hlc.Timestamp{WallTime: 100, Logical: 1}).AppendBinary(corrupt[16:16])
+	binary.LittleEndian.PutUint32(corrupt[28:32], MaxDecisionParticipants)
+	copy(corrupt[decisionHeaderBytes:], maxBody)
+	bodyEnd := decisionHeaderBytes + len(maxBody)
+	binary.LittleEndian.PutUint32(corrupt[bodyEnd:], crc32.Checksum(corrupt[:bodyEnd], castagnoli))
+
+	if _, err := DecodeDecisionRecordInto(corrupt, scratch); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("crafted 4096*10B overflow payload: got err=%v, want ErrCorrupt", err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
+	"math/bits"
 	"slices"
 	"sync"
 
@@ -103,8 +104,13 @@ type DecisionRecord struct {
 	Participants []uint64
 }
 
-// AppendDecisionRecord encodes rec into compact binary format with a CRC32C
-// trailer and appends it to dst. Participants must be sorted and unique.
+func uvarintEncodedLen(v uint64) int {
+	return (bits.Len64(v|1) + 6) / 7
+}
+
+// AppendDecisionRecord encodes rec into compact binary format with delta-uvarint
+// sorted participant IDs and a CRC32C trailer, and appends it to dst.
+// Participants must be sorted and unique.
 func AppendDecisionRecord(dst []byte, rec DecisionRecord) ([]byte, error) {
 	if rec.TxnID == 0 || !rec.Status.valid() {
 		return nil, ErrInvalidState
@@ -112,13 +118,19 @@ func AppendDecisionRecord(dst []byte, rec DecisionRecord) ([]byte, error) {
 	if len(rec.Participants) > MaxDecisionParticipants {
 		return nil, ErrTooLarge
 	}
-	for i := 1; i < len(rec.Participants); i++ {
-		if rec.Participants[i] <= rec.Participants[i-1] {
-			return nil, ErrCorrupt
+	participantsBytes := 0
+	for i, gid := range rec.Participants {
+		if i == 0 {
+			participantsBytes += uvarintEncodedLen(gid)
+		} else {
+			if gid <= rec.Participants[i-1] {
+				return nil, ErrCorrupt
+			}
+			participantsBytes += uvarintEncodedLen(gid - rec.Participants[i-1])
 		}
 	}
 
-	totalLen := decisionHeaderBytes + len(rec.Participants)*8 + decisionTrailerSize
+	totalLen := decisionHeaderBytes + participantsBytes + decisionTrailerSize
 	start := len(dst)
 	dst = slices.Grow(dst, totalLen)
 	dst = dst[:start+totalLen]
@@ -134,9 +146,12 @@ func AppendDecisionRecord(dst []byte, rec DecisionRecord) ([]byte, error) {
 	binary.LittleEndian.PutUint32(buf[28:32], uint32(len(rec.Participants)))
 
 	off := decisionHeaderBytes
-	for _, gid := range rec.Participants {
-		binary.LittleEndian.PutUint64(buf[off:off+8], gid)
-		off += 8
+	for i, gid := range rec.Participants {
+		v := gid
+		if i > 0 {
+			v = gid - rec.Participants[i-1]
+		}
+		off += binary.PutUvarint(buf[off:], v)
 	}
 	crc := crc32.Checksum(buf[:off], castagnoli)
 	binary.LittleEndian.PutUint32(buf[off:off+4], crc)
@@ -179,8 +194,8 @@ func DecodeDecisionRecordInto(src []byte, participantsBuf []uint64) (DecisionRec
 	if count > MaxDecisionParticipants {
 		return DecisionRecord{}, ErrTooLarge
 	}
-	expectedLen := decisionHeaderBytes + int(count)*8 + decisionTrailerSize
-	if len(src) != expectedLen {
+	payloadLen := len(src) - decisionHeaderBytes - decisionTrailerSize
+	if payloadLen < int(count) || payloadLen > int(count)*binary.MaxVarintLen64 {
 		return DecisionRecord{}, ErrCorrupt
 	}
 	bodyEnd := len(src) - decisionTrailerSize
@@ -197,13 +212,25 @@ func DecodeDecisionRecordInto(src []byte, participantsBuf []uint64) (DecisionRec
 			participants = make([]uint64, count)
 		}
 		off := decisionHeaderBytes
+		var prev uint64
 		for i := range participants {
-			gid := binary.LittleEndian.Uint64(src[off : off+8])
-			if i > 0 && gid <= participants[i-1] {
+			val, n := binary.Uvarint(src[off:bodyEnd])
+			if n <= 0 || (n > 1 && src[off+n-1] == 0) {
 				return DecisionRecord{}, ErrCorrupt
 			}
-			participants[i] = gid
-			off += 8
+			off += n
+			if i == 0 {
+				prev = val
+			} else {
+				if val == 0 || val > ^uint64(0)-prev {
+					return DecisionRecord{}, ErrCorrupt
+				}
+				prev += val
+			}
+			participants[i] = prev
+		}
+		if off != bodyEnd {
+			return DecisionRecord{}, ErrCorrupt
 		}
 	}
 
