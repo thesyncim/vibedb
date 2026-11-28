@@ -663,33 +663,148 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 	return err
 }
 
+const (
+	replicatedReadScratchInitialCap = 4 << 10
+	replicatedReadScratchMaxPoolCap = maxFrameArenaBytes
+)
+
+var replicatedReadScratchPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, replicatedReadScratchInitialCap)
+		return &buf
+	},
+}
+
+func allocReplicatedReadBody(scratch []byte, size int, grow bool) ([]byte, bool) {
+	if cap(scratch) >= size {
+		return scratch[:size], true
+	}
+	if grow && size <= replicatedReadScratchMaxPoolCap {
+		nextCap := max(size, min(replicatedReadScratchMaxPoolCap, max(replicatedReadScratchInitialCap, cap(scratch)*2)))
+		return make([]byte, size, nextCap), false
+	}
+	return make([]byte, size), false
+}
+
+func clipReplicatedPayload(p []byte) []byte {
+	if len(p) == 0 {
+		return nil
+	}
+	return p[:len(p):len(p)]
+}
+
+func detachReplicatedPayload(p []byte) []byte {
+	if len(p) == 0 {
+		return nil
+	}
+	out := make([]byte, len(p))
+	copy(out, p)
+	return out
+}
+
+func replicatedRequestHasPayload(request *ReplicatedRequest) bool {
+	return len(request.Command) != 0 ||
+		len(request.Key) != 0 ||
+		len(request.BatchRead) != 0 ||
+		len(request.Query) != 0 ||
+		len(request.RouteSettlement.Command) != 0
+}
+
+func detachReplicatedRequestPayloads(request *ReplicatedRequest) {
+	if len(request.Command) != 0 {
+		request.Command = detachReplicatedPayload(request.Command)
+	}
+	if len(request.Key) != 0 {
+		request.Key = detachReplicatedPayload(request.Key)
+	}
+	if len(request.BatchRead) != 0 {
+		request.BatchRead = detachReplicatedPayload(request.BatchRead)
+	}
+	if len(request.Query) != 0 {
+		request.Query = detachReplicatedPayload(request.Query)
+	}
+	if len(request.RouteSettlement.Command) != 0 {
+		request.RouteSettlement.Command = detachReplicatedPayload(request.RouteSettlement.Command)
+	}
+}
+
 // DecodeReplicatedRequest decodes and validates one bounded native request.
 func DecodeReplicatedRequest(r io.Reader) (*ReplicatedRequest, error) {
-	request, _, err := decodeReplicatedRequest(r, nil)
-	return request, err
+	bufPtr := replicatedReadScratchPool.Get().(*[]byte)
+	scratch := *bufPtr
+	request, body, fromScratch, _, err := decodeReplicatedRequestInto(r, nil, scratch, false)
+	if err != nil {
+		if fromScratch {
+			clear(body)
+			replicatedReadScratchPool.Put(bufPtr)
+		} else if len(body) == 0 || cap(body) > replicatedReadScratchMaxPoolCap {
+			replicatedReadScratchPool.Put(bufPtr)
+		} else {
+			clear(body)
+			*bufPtr = body[:0]
+			replicatedReadScratchPool.Put(bufPtr)
+		}
+		return nil, err
+	}
+	if !replicatedRequestHasPayload(request) {
+		if fromScratch {
+			clear(body)
+			replicatedReadScratchPool.Put(bufPtr)
+		} else if len(body) == 0 || cap(body) > replicatedReadScratchMaxPoolCap {
+			replicatedReadScratchPool.Put(bufPtr)
+		} else {
+			clear(body)
+			*bufPtr = body[:0]
+			replicatedReadScratchPool.Put(bufPtr)
+		}
+		return request, nil
+	}
+	if fromScratch {
+		detachReplicatedRequestPayloads(request)
+		clear(body)
+	}
+	// If !fromScratch, body was freshly allocated and is now owned by request,
+	// while scratch (*bufPtr) was untouched and can be returned immediately.
+	replicatedReadScratchPool.Put(bufPtr)
+	return request, nil
 }
 
 func decodeReplicatedRequest(
 	r io.Reader,
 	budget *replicatedFrameByteBudget,
 ) (*ReplicatedRequest, int64, error) {
-	body, charged, tag, err := readReplicatedRequestFrame(r, budget)
+	request, _, _, charged, err := decodeReplicatedRequestInto(r, budget, nil, false)
+	return request, charged, err
+}
+
+// decodeReplicatedRequestInto reads and decodes one native request, reusing
+// scratch when it has enough capacity. When reuseReadBuf is true, the caller
+// intends to scrub and reuse body after handling the request, so ownership-
+// transferred proposal commands (SubmitOwned) are detached into exact-sized
+// slices while synchronous read payloads stay zero-copy in body.
+func decodeReplicatedRequestInto(
+	r io.Reader,
+	budget *replicatedFrameByteBudget,
+	scratch []byte,
+	reuseReadBuf bool,
+) (*ReplicatedRequest, []byte, bool, int64, error) {
+	body, fromScratch, charged, tag, err := readReplicatedRequestFrameInto(r, budget, scratch, reuseReadBuf)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, false, 0, err
 	}
 	d := deccur{b: body}
 	if d.u8() != replicatedWireVersion {
 		if budget != nil {
 			budget.release(charged)
 		}
-		return nil, 0, errBadVersion
+		return nil, body, fromScratch, 0, errBadVersion
 	}
 	request := &ReplicatedRequest{Operation: ReplicatedOperation(d.u8())}
 	if !replicatedRequestTagMatches(request.Operation, tag) {
 		if budget != nil {
 			budget.release(charged)
 		}
-		return nil, 0, ErrReplicatedWire
+		return nil, body, fromScratch, 0, ErrReplicatedWire
 	}
 	request.Authority.Node = d.fixed16()
 	request.Authority.Generation = d.u64()
@@ -735,20 +850,25 @@ func decodeReplicatedRequest(
 		if budget != nil {
 			budget.release(charged)
 		}
-		return nil, 0, err
+		return nil, body, fromScratch, 0, err
 	}
-	request.Command = request.Command[:len(request.Command):len(request.Command)]
-	request.Key = request.Key[:len(request.Key):len(request.Key)]
-	request.BatchRead = request.BatchRead[:len(request.BatchRead):len(request.BatchRead)]
-	request.Query = request.Query[:len(request.Query):len(request.Query)]
-	request.RouteSettlement.Command = request.RouteSettlement.Command[:len(request.RouteSettlement.Command):len(request.RouteSettlement.Command)]
+	request.Command = clipReplicatedPayload(request.Command)
+	request.Key = clipReplicatedPayload(request.Key)
+	request.BatchRead = clipReplicatedPayload(request.BatchRead)
+	request.Query = clipReplicatedPayload(request.Query)
+	request.RouteSettlement.Command = clipReplicatedPayload(request.RouteSettlement.Command)
 	if !validReplicatedRequest(request) {
 		if budget != nil {
 			budget.release(charged)
 		}
-		return nil, 0, ErrReplicatedWire
+		return nil, body, fromScratch, 0, ErrReplicatedWire
 	}
-	return request, charged, nil
+	if reuseReadBuf && request.Operation == ReplicatedPropose && len(request.Command) != 0 {
+		// SubmitOwned transfers command ownership into Raft with cap == len, so
+		// it must never alias a connection-reused read buffer.
+		request.Command = detachReplicatedPayload(request.Command)
+	}
+	return request, body, fromScratch, charged, nil
 }
 
 // readReplicatedRequestFrame validates the tag and the membership operation's
@@ -757,191 +877,151 @@ func readReplicatedRequestFrame(
 	r io.Reader,
 	budget *replicatedFrameByteBudget,
 ) (body []byte, charged int64, tag byte, err error) {
-	var header [5]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, 0, 0, err
+	body, _, charged, tag, err = readReplicatedRequestFrameInto(r, budget, nil, false)
+	return body, charged, tag, err
+}
+
+func readReplicatedRequestFrameInto(
+	r io.Reader,
+	budget *replicatedFrameByteBudget,
+	scratch []byte,
+	grow bool,
+) (body []byte, fromScratch bool, charged int64, tag byte, err error) {
+	var header []byte
+	usedScratchHeader := cap(scratch) >= 5
+	if usedScratchHeader {
+		header = scratch[:5]
+	} else {
+		var stackHeader [5]byte
+		header = stackHeader[:]
+	}
+	if _, err := io.ReadFull(r, header); err != nil {
+		if usedScratchHeader {
+			clear(header)
+		}
+		return nil, false, 0, 0, err
 	}
 	tag = header[0]
 	length := int32(binary.BigEndian.Uint32(header[1:]))
+	if usedScratchHeader {
+		clear(header)
+	}
 	if length < 4 {
-		return nil, 0, tag, errBadLength
+		return nil, false, 0, tag, errBadLength
 	}
 	size := int(length) - 4
 	switch tag {
 	case tagReplicatedMembershipRequest:
 		if !validContinuationBodySize(size, replicatedMembershipRequestBodyBytes) {
-			return nil, 0, tag, ErrReplicatedWire
+			return nil, false, 0, tag, ErrReplicatedWire
 		}
-		var prefix [2]byte
-		if _, err := io.ReadFull(r, prefix[:]); err != nil {
-			return nil, 0, tag, err
-		}
-		if prefix[0] != replicatedWireVersion ||
-			ReplicatedOperation(prefix[1]) != ReplicatedMembership {
-			return nil, 0, tag, ErrReplicatedWire
-		}
-		charged = int64(size)
-		if budget != nil && !budget.reserve(charged) {
-			return nil, 0, tag, errFrameBudget
-		}
-		body = make([]byte, size)
-		copy(body[:2], prefix[:])
-		if _, err := io.ReadFull(r, body[2:]); err != nil {
-			if budget != nil {
-				budget.release(charged)
-			}
-			return nil, 0, tag, err
-		}
-		return body, charged, tag, nil
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedMembership)
 	case tagReplicatedTransactionRead:
 		if !validContinuationBodySize(size, replicatedTransactionReadRequestBodyBytes) {
-			return nil, 0, tag, ErrReplicatedWire
+			return nil, false, 0, tag, ErrReplicatedWire
 		}
-		var prefix [2]byte
-		if _, err := io.ReadFull(r, prefix[:]); err != nil {
-			return nil, 0, tag, err
-		}
-		if prefix[0] != replicatedWireVersion ||
-			ReplicatedOperation(prefix[1]) != ReplicatedTransactionRead {
-			return nil, 0, tag, ErrReplicatedWire
-		}
-		charged = int64(size)
-		if budget != nil && !budget.reserve(charged) {
-			return nil, 0, tag, errFrameBudget
-		}
-		body = make([]byte, size)
-		copy(body[:2], prefix[:])
-		if _, err := io.ReadFull(r, body[2:]); err != nil {
-			if budget != nil {
-				budget.release(charged)
-			}
-			return nil, 0, tag, err
-		}
-		return body, charged, tag, nil
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedTransactionRead)
 	case tagReplicatedRequestLedgerRead:
 		if !validContinuationBodySize(size, replicatedRequestLedgerReadRequestBodyBytes) {
-			return nil, 0, tag, ErrReplicatedWire
+			return nil, false, 0, tag, ErrReplicatedWire
 		}
-		var prefix [2]byte
-		if _, err := io.ReadFull(r, prefix[:]); err != nil {
-			return nil, 0, tag, err
-		}
-		if prefix[0] != replicatedWireVersion ||
-			ReplicatedOperation(prefix[1]) != ReplicatedRequestLedgerRead {
-			return nil, 0, tag, ErrReplicatedWire
-		}
-		charged = int64(size)
-		if budget != nil && !budget.reserve(charged) {
-			return nil, 0, tag, errFrameBudget
-		}
-		body = make([]byte, size)
-		copy(body[:2], prefix[:])
-		if _, err := io.ReadFull(r, body[2:]); err != nil {
-			if budget != nil {
-				budget.release(charged)
-			}
-			return nil, 0, tag, err
-		}
-		return body, charged, tag, nil
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedRequestLedgerRead)
 	case tagReplicatedRouteGateRead:
 		if !validContinuationBodySize(size, replicatedRouteGateReadRequestBodyBytes) {
-			return nil, 0, tag, ErrReplicatedWire
+			return nil, false, 0, tag, ErrReplicatedWire
 		}
-		var prefix [2]byte
-		if _, err := io.ReadFull(r, prefix[:]); err != nil {
-			return nil, 0, tag, err
-		}
-		if prefix[0] != replicatedWireVersion ||
-			ReplicatedOperation(prefix[1]) != ReplicatedRouteGateRead {
-			return nil, 0, tag, ErrReplicatedWire
-		}
-		charged = int64(size)
-		if budget != nil && !budget.reserve(charged) {
-			return nil, 0, tag, errFrameBudget
-		}
-		body = make([]byte, size)
-		copy(body[:2], prefix[:])
-		if _, err := io.ReadFull(r, body[2:]); err != nil {
-			if budget != nil {
-				budget.release(charged)
-			}
-			return nil, 0, tag, err
-		}
-		return body, charged, tag, nil
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedRouteGateRead)
 	case tagReplicatedRouteSettlement:
 		if size < replicatedRouteSettlementReadRequestBodyBytes ||
 			size > replicatedRouteSettlementReadRequestBodyBytes+
 				replicatedstate.MaxRouteReleaseReceiptReadCommandBytes+continuationEnvelopeBytes {
-			return nil, 0, tag, ErrReplicatedWire
+			return nil, false, 0, tag, ErrReplicatedWire
 		}
-		var prefix [2]byte
-		if _, err := io.ReadFull(r, prefix[:]); err != nil {
-			return nil, 0, tag, err
-		}
-		if prefix[0] != replicatedWireVersion ||
-			ReplicatedOperation(prefix[1]) != ReplicatedRouteSettlement {
-			return nil, 0, tag, ErrReplicatedWire
-		}
-		charged = int64(size)
-		if budget != nil && !budget.reserve(charged) {
-			return nil, 0, tag, errFrameBudget
-		}
-		body = make([]byte, size)
-		copy(body[:2], prefix[:])
-		if _, err := io.ReadFull(r, body[2:]); err != nil {
-			if budget != nil {
-				budget.release(charged)
-			}
-			return nil, 0, tag, err
-		}
-		return body, charged, tag, nil
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedRouteSettlement)
 	case tagReplicatedExecutionPinRead:
 		if !validContinuationBodySize(size, replicatedExecutionPinReadRequestBodyBytes) {
-			return nil, 0, tag, ErrReplicatedWire
+			return nil, false, 0, tag, ErrReplicatedWire
 		}
-		var prefix [2]byte
-		if _, err := io.ReadFull(r, prefix[:]); err != nil {
-			return nil, 0, tag, err
-		}
-		if prefix[0] != replicatedWireVersion ||
-			ReplicatedOperation(prefix[1]) != ReplicatedExecutionPinRead {
-			return nil, 0, tag, ErrReplicatedWire
-		}
-		charged = int64(size)
-		if budget != nil && !budget.reserve(charged) {
-			return nil, 0, tag, errFrameBudget
-		}
-		body = make([]byte, size)
-		copy(body[:2], prefix[:])
-		if _, err := io.ReadFull(r, body[2:]); err != nil {
-			if budget != nil {
-				budget.release(charged)
-			}
-			return nil, 0, tag, err
-		}
-		return body, charged, tag, nil
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedExecutionPinRead)
 	case tagReplicatedRequest:
 		if size > maxFrameBody {
-			return nil, 0, tag, errFrameTooLarge
+			return nil, false, 0, tag, errFrameTooLarge
 		}
 	default:
-		return nil, 0, tag, errBadTag
+		return nil, false, 0, tag, errBadTag
 	}
 	if size == 0 {
-		return nil, 0, tag, nil
+		return nil, false, 0, tag, nil
 	}
 	charged = int64(size)
 	if budget != nil && !budget.reserve(charged) {
-		return nil, 0, tag, errFrameBudget
+		return nil, false, 0, tag, errFrameBudget
 	}
-	body = make([]byte, size)
+	body, fromScratch = allocReplicatedReadBody(scratch, size, grow)
 	if _, err := io.ReadFull(r, body); err != nil {
+		if fromScratch {
+			clear(body)
+		}
 		if budget != nil {
 			budget.release(charged)
 		}
-		return nil, 0, tag, err
+		return nil, false, 0, tag, err
 	}
-	return body, charged, tag, nil
+	return body, fromScratch, charged, tag, nil
+}
+
+func readPrefixedReplicatedRequestBody(
+	r io.Reader,
+	budget *replicatedFrameByteBudget,
+	scratch []byte,
+	grow bool,
+	tag byte,
+	size int,
+	wantOp ReplicatedOperation,
+) (body []byte, fromScratch bool, charged int64, outTag byte, err error) {
+	var prefix []byte
+	usedScratchPrefix := cap(scratch) >= 2
+	if usedScratchPrefix {
+		prefix = scratch[:2]
+	} else {
+		var stackPrefix [2]byte
+		prefix = stackPrefix[:]
+	}
+	if _, err := io.ReadFull(r, prefix); err != nil {
+		if usedScratchPrefix {
+			clear(prefix)
+		}
+		return nil, false, 0, tag, err
+	}
+	p0, p1 := prefix[0], prefix[1]
+	if p0 != replicatedWireVersion || ReplicatedOperation(p1) != wantOp {
+		if usedScratchPrefix {
+			clear(prefix)
+		}
+		return nil, false, 0, tag, ErrReplicatedWire
+	}
+	charged = int64(size)
+	if budget != nil && !budget.reserve(charged) {
+		if usedScratchPrefix {
+			clear(prefix)
+		}
+		return nil, false, 0, tag, errFrameBudget
+	}
+	body, fromScratch = allocReplicatedReadBody(scratch, size, grow)
+	body[0], body[1] = p0, p1
+	if !fromScratch && usedScratchPrefix {
+		clear(prefix)
+	}
+	if _, err := io.ReadFull(r, body[2:]); err != nil {
+		if fromScratch {
+			clear(body)
+		}
+		if budget != nil {
+			budget.release(charged)
+		}
+		return nil, false, 0, tag, err
+	}
+	return body, fromScratch, charged, tag, nil
 }
 
 func validContinuationBodySize(size, base int) bool {
@@ -954,32 +1034,25 @@ func EncodeReplicatedResponse(w io.Writer, response *ReplicatedResponse) error {
 }
 
 // EncodeReplicatedResponse emits one canonical native response frame into
-// the encoder's owned arena, retaining it for the next call. The nested SQL
-// envelope keeps a fresh arena on purpose: its bytes are retained by the
-// caller past the Write, so they must never alias a reused array.
+// the encoder's owned arena, retaining it for the next call. Any in-process
+// semantic SQL result is encoded directly into the same arena before the
+// single Write, avoiding an intermediate bytes.Buffer allocation and copy.
 func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *ReplicatedResponse) error {
 	if w == nil || !validReplicatedResponse(response) {
 		return ErrReplicatedWire
 	}
-	if response.sqlResult != nil {
-		// This is the only response encoding boundary. The caller retains the
-		// reply lease through both encodings, including a slow socket writer.
-		var body bytes.Buffer
-		if err := EncodeResponse(&body, response.sqlResult); err != nil {
-			return err
-		}
-		wire := *response
-		wire.Value, wire.sqlResult = body.Bytes(), nil
-		response = &wire
-	}
-	bodyHint := replicatedResponseFixedBodyBytes + len(response.Completion)
-	if response.Kind == ReplicatedReadFound || response.Kind == ReplicatedReadMissing ||
+	isReadResponse := response.Kind == ReplicatedReadFound || response.Kind == ReplicatedReadMissing ||
 		response.Kind == ReplicatedReadBatchResult || response.Kind == ReplicatedQueryResult ||
 		response.Kind == ReplicatedTransactionReadResult ||
 		response.Kind == ReplicatedRequestLedgerReadResult ||
 		response.Kind == ReplicatedExecutionPinReadResult || response.Kind == ReplicatedRouteGateReadResult ||
-		response.Kind == ReplicatedRouteSettlementResult {
+		response.Kind == ReplicatedRouteSettlementResult
+	bodyHint := replicatedResponseFixedBodyBytes + len(response.Completion)
+	if isReadResponse {
 		bodyHint = replicatedReadResponseFixedBodyBytes + len(response.Value)
+		if response.sqlResult != nil {
+			bodyHint += estimateShardResponseWireBytes(response.sqlResult)
+		}
 	}
 	e := newFrameEncoder(f.arena, bodyHint)
 	defer func() { f.arena = keepFrameArena(e.b) }()
@@ -997,19 +1070,204 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 	e.u64(response.Outcome.CompletionAppliedSequence)
 	encodeReplicatedDigest(&e, response.RequestDigest)
 	e.bytes(response.Completion)
-	if response.Kind == ReplicatedReadFound || response.Kind == ReplicatedReadMissing ||
-		response.Kind == ReplicatedReadBatchResult || response.Kind == ReplicatedQueryResult ||
-		response.Kind == ReplicatedTransactionReadResult ||
-		response.Kind == ReplicatedRequestLedgerReadResult ||
-		response.Kind == ReplicatedExecutionPinReadResult || response.Kind == ReplicatedRouteGateReadResult ||
-		response.Kind == ReplicatedRouteSettlementResult {
+	if isReadResponse {
 		e.u64(response.ReadApplied)
-		e.bytes(response.Value)
+		if response.sqlResult != nil {
+			// This is the only response encoding boundary. The caller retains the
+			// reply lease through encoding and writing, including a slow socket writer.
+			valueLenAt := len(e.b)
+			e.u32(0)
+			innerStart := len(e.b)
+			if err := appendEncodedShardResponseFrame(&e, response.sqlResult); err != nil {
+				return err
+			}
+			innerLen := len(e.b) - innerStart
+			if innerLen > maxFrameBody {
+				return errFieldTooLarge
+			}
+			binary.BigEndian.PutUint32(e.b[valueLenAt:valueLenAt+4], uint32(innerLen))
+		} else {
+			e.bytes(response.Value)
+		}
 	}
 	if e.err != nil {
 		return e.err
 	}
 	return writeEncodedFrame(w, tagReplicatedResponse, e.b)
+}
+
+func estimateShardResponseWireBytes(resp *ShardResponse) int {
+	if resp == nil {
+		return 0
+	}
+	switch resp.Kind {
+	case ResponseError:
+		return 16 + len(resp.ErrorMessage)
+	case ResponseRows:
+		hint := 16
+		for i := range resp.Columns {
+			hint += 8 + len(resp.Columns[i].Name)
+		}
+		for i := range resp.Rows {
+			for j := range resp.Rows[i] {
+				if resp.Rows[i][j].Null {
+					hint++
+				} else {
+					hint += 5 + len(resp.Rows[i][j].Bytes)
+				}
+			}
+		}
+		return hint
+	default:
+		return 32 + len(resp.Exchange.Batch.Data)
+	}
+}
+
+// appendEncodedShardResponseFrame encodes resp directly as one canonical
+// tagResponse frame into e.b without an intermediate bytes.Buffer or arena.
+func appendEncodedShardResponseFrame(e *encbuf, resp *ShardResponse) error {
+	if resp == nil {
+		return errors.New("shardservice: EncodeResponse requires a non-nil response")
+	}
+	if !resp.Kind.valid() {
+		return errBadEnum
+	}
+	if resp.HasReadPosition && resp.Kind != ResponseRows &&
+		(resp.Kind != ResponseRowBatch || !resp.RowBatch.Final) {
+		return errUnexpectedReadPosition
+	}
+	if err := validateTransactionReply(resp.Transaction); err != nil {
+		return err
+	}
+	if resp.Kind == ResponseRowBatch && resp.Transaction.Role != TransactionRoleNone {
+		return errBadRowBatch
+	}
+	if !resp.DocumentScan.canonical() ||
+		(resp.DocumentScan.Present && resp.Kind != ResponseRows) {
+		return errBadDocumentScan
+	}
+	if !resp.Exchange.canonical() {
+		return errBadExchange
+	}
+	if resp.Exchange.present() && (resp.Kind != ResponseCompletion || resp.RowsAffected != 0 ||
+		resp.HasReadPosition || resp.DocumentScan.Present ||
+		resp.Transaction.Role != TransactionRoleNone || len(resp.Columns) != 0 || len(resp.Rows) != 0) {
+		return errBadExchange
+	}
+
+	frameStart := len(e.b)
+	e.b = append(e.b, tagResponse, 0, 0, 0, 0)
+	e.u8(wireVersion)
+	e.u8(uint8(resp.Kind))
+	switch resp.Kind {
+	case ResponseRows:
+		if len(resp.Columns) > maxColumns {
+			return errFieldTooLarge
+		}
+		if len(resp.Rows) > maxRows {
+			return errFieldTooLarge
+		}
+		e.u32(uint32(len(resp.Columns)))
+		for i := range resp.Columns {
+			e.str(resp.Columns[i].Name)
+			e.u32(uint32(resp.Columns[i].TypeOID))
+		}
+		e.u32(uint32(len(resp.Rows)))
+		for i := range resp.Rows {
+			if len(resp.Rows[i]) != len(resp.Columns) {
+				return errRowArity
+			}
+			for j := range resp.Rows[i] {
+				c := resp.Rows[i][j]
+				if c.Null {
+					e.u8(1)
+				} else {
+					e.u8(0)
+					e.bytes(c.Bytes)
+				}
+			}
+		}
+	case ResponseRowBatch:
+		batch := resp.RowBatch
+		if batch.ColumnCount == 0 || batch.ColumnCount > maxColumns ||
+			len(resp.Rows) > int(MaxRowBatchRows) ||
+			uint64(len(resp.Rows))*uint64(batch.ColumnCount) > uint64(MaxRowBatchCells) ||
+			(!batch.Final && len(resp.Rows) == 0) {
+			return errBadRowBatch
+		}
+		if batch.Sequence == 0 {
+			if len(resp.Columns) != int(batch.ColumnCount) {
+				return errBadRowBatch
+			}
+		} else if len(resp.Columns) != 0 {
+			return errBadRowBatch
+		}
+		e.u32(batch.Sequence)
+		if batch.Final {
+			e.u8(1)
+		} else {
+			e.u8(0)
+		}
+		e.u32(batch.ColumnCount)
+		if batch.Sequence == 0 {
+			for i := range resp.Columns {
+				e.str(resp.Columns[i].Name)
+				e.u32(uint32(resp.Columns[i].TypeOID))
+			}
+		}
+		e.u32(uint32(len(resp.Rows)))
+		for i := range resp.Rows {
+			if len(resp.Rows[i]) != int(batch.ColumnCount) {
+				return errRowArity
+			}
+			for j := range resp.Rows[i] {
+				c := resp.Rows[i][j]
+				if c.Null {
+					e.u8(1)
+				} else {
+					e.u8(0)
+					e.bytes(c.Bytes)
+				}
+			}
+		}
+	case ResponseCompletion:
+		e.u64(uint64(resp.RowsAffected))
+	case ResponseError:
+		if !resp.ErrorKind.valid() {
+			return errBadEnum
+		}
+		e.u8(uint8(resp.ErrorKind))
+		e.str(resp.ErrorMessage)
+	}
+	if err := e.position(resp.HasReadPosition, resp.ReadPosition); err != nil {
+		return err
+	}
+	if resp.DocumentScan.Present {
+		e.u8(documentScanMarker)
+		if resp.DocumentScan.Complete {
+			e.u8(1)
+		} else {
+			e.u8(0)
+		}
+		e.bytes(resp.DocumentScan.Next)
+	}
+	if resp.Exchange.present() {
+		e.u8(exchangeMarker)
+		encodeExchangeReply(e, resp.Exchange)
+	}
+	if resp.Transaction.Role != TransactionRoleNone {
+		e.u8(transactionMarker)
+		encodeTransactionReply(e, resp.Transaction)
+	}
+	if e.err != nil {
+		return e.err
+	}
+	frameLen := len(e.b) - frameStart
+	if frameLen < 5 || frameLen-5 > maxFrameBody {
+		return errFrameTooLarge
+	}
+	binary.BigEndian.PutUint32(e.b[frameStart+1:frameStart+5], uint32(frameLen-1))
+	return nil
 }
 
 // DecodeReplicatedResponse decodes and validates one bounded native response.

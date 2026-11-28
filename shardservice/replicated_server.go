@@ -571,13 +571,27 @@ func (server *ReplicatedServer) serveReplicatedConn(
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	// One encoder and one buffered reader serve the whole stream: every
-	// request coalesces header+body TLS reads and every response reuses one
-	// arena.
+	// One encoder, one reusable read buffer, and one buffered reader serve the
+	// whole stream: every request coalesces header+body TLS reads into the
+	// connection's read buffer (detaching ownership-transferred proposal
+	// commands) and every response reuses one arena.
 	var enc FrameEncoder
+	readBufPtr := replicatedReadScratchPool.Get().(*[]byte)
+	readBuf := (*readBufPtr)[:0]
+	defer func() {
+		if cap(readBuf) > 0 && cap(readBuf) <= replicatedReadScratchMaxPoolCap {
+			clear(readBuf[:cap(readBuf)])
+			*readBufPtr = readBuf[:0]
+			replicatedReadScratchPool.Put(readBufPtr)
+		} else if orig := *readBufPtr; cap(orig) > 0 && cap(orig) <= replicatedReadScratchMaxPoolCap {
+			clear(orig[:cap(orig)])
+			*readBufPtr = orig[:0]
+			replicatedReadScratchPool.Put(readBufPtr)
+		}
+	}()
 	reader := bufio.NewReaderSize(conn, replicatedServerReadBufferBytes)
 	for {
-		err := server.serveReplicatedRequestAuthorizedReader(ctx, conn, reader, peer, authenticated, directoryPeer, &enc)
+		err := server.serveReplicatedRequestAuthorizedReader(ctx, conn, reader, peer, authenticated, directoryPeer, &enc, &readBuf)
 		if err != nil {
 			if errors.Is(err, errFrameBudget) {
 				server.frameRejected.Add(1)
@@ -597,7 +611,7 @@ func (server *ReplicatedServer) serveReplicatedRequest(
 ) error {
 	var enc FrameEncoder
 	return server.serveReplicatedRequestAuthorizedReader(ctx, conn, conn, rafttransport.NodeID{}, false,
-		serviceauthz.AuthenticatedPeer{}, &enc)
+		serviceauthz.AuthenticatedPeer{}, &enc, nil)
 }
 
 func (server *ReplicatedServer) serveReplicatedRequestAuthorized(
@@ -608,7 +622,7 @@ func (server *ReplicatedServer) serveReplicatedRequestAuthorized(
 	directoryPeer serviceauthz.AuthenticatedPeer,
 	enc *FrameEncoder,
 ) error {
-	return server.serveReplicatedRequestAuthorizedReader(ctx, conn, conn, peer, authenticated, directoryPeer, enc)
+	return server.serveReplicatedRequestAuthorizedReader(ctx, conn, conn, peer, authenticated, directoryPeer, enc, nil)
 }
 
 func (server *ReplicatedServer) serveReplicatedRequestAuthorizedReader(
@@ -619,6 +633,7 @@ func (server *ReplicatedServer) serveReplicatedRequestAuthorizedReader(
 	authenticated bool,
 	directoryPeer serviceauthz.AuthenticatedPeer,
 	enc *FrameEncoder,
+	readBuf *[]byte,
 ) error {
 	requestCtx, cancel := context.WithTimeout(ctx, server.requestTimeout)
 	defer cancel()
@@ -626,11 +641,29 @@ func (server *ReplicatedServer) serveReplicatedRequestAuthorizedReader(
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
-	request, charged, err := decodeReplicatedRequest(reader, &server.frames)
+	var scratch []byte
+	if readBuf != nil {
+		scratch = *readBuf
+	}
+	request, body, _, charged, err := decodeReplicatedRequestInto(reader, &server.frames, scratch, readBuf != nil)
 	if err != nil {
+		if readBuf != nil && len(body) > 0 {
+			clear(body)
+			if cap(body) <= maxFrameArenaBytes {
+				*readBuf = body[:0]
+			}
+		}
 		return err
 	}
 	defer server.frames.release(charged)
+	if readBuf != nil {
+		defer func() {
+			clear(body)
+			if cap(body) <= maxFrameArenaBytes {
+				*readBuf = body[:0]
+			}
+		}()
+	}
 	if authenticated {
 		directory := server.directory.Load()
 		if server.serviceDirectoryRequired.Load() && directory == nil {

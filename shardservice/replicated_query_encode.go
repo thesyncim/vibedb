@@ -5,43 +5,90 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/query"
 )
 
+const (
+	sqlReadEncodeInitialCap = 4 << 10
+	sqlReadEncodeMaxPoolCap = maxFrameArenaBytes
+)
+
+var sqlReadEncodePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, sqlReadEncodeInitialCap)
+		return &buf
+	},
+}
+
+func releaseSQLReadEncodeBuf(bufPtr *[]byte, b []byte) {
+	clear(b)
+	if cap(b) <= sqlReadEncodeMaxPoolCap {
+		*bufPtr = b[:0]
+		sqlReadEncodePool.Put(bufPtr)
+		return
+	}
+	// b grew onto an oversized backing array (> sqlReadEncodeMaxPoolCap).
+	// Scrub and return the original small pooled buffer so the pool stays warm
+	// without retaining the oversized allocation.
+	if orig := *bufPtr; cap(orig) > 0 && cap(orig) <= sqlReadEncodeMaxPoolCap {
+		clear(orig[:cap(orig)])
+		*bufPtr = orig[:0]
+		sqlReadEncodePool.Put(bufPtr)
+	}
+}
+
 var errSQLReadFrameBound = errors.New("shardservice: encoded SQL result exceeds its frame budget")
 
 // encodeSQLReadCursor produces the ordinary ResponseRows grammar directly from
-// the borrowed cursor. Preflight counts only visible rows (including HAVING,
-// OFFSET and LIMIT), bounds every byte, and reserves one owned frame before
-// encoding. The frame outlives the cursor without a detached row/cell matrix.
+// the borrowed cursor in a single pass. Visible rows (including HAVING, OFFSET,
+// and LIMIT) are encoded directly into a pooled scratch buffer while enforcing
+// every byte and row bound, then copied into one exact-sized owned frame. The
+// frame outlives the cursor without a detached row/cell matrix or a second
+// cursor scan.
 func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) ([]byte, error) {
 	if len(names) > maxColumns {
 		return nil, errFieldTooLarge
 	}
 	limit = min(limit, maxFrameBody+5)
-	// Frame header, version, kind, column count, row count, absent position.
-	size := 16
-	take := func(n int) bool {
-		if n < 0 || n > limit-size {
-			return false
-		}
-		size += n
-		return true
-	}
-	if !take(0) {
+	// Minimum frame: 5-byte frame header, version, kind, column count,
+	// row count, and trailing absent-position byte.
+	if limit < 16 {
 		return nil, errSQLReadFrameBound
 	}
+	// Reserve 1 byte for the trailing absent-position marker written at the end.
+	maxPayloadEnd := limit - 1
+	headerSize := 15
 	for _, name := range names {
-		if !take(8) || !take(len(name)) {
+		if 8 > maxPayloadEnd-headerSize || len(name) > maxPayloadEnd-headerSize-8 {
 			return nil, errSQLReadFrameBound
 		}
+		headerSize += 8 + len(name)
 	}
+
+	bufPtr := sqlReadEncodePool.Get().(*[]byte)
+	b := (*bufPtr)[:0]
+	if cap(b) < headerSize+1 {
+		wantCap := min(limit, max(headerSize+1, sqlReadEncodeInitialCap))
+		b = make([]byte, 0, wantCap)
+	}
+
+	b = append(b, tagResponse, 0, 0, 0, 0, wireVersion, uint8(ResponseRows))
+	b = binary.BigEndian.AppendUint32(b, uint32(len(names)))
+	for _, name := range names {
+		b = binary.BigEndian.AppendUint32(b, uint32(len(name)))
+		b = append(b, name...)
+		b = binary.BigEndian.AppendUint32(b, pgOIDJSON)
+	}
+	rowCountAt := len(b)
+	b = append(b, 0, 0, 0, 0)
+
 	rows := 0
-	probe := cursor
 	for {
-		next, err := probe.NextWithCancel(cancel)
+		next, err := cursor.NextWithCancel(cancel)
 		if err != nil {
+			releaseSQLReadEncodeBuf(bufPtr, b)
 			return nil, err
 		}
 		if !next {
@@ -49,60 +96,56 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 		}
 		rows++
 		if rows > maxRows || len(names) == 0 {
+			releaseSQLReadEncodeBuf(bufPtr, b)
 			return nil, errSQLReadFrameBound
-		}
-		for col := range names {
-			cell := probe.Cell(col)
-			if !take(1) {
-				return nil, errSQLReadFrameBound
-			}
-			if cell.IsNull() {
-				continue
-			}
-			payload := cell.Payload()
-			var scratch [32]byte
-			if payload == nil {
-				payload = cell.AppendJSON(scratch[:0])
-			}
-			if !take(4) || !take(len(payload)) {
-				return nil, errSQLReadFrameBound
-			}
-		}
-	}
-	e := encbuf{b: make([]byte, 5, size)}
-	e.u8(wireVersion)
-	e.u8(uint8(ResponseRows))
-	e.u32(uint32(len(names)))
-	for _, name := range names {
-		e.str(name)
-		e.u32(pgOIDJSON)
-	}
-	e.u32(uint32(rows))
-	for {
-		next, err := cursor.NextWithCancel(cancel)
-		if err != nil {
-			return nil, err
-		}
-		if !next {
-			break
 		}
 		for col := range names {
 			cell := cursor.Cell(col)
 			if cell.IsNull() {
-				e.u8(1)
+				if len(b) >= maxPayloadEnd {
+					releaseSQLReadEncodeBuf(bufPtr, b)
+					return nil, errSQLReadFrameBound
+				}
+				b = append(b, 1)
 				continue
 			}
-			e.u8(0)
-			lengthAt := len(e.b)
-			e.u32(0)
-			e.b = cell.AppendJSON(e.b)
-			binary.BigEndian.PutUint32(e.b[lengthAt:lengthAt+4], uint32(len(e.b)-lengthAt-4))
+			if maxPayloadEnd-len(b) < 5 {
+				releaseSQLReadEncodeBuf(bufPtr, b)
+				return nil, errSQLReadFrameBound
+			}
+			if payload := cell.Payload(); payload != nil {
+				if len(payload) > maxPayloadEnd-len(b)-5 {
+					releaseSQLReadEncodeBuf(bufPtr, b)
+					return nil, errSQLReadFrameBound
+				}
+				b = append(b, 0)
+				b = binary.BigEndian.AppendUint32(b, uint32(len(payload)))
+				b = append(b, payload...)
+				continue
+			}
+			if text, ok := cell.TextBytes(); ok && len(text)+2 > maxPayloadEnd-len(b)-5 {
+				releaseSQLReadEncodeBuf(bufPtr, b)
+				return nil, errSQLReadFrameBound
+			}
+			b = append(b, 0)
+			lengthAt := len(b)
+			b = append(b, 0, 0, 0, 0)
+			b = cell.AppendJSON(b)
+			if len(b) > maxPayloadEnd {
+				releaseSQLReadEncodeBuf(bufPtr, b)
+				return nil, errSQLReadFrameBound
+			}
+			binary.BigEndian.PutUint32(b[lengthAt:lengthAt+4], uint32(len(b)-lengthAt-4))
 		}
 	}
-	e.u8(0) // no inner read position; the RF3 envelope carries the fenced cut
-	e.b[0] = tagResponse
-	binary.BigEndian.PutUint32(e.b[1:5], uint32(len(e.b)-1))
-	return e.b, nil
+	binary.BigEndian.PutUint32(b[rowCountAt:rowCountAt+4], uint32(rows))
+	b = append(b, 0) // no inner read position; the RF3 envelope carries the fenced cut
+	binary.BigEndian.PutUint32(b[1:5], uint32(len(b)-1))
+
+	out := make([]byte, len(b))
+	copy(out, b)
+	releaseSQLReadEncodeBuf(bufPtr, b)
+	return out, nil
 }
 
 // Error replies retain the ordinary encoder and identical frame admission.

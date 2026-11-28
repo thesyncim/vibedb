@@ -152,3 +152,126 @@ func BenchmarkSQLReadCursorEncoding(b *testing.B) {
 		}
 	}
 }
+
+func TestSQLReadCursorSinglePassBoundariesAndComputedCells(t *testing.T) {
+	t.Run("stack_pool_and_oversize_tiers", func(t *testing.T) {
+		for _, rows := range []int{0, 1, 20, 120, 2600} {
+			var docs store.Segment
+			for i := range rows {
+				raw := fmt.Sprintf(`{"id":%d,"v":%d,"label":"val-%06d","flag":%t}`, i, i+1, i, i%2 == 0)
+				if _, err := docs.Append([]byte(raw)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			statement, err := query.PrepareStatement(`SELECT id, v + 1, label, flag FROM docs ORDER BY id`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var exec query.Exec
+			defer exec.Release()
+			cursor, err := statement.RunInto(&exec, query.FromSegment(&docs), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			names := statement.Columns()
+			want, err := materializeSQLCursor(cursor, names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := encodeSQLReadCursor(cursor, names, len(want), nil)
+			if err != nil || !bytes.Equal(got, want) || cap(got) != len(got) {
+				t.Fatalf("rows=%d mismatch: err=%v len=%d cap=%d want=%d", rows, err, len(got), cap(got), len(want))
+			}
+			if partial, err := encodeSQLReadCursor(cursor, names, len(want)-1, nil); partial != nil || !errors.Is(err, errSQLReadFrameBound) {
+				t.Fatalf("rows=%d exact bound: bytes=%d err=%v", rows, len(partial), err)
+			}
+		}
+	})
+
+	t.Run("tiny_limits_and_zero_columns", func(t *testing.T) {
+		empty := query.Result{}
+		cursor, err := query.NewResultCursor(&empty)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := encodeSQLReadCursor(cursor, nil, 15, nil); got != nil || !errors.Is(err, errSQLReadFrameBound) {
+			t.Fatalf("limit=15: got=%d err=%v", len(got), err)
+		}
+		got, err := encodeSQLReadCursor(cursor, nil, 16, nil)
+		if err != nil || len(got) != 16 || cap(got) != 16 {
+			t.Fatalf("limit=16 empty: len=%d cap=%d err=%v", len(got), cap(got), err)
+		}
+		tooManyCols := make([]string, maxColumns+1)
+		if got, err := encodeSQLReadCursor(cursor, tooManyCols, MaxReplicatedSQLResultBytes, nil); got != nil || !errors.Is(err, errFieldTooLarge) {
+			t.Fatalf("tooManyCols: got=%d err=%v", len(got), err)
+		}
+	})
+
+	t.Run("oversize_and_cancel_keep_pool_clean", func(t *testing.T) {
+		var docs store.Segment
+		for i := range 2600 {
+			raw := fmt.Sprintf(`{"id":%d,"label":"payload-%06d"}`, i, i)
+			if _, err := docs.Append([]byte(raw)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		statement, err := query.PrepareStatement(`SELECT id, label FROM docs ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var exec query.Exec
+		defer exec.Release()
+		cursor, err := statement.RunInto(&exec, query.FromSegment(&docs), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := statement.Columns()
+		want, err := materializeSQLCursor(cursor, names)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(want) <= sqlReadEncodeMaxPoolCap {
+			t.Fatalf("expected oversize fixture > %d bytes, got %d", sqlReadEncodeMaxPoolCap, len(want))
+		}
+		got, err := encodeSQLReadCursor(cursor, names, MaxReplicatedSQLResultBytes, nil)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("oversize encode mismatch: err=%v len=%d want=%d", err, len(got), len(want))
+		}
+		var cancel query.CancelFlag
+		cancel.Cancel()
+		if got, err := encodeSQLReadCursor(cursor, names, MaxReplicatedSQLResultBytes, &cancel); got != nil || !errors.Is(err, query.ErrCanceled) {
+			t.Fatalf("canceled oversize encode: got=%d err=%v", len(got), err)
+		}
+	})
+}
+
+func BenchmarkSQLReadCursorEncodingComputed(b *testing.B) {
+	for _, count := range []int{1, 32, 256} {
+		var docs store.Segment
+		for i := range count {
+			raw := fmt.Sprintf(`{"id":%d,"v":%d}`, i, i*3+1)
+			if _, err := docs.Append([]byte(raw)); err != nil {
+				b.Fatal(err)
+			}
+		}
+		statement, err := query.PrepareStatement(`SELECT id, v + 1, v * 2 FROM docs ORDER BY id`)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var exec query.Exec
+		defer exec.Release()
+		cursor, err := statement.RunInto(&exec, query.FromSegment(&docs), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		names := statement.Columns()
+		b.Run(fmt.Sprintf("rows=%d", count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := encodeSQLReadCursor(cursor, names, MaxReplicatedSQLResultBytes, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
