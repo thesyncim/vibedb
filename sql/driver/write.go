@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
@@ -2209,9 +2210,9 @@ func flatScalarEncodedCapacity(value any, limit uint64) (uint64, error) {
 	case query.Number:
 		encoded = uint64(len(value))
 	case vibejson.RawValue:
-		raw, ok := value.NumberBytes()
+		raw, ok := flatInsertRawValueBytes(value)
 		if !ok {
-			return 0, errors.New("vibedb: raw scalar parameter must be a JSON number")
+			return 0, errors.New("vibedb: raw scalar parameter must be a JSON number, object, or array")
 		}
 		encoded = uint64(len(raw))
 	case *bool:
@@ -2360,12 +2361,11 @@ func appendFlatInsertScalar(
 	case query.Number:
 		return appendFlatInsertNumber(w, byteview.Bytes(string(value)))
 	case vibejson.RawValue:
-		// RawValue is the zero-copy exact-number carrier accepted by the SQL
-		// operand boundary. The former map encoder accidentally serialized its
-		// exported Src field as base64 instead of honoring that scalar contract.
-		raw, ok := value.NumberBytes()
+		// RawValue carries zero-copy exact JSON numbers or validated JSON
+		// objects/arrays (e.g. for COPY FROM into typed OBJECT/ARRAY/ANY columns).
+		raw, ok := flatInsertRawValueBytes(value)
 		if !ok {
-			return w, errors.New("vibedb: raw scalar parameter must be a JSON number")
+			return w, errors.New("vibedb: raw scalar parameter must be a JSON number, object, or array")
 		}
 		return w.RawBytesUnchecked(raw), nil
 	case *bool:
@@ -2391,6 +2391,20 @@ func appendFlatInsertNumber(
 		return w, fmt.Errorf("vibedb: invalid JSON number %q", raw)
 	}
 	return w.RawBytesUnchecked(raw), nil
+}
+
+// flatInsertRawValueBytes validates a vibejson.RawValue parameter for flat
+// INSERT encoding: exact JSON numbers (zero-copy) or validated JSON objects
+// and arrays (for typed OBJECT/ARRAY/ANY/JSON columns).
+func flatInsertRawValueBytes(value vibejson.RawValue) ([]byte, bool) {
+	if raw, ok := value.NumberBytes(); ok {
+		return raw, true
+	}
+	raw := bytes.TrimSpace(value.Bytes())
+	if len(raw) > 0 && (raw[0] == '{' || raw[0] == '[') && vibejson.Valid(raw) {
+		return raw, true
+	}
+	return nil, false
 }
 
 func tableMutationLimits(t *table) (durable.Options, error) {
@@ -2473,9 +2487,9 @@ func operandValueWithUTF8(
 		case query.Number:
 			return arg, nil
 		case vibejson.RawValue:
-			if _, ok := value.NumberBytes(); !ok {
+			if _, ok := flatInsertRawValueBytes(value); !ok {
 				return nil, errors.New(
-					"vibedb: raw scalar parameter must be a JSON number")
+					"vibedb: raw scalar parameter must be a JSON number, object, or array")
 			}
 			return arg, nil
 		case []byte:

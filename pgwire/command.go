@@ -83,14 +83,10 @@ const (
 var unsupportedStatements = map[string]string{
 	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
 
-	"GRANT":   "there is no SQL privilege catalog: connection authentication authorizes the configured database as one unit",
-	"REVOKE":  "there is no SQL privilege catalog: connection authentication authorizes the configured database as one unit",
 	"COMMENT": "catalog comments are not stored by the bounded SQL catalog",
 	"VACUUM":  "storage maintenance is the owning application's, not a client's",
-	"ANALYZE": "storage maintenance is the owning application's, not a client's",
 	"REINDEX": "storage maintenance is the owning application's, not a client's",
 	"CLUSTER": "storage maintenance is the owning application's, not a client's",
-	"REFRESH": "there are no materialized views",
 
 	"PREPARE":    "SQL-level PREPARE is not supported: use the extended query protocol's Parse message, which every client library exposes",
 	"EXECUTE":    "SQL-level EXECUTE is not supported: use the extended query protocol's Bind and Execute messages",
@@ -143,7 +139,10 @@ func classifyCancelable(
 	case strings.EqualFold(word, "INSERT"), strings.EqualFold(word, "UPDATE"),
 		strings.EqualFold(word, "DELETE"), strings.EqualFold(word, "MERGE"),
 		strings.EqualFold(word, "CREATE"),
-		strings.EqualFold(word, "ALTER"), strings.EqualFold(word, "DROP"), strings.EqualFold(word, "TRUNCATE"):
+		strings.EqualFold(word, "ALTER"), strings.EqualFold(word, "DROP"), strings.EqualFold(word, "TRUNCATE"),
+		strings.EqualFold(word, "GRANT"), strings.EqualFold(word, "REVOKE"),
+		strings.EqualFold(word, "REFRESH"),
+		strings.EqualFold(word, "ANALYZE"), strings.EqualFold(word, "ANALYSE"):
 		return kindCatalogSQL, "", nil
 	case strings.EqualFold(word, "BEGIN"), strings.EqualFold(word, "START"):
 		return kindBegin, "", nil
@@ -164,8 +163,18 @@ func classifyCancelable(
 	case strings.EqualFold(word, "RELEASE"):
 		return kindReleaseSavepoint, "", nil
 	case strings.EqualFold(word, "SET"):
+		if strings.EqualFold(s.word(), "ROLE") {
+			// Distinguish SQL `SET ROLE <name|NONE|DEFAULT>` from GUC
+			// assignment `SET role = <val>` / `SET role TO <val>`.
+			if !s.symbol('=') && !strings.EqualFold(s.peekWord(), "TO") {
+				return kindCatalogSQL, "", nil
+			}
+		}
 		return kindSet, "", nil
 	case strings.EqualFold(word, "RESET"):
+		if strings.EqualFold(s.peekWord(), "ROLE") {
+			return kindCatalogSQL, "", nil
+		}
 		return kindReset, "", nil
 	case strings.EqualFold(word, "SHOW"):
 		return kindShow, "", nil

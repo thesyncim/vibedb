@@ -559,10 +559,18 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 			expectError(t, messages, sqlstateUndefinedTable)
 		})
 	}
+	for protocol, messages := range map[string][]backendMessage{
+		"simple":   c.query(`DROP MATERIALIZED VIEW docs`),
+		"extended": extendedSQL(c, `DROP MATERIALIZED VIEW docs`, nil),
+	} {
+		t.Run("supported/drop_materialized_view_missing/"+protocol, func(t *testing.T) {
+			expectError(t, messages, sqlstateUndefinedTable)
+		})
+	}
 
 	for _, statement := range []string{
 		`DROP VIEW docs CASCADE`,
-		`DROP MATERIALIZED VIEW docs`,
+		`DROP MATERIALIZED VIEW docs CASCADE`,
 		`DROP FUNCTION public.f(integer, text)`,
 		`DROP TRIGGER trg ON docs`,
 		`DROP DATABASE old_db WITH (FORCE)`,

@@ -306,7 +306,7 @@ func (s *session) handleParse() error {
 	}
 	s.statements[ownedName] = stmt
 	s.statementBytes = retained
-	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
+	stmt.pipelineDeferred = !s.activeRoleSet && directPipelineEligible(s.sql, stmt)
 	return s.answerOrDefer(stmt.pipelineDeferred, pendingDirectParseComplete, s.w.parseComplete)
 }
 

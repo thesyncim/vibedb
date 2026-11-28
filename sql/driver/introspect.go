@@ -27,9 +27,19 @@ type TableInfo struct {
 	Name string
 	// PrimaryKey is the RFC 6901 pointer the storage key is derived from,
 	// exactly as the catalog persists it (for example "/id").
-	PrimaryKey string
-	Columns    []ColumnInfo
-	Indexes    []IndexInfo
+	PrimaryKey       string
+	Columns          []ColumnInfo
+	Indexes          []IndexInfo
+	MaterializedView *MaterializedViewInfo
+}
+
+// MaterializedViewInfo describes a cataloged materialized view's definition and
+// population state when TableInfo represents a materialized view.
+type MaterializedViewInfo struct {
+	Query     string
+	Columns   []string
+	Outputs   []string
+	Populated bool
 }
 
 // A ColumnInfo describes one declared column constraint.
@@ -130,6 +140,14 @@ func tableInfoFromMeta(name string, meta *tableMeta) TableInfo {
 		info.Indexes = append(info.Indexes, IndexInfo{
 			Name: index.Name, Paths: slices.Clone(index.Paths), Unique: index.Unique,
 		})
+	}
+	if mv := meta.MaterializedView; mv != nil {
+		info.MaterializedView = &MaterializedViewInfo{
+			Query:     mv.Query,
+			Columns:   slices.Clone(mv.Columns),
+			Outputs:   slices.Clone(mv.Outputs),
+			Populated: mv.Populated,
+		}
 	}
 	return info
 }

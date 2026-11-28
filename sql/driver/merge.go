@@ -35,39 +35,60 @@ func (c *conn) execMergeContext(
 	return result{affected: affected}, nil
 }
 
-func (c *conn) queryMergeReturningContext(
+func prepareMergeReturningQuery(m *sqlast.MergeStmt) (*query.Statement, error) {
+	if m == nil || m.Returning == nil {
+		return nil, errors.New("vibedb: MERGE statement has no RETURNING clause")
+	}
+	fromClause := quoteSQLIdent(m.TargetTable)
+	if m.TargetAlias != "" {
+		fromClause += " AS " + quoteSQLIdent(m.TargetAlias)
+	}
+	return query.PrepareStatement(fmt.Sprintf("SELECT %s FROM %s", m.ReturningSQL, fromClause))
+}
+
+func (c *conn) queryMergeReturningCursor(
 	ctx context.Context,
 	m *sqlast.MergeStmt,
 	args []any,
-) (sqldriver.Rows, error) {
+	fallbackCols []string,
+) (query.Cursor, error) {
 	if err := c.requireDirectWriteAllowed(); err != nil {
-		return nil, err
+		return query.Cursor{}, err
 	}
-	_, cols, matRows, err := c.runMergeInternal(ctx, m, args, true)
+	_, cols, cellRows, err := c.runMergeInternal(ctx, m, args, true)
 	if err != nil {
-		return nil, err
+		return query.Cursor{}, err
 	}
-	return &mergeReturningRows{
-		columns: cols,
-		rows:    matRows,
-	}, nil
+	if len(cols) == 0 {
+		cols = fallbackCols
+	}
+	res := &query.Result{
+		Columns:  make([]query.ResultColumn, len(cols)),
+		RowCount: len(cellRows),
+	}
+	for ci, name := range cols {
+		cells := make([]query.Cell, len(cellRows))
+		for ri, row := range cellRows {
+			if ci < len(row) {
+				cells[ri] = row[ci]
+			} else {
+				cells[ri] = query.NullCell()
+			}
+		}
+		res.Columns[ci] = query.ResultColumn{
+			Header: name,
+			Cells:  cells,
+		}
+	}
+	return query.NewResultCursor(res)
 }
 
-type mergeReturningRows struct {
-	columns []string
-	rows    [][]sqldriver.Value
-	idx     int
-}
-
-func (r *mergeReturningRows) Columns() []string { return r.columns }
-func (r *mergeReturningRows) Close() error      { return nil }
-func (r *mergeReturningRows) Next(dest []sqldriver.Value) error {
-	if r.idx >= len(r.rows) {
-		return io.EOF
+func cloneMergeCell(cell query.Cell) (query.Cell, error) {
+	if cell.IsNull() {
+		return query.NullCell(), nil
 	}
-	copy(dest, r.rows[r.idx])
-	r.idx++
-	return nil
+	raw := cell.AppendJSON(nil)
+	return query.ParseJSONCell(raw)
 }
 
 type compiledMergeClause struct {
@@ -81,7 +102,7 @@ func (c *conn) runMergeInternal(
 	m *sqlast.MergeStmt,
 	args []any,
 	wantReturning bool,
-) (int64, []string, [][]sqldriver.Value, error) {
+) (int64, []string, [][]query.Cell, error) {
 	if m == nil {
 		return 0, nil, nil, errors.New("vibedb: MERGE statement is nil")
 	}
@@ -356,7 +377,7 @@ func (c *conn) runMergeInternal(
 	affectedTargetKeys := make(map[string]struct{})
 	var affected int64
 	var retCols []string
-	var retRows [][]sqldriver.Value
+	var retRows [][]query.Cell
 
 	// 4. Process each source row.
 	for _, srcDoc := range sourceDocs {
@@ -735,7 +756,7 @@ func (c *conn) execMergeSubStmt(
 	sqlText string,
 	args []any,
 	wantReturning bool,
-) ([]string, [][]sqldriver.Value, error) {
+) ([]string, [][]query.Cell, error) {
 	subStmt, err := c.prepareContext(ctx, sqlText)
 	if err != nil {
 		return nil, nil, err
@@ -754,16 +775,20 @@ func (c *conn) execMergeSubStmt(
 		return nil, nil, err
 	}
 	defer r.Close()
-	cols := append([]string(nil), r.Columns()...)
-	var out [][]sqldriver.Value
-	for {
-		row := make([]sqldriver.Value, len(cols))
-		nErr := r.Next(row)
-		if nErr == io.EOF {
-			break
-		}
-		if nErr != nil {
-			return nil, nil, nErr
+	rs, ok := r.(*rows)
+	if !ok {
+		return nil, nil, errors.New("vibedb: MERGE RETURNING sub-statement did not return a driver cursor")
+	}
+	cols := append([]string(nil), rs.Columns()...)
+	var out [][]query.Cell
+	for rs.cursor.Next() {
+		row := make([]query.Cell, len(cols))
+		for ci := range cols {
+			cell, cellErr := cloneMergeCell(rs.cursor.Cell(ci))
+			if cellErr != nil {
+				return nil, nil, cellErr
+			}
+			row[ci] = cell
 		}
 		out = append(out, row)
 	}

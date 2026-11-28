@@ -1300,13 +1300,12 @@ func (c *conn) runtimeValues(kinds []ParamKind, values []any) ([]any, error) {
 				}
 				normalized = raw.Bytes()
 			} else {
-				_, number := raw.NumberBytes()
-				if !number {
+				if _, ok := flatInsertRawValueBytes(raw); !ok {
 					clear(c.args)
 					return nil, fmt.Errorf(
-						"vibedb: scalar parameter %d is not an exact JSON number", i+1)
+						"vibedb: scalar parameter %d is not an exact JSON number, object, or array", i+1)
 				}
-				// Keep the exact numeric spelling byte-native. Query compilation and
+				// Keep the exact JSON spelling byte-native. Query compilation and
 				// mutation planning consume RawValue directly without materializing
 				// a string header or copying its borrowed bytes.
 			}

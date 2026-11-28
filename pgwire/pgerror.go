@@ -36,6 +36,7 @@ import (
 // names so a reader can find each one in the protocol appendix.
 const (
 	sqlstateSyntaxError                   = "42601"
+	sqlstateInsufficientPrivilege         = "42501"
 	sqlstateUndefinedTable                = "42P01"
 	sqlstateDuplicateTable                = "42P07"
 	sqlstateDuplicateObject               = "42710"
@@ -450,6 +451,22 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	case errors.Is(err, sqldriver.ErrViewChanged):
 		return newError(sqlstateFeatureNotSupported, err.Error()).
 			withHint("prepare the statement again so it binds the current view definition")
+	case errors.Is(err, sqldriver.ErrPermissionDenied):
+		return newError(sqlstateInsufficientPrivilege, err.Error())
+	case errors.Is(err, sqldriver.ErrMaterializedViewNotPopulated):
+		return newError(sqlstateObjectNotInPrereqState, err.Error())
+	case errors.Is(err, sqldriver.ErrMaterializedViewNotFound):
+		return newError(sqlstateUndefinedTable, err.Error())
+	case errors.Is(err, sqldriver.ErrMaterializedViewExists):
+		return newError(sqlstateDuplicateTable, err.Error())
+	case errors.Is(err, sqldriver.ErrRoleNotFound):
+		return newError(sqlstateUndefinedObject, err.Error())
+	case errors.Is(err, sqldriver.ErrRoleExists):
+		return newError(sqlstateDuplicateObject, err.Error())
+	case errors.Is(err, sqldriver.ErrRoleCycle):
+		return newError(sqlstateInvalidParameterValue, err.Error())
+	case errors.Is(err, sqldriver.ErrTooManyRoles):
+		return newError(sqlstateProgramLimitExceeded, err.Error())
 	case errors.Is(err, sqldriver.ErrTableExists):
 		return newError(sqlstateDuplicateTable, err.Error())
 	case errors.Is(err, sqldriver.ErrViewExists):

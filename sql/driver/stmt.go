@@ -283,23 +283,6 @@ func (s *stmt) QueryContext(
 		}
 		return s.conn.queryMutationCTE(ctx, s.text, s.tree.Select, values)
 	}
-	if s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil {
-		if err := s.checkRBAC(); err != nil {
-			return nil, err
-		}
-		if err := s.checkArgumentCount(len(values)); err != nil {
-			return nil, err
-		}
-		if err := checkSQLNamedValues(values); err != nil {
-			return nil, err
-		}
-		args, err := s.conn.values(values)
-		if err != nil {
-			return nil, err
-		}
-		defer clear(args)
-		return s.conn.queryMergeReturningContext(ctx, s.tree.Merge, args)
-	}
 	if s.query == nil {
 		return nil, fmt.Errorf("vibedb: %s returns no rows; use Exec", s.tree.Kind)
 	}
@@ -392,6 +375,20 @@ func (s *stmt) queryRowsCandidates(
 		), nil
 	}
 	var err error
+	if s.tree != nil && s.tree.Kind == sqlast.KindMerge && s.tree.Merge != nil && s.tree.Merge.Returning != nil {
+		if candidateRead {
+			return nil, errors.New("vibedb: candidate keys require a read-only SELECT")
+		}
+		if err := s.conn.requireDirectWriteAllowed(); err != nil {
+			return nil, err
+		}
+		cursor, err := s.conn.queryMergeReturningCursor(ctx, s.tree.Merge, args, s.query.Columns())
+		if err != nil {
+			return nil, err
+		}
+		s.conn.open = true
+		return s.conn.resetRows(s, cursor, nil), nil
+	}
 	if s.mutation != nil {
 		if candidateRead {
 			return nil, errors.New("vibedb: candidate keys require a read-only SELECT")

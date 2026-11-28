@@ -152,6 +152,7 @@ type session struct {
 	directPool    chan BackendSession
 	directCreated int
 	directPending []*pendingDirectExec
+	activeRoleSet bool
 
 	// Asynchronous LISTEN / NOTIFY state. notifyMu protects notifyQueue,
 	// notifyDropped, notifyWaiting, notifyWoken, and notifyClosed.
@@ -1330,8 +1331,16 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 			if strings.EqualFold(word, "CREATE") ||
 				strings.EqualFold(word, "DROP") ||
 				strings.EqualFold(word, "ALTER") ||
-				strings.EqualFold(word, "TRUNCATE") {
+				strings.EqualFold(word, "TRUNCATE") ||
+				strings.EqualFold(word, "GRANT") ||
+				strings.EqualFold(word, "REVOKE") ||
+				strings.EqualFold(word, "REFRESH") ||
+				strings.EqualFold(word, "ANALYZE") ||
+				strings.EqualFold(word, "ANALYSE") {
 				ddl = true
+			} else if strings.EqualFold(word, "SET") || strings.EqualFold(word, "RESET") {
+				// SET ROLE / RESET ROLE modify session state without opening
+				// an implicit transaction.
 			} else {
 				dml = true
 			}
@@ -2148,7 +2157,7 @@ func (s *session) executeSavepoint(stmt *prepared) error {
 func (s *session) executeRuntimeExec(p *portal) error {
 	kind := p.stmt.runtime.Kind()
 	if p.state == portalExhausted {
-		s.w.commandComplete(runtimeCommandTag(kind, 0))
+		s.w.commandComplete(runtimeCommandTagForSQL(kind, 0, p.stmt.sql))
 		return nil
 	}
 	if s.takeCancel() {
@@ -2174,22 +2183,33 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		// turn that durable success into a 57014 failure.
 	}
 	p.state = portalExhausted
+	if kind == sqlast.KindSetRole {
+		s.activeRoleSet = !isSetRoleNoneSQL(p.stmt.sql)
+	} else if kind == sqlast.KindResetRole {
+		s.activeRoleSet = false
+	}
 	if runtimeKindIsDDL(kind) {
 		s.server.recordCatalogDDLWithProbe(p.stmt.sql, s.probeSequenceCurrval)
 	}
 	s.server.recordStatementStat(s.database, s.user, p.stmt.sql, time.Since(execStart), result.RowsAffected)
-	s.w.commandComplete(runtimeCommandTag(kind, result.RowsAffected))
+	s.w.commandComplete(runtimeCommandTagForSQL(kind, result.RowsAffected, p.stmt.sql))
 	return nil
 }
 
 // directPipelineEligible reports whether stmt is a plain autocommit mutation
 // this backend can run on a borrowed, independent BackendSession instead of
 // s.sql. It must return no rows (the caller already restricts to that case)
-// and must not be schema DDL, which this backend commits directly against
-// the catalog rather than through the per-statement direct-write pool.
+// and must not be schema DDL or session-role control, which must execute
+// directly on s.sql.
 func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
-	return stmt != nil && stmt.runtime != nil && !stmt.runtime.ReturnsRows() &&
-		autocommitWrites(sqlSession) && !runtimeKindIsDDL(stmt.runtime.Kind())
+	if stmt == nil || stmt.runtime == nil || stmt.runtime.ReturnsRows() || !autocommitWrites(sqlSession) {
+		return false
+	}
+	kind := stmt.runtime.Kind()
+	if runtimeKindIsDDL(kind) || kind == sqlast.KindSetRole || kind == sqlast.KindResetRole {
+		return false
+	}
+	return true
 }
 
 // acquireDirectSession returns a spare backend session for a pipelined write,
@@ -2240,7 +2260,7 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	// ordinary synchronous executeRuntimeExec, though, is about to write a
 	// CommandComplete directly — exactly the write answerOrDefer would drain
 	// for, so it must drain here for the same reason.
-	if p.state == portalExhausted {
+	if p.state == portalExhausted || s.activeRoleSet {
 		if err := s.drainDirectPendingIfAny(); err != nil {
 			return true, err
 		}
@@ -2488,6 +2508,10 @@ func (s *session) drainDirectPending() error {
 }
 
 func runtimeCommandTag(kind sqlast.Kind, rows int64) string {
+	return runtimeCommandTagForSQL(kind, rows, "")
+}
+
+func runtimeCommandTagForSQL(kind sqlast.Kind, rows int64, src string) string {
 	switch kind {
 	case sqlast.KindInsert:
 		return fmt.Sprintf("INSERT 0 %d", rows)
@@ -2510,9 +2534,33 @@ func runtimeCommandTag(kind sqlast.Kind, rows int64) string {
 	case sqlast.KindDropIndex:
 		return "DROP INDEX"
 	case sqlast.KindCreateView:
+		if isMaterializedViewSQL(src) {
+			return "CREATE MATERIALIZED VIEW"
+		}
 		return "CREATE VIEW"
 	case sqlast.KindDropView:
+		if isMaterializedViewSQL(src) {
+			return "DROP MATERIALIZED VIEW"
+		}
 		return "DROP VIEW"
+	case sqlast.KindRefreshMaterializedView:
+		return "REFRESH MATERIALIZED VIEW"
+	case sqlast.KindAnalyze:
+		return "ANALYZE"
+	case sqlast.KindCreateRole:
+		return "CREATE ROLE"
+	case sqlast.KindAlterRole:
+		return "ALTER ROLE"
+	case sqlast.KindDropRole:
+		return "DROP ROLE"
+	case sqlast.KindGrant:
+		return "GRANT"
+	case sqlast.KindRevoke:
+		return "REVOKE"
+	case sqlast.KindSetRole:
+		return "SET"
+	case sqlast.KindResetRole:
+		return "RESET"
 	case sqlast.KindCreateSequence:
 		return "CREATE SEQUENCE"
 	case sqlast.KindAlterSequence:
@@ -2524,11 +2572,35 @@ func runtimeCommandTag(kind sqlast.Kind, rows int64) string {
 	}
 }
 
+func isMaterializedViewSQL(src string) bool {
+	if src == "" {
+		return false
+	}
+	sc := newScanner(src, nil)
+	first := sc.word()
+	if !strings.EqualFold(first, "CREATE") && !strings.EqualFold(first, "DROP") {
+		return false
+	}
+	return strings.EqualFold(sc.word(), "MATERIALIZED")
+}
+
+func isSetRoleNoneSQL(src string) bool {
+	sc := newScanner(src, nil)
+	if !strings.EqualFold(sc.word(), "SET") || !strings.EqualFold(sc.word(), "ROLE") {
+		return false
+	}
+	target := sc.word()
+	return strings.EqualFold(target, "NONE") || strings.EqualFold(target, "DEFAULT")
+}
+
 func runtimeKindIsDDL(kind sqlast.Kind) bool {
 	switch kind {
 	case sqlast.KindCreateTable, sqlast.KindCreateIndex, sqlast.KindAlterTable, sqlast.KindDropTable,
 		sqlast.KindTruncate, sqlast.KindDropIndex,
-		sqlast.KindCreateView, sqlast.KindDropView,
+		sqlast.KindCreateView, sqlast.KindDropView, sqlast.KindRefreshMaterializedView,
+		sqlast.KindAnalyze,
+		sqlast.KindCreateRole, sqlast.KindAlterRole, sqlast.KindDropRole,
+		sqlast.KindGrant, sqlast.KindRevoke,
 		sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
 		return true
 	default:

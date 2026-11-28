@@ -107,20 +107,12 @@ func TestPGWireMaterializedViewRefusalsHaveUTF8PositionsAndRecover(t *testing.T)
 		marker    string
 	}{
 		{
-			`/* préfix */ CREATE MATERIALIZED VIEW m AS SELECT id FROM docs`,
-			"MATERIALIZED",
-		},
-		{
-			`/* préfix */ DROP MATERIALIZED VIEW IF EXISTS m RESTRICT`,
-			"MATERIALIZED",
-		},
-		{
 			`/* préfix */ DROP VIEW m CASCADE`,
 			"CASCADE",
 		},
 		{
-			`/* préfix */ REFRESH MATERIALIZED VIEW m`,
-			"REFRESH",
+			`/* préfix */ DROP MATERIALIZED VIEW m CASCADE`,
+			"CASCADE",
 		},
 	}
 	for _, test := range tests {
