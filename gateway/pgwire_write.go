@@ -590,23 +590,16 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if err != nil {
 		return nil, err
 	}
-	if p.insertSelectSQL != "" {
-		result, err := p.execInsertSelect(ctx, params)
-		if err != nil {
-			return nil, err
-		}
-		if result == nil || result.Kind != shardservice.ResponseCompletion {
-			return nil, ErrDurableSQLRequest
-		}
-		return result, nil
-	}
 	result, err := s.backend.Write(ctx, s.authority, Query{
 		SQL: p.text, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
 	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) &&
-		errors.Is(err, ErrReplicatedSQLTransactionUnsupported) &&
-		(p.kind == sqlast.KindDelete || p.kind == sqlast.KindUpdate) {
-		result, err = p.execGeneralDeleteOrUpdate(ctx, params)
+		errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {
+		if p.insertSelectSQL != "" {
+			result, err = p.execInsertSelect(ctx, params)
+		} else if p.kind == sqlast.KindDelete || p.kind == sqlast.KindUpdate {
+			result, err = p.execGeneralDeleteOrUpdate(ctx, params)
+		}
 	}
 	if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		return nil, err

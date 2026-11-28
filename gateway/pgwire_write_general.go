@@ -312,12 +312,13 @@ func splitUpdateForGeneralRewrite(text, table string) (setPrefix, whereTail stri
 		trimmed = strings.TrimSpace(trimmed[:retIdx])
 	}
 	upper := strings.ToUpper(trimmed)
+	updateIdx := findTopLevelKeyword(upper, "UPDATE")
 	setIdx := findTopLevelKeyword(upper, "SET")
-	if setIdx < 0 {
+	if updateIdx < 0 || setIdx < updateIdx+len("UPDATE") {
 		return "", "", 0, false
 	}
 	// Extract target table + optional alias between UPDATE and SET.
-	afterUpdate := strings.TrimSpace(trimmed[len("UPDATE"):setIdx])
+	afterUpdate := strings.TrimSpace(trimmed[updateIdx+len("UPDATE") : setIdx])
 	if afterUpdate == "" {
 		afterUpdate = quoteSQLIdentifier(table)
 	}
@@ -372,6 +373,25 @@ func findTopLevelKeyword(upper, kw string) int {
 			continue
 		}
 		switch c {
+		case '-':
+			if i+1 < len(upper) && upper[i+1] == '-' {
+				i += 2
+				for i < len(upper) && upper[i] != '\n' {
+					i++
+				}
+				continue
+			}
+		case '/':
+			if i+1 < len(upper) && upper[i+1] == '*' {
+				i += 2
+				for i+1 < len(upper) && !(upper[i] == '*' && upper[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(upper) {
+					i++
+				}
+				continue
+			}
 		case '\'':
 			inSingle = true
 		case '"':
@@ -422,6 +442,25 @@ func countQuestionPlaceholders(s string) int {
 			continue
 		}
 		switch c {
+		case '-':
+			if i+1 < len(s) && s[i+1] == '-' {
+				i += 2
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				continue
+			}
+		case '/':
+			if i+1 < len(s) && s[i+1] == '*' {
+				i += 2
+				for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+					i++
+				}
+				if i+1 < len(s) {
+					i++
+				}
+				continue
+			}
 		case '\'':
 			inSingle = true
 		case '"':
