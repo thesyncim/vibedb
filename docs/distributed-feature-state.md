@@ -556,12 +556,12 @@ _Evidence:_ [E139](#evidence-139), [E140](#evidence-140)
 **Development command — Yes**
 
 vibedb-shard prepare-rf3 atomically creates one stable three-voter member root. serve-rf3 opens
-either that singleton manifest or 1..64 retained group bundles, routes each group through one of
-1..64 deterministic execution lanes (default 8), shares one authenticated per-peer transport
+either that singleton manifest or 1..4,096 retained group bundles, routes each group through one
+of 1..64 deterministic execution lanes (default 8), shares one authenticated per-peer transport
 across all lanes, and serves the authenticated native endpoint. With -reload-prepared-groups,
 SIGHUP may append already prepared groups from the same manifest while preserving retained
 bundles, process configuration, and roster; removal, replacement, enrolled targets,
-identity/path reuse, drift, and more than 64 groups are refused. Group-scoped snapshot and
+identity/path reuse, drift, and more than 4,096 groups are refused. Group-scoped snapshot and
 replica-control services support multi-group enrolled targets over shared physical listeners.
 The manifest bound is per process, not a transaction participant or cluster-wide shard limit.
 

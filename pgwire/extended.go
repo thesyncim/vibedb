@@ -1435,7 +1435,7 @@ func bindValue(
 	text := byteview.String(raw)
 	switch oid {
 	case oidInt2, oidInt4, oidInt8, oidFloat4, oidFloat8, oidNumeric:
-		if !isJSONNumber(text) {
+		if !vibejson.ValidNumber(raw) {
 			// Do not echo the value. Besides leaking application data into an
 			// ErrorResponse, quoting a hostile 16 MiB parameter can expand it
 			// severalfold and leave that capacity pinned in the session writer.
@@ -1477,7 +1477,7 @@ func bindValue(
 	case "null":
 		return nil, nil
 	}
-	if isJSONNumber(text) {
+	if vibejson.ValidNumber(raw) {
 		slot.number = query.Number(text)
 		return &slot.number, nil
 	}
@@ -1490,7 +1490,7 @@ func bindValue(
 // exact spelling, and containers are refused explicitly because query
 // predicates accept scalar literals only.
 func bindJSONScalar(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any, error) {
-	raw = trimJSONSpace(raw)
+	raw = (vibejson.RawValue{Src: raw}).TrimSpace().Src
 	if len(raw) == 0 {
 		return nil, newError(sqlstateInvalidParameterValue,
 			"a parameter declared as json/jsonb is empty")
@@ -1533,29 +1533,13 @@ func bindJSONScalar(raw []byte, slot *boundValueSlot, decodeStore *[]byte) (any,
 			"JSON array and object parameters are not supported in scalar predicates").
 			withHint("bind a JSON string, number, boolean, or null")
 	default:
-		text := byteview.String(raw)
-		if isJSONNumber(text) {
-			slot.number = query.Number(text)
+		if vibejson.ValidNumber(raw) {
+			slot.number = query.Number(byteview.String(raw))
 			return &slot.number, nil
 		}
 	}
 	return nil, newError(sqlstateInvalidParameterValue,
 		"parameter declared as json/jsonb is not one valid JSON value")
-}
-
-func trimJSONSpace(raw []byte) []byte {
-	start, end := 0, len(raw)
-	for start < end && isJSONSpace(raw[start]) {
-		start++
-	}
-	for end > start && isJSONSpace(raw[end-1]) {
-		end--
-	}
-	return raw[start:end]
-}
-
-func isJSONSpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // bindBinary decodes a parameter sent in binary format.
@@ -1654,49 +1638,6 @@ func badBinary(name string, size, expected int) error {
 func nonFiniteBinary(name string) error {
 	return newError(sqlstateInvalidParameterValue, fmt.Sprintf(
 		"a binary %s parameter is non-finite; JSON numbers must be finite", name))
-}
-
-// isJSONNumber reports whether text is a JSON number.
-//
-// It is JSON's grammar rather than SQL's looser one on purpose, and matches the
-// rule this dialect's own literals follow: "007", "1.", "+1", and "0x10" are
-// not numbers here, so a parameter spelling one of them binds as a string
-// rather than as a number the engine would have to invent a reading for.
-func isJSONNumber(text string) bool {
-	if text == "" {
-		return false
-	}
-	i := 0
-	if text[i] == '-' {
-		i++
-	}
-	digits := func() int {
-		start := i
-		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-			i++
-		}
-		return i - start
-	}
-	n := digits()
-	if n == 0 || (n > 1 && text[i-n] == '0') {
-		return false
-	}
-	if i < len(text) && text[i] == '.' {
-		i++
-		if digits() == 0 {
-			return false
-		}
-	}
-	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
-		i++
-		if i < len(text) && (text[i] == '+' || text[i] == '-') {
-			i++
-		}
-		if digits() == 0 {
-			return false
-		}
-	}
-	return i == len(text)
 }
 
 // commandTag renders the CommandComplete tag for a completed SELECT.

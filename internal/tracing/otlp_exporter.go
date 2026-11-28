@@ -13,7 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
+
+	"github.com/thesyncim/vibejson"
 )
 
 const (
@@ -297,10 +298,10 @@ func AppendOTLPBatch(dst []byte, resource Resource, scope Scope, spans []SpanDat
 	if scopeName == "" {
 		scopeName = DefaultScopeName
 	}
-	dst = appendJSONString(dst, scopeName)
+	dst = vibejson.AppendString(dst, scopeName)
 	if scope.Version != "" {
 		dst = append(dst, `,"version":`...)
-		dst = appendJSONString(dst, scope.Version)
+		dst = vibejson.AppendString(dst, scope.Version)
 	}
 	dst = append(dst, `},"spans":[`...)
 
@@ -329,7 +330,7 @@ func appendOTLPSpan(dst []byte, s *SpanData) []byte {
 	}
 
 	dst = append(dst, `,"name":`...)
-	dst = appendJSONString(dst, s.Name)
+	dst = vibejson.AppendString(dst, s.Name)
 
 	kind := s.Kind
 	if kind == SpanKindUnspecified {
@@ -364,7 +365,7 @@ func appendOTLPSpan(dst []byte, s *SpanData) []byte {
 	dst = strconv.AppendUint(dst, uint64(s.StatusCode), 10)
 	if s.StatusMessage != "" {
 		dst = append(dst, `,"message":`...)
-		dst = appendJSONString(dst, s.StatusMessage)
+		dst = vibejson.AppendString(dst, s.StatusMessage)
 	}
 	dst = append(dst, `}}`...)
 	return dst
@@ -379,12 +380,12 @@ func clampNonNegativeNano(ns int64) uint64 {
 
 func appendOTLPAttr(dst []byte, a Attr) []byte {
 	dst = append(dst, `{"key":`...)
-	dst = appendJSONString(dst, a.Key)
+	dst = vibejson.AppendString(dst, a.Key)
 	dst = append(dst, `,"value":{`...)
 	switch a.Kind {
 	case AttrString:
 		dst = append(dst, `"stringValue":`...)
-		dst = appendJSONString(dst, a.Str)
+		dst = vibejson.AppendString(dst, a.Str)
 	case AttrInt64:
 		dst = append(dst, `"intValue":"`...)
 		dst = strconv.AppendInt(dst, a.Int64Value(), 10)
@@ -424,63 +425,5 @@ func appendOTLPAttr(dst []byte, a Attr) []byte {
 		dst = append(dst, `"stringValue":""`...)
 	}
 	dst = append(dst, `}}`...)
-	return dst
-}
-
-// appendJSONString appends s as a valid RFC 8259 JSON string literal to dst.
-// Invalid UTF-8 sequences are replaced with \ufffd so output is always valid UTF-8 JSON.
-func appendJSONString(dst []byte, s string) []byte {
-	dst = append(dst, '"')
-	start := 0
-	for i := 0; i < len(s); {
-		b := s[i]
-		if b < utf8.RuneSelf {
-			if b >= 0x20 && b != '"' && b != '\\' {
-				i++
-				continue
-			}
-			if start < i {
-				dst = append(dst, s[start:i]...)
-			}
-			switch b {
-			case '"':
-				dst = append(dst, `\"`...)
-			case '\\':
-				dst = append(dst, `\\`...)
-			case '\b':
-				dst = append(dst, `\b`...)
-			case '\f':
-				dst = append(dst, `\f`...)
-			case '\n':
-				dst = append(dst, `\n`...)
-			case '\r':
-				dst = append(dst, `\r`...)
-			case '\t':
-				dst = append(dst, `\t`...)
-			default:
-				dst = append(dst, `\u00`...)
-				dst = append(dst, hexTable[b>>4], hexTable[b&0x0f])
-			}
-			i++
-			start = i
-			continue
-		}
-
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			if start < i {
-				dst = append(dst, s[start:i]...)
-			}
-			dst = append(dst, `\ufffd`...)
-			i++
-			start = i
-			continue
-		}
-		i += size
-	}
-	if start < len(s) {
-		dst = append(dst, s[start:]...)
-	}
-	dst = append(dst, '"')
 	return dst
 }
