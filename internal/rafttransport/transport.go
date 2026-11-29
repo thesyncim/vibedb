@@ -64,6 +64,10 @@ type OrdinaryTransportOptions struct {
 	MaxReconnectDelay  time.Duration
 	WriteDeadline      DeadlineFunc
 	RetainedFrameBytes int
+	// OnPeerDisconnect is an optional nonblocking callback invoked when an
+	// active peer stream drops or an outbound dial/write fails while the peer
+	// worker is still live.
+	OnPeerDisconnect func(NodeID)
 }
 
 type outboundFrame struct {
@@ -557,10 +561,11 @@ type OrdinaryTransport struct {
 	queueLimits   QueueLimits
 	coalesce      CoalesceLimits
 	wait          DelayWaitFunc
-	backoff       ReconnectBackoff
-	maxBackoff    time.Duration
-	writeDeadline DeadlineFunc
-	frames        boundedFrameBufferCache
+	backoff          ReconnectBackoff
+	maxBackoff       time.Duration
+	writeDeadline    DeadlineFunc
+	onPeerDisconnect func(NodeID)
+	frames           boundedFrameBufferCache
 
 	// peers and byNode are mutated only under mu. Hot-path lookups read the
 	// immutable COW map published in byNodeSnap without acquiring mu.
@@ -605,6 +610,7 @@ func NewOrdinaryTransport(options OrdinaryTransportOptions) (*OrdinaryTransport,
 		queueLimits: options.Queue, coalesce: options.Coalesce,
 		wait: options.Wait, backoff: options.Backoff,
 		maxBackoff: options.MaxReconnectDelay, writeDeadline: options.WriteDeadline,
+		onPeerDisconnect: options.OnPeerDisconnect,
 		frames: newBoundedFrameBufferCache(
 			options.Queue.GlobalFrames, options.Queue.GlobalBytes, retain,
 		),
@@ -1365,6 +1371,7 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 		case <-connectionDone:
 			if context.Cause(peer.ctx) == nil {
 				transport.recordPeerFailure(peer, peerFailurePhaseRead, nil, connectionReadErr)
+				transport.notifyPeerDisconnect(peer)
 			}
 			closeConnection()
 			failures = saturatingIncrement(failures)
@@ -1433,6 +1440,9 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 					_ = candidate.Close()
 				}
 				peer.dialFailures.Add(1)
+				if context.Cause(peer.ctx) == nil {
+					transport.notifyPeerDisconnect(peer)
+				}
 				failures = saturatingIncrement(failures)
 				continue
 			}
@@ -1515,12 +1525,22 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 		if writeErr != nil {
 			peer.writeFailures.Add(1)
 			closeConnection()
+			if context.Cause(peer.ctx) == nil {
+				transport.notifyPeerDisconnect(peer)
+			}
 			failures = saturatingIncrement(failures)
 			continue
 		}
 		transport.commitPeerBatch(peer, frames)
 		failures = 0
 	}
+}
+
+func (transport *OrdinaryTransport) notifyPeerDisconnect(peer *ordinaryPeer) {
+	if transport == nil || peer == nil || transport.onPeerDisconnect == nil {
+		return
+	}
+	transport.onPeerDisconnect(peer.node)
 }
 
 func saturatingIncrement(value uint32) uint32 {

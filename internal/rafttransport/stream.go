@@ -188,15 +188,20 @@ type OrdinaryReceiverOptions struct {
 	ReadDeadline       DeadlineFunc
 	Handle             InboundHandler
 	RetainedFrameBytes int
+	// OnPeerDisconnect is an optional nonblocking callback invoked when an
+	// authenticated inbound peer stream terminates while the local receiver
+	// context is still live (EOF, reset, or read deadline timeout).
+	OnPeerDisconnect func(NodeID)
 }
 
 // OrdinaryReceiver reads current stream records and invokes StaticRegistry
 // admission before delivery.
 type OrdinaryReceiver struct {
-	registry     *StaticRegistry
-	readDeadline DeadlineFunc
-	handle       InboundHandler
-	frames       frameBufferPool
+	registry         *StaticRegistry
+	readDeadline     DeadlineFunc
+	handle           InboundHandler
+	onPeerDisconnect func(NodeID)
+	frames           frameBufferPool
 }
 
 // NewOrdinaryReceiver validates and detaches a receiver profile.
@@ -211,7 +216,8 @@ func NewOrdinaryReceiver(options OrdinaryReceiverOptions) (*OrdinaryReceiver, er
 	}
 	return &OrdinaryReceiver{
 		registry: options.Registry, readDeadline: options.ReadDeadline,
-		handle: options.Handle, frames: frameBufferPool{retain: retain},
+		handle: options.Handle, onPeerDisconnect: options.OnPeerDisconnect,
+		frames: frameBufferPool{retain: retain},
 	}, nil
 }
 
@@ -262,6 +268,13 @@ func (receiver *OrdinaryReceiver) Serve(
 		return err
 	}
 	defer connection.Close()
+	if receiver.onPeerDisconnect != nil {
+		defer func() {
+			if ctx.Err() == nil {
+				receiver.onPeerDisconnect(identity.Node)
+			}
+		}()
+	}
 	stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stopCancellation()
 

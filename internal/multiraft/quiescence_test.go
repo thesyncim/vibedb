@@ -673,6 +673,78 @@ func TestThreeRealHostsPartitionBeforeQuiescencePreventsFalseQuiescence(t *testi
 	}
 }
 
+func TestHostWakeAllUnquiescesAndResetsPreQuiescenceIdleTicks(t *testing.T) {
+	// Part 1: WakeAll immediately wakes all quiescent groups on surviving followers
+	// so they elect a new leader after the old leader is isolated.
+	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
+	for range DefaultIdleQuiescenceTicks + followerQuiescenceMargin + 2 {
+		h.tickAll()
+	}
+	for i, host := range h.hosts {
+		if q, _ := host.IsIdleQuiescent(h.group); !q {
+			t.Fatalf("host %d did not reach quiescence", i)
+		}
+	}
+	oldStatus, err := h.hosts[0].Status(h.group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.isolated[0] = true
+	if woken := h.hosts[1].WakeAll(); woken != 1 {
+		t.Fatalf("WakeAll()=%d, want 1", woken)
+	}
+	if woken := h.hosts[2].WakeAll(); woken != 1 {
+		t.Fatalf("WakeAll()=%d, want 1", woken)
+	}
+	if !h.hosts[1].HasActiveGroups() || !h.hosts[2].HasActiveGroups() {
+		t.Fatal("WakeAll did not restore HasActiveGroups")
+	}
+	newLeader := -1
+	for tick := 0; tick < 3*raftmodel.ElectionTick && newLeader == -1; tick++ {
+		h.tickAll()
+		for _, candidate := range []int{1, 2} {
+			st, err := h.hosts[candidate].Status(h.group)
+			if err == nil && st.RaftState == raft.StateLeader && st.Term > oldStatus.Term {
+				newLeader = candidate
+				break
+			}
+		}
+	}
+	if newLeader == -1 {
+		t.Fatal("surviving followers did not elect a new leader after WakeAll")
+	}
+
+	// Part 2: WakeAll on an about-to-quiesce follower (idleTicks == threshold-1)
+	// resets idleTicks so an immediate leader loss cannot trigger false follower
+	// quiescence before ElectionTick fires.
+	h2 := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
+	for range DefaultIdleQuiescenceTicks - 1 {
+		h2.tickAll()
+	}
+	oldStatus2, err := h2.hosts[0].Status(h2.group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2.isolated[0] = true
+	// Simulate peer disconnect notification arriving before quiescence.
+	h2.hosts[1].WakeAll()
+	h2.hosts[2].WakeAll()
+	newLeader2 := -1
+	for tick := 0; tick < 3*raftmodel.ElectionTick && newLeader2 == -1; tick++ {
+		h2.tickAll()
+		for _, candidate := range []int{1, 2} {
+			st, err := h2.hosts[candidate].Status(h2.group)
+			if err == nil && st.RaftState == raft.StateLeader && st.Term > oldStatus2.Term {
+				newLeader2 = candidate
+				break
+			}
+		}
+	}
+	if newLeader2 == -1 {
+		t.Fatal("followers falsely quiesced instead of electing a new leader after pre-quiescence WakeAll")
+	}
+}
+
 func TestHostIdleQuiescencePendingReadIndexBeforeFirstIdleTick(t *testing.T) {
 	limits := testHostLimits()
 	limits.IdleQuiescenceTicks = 4

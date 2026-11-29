@@ -2,6 +2,7 @@ package rafttransport
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync/atomic"
 	"testing"
@@ -69,5 +70,66 @@ func TestOrdinaryTransportReconnectsAfterPeerReadEOF(t *testing.T) {
 	transportTestEventually(t, func() bool { return second.writeCallCount() != 0 })
 	if calls.Load() != 2 {
 		t.Fatalf("reconnected %d times, want two authenticated connections", calls.Load())
+	}
+}
+
+func TestOrdinaryTransportOnPeerDisconnectFiresOnRemoteCloseAndDialFailureAndSkipsLocalClose(t *testing.T) {
+	fixture := newTransportTestFixture(t)
+	first := &peerEOFConnection{
+		transportTestConnection: newTransportTestConnection(fixture.registry, fixture.remote[0].Node),
+		remoteClosed:            make(chan struct{}),
+	}
+	second := newTransportTestConnection(fixture.registry, fixture.remote[0].Node)
+	var calls atomic.Int32
+	dial := ordinaryDialFunc(func(context.Context, NodeID) (PeerConnection, error) {
+		switch calls.Add(1) {
+		case 1:
+			return first, nil
+		case 2:
+			return nil, errors.New("dial refused")
+		default:
+			return second, nil
+		}
+	})
+	var disconnectCount atomic.Int32
+	var lastNode atomic.Pointer[NodeID]
+	opts := transportTestOptions(fixture, dial)
+	opts.OnPeerDisconnect = func(node NodeID) {
+		n := node
+		lastNode.Store(&n)
+		disconnectCount.Add(1)
+	}
+	transport, err := NewOrdinaryTransport(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel, done := runTransportTest(t, transport)
+
+	if err := transport.Send(fixture.outbound(0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	transportTestEventually(t, func() bool { return first.writeCallCount() != 0 })
+
+	// 1) Remote EOF while idle must fire OnPeerDisconnect with the remote NodeID.
+	close(first.remoteClosed)
+	transportTestEventually(t, func() bool { return disconnectCount.Load() == 1 })
+	if got := lastNode.Load(); got == nil || *got != fixture.remote[0].Node {
+		t.Fatalf("OnPeerDisconnect node = %v, want %v", got, fixture.remote[0].Node)
+	}
+
+	// 2) Next send hits dial failure (attempt 2), firing OnPeerDisconnect again,
+	// then succeeds on attempt 3.
+	if err := transport.Send(fixture.outbound(0, 2)); err != nil {
+		t.Fatal(err)
+	}
+	transportTestEventually(t, func() bool { return second.writeCallCount() != 0 })
+	if disconnectCount.Load() != 2 {
+		t.Fatalf("disconnectCount after dial failure = %d, want 2", disconnectCount.Load())
+	}
+
+	// 3) Local shutdown must NOT fire OnPeerDisconnect.
+	stopTransportTest(t, transport, cancel, done)
+	if disconnectCount.Load() != 2 {
+		t.Fatalf("disconnectCount after local Close = %d, want 2", disconnectCount.Load())
 	}
 }

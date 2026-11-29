@@ -467,3 +467,42 @@ func (writer *shortStreamWriter) Write(buffer []byte) (int, error) {
 	}
 	return writer.buffer.Write(buffer)
 }
+
+func TestOrdinaryReceiverOnPeerDisconnectFiresOnPeerCloseAndSkipsLocalCancel(t *testing.T) {
+	group := testGroup(119)
+	sender, registry, _, _ := frameTestRegistries(t, 2, group)
+	senderIdentity := testPeerIdentity(registry, sender.LocalNode())
+	var disconnected []NodeID
+	receiver, err := NewOrdinaryReceiver(OrdinaryReceiverOptions{
+		Registry:     registry,
+		ReadDeadline: func() time.Time { return time.Now().Add(time.Second) },
+		Handle:       func(context.Context, Inbound) error { return nil },
+		OnPeerDisconnect: func(node NodeID) {
+			disconnected = append(disconnected, node)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewOrdinaryReceiver: %v", err)
+	}
+
+	// Clean EOF from peer while receiver ctx is live fires OnPeerDisconnect.
+	eofConn := newStreamTestConnection(senderIdentity, nil)
+	if err := receiver.Serve(context.Background(), eofConn); err != nil {
+		t.Fatalf("Serve EOF: %v", err)
+	}
+	if len(disconnected) != 1 || disconnected[0] != senderIdentity.Node {
+		t.Fatalf("disconnected=%v, want [%v]", disconnected, senderIdentity.Node)
+	}
+
+	// Local receiver context cancellation does NOT fire OnPeerDisconnect.
+	disconnected = nil
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cancelledConn := newStreamTestConnection(senderIdentity, nil)
+	if err := receiver.Serve(ctx, cancelledConn); err == nil {
+		t.Fatal("Serve with cancelled ctx unexpectedly returned nil")
+	}
+	if len(disconnected) != 0 {
+		t.Fatalf("OnPeerDisconnect unexpectedly fired on local cancel: %v", disconnected)
+	}
+}
