@@ -168,6 +168,26 @@ func TestSQLOrderByOutputPositionsAcrossPathScalarAndAggregate(t *testing.T) {
 		t.Fatalf("warmed aggregate ordinal allocated %.2f/run", allocs)
 	}
 
+	// Regression: partial-dependency ORDER BY (term 0 is a direct dependency,
+	// term 1 is a computed expression) must not allocate per warmed lower().
+	partialOrder, err := PrepareStatement(`
+		SELECT team, SUM(n) FROM docs GROUP BY team ORDER BY 1, SUM(n) + 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runPartialOrder := func() {
+		ordered, runErr := partialOrder.RunInto(&exec, FromSegment(segment), nil)
+		if runErr != nil {
+			panic(runErr)
+		}
+		for ordered.Next() {
+		}
+	}
+	runPartialOrder()
+	if allocs := testing.AllocsPerRun(100, runPartialOrder); allocs != 0 {
+		t.Fatalf("warmed partial-dependency aggregate ORDER BY allocated %.2f/run", allocs)
+	}
+
 	const havingSource = `SELECT team, SUM(n) FROM docs GROUP BY team ` +
 		`HAVING team = 'x' ORDER BY 2 DESC LIMIT 1`
 	having, err := PrepareStatement(havingSource)

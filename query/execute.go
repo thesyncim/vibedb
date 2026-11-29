@@ -191,10 +191,6 @@ type Workspace struct {
 	// statement's plan pointer, so a restriction decided for one plan
 	// can never skip work for another sharing this Workspace.
 	tinTopKPlan *plan
-	// columnarGroupOrdered reports whether runFileColumnarGroupedAgg already
-	// applied groupPostOrder + LIMIT/OFFSET directly during group emission.
-	columnarGroupOrdered     bool
-	columnarGroupOrderedPlan *plan
 	// matchScoreStats parallels matchQueries: the BM25 statistics for the
 	// SCORE() slot, refreshed per execution by the scalar stage (not by
 	// bindMatches) so statements without SCORE() pay nothing. Like
@@ -301,6 +297,8 @@ func (w *Workspace) clearBorrowedViews() {
 		w.grouped.scalars = w.grouped.scalars[:0]
 		resetAggs(w.grouped.accs)
 		w.grouped.accs = w.grouped.accs[:0]
+		w.grouped.columnarGroupOrdered = false
+		w.grouped.columnarGroupOrderedPlan = nil
 	}
 	w.groups = w.groups[:0]
 	clear(w.storeIndexes)
@@ -811,8 +809,7 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 	w.storeMaskUsed = 0
 	w.tinTopKUsed = false
 	w.tinTopKPlan = nil
-	w.columnarGroupOrdered = false
-	w.columnarGroupOrderedPlan = nil
+	w.clearColumnarGroupOrdered()
 	w.text = w.text[:0]
 	w.lateText = w.lateText[:0]
 	w.groupKey = w.groupKey[:0]
@@ -2054,6 +2051,34 @@ type groupedScratch struct {
 	accs       []aggAcc
 	stringHash []uint32
 	stringSlot []uint32
+	// columnarGroupOrdered reports whether runFileColumnarGroupedAgg already
+	// applied groupPostOrder + LIMIT/OFFSET directly during group emission.
+	// Stored on the lazy groupedScratch sidecar so Workspace / joinBinding
+	// layout stays compact for non-grouped queries.
+	columnarGroupOrdered     bool
+	columnarGroupOrderedPlan *plan
+}
+
+func (w *Workspace) clearColumnarGroupOrdered() {
+	if w.grouped != nil {
+		w.grouped.columnarGroupOrdered = false
+		w.grouped.columnarGroupOrderedPlan = nil
+	}
+}
+
+func (w *Workspace) setColumnarGroupOrdered(p *plan) {
+	gs := w.groupedScratch()
+	gs.columnarGroupOrdered = true
+	gs.columnarGroupOrderedPlan = p
+}
+
+func (w *Workspace) consumeColumnarGroupOrdered(p *plan) bool {
+	if p == nil || w.grouped == nil || !w.grouped.columnarGroupOrdered || w.grouped.columnarGroupOrderedPlan != p {
+		return false
+	}
+	w.grouped.columnarGroupOrdered = false
+	w.grouped.columnarGroupOrderedPlan = nil
+	return true
 }
 
 func (p *plan) accumulate(accs []aggAcc, ctx *execCtx, row int, budget *aggregateBudget) error {
