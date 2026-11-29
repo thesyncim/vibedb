@@ -57,6 +57,9 @@ func (c *Collection) flushPublishedPhysicalLocked() error {
 // completed its committer callback before entry.
 func (c *Collection) completePhysicalDurabilityLocked(generation uint64) error {
 	c.cache.MarkDurable(generation)
+	// A pending tin build this root now covers may be written; the kick only
+	// starts the off-path saver and never waits on it.
+	c.kickTinSidecarSaver()
 	// The store root is now durable through this generation. Recycling the
 	// journal head past it is the journal half of the same publication: a crash
 	// between the root fence and this recycle leaves the old header, whose records
