@@ -318,6 +318,128 @@ func TestReplicatedStateWALBackedCrashAndRaftReplay(t *testing.T) {
 	replayAndVerify("post-checkpoint", pub2, pub2.Applied)
 }
 
+func TestReplicatedStateWALBackedAdoptBulkSeedOverlaySlotGeometry(t *testing.T) {
+	dir := t.TempDir()
+	openCollection := func(name string, options durable.Options) CollectionTarget {
+		file, err := os.OpenFile(
+			filepath.Join(dir, name+".vdb"),
+			os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		collection, err := durable.Create(file, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = collection.Close() })
+		return targetOf(collection)
+	}
+
+	systemOptions := durable.Options{
+		Durability:        durable.DurabilitySync,
+		OpaqueValues:      true,
+		MaxBatchDocuments: 32,
+	}
+	userOptions := durable.Options{
+		Durability:        durable.DurabilitySync,
+		MaxBatchDocuments: 64,
+	}
+	system := systemTargetOf(openCollection("system", systemOptions).Collection)
+	user := openCollection("user", userOptions)
+	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+
+	members := []durable.NamedCollection{
+		{Name: systemCollectionName, Collection: system.Collection},
+		{Name: "docs", Collection: user.Collection},
+	}
+	group, err := durable.NewCheckpointGroup(
+		log, members, durable.CheckpointGroupOptions{
+			WALBacked:              true,
+			WALBackedAdoptExisting: true,
+			OverlaySlotGeometry:    true,
+		},
+	)
+	if err != nil {
+		t.Fatalf("NewCheckpointGroup(WALBackedAdoptExisting): %v", err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+
+	binding := testBinding()
+	bootstrap := testBootstrap()
+	machineOpts := Options{
+		TxnLimits: durable.TxnLimits{
+			MaxCollections: 2,
+			MaxDocuments:   256,
+			MaxBytes:       64 << 20,
+		},
+		MaxSessions:     128,
+		RetryWindow:     8,
+		CheckpointGroup: group,
+	}
+	machine, err := Open(
+		binding, bootstrap, system,
+		UserCollection{Name: "docs", Target: user}, log, machineOpts,
+	)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if _, err := machine.InstallSnapshot(bootstrap); err != nil {
+		t.Fatalf("InstallSnapshot(bootstrap): %v", err)
+	}
+	sessions := openDistinctBatchSessions(t, machine, binding, 2, 1)
+
+	nextIndex := uint64(3)
+	ordinal := uint64(1)
+	const totalRows = 1024
+	const batchSize = 64
+	for start := 0; start < totalRows; start += batchSize {
+		muts := make([]replication.Mutation, 0, batchSize)
+		for id := start; id < start+batchSize; id++ {
+			key := fmt.Sprintf("row/%08d", id)
+			val := fmt.Sprintf(`{"id":%d,"payload":"%s"}`, id, strings.Repeat("a", 96))
+			muts = append(muts, replication.Mutation{
+				Kind:  replication.MutationPut,
+				Key:   []byte(key),
+				Value: []byte(val),
+			})
+		}
+		cmd := commandValue(binding, ordinal)
+		cmd.ClientID = sessions[0].ClientID
+		cmd.ClientEpoch = sessions[0].ClientEpoch
+		cmd.Batches[0].Mutations = muts
+		batch := normalBatchEntries(nextIndex, encodeCommand(t, cmd))
+		nextIndex++
+		ordinal++
+		n, _, applyErr := machine.ApplyNormalBatch(batch, normalBatchWitnesses(batch))
+		if applyErr != nil || n != 1 {
+			t.Fatalf("seed ApplyNormalBatch(rows=[%d,%d)): n=%d err=%v", start, start+batchSize, n, applyErr)
+		}
+	}
+	if got := user.Collection.Len(); got != totalRows {
+		t.Fatalf("user.Len() = %d, want %d", got, totalRows)
+	}
+	if err := group.Checkpoint(); err != nil {
+		t.Fatalf("group.Checkpoint: %v", err)
+	}
+	for _, name := range []string{"system.vdb", "user.vdb"} {
+		vf, err := os.Open(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("open %s for Verify: %v", name, err)
+		}
+		if _, err := durable.Verify(vf); err != nil {
+			_ = vf.Close()
+			t.Fatalf("durable.Verify(%s): %v", name, err)
+		}
+		_ = vf.Close()
+	}
+}
+
 func BenchmarkReplicatedStateApplyNormalBatch_JournalVsWALBacked(b *testing.B) {
 	runBench := func(b *testing.B, walBacked bool) {
 		var f normalBatchFixture
