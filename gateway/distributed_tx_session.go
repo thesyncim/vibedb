@@ -200,6 +200,12 @@ type DistributedTxSession struct {
 	savepointNames []string
 }
 
+// IsClean reports whether the session's transaction is active and has neither
+// staged writes nor recorded reads.
+func (s *DistributedTxSession) IsClean() bool {
+	return s != nil && s.txn != nil && s.txn.IsClean()
+}
+
 // BeginDistributedTx starts an interactive multi-shard SQL transaction backed
 // by coord and routed through e's current catalog snapshot.
 func (e *Executor) BeginDistributedTx(
@@ -1025,6 +1031,12 @@ func exprHasSubquery(expr *sqlast.Expr) bool {
 func extractExactPKFromExpr(expr *sqlast.Expr, pkCol string, args []any) (distribution.Scalar, string, bool) {
 	if expr == nil || pkCol == "" {
 		return distribution.Scalar{}, "", false
+	}
+	if path, value, ok := sqlast.NullSafeEqualityPathOperand(expr); ok {
+		if path == nil || (path.Spec() != pkCol && path.Spec() != "/"+pkCol) {
+			return distribution.Scalar{}, "", false
+		}
+		return operandToDistributedScalar(value, args)
 	}
 	switch expr.Kind {
 	case sqlast.ExprAnd:

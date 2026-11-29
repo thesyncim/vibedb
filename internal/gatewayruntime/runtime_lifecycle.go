@@ -2,16 +2,21 @@ package gatewayruntime
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
 )
+
+const defaultDistributedTxnGCInterval = 5 * time.Second
 
 func (runtime *Runtime) runServe() {
 	// Every exit, including partial optional-service startup, cancels and joins
@@ -61,26 +66,7 @@ func (runtime *Runtime) runServe() {
 		}()
 		var distCoord *distributedtxn.InteractiveCoordinator
 		if runtime.replicated != nil && runtime.holder != nil {
-			var refresh gateway.RefreshFunc
-			if runtime.authority != nil {
-				refresh = runtime.authority.Refresh
-			}
-			participantStore, pErr := gateway.NewReplicatedShardParticipantStore(gateway.ReplicatedShardParticipantStoreOptions{
-				Catalog:   runtime.holder,
-				Executor:  runtime.replicated,
-				Refresh:   refresh,
-				Authority: runtime.config.InternalAuthority,
-			})
-			if pErr != nil {
-				runtime.setServeError(pErr)
-				return
-			}
-			distCoord, err = distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
-				Clock:        runtime.exec.HLCClock(),
-				Decisions:    distributedtxn.NewMemoryDecisionStore(),
-				Participants: participantStore,
-				Isolation:    distributedtxn.IsolationSerializable,
-			})
+			distCoord, err = runtime.openDistributedTxnCoordinator()
 			if err != nil {
 				runtime.setServeError(err)
 				return
@@ -170,6 +156,107 @@ func (runtime *Runtime) runServe() {
 	runtime.setServeError(nonCanceledError(err, context.Cause(runtime.ctx)))
 }
 
+func (runtime *Runtime) distributedTxnInstanceSalt() [16]byte {
+	if runtime.config.CatalogClientID != (replication.ID128{}) {
+		return [16]byte(runtime.config.CatalogClientID)
+	}
+	if runtime.config.CatalogSessionJournal != "" {
+		sum := sha256.Sum256([]byte("vibedb.gatewayruntime.disttxn.salt:" + runtime.config.CatalogSessionJournal))
+		var salt [16]byte
+		copy(salt[:], sum[:16])
+		return salt
+	}
+	return [16]byte{}
+}
+
+func (runtime *Runtime) openDistributedTxnCoordinator() (*distributedtxn.InteractiveCoordinator, error) {
+	var (
+		decisions     distributedtxn.DecisionStore
+		openedJournal *distributedtxn.Journal
+	)
+	if runtime.config.CatalogSessionJournal != "" {
+		journal, err := distributedtxn.OpenJournal(runtime.config.CatalogSessionJournal + ".txn-decisions")
+		if err != nil {
+			return nil, fmt.Errorf("gatewayruntime: open distributed transaction decision journal: %w", err)
+		}
+		openedJournal = journal
+		decisions = journal
+	} else {
+		decisions = distributedtxn.NewMemoryDecisionStore()
+	}
+	closeOnErr := func() {
+		if openedJournal != nil {
+			_ = openedJournal.Close()
+		}
+	}
+
+	var refresh gateway.RefreshFunc
+	if runtime.authority != nil {
+		refresh = runtime.authority.Refresh
+	}
+	participantStore, err := gateway.NewReplicatedShardParticipantStore(gateway.ReplicatedShardParticipantStoreOptions{
+		Catalog:      runtime.holder,
+		Executor:     runtime.replicated,
+		Refresh:      refresh,
+		Authority:    runtime.config.InternalAuthority,
+		InstanceSalt: runtime.distributedTxnInstanceSalt(),
+	})
+	if err != nil {
+		closeOnErr()
+		return nil, err
+	}
+
+	distCoord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock:        runtime.exec.HLCClock(),
+		Decisions:    decisions,
+		Participants: participantStore,
+		Isolation:    distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		closeOnErr()
+		return nil, err
+	}
+
+	// Resolve any in-doubt, committed, or aborted 2PC transactions persisted by a
+	// previous gateway incarnation before admitting new client sessions.
+	if err := distCoord.Recover(runtime.ctx); err != nil {
+		closeOnErr()
+		return nil, fmt.Errorf("gatewayruntime: distributed transaction recovery: %w", err)
+	}
+
+	runtime.distDecisionJournal = openedJournal
+	runtime.distParticipants = participantStore
+	runtime.distCoord = distCoord
+
+	gcInterval := runtime.config.DistributedTxnGCInterval
+	if gcInterval <= 0 {
+		gcInterval = defaultDistributedTxnGCInterval
+	}
+	gcRetention := runtime.config.DistributedTxnGCRetention
+	gcDone := make(chan struct{})
+	runtime.distMVCCGCDone = gcDone
+	go func() {
+		defer close(gcDone)
+		ticker := time.NewTicker(gcInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runtime.ctx.Done():
+				return
+			case <-ticker.C:
+				if safeTS := distCoord.SafeGCTimestamp(gcRetention); !safeTS.IsEmpty() {
+					participantStore.GC(safeTS)
+				}
+				if openedJournal != nil && openedJournal.CompactionOpportunity().Recommended {
+					_ = openedJournal.Compact()
+				}
+			}
+		}
+	}()
+
+	return distCoord, nil
+}
+
 func gatewayClientTLSLimits(config Config) gateway.ClientTLSLimits {
 	return gateway.ClientTLSLimits{
 		MaxConnections:    config.MaxConnections,
@@ -217,6 +304,9 @@ func (runtime *Runtime) waitOptionalServices() {
 	// before a live catalog session rollover or terminal seed handoff is retired.
 	if runtime.pg != nil {
 		runtime.setDrainError(runtime.pg.Close())
+	}
+	if runtime.distMVCCGCDone != nil {
+		<-runtime.distMVCCGCDone
 	}
 	if runtime.observabilityHTTP != nil {
 		runtime.setDrainError(stopGatewayObservabilityHTTP(runtime.observabilityHTTP, runtime.observabilityDone))
@@ -284,6 +374,9 @@ func (runtime *Runtime) closeResources() error {
 	}
 	if runtime.ddlForwardTLS != nil {
 		err = errors.Join(err, runtime.ddlForwardTLS.Close())
+	}
+	if runtime.distDecisionJournal != nil {
+		err = errors.Join(err, runtime.distDecisionJournal.Close())
 	}
 	// Recovery identities remain exclusively owned until every frontend user,
 	// route handoff and owned transport has finished closing. Keep the lock

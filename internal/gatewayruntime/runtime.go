@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rebalanceexec"
@@ -197,10 +198,12 @@ type Config struct {
 	BackupMaxArtifacts     int
 	BackupMaxArtifactBytes uint64
 	BackupMaxDiskBytes     uint64
-	ControllerInterval       time.Duration
-	FrontendDrainGracePeriod time.Duration
-	SchemaRolloutPlan        string
-	SchemaRolloutOnce      bool
+	ControllerInterval        time.Duration
+	FrontendDrainGracePeriod  time.Duration
+	DistributedTxnGCInterval  time.Duration
+	DistributedTxnGCRetention time.Duration
+	SchemaRolloutPlan         string
+	SchemaRolloutOnce         bool
 
 	Logf func(format string, args ...any)
 }
@@ -232,6 +235,10 @@ type Runtime struct {
 	pgWriter              interface{ Close() error }
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
+	distDecisionJournal   *distributedtxn.Journal
+	distCoord             *distributedtxn.InteractiveCoordinator
+	distParticipants      *gateway.ReplicatedShardParticipantStore
+	distMVCCGCDone        <-chan struct{}
 	ddlForwardTLS         *servicetls.Client
 	ddlForwardOwner       *gatewayDDLForwardOwner
 	observabilityHTTP     *http.Server

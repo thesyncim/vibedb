@@ -399,6 +399,21 @@ type DecisionStore interface {
 	GetDecision(ctx context.Context, txnID uint64) (DecisionRecord, bool, error)
 }
 
+// DecisionEnumerator is an optional interface implemented by DecisionStore
+// backends that can enumerate stored transaction decisions for crash recovery.
+type DecisionEnumerator interface {
+	ListDecisions(ctx context.Context) ([]DecisionRecord, error)
+}
+
+// DecisionResolutionStore is an optional interface implemented by durable
+// DecisionStore backends that track intent-resolution completion so startup
+// recovery skips already-resolved historical decisions and avoids TxnID reuse.
+type DecisionResolutionStore interface {
+	MarkDecisionResolved(ctx context.Context, txnID uint64) error
+	ListUnresolvedDecisions(ctx context.Context) ([]DecisionRecord, error)
+	MaxDecisionTxnID() uint64
+}
+
 // ParticipantReadResult is the MVCC read outcome from a participant shard group.
 type ParticipantReadResult struct {
 	Decision       hlc.ReadDecision
@@ -506,6 +521,52 @@ func (s *MemoryDecisionStore) GetDecision(ctx context.Context, txnID uint64) (De
 		return DecisionRecord{}, false, err
 	}
 	return rec, true, nil
+}
+
+// ListDecisions returns all stored decision records sorted by TxnID ascending.
+func (s *MemoryDecisionStore) ListDecisions(ctx context.Context) ([]DecisionRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	raws := make([][]byte, 0, len(s.records))
+	for _, raw := range s.records {
+		raws = append(raws, raw)
+	}
+	s.mu.RUnlock()
+
+	out := make([]DecisionRecord, 0, len(raws))
+	for _, raw := range raws {
+		rec, err := DecodeDecisionRecord(raw)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	slices.SortFunc(out, func(a, b DecisionRecord) int {
+		switch {
+		case a.TxnID < b.TxnID:
+			return -1
+		case a.TxnID > b.TxnID:
+			return 1
+		default:
+			return 0
+		}
+	})
+	return out, nil
+}
+
+// MaxDecisionTxnID returns the highest TxnID recorded in the store.
+func (s *MemoryDecisionStore) MaxDecisionTxnID() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var maxID uint64
+	for id := range s.records {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	return maxID
 }
 
 type mvccKeyState struct {
