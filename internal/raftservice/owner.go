@@ -1810,21 +1810,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		if len(pendingReadWave) == 0 {
 			return nil
 		}
-		var trailing ownerRequest
-		hasTrailing := false
-		for len(pendingReadWave) < 64 && !ingressBarrierPending && !hasTrailing {
-			select {
-			case next := <-owner.ingress:
-				if next.kind == requestReadLinear && !next.read.forceReadIndex && next.read.delivery != nil {
-					pendingReadWave = append(pendingReadWave, next)
-				} else {
-					trailing, hasTrailing = next, true
-				}
-			default:
-				goto doFlushWave
-			}
-		}
-	doFlushWave:
+		// A flush admits nothing. A caller may reach here holding the next
+		// non-read request, which it handles after the flush returns.
+		// Dequeuing here would submit a later proposal ahead of that one, or
+		// park a later control in ingressBarrier where the caller's own
+		// control then overwrites it and it is never answered.
 		if len(pendingReadWave) > lastReadWaveSize {
 			lastReadWaveSize = len(pendingReadWave)
 		}
@@ -1850,29 +1840,6 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		pendingReadWave = pendingReadWave[:0]
 		if releasedItems > 0 {
 			owner.releaseBatch(releasedItems, releasedBytes)
-		}
-		if hasTrailing {
-			if trailing.kind == requestProposal {
-				if err := ingestProposal(trailing); err != nil {
-					return err
-				}
-			} else if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
-				leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
-				if err := handleRequest(trailing); err != nil {
-					if errors.Is(err, errOwnerReadDeferred) {
-						deferredReads.retain(trailing)
-						return nil
-					}
-					return err
-				}
-			} else {
-				if collector.active() {
-					if err := flushProposalWave(false, false); err != nil {
-						return err
-					}
-				}
-				ingressBarrier, ingressBarrierPending = trailing, true
-			}
 		}
 		return nil
 	}
