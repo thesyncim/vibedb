@@ -135,6 +135,11 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	return &InteractiveCoordinator{cfg: cfg}, nil
 }
 
+// Clock returns the coordinator's Hybrid Logical Clock.
+func (c *InteractiveCoordinator) Clock() *hlc.Clock {
+	return c.cfg.Clock
+}
+
 // Begin starts a new interactive distributed transaction with a fresh global
 // HLC ReadCut spanning [ReadTS, ReadTS + MaxOffset].
 func (c *InteractiveCoordinator) Begin(ctx context.Context) (*InteractiveTxn, error) {
@@ -494,6 +499,75 @@ func (t *InteractiveTxn) bumpConflictTSLocked(ts hlc.Timestamp) {
 	if t.maxConflictTS.Less(ts) {
 		t.maxConflictTS = ts
 	}
+}
+
+// KeyValue holds a single key-value pair returned by InteractiveTxn.ScanPrefix.
+type KeyValue struct {
+	Key   []byte
+	Value []byte
+}
+
+// ScanPrefix returns all live key-value pairs in groupID whose keys begin with
+// prefix, visible at the transaction's global MVCC ReadCut merged with own
+// staged writes. Every candidate key is read through Read so MVCC visibility,
+// intent resolution, uncertainty restarts, and Serializable read-set tracking
+// are enforced uniformly.
+func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix []byte) ([]KeyValue, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	t.mu.Lock()
+	if t.state != txnActive {
+		t.mu.Unlock()
+		return nil, ErrTxnClosed
+	}
+	var stagedKeys [][]byte
+	if t.writes != nil {
+		if gw, ok := t.writes[groupID]; ok {
+			for kstr := range gw {
+				if len(prefix) == 0 || (len(kstr) >= len(prefix) && kstr[:len(prefix)] == string(prefix)) {
+					stagedKeys = append(stagedKeys, []byte(kstr))
+				}
+			}
+		}
+	}
+	participants := t.coord.cfg.Participants
+	t.mu.Unlock()
+
+	var remoteKeys [][]byte
+	if scanner, ok := participants.(ParticipantKeyScanner); ok {
+		var err error
+		remoteKeys, err = scanner.ScanKeys(ctx, groupID, prefix)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	allKeys := make([][]byte, 0, len(remoteKeys)+len(stagedKeys))
+	allKeys = append(allKeys, remoteKeys...)
+	allKeys = append(allKeys, stagedKeys...)
+	if len(allKeys) == 0 {
+		return nil, nil
+	}
+	slices.SortFunc(allKeys, bytes.Compare)
+
+	results := make([]KeyValue, 0, len(allKeys))
+	var prev []byte
+	for i, key := range allKeys {
+		if i > 0 && bytes.Equal(prev, key) {
+			continue
+		}
+		prev = key
+		val, found, err := t.Read(ctx, groupID, key)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			results = append(results, KeyValue{Key: bytes.Clone(key), Value: val})
+		}
+	}
+	return results, nil
 }
 
 // Put stages a key-value write on groupID within the active transaction.

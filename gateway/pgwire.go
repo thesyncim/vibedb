@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -35,6 +36,10 @@ type PostgreSQLBackend struct {
 	AuthorizeCapabilities func(pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error)
 	Write                 func(context.Context, serviceauthz.Authority, Query) (*Result, error)
 	WriteBatch            func(context.Context, serviceauthz.Authority, []Query) (*Result, error)
+	// DistributedTxn optionally enables interactive multi-shard ACID
+	// transactions (BEGIN / SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT /
+	// ROLLBACK) with HLC global MVCC ReadCut, 1PC fast path, and atomic 2PC.
+	DistributedTxn *distributedtxn.InteractiveCoordinator
 	// DDL is a cold, coordinated schema operation. It must return success only
 	// after the serving catalog is durable; it is never a replica-local Exec.
 	DDL func(context.Context, serviceauthz.Authority, string) error
@@ -115,6 +120,7 @@ type postgresSession struct {
 	cancel              context.CancelFunc
 	txWrites            []Query
 	savepoints          []postgresSavepoint
+	distTx              *DistributedTxSession
 }
 
 func (s *postgresSession) releaseMaterialized() error {
@@ -139,6 +145,7 @@ type postgresReadCache struct {
 	text              string
 	parameterTypes    []driver.ParamType
 	compiled          *query.Statement
+	tree              *sqlast.SelectStmt
 	explain           bool
 	analyze           bool
 	resultParamTypes  []driver.ParamType
@@ -156,7 +163,7 @@ type postgresWriteCache struct {
 
 func (s *postgresSession) State() driver.SessionState { return s.state }
 func (s *postgresSession) AutocommitWrites() bool {
-	if s.backend != nil && s.backend.WriteBatch != nil {
+	if s.backend != nil && (s.backend.DistributedTxn != nil || s.backend.WriteBatch != nil) {
 		return false
 	}
 	return s.backend != nil && (s.backend.Write != nil || s.backend.DDL != nil)
@@ -188,9 +195,20 @@ func (s *postgresSession) Cancel() {
 		s.cancel()
 	}
 }
-func (s *postgresSession) Begin(_ context.Context, options driver.TxOptions) error {
+func (s *postgresSession) Begin(ctx context.Context, options driver.TxOptions) error {
 	if s.state != driver.SessionIdle {
 		return fmt.Errorf("%w: gateway transaction already active", driver.ErrTransactionActive)
+	}
+	if s.backend != nil && s.backend.DistributedTxn != nil {
+		dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, options)
+		if err != nil {
+			return err
+		}
+		s.distTx = dtx
+		s.txWrites = s.txWrites[:0]
+		s.savepoints = s.savepoints[:0]
+		s.state = driver.SessionInTransaction
+		return nil
 	}
 	if options.Isolation != driver.IsolationDefault && options.Isolation != driver.IsolationReadCommitted {
 		return fmt.Errorf("%w: gateway RF3 PostgreSQL supports per-statement quorum reads, not repeatable-read or serializable snapshots", driver.ErrUnsupportedIsolation)
@@ -203,6 +221,20 @@ func (s *postgresSession) Begin(_ context.Context, options driver.TxOptions) err
 func (s *postgresSession) Commit(ctx context.Context) error {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
+	}
+	if s.distTx != nil {
+		dtx := s.distTx
+		s.distTx = nil
+		failed := s.state == driver.SessionFailedTransaction
+		s.txWrites = nil
+		s.savepoints = nil
+		s.state = driver.SessionIdle
+		if failed {
+			_ = dtx.Rollback(ctx)
+			return driver.ErrTransactionFailed
+		}
+		_, err := dtx.Commit(ctx)
+		return err
 	}
 	failed := s.state == driver.SessionFailedTransaction
 	pending := s.txWrites
@@ -232,9 +264,17 @@ func (s *postgresSession) Commit(ctx context.Context) error {
 	}
 	return nil
 }
-func (s *postgresSession) Rollback(context.Context) error {
+func (s *postgresSession) Rollback(ctx context.Context) error {
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
+	}
+	if s.distTx != nil {
+		dtx := s.distTx
+		s.distTx = nil
+		s.txWrites = nil
+		s.savepoints = nil
+		s.state = driver.SessionIdle
+		return dtx.Rollback(ctx)
 	}
 	s.txWrites = nil
 	s.savepoints = nil
@@ -250,6 +290,9 @@ func (s *postgresSession) Savepoint(_ context.Context, name string) error {
 	}
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction
+	}
+	if s.distTx != nil {
+		return s.distTx.Savepoint(name)
 	}
 	if len(s.savepoints) >= maxPostgresSavepoints {
 		return driver.ErrTooManySavepoints
@@ -270,6 +313,9 @@ func (s *postgresSession) ReleaseSavepoint(_ context.Context, name string) error
 	if s.state != driver.SessionInTransaction {
 		return driver.ErrNoTransaction
 	}
+	if s.distTx != nil {
+		return s.distTx.ReleaseSavepoint(name)
+	}
 	for i := len(s.savepoints) - 1; i >= 0; i-- {
 		if s.savepoints[i].name == name {
 			s.savepoints = s.savepoints[:i]
@@ -285,6 +331,13 @@ func (s *postgresSession) RollbackTo(_ context.Context, name string) error {
 	if s.state != driver.SessionInTransaction && s.state != driver.SessionFailedTransaction {
 		return driver.ErrNoTransaction
 	}
+	if s.distTx != nil {
+		if err := s.distTx.RollbackTo(name); err != nil {
+			return err
+		}
+		s.state = driver.SessionInTransaction
+		return nil
+	}
 	for i := len(s.savepoints) - 1; i >= 0; i-- {
 		if s.savepoints[i].name == name {
 			s.txWrites = s.txWrites[:s.savepoints[i].writeCount]
@@ -297,6 +350,10 @@ func (s *postgresSession) RollbackTo(_ context.Context, name string) error {
 }
 func (s *postgresSession) Close() error {
 	s.Cancel()
+	if s.distTx != nil {
+		_ = s.distTx.Rollback(context.Background())
+		s.distTx = nil
+	}
 	s.state = driver.SessionClosed
 	for statement := range s.statements {
 		_ = statement.Close()
@@ -330,7 +387,7 @@ func (s *postgresSession) takeCachedRead(
 		return nil
 	}
 	statement := &postgresStatement{
-		session: s, compiled: cache.compiled,
+		session: s, compiled: cache.compiled, tree: cache.tree,
 		explain:             cache.explain,
 		analyze:             cache.analyze,
 		paramTypes:          cache.resultParamTypes,
@@ -355,6 +412,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		text:              statement.compiled.SQL(),
 		parameterTypes:    statement.cacheParameterTypes,
 		compiled:          statement.compiled,
+		tree:              statement.tree,
 		explain:           statement.explain,
 		analyze:           statement.analyze,
 		resultParamTypes:  statement.paramTypes,
@@ -362,6 +420,7 @@ func (s *postgresSession) retainRead(statement *postgresStatement) bool {
 		execution:         statement.execution,
 	}
 	statement.compiled = nil
+	statement.tree = nil
 	statement.paramTypes = nil
 	statement.cacheParameterTypes = nil
 	return true
@@ -493,7 +552,7 @@ func (s *postgresSession) prepare(
 		}
 	}
 	statement := &postgresStatement{
-		session: s, compiled: compiled, local: local,
+		session: s, compiled: compiled, tree: tree, local: local,
 		explain:           parsed.Explain,
 		analyze:           parsed.Analyze,
 		paramTypes:        postgresSelectParameterTypes(compiled),
@@ -595,6 +654,7 @@ func postgresSelectParameterTypes(statement *query.Statement) []driver.ParamType
 type postgresStatement struct {
 	session  *postgresSession
 	compiled *query.Statement
+	tree     *sqlast.SelectStmt
 	local    bool
 	explain  bool
 	analyze  bool
@@ -732,6 +792,38 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		if err := rows.SetMaterialized(cursor, func() error { exec.Release(); return nil }); err != nil {
 			exec.Release()
+			return err
+		}
+		return nil
+	}
+	if s.backend != nil && s.backend.DistributedTxn != nil && !p.explain {
+		dtx := s.distTx
+		ephemeral := false
+		if dtx == nil {
+			var beginErr error
+			dtx, beginErr = s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{ReadOnly: true})
+			if beginErr != nil {
+				return beginErr
+			}
+			ephemeral = true
+		}
+		execOpts := query.ExecOptions{
+			Cancel:            s.flag,
+			ResultRows:        s.rows,
+			ResultBytes:       s.bytes,
+			IntermediateBytes: s.intermediate,
+		}
+		cursor, release, queryErr := dtx.QueryPrepared(ctx, p.compiled, p.tree, args, execOpts)
+		if ephemeral {
+			_ = dtx.Rollback(ctx)
+		}
+		if queryErr != nil {
+			return queryErr
+		}
+		if err := rows.SetMaterialized(cursor, release); err != nil {
+			if release != nil {
+				_ = release()
+			}
 			return err
 		}
 		return nil
