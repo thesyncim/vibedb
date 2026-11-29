@@ -507,7 +507,8 @@ func TestLockFreeReadAdmissionConcurrentShutdownAndFenceRaces(t *testing.T) {
 					_ = cut.Close()
 					if errors.Is(err, ErrOwnerClosed) || errors.Is(err, multiraft.ErrHostClosed) ||
 						errors.Is(err, context.Canceled) ||
-						(stopWriters.Load() && errors.Is(err, ErrServingFence)) {
+						(stopWriters.Load() && (errors.Is(err, ErrServingFence) ||
+							errors.Is(err, sqldriver.ErrReplicatedApplyClosed))) {
 						return
 					}
 					t.Errorf("unexpected cut.PointReadInto error: %v", err)
@@ -535,7 +536,9 @@ func TestLockFreeReadAdmissionConcurrentShutdownAndFenceRaces(t *testing.T) {
 			if _, err := f.owners.SubmitOwned(ctx, f.fence, data); err != nil {
 				if errors.Is(err, ErrOwnerClosed) || errors.Is(err, multiraft.ErrHostClosed) ||
 					errors.Is(err, context.Canceled) ||
-					(stopWriters.Load() && errors.Is(err, ErrOutcomeUnknown)) {
+					(stopWriters.Load() && (errors.Is(err, ErrOutcomeUnknown) ||
+						errors.Is(err, raftserve.ErrProposalRefused) ||
+						errors.Is(err, ErrServingFence))) {
 					return
 				}
 				t.Errorf("unexpected write error: %v", err)

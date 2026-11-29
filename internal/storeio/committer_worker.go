@@ -59,10 +59,17 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 	}
 	initialized <- committerInit{}
 	defer func() {
+		c.notifyFailureDrained()
+		c.broadcast()
+		// Keep the Device and its mmap'd staging buffers mapped until
+		// Committer.Close closes c.stop. On an asynchronous persistence
+		// failure, the producer may still hold an owned Batch whose slices
+		// alias device-owned staging memory; unmapping before Close would
+		// SIGSEGV the producer while it formats or aborts that Batch.
+		<-c.stop
 		if closeErr := device.Close(); closeErr != nil {
 			c.setFailure(closeErr)
 		}
-		c.notifyFailureDrained()
 		close(c.done)
 		c.broadcast()
 	}()

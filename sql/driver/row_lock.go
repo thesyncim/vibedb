@@ -42,11 +42,11 @@ func (rl *rowLockTable) acquire(
 	exclusive bool,
 	noWait bool,
 	skipLocked bool,
-) (acquired bool, waited bool, err error) {
+) (acquired bool, waited bool, transitioned bool, err error) {
 	key := rowLockKey{table: table, pk: pk}
 	for {
 		if err := ctx.Err(); err != nil {
-			return false, waited, err
+			return false, waited, false, err
 		}
 		rl.mu.Lock()
 		if rl.entries == nil {
@@ -60,7 +60,7 @@ func (rl *rowLockTable) acquire(
 		if exclusive {
 			if entry.exclusive == owner {
 				rl.mu.Unlock()
-				return true, waited, nil
+				return true, waited, false, nil
 			}
 			canAcquire := entry.exclusive == nil &&
 				(len(entry.shared) == 0 || (len(entry.shared) == 1 && entry.shared[0] == owner))
@@ -72,29 +72,29 @@ func (rl *rowLockTable) acquire(
 					owner.rowLocks = append(owner.rowLocks, key)
 				}
 				rl.mu.Unlock()
-				return true, waited, nil
+				return true, waited, true, nil
 			}
 		} else {
 			if entry.exclusive == owner || containsTx(entry.shared, owner) {
 				rl.mu.Unlock()
-				return true, waited, nil
+				return true, waited, false, nil
 			}
 			if entry.exclusive == nil {
 				entry.shared = append(entry.shared, owner)
 				owner.rowLocks = append(owner.rowLocks, key)
 				rl.mu.Unlock()
-				return true, waited, nil
+				return true, waited, true, nil
 			}
 		}
 
 		// Lock conflict with another active transaction.
 		if noWait {
 			rl.mu.Unlock()
-			return false, waited, &LockNotAvailableError{Table: table}
+			return false, waited, false, &LockNotAvailableError{Table: table}
 		}
 		if skipLocked {
 			rl.mu.Unlock()
-			return false, waited, nil
+			return false, waited, false, nil
 		}
 		if entry.waitCh == nil {
 			entry.waitCh = make(chan struct{})
@@ -106,7 +106,7 @@ func (rl *rowLockTable) acquire(
 		case <-ch:
 			waited = true
 		case <-ctx.Done():
-			return false, waited, ctx.Err()
+			return false, waited, false, ctx.Err()
 		}
 	}
 }
@@ -222,6 +222,11 @@ func indexOfTx(list []*tx, target *tx) int {
 }
 
 const maxRowLockReadCommittedRetries = 64
+
+// rowLockBeforeAcquireHook is nil in production; white-box tests set it to
+// deterministically interleave concurrent commits between statement snapshot
+// capture (beginQueryStatement) and rowLocks.acquire.
+var rowLockBeforeAcquireHook func(table string, attempt int, candidatePKs []string)
 
 func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 	sel := s.tree.Select
@@ -355,10 +360,14 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				return nil, err
 			}
 
+			if hook := rowLockBeforeAcquireHook; hook != nil {
+				hook(tableName, attempt, candidatePKs)
+			}
+
 			if sel.SkipLocked {
 				lockedPKs := make([]string, 0, len(candidatePKs))
 				for _, pk := range candidatePKs {
-					acquired, _, acqErr := s.conn.db.rowLocks.acquire(
+					acquired, _, _, acqErr := s.conn.db.rowLocks.acquire(
 						ctx, owner, tableName, pk, exclusive, false, true,
 					)
 					if acqErr != nil {
@@ -403,6 +412,21 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 						}
 						state = s.conn.tx.tables[tableName]
 						refreshed = true
+					}
+				} else if state.conflicts != nil && len(lockedPKs) > 0 {
+					// Under REPEATABLE READ / SERIALIZABLE, if a concurrent
+					// transaction modified any of the locked rows after our
+					// snapshot began, report a serialization conflict instead
+					// of returning a stale row version.
+					s.conn.db.mu.RLock()
+					_, _, conflict := state.conflicts.conflict(state.conflictRevision, lockedPKs)
+					s.conn.db.mu.RUnlock()
+					if conflict {
+						s.conn.db.rowLocks.releaseFrom(owner, lockMark)
+						return nil, fmt.Errorf(
+							"%w: could not serialize access due to concurrent update on %q",
+							ErrTransactionConflict, tableName,
+						)
 					}
 				}
 				var (
@@ -482,8 +506,9 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 
 			// Blocking or NOWAIT lock acquisition.
 			anyWaited := false
+			anyTransitioned := false
 			for _, pk := range candidatePKs {
-				_, waited, acqErr := s.conn.db.rowLocks.acquire(
+				_, waited, transitioned, acqErr := s.conn.db.rowLocks.acquire(
 					ctx, owner, tableName, pk, exclusive, sel.NoWait, false,
 				)
 				if acqErr != nil {
@@ -493,28 +518,40 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				if waited {
 					anyWaited = true
 				}
+				if transitioned {
+					anyTransitioned = true
+				}
 			}
-			if anyWaited {
-				if s.conn.tx.isolation == IsolationReadCommitted {
-					// Re-evaluate against a fresh Read Committed snapshot so any
-					// committed updates from the transaction we waited on are visible.
+			if s.conn.tx.isolation == IsolationReadCommitted {
+				// Even if lock acquisition did not block (waited == false), a
+				// concurrent transaction may have committed and released its
+				// row lock between snapRev (before beginQueryStatement) and
+				// acquire(). Re-evaluate against a fresh Read Committed
+				// snapshot while holding our row locks so we never return a
+				// stale row version.
+				changed := anyWaited
+				if !changed && (attempt == 0 || anyTransitioned) && state.incarnation != nil && len(candidatePKs) > 0 {
+					s.conn.db.mu.RLock()
+					changed = state.incarnation.conflicts.changedSince(snapRev)
+					s.conn.db.mu.RUnlock()
+				}
+				if changed {
 					continue
 				}
+			} else if state.conflicts != nil && len(candidatePKs) > 0 {
 				// Under REPEATABLE READ / SERIALIZABLE, if a concurrent
 				// transaction modified any of the locked rows after our snapshot
-				// began, report a serialization conflict instead of returning a
-				// stale row version.
-				if state.conflicts != nil && len(candidatePKs) > 0 {
-					s.conn.db.mu.RLock()
-					_, _, conflict := state.conflicts.conflict(state.conflictRevision, candidatePKs)
-					s.conn.db.mu.RUnlock()
-					if conflict {
-						s.conn.db.rowLocks.releaseFrom(owner, lockMark)
-						return nil, fmt.Errorf(
-							"%w: could not serialize access due to concurrent update on %q",
-							ErrTransactionConflict, tableName,
-						)
-					}
+				// began (whether or not lock acquisition blocked), report a
+				// serialization conflict instead of returning a stale row version.
+				s.conn.db.mu.RLock()
+				_, _, conflict := state.conflicts.conflict(state.conflictRevision, candidatePKs)
+				s.conn.db.mu.RUnlock()
+				if conflict {
+					s.conn.db.rowLocks.releaseFrom(owner, lockMark)
+					return nil, fmt.Errorf(
+						"%w: could not serialize access due to concurrent update on %q",
+						ErrTransactionConflict, tableName,
+					)
 				}
 			}
 
@@ -591,7 +628,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 		if sel.SkipLocked {
 			lockedPKs := make([]string, 0, len(candidatePKs))
 			for _, pk := range candidatePKs {
-				acquired, _, acqErr := s.conn.db.rowLocks.acquire(
+				acquired, _, _, acqErr := s.conn.db.rowLocks.acquire(
 					ctx, owner, tableName, pk, exclusive, false, true,
 				)
 				if acqErr != nil {
@@ -640,7 +677,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 
 		anyWaited := false
 		for _, pk := range candidatePKs {
-			_, waited, acqErr := s.conn.db.rowLocks.acquire(
+			_, waited, _, acqErr := s.conn.db.rowLocks.acquire(
 				ctx, owner, tableName, pk, exclusive, sel.NoWait, false,
 			)
 			if acqErr != nil {
