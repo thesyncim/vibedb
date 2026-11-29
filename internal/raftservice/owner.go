@@ -1320,7 +1320,7 @@ func (collector *proposalIngressCollector) drain(
 			switch {
 			case collector.accepts(next):
 				collector.append(next)
-			case next.kind == requestInbound || readIngressCandidate(next):
+			case next.kind == requestInbound || next.kind == requestReadAuthorityValidate || readIngressCandidate(next):
 				if err := handleIndependent(next); err != nil {
 					if errors.Is(err, errOwnerReadDeferred) {
 						// The callback deliberately retained this exact read and
@@ -1386,9 +1386,63 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		asyncHost = host
 		asyncNotify = host.AsyncNotify()
 	}
-	var concurrentProposalsUntil time.Time
-	var lastCoalescedWave int
-	var proposalCoalesceTimer *time.Timer
+	type proposalWaveGroupState struct {
+		concurrentUntil     time.Time
+		maxConcurrent       int
+		inFlight            int
+		consecutiveTimeouts int
+	}
+	var lastWaveGroup raftmember.GroupKey
+	var lastWaveState *proposalWaveGroupState
+	var waveStates map[raftmember.GroupKey]*proposalWaveGroupState
+	waveStateFor := func(group raftmember.GroupKey) *proposalWaveGroupState {
+		if lastWaveState != nil && lastWaveGroup == group {
+			return lastWaveState
+		}
+		if waveStates == nil {
+			waveStates = make(map[raftmember.GroupKey]*proposalWaveGroupState, 4)
+		}
+		state := waveStates[group]
+		if state == nil {
+			state = &proposalWaveGroupState{}
+			waveStates[group] = state
+		}
+		lastWaveGroup = group
+		lastWaveState = state
+		return state
+	}
+	var proposalWaveTimer *time.Timer
+	var proposalWaveTimerC <-chan time.Time
+	var proposalWaveDeadline time.Time
+	stopProposalWaveTimer := func() {
+		proposalWaveDeadline = time.Time{}
+		if proposalWaveTimer != nil && proposalWaveTimerC != nil {
+			if !proposalWaveTimer.Stop() {
+				select {
+				case <-proposalWaveTimer.C:
+				default:
+				}
+			}
+			proposalWaveTimerC = nil
+		}
+	}
+	armProposalWaveTimer := func(d time.Duration) {
+		now := time.Now()
+		newDeadline := now.Add(d)
+		if proposalWaveTimerC != nil {
+			if !proposalWaveDeadline.IsZero() && !newDeadline.Before(proposalWaveDeadline) {
+				return
+			}
+			stopProposalWaveTimer()
+		}
+		proposalWaveDeadline = newDeadline
+		if proposalWaveTimer == nil {
+			proposalWaveTimer = time.NewTimer(d)
+		} else {
+			proposalWaveTimer.Reset(d)
+		}
+		proposalWaveTimerC = proposalWaveTimer.C
+	}
 	var concurrentReadsUntil time.Time
 	var lastReadWaveSize int
 	var lastWaveUsedReadIndex bool
@@ -1421,8 +1475,8 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		readWaveTimerC = readWaveTimer.C
 	}
 	defer func() {
-		if proposalCoalesceTimer != nil {
-			proposalCoalesceTimer.Stop()
+		if proposalWaveTimer != nil {
+			proposalWaveTimer.Stop()
 		}
 		if readWaveTimer != nil {
 			readWaveTimer.Stop()
@@ -1442,6 +1496,9 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			return nil
 		}
 		owner.release(request.bytes)
+		if request.kind == requestProposal && err == nil {
+			waveStateFor(request.group).inFlight++
+		}
 		if request.async && err != nil {
 			return err
 		}
@@ -1467,6 +1524,194 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		}
 		collector.reset()
 		return nil
+	}
+	// evaluateProposalWave decides whether the buffered proposal wave in
+	// collector should flush immediately or stay open (non-blocking) for more
+	// concurrent clients to join. Single-client traffic (pending < 2 and
+	// state.concurrentUntil zero) always flushes immediately with zero wait.
+	evaluateProposalWave := func(now time.Time) bool {
+		if !collector.active() {
+			return false
+		}
+		state := waveStateFor(collector.group)
+		queued := len(collector.requests)
+		// On a single-group lane, owner.pendingProposalCount is exact for this
+		// group and captures concurrent callers that have already reserved
+		// pending budget before their ingress send completes. On a multi-group
+		// lane, isolate each group using its own queued + inFlight count so
+		// activity or stalls on Group A never delay Group B.
+		pending := queued + state.inFlight
+		if len(owner.members) <= 1 {
+			if ownerPending := int(owner.pendingProposalCount.Load()); ownerPending > pending {
+				pending = ownerPending
+			}
+		}
+		if queued >= 2 || pending >= 2 {
+			state.concurrentUntil = now.Add(20 * time.Millisecond)
+			if pending > state.maxConcurrent {
+				state.maxConcurrent = pending
+			}
+			if queued > state.maxConcurrent {
+				state.maxConcurrent = queued
+			}
+		}
+		if collector.full() || ingressBarrierPending || asyncNotify == nil || state.concurrentUntil.IsZero() {
+			return true
+		}
+		if now.After(state.concurrentUntil) {
+			state.concurrentUntil = time.Time{}
+			state.maxConcurrent = 0
+			state.consecutiveTimeouts = 0
+			return true
+		}
+		target := state.maxConcurrent
+		if pending > target {
+			target = pending
+		}
+		if target > cap(collector.requests) {
+			target = cap(collector.requests)
+		}
+		if target < 2 || queued >= target {
+			return true
+		}
+		inFlight := state.inFlight
+		if len(owner.members) <= 1 {
+			ownerInFlight := int(owner.pendingProposalCount.Load()) - queued
+			if ownerInFlight <= 0 {
+				state.inFlight = 0
+				inFlight = 0
+			} else if ownerInFlight < inFlight {
+				inFlight = ownerInFlight
+			}
+		} else if inFlight > 0 && owner.registry != nil && !owner.registry.GroupHasPendingProposals(collector.group) {
+			state.inFlight = 0
+			inFlight = 0
+		}
+		if inFlight > 0 {
+			// A prior wave for this group is still replicating/fsyncing in
+			// Raft. Keep this wave open non-blockingly so Host can commit/apply
+			// the prior wave and its clients can return and merge into one full
+			// wave.
+			armProposalWaveTimer(20 * time.Millisecond)
+		} else {
+			// Nothing is in-flight in Raft for this group; wait up to 450us
+			// non-blockingly for the remaining active clients to finish their
+			// RPC/pgwire turn.
+			armProposalWaveTimer(450 * time.Microsecond)
+		}
+		return false
+	}
+	// flushProposalWave flushes the currently collected proposal prefix.
+	// drainIngress must be false whenever the caller already holds a dequeued
+	// request or ordering barrier from owner.ingress; draining past a held
+	// request would reorder later ingress ahead of it or overwrite
+	// ingressBarrier.
+	flushProposalWave := func(timedOut, drainIngress bool) error {
+		stopProposalWaveTimer()
+		if !collector.active() {
+			return nil
+		}
+		var barrier ownerRequest
+		barrierPresent := false
+		var drainErr error
+		if drainIngress && !ingressBarrierPending && !collector.full() {
+			barrier, barrierPresent, drainErr = collector.drain(owner.ingress, handleRequest)
+		}
+		if drainErr != nil && !errors.Is(drainErr, errOwnerReadDeferred) {
+			failCollected(errors.Join(ErrOwnerClosed, drainErr))
+			return drainErr
+		}
+		if errors.Is(drainErr, errOwnerReadDeferred) {
+			deferredReads.retain(barrier)
+		}
+		group := collector.group
+		state := waveStateFor(group)
+		n := len(collector.requests)
+		if n > state.maxConcurrent {
+			state.maxConcurrent = n
+		}
+		if timedOut {
+			if state.inFlight == 0 {
+				state.consecutiveTimeouts++
+				if state.consecutiveTimeouts >= 3 && n < state.maxConcurrent {
+					state.maxConcurrent = n
+					state.consecutiveTimeouts = 0
+					if n <= 1 && (len(owner.members) > 1 || owner.pendingProposalCount.Load() <= 1) {
+						state.concurrentUntil = time.Time{}
+						state.maxConcurrent = 0
+					}
+				}
+			}
+		} else {
+			state.consecutiveTimeouts = 0
+		}
+		if err := flushCollected(); err != nil {
+			return err
+		}
+		if errors.Is(drainErr, errOwnerReadDeferred) {
+			return nil
+		}
+		if barrierPresent {
+			if barrier.kind == requestProposal && proposalIngressCandidate(barrier) {
+				collector.start(barrier)
+			} else if barrier.kind == requestProposal || leaderTransferRequest(barrier) {
+				if err := handleRequest(barrier); err != nil {
+					return err
+				}
+			} else {
+				ingressBarrier, ingressBarrierPending = barrier, true
+			}
+		}
+		return nil
+	}
+	ingestProposal := func(request ownerRequest) error {
+		for {
+			if !proposalIngressCandidate(request) {
+				if collector.active() {
+					if err := flushProposalWave(false, false); err != nil {
+						return err
+					}
+				}
+				return handleRequest(request)
+			}
+			if collector.active() && !collector.accepts(request) {
+				if err := flushProposalWave(false, false); err != nil {
+					return err
+				}
+			}
+			if collector.active() {
+				collector.append(request)
+			} else {
+				collector.start(request)
+			}
+			barrier, barrierPresent, drainErr := collector.drain(owner.ingress, handleRequest)
+			if drainErr != nil && !errors.Is(drainErr, errOwnerReadDeferred) {
+				failCollected(errors.Join(ErrOwnerClosed, drainErr))
+				return drainErr
+			}
+			if errors.Is(drainErr, errOwnerReadDeferred) {
+				deferredReads.retain(barrier)
+				return flushProposalWave(false, false)
+			}
+			if barrierPresent {
+				if err := flushProposalWave(false, false); err != nil {
+					return err
+				}
+				if barrier.kind == requestProposal {
+					request = barrier
+					continue
+				}
+				if leaderTransferRequest(barrier) {
+					return handleRequest(barrier)
+				}
+				ingressBarrier, ingressBarrierPending = barrier, true
+				return nil
+			}
+			if evaluateProposalWave(time.Now()) {
+				return flushProposalWave(false, false)
+			}
+			return nil
+		}
 	}
 	// admitIngressTurn performs one nonblocking, bounded admission quantum after
 	// Host admits a proposal prefix or reaches its progress quantum. It exposes
@@ -1496,6 +1741,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				return handleRequest(request)
 			}
 			if request.kind != requestProposal {
+				if collector.active() {
+					if err := flushProposalWave(false, false); err != nil {
+						return err
+					}
+				}
 				// Retain the first control request as an exact ordering barrier
 				// until Host has drained Ready;
 				// campaign, membership, and schema controls must not be attempted
@@ -1503,141 +1753,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				ingressBarrier, ingressBarrierPending = request, true
 				return nil
 			}
-			if !proposalIngressCandidate(request) {
-				// An ordinary proposal that is too large for this coalescing turn
-				// still belongs to the bounded Host proposal queue. It is not a
-				// control barrier merely because it cannot share the prefix.
-				return handleRequest(request)
-			}
-			collector.start(request)
-			barrier, barrierPresent, drainErr := collector.drain(owner.ingress, handleRequest)
-			if len(collector.requests) >= 2 || owner.pendingProposalCount.Load() >= 2 {
-				concurrentProposalsUntil = time.Now().Add(20 * time.Millisecond)
-			}
-			if drainErr == nil && !barrierPresent && asyncNotify != nil &&
-				!concurrentProposalsUntil.IsZero() && !collector.full() {
-				now := time.Now()
-				if now.Before(concurrentProposalsUntil) {
-					target := lastCoalescedWave
-					if target > 0 {
-						if pending := int(owner.pendingProposalCount.Load()); pending > target {
-							target = pending
-						}
-					}
-					timedOut := false
-					if target == 0 || len(collector.requests) < target {
-						deadline := now.Add(180 * time.Microsecond)
-						for !collector.full() && !barrierPresent && drainErr == nil &&
-							(target == 0 || len(collector.requests) < target) {
-							remaining := deadline.Sub(time.Now())
-							if remaining <= 0 {
-								break
-							}
-							if proposalCoalesceTimer == nil {
-								proposalCoalesceTimer = time.NewTimer(remaining)
-							} else {
-								proposalCoalesceTimer.Reset(remaining)
-							}
-							select {
-							case next, open := <-owner.ingress:
-								if !proposalCoalesceTimer.Stop() {
-									select {
-									case <-proposalCoalesceTimer.C:
-									default:
-									}
-								}
-								if !open {
-									deadline = time.Time{}
-									break
-								}
-								switch {
-								case collector.accepts(next):
-									collector.append(next)
-									b, bp, de := collector.drain(owner.ingress, handleRequest)
-									if bp {
-										barrier, barrierPresent = b, true
-									}
-									if de != nil {
-										drainErr = de
-									}
-								case next.kind == requestInbound || readIngressCandidate(next):
-									if err := handleRequest(next); err != nil {
-										if errors.Is(err, errOwnerReadDeferred) {
-											barrier, barrierPresent, drainErr = next, true, err
-										} else {
-											drainErr = err
-										}
-									}
-								default:
-									barrier, barrierPresent = next, true
-								}
-							case _, ok := <-asyncNotify:
-								if !proposalCoalesceTimer.Stop() {
-									select {
-									case <-proposalCoalesceTimer.C:
-									default:
-									}
-								}
-								if !ok {
-									asyncNotify = nil
-									asyncHost = nil
-								} else {
-									asyncHost.WakePipelined()
-								}
-								deadline = time.Time{}
-							case <-ctx.Done():
-								if !proposalCoalesceTimer.Stop() {
-									select {
-									case <-proposalCoalesceTimer.C:
-									default:
-									}
-								}
-								deadline = time.Time{}
-							case <-proposalCoalesceTimer.C:
-								timedOut = true
-								deadline = time.Time{}
-							}
-						}
-					}
-					if len(collector.requests) > lastCoalescedWave ||
-						(timedOut && len(collector.requests) >= 2) {
-						lastCoalescedWave = len(collector.requests)
-					}
-				} else {
-					concurrentProposalsUntil = time.Time{}
-					lastCoalescedWave = 0
-				}
-			}
-			if drainErr != nil && !errors.Is(drainErr, errOwnerReadDeferred) {
-				failCollected(errors.Join(ErrOwnerClosed, drainErr))
-				return drainErr
-			}
-			if errors.Is(drainErr, errOwnerReadDeferred) {
-				deferredReads.retain(barrier)
-			}
-			if err := flushCollected(); err != nil {
-				return err
-			}
-			if errors.Is(drainErr, errOwnerReadDeferred) {
-				return nil
-			}
-			if barrierPresent {
-				if barrier.kind == requestProposal {
-					// Host enqueue is a bounded per-group queue admission. An
-					// ordinary proposal does not need the global Ready drain that
-					// protects controls, and retaining it here prevents unrelated
-					// groups from sharing the next append wave.
-					if err := handleRequest(barrier); err != nil {
-						return err
-					}
-				} else if leaderTransferRequest(barrier) {
-					if err := handleRequest(barrier); err != nil {
-						return err
-					}
-				} else {
-					ingressBarrier, ingressBarrierPending = barrier, true
-				}
-			}
+			return ingestProposal(request)
 		default:
 		}
 		return nil
@@ -1721,8 +1837,12 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			owner.releaseBatch(releasedItems, releasedBytes)
 		}
 		if hasTrailing {
-			if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
-				trailing.kind == requestProposal || leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
+			if trailing.kind == requestProposal {
+				if err := ingestProposal(trailing); err != nil {
+					return err
+				}
+			} else if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
+				leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
 				if err := handleRequest(trailing); err != nil {
 					if errors.Is(err, errOwnerReadDeferred) {
 						deferredReads.retain(trailing)
@@ -1731,6 +1851,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 					return err
 				}
 			} else {
+				if collector.active() {
+					if err := flushProposalWave(false, false); err != nil {
+						return err
+					}
+				}
 				ingressBarrier, ingressBarrierPending = trailing, true
 			}
 		}
@@ -1905,10 +2030,39 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				if progress.CommitAdvancements > 0 || progress.AppliedCount > 0 {
 					owner.maybeEmitClosedTimestamp(progress.Group)
 				}
+				if progress.AppliedCount > 0 {
+					state := waveStateFor(progress.Group)
+					if progress.AppliedCount >= state.inFlight {
+						state.inFlight = 0
+					} else {
+						state.inFlight -= progress.AppliedCount
+					}
+					if collector.active() && collector.group == progress.Group && evaluateProposalWave(time.Now()) {
+						if err := flushProposalWave(false, true); err != nil {
+							return owner.stop(err)
+						}
+					}
+				}
 				if progress.Kind == multiraft.ProgressProposal {
 					if err := admitIngressTurn(); err != nil {
 						return owner.stop(err)
 					}
+				}
+				continue
+			}
+		}
+
+		if collector.active() {
+			now := time.Now()
+			if !proposalWaveDeadline.IsZero() && !now.Before(proposalWaveDeadline) {
+				if err := flushProposalWave(true, true); err != nil {
+					return owner.stop(err)
+				}
+				continue
+			}
+			if evaluateProposalWave(now) {
+				if err := flushProposalWave(false, true); err != nil {
+					return owner.stop(err)
 				}
 				continue
 			}
@@ -1933,6 +2087,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		}
 
 		if ingressBarrierPending {
+			if collector.active() {
+				if err := flushProposalWave(false, false); err != nil {
+					return owner.stop(err)
+				}
+			}
 			if len(pendingReadWave) > 0 {
 				if err := flushReadWave(); err != nil {
 					return owner.stop(err)
@@ -1956,6 +2115,15 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		select {
 		case <-ctx.Done():
 			return owner.stop(context.Cause(ctx))
+		case <-proposalWaveTimerC:
+			proposalWaveTimerC = nil
+			proposalWaveDeadline = time.Time{}
+			readyBlocked = false
+			retryDeferredReads = true
+			if err := flushProposalWave(true, true); err != nil {
+				return owner.stop(err)
+			}
+			continue
 		case <-readWaveTimerC:
 			readWaveTimerC = nil
 			readyBlocked = false
@@ -2056,8 +2224,12 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 						}
 					}
 					if hasTrailing {
-						if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
-							trailing.kind == requestProposal || leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
+						if trailing.kind == requestProposal {
+							if err := ingestProposal(trailing); err != nil {
+								return owner.stop(err)
+							}
+						} else if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
+							leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
 							if err := handleRequest(trailing); err != nil {
 								if errors.Is(err, errOwnerReadDeferred) {
 									deferredReads.retain(trailing)
@@ -2066,6 +2238,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 								return owner.stop(err)
 							}
 						} else {
+							if collector.active() {
+								if err := flushProposalWave(false, false); err != nil {
+									return owner.stop(err)
+								}
+							}
 							ingressBarrier, ingressBarrierPending = trailing, true
 						}
 					}
@@ -2116,11 +2293,20 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 									return owner.stop(err)
 								}
 							}
-							if next.kind == requestProposal || leaderTransferRequest(next) {
+							if next.kind == requestProposal {
+								if err := ingestProposal(next); err != nil {
+									return owner.stop(err)
+								}
+							} else if leaderTransferRequest(next) {
 								if err := handleRequest(next); err != nil {
 									return owner.stop(err)
 								}
 							} else {
+								if collector.active() {
+									if err := flushProposalWave(false, false); err != nil {
+										return owner.stop(err)
+									}
+								}
 								ingressBarrier, ingressBarrierPending = next, true
 							}
 						default:
@@ -2131,6 +2317,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 						owner.releaseBatch(releasedItems, releasedBytes)
 					}
 					continue
+				}
+				if collector.active() {
+					if err := flushProposalWave(false, false); err != nil {
+						return owner.stop(err)
+					}
 				}
 				if len(pendingReadWave) > 0 {
 					if err := flushReadWave(); err != nil {
@@ -2151,129 +2342,8 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 					return owner.stop(err)
 				}
 			}
-			collector.start(request)
-			barrier, barrierPresent, drainErr := collector.drain(owner.ingress, handleRequest)
-			if len(collector.requests) >= 2 || owner.pendingProposalCount.Load() >= 2 {
-				concurrentProposalsUntil = time.Now().Add(20 * time.Millisecond)
-			}
-			if drainErr == nil && !barrierPresent && asyncNotify != nil &&
-				!concurrentProposalsUntil.IsZero() && !collector.full() {
-				now := time.Now()
-				if now.Before(concurrentProposalsUntil) {
-					target := lastCoalescedWave
-					if target > 0 {
-						if pending := int(owner.pendingProposalCount.Load()); pending > target {
-							target = pending
-						}
-					}
-					timedOut := false
-					if target == 0 || len(collector.requests) < target {
-						deadline := now.Add(180 * time.Microsecond)
-						for !collector.full() && !barrierPresent && drainErr == nil &&
-							(target == 0 || len(collector.requests) < target) {
-							remaining := deadline.Sub(time.Now())
-							if remaining <= 0 {
-								break
-							}
-							if proposalCoalesceTimer == nil {
-								proposalCoalesceTimer = time.NewTimer(remaining)
-							} else {
-								proposalCoalesceTimer.Reset(remaining)
-							}
-							select {
-							case next, open := <-owner.ingress:
-								if !proposalCoalesceTimer.Stop() {
-									select {
-									case <-proposalCoalesceTimer.C:
-									default:
-									}
-								}
-								if !open {
-									deadline = time.Time{}
-									break
-								}
-								switch {
-								case collector.accepts(next):
-									collector.append(next)
-									b, bp, de := collector.drain(owner.ingress, handleRequest)
-									if bp {
-										barrier, barrierPresent = b, true
-									}
-									if de != nil {
-										drainErr = de
-									}
-								case next.kind == requestInbound || readIngressCandidate(next):
-									if err := handleRequest(next); err != nil {
-										if errors.Is(err, errOwnerReadDeferred) {
-											barrier, barrierPresent, drainErr = next, true, err
-										} else {
-											drainErr = err
-										}
-									}
-								default:
-									barrier, barrierPresent = next, true
-								}
-							case _, ok := <-asyncNotify:
-								if !proposalCoalesceTimer.Stop() {
-									select {
-									case <-proposalCoalesceTimer.C:
-									default:
-									}
-								}
-								if !ok {
-									asyncNotify = nil
-									asyncHost = nil
-								} else {
-									asyncHost.WakePipelined()
-								}
-								deadline = time.Time{}
-							case <-ctx.Done():
-								if !proposalCoalesceTimer.Stop() {
-									select {
-									case <-proposalCoalesceTimer.C:
-									default:
-									}
-								}
-								deadline = time.Time{}
-							case <-proposalCoalesceTimer.C:
-								timedOut = true
-								deadline = time.Time{}
-							}
-						}
-					}
-					if len(collector.requests) > lastCoalescedWave ||
-						(timedOut && len(collector.requests) >= 2) {
-						lastCoalescedWave = len(collector.requests)
-					}
-				} else {
-					concurrentProposalsUntil = time.Time{}
-					lastCoalescedWave = 0
-				}
-			}
-			if drainErr != nil && !errors.Is(drainErr, errOwnerReadDeferred) {
-				failCollected(errors.Join(ErrOwnerClosed, drainErr))
-				return owner.stop(drainErr)
-			}
-			if errors.Is(drainErr, errOwnerReadDeferred) {
-				// drain removed this read from ingress. Record its ownership before
-				// flushing the earlier proposal prefix so every terminal exit can
-				// settle its delivery and release its ingress charge exactly once.
-				deferredReads.retain(barrier)
-			}
-			if err := flushCollected(); err != nil {
+			if err := ingestProposal(request); err != nil {
 				return owner.stop(err)
-			}
-			if errors.Is(drainErr, errOwnerReadDeferred) {
-				continue
-			}
-			if barrierPresent {
-				if err := handleRequest(barrier); err != nil {
-					if errors.Is(err, errOwnerReadDeferred) {
-						deferredReads.retain(barrier)
-						continue
-					}
-					return owner.stop(err)
-				}
 			}
 		case _, ok := <-owner.pulse:
 			readyBlocked = false
