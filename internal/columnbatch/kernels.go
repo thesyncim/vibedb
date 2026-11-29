@@ -518,8 +518,46 @@ func HashColumn64(col *Column, sel []uint16, hashesOut []uint64) []uint64 {
 		return hashesOut
 
 	case TypeBytes:
-		refs := col.Refs
 		arena := col.Arena
+		if col.HasDict() && len(col.DictRefs) <= 256 {
+			var dictHashes [256]uint64
+			for d, ref := range col.DictRefs {
+				off, length := UnpackRef(ref)
+				dictHashes[d] = xxhash.Sum64(arena[off : off+length])
+			}
+			codes := col.DictCodes
+			if sel == nil {
+				if !hasNulls {
+					for i := 0; i < n; i++ {
+						hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[i]])
+					}
+					return hashesOut
+				}
+				for i := 0; i < n; i++ {
+					if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+						hashesOut[i] = mixHash64(hashesOut[i], hashNull)
+					} else {
+						hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[i]])
+					}
+				}
+				return hashesOut
+			}
+			if !hasNulls {
+				for i, r := range sel {
+					hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[r]])
+				}
+				return hashesOut
+			}
+			for i, r := range sel {
+				if (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+					hashesOut[i] = mixHash64(hashesOut[i], hashNull)
+				} else {
+					hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[r]])
+				}
+			}
+			return hashesOut
+		}
+		refs := col.Refs
 		if sel == nil {
 			for i := 0; i < n; i++ {
 				if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {

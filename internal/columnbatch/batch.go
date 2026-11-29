@@ -126,14 +126,28 @@ type Column struct {
 	I64   []int64   // TypeInt64, TypeDecimal
 	F64   []float64 // TypeFloat64
 	Bools []uint64  // TypeBool (64-row bitset, 1 = true, 0 = false)
-	Refs  []uint64  // TypeBytes: packed (off << 24) | len into Arena
-	Arena []byte    // TypeBytes, TypeDynamic: single flat byte arena
-	Kinds []uint8   // TypeDynamic: DynamicKind per row
-	Words []uint64  // TypeDynamic: inline value or packed Ref per row
+	Refs      []uint64  // TypeBytes: packed (off << 24) | len into Arena
+	Arena     []byte    // TypeBytes, TypeDynamic: single flat byte arena
+	DictRefs  []uint64  // TypeBytes (EncDict/EncConst): unique dictionary entry refs into Arena
+	DictCodes []uint32  // TypeBytes (EncDict/EncConst): per-row dictionary code in [0, len(DictRefs))
+	Kinds     []uint8   // TypeDynamic: DynamicKind per row
+	Words     []uint64  // TypeDynamic: inline value or packed Ref per row
 
 	// hasNulls is true if any bit in Nulls is set. Maintained on write and
 	// recomputable via RefreshNullState.
 	hasNulls bool
+}
+
+// HasDict reports whether c carries a valid per-batch byte dictionary aligned
+// with c.Rows (populated when decoding EncDict or EncConst TypeBytes stripes).
+func (c *Column) HasDict() bool {
+	return c.Type == TypeBytes && len(c.DictRefs) > 0 && len(c.DictCodes) == c.Rows
+}
+
+// DictBytes returns the byte slice for dictionary entry code without allocation.
+func (c *Column) DictBytes(code uint32) []byte {
+	off, length := UnpackRef(c.DictRefs[code])
+	return c.Arena[off : off+length]
 }
 
 // NullWords returns the number of uint64 bitset words required for n rows.
@@ -155,6 +169,8 @@ func (c *Column) Reset() {
 	c.Bools = c.Bools[:0]
 	c.Refs = c.Refs[:0]
 	c.Arena = c.Arena[:0]
+	c.DictRefs = c.DictRefs[:0]
+	c.DictCodes = c.DictCodes[:0]
 	c.Kinds = c.Kinds[:0]
 	c.Words = c.Words[:0]
 }
@@ -540,6 +556,22 @@ func (c *Column) resizeRefs(rows int) {
 		c.Refs = c.Refs[:rows]
 	} else {
 		c.Refs = make([]uint64, rows)
+	}
+}
+
+func (c *Column) resizeDictRefs(n int) {
+	if cap(c.DictRefs) >= n {
+		c.DictRefs = c.DictRefs[:n]
+	} else {
+		c.DictRefs = make([]uint64, n)
+	}
+}
+
+func (c *Column) resizeDictCodes(rows int) {
+	if cap(c.DictCodes) >= rows {
+		c.DictCodes = c.DictCodes[:rows]
+	} else {
+		c.DictCodes = make([]uint32, rows)
 	}
 }
 

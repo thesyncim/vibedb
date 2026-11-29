@@ -207,9 +207,77 @@ type statementScalar struct {
 	// sort only when the executing Workspace names this same plan,
 	// so a restriction can never skip work for a foreign plan.
 	tinTopKPlan *plan
+	// columnarGroupOrderPlan is the plan whose columnar grouped execution
+	// may apply post-aggregation ORDER BY + LIMIT/OFFSET directly during
+	// emission, allowing execute to return the already-ordered Result without
+	// materializing or sorting all groups in executeOrdered.
+	columnarGroupOrderPlan *plan
 	// sequences is borrowed from ExecOptions.Sequences for the duration of
 	// execute and cleared on return.
 	sequences SequenceProvider
+}
+
+// bindColumnarGroupPostOrder attaches a post-aggregation ORDER BY + LIMIT/OFFSET
+// spec to p when the statement's scalar stage is a pure pass-through over p's
+// grouped columns (no WHERE/HAVING scalar predicates, no computed SELECT outputs,
+// no SCORE(), and every ORDER BY term directly references a dependency column).
+func bindColumnarGroupPostOrder(s *Statement, p *plan) {
+	if p != nil {
+		p.groupPostOrder = nil
+		p.groupPostHeaders = nil
+		p.groupPostHasLimit = false
+		p.groupPostLimit = 0
+		p.groupPostOffset = 0
+	}
+	r := s.scalarStatement()
+	if r != nil {
+		r.columnarGroupOrderPlan = nil
+	}
+	if s == nil || p == nil || !p.grouped || len(p.groupCols) == 0 || p.hasLimit ||
+		s.tree == nil || s.tree.Distinct ||
+		r == nil || r.ordered == nil ||
+		r.cardinality || r.groupedCardinality ||
+		r.predicateNodes != 0 || len(r.predRoots) != 0 || r.scoreSlot >= 0 ||
+		r.ordered.having != nil || r.ordered.havingEnd != r.ordered.projectionEnd ||
+		len(r.ordered.order) == 0 {
+		return
+	}
+	if len(r.outputs) != len(p.columns) || len(r.outputs) != len(s.names) {
+		return
+	}
+	for i, root := range r.outputs {
+		if root < 0 || int(root) >= len(r.nodes) {
+			return
+		}
+		n := &r.nodes[root]
+		if n.kind != statementScalarDependency || int(n.dependency) != i {
+			return
+		}
+	}
+	postOrder := make([]planGroupPostOrder, 0, len(r.ordered.order))
+	for _, ord := range r.ordered.order {
+		if ord.root < 0 || int(ord.root) >= len(r.nodes) {
+			return
+		}
+		n := &r.nodes[ord.root]
+		if n.kind != statementScalarDependency {
+			return
+		}
+		colIdx := int(n.dependency)
+		if colIdx < 0 || colIdx >= len(p.columns) {
+			return
+		}
+		postOrder = append(postOrder, planGroupPostOrder{
+			colIdx: colIdx,
+			dir:    sqlOrderDirection(ord.desc, ord.nulls),
+		})
+	}
+	p.groupPostOrder = postOrder
+	p.groupPostHeaders = s.names[:len(r.outputs)]
+	p.groupPostHasLimit = s.hasLimit
+	p.groupPostLimit = s.limit
+	p.groupPostOffset = s.offset
+	r.columnarGroupOrderPlan = p
 }
 
 func (s *Statement) scalarStatement() *statementScalar {
@@ -1684,6 +1752,39 @@ func (r *statementScalar) execute(
 	inputRows := result.RowCount
 	if shapeErr := r.validateResult(result); shapeErr != nil {
 		return Cursor{}, shapeErr
+	}
+	// Fast path: columnar grouped execution already projected, ordered, and
+	// applied OFFSET/LIMIT directly during group emission (e.g. bounded Top-K
+	// heap over dense/sparse/general groups).
+	if r.columnarGroupOrderPlan != nil &&
+		exec.Workspace.columnarGroupOrdered &&
+		exec.Workspace.columnarGroupOrderedPlan == r.columnarGroupOrderPlan {
+		exec.Workspace.columnarGroupOrdered = false
+		exec.Workspace.columnarGroupOrderedPlan = nil
+		if err := cancellationError(options.Cancel); err != nil {
+			result.abortResult()
+			return Cursor{}, err
+		}
+		rowLimit, byteLimit, budgetErr := normalizeResultBudget(options)
+		if budgetErr != nil {
+			result.abortResult()
+			return Cursor{}, budgetErr
+		}
+		if rowLimit >= 0 && result.RowCount > rowLimit {
+			result.abortResult()
+			return Cursor{}, &ResultBudgetError{
+				Rows:     result.RowCount,
+				RowLimit: rowLimit,
+			}
+		}
+		if byteLimit >= 0 && result.resultBytesUsed > byteLimit {
+			result.abortResult()
+			return Cursor{}, &ResultBudgetError{
+				Bytes:     result.resultBytesUsed,
+				ByteLimit: byteLimit,
+			}
+		}
+		return Cursor{st: s, res: result, cur: -1, left: -1}, nil
 	}
 	// Borrow this execution's ==> query and statistics for SCORE(). The core
 	// scan bound its match slots before the scalar stage runs; statements

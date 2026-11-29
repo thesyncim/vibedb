@@ -603,6 +603,8 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 		e.Workspace.heapWorkBudget.disable()
 	}
 	e.Workspace.eval.setWork(e.Workspace.activeHeapWorkBudget())
+	e.Workspace.columnarGroupOrdered = false
+	e.Workspace.columnarGroupOrderedPlan = nil
 	if err := e.Workspace.buildCorrelationNeedles(); err != nil {
 		return err
 	}
