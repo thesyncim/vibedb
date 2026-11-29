@@ -73,7 +73,21 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 	}
 
 	for idx, snap := range []Snapshot{snap1, snap2, snap3, snap4} {
-		for _, q := range []string{"luxury", "sapphire", "replaced", "vintage AND watch"} {
+		// 3+ kid and nested booleans sum several kids per document: their
+		// scores must be canonical (query-kid-order folds), independent of
+		// the incremental build's ordinal layout. Every query stays under
+		// the top-K cut, where tie order may legitimately differ between
+		// layouts; the heap keeps slot DocIDs stable, so ranks compare
+		// strictly here.
+		for _, q := range []string{
+			"luxury", "sapphire", "replaced", "vintage AND watch",
+			"luxury OR sapphire OR replaced",
+			"vintage AND watch AND luxury",
+			"luxury OR (ordinary AND replaced)",
+			"(vintage AND watch) OR sapphire OR replaced",
+			"watch AND (luxury OR sapphire) AND NOT vintage",
+			"(luxury^2 OR (sapphire AND watch)^3) OR replaced",
+		} {
 			got, err := c.TinSearch(snap, "/body", q, 50)
 			if err != nil {
 				t.Fatalf("snap%d TinSearch(%q): %v", idx+1, q, err)
@@ -88,6 +102,9 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 				t.Fatalf("snap%d ParseTINQL(%q): %v", idx+1, q, err)
 			}
 			wantScored := freshIx.Score(parsed, 50, nil)
+			if len(wantScored) >= 50 {
+				t.Fatalf("snap%d query %q: %d hits reach the top-K cut; keep parity queries below it", idx+1, q, len(wantScored))
+			}
 			if len(got) != len(wantScored) {
 				t.Fatalf("snap%d query %q: got %d hits, want %d", idx+1, q, len(got), len(wantScored))
 			}

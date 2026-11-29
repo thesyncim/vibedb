@@ -111,7 +111,6 @@ type queryScratch struct {
 	andDL           []float64
 	andPTF          []float64
 	andPDL          []float64
-	andKids         []Query
 	andOther        []DocID
 	andPos          []int
 	andPoss         [][]int
@@ -129,6 +128,12 @@ type queryScratch struct {
 	matchOther      []DocID
 	missSrc         *sealedPostings
 	missBlk         int
+	// Canonical-fold staging for scoreKids: run boundaries (a stack,
+	// nested booleans push above their parent), merge cursors, and the
+	// merged run before it copies back.
+	runEnds  []int
+	runHeads []runHead
+	mergeOut []Scored
 	// Per-query memoized length chunk cache (race-free under RLock).
 	lenCacheOK   bool
 	lenCacheKey  uint32
@@ -161,10 +166,6 @@ func (ix *Index) putQueryScratch(sc *queryScratch) {
 	if len(sc.termLists) > 0 {
 		clear(sc.termLists)
 		sc.termLists = sc.termLists[:0]
-	}
-	if len(sc.andKids) > 0 {
-		clear(sc.andKids)
-		sc.andKids = sc.andKids[:0]
 	}
 	if len(sc.andPoss) > 0 {
 		clear(sc.andPoss)

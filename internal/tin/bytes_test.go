@@ -336,7 +336,7 @@ func TestTransientBytesAgree(t *testing.T) {
 				t.Fatalf("%q doc %d: transient disagrees with index", input, id+1)
 			}
 			gs, ws := ScoreSingleBytes(buf, q, &st, &scratchB), ScoreSingle(text, q, &st, &scratchS)
-			if gs != ws && !scoresClose(gs, ws) {
+			if !scoresExact(gs, ws) {
 				t.Fatalf("%q doc %d: byte score %v, string score %v", input, id+1, gs, ws)
 			}
 		}

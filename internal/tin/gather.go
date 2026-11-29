@@ -118,14 +118,10 @@ func (ix *Index) ScorePinned(q Query, topK int, out []Scored, gs *SegGlobals) ([
 }
 
 // ScorePinnedFull scores q's whole matching set under gs: OpTerm, plus
-// all-term ANDs through the gateless full core. A lone term sums once
-// per document, so the shared-view scores match the single index bit
-// for bit. Conjunctions accumulate shortest-first by the shared df on
-// every shard, the same order the top-K core uses everywhere —
-// deterministic, unlike the single index's mergeScores order, so the
-// two agree to 1 ulp and order identically outside pathological
-// near-ties (see score_and.go). Anything else reports false; a missing
-// list contributes nothing.
+// all-term ANDs through the gateless full core. Both fold kid scores in
+// query-kid order (the canonical score, see scoreIntoWithScratch), so the
+// shared-view scores match the single index bit for bit. Anything else
+// reports false; a missing list contributes nothing.
 func (ix *Index) ScorePinnedFull(q Query, out []Scored, gs *SegGlobals) ([]Scored, bool) {
 	if gs == nil {
 		return out, false

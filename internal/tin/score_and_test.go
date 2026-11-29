@@ -5,20 +5,15 @@ import (
 	"testing"
 )
 
-// scoredRankEqual asserts identical ranking with 1e-12 score agreement:
-// the AND fast path sums kids in deterministic kid order while the old
-// pipeline sums in unstable-sort order, so last-ulp rounding may differ
-// without ever flipping a rank (the kernel differential's own standard).
+// scoredRankEqual asserts identical ranking with bit-identical scores:
+// the AND fast path and the streaming pipeline both fold kids in query
+// order (the canonical score), so nothing may differ, not even an ulp.
 func scoredRankEqual(a, b []Scored) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].Doc != b[i].Doc {
-			return false
-		}
-		rel := math.Abs(a[i].Score-b[i].Score) / (1 + math.Abs(b[i].Score))
-		if rel > 1e-12 {
+		if a[i].Doc != b[i].Doc || math.Float64bits(a[i].Score) != math.Float64bits(b[i].Score) {
 			return false
 		}
 	}
