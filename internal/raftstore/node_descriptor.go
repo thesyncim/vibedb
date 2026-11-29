@@ -92,12 +92,43 @@ func validateGroupDescriptor(descriptor GroupDescriptor, allowZeroKey bool) erro
 	return nil
 }
 
+func makeRetiredGroupDescriptor(logKey uint64, retired GroupDescriptor) GroupDescriptor {
+	var marker [16]byte
+	binary.LittleEndian.PutUint64(marker[:8], retired.LogKey)
+	return GroupDescriptor{
+		LogKey:           logKey,
+		GroupID:          retired.GroupID,
+		ShardIncarnation: marker,
+		StoreID:          retired.StoreID,
+	}
+}
+
+func isRetiredGroupDescriptor(d GroupDescriptor) bool {
+	return d.LogKey != 0 && d.LogKey < nodeDescriptorGroup &&
+		d.TopologyRecoveryEpoch == 0 && d.AllocationGeneration == 0 && d.MemberID == 0 &&
+		d.GroupID != ([16]byte{}) && d.StoreID != ([16]byte{}) &&
+		d.Distribution == "" && d.Shard == "" &&
+		retiredDescriptorLogKey(d) != 0 && retiredDescriptorLogKey(d) < d.LogKey &&
+		allZero(d.ShardIncarnation[8:])
+}
+
+func retiredDescriptorLogKey(d GroupDescriptor) uint64 {
+	return binary.LittleEndian.Uint64(d.ShardIncarnation[:8])
+}
+
+func validateStoredGroupDescriptor(d GroupDescriptor) error {
+	if isRetiredGroupDescriptor(d) {
+		return nil
+	}
+	return validateGroupDescriptor(d, false)
+}
+
 func (d GroupDescriptor) Identity(node NodeIdentity) Identity {
 	return Identity{ClusterID: node.ClusterID, ClusterIncarnation: node.ClusterIncarnation, Distribution: d.Distribution, Shard: d.Shard, AllocationGeneration: d.AllocationGeneration, ShardIncarnation: d.ShardIncarnation, GroupID: d.GroupID, MemberID: d.MemberID, StoreID: d.StoreID}
 }
 
 func appendGroupDescriptor(dst []byte, d GroupDescriptor) ([]byte, error) {
-	if validateGroupDescriptor(d, false) != nil {
+	if validateStoredGroupDescriptor(d) != nil {
 		return dst, ErrInvalid
 	}
 	if nodeDescriptorFixed+len(d.Distribution)+len(d.Shard) > cap(dst)-len(dst) {
@@ -134,7 +165,7 @@ func decodeGroupDescriptor(data []byte) (GroupDescriptor, error) {
 	copy(d.ShardIncarnation[:], data[48:64])
 	copy(d.StoreID[:], data[64:80])
 	d.Distribution, d.Shard = string(data[84:84+dl]), string(data[84+dl:84+dl+sl])
-	if validateGroupDescriptor(d, false) != nil {
+	if validateStoredGroupDescriptor(d) != nil {
 		return GroupDescriptor{}, ErrCorrupt
 	}
 	return d, nil

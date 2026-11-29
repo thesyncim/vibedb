@@ -87,7 +87,7 @@ func descriptorCatalogHeaderValid(header []byte, identity NodeIdentity, logID [1
 func descriptorCatalogPayloadBytes(descriptors []GroupDescriptor) (uint64, error) {
 	var total uint64
 	for i := range descriptors {
-		if descriptors[i].LogKey != uint64(i+1) || validateGroupDescriptor(descriptors[i], false) != nil {
+		if descriptors[i].LogKey != uint64(i+1) || validateStoredGroupDescriptor(descriptors[i]) != nil {
 			return 0, ErrCorrupt
 		}
 		plainBytes := nodeDescriptorFixed + len(descriptors[i].Distribution) + len(descriptors[i].Shard)

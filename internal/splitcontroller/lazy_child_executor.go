@@ -25,10 +25,16 @@ type LazyReplicatedChildExecutorOptions struct {
 	AdoptionCheckpoint ChildAdoptionCheckpoint
 	StaticBootstrap    *pb.Snapshot
 	ArtifactOptions    replicatedstate.SnapshotArtifactOptions
-	WALKey             raftstore.Key
-	WALOptions         raftstore.Options
-	CheckpointBytes    uint64
-	Data               *DynamicSplitData
+
+	NodeStore             *raftstore.NodeStore
+	NodeSequencer         *raftstore.NodeSubmissionSequencer
+	NodeCheckpoints       *raftmember.NodeCheckpointCoordinator
+	NodeCheckpointOptions raftmember.NodeCheckpointOptions
+
+	WALKey          raftstore.Key
+	WALOptions      raftstore.Options
+	CheckpointBytes uint64
+	Data            *DynamicSplitData
 
 	Opener        rafttransport.SnapshotStreamOpener
 	ReadDeadline  rafttransport.DeadlineFunc
@@ -76,9 +82,15 @@ func NewLazyReplicatedChildExecutor(
 	}
 	target, ok := options.Plan.Target(options.Child)
 	if !ok || !targetMatchesPreparedReplica(target, options.Replica) ||
-		options.Replica.WALPath == "" || options.Replica.SQLPath == "" ||
+		(options.NodeStore == nil && options.Replica.WALPath == "") || options.Replica.SQLPath == "" ||
 		options.PlanDigest == ([32]byte{}) ||
 		options.Replica.Apply.Placement.Range != options.Plan.children[options.Child].Range {
+		return nil, ErrRuntimeStore
+	}
+	if options.NodeStore == nil && options.NodeSequencer != nil {
+		return nil, ErrRuntimeStore
+	}
+	if options.NodeStore != nil && options.NodeSequencer != nil && !options.NodeSequencer.Owns(options.NodeStore) {
 		return nil, ErrRuntimeStore
 	}
 	if err := replicatedstate.ValidateSnapshotArtifactOptions(options.ArtifactOptions); err != nil {
@@ -342,8 +354,12 @@ func (executor *LazyReplicatedChildExecutor) open(
 	lifecycle, err := NewLocalChildLifecycle(LocalChildLifecycleOptions{
 		Child: executor.options.Child, Replica: &executor.options.Replica,
 		Stage: stage, Database: database, StaticBootstrap: executor.options.StaticBootstrap,
-		ArtifactOptions: executor.options.ArtifactOptions,
-		WALPath:         executor.options.Replica.WALPath, WALIdentity: executor.options.Replica.WAL,
+		ArtifactOptions:       executor.options.ArtifactOptions,
+		NodeStore:             executor.options.NodeStore,
+		NodeSequencer:         executor.options.NodeSequencer,
+		NodeCheckpoints:       executor.options.NodeCheckpoints,
+		NodeCheckpointOptions: executor.options.NodeCheckpointOptions,
+		WALPath:               executor.options.Replica.WALPath, WALIdentity: executor.options.Replica.WAL,
 		WALKey: executor.options.WALKey, WALOptions: executor.options.WALOptions,
 		TopologyRecoveryEpoch: target.TopologyRecoveryEpoch, Authority: target.Authority,
 		SQL: executor.options.Replica.SQL, Adopter: adopter,

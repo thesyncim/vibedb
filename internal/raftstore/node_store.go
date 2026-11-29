@@ -2,6 +2,7 @@ package raftstore
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -157,6 +158,7 @@ type NodeStore struct {
 	identity                                  NodeIdentity
 	descriptors                               []GroupDescriptor
 	descriptorOrder                           []uint32
+	retiredLogKeys                            map[uint64]struct{}
 	nextLogKey                                uint64
 	key                                       Key
 	bounds                                    nodeStoreBounds
@@ -425,14 +427,25 @@ func OpenNodeStore(dir string, expected NodeIdentity, key Key, options NodeStore
 		store.seriesEntryArena = make([]*pb.Entry, options.MaxSegmentEvents)
 		if err = store.rebuildDescriptors(options.MaxGroups); err == nil {
 			ids := engine.GroupIDs()
-			if len(ids) != len(store.descriptors)+1 || ids[len(ids)-1] != nodeDescriptorGroup {
+			expectedIDs := 0
+			for i := range store.descriptors {
+				if !isRetiredGroupDescriptor(store.descriptors[i]) {
+					expectedIDs++
+				}
+			}
+			if len(ids) != expectedIDs+1 || ids[len(ids)-1] != nodeDescriptorGroup {
 				err = ErrCorrupt
 			} else {
+				cursor := 0
 				for i := range store.descriptors {
-					if ids[i] != uint64(i+1) {
+					if isRetiredGroupDescriptor(store.descriptors[i]) {
+						continue
+					}
+					if ids[cursor] != store.descriptors[i].LogKey {
 						err = ErrCorrupt
 						break
 					}
+					cursor++
 				}
 			}
 			if err == nil {
@@ -1942,6 +1955,9 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 		if existing == request {
 			var predecessor GroupDescriptor
 			for _, retained := range s.descriptors[:existing.LogKey-1] {
+				if isRetiredGroupDescriptor(retained) {
+					continue
+				}
 				if retained.GroupID == existing.GroupID {
 					predecessor = retained
 				}
@@ -1967,6 +1983,9 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 				return GroupIncarnation{}, ErrRetryConflict
 			}
 			for _, retained := range s.descriptors {
+				if isRetiredGroupDescriptor(retained) {
+					continue
+				}
 				if retained.GroupID == descriptor.GroupID &&
 					(retained.MemberID == descriptor.MemberID || retained.StoreID == descriptor.StoreID) {
 					return GroupIncarnation{}, ErrIdentityMismatch
@@ -2104,6 +2123,119 @@ func (s *NodeStore) registerGroupLockedMode(descriptor GroupDescriptor, snapshot
 	return GroupIncarnation{GroupID: descriptor.LogKey, Incarnation: incarnation}, nil
 }
 
+// RetireGroup durably unregisters an active group from the node-wide log and
+// fences its previous log key so no stale runtime incarnation can append to it.
+// It is idempotent: retiring a group that is already retired or not registered
+// returns nil. While a sequencer owns the store, use Submission.PrepareRetireGroup.
+func (s *NodeStore) RetireGroup(groupID [16]byte) error {
+	if s == nil || groupID == ([16]byte{}) {
+		return ErrInvalid
+	}
+	for {
+		s.mu.Lock()
+		if err := s.usable(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if s.sequencer != nil {
+			s.mu.Unlock()
+			return ErrSequencerActive
+		}
+		err := s.retireGroupLocked(groupID)
+		s.mu.Unlock()
+		if !errors.Is(err, ErrDurabilityBackpressure) {
+			return err
+		}
+		if waitErr := s.engine.WaitSeal(); waitErr != nil {
+			return errors.Join(ErrPersistenceUnknown, err, waitErr)
+		}
+		time.Sleep(50 * time.Microsecond)
+	}
+}
+
+func (s *NodeStore) retireGroupSequenced(groupID [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.usable(); err != nil {
+		return err
+	}
+	if s.sequencer == nil {
+		return ErrInvalid
+	}
+	return s.retireGroupLocked(groupID)
+}
+
+func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
+	if groupID == ([16]byte{}) {
+		return ErrInvalid
+	}
+	position, found := slices.BinarySearchFunc(s.descriptorOrder, groupID, func(index uint32, target [16]byte) int {
+		return bytes.Compare(s.descriptors[index].GroupID[:], target[:])
+	})
+	if !found {
+		return nil
+	}
+	existing := s.descriptors[s.descriptorOrder[position]]
+	state, ok := s.engine.Summary(existing.LogKey)
+	if !ok || state.NodeIncarnation == math.MaxUint64 {
+		return ErrCorrupt
+	}
+	if len(s.descriptors) == cap(s.descriptors) || s.nextLogKey == 0 || s.nextLogKey >= nodeDescriptorGroup {
+		return ErrBounds
+	}
+	retiredIncarnation := state.NodeIncarnation + 1
+	tombstone := makeRetiredGroupDescriptor(s.nextLogKey, existing)
+	s.plainArena = s.plainArena[:0]
+	var err error
+	s.plainArena, err = appendGroupDescriptor(s.plainArena, tombstone)
+	if err != nil {
+		return err
+	}
+	s.waveEntryArena[0] = seglog.Entry{Index: tombstone.LogKey, Term: 1, DataOffset: 0, DataBytes: uint64(len(s.plainArena))}
+	s.waveBatches[0] = seglog.ReadyBatch{GroupID: existing.LogKey, BeginIncarnation: retiredIncarnation}
+	s.waveHard[1] = seglog.HardState{Term: 1, Commit: tombstone.LogKey}
+	s.waveBatches[1] = seglog.ReadyBatch{GroupID: nodeDescriptorGroup, Entries: s.waveEntryArena[:1:1], Hard: &s.waveHard[1]}
+	digest := sha256.Sum256(s.plainArena)
+	var waveID seglog.WaveID
+	copy(waveID[:], digest[:16])
+	if err := s.proveNamespace(); err != nil {
+		s.poisonWithStateLock(err)
+		return err
+	}
+	if err = s.packWaveExtents(waveID, 2); err != nil {
+		return err
+	}
+	if err = s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:2], Blob: s.cipherArena}); err != nil {
+		if fatal := s.engine.FatalError(); fatal != nil {
+			s.poisonWithStateLock(fatal)
+			return errors.Join(ErrPersistenceUnknown, err, fatal)
+		}
+		if errors.Is(err, seglog.ErrBackpressure) {
+			return errors.Join(ErrDurabilityBackpressure, err)
+		}
+		return err
+	}
+	if err = s.proveNamespace(); err != nil {
+		s.poisonWithStateLock(err)
+		return errors.Join(ErrPersistenceUnknown, err)
+	}
+	s.stateMu.Lock()
+	s.descriptors = append(s.descriptors, tombstone)
+	s.descriptorOrder = slices.Delete(s.descriptorOrder, position, position+1)
+	if s.retiredLogKeys == nil {
+		s.retiredLogKeys = make(map[uint64]struct{})
+	}
+	s.retiredLogKeys[existing.LogKey] = struct{}{}
+	s.nextLogKey++
+	delete(s.commitHints, existing.LogKey)
+	s.coordinateMu.Lock()
+	delete(s.coordinates, existing.LogKey)
+	s.coordinateMu.Unlock()
+	s.publishCoordinatesLocked(nodeDescriptorGroup, nil, nil)
+	s.stateMu.Unlock()
+	return nil
+}
+
 func nodeWaveID(ready []NodeReady) seglog.WaveID {
 	var canonical [MaxPersistGroupBatches * 24]byte
 	for i, item := range ready {
@@ -2139,7 +2271,14 @@ func (s *NodeStore) GroupDescriptors() ([]GroupDescriptor, error) {
 	if err := s.usableReadLocked(); err != nil {
 		return nil, err
 	}
-	return slices.Clone(s.descriptors), nil
+	active := make([]GroupDescriptor, 0, len(s.descriptorOrder))
+	for _, index := range s.descriptorOrder {
+		active = append(active, s.descriptors[index])
+	}
+	slices.SortFunc(active, func(a, b GroupDescriptor) int {
+		return cmp.Compare(a.LogKey, b.LogKey)
+	})
+	return active, nil
 }
 
 func (s *NodeStore) SetDataSyncForTesting(sync func(*os.File) error) {
@@ -2150,7 +2289,13 @@ func (s *NodeStore) descriptorForLogKey(group uint64) (GroupDescriptor, bool) {
 	if group == 0 || group >= s.nextLogKey || group > uint64(len(s.descriptors)) {
 		return GroupDescriptor{}, false
 	}
+	if _, retired := s.retiredLogKeys[group]; retired {
+		return GroupDescriptor{}, false
+	}
 	d := s.descriptors[group-1]
+	if isRetiredGroupDescriptor(d) {
+		return GroupDescriptor{}, false
+	}
 	return d, d.LogKey == group
 }
 
@@ -2296,7 +2441,23 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 	// Every replica keeps its immutable log. The latest authenticated
 	// descriptor for each group is the only current lookup target.
 	order = order[:0]
+	var retiredLogKeys map[uint64]struct{}
 	for index, descriptor := range descriptors {
+		if isRetiredGroupDescriptor(descriptor) {
+			retiredKey := retiredDescriptorLogKey(descriptor)
+			position, found := slices.BinarySearchFunc(order, descriptor.GroupID, func(i uint32, group [16]byte) int {
+				return bytes.Compare(descriptors[i].GroupID[:], group[:])
+			})
+			if !found || descriptors[order[position]].LogKey != retiredKey || descriptors[order[position]].StoreID != descriptor.StoreID {
+				return ErrCorrupt
+			}
+			order = slices.Delete(order, position, position+1)
+			if retiredLogKeys == nil {
+				retiredLogKeys = make(map[uint64]struct{})
+			}
+			retiredLogKeys[retiredKey] = struct{}{}
+			continue
+		}
 		position, found := slices.BinarySearchFunc(order, descriptor.GroupID, func(i uint32, group [16]byte) int {
 			return bytes.Compare(descriptors[i].GroupID[:], group[:])
 		})
@@ -2305,6 +2466,9 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 				return ErrCorrupt
 			}
 			for _, prior := range descriptors[:index] {
+				if isRetiredGroupDescriptor(prior) {
+					continue
+				}
 				if prior.GroupID == descriptor.GroupID && (prior.MemberID == descriptor.MemberID || prior.StoreID == descriptor.StoreID) {
 					return ErrCorrupt
 				}
@@ -2315,7 +2479,7 @@ func (s *NodeStore) rebuildDescriptors(limit int) error {
 		}
 		order[position] = uint32(index)
 	}
-	s.descriptors, s.descriptorOrder, s.nextLogKey = descriptors, order, uint64(len(descriptors))+1
+	s.descriptors, s.descriptorOrder, s.retiredLogKeys, s.nextLogKey = descriptors, order, retiredLogKeys, uint64(len(descriptors))+1
 	return nil
 }
 func (v *GroupView) Persist(batch raftmodel.PersistBatch) error {
