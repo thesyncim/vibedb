@@ -151,7 +151,8 @@ func TestSegmentSparseShipAndQuery(t *testing.T) {
 	}
 	// Open lists never ship: a term left open matches on the sender
 	// and empty on the receiver, by contract.
-	for term, p := range sender.post {
+	for term, idx := range sender.postIdx {
+		p := &sender.postHdrs[idx]
 		if p.sealed != nil {
 			continue
 		}
@@ -308,7 +309,8 @@ func TestLensSection(t *testing.T) {
 func BenchmarkSegmentShip(b *testing.B) {
 	sender := segmentCorpus(b, 8192)
 	var sealedTotal uint64
-	for _, p := range sender.post {
+	for _, idx := range sender.postIdx {
+		p := &sender.postHdrs[idx]
 		if p.sealed != nil {
 			sealedTotal += p.sealed.sealedBytes()
 		}

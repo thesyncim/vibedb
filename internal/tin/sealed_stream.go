@@ -1,6 +1,7 @@
 package tin
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -8,7 +9,6 @@ import (
 	"math"
 	"regexp"
 	"slices"
-	"sort"
 	"sync"
 )
 
@@ -234,9 +234,9 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 	defer ix.mu.RUnlock()
 
 	// Collect sorted posting hashes.
-	termHashes := make([]uint64, 0, len(ix.post))
-	for h, p := range ix.post {
-		if p != nil && p.docCount() > 0 {
+	termHashes := make([]uint64, 0, len(ix.postIdx))
+	for h, idx := range ix.postIdx {
+		if ix.postHdrs[idx].docCount() > 0 {
 			termHashes = append(termHashes, h)
 		}
 	}
@@ -257,7 +257,7 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 	var decIDs [sealedBlockRows]DocID
 
 	for ti, h := range termHashes {
-		p := ix.post[h]
+		p := ix.postingsOf(h)
 		n := p.docCount()
 		nb := (n + sealedBlockRows - 1) / sealedBlockRows
 		hdrs := make([]streamBlockHeader, nb)
@@ -536,11 +536,12 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 	arenaOff := uint32(0)
 	dictBuf = binary.LittleEndian.AppendUint32(dictBuf, 0)
 	for _, h := range dictHashes {
-		arenaOff += uint32(len(ix.dict[h]))
+		arenaOff += ix.dict[h].length
 		dictBuf = binary.LittleEndian.AppendUint32(dictBuf, arenaOff)
 	}
 	for _, h := range dictHashes {
-		dictBuf = append(dictBuf, ix.dict[h]...)
+		sp := ix.dict[h]
+		dictBuf = append(dictBuf, ix.spellArena[sp.off:sp.off+sp.length]...)
 	}
 
 	// Emit header + term directory + term blobs + doc lengths + dictionary + trailing CRC32C.
@@ -901,17 +902,22 @@ func (sr *SealedReader) expandWildcard(folded string) ([]uint64, error) {
 
 func (sr *SealedReader) expandRegexp(re *regexp.Regexp) []uint64 {
 	type matched struct {
-		spell string
-		hash  uint64
+		idx  uint32
+		hash uint64
 	}
-	var hits []matched
+	var hitsBuf [16]matched
+	hits := hitsBuf[:0]
 	for i, h := range sr.dict.Hashes {
 		sp := sr.dict.Arena[sr.dict.Offsets[i]:sr.dict.Offsets[i+1]]
 		if re.Match(sp) && sr.posted(h) {
-			hits = append(hits, matched{spell: string(sp), hash: h})
+			hits = append(hits, matched{idx: uint32(i), hash: h})
 		}
 	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].spell < hits[j].spell })
+	slices.SortFunc(hits, func(a, b matched) int {
+		sa := sr.dict.Arena[sr.dict.Offsets[a.idx]:sr.dict.Offsets[a.idx+1]]
+		sb := sr.dict.Arena[sr.dict.Offsets[b.idx]:sr.dict.Offsets[b.idx+1]]
+		return bytes.Compare(sa, sb)
+	})
 	out := make([]uint64, len(hits))
 	for i, m := range hits {
 		out[i] = m.hash
@@ -923,26 +929,40 @@ func (sr *SealedReader) expandFuzzy(spell string, prefix, dist int) []uint64 {
 	if prefix > len(spell) {
 		prefix = len(spell)
 	}
-	prev := make([]int, len(spell)+1)
-	cur := make([]int, len(spell)+1)
-	type matched struct {
-		spell string
-		hash  uint64
+	var dpBuf [128]int
+	var prev, cur []int
+	need := len(spell) + 1
+	if need*2 <= len(dpBuf) {
+		prev = dpBuf[:need]
+		cur = dpBuf[need : need*2]
+	} else {
+		prev = make([]int, need)
+		cur = make([]int, need)
 	}
-	var hits []matched
+	type matched struct {
+		idx  uint32
+		hash uint64
+	}
+	var hitsBuf [16]matched
+	hits := hitsBuf[:0]
+	spellPrefix := spell[:prefix]
 	for i, h := range sr.dict.Hashes {
-		sp := string(sr.dict.Arena[sr.dict.Offsets[i]:sr.dict.Offsets[i+1]])
-		if len(sp) < prefix || sp[:prefix] != spell[:prefix] {
+		sp := sr.dict.Arena[sr.dict.Offsets[i]:sr.dict.Offsets[i+1]]
+		if len(sp) < prefix || !equalBytesString(sp[:prefix], spellPrefix) {
 			continue
 		}
 		if d := len(sp) - len(spell); d < -dist || d > dist {
 			continue
 		}
-		if levenshteinBounded(spell, sp, dist, prev, cur) <= dist && sr.posted(h) {
-			hits = append(hits, matched{spell: sp, hash: h})
+		if levenshteinBoundedBytes(spell, sp, dist, prev, cur) <= dist && sr.posted(h) {
+			hits = append(hits, matched{idx: uint32(i), hash: h})
 		}
 	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].spell < hits[j].spell })
+	slices.SortFunc(hits, func(a, b matched) int {
+		sa := sr.dict.Arena[sr.dict.Offsets[a.idx]:sr.dict.Offsets[a.idx+1]]
+		sb := sr.dict.Arena[sr.dict.Offsets[b.idx]:sr.dict.Offsets[b.idx+1]]
+		return bytes.Compare(sa, sb)
+	})
 	out := make([]uint64, len(hits))
 	for i, m := range hits {
 		out[i] = m.hash
@@ -952,23 +972,28 @@ func (sr *SealedReader) expandFuzzy(spell string, prefix, dist int) []uint64 {
 
 func (sr *SealedReader) expandRange(lo, hi *string) []uint64 {
 	type matched struct {
-		spell string
-		hash  uint64
+		idx  uint32
+		hash uint64
 	}
-	var hits []matched
+	var hitsBuf [16]matched
+	hits := hitsBuf[:0]
 	for i, h := range sr.dict.Hashes {
-		sp := string(sr.dict.Arena[sr.dict.Offsets[i]:sr.dict.Offsets[i+1]])
-		if lo != nil && sp < *lo {
+		sp := sr.dict.Arena[sr.dict.Offsets[i]:sr.dict.Offsets[i+1]]
+		if lo != nil && compareBytesString(sp, *lo) < 0 {
 			continue
 		}
-		if hi != nil && sp > *hi {
+		if hi != nil && compareBytesString(sp, *hi) > 0 {
 			continue
 		}
 		if sr.posted(h) {
-			hits = append(hits, matched{spell: sp, hash: h})
+			hits = append(hits, matched{idx: uint32(i), hash: h})
 		}
 	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].spell < hits[j].spell })
+	slices.SortFunc(hits, func(a, b matched) int {
+		sa := sr.dict.Arena[sr.dict.Offsets[a.idx]:sr.dict.Offsets[a.idx+1]]
+		sb := sr.dict.Arena[sr.dict.Offsets[b.idx]:sr.dict.Offsets[b.idx+1]]
+		return bytes.Compare(sa, sb)
+	})
 	out := make([]uint64, len(hits))
 	for i, m := range hits {
 		out[i] = m.hash
@@ -2054,27 +2079,34 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 		ix.docs[id] = docMeta{length: length}
 	}
 
-	// Populate dict and sorted spellIdx.
+	// Populate dict and sorted spellIdx backed by flat spellArena.
 	nDict := len(sr.dict.Hashes)
-	ix.dict = make(map[uint64]string, nDict)
+	ix.dict = make(map[uint64]spellSpan, nDict)
 	ix.spellIdx = make([]spellEntry, nDict)
+	ix.spellArena = make([]byte, len(sr.dict.Arena))
+	copy(ix.spellArena, sr.dict.Arena)
 	for i, h := range sr.dict.Hashes {
-		sp := string(sr.dict.Arena[sr.dict.Offsets[i]:sr.dict.Offsets[i+1]])
-		ix.dict[h] = sp
-		ix.spellIdx[i] = spellEntry{spell: sp, hash: h}
-		if len(sp) > ix.maxSpell {
-			ix.maxSpell = len(sp)
+		off := sr.dict.Offsets[i]
+		length := sr.dict.Offsets[i+1] - off
+		ix.dict[h] = spellSpan{off: off, length: length}
+		ix.spellIdx[i] = spellEntry{off: off, length: length, hash: h}
+		if int(length) > ix.maxSpell {
+			ix.maxSpell = int(length)
 		}
 	}
-	sort.Slice(ix.spellIdx, func(i, j int) bool {
-		return ix.spellIdx[i].spell < ix.spellIdx[j].spell
+	slices.SortFunc(ix.spellIdx, func(a, b spellEntry) int {
+		return bytes.Compare(
+			ix.spellArena[a.off:a.off+a.length],
+			ix.spellArena[b.off:b.off+b.length],
+		)
 	})
 
 	// Reconstruct sealed postings directly from blocks.
 	sc, pooled := borrowScratch(nil)
 	defer releaseScratch(sc, pooled)
 
-	ix.post = make(map[uint64]*postings, len(sr.terms))
+	ix.postIdx = make(map[uint64]uint32, len(sr.terms))
+	ix.postHdrs = make([]postings, 0, len(sr.terms))
 	var decIDs [sealedBlockRows]DocID
 	var decCnts [sealedBlockRows]uint32
 	for _, entry := range sr.terms {
@@ -2181,12 +2213,19 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 		if totalRows != uint64(entry.docFreq) {
 			return nil, fmt.Errorf("tin stream: materialize docFreq mismatch (%d != %d)", totalRows, entry.docFreq)
 		}
-		ix.post[entry.hash] = &postings{sealed: s}
+		ix.putPostingsLocked(entry.hash, postings{sealed: s})
 	}
 
+	totalDocTerms := 0
+	for _, terms := range docTerms {
+		totalDocTerms += len(terms)
+	}
+	ix.docTerms = make([]uint64, 0, totalDocTerms)
 	for id, terms := range docTerms {
 		meta := ix.docs[id]
-		meta.terms = terms
+		meta.termOff = uint32(len(ix.docTerms))
+		meta.termLen = uint32(len(terms))
+		ix.docTerms = append(ix.docTerms, terms...)
 		ix.docs[id] = meta
 	}
 	ix.sorted = true

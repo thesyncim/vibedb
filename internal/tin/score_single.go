@@ -54,7 +54,7 @@ func (ix *Index) RefreshScoreStats(q Query, st *ScoreStats) *ScoreStats {
 			// walking the list.
 			ix.mu.RLock()
 			n := 0
-			if p := ix.post[q.Term]; p != nil {
+			if p := ix.postingsOf(q.Term); p != nil {
 				n = p.docCount()
 			}
 			ix.mu.RUnlock()
@@ -116,7 +116,7 @@ func RefreshSegmentedStats(shards []Shard, q Query, st *ScoreStats) *ScoreStats 
 					continue
 				}
 				ix.mu.RLock()
-				if p := ix.post[q.Term]; p != nil {
+				if p := ix.postingsOf(q.Term); p != nil {
 					n += p.docCount()
 				}
 				ix.mu.RUnlock()

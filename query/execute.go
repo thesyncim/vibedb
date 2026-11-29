@@ -218,8 +218,7 @@ type Workspace struct {
 	groups     []group
 	groupKey   []byte
 	groupOrder []int
-	stringHash []uint32
-	stringSlot []uint32
+	grouped    *groupedScratch
 
 	// heapWorkBudget bounds the fixed row-proportional columns, selections,
 	// ordering/grouping state, decoded text, and distinct group keys retained
@@ -293,10 +292,11 @@ func (w *Workspace) clearBorrowedViews() {
 		clear(w.pairNums[i])
 		w.pairNums[i] = w.pairNums[i][:0]
 	}
-	for i := range w.groups {
-		clear(w.groups[i].scalars)
-		w.groups[i].scalars = w.groups[i].scalars[:0]
-		resetAggs(w.groups[i].accs)
+	if w.grouped != nil {
+		clear(w.grouped.scalars)
+		w.grouped.scalars = w.grouped.scalars[:0]
+		resetAggs(w.grouped.accs)
+		w.grouped.accs = w.grouped.accs[:0]
 	}
 	w.groups = w.groups[:0]
 	clear(w.storeIndexes)
@@ -731,7 +731,7 @@ func (p *plan) filterSegmentRows(ctx *execCtx, w *Workspace, candidates, sourceR
 // snapshot that snapshot was captured with, or the zero value when the source
 // named a single collection; it is what a join clause resolves its inner
 // collection out of, and a plan carrying one never reaches here without it.
-func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog store.DatabaseSnapshot) error {
+func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCatalog) error {
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
 	}
@@ -799,7 +799,7 @@ func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog store.D
 	return err
 }
 
-func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog store.DatabaseSnapshot, w *Workspace, workers int) error {
+func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog heapCatalog, w *Workspace, workers int) error {
 	if err := w.checkCanceled(); err != nil {
 		return err
 	}
@@ -1895,39 +1895,74 @@ func (p *plan) runAggregateInto(dst *Result, ctx *execCtx, selected []int, w *Wo
 	return nil
 }
 
+func (w *Workspace) groupedScratch() *groupedScratch {
+	if w.grouped == nil {
+		w.grouped = &groupedScratch{}
+	}
+	return w.grouped
+}
+
+func clearGroupedTail(gs *groupedScratch, usedScalars, prevScalars, usedAccs, prevAccs int) {
+	if usedScalars < prevScalars {
+		clear(gs.scalars[usedScalars:prevScalars])
+	}
+	gs.scalars = gs.scalars[:usedScalars]
+	if usedAccs < prevAccs {
+		resetAggs(gs.accs[usedAccs:prevAccs])
+	}
+	gs.accs = gs.accs[:usedAccs]
+}
+
 func (p *plan) runGroupedInto(dst *Result, ctx *execCtx, selected []int, w *Workspace) error {
 	if err := w.activeHeapWorkBudget().admitGroups(p, len(selected)); err != nil {
 		return err
 	}
+	gs := w.groupedScratch()
+	scalarStride := len(p.groupCols)
+	accStride := len(p.columns)
+	prevScalars := len(gs.scalars)
+	prevAccs := len(gs.accs)
 	groupCount := 0
 	for at, row := range selected {
 		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+			clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+			w.groups = w.groups[:groupCount]
 			return err
 		}
 		keyBytes := p.groupKeyBytes(ctx, row)
 		if err := w.activeHeapWorkBudget().admitGroupKeyScratch(keyBytes); err != nil {
+			clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+			w.groups = w.groups[:groupCount]
 			return err
 		}
 		w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
 		id, exists := w.interner.Lookup(w.groupKey)
 		if !exists {
 			if err := w.activeHeapWorkBudget().admitGroupKey(len(w.groupKey)); err != nil {
+				clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+				w.groups = w.groups[:groupCount]
 				return err
 			}
 			id = w.interner.Intern(w.groupKey)
 		}
+		gid := int(id)
 		if !exists {
-			w.groups = resize(w.groups, groupCount+1)
-			g := &w.groups[int(id)]
-			g.scalars = resize(g.scalars, len(p.groupCols))
-			g.accs = resize(g.accs, len(p.columns))
-			resetAggs(g.accs)
+			nextCount := groupCount + 1
+			w.groups = resize(w.groups, nextCount)
+			gs.scalars = resize(gs.scalars, nextCount*scalarStride)
+			gs.accs = resize(gs.accs, nextCount*accStride)
+			scalars := gs.scalars[gid*scalarStride : (gid+1)*scalarStride]
+			accs := gs.accs[gid*accStride : (gid+1)*accStride]
+			resetAggs(accs)
 			for i, gc := range p.groupCols {
-				g.scalars[i] = ctx.values[gc][row]
+				scalars[i] = ctx.values[gc][row]
 			}
-			groupCount++
+			groupCount = nextCount
 		}
-		if err := p.accumulate(w.groups[int(id)].accs, ctx, row, &w.aggregateBudget); err != nil {
+		accs := gs.accs[gid*accStride : (gid+1)*accStride]
+		if err := p.accumulate(accs, ctx, row, &w.aggregateBudget); err != nil {
+			clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
+			w.groups = w.groups[:groupCount]
 			return err
 		}
 	}
@@ -1936,13 +1971,10 @@ func (p *plan) runGroupedInto(dst *Result, ctx *execCtx, selected []int, w *Work
 	// documents. Truncating alone leaves them reachable through the retained
 	// capacity, so a Workspace would pin the whole previous Segment's byte
 	// arena for as long as it lives. Clearing the elements releases those
-	// references while keeping the slices themselves, so the next run still
+	// references while keeping the flat slabs themselves, so the next run still
 	// reuses the storage — the same discipline prepareResult applies to the
 	// result cells it retains.
-	for i := groupCount; i < len(w.groups); i++ {
-		clear(w.groups[i].scalars)
-		resetAggs(w.groups[i].accs)
-	}
+	clearGroupedTail(gs, groupCount*scalarStride, prevScalars, groupCount*accStride, prevAccs)
 	w.groups = w.groups[:groupCount]
 	w.groupOrder = resize(w.groupOrder[:0], groupCount)
 	for i := range w.groupOrder {
@@ -1953,7 +1985,10 @@ func (p *plan) runGroupedInto(dst *Result, ctx *execCtx, selected []int, w *Work
 			return err
 		}
 		slices.SortStableFunc(w.groupOrder, func(a, b int) int {
-			return p.compareGroups(&w.groups[a], &w.groups[b])
+			return p.compareGroups(
+				gs.scalars[a*scalarStride:(a+1)*scalarStride],
+				gs.scalars[b*scalarStride:(b+1)*scalarStride],
+			)
 		})
 		if err := w.checkCanceled(); err != nil {
 			return err
@@ -1969,17 +2004,18 @@ func (p *plan) runGroupedInto(dst *Result, ctx *execCtx, selected []int, w *Work
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			return err
 		}
-		g := &w.groups[id]
-		if err := p.fillAggregateCells(dst, row, g.accs, g, w); err != nil {
+		accs := gs.accs[id*accStride : (id+1)*accStride]
+		scalars := gs.scalars[id*scalarStride : (id+1)*scalarStride]
+		if err := p.fillAggregateCells(dst, row, accs, scalars, w); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p *plan) compareGroups(a, b *group) int {
+func (p *plan) compareGroups(a, b []scalar) int {
 	for _, o := range p.order {
-		c := compareOrderedScalar(a.scalars[o.slot], b.scalars[o.slot], o.dir)
+		c := compareOrderedScalar(a[o.slot], b[o.slot], o.dir)
 		if c != 0 {
 			return c
 		}
@@ -2002,9 +2038,16 @@ func (p *plan) groupKeyBytes(ctx *execCtx, row int) int64 {
 	return bytes
 }
 
-type group struct {
-	scalars []scalar
-	accs    []aggAcc
+type group struct{}
+
+// groupedScratch holds the flat stride-indexed group slabs and categorical
+// string hash table lazily allocated on the first grouped execution, keeping
+// non-grouped Workspace / joinBinding instances compact.
+type groupedScratch struct {
+	scalars    []scalar
+	accs       []aggAcc
+	stringHash []uint32
+	stringSlot []uint32
 }
 
 func (p *plan) accumulate(accs []aggAcc, ctx *execCtx, row int, budget *aggregateBudget) error {
@@ -2037,7 +2080,7 @@ func (p *plan) accumulate(accs []aggAcc, ctx *execCtx, row int, budget *aggregat
 	return nil
 }
 
-func (p *plan) fillAggregateCells(dst *Result, row int, accs []aggAcc, g *group, w *Workspace) error {
+func (p *plan) fillAggregateCells(dst *Result, row int, accs []aggAcc, groupScalars []scalar, w *Workspace) error {
 	for c, col := range p.columns {
 		if err := cancellationCheckpoint(w.cancel, c); err != nil {
 			return err
@@ -2046,7 +2089,7 @@ func (p *plan) fillAggregateCells(dst *Result, row int, accs []aggAcc, g *group,
 		var err error
 		switch col.agg {
 		case aggNone:
-			cell = cellFromScalar(g.scalars[col.slot])
+			cell = cellFromScalar(groupScalars[col.slot])
 		case aggCount:
 			cell = w.countCell(accs[c].count)
 		case aggSum:
@@ -2300,7 +2343,7 @@ func (ctx *execCtx) locateSelected(
 // gathered at the pairs' joined addresses through the same routine, against its
 // own snapshot. The driving collection's filter columns already exist at scan
 // granularity and are spread onto the pair positions instead of re-read.
-func (ctx *execCtx) materializeFanOut(p *plan, snapshot store.Snapshot, catalog store.DatabaseSnapshot, selected []int, compact bool, w *Workspace) ([]int, error) {
+func (ctx *execCtx) materializeFanOut(p *plan, snapshot store.Snapshot, catalog heapCatalog, selected []int, compact bool, w *Workspace) ([]int, error) {
 	j := &p.joins[p.fanOutJoin]
 	b := &w.joins[j.slot]
 	w.joinPairBudget.begin(p, j)

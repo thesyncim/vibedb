@@ -288,6 +288,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 						return fmt.Errorf("vibedb: column %q is a generated column and cannot have a DEFAULT", strings.TrimPrefix(ptr, "/"))
 					}
 					t.meta.Schema.Fields[i].DefaultSQL = alt.Column.DefaultSQL
+					t.meta.invalidateCompiledConstraints()
 					if _, err := d.persistCatalogLocked(); err != nil {
 						return err
 					}
@@ -303,6 +304,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			for i := range t.meta.Schema.Fields {
 				if t.meta.Schema.Fields[i].Path == ptr {
 					t.meta.Schema.Fields[i].DefaultSQL = ""
+					t.meta.invalidateCompiledConstraints()
 					if _, err := d.persistCatalogLocked(); err != nil {
 						return err
 					}
@@ -340,6 +342,7 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		}
 		if alt.Column.CheckSQL != "" {
 			t.meta.Checks = append(t.meta.Checks, alt.Column.CheckSQL)
+			t.meta.invalidateCompiledConstraints()
 			if _, err := d.persistCatalogLocked(); err != nil {
 				return err
 			}

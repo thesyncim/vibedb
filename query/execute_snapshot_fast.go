@@ -251,10 +251,16 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 		return true, err
 	}
 	w.raws[0] = raws
+	gs := w.groupedScratch()
 	w.resetStringGroups()
+	accStride := len(p.columns)
+	prevScalars := len(gs.scalars)
+	prevAccs := len(gs.accs)
 	groupCount := 0
 	for at, raw := range raws {
 		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+			clearGroupedTail(gs, groupCount, prevScalars, groupCount*accStride, prevAccs)
+			w.groups = w.groups[:groupCount]
 			return true, err
 		}
 		var value scalar
@@ -266,22 +272,25 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 			value = scalar{kind: kindNull, raw: raw.Bytes()}
 			hash = 0x9e3779b9
 		} else {
+			clearGroupedTail(gs, 0, max(prevScalars, groupCount), 0, max(prevAccs, groupCount*accStride))
+			w.groups = w.groups[:0]
 			return false, nil
 		}
 
 		id, fresh := w.internCategoricalGroup(value, hash, groupCount)
 		if fresh {
-			w.groups = resize(w.groups, groupCount+1)
-			g := &w.groups[id]
-			g.scalars = resize(g.scalars, 1)
-			g.scalars[0] = value
-			g.accs = resize(g.accs, len(p.columns))
-			resetAggs(g.accs)
-			groupCount++
+			nextCount := groupCount + 1
+			w.groups = resize(w.groups, nextCount)
+			gs.scalars = resize(gs.scalars, nextCount)
+			gs.scalars[id] = value
+			gs.accs = resize(gs.accs, nextCount*accStride)
+			resetAggs(gs.accs[id*accStride : (id+1)*accStride])
+			groupCount = nextCount
 		}
-		w.groups[id].accs[countColumn].count++
+		gs.accs[id*accStride+countColumn].count++
 	}
 
+	clearGroupedTail(gs, groupCount, prevScalars, groupCount*accStride, prevAccs)
 	w.groups = w.groups[:groupCount]
 	w.groupOrder = resize(w.groupOrder[:0], groupCount)
 	for i := range w.groupOrder {
@@ -292,7 +301,7 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 			return true, err
 		}
 		slices.SortStableFunc(w.groupOrder, func(a, b int) int {
-			return p.compareGroups(&w.groups[a], &w.groups[b])
+			return p.compareGroups(gs.scalars[a:a+1], gs.scalars[b:b+1])
 		})
 		if err := w.checkCanceled(); err != nil {
 			return true, err
@@ -308,8 +317,8 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			return true, err
 		}
-		g := &w.groups[id]
-		if err := p.fillAggregateCells(dst, row, g.accs, g, w); err != nil {
+		accs := gs.accs[id*accStride : (id+1)*accStride]
+		if err := p.fillAggregateCells(dst, row, accs, gs.scalars[id:id+1], w); err != nil {
 			return true, err
 		}
 	}
@@ -317,31 +326,33 @@ func (p *plan) runDirectSnapshotStringCountGroups(dst *Result, snapshot store.Sn
 }
 
 func (w *Workspace) resetStringGroups() {
-	if len(w.stringSlot) == 0 {
-		w.stringSlot = make([]uint32, 64)
+	gs := w.groupedScratch()
+	if len(gs.stringSlot) == 0 {
+		gs.stringSlot = make([]uint32, 64)
 	} else {
-		clear(w.stringSlot)
+		clear(gs.stringSlot)
 	}
-	w.stringHash = w.stringHash[:0]
+	gs.stringHash = gs.stringHash[:0]
 }
 
 func (w *Workspace) internCategoricalGroup(value scalar, hash uint32, count int) (int, bool) {
+	gs := w.grouped
 	for {
-		mask := uint32(len(w.stringSlot) - 1)
+		mask := uint32(len(gs.stringSlot) - 1)
 		for slot := hash & mask; ; slot = (slot + 1) & mask {
-			stored := w.stringSlot[slot]
+			stored := gs.stringSlot[slot]
 			if stored == 0 {
-				if (count+1)*4 >= len(w.stringSlot)*3 {
+				if (count+1)*4 >= len(gs.stringSlot)*3 {
 					w.growStringGroups()
 					break
 				}
-				w.stringSlot[slot] = uint32(count) + 1
-				w.stringHash = append(w.stringHash, hash)
+				gs.stringSlot[slot] = uint32(count) + 1
+				gs.stringHash = append(gs.stringHash, hash)
 				return count, true
 			}
 			id := int(stored - 1)
-			storedValue := w.groups[id].scalars[0]
-			if w.stringHash[id] == hash && storedValue.kind == value.kind && storedValue.sval == value.sval {
+			storedValue := gs.scalars[id]
+			if gs.stringHash[id] == hash && storedValue.kind == value.kind && storedValue.sval == value.sval {
 				return id, false
 			}
 		}
@@ -349,16 +360,17 @@ func (w *Workspace) internCategoricalGroup(value scalar, hash uint32, count int)
 }
 
 func (w *Workspace) growStringGroups() {
-	table := make([]uint32, len(w.stringSlot)*2)
+	gs := w.grouped
+	table := make([]uint32, len(gs.stringSlot)*2)
 	mask := uint32(len(table) - 1)
-	for id, hash := range w.stringHash {
+	for id, hash := range gs.stringHash {
 		slot := hash & mask
 		for table[slot] != 0 {
 			slot = (slot + 1) & mask
 		}
 		table[slot] = uint32(id) + 1
 	}
-	w.stringSlot = table
+	gs.stringSlot = table
 }
 
 func stringGroupHash(text string) uint32 {

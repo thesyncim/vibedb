@@ -74,7 +74,7 @@ func (ix *Index) scoreOrTopKWithScratch(sc *queryScratch, q Query, topK int, out
 	}
 	return ix.scoreOrWandTopK(sc, kids, q.boostOf(), topK, out, ix.nDocs,
 		float64(ix.tokens)/float64(max(ix.nDocs, 1)), func(term uint64) int {
-			if p := ix.post[term]; p != nil {
+			if p := ix.postingsOf(term); p != nil {
 				return p.docCount()
 			}
 			return 0
@@ -105,7 +105,7 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 	}
 	total, smallest, present := 0, 0, 0
 	for _, k := range kids {
-		p := ix.post[k.Term]
+		p := ix.postingsOf(k.Term)
 		if p == nil || p.docCount() == 0 {
 			// A missing kid contributes nothing to the union.
 			continue
@@ -124,7 +124,7 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 	}
 	curs := sc.wandCurs[:0]
 	for ki, k := range kids {
-		p := ix.post[k.Term]
+		p := ix.postingsOf(k.Term)
 		if p == nil || p.docCount() == 0 {
 			continue
 		}

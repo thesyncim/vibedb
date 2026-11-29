@@ -1,6 +1,7 @@
 package tin
 
 import (
+	"bytes"
 	"regexp"
 	"sort"
 	"unicode"
@@ -12,22 +13,26 @@ import (
 // expansion runs at parse time (see ParseTINQL): it allocates per query
 // shape, while evaluation over the expanded hashes stays steady-state.
 
-// learnLocked records hash's spelling on first sight: a string copy plus one
-// sorted vocabulary insert. Steady-state indexing (known terms) does neither.
+// learnLocked records hash's spelling on first sight into ix.spellArena with
+// zero string allocations and one sorted vocabulary insert. Steady-state
+// indexing (known terms) does neither.
 func (ix *Index) learnLocked(hash uint64, spelling []byte) {
 	if _, ok := ix.dict[hash]; ok {
 		return
 	}
-	spell := string(spelling)
-	ix.dict[hash] = spell
+	off := uint32(len(ix.spellArena))
+	length := uint32(len(spelling))
+	ix.spellArena = append(ix.spellArena, spelling...)
+	ix.dict[hash] = spellSpan{off: off, length: length}
 	at := sort.Search(len(ix.spellIdx), func(i int) bool {
-		return ix.spellIdx[i].spell >= spell
+		e := ix.spellIdx[i]
+		return bytes.Compare(ix.spellArena[e.off:e.off+e.length], spelling) >= 0
 	})
 	ix.spellIdx = append(ix.spellIdx, spellEntry{})
 	copy(ix.spellIdx[at+1:], ix.spellIdx[at:])
-	ix.spellIdx[at] = spellEntry{spell: spell, hash: hash}
-	if len(spell) > ix.maxSpell {
-		ix.maxSpell = len(spell)
+	ix.spellIdx[at] = spellEntry{off: off, length: length, hash: hash}
+	if len(spelling) > ix.maxSpell {
+		ix.maxSpell = len(spelling)
 	}
 }
 
@@ -80,13 +85,16 @@ type dictExpander interface {
 }
 
 func (ix *Index) dictLookup(term uint64) (string, bool) {
-	spell, ok := ix.dict[term]
-	return spell, ok
+	sp, ok := ix.dict[term]
+	if !ok {
+		return "", false
+	}
+	return string(ix.spellArena[sp.off : sp.off+sp.length]), true
 }
 
 // posted reports whether hash has a live posting list.
 func (ix *Index) posted(hash uint64) bool {
-	p := ix.post[hash]
+	p := ix.postingsOf(hash)
 	return p != nil && p.docCount() > 0
 }
 
@@ -133,7 +141,8 @@ func globToRegexp(folded string) (*regexp.Regexp, error) {
 func (ix *Index) expandRegexp(re *regexp.Regexp) []uint64 {
 	var out []uint64
 	for _, e := range ix.spellIdx {
-		if re.MatchString(e.spell) && ix.posted(e.hash) {
+		sp := ix.spellArena[e.off : e.off+e.length]
+		if re.Match(sp) && ix.posted(e.hash) {
 			out = append(out, e.hash)
 		}
 	}
@@ -146,27 +155,70 @@ func (ix *Index) expandFuzzy(spell string, prefix, dist int) []uint64 {
 	if prefix > len(spell) {
 		prefix = len(spell)
 	}
-	prev := make([]int, len(spell)+1)
-	cur := make([]int, len(spell)+1)
+	var dpBuf [128]int
+	var prev, cur []int
+	need := len(spell) + 1
+	if need*2 <= len(dpBuf) {
+		prev = dpBuf[:need]
+		cur = dpBuf[need : need*2]
+	} else {
+		prev = make([]int, need)
+		cur = make([]int, need)
+	}
+	spellPrefix := spell[:prefix]
 	var out []uint64
 	for _, e := range ix.spellIdx {
-		if len(e.spell) < prefix || e.spell[:prefix] != spell[:prefix] {
+		sp := ix.spellArena[e.off : e.off+e.length]
+		if len(sp) < prefix || !equalBytesString(sp[:prefix], spellPrefix) {
 			continue
 		}
-		if d := len(e.spell) - len(spell); d < -dist || d > dist {
+		if d := len(sp) - len(spell); d < -dist || d > dist {
 			continue
 		}
-		if levenshteinBounded(spell, e.spell, dist, prev, cur) <= dist && ix.posted(e.hash) {
+		if levenshteinBoundedBytes(spell, sp, dist, prev, cur) <= dist && ix.posted(e.hash) {
 			out = append(out, e.hash)
 		}
 	}
 	return out
 }
 
-// levenshteinBounded is byte-wise Levenshtein capped at max: it returns a
-// value > max when the distance exceeds it, without finishing the matrix.
-// prev and cur are caller scratch of len(a)+1.
-func levenshteinBounded(a, b string, max int, prev, cur []int) int {
+func equalBytesString(b []byte, s string) bool {
+	if len(b) != len(s) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func compareBytesString(b []byte, s string) int {
+	n := len(b)
+	if len(s) < n {
+		n = len(s)
+	}
+	for i := 0; i < n; i++ {
+		if b[i] != s[i] {
+			if b[i] < s[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(b) < len(s) {
+		return -1
+	}
+	if len(b) > len(s) {
+		return 1
+	}
+	return 0
+}
+
+// levenshteinBoundedBytes is byte-wise Levenshtein capped at max over a string
+// pattern and a []byte candidate without converting b to a string.
+func levenshteinBoundedBytes(a string, b []byte, max int, prev, cur []int) int {
 	for i := range prev[:len(a)+1] {
 		prev[i] = i
 	}
@@ -207,13 +259,15 @@ func (ix *Index) expandRange(lo, hi *string) []uint64 {
 	start := 0
 	if lo != nil {
 		start = sort.Search(len(ix.spellIdx), func(i int) bool {
-			return ix.spellIdx[i].spell >= *lo
+			e := ix.spellIdx[i]
+			return compareBytesString(ix.spellArena[e.off:e.off+e.length], *lo) >= 0
 		})
 	}
 	end := len(ix.spellIdx)
 	if hi != nil {
 		end = sort.Search(len(ix.spellIdx), func(i int) bool {
-			return ix.spellIdx[i].spell > *hi
+			e := ix.spellIdx[i]
+			return compareBytesString(ix.spellArena[e.off:e.off+e.length], *hi) > 0
 		})
 	}
 	var out []uint64

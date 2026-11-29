@@ -131,7 +131,7 @@ func assignMatchSlots(p *plan) int {
 // bindMatches resolves and parses every ==> slot in p before the driving
 // scan starts. It runs before bindJoins and bindMarks so nested scans, which
 // reuse the calling evaluator, already see the queries when they collect.
-func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog store.DatabaseSnapshot) error {
+func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog heapCatalog) error {
 	if p.matchCount == 0 {
 		w.matchQueries = w.matchQueries[:0]
 		w.matchIndexes = w.matchIndexes[:0]
@@ -178,7 +178,7 @@ func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog store.
 // recursing into join and mark inner plans with theirs. indexes parallels
 // queries: the generation-pinned build each slot parsed against, retained
 // for index-pruned candidate masks.
-func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog store.DatabaseSnapshot, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns []string) error {
+func bindPlanMatches(p *plan, snapshot store.Snapshot, catalog heapCatalog, queries []tin.Query, indexes []*tin.Index, shards [][]tin.Shard, patterns []string) error {
 	if err := bindPredMatches(p.where, p, snapshot, queries, indexes, shards, patterns); err != nil {
 		return err
 	}

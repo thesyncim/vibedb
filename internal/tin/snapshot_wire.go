@@ -1,6 +1,7 @@
 package tin
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -39,7 +40,7 @@ func fnv64aBytes(b []byte) uint64 {
 	return h
 }
 
-func commonPrefixLen(a, b string) int {
+func commonPrefixLenBytes(a, b []byte) int {
 	n := len(a)
 	if len(b) < n {
 		n = len(b)
@@ -63,7 +64,7 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 
-	out := make([]byte, 0, 256+len(ix.docs)*32+len(ix.post)*64)
+	out := make([]byte, 0, 256+len(ix.docs)*32+len(ix.postIdx)*64)
 	out = append(out, snapshotWireMagic...)
 	out = append(out, snapshotWireVersion)
 	out = binary.LittleEndian.AppendUint32(out, uint32(ix.nDocs))
@@ -72,14 +73,15 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 
 	// Front-coded dictionary in deterministic sorted spellIdx order.
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(ix.spellIdx)))
-	prevSpell := ""
+	var prevSpell []byte
 	for _, entry := range ix.spellIdx {
-		pfx := commonPrefixLen(prevSpell, entry.spell)
-		sfx := entry.spell[pfx:]
+		sp := ix.spellArena[entry.off : entry.off+entry.length]
+		pfx := commonPrefixLenBytes(prevSpell, sp)
+		sfx := sp[pfx:]
 		out = binary.AppendUvarint(out, uint64(pfx))
 		out = binary.AppendUvarint(out, uint64(len(sfx)))
 		out = append(out, sfx...)
-		prevSpell = entry.spell
+		prevSpell = sp
 	}
 
 	// Documents in deterministic DocID order.
@@ -93,21 +95,21 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 		meta := ix.docs[id]
 		out = binary.LittleEndian.AppendUint64(out, uint64(id))
 		out = binary.LittleEndian.AppendUint32(out, meta.length)
-		out = binary.LittleEndian.AppendUint32(out, uint32(len(meta.terms)))
-		for _, h := range meta.terms {
+		out = binary.LittleEndian.AppendUint32(out, meta.termLen)
+		for _, h := range ix.docTerms[meta.termOff : meta.termOff+meta.termLen] {
 			out = binary.LittleEndian.AppendUint64(out, h)
 		}
 	}
 
 	// Postings in deterministic hash order.
-	hashes := make([]uint64, 0, len(ix.post))
-	for h := range ix.post {
+	hashes := make([]uint64, 0, len(ix.postIdx))
+	for h := range ix.postIdx {
 		hashes = append(hashes, h)
 	}
 	sort.Slice(hashes, func(i, j int) bool { return hashes[i] < hashes[j] })
 	out = binary.LittleEndian.AppendUint32(out, uint32(len(hashes)))
 	for _, h := range hashes {
-		p := ix.post[h]
+		p := ix.postingsOf(h)
 		out = binary.LittleEndian.AppendUint64(out, h)
 		if p.sealed != nil {
 			sealedBytes, err := MarshalSealed(p.sealed)
@@ -169,8 +171,9 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 		return nil, fmt.Errorf("tin snapshot wire: bad dict count %d", nDict)
 	}
 	ix := NewIndex()
-	ix.dict = make(map[uint64]string, nDict)
+	ix.dict = make(map[uint64]spellSpan, nDict)
 	ix.spellIdx = make([]spellEntry, nDict)
+	ix.spellArena = make([]byte, 0, nDict*8)
 	prev := make([]byte, 0, 64)
 	for i := 0; i < nDict; i++ {
 		pfx, n1 := binary.Uvarint(r.b)
@@ -191,15 +194,20 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 			return nil, r.err
 		}
 		prev = append(prev[:pfx], sfx...)
-		spell := string(prev)
-		if i > 0 && spell <= ix.spellIdx[i-1].spell {
-			return nil, fmt.Errorf("tin snapshot wire: unsorted dict entry %d", i)
+		if i > 0 {
+			pe := ix.spellIdx[i-1]
+			if bytes.Compare(prev, ix.spellArena[pe.off:pe.off+pe.length]) <= 0 {
+				return nil, fmt.Errorf("tin snapshot wire: unsorted dict entry %d", i)
+			}
 		}
+		off := uint32(len(ix.spellArena))
+		length := uint32(len(prev))
+		ix.spellArena = append(ix.spellArena, prev...)
 		h := fnv64aBytes(prev)
-		ix.dict[h] = spell
-		ix.spellIdx[i] = spellEntry{spell: spell, hash: h}
-		if len(spell) > ix.maxSpell {
-			ix.maxSpell = len(spell)
+		ix.dict[h] = spellSpan{off: off, length: length}
+		ix.spellIdx[i] = spellEntry{off: off, length: length, hash: h}
+		if len(prev) > ix.maxSpell {
+			ix.maxSpell = len(prev)
 		}
 	}
 
@@ -211,6 +219,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 		return nil, fmt.Errorf("tin snapshot wire: bad doc count %d (header %d)", docCount, nDocs)
 	}
 	ix.docs = make(map[DocID]docMeta, docCount)
+	ix.docTerms = make([]uint64, 0, docCount*4)
 	for i := 0; i < docCount; i++ {
 		id := DocID(r.u64())
 		length := r.u32()
@@ -221,18 +230,15 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 		if nTerms < 0 || nTerms > len(r.b)/8 {
 			return nil, fmt.Errorf("tin snapshot wire: bad doc terms count %d", nTerms)
 		}
-		var terms []uint64
-		if nTerms > 0 {
-			terms = make([]uint64, nTerms)
-			for j := 0; j < nTerms; j++ {
-				terms[j] = r.u64()
-			}
+		termOff := uint32(len(ix.docTerms))
+		for j := 0; j < nTerms; j++ {
+			ix.docTerms = append(ix.docTerms, r.u64())
 		}
 		if r.err != nil {
 			return nil, r.err
 		}
 		ix.noteDocLength(id, length)
-		ix.docs[id] = docMeta{length: length, terms: terms}
+		ix.docs[id] = docMeta{length: length, termOff: termOff, termLen: uint32(nTerms)}
 	}
 	ix.nDocs = nDocs
 	ix.tokens = tokens
@@ -245,7 +251,11 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 	if nPost < 0 || nPost > len(r.b)/9 {
 		return nil, fmt.Errorf("tin snapshot wire: bad postings count %d", nPost)
 	}
-	ix.post = make(map[uint64]*postings, nPost)
+	ix.postIdx = make(map[uint64]uint32, nPost)
+	ix.postHdrs = make([]postings, 0, nPost)
+	var idArena []DocID
+	var offArena []uint32
+	var posArena []uint32
 	for i := 0; i < nPost; i++ {
 		h := r.u64()
 		kind := r.byte()
@@ -263,7 +273,7 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 			if err != nil {
 				return nil, fmt.Errorf("tin snapshot wire: unmarshal sealed term %x: %w", h, err)
 			}
-			ix.post[h] = &postings{sealed: s}
+			ix.putPostingsLocked(h, postings{sealed: s})
 		case 0:
 			n := int(r.u32())
 			if r.err != nil {
@@ -273,29 +283,43 @@ func UnmarshalSnapshot(b []byte) (*Index, error) {
 			if n < 0 || n > len(r.b)/12 || len(r.b) < n*8+(n+1)*4+4 {
 				return nil, fmt.Errorf("tin snapshot wire: bad open list count %d", n)
 			}
-			ids := make([]DocID, n)
+			if cap(idArena)-len(idArena) < n {
+				idArena = make([]DocID, 0, max(n, 4096))
+			}
+			idStart := len(idArena)
 			for j := 0; j < n; j++ {
-				ids[j] = DocID(r.u64())
+				idArena = append(idArena, DocID(r.u64()))
 			}
-			off := make([]uint32, n+1)
+			ids := idArena[idStart : idStart+n : idStart+n]
+
+			if cap(offArena)-len(offArena) < n+1 {
+				offArena = make([]uint32, 0, max(n+1, 4096))
+			}
+			offStart := len(offArena)
 			for j := 0; j <= n; j++ {
-				off[j] = r.u32()
+				offArena = append(offArena, r.u32())
 			}
+			off := offArena[offStart : offStart+n+1 : offStart+n+1]
+
 			nPos := int(r.u32())
 			if r.err != nil || nPos < 0 || nPos > len(r.b)/4 {
 				return nil, fmt.Errorf("tin snapshot wire: bad open pos count %d", nPos)
 			}
-			pos := make([]uint32, nPos)
-			for j := 0; j < nPos; j++ {
-				pos[j] = r.u32()
+			if cap(posArena)-len(posArena) < nPos {
+				posArena = make([]uint32, 0, max(nPos, 4096))
 			}
+			posStart := len(posArena)
+			for j := 0; j < nPos; j++ {
+				posArena = append(posArena, r.u32())
+			}
+			pos := posArena[posStart : posStart+nPos : posStart+nPos]
 			if r.err != nil {
 				return nil, r.err
 			}
 			if off[0] != 0 || int(off[n]) != nPos {
 				return nil, fmt.Errorf("tin snapshot wire: open offset accounting mismatch")
 			}
-			ix.post[h] = &postings{ids: ids, off: off, pos: pos}
+			ix.putPostingsLocked(h, postings{ids: ids, off: off, pos: pos})
 		default:
 			return nil, fmt.Errorf("tin snapshot wire: unknown posting kind %d", kind)
 		}

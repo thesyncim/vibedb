@@ -102,7 +102,8 @@ func sealTwin(t *testing.T, docs map[DocID]string) (*Index, *Index) {
 	// Rare terms may stay open when the directory would cost more than
 	// the rows (pinned in TestSealedSpace); callers assert their own
 	// must-seal terms.
-	for _, p := range sealed.post {
+	for _, idx := range sealed.postIdx {
+		p := &sealed.postHdrs[idx]
 		if p.sealed != nil && (p.ids != nil || p.off != nil || p.pos != nil) {
 			t.Fatal("sealed list retains open arrays")
 		}
@@ -124,7 +125,7 @@ func scoreString(ix *Index, q Query) string {
 func TestSealedAgreesWithOpen(t *testing.T) {
 	docs := sealedCorpusDocs()
 	open, sealed := sealTwin(t, docs)
-	if p := sealed.post[mustHash(t, "common")]; p == nil || p.sealed == nil {
+	if p := sealed.postingsOf(mustHash(t, "common")); p == nil || p.sealed == nil {
 		t.Fatal("common term did not seal")
 	}
 	for _, input := range scoreCorpusInputs {
@@ -155,9 +156,10 @@ func TestSealedBlockBoundaries(t *testing.T) {
 		// Small lists stay open under the adoption policy; force-seal
 		// them so the boundary sizes prove the packed readers, not the
 		// open ones.
-		for hash, sp := range sealed.post {
+		for hash, idx := range sealed.postIdx {
+			sp := &sealed.postHdrs[idx]
 			if sp.sealed == nil {
-				if s := sealPostings(open.post[hash]); s != nil {
+				if s := sealPostings(open.postingsOf(hash)); s != nil {
 					sp.sealed = s
 					sp.ids, sp.off, sp.pos = nil, nil, nil
 				}
@@ -178,8 +180,9 @@ func TestSealedBlockBoundaries(t *testing.T) {
 			t.Fatalf("n=%d phrase:\n sealed %s\n open   %s", n, got, want)
 		}
 		// Unseal restores the open rows exactly.
-		for hash, sp := range sealed.post {
-			op := open.post[hash]
+		for hash, idx := range sealed.postIdx {
+			sp := &sealed.postHdrs[idx]
+			op := open.postingsOf(hash)
 			sp.openSealed()
 			if fmt.Sprint(sp.ids) != fmt.Sprint(op.ids) ||
 				fmt.Sprint(sp.off) != fmt.Sprint(op.off) ||
@@ -258,7 +261,8 @@ func TestSealedZeroAlloc(t *testing.T) {
 // 4 per offset boundary, 4 per position.
 func openBytes(ix *Index) uint64 {
 	var total uint64
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		total += 8*uint64(len(p.ids)) + 4*uint64(len(p.off)) + 4*uint64(len(p.pos))
 	}
 	return total
@@ -447,7 +451,8 @@ func BenchmarkMatchPhraseSealed(b *testing.B) { benchmarkMatchPhrase(b, sealedBe
 
 func sealedBytes(ix *Index) uint64 {
 	var total uint64
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		// Open leftovers (rare terms the directory would bloat) count
 		// at open rates: the tally stays honest.
 		if p.sealed == nil {
@@ -480,15 +485,16 @@ func TestSealedSpace(t *testing.T) {
 	}
 	// The adoption policy, pinned per list: sealed means smaller, open
 	// means the packed form was nil (unsealable gap) or no smaller.
-	for hash, sp := range sealed.post {
-		openList := openBytesOf(open.post[hash])
+	for hash, idx := range sealed.postIdx {
+		sp := &sealed.postHdrs[idx]
+		openList := openBytesOf(open.postingsOf(hash))
 		if sp.sealed != nil {
 			if sb := sp.sealed.sealedBytes(); sb >= openList {
 				t.Fatalf("term %x: sealed %d bytes >= open %d", hash, sb, openList)
 			}
 			continue
 		}
-		if s := sealPostings(open.post[hash]); s != nil && s.sealedBytes() < openList {
+		if s := sealPostings(open.postingsOf(hash)); s != nil && s.sealedBytes() < openList {
 			t.Fatalf("term %x: open at %d bytes but packed would cost %d", hash, openList, s.sealedBytes())
 		}
 	}
@@ -499,7 +505,7 @@ func TestSealedSpace(t *testing.T) {
 	ix.Add(1, "gap term")
 	ix.Add(DocID(1)<<40, "gap term")
 	ix.Seal()
-	p := ix.post[mustHash(t, "gap")]
+	p := ix.postingsOf(mustHash(t, "gap"))
 	if p == nil || p.sealed != nil {
 		t.Fatal("wide-gap list should stay open")
 	}
@@ -516,7 +522,8 @@ func TestSealedBasesPacked(t *testing.T) {
 	_, sealed := sealTwin(t, sealedCorpusDocs())
 	var words, docs uint64
 	blocks := 0
-	for _, p := range sealed.post {
+	for _, idx := range sealed.postIdx {
+		p := &sealed.postHdrs[idx]
 		s := p.sealed
 		if s == nil {
 			continue

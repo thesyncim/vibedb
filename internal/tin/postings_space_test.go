@@ -19,7 +19,8 @@ func TestPostingsSpaceFootprint(t *testing.T) {
 	ix.ensureSorted()
 
 	var total uint64
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if uint64(len(p.off)) != uint64(len(p.ids))+1 {
 			t.Fatalf("off boundaries %d != ids %d + 1", len(p.off), len(p.ids))
 		}
@@ -36,7 +37,8 @@ func TestPostingsSpaceFootprint(t *testing.T) {
 	}
 	wide.ensureSorted()
 	var wids, woff, wpos uint64
-	for _, p := range wide.post {
+	for _, idx := range wide.postIdx {
+		p := &wide.postHdrs[idx]
 		// Find the "common" list: 100 documents, 100 occurrences.
 		if len(p.ids) != 100 {
 			continue

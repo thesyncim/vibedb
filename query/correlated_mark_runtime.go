@@ -949,7 +949,7 @@ func (b *markBinding) validateValueDomains(kinds uint8, probe scalar, op Op) err
 	return nil
 }
 
-func (p *plan) validateHeapMarkDependencies(catalog store.DatabaseSnapshot) error {
+func (p *plan) validateHeapMarkDependencies(catalog heapCatalog) error {
 	for i := range p.marks {
 		if _, ok := catalog.Collection(p.marks[i].collection); !ok {
 			return fmt.Errorf(
@@ -964,7 +964,7 @@ func (p *plan) validateHeapMarkDependencies(catalog store.DatabaseSnapshot) erro
 func (p *plan) bindMarks(
 	w *Workspace,
 	outer store.Snapshot,
-	catalog store.DatabaseSnapshot,
+	catalog heapCatalog,
 	work *heapWorkBudget,
 ) error {
 	if len(p.marks) == 0 {

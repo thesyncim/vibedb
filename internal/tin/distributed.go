@@ -277,7 +277,7 @@ func CollectShardStats(shardID uint32, ix *Index, terms []uint64, dst *ShardStat
 	dst.TermDFs = extendN(dst.TermDFs[:0], len(terms))
 	for i, t := range terms {
 		var df uint64
-		if p := ix.post[t]; p != nil {
+		if p := ix.postingsOf(t); p != nil {
 			df = uint64(p.docCount())
 		}
 		dst.TermDFs[i] = TermDF{Term: t, DF: df}
@@ -399,7 +399,7 @@ func SearchShardWithGlobalStats(
 
 	switch q.Op {
 	case OpTerm:
-		return ix.scoreSingleTopKCore(sc, ix.post[q.Term], nDocs, avg, gs.DF(q.Term), q.boostOf(), topK, out)
+		return ix.scoreSingleTopKCore(sc, ix.postingsOf(q.Term), nDocs, avg, gs.DF(q.Term), q.boostOf(), topK, out)
 	case OpAnd:
 		kids := q.Kids
 		if len(kids) == 0 || !allTerms(kids) {

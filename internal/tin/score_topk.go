@@ -34,7 +34,7 @@ package tin
 // term, empty index, or topK outside 1..nHits-1, which the old pipeline
 // serves directly).
 func (ix *Index) scoreSingleTopK(sc *queryScratch, term uint64, boost float64, topK int, out []Scored) ([]Scored, bool) {
-	p := ix.post[term]
+	p := ix.postingsOf(term)
 	if p == nil || ix.nDocs == 0 {
 		return out, false
 	}

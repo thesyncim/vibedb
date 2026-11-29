@@ -57,9 +57,33 @@ type Source struct {
 	payload unsafe.Pointer
 	heap    store.Snapshot
 	file    *durable.Snapshot
-	catalog store.DatabaseSnapshot
+	catalog heapCatalog
 	files   durable.DatabaseSnapshot
 	name    string
+}
+
+// NamedSnapshot pairs a collection name with its immutable heap snapshot for
+// multi-collection execution constructed directly via [store.Builder].
+type NamedSnapshot struct {
+	Name     string
+	Snapshot store.Snapshot
+}
+
+type heapCatalog struct {
+	db    store.DatabaseSnapshot
+	named []NamedSnapshot
+}
+
+func (c heapCatalog) Collection(name string) (store.Snapshot, bool) {
+	if len(c.named) != 0 {
+		for i := range c.named {
+			if c.named[i].Name == name {
+				return c.named[i].Snapshot, true
+			}
+		}
+		return store.Snapshot{}, false
+	}
+	return c.db.Collection(name)
 }
 
 // ValidatedRawSource holds one validated JSON document for synchronous point
@@ -92,7 +116,7 @@ func (s Source) subquerySource(outer, collection string) (Source, error) {
 	}
 	switch s.kind {
 	case sourceDatabase:
-		return FromDatabase(s.catalog, collection), nil
+		return Source{kind: sourceDatabase, catalog: s.catalog, name: collection}, nil
 	case sourceFileDatabase:
 		return FromFileDatabase(s.files, collection), nil
 	case sourceHeapSnapshot, sourceFileSnapshot, sourceFileColumnar, sourceSegment, sourceSnapshotOverlay, sourceFileFiltered:
@@ -346,7 +370,14 @@ func FromSnapshotOverlay(s store.Snapshot, overlay *FileOverlaySource) Source {
 // A query with no join is unaffected and may use whichever Source is
 // convenient.
 func FromDatabase(catalog store.DatabaseSnapshot, collection string) Source {
-	return Source{kind: sourceDatabase, catalog: catalog, name: collection}
+	return Source{kind: sourceDatabase, catalog: heapCatalog{db: catalog}, name: collection}
+}
+
+// FromNamedSnapshots names collection as the driving side of a query executed
+// against a caller-assembled set of immutable heap snapshots (for example,
+// materialized in bulk via [store.NewBuilder]).
+func FromNamedSnapshots(snapshots []NamedSnapshot, collection string) Source {
+	return Source{kind: sourceDatabase, catalog: heapCatalog{named: snapshots}, name: collection}
 }
 
 // FromFileDatabase names collection as the driving side of a query executed
@@ -616,7 +647,7 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 			return err
 		}
 		e.Stats = ExecStats{}
-		return p.runSnapshotInto(e, src.heap, store.DatabaseSnapshot{})
+		return p.runSnapshotInto(e, src.heap, heapCatalog{})
 	case sourceFileSnapshot:
 		if err := rejectJoins(p, "FromFile"); err != nil {
 			return err
@@ -743,7 +774,7 @@ func (p *plan) runEmptyFileDatabaseInto(
 	e.Workspace.eval.bindMarks(nil)
 	e.Stats = ExecStats{Workers: n.workers}
 	err = p.runSnapshotRows(
-		&e.Result, store.Snapshot{}, store.DatabaseSnapshot{},
+		&e.Result, store.Snapshot{}, heapCatalog{},
 		&e.Workspace, n.workers,
 	)
 	e.Workspace.collectJoinStats(p, &e.Stats)

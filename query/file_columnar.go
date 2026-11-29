@@ -172,7 +172,7 @@ func (p *plan) runFileColumnarSourceInto(
 		// Empty snapshot: use the authoritative zero-row reducer.
 		e.Stats = ExecStats{Workers: 1, ColumnarScan: true}
 		return p.runSnapshotRows(
-			&e.Result, store.Snapshot{}, store.DatabaseSnapshot{},
+			&e.Result, store.Snapshot{}, heapCatalog{},
 			&e.Workspace, 1,
 		)
 	}

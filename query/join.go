@@ -711,7 +711,7 @@ func (w *Workspace) resetJoinBindings() {
 func (p *plan) bindJoins(
 	w *Workspace,
 	outer store.Snapshot,
-	catalog store.DatabaseSnapshot,
+	catalog heapCatalog,
 	limit, ratio int,
 	pairBudget *joinPairBudget,
 	workBudget *heapWorkBudget,
@@ -775,7 +775,7 @@ func (p *plan) bindJoins(
 // bind runs one join clause's inner side and installs the strategy it measured.
 func (j *planJoin) bind(
 	b *joinBinding,
-	catalog store.DatabaseSnapshot,
+	catalog heapCatalog,
 	limit, outerRows, ratio int,
 	pairBudget *joinPairBudget,
 	workBudget *heapWorkBudget,

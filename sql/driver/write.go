@@ -1149,10 +1149,10 @@ func (d *database) createIndexLockedContext(
 		Unique: definition.Unique,
 		Method: indexDefinitionMethod(definition),
 	})
-	candidateMeta := *t.meta
+	candidateMeta := cloneTableMeta(t.meta)
 	candidateMeta.Indexes = proposed
 	if err := durable.ValidateOptions(durableOptions(&table{
-		meta: &candidateMeta, schema: t.schema,
+		meta: candidateMeta, schema: t.schema,
 	})); err != nil {
 		return nil, fmt.Errorf(
 			"vibedb: CREATE INDEX %q cannot be represented durably: %w",

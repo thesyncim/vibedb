@@ -3,8 +3,10 @@ package tin
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -47,7 +49,8 @@ func TestSealedStreamParityAndSkipping(t *testing.T) {
 	if sr.Dict().Len() != len(ix.dict) {
 		t.Fatalf("dict len=%d, want %d", sr.Dict().Len(), len(ix.dict))
 	}
-	for h, wantSpell := range ix.dict {
+	for h, sp := range ix.dict {
+		wantSpell := string(ix.spellArena[sp.off : sp.off+sp.length])
 		if got := string(sr.Dict().Lookup(h)); got != wantSpell {
 			t.Fatalf("dict lookup %x: got %q, want %q", h, got, wantSpell)
 		}
@@ -55,7 +58,8 @@ func TestSealedStreamParityAndSkipping(t *testing.T) {
 
 	// Verify RAM footprint is dramatically smaller than total posting bytes.
 	var sealedPostingBytes uint64
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			sealedPostingBytes += p.sealed.sealedBytes()
 		}
@@ -216,7 +220,8 @@ func TestEdgeCasesAndGallopIntersect(t *testing.T) {
 	spaceIx.Seal()
 	var sealedB uint64
 	var postingsCount uint64
-	for _, p := range spaceIx.post {
+	for _, idx := range spaceIx.postIdx {
+		p := &spaceIx.postHdrs[idx]
 		if p.sealed != nil {
 			sealedB += p.sealed.sealedBytes()
 			postingsCount += uint64(p.sealed.n)
@@ -612,8 +617,8 @@ func TestSealedStreamFullQueryParityConcurrentAndMaterialize(t *testing.T) {
 	}
 	hRust, _ := FoldTerm("rust")
 	hMissing, _ := FoldTerm("nonexistenttermxyz")
-	if df, ok := sr.TermStats(hRust); !ok || df != uint64(ix.post[hRust].docCount()) {
-		t.Fatalf("TermStats(rust)=(%d,%v), want (%d,true)", df, ok, ix.post[hRust].docCount())
+	if df, ok := sr.TermStats(hRust); !ok || df != uint64(ix.postingsOf(hRust).docCount()) {
+		t.Fatalf("TermStats(rust)=(%d,%v), want (%d,true)", df, ok, ix.postingsOf(hRust).docCount())
 	}
 	if df, ok := sr.TermStats(hMissing); ok || df != 0 {
 		t.Fatalf("TermStats(missing)=(%d,%v), want (0,false)", df, ok)
@@ -868,4 +873,152 @@ func TestSealedStreamEdgeCasesAndHardenedValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSealedExpandFuzzyRangeParity(t *testing.T) {
+	ix := NewIndex()
+	words := []string{
+		"apple", "apply", "apples", "apricot", "banana", "bandana",
+		"cherry", "date", "elderberry", "fig", "grape", "grapefruit",
+		"zebra", "zephyr", "zero",
+	}
+	for i, w := range words {
+		ix.Add(DocID(i+1), w+" common")
+	}
+	ix.Seal()
+	var buf bytes.Buffer
+	if _, err := WriteSealedStream(ix, &buf); err != nil {
+		t.Fatal(err)
+	}
+	sr, err := OpenSealedAt(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fuzzy parity across prefix lengths and edit distances.
+	for _, tc := range []struct {
+		spell        string
+		prefix, dist int
+	}{
+		{"apple", 1, 1},
+		{"aple", 1, 1},
+		{"apple", 0, 2},
+		{"apple", 10, 1},
+		{"zztop", 1, 1},
+	} {
+		want := ix.expandFuzzy(tc.spell, tc.prefix, tc.dist)
+		got := sr.expandFuzzy(tc.spell, tc.prefix, tc.dist)
+		if !slices.Equal(got, want) {
+			t.Fatalf("expandFuzzy(%q,%d,%d) = %v, want %v", tc.spell, tc.prefix, tc.dist, got, want)
+		}
+	}
+	// Range parity across open/closed bounds.
+	loA, hiG := "ap", "gr"
+	loZ := "zzz"
+	for _, tc := range []struct {
+		lo, hi *string
+	}{
+		{&loA, &hiG},
+		{&loA, nil},
+		{nil, &hiG},
+		{nil, nil},
+		{&loZ, nil},
+	} {
+		want := ix.expandRange(tc.lo, tc.hi)
+		got := sr.expandRange(tc.lo, tc.hi)
+		if !slices.Equal(got, want) {
+			t.Fatalf("expandRange(%v,%v) = %v, want %v", tc.lo, tc.hi, got, want)
+		}
+	}
+}
+
+func TestOpenIndexChurnCompactsDocTermsAndReusesPostings(t *testing.T) {
+	ix := NewIndex()
+	// Repeatedly overwrite 32 documents with unique terms to trigger docTerms compaction and postFree reuse.
+	for round := 0; round < 200; round++ {
+		for doc := 0; doc < 32; doc++ {
+			ix.Add(DocID(doc+1), fmt.Sprintf("common alpha%d_%d beta%d_%d gamma%d_%d", round, doc, round, doc, round, doc))
+		}
+	}
+	if ix.Docs() != 32 {
+		t.Fatalf("Docs() = %d, want 32", ix.Docs())
+	}
+	if len(ix.docTerms) > 8192 {
+		t.Fatalf("docTerms did not compact: len=%d", len(ix.docTerms))
+	}
+	// Verify queries match only the latest round's terms.
+	qLatest, err := ix.ParseTINQL("alpha199_0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ix.Match(qLatest, nil); !slices.Equal(got, []DocID{1}) {
+		t.Fatalf("Match(alpha199_0) = %v, want [1]", got)
+	}
+	qOld, err := ix.ParseTINQL("alpha0_0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ix.Match(qOld, nil); len(got) != 0 {
+		t.Fatalf("Match(alpha0_0) = %v, want empty", got)
+	}
+	// Removing all docs resets docTerms cleanly.
+	for doc := 0; doc < 32; doc++ {
+		ix.Remove(DocID(doc + 1))
+	}
+	if ix.Docs() != 0 || len(ix.docTerms) != 0 {
+		t.Fatalf("after full remove: docs=%d docTerms=%d", ix.Docs(), len(ix.docTerms))
+	}
+}
+
+func BenchmarkExpandFuzzyAndRange(b *testing.B) {
+	ix := NewIndex()
+	for i := 0; i < 2000; i++ {
+		ix.Add(DocID(i+1), fmt.Sprintf("term%04d word%04d alpha%04d beta%04d", i, i, i, i))
+	}
+	ix.Seal()
+	var buf bytes.Buffer
+	if _, err := WriteSealedStream(ix, &buf); err != nil {
+		b.Fatal(err)
+	}
+	sr, err := OpenSealedAt(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	lo, hi := "alpha0100", "alpha0120"
+
+	b.Run("OpenFuzzy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			hits := ix.expandFuzzy("alpha0105", 1, 1)
+			if len(hits) == 0 {
+				b.Fatal("expected hits")
+			}
+		}
+	})
+	b.Run("SealedFuzzy", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			hits := sr.expandFuzzy("alpha0105", 1, 1)
+			if len(hits) == 0 {
+				b.Fatal("expected hits")
+			}
+		}
+	})
+	b.Run("OpenRange", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			hits := ix.expandRange(&lo, &hi)
+			if len(hits) == 0 {
+				b.Fatal("expected hits")
+			}
+		}
+	})
+	b.Run("SealedRange", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			hits := sr.expandRange(&lo, &hi)
+			if len(hits) == 0 {
+				b.Fatal("expected hits")
+			}
+		}
+	})
 }

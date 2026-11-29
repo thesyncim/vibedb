@@ -46,21 +46,31 @@ const (
 type Index struct {
 	mu sync.RWMutex
 
-	docs     map[DocID]docMeta
-	post     map[uint64]*postings
+	docs         map[DocID]docMeta
+	docTerms     []uint64
+	deadDocTerms uint64
+	postIdx  map[uint64]uint32
+	postHdrs []postings
+	postFree []uint32
+	idSlab      []DocID
+	offSlab     []uint32
+	posSlab     []uint32
+	openSlabLen int
 	nDocs    int
 	tokens   uint64
 	sorted   bool
 	foldBuf  []byte
 	spellBuf []byte
 
-	// dict maps term hashes to their first-seen folded spelling. spellIdx
-	// orders the same vocabulary by spelling for wildcard, fuzzy, range,
-	// and regex expansion. Spellings are never pruned on Remove: a removed
-	// term keeps its spelling but its posting list is gone, so expansions
-	// over it simply match nothing.
-	dict     map[uint64]string
-	spellIdx []spellEntry
+	// dict maps term hashes to their first-seen folded spelling span inside
+	// spellArena. spellIdx orders the same vocabulary by spelling for wildcard,
+	// fuzzy, range, and regex expansion. Both maps/slices and spellArena are
+	// pointer-free so the Go GC does not scan the vocabulary. Spellings are
+	// never pruned on Remove: a removed term keeps its spelling but its posting
+	// list is gone, so expansions over it simply match nothing.
+	dict       map[uint64]spellSpan
+	spellIdx   []spellEntry
+	spellArena []byte
 	// maxSpell bounds fuzzy DP scratch; it only grows with the vocabulary.
 	maxSpell int
 
@@ -258,18 +268,34 @@ func (sc *queryScratch) docLength(ix *Index, id DocID) uint32 {
 	return ix.docs[id].length
 }
 
-// spellEntry is one vocabulary row ordered by spelling.
-type spellEntry struct {
-	spell string
-	hash  uint64
+// spellSpan locates one folded spelling inside Index.spellArena without a Go
+// string pointer, keeping Index.dict GC-invisible (noscan).
+type spellSpan struct {
+	off    uint32
+	length uint32
 }
 
-// docMeta tracks per-document statistics for BM25 and the term list needed
-// for exact Remove.
-type docMeta struct {
+// spellEntry is one vocabulary row ordered by spelling, referencing bytes in
+// Index.spellArena without pointers.
+type spellEntry struct {
+	off    uint32
 	length uint32
-	terms  []uint64
+	hash   uint64
 }
+
+// docMeta tracks per-document statistics for BM25 and the term slice span in
+// Index.docTerms needed for exact Remove, with zero pointers.
+type docMeta struct {
+	length  uint32
+	termOff uint32
+	termLen uint32
+}
+
+const (
+	openInitCap     = 4
+	openMinSlabRows = 32 * openInitCap
+	openMaxSlabRows = 1024 * openInitCap
+)
 
 // postings is one term's posting list. ids is sorted exactly when the
 // index's sorted flag holds; pos holds per-document positions with offsets
@@ -284,12 +310,67 @@ type postings struct {
 	sealed *sealedPostings
 }
 
+func (ix *Index) postingsOf(hash uint64) *postings {
+	if idx, ok := ix.postIdx[hash]; ok {
+		return &ix.postHdrs[idx]
+	}
+	return nil
+}
+
+func (ix *Index) putPostingsLocked(hash uint64, p postings) *postings {
+	if idx, ok := ix.postIdx[hash]; ok {
+		ix.postHdrs[idx] = p
+		return &ix.postHdrs[idx]
+	}
+	var idx uint32
+	if n := len(ix.postFree); n > 0 {
+		idx = ix.postFree[n-1]
+		ix.postFree = ix.postFree[:n-1]
+		ix.postHdrs[idx] = p
+	} else {
+		idx = uint32(len(ix.postHdrs))
+		ix.postHdrs = append(ix.postHdrs, p)
+	}
+	ix.postIdx[hash] = idx
+	return &ix.postHdrs[idx]
+}
+
+func (ix *Index) allocOpenPostingsLocked(hash uint64) *postings {
+	if len(ix.idSlab) < openInitCap {
+		n := ix.openSlabLen * 2
+		if n < openMinSlabRows {
+			n = openMinSlabRows
+		} else if n > openMaxSlabRows {
+			n = openMaxSlabRows
+		}
+		ix.openSlabLen = n
+		ix.idSlab = make([]DocID, n)
+		ix.offSlab = make([]uint32, n)
+		ix.posSlab = make([]uint32, n)
+	}
+	ids := ix.idSlab[:0:openInitCap]
+	ix.idSlab = ix.idSlab[openInitCap:]
+
+	off := ix.offSlab[:1:openInitCap]
+	off[0] = 0
+	ix.offSlab = ix.offSlab[openInitCap:]
+
+	pos := ix.posSlab[:0:openInitCap]
+	ix.posSlab = ix.posSlab[openInitCap:]
+
+	return ix.putPostingsLocked(hash, postings{ids: ids, off: off, pos: pos})
+}
+
+func (ix *Index) spellBytes(off, length uint32) []byte {
+	return ix.spellArena[off : off+length]
+}
+
 // NewIndex returns an empty Index.
 func NewIndex() *Index {
 	return &Index{
-		docs: make(map[DocID]docMeta),
-		post: make(map[uint64]*postings),
-		dict: make(map[uint64]string),
+		docs:    make(map[DocID]docMeta),
+		postIdx: make(map[uint64]uint32),
+		dict:    make(map[uint64]spellSpan),
 	}
 }
 
@@ -309,22 +390,27 @@ func (ix *Index) Clone() *Index {
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 	cp := &Index{
-		docs:      make(map[DocID]docMeta, len(ix.docs)),
-		post:      make(map[uint64]*postings, len(ix.post)),
-		nDocs:     ix.nDocs,
-		tokens:    ix.tokens,
-		sorted:    ix.sorted,
-		dict:      make(map[uint64]string, len(ix.dict)),
-		spellIdx:  append([]spellEntry(nil), ix.spellIdx...),
-		maxSpell:  ix.maxSpell,
-		minDocLen: ix.minDocLen,
+		docs:         make(map[DocID]docMeta, len(ix.docs)),
+		docTerms:     append([]uint64(nil), ix.docTerms...),
+		deadDocTerms: ix.deadDocTerms,
+		postIdx:    make(map[uint64]uint32, len(ix.postIdx)),
+		postHdrs:   make([]postings, 0, len(ix.postIdx)),
+		nDocs:      ix.nDocs,
+		tokens:     ix.tokens,
+		sorted:     ix.sorted,
+		dict:       make(map[uint64]spellSpan, len(ix.dict)),
+		spellIdx:   append([]spellEntry(nil), ix.spellIdx...),
+		spellArena: append([]byte(nil), ix.spellArena...),
+		maxSpell:   ix.maxSpell,
+		minDocLen:  ix.minDocLen,
 	}
 	for id, meta := range ix.docs {
 		cp.docs[id] = meta
 	}
-	for h, p := range ix.post {
+	for h, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
-			cp.post[h] = &postings{sealed: p.sealed}
+			cp.putPostingsLocked(h, postings{sealed: p.sealed})
 			continue
 		}
 		ids := make([]DocID, len(p.ids))
@@ -333,7 +419,7 @@ func (ix *Index) Clone() *Index {
 		copy(off, p.off)
 		pos := make([]uint32, len(p.pos))
 		copy(pos, p.pos)
-		cp.post[h] = &postings{ids: ids, off: off, pos: pos}
+		cp.putPostingsLocked(h, postings{ids: ids, off: off, pos: pos})
 	}
 	for h, sp := range ix.dict {
 		cp.dict[h] = sp
@@ -366,12 +452,12 @@ func (ix *Index) Add(id DocID, text string) {
 	}
 
 	var length uint32
-	var terms []uint64
+	termOff := uint32(len(ix.docTerms))
 	ix.spellBuf = ix.spellBuf[:0]
 	spell := &ix.spellBuf
 	emit := func(hash uint64, pos uint32, spelling []byte) {
 		length++
-		terms = ix.appendLocked(id, hash, pos, terms)
+		ix.appendLocked(id, hash, pos)
 		ix.learnLocked(hash, spelling)
 	}
 	if len(text) >= simdFoldThreshold && len(text) <= maxFoldDoc {
@@ -385,7 +471,7 @@ func (ix *Index) Add(id DocID, text string) {
 		scanStringRec(text, spell, emit)
 	}
 	ix.noteDocLength(id, length)
-	ix.docs[id] = docMeta{length: length, terms: terms}
+	ix.docs[id] = docMeta{length: length, termOff: termOff, termLen: uint32(len(ix.docTerms)) - termOff}
 	ix.nDocs++
 	ix.tokens += uint64(length)
 	ix.sorted = false
@@ -398,7 +484,7 @@ func (ix *Index) Add(id DocID, text string) {
 //
 // The buffer is used only for the call's duration and never retained:
 // postings keep hashes and positions, the vocabulary copies new spellings
-// into owned strings. Callers reuse one buffer across documents with no
+// into Index.spellArena. Callers reuse one buffer across documents with no
 // per-call conversion; Add stays for string owners.
 func (ix *Index) AddBytes(id DocID, text []byte) {
 	ix.mu.Lock()
@@ -409,12 +495,12 @@ func (ix *Index) AddBytes(id DocID, text []byte) {
 	}
 
 	var length uint32
-	var terms []uint64
+	termOff := uint32(len(ix.docTerms))
 	ix.spellBuf = ix.spellBuf[:0]
 	spell := &ix.spellBuf
 	emit := func(hash uint64, pos uint32, spelling []byte) {
 		length++
-		terms = ix.appendLocked(id, hash, pos, terms)
+		ix.appendLocked(id, hash, pos)
 		ix.learnLocked(hash, spelling)
 	}
 	if len(text) >= simdFoldThreshold && len(text) <= maxFoldDoc {
@@ -428,21 +514,20 @@ func (ix *Index) AddBytes(id DocID, text []byte) {
 		scanBytesRec(text, spell, emit)
 	}
 	ix.noteDocLength(id, length)
-	ix.docs[id] = docMeta{length: length, terms: terms}
+	ix.docs[id] = docMeta{length: length, termOff: termOff, termLen: uint32(len(ix.docTerms)) - termOff}
 	ix.nDocs++
 	ix.tokens += uint64(length)
 	ix.sorted = false
 }
 
-// appendLocked appends one token occurrence and returns the document's term
-// list (extended when hash is new to the document, for exact Remove).
-func (ix *Index) appendLocked(id DocID, hash uint64, pos uint32, terms []uint64) []uint64 {
-	p := ix.post[hash]
+// appendLocked appends one token occurrence and records hash into ix.docTerms
+// when hash is new to the document, for exact Remove.
+func (ix *Index) appendLocked(id DocID, hash uint64, pos uint32) {
+	p := ix.postingsOf(hash)
 	if p == nil {
 		// off holds one boundary per entry plus the initial zero, so
 		// positionsOf(row) is always pos[off[row]:off[row+1]].
-		p = &postings{off: []uint32{0}}
-		ix.post[hash] = p
+		p = ix.allocOpenPostingsLocked(hash)
 	}
 	// Mutating a sealed list decodes it in place first; Seal is a
 	// build-final optimization, not a lock.
@@ -450,12 +535,12 @@ func (ix *Index) appendLocked(id DocID, hash uint64, pos uint32, terms []uint64)
 	if n := len(p.ids); n > 0 && p.ids[n-1] == id {
 		p.pos = append(p.pos, pos)
 		p.off[n] = uint32(len(p.pos))
-		return terms
+		return
 	}
 	p.ids = append(p.ids, id)
 	p.pos = append(p.pos, pos)
 	p.off = append(p.off, uint32(len(p.pos)))
-	return append(terms, hash)
+	ix.docTerms = append(ix.docTerms, hash)
 }
 
 // Remove drops id from the index, reporting whether it was present.
@@ -477,11 +562,12 @@ func (ix *Index) removeLocked(id DocID, old docMeta) {
 	// replaced documents. The sort is amortized — the next Match would
 	// pay it anyway.
 	ix.ensureSorted()
-	for _, hash := range old.terms {
-		p := ix.post[hash]
-		if p == nil {
+	for _, hash := range ix.docTerms[old.termOff : old.termOff+old.termLen] {
+		idx, ok := ix.postIdx[hash]
+		if !ok {
 			continue
 		}
+		p := &ix.postHdrs[idx]
 		p.openSealed()
 		n := len(p.ids)
 		lo, hi := 0, n
@@ -505,7 +591,9 @@ func (ix *Index) removeLocked(id DocID, old docMeta) {
 		p.ids = append(p.ids[:lo], p.ids[lo+1:]...)
 		p.off = append(p.off[:lo], p.off[lo+1:]...)
 		if len(p.ids) == 0 {
-			delete(ix.post, hash)
+			ix.postHdrs[idx] = postings{}
+			delete(ix.postIdx, hash)
+			ix.postFree = append(ix.postFree, idx)
 		}
 	}
 	delete(ix.docs, id)
@@ -516,6 +604,34 @@ func (ix *Index) removeLocked(id DocID, old docMeta) {
 	}
 	ix.nDocs--
 	ix.tokens -= uint64(old.length)
+	ix.deadDocTerms += uint64(old.termLen)
+	if len(ix.docs) == 0 {
+		ix.docTerms = ix.docTerms[:0]
+		ix.deadDocTerms = 0
+	} else if len(ix.docTerms) > 4096 && ix.deadDocTerms > uint64(len(ix.docTerms))/2 {
+		ix.compactDocTermsLocked()
+	}
+}
+
+func (ix *Index) compactDocTermsLocked() {
+	live := len(ix.docTerms) - int(ix.deadDocTerms)
+	if live < 0 {
+		live = 0
+	}
+	next := make([]uint64, 0, live)
+	for id, meta := range ix.docs {
+		if meta.termLen == 0 {
+			meta.termOff = 0
+			ix.docs[id] = meta
+			continue
+		}
+		off := uint32(len(next))
+		next = append(next, ix.docTerms[meta.termOff:meta.termOff+meta.termLen]...)
+		meta.termOff = off
+		ix.docs[id] = meta
+	}
+	ix.docTerms = next
+	ix.deadDocTerms = 0
 }
 
 // ensureSorted orders every posting list by document. Adds append in
@@ -525,7 +641,8 @@ func (ix *Index) ensureSorted() {
 	if ix.sorted {
 		return
 	}
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		// Sealed lists are sorted by construction; mutators unseal.
 		if p.sealed != nil || len(p.ids) < 2 {
 			continue
@@ -544,7 +661,8 @@ func (ix *Index) Seal() {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.ensureSorted()
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			continue
 		}

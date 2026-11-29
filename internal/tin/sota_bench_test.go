@@ -96,7 +96,7 @@ func TestSealedZeroWidthAndExactBounds(t *testing.T) {
 	ix.Seal()
 
 	h := mustHash(t, "contig")
-	p := ix.post[h]
+	p := ix.postingsOf(h)
 	if p == nil || p.sealed == nil {
 		t.Fatal("expected sealed posting list for 'contig'")
 	}
@@ -154,7 +154,7 @@ func TestSealedContiguousHighDocIDOverflow(t *testing.T) {
 	ix.Seal()
 
 	hHigh := mustHash(t, "highdoc")
-	p := ix.post[hHigh]
+	p := ix.postingsOf(hHigh)
 	if p == nil || p.sealed == nil {
 		t.Fatal("expected sealed list for highdoc")
 	}

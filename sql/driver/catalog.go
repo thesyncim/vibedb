@@ -131,6 +131,18 @@ type tableMeta struct {
 	SealedRecoveryJournalBytes uint64                `json:"sealed_recovery_journal_bytes,omitempty"`
 	MaterializedView           *materializedViewMeta `json:"materialized_view,omitempty"`
 	Stats                      *TableStats           `json:"stats,omitempty"`
+
+	// compiledConstraints caches compiled DEFAULT and CHECK expression
+	// runners for this table-layout epoch. It is lazily populated on first
+	// write and invalidated whenever advanceLayoutEpochLocked publishes a
+	// schema or constraint change.
+	compiledConstraints atomic.Pointer[compiledTableConstraints]
+}
+
+func (m *tableMeta) invalidateCompiledConstraints() {
+	if m != nil {
+		m.compiledConstraints.Store(nil)
+	}
 }
 
 func (m *tableMeta) isMaterializedView() bool {
@@ -389,6 +401,11 @@ type database struct {
 }
 
 func (d *database) advanceLayoutEpochLocked() {
+	for _, t := range d.tables {
+		if t != nil && t.meta != nil {
+			t.meta.invalidateCompiledConstraints()
+		}
+	}
 	d.layoutEpoch.Store(newCatalogLayoutEpoch(d.tables, d.catalog.Views))
 }
 

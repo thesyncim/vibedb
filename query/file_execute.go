@@ -2419,8 +2419,7 @@ func (p *plan) fileGroupResultInto(
 		if err := cancellationCheckpoint(w.cancel, row); err != nil {
 			return result, err
 		}
-		g := group{scalars: groups[row].scalars, accs: groups[row].accs}
-		if err := p.fillAggregateCells(&result, row, g.accs, &g, w); err != nil {
+		if err := p.fillAggregateCells(&result, row, groups[row].accs, groups[row].scalars, w); err != nil {
 			return result, err
 		}
 		for column := range result.Columns {

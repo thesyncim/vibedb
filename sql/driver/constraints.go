@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
@@ -18,6 +20,302 @@ import (
 // ErrCheckViolation reports that an INSERT or UPDATE produced a document that
 // violated one of the table's declared CHECK constraints (PostgreSQL 23514).
 var ErrCheckViolation = errors.New("vibedb: CHECK constraint violated")
+
+// compiledStmtRunner pairs one prepared query.Statement with its warm
+// query.Exec so steady-state DEFAULT and CHECK evaluations reuse both the
+// compiled program and its execution buffers with zero allocations per row.
+type compiledStmtRunner struct {
+	stmt   *query.Statement
+	exec   query.Exec
+	rawSrc query.ValidatedRawSource
+}
+
+// compiledStmtPool caches compiledStmtRunner instances for one SQL expression.
+// A 1-slot atomic hot cache guarantees deterministic zero-allocation reuse on
+// single-goroutine hot paths (including across GC cycles and under -race),
+// while sync.Pool scales concurrent writers without lock contention.
+type compiledStmtPool struct {
+	sql        string
+	compileErr error
+	hot        atomic.Pointer[compiledStmtRunner]
+	pool       sync.Pool
+}
+
+func initCompiledStmtPool(p *compiledStmtPool, sql string) {
+	p.sql = sql
+	stmt, err := query.PrepareStatement(sql)
+	if err != nil {
+		p.compileErr = err
+		return
+	}
+	p.hot.Store(&compiledStmtRunner{stmt: stmt})
+}
+
+func (p *compiledStmtPool) acquire() (*compiledStmtRunner, error) {
+	if p.compileErr != nil {
+		return nil, p.compileErr
+	}
+	if r := p.hot.Swap(nil); r != nil {
+		return r, nil
+	}
+	if v := p.pool.Get(); v != nil {
+		return v.(*compiledStmtRunner), nil
+	}
+	stmt, err := query.PrepareStatement(p.sql)
+	if err != nil {
+		return nil, err
+	}
+	return &compiledStmtRunner{stmt: stmt}, nil
+}
+
+func (p *compiledStmtPool) release(r *compiledStmtRunner) {
+	if r == nil {
+		return
+	}
+	r.exec.Options.Sequences = nil
+	r.rawSrc.Bind(nil)
+	if p.hot.CompareAndSwap(nil, r) {
+		return
+	}
+	p.pool.Put(r)
+}
+
+type compiledDefaultField struct {
+	key                  string
+	encodedKeyLen        int
+	defaultSQL           string
+	identity             string
+	identitySeq          string
+	isIdentitySeqDefault bool
+	staticJSON           []byte
+	runner               compiledStmtPool
+}
+
+type compiledCheckConstraint struct {
+	sql    string
+	runner compiledStmtPool
+}
+
+type compiledTableConstraints struct {
+	defaults []compiledDefaultField
+	checks   []compiledCheckConstraint
+}
+
+func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
+	if m == nil {
+		return nil
+	}
+	if cc := m.compiledConstraints.Load(); cc != nil {
+		return cc
+	}
+	cc := compileTableConstraints(m)
+	if m.compiledConstraints.CompareAndSwap(nil, cc) {
+		return cc
+	}
+	return m.compiledConstraints.Load()
+}
+
+func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
+	cc := &compiledTableConstraints{}
+	if meta.Schema != nil && len(meta.Schema.Fields) > 0 {
+		for i := range meta.Schema.Fields {
+			f := meta.Schema.Fields[i]
+			if f.DefaultSQL == "" && f.Identity == "" {
+				continue
+			}
+			key := strings.TrimPrefix(f.Path, "/")
+			if key == "" || strings.Contains(key, "/") {
+				continue
+			}
+			dup := false
+			for j := range cc.defaults {
+				if cc.defaults[j].key == key {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			cc.defaults = append(cc.defaults, compiledDefaultField{
+				key:           key,
+				encodedKeyLen: jsonStringEncodedLen(byteview.Bytes(key)),
+				defaultSQL:    f.DefaultSQL,
+				identity:      f.Identity,
+				identitySeq:   f.IdentitySequence,
+				isIdentitySeqDefault: f.IdentitySequence != "" &&
+					f.DefaultSQL == "nextval('"+escapeSQLSingleQuote(f.IdentitySequence)+"')",
+			})
+		}
+		for i := range cc.defaults {
+			df := &cc.defaults[i]
+			if df.defaultSQL == "" || (df.identity != "" && df.identitySeq != "") || df.isIdentitySeqDefault {
+				continue
+			}
+			if staticVal, ok := parseStaticDefaultLiteralJSON(df.defaultSQL); ok {
+				df.staticJSON = staticVal
+				continue
+			}
+			initCompiledStmtPool(&df.runner, "SELECT "+df.defaultSQL)
+		}
+	}
+	if len(meta.Checks) > 0 {
+		cc.checks = make([]compiledCheckConstraint, 0, len(meta.Checks))
+		for _, checkSQL := range meta.Checks {
+			if strings.TrimSpace(checkSQL) == "" {
+				continue
+			}
+			cc.checks = append(cc.checks, compiledCheckConstraint{sql: checkSQL})
+		}
+		for i := range cc.checks {
+			initCompiledStmtPool(&cc.checks[i].runner, "SELECT 1 FROM _check WHERE NOT ("+cc.checks[i].sql+")")
+		}
+	}
+	return cc
+}
+
+// parseStaticDefaultLiteralJSON recognizes pure SQL literal DEFAULT values
+// (NULL, TRUE, FALSE, single-quoted strings without backslash escapes, and
+// simple integer/decimal literals) and pre-encodes their JSON representation.
+// Any expression, cast, or function call returns ok=false and is compiled into
+// a reusable query.Statement instead.
+func parseStaticDefaultLiteralJSON(defaultSQL string) ([]byte, bool) {
+	s := strings.TrimSpace(defaultSQL)
+	if s == "" {
+		return nil, false
+	}
+	if strings.EqualFold(s, "null") {
+		return jsonNullBytes, true
+	}
+	if strings.EqualFold(s, "true") {
+		return []byte("true"), true
+	}
+	if strings.EqualFold(s, "false") {
+		return []byte("false"), true
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		inner := s[1 : len(s)-1]
+		hasDoubleQuote := false
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' {
+				return nil, false
+			}
+			if inner[i] == '\'' {
+				if i+1 >= len(inner) || inner[i+1] != '\'' {
+					return nil, false
+				}
+				hasDoubleQuote = true
+				i++
+			}
+		}
+		if !hasDoubleQuote {
+			return appendJSONString(nil, inner), true
+		}
+		unescaped := strings.ReplaceAll(inner, "''", "'")
+		return appendJSONString(nil, unescaped), true
+	}
+	// Plain JSON-compatible integer/decimal literal up to 18 characters.
+	if len(s) <= 18 {
+		i := 0
+		if s[0] == '-' {
+			i = 1
+			if i >= len(s) {
+				return nil, false
+			}
+		}
+		if s[i] == '0' {
+			i++
+			if i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				return nil, false
+			}
+		} else if s[i] >= '1' && s[i] <= '9' {
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+		} else {
+			return nil, false
+		}
+		if i < len(s) && s[i] == '.' {
+			i++
+			fracStart := i
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			if i == fracStart || s[i-1] == '0' {
+				return nil, false
+			}
+		}
+		if i == len(s) && s != "-0" {
+			return []byte(s), true
+		}
+	}
+	return nil, false
+}
+
+func (df *compiledDefaultField) evalInto(
+	dst []byte,
+	maxDocumentBytes int,
+	seqProvider query.SequenceProvider,
+) ([]byte, []byte, error) {
+	if df.isIdentitySeqDefault {
+		if seqProvider != nil {
+			v, seqErr := seqProvider.NextVal(df.identitySeq)
+			if seqErr != nil {
+				return dst, nil, seqErr
+			}
+			start := len(dst)
+			dst = strconv.AppendInt(dst, v, 10)
+			return dst, dst[start:], nil
+		}
+		val, err := evalDefaultExpressionJSON(df.defaultSQL, maxDocumentBytes, nil)
+		if err != nil {
+			return dst, nil, err
+		}
+		start := len(dst)
+		dst = append(dst, val...)
+		return dst, dst[start:], nil
+	}
+	if df.staticJSON != nil {
+		return dst, df.staticJSON, nil
+	}
+	r, err := df.runner.acquire()
+	if err != nil {
+		return dst, nil, err
+	}
+	r.exec.Options.Sequences = seqProvider
+	cur, runErr := r.stmt.RunInto(&r.exec, query.Source{}, nil)
+	if runErr != nil {
+		df.runner.release(r)
+		return dst, nil, runErr
+	}
+	if !cur.Next() {
+		df.runner.release(r)
+		return dst, jsonNullBytes, nil
+	}
+	cell := cur.Cell(0)
+	if cell.IsNull() {
+		df.runner.release(r)
+		return dst, jsonNullBytes, nil
+	}
+	raw := cell.JSON()
+	if cell.Kind() == query.TypeNumber {
+		if integer, ok := canonicalComputedInteger(raw, maxDocumentBytes); ok {
+			raw = integer
+		}
+	}
+	start := len(dst)
+	dst = append(dst, raw...)
+	val := dst[start:]
+	df.runner.release(r)
+	return dst, val, nil
+}
+
+var defaultValScratchPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 256)
+		return &buf
+	},
+}
 
 type defaultFieldSlot struct {
 	key         string
@@ -69,35 +367,25 @@ func applyColumnDefaultsAndIdentityOnly(
 	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 {
 		return document, nil
 	}
-	var slotsBuf [16]defaultFieldSlot
-	slots := slotsBuf[:0]
-	for i := range meta.Schema.Fields {
-		f := meta.Schema.Fields[i]
-		if f.DefaultSQL == "" && f.Identity == "" {
-			continue
-		}
-		key := strings.TrimPrefix(f.Path, "/")
-		if key == "" || strings.Contains(key, "/") {
-			continue
-		}
-		dup := false
-		for j := range slots {
-			if slots[j].key == key {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			slots = append(slots, defaultFieldSlot{
-				key:         key,
-				defaultSQL:  f.DefaultSQL,
-				identity:    f.Identity,
-				identitySeq: f.IdentitySequence,
-			})
-		}
-	}
-	if len(slots) == 0 {
+	cc := meta.compiledConstraintsFor()
+	if cc == nil || len(cc.defaults) == 0 {
 		return document, nil
+	}
+	defs := cc.defaults
+	var slotsBuf [16]defaultFieldSlot
+	var slots []defaultFieldSlot
+	if len(defs) <= len(slotsBuf) {
+		slots = slotsBuf[:len(defs)]
+	} else {
+		slots = make([]defaultFieldSlot, len(defs))
+	}
+	for i := range defs {
+		slots[i] = defaultFieldSlot{
+			key:         defs[i].key,
+			defaultSQL:  defs[i].defaultSQL,
+			identity:    defs[i].identity,
+			identitySeq: defs[i].identitySeq,
+		}
 	}
 	idx, poolBuf, err := buildPooledJSONIndex(document)
 	if err != nil {
@@ -131,7 +419,7 @@ func applyColumnDefaultsAndIdentityOnly(
 				keyBytes = keyText
 			}
 			for j := range slots {
-				if !slots[j].present && string(keyBytes) == slots[j].key {
+				if !slots[j].present && byteview.String(keyBytes) == slots[j].key {
 					slots[j].present = true
 					break
 				}
@@ -169,33 +457,60 @@ func applyColumnDefaultsAndIdentityOnly(
 	if missing == 0 && replacements == 0 {
 		return document, nil
 	}
+	var valScratchPtr *[]byte
+	var valScratch []byte
+	defer func() {
+		if valScratchPtr != nil && cap(valScratch) <= 64*1024 {
+			*valScratchPtr = valScratch[:0]
+			defaultValScratchPool.Put(valScratchPtr)
+		}
+	}()
+	ensureValScratch := func() {
+		if valScratchPtr == nil {
+			valScratchPtr = defaultValScratchPool.Get().(*[]byte)
+			valScratch = (*valScratchPtr)[:0]
+		}
+	}
 	for i := range slots {
 		if slots[i].present && !slots[i].replace {
 			continue
 		}
-		if slots[i].identity != "" && slots[i].identitySeq != "" {
+		df := &defs[i]
+		if df.identity != "" && df.identitySeq != "" {
 			if seqProvider == nil {
-				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: sequence provider unavailable", slots[i].key)
+				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: sequence provider unavailable", df.key)
 			}
-			v, seqErr := seqProvider.NextVal(slots[i].identitySeq)
+			v, seqErr := seqProvider.NextVal(df.identitySeq)
 			if seqErr != nil {
-				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: %w", slots[i].key, seqErr)
+				return nil, fmt.Errorf("vibedb: evaluate IDENTITY for %q: %w", df.key, seqErr)
 			}
-			slots[i].value = strconv.AppendInt(nil, v, 10)
+			ensureValScratch()
+			start := len(valScratch)
+			valScratch = strconv.AppendInt(valScratch, v, 10)
+			slots[i].value = valScratch[start:]
 			continue
 		}
-		if slots[i].identitySeq != "" && seqProvider != nil &&
-			slots[i].defaultSQL == "nextval('"+escapeSQLSingleQuote(slots[i].identitySeq)+"')" {
-			v, seqErr := seqProvider.NextVal(slots[i].identitySeq)
+		if df.isIdentitySeqDefault && seqProvider != nil {
+			v, seqErr := seqProvider.NextVal(df.identitySeq)
 			if seqErr != nil {
-				return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", slots[i].key, seqErr)
+				return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", df.key, seqErr)
 			}
-			slots[i].value = strconv.AppendInt(nil, v, 10)
+			ensureValScratch()
+			start := len(valScratch)
+			valScratch = strconv.AppendInt(valScratch, v, 10)
+			slots[i].value = valScratch[start:]
 			continue
 		}
-		val, evalErr := evalDefaultExpressionJSON(slots[i].defaultSQL, maxDocumentBytes, seqProvider)
+		if df.staticJSON != nil {
+			slots[i].value = df.staticJSON
+			continue
+		}
+		ensureValScratch()
+		var val []byte
+		var evalErr error
+		valScratch, val, evalErr = df.evalInto(valScratch, maxDocumentBytes, seqProvider)
 		if evalErr != nil {
-			return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", slots[i].key, evalErr)
+			return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", df.key, evalErr)
 		}
 		slots[i].value = val
 	}
@@ -220,7 +535,7 @@ func applyColumnDefaultsAndIdentityOnly(
 		if slots[i].present {
 			continue
 		}
-		add := jsonStringEncodedLen(byteview.Bytes(slots[i].key)) + 1 + len(slots[i].value)
+		add := defs[i].encodedKeyLen + 1 + len(slots[i].value)
 		if maxDocumentBytes > 0 && (totalBytes > maxDocumentBytes || add > maxDocumentBytes-totalBytes) {
 			return nil, durable.ErrDocumentTooLarge
 		}
@@ -348,6 +663,22 @@ func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, seqProvi
 	return cp, nil
 }
 
+func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, maxDocumentBytes int, seqProvider query.SequenceProvider) ([]byte, error) {
+	if meta != nil {
+		if cc := meta.compiledConstraintsFor(); cc != nil {
+			for i := range cc.defaults {
+				df := &cc.defaults[i]
+				if df.key == key && df.defaultSQL == defaultSQL {
+					var buf []byte
+					_, val, err := df.evalInto(buf, maxDocumentBytes, seqProvider)
+					return val, err
+				}
+			}
+		}
+	}
+	return evalDefaultExpressionJSON(defaultSQL, maxDocumentBytes, seqProvider)
+}
+
 // validateCheckConstraints evaluates every declared CHECK constraint against
 // document using the native compiled predicate engine. Per SQL 3-valued logic,
 // TRUE and NULL pass; only FALSE violates the CHECK constraint.
@@ -355,27 +686,29 @@ func validateCheckConstraints(meta *tableMeta, document []byte) error {
 	if meta == nil || len(meta.Checks) == 0 {
 		return nil
 	}
-	var rawSrc query.ValidatedRawSource
-	rawSrc.Bind(document)
-	src := query.FromValidatedRaw(&rawSrc)
-	var exec query.Exec
-	defer exec.Release()
-	for _, checkSQL := range meta.Checks {
-		if strings.TrimSpace(checkSQL) == "" {
-			continue
+	cc := meta.compiledConstraintsFor()
+	if cc == nil || len(cc.checks) == 0 {
+		return nil
+	}
+	for i := range cc.checks {
+		check := &cc.checks[i]
+		if check.runner.compileErr != nil {
+			return fmt.Errorf("vibedb: compile CHECK (%s): %w", check.sql, check.runner.compileErr)
 		}
-		stmt, err := query.PrepareStatement("SELECT 1 FROM _check WHERE NOT (" + checkSQL + ")")
+		r, err := check.runner.acquire()
 		if err != nil {
-			return fmt.Errorf("vibedb: compile CHECK (%s): %w", checkSQL, err)
+			return fmt.Errorf("vibedb: compile CHECK (%s): %w", check.sql, err)
 		}
-		cur, runErr := stmt.RunInto(&exec, src, nil)
+		r.rawSrc.Bind(document)
+		src := query.FromValidatedRaw(&r.rawSrc)
+		cur, runErr := r.stmt.RunInto(&r.exec, src, nil)
 		violated := runErr == nil && cur.Next()
-		stmt.Release()
+		check.runner.release(r)
 		if runErr != nil {
-			return fmt.Errorf("vibedb: evaluate CHECK (%s): %w", checkSQL, runErr)
+			return fmt.Errorf("vibedb: evaluate CHECK (%s): %w", check.sql, runErr)
 		}
 		if violated {
-			return fmt.Errorf("%w: (%s)", ErrCheckViolation, checkSQL)
+			return fmt.Errorf("%w: (%s)", ErrCheckViolation, check.sql)
 		}
 	}
 	return nil
