@@ -290,6 +290,16 @@ func (e *Executor) Query(ctx context.Context, q Query) (*Result, error) {
 	return e.queryWithProfile(ctx, q, e.profileFor(q.Class))
 }
 
+// queryForMutation is Query for a read a write issues on its own behalf: the
+// matched rows of an UPDATE or DELETE, or the source of INSERT ... SELECT and
+// CREATE TABLE AS. It carries mutationReadPolicy, so that read stays on the
+// leader even when the class's standalone reads are configured for followers.
+func (e *Executor) queryForMutation(ctx context.Context, q Query) (*Result, error) {
+	profile := e.profileFor(q.Class)
+	profile.ReadPolicy = profile.mutationReadPolicy()
+	return e.queryWithProfile(ctx, q, profile)
+}
+
 func (e *Executor) queryWithProfile(ctx context.Context, q Query, profile Profile) (*Result, error) {
 	return e.queryWithProfileValidation(ctx, q, profile, -1, nil)
 }

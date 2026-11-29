@@ -180,6 +180,10 @@ func (s *session) finishExtendedBatch() error {
 		if err != nil {
 			s.reportTransactionCompletionError(err)
 		}
+		// A transaction command refused inside this implicit block may have
+		// left the backend strong; the block is over, so restore the session's
+		// policy.
+		s.syncTransactionReadPolicy()
 	} else if s.extendedDDL || (s.extendedSQL && s.sql != nil && s.sql.State() == sqldriver.SessionIdle) {
 		// DDL and direct-autocommit statements run outside an implicit
 		// transaction overlay, but their non-holdable protocol portals still

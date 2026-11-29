@@ -56,8 +56,11 @@ that requested it.
   one RPC for a hinted leader read. The follower leg picks the first
   non-leader in route order and does not spread load across followers.
 
-The policy is selectable through the Go API only; there is no SQL or session
-setting yet. Peers exchanging these frames must run the same wire grammar.
+A PostgreSQL session selects it with `SET vibedb.read_policy = 'follower'`
+(default `strong`), applied only to the per-execute profile of that session's
+read-only statements outside explicit transaction blocks; the Go API sets it
+per profile. See [PostgreSQL wire adapter](../api/pgwire.md). Peers exchanging
+these frames must run the same wire grammar.
 
 ## Read authority
 

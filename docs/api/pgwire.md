@@ -50,7 +50,7 @@ psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
 | Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout`, out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
 | Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_tables`, `pg_views`, `pg_indexes`, `pg_sequences`, `information_schema.{tables,columns,views,sequences,table_constraints,key_column_usage,referential_constraints}` |
 | Pub/sub notifications | `LISTEN`, `UNLISTEN`, `NOTIFY`, and `pg_notify(channel, payload)` (`pgwire`-only) |
-| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | `search_path` (`public`), `application_name`, `client_encoding` (`UTF8`), `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `standard_conforming_strings` (`on`), `bytea_output`, `statement_timeout`, `idle_in_transaction_session_timeout` |
+| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | `search_path` (`public`), `application_name`, `client_encoding` (`UTF8`), `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `standard_conforming_strings` (`on`), `bytea_output`, `statement_timeout`, `idle_in_transaction_session_timeout`, `vibedb.read_policy` |
 | Discovery shims | Exact captured queries for `psql` 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`, `\du`, `\dv`), GoLand, and JDBC |
 
 Live inspection examples:
@@ -72,6 +72,17 @@ SELECT pg_stat_statements_reset();
   branch-aware `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and
   exact-PK or non-PK `UPDATE`/`DELETE` with CAS fencing, without `RETURNING`).
   Explicit multi-statement write transactions are rejected on the SQL wire path.
+- **Read policy:** `SET vibedb.read_policy = 'strong' | 'follower'`
+  (case-insensitive, default `strong`; also `SHOW`, `RESET`, `RESET ALL`,
+  `DISCARD ALL`, and the startup packet). `follower` serves the session's
+  read-only `SELECT`s outside explicit transaction blocks as
+  [linearizable follower reads](../design/reads-and-time.md#linearizable-follower-reads);
+  writes, DDL, the reads a write issues, locking `SELECT`s, and every
+  statement inside `BEGIN`…`COMMIT` stay on the leader. Any other value
+  (including `stale`) is `22023`; changing it inside a transaction block is
+  `25001` (`RESET ALL` only when it would change the value); a backend that
+  cannot serve follower reads (embedded, single-copy, or distributed-snapshot
+  reads) refuses `follower` with `0A000`. No other dotted name is accepted.
 - **Errors & SQLSTATEs:** `42601` syntax, `0A000` unsupported, `23503` foreign
   key violation, `23505` unique, `23514` check constraint, `40001`
   serialization, `54000` resource cap, `57014` cancellation/timeout, `08P01`

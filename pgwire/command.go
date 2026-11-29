@@ -606,6 +606,30 @@ func (s *scanner) word() string {
 	return s.src[start:s.pos]
 }
 
+// parameterName returns the next run-time parameter name for SET, RESET, and
+// SHOW. It is word, extended by exactly one qualifier: vibedb immediately
+// followed by '.' and a word. Any other dotted name stops at its first dot, so
+// foo.bar and vibedb.a.b fall into the callers' existing syntax errors rather
+// than becoming placeholder settings this server would store and ignore.
+func (s *scanner) parameterName() string {
+	w := s.word()
+	if !strings.EqualFold(w, "vibedb") || s.pos >= len(s.src) || s.src[s.pos] != '.' {
+		return w
+	}
+	start, end := s.pos-len(w), s.pos+1
+	for end < len(s.src) && isWordByte(s.src[end]) {
+		if s.canceledAt(end) {
+			return ""
+		}
+		end++
+	}
+	if end == s.pos+1 {
+		return w
+	}
+	s.pos = end
+	return s.src[start:end]
+}
+
 // peekWord returns the next word without consuming it.
 func (s *scanner) peekWord() string {
 	save := s.pos
@@ -1037,6 +1061,44 @@ var parameters = map[string]*parameter{
 		initial: "on", check: requireOn,
 		why: "standard PostgreSQL integer datetimes flag",
 	},
+	readPolicyParameter: {
+		initial: "strong", check: requireReadPolicy,
+		why: "applied by the backend to read-only statements outside explicit transaction blocks; a backend that cannot serve follower reads refuses the value",
+	},
+}
+
+// readPolicyParameter is the one dot-qualified name this server accepts. Its
+// value is applied through BackendSessionReadPolicySetter, never just stored,
+// and it cannot change inside a transaction block: a transaction's reads all
+// run strong, and a policy that changed mid-block would describe none of them.
+const readPolicyParameter = "vibedb.read_policy"
+
+// parseReadPolicy decodes a vibedb.read_policy value case-insensitively.
+// 'stale' is deliberately absent: no shipped binary binds a closed-timestamp
+// tracker, so it would fail every read.
+func parseReadPolicy(v string) (ReadPolicy, bool) {
+	switch s := strings.TrimSpace(strings.Trim(v, "'\"")); {
+	case strings.EqualFold(s, "strong"):
+		return ReadPolicyStrong, true
+	case strings.EqualFold(s, "follower"):
+		return ReadPolicyFollower, true
+	}
+	return ReadPolicyStrong, false
+}
+
+func readPolicyName(policy ReadPolicy) string {
+	if policy == ReadPolicyFollower {
+		return "follower"
+	}
+	return "strong"
+}
+
+func requireReadPolicy(v string) error {
+	if _, ok := parseReadPolicy(v); ok {
+		return nil
+	}
+	return fmt.Errorf("invalid value for parameter %q: %q (accepted values: strong, follower)",
+		readPolicyParameter, v)
 }
 
 // refusalHints gives a longer answer for the parameters clients most often try
@@ -1182,7 +1244,7 @@ func parseSetCancelable(
 		local = true
 		s.word()
 	}
-	name := s.word()
+	name := s.parameterName()
 	if name == "" {
 		return setCommand{}, newError(sqlstateSyntaxError, "SET requires a parameter name")
 	}
@@ -1252,7 +1314,7 @@ func parseResetCancelable(
 		}
 	}()
 	s.word() // RESET
-	name := s.word()
+	name := s.parameterName()
 	var cmd setCommand
 	switch {
 	case name == "":
@@ -1286,7 +1348,7 @@ func parseShowCancelable(
 		}
 	}()
 	s.word() // SHOW
-	name := s.word()
+	name := s.parameterName()
 	var result string
 	switch {
 	case name == "":

@@ -40,7 +40,7 @@ func (p *postgresWriteStatement) execInsertSelect(
 	params []shardservice.Param,
 ) (*Result, error) {
 	s := p.session
-	sourceRes, err := s.backend.Executor.Query(ctx, Query{
+	sourceRes, err := s.backend.Executor.queryForMutation(ctx, Query{
 		SQL: p.insertSelectSQL, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
 	if err != nil {
@@ -145,7 +145,7 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		if selectSQL == "" {
 			return nil, ErrReplicatedSQLTransactionUnsupported
 		}
-		matched, err := s.backend.Executor.Query(ctx, Query{
+		matched, err := s.backend.Executor.queryForMutation(ctx, Query{
 			SQL: selectSQL, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 		})
 		if err != nil {
@@ -193,7 +193,7 @@ func (p *postgresWriteStatement) execGeneralDeleteOrUpdate(
 		filterParams := params[setParamCount:]
 		var filterParamTypes []shardservice.Param
 		_ = filterParamTypes
-		matched, err := s.backend.Executor.Query(ctx, Query{
+		matched, err := s.backend.Executor.queryForMutation(ctx, Query{
 			SQL: selectSQL, Params: filterParams, Class: ClassBatch,
 		})
 		if err != nil {
