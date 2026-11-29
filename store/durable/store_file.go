@@ -151,6 +151,7 @@ type Collection struct {
 	tinFullBuilds        uint64
 	tinIncrementalBuilds uint64
 	tinPersistedLoads    uint64
+	tinSaver             tinSidecarSaver // durable builds to tinSidecarPath, off the query path
 	closed               bool
 	closeDone            bool
 	closePhase           collectionClosePhase
@@ -1025,4 +1026,10 @@ type Stats struct {
 	ReusableBytes          uint64
 	DocumentCount          uint64
 	FileEnd                uint64
+	// TinSidecarSaves/Errors count completed and failed off-path writes of
+	// the full-text sidecar. It is a rebuildable accelerator: a failure leaves
+	// the previous sidecar (or none) and a reopen rebuilds, so it is reported
+	// here like hole punching rather than as a persistence failure.
+	TinSidecarSaves      uint64
+	TinSidecarSaveErrors uint64
 }

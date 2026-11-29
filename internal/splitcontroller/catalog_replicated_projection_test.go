@@ -44,9 +44,30 @@ func TestCertifiedSplitProjectsRF3ChildAndPreservesPeerCoordinates(t *testing.T)
 		child.SplitOrigin.ParentGroup != source.Group || child.SplitOrigin.Operation != [32]byte(plan.operation) || child.SplitOrigin.Child != 1 {
 		t.Fatalf("child=%+v", child)
 	}
+	creation, err := plan.ReplicatedChildCreation(1)
+	if err != nil || child.SplitOrigin.Creation != creation || creation.Fence != child.Command ||
+		creation.Range != plan.children[1].Range || creation.Member != target.Replicas[0].Member {
+		t.Fatalf("creation=%+v err=%v child=%+v", creation, err, child.SplitOrigin)
+	}
+	if _, err := plan.ReplicatedChildCreation(plan.retained); err == nil {
+		t.Fatal("retained child minted a creation checkpoint")
+	}
+	if retained.SplitOrigin != nil {
+		t.Fatal("retained child gained provenance")
+	}
 	next, err := gateway.BuildManifestTransitionsWithReplicatedMetadata(current, []*distribution.Manifest{plan.targetManifest}, plan.next, descriptors)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The publishing CAS itself carries the checkpoint; nothing adds it later.
+	published := false
+	for _, descriptor := range next.ReplicatedShardDescriptors() {
+		if descriptor.Group == child.Group {
+			published = descriptor.SplitOrigin != nil && descriptor.SplitOrigin.Creation == creation
+		}
+	}
+	if !published {
+		t.Fatal("publishing transition lost the creation checkpoint")
 	}
 	var workspace [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	route, ok := next.ResolveReplicatedRoute(child.Distribution, child.Shard, workspace[:0])

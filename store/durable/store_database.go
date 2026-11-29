@@ -667,6 +667,7 @@ func (d *Database) DropCollection(name string) error {
 		return errors.Join(closeErr, err)
 	}
 	_ = os.Remove(tinSidecarPath(primary))
+	_ = os.Remove(tinSidecarPath(primary) + tinSidecarTempSuffix)
 	if err := syncRecoveryJournalParent(journal); err != nil {
 		return errors.Join(closeErr,
 			fmt.Errorf("vibedb: persist dropped collection journal: %w", err))

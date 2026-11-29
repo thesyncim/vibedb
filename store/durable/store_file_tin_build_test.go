@@ -155,7 +155,7 @@ func TestDurableTinSealedBuildAgreesWithHeap(t *testing.T) {
 	for _, input := range []string{
 		"luxury", "luxury AND watches", `"luxury watches"`, "vintage OR cheap",
 	} {
-		q, err := build.Index().ParseTINQL(input)
+		q, err := build.ParseTINQL(input)
 		if err != nil {
 			t.Fatalf("ParseTINQL(%q): %v", input, err)
 		}

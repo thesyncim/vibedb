@@ -7,9 +7,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -196,6 +199,8 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 		mustPut(t, docs1, fmt.Sprintf("doc-%04d", i), fmt.Sprintf(`{"body":%q}`, body))
 	}
 
+	// Every operator family, dedicated streams and the shared evaluator
+	// alike: none may hydrate a reopened build.
 	queries := []string{
 		"luxury",
 		"luxury AND timepiece",
@@ -203,6 +208,17 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 		"time*",
 		`"luxury vintage"`,
 		`"luxury timepiece"~2`,
+		"luxury AND NOT sapphire",
+		"(luxury OR sapphire) AND NOT (vintage AND crystal)",
+		"(luxury AND timepiece)^2 OR sapphire",
+		"AT LEAST 2 OF [luxury sapphire timepiece archive]",
+		"luxury NEAR/2 timepiece",
+		"luxury THEN/1 timepiece",
+		"(luxury NEAR/4 crystal) ENCLOSES sapphire",
+		"timepiece IN FIRST 3 WORDS",
+		"archive IN LAST 40%",
+		"* AND NOT ordinary",
+		"saphire~1 OR MATCHES gem.*",
 	}
 	snap1, err := docs1.Snapshot()
 	if err != nil {
@@ -215,10 +231,6 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 			t.Fatalf("initial TinSearch(%q): %v", q, err)
 		}
 		wantByQuery[q] = hits
-	}
-	wantComplex, err := docs1.TinSearch(snap1, "/body", "luxury AND NOT sapphire", 25)
-	if err != nil {
-		t.Fatalf("initial complex TinSearch: %v", err)
 	}
 	if err := snap1.Close(); err != nil {
 		t.Fatal(err)
@@ -288,21 +300,57 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 		t.Fatal("expected open sidecar file handle while collection is open")
 	}
 
-	// Complex AND NOT query seamlessly falls back to lazy materialization.
-	gotComplex, err := docs2.TinSearch(snap2, "/body", "luxury AND NOT sapphire", 25)
+	// The SQL ==> / SCORE() handle serves Match and statistics from the
+	// reader too; hydrating afterwards must reproduce them exactly.
+	handle, err := snap2.TinBuildForPath("/body")
 	if err != nil {
-		t.Fatalf("reopened complex TinSearch: %v", err)
+		t.Fatal(err)
 	}
-	if len(gotComplex) != len(wantComplex) {
-		t.Fatalf("complex len=%d, want %d", len(gotComplex), len(wantComplex))
+	type served struct {
+		q   tin.Query
+		ids []tin.DocID
+		st  *tin.ScoreStats
 	}
-	for i := range wantComplex {
-		if gotComplex[i].Key != wantComplex[i].Key || math.Float64bits(gotComplex[i].Score) != math.Float64bits(wantComplex[i].Score) {
-			t.Fatalf("complex rank %d: got %+v, want %+v", i, gotComplex[i], wantComplex[i])
+	var streamed []served
+	for _, input := range queries {
+		q, err := handle.ParseTINQL(input)
+		if err != nil {
+			t.Fatalf("handle.ParseTINQL(%q): %v", input, err)
 		}
+		ids, err := handle.Match(q, nil, nil)
+		if err != nil {
+			t.Fatalf("handle.Match(%q): %v", input, err)
+		}
+		st, err := handle.RefreshScoreStats(q, nil, nil)
+		if err != nil {
+			t.Fatalf("handle.RefreshScoreStats(%q): %v", input, err)
+		}
+		streamed = append(streamed, served{q: q, ids: ids, st: st})
 	}
-	if build.indexes["body_tin"] == nil {
-		t.Fatal("expected lazy materialization after complex AND NOT fallback")
+	build.materializeMu.Lock()
+	hydrated := build.indexes["body_tin"] != nil
+	build.materializeMu.Unlock()
+	if hydrated {
+		t.Fatal("expected zero heap hydration after every operator family through TinSearch and TinBuild")
+	}
+	ix, err := build.ensureIndex("body_tin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, input := range queries {
+		q, err := ix.ParseTINQL(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(q, streamed[i].q) {
+			t.Fatalf("%q: reader AST %+v, hydrated %+v", input, streamed[i].q, q)
+		}
+		if want := ix.Match(q, nil); !slices.Equal(streamed[i].ids, want) {
+			t.Fatalf("%q: reader Match %v, hydrated %v", input, streamed[i].ids, want)
+		}
+		if want := ix.RefreshScoreStats(q, nil); !reflect.DeepEqual(streamed[i].st, want) {
+			t.Fatalf("%q: reader stats %+v, hydrated %+v", input, streamed[i].st, want)
+		}
 	}
 
 	if err := snap2.Close(); err != nil {
@@ -503,7 +551,8 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. Re-signed sidecar with unsupported versions (0 and tinSidecarVersion+1) must fail closed.
+	// 4. Re-signed sidecar with unsupported versions must fail closed to a
+	// rebuild.
 	for _, badVer := range []byte{0, tinSidecarVersion + 1} {
 		rawVer, err := os.ReadFile(matches[0])
 		if err != nil {

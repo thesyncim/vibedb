@@ -37,6 +37,7 @@ type Tracker struct {
 	slow    uint64
 
 	cooldown     uint16
+	unsplittable uint16
 	seen         uint8
 	anchorBin    uint8
 	lastKind     RecommendationKind
@@ -58,6 +59,7 @@ type TrackerCheckpoint struct {
 	Fast         uint64
 	Slow         uint64
 	Cooldown     uint16
+	Unsplittable uint16
 	Seen         uint8
 	AnchorBin    uint8
 	LastKind     RecommendationKind
@@ -73,7 +75,7 @@ func (t *Tracker) Checkpoint() TrackerCheckpoint {
 	return TrackerCheckpoint{
 		Source: t.source, LastSequence: t.lastSequence,
 		History: t.history, Fast: t.fast, Slow: t.slow,
-		Cooldown: t.cooldown, Seen: t.seen, AnchorBin: t.anchorBin,
+		Cooldown: t.cooldown, Unsplittable: t.unsplittable, Seen: t.seen, AnchorBin: t.anchorBin,
 		LastKind: t.lastKind, Stable: t.stable, AnchorBucket: t.anchorBucket,
 	}
 }
@@ -100,7 +102,7 @@ func RestoreTracker(checkpoint TrackerCheckpoint) (Tracker, bool) {
 	return Tracker{
 		source: checkpoint.Source, lastSequence: checkpoint.LastSequence,
 		history: checkpoint.History, fast: checkpoint.Fast, slow: checkpoint.Slow,
-		cooldown: checkpoint.Cooldown, seen: checkpoint.Seen,
+		cooldown: checkpoint.Cooldown, unsplittable: checkpoint.Unsplittable, seen: checkpoint.Seen,
 		anchorBin: checkpoint.AnchorBin, lastKind: checkpoint.LastKind,
 		stable: checkpoint.Stable, anchorBucket: checkpoint.AnchorBucket,
 	}, true
@@ -108,7 +110,30 @@ func RestoreTracker(checkpoint TrackerCheckpoint) (Tracker, bool) {
 
 // Observe consumes one recommendation window. It applies fast (1/2) and slow
 // (1/8) fixed-point EWMAs, boundary stability, N-of-M evidence, and cooldown.
+// A qualification is admitted immediately; see Qualify for deferral.
 func (t *Tracker) Observe(rec Recommendation, policy TrackerPolicy) bool {
+	if !t.Qualify(rec, policy) {
+		return false
+	}
+	t.Admit(policy)
+	return true
+}
+
+// Admit consumes a qualification reported by Qualify: it starts the anti-flap
+// cooldown and clears the sustained run. A caller whose scheduler declines a
+// qualified source skips Admit, so the retained evidence qualifies again on
+// the next contiguous hot window instead of being spent on work never done.
+func (t *Tracker) Admit(policy TrackerPolicy) {
+	if t == nil {
+		return
+	}
+	t.cooldown = policy.CooldownWindows
+	t.history, t.seen = 0, 0
+}
+
+// Qualify advances exactly one evidence window like Observe but does not
+// consume a qualification. It is side-effect free beyond that window.
+func (t *Tracker) Qualify(rec Recommendation, policy TrackerPolicy) bool {
 	if t == nil {
 		return false
 	}
@@ -131,9 +156,22 @@ func (t *Tracker) Observe(rec Recommendation, policy TrackerPolicy) bool {
 			// Sustained evidence means contiguous windows. A gap starts a new run,
 			// while retaining any active anti-flap cooldown conservatively.
 			t.resetEvidence()
+			t.unsplittable = 0
 		}
 	}
 	t.lastSequence = rec.WindowSequence
+	// The streak counts contiguous evidence windows, never time. Past its
+	// fixed width it folds back to UnsplittableStreakPeriod instead of
+	// wrapping into a short streak, so a long streak keeps recurring at that
+	// period rather than freezing.
+	switch {
+	case rec.Kind != RecommendationUnsplittableBucket:
+		t.unsplittable = 0
+	case t.unsplittable == ^uint16(0):
+		t.unsplittable = UnsplittableStreakPeriod
+	default:
+		t.unsplittable++
+	}
 
 	qualifies := actionableRecommendation(rec)
 	if qualifies && t.stable && !t.sameTarget(rec, policy) {
@@ -176,8 +214,6 @@ func (t *Tracker) Observe(rec Recommendation, policy TrackerPolicy) bool {
 		t.fast < policy.TriggerPressurePPM || t.slow < policy.TriggerPressurePPM {
 		return false
 	}
-	t.cooldown = policy.CooldownWindows
-	t.history, t.seen = 0, 0
 	return true
 }
 
@@ -234,6 +270,21 @@ func actionableRecommendation(rec Recommendation) bool {
 	default:
 		return false
 	}
+}
+
+// UnsplittableStreakPeriod is the largest power-of-two streak. A streak longer
+// than the counter's width revisits it every UnsplittableStreakPeriod windows.
+const UnsplittableStreakPeriod = uint16(1) << 15
+
+// UnsplittableStreak reports how many contiguous windows, ending with the
+// latest one, recommended an unsplittable hot bucket, folded into
+// [UnsplittableStreakPeriod, 2*UnsplittableStreakPeriod) once it outgrows its
+// width. Splitting cannot relieve such a source; only moving replicas can.
+func (t *Tracker) UnsplittableStreak() uint16 {
+	if t == nil {
+		return 0
+	}
+	return t.unsplittable
 }
 
 // Pressures reports the current fast and slow fixed-point EWMAs.

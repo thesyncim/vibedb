@@ -124,7 +124,7 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 				t.Fatal(err)
 			}
 			child, _ := split.Child(1)
-			target, err := factory.buildChildTarget(catalog, [32]byte(operation), 1, child, source, profile)
+			target, err := factory.buildChildTarget(catalog, [32]byte(operation), 1, child, source, profile, gatewayHotSplitTestSource(t, &factory, source))
 			if err != nil {
 				t.Fatal(err)
 			}

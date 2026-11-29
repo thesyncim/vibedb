@@ -53,7 +53,8 @@ func testRF3AdoptedSource(t *testing.T) (*rf3AdoptedSourceResolver, gateway.Repl
 	identity := raftmember.RuntimeIdentity{Group: group, Distribution: "d", Shard: "child", AllocationGeneration: 2, MemberID: 1, StoreID: [16]byte{7}, NodeIncarnation: 4, RelationManifestDigest: [32]byte{8}}
 	command := raftservice.CommandFence{ReplicaSetVersion: 1, ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 2, SchemaGeneration: 1, RoutingVersion: 2, RouteGeneration: 2, RelationManifestDigest: identity.RelationManifestDigest}
 	descriptor := gateway.ReplicatedShardDescriptor{Distribution: "d", Shard: "child", AllocationGeneration: 2, Group: group, Command: command,
-		SplitOrigin: &gateway.ReplicatedSplitOrigin{RootGroup: rootGroup, Operation: entry.operation, PlanDigest: entry.plan, CutoverDigest: entry.cutover, Child: uint8(entry.child)}}
+		SplitOrigin: &gateway.ReplicatedSplitOrigin{RootGroup: rootGroup, Operation: entry.operation, PlanDigest: entry.plan, CutoverDigest: entry.cutover, Child: uint8(entry.child),
+			Creation: gateway.ReplicatedSplitCreation{Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, Fence: command, Member: 1}}}
 	owner := &rf3AdoptedTestOwner{observation: raftservice.ReplicaObservation{Identity: identity, Status: raftmember.RuntimeStatus{MemberID: 1}, State: replicatedstate.State{Binding: replicatedstate.Binding{Distribution: "d", Shard: "child", AllocationGeneration: 2, ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 2, SchemaGeneration: 1, RoutingVersion: 2, RouteGeneration: 2}}}}
 	owner.observation.Publication.ReplicaSetVersion = 1
 	inventory.runtimes = map[raftmember.GroupKey]rf3AdoptedRuntime{group: {identity: identity}}

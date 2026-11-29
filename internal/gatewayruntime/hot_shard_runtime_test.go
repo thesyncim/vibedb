@@ -23,6 +23,20 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+// Both runtime controller sites build their policy here. A wider cut would
+// reach the serial OperationSink as a multi-operation admission and wedge
+// every pressure pass.
+func TestGatewayHotShardPolicySelectsOneOperationPerCut(t *testing.T) {
+	policy := gatewayHotShardPolicy()
+	if policy.Split.MaxBatch != 1 || policy.Split.MaxPerDistribution != 1 || policy.Move.MaxMoves != 1 {
+		t.Fatalf("runtime policy Split=(MaxBatch=%d, MaxPerDistribution=%d) Move=(MaxMoves=%d), want 1",
+			policy.Split.MaxBatch, policy.Split.MaxPerDistribution, policy.Move.MaxMoves)
+	}
+	if _, err := hotshard.New(policy); err != nil {
+		t.Fatalf("runtime policy rejected by controller: %v", err)
+	}
+}
+
 func TestGatewayHotShardCapacityRequiresCanonicalBoundedFile(t *testing.T) {
 	var capacity autosplit.CapacityVector
 	for resource := range autosplit.ResourceCount {

@@ -15,6 +15,10 @@ type gatewayControllerMetrics struct {
 	moveDurationNS, moveDurationMaxNS                                         atomic.Uint64
 	splitPasses, splitDiscovered, splitTriggered, splitCompleted, splitFaults atomic.Uint64
 	splitDurationNS, splitDurationMaxNS                                       atomic.Uint64
+	// hotUnsplittableSources is a gauge of hot-shard sources whose latest
+	// window was an unsplittable hot bucket; hotUnsplittableWindows counts
+	// such windows. Neither carries per-key labels.
+	hotUnsplittableSources, hotUnsplittableWindows atomic.Uint64
 }
 
 type gatewayControllerMetricsSnapshot struct {
@@ -22,6 +26,7 @@ type gatewayControllerMetricsSnapshot struct {
 	MoveDurationNS, MoveDurationMaxNS                                         uint64
 	SplitPasses, SplitDiscovered, SplitTriggered, SplitCompleted, SplitFaults uint64
 	SplitDurationNS, SplitDurationMaxNS                                       uint64
+	HotUnsplittableSources, HotUnsplittableWindows                            uint64
 }
 
 type gatewayControllerMetricsKey struct{}
@@ -73,5 +78,17 @@ func (metrics *gatewayControllerMetrics) Snapshot() gatewayControllerMetricsSnap
 	if metrics == nil {
 		return gatewayControllerMetricsSnapshot{}
 	}
-	return gatewayControllerMetricsSnapshot{MovePasses: metrics.movePasses.Load(), MoveDiscovered: metrics.moveDiscovered.Load(), MoveAdvanced: metrics.moveAdvanced.Load(), MoveCompleted: metrics.moveCompleted.Load(), MoveFaults: metrics.moveFaults.Load(), MoveDurationNS: metrics.moveDurationNS.Load(), MoveDurationMaxNS: metrics.moveDurationMaxNS.Load(), SplitPasses: metrics.splitPasses.Load(), SplitDiscovered: metrics.splitDiscovered.Load(), SplitTriggered: metrics.splitTriggered.Load(), SplitCompleted: metrics.splitCompleted.Load(), SplitFaults: metrics.splitFaults.Load(), SplitDurationNS: metrics.splitDurationNS.Load(), SplitDurationMaxNS: metrics.splitDurationMaxNS.Load()}
+	return gatewayControllerMetricsSnapshot{MovePasses: metrics.movePasses.Load(), MoveDiscovered: metrics.moveDiscovered.Load(), MoveAdvanced: metrics.moveAdvanced.Load(), MoveCompleted: metrics.moveCompleted.Load(), MoveFaults: metrics.moveFaults.Load(), MoveDurationNS: metrics.moveDurationNS.Load(), MoveDurationMaxNS: metrics.moveDurationMaxNS.Load(), SplitPasses: metrics.splitPasses.Load(), SplitDiscovered: metrics.splitDiscovered.Load(), SplitTriggered: metrics.splitTriggered.Load(), SplitCompleted: metrics.splitCompleted.Load(), SplitFaults: metrics.splitFaults.Load(), SplitDurationNS: metrics.splitDurationNS.Load(), SplitDurationMaxNS: metrics.splitDurationMaxNS.Load(),
+		HotUnsplittableSources: metrics.hotUnsplittableSources.Load(), HotUnsplittableWindows: metrics.hotUnsplittableWindows.Load()}
+}
+
+// observeHotShardUnsplittable publishes one controller's unsplittable state.
+// windows is that controller's cumulative count; the caller passes the part
+// not yet reported so the counter stays monotone across controller rebuilds.
+func (metrics *gatewayControllerMetrics) observeHotShardUnsplittable(sources uint16, windows uint64) {
+	if metrics == nil {
+		return
+	}
+	metrics.hotUnsplittableSources.Store(uint64(sources))
+	metrics.hotUnsplittableWindows.Add(windows)
 }

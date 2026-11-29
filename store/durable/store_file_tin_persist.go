@@ -1,7 +1,7 @@
 package durable
 
 import (
-	"bytes"
+	"bufio"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
@@ -18,8 +18,9 @@ import (
 
 // Durable streaming sidecar persistence for Tin full-text builds ("vdbT").
 //
-// Each durable collection with tin declarations persists its latest build to
-// `<collection-primary-path>.tin` via atomic write-temp + fsync + rename.
+// Each durable collection with tin declarations persists its newest
+// committer-durable build to `<collection-primary-path>.tin` via atomic
+// write-temp + fsync + rename, off the query path.
 // The sidecar stores:
 //   - A compact metadata header keyed by StoreID, generation, declared
 //     (name, path) specs, ordinal keys/slots, per-bucket primary leaf
@@ -39,12 +40,18 @@ import (
 //     sealed index lazily on demand.
 //   - Any missing, corrupt, truncated, or schema-mismatched sidecar fails
 //     closed cleanly to a full RangeRaw scan.
+//
+// A sidecar is written only for committer-durable generations (see
+// store_file_tin_saver.go): a generation a crash can lose is reissued on
+// reopen, possibly with identical leaf PageRefs over different documents, and
+// no load-time check could then tell its sidecar from a current one.
 const (
-	tinSidecarSuffix  = ".tin"
-	tinSidecarMagic   = "vdbT"
-	tinSidecarVersion = 1
-	tinSidecarPrefix  = 4 + 1 + 4 // magic(4) + version(1) + metaLen(4)
-	tinSidecarCRCSize = 4
+	tinSidecarSuffix     = ".tin"
+	tinSidecarTempSuffix = ".tmp"
+	tinSidecarMagic      = "vdbT"
+	tinSidecarVersion    = 1
+	tinSidecarPrefix     = 4 + 1 + 4 // magic(4) + version(1) + metaLen(4)
+	tinSidecarCRCSize    = 4
 )
 
 var tinSidecarCRCTable = crc32.MakeTable(crc32.Castagnoli)
@@ -87,13 +94,15 @@ func (c *Collection) setTinSidecarPath(path string) {
 	c.tinMu.Unlock()
 }
 
-// closeTinSidecars closes any open streaming .tin sidecar file handle owned by
-// the collection. Called during Collection.Close() after active snapshots have
-// drained.
+// closeTinSidecars drains the saver and closes any open streaming .tin sidecar
+// file handle owned by the collection. Called during Collection.Close() after
+// active snapshots have drained and after the committer's final durable mark,
+// so the drain can write the newest build that mark covers.
 func (c *Collection) closeTinSidecars() error {
 	if c == nil {
 		return nil
 	}
+	c.drainTinSidecarSaver()
 	c.tinMu.Lock()
 	f := c.tinSidecarFile
 	c.tinSidecarFile = nil
@@ -105,64 +114,121 @@ func (c *Collection) closeTinSidecars() error {
 	return nil
 }
 
+// tinSidecarSaveStage names the crash points of one sidecar save.
+type tinSidecarSaveStage uint8
+
+const (
+	tinSidecarSaveWrite   tinSidecarSaveStage = iota // temp created, nothing written
+	tinSidecarSaveSync                               // temp written, not synced
+	tinSidecarSaveRename                             // temp synced, not renamed
+	tinSidecarSaveRenamed                            // renamed, directory not synced
+)
+
+// tinSidecarSaveHook observes each save stage for crash and blocking tests.
+// Production leaves it nil.
+var tinSidecarSaveHook func(stage tinSidecarSaveStage)
+
+// tinSidecarWriteBuffer bounds the save's write staging; sections stream
+// through it, so peak heap is the metadata, one term's encoded blocks, and the
+// stream's term directory, never the postings.
+const tinSidecarWriteBuffer = 64 << 10
+
+// saveTinSnapshotBuild writes build to path via a fixed temp name, fsync, and
+// rename. The temp name is fixed so a crash leaves at most one stray temp per
+// collection, which the next save truncates. The metadata is written first
+// with a zeroed stream table, the "tinF" sections stream behind it, and the
+// table and metadata CRC are back-patched before the fsync; a crash at any
+// point leaves either the previous sidecar or this complete one.
+//
+// Only heap-resident builds are saved: a reader-backed build shares content
+// already on disk, and hydrating it to rewrite identical bytes is exactly the
+// cost this path exists to avoid, so it is refused rather than materialized.
 func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild) error {
 	if path == "" || build == nil || build.leafRefs == nil || build.slots == nil || len(build.paths) == 0 {
 		return nil
 	}
-	streamBufs := make([][]byte, len(build.paths))
+	indexes := make([]*tin.Index, len(build.paths))
+	build.materializeMu.Lock()
 	for i, p := range build.paths {
-		ix, err := build.ensureIndex(p.name)
-		if err != nil {
-			return fmt.Errorf("vibedb: tin sidecar missing index %q: %w", p.name, err)
+		indexes[i] = build.indexes[p.name]
+	}
+	build.materializeMu.Unlock()
+	for i, ix := range indexes {
+		if ix == nil {
+			return fmt.Errorf("vibedb: tin sidecar index %q is not heap-resident", build.paths[i].name)
 		}
-		var buf bytes.Buffer
-		if _, err := tin.WriteSealedStream(ix, &buf); err != nil {
-			return fmt.Errorf("vibedb: tin sidecar write stream %q: %w", p.name, err)
-		}
-		streamBufs[i] = buf.Bytes()
 	}
 
-	meta, err := marshalTinSidecarMeta(storeID, build, streamBufs)
+	meta, err := marshalTinSidecarMeta(storeID, build)
 	if err != nil {
 		return err
 	}
 
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tin-persist-*.tmp")
+	tmpName := path + tinSidecarTempSuffix
+	tmp, err := os.OpenFile(tmpName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
+	cleanup := func(err error) error {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
-	}
-	if _, err := tmp.Write(meta); err != nil {
-		cleanup()
 		return err
 	}
-	for _, sb := range streamBufs {
-		if _, err := tmp.Write(sb); err != nil {
-			cleanup()
-			return err
+	if tinSidecarSaveHook != nil {
+		tinSidecarSaveHook(tinSidecarSaveWrite)
+	}
+	w := bufio.NewWriterSize(tmp, tinSidecarWriteBuffer)
+	if _, err := w.Write(meta); err != nil {
+		return cleanup(err)
+	}
+	// The stream table is the last len(indexes)*16 bytes before the CRC.
+	tableOff := len(meta) - tinSidecarCRCSize - len(indexes)*16
+	streamOff := uint64(len(meta))
+	for i, ix := range indexes {
+		n, err := tin.WriteSealedStream(ix, w)
+		if err != nil {
+			return cleanup(fmt.Errorf("vibedb: tin sidecar write stream %q: %w", build.paths[i].name, err))
 		}
+		at := tableOff + i*16
+		binary.LittleEndian.PutUint64(meta[at:], streamOff)
+		binary.LittleEndian.PutUint64(meta[at+8:], uint64(n))
+		streamOff += uint64(n)
+	}
+	if err := w.Flush(); err != nil {
+		return cleanup(err)
+	}
+	crcAt := len(meta) - tinSidecarCRCSize
+	binary.LittleEndian.PutUint32(meta[crcAt:], crc32.Checksum(meta[:crcAt], tinSidecarCRCTable))
+	if _, err := tmp.WriteAt(meta[tableOff:], int64(tableOff)); err != nil {
+		return cleanup(err)
+	}
+	if tinSidecarSaveHook != nil {
+		tinSidecarSaveHook(tinSidecarSaveSync)
 	}
 	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return err
+		return cleanup(err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	if tinSidecarSaveHook != nil {
+		tinSidecarSaveHook(tinSidecarSaveRename)
+	}
 	if err := os.Rename(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	if tinSidecarSaveHook != nil {
+		tinSidecarSaveHook(tinSidecarSaveRenamed)
+	}
 	return syncDir(dir)
 }
 
-func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, streamBufs [][]byte) ([]byte, error) {
+// marshalTinSidecarMeta encodes the metadata header with a zeroed stream
+// table and CRC; the save back-patches both once the sections are written.
+func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild) ([]byte, error) {
 	out := make([]byte, 0, 256+len(build.keys)*32)
 	out = append(out, tinSidecarMagic...)
 	out = append(out, tinSidecarVersion)
@@ -223,22 +289,14 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, streamBufs
 		}
 	}
 
-	// Per-index embedded "tinF" stream offset + length table.
+	// Per-index embedded "tinF" stream offset + length table, zeroed here.
 	// Streams start immediately after metaLen + 4-byte metaCRC.
-	metaLen := uint64(len(out)) + uint64(len(streamBufs))*16
+	metaLen := uint64(len(out)) + uint64(len(build.paths))*16
 	if metaLen > math.MaxUint32 {
 		return nil, fmt.Errorf("vibedb: tin sidecar metadata exceeds 4GiB")
 	}
-	streamOff := metaLen + tinSidecarCRCSize
-	for _, sb := range streamBufs {
-		out = binary.LittleEndian.AppendUint64(out, streamOff)
-		out = binary.LittleEndian.AppendUint64(out, uint64(len(sb)))
-		streamOff += uint64(len(sb))
-	}
-
-	binary.LittleEndian.PutUint32(out[5:9], uint32(len(out)))
-	crc := crc32.Checksum(out, tinSidecarCRCTable)
-	out = binary.LittleEndian.AppendUint32(out, crc)
+	out = append(out, make([]byte, len(build.paths)*16+tinSidecarCRCSize)...)
+	binary.LittleEndian.PutUint32(out[5:9], uint32(metaLen))
 	return out, nil
 }
 

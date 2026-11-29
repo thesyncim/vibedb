@@ -36,8 +36,18 @@ func (ix *Index) RefreshScoreStats(q Query, st *ScoreStats) *ScoreStats {
 		st = &ScoreStats{}
 	}
 	ix.rlockSorted()
-	nDocs, tokens := ix.nDocs, ix.tokens
-	ix.mu.RUnlock()
+	defer ix.mu.RUnlock()
+	sc := ix.getQueryScratch()
+	defer ix.putQueryScratch(sc)
+	refreshScoreStats(ix, sc, q, st)
+	return st
+}
+
+// refreshScoreStats recomputes st for q over src: the walk Index and
+// SealedReader share, so both pin identical statistics for identical
+// postings.
+func refreshScoreStats(src postingSource, sc *queryScratch, q Query, st *ScoreStats) {
+	nDocs, tokens := src.corpus()
 	st.nDocs = nDocs
 	if nDocs == 0 {
 		st.avg = 0
@@ -45,33 +55,26 @@ func (ix *Index) RefreshScoreStats(q Query, st *ScoreStats) *ScoreStats {
 		st.avg = float64(tokens) / float64(nDocs)
 	}
 	st.idfs = st.idfs[:0]
-	var walk func(q Query)
-	walk = func(q Query) {
-		switch q.Op {
-		case OpTerm:
-			// A term's document frequency is its postings count:
-			// the same length a full Match would append, without
-			// walking the list.
-			ix.mu.RLock()
-			n := 0
-			if p := ix.postingsOf(q.Term); p != nil {
-				n = p.docCount()
-			}
-			ix.mu.RUnlock()
-			st.idfs = append(st.idfs, idf(nDocs, n))
-		case OpPhrase,
-			OpThen, OpNear, OpWithin,
-			OpEncloses, OpEnclosedBy, OpOverlapping, OpBefore, OpAfter,
-			OpFilter:
-			st.buf = ix.Match(q, st.buf[:0])
-			st.idfs = append(st.idfs, idf(nDocs, len(st.buf)))
-		}
-		for _, k := range q.Kids {
-			walk(k)
-		}
+	refreshScoreWalk(src, sc, q, st)
+}
+
+// refreshScoreWalk pins one idf per idf-bearing node in preorder.
+func refreshScoreWalk(src postingSource, sc *queryScratch, q Query, st *ScoreStats) {
+	switch q.Op {
+	case OpTerm:
+		// A term's document frequency is its postings count: the same
+		// length a full Match would append, without walking the list.
+		st.idfs = append(st.idfs, idf(st.nDocs, src.termDocCount(q.Term)))
+	case OpPhrase,
+		OpThen, OpNear, OpWithin,
+		OpEncloses, OpEnclosedBy, OpOverlapping, OpBefore, OpAfter,
+		OpFilter:
+		st.buf = matchInto(src, sc, q, st.buf[:0])
+		st.idfs = append(st.idfs, idf(st.nDocs, len(st.buf)))
 	}
-	walk(q)
-	return st
+	for _, k := range q.Kids {
+		refreshScoreWalk(src, sc, k, st)
+	}
 }
 
 // RefreshSegmentedStats recomputes st for q over shards exactly as

@@ -29,7 +29,7 @@ type MoveSubmitter interface {
 // OperationSink adapts one selected pressure cut to the already-shipped split
 // and replica-move journals. The catalog's current global generation is one
 // serial publication point, so this adapter admits exactly one operation and
-// requires the controller's conservative default batch policy.
+// requires a controller built with OperationSinkPolicy.
 type OperationSink struct {
 	Catalog *gateway.Snapshot
 	Splits  SplitPlanFactory
@@ -70,4 +70,15 @@ func (sink OperationSink) SubmitHotShardAdmission(
 	}
 	_, err = sink.MoveRun.Submit(ctx, plan)
 	return err
+}
+
+// OperationSinkPolicy narrows policy to the single operation per pressure cut
+// that OperationSink admits. Selection, not the sink, is the serial point: a
+// sink looping over a wider cut would allocate sibling children against one
+// catalog generation and collide on shard IDs and allocation generations. The
+// controller defers unselected qualified sources to a later cut.
+func OperationSinkPolicy(policy Policy) Policy {
+	policy.Split.MaxBatch, policy.Split.MaxPerDistribution = 1, 1
+	policy.Move.MaxMoves = 1
+	return policy
 }

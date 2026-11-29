@@ -174,11 +174,11 @@ func assertDurableTinMatchesFresh(t *testing.T, docs *Collection, snap *Snapshot
 		}
 
 		// Also verify AppendCandidateMasks + RangeMasksRaw pruning matches exact hit keys!
-		qi, err := build.Index().ParseTINQL(query)
+		qi, err := build.ParseTINQL(query)
 		if err != nil {
 			t.Fatalf("%s build ParseTINQL(%q): %v", label, query, err)
 		}
-		ids := build.Index().Match(qi, nil)
+		ids := mustTinMatch(t, build, qi)
 		masks, _, ok := build.AppendCandidateMasks(snap.PrimaryRouter(), ids, nil, nil)
 		if !ok {
 			t.Fatalf("%s query %q: AppendCandidateMasks declined unexpectedly", label, query)

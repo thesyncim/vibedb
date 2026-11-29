@@ -735,10 +735,13 @@ func matchCandidateMasks(
 	// falls back to the exact full scan plus the per-row recheck.
 	if p.slot < len(w.matchTinBuilds) && w.matchTinBuilds[p.slot] != nil {
 		build := w.matchTinBuilds[p.slot]
-		if build.Index() == nil {
+		if !build.Ready() {
 			return nil, false, false, nil
 		}
-		ids := build.Index().Match(w.matchQueries[p.slot], w.matchDocIDs[:0])
+		ids, err := build.Match(w.matchQueries[p.slot], w.tinScratch(build), w.matchDocIDs[:0])
+		if err != nil {
+			return nil, false, false, err
+		}
 		w.matchDocIDs = ids
 		if len(ids) == 0 {
 			return nil, true, false, nil
