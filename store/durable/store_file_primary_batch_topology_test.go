@@ -588,10 +588,43 @@ func TestPrimaryBatchTopologyShapeSurvivesRejectedLogicalBatch(t *testing.T) {
 		{Name: "group", Paths: []string{"/group"}},
 	}
 	collection, file := openBatchCollection(t, options)
+	// Promote past DirectPrimaryLeafMaxBytes (8 KiB) using incompressible inline
+	// rows then delete them, leaving a single routed PagePrimaryCatalog leaf
+	// holding only seedKey so the rejected batch exercises localized split retention.
+	const promoteRows = 32
+	var promotePad [360]byte
+	for i := range promoteRows {
+		x := uint64(i)*2654435761 + 17
+		for j := range promotePad {
+			x = x*6364136223846793005 + 1442695040888963407
+			promotePad[j] = '!' + byte((x>>56)%90)
+			if promotePad[j] == '"' || promotePad[j] == '\\' {
+				promotePad[j] = 'a'
+			}
+		}
+		doc := fmt.Appendf(nil, `{"group":"promote","n":%d,"p":"%s"}`, i, promotePad[:])
+		if _, err := collection.Put(fmt.Appendf(nil, "promote-%03d", i), doc); err != nil {
+			t.Fatalf("promote seed %d: %v", i, err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatalf("flush promote seed: %v", err)
+	}
+	if got := collection.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryCatalog {
+		t.Fatalf("promote seed stayed on %v, want PagePrimaryCatalog", got)
+	}
 	seedKey := []byte("seed-before-rejected-batch")
 	seedValue := []byte(`{"group":"seed","n":-1}`)
 	if _, err := collection.Put(seedKey, seedValue); err != nil {
 		t.Fatalf("seed before rejected batch: %v", err)
+	}
+	for i := range promoteRows {
+		if _, err := collection.Delete(fmt.Appendf(nil, "promote-%03d", i)); err != nil {
+			t.Fatalf("delete promote seed %d: %v", i, err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatalf("flush promote cleanup: %v", err)
 	}
 	before, err := collection.Snapshot()
 	if err != nil {

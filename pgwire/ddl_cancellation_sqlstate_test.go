@@ -576,6 +576,16 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 	}
 
 	for _, statement := range []string{
+		`TRUNCATE TABLE docs RESTART IDENTITY`,
+		`TRUNCATE TABLE docs CASCADE`,
+		`TRUNCATE TABLE docs RESTART IDENTITY CASCADE`,
+	} {
+		t.Run("supported/truncate_missing/"+statement, func(t *testing.T) {
+			expectError(t, c.query(statement), sqlstateUndefinedTable)
+		})
+	}
+
+	for _, statement := range []string{
 		`DROP VIEW docs CASCADE`,
 		`DROP MATERIALIZED VIEW docs CASCADE`,
 		`DROP FUNCTION public.f(integer, text)`,
@@ -584,9 +594,6 @@ func TestDDLUnsupportedVariantsPreserveSQLSTATETaxonomy(t *testing.T) {
 		`DROP TABLE docs, other`,
 		`DROP INDEX by_kind CASCADE`,
 		`DROP INDEX by_kind ON docs CASCADE`,
-		`TRUNCATE TABLE docs RESTART IDENTITY`,
-		`TRUNCATE TABLE docs CASCADE`,
-		`TRUNCATE TABLE docs RESTART IDENTITY CASCADE`,
 	} {
 		t.Run("unsupported/"+statement, func(t *testing.T) {
 			expectError(t, c.query(statement), sqlstateFeatureNotSupported)
