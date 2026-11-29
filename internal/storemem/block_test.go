@@ -1,6 +1,9 @@
 package storemem
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestBlock(t *testing.T) {
 	b, err := Allocate(4096)
@@ -67,12 +70,19 @@ func TestMappedBytesTracksLiveBlocks(t *testing.T) {
 	}
 }
 
+// unmappableBytes exceeds any 64-bit address space. On 32-bit targets no int
+// is both representable and guaranteed unmappable, so the test skips there.
+const unmappableBytes = math.MaxInt/2 + 1
+
 func TestMappedBytesUnchangedOnErrors(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 {
+		t.Skip("no int-sized mapping is guaranteed to fail on a 32-bit target")
+	}
 	base := MappedBytes()
-	if b, err := Allocate(1 << 62); err == nil {
+	if b, err := Allocate(unmappableBytes); err == nil {
 		_ = b.Close()
 		if outsideHeap {
-			t.Fatal("Allocate(1<<62) succeeded")
+			t.Fatal("Allocate(unmappableBytes) succeeded")
 		}
 	}
 	if got := MappedBytes(); got != base {

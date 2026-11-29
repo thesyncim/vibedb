@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"math"
 	"runtime"
 	"testing"
 )
@@ -45,14 +46,21 @@ func TestArenaMappedBytesTracksLiveArenas(t *testing.T) {
 	}
 }
 
+// unmappableBytes exceeds any 64-bit address space. On 32-bit targets no int
+// is both representable and guaranteed unmappable, so the test skips there.
+const unmappableBytes = math.MaxInt/2 + 1
+
 func TestArenaMappedBytesUnchangedOnErrors(t *testing.T) {
+	if math.MaxInt == math.MaxInt32 {
+		t.Skip("no int-sized mapping is guaranteed to fail on a 32-bit target")
+	}
 	if !arenaOutsideHeap() {
 		t.Skip("heap arenas are never counted")
 	}
 	base := ArenaMappedBytes()
-	if arena, err := allocateArena(1 << 62); err == nil {
+	if arena, err := allocateArena(unmappableBytes); err == nil {
 		_ = releaseArena(arena)
-		t.Fatal("allocateArena(1<<62) succeeded")
+		t.Fatal("allocateArena(unmappableBytes) succeeded")
 	}
 	if got := ArenaMappedBytes(); got != base {
 		t.Fatalf("failed allocateArena changed ArenaMappedBytes %d -> %d", base, got)
