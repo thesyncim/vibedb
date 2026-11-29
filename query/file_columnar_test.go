@@ -1555,7 +1555,7 @@ func TestFileColumnarLocalDenseAndPostOrderEdgeCases(t *testing.T) {
 
 	// Regression test: reusing the same Exec + prepared Statement across a
 	// post-ordered columnar source followed by a non-columnar FromFile source
-	// must NOT leak Workspace.columnarGroupOrdered into the second run.
+	// must NOT leak Workspace.columnarGroupOrderedPlan into the second run.
 	t.Run("ExecReuseColumnarThenDoc", func(t *testing.T) {
 		stmt, err := query.PrepareStatement(`SELECT customer_id AS cid, COUNT(*) AS cnt, SUM(amount) AS total FROM orders GROUP BY customer_id ORDER BY total DESC, cid ASC LIMIT 5`)
 		if err != nil {

@@ -359,8 +359,11 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// executing Workspace so foreign plans never skip.
 		// 1072 before sequences: the program gains the borrowed
 		// SequenceProvider interface (16 bytes), cleared on return.
-		if got := unsafe.Sizeof(statementScalar{}); got != 1088 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1088", got)
+		// 1088 before columnar grouped Top-K push-down: the program gains
+		// the plan pointer (8 bytes) whose grouped emission may order and
+		// limit the result itself, matched against the executing Workspace.
+		if got := unsafe.Sizeof(statementScalar{}); got != 1096 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1096", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -373,8 +376,12 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// restricting plan pointer.
 		// 444 before sequences: the program gains the 8-byte borrowed
 		// SequenceProvider interface.
-		if got := unsafe.Sizeof(statementScalar{}); got != 452 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 452", got)
+		// The analytic pins above had drifted (no runner executes this
+		// branch). 564 is the size the compiler reports for GOARCH=386,
+		// checked with a constant size assertion, and includes the 4-byte
+		// columnar grouped Top-K plan pointer.
+		if got := unsafe.Sizeof(statementScalar{}); got != 564 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 564", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)

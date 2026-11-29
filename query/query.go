@@ -311,7 +311,7 @@ type plan struct {
 	// pushed down from statementScalar when all SELECT outputs and ORDER BY
 	// terms are direct pass-throughs of plan.columns (e.g. GROUP BY k ORDER BY
 	// SUM(x) DESC, k ASC LIMIT 20). Columnar grouped executors materialize only
-	// the ordered top-K slice and set Workspace.columnarGroupOrdered so the
+	// the ordered top-K slice and set Workspace.columnarGroupOrderedPlan so the
 	// scalar stage skips full-result materialization and sorting.
 	groupPostOrder    []planGroupPostOrder
 	groupPostHeaders  []string

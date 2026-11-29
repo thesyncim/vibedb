@@ -254,7 +254,10 @@ func bindColumnarGroupPostOrder(s *Statement, p *plan) {
 			return
 		}
 	}
-	postOrder := make([]planGroupPostOrder, 0, len(r.ordered.order))
+	// The plan object is zeroed on every lowering, so the spec's storage
+	// lives in the reusable compiler: a warmed statement re-lowered per bind
+	// must not allocate it again.
+	postOrder := s.c.groupPostOrder[:0]
 	for _, ord := range r.ordered.order {
 		if ord.root < 0 || int(ord.root) >= len(r.nodes) {
 			return
@@ -272,6 +275,7 @@ func bindColumnarGroupPostOrder(s *Statement, p *plan) {
 			dir:    sqlOrderDirection(ord.desc, ord.nulls),
 		})
 	}
+	s.c.groupPostOrder = postOrder
 	p.groupPostOrder = postOrder
 	p.groupPostHeaders = s.names[:len(r.outputs)]
 	p.groupPostHasLimit = s.hasLimit
@@ -1757,9 +1761,7 @@ func (r *statementScalar) execute(
 	// applied OFFSET/LIMIT directly during group emission (e.g. bounded Top-K
 	// heap over dense/sparse/general groups).
 	if r.columnarGroupOrderPlan != nil &&
-		exec.Workspace.columnarGroupOrdered &&
 		exec.Workspace.columnarGroupOrderedPlan == r.columnarGroupOrderPlan {
-		exec.Workspace.columnarGroupOrdered = false
 		exec.Workspace.columnarGroupOrderedPlan = nil
 		if err := cancellationError(options.Cancel); err != nil {
 			result.abortResult()

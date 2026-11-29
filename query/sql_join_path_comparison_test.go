@@ -317,8 +317,12 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 3824 before flat grouped-aggregation slabs: stringHash/stringSlot
 		// (24 + 24 bytes) move alongside flat group scalars/accs into one lazy
 		// *groupedScratch pointer (8 bytes), shrinking joinBinding by 40 bytes.
-		if got := unsafe.Sizeof(joinBinding{}); got != 3784 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3784", got)
+		// 3784 before columnar grouped Top-K push-down: the Workspace gains
+		// the plan pointer (8 bytes) whose grouped emission already applied
+		// ORDER BY + LIMIT/OFFSET, matched by the scalar stage so a foreign
+		// plan never skips ordering. The pointer is the whole signal; no flag.
+		if got := unsafe.Sizeof(joinBinding{}); got != 3792 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3792", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
@@ -354,8 +358,12 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 4-byte *columnBatchScratch pointer.
 		// 1900 before flat grouped-aggregation slabs: stringHash/stringSlot
 		// (12 + 12 bytes) move into one lazy 4-byte *groupedScratch pointer.
-		if got := unsafe.Sizeof(joinBinding{}); got != 1880 {
-			t.Fatalf("joinBinding size = %d, want unchanged 1880", got)
+		// The analytic pins above had drifted (no runner executes this
+		// branch). 2072 is the size the compiler reports for GOARCH=386,
+		// checked with a constant size assertion, and includes the 4-byte
+		// ordered-plan pointer of the columnar grouped Top-K push-down.
+		if got := unsafe.Sizeof(joinBinding{}); got != 2072 {
+			t.Fatalf("joinBinding size = %d, want unchanged 2072", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 4 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 4", got)

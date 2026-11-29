@@ -45,22 +45,24 @@ type compiler struct {
 
 	// Reused whole-plan slices. Unlike the arenas these hold no interior
 	// pointers into themselves, so a plain reslice-to-zero is enough.
-	columns    []Column
-	groupBy    []string
-	orderBy    []orderSpec
-	joins      []Join
-	marks      []correlatedMark
-	headers    []string
-	planCols   []planColumn
-	planJoins  []planJoin
-	planMarks  []planMark
-	planOrder  []planOrder
-	groupCols  []int
-	filterCols []int
-	lateCols   []int
-	lateNums   []int
-	values     pathRegistry
-	numbers    pathRegistry
+	columns   []Column
+	groupBy   []string
+	orderBy   []orderSpec
+	joins     []Join
+	marks     []correlatedMark
+	headers   []string
+	planCols  []planColumn
+	planJoins []planJoin
+	planMarks []planMark
+	planOrder []planOrder
+	// groupPostOrder backs plan.groupPostOrder across lowerings.
+	groupPostOrder []planGroupPostOrder
+	groupCols      []int
+	filterCols     []int
+	lateCols       []int
+	lateNums       []int
+	values         pathRegistry
+	numbers        pathRegistry
 
 	// joinRegs and joinPlans are one inner path registry and one inner plan per
 	// join position. They are held behind pointers rather than inline so that
@@ -204,6 +206,7 @@ func (c *compiler) resetReadReuse() (retainedBytes int64, retained bool) {
 	c.headers = scrubReadReuseSlice(c.headers)
 	c.planCols = scrubReadReuseSlice(c.planCols)
 	c.planOrder = scrubReadReuseSlice(c.planOrder)
+	c.groupPostOrder = scrubReadReuseSlice(c.groupPostOrder)
 	c.groupCols = scrubReadReuseSlice(c.groupCols)
 	c.filterCols = scrubReadReuseSlice(c.filterCols)
 	c.lateCols = scrubReadReuseSlice(c.lateCols)

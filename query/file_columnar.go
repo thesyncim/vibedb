@@ -265,7 +265,6 @@ func (p *plan) runFileColumnarSourceInto(
 ) error {
 	e.Result.fileData = e.Result.fileData[:0]
 	e.Stats = ExecStats{}
-	e.Workspace.columnarGroupOrdered = false
 	e.Workspace.columnarGroupOrderedPlan = nil
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
@@ -3922,7 +3921,6 @@ func (p *plan) emitCompactPostEntries(
 		}
 	}
 	r.RowCount = outRows
-	e.Workspace.columnarGroupOrdered = true
 	e.Workspace.columnarGroupOrderedPlan = p
 	return nil
 }
@@ -3940,7 +3938,6 @@ func (p *plan) materializeDenseGroupsPostOrder(
 		}
 		applyGroupPostHeaders(r, p.groupPostHeaders)
 		r.RowCount = 0
-		e.Workspace.columnarGroupOrdered = true
 		e.Workspace.columnarGroupOrderedPlan = p
 		return nil
 	}
@@ -4227,7 +4224,6 @@ func (p *plan) materializeSparsePartsPostOrder(
 		}
 		applyGroupPostHeaders(r, p.groupPostHeaders)
 		r.RowCount = 0
-		e.Workspace.columnarGroupOrdered = true
 		e.Workspace.columnarGroupOrderedPlan = p
 		return nil
 	}
@@ -4967,7 +4963,6 @@ func (p *plan) materializeGroupPartsPostOrder(
 		}
 		applyGroupPostHeaders(r, p.groupPostHeaders)
 		r.RowCount = 0
-		e.Workspace.columnarGroupOrdered = true
 		e.Workspace.columnarGroupOrderedPlan = p
 		return true, nil
 	}
@@ -4983,7 +4978,6 @@ func (p *plan) materializeGroupPartsPostOrder(
 		}
 		applyGroupPostHeaders(r, p.groupPostHeaders)
 		r.RowCount = 0
-		e.Workspace.columnarGroupOrdered = true
 		e.Workspace.columnarGroupOrderedPlan = p
 		return true, nil
 	}
@@ -5108,7 +5102,6 @@ func (p *plan) materializeGroupPartsPostOrder(
 		}
 	}
 	r.RowCount = outRows
-	e.Workspace.columnarGroupOrdered = true
 	e.Workspace.columnarGroupOrderedPlan = p
 	return true, nil
 }

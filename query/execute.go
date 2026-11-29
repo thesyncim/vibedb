@@ -191,9 +191,10 @@ type Workspace struct {
 	// statement's plan pointer, so a restriction decided for one plan
 	// can never skip work for another sharing this Workspace.
 	tinTopKPlan *plan
-	// columnarGroupOrdered reports whether runFileColumnarGroupedAgg already
-	// applied groupPostOrder + LIMIT/OFFSET directly during group emission.
-	columnarGroupOrdered     bool
+	// columnarGroupOrderedPlan is the plan whose columnar grouped execution
+	// already applied groupPostOrder + LIMIT/OFFSET during group emission, or
+	// nil. The pointer is the whole signal: the scalar stage skips its own
+	// ordering only for exactly this plan, so a foreign plan never skips.
 	columnarGroupOrderedPlan *plan
 	// matchScoreStats parallels matchQueries: the BM25 statistics for the
 	// SCORE() slot, refreshed per execution by the scalar stage (not by
@@ -811,7 +812,6 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 	w.storeMaskUsed = 0
 	w.tinTopKUsed = false
 	w.tinTopKPlan = nil
-	w.columnarGroupOrdered = false
 	w.columnarGroupOrderedPlan = nil
 	w.text = w.text[:0]
 	w.lateText = w.lateText[:0]
