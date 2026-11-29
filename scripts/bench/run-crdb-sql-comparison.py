@@ -48,6 +48,8 @@ def main():
                         help="comma-separated rf3-sqlbench workloads")
     parser.add_argument("--retry-transient", action="store_true",
                         help="retry SQLSTATE 40001/40P01 operations with the benchmark's bounded policy")
+    parser.add_argument("--io-stats", action=argparse.BooleanOptionalAction, default=True,
+                        help="sample cgroup v2 io.stat and best-effort engine I/O counters around seed and each trial")
     parser.add_argument("--order", choices=["vibedb-first", "crdb-first"], default="vibedb-first")
     args = parser.parse_args()
     dest = args.output.resolve()
@@ -150,6 +152,12 @@ def main():
                 url = "postgresql://bench@127.0.0.1:26257/defaultdb?sslmode=disable"
                 processes = ["cockroach"]
             shell(f"ps -eo pid,comm,args > /evidence/{engine}-processes.txt")
+            docker_io_before = None
+            if args.io_stats:
+                try:
+                    docker_io_before = output(["docker", "stats", "--no-stream", "--format", "{{.BlockIO}}", name])
+                except subprocess.CalledProcessError:
+                    docker_io_before = None
             with (dest / f"{engine}-client.log").open("w") as log:
                 completed = inside("/bench/rf3-sqlbench", "-engine", engine, "-url", url,
                     "-rows", str(args.rows), "-operations", str(args.operations), "-scans", str(args.scans),
@@ -160,8 +168,16 @@ def main():
                     "-payload-mode", args.payload_mode, "-timeout", args.timeout,
                     "-retry-transient=true" if args.retry_transient else "-retry-transient=false",
                     f"-verify-every-trial={'true' if args.verify_every_trial else 'false'}",
+                    f"-io-stats={'true' if args.io_stats else 'false'}",
                     "-output", f"/evidence/{engine}.json", stdout=log, stderr=subprocess.STDOUT, check=False)
                 failures[engine] = completed.returncode
+            if args.io_stats:
+                try:
+                    docker_io_after = output(["docker", "stats", "--no-stream", "--format", "{{.BlockIO}}", name])
+                except subprocess.CalledProcessError:
+                    docker_io_after = None
+                fallback_payload = json.dumps({"before_block_io": docker_io_before, "after_block_io": docker_io_after}, indent=2) + "\n"
+                (dest / f"{engine}-docker-io-fallback.json").write_text(fallback_payload)
             shell(f"du -sk /data/* > /evidence/{engine}-storage.txt")
             # Untimed detail separates fixed journals/logs from data-dependent
             # growth; do not mistake the small fixture's total for amplification.

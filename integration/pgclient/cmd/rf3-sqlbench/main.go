@@ -25,6 +25,9 @@ type config struct {
 	recoveryOracle                               string
 	diagnosticTargets                            string
 	diagnostics                                  *diagnosticControl
+	ioStats                                      bool
+	ioStatPath                                   string
+	ioAdmin                                      *pgconn.PgConn
 	engine, url, output, phase                   string
 	rows, operations, scans, warmup, repetitions int
 	seedBatch                                    int
@@ -53,6 +56,7 @@ type sample struct {
 }
 type result struct {
 	Diagnostics           *diagnosticBracket `json:"diagnostics,omitempty"`
+	IOStats               *ioBracket         `json:"io_stats,omitempty"`
 	Engine                string             `json:"engine"`
 	Workload              string             `json:"workload"`
 	Clients               int                `json:"clients"`
@@ -80,6 +84,7 @@ type report struct {
 	Config            configRecord `json:"config"`
 	Version           string       `json:"version"`
 	Started           string       `json:"started_utc"`
+	SeedIO            *ioBracket   `json:"seed_io,omitempty"`
 	Results           []result     `json:"results"`
 	VerificationError string       `json:"verification_error,omitempty"`
 }
@@ -145,6 +150,7 @@ func main() {
 	flag.BoolVar(&c.retryTransient, "retry-transient", false, "retry SQLSTATE 40001/40P01 operations up to a bounded limit; report retries separately")
 	flag.StringVar(&c.urls, "urls", "", "comma-separated PostgreSQL URLs; clients use endpoint client index modulo this list")
 	flag.StringVar(&c.diagnosticTargets, "diagnostic-targets", "", "ready candidate PID/node/snapshot bindings for untimed acknowledged diagnostic brackets")
+	flag.BoolVar(&c.ioStats, "io-stats", false, "sample cgroup v2 io.stat and best-effort engine I/O counters around seed and each measured trial")
 	flag.StringVar(&c.recoveryOracle, "recovery-oracle", "", "export final expected rows to a new file; phase recovery reads this file")
 	flag.Parse()
 	if err := run(c); err != nil {
@@ -271,8 +277,28 @@ func run(c config) (runErr error) {
 		}
 		return verify(ctx, admin, c, tables, scores)
 	}
+	if c.ioStats {
+		c.ioAdmin = admin
+	}
 	if c.phase != "run" {
-		if err = setup(ctx, admin, c, tables); err != nil {
+		var seedBefore ioSample
+		var seedStart time.Time
+		if c.ioStats {
+			seedBefore = captureIOSample(ctx, c.engine, admin, c.ioStatPath)
+			seedStart = time.Now()
+		}
+		err = setup(ctx, admin, c, tables)
+		if c.ioStats {
+			seedElapsed := time.Since(seedStart).Nanoseconds()
+			seedAfter := captureIOSample(ctx, c.engine, admin, c.ioStatPath)
+			seededRows := c.rows * len(tables)
+			if err != nil {
+				seededRows = 0
+			}
+			logicalBytes := int64(seededRows) * logicalRowBytes(c)
+			r.SeedIO = buildIOBracket(seedBefore, seedAfter, seedElapsed, seededRows, seededRows, logicalBytes, logicalBytes, nil)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -1071,6 +1097,10 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 			}
 		}(client)
 	}
+	var ioBefore ioSample
+	if c.ioStats {
+		ioBefore = captureIOSample(ctx, c.engine, c.ioAdmin, c.ioStatPath)
+	}
 	// Publish the anchor immediately before closing the start channel. A close
 	// synchronizes the write with every receiver, so worker launch time is
 	// outside the measured window while offsets remain monotonic and correlate
@@ -1082,6 +1112,10 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 		scores[group][0] += int(hotCounts[group].Load())
 	}
 	out.ElapsedNS = time.Since(measurementStart).Nanoseconds()
+	var ioAfter ioSample
+	if c.ioStats {
+		ioAfter = captureIOSample(ctx, c.engine, c.ioAdmin, c.ioStatPath)
+	}
 	// Formatting the wall-clock anchor after the measured work avoids adding
 	// RFC3339 formatting to any operation's critical path. The monotonic
 	// component retained by time.Time is used for all offsets and elapsed time.
@@ -1109,5 +1143,9 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 	percentile := func(q float64) int64 { return latencies[int(math.Ceil(float64(len(latencies))*q))-1] }
 	out.P50, out.P95, out.P99 = percentile(.5), percentile(.95), percentile(.99)
 	out.Throughput = float64(out.SuccessfulOps) / (float64(out.ElapsedNS) / 1e9)
+	if c.ioStats {
+		writes, logicalRowBytesWritten, logicalDeltaBytesWritten := committedWriteStats(c, out)
+		out.IOStats = buildIOBracket(ioBefore, ioAfter, out.ElapsedNS, out.SuccessfulOps, writes, logicalRowBytesWritten, logicalDeltaBytesWritten, out.Diagnostics)
+	}
 	return out, diagnosticErr
 }
