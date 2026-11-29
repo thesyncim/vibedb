@@ -65,6 +65,16 @@ type AuthenticatedReplicatedClientOptions struct {
 	MaxWaiters             int
 	MaxIdleAge             time.Duration
 	MaxLifetime            time.Duration
+	// Multiplexed enables concurrent pipelined RPCs per persistent connection
+	// using StreamID framing and session-bound RouteHandle header compression.
+	// When false (default), each connection uses the legacy exclusive checkout pool.
+	Multiplexed bool
+	// MaxInFlightPerConnection bounds concurrent in-flight RPCs on each
+	// multiplexed connection. Zero selects shardservice.DefaultReplicatedMuxMaxInFlight.
+	MaxInFlightPerConnection int
+	// DisableRouteHandle disables session-bound RouteHandle compression on
+	// multiplexed connections.
+	DisableRouteHandle bool
 }
 
 const (
@@ -97,6 +107,20 @@ type replicatedTransportEndpoint struct {
 	address string
 }
 
+type pooledMuxReplicatedConn struct {
+	// 64-bit atomics first for 32-bit (GOARCH=386) alignment safety.
+	lastUsed   atomic.Int64
+	inFlight   atomic.Int64
+	conn       rafttransport.PeerConnection
+	mux        *shardservice.ReplicatedMuxConn
+	endpoint   replicatedTransportEndpoint
+	pool       *replicatedEndpointPool
+	created    time.Time
+	generation uint64
+	draining   atomic.Bool
+	dead       atomic.Bool
+}
+
 type replicatedEndpointPool struct {
 	mu              sync.Mutex
 	endpoint        replicatedTransportEndpoint
@@ -104,6 +128,8 @@ type replicatedEndpointPool struct {
 	dataInUse       int
 	idle            []*pooledReplicatedConn
 	active          []*pooledReplicatedConn
+	muxConns        []*pooledMuxReplicatedConn
+	muxRR           uint64
 	removed         bool
 	strictDataQuota bool
 	reusedSinceRing bool
@@ -152,6 +178,9 @@ type AuthenticatedReplicatedClient struct {
 	waiterReserve      int
 	maxIdleAge         time.Duration
 	maxLifetime        time.Duration
+	multiplexed        bool
+	maxInFlightPerConn int
+	disableRouteHandle bool
 	dial               RawReplicatedDial
 	handshakeDeadline  rafttransport.DeadlineFunc
 	closed             atomic.Bool
@@ -238,8 +267,13 @@ func NewAuthenticatedReplicatedClient(options AuthenticatedReplicatedClientOptio
 		options.MaxWaiters < 0 || options.MaxWaiters > AbsoluteMaxReplicatedPoolWaiters ||
 		options.MaxIdleAge <= 0 || options.MaxIdleAge > AbsoluteMaxReplicatedConnectionAge ||
 		options.MaxLifetime <= 0 || options.MaxLifetime > AbsoluteMaxReplicatedConnectionAge ||
-		options.MaxIdleAge > options.MaxLifetime {
+		options.MaxIdleAge > options.MaxLifetime ||
+		options.MaxInFlightPerConnection < 0 || options.MaxInFlightPerConnection > shardservice.MaxReplicatedMuxInFlight {
 		return nil, ErrReplicatedTLSProfile
+	}
+	maxInFlightPerConn := options.MaxInFlightPerConnection
+	if maxInFlightPerConn == 0 {
+		maxInFlightPerConn = shardservice.DefaultReplicatedMuxMaxInFlight
 	}
 	client := &AuthenticatedReplicatedClient{
 		tls:                options.TLS,
@@ -256,6 +290,9 @@ func NewAuthenticatedReplicatedClient(options AuthenticatedReplicatedClientOptio
 		maxWaiters:         options.MaxWaiters,
 		maxIdleAge:         options.MaxIdleAge,
 		maxLifetime:        options.MaxLifetime,
+		multiplexed:        options.Multiplexed,
+		maxInFlightPerConn: maxInFlightPerConn,
+		disableRouteHandle: options.DisableRouteHandle,
 		wake:               make(chan struct{}),
 	}
 	client.generation.Store(1)
@@ -472,6 +509,50 @@ func (client *AuthenticatedReplicatedClient) evictOldestIdleLocked() bool {
 		client.unlinkRingLocked(ep)
 		ep.mu.Lock()
 		if len(ep.idle) == 0 {
+			idleMuxIdx := -1
+			for i, mc := range ep.muxConns {
+				if mc.inFlight.Load() == 0 && !mc.dead.Load() {
+					idleMuxIdx = i
+					break
+				}
+			}
+			if idleMuxIdx >= 0 {
+				if ep.reusedSinceRing && steps < client.endpointCount {
+					ep.reusedSinceRing = false
+					ep.mu.Unlock()
+					client.appendRingLocked(ep)
+					continue
+				}
+				victim := ep.muxConns[idleMuxIdx]
+				if victim.dead.CompareAndSwap(false, true) {
+					last := len(ep.muxConns) - 1
+					ep.muxConns[idleMuxIdx] = ep.muxConns[last]
+					ep.muxConns[last] = nil
+					ep.muxConns = ep.muxConns[:last]
+					ep.count--
+					empty := ep.count == 0
+					var reuses uint64
+					if empty {
+						ep.removed = true
+						reuses = ep.reuses
+						ep.reuses = 0
+					}
+					ep.mu.Unlock()
+					if reuses != 0 {
+						client.retiredReuses.Add(reuses)
+					}
+					if empty {
+						client.deleteEndpointFromShard(ep)
+					} else {
+						client.appendRingLocked(ep)
+					}
+					_ = victim.mux.Close()
+					client.total.Add(-1)
+					client.idleEvictions.Add(1)
+					client.signalLocked()
+					return true
+				}
+			}
 			if ep.count == 0 {
 				ep.removed = true
 				reuses := ep.reuses
@@ -986,6 +1067,9 @@ func (client *AuthenticatedReplicatedClient) pruneEmptyEndpointLocked(ep *replic
 }
 
 func (client *AuthenticatedReplicatedClient) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint, request *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	if client != nil && client.multiplexed {
+		return client.doReplicatedMux(ctx, endpoint, request)
+	}
 	control := request != nil && replicatedCapabilityUsesControlReserve(request.Capability)
 	connection, err := client.acquireClassInternal(ctx, endpoint, control, true)
 	if err != nil {
@@ -1028,6 +1112,17 @@ func (client *AuthenticatedReplicatedClient) drainAllEndpointsLocked() {
 			ep.idleLen.Add(-int64(closedIdle))
 			ep.count -= closedIdle
 		}
+		var closedMux int
+		var toCloseMux []*pooledMuxReplicatedConn
+		for i, mc := range ep.muxConns {
+			if mc.dead.CompareAndSwap(false, true) {
+				closedMux++
+				toCloseMux = append(toCloseMux, mc)
+			}
+			ep.muxConns[i] = nil
+		}
+		ep.muxConns = ep.muxConns[:0]
+		ep.count -= closedMux
 		empty := ep.count == 0
 		var reuses uint64
 		if empty {
@@ -1036,8 +1131,11 @@ func (client *AuthenticatedReplicatedClient) drainAllEndpointsLocked() {
 			ep.reuses = 0
 		}
 		ep.mu.Unlock()
-		if closedIdle > 0 {
-			client.total.Add(-int64(closedIdle))
+		for _, mc := range toCloseMux {
+			_ = mc.mux.Close()
+		}
+		if closedIdle+closedMux > 0 {
+			client.total.Add(-int64(closedIdle + closedMux))
 		}
 		if reuses != 0 {
 			client.retiredReuses.Add(reuses)
@@ -1103,6 +1201,11 @@ func (client *AuthenticatedReplicatedClient) Stats() AuthenticatedReplicatedClie
 	for ep := client.idleRingHead; ep != nil; ep = ep.ringNext {
 		ep.mu.Lock()
 		idle += len(ep.idle)
+		for _, mc := range ep.muxConns {
+			if mc.inFlight.Load() == 0 && !mc.dead.Load() {
+				idle++
+			}
+		}
 		dataInUse += ep.dataInUse
 		reuses += ep.reuses
 		ep.mu.Unlock()
