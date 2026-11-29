@@ -83,7 +83,27 @@ func BuildResidentPrimaryRouter(
 			ErrGlobalTabletCatalogCorrupt)
 	}
 	router := &ResidentPrimaryRouter{storeID: bounds.StoreID}
-	if err := router.walkCatalog(cache, root, bounds, nil); err != nil {
+	if root.Kind == PagePrimaryLeaf {
+		if !bounds.contains(root) ||
+			root.LogicalID != PrimaryLeafLogicalIDBase ||
+			root.Length < CommonPrimaryLeafNarrowBytes ||
+			root.Length > CommonPrimaryLeafMaxExtentBytes ||
+			root.Length%physicalPageQuantum != 0 {
+			return nil, fmt.Errorf("%w: direct primary leaf bounds",
+				ErrGlobalTabletCatalogCorrupt)
+		}
+		bucketU, ok := MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return nil, fmt.Errorf("%w: direct primary leaf identity",
+				ErrGlobalTabletCatalogCorrupt)
+		}
+		router.rows = append(router.rows,
+			0,
+			root.Offset,
+			root.Generation,
+			uint64(root.Length)|uint64(uint32(bucketU))<<32,
+		)
+	} else if err := router.walkCatalog(cache, root, bounds, nil); err != nil {
 		return nil, err
 	}
 	if router.Len() == 0 || len(router.fence(0)) != 0 {

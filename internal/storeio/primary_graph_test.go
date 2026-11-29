@@ -216,18 +216,31 @@ func (image *primaryGraphTestImage) lookup(
 	t testing.TB, key []byte,
 ) ([]byte, bool) {
 	t.Helper()
-	catalog := image.catalogLeaf(t, key)
-	tabletRoute := catalog.Route(key)
-	tablet := image.tablet(t, tabletRoute.Ref)
-	anchorRoute, ok := tablet.RouteAnchor(key)
-	if !ok {
-		t.Fatal("tablet anchor route")
-	}
-	anchor := image.anchor(t, tablet, anchorRoute)
-	hash := KeyHashBytes(image.root.StoreID, key)
-	leafRoute, ok := anchor.RouteHashed(hash, key)
-	if !ok {
-		t.Fatal("anchor leaf route")
+	var leafRoute SegmentedTabletRouterRoute
+	if image.root.PrimaryRoot.Kind == PagePrimaryLeaf {
+		bucketU, ok := MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			t.Fatal("direct primary leaf bucket")
+		}
+		leafRoute = SegmentedTabletRouterRoute{
+			Bucket: BucketID(bucketU),
+			Ref:    image.root.PrimaryRoot,
+		}
+	} else {
+		catalog := image.catalogLeaf(t, key)
+		tabletRoute := catalog.Route(key)
+		tablet := image.tablet(t, tabletRoute.Ref)
+		anchorRoute, ok := tablet.RouteAnchor(key)
+		if !ok {
+			t.Fatal("tablet anchor route")
+		}
+		anchor := image.anchor(t, tablet, anchorRoute)
+		hash := KeyHashBytes(image.root.StoreID, key)
+		var routeOK bool
+		leafRoute, routeOK = anchor.RouteHashed(hash, key)
+		if !routeOK {
+			t.Fatal("anchor leaf route")
+		}
 	}
 	leaf := image.leaf(t, leafRoute)
 	rank, found := leaf.FindKey(key)
@@ -320,50 +333,64 @@ func TestBuildPrimaryGraphRoundTrip(t *testing.T) {
 				NextLogicalID:     image.root.NextLogicalID,
 				AllocationQuantum: image.root.PageSize,
 			}
-			for _, tabletRef := range image.tabletRefs(t) {
-				tablet, err := OpenGlobalTabletCatalogTabletRoot(
-					image.page(t, tabletRef), tabletRef, image.bounds,
+			verifyLeaf := func(route SegmentedTabletRouterRoute) {
+				leaf, err := OpenCompactPrimaryStripe(
+					image.page(t, route.Ref), image.root.StoreID,
+					route.Bucket, route.Ref, image.root.Generation,
+					leafBounds,
 				)
 				if err != nil {
 					t.Fatal(err)
 				}
-				for anchorRank := 0; anchorRank < tablet.AnchorCount(); anchorRank++ {
-					anchorRoute, ok := tablet.AnchorAt(anchorRank)
-					if !ok {
-						t.Fatal("anchor iteration route")
+				for rank := 0; rank < leaf.Len(); rank++ {
+					key, keyOK := leaf.AppendKey(nil, rank)
+					value, valueOK := leaf.AppendValue(nil, rank)
+					if !keyOK || !valueOK {
+						t.Fatal("compact leaf iteration")
 					}
-					anchor, err := OpenGlobalTabletCatalogAnchor(
-						image.page(t, anchorRoute.Ref),
-						&tablet, anchorRoute.PageID,
+					if at >= len(records) ||
+						!bytes.Equal(key, records[at].keyBytes()) ||
+						!bytes.Equal(value, records[at].valueBytes()) {
+						t.Fatalf("iteration row %d = %q/%q", at, key, value)
+					}
+					at++
+				}
+			}
+			if image.root.PrimaryRoot.Kind == PagePrimaryLeaf {
+				bucketU, ok := MakeTabletLocalIdentityBucket(0, 0)
+				if !ok {
+					t.Fatal("direct primary leaf bucket")
+				}
+				verifyLeaf(SegmentedTabletRouterRoute{
+					Bucket: BucketID(bucketU),
+					Ref:    image.root.PrimaryRoot,
+				})
+			} else {
+				for _, tabletRef := range image.tabletRefs(t) {
+					tablet, err := OpenGlobalTabletCatalogTabletRoot(
+						image.page(t, tabletRef), tabletRef, image.bounds,
 					)
 					if err != nil {
 						t.Fatal(err)
 					}
-					for leafRank := 0; leafRank < anchor.Count(); leafRank++ {
-						route, ok := anchor.RouteAt(leafRank, 0)
+					for anchorRank := 0; anchorRank < tablet.AnchorCount(); anchorRank++ {
+						anchorRoute, ok := tablet.AnchorAt(anchorRank)
 						if !ok {
-							t.Fatal("leaf iteration route")
+							t.Fatal("anchor iteration route")
 						}
-						leaf, err := OpenCompactPrimaryStripe(
-							image.page(t, route.Ref), image.root.StoreID,
-							route.Bucket, route.Ref, image.root.Generation,
-							leafBounds,
+						anchor, err := OpenGlobalTabletCatalogAnchor(
+							image.page(t, anchorRoute.Ref),
+							&tablet, anchorRoute.PageID,
 						)
 						if err != nil {
 							t.Fatal(err)
 						}
-						for rank := 0; rank < leaf.Len(); rank++ {
-							key, keyOK := leaf.AppendKey(nil, rank)
-							value, valueOK := leaf.AppendValue(nil, rank)
-							if !keyOK || !valueOK {
-								t.Fatal("compact leaf iteration")
+						for leafRank := 0; leafRank < anchor.Count(); leafRank++ {
+							route, ok := anchor.RouteAt(leafRank, 0)
+							if !ok {
+								t.Fatal("leaf iteration route")
 							}
-							if at >= len(records) ||
-								!bytes.Equal(key, records[at].keyBytes()) ||
-								!bytes.Equal(value, records[at].valueBytes()) {
-								t.Fatalf("iteration row %d = %q/%q", at, key, value)
-							}
-							at++
+							verifyLeaf(route)
 						}
 					}
 				}

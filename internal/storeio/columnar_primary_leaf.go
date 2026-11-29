@@ -931,12 +931,17 @@ func (b *ColumnarPrimaryGraphStreamBuilder) flushTablet() error {
 	return nil
 }
 
-// Finish flushes the final tablet and returns the new GlobalTabletCatalog root.
+// Finish flushes the final tablet and returns the new PrimaryRoot (either a
+// direct PagePrimaryLeaf for a single-leaf store or a GlobalTabletCatalog root).
 func (b *ColumnarPrimaryGraphStreamBuilder) Finish() (PageRef, error) {
 	if b == nil || b.finished || b.rows == 0 {
 		return PageRef{}, ErrBatchState
 	}
 	b.finished = true
+	if b.tabletID == 0 && len(b.leaves) == 1 &&
+		b.leaves[0].ref.Length <= DirectPrimaryLeafMaxBytes {
+		return b.leaves[0].ref, nil
+	}
 	if err := b.flushTablet(); err != nil {
 		return PageRef{}, err
 	}

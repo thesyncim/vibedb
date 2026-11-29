@@ -492,11 +492,20 @@ func validateStatePrimaryRoot(root StateRoot, fileEnd uint64) error {
 		return err
 	}
 	length := uint64(ref.Length)
-	if ref.Kind != PagePrimaryCatalog ||
-		ref.Length != GlobalTabletCatalogRootBytes ||
+	validKindAndShape := false
+	switch ref.Kind {
+	case PagePrimaryCatalog:
+		validKindAndShape = ref.Length == GlobalTabletCatalogRootBytes &&
+			ref.LogicalID == PrimaryCatalogRootLogicalID
+	case PagePrimaryLeaf:
+		validKindAndShape = ref.LogicalID == PrimaryLeafLogicalIDBase &&
+			ref.Length >= CommonPrimaryLeafNarrowBytes &&
+			ref.Length <= CommonPrimaryLeafMaxExtentBytes &&
+			ref.Length%root.PageSize == 0
+	}
+	if !validKindAndShape ||
 		root.MaxPageSize < ref.Length ||
 		ref.Generation == 0 || ref.Generation > root.Generation ||
-		ref.LogicalID != PrimaryCatalogRootLogicalID ||
 		root.NextLogicalID < PrimaryFirstDynamicLogicalID ||
 		ref.Offset < layout.DataStart ||
 		ref.Offset%uint64(root.PageSize) != 0 ||

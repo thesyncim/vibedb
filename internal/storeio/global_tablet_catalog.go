@@ -806,6 +806,9 @@ func GlobalTabletCatalogNextNodeIDs(
 	if cache == nil || root == (PageRef{}) || !bounds.valid() {
 		return 0, 0, fmt.Errorf("%w: catalog identity high-water", ErrInvalidWrite)
 	}
+	if root.Kind == PagePrimaryLeaf {
+		return 0, 0, nil
+	}
 	var highLeaf, highBranch uint32
 	var sawLeaf, sawBranch bool
 	var walk func(PageRef, GlobalTabletCatalogNodeLevel) error
@@ -3235,7 +3238,7 @@ func (b GlobalTabletCatalogBounds) valid() bool {
 	return b.StoreID != ([16]byte{}) &&
 		b.SelectedRootGeneration != 0 &&
 		b.SelectedRootGeneration < uint64(1)<<48 &&
-		b.FileEnd >= GlobalTabletCatalogRootBytes &&
+		b.FileEnd >= CommonPrimaryLeafNarrowBytes &&
 		b.NextLogicalID >= GlobalTabletCatalogFirstDynamicLogicalID
 }
 

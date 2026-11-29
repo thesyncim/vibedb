@@ -698,6 +698,25 @@ func validateRecoveredStateRef(
 				FileEnd:                root.FileEnd, NextLogicalID: state.NextLogicalID,
 			},
 		)
+	case PagePrimaryLeaf:
+		bucketU, bucketOK := MakeTabletLocalIdentityBucket(0, 0)
+		if !bucketOK {
+			return false, nil
+		}
+		leafBounds := CommonPrimaryLeafBounds{
+			FileEnd:           root.FileEnd,
+			NextLogicalID:     state.NextLogicalID,
+			AllocationQuantum: state.PageSize,
+		}
+		if PrimaryLeafClass(page) == CommonPrimaryLeafColumnar {
+			_, openErr = OpenColumnarPrimaryLeaf(
+				page, state.StoreID, BucketID(bucketU), ref, state.Generation, leafBounds,
+			)
+		} else {
+			_, openErr = OpenCompactPrimaryStripe(
+				page, state.StoreID, BucketID(bucketU), ref, state.Generation, leafBounds,
+			)
+		}
 	case PagePrimaryExactRoot:
 		_, openErr = OpenPrimaryExactRootPage(
 			page, ref, PrimaryExactIndexBounds{

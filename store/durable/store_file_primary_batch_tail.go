@@ -613,7 +613,8 @@ func (c *Collection) preparePrimaryTailBatchSplitLocked(
 		return stagedPrimaryBatch{}, err
 	}
 	defer path.Release()
-	if path.leafRoute.Ref != source.leafRoute.Ref ||
+	if path.directLeaf ||
+		path.leafRoute.Ref != source.leafRoute.Ref ||
 		path.leafRoute.Bucket != source.leafRoute.Bucket ||
 		path.tablet.TabletID() != tabletID {
 		return stagedPrimaryBatch{}, ErrCheckpointGroupPressure

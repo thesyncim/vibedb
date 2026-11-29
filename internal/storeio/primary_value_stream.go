@@ -130,6 +130,10 @@ func (b *PrimaryValueGraphStreamBuilder) Finish() (PageRef, error) {
 		return PageRef{}, ErrBatchState
 	}
 	b.finished = true
+	if b.tabletID == 0 && len(b.leaves) == 1 &&
+		b.leaves[0].ref.Length <= DirectPrimaryLeafMaxBytes {
+		return b.leaves[0].ref, nil
+	}
 	if err := b.flushTablet(); err != nil {
 		return PageRef{}, err
 	}

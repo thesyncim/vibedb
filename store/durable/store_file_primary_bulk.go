@@ -320,7 +320,7 @@ func createFromPrimaryGraphRecords(
 	catalog, err := planFilePageCatalog(
 		normalized.pageCatalog, storeID, 1,
 		uint32(normalized.PageSize), layout.DataStart,
-		1,
+		storeio.PrimaryFirstDynamicLogicalID,
 	)
 	if err != nil {
 		return 0, err
@@ -351,7 +351,7 @@ func createFromPrimaryGraphRecords(
 			PageSize:               uint32(normalized.PageSize),
 			FileEnd:                catalog.fileEnd,
 			PhysicalHighWaterBytes: normalized.PhysicalCapacityBytes,
-			NextLogicalID:          storeio.PrimaryFirstDynamicLogicalID,
+			NextLogicalID:          catalog.nextID,
 		},
 	)
 	if err != nil {
