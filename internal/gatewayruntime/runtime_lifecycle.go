@@ -366,6 +366,9 @@ func (runtime *Runtime) closeResources() error {
 	if runtime.backupRepository != nil {
 		err = errors.Join(err, runtime.backupRepository.Close())
 	}
+	if runtime.controlOpener != nil {
+		err = errors.Join(err, runtime.controlOpener.Close())
+	}
 	if runtime.replicatedPool != nil {
 		err = errors.Join(err, runtime.replicatedPool.Close())
 	}

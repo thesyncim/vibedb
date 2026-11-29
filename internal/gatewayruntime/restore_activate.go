@@ -160,6 +160,7 @@ func executeGatewayRestore(ctx context.Context, manifest gatewayRestoreManifest)
 	if err != nil {
 		return clusterrestore.ServingPermit{}, err
 	}
+	defer opener.Close()
 	serving, err := shardservice.NewRestoreServingControlClient(opener, deadline, deadline)
 	if err != nil {
 		return clusterrestore.ServingPermit{}, err

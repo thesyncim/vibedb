@@ -1324,7 +1324,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		controlDone <- controlTLS.Serve(controlCtx, controlAdmission, servicetls.Limits{
 			MaxConnections: rf3ControlMaxConnections, MaxHandshakes: rf3ControlMaxHandshakes, HandshakeDeadline: deadline,
 		}, func(ctx context.Context, connection rafttransport.PeerConnection) {
-			if err := controlMux.Serve(ctx, connection); err != nil && ctx.Err() == nil {
+			if err := serveRF3ControlStream(ctx, controlMux, connection, rf3ControlIdleTimeout); err != nil && ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "RF3 control request failed: %v\n", err)
 			}
 		})

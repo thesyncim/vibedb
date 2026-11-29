@@ -96,7 +96,7 @@ func serveRF3RetiredControl(ctx context.Context, manifest rf3Manifest, listen rf
 	fmt.Fprintf(os.Stderr, "vibedb-shard RF3 retired-source control listening node=%x control=%s\n", local.Node, listener.Addr())
 	err = server.Serve(ctx, listener, servicetls.Limits{MaxConnections: 32, MaxHandshakes: 8, HandshakeDeadline: deadline},
 		func(ctx context.Context, connection rafttransport.PeerConnection) {
-			if err := mux.Serve(ctx, connection); err != nil && ctx.Err() == nil {
+			if err := serveRF3ControlStream(ctx, mux, connection, rf3ControlIdleTimeout); err != nil && ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "RF3 retired-source control request failed: %v\n", err)
 			}
 		})
