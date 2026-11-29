@@ -472,13 +472,52 @@ func directSQLMutationEligible(
 			return false
 		}
 	}
-	if strings.Contains(strings.ToUpper(queries[0].SQL), "SELECT") {
+	if containsFoldASCII(queries[0].SQL, "SELECT") {
 		if statement, err := sqlast.ParseStatement(queries[0].SQL); err == nil &&
 			statement.Kind == sqlast.KindInsert && statement.Insert != nil && statement.Insert.Source != nil {
 			return false
 		}
 	}
 	return true
+}
+
+// containsFoldASCII reports whether s contains upper (an all-uppercase ASCII
+// needle) using ASCII case-folding with zero allocations.
+func containsFoldASCII(s, upper string) bool {
+	n := len(upper)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	firstUpper := upper[0]
+	firstLower := firstUpper
+	if firstUpper >= 'A' && firstUpper <= 'Z' {
+		firstLower = firstUpper + ('a' - 'A')
+	}
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c != firstUpper && c != firstLower {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := s[i+j]
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			if b != upper[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // ReplayRequest resolves retained caller bytes before any new planning. A

@@ -89,6 +89,7 @@ type statementContext struct {
 	argsBuf      []any
 	numArgsBuf   []query.Number
 	strArgsBuf   []string
+	bindScratch  planBindScratch
 }
 
 func (c *statementContext) isExclusive() bool {

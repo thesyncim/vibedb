@@ -243,3 +243,169 @@ func BenchmarkJoinProvesColocation(b *testing.B) {
 		}
 	}
 }
+
+func TestContainsFoldASCII(t *testing.T) {
+	cases := []struct {
+		s, upper string
+		want     bool
+	}{
+		{"", "", true},
+		{"", "SELECT", false},
+		{"SEL", "SELECT", false},
+		{"UPDATE rf3_sql_bench SET score=score+1 WHERE id=$1", "SELECT", false},
+		{"INSERT INTO t SELECT * FROM u", "SELECT", true},
+		{"insert into t select * from u", "SELECT", true},
+		{"insert into t SeLeCt", "SELECT", true},
+		{"\x7fSELECT", "_SELECT", false},
+		{"_select", "_SELECT", true},
+	}
+	for _, tc := range cases {
+		if got := containsFoldASCII(tc.s, tc.upper); got != tc.want {
+			t.Fatalf("containsFoldASCII(%q, %q) = %t, want %t", tc.s, tc.upper, got, tc.want)
+		}
+	}
+}
+
+func TestPreparedPlanBindIntoWithScratchZeroAlloc(t *testing.T) {
+	snapshot, _, _ := replicatedSQLSplitTransactionFixture(t)
+	ctx := t.Context()
+
+	pointSelect, err := snapshot.Prepare(ctx, `SELECT id, n FROM messages WHERE id = ?`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rangeSelect, err := snapshot.Prepare(ctx, `SELECT id, n FROM messages WHERE id >= ? ORDER BY id LIMIT 64`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pointUpdate, err := snapshot.Prepare(ctx, `UPDATE messages SET n = n + 1 WHERE id = ?`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	args := []any{"message-42"}
+	var scratch planBindScratch
+	var boundPlan BoundPlan
+	var boundWrite BoundWritePlan
+
+	// Warm scratch buffers once.
+	if err := pointSelect.bindIntoWithScratch(args, &boundPlan, &scratch); err != nil {
+		t.Fatal(err)
+	}
+	if err := rangeSelect.bindIntoWithScratch(args, &boundPlan, &scratch); err != nil {
+		t.Fatal(err)
+	}
+	if err := pointUpdate.bindWriteIntoWithScratch(args, &boundWrite, &scratch.constraints); err != nil {
+		t.Fatal(err)
+	}
+
+	if allocs := testing.AllocsPerRun(500, func() {
+		if err := pointSelect.bindIntoWithScratch(args, &boundPlan, &scratch); err != nil {
+			panic(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("pointSelect bindIntoWithScratch allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(500, func() {
+		if err := rangeSelect.bindIntoWithScratch(args, &boundPlan, &scratch); err != nil {
+			panic(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("rangeSelect bindIntoWithScratch allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(500, func() {
+		if err := pointUpdate.bindWriteIntoWithScratch(args, &boundWrite, &scratch.constraints); err != nil {
+			panic(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("pointUpdate bindWriteIntoWithScratch allocs = %v, want 0", allocs)
+	}
+}
+
+func BenchmarkGatewayBindIntoVsBind(b *testing.B) {
+	snapshot, _, _ := replicatedSQLSplitTransactionFixture(b)
+	ctx := b.Context()
+	pointSelect, err := snapshot.Prepare(ctx, `SELECT id, n FROM messages WHERE id = ?`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	pointUpdate, err := snapshot.Prepare(ctx, `UPDATE messages SET n = n + 1 WHERE id = ?`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	args := []any{"message-42"}
+
+	b.Run("SelectPoint/LegacyBind", func(b *testing.B) {
+		var dst BoundPlan
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := pointSelect.BindInto(args, &dst); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("SelectPoint/BindIntoScratch_C1", func(b *testing.B) {
+		var dst BoundPlan
+		var scratch planBindScratch
+		_ = pointSelect.bindIntoWithScratch(args, &dst, &scratch)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := pointSelect.bindIntoWithScratch(args, &dst, &scratch); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("SelectPoint/BindIntoScratch_C8", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetParallelism(8)
+		b.RunParallel(func(pb *testing.PB) {
+			var dst BoundPlan
+			var scratch planBindScratch
+			localArgs := []any{"message-42"}
+			_ = pointSelect.bindIntoWithScratch(localArgs, &dst, &scratch)
+			for pb.Next() {
+				if err := pointSelect.bindIntoWithScratch(localArgs, &dst, &scratch); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+	b.Run("UpdatePoint/LegacyBindWrite", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := pointUpdate.BindWrite(args); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("UpdatePoint/BindWriteIntoScratch_C1", func(b *testing.B) {
+		var dst BoundWritePlan
+		var scratch planBindScratch
+		_ = pointUpdate.bindWriteIntoWithScratch(args, &dst, &scratch.constraints)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if err := pointUpdate.bindWriteIntoWithScratch(args, &dst, &scratch.constraints); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("UpdatePoint/BindWriteIntoScratch_C8", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetParallelism(8)
+		b.RunParallel(func(pb *testing.PB) {
+			var dst BoundWritePlan
+			var scratch planBindScratch
+			localArgs := []any{"message-42"}
+			_ = pointUpdate.bindWriteIntoWithScratch(localArgs, &dst, &scratch.constraints)
+			for pb.Next() {
+				if err := pointUpdate.bindWriteIntoWithScratch(localArgs, &dst, &scratch.constraints); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+}

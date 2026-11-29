@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -376,7 +377,23 @@ func (p *PreparedPlan) Bind(args []any) (*BoundPlan, error) {
 	return bound, nil
 }
 
+type planBindScratch struct {
+	constraints     sqldriver.ConstraintBindScratch
+	statConstraints sqldriver.ConstraintBindScratch
+	globalIndex     sqldriver.ConstraintBindScratch
+}
+
+var planBindScratchPool = sync.Pool{
+	New: func() any {
+		return &planBindScratch{}
+	},
+}
+
 func (p *PreparedPlan) BindInto(args []any, dst *BoundPlan) error {
+	return p.bindIntoWithScratch(args, dst, nil)
+}
+
+func (p *PreparedPlan) bindIntoWithScratch(args []any, dst *BoundPlan, scratch *planBindScratch) error {
 	if p == nil || p.constraints == nil || p.manifest == nil || dst == nil {
 		return &PlanError{Reason: "incomplete prepared plan", cause: ErrDistributedPlanUnsupported}
 	}
@@ -390,13 +407,25 @@ func (p *PreparedPlan) BindInto(args []any, dst *BoundPlan) error {
 	if err := validateGatewayBindArgs(args); err != nil {
 		return err
 	}
-	constraints, err := p.constraints.Bind(args)
+	var (
+		constraints distribution.BoundConstraints
+		err         error
+	)
+	if scratch != nil {
+		constraints, err = p.constraints.BindInto(&scratch.constraints, args)
+	} else {
+		constraints, err = p.constraints.Bind(args)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPlanParameters, err)
 	}
 	var statConstraints distribution.BoundConstraints
 	if p.statConstraints != nil {
-		statConstraints, err = p.statConstraints.Bind(args)
+		if scratch != nil {
+			statConstraints, err = p.statConstraints.BindInto(&scratch.statConstraints, args)
+		} else {
+			statConstraints, err = p.statConstraints.Bind(args)
+		}
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrPlanParameters, err)
 		}
@@ -412,7 +441,11 @@ func (p *PreparedPlan) BindInto(args []any, dst *BoundPlan) error {
 	var globalIndex *boundGlobalIndexRead
 	var globalEmpty bool
 	if !boundConstraintsSinglePoint(constraints, p.spec.Arity) {
-		globalIndex, globalEmpty, err = p.bindGlobalIndexRead(args)
+		var giScratch *sqldriver.ConstraintBindScratch
+		if scratch != nil && len(p.readGlobalIndexes) == 1 {
+			giScratch = &scratch.globalIndex
+		}
+		globalIndex, globalEmpty, err = p.bindGlobalIndexReadWithScratch(args, giScratch)
 		if err != nil {
 			return err
 		}
@@ -500,11 +533,26 @@ func (s *Snapshot) prepareGlobalIndexReads(
 func (p *PreparedPlan) bindGlobalIndexRead(
 	args []any,
 ) (*boundGlobalIndexRead, bool, error) {
+	return p.bindGlobalIndexReadWithScratch(args, nil)
+}
+
+func (p *PreparedPlan) bindGlobalIndexReadWithScratch(
+	args []any,
+	scratch *sqldriver.ConstraintBindScratch,
+) (*boundGlobalIndexRead, bool, error) {
 	var best *boundGlobalIndexRead
 	bestCost := math.MaxFloat64
 	for i := range p.readGlobalIndexes {
 		candidate := &p.readGlobalIndexes[i]
-		constraints, err := candidate.constraints.Bind(args)
+		var (
+			constraints distribution.BoundConstraints
+			err         error
+		)
+		if scratch != nil {
+			constraints, err = candidate.constraints.BindInto(scratch, args)
+		} else {
+			constraints, err = candidate.constraints.Bind(args)
+		}
 		if err != nil {
 			return nil, false, fmt.Errorf("%w: %w", ErrPlanParameters, err)
 		}

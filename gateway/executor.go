@@ -359,15 +359,20 @@ func (e *Executor) queryWithProfileValidation(
 	opctx, cancel := tightenTimeout(ctx, profile.GlobalDeadline)
 	defer cancel()
 	var args []any
+	var bindScratch *planBindScratch
 	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
 		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
 			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
 		)
+		bindScratch = &sc.bindScratch
 	} else {
 		var argsBuf [8]any
 		var numBuf [8]query.Number
 		var strBuf [8]string
 		args, _, _, _, err = queryRuntimeArgsRefInto(q.Params, argsBuf[:0], numBuf[:0], strBuf[:0])
+		pooledScratch := planBindScratchPool.Get().(*planBindScratch)
+		defer planBindScratchPool.Put(pooledScratch)
+		bindScratch = pooledScratch
 	}
 	if err != nil {
 		return nil, err
@@ -471,7 +476,7 @@ func (e *Executor) queryWithProfileValidation(
 			return nil, coordinatorErr
 		}
 		var boundPlan BoundPlan
-		if err := prepared.BindInto(args, &boundPlan); err != nil {
+		if err := prepared.bindIntoWithScratch(args, &boundPlan, bindScratch); err != nil {
 			return nil, err
 		}
 		bound := &boundPlan
@@ -628,15 +633,20 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 	opctx, cancel := tightenTimeout(ctx, profile.GlobalDeadline)
 	defer cancel()
 	var args []any
+	var bindScratch *planBindScratch
 	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
 		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
 			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
 		)
+		bindScratch = &sc.bindScratch
 	} else {
 		var argsBuf [8]any
 		var numBuf [8]query.Number
 		var strBuf [8]string
 		args, _, _, _, err = queryRuntimeArgsRefInto(q.Params, argsBuf[:0], numBuf[:0], strBuf[:0])
+		pooledScratch := planBindScratchPool.Get().(*planBindScratch)
+		defer planBindScratchPool.Put(pooledScratch)
+		bindScratch = pooledScratch
 	}
 	if err != nil {
 		return nil, err
@@ -673,10 +683,11 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 			// must not be routed as a mutation.
 			return nil, ErrExecRequiresMutation
 		}
-		bound, err := prepared.BindWrite(args)
-		if err != nil {
+		var boundWrite BoundWritePlan
+		if err := prepared.bindWriteIntoWithScratch(args, &boundWrite, &bindScratch.constraints); err != nil {
 			return nil, err
 		}
+		bound := &boundWrite
 		call, kind, scatter, err := e.routeWrite(snap, &q, bound, profile)
 		if err != nil {
 			return nil, err
@@ -1002,10 +1013,13 @@ func (e *Executor) explainPrepared(ctx context.Context, snap *Snapshot, q Query,
 	if prepared.manifest == nil {
 		return e.explainCoordinator(ctx, snap, q, prepared, profile, args)
 	}
-	bound, err := prepared.Bind(args)
-	if err != nil {
+	bindScratch := planBindScratchPool.Get().(*planBindScratch)
+	defer planBindScratchPool.Put(bindScratch)
+	var boundPlan BoundPlan
+	if err := prepared.bindIntoWithScratch(args, &boundPlan, bindScratch); err != nil {
 		return nil, err
 	}
+	bound := &boundPlan
 	if useGlobalIndexRead(bound) {
 		if bound.alwaysReason != "" || (bound.globalEmpty && bound.emptyReason != "") {
 			reason := bound.alwaysReason

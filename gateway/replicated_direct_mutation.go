@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -53,6 +54,23 @@ type directMutationEncodeWorkspace struct {
 	digester replication.TransactionMutationDigester
 }
 
+const directMutationMaxPoolCommandBytes = 64 << 10
+
+type directMutationPoolWorkspace struct {
+	cmdBuf        []byte
+	completionBuf []byte
+	encode        directMutationEncodeWorkspace
+}
+
+var directMutationWorkspacePool = sync.Pool{
+	New: func() any {
+		return &directMutationPoolWorkspace{
+			cmdBuf:        make([]byte, 0, 1024),
+			completionBuf: make([]byte, 0, 256),
+		}
+	},
+}
+
 // DirectMutate applies and deduplicates one complete single-group mutation in
 // one consensus entry. It deliberately has no request-ledger, execution-pin,
 // route-gate, coordinator, intent, or session-open preflight.
@@ -80,20 +98,35 @@ func (executor *ReplicatedExecutor) directMutate(
 	request ReplicatedDirectMutation,
 	priorUnknown bool,
 ) (ReplicatedDirectMutationResult, error) {
-	command, control, err := appendReplicatedDirectMutationCommand(nil, request)
+	ws := directMutationWorkspacePool.Get().(*directMutationPoolWorkspace)
+	command, control, err := appendReplicatedDirectMutationCommandPrepared(ws.cmdBuf[:0], &ws.encode, request)
+	ws.cmdBuf = command
+	ws.completionBuf = ws.completionBuf[:0]
+	defer func() {
+		if cap(ws.cmdBuf) > directMutationMaxPoolCommandBytes {
+			ws.cmdBuf = nil
+		} else {
+			ws.cmdBuf = ws.cmdBuf[:0]
+		}
+		if cap(ws.completionBuf) > directMutationMaxPoolCommandBytes {
+			ws.completionBuf = nil
+		} else {
+			ws.completionBuf = ws.completionBuf[:0]
+		}
+		directMutationWorkspacePool.Put(ws)
+	}()
 	if err != nil {
 		return ReplicatedDirectMutationResult{}, err
 	}
-	var proposal ReplicatedResult
-	if priorUnknown {
-		// This is intentionally not RetryUnknown: the certified route fence may
-		// have advanced, so the newly encoded envelope is not byte-identical. The
-		// durable logical command and request identity are unchanged.
-		proposal, err = executor.propose(ctx, request.Target.Route, command, nil, true,
-			serviceauthz.CapabilityDataWrite, replicatedUnknownCommandClone)
-	} else {
-		proposal, err = executor.Propose(ctx, request.Target.Route, command)
-	}
+	// When priorUnknown is true, this is intentionally not RetryUnknown: the
+	// certified route fence may have advanced, so the newly encoded envelope is
+	// not byte-identical. The durable logical command and request identity are
+	// unchanged. completionBuf is safe to reuse because proposal.Completion is
+	// consumed synchronously by durableDistributedCompletion below.
+	proposal, err := executor.proposeWithCompletionBuf(
+		ctx, request.Target.Route, command, nil, priorUnknown,
+		serviceauthz.CapabilityDataWrite, replicatedUnknownCommandClone, &ws.completionBuf,
+	)
 	if err != nil {
 		return ReplicatedDirectMutationResult{}, err
 	}

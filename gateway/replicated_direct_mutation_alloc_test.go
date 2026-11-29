@@ -2,12 +2,19 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"encoding/binary"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/raftserve"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/shardservice"
 )
 
 func TestReplicatedDirectMutationPreparedEncodeZeroAlloc(t *testing.T) {
@@ -121,4 +128,146 @@ func directMutationAllocationFixture(tb testing.TB) ReplicatedDirectMutation {
 			}},
 		},
 	}
+}
+
+type directMutateIntoMockClient struct {
+	state      shardservice.ReplicatedMemberState
+	applied    atomic.Uint64
+	completion []byte
+	digest     [sha256.Size]byte
+}
+
+func (m *directMutateIntoMockClient) DoReplicated(
+	ctx context.Context,
+	endpoint ReplicatedEndpoint,
+	request *shardservice.ReplicatedRequest,
+) (*shardservice.ReplicatedResponse, error) {
+	dst := new(shardservice.ReplicatedResponse)
+	if err := m.DoReplicatedInto(ctx, endpoint, request, dst, nil); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+func (m *directMutateIntoMockClient) DoReplicatedInto(
+	_ context.Context,
+	_ ReplicatedEndpoint,
+	_ *shardservice.ReplicatedRequest,
+	dst *shardservice.ReplicatedResponse,
+	payloadBuf *[]byte,
+) error {
+	applied := m.applied.Add(1)
+	state := m.state
+	state.Commit = applied
+	state.Applied = applied
+	var completion []byte
+	if payloadBuf != nil {
+		*payloadBuf = append((*payloadBuf)[:0], m.completion...)
+		completion = *payloadBuf
+	} else {
+		completion = append([]byte(nil), m.completion...)
+	}
+	*dst = shardservice.ReplicatedResponse{
+		Kind:          shardservice.ReplicatedCompletion,
+		HasState:      true,
+		State:         state,
+		RequestDigest: m.digest,
+		Outcome: raftserve.Outcome{
+			Code:                      raftserve.OutcomeCompletion,
+			AppliedIndex:              applied,
+			CompletionAppliedSequence: state.Applied - 1,
+			CompletionBytes:           len(completion),
+		},
+		Completion: completion,
+	}
+	// Keep CompletionAppliedSequence matching the prebuilt completion envelope's AppliedSequence.
+	dst.Outcome.CompletionAppliedSequence = 1
+	return nil
+}
+
+func newDirectMutateIntoFixture(tb testing.TB) (*ReplicatedExecutor, ReplicatedDirectMutation) {
+	tb.Helper()
+	route, _, states := testReplicatedRouteCommand(tb)
+	request := directMutationAllocationFixture(tb)
+	request.Target.Route = route
+	endpoint := route.Replicas[1]
+	state := states[endpoint.Address]
+
+	encoded, control, err := appendReplicatedDirectMutationCommand(nil, request)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	view, err := replication.OpenCommand(encoded)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	payload := transactionOrchestratorResult(
+		control.Role, control.Operation, request.Key.IssuerSequence, 1,
+	)
+	payload[2] |= 1
+	binary.LittleEndian.PutUint64(payload[16:24], 1)
+	completion := appendTransactionOrchestratorCompletion(
+		view, replicatedstate.ResultApplied, payload[:], 1,
+	)
+	client := &directMutateIntoMockClient{
+		state:      state,
+		completion: completion,
+		digest:     replicatedRequestDigest(encoded),
+	}
+	client.applied.Store(state.Applied)
+	executor, err := NewReplicatedExecutor(client, 3, time.Minute)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	executor.leaderHints.publish(route, endpoint, state)
+	return executor, request
+}
+
+func TestDirectMutateIntoZeroAlloc(t *testing.T) {
+	executor, request := newDirectMutateIntoFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	// Warm pools.
+	if _, err := executor.DirectMutate(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(500, func() {
+		if _, err := executor.DirectMutate(ctx, request); err != nil {
+			panic(err)
+		}
+	})
+	if !raceDetectorEnabled && allocs != 0 {
+		t.Fatalf("DirectMutate via DoReplicatedInto allocs = %v, want 0", allocs)
+	}
+}
+
+func BenchmarkDirectMutateInto(b *testing.B) {
+	executor, request := newDirectMutateIntoFixture(b)
+	ctx, cancel := context.WithTimeout(b.Context(), 30*time.Second)
+	defer cancel()
+	if _, err := executor.DirectMutate(ctx, request); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("C1", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := executor.DirectMutate(ctx, request); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("C8", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetParallelism(8)
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := executor.DirectMutate(ctx, request); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
 }

@@ -1355,7 +1355,22 @@ func (executor *ReplicatedExecutor) propose(
 	capability serviceauthz.Capability,
 	unknownCommandMode replicatedUnknownCommandMode,
 ) (ReplicatedResult, error) {
-	result, err := executor.proposeAttempts(ctx, route, command, hint, priorUnknown, capability, unknownCommandMode)
+	return executor.proposeWithCompletionBuf(
+		ctx, route, command, hint, priorUnknown, capability, unknownCommandMode, nil,
+	)
+}
+
+func (executor *ReplicatedExecutor) proposeWithCompletionBuf(
+	ctx context.Context,
+	route ReplicatedRoute,
+	command []byte,
+	hint *shardservice.ReplicatedMemberState,
+	priorUnknown bool,
+	capability serviceauthz.Capability,
+	unknownCommandMode replicatedUnknownCommandMode,
+	completionBuf *[]byte,
+) (ReplicatedResult, error) {
+	result, err := executor.proposeAttempts(ctx, route, command, hint, priorUnknown, capability, unknownCommandMode, completionBuf)
 	if !replicatedDefiniteUnavailable(err) {
 		return result, err
 	}
@@ -1369,7 +1384,7 @@ func (executor *ReplicatedExecutor) propose(
 		if waitErr := waitReplicatedFailoverRetry(recoveryCtx, retry); waitErr != nil {
 			return ReplicatedResult{}, errors.Join(err, waitErr)
 		}
-		result, err = executor.proposeAttempts(recoveryCtx, route, command, nil, priorUnknown, capability, unknownCommandMode)
+		result, err = executor.proposeAttempts(recoveryCtx, route, command, nil, priorUnknown, capability, unknownCommandMode, completionBuf)
 		if !replicatedDefiniteUnavailable(err) {
 			result.Retries += retry + 1
 			return result, err
@@ -1387,6 +1402,9 @@ func (executor *ReplicatedExecutor) propose(
 // executor's time budget. Discovery failures are not included; discovery owns
 // its own election wait, and an unreachable replica set stays terminal.
 func replicatedDefiniteUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
 	if err == ErrReplicatedLeader {
 		return true
 	}
@@ -1403,6 +1421,7 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 	priorUnknown bool,
 	capability serviceauthz.Capability,
 	unknownCommandMode replicatedUnknownCommandMode,
+	completionBuf *[]byte,
 ) (ReplicatedResult, error) {
 	if executor == nil || executor.client == nil || ctx == nil ||
 		!validReplicatedRoute(route) || len(command) == 0 ||
@@ -1417,6 +1436,11 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 	original := command[:len(command):len(command)]
 	requestDigest := replicatedRequestDigest(original)
 	preferred := route.Replicas[0].Member
+	respBuf := replicatedResponsePool.Get().(*shardservice.ReplicatedResponse)
+	defer func() {
+		*respBuf = shardservice.ReplicatedResponse{}
+		replicatedResponsePool.Put(respBuf)
+	}()
 	var lastUnknown error
 	if priorUnknown {
 		lastUnknown = raftservice.ErrOutcomeUnknown
@@ -1480,12 +1504,16 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 		}
 		preferred = state.LeaderID
 		roundTripRegion := trace.StartRegion(ctx, "raft.proposal.roundtrip")
-		response, err := executor.doReplicated(ctx, endpoint,
-			&shardservice.ReplicatedRequest{
-				Operation: shardservice.ReplicatedPropose, Capability: capability,
-				Fence:   state.Fence,
-				Command: original,
-			})
+		req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+		*req = shardservice.ReplicatedRequest{
+			Operation: shardservice.ReplicatedPropose, Capability: capability,
+			Fence:   state.Fence,
+			Command: original,
+		}
+		*respBuf = shardservice.ReplicatedResponse{}
+		response, err := executor.doReplicatedInto(ctx, endpoint, req, respBuf, completionBuf)
+		*req = shardservice.ReplicatedRequest{}
+		replicatedRequestPool.Put(req)
 		roundTripRegion.End()
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
@@ -1560,15 +1588,14 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 		}
 		switch response.Kind {
 		case shardservice.ReplicatedCompletion:
-			commandView, commandErr := replication.OpenCommand(original)
 			completion, completionErr := replication.OpenCompletion(response.Completion)
-			if commandErr != nil || completionErr != nil ||
+			if completionErr != nil ||
 				response.RequestDigest != requestDigest ||
 				response.Refusal != shardservice.ReplicatedRefusalNone ||
 				response.Outcome.Code != raftserve.OutcomeCompletion ||
 				response.Outcome.AppliedIndex == 0 ||
 				response.Outcome.CompletionBytes != len(response.Completion) ||
-				!nativeCompletionMatches(commandView, completion) ||
+				!nativeCompletionMatches(view, completion) ||
 				completion.AppliedSequence != response.Outcome.CompletionAppliedSequence ||
 				response.State.Applied < response.Outcome.AppliedIndex {
 				lastUnknown = errors.Join(lastUnknown, ErrReplicatedRoute)
@@ -1755,6 +1782,67 @@ var replicatedBatchReadBufPool = sync.Pool{
 		b := make([]byte, 0, 512)
 		return &b
 	},
+}
+
+var replicatedResponsePool = sync.Pool{
+	New: func() any {
+		return new(shardservice.ReplicatedResponse)
+	},
+}
+
+type replicatedIntoRoundTripper interface {
+	DoReplicatedInto(
+		ctx context.Context,
+		endpoint ReplicatedEndpoint,
+		request *shardservice.ReplicatedRequest,
+		dst *shardservice.ReplicatedResponse,
+		payloadBuf *[]byte,
+	) error
+}
+
+func (executor *ReplicatedExecutor) doReplicatedInto(
+	ctx context.Context,
+	endpoint ReplicatedEndpoint,
+	request *shardservice.ReplicatedRequest,
+	dst *shardservice.ReplicatedResponse,
+	payloadBuf *[]byte,
+) (*shardservice.ReplicatedResponse, error) {
+	into, ok := executor.client.(replicatedIntoRoundTripper)
+	if !ok || dst == nil {
+		return executor.doReplicated(ctx, endpoint, request)
+	}
+	attemptCtx, cancel := tightenTimeout(ctx, executor.attemptTimeout)
+	defer cancel()
+	forwarded := request
+	var pooledCopy *shardservice.ReplicatedRequest
+	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
+		pooledCopy = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+		*pooledCopy = *request
+		pooledCopy.Authority = authority
+		forwarded = pooledCopy
+	}
+	if err := attachFrontendContinuation(attemptCtx, forwarded); err != nil {
+		if pooledCopy != nil {
+			*pooledCopy = shardservice.ReplicatedRequest{}
+			replicatedRequestPool.Put(pooledCopy)
+		}
+		return nil, err
+	}
+	err := into.DoReplicatedInto(attemptCtx, endpoint, forwarded, dst, payloadBuf)
+	if pooledCopy != nil {
+		*pooledCopy = shardservice.ReplicatedRequest{}
+		replicatedRequestPool.Put(pooledCopy)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if dst.HasState &&
+		(dst.State.Fence.MemberID != endpoint.Member ||
+			dst.State.Fence.StoreID != endpoint.StoreID ||
+			dst.State.Fence.NodeIncarnation != endpoint.NodeIncarnation) {
+		return nil, ErrReplicatedRoute
+	}
+	return dst, nil
 }
 
 func (executor *ReplicatedExecutor) doReplicated(
