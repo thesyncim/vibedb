@@ -531,6 +531,39 @@ func TestPrimaryBatchTopologyPacksLongFencesAcrossAnchors(t *testing.T) {
 	options := primaryLargeTopologyOptions(rows)
 	options.MaxKeyBytes = storeio.CommonPrimaryLeafMaxKeyBytes
 	collection, file := openBatchCollection(t, options)
+	// Promote past DirectPrimaryLeafMaxBytes (8 KiB) into PagePrimaryCatalog
+	// and remove the seed rows so the long-fence batch starts on a routed
+	// catalog rather than taking the direct-leaf promotion path.
+	const promoteRows = 32
+	var promotePad [360]byte
+	for i := range promoteRows {
+		x := uint64(i)*2654435761 + 17
+		for j := range promotePad {
+			x = x*6364136223846793005 + 1442695040888963407
+			promotePad[j] = '!' + byte((x>>56)%90)
+			if promotePad[j] == '"' || promotePad[j] == '\\' {
+				promotePad[j] = 'a'
+			}
+		}
+		doc := fmt.Appendf(nil, `{"n":%d,"p":"%s"}`, i, promotePad[:])
+		if _, err := collection.Put(fmt.Appendf(nil, "promote-%03d", i), doc); err != nil {
+			t.Fatalf("promote seed %d: %v", i, err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatalf("flush promote seed: %v", err)
+	}
+	if got := collection.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryCatalog {
+		t.Fatalf("promote seed stayed on %v, want PagePrimaryCatalog", got)
+	}
+	for i := range promoteRows {
+		if _, err := collection.Delete(fmt.Appendf(nil, "promote-%03d", i)); err != nil {
+			t.Fatalf("delete promote seed %d: %v", i, err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatalf("flush promote cleanup: %v", err)
+	}
 	beforeStats := collection.Stats()
 	prefix := bytes.Repeat([]byte("p"), 254)
 	err := collection.Update(func(batch *WriteBatch) error {

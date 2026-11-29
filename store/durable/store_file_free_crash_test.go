@@ -71,6 +71,76 @@ func TestFileStoreFreeSetSurvivesCrashAtEveryWritePoint(t *testing.T) {
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	// Ensure the inline free-delta slot (> InlineFreeDeltaCapacity) has spilled
+	// onto external free-log pages so the forced fold below exercises external
+	// segment/index writes and delta-chain truncation rather than staying inline.
+	// First promote past DirectPrimaryLeafMaxBytes into PagePrimaryCatalog, then
+	// insert >2*InlineFreeDeltaCapacity external (>InlineValueBytes) docs and
+	// delete every other one to create >InlineFreeDeltaCapacity non-contiguous
+	// free extents that cannot coalesce.
+	for i := range 24 {
+		if _, err := collection.Put([]byte(fmt.Sprintf("promote-%02d", i)), makeUniqueDoc(i, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	const spillDocs = 2 * (storeio.InlineFreeDeltaCapacity + 16)
+	spillPad := strings.Repeat("s", options.InlineValueBytes+64)
+	for i := range spillDocs {
+		doc := []byte(fmt.Sprintf(`{"spill":%d,"padding":%q}`, i, spillPad))
+		if _, err := collection.Put([]byte(fmt.Sprintf("spill-%03d", i)), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < spillDocs; i += 2 {
+		if _, err := collection.Delete([]byte(fmt.Sprintf("spill-%03d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Advance past the two-generation fence so the freed holes enter c.reusable,
+	// refill them so reusableBytes drops well below tailRelocateMinFreeBytes
+	// (128 KiB), and drain the refill's own pending retirements. That keeps each
+	// Put+Flush in the tear loop below a single physical commit (oldGen -> oldGen+1)
+	// with no background tail relocation advancing extra generations inside Flush,
+	// while retaining external free-log pages.
+	for fence := range 2 {
+		doc := []byte(fmt.Sprintf(`{"fence":%d,"padding":%q}`, fence, strings.Repeat("f", 160)))
+		if _, err := collection.Put([]byte("key-00"), doc); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < spillDocs; i += 2 {
+		doc := []byte(fmt.Sprintf(`{"refill":%d,"padding":%q}`, i, spillPad))
+		if _, err := collection.Put([]byte(fmt.Sprintf("spill-%03d", i)), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for drain := range 3 {
+		doc := []byte(fmt.Sprintf(`{"drain":%d,"padding":%q}`, drain, strings.Repeat("d", 160)))
+		if _, err := collection.Put([]byte("key-00"), doc); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(collection.freeDeltaPages) == 0 && len(collection.freeSegments) == 0 && len(collection.freeIndexPages) == 0 {
+		t.Fatal("setup did not spill onto external free-log pages before tear loop")
+	}
 
 	// Tear several consecutive commits, not one. A fold and a plain chain append
 	// write completely different page sets — a fold republishes the index and
@@ -99,6 +169,10 @@ func TestFileStoreFreeSetSurvivesCrashAtEveryWritePoint(t *testing.T) {
 			t.Fatal(err)
 		}
 		newGeneration := collection.Generation()
+		if newGeneration != oldGeneration+1 {
+			t.Fatalf("attempt %d committed %d generations (%d -> %d); single-commit tear requires +1",
+				attempt, newGeneration-oldGeneration, oldGeneration, newGeneration)
+		}
 		after, readErr := os.ReadFile(file.Name())
 		if readErr != nil {
 			t.Fatal(readErr)

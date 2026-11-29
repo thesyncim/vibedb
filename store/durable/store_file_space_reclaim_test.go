@@ -1397,6 +1397,29 @@ func TestInlineSpaceReclaimTailTrimToEmptyPreservesFreeSetMirror(t *testing.T) {
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	// Spill past InlineFreeDeltaCapacity so on-disk free-log pages exist before
+	// forcing a fold (otherwise foldFreeLog keeps small sets inline). Deleting
+	// every other external (>InlineValueBytes) doc creates >InlineFreeDeltaCapacity
+	// non-contiguous free extents that cannot coalesce.
+	const spillDocs = 2 * (storeio.InlineFreeDeltaCapacity + 16)
+	spillPad := bytes.Repeat([]byte("s"), opts.InlineValueBytes+64)
+	for i := range spillDocs {
+		doc := fmt.Appendf(nil, `{"spill":%d,"pad":%q}`, i, spillPad)
+		if _, err := c.Put([]byte(fmt.Sprintf("spill-%03d", i)), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < spillDocs; i += 2 {
+		if _, err := c.Delete([]byte(fmt.Sprintf("spill-%03d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	// Force a fold so free-log pages exist on disk.
 	c.writer.Lock()
 	c.freeFoldRequired = true
