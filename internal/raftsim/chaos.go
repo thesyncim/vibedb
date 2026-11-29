@@ -21,6 +21,9 @@ var (
 	// ErrLiveness reports failure to elect a leader or commit a post-heal probe
 	// proposal after all partitions are healed and crashed nodes restarted.
 	ErrLiveness = errors.New("raftsim: post-heal liveness invariant violated")
+	// ErrClosedTimestamp reports a closed-timestamp emission whose barrier
+	// index does not cover a write acknowledged before its t0.
+	ErrClosedTimestamp = errors.New("raftsim: closed-timestamp emission invariant violated")
 )
 
 // ChaosActionKind identifies one high-level fault or workload action in a
@@ -42,6 +45,10 @@ const (
 	ChaosActionRestart
 	ChaosActionStepdown
 	ChaosActionQuiesce
+	// ChaosActionClosedTimestamp acknowledges every proposal a live replica
+	// has published, then has the current leader issue one closed-timestamp
+	// barrier.
+	ChaosActionClosedTimestamp
 )
 
 func (k ChaosActionKind) String() string {
@@ -70,6 +77,8 @@ func (k ChaosActionKind) String() string {
 		return "stepdown"
 	case ChaosActionQuiesce:
 		return "quiesce"
+	case ChaosActionClosedTimestamp:
+		return "closed-timestamp"
 	default:
 		return fmt.Sprintf("chaos-action(%d)", uint8(k))
 	}
@@ -90,6 +99,8 @@ func (a ChaosAction) String() string {
 		return fmt.Sprintf("%s(%d<->%d)", a.Kind, a.Node, a.Peer)
 	case ChaosActionPropose:
 		return fmt.Sprintf("%s(node=%d,ref=%d)", a.Kind, a.Node, a.Ref)
+	case ChaosActionClosedTimestamp:
+		return fmt.Sprintf("%s(ref=%d)", a.Kind, a.Ref)
 	case ChaosActionDropMessage, ChaosActionDuplicateMessage, ChaosActionDeliverMessage:
 		return fmt.Sprintf("%s(idx=%d)", a.Kind, a.Choice)
 	case ChaosActionQuiesce:
@@ -105,6 +116,10 @@ type ChaosConfig struct {
 	Voters         int
 	Steps          int
 	VerifyLiveness bool
+	// ClosedTimestamps interleaves a ChaosActionClosedTimestamp after every
+	// fourth step. It consumes no randomness, so every other action of a seed
+	// is unchanged.
+	ClosedTimestamps bool
 }
 
 // ChaosScript is an owned, replayable, shrinkable fault schedule.
@@ -171,7 +186,12 @@ func GenerateChaosScript(cfg ChaosConfig) ChaosScript {
 	)
 
 	nextProposalRef := uint64(1)
+	nextClosedRef := uint64(1)
 	for step := 0; step < steps; step++ {
+		if cfg.ClosedTimestamps && step%4 == 3 {
+			actions = append(actions, ChaosAction{Kind: ChaosActionClosedTimestamp, Ref: nextClosedRef})
+			nextClosedRef++
+		}
 		roll, _ := rng.Choose(100)
 		nodeIdx, _ := rng.Choose(uint64(votersCount))
 		node := voters[nodeIdx]
@@ -309,7 +329,24 @@ func ExecuteChaosScript(script ChaosScript, check func(*Cluster) error) (*ChaosR
 		Data:      chaosPayload(script.Seed, probeRef),
 	})
 
-	scenario, err := NewScenario(script.Voters, proposals, nil)
+	var reads []ReadRequest
+	seenReads := make(map[uint64]struct{})
+	for _, action := range script.Actions {
+		if action.Kind != ChaosActionClosedTimestamp || action.Ref == 0 || action.Ref > math.MaxUint64>>4 {
+			continue
+		}
+		if _, dup := seenReads[action.Ref]; dup {
+			continue
+		}
+		seenReads[action.Ref] = struct{}{}
+		// One barrier per member that believes it leads, so a stale leader
+		// of a lower term issues one too.
+		for _, voter := range script.Voters {
+			reference := closedTimestampChaosReference(action.Ref, voter)
+			reads = append(reads, ReadRequest{Reference: reference, Context: closedTimestampChaosContext(reference)})
+		}
+	}
+	scenario, err := NewScenario(script.Voters, proposals, reads)
 	if err != nil {
 		return nil, err
 	}
@@ -336,6 +373,9 @@ func ExecuteChaosScript(script ChaosScript, check func(*Cluster) error) (*ChaosR
 		if err := CheckLogMatching(cluster); err != nil {
 			return nil, err
 		}
+		if err := CheckClosedTimestamps(cluster); err != nil {
+			return nil, err
+		}
 		if check != nil {
 			if err := check(cluster); err != nil {
 				return nil, err
@@ -351,6 +391,9 @@ func ExecuteChaosScript(script ChaosScript, check func(*Cluster) error) (*ChaosR
 			return nil, err
 		}
 		if err := CheckLogMatching(cluster); err != nil {
+			return nil, err
+		}
+		if err := CheckClosedTimestamps(cluster); err != nil {
 			return nil, err
 		}
 		if check != nil {
@@ -463,6 +506,40 @@ func CheckLogMatching(c *Cluster) error {
 		}
 	}
 	return nil
+}
+
+// CheckClosedTimestamps verifies the proof-gated closed-timestamp invariant
+// for every emission ever made, so a later fault can never retroactively
+// invalidate an earlier one: each proposal acknowledged before an emission's
+// t0 is at an index no greater than its barrier index I. Together with the
+// emission gate (a successful barrier in the issuing term) this is exactly
+// "a replica that applied I serves every write acknowledged before ClosedTS";
+// a leader cut off from quorum never completes its barrier and so never
+// appears here at all.
+func CheckClosedTimestamps(c *Cluster) error {
+	if c == nil {
+		return ErrInvariant
+	}
+	for _, emission := range c.closedEmissions {
+		if emission.Acknowledged > len(c.responses) || emission.Index == 0 {
+			return fmt.Errorf("%w: emission %d malformed", ErrClosedTimestamp, emission.Reference)
+		}
+		for _, response := range c.responses[:emission.Acknowledged] {
+			if response.index > emission.Index {
+				return fmt.Errorf("%w: emission %d by member %d term %d at index %d misses proposal %d acknowledged at index %d",
+					ErrClosedTimestamp, emission.Reference, emission.Node, emission.Term, emission.Index,
+					response.reference, response.index)
+			}
+		}
+	}
+	return nil
+}
+
+func closedTimestampChaosContext(reference uint64) []byte {
+	var context [16]byte
+	copy(context[:8], "VDCTSIM\x00")
+	binary.LittleEndian.PutUint64(context[8:], reference)
+	return context[:]
 }
 
 // ShrinkChaosScript minimizes script using Zeller's delta-debugging (ddmin)
@@ -885,8 +962,60 @@ func (r *chaosRunner) applyAction(action ChaosAction) error {
 			limit = 8
 		}
 		return r.quiesceBounded(limit)
+
+	case ChaosActionClosedTimestamp:
+		// A client is acknowledged once any live replica has published its
+		// proposal; acknowledge everything so far, strictly before t0.
+		for _, issued := range r.cluster.proposed {
+			if r.cluster.ProposalResponded(issued.reference) {
+				continue
+			}
+			for i := range r.cluster.members {
+				m := &r.cluster.members[i]
+				if m.node == nil {
+					continue
+				}
+				if _, done := m.machine.Completed(issued.reference); done {
+					if err := r.exec(Event{Kind: EventRespondProposal, Node: m.id, Ref: issued.reference}); err != nil {
+						return err
+					}
+					break
+				}
+			}
+		}
+		// Every member that believes it leads issues a barrier, including a
+		// partitioned leader of a lower term: the invariant must hold for it
+		// too, and it can only hold because such a barrier never succeeds.
+		for i := range r.cluster.members {
+			m := &r.cluster.members[i]
+			if m.node == nil || m.node.Phase() != raftmodel.PhaseIdle ||
+				m.node.PendingReads() >= raftmodel.MaxPendingReads {
+				continue
+			}
+			status := m.node.Status()
+			reference := closedTimestampChaosReference(action.Ref, m.id)
+			if status.RaftState != raft.StateLeader || status.Lead != m.id || hasIssued(r.cluster.readIssue, reference) {
+				continue
+			}
+			if _, declared := r.cluster.scenario.read(reference); !declared {
+				continue
+			}
+			if err := r.exec(Event{Kind: EventRequestClosedTimestamp, Node: m.id, Ref: reference}); err != nil {
+				return err
+			}
+			if _, err := r.driveMember(m.id); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	return nil
+}
+
+// closedTimestampChaosReference names the barrier one member issues for one
+// closed-timestamp action; members are bounded by MaxMembers < 16.
+func closedTimestampChaosReference(action, member uint64) uint64 {
+	return action<<4 | member
 }
 
 func (r *chaosRunner) quiesceBounded(maxDeliveries int) error {

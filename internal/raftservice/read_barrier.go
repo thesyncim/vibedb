@@ -14,6 +14,12 @@ type LinearizableBarrierRequest struct {
 	// Authorize runs on the serialized owner cut immediately before the
 	// barrier is admitted, exactly as for a leader data read.
 	Authorize ProposalAuthorization
+	// StaleReadDemand reports that this barrier serves a ReadStale read whose
+	// cut the group's closed timestamp had not reached. The leader arms one
+	// closed-timestamp emission for the group so the next stale read can be
+	// served without leader contact; an idle group without such demand never
+	// emits. It does not change the returned floor.
+	StaleReadDemand bool
 }
 
 // LinearizableBarrierResult is the leader's serialized read cut.
@@ -55,6 +61,7 @@ func (owner *Owner) ReadLinearizableBarrier(
 			read: readRequest{
 				fence: request.Fence, delivery: delivery, authorize: request.Authorize,
 				authorityEligible: !force, forceReadIndex: force, authorityFallback: force,
+				staleReadDemand: request.StaleReadDemand,
 			},
 		}, delivery)
 		if err != nil {

@@ -674,10 +674,19 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 		t.Fatalf("follower2 AdvanceClosedTimestamp(t1) = (%v, %v)", adv, err)
 	}
 
-	// Verify ReadStale at explicit t1 AND empty ReadCut executes directly on
-	// non-leader follower1 (both semantic in-process and encoded wire path) and
-	// returns exact committed rows + ObservedTimestamp == t1.
-	for _, readCut := range []hlc.Timestamp{t1, {}} {
+	// An empty ReadCut would be an unbounded staleness: the replicated path
+	// refuses it instead of serving whatever this replica last closed.
+	req, inner = makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, hlc.Timestamp{})
+	resp = servers[follower1].executeReplicatedAuthenticatedCallValidated(ctx, req, true, inner, true)
+	if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil ||
+		resp.sqlResult.Kind != ResponseError || resp.sqlResult.ErrorKind != ErrorUnsupportedReadPolicy {
+		t.Fatalf("empty-cut follower1 ReadStale = (%+v, sql=%+v), want ErrorUnsupportedReadPolicy", resp, resp.sqlResult)
+	}
+
+	// Verify ReadStale at explicit t1 executes directly on non-leader
+	// follower1 (both semantic in-process and encoded wire path) and returns
+	// exact committed rows + ObservedTimestamp == t1.
+	for _, readCut := range []hlc.Timestamp{t1} {
 		req, inner = makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, readCut)
 		resp = servers[follower1].executeReplicatedAuthenticatedCallValidated(ctx, req, true, inner, true)
 		if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil ||
@@ -930,6 +939,32 @@ func TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor(t *testing.T) {
 	}
 	if got := barrier(follower1); got.Kind != ReplicatedNotLeader {
 		t.Fatalf("follower barrier=%+v, want ReplicatedNotLeader", got)
+	}
+	// The stale-read demand variant returns the same kind of floor and arms
+	// one proof-gated closed-timestamp emission on the now idle leader.
+	leaderTracker := hlc.NewClosedTimestampTracker()
+	cluster.owners[leader].BindClosedTimestampTracker(leaderTracker)
+	if err := cluster.owners[leader].BindClosedTimestampPropagation(raftservice.ClosedTimestampPropagationConfig{
+		Clock: hlc.NewClock(nil, hlc.DefaultMaxOffset),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	leaderState, err = cluster.owners[leader].Probe(ctx, group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	demanded := servers[leader].executeReplicatedAuthenticated(ctx, &ReplicatedRequest{
+		Operation: ReplicatedReadBarrierStaleDemand, Authority: authority,
+		Capability: serviceauthz.CapabilityDataRead, Fence: replicatedWireState(leaderState).Fence,
+	}, true)
+	if demanded.Kind != ReplicatedReadBarrierResult || demanded.ReadApplied < applied1 || !validReplicatedResponse(demanded) {
+		t.Fatalf("demand barrier=%+v, want floor >= %d", demanded, applied1)
+	}
+	for ctx.Err() == nil && leaderTracker.SafeFollowerReadTS(ClosedTimestampGroupID(group)).IsEmpty() {
+		time.Sleep(time.Millisecond)
+	}
+	if leaderTracker.SafeFollowerReadTS(ClosedTimestampGroupID(group)).IsEmpty() {
+		t.Fatal("stale-read demand did not arm a closed-timestamp emission on the leader")
 	}
 	floor := leaderBarrier.ReadApplied
 	for _, member := range []int{follower1, leader} {

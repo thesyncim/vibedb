@@ -144,7 +144,7 @@ func FrontendContinuationScopeForReplicatedRequestWithProtocol(
 		}
 		scope.Action, scope.Operation = serviceauthz.FrontendActionGatewayRouteSettlement, serviceauthz.ServiceOperationRouteSettlement
 	case ReplicatedReadLeader, ReplicatedReadFollower, ReplicatedReadBatchLeader, ReplicatedQueryLeader,
-		ReplicatedReadBarrier:
+		ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
 		if request.Capability == serviceauthz.CapabilityDataRead {
 			scope.Action, scope.Operation = serviceauthz.FrontendActionForwardedData,
 				serviceauthz.ServiceOperationForwardedRead

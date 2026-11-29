@@ -32,17 +32,41 @@ func (executor *ReplicatedExecutor) queryFollowerSQLDirect(
 	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
 	directTarget *shardservice.DirectSQLTarget,
 ) (*shardservice.ShardResponse, []query.Cell, error) {
+	return executor.queryTwoLegSQLDirect(ctx, route, req, directTarget, false)
+}
+
+// queryStaleThroughLeader serves a ReadStale read whose cut no replica has
+// closed (an idle group's watermark is frozen, or every follower lags)
+// through the same two-leg path. A linearizable read is at least as fresh as
+// any stale cut. Its barrier carries the stale-read demand, which arms one
+// closed-timestamp emission on the leader, so the next stale read of this
+// group can again be served with zero leader contact while a group nobody
+// reads stale stays silent. ErrorReadCutNotClosed is never surfaced while a
+// leader answers.
+func (executor *ReplicatedExecutor) queryStaleThroughLeader(
+	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
+	directTarget *shardservice.DirectSQLTarget,
+) (*shardservice.ShardResponse, []query.Cell, error) {
+	return executor.queryTwoLegSQLDirect(ctx, route, req, directTarget, true)
+}
+
+func (executor *ReplicatedExecutor) queryTwoLegSQLDirect(
+	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
+	directTarget *shardservice.DirectSQLTarget, staleDemand bool,
+) (*shardservice.ShardResponse, []query.Cell, error) {
 	// A caller-supplied floor could only come from an earlier barrier, which
 	// may predate writes acknowledged before this read was invoked.
 	if req.ReadAppliedFloor != 0 {
 		return nil, nil, ErrReplicatedRoute
 	}
 	route.membershipStable = true
-	deadline := req.Deadline
+	// The request shell is caller-owned and may be pooled: restore exactly the
+	// caller's policy, whichever leg last rewrote it.
+	policy, deadline := req.ReadPolicy, req.Deadline
 	defer func() {
-		req.ReadPolicy, req.ReadAppliedFloor, req.Deadline = shardservice.ReadFollower, 0, deadline
+		req.ReadPolicy, req.ReadAppliedFloor, req.Deadline = policy, 0, deadline
 	}()
-	floor, err := executor.replicatedReadBarrier(ctx, route)
+	floor, err := executor.replicatedReadBarrier(ctx, route, staleDemand)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -60,8 +84,13 @@ func (executor *ReplicatedExecutor) queryFollowerSQLDirect(
 
 // replicatedReadBarrier obtains one leader floor for route. A leader change
 // during the barrier surfaces as NotLeader and is retried against the hinted
-// leader; no leader at all is the retryable ErrReplicatedLeader.
-func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, route ReplicatedRoute) (uint64, error) {
+// leader; no leader at all is the retryable ErrReplicatedLeader. staleDemand
+// selects the barrier variant that also arms one closed-timestamp emission.
+func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, route ReplicatedRoute, staleDemand bool) (uint64, error) {
+	operation := shardservice.ReplicatedReadBarrier
+	if staleDemand {
+		operation = shardservice.ReplicatedReadBarrierStaleDemand
+	}
 	preferred := route.Replicas[0].Member
 	var joined error
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
@@ -78,7 +107,7 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			continue
 		}
 		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
-			Operation: shardservice.ReplicatedReadBarrier, Capability: serviceauthz.CapabilityDataRead,
+			Operation: operation, Capability: serviceauthz.CapabilityDataRead,
 			Fence: state.Fence,
 		})
 		if err != nil {

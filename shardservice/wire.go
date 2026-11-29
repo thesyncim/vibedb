@@ -352,7 +352,10 @@ const (
 	// request's HLC ReadCut, advancing the shard's HLC causally.
 	ReadSession
 	// ReadStale serves closed-timestamp follower (or leader) reads without
-	// requiring a linearizable ReadIndex when ReadCut <= ClosedTimestamp.
+	// requiring a linearizable ReadIndex when ReadCut <= ClosedTimestamp. The
+	// replica serves its applied state once that holds: at least as fresh as
+	// ReadCut, not a snapshot at it. A replicated shard refuses an empty
+	// ReadCut, which would be an unbounded staleness.
 	ReadStale
 	// ReadFollower serves a linearizable read from any replica of the group
 	// once it has applied ReadAppliedFloor, the index a leader barrier
