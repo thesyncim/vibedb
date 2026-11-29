@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	vibejson "github.com/thesyncim/vibejson"
 )
 
 type recordingReadCutTransport struct {
@@ -584,4 +586,57 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
 		}
 	})
+}
+
+func TestQueryReadCutJSONOmitZero(t *testing.T) {
+	codecs := []struct {
+		name      string
+		marshal   func(*Query) ([]byte, error)
+		unmarshal func([]byte, *Query) error
+	}{
+		{"encoding/json", func(q *Query) ([]byte, error) { return json.Marshal(q) }, func(b []byte, q *Query) error { return json.Unmarshal(b, q) }},
+		{"vibejson", vibejson.Marshal[Query], vibejson.Unmarshal[Query]},
+	}
+
+	for _, codec := range codecs {
+		t.Run(codec.name, func(t *testing.T) {
+			zero := Query{SQL: "SELECT 1", Class: ClassBatch}
+			rawZero, err := codec.marshal(&zero)
+			if err != nil {
+				t.Fatalf("marshal zero ReadCut: %v", err)
+			}
+			if bytes.Contains(rawZero, []byte(`"ReadCut"`)) {
+				t.Fatalf("zero ReadCut must be omitted from JSON, got %s", rawZero)
+			}
+			var decodedZero Query
+			if err := codec.unmarshal(rawZero, &decodedZero); err != nil {
+				t.Fatalf("unmarshal zero ReadCut: %v", err)
+			}
+			if !decodedZero.ReadCut.IsEmpty() {
+				t.Fatalf("decoded zero ReadCut = %+v, want zero", decodedZero.ReadCut)
+			}
+
+			for _, ts := range []hlc.Timestamp{
+				{WallTime: 1_700_000_000_123_456_789, Logical: 0},
+				{WallTime: 0, Logical: 1},
+				{WallTime: 1_700_000_000_123_456_789, Logical: 42},
+			} {
+				withCut := Query{SQL: "SELECT 1", Class: ClassBatch, ReadCut: ts}
+				raw, err := codec.marshal(&withCut)
+				if err != nil {
+					t.Fatalf("marshal ReadCut=%+v: %v", ts, err)
+				}
+				if !bytes.Contains(raw, []byte(`"ReadCut"`)) {
+					t.Fatalf("non-zero ReadCut=%+v omitted from JSON: %s", ts, raw)
+				}
+				var decoded Query
+				if err := codec.unmarshal(raw, &decoded); err != nil {
+					t.Fatalf("unmarshal ReadCut=%+v: %v", ts, err)
+				}
+				if !decoded.ReadCut.Equal(ts) {
+					t.Fatalf("decoded ReadCut = %+v, want %+v", decoded.ReadCut, ts)
+				}
+			}
+		})
+	}
 }

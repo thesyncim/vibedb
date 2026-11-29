@@ -495,9 +495,9 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 	if restoreErr := os.WriteFile(f.paths[0], sourceRaw, 0600); restoreErr != nil {
 		t.Fatal(restoreErr)
 	}
-	if !errors.Is(mismatchErr, sqldriver.ErrReplicatedSchemaCatalogImage) {
+	if !errors.Is(mismatchErr, sqldriver.ErrReplicatedSchemaCatalogImage) || errors.Is(mismatchErr, sqldriver.ErrCatalogCorrupt) {
 		applied, observed, observeErr := apply.ObserveReplicatedSchemaTransition(mutatedAlias)
-		t.Fatalf("canonical source metadata mismatch was not rejected: alias accepted applied=%d observed=%t observeErr=%v err=%v", applied, observed, observeErr, mismatchErr)
+		t.Fatalf("canonical source metadata mismatch was not rejected cleanly: alias accepted applied=%d observed=%t observeErr=%v err=%v", applied, observed, observeErr, mismatchErr)
 	}
 	assertRF3SchemaAliasNotObserved(t, apply, local, peerIndex)
 
@@ -593,23 +593,27 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 
 func reverseRF3CanonicalSchemaFields(t *testing.T, raw []byte) []byte {
 	t.Helper()
+	payload, err := sqldriver.UnwrapCatalogEnvelope(raw)
+	if err != nil {
+		t.Fatalf("unwrap source catalog envelope: %v", err)
+	}
 	var catalog struct {
 		Tables map[string]json.RawMessage `json:"tables"`
 	}
-	if err := json.Unmarshal(raw, &catalog); err != nil {
-		t.Fatalf("decode source catalog: %v; raw=%s", err, raw)
+	if err := json.Unmarshal(payload, &catalog); err != nil {
+		t.Fatalf("decode source catalog: %v; raw=%s", err, payload)
 	}
 	var table struct {
 		Schema json.RawMessage `json:"schema"`
 	}
 	if err := json.Unmarshal(catalog.Tables["docs"], &table); err != nil {
-		t.Fatalf("decode docs table: raw table=%q err=%v; catalog=%s", catalog.Tables["docs"], err, raw)
+		t.Fatalf("decode docs table: raw table=%q err=%v; catalog=%s", catalog.Tables["docs"], err, payload)
 	}
 	var schema struct {
 		Fields []json.RawMessage `json:"fields"`
 	}
 	if err := json.Unmarshal(table.Schema, &schema); err != nil {
-		t.Fatalf("decode docs schema %q: %v; raw=%s", table.Schema, err, raw)
+		t.Fatalf("decode docs schema %q: %v; raw=%s", table.Schema, err, payload)
 	}
 	if len(schema.Fields) < 2 {
 		t.Fatalf("source schema has only %d declared fields", len(schema.Fields))
@@ -623,12 +627,26 @@ func reverseRF3CanonicalSchemaFields(t *testing.T, raw []byte) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Count(raw, before) != 1 {
+	if bytes.Count(payload, before) != 1 {
 		t.Fatal("could not identify the unique canonical source schema-field array")
 	}
-	mutated := bytes.Replace(raw, before, after, 1)
-	if bytes.Equal(mutated, raw) {
+	mutatedPayload := bytes.Replace(payload, before, after, 1)
+	if bytes.Equal(mutatedPayload, payload) {
 		t.Fatal("schema-field metadata mutation made no byte change")
+	}
+	const envelopeMagicBytes = 8
+	h := sha256.New()
+	_, _ = h.Write([]byte("vibedb/sql/catalog/1\x00"))
+	_, _ = h.Write(raw[:envelopeMagicBytes])
+	_, _ = h.Write(mutatedPayload)
+	var sum [sha256.Size]byte
+	_ = h.Sum(sum[:0])
+	mutated := make([]byte, envelopeMagicBytes+sha256.Size+len(mutatedPayload))
+	copy(mutated[:envelopeMagicBytes], raw[:envelopeMagicBytes])
+	copy(mutated[envelopeMagicBytes:envelopeMagicBytes+sha256.Size], sum[:])
+	copy(mutated[envelopeMagicBytes+sha256.Size:], mutatedPayload)
+	if _, err := sqldriver.UnwrapCatalogEnvelope(mutated); err != nil {
+		t.Fatalf("rewrap mutated catalog envelope: %v", err)
 	}
 	return mutated
 }

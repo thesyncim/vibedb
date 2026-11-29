@@ -218,7 +218,7 @@ type Query struct {
 	// ReadCut optionally pins an explicit HLC read cut for session or
 	// closed-timestamp follower reads. When zero, multi-group scatter-gather
 	// reads mint a single shared ReadCut from the executor's HLC clock.
-	ReadCut hlc.Timestamp
+	ReadCut hlc.Timestamp `json:",omitzero"`
 }
 
 // Result is a distributed read's merged outcome plus the routing metadata a

@@ -604,7 +604,7 @@ type ShardRequest struct {
 	// ReadCut optionally carries a shared Hybrid Logical Clock timestamp for
 	// multi-group snapshot reads, causal session reads, and closed-timestamp
 	// follower reads. Its zero value is absent and emits 0 bytes on the wire.
-	ReadCut hlc.Timestamp
+	ReadCut hlc.Timestamp `json:",omitzero"`
 	// ExecutionMode fences mutation authority. Its zero value is read-only;
 	// direct shard writers must opt into ExecutionReadWrite explicitly.
 	ExecutionMode ExecutionMode
