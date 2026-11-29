@@ -368,6 +368,17 @@ func (owners *ExecutionOwners) WakeGroup(ctx context.Context, group raftmember.G
 	}
 	return owner.WakeGroup(ctx, group)
 }
+
+// NotifyPeerDisconnect signals every execution lane without blocking to wake
+// quiescent groups and reset idle quiescence counters after a peer disconnect.
+func (owners *ExecutionOwners) NotifyPeerDisconnect() {
+	if owners == nil {
+		return
+	}
+	for _, owner := range owners.owners {
+		owner.NotifyPeerDisconnect()
+	}
+}
 func (owners *ExecutionOwners) SubmitOwned(ctx context.Context, fence ServingFence, data []byte) (Result, error) {
 	owner, err := owners.owner(fence.Group)
 	if err != nil {

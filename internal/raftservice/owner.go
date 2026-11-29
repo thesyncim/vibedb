@@ -904,6 +904,8 @@ type Owner struct {
 	ready          chan struct{}
 	done           chan struct{}
 	transferNotify chan struct{}
+	wakeAllNotify  chan struct{}
+	wakeAllPending atomic.Bool
 
 	mu                    sync.Mutex
 	ingressItems          int
@@ -1014,6 +1016,10 @@ type idleQuiescenceHost interface {
 
 type wakeGroupHost interface {
 	WakeGroup(raftmember.GroupKey) error
+}
+
+type wakeAllHost interface {
+	WakeAll() int
 }
 
 type MembershipAuthority interface {
@@ -1209,6 +1215,7 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 		ready:            make(chan struct{}),
 		done:             make(chan struct{}),
 		transferNotify:   make(chan struct{}, 1),
+		wakeAllNotify:    make(chan struct{}, 1),
 		pendingReads:     make(map[[16]byte]*readDelivery, limits.MaxPendingReadItems),
 		pendingTransfers: make(map[raftmember.GroupKey]*pendingLeaderTransfer),
 	}, nil
@@ -1574,6 +1581,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		return nil
 	}
 	activeHost, hasActiveTick := owner.host.(activeTickHost)
+	wakeAllHost, hasWakeAll := owner.host.(wakeAllHost)
 	offerTicks := func() error {
 		if hasActiveTick {
 			ticked, _, err := activeHost.RequestTickActive()
@@ -1624,6 +1632,12 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 	for {
 		if cause := context.Cause(ctx); cause != nil {
 			return owner.stop(cause)
+		}
+		if owner.wakeAllPending.Swap(false) {
+			if hasWakeAll {
+				wakeAllHost.WakeAll()
+			}
+			readyBlocked = false
 		}
 		if err := owner.advancePendingLeaderTransfers(); err != nil {
 			return owner.stop(err)
@@ -1781,6 +1795,12 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		select {
 		case <-ctx.Done():
 			return owner.stop(context.Cause(ctx))
+		case <-owner.wakeAllNotify:
+			if owner.wakeAllPending.Swap(false) && hasWakeAll {
+				wakeAllHost.WakeAll()
+			}
+			readyBlocked = false
+			continue
 		case <-owner.transferNotify:
 			// A retained transfer needs another bounded visit. Give any already
 			// queued ingress the same turn before returning to Host: the wake is
@@ -4805,6 +4825,21 @@ func (owner *Owner) WakeGroup(ctx context.Context, group raftmember.GroupKey) er
 		kind: requestWakeGroup, group: group,
 	})
 	return err
+}
+
+// NotifyPeerDisconnect signals the owner without blocking to wake all live
+// groups and reset idle quiescence counters after a peer transport disconnect.
+func (owner *Owner) NotifyPeerDisconnect() {
+	if owner == nil {
+		return
+	}
+	owner.wakeAllPending.Store(true)
+	if owner.wakeAllNotify != nil {
+		select {
+		case owner.wakeAllNotify <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // hasActiveGroups reports whether this lane has at least one non-quiescent

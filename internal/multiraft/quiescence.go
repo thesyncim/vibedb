@@ -92,6 +92,29 @@ func (host *Host) WakeGroup(key raftmember.GroupKey) error {
 	return nil
 }
 
+// WakeAll immediately un-quiesces every live group on this Host and resets
+// idle tick counters so followers cannot falsely quiesce while detecting a
+// peer disconnect or leader crash.
+func (host *Host) WakeAll() int {
+	if host == nil || host.closed {
+		return 0
+	}
+	woken := 0
+	for _, group := range host.order {
+		if group == nil || group.runtime == nil || group.failure != nil ||
+			group.retiring || group.schemaQuiescing || group.schemaQuiesced {
+			continue
+		}
+		wasQuiescent := group.idleQuiescent
+		host.recordActivity(group)
+		if wasQuiescent {
+			host.wake(group)
+			woken++
+		}
+	}
+	return woken
+}
+
 // RequestTickActive offers one logical tick to every active (non-quiescent)
 // group on this Host in O(active) time and zero allocations. Idle-quiescent
 // groups and groups whose bounded tick queue is full are skipped without error,

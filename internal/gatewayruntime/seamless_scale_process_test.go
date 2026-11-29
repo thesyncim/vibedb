@@ -2706,10 +2706,11 @@ func buildSeamlessScaleEmptyPreparation(sourceManifest, targetRoot, targetCertif
 	defer clear(key.Material[:])
 	copy(key.Material[:], material)
 	// The cycle-3 artifact needs at least 1.25 GB across alpha, beta, and gamma.
-	// Keep positive pacing but finish well inside the 10-minute drain bound.
+	// Keep positive pacing (even for small LZ4-compressed internal-group snapshots)
+	// while finishing well inside the 10-minute drain bound.
 	migrationBudget := migrationbudget.DefaultConfig()
-	migrationBudget.NetworkSend = migrationbudget.RateLimit{BytesPerSecond: 8 << 20, BurstBytes: 64 << 10}
-	migrationBudget.NetworkReceive = migrationbudget.RateLimit{BytesPerSecond: 8 << 20, BurstBytes: 64 << 10}
+	migrationBudget.NetworkSend = migrationbudget.RateLimit{BytesPerSecond: 8 << 20, BurstBytes: 4 << 10}
+	migrationBudget.NetworkReceive = migrationbudget.RateLimit{BytesPerSecond: 8 << 20, BurstBytes: 4 << 10}
 	options := rf3testfixture.EmptyNodeOptions{Root: targetRoot, NodeIncarnation: 1, Key: key,
 		NodeStore: source.NodeLog.Options, Listeners: rf3testfixture.ProcessListeners{
 			Peer: listeners["peer"], Native: listeners["native"], Snapshot: listeners["snapshot"], Control: listeners["control"],

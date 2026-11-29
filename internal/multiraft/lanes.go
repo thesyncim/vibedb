@@ -443,6 +443,18 @@ func (lane *ExecutionLane) WakeGroup(key raftmember.GroupKey) error {
 	}
 	return lane.set.WakeGroup(key)
 }
+func (lane *ExecutionLane) WakeAll() int {
+	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
+		return 0
+	}
+	entry := &lane.set.lanes[lane.index]
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if lane.set.state.Load() != executionLanesOpen {
+		return 0
+	}
+	return entry.host.WakeAll()
+}
 func (lane *ExecutionLane) IsIdleQuiescent(key raftmember.GroupKey) (bool, error) {
 	if err := lane.accepts(key); err != nil {
 		return false, err
@@ -1093,6 +1105,22 @@ func (set *ExecutionLanes) requestTickActiveLane(laneIndex int) (int, int, error
 
 func (set *ExecutionLanes) WakeGroup(key raftmember.GroupKey) error {
 	return set.withGroup(key, func(host *Host) error { return host.WakeGroup(key) })
+}
+
+func (set *ExecutionLanes) WakeAll() int {
+	if set == nil || set.state.Load() != executionLanesOpen {
+		return 0
+	}
+	total := 0
+	for index := range set.lanes {
+		lane := &set.lanes[index]
+		lane.mu.Lock()
+		if set.state.Load() == executionLanesOpen {
+			total += lane.host.WakeAll()
+		}
+		lane.mu.Unlock()
+	}
+	return total
 }
 
 func (set *ExecutionLanes) IsIdleQuiescent(key raftmember.GroupKey) (bool, error) {

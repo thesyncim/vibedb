@@ -49,9 +49,19 @@ func NewAuthenticatedExecutionPeerRuntime(options AuthenticatedExecutionPeerOpti
 		identity.TrustDomain != options.Registry.TrustDomain() {
 		return nil, ErrInvalidPeerServer
 	}
+	var peerOwners atomic.Pointer[ExecutionOwners]
 	transportOptions := options.Transport
 	transportOptions.Registry = options.Registry
 	transportOptions.Dialer = rafttransport.TLSOrdinaryDialer{TLS: options.TLS, Dial: options.Dial, HandshakeDeadline: options.HandshakeDeadline}
+	userTransportDisconnect := transportOptions.OnPeerDisconnect
+	transportOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
+		if active := peerOwners.Load(); active != nil {
+			active.NotifyPeerDisconnect()
+		}
+		if userTransportDisconnect != nil {
+			userTransportDisconnect(node)
+		}
+	}
 	transport, err := rafttransport.NewOrdinaryTransport(transportOptions)
 	if err != nil {
 		return nil, err
@@ -64,9 +74,17 @@ func NewAuthenticatedExecutionPeerRuntime(options AuthenticatedExecutionPeerOpti
 		_ = transport.Close()
 		return nil, err
 	}
+	peerOwners.Store(owners)
 	receiverOptions := options.Receiver
 	receiverOptions.Registry = options.Registry
 	receiverOptions.Handle = owners.HandleInbound
+	userReceiverDisconnect := receiverOptions.OnPeerDisconnect
+	receiverOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
+		owners.NotifyPeerDisconnect()
+		if userReceiverDisconnect != nil {
+			userReceiverDisconnect(node)
+		}
+	}
 	receiver, err := rafttransport.NewOrdinaryReceiver(receiverOptions)
 	if err != nil {
 		_ = transport.Close()
