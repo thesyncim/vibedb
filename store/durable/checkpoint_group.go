@@ -357,7 +357,6 @@ type CheckpointGroup struct {
 	certMaxSpanTxn      uint64
 	certMaxSpanFirst    uint64
 	certMaxSpanLast     uint64
-	foldedTxn           uint64
 	seedApplied         uint64
 	seedState           [sha256.Size]byte
 	seedMember          [sha256.Size]byte
@@ -374,6 +373,7 @@ type CheckpointGroup struct {
 	visibleTxn     atomic.Uint64
 	certApplied    atomic.Uint64
 	certTxn        atomic.Uint64
+	foldedTxn      atomic.Uint64
 
 	updates             atomic.Uint64
 	checkpoints         atomic.Uint64
@@ -1239,7 +1239,7 @@ func checkpointGroupFromCertificateLocked(
 		maxSpanLast:      certificate.maxSpanLast,
 		certMaxApplySpan: certificate.maxApplySpan,
 		certMaxSpanTxn:   certificate.maxSpanTxn, certMaxSpanFirst: certificate.maxSpanFirst,
-		certMaxSpanLast: certificate.maxSpanLast, foldedTxn: certificate.txnHighWater,
+		certMaxSpanLast:  certificate.maxSpanLast,
 		seedApplied: certificate.seedApplied, seedState: certificate.seedState,
 		seedMember:          certificate.seedMember,
 		retentionApplied:    certificate.retentionApplied,
@@ -1247,6 +1247,7 @@ func checkpointGroupFromCertificateLocked(
 	}
 	group.certApplied.Store(certificate.applied)
 	group.certTxn.Store(certificate.txnHighWater)
+	group.foldedTxn.Store(certificate.txnHighWater)
 	group.visibleApplied.Store(certificate.applied)
 	group.visibleTxn.Store(certificate.txnHighWater)
 	if certificate.txnHighWater == math.MaxUint64 {
@@ -1607,7 +1608,7 @@ func (g *CheckpointGroup) Seed(
 		}
 		return g.checkpointLocked()
 	}
-	if g.applied != 0 || g.txn != 0 || g.foldedTxn != 0 ||
+	if g.applied != 0 || g.txn != 0 || g.foldedTxn.Load() != 0 ||
 		g.certApplied.Load() != 0 || g.certTxn.Load() != 0 {
 		return fmt.Errorf("%w: seed requires cut zero", ErrCheckpointGroupSequence)
 	}
@@ -2567,11 +2568,22 @@ func checkpointRetentionSealMatches(
 		certificate.retentionCommitment == witness.commitment
 }
 
+// foldedAtVisibleCut reports whether every visible transaction in the group
+// has already been both certified and physically folded, meaning a pressure
+// checkpoint on g would be a no-op.
+func (g *CheckpointGroup) foldedAtVisibleCut() bool {
+	if g == nil {
+		return true
+	}
+	visible := g.visibleTxn.Load()
+	return g.foldedTxn.Load() >= visible && g.certTxn.Load() >= visible
+}
+
 func (g *CheckpointGroup) checkpointLocked() error {
 	if g.walBacked {
 		return g.checkpointWALBackedLocked()
 	}
-	if g.foldedTxn == g.txn && g.certTxn.Load() == g.txn {
+	if g.foldedTxn.Load() == g.txn && g.certTxn.Load() == g.txn {
 		return nil
 	}
 	if err := g.certifyLocked(); err != nil {
@@ -2641,7 +2653,7 @@ func (g *CheckpointGroup) checkpointLocked() error {
 			}
 		}
 	}
-	g.foldedTxn = g.txn
+	g.foldedTxn.Store(g.txn)
 	g.log.undischarged = 0
 	g.log.commitMu.Unlock()
 	return nil
@@ -2760,7 +2772,7 @@ func (g *CheckpointGroup) recycleMarkerRecoveryLocked() error {
 }
 
 func (g *CheckpointGroup) recycleMarkerWithAuthorityLocked(recovery bool) error {
-	if g.foldedTxn != g.txn || g.certTxn.Load() != g.txn {
+	if g.foldedTxn.Load() != g.txn || g.certTxn.Load() != g.txn {
 		return fmt.Errorf("%w: recycle before complete checkpoint", ErrCheckpointGroupCorrupt)
 	}
 	// Marker recycle is power-safe before its same-cut certificate rewrite. Make

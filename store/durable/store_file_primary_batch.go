@@ -1413,6 +1413,16 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 					return staged, nil
 				}
 				if errors.Is(tailErr, ErrCheckpointGroupPressure) {
+					group := c.checkpointGroup.Load()
+					if c.primaryTailSplit == nil &&
+						len(c.primaryPendingParents) == 0 &&
+						group.foldedAtVisibleCut() {
+						// Every member in the group is already certified and folded
+						// at the visible cut, so a pressure checkpoint would be a
+						// no-op. Fall back directly to the structural splitter.
+						suppressTailOnce = true
+						continue
+					}
 					// The owning group gets one pressure checkpoint, then retries via
 					// the established structural splitter once the prior lineage has
 					// also folded. This prevents repeating an impossible reservation.
@@ -1422,17 +1432,13 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 			}
 			if group := c.checkpointGroup.Load(); group != nil &&
 				group.visibleTxn.Load() > group.certTxn.Load() {
-				if group.walBacked {
-					// WAL-backed groups have no per-member recovery journal to
-					// certify; fold all members and publish checkpoint.roots
-					// before allowing a collection-local structural split.
-					return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
-				}
 				// The failed leaf build has not admitted frames or prepared a
-				// conditional record. Let the owning group certify the preceding
-				// visible cut before this collection mutates its topology. Return the
-				// exact private sentinel so arbitrary structural or storage errors
-				// remain terminal and cannot be mistaken for this bounded retry.
+				// conditional record. Let the owning group certify (or, for
+				// WAL-backed groups, fold and publish checkpoint.roots for) the
+				// preceding visible cut before this collection mutates its topology.
+				// Return the exact private sentinel so arbitrary structural or
+				// storage errors remain terminal and cannot be mistaken for this
+				// bounded retry.
 				return stagedPrimaryBatch{}, errCheckpointGroupCertificationRequired
 			}
 			if splitErr := c.preparePrimaryBatchTopology(

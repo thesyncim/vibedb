@@ -785,10 +785,10 @@ func openCollectionsWithWALBackedCheckpointGroupWithMembership(
 		rootVectorSequence:   vector.Sequence,
 		applied:              vector.Cut.Applied,
 		txn:                  vector.Cut.Applied,
-		foldedTxn:            vector.Cut.Applied,
 	}
 	group.certApplied.Store(vector.Cut.Applied)
 	group.certTxn.Store(vector.Cut.Applied)
+	group.foldedTxn.Store(vector.Cut.Applied)
 	group.visibleApplied.Store(vector.Cut.Applied)
 	group.visibleTxn.Store(vector.Cut.Applied)
 
@@ -911,9 +911,30 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		return err
 	}
 
+	certificationRetry := false
 	pressureRetry := false
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		err = g.commitTransitionWALBackedLocked(g.txn+1, update.lastApplied, dirty, batch.byName, limits)
+		if isExactCheckpointGroupCertificationRequired(err) {
+			if certificationRetry {
+				return err
+			}
+			certificationRetry = true
+			// WAL-backed groups have no per-member recovery journal to certify;
+			// fold all members and publish checkpoint.roots before retrying so
+			// collection-local structural splits operate on a certified cut.
+			before := g.physicalCheckpoints.Load()
+			if err := g.checkpointWALBackedLocked(); err != nil {
+				return err
+			}
+			if g.physicalCheckpoints.Load() != before {
+				g.pressureCheckpoints.Add(1)
+			}
+			continue
+		}
+		if errors.Is(err, errCheckpointGroupCertificationRequired) {
+			return err
+		}
 		if !errors.Is(err, ErrCheckpointGroupPressure) {
 			if err == nil {
 				if update.consecutive {
@@ -1059,7 +1080,7 @@ func (c *Collection) hasPendingWALBackedStateLocked() bool {
 }
 
 func (g *CheckpointGroup) checkpointWALBackedLocked() error {
-	if g.foldedTxn == g.txn && g.certTxn.Load() == g.txn {
+	if g.foldedTxn.Load() == g.txn && g.certTxn.Load() == g.txn {
 		return nil
 	}
 	if g.rootVectorSequence > math.MaxUint64-2 {
@@ -1166,7 +1187,7 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	}
 
 	g.rootVectorSequence = selected.Sequence
-	g.foldedTxn = g.txn
+	g.foldedTxn.Store(g.txn)
 	g.certTxn.Store(g.txn)
 	g.certApplied.Store(g.applied)
 	g.certificateSyncs.Add(1)

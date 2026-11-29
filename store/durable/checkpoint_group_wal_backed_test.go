@@ -1285,3 +1285,246 @@ func TestCheckpointGroupWALBackedAdoptActivationCrashSeam(t *testing.T) {
 	}
 	_ = reopenFile.Close()
 }
+
+func TestCheckpointGroupWALBackedBulkSeedAndUpdate(t *testing.T) {
+	for _, batchSize := range []int{64, 128, 256} {
+		for _, adopt := range []bool{false, true} {
+			name := fmt.Sprintf("batch_%d_adopt_%v", batchSize, adopt)
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				sysPath := filepath.Join(dir, "system.vjc")
+				userPath := filepath.Join(dir, "user.vjc")
+				sysFile, err := os.OpenFile(sysPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+				if err != nil {
+					t.Fatalf("create system.vjc: %v", err)
+				}
+				userFile, err := os.OpenFile(userPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+				if err != nil {
+					_ = sysFile.Close()
+					t.Fatalf("create user.vjc: %v", err)
+				}
+				durability := DurabilityBufferedVisible
+				if adopt {
+					durability = DurabilitySync
+				}
+				sysOpts := Options{
+					Durability:        durability,
+					OpaqueValues:      true,
+					MaxKeyBytes:       256,
+					MaxDocumentBytes:  64 << 10,
+					MaxBatchDocuments: 512,
+					MaxBatchBytes:     1 << 20,
+				}
+				userOpts := Options{
+					Durability:        durability,
+					MaxKeyBytes:       256,
+					MaxDocumentBytes:  64 << 10,
+					MaxBatchDocuments: 512,
+					MaxBatchBytes:     1 << 20,
+				}
+				sysColl, err := Create(sysFile, sysOpts)
+				if err != nil {
+					_ = sysFile.Close()
+					_ = userFile.Close()
+					t.Fatalf("Create(system): %v", err)
+				}
+				userColl, err := Create(userFile, userOpts)
+				if err != nil {
+					_ = sysColl.Close()
+					_ = sysFile.Close()
+					_ = userFile.Close()
+					t.Fatalf("Create(user): %v", err)
+				}
+				log, err := NewTxnLog(dir, TxnLogOptions{})
+				if err != nil {
+					_ = sysColl.Close()
+					_ = userColl.Close()
+					_ = sysFile.Close()
+					_ = userFile.Close()
+					t.Fatalf("NewTxnLog: %v", err)
+				}
+				members := []NamedCollection{
+					{Name: "system", Collection: sysColl},
+					{Name: "user", Collection: userColl},
+				}
+				group, err := NewCheckpointGroup(log, members, CheckpointGroupOptions{
+					WALBacked:              true,
+					WALBackedAdoptExisting: adopt,
+					OverlaySlotGeometry:    true,
+				})
+				if err != nil {
+					_ = log.Close()
+					_ = sysColl.Close()
+					_ = userColl.Close()
+					_ = sysFile.Close()
+					_ = userFile.Close()
+					t.Fatalf("NewCheckpointGroup: %v", err)
+				}
+				closedInitial := false
+				defer func() {
+					if !closedInitial {
+						_ = group.Close()
+						_ = log.Close()
+						_ = sysColl.Close()
+						_ = userColl.Close()
+						_ = sysFile.Close()
+						_ = userFile.Close()
+					}
+				}()
+
+				limits := TxnLimits{
+					MaxCollections: 4,
+					MaxDocuments:   512,
+					MaxBytes:       1 << 20,
+				}
+				const totalRows = 8192
+				const totalUpdates = 2000
+				var applied uint64
+				for start := 0; start < totalRows; start += batchSize {
+					end := min(start+batchSize, totalRows)
+					applied++
+					if err := group.UpdateConsecutive(applied, applied, members, limits, func(b *DatabaseBatch) error {
+						sb, err := b.Collection("system")
+						if err != nil {
+							return err
+						}
+						var appliedBuf [8]byte
+						binary.BigEndian.PutUint64(appliedBuf[:], applied)
+						if err := sb.Put([]byte("applied"), appliedBuf[:]); err != nil {
+							return err
+						}
+						ub, err := b.Collection("user")
+						if err != nil {
+							return err
+						}
+						for id := start; id < end; id++ {
+							key := fmt.Sprintf("row/%08d", id)
+							val := fmt.Sprintf(`{"id":%d,"k":%d,"v":0,"payload":"%s"}`, id, id%97, strings.Repeat("x", 96))
+							if err := ub.Put([]byte(key), []byte(val)); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatalf("seed UpdateConsecutive(applied=%d, rows=[%d,%d)): %v", applied, start, end, err)
+					}
+				}
+				if got := userColl.Len(); got != totalRows {
+					t.Fatalf("user.Len() after seed = %d, want %d", got, totalRows)
+				}
+
+				for u := 1; u <= totalUpdates; u++ {
+					applied++
+					id := (u * 37) % totalRows
+					if err := group.UpdateConsecutive(applied, applied, members, limits, func(b *DatabaseBatch) error {
+						sb, err := b.Collection("system")
+						if err != nil {
+							return err
+						}
+						var appliedBuf [8]byte
+						binary.BigEndian.PutUint64(appliedBuf[:], applied)
+						if err := sb.Put([]byte("applied"), appliedBuf[:]); err != nil {
+							return err
+						}
+						ub, err := b.Collection("user")
+						if err != nil {
+							return err
+						}
+						key := fmt.Sprintf("row/%08d", id)
+						val := fmt.Sprintf(`{"id":%d,"k":%d,"v":%d,"payload":"%s"}`, id, id%97, u, strings.Repeat("y", 96))
+						return ub.Put([]byte(key), []byte(val))
+					}); err != nil {
+						t.Fatalf("update %d UpdateConsecutive(applied=%d, id=%d): %v", u, applied, id, err)
+					}
+				}
+
+				if err := group.Checkpoint(); err != nil {
+					t.Fatalf("group.Checkpoint: %v", err)
+				}
+				if err := group.Close(); err != nil {
+					t.Fatalf("group.Close: %v", err)
+				}
+				if err := log.Close(); err != nil {
+					t.Fatalf("log.Close: %v", err)
+				}
+				if err := sysColl.Close(); err != nil {
+					t.Fatalf("sysColl.Close: %v", err)
+				}
+				if err := userColl.Close(); err != nil {
+					t.Fatalf("userColl.Close: %v", err)
+				}
+				if _, err := Verify(sysFile); err != nil {
+					t.Fatalf("Verify(system): %v", err)
+				}
+				if _, err := Verify(userFile); err != nil {
+					t.Fatalf("Verify(user): %v", err)
+				}
+				if err := sysFile.Close(); err != nil {
+					t.Fatalf("sysFile.Close: %v", err)
+				}
+				if err := userFile.Close(); err != nil {
+					t.Fatalf("userFile.Close: %v", err)
+				}
+				closedInitial = true
+
+				reopenSysFile, err := os.OpenFile(sysPath, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatalf("reopen system.vjc: %v", err)
+				}
+				defer func() { _ = reopenSysFile.Close() }()
+				reopenUserFile, err := os.OpenFile(userPath, os.O_RDWR, 0)
+				if err != nil {
+					t.Fatalf("reopen user.vjc: %v", err)
+				}
+				defer func() { _ = reopenUserFile.Close() }()
+
+				reopenedColls, reopenedLog, reopenedGroup, err := OpenCollectionsWithCheckpointGroup(
+					dir, TxnLogOptions{},
+					[]TransactionCollectionOpen{
+						{File: reopenSysFile, Options: sysOpts},
+						{File: reopenUserFile, Options: userOpts},
+					},
+					[]string{"system", "user"},
+					CheckpointGroupOptions{
+						OverlaySlotGeometry: true,
+					},
+				)
+				if err != nil {
+					t.Fatalf("OpenCollectionsWithCheckpointGroup: %v", err)
+				}
+				defer func() {
+					_ = reopenedGroup.Close()
+					_ = reopenedLog.Close()
+					for _, c := range reopenedColls {
+						_ = c.Close()
+					}
+				}()
+
+				if reopenedGroup.AppliedIndex() != applied {
+					t.Fatalf("reopened AppliedIndex = %d, want %d", reopenedGroup.AppliedIndex(), applied)
+				}
+				if reopenedGroup.CheckpointAppliedIndex() != applied {
+					t.Fatalf("reopened CheckpointAppliedIndex = %d, want %d", reopenedGroup.CheckpointAppliedIndex(), applied)
+				}
+				if got := reopenedColls[1].Len(); got != totalRows {
+					t.Fatalf("reopened user.Len() = %d, want %d", got, totalRows)
+				}
+				lastUpdatedID := (totalUpdates * 37) % totalRows
+				wantVal := fmt.Sprintf(`{"id":%d,"k":%d,"payload":"%s","v":%d}`, lastUpdatedID, lastUpdatedID%97, strings.Repeat("y", 96), totalUpdates)
+				gotVal, found, err := reopenedColls[1].AppendRaw(nil, []byte(fmt.Sprintf("row/%08d", lastUpdatedID)))
+				if err != nil || !found {
+					t.Fatalf("reopened AppendRaw(row/%08d): found=%v err=%v", lastUpdatedID, found, err)
+				}
+				if string(gotVal) != wantVal {
+					t.Fatalf("reopened row/%08d = %q, want %q", lastUpdatedID, string(gotVal), wantVal)
+				}
+				if _, err := Verify(reopenSysFile); err != nil {
+					t.Fatalf("Verify(reopened system): %v", err)
+				}
+				if _, err := Verify(reopenUserFile); err != nil {
+					t.Fatalf("Verify(reopened user): %v", err)
+				}
+			})
+		}
+	}
+}

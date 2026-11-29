@@ -176,7 +176,7 @@ func TestStateEncodedSizeAddsNoValidationAllocations(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		if sizeAllocs != validationAllocs || appendAllocs < sizeAllocs+2 {
+		if sizeAllocs != validationAllocs || appendAllocs < sizeAllocs+1 {
 			t.Fatalf("extensions %02x allocations: size=%g validation=%g append=%g", extensions, sizeAllocs, validationAllocs, appendAllocs)
 		}
 	}

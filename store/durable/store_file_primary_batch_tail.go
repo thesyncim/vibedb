@@ -1162,6 +1162,7 @@ func (c *Collection) primaryTailBatchCandidate(
 	state *fileStoreState, conditional bool,
 ) bool {
 	if c == nil || state == nil || !conditional || c.journalReplaying ||
+		state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf ||
 		c.checkpointGroup.Load() == nil || state.root.IndexCount != 0 ||
 		state.root.Options&storeio.StateOptionTinIndexes != 0 ||
 		c.options.OpaqueValues || c.primaryUnifiedOverlay == nil ||

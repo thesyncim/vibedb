@@ -887,6 +887,130 @@ func TestCheckpointGroupTailAnchorPressureUsesPhysicalFallback(t *testing.T) {
 	assertFreeSetMirror(t, user, "full-anchor tail fallback")
 }
 
+func TestCheckpointGroupTailAnchorPressureAfterCertifyUsesPhysicalFallback(t *testing.T) {
+	const rows = storeio.SegmentedTabletRouterRowsPerPage
+	options := txnTestOptions()
+	options.ResidentBytes = 512 << 20
+	options.MaxBatchDocuments = structuralCertificationBatchRows
+	options.MaxBatchBytes = 1 << 20
+	options.InlineValueBytes = 64 << 10
+	options.MaxDocumentBytes = 64 << 10
+	dir := t.TempDir()
+	system := openTxnNamedCollection(t, dir, "system", options)
+	userFile, err := os.OpenFile(
+		filepath.Join(dir, "user.vjc"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600,
+	)
+	if err != nil {
+		t.Fatalf("create user file: %v", err)
+	}
+	t.Cleanup(func() { _ = userFile.Close() })
+	seed := make([]PrimaryBulkBytesRecord, rows)
+	for row := range seed {
+		value := fmt.Appendf(nil, `{"n":%d,"payload":"`, row)
+		value = appendWideJSONSafePattern(value, 60<<10, row*37+11)
+		value = append(value, `"}`...)
+		seed[row] = PrimaryBulkBytesRecord{
+			Key: fmt.Appendf(nil, "row-%06d", row), Value: value,
+		}
+	}
+	if _, err := CreateFromByteRecords(seed, userFile, options); err != nil {
+		t.Fatalf("bulk seed full anchor: %v", err)
+	}
+	user, err := Open(userFile, options)
+	if err != nil {
+		t.Fatalf("open bulk-seeded user: %v", err)
+	}
+	t.Cleanup(func() { _ = user.Close() })
+	members := []NamedCollection{system, {Name: "user", Collection: user}}
+	log, err := NewTxnLog(dir, TxnLogOptions{})
+	if err != nil {
+		t.Fatalf("NewTxnLog: %v", err)
+	}
+	t.Cleanup(func() { _ = log.Close() })
+	seedCut := CheckpointGroupSeed{
+		Applied: 9, Member: "system", Envelope: []byte(`{"seed":"anchor-pressure-cert"}`),
+	}
+	seedCut.Images = checkpointGroupSeedImagesForTest(members, seedCut.Member)
+	group, err := NewSeededCheckpointGroup(log, members, seedCut, CheckpointGroupOptions{
+		CheckpointEvery: 4096,
+	})
+	if err != nil {
+		t.Fatalf("NewSeededCheckpointGroup: %v", err)
+	}
+	t.Cleanup(func() { _ = group.Close() })
+	if err := group.Seed(seedCut, system, defaultTxnLimits(), []byte("state")); err != nil {
+		t.Fatalf("seed group around imported anchor image: %v", err)
+	}
+	if err := group.Update(seedCut.Applied, members[:1], defaultTxnLimits(),
+		func(batch *DatabaseBatch) error {
+			write, err := batch.Collection("system")
+			if err != nil {
+				return err
+			}
+			return write.Put([]byte("state"), []byte(`{"seed":"anchor-pressure-cert-bound"}`))
+		}); err != nil {
+		t.Fatalf("bind seeded snapshot base: %v", err)
+	}
+	if err := group.Checkpoint(); err != nil {
+		t.Fatalf("certify seeded snapshot base: %v", err)
+	}
+	// Leave system with a certified but physically unfolded cut (certTxn == visibleTxn,
+	// foldedTxn < txn). A tail-pressure rejection on user must still trigger a group
+	// pressure checkpoint to fold system rather than treating certTxn == visibleTxn as folded.
+	if err := group.UpdateConsecutive(
+		seedCut.Applied+1, seedCut.Applied+1, members[:1], defaultTxnLimits(),
+		func(batch *DatabaseBatch) error {
+			write, err := batch.Collection("system")
+			if err != nil {
+				return err
+			}
+			return write.Put([]byte("state"), []byte(`{"seed":"certified-not-folded"}`))
+		},
+	); err != nil {
+		t.Fatalf("leave system cut pending before certify: %v", err)
+	}
+	group.mu.Lock()
+	certErr := group.certifyLocked()
+	group.mu.Unlock()
+	if certErr != nil {
+		t.Fatalf("certifyLocked: %v", certErr)
+	}
+	baseline := group.Stats()
+	err = group.UpdateConsecutive(
+		seedCut.Applied+2, seedCut.Applied+65, members[1:], defaultTxnLimits(),
+		func(batch *DatabaseBatch) error {
+			write, err := batch.Collection("user")
+			if err != nil {
+				return err
+			}
+			for row := 0; row < 64; row++ {
+				key := fmt.Appendf(nil, "row-%06d-tail-%02d", rows-1, row)
+				if err := write.Put(
+					key,
+					anchorPressureQualificationValue(row),
+				); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("append beyond localized anchor budget after certify: %v", err)
+	}
+	after := group.Stats()
+	if after.PressureCheckpoints != baseline.PressureCheckpoints+1 ||
+		after.PhysicalCheckpoints != baseline.PhysicalCheckpoints+uint64(len(members)) ||
+		after.AppliedIndex != seedCut.Applied+65 || user.primaryTailSplit != nil {
+		t.Fatalf("certified-unfolded anchor pressure bypassed group checkpoint: before=%+v after=%+v lineage=%v",
+			baseline, after, user.primaryTailSplit != nil)
+	}
+	if err := group.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint after anchor fallback: %v", err)
+	}
+	assertTailSplitPersistedVerify(t, user, rows+64)
+}
+
 func tailSplitQualificationValue(row int) []byte {
 	return fmt.Appendf(
 		nil, `{"n":%d,"payload":%q}`,
