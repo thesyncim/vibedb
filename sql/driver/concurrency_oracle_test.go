@@ -114,7 +114,7 @@ func TestConcurrencyOracleBankTransferConservation(t *testing.T) {
 		auditWG.Add(1)
 		go func(auditorID int) {
 			defer auditWG.Done()
-			rng := rand.New(rand.NewSource(int64(0xa0d17000 + auditorID)))
+			rng := rand.New(rand.NewSource(int64(0xa0d17000) + int64(auditorID)))
 			for !stopAuditors.Load() && ctx.Err() == nil {
 				lvl := levels[rng.Intn(len(levels))]
 				tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: lvl, ReadOnly: true})
@@ -156,7 +156,7 @@ func TestConcurrencyOracleBankTransferConservation(t *testing.T) {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(0xba4c0000 + workerID)))
+			rng := rand.New(rand.NewSource(int64(0xba4c0000) + int64(workerID)))
 			for iter := 0; iter < txsPerWorker && ctx.Err() == nil; iter++ {
 				lvl := levels[rng.Intn(len(levels))]
 				fromID := 1 + rng.Intn(numAccounts)
@@ -405,7 +405,7 @@ func TestConcurrencyOracleJobQueueSkipLockedStress(t *testing.T) {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(0x90b00000 + workerID)))
+			rng := rand.New(rand.NewSource(int64(0x90b00000) + int64(workerID)))
 			for ctx.Err() == nil {
 				tx, err := db.BeginTx(ctx, &stdsql.TxOptions{Isolation: stdsql.LevelReadCommitted})
 				if err != nil {
