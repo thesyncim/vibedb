@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -430,4 +431,106 @@ func joinTableNames(statement *sqlast.SelectStmt) []string {
 		names[i] = dependencies[i].name
 	}
 	return names
+}
+
+// optimizePreparedJoins wires persisted ANALYZE HLL/min-max statistics (or
+// exact collection row-count fallbacks when ANALYZE has not run) into
+// statement's cost-based join order and build-side selection.
+func (c *conn) optimizePreparedJoins(
+	ctx context.Context,
+	statement *query.Statement,
+) error {
+	if c == nil || c.db == nil || statement == nil {
+		return nil
+	}
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		return err
+	}
+	defer c.db.mu.RUnlock()
+	if c.db.closed {
+		return nil
+	}
+	return statement.OptimizeJoins(func(tableName string) (planner.JoinTableStats, bool) {
+		var t *table
+		if c.tx != nil {
+			if layout, exists := c.tx.tableLayoutAtBegin(tableName); exists {
+				t = layout.incarnation
+			}
+		}
+		if t == nil {
+			t = c.db.tables[tableName]
+		}
+		if t == nil {
+			return planner.JoinTableStats{}, false
+		}
+		if t.meta != nil && t.meta.Stats != nil {
+			st := t.meta.Stats
+			rows := st.RowCount
+			if rows == 0 && t.collection != nil {
+				rows = t.collection.Len()
+			}
+			out := planner.JoinTableStats{
+				RowCount: rows,
+				Analyzed: true,
+			}
+			if len(st.Columns) != 0 {
+				out.Columns = make([]planner.JoinColumnStats, len(st.Columns))
+				for i := range st.Columns {
+					cs := st.Columns[i]
+					out.Columns[i] = planner.JoinColumnStats{
+						Name:             cs.Name,
+						NullCount:        cs.NullCount,
+						NonNullCount:     cs.NonNullCount,
+						DistinctEstimate: cs.DistinctEstimate,
+						MinJSON:          cs.MinJSON,
+						MaxJSON:          cs.MaxJSON,
+					}
+				}
+			}
+			return out, true
+		}
+		if t.collection != nil {
+			return planner.JoinTableStats{
+				RowCount: t.collection.Len(),
+				Analyzed: false,
+			}, true
+		}
+		return planner.JoinTableStats{}, false
+	})
+}
+
+func maxCatalogDependencyRows(
+	catalog *durable.DatabaseSnapshot,
+	dependencies []physicalDependency,
+) uint64 {
+	if catalog == nil {
+		return 0
+	}
+	var maxRows uint64
+	for i := range dependencies {
+		if snap, ok := catalog.Collection(dependencies[i].name); ok && snap != nil {
+			if n := snap.Len(); n > maxRows {
+				maxRows = n
+			}
+		}
+	}
+	return maxRows
+}
+
+func maxTransactionDependencyRows(
+	transaction *tx,
+	dependencies []physicalDependency,
+) uint64 {
+	if transaction == nil {
+		return 0
+	}
+	var maxRows uint64
+	for i := range dependencies {
+		if state, ok := transaction.tables[dependencies[i].name]; ok && state != nil && state.snapshot != nil {
+			if n := state.snapshot.Len(); n > maxRows {
+				maxRows = n
+			}
+		}
+	}
+	return maxRows
 }

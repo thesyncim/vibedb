@@ -47,9 +47,22 @@ type statementRelationJoin struct {
 	literalText []byte
 	eval        evalScratch
 
-	lastPairs     []uint64
-	lastHash      []bool
-	lastBuildRows []uint64
+	lastPairs      []uint64
+	lastHash       []bool
+	lastBuildRows  []uint64
+	lastBuildRight []bool
+
+	// execPlan is an optional cost-based reordered execution plan for a leading
+	// contiguous prefix of pure inner equijoins. Nil preserves authored order.
+	execPlan *relationJoinExecPlan
+}
+
+type relationJoinExecPlan struct {
+	prefixLen    int
+	firstOperand int
+	stages       []relationJoinStage
+	rightOperand []int
+	buildRight   []bool
 }
 
 type relationJoinOperand struct {
@@ -134,9 +147,11 @@ type relationJoinStage struct {
 	keyPositions []int
 	keyReversed  []bool
 	using        []relationJoinUsing
-	contains     []relationJoinContains
-	comparisons  []relationJoinComparison
-	algorithm    string
+	contains        []relationJoinContains
+	comparisons     []relationJoinComparison
+	algorithm       string
+	leftOutOffsets  []int
+	rightOutOffsets []int
 }
 
 func (s *Statement) relationJoin() *statementRelationJoin {
@@ -212,6 +227,7 @@ func (s *Statement) prepareRelationJoin(
 	j.lastPairs = make([]uint64, len(j.stages))
 	j.lastHash = make([]bool, len(j.stages))
 	j.lastBuildRows = make([]uint64, len(j.stages))
+	j.lastBuildRight = make([]bool, len(j.stages))
 
 	columns := 0
 	for i := range s.tree.From {
@@ -612,6 +628,7 @@ func (j *statementRelationJoin) run(
 		j.lastPairs[i] = 0
 		j.lastHash[i] = false
 		j.lastBuildRows[i] = 0
+		j.lastBuildRight[i] = true
 	}
 	for i := range j.operands {
 		if j.operands[i].lateral != nil {
@@ -623,6 +640,9 @@ func (j *statementRelationJoin) run(
 		}
 	}
 	left := j.operands[0].bound
+	if j.execPlan != nil {
+		left = j.operands[j.execPlan.firstOperand].bound
+	}
 	leftSlot := -1
 	for i := range j.stages {
 		target := i & 1
@@ -633,17 +653,26 @@ func (j *statementRelationJoin) run(
 		j.spools[target].reset()
 		var charge int64
 		var pairs int
+		var buildRows int
+		var buildRight bool
 		var hashed bool
 		var err error
+		stage := &j.stages[i]
 		op := &j.operands[i+1]
+		if j.execPlan != nil && i < len(j.execPlan.stages) {
+			stage = &j.execPlan.stages[i]
+			op = &j.operands[j.execPlan.rightOperand[i]]
+		}
 		if op.lateral != nil {
 			charge, pairs, err = op.lateral.runStage(
-				j, &j.stages[i], op, owner, parent, src, args,
+				j, stage, op, owner, parent, src, args,
 				left, &j.spools[target], frame,
 			)
+			buildRows = op.boundRows()
+			buildRight = true
 		} else {
-			charge, pairs, hashed, err = j.runStage(
-				&j.stages[i], left, op.bound,
+			charge, pairs, buildRows, buildRight, hashed, err = j.runStage(
+				stage, left, op.bound,
 				&j.spools[target], parent.Options, args, frame,
 			)
 		}
@@ -654,11 +683,8 @@ func (j *statementRelationJoin) run(
 		j.activeBytes[target] = charge
 		j.lastPairs[i] = uint64(pairs)
 		j.lastHash[i] = hashed
-		if j.stages[i].ref.Join == sqlast.JoinRight {
-			j.lastBuildRows[i] = uint64(left.rows)
-		} else {
-			j.lastBuildRows[i] = uint64(j.operands[i+1].boundRows())
-		}
+		j.lastBuildRows[i] = uint64(buildRows)
+		j.lastBuildRight[i] = buildRight
 		if leftSlot >= 0 && leftSlot != target {
 			frame.intermediate.release(j.activeBytes[leftSlot])
 			j.activeBytes[leftSlot] = 0
@@ -799,62 +825,67 @@ func (j *statementRelationJoin) runStage(
 	options ExecOptions,
 	args []any,
 	frame *statementFrame,
-) (charge int64, pairs int, hashed bool, err error) {
+) (charge int64, pairs int, buildRows int, buildRight bool, hashed bool, err error) {
 	if left == nil || right == nil {
-		return 0, 0, false, fmt.Errorf("query: generalized join has an unbound operand")
+		return 0, 0, 0, true, false, fmt.Errorf("query: generalized join has an unbound operand")
 	}
 	pairLimit, err := normalizeJoinPairBytes(options)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, true, false, err
 	}
-	buildRows := right.rows
-	buildRight := true
+	buildRows = right.rows
+	buildRight = true
 	if stage.ref.Join == sqlast.JoinRight {
+		buildRows = left.rows
+		buildRight = false
+	} else if stage.ref.Join == sqlast.JoinInner && len(stage.keys) != 0 && left.rows < right.rows {
+		// For inner equijoins, always build the hash table on the smaller
+		// materialized side while preserving exact (lrow, rrow) output layout.
 		buildRows = left.rows
 		buildRight = false
 	}
 	if left.rows > math.MaxInt32 || right.rows > math.MaxInt32 {
-		return 0, 0, false, fmt.Errorf("query: generalized join operand row count overflows int32")
+		return 0, 0, 0, buildRight, false, fmt.Errorf("query: generalized join operand row count overflows int32")
 	}
 	baseBytes, err := j.prepareStageWorkspace(
 		stage, left, right, buildRows, buildRight, pairLimit, options.Cancel,
 	)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, 0, buildRight, false, err
 	}
 	hashed = len(stage.keys) != 0
 	var payload int64
 	pairs, err = j.walkStage(
-		stage, left, right, args, options.Cancel,
+		stage, left, right, buildRight, args, options.Cancel,
 		pairLimit, baseBytes, frame.intermediate.limit, frame.intermediate.used, &payload,
 	)
 	if err != nil {
-		return 0, 0, hashed, err
+		return 0, 0, buildRows, buildRight, hashed, err
 	}
 	charge = relationSpoolRetainedBytes(pairs, stage.outputColumns, payload)
 	if charge == math.MaxInt64 {
-		return 0, 0, hashed, &IntermediateBudgetError{
+		return 0, 0, buildRows, buildRight, hashed, &IntermediateBudgetError{
 			Resource: "generalized join relation",
 			Bytes:    math.MaxInt64,
 			Limit:    frame.intermediate.limit,
 		}
 	}
 	if err := frame.intermediate.reserve("generalized join relation", charge); err != nil {
-		return 0, 0, hashed, err
+		return 0, 0, buildRows, buildRight, hashed, err
 	}
 	if err := cancellationError(options.Cancel); err != nil {
 		frame.intermediate.release(charge)
-		return 0, 0, hashed, err
+		return 0, 0, buildRows, buildRight, hashed, err
 	}
 	if err := out.begin(pairs, stage.outputColumns, payload); err != nil {
 		frame.intermediate.release(charge)
-		return 0, 0, hashed, err
+		return 0, 0, buildRows, buildRight, hashed, err
 	}
 	for row := 0; row < pairs; row++ {
 		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
 			out.reset()
 			frame.intermediate.release(charge)
-			return 0, 0, hashed, err
+			return 0, 0, buildRows, buildRight, hashed, err
 		}
 		if err := j.writePair(
 			stage, left, right, out, row,
@@ -862,10 +893,10 @@ func (j *statementRelationJoin) runStage(
 		); err != nil {
 			out.reset()
 			frame.intermediate.release(charge)
-			return 0, 0, hashed, err
+			return 0, 0, buildRows, buildRight, hashed, err
 		}
 	}
-	return charge, pairs, hashed, nil
+	return charge, pairs, buildRows, buildRight, hashed, nil
 }
 
 func (j *statementRelationJoin) prepareStageWorkspace(
@@ -1258,6 +1289,7 @@ func (j *statementRelationJoin) keysMatch(
 func (j *statementRelationJoin) walkStage(
 	stage *relationJoinStage,
 	left, right *relationSpool,
+	buildRight bool,
 	args []any,
 	cancel *CancelFlag,
 	pairLimit int64,
@@ -1325,7 +1357,7 @@ func (j *statementRelationJoin) walkStage(
 		return value == triTrue, err
 	}
 
-	if stage.ref.Join == sqlast.JoinRight {
+	if stage.ref.Join == sqlast.JoinRight || (stage.ref.Join == sqlast.JoinInner && !buildRight && len(stage.keys) != 0) {
 		for rrow := 0; rrow < right.rows; rrow++ {
 			if err := cancellationCheckpoint(cancel, rrow); err != nil {
 				return pairs, err
@@ -1369,7 +1401,7 @@ func (j *statementRelationJoin) walkStage(
 					}
 				}
 			}
-			if !found {
+			if !found && stage.ref.Join == sqlast.JoinRight {
 				if err := emit(-1, rrow); err != nil {
 					return pairs, err
 				}
@@ -1475,6 +1507,23 @@ func (j *statementRelationJoin) writePair(
 	left, right, out *relationSpool,
 	row, lrow, rrow int,
 ) error {
+	if len(stage.leftOutOffsets) != 0 {
+		for column, dst := range stage.leftOutOffsets {
+			if lrow < 0 {
+				out.columns[dst][row] = scalar{kind: kindNull, raw: nullBytes}
+			} else {
+				out.columns[dst][row] = left.columns[column][lrow]
+			}
+		}
+		for column, dst := range stage.rightOutOffsets {
+			if rrow < 0 {
+				out.columns[dst][row] = scalar{kind: kindNull, raw: nullBytes}
+			} else {
+				out.columns[dst][row] = right.columns[column][rrow]
+			}
+		}
+		return nil
+	}
 	for column := 0; column < stage.leftColumns; column++ {
 		if lrow < 0 {
 			out.columns[column][row] = scalar{kind: kindNull, raw: nullBytes}
@@ -1971,6 +2020,9 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 	result := make([]explainJoin, 0, len(j.stages))
 	for i := range j.stages {
 		stage := &j.stages[i]
+		if j.execPlan != nil && i < len(j.execPlan.stages) {
+			stage = &j.execPlan.stages[i]
+		}
 		ref := stage.ref
 		collection := ref.Name
 		if collection == "" {
@@ -1988,8 +2040,15 @@ func (s *Statement) explainRelationJoins(analyze bool) []explainJoin {
 			item.AccessPath = "lateral-apply"
 		}
 		if stage.algorithm == "composite-hash" {
-			item.BuildSide = "right"
-			if ref.Join == sqlast.JoinRight {
+			buildRight := ref.Join != sqlast.JoinRight
+			if analyze {
+				buildRight = j.lastBuildRight[i]
+			} else if j.execPlan != nil && i < len(j.execPlan.buildRight) {
+				buildRight = j.execPlan.buildRight[i]
+			}
+			if buildRight {
+				item.BuildSide = "right"
+			} else {
 				item.BuildSide = "left"
 			}
 		}

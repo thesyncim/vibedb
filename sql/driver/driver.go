@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -38,13 +39,39 @@ const maxSQLParameterBytes = 4 << 20
 // multi-megabyte values on an otherwise idle pooled connection.
 const maxSQLArgumentsBytes = 16 << 20
 
-// driverQueryWorkers keeps one database/sql connection to one executor worker.
-// database/sql already obtains concurrency by opening several connections; if
-// every pooled connection inherited query's zero-value GOMAXPROCS policy, each
-// one could retain a scanner and a full worker pool after its first durable
-// scan. Multiplying that by MaxOpenConns oversubscribes the process and makes
-// idle pooled connections retain worker arenas they do not need.
+// driverQueryWorkers keeps one database/sql connection to one executor worker
+// by default for small/point queries and idle pooled connections. Large
+// non-point scans, aggregations, and joins scale dynamically via
+// driverDynamicWorkers up to min(GOMAXPROCS, driverMaxAutoWorkers).
 const driverQueryWorkers = 1
+
+const (
+	driverParallelMinRows     = 4096
+	driverParallelFullMinRows = 16384
+	driverMaxAutoWorkers      = 8
+)
+
+// driverDynamicWorkers selects a bounded worker count for one query execution.
+// Small and point queries stay at baseWorkers (1) to avoid goroutine/channel
+// scheduling overhead; large non-point scans/aggregations/joins scale up to
+// min(runtime.GOMAXPROCS(0), driverMaxAutoWorkers). Any explicit non-default
+// worker configuration is honored unchanged.
+func driverDynamicWorkers(baseWorkers int, estimatedRows uint64, pointRead bool) int {
+	if baseWorkers != driverQueryWorkers || pointRead || estimatedRows < driverParallelMinRows {
+		return baseWorkers
+	}
+	w := runtime.GOMAXPROCS(0)
+	if w > driverMaxAutoWorkers {
+		w = driverMaxAutoWorkers
+	}
+	if estimatedRows < driverParallelFullMinRows && w > 4 {
+		w = 4
+	}
+	if w < 1 {
+		return 1
+	}
+	return w
+}
 
 var (
 	_ sqldriver.Driver        = Driver{}
@@ -660,6 +687,9 @@ func (c *conn) prepareContextMode(
 		)
 		if err == nil {
 			err = c.proveSQLPathComparisonDomains(ctx, src, tree.Select, s.query)
+		}
+		if err == nil && s.query.RequiresCatalog() {
+			err = c.optimizePreparedJoins(ctx, s.query)
 		}
 		if err == nil {
 			s.explain = tree.Explain

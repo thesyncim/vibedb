@@ -238,7 +238,7 @@ func (s *Statement) resolveDrivingCollection() string {
 	if s.tree == nil || len(s.tree.From) == 0 {
 		return ""
 	}
-	return s.tree.From[0].Name
+	return s.tree.From[s.drivingSource()].Name
 }
 
 // buildColumns lowers the SELECT list, then appends any hidden column a HAVING
@@ -472,6 +472,19 @@ func (s *Statement) buildJoins(args []any) error {
 	}
 	if s.relationJoin() != nil {
 		return s.buildGeneralizedWhere(args)
+	}
+	if s.swapLegacyJoin {
+		joined := &s.tree.From[0]
+		if err := s.checkAlias(joined.Alias); err != nil {
+			return err
+		}
+		cond := s.tree.From[1].On
+		// Swapped 2-way physical INNER JOIN: From[1] drives (probes) and
+		// From[0] is the smaller build side.
+		join := JoinOn(joined.Name, s.spec(cond.Right), s.localSpec(cond.Left))
+		join.origin = joinOriginSQL
+		s.q.joins = append(s.q.joins, join.As(joined.Alias))
+		return s.buildWhere(args)
 	}
 	for i := 1; i < len(s.tree.From); i++ {
 		ref := &s.tree.From[i]
@@ -718,14 +731,24 @@ func (s *Statement) buildWhere(args []any) error {
 		// ignores the slot it resolved — so this is not repairing a bug. It is
 		// declining to depend on a coincidence in a layer whose job is to
 		// compile paths against one collection.
-		s.joinFilter = source > 0
+		isJoined := source > 0
+		if s.swapLegacyJoin {
+			isJoined = source == 0
+		}
+		s.joinFilter = isJoined
 		pred, err := s.lowerNode(conjunct, true, args)
 		s.joinFilter = false
 		if err != nil {
 			return err
 		}
-		if source <= 0 {
+		if !isJoined {
 			s.stack = append(s.stack, pred)
+			continue
+		}
+		if s.swapLegacyJoin {
+			if err := s.narrowJoin(1, pred); err != nil {
+				return err
+			}
 			continue
 		}
 		if s.tree.From[source].Join == sqlast.JoinLeft {

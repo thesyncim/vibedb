@@ -206,6 +206,9 @@ func (s *Statement) translateSQLJoinPathComparisonError(
 			if cond != nil && !cond.Using && len(cond.Keys) != 0 {
 				if term, reversed := legacySQLJoinAuthoredTerm(cond, &cond.Keys[0]); term != nil {
 					pos = term.Value.Pos
+					if s.swapLegacyJoin {
+						reversed = !reversed
+					}
 					if reversed {
 						left, right = right, left
 					}
