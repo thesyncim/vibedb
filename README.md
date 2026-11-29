@@ -78,6 +78,7 @@ Storage
 - Durable, buffered, and in-memory durability profiles.
 - Crash recovery from journals. Space is reclaimed on commit, not by a background compactor.
 - Snapshot reads that never block writers.
+- Optional columnar storage for SQL tables (`CREATE TABLE ... USING columnar`) for analytical scans.
 
 Query and SQL
 - Native Go API for collections, exact indexes, typed queries, and transactions.
@@ -101,7 +102,7 @@ Operations
 
 - Data is only guaranteed to reopen with the exact build that wrote it. Back it up before you change builds.
 - PostgreSQL compatibility covers selected client flows. It does not cover full SQL, catalogs, or extensions.
-- Cluster SQL writes are autocommit statements. Explicit write transactions and `RETURNING` are not available through the cluster.
+- Explicit multi-shard transactions through the cluster (`BEGIN` ... `COMMIT` over the PostgreSQL wire) are new and development-grade.
 - Cluster features are development-grade. Most process-level fault tests run only on Linux.
 - Resource limits cover caches and admission control. Hard memory and file-descriptor caps need OS or container limits.
 
