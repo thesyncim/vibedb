@@ -883,6 +883,108 @@ func FuzzStripeBatchCodec(f *testing.F) {
 	})
 }
 
+func TestDictBytesMetadataAndHashParity(t *testing.T) {
+	regions := []string{"us-east", "us-west", "eu-west", "eu-central", "ap-south", "ap-east", "sa-east", "ca-central"}
+	const n = 256
+
+	// 1. EncDict with NULLs: verify HasDict, DictBytes, and exact HashColumn64 parity.
+	src := GetBatch()
+	defer PutBatch(src)
+	src.ResetSchema(ColSpec{Name: "region", Type: TypeBytes})
+	for i := 0; i < n; i++ {
+		if i%17 == 0 {
+			src.Cols[0].AppendNull()
+		} else {
+			src.Cols[0].AppendString(regions[i%len(regions)])
+		}
+	}
+	src.Rows = n
+
+	encoded, err := EncodeBatch(nil, src)
+	if err != nil {
+		t.Fatalf("EncodeBatch(dict): %v", err)
+	}
+	dst := GetBatch()
+	defer PutBatch(dst)
+	if err := DecodeBatchInto(dst, encoded); err != nil {
+		t.Fatalf("DecodeBatchInto(dict): %v", err)
+	}
+	col := &dst.Cols[0]
+	if !col.HasDict() {
+		t.Fatalf("expected EncDict decoded column to have HasDict() == true")
+	}
+	for i := 0; i < n; i++ {
+		if col.IsNull(i) != src.Cols[0].IsNull(i) {
+			t.Fatalf("row %d null mismatch", i)
+		}
+		if !col.IsNull(i) && string(col.DictBytes(col.DictCodes[i])) != string(src.Cols[0].Bytes(i)) {
+			t.Fatalf("row %d DictBytes = %q, want %q", i, col.DictBytes(col.DictCodes[i]), src.Cols[0].Bytes(i))
+		}
+	}
+
+	// Compare HashColumn64 (dense and filtered) against non-dict src.
+	wantAll := HashColumn64(&src.Cols[0], nil, nil)
+	gotAll := HashColumn64(col, nil, nil)
+	for i := range wantAll {
+		if gotAll[i] != wantAll[i] {
+			t.Fatalf("HashColumn64 dense row %d = %#x, want %#x", i, gotAll[i], wantAll[i])
+		}
+	}
+	sel := []uint16{0, 1, 5, 17, 34, 99, 128, 255}
+	wantSel := HashColumn64(&src.Cols[0], sel, nil)
+	gotSel := HashColumn64(col, sel, nil)
+	for i := range wantSel {
+		if gotSel[i] != wantSel[i] {
+			t.Fatalf("HashColumn64 sel[%d] = %#x, want %#x", i, gotSel[i], wantSel[i])
+		}
+	}
+
+	// 2. EncConst: verify HasDict() == true with 1 dict entry and hash parity.
+	constSrc := GetBatch()
+	defer PutBatch(constSrc)
+	constSrc.ResetSchema(ColSpec{Name: "region", Type: TypeBytes})
+	for i := 0; i < 64; i++ {
+		constSrc.Cols[0].AppendString("constant-tag")
+	}
+	constSrc.Rows = 64
+	constEnc, err := EncodeBatch(nil, constSrc)
+	if err != nil {
+		t.Fatalf("EncodeBatch(const): %v", err)
+	}
+	if err := DecodeBatchInto(dst, constEnc); err != nil {
+		t.Fatalf("DecodeBatchInto(const): %v", err)
+	}
+	if !dst.Cols[0].HasDict() || len(dst.Cols[0].DictRefs) != 1 {
+		t.Fatalf("expected EncConst HasDict=true len(DictRefs)=1, got HasDict=%v len=%d", dst.Cols[0].HasDict(), len(dst.Cols[0].DictRefs))
+	}
+	wantConst := HashColumn64(&constSrc.Cols[0], nil, nil)
+	gotConst := HashColumn64(&dst.Cols[0], nil, nil)
+	for i := range wantConst {
+		if gotConst[i] != wantConst[i] {
+			t.Fatalf("HashColumn64 const row %d = %#x, want %#x", i, gotConst[i], wantConst[i])
+		}
+	}
+
+	// 3. EncRaw reusing dst: verify stale DictRefs/DictCodes are cleared.
+	rawSrc := GetBatch()
+	defer PutBatch(rawSrc)
+	rawSrc.ResetSchema(ColSpec{Name: "region", Type: TypeBytes})
+	for i := 0; i < 64; i++ {
+		rawSrc.Cols[0].AppendString(fmt.Sprintf("unique-value-%04d", i))
+	}
+	rawSrc.Rows = 64
+	rawEnc, err := EncodeBatch(nil, rawSrc)
+	if err != nil {
+		t.Fatalf("EncodeBatch(raw): %v", err)
+	}
+	if err := DecodeBatchInto(dst, rawEnc); err != nil {
+		t.Fatalf("DecodeBatchInto(raw): %v", err)
+	}
+	if dst.Cols[0].HasDict() {
+		t.Fatalf("expected EncRaw decoded column to clear HasDict()")
+	}
+}
+
 func assertBatchesEqual(t *testing.T, want, got *Batch) {
 	t.Helper()
 	if got.Rows != want.Rows {

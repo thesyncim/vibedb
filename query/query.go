@@ -306,6 +306,23 @@ type plan struct {
 	// the finished plan and the scalar program are both visible. The zero
 	// value keeps the ordinary scan.
 	tinTopK tinTopKSpec
+
+	// groupPostOrder carries a post-aggregation ORDER BY + LIMIT/OFFSET spec
+	// pushed down from statementScalar when all SELECT outputs and ORDER BY
+	// terms are direct pass-throughs of plan.columns (e.g. GROUP BY k ORDER BY
+	// SUM(x) DESC, k ASC LIMIT 20). Columnar grouped executors materialize only
+	// the ordered top-K slice and set Workspace.columnarGroupOrdered so the
+	// scalar stage skips full-result materialization and sorting.
+	groupPostOrder    []planGroupPostOrder
+	groupPostHeaders  []string
+	groupPostHasLimit bool
+	groupPostLimit    int
+	groupPostOffset   int
+}
+
+type planGroupPostOrder struct {
+	colIdx int
+	dir    Direction
 }
 
 // A planColumn is one compiled SELECT column.

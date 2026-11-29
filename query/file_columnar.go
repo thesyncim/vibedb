@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	columnarMaxTopNLimit     = 65536
-	columnarParallelMinRows  = 8192
-	columnarDenseMaxSpan     = 262144
-	columnarDenseMergeMin    = 4096
-	columnarPartMergeMinRows = 1024
+	columnarMaxTopNLimit        = 65536
+	columnarParallelMinRows     = 8192
+	columnarDenseMaxSpan        = 262144
+	columnarDenseMergeMin       = 4096
+	columnarPartMergeMinRows    = 1024
+	columnarLocalDenseMaxSlots  = 4096
 )
 
 var (
@@ -57,6 +58,71 @@ func (ps *columnarPredScratch) release() {
 	ps.orMerge = nil
 }
 
+type columnarLocalKeyKind uint8
+
+const (
+	localKeyAllNull columnarLocalKeyKind = iota
+	localKeyInt64
+	localKeyDictBytes
+	localKeyBool
+)
+
+type columnarLocalKeyDesc struct {
+	kind     columnarLocalKeyKind
+	colSlot  int
+	minVal   int64
+	card     int
+	nullCode int
+	hasNulls bool
+}
+
+type columnarLocalAggBuf struct {
+	counts     []int64
+	sumI64     []int64
+	sumF64     []float64
+	minI64     []int64
+	maxI64     []int64
+	minF64     []float64
+	maxF64     []float64
+	hasExtreme []bool
+}
+
+func (ab *columnarLocalAggBuf) release() {
+	ab.counts = nil
+	ab.sumI64 = nil
+	ab.sumF64 = nil
+	ab.minI64 = nil
+	ab.maxI64 = nil
+	ab.minF64 = nil
+	ab.maxF64 = nil
+	ab.hasExtreme = nil
+}
+
+// columnarLocalDenseScratch holds per-worker reusable buffers for per-batch
+// local dense multi-key aggregation (e.g. GROUP BY status, region).
+type columnarLocalDenseScratch struct {
+	keys        []columnarLocalKeyDesc
+	slotBuf     []uint16
+	rowCounts   []int64
+	repRow      []uint16
+	activeSlots []uint16
+	repRows     []uint16
+	opBufs      []columnarLocalAggBuf
+}
+
+func (ld *columnarLocalDenseScratch) release() {
+	ld.keys = nil
+	ld.slotBuf = nil
+	ld.rowCounts = nil
+	ld.repRow = nil
+	ld.activeSlots = nil
+	ld.repRows = nil
+	for i := range ld.opBufs {
+		ld.opBufs[i].release()
+	}
+	ld.opBufs = nil
+}
+
 // fileColumnarWorker holds per-worker reusable scratch for parallel columnar
 // scans, aggregations, and top-N heaps so warm executions avoid reallocations.
 type fileColumnarWorker struct {
@@ -66,6 +132,7 @@ type fileColumnarWorker struct {
 	groups      columnarGroupTable
 	dense       columnarDenseTable
 	sparse      columnarSparseTable
+	localDense  columnarLocalDenseScratch
 	topN        columnarTopNHeap
 	aggOps      []columnarAggOp
 	rowsScanned uint64
@@ -80,6 +147,7 @@ func (w *fileColumnarWorker) release() {
 	w.groups.release()
 	w.dense.release()
 	w.sparse.release()
+	w.localDense.release()
 	w.topN.release()
 	w.aggOps = nil
 }
@@ -99,11 +167,13 @@ type fileColumnarScratch struct {
 	groups      columnarGroupTable
 	dense       columnarDenseTable
 	sparse      columnarSparseTable
+	localDense  columnarLocalDenseScratch
 	sparseParts []columnarSparseTable
 	mergeParts  []columnarGroupTable
-	groupOrder  []int
-	partOrder   []uint64
-	topN        columnarTopNHeap
+	groupOrder     []int
+	partOrder      []uint64
+	compactPostBuf []compactPostEntry
+	topN           columnarTopNHeap
 	workers     []fileColumnarWorker
 	cachedNames []string
 	fallbackSeg store.Segment
@@ -126,6 +196,7 @@ func (s *fileColumnarScratch) release() {
 	s.groups.release()
 	s.dense.release()
 	s.sparse.release()
+	s.localDense.release()
 	for i := range s.sparseParts {
 		s.sparseParts[i].release()
 	}
@@ -136,6 +207,7 @@ func (s *fileColumnarScratch) release() {
 	s.mergeParts = nil
 	s.groupOrder = nil
 	s.partOrder = nil
+	s.compactPostBuf = nil
 	s.topN.release()
 	for i := range s.workers {
 		s.workers[i].release()
@@ -193,6 +265,8 @@ func (p *plan) runFileColumnarSourceInto(
 ) error {
 	e.Result.fileData = e.Result.fileData[:0]
 	e.Stats = ExecStats{}
+	e.Workspace.columnarGroupOrdered = false
+	e.Workspace.columnarGroupOrderedPlan = nil
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
 	}
@@ -3598,11 +3672,425 @@ func emitCompactGroupRow(
 	return nil
 }
 
-func (p *plan) materializeDenseGroups(
+type compactPostEntry struct {
+	isNull bool
+	key    int64
+	count  int64
+	sumF64 float64
+	sumI64 int64
+}
+
+func compareOrderedNulls(aNull, bNull bool, dir Direction) int {
+	if aNull && bNull {
+		return 0
+	}
+	if dir >= AscNullsLast {
+		if aNull == (dir == DescNullsFirst) {
+			return -1
+		}
+		return 1
+	}
+	// Asc: NULLs first (-1); Desc: NULLs last (+1).
+	if aNull {
+		if dir == Desc {
+			return 1
+		}
+		return -1
+	}
+	if dir == Desc {
+		return -1
+	}
+	return 1
+}
+
+func applyOrderDir(cmp int, dir Direction) int {
+	if dir == Desc || dir == DescNullsFirst {
+		return -cmp
+	}
+	return cmp
+}
+
+func compareOrderedInt64(a, b int64, dir Direction) int {
+	var cmp int
+	switch {
+	case a < b:
+		cmp = -1
+	case a > b:
+		cmp = 1
+	}
+	return applyOrderDir(cmp, dir)
+}
+
+func compareOrderedFloat64(a, b float64, dir Direction) int {
+	var cmp int
+	switch {
+	case a < b:
+		cmp = -1
+	case a > b:
+		cmp = 1
+	case math.IsNaN(a) && !math.IsNaN(b):
+		cmp = 1
+	case !math.IsNaN(a) && math.IsNaN(b):
+		cmp = -1
+	}
+	return applyOrderDir(cmp, dir)
+}
+
+// compareOrderedRatioI64 compares sumA/cntA vs sumB/cntB (cntA>0, cntB>0) with
+// exact 128-bit signed cross-multiplication.
+func compareOrderedRatioI64(sumA, cntA, sumB, cntB int64, dir Direction) int {
+	var cmp int
+	switch {
+	case sumA < 0 && sumB >= 0:
+		cmp = -1
+	case sumA >= 0 && sumB < 0:
+		cmp = 1
+	case sumA >= 0:
+		hiA, loA := bits.Mul64(uint64(sumA), uint64(cntB))
+		hiB, loB := bits.Mul64(uint64(sumB), uint64(cntA))
+		switch {
+		case hiA < hiB || (hiA == hiB && loA < loB):
+			cmp = -1
+		case hiA > hiB || (hiA == hiB && loA > loB):
+			cmp = 1
+		}
+	default:
+		hiA, loA := bits.Mul64(absUint64(sumA), uint64(cntB))
+		hiB, loB := bits.Mul64(absUint64(sumB), uint64(cntA))
+		switch {
+		case hiA > hiB || (hiA == hiB && loA > loB):
+			cmp = -1
+		case hiA < hiB || (hiA == hiB && loA < loB):
+			cmp = 1
+		}
+	}
+	return applyOrderDir(cmp, dir)
+}
+
+func compareCompactPostEntry(
+	a, b *compactPostEntry,
+	cols []planColumn,
+	valSlot int,
+	kind columnarCompactKind,
+	order []planGroupPostOrder,
+) int {
+	for _, ord := range order {
+		pc := cols[ord.colIdx]
+		var c int
+		switch pc.agg {
+		case aggNone:
+			if a.isNull || b.isNull {
+				c = compareOrderedNulls(a.isNull, b.isNull, ord.dir)
+			} else {
+				c = compareOrderedInt64(a.key, b.key, ord.dir)
+			}
+		case aggCount:
+			c = compareOrderedInt64(a.count, b.count, ord.dir)
+		case aggSum:
+			if valSlot < 0 || a.count == 0 || b.count == 0 {
+				aNull := valSlot < 0 || a.count == 0
+				bNull := valSlot < 0 || b.count == 0
+				if aNull || bNull {
+					c = compareOrderedNulls(aNull, bNull, ord.dir)
+					break
+				}
+			}
+			switch kind {
+			case compactCountSumF64:
+				c = compareOrderedFloat64(a.sumF64, b.sumF64, ord.dir)
+			case compactCountSumI64:
+				c = compareOrderedInt64(a.sumI64, b.sumI64, ord.dir)
+			}
+		case aggAvg:
+			if valSlot < 0 || a.count == 0 || b.count == 0 {
+				aNull := valSlot < 0 || a.count == 0
+				bNull := valSlot < 0 || b.count == 0
+				if aNull || bNull {
+					c = compareOrderedNulls(aNull, bNull, ord.dir)
+					break
+				}
+			}
+			switch kind {
+			case compactCountSumF64:
+				c = compareOrderedFloat64(a.sumF64/float64(a.count), b.sumF64/float64(b.count), ord.dir)
+			case compactCountSumI64:
+				c = compareOrderedRatioI64(a.sumI64, a.count, b.sumI64, b.count, ord.dir)
+			}
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+// compactHeapPush maintains a bounded max-heap (root is worst in sort order) of
+// at most k entries in buf.
+func compactHeapPush(
+	buf []compactPostEntry,
+	k int,
+	cand compactPostEntry,
+	cols []planColumn,
+	valSlot int,
+	kind columnarCompactKind,
+	order []planGroupPostOrder,
+) []compactPostEntry {
+	if len(buf) < k {
+		idx := len(buf)
+		buf = append(buf, cand)
+		for idx > 0 {
+			parent := (idx - 1) >> 1
+			if compareCompactPostEntry(&buf[idx], &buf[parent], cols, valSlot, kind, order) > 0 {
+				buf[idx], buf[parent] = buf[parent], buf[idx]
+				idx = parent
+			} else {
+				break
+			}
+		}
+		return buf
+	}
+	if compareCompactPostEntry(&cand, &buf[0], cols, valSlot, kind, order) >= 0 {
+		return buf
+	}
+	buf[0] = cand
+	n := len(buf)
+	idx := 0
+	for {
+		left := (idx << 1) + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		if right := left + 1; right < n &&
+			compareCompactPostEntry(&buf[right], &buf[left], cols, valSlot, kind, order) > 0 {
+			worst = right
+		}
+		if compareCompactPostEntry(&buf[worst], &buf[idx], cols, valSlot, kind, order) > 0 {
+			buf[idx], buf[worst] = buf[worst], buf[idx]
+			idx = worst
+		} else {
+			break
+		}
+	}
+	return buf
+}
+
+func applyGroupPostHeaders(r *Result, headers []string) {
+	for ci := 0; ci < len(headers) && ci < len(r.Columns); ci++ {
+		r.Columns[ci].Header = headers[ci]
+	}
+}
+
+func (p *plan) emitCompactPostEntries(
 	e *Exec,
+	entries []compactPostEntry,
+	keyType columnbatch.ColType,
+	keyScale int8,
+	kind columnarCompactKind,
+	valType columnbatch.ColType,
+	valScale int8,
+	valSlot int,
+) error {
+	if len(entries) > 1 {
+		slices.SortFunc(entries, func(a, b compactPostEntry) int {
+			return compareCompactPostEntry(&a, &b, p.columns, valSlot, kind, p.groupPostOrder)
+		})
+	}
+	start := p.groupPostOffset
+	if start > len(entries) {
+		start = len(entries)
+	}
+	end := len(entries)
+	if p.groupPostHasLimit && p.groupPostLimit < end-start {
+		end = start + p.groupPostLimit
+	}
+	outRows := end - start
+	r := &e.Result
+	if err := prepareResult(r, p, outRows); err != nil {
+		return err
+	}
+	applyGroupPostHeaders(r, p.groupPostHeaders)
+	for i := 0; i < outRows; i++ {
+		ent := &entries[start+i]
+		if err := emitCompactGroupRow(
+			r, &e.Workspace, p.columns, valSlot, i,
+			ent.isNull, ent.key, keyType, keyScale,
+			kind, valType, valScale,
+			ent.count, ent.sumF64, ent.sumI64,
+		); err != nil {
+			return err
+		}
+	}
+	r.RowCount = outRows
+	e.Workspace.columnarGroupOrdered = true
+	e.Workspace.columnarGroupOrderedPlan = p
+	return nil
+}
+
+func (p *plan) materializeDenseGroupsPostOrder(
+	e *Exec,
+	sc *fileColumnarScratch,
 	d *columnarDenseTable,
 	valSlot int,
 ) error {
+	if p.groupPostHasLimit && p.groupPostLimit == 0 {
+		r := &e.Result
+		if err := prepareResult(r, p, 0); err != nil {
+			return err
+		}
+		applyGroupPostHeaders(r, p.groupPostHeaders)
+		r.RowCount = 0
+		e.Workspace.columnarGroupOrdered = true
+		e.Workspace.columnarGroupOrderedPlan = p
+		return nil
+	}
+
+	topK := -1
+	if p.groupPostHasLimit && p.groupPostOffset <= columnarMaxTopNLimit && p.groupPostLimit <= columnarMaxTopNLimit-p.groupPostOffset {
+		if k := p.groupPostOffset + p.groupPostLimit; k > 0 {
+			topK = k
+		}
+	}
+
+	buf := sc.compactPostBuf[:0]
+	order := p.groupPostOrder
+	cols := p.columns
+	kind := d.kind
+	base := uint64(d.base)
+
+	if topK > 0 {
+		if cap(buf) < topK {
+			buf = make([]compactPostEntry, 0, topK)
+		}
+		if d.hasNull {
+			buf = compactHeapPush(buf, topK, compactPostEntry{
+				isNull: true,
+				count:  d.nullCount,
+				sumF64: d.nullSumF64,
+				sumI64: d.nullSumI64,
+			}, cols, valSlot, kind, order)
+		}
+		switch kind {
+		case compactCountOnly:
+			for i, c := range d.counts[:d.span] {
+				if c == 0 {
+					continue
+				}
+				buf = compactHeapPush(buf, topK, compactPostEntry{
+					key:   int64(base + uint64(i)),
+					count: c,
+				}, cols, valSlot, kind, order)
+			}
+		case compactCountSumF64:
+			// Fast-reject specialization for ORDER BY SUM(f64) DESC ... LIMIT K
+			// (e.g. group_by_high_card): 99%+ of slots fail one float compare.
+			fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
+				(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+			slots := d.f64Slots[:d.span]
+			if fastSumDesc {
+				for i := range slots {
+					s := slots[i]
+					if s.count == 0 {
+						continue
+					}
+					if len(buf) == topK && buf[0].count > 0 && s.sumF64 < buf[0].sumF64 {
+						continue
+					}
+					buf = compactHeapPush(buf, topK, compactPostEntry{
+						key:    int64(base + uint64(i)),
+						count:  s.count,
+						sumF64: s.sumF64,
+					}, cols, valSlot, kind, order)
+				}
+			} else {
+				for i := range slots {
+					s := slots[i]
+					if s.count == 0 {
+						continue
+					}
+					buf = compactHeapPush(buf, topK, compactPostEntry{
+						key:    int64(base + uint64(i)),
+						count:  s.count,
+						sumF64: s.sumF64,
+					}, cols, valSlot, kind, order)
+				}
+			}
+		case compactCountSumI64:
+			fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
+				(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+			slots := d.i64Slots[:d.span]
+			if fastSumDesc {
+				for i := range slots {
+					s := slots[i]
+					if s.count == 0 {
+						continue
+					}
+					if len(buf) == topK && buf[0].count > 0 && s.sumI64 < buf[0].sumI64 {
+						continue
+					}
+					buf = compactHeapPush(buf, topK, compactPostEntry{
+						key:    int64(base + uint64(i)),
+						count:  s.count,
+						sumI64: s.sumI64,
+					}, cols, valSlot, kind, order)
+				}
+			} else {
+				for i := range slots {
+					s := slots[i]
+					if s.count == 0 {
+						continue
+					}
+					buf = compactHeapPush(buf, topK, compactPostEntry{
+						key:    int64(base + uint64(i)),
+						count:  s.count,
+						sumI64: s.sumI64,
+					}, cols, valSlot, kind, order)
+				}
+			}
+		}
+	} else {
+		if d.hasNull {
+			buf = append(buf, compactPostEntry{
+				isNull: true,
+				count:  d.nullCount,
+				sumF64: d.nullSumF64,
+				sumI64: d.nullSumI64,
+			})
+		}
+		switch kind {
+		case compactCountOnly:
+			for i, c := range d.counts[:d.span] {
+				if c > 0 {
+					buf = append(buf, compactPostEntry{key: int64(base + uint64(i)), count: c})
+				}
+			}
+		case compactCountSumF64:
+			for i, s := range d.f64Slots[:d.span] {
+				if s.count > 0 {
+					buf = append(buf, compactPostEntry{key: int64(base + uint64(i)), count: s.count, sumF64: s.sumF64})
+				}
+			}
+		case compactCountSumI64:
+			for i, s := range d.i64Slots[:d.span] {
+				if s.count > 0 {
+					buf = append(buf, compactPostEntry{key: int64(base + uint64(i)), count: s.count, sumI64: s.sumI64})
+				}
+			}
+		}
+	}
+	sc.compactPostBuf = buf
+	return p.emitCompactPostEntries(e, buf, d.keyType, d.keyScale, kind, d.valType, d.valScale, valSlot)
+}
+
+func (p *plan) materializeDenseGroups(
+	e *Exec,
+	sc *fileColumnarScratch,
+	d *columnarDenseTable,
+	valSlot int,
+) error {
+	if len(p.groupPostOrder) > 0 {
+		return p.materializeDenseGroupsPostOrder(e, sc, d, valSlot)
+	}
 	// Count total occupied groups.
 	totalGroups := 0
 	if d.hasNull {
@@ -3717,6 +4205,128 @@ func (p *plan) materializeDenseGroups(
 	return nil
 }
 
+func (p *plan) materializeSparsePartsPostOrder(
+	e *Exec,
+	sc *fileColumnarScratch,
+	parts []columnarSparseTable,
+	kind columnarCompactKind,
+	keyType columnbatch.ColType,
+	keyScale int8,
+	valType columnbatch.ColType,
+	valScale int8,
+	hasNull bool,
+	nullCount int64,
+	nullSumF64 float64,
+	nullSumI64 int64,
+	valSlot int,
+) error {
+	if p.groupPostHasLimit && p.groupPostLimit == 0 {
+		r := &e.Result
+		if err := prepareResult(r, p, 0); err != nil {
+			return err
+		}
+		applyGroupPostHeaders(r, p.groupPostHeaders)
+		r.RowCount = 0
+		e.Workspace.columnarGroupOrdered = true
+		e.Workspace.columnarGroupOrderedPlan = p
+		return nil
+	}
+
+	topK := -1
+	if p.groupPostHasLimit && p.groupPostOffset <= columnarMaxTopNLimit && p.groupPostLimit <= columnarMaxTopNLimit-p.groupPostOffset {
+		if k := p.groupPostOffset + p.groupPostLimit; k > 0 {
+			topK = k
+		}
+	}
+
+	buf := sc.compactPostBuf[:0]
+	order := p.groupPostOrder
+	cols := p.columns
+	if topK > 0 {
+		if cap(buf) < topK {
+			buf = make([]compactPostEntry, 0, topK)
+		}
+		if hasNull {
+			buf = compactHeapPush(buf, topK, compactPostEntry{
+				isNull: true,
+				count:  nullCount,
+				sumF64: nullSumF64,
+				sumI64: nullSumI64,
+			}, cols, valSlot, kind, order)
+		}
+		for pi := range parts {
+			pt := &parts[pi]
+			switch kind {
+			case compactCountOnly:
+				for _, s := range pt.countSlots {
+					if s.count == 0 {
+						continue
+					}
+					buf = compactHeapPush(buf, topK, compactPostEntry{key: s.key, count: s.count}, cols, valSlot, kind, order)
+				}
+			case compactCountSumF64:
+				fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
+					(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+				for _, s := range pt.f64Slots {
+					if s.count == 0 {
+						continue
+					}
+					if fastSumDesc && len(buf) == topK && buf[0].count > 0 && s.sumF64 < buf[0].sumF64 {
+						continue
+					}
+					buf = compactHeapPush(buf, topK, compactPostEntry{key: s.key, count: s.count, sumF64: s.sumF64}, cols, valSlot, kind, order)
+				}
+			case compactCountSumI64:
+				fastSumDesc := valSlot >= 0 && cols[order[0].colIdx].agg == aggSum &&
+					(order[0].dir == Desc || order[0].dir == DescNullsFirst)
+				for _, s := range pt.i64Slots {
+					if s.count == 0 {
+						continue
+					}
+					if fastSumDesc && len(buf) == topK && buf[0].count > 0 && s.sumI64 < buf[0].sumI64 {
+						continue
+					}
+					buf = compactHeapPush(buf, topK, compactPostEntry{key: s.key, count: s.count, sumI64: s.sumI64}, cols, valSlot, kind, order)
+				}
+			}
+		}
+	} else {
+		if hasNull {
+			buf = append(buf, compactPostEntry{
+				isNull: true,
+				count:  nullCount,
+				sumF64: nullSumF64,
+				sumI64: nullSumI64,
+			})
+		}
+		for pi := range parts {
+			pt := &parts[pi]
+			switch kind {
+			case compactCountOnly:
+				for _, s := range pt.countSlots {
+					if s.count > 0 {
+						buf = append(buf, compactPostEntry{key: s.key, count: s.count})
+					}
+				}
+			case compactCountSumF64:
+				for _, s := range pt.f64Slots {
+					if s.count > 0 {
+						buf = append(buf, compactPostEntry{key: s.key, count: s.count, sumF64: s.sumF64})
+					}
+				}
+			case compactCountSumI64:
+				for _, s := range pt.i64Slots {
+					if s.count > 0 {
+						buf = append(buf, compactPostEntry{key: s.key, count: s.count, sumI64: s.sumI64})
+					}
+				}
+			}
+		}
+	}
+	sc.compactPostBuf = buf
+	return p.emitCompactPostEntries(e, buf, keyType, keyScale, kind, valType, valScale, valSlot)
+}
+
 func (p *plan) materializeSparseParts(
 	e *Exec,
 	sc *fileColumnarScratch,
@@ -3732,6 +4342,9 @@ func (p *plan) materializeSparseParts(
 	nullSumI64 int64,
 	valSlot int,
 ) error {
+	if len(p.groupPostOrder) > 0 {
+		return p.materializeSparsePartsPostOrder(e, sc, parts, kind, keyType, keyScale, valType, valScale, hasNull, nullCount, nullSumF64, nullSumI64, valSlot)
+	}
 	totalGroups := 0
 	if hasNull {
 		totalGroups++
@@ -4243,11 +4856,275 @@ func mergeCompactWorkersPartitioned(
 	return parts, hasNull, nullCount, nullSumF64, nullSumI64, true
 }
 
+func compareColumnarAggState(a, b *columnarAggState, dir Direction) (int, bool) {
+	switch a.kind {
+	case aggCount:
+		return compareOrderedInt64(a.count, b.count, dir), true
+	case aggSum:
+		if a.count == 0 || b.count == 0 {
+			return compareOrderedNulls(a.count == 0, b.count == 0, dir), true
+		}
+		if a.colType != b.colType || a.scale != b.scale {
+			return 0, false
+		}
+		switch a.colType {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			return compareOrderedInt64(a.sumI64, b.sumI64, dir), true
+		case columnbatch.TypeFloat64:
+			return compareOrderedFloat64(a.sumF64, b.sumF64, dir), true
+		default:
+			return 0, false
+		}
+	case aggAvg:
+		if a.count == 0 || b.count == 0 {
+			return compareOrderedNulls(a.count == 0, b.count == 0, dir), true
+		}
+		if a.colType != b.colType || a.scale != b.scale {
+			return 0, false
+		}
+		switch a.colType {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			return compareOrderedRatioI64(a.sumI64, a.count, b.sumI64, b.count, dir), true
+		case columnbatch.TypeFloat64:
+			return compareOrderedFloat64(a.sumF64/float64(a.count), b.sumF64/float64(b.count), dir), true
+		default:
+			return 0, false
+		}
+	case aggMin:
+		if !a.hasExtreme || !b.hasExtreme {
+			return compareOrderedNulls(!a.hasExtreme, !b.hasExtreme, dir), true
+		}
+		if a.colType != b.colType || a.scale != b.scale {
+			return 0, false
+		}
+		switch a.colType {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			return compareOrderedInt64(a.minI64, b.minI64, dir), true
+		case columnbatch.TypeFloat64:
+			return compareOrderedFloat64(a.minF64, b.minF64, dir), true
+		default:
+			return 0, false
+		}
+	case aggMax:
+		if !a.hasExtreme || !b.hasExtreme {
+			return compareOrderedNulls(!a.hasExtreme, !b.hasExtreme, dir), true
+		}
+		if a.colType != b.colType || a.scale != b.scale {
+			return 0, false
+		}
+		switch a.colType {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			return compareOrderedInt64(a.maxI64, b.maxI64, dir), true
+		case columnbatch.TypeFloat64:
+			return compareOrderedFloat64(a.maxF64, b.maxF64, dir), true
+		default:
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+}
+
+func compareGroupPartPostOrder(
+	pa *columnarGroupTable, ea *columnarGroupEntry,
+	pb *columnarGroupTable, eb *columnarGroupEntry,
+	cols []planColumn,
+	order []planGroupPostOrder,
+) (int, bool) {
+	for _, ord := range order {
+		pc := cols[ord.colIdx]
+		if pc.agg == aggNone && pc.slot >= 0 {
+			ka := &pa.keys[ea.keyStart+pc.slot]
+			kb := &pb.keys[eb.keyStart+pc.slot]
+			if !ka.isNull && !kb.isNull && (ka.typ != kb.typ || ka.scale != kb.scale) {
+				return 0, false
+			}
+			if c := compareColumnarKeyVal(ka, kb, pa.arena, pb.arena, ord.dir); c != 0 {
+				return c, true
+			}
+		} else {
+			c, ok := compareColumnarAggState(&pa.aggs[ea.aggStart+ord.colIdx], &pb.aggs[eb.aggStart+ord.colIdx], ord.dir)
+			if !ok {
+				return 0, false
+			}
+			if c != 0 {
+				return c, true
+			}
+		}
+	}
+	return 0, true
+}
+
+func (p *plan) materializeGroupPartsPostOrder(
+	e *Exec,
+	sc *fileColumnarScratch,
+	parts []columnarGroupTable,
+) (bool, error) {
+	if p.groupPostHasLimit && p.groupPostLimit == 0 {
+		r := &e.Result
+		if err := prepareResult(r, p, 0); err != nil {
+			return true, err
+		}
+		applyGroupPostHeaders(r, p.groupPostHeaders)
+		r.RowCount = 0
+		e.Workspace.columnarGroupOrdered = true
+		e.Workspace.columnarGroupOrderedPlan = p
+		return true, nil
+	}
+
+	totalGroups := 0
+	for pi := range parts {
+		totalGroups += len(parts[pi].entries)
+	}
+	if totalGroups == 0 {
+		r := &e.Result
+		if err := prepareResult(r, p, 0); err != nil {
+			return true, err
+		}
+		applyGroupPostHeaders(r, p.groupPostHeaders)
+		r.RowCount = 0
+		e.Workspace.columnarGroupOrdered = true
+		e.Workspace.columnarGroupOrderedPlan = p
+		return true, nil
+	}
+
+	// Verify homogeneous comparable types across all entries before sorting.
+	cmpOK := true
+	cmpRefs := func(a, b uint64) int {
+		pa, eaIdx := &parts[int(a>>32)], int(uint32(a))
+		pb, ebIdx := &parts[int(b>>32)], int(uint32(b))
+		c, ok := compareGroupPartPostOrder(pa, &pa.entries[eaIdx], pb, &pb.entries[ebIdx], p.columns, p.groupPostOrder)
+		if !ok {
+			cmpOK = false
+			return 0
+		}
+		return c
+	}
+
+	order := sc.partOrder[:0]
+	topK := -1
+	if p.groupPostHasLimit && p.groupPostOffset <= columnarMaxTopNLimit && p.groupPostLimit <= columnarMaxTopNLimit-p.groupPostOffset {
+		if k := p.groupPostOffset + p.groupPostLimit; k > 0 && k < totalGroups {
+			topK = k
+		}
+	}
+
+	if topK > 0 {
+		if cap(order) < topK {
+			order = make([]uint64, 0, topK)
+		}
+		for pi := range parts {
+			pHigh := uint64(pi) << 32
+			for ei := range parts[pi].entries {
+				ref := pHigh | uint64(ei)
+				if len(order) < topK {
+					idx := len(order)
+					order = append(order, ref)
+					for idx > 0 {
+						parent := (idx - 1) >> 1
+						if cmpRefs(order[idx], order[parent]) > 0 {
+							order[idx], order[parent] = order[parent], order[idx]
+							idx = parent
+						} else {
+							break
+						}
+					}
+				} else if cmpRefs(ref, order[0]) < 0 {
+					order[0] = ref
+					n := len(order)
+					idx := 0
+					for {
+						left := (idx << 1) + 1
+						if left >= n {
+							break
+						}
+						worst := left
+						if right := left + 1; right < n && cmpRefs(order[right], order[left]) > 0 {
+							worst = right
+						}
+						if cmpRefs(order[worst], order[idx]) > 0 {
+							order[idx], order[worst] = order[worst], order[idx]
+							idx = worst
+						} else {
+							break
+						}
+					}
+				}
+				if !cmpOK {
+					sc.partOrder = order
+					return false, nil
+				}
+			}
+		}
+	} else {
+		if cap(order) < totalGroups {
+			order = make([]uint64, 0, totalGroups)
+		}
+		for pi := range parts {
+			pHigh := uint64(pi) << 32
+			for ei := range parts[pi].entries {
+				order = append(order, pHigh|uint64(ei))
+			}
+		}
+	}
+	sc.partOrder = order
+
+	if len(order) > 1 {
+		slices.SortFunc(order, cmpRefs)
+		if !cmpOK {
+			return false, nil
+		}
+	}
+
+	start := p.groupPostOffset
+	if start > len(order) {
+		start = len(order)
+	}
+	end := len(order)
+	if p.groupPostHasLimit && p.groupPostLimit < end-start {
+		end = start + p.groupPostLimit
+	}
+	outRows := end - start
+	r := &e.Result
+	if err := prepareResult(r, p, outRows); err != nil {
+		return true, err
+	}
+	applyGroupPostHeaders(r, p.groupPostHeaders)
+	for rowOut := 0; rowOut < outRows; rowOut++ {
+		ref := order[start+rowOut]
+		pt := &parts[int(ref>>32)]
+		entry := &pt.entries[int(uint32(ref))]
+		for ci, pc := range p.columns {
+			if pc.agg == aggNone && pc.slot >= 0 {
+				kv := &pt.keys[entry.keyStart+pc.slot]
+				r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(kv, pt.arena, r)
+			} else {
+				cell, err := finalizeColumnarAggCell(&pt.aggs[entry.aggStart+ci], &e.Workspace, r)
+				if err != nil {
+					return true, err
+				}
+				r.Columns[ci].Cells[rowOut] = cell
+			}
+		}
+	}
+	r.RowCount = outRows
+	e.Workspace.columnarGroupOrdered = true
+	e.Workspace.columnarGroupOrderedPlan = p
+	return true, nil
+}
+
 func (p *plan) materializeGroupParts(
 	e *Exec,
 	sc *fileColumnarScratch,
 	parts []columnarGroupTable,
 ) error {
+	if len(p.groupPostOrder) > 0 {
+		if handled, err := p.materializeGroupPartsPostOrder(e, sc, parts); err != nil {
+			return err
+		} else if handled {
+			return nil
+		}
+	}
 	totalGroups := 0
 	for pi := range parts {
 		totalGroups += len(parts[pi].entries)
@@ -4343,6 +5220,661 @@ func (p *plan) materializeGroupParts(
 	return nil
 }
 
+func absUint64(v int64) uint64 {
+	if v >= 0 {
+		return uint64(v)
+	}
+	return uint64(-(v + 1)) + 1
+}
+
+func (p *plan) tryAccumulateLocalDenseBatch(
+	b *columnbatch.Batch,
+	sc *fileColumnarScratch,
+	groups *columnarGroupTable,
+	ld *columnarLocalDenseScratch,
+	hashes *[]uint64,
+	ops []columnarAggOp,
+	sel []uint16,
+	filtered bool,
+	active int,
+) (bool, error) {
+	if active == 0 {
+		return true, nil
+	}
+	numKeys := len(p.groupCols)
+	if numKeys == 0 {
+		return false, nil
+	}
+	var selForMinMax []uint16
+	if filtered {
+		selForMinMax = sel
+	}
+
+	keys := ld.keys[:0]
+	totalSlots := 1
+	for _, vc := range p.groupCols {
+		slot := sc.valToBatch[vc]
+		if slot < 0 {
+			keys = append(keys, columnarLocalKeyDesc{
+				kind:    localKeyAllNull,
+				colSlot: -1,
+				card:    1,
+			})
+			continue
+		}
+		col := &b.Cols[slot]
+		var kd columnarLocalKeyDesc
+		kd.colSlot = slot
+		switch col.Type {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			mn, mx, nonNull := columnbatch.MinMaxInt64(col, selForMinMax)
+			if nonNull == 0 {
+				kd.kind = localKeyAllNull
+				kd.card = 1
+			} else {
+				spanU64 := uint64(mx) - uint64(mn)
+				if spanU64 >= columnarLocalDenseMaxSlots {
+					return false, nil
+				}
+				span := int(spanU64) + 1
+				kd.kind = localKeyInt64
+				kd.minVal = mn
+				kd.hasNulls = col.HasNulls()
+				if kd.hasNulls {
+					kd.nullCode = span
+					kd.card = span + 1
+				} else {
+					kd.card = span
+				}
+			}
+		case columnbatch.TypeBytes:
+			if !col.HasDict() || len(col.DictRefs) > columnarLocalDenseMaxSlots {
+				return false, nil
+			}
+			dictN := len(col.DictRefs)
+			kd.kind = localKeyDictBytes
+			kd.hasNulls = col.HasNulls()
+			if kd.hasNulls {
+				kd.nullCode = dictN
+				kd.card = dictN + 1
+			} else {
+				kd.card = dictN
+			}
+		case columnbatch.TypeBool:
+			kd.kind = localKeyBool
+			kd.hasNulls = col.HasNulls()
+			if kd.hasNulls {
+				kd.nullCode = 2
+				kd.card = 3
+			} else {
+				kd.card = 2
+			}
+		default:
+			return false, nil
+		}
+		if kd.card <= 0 || totalSlots > columnarLocalDenseMaxSlots/kd.card {
+			return false, nil
+		}
+		totalSlots *= kd.card
+		keys = append(keys, kd)
+	}
+	ld.keys = keys
+	if totalSlots > active && totalSlots > 256 {
+		return false, nil
+	}
+
+	// Ensure per-row slot buffer and per-slot rowCounts/repRow.
+	if cap(ld.slotBuf) < active {
+		ld.slotBuf = make([]uint16, active)
+	} else {
+		ld.slotBuf = ld.slotBuf[:active]
+	}
+	slotBuf := ld.slotBuf
+
+	// Fast specialization for 2 non-null unfiltered keys (e.g. GROUP BY status, region).
+	fast2 := false
+	if numKeys == 2 && !filtered && !keys[0].hasNulls && !keys[1].hasNulls {
+		k0, k1 := keys[0], keys[1]
+		stride1 := uint16(k1.card)
+		switch {
+		case k0.kind == localKeyInt64 && k1.kind == localKeyDictBytes:
+			i64 := b.Cols[k0.colSlot].I64[:active]
+			codes := b.Cols[k1.colSlot].DictCodes[:active]
+			min0 := k0.minVal
+			for i := 0; i < active; i++ {
+				slotBuf[i] = uint16(i64[i]-min0)*stride1 + uint16(codes[i])
+			}
+			fast2 = true
+		case k0.kind == localKeyDictBytes && k1.kind == localKeyInt64:
+			codes := b.Cols[k0.colSlot].DictCodes[:active]
+			i64 := b.Cols[k1.colSlot].I64[:active]
+			min1 := k1.minVal
+			for i := 0; i < active; i++ {
+				slotBuf[i] = uint16(codes[i])*stride1 + uint16(i64[i]-min1)
+			}
+			fast2 = true
+		case k0.kind == localKeyInt64 && k1.kind == localKeyInt64:
+			i64a := b.Cols[k0.colSlot].I64[:active]
+			i64b := b.Cols[k1.colSlot].I64[:active]
+			min0, min1 := k0.minVal, k1.minVal
+			for i := 0; i < active; i++ {
+				slotBuf[i] = uint16(i64a[i]-min0)*stride1 + uint16(i64b[i]-min1)
+			}
+			fast2 = true
+		case k0.kind == localKeyDictBytes && k1.kind == localKeyDictBytes:
+			c0 := b.Cols[k0.colSlot].DictCodes[:active]
+			c1 := b.Cols[k1.colSlot].DictCodes[:active]
+			for i := 0; i < active; i++ {
+				slotBuf[i] = uint16(c0[i])*stride1 + uint16(c1[i])
+			}
+			fast2 = true
+		}
+	}
+
+	if !fast2 {
+		clear(slotBuf)
+		for ki := range keys {
+			kd := &keys[ki]
+			card := uint16(kd.card)
+			if kd.kind == localKeyAllNull {
+				continue
+			}
+			col := &b.Cols[kd.colSlot]
+			switch kd.kind {
+			case localKeyInt64:
+				i64 := col.I64
+				minV := kd.minVal
+				nullCode := uint16(kd.nullCode)
+				if !filtered {
+					if !kd.hasNulls {
+						if ki == 0 {
+							for i := 0; i < active; i++ {
+								slotBuf[i] = uint16(i64[i] - minV)
+							}
+						} else {
+							for i := 0; i < active; i++ {
+								slotBuf[i] = slotBuf[i]*card + uint16(i64[i]-minV)
+							}
+						}
+					} else {
+						for i := 0; i < active; i++ {
+							var c uint16
+							if col.IsNull(i) {
+								c = nullCode
+							} else {
+								c = uint16(i64[i] - minV)
+							}
+							slotBuf[i] = slotBuf[i]*card + c
+						}
+					}
+				} else {
+					for i, r := range sel {
+						row := int(r)
+						var c uint16
+						if kd.hasNulls && col.IsNull(row) {
+							c = nullCode
+						} else {
+							c = uint16(i64[row] - minV)
+						}
+						slotBuf[i] = slotBuf[i]*card + c
+					}
+				}
+			case localKeyDictBytes:
+				codes := col.DictCodes
+				nullCode := uint16(kd.nullCode)
+				if !filtered {
+					if !kd.hasNulls {
+						if ki == 0 {
+							for i := 0; i < active; i++ {
+								slotBuf[i] = uint16(codes[i])
+							}
+						} else {
+							for i := 0; i < active; i++ {
+								slotBuf[i] = slotBuf[i]*card + uint16(codes[i])
+							}
+						}
+					} else {
+						for i := 0; i < active; i++ {
+							var c uint16
+							if col.IsNull(i) {
+								c = nullCode
+							} else {
+								c = uint16(codes[i])
+							}
+							slotBuf[i] = slotBuf[i]*card + c
+						}
+					}
+				} else {
+					for i, r := range sel {
+						row := int(r)
+						var c uint16
+						if kd.hasNulls && col.IsNull(row) {
+							c = nullCode
+						} else {
+							c = uint16(codes[row])
+						}
+						slotBuf[i] = slotBuf[i]*card + c
+					}
+				}
+			case localKeyBool:
+				nullCode := uint16(kd.nullCode)
+				for i := 0; i < active; i++ {
+					row := i
+					if filtered {
+						row = int(sel[i])
+					}
+					var c uint16
+					if kd.hasNulls && col.IsNull(row) {
+						c = nullCode
+					} else if col.Bool(row) {
+						c = 1
+					}
+					slotBuf[i] = slotBuf[i]*card + c
+				}
+			}
+		}
+	}
+
+	if cap(ld.rowCounts) < totalSlots {
+		ld.rowCounts = make([]int64, totalSlots)
+	} else {
+		ld.rowCounts = ld.rowCounts[:totalSlots]
+		clear(ld.rowCounts)
+	}
+	if cap(ld.repRow) < totalSlots {
+		ld.repRow = make([]uint16, totalSlots)
+	} else {
+		ld.repRow = ld.repRow[:totalSlots]
+	}
+	rowCounts := ld.rowCounts
+	repRow := ld.repRow
+	if !filtered {
+		for i := 0; i < active; i++ {
+			s := slotBuf[i]
+			rowCounts[s]++
+			repRow[s] = uint16(i)
+		}
+	} else {
+		for i, r := range sel {
+			s := slotBuf[i]
+			rowCounts[s]++
+			repRow[s] = r
+		}
+	}
+
+	if cap(ld.opBufs) < len(ops) {
+		old := ld.opBufs
+		ld.opBufs = make([]columnarLocalAggBuf, len(ops))
+		copy(ld.opBufs, old)
+	} else {
+		ld.opBufs = ld.opBufs[:len(ops)]
+	}
+
+	for oi := range ops {
+		op := &ops[oi]
+		ab := &ld.opBufs[oi]
+		switch op.code {
+		case aggOpCountStar:
+			// Already accumulated in rowCounts.
+		case aggOpCountCol:
+			col := &b.Cols[op.colSlot]
+			if !col.HasNulls() {
+				continue
+			}
+			if cap(ab.counts) < totalSlots {
+				ab.counts = make([]int64, totalSlots)
+			} else {
+				ab.counts = ab.counts[:totalSlots]
+				clear(ab.counts)
+			}
+			counts := ab.counts
+			if !filtered {
+				for i := 0; i < active; i++ {
+					if !col.IsNull(i) {
+						counts[slotBuf[i]]++
+					}
+				}
+			} else {
+				for i, r := range sel {
+					if !col.IsNull(int(r)) {
+						counts[slotBuf[i]]++
+					}
+				}
+			}
+		case aggOpSumF64:
+			col := &b.Cols[op.colSlot]
+			if cap(ab.sumF64) < totalSlots {
+				ab.sumF64 = make([]float64, totalSlots)
+			} else {
+				ab.sumF64 = ab.sumF64[:totalSlots]
+				clear(ab.sumF64)
+			}
+			sumF64 := ab.sumF64
+			f64 := col.F64
+			if !col.HasNulls() {
+				if !filtered {
+					f64 = f64[:active]
+					for i := 0; i < active; i++ {
+						sumF64[slotBuf[i]] += f64[i]
+					}
+				} else {
+					for i, r := range sel {
+						sumF64[slotBuf[i]] += f64[r]
+					}
+				}
+			} else {
+				if cap(ab.counts) < totalSlots {
+					ab.counts = make([]int64, totalSlots)
+				} else {
+					ab.counts = ab.counts[:totalSlots]
+					clear(ab.counts)
+				}
+				counts := ab.counts
+				if !filtered {
+					for i := 0; i < active; i++ {
+						if !col.IsNull(i) {
+							s := slotBuf[i]
+							sumF64[s] += f64[i]
+							counts[s]++
+						}
+					}
+				} else {
+					for i, r := range sel {
+						row := int(r)
+						if !col.IsNull(row) {
+							s := slotBuf[i]
+							sumF64[s] += f64[row]
+							counts[s]++
+						}
+					}
+				}
+			}
+		case aggOpSumI64:
+			col := &b.Cols[op.colSlot]
+			if cap(ab.sumI64) < totalSlots {
+				ab.sumI64 = make([]int64, totalSlots)
+			} else {
+				ab.sumI64 = ab.sumI64[:totalSlots]
+				clear(ab.sumI64)
+			}
+			sumI64 := ab.sumI64
+			i64 := col.I64
+			mn, mx, _ := columnbatch.MinMaxInt64(col, selForMinMax)
+			maxAbs := absUint64(mn)
+			if a := absUint64(mx); a > maxAbs {
+				maxAbs = a
+			}
+			safeNoOverflow := maxAbs <= uint64(math.MaxInt64)/uint64(active)
+			if !col.HasNulls() {
+				if safeNoOverflow {
+					if !filtered {
+						i64 = i64[:active]
+						for i := 0; i < active; i++ {
+							sumI64[slotBuf[i]] += i64[i]
+						}
+					} else {
+						for i, r := range sel {
+							sumI64[slotBuf[i]] += i64[r]
+						}
+					}
+				} else {
+					for i := 0; i < active; i++ {
+						row := i
+						if filtered {
+							row = int(sel[i])
+						}
+						s := slotBuf[i]
+						next, ok := checkedAddInt64(sumI64[s], i64[row])
+						if !ok {
+							return true, errColumnarNeedFallback
+						}
+						sumI64[s] = next
+					}
+				}
+			} else {
+				if cap(ab.counts) < totalSlots {
+					ab.counts = make([]int64, totalSlots)
+				} else {
+					ab.counts = ab.counts[:totalSlots]
+					clear(ab.counts)
+				}
+				counts := ab.counts
+				for i := 0; i < active; i++ {
+					row := i
+					if filtered {
+						row = int(sel[i])
+					}
+					if col.IsNull(row) {
+						continue
+					}
+					s := slotBuf[i]
+					if safeNoOverflow {
+						sumI64[s] += i64[row]
+					} else {
+						next, ok := checkedAddInt64(sumI64[s], i64[row])
+						if !ok {
+							return true, errColumnarNeedFallback
+						}
+						sumI64[s] = next
+					}
+					counts[s]++
+				}
+			}
+		case aggOpMinMaxI64:
+			col := &b.Cols[op.colSlot]
+			if cap(ab.minI64) < totalSlots {
+				ab.minI64 = make([]int64, totalSlots)
+				ab.maxI64 = make([]int64, totalSlots)
+				ab.hasExtreme = make([]bool, totalSlots)
+				ab.counts = make([]int64, totalSlots)
+			} else {
+				ab.minI64 = ab.minI64[:totalSlots]
+				ab.maxI64 = ab.maxI64[:totalSlots]
+				ab.hasExtreme = ab.hasExtreme[:totalSlots]
+				ab.counts = ab.counts[:totalSlots]
+				clear(ab.hasExtreme)
+				clear(ab.counts)
+			}
+			minI64, maxI64, hasExt, counts := ab.minI64, ab.maxI64, ab.hasExtreme, ab.counts
+			i64 := col.I64
+			hasNulls := col.HasNulls()
+			for i := 0; i < active; i++ {
+				row := i
+				if filtered {
+					row = int(sel[i])
+				}
+				if hasNulls && col.IsNull(row) {
+					continue
+				}
+				s := slotBuf[i]
+				v := i64[row]
+				if !hasExt[s] {
+					minI64[s] = v
+					maxI64[s] = v
+					hasExt[s] = true
+				} else {
+					if v < minI64[s] {
+						minI64[s] = v
+					}
+					if v > maxI64[s] {
+						maxI64[s] = v
+					}
+				}
+				counts[s]++
+			}
+		case aggOpMinMaxF64:
+			col := &b.Cols[op.colSlot]
+			if cap(ab.minF64) < totalSlots {
+				ab.minF64 = make([]float64, totalSlots)
+				ab.maxF64 = make([]float64, totalSlots)
+				ab.hasExtreme = make([]bool, totalSlots)
+				ab.counts = make([]int64, totalSlots)
+			} else {
+				ab.minF64 = ab.minF64[:totalSlots]
+				ab.maxF64 = ab.maxF64[:totalSlots]
+				ab.hasExtreme = ab.hasExtreme[:totalSlots]
+				ab.counts = ab.counts[:totalSlots]
+				clear(ab.hasExtreme)
+				clear(ab.counts)
+			}
+			minF64, maxF64, hasExt, counts := ab.minF64, ab.maxF64, ab.hasExtreme, ab.counts
+			f64 := col.F64
+			hasNulls := col.HasNulls()
+			for i := 0; i < active; i++ {
+				row := i
+				if filtered {
+					row = int(sel[i])
+				}
+				if hasNulls && col.IsNull(row) {
+					continue
+				}
+				s := slotBuf[i]
+				v := f64[row]
+				if !hasExt[s] {
+					minF64[s] = v
+					maxF64[s] = v
+					hasExt[s] = true
+				} else {
+					if v < minF64[s] {
+						minF64[s] = v
+					}
+					if v > maxF64[s] {
+						maxF64[s] = v
+					}
+				}
+				counts[s]++
+			}
+		}
+	}
+
+	// Batch-end merge: hash and merge ONLY the active dense slots (e.g. 64 instead of 16,384).
+	activeSlots := ld.activeSlots[:0]
+	repRows := ld.repRows[:0]
+	for s := 0; s < totalSlots; s++ {
+		if rowCounts[s] > 0 {
+			activeSlots = append(activeSlots, uint16(s))
+			repRows = append(repRows, repRow[s])
+		}
+	}
+	ld.activeSlots = activeSlots
+	ld.repRows = repRows
+	if len(activeSlots) == 0 {
+		return true, nil
+	}
+
+	h := *hashes
+	if cap(h) < len(repRows) {
+		h = make([]uint64, len(repRows))
+	} else {
+		h = h[:len(repRows)]
+	}
+	clear(h)
+	for _, vc := range p.groupCols {
+		slot := sc.valToBatch[vc]
+		if slot < 0 {
+			continue
+		}
+		h = columnbatch.HashColumn64(&b.Cols[slot], repRows, h)
+	}
+	*hashes = h
+
+	for ai, sU16 := range activeSlots {
+		s := int(sU16)
+		row := int(repRows[ai])
+		gIdx := groups.findOrInsert(h[ai], b, p.groupCols, sc.valToBatch, p.columns, row)
+		aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+		rc := rowCounts[s]
+		for oi := range ops {
+			op := &ops[oi]
+			st := &aggs[op.aggIdx]
+			ab := &ld.opBufs[oi]
+			switch op.code {
+			case aggOpCountStar:
+				st.count += rc
+			case aggOpCountCol:
+				if !b.Cols[op.colSlot].HasNulls() {
+					st.count += rc
+				} else {
+					st.count += ab.counts[s]
+				}
+			case aggOpSumF64:
+				cnt := rc
+				if b.Cols[op.colSlot].HasNulls() {
+					cnt = ab.counts[s]
+				}
+				if cnt > 0 {
+					if st.count > 0 && st.colType != columnbatch.TypeFloat64 {
+						return true, errColumnarNeedFallback
+					}
+					st.colType = columnbatch.TypeFloat64
+					st.sumF64 += ab.sumF64[s]
+					st.count += cnt
+				}
+			case aggOpSumI64:
+				cnt := rc
+				if b.Cols[op.colSlot].HasNulls() {
+					cnt = ab.counts[s]
+				}
+				if cnt > 0 {
+					if st.count > 0 && (st.colType != op.colType || st.scale != op.scale) {
+						return true, errColumnarNeedFallback
+					}
+					st.colType = op.colType
+					st.scale = op.scale
+					next, ok := checkedAddInt64(st.sumI64, ab.sumI64[s])
+					if !ok {
+						return true, errColumnarNeedFallback
+					}
+					st.sumI64 = next
+					st.count += cnt
+				}
+			case aggOpMinMaxI64:
+				if ab.hasExtreme[s] {
+					if st.hasExtreme && (st.colType != op.colType || st.scale != op.scale) {
+						return true, errColumnarNeedFallback
+					}
+					st.colType = op.colType
+					st.scale = op.scale
+					if !st.hasExtreme {
+						st.minI64 = ab.minI64[s]
+						st.maxI64 = ab.maxI64[s]
+						st.hasExtreme = true
+					} else {
+						if ab.minI64[s] < st.minI64 {
+							st.minI64 = ab.minI64[s]
+						}
+						if ab.maxI64[s] > st.maxI64 {
+							st.maxI64 = ab.maxI64[s]
+						}
+					}
+					st.count += ab.counts[s]
+				}
+			case aggOpMinMaxF64:
+				if ab.hasExtreme[s] {
+					if st.hasExtreme && st.colType != columnbatch.TypeFloat64 {
+						return true, errColumnarNeedFallback
+					}
+					st.colType = columnbatch.TypeFloat64
+					if !st.hasExtreme {
+						st.minF64 = ab.minF64[s]
+						st.maxF64 = ab.maxF64[s]
+						st.hasExtreme = true
+					} else {
+						if ab.minF64[s] < st.minF64 {
+							st.minF64 = ab.minF64[s]
+						}
+						if ab.maxF64[s] > st.maxF64 {
+							st.maxF64 = ab.maxF64[s]
+						}
+					}
+					st.count += ab.counts[s]
+				}
+			}
+		}
+	}
+	return true, nil
+}
+
 func (p *plan) runFileColumnarGroupedAgg(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -4361,6 +5893,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 		groups *columnarGroupTable,
 		dense *columnarDenseTable,
 		sparse *columnarSparseTable,
+		ld *columnarLocalDenseScratch,
 		pred *columnarPredScratch,
 		hashes *[]uint64,
 		aggOps *[]columnarAggOp,
@@ -4472,6 +6005,16 @@ func (p *plan) runFileColumnarGroupedAgg(
 			return errColumnarNeedFallback
 		}
 
+		// Per-batch local dense multi-key aggregation for low-cardinality keys
+		// (e.g. GROUP BY status, region with dictionary-encoded TypeBytes):
+		// accumulates all aggregates in L1-resident flat slot arrays and merges
+		// only the active slots into groups once at batch end.
+		if handled, err := p.tryAccumulateLocalDenseBatch(b, sc, groups, ld, hashes, ops, sel, filtered, active); err != nil {
+			return err
+		} else if handled {
+			return nil
+		}
+
 		// Specialized fast path: single non-null int64/decimal group key
 		// (e.g. GROUP BY customer_id with multiple aggregates or MIN/MAX).
 		if len(p.groupCols) == 1 {
@@ -4568,7 +6111,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 			if b.Rows > peakRows {
 				peakRows = b.Rows
 			}
-			return processBatch(b, &sc.groups, &sc.dense, &sc.sparse, &sc.pred, &sc.hashes, &sc.aggOps)
+			return processBatch(b, &sc.groups, &sc.dense, &sc.sparse, &sc.localDense, &sc.pred, &sc.hashes, &sc.aggOps)
 		})
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return false, nil
@@ -4577,7 +6120,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 			return true, scanErr
 		}
 		if (sc.dense.active || sc.dense.hasNull) && !sc.dense.spilled && !sc.sparse.active {
-			if err := p.materializeDenseGroups(e, &sc.dense, compactShape.valBatchSlot); err != nil {
+			if err := p.materializeDenseGroups(e, sc, &sc.dense, compactShape.valBatchSlot); err != nil {
 				return true, err
 			}
 			finishStats()
@@ -4620,7 +6163,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 			if b.Rows > ww.peakRows {
 				ww.peakRows = b.Rows
 			}
-			return processBatch(b, &ww.groups, &ww.dense, &ww.sparse, &ww.pred, &ww.hashes, &ww.aggOps)
+			return processBatch(b, &ww.groups, &ww.dense, &ww.sparse, &ww.localDense, &ww.pred, &ww.hashes, &ww.aggOps)
 		})
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return false, nil
@@ -4702,7 +6245,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 				if !mergeDenseWorkersParallel(&sc.dense, ws, workers, kind, keyType, keyScale, valType, valScale, globalMin, globalSpan) {
 					return false, nil
 				}
-				if err := p.materializeDenseGroups(e, &sc.dense, compactShape.valBatchSlot); err != nil {
+				if err := p.materializeDenseGroups(e, sc, &sc.dense, compactShape.valBatchSlot); err != nil {
 					return true, err
 				}
 				finishStats()
@@ -4794,6 +6337,16 @@ func (p *plan) runFileColumnarGroupedAgg(
 			if !sc.groups.mergeFrom(&ww.groups, numGroupCols, p.columns) {
 				return false, nil
 			}
+		}
+	}
+
+	if len(p.groupPostOrder) > 0 {
+		singlePart := [1]columnarGroupTable{sc.groups}
+		if handled, err := p.materializeGroupPartsPostOrder(e, sc, singlePart[:]); err != nil {
+			return true, err
+		} else if handled {
+			finishStats()
+			return true, nil
 		}
 	}
 

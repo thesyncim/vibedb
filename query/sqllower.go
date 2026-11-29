@@ -116,6 +116,7 @@ func (s *Statement) lower(args []any) error {
 			err = bindScorePlan(s, p)
 		}
 		if err == nil {
+			bindColumnarGroupPostOrder(s, p)
 			s.q.built = c.outcome(p, nil)
 			s.cached = s.canCacheLowering()
 			s.lowerErr = nil

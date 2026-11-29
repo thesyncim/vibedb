@@ -191,6 +191,10 @@ type Workspace struct {
 	// statement's plan pointer, so a restriction decided for one plan
 	// can never skip work for another sharing this Workspace.
 	tinTopKPlan *plan
+	// columnarGroupOrdered reports whether runFileColumnarGroupedAgg already
+	// applied groupPostOrder + LIMIT/OFFSET directly during group emission.
+	columnarGroupOrdered     bool
+	columnarGroupOrderedPlan *plan
 	// matchScoreStats parallels matchQueries: the BM25 statistics for the
 	// SCORE() slot, refreshed per execution by the scalar stage (not by
 	// bindMatches) so statements without SCORE() pay nothing. Like
@@ -807,6 +811,8 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 	w.storeMaskUsed = 0
 	w.tinTopKUsed = false
 	w.tinTopKPlan = nil
+	w.columnarGroupOrdered = false
+	w.columnarGroupOrderedPlan = nil
 	w.text = w.text[:0]
 	w.lateText = w.lateText[:0]
 	w.groupKey = w.groupKey[:0]

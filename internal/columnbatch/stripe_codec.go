@@ -1376,6 +1376,8 @@ func allocateZeroColumnPayload(col *Column, rows int) {
 		col.resizeRefs(rows)
 		clear(col.Refs)
 		col.Arena = col.Arena[:0]
+		col.DictRefs = col.DictRefs[:0]
+		col.DictCodes = col.DictCodes[:0]
 	case TypeDynamic:
 		col.resizeDynamic(rows)
 		clear(col.Kinds)
@@ -1708,6 +1710,8 @@ func decodeBoolColumn(col *Column, enc Encoding, rows int, data []byte) error {
 func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data []byte) error {
 	switch enc {
 	case EncRaw:
+		col.DictRefs = col.DictRefs[:0]
+		col.DictCodes = col.DictCodes[:0]
 		return decodeRawBytesColumn(col, rows, data)
 
 	case EncConst:
@@ -1726,9 +1730,15 @@ func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data [
 		for i := 0; i < rows; i++ {
 			col.Refs[i] = ref
 		}
+		col.resizeDictRefs(1)
+		col.DictRefs[0] = ref
+		col.resizeDictCodes(rows)
+		clear(col.DictCodes)
 		return nil
 
 	case EncDict:
+		col.DictRefs = col.DictRefs[:0]
+		col.DictCodes = col.DictCodes[:0]
 		if len(data) < 8 {
 			return ErrCorruptStream
 		}
@@ -1744,23 +1754,21 @@ func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data [
 		if headerAndArena > uint64(len(data)) {
 			return ErrCorruptStream
 		}
-		if cap(batch.dictRefs) < dictCount {
-			batch.dictRefs = make([]uint64, dictCount)
-		} else {
-			batch.dictRefs = batch.dictRefs[:dictCount]
-		}
+		col.resizeDictRefs(dictCount)
 		off := 8
 		arenaOff := 0
 		for d := 0; d < dictCount; d++ {
 			lU32 := binary.LittleEndian.Uint32(data[off : off+4])
 			off += 4
 			if lU32 > MaxCellLen || uint64(arenaOff)+uint64(lU32) > uint64(dictArenaLen) {
+				col.DictRefs = col.DictRefs[:0]
 				return ErrCorruptStream
 			}
-			batch.dictRefs[d] = PackRef(arenaOff, int(lU32))
+			col.DictRefs[d] = PackRef(arenaOff, int(lU32))
 			arenaOff += int(lU32)
 		}
 		if arenaOff != dictArenaLen {
+			col.DictRefs = col.DictRefs[:0]
 			return ErrCorruptStream
 		}
 		col.resizeArena(dictArenaLen)
@@ -1770,26 +1778,26 @@ func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data [
 		bw := int(data[off])
 		off++
 		if bw > 16 {
+			col.DictRefs = col.DictRefs[:0]
 			return ErrCorruptStream
 		}
 		packed := data[off:]
 		if len(packed) != packedByteLen(rows, bw) {
+			col.DictRefs = col.DictRefs[:0]
 			return ErrCorruptStream
 		}
 
-		if cap(batch.dictIndices) < rows {
-			batch.dictIndices = make([]uint32, rows)
-		} else {
-			batch.dictIndices = batch.dictIndices[:rows]
-		}
-		unpackUint32(batch.dictIndices, packed, bw)
+		col.resizeDictCodes(rows)
+		unpackUint32(col.DictCodes, packed, bw)
 
 		col.resizeRefs(rows)
-		for i, idx := range batch.dictIndices {
+		for i, idx := range col.DictCodes {
 			if idx >= dictCountU32 {
+				col.DictRefs = col.DictRefs[:0]
+				col.DictCodes = col.DictCodes[:0]
 				return ErrCorruptStream
 			}
-			col.Refs[i] = batch.dictRefs[idx]
+			col.Refs[i] = col.DictRefs[idx]
 		}
 		return nil
 
@@ -1799,6 +1807,8 @@ func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data [
 }
 
 func decodeRawBytesColumn(col *Column, rows int, data []byte) error {
+	col.DictRefs = col.DictRefs[:0]
+	col.DictCodes = col.DictCodes[:0]
 	if len(data) < 4 {
 		return ErrCorruptStream
 	}
