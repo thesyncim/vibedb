@@ -3,6 +3,7 @@ package storeio
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -726,6 +727,35 @@ func (v *ColumnarPrimaryLeafView) DecodeInto(dst *columnbatch.Batch) error {
 	return v.DecodeProjectedInto(dst, nil)
 }
 
+// RestampColumnarPrimaryLeafPage copies a validated "VCSB" primary leaf page
+// into dst, updates its generation and bucket LogicalID, and reseals its
+// CRC32C trailer without decoding or re-encoding the columnar payload.
+func RestampColumnarPrimaryLeafPage(
+	dst, src []byte,
+	generation uint64,
+	bucket BucketID,
+) error {
+	if generation == 0 || generation >= uint64(1)<<48 ||
+		len(src) < PageHeaderSize+PageTrailerSize || len(dst) < len(src) {
+		return fmt.Errorf("%w: restamp columnar leaf args", ErrInvalidWrite)
+	}
+	if PrimaryLeafClass(src) != CommonPrimaryLeafColumnar {
+		return ErrCommonPrimaryLeafCorrupt
+	}
+	logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
+	if !ok {
+		return ErrCommonPrimaryLeafCorrupt
+	}
+	page := dst[:len(src)]
+	copy(page, src)
+	binary.LittleEndian.PutUint64(page[24:32], generation)
+	binary.LittleEndian.PutUint64(page[32:40], logicalID)
+	if _, err := SealPage(page); err != nil {
+		return err
+	}
+	return nil
+}
+
 // ColumnarPrimaryGraphStreamBuilder stages an ordered sequence of pre-encoded
 // "VCSB" columnar primary leaves into a PrimaryGraphBuildSink (used by online
 // compaction) without decoding or re-encoding column vectors.
@@ -735,6 +765,8 @@ type ColumnarPrimaryGraphStreamBuilder struct {
 	tabletID          uint32
 	localID           uint32
 	leaves            []primaryBuiltLeaf
+	routerLeaves      []SegmentedTabletRouterLeaf
+	fenceArena        []byte
 	keyArena          []byte
 	priorTabletMax    [CommonPrimaryLeafMaxKeyBytes]byte
 	priorTabletMaxLen int
@@ -752,10 +784,12 @@ func NewColumnarPrimaryGraphStreamBuilder(sink PrimaryGraphBuildSink) (*Columnar
 		return nil, err
 	}
 	return &ColumnarPrimaryGraphStreamBuilder{
-		sink:     sink,
-		catalog:  catalog,
-		leaves:   make([]primaryBuiltLeaf, 0, min(64, TabletLocalIdentityLocalCount)),
-		keyArena: make([]byte, 0, 4096),
+		sink:         sink,
+		catalog:      catalog,
+		leaves:       make([]primaryBuiltLeaf, 0, min(64, TabletLocalIdentityLocalCount)),
+		routerLeaves: make([]SegmentedTabletRouterLeaf, 0, min(64, TabletLocalIdentityLocalCount)),
+		fenceArena:   make([]byte, 0, 4096),
+		keyArena:     make([]byte, 0, 4096),
 	}, nil
 }
 
@@ -787,11 +821,44 @@ func (b *ColumnarPrimaryGraphStreamBuilder) StageRawLeaf(
 	if header.Kind != PagePrimaryLeaf || int(header.PageSize) != len(srcPage) {
 		return fmt.Errorf("%w: columnar stream page header", ErrInvalidWrite)
 	}
+	var nextFence []byte
+	if len(b.leaves) > 0 {
+		if int(b.localID) >= TabletLocalIdentityLocalCount {
+			if err := b.flushTablet(); err != nil {
+				return err
+			}
+		} else {
+			var fenceScratch [CommonPrimaryLeafMaxKeyBytes]byte
+			var fenceErr error
+			nextFence, fenceErr = ShortestPrimaryFence(
+				fenceScratch[:len(firstKey)], b.lastKey[:b.lastKeyLen], firstKey,
+			)
+			if fenceErr != nil {
+				return fenceErr
+			}
+			b.routerLeaves = append(b.routerLeaves, SegmentedTabletRouterLeaf{
+				LocalID: uint16(b.localID),
+				Fence:   nextFence,
+			})
+			_, pageCount, planErr := PlanSegmentedTabletRouterAnchors(b.routerLeaves)
+			b.routerLeaves = b.routerLeaves[:len(b.routerLeaves)-1]
+			if errors.Is(planErr, ErrSegmentedTabletRouterNoSpace) ||
+				(planErr == nil && (pageCount == 0 || pageCount > SegmentedTabletRouterMaxPages)) {
+				if err := b.flushTablet(); err != nil {
+					return err
+				}
+				nextFence = nil
+			} else if planErr != nil {
+				return planErr
+			}
+		}
+	}
 	bucketU, ok := MakeTabletLocalIdentityBucket(b.tabletID, b.localID)
 	if !ok {
 		return fmt.Errorf("%w: columnar stream bucket", ErrInvalidWrite)
 	}
-	logicalID, ok := CommonPrimaryLeafLogicalID(BucketID(bucketU))
+	bucket := BucketID(bucketU)
+	logicalID, ok := CommonPrimaryLeafLogicalID(bucket)
 	if !ok {
 		return fmt.Errorf("%w: columnar stream logical id", ErrInvalidWrite)
 	}
@@ -799,15 +866,17 @@ func (b *ColumnarPrimaryGraphStreamBuilder) StageRawLeaf(
 	if err != nil {
 		return err
 	}
-	dst := txPage.Bytes()
-	copy(dst, srcPage)
-	binary.LittleEndian.PutUint64(dst[24:32], b.sink.BuildGeneration())
-	binary.LittleEndian.PutUint64(dst[32:40], logicalID)
-	if _, err := SealPage(dst); err != nil {
+	if err := RestampColumnarPrimaryLeafPage(txPage.Bytes(), srcPage, b.sink.BuildGeneration(), bucket); err != nil {
 		return err
 	}
 	if err := txPage.Stage(); err != nil {
 		return err
+	}
+	var copiedFence []byte
+	if len(nextFence) > 0 {
+		start := len(b.fenceArena)
+		b.fenceArena = append(b.fenceArena, nextFence...)
+		copiedFence = b.fenceArena[start:len(b.fenceArena):len(b.fenceArena)]
 	}
 	firstCopy := b.copyKey(firstKey)
 	lastCopy := b.copyKey(lastKey)
@@ -815,6 +884,10 @@ func (b *ColumnarPrimaryGraphStreamBuilder) StageRawLeaf(
 		firstKey: firstCopy,
 		lastKey:  lastCopy,
 		ref:      txPage.Ref(),
+	})
+	b.routerLeaves = append(b.routerLeaves, SegmentedTabletRouterLeaf{
+		LocalID: uint16(b.localID),
+		Fence:   copiedFence,
 	})
 	b.lastKeyLen = copy(b.lastKey[:], lastKey)
 	b.rows += rows
@@ -852,6 +925,8 @@ func (b *ColumnarPrimaryGraphStreamBuilder) flushTablet() error {
 	b.tabletID++
 	b.localID = 0
 	b.leaves = b.leaves[:0]
+	b.routerLeaves = b.routerLeaves[:0]
+	b.fenceArena = b.fenceArena[:0]
 	b.keyArena = b.keyArena[:0]
 	return nil
 }

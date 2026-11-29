@@ -460,7 +460,10 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 
 	// Apply incoming keys grouped by tablet so multi-tablet collections work
 	// cleanly with one atomic structural transaction per affected tablet.
+	// When a tablet reaches its local-ID or anchor-page ceiling, automatically
+	// macro-split it into two balanced tablets and re-route remaining keys.
 	idx := 0
+	chunkLimit := len(sortedKeys)
 	for idx < len(sortedKeys) {
 		state := c.state.Load()
 		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -495,18 +498,55 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 			}
 			endIdx++
 		}
+		subEnd := min(endIdx, idx+chunkLimit)
 
 		err := c.putColumnarTabletLocked(
 			state, &path,
-			sortedKeys[idx:endIdx],
-			sortedOrder[idx:endIdx],
+			sortedKeys[idx:subEnd],
+			sortedOrder[idx:subEnd],
 			batch,
 		)
+		if errors.Is(err, storeio.ErrTooManyPages) || errors.Is(err, errColumnarChunkTooLarge) {
+			path.Release()
+			if subEnd-idx > 1 {
+				chunkLimit = (subEnd - idx) / 2
+				continue
+			}
+			return err
+		}
+		if errors.Is(err, ErrPrimaryMacroSplitRequired) ||
+			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
+			current, enumErr := c.enumerateTabletLeaves(&path.tablet)
+			if enumErr != nil {
+				path.Release()
+				return enumErr
+			}
+			if len(current) >= 2 {
+				splitErr := c.structuralSplitColumnarMacroTablet(state, &path, current)
+				path.Release()
+				if splitErr != nil {
+					return splitErr
+				}
+				continue
+			}
+			path.Release()
+			// Tablet has only 1 leaf yet this chunk produced more leaves than
+			// fit in a single tablet; halve the chunk so the first half commits
+			// and populates >= 2 leaves that can then macro-split cleanly.
+			if subEnd-idx > 1 {
+				chunkLimit = (subEnd - idx) / 2
+				continue
+			}
+			return err
+		}
 		path.Release()
 		if err != nil {
 			return err
 		}
-		idx = endIdx
+		idx = subEnd
+		if chunkLimit < len(sortedKeys) {
+			chunkLimit = min(len(sortedKeys), max(chunkLimit*2, 1))
+		}
 	}
 
 	c.reclaimTrailingSpaceLocked()
@@ -547,6 +587,10 @@ func sortDedupeColumnarKeys(keys [][]byte) ([][]byte, []int) {
 	return outKeys, outOrder
 }
 
+// errColumnarChunkTooLarge signals PutColumnarBatch to halve its current
+// per-tablet key chunk rather than macro-splitting an under-filled tablet.
+var errColumnarChunkTooLarge = errors.New("vibedb: columnar chunk too large for single tablet transaction")
+
 type columnarEncodedLeaf struct {
 	bucket  storeio.BucketID
 	localID uint16
@@ -582,7 +626,21 @@ func (c *Collection) putColumnarTabletLocked(
 			usedLocal[leaf.localID] = true
 		}
 	}
+	var (
+		existingKeys  [][]byte
+		existingArena []byte
+		mergedKeys    [][]byte
+		totalInserted int64
+		retiredLeaves []storeio.PageRef
+		newLeaves     []storeio.SegmentedTabletRouterLeaf
+		stagedImages  []columnarEncodedLeaf
+		splitAllocs   int
+	)
 	allocLocalID := func() (uint16, storeio.BucketID, error) {
+		splitAllocs++
+		if c.columnarTxExceedsBudget(len(stagedImages)+splitAllocs, len(retiredLeaves), 1) {
+			return 0, 0, storeio.ErrTooManyPages
+		}
 		for id := range usedLocal {
 			if !usedLocal[id] {
 				usedLocal[id] = true
@@ -623,16 +681,6 @@ func (c *Collection) putColumnarTabletLocked(
 	defer columnbatch.PutBatch(mergedBatch)
 	splitBatch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(splitBatch)
-
-	var (
-		existingKeys  [][]byte
-		existingArena []byte
-		mergedKeys    [][]byte
-		totalInserted int64
-		retiredLeaves []storeio.PageRef
-		newLeaves     []storeio.SegmentedTabletRouterLeaf
-		stagedImages  []columnarEncodedLeaf
-	)
 
 	for lIdx, leaf := range current {
 		r := ranges[lIdx]
@@ -702,6 +750,7 @@ func (c *Collection) putColumnarTabletLocked(
 		// Stream-merge existing rows with incoming rows in sorted order and
 		// encode into 1 or more <= 64 KiB "VCSB" leaves (handling > MaxBatchRows
 		// combined rows cleanly without hitting Batch row limits).
+		splitAllocs = 0
 		encoded, inserted, err := mergeAndEncodeColumnarLeaf(
 			existingKeys, existingBatch,
 			inKeys[r.start:r.end], inOrder[r.start:r.end], inBatch,
@@ -711,6 +760,9 @@ func (c *Collection) putColumnarTabletLocked(
 			allocLocalID, pageScratch, &builder,
 		)
 		if err != nil {
+			if errors.Is(err, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
+				return errColumnarChunkTooLarge
+			}
 			return err
 		}
 		totalInserted += int64(inserted)
@@ -723,6 +775,36 @@ func (c *Collection) putColumnarTabletLocked(
 				Fence:   enc.fence,
 			})
 		}
+		// Bail out early if this chunk already exceeds the bounded transaction
+		// page or retired-extent budget so PutColumnarBatch halves immediately.
+		if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
+			return storeio.ErrTooManyPages
+		}
+	}
+
+	// Preflight bounded anchor-page geometry and exact transaction page budget
+	// before opening a write transaction. Check transaction budget first so an
+	// oversized chunk halves cleanly instead of macro-splitting an under-filled
+	// tablet.
+	if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
+		return storeio.ErrTooManyPages
+	}
+	_, pageCount, planErr := storeio.PlanSegmentedTabletRouterAnchors(newLeaves)
+	if planErr != nil {
+		if errors.Is(planErr, storeio.ErrSegmentedTabletRouterNoSpace) &&
+			len(inKeys) > 1 && len(stagedImages) > len(current) {
+			return errColumnarChunkTooLarge
+		}
+		return planErr
+	}
+	if pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages {
+		if len(inKeys) > 1 && len(stagedImages) > len(current) {
+			return errColumnarChunkTooLarge
+		}
+		return ErrPrimaryMacroSplitRequired
+	}
+	if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), pageCount) {
+		return storeio.ErrTooManyPages
 	}
 
 	return c.commitPrimaryStructuralWithCountDelta(
@@ -757,6 +839,153 @@ func (c *Collection) putColumnarTabletLocked(
 				newLeaves[i].Ref = txPage.Ref()
 			}
 			return newLeaves, retiredLeaves, nil, nil
+		},
+	)
+}
+
+// columnarTxExceedsBudget reports whether staging stagedLeaves new leaves and
+// retiring retiredLeaves old leaves with anchorPages router anchors would
+// exceed the bounded WriteTransaction page or retired-extent allowance.
+func (c *Collection) columnarTxExceedsBudget(stagedLeaves, retiredLeaves, anchorPages int) bool {
+	metadataPages := anchorPages + 2 + 12 +
+		c.freeFoldLimit + storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages
+	return stagedLeaves+metadataPages > c.options.maxTransactionPages ||
+		retiredLeaves+metadataPages > c.options.MaxRetiredExtents
+}
+
+// structuralSplitColumnarMacroTablet splits a saturated "VCSB" columnar tablet
+// into two tablets, relocating up to half of its trailing leaves (bounded by
+// the collection's WriteTransaction page and retired-extent budgets) via
+// zero-decode raw page re-stamping + CRC32C resealing and publishing both
+// tablet roots atomically through one catalog/state-root generation.
+func (c *Collection) structuralSplitColumnarMacroTablet(
+	state *fileStoreState,
+	path *filePrimaryMutationPath,
+	current []structuralLeaf,
+) error {
+	if state == nil || path == nil || len(current) < 2 ||
+		c.primaryNextTabletID >= storeio.TabletLocalIdentityTabletCount {
+		c.primaryMacroSplitRequired.Add(1)
+		return ErrPrimaryMacroSplitRequired
+	}
+	newTabletID := c.primaryNextTabletID
+	// Reserve transaction pages and retirement slots for both routers
+	// (2*(SegmentedTabletRouterMaxPages+2)), catalog path, state root, and
+	// free-log maintenance so macro-splits never fail with ErrTooManyPages even
+	// on 4096-leaf tablets or tight BufferCount/ResidentBytes configurations.
+	macroMetadataPages := 2*(storeio.SegmentedTabletRouterMaxPages+2) + 12 +
+		c.freeFoldLimit + storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages
+	maxSpill := min(
+		c.options.maxTransactionPages-macroMetadataPages,
+		c.options.MaxRetiredExtents-macroMetadataPages,
+	)
+	if maxSpill < 2 && len(current) >= 3 {
+		maxSpill = 2
+	}
+	if maxSpill < 1 {
+		maxSpill = 1
+	}
+	spillCount := min(len(current)/2, maxSpill)
+	if spillCount < 1 {
+		spillCount = 1
+	}
+	moveAt := len(current) - spillCount
+	floor := bytes.Clone(current[moveAt].fence)
+	if len(floor) == 0 {
+		return storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	generation := state.root.Generation + 1
+	if generation == 0 || generation >= uint64(1)<<48 {
+		return storeio.ErrGenerationOrder
+	}
+	return c.commitPrimaryStructural(
+		state, path, structuralMacroSplit,
+		func(tx *storeio.WriteTransaction) (
+			[]storeio.SegmentedTabletRouterLeaf, []storeio.PageRef,
+			*primaryLocalizedLeafSplit, error,
+		) {
+			left := make([]storeio.SegmentedTabletRouterLeaf, 0, moveAt)
+			for at := 0; at < moveAt; at++ {
+				left = append(left, storeio.SegmentedTabletRouterLeaf{
+					LocalID: current[at].localID,
+					Fence:   current[at].fence,
+					Ref:     current[at].ref,
+					Zone:    current[at].zone,
+				})
+			}
+			spillCount := len(current) - moveAt
+			right := make([]storeio.SegmentedTabletRouterLeaf, 0, spillCount)
+			retired := make([]storeio.PageRef, 0, spillCount)
+			for rank := 0; rank < spillCount; rank++ {
+				source := current[moveAt+rank]
+				lease, err := c.cache.Acquire(source.ref)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				srcPage := lease.Page()
+				cls := storeio.PrimaryLeafClass(srcPage)
+				if cls != storeio.CommonPrimaryLeafColumnar {
+					lease.Release()
+					if cls == storeio.CommonPrimaryLeafCompact {
+						return nil, nil, nil, ErrColumnarLeafMismatch
+					}
+					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+				if _, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+					lease.Header(), lease.Payload(), c.storeID, source.bucket,
+				); !ok {
+					lease.Release()
+					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+				bucketU, bucketOK := storeio.MakeTabletLocalIdentityBucket(
+					newTabletID, uint32(rank),
+				)
+				if !bucketOK {
+					lease.Release()
+					return nil, nil, nil, ErrPrimaryMacroSplitRequired
+				}
+				newBucket := storeio.BucketID(bucketU)
+				logicalID, logicalOK := storeio.CommonPrimaryLeafLogicalID(newBucket)
+				if !logicalOK {
+					lease.Release()
+					return nil, nil, nil, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+				txPage, allocErr := tx.Allocate(
+					storeio.PagePrimaryLeaf, uint32(len(srcPage)), logicalID,
+				)
+				if allocErr != nil {
+					lease.Release()
+					return nil, nil, nil, allocErr
+				}
+				restampErr := storeio.RestampColumnarPrimaryLeafPage(
+					txPage.Bytes(), srcPage, generation, newBucket,
+				)
+				lease.Release()
+				if restampErr != nil {
+					return nil, nil, nil, restampErr
+				}
+				if err := txPage.Stage(); err != nil {
+					return nil, nil, nil, err
+				}
+				var leafFloor []byte
+				if rank != 0 {
+					leafFloor = source.fence
+				}
+				right = append(right, storeio.SegmentedTabletRouterLeaf{
+					LocalID: uint16(rank),
+					Fence:   leafFloor,
+					Ref:     txPage.Ref(),
+					Zone:    source.zone,
+				})
+				retired = append(retired, source.ref)
+			}
+			return left, retired, &primaryLocalizedLeafSplit{
+				macro: &primaryMacroTabletSplit{
+					tabletID: newTabletID,
+					floor:    floor,
+					leaves:   right,
+				},
+			}, nil
 		},
 	)
 }
@@ -1063,6 +1292,7 @@ func (c *Collection) DeleteColumnarKeys(keys [][]byte) (int, error) {
 
 	totalDeleted := 0
 	idx := 0
+	chunkLimit := len(sortedKeys)
 	for idx < len(sortedKeys) {
 		state := c.state.Load()
 		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -1096,14 +1326,48 @@ func (c *Collection) DeleteColumnarKeys(keys [][]byte) (int, error) {
 			}
 			endIdx++
 		}
+		subEnd := min(endIdx, idx+chunkLimit)
 
-		deleted, err := c.deleteColumnarTabletLocked(state, &path, sortedKeys[idx:endIdx])
+		deleted, err := c.deleteColumnarTabletLocked(state, &path, sortedKeys[idx:subEnd])
+		if errors.Is(err, storeio.ErrTooManyPages) {
+			path.Release()
+			if subEnd-idx > 1 {
+				chunkLimit = (subEnd - idx) / 2
+				continue
+			}
+			return totalDeleted, err
+		}
+		if errors.Is(err, ErrPrimaryMacroSplitRequired) ||
+			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
+			current, enumErr := c.enumerateTabletLeaves(&path.tablet)
+			if enumErr != nil {
+				path.Release()
+				return totalDeleted, enumErr
+			}
+			if len(current) >= 2 {
+				splitErr := c.structuralSplitColumnarMacroTablet(state, &path, current)
+				path.Release()
+				if splitErr != nil {
+					return totalDeleted, splitErr
+				}
+				continue
+			}
+			path.Release()
+			if subEnd-idx > 1 {
+				chunkLimit = (subEnd - idx) / 2
+				continue
+			}
+			return totalDeleted, err
+		}
 		path.Release()
 		if err != nil {
 			return totalDeleted, err
 		}
 		totalDeleted += deleted
-		idx = endIdx
+		idx = subEnd
+		if chunkLimit < len(sortedKeys) {
+			chunkLimit = min(len(sortedKeys), max(chunkLimit*2, 1))
+		}
 	}
 
 	if totalDeleted > 0 {
@@ -1344,6 +1608,17 @@ func (c *Collection) deleteColumnarTabletLocked(
 	} else {
 		// Leaf 0 MUST always have the empty floor fence.
 		newLeaves[0].Fence = nil
+	}
+
+	_, pageCount, planErr := storeio.PlanSegmentedTabletRouterAnchors(newLeaves)
+	if planErr != nil {
+		return 0, planErr
+	}
+	if pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages {
+		return 0, ErrPrimaryMacroSplitRequired
+	}
+	if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), pageCount) {
+		return 0, storeio.ErrTooManyPages
 	}
 
 	err = c.commitPrimaryStructuralWithCountDelta(
