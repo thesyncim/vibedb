@@ -91,6 +91,9 @@ func (g *CheckpointGroup) ObserveMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
+	if g.walBacked {
+		return ErrCheckpointMembershipTransition
+	}
 	record, err := openCheckpointMembershipCertificate(g.log)
 	if err != nil || checkpointMembershipWitness(record) != witness ||
 		record.authorization != authorization ||
@@ -112,6 +115,9 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	authorization [sha256.Size]byte,
 ) (CheckpointMembershipWitness, error) {
 	if g == nil || authorization == ([sha256.Size]byte{}) {
+		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
+	}
+	if g.walBacked {
 		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
 	}
 	ordered, err := checkpointGroupMembers(target)

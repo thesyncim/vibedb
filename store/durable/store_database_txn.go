@@ -404,7 +404,24 @@ func (l *TxnLog) ValidateCollections(members []NamedCollection) error {
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	return l.validateCollectionsLocked(ordered)
+	walBacked := l.checkpointGroup != nil && l.checkpointGroup.walBacked
+	return l.validateCollectionsForModeLocked(ordered, walBacked)
+}
+
+func (l *TxnLog) validateCollectionsForMode(members []NamedCollection, walBacked bool) error {
+	ordered, err := validateTxnMembers(members)
+	if err != nil {
+		return err
+	}
+	if len(ordered) == 0 {
+		return nil
+	}
+	if l == nil {
+		return fmt.Errorf("%w: nil transaction log", ErrTxnCollection)
+	}
+	l.commitMu.Lock()
+	defer l.commitMu.Unlock()
+	return l.validateCollectionsForModeLocked(ordered, walBacked)
 }
 
 // validateCollectionsLocked performs ValidateCollections' live-handle and
@@ -412,6 +429,11 @@ func (l *TxnLog) ValidateCollections(members []NamedCollection) error {
 // adding caller-supplied handles to the persistent catalog registry, so a
 // definite invalid-member refusal cannot brick all later commits.
 func (l *TxnLog) validateCollectionsLocked(ordered []NamedCollection) error {
+	walBacked := l.checkpointGroup != nil && l.checkpointGroup.walBacked
+	return l.validateCollectionsForModeLocked(ordered, walBacked)
+}
+
+func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, walBacked bool) error {
 	if l.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
 	}
@@ -456,7 +478,11 @@ func (l *TxnLog) validateCollectionsLocked(ordered []NamedCollection) error {
 		if failure := collection.PersistenceError(); failure != nil {
 			return fmt.Errorf("vibedb: collection %q persistence: %w", name, failure)
 		}
-		if !databaseTxnLaneSupported(collection) {
+		if walBacked {
+			if !walBackedCheckpointLaneSupported(collection) {
+				return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
+			}
+		} else if !databaseTxnLaneSupported(collection) {
 			return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
 		}
 		if collection.file == nil {

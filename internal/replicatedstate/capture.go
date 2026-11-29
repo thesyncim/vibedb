@@ -306,7 +306,8 @@ func validReservedTransitionCaptureTarget(
 		target.Collection == nil || target.Name == systemCollectionName ||
 		target.Collection == system.Collection || target.Collection.HasSchema() ||
 		target.Collection.HasIndexes() || !target.Collection.HasOpaqueValues() ||
-		!target.Collection.HasSynchronousDurability() || !target.Collection.SupportsUpdate() ||
+		(!target.Collection.HasSynchronousDurability() && !target.Collection.HasWALBackedCheckpointGroup()) ||
+		!target.Collection.SupportsUpdate() ||
 		target.Collection.MaxKeyBytes() < 8 || target.Collection.MaxBatchDocuments() < 1 {
 		return false
 	}
@@ -352,7 +353,7 @@ func (m *Machine) validateTransitionCaptureTarget(
 		!utf8.ValidString(target.Name) || strings.IndexByte(target.Name, 0) >= 0 ||
 		target.Collection == m.system.Collection || target.Collection == m.user.Collection ||
 		target.Collection.HasSchema() || target.Collection.HasIndexes() ||
-		!target.Collection.HasSynchronousDurability() ||
+		(!target.Collection.HasSynchronousDurability() && !target.Collection.HasWALBackedCheckpointGroup()) ||
 		!target.Collection.SupportsUpdate() || target.Collection.MaxKeyBytes() < 8 ||
 		target.Collection.MaxBatchDocuments() < 1 {
 		return ErrTransitionCapture

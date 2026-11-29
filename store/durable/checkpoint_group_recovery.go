@@ -119,6 +119,17 @@ func openCollectionsWithCheckpointGroup(
 	options CheckpointGroupOptions,
 	membershipAuthority *checkpointMembershipRecoveryAuthority,
 ) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+	if options.WALBacked {
+		if seedPendingMember != "" || snapshotTarget || membershipAuthority != nil {
+			return nil, nil, nil, fmt.Errorf(
+				"%w: seeded or membership-transition recovery is not supported for WAL-backed checkpoint groups",
+				ErrCheckpointGroupSequence,
+			)
+		}
+		return openCollectionsWithWALBackedCheckpointGroup(
+			dir, txnOptions, requests, names, options,
+		)
+	}
 	if len(requests) != len(names) || len(requests) == 0 ||
 		len(requests) > checkpointGroupMaxMembers {
 		return nil, nil, nil, fmt.Errorf(

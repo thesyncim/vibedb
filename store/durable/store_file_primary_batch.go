@@ -1422,6 +1422,12 @@ func (c *Collection) stagePrimaryBatchForJournalLocked(
 			}
 			if group := c.checkpointGroup.Load(); group != nil &&
 				group.visibleTxn.Load() > group.certTxn.Load() {
+				if group.walBacked {
+					// WAL-backed groups have no per-member recovery journal to
+					// certify; fold all members and publish checkpoint.roots
+					// before allowing a collection-local structural split.
+					return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+				}
 				// The failed leaf build has not admitted frames or prepared a
 				// conditional record. Let the owning group certify the preceding
 				// visible cut before this collection mutates its topology. Return the
@@ -1785,6 +1791,7 @@ func (c *Collection) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) 
 	if err := c.canonicalizePrimaryBatchValues(batch); err != nil {
 		return err
 	}
+	needJournalEntries := !c.walBackedCheckpointGroup() || len(c.options.uniqueIndexIDs) != 0
 	for ei := range batch.entries {
 		entry := batch.entries[ei]
 		key := batch.key(entry)
@@ -1806,26 +1813,30 @@ func (c *Collection) planPrimaryBatch(state *fileStoreState, batch *WriteBatch) 
 		c.batchPrimaryMutations = append(c.batchPrimaryMutations, primaryBatchMutation{
 			key: key, value: value, resident: resident, remove: entry.remove,
 		})
-		kind := uint16(storeio.RecoveryRecordKindPut)
-		var journalValue []byte
-		if entry.remove {
-			kind = storeio.RecoveryRecordKindDelete
-		} else {
-			journalValue = value
+		if needJournalEntries {
+			kind := uint16(storeio.RecoveryRecordKindPut)
+			var journalValue []byte
+			if entry.remove {
+				kind = storeio.RecoveryRecordKindDelete
+			} else {
+				journalValue = value
+			}
+			c.batchJournalEntries = append(c.batchJournalEntries, storeio.RecoveryBatchEntry{
+				Kind: kind, Key: key, Value: journalValue,
+			})
 		}
-		c.batchJournalEntries = append(c.batchJournalEntries, storeio.RecoveryBatchEntry{
-			Kind: kind, Key: key, Value: journalValue,
-		})
 	}
-	// Atomic and conditional journal batches use a canonical strict key order.
-	// WriteBatch has already deduplicated keys, and final-key mutations commute,
-	// so this changes neither the published state nor generation semantics.
-	slices.SortFunc(
-		c.batchJournalEntries,
-		func(a, b storeio.RecoveryBatchEntry) int {
-			return bytes.Compare(a.Key, b.Key)
-		},
-	)
+	if needJournalEntries {
+		// Atomic and conditional journal batches use a canonical strict key order.
+		// WriteBatch has already deduplicated keys, and final-key mutations commute,
+		// so this changes neither the published state nor generation semantics.
+		slices.SortFunc(
+			c.batchJournalEntries,
+			func(a, b storeio.RecoveryBatchEntry) int {
+				return bytes.Compare(a.Key, b.Key)
+			},
+		)
+	}
 	// The WriteBatch already deduplicated keys. Sort by the full stable bucket
 	// identity and key, then form leaf ranges in one pass. This avoids the old
 	// O(batch*touched-leaves) linear leaf lookup for dispersed batches and turns

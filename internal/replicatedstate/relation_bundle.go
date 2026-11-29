@@ -243,7 +243,8 @@ func validateRelationTarget(spec RelationCollection) error {
 	}
 	t := spec.Target
 	if t.Collection == nil || !t.schemaMatches() ||
-		!t.Collection.HasSynchronousDurability() || !t.Collection.SupportsUpdate() ||
+		(!t.Collection.HasSynchronousDurability() && !t.Collection.HasWALBackedCheckpointGroup()) ||
+		!t.Collection.SupportsUpdate() ||
 		t.Collection.HasOpaqueValues() || t.Validator == nil {
 		return ErrInvalidCollection
 	}
