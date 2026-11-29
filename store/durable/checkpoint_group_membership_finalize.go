@@ -380,15 +380,12 @@ func validateFinalizedCheckpointMembershipTransition(
 	fromRootVector := false
 	file, cert, err := openCheckpointGroupCertificateFlags(log, os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
-		rvPath := filepath.Join(dir, ExactRootVectorFilename)
-		rv, rvErr := OpenExactRootVectorCheckpoint(rvPath, 0)
-		if rvErr != nil {
-			return fmt.Errorf("open selected checkpoint certificate: %w", err)
-		}
-		vector, _, readErr := rv.Read()
-		closeErr := rv.Close()
-		if readErr != nil || closeErr != nil {
-			return fmt.Errorf("read selected root vector checkpoint: %w", errors.Join(readErr, closeErr))
+		// A WAL-backed group has no certificate file; its selected cut is the
+		// exact-root vector. The serving group in this process holds that
+		// sidecar's writer lock, so it is read without claiming the lock.
+		vector, readErr := ReadExactRootVector(filepath.Join(dir, ExactRootVectorFilename))
+		if readErr != nil {
+			return fmt.Errorf("read selected root vector checkpoint: %w", readErr)
 		}
 		selected = walBackedCertFromRootVector(vector)
 		fromRootVector = true

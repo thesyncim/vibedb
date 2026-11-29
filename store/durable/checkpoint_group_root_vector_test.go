@@ -3,6 +3,7 @@ package durable
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -127,5 +128,43 @@ func TestExactRootVectorCheckpointPublishesConsecutiveBanks(t *testing.T) {
 	}
 	if floors[0].Generation != 8 || floors[1].Generation != 9 {
 		t.Fatalf("torn fallback floors=%+v", floors)
+	}
+}
+
+// The owning checkpoint group keeps the sidecar's writer lock for its whole
+// life. Validation in the same process must read the selected vector without
+// that lock; a second writer open is refused.
+func TestReadExactRootVectorDoesNotClaimWriterLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ExactRootVectorFilename)
+	if _, err := ReadExactRootVector(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing sidecar: %v", err)
+	}
+	owner, err := OpenExactRootVectorCheckpoint(path, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	if _, err := ReadExactRootVector(path); !errors.Is(err, storeio.ErrRootVectorMissing) {
+		t.Fatalf("empty sidecar: %v", err)
+	}
+	for _, generation := range []uint64{4, 8} {
+		if err := owner.Publish(exactRootVectorTestVector(t, generation)); err != nil {
+			t.Fatal(err)
+		}
+		want, _, err := owner.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ReadExactRootVector(path)
+		if err != nil {
+			t.Fatalf("read beside the owning writer: %v", err)
+		}
+		if got.Sequence != want.Sequence || !rootVectorContentEqual(got, want) {
+			t.Fatalf("read sequence=%d, owner selected %d", got.Sequence, want.Sequence)
+		}
+	}
+	if second, err := OpenExactRootVectorCheckpoint(path, 0); err == nil {
+		second.Close()
+		t.Fatal("second writer open succeeded beside the owner")
 	}
 }
