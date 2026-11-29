@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -880,9 +881,11 @@ type SalvageReport struct {
 const salvageSelectingGeneration = uint64(1)<<48 - 1
 
 type salvageLeafHit struct {
+	logicalID  uint64
 	generation uint64
 	offset     uint64
 	length     uint64
+	class      storeio.CommonPrimaryLeafClass
 }
 
 // Salvage realises the catalog-loss recovery property: it finds every valid
@@ -943,6 +946,12 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 	}
 
 	best := map[uint64]salvageLeafHit{}
+	scanBatch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(scanBatch)
+	var (
+		scanKeys     [][]byte
+		scanKeyArena []byte
+	)
 	for offset := layout.DataStart; offset+uint64(pageSize) <= fileEnd; {
 		readLen := uint64(bootstrap.MaxPageSize)
 		if remaining := fileEnd - offset; remaining < readLen {
@@ -969,12 +978,31 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 			Generation: header.Generation, Length: header.PageSize,
 			Kind: storeio.PagePrimaryLeaf,
 		}
-		_, leafErr := storeio.OpenCompactPrimaryStripe(
-			buf[:extent], bootstrap.StoreID, bucket, expected,
-			salvageSelectingGeneration, leafBounds,
-		)
-		leafValid := storeio.PrimaryLeafClass(buf[:extent]) ==
-			storeio.CommonPrimaryLeafCompact && leafErr == nil
+		cls := storeio.PrimaryLeafClass(buf[:extent])
+		leafValid := false
+		switch cls {
+		case storeio.CommonPrimaryLeafCompact:
+			_, leafErr := storeio.OpenCompactPrimaryStripe(
+				buf[:extent], bootstrap.StoreID, bucket, expected,
+				salvageSelectingGeneration, leafBounds,
+			)
+			leafValid = leafErr == nil
+		case storeio.CommonPrimaryLeafColumnar:
+			view, leafErr := storeio.OpenColumnarPrimaryLeaf(
+				buf[:extent], bootstrap.StoreID, bucket, expected,
+				salvageSelectingGeneration, leafBounds,
+			)
+			if leafErr == nil && view.Len() > 0 {
+				var kOK bool
+				scanKeys, scanKeyArena, kOK = view.DecodeKeysInto(scanKeys[:0], scanKeyArena[:0])
+				if !kOK {
+					leafErr = storeio.ErrCommonPrimaryLeafCorrupt
+				} else if err := view.DecodeInto(scanBatch); err != nil {
+					leafErr = err
+				}
+			}
+			leafValid = leafErr == nil
+		}
 		if !leafValid {
 			// Checksum-valid page in the leaf identity band but not a valid leaf.
 			offset += extent
@@ -985,15 +1013,37 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 		if !seen || header.Generation > prev.generation ||
 			(header.Generation == prev.generation && offset > prev.offset) {
 			best[header.LogicalID] = salvageLeafHit{
-				generation: header.Generation, offset: offset, length: extent,
+				logicalID:  header.LogicalID,
+				generation: header.Generation,
+				offset:     offset,
+				length:     extent,
+				class:      cls,
 			}
 		}
 		offset += extent
 	}
 
+	var compactHits []salvageLeafHit
+	var columnarHits []salvageLeafHit
+	for _, hit := range best {
+		switch hit.class {
+		case storeio.CommonPrimaryLeafCompact:
+			compactHits = append(compactHits, hit)
+		case storeio.CommonPrimaryLeafColumnar:
+			columnarHits = append(columnarHits, hit)
+		}
+	}
+	if len(columnarHits) > 0 {
+		return salvageColumnarLeaves(
+			src, out, options, bootstrap.StoreID, leafBounds,
+			compactHits, columnarHits, report,
+		)
+	}
+
 	type salvagedRecord struct{ key, value []byte }
 	var records []salvagedRecord
-	for logicalID, hit := range best {
+	for _, hit := range compactHits {
+		logicalID := hit.logicalID
 		buf := make([]byte, hit.length)
 		if _, err := src.ReadAt(buf, int64(hit.offset)); err != nil {
 			return report, err
@@ -1064,5 +1114,126 @@ func Salvage(src, out *os.File, options Options) (SalvageReport, error) {
 		return report, err
 	}
 	report.OutputFileEnd = fileEndOut
+	return report, nil
+}
+
+// salvageColumnarLeaves rebuilds a clean "VCSB" columnar store from surviving
+// validated columnar leaves in ascending (generation, offset) order so newer
+// generations supersede older duplicates across overlapping split history.
+func salvageColumnarLeaves(
+	src, out *os.File,
+	options Options,
+	storeID [16]byte,
+	leafBounds storeio.CommonPrimaryLeafBounds,
+	compactHits []salvageLeafHit,
+	columnarHits []salvageLeafHit,
+	report SalvageReport,
+) (SalvageReport, error) {
+	// Reject mixed stores containing non-empty compact ("VCS1") leaves alongside
+	// columnar ("VCSB") leaves; empty compact leaves from initial Create are ignored.
+	for _, hit := range compactHits {
+		buf := make([]byte, hit.length)
+		if _, err := src.ReadAt(buf, int64(hit.offset)); err != nil {
+			return report, err
+		}
+		bucket := storeio.BucketID(hit.logicalID - storeio.PrimaryLeafLogicalIDBase)
+		expected := storeio.PageRef{
+			Offset: hit.offset, LogicalID: hit.logicalID,
+			Generation: hit.generation, Length: uint32(hit.length),
+			Kind: storeio.PagePrimaryLeaf,
+		}
+		stripe, err := storeio.OpenCompactPrimaryStripe(
+			buf, storeID, bucket, expected,
+			salvageSelectingGeneration, leafBounds,
+		)
+		if err != nil {
+			return report, fmt.Errorf("vibedb: salvage re-open compact leaf: %w", err)
+		}
+		if stripe.Len() != 0 {
+			return report, ErrColumnarLeafMismatch
+		}
+	}
+
+	// Apply surviving columnar leaves in ascending (generation, offset) order so
+	// last-write-wins overwrites older generations on duplicate keys.
+	sort.Slice(columnarHits, func(i, j int) bool {
+		if columnarHits[i].generation != columnarHits[j].generation {
+			return columnarHits[i].generation < columnarHits[j].generation
+		}
+		return columnarHits[i].offset < columnarHits[j].offset
+	})
+
+	salvageOpts := options
+	salvageOpts.Durability = DurabilityAsyncVisible
+	col, err := Create(out, salvageOpts)
+	if err != nil {
+		return report, err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = col.Close()
+		}
+	}()
+
+	batch := columnbatch.GetBatch()
+	defer columnbatch.PutBatch(batch)
+	var (
+		keys     [][]byte
+		keyArena []byte
+	)
+	for _, hit := range columnarHits {
+		buf := make([]byte, hit.length)
+		if _, err := src.ReadAt(buf, int64(hit.offset)); err != nil {
+			return report, err
+		}
+		bucket := storeio.BucketID(hit.logicalID - storeio.PrimaryLeafLogicalIDBase)
+		expected := storeio.PageRef{
+			Offset: hit.offset, LogicalID: hit.logicalID,
+			Generation: hit.generation, Length: uint32(hit.length),
+			Kind: storeio.PagePrimaryLeaf,
+		}
+		view, err := storeio.OpenColumnarPrimaryLeaf(
+			buf, storeID, bucket, expected,
+			salvageSelectingGeneration, leafBounds,
+		)
+		if err != nil {
+			return report, fmt.Errorf("vibedb: salvage re-open columnar leaf: %w", err)
+		}
+		report.BucketsKept++
+		if view.Len() == 0 {
+			continue
+		}
+		var ok bool
+		keys, keyArena, ok = view.DecodeKeysInto(keys[:0], keyArena[:0])
+		if !ok {
+			return report, fmt.Errorf("vibedb: salvage columnar keys")
+		}
+		if err := view.DecodeInto(batch); err != nil {
+			return report, fmt.Errorf("vibedb: salvage columnar batch: %w", err)
+		}
+		before := col.Len()
+		if err := col.PutColumnarBatch(keys, batch); err != nil {
+			return report, fmt.Errorf("vibedb: salvage put columnar batch: %w", err)
+		}
+		inserted := int(col.Len() - before)
+		if inserted < len(keys) {
+			report.DuplicateSkipped += len(keys) - inserted
+		}
+	}
+
+	report.Documents = int(col.Len())
+	if err := col.Flush(); err != nil {
+		return report, err
+	}
+	closed = true
+	if err := col.Close(); err != nil {
+		return report, err
+	}
+	outInfo, err := out.Stat()
+	if err != nil {
+		return report, err
+	}
+	report.OutputFileEnd = outInfo.Size()
 	return report, nil
 }
