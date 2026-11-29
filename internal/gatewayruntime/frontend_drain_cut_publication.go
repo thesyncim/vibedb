@@ -5,13 +5,28 @@ import (
 	cryptorand "crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
+	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
+
+const frontendDrainSameCutRetryBackoff = 100 * time.Millisecond
+
+func frontendDrainPreparedAckSameCutRetryable(ctx context.Context, err error) bool {
+	if ctx == nil || ctx.Err() != nil || err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded)
+}
 
 // publishCanonicalFrontendDrainCut distributes a complete catalog/service cut
 // after a publication callback. A cut without a drain subject is a normal
@@ -25,51 +40,70 @@ import (
 func (runtime *Runtime) publishCanonicalFrontendDrainCut(
 	ctx context.Context, nodeCut gateway.NodeDirectoryCut, sourceCut frontenddrain.PreparedAckCut,
 	catalog *gateway.Snapshot,
-) error {
+) ([32]byte, error) {
 	if runtime == nil || ctx == nil || !nodeCut.Valid() || !sourceCut.Valid() ||
 		catalog == nil || catalog.Generation() != sourceCut.CatalogGeneration ||
 		nodeCut.Revision != sourceCut.DirectoryRevision ||
 		nodeCut.Digest != sourceCut.DirectoryDigest ||
 		nodeCut.CatalogGeneration != sourceCut.CatalogGeneration {
-		return fmt.Errorf("%w: invalid canonical publication input", gateway.ErrScalingRevision)
+		return [32]byte{}, fmt.Errorf("%w: invalid canonical publication input", gateway.ErrScalingRevision)
 	}
 	currentNodes, currentCut, currentCatalog := nodeCut, sourceCut, catalog
-	const maxPublicationRounds = 3
+	const maxPublicationRounds = 5
 	var lastPublishErr error
 	for round := 0; round < maxPublicationRounds; round++ {
 		publishErr := runtime.publishCanonicalFrontendDrainCutOnce(ctx, currentNodes, currentCut, currentCatalog)
 		if publishErr == nil {
-			return nil
+			return currentCut.Digest(), nil
 		}
 		lastPublishErr = publishErr
 		moved := errors.Is(publishErr, frontenddrain.ErrPreparedAckCutMoved)
 		revision := errors.Is(publishErr, gateway.ErrScalingRevision) && !errors.Is(publishErr, gateway.ErrScalingIdentity)
 		if !moved && !revision {
-			return publishErr
+			return [32]byte{}, publishErr
 		}
 		if round+1 == maxPublicationRounds {
-			return publishErr
+			return [32]byte{}, publishErr
 		}
 		projection, readErr := runtime.readLiveControlDirectoryProjection(ctx)
 		if readErr != nil {
-			return readErr
+			return [32]byte{}, readErr
 		}
 		if !projection.fullCut.Valid() {
-			return fmt.Errorf("%w: reread canonical publication cut is invalid after round=%d initial-directory=%d initial-digest=%x initial-catalog=%d initial-full=%x",
+			return [32]byte{}, fmt.Errorf("%w: reread canonical publication cut is invalid after round=%d initial-directory=%d initial-digest=%x initial-catalog=%d initial-full=%x",
 				gateway.ErrScalingRevision, round, currentNodes.Revision, currentNodes.Digest,
 				currentNodes.CatalogGeneration, currentCut.Digest())
 		}
 		if projection.fullCut.Digest() == currentCut.Digest() {
-			// A moved response is retryable only after the authority has
-			// advanced. Never spin the same exact request against an unchanged
-			// floor after a lost/ambiguous receiver response.
-			return publishErr
+			// A moved response or protocol close is retryable only after the
+			// authority has advanced. A per-RPC socket timeout while the caller
+			// context still has budget is safe to retry for the outstanding
+			// receivers because InstallFrontendDrainServiceCut is idempotent
+			// and frontendDrainAckedReceivers skips already-acked peers.
+			if !frontendDrainPreparedAckSameCutRetryable(ctx, publishErr) {
+				return [32]byte{}, publishErr
+			}
+			timer := time.NewTimer(frontendDrainSameCutRetryBackoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return [32]byte{}, errors.Join(publishErr, ctx.Err())
+			}
+			continue
 		}
 		// Keep the local semantic receiver at the same complete cut that the
 		// next physical round will install. This call is intentionally below
 		// refreshLiveControlDirectory's gate; the caller already owns it.
-		if applyErr := runtime.applyLiveControlDirectoryProjection(ctx, projection); applyErr != nil {
-			return applyErr
+		var applyErr error
+		projection, applyErr = runtime.applyOrRefreshLiveControlDirectoryProjection(ctx, projection)
+		if applyErr != nil {
+			return [32]byte{}, applyErr
+		}
+		if !projection.fullCut.Valid() {
+			return [32]byte{}, fmt.Errorf("%w: reread canonical publication cut is invalid after round=%d initial-directory=%d initial-digest=%x initial-catalog=%d initial-full=%x",
+				gateway.ErrScalingRevision, round, currentNodes.Revision, currentNodes.Digest,
+				currentNodes.CatalogGeneration, currentCut.Digest())
 		}
 		currentNodes = gateway.NodeDirectoryCut{
 			Revision: projection.cut.Revision, Digest: projection.fullCut.DirectoryDigest,
@@ -79,9 +113,9 @@ func (runtime *Runtime) publishCanonicalFrontendDrainCut(
 		currentCatalog = projection.catalog
 	}
 	if lastPublishErr != nil {
-		return lastPublishErr
+		return [32]byte{}, lastPublishErr
 	}
-	return fmt.Errorf("%w: canonical publication exhausted without a round", gateway.ErrScalingRevision)
+	return [32]byte{}, fmt.Errorf("%w: canonical publication exhausted without a round", gateway.ErrScalingRevision)
 }
 
 func (runtime *Runtime) publishCanonicalFrontendDrainCutOnce(

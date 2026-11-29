@@ -1371,11 +1371,26 @@ func (ix *Index) scoreInto(q Query, acc *[]Scored) {
 	ix.scoreIntoWithScratch(sc, q, acc)
 }
 
-// scoreIntoWithScratch accumulates q's BM25 over its matching documents. Terms and
-// phrases score from posting frequencies; proximity, relations, filters, and
-// thresholds score their resulting span counts as occurrence frequencies;
-// booleans sum their children. Every level scales by its boost.
+// scoreIntoWithScratch appends q's BM25 over its matching documents to acc.
+// Terms and phrases score from posting frequencies; proximity, relations,
+// filters, and thresholds score their resulting span counts as occurrence
+// frequencies; booleans sum their children. Every level scales by its boost.
+//
+// Canonical score: for any query, a document's score is the left fold
+// (from 0) of its matching kids' contributions in query-kid order, times
+// the node's boost, evaluated recursively — a term contributes
+// bm25One(idf, avg, termBoost, tf, dl). It never depends on DocID
+// assignment, list lengths, gates, or which path ran: this streaming
+// pipeline, the AND cores (score_and.go), WAND (score_wand.go), the
+// sealed stream readers, and ScoreSingle all produce these bits, so
+// rankings from several layers or shards merge exactly.
+//
+// Each call appends only to acc[len(acc):] and leaves a document-ascending
+// run with one entry per matching document: boolean nodes work on their
+// own suffix, so nesting never merges, filters, or scales a sibling's
+// contributions.
 func (ix *Index) scoreIntoWithScratch(sc *queryScratch, q Query, acc *[]Scored) {
+	base := len(*acc)
 	switch q.Op {
 	case OpTerm:
 		ix.scoreTerm(sc, q.Term, q.boostOf(), acc)
@@ -1385,14 +1400,12 @@ func (ix *Index) scoreIntoWithScratch(sc *queryScratch, q Query, acc *[]Scored) 
 		if len(q.Kids) == 0 {
 			return
 		}
-		for _, k := range q.Kids {
-			ix.scoreIntoWithScratch(sc, k, acc)
-		}
-		mergeScores(acc)
+		ix.scoreKids(sc, q.Kids, acc)
 		// Summation ranges over the union; AND ranks only the intersection.
 		var keep []DocID
 		if allTerms(q.Kids) {
 			keep = ix.matchTermsIntoWithScratch(sc, q.Kids, sc.matchKeep[:0])
+			sc.matchKeep = keep[:0]
 		} else {
 			keep = ix.matchInto(sc, q.Kids[0], nil)
 			for _, k := range q.Kids[1:] {
@@ -1400,82 +1413,133 @@ func (ix *Index) scoreIntoWithScratch(sc *queryScratch, q Query, acc *[]Scored) 
 				keep = intersectInto(keep, other, keep[:0])
 			}
 		}
-		filterScored(acc, keep)
-		sc.matchKeep = keep[:0]
-		scaleScores(acc, q.boostOf())
+		filterScored(acc, base, keep)
+		scaleScores((*acc)[base:], q.boostOf())
 	case OpOr:
-		for _, k := range q.Kids {
-			ix.scoreIntoWithScratch(sc, k, acc)
-		}
-		mergeScores(acc)
-		scaleScores(acc, q.boostOf())
+		ix.scoreKids(sc, q.Kids, acc)
+		scaleScores((*acc)[base:], q.boostOf())
 	case OpAndNot:
 		if len(q.Kids) == 0 {
 			return
 		}
-		var pos []Scored
-		ix.scoreIntoWithScratch(sc, q.Kids[0], &pos)
+		ix.scoreIntoWithScratch(sc, q.Kids[0], acc)
 		var banned []DocID
 		for _, k := range q.Kids[1:] {
 			banned = ix.matchInto(sc, k, banned)
 		}
 		sortDocIDs(banned)
 		banned = dedupeInto(banned)
-		sortScoredByDoc(pos)
-		i, j := 0, 0
-		for i < len(pos) && j < len(banned) {
-			switch {
-			case pos[i].Doc < banned[j]:
-				*acc = append(*acc, pos[i])
-				i++
-			case pos[i].Doc > banned[j]:
-				j++
-			default:
-				i++
-				j++
-			}
-		}
-		*acc = append(*acc, pos[i:]...)
-		scaleScores(acc, q.boostOf())
+		subtractScored(acc, base, banned)
+		scaleScores((*acc)[base:], q.boostOf())
 	case OpAll:
 		for id := range ix.docs {
 			*acc = append(*acc, Scored{Doc: id, Score: q.boostOf()})
 		}
+		// Map order is random; the run contract wants ascending docs.
+		sortScoredByDoc((*acc)[base:])
 	case OpAtLeast:
-		for _, k := range q.Kids {
-			ix.scoreIntoWithScratch(sc, k, acc)
-		}
-		// Keep only documents matching enough kids, then merge.
+		ix.scoreKids(sc, q.Kids, acc)
+		// Keep only documents matching enough kids.
 		lists := make([][]DocID, 0, len(q.Kids))
 		for _, k := range q.Kids {
 			lists = append(lists, ix.matchInto(sc, k, nil))
 		}
-		keep := atLeastDocs(lists, q.Threshold)
-		sortScoredByDoc(*acc)
-		w, j := 0, 0
-		for _, s := range *acc {
-			for j < len(keep) && keep[j] < s.Doc {
-				j++
-			}
-			if j < len(keep) && keep[j] == s.Doc {
-				(*acc)[w] = s
-				w++
-			}
-		}
-		*acc = (*acc)[:w]
-		mergeScores(acc)
-		scaleScores(acc, q.boostOf())
+		filterScored(acc, base, atLeastDocs(lists, q.Threshold))
+		scaleScores((*acc)[base:], q.boostOf())
 	default:
 		ix.scoreSpans(sc, ix.evalIntoWithScratch(sc, q, nil), q.boostOf(), acc)
 	}
 }
 
-// filterScored keeps accumulated hits whose document is in keep. acc must
-// be document-ordered (as mergeScores leaves it) and keep ascending.
-func filterScored(acc *[]Scored, keep []DocID) {
+// scoreKids appends every kid's run in query order, then folds the runs
+// into one document-ascending run whose per-document sums add kid
+// contributions in kid order (the canonical fold). Run boundaries ride a
+// scratch stack, so nested booleans push above their parent's marks.
+func (ix *Index) scoreKids(sc *queryScratch, kids []Query, acc *[]Scored) {
+	base := len(*acc)
+	mark := len(sc.runEnds)
+	for _, k := range kids {
+		ix.scoreIntoWithScratch(sc, k, acc)
+		sc.runEnds = append(sc.runEnds, len(*acc))
+	}
+	sc.mergeRuns(acc, base, sc.runEnds[mark:])
+	sc.runEnds = sc.runEnds[:mark]
+}
+
+// runHead is one kid run's cursor in mergeRuns: next row, end, and kid
+// index, the tie-break that makes equal documents pop in kid order.
+type runHead struct {
+	pos, end, kid int
+}
+
+// mergeRuns k-way merges the document-ascending, duplicate-free runs
+// acc[base:ends[0]], acc[ends[0]:ends[1]], ... into one run at acc[base:],
+// summing a document's entries from 0 in run (kid) order. A heap keyed by
+// (doc, kid) pops every entry of one document consecutively and in kid
+// order, so the sums are exactly the canonical left fold, in O(n log k)
+// with no allocation once mergeOut and runHeads are warm. One non-empty
+// run is already canonical and stays in place.
+func (sc *queryScratch) mergeRuns(acc *[]Scored, base int, ends []int) {
 	s := *acc
-	w, j := 0, 0
-	for _, h := range s {
+	h := sc.runHeads[:0]
+	start := base
+	for k, e := range ends {
+		if e > start {
+			h = append(h, runHead{pos: start, end: e, kid: k})
+		}
+		start = e
+	}
+	if len(h) < 2 {
+		sc.runHeads = h[:0]
+		return
+	}
+	less := func(a, b runHead) bool {
+		da, db := s[a.pos].Doc, s[b.pos].Doc
+		return da < db || (da == db && a.kid < b.kid)
+	}
+	down := func(i int) {
+		for {
+			m, l, r := i, 2*i+1, 2*i+2
+			if l < len(h) && less(h[l], h[m]) {
+				m = l
+			}
+			if r < len(h) && less(h[r], h[m]) {
+				m = r
+			}
+			if m == i {
+				return
+			}
+			h[i], h[m] = h[m], h[i]
+			i = m
+		}
+	}
+	for i := len(h)/2 - 1; i >= 0; i-- {
+		down(i)
+	}
+	out := sc.mergeOut[:0]
+	for len(h) > 0 {
+		e := s[h[0].pos]
+		if n := len(out); n > 0 && out[n-1].Doc == e.Doc {
+			out[n-1].Score += e.Score
+		} else {
+			out = append(out, Scored{Doc: e.Doc, Score: 0 + e.Score})
+		}
+		if h[0].pos++; h[0].pos == h[0].end {
+			h[0] = h[len(h)-1]
+			h = h[:len(h)-1]
+		}
+		down(0)
+	}
+	*acc = append(s[:base], out...)
+	sc.mergeOut, sc.runHeads = out[:0], h[:0]
+}
+
+// filterScored keeps acc[base:] hits whose document is in keep. The run
+// must be document-ordered and keep ascending.
+func filterScored(acc *[]Scored, base int, keep []DocID) {
+	s := *acc
+	w, j := base, 0
+	for _, h := range s[base:] {
 		for j < len(keep) && keep[j] < h.Doc {
 			j++
 		}
@@ -1487,13 +1551,31 @@ func filterScored(acc *[]Scored, keep []DocID) {
 	*acc = s[:w]
 }
 
-// scaleScores multiplies accumulated hits by a group boost.
-func scaleScores(acc *[]Scored, boost float64) {
+// subtractScored drops acc[base:] hits whose document is in banned; both
+// ascending.
+func subtractScored(acc *[]Scored, base int, banned []DocID) {
+	s := *acc
+	w, j := base, 0
+	for _, h := range s[base:] {
+		for j < len(banned) && banned[j] < h.Doc {
+			j++
+		}
+		if j < len(banned) && banned[j] == h.Doc {
+			continue
+		}
+		s[w] = h
+		w++
+	}
+	*acc = s[:w]
+}
+
+// scaleScores multiplies one node's run by its boost.
+func scaleScores(run []Scored, boost float64) {
 	if boost == 1 {
 		return
 	}
-	for i := range *acc {
-		(*acc)[i].Score *= boost
+	for i := range run {
+		run[i].Score *= boost
 	}
 }
 
@@ -1567,27 +1649,6 @@ func (ix *Index) scoreSpans(qsc *queryScratch, spans []spanHit, boost float64, a
 // ln(1 + (N - df + 0.5) / (df + 0.5)): always positive, and decreasing in df.
 func idf(nDocs, df int) float64 {
 	return math.Log1p((float64(nDocs-df) + 0.5) / (float64(df) + 0.5))
-}
-
-// mergeScores collapses duplicate docs (from OR/AND children) by summation,
-// keeping the slice sorted for the caller. Sum-then-sort keeps multi-term
-// scoring additive, as BM25 requires.
-func mergeScores(acc *[]Scored) {
-	s := *acc
-	if len(s) < 2 {
-		return
-	}
-	sortScoredByDoc(s)
-	w := 0
-	for r := 1; r < len(s); r++ {
-		if s[r].Doc == s[w].Doc {
-			s[w].Score += s[r].Score
-		} else {
-			w++
-			s[w] = s[r]
-		}
-	}
-	*acc = s[:w+1]
 }
 
 // The sorts below use slices.SortFunc with package-level comparators: unlike

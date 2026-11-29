@@ -162,9 +162,9 @@ func applyTinTopK(w *Workspace, spec tinTopKSpec) bool {
 		// with. Scoring the full match set still skips every per-row
 		// retokenization, which is where the time used to go. Segmented
 		// snapshots serve lone terms (bit-identical merge) and
-		// all-term conjunctions (shared-df shortest-first order,
-		// agreeing to 1 ulp with identical order outside pathological
-		// near-ties; see tin.ScoreSegmentedFull); anything else
+		// all-term conjunctions (shortest-first intersection summed in
+		// query-kid order, so scores are bit-identical; see
+		// tin.ScoreSegmentedFull); anything else
 		// declines to the single index, and to the ordinary scan
 		// when it is unbuilt.
 		segServed := false

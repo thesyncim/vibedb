@@ -1487,7 +1487,8 @@ func (sr *SealedReader) TopKAndWithStats(
 	sc, pooled := borrowScratch(scratch)
 	defer releaseScratch(sc, pooled)
 
-	// Reorder shortest-first by df (matching scoreAndTopKCore).
+	// Reorder shortest-first by df (matching scoreAndTopKCore); the
+	// reorder drives the leapfrog only, never the summation order.
 	short := 0
 	for i := range kids {
 		if df(kids[i].Term) < df(kids[short].Term) {
@@ -1558,11 +1559,15 @@ func (sr *SealedReader) TopKAndWithStats(
 		if allEqual {
 			dl := float64(sr.docLength(maxDoc))
 			sum := 0.0
-			for i := range curs {
-				if err := sr.streamWandEnsureLoaded(&curs[i], wandHdrs, sc, &stats); err != nil {
+			// Fold in query-kid order (cursor short holds kid 0 and
+			// cursor 0 kid short): the canonical sum, identical to the
+			// in-memory AND cores and the streaming pipeline.
+			for ki := range curs {
+				c := &curs[swappedLane(ki, short)]
+				if err := sr.streamWandEnsureLoaded(c, wandHdrs, sc, &stats); err != nil {
 					return out, stats, err
 				}
-				sum += bm25One(curs[i].idfV, avg, curs[i].boost, float64(curs[i].cnts[curs[i].wrow]), dl)
+				sum += bm25One(c.idfV, avg, c.boost, float64(c.cnts[c.wrow]), dl)
 			}
 			c := Scored{Doc: maxDoc, Score: sum * outerBoost}
 			if bounded {

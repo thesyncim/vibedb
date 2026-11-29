@@ -681,7 +681,7 @@ func TestSealedStreamFullQueryParityConcurrentAndMaterialize(t *testing.T) {
 				t.Fatalf("len=%d, want %d", len(got), len(want))
 			}
 			for i := range want {
-				if got[i].Doc != want[i].Doc || math.Abs(got[i].Score-want[i].Score) > 1e-12 {
+				if got[i].Doc != want[i].Doc || math.Float64bits(got[i].Score) != math.Float64bits(want[i].Score) {
 					t.Fatalf("rank %d: got %+v, want %+v", i, got[i], want[i])
 				}
 			}
@@ -724,7 +724,7 @@ func TestSealedStreamFullQueryParityConcurrentAndMaterialize(t *testing.T) {
 			t.Fatalf("MaterializeIndex %q: len=%d, want %d", tc.tinql, len(g), len(w))
 		}
 		for i := range w {
-			if g[i].Doc != w[i].Doc || math.Abs(g[i].Score-w[i].Score) > 1e-12 {
+			if g[i].Doc != w[i].Doc || math.Float64bits(g[i].Score) != math.Float64bits(w[i].Score) {
 				t.Fatalf("MaterializeIndex %q rank %d: got %+v, want %+v", tc.tinql, i, g[i], w[i])
 			}
 		}
@@ -746,7 +746,7 @@ func TestSealedStreamFullQueryParityConcurrentAndMaterialize(t *testing.T) {
 			t.Fatalf("mutated MaterializeIndex %q: len=%d, want %d", tinql, len(g), len(w))
 		}
 		for i := range w {
-			if g[i].Doc != w[i].Doc || math.Abs(g[i].Score-w[i].Score) > 1e-12 {
+			if g[i].Doc != w[i].Doc || math.Float64bits(g[i].Score) != math.Float64bits(w[i].Score) {
 				t.Fatalf("mutated MaterializeIndex %q rank %d: got %+v, want %+v", tinql, i, g[i], w[i])
 			}
 		}
@@ -790,7 +790,7 @@ func TestSealedStreamEdgeCasesAndHardenedValidation(t *testing.T) {
 		t.Fatalf("large phrase len=%d want=%d", len(gotPh), len(wantPh))
 	}
 	for i := range wantPh {
-		if gotPh[i].Doc != wantPh[i].Doc || math.Abs(gotPh[i].Score-wantPh[i].Score) > 1e-12 {
+		if gotPh[i].Doc != wantPh[i].Doc || math.Float64bits(gotPh[i].Score) != math.Float64bits(wantPh[i].Score) {
 			t.Fatalf("large phrase rank %d: got %+v want %+v", i, gotPh[i], wantPh[i])
 		}
 	}

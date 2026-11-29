@@ -3,6 +3,7 @@ package gatewayruntime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -209,14 +210,21 @@ func bindRuntimeServiceDirectory(
 	}
 	applied, err := binder.InstallFrontendDrainServiceCut(ctx, cut)
 	if err != nil {
+		if errors.Is(err, serviceauthz.ErrServiceDirectoryStale) {
+			return nil, fmt.Errorf("install complete service directory on semantic transport: %w", errors.Join(gateway.ErrScalingRevision, err))
+		}
 		return nil, fmt.Errorf("install complete service directory on semantic transport: %w", err)
 	}
 	if applied != cut.ServiceDirectoryRevision {
+		if applied > cut.ServiceDirectoryRevision {
+			return nil, fmt.Errorf("%w: semantic transport applied revision %d, cut revision %d",
+				errors.Join(errGatewayControlDirectory, gateway.ErrScalingRevision), applied, cut.ServiceDirectoryRevision)
+		}
 		return nil, fmt.Errorf("%w: semantic transport applied revision %d, cut revision %d", errGatewayControlDirectory, applied, cut.ServiceDirectoryRevision)
 	}
 	coordinates, ok := binder.ServiceCutCoordinates()
 	if !ok || coordinates != cut.ReadFloor() {
-		return nil, fmt.Errorf("%w: semantic transport retained incomplete service-directory floor", errGatewayControlDirectory)
+		return nil, fmt.Errorf("%w: semantic transport retained incomplete service-directory floor", errors.Join(errGatewayControlDirectory, gateway.ErrScalingRevision))
 	}
 	directory := binder.ServiceDirectoryGate()
 	if directory == nil {

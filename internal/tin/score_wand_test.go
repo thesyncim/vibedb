@@ -39,8 +39,8 @@ func streamOrTopK(ix *Index, q Query, topK int) []Scored {
 }
 
 // TestScoreOrWandTopKExact proves WAND ranks like streaming: identical
-// Doc order with scores agreeing to 1e-12 (fixed kid-order sums versus
-// mergeScores order, the AND contract), over open and sealed twins,
+// Doc order with bit-identical scores (both fold kids in query order),
+// over open and sealed twins,
 // boosts, missing kids, ties, and every topK. Ubiquitous disjunctions
 // must decline through the pre-gate instead of paying cursor overhead.
 func TestScoreOrWandTopKExact(t *testing.T) {
@@ -80,7 +80,7 @@ func TestScoreOrWandTopKExact(t *testing.T) {
 						t.Fatalf("sealed=%v %s topK=%d hit %d doc = %v, want %v",
 							sealed, pattern, topK, i, got[i].Doc, want[i].Doc)
 					}
-					if !scoresClose(got[i].Score, want[i].Score) {
+					if !scoresExact(got[i].Score, want[i].Score) {
 						t.Fatalf("sealed=%v %s topK=%d hit %d score = %v, want %v",
 							sealed, pattern, topK, i, got[i].Score, want[i].Score)
 					}
@@ -141,7 +141,7 @@ func TestScoreOrWandTopKMatchesScore(t *testing.T) {
 				if got[i].Doc != want[i].Doc {
 					t.Fatalf("%s topK=%d hit %d doc = %v, want %v", pattern, topK, i, got[i].Doc, want[i].Doc)
 				}
-				if !scoresClose(got[i].Score, want[i].Score) {
+				if !scoresExact(got[i].Score, want[i].Score) {
 					t.Fatalf("%s topK=%d hit %d score = %v, want %v", pattern, topK, i, got[i].Score, want[i].Score)
 				}
 			}

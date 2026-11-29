@@ -210,16 +210,13 @@ func TestDistributedExactParityWithSingleNode(t *testing.T) {
 					if len(got) != len(want) {
 						t.Fatalf("N=%d %s topK=%d vs mono.Score: len=%d, want %d", nShards, tc.name, topK, len(got), len(want))
 					}
+					// Every shape, 3+ kid conjunctions included, folds
+					// kids in query order: bit-identical to the monolith.
 					for i := range want {
-						if tc.q.Op == OpTerm || len(tc.q.Kids) <= 2 {
-							if got[i].Doc != want[i].Doc ||
-								math.Float64bits(got[i].Score) != math.Float64bits(want[i].Score) {
-								t.Fatalf("N=%d %s topK=%d rank %d vs mono.Score: got %+v, want %+v",
-									nShards, tc.name, topK, i, got[i], want[i])
-							}
-						} else if math.Abs(got[i].Score-want[i].Score) > 1e-12*math.Max(1, math.Abs(want[i].Score)) {
-							t.Fatalf("N=%d %s topK=%d rank %d vs mono.Score: score %.17g != %.17g",
-								nShards, tc.name, topK, i, got[i].Score, want[i].Score)
+						if got[i].Doc != want[i].Doc ||
+							math.Float64bits(got[i].Score) != math.Float64bits(want[i].Score) {
+							t.Fatalf("N=%d %s topK=%d rank %d vs mono.Score: got %+v, want %+v",
+								nShards, tc.name, topK, i, got[i], want[i])
 						}
 					}
 				}

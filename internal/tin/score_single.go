@@ -253,15 +253,16 @@ func (v docView) scoreSingleUnsorted(q Query, cur *scoreCursor) (float64, bool) 
 		if len(q.Kids) == 0 {
 			return 0, false
 		}
+		// No short-circuit, as for AND: every kid consumes its pinned
+		// idfs, or later siblings would read the wrong ones.
 		s, ok := v.scoreSingleUnsorted(q.Kids[0], cur)
+		for _, k := range q.Kids[1:] {
+			if _, banned := v.scoreSingleUnsorted(k, cur); banned {
+				ok = false
+			}
+		}
 		if !ok {
 			return 0, false
-		}
-		for _, k := range q.Kids[1:] {
-			_, banned := v.scoreSingleUnsorted(k, cur)
-			if banned {
-				return 0, false
-			}
 		}
 		return s * q.boostOf(), true
 	case OpAll:
@@ -307,6 +308,22 @@ func (c *scoreCursor) nextIdf() float64 {
 	idf := c.st.idfs[c.at]
 	c.at++
 	return idf
+}
+
+// skipKids consumes the idfs RefreshScoreStats pinned for kids' subtrees
+// without scoring them: a span node scores its own spans, but the walk
+// pinned its kids' idfs too, and later siblings must not read them.
+func (c *scoreCursor) skipKids(kids []Query) {
+	for _, k := range kids {
+		switch k.Op {
+		case OpTerm, OpPhrase,
+			OpThen, OpNear, OpWithin,
+			OpEncloses, OpEnclosedBy, OpOverlapping, OpBefore, OpAfter,
+			OpFilter:
+			c.at++
+		}
+		c.skipKids(k.Kids)
+	}
 }
 
 // scoreSingleInto mirrors scoreInto for one document: it returns the row's
@@ -378,15 +395,16 @@ func (v docView) scoreSingleInto(q Query, cur *scoreCursor) (float64, bool) {
 		if len(q.Kids) == 0 {
 			return 0, false
 		}
+		// No short-circuit, as for AND: every kid consumes its pinned
+		// idfs, or later siblings would read the wrong ones.
 		s, ok := v.scoreSingleInto(q.Kids[0], cur)
+		for _, k := range q.Kids[1:] {
+			if _, banned := v.scoreSingleInto(k, cur); banned {
+				ok = false
+			}
+		}
 		if !ok {
 			return 0, false
-		}
-		for _, k := range q.Kids[1:] {
-			_, banned := v.scoreSingleInto(k, cur)
-			if banned {
-				return 0, false
-			}
 		}
 		return s * q.boostOf(), true
 	case OpAll:
@@ -409,6 +427,7 @@ func (v docView) scoreSingleInto(q Query, cur *scoreCursor) (float64, bool) {
 		OpEncloses, OpEnclosedBy, OpOverlapping, OpBefore, OpAfter,
 		OpFilter:
 		idf := cur.nextIdf()
+		cur.skipKids(q.Kids)
 		if st.nDocs == 0 {
 			return 0, false
 		}

@@ -104,8 +104,8 @@ func TestGatherPoolMatchesSpawnGather(t *testing.T) {
 
 // TestGatherPoolPinnedMatchesSpawn proves the pinned pool twins change
 // nothing: top-K and full rankings over terms and conjunctions equal the
-// spawn-per-call segmented paths bit for bit (terms) and Doc order plus
-// 1e-12 (conjunctions), including declines.
+// spawn-per-call segmented paths bit for bit, terms and conjunctions,
+// including declines.
 func TestGatherPoolPinnedMatchesSpawn(t *testing.T) {
 	p := NewGatherPool(3)
 	defer p.Close()
@@ -160,7 +160,7 @@ func TestGatherPoolPinnedMatchesSpawn(t *testing.T) {
 			if gotF[i].Doc != wantF[i].Doc {
 				t.Fatalf("%s full hit %d doc = %v, want %v", pattern, i, gotF[i].Doc, wantF[i].Doc)
 			}
-			if !scoresClose(gotF[i].Score, wantF[i].Score) {
+			if !scoresExact(gotF[i].Score, wantF[i].Score) {
 				t.Fatalf("%s full hit %d score = %v, want %v", pattern, i, gotF[i].Score, wantF[i].Score)
 			}
 		}
@@ -377,11 +377,9 @@ func TestScoreSegmentedExact(t *testing.T) {
 
 // TestScoreSegmentedFullExact proves ScoreSegmentedFull merges the exact
 // full ranking over open and sealed shards, empty and nil shards, and
-// missing terms. Lone terms merge bit-identically; all-term conjunctions
-// accumulate shortest-first by the shared df on every shard, so the
-// merged ranking carries the same Doc order with scores agreeing to
-// 1e-12 (the AND contract in score_and.go) — the corpus below exhibits
-// no near-tie reorder, and any future one fails loudly here.
+// missing terms. Lone terms and all-term conjunctions both merge
+// bit-identically: every shard folds kid scores in query order under the
+// shared view, exactly like the single index.
 func TestScoreSegmentedFullExact(t *testing.T) {
 	for _, sealed := range []bool{false, true} {
 		shards := gatherShardCorpus(4, 2000)
@@ -429,7 +427,7 @@ func TestScoreSegmentedFullExact(t *testing.T) {
 				if got[i].Doc != want[i].Doc {
 					t.Fatalf("sealed=%v %s hit %d doc = %v, want %v", sealed, pattern, i, got[i].Doc, want[i].Doc)
 				}
-				if !scoresClose(got[i].Score, want[i].Score) {
+				if !scoresExact(got[i].Score, want[i].Score) {
 					t.Fatalf("sealed=%v %s hit %d score = %v, want %v", sealed, pattern, i, got[i].Score, want[i].Score)
 				}
 			}
@@ -499,8 +497,8 @@ func TestScoreSegmentedShippedExact(t *testing.T) {
 			t.Fatalf("%s full ranking differs", pattern)
 		}
 	}
-	// Full conjunctions over shipped bundles: same Doc order, 1e-12
-	// scores (the AND contract), exercising the sealed import paths.
+	// Full conjunctions over shipped bundles: bit-identical rankings,
+	// exercising the sealed import paths.
 	for _, pattern := range []string{`zipf AND common`, `tied AND common`} {
 		q := gatherQuery(t, shards, pattern)
 		got, ok := ScoreSegmentedFull(shards, q, nil)
@@ -515,7 +513,7 @@ func TestScoreSegmentedShippedExact(t *testing.T) {
 			if got[i].Doc != want[i].Doc {
 				t.Fatalf("%s hit %d doc = %v, want %v", pattern, i, got[i].Doc, want[i].Doc)
 			}
-			if !scoresClose(got[i].Score, want[i].Score) {
+			if !scoresExact(got[i].Score, want[i].Score) {
 				t.Fatalf("%s hit %d score = %v, want %v", pattern, i, got[i].Score, want[i].Score)
 			}
 		}

@@ -251,7 +251,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 			t.Fatalf("reopened %q: len=%d, want %d", q, len(got), len(want))
 		}
 		for i := range want {
-			if got[i].Key != want[i].Key || math.Abs(got[i].Score-want[i].Score) > 1e-12 {
+			if got[i].Key != want[i].Key || math.Float64bits(got[i].Score) != math.Float64bits(want[i].Score) {
 				t.Fatalf("reopened %q rank %d: got %+v, want %+v", q, i, got[i], want[i])
 			}
 		}
@@ -297,7 +297,7 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 		t.Fatalf("complex len=%d, want %d", len(gotComplex), len(wantComplex))
 	}
 	for i := range wantComplex {
-		if gotComplex[i].Key != wantComplex[i].Key || math.Abs(gotComplex[i].Score-wantComplex[i].Score) > 1e-12 {
+		if gotComplex[i].Key != wantComplex[i].Key || math.Float64bits(gotComplex[i].Score) != math.Float64bits(wantComplex[i].Score) {
 			t.Fatalf("complex rank %d: got %+v, want %+v", i, gotComplex[i], wantComplex[i])
 		}
 	}

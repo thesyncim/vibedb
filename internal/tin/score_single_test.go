@@ -20,6 +20,13 @@ var scoreCorpusInputs = []string{
 	`appl*`, `p?ach`, `apple~1`, `aardvark TO cat`, `MATCHES fuji`,
 	`CONTAINS banana`, `wi-fi`, `jalapeno`, `apple^2`, `"apple banana"^1.5`,
 	`(apple OR dog) WITHIN 4`, `apple IN WORDS 1 TO 3`,
+	// Booleans over span kids: every kid must leave a document-ascending
+	// run for the canonical fold, whatever its arm.
+	`"fuji apple" OR dog OR (peach NEAR/3 rain)`,
+	`("fuji apple" AND pie) OR (alpha BEFORE gamma) OR lazy`,
+	`apple AND (fuji NEAR/1 apple)^2`,
+	`(apple IN FIRST 2 WORDS) OR "big _ wolf" OR * OR (security NEAR/5 threat)`,
+	`(lazy OR alpha) AND NOT (title NOT OVERLAPPING disclaimer)`,
 }
 
 var scoreCorpusDocs = []string{
@@ -33,9 +40,9 @@ var scoreCorpusDocs = []string{
 
 // TestScoreSingleAgreesWithScore proves the transient scorer mirrors the
 // index scorer: for every document and every query shape, ScoreSingle
-// equals the document's ix.Score entry (0 when absent). The 1e-12 relative
-// tolerance is the documented scalar/vector kernel rounding gap, never a
-// ranking flip; NaN equals NaN.
+// equals the document's ix.Score entry (0 when absent), bit for bit: the
+// scalar and vector kernels round identically and every path folds kids
+// in query order. NaN equals NaN.
 func TestScoreSingleAgreesWithScore(t *testing.T) {
 	ix := NewIndex()
 	for id, text := range scoreCorpusDocs {
@@ -63,25 +70,19 @@ func TestScoreSingleAgreesWithScore(t *testing.T) {
 			if !found && got != 0 {
 				t.Fatalf("%q doc %d: transient %v, index absent", input, id+1, got)
 			}
-			if found && !scoresClose(got, want) {
+			if found && !scoresExact(got, want) {
 				t.Fatalf("%q doc %d: transient %v != index %v", input, id+1, got, want)
 			}
 		}
 	}
 }
 
-func scoresClose(a, b float64) bool {
+// scoresExact compares two scores bit for bit; NaN equals NaN.
+func scoresExact(a, b float64) bool {
 	if math.IsNaN(a) && math.IsNaN(b) {
 		return true
 	}
-	if a == b {
-		return true
-	}
-	den := math.Max(math.Abs(a), math.Abs(b))
-	if den == 0 {
-		return true
-	}
-	return math.Abs(a-b)/den <= 1e-12
+	return math.Float64bits(a) == math.Float64bits(b)
 }
 
 // TestScoreSingleZeroAlloc pins the transient scorer's warm budget: a term

@@ -67,15 +67,24 @@ func (reader *refreshDedupRuntimeCutReader) set(cut gateway.FrontendDrainRuntime
 // prove that an unfinished publication does not leave a successful digest
 // cached for the next retry.
 type refreshDedupPreparedAckOpener struct {
-	mu           sync.Mutex
-	profile      *rafttransport.PeerTLS
-	receiverKey  [32]byte
-	receiverNode rafttransport.NodeID
-	refuseNode   rafttransport.NodeID
-	failNode     rafttransport.NodeID
-	fail         bool
-	calls        int
+	mu                sync.Mutex
+	profile           *rafttransport.PeerTLS
+	receiverKey       [32]byte
+	receiverNode      rafttransport.NodeID
+	refuseNode        rafttransport.NodeID
+	failNode          rafttransport.NodeID
+	timeoutNode       rafttransport.NodeID
+	timeoutsRemaining int
+	fail              bool
+	calls             int
+	onOpen            func(endpoint gateway.ReplicatedEndpoint)
 }
+
+type preparedAckTimeoutError struct{}
+
+func (preparedAckTimeoutError) Error() string   { return "read tcp 127.0.0.1:1->127.0.0.1:2: i/o timeout" }
+func (preparedAckTimeoutError) Timeout() bool   { return true }
+func (preparedAckTimeoutError) Temporary() bool { return true }
 
 func (opener *refreshDedupPreparedAckOpener) OpenShardControlEndpoint(
 	ctx context.Context, endpoint gateway.ReplicatedEndpoint,
@@ -85,16 +94,29 @@ func (opener *refreshDedupPreparedAckOpener) OpenShardControlEndpoint(
 	fail := opener.fail
 	profile := opener.profile
 	refuseNode := opener.refuseNode
+	failNode := opener.failNode
+	timeout := opener.timeoutNode != (rafttransport.NodeID{}) &&
+		endpoint.Node == opener.timeoutNode && opener.timeoutsRemaining > 0
+	if timeout {
+		opener.timeoutsRemaining--
+	}
+	onOpen := opener.onOpen
 	receiverNode := endpoint.Node
 	receiverKey := opener.receiverKey
 	if receiverNode != opener.receiverNode {
 		receiverKey = [32]byte{100 + receiverNode[0]}
 	}
 	opener.mu.Unlock()
+	if onOpen != nil {
+		onOpen(endpoint)
+	}
 	if refuseNode != (rafttransport.NodeID{}) && endpoint.Node == refuseNode {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
 	}
-	if fail || opener.failNode != (rafttransport.NodeID{}) && endpoint.Node == opener.failNode {
+	if timeout {
+		return nil, preparedAckTimeoutError{}
+	}
+	if fail || failNode != (rafttransport.NodeID{}) && endpoint.Node == failNode {
 		return nil, errors.New("injected prepared-ack receiver failure")
 	}
 	clientRaw, serverRaw := net.Pipe()
@@ -381,4 +403,278 @@ func TestRefreshLiveControlDirectoryRetriesOnlyOutstandingReceivers(t *testing.T
 	if got := opener.callsObserved() - before; got != 4 {
 		t.Fatalf("new cut contacted %d receivers, want all 4", got)
 	}
+}
+
+func TestRefreshLiveControlDirectoryRetriesTransientPreparedAckTimeout(t *testing.T) {
+	source, profile, policy, node := refreshDedupExpandedSource(t)
+	reader := &refreshDedupRuntimeCutReader{cut: source}
+	opener := &refreshDedupPreparedAckOpener{
+		profile: profile, receiverNode: node.NodeID, receiverKey: [32]byte(node.ServiceKeyDigest),
+		timeoutNode: rafttransport.NodeID{3}, timeoutsRemaining: 2,
+	}
+	runtime := newRefreshDedupRuntime(t, source, reader, opener, profile, policy)
+
+	if err := runtime.refreshLiveControlDirectory(t.Context()); err != nil {
+		t.Fatalf("transient prepared-ack timeout should converge via bounded retry: %v", err)
+	}
+	if !runtime.publishedFrontendDrainCutValid {
+		t.Fatal("converged publication did not cache the cut digest")
+	}
+	// 4 receivers total + 2 retries of the single timed-out receiver = 6 opens.
+	// Receivers that already acked in round 0 must not be re-contacted.
+	if got := opener.callsObserved(); got != 6 {
+		t.Fatalf("receiver opens=%d, want 6 (4 initial + 2 retries of timed-out peer only)", got)
+	}
+
+	// Exhausting all publication rounds on persistent timeouts returns an error
+	// without caching the failed cut.
+	changed := source
+	changed.CatalogHeadDigest[0]++
+	reader.set(changed)
+	opener.mu.Lock()
+	opener.timeoutsRemaining = 10
+	opener.mu.Unlock()
+	if err := runtime.refreshLiveControlDirectory(t.Context()); err == nil {
+		t.Fatal("persistent timeout unexpectedly succeeded")
+	}
+	if runtime.publishedFrontendDrainCutValid {
+		t.Fatal("failed timeout publication cached a successful cut digest")
+	}
+}
+
+type fusedCutRevisionConflictTransport struct {
+	runtimeFullServiceCutTransportTest
+	localNode rafttransport.NodeID
+	mu        sync.Mutex
+	onInstall func(cut frontenddrain.PreparedAckCut)
+}
+
+func (transport *fusedCutRevisionConflictTransport) LocalNodeID() rafttransport.NodeID {
+	return transport.localNode
+}
+
+func (transport *fusedCutRevisionConflictTransport) InstallFrontendDrainServiceCut(
+	ctx context.Context, cut frontenddrain.PreparedAckCut,
+) (uint64, error) {
+	transport.mu.Lock()
+	hook := transport.onInstall
+	transport.mu.Unlock()
+	if hook != nil {
+		hook(cut)
+	}
+	return transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(ctx, cut)
+}
+
+func TestRefreshLiveControlDirectoryRetriesConcurrentFusedCutRevisionConflict(t *testing.T) {
+	source, profile, policy, node := refreshDedupExpandedSource(t)
+	reader := &refreshDedupRuntimeCutReader{cut: source}
+	opener := &refreshDedupPreparedAckOpener{
+		profile: profile, receiverNode: node.NodeID, receiverKey: [32]byte(node.ServiceKeyDigest),
+	}
+	runtime := newRefreshDedupRuntime(t, source, reader, opener, profile, policy)
+
+	advanced := source
+	advanced.Nodes.Revision++
+	advanced.Nodes.Digest = replication.Digest{41}
+	advanced.ServiceDirectoryRevision++
+	advancedServiceCut, err := runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(
+		t.Context(), advanced, profile, policy.Generation(),
+	)
+	if err != nil {
+		t.Fatalf("advanced service cut: %v", err)
+	}
+	advancedFullCut, err := frontendDrainPreparedAckCutFromRuntimeCut(advanced, advancedServiceCut)
+	if err != nil {
+		t.Fatalf("advanced full cut: %v", err)
+	}
+
+	transport := &fusedCutRevisionConflictTransport{localNode: node.NodeID}
+	// Pre-install initial cut so the transport has a bound service directory gate.
+	initialServiceCut, err := runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(
+		t.Context(), source, profile, policy.Generation(),
+	)
+	if err != nil {
+		t.Fatalf("initial service cut: %v", err)
+	}
+	initialFullCut, err := frontendDrainPreparedAckCutFromRuntimeCut(source, initialServiceCut)
+	if err != nil {
+		t.Fatalf("initial full cut: %v", err)
+	}
+	if _, err := transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(t.Context(), initialFullCut); err != nil {
+		t.Fatalf("seed transport cut: %v", err)
+	}
+	runtime.serviceDirectory = transport.ServiceDirectoryGate()
+	runtime.config.Transport = transport
+
+	// On the second InstallFrontendDrainServiceCut call (when round 0's local
+	// fused prepared-ack receiver attempts to install initialFullCut after
+	// applyLiveControlDirectoryProjection succeeded), simulate a concurrent
+	// refresh advancing both the authority and the local fused shardservice
+	// installer to advancedFullCut. That forces ErrServiceDirectoryStale on the
+	// local fused receiver path and verifies bounded CAS retry convergence.
+	var (
+		installCalls int
+		installErr   error
+	)
+	transport.mu.Lock()
+	transport.onInstall = func(cut frontenddrain.PreparedAckCut) {
+		installCalls++
+		if installCalls == 2 && cut.Digest() == initialFullCut.Digest() {
+			reader.set(advanced)
+			_, installErr = transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(t.Context(), advancedFullCut)
+		}
+	}
+	transport.mu.Unlock()
+
+	if err := runtime.refreshLiveControlDirectory(t.Context()); err != nil {
+		t.Fatalf("concurrent fused cut revision conflict should converge cleanly: %v", err)
+	}
+	if installErr != nil {
+		t.Fatalf("simulated concurrent install failed: %v", installErr)
+	}
+	if !runtime.publishedFrontendDrainCutValid {
+		t.Fatal("converged publication did not mark publishedFrontendDrainCutValid")
+	}
+	if runtime.publishedFrontendDrainCutDigest != advancedFullCut.Digest() {
+		t.Fatalf("cached published digest=%x, want advanced cut digest=%x",
+			runtime.publishedFrontendDrainCutDigest, advancedFullCut.Digest())
+	}
+	// A subsequent refresh at the same advanced cut must be a deduped no-op.
+	before := opener.callsObserved()
+	if err := runtime.refreshLiveControlDirectory(t.Context()); err != nil {
+		t.Fatalf("subsequent unchanged refresh: %v", err)
+	}
+	if got := opener.callsObserved() - before; got != 0 {
+		t.Fatalf("unchanged refresh after converged retry contacted %d receivers, want 0", got)
+	}
+}
+
+func TestRefreshLiveControlDirectoryRetriesApplyRevisionConflict(t *testing.T) {
+	source, profile, policy, node := refreshDedupExpandedSource(t)
+	buildFullCut := func(cut gateway.FrontendDrainRuntimeCut) frontenddrain.PreparedAckCut {
+		t.Helper()
+		serviceCut, err := runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(
+			t.Context(), cut, profile, policy.Generation(),
+		)
+		if err != nil {
+			t.Fatalf("service cut: %v", err)
+		}
+		fullCut, err := frontendDrainPreparedAckCutFromRuntimeCut(cut, serviceCut)
+		if err != nil {
+			t.Fatalf("full cut: %v", err)
+		}
+		return fullCut
+	}
+
+	cut1 := source
+	full1 := buildFullCut(cut1)
+
+	cut2 := cut1
+	cut2.Nodes.Revision++
+	cut2.Nodes.Digest = replication.Digest{42}
+	cut2.ServiceDirectoryRevision++
+	full2 := buildFullCut(cut2)
+
+	cut3 := cut2
+	cut3.Nodes.Revision++
+	cut3.Nodes.Digest = replication.Digest{43}
+	cut3.ServiceDirectoryRevision++
+	full3 := buildFullCut(cut3)
+
+	t.Run("initial-apply-conflict", func(t *testing.T) {
+		reader := &refreshDedupRuntimeCutReader{cut: cut1}
+		opener := &refreshDedupPreparedAckOpener{
+			profile: profile, receiverNode: node.NodeID, receiverKey: [32]byte(node.ServiceKeyDigest),
+		}
+		runtime := newRefreshDedupRuntime(t, cut1, reader, opener, profile, policy)
+		transport := &fusedCutRevisionConflictTransport{localNode: node.NodeID}
+		if _, err := transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(t.Context(), full1); err != nil {
+			t.Fatalf("seed transport cut: %v", err)
+		}
+		runtime.serviceDirectory = transport.ServiceDirectoryGate()
+		runtime.config.Transport = transport
+
+		var (
+			installCalls int
+			installErr   error
+		)
+		transport.mu.Lock()
+		transport.onInstall = func(cut frontenddrain.PreparedAckCut) {
+			installCalls++
+			if installCalls == 1 && cut.Digest() == full1.Digest() {
+				reader.set(cut2)
+				_, installErr = transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(t.Context(), full2)
+			}
+		}
+		transport.mu.Unlock()
+
+		if err := runtime.refreshLiveControlDirectory(t.Context()); err != nil {
+			t.Fatalf("initial apply conflict should converge cleanly: %v", err)
+		}
+		if installErr != nil {
+			t.Fatalf("simulated concurrent install failed: %v", installErr)
+		}
+		if !runtime.publishedFrontendDrainCutValid || runtime.publishedFrontendDrainCutDigest != full2.Digest() {
+			t.Fatalf("cached digest valid=%v digest=%x, want %x",
+				runtime.publishedFrontendDrainCutValid, runtime.publishedFrontendDrainCutDigest, full2.Digest())
+		}
+		// Only remote receivers for C2 should be contacted (3 remote peers; local node uses fast path).
+		if got := opener.callsObserved(); got != 3 {
+			t.Fatalf("remote receiver opens=%d, want 3 (only for C2, never for stale C1)", got)
+		}
+	})
+
+	t.Run("mid-publication-apply-conflict-does-not-resend-stale-cut", func(t *testing.T) {
+		reader := &refreshDedupRuntimeCutReader{cut: cut1}
+		opener := &refreshDedupPreparedAckOpener{
+			profile: profile, receiverNode: node.NodeID, receiverKey: [32]byte(node.ServiceKeyDigest),
+		}
+		runtime := newRefreshDedupRuntime(t, cut1, reader, opener, profile, policy)
+		transport := &fusedCutRevisionConflictTransport{localNode: node.NodeID}
+		if _, err := transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(t.Context(), full1); err != nil {
+			t.Fatalf("seed transport cut: %v", err)
+		}
+		runtime.serviceDirectory = transport.ServiceDirectoryGate()
+		runtime.config.Transport = transport
+
+		var (
+			installCalls int
+			installErr   error
+		)
+		transport.mu.Lock()
+		transport.onInstall = func(cut frontenddrain.PreparedAckCut) {
+			installCalls++
+			switch {
+			case installCalls == 2 && cut.Digest() == full1.Digest():
+				// Round 0 local fused receiver fails with stale because C2 landed.
+				reader.set(cut2)
+				_, installErr = transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(t.Context(), full2)
+			case installCalls == 3 && cut.Digest() == full2.Digest():
+				// Mid-publication applyLiveControlDirectoryProjection(C2) races with C3.
+				reader.set(cut3)
+				_, installErr = transport.runtimeFullServiceCutTransportTest.InstallFrontendDrainServiceCut(t.Context(), full3)
+			}
+		}
+		transport.mu.Unlock()
+
+		if err := runtime.refreshLiveControlDirectory(t.Context()); err != nil {
+			t.Fatalf("mid-publication apply conflict (C1->C2->C3) should converge cleanly: %v", err)
+		}
+		if installErr != nil {
+			t.Fatalf("simulated concurrent install failed: %v", installErr)
+		}
+		if !runtime.publishedFrontendDrainCutValid || runtime.publishedFrontendDrainCutDigest != full3.Digest() {
+			t.Fatalf("cached digest valid=%v digest=%x, want %x",
+				runtime.publishedFrontendDrainCutValid, runtime.publishedFrontendDrainCutDigest, full3.Digest())
+		}
+		if installCalls != 5 {
+			t.Fatalf("local installer calls=%d, want 5 (apply C1, recv C1->stale, apply C2->stale, apply C3, recv C3; must not retry stale C1)", installCalls)
+		}
+		// Round 0 may contact 0..3 remote peers before hitting the local fused receiver,
+		// then round 1 must contact only the 3 remote peers for C3 (never re-running round 0 for C1).
+		// Total remote opens must be <= 6 (at most 3 from round 0 before local receiver + 3 from round 1 for C3).
+		if got := opener.callsObserved(); got > 6 {
+			t.Fatalf("remote receiver opens=%d, want <= 6 (must not re-run stale C1 after mid-publication apply conflict)", got)
+		}
+	})
 }

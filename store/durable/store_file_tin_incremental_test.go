@@ -129,7 +129,19 @@ func assertDurableTinMatchesFresh(t *testing.T, docs *Collection, snap *Snapshot
 	if err != nil {
 		t.Fatalf("%s TinBuildForPath: %v", label, err)
 	}
-	for _, query := range []string{"luxury", "sapphire", "replaced", "vintage AND timepiece"} {
+	// 3+ kid and nested booleans sum several kids per document: their
+	// scores must be canonical (query-kid-order folds), independent of the
+	// incremental build's ordinal layout. Every query stays under the
+	// top-K cut, where tie order may legitimately differ between layouts.
+	for _, query := range []string{
+		"luxury", "sapphire", "replaced", "vintage AND timepiece",
+		"luxury OR sapphire OR replaced",
+		"vintage AND timepiece AND luxury",
+		"luxury OR (ordinary AND replaced)",
+		"(vintage AND timepiece) OR sapphire OR replaced",
+		"timepiece AND (luxury OR sapphire) AND NOT vintage",
+		"(luxury^2 OR (sapphire AND timepiece)^3) OR replaced",
+	} {
 		got, err := docs.TinSearch(snap, "/body", query, 50)
 		if err != nil {
 			t.Fatalf("%s TinSearch(%q): %v", label, query, err)
@@ -140,6 +152,9 @@ func assertDurableTinMatchesFresh(t *testing.T, docs *Collection, snap *Snapshot
 			t.Fatalf("%s fresh ParseTINQL(%q): %v", label, query, err)
 		}
 		wantScored := freshIx.Score(qf, 50, nil)
+		if len(wantScored) >= 50 {
+			t.Fatalf("%s query %q: %d hits reach the top-K cut; keep parity queries below it", label, query, len(wantScored))
+		}
 		if len(got) != len(wantScored) {
 			t.Fatalf("%s query %q: got %d hits, want %d", label, query, len(got), len(wantScored))
 		}

@@ -647,6 +647,10 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckPhysicalReceiver(
 		receiver.node.NodeID == installer.LocalNodeID() {
 		applied, err := installer.InstallFrontendDrainServiceCut(ctx, request.SourceCut)
 		if err != nil || applied != request.SourceCut.ServiceDirectoryRevision {
+			if errors.Is(err, serviceauthz.ErrServiceDirectoryStale) ||
+				(err == nil && applied > request.SourceCut.ServiceDirectoryRevision) {
+				return errors.Join(gateway.ErrScalingRevision, frontenddrain.ErrPreparedAckCutMoved, err)
+			}
 			return errors.Join(gateway.ErrScalingState, err)
 		}
 		coordinates, present := installer.ServiceCutCoordinates()
