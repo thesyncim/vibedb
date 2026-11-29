@@ -86,7 +86,7 @@ gated. The kernel OOM killer and `EMFILE` remain the hard ceilings.
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |
 | Migration rates: CPU & disk / net / active / workspace | 64 MiB/s (4 MiB) / 32 MiB/s (2 MiB) / 2 / 16 MiB | default |
 | Backup defaults: backups / artifacts / artifact / repo | 16 / 4,096 / 64 GiB / 256 GiB | default |
-| Schema rollout: plan / bundle / gw ops / shard storage | 4 MiB / 64 MiB / 64 / 1 GiB (256 records) | hard |
+| Schema rollout: manifest file / bundle / concurrent replica installs per gateway rollout / per-shard install storage | 4 MiB / 64 MiB / ≤64 / 1 GiB (256 records) | hard |
 | Exchange mailbox: batch / lifetime / static registry | 65,536 rows & 4 MiB / 16M rows & 1 GiB / 1,024 (512 MiB) | hard / default |
 
 ## Durable storage

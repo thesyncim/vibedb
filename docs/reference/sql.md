@@ -52,16 +52,18 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`, `GENERATED ALWAYS AS (...)
   STORED` columns, `ALTER TABLE` (`ADD`/`DROP`/`RENAME`/`SET TYPE`/
   `SET NOT NULL`/`DROP NOT NULL`/`SET DEFAULT`/`DROP DEFAULT`/
-  `ADD CONSTRAINT CHECK`/`RENAME TO`), `CREATE TABLE ... AS SELECT`, and
-  `CREATE INDEX` options (`WHERE`, expression, `INCLUDE`, `DESC`/`NULLS`).
-  Collations remain unsupported.
+  `ADD CONSTRAINT CHECK`/`RENAME TO`), and `CREATE TABLE ... AS SELECT`.
+  `CREATE INDEX` parses `WHERE`, expression keys, `INCLUDE`, and
+  `DESC`/`NULLS` but builds an ordinary exact index: an expression key indexes
+  its first referenced path, and the predicate, covering list, and ordering are
+  not stored. Collations are unsupported.
 - **Sequences:** Durable `CREATE`/`ALTER`/`DROP SEQUENCE` with `nextval()`,
   `currval()`, `setval()`, and `lastval()`, backing `SMALLSERIAL`/`SERIAL`/
   `BIGSERIAL` and `GENERATED ... AS IDENTITY` columns.
-- **Exact indexes:** 1–4 scalar paths (omits null/missing; unique rejects
-  duplicate non-null tuples).
+- **Exact indexes:** 1–4 scalar paths (indexes null; omits missing paths and
+  containers; unique rejects duplicate tuples that contain no null).
 - **Full-text (`USING tin`):** Single string path for `==>` and `SCORE()` (max
-  64 per catalog; `UNIQUE` refused; incremental `.tin` sidecar; SIMD AVX2/NEON
+  64 per collection; `UNIQUE` refused; incremental `.tin` sidecar; SIMD AVX2/NEON
   and Block-Max WAND; distributed `==>`/`SCORE()` with exact global BM25 in
   RF3 gateway). See [search](../api/search.md).
 - **Views, materialized views, and `ANALYZE`:** Durable read-only
@@ -127,7 +129,7 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   `"$doc"`), `->`/`->>`, JSONB `?`/`?|`/`?&`/`jsonb_set`, `ARRAY[...]`/`ANY`/
   `ALL`/`UNNEST`, row-value comparisons.
 - **Expressions:** Exact decimal arithmetic (`+ - * / %`), `||`, `CAST`/
-  `::` (`TEXT`, `BOOL`, `NUMERIC`, `JSON`), `CASE` (≤1,024 arms), `COALESCE`,
+  `::` (`TEXT`, `BOOL`, `NUMERIC`, `JSON`), `CASE` (≤1,024 arms per statement), `COALESCE`,
   `GREATEST`, `LEAST`, `NULLIF`, `TIMESTAMP`/`NOW() + INTERVAL`.
 - **Aggregates:** `COUNT(*)`, `COUNT(path)`, `SUM`, `AVG`, `MIN`, `MAX` (with
   `DISTINCT` and `FILTER (WHERE ...)`), `STRING_AGG`, `ARRAY_AGG`, `JSON_AGG`/
@@ -139,7 +141,7 @@ SELECT [ALL | DISTINCT [ON (...)]] projection [, ...]
   subqueries. Authored `x = NULL` is rejected.
 - **Joins, CTEs, sets, windows:** `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`,
   `USING`, `LATERAL`; `WITH RECURSIVE` (cap: 1,000 iters, 100,000 rows, 64 MiB);
-  `UNION`/`INTERSECT`/`EXCEPT [ALL|DISTINCT]`; full window suite
+  `UNION`/`INTERSECT`/`EXCEPT [ALL|DISTINCT]`; window functions
   (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `NTILE`, `PERCENT_RANK`,
   `CUME_DIST`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE`, aggregate `OVER` with
   `ROWS`/`GROUPS`/`RANGE` frames and `EXCLUDE`).

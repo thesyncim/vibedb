@@ -5,7 +5,7 @@
 Compares VibeDB's `pgwire` server against unmodified PostgreSQL `REL_18_6`
 (`724edf9bde9d356724ad384a2e196edc3c9f80f7`) regression scripts.
 
-> **Status:** `approved-tests.txt` currently has **0 approved tests**. Semantic
+> **Status:** `approved-tests.txt` has **0 approved tests**. Semantic
 > mismatches are recorded without failing the run; only timeouts, client
 > failures, or regressions in approved tests exit `1`.
 

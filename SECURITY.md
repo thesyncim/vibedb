@@ -23,10 +23,12 @@ details (include commit, Go/OS/FS details, minimal reproducer, and impact).
   X.509 extension (DNS/CN ignored), per-class ALPN separation, and explicit
   capability policies ([security model](docs/design/security.md)).
 - **Development plaintext & `pgwire`:** `-dev-plaintext-loopback`,
-  `-pg-dev-listen`, and `pgwire.Trust()` are unauthenticated loopback-only
-  conveniences—never expose them via proxies or port forwards. Remote `pgwire`
-  listeners require `RequireTLS: true` + `SCRAM-SHA-256` (`PGTLSConfig` +
-  `PGUsers`).
+  `-pg-dev-listen`, and `pgwire.Trust()` are unauthenticated loopback
+  conveniences—never expose them via proxies or port forwards. The gateway
+  refuses a non-loopback PostgreSQL listener without `PGTLSConfig` + `PGUsers`
+  (SCRAM-SHA-256). An embedded `pgwire.Server` does not check its listen
+  address: pair `RequireTLS: true` with `pgwire.SCRAM(...)` on any
+  non-loopback listener.
 - **TLS rotation:** Rotating credentials revokes old-generation streams, which
   can leave an in-flight write outcome unknown—always retry with the exact
   retained request identity and bytes.

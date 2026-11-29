@@ -48,7 +48,9 @@ flowchart LR
 | Deterministic abort (guard/intent conflict) | Durably rejected | Mint new identity for a new attempt |
 
 Leader reads are linearizable per group (`ReadIndex` or quorum read authority);
-follower reads guarantee only the requested applied floor; default
+native `at_least_applied` follower reads guarantee only the requested applied
+floor, while the SQL `follower` and `stale` read policies serve linearizable or
+bounded-staleness follower reads ([reads and time](../design/reads-and-time.md)); default
 non-transactional multi-group reads combine independent cuts (interactive
 multi-shard transactions in `internal/distributedtxn` coordinate an HLC global
 MVCC `ReadCut` via `internal/hlc`). Active transaction intents fail reads
@@ -70,7 +72,7 @@ closed.
   end-to-end process qualification; local `UNIQUE` indexes are unsupported on
   replicated relations.
 - Coordinated multi-group writes prepare participants sequentially.
-- Mixed-build rolling upgrades and external CA lifecycle remain out of scope.
+- Mixed-build rolling upgrades and external CA lifecycle are out of scope.
   See the generated [distributed feature ledger](../distributed-feature-state.md).
 
 ## Source map

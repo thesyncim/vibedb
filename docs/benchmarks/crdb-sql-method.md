@@ -12,7 +12,7 @@ enabled (durability intact on both engines).
 ```sh
 python3 scripts/bench/run-crdb-sql-comparison.py /abs/new/evidence-dir
 python3 scripts/bench/run-crdb-sql-comparison.py /abs/new/indexed-evidence \
-  --indexes pack-leading --rows 10000000 --timeout 4h --no-verify-every-trial --seed-batch 64
+  --indexes pack-leading --rows 10000000 --timeout 4h --no-verify-every-trial
 ```
 
 Use `--order crdb-first` to reverse engine order.
@@ -28,5 +28,6 @@ Use `--order crdb-first` to reverse engine order.
   point/update ops, 2k range/group ops, 1k warmup) via unnamed PostgreSQL
   extended Parse/Bind/Execute.
 - **Verification:** Checks every returned row and verifies full table contents
-  after each trial; never discards failed trials or retries unknown writes.
+  after each trial (`--no-verify-every-trial` verifies once after all trials);
+  never discards failed trials or retries unknown writes.
   Single-host diagnostic baseline only (not multi-host or scale-out proof).

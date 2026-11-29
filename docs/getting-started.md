@@ -121,8 +121,9 @@ Choose a durability profile via `vibedb.WithDurability(...)`:
 and transactions before closing:
 
 1. Call `Close()` and inspect any returned error.
-2. Use `CloseCompleted(err)` to distinguish a retryable close (open handles
-   remain) from a terminal close with a sticky persistence error.
+2. If `db.CloseCompleted()` is false, teardown hit a retryable error (open
+   handles remain); call `Close()` again. Once it is true, `Close()` keeps
+   returning the same terminal error.
 3. After a persistence error, reopen and inspect state before assuming whether
    a write committed.
 
