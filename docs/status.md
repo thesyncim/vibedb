@@ -96,10 +96,11 @@ See [durability](durability.md) for per-platform sync barriers.
   non-leader replica. Bounded-staleness `ReadStale` reads need no leader
   contact: `serve-rf3` and `serve-node` propagate quorum-proven closed
   timestamps over the peer stream
-  ([reads](design/reads-and-time.md#bounded-staleness-follower-reads)). They
-  are selectable through `gateway.Profile` only (default staleness 3 s,
-  minimum 700 ms); the session setting does not expose them yet, and no
-  process test runs them through a shipped binary. No follower read is a
+  ([reads](design/reads-and-time.md#bounded-staleness-follower-reads)). A
+  session selects them with `SET vibedb.read_policy = 'stale'` and bounds them
+  with `SET vibedb.read_staleness` (default 3 s, minimum 700 ms), as
+  `gateway.Profile` does for the Go API; no process test runs them through a
+  shipped binary. No follower read is a
   snapshot at a chosen timestamp (`AS OF` is not supported), and multi-group
   reads are independent per-group cuts.
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and

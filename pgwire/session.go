@@ -136,6 +136,13 @@ type session struct {
 	// value says.
 	readPolicy        ReadPolicy
 	appliedReadPolicy ReadPolicy
+	// readStaleness is the session's vibedb.read_staleness and
+	// appliedReadStaleness the bound the backend last accepted. Unlike the
+	// policy it is not withdrawn for a transaction block: the strong policy
+	// that block runs under ignores it, so the two never differ once a SET
+	// returns.
+	readStaleness        time.Duration
+	appliedReadStaleness time.Duration
 
 	// msg is the decoded frontend message, reused so a session that serves a
 	// million messages allocates one set of parameter slices.
@@ -612,6 +619,9 @@ func newSession(s *Server, conn net.Conn) *session {
 		params:      map[string]string{},
 		statements:  map[string]*prepared{},
 		portals:     map[string]*portal{},
+		// A fresh backend session reads at the default bound without a call.
+		readStaleness:        DefaultReadStaleness,
+		appliedReadStaleness: DefaultReadStaleness,
 	}
 	session.setTransport(conn)
 	session.bindCancellationCheck()
@@ -1111,6 +1121,12 @@ func (s *session) negotiate(body []byte) error {
 			"could not configure this connection's intermediate limit: "+err.Error())
 	}
 	s.sql = runtime
+	// The bound first, so a stale policy is never live with a bound the
+	// backend has not accepted.
+	if err := s.applyReadStaleness(s.readStaleness); err != nil {
+		e := asPGError(err)
+		return fatal(e.code, e.message).withHint(e.hint)
+	}
 	if err := s.applyReadPolicy(s.readPolicy); err != nil {
 		e := asPGError(err)
 		return fatal(e.code, e.message).withHint(e.hint)
@@ -1224,6 +1240,10 @@ func (s *session) startupParameter(name, value string) error {
 		// policy once it does, and a refusal there is fatal like this one.
 		s.readPolicy, _ = parseReadPolicy(value)
 		value = readPolicyName(s.readPolicy)
+	}
+	if canonical == readStalenessParameter {
+		// Applied by negotiate like the policy.
+		s.readStaleness, _ = parseReadStaleness(value)
 	}
 	s.params[canonical] = value
 	s.updateCachedParam(canonical, value)
@@ -2262,9 +2282,9 @@ func (s *session) execute(p *portal, limit int32) error {
 		// the portals. A client pooling connections uses it to be sure it got a
 		// clean one, and a server that answered "DISCARD" without discarding
 		// would be answering a question about state with a lie. The read policy
-		// is reset with them: a pooled connection must not hand the next
-		// borrower follower reads it never asked for.
-		if err := s.setReadPolicy(ReadPolicyStrong); err != nil {
+		// and staleness are reset with them: a pooled connection must not hand
+		// the next borrower follower or stale reads it never asked for.
+		if err := s.resetReadSettings(); err != nil {
 			return err
 		}
 		s.discardAll()
@@ -3144,18 +3164,19 @@ func (s *session) applySet(cmd setCommand) error {
 	inTx := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
 	if cmd.all {
 		// RESET ALL names no parameter, so inside a transaction it is refused
-		// only when it would actually move vibedb.read_policy; otherwise that
-		// parameter is already at its default and is left alone.
-		if inTx && s.readPolicy != ReadPolicyStrong {
-			return readPolicyInTransaction()
+		// only when it would actually move vibedb.read_policy or
+		// vibedb.read_staleness; otherwise both are already at their defaults
+		// and are left alone.
+		if inTx && (s.readPolicy != ReadPolicyStrong || s.readStaleness != DefaultReadStaleness) {
+			return readSettingInTransaction(readPolicyParameter + " and " + readStalenessParameter)
 		}
 		if !inTx {
-			if err := s.setReadPolicy(ReadPolicyStrong); err != nil {
+			if err := s.resetReadSettings(); err != nil {
 				return err
 			}
 		}
 		for name, p := range parameters {
-			if name == readPolicyParameter {
+			if name == readPolicyParameter || name == readStalenessParameter {
 				continue
 			}
 			s.saveTxParam(name, inTx, cmd.local)
@@ -3177,19 +3198,25 @@ func (s *session) applySet(cmd setCommand) error {
 	}
 	if canonical == readPolicyParameter {
 		if inTx {
-			return readPolicyInTransaction()
+			return readSettingInTransaction(readPolicyParameter)
 		}
 		policy, _ := parseReadPolicy(value)
 		return s.setReadPolicy(policy)
+	}
+	if canonical == readStalenessParameter {
+		if inTx {
+			return readSettingInTransaction(readStalenessParameter)
+		}
+		return s.setReadStaleness(value)
 	}
 	s.saveTxParam(canonical, inTx, cmd.local)
 	s.setParameter(canonical, p, value)
 	return nil
 }
 
-func readPolicyInTransaction() *pgError {
+func readSettingInTransaction(names string) *pgError {
 	return newError(sqlstateActiveSQLTransaction,
-		readPolicyParameter+" cannot be changed inside a transaction block").
+		names+" cannot be changed inside a transaction block").
 		withHint("set it before BEGIN; every statement inside a transaction block reads strong")
 }
 
@@ -3202,6 +3229,58 @@ func (s *session) setReadPolicy(policy ReadPolicy) error {
 	}
 	s.readPolicy = policy
 	s.setParameter(readPolicyParameter, parameters[readPolicyParameter], readPolicyName(policy))
+	return nil
+}
+
+// setReadStaleness changes the session's vibedb.read_staleness, already
+// checked as a positive duration, outside a transaction block. Like the
+// policy, the backend accepts the bound before the parameter moves. SHOW
+// echoes the text as given, as it does for statement_timeout.
+func (s *session) setReadStaleness(value string) error {
+	staleness, _ := parseReadStaleness(value)
+	if err := s.applyReadStaleness(staleness); err != nil {
+		return err
+	}
+	s.readStaleness = staleness
+	s.setParameter(readStalenessParameter, parameters[readStalenessParameter], value)
+	return nil
+}
+
+// resetReadSettings returns both read settings to their defaults outside a
+// transaction block, for RESET ALL and DISCARD ALL. Strong and the default
+// bound are what every backend starts with, so a backend without the hook
+// always reaches them as a no-op.
+func (s *session) resetReadSettings() error {
+	if err := s.setReadPolicy(ReadPolicyStrong); err != nil {
+		return err
+	}
+	return s.setReadStaleness(parameters[readStalenessParameter].initial)
+}
+
+// applyReadStaleness makes staleness the backend's bound. It is a no-op when
+// nothing changes, so a session that keeps the default never reaches the
+// backend hook. A refusal is the backend saying the bound is unservable,
+// which is an invalid value rather than a missing feature.
+func (s *session) applyReadStaleness(staleness time.Duration) error {
+	if staleness == s.appliedReadStaleness {
+		return nil
+	}
+	setter, ok := s.sql.(BackendSessionReadPolicySetter)
+	if !ok {
+		return newError(sqlstateFeatureNotSupported, fmt.Sprintf(
+			"%s = %v is not supported by this server's execution backend", readStalenessParameter,
+			staleness)).
+			withHint("this backend serves no stale reads; only the default " +
+				parameters[readStalenessParameter].initial + " is available here")
+	}
+	if err := setter.SetReadStaleness(staleness); err != nil {
+		if pg, ok := err.(*pgError); ok {
+			return pg
+		}
+		return newError(sqlstateInvalidParameterValue, fmt.Sprintf(
+			"invalid value for parameter %q: %v: %v", readStalenessParameter, staleness, err)).withCause(err)
+	}
+	s.appliedReadStaleness = staleness
 	return nil
 }
 

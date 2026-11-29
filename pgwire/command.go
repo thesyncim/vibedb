@@ -2,8 +2,10 @@ package pgwire
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -1063,32 +1065,43 @@ var parameters = map[string]*parameter{
 	},
 	readPolicyParameter: {
 		initial: "strong", check: requireReadPolicy,
-		why: "applied by the backend to read-only statements outside explicit transaction blocks; a backend that cannot serve follower reads refuses the value",
+		why: "applied by the backend to read-only statements outside explicit transaction blocks; a backend that cannot serve follower or stale reads refuses the value",
+	},
+	readStalenessParameter: {
+		initial: "3s", check: requireReadStaleness,
+		why: "the bound vibedb.read_policy = stale reads at; validated and applied by the backend, which refuses a bound below its servable minimum",
 	},
 }
 
-// readPolicyParameter is the one dot-qualified name this server accepts. Its
-// value is applied through BackendSessionReadPolicySetter, never just stored,
-// and it cannot change inside a transaction block: a transaction's reads all
-// run strong, and a policy that changed mid-block would describe none of them.
-const readPolicyParameter = "vibedb.read_policy"
+// readPolicyParameter and readStalenessParameter are the only dot-qualified
+// names this server accepts. Their values are applied through
+// BackendSessionReadPolicySetter, never just stored, and neither can change
+// inside a transaction block: a transaction's reads all run strong, and a
+// setting that changed mid-block would describe none of them.
+const (
+	readPolicyParameter    = "vibedb.read_policy"
+	readStalenessParameter = "vibedb.read_staleness"
+)
 
 // parseReadPolicy decodes a vibedb.read_policy value case-insensitively.
-// 'stale' is deliberately absent: no shipped binary binds a closed-timestamp
-// tracker, so it would fail every read.
 func parseReadPolicy(v string) (ReadPolicy, bool) {
 	switch s := strings.TrimSpace(strings.Trim(v, "'\"")); {
 	case strings.EqualFold(s, "strong"):
 		return ReadPolicyStrong, true
 	case strings.EqualFold(s, "follower"):
 		return ReadPolicyFollower, true
+	case strings.EqualFold(s, "stale"):
+		return ReadPolicyStale, true
 	}
 	return ReadPolicyStrong, false
 }
 
 func readPolicyName(policy ReadPolicy) string {
-	if policy == ReadPolicyFollower {
+	switch policy {
+	case ReadPolicyFollower:
 		return "follower"
+	case ReadPolicyStale:
+		return "stale"
 	}
 	return "strong"
 }
@@ -1097,8 +1110,32 @@ func requireReadPolicy(v string) error {
 	if _, ok := parseReadPolicy(v); ok {
 		return nil
 	}
-	return fmt.Errorf("invalid value for parameter %q: %q (accepted values: strong, follower)",
+	return fmt.Errorf("invalid value for parameter %q: %q (accepted values: strong, follower, stale)",
 		readPolicyParameter, v)
+}
+
+// maxReadStalenessMillis keeps a vibedb.read_staleness representable as a
+// time.Duration; a larger value would wrap into an arbitrary bound.
+const maxReadStalenessMillis = math.MaxInt64 / int64(time.Millisecond)
+
+// parseReadStaleness decodes a vibedb.read_staleness value with the
+// statement_timeout syntax: an integer with an optional ms, s, min, h, or d
+// unit, milliseconds when bare. Only a positive, representable bound parses;
+// the servable minimum is the backend's to enforce.
+func parseReadStaleness(v string) (time.Duration, bool) {
+	ms, err := parsePGDurationMillis(v)
+	if err != nil || ms <= 0 || ms > maxReadStalenessMillis {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+func requireReadStaleness(v string) error {
+	if _, ok := parseReadStaleness(v); ok {
+		return nil
+	}
+	return fmt.Errorf("invalid value for parameter %q: %q (a positive duration is required, such as 3s or 3000ms)",
+		readStalenessParameter, v)
 }
 
 // refusalHints gives a longer answer for the parameters clients most often try
@@ -1137,7 +1174,9 @@ func parsePGDurationMillis(v string) (int64, error) {
 		s = strings.TrimSpace(s[:len(s)-1])
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n < 0 {
+	// A product past int64 would wrap into an arbitrary, possibly small,
+	// positive duration.
+	if err != nil || n < 0 || n > math.MaxInt64/mult {
 		return 0, fmt.Errorf("invalid duration value %q", v)
 	}
 	return n * mult, nil

@@ -3,6 +3,7 @@ package pgwire
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -99,21 +100,38 @@ const (
 	// ReadPolicyFollower serves linearizable reads from a follower at an
 	// applied floor the leader certifies per read.
 	ReadPolicyFollower
+	// ReadPolicyStale serves bounded-staleness reads from a replica whose
+	// closed timestamp has reached now minus the session's
+	// vibedb.read_staleness. It is not a snapshot.
+	ReadPolicyStale
 )
 
 // BackendSessionReadPolicySetter is the optional capability to serve read-only
-// statements under a policy other than ReadPolicyStrong. pgwire calls it only
-// when the effective policy changes: with the session's vibedb.read_policy
-// outside an explicit transaction block, and with ReadPolicyStrong for the
-// duration of one, so an implementation applies the policy it was last given
-// to its standalone reads and never to writes or the reads a write issues.
-// It must refuse a policy it would ignore or could never serve, and must
-// always accept ReadPolicyStrong. A backend without this interface accepts
-// only strong: pgwire refuses any other value with 0A000 rather than let a
-// client believe its reads moved when they did not.
+// statements under a policy other than ReadPolicyStrong. pgwire calls
+// SetReadPolicy only when the effective policy changes: with the session's
+// vibedb.read_policy outside an explicit transaction block, and with
+// ReadPolicyStrong for the duration of one, so an implementation applies the
+// policy it was last given to its standalone reads and never to writes or the
+// reads a write issues. It must refuse a policy it would ignore or could never
+// serve, and must always accept ReadPolicyStrong.
+//
+// SetReadStaleness carries the session's vibedb.read_staleness whenever it
+// changes outside a transaction block, whatever the policy, so the bound is
+// validated when it is set rather than when a stale read first needs it. It
+// is the bound ReadPolicyStale reads use; a session starts at
+// DefaultReadStaleness without a call. It must refuse a bound it could never
+// serve, and pgwire reports that refusal as 22023 with the returned text.
+//
+// A backend without this interface accepts only strong and the default
+// staleness: pgwire refuses anything else with 0A000 rather than let a client
+// believe its reads moved when they did not.
 type BackendSessionReadPolicySetter interface {
 	SetReadPolicy(ReadPolicy) error
+	SetReadStaleness(time.Duration) error
 }
+
+// DefaultReadStaleness is the vibedb.read_staleness a session starts with.
+const DefaultReadStaleness = 3 * time.Second
 
 // BackendStatement retains one parsed statement and its parameter/output
 // contract. QueryInto borrows caller-owned cursor storage to avoid allocating a
