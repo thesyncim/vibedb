@@ -638,6 +638,19 @@ func (server *ReplicatedServer) serveReplicatedConn(
 		}
 	}()
 	reader := bufio.NewReaderSize(conn, replicatedServerReadBufferBytes)
+	if err := conn.SetReadDeadline(time.Now().Add(server.requestTimeout)); err != nil {
+		return err
+	}
+	peeked, peekErr := reader.Peek(1)
+	if peekErr != nil {
+		if errors.Is(peekErr, io.EOF) {
+			return nil
+		}
+		return peekErr
+	}
+	if isReplicatedMuxRequestTag(peeked[0]) {
+		return server.serveReplicatedMuxConn(ctx, conn, reader, peer, authenticated, directoryPeer)
+	}
 	for {
 		err := server.serveReplicatedRequestAuthorizedReader(ctx, conn, reader, peer, authenticated, directoryPeer, &enc, &readBuf)
 		if err != nil {

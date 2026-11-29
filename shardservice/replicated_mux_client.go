@@ -1,0 +1,723 @@
+package shardservice
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/routegate"
+)
+
+// ReplicatedMuxOptions configures a multiplexed persistent replicated RPC
+// connection.
+type ReplicatedMuxOptions struct {
+	// MaxInFlight bounds concurrent in-flight RPCs on this connection.
+	// Zero selects DefaultReplicatedMuxMaxInFlight (256).
+	MaxInFlight int
+	// DisableRouteHandle disables session-bound RouteHandle compression.
+	DisableRouteHandle bool
+	// MaxRouteHandles bounds the per-connection RouteHandle table size.
+	// Zero selects DefaultReplicatedMuxMaxRouteHandles (256).
+	MaxRouteHandles int
+	// ReadBufferBytes sets the bufio.Reader size for the dedicated reader.
+	// Zero selects replicatedServerReadBufferBytes (32 KiB).
+	ReadBufferBytes int
+}
+
+// ReplicatedMuxStats is a detached snapshot of multiplexed connection counters.
+type ReplicatedMuxStats struct {
+	Requests           uint64
+	CompactRequests    uint64
+	CompactResponses   uint64
+	RouteRegistrations uint64
+	RouteEvictions     uint64
+	RouteRetries       uint64
+	InFlight           int64
+	ActiveRoutes       int
+	Closed             bool
+}
+
+type clientRouteEntry struct {
+	handle uint32
+	active bool
+}
+
+type clientRouteTable struct {
+	activeSnap atomic.Pointer[map[replicatedRouteKey]uint32]
+	mu         sync.Mutex
+	capacity   int
+	nextHandle uint32
+	byKey      map[replicatedRouteKey]clientRouteEntry
+	order      []replicatedRouteKey
+}
+
+func newClientRouteTable(capacity int) *clientRouteTable {
+	if capacity <= 0 {
+		capacity = DefaultReplicatedMuxMaxRouteHandles
+	}
+	if capacity > MaxReplicatedMuxRouteHandles {
+		capacity = MaxReplicatedMuxRouteHandles
+	}
+	t := &clientRouteTable{
+		capacity:   capacity,
+		nextHandle: 1,
+		byKey:      make(map[replicatedRouteKey]clientRouteEntry, min(capacity, 64)),
+		order:      make([]replicatedRouteKey, 0, min(capacity, 64)),
+	}
+	empty := make(map[replicatedRouteKey]uint32)
+	t.activeSnap.Store(&empty)
+	return t
+}
+
+func (t *clientRouteTable) publishActiveLocked() {
+	cp := make(map[replicatedRouteKey]uint32, len(t.byKey))
+	for k, v := range t.byKey {
+		if v.active {
+			cp[k] = v.handle
+		}
+	}
+	t.activeSnap.Store(&cp)
+}
+
+func (t *clientRouteTable) lookupActive(key replicatedRouteKey) uint32 {
+	m := t.activeSnap.Load()
+	if m == nil {
+		return 0
+	}
+	return (*m)[key]
+}
+
+// resolve returns either an active compact handle (useHandle != 0) or a newly
+// allocated registration handle (regHandle != 0) or (0, 0) if registration for
+// key is already in flight.
+func (t *clientRouteTable) resolve(key replicatedRouteKey) (useHandle uint32, regHandle uint32) {
+	if h := t.lookupActive(key); h != 0 {
+		return h, 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if entry, ok := t.byKey[key]; ok {
+		if entry.active {
+			return entry.handle, 0
+		}
+		// Registration already in flight on another stream.
+		return 0, 0
+	}
+	evicted := false
+	for len(t.byKey) >= t.capacity && len(t.order) > 0 {
+		oldest := t.order[0]
+		copy(t.order, t.order[1:])
+		t.order = t.order[:len(t.order)-1]
+		delete(t.byKey, oldest)
+		evicted = true
+	}
+	h := t.nextHandle
+	t.nextHandle++
+	if t.nextHandle == 0 {
+		t.nextHandle = 1
+	}
+	t.byKey[key] = clientRouteEntry{handle: h, active: false}
+	t.order = append(t.order, key)
+	if evicted {
+		t.publishActiveLocked()
+	}
+	return 0, h
+}
+
+func (t *clientRouteTable) activate(key replicatedRouteKey, handle uint32) {
+	if handle == 0 {
+		return
+	}
+	t.mu.Lock()
+	if entry, ok := t.byKey[key]; ok && entry.handle == handle && !entry.active {
+		entry.active = true
+		t.byKey[key] = entry
+		t.publishActiveLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *clientRouteTable) evict(key replicatedRouteKey, handle uint32) {
+	if handle == 0 {
+		return
+	}
+	t.mu.Lock()
+	if entry, ok := t.byKey[key]; ok && entry.handle == handle {
+		wasActive := entry.active
+		delete(t.byKey, key)
+		for i, k := range t.order {
+			if k == key {
+				copy(t.order[i:], t.order[i+1:])
+				t.order = t.order[:len(t.order)-1]
+				break
+			}
+		}
+		if wasActive {
+			t.publishActiveLocked()
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *clientRouteTable) clearAll() {
+	t.mu.Lock()
+	clear(t.byKey)
+	t.order = t.order[:0]
+	t.publishActiveLocked()
+	t.mu.Unlock()
+}
+
+func (t *clientRouteTable) activeCount() int {
+	m := t.activeSnap.Load()
+	if m == nil {
+		return 0
+	}
+	return len(*m)
+}
+
+type muxStreamSlot struct {
+	mu            sync.Mutex
+	inUse         bool
+	gen           uint32
+	streamID      uint32
+	maxResp       int
+	maxValueBytes int
+	hasFence      bool
+	fence         ReplicatedFence
+	resp          *ReplicatedResponse
+	muxStatus     uint8
+	muxFlags      uint8
+	done          chan struct{}
+}
+
+// ReplicatedMuxConn multiplexes concurrent replicated RPCs over a single
+// persistent net.Conn using StreamID framing and optional session-bound
+// RouteHandle header compression.
+type ReplicatedMuxConn struct {
+	// 64-bit atomics first for 32-bit (GOARCH=386) alignment safety.
+	requests           atomic.Uint64
+	compactRequests    atomic.Uint64
+	compactResponses   atomic.Uint64
+	routeRegistrations atomic.Uint64
+	routeEvictions     atomic.Uint64
+	routeRetries       atomic.Uint64
+	inFlight           atomic.Int64
+
+	conn               net.Conn
+	reader             *bufio.Reader
+	maxInFlight        int
+	slotBits           uint32
+	slotMask           uint32
+	genMask            uint32
+	slots              []muxStreamSlot
+	freeSlots          chan uint32
+	disableRouteHandle bool
+	routes             *clientRouteTable
+
+	writeMu  sync.Mutex
+	writeEnc FrameEncoder
+
+	closed     atomic.Bool
+	closeOnce  sync.Once
+	closeErr   error
+	closedCh   chan struct{}
+	readerDone chan struct{}
+}
+
+// NewReplicatedMuxConn wraps conn in a multiplexed RPC session and starts its
+// dedicated response demuxer goroutine. Close must be called when done.
+func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*ReplicatedMuxConn, error) {
+	if conn == nil {
+		return nil, ErrReplicatedWire
+	}
+	maxInFlight := opts.MaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = DefaultReplicatedMuxMaxInFlight
+	}
+	if maxInFlight > MaxReplicatedMuxInFlight {
+		maxInFlight = MaxReplicatedMuxInFlight
+	}
+	slotCount := uint32(1)
+	slotBits := uint32(0)
+	for int(slotCount) < maxInFlight {
+		slotCount <<= 1
+		slotBits++
+	}
+	readBufBytes := opts.ReadBufferBytes
+	if readBufBytes <= 0 {
+		readBufBytes = replicatedServerReadBufferBytes
+	}
+	slots := make([]muxStreamSlot, slotCount)
+	for i := range slots {
+		slots[i].gen = 1
+		slots[i].done = make(chan struct{}, 1)
+	}
+	freeSlots := make(chan uint32, maxInFlight)
+	for i := 0; i < maxInFlight; i++ {
+		freeSlots <- uint32(i)
+	}
+	c := &ReplicatedMuxConn{
+		conn:               conn,
+		reader:             bufio.NewReaderSize(conn, readBufBytes),
+		maxInFlight:        maxInFlight,
+		slotBits:           slotBits,
+		slotMask:           slotCount - 1,
+		genMask:            ^uint32(0) >> slotBits,
+		slots:              slots,
+		freeSlots:          freeSlots,
+		disableRouteHandle: opts.DisableRouteHandle,
+		closedCh:           make(chan struct{}),
+		readerDone:         make(chan struct{}),
+	}
+	if !opts.DisableRouteHandle {
+		c.routes = newClientRouteTable(opts.MaxRouteHandles)
+	}
+	go c.readLoop()
+	return c, nil
+}
+
+// Closed reports whether the underlying connection has been closed or failed.
+func (c *ReplicatedMuxConn) Closed() bool {
+	if c == nil {
+		return true
+	}
+	return c.closed.Load()
+}
+
+// InvalidateRouteHandles clears all locally cached session-bound RouteHandles.
+func (c *ReplicatedMuxConn) InvalidateRouteHandles() {
+	if c == nil || c.routes == nil {
+		return
+	}
+	c.routes.clearAll()
+}
+
+// Close shuts down the multiplexed connection, fails any pending streams, and
+// waits for the dedicated reader goroutine to exit.
+func (c *ReplicatedMuxConn) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.fail(net.ErrClosed)
+	<-c.readerDone
+	return nil
+}
+
+// Stats returns a detached snapshot of multiplexed connection metrics.
+func (c *ReplicatedMuxConn) Stats() ReplicatedMuxStats {
+	if c == nil {
+		return ReplicatedMuxStats{Closed: true}
+	}
+	activeRoutes := 0
+	if c.routes != nil {
+		activeRoutes = c.routes.activeCount()
+	}
+	return ReplicatedMuxStats{
+		Requests:           c.requests.Load(),
+		CompactRequests:    c.compactRequests.Load(),
+		CompactResponses:   c.compactResponses.Load(),
+		RouteRegistrations: c.routeRegistrations.Load(),
+		RouteEvictions:     c.routeEvictions.Load(),
+		RouteRetries:       c.routeRetries.Load(),
+		InFlight:           c.inFlight.Load(),
+		ActiveRoutes:       activeRoutes,
+		Closed:             c.closed.Load(),
+	}
+}
+
+func (c *ReplicatedMuxConn) fail(err error) {
+	if err == nil {
+		err = io.EOF
+	}
+	c.closeOnce.Do(func() {
+		c.closeErr = err
+		c.closed.Store(true)
+		_ = c.conn.Close()
+		close(c.closedCh)
+	})
+}
+
+func (c *ReplicatedMuxConn) closedErr() error {
+	if c.closeErr != nil {
+		return c.closeErr
+	}
+	return net.ErrClosed
+}
+
+// RoundTrip sends request over the multiplexed connection and waits for its
+// matched StreamID response. Multiple goroutines may call RoundTrip
+// concurrently with zero head-of-line blocking.
+func (c *ReplicatedMuxConn) RoundTrip(
+	ctx context.Context,
+	request *ReplicatedRequest,
+) (*ReplicatedResponse, error) {
+	if c == nil || ctx == nil || request == nil {
+		return nil, ErrReplicatedWire
+	}
+	if !validReplicatedRequest(request) {
+		return nil, ErrReplicatedWire
+	}
+	maxResp, err := maximumReplicatedResponseBodyValidated(request)
+	if err != nil {
+		return nil, err
+	}
+
+	canRoute := !c.disableRouteHandle && c.routes != nil && canUseReplicatedRouteHandle(request)
+	var routeKey replicatedRouteKey
+	if canRoute {
+		routeKey = routeKeyFromRequest(request)
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		var useHandle, regHandle uint32
+		if canRoute {
+			if attempt == 0 {
+				useHandle, regHandle = c.routes.resolve(routeKey)
+			} else {
+				// Retry after unknown/evicted handle: re-register with a fresh full frame.
+				_, regHandle = c.routes.resolve(routeKey)
+			}
+		}
+
+		resp, status, flags, err := c.roundTripOnce(ctx, request, maxResp, useHandle, regHandle)
+		if err != nil {
+			if regHandle != 0 && c.routes != nil {
+				c.routes.evict(routeKey, regHandle)
+			}
+			return nil, err
+		}
+
+		if status == muxStatusUnknownRouteHandle {
+			if useHandle != 0 && c.routes != nil {
+				c.routes.evict(routeKey, useHandle)
+				c.routeEvictions.Add(1)
+			}
+			if attempt == 0 && useHandle != 0 {
+				c.routeRetries.Add(1)
+				continue
+			}
+			return nil, ErrReplicatedUnknownRouteHandle
+		}
+
+		if c.routes != nil && canRoute {
+			if regHandle != 0 {
+				if flags&muxFlagRouteRegistered != 0 {
+					c.routes.activate(routeKey, regHandle)
+					c.routeRegistrations.Add(1)
+				} else {
+					c.routes.evict(routeKey, regHandle)
+				}
+			}
+			if useHandle != 0 && (flags&muxFlagRouteEvicted != 0 ||
+				(resp != nil && resp.HasState && resp.State.Fence != request.Fence)) {
+				c.routes.evict(routeKey, useHandle)
+				c.routeEvictions.Add(1)
+			}
+		}
+		return resp, nil
+	}
+	return nil, ErrReplicatedUnknownRouteHandle
+}
+
+// RoundTripCompactHandle sends a single compact request referencing an explicit
+// routeHandle without automatic retry. If the server does not recognize the
+// handle, it fails closed and returns ErrReplicatedUnknownRouteHandle.
+func (c *ReplicatedMuxConn) RoundTripCompactHandle(
+	ctx context.Context,
+	routeHandle uint32,
+	request *ReplicatedRequest,
+) (*ReplicatedResponse, error) {
+	if c == nil || ctx == nil || request == nil || routeHandle == 0 {
+		return nil, ErrReplicatedWire
+	}
+	if !validReplicatedRequest(request) || !canUseReplicatedRouteHandle(request) {
+		return nil, ErrReplicatedWire
+	}
+	maxResp, err := maximumReplicatedResponseBodyValidated(request)
+	if err != nil {
+		return nil, err
+	}
+	resp, status, _, err := c.roundTripOnce(ctx, request, maxResp, routeHandle, 0)
+	if err != nil {
+		return nil, err
+	}
+	if status == muxStatusUnknownRouteHandle {
+		return nil, ErrReplicatedUnknownRouteHandle
+	}
+	return resp, nil
+}
+
+func (c *ReplicatedMuxConn) roundTripOnce(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	maxResp int,
+	useHandle uint32,
+	regHandle uint32,
+) (*ReplicatedResponse, uint8, uint8, error) {
+	if c.closed.Load() {
+		return nil, 0, 0, c.closedErr()
+	}
+
+	// Acquire a preallocated stream slot with backpressure + ctx cancellation.
+	var slotIdx uint32
+	select {
+	case slotIdx = <-c.freeSlots:
+	case <-ctx.Done():
+		return nil, 0, 0, context.Cause(ctx)
+	case <-c.closedCh:
+		return nil, 0, 0, c.closedErr()
+	}
+
+	slot := &c.slots[slotIdx]
+	slot.mu.Lock()
+	// Drain any stale notification (defensive; slot.inUse was false before freeSlots).
+	select {
+	case <-slot.done:
+	default:
+	}
+	gen := slot.gen
+	slot.gen = (slot.gen + 1) & c.genMask
+	if slot.gen == 0 {
+		slot.gen = 1
+	}
+	streamID := (gen << c.slotBits) | slotIdx
+	slot.inUse = true
+	slot.streamID = streamID
+	slot.maxResp = maxResp
+	slot.maxValueBytes = maxCompactResponseValueBytes(request)
+	slot.hasFence = useHandle != 0 || regHandle != 0
+	if slot.hasFence {
+		slot.fence = request.Fence
+	} else {
+		slot.fence = ReplicatedFence{}
+	}
+	slot.resp = nil
+	slot.muxStatus = 0
+	slot.muxFlags = 0
+	slot.mu.Unlock()
+
+	c.inFlight.Add(1)
+	c.requests.Add(1)
+
+	// Serialize only frame encoding + conn.Write under writeMu.
+	c.writeMu.Lock()
+	var writeErr error
+	alreadyClosed := c.closed.Load()
+	if alreadyClosed {
+		writeErr = c.closedErr()
+	} else if useHandle != 0 {
+		c.compactRequests.Add(1)
+		writeErr = c.writeEnc.EncodeReplicatedMuxCompactRequest(c.conn, streamID, useHandle, request)
+	} else {
+		writeErr = c.writeEnc.EncodeReplicatedMuxRequest(c.conn, streamID, regHandle, request)
+	}
+	c.writeMu.Unlock()
+
+	if writeErr != nil {
+		slot.mu.Lock()
+		slot.inUse = false
+		slot.resp = nil
+		slot.mu.Unlock()
+		c.inFlight.Add(-1)
+		c.freeSlots <- slotIdx
+		if alreadyClosed {
+			return nil, 0, 0, writeErr
+		}
+		// A failed write may have left partial bytes on the TCP stream.
+		c.fail(writeErr)
+		return nil, 0, 0, wrapMuxTransportError(request, writeErr)
+	}
+
+	// Wait for matched response, context cancellation, or connection failure.
+	select {
+	case <-slot.done:
+		slot.mu.Lock()
+		resp := slot.resp
+		status := slot.muxStatus
+		flags := slot.muxFlags
+		slot.resp = nil
+		slot.inUse = false
+		slot.mu.Unlock()
+		c.inFlight.Add(-1)
+		c.freeSlots <- slotIdx
+		return resp, status, flags, nil
+
+	case <-ctx.Done():
+		slot.mu.Lock()
+		if !slot.inUse {
+			// Reader completed concurrently right as ctx cancelled; drain done.
+			select {
+			case <-slot.done:
+			default:
+			}
+		}
+		slot.inUse = false
+		slot.resp = nil
+		slot.mu.Unlock()
+		c.inFlight.Add(-1)
+		c.freeSlots <- slotIdx
+		return nil, 0, 0, wrapMuxTransportError(request, context.Cause(ctx))
+
+	case <-c.closedCh:
+		slot.mu.Lock()
+		if !slot.inUse {
+			select {
+			case <-slot.done:
+			default:
+			}
+		}
+		slot.inUse = false
+		slot.resp = nil
+		slot.mu.Unlock()
+		c.inFlight.Add(-1)
+		c.freeSlots <- slotIdx
+		return nil, 0, 0, wrapMuxTransportError(request, c.closedErr())
+	}
+}
+
+func wrapMuxTransportError(request *ReplicatedRequest, err error) error {
+	if err == nil || request == nil {
+		return err
+	}
+	if request.Operation == ReplicatedPropose {
+		return &raftservice.UnknownOutcomeError{
+			Command: append([]byte(nil), request.Command...), Cause: err,
+		}
+	}
+	if request.Operation == ReplicatedMembership {
+		return errors.Join(raftservice.ErrOutcomeUnknown, err)
+	}
+	return err
+}
+
+func maxCompactResponseValueBytes(request *ReplicatedRequest) int {
+	switch request.Operation {
+	case ReplicatedReadLeader, ReplicatedReadFollower,
+		ReplicatedReadBatchLeader, ReplicatedQueryLeader:
+		return int(request.MaxValueBytes)
+	case ReplicatedRouteGateRead:
+		return routegate.StatusBytes
+	default:
+		return 0
+	}
+}
+
+func (c *ReplicatedMuxConn) readLoop() {
+	defer close(c.readerDone)
+
+	readBuf := make([]byte, 0, replicatedReadScratchInitialCap)
+	var header [5]byte
+	var prefix [5]byte
+
+	for {
+		if _, err := io.ReadFull(c.reader, header[:]); err != nil {
+			c.fail(err)
+			return
+		}
+		tag := header[0]
+		length := int32(binary.BigEndian.Uint32(header[1:]))
+		if length < 4 {
+			c.fail(errBadLength)
+			return
+		}
+		size := int(length) - 4
+		if tag != tagReplicatedMuxResponse && tag != tagReplicatedMuxCompactResp {
+			c.fail(errBadTag)
+			return
+		}
+		if size < 7 || size > maxFrameBody {
+			c.fail(ErrReplicatedWire)
+			return
+		}
+		if _, err := io.ReadFull(c.reader, prefix[:]); err != nil {
+			c.fail(err)
+			return
+		}
+		if prefix[0] != replicatedWireVersion {
+			c.fail(errBadVersion)
+			return
+		}
+		streamID := binary.BigEndian.Uint32(prefix[1:5])
+		if streamID == 0 {
+			c.fail(ErrReplicatedWire)
+			return
+		}
+
+		slot := &c.slots[streamID&c.slotMask]
+		slot.mu.Lock()
+		active := slot.inUse && slot.streamID == streamID
+		maxResp := slot.maxResp
+		maxVal := slot.maxValueBytes
+		hasFence := slot.hasFence
+		fence := slot.fence
+		slot.mu.Unlock()
+
+		rem := size - 5
+		if !active {
+			// Stream was already cancelled/timed out; drain remaining bytes to
+			// keep the persistent connection framed for all other streams.
+			if _, err := io.CopyN(io.Discard, c.reader, int64(rem)); err != nil {
+				c.fail(err)
+				return
+			}
+			continue
+		}
+
+		// Bound frame payload before reading into memory.
+		maxAllowed := maxResp + muxResponseHeaderBytes
+		if tag == tagReplicatedMuxCompactResp {
+			if !hasFence {
+				c.fail(ErrReplicatedWire)
+				return
+			}
+			maxAllowed = maxVal + 64
+		}
+		if rem > maxAllowed {
+			c.fail(errFrameTooLarge)
+			return
+		}
+
+		body, fromScratch := allocReplicatedReadBody(readBuf, rem, true)
+		if _, err := io.ReadFull(c.reader, body); err != nil {
+			c.fail(err)
+			return
+		}
+		if !fromScratch && cap(body) <= replicatedReadScratchMaxPoolCap {
+			readBuf = body[:0]
+		}
+
+		var (
+			status uint8
+			flags  uint8
+			resp   *ReplicatedResponse
+			decErr error
+		)
+		if tag == tagReplicatedMuxCompactResp {
+			c.compactResponses.Add(1)
+			status = muxStatusOK
+			flags, resp, decErr = decodeReplicatedMuxCompactResponsePayload(body, fence, maxVal, true)
+		} else {
+			status, flags, resp, decErr = decodeReplicatedMuxResponsePayload(body, true)
+		}
+		if decErr != nil {
+			c.fail(decErr)
+			return
+		}
+
+		slot.mu.Lock()
+		if slot.inUse && slot.streamID == streamID {
+			slot.resp = resp
+			slot.muxStatus = status
+			slot.muxFlags = flags
+			slot.inUse = false
+			slot.done <- struct{}{}
+		}
+		slot.mu.Unlock()
+	}
+}
