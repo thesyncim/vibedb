@@ -151,6 +151,14 @@ type statementScalarOrdered struct {
 	values        []scalar
 	arena         []byte
 	cells         []Cell
+	// columnarGroupOrderPlan is the plan whose columnar grouped execution
+	// may apply post-aggregation ORDER BY + LIMIT/OFFSET directly during
+	// emission, allowing execute to return the already-ordered Result without
+	// materializing or sorting all groups in executeOrdered.
+	columnarGroupOrderPlan *plan
+	// columnarGroupPostOrder is the reusable post-order slice attached to
+	// plan.groupPostOrder during lowering so warmed re-lowers allocate nothing.
+	columnarGroupPostOrder []planGroupPostOrder
 }
 
 // scalarOrderEntry pairs a sort row with its pre-sort sequence so a
@@ -207,11 +215,6 @@ type statementScalar struct {
 	// sort only when the executing Workspace names this same plan,
 	// so a restriction can never skip work for a foreign plan.
 	tinTopKPlan *plan
-	// columnarGroupOrderPlan is the plan whose columnar grouped execution
-	// may apply post-aggregation ORDER BY + LIMIT/OFFSET directly during
-	// emission, allowing execute to return the already-ordered Result without
-	// materializing or sorting all groups in executeOrdered.
-	columnarGroupOrderPlan *plan
 	// sequences is borrowed from ExecOptions.Sequences for the duration of
 	// execute and cleared on return.
 	sequences SequenceProvider
@@ -230,8 +233,8 @@ func bindColumnarGroupPostOrder(s *Statement, p *plan) {
 		p.groupPostOffset = 0
 	}
 	r := s.scalarStatement()
-	if r != nil {
-		r.columnarGroupOrderPlan = nil
+	if r != nil && r.ordered != nil {
+		r.ordered.columnarGroupOrderPlan = nil
 	}
 	if s == nil || p == nil || !p.grouped || len(p.groupCols) == 0 || p.hasLimit ||
 		s.tree == nil || s.tree.Distinct ||
@@ -254,7 +257,6 @@ func bindColumnarGroupPostOrder(s *Statement, p *plan) {
 			return
 		}
 	}
-	postOrder := make([]planGroupPostOrder, 0, len(r.ordered.order))
 	for _, ord := range r.ordered.order {
 		if ord.root < 0 || int(ord.root) >= len(r.nodes) {
 			return
@@ -267,17 +269,25 @@ func bindColumnarGroupPostOrder(s *Statement, p *plan) {
 		if colIdx < 0 || colIdx >= len(p.columns) {
 			return
 		}
+	}
+	postOrder := r.ordered.columnarGroupPostOrder[:0]
+	if cap(postOrder) < len(r.ordered.order) {
+		postOrder = make([]planGroupPostOrder, 0, len(r.ordered.order))
+	}
+	for _, ord := range r.ordered.order {
+		colIdx := int(r.nodes[ord.root].dependency)
 		postOrder = append(postOrder, planGroupPostOrder{
 			colIdx: colIdx,
 			dir:    sqlOrderDirection(ord.desc, ord.nulls),
 		})
 	}
+	r.ordered.columnarGroupPostOrder = postOrder
 	p.groupPostOrder = postOrder
 	p.groupPostHeaders = s.names[:len(r.outputs)]
 	p.groupPostHasLimit = s.hasLimit
 	p.groupPostLimit = s.limit
 	p.groupPostOffset = s.offset
-	r.columnarGroupOrderPlan = p
+	r.ordered.columnarGroupOrderPlan = p
 }
 
 func (s *Statement) scalarStatement() *statementScalar {
@@ -1756,11 +1766,8 @@ func (r *statementScalar) execute(
 	// Fast path: columnar grouped execution already projected, ordered, and
 	// applied OFFSET/LIMIT directly during group emission (e.g. bounded Top-K
 	// heap over dense/sparse/general groups).
-	if r.columnarGroupOrderPlan != nil &&
-		exec.Workspace.columnarGroupOrdered &&
-		exec.Workspace.columnarGroupOrderedPlan == r.columnarGroupOrderPlan {
-		exec.Workspace.columnarGroupOrdered = false
-		exec.Workspace.columnarGroupOrderedPlan = nil
+	if r.ordered != nil &&
+		exec.Workspace.consumeColumnarGroupOrdered(r.ordered.columnarGroupOrderPlan) {
 		if err := cancellationError(options.Cancel); err != nil {
 			result.abortResult()
 			return Cursor{}, err
