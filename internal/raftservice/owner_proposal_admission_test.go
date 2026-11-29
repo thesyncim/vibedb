@@ -410,8 +410,8 @@ func TestOwnerAdmitsOrdinaryProposalsBeforeReadyDrain(t *testing.T) {
 			if err := <-runDone; !errors.Is(err, context.Canceled) {
 				t.Fatalf("owner shutdown=%v", err)
 			}
-			if owner.ingressItems != 0 || owner.ingressBytes != 0 {
-				t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems, owner.ingressBytes)
+			if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 {
+				t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems.Load(), owner.ingressBytes.Load())
 			}
 		})
 	}

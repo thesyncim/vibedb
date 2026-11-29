@@ -162,7 +162,7 @@ func TestOwnerSubmitPreservesAdmittedInfrastructureOutcomesAsUnknown(t *testing.
 			}
 			rig.owner.mu.Lock()
 			pendingItems, pendingBytes := rig.owner.pendingProposalItems, rig.owner.pendingProposalBytes
-			ingressItems, ingressBytes := rig.owner.ingressItems, rig.owner.ingressBytes
+			ingressItems, ingressBytes := rig.owner.ingressItems.Load(), rig.owner.ingressBytes.Load()
 			rig.owner.mu.Unlock()
 			if pendingItems != 0 || pendingBytes != 0 || ingressItems != 0 || ingressBytes != 0 {
 				t.Fatalf("Owner reservation leak: pending=%d/%d ingress=%d/%d",

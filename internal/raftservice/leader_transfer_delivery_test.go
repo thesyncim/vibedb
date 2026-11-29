@@ -418,7 +418,7 @@ func waitOwnerTransferIngressItems(t *testing.T, owner *Owner, want int) {
 	defer timer.Stop()
 	for {
 		owner.mu.Lock()
-		items := owner.ingressItems
+		items := int(owner.ingressItems.Load())
 		owner.mu.Unlock()
 		if items >= want {
 			return
@@ -438,7 +438,7 @@ func assertOwnerTransferIngressEmpty(t *testing.T, owner *Owner) {
 	defer timer.Stop()
 	for {
 		owner.mu.Lock()
-		items, bytes := owner.ingressItems, owner.ingressBytes
+		items, bytes := owner.ingressItems.Load(), owner.ingressBytes.Load()
 		owner.mu.Unlock()
 		if items == 0 && bytes == 0 {
 			return

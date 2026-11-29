@@ -56,6 +56,9 @@ func (owner *Owner) tryReadAuthority(
 	}
 	token, err := host.ReadAuthorityToken(group)
 	if err != nil {
+		if errors.Is(err, raftauthority.ErrPolicyDisabled) {
+			return readAuthorization{}, false, nil, false
+		}
 		// StartReadAuthorityRound only changes serialized Runtime state and
 		// wakes the owner. It never performs network or disk work here. An
 		// active/disabled/unavailable round is handled by the ReadIndex path.

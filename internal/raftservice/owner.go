@@ -908,8 +908,9 @@ type Owner struct {
 	wakeAllPending atomic.Bool
 
 	mu                   sync.Mutex
-	ingressItems         int
-	ingressBytes         int64
+	publishMu            sync.RWMutex
+	ingressItems         atomic.Int64
+	ingressBytes         atomic.Int64
 	pendingProposalItems int
 	pendingProposalBytes int64
 	pendingProposalCount atomic.Int64
@@ -919,7 +920,7 @@ type Owner struct {
 	stateAtomic          atomic.Uint32
 	_                    [64]byte
 	readSequence         uint64
-	readAdmissionSequence uint64 // guarded by mu, including owner-lane snapshots
+	readAdmissionSequence atomic.Uint64
 	pendingReads          map[[16]byte]*readDelivery
 	// sharedBarrierWaiters attaches concurrent linearizable reads to one
 	// in-flight quorum barrier per group instead of issuing a ReadIndex
@@ -1377,9 +1378,43 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 	var concurrentProposalsUntil time.Time
 	var lastCoalescedWave int
 	var proposalCoalesceTimer *time.Timer
+	var concurrentReadsUntil time.Time
+	var lastReadWaveSize int
+	var lastWaveUsedReadIndex bool
+	var readWaveTimer *time.Timer
+	var readWaveTimerC <-chan time.Time
+	var readWaveDeadline time.Time
+	var pendingReadWave []ownerRequest
+	stopReadWaveTimer := func() {
+		readWaveDeadline = time.Time{}
+		if readWaveTimer != nil && readWaveTimerC != nil {
+			if !readWaveTimer.Stop() {
+				select {
+				case <-readWaveTimer.C:
+				default:
+				}
+			}
+			readWaveTimerC = nil
+		}
+	}
+	armReadWaveTimer := func(d time.Duration) {
+		if readWaveTimerC != nil {
+			return
+		}
+		readWaveDeadline = time.Now().Add(d)
+		if readWaveTimer == nil {
+			readWaveTimer = time.NewTimer(d)
+		} else {
+			readWaveTimer.Reset(d)
+		}
+		readWaveTimerC = readWaveTimer.C
+	}
 	defer func() {
 		if proposalCoalesceTimer != nil {
 			proposalCoalesceTimer.Stop()
+		}
+		if readWaveTimer != nil {
+			readWaveTimer.Stop()
 		}
 	}()
 	handleRequest := func(request ownerRequest) error {
@@ -1622,11 +1657,80 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		owner.maybeEmitActiveClosedTimestamps()
 		return nil
 	}
+	flushReadWave := func() error {
+		stopReadWaveTimer()
+		if len(pendingReadWave) == 0 {
+			return nil
+		}
+		var trailing ownerRequest
+		hasTrailing := false
+		for len(pendingReadWave) < 64 && !ingressBarrierPending && !hasTrailing {
+			select {
+			case next := <-owner.ingress:
+				if next.kind == requestReadLinear && !next.read.forceReadIndex && next.read.delivery != nil {
+					pendingReadWave = append(pendingReadWave, next)
+				} else {
+					trailing, hasTrailing = next, true
+				}
+			default:
+				goto doFlushWave
+			}
+		}
+	doFlushWave:
+		if len(pendingReadWave) > lastReadWaveSize {
+			lastReadWaveSize = len(pendingReadWave)
+		}
+		beforePending := len(owner.pendingReads)
+		var releasedItems int
+		var releasedBytes int64
+		for _, r := range pendingReadWave {
+			if r.read.delivery.state.Load() == readDeliveryAbandoned {
+				releasedItems++
+				releasedBytes += r.bytes
+				continue
+			}
+			err := owner.handle(r)
+			if errors.Is(err, errOwnerReadDeferred) {
+				deferredReads.retain(r)
+			} else {
+				releasedItems++
+				releasedBytes += r.bytes
+			}
+		}
+		lastWaveUsedReadIndex = len(owner.pendingReads) > beforePending
+		clear(pendingReadWave)
+		pendingReadWave = pendingReadWave[:0]
+		if releasedItems > 0 {
+			owner.releaseBatch(releasedItems, releasedBytes)
+		}
+		if hasTrailing {
+			if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
+				trailing.kind == requestProposal || leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
+				if err := handleRequest(trailing); err != nil {
+					if errors.Is(err, errOwnerReadDeferred) {
+						deferredReads.retain(trailing)
+						return nil
+					}
+					return err
+				}
+			} else {
+				ingressBarrier, ingressBarrierPending = trailing, true
+			}
+		}
+		return nil
+	}
 	defer func() {
 		if collector.active() {
 			failCollected(errors.Join(ErrOwnerClosed, runErr))
 		}
 		owner.finishPendingLeaderTransfers(errors.Join(ErrOwnerClosed, runErr))
+		for _, request := range pendingReadWave {
+			owner.settleReadDelivery(request.read.delivery,
+				ownerReply{err: errors.Join(ErrOwnerClosed, runErr)})
+			owner.release(request.bytes)
+		}
+		clear(pendingReadWave)
+		pendingReadWave = nil
 		for _, request := range deferredReads.requests {
 			owner.settleReadDelivery(request.read.delivery,
 				ownerReply{err: errors.Join(ErrOwnerClosed, runErr)})
@@ -1700,7 +1804,24 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			}
 		}
 		busyTurns++
-		if pending.Message != nil || pending.Authority != nil {
+		for outboundTurns := 0; outboundTurns < ownerProgressQuantum; outboundTurns++ {
+			if pending.Message == nil && pending.Authority == nil {
+				outbound, ok := owner.host.PopOutbound()
+				if !ok {
+					break
+				}
+				size := raftauthority.CanonicalMessageBytes
+				var err error
+				if (outbound.Message == nil) == (outbound.Authority == nil) {
+					err = ErrInvalidOwner
+				} else if outbound.Message != nil {
+					size, err = raftmember.MeasureOrdinaryMessage(outbound.Message)
+				}
+				if err != nil || int64(size) > owner.limits.MaxPendingOutboundBytes {
+					return owner.stop(errors.Join(ErrInvalidOwner, err))
+				}
+				pending = outbound
+			}
 			if owner.outbound == nil {
 				return owner.stop(errors.New("raftservice: outbound message has no transport"))
 			}
@@ -1729,23 +1850,6 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			}
 		}
 
-		if pending.Message == nil && pending.Authority == nil {
-			if outbound, ok := owner.host.PopOutbound(); ok {
-				size := raftauthority.CanonicalMessageBytes
-				var err error
-				if (outbound.Message == nil) == (outbound.Authority == nil) {
-					err = ErrInvalidOwner
-				} else if outbound.Message != nil {
-					size, err = raftmember.MeasureOrdinaryMessage(outbound.Message)
-				}
-				if err != nil || int64(size) > owner.limits.MaxPendingOutboundBytes {
-					return owner.stop(errors.Join(ErrInvalidOwner, err))
-				}
-				pending = outbound
-				continue
-			}
-		}
-
 		if !readyBlocked {
 			progress, done, err := owner.host.RunOne()
 			owner.metrics.observeProgress(progress, done, err)
@@ -1769,6 +1873,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 					return owner.stop(err)
 				}
 				owner.finishReadOutcomes(progress.ReadOutcomes)
+				if len(pendingReadWave) > 0 && len(owner.pendingReads) == 0 {
+					if err := flushReadWave(); err != nil {
+						return owner.stop(err)
+					}
+				}
 				if progress.CommitAdvancements > 0 || progress.AppliedCount > 0 {
 					owner.maybeEmitClosedTimestamp(progress.Group)
 				}
@@ -1779,6 +1888,13 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				}
 				continue
 			}
+		}
+
+		if len(pendingReadWave) > 0 && (len(owner.pendingReads) == 0 && readWaveTimerC == nil || (!readWaveDeadline.IsZero() && !time.Now().Before(readWaveDeadline))) {
+			if err := flushReadWave(); err != nil {
+				return owner.stop(err)
+			}
+			continue
 		}
 
 		if retryDeferredReads && !readyBlocked {
@@ -1793,6 +1909,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		}
 
 		if ingressBarrierPending {
+			if len(pendingReadWave) > 0 {
+				if err := flushReadWave(); err != nil {
+					return owner.stop(err)
+				}
+			}
 			request := ingressBarrier
 			ingressBarrier = ownerRequest{}
 			ingressBarrierPending = false
@@ -1811,6 +1932,14 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		select {
 		case <-ctx.Done():
 			return owner.stop(context.Cause(ctx))
+		case <-readWaveTimerC:
+			readWaveTimerC = nil
+			readyBlocked = false
+			retryDeferredReads = true
+			if err := flushReadWave(); err != nil {
+				return owner.stop(err)
+			}
+			continue
 		case <-owner.wakeAllNotify:
 			if owner.wakeAllPending.Swap(false) && hasWakeAll {
 				wakeAllHost.WakeAll()
@@ -1841,6 +1970,149 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			readyBlocked = false
 			retryDeferredReads = true
 			if !proposalIngressCandidate(request) {
+				if request.kind == requestReadLinear && !request.read.forceReadIndex && request.read.delivery != nil {
+					pendingReadWave = append(pendingReadWave, request)
+					var trailing ownerRequest
+					hasTrailing := false
+					for len(pendingReadWave) < 64 && !hasTrailing {
+						select {
+						case next := <-owner.ingress:
+							if next.kind == requestReadLinear && !next.read.forceReadIndex && next.read.delivery != nil {
+								pendingReadWave = append(pendingReadWave, next)
+							} else {
+								trailing, hasTrailing = next, true
+							}
+						default:
+							goto checkReadWave
+						}
+					}
+				checkReadWave:
+					pendingCount := int(owner.pendingReadItems.Load())
+					if len(pendingReadWave) >= 2 || pendingCount >= 2 {
+						concurrentReadsUntil = time.Now().Add(20 * time.Millisecond)
+					}
+					shouldFlush := false
+					switch {
+					case len(pendingReadWave) >= 32:
+						shouldFlush = true
+					case hasTrailing && trailing.kind != requestInbound && trailing.kind != requestReadAuthorityValidate:
+						// Preserve ordering ahead of non-read / control / proposal requests.
+						shouldFlush = true
+					case !lastWaveUsedReadIndex || concurrentReadsUntil.IsZero():
+						shouldFlush = true
+					default:
+						now := time.Now()
+						if now.After(concurrentReadsUntil) {
+							concurrentReadsUntil = time.Time{}
+							lastReadWaveSize = 0
+							shouldFlush = true
+						} else {
+							inFlight := len(owner.pendingReads) + owner.sharedReadWaiterCount
+							available := pendingCount - inFlight
+							target := available
+							if len(owner.pendingReads) == 0 && lastReadWaveSize > target {
+								target = lastReadWaveSize
+							}
+							if target < 2 && pendingCount >= 2 {
+								target = 2
+							}
+							if target > 32 {
+								target = 32
+							}
+							if target < 2 || len(pendingReadWave) >= target {
+								shouldFlush = true
+							} else {
+								armReadWaveTimer(35 * time.Microsecond)
+							}
+						}
+					}
+					if shouldFlush {
+						if err := flushReadWave(); err != nil {
+							return owner.stop(err)
+						}
+					}
+					if hasTrailing {
+						if trailing.kind == requestInbound || trailing.kind == requestReadAuthorityValidate ||
+							trailing.kind == requestProposal || leaderTransferRequest(trailing) || readIngressCandidate(trailing) {
+							if err := handleRequest(trailing); err != nil {
+								if errors.Is(err, errOwnerReadDeferred) {
+									deferredReads.retain(trailing)
+									continue
+								}
+								return owner.stop(err)
+							}
+						} else {
+							ingressBarrier, ingressBarrierPending = trailing, true
+						}
+					}
+					continue
+				}
+				if request.kind == requestInbound || readIngressCandidate(request) || request.kind == requestReadAuthorityValidate {
+					var releasedItems int
+					var releasedBytes int64
+					cur := request
+					for burst := 0; ; burst++ {
+						err := owner.handle(cur)
+						if errors.Is(err, errOwnerReadDeferred) {
+							deferredReads.retain(cur)
+						} else if !errors.Is(err, errOwnerTransferDeferred) {
+							releasedItems++
+							releasedBytes += cur.bytes
+							if cur.async && err != nil {
+								owner.releaseBatch(releasedItems, releasedBytes)
+								return owner.stop(err)
+							}
+						}
+						if burst >= 31 {
+							break
+						}
+						select {
+						case next := <-owner.ingress:
+							if next.kind == requestInbound || next.kind == requestReadAuthorityValidate {
+								cur = next
+								continue
+							}
+							if next.kind == requestReadLinear && !next.read.forceReadIndex && next.read.delivery != nil {
+								if len(owner.pendingReads) > 0 || len(pendingReadWave) > 0 {
+									pendingReadWave = append(pendingReadWave, next)
+									armReadWaveTimer(35 * time.Microsecond)
+									break
+								}
+								cur = next
+								continue
+							}
+							if readIngressCandidate(next) {
+								cur = next
+								continue
+							}
+							owner.releaseBatch(releasedItems, releasedBytes)
+							releasedItems, releasedBytes = 0, 0
+							if len(pendingReadWave) > 0 {
+								if err := flushReadWave(); err != nil {
+									return owner.stop(err)
+								}
+							}
+							if next.kind == requestProposal || leaderTransferRequest(next) {
+								if err := handleRequest(next); err != nil {
+									return owner.stop(err)
+								}
+							} else {
+								ingressBarrier, ingressBarrierPending = next, true
+							}
+						default:
+						}
+						break
+					}
+					if releasedItems > 0 {
+						owner.releaseBatch(releasedItems, releasedBytes)
+					}
+					continue
+				}
+				if len(pendingReadWave) > 0 {
+					if err := flushReadWave(); err != nil {
+						return owner.stop(err)
+					}
+				}
 				if err := handleRequest(request); err != nil {
 					if errors.Is(err, errOwnerReadDeferred) {
 						deferredReads.retain(request)
@@ -1849,6 +2121,11 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 					return owner.stop(err)
 				}
 				continue
+			}
+			if len(pendingReadWave) > 0 {
+				if err := flushReadWave(); err != nil {
+					return owner.stop(err)
+				}
 			}
 			collector.start(request)
 			barrier, barrierPresent, drainErr := collector.drain(owner.ingress, handleRequest)
@@ -2500,11 +2777,10 @@ func (owner *Owner) handle(request ownerRequest) error {
 			delivery.context = context
 			delivery.contextSet = true
 		}
-		// publish uses this same mutex: every eligible read has already been
-		// invoked and published before the protocol can produce this proof.
-		owner.mu.Lock()
-		cutoff := owner.readAdmissionSequence
-		owner.mu.Unlock()
+		// publish increments readAdmissionSequence atomically before enqueuing:
+		// every eligible read has already been invoked and published before
+		// the protocol can produce this proof.
+		cutoff := owner.readAdmissionSequence.Load()
 		if err := owner.host.ReadIndex(request.group, delivery.context[:]); err != nil {
 			if errors.Is(err, raftmodel.ErrReadyPending) {
 				// The event loop retains this exact request until the Host has
@@ -3938,6 +4214,7 @@ func (owner *Owner) stop(cause error) error {
 	// callbacks resolve queued proposals and terminate admitted attempts that
 	// can no longer apply locally before Done becomes observable.
 	cause = errors.Join(cause, owner.host.Close())
+	owner.publishMu.Lock()
 	owner.mu.Lock()
 	if owner.state != ownerClosed {
 		owner.state = ownerClosed
@@ -3946,6 +4223,7 @@ func (owner *Owner) stop(cause error) error {
 		close(owner.done)
 	}
 	owner.mu.Unlock()
+	owner.publishMu.Unlock()
 	closedErr := ownerReply{err: errors.Join(ErrOwnerClosed, cause)}
 	for key, delivery := range owner.pendingReads {
 		delete(owner.pendingReads, key)
@@ -4495,39 +4773,78 @@ func (owner *Owner) publish(request ownerRequest) error {
 	if owner == nil || (!request.async && request.reply == nil) || bytes < 0 || bytes > owner.limits.MaxIngressBytes {
 		return ErrIngressFull
 	}
-	owner.mu.Lock()
-	defer owner.mu.Unlock()
-	if owner.state != ownerRunning {
-		return errors.Join(ErrOwnerClosed, owner.failure)
+	owner.publishMu.RLock()
+	if owner.stateAtomic.Load() != uint32(ownerRunning) {
+		owner.mu.Lock()
+		running := owner.state == ownerRunning
+		failure := owner.failure
+		owner.mu.Unlock()
+		if !running {
+			owner.publishMu.RUnlock()
+			return errors.Join(ErrOwnerClosed, failure)
+		}
 	}
-	if owner.ingressItems == owner.limits.MaxIngressItems ||
-		bytes > owner.limits.MaxIngressBytes-owner.ingressBytes {
+	if owner.ingressItems.Add(1) > int64(owner.limits.MaxIngressItems) {
+		owner.ingressItems.Add(-1)
+		owner.publishMu.RUnlock()
 		return ErrIngressFull
 	}
-	if request.read.delivery != nil {
-		if owner.readAdmissionSequence == ^uint64(0) {
-			return ErrIngressFull
+	if bytes > 0 {
+		for {
+			cur := owner.ingressBytes.Load()
+			if bytes > owner.limits.MaxIngressBytes-cur {
+				owner.ingressItems.Add(-1)
+				owner.publishMu.RUnlock()
+				return ErrIngressFull
+			}
+			if owner.ingressBytes.CompareAndSwap(cur, cur+bytes) {
+				break
+			}
 		}
-		owner.readAdmissionSequence++
-		request.read.delivery.admission = owner.readAdmissionSequence
 	}
-	owner.ingressItems++
-	owner.ingressBytes += bytes
+	if request.read.delivery != nil {
+		for {
+			cur := owner.readAdmissionSequence.Load()
+			if cur == ^uint64(0) {
+				if bytes > 0 {
+					owner.ingressBytes.Add(-bytes)
+				}
+				owner.ingressItems.Add(-1)
+				owner.publishMu.RUnlock()
+				return ErrIngressFull
+			}
+			if owner.readAdmissionSequence.CompareAndSwap(cur, cur+1) {
+				request.read.delivery.admission = cur + 1
+				break
+			}
+		}
+	}
 	select {
 	case owner.ingress <- request:
+		owner.publishMu.RUnlock()
 		return nil
 	default:
-		owner.ingressItems--
-		owner.ingressBytes -= bytes
+		if bytes > 0 {
+			owner.ingressBytes.Add(-bytes)
+		}
+		owner.ingressItems.Add(-1)
+		owner.publishMu.RUnlock()
 		return errors.Join(ErrInvalidOwner, ErrIngressFull)
 	}
 }
 
 func (owner *Owner) release(bytes int64) {
-	owner.mu.Lock()
-	owner.ingressItems--
-	owner.ingressBytes -= bytes
-	owner.mu.Unlock()
+	if bytes > 0 {
+		owner.ingressBytes.Add(-bytes)
+	}
+	owner.ingressItems.Add(-1)
+}
+
+func (owner *Owner) releaseBatch(items int, bytes int64) {
+	if bytes > 0 {
+		owner.ingressBytes.Add(-bytes)
+	}
+	owner.ingressItems.Add(-int64(items))
 }
 
 func (owner *Owner) notifyTransfer() {

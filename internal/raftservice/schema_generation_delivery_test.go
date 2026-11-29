@@ -24,7 +24,7 @@ func TestInstallSchemaGenerationCanceledBeforeAdmission(t *testing.T) {
 	if !errors.Is(err, cause) {
 		t.Fatalf("installation error = %v, want %v", err, cause)
 	}
-	if len(owner.ingress) != 0 || owner.ingressItems != 0 {
+	if len(owner.ingress) != 0 || owner.ingressItems.Load() != 0 {
 		t.Fatal("canceled installation published SQL handles")
 	}
 }
@@ -174,8 +174,8 @@ func TestInstallSchemaGenerationCancellationWaitsForOwnershipOutcome(t *testing.
 				if err := <-done; !errors.Is(err, want) {
 					t.Fatalf("installation outcome = %v, want %v", err, want)
 				}
-				if owner.ingressItems != 0 {
-					t.Fatalf("installation left %d ingress reservations", owner.ingressItems)
+				if owner.ingressItems.Load() != 0 {
+					t.Fatalf("installation left %d ingress reservations", owner.ingressItems.Load())
 				}
 			})
 		})
