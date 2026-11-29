@@ -48,10 +48,10 @@ file descriptors, page geometry, `OpaqueValues`, or I/O backends.
   storage) or retired extents will block writers. Opening an exact-indexed
   collection rebuilds its resident index epoch from persisted leaves.
 - **Inline space reclamation & tail truncation:** Commits and checkpoint
-  boundaries perform automatic inline O(live) space reclamation—reclaiming empty
-  primary leaves, relocating bounded high-offset live leaves/overflow pages into
-  low-offset holes, and issuing power-safe `ftruncate` tail truncation with zero
-  background compactor threads (`store_file_tail_reclaim.go`).
+  boundaries reclaim space inline: they reclaim empty primary leaves, relocate
+  bounded high-offset live leaves/overflow pages into low-offset holes, and
+  issue power-safe `ftruncate` tail truncation; no background compactor thread
+  runs (`store_file_tail_reclaim.go`).
 - **Multi-collection commits:** `Database.Update` uses `K+1` syncs (`K`
   conditional prepares + `txn.vtm` decision; defaults: 16 collections, 256
   docs, 67,174,400 B). `ErrCommitOutcomeUnknown` poisons writes until full
@@ -66,9 +66,9 @@ and lifetime rules.
 ## Limitations
 
 - Misuse (copying handles, leaking snapshots) is not always detected at runtime.
-- Heap `tin` builds hold the collection writer lock; durable `tin` persists
-  sealed postings in a `.tin` sidecar while active postings stay resident
-  ([search](api/search.md#limitations)).
+- Heap `tin` builds hold the collection writer lock. Durable `tin` serves
+  read-only queries from the `.tin` sidecar; the first mutation loads the whole
+  index into the Go heap ([search](api/search.md#limitations)).
 - Exact-indexed open time and memory grow with the index set.
 
 ## Source map

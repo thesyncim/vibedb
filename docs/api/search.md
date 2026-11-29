@@ -108,8 +108,12 @@ flowchart LR
 
 - **BM25:** `k1 = 1.2`, `b = 0.75`, smoothed IDF
   `ln(1 + (N - df + 0.5) / (df + 0.5))` from the searched generation's own
-  stats. Scores are relative within one generation; SIMD vs scalar may differ
-  in the last ulp ([SIMD](../simd.md#full-text-fold-and-bm25-kernels)).
+  stats. Scores are relative within one generation. A boolean node's score is
+  the left fold of its matching children's scores in query order times the
+  node boost, so heap, sealed, top-K, WAND, segmented, and distributed paths
+  and SIMD and scalar builds return identical bits for any document ID
+  assignment (`TestScoreCanonicalNested`, `TestScoreCanonicalPermutedDocIDs`,
+  [SIMD](../simd.md#full-text-fold-and-bm25-kernels)).
 - **Incremental builds & `.tin` sidecar:** Up to 4 generations are cached per
   collection. Newer generations diff changed chunks (`Memory`) or primary
   leaves (`Durable`/`Buffered`), falling back to a full scan on >50% change,
@@ -122,9 +126,10 @@ flowchart LR
   `Durable` between checkpoints) the sidecar therefore lands at the next
   checkpoint or at `Close`, and a crash before then rebuilds by scan on
   reopen.
-- **Optimizations & distributed FTS:** SIMD AVX2/NEON BM25 and postings decode,
-  Block-Max WAND pruning, and zero-alloc streaming sealed postings accelerate
-  single-node search; in-memory snapshots with ≥32,768 docs and
+- **Optimizations & distributed FTS:** SIMD AVX2/NEON BM25 and postings decode
+  and Block-Max WAND pruning apply to single-node search, and warm
+  `SealedReader` scoring with a reused scratch buffer allocates nothing
+  (`TestSealedSourceWarmZeroAlloc`); in-memory snapshots with ≥32,768 docs and
   `GOMAXPROCS >= 2` search up to 8 segments in parallel, and lone `==>` with
   `ORDER BY SCORE() DESC LIMIT k` reads ranked top-K directly. Across RF3
   shards, `gateway` and `shardservice` execute distributed `==>` and `SCORE()`
@@ -149,9 +154,10 @@ flowchart LR
 - **Unbounded expansion:** Wildcards, regexes, and fuzzy terms scan the full
   vocabulary per query.
 - **No snippets or facets:** Highlighting, snippets, and faceted counts are not
-  implemented (distributed `==>`/`SCORE()` is implemented in `gateway` and
-  `shardservice` with exact global BM25, though not yet in a separate Linux
-  multi-process chaos gate).
+  implemented.
+- **Distributed search qualification:** distributed `==>`/`SCORE()` is
+  covered by `gateway` and `shardservice` tests, not by a Linux multi-process
+  chaos gate.
 
 ## Source map
 

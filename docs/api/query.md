@@ -13,7 +13,7 @@ the [SQL driver](sql.md) for DDL, DML, and transactions.
 | Go query builder | `query.Select(...)` | Immutable after first `Prepare`/`Run`/`Explain`; goroutine-safe |
 | SQL `SELECT` text | `query.PrepareStatement(sql)` | Single-consumer; call `Release()` |
 | One-off execution | `Query.Run` / `Statement.Run` | Allocates transient execution state; release `Result` |
-| Allocation-free hot loop | `Query.RunInto(&exec, src)` | One caller-owned `Exec` per goroutine; call `exec.Release()` |
+| Reused execution state | `Query.RunInto(&exec, src)` | One caller-owned `Exec` per goroutine; call `exec.Release()` |
 
 ## Builder example
 
@@ -76,8 +76,9 @@ queries, pass a coherent catalog cut (`FromDatabase` or `FromFileDatabase`).
 | Snapshot + staged writes | `FromSnapshotOverlay`, `FromFileOverlay` | Valid through execution & result lifetime |
 | Coherent catalog cut | `FromDatabase`, `FromFileDatabase` | Caller closes durable cut |
 
-- Reuse `var exec query.Exec` with `q.RunInto(&exec, src)` for zero-alloc hot
-  loops; `RunInto` invalidates the previous result immediately (even on error).
+- Reuse `var exec query.Exec` with `q.RunInto(&exec, src)` in hot loops (warm
+  runs of the shapes in the `query` allocation tests allocate nothing);
+  `RunInto` invalidates the previous result immediately (even on error).
 - `Cell` provides `Bool`, `Int64`, `Float64`, `Text`, `TextBytes`, `IsNull`,
   `JSON`, and `AppendJSON`. Borrowed slices are read-only.
 
