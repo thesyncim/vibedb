@@ -13,16 +13,11 @@ package tin
 // pair-slot-matched rounding: positions below the odd tail run paired
 // (SIMD lanes are independent, so any pairing rounds exactly like the
 // whole-list call), and a matched odd tail runs scalar exactly like the
-// kernel tail. Kids accumulate shortest-first in a deterministic order
-// with the AND boost scaling after, mirroring mergeScores/scaleScores.
-//
-// One deliberate deviation: mergeScores sums in the order an unstable
-// doc-sort leaves equal keys, which depends on the full (unmatched)
-// input — irreproducible without scoring everything. Shortest-first
-// summation is deterministic and differs by at most last-ulp rounding,
-// so the AND differential asserts exact ranks with 1e-12 score agreement
-// (the same standard as the wide-vs-scalar kernel differential), while
-// single-term paths stay bit-identical.
+// kernel tail. Kids accumulate in query-kid order whatever order the
+// intersect visited them, with the AND boost scaling after: exactly the
+// canonical fold scoreIntoWithScratch defines, so this path and the
+// streaming pipeline agree bit for bit, and whether a gate declined
+// changes no score.
 
 // andGatePre bounds the restricted path's work change: it compares the
 // smallest kid against the total without matching, so a clearly
@@ -77,10 +72,8 @@ func (ix *Index) scoreAndTopKCore(sc *queryScratch, kids []Query, boost float64,
 		total += p.docCount()
 	}
 	sc.termLists = lists
-	// Shortest-first by the shared df view, not local counts: every
-	// shard then accumulates kid scores in the single index's own kid
-	// order, keeping the merged sums bit-identical. Locally df is the
-	// list count, so the routed path orders exactly as before.
+	// Shortest-first by the shared df view drives the intersect; sums
+	// never depend on it (they fold in query-kid order below).
 	short := 0
 	for i := range lists {
 		if df(kids[i].Term) < df(kids[short].Term) {
@@ -88,11 +81,6 @@ func (ix *Index) scoreAndTopKCore(sc *queryScratch, kids []Query, boost float64,
 		}
 	}
 	lists[0], lists[short] = lists[short], lists[0]
-	if short != 0 {
-		kids = append(sc.andKids[:0], kids...)
-		kids[0], kids[short] = kids[short], kids[0]
-		sc.andKids = kids
-	}
 	if lists[0].docCount()*len(lists) > total/andGatePre {
 		return out, false
 	}
@@ -112,9 +100,12 @@ func (ix *Index) scoreAndTopKCore(sc *queryScratch, kids []Query, boost float64,
 	}
 	sums := extendN(sc.andSums[:0], len(keep))
 	clear(sums)
+	// Accumulate in query-kid order, not intersection order: list 0 is
+	// kid short and list short is kid 0, so the sums are the canonical
+	// left fold whatever the gates or list lengths picked.
 	for ki, k := range kids {
-		p := lists[ki]
-		ix.andKidScores(sc, p, idf(nDocs, df(k.Term)), avg, k.boostOf(), poss[ki], dl, sums)
+		li := swappedLane(ki, short)
+		ix.andKidScores(sc, lists[li], idf(nDocs, df(k.Term)), avg, k.boostOf(), poss[li], dl, sums)
 	}
 	h := sc.topHeap[:0]
 	for i, d := range keep {
@@ -133,14 +124,12 @@ func (ix *Index) scoreAndTopKCore(sc *queryScratch, kids []Query, boost float64,
 }
 
 // scoreAndFull appends the full all-term AND ranking in rank order: the
-// top-K core's intersect, deterministic shortest-first accumulation, and
-// kernel lanes, but with no gates and no heap — every keep document
-// scores, so the full path never declines. df is the shared view's
-// document frequency (global for one index, pinned for segments), which
-// keeps kid order identical wherever the same corpus is scored: merged
-// per-shard full rankings then carry the same sums the single index
-// would, up to the last-ulp ordering the AND contract already allows.
-// Lanes ride the same query-owned staging as the top-K core.
+// top-K core's intersect, query-kid-order accumulation, and kernel lanes,
+// but with no gates and no heap — every keep document scores, so the full
+// path never declines. df is the shared view's document frequency (global
+// for one index, pinned for segments); merged per-shard full rankings
+// carry exactly the sums the single index would. Lanes ride the same
+// query-owned staging as the top-K core.
 func (ix *Index) scoreAndFull(sc *queryScratch, kids []Query, boost float64, out []Scored,
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
 	lists := sc.termLists[:0]
@@ -153,9 +142,7 @@ func (ix *Index) scoreAndFull(sc *queryScratch, kids []Query, boost float64, out
 		lists = append(lists, p)
 	}
 	sc.termLists = lists
-	// Shortest-first by the shared df view, exactly like the top-K core:
-	// the same corpus accumulates kids in the same order on one index
-	// and on every segment.
+	// Shortest-first by the shared df view, exactly like the top-K core.
 	short := 0
 	for i := range lists {
 		if df(kids[i].Term) < df(kids[short].Term) {
@@ -163,11 +150,6 @@ func (ix *Index) scoreAndFull(sc *queryScratch, kids []Query, boost float64, out
 		}
 	}
 	lists[0], lists[short] = lists[short], lists[0]
-	if short != 0 {
-		kids = append(sc.andKids[:0], kids...)
-		kids[0], kids[short] = kids[short], kids[0]
-		sc.andKids = kids
-	}
 	keep, poss := ix.andIntersect(sc, lists)
 	if len(keep) == 0 || nDocs == 0 {
 		return out, true
@@ -178,9 +160,12 @@ func (ix *Index) scoreAndFull(sc *queryScratch, kids []Query, boost float64, out
 	}
 	sums := extendN(sc.andSums[:0], len(keep))
 	clear(sums)
+	// Accumulate in query-kid order, not intersection order: list 0 is
+	// kid short and list short is kid 0, so the sums are the canonical
+	// left fold whatever the gates or list lengths picked.
 	for ki, k := range kids {
-		p := lists[ki]
-		ix.andKidScores(sc, p, idf(nDocs, df(k.Term)), avg, k.boostOf(), poss[ki], dl, sums)
+		li := swappedLane(ki, short)
+		ix.andKidScores(sc, lists[li], idf(nDocs, df(k.Term)), avg, k.boostOf(), poss[li], dl, sums)
 	}
 	base := len(out)
 	for i, d := range keep {
@@ -189,6 +174,18 @@ func (ix *Index) scoreAndFull(sc *queryScratch, kids []Query, boost float64, out
 	sc.andDL, sc.andSums = dl[:0], sums[:0]
 	sortScored(out[base:])
 	return out, true
+}
+
+// swappedLane maps query kid ki to its lane after the shortest-first swap
+// of lanes 0 and short.
+func swappedLane(ki, short int) int {
+	switch ki {
+	case 0:
+		return short
+	case short:
+		return 0
+	}
+	return ki
 }
 
 // andIntersect intersects shortest-first lists, tracking every keep

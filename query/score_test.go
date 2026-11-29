@@ -54,18 +54,14 @@ func scoreOracle(t testing.TB, tinql string) map[string]float64 {
 	return want
 }
 
+// scoreClose compares scores bit for bit (NaN equals NaN): SCORE() and the
+// index scorer fold kids in query order through kernels that round
+// identically, so no tolerance is owed.
 func scoreClose(got, want float64) bool {
 	if math.IsNaN(got) || math.IsNaN(want) {
 		return math.IsNaN(got) && math.IsNaN(want)
 	}
-	if got == want {
-		return true
-	}
-	den := math.Abs(want)
-	if den < 1e-300 {
-		den = 1e-300
-	}
-	return math.Abs(got-want)/den < 1e-12
+	return math.Float64bits(got) == math.Float64bits(want)
 }
 
 // scoreRows runs SELECT id, SCORE() over the heap corpus and returns the
@@ -105,11 +101,13 @@ func scoreRows(t testing.TB, src string, args ...any) [][2]any {
 
 // TestSQLScoreAgreesWithTinSearch proves SQL SCORE() mirrors the tin index
 // scorer: for every query shape the (id, score) rows equal the index's own
-// ranking within 1e-12 relative, the documented scalar/vector kernel gap.
+// ranking bit for bit, 3+ kid and nested booleans included.
 func TestSQLScoreAgreesWithTinSearch(t *testing.T) {
 	for _, tinql := range []string{
 		`luxury`, `luxury AND goods`, `"luxury goods"`, `lux*`,
 		`luxury OR cheap`, `goods`, `luxury AND NOT cheap`,
+		`luxury OR cheap OR watches`, `goods OR (luxury AND clocks)`,
+		`(cheap AND NOT goods) OR luxury OR watches`,
 	} {
 		t.Run(tinql, func(t *testing.T) {
 			want := scoreOracle(t, tinql)

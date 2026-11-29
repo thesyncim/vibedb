@@ -10,10 +10,10 @@ import "math"
 // minimum length through blockBound, the same bound the top-K skips use
 // — and the pivot loop advances losers past the first document whose
 // cumulative bound clears the heap threshold. Pivot candidates score
-// exactly (bm25One per kid, the kernel tail itself) and enter the same
-// worst-first heap, so ranks match streaming with scores agreeing to
-// 1e-12: WAND sums kids in fixed order while streaming sums in
-// mergeScores order (see the AND contract in score_and.go).
+// exactly (bm25One per kid, bit-identical to the kernel lanes) and enter
+// the same worst-first heap. Cursors at a pivot sum in query-kid order
+// (they sort by (doc, kidIdx)), which is the canonical fold the streaming
+// pipeline also uses, so WAND and streaming agree bit for bit.
 //
 // Block statistics are single-visit by construction: cursors advance
 // monotonically, so each block's peak and minimum length compute once,
