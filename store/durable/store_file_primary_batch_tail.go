@@ -898,6 +898,10 @@ func (c *Collection) preparePrimaryTailBatchSplitLocked(
 			if err := storeio.PlaceCommonPrimaryLeafRecords(
 				storeio.CommonPrimaryLeafWide, c.storeID, rows,
 			); err != nil {
+				if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) ||
+					errors.Is(err, storeio.ErrCommonPrimaryLeafNeedsWide) {
+					return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
+				}
 				return stagedPrimaryBatch{}, err
 			}
 		}
@@ -919,7 +923,7 @@ func (c *Collection) preparePrimaryTailBatchSplitLocked(
 		c.batchPrimaryLeafArena = append(c.batchPrimaryLeafArena, image...)
 		imageLength := len(c.batchPrimaryLeafArena) - imageOffset
 		if uint64(imageLength) > uint64(storeio.CommonPrimaryLeafMaxExtentBytes) {
-			return stagedPrimaryBatch{}, storeio.ErrCommonPrimaryLeafFull
+			return stagedPrimaryBatch{}, ErrCheckpointGroupPressure
 		}
 		ref := storeio.PageRef{
 			Offset: c.batchPrimaryOverflowFileEnd, LogicalID: logicalID,
