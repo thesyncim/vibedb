@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"sync"
 	"syscall"
@@ -287,9 +286,7 @@ func runServeNode(args []string) int {
 	executionLanes := fs.Int("execution-lanes", rf3DefaultExecutionLanes, "power-of-two Raft execution lanes shared by node groups")
 	metricsHTTPListen := fs.String("metrics-http-listen", "", "optional loopback HTTP observability listen address serving /healthz, /readyz, and Prometheus /metrics")
 	frontendDrainGrace := fs.Duration("frontend-drain-grace-period", 0, "optional bounded drain grace period after which lingering sessions are force-closed during frontend drain (0 waits indefinitely)")
-	maxMemoryBytes := fs.Uint64("max-memory-bytes", 0, "optional hard process memory admission ceiling in bytes (0 disables)")
-	minFreeDiskBytes := fs.Uint64("min-free-disk-bytes", 0, "optional hard minimum free filesystem bytes admission watermark (0 disables)")
-	diskWatermarkPath := fs.String("disk-watermark-path", "", "filesystem path sampled for -min-free-disk-bytes (defaults to manifest directory)")
+	resourceFlags := registerRF3ResourceFlags(fs)
 	slowQueryThreshold := fs.Duration("slow-query-threshold", 0, "optional duration threshold above which slow reads/writes are logged (0 disables)")
 	controllerLeaseDir := fs.String("controller-lease-dir", "", "optional shared directory for durable CAS-fenced controller lease failover across physical-node frontends")
 	controllerLeaseKey := fs.String("controller-lease-key", "vibedb/controller/primary", "lease key name inside -controller-lease-dir")
@@ -315,16 +312,16 @@ func runServeNode(args []string) int {
 		fmt.Fprintln(os.Stderr, "error RF3 node manifest: serve-node requires a grouped node_log and empty-node incarnation when groups are absent")
 		return 2
 	}
+	// One guard serves both the native service and the embedded gateway, so
+	// their watermarks and rejection counters are the same process view.
+	guard, memory, diskPath := resourceFlags.configure(*manifestPath)
+	manifest.ResourceGuard = guard
 	if manifest.Gateway != nil {
-		diskPath := *diskWatermarkPath
-		if diskPath == "" && *minFreeDiskBytes > 0 {
-			diskPath = filepath.Dir(*manifestPath)
-		}
 		ops := rf3ServeNodeRuntimeOps{
 			MetricsHTTPListenAddress: *metricsHTTPListen,
 			FrontendDrainGracePeriod: *frontendDrainGrace,
-			MaxMemoryBytes:           *maxMemoryBytes,
-			MinFreeDiskBytes:         *minFreeDiskBytes,
+			MaxMemoryBytes:           memory.MaxMemoryBytes,
+			MinFreeDiskBytes:         *resourceFlags.minFreeDiskBytes,
 			DiskWatermarkPath:        diskPath,
 			SlowQueryThreshold:       *slowQueryThreshold,
 		}
@@ -337,6 +334,7 @@ func runServeNode(args []string) int {
 	}
 	stopReload := configureRF3ManifestReload(&manifest, *manifestPath, *reload)
 	defer stopReload()
+	manifest.credentialReload = true
 	var diagnostics chan os.Signal
 	if diagnosticSignal := rf3DiagnosticSignal(); diagnosticSignal != nil {
 		diagnostics = make(chan os.Signal, 1)
@@ -460,8 +458,8 @@ func prepareRF3EmbeddedGateway(
 			return nil, fmt.Errorf("%w: embedded gateway DDL owner identity", errRF3Serving)
 		}
 	}
-	var admissionGuard *resourceguard.Guard
-	if encoded.RuntimeOps.MaxMemoryBytes > 0 || encoded.RuntimeOps.MinFreeDiskBytes > 0 {
+	admissionGuard := manifest.ResourceGuard
+	if admissionGuard == nil && (encoded.RuntimeOps.MaxMemoryBytes > 0 || encoded.RuntimeOps.MinFreeDiskBytes > 0) {
 		admissionGuard = resourceguard.New(resourceguard.Options{
 			MaxMemoryBytes:   encoded.RuntimeOps.MaxMemoryBytes,
 			DiskPath:         encoded.RuntimeOps.DiskWatermarkPath,

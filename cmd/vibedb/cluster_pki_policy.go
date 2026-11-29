@@ -38,6 +38,7 @@ func runClusterRotateCert(args []string) int {
 		identityOID    string
 		validFor       time.Duration
 		descriptorPath string
+		reuseKey       bool
 	)
 	flags.StringVar(&caCertPath, "ca-cert", "", "path to cluster CA certificate PEM")
 	flags.StringVar(&caKeyPath, "ca-key", "", "path to cluster CA private key PEM")
@@ -45,12 +46,14 @@ func runClusterRotateCert(args []string) int {
 	flags.StringVar(&keyPath, "key", "", "path to existing leaf private key PEM to rotate in place")
 	flags.StringVar(&identityOID, "identity-oid", devClusterOID, "VibeDB peer identity OID")
 	flags.DurationVar(&validFor, "valid-for", 365*24*time.Hour, "validity duration for the rotated certificate")
-	flags.StringVar(&descriptorPath, "node-descriptor", "", "optional public node-descriptor.vibejson to update with the new SPKI SHA-256 digest")
+	flags.StringVar(&descriptorPath, "node-descriptor", "", "optional public node-descriptor.vibejson to update with the leaf SPKI SHA-256 digest")
+	flags.BoolVar(&reuseKey, "reuse-key", false, "renew the leaf for the existing P-256 key: the SPKI (service-key) digest is unchanged, so a running process can adopt the renewed leaf on SIGHUP. "+
+		"Without this flag a new key is generated, which changes the service-key digest and requires publishing a fresh physical peer record; until then peers refuse the node")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
 	if flags.NArg() != 0 || caCertPath == "" || caKeyPath == "" || certPath == "" || keyPath == "" || validFor <= 0 {
-		fmt.Fprintln(os.Stderr, "usage: vibedb cluster rotate-cert --ca-cert <pem> --ca-key <pem> --cert <pem> --key <pem> [--identity-oid <oid>] [--valid-for 8760h] [--node-descriptor <path>]")
+		fmt.Fprintln(os.Stderr, "usage: vibedb cluster rotate-cert --ca-cert <pem> --ca-key <pem> --cert <pem> --key <pem> [--reuse-key] [--identity-oid <oid>] [--valid-for 8760h] [--node-descriptor <path>]")
 		return 2
 	}
 	oid, err := parseScaleOID(identityOID)
@@ -58,7 +61,7 @@ func runClusterRotateCert(args []string) int {
 		fmt.Fprintf(os.Stderr, "cluster rotate-cert: --identity-oid: %v\n", err)
 		return 2
 	}
-	spkiDigest, identity, err := rotateLeafCertificate(caCertPath, caKeyPath, certPath, keyPath, oid, validFor)
+	spkiDigest, identity, err := rotateLeafCertificate(caCertPath, caKeyPath, certPath, keyPath, oid, validFor, reuseKey)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cluster rotate-cert: %v\n", err)
 		return 1
@@ -76,10 +79,15 @@ func runClusterRotateCert(args []string) int {
 	return 0
 }
 
+// rotateLeafCertificate re-issues the leaf with the same subject, SANs, and
+// identity extension. With reuseKey the existing key is certified again, so
+// the SPKI digest (the published ServiceKeyDigest) is byte-identical and only
+// the certificate file is rewritten; otherwise a fresh P-256 key is written.
 func rotateLeafCertificate(
 	caCertPath, caKeyPath, certPath, keyPath string,
 	oid []int,
 	validity time.Duration,
+	reuseKey bool,
 ) (replication.Digest, rafttransport.PeerIdentity, error) {
 	oldCertPEM, err := os.ReadFile(certPath)
 	if err != nil || len(oldCertPEM) == 0 || len(oldCertPEM) > 1<<20 {
@@ -135,7 +143,12 @@ func rotateLeafCertificate(
 		return replication.Digest{}, rafttransport.PeerIdentity{}, errors.New("ca-key does not match ca-cert public key")
 	}
 
-	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	var leafKey *ecdsa.PrivateKey
+	if reuseKey {
+		leafKey, err = loadReusableLeafKey(keyPath, oldCert)
+	} else {
+		leafKey, err = ecdsa.GenerateKey(elliptic.P256(), cryptorand.Reader)
+	}
 	if err != nil {
 		return replication.Digest{}, rafttransport.PeerIdentity{}, err
 	}
@@ -189,8 +202,12 @@ func rotateLeafCertificate(
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
 
-	if err := writeAtomicSynced(keyPath, keyPEM, 0o600); err != nil {
-		return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("write rotated key: %w", err)
+	// A reused key is never rewritten: the certificate file is the only
+	// mutation, so a concurrent reload cannot observe a key/leaf mismatch.
+	if !reuseKey {
+		if err := writeAtomicSynced(keyPath, keyPEM, 0o600); err != nil {
+			return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("write rotated key: %w", err)
+		}
 	}
 	if err := writeAtomicSynced(certPath, leafPEM, 0o600); err != nil {
 		return replication.Digest{}, rafttransport.PeerIdentity{}, fmt.Errorf("write rotated cert: %w", err)
@@ -200,6 +217,35 @@ func rotateLeafCertificate(
 		return replication.Digest{}, rafttransport.PeerIdentity{}, err
 	}
 	return replication.Digest(sha256.Sum256(pubDER)), identity, nil
+}
+
+// loadReusableLeafKey accepts only the key form this tool issues: one SEC1
+// "EC PRIVATE KEY" PEM block holding a P-256 key whose public half is the
+// existing leaf's. Anything else is refused rather than converted.
+func loadReusableLeafKey(keyPath string, leaf *x509.Certificate) (*ecdsa.PrivateKey, error) {
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("--reuse-key: read existing key: %w", err)
+	}
+	if len(keyPEM) == 0 || len(keyPEM) > 1<<20 {
+		return nil, errors.New("--reuse-key: existing key file is empty or exceeds 1 MiB")
+	}
+	block, rest := pem.Decode(keyPEM)
+	if block == nil || block.Type != "EC PRIVATE KEY" || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, errors.New("--reuse-key: existing key must contain exactly one PEM EC PRIVATE KEY block")
+	}
+	key, err := x509.ParseECPrivateKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("--reuse-key: parse existing key: %w", err)
+	}
+	if key.Curve != elliptic.P256() {
+		return nil, errors.New("--reuse-key: existing key is not a P-256 key")
+	}
+	leafPublic, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !key.PublicKey.Equal(leafPublic) {
+		return nil, errors.New("--reuse-key: existing key does not match the existing certificate")
+	}
+	return key, nil
 }
 
 func updateNodeDescriptorSPKI(descriptorPath string, spki replication.Digest) error {

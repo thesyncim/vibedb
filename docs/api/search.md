@@ -12,7 +12,7 @@ string path across three interfaces:
 | SQL / pgwire | `CREATE INDEX name ON tbl(path) USING tin` | `path ==> 'tinql'` and `SCORE()` |
 
 Postings are maintained incrementally across generations and persisted in a
-SHA-256-checksummed `.tin` sidecar for zero-scan reopen, while the active index
+CRC32C-checksummed `.tin` sidecar for zero-scan reopen, while the active index
 remains memory-resident.
 
 ## Search from Go
@@ -114,7 +114,7 @@ flowchart LR
   collection. Newer generations diff changed chunks (`Memory`) or primary
   leaves (`Durable`/`Buffered`), falling back to a full scan on >50% change,
   overflow rows, or schema changes. Durable collections persist sealed postings
-  in a SHA-256-checksummed `.tin` sidecar (failing closed to a full scan on
+  in a CRC32C-checksummed `.tin` sidecar (failing closed to a full scan on
   corruption).
 - **Optimizations & distributed FTS:** SIMD AVX2/NEON BM25 and postings decode,
   Block-Max WAND pruning, and zero-alloc streaming sealed postings accelerate
@@ -131,6 +131,10 @@ flowchart LR
 ## Limitations
 
 - **Memory-resident:** Active cached generations (up to 4) must fit in RAM.
+  Only `Collection.TinSearch` on an unmodified reopened collection streams
+  from the sidecar (term, all-term `AND`/`OR`, phrase); any mutation, durable
+  SQL `==>`/`SCORE()`, any other TINQL shape, or a sidecar save hydrates the
+  whole index, and the sidecar is rewritten in full for each new generation.
 - **Single path:** One string path per index; no string arrays or multi-field
   weighting.
 - **Fixed analyzer:** No stemming, stop words, or custom analyzers; Latin-1

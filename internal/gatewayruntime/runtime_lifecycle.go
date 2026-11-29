@@ -114,6 +114,12 @@ func (runtime *Runtime) runServe() {
 			Dist:       func() *gateway.DistributedMetrics { return runtime.distributedMetrics },
 			Controller: func() *gatewayControllerMetrics { return runtime.controllerMetrics },
 		}
+		if runtime.config.TLSProfile != nil {
+			obsSrc.TLS = append(obsSrc.TLS, ObservedTLSProfile{Name: "gateway", Profile: runtime.config.TLSProfile})
+		}
+		if runtime.config.NodeTLSProfile != nil {
+			obsSrc.TLS = append(obsSrc.TLS, ObservedTLSProfile{Name: "node", Profile: runtime.config.NodeTLSProfile})
+		}
 		if runtime.config.ControllerLease != nil {
 			obsSrc.ControllerLease = runtime.config.ControllerLease.Status
 		}

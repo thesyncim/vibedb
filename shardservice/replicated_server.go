@@ -93,6 +93,65 @@ type ReplicatedServer struct {
 	proposalInvalidDeterministicApplied atomic.Uint64
 	proposalInvalidDeterministicState   atomic.Uint64
 	semanticDispatch                    atomic.Uint64
+
+	resources        ReplicatedResourceAdmission
+	resourceRejected atomic.Uint64
+}
+
+// ReplicatedResourceAdmission is a hard process resource watermark consulted
+// before a native request does any owner work. Admit calls must be lock-free
+// and allocation-free when admitting; a non-nil error rejects the request.
+type ReplicatedResourceAdmission interface {
+	AdmitRead() error
+	AdmitWrite() error
+}
+
+// BindResourceAdmission installs the resource watermark before the listener
+// starts. It applies to network callers only (sequential and mux streams);
+// in-process semantic dispatch from an embedded gateway is not re-gated.
+// Only client data traffic is gated: proposals carrying DataWrite (or
+// the unscoped capability 0) are checked with AdmitWrite, and point, batch and
+// SQL reads carrying DataRead (or 0) with AdmitRead. A rejection is the
+// definite pre-admission, state-free ReplicatedRefusalUnavailable that
+// gateways already retry with backoff (proposals) or redirect to another
+// replica (reads), so nothing is ever admitted to Raft. Never gated: Probe,
+// Membership, RouteSettlement, the transaction, request-ledger, execution-pin
+// and route-gate reads, and Topology, TransactionRecovery, RequestLedger and
+// ExecutionPin proposals and reads. They discover leaders, publish catalog
+// and controller state, repair membership, and resolve in-flight work
+// (including transactions whose DataWrite commit was refused); blocking them
+// under pressure would pin intents or stall repair. Raft replication and
+// snapshot traffic use separate services and are unaffected.
+func (server *ReplicatedServer) BindResourceAdmission(admission ReplicatedResourceAdmission) error {
+	if server == nil || admission == nil || server.state.Load() != replicatedServerReady {
+		return ErrReplicatedWire
+	}
+	server.resources = admission
+	return nil
+}
+
+// admitReplicatedResources applies the bound watermark to the operations
+// documented on BindResourceAdmission.
+func (server *ReplicatedServer) admitReplicatedResources(request *ReplicatedRequest) bool {
+	if server.resources == nil {
+		return true
+	}
+	var err error
+	switch request.Operation {
+	case ReplicatedPropose:
+		if request.Capability == 0 || request.Capability == serviceauthz.CapabilityDataWrite {
+			err = server.resources.AdmitWrite()
+		}
+	case ReplicatedReadLeader, ReplicatedReadFollower, ReplicatedReadBatchLeader, ReplicatedQueryLeader:
+		if request.Capability == 0 || request.Capability == serviceauthz.CapabilityDataRead {
+			err = server.resources.AdmitRead()
+		}
+	}
+	if err != nil {
+		server.resourceRejected.Add(1)
+		return false
+	}
+	return true
 }
 
 // BindHLCClock installs the Hybrid Logical Clock used by replicated SQL
@@ -429,6 +488,8 @@ type ReplicatedServerStats struct {
 	ProposalInvalidDeterministicApplied uint64
 	ProposalInvalidDeterministicState   uint64
 	SemanticDispatch                    uint64
+	// ResourceRejected counts requests refused by BindResourceAdmission.
+	ResourceRejected uint64
 }
 
 // ReplicatedDeterministicInvalidReason identifies the exact canonical-response
@@ -592,6 +653,7 @@ func (server *ReplicatedServer) Stats() ReplicatedServerStats {
 		ProposalInvalidDeterministicApplied: server.proposalInvalidDeterministicApplied.Load(),
 		ProposalInvalidDeterministicState:   server.proposalInvalidDeterministicState.Load(),
 		SemanticDispatch:                    server.semanticDispatch.Load(),
+		ResourceRejected:                    server.resourceRejected.Load(),
 	}
 }
 
@@ -854,11 +916,20 @@ func (server *ReplicatedServer) executeReplicated(
 	return server.executeReplicatedAuthenticated(ctx, request, false)
 }
 
+// executeReplicatedAuthenticated and executeReplicatedAuthenticatedInto are
+// the network entries (sequential stream and mux). They alone apply the
+// resource watermark: in-process semantic dispatch (DispatchReplicated) enters
+// executeReplicatedAuthenticatedCallDirect directly, so a statement the local
+// gateway admitted against the same shared guard is never refused mid-flight
+// by its own dispatch.
 func (server *ReplicatedServer) executeReplicatedAuthenticated(
 	ctx context.Context,
 	request *ReplicatedRequest,
 	authenticated bool,
 ) *ReplicatedResponse {
+	if !server.admitReplicatedResources(request) {
+		return replicatedResourceRefusal()
+	}
 	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, nil, false, nil, nil)
 }
 
@@ -868,7 +939,18 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedInto(
 	authenticated bool,
 	dst *ReplicatedResponse,
 ) *ReplicatedResponse {
+	if !server.admitReplicatedResources(request) {
+		return replicatedResourceRefusal()
+	}
 	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, nil, false, nil, dst)
+}
+
+// replicatedResourceRefusal is returned before Probe or proposal submission,
+// so provably nothing was admitted. State-free Unavailable is the only
+// wire-valid refusal without a member state, and gateways treat it as
+// definite pre-admission.
+func replicatedResourceRefusal() *ReplicatedResponse {
+	return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 }
 
 func ensureReplicatedResponse(dst *ReplicatedResponse) *ReplicatedResponse {

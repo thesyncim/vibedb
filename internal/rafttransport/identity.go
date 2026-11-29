@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/buildgate"
@@ -27,6 +28,13 @@ var (
 	ErrWrongPeer           = errors.New("rafttransport: authenticated peer differs")
 	ErrWrongTrafficClass   = errors.New("rafttransport: peer traffic class differs")
 	ErrPeerBuild           = errors.New("rafttransport: peer build is incompatible")
+	// ErrPeerCredentialRenewal rejects an in-place renewal that would change a
+	// fixed profile binding (OID, identity, or build) or publish no credential.
+	ErrPeerCredentialRenewal = errors.New("rafttransport: credential renewal changes profile binding")
+	// ErrPeerCredentialKeyChanged rejects an in-place renewal whose leaf has a
+	// different SubjectPublicKeyInfo. The key digest is the published physical
+	// peer binding; a new key requires a fresh physical record, not a renewal.
+	ErrPeerCredentialKeyChanged = errors.New("rafttransport: renewed leaf changes the service key")
 )
 
 const peerIdentityExtensionBytes = 48
@@ -215,20 +223,89 @@ type PeerTLSOptions struct {
 }
 
 // PeerTLS constructs mutually authenticated TLS configurations and derives the
-// complete peer identity after a completed handshake.
+// complete peer identity after a completed handshake. Identity OID, identity,
+// leaf key digest, clock, and build are immutable. The presented chain and
+// trust roots are one renewable credential shared with every With* copy:
+// Renew replaces it for new handshakes without touching established streams.
 type PeerTLS struct {
 	identityOID         asn1.ObjectIdentifier
 	identity            PeerIdentity
 	localKeyDigest      [sha256.Size]byte
-	certificate         tls.Certificate
-	roots               *x509.CertPool
+	credentials         *peerCredentialCell
 	now                 func() time.Time
 	build               buildgate.Profile
 	localServices       bool
 	localGatewayControl bool
 }
 
-// WithLocalServiceConnections returns an immutable profile copy permitting
+// peerCredential is one immutable published leaf chain and root set. Each
+// handshake or verification loads exactly one value, so a renewal can never
+// pair a certificate from one publication with roots from another.
+type peerCredential struct {
+	certificate tls.Certificate
+	roots       *x509.CertPool
+	// leafNotAfter and chainNotAfter are derived once at construction so
+	// observability reads never parse DER.
+	leafNotAfter, chainNotAfter time.Time
+}
+
+type peerCredentialCell struct {
+	current atomic.Pointer[peerCredential]
+}
+
+func (peerTLS *PeerTLS) credential() *peerCredential {
+	if peerTLS == nil || peerTLS.credentials == nil {
+		return nil
+	}
+	return peerTLS.credentials.current.Load()
+}
+
+// CertificateNotAfter reports the currently published leaf NotAfter and the
+// earliest NotAfter across the presented chain. It is lock-free and
+// allocation-free; zero values mean no credential is published.
+func (peerTLS *PeerTLS) CertificateNotAfter() (leaf, chain time.Time) {
+	credential := peerTLS.credential()
+	if credential == nil {
+		return time.Time{}, time.Time{}
+	}
+	return credential.leafNotAfter, credential.chainNotAfter
+}
+
+// ValidateRenewal proves candidate can replace this profile's published
+// credential in place: the identity OID, exact identity, build, and leaf
+// SubjectPublicKeyInfo digest must all be unchanged. NewPeerTLS already proved
+// the candidate's chain against its own roots. A changed key returns
+// ErrPeerCredentialKeyChanged because peers pin the published key digest.
+func (peerTLS *PeerTLS) ValidateRenewal(candidate *PeerTLS) error {
+	if peerTLS == nil || candidate == nil || peerTLS.credentials == nil ||
+		candidate.credential() == nil {
+		return ErrPeerCredentialRenewal
+	}
+	if !peerTLS.identityOID.Equal(candidate.identityOID) || peerTLS.identity != candidate.identity ||
+		peerTLS.build != candidate.build {
+		return ErrPeerCredentialRenewal
+	}
+	if peerTLS.localKeyDigest != candidate.localKeyDigest {
+		return ErrPeerCredentialKeyChanged
+	}
+	return nil
+}
+
+// Renew publishes candidate's leaf chain and roots to this profile and every
+// profile derived from it. New handshakes and lazily refreshed
+// PeerProfileAuthorization values use the renewed credential; established
+// connections are unaffected because TLS state is fixed at handshake.
+func (peerTLS *PeerTLS) Renew(candidate *PeerTLS) error {
+	if err := peerTLS.ValidateRenewal(candidate); err != nil {
+		return err
+	}
+	// Validation reads only immutable bindings, so publication is one store.
+	peerTLS.credentials.current.Store(candidate.credential())
+	return nil
+}
+
+// WithLocalServiceConnections returns a profile copy, sharing the renewable
+// credential, permitting
 // authenticated RPCs to services hosted by this same node. Split controllers
 // and colocated child groups need native, artifact, and control calls to their
 // own listeners. This never permits an ordinary Raft stream to loop back, and
@@ -248,7 +325,7 @@ func (peerTLS *PeerTLS) WithLocalServiceConnections() *PeerTLS {
 // authorization checks as every other roster member. The detached profile
 // permits only gateway-control self connections, not public SQL, native shard
 // services, or ordinary Raft streams. Certificate and exact-peer checks remain
-// mandatory on both ends.
+// mandatory on both ends. The copy shares the renewable credential.
 func (peerTLS *PeerTLS) WithLocalGatewayControlConnections() *PeerTLS {
 	if peerTLS == nil {
 		return nil
@@ -300,20 +377,41 @@ func (peerTLS *PeerTLS) ValidatePeerProfile(candidate *PeerTLS) error {
 }
 
 // PeerProfileAuthorization retains the validity interval of verified chains.
-// Only AuthorizePeerProfile can create one. It is scoped to its two immutable
-// profiles; credential rotation must acquire a new authorization.
+// Only AuthorizePeerProfile can create one. It is scoped to its two profiles:
+// replacing either profile object requires a new authorization, while an
+// in-place Renew of either credential is re-verified once on the next Valid.
 type PeerProfileAuthorization struct {
 	now                 func() time.Time
+	verifier, candidate *PeerTLS
+	proof               atomic.Pointer[peerProfileProof]
+}
+
+// peerProfileProof binds one verified interval to the exact credential pair it
+// was computed from. A failed re-verification is retained as ok=false so a
+// distrusted renewal fails closed without re-verifying on every call.
+type peerProfileProof struct {
+	verifier, candidate *peerCredential
 	notBefore, notAfter time.Time
+	ok                  bool
 }
 
 // Valid checks both expiry and a clock moving before the verified interval.
+// The unchanged-credential path is three atomic loads and allocation-free.
 func (authorization *PeerProfileAuthorization) Valid() bool {
 	if authorization == nil || authorization.now == nil {
 		return false
 	}
+	proof := authorization.proof.Load()
+	verifier, candidate := authorization.verifier.credential(), authorization.candidate.credential()
+	if proof == nil || proof.verifier != verifier || proof.candidate != candidate {
+		proof = authorization.verifier.refreshPeerProof(verifier, authorization.candidate, candidate)
+		authorization.proof.Store(proof)
+	}
+	if !proof.ok {
+		return false
+	}
 	now := authorization.now()
-	return !now.IsZero() && !now.Before(authorization.notBefore) && !now.After(authorization.notAfter)
+	return !now.IsZero() && !now.Before(proof.notBefore) && !now.After(proof.notAfter)
 }
 
 // AuthorizePeerProfile verifies a detached peer credential and retains the
@@ -329,22 +427,50 @@ func (peerTLS *PeerTLS) AuthorizePeerProfile(candidate *PeerTLS) (*PeerProfileAu
 	if peerTLS.identity.TrustDomain != candidate.identity.TrustDomain {
 		return nil, ErrWrongTrustDomain
 	}
-	chain, err := parseCertificateChain(candidate.certificate.Certificate)
+	proof, err := peerTLS.verifyPeerCredentials(peerTLS.credential(), candidate, candidate.credential())
+	if err != nil {
+		return nil, err
+	}
+	authorization := &PeerProfileAuthorization{now: peerTLS.now, verifier: peerTLS, candidate: candidate}
+	authorization.proof.Store(proof)
+	return authorization, nil
+}
+
+// refreshPeerProof re-verifies after an in-place renewal. Build and trust
+// domain are immutable across Renew, so only the chains need re-verification;
+// any failure is bound to the credential pair and fails closed.
+func (peerTLS *PeerTLS) refreshPeerProof(
+	verifier *peerCredential, candidate *PeerTLS, candidateCredential *peerCredential,
+) *peerProfileProof {
+	proof, err := peerTLS.verifyPeerCredentials(verifier, candidate, candidateCredential)
+	if err != nil {
+		return &peerProfileProof{verifier: verifier, candidate: candidateCredential}
+	}
+	return proof
+}
+
+func (peerTLS *PeerTLS) verifyPeerCredentials(
+	verifier *peerCredential, candidate *PeerTLS, candidateCredential *peerCredential,
+) (*peerProfileProof, error) {
+	if verifier == nil || candidateCredential == nil {
+		return nil, ErrPeerAuthentication
+	}
+	chain, err := parseCertificateChain(candidateCredential.certificate.Certificate)
 	if err != nil {
 		return nil, errors.Join(ErrPeerAuthentication, err)
 	}
-	authorization := &PeerProfileAuthorization{now: peerTLS.now}
-	identity, err := peerTLS.verifyCertificateChainValidity(chain, x509.ExtKeyUsageClientAuth, authorization)
+	proof := &peerProfileProof{verifier: verifier, candidate: candidateCredential, ok: true}
+	identity, err := peerTLS.verifyCertificateChainValidity(verifier, chain, x509.ExtKeyUsageClientAuth, proof)
 	if err != nil {
 		return nil, err
 	}
 	if identity != candidate.identity {
 		return nil, ErrPeerAuthentication
 	}
-	if _, err := peerTLS.verifyCertificateChainValidity(chain, x509.ExtKeyUsageServerAuth, authorization); err != nil {
+	if _, err := peerTLS.verifyCertificateChainValidity(verifier, chain, x509.ExtKeyUsageServerAuth, proof); err != nil {
 		return nil, err
 	}
-	return authorization, nil
+	return proof, nil
 }
 
 // NewPeerTLS validates and detaches the local current-format TLS profile.
@@ -370,17 +496,26 @@ func NewPeerTLS(options PeerTLSOptions) (*PeerTLS, error) {
 	if err := validatePeerTLS13Signer(certificate, chain[0]); err != nil {
 		return nil, err
 	}
+	credential := &peerCredential{
+		certificate: certificate, roots: options.Roots.Clone(),
+		leafNotAfter: chain[0].NotAfter, chainNotAfter: chain[0].NotAfter,
+	}
+	for _, issuer := range chain[1:] {
+		if issuer.NotAfter.Before(credential.chainNotAfter) {
+			credential.chainNotAfter = issuer.NotAfter
+		}
+	}
 	peerTLS := &PeerTLS{
 		identityOID: slices.Clone(options.IdentityOID),
-		identity:    options.Identity, certificate: certificate,
+		identity:    options.Identity, credentials: &peerCredentialCell{},
 		localKeyDigest: sha256.Sum256(chain[0].RawSubjectPublicKeyInfo),
-		roots:          options.Roots.Clone(), now: options.Now,
-		build: buildgate.CurrentProfile(),
+		now:            options.Now, build: buildgate.CurrentProfile(),
 	}
+	peerTLS.credentials.current.Store(credential)
 	for _, usage := range []x509.ExtKeyUsage{
 		x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth,
 	} {
-		if _, err := peerTLS.verifyCertificateChain(chain, usage); err != nil {
+		if _, err := peerTLS.verifyCertificateChain(credential, chain, usage); err != nil {
 			return nil, fmt.Errorf("%w: local certificate: %w", ErrPeerAuthentication, err)
 		}
 	}
@@ -496,18 +631,20 @@ func handledPeerIdentityLeaf(
 }
 
 func (peerTLS *PeerTLS) verifyCertificateChain(
+	credential *peerCredential,
 	chain []*x509.Certificate,
 	usage x509.ExtKeyUsage,
 ) (PeerIdentity, error) {
-	return peerTLS.verifyCertificateChainValidity(chain, usage, nil)
+	return peerTLS.verifyCertificateChainValidity(credential, chain, usage, nil)
 }
 
 func (peerTLS *PeerTLS) verifyCertificateChainValidity(
+	credential *peerCredential,
 	chain []*x509.Certificate,
 	usage x509.ExtKeyUsage,
-	validity *PeerProfileAuthorization,
+	validity *peerProfileProof,
 ) (PeerIdentity, error) {
-	if peerTLS == nil || peerTLS.roots == nil || len(chain) == 0 ||
+	if peerTLS == nil || credential == nil || credential.roots == nil || len(chain) == 0 ||
 		len(chain) > AbsoluteMaxPeerCertificateChain {
 		return PeerIdentity{}, ErrPeerAuthentication
 	}
@@ -531,7 +668,7 @@ func (peerTLS *PeerTLS) verifyCertificateChainValidity(
 		intermediates.AddCert(certificate)
 	}
 	verifyOptions := x509.VerifyOptions{
-		Roots: peerTLS.roots, Intermediates: intermediates,
+		Roots: credential.roots, Intermediates: intermediates,
 		KeyUsages: []x509.ExtKeyUsage{usage},
 	}
 	now := peerTLS.now()
@@ -562,6 +699,7 @@ func (peerTLS *PeerTLS) verifyCertificateChainValidity(
 }
 
 func (peerTLS *PeerTLS) verifyConnection(
+	credential *peerCredential,
 	state tls.ConnectionState,
 	usage x509.ExtKeyUsage,
 	expected NodeID,
@@ -572,7 +710,7 @@ func (peerTLS *PeerTLS) verifyConnection(
 		state.NegotiatedProtocol != protocol {
 		return errors.Join(ErrWrongTrafficClass, err)
 	}
-	identity, err := peerTLS.verifyCertificateChain(state.PeerCertificates, usage)
+	identity, err := peerTLS.verifyCertificateChain(credential, state.PeerCertificates, usage)
 	if err != nil {
 		return err
 	}
@@ -590,14 +728,16 @@ func (peerTLS *PeerTLS) verifyConnection(
 
 // ClientConfig returns a detached TLS 1.3 configuration that verifies the
 // normal server certificate chain without DNS identity and then requires the
-// exact trust domain, NodeID, private extension, and traffic class.
+// exact trust domain, NodeID, private extension, and traffic class. The
+// configuration captures the credential published when it is built.
 func (peerTLS *PeerTLS) ClientConfig(expected NodeID, class TrafficClass) (*tls.Config, error) {
 	protocol, err := class.alpn()
-	if peerTLS == nil || expected == (NodeID{}) || err != nil {
+	credential := peerTLS.credential()
+	if credential == nil || expected == (NodeID{}) || err != nil {
 		return nil, errors.Join(ErrInvalidPeerIdentity, err)
 	}
 	config := &tls.Config{
-		Certificates:           []tls.Certificate{cloneTLSCertificate(peerTLS.certificate)},
+		Certificates:           []tls.Certificate{cloneTLSCertificate(credential.certificate)},
 		MinVersion:             tls.VersionTLS13,
 		NextProtos:             []string{protocol},
 		InsecureSkipVerify:     true,
@@ -605,7 +745,7 @@ func (peerTLS *PeerTLS) ClientConfig(expected NodeID, class TrafficClass) (*tls.
 		Time:                   peerTLS.now,
 	}
 	config.VerifyConnection = func(state tls.ConnectionState) error {
-		return peerTLS.verifyConnection(state, x509.ExtKeyUsageServerAuth, expected, class)
+		return peerTLS.verifyConnection(credential, state, x509.ExtKeyUsageServerAuth, expected, class)
 	}
 	return config, nil
 }
@@ -613,14 +753,16 @@ func (peerTLS *PeerTLS) ClientConfig(expected NodeID, class TrafficClass) (*tls.
 // ServerConfig returns a detached TLS 1.3 configuration that requires and
 // verifies one client certificate under the exact trust domain and traffic
 // class. StaticRegistry frame admission later binds that complete identity to
-// each source member and frame group.
+// each source member and frame group. The configuration captures the
+// credential published when it is built.
 func (peerTLS *PeerTLS) ServerConfig(class TrafficClass) (*tls.Config, error) {
 	protocol, err := class.alpn()
-	if peerTLS == nil || err != nil {
+	credential := peerTLS.credential()
+	if credential == nil || err != nil {
 		return nil, errors.Join(ErrInvalidPeerIdentity, err)
 	}
 	config := &tls.Config{
-		Certificates:           []tls.Certificate{cloneTLSCertificate(peerTLS.certificate)},
+		Certificates:           []tls.Certificate{cloneTLSCertificate(credential.certificate)},
 		MinVersion:             tls.VersionTLS13,
 		NextProtos:             []string{protocol},
 		ClientAuth:             tls.RequireAnyClientCert,
@@ -628,7 +770,7 @@ func (peerTLS *PeerTLS) ServerConfig(class TrafficClass) (*tls.Config, error) {
 		Time:                   peerTLS.now,
 	}
 	config.VerifyConnection = func(state tls.ConnectionState) error {
-		return peerTLS.verifyConnection(state, x509.ExtKeyUsageClientAuth, NodeID{}, class)
+		return peerTLS.verifyConnection(credential, state, x509.ExtKeyUsageClientAuth, NodeID{}, class)
 	}
 	return config, nil
 }

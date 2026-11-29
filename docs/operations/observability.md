@@ -38,7 +38,9 @@ curl -s http://127.0.0.1:9090/metrics
 | RF3 progress | `vibedb_rf3_committed_entries_total`, `vibedb_rf3_applied_entries_total`, `vibedb_rf3_raft_faults_total` | counter | Summed Raft progress and faults across sampled groups |
 | Controller & HA | `vibedb_controller_passes_total`, `vibedb_controller_faults_total`, `vibedb_controller_lease_leader`, `vibedb_controller_lease_epoch` | counter / gauge | Reconcile loops and CAS-fenced active-standby lease state (`1`=leader) |
 | Cluster version | `vibedb_cluster_binary_version_info`, `vibedb_cluster_active_version_info` | gauge | Running binary version window and negotiated active version |
+| TLS expiry | `vibedb_tls_cert_not_after_seconds{profile="gateway"\|"node",certificate="leaf"\|"chain"}` | gauge | Unix time the loaded leaf (`leaf`) or the earliest certificate in the presented chain (`chain`) expires; current after every `SIGHUP` reload |
 | `ResourceGuard` | `vibedb_resource_memory_bytes`, `vibedb_resource_memory_limit_bytes`, `vibedb_resource_disk_free_bytes`, `vibedb_resource_disk_min_free_bytes`, `vibedb_resource_watermark_tripped`, `vibedb_resource_admission_rejections_total` | gauge / counter | Hard process memory & free-disk admission watermarks and rejections |
+| Host limits | `vibedb_resource_memory_sample_source{source="rss_anon"\|"runtime_mapped"}`, `vibedb_resource_offheap_mapped_bytes`, `vibedb_resource_cgroup_memory_limit_bytes`, `vibedb_process_fd_limit`, `vibedb_process_open_fds` | gauge | What `vibedb_resource_memory_bytes` measures, mapped off-heap arena bytes, the cgroup limit read at startup (if finite), and soft `RLIMIT_NOFILE` against open descriptors |
 | `pgwire` & SQL | `vibedb_pgwire_sessions`, `vibedb_pgwire_statements_tracked`, `vibedb_pgwire_statement_calls_total`, `vibedb_pgwire_statement_rows_total`, `vibedb_pgwire_statement_exec_seconds_total` | gauge / counter | Active sessions by state and cumulative `pg_stat_statements` totals |
 
 ## Live SQL introspection (`pgwire`)
@@ -75,7 +77,9 @@ run `vibedb cluster status --json`.
 - Successful live backups report `backup_scan_bytes = 2 × backup_logical_bytes`
   (two-pass hash + stream). `wal_syncs` counts durability phases (2 per Ready),
   not raw device flushes.
-- Pair VibeDB metrics with host CPU, RSS, disk, FD, and network telemetry.
+- Pair VibeDB metrics with host CPU, disk, and network telemetry; memory and
+  descriptor headroom are exported above. Shard-only `serve-rf3` has no
+  Prometheus endpoint.
 
 ## Source map
 

@@ -89,6 +89,10 @@ func (runtime *Runtime) open() error {
 			if err != nil {
 				return fmt.Errorf("load TLS profile: %w", err)
 			}
+			runtime.tlsReloader, err = newGatewayCredentialReloader(config, profile)
+			if err != nil {
+				return fmt.Errorf("TLS credential reloader: %w", err)
+			}
 		}
 		policy = config.Authorization
 		if policy == nil {
@@ -327,4 +331,25 @@ func (runtime *Runtime) open() error {
 		return fmt.Errorf("restore frontend admission lifecycle: %w", err)
 	}
 	return nil
+}
+
+// newGatewayCredentialReloader retains the files open loaded profile from so
+// SIGHUP can renew that exact live object in place.
+func newGatewayCredentialReloader(config Config, profile *rafttransport.PeerTLS) (*servicetls.CredentialReloader, error) {
+	return servicetls.NewCredentialReloader([]servicetls.ReloadableProfile{{
+		Name: "gateway", Profile: profile, Files: servicetls.ProfileFiles{
+			Certificate: config.TLSCertificate, Key: config.TLSKey,
+			Roots: config.TLSRoots, IdentityOID: config.TLSIdentityOID,
+		},
+	}}, nil, time.Now)
+}
+
+// TLSReloader returns the in-place credential reloader for a profile this
+// runtime loaded from files, or nil when the caller supplied TLSProfile (its
+// owner reloads it) or the runtime is plaintext.
+func (runtime *Runtime) TLSReloader() *servicetls.CredentialReloader {
+	if runtime == nil {
+		return nil
+	}
+	return runtime.tlsReloader
 }
