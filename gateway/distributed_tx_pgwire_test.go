@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
+	"github.com/thesyncim/vibedb/shardservice"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -813,4 +815,321 @@ func TestDistributedPGWireEdgeCases(t *testing.T) {
 			t.Fatal("expected ScanKeys error when underlying store does not implement ParticipantKeyScanner")
 		}
 	})
+}
+
+func wireParseFrame(name, query string) []byte {
+	var body []byte
+	body = typedProtocolCString(body, name)
+	body = typedProtocolCString(body, query)
+	body = binary.BigEndian.AppendUint16(body, 0)
+	return typedProtocolFrame('P', body)
+}
+
+func wireBindFrame(portal, stmt string) []byte {
+	var body []byte
+	body = typedProtocolCString(body, portal)
+	body = typedProtocolCString(body, stmt)
+	body = binary.BigEndian.AppendUint16(body, 0) // param formats
+	body = binary.BigEndian.AppendUint16(body, 0) // param values
+	body = binary.BigEndian.AppendUint16(body, 0) // result formats
+	return typedProtocolFrame('B', body)
+}
+
+func wireDescribePortalFrame(portal string) []byte {
+	body := append([]byte{'P'}, typedProtocolCString(nil, portal)...)
+	return typedProtocolFrame('D', body)
+}
+
+func wireDescribeStatementFrame(stmt string) []byte {
+	body := append([]byte{'S'}, typedProtocolCString(nil, stmt)...)
+	return typedProtocolFrame('D', body)
+}
+
+func wireCloseStatementFrame(stmt string) []byte {
+	body := append([]byte{'S'}, typedProtocolCString(nil, stmt)...)
+	return typedProtocolFrame('C', body)
+}
+
+func wireExecuteFrame(portal string, maxRows uint32) []byte {
+	body := typedProtocolCString(nil, portal)
+	body = binary.BigEndian.AppendUint32(body, maxRows)
+	return typedProtocolFrame('E', body)
+}
+
+func wireSyncFrame() []byte {
+	return typedProtocolFrame('S', nil)
+}
+
+func TestDistributedPGWireAutocommitPipelinedInsertAndPointSelectBypassDistributedTxn(t *testing.T) {
+	executor, _ := newSQLRF3TestExecutor(t)
+	clock := hlc.NewClock(nil, 0)
+	decisions := distributedtxn.NewMemoryDecisionStore()
+	participants := distributedtxn.NewMemoryParticipantStore()
+	adapter := NewShardParticipantAdapter(participants)
+
+	var (
+		directWrites atomic.Int64
+		readMVCCHits atomic.Int64
+		stageCalls   atomic.Int64
+		singleHits   atomic.Int64
+	)
+	adapter.OnReadMVCC = func(context.Context, uint64, []byte, hlc.ReadCut, uint64) error {
+		readMVCCHits.Add(1)
+		return nil
+	}
+	adapter.OnStageIntents = func(context.Context, uint64, uint64, hlc.Timestamp, hlc.Timestamp, []distributedtxn.WriteIntent) error {
+		stageCalls.Add(1)
+		return nil
+	}
+	adapter.OnCommitSingleGroup = func(context.Context, uint64, uint64, hlc.Timestamp, hlc.Timestamp, [][]byte, []distributedtxn.WriteIntent) error {
+		singleHits.Add(1)
+		return nil
+	}
+
+	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+		Clock:        clock,
+		Decisions:    decisions,
+		Participants: adapter,
+		Isolation:    distributedtxn.IsolationSerializable,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveCoordinator: %v", err)
+	}
+
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	server, err := pgwire.NewServerWithBackend(
+		&PostgreSQLBackend{
+			Executor: executor,
+			Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) {
+				return authority, nil
+			},
+			Write: func(_ context.Context, _ serviceauthz.Authority, q Query) (*Result, error) {
+				directWrites.Add(1)
+				// Count rows in VALUES (...) to mirror direct RF3 batch write completion.
+				rows := int64(strings.Count(q.SQL, "),(") + 1)
+				return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: rows}, nil
+			},
+			DistributedTxn: coord,
+		},
+		pgwire.Options{Auth: pgwire.Trust(), Database: "app"},
+	)
+	if err != nil {
+		t.Fatalf("NewServerWithBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+
+	client := openSQLDiagnosticWireSession(t, server)
+	begunBefore := coord.BegunTxnCount()
+
+	// 1. Pipeline 16 extended-protocol autocommit INSERT batches of 64 rows each,
+	// each with its own Sync, matching rf3-sqlbench seedPipelined.
+	const (
+		pipelineBatches = 16
+		rowsPerBatch    = 64
+	)
+	var frames [][]byte
+	for batch := 0; batch < pipelineBatches; batch++ {
+		var sb strings.Builder
+		sb.WriteString("INSERT INTO messages (id, n) VALUES ")
+		for r := 0; r < rowsPerBatch; r++ {
+			if r > 0 {
+				sb.WriteByte(',')
+			}
+			idx := batch*rowsPerBatch + r
+			fmt.Fprintf(&sb, "('pipe-%06d',%d)", idx, idx)
+		}
+		frames = append(frames,
+			wireParseFrame("", sb.String()),
+			wireBindFrame("", ""),
+			wireDescribePortalFrame(""),
+			wireExecuteFrame("", 0),
+			wireSyncFrame(),
+		)
+	}
+	typedProtocolPipeline(client.conn, frames...)
+
+	for batch := 0; batch < pipelineBatches; batch++ {
+		msgs := sqlDiagnosticProtocolMessages(t, client.conn, client.reader)
+		wireRequireOK(t, msgs, 'I')
+		if len(msgs['C']) != 1 || string(bytes.TrimSuffix(msgs['C'][0], []byte{0})) != "INSERT 0 64" {
+			t.Fatalf("batch %d CommandComplete = %q, want INSERT 0 64", batch, msgs['C'])
+		}
+	}
+
+	if got := directWrites.Load(); got != pipelineBatches {
+		t.Fatalf("direct Write calls = %d, want %d", got, pipelineBatches)
+	}
+	if got := coord.BegunTxnCount() - begunBefore; got != 0 {
+		t.Fatalf("pipelined autocommit INSERTs opened %d distributed txns, want 0", got)
+	}
+	if readMVCCHits.Load() != 0 || stageCalls.Load() != 0 || singleHits.Load() != 0 {
+		t.Fatalf("pipelined autocommit INSERTs touched distributed participants: read=%d stage=%d single=%d",
+			readMVCCHits.Load(), stageCalls.Load(), singleHits.Load())
+	}
+
+	// 2. Idle autocommit point SELECT (simple + extended) must NOT open a distributed txn.
+	wireRequireOK(t, client.query(t, `SELECT id, n FROM messages WHERE id = 'pipe-000001'`), 'I')
+	typedProtocolPipeline(client.conn,
+		wireParseFrame("", `SELECT id, n FROM messages WHERE id = 'pipe-000002'`),
+		wireBindFrame("", ""),
+		wireDescribePortalFrame(""),
+		wireExecuteFrame("", 0),
+		wireSyncFrame(),
+	)
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, client.conn, client.reader), 'I')
+
+	if got := coord.BegunTxnCount() - begunBefore; got != 0 {
+		t.Fatalf("idle autocommit point SELECTs opened %d distributed txns, want 0", got)
+	}
+	if readMVCCHits.Load() != 0 {
+		t.Fatalf("idle autocommit point SELECTs called ReadMVCC %d times, want 0", readMVCCHits.Load())
+	}
+
+	// 3. Named statement parsed while idle, then executed inside an explicit BEGIN..COMMIT
+	// MUST execute inside the distributed transaction (not the direct pipeline), and once
+	// COMMIT returns to idle, executing the same named statement uses the direct path again.
+	typedProtocolPipeline(client.conn,
+		wireParseFrame("ins_one", `INSERT INTO messages (id, n) VALUES ('tx-named-1', 7)`),
+		wireSyncFrame(),
+	)
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, client.conn, client.reader), 'I')
+
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	writesBeforeTx := directWrites.Load()
+	typedProtocolPipeline(client.conn,
+		wireBindFrame("", "ins_one"),
+		wireExecuteFrame("", 0),
+		wireSyncFrame(),
+	)
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, client.conn, client.reader), 'T')
+	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
+
+	if got := coord.BegunTxnCount() - begunBefore; got != 1 {
+		t.Fatalf("explicit BEGIN..COMMIT opened %d distributed txns, want 1", got)
+	}
+	if directWrites.Load() != writesBeforeTx {
+		t.Fatalf("explicit tx write bypassed distributed txn onto direct Write path")
+	}
+	if singleHits.Load() != 1 {
+		t.Fatalf("explicit single-shard tx singleHits = %d, want 1", singleHits.Load())
+	}
+
+	// Executing the same named statement back in idle mode returns to the direct path.
+	begunAfterTx := coord.BegunTxnCount()
+	typedProtocolPipeline(client.conn,
+		wireBindFrame("", "ins_one"),
+		wireExecuteFrame("", 0),
+		wireSyncFrame(),
+	)
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, client.conn, client.reader), 'I')
+	if directWrites.Load() != writesBeforeTx+1 {
+		t.Fatalf("idle named statement after COMMIT did not use direct Write path")
+	}
+	if coord.BegunTxnCount() != begunAfterTx {
+		t.Fatalf("idle named statement after COMMIT opened a distributed txn")
+	}
+
+	// 4. Pipelined autocommit INSERT+Sync immediately followed by Describe(Statement)
+	// on a previously prepared SELECT and Close(Statement) must preserve strict
+	// wire-message ordering (no CloseComplete or ParameterDescription ahead of
+	// the earlier pipelined INSERT's ReadyForQuery).
+	typedProtocolPipeline(client.conn,
+		wireParseFrame("sel_one", `SELECT id, n FROM messages WHERE id = 'pipe-000001'`),
+		wireSyncFrame(),
+	)
+	wireRequireOK(t, sqlDiagnosticProtocolMessages(t, client.conn, client.reader), 'I')
+
+	typedProtocolPipeline(client.conn,
+		wireBindFrame("", "ins_one"),
+		wireExecuteFrame("", 0),
+		wireSyncFrame(),
+		wireDescribeStatementFrame("sel_one"),
+		wireCloseStatementFrame("ins_one"),
+		wireSyncFrame(),
+	)
+	firstBatch := sqlDiagnosticProtocolMessages(t, client.conn, client.reader)
+	wireRequireOK(t, firstBatch, 'I')
+	if len(firstBatch['C']) != 1 || len(firstBatch['t']) != 0 || len(firstBatch['3']) != 0 {
+		t.Fatalf("pipelined INSERT batch received out-of-order frames: C=%d t=%d 3=%d",
+			len(firstBatch['C']), len(firstBatch['t']), len(firstBatch['3']))
+	}
+	secondBatch := sqlDiagnosticProtocolMessages(t, client.conn, client.reader)
+	wireRequireOK(t, secondBatch, 'I')
+	if len(secondBatch['t']) != 1 || len(secondBatch['T']) != 1 || len(secondBatch['3']) != 1 {
+		t.Fatalf("pipelined Describe+Close batch missing frames: t=%d T=%d 3=%d",
+			len(secondBatch['t']), len(secondBatch['T']), len(secondBatch['3']))
+	}
+
+	// 5. Single-Sync extended-protocol batch: BEGIN + INSERT + COMMIT must execute
+	// inside the distributed transaction and not on the direct Write path.
+	writesBeforeBatchTx := directWrites.Load()
+	begunBeforeBatchTx := coord.BegunTxnCount()
+	singleBeforeBatchTx := singleHits.Load()
+	typedProtocolPipeline(client.conn,
+		wireParseFrame("", `BEGIN`),
+		wireBindFrame("", ""),
+		wireExecuteFrame("", 0),
+		wireParseFrame("", `INSERT INTO messages (id, n) VALUES ('tx-ext-batch-1', 11)`),
+		wireBindFrame("", ""),
+		wireExecuteFrame("", 0),
+		wireParseFrame("", `COMMIT`),
+		wireBindFrame("", ""),
+		wireExecuteFrame("", 0),
+		wireSyncFrame(),
+	)
+	batchTxMsgs := sqlDiagnosticProtocolMessages(t, client.conn, client.reader)
+	wireRequireOK(t, batchTxMsgs, 'I')
+	if directWrites.Load() != writesBeforeBatchTx {
+		t.Fatalf("extended BEGIN..INSERT..COMMIT batch bypassed distributed txn onto direct Write path")
+	}
+	if coord.BegunTxnCount() != begunBeforeBatchTx+1 {
+		t.Fatalf("extended BEGIN..INSERT..COMMIT batch BegunTxnCount delta = %d, want 1",
+			coord.BegunTxnCount()-begunBeforeBatchTx)
+	}
+	if singleHits.Load() != singleBeforeBatchTx+1 {
+		t.Fatalf("extended BEGIN..INSERT..COMMIT batch singleHits delta = %d, want 1",
+			singleHits.Load()-singleBeforeBatchTx)
+	}
+}
+
+func TestDistributedPGWireExplicitTxInsert1024RowsAcrossShards(t *testing.T) {
+	h := newDistributedPGWireTestHarness(t)
+	client := openSQLDiagnosticWireSession(t, h.server)
+	h.resetCounters()
+
+	const totalRows = 1024
+	var sb strings.Builder
+	sb.WriteString("INSERT INTO messages (id, n) VALUES ")
+	for i := 0; i < totalRows; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, "('bulk-%05d',%d)", i, i)
+	}
+
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	msgs := client.query(t, sb.String())
+	wireRequireOK(t, msgs, 'T')
+	if len(msgs['C']) != 1 || string(bytes.TrimSuffix(msgs['C'][0], []byte{0})) != "INSERT 0 1024" {
+		t.Fatalf("CommandComplete = %q, want INSERT 0 1024", msgs['C'])
+	}
+	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
+
+	if h.stageCalls.Load() < 2 || h.resolveHits.Load() < 2 {
+		t.Fatalf("expected 2PC across both shards for 1024 rows: stageCalls=%d resolveHits=%d",
+			h.stageCalls.Load(), h.resolveHits.Load())
+	}
+	if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
+		t.Fatalf("leaked intents after 1024-row commit: left=%d right=%d",
+			h.participants.PendingIntentCount(h.leftGroup), h.participants.PendingIntentCount(h.rightGroup))
+	}
+
+	// Verify explicit transactional COUNT(*) over all 1024 rows also succeeds within defaults.
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	countRows := wireRows(t, client.query(t, `SELECT COUNT(*) FROM messages`))
+	if len(countRows) != 1 || len(countRows[0]) != 1 || countRows[0][0] != "1024" {
+		t.Fatalf("SELECT COUNT(*) = %v, want [[1024]]", countRows)
+	}
+	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
 }

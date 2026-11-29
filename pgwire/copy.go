@@ -690,9 +690,10 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		return err
 	}
 
-	// Wrap multi-row COPY in an implicit transaction when idle and backend supports tx.
+	// Wrap multi-row COPY in an implicit transaction when idle and backend supports tx
+	// without direct autocommit execution.
 	startedTx := false
-	if s.sql.State() == sqldriver.SessionIdle && !autocommitWrites(s.sql) {
+	if s.sql.State() == sqldriver.SessionIdle && !autocommitWrites(s.sql) && !directAutocommit(s.sql) {
 		if beginErr := s.sql.Begin(ctx, sqldriver.TxOptions{}); beginErr == nil {
 			startedTx = true
 		}

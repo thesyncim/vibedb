@@ -15,15 +15,15 @@ import (
 const (
 	// DefaultMaxGroups is the default maximum number of distinct shard groups
 	// a single interactive distributed transaction may touch.
-	DefaultMaxGroups = 64
+	DefaultMaxGroups = 256
 
 	// DefaultMaxKeys is the default maximum number of tracked read+write keys
 	// in a single interactive distributed transaction.
-	DefaultMaxKeys = 4096
+	DefaultMaxKeys = 65536
 
 	// DefaultMaxBytes is the default maximum staged key+value payload size
-	// in a single interactive distributed transaction (16 MiB).
-	DefaultMaxBytes int64 = 16 << 20
+	// in a single interactive distributed transaction (64 MiB).
+	DefaultMaxBytes int64 = 64 << 20
 
 	// DefaultMaxUncertaintyRestarts bounds in-place ReadCut restarts on a single Read.
 	DefaultMaxUncertaintyRestarts = 8
@@ -185,6 +185,15 @@ func (c *InteractiveCoordinator) ActiveTxnCount() int {
 	n := len(c.activeTxns)
 	c.activeMu.Unlock()
 	return n
+}
+
+// BegunTxnCount returns the total number of interactive transactions started
+// through this coordinator (monotonically increasing).
+func (c *InteractiveCoordinator) BegunTxnCount() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.nextTxnID.Load()
 }
 
 // SafeGCTimestamp computes the highest HLC timestamp that is safe for MVCC

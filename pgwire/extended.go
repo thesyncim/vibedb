@@ -180,9 +180,10 @@ func (s *session) finishExtendedBatch() error {
 		if err != nil {
 			s.reportTransactionCompletionError(err)
 		}
-	} else if s.extendedDDL {
-		// DDL publishes outside the runtime transaction overlay, but its
-		// protocol portal is still non-holdable and ends at Sync.
+	} else if s.extendedDDL || (s.extendedSQL && s.sql != nil && s.sql.State() == sqldriver.SessionIdle) {
+		// DDL and direct-autocommit statements run outside an implicit
+		// transaction overlay, but their non-holdable protocol portals still
+		// end at Sync.
 		s.closeRuntimePortals()
 	}
 	// A cancel racing with transaction finalization, or arriving while no
@@ -246,7 +247,7 @@ func (s *session) handleParse() error {
 		}
 	}
 	if old != nil && s.reuseUnnamedParse(old, m) {
-		return s.answerOrDefer(old.pipelineDeferred, pendingDirectParseComplete, s.w.parseComplete)
+		return s.answerOrDefer(s.canDeferPipeline(old), pendingDirectParseComplete, s.w.parseComplete)
 	}
 	charge := preparedInputCharge(m.name, m.query, len(m.paramOIDs))
 	retained := s.statementBytes + charge
@@ -305,8 +306,8 @@ func (s *session) handleParse() error {
 	}
 	s.statements[ownedName] = stmt
 	s.statementBytes = retained
-	stmt.pipelineDeferred = !s.activeRoleSet && directPipelineEligible(s.sql, stmt)
-	return s.answerOrDefer(stmt.pipelineDeferred, pendingDirectParseComplete, s.w.parseComplete)
+	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
+	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectParseComplete, s.w.parseComplete)
 }
 
 // answerOrDefer queues one static handshake response (ParseComplete,
@@ -529,7 +530,7 @@ func (s *session) handleBind() error {
 	s.portalBytes += p.retainedBytes
 	s.statementBindBytes += bindBytes - stmt.bindBytes
 	stmt.bindBytes = bindBytes
-	return s.answerOrDefer(stmt.pipelineDeferred, pendingDirectBindComplete, s.w.bindComplete)
+	return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectBindComplete, s.w.bindComplete)
 }
 
 // ownPreparedText copies a Parse message's name and SQL into one allocation.
@@ -785,7 +786,7 @@ func (s *session) handleDescribe() error {
 		if err := checkRowDescription(stmt.cols); err != nil {
 			return err
 		}
-		if stmt.pipelineDeferred && len(s.directPending) > 0 {
+		if len(s.directPending) > 0 {
 			// Describe(Statement) — unlike this backend's own pipelined
 			// clients, which only ever Describe(Portal) — needs
 			// parameterDesc's bytes right now, and that has no queued-item
@@ -810,7 +811,10 @@ func (s *session) handleDescribe() error {
 // returns no rows.
 func (s *session) describeRows(stmt *prepared, formats []int16) error {
 	if len(stmt.cols) == 0 {
-		return s.answerOrDefer(stmt.pipelineDeferred, pendingDirectNoData, s.w.noData)
+		return s.answerOrDefer(s.canDeferPipeline(stmt), pendingDirectNoData, s.w.noData)
+	}
+	if err := s.drainDirectPendingIfAny(); err != nil {
+		return err
 	}
 	return s.w.rowDescription(stmt.cols, formats)
 }
@@ -873,7 +877,8 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 		return newError(sqlstateFeatureNotSupported,
 			"distributed writes require auto-commit mode")
 	}
-	ddl := runtimeKindIsDDL(kind) || atomicWrite
+	directIdleWrite := directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle && kind != sqlast.KindSelect
+	ddl := runtimeKindIsDDL(kind) || atomicWrite || directIdleWrite
 	if ddl {
 		if s.extendedSQL {
 			return newError(sqlstateFeatureNotSupported,
@@ -890,6 +895,10 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 			withHint("send Sync after DDL before executing another catalog command")
 	}
 	if s.sql.State() == sqldriver.SessionIdle {
+		if directAutocommit(s.sql) {
+			s.extendedSQL = true
+			return nil
+		}
 		if err := s.sql.Begin(s.operationContext(), sqldriver.TxOptions{}); err != nil {
 			return asPGErrorIn(err, stmt.sql)
 		}
@@ -918,6 +927,9 @@ func (s *session) handleClose() error {
 	// Close of something that does not exist is not an error; the protocol says
 	// so explicitly, and a client closing a statement it is not sure it created
 	// is an ordinary shape.
+	if err := s.drainDirectPendingIfAny(); err != nil {
+		return err
+	}
 	s.w.closeComplete()
 	return nil
 }
