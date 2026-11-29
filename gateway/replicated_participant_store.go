@@ -1576,6 +1576,10 @@ func (s *ReplicatedShardParticipantStore) GC(safeTS hlc.Timestamp) int {
 		return 0
 	}
 	s.mu.RLock()
+	if len(s.groups) == 0 {
+		s.mu.RUnlock()
+		return 0
+	}
 	groups := make([]*replicatedParticipantGroup, 0, len(s.groups))
 	for _, g := range s.groups {
 		groups = append(groups, g)
@@ -1606,6 +1610,10 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 	}
 	prefix := string(EncodeDistributedTablePrefix(table))
 	s.mu.RLock()
+	if len(s.groups) == 0 {
+		s.mu.RUnlock()
+		return
+	}
 	groups := make([]*replicatedParticipantGroup, 0, len(s.groups))
 	for _, g := range s.groups {
 		groups = append(groups, g)

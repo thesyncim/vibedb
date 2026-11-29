@@ -37,6 +37,22 @@ func autocommitWrites(s BackendSession) bool {
 	return ok && b.AutocommitWrites()
 }
 
+// BackendDirectAutocommit marks a transactional backend that executes
+// standalone idle statements (both reads and writes) directly without pgwire
+// wrapping them in an implicit Begin/Commit transaction, while still
+// supporting explicit BEGIN..COMMIT transactions.
+//
+// Idle non-returning DML statements remain eligible for pgwire's asynchronous
+// direct-write pipeline when the session is idle.
+type BackendDirectAutocommit interface {
+	DirectAutocommit() bool
+}
+
+func directAutocommit(s BackendSession) bool {
+	b, ok := s.(BackendDirectAutocommit)
+	return ok && b.DirectAutocommit()
+}
+
 // BackendSession is the execution boundary beneath the PostgreSQL protocol.
 // Implementations must provide the transaction semantics they report. An
 // unsupported transaction mode must be rejected before executing mutations.

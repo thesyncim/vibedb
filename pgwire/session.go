@@ -1477,6 +1477,9 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 		return false, nil
 	}
 	if count <= 1 {
+		if directAutocommit(s.sql) {
+			return false, nil
+		}
 		// A simple DML Query is an implicit transaction even when it carries
 		// one statement. Wrapping that mutation matters for
 		// cancellation: a CancelRequest observed after DML has staged its
@@ -2281,7 +2284,8 @@ func (s *session) executeRuntimeExec(p *portal) error {
 		return asPGErrorIn(err, p.stmt.sql)
 	}
 	if s.takeCancel() {
-		if !runtimeKindIsDDL(kind) && !autocommitWrites(s.sql) {
+		if !runtimeKindIsDDL(kind) && !autocommitWrites(s.sql) &&
+			!(directAutocommit(s.sql) && s.sql.State() == sqldriver.SessionIdle) {
 			return s.queryCanceledError()
 		}
 		// DDL's atomic catalog publication is the commit point and cannot
@@ -2309,7 +2313,10 @@ func (s *session) executeRuntimeExec(p *portal) error {
 // and must not be schema DDL or session-role control, which must execute
 // directly on s.sql.
 func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
-	if stmt == nil || stmt.runtime == nil || stmt.runtime.ReturnsRows() || !autocommitWrites(sqlSession) {
+	if stmt == nil || stmt.runtime == nil || stmt.runtime.ReturnsRows() {
+		return false
+	}
+	if !autocommitWrites(sqlSession) && !directAutocommit(sqlSession) {
 		return false
 	}
 	kind := stmt.runtime.Kind()
@@ -2317,6 +2324,11 @@ func directPipelineEligible(sqlSession BackendSession, stmt *prepared) bool {
 		return false
 	}
 	return true
+}
+
+func (s *session) canDeferPipeline(stmt *prepared) bool {
+	return stmt != nil && stmt.pipelineDeferred && !s.activeRoleSet &&
+		(s.sql == nil || s.sql.State() == sqldriver.SessionIdle)
 }
 
 // acquireDirectSession returns a spare backend session for a pipelined write,
@@ -2367,7 +2379,7 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 	// ordinary synchronous executeRuntimeExec, though, is about to write a
 	// CommandComplete directly — exactly the write answerOrDefer would drain
 	// for, so it must drain here for the same reason.
-	if p.state == portalExhausted || s.activeRoleSet {
+	if p.state == portalExhausted || s.activeRoleSet || (s.sql != nil && s.sql.State() != sqldriver.SessionIdle) {
 		if err := s.drainDirectPendingIfAny(); err != nil {
 			return true, err
 		}

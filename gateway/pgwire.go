@@ -168,6 +168,9 @@ func (s *postgresSession) AutocommitWrites() bool {
 	}
 	return s.backend != nil && (s.backend.Write != nil || s.backend.DDL != nil)
 }
+func (s *postgresSession) DirectAutocommit() bool {
+	return s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write != nil
+}
 func (s *postgresSession) MarkFailed() {
 	if s.state == driver.SessionInTransaction {
 		s.state = driver.SessionFailedTransaction
@@ -804,7 +807,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		return nil
 	}
-	if s.backend != nil && s.backend.DistributedTxn != nil && !p.explain {
+	if !p.explain && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil)) {
 		dtx := s.distTx
 		ephemeral := false
 		if dtx == nil {

@@ -547,7 +547,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.state == driver.SessionFailedTransaction {
 		return nil, driver.ErrTransactionFailed
 	}
-	if s.backend != nil && s.backend.DistributedTxn != nil {
+	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
 		res, fallback, err := p.execDistributedWrite(ctx, args)
 		if !fallback {
 			return res, err
