@@ -1046,20 +1046,37 @@ func (client *AuthenticatedReplicatedClient) DoReplicated(
 	endpoint ReplicatedEndpoint,
 	request *shardservice.ReplicatedRequest,
 ) (*shardservice.ReplicatedResponse, error) {
+	dst := new(shardservice.ReplicatedResponse)
+	if err := client.DoReplicatedInto(ctx, endpoint, request, dst, nil); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// DoReplicatedInto sends request over a pooled multiplexed connection and
+// populates dst in place. When payloadBuf is non-nil, response payload bytes
+// are copied into (*payloadBuf)[:0] with zero heap allocations once warmed.
+func (client *AuthenticatedReplicatedClient) DoReplicatedInto(
+	ctx context.Context,
+	endpoint ReplicatedEndpoint,
+	request *shardservice.ReplicatedRequest,
+	dst *shardservice.ReplicatedResponse,
+	payloadBuf *[]byte,
+) error {
 	control := request != nil && replicatedCapabilityUsesControlReserve(request.Capability)
 	mc, err := client.acquireMuxConn(ctx, endpoint, control)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	response, err := mc.mux.RoundTrip(ctx, request)
-	identityMismatch := err == nil && response != nil && response.HasState &&
-		(response.State.Fence.MemberID != endpoint.Member || response.State.Fence.StoreID != endpoint.StoreID ||
-			response.State.Fence.NodeIncarnation != endpoint.NodeIncarnation)
+	err = mc.mux.RoundTripInto(ctx, request, dst, payloadBuf)
+	identityMismatch := err == nil && dst != nil && dst.HasState &&
+		(dst.State.Fence.MemberID != endpoint.Member || dst.State.Fence.StoreID != endpoint.StoreID ||
+			dst.State.Fence.NodeIncarnation != endpoint.NodeIncarnation)
 	client.releaseMuxConn(mc, control, identityMismatch)
 	if identityMismatch {
-		return nil, ErrReplicatedRoute
+		return ErrReplicatedRoute
 	}
-	return response, err
+	return err
 }
 
 func replicatedCapabilityUsesControlReserve(capability serviceauthz.Capability) bool {

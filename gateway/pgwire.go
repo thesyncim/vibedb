@@ -118,6 +118,8 @@ type postgresSession struct {
 	materializedRelease func() error
 	cancelMu            sync.Mutex
 	cancel              context.CancelFunc
+	stmtCtx             statementContext
+	stmtCtxActive       bool
 	txWrites            []Query
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
@@ -191,9 +193,33 @@ func (s *postgresSession) SetIntermediateLimit(bytes int64) error {
 	s.intermediate = bytes
 	return nil
 }
+func (s *postgresSession) beginStatement(parent context.Context) (context.Context, error) {
+	ctx, err := s.stmtCtx.arm(parent, s.authority, s.flag)
+	if err != nil {
+		return nil, err
+	}
+	s.cancelMu.Lock()
+	s.stmtCtxActive = true
+	if s.flag != nil && s.flag.Canceled() {
+		s.stmtCtx.cancel(context.Canceled)
+	}
+	s.cancelMu.Unlock()
+	return ctx, nil
+}
+
+func (s *postgresSession) endStatement() {
+	s.cancelMu.Lock()
+	s.stmtCtxActive = false
+	s.cancelMu.Unlock()
+	s.stmtCtx.disarm()
+}
+
 func (s *postgresSession) Cancel() {
 	s.cancelMu.Lock()
 	defer s.cancelMu.Unlock()
+	if s.stmtCtxActive {
+		s.stmtCtx.cancel(context.Canceled)
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -361,6 +387,7 @@ func (s *postgresSession) RollbackTo(_ context.Context, name string) error {
 }
 func (s *postgresSession) Close() error {
 	s.Cancel()
+	s.stmtCtx.close()
 	if s.distTx != nil {
 		_ = s.distTx.Rollback(context.Background())
 		s.distTx = nil
@@ -756,18 +783,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	if s.flag.Canceled() {
 		return query.ErrCanceled
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	s.cancelMu.Lock()
-	s.cancel = cancel
-	if s.flag.Canceled() {
-		cancel()
-	}
-	s.cancelMu.Unlock()
-	defer func() { s.cancelMu.Lock(); s.cancel = nil; s.cancelMu.Unlock(); cancel() }()
-	ctx, err := serviceauthz.WithAuthority(ctx, s.authority)
+	ctx, err := s.beginStatement(ctx)
 	if err != nil {
 		return err
 	}
+	defer s.endStatement()
 	if p.local {
 		if p.explain && !p.analyze {
 			plan, err := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})

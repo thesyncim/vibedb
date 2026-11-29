@@ -859,7 +859,23 @@ func (server *ReplicatedServer) executeReplicatedAuthenticated(
 	request *ReplicatedRequest,
 	authenticated bool,
 ) *ReplicatedResponse {
-	return server.executeReplicatedAuthenticatedCallValidated(ctx, request, authenticated, nil, false)
+	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, nil, false, nil, nil)
+}
+
+func (server *ReplicatedServer) executeReplicatedAuthenticatedInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	authenticated bool,
+	dst *ReplicatedResponse,
+) *ReplicatedResponse {
+	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, nil, false, nil, dst)
+}
+
+func ensureReplicatedResponse(dst *ReplicatedResponse) *ReplicatedResponse {
+	if dst != nil {
+		return dst
+	}
+	return new(ReplicatedResponse)
 }
 
 // executeReplicatedAuthenticatedCallValidated is the internal semantic
@@ -874,7 +890,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallValidated(
 	sql *ShardRequest,
 	semanticValidated bool,
 ) *ReplicatedResponse {
-	return server.executeReplicatedAuthenticatedCallDirect(ctx, request, authenticated, sql, semanticValidated, nil)
+	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, sql, semanticValidated, nil, nil)
 }
 
 func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirect(
@@ -884,6 +900,18 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirect(
 	sql *ShardRequest,
 	semanticValidated bool,
 	directSQL *DirectSQLTarget,
+) *ReplicatedResponse {
+	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, sql, semanticValidated, directSQL, nil)
+}
+
+func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	authenticated bool,
+	sql *ShardRequest,
+	semanticValidated bool,
+	directSQL *DirectSQLTarget,
+	dst *ReplicatedResponse,
 ) *ReplicatedResponse {
 	authorizedOwner, fusedProposal := server.owner.(replicatedAuthorizedOwner)
 	fusedProposal = fusedProposal && request.Operation == ReplicatedPropose
@@ -1039,7 +1067,8 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirect(
 		if readErr == nil {
 			wireState = replicatedWireState(result.State)
 			wireState = replicatedReadState(wireState, request.Fence, result.Applied)
-			response := &ReplicatedResponse{Kind: ReplicatedReadBatchResult,
+			response := ensureReplicatedResponse(dst)
+			*response = ReplicatedResponse{Kind: ReplicatedReadBatchResult,
 				HasState: true, State: wireState, ReadApplied: result.Applied,
 				Value: result.Data, readLease: readLease}
 			if validReplicatedResponse(response) {
@@ -1105,7 +1134,8 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirect(
 			if result.Found {
 				kind = ReplicatedReadFound
 			}
-			response := &ReplicatedResponse{Kind: kind, HasState: true, State: wireState,
+			response := ensureReplicatedResponse(dst)
+			*response = ReplicatedResponse{Kind: kind, HasState: true, State: wireState,
 				ReadApplied: result.Applied, Value: result.Value, readLease: readLease}
 			if validReplicatedResponse(response) {
 				return response
@@ -1410,7 +1440,8 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirect(
 		// monotonic Raft watermarks. Besides avoiding a serialized lane RTT,
 		// this cannot accidentally pair the completion with a later fence.
 		wireState = replicatedStateAtApplied(proposalState, result.Outcome.AppliedIndex)
-		response := &ReplicatedResponse{
+		response := ensureReplicatedResponse(dst)
+		*response = ReplicatedResponse{
 			Kind: ReplicatedCompletion, HasState: true, State: wireState,
 			Outcome: result.Outcome, RequestDigest: replicatedRequestDigest(request.Command),
 			Completion: result.Completion,

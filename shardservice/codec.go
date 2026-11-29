@@ -1673,11 +1673,25 @@ func EncodeRequest(w io.Writer, req *ShardRequest) error {
 // arena. RequestFrameBytes is test-verified byte-exact, so the allocation
 // never regrows; the bound check below stays as insurance.
 func EncodeRequestBytes(req *ShardRequest) ([]byte, error) {
+	return AppendRequestBytes(nil, req)
+}
+
+// AppendRequestBytes encodes req into dst[:0], growing dst only when its
+// capacity is smaller than RequestFrameBytes(req). Callers that reuse dst
+// across sequential requests avoid per-request slice allocation.
+func AppendRequestBytes(dst []byte, req *ShardRequest) ([]byte, error) {
 	size, err := RequestFrameBytes(req)
 	if err != nil {
 		return nil, err
 	}
-	e := encbuf{b: make([]byte, 5, size)}
+	var buf []byte
+	if cap(dst) >= size {
+		buf = dst[:5]
+		clear(buf)
+	} else {
+		buf = make([]byte, 5, size)
+	}
+	e := encbuf{b: buf}
 	if err := encodeRequestBody(&e, req); err != nil {
 		return nil, err
 	}
@@ -2383,7 +2397,45 @@ func DecodeResponse(r io.Reader) (*ShardResponse, error) {
 	return decodeResponseBody(body)
 }
 
+// ResponseDecodeWorkspace owns reusable decode slices for ResponseRows frames.
+// Callers must not use a workspace concurrently or retain decoded slices across
+// subsequent DecodeReplicatedSQLResponseInto calls on the same workspace.
+type ResponseDecodeWorkspace struct {
+	Response ShardResponse
+	Columns  []Column
+	Rows     [][]Cell
+	Cells    []Cell
+}
+
+// Reset clears pointer references in the workspace while retaining reasonable
+// backing capacity for reuse.
+func (ws *ResponseDecodeWorkspace) Reset() {
+	if ws == nil {
+		return
+	}
+	ws.Response = ShardResponse{}
+	clear(ws.Columns)
+	ws.Columns = ws.Columns[:0]
+	clear(ws.Rows)
+	ws.Rows = ws.Rows[:0]
+	clear(ws.Cells)
+	ws.Cells = ws.Cells[:0]
+	if cap(ws.Columns) > 256 {
+		ws.Columns = nil
+	}
+	if cap(ws.Rows) > 1024 {
+		ws.Rows = nil
+	}
+	if cap(ws.Cells) > 8192 {
+		ws.Cells = nil
+	}
+}
+
 func decodeResponseBody(body []byte) (*ShardResponse, error) {
+	return decodeResponseBodyInto(body, nil)
+}
+
+func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace) (*ShardResponse, error) {
 	var err error
 	d := deccur{b: body}
 	if d.u8() != wireVersion {
@@ -2397,13 +2449,28 @@ func decodeResponseBody(body []byte) (*ShardResponse, error) {
 		return nil, errBadEnum
 	}
 
-	resp := &ShardResponse{Kind: kind}
+	var resp *ShardResponse
+	if ws != nil {
+		ws.Response = ShardResponse{Kind: kind}
+		resp = &ws.Response
+	} else {
+		resp = &ShardResponse{Kind: kind}
+	}
 	switch kind {
 	case ResponseRows:
 		// Each column occupies at least a 4-byte name length plus a 4-byte OID.
 		nc := d.count(8, maxColumns)
 		if nc > 0 {
-			resp.Columns = make([]Column, nc)
+			if ws != nil {
+				if cap(ws.Columns) < nc {
+					ws.Columns = make([]Column, nc)
+				} else {
+					ws.Columns = ws.Columns[:nc]
+				}
+				resp.Columns = ws.Columns
+			} else {
+				resp.Columns = make([]Column, nc)
+			}
 			for i := 0; i < nc; i++ {
 				resp.Columns[i].Name = byteview.String(d.slice())
 				resp.Columns[i].TypeOID = int32(d.u32())
@@ -2420,10 +2487,27 @@ func decodeResponseBody(body []byte) (*ShardResponse, error) {
 			return nil, errRowArity
 		}
 		if nr > 0 {
-			resp.Rows = make([][]Cell, nr)
-			// d.count proved that nr*nc fits in the bounded frame. Retain
-			// one cell slab and the owned frame, as for ResponseRowBatch.
-			cells := make([]Cell, nr*nc)
+			totalCells := nr * nc
+			var cells []Cell
+			if ws != nil {
+				if cap(ws.Rows) < nr {
+					ws.Rows = make([][]Cell, nr)
+				} else {
+					ws.Rows = ws.Rows[:nr]
+				}
+				resp.Rows = ws.Rows
+				if cap(ws.Cells) < totalCells {
+					ws.Cells = make([]Cell, totalCells)
+				} else {
+					ws.Cells = ws.Cells[:totalCells]
+				}
+				cells = ws.Cells
+			} else {
+				resp.Rows = make([][]Cell, nr)
+				// d.count proved that nr*nc fits in the bounded frame. Retain
+				// one cell slab and the owned frame, as for ResponseRowBatch.
+				cells = make([]Cell, totalCells)
+			}
 			for i := 0; i < nr; i++ {
 				start := i * nc
 				row := cells[start : start+nc : start+nc]

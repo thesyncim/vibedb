@@ -380,8 +380,12 @@ func (e *Executor) queryWithProfileValidation(
 		attemptContext := opctx
 		var nativeAttempt *replicatedSQLAttempt
 		if _, native := e.client.(*ReplicatedSQLTransport); native {
-			nativeAttempt = &replicatedSQLAttempt{snapshot: snap, skipObservations: preparedParams >= 0}
-			attemptContext = context.WithValue(opctx, replicatedSQLSnapshotKey{}, nativeAttempt)
+			if sc, ok := opctx.(*statementContext); ok {
+				nativeAttempt = sc.setAttempt(snap, preparedParams >= 0)
+			} else {
+				nativeAttempt = &replicatedSQLAttempt{snapshot: snap, skipObservations: preparedParams >= 0}
+				attemptContext = context.WithValue(opctx, replicatedSQLSnapshotKey{}, nativeAttempt)
+			}
 		}
 		var cache *preparedQueryExecution
 		shared := false
@@ -1232,8 +1236,11 @@ func tightenTimeout(ctx context.Context, d time.Duration) (context.Context, cont
 		// non-positive fence must report done even when the parent is live.
 		return context.WithTimeout(ctx, d)
 	}
+	if sc, ok := ctx.(*statementContext); ok {
+		return sc.pushDeadline(d)
+	}
 	if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now().Add(d)) {
-		return ctx, func() {}
+		return ctx, noopCancel
 	}
 	return context.WithTimeout(ctx, d)
 }

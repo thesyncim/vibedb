@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
@@ -137,6 +138,135 @@ func (reader *ReplicatedDataReader) readScatterBatchPinned(
 // the exact same immutable catalog generation. The caller owns the snapshot's
 // lease for the complete call; stale-fence replay must reacquire and lower the
 // original request against a newer generation rather than reusing old keys.
+type scatterReadWorkspace struct {
+	groups         []replicatedScatterGroup
+	replicaBacking []ReplicatedEndpoint
+}
+
+func (ws *scatterReadWorkspace) reset() {
+	for i := range ws.groups {
+		clear(ws.groups[i].points)
+		ws.groups[i].points = ws.groups[i].points[:0]
+		clear(ws.groups[i].pressurePoints)
+		ws.groups[i].pressurePoints = ws.groups[i].pressurePoints[:0]
+		ws.groups[i].ordinals = ws.groups[i].ordinals[:0]
+		ws.groups[i].route = ReplicatedRoute{}
+		ws.groups[i].routeID = replication.Digest{}
+		ws.groups[i].authority = replication.RouteAuthority{}
+		ws.groups[i].source = autosplit.SourceIdentity{}
+		ws.groups[i].fixed = 0
+		ws.groups[i].result = ReplicatedBatchPointResult{}
+		ws.groups[i].err = nil
+	}
+	if cap(ws.groups) > 128 {
+		ws.groups = nil
+	} else {
+		ws.groups = ws.groups[:0]
+	}
+	clear(ws.replicaBacking)
+	if cap(ws.replicaBacking) > 128*ServingReplicaCount {
+		ws.replicaBacking = nil
+	} else {
+		ws.replicaBacking = ws.replicaBacking[:0]
+	}
+}
+
+var scatterReadWorkspacePool = sync.Pool{
+	New: func() any {
+		return &scatterReadWorkspace{}
+	},
+}
+
+type scatterBatchTask struct {
+	reader          *ReplicatedDataReader
+	scatterCtx      context.Context
+	cancel          context.CancelCauseFunc
+	groups          []replicatedScatterGroup
+	maxResultBytes  uint32
+	payloadBound    uint64
+	next            atomic.Uint64
+	retainedMu      sync.Mutex
+	retainedPayload uint64
+	workers         sync.WaitGroup
+}
+
+func (t *scatterBatchTask) run() {
+	defer t.workers.Done()
+	for {
+		groupIndex := int(t.next.Add(1) - 1)
+		if groupIndex >= len(t.groups) {
+			return
+		}
+		group := &t.groups[groupIndex]
+		select {
+		case t.reader.scatterSlots <- struct{}{}:
+		case <-t.scatterCtx.Done():
+			group.err = context.Cause(t.scatterCtx)
+			continue
+		}
+		t.reader.observeReplicatedPressure(group.source, group.pressurePoints)
+		result, readErr := t.reader.executor.ReadPointBatch(
+			t.scatterCtx, group.route, ReplicatedBatchRead{
+				Points: group.points, MinimumApplied: 1,
+				MaxResultBytes: t.maxResultBytes,
+			},
+		)
+		<-t.reader.scatterSlots
+		if readErr == nil {
+			payloadBytes := uint64(len(result.Packed)) - group.fixed
+			t.retainedMu.Lock()
+			if payloadBytes > t.payloadBound-t.retainedPayload {
+				readErr = ErrReplicatedReadAdmission
+			} else {
+				t.retainedPayload += payloadBytes
+				group.result = result
+			}
+			t.retainedMu.Unlock()
+		}
+		if readErr != nil {
+			group.err = readErr
+			t.cancel(readErr)
+		}
+	}
+}
+
+type scatterWorkerPool struct {
+	tasks chan *scatterBatchTask
+}
+
+var globalScatterWorkerPool = scatterWorkerPool{
+	tasks: make(chan *scatterBatchTask),
+}
+
+func (p *scatterWorkerPool) workerLoop(initial *scatterBatchTask) {
+	initial.run()
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case task := <-p.tasks:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			task.run()
+			timer.Reset(250 * time.Millisecond)
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+func (p *scatterWorkerPool) submit(task *scatterBatchTask) {
+	select {
+	case p.tasks <- task:
+	default:
+		go p.workerLoop(task)
+	}
+}
+
 func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 	ctx context.Context,
 	request ReplicatedTableBatchReadRequest,
@@ -146,8 +276,21 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 	if snapshot == nil || generation == 0 {
 		return ReplicatedTableScatterReadResult{}, generation, ErrNoCatalog
 	}
-	groups := make([]replicatedScatterGroup, 0, min(len(request.Points), 64))
-	replicaBacking := make([]ReplicatedEndpoint, 0, min(len(request.Points), 64)*ServingReplicaCount)
+	ws := scatterReadWorkspacePool.Get().(*scatterReadWorkspace)
+	defer func() {
+		ws.reset()
+		scatterReadWorkspacePool.Put(ws)
+	}()
+	neededGroups := min(len(request.Points), 64)
+	if cap(ws.groups) < neededGroups {
+		ws.groups = make([]replicatedScatterGroup, 0, neededGroups)
+	}
+	groups := ws.groups[:0]
+	neededReplicas := neededGroups * ServingReplicaCount
+	if cap(ws.replicaBacking) < neededReplicas {
+		ws.replicaBacking = make([]ReplicatedEndpoint, 0, neededReplicas)
+	}
+	replicaBacking := ws.replicaBacking[:0]
 	requestBytes := uint64(4)
 	// One shared scratch pair serves every point: only a new group's route
 	// retains storage, via a private replica backing. Per-table prep and the
@@ -229,11 +372,23 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 			route := resolved.Route
 			route.Replicas = retained
 			groupIndex = len(groups)
-			groups = append(groups, replicatedScatterGroup{
-				route: route, routeID: replicatedRouteAuthorityDigest(route),
-				authority: authority,
-				source: replicatedDataPressureSource(snapshot, route),
-			})
+			if groupIndex < cap(groups) {
+				groups = groups[:groupIndex+1]
+				g := &groups[groupIndex]
+				g.route = route
+				g.routeID = replicatedRouteAuthorityDigest(route)
+				g.authority = authority
+				g.source = replicatedDataPressureSource(snapshot, route)
+				g.points = g.points[:0]
+				g.pressurePoints = g.pressurePoints[:0]
+				g.ordinals = g.ordinals[:0]
+			} else {
+				groups = append(groups, replicatedScatterGroup{
+					route: route, routeID: replicatedRouteAuthorityDigest(route),
+					authority: authority,
+					source: replicatedDataPressureSource(snapshot, route),
+				})
+			}
 		}
 		group := &groups[groupIndex]
 		group.points = append(group.points, ReplicatedBatchPointRead{
@@ -250,6 +405,8 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 		reuseRoute, haveReuse = resolved.Route, true
 		reuseRoute.Replicas = nil
 	}
+	ws.groups = groups
+	ws.replicaBacking = replicaBacking
 	slices.SortFunc(groups, func(left, right replicatedScatterGroup) int {
 		return bytes.Compare(left.routeID[:], right.routeID[:])
 	})
@@ -332,52 +489,23 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 	} else {
 		scatterCtx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
-		var next atomic.Uint64
-		var retainedMu sync.Mutex
-		var workers sync.WaitGroup
-		workers.Add(workerCount)
-		for range workerCount {
-			go func() {
-				defer workers.Done()
-				for {
-					groupIndex := int(next.Add(1) - 1)
-					if groupIndex >= len(groups) {
-						return
-					}
-					group := &groups[groupIndex]
-					select {
-					case reader.scatterSlots <- struct{}{}:
-					case <-scatterCtx.Done():
-						group.err = context.Cause(scatterCtx)
-						continue
-					}
-					reader.observeReplicatedPressure(group.source, group.pressurePoints)
-					result, readErr := reader.executor.ReadPointBatch(
-						scatterCtx, group.route, ReplicatedBatchRead{
-							Points: group.points, MinimumApplied: 1,
-							MaxResultBytes: request.MaxResultBytes,
-						},
-					)
-					<-reader.scatterSlots
-					if readErr == nil {
-						payloadBytes := uint64(len(result.Packed)) - group.fixed
-						retainedMu.Lock()
-						if payloadBytes > payloadBound-retainedPayload {
-							readErr = ErrReplicatedReadAdmission
-						} else {
-							retainedPayload += payloadBytes
-							group.result = result
-						}
-						retainedMu.Unlock()
-					}
-					if readErr != nil {
-						group.err = readErr
-						cancel(readErr)
-					}
-				}
-			}()
+		task := scatterBatchTask{
+			reader:         reader,
+			scatterCtx:     scatterCtx,
+			cancel:         cancel,
+			groups:         groups,
+			maxResultBytes: request.MaxResultBytes,
+			payloadBound:   payloadBound,
 		}
-		workers.Wait()
+		task.workers.Add(workerCount)
+		// Run workerCount-1 tasks on the shared idle-timeout worker pool and
+		// execute the final worker inline on the caller goroutine.
+		for range workerCount - 1 {
+			globalScatterWorkerPool.submit(&task)
+		}
+		task.run()
+		task.workers.Wait()
+		retainedPayload = task.retainedPayload
 		if err := firstReplicatedScatterError(groups, ctx); err != nil {
 			return ReplicatedTableScatterReadResult{}, generation, err
 		}
