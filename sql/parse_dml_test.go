@@ -526,9 +526,7 @@ func TestRejectsUnboundedCatalogDDLSyntax(t *testing.T) {
 	runDMLRejections(t, []dmlRejection{
 		{"TRUNCATE without a table", `TRUNCATE`, -1, "collection name"},
 		{"TRUNCATE TABLE without a table", `TRUNCATE TABLE`, -1, "collection name"},
-		{"TRUNCATE several tables", `TRUNCATE t, u`, -1, "multiple tables"},
-		{"TRUNCATE restart identity", `TRUNCATE t RESTART IDENTITY`, -1, "identity options"},
-		{"TRUNCATE cascade", `TRUNCATE t CASCADE`, -1, "CASCADE"},
+		{"TRUNCATE dangling comma", `TRUNCATE t,`, -1, "collection name"},
 		{"TRUNCATE placeholder", `TRUNCATE ?`, -1, "collection name"},
 		{"DROP without an object kind", `DROP`, -1, "TABLE, INDEX, VIEW, or MATERIALIZED VIEW"},
 		{"DROP VIEW without a name", `DROP VIEW`, -1, "view name"},

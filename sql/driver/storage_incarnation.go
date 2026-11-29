@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -271,7 +272,6 @@ func (d *database) checkRetirementCapacityLocked(add int) error {
 }
 
 // truncateTableStorageLockedContext is the storage cutover seam for TRUNCATE.
-// SQL parsing remains deliberately outside this change.
 func (d *database) truncateTableStorageLockedContext(
 	ctx context.Context,
 	name string,
@@ -289,6 +289,210 @@ func (d *database) truncateTableStorageLockedContext(
 	return d.replaceTableStorageLockedContext(
 		ctx, name, t.meta.Indexes, t.schema, false,
 	)
+}
+
+// truncateTablesLockedContext executes TRUNCATE [TABLE] t1 [, t2 ...]
+// [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT] under d.mu.
+func (d *database) truncateTablesLockedContext(
+	ctx context.Context,
+	c *conn,
+	stmt *sqlast.TruncateStmt,
+) error {
+	if stmt == nil {
+		return errors.New("vibedb: TRUNCATE has no parsed definition")
+	}
+	rawTargets := stmt.Tables
+	if len(rawTargets) == 0 && stmt.Table != "" {
+		rawTargets = []string{stmt.Table}
+	}
+	if len(rawTargets) == 0 {
+		return errors.New("vibedb: TRUNCATE requires at least one table")
+	}
+
+	// Deduplicate explicit targets while preserving source order, and validate
+	// each target exists and is a base table (not a view or materialized view).
+	targets := make([]string, 0, len(rawTargets))
+	targetSet := make(map[string]struct{}, len(rawTargets))
+	for i, name := range rawTargets {
+		if _, dup := targetSet[name]; dup {
+			continue
+		}
+		pos := stmt.Pos
+		if i < len(stmt.Positions) {
+			pos = stmt.Positions[i]
+		}
+		if _, isView := d.catalog.Views[name]; isView {
+			return &wrongObjectTypeError{
+				operation: "TRUNCATE",
+				name:      name,
+				actual:    "view",
+				expected:  "table",
+				hint:      "truncate a base table instead; views are read-only",
+				pos:       pos,
+			}
+		}
+		t, ok := d.tables[name]
+		if !ok {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, name)
+		}
+		if t.meta.isMaterializedView() {
+			return &wrongObjectTypeError{
+				operation: "TRUNCATE",
+				name:      name,
+				actual:    "materialized view",
+				expected:  "table",
+				hint:      "materialized views are read-only; use REFRESH MATERIALIZED VIEW to update their contents",
+				pos:       pos,
+			}
+		}
+		targetSet[name] = struct{}{}
+		targets = append(targets, name)
+	}
+
+	// Resolve foreign-key references: CASCADE transitively adds referencing
+	// child tables (enforcing RBAC on each cascaded table); RESTRICT (default)
+	// refuses when any referencing child table is outside the truncate set.
+	if stmt.Cascade {
+		for i := 0; i < len(targets); i++ {
+			parent := targets[i]
+			for _, ref := range d.referencingForeignKeysLocked(parent) {
+				if _, already := targetSet[ref.childTable]; already {
+					continue
+				}
+				if c != nil && c.activeRole != "" {
+					if err := d.checkRoleTablePrivilege(c.activeRole, ref.childTable, sqlast.PrivTruncate); err != nil {
+						return err
+					}
+				}
+				targetSet[ref.childTable] = struct{}{}
+				targets = append(targets, ref.childTable)
+			}
+		}
+	} else {
+		for _, name := range targets {
+			for _, ref := range d.referencingForeignKeysLocked(name) {
+				if ref.childTable == name {
+					continue
+				}
+				if _, included := targetSet[ref.childTable]; !included {
+					return fmt.Errorf(
+						"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
+						ErrDependentObjects, name, ref.fk.Name, ref.childTable,
+					)
+				}
+			}
+		}
+	}
+
+	// Replace each target table's storage incarnation with an empty collection,
+	// preserving all secondary, unique, and full-text indexes and schema metadata.
+	for _, name := range targets {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		t, ok := d.tables[name]
+		if !ok {
+			return fmt.Errorf("%w: %q", ErrTableNotFound, name)
+		}
+		if err := d.replaceTableStorageLockedContext(
+			ctx, name, t.meta.Indexes, t.schema, false,
+		); err != nil {
+			return err
+		}
+	}
+
+	if stmt.RestartIdentity {
+		if err := d.restartOwnedSequencesLockedContext(ctx, targetSet); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *database) checkRoleTablePrivilege(role, table string, priv sqlast.TablePrivilege) error {
+	p := uint8(priv)
+	snap := d.rbac.Load()
+	if snap == nil {
+		return permissionDeniedError(role, table, p)
+	}
+	entry, ok := snap.roles[role]
+	if !ok {
+		return &PermissionDeniedError{Detail: fmt.Sprintf("active role %q no longer exists", role)}
+	}
+	if entry.superuser {
+		return nil
+	}
+	if entry.privs[table]&p != p {
+		return permissionDeniedError(role, table, p)
+	}
+	return nil
+}
+
+// restartOwnedSequencesLockedContext resets all sequences owned by any table in
+// targetSet back to their declared Start value (is_called = false) under d.mu.
+func (d *database) restartOwnedSequencesLockedContext(
+	ctx context.Context,
+	targetSet map[string]struct{},
+) error {
+	var ownedNames []string
+	for seqName, meta := range d.catalog.Sequences {
+		if meta == nil || meta.OwnerTable == "" {
+			continue
+		}
+		if _, ok := targetSet[meta.OwnerTable]; ok {
+			ownedNames = append(ownedNames, seqName)
+		}
+	}
+	if len(ownedNames) == 0 {
+		return nil
+	}
+	slices.Sort(ownedNames)
+	for _, seqName := range ownedNames {
+		if err := contextCheckpoint(ctx); err != nil {
+			return err
+		}
+		d.seqMu.RLock()
+		rt := d.sequences[seqName]
+		d.seqMu.RUnlock()
+		if rt == nil {
+			continue
+		}
+		rt.mu.Lock()
+		oldMeta := d.catalog.Sequences[seqName]
+		if oldMeta == nil {
+			rt.mu.Unlock()
+			continue
+		}
+		updated := *oldMeta
+		d.seqGen++
+		updated.Generation = d.seqGen
+		updated.PersistedValue = updated.Start
+		updated.IsCalled = false
+		metaPtr := new(sequenceMeta)
+		*metaPtr = updated
+
+		previousPending := d.catalogWritePending
+		d.catalog.Sequences[seqName] = metaPtr
+		published, err := d.persistCatalogLocked()
+		if err != nil {
+			if !published {
+				d.catalog.Sequences[seqName] = oldMeta
+				d.catalogWritePending = previousPending
+			}
+			rt.mu.Unlock()
+			return err
+		}
+		rt.meta = updated
+		rt.curValue = updated.Start
+		rt.curCalled = false
+		rt.logRemaining = 0
+		if err := d.persistSequenceEntry(seqName, updated.Start, false, updated.Generation); err != nil {
+			rt.mu.Unlock()
+			return err
+		}
+		rt.mu.Unlock()
+	}
+	return nil
 }
 
 // dropIndexStorageLockedContext rebuilds a table without one exact index and

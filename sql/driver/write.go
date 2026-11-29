@@ -286,8 +286,8 @@ func (c *conn) execMutationCoreContext(
 	case query.DDLDropTable:
 		return d.dropTableLockedContext(ctx, statement)
 	case query.DDLTruncate:
-		if err := d.truncateTableStorageLockedContext(
-			ctx, statement.Tree().Truncate.Table,
+		if err := d.truncateTablesLockedContext(
+			ctx, c, statement.Tree().Truncate,
 		); err != nil {
 			return nil, err
 		}

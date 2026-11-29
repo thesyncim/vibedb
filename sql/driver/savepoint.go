@@ -21,8 +21,9 @@ type savepointTableMark struct {
 }
 
 type savepointFrame struct {
-	name   string
-	tables map[string]*savepointTableMark
+	name       string
+	tables     map[string]*savepointTableMark
+	rowLockLen int
 }
 
 func (t *tx) savepoint(name string) error {
@@ -41,8 +42,9 @@ func (t *tx) savepoint(name string) error {
 		)
 	}
 	frame := savepointFrame{
-		name:   name,
-		tables: make(map[string]*savepointTableMark, len(t.tables)),
+		name:       name,
+		tables:     make(map[string]*savepointTableMark, len(t.tables)),
+		rowLockLen: len(t.rowLocks),
 	}
 	for tableName, state := range t.tables {
 		frame.tables[tableName] = &savepointTableMark{
@@ -100,6 +102,9 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		return fmt.Errorf("%w: %q", ErrSavepointNotFound, name)
 	}
 	frame := t.savepoints[index]
+	if t.conn != nil && t.conn.db != nil && frame.rowLockLen < len(t.rowLocks) {
+		t.conn.db.rowLocks.releaseFrom(t, frame.rowLockLen)
+	}
 	for tableName, mark := range frame.tables {
 		state := t.tables[tableName]
 		if state == nil {

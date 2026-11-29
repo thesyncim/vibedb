@@ -36,6 +36,7 @@ type stmt struct {
 	serialPointSafe    bool
 	serialMutationSafe bool
 	catalogJoin        bool
+	virtualCatalog     bool
 	mutationCTE        bool
 	params             int
 	paramKinds         []ParamKind
@@ -223,6 +224,7 @@ func (s *stmt) Close() error {
 	s.serialPointSafe = false
 	s.serialMutationSafe = false
 	s.catalogJoin = false
+	s.virtualCatalog = false
 	s.paramKinds = nil
 	s.paramTypes = nil
 	s.paramTypePositions = nil
@@ -440,6 +442,19 @@ func (s *stmt) queryRowsCandidates(
 		}
 		s.conn.open = true
 		return s.conn.resetRows(s, cursor, nil), nil
+	}
+	if s.virtualCatalog {
+		if candidateRead {
+			return nil, errors.New("vibedb: candidate keys do not support virtual catalog queries")
+		}
+		return s.queryVirtualCatalogRows(ctx, args)
+	}
+	if s.tree != nil && s.tree.Kind == sqlast.KindSelect && s.tree.Select != nil &&
+		s.tree.Select.LockMode != sqlast.RowLockNone {
+		if candidateRead {
+			return nil, errors.New("vibedb: candidate keys do not support row-locking SELECT")
+		}
+		return s.queryLockedRows(ctx, args)
 	}
 	if s.conn.tx != nil {
 		if err := s.conn.tx.beginQueryStatement(ctx, s); err != nil {

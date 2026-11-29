@@ -144,6 +144,8 @@ func (p *Parser) parseDropIndex() error {
 
 func (p *Parser) parseTruncate() error {
 	p.truncate = TruncateStmt{}
+	p.truncateTables = p.truncateTables[:0]
+	p.truncatePositions = p.truncatePositions[:0]
 	p.advance() // TRUNCATE
 	p.acceptKeyword(kwTable)
 	name, pos, err := p.parseCollectionName()
@@ -151,44 +153,38 @@ func (p *Parser) parseTruncate() error {
 		return err
 	}
 	p.truncate.Table, p.truncate.Pos = name, pos
-	multiple := false
+	p.truncateTables = append(p.truncateTables, name)
+	p.truncatePositions = append(p.truncatePositions, pos)
 	for p.tok.kind == tokComma {
-		multiple = true
 		p.advance()
-		if _, _, err := p.parseCollectionName(); err != nil {
+		nextName, nextPos, err := p.parseCollectionName()
+		if err != nil {
 			return err
 		}
+		p.truncateTables = append(p.truncateTables, nextName)
+		p.truncatePositions = append(p.truncatePositions, nextPos)
 	}
-	identity := false
+	p.truncate.Tables = p.truncateTables
+	p.truncate.Positions = p.truncatePositions
 	if tokenTextEqual(p.tok, "RESTART") || tokenTextEqual(p.tok, "CONTINUE") {
-		identity = true
-		option := strings.ToUpper(p.tok.text)
+		isRestart := tokenTextEqual(p.tok, "RESTART")
+		option := "CONTINUE"
+		if isRestart {
+			option = "RESTART"
+		}
 		p.advance()
 		if !tokenTextEqual(p.tok, "IDENTITY") {
 			return p.errfHere("expected IDENTITY after %s", option)
 		}
 		p.advance()
+		if isRestart {
+			p.truncate.RestartIdentity = true
+		} else {
+			p.truncate.ContinueIdentity = true
+		}
 	}
 	behavior := p.acceptDropBehavior()
-	if multiple || identity || behavior == dropCascade {
-		if err := p.expectEnd(); err != nil {
-			return err
-		}
-		switch {
-		case multiple:
-			return p.featureNotSupportedHere(
-				"TRUNCATE of multiple tables is not supported",
-			)
-		case identity:
-			return p.featureNotSupportedHere(
-				"TRUNCATE identity options are not supported; document keys have no SQL identity generator",
-			)
-		default:
-			return p.featureNotSupportedHere(
-				"TRUNCATE CASCADE is not supported",
-			)
-		}
-	}
+	p.truncate.Cascade = behavior == dropCascade
 	if err := p.rejectAlias(); err != nil {
 		return err
 	}

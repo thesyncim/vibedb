@@ -204,7 +204,29 @@ var (
 	ErrRoleCycle = errors.New("vibedb: role membership cycle detected")
 	// ErrTooManyRoles bounds the durable SQL role catalog.
 	ErrTooManyRoles = errors.New("vibedb: SQL catalog exceeds the role-count bound")
+	// ErrLockNotAvailable reports a SELECT ... FOR UPDATE/SHARE NOWAIT
+	// refusal when a target row is locked by another transaction
+	// (PostgreSQL SQLSTATE 55P03).
+	ErrLockNotAvailable = errors.New("vibedb: could not obtain lock on row")
 )
+
+// LockNotAvailableError is a typed row-lock refusal carrying PostgreSQL
+// SQLSTATE 55P03 (lock_not_available) and unwrapping to ErrLockNotAvailable.
+type LockNotAvailableError struct {
+	Table string
+}
+
+func (e *LockNotAvailableError) Error() string {
+	if e == nil || e.Table == "" {
+		return ErrLockNotAvailable.Error()
+	}
+	return fmt.Sprintf("%v in relation %q", ErrLockNotAvailable, e.Table)
+}
+
+func (e *LockNotAvailableError) Unwrap() error { return ErrLockNotAvailable }
+
+// SQLState returns PostgreSQL SQLSTATE 55P03 (lock_not_available).
+func (e *LockNotAvailableError) SQLState() string { return "55P03" }
 
 // PermissionDeniedError is a typed RBAC refusal carrying PostgreSQL SQLSTATE
 // 42501 and unwrapping to ErrPermissionDenied.

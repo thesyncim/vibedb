@@ -702,7 +702,40 @@ func (c *conn) prepareContextMode(
 				s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
 				s.catalogJoin = selectContainsJoin(tree.Select)
 			}
-			if !s.query.RequiresCatalog() {
+			// Detect references to virtual pg_catalog introspection tables
+			// (qualified pg_catalog.* or unqualified when not shadowed by a user table).
+			if lockErr := rlockContext(ctx, &c.db.mu); lockErr != nil {
+				s.query.Release()
+				return nil, lockErr
+			}
+			hasVirtual := false
+			checkVirtual := func(name string) bool {
+				if !isVirtualCatalogTable(name) {
+					return false
+				}
+				if strings.HasPrefix(name, "pg_catalog.") {
+					return true
+				}
+				_, shadowed := c.db.tables[name]
+				return !shadowed
+			}
+			if checkVirtual(s.query.Collection()) {
+				hasVirtual = true
+			}
+			for _, dep := range s.dependencies {
+				if checkVirtual(dep.name) {
+					hasVirtual = true
+					break
+				}
+			}
+			c.db.mu.RUnlock()
+			if hasVirtual {
+				s.virtualCatalog = true
+				if len(s.dependencies) == 0 {
+					s.dependencies = selectExecutablePhysicalDependencies(tree.Select)
+				}
+			}
+			if !s.query.RequiresCatalog() && !s.virtualCatalog {
 				if lockErr := rlockContext(ctx, &c.db.mu); lockErr != nil {
 					s.query.Release()
 					return nil, lockErr
