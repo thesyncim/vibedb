@@ -355,12 +355,37 @@ func TestFileStoreDirectIOUring(t *testing.T) {
 		!stats.DirectReads || !stats.DirectWrites {
 		t.Fatalf("direct io_uring stats = %+v", stats)
 	}
-	for row := range 64 {
-		key := fmt.Sprintf("ring:%02d", row)
-		value := fmt.Appendf(nil, `{"v":%d}`, row)
+	// Seed incompressible inline payloads exceeding a single 64 KiB leaf
+	// (and DirectPrimaryLeafMaxBytes) so the store promotes to a multi-leaf
+	// PagePrimaryCatalog and reopened PrefetchKeys / RangeRawBuffer actually
+	// read multiple uncached leaves through direct io_uring rather than hitting
+	// a single cached direct leaf.
+	const totalRows = 192
+	var lastValue string
+	var pad [440]byte
+	for row := range totalRows {
+		x := uint64(row)*2654435761 + 17
+		for j := range pad {
+			x = x*6364136223846793005 + 1442695040888963407
+			pad[j] = '!' + byte((x>>56)%90)
+			if pad[j] == '"' || pad[j] == '\\' {
+				pad[j] = 'a'
+			}
+		}
+		key := fmt.Sprintf("ring:%03d", row)
+		value := fmt.Appendf(nil, `{"p":"%s","v":%d}`, pad[:], row)
+		if row == totalRows-1 {
+			lastValue = string(value)
+		}
 		if _, err := collection.Put([]byte(key), value); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if got := collection.state.Load().root.PrimaryRoot.Kind; got != storeio.PagePrimaryCatalog {
+		t.Fatalf("direct io_uring seed stayed on %v, want PagePrimaryCatalog", got)
 	}
 	if err := collection.Close(); err != nil {
 		t.Fatal(err)
@@ -376,17 +401,18 @@ func TestFileStoreDirectIOUring(t *testing.T) {
 	}
 	defer reopened.Close()
 	keys := make([][]byte, 16)
-	for row := range keys {
-		keys[row] = fmt.Appendf(nil, "ring:%02d", row)
+	for i := range keys {
+		keys[i] = fmt.Appendf(nil, "ring:%03d", i*(totalRows/len(keys)))
 	}
-	if queued, err := reopened.PrefetchKeys(keys); err != nil || queued == 0 {
-		t.Fatalf("direct io_uring prefetch = (%d,%v)", queued, err)
+	if queued, err := reopened.PrefetchKeys(keys); err != nil || queued < 2 {
+		t.Fatalf("direct io_uring prefetch = (%d,%v), want >= 2 leaves", queued, err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for reopened.Stats().AsyncReadBatches == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if got, ok, err := reopened.AppendRaw(nil, []byte("ring:63")); err != nil || !ok || string(got) != `{"v":63}` {
+	lastKey := fmt.Appendf(nil, "ring:%03d", totalRows-1)
+	if got, ok, err := reopened.AppendRaw(nil, lastKey); err != nil || !ok || string(got) != lastValue {
 		t.Fatalf("direct io_uring read = (%q,%v,%v)", got, ok, err)
 	}
 	snapshot, err := reopened.Snapshot()
@@ -407,7 +433,7 @@ func TestFileStoreDirectIOUring(t *testing.T) {
 	// The primary graph's cursor reads leaves one at a time, so async batches
 	// of one are the expected shape; what this test proves is that the reads
 	// went through the direct io_uring path at all.
-	if rows != 64 || stats.AsyncReadBatches == 0 ||
+	if rows != totalRows || stats.AsyncReadBatches == 0 ||
 		stats.ReadBackend != BackendIOUring {
 		t.Fatalf("direct io_uring batch read = rows %d stats %+v", rows, stats)
 	}
