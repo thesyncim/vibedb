@@ -396,6 +396,7 @@ type devReplicaSplitSource struct {
 	LocalIndexes           []devReplicaSplitIndex                 `json:"local_indexes,omitempty"`
 	Template               devReplicaSplitTemplate                `json:"template"`
 	Replicas               []devReplicaSplitSourceReplica         `json:"replicas"`
+	DescendantRoots        string                                 `json:"descendant_roots,omitempty"`
 }
 
 type devReplicaSplitPlacement struct {
@@ -2421,6 +2422,12 @@ func devReplicaSplitSourceForCluster(cluster devClusterManifest) (devReplicaSpli
 			ChildRoot: filepath.Join(devMemberRoot(member), "split-children")})
 	}
 	sort.Slice(entry.Replicas, func(i, j int) bool { return entry.Replicas[i].Node < entry.Replicas[j].Node })
+	// Dynamic split children require the shared node log, and their own
+	// children nest beneath each child's member root. Only a node-log
+	// cluster may let the gateway derive those descendant sources.
+	if cluster.NodeLog {
+		entry.DescendantRoots = "nested"
+	}
 	return entry, nil
 }
 

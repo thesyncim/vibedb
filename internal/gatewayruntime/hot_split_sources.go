@@ -34,7 +34,15 @@ type persistedGatewaySplitSource struct {
 	LocalIndexes           []persistedGatewaySplitIndex           `json:"local_indexes,omitempty"`
 	Template               persistedGatewaySplitTemplate          `json:"template"`
 	Replicas               []persistedGatewaySplitReplica         `json:"replicas"`
+	// DescendantRoots opts a root source into catalog-derived descendant
+	// sources whose per-node child roots nest beneath this entry's child
+	// roots. Only an operator knows that every replica node runs the shared
+	// node-log lane the shard requires for dynamic children; absent refuses.
+	DescendantRoots string `json:"descendant_roots,omitempty"`
 }
+
+// gatewaySplitDescendantRootsNested is the only DescendantRoots value.
+const gatewaySplitDescendantRootsNested = "nested"
 
 type persistedGatewaySplitPlacement struct {
 	Format        uint16  `json:"format"`
@@ -77,6 +85,7 @@ type gatewaySplitSource struct {
 	Placement              sqldriver.ReplicatedPlacementProfile
 	Template               persistedGatewaySplitTemplate
 	Replicas               [gateway.ServingReplicaCount]gatewaySplitReplica
+	NestedDescendants      bool
 }
 
 type gatewaySplitReplica struct {
@@ -96,8 +105,9 @@ func openGatewaySplitSources(encoded []persistedGatewaySplitSource, endpoints []
 			ClusterID: entry.ClusterID, ClusterIncarnation: entry.ClusterIncarnation,
 			TopologyRecoveryEpoch: entry.TopologyRecoveryEpoch, ShardIncarnation: entry.ShardIncarnation, GroupID: entry.GroupID},
 			SchemaGeneration: entry.SchemaGeneration, RelationManifestDigest: entry.RelationManifestDigest,
-			Table: entry.Table, Template: entry.Template, SQL: entry.SQL, Placement: entry.Placement.open()}
-		if entry.ClusterID == ([16]byte{}) || entry.ClusterIncarnation == ([16]byte{}) ||
+			Table: entry.Table, Template: entry.Template, SQL: entry.SQL, Placement: entry.Placement.open(),
+			NestedDescendants: entry.DescendantRoots == gatewaySplitDescendantRootsNested}
+		if entry.DescendantRoots != "" && !source.NestedDescendants || entry.ClusterID == ([16]byte{}) || entry.ClusterIncarnation == ([16]byte{}) ||
 			entry.TopologyRecoveryEpoch == 0 || entry.ShardIncarnation == ([16]byte{}) || entry.GroupID == ([16]byte{}) ||
 			entry.SchemaGeneration == 0 || entry.RelationManifestDigest == ([32]byte{}) || entry.Table == "" ||
 			!validGatewaySplitTemplate(entry.Template) || len(entry.Replicas) != gateway.ServingReplicaCount {

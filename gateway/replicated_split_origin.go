@@ -1,6 +1,10 @@
 package gateway
 
-import "github.com/thesyncim/vibedb/internal/raftmember"
+import (
+	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftservice"
+)
 
 // ReplicatedSplitOrigin is a compact live-allocation checkpoint, not an
 // operation history. It survives terminal operation GC and identifies the
@@ -11,6 +15,57 @@ type ReplicatedSplitOrigin struct {
 	SchemaGeneration                     uint64
 	RelationManifestDigest               [32]byte
 	Child                                uint8
+	Creation                             ReplicatedSplitCreation
+}
+
+// ReplicatedSplitCreation is the child's state as published by the same
+// catalog CAS that created it: its initial range, its Command at that CAS, and
+// the replica-0 member its SQL binding was planned with. Later re-splits,
+// moves and schema changes advance the live descriptor, so only this record
+// lets a gateway recompute the child's immutable split-source preimage. Every
+// split origin carries one, immutable for the life of the allocation.
+type ReplicatedSplitCreation struct {
+	Range  distribution.KeyRange
+	Fence  raftservice.CommandFence
+	Member uint64
+}
+
+type persistedReplicatedSplitCreation struct {
+	RangeStart             [8]byte  `json:"range_start"`
+	RangeEnd               [8]byte  `json:"range_end"`
+	RangeEndMax            bool     `json:"range_end_max"`
+	ReplicaSetVersion      uint64   `json:"replica_set_version"`
+	ActivePolicyGeneration uint64   `json:"active_policy_generation"`
+	ProtectionEpoch        uint64   `json:"protection_epoch"`
+	OwnershipEpoch         uint64   `json:"ownership_epoch"`
+	SchemaGeneration       uint64   `json:"schema_generation"`
+	RelationManifestDigest [32]byte `json:"relation_manifest_digest"`
+	RoutingVersion         uint64   `json:"routing_version"`
+	RouteGeneration        uint64   `json:"route_generation"`
+	Member                 uint64   `json:"member"`
+}
+
+func persistReplicatedSplitCreation(creation ReplicatedSplitCreation) persistedReplicatedSplitCreation {
+	fence := creation.Fence
+	return persistedReplicatedSplitCreation{RangeStart: creation.Range.Start, RangeEnd: creation.Range.End.Point,
+		RangeEndMax: creation.Range.End.Max, ReplicaSetVersion: fence.ReplicaSetVersion,
+		ActivePolicyGeneration: fence.ActivePolicyGeneration, ProtectionEpoch: fence.ProtectionEpoch,
+		OwnershipEpoch: fence.OwnershipEpoch, SchemaGeneration: fence.SchemaGeneration,
+		RelationManifestDigest: fence.RelationManifestDigest, RoutingVersion: fence.RoutingVersion,
+		RouteGeneration: fence.RouteGeneration, Member: creation.Member}
+}
+
+func openReplicatedSplitCreation(creation persistedReplicatedSplitCreation) ReplicatedSplitCreation {
+	return ReplicatedSplitCreation{
+		Range: distribution.KeyRange{Start: creation.RangeStart,
+			End: distribution.KeyspaceEnd{Point: creation.RangeEnd, Max: creation.RangeEndMax}},
+		Fence: raftservice.CommandFence{ReplicaSetVersion: creation.ReplicaSetVersion,
+			ActivePolicyGeneration: creation.ActivePolicyGeneration, ProtectionEpoch: creation.ProtectionEpoch,
+			OwnershipEpoch: creation.OwnershipEpoch, SchemaGeneration: creation.SchemaGeneration,
+			RelationManifestDigest: creation.RelationManifestDigest, RoutingVersion: creation.RoutingVersion,
+			RouteGeneration: creation.RouteGeneration},
+		Member: creation.Member,
+	}
 }
 
 type persistedReplicatedSplitGroup struct {
@@ -22,14 +77,15 @@ type persistedReplicatedSplitGroup struct {
 }
 
 type persistedReplicatedSplitOrigin struct {
-	RootGroup              persistedReplicatedSplitGroup `json:"root_group"`
-	ParentGroup            persistedReplicatedSplitGroup `json:"parent_group"`
-	Operation              [32]byte                      `json:"operation"`
-	PlanDigest             [32]byte                      `json:"plan_digest"`
-	CutoverDigest          [32]byte                      `json:"cutover_digest"`
-	SchemaGeneration       uint64                        `json:"schema_generation"`
-	RelationManifestDigest [32]byte                      `json:"relation_manifest_digest"`
-	Child                  uint8                         `json:"child"`
+	RootGroup              persistedReplicatedSplitGroup    `json:"root_group"`
+	ParentGroup            persistedReplicatedSplitGroup    `json:"parent_group"`
+	Operation              [32]byte                         `json:"operation"`
+	PlanDigest             [32]byte                         `json:"plan_digest"`
+	CutoverDigest          [32]byte                         `json:"cutover_digest"`
+	SchemaGeneration       uint64                           `json:"schema_generation"`
+	RelationManifestDigest [32]byte                         `json:"relation_manifest_digest"`
+	Child                  uint8                            `json:"child"`
+	Creation               persistedReplicatedSplitCreation `json:"creation"`
 }
 
 func persistReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *persistedReplicatedSplitOrigin {
@@ -38,7 +94,8 @@ func persistReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *persistedRepli
 	}
 	return &persistedReplicatedSplitOrigin{RootGroup: persistedReplicatedSplitGroup(origin.RootGroup), ParentGroup: persistedReplicatedSplitGroup(origin.ParentGroup),
 		Operation: origin.Operation, PlanDigest: origin.PlanDigest, CutoverDigest: origin.CutoverDigest, SchemaGeneration: origin.SchemaGeneration,
-		RelationManifestDigest: origin.RelationManifestDigest, Child: origin.Child}
+		RelationManifestDigest: origin.RelationManifestDigest, Child: origin.Child,
+		Creation: persistReplicatedSplitCreation(origin.Creation)}
 }
 
 func openReplicatedSplitOrigin(origin *persistedReplicatedSplitOrigin) *ReplicatedSplitOrigin {
@@ -47,7 +104,8 @@ func openReplicatedSplitOrigin(origin *persistedReplicatedSplitOrigin) *Replicat
 	}
 	return &ReplicatedSplitOrigin{RootGroup: raftmember.GroupKey(origin.RootGroup), ParentGroup: raftmember.GroupKey(origin.ParentGroup),
 		Operation: origin.Operation, PlanDigest: origin.PlanDigest, CutoverDigest: origin.CutoverDigest, SchemaGeneration: origin.SchemaGeneration,
-		RelationManifestDigest: origin.RelationManifestDigest, Child: origin.Child}
+		RelationManifestDigest: origin.RelationManifestDigest, Child: origin.Child,
+		Creation: openReplicatedSplitCreation(origin.Creation)}
 }
 
 func cloneReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *ReplicatedSplitOrigin {
@@ -70,12 +128,24 @@ func validReplicatedSplitOrigin(origin *ReplicatedSplitOrigin, descriptor Replic
 		origin.RootGroup != descriptor.Group && origin.ParentGroup != descriptor.Group &&
 		origin.Operation != ([32]byte{}) && origin.PlanDigest != ([32]byte{}) && origin.CutoverDigest != ([32]byte{}) &&
 		origin.SchemaGeneration != 0 && origin.SchemaGeneration <= descriptor.Command.SchemaGeneration &&
-		origin.RelationManifestDigest != ([32]byte{}) && origin.Child < 3
+		origin.RelationManifestDigest != ([32]byte{}) && origin.Child < 3 &&
+		validReplicatedSplitCreation(origin, descriptor)
+}
+
+// A creation checkpoint is the child's own first Command, so it carries the
+// origin's schema generation and can only lag, never lead, the live fence.
+func validReplicatedSplitCreation(origin *ReplicatedSplitOrigin, descriptor ReplicatedShardDescriptor) bool {
+	creation := origin.Creation
+	return creation.Range.Valid() && creation.Member != 0 && creation.Fence.Valid() &&
+		creation.Fence.SchemaGeneration == origin.SchemaGeneration &&
+		!replicatedCommandFenceRegresses(creation.Fence, descriptor.Command)
 }
 
 func sameReplicatedSplitOrigin(left, right *ReplicatedSplitOrigin) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
+	// Creation is a comparable value, so the allocation-immutability checks
+	// that compare origins also forbid rewriting it.
 	return *left == *right
 }

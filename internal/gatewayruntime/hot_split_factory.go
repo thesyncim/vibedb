@@ -34,7 +34,11 @@ type gatewayHotSplitFactory struct {
 	sourceVersions map[gatewayHotSplitSourceKey]gatewaySplitSource
 	shards         []gateway.ReplicatedEndpoint
 	splitSnapshots []string
-	mu             sync.RWMutex
+	// operations is the catalog operation journal, bound once at startup.
+	// Descendant derivation needs it to prove a child's creating operation
+	// was collected; exact registered sources do not.
+	operations gatewayHotSplitOperationReader
+	mu         sync.RWMutex
 }
 
 type gatewayHotSplitSourceKey struct {
@@ -204,6 +208,12 @@ func (factory *gatewayHotSplitFactory) BuildHotSplitPlan(
 	if err != nil {
 		return nil, err
 	}
+	// Resolve before any allocation: admission is the last point a refusal is
+	// cheap, because prepare failures after admission retry forever.
+	configuration, err := factory.resolveSource(ctx, catalog, source)
+	if err != nil {
+		return nil, err
+	}
 	split, err := factory.allocateSplit(catalog, admission, work, source)
 	if err != nil {
 		return nil, err
@@ -225,16 +235,12 @@ func (factory *gatewayHotSplitFactory) BuildHotSplitPlan(
 			continue
 		}
 		target, buildErr := factory.buildChildTarget(
-			catalog, [32]byte(operation), child, descriptor, source, profile,
+			catalog, [32]byte(operation), child, descriptor, source, profile, configuration,
 		)
 		if buildErr != nil {
 			return nil, buildErr
 		}
 		targets = append(targets, target)
-	}
-	configuration, found := factory.sourceForDescriptor(source)
-	if !found {
-		return nil, hotshard.ErrInvalidPressureCut
 	}
 	plan, err := splitcontroller.NewPlan(catalog, split, partitioner, targets, splitcontroller.PlanSourceSchema{
 		SQL: configuration.SQL, Placement: configuration.Placement, LocalIndexes: configuration.LocalIndexes,
@@ -319,14 +325,12 @@ func (factory *gatewayHotSplitFactory) buildChildTarget(
 	descriptor autosplit.SplitChild,
 	source gateway.ReplicatedShardDescriptor,
 	profile gateway.ReplicatedTableProfile,
+	configuration gatewaySplitSource,
 ) (splitcontroller.ChildTarget, error) {
-	configuration, found := factory.sourceForDescriptor(source)
-	if !found || !gatewaySplitSourceMatches(configuration, source, profile) {
+	if factory == nil || !gatewaySplitSourceMatches(configuration, source, profile) {
 		return splitcontroller.ChildTarget{}, hotshard.ErrInvalidPressureCut
 	}
-	template := configuration.Template
-	groupID := gatewayHotSplitID("group", admission, child, 0)
-	shardIncarnation := gatewayHotSplitID("shard", admission, child, 0)
+	group := gatewayHotSplitChildGroup(source.Group, admission, child)
 	authority := sqldriver.ReplicatedAuthorityProfile{
 		ActivePolicyGeneration: source.Command.ActivePolicyGeneration,
 		ProtectionEpoch:        source.Command.ProtectionEpoch,
@@ -353,65 +357,24 @@ func (factory *gatewayHotSplitFactory) buildChildTarget(
 		if peerErr != nil || nativeErr != nil || controlErr != nil {
 			return splitcontroller.ChildTarget{}, errors.Join(hotshard.ErrInvalidPressureCut, peerErr, nativeErr, controlErr)
 		}
-		operationName := hex.EncodeToString(admission[:])
-		runtimeRoot := filepath.Join(localReplica.Root, operationName, "child-"+strconv.Itoa(int(child)))
-		storeID := gatewayHotSplitID("store", admission, child, uint8(index))
-		wal := raftstore.Identity{
-			ClusterID: source.Group.ClusterID, ClusterIncarnation: source.Group.ClusterIncarnation,
-			Distribution: string(source.Distribution), Shard: string(descriptor.Shard),
-			AllocationGeneration: uint64(descriptor.AllocationGeneration),
-			ShardIncarnation:     shardIncarnation, GroupID: groupID,
-			MemberID: sourceReplica.Member, StoreID: storeID,
+		identity, err := gatewayHotSplitChildReplicaIdentity(admission, child, uint8(index), group,
+			source.Distribution, descriptor.Shard, descriptor.AllocationGeneration, sourceReplica.Member,
+			authority, descriptor.Range, configuration)
+		if err != nil {
+			return splitcontroller.ChildTarget{}, err
 		}
-		binding, bindErr := raftmember.BindingForNewWAL(
-			wal, source.Group.TopologyRecoveryEpoch, authority,
-		)
-		if bindErr != nil {
-			return splitcontroller.ChildTarget{}, bindErr
-		}
-		local := sqldriver.ShardStoreIdentity{
-			Distribution: source.Distribution, Shard: descriptor.Shard,
-			AllocationGeneration: descriptor.AllocationGeneration,
-			LogID:                gatewayHotSplitID("log", admission, child, uint8(index)),
-		}
-		storages := make([]string, configuration.SQL.RelationCount)
-		for relation := range storages {
-			storages[relation] = gatewayHotSplitStorage("relation-"+strconv.Itoa(relation+1), admission, child, uint8(index))
-		}
-		base, baseErr := sqldriver.NewReplicatedChildShardStoreBundleIdentity(local, binding, configuration.SQL, storages)
-		if baseErr != nil {
-			return splitcontroller.ChildTarget{}, baseErr
-		}
-		apply, applyErr := sqldriver.NewReplicatedChildApplyIdentity(
-			base, gatewayHotSplitStorage("apply", admission, child, uint8(index)),
-			gatewayHotSplitStorage("capture", admission, child, uint8(index)),
-			sqldriver.ReplicatedApplyOptions{
-				MaxSessions: template.MaxSessions,
-				RetryWindow: template.RetryWindow,
-				TxnLimits:   template.TxnLimits,
-				Placement: sqldriver.ReplicatedPlacementProfile{
-					Format:        template.Format,
-					ShardKey:      template.ShardKey,
-					TupleVersion:  distribution.TupleVersion(template.TupleVersion),
-					MapperVersion: distribution.MapperVersion(template.MapperVersion),
-					Range:         descriptor.Range,
-				},
-			},
-		)
-		if applyErr != nil {
-			return splitcontroller.ChildTarget{}, applyErr
-		}
+		runtimeRoot := splitcontroller.SplitChildRuntimeRoot(localReplica.Root, admission, child)
 		replicas[index] = splitcontroller.ChildReplicaTarget{
-			Member: sourceReplica.Member, Node: sourceReplica.Node, StoreID: storeID,
+			Member: sourceReplica.Member, Node: sourceReplica.Node, StoreID: identity.StoreID,
 			// A child has a new WAL and mints its own first incarnation.
 			NodeIncarnation: 1,
 			Endpoint:        sourceReplica.Endpoint, NativeEndpoint: sourceReplica.NativeEndpoint,
-			ControlEndpoint: sourceReplica.ControlEndpoint, WAL: wal,
+			ControlEndpoint: sourceReplica.ControlEndpoint, WAL: identity.WAL,
 			PeerAddress: peerAddress, NativeAddress: nativeAddress, ControlAddress: controlAddress,
 			SnapshotAddress: localReplica.Snapshot,
 			WALPath:         filepath.Join(runtimeRoot, "child.wal"),
 			SQLPath:         filepath.Join(runtimeRoot, "stage.vdb"), RuntimeRoot: runtimeRoot,
-			SQL: base, Apply: apply,
+			SQL: identity.SQL, Apply: identity.Apply,
 			CertificateDigest: gatewayHotSplitDigest("certificate", admission, child, uint8(index)),
 		}
 	}
@@ -428,6 +391,80 @@ func (factory *gatewayHotSplitFactory) buildChildTarget(
 		WAL: replicas[0].WAL, TopologyRecoveryEpoch: source.Group.TopologyRecoveryEpoch,
 		Authority: authority, SQL: replicas[0].SQL.Clone(),
 	}, nil
+}
+
+// gatewayHotSplitChildGroup is the Raft group planned for one split child.
+func gatewayHotSplitChildGroup(parent raftmember.GroupKey, operation [32]byte, child uint8) raftmember.GroupKey {
+	return raftmember.GroupKey{ClusterID: parent.ClusterID, ClusterIncarnation: parent.ClusterIncarnation,
+		TopologyRecoveryEpoch: parent.TopologyRecoveryEpoch,
+		ShardIncarnation:      gatewayHotSplitID("shard", operation, child, 0),
+		GroupID:               gatewayHotSplitID("group", operation, child, 0)}
+}
+
+// gatewayHotSplitChildReplica is one child replica's replica-local identity.
+type gatewayHotSplitChildReplica struct {
+	StoreID [16]byte
+	WAL     raftstore.Identity
+	SQL     sqldriver.ReplicatedShardStoreIdentity
+	Apply   sqldriver.ReplicatedApplyIdentity
+}
+
+// gatewayHotSplitChildReplicaIdentity is a pure function of the operation,
+// the child's catalog coordinates, the planned member and authority, and the
+// parent source configuration. Planning and descendant-source derivation both
+// call it, so a derived source binds exactly the bytes the plan prepared.
+func gatewayHotSplitChildReplicaIdentity(
+	operation [32]byte, child, replica uint8, group raftmember.GroupKey,
+	distributionName distribution.DistributionName, shard distribution.ShardID,
+	allocation distribution.ShardAllocationGeneration, member uint64,
+	authority sqldriver.ReplicatedAuthorityProfile, childRange distribution.KeyRange,
+	configuration gatewaySplitSource,
+) (gatewayHotSplitChildReplica, error) {
+	template := configuration.Template
+	storeID := gatewayHotSplitID("store", operation, child, replica)
+	wal := raftstore.Identity{
+		ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
+		Distribution: string(distributionName), Shard: string(shard),
+		AllocationGeneration: uint64(allocation),
+		ShardIncarnation:     group.ShardIncarnation, GroupID: group.GroupID,
+		MemberID: member, StoreID: storeID,
+	}
+	binding, err := raftmember.BindingForNewWAL(wal, group.TopologyRecoveryEpoch, authority)
+	if err != nil {
+		return gatewayHotSplitChildReplica{}, err
+	}
+	local := sqldriver.ShardStoreIdentity{
+		Distribution: distributionName, Shard: shard, AllocationGeneration: allocation,
+		LogID: gatewayHotSplitID("log", operation, child, replica),
+	}
+	storages := make([]string, configuration.SQL.RelationCount)
+	for relation := range storages {
+		storages[relation] = gatewayHotSplitStorage("relation-"+strconv.Itoa(relation+1), operation, child, replica)
+	}
+	base, err := sqldriver.NewReplicatedChildShardStoreBundleIdentity(local, binding, configuration.SQL, storages)
+	if err != nil {
+		return gatewayHotSplitChildReplica{}, err
+	}
+	apply, err := sqldriver.NewReplicatedChildApplyIdentity(
+		base, gatewayHotSplitStorage("apply", operation, child, replica),
+		gatewayHotSplitStorage("capture", operation, child, replica),
+		sqldriver.ReplicatedApplyOptions{
+			MaxSessions: template.MaxSessions,
+			RetryWindow: template.RetryWindow,
+			TxnLimits:   template.TxnLimits,
+			Placement: sqldriver.ReplicatedPlacementProfile{
+				Format:        template.Format,
+				ShardKey:      template.ShardKey,
+				TupleVersion:  distribution.TupleVersion(template.TupleVersion),
+				MapperVersion: distribution.MapperVersion(template.MapperVersion),
+				Range:         childRange,
+			},
+		},
+	)
+	if err != nil {
+		return gatewayHotSplitChildReplica{}, err
+	}
+	return gatewayHotSplitChildReplica{StoreID: storeID, WAL: wal, SQL: base, Apply: apply}, nil
 }
 
 type gatewayChildPreparationClient interface {

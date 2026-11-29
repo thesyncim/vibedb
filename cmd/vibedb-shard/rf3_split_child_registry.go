@@ -3,17 +3,16 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"math"
 	"path/filepath"
-	"strconv"
 	"sync"
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
+	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -152,9 +151,7 @@ func (registry rf3ManifestSplitChildRegistry) childPaths(
 		child >= autosplit.MaxSplitChildren {
 		return rf3SplitChildPaths{}, errInvalidRF3Manifest
 	}
-	var encoded [64]byte
-	hex.Encode(encoded[:], operation[:])
-	root := filepath.Join(registry.Root, string(encoded[:]), "child-"+strconv.Itoa(int(child)))
+	root := splitcontroller.SplitChildRuntimeRoot(registry.Root, operation, child)
 	return rf3SplitChildPaths{
 		Root: root, Database: filepath.Join(root, "stage.vdb"), WAL: filepath.Join(root, "child.wal"),
 	}, nil

@@ -151,8 +151,15 @@ type Controller struct {
 	undo      [MaxReports]trackerEntry
 	undoCount uint16
 
+	// unsplittableWindows counts consumed evidence windows that recommended
+	// an unsplittable hot bucket, for observability only. A failed cut is
+	// retried byte-identically, so rollback restores undoUnsplittable.
+	unsplittableWindows uint64
+	undoUnsplittable    uint64
+
 	splitCandidates [MaxReports]topologyscheduler.SplitCandidate
 	splitGroups     [MaxReports]raftmember.GroupKey
+	splitSlots      [MaxReports]uint16
 	moveCandidates  [MaxReports]topologyscheduler.ReplicaMoveCandidate
 	moveGroups      [MaxReports]raftmember.GroupKey
 	splitWorkspace  topologyscheduler.Workspace
@@ -203,6 +210,22 @@ func Restore(policy Policy, checkpoint Checkpoint) (*Controller, error) {
 	return controller, nil
 }
 
+// Unsplittable reports how many tracked sources currently end in an
+// unsplittable streak and how many unsplittable windows this controller has
+// consumed. Both start from zero when a controller is rebuilt, which the
+// gateway runtime does on every catalog publication.
+func (c *Controller) Unsplittable() (sources uint16, windows uint64) {
+	if c == nil {
+		return 0, 0
+	}
+	for index := range c.entries {
+		if c.entries[index].used && c.entries[index].track.UnsplittableStreak() != 0 {
+			sources++
+		}
+	}
+	return sources, c.unsplittableWindows
+}
+
 func (c *Controller) Checkpoint() Checkpoint {
 	if c == nil {
 		return Checkpoint{}
@@ -235,7 +258,7 @@ func (c *Controller) Process(
 	if c.catalogGeneration != 0 && view.CatalogGeneration < c.catalogGeneration {
 		return Admission{}, ErrInvalidPressureCut
 	}
-	c.undoCount = 0
+	c.undoCount, c.undoUnsplittable = 0, c.unsplittableWindows
 	oldStamp, oldCount := c.stamp, c.count
 	splitCount, moveCount, err := c.consumeReports(catalog, view)
 	if err != nil {
@@ -247,6 +270,12 @@ func (c *Controller) Process(
 	if err != nil {
 		c.rollback(oldStamp, oldCount)
 		return Admission{}, errors.Join(err, ErrInvalidPressureCut)
+	}
+	// Only selected sources spend their qualification; a qualified source the
+	// scheduler declined in this cut keeps its evidence for a later cut. The
+	// slots were saved for undo when their windows were consumed.
+	for index := 0; index < int(decision.Count); index++ {
+		c.entries[c.splitSlots[decision.Ordinals[index]]].track.Admit(c.policy.Tracker)
 	}
 	if decision.Count != 0 {
 		// A catalog generation is one publication serial point. Recompute node
@@ -345,16 +374,31 @@ func (c *Controller) consumeReports(catalog *gateway.Snapshot, view View) (int, 
 			c.stamp++
 		}
 		entry.stamp = c.stamp
-		if entry.track.Observe(recommendation, c.policy.Tracker) {
+		previous := entry.track.Checkpoint()
+		if entry.track.Qualify(recommendation, c.policy.Tracker) {
 			c.splitCandidates[splitCount] = topologyscheduler.SplitCandidate{
 				CatalogGeneration: view.CatalogGeneration, Recommendation: recommendation,
 				MigrationBytes: report.MigrationBytes,
 			}
 			c.splitGroups[splitCount] = report.Group
+			c.splitSlots[splitCount] = uint16(slot)
 			splitCount++
 		}
+		unsplittable := recommendation.Kind == autosplit.RecommendationUnsplittableBucket
+		// Count a window once: a replayed or regressed window is not consumed.
+		consumed := previous.Source != recommendation.Source || previous.LastSequence < recommendation.WindowSequence
+		if unsplittable && consumed && c.unsplittableWindows != ^uint64(0) {
+			c.unsplittableWindows++
+		}
+		// Only a replica move can relieve an unsplittable hot bucket, but the
+		// bucket stays hot after the move is refused or lands on equally busy
+		// nodes. Nominate it at power-of-two streaks rather than every cut so
+		// a persistent celebrity key backs off instead of churning replicas.
+		// A streak past the tracker's width keeps renominating once every
+		// autosplit.UnsplittableStreakPeriod windows.
+		streak := entry.track.UnsplittableStreak()
 		if !c.policy.DisableMoves && recommendation.CurrentPressurePPM >= c.policy.MoveTriggerPressurePPM &&
-			report.Demand != (autosplit.CapacityVector{}) {
+			report.Demand != (autosplit.CapacityVector{}) && (!unsplittable || streak&(streak-1) == 0) {
 			c.moveCandidates[moveCount] = topologyscheduler.ReplicaMoveCandidate{
 				CatalogGeneration: view.CatalogGeneration, Source: recommendation.Source,
 				Demand: report.Demand, MigrationBytes: report.MigrationBytes,
@@ -471,6 +515,7 @@ func (c *Controller) rollback(stamp uint64, count uint16) {
 		}
 	}
 	c.stamp, c.count = stamp, count
+	c.unsplittableWindows = c.undoUnsplittable
 	c.undoCount = 0
 }
 

@@ -13,6 +13,29 @@ import (
 	"github.com/thesyncim/vibedb/pgwire"
 )
 
+func TestObservabilityExportsHotShardUnsplittableMetrics(t *testing.T) {
+	metrics := new(gatewayControllerMetrics)
+	metrics.observeHotShardUnsplittable(2, 5)
+	// A rebuilt controller reports from zero; the process counter keeps
+	// everything already reported while the gauge follows the latest cut.
+	metrics.observeHotShardUnsplittable(1, 3)
+	rec := httptest.NewRecorder()
+	NewObservabilityHandler(ObservabilitySource{
+		Controller: func() *gatewayControllerMetrics { return metrics },
+	}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		"# TYPE vibedb_hot_shard_unsplittable_sources gauge",
+		"vibedb_hot_shard_unsplittable_sources 1\n",
+		"# TYPE vibedb_hot_shard_unsplittable_windows_total counter",
+		"vibedb_hot_shard_unsplittable_windows_total 8\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, body)
+		}
+	}
+}
+
 func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 	alive := true
 	ready := true

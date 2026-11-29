@@ -54,7 +54,7 @@ func TestGatewayHotSplitFactoryFreezesPortableAndReplicaLocalIdentity(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	target, err := factory.buildChildTarget(catalog, [32]byte(operation), 1, descriptor, source, profile)
+	target, err := factory.buildChildTarget(catalog, [32]byte(operation), 1, descriptor, source, profile, gatewayHotSplitTestSource(t, factory, source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,6 +451,15 @@ func gatewayHotSplitFactoryForSources(sources map[raftmember.GroupKey]gatewaySpl
 		versions[gatewayHotSplitSourceVersionKey(source)] = source
 	}
 	return &gatewayHotSplitFactory{sourceVersions: versions}
+}
+
+func gatewayHotSplitTestSource(t testing.TB, factory *gatewayHotSplitFactory, descriptor gateway.ReplicatedShardDescriptor) gatewaySplitSource {
+	t.Helper()
+	source, found := factory.sourceForDescriptor(descriptor)
+	if !found {
+		t.Fatal("registered source missing")
+	}
+	return source
 }
 
 func gatewaySplitSourceFixture(t testing.TB, source gateway.ReplicatedShardDescriptor, profile gateway.ReplicatedTableProfile) gatewaySplitSource {
