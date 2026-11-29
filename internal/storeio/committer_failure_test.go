@@ -293,3 +293,152 @@ func TestCommitterWaitSettlesFailureCallbackWithoutBlockingAdmission(t *testing.
 		t.Fatalf("Close = %v, want %v", err, persistErr)
 	}
 }
+
+type mmapFailureDevice struct {
+	arena      []byte
+	bufferSize int
+	entered    chan struct{}
+	release    chan struct{}
+	err        error
+	closed     chan struct{}
+	closeOnce  sync.Once
+}
+
+func newMmapFailureDevice(t *testing.T, buffers, bufferSize int, err error) *mmapFailureDevice {
+	t.Helper()
+	arena, allocErr := allocateArena(buffers * bufferSize)
+	if allocErr != nil {
+		t.Fatalf("allocateArena: %v", allocErr)
+	}
+	return &mmapFailureDevice{
+		arena:      arena,
+		bufferSize: bufferSize,
+		entered:    make(chan struct{}),
+		release:    make(chan struct{}),
+		err:        err,
+		closed:     make(chan struct{}),
+	}
+}
+
+func (*mmapFailureDevice) Backend() Backend { return BackendPortable }
+
+func (d *mmapFailureDevice) Buffer(index int) ([]byte, error) {
+	start := index * d.bufferSize
+	return d.arena[start : start+d.bufferSize], nil
+}
+
+func (d *mmapFailureDevice) Commit(_ []Write, _ Write) error {
+	close(d.entered)
+	<-d.release
+	return d.err
+}
+
+func (d *mmapFailureDevice) Close() error {
+	var err error
+	d.closeOnce.Do(func() {
+		err = releaseArena(d.arena)
+		d.arena = nil
+		close(d.closed)
+	})
+	return err
+}
+
+// TestCommitterAsyncFailureKeepsMmapBuffersMappedUntilClose is a regression
+// test for a Linux/macOS SIGSEGV where an asynchronous commit failure caused
+// the persistence worker to exit and munmap Device staging buffers while the
+// producer still owned an in-flight Batch (e.g. calling SetInlineSuperblock).
+func TestCommitterAsyncFailureKeepsMmapBuffersMappedUntilClose(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "commit-mmap-failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	pageSize := os.Getpagesize()
+	persistErr := errors.New("injected async commit failure")
+	device := newMmapFailureDevice(t, 4, pageSize, persistErr)
+	committer, err := newCommitter(
+		file,
+		DeviceOptions{
+			Backend: BackendPortable, BufferCount: 4, BufferSize: pageSize,
+		},
+		CommitterOptions{
+			QueueSlots: 2, MaxPagesPerBatch: 1, GroupLimit: 1,
+		},
+		func(*os.File, DeviceOptions) (Device, error) {
+			return device, nil
+		},
+	)
+	if err != nil {
+		_ = device.Close()
+		t.Fatal(err)
+	}
+	if err := committer.InitializeRecovery(1, 0, 1); err != nil {
+		_ = committer.Close()
+		t.Fatal(err)
+	}
+
+	// Publish generation 2 asynchronously; the worker enters Commit and blocks.
+	publishTestGeneration(t, committer, 2, nil, 0, []byte("gen-2-root"))
+	select {
+	case <-device.entered:
+	case <-time.After(5 * time.Second):
+		close(device.release)
+		_ = committer.Close()
+		t.Fatal("worker did not enter Commit")
+	}
+
+	// Producer acquires an owned Batch for generation 3 before generation 2 fails.
+	owned, err := committer.Begin(0)
+	if err != nil {
+		close(device.release)
+		_ = committer.Close()
+		t.Fatalf("Begin(0): %v", err)
+	}
+
+	// Fail generation 2 in the background worker and wait for failure draining.
+	close(device.release)
+	if waitErr := committer.Wait(2); !errors.Is(waitErr, persistErr) {
+		_ = owned.Abort()
+		_ = committer.Close()
+		t.Fatalf("Wait(2) = %v, want %v", waitErr, persistErr)
+	}
+
+	// The Device arena must NOT be unmapped until Committer.Close is called.
+	select {
+	case <-device.closed:
+		t.Fatal("device.Close ran before Committer.Close while producer owned a Batch")
+	default:
+	}
+
+	// Formatting the owned Batch's inline superblock writes directly into the
+	// mmap'd root buffer; this previously SIGSEGV'd after worker exit.
+	if err := owned.SetInlineSuperblock(InlineSuperblock{
+		StoreID:    [16]byte{1, 2, 3, 4},
+		Generation: 3,
+		FileEnd:    uint64(4 * pageSize),
+		PageSize:   uint32(pageSize),
+		State: StateRoot{
+			StoreID:       [16]byte{1, 2, 3, 4},
+			Generation:    3,
+			PageSize:      uint32(pageSize),
+			MaxPageSize:   uint32(pageSize),
+			NextLogicalID: 1,
+		},
+	}); err != nil {
+		_ = owned.Abort()
+		_ = committer.Close()
+		t.Fatalf("SetInlineSuperblock on owned batch after async failure: %v", err)
+	}
+	if err := owned.Abort(); err != nil {
+		_ = committer.Close()
+		t.Fatalf("owned.Abort: %v", err)
+	}
+	if err := committer.Close(); !errors.Is(err, persistErr) {
+		t.Fatalf("Close = %v, want %v", err, persistErr)
+	}
+	select {
+	case <-device.closed:
+	default:
+		t.Fatal("device.Close did not run during Committer.Close")
+	}
+}
