@@ -28,6 +28,7 @@ const (
 	sourceFileDatabase
 	sourceRelationSpool
 	sourceFileFiltered
+	sourceFileColumnar
 )
 
 // A Source is the collection a compiled query runs over. Construct one with
@@ -94,7 +95,7 @@ func (s Source) subquerySource(outer, collection string) (Source, error) {
 		return FromDatabase(s.catalog, collection), nil
 	case sourceFileDatabase:
 		return FromFileDatabase(s.files, collection), nil
-	case sourceHeapSnapshot, sourceFileSnapshot, sourceSegment, sourceSnapshotOverlay, sourceFileFiltered:
+	case sourceHeapSnapshot, sourceFileSnapshot, sourceFileColumnar, sourceSegment, sourceSnapshotOverlay, sourceFileFiltered:
 		if collection == outer {
 			return s, nil
 		}
@@ -153,6 +154,33 @@ func FromSnapshot(s store.Snapshot) Source {
 // result cells survive snapshot close and page eviction.
 func FromFile(s *durable.Snapshot) Source {
 	return Source{kind: sourceFileSnapshot, file: s}
+}
+
+// ColumnarSchema describes the ordered column names of a "VCSB" columnar
+// durable collection so query execution can push down column projections
+// directly to ScanColumnarInto without probing the first leaf on every call.
+type ColumnarSchema struct {
+	Columns []string
+}
+
+// IndexOf returns the 0-based column ordinal for name, or -1 if absent.
+func (s *ColumnarSchema) IndexOf(name string) int {
+	if s == nil {
+		return -1
+	}
+	for i, c := range s.Columns {
+		if c == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// FromFileColumnar names a page-backed [durable.Snapshot] backed by "VCSB"
+// on-disk columnar leaves along with its known column layout. schema may be nil,
+// in which case execution discovers the schema from the first leaf.
+func FromFileColumnar(s *durable.Snapshot, schema *ColumnarSchema) Source {
+	return Source{kind: sourceFileColumnar, file: s, payload: unsafe.Pointer(schema)}
 }
 
 // FileRangeSource is one reusable native ordered-primary scan bound. Its lower
@@ -594,6 +622,12 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 			return err
 		}
 		return p.runFileInto(e, src.file, durable.DatabaseSnapshot{}, nil)
+	case sourceFileColumnar:
+		if err := rejectJoins(p, "FromFileColumnar"); err != nil {
+			return err
+		}
+		schema := (*ColumnarSchema)(src.payload)
+		return p.runFileColumnarSourceInto(e, src.file, schema)
 	case sourceFileRange:
 		if err := rejectJoins(p, "FromFileRange"); err != nil {
 			return err

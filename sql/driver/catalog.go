@@ -12,8 +12,10 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -125,6 +127,7 @@ type tableMeta struct {
 	ForeignKeys                []foreignKeyMeta      `json:"foreign_keys,omitempty"`
 	Storage                    string                `json:"storage,omitempty"`
 	Materialized               bool                  `json:"materialized,omitempty"`
+	Columnar                   bool                  `json:"columnar,omitempty"`
 	SealedRecoveryJournalBytes uint64                `json:"sealed_recovery_journal_bytes,omitempty"`
 	MaterializedView           *materializedViewMeta `json:"materialized_view,omitempty"`
 	Stats                      *TableStats           `json:"stats,omitempty"`
@@ -178,13 +181,15 @@ type indexMeta struct {
 const indexMethodTin = "tin"
 
 type table struct {
-	meta       *tableMeta
-	schema     *store.Schema
-	primary    vibejson.CompiledPointer
-	primaries  []vibejson.CompiledPointer
-	file       *os.File
-	collection *durable.Collection
-	conflicts  txConflictClock
+	meta           *tableMeta
+	schema         *store.Schema
+	primary        vibejson.CompiledPointer
+	primaries      []vibejson.CompiledPointer
+	file           *os.File
+	collection     *durable.Collection
+	conflicts      txConflictClock
+	columnarCols   []columnbatch.ColSpec
+	columnarSchema *query.ColumnarSchema
 }
 
 // transactionTableLayout is the immutable part of one table incarnation that
@@ -725,6 +730,9 @@ func openDatabaseWithShardStorePolicy(
 			}
 		}
 		t := &table{meta: meta, schema: schema, primary: primary, primaries: primaries}
+		if colErr := t.initColumnarLayout(); colErr != nil {
+			return nil, fmt.Errorf("vibedb: SQL catalog table %q columnar layout: %w", name, colErr)
+		}
 		if optionsErr := durable.ValidateOptions(durableOptions(t)); optionsErr != nil {
 			return nil, fmt.Errorf(
 				"vibedb: SQL catalog table %q durable definition: %w",
@@ -1237,6 +1245,9 @@ func durableOptions(t *table) durable.Options {
 		Durability:                 durable.DurabilitySync,
 		SealedRecoveryJournalBytes: t.meta.SealedRecoveryJournalBytes,
 		PortableSealedCapacity:     t.meta.SealedRecoveryJournalBytes != 0,
+	}
+	if t.meta != nil && t.meta.Columnar {
+		return options
 	}
 	for _, index := range t.meta.Indexes {
 		definition := store.IndexDefinition{
@@ -2200,6 +2211,8 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	if err == nil {
 		switch {
 		case len(documents) == 0:
+		case t.isColumnar():
+			err = putColumnarSeeds(t, collection, documents)
 		case len(documents) == 1:
 			_, err = collection.Put([]byte(documents[0].key), documents[0].document)
 		default:

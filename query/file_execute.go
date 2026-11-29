@@ -240,6 +240,9 @@ type fileWorkspace struct {
 	// goroutines have to outlive any one execution while holding nothing that
 	// points back at this workspace; see filePool.
 	pool *filePool
+
+	// columnar holds reusable scratch buffers for direct "VCSB" columnar scans.
+	columnar *fileColumnarScratch
 }
 
 // release drops storage retained by durable index planning and batch scanning.
@@ -255,6 +258,10 @@ func (w *fileWorkspace) release() {
 		w.small.work.Release()
 	}
 	w.small = nil
+	if w.columnar != nil {
+		w.columnar.release()
+		w.columnar = nil
+	}
 	w.index.Release()
 	w.skipFilter = durable.DataSkippingFilter{}
 	clear(w.skipPredicates[:])
@@ -498,7 +505,12 @@ type ExecStats struct {
 	IndexRecheckRows     uint64
 	CandidateRows        uint64
 	CandidateChunks      int
-	CoveringColumns      int
+	// CoveringColumns counts distinct typed columns reduced without admitting JSON.
+	CoveringColumns int
+	// ColumnarScan is true when execution streamed directly from "VCSB"
+	// on-disk columnar leaves without JSON materialization.
+	ColumnarScan          bool
+	ColumnarProjectedCols int
 	// DataSkippedRows/DataSkippedStripes are compact primary stripes rejected
 	// from persisted scalar min/max metadata before document reconstruction.
 	DataSkippedRows    uint64
@@ -661,6 +673,11 @@ func (p *plan) runFileInto(
 		return err
 	}
 	stats := ExecStats{Workers: n.workers, RowsTotal: snapshot.Len()}
+	if rangeSource == nil && len(p.joins) == 0 && len(p.marks) == 0 && snapshot.Len() > 0 {
+		if handled, colErr := p.tryRunFileColumnar(e, snapshot, nil, stats); handled {
+			return colErr
+		}
+	}
 	if rangeSource != nil && p.requiresSQLDomainScan() {
 		// A native primary range is an optimization hint over the complete
 		// snapshot, not a semantic source boundary. Runtime SQL operator

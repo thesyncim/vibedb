@@ -337,9 +337,10 @@ type conn struct {
 	// routing is the per-connection Router used by the cluster facade's write
 	// preflight. It is created on first placed write and stays nil for the
 	// default single-store path.
-	routing    *distribution.Router
-	seqSession connSeqSession
-	activeRole string
+	routing      *distribution.Router
+	seqSession   connSeqSession
+	activeRole   string
+	columnarSnap durable.Snapshot
 }
 
 var (

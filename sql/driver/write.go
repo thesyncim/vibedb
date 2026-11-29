@@ -677,6 +677,19 @@ func (d *database) createTableLockedContext(
 			return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", definition.Name, err)
 		}
 	}
+	columnar := false
+	if ct := statement.Tree().CreateTable; ct != nil && ct.AccessMethod != "" {
+		switch ct.AccessMethod {
+		case "columnar":
+			if d.checkpointGroup != nil {
+				return nil, errors.New("vibedb: USING columnar is not supported on replicated checkpoint-group tables")
+			}
+			columnar = true
+		case "heap", "document":
+		default:
+			return nil, fmt.Errorf("vibedb: unsupported table access method %q", ct.AccessMethod)
+		}
+	}
 	meta := &tableMeta{
 		PrimaryKey:  pointer,
 		PrimaryKeys: primaryKeysMeta,
@@ -684,6 +697,7 @@ func (d *database) createTableLockedContext(
 		Indexes:     uniqueIndexes,
 		Checks:      checkSQLs,
 		Storage:     storage,
+		Columnar:    columnar,
 	}
 	if ct := statement.Tree().CreateTable; ct != nil && len(ct.ForeignKeys) > 0 {
 		fks, fkErr := d.buildForeignKeysMetaLocked(definition.Name, meta, ct.ForeignKeys)
@@ -694,6 +708,9 @@ func (d *database) createTableLockedContext(
 	}
 	candidate := &table{
 		meta: meta, schema: definition.Schema, primary: primary, primaries: tablePrimaries,
+	}
+	if err := candidate.initColumnarLayout(); err != nil {
+		return nil, err
 	}
 	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
 		return nil, fmt.Errorf(
@@ -858,6 +875,10 @@ func (d *database) createIndexContext(
 			}
 			return nil, fmt.Errorf("%w: %q", ErrIndexExists, index.Name)
 		}
+	}
+	if t.isColumnar() {
+		defer d.mu.Unlock()
+		return d.createIndexLockedContext(ctx, statement)
 	}
 	if definition.Unique && t.collection != nil {
 		defer d.mu.Unlock()
@@ -1109,7 +1130,7 @@ func (d *database) createIndexLockedContext(
 			return nil, fmt.Errorf("%w: %q", ErrIndexExists, index.Name)
 		}
 	}
-	if t.collection != nil {
+	if t.collection != nil && !t.isColumnar() {
 		return nil, errors.New(
 			"vibedb: materialized CREATE INDEX reached the catalog-only path",
 		)
@@ -1285,8 +1306,8 @@ func (c *conn) insertLocked(
 			}
 			candidate := candidates[i]
 			var found bool
-			scratch, found, err = snapshot.AppendRaw(
-				scratch[:0], byteview.Bytes(candidate.key),
+			scratch, found, err = snapshotAppendRawForTable(
+				t, snapshot, scratch[:0], byteview.Bytes(candidate.key),
 			)
 			if err != nil {
 				return nil, err
@@ -1410,7 +1431,7 @@ func (c *conn) insertLocked(
 		return result{affected: int64(len(seeds))}, nil
 	}
 	if !tree.HasConflictAction() {
-		if err := c.rejectExistingSeeds(ctx, t.collection, seeds); err != nil {
+		if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
 			return nil, err
 		}
 	}
@@ -1418,7 +1439,7 @@ func (c *conn) insertLocked(
 		return nil, err
 	}
 	beforeGeneration := t.collection.Generation()
-	err = putSeedsAtomic(t.collection, seeds)
+	err = putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		t.conflicts.recordSeeds(seeds)
 	}
@@ -1566,7 +1587,7 @@ func (c *conn) insertSelectLocked(
 		c.insertSeen[key] = struct{}{}
 		if tree.OnConflictDoNothing && t.collection != nil {
 			var found bool
-			found, err = t.collection.ContainsKey(byteview.Bytes(key))
+			found, err = collectionContainsKeyForTable(t, byteview.Bytes(key))
 			if err != nil {
 				c.pointRaw = conflictScratch
 				return nil, err
@@ -1615,7 +1636,7 @@ func (c *conn) insertSelectLocked(
 	}
 	c.pointRaw = conflictScratch
 	if !tree.OnConflictDoNothing && t.collection != nil {
-		if err := c.rejectExistingSeeds(ctx, t.collection, seeds); err != nil {
+		if err := c.rejectExistingSeedsForTable(ctx, t, seeds); err != nil {
 			return nil, err
 		}
 	}
@@ -1658,7 +1679,7 @@ func (c *conn) insertSelectLocked(
 		return result{affected: int64(len(seeds))}, nil
 	}
 	beforeGeneration := t.collection.Generation()
-	err = putSeedsAtomic(t.collection, seeds)
+	err = putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		t.conflicts.recordSeeds(seeds)
 	}
@@ -1878,6 +1899,32 @@ func (c *conn) mutationReturningCoreContext(
 		return query.Cursor{}, err
 	}
 	return cursor, nil
+}
+
+func (c *conn) rejectExistingSeedsForTable(
+	ctx context.Context,
+	t *table,
+	seeds []seedDocument,
+) error {
+	if !t.isColumnar() {
+		return c.rejectExistingSeeds(ctx, t.collection, seeds)
+	}
+	cancellable := ctx.Done() != nil
+	for _, seed := range seeds {
+		if cancellable {
+			if err := contextCheckpoint(ctx); err != nil {
+				return err
+			}
+		}
+		found, err := hasColumnarKeyInCollection(t.collection, byteview.Bytes(seed.key))
+		if err != nil {
+			return err
+		}
+		if found {
+			return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, seed.key)
+		}
+	}
+	return nil
 }
 
 func (c *conn) rejectExistingSeeds(
@@ -2945,19 +2992,29 @@ func (c *conn) updateLockedReturning(
 	}
 	beforeGeneration := t.collection.Generation()
 	var mutationErr error
-	switch len(keys) {
-	case 0:
-	case 1:
-		_, mutationErr = t.collection.Put(byteview.Bytes(keys[0]), document)
-	default:
-		mutationErr = t.collection.Update(func(batch *durable.WriteBatch) error {
-			for _, key := range keys {
-				if err := batch.Put(byteview.Bytes(key), document); err != nil {
-					return err
+	if t.isColumnar() {
+		colKeys := make([][]byte, len(keys))
+		colDocs := make([][]byte, len(keys))
+		for i, key := range keys {
+			colKeys[i] = byteview.Bytes(key)
+			colDocs[i] = document
+		}
+		mutationErr = putColumnarDocs(t, colKeys, colDocs)
+	} else {
+		switch len(keys) {
+		case 0:
+		case 1:
+			_, mutationErr = t.collection.Put(byteview.Bytes(keys[0]), document)
+		default:
+			mutationErr = t.collection.Update(func(batch *durable.WriteBatch) error {
+				for _, key := range keys {
+					if err := batch.Put(byteview.Bytes(key), document); err != nil {
+						return err
+					}
 				}
-			}
-			return nil
-		})
+				return nil
+			})
+		}
 	}
 	if collectionMutationPublished(
 		t.collection, beforeGeneration, mutationErr,
@@ -3045,8 +3102,8 @@ func (c *conn) updateColumnsLockedReturning(
 				}
 			}
 			var found bool
-			scratch, found, err = snapshot.AppendRaw(
-				scratch[:0], byteview.Bytes(key),
+			scratch, found, err = snapshotAppendRawForTable(
+				t, snapshot, scratch[:0], byteview.Bytes(key),
 			)
 			if err != nil {
 				return nil, err
@@ -3131,7 +3188,7 @@ func (c *conn) updateColumnsLockedReturning(
 		return result{affected: int64(len(seeds))}, nil
 	}
 	beforeGeneration := t.collection.Generation()
-	mutationErr := putSeedsAtomic(t.collection, seeds)
+	mutationErr := putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(
 		t.collection, beforeGeneration, mutationErr,
 	) {
@@ -3204,26 +3261,7 @@ func (c *conn) deleteLockedReturning(
 		return result{affected: fkAffected}, nil
 	}
 	beforeGeneration := t.collection.Generation()
-	affected := len(keys)
-	var mutationErr error
-	switch len(keys) {
-	case 0:
-	case 1:
-		var deleted bool
-		deleted, mutationErr = t.collection.Delete(byteview.Bytes(keys[0]))
-		if !deleted {
-			affected = 0
-		}
-	default:
-		mutationErr = t.collection.Update(func(batch *durable.WriteBatch) error {
-			for _, key := range keys {
-				if err := batch.Delete(byteview.Bytes(key)); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-	}
+	affected, mutationErr := deleteKeysAtomicForTable(t, keys)
 	if collectionMutationPublished(
 		t.collection, beforeGeneration, mutationErr,
 	) {
@@ -3251,7 +3289,7 @@ func (c *conn) loadReturningDocuments(t *table, keys []string) error {
 	}
 	defer snapshot.Close()
 	for _, key := range keys {
-		raw, found, err := snapshot.AppendRaw(c.pointRaw[:0], byteview.Bytes(key))
+		raw, found, err := snapshotAppendRawForTable(t, snapshot, c.pointRaw[:0], byteview.Bytes(key))
 		if err != nil {
 			return err
 		}
@@ -3448,7 +3486,7 @@ func (c *conn) updateFromJoinLockedReturning(
 		return result{affected: int64(len(seeds))}, nil
 	}
 	beforeGeneration := t.collection.Generation()
-	mutationErr := putSeedsAtomic(t.collection, seeds)
+	mutationErr := putSeedsAtomicForTable(t, seeds)
 	if collectionMutationPublished(t.collection, beforeGeneration, mutationErr) {
 		t.conflicts.recordSeeds(seeds)
 	}
@@ -3522,7 +3560,11 @@ func (c *conn) matchingKeysLocked(
 				}
 			}
 			var found bool
-			scratch, found, err = t.collection.AppendRaw(scratch[:0], byteview.Bytes(key))
+			if t.isColumnar() {
+				found, err = hasColumnarKeyInCollection(t.collection, byteview.Bytes(key))
+			} else {
+				scratch, found, err = t.collection.AppendRaw(scratch[:0], byteview.Bytes(key))
+			}
 			if err != nil {
 				c.pointRaw = scratch
 				return nil, err
@@ -3589,7 +3631,7 @@ func (c *conn) matchingKeysLocked(
 		return nil, err
 	}
 	defer snapshot.Close()
-	if err := snapshot.RangeRaw(func(key, document []byte) error {
+	if err := rangeTableSnapshotRaw(t, snapshot, limits.MaxKeyBytes, func(key, document []byte) error {
 		return filter.Add(key, document)
 	}); err != nil {
 		return nil, err

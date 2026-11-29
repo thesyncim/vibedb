@@ -276,7 +276,7 @@ func computeTableStats(
 	var rowCount uint64
 	if snapshot != nil {
 		var seen [2]uint64
-		err := snapshot.RangeRaw(func(_, doc []byte) error {
+		observeDoc := func(doc []byte) error {
 			if rowCount&1023 == 0 {
 				if err := contextCheckpoint(ctx); err != nil {
 					return err
@@ -302,7 +302,15 @@ func computeTableStats(
 			}
 			rowCount++
 			return nil
-		})
+		}
+		var err error
+		if meta != nil && meta.Columnar {
+			err = scanColumnarSnapshotDocs(snapshot, observeDoc)
+		} else {
+			err = snapshot.RangeRaw(func(_, doc []byte) error {
+				return observeDoc(doc)
+			})
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -408,6 +408,14 @@ func (p *Parser) parseCreateTable() error {
 			return err
 		}
 	}
+	if p.atKeyword(kwUsing) {
+		p.advance() // USING
+		method, err := p.parseAliasName("a table access method")
+		if err != nil {
+			return err
+		}
+		p.tbl.AccessMethod = strings.ToLower(method)
+	}
 	if err := p.expectEnd(); err != nil {
 		return err
 	}

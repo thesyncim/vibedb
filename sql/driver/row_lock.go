@@ -620,7 +620,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 					return nil, err
 				}
 			} else {
-				finalSource, err = s.conn.pointSnapshotSource(ctx, snap, lockedPKs)
+				finalSource, err = s.conn.pointSnapshotSource(ctx, t, snap, lockedPKs)
 				if err != nil {
 					_ = snap.Close()
 					return nil, err
@@ -719,7 +719,7 @@ func (c *conn) materializeTransactionLockedJoinSource(
 			}
 			restrict := dependency.name == lockTable
 			if state.snapshot != nil {
-				if err := state.snapshot.RangeRaw(func(key, document []byte) error {
+				if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
@@ -781,6 +781,8 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 			return err
 		}
 		snaps := make([]*durable.Snapshot, 0, len(dependencies))
+		tables := make([]*table, 0, len(dependencies))
+		maxKeys := make([]int, 0, len(dependencies))
 		names := make([]string, 0, len(dependencies))
 		for _, dep := range dependencies {
 			t, ok := c.db.tables[dep.name]
@@ -800,6 +802,8 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 				return err
 			}
 			snaps = append(snaps, snap)
+			tables = append(tables, t)
+			maxKeys = append(maxKeys, t.collection.MaxKeyBytes())
 			names = append(names, dep.name)
 		}
 		c.db.mu.RUnlock()
@@ -813,7 +817,7 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 		for i, snap := range snaps {
 			name := names[i]
 			restrict := allowed != nil && name == lockTable
-			if err := snap.RangeRaw(func(key, document []byte) error {
+			if err := rangeTableSnapshotRaw(tables[i], snap, maxKeys[i], func(key, document []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -834,6 +838,7 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 
 func (c *conn) pointSnapshotSource(
 	ctx context.Context,
+	t *table,
 	snap *durable.Snapshot,
 	keys []string,
 ) (query.Source, error) {
@@ -847,7 +852,7 @@ func (c *conn) pointSnapshotSource(
 		}
 		var found bool
 		var err error
-		document, found, err = snap.AppendRaw(document[:0], []byte(key))
+		document, found, err = snapshotAppendRawForTable(t, snap, document[:0], []byte(key))
 		if err != nil {
 			c.pointRaw = document
 			c.pointDocs.Reset()
