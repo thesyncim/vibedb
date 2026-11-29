@@ -60,6 +60,7 @@ func OpenPreparedNodeApply(
 	if _, err := database.RequireReplicatedShardStore(expectedSQL); err != nil {
 		return nil, sqldriver.ReplicatedApplyIdentity{}, err
 	}
+	options.WALBacked = true
 	return database.OpenReplicatedApply(expectedSQL, bootstrap, options)
 }
 
@@ -158,6 +159,7 @@ func openBoundNodeSQLWithApply(
 func replicatedApplyOptions(expected sqldriver.ReplicatedApplyIdentity) sqldriver.ReplicatedApplyOptions {
 	return sqldriver.ReplicatedApplyOptions{
 		MaxSessions: expected.MaxSessions, RetryWindow: expected.RetryWindow,
+		WALBacked: true,
 		TxnLimits: expected.TxnLimits, Placement: expected.Placement,
 		RequestLedgerCapacityBytes:       expected.RequestLedgerCapacityBytes,
 		RequestLedgerCleanupReserveBytes: expected.RequestLedgerCleanupReserveBytes,

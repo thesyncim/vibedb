@@ -405,10 +405,11 @@ func (l *TxnLog) ValidateCollections(members []NamedCollection) error {
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
 	walBacked := l.checkpointGroup != nil && l.checkpointGroup.walBacked
-	return l.validateCollectionsForModeLocked(ordered, walBacked)
+	adopt := l.checkpointGroup != nil && l.checkpointGroup.opts.WALBackedAdoptExisting
+	return l.validateCollectionsForModeLocked(ordered, walBacked, adopt)
 }
 
-func (l *TxnLog) validateCollectionsForMode(members []NamedCollection, walBacked bool) error {
+func (l *TxnLog) validateCollectionsForMode(members []NamedCollection, walBacked, adoptExisting bool) error {
 	ordered, err := validateTxnMembers(members)
 	if err != nil {
 		return err
@@ -421,7 +422,7 @@ func (l *TxnLog) validateCollectionsForMode(members []NamedCollection, walBacked
 	}
 	l.commitMu.Lock()
 	defer l.commitMu.Unlock()
-	return l.validateCollectionsForModeLocked(ordered, walBacked)
+	return l.validateCollectionsForModeLocked(ordered, walBacked, adoptExisting)
 }
 
 // validateCollectionsLocked performs ValidateCollections' live-handle and
@@ -430,10 +431,11 @@ func (l *TxnLog) validateCollectionsForMode(members []NamedCollection, walBacked
 // definite invalid-member refusal cannot brick all later commits.
 func (l *TxnLog) validateCollectionsLocked(ordered []NamedCollection) error {
 	walBacked := l.checkpointGroup != nil && l.checkpointGroup.walBacked
-	return l.validateCollectionsForModeLocked(ordered, walBacked)
+	adopt := l.checkpointGroup != nil && l.checkpointGroup.opts.WALBackedAdoptExisting
+	return l.validateCollectionsForModeLocked(ordered, walBacked, adopt)
 }
 
-func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, walBacked bool) error {
+func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, walBacked, adoptExisting bool) error {
 	if l.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, l.poison)
 	}
@@ -479,7 +481,11 @@ func (l *TxnLog) validateCollectionsForModeLocked(ordered []NamedCollection, wal
 			return fmt.Errorf("vibedb: collection %q persistence: %w", name, failure)
 		}
 		if walBacked {
-			if !walBackedCheckpointLaneSupported(collection) {
+			if adoptExisting {
+				if !walBackedAdoptableMember(collection) {
+					return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
+				}
+			} else if !walBackedCheckpointLaneSupported(collection) {
 				return fmt.Errorf("%w: %s", ErrDatabaseTransactionUnsupportedLane, name)
 			}
 		} else if !databaseTxnLaneSupported(collection) {
@@ -735,6 +741,12 @@ func (b *DatabaseBatch) CollectionHandle(collection *Collection) (*WriteBatch, e
 //
 // limits is fail-closed at its zero value for K ≥ 2: UpdateCollections never
 // substitutes package defaults.
+var txnBatchWorkspacePool = sync.Pool{
+	New: func() any {
+		return &checkpointGroupBatchWorkspace{}
+	},
+}
+
 func UpdateCollections(
 	log *TxnLog,
 	members []NamedCollection,
@@ -758,30 +770,22 @@ func UpdateCollections(
 		return err
 	}
 
-	batch := &DatabaseBatch{
-		byName:  make(map[string]*WriteBatch, len(ordered)),
-		members: ordered,
+	ws := txnBatchWorkspacePool.Get().(*checkpointGroupBatchWorkspace)
+	batch, err := ws.prepare(ordered)
+	if err != nil {
+		txnBatchWorkspacePool.Put(ws)
+		return err
 	}
-	batches := make([]*WriteBatch, len(ordered))
-	batch.batches = batches
-	batch.owner = batch
-	for i, member := range ordered {
-		initialDocuments := member.BatchDocumentsHint
-		if initialDocuments == 0 {
-			initialDocuments = member.Collection.options.MaxBatchDocuments
-		}
-		wb := newOwnedWriteBatch(member.Collection, initialDocuments)
-		batches[i] = wb
-		batch.byName[member.Name] = wb
-	}
-	defer closeDurableWriteBatches(batches)
-	defer closeDatabaseBatch(batch)
+	defer func() {
+		ws.release()
+		txnBatchWorkspacePool.Put(ws)
+	}()
 
 	if err := fn(batch); err != nil {
 		return err
 	}
 
-	dirty := make([]NamedCollection, 0, len(ordered))
+	dirty := ws.dirty[:0]
 	var totalDocs int
 	var totalBytes int64
 	for _, member := range ordered {
@@ -793,6 +797,7 @@ func UpdateCollections(
 		totalDocs += wb.Len()
 		totalBytes += int64(len(wb.keys) + len(wb.values))
 	}
+	ws.dirty = dirty
 	if len(dirty) == 0 {
 		return nil
 	}

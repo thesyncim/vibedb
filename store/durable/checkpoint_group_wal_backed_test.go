@@ -1194,3 +1194,94 @@ func TestCheckpointGroupWALBackedUnsupportedOpsAndOpenValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckpointGroupWALBackedAdoptActivationCrashSeam(t *testing.T) {
+	dir := t.TempDir()
+	syncOpts := Options{Durability: DurabilitySync, OpaqueValues: true}
+	sysPath := filepath.Join(dir, "system.vjc")
+	sysFile, err := os.OpenFile(sysPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatalf("create system.vjc: %v", err)
+	}
+	sysColl, err := Create(sysFile, syncOpts)
+	if err != nil {
+		_ = sysFile.Close()
+		t.Fatalf("Create(system): %v", err)
+	}
+	journalPath := RecoveryJournalPath(sysPath)
+	beforeInfo, err := os.Stat(journalPath)
+	if err != nil || beforeInfo.Size() == 0 {
+		t.Fatalf("expected non-empty .rjournal before adoption, got info=%v err=%v", beforeInfo, err)
+	}
+	savedJournalBytes, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatalf("read initial .rjournal: %v", err)
+	}
+	log, err := NewTxnLog(dir, TxnLogOptions{})
+	if err != nil {
+		t.Fatalf("NewTxnLog: %v", err)
+	}
+	group, err := NewCheckpointGroup(log, []NamedCollection{
+		{Name: "system", Collection: sysColl},
+	}, CheckpointGroupOptions{
+		WALBacked:              true,
+		WALBackedAdoptExisting: true,
+	})
+	if err != nil {
+		t.Fatalf("NewCheckpointGroup(WALBackedAdoptExisting): %v", err)
+	}
+	afterInfo, err := os.Stat(journalPath)
+	if err != nil || afterInfo.Size() != 0 {
+		t.Fatalf("expected truncated 0-byte .rjournal after adoption, got info=%v err=%v", afterInfo, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, txnMarkerFilename)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected unused txn.vtm removed after adoption, got %v", statErr)
+	}
+	if err := group.Close(); err != nil {
+		t.Fatalf("group.Close: %v", err)
+	}
+	_ = log.Close()
+	_ = sysColl.Close()
+	_ = sysFile.Close()
+
+	// Simulate crash right after checkpoint.roots Publish and before .rjournal
+	// truncation and unused txn.vtm removal.
+	if err := os.WriteFile(journalPath, savedJournalBytes, 0o600); err != nil {
+		t.Fatalf("restore .rjournal: %v", err)
+	}
+	emptyMarker, err := storeio.CreateTxnMarker(filepath.Join(dir, txnMarkerFilename), storeio.TxnMarkerOptions{})
+	if err != nil {
+		t.Fatalf("create empty txn.vtm: %v", err)
+	}
+	if err := emptyMarker.Close(); err != nil {
+		t.Fatalf("close empty txn.vtm: %v", err)
+	}
+
+	reopenFile, err := os.OpenFile(sysPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("reopen system.vjc: %v", err)
+	}
+	colls, reopenedLog, reopenedGroup, err := OpenCollectionsWithCheckpointGroup(
+		dir, TxnLogOptions{},
+		[]TransactionCollectionOpen{{File: reopenFile, Options: syncOpts}},
+		[]string{"system"},
+		CheckpointGroupOptions{},
+	)
+	if err != nil {
+		_ = reopenFile.Close()
+		t.Fatalf("OpenCollectionsWithCheckpointGroup after post-Publish crash seam: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, txnMarkerFilename)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("reopen did not remove leftover empty txn.vtm: %v", statErr)
+	}
+	reclaimedInfo, err := os.Stat(journalPath)
+	if err != nil || reclaimedInfo.Size() != 0 {
+		t.Fatalf("reopen did not truncate leftover .rjournal: info=%v err=%v", reclaimedInfo, err)
+	}
+	_ = reopenedGroup.Close()
+	_ = reopenedLog.Close()
+	for _, c := range colls {
+		_ = c.Close()
+	}
+	_ = reopenFile.Close()
+}

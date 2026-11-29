@@ -91,13 +91,17 @@ func (g *CheckpointGroup) ObserveMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if g.walBacked {
+	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return ErrCheckpointMembershipTransition
+	}
+	sourceCert := g.certificateLocked()
+	if g.walBacked {
+		sourceCert = g.walBackedCertificateLocked()
 	}
 	record, err := openCheckpointMembershipCertificate(g.log)
 	if err != nil || checkpointMembershipWitness(record) != witness ||
 		record.authorization != authorization ||
-		record.source != checkpointMembershipSourceDigest(g.certificateLocked()) {
+		record.source != checkpointMembershipSourceDigest(sourceCert) {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
 	return g.ensureMembershipDurableLocked(record)
@@ -117,10 +121,16 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	if g == nil || authorization == ([sha256.Size]byte{}) {
 		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
 	}
-	if g.walBacked {
+	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
 	}
-	ordered, err := checkpointGroupMembers(target)
+	var ordered []checkpointGroupMember
+	var err error
+	if g.walBacked {
+		ordered, err = checkpointGroupMembersForWALBackedAdopt(target)
+	} else {
+		ordered, err = checkpointGroupMembers(target)
+	}
 	if err != nil || len(ordered) > checkpointMembershipMaxMembers {
 		return CheckpointMembershipWitness{}, errors.Join(ErrCheckpointMembershipTransition, err)
 	}
@@ -129,13 +139,23 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return CheckpointMembershipWitness{}, err
 	}
-	if g.sequence >= math.MaxUint64-1 || g.markerEpoch == math.MaxUint64 {
+	if g.walBacked {
+		if g.rootVectorSequence >= math.MaxUint64-2 {
+			return CheckpointMembershipWitness{}, ErrCheckpointGroupSequence
+		}
+	} else if g.sequence >= math.MaxUint64-1 || g.markerEpoch == math.MaxUint64 {
 		return CheckpointMembershipWitness{}, ErrCheckpointGroupSequence
+	}
+	currentCert := func() checkpointGroupCertificate {
+		if g.walBacked {
+			return g.walBackedCertificateLocked()
+		}
+		return g.certificateLocked()
 	}
 	order := checkpointMembershipLockOrder(ordered)
 	lockCheckpointMembershipCollections(order)
 	fast, fastErr := buildCheckpointMembershipCertificate(
-		g, g.certificateLocked(), ordered, authorization,
+		g, currentCert(), ordered, authorization,
 	)
 	if fastErr == nil {
 		if prior, openErr := openCheckpointMembershipCertificate(g.log); openErr == nil &&
@@ -149,17 +169,23 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 		}
 	}
 	unlockCheckpointMembershipCollections(order)
-	if err := g.checkpointLocked(); err != nil {
-		return CheckpointMembershipWitness{}, err
-	}
-	// An empty marker is essential: after a catalog-selected target reopen there
-	// must be no retained decision whose participants name the old stores.
-	if err := g.recycleMarkerLocked(); err != nil {
-		return CheckpointMembershipWitness{}, err
+	if g.walBacked {
+		if err := g.checkpointWALBackedLocked(); err != nil {
+			return CheckpointMembershipWitness{}, err
+		}
+	} else {
+		if err := g.checkpointLocked(); err != nil {
+			return CheckpointMembershipWitness{}, err
+		}
+		// An empty marker is essential: after a catalog-selected target reopen there
+		// must be no retained decision whose participants name the old stores.
+		if err := g.recycleMarkerLocked(); err != nil {
+			return CheckpointMembershipWitness{}, err
+		}
 	}
 	lockCheckpointMembershipCollections(order)
 	defer unlockCheckpointMembershipCollections(order)
-	cert := g.certificateLocked()
+	cert := currentCert()
 	record, err := buildCheckpointMembershipCertificate(g, cert, ordered, authorization)
 	if err != nil {
 		return CheckpointMembershipWitness{}, err
@@ -211,10 +237,13 @@ func buildCheckpointMembershipCertificate(
 		members:       make([]checkpointMembershipMember, len(target)),
 	}
 	for i, member := range target {
+		journalInvalid := member.collection == nil ||
+			(member.collection.journal == nil && !(owner != nil && owner.walBacked && owner.opts.WALBackedAdoptExisting)) ||
+			(member.collection.journal != nil && member.collection.journal.Cursor() != 0)
 		if member.collection == nil || member.collection.file == nil ||
 			member.collection.closed || member.collection.Generation() == 0 ||
 			member.collection.Generation() != member.collection.DurableGeneration() ||
-			member.collection.journal == nil || member.collection.journal.Cursor() != 0 ||
+			journalInvalid ||
 			(member.collection.checkpointGroup.Load() != nil &&
 				member.collection.checkpointGroup.Load() != owner) ||
 			member.collection.checkpointGroupRetired.Load() {

@@ -2729,10 +2729,26 @@ func (m *Machine) persistTransitionRows(
 		}
 		m.captureBuffer = captureRecord
 	}
-	stateEnvelope, err := AppendState(nil, next)
+	var stateEnvelope []byte
+	if next.ConfState != nil && next.ConfState == m.cachedConfState && len(m.cachedConfBytes) > 0 {
+		if err := validateStateStructure(next); err != nil {
+			return err
+		}
+		if err := validateStateRecord(next); err != nil {
+			return err
+		}
+		stateEnvelope, err = appendStateWithConf(m.stateEncodeBuf[:0], next, m.cachedConfBytes)
+	} else {
+		stateEnvelope, err = AppendState(m.stateEncodeBuf[:0], next)
+		if err == nil && next.ConfState != nil {
+			m.cachedConfState = next.ConfState
+			m.cachedConfBytes = appendConfStateDeterministic(m.cachedConfBytes[:0], next.ConfState)
+		}
+	}
 	if err != nil {
 		return err
 	}
+	m.stateEncodeBuf = stateEnvelope
 	if err := m.checkTransitionCapacityWithStateBytes(
 		len(stateEnvelope), changes, plan, len(captureRecord), transactionRows,
 	); err != nil {

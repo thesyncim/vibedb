@@ -329,6 +329,9 @@ func prepareStoreSegment(
 	// bounded. The allocation gate and measured provenance live in
 	// TestStoreCollectionReplaceAllocation and docs/performance.md.
 	entryCap := storeReplacementEntries(old, replaceSlot, replaceBytes)
+	if entryCap == 0 && old == nil && replaceBytes > 0 {
+		entryCap = min(replaceBytes+2, max(16, replaceBytes/3+4))
+	}
 	if !options.ShapeTapes || old == nil {
 		if entryCap != 0 {
 			docs.entryChunk = make([]vibejson.IndexEntry, 0, entryCap)

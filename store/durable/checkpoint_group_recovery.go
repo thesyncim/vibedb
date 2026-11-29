@@ -155,9 +155,27 @@ func openCollectionsWithCheckpointGroup(
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
-	defer releaseNamespace()
+	namespaceReleased := false
+	defer func() {
+		if !namespaceReleased {
+			releaseNamespace()
+		}
+	}()
 	certificateFile, certificate, err := openCheckpointGroupCertificate(log)
 	if errors.Is(err, os.ErrNotExist) {
+		if seedPendingMember == "" && !snapshotTarget {
+			if _, rvErr := log.root.Lstat(ExactRootVectorFilename); rvErr == nil {
+				releaseNamespace()
+				namespaceReleased = true
+				_ = log.Close()
+				walOpts := options
+				walOpts.WALBacked = true
+				walOpts.WALBackedAdoptExisting = true
+				return openCollectionsWithWALBackedCheckpointGroupWithMembership(
+					dir, txnOptions, requests, names, walOpts, membershipAuthority,
+				)
+			}
+		}
 		if cleanErr := validateMissingCheckpointGroupActivation(
 			log, requests, names, seedPendingMember, snapshotTarget,
 		); cleanErr != nil {

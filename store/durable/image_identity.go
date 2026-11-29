@@ -20,7 +20,7 @@ type ImageIdentity struct {
 // DurableImageIdentity returns the exact current image only when its complete
 // reader-visible generation is crash safe. It performs no file I/O or scan.
 func (c *Collection) DurableImageIdentity() (ImageIdentity, bool) {
-	if c == nil || c.committer == nil || !c.synchronous() {
+	if c == nil || c.committer == nil || !c.HasSynchronousDurability() {
 		return ImageIdentity{}, false
 	}
 	c.visibilityMu.Lock()

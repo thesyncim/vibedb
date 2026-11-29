@@ -759,6 +759,7 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 func prepareRF3ApplyOptions(input prepareRF3Apply) (sqldriver.ReplicatedApplyOptions, error) {
 	result := sqldriver.ReplicatedApplyOptions{
 		MaxSessions: input.MaxSessions, RetryWindow: input.RetryWindow,
+		WALBacked: true,
 		TxnLimits: durable.TxnLimits{
 			MaxCollections: input.MaxCollections, MaxDocuments: input.MaxDocuments,
 			MaxBytes: input.MaxBytes,

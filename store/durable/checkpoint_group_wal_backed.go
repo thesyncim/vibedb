@@ -53,9 +53,45 @@ func (c *Collection) walBackedCheckpointGroup() bool {
 }
 
 func walBackedCheckpointLaneSupported(c *Collection) bool {
-	return c != nil && c.buffered() && !c.options.RecoveryJournal &&
-		!c.journalEnabled() && c.journalID == ([16]byte{}) &&
-		c.options.SealedRecoveryJournalBytes == 0
+	return walBackedCheckpointLaneSupportedMode(c, false)
+}
+
+func walBackedCheckpointLaneSupportedMode(c *Collection, adoptExisting bool) bool {
+	if c == nil || !c.buffered() || c.options.RecoveryJournal || c.journalEnabled() {
+		return false
+	}
+	if !adoptExisting && (c.journalID != ([16]byte{}) || c.options.SealedRecoveryJournalBytes != 0) {
+		return false
+	}
+	return true
+}
+
+func walBackedAdoptableMember(c *Collection) bool {
+	if c == nil || c.closed || c.file == nil {
+		return false
+	}
+	return c.buffered() || databaseTxnLaneSupported(c)
+}
+
+func adoptCollectionForWALBackedLocked(c *Collection) error {
+	if c.journal != nil {
+		if err := c.journal.Close(); err != nil {
+			return err
+		}
+		c.journal = nil
+	}
+	if c.file != nil {
+		journalPath := RecoveryJournalPath(c.file.Name())
+		// Truncate to zero bytes to reclaim all preallocated .rjournal disk
+		// blocks while keeping the sidecar path present for callers that manage
+		// sidecar paths alongside primary .vjc files.
+		if err := os.Truncate(journalPath, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	c.options.Durability = DurabilityBufferedVisible
+	c.options.RecoveryJournal = false
+	return nil
 }
 
 func walBackedCut(groupID, lineage [sha256.Size]byte, applied uint64) RootVectorCut {
@@ -156,14 +192,21 @@ func newWALBackedCheckpointGroup(
 			ErrCheckpointGroupSequence,
 		)
 	}
-	ordered, err := checkpointGroupMembersForMode(members, true)
+	adoptExisting := options.WALBackedAdoptExisting
+	var ordered []checkpointGroupMember
+	var err error
+	if adoptExisting {
+		ordered, err = checkpointGroupMembersForWALBackedAdopt(members)
+	} else {
+		ordered, err = checkpointGroupMembersForMode(members, true)
+	}
 	if err != nil {
 		return nil, err
 	}
 	if log == nil {
 		return nil, fmt.Errorf("%w: nil transaction log", ErrCheckpointGroupOwned)
 	}
-	if err := log.validateCollectionsForMode(members, true); err != nil {
+	if err := log.validateCollectionsForMode(members, true, adoptExisting); err != nil {
 		return nil, err
 	}
 	if checkpointGroupAfterInitialValidationHook != nil {
@@ -177,11 +220,16 @@ func newWALBackedCheckpointGroup(
 	if log.checkpointGroup != nil || log.checkpointGroupRetired {
 		return nil, ErrCheckpointGroupOwned
 	}
-	if err := log.validateCollectionsForModeLocked(members, true); err != nil {
+	if err := log.validateCollectionsForModeLocked(members, true, adoptExisting); err != nil {
 		return nil, err
 	}
 	if log.marker != nil {
-		return nil, fmt.Errorf("%w: WAL-backed checkpoint group cannot share a minted transaction marker", ErrCheckpointGroupCorrupt)
+		if !adoptExisting {
+			return nil, fmt.Errorf("%w: WAL-backed checkpoint group cannot share a minted transaction marker", ErrCheckpointGroupCorrupt)
+		}
+		if log.marker.NextSequence() != 1 {
+			return nil, fmt.Errorf("%w: WAL-backed checkpoint group cannot adopt a non-empty transaction marker", ErrCheckpointGroupCorrupt)
+		}
 	}
 
 	order := make([]*Collection, len(ordered))
@@ -214,8 +262,16 @@ func newWALBackedCheckpointGroup(
 		terminalFenceCheckpointGroupActivationLocked(log, order, err)
 		return nil, err
 	}
-	for _, member := range ordered {
-		if !walBackedCheckpointLaneSupported(member.collection) {
+	for i := range ordered {
+		member := &ordered[i]
+		if adoptExisting {
+			if !walBackedAdoptableMember(member.collection) {
+				return nil, fmt.Errorf(
+					"%w: member %q is not adoptable into WAL-backed checkpoint group",
+					ErrDatabaseTransactionUnsupportedLane, member.name,
+				)
+			}
+		} else if !walBackedCheckpointLaneSupported(member.collection) {
 			return nil, fmt.Errorf(
 				"%w: member %q is not a journal-less buffered collection",
 				ErrDatabaseTransactionUnsupportedLane, member.name,
@@ -256,6 +312,29 @@ func newWALBackedCheckpointGroup(
 	if err := rv.Publish(initialVector); err != nil {
 		terminalFenceCheckpointGroupActivationLocked(log, order, err)
 		return nil, errors.Join(err, rv.Close())
+	}
+	// Publish succeeded and is durable on disk. Only now is it crash-safe to
+	// detach and reclaim legacy .rjournal sidecars and the unused txn.vtm
+	// marker: a crash before Publish leaves every legacy file intact, while a
+	// crash after Publish reopens authoritatively from checkpoint.roots.
+	if adoptExisting {
+		if log.marker != nil {
+			if err := log.marker.Close(); err != nil {
+				terminalFenceCheckpointGroupActivationLocked(log, order, err)
+				return nil, errors.Join(err, rv.Close())
+			}
+			log.marker = nil
+			if err := log.root.Remove(txnMarkerFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+				terminalFenceCheckpointGroupActivationLocked(log, order, err)
+				return nil, errors.Join(err, rv.Close())
+			}
+		}
+		for i := range ordered {
+			if err := adoptCollectionForWALBackedLocked(ordered[i].collection); err != nil {
+				terminalFenceCheckpointGroupActivationLocked(log, order, err)
+				return nil, errors.Join(err, rv.Close())
+			}
+		}
 	}
 	selected, floors, err := rv.Read()
 	if err != nil {
@@ -313,6 +392,19 @@ func openCollectionsWithWALBackedCheckpointGroup(
 	names []string,
 	options CheckpointGroupOptions,
 ) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
+	return openCollectionsWithWALBackedCheckpointGroupWithMembership(
+		dir, txnOptions, requests, names, options, nil,
+	)
+}
+
+func openCollectionsWithWALBackedCheckpointGroupWithMembership(
+	dir string,
+	txnOptions TxnLogOptions,
+	requests []TransactionCollectionOpen,
+	names []string,
+	options CheckpointGroupOptions,
+	membershipAuthority *checkpointMembershipRecoveryAuthority,
+) ([]*Collection, *TxnLog, *CheckpointGroup, error) {
 	if len(requests) != len(names) || len(requests) == 0 ||
 		len(requests) > checkpointGroupMaxMembers {
 		return nil, nil, nil, fmt.Errorf(
@@ -342,31 +434,64 @@ func openCollectionsWithWALBackedCheckpointGroup(
 	} else if statErr != nil {
 		return nil, nil, nil, errors.Join(statErr, log.Close())
 	}
-	for _, forbidden := range []string{checkpointGroupFilename, txnMarkerFilename} {
-		if _, statErr := log.root.Lstat(forbidden); statErr == nil {
+	adoptExisting := options.WALBackedAdoptExisting
+	if _, statErr := log.root.Lstat(checkpointGroupFilename); statErr == nil {
+		return nil, nil, nil, errors.Join(
+			fmt.Errorf("%w: conflicting legacy sidecar %q beside %s", ErrCheckpointGroupCorrupt, checkpointGroupFilename, ExactRootVectorFilename),
+			log.Close(),
+		)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, nil, nil, errors.Join(statErr, log.Close())
+	}
+	if _, statErr := log.root.Lstat(txnMarkerFilename); statErr == nil {
+		if !adoptExisting {
 			return nil, nil, nil, errors.Join(
-				fmt.Errorf("%w: conflicting legacy sidecar %q beside %s", ErrCheckpointGroupCorrupt, forbidden, ExactRootVectorFilename),
+				fmt.Errorf("%w: conflicting legacy sidecar %q beside %s", ErrCheckpointGroupCorrupt, txnMarkerFilename, ExactRootVectorFilename),
 				log.Close(),
 			)
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, nil, nil, errors.Join(statErr, log.Close())
 		}
+		// A crash right after initial checkpoint.roots Publish and before
+		// txn.vtm removal may leave an unused freshly-minted marker. Only an
+		// empty marker (NextSequence == 1) may be removed here.
+		marker, _, markerErr := storeio.OpenTxnMarker(
+			filepath.Join(log.dir, txnMarkerFilename),
+			storeio.TxnMarkerOptions{},
+		)
+		if markerErr != nil {
+			return nil, nil, nil, errors.Join(
+				fmt.Errorf("%w: inspect leftover %s: %v", ErrCheckpointGroupCorrupt, txnMarkerFilename, markerErr),
+				log.Close(),
+			)
+		}
+		nextSeq := marker.NextSequence()
+		closeErr := marker.Close()
+		if closeErr != nil || nextSeq != 1 {
+			return nil, nil, nil, errors.Join(
+				fmt.Errorf("%w: non-empty legacy sidecar %q beside %s", ErrCheckpointGroupCorrupt, txnMarkerFilename, ExactRootVectorFilename),
+				closeErr, log.Close(),
+			)
+		}
+		if rmErr := log.root.Remove(txnMarkerFilename); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			return nil, nil, nil, errors.Join(rmErr, log.Close())
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, nil, nil, errors.Join(statErr, log.Close())
 	}
 
 	rvPath := filepath.Join(log.dir, ExactRootVectorFilename)
-	rv, err := OpenExactRootVectorCheckpoint(rvPath, len(requests))
+	expectedMembers := len(requests)
+	if membershipAuthority != nil {
+		// During a membership transition, checkpoint.roots may still describe
+		// the source membership with a different member count than requests.
+		expectedMembers = 0
+	}
+	rv, err := OpenExactRootVectorCheckpoint(rvPath, expectedMembers)
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, log.Close())
 	}
 	vector, floors, err := rv.Read()
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, rv.Close(), log.Close())
-	}
-	if len(vector.Members) != len(requests) || len(floors) != len(requests) {
-		return nil, nil, nil, errors.Join(
-			fmt.Errorf("%w: root vector member count mismatch", ErrCheckpointGroupCorrupt),
-			rv.Close(), log.Close(),
-		)
 	}
 	if options.WALBackedGroupID != ([sha256.Size]byte{}) && options.WALBackedGroupID != vector.Cut.GroupID {
 		return nil, nil, nil, errors.Join(
@@ -380,15 +505,43 @@ func openCollectionsWithWALBackedCheckpointGroup(
 			rv.Close(), log.Close(),
 		)
 	}
-	for i := range requests {
-		if requests[i].Options.Durability != DurabilityBufferedVisible ||
-			requests[i].Options.RecoveryJournal ||
-			requests[i].Options.SealedRecoveryJournalBytes != 0 {
-			return nil, nil, nil, errors.Join(
-				fmt.Errorf("%w: member %q requires journal-less buffered durability", ErrDatabaseTransactionUnsupportedLane, names[i]),
-				rv.Close(), log.Close(),
-			)
+	if !adoptExisting {
+		if membershipAuthority != nil {
+			return nil, nil, nil, errors.Join(ErrCheckpointMembershipTransition, rv.Close(), log.Close())
 		}
+		for i := range requests {
+			if requests[i].Options.Durability != DurabilityBufferedVisible ||
+				requests[i].Options.RecoveryJournal ||
+				requests[i].Options.SealedRecoveryJournalBytes != 0 {
+				return nil, nil, nil, errors.Join(
+					fmt.Errorf("%w: member %q requires journal-less buffered durability", ErrDatabaseTransactionUnsupportedLane, names[i]),
+					rv.Close(), log.Close(),
+				)
+			}
+		}
+	}
+
+	var membershipRecord checkpointMembershipCertificate
+	transitioningMembership := false
+	sourceCert := walBackedCertFromRootVector(vector)
+	if membershipAuthority != nil {
+		if membershipAuthority.authorization == ([sha256.Size]byte{}) {
+			return nil, nil, nil, errors.Join(ErrCheckpointMembershipTransition, rv.Close(), log.Close())
+		}
+		membershipRecord, err = openCheckpointMembershipCertificate(log)
+		if err != nil || checkpointMembershipWitness(membershipRecord) != membershipAuthority.witness ||
+			membershipRecord.authorization != membershipAuthority.authorization {
+			return nil, nil, nil, errors.Join(ErrCheckpointMembershipTransition, err, rv.Close(), log.Close())
+		}
+		if membershipRecord.source == checkpointMembershipSourceDigest(sourceCert) {
+			transitioningMembership = true
+		}
+	}
+	if !transitioningMembership && (len(vector.Members) != len(requests) || len(floors) != len(requests)) {
+		return nil, nil, nil, errors.Join(
+			fmt.Errorf("%w: root vector member count mismatch", ErrCheckpointGroupCorrupt),
+			rv.Close(), log.Close(),
+		)
 	}
 
 	type memberTarget struct {
@@ -415,6 +568,13 @@ func openCollectionsWithWALBackedCheckpointGroup(
 			floor:  floorGen,
 		}
 	}
+	var recordMembersByDigest map[[sha256.Size]byte]checkpointMembershipMember
+	if transitioningMembership {
+		recordMembersByDigest = make(map[[sha256.Size]byte]checkpointMembershipMember, len(membershipRecord.members))
+		for _, recMember := range membershipRecord.members {
+			recordMembersByDigest[recMember.nameDigest] = recMember
+		}
+	}
 
 	abort := func(collections []*Collection, cause error) (
 		[]*Collection, *TxnLog, *CheckpointGroup, error,
@@ -430,6 +590,7 @@ func openCollectionsWithWALBackedCheckpointGroup(
 	}
 
 	collections := make([]*Collection, len(requests))
+	freshTarget := make([]bool, len(requests))
 	seenNames := make(map[string]struct{}, len(requests))
 	seenStores := make(map[[16]byte]int, len(requests))
 	for i := range requests {
@@ -441,22 +602,77 @@ func openCollectionsWithWALBackedCheckpointGroup(
 		}
 		seenNames[names[i]] = struct{}{}
 		digest := sha256.Sum256([]byte(names[i]))
-		target, ok := targetsByDigest[digest]
-		if !ok {
+		target, inSource := targetsByDigest[digest]
+		isKeptMember := inSource
+		if transitioningMembership {
+			recMember, inRecord := recordMembersByDigest[digest]
+			if !inRecord {
+				return abort(collections[:i], ErrCheckpointMembershipTransition)
+			}
+			isKeptMember = inSource && target.member.StoreID == recMember.storeID
+		} else if !inSource {
 			return abort(collections[:i], fmt.Errorf("%w: member %q not in root vector", ErrCheckpointGroupCorrupt, names[i]))
 		}
-		rootCopy := target.member.Root
-		collection, openErr := openCollection(
-			requests[i].File, requests[i].Options,
-			collectionOpenConfig{
-				checkpointGroupRecovery: true,
-				exactRoot:               &rootCopy,
-				exactRootStoreID:        target.member.StoreID,
-				exactRecoveryFloor:      target.floor,
-			},
-		)
-		if openErr != nil {
-			return abort(collections[:i], openErr)
+
+		var collection *Collection
+		var openErr error
+		if isKeptMember {
+			rootCopy := target.member.Root
+			openOpts := requests[i].Options
+			sealedBytes := openOpts.SealedRecoveryJournalBytes
+			if adoptExisting {
+				openOpts.Durability = DurabilityBufferedVisible
+				openOpts.RecoveryJournal = false
+				openOpts.SealedRecoveryJournalBytes = 0
+				openOpts.PortableSealedCapacity = false
+			}
+			collection, openErr = openCollection(
+				requests[i].File, openOpts,
+				collectionOpenConfig{
+					checkpointGroupRecovery: true,
+					exactRoot:               &rootCopy,
+					exactRootStoreID:        target.member.StoreID,
+					exactRecoveryFloor:      target.floor,
+					skipRecoveryJournal:     adoptExisting,
+				},
+			)
+			if openErr != nil {
+				return abort(collections[:i], openErr)
+			}
+			if adoptExisting {
+				if sealedBytes != 0 {
+					collection.options.SealedRecoveryJournalBytes = sealedBytes
+				}
+				collection.journalID = target.member.JournalID
+				// Reclaim any leftover non-zero .rjournal left by a crash right
+				// after initial checkpoint.roots Publish.
+				if collection.file != nil {
+					journalPath := RecoveryJournalPath(collection.file.Name())
+					if info, stErr := os.Stat(journalPath); stErr == nil && info.Size() > 0 {
+						if truncErr := os.Truncate(journalPath, 0); truncErr != nil && !errors.Is(truncErr, os.ErrNotExist) {
+							return abort(append(collections[:i], collection), truncErr)
+						}
+					}
+				}
+			}
+		} else {
+			// Fresh target member added by a finalized membership transition.
+			collection, openErr = openCollection(
+				requests[i].File, requests[i].Options,
+				collectionOpenConfig{
+					checkpointGroupRecovery: true,
+				},
+			)
+			if openErr != nil {
+				return abort(collections[:i], openErr)
+			}
+			if collection.Generation() == 0 ||
+				collection.Generation() != collection.DurableGeneration() ||
+				(collection.journal != nil && collection.journal.Cursor() != 0) ||
+				!walBackedAdoptableMember(collection) {
+				return abort(append(collections[:i], collection), ErrCheckpointMembershipTransition)
+			}
+			freshTarget[i] = true
 		}
 		collections[i] = collection
 		if previous, dup := seenStores[collection.storeID]; dup {
@@ -472,12 +688,81 @@ func openCollectionsWithWALBackedCheckpointGroup(
 	for i := range collections {
 		named[i] = NamedCollection{Name: names[i], Collection: collections[i]}
 	}
-	members, err := checkpointGroupMembersForMode(named, true)
+	var members []checkpointGroupMember
+	if adoptExisting {
+		members, err = checkpointGroupMembersForWALBackedAdopt(named)
+	} else {
+		members, err = checkpointGroupMembersForMode(named, true)
+	}
 	if err != nil {
 		return abort(collections, err)
 	}
 	if err := validateCheckpointGroupDirectoryMembership(log, members); err != nil {
 		return abort(collections, fmt.Errorf("validate checkpoint directory membership: %w", err))
+	}
+	if transitioningMembership {
+		targetMembers, targetErr := checkpointMembershipMembersFromCollections(members)
+		if targetErr != nil || membershipRecord.target != checkpointMembershipTargetDigest(targetMembers) ||
+			!slices.EqualFunc(membershipRecord.members, targetMembers, func(a, b checkpointMembershipMember) bool {
+				return a == b
+			}) {
+			return abort(collections, errors.Join(ErrCheckpointMembershipTransition, targetErr))
+		}
+		if err := syncCheckpointMembershipCertificate(log, membershipRecord); err != nil {
+			return abort(collections, err)
+		}
+		if vector.Sequence > math.MaxUint64-2 {
+			return abort(collections, ErrCheckpointGroupSequence)
+		}
+		order := make([]*Collection, len(members))
+		for i := range members {
+			order[i] = members[i].collection
+		}
+		sortCollectionSnapshotOrder(order)
+		for _, c := range order {
+			c.writer.Lock()
+		}
+		nextVector, vecErr := buildWALBackedRootVectorLocked(
+			members, vector.Sequence+1,
+			walBackedCut(vector.Cut.GroupID, vector.Cut.Lineage, vector.Cut.Applied),
+		)
+		for i := len(order) - 1; i >= 0; i-- {
+			order[i].writer.Unlock()
+		}
+		if vecErr != nil {
+			return abort(collections, vecErr)
+		}
+		newRV, replaceErr := replaceExactRootVectorAtomic(log, rv, rvPath, nextVector)
+		if replaceErr != nil {
+			rv = nil
+			return abort(collections, replaceErr)
+		}
+		rv = newRV
+		vector, floors, err = rv.Read()
+		if err != nil {
+			return abort(collections, err)
+		}
+		// checkpoint.roots now authoritatively selects the target membership.
+		// Adopt any newly added target members (detaching/truncating .rjournal).
+		for i, isFresh := range freshTarget {
+			if !isFresh {
+				continue
+			}
+			c := collections[i]
+			c.writer.Lock()
+			adoptErr := adoptCollectionForWALBackedLocked(c)
+			c.writer.Unlock()
+			if adoptErr != nil {
+				return abort(collections, adoptErr)
+			}
+		}
+		if err := installWALBackedMemberFloors(members, floors); err != nil {
+			return abort(collections, err)
+		}
+	} else if membershipAuthority != nil {
+		if err := validateSelectedCheckpointMembership(log, sourceCert, members, *membershipAuthority); err != nil {
+			return abort(collections, err)
+		}
 	}
 	for _, collection := range collections {
 		log.registerCollection(collection)
@@ -888,6 +1173,173 @@ func (g *CheckpointGroup) checkpointWALBackedLocked() error {
 	g.barrierSyncs.Add(1)
 	g.checkpoints.Add(1)
 	return nil
+}
+
+func checkpointGroupMembersForWALBackedAdopt(
+	members []NamedCollection,
+) ([]checkpointGroupMember, error) {
+	if len(members) == 0 || len(members) > checkpointGroupMaxMembers {
+		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(members))
+	}
+	validated, err := validateTxnMembers(members)
+	if err != nil {
+		return nil, err
+	}
+	if len(validated) == 0 || len(validated) > checkpointGroupMaxMembers {
+		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(validated))
+	}
+	slices.SortFunc(validated, func(a, b NamedCollection) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	result := make([]checkpointGroupMember, len(validated))
+	for i := range validated {
+		c := validated[i].Collection
+		if !walBackedAdoptableMember(c) {
+			return nil, fmt.Errorf("%w: member %q is not adoptable into WAL-backed checkpoint group", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
+		}
+		result[i] = checkpointGroupMember{
+			name: strings.Clone(validated[i].Name), nameDigest: sha256.Sum256([]byte(validated[i].Name)),
+			collection: c, storeID: c.storeID, journalID: c.journalID,
+		}
+	}
+	return result, nil
+}
+
+var walBackedRetentionDomain = []byte("vibedb/checkpoint-group/wal-backed-retention/v1\x00")
+
+func walBackedRetentionCommitment(groupID, lineage [sha256.Size]byte, applied uint64) [24]byte {
+	h := sha256.New()
+	_, _ = h.Write(walBackedRetentionDomain)
+	_, _ = h.Write(groupID[:])
+	_, _ = h.Write(lineage[:])
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], applied)
+	_, _ = h.Write(buf[:])
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var commitment [24]byte
+	copy(commitment[:], sum[:24])
+	if commitment == ([24]byte{}) {
+		commitment[0] = 1
+	}
+	return commitment
+}
+
+func (g *CheckpointGroup) sealWALBackedRetentionFloorLocked(applied uint64) (CheckpointRetentionWitness, error) {
+	if applied == 0 || applied == math.MaxUint64 || applied != g.applied {
+		return CheckpointRetentionWitness{}, ErrCheckpointRetentionWitness
+	}
+	if err := g.checkpointWALBackedLocked(); err != nil {
+		return CheckpointRetentionWitness{}, err
+	}
+	commitment := walBackedRetentionCommitment(g.walGroupID, g.walLineage, applied)
+	g.retentionApplied = applied
+	g.retentionCommitment = commitment
+	return CheckpointRetentionWitness{
+		applied:    applied,
+		commitment: commitment,
+	}, nil
+}
+
+func (g *CheckpointGroup) validateWALBackedRetentionWitnessLocked(witness CheckpointRetentionWitness) error {
+	if !validCheckpointRetentionWitness(witness) {
+		return ErrCheckpointRetentionWitness
+	}
+	if g.certApplied.Load() < witness.applied {
+		return ErrCheckpointRetentionWitness
+	}
+	expected := walBackedRetentionCommitment(g.walGroupID, g.walLineage, witness.applied)
+	if witness.commitment != expected {
+		return ErrCheckpointRetentionWitness
+	}
+	if g.retentionApplied != 0 && g.retentionApplied > witness.applied {
+		return ErrCheckpointRetentionWitness
+	}
+	return nil
+}
+
+const walBackedMembershipTempFilename = ExactRootVectorFilename + ".membership.tmp"
+
+func walBackedMarkerID(groupID, lineage [sha256.Size]byte) [16]byte {
+	h := sha256.New()
+	_, _ = h.Write(walBackedRetentionDomain)
+	_, _ = h.Write(groupID[:])
+	_, _ = h.Write(lineage[:])
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	var id [16]byte
+	copy(id[:], sum[:16])
+	return id
+}
+
+func (g *CheckpointGroup) walBackedCertificateLocked() checkpointGroupCertificate {
+	members := make([]checkpointGroupMember, len(g.members))
+	copy(members, g.members)
+	slices.SortFunc(members, func(a, b checkpointGroupMember) int {
+		return bytes.Compare(a.nameDigest[:], b.nameDigest[:])
+	})
+	return checkpointGroupCertificate{
+		sequence:     g.rootVectorSequence,
+		applied:      g.applied,
+		txnHighWater: g.applied,
+		markerEpoch:  1,
+		markerID:     walBackedMarkerID(g.walGroupID, g.walLineage),
+		members:      members,
+	}
+}
+
+func walBackedCertFromRootVector(vector RootVector) checkpointGroupCertificate {
+	members := make([]checkpointGroupMember, len(vector.Members))
+	for i, m := range vector.Members {
+		members[i] = checkpointGroupMember{
+			nameDigest: m.NameDigest,
+			storeID:    m.StoreID,
+			journalID:  m.JournalID,
+		}
+	}
+	slices.SortFunc(members, func(a, b checkpointGroupMember) int {
+		return bytes.Compare(a.nameDigest[:], b.nameDigest[:])
+	})
+	return checkpointGroupCertificate{
+		sequence:     vector.Sequence,
+		applied:      vector.Cut.Applied,
+		txnHighWater: vector.Cut.Applied,
+		markerEpoch:  1,
+		markerID:     walBackedMarkerID(vector.Cut.GroupID, vector.Cut.Lineage),
+		members:      members,
+	}
+}
+
+func replaceExactRootVectorAtomic(
+	log *TxnLog,
+	current *ExactRootVectorCheckpoint,
+	rvPath string,
+	vector RootVector,
+) (*ExactRootVectorCheckpoint, error) {
+	if err := log.root.Remove(walBackedMembershipTempFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, errors.Join(err, current.Close())
+	}
+	tmpPath := filepath.Join(log.dir, walBackedMembershipTempFilename)
+	tmpRV, err := OpenExactRootVectorCheckpoint(tmpPath, len(vector.Members))
+	if err != nil {
+		return nil, errors.Join(err, current.Close())
+	}
+	if err := tmpRV.Publish(vector); err != nil {
+		return nil, errors.Join(err, tmpRV.Close(), log.root.Remove(walBackedMembershipTempFilename), current.Close())
+	}
+	if err := tmpRV.Close(); err != nil {
+		return nil, errors.Join(err, log.root.Remove(walBackedMembershipTempFilename), current.Close())
+	}
+	if err := current.Close(); err != nil {
+		return nil, errors.Join(err, log.root.Remove(walBackedMembershipTempFilename))
+	}
+	if err := log.root.Rename(walBackedMembershipTempFilename, ExactRootVectorFilename); err != nil {
+		return nil, errors.Join(err, log.root.Remove(walBackedMembershipTempFilename))
+	}
+	if err := syncTxnLogDirectory(log.root); err != nil {
+		return nil, err
+	}
+	return OpenExactRootVectorCheckpoint(rvPath, len(vector.Members))
 }
 
 func checkpointGroupMembersForMode(

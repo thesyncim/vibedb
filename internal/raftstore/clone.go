@@ -31,25 +31,74 @@ func cloneConfState(state *pb.ConfState) *pb.ConfState {
 	return result
 }
 
+type entrySlab struct {
+	entry     pb.Entry
+	term      uint64
+	index     uint64
+	entryType pb.EntryType
+}
+
+func newEntrySlab(term, index uint64, entryType pb.EntryType, data []byte) *pb.Entry {
+	slab := &entrySlab{
+		term:      term,
+		index:     index,
+		entryType: entryType,
+	}
+	slab.entry.Term = &slab.term
+	slab.entry.Index = &slab.index
+	slab.entry.Type = &slab.entryType
+	slab.entry.Data = data
+	return &slab.entry
+}
+
 func cloneEntry(entry *pb.Entry) *pb.Entry {
 	if entry == nil {
 		return nil
 	}
-	return &pb.Entry{
-		Term:  uint64Pointer(entry.GetTerm()),
-		Index: uint64Pointer(entry.GetIndex()),
-		Type:  entryTypePointer(entry.GetType()),
-		Data:  append([]byte(nil), entry.GetData()...),
+	var data []byte
+	if raw := entry.GetData(); len(raw) > 0 {
+		data = append([]byte(nil), raw...)
 	}
+	return newEntrySlab(entry.GetTerm(), entry.GetIndex(), entry.GetType(), data)
 }
 
 func cloneEntries(entries []*pb.Entry) []*pb.Entry {
 	if entries == nil {
 		return nil
 	}
+	if len(entries) == 0 {
+		return []*pb.Entry{}
+	}
+	totalData := 0
+	for _, entry := range entries {
+		if entry != nil {
+			totalData += len(entry.GetData())
+		}
+	}
+	var dataArena []byte
+	if totalData > 0 {
+		dataArena = make([]byte, totalData)
+	}
+	slabs := make([]entrySlab, len(entries))
 	result := make([]*pb.Entry, len(entries))
+	off := 0
 	for index, entry := range entries {
-		result[index] = cloneEntry(entry)
+		if entry == nil {
+			continue
+		}
+		slab := &slabs[index]
+		slab.term = entry.GetTerm()
+		slab.index = entry.GetIndex()
+		slab.entryType = entry.GetType()
+		slab.entry.Term = &slab.term
+		slab.entry.Index = &slab.index
+		slab.entry.Type = &slab.entryType
+		if raw := entry.GetData(); len(raw) > 0 {
+			n := copy(dataArena[off:off+len(raw)], raw)
+			slab.entry.Data = dataArena[off : off+n : off+n]
+			off += n
+		}
+		result[index] = &slab.entry
 	}
 	return result
 }

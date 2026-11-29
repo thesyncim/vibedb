@@ -76,6 +76,9 @@ type Machine struct {
 	captureTarget          TransitionCaptureTarget
 	reservedCaptureTarget  TransitionCaptureTarget
 	captureBuffer          []byte
+	stateEncodeBuf         []byte
+	cachedConfState        *pb.ConfState
+	cachedConfBytes        []byte
 	captureChanges         []capturedMutation
 	captureKey             [8]byte
 	requestLedgerSteps     [requestledger.MaxPendingWaveSteps]requestledger.StepRef

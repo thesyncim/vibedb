@@ -61,14 +61,20 @@ func (g *CheckpointGroup) finalizeMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if g.walBacked {
+	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return ErrCheckpointMembershipTransition
 	}
 	prior, err := openCheckpointMembershipCertificate(g.log)
 	if err != nil || checkpointMembershipWitness(prior) != witness || prior.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	current := g.certificateLocked()
+	currentCert := func() checkpointGroupCertificate {
+		if g.walBacked {
+			return g.walBackedCertificateLocked()
+		}
+		return g.certificateLocked()
+	}
+	current := currentCert()
 	if !checkpointMembershipCommittedSourceMatchesAt(
 		prior, current, preparedApplied, committedApplied, commandDigest,
 	) {
@@ -83,13 +89,19 @@ func (g *CheckpointGroup) finalizeMembershipTransition(
 	// Fold the sole committed transition before certifying shared member roots.
 	// A crash before the final record is written can retry from the same exact
 	// source digest; checkpoint/marker rollover does not change that digest.
-	if err := g.checkpointLocked(); err != nil {
-		return err
+	if g.walBacked {
+		if err := g.checkpointWALBackedLocked(); err != nil {
+			return err
+		}
+	} else {
+		if err := g.checkpointLocked(); err != nil {
+			return err
+		}
+		if err := g.recycleMarkerLocked(); err != nil {
+			return err
+		}
 	}
-	if err := g.recycleMarkerLocked(); err != nil {
-		return err
-	}
-	current = g.certificateLocked()
+	current = currentCert()
 	final := prior
 	final.sequence, final.prepared, final.commandDigest = prior.sequence+1, witness, commandDigest
 	final.sourceSequence, final.applied, final.txnHighWater = current.sequence, current.applied, current.txnHighWater
@@ -166,17 +178,26 @@ func (g *CheckpointGroup) ObserveCommittedSourceMembershipTransition(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if g.walBacked {
+	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return ErrCheckpointMembershipTransition
 	}
 	record, err := openCheckpointMembershipCertificate(g.log)
 	if err != nil || checkpointMembershipWitness(record) != witness || record.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	current := g.certificateLocked()
-	if current.applied != g.certApplied.Load() || current.txnHighWater != g.certTxn.Load() ||
-		!checkpointMembershipCommittedSourceMatches(record, current, committedApplied, commandDigest) {
-		return ErrCheckpointMembershipTransition
+	var current checkpointGroupCertificate
+	if g.walBacked {
+		current = g.walBackedCertificateLocked()
+		if current.applied != g.certApplied.Load() ||
+			!checkpointMembershipCommittedSourceMatches(record, current, committedApplied, commandDigest) {
+			return ErrCheckpointMembershipTransition
+		}
+	} else {
+		current = g.certificateLocked()
+		if current.applied != g.certApplied.Load() || current.txnHighWater != g.certTxn.Load() ||
+			!checkpointMembershipCommittedSourceMatches(record, current, committedApplied, commandDigest) {
+			return ErrCheckpointMembershipTransition
+		}
 	}
 	return nil
 }
@@ -201,17 +222,26 @@ func (g *CheckpointGroup) ObserveCommittedSourceMembershipTransitionAfterEmptySu
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
-	if g.walBacked {
+	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return ErrCheckpointMembershipTransition
 	}
 	record, err := openCheckpointMembershipCertificate(g.log)
 	if err != nil || checkpointMembershipWitness(record) != witness || record.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	current := g.certificateLocked()
-	if current.applied != g.certApplied.Load() || current.txnHighWater != g.certTxn.Load() ||
-		!checkpointMembershipCommittedSourceMatchesAt(record, current, preparedApplied, committedApplied, commandDigest) {
-		return ErrCheckpointMembershipTransition
+	var current checkpointGroupCertificate
+	if g.walBacked {
+		current = g.walBackedCertificateLocked()
+		if current.applied != g.certApplied.Load() ||
+			!checkpointMembershipCommittedSourceMatchesAt(record, current, preparedApplied, committedApplied, commandDigest) {
+			return ErrCheckpointMembershipTransition
+		}
+	} else {
+		current = g.certificateLocked()
+		if current.applied != g.certApplied.Load() || current.txnHighWater != g.certTxn.Load() ||
+			!checkpointMembershipCommittedSourceMatchesAt(record, current, preparedApplied, committedApplied, commandDigest) {
+			return ErrCheckpointMembershipTransition
+		}
 	}
 	return nil
 }
@@ -346,12 +376,29 @@ func validateFinalizedCheckpointMembershipTransition(
 			record.authorization == authorization, record.applied, committedApplied,
 			record.commandDigest == commandDigest)
 	}
-	file, selected, err := openCheckpointGroupCertificateFlags(log, os.O_RDONLY)
-	if err != nil {
+	var selected checkpointGroupCertificate
+	fromRootVector := false
+	file, cert, err := openCheckpointGroupCertificateFlags(log, os.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		rvPath := filepath.Join(dir, ExactRootVectorFilename)
+		rv, rvErr := OpenExactRootVectorCheckpoint(rvPath, 0)
+		if rvErr != nil {
+			return fmt.Errorf("open selected checkpoint certificate: %w", err)
+		}
+		vector, _, readErr := rv.Read()
+		closeErr := rv.Close()
+		if readErr != nil || closeErr != nil {
+			return fmt.Errorf("read selected root vector checkpoint: %w", errors.Join(readErr, closeErr))
+		}
+		selected = walBackedCertFromRootVector(vector)
+		fromRootVector = true
+	} else if err != nil {
 		return fmt.Errorf("open selected checkpoint certificate: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return err
+	} else {
+		if err := file.Close(); err != nil {
+			return err
+		}
+		selected = cert
 	}
 	if !selectedRequired && checkpointMembershipSourceDigest(selected) == record.source {
 		return nil
@@ -363,12 +410,27 @@ func validateFinalizedCheckpointMembershipTransition(
 			selected.txnHighWater, record.txnHighWater, selected.markerID == record.markerID,
 			len(selected.members), len(record.members))
 	}
-	for i, member := range record.members {
-		current := selected.members[i]
-		if member.nameDigest != current.nameDigest || member.storeID != current.storeID || member.journalID != current.journalID {
-			return fmt.Errorf("%w: selected checkpoint member %d name=%t store=%t journal=%t",
-				ErrCheckpointMembershipTransition, i, member.nameDigest == current.nameDigest,
-				member.storeID == current.storeID, member.journalID == current.journalID)
+	if fromRootVector {
+		byDigest := make(map[[sha256.Size]byte]checkpointGroupMember, len(selected.members))
+		for _, current := range selected.members {
+			byDigest[current.nameDigest] = current
+		}
+		for i, member := range record.members {
+			current, ok := byDigest[member.nameDigest]
+			if !ok || member.storeID != current.storeID || member.journalID != current.journalID {
+				return fmt.Errorf("%w: selected checkpoint member %d name=%t store=%t journal=%t",
+					ErrCheckpointMembershipTransition, i, ok,
+					ok && member.storeID == current.storeID, ok && member.journalID == current.journalID)
+			}
+		}
+	} else {
+		for i, member := range record.members {
+			current := selected.members[i]
+			if member.nameDigest != current.nameDigest || member.storeID != current.storeID || member.journalID != current.journalID {
+				return fmt.Errorf("%w: selected checkpoint member %d name=%t store=%t journal=%t",
+					ErrCheckpointMembershipTransition, i, member.nameDigest == current.nameDigest,
+					member.storeID == current.storeID, member.journalID == current.journalID)
+			}
 		}
 	}
 	return nil
