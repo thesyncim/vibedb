@@ -504,8 +504,8 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	}
 
 	// 4. Re-signed sidecar with unsupported versions must fail closed to a
-	// rebuild, including version 1, which may name a generation a crash lost.
-	for _, badVer := range []byte{0, 1, tinSidecarVersion + 1} {
+	// rebuild.
+	for _, badVer := range []byte{0, tinSidecarVersion + 1} {
 		rawVer, err := os.ReadFile(matches[0])
 		if err != nil {
 			t.Fatal(err)

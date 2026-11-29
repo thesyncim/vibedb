@@ -115,7 +115,7 @@ flowchart LR
   leaves (`Durable`/`Buffered`), falling back to a full scan on >50% change,
   overflow rows, or schema changes. Durable collections persist sealed postings
   in a CRC32C-checksummed `.tin` sidecar (failing closed to a full scan on
-  corruption or an older format version). A sidecar is written off the query
+  corruption). A sidecar is written off the query
   path by one background saver, only for a generation the store's physical
   root already covers, and never for a generation that changed no indexed
   leaf; `Close` drains it. In lanes that root at checkpoints (`Buffered`, and

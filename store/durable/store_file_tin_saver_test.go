@@ -595,11 +595,11 @@ func TestDurableTinSidecarCloseDrainsSaver(t *testing.T) {
 	}
 }
 
-// Given a current-version sidecar, when its embedded "tinF" stream is
-// re-signed as the superseded version 1 or with a footer section offset that
-// no longer tiles the stream, then the reopen rebuilds with exact results
-// instead of failing or trusting the stream.
-func TestDurableTinSidecarRejectsStaleOrCorruptStreamFooter(t *testing.T) {
+// Given a sidecar, when its embedded "tinF" stream is re-signed with an
+// unknown version or with a footer section offset that no longer tiles the
+// stream, then the reopen rebuilds with exact results instead of failing or
+// trusting the stream.
+func TestDurableTinSidecarRejectsCorruptStreamFooter(t *testing.T) {
 	dir := t.TempDir()
 	db, c := openTinTestDatabase(t, dir, DurabilitySync)
 	putTinWords(t, c, 64, "orchid")
@@ -624,7 +624,7 @@ func TestDurableTinSidecarRejectsStaleOrCorruptStreamFooter(t *testing.T) {
 		name   string
 		mutate func(raw []byte)
 	}{
-		{"stream version 1", func(raw []byte) { binary.LittleEndian.PutUint32(raw[footer+4:], 1) }},
+		{"stream version", func(raw []byte) { binary.LittleEndian.PutUint32(raw[footer+4:], 2) }},
 		{"directory offset", func(raw []byte) {
 			dirOff := binary.LittleEndian.Uint64(raw[footer+36:])
 			binary.LittleEndian.PutUint64(raw[footer+36:], dirOff+24)

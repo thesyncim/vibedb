@@ -52,18 +52,17 @@ import (
 //	CompactDict (at dictOff):
 //	  nDict u32 | hashes[nDict] u64 | offsets[nDict+1] u32 | arenaBytes
 //	Footer (64 bytes at size-64):
-//	  magic "tinF" (4) | version u32 (=2) | flags u32 | minDocLen u32
+//	  magic "tinF" (4) | version u32 (=1) | flags u32 | minDocLen u32
 //	  nDocs u64 | tokens u64 | nTerms u32
 //	  dirOff u64 | docLenOff u64 | dictOff u64
 //	  fileCRC32C u32 (Castagnoli CRC32C over [0 : size-4])
 //
 // The sections tile [0, size-64) exactly, in that order; a reader rejects any
-// gap, overlap, or trailing byte. Version 1 put the header and term directory
-// first, which forced a writer to buffer every term's blocks before emitting
-// the directory; it is no longer readable and its sidecars rebuild.
+// gap, overlap, or trailing byte. The directory follows the postings so a
+// writer never buffers a term's blocks beyond the one it is encoding.
 const (
 	streamMagic       = "tinF"
-	streamVersion     = 2
+	streamVersion     = 1
 	streamFooterSize  = 64
 	streamTermDirSize = 24
 	streamBlkHdrSize  = 40
@@ -706,11 +705,6 @@ func OpenSealedAt(r io.ReaderAt, size int64) (*SealedReader, error) {
 		return nil, fmt.Errorf("tin stream: read footer: %w", err)
 	}
 	if string(ft[0:4]) != streamMagic {
-		// Version 1 carried its magic and version in a leading header.
-		var head [8]byte
-		if _, err := r.ReadAt(head[:], 0); err == nil && string(head[0:4]) == streamMagic {
-			return nil, fmt.Errorf("tin stream: unsupported version %d", binary.LittleEndian.Uint32(head[4:8]))
-		}
 		return nil, fmt.Errorf("tin stream: bad magic")
 	}
 	if ver := binary.LittleEndian.Uint32(ft[4:8]); ver != streamVersion {

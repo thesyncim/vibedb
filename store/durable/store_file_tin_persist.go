@@ -41,15 +41,15 @@ import (
 //   - Any missing, corrupt, truncated, or schema-mismatched sidecar fails
 //     closed cleanly to a full RangeRaw scan.
 //
-// Version 2 is the first written only for committer-durable generations (see
-// store_file_tin_saver.go). A version 1 sidecar may name a generation a crash
-// lost and a reopen reissued with identical leaf PageRefs over different
-// documents, so it fails the version check and the collection rebuilds.
+// A sidecar is written only for committer-durable generations (see
+// store_file_tin_saver.go): a generation a crash can lose is reissued on
+// reopen, possibly with identical leaf PageRefs over different documents, and
+// no load-time check could then tell its sidecar from a current one.
 const (
 	tinSidecarSuffix     = ".tin"
 	tinSidecarTempSuffix = ".tmp"
 	tinSidecarMagic      = "vdbT"
-	tinSidecarVersion    = 2
+	tinSidecarVersion    = 1
 	tinSidecarPrefix     = 4 + 1 + 4 // magic(4) + version(1) + metaLen(4)
 	tinSidecarCRCSize    = 4
 )

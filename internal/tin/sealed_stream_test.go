@@ -477,11 +477,10 @@ func streamDictOff(b []byte) uint64 {
 	return binary.LittleEndian.Uint64(streamFooter(b)[52:60])
 }
 
-// Given a valid v2 stream, when any footer section offset is re-signed to a
+// Given a valid stream, when any footer section offset is re-signed to a
 // value that no longer tiles the file — a gap, an overlap, an out-of-order
 // section, or a directory whose size disagrees with nTerms — or the footer is
 // truncated, then OpenSealedAt fails closed instead of reading past a section.
-// A v1 stream, whose magic and version lead the file, reports its version.
 func TestSealedStreamCorruptFooterAndSectionOffsets(t *testing.T) {
 	ix := NewIndex()
 	for i := 1; i <= 300; i++ {
@@ -551,15 +550,6 @@ func TestSealedStreamCorruptFooterAndSectionOffsets(t *testing.T) {
 	resignStreamCRC(badMagic)
 	if _, err := OpenSealedAt(bytes.NewReader(badMagic), int64(len(badMagic))); err == nil {
 		t.Fatal("expected rejection of bad footer magic")
-	}
-	// A v1-shaped stream: leading "tinF" + version 1, valid trailing CRC.
-	v1 := make([]byte, 256)
-	copy(v1, streamMagic)
-	binary.LittleEndian.PutUint32(v1[4:8], 1)
-	resignStreamCRC(v1)
-	if _, err := OpenSealedAt(bytes.NewReader(v1), int64(len(v1))); err == nil ||
-		!strings.Contains(err.Error(), "unsupported version 1") {
-		t.Fatalf("v1 stream error = %v, want unsupported version 1", err)
 	}
 }
 
