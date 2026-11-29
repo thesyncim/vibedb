@@ -290,6 +290,12 @@ func (g *CheckpointGroup) CaptureExactRootVectorResult(
 	if err := g.checkUsableLocked(); err != nil {
 		return ExactRootVectorCapture{}, err
 	}
+	if g.walBacked {
+		return ExactRootVectorCapture{}, fmt.Errorf(
+			"%w: WAL-backed checkpoint group already owns its exact-root vector",
+			ErrCheckpointGroupSequence,
+		)
+	}
 	if cut.Applied != g.applied {
 		return ExactRootVectorCapture{}, fmt.Errorf(
 			"%w: exact-root cut %d, owner applied %d",

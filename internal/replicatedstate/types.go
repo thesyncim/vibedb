@@ -320,7 +320,8 @@ type UserCollection struct {
 
 func (t CollectionTarget) validate() error {
 	if t.Collection == nil || !t.schemaMatches() ||
-		!t.Collection.HasSynchronousDurability() || !t.Collection.SupportsUpdate() {
+		(!t.Collection.HasSynchronousDurability() && !t.Collection.HasWALBackedCheckpointGroup()) ||
+		!t.Collection.SupportsUpdate() {
 		return ErrSchemaProfile
 	}
 	zeroDigest := t.ValidationDigest == ([32]byte{})

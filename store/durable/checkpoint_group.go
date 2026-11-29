@@ -150,6 +150,16 @@ type CheckpointGroupOptions struct {
 	CheckpointEvery       uint64
 	BufferedJournalWrites bool
 	OverlaySlotGeometry   bool
+	// WALBacked disables per-member .rjournal redo sidecars and txn.vtm
+	// decision logging, relying on an external authoritative WAL (such as
+	// Raft's NodeStore WAL) to replay committed entries after the last durable
+	// exact-root-vector checkpoint (checkpoint.roots).
+	WALBacked bool
+	// WALBackedGroupID and WALBackedLineage optionally bind the exact-root
+	// vector's group and lineage identity when WALBacked is true. Zero values
+	// mint fresh random 32-byte identities on creation.
+	WALBackedGroupID [sha256.Size]byte
+	WALBackedLineage [sha256.Size]byte
 }
 
 // CheckpointGroupSeed binds already durable member images to the one imported
@@ -181,7 +191,11 @@ type CheckpointGroupSeedImage struct {
 
 func (o CheckpointGroupOptions) normalized() (CheckpointGroupOptions, error) {
 	if o.CheckpointEvery == 0 {
-		o.CheckpointEvery = defaultCheckpointEvery
+		if o.WALBacked {
+			o.CheckpointEvery = defaultWALBackedCheckpointEvery
+		} else {
+			o.CheckpointEvery = defaultCheckpointEvery
+		}
 	}
 	if o.CheckpointEvery == math.MaxUint64 {
 		return CheckpointGroupOptions{}, ErrCheckpointGroupSequence
@@ -315,6 +329,13 @@ type CheckpointGroup struct {
 	file         *os.File
 	fileInfo     os.FileInfo
 	batch        checkpointGroupBatchWorkspace
+
+	walBacked              bool
+	walBackedCheckpointing atomic.Bool
+	rootVectorCheckpoint   *ExactRootVectorCheckpoint
+	walGroupID             [sha256.Size]byte
+	walLineage             [sha256.Size]byte
+	rootVectorSequence     uint64
 
 	sequence            uint64
 	txnBase             uint64
@@ -691,6 +712,13 @@ func rejectCheckpointGroupCertificate(root *os.Root) error {
 	switch {
 	case err == nil:
 		return ErrCheckpointGroupRecoveryRequired
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	_, err = root.Lstat(ExactRootVectorFilename)
+	switch {
+	case err == nil:
+		return ErrCheckpointGroupRecoveryRequired
 	case errors.Is(err, os.ErrNotExist):
 		return nil
 	default:
@@ -790,6 +818,9 @@ func newCheckpointGroup(
 	options, err := options.normalized()
 	if err != nil {
 		return nil, err
+	}
+	if options.WALBacked {
+		return newWALBackedCheckpointGroup(log, members, options, seed)
 	}
 	ordered, err := checkpointGroupMembers(members)
 	if err != nil {
@@ -1061,7 +1092,9 @@ func validateCheckpointGroupDirectoryMembership(
 	for _, member := range members {
 		primary := filepath.Base(member.collection.file.Name())
 		allowed[primary] = struct{}{}
-		allowed[filepath.Base(RecoveryJournalPath(member.collection.file.Name()))] = struct{}{}
+		if member.collection.journalEnabled() {
+			allowed[filepath.Base(RecoveryJournalPath(member.collection.file.Name()))] = struct{}{}
+		}
 	}
 	entries, err := fs.ReadDir(log.root.FS(), ".")
 	if err != nil {
@@ -1094,7 +1127,7 @@ func validateCheckpointGroupDirectoryMembership(
 			return infoErr
 		}
 		if !info.Mode().IsRegular() || name == txnMarkerFilename ||
-			name == checkpointGroupFilename {
+			name == checkpointGroupFilename || name == ExactRootVectorFilename {
 			continue
 		}
 		candidate, openErr := log.root.OpenFile(name, os.O_RDONLY, 0)
@@ -1138,31 +1171,7 @@ func terminalFenceCheckpointGroupActivationLocked(
 }
 
 func checkpointGroupMembers(members []NamedCollection) ([]checkpointGroupMember, error) {
-	if len(members) == 0 || len(members) > checkpointGroupMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(members))
-	}
-	validated, err := validateTxnMembers(members)
-	if err != nil {
-		return nil, err
-	}
-	if len(validated) == 0 || len(validated) > checkpointGroupMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnCollection, len(validated))
-	}
-	slices.SortFunc(validated, func(a, b NamedCollection) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	result := make([]checkpointGroupMember, len(validated))
-	for i := range validated {
-		c := validated[i].Collection
-		if !databaseTxnLaneSupported(c) || !c.journalEnabled() {
-			return nil, fmt.Errorf("%w: member %q has no conditional journal", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
-		}
-		result[i] = checkpointGroupMember{
-			name: strings.Clone(validated[i].Name), nameDigest: sha256.Sum256([]byte(validated[i].Name)),
-			collection: c, storeID: c.storeID, journalID: c.journalID,
-		}
-	}
-	return result, nil
+	return checkpointGroupMembersForMode(members, false)
 }
 
 func checkpointGroupFromCertificateLocked(
@@ -1300,7 +1309,7 @@ func (g *CheckpointGroup) Owns(members []NamedCollection) bool {
 	if g == nil {
 		return false
 	}
-	ordered, err := checkpointGroupMembers(members)
+	ordered, err := checkpointGroupMembersForMode(members, g.walBacked)
 	if err != nil || len(ordered) != len(g.members) {
 		return false
 	}
@@ -1674,6 +1683,9 @@ func (g *CheckpointGroup) updateLocked(
 ) error {
 	if err := g.checkUsableLocked(); err != nil {
 		return err
+	}
+	if g.walBacked {
+		return g.updateWALBackedLocked(update, members, limits, fn)
 	}
 	if g.seedApplied > 1 {
 		switch {
@@ -2329,6 +2341,9 @@ func (g *CheckpointGroup) SealRetentionFloor(
 	if err := g.checkUsableLocked(); err != nil {
 		return CheckpointRetentionWitness{}, err
 	}
+	if g.walBacked {
+		return CheckpointRetentionWitness{}, ErrCheckpointRetentionWitness
+	}
 	if applied == 0 || applied == math.MaxUint64 || applied != g.applied {
 		return CheckpointRetentionWitness{}, ErrCheckpointGroupSequence
 	}
@@ -2457,6 +2472,9 @@ func (g *CheckpointGroup) ValidateRetentionWitness(
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
+	if g.walBacked {
+		return ErrCheckpointRetentionWitness
+	}
 	if !validCheckpointRetentionWitness(witness) {
 		return ErrCheckpointRetentionWitness
 	}
@@ -2493,6 +2511,9 @@ func checkpointRetentionSealMatches(
 }
 
 func (g *CheckpointGroup) checkpointLocked() error {
+	if g.walBacked {
+		return g.checkpointWALBackedLocked()
+	}
 	if g.foldedTxn == g.txn && g.certTxn.Load() == g.txn {
 		return nil
 	}
@@ -2999,6 +3020,12 @@ func (g *CheckpointGroup) checkUsableLocked() error {
 	if g.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, g.poison)
 	}
+	if g.walBacked {
+		if g.rootVectorCheckpoint == nil {
+			return fmt.Errorf("%w: exact-root vector checkpoint is not open", ErrCheckpointGroupCorrupt)
+		}
+		return nil
+	}
 	if g.log.marker == nil || g.log.marker.Header().MarkerID != g.markerID ||
 		g.log.marker.Header().Epoch != g.markerEpoch ||
 		g.log.marker.Header().BaseSequence != g.txnBase {
@@ -3068,6 +3095,11 @@ func (g *CheckpointGroup) Close() error {
 	g.log.checkpointGroup = nil
 	g.log.commitMu.Unlock()
 	g.closed = true
+	if g.walBacked {
+		g.closeErr = g.rootVectorCheckpoint.Close()
+		g.rootVectorCheckpoint = nil
+		return g.closeErr
+	}
 	if checkpointGroupCertificateCloseHook != nil {
 		g.closeErr = checkpointGroupCertificateCloseHook(g.file)
 	} else {
@@ -3096,6 +3128,9 @@ func (c *Collection) checkpointGroupPhysicalFence() error {
 	}
 	group := c.checkpointGroup.Load()
 	if group == nil {
+		return nil
+	}
+	if group.walBacked && group.walBackedCheckpointing.Load() {
 		return nil
 	}
 	if group.visibleTxn.Load() > group.certTxn.Load() {
