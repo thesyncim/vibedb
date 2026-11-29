@@ -47,6 +47,11 @@ const maxParams = 1 << 16
 // entries in any one clause is already far past a statement anybody writes.
 const maxClauseItems = 1024
 
+// maxInsertRows bounds the number of row tuples in a single INSERT ... VALUES
+// statement. Unlike select/group/order lists, VALUES rows are validated
+// linearly and already bounded by maxStatementBytes (16 MiB).
+const maxInsertRows = 65536
+
 // maxStatementBytes is the parser's total input bound. Structural limits cap
 // tree shape, but without a byte bound one identifier, quoted string, comment,
 // or containment literal could still force an unbounded copy and make context

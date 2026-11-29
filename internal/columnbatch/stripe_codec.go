@@ -1113,6 +1113,49 @@ func decodeBatchProjected(dst *Batch, src []byte, cols []int, skipCRC bool) erro
 	return nil
 }
 
+// MatchesStripeSchema reports whether the encoded VCSB stripe in src has the
+// exact same column count, column types, and decimal scales as b, without
+// decoding any column payload (0 allocs/op).
+func MatchesStripeSchema(src []byte, b *Batch) bool {
+	if b == nil || len(src) < stripeHeaderSize {
+		return false
+	}
+	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
+		return false
+	}
+	if src[4] != StripeVersion || src[5] != 0 {
+		return false
+	}
+	numCols := int(binary.LittleEndian.Uint16(src[6:8]))
+	if numCols != len(b.Cols) {
+		return false
+	}
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		if pos+2 > len(src) {
+			return false
+		}
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		pos += 2
+		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+			return false
+		}
+		pos += nameLen
+		colType := ColType(src[pos])
+		scale := int8(src[pos+3])
+		payloadLen := uint64(binary.LittleEndian.Uint32(src[pos+4 : pos+8]))
+		pos += 8
+		if colType != b.Cols[i].Type || scale != b.Cols[i].Scale {
+			return false
+		}
+		if payloadLen > uint64(len(src)-pos) {
+			return false
+		}
+		pos += int(payloadLen)
+	}
+	return pos == len(src)
+}
+
 func DecodeBatchInto(dst *Batch, src []byte) error {
 	if dst == nil {
 		return ErrInvalidBatch

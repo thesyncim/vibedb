@@ -707,7 +707,7 @@ func main() {
 	var (
 		engine    = flag.String("engine", "", "vibedb or clickhouse")
 		rows      = flag.Int64("rows", 1_000_000, "number of synthetic orders rows")
-		batchSize = flag.Int("batch-size", 64, "rows per multi-row INSERT batch for VibeDB (max 64 by durable batch limit)")
+		batchSize = flag.Int("batch-size", 16384, "rows per multi-row INSERT batch for VibeDB USING columnar")
 		reps      = flag.Int("repetitions", 5, "warm query repetitions after the cold first run")
 		dbPath    = flag.String("db-path", "/data/vibe/orders.vdb", "VibeDB database file path")
 		dataDir   = flag.String("data-dir", "/data/vibe", "data directory measured for disk usage")

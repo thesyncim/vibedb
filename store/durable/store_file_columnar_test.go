@@ -1659,3 +1659,143 @@ func TestColumnarMacroSplitBoundedTransactionAndSingleMassiveBatch(t *testing.T)
 		}
 	})
 }
+
+func TestFileColumnarBulkBatchesAppendReopenVerify(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bulk_append.vdb")
+	f := openTestColumnarFile(t, path)
+	opts := Options{
+		Durability:        DurabilitySync,
+		ResidentBytes:     32 << 20,
+		MaxDocumentBytes:  16 << 10,
+		MaxBatchDocuments: 64,
+		MaxKeyBytes:       256,
+	}
+	col, err := Create(f, opts)
+	if err != nil {
+		f.Close()
+		t.Fatalf("Create: %v", err)
+	}
+
+	const (
+		totalRows = 20000
+		chunkRows = 4000
+	)
+	for start := 0; start < totalRows; start += chunkRows {
+		end := min(start+chunkRows, totalRows)
+		var keys [][]byte
+		var batches []*columnbatch.Batch
+		for sub := start; sub < end; sub += 1000 {
+			n := min(1000, end-sub)
+			k, b := buildColumnarTestBatch(sub, n)
+			keys = append(keys, k...)
+			batches = append(batches, b)
+		}
+		// Verify append-only ContainsAnyColumnarKey returns false before insert.
+		dupKey, found, cerr := col.ContainsAnyColumnarKey(keys)
+		if cerr != nil {
+			t.Fatalf("ContainsAnyColumnarKey before [%d,%d): %v", start, end, cerr)
+		}
+		if found {
+			t.Fatalf("ContainsAnyColumnarKey unexpectedly found %q before insert", dupKey)
+		}
+		putErr := col.PutColumnarBatches(keys, batches)
+		for _, b := range batches {
+			columnbatch.PutBatch(b)
+		}
+		if putErr != nil {
+			t.Fatalf("PutColumnarBatches [%d,%d): %v", start, end, putErr)
+		}
+		// Verify ContainsAnyColumnarKey detects existing key after insert.
+		probeKeys := [][]byte{keys[len(keys)/2]}
+		gotDup, gotFound, cerr := col.ContainsAnyColumnarKey(probeKeys)
+		if cerr != nil || !gotFound || !bytes.Equal(gotDup, probeKeys[0]) {
+			t.Fatalf("ContainsAnyColumnarKey existing = (%q, %v, %v), want (%q, true, nil)", gotDup, gotFound, cerr, probeKeys[0])
+		}
+	}
+	if col.Len() != totalRows {
+		t.Fatalf("Len() = %d, want %d", col.Len(), totalRows)
+	}
+
+	// Verify ScanColumnarParallel across 1, 2, 4, 8 workers matches exact row count & sum.
+	snap, err := col.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	var wantSum int64
+	for i := 0; i < totalRows; i++ {
+		wantSum += int64(i)
+	}
+	for _, workers := range []int{1, 2, 4, 8} {
+		var rowsSeen atomic.Int64
+		var idSum atomic.Int64
+		if err := snap.ScanColumnarParallel(workers, []int{0}, func(_ int, b *columnbatch.Batch) error {
+			rowsSeen.Add(int64(b.Rows))
+			var local int64
+			for i := 0; i < b.Rows; i++ {
+				local += b.Cols[0].I64[i]
+			}
+			idSum.Add(local)
+			return nil
+		}); err != nil {
+			t.Fatalf("ScanColumnarParallel(workers=%d): %v", workers, err)
+		}
+		if rowsSeen.Load() != totalRows || idSum.Load() != wantSum {
+			t.Fatalf("ScanColumnarParallel(workers=%d): rows=%d sum=%d, want rows=%d sum=%d",
+				workers, rowsSeen.Load(), idSum.Load(), totalRows, wantSum)
+		}
+	}
+	// Verify error propagation in ScanColumnarParallel.
+	sentinel := errors.New("stop-parallel")
+	if err := snap.ScanColumnarParallel(4, []int{0}, func(_ int, _ *columnbatch.Batch) error {
+		return sentinel
+	}); !errors.Is(err, sentinel) {
+		t.Fatalf("ScanColumnarParallel error = %v, want %v", err, sentinel)
+	}
+	if err := snap.Close(); err != nil {
+		t.Fatalf("snap.Close: %v", err)
+	}
+
+	// Update + delete + verify Len() accuracy and Verify() after reopen.
+	updKeys, updBatch := buildColumnarTestBatch(100, 10)
+	if err := col.PutColumnarBatch(updKeys, updBatch); err != nil {
+		columnbatch.PutBatch(updBatch)
+		t.Fatalf("PutColumnarBatch update: %v", err)
+	}
+	columnbatch.PutBatch(updBatch)
+	if col.Len() != totalRows {
+		t.Fatalf("Len() after update = %d, want %d", col.Len(), totalRows)
+	}
+	delKeys := [][]byte{updKeys[0], updKeys[5], updKeys[9]}
+	deleted, err := col.DeleteColumnarKeys(delKeys)
+	if err != nil || deleted != 3 {
+		t.Fatalf("DeleteColumnarKeys = (%d, %v), want (3, nil)", deleted, err)
+	}
+	if col.Len() != totalRows-3 {
+		t.Fatalf("Len() after delete = %d, want %d", col.Len(), totalRows-3)
+	}
+	if err := col.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("f.Close: %v", err)
+	}
+
+	// Reopen and Verify().
+	f2, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("reopen file: %v", err)
+	}
+	defer f2.Close()
+	col2, err := Open(f2, opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer col2.Close()
+	if col2.Len() != totalRows-3 {
+		t.Fatalf("reopened Len() = %d, want %d", col2.Len(), totalRows-3)
+	}
+	if _, err := Verify(f2); err != nil {
+		t.Fatalf("Verify after reopen: %v", err)
+	}
+}

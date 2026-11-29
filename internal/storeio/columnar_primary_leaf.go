@@ -727,6 +727,13 @@ func (v *ColumnarPrimaryLeafView) DecodeInto(dst *columnbatch.Batch) error {
 	return v.DecodeProjectedInto(dst, nil)
 }
 
+// MatchesSchema reports whether the leaf's embedded stripe has the exact same
+// column count, column types, and decimal scales as batch without decoding any
+// column payloads (0 allocs/op).
+func (v *ColumnarPrimaryLeafView) MatchesSchema(batch *columnbatch.Batch) bool {
+	return columnbatch.MatchesStripeSchema(v.stripeData, batch)
+}
+
 // RestampColumnarPrimaryLeafPage copies a validated "VCSB" primary leaf page
 // into dst, updates its generation and bucket LogicalID, and reseals its
 // CRC32C trailer without decoding or re-encoding the columnar payload.
