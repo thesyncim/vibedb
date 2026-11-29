@@ -27,6 +27,8 @@ func run(args []string) int {
 		return runClusterPolicy(args[3:])
 	case "version":
 		return runClusterVersion(args[3:])
+	case "pitr":
+		return runClusterPITR(args[3:])
 	case "nodes", "join", "rebalance", "decommission", "status":
 		return runClusterControl("cluster_"+args[2], args[3:])
 	default:
@@ -48,4 +50,5 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vibedb cluster rebalance --profile <auth-client.vibejson> [--json] [--request-id hex] [--wait duration]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster decommission --profile <auth-client.vibejson> --node <node-id> --incarnation <n> [--json] [--request-id hex] [--wait duration]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster status --profile <auth-client.vibejson> --operation <operation-id> [--json] [--wait duration]")
+	fmt.Fprintln(os.Stderr, "  vibedb cluster pitr (status|prune|restore) --archive <path|s3://...> [...]")
 }
