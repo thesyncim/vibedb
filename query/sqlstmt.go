@@ -169,8 +169,9 @@ type Statement struct {
 	// args is the argument vector the last bind used, retained only so a
 	// prepare-time validation pass has somewhere to put its placeholder
 	// stand-ins without allocating.
-	args        []any
-	prepareMode bool
+	args           []any
+	prepareMode    bool
+	swapLegacyJoin bool
 
 	// nested is allocated only for a statement that actually contains a
 	// subquery. Keeping one pointer here instead of three slice words makes
@@ -1881,6 +1882,13 @@ func (s *Statement) localSpec(p *sqlast.PathExpr) string { return s.render(p, tr
 // handful of paths and each is looked up once per clause that reads it: a map
 // would cost one allocation to build and a hash per lookup to save a pointer
 // comparison that the first word already decides.
+func (s *Statement) drivingSource() int {
+	if s.swapLegacyJoin {
+		return 1
+	}
+	return 0
+}
+
 func (s *Statement) render(p *sqlast.PathExpr, local bool) string {
 	if p == nil {
 		return ""
@@ -1888,7 +1896,7 @@ func (s *Statement) render(p *sqlast.PathExpr, local bool) string {
 	if s.relationJoin() != nil || s.hasRelationBinding() && p.Source == 0 {
 		return s.renderDerived(p, local)
 	}
-	qualified := !local && p.Source != 0
+	qualified := !local && p.Source != s.drivingSource()
 	if len(p.Segments) == 0 && !qualified {
 		return ""
 	}
@@ -1952,7 +1960,11 @@ func (s *Statement) unshadow(start int) []byte {
 	}
 	head := byteview.String(spec[:dot])
 	shadowed := false
-	for i := 1; i < len(s.tree.From); i++ {
+	driving := s.drivingSource()
+	for i := 0; i < len(s.tree.From); i++ {
+		if i == driving {
+			continue
+		}
 		if s.tree.From[i].Alias == head {
 			shadowed = true
 			break

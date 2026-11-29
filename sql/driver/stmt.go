@@ -466,6 +466,12 @@ func (s *stmt) queryRowsCandidates(
 			if err != nil {
 				return nil, err
 			}
+			txJoinRows := maxTransactionDependencyRows(s.conn.tx, s.dependencies)
+			prevWorkers := s.conn.exec.Options.Workers
+			if w := driverDynamicWorkers(prevWorkers, txJoinRows, false); w != prevWorkers {
+				s.conn.exec.Options.Workers = w
+				defer func() { s.conn.exec.Options.Workers = prevWorkers }()
+			}
 			cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 			if err != nil {
 				return nil, err
@@ -545,6 +551,15 @@ func (s *stmt) queryRowsCandidates(
 		// execution. Result cells use executor-owned storage. Clear this wrapper
 		// on errors and panics too, before the caller can retire the transaction.
 		defer s.conn.pointSource.Bind(nil)
+		var txRows uint64
+		if !pointRead && state.snapshot != nil {
+			txRows = state.snapshot.Len()
+		}
+		prevWorkers := s.conn.exec.Options.Workers
+		if w := driverDynamicWorkers(prevWorkers, txRows, pointRead); w != prevWorkers {
+			s.conn.exec.Options.Workers = w
+			defer func() { s.conn.exec.Options.Workers = prevWorkers }()
+		}
 		cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 		if err != nil {
 			return nil, err
@@ -579,6 +594,12 @@ func (s *stmt) queryRowsCandidates(
 			// durable scan/index path. The catalog is needed only until RunInto
 			// returns: durable cells are copied into result- or relation-owned
 			// storage before then.
+			catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
+			prevWorkers := s.conn.exec.Options.Workers
+			if w := driverDynamicWorkers(prevWorkers, catalogRows, false); w != prevWorkers {
+				s.conn.exec.Options.Workers = w
+				defer func() { s.conn.exec.Options.Workers = prevWorkers }()
+			}
 			cursor, runErr := s.query.RunInto(
 				&s.conn.exec,
 				query.FromFileDatabase(*catalog, s.query.Collection()),
@@ -600,11 +621,17 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.open = true
 			return s.conn.resetRows(s, cursor, nil), nil
 		}
+		catalogRows := maxCatalogDependencyRows(catalog, s.dependencies)
 		source, materializeErr := s.conn.materializeDurableJoinSource(
 			ctx, catalog, s.query.Collection(), s.dependencies)
 		closeErr := catalog.Close()
 		if err := errors.Join(materializeErr, closeErr); err != nil {
 			return nil, err
+		}
+		prevWorkers := s.conn.exec.Options.Workers
+		if w := driverDynamicWorkers(prevWorkers, catalogRows, false); w != prevWorkers {
+			s.conn.exec.Options.Workers = w
+			defer func() { s.conn.exec.Options.Workers = prevWorkers }()
 		}
 		cursor, runErr := s.query.RunInto(&s.conn.exec, source, args)
 		if runErr != nil {
@@ -711,6 +738,15 @@ func (s *stmt) queryRowsCandidates(
 	s.conn.db.mu.RUnlock()
 	if err != nil {
 		return nil, err
+	}
+	var scanRows uint64
+	if snapshot != nil {
+		scanRows = snapshot.Len()
+	}
+	prevWorkers := s.conn.exec.Options.Workers
+	if w := driverDynamicWorkers(prevWorkers, scanRows, false); w != prevWorkers {
+		s.conn.exec.Options.Workers = w
+		defer func() { s.conn.exec.Options.Workers = prevWorkers }()
 	}
 	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
 	if err != nil {
