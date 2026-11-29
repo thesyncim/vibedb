@@ -39,6 +39,13 @@ func mixHash64(prev, val uint64) uint64 {
 	return x
 }
 
+// MixHash64 exposes the exact scalar hash mixer used by HashColumn64 so
+// single-column fast paths produce identical hashes to multi-column / nullable
+// HashColumn64 paths across batches and workers.
+func MixHash64(prev, val uint64) uint64 {
+	return mixHash64(prev, val)
+}
+
 // canonicalFloat64Bits normalizes -0.0 to +0.0 and all NaNs to a single
 // canonical NaN bit pattern so equal float64 keys hash identically.
 func canonicalFloat64Bits(v float64) uint64 {

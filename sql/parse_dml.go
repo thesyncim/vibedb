@@ -346,8 +346,8 @@ func (p *Parser) parseInsert() error {
 				return err
 			}
 			rows = append(rows, row)
-			if len(rows) > maxClauseItems {
-				return p.errfAt(row.Pos, "an INSERT may hold at most %d rows", maxClauseItems)
+			if len(rows) > maxInsertRows {
+				return p.errfAt(row.Pos, "an INSERT may hold at most %d rows", maxInsertRows)
 			}
 			if p.tok.kind != tokComma {
 				break

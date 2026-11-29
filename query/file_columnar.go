@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -12,11 +13,56 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
+const (
+	columnarMaxTopNLimit    = 65536
+	columnarParallelMinRows = 8192
+)
+
 var (
 	errStopColumnarScan     = errors.New("query: stop columnar scan")
 	errColumnarProbeHit     = errors.New("query: columnar probe hit")
 	errColumnarNeedFallback = errors.New("query: columnar fallback required")
 )
+
+// columnarPredScratch holds reusable selection-vector buffers for predicate
+// evaluation so single-worker and multi-worker scans share the exact same
+// evaluator with zero allocations once warm.
+type columnarPredScratch struct {
+	selA    []uint16
+	orBase  [][]uint16
+	orAccum [][]uint16
+	orMerge [][]uint16
+}
+
+func (ps *columnarPredScratch) release() {
+	ps.selA = nil
+	ps.orBase = nil
+	ps.orAccum = nil
+	ps.orMerge = nil
+}
+
+// fileColumnarWorker holds per-worker reusable scratch for parallel columnar
+// scans, aggregations, and top-N heaps so warm executions avoid reallocations.
+type fileColumnarWorker struct {
+	pred        columnarPredScratch
+	hashes      []uint64
+	aggs        []columnarAggState
+	groups      columnarGroupTable
+	topN        columnarTopNHeap
+	aggOps      []columnarAggOp
+	rowsScanned uint64
+	batches     uint64
+	peakRows    int
+}
+
+func (w *fileColumnarWorker) release() {
+	w.pred.release()
+	w.hashes = nil
+	w.aggs = nil
+	w.groups.release()
+	w.topN.release()
+	w.aggOps = nil
+}
 
 // fileColumnarScratch owns reusable buffers for direct "VCSB" columnar scans,
 // keeping warm executions at 0 allocs/op.
@@ -26,13 +72,14 @@ type fileColumnarScratch struct {
 	projCols    []int
 	valToBatch  []int
 	numToBatch  []int
-	selA        []uint16
-	orBase      [][]uint16
-	orAccum     [][]uint16
-	orMerge     [][]uint16
+	pred        columnarPredScratch
 	hashes      []uint64
 	aggs        []columnarAggState
+	aggOps      []columnarAggOp
 	groups      columnarGroupTable
+	groupOrder  []int
+	topN        columnarTopNHeap
+	workers     []fileColumnarWorker
 	cachedNames []string
 	fallbackSeg store.Segment
 	rowJSON     []byte
@@ -47,16 +94,31 @@ func (s *fileColumnarScratch) release() {
 	s.projCols = nil
 	s.valToBatch = nil
 	s.numToBatch = nil
-	s.selA = nil
-	s.orBase = nil
-	s.orAccum = nil
-	s.orMerge = nil
+	s.pred.release()
 	s.hashes = nil
 	s.aggs = nil
+	s.aggOps = nil
 	s.groups.release()
+	s.groupOrder = nil
+	s.topN.release()
+	for i := range s.workers {
+		s.workers[i].release()
+	}
+	s.workers = nil
 	s.cachedNames = nil
 	s.fallbackSeg.Reset()
 	s.rowJSON = nil
+}
+
+func (s *fileColumnarScratch) ensureWorkers(n int) []fileColumnarWorker {
+	if cap(s.workers) < n {
+		old := s.workers
+		s.workers = make([]fileColumnarWorker, n)
+		copy(s.workers, old)
+	} else {
+		s.workers = s.workers[:n]
+	}
+	return s.workers
 }
 
 func (w *fileWorkspace) ensureColumnar() *fileColumnarScratch {
@@ -72,6 +134,7 @@ type columnarAggState struct {
 	kind       aggKind
 	colType    columnbatch.ColType
 	scale      int8
+	hasExtreme bool
 	count      int64
 	sumI64     int64
 	sumF64     float64
@@ -79,9 +142,6 @@ type columnarAggState struct {
 	maxI64     int64
 	minF64     float64
 	maxF64     float64
-	hasExtreme bool
-	overflow   bool
-	exact      aggAcc
 }
 
 func (a *columnarAggState) reset(kind aggKind) {
@@ -239,7 +299,21 @@ func (p *plan) canRunColumnarFastPlan() bool {
 		return false
 	}
 	if len(p.order) != 0 {
-		return false
+		if p.grouped {
+			for i := range p.order {
+				if p.order[i].slot < 0 {
+					return false
+				}
+			}
+		} else if !p.singleRow && p.hasLimit && p.limit >= 0 && p.limit <= columnarMaxTopNLimit {
+			for i := range p.order {
+				if p.order[i].value < 0 {
+					return false
+				}
+			}
+		} else {
+			return false
+		}
 	}
 	if p.runtimeSQLPaths {
 		return false
@@ -374,13 +448,144 @@ func (p *plan) runFileColumnarFast(
 		return p.runFileColumnarSingleRowAgg(e, snapshot, projCols, sc, stats)
 	case p.grouped:
 		return p.runFileColumnarGroupedAgg(e, snapshot, projCols, sc, stats)
+	case len(p.order) != 0:
+		return p.runFileColumnarTopN(e, snapshot, projCols, sc, stats)
 	default:
 		return p.runFileColumnarProjection(e, snapshot, projCols, sc, stats)
 	}
 }
 
+func (p *plan) allColumnarCountStar() bool {
+	if len(p.columns) == 0 {
+		return false
+	}
+	for _, pc := range p.columns {
+		if pc.agg != aggCount || pc.value >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeColumnarAggState(dst, src *columnarAggState) bool {
+	if src.count == 0 && !src.hasExtreme {
+		return true
+	}
+	switch dst.kind {
+	case aggCount:
+		dst.count += src.count
+		return true
+	case aggSum, aggAvg:
+		if dst.count == 0 {
+			*dst = *src
+			return true
+		}
+		switch dst.colType {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			total, ok := checkedAddInt64(dst.sumI64, src.sumI64)
+			if !ok {
+				return false
+			}
+			dst.sumI64 = total
+			dst.count += src.count
+			return true
+		case columnbatch.TypeFloat64:
+			dst.sumF64 += src.sumF64
+			dst.count += src.count
+			return true
+		default:
+			dst.count += src.count
+			return true
+		}
+	case aggMin, aggMax:
+		if !src.hasExtreme {
+			return true
+		}
+		if !dst.hasExtreme {
+			*dst = *src
+			return true
+		}
+		switch dst.colType {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			if src.minI64 < dst.minI64 {
+				dst.minI64 = src.minI64
+			}
+			if src.maxI64 > dst.maxI64 {
+				dst.maxI64 = src.maxI64
+			}
+		case columnbatch.TypeFloat64:
+			if src.minF64 < dst.minF64 {
+				dst.minF64 = src.minF64
+			}
+			if src.maxF64 > dst.maxF64 {
+				dst.maxF64 = src.maxF64
+			}
+		}
+		dst.count += src.count
+		return true
+	}
+	return true
+}
+
+func (p *plan) accumulateColumnarSingleRowBatch(
+	b *columnbatch.Batch,
+	valToBatch []int,
+	numToBatch []int,
+	aggs []columnarAggState,
+	pred *columnarPredScratch,
+) error {
+	var sel []uint16
+	filtered := false
+	if p.where != nil {
+		var ok bool
+		sel, ok = evalColumnarPredicate(p.where, b, valToBatch, nil, pred)
+		if !ok {
+			return errColumnarNeedFallback
+		}
+		filtered = true
+		if len(sel) == 0 {
+			return nil
+		}
+	}
+	for ci, pc := range p.columns {
+		st := &aggs[ci]
+		switch pc.agg {
+		case aggCount:
+			if pc.value < 0 {
+				if filtered {
+					st.count += int64(len(sel))
+				} else {
+					st.count += int64(b.Rows)
+				}
+			} else {
+				slot := valToBatch[pc.value]
+				if slot >= 0 {
+					col := &b.Cols[slot]
+					if filtered {
+						st.count += columnbatch.CountNonNull(col, sel)
+					} else {
+						st.count += columnbatch.CountNonNull(col, nil)
+					}
+				}
+			}
+		case aggSum, aggAvg, aggMin, aggMax:
+			slot := numToBatch[pc.num]
+			if slot < 0 {
+				continue
+			}
+			col := &b.Cols[slot]
+			if !accumulateColumnarBatchAgg(st, col, sel, filtered) {
+				return errColumnarNeedFallback
+			}
+		}
+	}
+	return nil
+}
+
 // runFileColumnarSingleRowAgg executes ungrouped aggregates (COUNT(*), COUNT(c),
-// SUM, AVG, MIN, MAX) directly over ScanColumnarInto with SIMD filter & agg kernels.
+// SUM, AVG, MIN, MAX) directly over ScanColumnarInto / ScanColumnarParallel
+// with SIMD filter & agg kernels, plus an O(1) metadata fast path for
+// unfiltered COUNT(*).
 func (p *plan) runFileColumnarSingleRowAgg(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -398,6 +603,30 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		e.Stats = stats
 		return true, nil
 	}
+
+	// O(1) metadata fast path: SELECT COUNT(*) FROM t with no WHERE predicate
+	// is answered directly from the snapshot's exact atomic row count without
+	// scanning or decoding any columnar leaves.
+	if p.where == nil && p.allColumnarCountStar() {
+		r := &e.Result
+		if err := prepareResult(r, p, 1); err != nil {
+			return true, err
+		}
+		cnt := int64(snapshot.Len())
+		for i := range p.columns {
+			r.Columns[i].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
+		}
+		r.RowCount = 1
+		stats.Workers = 1
+		stats.RowsScanned = 0
+		stats.Batches = 0
+		stats.PeakBatchRows = 0
+		stats.ColumnarScan = true
+		stats.ColumnarProjectedCols = 0
+		e.Stats = stats
+		return true, nil
+	}
+
 	numCols := len(p.columns)
 	if cap(sc.aggs) < numCols {
 		sc.aggs = make([]columnarAggState, numCols)
@@ -411,68 +640,77 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	var rowsScanned uint64
 	var batches uint64
 	var peakRows int
+	workers := stats.Workers
+	if workers < 1 || snapshot.Len() < columnarParallelMinRows {
+		workers = 1
+	}
 
-	scanErr := snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-		if err := e.Workspace.checkCanceled(); err != nil {
-			return err
-		}
-		if b.Rows == 0 {
-			return nil
-		}
-		batches++
-		rowsScanned += uint64(b.Rows)
-		if b.Rows > peakRows {
-			peakRows = b.Rows
-		}
-
-		var sel []uint16
-		filtered := false
-		if p.where != nil {
-			var ok bool
-			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, sc)
-			if !ok {
-				return errColumnarNeedFallback
+	var scanErr error
+	if workers == 1 {
+		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
+			if err := e.Workspace.checkCanceled(); err != nil {
+				return err
 			}
-			filtered = true
-			if len(sel) == 0 {
+			if b.Rows == 0 {
 				return nil
 			}
+			batches++
+			rowsScanned += uint64(b.Rows)
+			if b.Rows > peakRows {
+				peakRows = b.Rows
+			}
+			return p.accumulateColumnarSingleRowBatch(b, sc.valToBatch, sc.numToBatch, sc.aggs, &sc.pred)
+		})
+	} else {
+		ws := sc.ensureWorkers(workers)
+		for w := 0; w < workers; w++ {
+			if cap(ws[w].aggs) < numCols {
+				ws[w].aggs = make([]columnarAggState, numCols)
+			} else {
+				ws[w].aggs = ws[w].aggs[:numCols]
+			}
+			for i, col := range p.columns {
+				ws[w].aggs[i].reset(col.agg)
+			}
+			ws[w].rowsScanned = 0
+			ws[w].batches = 0
+			ws[w].peakRows = 0
 		}
-
-		for ci, pc := range p.columns {
-			st := &sc.aggs[ci]
-			switch pc.agg {
-			case aggCount:
-				if pc.value < 0 {
-					if filtered {
-						st.count += int64(len(sel))
-					} else {
-						st.count += int64(b.Rows)
-					}
-				} else {
-					slot := sc.valToBatch[pc.value]
-					if slot >= 0 {
-						col := &b.Cols[slot]
-						if filtered {
-							st.count += columnbatch.CountNonNull(col, sel)
-						} else {
-							st.count += columnbatch.CountNonNull(col, nil)
-						}
+		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
+			if err := e.Workspace.checkCanceled(); err != nil {
+				return err
+			}
+			if b.Rows == 0 {
+				return nil
+			}
+			ww := &ws[w]
+			ww.batches++
+			ww.rowsScanned += uint64(b.Rows)
+			if b.Rows > ww.peakRows {
+				ww.peakRows = b.Rows
+			}
+			return p.accumulateColumnarSingleRowBatch(b, sc.valToBatch, sc.numToBatch, ww.aggs, &ww.pred)
+		})
+		if scanErr == nil {
+			for w := 0; w < workers; w++ {
+				ww := &ws[w]
+				rowsScanned += ww.rowsScanned
+				batches += ww.batches
+				if ww.peakRows > peakRows {
+					peakRows = ww.peakRows
+				}
+				for ci := range p.columns {
+					if !mergeColumnarAggState(&sc.aggs[ci], &ww.aggs[ci]) {
+						scanErr = errColumnarNeedFallback
+						break
 					}
 				}
-			case aggSum, aggAvg, aggMin, aggMax:
-				slot := sc.numToBatch[pc.num]
-				if slot < 0 {
-					continue
-				}
-				col := &b.Cols[slot]
-				if !accumulateColumnarBatchAgg(st, col, sel, filtered) {
-					return errColumnarNeedFallback
+				if scanErr != nil {
+					break
 				}
 			}
 		}
-		return nil
-	})
+	}
 	if errors.Is(scanErr, errColumnarNeedFallback) {
 		return false, nil
 	}
@@ -494,7 +732,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	}
 	r.RowCount = 1
 
-	stats.Workers = 1
+	stats.Workers = workers
 	stats.RowsScanned = rowsScanned
 	stats.Batches = batches
 	stats.PeakBatchRows = peakRows
@@ -838,7 +1076,7 @@ func (p *plan) runFileColumnarProjection(
 		filtered := false
 		if p.where != nil {
 			var ok bool
-			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, sc)
+			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, &sc.pred)
 			if !ok {
 				return errColumnarNeedFallback
 			}
@@ -942,6 +1180,730 @@ func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
 	default:
 		return nullCell()
 	}
+}
+
+// --- Columnar Ordered Comparison & Bounded Top-N Heap ---
+
+func compareColumnarKeyVal(a, b *columnarGroupKeyVal, arenaA, arenaB []byte, dir Direction) int {
+	if a.isNull || b.isNull {
+		if a.isNull && b.isNull {
+			return 0
+		}
+		if dir >= AscNullsLast {
+			if a.isNull == (dir == DescNullsFirst) {
+				return -1
+			}
+			return 1
+		}
+		// Asc: NULLs first (-1); Desc: NULLs last (+1).
+		if a.isNull {
+			if dir == Desc {
+				return 1
+			}
+			return -1
+		}
+		if dir == Desc {
+			return -1
+		}
+		return 1
+	}
+	var cmp int
+	switch a.typ {
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		switch {
+		case a.i64 < b.i64:
+			cmp = -1
+		case a.i64 > b.i64:
+			cmp = 1
+		}
+	case columnbatch.TypeFloat64:
+		af, bf := a.f64, b.f64
+		switch {
+		case af < bf:
+			cmp = -1
+		case af > bf:
+			cmp = 1
+		case math.IsNaN(af) && !math.IsNaN(bf):
+			cmp = 1
+		case !math.IsNaN(af) && math.IsNaN(bf):
+			cmp = -1
+		}
+	case columnbatch.TypeBool:
+		if a.bval != b.bval {
+			if !a.bval {
+				cmp = -1
+			} else {
+				cmp = 1
+			}
+		}
+	case columnbatch.TypeBytes:
+		cmp = bytes.Compare(arenaA[a.strOff:a.strOff+a.strLen], arenaB[b.strOff:b.strOff+b.strLen])
+	}
+	if dir == Desc || dir == DescNullsFirst {
+		return -cmp
+	}
+	return cmp
+}
+
+func compareBatchCellToKeyVal(
+	col *columnbatch.Column,
+	row int,
+	kv *columnarGroupKeyVal,
+	arena []byte,
+	dir Direction,
+) int {
+	aNull := col == nil || col.IsNull(row)
+	if aNull || kv.isNull {
+		if aNull && kv.isNull {
+			return 0
+		}
+		if dir >= AscNullsLast {
+			if aNull == (dir == DescNullsFirst) {
+				return -1
+			}
+			return 1
+		}
+		if aNull {
+			if dir == Desc {
+				return 1
+			}
+			return -1
+		}
+		if dir == Desc {
+			return -1
+		}
+		return 1
+	}
+	var cmp int
+	switch col.Type {
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		av, bv := col.I64[row], kv.i64
+		if av < bv {
+			cmp = -1
+		} else if av > bv {
+			cmp = 1
+		}
+	case columnbatch.TypeFloat64:
+		af, bf := col.F64[row], kv.f64
+		switch {
+		case af < bf:
+			cmp = -1
+		case af > bf:
+			cmp = 1
+		case math.IsNaN(af) && !math.IsNaN(bf):
+			cmp = 1
+		case !math.IsNaN(af) && math.IsNaN(bf):
+			cmp = -1
+		}
+	case columnbatch.TypeBool:
+		av, bv := col.Bool(row), kv.bval
+		if av != bv {
+			if !av {
+				cmp = -1
+			} else {
+				cmp = 1
+			}
+		}
+	case columnbatch.TypeBytes:
+		cmp = bytes.Compare(col.Bytes(row), arena[kv.strOff:kv.strOff+kv.strLen])
+	}
+	if dir == Desc || dir == DescNullsFirst {
+		return -cmp
+	}
+	return cmp
+}
+
+func extractBatchKeyVal(col *columnbatch.Column, row int, arena *[]byte) columnarGroupKeyVal {
+	if col == nil || col.IsNull(row) {
+		if col != nil {
+			return columnarGroupKeyVal{isNull: true, typ: col.Type, scale: col.Scale}
+		}
+		return columnarGroupKeyVal{isNull: true}
+	}
+	kv := columnarGroupKeyVal{typ: col.Type, scale: col.Scale}
+	switch col.Type {
+	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+		kv.i64 = col.I64[row]
+	case columnbatch.TypeFloat64:
+		kv.f64 = col.F64[row]
+	case columnbatch.TypeBool:
+		kv.bval = col.Bool(row)
+	case columnbatch.TypeBytes:
+		raw := col.Bytes(row)
+		kv.strOff = len(*arena)
+		kv.strLen = len(raw)
+		*arena = append(*arena, raw...)
+	}
+	return kv
+}
+
+// columnarTopNHeap maintains a bounded max-heap of at most limit winning rows
+// (worst winner at index 0) with zero Go pointers per row so warm Top-N scans
+// allocate nothing.
+type columnarTopNHeap struct {
+	limit      int
+	numOrder   int
+	numProj    int
+	orderDirs  []Direction
+	slots      []int                 // heap of slot indices into orderVals/projVals
+	orderVals  []columnarGroupKeyVal // stride numOrder per slot
+	projVals   []columnarGroupKeyVal // stride numProj per slot
+	arena      []byte
+	arenaTmp   []byte
+	liveBytes  int
+	count      int
+}
+
+func (h *columnarTopNHeap) reset(limit int, order []planOrder, numProj int) {
+	h.limit = limit
+	h.numOrder = len(order)
+	h.numProj = numProj
+	if cap(h.orderDirs) < len(order) {
+		h.orderDirs = make([]Direction, len(order))
+	} else {
+		h.orderDirs = h.orderDirs[:len(order)]
+	}
+	for i := range order {
+		h.orderDirs[i] = order[i].dir
+	}
+	h.slots = h.slots[:0]
+	h.orderVals = h.orderVals[:0]
+	h.projVals = h.projVals[:0]
+	h.arena = h.arena[:0]
+	h.arenaTmp = h.arenaTmp[:0]
+	h.liveBytes = 0
+	h.count = 0
+}
+
+func (h *columnarTopNHeap) release() {
+	h.orderDirs = nil
+	h.slots = nil
+	h.orderVals = nil
+	h.projVals = nil
+	h.arena = nil
+	h.arenaTmp = nil
+	h.liveBytes = 0
+	h.count = 0
+}
+
+// compactArenaIfNeeded reclaims dead string bytes left behind by evicted heap
+// winners so pathological eviction orders stay bounded to O(live winners).
+func (h *columnarTopNHeap) compactArenaIfNeeded() {
+	if len(h.arena) <= 64*1024 || len(h.arena) <= h.liveBytes*4 {
+		return
+	}
+	dst := h.arenaTmp[:0]
+	for i := range h.orderVals {
+		kv := &h.orderVals[i]
+		if !kv.isNull && kv.typ == columnbatch.TypeBytes && kv.strLen > 0 {
+			off := len(dst)
+			dst = append(dst, h.arena[kv.strOff:kv.strOff+kv.strLen]...)
+			kv.strOff = off
+		}
+	}
+	for i := range h.projVals {
+		kv := &h.projVals[i]
+		if !kv.isNull && kv.typ == columnbatch.TypeBytes && kv.strLen > 0 {
+			off := len(dst)
+			dst = append(dst, h.arena[kv.strOff:kv.strOff+kv.strLen]...)
+			kv.strOff = off
+		}
+	}
+	h.arenaTmp = h.arena[:0]
+	h.arena = dst
+	h.liveBytes = len(dst)
+}
+
+// worse reports whether slotA sorts strictly AFTER slotB (so slotA should sit
+// closer to the max-heap root and be evicted first).
+func (h *columnarTopNHeap) worse(slotA, slotB int) bool {
+	baseA := slotA * h.numOrder
+	baseB := slotB * h.numOrder
+	for i := 0; i < h.numOrder; i++ {
+		c := compareColumnarKeyVal(&h.orderVals[baseA+i], &h.orderVals[baseB+i], h.arena, h.arena, h.orderDirs[i])
+		if c != 0 {
+			return c > 0
+		}
+	}
+	return false
+}
+
+func (h *columnarTopNHeap) siftUp(idx int) {
+	for idx > 0 {
+		parent := (idx - 1) >> 1
+		if !h.worse(h.slots[idx], h.slots[parent]) {
+			break
+		}
+		h.slots[idx], h.slots[parent] = h.slots[parent], h.slots[idx]
+		idx = parent
+	}
+}
+
+func (h *columnarTopNHeap) siftDown(idx int) {
+	n := len(h.slots)
+	for {
+		left := (idx << 1) + 1
+		if left >= n {
+			break
+		}
+		largest := left
+		if right := left + 1; right < n && h.worse(h.slots[right], h.slots[left]) {
+			largest = right
+		}
+		if !h.worse(h.slots[largest], h.slots[idx]) {
+			break
+		}
+		h.slots[idx], h.slots[largest] = h.slots[largest], h.slots[idx]
+		idx = largest
+	}
+}
+
+func (h *columnarTopNHeap) pushFromBatch(
+	b *columnbatch.Batch,
+	row int,
+	orderSlots []int,
+	projSlots []int,
+) {
+	if h.count < h.limit {
+		slot := h.count
+		h.count++
+		for _, os := range orderSlots {
+			var col *columnbatch.Column
+			if os >= 0 {
+				col = &b.Cols[os]
+			}
+			kv := extractBatchKeyVal(col, row, &h.arena)
+			h.liveBytes += kv.strLen
+			h.orderVals = append(h.orderVals, kv)
+		}
+		for _, ps := range projSlots {
+			var col *columnbatch.Column
+			if ps >= 0 {
+				col = &b.Cols[ps]
+			}
+			kv := extractBatchKeyVal(col, row, &h.arena)
+			h.liveBytes += kv.strLen
+			h.projVals = append(h.projVals, kv)
+		}
+		h.slots = append(h.slots, slot)
+		h.siftUp(len(h.slots) - 1)
+		return
+	}
+	// Replace worst element at heap root (h.slots[0]).
+	slot := h.slots[0]
+	oBase := slot * h.numOrder
+	for i, os := range orderSlots {
+		var col *columnbatch.Column
+		if os >= 0 {
+			col = &b.Cols[os]
+		}
+		h.liveBytes -= h.orderVals[oBase+i].strLen
+		kv := extractBatchKeyVal(col, row, &h.arena)
+		h.liveBytes += kv.strLen
+		h.orderVals[oBase+i] = kv
+	}
+	pBase := slot * h.numProj
+	for i, ps := range projSlots {
+		var col *columnbatch.Column
+		if ps >= 0 {
+			col = &b.Cols[ps]
+		}
+		h.liveBytes -= h.projVals[pBase+i].strLen
+		kv := extractBatchKeyVal(col, row, &h.arena)
+		h.liveBytes += kv.strLen
+		h.projVals[pBase+i] = kv
+	}
+	h.siftDown(0)
+	h.compactArenaIfNeeded()
+}
+
+func (h *columnarTopNHeap) mergeFrom(src *columnarTopNHeap) {
+	for _, srcSlot := range src.slots {
+		oSrc := srcSlot * src.numOrder
+		pSrc := srcSlot * src.numProj
+		if h.count < h.limit {
+			slot := h.count
+			h.count++
+			for i := 0; i < h.numOrder; i++ {
+				kv := src.orderVals[oSrc+i]
+				if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+					raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
+					kv.strOff = len(h.arena)
+					h.arena = append(h.arena, raw...)
+					h.liveBytes += len(raw)
+				}
+				h.orderVals = append(h.orderVals, kv)
+			}
+			for i := 0; i < h.numProj; i++ {
+				kv := src.projVals[pSrc+i]
+				if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+					raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
+					kv.strOff = len(h.arena)
+					h.arena = append(h.arena, raw...)
+					h.liveBytes += len(raw)
+				}
+				h.projVals = append(h.projVals, kv)
+			}
+			h.slots = append(h.slots, slot)
+			h.siftUp(len(h.slots) - 1)
+			continue
+		}
+		// Compare srcSlot against h's worst element at h.slots[0].
+		worstSlot := h.slots[0]
+		wBase := worstSlot * h.numOrder
+		better := false
+		for i := 0; i < h.numOrder; i++ {
+			c := compareColumnarKeyVal(&src.orderVals[oSrc+i], &h.orderVals[wBase+i], src.arena, h.arena, h.orderDirs[i])
+			if c != 0 {
+				better = c < 0
+				break
+			}
+		}
+		if !better {
+			continue
+		}
+		for i := 0; i < h.numOrder; i++ {
+			h.liveBytes -= h.orderVals[wBase+i].strLen
+			kv := src.orderVals[oSrc+i]
+			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+				raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
+				kv.strOff = len(h.arena)
+				h.arena = append(h.arena, raw...)
+				h.liveBytes += len(raw)
+			}
+			h.orderVals[wBase+i] = kv
+		}
+		pBase := worstSlot * h.numProj
+		for i := 0; i < h.numProj; i++ {
+			h.liveBytes -= h.projVals[pBase+i].strLen
+			kv := src.projVals[pSrc+i]
+			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+				raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
+				kv.strOff = len(h.arena)
+				h.arena = append(h.arena, raw...)
+				h.liveBytes += len(raw)
+			}
+			h.projVals[pBase+i] = kv
+		}
+		h.siftDown(0)
+		h.compactArenaIfNeeded()
+	}
+}
+
+// runFileColumnarTopN executes SELECT ... FROM t [WHERE ...] ORDER BY ... LIMIT k
+// directly over ScanColumnarInto / ScanColumnarParallel using a bounded max-heap
+// of size k with fast first-key rejection and zero JSON materialization.
+func (p *plan) runFileColumnarTopN(
+	e *Exec,
+	snapshot *durable.Snapshot,
+	projCols []int,
+	sc *fileColumnarScratch,
+	stats ExecStats,
+) (bool, error) {
+	k := p.limit
+	if k == 0 {
+		if err := prepareResult(&e.Result, p, 0); err != nil {
+			return true, err
+		}
+		stats.Workers = 1
+		stats.ColumnarScan = true
+		stats.ColumnarProjectedCols = len(projCols)
+		e.Stats = stats
+		return true, nil
+	}
+	for _, pc := range p.columns {
+		if pc.value < 0 {
+			return false, nil
+		}
+	}
+
+	var orderSlotsBuf [16]int
+	var orderSlots []int
+	if len(p.order) <= len(orderSlotsBuf) {
+		orderSlots = orderSlotsBuf[:len(p.order)]
+	} else {
+		orderSlots = make([]int, len(p.order))
+	}
+	for i, o := range p.order {
+		orderSlots[i] = sc.valToBatch[o.value]
+	}
+
+	var projSlotsBuf [32]int
+	var projSlots []int
+	if len(p.columns) <= len(projSlotsBuf) {
+		projSlots = projSlotsBuf[:len(p.columns)]
+	} else {
+		projSlots = make([]int, len(p.columns))
+	}
+	for i, pc := range p.columns {
+		projSlots[i] = sc.valToBatch[pc.value]
+	}
+
+	dir0 := p.order[0].dir
+	os0 := orderSlots[0]
+	numOrder := len(p.order)
+
+	processBatch := func(b *columnbatch.Batch, h *columnarTopNHeap, pred *columnarPredScratch) error {
+		for _, os := range orderSlots {
+			if os >= 0 && b.Cols[os].Type == columnbatch.TypeDynamic {
+				return errColumnarNeedFallback
+			}
+		}
+		for _, ps := range projSlots {
+			if ps >= 0 && b.Cols[ps].Type == columnbatch.TypeDynamic {
+				return errColumnarNeedFallback
+			}
+		}
+
+		var sel []uint16
+		filtered := false
+		if p.where != nil {
+			var ok bool
+			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, pred)
+			if !ok {
+				return errColumnarNeedFallback
+			}
+			filtered = true
+			if len(sel) == 0 {
+				return nil
+			}
+		}
+
+		active := b.Rows
+		if filtered {
+			active = len(sel)
+		}
+
+		var col0 *columnbatch.Column
+		if os0 >= 0 {
+			col0 = &b.Cols[os0]
+		}
+
+		// Specialized inner loop for the hottest case: non-null float64 or int64
+		// primary sort key once the heap is full (rejects >99.9% of rows in 1 compare).
+		if col0 != nil && !col0.HasNulls() {
+			switch col0.Type {
+			case columnbatch.TypeFloat64:
+				f64 := col0.F64
+				desc := dir0 == Desc || dir0 == DescNullsFirst
+				for idx := 0; idx < active; idx++ {
+					row := idx
+					if filtered {
+						row = int(sel[idx])
+					}
+					if h.count == k {
+						worstSlot := h.slots[0]
+						w0 := &h.orderVals[worstSlot*numOrder]
+						if !w0.isNull {
+							v := f64[row]
+							if desc {
+								if v < w0.f64 {
+									continue
+								}
+								if !(v > w0.f64) {
+									if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+										continue
+									}
+								}
+							} else {
+								if v > w0.f64 {
+									continue
+								}
+								if !(v < w0.f64) {
+									if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+										continue
+									}
+								}
+							}
+						} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+							continue
+						}
+					}
+					h.pushFromBatch(b, row, orderSlots, projSlots)
+				}
+				return nil
+			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+				i64 := col0.I64
+				desc := dir0 == Desc || dir0 == DescNullsFirst
+				for idx := 0; idx < active; idx++ {
+					row := idx
+					if filtered {
+						row = int(sel[idx])
+					}
+					if h.count == k {
+						worstSlot := h.slots[0]
+						w0 := &h.orderVals[worstSlot*numOrder]
+						if !w0.isNull {
+							v := i64[row]
+							if desc {
+								if v < w0.i64 {
+									continue
+								}
+								if v == w0.i64 {
+									if !rowBeatsHeapRoot(b, row, h, orderSlots, 1) {
+										continue
+									}
+								}
+							} else {
+								if v > w0.i64 {
+									continue
+								}
+								if v == w0.i64 {
+									if !rowBeatsHeapRoot(b, row, h, orderSlots, 1) {
+										continue
+									}
+								}
+							}
+						} else if !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+							continue
+						}
+					}
+					h.pushFromBatch(b, row, orderSlots, projSlots)
+				}
+				return nil
+			}
+		}
+
+		// General typed loop (nullable columns, bytes, bool).
+		for idx := 0; idx < active; idx++ {
+			row := idx
+			if filtered {
+				row = int(sel[idx])
+			}
+			if h.count == k && !rowBeatsHeapRoot(b, row, h, orderSlots, 0) {
+				continue
+			}
+			h.pushFromBatch(b, row, orderSlots, projSlots)
+		}
+		return nil
+	}
+
+	var rowsScanned uint64
+	var batches uint64
+	var peakRows int
+	workers := stats.Workers
+	if workers < 1 || snapshot.Len() < columnarParallelMinRows {
+		workers = 1
+	}
+
+	sc.topN.reset(k, p.order, len(p.columns))
+	var scanErr error
+	if workers == 1 {
+		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
+			if err := e.Workspace.checkCanceled(); err != nil {
+				return err
+			}
+			if b.Rows == 0 {
+				return nil
+			}
+			batches++
+			rowsScanned += uint64(b.Rows)
+			if b.Rows > peakRows {
+				peakRows = b.Rows
+			}
+			return processBatch(b, &sc.topN, &sc.pred)
+		})
+	} else {
+		ws := sc.ensureWorkers(workers)
+		for w := 0; w < workers; w++ {
+			ws[w].topN.reset(k, p.order, len(p.columns))
+			ws[w].rowsScanned = 0
+			ws[w].batches = 0
+			ws[w].peakRows = 0
+		}
+		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
+			if err := e.Workspace.checkCanceled(); err != nil {
+				return err
+			}
+			if b.Rows == 0 {
+				return nil
+			}
+			ww := &ws[w]
+			ww.batches++
+			ww.rowsScanned += uint64(b.Rows)
+			if b.Rows > ww.peakRows {
+				ww.peakRows = b.Rows
+			}
+			return processBatch(b, &ww.topN, &ww.pred)
+		})
+		if scanErr == nil {
+			for w := 0; w < workers; w++ {
+				ww := &ws[w]
+				rowsScanned += ww.rowsScanned
+				batches += ww.batches
+				if ww.peakRows > peakRows {
+					peakRows = ww.peakRows
+				}
+				sc.topN.mergeFrom(&ww.topN)
+			}
+		}
+	}
+	if errors.Is(scanErr, errColumnarNeedFallback) {
+		return false, nil
+	}
+	if scanErr != nil {
+		return true, scanErr
+	}
+
+	// Sort the <= k winners in exact ORDER BY order.
+	winners := sc.topN.slots
+	slices.SortFunc(winners, func(a, b int) int {
+		baseA := a * numOrder
+		baseB := b * numOrder
+		for i := 0; i < numOrder; i++ {
+			c := compareColumnarKeyVal(&sc.topN.orderVals[baseA+i], &sc.topN.orderVals[baseB+i], sc.topN.arena, sc.topN.arena, sc.topN.orderDirs[i])
+			if c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
+
+	outRows := len(winners)
+	r := &e.Result
+	if err := prepareResult(r, p, outRows); err != nil {
+		return true, err
+	}
+	numProj := len(p.columns)
+	for rowOut, slot := range winners {
+		pBase := slot * numProj
+		for ci := 0; ci < numProj; ci++ {
+			r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(&sc.topN.projVals[pBase+ci], sc.topN.arena, r)
+		}
+	}
+	r.RowCount = outRows
+
+	stats.Workers = workers
+	stats.RowsScanned = rowsScanned
+	stats.ProjectedRows = uint64(outRows)
+	stats.Batches = batches
+	stats.PeakBatchRows = peakRows
+	stats.ColumnarScan = true
+	stats.ColumnarProjectedCols = len(projCols)
+	e.Stats = stats
+	return true, nil
+}
+
+func rowBeatsHeapRoot(
+	b *columnbatch.Batch,
+	row int,
+	h *columnarTopNHeap,
+	orderSlots []int,
+	startKey int,
+) bool {
+	worstSlot := h.slots[0]
+	wBase := worstSlot * h.numOrder
+	for i := startKey; i < h.numOrder; i++ {
+		var col *columnbatch.Column
+		if os := orderSlots[i]; os >= 0 {
+			col = &b.Cols[os]
+		}
+		c := compareBatchCellToKeyVal(col, row, &h.orderVals[wBase+i], h.arena, h.orderDirs[i])
+		if c != 0 {
+			return c < 0
+		}
+	}
+	return false
 }
 
 // --- Vectorized GROUP BY over "VCSB" ---
@@ -1124,6 +2086,286 @@ func (g *columnarGroupTable) findOrInsert(
 	return entryIdx
 }
 
+type columnarAggOpCode uint8
+
+const (
+	aggOpCountStar columnarAggOpCode = iota + 1
+	aggOpCountCol
+	aggOpSumI64
+	aggOpSumF64
+	aggOpMinMaxI64
+	aggOpMinMaxF64
+)
+
+type columnarAggOp struct {
+	code    columnarAggOpCode
+	aggIdx  int
+	colSlot int
+	colType columnbatch.ColType
+	scale   int8
+}
+
+func buildColumnarAggOps(dst []columnarAggOp, planCols []planColumn, valToBatch, numToBatch []int, b *columnbatch.Batch) ([]columnarAggOp, bool) {
+	dst = dst[:0]
+	for ci, pc := range planCols {
+		if pc.agg == aggNone {
+			continue
+		}
+		switch pc.agg {
+		case aggCount:
+			if pc.value < 0 {
+				dst = append(dst, columnarAggOp{code: aggOpCountStar, aggIdx: ci, colSlot: -1})
+			} else {
+				slot := valToBatch[pc.value]
+				if slot >= 0 {
+					dst = append(dst, columnarAggOp{code: aggOpCountCol, aggIdx: ci, colSlot: slot})
+				}
+			}
+		case aggSum, aggAvg, aggMin, aggMax:
+			slot := numToBatch[pc.num]
+			if slot < 0 {
+				continue
+			}
+			col := &b.Cols[slot]
+			switch col.Type {
+			case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+				code := aggOpSumI64
+				if pc.agg == aggMin || pc.agg == aggMax {
+					code = aggOpMinMaxI64
+				}
+				dst = append(dst, columnarAggOp{code: code, aggIdx: ci, colSlot: slot, colType: col.Type, scale: col.Scale})
+			case columnbatch.TypeFloat64:
+				code := aggOpSumF64
+				if pc.agg == aggMin || pc.agg == aggMax {
+					code = aggOpMinMaxF64
+				}
+				dst = append(dst, columnarAggOp{code: code, aggIdx: ci, colSlot: slot, colType: col.Type})
+			case columnbatch.TypeDynamic:
+				return dst, false
+			}
+		}
+	}
+	return dst, true
+}
+
+func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColType, scale int8, planCols []planColumn) int {
+	h := columnbatch.MixHash64(0, uint64(v))
+	if len(g.buckets) == 0 {
+		g.ensureCapacity(64)
+	} else if (len(g.entries)+1)*2 > len(g.buckets) {
+		g.ensureCapacity(len(g.buckets) * 2)
+	}
+	mask := uint64(len(g.buckets) - 1)
+	slot := h & mask
+	for {
+		idx := g.buckets[slot]
+		if idx == 0 {
+			break
+		}
+		e := &g.entries[idx-1]
+		if e.hash == h {
+			kv := &g.keys[e.keyStart]
+			if !kv.isNull && kv.i64 == v {
+				return int(idx - 1)
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	entryIdx := len(g.entries)
+	keyStart := len(g.keys)
+	g.keys = append(g.keys, columnarGroupKeyVal{typ: colType, scale: scale, i64: v})
+	aggStart := len(g.aggs)
+	for _, pc := range planCols {
+		g.aggs = append(g.aggs, columnarAggState{kind: pc.agg})
+	}
+	g.entries = append(g.entries, columnarGroupEntry{
+		hash:     h,
+		keyStart: keyStart,
+		aggStart: aggStart,
+	})
+	g.buckets[slot] = int32(entryIdx + 1)
+	return entryIdx
+}
+
+func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []columnarGroupKeyVal, srcArena []byte) bool {
+	for k := range srcKeys {
+		a := &g.keys[entry.keyStart+k]
+		b := &srcKeys[k]
+		if a.isNull != b.isNull {
+			return false
+		}
+		if a.isNull {
+			continue
+		}
+		if a.typ != b.typ {
+			return false
+		}
+		switch a.typ {
+		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
+			if a.i64 != b.i64 {
+				return false
+			}
+		case columnbatch.TypeFloat64:
+			if math.IsNaN(a.f64) && math.IsNaN(b.f64) {
+				continue
+			}
+			if math.Float64bits(a.f64) != math.Float64bits(b.f64) && !(a.f64 == 0 && b.f64 == 0) {
+				return false
+			}
+		case columnbatch.TypeBool:
+			if a.bval != b.bval {
+				return false
+			}
+		case columnbatch.TypeBytes:
+			if !bytes.Equal(g.arena[a.strOff:a.strOff+a.strLen], srcArena[b.strOff:b.strOff+b.strLen]) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (g *columnarGroupTable) mergeFrom(src *columnarGroupTable, numGroupCols int, planCols []planColumn) bool {
+	numAggs := len(planCols)
+	for ei := range src.entries {
+		se := &src.entries[ei]
+		srcKeys := src.keys[se.keyStart : se.keyStart+numGroupCols]
+		if len(g.buckets) == 0 {
+			g.ensureCapacity(64)
+		} else if (len(g.entries)+1)*2 > len(g.buckets) {
+			g.ensureCapacity(len(g.buckets) * 2)
+		}
+		mask := uint64(len(g.buckets) - 1)
+		slot := se.hash & mask
+		foundIdx := -1
+		for {
+			idx := g.buckets[slot]
+			if idx == 0 {
+				break
+			}
+			de := &g.entries[idx-1]
+			if de.hash == se.hash && g.matchKeyVals(de, srcKeys, src.arena) {
+				foundIdx = int(idx - 1)
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+		if foundIdx >= 0 {
+			dstAggs := g.aggs[g.entries[foundIdx].aggStart:]
+			srcAggs := src.aggs[se.aggStart:]
+			for ci := 0; ci < numAggs; ci++ {
+				if planCols[ci].agg == aggNone {
+					continue
+				}
+				if !mergeColumnarAggState(&dstAggs[ci], &srcAggs[ci]) {
+					return false
+				}
+			}
+			continue
+		}
+		entryIdx := len(g.entries)
+		keyStart := len(g.keys)
+		for k := range srcKeys {
+			kv := srcKeys[k]
+			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+				raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
+				kv.strOff = len(g.arena)
+				g.arena = append(g.arena, raw...)
+			}
+			g.keys = append(g.keys, kv)
+		}
+		aggStart := len(g.aggs)
+		g.aggs = append(g.aggs, src.aggs[se.aggStart:se.aggStart+numAggs]...)
+		g.entries = append(g.entries, columnarGroupEntry{
+			hash:     se.hash,
+			keyStart: keyStart,
+			aggStart: aggStart,
+		})
+		g.buckets[slot] = int32(entryIdx + 1)
+	}
+	return true
+}
+
+func applyColumnarAggOps(aggs []columnarAggState, ops []columnarAggOp, b *columnbatch.Batch, row int) bool {
+	for i := range ops {
+		op := &ops[i]
+		st := &aggs[op.aggIdx]
+		switch op.code {
+		case aggOpCountStar:
+			st.count++
+		case aggOpCountCol:
+			if !b.Cols[op.colSlot].IsNull(row) {
+				st.count++
+			}
+		case aggOpSumI64:
+			col := &b.Cols[op.colSlot]
+			if col.IsNull(row) {
+				continue
+			}
+			st.colType = op.colType
+			st.scale = op.scale
+			sum, ok := checkedAddInt64(st.sumI64, col.I64[row])
+			if !ok {
+				return false
+			}
+			st.sumI64 = sum
+			st.count++
+		case aggOpSumF64:
+			col := &b.Cols[op.colSlot]
+			if col.IsNull(row) {
+				continue
+			}
+			st.colType = columnbatch.TypeFloat64
+			st.sumF64 += col.F64[row]
+			st.count++
+		case aggOpMinMaxI64:
+			col := &b.Cols[op.colSlot]
+			if col.IsNull(row) {
+				continue
+			}
+			st.colType = op.colType
+			st.scale = op.scale
+			v := col.I64[row]
+			if !st.hasExtreme {
+				st.minI64 = v
+				st.maxI64 = v
+				st.hasExtreme = true
+			} else {
+				if v < st.minI64 {
+					st.minI64 = v
+				}
+				if v > st.maxI64 {
+					st.maxI64 = v
+				}
+			}
+			st.count++
+		case aggOpMinMaxF64:
+			col := &b.Cols[op.colSlot]
+			if col.IsNull(row) {
+				continue
+			}
+			st.colType = columnbatch.TypeFloat64
+			v := col.F64[row]
+			if !st.hasExtreme {
+				st.minF64 = v
+				st.maxF64 = v
+				st.hasExtreme = true
+			} else {
+				if v < st.minF64 {
+					st.minF64 = v
+				}
+				if v > st.maxF64 {
+					st.maxF64 = v
+				}
+			}
+			st.count++
+		}
+	}
+	return true
+}
+
 func (p *plan) runFileColumnarGroupedAgg(
 	e *Exec,
 	snapshot *durable.Snapshot,
@@ -1132,28 +2374,19 @@ func (p *plan) runFileColumnarGroupedAgg(
 	stats ExecStats,
 ) (bool, error) {
 	sc.groups.reset()
-	var rowsScanned uint64
-	var batches uint64
-	var peakRows int
 
-	scanErr := snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-		if err := e.Workspace.checkCanceled(); err != nil {
-			return err
-		}
-		if b.Rows == 0 {
-			return nil
-		}
-		batches++
-		rowsScanned += uint64(b.Rows)
-		if b.Rows > peakRows {
-			peakRows = b.Rows
-		}
-
+	processBatch := func(
+		b *columnbatch.Batch,
+		groups *columnarGroupTable,
+		pred *columnarPredScratch,
+		hashes *[]uint64,
+		aggOps *[]columnarAggOp,
+	) error {
 		var sel []uint16
 		filtered := false
 		if p.where != nil {
 			var ok bool
-			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, sc)
+			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, pred)
 			if !ok {
 				return errColumnarNeedFallback
 			}
@@ -1163,16 +2396,50 @@ func (p *plan) runFileColumnarGroupedAgg(
 			}
 		}
 
+		ops, opsOK := buildColumnarAggOps(*aggOps, p.columns, sc.valToBatch, sc.numToBatch, b)
+		*aggOps = ops
+		if !opsOK {
+			return errColumnarNeedFallback
+		}
+
 		active := b.Rows
 		if filtered {
 			active = len(sel)
 		}
-		if cap(sc.hashes) < active {
-			sc.hashes = make([]uint64, active)
-		} else {
-			sc.hashes = sc.hashes[:active]
+
+		// Specialized fast path: single non-null int64/decimal group key
+		// (e.g. GROUP BY customer_id) — skips hash buffer & generic matchRow.
+		if len(p.groupCols) == 1 {
+			gSlot := sc.valToBatch[p.groupCols[0]]
+			if gSlot >= 0 {
+				gCol := &b.Cols[gSlot]
+				if (gCol.Type == columnbatch.TypeInt64 || gCol.Type == columnbatch.TypeDecimal) && !gCol.HasNulls() {
+					i64 := gCol.I64
+					colType := gCol.Type
+					scale := gCol.Scale
+					for idx := 0; idx < active; idx++ {
+						row := idx
+						if filtered {
+							row = int(sel[idx])
+						}
+						gIdx := groups.findOrInsertInt64(i64[row], colType, scale, p.columns)
+						aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+						if !applyColumnarAggOps(aggs, ops, b, row) {
+							return errColumnarNeedFallback
+						}
+					}
+					return nil
+				}
+			}
 		}
-		clear(sc.hashes)
+
+		h := *hashes
+		if cap(h) < active {
+			h = make([]uint64, active)
+		} else {
+			h = h[:active]
+		}
+		clear(h)
 		for _, vc := range p.groupCols {
 			slot := sc.valToBatch[vc]
 			if slot < 0 {
@@ -1183,51 +2450,93 @@ func (p *plan) runFileColumnarGroupedAgg(
 				return errColumnarNeedFallback
 			}
 			if filtered {
-				sc.hashes = columnbatch.HashColumn64(col, sel, sc.hashes)
+				h = columnbatch.HashColumn64(col, sel, h)
 			} else {
-				sc.hashes = columnbatch.HashColumn64(col, nil, sc.hashes)
+				h = columnbatch.HashColumn64(col, nil, h)
 			}
 		}
+		*hashes = h
 
 		for idx := 0; idx < active; idx++ {
 			row := idx
 			if filtered {
 				row = int(sel[idx])
 			}
-			gIdx := sc.groups.findOrInsert(sc.hashes[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
-			aggs := sc.groups.aggs[sc.groups.entries[gIdx].aggStart:]
-			for ci, pc := range p.columns {
-				if pc.agg == aggNone {
-					continue
-				}
-				st := &aggs[ci]
-				switch pc.agg {
-				case aggCount:
-					if pc.value < 0 {
-						st.count++
-					} else {
-						slot := sc.valToBatch[pc.value]
-						if slot >= 0 && !b.Cols[slot].IsNull(row) {
-							st.count++
-						}
-					}
-				case aggSum, aggAvg, aggMin, aggMax:
-					slot := sc.numToBatch[pc.num]
-					if slot < 0 {
-						continue
-					}
-					col := &b.Cols[slot]
-					if col.IsNull(row) {
-						continue
-					}
-					if !accumulateColumnarRowAgg(st, col, row) {
-						return errColumnarNeedFallback
-					}
-				}
+			gIdx := groups.findOrInsert(h[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
+			aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+			if !applyColumnarAggOps(aggs, ops, b, row) {
+				return errColumnarNeedFallback
 			}
 		}
 		return nil
-	})
+	}
+
+	var rowsScanned uint64
+	var batches uint64
+	var peakRows int
+	workers := stats.Workers
+	if workers < 1 || snapshot.Len() < columnarParallelMinRows {
+		workers = 1
+	}
+
+	var scanErr error
+	if workers == 1 {
+		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
+			if err := e.Workspace.checkCanceled(); err != nil {
+				return err
+			}
+			if b.Rows == 0 {
+				return nil
+			}
+			batches++
+			rowsScanned += uint64(b.Rows)
+			if b.Rows > peakRows {
+				peakRows = b.Rows
+			}
+			return processBatch(b, &sc.groups, &sc.pred, &sc.hashes, &sc.aggOps)
+		})
+	} else {
+		ws := sc.ensureWorkers(workers)
+		for w := 0; w < workers; w++ {
+			ws[w].groups.reset()
+			ws[w].rowsScanned = 0
+			ws[w].batches = 0
+			ws[w].peakRows = 0
+		}
+		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
+			if err := e.Workspace.checkCanceled(); err != nil {
+				return err
+			}
+			if b.Rows == 0 {
+				return nil
+			}
+			ww := &ws[w]
+			ww.batches++
+			ww.rowsScanned += uint64(b.Rows)
+			if b.Rows > ww.peakRows {
+				ww.peakRows = b.Rows
+			}
+			return processBatch(b, &ww.groups, &ww.pred, &ww.hashes, &ww.aggOps)
+		})
+		if scanErr == nil {
+			numGroupCols := len(p.groupCols)
+			for w := 0; w < workers; w++ {
+				ww := &ws[w]
+				rowsScanned += ww.rowsScanned
+				batches += ww.batches
+				if ww.peakRows > peakRows {
+					peakRows = ww.peakRows
+				}
+				if len(ww.groups.entries) == 0 {
+					continue
+				}
+				if !sc.groups.mergeFrom(&ww.groups, numGroupCols, p.columns) {
+					scanErr = errColumnarNeedFallback
+					break
+				}
+			}
+		}
+	}
 	if errors.Is(scanErr, errColumnarNeedFallback) {
 		return false, nil
 	}
@@ -1235,7 +2544,31 @@ func (p *plan) runFileColumnarGroupedAgg(
 		return true, scanErr
 	}
 
-	outRows := len(sc.groups.entries)
+	numGroups := len(sc.groups.entries)
+	if cap(sc.groupOrder) < numGroups {
+		sc.groupOrder = make([]int, numGroups)
+	} else {
+		sc.groupOrder = sc.groupOrder[:numGroups]
+	}
+	for i := 0; i < numGroups; i++ {
+		sc.groupOrder[i] = i
+	}
+	if len(p.order) > 0 && numGroups > 1 {
+		slices.SortFunc(sc.groupOrder, func(a, b int) int {
+			ea := &sc.groups.entries[a]
+			eb := &sc.groups.entries[b]
+			for _, o := range p.order {
+				ka := &sc.groups.keys[ea.keyStart+o.slot]
+				kb := &sc.groups.keys[eb.keyStart+o.slot]
+				if c := compareColumnarKeyVal(ka, kb, sc.groups.arena, sc.groups.arena, o.dir); c != 0 {
+					return c
+				}
+			}
+			return 0
+		})
+	}
+
+	outRows := numGroups
 	if p.hasLimit && p.limit < outRows {
 		outRows = p.limit
 	}
@@ -1243,24 +2576,24 @@ func (p *plan) runFileColumnarGroupedAgg(
 	if err := prepareResult(r, p, outRows); err != nil {
 		return true, err
 	}
-	for gi := 0; gi < outRows; gi++ {
-		entry := &sc.groups.entries[gi]
+	for rowOut := 0; rowOut < outRows; rowOut++ {
+		entry := &sc.groups.entries[sc.groupOrder[rowOut]]
 		for ci, pc := range p.columns {
 			if pc.agg == aggNone && pc.slot >= 0 {
 				kv := &sc.groups.keys[entry.keyStart+pc.slot]
-				r.Columns[ci].Cells[gi] = columnarGroupKeyCell(kv, sc.groups.arena, r)
+				r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(kv, sc.groups.arena, r)
 			} else {
 				cell, err := finalizeColumnarAggCell(&sc.groups.aggs[entry.aggStart+ci], &e.Workspace, r)
 				if err != nil {
 					return true, err
 				}
-				r.Columns[ci].Cells[gi] = cell
+				r.Columns[ci].Cells[rowOut] = cell
 			}
 		}
 	}
 	r.RowCount = outRows
 
-	stats.Workers = 1
+	stats.Workers = workers
 	stats.RowsScanned = rowsScanned
 	stats.Batches = batches
 	stats.PeakBatchRows = peakRows
@@ -1385,7 +2718,7 @@ func evalColumnarPredicate(
 	b *columnbatch.Batch,
 	valToBatch []int,
 	selIn []uint16,
-	sc *fileColumnarScratch,
+	sc *columnarPredScratch,
 ) ([]uint16, bool) {
 	return evalColumnarPredicateDepth(pred, b, valToBatch, selIn, sc, 0)
 }
@@ -1395,7 +2728,7 @@ func evalColumnarPredicateDepth(
 	b *columnbatch.Batch,
 	valToBatch []int,
 	selIn []uint16,
-	sc *fileColumnarScratch,
+	sc *columnarPredScratch,
 	orDepth int,
 ) ([]uint16, bool) {
 	switch pred.kind {

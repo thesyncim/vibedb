@@ -2256,6 +2256,61 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	return t, nil
 }
 
+// materializeColumnarBatchesLocked publishes a newly-materialized "VCSB"
+// columnar table seeded directly from typed column batches (zero JSON roundtrip).
+func (d *database) materializeColumnarBatchesLocked(
+	name string,
+	keys [][]byte,
+	batches []*columnbatch.Batch,
+) (*table, error) {
+	t := d.tables[name]
+	if t == nil || t.collection != nil || !t.isColumnar() {
+		return t, nil
+	}
+	if err := d.checkRetirementCapacityLocked(1); err != nil {
+		return nil, err
+	}
+	if err := d.ensureDataDir(); err != nil {
+		return nil, err
+	}
+	path := d.tablePath(name)
+	file, err := createPublishableTableTemp(
+		d.dataDir, "."+filepath.Base(path)+".tmp-",
+	)
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := file.Name()
+	options := durableOptions(t)
+	collection, err := durable.Create(file, options)
+	if err == nil && len(keys) > 0 {
+		err = collection.PutColumnarBatches(keys, batches)
+	}
+	if err != nil {
+		return nil, errors.Join(err, d.discardUnpublishedStorageLocked(
+			collection, file, tmpPath,
+		))
+	}
+	file, collection, err = d.publishTableStorageLocked(
+		tmpPath, path, file, collection, durableOptions(t),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("vibedb: publish first SQL table: %w", err)
+	}
+	if err := d.txnLog.AdoptCollection(collection); err != nil {
+		return nil, errors.Join(err,
+			d.discardUnpublishedStorageLocked(collection, file, path))
+	}
+	t.file, t.collection = file, collection
+	t.meta.Materialized = true
+	d.catalogWritePending = true
+	d.advanceLayoutEpochLocked()
+	if err := d.settleCatalogLocked(); err != nil {
+		return t, err
+	}
+	return t, nil
+}
+
 // publishJournalSibling relocates a store file's recovery-journal sibling when
 // the store file is published from fromStore to toStore. An async collection
 // writes no journal, so an absent source is a no-op rather than an error; a

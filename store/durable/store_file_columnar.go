@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -79,6 +81,161 @@ func (s *Snapshot) ScanColumnarInto(
 		return nil
 	}
 	return s.collection.scanColumnarAtState(s.state, cols, dst, fn)
+}
+
+// ScanColumnarParallel streams every non-empty "VCSB" columnar primary leaf in
+// this Snapshot's pinned generation across up to workers concurrent goroutines,
+// decoding ONLY the requested column indices into per-worker pooled batches and
+// invoking fn(workerID, batch). Leaves are dynamically load-balanced in small
+// chunks; order across workers is unspecified. When workers <= 1 or the
+// collection has at most 1 leaf, it executes inline on the caller's goroutine
+// with zero goroutine spawn overhead.
+func (s *Snapshot) ScanColumnarParallel(
+	workers int,
+	cols []int,
+	fn func(worker int, batch *columnbatch.Batch) error,
+) error {
+	if s == nil || s.collection == nil || s.state == nil {
+		return ErrClosed
+	}
+	if fn == nil {
+		return nil
+	}
+	if s.state.root.PrimaryRoot == (storeio.PageRef{}) {
+		return nil
+	}
+	if workers <= 1 {
+		dst := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(dst)
+		return s.collection.scanColumnarAtState(s.state, cols, dst, func(b *columnbatch.Batch) error {
+			return fn(0, b)
+		})
+	}
+	c := s.collection
+	state := s.state
+	catBounds := storeio.GlobalTabletCatalogBounds{
+		StoreID:                c.storeID,
+		SelectedRootGeneration: state.root.Generation,
+		FileEnd:                state.fileEnd,
+		NextLogicalID:          state.root.NextLogicalID,
+	}
+	var routes []storeio.SegmentedTabletRouterRoute
+	if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
+		routes = append(routes, route)
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(routes) == 0 {
+		return nil
+	}
+	if len(routes) == 1 {
+		dst := columnbatch.GetBatch()
+		defer columnbatch.PutBatch(dst)
+		return c.decodeColumnarLeafRoute(routes[0], cols, dst, func(b *columnbatch.Batch) error {
+			return fn(0, b)
+		})
+	}
+	if workers > len(routes) {
+		workers = len(routes)
+	}
+	const chunkLeaves = 4
+	var (
+		nextIdx  atomic.Int64
+		stopFlag atomic.Bool
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		stopFlag.Store(true)
+	}
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		workerID := w
+		go func() {
+			defer wg.Done()
+			dst := columnbatch.GetBatch()
+			defer columnbatch.PutBatch(dst)
+			for !stopFlag.Load() {
+				start := int(nextIdx.Add(chunkLeaves) - chunkLeaves)
+				if start >= len(routes) {
+					return
+				}
+				end := min(start+chunkLeaves, len(routes))
+				for i := start; i < end; i++ {
+					if stopFlag.Load() {
+						return
+					}
+					err := c.decodeColumnarLeafRoute(routes[i], cols, dst, func(b *columnbatch.Batch) error {
+						return fn(workerID, b)
+					})
+					if err != nil {
+						recordErr(err)
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}
+
+func (c *Collection) decodeColumnarLeafRoute(
+	route storeio.SegmentedTabletRouterRoute,
+	cols []int,
+	dst *columnbatch.Batch,
+	fn func(*columnbatch.Batch) error,
+) error {
+	lease, err := c.cache.Acquire(route.Ref)
+	if err != nil {
+		return err
+	}
+	page := lease.Page()
+	cls := storeio.PrimaryLeafClass(page)
+	if cls == storeio.CommonPrimaryLeafCompact {
+		stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+			lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+		)
+		lease.Release()
+		if !ok {
+			return storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if stripe.Len() == 0 {
+			return nil
+		}
+		return ErrColumnarLeafMismatch
+	}
+	if cls != storeio.CommonPrimaryLeafColumnar {
+		lease.Release()
+		return storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	view, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+	)
+	if !ok {
+		lease.Release()
+		return storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if view.Len() == 0 {
+		lease.Release()
+		return nil
+	}
+	err = view.DecodeProjectedInto(dst, cols)
+	lease.Release()
+	if err != nil {
+		return err
+	}
+	return fn(dst)
 }
 
 func (c *Collection) scanColumnarAtState(
@@ -431,6 +588,182 @@ func (c *Collection) routeKeyInPrimaryRoot(
 	}
 }
 
+// ContainsAnyColumnarKey reports whether any key in keys already exists in this
+// "VCSB" columnar collection, returning the first matching key found.
+// For sorted append-only batches where all keys exceed the collection's current
+// maximum key, this completes in O(log N) by inspecting only the rightmost leaf.
+func (c *Collection) ContainsAnyColumnarKey(keys [][]byte) ([]byte, bool, error) {
+	if c == nil {
+		return nil, false, ErrClosed
+	}
+	if len(keys) == 0 {
+		return nil, false, nil
+	}
+	if c.primaryUnifiedOverlay.hasPending() {
+		return nil, false, ErrColumnarLeafMismatch
+	}
+	if state, epoch, ok := c.enterPhysicalReadEpoch(); ok {
+		defer epoch.Exit()
+		if state.root.PrimaryRoot == (storeio.PageRef{}) || state.root.DocumentCount == 0 {
+			return nil, false, nil
+		}
+		return c.containsAnyColumnarKeyAtState(state, keys)
+	}
+	var snap Snapshot
+	if err := c.SnapshotInto(&snap); err != nil {
+		return nil, false, err
+	}
+	defer snap.Close()
+	if snap.state.root.PrimaryRoot == (storeio.PageRef{}) || snap.state.root.DocumentCount == 0 {
+		return nil, false, nil
+	}
+	return c.containsAnyColumnarKeyAtState(snap.state, keys)
+}
+
+func (c *Collection) containsAnyColumnarKeyAtState(
+	state *fileStoreState,
+	keys [][]byte,
+) ([]byte, bool, error) {
+	catBounds := storeio.GlobalTabletCatalogBounds{
+		StoreID:                c.storeID,
+		SelectedRootGeneration: state.root.Generation,
+		FileEnd:                state.fileEnd,
+		NextLogicalID:          state.root.NextLogicalID,
+	}
+	// Fast path: find min(keys) and compare against the collection's rightmost
+	// leaf's maximum key. For append-only bulk loads this rejects all keys in
+	// one O(log N) route + single leaf probe.
+	minKey := keys[0]
+	for i := 1; i < len(keys); i++ {
+		if bytes.Compare(keys[i], minKey) < 0 {
+			minKey = keys[i]
+		}
+	}
+	var maxProbe [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+	for i := range maxProbe {
+		maxProbe[i] = 0xff
+	}
+	tailRoute, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, maxProbe[:])
+	if err != nil {
+		return nil, false, err
+	}
+	tailLease, err := c.cache.Acquire(tailRoute.Ref)
+	if err != nil {
+		return nil, false, err
+	}
+	tailPage := tailLease.Page()
+	tailCls := storeio.PrimaryLeafClass(tailPage)
+	if tailCls == storeio.CommonPrimaryLeafColumnar {
+		tailView, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+			tailLease.Header(), tailLease.Payload(), c.storeID, tailRoute.Bucket,
+		)
+		if !ok {
+			tailLease.Release()
+			return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if tailView.Len() > 0 {
+			var lastBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+			if lastKey, kOK := tailView.AppendKey(lastBuf[:0], tailView.Len()-1); kOK {
+				if bytes.Compare(lastKey, minKey) < 0 {
+					tailLease.Release()
+					return nil, false, nil
+				}
+			}
+		}
+	}
+	tailLease.Release()
+
+	// General path: check keys leaf-by-leaf.
+	var (
+		curRoute storeio.SegmentedTabletRouterRoute
+		hasRoute bool
+		lease    storeio.PageLease
+		view     storeio.ColumnarPrimaryLeafView
+	)
+	releaseCur := func() {
+		if hasRoute {
+			lease.Release()
+			lease = storeio.PageLease{}
+		}
+		hasRoute = false
+	}
+	defer releaseCur()
+
+	for _, key := range keys {
+		if len(key) == 0 || len(key) > c.options.MaxKeyBytes {
+			continue
+		}
+		route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
+		if err != nil {
+			return nil, false, err
+		}
+		if !hasRoute || route.Ref != curRoute.Ref {
+			releaseCur()
+			l, err := c.cache.Acquire(route.Ref)
+			if err != nil {
+				return nil, false, err
+			}
+			page := l.Page()
+			cls := storeio.PrimaryLeafClass(page)
+			if cls == storeio.CommonPrimaryLeafCompact {
+				stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
+					l.Header(), l.Payload(), c.storeID, route.Bucket,
+				)
+				l.Release()
+				if !ok {
+					return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
+				}
+				if stripe.Len() == 0 {
+					continue
+				}
+				return nil, false, ErrColumnarLeafMismatch
+			}
+			if cls != storeio.CommonPrimaryLeafColumnar {
+				l.Release()
+				return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			v, ok := storeio.AdmittedCachedColumnarPrimaryLeaf(
+				l.Header(), l.Payload(), c.storeID, route.Bucket,
+			)
+			if !ok {
+				l.Release()
+				return nil, false, storeio.ErrCommonPrimaryLeafCorrupt
+			}
+			lease = l
+			view = v
+			curRoute = route
+			hasRoute = true
+		}
+		if _, found := view.FindKey(key); found {
+			return key, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+type columnarRowSource struct {
+	batches []*columnbatch.Batch
+	offsets []int // len == len(batches)+1, offsets[i] = total rows before batches[i]
+	schema  *columnbatch.Batch
+}
+
+func (s *columnarRowSource) appendRowTo(dst *columnbatch.Batch, flatRow int) error {
+	if len(s.batches) == 1 {
+		return dst.AppendRowFrom(s.batches[0], flatRow)
+	}
+	// Binary search batch index (len(batches) is small, typically 1..16).
+	lo, hi := 0, len(s.batches)-1
+	for lo < hi {
+		mid := int(uint(lo+hi+1) >> 1)
+		if s.offsets[mid] <= flatRow {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return dst.AppendRowFrom(s.batches[lo], flatRow-s.offsets[lo])
+}
+
 // PutColumnarBatch upserts a batch of keyed typed rows directly into on-disk
 // "VCSB" columnar primary leaves — zero JSON serialization, zero vibejson
 // parsing. keys must have len(keys) == batch.Rows. Duplicate keys within a
@@ -449,13 +782,49 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 	if batch.Rows == 0 {
 		return nil
 	}
-	if batch.Rows > columnbatch.MaxBatchRows {
-		return columnbatch.ErrBoundsExceeded
+	return c.PutColumnarBatches(keys, []*columnbatch.Batch{batch})
+}
+
+// PutColumnarBatches upserts multiple typed column batches in bulk directly
+// into on-disk "VCSB" columnar primary leaves, packing multiple full 64 KiB
+// leaves per atomic COW structural transaction and avoiding rewrites of
+// already-full tail leaves on sorted appends.
+func (c *Collection) PutColumnarBatches(keys [][]byte, batches []*columnbatch.Batch) error {
+	if c == nil {
+		return ErrClosed
 	}
-	for i := range batch.Cols {
-		if !batch.Cols[i].Type.Valid() || batch.Cols[i].Rows != batch.Rows {
-			return columnbatch.ErrInvalidColumn
+	if len(keys) == 0 {
+		return nil
+	}
+	if len(batches) == 0 {
+		return columnbatch.ErrInvalidBatch
+	}
+	offsets := make([]int, len(batches)+1)
+	totalRows := 0
+	var schemaBatch *columnbatch.Batch
+	for bi, batch := range batches {
+		if batch == nil {
+			return columnbatch.ErrInvalidBatch
 		}
+		if batch.Rows > columnbatch.MaxBatchRows {
+			return columnbatch.ErrBoundsExceeded
+		}
+		for i := range batch.Cols {
+			if !batch.Cols[i].Type.Valid() || batch.Cols[i].Rows != batch.Rows {
+				return columnbatch.ErrInvalidColumn
+			}
+		}
+		if schemaBatch == nil {
+			schemaBatch = batch
+		} else if !columnarSchemasMatch(schemaBatch, batch) {
+			return ErrColumnarSchemaMismatch
+		}
+		offsets[bi] = totalRows
+		totalRows += batch.Rows
+	}
+	offsets[len(batches)] = totalRows
+	if len(keys) != totalRows {
+		return fmt.Errorf("%w: keys=%d totalRows=%d", columnbatch.ErrInvalidBatch, len(keys), totalRows)
 	}
 	for i := range keys {
 		if len(keys[i]) == 0 || len(keys[i]) > c.options.MaxKeyBytes || len(keys[i]) > storeio.CommonPrimaryLeafMaxKeyBytes {
@@ -465,6 +834,11 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 
 	// Build strictly sorted, deduplicated (last-write-wins) row order.
 	sortedKeys, sortedOrder := sortDedupeColumnarKeys(keys)
+	src := columnarRowSource{
+		batches: batches,
+		offsets: offsets,
+		schema:  schemaBatch,
+	}
 
 	c.writer.Lock()
 	defer c.writer.Unlock()
@@ -484,6 +858,7 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 	// macro-split it into two balanced tablets and re-route remaining keys.
 	idx := 0
 	chunkLimit := len(sortedKeys)
+	hintRows := 0
 	for idx < len(sortedKeys) {
 		state := c.state.Load()
 		if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -524,7 +899,8 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 			state, &path,
 			sortedKeys[idx:subEnd],
 			sortedOrder[idx:subEnd],
-			batch,
+			&src,
+			&hintRows,
 		)
 		if errors.Is(err, storeio.ErrTooManyPages) || errors.Is(err, errColumnarChunkTooLarge) {
 			path.Release()
@@ -623,7 +999,8 @@ func (c *Collection) putColumnarTabletLocked(
 	path *filePrimaryMutationPath,
 	inKeys [][]byte,
 	inOrder []int,
-	inBatch *columnbatch.Batch,
+	inSrc *columnarRowSource,
+	hintRows *int,
 ) error {
 	current, err := c.enumeratePathTabletLeaves(path)
 	if err != nil {
@@ -714,7 +1091,7 @@ func (c *Collection) putColumnarTabletLocked(
 			continue
 		}
 
-		// Read and decode existing leaf.
+		// Read and inspect existing leaf.
 		lease, err := c.cache.Acquire(leaf.ref)
 		if err != nil {
 			return err
@@ -724,6 +1101,9 @@ func (c *Collection) putColumnarTabletLocked(
 		existingKeys = existingKeys[:0]
 		existingArena = existingArena[:0]
 		existingBatch.Reset()
+		tailAppendNoRewrite := false
+		var tailLastKeyBuf [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+		var tailLastKey []byte
 
 		switch cls {
 		case storeio.CommonPrimaryLeafCompact:
@@ -746,19 +1126,37 @@ func (c *Collection) putColumnarTabletLocked(
 				return storeio.ErrCommonPrimaryLeafCorrupt
 			}
 			if view.Len() > 0 {
-				var kOK bool
-				existingKeys, existingArena, kOK = view.DecodeKeysInto(existingKeys, existingArena)
-				if !kOK {
-					lease.Release()
-					return storeio.ErrCommonPrimaryLeafCorrupt
+				// Append-optimized fast path: if all incoming keys for this
+				// leaf are strictly greater than the leaf's last key AND the
+				// leaf is already >= 48 KiB (or >= 3072 rows), leave it
+				// untouched (zero decode, zero COW rewrite) and emit brand-new
+				// leaves right after it.
+				if len(page) >= 48*1024 || view.Len() >= 3072 {
+					if lk, lkOK := view.AppendKey(tailLastKeyBuf[:0], view.Len()-1); lkOK &&
+						bytes.Compare(lk, inKeys[r.start]) < 0 {
+						if !view.MatchesSchema(inSrc.schema) {
+							lease.Release()
+							return ErrColumnarSchemaMismatch
+						}
+						tailLastKey = lk
+						tailAppendNoRewrite = true
+					}
 				}
-				if err := view.DecodeInto(existingBatch); err != nil {
-					lease.Release()
-					return err
-				}
-				if !columnarSchemasMatch(existingBatch, inBatch) {
-					lease.Release()
-					return ErrColumnarSchemaMismatch
+				if !tailAppendNoRewrite {
+					var kOK bool
+					existingKeys, existingArena, kOK = view.DecodeKeysInto(existingKeys, existingArena)
+					if !kOK {
+						lease.Release()
+						return storeio.ErrCommonPrimaryLeafCorrupt
+					}
+					if err := view.DecodeInto(existingBatch); err != nil {
+						lease.Release()
+						return err
+					}
+					if !columnarSchemasMatch(existingBatch, inSrc.schema) {
+						lease.Release()
+						return ErrColumnarSchemaMismatch
+					}
 				}
 			}
 			lease.Release()
@@ -767,36 +1165,79 @@ func (c *Collection) putColumnarTabletLocked(
 			return storeio.ErrCommonPrimaryLeafCorrupt
 		}
 
-		// Stream-merge existing rows with incoming rows in sorted order and
-		// encode into 1 or more <= 64 KiB "VCSB" leaves (handling > MaxBatchRows
-		// combined rows cleanly without hitting Batch row limits).
 		splitAllocs = 0
-		encoded, inserted, err := mergeAndEncodeColumnarLeaf(
-			existingKeys, existingBatch,
-			inKeys[r.start:r.end], inOrder[r.start:r.end], inBatch,
-			mergedKeys[:0], mergedBatch, splitBatch,
-			c.storeID, generation,
-			leaf.bucket, leaf.localID, leaf.fence,
-			allocLocalID, pageScratch, &builder,
-		)
-		if err != nil {
-			if errors.Is(err, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
-				return errColumnarChunkTooLarge
-			}
-			return err
-		}
-		totalInserted += int64(inserted)
-		retiredLeaves = append(retiredLeaves, leaf.ref)
-		for _, enc := range encoded {
-			stagedImages = append(stagedImages, enc)
-			// Placeholder Ref; filled in during stage(tx).
+		if tailAppendNoRewrite {
+			// Keep existing full leaf completely untouched.
 			newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
-				LocalID: enc.localID,
-				Fence:   enc.fence,
+				LocalID: leaf.localID,
+				Fence:   leaf.fence,
+				Ref:     leaf.ref,
 			})
+			firstLocalID, firstBucket, allocErr := allocLocalID()
+			if allocErr != nil {
+				if errors.Is(allocErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
+					return errColumnarChunkTooLarge
+				}
+				return allocErr
+			}
+			fenceScratch := make([]byte, len(inKeys[r.start]))
+			firstFence, fenceErr := storeio.ShortestPrimaryFence(fenceScratch, tailLastKey, inKeys[r.start])
+			if fenceErr != nil {
+				return fenceErr
+			}
+			encoded, inserted, encErr := mergeAndEncodeColumnarLeaf(
+				nil, nil,
+				inKeys[r.start:r.end], inOrder[r.start:r.end], inSrc,
+				mergedKeys[:0], mergedBatch, splitBatch,
+				c.storeID, generation,
+				firstBucket, firstLocalID, firstFence,
+				allocLocalID, pageScratch, &builder, hintRows,
+			)
+			if encErr != nil {
+				if errors.Is(encErr, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
+					return errColumnarChunkTooLarge
+				}
+				return encErr
+			}
+			totalInserted += int64(inserted)
+			for _, enc := range encoded {
+				stagedImages = append(stagedImages, enc)
+				newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
+					LocalID: enc.localID,
+					Fence:   enc.fence,
+				})
+			}
+		} else {
+			// Stream-merge existing rows with incoming rows in sorted order and
+			// encode into 1 or more <= 64 KiB "VCSB" leaves (handling > MaxBatchRows
+			// combined rows cleanly without hitting Batch row limits).
+			encoded, inserted, err := mergeAndEncodeColumnarLeaf(
+				existingKeys, existingBatch,
+				inKeys[r.start:r.end], inOrder[r.start:r.end], inSrc,
+				mergedKeys[:0], mergedBatch, splitBatch,
+				c.storeID, generation,
+				leaf.bucket, leaf.localID, leaf.fence,
+				allocLocalID, pageScratch, &builder, hintRows,
+			)
+			if err != nil {
+				if errors.Is(err, ErrPrimaryMacroSplitRequired) && len(inKeys) > 1 && len(stagedImages) > len(current) {
+					return errColumnarChunkTooLarge
+				}
+				return err
+			}
+			totalInserted += int64(inserted)
+			retiredLeaves = append(retiredLeaves, leaf.ref)
+			for _, enc := range encoded {
+				stagedImages = append(stagedImages, enc)
+				// Placeholder Ref; filled in during stage(tx).
+				newLeaves = append(newLeaves, storeio.SegmentedTabletRouterLeaf{
+					LocalID: enc.localID,
+					Fence:   enc.fence,
+				})
+			}
 		}
 		// Bail out early if this chunk already exceeds the bounded transaction
-		// page or retired-extent budget so PutColumnarBatch halves immediately.
+		// page or retired-extent budget so PutColumnarBatches halves immediately.
 		if c.columnarTxExceedsBudget(len(stagedImages), len(retiredLeaves), 1) {
 			return storeio.ErrTooManyPages
 		}
@@ -1027,7 +1468,7 @@ func mergeAndEncodeColumnarLeaf(
 	oldBatch *columnbatch.Batch,
 	newKeys [][]byte,
 	newOrder []int,
-	newBatch *columnbatch.Batch,
+	inSrc *columnarRowSource,
 	chunkKeys [][]byte,
 	chunkBatch *columnbatch.Batch,
 	splitBatch *columnbatch.Batch,
@@ -1039,12 +1480,18 @@ func mergeAndEncodeColumnarLeaf(
 	allocLocalID func() (uint16, storeio.BucketID, error),
 	pageScratch []byte,
 	builder *storeio.ColumnarPrimaryLeafBuilder,
+	hintRows *int,
 ) ([]columnarEncodedLeaf, int, error) {
 	var out []columnarEncodedLeaf
 	var prevLastKey []byte
 	inserted := 0
 
-	flushChunk := func() error {
+	// emitOneOrAll flushes either a single full leaf (carrying any remainder
+	// forward in chunkKeys/chunkBatch when forceAll == false) or all remaining
+	// rows (when forceAll == true). Carrying the remainder forward prevents
+	// half-empty "runt" leaves whenever a full 64 KiB leaf holds fewer than
+	// MaxBatchRows rows.
+	flushChunk := func(forceAll bool) error {
 		if len(chunkKeys) == 0 {
 			return nil
 		}
@@ -1069,11 +1516,40 @@ func mergeAndEncodeColumnarLeaf(
 				return err
 			}
 		}
+		if !forceAll {
+			enc, consumed, err := encodeOneColumnarLeafFitting(
+				chunkKeys, chunkBatch, splitBatch,
+				storeID, generation,
+				bucket, localID, fence,
+				pageScratch, builder, hintRows,
+			)
+			if err != nil {
+				return err
+			}
+			out = append(out, enc)
+			prevLastKey = append(prevLastKey[:0], chunkKeys[consumed-1]...)
+			if consumed == len(chunkKeys) {
+				chunkKeys = chunkKeys[:0]
+				chunkBatch.ResetSchemaFrom(inSrc.schema)
+				return nil
+			}
+			rem := len(chunkKeys) - consumed
+			copy(chunkKeys[:rem], chunkKeys[consumed:])
+			chunkKeys = chunkKeys[:rem]
+			if err := chunkBatch.SliceRowsInto(splitBatch, consumed, consumed+rem); err != nil {
+				return err
+			}
+			// Swap remainder from splitBatch back into chunkBatch.
+			if err := splitBatch.SliceRowsInto(chunkBatch, 0, rem); err != nil {
+				return err
+			}
+			return nil
+		}
 		encoded, err := encodeColumnarLeavesFitting(
 			chunkKeys, chunkBatch, splitBatch,
 			storeID, generation,
 			bucket, localID, fence,
-			allocLocalID, pageScratch, builder,
+			allocLocalID, pageScratch, builder, hintRows,
 		)
 		if err != nil {
 			return err
@@ -1081,16 +1557,16 @@ func mergeAndEncodeColumnarLeaf(
 		out = append(out, encoded...)
 		prevLastKey = append(prevLastKey[:0], chunkKeys[len(chunkKeys)-1]...)
 		chunkKeys = chunkKeys[:0]
-		chunkBatch.ResetSchemaFrom(newBatch)
+		chunkBatch.ResetSchemaFrom(inSrc.schema)
 		return nil
 	}
 
 	chunkKeys = chunkKeys[:0]
-	chunkBatch.ResetSchemaFrom(newBatch)
+	chunkBatch.ResetSchemaFrom(inSrc.schema)
 	i, j := 0, 0
 	for i < len(oldKeys) || j < len(newKeys) {
 		if chunkBatch.Rows == columnbatch.MaxBatchRows {
-			if err := flushChunk(); err != nil {
+			if err := flushChunk(false); err != nil {
 				return nil, 0, err
 			}
 		}
@@ -1122,16 +1598,149 @@ func mergeAndEncodeColumnarLeaf(
 			i++
 		} else if takeNew {
 			chunkKeys = append(chunkKeys, newKeys[j])
-			if err := chunkBatch.AppendRowFrom(newBatch, newOrder[j]); err != nil {
+			if err := inSrc.appendRowTo(chunkBatch, newOrder[j]); err != nil {
 				return nil, 0, err
 			}
 			j++
 		}
 	}
-	if err := flushChunk(); err != nil {
+	if err := flushChunk(true); err != nil {
 		return nil, 0, err
 	}
 	return out, inserted, nil
+}
+
+// encodeOneColumnarLeafFitting packs a maximal prefix of (keys, batch) into a
+// single <= 64 KiB "VCSB" leaf page and returns the encoded leaf and the number
+// of rows consumed. Uses hintRows to avoid repeated binary-search encodes on
+// uniform bulk streams.
+func encodeOneColumnarLeafFitting(
+	keys [][]byte,
+	batch *columnbatch.Batch,
+	splitBatch *columnbatch.Batch,
+	storeID [16]byte,
+	generation uint64,
+	bucket storeio.BucketID,
+	localID uint16,
+	fence []byte,
+	pageScratch []byte,
+	builder *storeio.ColumnarPrimaryLeafBuilder,
+	hintRows *int,
+) (columnarEncodedLeaf, int, error) {
+	hdr := storeio.CommonPrimaryLeafHeader{
+		StoreID:    storeID,
+		Generation: generation,
+		Bucket:     bucket,
+	}
+	// If we have a hint smaller than len(keys), probe the hint first so steady-state
+	// bulk loads pack each 64 KiB leaf in 1-2 encodes instead of ~12.
+	lo, hi := 1, len(keys)
+	bestCount := 0
+	var bestPage []byte
+	bestMatchesScratch := false
+
+	if hintRows != nil && *hintRows > 0 && *hintRows < len(keys) {
+		cand := *hintRows
+		if err := batch.SliceRowsInto(splitBatch, 0, cand); err != nil {
+			return columnarEncodedLeaf{}, 0, err
+		}
+		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:cand], splitBatch, builder)
+		if encErr == nil {
+			bestCount = cand
+			bestPage = p
+			bestMatchesScratch = true
+			// If this hint already filled a 64 KiB extent, check if a slightly
+			// larger probe overflows; if cand+32 overflows, accept cand without
+			// full binary search (already >= 97% full).
+			probe := min(len(keys), cand+64)
+			if len(p) == storeio.CommonPrimaryLeafMaxExtentBytes && probe > cand {
+				if err := batch.SliceRowsInto(splitBatch, 0, probe); err != nil {
+					return columnarEncodedLeaf{}, 0, err
+				}
+				p2, err2 := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:probe], splitBatch, builder)
+				if errors.Is(err2, storeio.ErrCommonPrimaryLeafFull) {
+					bestMatchesScratch = false
+					lo = hi + 1 // accept bestCount directly
+				} else if err2 == nil {
+					bestCount = probe
+					bestPage = p2
+					bestMatchesScratch = true
+					lo = probe + 1
+				} else {
+					return columnarEncodedLeaf{}, 0, err2
+				}
+			} else {
+				lo = cand + 1
+			}
+		} else if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
+			hi = cand - 1
+		} else {
+			return columnarEncodedLeaf{}, 0, encErr
+		}
+	} else {
+		// Try encoding all rows first.
+		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys, batch, builder)
+		if encErr == nil {
+			img := make([]byte, len(p))
+			copy(img, p)
+			return columnarEncodedLeaf{
+				bucket:  bucket,
+				localID: localID,
+				fence:   fence,
+				image:   img,
+			}, len(keys), nil
+		}
+		if !errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
+			return columnarEncodedLeaf{}, 0, encErr
+		}
+		if len(keys) <= 1 {
+			return columnarEncodedLeaf{}, 0, storeio.ErrCommonPrimaryLeafFull
+		}
+		hi = len(keys) - 1
+	}
+
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		if err := batch.SliceRowsInto(splitBatch, 0, mid); err != nil {
+			return columnarEncodedLeaf{}, 0, err
+		}
+		p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:mid], splitBatch, builder)
+		if encErr == nil {
+			bestCount = mid
+			bestPage = p
+			bestMatchesScratch = true
+			lo = mid + 1
+		} else if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
+			bestMatchesScratch = false
+			hi = mid - 1
+		} else {
+			return columnarEncodedLeaf{}, 0, encErr
+		}
+	}
+	if bestCount == 0 {
+		return columnarEncodedLeaf{}, 0, storeio.ErrCommonPrimaryLeafFull
+	}
+	if hintRows != nil {
+		*hintRows = bestCount
+	}
+	if !bestMatchesScratch {
+		if err := batch.SliceRowsInto(splitBatch, 0, bestCount); err != nil {
+			return columnarEncodedLeaf{}, 0, err
+		}
+		var err error
+		bestPage, err = storeio.EncodeBestColumnarPrimaryLeaf(pageScratch, hdr, keys[:bestCount], splitBatch, builder)
+		if err != nil {
+			return columnarEncodedLeaf{}, 0, err
+		}
+	}
+	img := make([]byte, len(bestPage))
+	copy(img, bestPage)
+	return columnarEncodedLeaf{
+		bucket:  bucket,
+		localID: localID,
+		fence:   fence,
+		image:   img,
+	}, bestCount, nil
 }
 
 // encodeColumnarLeavesFitting encodes (keys, batch) into 1 or more <= 64 KiB
@@ -1149,6 +1758,7 @@ func encodeColumnarLeavesFitting(
 	allocLocalID func() (uint16, storeio.BucketID, error),
 	pageScratch []byte,
 	builder *storeio.ColumnarPrimaryLeafBuilder,
+	hintRows *int,
 ) ([]columnarEncodedLeaf, error) {
 	// Fast path: try encoding all rows into a single leaf.
 	page, err := storeio.EncodeBestColumnarPrimaryLeaf(
@@ -1177,49 +1787,10 @@ func encodeColumnarLeavesFitting(
 		return nil, storeio.ErrCommonPrimaryLeafFull
 	}
 
-	// Greedily pack maximal prefixes that fit within 64 KiB using binary search.
+	// Greedily pack maximal prefixes that fit within 64 KiB.
 	var out []columnarEncodedLeaf
 	start := 0
 	for start < len(keys) {
-		lo, hi := 1, len(keys)-start
-		bestCount := 0
-		var bestPage []byte
-		for lo <= hi {
-			mid := lo + (hi-lo)/2
-			if err := batch.SliceRowsInto(splitBatch, start, start+mid); err != nil {
-				return nil, err
-			}
-			var bucket storeio.BucketID
-			if len(out) == 0 {
-				bucket = firstBucket
-			} else {
-				// Use firstBucket temporarily for sizing; we'll re-header with
-				// the real bucket once the split point is finalized.
-				bucket = firstBucket
-			}
-			p, encErr := storeio.EncodeBestColumnarPrimaryLeaf(
-				pageScratch,
-				storeio.CommonPrimaryLeafHeader{
-					StoreID:    storeID,
-					Generation: generation,
-					Bucket:     bucket,
-				},
-				keys[start:start+mid], splitBatch, builder,
-			)
-			if encErr == nil {
-				bestCount = mid
-				bestPage = p
-				lo = mid + 1
-			} else if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
-				hi = mid - 1
-			} else {
-				return nil, encErr
-			}
-		}
-		if bestCount == 0 {
-			return nil, storeio.ErrCommonPrimaryLeafFull
-		}
-
 		var (
 			bucket  storeio.BucketID
 			localID uint16
@@ -1229,23 +1800,6 @@ func encodeColumnarLeavesFitting(
 			bucket = firstBucket
 			localID = firstLocalID
 			fence = firstFence
-			// bestPage may have been overwritten by a failed larger probe;
-			// re-encode the exact winning slice if needed.
-			if err := batch.SliceRowsInto(splitBatch, start, start+bestCount); err != nil {
-				return nil, err
-			}
-			bestPage, err = storeio.EncodeBestColumnarPrimaryLeaf(
-				pageScratch,
-				storeio.CommonPrimaryLeafHeader{
-					StoreID:    storeID,
-					Generation: generation,
-					Bucket:     bucket,
-				},
-				keys[start:start+bestCount], splitBatch, builder,
-			)
-			if err != nil {
-				return nil, err
-			}
 		} else {
 			localID, bucket, err = allocLocalID()
 			if err != nil {
@@ -1256,31 +1810,33 @@ func encodeColumnarLeavesFitting(
 			if err != nil {
 				return nil, err
 			}
-			if err := batch.SliceRowsInto(splitBatch, start, start+bestCount); err != nil {
-				return nil, err
-			}
-			bestPage, err = storeio.EncodeBestColumnarPrimaryLeaf(
-				pageScratch,
-				storeio.CommonPrimaryLeafHeader{
-					StoreID:    storeID,
-					Generation: generation,
-					Bucket:     bucket,
-				},
-				keys[start:start+bestCount], splitBatch, builder,
-			)
-			if err != nil {
-				return nil, err
-			}
 		}
-		img := make([]byte, len(bestPage))
-		copy(img, bestPage)
-		out = append(out, columnarEncodedLeaf{
-			bucket:  bucket,
-			localID: localID,
-			fence:   fence,
-			image:   img,
-		})
-		start += bestCount
+		// Copy sub-batch into a fresh view when start > 0 because
+		// encodeOneColumnarLeafFitting uses splitBatch as its scratch.
+		subBatch := batch
+		var pooledSub *columnbatch.Batch
+		if start > 0 {
+			pooledSub = columnbatch.GetBatch()
+			if err := batch.SliceRowsInto(pooledSub, start, len(keys)); err != nil {
+				columnbatch.PutBatch(pooledSub)
+				return nil, err
+			}
+			subBatch = pooledSub
+		}
+		enc, consumed, encErr := encodeOneColumnarLeafFitting(
+			keys[start:], subBatch, splitBatch,
+			storeID, generation,
+			bucket, localID, fence,
+			pageScratch, builder, hintRows,
+		)
+		if pooledSub != nil {
+			columnbatch.PutBatch(pooledSub)
+		}
+		if encErr != nil {
+			return nil, encErr
+		}
+		out = append(out, enc)
+		start += consumed
 	}
 	return out, nil
 }
@@ -1579,7 +2135,7 @@ func (c *Collection) deleteColumnarTabletLocked(
 			keptKeys, keptBatch, splitBatch,
 			c.storeID, generation,
 			leaf.bucket, leaf.localID, leaf.fence,
-			allocLocalID, pageScratch, &builder,
+			allocLocalID, pageScratch, &builder, nil,
 		)
 		if err != nil {
 			return 0, err

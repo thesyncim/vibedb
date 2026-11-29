@@ -291,7 +291,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--rows", type=int, default=10_000_000, help="dataset row count (default 10M)")
     parser.add_argument("--quick", action="store_true", help="quick mode: 1M rows and 3 warm repetitions")
-    parser.add_argument("--batch-size", type=int, default=64, help="rows per multi-row INSERT batch for VibeDB (max 64 by durable batch limit)")
+    parser.add_argument("--batch-size", type=int, default=16384, help="rows per multi-row INSERT batch for VibeDB USING columnar")
     parser.add_argument("--repetitions", type=int, default=5, help="warm query repetitions after cold first run")
     parser.add_argument("--cpus", type=int, default=8, help="equal CPU limit per engine container")
     parser.add_argument("--memory", default="8g", help="equal memory limit per engine container")

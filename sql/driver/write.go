@@ -1192,16 +1192,32 @@ func (c *conn) insertLocked(
 	if err != nil {
 		return nil, err
 	}
-	if source == nil && len(tree.Rows) > limits.MaxBatchDocuments {
+	maxInsertRows := limits.MaxBatchDocuments
+	maxInsertBytes := limits.MaxBatchBytes
+	if t.isColumnar() && source == nil &&
+		c.db.replicatedApplyCollection == nil && c.db.replicatedChildStageClaim == nil {
+		if columnarMaxInsertRows > maxInsertRows {
+			maxInsertRows = columnarMaxInsertRows
+		}
+		if columnarMaxInsertBytes > maxInsertBytes {
+			maxInsertBytes = columnarMaxInsertBytes
+		}
+	}
+	if source == nil && len(tree.Rows) > maxInsertRows {
 		return nil, fmt.Errorf(
 			"vibedb: INSERT has %d rows, durable batch limit is %d: %w",
-			len(tree.Rows), limits.MaxBatchDocuments, durable.ErrBatchTooLarge,
+			len(tree.Rows), maxInsertRows, durable.ErrBatchTooLarge,
 		)
 	}
 	if source != nil {
 		return c.insertSelectLocked(
 			ctx, statement, args, t, limits, source, returning, returned,
 		)
+	}
+	if t.isColumnar() && returning == nil {
+		if res, handled, directErr := c.tryInsertColumnarValuesDirect(ctx, tree, args, t, limits); handled {
+			return res, directErr
+		}
 	}
 	conflictUpdate := tree.OnConflictUpdate
 	if conflictUpdate != nil {
@@ -1279,11 +1295,11 @@ func (c *conn) insertLocked(
 		if seen != nil {
 			seen[key] = struct{}{}
 		}
-		if len(key) > limits.MaxBatchBytes-candidateBytes ||
-			len(document) > limits.MaxBatchBytes-candidateBytes-len(key) {
+		if len(key) > maxInsertBytes-candidateBytes ||
+			len(document) > maxInsertBytes-candidateBytes-len(key) {
 			return nil, fmt.Errorf(
 				"vibedb: INSERT exceeds the %d-byte durable batch limit: %w",
-				limits.MaxBatchBytes, durable.ErrBatchTooLarge,
+				maxInsertBytes, durable.ErrBatchTooLarge,
 			)
 		}
 		candidateBytes += len(key) + len(document)
