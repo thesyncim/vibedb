@@ -68,12 +68,23 @@ windows; p99 Go scheduler latency >5 ms/20 ms throttles without pausing).
 
 ## Limitations
 
-- Base-relation splits are process-qualified (`dev-hot-split.yml`); global-index
-  and repeated descendant splits are not yet end-to-end qualified, and splits
-  cannot relieve a single hot key.
-- Dynamic pressure sampling applies only to the shared node-log lane; per-group
-  WAL processes use static rates.
-- Replica-replacement process gates are Linux-only (skip on Darwin).
+- A PK-only base relation is launcher-qualified for one split
+  (`dev-hot-split.yml`); a base relation with a local index and a remote
+  unique global index is process-qualified for one split (`ci.yml`
+  `hot-shard-mutation`). Global-index and repeated descendant splits are
+  qualified in-process only.
+- Split sources are an explicit inventory registered at gateway startup and
+  `CREATE TABLE`. A retained child keeps its group and allocation generation;
+  a non-retained child gets new ones and cannot be split again until the
+  inventory is updated and the gateway restarted.
+- A split cannot relieve a single hot key. The planner isolates a dominant
+  bucket when that helps and otherwise reports it unsplittable and admits no
+  action; that outcome is not exported as a metric.
+- Dynamic pressure sampling applies only to the shared node-log lane, which
+  `vibedb cluster dev` always uses; per-group WAL processes use static rates.
+- The controller-driven replica-replacement process gate is Linux-only (skips
+  on Darwin); manual learner-promotion replacement runs on macOS in
+  `portable-rf3`.
 
 ## Source map
 

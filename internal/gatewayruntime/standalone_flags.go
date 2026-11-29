@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 )
 
 // runServe parses the standalone command's compatibility flags and forwards
@@ -63,7 +64,7 @@ func runServe(args []string) (exitCode int) {
 	maxNativeScatterConcurrency := fs.Int("max-native-scatter-concurrency", gateway.DefaultReplicatedScatterConcurrency, "hard concurrent RF3 shard-group reads; requests may contain more groups and drain through this bound")
 	metricsHTTPListen := fs.String("metrics-http-listen", "", "optional loopback HTTP observability listen address serving /healthz, /readyz, and Prometheus /metrics")
 	frontendDrainGrace := fs.Duration("frontend-drain-grace-period", 0, "optional bounded drain grace period after which lingering sessions are force-closed during frontend drain (0 waits indefinitely)")
-	maxMemoryBytes := fs.Uint64("max-memory-bytes", 0, "optional hard process memory admission ceiling in bytes (0 disables)")
+	maxMemoryBytes := fs.Uint64("max-memory-bytes", 0, resourceguard.MaxMemoryFlagUsage)
 	minFreeDiskBytes := fs.Uint64("min-free-disk-bytes", 0, "optional hard minimum free filesystem bytes admission watermark (0 disables)")
 	diskWatermarkPath := fs.String("disk-watermark-path", "", "filesystem path sampled for -min-free-disk-bytes (defaults to catalog directory)")
 	slowQueryThreshold := fs.Duration("slow-query-threshold", 0, "optional duration threshold above which slow reads/writes are logged (0 disables)")
@@ -135,6 +136,7 @@ func runServe(args []string) (exitCode int) {
 			metricsHTTPListen:  *metricsHTTPListen,
 			frontendDrainGrace: *frontendDrainGrace,
 			maxMemoryBytes:     *maxMemoryBytes,
+			maxMemoryBytesSet:  flagWasSet(fs, "max-memory-bytes"),
 			minFreeDiskBytes:   *minFreeDiskBytes,
 			diskWatermarkPath:  *diskWatermarkPath,
 			slowQueryThreshold: *slowQueryThreshold,
@@ -147,4 +149,12 @@ func runServe(args []string) (exitCode int) {
 		return 2
 	}
 	return returnServe
+}
+
+// flagWasSet distinguishes an explicit flag value, including 0, from its
+// default so host-derived defaults never override operator configuration.
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }

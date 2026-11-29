@@ -41,6 +41,11 @@ var (
 	// ErrDocumentTooLarge reports an empty document or one beyond the selected
 	// profile's configured bound.
 	ErrDocumentTooLarge = errors.New("vibedb: collection document exceeds configured bound")
+	// ErrOpaqueCollection reports a collection file whose values are
+	// uninterpreted bytes rather than JSON documents. Such files belong to the
+	// low-level durable engine; every facade read, write, query, and index
+	// contract assumes canonical JSON, so Open and OpenFile refuse them.
+	ErrOpaqueCollection = errors.New("vibedb: collection stores opaque values, not JSON documents")
 )
 
 const (
@@ -156,6 +161,10 @@ func normalizeOptions(options AdvancedOptions, target openTarget) (normalizedOpt
 	}
 	if target == openFile && (options.FileMode != 0 || options.DirMode != 0) {
 		return normalizedOptions{}, fmt.Errorf("%w: OpenFile does not own file or directory permissions", ErrInvalidOptions)
+	}
+
+	if options.Engine.OpaqueValues {
+		return normalizedOptions{}, fmt.Errorf("%w: Engine.OpaqueValues is a low-level engine mode; facade collections store JSON documents", ErrInvalidOptions)
 	}
 
 	normalized := normalizedOptions{
@@ -338,6 +347,24 @@ func Open(path string, options ...Option) (*Database, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	// A zero-option reopen adopts each file's persisted value mode, and every
+	// later path (direct handles, transaction cuts, queries, indexes) assumes
+	// JSON. Refusing once here, before any handle exists, is the only gate
+	// those paths cannot bypass; collections created afterwards use db.engine,
+	// which normalizeOptions has already proven is not opaque.
+	var opaque string
+	db.disk.All(func(name string, collection *durable.Collection) bool {
+		if collection.HasOpaqueValues() {
+			opaque = name
+			return false
+		}
+		return true
+	})
+	if opaque != "" {
+		return nil, errors.Join(
+			fmt.Errorf("%w: %q", ErrOpaqueCollection, opaque), db.disk.Close(),
+		)
 	}
 	return db, nil
 }
@@ -529,6 +556,10 @@ func OpenFile(file *os.File, options AdvancedOptions) (*Collection, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if collection.HasOpaqueValues() {
+		// Close releases engine resources but never the borrowed descriptor.
+		return nil, errors.Join(ErrOpaqueCollection, collection.Close())
 	}
 	result := &Collection{
 		profile:           normalized.profile,

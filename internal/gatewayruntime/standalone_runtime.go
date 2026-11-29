@@ -21,6 +21,7 @@ type standaloneOpsFlags struct {
 	metricsHTTPListen  string
 	frontendDrainGrace time.Duration
 	maxMemoryBytes     uint64
+	maxMemoryBytesSet  bool
 	minFreeDiskBytes   uint64
 	diskWatermarkPath  string
 	slowQueryThreshold time.Duration
@@ -75,14 +76,18 @@ func runServeThroughRuntime(
 		fmt.Fprintf(os.Stderr, "gateway: initial node directory: %v\n", err)
 		return 2, true
 	}
+	memory := resourceguard.ConfigureProcessMemory(ops.maxMemoryBytes, ops.maxMemoryBytesSet)
+	if line := memory.Describe(); line != "" {
+		fmt.Fprintf(os.Stderr, "gateway: %s\n", line)
+	}
 	var guard *resourceguard.Guard
-	if ops.maxMemoryBytes > 0 || ops.minFreeDiskBytes > 0 {
+	if memory.MaxMemoryBytes > 0 || ops.minFreeDiskBytes > 0 {
 		diskPath := ops.diskWatermarkPath
 		if diskPath == "" && ops.minFreeDiskBytes > 0 {
 			diskPath = filepath.Dir(catalog)
 		}
 		guard = resourceguard.New(resourceguard.Options{
-			MaxMemoryBytes:   ops.maxMemoryBytes,
+			MaxMemoryBytes:   memory.MaxMemoryBytes,
 			DiskPath:         diskPath,
 			MinFreeDiskBytes: ops.minFreeDiskBytes,
 		})
@@ -138,6 +143,10 @@ func runServeThroughRuntime(
 		SchemaRolloutOnce: schemaOnce,
 		Logf:              func(format string, args ...any) { fmt.Fprintf(os.Stderr, format+"\n", args...) },
 	}
+	if err := resourceguard.CheckFDBudget(config.ListenerSocketDemand()...); err != nil {
+		fmt.Fprintf(os.Stderr, "gateway: %v\n", err)
+		return 2, true
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	runtime, err := Open(ctx, config)
@@ -148,7 +157,11 @@ func runServeThroughRuntime(
 		}
 		return 1, true
 	}
+	// SIGHUP renews the gateway credential in place from the same files; a
+	// refused reload is logged and the running credential stays in force.
+	stopTLSReload := runtime.TLSReloader().ServeSignals(ctx, config.Logf, syscall.SIGHUP)
 	serveErr := runtime.Serve(ctx)
+	stopTLSReload()
 	closeErr := runtime.Close()
 	if serveErr != nil || closeErr != nil {
 		fmt.Fprintf(os.Stderr, "gateway: serve: %v\n", errors.Join(serveErr, closeErr))

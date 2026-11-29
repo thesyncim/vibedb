@@ -5,7 +5,31 @@
 Curated defaults and hard bounds by subsystem (binary units: MiB, GiB). Tighter
 downstream limits always win. Zero selects a finite default unless noted; only
 explicitly documented `-1` fields disable a cap. Byte budgets account logical
-payloads/arenas, not total OS RSS.
+payloads/arenas, not total OS RSS; the process-wide bounds below do.
+
+## Process memory and file descriptors
+
+Applied at startup by `vibedb-gateway serve`, `vibedb-shard serve-node`, and
+`vibedb-shard serve-rf3` (`internal/resourceguard`).
+
+| Resource | Value | Kind |
+| --- | ---: | --- |
+| Memory admission watermark (`-max-memory-bytes`) | unset: 90% of a finite cgroup memory limit, else disabled; explicit `0` disables | default |
+| Memory sample | Linux: `RssAnon` (resident anonymous memory); elsewhere or on read failure: Go-runtime memory not released to the OS plus mapped off-heap arenas (an upper bound) | invariant |
+| Sample refresh | at most every 250 ms | invariant |
+| Go soft memory limit | 80% of min(cgroup limit, explicit `-max-memory-bytes`), only when `GOMEMLIMIT` is unset | default |
+| Free-disk watermark (`-min-free-disk-bytes`) | `0` (disabled) | default |
+| File-descriptor reserve beyond listener caps | 1,024 | invariant |
+
+The cgroup limit is the minimum finite `memory.max` (v2) or
+`memory.limit_in_bytes` (v1) from the process's cgroup up to its mount root,
+read once. Startup fails with the required `ulimit -n` value when the sum of
+listener connection caps plus the reserve exceeds the soft `RLIMIT_NOFILE`;
+outbound connection pools are not budgeted beyond the reserve. Above a
+watermark, new gateway SQL requests and network data reads and writes on the
+RF3 native service are refused as retryable unavailability; Raft replication,
+snapshots, control, topology, and transaction-recovery traffic are never
+gated. The kernel OOM killer and `EMFILE` remain the hard ceilings.
 
 ## Facade, transactions, and full-text search
 

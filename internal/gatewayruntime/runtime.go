@@ -97,6 +97,9 @@ type Config struct {
 	TLSIdentityOID      string
 	TLSHandshakeTimeout time.Duration
 	TLSProfile          *rafttransport.PeerTLS
+	// NodeTLSProfile is the colocated storage node's live profile, exported
+	// only as certificate-expiry metrics. It is nil for a standalone gateway.
+	NodeTLSProfile      *rafttransport.PeerTLS
 	AuthorizationPolicy string
 	InternalAuthority   serviceauthz.Authority
 	Authorization       *serviceauthz.Policy
@@ -226,6 +229,7 @@ type Runtime struct {
 
 	clientTLS   *gateway.ClientTLS
 	shardTLS    *servicetls.Client
+	tlsReloader *servicetls.CredentialReloader // nil unless open loaded TLSProfile from files
 	listener    net.Listener
 	frontend    *frontendAdmission
 	journalLock *os.File

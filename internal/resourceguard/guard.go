@@ -1,19 +1,29 @@
 // Package resourceguard provides lock-free, bounded-interval process memory
-// and filesystem free-space watermark admission control.
+// and filesystem free-space watermark admission control, plus startup
+// detection of host limits (cgroup memory, RLIMIT_NOFILE) used to derive
+// defaults and to fail closed on an unfittable descriptor budget.
 //
-// Samples are refreshed at most once per SampleInterval using Go's lock-free
-// runtime/metrics (/memory/classes/total:bytes, avoiding ReadMemStats STW
-// pauses) and platform free-disk queries. Hot-path AdmitRead and AdmitWrite
-// calls perform only atomic loads in steady state.
+// Samples are refreshed at most once per SampleInterval. The memory sample is
+// resident anonymous memory: on Linux RssAnon from a retained
+// /proc/self/status descriptor (see MemorySource); elsewhere, or when that
+// read fails, an upper bound from Go's lock-free runtime/metrics
+// (/memory/classes/total:bytes minus heap/released, avoiding ReadMemStats STW
+// pauses) plus the storemem and storeio anonymous mmap arena counters, which
+// the Go runtime cannot see. Disk uses platform free-space queries. Hot-path
+// AdmitRead and AdmitWrite calls perform only atomic loads in steady state.
 package resourceguard
 
 import (
 	"errors"
 	"fmt"
+	"io"
 	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/internal/storemem"
 )
 
 var (
@@ -30,6 +40,9 @@ const defaultSampleInterval = 250 * time.Millisecond
 // Options configures hard process memory and disk free-space watermarks.
 // A zero limit disables that check.
 type Options struct {
+	// MaxMemoryBytes bounds the memory sample described on MemorySource:
+	// resident anonymous bytes (Linux RssAnon) or, as an upper-bound fallback,
+	// Go-runtime memory not released to the OS plus OffHeapMappedBytes.
 	MaxMemoryBytes   uint64
 	DiskPath         string
 	MinFreeDiskBytes uint64
@@ -38,12 +51,16 @@ type Options struct {
 	// Optional test hooks overriding the OS/runtime samplers.
 	sampleMemory func() uint64
 	sampleDisk   func(path string) (uint64, error)
+	// statusReader replaces the retained /proc/self/status descriptor; a
+	// non-nil value is used on every platform.
+	statusReader io.ReaderAt
 }
 
 // Snapshot reports the latest observed resource measurements and cumulative
-// watermark rejections.
+// watermark rejections. MemoryBytes is measured as MemorySource says.
 type Snapshot struct {
 	MemoryBytes      uint64
+	MemorySource     MemorySource
 	FreeDiskBytes    uint64
 	MaxMemoryBytes   uint64
 	MinFreeDiskBytes uint64
@@ -63,15 +80,20 @@ type Guard struct {
 
 	sampleMemory func() uint64
 	sampleDisk   func(path string) (uint64, error)
+	status       io.ReaderAt
 
-	refreshMu   sync.Mutex
-	lastSample  atomic.Int64
-	memoryBytes atomic.Uint64
-	freeDisk    atomic.Uint64
-	memTripped  atomic.Bool
-	diskTripped atomic.Bool
-	memRejects  atomic.Uint64
-	diskRejects atomic.Uint64
+	refreshMu sync.Mutex
+	// statusBuf is the fixed pread target for status; guarded by refreshMu.
+	statusBuf      [procStatusBufBytes]byte
+	runtimeSamples [2]metrics.Sample
+	memSource      atomic.Uint32
+	lastSample     atomic.Int64
+	memoryBytes    atomic.Uint64
+	freeDisk       atomic.Uint64
+	memTripped     atomic.Bool
+	diskTripped    atomic.Bool
+	memRejects     atomic.Uint64
+	diskRejects    atomic.Uint64
 }
 
 // New constructs a Guard and performs one initial sample so watermarks are
@@ -81,9 +103,9 @@ func New(opts Options) *Guard {
 	if interval <= 0 {
 		interval = defaultSampleInterval
 	}
-	memFn := opts.sampleMemory
-	if memFn == nil {
-		memFn = defaultSampleMemoryBytes
+	status := opts.statusReader
+	if status == nil && opts.sampleMemory == nil && opts.MaxMemoryBytes > 0 {
+		status = procSelfStatus()
 	}
 	diskFn := opts.sampleDisk
 	if diskFn == nil {
@@ -94,8 +116,9 @@ func New(opts Options) *Guard {
 		diskPath:         opts.DiskPath,
 		minFreeDiskBytes: opts.MinFreeDiskBytes,
 		sampleIntervalNS: interval.Nanoseconds(),
-		sampleMemory:     memFn,
+		sampleMemory:     opts.sampleMemory,
 		sampleDisk:       diskFn,
+		status:           status,
 	}
 	g.Refresh()
 	return g
@@ -150,6 +173,7 @@ func (g *Guard) Snapshot() Snapshot {
 	}
 	return Snapshot{
 		MemoryBytes:      g.memoryBytes.Load(),
+		MemorySource:     MemorySource(g.memSource.Load()),
 		FreeDiskBytes:    g.freeDisk.Load(),
 		MaxMemoryBytes:   g.maxMemoryBytes,
 		MinFreeDiskBytes: g.minFreeDiskBytes,
@@ -178,7 +202,8 @@ func (g *Guard) maybeRefresh() {
 
 func (g *Guard) refreshLocked(nowNS int64) {
 	if g.maxMemoryBytes > 0 {
-		mem := g.sampleMemory()
+		mem, source := g.sampleMemoryLocked()
+		g.memSource.Store(uint32(source))
 		g.memoryBytes.Store(mem)
 		g.memTripped.Store(mem > g.maxMemoryBytes)
 	}
@@ -191,11 +216,9 @@ func (g *Guard) refreshLocked(nowNS int64) {
 	g.lastSample.Store(nowNS)
 }
 
-func defaultSampleMemoryBytes() uint64 {
-	samples := [1]metrics.Sample{{Name: "/memory/classes/total:bytes"}}
-	metrics.Read(samples[:])
-	if samples[0].Value.Kind() == metrics.KindUint64 {
-		return samples[0].Value.Uint64()
-	}
-	return 0
+// OffHeapMappedBytes returns the live anonymous mmap bytes owned by storemem
+// Blocks and storeio arenas. Both are single atomic loads. File-backed and
+// io_uring queue mappings are not included.
+func OffHeapMappedBytes() uint64 {
+	return storemem.MappedBytes() + storeio.ArenaMappedBytes()
 }

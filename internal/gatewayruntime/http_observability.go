@@ -14,6 +14,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/pgwire"
 )
@@ -40,6 +41,16 @@ type ObservabilitySource struct {
 	ClusterVersion  func() (local clusterversion.NodeVersion, active clusterversion.Version)
 	ResourceGuard   func() resourceguard.Snapshot
 	PGWire          func() pgwire.MetricsSnapshot
+	// TLS lists the process's live renewable profiles. Scrapes read each
+	// published credential's expiry lock-free, so reloads need no update.
+	TLS []ObservedTLSProfile
+}
+
+// ObservedTLSProfile names one live profile for expiry metrics. Name is a
+// fixed label value ("gateway", "node").
+type ObservedTLSProfile struct {
+	Name    string
+	Profile *rafttransport.PeerTLS
 }
 
 // NewObservabilityHandler builds a bounded, stdlib-only HTTP handler exposing:
@@ -113,6 +124,7 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 		if src.ResourceGuard != nil {
 			writePrometheusResourceGuardMetrics(&buf, src.ResourceGuard())
 		}
+		writePrometheusProcessResourceMetrics(&buf)
 		if src.PGWire != nil {
 			writePrometheusPGWireMetrics(&buf, src.PGWire())
 		}
@@ -122,6 +134,7 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 			localVer, activeVer = src.ClusterVersion()
 		}
 		writePrometheusClusterVersionMetrics(&buf, localVer, activeVer)
+		writePrometheusTLSMetrics(&buf, src.TLS)
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -277,10 +290,31 @@ func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversio
 	}
 }
 
+func writePrometheusTLSMetrics(buf *bytes.Buffer, profiles []ObservedTLSProfile) {
+	if len(profiles) == 0 {
+		return
+	}
+	buf.WriteString("# HELP vibedb_tls_cert_not_after_seconds Unix time after which the loaded TLS credential stops verifying (certificate=leaf: leaf NotAfter; certificate=chain: earliest NotAfter in the presented chain).\n")
+	buf.WriteString("# TYPE vibedb_tls_cert_not_after_seconds gauge\n")
+	for _, observed := range profiles {
+		leaf, chain := observed.Profile.CertificateNotAfter()
+		if leaf.IsZero() {
+			continue
+		}
+		fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"leaf\"} %d\n", observed.Name, leaf.Unix())
+		fmt.Fprintf(buf, "vibedb_tls_cert_not_after_seconds{profile=%q,certificate=\"chain\"} %d\n", observed.Name, chain.Unix())
+	}
+}
+
 func writePrometheusResourceGuardMetrics(buf *bytes.Buffer, s resourceguard.Snapshot) {
-	buf.WriteString("# HELP vibedb_resource_memory_bytes Latest sampled Go runtime total memory in bytes.\n")
+	buf.WriteString("# HELP vibedb_resource_memory_bytes Latest sampled process memory in bytes: Linux resident anonymous memory (RssAnon); elsewhere, or if that read fails, Go runtime memory not released to the OS plus mapped off-heap arenas (an upper bound). See vibedb_resource_memory_sample_source.\n")
 	buf.WriteString("# TYPE vibedb_resource_memory_bytes gauge\n")
 	fmt.Fprintf(buf, "vibedb_resource_memory_bytes %d\n", s.MemoryBytes)
+	if s.MemorySource != resourceguard.MemorySourceNone {
+		buf.WriteString("# HELP vibedb_resource_memory_sample_source Measurement behind vibedb_resource_memory_bytes (rss_anon or runtime_mapped).\n")
+		buf.WriteString("# TYPE vibedb_resource_memory_sample_source gauge\n")
+		fmt.Fprintf(buf, "vibedb_resource_memory_sample_source{source=%q} 1\n", s.MemorySource.String())
+	}
 
 	if s.MaxMemoryBytes > 0 {
 		buf.WriteString("# HELP vibedb_resource_memory_limit_bytes Configured hard process memory watermark in bytes.\n")
@@ -314,6 +348,31 @@ func writePrometheusResourceGuardMetrics(buf *bytes.Buffer, s resourceguard.Snap
 	buf.WriteString("# TYPE vibedb_resource_admission_rejections_total counter\n")
 	fmt.Fprintf(buf, "vibedb_resource_admission_rejections_total{kind=\"memory\"} %d\n", s.MemoryRejections)
 	fmt.Fprintf(buf, "vibedb_resource_admission_rejections_total{kind=\"disk\"} %d\n", s.DiskRejections)
+}
+
+// writePrometheusProcessResourceMetrics samples host limits on scrape, never
+// on a request path: listing open descriptors costs syscalls proportional to
+// their count. Unknown or unlimited values are omitted rather than reported
+// as zero.
+func writePrometheusProcessResourceMetrics(buf *bytes.Buffer) {
+	buf.WriteString("# HELP vibedb_resource_offheap_mapped_bytes Live anonymous mmap bytes of store metadata blocks and I/O arenas, invisible to the Go runtime.\n")
+	buf.WriteString("# TYPE vibedb_resource_offheap_mapped_bytes gauge\n")
+	fmt.Fprintf(buf, "vibedb_resource_offheap_mapped_bytes %d\n", resourceguard.OffHeapMappedBytes())
+	if limit := resourceguard.CgroupMemoryLimit(); limit != 0 {
+		buf.WriteString("# HELP vibedb_resource_cgroup_memory_limit_bytes Effective cgroup memory limit read at startup.\n")
+		buf.WriteString("# TYPE vibedb_resource_cgroup_memory_limit_bytes gauge\n")
+		fmt.Fprintf(buf, "vibedb_resource_cgroup_memory_limit_bytes %d\n", limit)
+	}
+	if limit, ok := resourceguard.FDSoftLimit(); ok {
+		buf.WriteString("# HELP vibedb_process_fd_limit Soft RLIMIT_NOFILE of the process.\n")
+		buf.WriteString("# TYPE vibedb_process_fd_limit gauge\n")
+		fmt.Fprintf(buf, "vibedb_process_fd_limit %d\n", limit)
+	}
+	if count, ok := resourceguard.OpenFDCount(); ok {
+		buf.WriteString("# HELP vibedb_process_open_fds Open file descriptors of the process.\n")
+		buf.WriteString("# TYPE vibedb_process_open_fds gauge\n")
+		fmt.Fprintf(buf, "vibedb_process_open_fds %d\n", count)
+	}
 }
 
 func writePrometheusPGWireMetrics(buf *bytes.Buffer, m pgwire.MetricsSnapshot) {
