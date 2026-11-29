@@ -54,6 +54,40 @@ var buildgateBeforePrimaryRankAffineDisk = GrammarID{
 	0xb8, 0xb1, 0xe5, 0xc8, 0xc0, 0x6e, 0x35, 0x0b,
 }
 
+// buildgateBeforeLinearizableFollowerReads freezes the wire identity
+// immediately before the ReplicatedReadBarrier operation, its result kind and
+// the ReadFollower policy with its applied-floor marker were admitted. The
+// disk grammar is intentionally unchanged by that wire-only addition.
+var buildgateBeforeLinearizableFollowerReadsWire = GrammarID{
+	0x80, 0xb3, 0xe9, 0x29, 0x54, 0x2d, 0xde, 0xb0,
+	0x22, 0xd7, 0x6d, 0xcb, 0xbe, 0xb9, 0x7f, 0xee,
+}
+
+var buildgateBeforeLinearizableFollowerReadsDisk = GrammarID{
+	0xdd, 0xa3, 0x3e, 0xa3, 0x55, 0x67, 0xe8, 0xec,
+	0xec, 0x7f, 0xba, 0x8d, 0x08, 0x0d, 0x03, 0x15,
+}
+
+func TestPreLinearizableFollowerReadWireGrammarIsRejected(t *testing.T) {
+	current := CurrentProfile()
+	if current.WireGrammar == buildgateBeforeLinearizableFollowerReadsWire {
+		t.Fatal("current manifest retained the pre-follower-read wire grammar")
+	}
+	if current.DiskGrammar != buildgateBeforeLinearizableFollowerReadsDisk {
+		t.Fatalf("wire-only follower-read change moved the disk grammar to %x", current.DiskGrammar)
+	}
+	legacy := current
+	legacy.WireGrammar = buildgateBeforeLinearizableFollowerReadsWire
+	// A peer that cannot decode the barrier op or the ReadFollower floor must
+	// be refused at the preface, before either side sends one.
+	if _, err := CheckCompatibility(current, legacy); !errors.Is(err, ErrWireGrammar) {
+		t.Fatalf("pre-follower-read/current peer compatibility = %v, want ErrWireGrammar", err)
+	}
+	if _, err := CheckCompatibility(legacy, current); !errors.Is(err, ErrWireGrammar) {
+		t.Fatalf("current/pre-follower-read peer compatibility = %v, want ErrWireGrammar", err)
+	}
+}
+
 func TestGeneratedManifestMatchesCurrentLedgerSemantics(t *testing.T) {
 	semantics := requestledger.SemanticsDigest()
 	if [32]byte(semantics) != generatedRequestLedgerSemantics {

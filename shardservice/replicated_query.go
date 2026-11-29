@@ -172,6 +172,10 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
 			} else if _, ok := owner.(replicatedSQLFollowerReadIntoOwner); ok {
 				followerOK = true
 			}
+		} else if inner.ReadPolicy == ReadFollower {
+			// Only the Into form carries the applied floor; the legacy
+			// closed-timestamp adapter cannot honour one.
+			_, followerOK = owner.(replicatedSQLFollowerReadIntoOwner)
 		}
 		// A canonical single-key request can use the narrow point lane without
 		// requiring the complete data-cut interface. Other requests still need
@@ -506,6 +510,28 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
 		}
 		observedTS = closedCut.ReadTS
+	case ReadFollower:
+		if inner.ExecutionMode != ExecutionReadOnly {
+			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower is only valid for read-only requests"))
+		}
+		// The codec already binds the floor to the policy; a zero floor would
+		// admit any local state, so it is refused here independently.
+		if inner.ReadAppliedFloor == 0 {
+			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower requires a leader-barrier applied floor"))
+		}
+		// An optional cut is the same causal HLC observation as for ReadStrong;
+		// it never replaces the applied floor.
+		if !inner.ReadCut.IsEmpty() {
+			obs, cutErr := admitSessionReadCut(server.ensureHLCClock(), inner.ReadCut)
+			if cutErr != nil {
+				var ae *AdmissionError
+				if errors.As(cutErr, &ae) {
+					return sqlErrorResponse(ae.Response())
+				}
+				return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
+			}
+			observedTS = obs
+		}
 	case ReadSession:
 		obs, cutErr := admitSessionReadCut(server.ensureHLCClock(), inner.ReadCut)
 		if cutErr != nil {
@@ -575,7 +601,33 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		err         error
 		followerCut *ReplicatedFollowerDataCut
 	)
-	if inner.ReadPolicy == ReadStale {
+	if inner.ReadPolicy == ReadFollower {
+		if followerIntoOwner, ok := owner.(replicatedSQLFollowerReadIntoOwner); ok {
+			// Clock-free linearizable follower read: the leader-barrier floor
+			// is the sole admission bound and the owner parks until it is
+			// applied. Only member.read is consulted on this replica.
+			err = followerIntoOwner.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
+				Fence:          dataFence,
+				Capability:     request.Capability,
+				MinimumApplied: inner.ReadAppliedFloor,
+				AppliedFloor:   true,
+				Authorize:      authorize,
+			}, cut)
+		} else if dataOwner, ok := owner.(replicatedSQLReadOwner); ok {
+			// A leader linearizable read is at least as strong as the floor.
+			dataAuthorize := authorize
+			if directAuthorize != nil {
+				dataAuthorize = nil
+			}
+			err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
+				Fence: dataFence, Capability: request.Capability,
+				Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
+			}, cut)
+		} else {
+			quorum.End()
+			return refuse(ReplicatedRefusalUnavailable)
+		}
+	} else if inner.ReadPolicy == ReadStale {
 		if followerOwner, ok := owner.(ReplicatedSQLFollowerReadOwner); ok {
 			followerCut, err = followerOwner.ReadFollowerData(ctx, dataFence)
 		} else if followerIntoOwner, ok := owner.(replicatedSQLFollowerReadIntoOwner); ok {
@@ -665,7 +717,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			wireState = replicatedWireState(cutState)
 			if !replicatedSQLRequestMatchesState(request, inner, cutState) ||
 				cutState.Status.MemberID != cutState.Identity.MemberID ||
-				(inner.ReadPolicy != ReadStale &&
+				// Only the two follower-served policies may be cut on a
+				// non-leader; ReadFollower's floor, not leadership, fences it.
+				(inner.ReadPolicy != ReadStale && inner.ReadPolicy != ReadFollower &&
 					cutState.Status.LeaderID != cutState.Identity.MemberID) {
 				return refuse(ReplicatedRefusalStaleFence)
 			}

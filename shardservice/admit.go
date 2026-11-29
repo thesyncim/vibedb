@@ -207,6 +207,13 @@ func (o Ownership) Admit(req *ShardRequest) error {
 			sentinel: ErrUnsupportedReadPolicy,
 		}
 	}
+	if req.ReadPolicy == ReadFollower && req.ExecutionMode == ExecutionReadWrite {
+		return &AdmissionError{
+			Kind:     ErrorUnsupportedReadPolicy,
+			Message:  "shardservice: ReadFollower is only valid for read-only requests",
+			sentinel: ErrUnsupportedReadPolicy,
+		}
+	}
 	return nil
 }
 

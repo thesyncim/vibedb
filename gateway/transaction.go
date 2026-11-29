@@ -429,7 +429,7 @@ func appendBoundWriteTargetsBudgeted(
 				AllocationGeneration: index.target.AllocationGeneration,
 				RoutingVersion:       index.routingVersion,
 				OwnershipEpoch:       index.target.OwnershipEpoch,
-				ReadPolicy:           profile.ReadPolicy, ExecutionMode: shardservice.ExecutionReadWrite,
+				ReadPolicy:           profile.mutationReadPolicy(), ExecutionMode: shardservice.ExecutionReadWrite,
 				Deadline: profile.PerShardDeadline, MaxRows: profile.PerShardRows,
 				MaxResultBytes: profile.PerShardBytes,
 				BucketBits:     index.bucketBits,

@@ -943,6 +943,8 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			_, hasLegacyFollower := server.owner.(ReplicatedSQLFollowerReadOwner)
 			_, hasFollowerInto := server.owner.(replicatedSQLFollowerReadIntoOwner)
 			fusedData = !hasLegacyFollower && hasFollowerInto
+		} else if query.ReadPolicy == ReadFollower {
+			_, fusedData = server.owner.(replicatedSQLFollowerReadIntoOwner)
 		} else {
 			_, hasRead := server.owner.(replicatedSQLReadOwner)
 			_, hasPoint := server.owner.(replicatedSQLPointReadOwner)
@@ -960,7 +962,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 		}
 	}
 	var concurrentReadAuthorize raftservice.ConcurrentReadAuthorization
-	if fusedQuery && (query == nil || query.ReadPolicy != ReadStale) &&
+	if fusedQuery && (query == nil || (query.ReadPolicy != ReadStale && query.ReadPolicy != ReadFollower)) &&
 		server.serving != nil && server.concurrentServing != nil &&
 		(!authenticated || server.transition == nil || server.concurrentTransition != nil) {
 		concurrentReadAuthorize = func(candidate raftservice.ServingState) bool {
@@ -1041,6 +1043,9 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	}
 	if request.Operation == ReplicatedQueryLeader {
 		return server.executeReplicatedQueryCallDirect(ctx, request, state, query, readAuthorize, queryValidated, sql != nil, fusedQuery, directSQL, concurrentReadAuthorize)
+	}
+	if request.Operation == ReplicatedReadBarrier {
+		return server.readLinearizableBarrier(ctx, request, wireState, readAuthorize, dst)
 	}
 	if request.Operation == ReplicatedReadBatchLeader {
 		batchOwner, ok := server.owner.(interface {
@@ -1555,7 +1560,8 @@ func replicatedReadOperation(operation ReplicatedOperation) bool {
 	switch operation {
 	case ReplicatedReadLeader, ReplicatedReadFollower, ReplicatedReadBatchLeader,
 		ReplicatedTransactionRead, ReplicatedRequestLedgerRead,
-		ReplicatedExecutionPinRead, ReplicatedRouteGateRead, ReplicatedRouteSettlement:
+		ReplicatedExecutionPinRead, ReplicatedRouteGateRead, ReplicatedRouteSettlement,
+		ReplicatedReadBarrier:
 		return true
 	default:
 		return false

@@ -46,8 +46,10 @@ func ClosedTimestampGroupID(group raftmember.GroupKey) uint64 {
 
 // FollowerDataReadRequest selects a locally acquired follower (or leader)
 // data snapshot cut without a Raft ReadIndex round-trip. Callers must supply
-// CapabilityDataRead; ReadFollowerDataInto fails closed unless a closed
-// timestamp covering ReadCut has been durably applied on this replica.
+// CapabilityDataRead. In the default closed-timestamp mode
+// ReadFollowerDataInto fails closed unless a closed timestamp covering ReadCut
+// has been durably applied on this replica; in AppliedFloor mode the
+// caller's leader-barrier floor is the sole admission bound.
 type FollowerDataReadRequest struct {
 	Fence      ServingFence
 	Capability serviceauthz.Capability
@@ -59,6 +61,14 @@ type FollowerDataReadRequest struct {
 	// MinimumApplied optionally enforces an additional applied-index floor
 	// beyond the group's closed-timestamp applied watermark.
 	MinimumApplied uint64
+	// AppliedFloor selects the clock-free linearizable follower read: the
+	// closed timestamp is not consulted, MinimumApplied must be the nonzero
+	// index returned by ReadLinearizableBarrier for this very read (never one
+	// cached from a barrier issued before the read was invoked), and ReadCut
+	// must be empty. A replica still behind the floor parks the read in the
+	// owner until it applies it; ctx must carry a deadline, which is the only
+	// bound on that wait.
+	AppliedFloor bool
 	// Authorize runs on the serialized owner cut immediately before the read
 	// is admitted.
 	Authorize ProposalAuthorization
@@ -138,7 +148,9 @@ func (owner *Owner) AdvanceClosedTimestamp(
 // timestamp, with replicatedstate.ErrReadBehind if the replica has not yet
 // applied up to the required cut, with NotLeaderError if the replica's term
 // does not match request.Fence.Term, or with ErrServingFence / ErrOwnerClosed
-// if the replica is quiescing, removed, or stopped.
+// if the replica is quiescing, removed, or stopped. In AppliedFloor mode a
+// lagging replica waits (bounded by ctx) instead of returning ErrReadBehind,
+// and the same typed errors end a wait whose term or epoch changes.
 func (owner *Owner) ReadFollowerDataInto(
 	ctx context.Context,
 	request FollowerDataReadRequest,
@@ -149,6 +161,17 @@ func (owner *Owner) ReadFollowerDataInto(
 		(request.Relations != nil && len(request.Relations) == 0) ||
 		len(request.Relations) > replication.MaxRelationsPerBundle {
 		return ErrInvalidOwner
+	}
+	if request.AppliedFloor {
+		// A zero floor would admit any local state as "linearizable"; a cut
+		// would silently mix the closed-timestamp contract back in. A wait
+		// with no deadline has no bound at all.
+		if request.MinimumApplied == 0 || !request.ReadCut.IsEmpty() {
+			return ErrInvalidOwner
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			return ErrInvalidOwner
+		}
 	}
 	if dst.owner != nil {
 		return replicatedstate.ErrDataReadOpen
@@ -172,7 +195,8 @@ func (owner *Owner) ReadFollowerDataInto(
 			minimumApplied:       request.MinimumApplied,
 			delivery:             delivery,
 			authorize:            request.Authorize,
-			checkClosedTimestamp: true,
+			checkClosedTimestamp: !request.AppliedFloor,
+			waitApplied:          request.AppliedFloor,
 			readCut:              request.ReadCut,
 		},
 	}, delivery)

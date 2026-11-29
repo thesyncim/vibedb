@@ -62,6 +62,9 @@ const (
 	ftsGlobalScoreMarker         = 0xe7
 	readCutMarker                = 0xe8
 	observedTimestampMarker      = 0xe9
+	// readAppliedFloorMarker carries the u64 leader-barrier floor of a
+	// ReadFollower request, after any read cut.
+	readAppliedFloorMarker = 0xea
 )
 
 // Limits. Each bounds an allocation a peer would otherwise size. The frame body
@@ -156,6 +159,10 @@ var errBadFTSStats = errors.New("shardservice: frame carries an invalid FTS stat
 var errBadFTSGlobalScore = errors.New("shardservice: frame carries an invalid FTS global score request")
 
 var errBadReadCut = errors.New("shardservice: frame carries an invalid HLC read cut")
+
+// errBadReadAppliedFloor reports a ReadFollower request without its nonzero
+// leader-barrier floor, or a floor on any other read policy.
+var errBadReadAppliedFloor = errors.New("shardservice: frame carries an invalid read applied floor")
 
 var errBadObservedTimestamp = errors.New("shardservice: frame carries an invalid HLC observed timestamp")
 
@@ -904,6 +911,9 @@ func ValidateRequest(req *ShardRequest) error {
 	if !req.ExecutionMode.valid() {
 		return errBadEnum
 	}
+	if !validReadAppliedFloor(req.ReadPolicy, req.ReadAppliedFloor) {
+		return errBadReadAppliedFloor
+	}
 	authorityPresent := req.Authority.Node != (rafttransport.NodeID{}) ||
 		req.Authority.Generation != 0
 	if authorityPresent && !req.Authority.Valid() {
@@ -1224,6 +1234,11 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 	}
 	if !req.ReadCut.IsEmpty() {
 		if err := add(1 + hlc.BinarySize); err != nil {
+			return 0, err
+		}
+	}
+	if req.ReadAppliedFloor != 0 {
+		if err := add(1 + 8); err != nil {
 			return 0, err
 		}
 	}
@@ -1884,6 +1899,10 @@ func encodeRequestBody(e *encbuf, req *ShardRequest) error {
 		e.u8(readCutMarker)
 		e.hlcTimestamp(req.ReadCut)
 	}
+	if req.ReadAppliedFloor != 0 {
+		e.u8(readAppliedFloorMarker)
+		e.u64(req.ReadAppliedFloor)
+	}
 	return e.err
 }
 
@@ -2155,6 +2174,18 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 		}
 		req.ReadCut = ts
 	}
+	if len(d.b) != 0 && d.b[0] == readAppliedFloorMarker {
+		d.u8()
+		floor := d.u64()
+		if d.bad() {
+			return d.why
+		}
+		// The zero floor is the absent form; an encoded zero is non-canonical.
+		if floor == 0 {
+			return errBadReadAppliedFloor
+		}
+		req.ReadAppliedFloor = floor
+	}
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture
 	}
@@ -2174,6 +2205,9 @@ func decodeRequestFields(d *deccur, req *ShardRequest) error {
 	}
 	if !mode.valid() {
 		return errBadEnum
+	}
+	if !validReadAppliedFloor(policy, req.ReadAppliedFloor) {
+		return errBadReadAppliedFloor
 	}
 	if err := validateExchangeRequest(req); err != nil {
 		return err

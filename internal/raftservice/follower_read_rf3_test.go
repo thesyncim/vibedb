@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -398,6 +399,27 @@ func TestRF3LiveFollowerReadsClosedTimestampAndLaggingIsolation(t *testing.T) {
 	if owners[leader].readIndexCalls.Load() != 0 || owners[leader].pointReadCalls.Load() != 0 {
 		t.Fatalf("follower ReadStale(t2) contacted leader: readIndex=%d point=%d, want 0/0",
 			owners[leader].readIndexCalls.Load(), owners[leader].pointReadCalls.Load())
+	}
+
+	// Linearizable follower read end to end through the authenticated native
+	// stack: a leader barrier, then a follower leg. Whichever replica the
+	// gateway picks (the caught-up follower1, or the raft-isolated follower2
+	// that parks until the leg's sub-deadline and falls back to the leader),
+	// every acknowledged write is visible.
+	followerQuery := &shardservice.ShardRequest{
+		SQL: `SELECT id FROM docs ORDER BY id`, Distribution: route.Distribution, Shard: route.Shard,
+		AllocationGeneration: distribution.ShardAllocationGeneration(route.AllocationGeneration),
+		RoutingVersion:       distribution.RoutingVersion(route.Command.RoutingVersion),
+		OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
+		ReadPolicy:           shardservice.ReadFollower, ExecutionMode: shardservice.ExecutionReadOnly,
+		Deadline: 2 * time.Second, MaxRows: 20, MaxResultBytes: 4096,
+	}
+	followerRes, err := executor.QuerySQL(ctx, route, followerQuery)
+	if err != nil || followerRes.Kind != shardservice.ResponseRows || len(followerRes.Rows) != 4 {
+		t.Fatalf("end-to-end ReadFollower = (%+v, %v), want 4 rows", followerRes, err)
+	}
+	if followerQuery.ReadPolicy != shardservice.ReadFollower || followerQuery.ReadAppliedFloor != 0 {
+		t.Fatalf("ReadFollower request retained floor %d / policy %s", followerQuery.ReadAppliedFloor, followerQuery.ReadPolicy)
 	}
 
 	// 4) Mismatched term fails closed with NotLeaderError.
@@ -966,5 +988,382 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 	if healedRes.Response.Kind != shardservice.ReplicatedQueryResult || healedRes.SQL == nil ||
 		healedRes.SQL.Kind != shardservice.ResponseRows || len(healedRes.SQL.Rows) != 4 {
 		t.Fatalf("healed oldLeader ReadStale = (%+v, sql=%+v), want 4 rows", healedRes.Response, healedRes.SQL)
+	}
+}
+
+// appliedFloorRF3Fixture is one RF3 group with an open client session whose
+// writes are acknowledged by the leader before a follower read is invoked.
+type appliedFloorRF3Fixture struct {
+	cluster  *multiGroupTransactionRF3Cluster
+	group    raftmember.GroupKey
+	leader   int
+	epoch    uint64
+	sequence uint64
+}
+
+func newAppliedFloorRF3Fixture(t testing.TB, ctx context.Context) *appliedFloorRF3Fixture {
+	t.Helper()
+	cluster := newMultiGroupRF3Cluster(t, 1)
+	group := cluster.groups[0].key
+	if err := cluster.owners[0].Campaign(ctx, group); err != nil {
+		t.Fatal(err)
+	}
+	leader := waitRF3Leader(t, ctx, cluster.owners[:], nil, group)
+	waitRF3Applied(t, ctx, cluster.owners[:], nil, group, 2)
+	open := rf3SessionOpenCommand(cluster.groups[0].bases[leader])
+	result, err := cluster.submit(ctx, 0, leader, appendRF3Command(t, open), multiGroupRF3NoFault)
+	if err != nil {
+		t.Fatalf("session open: %v", err)
+	}
+	completion, err := replication.OpenCompletion(result.Completion)
+	if err != nil || completion.ClientEpoch == 0 {
+		t.Fatalf("session open completion = %+v, %v", completion, err)
+	}
+	waitRF3Applied(t, ctx, cluster.owners[:], nil, group, result.Outcome.AppliedIndex)
+	return &appliedFloorRF3Fixture{cluster: cluster, group: group, leader: leader,
+		epoch: completion.ClientEpoch, sequence: 1}
+}
+
+// put submits one acknowledged write through the current leader and returns
+// its applied index.
+func (fixture *appliedFloorRF3Fixture) put(t testing.TB, ctx context.Context, id string) uint64 {
+	t.Helper()
+	key, ok := orderedkey.AppendJSONString(nil, []byte(`"`+id+`"`), orderedkey.Ascending)
+	if !ok {
+		t.Fatal("encode primary key")
+	}
+	fixture.sequence++
+	put := rf3Command(fixture.cluster.groups[0].bases[fixture.leader], replication.CommandMutationBatch,
+		fixture.epoch, fixture.sequence, []replication.Mutation{{
+			Kind: replication.MutationPut, Key: key, Value: []byte(`{"id":"` + id + `"}`),
+		}})
+	result, err := fixture.cluster.submit(ctx, 0, fixture.leader, appendRF3Command(t, put), multiGroupRF3NoFault)
+	if err != nil || result.Outcome.AppliedIndex == 0 {
+		t.Fatalf("put %s: %+v, %v", id, result.Outcome, err)
+	}
+	return result.Outcome.AppliedIndex
+}
+
+func (fixture *appliedFloorRF3Fixture) barrier(t testing.TB, ctx context.Context) uint64 {
+	t.Helper()
+	state := mustRF3State(t, ctx, fixture.cluster.owners[fixture.leader], fixture.group)
+	result, err := fixture.cluster.owners[fixture.leader].ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
+		Fence: state.Fence(), Capability: serviceauthz.CapabilityDataRead,
+	})
+	if err != nil || result.MinimumApplied == 0 || result.State.Status.LeaderID != result.State.Identity.MemberID {
+		t.Fatalf("leader barrier = %+v, %v", result, err)
+	}
+	return result.MinimumApplied
+}
+
+func waitParkedFollowerReads(t testing.TB, ctx context.Context, owner *Owner, want int) {
+	t.Helper()
+	for ctx.Err() == nil {
+		if owner.ParkedFollowerReads() == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("parked follower reads = %d, want %d: %v", owner.ParkedFollowerReads(), want, context.Cause(ctx))
+}
+
+// readAppliedFloor admits one applied-floor read on member under its current
+// fence. A NotLeaderError means the member's term moved while the read was
+// parked; the same floor stays valid and is re-admitted under the new fence.
+func readAppliedFloor(
+	t testing.TB, ctx context.Context, owner *Owner, group raftmember.GroupKey, floor uint64,
+	cut *raftservice.LinearizableDataReadCut,
+) (retries int) {
+	t.Helper()
+	for {
+		state := mustRF3State(t, ctx, owner, group)
+		err := owner.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
+			Fence: state.Fence(), Capability: serviceauthz.CapabilityDataRead,
+			AppliedFloor: true, MinimumApplied: floor,
+		}, cut)
+		var notLeader *raftservice.NotLeaderError
+		if errors.As(err, &notLeader) && retries < 8 {
+			retries++
+			continue
+		}
+		if err != nil {
+			t.Fatalf("applied-floor read at %d: %v", floor, err)
+		}
+		if got := cut.Data().Fence().Applied; got < floor {
+			t.Fatalf("applied-floor cut applied=%d below floor %d", got, floor)
+		}
+		return retries
+	}
+}
+
+func TestRF3AppliedFloorFollowerReadParksOnLaggingReplicaThenServes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	fixture := newAppliedFloorRF3Fixture(t, ctx)
+	cluster, group := fixture.cluster, fixture.group
+	lagging := (fixture.leader + 1) % multiGroupRF3Voters
+
+	// Hold back the lagging follower's apply, then acknowledge a write.
+	cluster.network.isolate(lagging)
+	defer cluster.network.heal(lagging)
+	acknowledged := fixture.put(t, ctx, "alpha")
+	floor := fixture.barrier(t, ctx)
+	if floor < acknowledged {
+		t.Fatalf("barrier floor %d is below the acknowledged write %d", floor, acknowledged)
+	}
+	if state := mustRF3State(t, ctx, cluster.owners[lagging], group); state.Status.Applied >= floor {
+		t.Fatalf("isolated follower applied %d already reached floor %d", state.Status.Applied, floor)
+	}
+
+	result := make(chan error, 1)
+	var cut raftservice.LinearizableDataReadCut
+	go func() {
+		state, err := cluster.owners[lagging].Probe(ctx, group)
+		if err == nil {
+			err = cluster.owners[lagging].ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
+				Fence: state.Fence(), Capability: serviceauthz.CapabilityDataRead,
+				AppliedFloor: true, MinimumApplied: floor,
+			}, &cut)
+		}
+		result <- err
+	}()
+	// The read parks in the real Run loop instead of refusing ErrReadBehind.
+	waitParkedFollowerReads(t, ctx, cluster.owners[lagging], 1)
+	select {
+	case err := <-result:
+		t.Fatalf("lagging applied-floor read returned before apply: %v", err)
+	default:
+	}
+	cluster.network.heal(lagging)
+	err := <-result
+	var notLeader *raftservice.NotLeaderError
+	if errors.As(err, &notLeader) {
+		// Rejoining moved the follower's term; the floor is re-admitted as is.
+		readAppliedFloor(t, ctx, cluster.owners[lagging], group, floor, &cut)
+	} else if err != nil {
+		t.Fatalf("lagging applied-floor read: %v", err)
+	}
+	if got := cut.Data().Fence().Applied; got < floor {
+		t.Fatalf("served cut applied=%d below floor %d", got, floor)
+	}
+	if state := cut.State(); state.Status.Applied < floor {
+		t.Fatalf("served state applied=%d below floor %d", state.Status.Applied, floor)
+	}
+	if err := cut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := cluster.owners[lagging].ParkedFollowerReads(); got != 0 {
+		t.Fatalf("parked reads after settle = %d", got)
+	}
+}
+
+func TestRF3AppliedFloorSurvivesLeaderChange(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	fixture := newAppliedFloorRF3Fixture(t, ctx)
+	cluster, group := fixture.cluster, fixture.group
+	oldLeader := fixture.leader
+	lagging := (oldLeader + 1) % multiGroupRF3Voters
+	healthy := (oldLeader + 2) % multiGroupRF3Voters
+	oldState := mustRF3State(t, ctx, cluster.owners[oldLeader], group)
+
+	cluster.network.isolate(lagging)
+	acknowledged := fixture.put(t, ctx, "alpha")
+	floor := fixture.barrier(t, ctx)
+	if floor < acknowledged {
+		t.Fatalf("barrier floor %d is below the acknowledged write %d", floor, acknowledged)
+	}
+
+	// Mid-follower-leg: park on the lagging replica under its current term.
+	result := make(chan error, 1)
+	var cut raftservice.LinearizableDataReadCut
+	laggingState := mustRF3State(t, ctx, cluster.owners[lagging], group)
+	go func() {
+		result <- cluster.owners[lagging].ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
+			Fence: laggingState.Fence(), Capability: serviceauthz.CapabilityDataRead,
+			AppliedFloor: true, MinimumApplied: floor,
+		}, &cut)
+	}()
+	waitParkedFollowerReads(t, ctx, cluster.owners[lagging], 1)
+
+	// After the barrier, the leader changes: isolate it and reconnect only
+	// the lagging and healthy replicas, so the lagging one can reach the floor
+	// solely through a leader of a higher term.
+	cluster.network.isolate(oldLeader)
+	defer cluster.network.heal(oldLeader)
+	defer cluster.network.heal(lagging)
+	cluster.network.mu.Lock()
+	cluster.network.blocked[lagging][healthy] = false
+	cluster.network.blocked[healthy][lagging] = false
+	cluster.network.mu.Unlock()
+	newLeader := -1
+	for ctx.Err() == nil && newLeader < 0 {
+		for _, candidate := range []int{lagging, healthy} {
+			state, err := cluster.owners[candidate].Probe(ctx, group)
+			if err == nil && state.Status.Term > oldState.Status.Term &&
+				state.Status.LeaderID == state.Identity.MemberID {
+				newLeader = candidate
+			}
+		}
+		if newLeader < 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if newLeader < 0 {
+		lagState, lagErr := cluster.owners[lagging].Probe(context.Background(), group)
+		healthyState, healthyErr := cluster.owners[healthy].Probe(context.Background(), group)
+		t.Fatalf("no new leader: %v lagging=%+v/%v healthy=%+v/%v", context.Cause(ctx),
+			lagState.Status, lagErr, healthyState.Status, healthyErr)
+	}
+
+	// The parked read either reached the floor in its admitted term or ended
+	// with the typed term change; both leave the old floor valid.
+	err := <-result
+	var notLeader *raftservice.NotLeaderError
+	if errors.As(err, &notLeader) {
+		if retries := readAppliedFloor(t, ctx, cluster.owners[lagging], group, floor, &cut); retries > 8 {
+			t.Fatalf("too many term retries: %d", retries)
+		}
+	} else if err != nil {
+		t.Fatalf("parked read across leader change: %v", err)
+	}
+	if err := cut.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A follower read after the leader changed still honours the old floor,
+	// served by whichever replica is now a follower.
+	follower := lagging
+	if newLeader == lagging {
+		follower = healthy
+	}
+	readAppliedFloor(t, ctx, cluster.owners[follower], group, floor, &cut)
+	if err := cut.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A barrier admitted under the old term is refused by the new leader with
+	// the typed leadership error the gateway maps to rediscovery.
+	staleFence := mustRF3State(t, ctx, cluster.owners[newLeader], group).Fence()
+	staleFence.Term = oldState.Status.Term
+	var staleNotLeader *raftservice.NotLeaderError
+	if _, err := cluster.owners[newLeader].ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
+		Fence: staleFence, Capability: serviceauthz.CapabilityDataRead,
+	}); !errors.As(err, &staleNotLeader) {
+		t.Fatalf("stale-term barrier err=%v, want NotLeaderError", err)
+	}
+	// The new leader's barrier covers the write acknowledged by the old one.
+	fixture.leader = newLeader
+	if newFloor := fixture.barrier(t, ctx); newFloor < acknowledged {
+		t.Fatalf("new leader barrier %d below acknowledged write %d", newFloor, acknowledged)
+	}
+}
+
+func TestOwnerAppliedFloorWarmFollowerReadAllocatesNothing(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("the race runtime randomly drops pooled read deliveries")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	fixture := newAppliedFloorRF3Fixture(t, ctx)
+	floor := fixture.barrier(t, ctx)
+	follower := (fixture.leader + 1) % multiGroupRF3Voters
+	owner := fixture.cluster.owners[follower]
+	waitRF3Applied(t, ctx, []*Owner{owner}, nil, fixture.group, floor)
+	request := raftservice.FollowerDataReadRequest{
+		Fence: mustRF3State(t, ctx, owner, fixture.group).Fence(), Capability: serviceauthz.CapabilityDataRead,
+		AppliedFloor: true, MinimumApplied: floor,
+	}
+	var cut raftservice.LinearizableDataReadCut
+	for i := 0; i < 8; i++ {
+		if err := owner.ReadFollowerDataInto(ctx, request, &cut); err != nil {
+			t.Fatal(err)
+		}
+		if err := cut.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := testing.AllocsPerRun(200, func() {
+		if err := owner.ReadFollowerDataInto(ctx, request, &cut); err != nil {
+			panic(err)
+		}
+		if err := cut.Close(); err != nil {
+			panic(err)
+		}
+	}); got != 0 {
+		t.Fatalf("warm applied-floor follower read allocations = %v, want 0", got)
+	}
+}
+
+func BenchmarkOwnerReadFollowerDataIntoAppliedFloor(b *testing.B) {
+	ctx, cancel := context.WithTimeout(b.Context(), 30*time.Second)
+	defer cancel()
+	fixture := newAppliedFloorRF3Fixture(b, ctx)
+	floor := fixture.barrier(b, ctx)
+	follower := (fixture.leader + 1) % multiGroupRF3Voters
+	owner := fixture.cluster.owners[follower]
+	waitRF3Applied(b, ctx, []*Owner{owner}, nil, fixture.group, floor)
+	request := raftservice.FollowerDataReadRequest{
+		Fence: mustRF3State(b, ctx, owner, fixture.group).Fence(), Capability: serviceauthz.CapabilityDataRead,
+		AppliedFloor: true, MinimumApplied: floor,
+	}
+	var cut raftservice.LinearizableDataReadCut
+	for i := 0; i < 4; i++ {
+		if err := owner.ReadFollowerDataInto(ctx, request, &cut); err != nil {
+			b.Fatal(err)
+		}
+		if err := cut.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := owner.ReadFollowerDataInto(ctx, request, &cut); err != nil {
+			b.Fatal(err)
+		}
+		if err := cut.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkOwnerReadLinearizableDataIntoLeader is the leader-read baseline for
+// the follower benchmarks above, in the same RF3 harness.
+func BenchmarkOwnerReadLinearizableDataIntoLeader(b *testing.B) {
+	ctx, cancel := context.WithTimeout(b.Context(), 30*time.Second)
+	defer cancel()
+	fixture := newAppliedFloorRF3Fixture(b, ctx)
+	owner := fixture.cluster.owners[fixture.leader]
+	request := raftservice.LinearizableDataReadRequest{
+		Fence: mustRF3State(b, ctx, owner, fixture.group).Fence(), Capability: serviceauthz.CapabilityDataRead,
+	}
+	var cut raftservice.LinearizableDataReadCut
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := owner.ReadLinearizableDataInto(ctx, request, &cut); err != nil {
+			b.Fatal(err)
+		}
+		if err := cut.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkOwnerReadLinearizableBarrier(b *testing.B) {
+	ctx, cancel := context.WithTimeout(b.Context(), 30*time.Second)
+	defer cancel()
+	fixture := newAppliedFloorRF3Fixture(b, ctx)
+	owner := fixture.cluster.owners[fixture.leader]
+	request := raftservice.LinearizableBarrierRequest{
+		Fence: mustRF3State(b, ctx, owner, fixture.group).Fence(), Capability: serviceauthz.CapabilityDataRead,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := owner.ReadLinearizableBarrier(ctx, request); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

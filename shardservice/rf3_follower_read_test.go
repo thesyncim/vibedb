@@ -803,6 +803,189 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 	}
 }
 
+func TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor(t *testing.T) {
+	cluster := newRF3SQLTestCluster(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	group := cluster.group
+	if err := cluster.owners[0].Campaign(ctx, group); err != nil {
+		t.Fatal(err)
+	}
+	leader := waitRF3SQLClusterLeader(t, ctx, cluster.owners, group)
+	waitRF3SQLClusterApplied(t, ctx, cluster.owners[:], group, 2)
+	follower1, follower2 := (leader+1)%3, (leader+2)%3
+	var servers [3]*ReplicatedServer
+	for m := range servers {
+		server, err := NewReplicatedServer(cluster.owners[m], DefaultReplicatedInFlightFrameBytes, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		servers[m] = server
+	}
+
+	leaderState, err := cluster.owners[leader].Probe(ctx, group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openCmd := rf3TestCommand(cluster.bases[leader], replication.CommandSessionOpen, 0, 1, nil)
+	openCmd.NextDeadlineUnixNano = 2_000_000_000_000_000_000
+	openBytes, err := replication.AppendCommand(nil, openCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openRes, err := cluster.owners[leader].Submit(ctx, leaderState.Fence(), openBytes)
+	if err != nil {
+		t.Fatalf("open session: %v", err)
+	}
+	openCompletion, err := replication.OpenCompletion(openRes.Completion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextSeq := uint64(2)
+	commitDoc := func(id string) uint64 {
+		t.Helper()
+		key, ok := orderedkey.AppendJSONString(nil, []byte(`"`+id+`"`), orderedkey.Ascending)
+		if !ok {
+			t.Fatal("encode key")
+		}
+		cmd := rf3TestCommand(cluster.bases[leader], replication.CommandMutationBatch, openCompletion.ClientEpoch,
+			nextSeq, []replication.Mutation{{Kind: replication.MutationPut, Key: key,
+				Value: []byte(`{"id":"` + id + `","value":"v-` + id + `"}`)}})
+		nextSeq++
+		raw, err := replication.AppendCommand(nil, cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := cluster.owners[leader].Probe(ctx, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := cluster.owners[leader].Submit(ctx, state.Fence(), raw)
+		if err != nil {
+			t.Fatalf("submit %s: %v", id, err)
+		}
+		return res.Outcome.AppliedIndex
+	}
+	commitDoc("a")
+	applied1 := commitDoc("b")
+	waitRF3SQLClusterApplied(t, ctx, cluster.owners[:], group, applied1)
+
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 9
+	barrier := func(member int) *ReplicatedResponse {
+		t.Helper()
+		state, err := cluster.owners[member].Probe(ctx, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return servers[member].executeReplicatedAuthenticated(ctx, &ReplicatedRequest{
+			Operation: ReplicatedReadBarrier, Authority: authority,
+			Capability: serviceauthz.CapabilityDataRead, Fence: replicatedWireState(state).Fence,
+		}, true)
+	}
+	followerQuery := func(member int, floor uint64, mode ExecutionMode) *ReplicatedResponse {
+		t.Helper()
+		state, err := cluster.owners[member].Probe(ctx, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inner := &ShardRequest{
+			Authority: authority, SQL: `SELECT id FROM docs ORDER BY id`,
+			Distribution:         distribution.DistributionName(state.Identity.Distribution),
+			Shard:                distribution.ShardID(state.Identity.Shard),
+			AllocationGeneration: distribution.ShardAllocationGeneration(state.Identity.AllocationGeneration),
+			RoutingVersion:       distribution.RoutingVersion(state.Command.RoutingVersion),
+			OwnershipEpoch:       distribution.OwnershipEpoch(state.Command.OwnershipEpoch),
+			ReadPolicy:           ReadFollower, ReadAppliedFloor: floor, ExecutionMode: mode,
+			MaxRows: 20, MaxResultBytes: MaxReplicatedSQLResultBytes,
+		}
+		return servers[member].executeReplicatedAuthenticatedCallValidated(ctx, &ReplicatedRequest{
+			Operation: ReplicatedQueryLeader, Authority: authority,
+			Capability: serviceauthz.CapabilityDataRead, Fence: replicatedWireState(state).Fence,
+			MaxValueBytes: MaxReplicatedSQLResultBytes,
+		}, true, inner, true)
+	}
+	rows := func(response *ReplicatedResponse) []string {
+		t.Helper()
+		if response.Kind != ReplicatedQueryResult || response.sqlResult == nil ||
+			response.sqlResult.Kind != ResponseRows {
+			t.Fatalf("ReadFollower response=%+v sql=%+v, want rows", response, response.sqlResult)
+		}
+		ids := make([]string, len(response.sqlResult.Rows))
+		for i, row := range response.sqlResult.Rows {
+			ids[i] = string(row[0].Bytes)
+		}
+		if response.readLease != nil {
+			response.readLease.Release()
+		}
+		return ids
+	}
+
+	// The barrier is leader-only and returns a floor covering every
+	// acknowledged write without any data.
+	leaderBarrier := barrier(leader)
+	if leaderBarrier.Kind != ReplicatedReadBarrierResult || leaderBarrier.ReadApplied < applied1 ||
+		len(leaderBarrier.Value) != 0 || !validReplicatedResponse(leaderBarrier) {
+		t.Fatalf("leader barrier=%+v, want floor >= %d", leaderBarrier, applied1)
+	}
+	if got := barrier(follower1); got.Kind != ReplicatedNotLeader {
+		t.Fatalf("follower barrier=%+v, want ReplicatedNotLeader", got)
+	}
+	floor := leaderBarrier.ReadApplied
+	for _, member := range []int{follower1, leader} {
+		response := followerQuery(member, floor, ExecutionReadOnly)
+		if response.ReadApplied < floor {
+			t.Fatalf("member %d served applied %d below floor %d", member, response.ReadApplied, floor)
+		}
+		if got := rows(response); len(got) != 2 || got[0] != `"a"` || got[1] != `"b"` {
+			t.Fatalf("member %d ReadFollower rows=%v", member, got)
+		}
+	}
+	// A zero floor and a writable mode fail closed even past codec validation.
+	for name, response := range map[string]*ReplicatedResponse{
+		"zero-floor": followerQuery(follower1, 0, ExecutionReadOnly),
+		"read-write": followerQuery(follower1, floor, ExecutionReadWrite),
+	} {
+		if response.Kind != ReplicatedQueryResult || response.sqlResult == nil ||
+			response.sqlResult.Kind != ResponseError || response.sqlResult.ErrorKind != ErrorUnsupportedReadPolicy {
+			t.Fatalf("%s ReadFollower=%+v sql=%+v, want ErrorUnsupportedReadPolicy", name, response, response.sqlResult)
+		}
+	}
+
+	// Hold back follower2's apply. A write acknowledged before the read is
+	// visible through ReadFollower on the lagging replica: the read parks
+	// until apply reaches the floor rather than serving an old cut.
+	cluster.network.isolate(follower2)
+	defer cluster.network.heal(follower2)
+	commitDoc("c")
+	acknowledged := commitDoc("d")
+	lagBarrier := barrier(leader)
+	if lagBarrier.Kind != ReplicatedReadBarrierResult || lagBarrier.ReadApplied < acknowledged {
+		t.Fatalf("barrier after writes=%+v, want floor >= %d", lagBarrier, acknowledged)
+	}
+	result := make(chan *ReplicatedResponse, 1)
+	go func() { result <- followerQuery(follower2, lagBarrier.ReadApplied, ExecutionReadOnly) }()
+	for ctx.Err() == nil && cluster.owners[follower2].ParkedFollowerReads() != 1 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := cluster.owners[follower2].ParkedFollowerReads(); got != 1 {
+		t.Fatalf("lagging ReadFollower parked=%d, want 1", got)
+	}
+	cluster.network.heal(follower2)
+	response := <-result
+	if response.Kind == ReplicatedNotLeader {
+		// Rejoining moved follower2's term while parked; the floor is
+		// re-admitted unchanged under the new fence.
+		response = followerQuery(follower2, lagBarrier.ReadApplied, ExecutionReadOnly)
+	}
+	if response.ReadApplied < lagBarrier.ReadApplied {
+		t.Fatalf("lagging follower served applied %d below floor %d", response.ReadApplied, lagBarrier.ReadApplied)
+	}
+	if got := rows(response); len(got) != 4 || got[2] != `"c"` || got[3] != `"d"` {
+		t.Fatalf("lagging ReadFollower rows=%v, want the acknowledged writes", got)
+	}
+}
+
 type followerIntoErrorOwner struct {
 	state       raftservice.ServingState
 	followerErr error
@@ -1095,5 +1278,71 @@ func BenchmarkReplicatedServerFollowerReadCutInto(b *testing.B) {
 			b.Fatal(err)
 		}
 		lease.Release()
+	}
+}
+
+// BenchmarkReplicatedServerFollowerReadAppliedFloorCutInto is the ReadFollower
+// counterpart of BenchmarkReplicatedServerFollowerReadCutInto: the same warm
+// follower cut, admitted by a leader-barrier floor instead of a closed
+// timestamp.
+func BenchmarkReplicatedServerFollowerReadAppliedFloorCutInto(b *testing.B) {
+	cluster := newRF3SQLTestCluster(b)
+	ctx, cancel := context.WithTimeout(b.Context(), 30*time.Second)
+	defer cancel()
+	group := cluster.group
+	if err := cluster.owners[0].Campaign(ctx, group); err != nil {
+		b.Fatal(err)
+	}
+	leader := waitRF3SQLClusterLeader(b, ctx, cluster.owners, group)
+	waitRF3SQLClusterApplied(b, ctx, cluster.owners[:], group, 2)
+	leaderState, err := cluster.owners[leader].Probe(ctx, group)
+	if err != nil {
+		b.Fatal(err)
+	}
+	floor, err := cluster.owners[leader].ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
+		Fence: leaderState.Fence(), Capability: serviceauthz.CapabilityDataRead,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	follower := (leader + 1) % 3
+	followerOwner := cluster.owners[follower]
+	waitRF3SQLClusterApplied(b, ctx, []*raftservice.Owner{followerOwner}, group, floor.MinimumApplied)
+	server, err := NewReplicatedServer(followerOwner, DefaultReplicatedInFlightFrameBytes, 3*time.Second)
+	if err != nil {
+		b.Fatal(err)
+	}
+	st, err := followerOwner.Probe(ctx, group)
+	if err != nil {
+		b.Fatal(err)
+	}
+	request := raftservice.FollowerDataReadRequest{
+		Fence: st.Fence(), Capability: serviceauthz.CapabilityDataRead,
+		MinimumApplied: floor.MinimumApplied, AppliedFloor: true,
+	}
+	charge := replicatedSQLTiers[0].reservationBytes()
+	followerInto := any(server.owner).(replicatedSQLFollowerReadIntoOwner)
+	read := func() {
+		if !server.frames.reserveSQL(ctx, charge) {
+			b.Fatal("reserveSQL failed")
+		}
+		lease := acquireReplicatedSQLLease(&server.frames, charge)
+		if err := followerInto.ReadFollowerDataInto(ctx, request, &lease.dataCut); err != nil {
+			lease.Release()
+			b.Fatal(err)
+		}
+		if err := lease.dataCut.Close(); err != nil {
+			lease.Release()
+			b.Fatal(err)
+		}
+		lease.Release()
+	}
+	for range 4 {
+		read()
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		read()
 	}
 }
