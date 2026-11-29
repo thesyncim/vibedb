@@ -577,29 +577,34 @@ type nestedParsers struct {
 }
 
 type windowParserState struct {
-	exprs          chunkArena[WindowExpr]
-	pathRuns       chunkArena[*PathExpr]
-	orderRuns      chunkArena[WindowOrderTerm]
-	definitionRuns chunkArena[NamedWindow]
-	partitions     []*PathExpr
-	orders         []WindowOrderTerm
-	definitions    []NamedWindow
-	sized          bool
+	exprs            chunkArena[WindowExpr]
+	pathRuns         chunkArena[*PathExpr]
+	scalarRuns       chunkArena[*ScalarExpr]
+	orderRuns        chunkArena[WindowOrderTerm]
+	definitionRuns   chunkArena[NamedWindow]
+	partitions       []*PathExpr
+	partitionScalars []*ScalarExpr
+	orders           []WindowOrderTerm
+	definitions      []NamedWindow
+	sized            bool
 }
 
 func (w *windowParserState) reset() {
 	if !w.sized {
 		w.exprs.first = 4
 		w.pathRuns.first = 8
+		w.scalarRuns.first = 8
 		w.orderRuns.first = 8
 		w.definitionRuns.first = 4
 		w.sized = true
 	}
 	w.exprs.rewind()
 	w.pathRuns.rewind()
+	w.scalarRuns.rewind()
 	w.orderRuns.rewind()
 	w.definitionRuns.rewind()
 	w.partitions = w.partitions[:0]
+	w.partitionScalars = w.partitionScalars[:0]
 	w.orders = w.orders[:0]
 	w.definitions = w.definitions[:0]
 }
@@ -1158,7 +1163,7 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 		default:
 			switch agg, head, state := p.tryAggregate(); state {
 			case aggCall:
-				path, distinctPos, aggSep, err := p.parseAggregateArgsAllowDistinct(agg)
+				path, argScalar, distinctPos, aggSep, err := p.parseAggregateArgsAllowDistinct(agg)
 				if err != nil {
 					return col, err
 				}
@@ -1180,13 +1185,19 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 					}
 				}
 				if p.atKeyword(kwOver) {
-					window, err := p.parseWindowOver(windowAggregateKind(agg), path, col.Pos)
+					window, err := p.parseWindowOver(windowAggregateKind(agg), path, argScalar, col.Pos)
 					if err != nil {
 						return col, err
 					}
 					window.Distinct = distinctPos >= 0
 					col.Window = window
 				} else {
+					if argScalar != nil {
+						return col, newFeatureNotSupportedError(
+							p.lx.src, argScalar.Pos,
+							"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
+						)
+					}
 					col.Agg, col.Path = agg, path
 					col.AggDistinct = distinctPos >= 0
 					col.AggFilter = aggFilter
@@ -1420,9 +1431,15 @@ func (p *Parser) parseSelectPath() (*PathExpr, error) {
 // parseAggregateArgs parses an aggregate's argument list. The current token is
 // '('.
 func (p *Parser) parseAggregateArgs(agg AggKind) (*PathExpr, error) {
-	path, distinctPos, _, err := p.parseAggregateArgsAllowDistinct(agg)
+	path, argScalar, distinctPos, _, err := p.parseAggregateArgsAllowDistinct(agg)
 	if err != nil {
 		return nil, err
+	}
+	if argScalar != nil {
+		return nil, newFeatureNotSupportedError(
+			p.lx.src, argScalar.Pos,
+			"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
+		)
 	}
 	if distinctPos >= 0 {
 		return nil, p.errfAt(distinctPos, "%s(DISTINCT ...) is not supported: the engine's reductions have no distinct variant", agg)
@@ -1430,7 +1447,7 @@ func (p *Parser) parseAggregateArgs(agg AggKind) (*PathExpr, error) {
 	return path, nil
 }
 
-func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, int, string, error) {
+func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, *ScalarExpr, int, string, error) {
 	p.advance() // '('
 	distinctPos := -1
 	if p.atKeyword(kwDistinct) {
@@ -1439,35 +1456,35 @@ func (p *Parser) parseAggregateArgsAllowDistinct(agg AggKind) (*PathExpr, int, s
 	}
 	if agg == AggCount && p.tok.kind == tokStar {
 		if distinctPos >= 0 {
-			return nil, -1, "", p.errfAt(distinctPos, "COUNT(DISTINCT *) is not valid SQL")
+			return nil, nil, -1, "", p.errfAt(distinctPos, "COUNT(DISTINCT *) is not valid SQL")
 		}
 		p.advance()
 		if err := p.expect(tokRParen, "')'"); err != nil {
-			return nil, -1, "", err
+			return nil, nil, -1, "", err
 		}
-		return nil, -1, "", nil // COUNT(*) reads no path
+		return nil, nil, -1, "", nil // COUNT(*) reads no path
 	}
-	path, err := p.parsePath(false)
+	path, argScalar, err := p.parseWindowScalarOrPath("aggregate argument cannot contain an aggregate or window function")
 	if err != nil {
-		return nil, -1, "", err
+		return nil, nil, -1, "", err
 	}
 	var sep string
 	if agg == AggStringAgg {
 		if err := p.expect(tokComma, "',' before STRING_AGG separator"); err != nil {
-			return nil, -1, "", err
+			return nil, nil, -1, "", err
 		}
 		if p.tok.kind != tokString {
-			return nil, -1, "", p.errHere("STRING_AGG separator must be a string literal")
+			return nil, nil, -1, "", p.errHere("STRING_AGG separator must be a string literal")
 		}
 		sep = p.tok.text
 		p.advance()
 	} else if p.tok.kind == tokComma {
-		return nil, -1, "", p.errfHere("%s takes exactly one path", agg)
+		return nil, nil, -1, "", p.errfHere("%s takes exactly one path", agg)
 	}
 	if err := p.expect(tokRParen, "')'"); err != nil {
-		return nil, -1, "", err
+		return nil, nil, -1, "", err
 	}
-	return path, distinctPos, sep, nil
+	return path, argScalar, distinctPos, sep, nil
 }
 
 // parseColumnAlias follows PostgreSQL's target_el grammar: AS accepts any
@@ -1598,17 +1615,17 @@ func (p *Parser) parseWindowOnlyCall(
 		}
 		w.Buckets, w.HasBuckets = buckets, true
 	case WindowFirstValue, WindowLastValue:
-		argument, err := p.parsePath(false)
+		argument, argScalar, err := p.parseWindowScalarOrPath("window function argument cannot contain an aggregate or window function")
 		if err != nil {
 			return nil, err
 		}
-		w.Argument = argument
+		w.Argument, w.ArgumentScalar = argument, argScalar
 	case WindowNthValue:
-		argument, err := p.parsePath(false)
+		argument, argScalar, err := p.parseWindowScalarOrPath("window function argument cannot contain an aggregate or window function")
 		if err != nil {
 			return nil, err
 		}
-		w.Argument = argument
+		w.Argument, w.ArgumentScalar = argument, argScalar
 		if err := p.expect(tokComma, "',' between NTH_VALUE arguments"); err != nil {
 			return nil, err
 		}
@@ -1618,11 +1635,11 @@ func (p *Parser) parseWindowOnlyCall(
 		}
 		w.Nth, w.HasNth = nth, true
 	case WindowLag, WindowLead:
-		argument, err := p.parsePath(false)
+		argument, argScalar, err := p.parseWindowScalarOrPath("window function argument cannot contain an aggregate or window function")
 		if err != nil {
 			return nil, err
 		}
-		w.Argument = argument
+		w.Argument, w.ArgumentScalar = argument, argScalar
 		if p.tok.kind == tokComma {
 			p.advance()
 			offset, err := p.parseWindowCount(kind.String() + " offset")
@@ -1684,14 +1701,72 @@ func (p *Parser) parseWindowOnlyCall(
 func (p *Parser) parseWindowOver(
 	kind WindowFunctionKind,
 	argument *PathExpr,
+	argumentScalar *ScalarExpr,
 	pos int,
 ) (*WindowExpr, error) {
 	w := p.windowState().exprs.one()
-	*w = WindowExpr{Kind: kind, Argument: argument, Pos: pos}
+	*w = WindowExpr{Kind: kind, Argument: argument, ArgumentScalar: argumentScalar, Pos: pos}
 	if err := p.parseWindowSpec(w); err != nil {
 		return nil, err
 	}
 	return w, nil
+}
+
+// parseWindowScalarOrPath parses one path or scalar expression inside a window
+// argument, PARTITION BY, or window ORDER BY clause. Plain paths take the
+// zero-allocation path fast lane without touching the scalar arena.
+func (p *Parser) parseWindowScalarOrPath(reason string) (*PathExpr, *ScalarExpr, error) {
+	_, isBuiltin := builtinScalarFuncName(p.tok)
+	_, _, isTyped := scalarTypedStringHead(p.tok)
+	if scalarStarts(p.tok) || isBuiltin || isTyped {
+		expr, err := p.parseScalarExpression(scalarOrder)
+		if err != nil {
+			return nil, nil, err
+		}
+		if p.booleanContinues() {
+			if expr.Kind == ScalarPath && expr.Path != nil {
+				expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
+			} else {
+				expr, err = p.continueSelectPredicate(ResultColumn{Pos: expr.Pos}, expr)
+			}
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		if expr.Kind == ScalarPath && expr.Path != nil {
+			return expr.Path, nil, nil
+		}
+		return nil, expr, nil
+	}
+	path, err := p.parseKeyPath(reason)
+	if err != nil {
+		return nil, nil, err
+	}
+	var expr *ScalarExpr
+	if scalarContinues(p.tok) {
+		left := p.scalarFromColumn(ResultColumn{Path: path, Pos: path.Pos})
+		expr, err = p.continueScalarExpression(left, scalarOrder)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if p.booleanContinues() {
+		if expr == nil {
+			expr, err = p.continueSelectPredicate(ResultColumn{Path: path, Pos: path.Pos}, nil)
+		} else {
+			expr, err = p.continueSelectPredicate(ResultColumn{Pos: path.Pos}, expr)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if expr == nil {
+		return path, nil, nil
+	}
+	if expr.Kind == ScalarPath && expr.Path != nil {
+		return expr.Path, nil, nil
+	}
+	return nil, expr, nil
 }
 
 func (p *Parser) parseWindowSpec(w *WindowExpr) error {
@@ -1812,6 +1887,8 @@ func (p *Parser) parseWindowDefinition(spec *WindowSpec) error {
 
 	state := p.windowState()
 	partitionBase, orderBase := len(state.partitions), len(state.orders)
+	partitionScalarBase := len(state.partitionScalars)
+	hasPartitionScalar := false
 	if p.atKeyword(kwPartition) {
 		spec.PartitionPos = p.tok.pos
 		p.advance()
@@ -1819,15 +1896,25 @@ func (p *Parser) parseWindowDefinition(spec *WindowSpec) error {
 			return err
 		}
 		for {
-			path, err := p.parseKeyPath(
+			path, sc, err := p.parseWindowScalarOrPath(
 				"PARTITION BY cannot contain an aggregate or window function",
 			)
 			if err != nil {
 				return err
 			}
 			state.partitions = append(state.partitions, path)
+			state.partitionScalars = append(state.partitionScalars, sc)
+			if sc != nil {
+				hasPartitionScalar = true
+			}
 			if len(state.partitions)-partitionBase > maxClauseItems {
-				return p.errfAt(path.Pos, "PARTITION BY may hold at most %d keys", maxClauseItems)
+				pos := 0
+				if path != nil {
+					pos = path.Pos
+				} else if sc != nil {
+					pos = sc.Pos
+				}
+				return p.errfAt(pos, "PARTITION BY may hold at most %d keys", maxClauseItems)
 			}
 			if p.tok.kind != tokComma {
 				break
@@ -1878,6 +1965,11 @@ func (p *Parser) parseWindowDefinition(spec *WindowSpec) error {
 		run := state.pathRuns.allocDirty(len(partitions))
 		copy(run, partitions)
 		spec.PartitionBy = run
+		if hasPartitionScalar {
+			srun := state.scalarRuns.allocDirty(len(partitions))
+			copy(srun, state.partitionScalars[partitionScalarBase:])
+			spec.PartitionScalars = srun
+		}
 	}
 	orders := state.orders[orderBase:]
 	if len(orders) != 0 {
@@ -1886,6 +1978,7 @@ func (p *Parser) parseWindowDefinition(spec *WindowSpec) error {
 		spec.OrderBy = run
 	}
 	state.partitions = state.partitions[:partitionBase]
+	state.partitionScalars = state.partitionScalars[:partitionScalarBase]
 	state.orders = state.orders[:orderBase]
 	return nil
 }
@@ -1911,6 +2004,7 @@ func (p *Parser) resolveWindowSpec(
 	}
 	if direct {
 		spec.PartitionBy = base.PartitionBy
+		spec.PartitionScalars = base.PartitionScalars
 		spec.PartitionPos = base.PartitionPos
 		spec.OrderBy = base.OrderBy
 		spec.OrderPos = base.OrderPos
@@ -1934,6 +2028,7 @@ func (p *Parser) resolveWindowSpec(
 	}
 	if len(base.PartitionBy) != 0 {
 		spec.PartitionBy = base.PartitionBy
+		spec.PartitionScalars = base.PartitionScalars
 		spec.PartitionPos = base.PartitionPos
 		spec.PartitionInherited = true
 	}
@@ -1975,13 +2070,13 @@ func (p *Parser) parseWindowOrderTerm() (WindowOrderTerm, error) {
 	if p.tok.kind == tokNumber {
 		return term, p.errHere("window ORDER BY does not accept an output position; name the input path")
 	}
-	path, err := p.parseKeyPath(
+	path, sc, err := p.parseWindowScalarOrPath(
 		"window ORDER BY cannot contain an aggregate or window function",
 	)
 	if err != nil {
 		return term, err
 	}
-	term.Path = path
+	term.Path, term.Scalar = path, sc
 	if p.acceptKeyword(kwAsc) {
 	} else if p.acceptKeyword(kwDesc) {
 		term.Desc = true
@@ -3247,6 +3342,16 @@ func (p *Parser) parseOrderTerm(
 			if err != nil {
 				return term, err
 			}
+			if p.booleanContinues() {
+				if expression.Kind == ScalarPath && expression.Path != nil {
+					expression, err = p.continueSelectPredicate(ResultColumn{Path: expression.Path, Pos: expression.Pos}, nil)
+				} else {
+					expression, err = p.continueSelectPredicate(ResultColumn{Pos: term.Pos}, expression)
+				}
+				if err != nil {
+					return term, err
+				}
+			}
 		} else {
 			var path *PathExpr
 			var err error
@@ -3269,6 +3374,16 @@ func (p *Parser) parseOrderTerm(
 					expression = p.scalarFromColumn(ResultColumn{Path: path, Pos: term.Pos})
 				}
 				expression, err = p.continueScalarExpression(expression, scalarOrder)
+				if err != nil {
+					return term, err
+				}
+			}
+			if p.booleanContinues() {
+				if expression == nil {
+					expression, err = p.continueSelectPredicate(ResultColumn{Path: path, Pos: path.Pos}, nil)
+				} else {
+					expression, err = p.continueSelectPredicate(ResultColumn{Pos: term.Pos}, expression)
+				}
 				if err != nil {
 					return term, err
 				}

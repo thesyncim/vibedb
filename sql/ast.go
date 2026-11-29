@@ -553,10 +553,11 @@ const (
 
 // WindowOrderTerm is one ORDER BY key inside OVER (...).
 type WindowOrderTerm struct {
-	Path  *PathExpr
-	Desc  bool
-	Nulls WindowNullOrder
-	Pos   int
+	Path   *PathExpr
+	Scalar *ScalarExpr
+	Desc   bool
+	Nulls  WindowNullOrder
+	Pos    int
 }
 
 // WindowFrameBoundKind names one endpoint of an explicit ROWS, GROUPS, or
@@ -621,14 +622,15 @@ const (
 // parser-owned operands; they prevent nested-statement position rebasing and
 // placeholder accounting from visiting shared operands twice.
 type WindowSpec struct {
-	Name         string
-	NamePos      int
-	PartitionBy  []*PathExpr
-	PartitionPos int
-	OrderBy      []WindowOrderTerm
-	OrderPos     int
-	Frame        WindowFrame
-	Pos          int
+	Name             string
+	NamePos          int
+	PartitionBy      []*PathExpr
+	PartitionScalars []*ScalarExpr
+	PartitionPos     int
+	OrderBy          []WindowOrderTerm
+	OrderPos         int
+	Frame            WindowFrame
+	Pos              int
 
 	PartitionInherited bool
 	OrderInherited     bool
@@ -646,8 +648,10 @@ type NamedWindow struct {
 // WindowExpr is one SELECT-list window expression.
 type WindowExpr struct {
 	Kind WindowFunctionKind
-	// Argument is nil for ranking functions and COUNT(*).
-	Argument *PathExpr
+	// Argument is nil for ranking functions, COUNT(*), and scalar-expression
+	// arguments (which populate ArgumentScalar instead).
+	Argument       *PathExpr
+	ArgumentScalar *ScalarExpr
 	// Offset is used by LAG/LEAD and defaults to one when HasOffset is false.
 	Offset    Operand
 	HasOffset bool

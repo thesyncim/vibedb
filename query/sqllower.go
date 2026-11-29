@@ -1048,13 +1048,7 @@ func (s *Statement) leafForm(e *sqlast.Expr, args []any) (leafForm, error) {
 	case sqlast.ExprIsMissing:
 		return leafForm{pred: s.c.not(Exists(spec)), total: true}, nil
 	case sqlast.ExprContains:
-		// Containment is deliberately two-valued. Its left operand is a JSON
-		// document, and JSON null is a value that document can be and that a
-		// needle can match, so declining to answer for it would make
-		// "x @> 'null'" unanswerable rather than precise. PostgreSQL reaches
-		// the same place from the other direction: its jsonb @> is UNKNOWN only
-		// for a SQL NULL column, which this model does not have.
-		return leafForm{pred: Contains(spec, e.Value.Text), total: true}, nil
+		return s.containsForm(e, args)
 	case sqlast.ExprLike:
 		return s.likeForm(e, args)
 	case sqlast.ExprRegex:
@@ -1160,7 +1154,47 @@ func (s *Statement) regexForm(e *sqlast.Expr, args []any) (leafForm, error) {
 	return leafForm{pred: pred, guard: isString(s.spec(e.Path))}, nil
 }
 
+func (s *Statement) containsForm(e *sqlast.Expr, args []any) (leafForm, error) {
+	spec := s.spec(e.Path)
+	if e.Value.Kind == sqlast.OperandParam {
+		if s.prepareMode {
+			return leafForm{pred: Contains(spec, "{}"), total: true}, nil
+		}
+		v, known, err := s.operand(e.Value, args)
+		if err != nil {
+			return leafForm{}, err
+		}
+		if !known {
+			return leafForm{noTrue: true, noFalse: true}, nil
+		}
+		var needle string
+		switch x := v.(type) {
+		case string:
+			needle = x
+		case *string:
+			needle = *x
+		case []byte:
+			needle = string(x)
+		default:
+			return leafForm{}, fmt.Errorf(
+				"%w: '@>' operand must be a JSON string or bytes, got %T",
+				ErrParameterType, v,
+			)
+		}
+		return leafForm{pred: Contains(spec, needle), total: true}, nil
+	}
+	// Containment is deliberately two-valued. Its left operand is a JSON
+	// document, and JSON null is a value that document can be and that a
+	// needle can match, so declining to answer for it would make
+	// "x @> 'null'" unanswerable rather than precise. PostgreSQL reaches
+	// the same place from the other direction: its jsonb @> is UNKNOWN only
+	// for a SQL NULL column, which this model does not have.
+	return leafForm{pred: Contains(spec, e.Value.Text), total: true}, nil
+}
+
 func (s *Statement) jsonExistsForm(e *sqlast.Expr, args []any) (leafForm, error) {
+	spec := s.spec(e.Path)
+	guard := s.c.not(IsNull(spec))
 	if len(e.List) > 0 {
 		keys := make([]any, 0, len(e.List))
 		for _, op := range e.List {
@@ -1177,10 +1211,10 @@ func (s *Statement) jsonExistsForm(e *sqlast.Expr, args []any) (leafForm, error)
 			}
 			keys = append(keys, v)
 		}
-		return leafForm{pred: JSONExists(s.spec(e.Path), e.Insensitive, keys...), total: true}, nil
+		return leafForm{pred: JSONExists(spec, e.Insensitive, keys...), guard: guard}, nil
 	}
 	if s.prepareMode && e.Value.Kind == sqlast.OperandParam {
-		return leafForm{pred: JSONExists(s.spec(e.Path), false, ""), total: true}, nil
+		return leafForm{pred: JSONExists(spec, false, ""), guard: guard}, nil
 	}
 	v, known, err := s.operand(e.Value, args)
 	if err != nil {
@@ -1189,7 +1223,7 @@ func (s *Statement) jsonExistsForm(e *sqlast.Expr, args []any) (leafForm, error)
 	if !known {
 		return leafForm{noTrue: true, noFalse: true}, nil
 	}
-	return leafForm{pred: JSONExists(s.spec(e.Path), false, v), total: true}, nil
+	return leafForm{pred: JSONExists(spec, false, v), guard: guard}, nil
 }
 
 func (s *Statement) arrayQuantForm(e *sqlast.Expr, args []any) (leafForm, error) {
