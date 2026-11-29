@@ -1064,6 +1064,7 @@ func FuzzReplicatedNativeRequestCanonical(f *testing.F) {
 			Key: []byte{0, 1}, MinimumApplied: 7, MaxValueBytes: 4096},
 		{Operation: ReplicatedReadFollower, Fence: fence, Relation: 2,
 			Key: []byte{2, 1, 0}, MinimumApplied: 9, MaxValueBytes: 8192},
+		testReadBarrierRequest(),
 	} {
 		var seed bytes.Buffer
 		if err := EncodeReplicatedRequest(&seed, request); err != nil {
@@ -1117,6 +1118,7 @@ func FuzzReplicatedNativeResponseCanonical(f *testing.F) {
 			HasState: true, State: state},
 		{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalReadIntentActive,
 			HasState: true, State: state},
+		testReadBarrierResponse(),
 	} {
 		var seed bytes.Buffer
 		if err := EncodeReplicatedResponse(&seed, response); err != nil {

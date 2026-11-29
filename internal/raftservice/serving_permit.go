@@ -72,6 +72,11 @@ func (owner *Owner) revokeServingFencePermit(group raftmember.GroupKey) {
 	if owner == nil {
 		return
 	}
+	// Every command, generation, retirement and removal edge passes here
+	// first. A parked applied-floor read was admitted under the epoch being
+	// fenced, so it fails now rather than waiting for apply that may never
+	// come on this member.
+	owner.failParkedReads(group, ErrServingFence)
 	member, found := owner.members[group]
 	if !found {
 		return

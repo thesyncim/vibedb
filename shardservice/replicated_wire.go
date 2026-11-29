@@ -156,6 +156,10 @@ const (
 	ReplicatedRouteGateRead
 	ReplicatedQueryLeader
 	ReplicatedRouteSettlement
+	// ReplicatedReadBarrier runs the leader's linearizable read admission and
+	// returns only its applied floor (ReadApplied), never data. The body is
+	// the bare authenticated prefix with an exact serving fence.
+	ReplicatedReadBarrier
 )
 
 type ReplicatedRouteSettlementMode uint8
@@ -284,6 +288,10 @@ const (
 	ReplicatedRouteGateReadResult
 	ReplicatedQueryResult
 	ReplicatedRouteSettlementResult
+	// ReplicatedReadBarrierResult carries a leader barrier's floor in
+	// ReadApplied with no value. The floor is a commit-domain index: it may
+	// exceed the leader's applied index but never its commit index.
+	ReplicatedReadBarrierResult
 )
 
 // ReplicatedRefusalCode is a closed diagnostic class. Deterministic state-
@@ -587,7 +595,7 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 	encodeReplicatedFence(&e, request.Fence)
 	tag := byte(tagReplicatedRequest)
 	switch request.Operation {
-	case ReplicatedProbe:
+	case ReplicatedProbe, ReplicatedReadBarrier:
 	case ReplicatedPropose:
 		e.u32(uint32(len(payload)))
 	case ReplicatedMembership:
@@ -1047,12 +1055,7 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 	if w == nil || !validReplicatedResponse(response) {
 		return ErrReplicatedWire
 	}
-	isReadResponse := response.Kind == ReplicatedReadFound || response.Kind == ReplicatedReadMissing ||
-		response.Kind == ReplicatedReadBatchResult || response.Kind == ReplicatedQueryResult ||
-		response.Kind == ReplicatedTransactionReadResult ||
-		response.Kind == ReplicatedRequestLedgerReadResult ||
-		response.Kind == ReplicatedExecutionPinReadResult || response.Kind == ReplicatedRouteGateReadResult ||
-		response.Kind == ReplicatedRouteSettlementResult
+	isReadResponse := isReplicatedReadResponseKind(response.Kind)
 	bodyHint := replicatedResponseFixedBodyBytes + len(response.Completion)
 	if isReadResponse {
 		bodyHint = replicatedReadResponseFixedBodyBytes + len(response.Value)
@@ -1309,12 +1312,7 @@ func decodeReplicatedResponseLimit(r io.Reader, maxBody int) (*ReplicatedRespons
 	response.Completion = d.slice()
 	response.Completion = response.Completion[:len(response.Completion):len(response.Completion)]
 	response.Outcome.CompletionBytes = len(response.Completion)
-	if response.Kind == ReplicatedReadFound || response.Kind == ReplicatedReadMissing ||
-		response.Kind == ReplicatedReadBatchResult || response.Kind == ReplicatedQueryResult ||
-		response.Kind == ReplicatedTransactionReadResult ||
-		response.Kind == ReplicatedRequestLedgerReadResult ||
-		response.Kind == ReplicatedExecutionPinReadResult || response.Kind == ReplicatedRouteGateReadResult ||
-		response.Kind == ReplicatedRouteSettlementResult {
+	if isReplicatedReadResponseKind(response.Kind) {
 		response.ReadApplied = d.u64()
 		response.Value = d.slice()
 		response.Value = response.Value[:len(response.Value):len(response.Value)]
@@ -1342,6 +1340,8 @@ func maximumReplicatedResponseBodyValidated(request *ReplicatedRequest) (int, er
 	switch request.Operation {
 	case ReplicatedProbe:
 		return replicatedResponseFixedBodyBytes, nil
+	case ReplicatedReadBarrier:
+		return replicatedReadResponseFixedBodyBytes, nil
 	case ReplicatedPropose:
 		return replicatedResponseFixedBodyBytes +
 			replicatedstate.MaxCompletionEnvelopeBytes, nil
@@ -1740,6 +1740,16 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 			request.MaxValueBytes == 0 &&
 			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
 			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+	case ReplicatedReadBarrier:
+		// A data-read capability over one exact leader fence and nothing else:
+		// the leader returns only the floor, so no payload is representable.
+		return request.Capability == serviceauthz.CapabilityDataRead &&
+			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
+			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
+			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied == 0 &&
+			request.MaxValueBytes == 0 &&
+			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
+			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
 	case ReplicatedRouteSettlement:
 		return request.Capability == serviceauthz.CapabilityRequestLedger &&
 			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
@@ -1997,6 +2007,13 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
 			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
 			validReplicatedRouteGateReadValue(response.Value)
+	case ReplicatedReadBarrierResult:
+		// The floor is bounded by the leader's commit, not its applied index.
+		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
+			response.RequestDigest == ([sha256.Size]byte{}) &&
+			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
+			response.ReadApplied != 0 && response.State.Commit >= response.ReadApplied &&
+			response.State.LeaderID == response.State.Fence.MemberID && len(response.Value) == 0
 	case ReplicatedRouteSettlementResult:
 		value, valueErr := OpenReplicatedRouteSettlementValue(response.Value)
 		if valueErr != nil || value.Mode != ReplicatedRouteSettlementReadReleaseReceipt {

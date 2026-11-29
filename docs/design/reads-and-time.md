@@ -16,10 +16,48 @@ tracker (`internal/hlc`).
 | Leader read authority | Serving fence + valid quorum-granted elapsed-clock token | Linearizable per group (under clock-rate bound) |
 | Catalog / ledger / recovery reads | Leader quorum `ReadIndex` only (never lease or follower) | Linearizable authority observation |
 | Follower read | Serving fence + local applied index ≥ caller floor | Caller floor only (**not linearizable**, no staleness bound) |
+| Follower read with leader barrier (`ReadFollower`) | Leader `ReplicatedReadBarrier` returns an applied floor ≥ the commit index at invocation; any replica serves once its applied index reaches it | Linearizable per group, no clock assumption |
 | `read_batch` / SQL `SELECT` | Per-group leader cuts (`read_batch` returns explicit sorted cut vector) | Independent per-group cuts |
 
 Leadership or incarnation loss before apply fails the read closed. Active
 transaction intents fail reads closed rather than blocking.
+
+## Linearizable follower reads
+
+`gateway.Profile.ReadPolicy = shardservice.ReadFollower` moves the data read
+off the leader in two legs:
+
+1. **Barrier.** `ReplicatedReadBarrier` runs the leader's ordinary
+   linearizable path (shared `ReadIndex` round, or a validated read authority)
+   and returns only the applied floor `I` of that cut. No data moves and no
+   pin outlives the reply.
+2. **Read.** The request carries `I` (`ReadAppliedFloor`) to a follower, which
+   serves from its own state once it has applied `I`.
+
+A committed index names exactly one log entry, so a replica with applied ≥ `I`
+holds every write acknowledged before the read began; neither a clock nor the
+leader's identity is consulted on the follower. `I` is valid only for the read
+that requested it.
+
+- **Lag.** A follower behind `I` parks the read instead of refusing it. Parked
+  reads hold no serving pin, share the `MaxPendingReadItems` bound with
+  `ReadIndex` reads, and are bounded in time by the request deadline.
+- **Failure.** A term change returns `NotLeader` and the gateway retries with
+  the same `I`; a serving-fence edge or owner stop fails the read closed. The
+  follower leg gets `min(attempt timeout, remaining/2)`; on lag, timeout, or an
+  unreachable follower the gateway serves the read from the leader, so
+  follower lag is never surfaced while a leader answers.
+- **Scope.** Read-only statements. Writes and their internal reads always use
+  the leader. Only the data source is consulted on the follower: request
+  ledger, execution pin, route gate, and transaction-recovery reads stay
+  leader-only. Multi-group reads take one barrier per group and remain
+  independent per-group cuts.
+- **Cost.** One barrier RPC, one or two follower probes, and the read, against
+  one RPC for a hinted leader read. The follower leg picks the first
+  non-leader in route order and does not spread load across followers.
+
+The policy is selectable through the Go API only; there is no SQL or session
+setting yet. Peers exchanging these frames must run the same wire grammar.
 
 ## Read authority
 

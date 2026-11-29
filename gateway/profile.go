@@ -49,8 +49,14 @@ func (c OperationClass) String() string {
 type Profile struct {
 	// Policy is the routing admission and limit contract handed to the router.
 	Policy distribution.RoutePolicy
-	// ReadPolicy is the consistency contract every shard request carries; this PR
-	// serves only ReadStrong.
+	// ReadPolicy is the consistency contract the class's standalone reads
+	// carry. ReadStrong (the zero value) serves from the leader; ReadStale
+	// serves closed-timestamp follower reads; ReadFollower serves linearizable
+	// follower reads through a per-read leader barrier on RF3 routes; a
+	// single-copy transport fails it closed (without a barrier floor the
+	// request is not encodable, and a single-copy shard refuses the policy).
+	// Writes, and every read issued on behalf
+	// of a write, use mutationReadPolicy instead.
 	ReadPolicy shardservice.ReadPolicy
 
 	// MaxConcurrency caps concurrent in-flight shard requests during a scatter.
@@ -82,6 +88,18 @@ type Profile struct {
 	// request and is also carried as the shard's execution budget.
 	GlobalDeadline   time.Duration
 	PerShardDeadline time.Duration
+}
+
+// mutationReadPolicy is the policy carried by writes and by the reads a write
+// issues internally (index maintenance, recovery, backfill). ReadFollower is a
+// standalone-read contract only: a write and its reads always go to the
+// leader, so it is carried there as ReadStrong. Every other policy is
+// unchanged.
+func (p Profile) mutationReadPolicy() shardservice.ReadPolicy {
+	if p.ReadPolicy == shardservice.ReadFollower {
+		return shardservice.ReadStrong
+	}
+	return p.ReadPolicy
 }
 
 // Conservative fan-out defaults. They are bounded, never unlimited, so an

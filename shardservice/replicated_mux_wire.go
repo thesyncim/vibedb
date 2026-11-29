@@ -285,7 +285,7 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 	e.u64(uint64(request.Capability))
 	encodeReplicatedFence(&e, request.Fence)
 	switch request.Operation {
-	case ReplicatedProbe:
+	case ReplicatedProbe, ReplicatedReadBarrier:
 	case ReplicatedPropose:
 		e.u32(uint32(len(payload)))
 	case ReplicatedMembership:
@@ -592,7 +592,7 @@ func isReplicatedReadResponseKind(kind ReplicatedResponseKind) bool {
 		kind == ReplicatedTransactionReadResult ||
 		kind == ReplicatedRequestLedgerReadResult ||
 		kind == ReplicatedExecutionPinReadResult || kind == ReplicatedRouteGateReadResult ||
-		kind == ReplicatedRouteSettlementResult
+		kind == ReplicatedRouteSettlementResult || kind == ReplicatedReadBarrierResult
 }
 
 type decodedMuxRequest struct {

@@ -165,6 +165,11 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 	if executor == nil || executor.client == nil || ctx == nil || req == nil || !validReplicatedRoute(route) {
 		return nil, nil, ErrReplicatedRoute
 	}
+	if req.ReadPolicy == shardservice.ReadFollower {
+		// One leader barrier per target group, then a follower leg; see
+		// queryFollowerSQLDirect. ReadStale and ReadStrong are unaffected.
+		return executor.queryFollowerSQLDirect(ctx, route, req, directTarget)
+	}
 	route.membershipStable = true
 	// The shell is plan-owned, used synchronously, and scrubbed on release,
 	// so stamping the authority in place (as the route stage already does

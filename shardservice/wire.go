@@ -354,6 +354,11 @@ const (
 	// ReadStale serves closed-timestamp follower (or leader) reads without
 	// requiring a linearizable ReadIndex when ReadCut <= ClosedTimestamp.
 	ReadStale
+	// ReadFollower serves a linearizable read from any replica of the group
+	// once it has applied ReadAppliedFloor, the index a leader barrier
+	// (ReplicatedReadBarrier) returned for this very read. It is read-only,
+	// clock-free, and requires a nonzero floor.
+	ReadFollower
 )
 
 // String renders the policy name for diagnostics.
@@ -365,13 +370,22 @@ func (p ReadPolicy) String() string {
 		return "Session"
 	case ReadStale:
 		return "Stale"
+	case ReadFollower:
+		return "Follower"
 	default:
 		return "Invalid"
 	}
 }
 
 // valid reports whether p is a known policy value the codec may carry.
-func (p ReadPolicy) valid() bool { return p <= ReadStale }
+func (p ReadPolicy) valid() bool { return p <= ReadFollower }
+
+// validReadAppliedFloor binds the floor to its policy: a ReadFollower request
+// carries exactly one nonzero floor and every other policy carries none, so
+// neither a missing barrier nor a stray floor has a valid encoding.
+func validReadAppliedFloor(policy ReadPolicy, floor uint64) bool {
+	return (policy == ReadFollower) == (floor != 0)
+}
 
 // ExecutionMode declares whether a request is permitted to mutate shard state.
 // The zero value is deliberately read-only: a newly constructed or partially
@@ -623,8 +637,13 @@ type ShardRequest struct {
 	HasMinPosition bool
 	MinPosition    Position
 
-	// ReadPolicy selects the consistency contract (ReadStrong, ReadSession, or ReadStale).
+	// ReadPolicy selects the consistency contract (ReadStrong, ReadSession,
+	// ReadStale, or ReadFollower).
 	ReadPolicy ReadPolicy
+	// ReadAppliedFloor is the leader-barrier applied index a ReadFollower
+	// request must observe. It is present (nonzero) exactly when ReadPolicy is
+	// ReadFollower, and is valid only for the read that obtained it.
+	ReadAppliedFloor uint64
 	// ReadCut optionally carries a shared Hybrid Logical Clock timestamp for
 	// multi-group snapshot reads, causal session reads, and closed-timestamp
 	// follower reads. Its zero value is absent and emits 0 bytes on the wire.

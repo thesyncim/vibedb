@@ -827,7 +827,7 @@ func (e *Executor) routeWrite(snap *Snapshot, q *Query, bound *BoundWritePlan, p
 			AllocationGeneration: targets[0].AllocationGeneration,
 			RoutingVersion:       bound.manifest.Version(),
 			OwnershipEpoch:       targets[0].OwnershipEpoch,
-			ReadPolicy:           p.ReadPolicy,
+			ReadPolicy:           p.mutationReadPolicy(),
 			ExecutionMode:        shardservice.ExecutionReadWrite,
 			Deadline:             p.PerShardDeadline,
 			MaxRows:              p.PerShardRows,

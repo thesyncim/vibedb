@@ -341,6 +341,9 @@ type readRequest struct {
 	forceReadIndex       bool
 	authorityFallback    bool
 	checkClosedTimestamp bool
+	// waitApplied parks a follower read whose applied floor is still ahead
+	// of the local replica until apply reaches it (see parkFollowerRead).
+	waitApplied          bool
 	readCut              hlc.Timestamp
 }
 
@@ -931,6 +934,14 @@ type Owner struct {
 	sharedBarrierWaiters  map[[16]byte][]*readDelivery
 	sharedReadWaiterCount int // includes abandoned deliveries until their barrier settles
 	inflightBarrier       map[raftmember.GroupKey]sharedReadBarrier
+	// parkedReads holds applied-floor follower reads whose floor the local
+	// replica has not applied yet. The lists are owned by the serialized owner
+	// lane and reuse their capacity, so settling allocates nothing in steady
+	// state. parkedReadItems mirrors their total (abandoned entries included
+	// until reclaimed) for the shared MaxPendingReadItems bound; it is atomic
+	// only so diagnostics may observe it off the lane.
+	parkedReads           map[raftmember.GroupKey][]*readDelivery
+	parkedReadItems       atomic.Int64
 	pendingTransfers      map[raftmember.GroupKey]*pendingLeaderTransfer
 	pendingTransferOrder  []raftmember.GroupKey
 	pendingTransferCursor int
@@ -1634,6 +1645,12 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 	activeHost, hasActiveTick := owner.host.(activeTickHost)
 	wakeAllHost, hasWakeAll := owner.host.(wakeAllHost)
 	offerTicks := func() error {
+		// A logical pulse reclaims context-abandoned parked reads even on a
+		// group whose apply never advances again, and re-checks the rest. It
+		// never bounds a wait: only the caller's context does.
+		if owner.parkedReadItems.Load() != 0 {
+			owner.sweepParkedReads()
+		}
 		if hasActiveTick {
 			ticked, _, err := activeHost.RequestTickActive()
 			if err != nil {
@@ -1877,6 +1894,13 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 					if err := flushReadWave(); err != nil {
 						return owner.stop(err)
 					}
+				}
+				// Published apply and term changes are only observable after a
+				// completed Host turn for that group, so every such turn (not
+				// only those reporting applied entries) re-evaluates its parked
+				// applied-floor reads.
+				if owner.parkedReadItems.Load() != 0 {
+					owner.settleParkedReads(progress.Group)
 				}
 				if progress.CommitAdvancements > 0 || progress.AppliedCount > 0 {
 					owner.maybeEmitClosedTimestamp(progress.Group)
@@ -2708,6 +2732,21 @@ func (owner *Owner) handle(request ownerRequest) error {
 				}
 			}
 			if status.Applied < minApplied {
+				if request.read.waitApplied && request.read.delivery != nil {
+					// A fenced generation can never grant the pin a settle
+					// needs; refuse now exactly as the non-waiting path does.
+					if !member.generation.active() {
+						reply.err = ErrServingFence
+						break
+					}
+					if owner.pendingReadSlotsFull() {
+						reply.err = ErrIngressFull
+						break
+					}
+					owner.parkFollowerRead(request.group, request.read.delivery, member, serving, minApplied)
+					// Settled only by settleParkedReads or failParkedReads.
+					return nil
+				}
 				reply.err = replicatedstate.ErrReadBehind
 				break
 			}
@@ -2751,7 +2790,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 		request.read.delivery.generation = member.generation
 		request.read.delivery.serving = serving
 		delivery := request.read.delivery
-		if len(owner.pendingReads)+owner.sharedReadWaiterCount >= owner.limits.MaxPendingReadItems {
+		if owner.pendingReadSlotsFull() {
 			reply.err = ErrIngressFull
 			break
 		}
@@ -4237,6 +4276,9 @@ func (owner *Owner) stop(cause error) error {
 		if shared, ok := owner.inflightBarrier[group]; ok && shared.context == key {
 			delete(owner.inflightBarrier, group)
 		}
+	}
+	for group := range owner.parkedReads {
+		owner.failParkedReads(group, closedErr.err)
 	}
 	for {
 		select {

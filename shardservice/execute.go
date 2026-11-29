@@ -314,6 +314,12 @@ func (c *shardConn) handle(req *ShardRequest, write func(*ShardResponse) error) 
 	}
 	var observedTS hlc.Timestamp
 	switch req.ReadPolicy {
+	case ReadFollower:
+		// The single-copy server has no replicated apply log in which a
+		// leader-barrier floor names anything; serving it locally would be an
+		// unfenced read presented as linearizable.
+		return write(NewErrorResponse(ErrorUnsupportedReadPolicy,
+			"shardservice: ReadFollower requires a replicated shard"))
 	case ReadStale:
 		cut, err := admitFollowerReadCut(c.server.closedTimestamps, c.server.closedGroupID, req.ReadCut)
 		if err != nil {
