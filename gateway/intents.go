@@ -41,10 +41,18 @@ func readAccessScopes(
 	bound *BoundPlan,
 	target distribution.Target,
 ) (uint8, []distributedtxn.IntentScope) {
+	return readAccessScopesInto(bound, target, nil)
+}
+
+func readAccessScopesInto(
+	bound *BoundPlan,
+	target distribution.Target,
+	dst []distributedtxn.IntentScope,
+) (uint8, []distributedtxn.IntentScope) {
 	if bound == nil {
 		return 0, nil
 	}
-	return placementAccessScopes(bound.spec, bound.manifest, bound.constraints, nil, target)
+	return placementAccessScopesInto(bound.spec, bound.manifest, bound.constraints, nil, target, dst)
 }
 
 func placementAccessScopes(
@@ -54,11 +62,26 @@ func placementAccessScopes(
 	rowKeys [][]distribution.Scalar,
 	target distribution.Target,
 ) (uint8, []distributedtxn.IntentScope) {
+	return placementAccessScopesInto(spec, manifest, constraints, rowKeys, target, nil)
+}
+
+func placementAccessScopesInto(
+	spec distribution.DistributionSpec,
+	manifest *distribution.Manifest,
+	constraints distribution.BoundConstraints,
+	rowKeys [][]distribution.Scalar,
+	target distribution.Target,
+	dst []distributedtxn.IntentScope,
+) (uint8, []distributedtxn.IntentScope) {
 	bits := spec.EffectiveBucketBits()
 	mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, bits)
 	var scopes []distributedtxn.IntentScope
 	if len(rowKeys) != 0 {
-		scopes = make([]distributedtxn.IntentScope, 0, min(len(rowKeys), distributedtxn.MaxIntentScopes))
+		if cap(dst) >= min(len(rowKeys), distributedtxn.MaxIntentScopes) {
+			scopes = dst[:0]
+		} else {
+			scopes = make([]distributedtxn.IntentScope, 0, min(len(rowKeys), distributedtxn.MaxIntentScopes))
+		}
 		for i := range rowKeys {
 			point, err := mapper.PointFor(rowKeys[i])
 			if err != nil {
@@ -68,7 +91,7 @@ func placementAccessScopes(
 		}
 	} else {
 		var ok bool
-		scopes, ok = finiteConstraintScopes(constraints, mapper, manifest, target, bits)
+		scopes, ok = finiteConstraintScopesInto(constraints, mapper, manifest, target, bits, dst)
 		if !ok {
 			return wholeShardAccessScope(manifest, target, bits)
 		}
@@ -80,12 +103,13 @@ func placementAccessScopes(
 	return bits, scopes
 }
 
-func finiteConstraintScopes(
+func finiteConstraintScopesInto(
 	constraints distribution.BoundConstraints,
 	mapper *distribution.NativeMapper,
 	manifest *distribution.Manifest,
 	target distribution.Target,
 	bits uint8,
+	dst []distributedtxn.IntentScope,
 ) ([]distributedtxn.IntentScope, bool) {
 	if mapper == nil || len(constraints) < mapper.Arity() {
 		return nil, false
@@ -98,7 +122,12 @@ func finiteConstraintScopes(
 		}
 		count *= len(constraints[i].Values)
 	}
-	scopes := make([]distributedtxn.IntentScope, 0, count)
+	var scopes []distributedtxn.IntentScope
+	if cap(dst) >= count {
+		scopes = dst[:0]
+	} else {
+		scopes = make([]distributedtxn.IntentScope, 0, count)
+	}
 	var values [distribution.KeyspaceWidth]distribution.Scalar
 	var expand func(int) bool
 	expand = func(ordinal int) bool {

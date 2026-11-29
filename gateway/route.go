@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	queryplanner "github.com/thesyncim/vibedb/planner"
@@ -62,6 +63,7 @@ type plan struct {
 	readCut      hlc.Timestamp
 	calls        []shardCall
 	inlineCall   [1]shardCall
+	inlineScopes [4]distributedtxn.IntentScope
 	order        []OrderKey
 	limit        int
 	offset       int
@@ -190,7 +192,11 @@ func (e *Executor) routeContextCached(
 	}
 	for i := range route.Targets {
 		t := route.Targets[i]
-		bucketBits, accessScopes := readAccessScopes(bound, t)
+		var scopeDst []distributedtxn.IntentScope
+		if len(route.Targets) == 1 {
+			scopeDst = pl.inlineScopes[:0]
+		}
+		bucketBits, accessScopes := readAccessScopesInto(bound, t, scopeDst)
 		addr, err := snap.Address(t.Endpoint)
 		if err != nil {
 			return nil, err

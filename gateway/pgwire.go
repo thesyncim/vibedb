@@ -116,6 +116,7 @@ type postgresSession struct {
 	materialized        query.Result
 	materializedArena   []byte
 	materializedRelease func() error
+	directTarget        shardservice.DirectSQLTarget
 	cancelMu            sync.Mutex
 	cancel              context.CancelFunc
 	stmtCtx             statementContext
@@ -939,18 +940,18 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		profile.MaxAggregateBytes = min(profile.MaxAggregateBytes, uint64(s.bytes))
 		profile.PerShardBytes = min(profile.PerShardBytes, profile.MaxAggregateBytes)
 	}
-	directTarget := shardservice.DirectSQLTarget{
+	s.directTarget = shardservice.DirectSQLTarget{
 		Result: &s.materialized,
 		Arena:  &s.materializedArena,
 	}
 	result, err := s.backend.Executor.queryPreparedWithProfileInto(ctx, Query{
 		SQL: p.compiled.SQL(), Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
-	}, profile, p.compiled.NumParams(), &p.execution, &directTarget)
+	}, profile, p.compiled.NumParams(), &p.execution, &s.directTarget)
 	if err != nil {
 		// A failed read exposes no rows or effects. Once the certified catalog
 		// refresh is exhausted, report a serialization failure so the caller
 		// can retry the same statement after publication catches up.
-		if directTarget.Populated {
+		if s.directTarget.Populated {
 			_ = s.releaseMaterialized()
 		}
 		if errors.Is(err, ErrStaleGeneration) {
@@ -965,12 +966,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			_ = s.releaseMaterialized()
 		}
 	}()
-	if directTarget.Populated {
-		if s.rows > 0 && directTarget.RowCount > s.rows {
+	if s.directTarget.Populated {
+		if s.rows > 0 && s.directTarget.RowCount > s.rows {
 			return ErrResultLimit
 		}
 		if s.bytes > 0 {
-			retained := int64(directTarget.RowCount)*int64(len(materialized.Columns))*64 +
+			retained := int64(s.directTarget.RowCount)*int64(len(materialized.Columns))*64 +
 				int64(2*len(s.materializedArena))
 			if retained > s.bytes {
 				return ErrResultLimit

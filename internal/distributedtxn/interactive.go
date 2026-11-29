@@ -30,6 +30,11 @@ const (
 
 	// DefaultIntentConflictRetries bounds intent-resolution retries on a single Read.
 	DefaultIntentConflictRetries = 4
+
+	// txnArenaMaxMultiplier bounds the append-only workspace arena against
+	// pathological repeated overwrites of the same key within one transaction.
+	txnArenaMaxMultiplier int64 = 4
+	txnArenaHardCapBytes  int64 = 1<<32 - 1
 )
 
 var (
@@ -543,6 +548,28 @@ func (ws *txnWorkspace) reset() {
 	}
 }
 
+func (t *InteractiveTxn) maxArenaBytesLocked() int64 {
+	maxBytes := t.coord.cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+	if maxBytes > txnArenaHardCapBytes/txnArenaMaxMultiplier {
+		return txnArenaHardCapBytes
+	}
+	return maxBytes * txnArenaMaxMultiplier
+}
+
+func (t *InteractiveTxn) ensureArenaRoomLocked(addBytes int64) error {
+	var cur int64
+	if t.ws != nil {
+		cur = int64(len(t.ws.arena))
+	}
+	if addBytes < 0 || cur+addBytes > t.maxArenaBytesLocked() {
+		return ErrTxnLimitExceeded
+	}
+	return nil
+}
+
 func (ws *txnWorkspace) appendBytes(b []byte) arenaSpan {
 	if len(b) == 0 {
 		return arenaSpan{}
@@ -709,6 +736,9 @@ func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
 	}
 	if t.writeKeys+t.readKeys >= t.coord.cfg.MaxKeys {
 		return ErrTxnLimitExceeded
+	}
+	if err := t.ensureArenaRoomLocked(int64(len(key))); err != nil {
+		return err
 	}
 	ws := t.ensureWorkspaceLocked()
 	gidx := ws.getOrCreateGroup(groupID)
@@ -983,6 +1013,16 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 	newBytes := t.writeBytes - oldBytes + nextSize
 	if newBytes > t.coord.cfg.MaxBytes {
 		return ErrTxnLimitExceeded
+	}
+	var addedArena int64
+	if !existed {
+		addedArena += int64(len(key))
+	}
+	if op == WriteOpPut {
+		addedArena += int64(len(value))
+	}
+	if err := t.ensureArenaRoomLocked(addedArena); err != nil {
+		return err
 	}
 
 	ws := t.ensureWorkspaceLocked()

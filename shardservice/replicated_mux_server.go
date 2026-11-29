@@ -183,20 +183,53 @@ type muxServerConn struct {
 
 	header [5]byte
 
-	slots     []muxServerSlot
-	slotSem   chan struct{}
-	freeMu    sync.Mutex
-	freeStack []*muxServerSlot
-	jobs      chan *muxServerSlot
+	slots       []muxServerSlot
+	freeMu      sync.Mutex
+	freeStack   []*muxServerSlot
+	freeWaiters int
+	slotWake    chan struct{}
+	jobs        chan *muxServerSlot
 
 	spawnedWorkers int
 	maxWorkers     int
 
-	writeMu      sync.Mutex
-	writeEnc     FrameEncoder
+	writer       muxCoalescedWriter
 	writeErrOnce sync.Once
 	writeErr     error
 	wg           sync.WaitGroup
+}
+
+func (mc *muxServerConn) writeMuxResponse(
+	streamID uint32,
+	status uint8,
+	flags uint8,
+	useCompact bool,
+	fence ReplicatedFence,
+	response *ReplicatedResponse,
+) error {
+	mc.writer.mu.Lock()
+	if mc.writer.failed {
+		err := mc.writer.failErr
+		mc.writer.mu.Unlock()
+		return err
+	}
+	prevLen := len(mc.writer.pending.buf)
+	var encErr error
+	if useCompact {
+		encErr = mc.writer.enc.EncodeReplicatedMuxCompactResponse(
+			&mc.writer.pending, streamID, flags, fence, response,
+		)
+	} else {
+		encErr = mc.writer.enc.EncodeReplicatedMuxResponse(
+			&mc.writer.pending, streamID, status, flags, response,
+		)
+	}
+	if encErr != nil {
+		mc.writer.pending.buf = mc.writer.pending.buf[:prevLen]
+		mc.writer.mu.Unlock()
+		return encErr
+	}
+	return mc.writer.flushAfterAppendLocked()
 }
 
 func (mc *muxServerConn) recordWriteErr(err error) {
@@ -207,6 +240,7 @@ func (mc *muxServerConn) recordWriteErr(err error) {
 		mc.writeErr = err
 		mc.cancelConn()
 		_ = mc.conn.Close()
+		mc.writer.markFailed(err)
 	})
 }
 
@@ -238,8 +272,55 @@ func (mc *muxServerConn) releaseSlot(slot *muxServerSlot) {
 	slot.resp = ReplicatedResponse{}
 	mc.freeMu.Lock()
 	mc.freeStack = append(mc.freeStack, slot)
+	if mc.freeWaiters > 0 {
+		select {
+		case mc.slotWake <- struct{}{}:
+		default:
+		}
+	}
 	mc.freeMu.Unlock()
-	mc.slotSem <- struct{}{}
+}
+
+func (mc *muxServerConn) acquireSlot() (*muxServerSlot, error) {
+	if mc.connCtx.Err() != nil {
+		return nil, context.Cause(mc.connCtx)
+	}
+	mc.freeMu.Lock()
+	if n := len(mc.freeStack); n > 0 {
+		slot := mc.freeStack[n-1]
+		mc.freeStack[n-1] = nil
+		mc.freeStack = mc.freeStack[:n-1]
+		mc.freeMu.Unlock()
+		return slot, nil
+	}
+	mc.freeWaiters++
+	mc.freeMu.Unlock()
+
+	for {
+		select {
+		case <-mc.slotWake:
+			mc.freeMu.Lock()
+			if mc.connCtx.Err() != nil {
+				mc.freeWaiters--
+				mc.freeMu.Unlock()
+				return nil, context.Cause(mc.connCtx)
+			}
+			if n := len(mc.freeStack); n > 0 {
+				slot := mc.freeStack[n-1]
+				mc.freeStack[n-1] = nil
+				mc.freeStack = mc.freeStack[:n-1]
+				mc.freeWaiters--
+				mc.freeMu.Unlock()
+				return slot, nil
+			}
+			mc.freeMu.Unlock()
+		case <-mc.connCtx.Done():
+			mc.freeMu.Lock()
+			mc.freeWaiters--
+			mc.freeMu.Unlock()
+			return nil, context.Cause(mc.connCtx)
+		}
+	}
 }
 
 func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
@@ -248,12 +329,9 @@ func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
 
 	decoded := slot.decoded
 	if decoded.unknownHandle {
-		mc.writeMu.Lock()
-		wErr := mc.writeEnc.EncodeReplicatedMuxResponse(
-			mc.conn, decoded.streamID, muxStatusUnknownRouteHandle, 0, nil,
-		)
-		mc.writeMu.Unlock()
-		if wErr != nil {
+		if wErr := mc.writeMuxResponse(
+			decoded.streamID, muxStatusUnknownRouteHandle, 0, false, ReplicatedFence{}, nil,
+		); wErr != nil {
 			mc.recordWriteErr(wErr)
 		}
 		return
@@ -268,12 +346,9 @@ func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
 		directory := mc.server.directory.Load()
 		if mc.server.serviceDirectoryRequired.Load() && directory == nil {
 			slot.resp = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
-			mc.writeMu.Lock()
-			wErr := mc.writeEnc.EncodeReplicatedMuxResponse(
-				mc.conn, decoded.streamID, muxStatusOK, 0, &slot.resp,
-			)
-			mc.writeMu.Unlock()
-			if wErr != nil {
+			if wErr := mc.writeMuxResponse(
+				decoded.streamID, muxStatusOK, 0, false, ReplicatedFence{}, &slot.resp,
+			); wErr != nil {
 				mc.recordWriteErr(wErr)
 			}
 			return
@@ -291,12 +366,9 @@ func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
 				flags |= muxFlagRouteEvicted
 			}
 			slot.resp = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnauthorized}
-			mc.writeMu.Lock()
-			wErr := mc.writeEnc.EncodeReplicatedMuxResponse(
-				mc.conn, decoded.streamID, muxStatusOK, flags, &slot.resp,
-			)
-			mc.writeMu.Unlock()
-			if wErr != nil {
+			if wErr := mc.writeMuxResponse(
+				decoded.streamID, muxStatusOK, flags, false, ReplicatedFence{}, &slot.resp,
+			); wErr != nil {
 				mc.recordWriteErr(wErr)
 			}
 			return
@@ -326,19 +398,9 @@ func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
 		}
 	}
 
-	mc.writeMu.Lock()
-	var wErr error
-	if useCompactResp {
-		wErr = mc.writeEnc.EncodeReplicatedMuxCompactResponse(
-			mc.conn, decoded.streamID, flags, request.Fence, response,
-		)
-	} else {
-		wErr = mc.writeEnc.EncodeReplicatedMuxResponse(
-			mc.conn, decoded.streamID, muxStatusOK, flags, response,
-		)
-	}
-	mc.writeMu.Unlock()
-	if wErr != nil {
+	if wErr := mc.writeMuxResponse(
+		decoded.streamID, muxStatusOK, flags, useCompactResp, request.Fence, response,
+	); wErr != nil {
 		mc.recordWriteErr(wErr)
 	}
 }
@@ -394,15 +456,15 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 		cancelConn:    cancelConn,
 		routes:        newServerRouteTable(DefaultReplicatedMuxMaxRouteHandles),
 		slots:         make([]muxServerSlot, maxInFlight),
-		slotSem:       make(chan struct{}, maxInFlight),
 		freeStack:     make([]*muxServerSlot, 0, maxInFlight),
+		slotWake:      make(chan struct{}, 1),
 		jobs:          make(chan *muxServerSlot),
 		maxWorkers:    maxInFlight,
 	}
+	mc.writer.init(conn)
 	for i := range mc.slots {
 		mc.slots[i].reqCtx.init(connCtx)
 		mc.freeStack = append(mc.freeStack, &mc.slots[i])
-		mc.slotSem <- struct{}{}
 	}
 
 	stopParentWatch := context.AfterFunc(connCtx, mc.cancelAllSlots)
@@ -416,22 +478,15 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 	for {
 		// Acquire concurrency slot BEFORE reading the next frame so TCP flow
 		// control applies natural backpressure when MaxInFlight is reached.
-		select {
-		case <-mc.slotSem:
-		case <-connCtx.Done():
+		slot, slotErr := mc.acquireSlot()
+		if slotErr != nil {
 			close(mc.jobs)
 			mc.wg.Wait()
 			if mc.writeErr != nil {
 				return mc.writeErr
 			}
-			return context.Cause(connCtx)
+			return slotErr
 		}
-		mc.freeMu.Lock()
-		last := len(mc.freeStack) - 1
-		slot := mc.freeStack[last]
-		mc.freeStack[last] = nil
-		mc.freeStack = mc.freeStack[:last]
-		mc.freeMu.Unlock()
 
 		decoded, body, fromScratch, charged, err := decodeReplicatedMuxRequestIntoReuse(
 			reader, &server.frames, mc.routes, slot.scratch[:0], true, &mc.header, &slot.req,

@@ -905,6 +905,302 @@ func TestReplicatedMuxStreamIDGenerationWraparound(t *testing.T) {
 	}
 }
 
+func TestReplicatedMuxAcquireSlotCancelNoDeadlock(t *testing.T) {
+	// Stress acquireSlotIdx/releaseSlotIdx with MaxInFlight=2, 32 goroutines,
+	// and aggressive context cancellations to prove zero missed wakeups or deadlocks.
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	mux, err := NewReplicatedMuxConn(clientConn, ReplicatedMuxOptions{MaxInFlight: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mux.Close()
+
+	const workers = 32
+	const iters = 200
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < iters; i++ {
+					var (
+						ctx    context.Context
+						cancel context.CancelFunc
+					)
+					if (id+i)%2 == 0 {
+						// Very short timeout to race with slotWake wakeup.
+						ctx, cancel = context.WithTimeout(context.Background(), time.Duration((i%5)+1)*time.Microsecond)
+					} else {
+						ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+					}
+					idx, acqErr := mux.acquireSlotIdx(ctx)
+					cancel()
+					if acqErr != nil {
+						if errors.Is(acqErr, context.DeadlineExceeded) && (id+i)%2 == 0 {
+							continue
+						}
+						t.Errorf("worker %d iter %d unexpected acquire error: %v", id, i, acqErr)
+						return
+					}
+					if i%3 == 0 {
+						time.Sleep(time.Microsecond)
+					}
+					mux.releaseSlotIdx(idx)
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock in acquireSlotIdx under cancellation storm")
+	}
+
+	// Verify all slots were returned and freeWaiters == 0.
+	mux.freeMu.Lock()
+	gotFree := len(mux.freeStack)
+	gotWaiters := mux.freeWaiters
+	mux.freeMu.Unlock()
+	if gotFree != 2 || gotWaiters != 0 {
+		t.Fatalf("after stress: len(freeStack)=%d freeWaiters=%d, want 2 and 0", gotFree, gotWaiters)
+	}
+
+	t.Run("missed_wakeup_on_cancel_after_wake", func(t *testing.T) {
+		c1, s1 := net.Pipe()
+		defer c1.Close()
+		defer s1.Close()
+		m1, err := NewReplicatedMuxConn(c1, ReplicatedMuxOptions{MaxInFlight: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m1.Close()
+
+		for trial := 0; trial < 500; trial++ {
+			held, err := m1.acquireSlotIdx(context.Background())
+			if err != nil {
+				t.Fatalf("trial %d hold: %v", trial, err)
+			}
+			ctxA, cancelA := context.WithCancel(context.Background())
+			aDone := make(chan struct{})
+			bDone := make(chan uint32, 1)
+
+			go func() {
+				defer close(aDone)
+				if idx, err := m1.acquireSlotIdx(ctxA); err == nil {
+					m1.releaseSlotIdx(idx)
+				}
+			}()
+			go func() {
+				idx, err := m1.acquireSlotIdx(context.Background())
+				if err == nil {
+					bDone <- idx
+				}
+			}()
+
+			for {
+				m1.freeMu.Lock()
+				w := m1.freeWaiters
+				m1.freeMu.Unlock()
+				if w == 2 {
+					break
+				}
+				time.Sleep(time.Microsecond)
+			}
+
+			// Race releasing the single slot against cancelling waiter A.
+			m1.releaseSlotIdx(held)
+			cancelA()
+
+			select {
+			case idx := <-bDone:
+				m1.releaseSlotIdx(idx)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("trial %d: waiter B deadlocked (missed wakeup when waiter A cancelled after waking)", trial)
+			}
+			<-aDone
+		}
+	})
+}
+
+type failingBatchConn struct {
+	net.Conn
+	writeCount atomic.Int32
+	firstEnter chan struct{}
+	release1st chan struct{}
+	failErr    error
+}
+
+func (c *failingBatchConn) Write(p []byte) (int, error) {
+	n := c.writeCount.Add(1)
+	if n == 1 {
+		close(c.firstEnter)
+		<-c.release1st
+		return len(p), nil
+	}
+	return 0, c.failErr
+}
+
+func TestReplicatedMuxCoalescedWriteFailureMidBatch(t *testing.T) {
+	clientRaw, serverRaw := net.Pipe()
+	defer serverRaw.Close()
+	// Drain nothing on serverRaw; failingBatchConn intercepts Write before pipe.
+	fc := &failingBatchConn{
+		Conn:       clientRaw,
+		firstEnter: make(chan struct{}),
+		release1st: make(chan struct{}),
+		failErr:    errors.New("injected mid-batch write error"),
+	}
+	mux, err := NewReplicatedMuxConn(fc, ReplicatedMuxOptions{MaxInFlight: 16})
+	if err != nil {
+		_ = clientRaw.Close()
+		t.Fatal(err)
+	}
+	defer mux.Close()
+
+	state := testReplicatedServingState()
+	fence := testMuxPointReadRequest(state, []byte("k")).Fence
+	cmd := testReplicatedCommand(t, fence)
+
+	const callers = 8
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	wg.Add(callers)
+
+	// Caller 0 becomes the coalesced-writer leader and blocks inside Write #1.
+	go func() {
+		defer wg.Done()
+		req := &ReplicatedRequest{
+			Operation:  ReplicatedPropose,
+			Authority:  serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
+			Capability: serviceauthz.CapabilityDataWrite,
+			Fence:      fence,
+			Command:    cmd,
+		}
+		_, errs[0] = mux.RoundTrip(context.Background(), req)
+	}()
+
+	select {
+	case <-fc.firstEnter:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader did not enter first Write")
+	}
+
+	// Callers 1..7 append into pending.buf while leader is flushing Write #1.
+	for i := 1; i < callers; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			var req *ReplicatedRequest
+			if i%2 == 1 {
+				req = &ReplicatedRequest{
+					Operation:  ReplicatedPropose,
+					Authority:  serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
+					Capability: serviceauthz.CapabilityDataWrite,
+					Fence:      fence,
+					Command:    cmd,
+				}
+			} else {
+				req = testMuxPointReadRequest(state, []byte(fmt.Sprintf("k-%d", i)))
+			}
+			_, errs[i] = mux.RoundTrip(context.Background(), req)
+		}()
+	}
+
+	// Wait until all 7 followers have appended their frames into pending.buf.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mux.writer.mu.Lock()
+		pendingLen := len(mux.writer.pending.buf)
+		mux.writer.mu.Unlock()
+		if pendingLen > 0 && mux.inFlight.Load() == callers {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("followers did not queue frames (inFlight=%d pendingLen=%d)", mux.inFlight.Load(), pendingLen)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release Write #1; Write #2 (the coalesced batch of followers) fails!
+	close(fc.release1st)
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("callers hung after mid-batch write failure")
+	}
+
+	for i := 0; i < callers; i++ {
+		if errs[i] == nil {
+			t.Fatalf("caller %d got nil error, want failure", i)
+		}
+		if i == 0 || i%2 == 1 {
+			var unknown *raftservice.UnknownOutcomeError
+			if !errors.As(errs[i], &unknown) {
+				t.Fatalf("propose caller %d error = %T (%v), want *raftservice.UnknownOutcomeError", i, errs[i], errs[i])
+			}
+		}
+	}
+}
+
+func TestReplicatedMuxEncodeErrorPreservesConn(t *testing.T) {
+	state := testReplicatedServingState()
+	owner := &muxTestOwner{state: state}
+	addr, _, cleanup := startMuxTestServer(t, owner)
+	defer cleanup()
+
+	raw, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux, err := NewReplicatedMuxConn(raw, ReplicatedMuxOptions{MaxInFlight: 8})
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	defer mux.Close()
+
+	// Send an invalid ReplicatedPropose (empty Command fails pre-write encoding).
+	fence := testMuxPointReadRequest(state, []byte("k")).Fence
+	badPropose := &ReplicatedRequest{
+		Operation:  ReplicatedPropose,
+		Authority:  serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
+		Capability: serviceauthz.CapabilityDataWrite,
+		Fence:      fence,
+		Command:    nil, // invalid
+	}
+	_, badErr := mux.RoundTrip(context.Background(), badPropose)
+	if badErr == nil {
+		t.Fatal("expected encoding error for invalid ReplicatedPropose")
+	}
+	var unknown *raftservice.UnknownOutcomeError
+	if errors.As(badErr, &unknown) {
+		t.Fatalf("pre-write encode error must not be wrapped as UnknownOutcomeError: %v", badErr)
+	}
+	if mux.Closed() {
+		t.Fatal("pre-write encode error must not close the mux connection")
+	}
+
+	// Subsequent valid request on the same connection must succeed.
+	resp, okErr := mux.RoundTrip(context.Background(), testMuxPointReadRequest(state, []byte("after-bad")))
+	if okErr != nil || !bytes.Equal(resp.Value, []byte("val:after-bad")) {
+		t.Fatalf("subsequent RoundTrip after encode error failed: resp=%+v err=%v", resp, okErr)
+	}
+}
+
 func BenchmarkReplicatedPointReadLegacyVsMux(b *testing.B) {
 	state := testReplicatedServingState()
 	req := testMuxPointReadRequest(state, []byte("point-key"))

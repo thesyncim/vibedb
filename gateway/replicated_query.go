@@ -28,6 +28,8 @@ type replicatedSQLAttempt struct {
 	snapshot         *Snapshot
 	skipObservations bool
 	directTarget     *shardservice.DirectSQLTarget
+	endpoints        [ServingReplicaCount]ReplicatedEndpoint
+	result           Result
 	mu               sync.Mutex
 	observations     []ReplicatedGroupReadObservation
 }
@@ -59,8 +61,14 @@ func (transport *ReplicatedSQLTransport) DoTyped(ctx context.Context, _ string, 
 	if !ok {
 		return nil, nil, ErrNoCatalog
 	}
-	var endpoints [ServingReplicaCount]ReplicatedEndpoint
-	route, ok := attempt.snapshot.ResolveReplicatedRoute(req.Distribution, req.Shard, endpoints[:0])
+	var epSlice []ReplicatedEndpoint
+	if attempt.directTarget != nil {
+		epSlice = attempt.endpoints[:0]
+	} else {
+		var endpoints [ServingReplicaCount]ReplicatedEndpoint
+		epSlice = endpoints[:0]
+	}
+	route, ok := attempt.snapshot.ResolveReplicatedRoute(req.Distribution, req.Shard, epSlice)
 	if !ok || route.AllocationGeneration != uint64(req.AllocationGeneration) ||
 		route.Command.RoutingVersion != uint64(req.RoutingVersion) || route.Command.OwnershipEpoch != uint64(req.OwnershipEpoch) {
 		return nil, nil, ErrStaleGeneration
