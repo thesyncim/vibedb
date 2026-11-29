@@ -19,7 +19,7 @@ func TestAuthenticatedReplicatedDiscoveryRebindsRestartButOperationsRemainExact(
 	client, _ := testPooledClient(t, endpoint, func(server net.Conn) {
 		defer server.Close()
 		for {
-			request, err := shardservice.DecodeReplicatedRequest(server)
+			streamID, request, err := shardservice.DecodeReplicatedMuxRequest(server)
 			if err != nil {
 				return
 			}
@@ -27,7 +27,7 @@ func TestAuthenticatedReplicatedDiscoveryRebindsRestartButOperationsRemainExact(
 				t.Error("probe lost authenticated observer authority")
 				return
 			}
-			if err := shardservice.EncodeReplicatedResponse(server, &shardservice.ReplicatedResponse{
+			if err := shardservice.EncodeReplicatedMuxResponse(server, streamID, &shardservice.ReplicatedResponse{
 				Kind: shardservice.ReplicatedHandshake, HasState: true, State: state,
 			}); err != nil {
 				return

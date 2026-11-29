@@ -945,3 +945,20 @@ func decodeReplicatedMuxCompactResponsePayload(
 	}
 	return flags, response, nil
 }
+
+// DecodeReplicatedMuxRequest decodes a single full multiplexed replicated
+// request frame and returns its stream ID and request.
+func DecodeReplicatedMuxRequest(r io.Reader) (uint32, *ReplicatedRequest, error) {
+	decoded, _, _, _, err := decodeReplicatedMuxRequestInto(r, nil, nil, nil, false)
+	if err != nil {
+		return 0, nil, err
+	}
+	return decoded.streamID, decoded.request, nil
+}
+
+// EncodeReplicatedMuxResponse encodes a single multiplexed replicated response
+// frame with OK status and zero flags for the given stream ID.
+func EncodeReplicatedMuxResponse(w io.Writer, streamID uint32, resp *ReplicatedResponse) error {
+	var enc FrameEncoder
+	return enc.EncodeReplicatedMuxResponse(w, streamID, muxStatusOK, 0, resp)
+}

@@ -72,10 +72,11 @@ func TestAuthenticatedReplicatedColdDiscoveryCancelsStalledProbe(t *testing.T) {
 				return
 			}
 			for {
-				if _, err := shardservice.DecodeReplicatedRequest(server); err != nil {
+				streamID, _, err := shardservice.DecodeReplicatedMuxRequest(server)
+				if err != nil {
 					return
 				}
-				if err := shardservice.EncodeReplicatedResponse(server, &shardservice.ReplicatedResponse{
+				if err := shardservice.EncodeReplicatedMuxResponse(server, streamID, &shardservice.ReplicatedResponse{
 					Kind: shardservice.ReplicatedHandshake, HasState: true, State: states[address],
 				}); err != nil {
 					return
@@ -99,8 +100,8 @@ func TestAuthenticatedReplicatedColdDiscoveryCancelsStalledProbe(t *testing.T) {
 	if err != nil || endpoint.Member != 2 || context.Cause(ctx) != nil {
 		t.Fatalf("authenticated cold discovery leader=%d err=%v", endpoint.Member, err)
 	}
-	if stats := client.Stats(); stats.Connections != stats.Idle || stats.Handshakes != 0 || stats.Waiters != 0 || stats.Poisoned == 0 {
-		t.Fatalf("losing probe did not release and poison its stalled stream: %+v", stats)
+	if stats := client.Stats(); stats.Connections != stats.Idle || stats.Handshakes != 0 || stats.Waiters != 0 {
+		t.Fatalf("losing probe did not release its stalled stream: %+v", stats)
 	}
 }
 

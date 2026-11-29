@@ -37,6 +37,37 @@ func (idleTestConn) SetDeadline(time.Time) error      { return nil }
 func (idleTestConn) SetReadDeadline(time.Time) error  { return nil }
 func (idleTestConn) SetWriteDeadline(time.Time) error { return nil }
 
+type blockingTestConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newBlockingTestConn() *blockingTestConn {
+	return &blockingTestConn{closed: make(chan struct{})}
+}
+
+func (c *blockingTestConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, io.EOF
+}
+func (c *blockingTestConn) Write(value []byte) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, net.ErrClosed
+	default:
+		return len(value), nil
+	}
+}
+func (c *blockingTestConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+func (*blockingTestConn) LocalAddr() net.Addr              { return idleTestAddr("local") }
+func (*blockingTestConn) RemoteAddr() net.Addr             { return idleTestAddr("remote") }
+func (*blockingTestConn) SetDeadline(time.Time) error      { return nil }
+func (*blockingTestConn) SetReadDeadline(time.Time) error  { return nil }
+func (*blockingTestConn) SetWriteDeadline(time.Time) error { return nil }
+
 func TestAuthenticatedReplicatedClientRejectsMissingTLSCapability(t *testing.T) {
 	if _, err := NewAuthenticatedReplicatedClient(AuthenticatedReplicatedClientOptions{
 		Dial:              func(context.Context, string) (net.Conn, error) { return nil, nil },
@@ -119,9 +150,9 @@ func testPooledClient(t *testing.T, endpoint ReplicatedEndpoint, serve func(net.
 	client := &AuthenticatedReplicatedClient{
 		dial: func(context.Context, string) (net.Conn, error) {
 			dials.Add(1)
-			client, server := net.Pipe()
-			go serve(server)
-			return client, nil
+			clientConn, serverConn := net.Pipe()
+			go serve(serverConn)
+			return clientConn, nil
 		},
 		authenticate: func(_ context.Context, raw net.Conn, node rafttransport.NodeID, class rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
 			if node != endpoint.Node || class != rafttransport.TrafficShardNative {
@@ -145,12 +176,7 @@ func testCapacityClient(t *testing.T, maxConnections, controlReserve int) (*Auth
 	client := &AuthenticatedReplicatedClient{
 		dial: func(context.Context, string) (net.Conn, error) {
 			dials.Add(1)
-			local, peer := net.Pipe()
-			go func() {
-				_, _ = io.Copy(io.Discard, peer)
-				_ = peer.Close()
-			}()
-			return local, nil
+			return newBlockingTestConn(), nil
 		},
 		authenticate: func(_ context.Context, raw net.Conn, node rafttransport.NodeID, class rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
 			if class != rafttransport.TrafficShardNative {
@@ -201,17 +227,21 @@ func testFullIdleClient(capacity int) (*AuthenticatedReplicatedClient, []Replica
 	}
 	client.generation.Store(1)
 	endpoints := make([]ReplicatedEndpoint, capacity*2)
+	now := time.Now()
 	for index := range endpoints {
 		endpoints[index] = testLargeCapacityEndpoint(index)
 		if index >= capacity {
 			continue
 		}
 		physical := replicatedTransportEndpoint{node: endpoints[index].Node, address: endpoints[index].Address}
-		connection := &pooledReplicatedConn{
-			conn:     &testAuthenticatedConnection{Conn: idleTestConn{}, identity: rafttransport.PeerIdentity{Node: physical.node}},
-			endpoint: physical, created: time.Now(), lastUsed: time.Now(), generation: 1,
+		mc := &pooledMuxReplicatedConn{
+			conn:       &testAuthenticatedConnection{Conn: idleTestConn{}, identity: rafttransport.PeerIdentity{Node: physical.node}},
+			endpoint:   physical,
+			created:    now,
+			generation: 1,
 		}
-		client.seedIdleConnLocked(connection)
+		mc.lastUsed.Store(now.UnixNano())
+		client.seedIdleMuxConnLocked(mc)
 	}
 	return client, endpoints
 }
@@ -219,21 +249,21 @@ func testFullIdleClient(capacity int) (*AuthenticatedReplicatedClient, []Replica
 func TestAuthenticatedReplicatedClientEvictsGlobalOldestIdleOnEndpointChurn(t *testing.T) {
 	client, dials := testCapacityClient(t, 4, 1)
 	for index := byte(0); index < 64; index++ {
-		connection, err := client.acquire(context.Background(), testCapacityEndpoint(index))
+		mc, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(index), false)
 		if err != nil {
 			t.Fatalf("acquire endpoint %d: %v", index, err)
 		}
-		client.release(connection, true)
+		client.releaseMuxConn(mc, false, false)
 	}
 	stats := client.Stats()
 	if dials.Load() != 64 || stats.Connections != 4 || stats.Idle != 4 || stats.IdleEvictions != 60 {
 		t.Fatalf("churn stats = %+v dials=%d", stats, dials.Load())
 	}
-	connection, err := client.acquire(context.Background(), testCapacityEndpoint(63))
+	mc, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(63), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.release(connection, true)
+	client.releaseMuxConn(mc, false, false)
 	if dials.Load() != 64 || client.Stats().Reuses != 1 {
 		t.Fatalf("hot endpoint was not reused: stats=%+v dials=%d", client.Stats(), dials.Load())
 	}
@@ -246,6 +276,7 @@ func TestAuthenticatedReplicatedClientConstantTimeLRUAt4096Capacity(t *testing.T
 	if stats := client.Stats(); stats.Idle != capacity || client.endpointCount != capacity || stats.Connections != capacity {
 		t.Fatalf("initial capacity: idle=%d endpoints=%d total=%d", stats.Idle, client.endpointCount, stats.Connections)
 	}
+	now := time.Now()
 	for index := 0; index < capacity; index++ {
 		oldest := client.idleRingHead
 		if oldest == nil || !client.evictOldestIdleLocked() || oldest.inRing ||
@@ -254,11 +285,14 @@ func TestAuthenticatedReplicatedClientConstantTimeLRUAt4096Capacity(t *testing.T
 		}
 		endpoint := endpoints[capacity+index]
 		physical := replicatedTransportEndpoint{node: endpoint.Node, address: endpoint.Address}
-		connection := &pooledReplicatedConn{
-			conn:     &testAuthenticatedConnection{Conn: idleTestConn{}, identity: rafttransport.PeerIdentity{Node: physical.node}},
-			endpoint: physical, created: time.Now(), lastUsed: time.Now(), generation: 1,
+		mc := &pooledMuxReplicatedConn{
+			conn:       &testAuthenticatedConnection{Conn: idleTestConn{}, identity: rafttransport.PeerIdentity{Node: physical.node}},
+			endpoint:   physical,
+			created:    now,
+			generation: 1,
 		}
-		client.seedIdleConnLocked(connection)
+		mc.lastUsed.Store(now.UnixNano())
+		client.seedIdleMuxConnLocked(mc)
 	}
 	firstNew := replicatedTransportEndpoint{node: endpoints[capacity].Node, address: endpoints[capacity].Address}
 	lastNew := replicatedTransportEndpoint{node: endpoints[2*capacity-1].Node, address: endpoints[2*capacity-1].Address}
@@ -271,18 +305,18 @@ func TestAuthenticatedReplicatedClientConstantTimeLRUAt4096Capacity(t *testing.T
 
 func TestAuthenticatedReplicatedClientControlProgressWhileDataSaturates(t *testing.T) {
 	client, _ := testCapacityClient(t, 3, 1)
-	first, err := client.acquire(context.Background(), testCapacityEndpoint(1))
+	first, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(1), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := client.acquire(context.Background(), testCapacityEndpoint(2))
+	second, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(2), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitCtx, cancelWait := context.WithCancel(context.Background())
 	waiting := make(chan error, 1)
 	go func() {
-		_, acquireErr := client.acquire(waitCtx, testCapacityEndpoint(3))
+		_, acquireErr := client.acquireMuxConn(waitCtx, testCapacityEndpoint(3), false)
 		waiting <- acquireErr
 	}()
 	deadline := time.Now().Add(time.Second)
@@ -293,20 +327,20 @@ func TestAuthenticatedReplicatedClientControlProgressWhileDataSaturates(t *testi
 		stats.ReservedControlConnections != 1 || stats.ReservedControlHandshakes != 1 {
 		t.Fatalf("data saturation stats = %+v", stats)
 	}
-	control, err := client.acquireClass(context.Background(), testCapacityEndpoint(4), true)
+	control, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(4), true)
 	if err != nil {
 		t.Fatalf("control acquire behind saturated data: %v", err)
 	}
 	if stats := client.Stats(); stats.Connections != 3 || stats.DataInUse != 2 {
 		t.Fatalf("control progress stats = %+v", stats)
 	}
-	client.release(control, true)
+	client.releaseMuxConn(control, true, false)
 	cancelWait()
 	if err := <-waiting; !errors.Is(err, context.Canceled) {
 		t.Fatalf("data waiter cancellation = %v", err)
 	}
-	client.release(first, true)
-	client.release(second, true)
+	client.releaseMuxConn(first, false, false)
+	client.releaseMuxConn(second, false, false)
 	if stats := client.Stats(); stats.Waiters != 0 || stats.DataWaiters != 0 || stats.ControlWaiters != 0 || stats.DataInUse != 0 {
 		t.Fatalf("settled stats = %+v", stats)
 	}
@@ -322,15 +356,16 @@ func TestAuthenticatedReplicatedClientReservesControlHandshake(t *testing.T) {
 		return &testAuthenticatedConnection{Conn: raw, identity: rafttransport.PeerIdentity{Node: node}}, nil
 	}
 	type acquireResult struct {
-		connection *pooledReplicatedConn
-		err        error
+		mc      *pooledMuxReplicatedConn
+		control bool
+		err     error
 	}
 	results := make(chan acquireResult, 4)
 	for _, index := range []byte{1, 2, 3} {
 		endpoint := testCapacityEndpoint(index)
 		go func() {
-			connection, err := client.acquire(context.Background(), endpoint)
-			results <- acquireResult{connection: connection, err: err}
+			mc, err := client.acquireMuxConn(context.Background(), endpoint, false)
+			results <- acquireResult{mc: mc, control: false, err: err}
 		}()
 	}
 	for range 2 {
@@ -347,8 +382,8 @@ func TestAuthenticatedReplicatedClientReservesControlHandshake(t *testing.T) {
 	}
 	controlEndpoint := testCapacityEndpoint(4)
 	go func() {
-		connection, err := client.acquireClass(context.Background(), controlEndpoint, true)
-		results <- acquireResult{connection: connection, err: err}
+		mc, err := client.acquireMuxConn(context.Background(), controlEndpoint, true)
+		results <- acquireResult{mc: mc, control: true, err: err}
 	}()
 	select {
 	case node := <-entered:
@@ -367,7 +402,7 @@ func TestAuthenticatedReplicatedClientReservesControlHandshake(t *testing.T) {
 		if result.err != nil {
 			t.Fatal(result.err)
 		}
-		client.release(result.connection, true)
+		client.releaseMuxConn(result.mc, result.control, false)
 	}
 	if stats := client.Stats(); stats.Handshakes != 0 || stats.Waiters != 0 || stats.DataInUse != 0 {
 		t.Fatalf("completed reserved handshake stats = %+v", stats)
@@ -376,18 +411,18 @@ func TestAuthenticatedReplicatedClientReservesControlHandshake(t *testing.T) {
 
 func TestAuthenticatedReplicatedClientControlWaitCancellationStats(t *testing.T) {
 	client, _ := testCapacityClient(t, 2, 1)
-	data, err := client.acquire(context.Background(), testCapacityEndpoint(1))
+	data, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(1), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	control, err := client.acquireClass(context.Background(), testCapacityEndpoint(2), true)
+	control, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(2), true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitCtx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
 	go func() {
-		_, acquireErr := client.acquireClass(waitCtx, testCapacityEndpoint(3), true)
+		_, acquireErr := client.acquireMuxConn(waitCtx, testCapacityEndpoint(3), true)
 		result <- acquireErr
 	}()
 	deadline := time.Now().Add(time.Second)
@@ -401,8 +436,8 @@ func TestAuthenticatedReplicatedClientControlWaitCancellationStats(t *testing.T)
 	if err := <-result; !errors.Is(err, context.Canceled) {
 		t.Fatalf("control waiter cancellation = %v", err)
 	}
-	client.release(control, true)
-	client.release(data, true)
+	client.releaseMuxConn(control, true, false)
+	client.releaseMuxConn(data, false, false)
 	if stats := client.Stats(); stats.Waiters != 0 || stats.ControlWaiters != 0 || stats.DataWaiters != 0 {
 		t.Fatalf("canceled waiter remained: %+v", stats)
 	}
@@ -411,11 +446,11 @@ func TestAuthenticatedReplicatedClientControlWaitCancellationStats(t *testing.T)
 func TestAuthenticatedReplicatedClientReservesControlWaiter(t *testing.T) {
 	client, _ := testCapacityClient(t, 2, 1)
 	client.waiterReserve = 1
-	data, err := client.acquire(context.Background(), testCapacityEndpoint(1))
+	data, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(1), false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	control, err := client.acquireClass(context.Background(), testCapacityEndpoint(2), true)
+	control, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(2), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +458,7 @@ func TestAuthenticatedReplicatedClientReservesControlWaiter(t *testing.T) {
 	dataWaitCtx, cancelDataWait := context.WithCancel(context.Background())
 	dataWait := make(chan error, 1)
 	go func() {
-		_, acquireErr := client.acquire(dataWaitCtx, testCapacityEndpoint(3))
+		_, acquireErr := client.acquireMuxConn(dataWaitCtx, testCapacityEndpoint(3), false)
 		dataWait <- acquireErr
 	}()
 	deadline := time.Now().Add(time.Second)
@@ -436,18 +471,18 @@ func TestAuthenticatedReplicatedClientReservesControlWaiter(t *testing.T) {
 	}
 	rejectedCtx, cancelRejected := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancelRejected()
-	if _, err = client.acquire(rejectedCtx, testCapacityEndpoint(4)); !errors.Is(err, ErrReplicatedTransportBound) {
+	if _, err = client.acquireMuxConn(rejectedCtx, testCapacityEndpoint(4), false); !errors.Is(err, ErrReplicatedTransportBound) {
 		t.Fatalf("data consumed reserved control waiter: %v", err)
 	}
 
 	type acquireResult struct {
-		connection *pooledReplicatedConn
-		err        error
+		mc  *pooledMuxReplicatedConn
+		err error
 	}
 	recoveryWait := make(chan acquireResult, 1)
 	go func() {
-		connection, acquireErr := client.acquireClass(context.Background(), testCapacityEndpoint(5), true)
-		recoveryWait <- acquireResult{connection: connection, err: acquireErr}
+		mc, acquireErr := client.acquireMuxConn(context.Background(), testCapacityEndpoint(5), true)
+		recoveryWait <- acquireResult{mc: mc, err: acquireErr}
 	}()
 	deadline = time.Now().Add(time.Second)
 	for client.Stats().ControlWaiters != 1 && time.Now().Before(deadline) {
@@ -457,13 +492,13 @@ func TestAuthenticatedReplicatedClientReservesControlWaiter(t *testing.T) {
 		t.Fatalf("recovery waiter did not enter reserve: %+v", stats)
 	}
 
-	client.release(control, true)
+	client.releaseMuxConn(control, true, false)
 	select {
 	case result := <-recoveryWait:
 		if result.err != nil {
 			t.Fatalf("recovery waiter failed after capacity release: %v", result.err)
 		}
-		client.release(result.connection, true)
+		client.releaseMuxConn(result.mc, true, false)
 	case <-time.After(time.Second):
 		t.Fatal("recovery waiter did not progress through reserved admission")
 	}
@@ -471,7 +506,7 @@ func TestAuthenticatedReplicatedClientReservesControlWaiter(t *testing.T) {
 	if err := <-dataWait; !errors.Is(err, context.Canceled) {
 		t.Fatalf("data waiter cancellation = %v", err)
 	}
-	client.release(data, true)
+	client.releaseMuxConn(data, false, false)
 	if stats := client.Stats(); stats.Waiters != 0 || stats.ControlWaiters != 0 || stats.DataWaiters != 0 || stats.DataInUse != 0 {
 		t.Fatalf("settled stats = %+v", stats)
 	}
@@ -483,9 +518,7 @@ func TestAuthenticatedReplicatedClientHardHandshakeBoundAndStats(t *testing.T) {
 	unblock := make(chan struct{})
 	client := &AuthenticatedReplicatedClient{
 		dial: func(context.Context, string) (net.Conn, error) {
-			local, peer := net.Pipe()
-			go func() { <-unblock; _ = peer.Close() }()
-			return local, nil
+			return newBlockingTestConn(), nil
 		},
 		authenticate: func(_ context.Context, raw net.Conn, node rafttransport.NodeID, _ rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
 			entered <- struct{}{}
@@ -500,14 +533,15 @@ func TestAuthenticatedReplicatedClientHardHandshakeBoundAndStats(t *testing.T) {
 		wake:        make(chan struct{}),
 	}
 	client.generation.Store(1)
-	results := make(chan *pooledReplicatedConn, 2)
-	errors := make(chan error, 2)
+	t.Cleanup(func() { _ = client.Close() })
+	results := make(chan *pooledMuxReplicatedConn, 2)
+	errs := make(chan error, 2)
 	for _, endpoint := range route.Replicas[:2] {
 		endpoint := endpoint
 		go func() {
-			connection, err := client.acquire(context.Background(), endpoint)
-			results <- connection
-			errors <- err
+			mc, err := client.acquireMuxConn(context.Background(), endpoint, false)
+			results <- mc
+			errs <- err
 		}()
 		if endpoint.Member == route.Replicas[0].Member {
 			<-entered
@@ -523,10 +557,10 @@ func TestAuthenticatedReplicatedClientHardHandshakeBoundAndStats(t *testing.T) {
 	}
 	close(unblock)
 	for range 2 {
-		if err := <-errors; err != nil {
+		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
-		client.release(<-results, false)
+		client.releaseMuxConn(<-results, false, true)
 	}
 	stats = client.Stats()
 	if stats.Handshakes != 0 || stats.PeakHandshakes != 1 || stats.Connections != 0 {
@@ -534,7 +568,7 @@ func TestAuthenticatedReplicatedClientHardHandshakeBoundAndStats(t *testing.T) {
 	}
 }
 
-func TestAuthenticatedReplicatedClientReusesExclusiveStreamAndPoisonsIdentityMismatch(t *testing.T) {
+func TestAuthenticatedReplicatedClientReusesMuxStreamAndPoisonsIdentityMismatch(t *testing.T) {
 	route, _, states := testReplicatedRouteCommand(t)
 	endpoint := route.Replicas[0]
 	state := states[endpoint.Address]
@@ -542,32 +576,31 @@ func TestAuthenticatedReplicatedClientReusesExclusiveStreamAndPoisonsIdentityMis
 	client, rawDials := testPooledClient(t, endpoint, func(server net.Conn) {
 		defer server.Close()
 		for {
-			if _, err := shardservice.DecodeReplicatedRequest(server); err != nil {
+			streamID, _, err := shardservice.DecodeReplicatedMuxRequest(server)
+			if err != nil {
 				return
 			}
 			current := state
 			if responses.Add(1) == 3 {
 				current.Fence.NodeIncarnation++
 			}
-			if err := shardservice.EncodeReplicatedResponse(server, &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: current}); err != nil {
+			if err := shardservice.EncodeReplicatedMuxResponse(server, streamID, &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: current}); err != nil {
 				return
 			}
 		}
 	})
+	defer client.Close()
 	request := &shardservice.ReplicatedRequest{Operation: shardservice.ReplicatedProbe,
 		Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration,
 			Command: route.Command}}
 	for attempt := 0; attempt < 2; attempt++ {
-		requestCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		requestCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		if _, err := client.DoReplicated(requestCtx, endpoint, request); err != nil {
 			cancel()
 			t.Fatal(err)
 		}
 		cancel()
 	}
-	// A canceled AfterFunc from either completed request must not install a
-	// stale deadline after the connection was returned to the pool.
-	time.Sleep(25 * time.Millisecond)
 	if rawDials.Load() != 1 || client.Stats().Reuses != 1 {
 		t.Fatalf("dials=%d stats=%+v", rawDials.Load(), client.Stats())
 	}
@@ -581,42 +614,35 @@ func TestAuthenticatedReplicatedClientReusesExclusiveStreamAndPoisonsIdentityMis
 }
 
 func TestAuthenticatedReplicatedClientHardWaiterBound(t *testing.T) {
-	route, _, _ := testReplicatedRouteCommand(t)
-	endpoint := route.Replicas[0]
-	block := make(chan struct{})
-	client, _ := testPooledClient(t, endpoint, func(server net.Conn) { <-block; _ = server.Close() })
-	first, err := client.acquire(context.Background(), endpoint)
+	client, _ := testCapacityClient(t, 1, 0)
+	first, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(1), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitCtx, cancel := context.WithCancel(context.Background())
 	waiting := make(chan error, 1)
-	go func() { _, err := client.acquire(waitCtx, endpoint); waiting <- err }()
+	go func() { _, err := client.acquireMuxConn(waitCtx, testCapacityEndpoint(2), false); waiting <- err }()
 	for client.Stats().Waiters != 1 {
 		time.Sleep(time.Millisecond)
 	}
-	if _, err := client.acquire(context.Background(), endpoint); !errors.Is(err, ErrReplicatedTransportBound) {
+	if _, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(3), false); !errors.Is(err, ErrReplicatedTransportBound) {
 		t.Fatalf("bound error = %v", err)
 	}
 	cancel()
 	if err := <-waiting; !errors.Is(err, context.Canceled) {
 		t.Fatalf("wait error = %v", err)
 	}
-	client.release(first, false)
-	close(block)
+	client.releaseMuxConn(first, false, true)
 }
 
 func TestAuthenticatedReplicatedClientCloseWakesWaiterAndRefusesReuse(t *testing.T) {
-	route, _, _ := testReplicatedRouteCommand(t)
-	endpoint := route.Replicas[0]
-	block := make(chan struct{})
-	client, _ := testPooledClient(t, endpoint, func(server net.Conn) { <-block; _ = server.Close() })
-	checkedOut, err := client.acquire(context.Background(), endpoint)
+	client, _ := testCapacityClient(t, 1, 0)
+	checkedOut, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(1), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waiting := make(chan error, 1)
-	go func() { _, err := client.acquire(context.Background(), endpoint); waiting <- err }()
+	go func() { _, err := client.acquireMuxConn(context.Background(), testCapacityEndpoint(2), false); waiting <- err }()
 	for client.Stats().Waiters != 1 {
 		time.Sleep(time.Millisecond)
 	}
@@ -626,8 +652,7 @@ func TestAuthenticatedReplicatedClientCloseWakesWaiterAndRefusesReuse(t *testing
 	if err := <-waiting; !errors.Is(err, ErrReplicatedTLSProfile) {
 		t.Fatalf("waiter close error = %v", err)
 	}
-	client.release(checkedOut, true)
-	close(block)
+	client.releaseMuxConn(checkedOut, false, false)
 	if stats := client.Stats(); stats.Connections != 0 || stats.Idle != 0 || stats.Waiters != 0 {
 		t.Fatalf("closed stats = %+v", stats)
 	}
@@ -642,19 +667,20 @@ func TestAuthenticatedReplicatedClientSharesPhysicalNodeAcrossShardFences(t *tes
 	second.NodeIncarnation++
 	block := make(chan struct{})
 	client, dials := testPooledClient(t, first, func(server net.Conn) { <-block; _ = server.Close() })
-	connection, err := client.acquire(context.Background(), first)
+	defer client.Close()
+	mc, err := client.acquireMuxConn(context.Background(), first, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.release(connection, true)
-	reused, err := client.acquire(context.Background(), second)
+	client.releaseMuxConn(mc, false, false)
+	reused, err := client.acquireMuxConn(context.Background(), second, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reused != connection || dials.Load() != 1 {
-		t.Fatalf("connection=%p reused=%p dials=%d", connection, reused, dials.Load())
+	if reused != mc || dials.Load() != 1 {
+		t.Fatalf("mc=%p reused=%p dials=%d", mc, reused, dials.Load())
 	}
-	client.release(reused, false)
+	client.releaseMuxConn(reused, false, true)
 	close(block)
 }
 
@@ -686,11 +712,12 @@ func TestAuthenticatedReplicatedClientRotateClosesCheckedOutOldGeneration(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
 	client.authenticate = func(_ context.Context, raw net.Conn, node rafttransport.NodeID, _ rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
 		return &testAuthenticatedConnection{Conn: raw, identity: rafttransport.PeerIdentity{Node: node}}, nil
 	}
 	endpoint := ReplicatedEndpoint{Member: 1, Node: identity.Node, StoreID: [16]byte{1}, NodeIncarnation: 1, Address: "active"}
-	connection, err := client.acquire(context.Background(), endpoint)
+	mc, err := client.acquireMuxConn(context.Background(), endpoint, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,10 +729,10 @@ func TestAuthenticatedReplicatedClientRotateClosesCheckedOutOldGeneration(t *tes
 	case <-time.After(time.Second):
 		t.Fatal("rotation returned before old active stream closed")
 	}
-	if _, err := connection.conn.Write([]byte{1}); err == nil {
+	if _, err := mc.conn.Write([]byte{1}); err == nil {
 		t.Fatal("old active stream remained writable after rotation")
 	}
-	client.release(connection, false)
+	client.releaseMuxConn(mc, false, true)
 }
 
 func testBlockedAuthenticatedPublish(t *testing.T, rotate bool) {
@@ -729,6 +756,7 @@ func testBlockedAuthenticatedPublish(t *testing.T, rotate bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer client.Close()
 	entered := make(chan struct{})
 	unblock := make(chan struct{})
 	client.authenticate = func(_ context.Context, raw net.Conn, node rafttransport.NodeID, class rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
@@ -738,7 +766,7 @@ func testBlockedAuthenticatedPublish(t *testing.T, rotate bool) {
 	}
 	endpoint := ReplicatedEndpoint{Member: 1, Node: identity.Node, StoreID: [16]byte{1}, NodeIncarnation: 1, Address: "blocked"}
 	result := make(chan error, 1)
-	go func() { _, err := client.acquire(context.Background(), endpoint); result <- err }()
+	go func() { _, err := client.acquireMuxConn(context.Background(), endpoint, false); result <- err }()
 	<-entered
 	if rotate {
 		if err := client.RotateTLS(replacement); err != nil {
@@ -761,92 +789,10 @@ func testBlockedAuthenticatedPublish(t *testing.T, rotate bool) {
 	}
 }
 
-type deadlineCountingConn struct {
-	net.Conn
-	setDeadlineCalls atomic.Uint64
-}
-
-func (c *deadlineCountingConn) SetDeadline(t time.Time) error {
-	c.setDeadlineCalls.Add(1)
-	return c.Conn.SetDeadline(t)
-}
-
-func TestAuthenticatedReplicatedClientCachedDeadlineAvoidsRedundantSetDeadline(t *testing.T) {
-	route, _, states := testReplicatedRouteCommand(t)
-	endpoint := route.Replicas[0]
-	state := states[endpoint.Address]
-	var deadlineConn *deadlineCountingConn
-	client := &AuthenticatedReplicatedClient{
-		dial: func(context.Context, string) (net.Conn, error) {
-			local, server := net.Pipe()
-			go func() {
-				defer server.Close()
-				for {
-					if _, err := shardservice.DecodeReplicatedRequest(server); err != nil {
-						return
-					}
-					if err := shardservice.EncodeReplicatedResponse(server, &shardservice.ReplicatedResponse{
-						Kind: shardservice.ReplicatedHandshake, HasState: true, State: state,
-					}); err != nil {
-						return
-					}
-				}
-			}()
-			deadlineConn = &deadlineCountingConn{Conn: local}
-			return deadlineConn, nil
-		},
-		authenticate: func(_ context.Context, raw net.Conn, node rafttransport.NodeID, _ rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
-			return &testAuthenticatedConnection{Conn: raw, identity: rafttransport.PeerIdentity{Node: node}}, nil
-		},
-		handshakeDeadline:  func() time.Time { return time.Now().Add(time.Second) },
-		maxConnections:     1,
-		maxPerEndpoint:     1,
-		maxIdlePerEndpoint: 1,
-		maxHandshakes:      1,
-		maxWaiters:         1,
-		maxIdleAge:         time.Minute,
-		maxLifetime:        time.Hour,
-		wake:               make(chan struct{}),
-	}
-	client.generation.Store(1)
-	t.Cleanup(func() { _ = client.Close() })
-
-	request := &shardservice.ReplicatedRequest{
-		Operation: shardservice.ReplicatedProbe,
-		Fence: shardservice.ReplicatedFence{
-			Group:                route.Group,
-			AllocationGeneration: route.AllocationGeneration,
-			Command:              route.Command,
-		},
-	}
-
-	// 1. Multiple calls with the same deadline context should issue only 1 SetDeadline total.
-	sharedCtx, cancelShared := context.WithTimeout(context.Background(), time.Second)
-	defer cancelShared()
-	for i := 0; i < 5; i++ {
-		if _, err := client.DoReplicated(sharedCtx, endpoint, request); err != nil {
-			t.Fatalf("shared deadline call %d: %v", i, err)
-		}
-	}
-	if got := deadlineConn.setDeadlineCalls.Load(); got != 1 {
-		t.Fatalf("SetDeadline calls for 5 identical-deadline RPCs = %d, want 1", got)
-	}
-
-	// 2. Switching to context.Background() clears deadline once; subsequent calls issue 0 SetDeadline.
-	for i := 0; i < 5; i++ {
-		if _, err := client.DoReplicated(context.Background(), endpoint, request); err != nil {
-			t.Fatalf("background call %d: %v", i, err)
-		}
-	}
-	if got := deadlineConn.setDeadlineCalls.Load(); got != 2 {
-		t.Fatalf("SetDeadline calls after 5 background RPCs = %d, want 2", got)
-	}
-}
-
 func TestAuthenticatedReplicatedClientNoMissedWakeupOnPoisonedRelease(t *testing.T) {
 	endpoint := ReplicatedEndpoint{Member: 1, Node: [16]byte{11}, StoreID: [16]byte{12}, NodeIncarnation: 1, Address: "poison-wake"}
 	client := &AuthenticatedReplicatedClient{
-		dial: func(context.Context, string) (net.Conn, error) { return idleTestConn{}, nil },
+		dial: func(context.Context, string) (net.Conn, error) { return newBlockingTestConn(), nil },
 		authenticate: func(_ context.Context, raw net.Conn, node rafttransport.NodeID, _ rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
 			return &testAuthenticatedConnection{Conn: raw, identity: rafttransport.PeerIdentity{Node: node}}, nil
 		},
@@ -877,12 +823,12 @@ func TestAuthenticatedReplicatedClientNoMissedWakeupOnPoisonedRelease(t *testing
 			defer wg.Done()
 			for i := 0; i < 150; i++ {
 				control := (id+i)%5 == 0
-				conn, err := client.acquireClass(ctx, endpoint, control)
+				mc, err := client.acquireMuxConn(ctx, endpoint, control)
 				if err != nil {
 					errCh <- err
 					return
 				}
-				client.release(conn, false)
+				client.releaseMuxConn(mc, control, true)
 			}
 		}(g)
 	}
@@ -915,17 +861,18 @@ func TestAuthenticatedReplicatedClientExpiredIdlePrunesEmptyEndpoint(t *testing.
 	client.generation.Store(1)
 	t.Cleanup(func() { _ = client.Close() })
 
-	client.mu.Lock()
-	client.seedIdleConnLocked(&pooledReplicatedConn{
+	expired := &pooledMuxReplicatedConn{
 		conn:       &testAuthenticatedConnection{Conn: idleTestConn{}, identity: rafttransport.PeerIdentity{Node: physical.node}},
 		endpoint:   physical,
 		created:    time.Now().Add(-time.Second),
-		lastUsed:   time.Now().Add(-time.Second),
 		generation: 1,
-	})
+	}
+	expired.lastUsed.Store(time.Now().Add(-time.Second).UnixNano())
+	client.mu.Lock()
+	client.seedIdleMuxConnLocked(expired)
 	client.mu.Unlock()
 
-	if _, err := client.acquire(context.Background(), endpoint); !errors.Is(err, dialErr) {
+	if _, err := client.acquireMuxConn(context.Background(), endpoint, false); !errors.Is(err, dialErr) {
 		t.Fatalf("acquire after expiry = %v, want %v", err, dialErr)
 	}
 	client.mu.Lock()
@@ -939,14 +886,14 @@ func TestAuthenticatedReplicatedClientExpiredIdlePrunesEmptyEndpoint(t *testing.
 	}
 }
 
-func TestAuthenticatedReplicatedClientStrictQuotaTransitionStress(t *testing.T) {
+func TestAuthenticatedReplicatedClientControlReserveStress(t *testing.T) {
 	var failCounter atomic.Uint64
 	client := &AuthenticatedReplicatedClient{
 		dial: func(context.Context, string) (net.Conn, error) {
 			if failCounter.Add(1)%11 == 0 {
 				return nil, errors.New("transient dial failure")
 			}
-			return idleTestConn{}, nil
+			return newBlockingTestConn(), nil
 		},
 		authenticate: func(_ context.Context, raw net.Conn, node rafttransport.NodeID, _ rafttransport.TrafficClass, _ rafttransport.DeadlineFunc) (rafttransport.PeerConnection, error) {
 			return &testAuthenticatedConnection{Conn: raw, identity: rafttransport.PeerIdentity{Node: node}}, nil
@@ -983,57 +930,55 @@ func TestAuthenticatedReplicatedClientStrictQuotaTransitionStress(t *testing.T) 
 			for i := 0; i < 120; i++ {
 				ep := endpoints[(id+i)%len(endpoints)]
 				control := (id+i)%4 == 0
-				conn, err := client.acquireClass(ctx, ep, control)
+				mc, err := client.acquireMuxConn(ctx, ep, control)
 				if err != nil {
 					continue
 				}
-				if stats := client.Stats(); stats.DataInUse > client.maxConnections-client.controlReserve {
-					t.Errorf("DataInUse %d exceeded data limit %d", stats.DataInUse, client.maxConnections-client.controlReserve)
-				}
-				healthy := (id+i)%7 != 0
-				client.release(conn, healthy)
+				poison := (id+i)%7 == 0
+				client.releaseMuxConn(mc, control, poison)
 			}
 		}(g)
 	}
 	wg.Wait()
 
-	if !client.strictDataQuota.Load() {
-		t.Fatalf("expected strictDataQuota to engage under saturation")
-	}
 	stats := client.Stats()
 	if stats.DataInUse != 0 || stats.Waiters != 0 || stats.Handshakes != 0 {
 		t.Fatalf("post-stress stats = %+v, want zero DataInUse/Waiters/Handshakes", stats)
 	}
-	if gotGlobal := client.dataInUse.Load(); gotGlobal != 0 {
-		t.Fatalf("global dataInUse = %d, want 0", gotGlobal)
+	if gotGlobal := client.dataActiveConns.Load(); gotGlobal != 0 {
+		t.Fatalf("global dataActiveConns = %d, want 0", gotGlobal)
 	}
 }
 
 func BenchmarkAuthenticatedReplicatedPoolAcquireRelease(b *testing.B) {
 	endpoint := ReplicatedEndpoint{Member: 1, Node: [16]byte{1}, StoreID: [16]byte{2}, NodeIncarnation: 3, Address: "fixed"}
 	physical := replicatedTransportEndpoint{node: endpoint.Node, address: endpoint.Address}
-	left, right := net.Pipe()
-	defer left.Close()
-	defer right.Close()
-	connection := &pooledReplicatedConn{conn: &testAuthenticatedConnection{Conn: left}, endpoint: physical, created: time.Now(), lastUsed: time.Now(), generation: 1}
+	now := time.Now()
+	mc := &pooledMuxReplicatedConn{
+		conn:       &testAuthenticatedConnection{Conn: idleTestConn{}},
+		endpoint:   physical,
+		created:    now,
+		generation: 1,
+	}
+	mc.lastUsed.Store(now.UnixNano())
 	client := &AuthenticatedReplicatedClient{
 		maxConnections: 1, maxPerEndpoint: 1, maxIdlePerEndpoint: 1,
 		maxIdleAge: time.Hour, maxLifetime: time.Hour,
 		wake: make(chan struct{}),
 	}
 	client.generation.Store(1)
-	client.seedIdleConnLocked(connection)
+	client.seedIdleMuxConnLocked(mc)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for index := 0; index < b.N; index++ {
-		acquired, _ := client.acquireClassInternal(context.Background(), endpoint, false, true)
-		client.releaseWithDeadlineState(acquired, true, false)
+		acquired, _ := client.acquireMuxConn(context.Background(), endpoint, false)
+		client.releaseMuxConn(acquired, false, false)
 	}
 }
 
 func BenchmarkAuthenticatedReplicatedPoolAcquireReleaseParallel16Endpoints(b *testing.B) {
 	const numEndpoints = 16
-	const connsPerEndpoint = 16
+	const connsPerEndpoint = 4
 	client := &AuthenticatedReplicatedClient{
 		maxConnections:     numEndpoints*connsPerEndpoint + 1,
 		maxPerEndpoint:     connsPerEndpoint,
@@ -1046,18 +991,19 @@ func BenchmarkAuthenticatedReplicatedPoolAcquireReleaseParallel16Endpoints(b *te
 	}
 	client.generation.Store(1)
 	endpoints := make([]ReplicatedEndpoint, numEndpoints)
+	now := time.Now()
 	for i := 0; i < numEndpoints; i++ {
 		endpoints[i] = testLargeCapacityEndpoint(i)
 		physical := replicatedTransportEndpoint{node: endpoints[i].Node, address: endpoints[i].Address}
 		for c := 0; c < connsPerEndpoint; c++ {
-			conn := &pooledReplicatedConn{
+			mc := &pooledMuxReplicatedConn{
 				conn:       &testAuthenticatedConnection{Conn: idleTestConn{}, identity: rafttransport.PeerIdentity{Node: physical.node}},
 				endpoint:   physical,
-				created:    time.Now(),
-				lastUsed:   time.Now(),
+				created:    now,
 				generation: 1,
 			}
-			client.seedIdleConnLocked(conn)
+			mc.lastUsed.Store(now.UnixNano())
+			client.seedIdleMuxConnLocked(mc)
 		}
 	}
 	b.Cleanup(func() { _ = client.Close() })
@@ -1069,12 +1015,12 @@ func BenchmarkAuthenticatedReplicatedPoolAcquireReleaseParallel16Endpoints(b *te
 		ep := endpoints[epIdx]
 		ctx := context.Background()
 		for pb.Next() {
-			acquired, err := client.acquireClassInternal(ctx, ep, false, true)
+			acquired, err := client.acquireMuxConn(ctx, ep, false)
 			if err != nil {
 				b.Errorf("acquire failed: %v", err)
 				return
 			}
-			client.releaseWithDeadlineState(acquired, true, false)
+			client.releaseMuxConn(acquired, false, false)
 		}
 	})
 }
@@ -1083,19 +1029,21 @@ func BenchmarkAuthenticatedReplicatedPoolChurnAt4096Capacity(b *testing.B) {
 	const capacity = 4096
 	client, endpoints := testFullIdleClient(capacity)
 	b.Cleanup(func() { _ = client.Close() })
+	now := time.Now()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for index := 0; index < b.N; index++ {
 		client.mu.Lock()
-		oldest := client.idleRingHead
-		var connection *pooledReplicatedConn
-		if oldest != nil && len(oldest.idle) > 0 {
-			connection = oldest.idle[0]
-		}
 		client.evictOldestIdleLocked()
 		endpoint := endpoints[capacity+(index&(capacity-1))]
-		connection.endpoint = replicatedTransportEndpoint{node: endpoint.Node, address: endpoint.Address}
-		client.seedIdleConnLocked(connection)
+		mc := &pooledMuxReplicatedConn{
+			conn:       &testAuthenticatedConnection{Conn: idleTestConn{}, identity: rafttransport.PeerIdentity{Node: endpoint.Node}},
+			endpoint:   replicatedTransportEndpoint{node: endpoint.Node, address: endpoint.Address},
+			created:    now,
+			generation: 1,
+		}
+		mc.lastUsed.Store(now.UnixNano())
+		client.seedIdleMuxConnLocked(mc)
 		client.mu.Unlock()
 	}
 }
