@@ -38,6 +38,39 @@ func TestCollectorTableAliasesShareOnePhysicalNodeCapacity(t *testing.T) {
 	}
 }
 
+// The replicated catalog lets a shard's manifest leader be a replica's data or
+// native endpoint, and a split child is published under the native one. Both
+// must charge the replica's single enrolled node.
+func TestCollectorResolvesDataAndNativeReplicaEndpointsToOneNode(t *testing.T) {
+	collector := &Collector{endpointNodes: map[distribution.EndpointID]rafttransport.NodeID{}}
+	for _, replica := range []gateway.ReplicatedReplicaDescriptor{
+		{Node: rafttransport.NodeID{1}, Endpoint: "catalog-1", NativeEndpoint: "catalog-1-native"},
+		{Node: rafttransport.NodeID{1}, Endpoint: "data-1", NativeEndpoint: "data-1-native"},
+		{Node: rafttransport.NodeID{2}, Endpoint: "data-2", NativeEndpoint: "data-2-native"},
+	} {
+		if !collector.bindReplicaEndpoints(replica) {
+			t.Fatalf("replica %s refused", replica.Endpoint)
+		}
+	}
+	nodes := []topologyscheduler.NodeCapacity{{Endpoint: "catalog-1"}}
+	for _, leader := range []distribution.EndpointID{"data-1", "data-1-native", "catalog-1-native"} {
+		if !collector.addNodeDemand(nodes, leader, autosplit.CapacityVector{autosplit.ResourceRequests: 5}) {
+			t.Fatalf("leader %s did not resolve to its enrolled node", leader)
+		}
+	}
+	if nodes[0].Used[autosplit.ResourceRequests] != 15 {
+		t.Fatalf("pressure lost or duplicated: %+v", nodes)
+	}
+	if collector.addNodeDemand(nodes, "data-2-native", autosplit.CapacityVector{}) {
+		t.Fatal("leader on an unprovisioned node accepted")
+	}
+	if collector.bindReplicaEndpoints(gateway.ReplicatedReplicaDescriptor{
+		Node: rafttransport.NodeID{3}, Endpoint: "data-3", NativeEndpoint: "data-1-native",
+	}) {
+		t.Fatal("one native endpoint bound to two nodes")
+	}
+}
+
 func TestCollectorNativePointPreservesExactBucketLocality(t *testing.T) {
 	_, source, nodes := hotCatalog(t)
 	interval, ok := distribution.VirtualBucketRange(17, source.BucketBits)
