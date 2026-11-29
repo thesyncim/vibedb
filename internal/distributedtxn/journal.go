@@ -65,6 +65,8 @@ const (
 	journalCompactedCoordinator
 	journalCompactedTarget
 	journalCoordinatorPulse
+	journalInteractiveDecision
+	journalInteractiveDecisionResolved
 )
 
 type RecordRole uint8
@@ -149,6 +151,13 @@ type inFlightTargetScope struct {
 	done       chan struct{}
 }
 
+type journalDecisionRecord struct {
+	raw      []byte
+	status   TxnDecisionStatus
+	resolved bool
+	reserve  uint64
+}
+
 type journalCommitOp struct {
 	kind       journalEntryKind
 	id         ID
@@ -156,14 +165,16 @@ type journalCommitOp struct {
 	reserve    uint64
 	manifest   uint64
 
-	status       Status
-	raw          []byte
-	bucketBits   uint8
-	scopes       []IntentScope
-	manifestDesc ManifestDescriptor
-	coordNext    CoordinatorState
-	targetNext   TargetState
-	pulse        uint8
+	status         Status
+	raw            []byte
+	bucketBits     uint8
+	scopes         []IntentScope
+	manifestDesc   ManifestDescriptor
+	coordNext      CoordinatorState
+	targetNext     TargetState
+	pulse          uint8
+	decisionTxnID  uint64
+	decisionStatus TxnDecisionStatus
 
 	segIndex       uint32
 	segTargetCount uint32
@@ -180,11 +191,13 @@ type journalCommitOp struct {
 // in-memory index is published only after fsync succeeds, and a sync failure
 // poisons the handle for every waiter in the batch and all subsequent callers.
 type Journal struct {
-	mu             sync.RWMutex
-	file           *os.File
-	coordinators   map[ID]*journalRecord
-	targets        map[ID]*journalRecord
-	manifests      map[ID]*journalManifest
+	mu               sync.RWMutex
+	file             *os.File
+	coordinators     map[ID]*journalRecord
+	targets          map[ID]*journalRecord
+	manifests        map[ID]*journalManifest
+	decisions        map[uint64]*journalDecisionRecord
+	maxDecisionTxnID uint64
 	retainedBytes  uint64
 	manifestBytes  uint64
 	controlReserve uint64
@@ -314,6 +327,11 @@ func (j *Journal) rebuildControlReserveLocked() error {
 			return ErrTooLarge
 		}
 	}
+	for _, record := range j.decisions {
+		if !add(record.reserve) {
+			return ErrTooLarge
+		}
+	}
 	if j.retainedBytes > MaxRetainedJournalBytes ||
 		reserve > MaxRetainedJournalBytes-j.retainedBytes {
 		return ErrTooLarge
@@ -350,6 +368,7 @@ func OpenJournal(path string) (*Journal, error) {
 	j := &Journal{
 		file: file, coordinators: make(map[ID]*journalRecord),
 		targets: make(map[ID]*journalRecord), manifests: make(map[ID]*journalManifest),
+		decisions:      make(map[uint64]*journalDecisionRecord),
 		barrierChanged: make(chan struct{}), path: path,
 		inFlightIDs: make(map[ID]chan struct{}),
 		pendingBuf:  make([]byte, 0, 4096),
@@ -621,6 +640,13 @@ func (j *Journal) replayEntry(
 			return ErrCorrupt
 		}
 		return j.replayCoordinatorPulse(id, revision, state)
+	case journalInteractiveDecision:
+		return j.replayInteractiveDecision(id, revision, TxnDecisionStatus(state), payload)
+	case journalInteractiveDecisionResolved:
+		if len(payload) != 0 || state != 0 {
+			return ErrCorrupt
+		}
+		return j.replayInteractiveDecisionResolved(id, revision)
 	default:
 		return ErrUnsupported
 	}
@@ -1358,6 +1384,10 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 		}
 	case journalTargetFence:
 		j.targets[op.id] = &journalRecord{status: op.status}
+	case journalInteractiveDecision:
+		j.applyInteractiveDecisionLocked(op)
+	case journalInteractiveDecisionResolved:
+		j.applyInteractiveDecisionResolvedLocked(op)
 	}
 }
 

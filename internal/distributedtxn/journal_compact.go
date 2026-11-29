@@ -128,6 +128,14 @@ func (j *Journal) compactedBytesLocked() (uint64, bool) {
 			}
 		}
 	}
+	for _, record := range j.decisions {
+		if record == nil || len(record.raw) == 0 || !add(len(record.raw)) {
+			return total, false
+		}
+		if record.resolved && !add(0) {
+			return total, false
+		}
+	}
 	return total, true
 }
 
@@ -415,6 +423,28 @@ func (j *Journal) writeCompactedLocked(file *os.File) (uint64, error) {
 		if state == TargetApplied {
 			if err := write(journalTargetTransition, byte(TargetApplied), 3, id, nil); err != nil {
 				return 0, err
+			}
+		}
+	}
+	if len(j.decisions) > 0 {
+		decisionIDs := make([]uint64, 0, len(j.decisions))
+		for txnID := range j.decisions {
+			decisionIDs = append(decisionIDs, txnID)
+		}
+		slices.Sort(decisionIDs)
+		for _, txnID := range decisionIDs {
+			record := j.decisions[txnID]
+			if record == nil || len(record.raw) == 0 {
+				return 0, ErrCorrupt
+			}
+			id := decisionEntryID(txnID)
+			if err := write(journalInteractiveDecision, byte(record.status), txnID, id, record.raw); err != nil {
+				return 0, err
+			}
+			if record.resolved {
+				if err := write(journalInteractiveDecisionResolved, 0, txnID, id, nil); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}

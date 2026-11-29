@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -44,6 +45,11 @@ type ReplicatedShardParticipantStoreOptions struct {
 	Tenant       []byte
 	MaxScanRows  int
 	MaxScanBytes int64
+	// InstanceSalt deterministically binds coordinator TxnIDs to RF3 shard
+	// transaction IDs across process restarts so crash recovery resolves the
+	// exact staged intents left by a previous gateway incarnation. When zero,
+	// a fresh cryptographically random salt is generated (ephemeral mode).
+	InstanceSalt [16]byte
 }
 
 // ReplicatedShardParticipantStore implements distributedtxn.ParticipantStore,
@@ -121,9 +127,11 @@ func NewReplicatedShardParticipantStore(opts ReplicatedShardParticipantStoreOpti
 	if maxScanBytes <= 0 {
 		maxScanBytes = defaultReplicatedParticipantMaxScanBytes
 	}
-	var salt [16]byte
-	if _, err := rand.Read(salt[:]); err != nil {
-		return nil, fmt.Errorf("gateway: generate participant salt: %w", err)
+	salt := opts.InstanceSalt
+	if salt == ([16]byte{}) {
+		if _, err := rand.Read(salt[:]); err != nil {
+			return nil, fmt.Errorf("gateway: generate participant salt: %w", err)
+		}
 	}
 	return &ReplicatedShardParticipantStore{
 		catalog:      opts.Catalog,
@@ -278,7 +286,7 @@ func isStaleReplicatedFenceError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, ErrStaleGeneration) {
+	if errors.Is(err, ErrStaleGeneration) || errors.Is(err, raftservice.ErrServingFence) {
 		return true
 	}
 	var refusal *ReplicatedRefusalError
@@ -1587,6 +1595,32 @@ func (s *ReplicatedShardParticipantStore) GC(safeTS hlc.Timestamp) int {
 		g.mu.Unlock()
 	}
 	return pruned
+}
+
+// InvalidateTable drops idle cached MVCC entries for table across all tracked
+// shard groups so subsequent distributed reads observe external auto-commit
+// writes (such as ON CONFLICT DO UPDATE) directly from the RF3 shards.
+func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
+	if table == "" {
+		return
+	}
+	prefix := string(EncodeDistributedTablePrefix(table))
+	s.mu.RLock()
+	groups := make([]*replicatedParticipantGroup, 0, len(s.groups))
+	for _, g := range s.groups {
+		groups = append(groups, g)
+	}
+	s.mu.RUnlock()
+
+	for _, g := range groups {
+		g.mu.Lock()
+		for kstr, ks := range g.keys {
+			if ks.activeIntentTxn == 0 && len(kstr) >= len(prefix) && kstr[:len(prefix)] == prefix {
+				delete(g.keys, kstr)
+			}
+		}
+		g.mu.Unlock()
+	}
 }
 
 func (s *ReplicatedShardParticipantStore) recordResolvedLocked(g *replicatedParticipantGroup, txnID uint64, commit bool) {

@@ -102,7 +102,7 @@ func (s *postgresSession) prepareWrite(
 			}
 		}
 	}
-	if s.backend.DistributedTxn != nil && parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {
+	if s.backend.DistributedTxn != nil && s.backend.Write == nil && parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {
 		return nil, sqlast.NewFeatureNotSupportedError(
 			text, replicatedSQLConflictActionPosition(parsed.Insert),
 			"distributed interactive INSERT does not support ON CONFLICT DO UPDATE",
@@ -548,56 +548,11 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		return nil, driver.ErrTransactionFailed
 	}
 	if s.backend != nil && s.backend.DistributedTxn != nil {
-		if len(args) != p.params {
-			return nil, ErrPlanParameters
+		res, fallback, err := p.execDistributedWrite(ctx, args)
+		if !fallback {
+			return res, err
 		}
-		if s.flag.Canceled() {
-			return nil, query.ErrCanceled
-		}
-		ctx, cancel := context.WithCancel(ctx)
-		s.cancelMu.Lock()
-		s.cancel = cancel
-		if s.flag.Canceled() {
-			cancel()
-		}
-		s.cancelMu.Unlock()
-		defer func() { s.cancelMu.Lock(); s.cancel = nil; s.cancelMu.Unlock(); cancel() }()
-		var err error
-		ctx, err = serviceauthz.WithAuthority(ctx, s.authority)
-		if err != nil {
-			return nil, err
-		}
-		if s.state == driver.SessionInTransaction && s.distTx != nil {
-			res, returningDocs, err := s.distTx.ExecSQLWithReturning(ctx, p.text, args)
-			if err != nil {
-				return nil, err
-			}
-			return &Result{
-				Kind:          shardservice.ResponseCompletion,
-				RowsAffected:  res.RowsAffected,
-				ReturningDocs: returningDocs,
-			}, nil
-		}
-		if s.state != driver.SessionIdle {
-			return nil, driver.ErrNoTransaction
-		}
-		dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
-		if err != nil {
-			return nil, err
-		}
-		res, returningDocs, err := dtx.ExecSQLWithReturning(ctx, p.text, args)
-		if err != nil {
-			_ = dtx.Rollback(ctx)
-			return nil, err
-		}
-		if _, err := dtx.Commit(ctx); err != nil {
-			return nil, err
-		}
-		return &Result{
-			Kind:          shardservice.ResponseCompletion,
-			RowsAffected:  res.RowsAffected,
-			ReturningDocs: returningDocs,
-		}, nil
+		return p.execAutoCommitWrite(ctx, args)
 	}
 	if s.state == driver.SessionInTransaction {
 		if s.backend == nil || s.backend.WriteBatch == nil || p.returning != nil || p.insertSelectSQL != "" {
@@ -623,6 +578,11 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.state != driver.SessionIdle {
 		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
+	return p.execAutoCommitWrite(ctx, args)
+}
+
+func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (*Result, error) {
+	s := p.session
 	if len(args) != p.params {
 		return nil, ErrPlanParameters
 	}
@@ -676,7 +636,81 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if result == nil || result.Kind != shardservice.ResponseCompletion {
 		return nil, ErrDurableSQLRequest
 	}
+	if s.backend != nil && s.backend.DistributedTxn != nil && p.table != "" {
+		maxSelf := 0
+		if s.distTx != nil && s.distTx.IsClean() {
+			maxSelf = 1
+		}
+		if s.backend.DistributedTxn.ActiveTxnCount() <= maxSelf {
+			if inv, ok := s.backend.DistributedTxn.Participants().(interface{ InvalidateTable(string) }); ok {
+				inv.InvalidateTable(p.table)
+			}
+		}
+	}
 	return result, nil
+}
+
+func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (*Result, bool, error) {
+	s := p.session
+	if len(args) != p.params {
+		return nil, false, ErrPlanParameters
+	}
+	if s.flag.Canceled() {
+		return nil, false, query.ErrCanceled
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	s.cancelMu.Lock()
+	s.cancel = cancel
+	if s.flag.Canceled() {
+		cancel()
+	}
+	s.cancelMu.Unlock()
+	defer func() { s.cancelMu.Lock(); s.cancel = nil; s.cancelMu.Unlock(); cancel() }()
+	var err error
+	ctx, err = serviceauthz.WithAuthority(ctx, s.authority)
+	if err != nil {
+		return nil, false, err
+	}
+	if s.state == driver.SessionInTransaction && s.distTx != nil {
+		wasClean := s.distTx.IsClean()
+		res, returningDocs, err := s.distTx.ExecSQLWithReturning(ctx, p.text, args)
+		if err != nil {
+			var unsupported *sqlast.FeatureNotSupportedError
+			if wasClean && s.backend.Write != nil && errors.As(err, &unsupported) {
+				return nil, true, nil
+			}
+			return nil, false, err
+		}
+		return &Result{
+			Kind:          shardservice.ResponseCompletion,
+			RowsAffected:  res.RowsAffected,
+			ReturningDocs: returningDocs,
+		}, false, nil
+	}
+	if s.state != driver.SessionIdle {
+		return nil, false, driver.ErrNoTransaction
+	}
+	dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
+	if err != nil {
+		return nil, false, err
+	}
+	res, returningDocs, err := dtx.ExecSQLWithReturning(ctx, p.text, args)
+	if err != nil {
+		_ = dtx.Rollback(ctx)
+		var unsupported *sqlast.FeatureNotSupportedError
+		if s.backend.Write != nil && errors.As(err, &unsupported) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	if _, err := dtx.Commit(ctx); err != nil {
+		return nil, false, err
+	}
+	return &Result{
+		Kind:          shardservice.ResponseCompletion,
+		RowsAffected:  res.RowsAffected,
+		ReturningDocs: returningDocs,
+	}, false, nil
 }
 
 func postgresDMLParameterTypes(

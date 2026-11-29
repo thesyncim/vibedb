@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
@@ -108,8 +109,10 @@ type BeginOptions struct {
 // InteractiveCoordinator coordinates multi-statement interactive distributed
 // transactions with HLC global MVCC read cuts and atomic 2-phase write-intent commits.
 type InteractiveCoordinator struct {
-	cfg       InteractiveConfig
-	nextTxnID atomic.Uint64
+	cfg        InteractiveConfig
+	nextTxnID  atomic.Uint64
+	activeMu   sync.Mutex
+	activeTxns map[uint64]hlc.Timestamp
 }
 
 // NewInteractiveCoordinator validates cfg and constructs an InteractiveCoordinator.
@@ -132,12 +135,102 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 	if cfg.IntentConflictRetries <= 0 {
 		cfg.IntentConflictRetries = DefaultIntentConflictRetries
 	}
-	return &InteractiveCoordinator{cfg: cfg}, nil
+	coord := &InteractiveCoordinator{
+		cfg:        cfg,
+		activeTxns: make(map[uint64]hlc.Timestamp),
+	}
+	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
+		if maxID := maxProvider.MaxDecisionTxnID(); maxID > 0 {
+			coord.advanceNextTxnID(maxID)
+		}
+	}
+	return coord, nil
+}
+
+func (c *InteractiveCoordinator) advanceNextTxnID(minID uint64) {
+	for {
+		cur := c.nextTxnID.Load()
+		if cur >= minID {
+			return
+		}
+		if c.nextTxnID.CompareAndSwap(cur, minID) {
+			return
+		}
+	}
+}
+
+func (c *InteractiveCoordinator) registerActive(txnID uint64, readTS hlc.Timestamp) {
+	c.activeMu.Lock()
+	c.activeTxns[txnID] = readTS
+	c.activeMu.Unlock()
+}
+
+func (c *InteractiveCoordinator) updateActiveReadTS(txnID uint64, readTS hlc.Timestamp) {
+	c.activeMu.Lock()
+	if _, ok := c.activeTxns[txnID]; ok {
+		c.activeTxns[txnID] = readTS
+	}
+	c.activeMu.Unlock()
+}
+
+func (c *InteractiveCoordinator) unregisterActive(txnID uint64) {
+	c.activeMu.Lock()
+	delete(c.activeTxns, txnID)
+	c.activeMu.Unlock()
+}
+
+// ActiveTxnCount returns the number of currently open interactive transactions.
+func (c *InteractiveCoordinator) ActiveTxnCount() int {
+	c.activeMu.Lock()
+	n := len(c.activeTxns)
+	c.activeMu.Unlock()
+	return n
+}
+
+// SafeGCTimestamp computes the highest HLC timestamp that is safe for MVCC
+// version garbage collection: no newer than the closed timestamp
+// (now - maxOffset - retentionWindow) and bounded at or below the minimum
+// ReadTS of all currently active transactions.
+// Returns an empty Timestamp when no safe horizon can be established yet.
+func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) hlc.Timestamp {
+	if c == nil || c.cfg.Clock == nil {
+		return hlc.Timestamp{}
+	}
+	if retentionWindow < 0 {
+		retentionWindow = 0
+	}
+	now := c.cfg.Clock.Now()
+	maxOff := int64(c.cfg.Clock.MaxOffset())
+	if maxOff < 0 {
+		maxOff = 0
+	}
+	if now.WallTime <= maxOff || now.WallTime-maxOff <= int64(retentionWindow) {
+		return hlc.Timestamp{}
+	}
+	safe := hlc.Timestamp{WallTime: now.WallTime - maxOff - int64(retentionWindow), Logical: 0}
+
+	c.activeMu.Lock()
+	for _, readTS := range c.activeTxns {
+		if readTS.IsEmpty() {
+			c.activeMu.Unlock()
+			return hlc.Timestamp{}
+		}
+		if readTS.Less(safe) {
+			safe = readTS
+		}
+	}
+	c.activeMu.Unlock()
+	return safe
 }
 
 // Clock returns the coordinator's Hybrid Logical Clock.
 func (c *InteractiveCoordinator) Clock() *hlc.Clock {
 	return c.cfg.Clock
+}
+
+// Participants returns the coordinator's shard participant store.
+func (c *InteractiveCoordinator) Participants() ParticipantStore {
+	return c.cfg.Participants
 }
 
 // Begin starts a new interactive distributed transaction with a fresh global
@@ -161,6 +254,7 @@ func (c *InteractiveCoordinator) BeginWithOptions(ctx context.Context, opts Begi
 		iso = *opts.Isolation
 	}
 	id := c.nextTxnID.Add(1)
+	c.registerActive(id, cut.ReadTS)
 	return &InteractiveTxn{
 		coord:     c,
 		id:        id,
@@ -168,6 +262,60 @@ func (c *InteractiveCoordinator) BeginWithOptions(ctx context.Context, opts Begi
 		readCut:   cut,
 		state:     txnActive,
 	}, nil
+}
+
+// Recover scans all unresolved durable coordinator decisions left behind by a
+// previous process incarnation and resolves their participant intents:
+//   - PENDING (in-doubt): transitions to ABORTED and aborts intents on all participants.
+//   - COMMITTED: rolls forward intents on all participants at CommitTS.
+//   - ABORTED: rolls back intents on all participants.
+//
+// When the DecisionStore implements DecisionResolutionStore, successfully
+// resolved transactions are durably marked resolved so subsequent restarts
+// do not re-drive them.
+func (c *InteractiveCoordinator) Recover(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var (
+		decisions []DecisionRecord
+		err       error
+	)
+	resStore, hasResStore := c.cfg.Decisions.(DecisionResolutionStore)
+	if hasResStore {
+		decisions, err = resStore.ListUnresolvedDecisions(ctx)
+	} else if enum, ok := c.cfg.Decisions.(DecisionEnumerator); ok {
+		decisions, err = enum.ListDecisions(ctx)
+	} else {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	slices.SortFunc(decisions, func(a, b DecisionRecord) int {
+		switch {
+		case a.TxnID < b.TxnID:
+			return -1
+		case a.TxnID > b.TxnID:
+			return 1
+		default:
+			return 0
+		}
+	})
+	var recoverErr error
+	for _, rec := range decisions {
+		c.advanceNextTxnID(rec.TxnID)
+		if _, err := c.RecoverTransaction(ctx, rec.TxnID); err != nil {
+			recoverErr = errors.Join(recoverErr, err)
+			continue
+		}
+		if hasResStore {
+			if err := resStore.MarkDecisionResolved(ctx, rec.TxnID); err != nil {
+				recoverErr = errors.Join(recoverErr, err)
+			}
+		}
+	}
+	return recoverErr
 }
 
 // ResolveIntent resolves all write intents for txnID on groupID either forward
@@ -332,6 +480,15 @@ func (t *InteractiveTxn) Isolation() IsolationLevel {
 	return t.isolation
 }
 
+// IsClean reports whether the transaction is active and has neither staged
+// writes nor recorded reads.
+func (t *InteractiveTxn) IsClean() bool {
+	t.mu.Lock()
+	clean := t.state == txnActive && len(t.writes) == 0 && len(t.readSet) == 0
+	t.mu.Unlock()
+	return clean
+}
+
 func (t *InteractiveTxn) hasGroupLocked(groupID uint64) bool {
 	if t.writes != nil {
 		if _, ok := t.writes[groupID]; ok {
@@ -452,6 +609,7 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 				nextCut := t.readCut.Restart(res.VersionTS)
 				if !nextCut.ReadTS.Equal(t.readCut.ReadTS) {
 					t.readCut = nextCut
+					t.coord.updateActiveReadTS(t.id, t.readCut.ReadTS)
 					uncertaintyRestarts++
 					continue
 				}
@@ -777,6 +935,7 @@ func (t *InteractiveTxn) Rollback(ctx context.Context) error {
 	default:
 		t.clearLocalStateLocked()
 		t.state = txnAborted
+		t.coord.unregisterActive(t.id)
 		return nil
 	}
 }
@@ -806,6 +965,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	if t.state != txnActive {
 		return hlc.Timestamp{}, ErrTxnClosed
 	}
+	defer t.coord.unregisterActive(t.id)
 
 	// Read-only fast path: MVCC snapshot consistency was already enforced on every Read.
 	if len(t.writes) == 0 {
@@ -884,7 +1044,9 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 			Participants: participantsCopy,
 		}
 		_ = t.coord.cfg.Decisions.PutDecision(cleanupCtx, abortRec)
-		_ = t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false)
+		if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
+			t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
+		}
 		t.clearLocalStateLocked()
 		t.state = txnAborted
 		return hlc.Timestamp{}, err
@@ -912,7 +1074,9 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 			}
 			abortErr := t.coord.cfg.Decisions.PutDecision(cleanupCtx, abortRec)
 			if abortErr == nil {
-				_ = t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false)
+				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
+					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
+				}
 				t.clearLocalStateLocked()
 				t.state = txnAborted
 				return hlc.Timestamp{}, err
@@ -930,12 +1094,16 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		if existing, found, getErr := t.coord.cfg.Decisions.GetDecision(cleanupCtx, t.id); getErr == nil && found {
 			switch existing.Status {
 			case TxnDecisionCommitted:
-				_ = t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, existing.CommitTS, true)
+				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, existing.CommitTS, true); resolveErr == nil {
+					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
+				}
 				t.clearLocalStateLocked()
 				t.state = txnCommitted
 				return existing.CommitTS, nil
 			case TxnDecisionAborted:
-				_ = t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false)
+				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
+					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
+				}
 			}
 		}
 		// If GetDecision failed or status was not terminal, leave intents intact for RecoverTransaction.
@@ -946,10 +1114,19 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 	// Phase 3: Transaction is durably COMMITTED; resolve intents forward across all participants.
 	// Use WithoutCancel so a late caller timeout cannot leave intents unresolved after commit.
-	_ = t.coord.resolveAllParticipants(context.WithoutCancel(ctx), dirtyGroups, t.id, commitTS, true)
+	resolveCtx := context.WithoutCancel(ctx)
+	if resolveErr := t.coord.resolveAllParticipants(resolveCtx, dirtyGroups, t.id, commitTS, true); resolveErr == nil {
+		t.coord.markDecisionResolvedBestEffort(resolveCtx, t.id)
+	}
 	t.clearLocalStateLocked()
 	t.state = txnCommitted
 	return commitTS, nil
+}
+
+func (c *InteractiveCoordinator) markDecisionResolvedBestEffort(ctx context.Context, txnID uint64) {
+	if resStore, ok := c.cfg.Decisions.(DecisionResolutionStore); ok {
+		_ = resStore.MarkDecisionResolved(ctx, txnID)
+	}
 }
 
 func (t *InteractiveTxn) canUseSingleGroupFastPathLocked(dirtyGroup uint64) bool {
