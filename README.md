@@ -15,7 +15,8 @@ on-disk formats can change between commits.
 - Development-grade: embedded SQL, the PostgreSQL wire frontend, and the RF3
   cluster. These include distributed transactions, follower reads, online
   splits and scaling, backup and point-in-time recovery, and the Kubernetes
-  operator. Fault, scaling, split, and restore tests run on Linux only.
+  operator. Process-level fault, scaling, split, and restore tests run on
+  Linux only.
 - Not supported: reopening data with a different build, rolling mixed-version
   upgrades, and full PostgreSQL compatibility.
 
@@ -102,9 +103,9 @@ Operations
 
 - Data is only guaranteed to reopen with the exact build that wrote it. Back it up before you change builds.
 - PostgreSQL compatibility covers selected client flows. It does not cover full SQL, catalogs, or extensions.
-- Explicit multi-shard transactions through the cluster (`BEGIN` ... `COMMIT` over the PostgreSQL wire) are new and development-grade.
-- Cluster features are development-grade. Most process-level fault tests run only on Linux.
-- Resource limits cover caches and admission control. Hard memory and file-descriptor caps need OS or container limits.
+- Interactive multi-shard transactions over the cluster's PostgreSQL wire (`BEGIN` ... `COMMIT`) have no process-level fault test.
+- Follower reads are per-group cuts, not a snapshot at a timestamp; bounded-staleness reads have no process test through a shipped binary.
+- Memory and free-disk limits are admission control for new requests, not hard caps; the kernel OOM killer and `RLIMIT_NOFILE` remain the ceilings.
 
 The full list is in [known limitations](docs/status.md#known-limitations) and
 [defaults and limits](docs/reference/limits.md).
@@ -113,8 +114,8 @@ The full list is in [known limitations](docs/status.md#known-limitations) and
 
 The [performance guide](docs/performance.md) describes the benchmark harnesses
 and how measurements should be compared. Methods for specific comparisons are
-in [benchmark methods](docs/benchmarks/README.md). No benchmark results are
-published as endorsed claims yet.
+in [benchmark methods](docs/benchmarks/README.md). The
+[competitive registry](bench/competitive/RESULTS.md) has no endorsed entries.
 
 ## Documentation
 
@@ -143,6 +144,6 @@ See [build and test](docs/development/build-and-test.md),
 
 ## License
 
-No project license has been published yet. The `LICENSE-*` files cover the
+No project license is published. The `LICENSE-*` files cover the
 third-party code included in this repository; see
 [source provenance](docs/provenance.md).

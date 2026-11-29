@@ -5,7 +5,7 @@
 Add an empty physical node, rebalance replicas, and decommission a node online
 without stopping traffic using `vibedb cluster`. Qualified on Linux via
 `seamless-scale-in-out.yml` (3 → 4 → 3 cycles under open-loop traffic). See
-[topology changes](../design/topology-changes.md#seamless-scale-out-scale-in-and-frontend-drain)
+[topology changes](../design/topology-changes.md#online-scale-out-scale-in-and-frontend-drain)
 for internals.
 
 ## Prerequisites: bootstrap operator and node credentials

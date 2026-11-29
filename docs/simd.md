@@ -16,7 +16,7 @@ back to identical scalar code.
 | Packed ordered count | Durable unindexed `COUNT(*) WHERE field < / <= / > / >= int` | 10/16-bit FOR | Generic executor if any leaf declines |
 | Packed extrema | Durable unfiltered `MIN`/`MAX` over one FOR integer path | 10/16-bit FOR (`UMIN`/`UMAX`, `VPMIN*`/`VPMAX*`) | Generic executor if any leaf declines |
 | Blocked Bloom insert | Join Bloom filter signature insertion (`query/join_bloom.go`) | 8 signature words in registers (probes stay scalar) | Fused scalar insert |
-| Full-text fold & BM25 | `internal/tin` ASCII case folding (16-byte) and multi-doc BM25 (`Float64x2`) | NEON / AVX2 | Scalar fold & BM25 |
+| Full-text fold & BM25 | `internal/tin` ASCII case folding (16-byte) and multi-doc BM25 | NEON `Float64x2` / AVX2 `Float64x4` | Scalar fold & BM25 |
 
 Exact decimal `SUM` and `AVG` are never vectorized. Every packed vector loop
 only loads complete in-bounds vectors and handles tails in scalar code so
@@ -24,11 +24,11 @@ padding bits never affect counts.
 
 ## Full-text fold and BM25 kernels
 
-ASCII folding is bit-exact across SIMD and scalar. BM25 is gated against scalar
-at `1e-12` relative tolerance (FMA rounding differs in the last bits); within a
-single build, multi-document scoring is batch-order independent
-(`TestBM25BatchingIndependent`). Single-document `ScoreSingle` (SQL `SCORE()`)
-uses scalar math.
+ASCII folding is bit-exact across SIMD and scalar. BM25 is bit-exact too: every
+lane performs the scalar operation order with separate multiply and add (no
+FMA) and the scalar form forces the same roundings
+(`TestBM25WideMatchesScalar`, `TestBM25BatchingIndependent`).
+Single-document `ScoreSingle` (SQL `SCORE()`) uses the scalar form.
 
 ## Testing and verification
 

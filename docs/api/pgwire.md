@@ -71,7 +71,11 @@ SELECT pg_stat_statements_reset();
 - **RF3 gateway backend:** Autocommit-only for SQL writes (`INSERT VALUES`,
   branch-aware `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and
   exact-PK or non-PK `UPDATE`/`DELETE` with CAS fencing, without `RETURNING`).
-  Explicit multi-statement write transactions are rejected on the SQL wire path.
+  With the replicated catalog, `BEGIN`…`COMMIT` (with `SAVEPOINT`,
+  `ROLLBACK TO`, `RELEASE`) runs as an interactive multi-shard transaction
+  (`internal/distributedtxn`); no process-level fault test covers it. A
+  gateway without the replicated catalog rejects explicit multi-statement
+  write transactions.
 - **Read policy:** `SET vibedb.read_policy = 'strong' | 'follower' | 'stale'`
   (case-insensitive, default `strong`; also `SHOW`, `RESET`, `RESET ALL`,
   `DISCARD ALL`, and the startup packet). `follower` serves the session's
