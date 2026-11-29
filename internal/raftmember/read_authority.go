@@ -1081,6 +1081,99 @@ func (runtime *Runtime) ReadPointAuthorityTokenReadOnly() (token raftauthority.A
 	return token, false, nil
 }
 
+// ReadAuthoritySnapshot is an immutable value cut of a warm leader's read
+// authority state captured under the owning lane's exclusive lock. Concurrent
+// readers may load a published snapshot atomically without acquiring the lane
+// lock; any lane mutation invalidates the published pointer before touching
+// Runtime state.
+type ReadAuthoritySnapshot struct {
+	Status         RuntimeStatus
+	Clock          *raftauthority.CheckedClock
+	Token          raftauthority.AuthorityToken
+	HasSecondToken bool
+	SecondToken    raftauthority.AuthorityToken
+	RenewAt        time.Duration
+	Admissible     bool
+	Validatable    bool
+}
+
+// ReadAuthoritySnapshot captures an immutable warm read-authority cut when this
+// Runtime currently holds at least one valid, non-expired authority token with
+// no pending leader transfer. Callers must invoke this only while holding the
+// owning execution lane lock.
+func (runtime *Runtime) ReadAuthoritySnapshot() (ReadAuthoritySnapshot, bool) {
+	if err := runtime.checkUsable(); err != nil {
+		return ReadAuthoritySnapshot{}, false
+	}
+	state := runtime.authority
+	if state == nil || state.disabled || state.clock == nil || runtime.transferPending() {
+		return ReadAuthoritySnapshot{}, false
+	}
+	status, statusOK, err := runtime.StatusReadOnly()
+	if err != nil || !statusOK {
+		return ReadAuthoritySnapshot{}, false
+	}
+	observation, err := runtime.readAuthorityObservationReadOnly()
+	if err != nil {
+		return ReadAuthoritySnapshot{}, false
+	}
+	now, nowErr := state.clock.Now()
+	if nowErr != nil {
+		return ReadAuthoritySnapshot{}, false
+	}
+	var primary, second raftauthority.AuthorityToken
+	var hasPrimary, hasSecond bool
+	renewalExpired := false
+	if state.renewal != nil {
+		if state.renewal.ExpiredAt(now) {
+			renewalExpired = true
+		} else if state.renewal.HasQuorum() {
+			if candidate, tokenErr := state.renewal.TokenAt(now, observation); tokenErr == nil {
+				primary = candidate
+				hasPrimary = true
+			}
+		}
+	}
+	if state.round != nil && !state.round.ExpiredAt(now) {
+		if candidate, tokenErr := state.round.TokenAt(now, observation); tokenErr == nil {
+			if !hasPrimary {
+				primary = candidate
+				hasPrimary = true
+			} else if candidate != primary {
+				second = candidate
+				hasSecond = true
+			}
+		}
+	}
+	if !hasPrimary {
+		return ReadAuthoritySnapshot{}, false
+	}
+	var renewAt time.Duration
+	admissible := false
+	if len(state.outbound) == 0 && !renewalExpired {
+		if usable, usableErr := state.policy.UsableDuration(); usableErr == nil {
+			lead := usable / 4
+			if lead < state.policy.RoundingMargin {
+				lead = state.policy.RoundingMargin
+			}
+			if primary.ExpiresAt > lead {
+				renewAt = primary.ExpiresAt - lead
+				admissible = now < renewAt
+			}
+		}
+	}
+	return ReadAuthoritySnapshot{
+		Status:         status,
+		Clock:          state.clock,
+		Token:          primary,
+		HasSecondToken: hasSecond,
+		SecondToken:    second,
+		RenewAt:        renewAt,
+		Admissible:     admissible,
+		Validatable:    true,
+	}, true
+}
+
 // StepAuthorityMessage handles one authenticated control record in the same
 // uncaptured-Ready window as ordinary Raft input. Requests are granted only
 // from the exact current observation; grants are accepted only by the exact

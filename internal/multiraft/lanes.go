@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -61,14 +62,128 @@ type laneGroupSnapshot struct {
 	groups map[raftmember.GroupKey]laneGroupSnapshotEntry
 }
 
+// laneReadAuthorityEntry is an immutable per-group value cut published for
+// lock-free TryReadPointAdmission and TryValidateReadAuthorityToken on warm
+// reads. Any exclusive lane mutation invalidates readAuthoritySnap before
+// mutating Host/Runtime state.
+type laneReadAuthorityEntry struct {
+	group          raftmember.GroupKey
+	identity       raftmember.RuntimeIdentity
+	sourceOwner    raftmember.AppliedSourceOwner
+	memberID       uint64
+	status         raftmember.RuntimeStatus
+	clock          *raftauthority.CheckedClock
+	token          raftauthority.AuthorityToken
+	hasSecondToken bool
+	secondToken    raftauthority.AuthorityToken
+	renewAt        time.Duration
+	admissible     bool
+	validatable    bool
+}
+
+// laneReadAuthoritySnapshot is an immutable snapshot of warm read-authority
+// state for one execution lane. Single-group lanes store their entry inline
+// to avoid map allocation and lookup on the hot path.
+type laneReadAuthoritySnapshot struct {
+	closed    bool
+	hasSingle bool
+	single    laneReadAuthorityEntry
+	groups    map[raftmember.GroupKey]laneReadAuthorityEntry
+}
+
+func (snap *laneReadAuthoritySnapshot) lookup(key raftmember.GroupKey) (laneReadAuthorityEntry, bool) {
+	if snap.hasSingle {
+		if snap.single.group == key {
+			return snap.single, true
+		}
+		return laneReadAuthorityEntry{}, false
+	}
+	entry, ok := snap.groups[key]
+	return entry, ok
+}
+
 type executionLane struct {
-	mu          sync.RWMutex
-	host        *Host
-	counters    laneCounters
-	snapshotRev uint64
-	_           [24]byte
-	snapshot    atomic.Pointer[laneGroupSnapshot]
-	_           [120]byte
+	mu                sync.RWMutex
+	host              *Host
+	counters          laneCounters
+	snapshotRev       uint64
+	_                 [24]byte
+	snapshot          atomic.Pointer[laneGroupSnapshot]
+	readAuthoritySnap atomic.Pointer[laneReadAuthoritySnapshot]
+	_                 [112]byte
+}
+
+func (lane *executionLane) invalidateReadAuthorityLocked() {
+	if lane.readAuthoritySnap.Load() != nil {
+		lane.readAuthoritySnap.Store(nil)
+	}
+}
+
+func captureReadAuthorityEntry(key raftmember.GroupKey, group *groupState) (laneReadAuthorityEntry, bool) {
+	if group == nil || group.failure != nil || group.retiring || group.schemaQuiesced || group.runtime == nil {
+		return laneReadAuthorityEntry{}, false
+	}
+	reader, ok := group.runtime.(readAuthoritySnapshotRuntime)
+	if !ok {
+		return laneReadAuthorityEntry{}, false
+	}
+	snap, ok := reader.ReadAuthoritySnapshot()
+	if !ok || !snap.Validatable || snap.Clock == nil {
+		return laneReadAuthorityEntry{}, false
+	}
+	admissible := snap.Admissible &&
+		snap.Token.Group == raftauthorityGroup(key) &&
+		snap.Token.Term == snap.Status.Term &&
+		snap.Token.Holder == group.identity.MemberID &&
+		snap.Token.HolderIncarnation == group.identity.NodeIncarnation
+	return laneReadAuthorityEntry{
+		group:          key,
+		identity:       group.identity,
+		sourceOwner:    group.sourceOwner,
+		memberID:       group.memberID,
+		status:         snap.Status,
+		clock:          snap.Clock,
+		token:          snap.Token,
+		hasSecondToken: snap.HasSecondToken,
+		secondToken:    snap.SecondToken,
+		renewAt:        snap.RenewAt,
+		admissible:     admissible,
+		validatable:    true,
+	}, true
+}
+
+func (lane *executionLane) publishReadAuthorityLocked() {
+	if lane.host == nil || lane.host.closed {
+		lane.readAuthoritySnap.Store(&laneReadAuthoritySnapshot{closed: true})
+		return
+	}
+	if len(lane.host.groups) == 1 {
+		for key, group := range lane.host.groups {
+			if entry, ok := captureReadAuthorityEntry(key, group); ok {
+				lane.readAuthoritySnap.Store(&laneReadAuthoritySnapshot{
+					hasSingle: true,
+					single:    entry,
+				})
+				return
+			}
+		}
+		lane.readAuthoritySnap.Store(nil)
+		return
+	}
+	var groups map[raftmember.GroupKey]laneReadAuthorityEntry
+	for key, group := range lane.host.groups {
+		if entry, ok := captureReadAuthorityEntry(key, group); ok {
+			if groups == nil {
+				groups = make(map[raftmember.GroupKey]laneReadAuthorityEntry, len(lane.host.groups))
+			}
+			groups[key] = entry
+		}
+	}
+	if len(groups) == 0 {
+		lane.readAuthoritySnap.Store(nil)
+		return
+	}
+	lane.readAuthoritySnap.Store(&laneReadAuthoritySnapshot{groups: groups})
 }
 
 func captureGroupSnapshotEntry(group *groupState) (laneGroupSnapshotEntry, bool) {
@@ -253,9 +368,9 @@ func (lane *ExecutionLane) ValidateReadAuthorityToken(
 }
 
 // TryValidateReadAuthorityToken is the opt-in concurrent validation edge used
-// by raftservice's immutable serving permit. It takes exactly one nonblocking
-// lane lock. Busy means that no Runtime observation was attempted; callers
-// must retain the exact token and use the ordinary queued validator.
+// by raftservice's immutable serving permit. On warm reads it validates against
+// an immutable atomic snapshot with zero mutex acquisitions and zero
+// allocations; cold, busy, or mutating lanes fall back to the lane lock.
 func (lane *ExecutionLane) TryValidateReadAuthorityToken(
 	key raftmember.GroupKey,
 	memberID, nodeIncarnation, term uint64,
@@ -264,7 +379,45 @@ func (lane *ExecutionLane) TryValidateReadAuthorityToken(
 	if err := lane.accepts(key); err != nil {
 		return false, err
 	}
+	if lane.set.state.Load() != executionLanesOpen {
+		return true, ErrHostClosed
+	}
 	entry := &lane.set.lanes[lane.index]
+	if snap := entry.readAuthoritySnap.Load(); snap != nil {
+		if snap.closed {
+			return true, ErrHostClosed
+		}
+		if item, ok := snap.lookup(key); ok && item.validatable {
+			if item.memberID != memberID || item.sourceOwner.Group != key ||
+				item.sourceOwner.MemberID != memberID || item.sourceOwner.NodeIncarnation != nodeIncarnation {
+				return true, raftmodel.ErrNotLeader
+			}
+			if item.status.MemberID != memberID || item.status.LeaderID != memberID || item.status.Term != term {
+				return true, raftmodel.ErrNotLeader
+			}
+			if token.Group != raftauthorityGroup(key) || token.Term != term ||
+				token.Holder != memberID || token.HolderIncarnation != nodeIncarnation {
+				return true, raftauthority.ErrObservationStale
+			}
+			if token != item.token && (!item.hasSecondToken || token != item.secondToken) {
+				return true, raftauthority.ErrObservationStale
+			}
+			now, nowErr := item.clock.Now()
+			// Re-verify the snapshot pointer and lane state after sampling the
+			// clock so a concurrent TransferLeader, QuiesceSQLGeneration, Close,
+			// or step-down that invalidated readAuthoritySnap cannot race past
+			// validation.
+			if entry.readAuthoritySnap.Load() == snap && lane.set.state.Load() == executionLanesOpen {
+				if nowErr != nil {
+					return true, nowErr
+				}
+				if now >= token.ExpiresAt {
+					return true, raftauthority.ErrRoundExpired
+				}
+				return true, nil
+			}
+		}
+	}
 	if entry.mu.TryRLock() {
 		if lane.set.state.Load() != executionLanesOpen || entry.host == nil {
 			entry.counters.calls.Add(1)
@@ -291,6 +444,7 @@ func (lane *ExecutionLane) TryValidateReadAuthorityToken(
 	defer entry.mu.Unlock()
 	entry.counters.calls.Add(1)
 	if lane.set.state.Load() != executionLanesOpen || entry.host == nil {
+		entry.invalidateReadAuthorityLocked()
 		entry.counters.rejected.Add(1)
 		return true, ErrHostClosed
 	}
@@ -298,15 +452,18 @@ func (lane *ExecutionLane) TryValidateReadAuthorityToken(
 		key, memberID, nodeIncarnation, term, token,
 	)
 	if err != nil {
+		entry.invalidateReadAuthorityLocked()
 		entry.counters.rejected.Add(1)
+	} else {
+		entry.publishReadAuthorityLocked()
 	}
 	return true, err
 }
 
-// TryReadPointAdmission is the one-lock warm point-read admission edge. Busy
-// means no Runtime state was observed and callers must use the serialized
-// Owner path. The callback runs before the lane unlocks, after the Host has
-// obtained a fresh leader status and exact authority token.
+// TryReadPointAdmission is the lock-free warm point-read admission edge. On
+// warm reads it loads an immutable atomic authority snapshot with zero mutex
+// acquisitions and zero allocations. Cold, renewal-due, or busy lanes fall
+// back to the lane lock (and return attempted=false if the lane is busy).
 func (lane *ExecutionLane) TryReadPointAdmission(
 	key raftmember.GroupKey,
 	expected raftmember.RuntimeIdentity,
@@ -316,31 +473,49 @@ func (lane *ExecutionLane) TryReadPointAdmission(
 	if err := lane.accepts(key); err != nil {
 		return false, false, false, PointReadAdmission{}, err
 	}
+	if lane.set.state.Load() != executionLanesOpen {
+		return true, false, false, PointReadAdmission{}, ErrHostClosed
+	}
 	entry := &lane.set.lanes[lane.index]
-	if entry.mu.TryRLock() {
-		if lane.set.state.Load() != executionLanesOpen || entry.host == nil {
-			entry.counters.calls.Add(1)
-			entry.counters.rejected.Add(1)
-			entry.mu.RUnlock()
+	if snap := entry.readAuthoritySnap.Load(); snap != nil {
+		if snap.closed {
 			return true, false, false, PointReadAdmission{}, ErrHostClosed
 		}
-		handled, rAdmitted, rAuthorized, rResult, rErr := entry.host.tryReadPointAdmissionReadOnly(
-			key, expected, term, authorize,
-		)
-		if handled {
-			entry.counters.calls.Add(1)
-			if rErr != nil {
-				entry.counters.rejected.Add(1)
+		if item, ok := snap.lookup(key); ok {
+			if item.identity != expected || item.memberID != expected.MemberID {
+				return true, false, false, PointReadAdmission{}, raftmodel.ErrNotLeader
 			}
-			entry.mu.RUnlock()
-			return true, rAdmitted, rAuthorized, rResult, rErr
+			if item.status.MemberID != expected.MemberID || item.status.LeaderID != expected.MemberID ||
+				item.status.Term != term {
+				return true, false, false, PointReadAdmission{Identity: item.identity, Status: item.status}, raftmodel.ErrNotLeader
+			}
+			if item.admissible {
+				now, nowErr := item.clock.Now()
+				// On clock fault (nowErr != nil) or concurrent invalidation,
+				// fall through to the locked path so readAuthoritySnap is
+				// invalidated and the caller falls back cleanly to the
+				// serialized Owner / ReadIndex path (matching tryReadPointAdmission).
+				if nowErr == nil && now < item.renewAt &&
+					entry.readAuthoritySnap.Load() == snap &&
+					lane.set.state.Load() == executionLanesOpen {
+					result = PointReadAdmission{Identity: item.identity, Status: item.status, Token: item.token}
+					if authorize != nil {
+						okAuth := authorize(item.identity, item.status, item.token)
+						if entry.readAuthoritySnap.Load() == snap && lane.set.state.Load() == executionLanesOpen {
+							return true, true, okAuth, result, nil
+						}
+					} else {
+						return true, true, true, result, nil
+					}
+				}
+			}
 		}
-		entry.mu.RUnlock()
 	}
 	if !entry.mu.TryLock() {
 		return false, false, false, PointReadAdmission{}, nil
 	}
 	defer entry.mu.Unlock()
+	entry.invalidateReadAuthorityLocked()
 	entry.counters.calls.Add(1)
 	if lane.set.state.Load() != executionLanesOpen || entry.host == nil {
 		entry.counters.rejected.Add(1)
@@ -351,6 +526,8 @@ func (lane *ExecutionLane) TryReadPointAdmission(
 	)
 	if err != nil {
 		entry.counters.rejected.Add(1)
+	} else if admitted {
+		entry.publishReadAuthorityLocked()
 	}
 	return true, admitted, authorized, result, err
 }
@@ -629,6 +806,7 @@ func (lane *ExecutionLane) Close() error {
 	l := &lane.set.lanes[lane.index]
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.invalidateReadAuthorityLocked()
 	err := l.host.Close()
 	l.syncSnapshotLocked()
 	return err
@@ -746,6 +924,7 @@ func (set *ExecutionLanes) addRuntime(runtime memberRuntime) error {
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	lane.counters.calls.Add(1)
 	if set.state.Load() != executionLanesOpen {
 		lane.counters.rejected.Add(1)
@@ -777,6 +956,7 @@ func (set *ExecutionLanes) withGroup(
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	lane.counters.calls.Add(1)
 	if set.state.Load() != executionLanesOpen {
 		lane.counters.rejected.Add(1)
@@ -801,6 +981,7 @@ func (set *ExecutionLanes) QuiesceSQLGeneration(key raftmember.GroupKey) error {
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	if set.state.Load() != executionLanesOpen {
 		return ErrHostClosed
 	}
@@ -837,6 +1018,7 @@ func (set *ExecutionLanes) InstallSQLGeneration(
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	if set.state.Load() != executionLanesOpen {
 		return ErrHostClosed
 	}
@@ -960,6 +1142,7 @@ func (set *ExecutionLanes) ReadAuthorityToken(
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	lane.counters.calls.Add(1)
 	if set.state.Load() != executionLanesOpen {
 		lane.counters.rejected.Add(1)
@@ -981,6 +1164,7 @@ func (set *ExecutionLanes) ValidateReadAuthorityToken(
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	lane.counters.calls.Add(1)
 	if set.state.Load() != executionLanesOpen {
 		lane.counters.rejected.Add(1)
@@ -1091,6 +1275,7 @@ func (set *ExecutionLanes) requestTickActiveLane(laneIndex int) (int, int, error
 	}
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	lane.counters.calls.Add(1)
 	if set.state.Load() != executionLanesOpen {
 		lane.counters.rejected.Add(1)
@@ -1353,6 +1538,7 @@ func (set *ExecutionLanes) RunOne(index int) (Progress, bool, error) {
 	lane := &set.lanes[index]
 	lane.mu.Lock()
 	defer lane.mu.Unlock()
+	lane.invalidateReadAuthorityLocked()
 	lane.counters.calls.Add(1)
 	if set.state.Load() != executionLanesOpen {
 		lane.counters.rejected.Add(1)
@@ -1455,6 +1641,7 @@ func (set *ExecutionLanes) Close() error {
 	var joined error
 	for index := range set.lanes {
 		lane := &set.lanes[index]
+		lane.invalidateReadAuthorityLocked()
 		if lane.host != nil {
 			joined = errors.Join(joined, lane.host.Close())
 			lane.syncSnapshotLocked()

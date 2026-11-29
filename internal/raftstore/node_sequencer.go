@@ -1333,7 +1333,7 @@ func (q *NodeSubmissionSequencer) failAccepted(err error) {
 const (
 	sequencerCoalesceWindow     = 40 * time.Microsecond
 	sequencerConcurrentHold     = 20 * time.Millisecond
-	sequencerCoalesceTargetWave = 4
+	sequencerCoalesceTargetWave = 8
 )
 
 func (q *NodeSubmissionSequencer) run() {
