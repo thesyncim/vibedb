@@ -1,0 +1,858 @@
+package gatewayruntime
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/rafttransport"
+)
+
+const (
+	defaultShardControlIdleTimeout        = 60 * time.Second
+	defaultShardControlMaxIdlePerEndpoint = 4
+	maxShardControlRetryBufferBytes       = 64 << 10
+)
+
+type gatewayShardControlPoolKey struct {
+	node    rafttransport.NodeID
+	address string
+}
+
+type gatewayIdleShardControlConn struct {
+	conn      rafttransport.PeerConnection
+	tlsGen    uint64
+	idleSince time.Time
+}
+
+func (opener *gatewayShardControlOpener) nowTime() time.Time {
+	if opener != nil && opener.now != nil {
+		return opener.now()
+	}
+	return time.Now()
+}
+
+func (opener *gatewayShardControlOpener) isIdleExpiredLocked(idleSince, now time.Time) bool {
+	if opener.idleTimeout <= 0 {
+		return false
+	}
+	return now.Sub(idleSince) >= opener.idleTimeout
+}
+
+// Handshakes returns the total number of completed mTLS handshakes performed
+// by this opener.
+func (opener *gatewayShardControlOpener) Handshakes() uint64 {
+	if opener == nil {
+		return 0
+	}
+	return opener.handshakes.Load()
+}
+
+// IdleCount returns the number of currently cached idle mTLS connections.
+func (opener *gatewayShardControlOpener) IdleCount() int {
+	if opener == nil {
+		return 0
+	}
+	opener.mu.RLock()
+	defer opener.mu.RUnlock()
+	return opener.idleCount
+}
+
+// RotateTLS installs a newer mTLS profile and invalidates all pooled idle
+// connections. Any currently checked-out connections will be closed rather
+// than re-pooled when their callers finish.
+func (opener *gatewayShardControlOpener) RotateTLS(tls *rafttransport.PeerTLS) error {
+	if opener == nil || tls == nil {
+		return errGatewayReplicaControl
+	}
+	opener.mu.Lock()
+	if opener.closed {
+		opener.mu.Unlock()
+		return net.ErrClosed
+	}
+	opener.tls = tls
+	opener.tlsGeneration++
+	toClose := opener.drainAllIdleLocked()
+	opener.mu.Unlock()
+	closePeerConnections(toClose)
+	return nil
+}
+
+// Close shuts down the opener, cancels any in-flight transparent redials, and
+// closes every pooled idle mTLS connection. Calling Close more than once is
+// safe and idempotent.
+func (opener *gatewayShardControlOpener) Close() error {
+	if opener == nil {
+		return nil
+	}
+	opener.mu.Lock()
+	if opener.closed {
+		opener.mu.Unlock()
+		return nil
+	}
+	opener.closed = true
+	cancel := opener.closeCancel
+	toClose := opener.drainAllIdleLocked()
+	opener.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return closePeerConnections(toClose)
+}
+
+func (opener *gatewayShardControlOpener) drainAllIdleLocked() []rafttransport.PeerConnection {
+	if opener.idleCount == 0 || len(opener.pool) == 0 {
+		opener.pool = nil
+		opener.idleCount = 0
+		return nil
+	}
+	toClose := make([]rafttransport.PeerConnection, 0, opener.idleCount)
+	for key, entries := range opener.pool {
+		for _, entry := range entries {
+			if entry.conn != nil {
+				toClose = append(toClose, entry.conn)
+			}
+		}
+		delete(opener.pool, key)
+	}
+	opener.idleCount = 0
+	return toClose
+}
+
+func (opener *gatewayShardControlOpener) evictKeyLocked(key gatewayShardControlPoolKey, dst []rafttransport.PeerConnection) []rafttransport.PeerConnection {
+	entries := opener.pool[key]
+	if len(entries) == 0 {
+		return dst
+	}
+	for _, entry := range entries {
+		if entry.conn != nil {
+			dst = append(dst, entry.conn)
+		}
+	}
+	opener.idleCount -= len(entries)
+	delete(opener.pool, key)
+	return dst
+}
+
+func (opener *gatewayShardControlOpener) popIdle(
+	key gatewayShardControlPoolKey,
+) (gatewayIdleShardControlConn, bool, bool) {
+	now := opener.nowTime()
+	var toClose []rafttransport.PeerConnection
+
+	opener.mu.Lock()
+	if opener.closed {
+		opener.mu.Unlock()
+		return gatewayIdleShardControlConn{}, false, true
+	}
+	entries := opener.pool[key]
+	for len(entries) > 0 {
+		last := len(entries) - 1
+		entry := entries[last]
+		entries[last] = gatewayIdleShardControlConn{}
+		entries = entries[:last]
+		opener.idleCount--
+		if entry.conn == nil {
+			continue
+		}
+		if entry.tlsGen != opener.tlsGeneration || opener.isIdleExpiredLocked(entry.idleSince, now) {
+			toClose = append(toClose, entry.conn)
+			continue
+		}
+		if len(entries) == 0 {
+			delete(opener.pool, key)
+		} else {
+			opener.pool[key] = entries
+		}
+		opener.mu.Unlock()
+		closePeerConnections(toClose)
+		return entry, true, false
+	}
+	delete(opener.pool, key)
+	opener.mu.Unlock()
+	closePeerConnections(toClose)
+	return gatewayIdleShardControlConn{}, false, false
+}
+
+func (opener *gatewayShardControlOpener) putIdle(
+	key gatewayShardControlPoolKey,
+	conn rafttransport.PeerConnection,
+	tlsGen uint64,
+) {
+	if opener == nil || conn == nil {
+		return
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return
+	}
+	now := opener.nowTime()
+	var toClose []rafttransport.PeerConnection
+
+	opener.mu.Lock()
+	if opener.closed || tlsGen != opener.tlsGeneration || opener.maxIdlePerEndpoint <= 0 {
+		opener.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	if opener.pool == nil {
+		opener.pool = make(map[gatewayShardControlPoolKey][]gatewayIdleShardControlConn)
+	}
+	// Sweep expired or stale-generation entries from this bucket before inserting.
+	entries := opener.pool[key]
+	kept := entries[:0]
+	for _, entry := range entries {
+		if entry.conn == nil {
+			opener.idleCount--
+			continue
+		}
+		if entry.tlsGen != opener.tlsGeneration || opener.isIdleExpiredLocked(entry.idleSince, now) {
+			toClose = append(toClose, entry.conn)
+			opener.idleCount--
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	for len(kept) >= opener.maxIdlePerEndpoint {
+		toClose = append(toClose, kept[0].conn)
+		kept[0] = gatewayIdleShardControlConn{}
+		kept = kept[1:]
+		opener.idleCount--
+	}
+	maxTotal := cap(opener.slots)
+	if opener.idleCount >= maxTotal {
+		// Evict one oldest idle connection from another bucket to stay bounded.
+		var oldestKey gatewayShardControlPoolKey
+		var oldestTime time.Time
+		foundOldest := false
+		for k, bucket := range opener.pool {
+			if k == key || len(bucket) == 0 {
+				continue
+			}
+			if !foundOldest || bucket[0].idleSince.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = bucket[0].idleSince
+				foundOldest = true
+			}
+		}
+		if foundOldest {
+			bucket := opener.pool[oldestKey]
+			toClose = append(toClose, bucket[0].conn)
+			bucket[0] = gatewayIdleShardControlConn{}
+			bucket = bucket[1:]
+			opener.idleCount--
+			if len(bucket) == 0 {
+				delete(opener.pool, oldestKey)
+			} else {
+				opener.pool[oldestKey] = bucket
+			}
+		} else if len(kept) > 0 {
+			toClose = append(toClose, kept[0].conn)
+			kept[0] = gatewayIdleShardControlConn{}
+			kept = kept[1:]
+			opener.idleCount--
+		} else {
+			opener.mu.Unlock()
+			closePeerConnections(toClose)
+			_ = conn.Close()
+			return
+		}
+	}
+	kept = append(kept, gatewayIdleShardControlConn{
+		conn:      conn,
+		tlsGen:    tlsGen,
+		idleSince: now,
+	})
+	opener.pool[key] = kept
+	opener.idleCount++
+	opener.mu.Unlock()
+	closePeerConnections(toClose)
+}
+
+func (opener *gatewayShardControlOpener) dialFresh(
+	ctx context.Context,
+	node rafttransport.NodeID,
+	address string,
+) (rafttransport.PeerConnection, uint64, error) {
+	opener.mu.RLock()
+	if opener.closed {
+		opener.mu.RUnlock()
+		return nil, 0, net.ErrClosed
+	}
+	tlsProfile := opener.tls
+	tlsGen := opener.tlsGeneration
+	dialFn := opener.dial
+	deadlineFn := opener.deadline
+	opener.mu.RUnlock()
+
+	raw, err := dialFn(ctx, address)
+	if err != nil || raw == nil {
+		if raw != nil {
+			_ = raw.Close()
+		}
+		return nil, 0, errors.Join(err, errGatewayReplicaControl)
+	}
+	connection, err := tlsProfile.Client(
+		ctx, raw, node, rafttransport.TrafficShardControl, deadlineFn,
+	)
+	if err != nil {
+		// A failed TLS handshake does not transfer ownership of the raw
+		// transport. Leaving it open lets exact control retries accumulate
+		// half-open server handshakes until the shard is effectively wedged.
+		_ = raw.Close()
+		return nil, 0, err
+	}
+	opener.handshakes.Add(1)
+
+	opener.mu.RLock()
+	closed := opener.closed
+	opener.mu.RUnlock()
+	if closed {
+		_ = connection.Close()
+		return nil, 0, net.ErrClosed
+	}
+	return connection, tlsGen, nil
+}
+
+func closePeerConnections(connections []rafttransport.PeerConnection) error {
+	var err error
+	for _, conn := range connections {
+		if conn == nil {
+			continue
+		}
+		if closeErr := conn.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			err = errors.Join(err, closeErr)
+		}
+	}
+	return err
+}
+
+func isShardControlTransportClosed(err error) bool {
+	if err == nil {
+		return false
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return false
+	}
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED)
+}
+
+func writeAllConn(conn net.Conn, data []byte) error {
+	for offset := 0; offset < len(data); {
+		n, err := conn.Write(data[offset:])
+		if n > 0 {
+			offset += n
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+// gatewayPooledPeerConnection wraps an authenticated shard-control connection
+// checked out from gatewayShardControlOpener. It transparently redials once on
+// broken pipe/EOF for reused idle connections before any response bytes arrive,
+// and returns clean completed connections to the idle pool on Close().
+type gatewayPooledPeerConnection struct {
+	opener  *gatewayShardControlOpener
+	key     gatewayShardControlPoolKey
+	release func()
+
+	mu            sync.Mutex
+	conn          rafttransport.PeerConnection
+	tlsGen        uint64
+	peerIdentity  rafttransport.PeerIdentity
+	peerKeyDigest [sha256.Size]byte
+	trafficClass  rafttransport.TrafficClass
+	localAddr     net.Addr
+	remoteAddr    net.Addr
+	reused        bool
+	canRetry      bool
+	reqBuf        []byte
+	wrote         bool
+	read          bool
+	tainted       bool
+	closed        bool
+	ioActive      int
+	readDeadline  time.Time
+	writeDeadline time.Time
+	cancelRedial  context.CancelFunc
+}
+
+func newGatewayPooledPeerConnection(
+	opener *gatewayShardControlOpener,
+	key gatewayShardControlPoolKey,
+	conn rafttransport.PeerConnection,
+	tlsGen uint64,
+	reused bool,
+	release func(),
+) *gatewayPooledPeerConnection {
+	return &gatewayPooledPeerConnection{
+		opener:        opener,
+		key:           key,
+		release:       release,
+		conn:          conn,
+		tlsGen:        tlsGen,
+		peerIdentity:  conn.PeerIdentity(),
+		peerKeyDigest: conn.PeerKeyDigest(),
+		trafficClass:  conn.TrafficClass(),
+		localAddr:     conn.LocalAddr(),
+		remoteAddr:    conn.RemoteAddr(),
+		reused:        reused,
+		canRetry:      reused,
+	}
+}
+
+func (c *gatewayPooledPeerConnection) PeerIdentity() rafttransport.PeerIdentity {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peerIdentity
+}
+
+func (c *gatewayPooledPeerConnection) PeerKeyDigest() [sha256.Size]byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.peerKeyDigest
+}
+
+func (c *gatewayPooledPeerConnection) TrafficClass() rafttransport.TrafficClass {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.trafficClass
+}
+
+func (c *gatewayPooledPeerConnection) LocalAddr() net.Addr {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.localAddr
+}
+
+func (c *gatewayPooledPeerConnection) RemoteAddr() net.Addr {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.remoteAddr
+}
+
+func (c *gatewayPooledPeerConnection) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
+	c.readDeadline = t
+	c.writeDeadline = t
+	conn := c.conn
+	c.ioActive++
+	c.mu.Unlock()
+
+	err := conn.SetDeadline(t)
+
+	c.mu.Lock()
+	if err != nil {
+		c.tainted = true
+	}
+	c.ioActive--
+	closeNow := c.closed && c.ioActive == 0
+	c.mu.Unlock()
+	if closeNow {
+		_ = conn.Close()
+	}
+	return err
+}
+
+func (c *gatewayPooledPeerConnection) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
+	c.readDeadline = t
+	conn := c.conn
+	c.ioActive++
+	c.mu.Unlock()
+
+	err := conn.SetReadDeadline(t)
+
+	c.mu.Lock()
+	if err != nil {
+		c.tainted = true
+	}
+	c.ioActive--
+	closeNow := c.closed && c.ioActive == 0
+	c.mu.Unlock()
+	if closeNow {
+		_ = conn.Close()
+	}
+	return err
+}
+
+func (c *gatewayPooledPeerConnection) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
+	c.writeDeadline = t
+	conn := c.conn
+	c.ioActive++
+	c.mu.Unlock()
+
+	err := conn.SetWriteDeadline(t)
+
+	c.mu.Lock()
+	if err != nil {
+		c.tainted = true
+	}
+	c.ioActive--
+	closeNow := c.closed && c.ioActive == 0
+	c.mu.Unlock()
+	if closeNow {
+		_ = conn.Close()
+	}
+	return err
+}
+
+func (c *gatewayPooledPeerConnection) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	conn := c.conn
+	c.ioActive++
+	canRetry := c.canRetry
+	if canRetry {
+		if len(c.reqBuf)+len(p) <= maxShardControlRetryBufferBytes {
+			c.reqBuf = append(c.reqBuf, p...)
+		} else {
+			c.canRetry = false
+			c.reqBuf = nil
+			canRetry = false
+		}
+	}
+	c.mu.Unlock()
+
+	n, err := conn.Write(p)
+	if err == nil {
+		c.mu.Lock()
+		c.wrote = true
+		c.ioActive--
+		closeNow := c.closed && c.ioActive == 0
+		c.mu.Unlock()
+		if closeNow {
+			_ = conn.Close()
+		}
+		return n, nil
+	}
+
+	if canRetry && isShardControlTransportClosed(err) {
+		freshConn, redialErr := c.redialAndReplay(conn, false)
+		if redialErr == nil {
+			c.mu.Lock()
+			c.ioActive--
+			closeNow := c.closed && c.ioActive == 0
+			c.mu.Unlock()
+			if closeNow {
+				_ = freshConn.Close()
+				return 0, net.ErrClosed
+			}
+			return len(p), nil
+		}
+		return 0, redialErr
+	}
+
+	c.mu.Lock()
+	c.canRetry = false
+	c.reqBuf = nil
+	c.tainted = true
+	c.ioActive--
+	closeNow := c.closed && c.ioActive == 0
+	c.mu.Unlock()
+	if closeNow {
+		_ = conn.Close()
+	}
+	return n, err
+}
+
+func (c *gatewayPooledPeerConnection) Read(dst []byte) (int, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	conn := c.conn
+	c.ioActive++
+	canRetry := c.canRetry && len(c.reqBuf) > 0
+	c.mu.Unlock()
+
+	n, err := conn.Read(dst)
+	if n > 0 {
+		c.mu.Lock()
+		c.canRetry = false
+		c.reqBuf = nil
+		c.read = true
+		if err != nil {
+			c.tainted = true
+		}
+		c.ioActive--
+		closeNow := c.closed && c.ioActive == 0
+		c.mu.Unlock()
+		if closeNow {
+			_ = conn.Close()
+		}
+		return n, err
+	}
+
+	if err != nil && canRetry && isShardControlTransportClosed(err) {
+		freshConn, redialErr := c.redialAndReplay(conn, true)
+		if redialErr != nil {
+			return 0, redialErr
+		}
+		c.mu.Lock()
+		rd := c.readDeadline
+		c.mu.Unlock()
+		if !rd.IsZero() {
+			if deadlineErr := freshConn.SetReadDeadline(rd); deadlineErr != nil {
+				c.mu.Lock()
+				c.tainted = true
+				c.ioActive--
+				closeNow := c.closed && c.ioActive == 0
+				c.mu.Unlock()
+				if closeNow {
+					_ = freshConn.Close()
+				}
+				return 0, deadlineErr
+			}
+		}
+		n, err = freshConn.Read(dst)
+		c.mu.Lock()
+		if n > 0 {
+			c.read = true
+		}
+		if err != nil {
+			c.tainted = true
+		}
+		c.ioActive--
+		closeNow := c.closed && c.ioActive == 0
+		c.mu.Unlock()
+		if closeNow {
+			_ = freshConn.Close()
+		}
+		return n, err
+	}
+
+	c.mu.Lock()
+	if err != nil {
+		c.canRetry = false
+		c.reqBuf = nil
+		c.tainted = true
+	}
+	c.ioActive--
+	closeNow := c.closed && c.ioActive == 0
+	c.mu.Unlock()
+	if closeNow {
+		_ = conn.Close()
+	}
+	return n, err
+}
+
+// redialAndReplay replaces a stale pooled connection with a freshly dialed
+// authenticated stream and replays the buffered request bytes. Caller MUST
+// hold one c.ioActive reference; on error this method decrements c.ioActive.
+func (c *gatewayPooledPeerConnection) redialAndReplay(
+	deadConn rafttransport.PeerConnection,
+	fromRead bool,
+) (rafttransport.PeerConnection, error) {
+	_ = deadConn.Close()
+
+	c.mu.Lock()
+	if c.closed {
+		c.canRetry = false
+		c.reqBuf = nil
+		c.tainted = true
+		c.ioActive--
+		c.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	reqBytes := append([]byte(nil), c.reqBuf...)
+	var ioDeadline time.Time
+	if fromRead {
+		ioDeadline = c.readDeadline
+	} else {
+		ioDeadline = c.writeDeadline
+	}
+	baseCtx := c.opener.closeCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	redialCtx, cancel := context.WithCancel(baseCtx)
+	if !ioDeadline.IsZero() {
+		var deadlineCancel context.CancelFunc
+		redialCtx, deadlineCancel = context.WithDeadline(redialCtx, ioDeadline)
+		prevCancel := cancel
+		cancel = func() {
+			deadlineCancel()
+			prevCancel()
+		}
+	}
+	c.cancelRedial = cancel
+	c.mu.Unlock()
+
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		c.cancelRedial = nil
+		c.mu.Unlock()
+	}()
+
+	freshConn, freshTLSGen, err := c.opener.dialFresh(redialCtx, c.key.node, c.key.address)
+	if err != nil {
+		c.mu.Lock()
+		c.canRetry = false
+		c.reqBuf = nil
+		c.tainted = true
+		c.ioActive--
+		c.mu.Unlock()
+		return nil, err
+	}
+
+	if !ioDeadline.IsZero() {
+		if err := freshConn.SetWriteDeadline(ioDeadline); err != nil {
+			_ = freshConn.Close()
+			c.mu.Lock()
+			c.canRetry = false
+			c.reqBuf = nil
+			c.tainted = true
+			c.ioActive--
+			c.mu.Unlock()
+			return nil, err
+		}
+	}
+	if err := writeAllConn(freshConn, reqBytes); err != nil {
+		_ = freshConn.Close()
+		c.mu.Lock()
+		c.canRetry = false
+		c.reqBuf = nil
+		c.tainted = true
+		c.ioActive--
+		c.mu.Unlock()
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.canRetry = false
+		c.reqBuf = nil
+		c.tainted = true
+		c.ioActive--
+		c.mu.Unlock()
+		_ = freshConn.Close()
+		return nil, net.ErrClosed
+	}
+	readDeadline := c.readDeadline
+	writeDeadline := c.writeDeadline
+	c.mu.Unlock()
+
+	if !readDeadline.IsZero() {
+		if err := freshConn.SetReadDeadline(readDeadline); err != nil {
+			_ = freshConn.Close()
+			c.mu.Lock()
+			c.canRetry = false
+			c.reqBuf = nil
+			c.tainted = true
+			c.ioActive--
+			c.mu.Unlock()
+			return nil, err
+		}
+	}
+	if fromRead || !writeDeadline.IsZero() {
+		if err := freshConn.SetWriteDeadline(writeDeadline); err != nil {
+			_ = freshConn.Close()
+			c.mu.Lock()
+			c.canRetry = false
+			c.reqBuf = nil
+			c.tainted = true
+			c.ioActive--
+			c.mu.Unlock()
+			return nil, err
+		}
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.canRetry = false
+		c.reqBuf = nil
+		c.tainted = true
+		c.ioActive--
+		c.mu.Unlock()
+		_ = freshConn.Close()
+		return nil, net.ErrClosed
+	}
+	c.conn = freshConn
+	c.tlsGen = freshTLSGen
+	c.peerIdentity = freshConn.PeerIdentity()
+	c.peerKeyDigest = freshConn.PeerKeyDigest()
+	c.trafficClass = freshConn.TrafficClass()
+	c.localAddr = freshConn.LocalAddr()
+	c.remoteAddr = freshConn.RemoteAddr()
+	c.reused = false
+	c.canRetry = false
+	c.reqBuf = nil
+	c.wrote = true
+	c.mu.Unlock()
+	return freshConn, nil
+}
+
+func (c *gatewayPooledPeerConnection) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	cancelRedial := c.cancelRedial
+	conn := c.conn
+	tlsGen := c.tlsGen
+	ioActive := c.ioActive
+	if ioActive > 0 {
+		c.tainted = true
+	}
+	poolable := c.wrote && c.read && !c.tainted && ioActive == 0
+	release := c.release
+	c.release = nil
+	c.reqBuf = nil
+	c.mu.Unlock()
+
+	if cancelRedial != nil {
+		cancelRedial()
+	}
+	var closeErr error
+	if poolable {
+		c.opener.putIdle(c.key, conn, tlsGen)
+	} else if conn != nil {
+		closeErr = conn.Close()
+	}
+	if release != nil {
+		release()
+	}
+	return closeErr
+}

@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
+	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
@@ -40,12 +45,14 @@ func (services rf3ControlServices) mux() (*shardcontrol.Mux, error) {
 		}
 	}
 	add(shardservice.MembershipGrantRequestDiscriminator(), services.membership)
-	add(replicacontrol.RequestDiscriminator(), services.observation)
+	add(replicacontrol.RequestDiscriminator(), rf3SingleRequestObservationHandler{inner: services.observation})
 	add(servicemetrics.RequestDiscriminator(), services.metrics)
 	add(replicacontrol.CapacityRequestDiscriminator(), services.capacity)
 	add(nodecontrol.PreparationSourceRequestDiscriminator(), services.preparation)
 	add(rafttransport.EnrollmentRequestDiscriminator(), services.enrollment)
-	add(clusterbackup.LiveRequestDiscriminator(), services.backup)
+	if services.backup != nil {
+		add(clusterbackup.LiveRequestDiscriminator(), rf3CloseAfterRequestHandler{inner: services.backup})
+	}
 	add(snapshottransfer.SourceControlRequestDiscriminator(), services.source)
 	add(replicaaction.RequestDiscriminator(), services.action)
 	add(publicshardcontrol.RequestDiscriminator(), services.split)
@@ -96,4 +103,150 @@ func newRF3ReplicaActionControl(journal replicaaction.Journal, owner replicaacti
 		},
 		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 32,
 	})
+}
+
+const rf3ControlIdleTimeout = 90 * time.Second
+
+// serveRF3ControlStream reuses one mutually authenticated shard-control mTLS
+// stream across sequential RPCs until the peer closes cleanly, idleTimeout
+// elapses, ctx cancels, or a request fails.
+func serveRF3ControlStream(
+	ctx context.Context,
+	mux *shardcontrol.Mux,
+	connection rafttransport.PeerConnection,
+	idleTimeout time.Duration,
+) error {
+	if mux == nil || ctx == nil || connection == nil {
+		if connection != nil {
+			_ = connection.Close()
+		}
+		return shardcontrol.ErrMux
+	}
+	defer connection.Close()
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
+
+	if idleTimeout <= 0 {
+		idleTimeout = rf3ControlIdleTimeout
+	}
+
+	var closeAfter atomic.Bool
+	streamCtx := context.WithValue(ctx, rf3ControlCloseAfterKey{}, &closeAfter)
+	keepAlive := &rf3KeepAliveControlConn{PeerConnection: connection}
+	for requestIndex := 0; ; requestIndex++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		var reqConn rafttransport.PeerConnection = keepAlive
+		if requestIndex > 0 {
+			if err := connection.SetDeadline(time.Time{}); err != nil {
+				return nil
+			}
+			deadline := time.Now().Add(idleTimeout)
+			if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+				deadline = ctxDeadline
+			}
+			if err := connection.SetReadDeadline(deadline); err != nil {
+				return nil
+			}
+			var first [1]byte
+			if _, err := io.ReadFull(connection, first[:]); err != nil {
+				var netErr net.Error
+				if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+					errors.Is(err, io.ErrClosedPipe) || ctx.Err() != nil ||
+					(errors.As(err, &netErr) && netErr.Timeout()) {
+					return nil
+				}
+				return err
+			}
+			reqConn = &rf3PrefixKeepAliveControlConn{
+				PeerConnection: connection,
+				first:          first[0],
+			}
+		}
+		if err := mux.Serve(streamCtx, reqConn); err != nil {
+			return err
+		}
+		if closeAfter.Load() {
+			return nil
+		}
+	}
+}
+
+// rf3KeepAliveControlConn prevents per-request handlers' defer Close() from
+// tearing down a persistent authenticated shard-control stream. The outer
+// serveRF3ControlStream owns actual connection closure and ctx cancellation.
+type rf3KeepAliveControlConn struct {
+	rafttransport.PeerConnection
+}
+
+func (*rf3KeepAliveControlConn) Close() error { return nil }
+
+// rf3PrefixKeepAliveControlConn replays the first discriminator byte peeked
+// during idle keep-alive waiting before reading the remaining bytes from the
+// underlying authenticated stream.
+type rf3PrefixKeepAliveControlConn struct {
+	rafttransport.PeerConnection
+	first byte
+	used  bool
+}
+
+func (c *rf3PrefixKeepAliveControlConn) Read(dst []byte) (int, error) {
+	if !c.used && len(dst) != 0 {
+		dst[0] = c.first
+		c.used = true
+		return 1, nil
+	}
+	return c.PeerConnection.Read(dst)
+}
+
+func (*rf3PrefixKeepAliveControlConn) Close() error { return nil }
+
+// rf3SingleRequestObservationHandler bounds each replicacontrol.Service.Serve
+// dispatch to one request/response exchange so HealthOnly requests return
+// cleanly to serveRF3ControlStream and allow arbitrary subsequent shard-control
+// discriminators (including more HealthOnly probes) on the same mTLS stream.
+type rf3SingleRequestObservationHandler struct {
+	inner shardcontrol.Handler
+}
+
+func (h rf3SingleRequestObservationHandler) Serve(ctx context.Context, conn rafttransport.PeerConnection) error {
+	return h.inner.Serve(ctx, &rf3SingleRequestObservationConn{PeerConnection: conn})
+}
+
+type rf3SingleRequestObservationConn struct {
+	rafttransport.PeerConnection
+	wrote atomic.Bool
+}
+
+func (c *rf3SingleRequestObservationConn) Write(p []byte) (int, error) {
+	n, err := c.PeerConnection.Write(p)
+	if n > 0 {
+		c.wrote.Store(true)
+	}
+	return n, err
+}
+
+func (c *rf3SingleRequestObservationConn) Read(p []byte) (int, error) {
+	if c.wrote.Load() {
+		return 0, io.EOF
+	}
+	return c.PeerConnection.Read(p)
+}
+
+type rf3ControlCloseAfterKey struct{}
+
+// rf3CloseAfterRequestHandler marks the enclosing serveRF3ControlStream to
+// close the underlying mTLS connection immediately after this request returns.
+// Protocols such as clusterbackup.LiveClient.Export rely on server EOF to
+// confirm there are no trailing bytes after the streamed artifact.
+type rf3CloseAfterRequestHandler struct {
+	inner shardcontrol.Handler
+}
+
+func (h rf3CloseAfterRequestHandler) Serve(ctx context.Context, conn rafttransport.PeerConnection) error {
+	if flag, ok := ctx.Value(rf3ControlCloseAfterKey{}).(*atomic.Bool); ok && flag != nil {
+		flag.Store(true)
+	}
+	return h.inner.Serve(ctx, conn)
 }
