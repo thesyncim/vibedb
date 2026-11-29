@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -274,53 +279,293 @@ func TestPostgreSQLReadPolicyIsPerSession(t *testing.T) {
 	}
 }
 
-func TestPostgreSQLReadPolicyFollowerKeepsWritesOnTheLeader(t *testing.T) {
-	for name, profiles := range map[string]map[OperationClass]Profile{
-		"default-profiles": DefaultProfiles(),
-		// Even a Go-API follower profile does not move a write's own reads.
-		"follower-profiles": followerProfiles(),
-	} {
-		t.Run(name, func(t *testing.T) {
-			server, _, client, writes := newReadPolicyPGServer(t, profiles)
-			session := openSQLDiagnosticWireSession(t, server)
-			readPolicyCommand(t, session, `SET vibedb.read_policy = 'follower'`)
-			takeReadPolicyLegs(client)
-			for _, test := range []struct {
-				sql   string
-				reads int
-				ddl   bool
-			}{
-				{sql: `INSERT INTO messages VALUES ('{"id":"b"}')`},
-				{sql: `UPDATE messages SET body = 'x' WHERE id = 'a'`},
-				{sql: `DELETE FROM messages WHERE id = 'a'`},
-				// The read-then-write rewrites read the matched rows or the
-				// source through the Executor on the write's behalf.
-				{sql: `UPDATE messages SET body = 'x' WHERE body = 'y'`, reads: 2},
-				{sql: `DELETE FROM messages WHERE body = 'y'`, reads: 2},
-				{sql: `INSERT INTO messages SELECT id FROM messages`, reads: 2},
-				{sql: `CREATE TABLE copies AS SELECT id FROM messages`, reads: 2, ddl: true},
-				{sql: `CREATE TABLE other (id TEXT PRIMARY KEY)`, ddl: true},
-			} {
-				if test.reads != 0 && !test.ddl {
-					writes.mu.Lock()
-					writes.generalize[test.sql] = true
-					writes.mu.Unlock()
-				}
-				readPolicyCommand(t, session, test.sql)
-				expectStrongLegs(t, client, test.sql, test.reads)
-				writes.mu.Lock()
-				wrote, schema := len(writes.writes), len(writes.ddl)
-				writes.writes, writes.ddl = nil, nil
-				writes.mu.Unlock()
-				if (test.ddl && schema != 1) || (!test.ddl && wrote == 0) {
-					t.Fatalf("%s: writes=%d ddl=%d", test.sql, wrote, schema)
-				}
-			}
-			// The session's reads still take the follower path afterwards.
-			readPolicyRows(t, session, readPolicyPointSQL)
-			expectFollowerLegs(t, client, "SELECT after writes", 1)
-		})
+func TestPostgreSQLReadPolicyKeepsWritesOnTheLeader(t *testing.T) {
+	for _, policy := range []string{"follower", "stale"} {
+		for name, profiles := range map[string]map[OperationClass]Profile{
+			"default-profiles": DefaultProfiles(),
+			// Even a Go-API follower profile does not move a write's own reads.
+			"follower-profiles": followerProfiles(),
+		} {
+			t.Run(policy+"/"+name, func(t *testing.T) {
+				testReadPolicyKeepsWritesOnTheLeader(t, policy, profiles)
+			})
+		}
 	}
+}
+
+func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles map[OperationClass]Profile) {
+	server, executor, client, writes := newReadPolicyPGServer(t, profiles)
+	wall := fixStaleReadClock(executor)
+	session := openSQLDiagnosticWireSession(t, server)
+	readPolicyCommand(t, session, `SET vibedb.read_policy = '`+policy+`'`)
+	takeReadPolicyLegs(client)
+	for _, test := range []struct {
+		sql   string
+		reads int
+		ddl   bool
+	}{
+		{sql: `INSERT INTO messages VALUES ('{"id":"b"}')`},
+		{sql: `UPDATE messages SET body = 'x' WHERE id = 'a'`},
+		{sql: `DELETE FROM messages WHERE id = 'a'`},
+		// The read-then-write rewrites read the matched rows or the
+		// source through the Executor on the write's behalf.
+		{sql: `UPDATE messages SET body = 'x' WHERE body = 'y'`, reads: 2},
+		{sql: `DELETE FROM messages WHERE body = 'y'`, reads: 2},
+		{sql: `INSERT INTO messages SELECT id FROM messages`, reads: 2},
+		{sql: `CREATE TABLE copies AS SELECT id FROM messages`, reads: 2, ddl: true},
+		{sql: `CREATE TABLE other (id TEXT PRIMARY KEY)`, ddl: true},
+	} {
+		if test.reads != 0 && !test.ddl {
+			writes.mu.Lock()
+			writes.generalize[test.sql] = true
+			writes.mu.Unlock()
+		}
+		readPolicyCommand(t, session, test.sql)
+		expectStrongLegs(t, client, test.sql, test.reads)
+		writes.mu.Lock()
+		wrote, schema := len(writes.writes), len(writes.ddl)
+		writes.writes, writes.ddl = nil, nil
+		writes.mu.Unlock()
+		if (test.ddl && schema != 1) || (!test.ddl && wrote == 0) {
+			t.Fatalf("%s: writes=%d ddl=%d", test.sql, wrote, schema)
+		}
+	}
+	// The session's reads still take the policy's path afterwards.
+	readPolicyRows(t, session, readPolicyPointSQL)
+	if policy == "stale" {
+		expectStaleLegs(t, client, "SELECT after writes", 1, wall.cut(pgwire.DefaultReadStaleness))
+	} else {
+		expectFollowerLegs(t, client, "SELECT after writes", 1)
+	}
+}
+
+// staleReadWall is a fixed physical clock behind an Executor's HLC, so the
+// cut a ReadStale read mints is exactly wall - staleness.
+type staleReadWall struct{ nanos atomic.Int64 }
+
+func fixStaleReadClock(executor *Executor) *staleReadWall {
+	wall := &staleReadWall{}
+	wall.nanos.Store(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC).UnixNano())
+	executor.clock.Store(hlc.NewClock(wall.nanos.Load, hlc.DefaultMaxOffset))
+	return wall
+}
+
+// advance moves the wall forward, so a cut that was memoized rather than
+// minted per execution is caught.
+func (w *staleReadWall) advance() { w.nanos.Add(int64(time.Second)) }
+
+func (w *staleReadWall) cut(staleness time.Duration) hlc.Timestamp {
+	return hlc.Timestamp{WallTime: w.nanos.Load() - int64(staleness)}
+}
+
+// expectStaleLegs asserts one closed-timestamp follower leg per target, each
+// carrying cut, with no barrier.
+func expectStaleLegs(t *testing.T, client *followerReadTestTransport, what string, targets int, cut hlc.Timestamp) {
+	t.Helper()
+	legs := takeReadPolicyLegs(client)
+	if legs.barriers != 0 || len(legs.queries) != targets {
+		t.Fatalf("%s: barriers=%d queries=%+v, want %d stale follower legs and no barrier",
+			what, legs.barriers, legs.queries, targets)
+	}
+	for _, leg := range legs.queries {
+		if leg.policy != shardservice.ReadStale || leg.cut != cut || leg.floor != 0 || leg.member == client.leader {
+			t.Fatalf("%s: leg=%+v, want a stale follower leg at cut %v", what, leg, cut)
+		}
+	}
+}
+
+func TestPostgreSQLReadPolicyStaleMintsTheSessionCut(t *testing.T) {
+	if pgwire.DefaultReadStaleness != DefaultReadStaleness {
+		t.Fatalf("pgwire.DefaultReadStaleness = %v, gateway DefaultReadStaleness = %v",
+			pgwire.DefaultReadStaleness, DefaultReadStaleness)
+	}
+	server, executor, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
+	wall := fixStaleReadClock(executor)
+	session := openSQLDiagnosticWireSession(t, server)
+	if rows := readPolicyRows(t, session, `SHOW vibedb.read_staleness`); !equalStrings(rows, []string{"3s"}) {
+		t.Fatalf("fresh SHOW vibedb.read_staleness = %v", rows)
+	}
+	takeReadPolicyLegs(client)
+	targets := map[string]int{readPolicyPointSQL: 1, readPolicyScatterSQL: 2}
+	strong := map[string][]string{}
+	for sql, n := range targets {
+		strong[sql] = readPolicyRows(t, session, sql)
+		expectStrongLegs(t, client, "strong "+sql, n)
+	}
+
+	readPolicyCommand(t, session, `SET vibedb.read_policy = 'stale'`)
+	for _, step := range []struct {
+		set       string
+		staleness time.Duration
+	}{
+		{"", DefaultReadStaleness},
+		{`SET vibedb.read_staleness = '10s'`, 10 * time.Second},
+		{`SET vibedb.read_staleness = 5000`, 5 * time.Second},
+		{`SET vibedb.read_staleness = '1min'`, time.Minute},
+		{`RESET vibedb.read_staleness`, DefaultReadStaleness},
+	} {
+		if step.set != "" {
+			readPolicyCommand(t, session, step.set)
+		}
+		for sql, n := range targets {
+			// The second run hits the cached simple preparation, which must
+			// neither memoize the policy nor the cut it routed with.
+			for range 2 {
+				wall.advance()
+				if got := readPolicyRows(t, session, sql); !equalStrings(got, strong[sql]) || len(got) != 1 {
+					t.Fatalf("stale %s rows=%v, strong rows=%v", sql, got, strong[sql])
+				}
+				expectStaleLegs(t, client, fmt.Sprintf("stale %s at %v", sql, step.staleness), n, wall.cut(step.staleness))
+			}
+		}
+	}
+
+	// A cut no replica has closed falls back to the leader barrier and a
+	// follower leg at its floor: the same rows, and no error.
+	client.mu.Lock()
+	client.staleNotClosed = true
+	client.mu.Unlock()
+	for sql, n := range targets {
+		wall.advance()
+		if got := readPolicyRows(t, session, sql); !equalStrings(got, strong[sql]) {
+			t.Fatalf("not-closed %s rows=%v, strong rows=%v", sql, got, strong[sql])
+		}
+		legs := takeReadPolicyLegs(client)
+		if legs.barriers != n || legs.groups != n {
+			t.Fatalf("not-closed %s: barriers=%d groups=%d, want one barrier per %d groups", sql, legs.barriers, legs.groups, n)
+		}
+		served := 0
+		for _, leg := range legs.queries {
+			switch {
+			case leg.policy == shardservice.ReadStale && leg.cut == wall.cut(DefaultReadStaleness):
+			case leg.policy == shardservice.ReadFollower && leg.floor == client.floor && leg.member != client.leader:
+				served++
+			default:
+				t.Fatalf("not-closed %s: leg=%+v, want stale legs at the cut then a follower leg", sql, leg)
+			}
+		}
+		if served != n {
+			t.Fatalf("not-closed %s: queries=%+v, want one follower leg per group", sql, legs.queries)
+		}
+	}
+	client.mu.Lock()
+	client.staleNotClosed = false
+	client.mu.Unlock()
+
+	// A locking SELECT is not provably read-only, so it stays on the leader.
+	readPolicyRows(t, session, readPolicyScatterSQL+` FOR UPDATE`)
+	expectStrongLegs(t, client, "SELECT ... FOR UPDATE", 2)
+
+	// An explicit block reads strong, and the policy returns when it ends.
+	readPolicyCommand(t, session, `SET vibedb.read_staleness = '10s'`)
+	for _, end := range []string{"COMMIT", "ROLLBACK"} {
+		readPolicyCommand(t, session, `BEGIN`)
+		readPolicyRows(t, session, readPolicyScatterSQL)
+		readPolicyRows(t, session, readPolicyPointSQL)
+		expectStrongLegs(t, client, "SELECT inside BEGIN", 3)
+		readPolicyCommand(t, session, end)
+		wall.advance()
+		readPolicyRows(t, session, readPolicyPointSQL)
+		expectStaleLegs(t, client, "SELECT after "+end, 1, wall.cut(10*time.Second))
+	}
+
+	readPolicyCommand(t, session, `RESET vibedb.read_policy`)
+	readPolicyRows(t, session, readPolicyScatterSQL)
+	expectStrongLegs(t, client, "after RESET", 2)
+
+	if shared := executor.profileFor(ClassBatch); shared.ReadPolicy != shardservice.ReadStrong || shared.Staleness != DefaultReadStaleness {
+		t.Fatalf("shared ClassBatch profile became %s/%v", shared.ReadPolicy, shared.Staleness)
+	}
+}
+
+func TestPostgreSQLReadPolicyStalePreparedStatementFollowsSession(t *testing.T) {
+	server, executor, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
+	wall := fixStaleReadClock(executor)
+	session := openSQLDiagnosticWireSession(t, server)
+	readPolicyParse(t, session, "scatter", readPolicyScatterSQL)
+	takeReadPolicyLegs(client)
+
+	before := readPolicyExecute(t, session, "scatter")
+	expectStrongLegs(t, client, "prepared before SET", 2)
+	readPolicyCommand(t, session, `SET vibedb.read_policy = 'stale'`)
+	for _, step := range []struct {
+		set       string
+		staleness time.Duration
+	}{
+		{"", DefaultReadStaleness},
+		{`SET vibedb.read_staleness = '10s'`, 10 * time.Second},
+		{`RESET vibedb.read_staleness`, DefaultReadStaleness},
+	} {
+		if step.set != "" {
+			readPolicyCommand(t, session, step.set)
+		}
+		wall.advance()
+		if got := readPolicyExecute(t, session, "scatter"); !equalStrings(got, before) {
+			t.Fatalf("prepared stale rows=%v, strong rows=%v", got, before)
+		}
+		expectStaleLegs(t, client, fmt.Sprintf("prepared at %v", step.staleness), 2, wall.cut(step.staleness))
+	}
+	readPolicyCommand(t, session, `RESET vibedb.read_policy`)
+	readPolicyExecute(t, session, "scatter")
+	expectStrongLegs(t, client, "same prepared statement after RESET", 2)
+
+	readPolicyCommand(t, session, `SET vibedb.read_policy = 'stale'`)
+	readPolicyCommand(t, session, `SET vibedb.read_staleness = '10s'`)
+	readPolicyCommand(t, session, `DISCARD ALL`)
+	if rows := readPolicyRows(t, session, `SHOW vibedb.read_staleness`); !equalStrings(rows, []string{"3s"}) {
+		t.Fatalf("SHOW vibedb.read_staleness after DISCARD ALL = %v", rows)
+	}
+	readPolicyParse(t, session, "scatter", readPolicyScatterSQL)
+	readPolicyExecute(t, session, "scatter")
+	expectStrongLegs(t, client, "prepared after DISCARD ALL", 2)
+}
+
+func TestPostgreSQLReadPolicyStaleIsPerSession(t *testing.T) {
+	server, executor, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
+	wall := fixStaleReadClock(executor)
+	stale := openSQLDiagnosticWireSession(t, server)
+	staleDefault := openSQLDiagnosticWireSession(t, server)
+	strong := openSQLDiagnosticWireSession(t, server)
+	readPolicyCommand(t, stale, `SET vibedb.read_policy = 'stale'`)
+	readPolicyCommand(t, stale, `SET vibedb.read_staleness = '10s'`)
+	readPolicyCommand(t, staleDefault, `SET vibedb.read_policy = 'stale'`)
+	takeReadPolicyLegs(client)
+	for range 2 {
+		wall.advance()
+		readPolicyRows(t, strong, readPolicyScatterSQL)
+		expectStrongLegs(t, client, "the strong session", 2)
+		readPolicyRows(t, stale, readPolicyScatterSQL)
+		expectStaleLegs(t, client, "the 10s session", 2, wall.cut(10*time.Second))
+		readPolicyRows(t, staleDefault, readPolicyScatterSQL)
+		expectStaleLegs(t, client, "the default-bound session", 2, wall.cut(DefaultReadStaleness))
+	}
+	if rows := readPolicyRows(t, staleDefault, `SHOW vibedb.read_staleness`); !equalStrings(rows, []string{"3s"}) {
+		t.Fatalf("other session SHOW = %v", rows)
+	}
+	if shared := executor.profileFor(ClassBatch); shared.ReadPolicy != shardservice.ReadStrong || shared.Staleness != DefaultReadStaleness {
+		t.Fatalf("shared ClassBatch profile became %s/%v", shared.ReadPolicy, shared.Staleness)
+	}
+}
+
+func TestPostgreSQLReadStalenessRefusesUnservableBound(t *testing.T) {
+	server, _, _, _ := newReadPolicyPGServer(t, DefaultProfiles())
+	session := openSQLDiagnosticWireSession(t, server)
+	readPolicyCommand(t, session, `SET vibedb.read_staleness = '5s'`)
+	for _, value := range []string{`'699ms'`, `'100ms'`, `1`, `0`, `'-1s'`, `'soon'`} {
+		fields := sqlDiagnosticErrorFields(t, session.query(t, `SET vibedb.read_staleness = `+value))
+		if fields['C'] != "22023" || !strings.Contains(fields['M'], "vibedb.read_staleness") {
+			t.Fatalf("SET vibedb.read_staleness = %s: %v, want 22023", value, fields)
+		}
+		if value == `'699ms'` || value == `'100ms'` || value == `1` {
+			if !strings.Contains(fields['M'], "at least "+MinReadStaleness.String()) {
+				t.Fatalf("SET vibedb.read_staleness = %s: message %q does not state the minimum", value, fields['M'])
+			}
+		}
+		if rows := readPolicyRows(t, session, `SHOW vibedb.read_staleness`); !equalStrings(rows, []string{"5s"}) {
+			t.Fatalf("SHOW after refused %s = %v", value, rows)
+		}
+	}
+	readPolicyCommand(t, session, `SET vibedb.read_staleness = `+strconv.FormatInt(MinReadStaleness.Milliseconds(), 10))
 }
 
 func TestPostgreSQLReadPolicyRefusesUnservableFollower(t *testing.T) {
@@ -337,12 +582,14 @@ func TestPostgreSQLReadPolicyRefusesUnservableFollower(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = server.Close() })
 	session := openSQLDiagnosticWireSession(t, server)
-	fields := sqlDiagnosticErrorFields(t, session.query(t, `SET vibedb.read_policy = 'follower'`))
-	if fields['C'] != "0A000" || !strings.Contains(fields['M'], "RF3") {
-		t.Fatalf("single-copy follower SET = %v, want 0A000", fields)
-	}
-	if rows := readPolicyRows(t, session, `SHOW vibedb.read_policy`); !equalStrings(rows, []string{"strong"}) {
-		t.Fatalf("SHOW after refusal = %v", rows)
+	for _, policy := range []string{"follower", "stale"} {
+		fields := sqlDiagnosticErrorFields(t, session.query(t, `SET vibedb.read_policy = '`+policy+`'`))
+		if fields['C'] != "0A000" || !strings.Contains(fields['M'], "RF3") {
+			t.Fatalf("single-copy %s SET = %v, want 0A000", policy, fields)
+		}
+		if rows := readPolicyRows(t, session, `SHOW vibedb.read_policy`); !equalStrings(rows, []string{"strong"}) {
+			t.Fatalf("SHOW after refusal = %v", rows)
+		}
 	}
 
 	// A backend whose every read runs in a distributed transaction snapshot
@@ -356,13 +603,24 @@ func TestPostgreSQLReadPolicyRefusesUnservableFollower(t *testing.T) {
 	}
 	defer raw.Close()
 	setter := raw.(pgwire.BackendSessionReadPolicySetter)
-	if err := setter.SetReadPolicy(pgwire.ReadPolicyFollower); !errors.Is(err, ErrReadPolicyUnsupported) {
-		t.Fatalf("distributed-snapshot follower = %v, want ErrReadPolicyUnsupported", err)
+	for _, policy := range []pgwire.ReadPolicy{pgwire.ReadPolicyFollower, pgwire.ReadPolicyStale} {
+		if err := setter.SetReadPolicy(policy); !errors.Is(err, ErrReadPolicyUnsupported) {
+			t.Fatalf("distributed-snapshot policy %d = %v, want ErrReadPolicyUnsupported", policy, err)
+		}
 	}
 	if err := setter.SetReadPolicy(pgwire.ReadPolicyStrong); err != nil {
 		t.Fatal(err)
 	}
 	if err := setter.SetReadPolicy(pgwire.ReadPolicy(9)); !errors.Is(err, ErrReadPolicyUnsupported) {
 		t.Fatalf("unknown policy = %v", err)
+	}
+	// The bound is validated against the profile minimum whatever the policy.
+	for _, staleness := range []time.Duration{-time.Second, 0, MinReadStaleness - 1} {
+		if err := setter.SetReadStaleness(staleness); !errors.Is(err, ErrReadStaleness) {
+			t.Fatalf("staleness %v = %v, want ErrReadStaleness", staleness, err)
+		}
+	}
+	if err := setter.SetReadStaleness(MinReadStaleness); err != nil {
+		t.Fatal(err)
 	}
 }

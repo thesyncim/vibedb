@@ -77,6 +77,8 @@ func (b *PostgreSQLBackend) NewSession(ctx context.Context, identity pgwire.Sess
 		statements:   make(map[pgwire.BackendStatement]struct{}),
 		rows:         100000,
 		bytes:        shardservice.MaxReplicatedSQLResultBytes,
+		// pgwire starts every session here without a SetReadStaleness call.
+		staleness: pgwire.DefaultReadStaleness,
 	}
 	session.materializedRelease = session.releaseMaterialized
 	return session, nil
@@ -124,10 +126,13 @@ type postgresSession struct {
 	txWrites            []Query
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
-	// followerReads is the session's pgwire.ReadPolicyFollower. It reaches only
+	// readPolicy is the session's pgwire read policy, ReadStrong, ReadFollower,
+	// or ReadStale, and staleness its vibedb.read_staleness. They reach only
 	// the per-execute profile of a standalone SELECT, never a shared Executor
-	// profile or a write; pgwire withdraws it for every explicit transaction.
-	followerReads bool
+	// profile or a write; pgwire withdraws the policy for every explicit
+	// transaction. Neither is captured by a cached or prepared statement.
+	readPolicy shardservice.ReadPolicy
+	staleness  time.Duration
 }
 
 func (s *postgresSession) releaseMaterialized() error {
@@ -179,16 +184,21 @@ func (s *postgresSession) DirectAutocommit() bool {
 	return s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write != nil
 }
 // SetReadPolicy implements pgwire.BackendSessionReadPolicySetter. Follower
-// reads need the RF3 barrier, so a single-copy transport, which would fail
-// every such read, refuses the policy; so does a backend whose standalone
-// SELECTs all run inside an ephemeral distributed transaction, which never
-// consults the profile and would silently stay strong.
+// and stale reads both need RF3 replicas (the barrier, and the stale
+// fallback's barrier), so a single-copy transport, which would fail every
+// such read, refuses them; so does a backend whose standalone SELECTs all run
+// inside an ephemeral distributed transaction, which never consults the
+// profile and would silently stay strong.
 func (s *postgresSession) SetReadPolicy(policy pgwire.ReadPolicy) error {
+	var read shardservice.ReadPolicy
 	switch policy {
 	case pgwire.ReadPolicyStrong:
-		s.followerReads = false
+		s.readPolicy = shardservice.ReadStrong
 		return nil
 	case pgwire.ReadPolicyFollower:
+		read = shardservice.ReadFollower
+	case pgwire.ReadPolicyStale:
+		read = shardservice.ReadStale
 	default:
 		return fmt.Errorf("%w: read policy %d", ErrReadPolicyUnsupported, policy)
 	}
@@ -196,12 +206,23 @@ func (s *postgresSession) SetReadPolicy(policy pgwire.ReadPolicy) error {
 		return ErrReadPolicyUnsupported
 	}
 	if _, replicated := s.backend.Executor.client.(*ReplicatedSQLTransport); !replicated {
-		return fmt.Errorf("%w: follower reads require an RF3 replicated transport", ErrReadPolicyUnsupported)
+		return fmt.Errorf("%w: %s reads require an RF3 replicated transport", ErrReadPolicyUnsupported, read)
 	}
 	if s.backend.DistributedTxn != nil && s.backend.Write == nil {
 		return fmt.Errorf("%w: every read of this backend runs in a distributed transaction snapshot", ErrReadPolicyUnsupported)
 	}
-	s.followerReads = true
+	s.readPolicy = read
+	return nil
+}
+
+// SetReadStaleness implements pgwire.BackendSessionReadPolicySetter with the
+// same bound a ReadStale profile is validated against, so a session cannot
+// hold a bound every stale read would refuse.
+func (s *postgresSession) SetReadStaleness(staleness time.Duration) error {
+	if staleness < MinReadStaleness {
+		return fmt.Errorf("%w: %v; the bound must be at least %v", ErrReadStaleness, staleness, MinReadStaleness)
+	}
+	s.staleness = staleness
 	return nil
 }
 
@@ -959,11 +980,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 	}
 	profile := s.backend.Executor.profileFor(ClassBatch)
-	if s.followerReads && p.tree != nil && p.tree.LockMode == sqlast.RowLockNone {
+	if s.readPolicy != shardservice.ReadStrong && p.tree != nil && p.tree.LockMode == sqlast.RowLockNone {
 		// profileFor returned this execution's copy; the shared profile and
 		// every other session on the Executor are untouched. A locking SELECT
 		// is not read-only in PostgreSQL's sense, so it stays on the leader.
-		profile.ReadPolicy = shardservice.ReadFollower
+		// The cut is minted from Staleness when this execution routes.
+		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
 	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 4)
 	if profile.PerShardDeadline > 0 && (profile.GlobalDeadline <= 0 || profile.PerShardDeadline < profile.GlobalDeadline) {

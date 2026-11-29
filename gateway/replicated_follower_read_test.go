@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -32,6 +33,7 @@ type followerReadQuery struct {
 	floor  uint64
 	budget time.Duration
 	term   uint64
+	cut    hlc.Timestamp
 }
 
 // followerReadTestTransport is one RF3 group whose leader returns a fixed
@@ -52,6 +54,9 @@ type followerReadTestTransport struct {
 	// can compare rows across policies and identify the serving leg only
 	// through queries.
 	value string
+	// staleNotClosed makes every replica refuse a ReadStale leg as not
+	// closed, so the read takes the stale fallback's barrier and follower leg.
+	staleNotClosed bool
 }
 
 func (c *followerReadTestTransport) state(member uint64, applied uint64) shardservice.ReplicatedMemberState {
@@ -93,7 +98,7 @@ func (c *followerReadTestTransport) DoReplicated(ctx context.Context, endpoint R
 		state := c.state(member, 5)
 		c.mu.Unlock()
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: state}, nil
-	case shardservice.ReplicatedReadBarrier:
+	case shardservice.ReplicatedReadBarrier, shardservice.ReplicatedReadBarrierStaleDemand:
 		c.barriers = append(c.barriers, member)
 		c.barrierGroups = append(c.barrierGroups, req.Fence.Group)
 		if c.leader == 0 || member != c.leader || req.Capability != serviceauthz.CapabilityDataRead {
@@ -125,10 +130,25 @@ func (c *followerReadTestTransport) DoReplicated(ctx context.Context, endpoint R
 		return nil, err
 	}
 	c.queries = append(c.queries, followerReadQuery{member: member, policy: inner.ReadPolicy,
-		floor: inner.ReadAppliedFloor, budget: inner.Deadline, term: req.Fence.Term})
+		floor: inner.ReadAppliedFloor, budget: inner.Deadline, term: req.Fence.Term, cut: inner.ReadCut})
 	value := `"leader"`
 	applied := uint64(30)
-	if member != c.leader {
+	if inner.ReadPolicy == shardservice.ReadStale && c.staleNotClosed {
+		state := c.state(member, 5)
+		state.Fence.Term = req.Fence.Term
+		c.mu.Unlock()
+		var encoded bytes.Buffer
+		if err := shardservice.EncodeResponse(&encoded, shardservice.NewErrorResponse(
+			shardservice.ErrorReadCutNotClosed, shardservice.ErrReadCutNotClosed.Error())); err != nil {
+			return nil, err
+		}
+		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedQueryResult, HasState: true,
+			State: state, ReadApplied: 5, Value: encoded.Bytes()}, nil
+	}
+	if member != c.leader && inner.ReadPolicy == shardservice.ReadStale {
+		// A closed cut is served from the follower's applied state.
+		value, applied = `"follower"`, 5
+	} else if member != c.leader {
 		if inner.ReadPolicy != shardservice.ReadFollower {
 			state := c.state(member, 5)
 			c.mu.Unlock()

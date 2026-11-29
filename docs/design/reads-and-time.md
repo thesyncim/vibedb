@@ -66,7 +66,12 @@ these frames must run the same wire grammar.
 ## Bounded-staleness follower reads
 
 `gateway.Profile.ReadPolicy = shardservice.ReadStale` reads from any replica
-whose closed timestamp has reached the cut, with no leader round trip.
+whose closed timestamp has reached the cut, with no leader round trip. A
+PostgreSQL session selects it with `SET vibedb.read_policy = 'stale'` and
+sets its bound with `SET vibedb.read_staleness` (default `3s`, minimum
+`700ms`), both applied only to the per-execute profile of that session's
+read-only statements outside explicit transaction blocks; the Go API sets
+them per profile. See [PostgreSQL wire adapter](../api/pgwire.md).
 
 - **Emission is proof-gated.** A leader records `t0` from its HLC and the
   pending-write cap, issues an ordinary quorum `ReadIndex` barrier, and only
@@ -84,8 +89,9 @@ whose closed timestamp has reached the cut, with no leader round trip.
 - **Idle groups stay idle.** A barrier is issued only when the commit index
   advanced since the last proven one (at most one per 200 ms) or a stale read
   demanded one. An idle group issues nothing and its closed timestamp freezes.
-- **Cut.** The gateway mints one cut, now − `Profile.Staleness` (default 3 s),
-  shared by every target of the statement; a fresher caller cut is kept.
+- **Cut.** The gateway mints one cut per execution, now − `Profile.Staleness`
+  (default 3 s; a session's `vibedb.read_staleness`), shared by every target
+  of the statement; a fresher caller cut is kept.
   Staleness below 700 ms (emit interval + maximum clock offset) is rejected.
 - **Fallback.** A replica that has not closed the cut, or lags, makes the
   gateway run that target as a linearizable follower read whose barrier also
