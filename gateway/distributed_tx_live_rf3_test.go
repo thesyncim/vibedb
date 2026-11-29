@@ -997,7 +997,7 @@ func TestLiveRF3PGWireScanIntentConflict1PCReadKeyAndConcurrentRace(t *testing.T
 	gLeft := h.participants.getGroup(h.leftGroup)
 	gLeft.mu.Lock()
 	delete(gLeft.stagedTxns, 7101)
-	if ks := gLeft.keys[string(keyLeft1)]; ks != nil && ks.activeIntentTxn == 7101 {
+	if ks := gLeft.lookupKey(keyLeft1); ks != nil && ks.activeIntentTxn == 7101 {
 		ks.activeIntentTxn = 0
 		ks.activeIntentTS = hlc.Timestamp{}
 	}

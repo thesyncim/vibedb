@@ -54,6 +54,9 @@ type statementContext struct {
 	rpcEncodeBuf []byte
 	rpcReply     shardservice.ReplicatedReply
 	sqlDecode    shardservice.ResponseDecodeWorkspace
+	argsBuf      []any
+	numArgsBuf   []query.Number
+	strArgsBuf   []string
 }
 
 func (c *statementContext) arm(

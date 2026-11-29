@@ -226,7 +226,7 @@ func (s *session) finishExtendedBatch() error {
 	// draining now, and queue this Sync's own ReadyForQuery in the same
 	// submission-ordered queue as everything already pending, so it still
 	// answers in the right place once something does drain.
-	s.directPending = append(s.directPending, &pendingDirectExec{kind: pendingDirectReadyForQuery, txStatus: s.transactionStatus()})
+	s.directPending = append(s.directPending, pendingDirectExec{kind: pendingDirectReadyForQuery, txStatus: s.transactionStatus()})
 	return nil
 }
 
@@ -320,7 +320,7 @@ func (s *session) handleParse() error {
 // first regardless of what this later, non-deferred statement does.
 func (s *session) answerOrDefer(deferred bool, kind pendingDirectKind, write func()) error {
 	if deferred {
-		s.directPending = append(s.directPending, &pendingDirectExec{kind: kind})
+		s.directPending = append(s.directPending, pendingDirectExec{kind: kind})
 		return nil
 	}
 	if len(s.directPending) > 0 {

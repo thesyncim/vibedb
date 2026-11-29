@@ -52,13 +52,14 @@ type CostComposer interface {
 
 // Plan is one immutable winning physical tree.
 type Plan struct {
-	Group       GroupID
-	Expr        ExprID
-	Expression  Expression
-	Children    []*Plan
-	Provided    PhysicalProperties
-	Cost        Cost
-	fingerprint planDigest
+	Group           GroupID
+	Expr            ExprID
+	Expression      Expression
+	Children        []*Plan
+	Provided        PhysicalProperties
+	Cost            Cost
+	fingerprint     planDigest
+	fingerprintText string
 }
 
 type planDigest struct {
@@ -66,15 +67,22 @@ type planDigest struct {
 	low  uint64
 }
 
+func (p *Plan) formatFingerprint() string {
+	var text [32]byte
+	encodeHex64(text[:16], p.fingerprint.high)
+	encodeHex64(text[16:], p.fingerprint.low)
+	return string(text[:])
+}
+
 // Fingerprint is a stable structural tie-breaker and diagnostic identity.
 func (p *Plan) Fingerprint() string {
 	if p == nil {
 		return ""
 	}
-	var text [32]byte
-	encodeHex64(text[:16], p.fingerprint.high)
-	encodeHex64(text[16:], p.fingerprint.low)
-	return string(text[:])
+	if p.fingerprintText != "" {
+		return p.fingerprintText
+	}
+	return p.formatFingerprint()
 }
 
 // String renders a compact, deterministic physical tree.
@@ -220,6 +228,9 @@ func (o *Optimizer) Optimize(ctx context.Context, root GroupID, required Physica
 	plan, err := o.optimizeGroup(root, required)
 	if err != nil {
 		return nil, err
+	}
+	if plan != nil && plan.fingerprintText == "" {
+		plan.fingerprintText = plan.formatFingerprint()
 	}
 	return plan, nil
 }

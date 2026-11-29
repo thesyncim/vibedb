@@ -419,35 +419,205 @@ const (
 	txnAborted
 )
 
+type arenaSpan struct {
+	off    uint32
+	length uint32
+}
+
 type stagedWrite struct {
-	op    WriteOp
-	key   []byte
-	value []byte
+	op     WriteOp
+	active bool
+	key    arenaSpan
+	value  arenaSpan
 }
 
 func (w stagedWrite) byteSize() int64 {
 	if w.op == WriteOpDelete {
-		return int64(len(w.key))
+		return int64(w.key.length)
 	}
-	return int64(len(w.key)) + int64(len(w.value))
+	return int64(w.key.length) + int64(w.value.length)
 }
 
 type writeLogEntry struct {
-	groupID uint64
-	keyStr  string
-	existed bool
-	prev    stagedWrite
+	groupIdx int
+	writeIdx int
+	existed  bool
+	prev     stagedWrite
 }
 
 type readLogEntry struct {
-	groupID uint64
-	keyStr  string
+	groupIdx int
 }
 
 type savepointEntry struct {
 	name        string
 	writeLogLen int
 	readLogLen  int
+}
+
+const txnGroupLinearThreshold = 16
+
+type txnGroupState struct {
+	groupID      uint64
+	writes       []stagedWrite
+	activeWrites int
+	writeMap     map[string]int
+	reads        []arenaSpan
+	readMap      map[string]int
+}
+
+func (g *txnGroupState) reset() {
+	g.groupID = 0
+	g.writes = g.writes[:0]
+	g.activeWrites = 0
+	if g.writeMap != nil {
+		clear(g.writeMap)
+		if len(g.writes) == 0 {
+			g.writeMap = nil
+		}
+	}
+	g.reads = g.reads[:0]
+	if g.readMap != nil {
+		clear(g.readMap)
+		g.readMap = nil
+	}
+}
+
+type txnWorkspace struct {
+	arena           []byte
+	groups          []txnGroupState
+	writeLog        []writeLogEntry
+	readLog         []readLogEntry
+	savepoints      []savepointEntry
+	intentsBuf      []WriteIntent
+	readKeysBuf     [][]byte
+	participantsBuf []uint64
+}
+
+func (ws *txnWorkspace) reset() {
+	if cap(ws.arena) > 256<<10 {
+		ws.arena = nil
+	} else {
+		ws.arena = ws.arena[:0]
+	}
+	for i := range ws.groups {
+		ws.groups[i].reset()
+	}
+	if cap(ws.groups) > 32 {
+		ws.groups = nil
+	} else {
+		ws.groups = ws.groups[:0]
+	}
+	if cap(ws.writeLog) > 256 {
+		ws.writeLog = nil
+	} else {
+		ws.writeLog = ws.writeLog[:0]
+	}
+	if cap(ws.readLog) > 256 {
+		ws.readLog = nil
+	} else {
+		ws.readLog = ws.readLog[:0]
+	}
+	clear(ws.savepoints)
+	if cap(ws.savepoints) > 32 {
+		ws.savepoints = nil
+	} else {
+		ws.savepoints = ws.savepoints[:0]
+	}
+	clear(ws.intentsBuf)
+	if cap(ws.intentsBuf) > 256 {
+		ws.intentsBuf = nil
+	} else {
+		ws.intentsBuf = ws.intentsBuf[:0]
+	}
+	clear(ws.readKeysBuf)
+	if cap(ws.readKeysBuf) > 256 {
+		ws.readKeysBuf = nil
+	} else {
+		ws.readKeysBuf = ws.readKeysBuf[:0]
+	}
+	if cap(ws.participantsBuf) > 32 {
+		ws.participantsBuf = nil
+	} else {
+		ws.participantsBuf = ws.participantsBuf[:0]
+	}
+}
+
+func (ws *txnWorkspace) appendBytes(b []byte) arenaSpan {
+	if len(b) == 0 {
+		return arenaSpan{}
+	}
+	off := uint32(len(ws.arena))
+	ws.arena = append(ws.arena, b...)
+	return arenaSpan{off: off, length: uint32(len(b))}
+}
+
+func (ws *txnWorkspace) slice(s arenaSpan) []byte {
+	if s.length == 0 {
+		return nil
+	}
+	end := s.off + s.length
+	return ws.arena[s.off:end:end]
+}
+
+func (ws *txnWorkspace) findGroup(groupID uint64) int {
+	for i := range ws.groups {
+		if ws.groups[i].groupID == groupID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (ws *txnWorkspace) getOrCreateGroup(groupID uint64) int {
+	if idx := ws.findGroup(groupID); idx >= 0 {
+		return idx
+	}
+	idx := len(ws.groups)
+	if idx < cap(ws.groups) {
+		ws.groups = ws.groups[:idx+1]
+		ws.groups[idx].reset()
+		ws.groups[idx].groupID = groupID
+	} else {
+		ws.groups = append(ws.groups, txnGroupState{groupID: groupID})
+	}
+	return idx
+}
+
+func (ws *txnWorkspace) findWrite(g *txnGroupState, key []byte) int {
+	if g.writeMap != nil {
+		if idx, ok := g.writeMap[string(key)]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range g.writes {
+		if g.writes[i].active && bytes.Equal(ws.slice(g.writes[i].key), key) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (ws *txnWorkspace) findRead(g *txnGroupState, key []byte) int {
+	if g.readMap != nil {
+		if idx, ok := g.readMap[string(key)]; ok {
+			return idx
+		}
+		return -1
+	}
+	for i := range g.reads {
+		if bytes.Equal(ws.slice(g.reads[i]), key) {
+			return i
+		}
+	}
+	return -1
+}
+
+var txnWorkspacePool = sync.Pool{
+	New: func() any {
+		return &txnWorkspace{}
+	},
 }
 
 // InteractiveTxn is an active multi-statement distributed transaction spanning
@@ -461,15 +631,18 @@ type InteractiveTxn struct {
 	state         txnLifecycleState
 	maxConflictTS hlc.Timestamp
 
-	writes     map[uint64]map[string]stagedWrite
-	readSet    map[uint64]map[string]struct{}
-	writeLog   []writeLogEntry
-	readLog    []readLogEntry
-	savepoints []savepointEntry
+	ws *txnWorkspace
 
 	writeKeys  int
 	readKeys   int
 	writeBytes int64
+}
+
+func (t *InteractiveTxn) ensureWorkspaceLocked() *txnWorkspace {
+	if t.ws == nil {
+		t.ws = txnWorkspacePool.Get().(*txnWorkspace)
+	}
+	return t.ws
 }
 
 // ID returns the unique transaction identifier.
@@ -493,29 +666,30 @@ func (t *InteractiveTxn) Isolation() IsolationLevel {
 // writes nor recorded reads.
 func (t *InteractiveTxn) IsClean() bool {
 	t.mu.Lock()
-	clean := t.state == txnActive && len(t.writes) == 0 && len(t.readSet) == 0
+	clean := t.state == txnActive && t.writeKeys == 0 && t.readKeys == 0
 	t.mu.Unlock()
 	return clean
 }
 
 func (t *InteractiveTxn) hasGroupLocked(groupID uint64) bool {
-	if t.writes != nil {
-		if _, ok := t.writes[groupID]; ok {
-			return true
-		}
+	if t.ws == nil {
+		return false
 	}
-	if t.readSet != nil {
-		if _, ok := t.readSet[groupID]; ok {
-			return true
-		}
+	idx := t.ws.findGroup(groupID)
+	if idx < 0 {
+		return false
 	}
-	return false
+	g := &t.ws.groups[idx]
+	return g.activeWrites > 0 || len(g.reads) > 0
 }
 
 func (t *InteractiveTxn) groupCountLocked() int {
-	n := len(t.writes)
-	for gid := range t.readSet {
-		if _, inWrites := t.writes[gid]; !inWrites {
+	if t.ws == nil {
+		return 0
+	}
+	n := 0
+	for i := range t.ws.groups {
+		if t.ws.groups[i].activeWrites > 0 || len(t.ws.groups[i].reads) > 0 {
 			n++
 		}
 	}
@@ -523,10 +697,9 @@ func (t *InteractiveTxn) groupCountLocked() int {
 }
 
 func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
-	kstr := string(key)
-	if t.readSet != nil {
-		if gset, ok := t.readSet[groupID]; ok {
-			if _, exists := gset[kstr]; exists {
+	if t.ws != nil {
+		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
+			if t.ws.findRead(&t.ws.groups[gidx], key) >= 0 {
 				return nil
 			}
 		}
@@ -537,17 +710,22 @@ func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
 	if t.writeKeys+t.readKeys >= t.coord.cfg.MaxKeys {
 		return ErrTxnLimitExceeded
 	}
-	if t.readSet == nil {
-		t.readSet = make(map[uint64]map[string]struct{})
+	ws := t.ensureWorkspaceLocked()
+	gidx := ws.getOrCreateGroup(groupID)
+	g := &ws.groups[gidx]
+	span := ws.appendBytes(key)
+	ridx := len(g.reads)
+	g.reads = append(g.reads, span)
+	if g.readMap != nil {
+		g.readMap[string(key)] = ridx
+	} else if len(g.reads) > txnGroupLinearThreshold {
+		g.readMap = make(map[string]int, len(g.reads)*2)
+		for i, sp := range g.reads {
+			g.readMap[string(ws.slice(sp))] = i
+		}
 	}
-	gset := t.readSet[groupID]
-	if gset == nil {
-		gset = make(map[string]struct{})
-		t.readSet[groupID] = gset
-	}
-	gset[kstr] = struct{}{}
 	t.readKeys++
-	t.readLog = append(t.readLog, readLogEntry{groupID: groupID, keyStr: kstr})
+	ws.readLog = append(ws.readLog, readLogEntry{groupIdx: gidx})
 	return nil
 }
 
@@ -568,13 +746,15 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 	}
 
 	// 1. Read-your-writes: check local staged buffer first.
-	if t.writes != nil {
-		if gw, ok := t.writes[groupID]; ok {
-			if staged, exists := gw[string(key)]; exists {
+	if t.ws != nil {
+		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
+			g := &t.ws.groups[gidx]
+			if widx := t.ws.findWrite(g, key); widx >= 0 {
+				staged := g.writes[widx]
 				if staged.op == WriteOpDelete {
 					return nil, false, nil
 				}
-				return bytes.Clone(staged.value), true, nil
+				return bytes.Clone(t.ws.slice(staged.value)), true, nil
 			}
 		}
 	}
@@ -614,7 +794,7 @@ func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) (
 
 			// Only safe to bump ReadTS in-place if this transaction has not yet
 			// observed any prior storage reads or staged any writes.
-			if len(t.readLog) == 0 && len(t.writes) == 0 && uncertaintyRestarts < t.coord.cfg.MaxUncertaintyRestarts {
+			if t.readKeys == 0 && t.writeKeys == 0 && uncertaintyRestarts < t.coord.cfg.MaxUncertaintyRestarts {
 				nextCut := t.readCut.Restart(res.VersionTS)
 				if !nextCut.ReadTS.Equal(t.readCut.ReadTS) {
 					t.readCut = nextCut
@@ -690,11 +870,16 @@ func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix 
 		return nil, ErrTxnClosed
 	}
 	var stagedKeys [][]byte
-	if t.writes != nil {
-		if gw, ok := t.writes[groupID]; ok {
-			for kstr := range gw {
-				if len(prefix) == 0 || (len(kstr) >= len(prefix) && kstr[:len(prefix)] == string(prefix)) {
-					stagedKeys = append(stagedKeys, []byte(kstr))
+	if t.ws != nil {
+		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
+			g := &t.ws.groups[gidx]
+			for i := range g.writes {
+				if !g.writes[i].active {
+					continue
+				}
+				k := t.ws.slice(g.writes[i].key)
+				if len(prefix) == 0 || bytes.HasPrefix(k, prefix) {
+					stagedKeys = append(stagedKeys, bytes.Clone(k))
 				}
 			}
 		}
@@ -761,20 +946,26 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		return ErrTxnClosed
 	}
 
-	kstr := string(key)
-	var prev stagedWrite
-	var existed bool
-	if t.writes != nil {
-		if gw, ok := t.writes[groupID]; ok {
-			prev, existed = gw[kstr]
+	var (
+		prev    stagedWrite
+		existed bool
+		gidx    = -1
+		widx    = -1
+	)
+	if t.ws != nil {
+		gidx = t.ws.findGroup(groupID)
+		if gidx >= 0 {
+			widx = t.ws.findWrite(&t.ws.groups[gidx], key)
+			if widx >= 0 {
+				prev = t.ws.groups[gidx].writes[widx]
+				existed = true
+			}
 		}
 	}
 
-	var next stagedWrite
-	next.op = op
-	next.key = bytes.Clone(key)
+	nextSize := int64(len(key))
 	if op == WriteOpPut {
-		next.value = bytes.Clone(value)
+		nextSize += int64(len(value))
 	}
 
 	var oldBytes int64
@@ -789,29 +980,52 @@ func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value 
 		}
 	}
 
-	newBytes := t.writeBytes - oldBytes + next.byteSize()
+	newBytes := t.writeBytes - oldBytes + nextSize
 	if newBytes > t.coord.cfg.MaxBytes {
 		return ErrTxnLimitExceeded
 	}
 
-	if t.writes == nil {
-		t.writes = make(map[uint64]map[string]stagedWrite)
+	ws := t.ensureWorkspaceLocked()
+	if gidx < 0 {
+		gidx = ws.getOrCreateGroup(groupID)
 	}
-	gw := t.writes[groupID]
-	if gw == nil {
-		gw = make(map[string]stagedWrite)
-		t.writes[groupID] = gw
+	g := &ws.groups[gidx]
+	next := stagedWrite{
+		op:     op,
+		active: true,
 	}
-	gw[kstr] = next
-	if !existed {
+	if existed {
+		next.key = prev.key
+	} else {
+		next.key = ws.appendBytes(key)
+	}
+	if op == WriteOpPut {
+		next.value = ws.appendBytes(value)
+	}
+	if existed {
+		g.writes[widx] = next
+	} else {
+		widx = len(g.writes)
+		g.writes = append(g.writes, next)
+		g.activeWrites++
 		t.writeKeys++
+		if g.writeMap != nil {
+			g.writeMap[string(key)] = widx
+		} else if len(g.writes) > txnGroupLinearThreshold {
+			g.writeMap = make(map[string]int, len(g.writes)*2)
+			for i := range g.writes {
+				if g.writes[i].active {
+					g.writeMap[string(ws.slice(g.writes[i].key))] = i
+				}
+			}
+		}
 	}
 	t.writeBytes = newBytes
-	t.writeLog = append(t.writeLog, writeLogEntry{
-		groupID: groupID,
-		keyStr:  kstr,
-		existed: existed,
-		prev:    prev,
+	ws.writeLog = append(ws.writeLog, writeLogEntry{
+		groupIdx: gidx,
+		writeIdx: widx,
+		existed:  existed,
+		prev:     prev,
 	})
 	return nil
 }
@@ -828,10 +1042,11 @@ func (t *InteractiveTxn) Savepoint(name string) error {
 	if t.state != txnActive {
 		return ErrTxnClosed
 	}
-	t.savepoints = append(t.savepoints, savepointEntry{
+	ws := t.ensureWorkspaceLocked()
+	ws.savepoints = append(ws.savepoints, savepointEntry{
 		name:        name,
-		writeLogLen: len(t.writeLog),
-		readLogLen:  len(t.readLog),
+		writeLogLen: len(ws.writeLog),
+		readLogLen:  len(ws.readLog),
 	})
 	return nil
 }
@@ -849,9 +1064,13 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 	if t.state != txnActive {
 		return ErrTxnClosed
 	}
+	if t.ws == nil {
+		return ErrSavepointNotFound
+	}
+	ws := t.ws
 	idx := -1
-	for i := len(t.savepoints) - 1; i >= 0; i-- {
-		if t.savepoints[i].name == name {
+	for i := len(ws.savepoints) - 1; i >= 0; i-- {
+		if ws.savepoints[i].name == name {
 			idx = i
 			break
 		}
@@ -859,47 +1078,46 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 	if idx < 0 {
 		return ErrSavepointNotFound
 	}
-	sp := t.savepoints[idx]
+	sp := ws.savepoints[idx]
 
 	// Undo staged writes back to sp.writeLogLen.
-	for i := len(t.writeLog) - 1; i >= sp.writeLogLen; i-- {
-		entry := t.writeLog[i]
-		gw := t.writes[entry.groupID]
-		cur := gw[entry.keyStr]
+	for i := len(ws.writeLog) - 1; i >= sp.writeLogLen; i-- {
+		entry := ws.writeLog[i]
+		g := &ws.groups[entry.groupIdx]
+		cur := g.writes[entry.writeIdx]
 		if entry.existed {
-			gw[entry.keyStr] = entry.prev
+			g.writes[entry.writeIdx] = entry.prev
 			t.writeBytes += entry.prev.byteSize() - cur.byteSize()
 		} else {
-			delete(gw, entry.keyStr)
+			if g.writeMap != nil {
+				delete(g.writeMap, string(ws.slice(cur.key)))
+			}
+			g.writes[entry.writeIdx].active = false
+			g.activeWrites--
 			t.writeKeys--
 			t.writeBytes -= cur.byteSize()
-			if len(gw) == 0 {
-				delete(t.writes, entry.groupID)
-			}
 		}
 	}
-	clear(t.writeLog[sp.writeLogLen:])
-	t.writeLog = t.writeLog[:sp.writeLogLen]
+	ws.writeLog = ws.writeLog[:sp.writeLogLen]
 
 	// Undo tracked reads back to sp.readLogLen.
-	for i := len(t.readLog) - 1; i >= sp.readLogLen; i-- {
-		entry := t.readLog[i]
-		if gset, ok := t.readSet[entry.groupID]; ok {
-			if _, exists := gset[entry.keyStr]; exists {
-				delete(gset, entry.keyStr)
-				t.readKeys--
-				if len(gset) == 0 {
-					delete(t.readSet, entry.groupID)
-				}
+	for i := len(ws.readLog) - 1; i >= sp.readLogLen; i-- {
+		entry := ws.readLog[i]
+		g := &ws.groups[entry.groupIdx]
+		if len(g.reads) > 0 {
+			last := g.reads[len(g.reads)-1]
+			if g.readMap != nil {
+				delete(g.readMap, string(ws.slice(last)))
 			}
+			g.reads = g.reads[:len(g.reads)-1]
+			t.readKeys--
 		}
 	}
-	clear(t.readLog[sp.readLogLen:])
-	t.readLog = t.readLog[:sp.readLogLen]
+	ws.readLog = ws.readLog[:sp.readLogLen]
 
 	// Keep sp itself active; discard nested savepoints after idx.
-	clear(t.savepoints[idx+1:])
-	t.savepoints = t.savepoints[:idx+1]
+	clear(ws.savepoints[idx+1:])
+	ws.savepoints = ws.savepoints[:idx+1]
 	return nil
 }
 
@@ -915,9 +1133,13 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 	if t.state != txnActive {
 		return ErrTxnClosed
 	}
+	if t.ws == nil {
+		return ErrSavepointNotFound
+	}
+	ws := t.ws
 	idx := -1
-	for i := len(t.savepoints) - 1; i >= 0; i-- {
-		if t.savepoints[i].name == name {
+	for i := len(ws.savepoints) - 1; i >= 0; i-- {
+		if ws.savepoints[i].name == name {
 			idx = i
 			break
 		}
@@ -925,8 +1147,8 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 	if idx < 0 {
 		return ErrSavepointNotFound
 	}
-	clear(t.savepoints[idx:])
-	t.savepoints = t.savepoints[:idx]
+	clear(ws.savepoints[idx:])
+	ws.savepoints = ws.savepoints[:idx]
 	return nil
 }
 
@@ -950,11 +1172,11 @@ func (t *InteractiveTxn) Rollback(ctx context.Context) error {
 }
 
 func (t *InteractiveTxn) clearLocalStateLocked() {
-	t.writes = nil
-	t.readSet = nil
-	t.writeLog = nil
-	t.readLog = nil
-	t.savepoints = nil
+	if t.ws != nil {
+		t.ws.reset()
+		txnWorkspacePool.Put(t.ws)
+		t.ws = nil
+	}
 	t.writeKeys = 0
 	t.readKeys = 0
 	t.writeBytes = 0
@@ -977,7 +1199,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	defer t.coord.unregisterActive(t.id)
 
 	// Read-only fast path: MVCC snapshot consistency was already enforced on every Read.
-	if len(t.writes) == 0 {
+	if t.writeKeys == 0 || t.ws == nil {
 		t.clearLocalStateLocked()
 		t.state = txnCommitted
 		return t.readCut.ReadTS, nil
@@ -991,28 +1213,31 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	}
 	commitTS := maxTimestamp(minCommitTS, t.coord.cfg.Clock.Now(), hlc.Timestamp{})
 
-	// Collect sorted dirty groups using stack buffer for common small transactions.
-	var dirtyBuf [8]uint64
-	dirtyGroups := dirtyBuf[:0]
-	for gid := range t.writes {
-		dirtyGroups = append(dirtyGroups, gid)
+	// Collect sorted dirty groups using workspace buffer.
+	ws := t.ws
+	dirtyGroups := ws.participantsBuf[:0]
+	for i := range ws.groups {
+		if ws.groups[i].activeWrites > 0 {
+			dirtyGroups = append(dirtyGroups, ws.groups[i].groupID)
+		}
 	}
 	if len(dirtyGroups) > 1 {
 		slices.Sort(dirtyGroups)
 	}
+	ws.participantsBuf = dirtyGroups
 
 	// Single-shard 1PC fast path when all writes and (if serializable) all reads
 	// target the same single shard group and the participant supports atomic 1PC.
 	if len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) {
 		if committer, ok := t.coord.cfg.Participants.(SingleGroupCommitter); ok {
 			gid := dirtyGroups[0]
-			var intentsBuf [8]WriteIntent
-			intents := t.collectGroupIntentsLocked(gid, intentsBuf[:0])
+			intents := t.collectGroupIntentsLocked(gid, ws.intentsBuf[:0])
+			ws.intentsBuf = intents
 
-			var readKeysBuf [8][]byte
 			var readKeys [][]byte
 			if t.isolation == IsolationSerializable {
-				readKeys = t.collectGroupReadKeysLocked(gid, readKeysBuf[:0])
+				readKeys = t.collectGroupReadKeysLocked(gid, ws.readKeysBuf[:0])
+				ws.readKeysBuf = readKeys
 			}
 
 			if err := committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents); err != nil {
@@ -1139,65 +1364,109 @@ func (c *InteractiveCoordinator) markDecisionResolvedBestEffort(ctx context.Cont
 }
 
 func (t *InteractiveTxn) canUseSingleGroupFastPathLocked(dirtyGroup uint64) bool {
-	if t.isolation != IsolationSerializable || len(t.readSet) == 0 {
+	if t.isolation != IsolationSerializable || t.readKeys == 0 || t.ws == nil {
 		return true
 	}
-	if len(t.readSet) > 1 {
-		return false
+	for i := range t.ws.groups {
+		if len(t.ws.groups[i].reads) > 0 && t.ws.groups[i].groupID != dirtyGroup {
+			return false
+		}
 	}
-	_, ok := t.readSet[dirtyGroup]
-	return ok
+	return true
 }
 
 func (t *InteractiveTxn) collectGroupIntentsLocked(groupID uint64, dst []WriteIntent) []WriteIntent {
-	gw := t.writes[groupID]
-	for _, w := range gw {
+	if t.ws == nil {
+		return dst
+	}
+	gidx := t.ws.findGroup(groupID)
+	if gidx < 0 {
+		return dst
+	}
+	g := &t.ws.groups[gidx]
+	for i := range g.writes {
+		w := g.writes[i]
+		if !w.active {
+			continue
+		}
 		dst = append(dst, WriteIntent{
 			Op:    w.op,
-			Key:   w.key,
-			Value: w.value,
+			Key:   t.ws.slice(w.key),
+			Value: t.ws.slice(w.value),
 		})
 	}
 	return dst
 }
 
 func (t *InteractiveTxn) collectGroupReadKeysLocked(groupID uint64, dst [][]byte) [][]byte {
-	gset := t.readSet[groupID]
-	for k := range gset {
-		dst = append(dst, []byte(k))
+	if t.ws == nil {
+		return dst
+	}
+	gidx := t.ws.findGroup(groupID)
+	if gidx < 0 {
+		return dst
+	}
+	g := &t.ws.groups[gidx]
+	for i := range g.reads {
+		dst = append(dst, t.ws.slice(g.reads[i]))
 	}
 	return dst
 }
 
 func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []uint64, commitTS hlc.Timestamp) error {
+	ws := t.ws
 	// Phase 1a: Stage write intents across all dirty groups in parallel.
 	// Staging MUST complete before read-set validation so concurrent write-skew
 	// transactions are guaranteed to observe each other's intents or commits.
 	if len(dirtyGroups) == 1 {
-		var intentsBuf [8]WriteIntent
-		intents := t.collectGroupIntentsLocked(dirtyGroups[0], intentsBuf[:0])
+		intents := t.collectGroupIntentsLocked(dirtyGroups[0], ws.intentsBuf[:0])
+		ws.intentsBuf = intents
 		if err := t.coord.cfg.Participants.StageIntents(ctx, dirtyGroups[0], t.id, t.readCut.ReadTS, commitTS, intents); err != nil {
 			return err
 		}
 	} else {
+		// Pack all groups' intents into a single flat slice to avoid per-group allocations.
+		allIntents := ws.intentsBuf[:0]
+		type intentRange struct {
+			gid        uint64
+			start, end int
+		}
+		var rangesBuf [8]intentRange
+		ranges := rangesBuf[:0]
+		for _, gid := range dirtyGroups {
+			start := len(allIntents)
+			allIntents = t.collectGroupIntentsLocked(gid, allIntents)
+			ranges = append(ranges, intentRange{gid: gid, start: start, end: len(allIntents)})
+		}
+		ws.intentsBuf = allIntents
+
 		var (
 			wg       sync.WaitGroup
 			errMu    sync.Mutex
 			firstErr error
 		)
-		wg.Add(len(dirtyGroups))
-		for _, gid := range dirtyGroups {
-			intents := t.collectGroupIntentsLocked(gid, make([]WriteIntent, 0, len(t.writes[gid])))
-			go func(groupID uint64, batch []WriteIntent) {
+		wg.Add(len(ranges) - 1)
+		for i := 1; i < len(ranges); i++ {
+			r := ranges[i]
+			batch := allIntents[r.start:r.end:r.end]
+			go func(groupID uint64, b []WriteIntent) {
 				defer wg.Done()
-				if err := t.coord.cfg.Participants.StageIntents(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, batch); err != nil {
+				if err := t.coord.cfg.Participants.StageIntents(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, b); err != nil {
 					errMu.Lock()
 					if firstErr == nil {
 						firstErr = err
 					}
 					errMu.Unlock()
 				}
-			}(gid, intents)
+			}(r.gid, batch)
+		}
+		// Run group 0 inline on caller goroutine.
+		if err := t.coord.cfg.Participants.StageIntents(ctx, ranges[0].gid, t.id, t.readCut.ReadTS, commitTS, allIntents[ranges[0].start:ranges[0].end:ranges[0].end]); err != nil {
+			errMu.Lock()
+			if firstErr == nil {
+				firstErr = err
+			}
+			errMu.Unlock()
 		}
 		wg.Wait()
 		if firstErr != nil {
@@ -1207,15 +1476,33 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 
 	// Phase 1b: For Serializable isolation, validate all read keys across all
 	// read groups in parallel after all write intents are durably staged.
-	if t.isolation != IsolationSerializable || len(t.readSet) == 0 {
+	if t.isolation != IsolationSerializable || t.readKeys == 0 {
 		return nil
 	}
-	if len(t.readSet) == 1 {
-		for gid := range t.readSet {
-			var keysBuf [8][]byte
-			keys := t.collectGroupReadKeysLocked(gid, keysBuf[:0])
-			return t.coord.cfg.Participants.ValidateReads(ctx, gid, t.id, t.readCut.ReadTS, commitTS, keys)
+	type readRange struct {
+		gid        uint64
+		start, end int
+	}
+	var readRangesBuf [8]readRange
+	readRanges := readRangesBuf[:0]
+	allReadKeys := ws.readKeysBuf[:0]
+	for i := range ws.groups {
+		if len(ws.groups[i].reads) == 0 {
+			continue
 		}
+		start := len(allReadKeys)
+		for _, sp := range ws.groups[i].reads {
+			allReadKeys = append(allReadKeys, ws.slice(sp))
+		}
+		readRanges = append(readRanges, readRange{gid: ws.groups[i].groupID, start: start, end: len(allReadKeys)})
+	}
+	ws.readKeysBuf = allReadKeys
+	if len(readRanges) == 0 {
+		return nil
+	}
+	if len(readRanges) == 1 {
+		r := readRanges[0]
+		return t.coord.cfg.Participants.ValidateReads(ctx, r.gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[r.start:r.end:r.end])
 	}
 
 	var (
@@ -1223,9 +1510,10 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		errMu    sync.Mutex
 		firstErr error
 	)
-	wg.Add(len(t.readSet))
-	for gid := range t.readSet {
-		keys := t.collectGroupReadKeysLocked(gid, make([][]byte, 0, len(t.readSet[gid])))
+	wg.Add(len(readRanges) - 1)
+	for i := 1; i < len(readRanges); i++ {
+		r := readRanges[i]
+		keys := allReadKeys[r.start:r.end:r.end]
 		go func(groupID uint64, readKeys [][]byte) {
 			defer wg.Done()
 			if err := t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys); err != nil {
@@ -1235,7 +1523,14 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 				}
 				errMu.Unlock()
 			}
-		}(gid, keys)
+		}(r.gid, keys)
+	}
+	if err := t.coord.cfg.Participants.ValidateReads(ctx, readRanges[0].gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[readRanges[0].start:readRanges[0].end:readRanges[0].end]); err != nil {
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
 	}
 	wg.Wait()
 	return firstErr

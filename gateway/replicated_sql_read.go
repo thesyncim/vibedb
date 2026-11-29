@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -124,8 +125,11 @@ func validateReplicatedSQLBatchReadRequest(
 }
 
 type sqlBatchReadWorkspace struct {
-	points   []ReplicatedTableBatchPoint
-	keyArena []byte
+	points     []ReplicatedTableBatchPoint
+	keyArena   []byte
+	argsBuf    []any
+	numArgsBuf []query.Number
+	strArgsBuf []string
 }
 
 func (ws *sqlBatchReadWorkspace) reset() {
@@ -192,11 +196,14 @@ func lowerReplicatedSQLBatchReadInto(
 		ws.keyArena = make([]byte, 0, needArena)
 	}
 	keyArena := ws.keyArena[:0]
-	var argsBuf [8]any
 	seenReplicated, seenLegacy := false, false
 	for queryIndex := range queries {
 		query := &queries[queryIndex]
-		args, err := queryRuntimeArgsInto(query.Params, argsBuf[:0])
+		var args []any
+		var err error
+		args, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf, err = queryRuntimeArgsRefInto(
+			query.Params, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf,
+		)
 		if err != nil {
 			return nil, err
 		}

@@ -8,9 +8,11 @@ import (
 	"hash/maphash"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -886,6 +888,13 @@ func sameWriteTarget(a, b distribution.Target) bool {
 // flat row reads each shard-key ordinal from the bound operand of its named
 // top-level column. A missing, null, or non-scalar shard-key value is a routing
 // error: the row cannot be proven single-shard.
+var writeIndexEntriesPool = sync.Pool{
+	New: func() any {
+		s := make([]vibejson.IndexEntry, 0, 64)
+		return &s
+	},
+}
+
 func (p *PreparedPlan) bindInsertRowKeys(
 	args []any,
 ) ([][]distribution.Scalar, []byte, [][]byte, error) {
@@ -894,11 +903,27 @@ func (p *PreparedPlan) bindInsertRowKeys(
 		return nil, nil, nil, errors.New("insert has no statement body")
 	}
 	keys := make([][]distribution.Scalar, len(ins.Rows))
+	arity := len(p.writeKeyPointers)
+	if len(ins.Columns) != 0 {
+		arity = len(p.writeKeyColumns)
+	}
+	scalarArena := make([]distribution.Scalar, 0, len(ins.Rows)*arity)
 	var doc, singleDocument []byte
 	var documents [][]byte
 	var indexEntries []vibejson.IndexEntry
-	if len(ins.Columns) == 0 && len(ins.Rows) > 1 {
-		documents = make([][]byte, len(ins.Rows))
+	var entriesPtr *[]vibejson.IndexEntry
+	if len(ins.Columns) == 0 {
+		entriesPtr = writeIndexEntriesPool.Get().(*[]vibejson.IndexEntry)
+		indexEntries = (*entriesPtr)[:0]
+		defer func() {
+			if cap(indexEntries) <= 4096 {
+				*entriesPtr = indexEntries[:0]
+				writeIndexEntriesPool.Put(entriesPtr)
+			}
+		}()
+		if len(ins.Rows) > 1 {
+			documents = make([][]byte, len(ins.Rows))
+		}
 	}
 	for i, row := range ins.Rows {
 		var (
@@ -915,20 +940,23 @@ func (p *PreparedPlan) bindInsertRowKeys(
 			} else {
 				documents[i] = doc
 			}
-			key, indexEntries, err = writeDocShardKeyWorkspace(doc, p.writeKeyPointers, indexEntries)
+			start := len(scalarArena)
+			scalarArena, indexEntries, err = appendDocShardKeyWorkspace(scalarArena, doc, p.writeKeyPointers, indexEntries)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("row %d: %w", i, err)
 			}
+			key = scalarArena[start:len(scalarArena):len(scalarArena)]
 		} else {
-			key = make([]distribution.Scalar, 0, len(p.writeKeyColumns))
+			start := len(scalarArena)
 			for ordinal, colIdx := range p.writeKeyColumns {
 				value := writeOperandValue(row.Values[colIdx], args)
 				scalar, err := writeScalarFromValue(value)
 				if err != nil {
 					return nil, nil, nil, fmt.Errorf("row %d: shard-key column ordinal %d: %w", i, ordinal, err)
 				}
-				key = append(key, scalar)
+				scalarArena = append(scalarArena, scalar)
 			}
+			key = scalarArena[start:len(scalarArena):len(scalarArena)]
 		}
 		keys[i] = key
 	}
@@ -955,8 +983,25 @@ func writeOperandDocument(op sqlast.Operand, args []any) ([]byte, error) {
 				return nil, fmt.Errorf("document parameter is invalid JSON: %w", err)
 			}
 			return value, nil
+		case *[]byte:
+			if value == nil {
+				return nil, errors.New("document parameter is not a JSON document")
+			}
+			if err := vibejson.Validate(*value); err != nil {
+				return nil, fmt.Errorf("document parameter is invalid JSON: %w", err)
+			}
+			return *value, nil
 		case string:
 			document := byteview.Bytes(value)
+			if err := vibejson.Validate(document); err != nil {
+				return nil, fmt.Errorf("document parameter is invalid JSON: %w", err)
+			}
+			return document, nil
+		case *string:
+			if value == nil {
+				return nil, errors.New("document parameter is not a JSON document")
+			}
+			document := byteview.Bytes(*value)
 			if err := vibejson.Validate(document); err != nil {
 				return nil, fmt.Errorf("document parameter is invalid JSON: %w", err)
 			}
@@ -1007,8 +1052,25 @@ func writeScalarFromValue(value any) (distribution.Scalar, error) {
 	switch v := value.(type) {
 	case []byte:
 		return distribution.NewString(byteview.String(v)), nil
+	case *[]byte:
+		if v == nil {
+			return distribution.Scalar{}, errors.New("shard-key value is not a string or number")
+		}
+		return distribution.NewString(byteview.String(*v)), nil
 	case string:
 		return distribution.NewString(v), nil
+	case *string:
+		if v == nil {
+			return distribution.Scalar{}, errors.New("shard-key value is not a string or number")
+		}
+		return distribution.NewString(*v), nil
+	case query.Number:
+		return distribution.NewNumber(string(v))
+	case *query.Number:
+		if v == nil {
+			return distribution.Scalar{}, errors.New("shard-key value is not a string or number")
+		}
+		return distribution.NewNumber(string(*v))
 	case vibejson.RawValue:
 		number, ok := v.NumberBytes()
 		if !ok {
@@ -1036,9 +1098,19 @@ func writeDocShardKeyWorkspace(
 	pointers []vibejson.CompiledPointer,
 	entries []vibejson.IndexEntry,
 ) ([]distribution.Scalar, []vibejson.IndexEntry, error) {
+	key := make([]distribution.Scalar, 0, len(pointers))
+	return appendDocShardKeyWorkspace(key, doc, pointers, entries)
+}
+
+func appendDocShardKeyWorkspace(
+	key []distribution.Scalar,
+	doc []byte,
+	pointers []vibejson.CompiledPointer,
+	entries []vibejson.IndexEntry,
+) ([]distribution.Scalar, []vibejson.IndexEntry, error) {
 	needed, err := vibejson.RequiredIndexEntries(doc)
 	if err != nil {
-		return nil, entries, fmt.Errorf("invalid JSON document: %w", err)
+		return key, entries, fmt.Errorf("invalid JSON document: %w", err)
 	}
 	if cap(entries) < needed {
 		entries = make([]vibejson.IndexEntry, needed)
@@ -1047,22 +1119,21 @@ func writeDocShardKeyWorkspace(
 	}
 	index, err := vibejson.BuildIndex(doc, entries)
 	if err != nil {
-		return nil, entries, fmt.Errorf("invalid JSON document: %w", err)
+		return key, entries, fmt.Errorf("invalid JSON document: %w", err)
 	}
 	root := index.Root()
-	key := make([]distribution.Scalar, 0, len(pointers))
 	var scratch []byte
 	for i, ptr := range pointers {
 		node, found, err := root.PointerCompiled(ptr)
 		if err != nil {
-			return nil, entries, fmt.Errorf("shard-key column %d: %w", i, err)
+			return key, entries, fmt.Errorf("shard-key column %d: %w", i, err)
 		}
 		if !found {
-			return nil, entries, fmt.Errorf("shard-key column %d is missing", i)
+			return key, entries, fmt.Errorf("shard-key column %d is missing", i)
 		}
 		value := node.Raw()
 		if value.IsNull() {
-			return nil, entries, fmt.Errorf("shard-key column %d is null", i)
+			return key, entries, fmt.Errorf("shard-key column %d is null", i)
 		}
 		switch value.Kind() {
 		case jsondoc.String:
@@ -1076,24 +1147,24 @@ func writeDocShardKeyWorkspace(
 			start := len(scratch)
 			scratch, ok, err := value.AppendText(scratch)
 			if err != nil {
-				return nil, entries, fmt.Errorf("shard-key column %d has an invalid JSON string: %w", i, err)
+				return key, entries, fmt.Errorf("shard-key column %d has an invalid JSON string: %w", i, err)
 			}
 			if !ok {
-				return nil, entries, fmt.Errorf("shard-key column %d has an invalid JSON string", i)
+				return key, entries, fmt.Errorf("shard-key column %d has an invalid JSON string", i)
 			}
 			key = append(key, distribution.NewString(byteview.String(scratch[start:])))
 		case jsondoc.Number:
 			number, ok := value.NumberText()
 			if !ok {
-				return nil, entries, fmt.Errorf("shard-key column %d is not a valid JSON number", i)
+				return key, entries, fmt.Errorf("shard-key column %d is not a valid JSON number", i)
 			}
 			scalar, err := distribution.NewNumber(number)
 			if err != nil {
-				return nil, entries, fmt.Errorf("shard-key column %d: %w", i, err)
+				return key, entries, fmt.Errorf("shard-key column %d: %w", i, err)
 			}
 			key = append(key, scalar)
 		default:
-			return nil, entries, fmt.Errorf("shard-key column %d must be a JSON string or number", i)
+			return key, entries, fmt.Errorf("shard-key column %d must be a JSON string or number", i)
 		}
 	}
 	return key, entries, nil

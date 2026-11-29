@@ -225,8 +225,9 @@ type ReplicatedMuxConn struct {
 	writeMu  sync.Mutex
 	writeEnc FrameEncoder
 
-	readHeader [5]byte
-	readPrefix [5]byte
+	readHeader  [5]byte
+	readPrefix  [5]byte
+	readDecoded ReplicatedResponse
 
 	closed     atomic.Bool
 	closeOnce  sync.Once
@@ -761,16 +762,16 @@ func (c *ReplicatedMuxConn) readLoop() {
 			status  uint8
 			flags   uint8
 			hasResp bool
-			decoded ReplicatedResponse
 			decErr  error
 		)
+		c.readDecoded = ReplicatedResponse{}
 		if tag == tagReplicatedMuxCompactResp {
 			c.compactResponses.Add(1)
 			status = muxStatusOK
 			hasResp = true
-			flags, decErr = decodeReplicatedMuxCompactResponsePayloadInto(body, fence, maxVal, &decoded, false)
+			flags, decErr = decodeReplicatedMuxCompactResponsePayloadInto(body, fence, maxVal, &c.readDecoded, false)
 		} else {
-			status, flags, hasResp, decErr = decodeReplicatedMuxResponsePayloadInto(body, &decoded, false)
+			status, flags, hasResp, decErr = decodeReplicatedMuxResponsePayloadInto(body, &c.readDecoded, false)
 		}
 		if decErr != nil {
 			c.fail(decErr)
@@ -781,16 +782,16 @@ func (c *ReplicatedMuxConn) readLoop() {
 		if slot.inUse && slot.streamID == streamID {
 			slot.hasResp = hasResp
 			if hasResp {
-				slot.respVal = decoded
+				slot.respVal = c.readDecoded
 				buf := slot.payloadBuf[:0]
-				if len(decoded.Completion) != 0 {
+				if len(c.readDecoded.Completion) != 0 {
 					start := len(buf)
-					buf = append(buf, decoded.Completion...)
+					buf = append(buf, c.readDecoded.Completion...)
 					slot.respVal.Completion = buf[start:len(buf):len(buf)]
 				}
-				if len(decoded.Value) != 0 {
+				if len(c.readDecoded.Value) != 0 {
 					start := len(buf)
-					buf = append(buf, decoded.Value...)
+					buf = append(buf, c.readDecoded.Value...)
 					slot.respVal.Value = buf[start:len(buf):len(buf)]
 				}
 				slot.payloadBuf = buf
@@ -803,5 +804,6 @@ func (c *ReplicatedMuxConn) readLoop() {
 			slot.done <- struct{}{}
 		}
 		slot.mu.Unlock()
+		c.readDecoded = ReplicatedResponse{}
 	}
 }

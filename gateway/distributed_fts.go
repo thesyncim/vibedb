@@ -279,8 +279,18 @@ func (p *preparedFTSPlan) bind(args []any) (*boundFTSPlan, error) {
 		switch v := args[idx].(type) {
 		case string:
 			tinql = v
+		case *string:
+			if v == nil {
+				return nil, fmt.Errorf("%w: FTS ==> query parameter must be a string", ErrPlanParameters)
+			}
+			tinql = *v
 		case []byte:
 			tinql = string(v)
+		case *[]byte:
+			if v == nil {
+				return nil, fmt.Errorf("%w: FTS ==> query parameter must be a string", ErrPlanParameters)
+			}
+			tinql = string(*v)
 		default:
 			return nil, fmt.Errorf("%w: FTS ==> query parameter must be a string", ErrPlanParameters)
 		}
