@@ -100,8 +100,10 @@ bytes. Child roots follow the shard's rule,
   its group, allocation generation, and digest, so it stays splittable under
   its root's entry. A non-retained child is derived on demand from the
   catalog ([split-child sources](#split-child-sources)) only when its root carries
-  `"descendant_roots": "nested"`; `vibedb cluster dev` sets that for node-log
-  clusters, and roots provisioned by `CREATE TABLE` do not carry it.
+  `"descendant_roots": "nested"`. Neither `vibedb cluster dev` nor
+  `CREATE TABLE` sets it: `vibedb-shard` does not register an adopted split
+  child as a split source and refuses child preparation for a split of one,
+  so the gateway refuses that split before admission instead.
 - A derived child is refused, before admission, when its creating operation
   is still journaled, its schema generation advanced, any replica moved off
   its creation replicas, its lineage is deeper than 8, or its nested root
