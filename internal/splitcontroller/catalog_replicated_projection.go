@@ -71,16 +71,19 @@ func (p *Plan) projectReplicatedSplitDescriptors(current *gateway.Snapshot, cuto
 		}
 		group := raftmember.GroupKey{ClusterID: target.WAL.ClusterID, ClusterIncarnation: target.WAL.ClusterIncarnation,
 			TopologyRecoveryEpoch: target.TopologyRecoveryEpoch, ShardIncarnation: target.WAL.ShardIncarnation, GroupID: target.WAL.GroupID}
+		creation, err := p.ReplicatedChildCreation(child)
+		if err != nil {
+			return nil, err
+		}
+		// The child's first Command and its creation checkpoint are one value,
+		// committed by this same catalog CAS.
 		descriptor := gateway.ReplicatedShardDescriptor{Distribution: p.source.Distribution, Shard: p.children[child].Shard,
 			Group: group, AllocationGeneration: p.children[child].AllocationGeneration,
-			LogicalSchemaDigest: p.sourceAuthority.LogicalSchemaDigest,
-			Command: raftservice.CommandFence{ReplicaSetVersion: target.ReplicaSetVersion,
-				ActivePolicyGeneration: target.Authority.ActivePolicyGeneration, ProtectionEpoch: target.Authority.ProtectionEpoch,
-				OwnershipEpoch: target.Authority.OwnershipEpoch, SchemaGeneration: target.Authority.SchemaGeneration,
-				RelationManifestDigest: target.RelationManifestDigest, RoutingVersion: target.Authority.RoutingVersion, RouteGeneration: target.Authority.RouteGeneration},
+			LogicalSchemaDigest: p.sourceAuthority.LogicalSchemaDigest, Command: creation.Fence,
 			SplitOrigin: &gateway.ReplicatedSplitOrigin{RootGroup: rootGroup, ParentGroup: source.Group,
 				Operation: [32]byte(p.operation), PlanDigest: planDigest, CutoverDigest: cutoverDigest,
-				SchemaGeneration: source.Command.SchemaGeneration, RelationManifestDigest: source.Command.RelationManifestDigest, Child: child},
+				SchemaGeneration: source.Command.SchemaGeneration, RelationManifestDigest: source.Command.RelationManifestDigest, Child: child,
+				Creation: creation},
 			Replicas: make([]gateway.ReplicatedReplicaDescriptor, len(target.Replicas))}
 		descriptor.RangeIdentity = splitChildLogicalDigest("range", source.RangeIdentity, p.operation, cutoverDigest, child)
 		descriptor.LineageDigest = splitChildLogicalDigest("lineage", source.LineageDigest, p.operation, cutoverDigest, child)
@@ -93,6 +96,27 @@ func (p *Plan) projectReplicatedSplitDescriptors(current *gateway.Snapshot, cuto
 		descriptors = append(descriptors, descriptor)
 	}
 	return descriptors, nil
+}
+
+// ReplicatedChildCreation is the creation checkpoint the publishing CAS
+// commits for one non-retained child: its planned range, its first Command and
+// the replica-0 member its SQL binding was planned with. It is a pure function
+// of the immutable plan, so a gateway re-deriving a descendant split source can
+// be checked against exactly the bytes this projection published.
+func (p *Plan) ReplicatedChildCreation(child uint8) (gateway.ReplicatedSplitCreation, error) {
+	if p == nil || child >= p.childCount || child == p.retained {
+		return gateway.ReplicatedSplitCreation{}, ErrTopologyConflict
+	}
+	target := p.targets[child]
+	if len(target.Replicas) == 0 {
+		return gateway.ReplicatedSplitCreation{}, ErrTopologyConflict
+	}
+	return gateway.ReplicatedSplitCreation{Range: p.children[child].Range, Member: target.Replicas[0].Member,
+		Fence: raftservice.CommandFence{ReplicaSetVersion: target.ReplicaSetVersion,
+			ActivePolicyGeneration: target.Authority.ActivePolicyGeneration, ProtectionEpoch: target.Authority.ProtectionEpoch,
+			OwnershipEpoch: target.Authority.OwnershipEpoch, SchemaGeneration: target.Authority.SchemaGeneration,
+			RelationManifestDigest: target.RelationManifestDigest, RoutingVersion: target.Authority.RoutingVersion,
+			RouteGeneration: target.Authority.RouteGeneration}}, nil
 }
 
 func splitChildLogicalDigest(domain string, parent replication.Digest, operation OperationID, certificate [32]byte, child uint8) replication.Digest {

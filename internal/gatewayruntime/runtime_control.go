@@ -210,6 +210,9 @@ func (runtime *Runtime) openReplicaControl() error {
 		}
 		runtime.hotSplitFactory = splitFactory
 	}
+	if !splitFactory.BindOperationJournal(runtime.authority) {
+		return fmt.Errorf("%w: hot split operation journal", hotshard.ErrInvalidPressureCut)
+	}
 	moveController, err := newGatewayReplicaMoveController(runtime.authority, runtime.replicated, controls)
 	if err != nil {
 		return fmt.Errorf("open replica move controller: %w", err)

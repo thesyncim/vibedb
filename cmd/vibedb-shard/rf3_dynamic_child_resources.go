@@ -118,7 +118,7 @@ func (resources *rf3DynamicChildResources) PrepareResources(ctx context.Context,
 	var selected *rf3SchemaGeneration
 	for _, state := range states {
 		state.mu.Lock()
-		root := filepath.Join(state.manifest.Route.MemberRoot, "split-children")
+		root := splitcontroller.SplitChildRegistryRoot(state.manifest.Route.MemberRoot)
 		paths, pathErr := (rf3ManifestSplitChildRegistry{Root: root}).childPaths(operation, child)
 		matches := pathErr == nil && replica.RuntimeRoot == paths.Root && replica.SQLPath == paths.Database && replica.WALPath == paths.WAL
 		state.mu.Unlock()

@@ -449,6 +449,15 @@ func TestInitializeDevRF3BindsHotSplitSourceToDataGroup(t *testing.T) {
 	if err != nil || !bytes.Equal(first, second) {
 		t.Fatal("source authority changed on restart", err)
 	}
+	// Only a node-log cluster opts its root into nested descendant sources.
+	if (source.DescendantRoots == "nested") != manifest.NodeLog || source.DescendantRoots != "" && source.DescendantRoots != "nested" {
+		t.Fatalf("descendant roots=%q node log=%t", source.DescendantRoots, manifest.NodeLog)
+	}
+	nodeLog := manifest
+	nodeLog.NodeLog = !manifest.NodeLog
+	if flipped, err := devReplicaSplitSourceForCluster(nodeLog); err != nil || (flipped.DescendantRoots == "nested") != nodeLog.NodeLog {
+		t.Fatalf("descendant roots did not follow node log: %q %v", flipped.DescendantRoots, err)
+	}
 	for _, change := range []struct {
 		name   string
 		mutate func(*devPrepareManifest)

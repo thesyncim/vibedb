@@ -1,6 +1,7 @@
 package gatewayruntime
 
 import (
+	"bytes"
 	"encoding/hex"
 	"path/filepath"
 	"reflect"
@@ -64,6 +65,28 @@ func TestGatewaySplitSourceCanonicalBounds(t *testing.T) {
 			candidate.SplitSources = []persistedGatewaySplitSource{copyEntry}
 			check(t, candidate, false)
 		})
+	}
+	// The descendant-roots opt-in is absent by default, accepts exactly
+	// "nested", and is not encoded when absent.
+	for value, want := range map[string]struct{ valid, nested bool }{
+		"": {true, false}, gatewaySplitDescendantRootsNested: {true, true},
+		"flat": {false, false}, "Nested": {false, false},
+	} {
+		optIn := entry
+		optIn.DescendantRoots = value
+		candidate := persisted
+		candidate.SplitSources = []persistedGatewaySplitSource{optIn}
+		raw, err := vibejson.Marshal(&candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value == "" && bytes.Contains(raw, []byte("descendant_roots")) {
+			t.Fatal("absent opt-in was encoded")
+		}
+		opened, err := openGatewayReplicaControlManifest(raw, [16]byte{1})
+		if (err == nil) != want.valid || err == nil && opened.SplitSources[0].NestedDescendants != want.nested {
+			t.Fatalf("descendant_roots=%q valid=%t err=%v", value, want.valid, err)
+		}
 	}
 	candidate := persisted
 	candidate.SplitSources = []persistedGatewaySplitSource{entry, entry}
@@ -354,7 +377,7 @@ func TestGatewaySplitSourcesSelectSeparateRootsOnSharedHosts(t *testing.T) {
 		descriptor gateway.ReplicatedShardDescriptor
 		profile    gateway.ReplicatedTableProfile
 	}{{source, profile}, {other, otherProfile}} {
-		target, err := factory.buildChildTarget(catalog, admission, 1, child, item.descriptor, item.profile)
+		target, err := factory.buildChildTarget(catalog, admission, 1, child, item.descriptor, item.profile, gatewayHotSplitTestSource(t, &factory, item.descriptor))
 		if err != nil {
 			t.Fatal(err)
 		}

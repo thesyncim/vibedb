@@ -254,6 +254,14 @@ func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetr
 	buf.WriteString("# TYPE vibedb_controller_faults_total counter\n")
 	fmt.Fprintf(buf, "vibedb_controller_faults_total{controller=\"split\"} %d\n", c.SplitFaults)
 	fmt.Fprintf(buf, "vibedb_controller_faults_total{controller=\"replica_move\"} %d\n", c.MoveFaults)
+
+	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_sources Hot-shard sources whose latest pressure window was an unsplittable hot bucket.\n")
+	buf.WriteString("# TYPE vibedb_hot_shard_unsplittable_sources gauge\n")
+	fmt.Fprintf(buf, "vibedb_hot_shard_unsplittable_sources %d\n", c.HotUnsplittableSources)
+
+	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_windows_total Pressure windows that recommended an unsplittable hot bucket.\n")
+	buf.WriteString("# TYPE vibedb_hot_shard_unsplittable_windows_total counter\n")
+	fmt.Fprintf(buf, "vibedb_hot_shard_unsplittable_windows_total %d\n", c.HotUnsplittableWindows)
 }
 
 func writePrometheusControllerLeaseMetrics(buf *bytes.Buffer, st controllerlease.Status) {
