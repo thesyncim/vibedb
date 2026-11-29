@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 
@@ -73,10 +74,9 @@ func NewCollector(
 		endpointNodes:     make(map[distribution.EndpointID]rafttransport.NodeID, len(descriptors)*gateway.ServingReplicaCount)}
 	for _, descriptor := range descriptors {
 		for _, replica := range descriptor.Replicas {
-			if prior, found := collector.endpointNodes[replica.Endpoint]; found && prior != replica.Node {
+			if !collector.bindReplicaEndpoints(replica) {
 				return nil, ErrInvalidPressureCut
 			}
-			collector.endpointNodes[replica.Endpoint] = replica.Node
 		}
 		source, leader, ok := sourceForDescriptor(catalog, descriptor)
 		if !ok {
@@ -104,6 +104,23 @@ func NewCollector(
 		collector.bySource[entry.source] = index
 	}
 	return collector, nil
+}
+
+// bindReplicaEndpoints maps a replica's data and native endpoints to its
+// physical node. The replicated catalog accepts either one as the replica's
+// manifest endpoint, so a shard leader may be named by either; resolving only
+// one would leave such a leader without a capacity node.
+func (collector *Collector) bindReplicaEndpoints(replica gateway.ReplicatedReplicaDescriptor) bool {
+	for _, endpoint := range [...]distribution.EndpointID{replica.Endpoint, replica.NativeEndpoint} {
+		if endpoint == "" {
+			continue
+		}
+		if prior, found := collector.endpointNodes[endpoint]; found && prior != replica.Node {
+			return false
+		}
+		collector.endpointNodes[endpoint] = replica.Node
+	}
+	return true
 }
 
 func sourceForDescriptor(
@@ -278,7 +295,8 @@ func (collector *Collector) rotate(nodes []topologyscheduler.NodeCapacity) (View
 			Recommendation: autosplit.Recommend(window, capacities, collector.policy),
 			Demand:         demand, MigrationBytes: migration}
 		if !collector.addNodeDemand(view.Nodes, entry.leader, demand) {
-			return View{}, ErrInvalidPressureCut
+			return View{}, fmt.Errorf("%w: leader endpoint %q of %s/%s resolves to no single capacity node",
+				ErrInvalidPressureCut, entry.leader, entry.source.Distribution, entry.source.Shard)
 		}
 	}
 	collector.sequence++
