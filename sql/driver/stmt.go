@@ -539,7 +539,7 @@ func (s *stmt) queryRowsCandidates(
 			if !candidateRead && errors.Is(err, errPointMaterializationTooLarge) {
 				source, err = s.conn.tx.querySource(s.query.Collection())
 			}
-		} else if s.transactionPrimaryRangeEligible(state) {
+		} else if !state.incarnation.isColumnar() && s.transactionPrimaryRangeEligible(state) {
 			bounds, eligible, empty, bindErr := s.conn.bindPrimaryRangeProgram(s.primaryRange, args, state.limits.MaxKeyBytes)
 			switch {
 			case bindErr != nil:
@@ -597,12 +597,19 @@ func (s *stmt) queryRowsCandidates(
 			s.conn.db.mu.RUnlock()
 			return nil, errors.New("vibedb: candidate keys do not support catalog joins")
 		}
+		hasColumnarDep := false
+		for _, dep := range s.dependencies {
+			if dt, ok := s.conn.db.tables[dep.name]; ok && dt.isColumnar() {
+				hasColumnarDep = true
+				break
+			}
+		}
 		catalog, snapshotErr := s.snapshotCatalogDependenciesLocked(ctx)
 		s.conn.db.mu.RUnlock()
 		if snapshotErr != nil {
 			return nil, snapshotErr
 		}
-		if s.usesDirectDurableCatalog() {
+		if s.usesDirectDurableCatalog() && !hasColumnarDep {
 			// Generalized SQL joins materialize their physical, derived, and CTE
 			// operands inside the query runtime. Give that runtime the coherent
 			// durable catalog directly so every physical operand can retain its
@@ -675,8 +682,9 @@ func (s *stmt) queryRowsCandidates(
 		return nil, errors.New("vibedb: candidate primary path does not match the live table")
 	}
 	var (
-		source   query.Source
-		snapshot *durable.Snapshot
+		source             query.Source
+		snapshot           *durable.Snapshot
+		inlineColumnarSnap bool
 	)
 	pointPredicate := s.pointPredicate
 	if candidateRead || s.pointCandidate && s.pointPath == t.meta.PrimaryKey {
@@ -699,18 +707,22 @@ func (s *stmt) queryRowsCandidates(
 			} else if t.collection == nil {
 				source = query.FromSnapshot(store.Snapshot{})
 			} else {
-				source, err = s.conn.pointCollectionSource(
-					ctx, t.collection, keys, s.views == nil && !s.query.RequiresCatalog(),
+				source, err = s.conn.pointTableSource(
+					ctx, t, keys, s.views == nil && !s.query.RequiresCatalog(),
 				)
 				if !candidateRead && errors.Is(err, errPointMaterializationTooLarge) {
 					snapshot, err = t.collection.Snapshot()
 					if err == nil {
-						source = query.FromFile(snapshot)
+						if t.isColumnar() {
+							source = query.FromFileColumnar(snapshot, t.columnarSchema)
+						} else {
+							source = query.FromFile(snapshot)
+						}
 					}
 				}
 			}
 		}
-	} else if s.primaryRange != nil && s.primaryRange.path == t.meta.PrimaryKey {
+	} else if !t.isColumnar() && s.primaryRange != nil && s.primaryRange.path == t.meta.PrimaryKey {
 		limits, limitErr := tableMutationLimits(t)
 		if limitErr != nil {
 			err = limitErr
@@ -744,6 +756,12 @@ func (s *stmt) queryRowsCandidates(
 		}
 	} else if t.collection == nil {
 		source = query.FromSnapshot(store.Snapshot{})
+	} else if t.isColumnar() {
+		err = t.collection.SnapshotInto(&s.conn.columnarSnap)
+		if err == nil {
+			inlineColumnarSnap = true
+			source = query.FromFileColumnar(&s.conn.columnarSnap, t.columnarSchema)
+		}
 	} else {
 		snapshot, err = t.collection.Snapshot()
 		if err == nil {
@@ -757,6 +775,8 @@ func (s *stmt) queryRowsCandidates(
 	var scanRows uint64
 	if snapshot != nil {
 		scanRows = snapshot.Len()
+	} else if inlineColumnarSnap {
+		scanRows = s.conn.columnarSnap.Len()
 	}
 	prevWorkers := s.conn.exec.Options.Workers
 	if w := driverDynamicWorkers(prevWorkers, scanRows, false); w != prevWorkers {
@@ -764,6 +784,12 @@ func (s *stmt) queryRowsCandidates(
 		defer func() { s.conn.exec.Options.Workers = prevWorkers }()
 	}
 	cursor, err := s.query.RunInto(&s.conn.exec, source, args)
+	if inlineColumnarSnap {
+		closeErr := s.conn.columnarSnap.Close()
+		if err == nil {
+			err = closeErr
+		}
+	}
 	if err != nil {
 		if snapshot != nil {
 			_ = snapshot.Close()
@@ -920,7 +946,11 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 			options.Indexes = state.snapshot.AppendIndexes(options.Indexes)
 		}
 		options.PrimaryPoint = s.pointCandidate && s.pointPath == state.primaryKey
-		options.PrimaryRange = s.transactionPrimaryRangeEligible(state)
+		options.PrimaryRange = !state.incarnation.isColumnar() && s.transactionPrimaryRangeEligible(state)
+		if state.incarnation.isColumnar() {
+			options.ColumnarStorage = true
+			options.ColumnarSchema = state.incarnation.columnarSchema
+		}
 		return options, contextCheckpoint(ctx)
 	}
 	if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
@@ -932,7 +962,11 @@ func (s *stmt) explainOptions(ctx context.Context) (query.ExplainOptions, error)
 		return query.ExplainOptions{}, s.missingDependency(collection, false)
 	}
 	options.PrimaryPoint = s.pointCandidate && s.pointPath == t.meta.PrimaryKey
-	options.PrimaryRange = s.primaryRange != nil && s.primaryRange.path == t.meta.PrimaryKey
+	options.PrimaryRange = !t.isColumnar() && s.primaryRange != nil && s.primaryRange.path == t.meta.PrimaryKey
+	if t.isColumnar() {
+		options.ColumnarStorage = true
+		options.ColumnarSchema = t.columnarSchema
+	}
 	if t.collection == nil {
 		s.conn.db.mu.RUnlock()
 		return options, contextCheckpoint(ctx)
@@ -1097,6 +1131,69 @@ func (c *conn) releaseJoinCatalog(collections []durable.NamedCollection) {
 // Result cells from a Segment borrow it. The connection's one-open-rows rule
 // therefore is also the lifetime fence: another query cannot Reset pointDocs
 // until the current rows have closed.
+func (c *conn) pointTableSource(
+	ctx context.Context,
+	t *table,
+	keys []string,
+	validatedRaw bool,
+) (query.Source, error) {
+	if !t.isColumnar() {
+		return c.pointCollectionSource(ctx, t.collection, keys, validatedRaw)
+	}
+	c.pointDocs.Reset()
+	limit, err := driverQueryMemory(c.exec.Options)
+	if err != nil {
+		return query.Source{}, err
+	}
+	budget := pointMaterializationBudget{limit: limit}
+	document := c.pointRaw[:0]
+	if validatedRaw && len(keys) == 1 {
+		if err := contextCheckpoint(ctx); err != nil {
+			return query.Source{}, err
+		}
+		var found bool
+		document, found, err = getColumnarRowJSONFromCollection(document, t.collection, byteview.Bytes(keys[0]))
+		c.pointRaw = document
+		if err != nil {
+			return query.Source{}, err
+		}
+		if !found {
+			return query.FromSnapshot(store.Snapshot{}), nil
+		}
+		if err := budget.add(keys[0], document); err != nil {
+			return query.Source{}, err
+		}
+		c.pointSource.Bind(document)
+		return query.FromValidatedRaw(&c.pointSource), nil
+	}
+	for _, key := range keys {
+		if err := contextCheckpoint(ctx); err != nil {
+			c.pointRaw = document
+			c.pointDocs.Reset()
+			return query.Source{}, err
+		}
+		var found bool
+		document, found, err = getColumnarRowJSONFromCollection(document[:0], t.collection, byteview.Bytes(key))
+		if err != nil {
+			c.pointRaw = document
+			return query.Source{}, err
+		}
+		if found {
+			if err := budget.add(key, document); err != nil {
+				c.pointRaw = document
+				c.pointDocs.Reset()
+				return query.Source{}, err
+			}
+			if _, err := c.pointDocs.Append(document); err != nil {
+				c.pointRaw = document
+				return query.Source{}, err
+			}
+		}
+	}
+	c.pointRaw = document
+	return query.FromSegment(&c.pointDocs), nil
+}
+
 func (c *conn) pointCollectionSource(
 	ctx context.Context,
 	collection *durable.Collection,

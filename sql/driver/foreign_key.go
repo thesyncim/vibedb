@@ -614,7 +614,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 				if parentSnap == nil {
 					return fkViolationError(childName, fk.Name, fk.RefTable)
 				}
-				exists, err := parentSnap.ContainsKey(keyBytes)
+				exists, err := snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
 				if err != nil {
 					return err
 				}
@@ -702,7 +702,7 @@ func (d *database) validateExistingRowsForForeignKeyLocked(
 	defer workspace.Release()
 	var masks []store.Mask
 
-	return childSnap.RangeRaw(func(_, doc []byte) error {
+	return rangeTableSnapshotRaw(childTable, childSnap, childTable.collection.MaxKeyBytes(), func(_, doc []byte) error {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
@@ -721,7 +721,7 @@ func (d *database) validateExistingRowsForForeignKeyLocked(
 			if !ok {
 				return fkViolationError(childName, fk.Name, fk.RefTable)
 			}
-			exists, err := parentSnap.ContainsKey(keyBytes)
+			exists, err := snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
 			if err != nil {
 				return err
 			}
@@ -908,7 +908,11 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 	if err != nil || snap == nil {
 		return nil, false, err
 	}
-	raw, found, err := snap.AppendRaw(nil, []byte(key))
+	tbl, err := p.getTable(tableName)
+	if err != nil {
+		return nil, false, err
+	}
+	raw, found, err := snapshotAppendRawForTable(tbl, snap, nil, []byte(key))
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -990,7 +994,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		if err != nil || snap == nil {
 			return false, err
 		}
-		return snap.ContainsKey(keyBytes)
+		return snapshotContainsKeyForTable(parentTable, snap, keyBytes)
 	}
 
 	// UNIQUE index backing.
@@ -1166,7 +1170,7 @@ func (p *fkMutationPlan) findReferencingChildren(
 		return nil, err
 	}
 	if snap != nil {
-		if hasIdx {
+		if hasIdx && !childTable.isColumnar() {
 			var values [store.MaxIndexColumns]vibejson.Index
 			var entries [store.MaxIndexColumns]vibejson.IndexEntry
 			probes, err := buildIndexProbesFromRaw(parentRawVals, perm, &values, &entries)
@@ -1195,7 +1199,7 @@ func (p *fkMutationPlan) findReferencingChildren(
 				}
 			}
 		} else {
-			if err := snap.RangeRaw(func(key, doc []byte) error {
+			if err := rangeTableSnapshotRaw(childTable, snap, childTable.collection.MaxKeyBytes(), func(key, doc []byte) error {
 				if err := contextCheckpoint(ctx); err != nil {
 					return err
 				}
@@ -1700,6 +1704,54 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		return nil
 	}
 
+	applyColumnarTableEdits := func(name string, t *table) error {
+		beforeGen := t.collection.Generation()
+		keys := p.editOrder[name]
+		tableEdits := p.edits[name]
+		var delKeys [][]byte
+		var putKeys [][]byte
+		var putDocs [][]byte
+		for _, k := range keys {
+			ed := tableEdits[k]
+			if ed.remove {
+				if !ed.existed {
+					continue
+				}
+				delKeys = append(delKeys, []byte(k))
+			} else {
+				putKeys = append(putKeys, []byte(k))
+				putDocs = append(putDocs, ed.newDoc)
+			}
+		}
+		var err error
+		if len(delKeys) > 0 {
+			_, err = t.collection.DeleteColumnarKeys(delKeys)
+		}
+		if err == nil && len(putKeys) > 0 {
+			err = putColumnarDocs(t, putKeys, putDocs)
+		}
+		if collectionMutationPublished(t.collection, beforeGen, err) {
+			t.conflicts.recordKeys(keys)
+		}
+		return mapDurableUniqueConstraintError(err)
+	}
+
+	var nonColumnarDirty []string
+	for _, name := range dirty {
+		t := p.db.tables[name]
+		if t.isColumnar() {
+			if err := applyColumnarTableEdits(name, t); err != nil {
+				return err
+			}
+		} else {
+			nonColumnarDirty = append(nonColumnarDirty, name)
+		}
+	}
+	if len(nonColumnarDirty) == 0 {
+		return nil
+	}
+	dirty = nonColumnarDirty
+
 	if len(dirty) == 1 {
 		name := dirty[0]
 		t := p.db.tables[name]
@@ -1984,7 +2036,7 @@ func (c *conn) commitUpdateWithFKAutocommitLocked(
 	for i := range seeds {
 		var oldDoc []byte
 		if snap != nil {
-			raw, found, rErr := snap.AppendRaw(nil, []byte(seeds[i].key))
+			raw, found, rErr := snapshotAppendRawForTable(t, snap, nil, []byte(seeds[i].key))
 			if rErr != nil {
 				return true, rErr
 			}
@@ -2030,7 +2082,7 @@ func (c *conn) commitDeleteWithFKAutocommitLocked(
 	}
 	deleted := make([]deletedRow, 0, len(keys))
 	for _, key := range keys {
-		raw, found, rErr := snap.AppendRaw(nil, []byte(key))
+		raw, found, rErr := snapshotAppendRawForTable(t, snap, nil, []byte(key))
 		if rErr != nil {
 			return true, 0, rErr
 		}
@@ -2181,7 +2233,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 			if m == nil {
 				continue
 			}
-			oldDoc, found, err := snap.AppendRaw(nil, []byte(key))
+			oldDoc, found, err := snapshotAppendRawForTable(dirty[i].table, snap, nil, []byte(key))
 			if err != nil {
 				return err
 			}

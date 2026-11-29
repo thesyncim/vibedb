@@ -54,7 +54,7 @@ var catalogVibeEncoder = func() vibejson.Encoder[catalogFileVibe] {
 var (
 	catalogRootFields        = vibejson.MakeFieldSet("version", "tables", "views", "shard_store", "shard_store_fence", "replicated_shard_store", "replicated_apply", "replicated_child_apply", "sequences", "roles", "grants")
 	roleMetaFields           = vibejson.MakeFieldSet("superuser", "login", "createdb", "in_roles")
-	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats")
+	tableMetaFields            = vibejson.MakeFieldSet("primary_key", "schema", "indexes", "storage", "materialized", "sealed_recovery_journal_bytes", "primary_keys", "checks", "foreign_keys", "materialized_view", "stats", "columnar")
 	materializedViewMetaFields = vibejson.MakeFieldSet("query", "columns", "outputs", "populated")
 	tableStatsFields           = vibejson.MakeFieldSet("row_count", "updated_unix_nano", "columns")
 	columnStatsFields          = vibejson.MakeFieldSet("name", "null_count", "non_null_count", "distinct_estimate", "min_json", "max_json")
@@ -448,6 +448,9 @@ func appendTableMeta(w vibejson.TrustedAppender, m tableMeta) vibejson.TrustedAp
 	}
 	if m.Materialized {
 		w = w.RawUnchecked(`,"materialized":true`)
+	}
+	if m.Columnar {
+		w = w.RawUnchecked(`,"columnar":true`)
 	}
 	if m.SealedRecoveryJournalBytes != 0 {
 		w = w.RawUnchecked(`,"sealed_recovery_journal_bytes":`).Uint(m.SealedRecoveryJournalBytes)
@@ -935,6 +938,8 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 		case 10:
 			decoded.Stats = new(TableStats)
 			err = decodeTableStatsVibe(c, decoded.Stats)
+		case 11:
+			err = c.Bool(&decoded.Columnar)
 		}
 		if err != nil {
 			return err

@@ -168,6 +168,9 @@ type CreateTableStmt struct {
 	// AsQuery holds the source SELECT for CREATE TABLE [IF NOT EXISTS] name AS SELECT ...
 	AsQuery    *SelectStmt
 	AsQuerySQL string
+	// AccessMethod holds the optional PostgreSQL table access method from
+	// CREATE TABLE ... USING <method> (e.g. "columnar"), lowercased.
+	AccessMethod string
 	// Pos is the byte offset of the collection name, PrimaryKeyPos of the
 	// PRIMARY KEY clause.
 	Pos           int

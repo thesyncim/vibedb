@@ -646,6 +646,9 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	candidate := &table{
 		meta: meta, schema: schema, primary: old.primary, primaries: old.primaries,
 	}
+	if err := candidate.initColumnarLayout(); err != nil {
+		return fmt.Errorf("vibedb: replacement table %q: %w", name, err)
+	}
 	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
 		return fmt.Errorf("vibedb: replacement table %q: %w", name, err)
 	}
@@ -825,7 +828,11 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 				if len(batch) == 0 {
 					return nil
 				}
-				if updateErr := collection.Update(func(write *durable.WriteBatch) error {
+				if candidate.isColumnar() {
+					if putErr := putColumnarSeeds(candidate, collection, batch); putErr != nil {
+						return putErr
+					}
+				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
 					for i := range batch {
 						if putErr := write.Put(
 							[]byte(batch[i].key), batch[i].document,
@@ -844,7 +851,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 				batchBytes = 0
 				return nil
 			}
-			err = snapshot.RangeRaw(func(key, document []byte) error {
+			err = rangeTableSnapshotRaw(old, snapshot, collection.MaxKeyBytes(), func(key, document []byte) error {
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
 				}

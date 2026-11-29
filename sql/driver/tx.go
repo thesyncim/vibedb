@@ -1009,6 +1009,15 @@ func (t *tx) querySource(tableName string) (query.Source, error) {
 			ErrTableNotFound, tableName)
 	}
 	if state.snapshot != nil {
+		if state.incarnation.isColumnar() {
+			if len(state.pending) == 0 {
+				return query.FromFileColumnar(state.snapshot, state.incarnation.columnarSchema), nil
+			}
+			if err := materializeColumnarOverlayInto(&state.emptyDocs, state); err != nil {
+				return query.Source{}, err
+			}
+			return query.FromSegment(&state.emptyDocs), nil
+		}
 		if state.readCut != nil && !state.readCut.FullOwnership() {
 			return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
 		}
@@ -1123,6 +1132,9 @@ func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
 	if s.snapshot == nil {
 		return dst, false, nil
 	}
+	if s.incarnation.isColumnar() {
+		return getColumnarRowJSONFromSnapshot(dst, s.snapshot, byteview.Bytes(key))
+	}
 	return s.snapshot.AppendRaw(dst, byteview.Bytes(key))
 }
 
@@ -1135,6 +1147,9 @@ func (s *txTable) contains(key string) (bool, error) {
 	}
 	if s.snapshot == nil {
 		return false, nil
+	}
+	if s.incarnation.isColumnar() {
+		return hasColumnarKeyInSnapshot(s.snapshot, byteview.Bytes(key))
 	}
 	return s.snapshot.ContainsKey(byteview.Bytes(key))
 }
@@ -2172,7 +2187,7 @@ func (c *conn) matchingKeysTransaction(
 		return nil, err
 	}
 	if state.snapshot != nil {
-		if err := state.snapshot.RangeRaw(func(key, document []byte) error {
+		if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
 			if mutation, shadowed := state.pending[string(key)]; shadowed {
 				if mutation.remove {
 					return nil
@@ -2268,10 +2283,17 @@ func (t *tx) stage(state *txTable, key string, document []byte, remove bool) err
 	} else {
 		t.trackSerializablePointRead(state, key)
 		if state.snapshot != nil {
-			raw, found, err := state.snapshot.AppendRaw(
-				state.existenceScratch[:0], byteview.Bytes(key),
-			)
-			state.existenceScratch = raw[:0]
+			var found bool
+			var err error
+			if state.incarnation.isColumnar() {
+				found, err = hasColumnarKeyInSnapshot(state.snapshot, byteview.Bytes(key))
+			} else {
+				var raw []byte
+				raw, found, err = state.snapshot.AppendRaw(
+					state.existenceScratch[:0], byteview.Bytes(key),
+				)
+				state.existenceScratch = raw[:0]
+			}
 			if err != nil {
 				return err
 			}
@@ -2326,10 +2348,17 @@ func (t *tx) resolveStagedMutationsContext(
 		if state.snapshot == nil {
 			continue
 		}
-		raw, found, err := state.snapshot.AppendRaw(
-			state.existenceScratch[:0], byteview.Bytes(mutation.key),
-		)
-		state.existenceScratch = raw[:0]
+		var found bool
+		var err error
+		if state.incarnation.isColumnar() {
+			found, err = hasColumnarKeyInSnapshot(state.snapshot, byteview.Bytes(mutation.key))
+		} else {
+			var raw []byte
+			raw, found, err = state.snapshot.AppendRaw(
+				state.existenceScratch[:0], byteview.Bytes(mutation.key),
+			)
+			state.existenceScratch = raw[:0]
+		}
 		if err != nil {
 			return err
 		}
@@ -2626,9 +2655,14 @@ func stateHasDirtyOverlay(state *txTable) bool {
 func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 	collection := table.collection
 	beforeGeneration := collection.Generation()
-	err := collection.Update(func(batch *durable.WriteBatch) error {
-		return fillWriteBatchFromTxTable(batch, state)
-	})
+	var err error
+	if table.isColumnar() {
+		err = commitColumnarTxTable(table, state)
+	} else {
+		err = collection.Update(func(batch *durable.WriteBatch) error {
+			return fillWriteBatchFromTxTable(batch, state)
+		})
+	}
 	if collectionMutationPublished(collection, beforeGeneration, err) {
 		table.conflicts.recordTransaction(state)
 	}
@@ -2636,6 +2670,25 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 }
 
 func (t *tx) commitManyTables(dirty []commitDirtyTable) error {
+	var nonColumnar []commitDirtyTable
+	for i := range dirty {
+		if dirty[i].table.isColumnar() {
+			if err := t.commitOneTable(dirty[i].name, dirty[i].table, dirty[i].state); err != nil {
+				return err
+			}
+		} else {
+			nonColumnar = append(nonColumnar, dirty[i])
+		}
+	}
+	if len(nonColumnar) != len(dirty) {
+		if len(nonColumnar) == 0 {
+			return nil
+		}
+		if len(nonColumnar) == 1 && t.distributedTarget == nil {
+			return t.commitOneTable(nonColumnar[0].name, nonColumnar[0].table, nonColumnar[0].state)
+		}
+		dirty = nonColumnar
+	}
 	if t.conn.db.txnLog == nil {
 		return errors.New("vibedb: database transaction log is not open")
 	}
@@ -2746,11 +2799,17 @@ func (t *tx) validateWriteSet(
 	defer func() { state.existenceScratch = scratch[:0] }()
 	for _, key := range state.order {
 		entry := state.pending[key]
-		current, found, err := live.AppendRaw(scratch[:0], byteview.Bytes(key))
+		var found bool
+		if state.incarnation.isColumnar() {
+			found, err = hasColumnarKeyInSnapshot(live, byteview.Bytes(key))
+		} else {
+			var current []byte
+			current, found, err = live.AppendRaw(scratch[:0], byteview.Bytes(key))
+			scratch = current
+		}
 		if err != nil {
 			return err
 		}
-		scratch = current
 		if found != entry.existed {
 			return fmt.Errorf(
 				"%w: table %q key %q changed after BEGIN",

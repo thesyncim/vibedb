@@ -58,6 +58,29 @@ func (c *conn) materializeDurableJoinSource(
 			if snapshot == nil {
 				continue
 			}
+			var colSeq uint64
+			var keyBuf [8]byte
+			colErr := scanColumnarSnapshotDocs(snapshot, func(document []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				colSeq++
+				keyBuf[0] = byte(colSeq >> 56)
+				keyBuf[1] = byte(colSeq >> 48)
+				keyBuf[2] = byte(colSeq >> 40)
+				keyBuf[3] = byte(colSeq >> 32)
+				keyBuf[4] = byte(colSeq >> 24)
+				keyBuf[5] = byte(colSeq >> 16)
+				keyBuf[6] = byte(colSeq >> 8)
+				keyBuf[7] = byte(colSeq)
+				return visit(dependency.name, keyBuf[:], document)
+			})
+			if colErr == nil {
+				continue
+			}
+			if !errors.Is(colErr, durable.ErrColumnarLeafMismatch) {
+				return colErr
+			}
 			if err := snapshot.RangeRaw(func(key, document []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -94,7 +117,27 @@ func (c *conn) materializeTransactionJoinSource(
 				)
 			}
 			if state.snapshot != nil {
-				if err := state.snapshot.RangeRaw(func(key, document []byte) error {
+				if state.incarnation.isColumnar() {
+					if err := scanColumnarSnapshotDocs(state.snapshot, func(document []byte) error {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						key, keyErr := tableDocumentKey(state.incarnation, document, state.limits.MaxKeyBytes)
+						if keyErr != nil {
+							return keyErr
+						}
+						if _, shadowed := state.pending[key]; shadowed {
+							return nil
+						}
+						keyBytes := []byte(key)
+						if !state.Keep(keyBytes) {
+							return nil
+						}
+						return visit(dependency.name, keyBytes, document)
+					}); err != nil {
+						return err
+					}
+				} else if err := state.snapshot.RangeRaw(func(key, document []byte) error {
 					if err := ctx.Err(); err != nil {
 						return err
 					}

@@ -413,7 +413,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					return nil, err
 				}
 				if state.snapshot != nil {
-					if err := state.snapshot.RangeRaw(func(key, doc []byte) error {
+					if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 						if _, shadowed := state.pending[string(key)]; shadowed {
 							return nil
 						}
@@ -459,7 +459,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					s.conn.db.mu.RUnlock()
 					return nil, err
 				}
-				rangeErr := snap.RangeRaw(func(key, doc []byte) error {
+				rangeErr := rangeTableSnapshotRaw(t, snap, t.collection.MaxKeyBytes(), func(key, doc []byte) error {
 					_, putErr := col.Put(string(key), doc)
 					return putErr
 				})

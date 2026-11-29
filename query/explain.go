@@ -21,6 +21,8 @@ type ExplainOptions struct {
 	IndexRanges       bool
 	PrimaryPoint      bool
 	PrimaryRange      bool
+	ColumnarStorage   bool
+	ColumnarSchema    *ColumnarSchema
 }
 
 // ExplainAnalysis is the measured result attached to EXPLAIN ANALYZE. The
@@ -59,10 +61,11 @@ type explainDocument struct {
 }
 
 type explainPlan struct {
-	Node          string            `json:"node"`
-	Collection    string            `json:"collection,omitempty"`
-	AccessPath    string            `json:"access_path"`
-	Scope         string            `json:"scope"`
+	Node                  string            `json:"node"`
+	Collection            string            `json:"collection,omitempty"`
+	AccessPath            string            `json:"access_path"`
+	ColumnarProjectedCols *int              `json:"columnar_projected_cols,omitempty"`
+	Scope                 string            `json:"scope"`
 	FilterColumns []string          `json:"filter_columns,omitempty"`
 	LateColumns   []string          `json:"late_columns,omitempty"`
 	Output        []string          `json:"output,omitempty"`
@@ -204,6 +207,8 @@ type explainAnalyze struct {
 	CandidateRows           uint64 `json:"candidate_rows"`
 	CandidateChunks         int    `json:"candidate_chunks"`
 	CoveringColumns         int    `json:"covering_columns"`
+	ColumnarScan            bool   `json:"columnar_scan,omitempty"`
+	ColumnarProjectedCols   int    `json:"columnar_projected_cols,omitempty"`
 	TokenFilterRows         uint64 `json:"token_filter_rows"`
 	TokenFilterFallbackRows uint64 `json:"token_filter_fallback_rows"`
 	JoinMemberships         int    `json:"join_memberships"`
@@ -246,6 +251,8 @@ func newExplainAnalyze(analysis *ExplainAnalysis) *explainAnalyze {
 		CandidateRows:           s.CandidateRows,
 		CandidateChunks:         s.CandidateChunks,
 		CoveringColumns:         s.CoveringColumns,
+		ColumnarScan:            s.ColumnarScan,
+		ColumnarProjectedCols:   s.ColumnarProjectedCols,
 		TokenFilterRows:         s.TokenFilterRows,
 		TokenFilterFallbackRows: s.TokenFilterFallbackRows,
 		JoinMemberships:         s.JoinMemberships,
@@ -295,6 +302,21 @@ func (p *plan) explainJSONAnalysis(
 		Joins:         relationJoins,
 		Windows:       windows,
 		Analyze:       newExplainAnalyze(analysis),
+	}
+	if options.ColumnarStorage && !options.PrimaryPoint {
+		if projCols, ok := sourcePlan.columnarProjectedCount(options.ColumnarSchema); ok {
+			plan.AccessPath = "columnar_vcsb_scan"
+			plan.ColumnarProjectedCols = &projCols
+		}
+	}
+	if analysis != nil && analysis.Stats.ColumnarScan {
+		if plan.Analyze != nil && plan.Analyze.ActualAccessPath == "" {
+			plan.Analyze.ActualAccessPath = "columnar_vcsb_scan"
+		}
+		if plan.ColumnarProjectedCols == nil {
+			projCols := analysis.Stats.ColumnarProjectedCols
+			plan.ColumnarProjectedCols = &projCols
+		}
 	}
 	if outputCount < 0 || outputCount > len(p.headers) {
 		outputCount = len(p.headers)
