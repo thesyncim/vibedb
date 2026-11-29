@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/trace"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -85,12 +86,17 @@ type postgresWriteRecord struct {
 // journal is a native client outbox: PG reconnects do NOT carry an idempotency
 // key and must never be advertised as exactly-once application retries.
 type postgresDurableWriter struct {
-	path    string
-	lock    *os.File
-	gate    chan struct{}
-	service postgresDurableService
-	record  postgresWriteRecord
-	poison  error
+	path       string
+	lock       *os.File
+	gate       chan struct{}
+	service    postgresDurableService
+	record     postgresWriteRecord
+	poison     error
+	needsDrain atomic.Bool
+}
+
+func (w *postgresDurableWriter) syncNeedsDrain() {
+	w.needsDrain.Store(w.poison != nil || w.record.Query != nil || w.record.Ack != nil)
 }
 
 // The storage sentinel is also used to classify unresolved distributed work.
@@ -200,6 +206,7 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 			w.record.Mode == gateway.DurableSQLDirectOnly) {
 			return fail(errInvalidDurableRequestAdapter)
 		}
+		w.syncNeedsDrain()
 		return w, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -215,6 +222,7 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 	if err = w.save(); err != nil {
 		return fail(err)
 	}
+	w.syncNeedsDrain()
 	return w, nil
 }
 
@@ -225,6 +233,7 @@ func (w *postgresDurableWriter) save() (err error) {
 		if err != nil {
 			w.poison = err
 		}
+		w.syncNeedsDrain()
 	}()
 	if w.poison != nil {
 		return w.poison
@@ -286,13 +295,17 @@ func (w *postgresDurableWriter) save() (err error) {
 
 func (w *postgresDurableWriter) Close() error {
 	<-w.gate
-	defer func() { w.gate <- struct{}{} }()
+	defer func() {
+		w.syncNeedsDrain()
+		w.gate <- struct{}{}
+	}()
 	if w.lock == nil {
 		return nil
 	}
 	err := errors.Join(storeio.UnlockWriter(w.lock), w.lock.Close())
 	w.lock = nil
 	w.poison = errInvalidDurableRequestAdapter
+	w.syncNeedsDrain()
 	return err
 }
 
@@ -443,7 +456,10 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 		return nil, ctx.Err()
 	case <-w.gate:
 	}
-	defer func() { w.gate <- struct{}{} }()
+	defer func() {
+		w.syncNeedsDrain()
+		w.gate <- struct{}{}
+	}()
 	if w.poison != nil {
 		return nil, w.poison
 	}
@@ -731,6 +747,7 @@ func (w *postgresDurableWriter) Run(ctx context.Context) {
 			attempt, cancel := context.WithTimeout(ctx, 30*time.Second)
 			_, _ = w.resolve(attempt, false)
 			cancel()
+			w.syncNeedsDrain()
 		}
 		w.gate <- struct{}{}
 	}

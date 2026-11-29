@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"io"
 	"math"
+	randv2 "math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime/trace"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -47,10 +49,14 @@ type postgresDirectPending struct {
 	unknown  bool
 }
 type postgresDirectSlot struct {
-	index       int
-	next, limit uint64
-	reference   gateway.ReplicatedIssuerReference
-	pending     *postgresDirectPending
+	index        int
+	installation replication.ID128
+	next, limit  uint64
+	reference    gateway.ReplicatedIssuerReference
+	pending      *postgresDirectPending
+	pendingBuf   postgresDirectPending
+	queries      [1]gateway.Query
+	rng          *randv2.ChaCha8
 }
 
 // Only single-Raft-group autocommit requests use this pool. Direct issuer
@@ -66,6 +72,7 @@ type postgresDirectPool struct {
 	lock     *os.File
 	record   postgresDirectReservationRecord
 	poison   error
+	poisoned atomic.Bool
 	service  postgresDurableService
 	prepared postgresPreparedDirectService
 	slots    chan *postgresDirectSlot
@@ -139,7 +146,16 @@ func openPostgresDirectPool(path string, authority serviceauthz.Authority, servi
 			return nil, errInvalidDurableRequestAdapter
 		}
 		seen[lane.Installation] = true
-		slot := &postgresDirectSlot{index: i, next: lane.ReservedThrough + 1}
+		var seed [32]byte
+		if _, err = rand.Read(seed[:]); err != nil {
+			return nil, err
+		}
+		slot := &postgresDirectSlot{
+			index:        i,
+			installation: lane.Installation,
+			next:         lane.ReservedThrough + 1,
+			rng:          randv2.NewChaCha8(seed),
+		}
 		lane.ReservedThrough += postgresDirectReservation
 		slot.limit = lane.ReservedThrough
 		p.slots <- slot
@@ -157,6 +173,7 @@ func (p *postgresDirectPool) save() (err error) {
 	defer func() {
 		if err != nil {
 			p.poison = err
+			p.poisoned.Store(true)
 		}
 	}()
 	if p.poison != nil {
@@ -213,23 +230,26 @@ func (p *postgresDirectPool) Close() error {
 }
 
 func (p *postgresDirectPool) identity(ctx context.Context, slot *postgresDirectSlot) (durableExecBatchIdentity, error) {
-	p.mu.Lock()
-	if p.poison == nil && slot.next > slot.limit {
-		lane := &p.record.Lanes[slot.index]
-		if lane.ReservedThrough >= math.MaxUint64-postgresDirectReservation {
-			p.poison = errInvalidDurableRequestAdapter
-		} else {
-			lane.ReservedThrough += postgresDirectReservation
-			if p.save() == nil {
-				slot.limit = lane.ReservedThrough
+	installation := slot.installation
+	if p.poisoned.Load() || slot.next > slot.limit {
+		p.mu.Lock()
+		if p.poison == nil && slot.next > slot.limit {
+			lane := &p.record.Lanes[slot.index]
+			if lane.ReservedThrough >= math.MaxUint64-postgresDirectReservation {
+				p.poison = errInvalidDurableRequestAdapter
+				p.poisoned.Store(true)
+			} else {
+				lane.ReservedThrough += postgresDirectReservation
+				if p.save() == nil {
+					slot.limit = lane.ReservedThrough
+				}
 			}
 		}
-	}
-	err := p.poison
-	installation := p.record.Lanes[slot.index].Installation
-	p.mu.Unlock()
-	if err != nil {
-		return durableExecBatchIdentity{}, err
+		err := p.poison
+		p.mu.Unlock()
+		if err != nil {
+			return durableExecBatchIdentity{}, err
+		}
 	}
 	if slot.reference.GrantDigest == (replication.Digest{}) {
 		grant, err := p.service.OpenIssuer(ctx, p.record.Authority, gateway.ReplicatedIssuerOpen{Installation: installation, Epoch: 1})
@@ -243,7 +263,9 @@ func (p *postgresDirectPool) identity(ctx context.Context, slot *postgresDirectS
 		}
 	}
 	id := durableExecBatchIdentity{Reference: slot.reference, IssuerSequence: slot.next}
-	if _, err = rand.Read(id.RequestID[:]); err != nil {
+	if slot.rng != nil {
+		_, _ = slot.rng.Read(id.RequestID[:])
+	} else if _, err := rand.Read(id.RequestID[:]); err != nil {
 		return id, err
 	}
 	if !validDurableExecBatchIdentity(id) {
@@ -335,7 +357,7 @@ func (p *postgresDirectPool) resolve(ctx context.Context, slot *postgresDirectSl
 				pending.plan.Target.Route.Group, pending.plan.Target.Route.AllocationGeneration,
 				queryDigest, err)
 		}
-		slot.pending = nil
+		slot.clearPending()
 		return nil, err
 	}
 	if err == nil && (!result.Direct || result.Result == nil || result.Ack != (durableExecBatchAckWireRequest{})) {
@@ -343,14 +365,19 @@ func (p *postgresDirectPool) resolve(ctx context.Context, slot *postgresDirectSl
 	}
 	if err != nil {
 		if !pending.unknown && errors.Is(err, gateway.ErrDurableSQLNotAdmitted) {
-			slot.pending = nil
+			slot.clearPending()
 			return nil, err
 		}
 		pending.unknown = true
 		return nil, postgresDirectUnknown(pending.identity.RequestID, err)
 	}
-	slot.pending = nil
+	slot.clearPending()
 	return result.Result, nil
+}
+
+func (s *postgresDirectSlot) clearPending() {
+	s.pending = nil
+	s.pendingBuf = postgresDirectPending{}
 }
 
 // Preparation is read-only. Admission backpressure or a changing leader can
@@ -440,7 +467,12 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 		return nil, true, ctx.Err()
 	case slot = <-p.slots:
 	}
-	defer func() { p.slots <- slot }()
+	defer func() {
+		if slot.pending == nil {
+			slot.queries[0] = gateway.Query{}
+		}
+		p.slots <- slot
+	}()
 	if slot.pending != nil {
 		if _, err := p.resolve(ctx, slot); err != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) {
 			return nil, true, fmt.Errorf("previous PostgreSQL write is unresolved; this statement was not executed: %w", err)
@@ -459,7 +491,8 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 			return nil, true, gateway.ErrTransactionByteLimit
 		}
 	}
-	queries := []gateway.Query{owned}
+	slot.queries[0] = owned
+	queries := slot.queries[:]
 	const maxAbortedWrites = 8
 	var abortedWrites, admissionRefusals int
 	// Pre-admission refusals persist until the catalog publication for an
@@ -483,7 +516,8 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 		if plan == nil {
 			return nil, true, errInvalidDurableRequestAdapter
 		}
-		slot.pending = &postgresDirectPending{identity: id, queries: queries, plan: plan}
+		slot.pendingBuf = postgresDirectPending{identity: id, queries: queries, plan: plan}
+		slot.pending = &slot.pendingBuf
 		result, err := p.resolve(ctx, slot)
 		aborted := errors.Is(err, gateway.ErrDurableSQLAborted)
 		retryAborted := aborted && postgresDirectAbortRetry(err)
@@ -528,7 +562,8 @@ func (p *postgresDirectPool) Write(ctx context.Context, q gateway.Query) (*gatew
 		// duplicate write (an IndexConflict on the client's own row).
 		if current, prepareErr := p.prepare(ctx, id, queries); prepareErr == nil && current != nil &&
 			gateway.DirectMutationRecoverableRoute(plan.Target.Route, current.Target.Route) {
-			slot.pending = &postgresDirectPending{identity: id, queries: queries, plan: plan, unknown: true}
+			slot.pendingBuf = postgresDirectPending{identity: id, queries: queries, plan: plan, unknown: true}
+			slot.pending = &slot.pendingBuf
 			for {
 				result, err = p.resolve(ctx, slot)
 				if err == nil || !postgresDirectRecoveryRefused(err) || !time.Now().Before(admissionDeadline) {
@@ -581,57 +616,55 @@ func postgresDirectPreAdmissionRetry(err error) bool {
 		(errors.Is(err, raftservice.ErrServingFence) || errors.Is(err, raftserve.ErrProposalRefused))
 }
 
+const (
+	postgresTableGateWriterBit = int64(1) << 62
+	postgresTableGateCountMask = postgresTableGateWriterBit - 1
+)
+
 // A context-aware, writer-preferring table gate lets direct requests overlap
 // while keeping coordinated outbox work exclusive. Backend guards and intents
 // remain authoritative across gateways.
 type postgresTableGate struct {
-	mu               sync.Mutex
-	readers, waiting int
-	writer           bool
-	changed          chan struct{}
+	state   atomic.Int64 // low 62 bits: active readers; bit 62: writer || waiting > 0
+	mu      sync.Mutex
+	waiting int
+	writer  bool
+	changed chan struct{}
 }
 
 func (g *postgresTableGate) signal() {
 	if g.changed != nil {
 		close(g.changed)
+		g.changed = nil
 	}
-	g.changed = make(chan struct{})
 }
-func (g *postgresTableGate) acquire(ctx context.Context, exclusive bool) (func(), error) {
-	g.mu.Lock()
-	if g.changed == nil {
-		g.changed = make(chan struct{})
-	}
-	if exclusive {
-		g.waiting++
+
+func (g *postgresTableGate) acquireShared(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	for {
-		if err := ctx.Err(); err != nil {
-			if exclusive {
-				g.waiting--
-				g.signal()
-			}
-			g.mu.Unlock()
-			return nil, err
+		s := g.state.Load()
+		if s&postgresTableGateWriterBit != 0 {
+			break
 		}
-		if !g.writer && (exclusive && g.readers == 0 || !exclusive && g.waiting == 0) {
-			if exclusive {
-				g.waiting--
-				g.writer = true
-			} else {
-				g.readers++
-			}
+		if g.state.CompareAndSwap(s, s+1) {
+			return nil
+		}
+	}
+	g.mu.Lock()
+	for {
+		if err := ctx.Err(); err != nil {
 			g.mu.Unlock()
-			return func() {
-				g.mu.Lock()
-				if exclusive {
-					g.writer = false
-				} else {
-					g.readers--
-				}
-				g.signal()
-				g.mu.Unlock()
-			}, nil
+			return err
+		}
+		if !g.writer && g.waiting == 0 {
+			g.state.Add(1)
+			g.mu.Unlock()
+			return nil
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
 		}
 		changed := g.changed
 		g.mu.Unlock()
@@ -641,4 +674,76 @@ func (g *postgresTableGate) acquire(ctx context.Context, exclusive bool) (func()
 		}
 		g.mu.Lock()
 	}
+}
+
+func (g *postgresTableGate) releaseShared() {
+	s := g.state.Add(-1)
+	if s&(postgresTableGateWriterBit|postgresTableGateCountMask) == postgresTableGateWriterBit {
+		g.mu.Lock()
+		if g.state.Load()&postgresTableGateCountMask == 0 && g.waiting > 0 {
+			g.signal()
+		}
+		g.mu.Unlock()
+	}
+}
+
+func (g *postgresTableGate) acquireExclusive(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.waiting++
+	if g.waiting == 1 && !g.writer {
+		g.state.Or(postgresTableGateWriterBit)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			g.waiting--
+			if !g.writer && g.waiting == 0 {
+				g.state.And(^postgresTableGateWriterBit)
+				g.signal()
+			}
+			g.mu.Unlock()
+			return err
+		}
+		if !g.writer && g.state.Load()&postgresTableGateCountMask == 0 {
+			g.waiting--
+			g.writer = true
+			g.mu.Unlock()
+			return nil
+		}
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		g.mu.Lock()
+	}
+}
+
+func (g *postgresTableGate) releaseExclusive() {
+	g.mu.Lock()
+	g.writer = false
+	if g.waiting == 0 {
+		g.state.And(^postgresTableGateWriterBit)
+	}
+	g.signal()
+	g.mu.Unlock()
+}
+
+func (g *postgresTableGate) acquire(ctx context.Context, exclusive bool) (func(), error) {
+	if exclusive {
+		if err := g.acquireExclusive(ctx); err != nil {
+			return nil, err
+		}
+		return g.releaseExclusive, nil
+	}
+	if err := g.acquireShared(ctx); err != nil {
+		return nil, err
+	}
+	return g.releaseShared, nil
 }

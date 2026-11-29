@@ -11,6 +11,7 @@ import (
 	"runtime/trace"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -20,23 +21,70 @@ import (
 // Independent tables must not share an outcome-unknown coordinated outbox.
 // Keep legacy recovery identities and allow bounded concurrent direct writes.
 // The local endpoint has the same fixed 64-table bound as its data processes.
-const maxPostgresTableWriters = 64
+const (
+	maxPostgresTableWriters  = 64
+	postgresTableCacheSlots  = 256
+	postgresTableCacheMaxSQL = 4096
+)
+
+type postgresTableCacheEntry struct {
+	sql   string
+	table string
+}
 
 type postgresTableWriters struct {
-	mu        sync.Mutex
-	path      string
-	authority serviceauthz.Authority
-	service   postgresDurableService
-	writers   map[string]*postgresDurableWriter
-	ctx       context.Context
-	cancel    context.CancelFunc
-	workers   sync.WaitGroup
-	active    sync.WaitGroup
-	gates     map[string]*postgresTableGate
-	direct    *postgresDirectPool
-	closeDone chan struct{}
-	closeErr  error
-	closed    bool
+	mu           sync.RWMutex
+	path         string
+	authority    serviceauthz.Authority
+	service      postgresDurableService
+	writers      map[string]*postgresDurableWriter
+	ctx          context.Context
+	cancel       context.CancelFunc
+	childCtxs    [postgresDirectLanes]context.Context
+	childCancels [postgresDirectLanes]context.CancelFunc
+	ctxPick      atomic.Uint64
+	workers      sync.WaitGroup
+	active       sync.WaitGroup
+	gates        map[string]*postgresTableGate
+	direct       *postgresDirectPool
+	closeDone    chan struct{}
+	closeErr     error
+	closed       bool
+	tableCache   [postgresTableCacheSlots]atomic.Pointer[postgresTableCacheEntry]
+}
+
+func postgresTableSQLHash(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
+func (w *postgresTableWriters) resolveWriteTable(q gateway.Query) (string, error) {
+	if len(q.SQL) <= postgresTableCacheMaxSQL {
+		slot := postgresTableSQLHash(q.SQL) & (postgresTableCacheSlots - 1)
+		if entry := w.tableCache[slot].Load(); entry != nil && entry.sql == q.SQL {
+			return entry.table, nil
+		}
+		table, err := postgresWriteTable(q)
+		if err != nil || table == "" {
+			return "", errors.Join(err, errInvalidDurableRequestAdapter)
+		}
+		tableStr := strings.Clone(table)
+		w.tableCache[slot].Store(&postgresTableCacheEntry{sql: strings.Clone(q.SQL), table: tableStr})
+		return tableStr, nil
+	}
+	table, err := postgresWriteTable(q)
+	if err != nil || table == "" {
+		return "", errors.Join(err, errInvalidDurableRequestAdapter)
+	}
+	return table, nil
 }
 
 func postgresWriteTable(q gateway.Query) (string, error) {
@@ -68,6 +116,9 @@ func openPostgresTableWriters(path string, authority serviceauthz.Authority, ser
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &postgresTableWriters{path: path + ".tables", authority: authority, service: service,
 		writers: make(map[string]*postgresDurableWriter), gates: make(map[string]*postgresTableGate), closeDone: make(chan struct{}), ctx: ctx, cancel: cancel}
+	for i := range w.childCtxs {
+		w.childCtxs[i], w.childCancels[i] = context.WithCancel(ctx)
+	}
 	fail := func(err error) (*postgresTableWriters, error) { _ = w.Close(); return nil, err }
 	// Before multi-table support the only writable table was documents. A
 	// retained pending command is stronger evidence and must never be rerouted.
@@ -165,65 +216,78 @@ func (w *postgresTableWriters) Write(ctx context.Context, authority serviceauthz
 	if authority != w.authority {
 		return nil, gateway.ErrReplicatedUnauthorized
 	}
-	table, err := postgresWriteTable(q)
-	if err != nil || table == "" {
-		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
-	}
-	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return nil, errInvalidDurableRequestAdapter
-	}
-	lane := w.writers[table]
-	if lane == nil {
-		if len(w.writers) >= maxPostgresTableWriters {
-			w.mu.Unlock()
-			return nil, gateway.ErrTransactionByteLimit
-		}
-		lane, err = openPostgresDurableWriter(filepath.Join(w.path, postgresTableJournalName(table)), authority, w.service, table)
-		if err == nil {
-			w.writers[table] = lane
-			w.start(lane)
-		}
-	}
+	table, err := w.resolveWriteTable(q)
 	if err != nil {
-		w.mu.Unlock()
 		return nil, err
 	}
-	gate := w.gates[table]
-	if gate == nil {
-		gate = &postgresTableGate{}
-		w.gates[table] = gate
+	var lane *postgresDurableWriter
+	var gate *postgresTableGate
+	w.mu.RLock()
+	if w.closed {
+		w.mu.RUnlock()
+		return nil, errInvalidDurableRequestAdapter
 	}
-	w.active.Add(1)
-	w.mu.Unlock()
+	lane = w.writers[table]
+	gate = w.gates[table]
+	if lane != nil && gate != nil {
+		w.active.Add(1)
+		w.mu.RUnlock()
+	} else {
+		w.mu.RUnlock()
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
+			return nil, errInvalidDurableRequestAdapter
+		}
+		lane = w.writers[table]
+		if lane == nil {
+			if len(w.writers) >= maxPostgresTableWriters {
+				w.mu.Unlock()
+				return nil, gateway.ErrTransactionByteLimit
+			}
+			lane, err = openPostgresDurableWriter(filepath.Join(w.path, postgresTableJournalName(table)), authority, w.service, table)
+			if err == nil {
+				w.writers[table] = lane
+				w.start(lane)
+			}
+		}
+		if err != nil {
+			w.mu.Unlock()
+			return nil, err
+		}
+		gate = w.gates[table]
+		if gate == nil {
+			gate = &postgresTableGate{}
+			w.gates[table] = gate
+		}
+		w.active.Add(1)
+		w.mu.Unlock()
+	}
 	defer w.active.Done()
 	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(w.ctx, cancel)
+	stop := context.AfterFunc(w.childCtxs[w.ctxPick.Add(1)&(postgresDirectLanes-1)], cancel)
 	defer func() { stop(); cancel() }()
 	if w.direct != nil {
-		release, err := gate.acquire(ctx, false)
-		if err != nil {
+		if err = gate.acquireShared(ctx); err != nil {
 			return nil, err
 		}
 		// Old journals retain their original crash-recovery contract. Resolve any
 		// predecessor before new direct work, without saving an empty outbox.
 		err = lane.drainPrevious(ctx)
 		if err != nil {
-			release()
+			gate.releaseShared()
 			return nil, err
 		}
 		result, handled, err := w.direct.Write(ctx, q)
-		release()
+		gate.releaseShared()
 		if handled {
 			return result, err
 		}
 	}
-	release, err := gate.acquire(ctx, true)
-	if err != nil {
+	if err = gate.acquireExclusive(ctx); err != nil {
 		return nil, err
 	}
-	defer release()
+	defer gate.releaseExclusive()
 	return lane.Write(ctx, authority, q)
 }
 
@@ -244,6 +308,11 @@ func (w *postgresTableWriters) Close() error {
 	}
 	w.closed = true
 	w.cancel()
+	for _, cancelChild := range w.childCancels {
+		if cancelChild != nil {
+			cancelChild()
+		}
+	}
 	w.mu.Unlock()
 	w.active.Wait()
 	w.workers.Wait()
@@ -260,12 +329,18 @@ func (w *postgresTableWriters) Close() error {
 }
 
 func (w *postgresDurableWriter) drainPrevious(ctx context.Context) error {
+	if !w.needsDrain.Load() {
+		return nil
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-w.gate:
 	}
-	defer func() { w.gate <- struct{}{} }()
+	defer func() {
+		w.syncNeedsDrain()
+		w.gate <- struct{}{}
+	}()
 	if w.poison != nil {
 		return w.poison
 	}
