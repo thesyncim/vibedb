@@ -305,8 +305,10 @@ func (c *conn) selectTableExists(name string) bool {
 			return true
 		}
 	}
-	_, exists := c.db.tables[name]
-	return exists
+	if _, exists := c.db.tables[name]; exists {
+		return true
+	}
+	return isVirtualCatalogTable(name)
 }
 
 func validateExprSubqueries(

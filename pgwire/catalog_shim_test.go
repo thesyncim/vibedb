@@ -366,7 +366,7 @@ func TestPSQLDescribeMissingTableResolvesToZeroRows(t *testing.T) {
 func TestUnrecognizedCatalogQueryKeepsOriginalParseError(t *testing.T) {
 	nearMisses := []string{
 		// A catalog-ish query psql never sends.
-		`SELECT relname FROM pg_catalog.pg_class`,
+		`SELECT relname FROM pg_catalog.pg_nonexistent_catalog`,
 		// The recognized \dt text truncated by one byte.
 		pinnedListTablesQuery[:len(pinnedListTablesQuery)-1],
 		// The recognized \dt text with one identifier changed.

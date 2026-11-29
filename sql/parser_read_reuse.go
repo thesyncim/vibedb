@@ -65,6 +65,8 @@ func (p *Parser) ReadPreparationRetainedBytes() (retainedBytes int64, ok bool) {
 	addSlice(readReuseSliceBytes(p.cols))
 	addSlice(readReuseSliceBytes(p.keyPaths))
 	addSlice(readReuseSliceBytes(p.idxPaths))
+	addSlice(readReuseSliceBytes(p.truncateTables))
+	addSlice(readReuseSliceBytes(p.truncatePositions))
 	addSlice(readReuseSliceBytes(p.cteScratch))
 	addSlice(readReuseSliceBytes(p.cteNameScratch))
 	addSlice(readReuseSliceBytes(p.cteAliasPosScratch))

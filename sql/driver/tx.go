@@ -123,6 +123,7 @@ type tx struct {
 	serialReadRetained   int
 	distributedTarget    *distributedTargetCommit
 	primaryMutationGuard *primaryMutationGuard
+	rowLocks             []rowLockKey
 }
 
 var (
@@ -2791,6 +2792,9 @@ func (t *tx) finish() {
 	t.releaseSnapshots()
 	if t.conn != nil {
 		connection := t.conn
+		if len(t.rowLocks) > 0 && connection.db != nil {
+			connection.db.rowLocks.releaseOwner(t)
+		}
 		if !t.readOnly && len(t.tables) > 0 {
 			connection.db.mu.Lock()
 			for _, state := range t.tables {

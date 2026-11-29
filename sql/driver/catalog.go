@@ -338,6 +338,9 @@ type database struct {
 	// rbac holds the immutable copy-on-write flattened privilege snapshot for
 	// lock-free O(1), 0-alloc RBAC enforcement on hot read/write paths.
 	rbac atomic.Pointer[rbacSnapshot]
+	// rowLocks coordinates explicit SELECT ... FOR UPDATE / FOR SHARE row locks
+	// across concurrent transactions with clean release on COMMIT/ROLLBACK.
+	rowLocks rowLockTable
 	// servingClaim is an in-process exclusion guard for one shard service over
 	// this writer-owning catalog. Its coordinates are also checked against the
 	// durable ShardStoreFence before the pointer is installed.

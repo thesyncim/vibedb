@@ -16,15 +16,27 @@ type DropTableStmt struct {
 	Pos int
 }
 
-// A TruncateStmt is one parsed TRUNCATE [TABLE] table statement.
+// A TruncateStmt is one parsed TRUNCATE [TABLE] table [, ...]
+// [RESTART IDENTITY | CONTINUE IDENTITY] [CASCADE | RESTRICT] statement.
 //
 // This is syntax and intent only. Whether a storage adapter can publish an
 // atomic collection clear is deliberately outside the parser's contract.
 type TruncateStmt struct {
-	// Table is the collection whose documents are to be removed.
+	// Table is the first collection whose documents are to be removed.
 	Table string
-	// Pos is the byte offset of the collection name.
+	// Pos is the byte offset of the first collection name.
 	Pos int
+	// Tables lists all target collections in source order (always len >= 1,
+	// with Tables[0] == Table).
+	Tables []string
+	// Positions lists the byte offset of each target in Tables.
+	Positions []int
+	// RestartIdentity resets owned sequences when RESTART IDENTITY is specified.
+	RestartIdentity bool
+	// ContinueIdentity records explicit CONTINUE IDENTITY.
+	ContinueIdentity bool
+	// Cascade truncates tables referencing any target via foreign keys.
+	Cascade bool
 }
 
 // A DropIndexStmt is one parsed DROP INDEX statement.

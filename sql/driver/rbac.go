@@ -555,6 +555,9 @@ func addRBACRequirement(reqs []rbacRequirement, table string, priv sqlast.TableP
 	if table == "" || priv == 0 {
 		return reqs
 	}
+	if priv == sqlast.PrivSelect && isVirtualCatalogTable(table) {
+		return reqs
+	}
 	mask := uint8(priv)
 	for i := range reqs {
 		if reqs[i].table == table {
@@ -768,7 +771,13 @@ func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
 		}
 	case sqlast.KindTruncate:
 		if tree.Truncate != nil {
-			s.rbacChecks = addRBACRequirement(s.rbacChecks, tree.Truncate.Table, sqlast.PrivTruncate)
+			if len(tree.Truncate.Tables) > 0 {
+				for _, tbl := range tree.Truncate.Tables {
+					s.rbacChecks = addRBACRequirement(s.rbacChecks, tbl, sqlast.PrivTruncate)
+				}
+			} else if tree.Truncate.Table != "" {
+				s.rbacChecks = addRBACRequirement(s.rbacChecks, tree.Truncate.Table, sqlast.PrivTruncate)
+			}
 		}
 	case sqlast.KindCreateTable, sqlast.KindAlterTable, sqlast.KindDropTable,
 		sqlast.KindCreateIndex, sqlast.KindDropIndex,

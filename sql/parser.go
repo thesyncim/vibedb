@@ -2,6 +2,7 @@ package sql
 
 import (
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -136,6 +137,8 @@ type Parser struct {
 	alter            AlterTableStmt
 	drop             DropTableStmt
 	truncate         TruncateStmt
+	truncateTables   []string
+	truncatePositions []int
 	dropIndex        DropIndexStmt
 	view                  CreateViewStmt
 	dropView              DropViewStmt
@@ -2783,8 +2786,28 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	}
 	ref.Name = p.internToken(p.tok)
 	p.advance()
+	defaultAlias := ref.Name
 	if p.tok.kind == tokDot {
-		return ref, p.errHere("qualified collection names (schema.table) are not supported: a dotted name here would be indistinguishable from a range variable and a field")
+		if !equalFoldASCII(ref.Name, "pg_catalog") {
+			return ref, p.errHere("qualified collection names (schema.table) are not supported: a dotted name here would be indistinguishable from a range variable and a field")
+		}
+		p.advance() // '.'
+		switch p.tok.kind {
+		case tokIdent:
+			if err := p.checkNameable("a catalog table name"); err != nil {
+				return ref, err
+			}
+		case tokQuotedIdent:
+		default:
+			return ref, p.errHere("expected a catalog table name after pg_catalog.")
+		}
+		if p.tok.text == "" {
+			return ref, p.errHere("a catalog table name may not be empty")
+		}
+		tableName := p.internToken(p.tok)
+		p.advance()
+		ref.Name = "pg_catalog." + strings.ToLower(tableName)
+		defaultAlias = tableName
 	}
 	alias, err := p.parseTableAlias()
 	if err != nil {
@@ -2793,7 +2816,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 	// The alias defaults to the collection name, so resolution compares
 	// against one field rather than two and can never disagree about which of
 	// them a qualified path meant.
-	ref.Alias, ref.HasAlias = ref.Name, alias != ""
+	ref.Alias, ref.HasAlias = defaultAlias, alias != ""
 	if ref.HasAlias {
 		ref.Alias = alias
 	}
