@@ -12,7 +12,7 @@ build that wrote them. Codecs in `internal/storeio`, `store/durable`, and
 | --- | --- | --- |
 | Collection primary (`.vjc`) | Immutable pages + alternating roots | Keep with `.rjournal` |
 | `.rjournal` | Redo/delta records & conditional prepares | Never separate from primary |
-| `.tin` sidecar | CRC32C-checksummed sealed full-text postings | Optional cache; rebuilt on mismatch |
+| `.tin` sidecar | CRC32C-checksummed sealed full-text postings (`vdbT` v2 metadata, footer-indexed `tinF` v2 streams) | Optional cache; rebuilt on mismatch or older version; written only for physically durable generations |
 | `txn.vtm` | Cross-collection commit decision log | Keep with complete DB directory |
 | Shared node log | Descriptor catalog, segmented Raft log, checkpoints | Preserve whole node dir + keys |
 | Raft WAL family | AES-256-GCM authenticated consensus state | Preserve identity, keys, manifest |

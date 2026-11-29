@@ -182,6 +182,7 @@ func (c *Collection) promoteDurableState(generation uint64) {
 		c.cache.MarkDurable(generation)
 	}
 	c.snapshotGate.Unlock()
+	c.kickTinSidecarSaver()
 }
 
 func (c *Collection) promoteDurableStateLocked(generation uint64) {

@@ -59,8 +59,8 @@ See [durability](durability.md) for per-platform sync barriers.
   from it via `io.ReaderAt` (~93.3% / 14.9× lower Go heap for posting data;
   key and slot tables, document lengths, and the dictionary stay resident).
   The full index is hydrated into the Go heap by any mutation, by every
-  durable SQL `==>`/`SCORE()`, by other TINQL shapes, and by each sidecar
-  save, and stays resident for the life of the process
+  durable SQL `==>`/`SCORE()`, and by other TINQL shapes, and stays
+  resident for the life of the process; sidecar saves no longer hydrate
   ([search](api/search.md#limitations)).
 - **Online splits:** A PK-only base relation is Linux launcher-qualified for
   one split (`dev-hot-split.yml`), and a base relation with a local index and
