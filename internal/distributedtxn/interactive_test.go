@@ -1813,3 +1813,76 @@ func BenchmarkInteractiveDistTxnCommit(b *testing.B) {
 		}
 	})
 }
+
+func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
+	clock := hlc.NewClock(nil, 0)
+	decisions := NewMemoryDecisionStore()
+	participants := NewMemoryParticipantStore()
+	coord, err := NewInteractiveCoordinator(InteractiveConfig{
+		Clock:        clock,
+		Decisions:    decisions,
+		Participants: participants,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveCoordinator: %v", err)
+	}
+
+	ctx := context.Background()
+	seedTS := clock.Now()
+	participants.DirectPut(1, []byte("t\x00a"), []byte("v1"), seedTS)
+	participants.DirectPut(1, []byte("t\x00b"), []byte("v2"), seedTS)
+	participants.DirectPut(1, []byte("other\x00x"), []byte("vx"), seedTS)
+
+	tx, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := tx.Put(ctx, 1, []byte("t\x00c"), []byte("v3")); err != nil {
+		t.Fatalf("Put c: %v", err)
+	}
+	if err := tx.Delete(ctx, 1, []byte("t\x00b")); err != nil {
+		t.Fatalf("Delete b: %v", err)
+	}
+	if err := tx.Savepoint("s1"); err != nil {
+		t.Fatalf("Savepoint: %v", err)
+	}
+	if err := tx.Put(ctx, 1, []byte("t\x00d"), []byte("v4")); err != nil {
+		t.Fatalf("Put d: %v", err)
+	}
+
+	got, err := tx.ScanPrefix(ctx, 1, []byte("t\x00"))
+	if err != nil {
+		t.Fatalf("ScanPrefix before rollback-to: %v", err)
+	}
+	if len(got) != 3 || string(got[0].Key) != "t\x00a" || string(got[1].Key) != "t\x00c" || string(got[2].Key) != "t\x00d" {
+		t.Fatalf("ScanPrefix before rollback-to = %+v, want [a, c, d]", got)
+	}
+
+	if err := tx.RollbackTo("s1"); err != nil {
+		t.Fatalf("RollbackTo: %v", err)
+	}
+	got, err = tx.ScanPrefix(ctx, 1, []byte("t\x00"))
+	if err != nil {
+		t.Fatalf("ScanPrefix after rollback-to: %v", err)
+	}
+	if len(got) != 2 || string(got[0].Key) != "t\x00a" || string(got[1].Key) != "t\x00c" {
+		t.Fatalf("ScanPrefix after rollback-to = %+v, want [a, c]", got)
+	}
+
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	reader, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin reader: %v", err)
+	}
+	defer func() { _ = reader.Rollback(ctx) }()
+	got, err = reader.ScanPrefix(ctx, 1, []byte("t\x00"))
+	if err != nil {
+		t.Fatalf("reader ScanPrefix: %v", err)
+	}
+	if len(got) != 2 || string(got[0].Key) != "t\x00a" || string(got[1].Key) != "t\x00c" {
+		t.Fatalf("reader ScanPrefix = %+v, want [a, c]", got)
+	}
+}

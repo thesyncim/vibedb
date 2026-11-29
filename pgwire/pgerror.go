@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -505,15 +506,22 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 	case errors.Is(err, store.ErrSchemaDefinition),
 		errors.Is(err, store.ErrIndexDefinition):
 		return newError(sqlstateInvalidObjectDefinition, err.Error())
-	case errors.Is(err, sqldriver.ErrTransactionConflict):
+	case errors.Is(err, sqldriver.ErrTransactionConflict),
+		errors.Is(err, distributedtxn.ErrWriteConflict),
+		errors.Is(err, distributedtxn.ErrSerializationFailure),
+		errors.Is(err, distributedtxn.ErrTxnRestartRequired):
 		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionFailed):
 		return newError(sqlstateFailedTransaction, err.Error())
-	case errors.Is(err, sqldriver.ErrSavepointNotFound):
+	case errors.Is(err, sqldriver.ErrSavepointNotFound),
+		errors.Is(err, distributedtxn.ErrSavepointNotFound),
+		errors.Is(err, distributedtxn.ErrInvalidSavepoint):
 		return newError(sqlstateInvalidSavepointSpecification, err.Error())
-	case errors.Is(err, sqldriver.ErrTooManySavepoints):
+	case errors.Is(err, sqldriver.ErrTooManySavepoints),
+		errors.Is(err, distributedtxn.ErrTxnLimitExceeded):
 		return newError(sqlstateProgramLimitExceeded, err.Error())
-	case errors.Is(err, sqldriver.ErrNoTransaction):
+	case errors.Is(err, sqldriver.ErrNoTransaction),
+		errors.Is(err, distributedtxn.ErrTxnClosed):
 		return newError(sqlstateNoActiveTransaction, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionActive):
 		return newError(sqlstateActiveSQLTransaction, err.Error())

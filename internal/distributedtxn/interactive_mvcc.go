@@ -433,6 +433,12 @@ type SingleGroupCommitter interface {
 	CommitSingleGroup(ctx context.Context, groupID uint64, txnID uint64, readTS hlc.Timestamp, commitTS hlc.Timestamp, readKeys [][]byte, intents []WriteIntent) error
 }
 
+// ParticipantKeyScanner is an optional interface implemented by ParticipantStore
+// backends that can enumerate keys matching a byte prefix within a shard group.
+type ParticipantKeyScanner interface {
+	ScanKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error)
+}
+
 // MemoryDecisionStore is a thread-safe in-memory DecisionStore backed by the compact
 // binary DecisionRecord codec to enforce strict durable invariants.
 type MemoryDecisionStore struct {
@@ -625,6 +631,29 @@ func (s *MemoryParticipantStore) PendingIntentCount(groupID uint64) int {
 		total += len(refs)
 	}
 	return total
+}
+
+// ScanKeys implements ParticipantKeyScanner by returning a sorted snapshot of
+// all keys in groupID matching prefix.
+func (s *MemoryParticipantStore) ScanKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	g := s.getGroup(groupID)
+	if g == nil {
+		return nil, nil
+	}
+	prefixStr := string(prefix)
+	g.mu.RLock()
+	keys := make([][]byte, 0, len(g.keys))
+	for k := range g.keys {
+		if len(prefixStr) == 0 || (len(k) >= len(prefixStr) && k[:len(prefixStr)] == prefixStr) {
+			keys = append(keys, []byte(k))
+		}
+	}
+	g.mu.RUnlock()
+	slices.SortFunc(keys, bytes.Compare)
+	return keys, nil
 }
 
 // ReadMVCC implements ParticipantStore.
