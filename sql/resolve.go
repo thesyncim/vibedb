@@ -496,6 +496,11 @@ func (p *Parser) validateWindows(grouped, hasAggregate bool) error {
 		); err != nil {
 			return err
 		}
+		if err := p.validateWindowScalar(
+			window.ArgumentScalar, "window function argument", grouped, hasAggregate,
+		); err != nil {
+			return err
+		}
 		if err := p.validateWindowSpecPaths(&window.Spec, grouped, hasAggregate); err != nil {
 			return err
 		}
@@ -507,17 +512,45 @@ func (p *Parser) validateWindowSpecPaths(
 	spec *WindowSpec,
 	grouped, hasAggregate bool,
 ) error {
-	for _, path := range spec.PartitionBy {
+	for i, path := range spec.PartitionBy {
+		if i < len(spec.PartitionScalars) && spec.PartitionScalars[i] != nil {
+			if err := p.validateWindowScalar(spec.PartitionScalars[i], "PARTITION BY", grouped, hasAggregate); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := p.validateWindowPath(path, "PARTITION BY", grouped, hasAggregate); err != nil {
 			return err
 		}
 	}
 	for i := range spec.OrderBy {
+		if spec.OrderBy[i].Scalar != nil {
+			if err := p.validateWindowScalar(
+				spec.OrderBy[i].Scalar, "window ORDER BY", grouped, hasAggregate,
+			); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := p.validateWindowPath(
 			spec.OrderBy[i].Path, "window ORDER BY", grouped, hasAggregate,
 		); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func (p *Parser) validateWindowScalar(
+	sc *ScalarExpr,
+	clause string,
+	grouped, hasAggregate bool,
+) error {
+	if sc == nil || (!grouped && !hasAggregate) {
+		return nil
+	}
+	if path := firstUngroupedScalarPath(p, sc); path != nil {
+		return p.validateWindowPath(path, clause, grouped, hasAggregate)
 	}
 	return nil
 }

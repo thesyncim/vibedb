@@ -73,6 +73,7 @@ type statementWindow struct {
 
 type statementWindowInput struct {
 	path    *sqlast.PathExpr
+	scalar  *sqlast.ScalarExpr
 	column  int
 	ordinal int
 }
@@ -141,12 +142,24 @@ func (s *Statement) prepareWindow(
 		if window == nil {
 			continue
 		}
-		w.ensureInput(window.Argument)
-		for _, path := range window.Spec.PartitionBy {
-			w.ensureInput(path)
+		if window.ArgumentScalar != nil {
+			w.ensureScalarInput(window.ArgumentScalar)
+		} else {
+			w.ensureInput(window.Argument)
+		}
+		for j, path := range window.Spec.PartitionBy {
+			if j < len(window.Spec.PartitionScalars) && window.Spec.PartitionScalars[j] != nil {
+				w.ensureScalarInput(window.Spec.PartitionScalars[j])
+			} else {
+				w.ensureInput(path)
+			}
 		}
 		for j := range window.Spec.OrderBy {
-			w.ensureInput(window.Spec.OrderBy[j].Path)
+			if window.Spec.OrderBy[j].Scalar != nil {
+				w.ensureScalarInput(window.Spec.OrderBy[j].Scalar)
+			} else {
+				w.ensureInput(window.Spec.OrderBy[j].Path)
+			}
 		}
 	}
 	w.orderInput = make([]int, len(s.tree.OrderBy))
@@ -223,7 +236,11 @@ func (s *Statement) prepareWindow(
 		stage.base = next
 		stage.plan.partition = make([]int, len(stage.spec.PartitionBy))
 		for j, path := range stage.spec.PartitionBy {
-			stage.plan.partition[j] = w.inputOrdinal(path)
+			if j < len(stage.spec.PartitionScalars) && stage.spec.PartitionScalars[j] != nil {
+				stage.plan.partition[j] = w.inputScalarOrdinal(stage.spec.PartitionScalars[j])
+			} else {
+				stage.plan.partition[j] = w.inputOrdinal(path)
+			}
 		}
 		stage.plan.order = make([]windowOrderKey, len(stage.spec.OrderBy))
 		for j := range stage.spec.OrderBy {
@@ -233,8 +250,12 @@ func (s *Statement) prepareWindow(
 				term.Nulls == sqlast.WindowNullsDefault && term.Desc {
 				nulls = windowNullsFirst
 			}
+			col := w.inputOrdinal(term.Path)
+			if term.Scalar != nil {
+				col = w.inputScalarOrdinal(term.Scalar)
+			}
 			stage.plan.order[j] = windowOrderKey{
-				column: w.inputOrdinal(term.Path), descending: term.Desc, nulls: nulls,
+				column: col, descending: term.Desc, nulls: nulls,
 			}
 		}
 		stage.plan.functions = make([]windowFunctionSpec, len(stage.exprs))
@@ -243,17 +264,20 @@ func (s *Statement) prepareWindow(
 			if err != nil {
 				return err
 			}
+			argCol := w.inputOrdinal(expr.Argument)
+			if expr.ArgumentScalar != nil {
+				argCol = w.inputScalarOrdinal(expr.ArgumentScalar)
+			} else if expr.Argument == nil {
+				argCol = -1
+			}
 			spec := windowFunctionSpec{
 				kind:     kind,
-				column:   w.inputOrdinal(expr.Argument),
+				column:   argCol,
 				fromLast: expr.FromLast,
 				distinct: expr.Distinct,
 			}
 			if expr.IgnoreNulls {
 				spec.nullTreatment = windowIgnoreNulls
-			}
-			if expr.Argument == nil {
-				spec.column = -1
 			}
 			stage.plan.functions[j] = spec
 			stage.requiresNumericRange = stage.requiresNumericRange ||
@@ -292,6 +316,9 @@ func (s *Statement) prepareWindow(
 				w.outputs[len(w.outputs)-1].valueType = windowOutputSchema(column.Window.Kind)
 			if windowFunctionPreservesInputSchema(column.Window.Kind) {
 				ordinal := w.inputOrdinal(column.Window.Argument)
+				if column.Window.ArgumentScalar != nil {
+					ordinal = w.inputScalarOrdinal(column.Window.ArgumentScalar)
+				}
 				if ordinal < 0 || ordinal >= len(inputSchema) {
 					return fmt.Errorf(
 						"query: window argument ordinal %d exceeds input schema width %d",
@@ -407,12 +434,41 @@ func sqlWindowFunctionUsesFrame(kind sqlast.WindowFunctionKind) bool {
 	}
 }
 
+func (w *statementWindow) ensureScalarInput(sc *sqlast.ScalarExpr) int {
+	if sc == nil {
+		return -1
+	}
+	for i := range w.inputs {
+		if w.inputs[i].scalar != nil && sameWindowScalar(w.inputs[i].scalar, sc) {
+			return w.inputs[i].column
+		}
+	}
+	column := len(w.inputColumns)
+	w.inputColumns = append(w.inputColumns, sqlast.ResultColumn{
+		Scalar: sc, Pos: sc.Pos,
+	})
+	w.inputs = append(w.inputs, statementWindowInput{scalar: sc, column: column})
+	return column
+}
+
+func (w *statementWindow) inputScalarOrdinal(sc *sqlast.ScalarExpr) int {
+	if sc == nil {
+		return -1
+	}
+	for i := range w.inputs {
+		if w.inputs[i].scalar != nil && sameWindowScalar(w.inputs[i].scalar, sc) {
+			return w.inputs[i].ordinal
+		}
+	}
+	return -1
+}
+
 func (w *statementWindow) ensureInput(path *sqlast.PathExpr) int {
 	if path == nil {
 		return -1
 	}
 	for i := range w.inputs {
-		if sameWindowPath(w.inputs[i].path, path) {
+		if w.inputs[i].scalar == nil && sameWindowPath(w.inputs[i].path, path) {
 			return w.inputs[i].column
 		}
 	}
@@ -420,7 +476,7 @@ func (w *statementWindow) ensureInput(path *sqlast.PathExpr) int {
 	for i := range w.inputColumns {
 		candidate := &w.inputColumns[i]
 		if candidate.Window == nil && candidate.Agg == sqlast.AggNone &&
-			sameWindowPath(candidate.Path, path) {
+			candidate.Scalar == nil && sameWindowPath(candidate.Path, path) {
 			column = i
 			break
 		}
@@ -440,7 +496,7 @@ func (w *statementWindow) inputOrdinal(path *sqlast.PathExpr) int {
 		return -1
 	}
 	for i := range w.inputs {
-		if sameWindowPath(w.inputs[i].path, path) {
+		if w.inputs[i].scalar == nil && sameWindowPath(w.inputs[i].path, path) {
 			return w.inputs[i].ordinal
 		}
 	}
@@ -463,19 +519,108 @@ func sameWindowPath(left, right *sqlast.PathExpr) bool {
 	return true
 }
 
+func sameWindowOperand(left, right sqlast.Operand) bool {
+	return left.Kind == right.Kind && left.Text == right.Text && left.Ordinal == right.Ordinal
+}
+
+func sameWindowExpr(left, right *sqlast.Expr) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left == right {
+		return true
+	}
+	if left.Kind != right.Kind || left.Op != right.Op || left.Agg != right.Agg ||
+		left.Negated != right.Negated || left.Insensitive != right.Insensitive ||
+		left.Subquery != nil || right.Subquery != nil ||
+		!sameWindowPath(left.Path, right.Path) ||
+		!sameWindowPath(left.RightPath, right.RightPath) ||
+		!sameWindowOperand(left.Value, right.Value) ||
+		!sameWindowScalar(left.ScalarLeft, right.ScalarLeft) ||
+		!sameWindowScalar(left.ScalarRight, right.ScalarRight) ||
+		len(left.List) != len(right.List) || len(left.Kids) != len(right.Kids) {
+		return false
+	}
+	for i := range left.List {
+		if !sameWindowOperand(left.List[i], right.List[i]) {
+			return false
+		}
+	}
+	for i := range left.Kids {
+		if !sameWindowExpr(left.Kids[i], right.Kids[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameWindowScalar(left, right *sqlast.ScalarExpr) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left == right {
+		return true
+	}
+	if left.Kind != right.Kind || left.Op != right.Op || left.Agg != right.Agg ||
+		left.Cast != right.Cast || left.TypedConstant != right.TypedConstant ||
+		!sameWindowPath(left.Path, right.Path) ||
+		!sameWindowOperand(left.Value, right.Value) ||
+		!sameWindowScalar(left.Left, right.Left) ||
+		!sameWindowScalar(left.Right, right.Right) ||
+		!sameWindowScalar(left.Else, right.Else) ||
+		len(left.Whens) != len(right.Whens) {
+		return false
+	}
+	// Do not deduplicate distinct function calls in case of volatile/sequence functions.
+	if left.Kind == sqlast.ScalarFunc {
+		return false
+	}
+	for i := range left.Whens {
+		a, b := &left.Whens[i], &right.Whens[i]
+		if !sameWindowExpr(a.Predicate, b.Predicate) ||
+			!sameWindowScalar(a.Match, b.Match) ||
+			!sameWindowScalar(a.Result, b.Result) {
+			return false
+		}
+	}
+	return true
+}
+
 func sameWindowSortSpec(left, right *sqlast.WindowSpec) bool {
 	if left == nil || right == nil || len(left.PartitionBy) != len(right.PartitionBy) ||
 		len(left.OrderBy) != len(right.OrderBy) {
 		return false
 	}
 	for i := range left.PartitionBy {
+		var ls, rs *sqlast.ScalarExpr
+		if i < len(left.PartitionScalars) {
+			ls = left.PartitionScalars[i]
+		}
+		if i < len(right.PartitionScalars) {
+			rs = right.PartitionScalars[i]
+		}
+		if ls != nil || rs != nil {
+			if !sameWindowScalar(ls, rs) {
+				return false
+			}
+			continue
+		}
 		if !sameWindowPath(left.PartitionBy[i], right.PartitionBy[i]) {
 			return false
 		}
 	}
 	for i := range left.OrderBy {
 		a, b := &left.OrderBy[i], &right.OrderBy[i]
-		if a.Desc != b.Desc || a.Nulls != b.Nulls || !sameWindowPath(a.Path, b.Path) {
+		if a.Desc != b.Desc || a.Nulls != b.Nulls {
+			return false
+		}
+		if a.Scalar != nil || b.Scalar != nil {
+			if !sameWindowScalar(a.Scalar, b.Scalar) {
+				return false
+			}
+			continue
+		}
+		if !sameWindowPath(a.Path, b.Path) {
 			return false
 		}
 	}

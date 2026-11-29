@@ -2,8 +2,11 @@ package query
 
 import (
 	"fmt"
+	"sync"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -874,6 +877,38 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr, 
 				return 0, fmt.Errorf("query: invalid LIKE pattern: %w", err)
 			}
 		}
+	case sqlast.ExprContains:
+		node.start = int32(len(r.nodes))
+		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		if err != nil {
+			return 0, err
+		}
+		node.left = left
+		rhs := expr.Value
+		if rhs.Kind == sqlast.OperandJSON {
+			if err := vibejson.Validate(byteview.Bytes(rhs.Text)); err != nil {
+				return 0, fmt.Errorf("query: Contains literal: %w", err)
+			}
+			rhs = sqlast.Operand{Kind: sqlast.OperandString, Text: rhs.Text, Pos: rhs.Pos}
+		}
+		node.right = r.compileCaseOperand(rhs)
+		node.end = int32(len(r.nodes))
+	case sqlast.ExprJSONExists:
+		node.start = int32(len(r.nodes))
+		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		if err != nil {
+			return 0, err
+		}
+		node.left = left
+		node.insensitive = expr.Insensitive
+		if len(expr.List) > 0 {
+			for i := range expr.List {
+				node.kids = append(node.kids, r.compileCaseOperand(expr.List[i]))
+			}
+		} else {
+			node.right = r.compileCaseOperand(expr.Value)
+		}
+		node.end = int32(len(r.nodes))
 	case sqlast.ExprScalarCompare:
 		node.start = int32(len(r.nodes))
 		left, err := r.compileExpr(s, expr.ScalarLeft)
@@ -1168,6 +1203,99 @@ func (r *statementScalar) evalCasePredicate(
 		} else {
 			value = boolTri(left.value.kind == kindString && likeMatch(right.value.sval, left.value.sval, node.insensitive))
 		}
+	case sqlast.ExprContains:
+		right := r.values[node.right]
+		if right.value.kind == kindNull {
+			value = triUnknown
+		} else if right.value.kind != kindString {
+			return triFalse, &ScalarTypeError{
+				Pos: node.pos, Operation: "'@>' operand",
+				Left: valueTypeOfScalar(right.value), Right: TypeString,
+			}
+		} else {
+			raw := left.value.raw
+			if len(raw) == 0 && left.direct && left.cell.flag != cellMissing {
+				raw = left.cell.raw
+			}
+			if len(raw) == 0 && left.value.kind != kindNull {
+				start := len(*arena)
+				*arena = left.cell.AppendJSON(*arena)
+				raw = (*arena)[start:]
+			}
+			if len(raw) == 0 {
+				value = triFalse
+			} else {
+				tapes := getScalarJSONTapes()
+				needle, err := buildPooledJSONIndex(&tapes.needle, byteview.Bytes(right.value.sval))
+				if err != nil {
+					putScalarJSONTapes(tapes)
+					return triFalse, fmt.Errorf("query: Contains literal: %w", err)
+				}
+				haystack, err := buildPooledJSONIndex(&tapes.haystack, raw)
+				if err != nil {
+					value = triFalse
+				} else {
+					value = boolTri(haystack.Root().Contains(needle.Root()))
+				}
+				putScalarJSONTapes(tapes)
+			}
+		}
+	case sqlast.ExprJSONExists:
+		if left.value.kind == kindNull {
+			value = triUnknown
+		} else {
+			raw := left.value.raw
+			if left.value.kind == kindString {
+				raw = byteview.Bytes(left.value.sval)
+			}
+			var keysBuf [4]scalar
+			var keys []scalar
+			unknown := false
+			if len(node.kids) > 0 {
+				keys = keysBuf[:0]
+				for _, kid := range node.kids {
+					kv := r.values[kid].value
+					if kv.kind == kindNull {
+						unknown = true
+						break
+					}
+					if kv.kind != kindString {
+						return triFalse, &ScalarTypeError{
+							Pos: node.pos, Operation: "JSONB key existence",
+							Left: valueTypeOfScalar(kv), Right: TypeString,
+						}
+					}
+					keys = append(keys, kv)
+				}
+			} else {
+				kv := r.values[node.right].value
+				if kv.kind == kindNull {
+					unknown = true
+				} else if kv.kind != kindString {
+					return triFalse, &ScalarTypeError{
+						Pos: node.pos, Operation: "JSONB key existence",
+						Left: valueTypeOfScalar(kv), Right: TypeString,
+					}
+				} else {
+					keysBuf[0] = kv
+					keys = keysBuf[:1]
+				}
+			}
+			if unknown {
+				value = triUnknown
+			} else if len(raw) == 0 {
+				value = triFalse
+			} else {
+				tapes := getScalarJSONTapes()
+				idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
+				if err != nil {
+					value = triFalse
+				} else {
+					value = boolTri(evalJSONKeyExists(idx.Root(), keys, node.insensitive))
+				}
+				putScalarJSONTapes(tapes)
+			}
+		}
 	case sqlast.ExprScalarTruth:
 		if left.value.kind == kindNull {
 			value = triUnknown
@@ -1418,5 +1546,47 @@ func (d scalarCaseDomain) representation() OutputRepresentation {
 		return OutputSQLText
 	default:
 		return OutputJSON
+	}
+}
+
+type scalarJSONTapes struct {
+	haystack []vibejson.IndexEntry
+	needle   []vibejson.IndexEntry
+}
+
+var scalarJSONTapePool = sync.Pool{
+	New: func() any { return new(scalarJSONTapes) },
+}
+
+func getScalarJSONTapes() *scalarJSONTapes {
+	return scalarJSONTapePool.Get().(*scalarJSONTapes)
+}
+
+func putScalarJSONTapes(t *scalarJSONTapes) {
+	if cap(t.haystack) > 4096 {
+		t.haystack = nil
+	}
+	if cap(t.needle) > 4096 {
+		t.needle = nil
+	}
+	scalarJSONTapePool.Put(t)
+}
+
+func buildPooledJSONIndex(buf *[]vibejson.IndexEntry, src []byte) (vibejson.Index, error) {
+	need := max(len(src)/8+8, 1)
+	limit := len(src) + 2
+	for {
+		if cap(*buf) < need {
+			*buf = make([]vibejson.IndexEntry, need)
+		}
+		idx, err := vibejson.BuildIndex(src, (*buf)[:cap(*buf)])
+		if err != document.ErrIndexFull || cap(*buf) >= limit {
+			return idx, err
+		}
+		next := cap(*buf) * 2
+		if next < need || next > limit {
+			next = limit
+		}
+		need = next
 	}
 }

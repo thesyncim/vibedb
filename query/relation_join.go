@@ -568,7 +568,7 @@ func (j *statementRelationJoin) prepareExpr(expr *sqlast.Expr, stage *relationJo
 			return err
 		}
 	}
-	if expr.Kind == sqlast.ExprContains {
+	if expr.Kind == sqlast.ExprContains && expr.Value.Kind != sqlast.OperandParam {
 		needle, err := vibejson.ContainsIndex(byteview.Bytes(expr.Value.Text))
 		if err != nil {
 			return fmt.Errorf("query: invalid ON containment operand: %w", err)
@@ -1758,15 +1758,91 @@ func (j *statementRelationJoin) evalJoinExpr(
 			value = triUnknown
 			break
 		}
-		needle := j.containsNeedle(stage, expr)
-		if needle == nil {
-			return triFalse, fmt.Errorf("query: ON containment needle is not prepared")
+		var needle vibejson.Index
+		if expr.Value.Kind == sqlast.OperandParam {
+			lit, known, err := j.joinOperand(expr.Value, args)
+			if err != nil {
+				return triFalse, err
+			}
+			if !known {
+				value = triUnknown
+				break
+			}
+			if lit.kind != kindString {
+				return triFalse, fmt.Errorf("query: ON containment operand must be a JSON string")
+			}
+			needle, err = vibejson.ContainsIndex(byteview.Bytes(lit.sval))
+			if err != nil {
+				return triFalse, fmt.Errorf("query: invalid ON containment operand: %w", err)
+			}
+		} else {
+			prepared := j.containsNeedle(stage, expr)
+			if prepared == nil {
+				return triFalse, fmt.Errorf("query: ON containment needle is not prepared")
+			}
+			needle = *prepared
 		}
 		haystack, err := j.eval.containsTape(cell.raw)
 		if err != nil {
 			return triFalse, err
 		}
 		value = boolTri(haystack.Root().Contains(needle.Root()))
+	case sqlast.ExprJSONExists:
+		if cell.kind == kindNull {
+			value = triUnknown
+			break
+		}
+		raw := cell.raw
+		if cell.kind == kindString {
+			raw = byteview.Bytes(cell.sval)
+		}
+		var keysBuf [4]scalar
+		var keys []scalar
+		unknown := false
+		if len(expr.List) > 0 {
+			keys = keysBuf[:0]
+			for _, op := range expr.List {
+				lit, known, err := j.joinOperand(op, args)
+				if err != nil {
+					return triFalse, err
+				}
+				if !known {
+					unknown = true
+					break
+				}
+				if lit.kind != kindString {
+					return triFalse, fmt.Errorf("query: JSONB key existence requires string keys")
+				}
+				keys = append(keys, lit)
+			}
+		} else {
+			lit, known, err := j.joinOperand(expr.Value, args)
+			if err != nil {
+				return triFalse, err
+			}
+			if !known {
+				unknown = true
+			} else if lit.kind != kindString {
+				return triFalse, fmt.Errorf("query: JSONB key existence requires string keys")
+			} else {
+				keysBuf[0] = lit
+				keys = keysBuf[:1]
+			}
+		}
+		if unknown {
+			value = triUnknown
+			break
+		}
+		if len(raw) == 0 {
+			value = triFalse
+			break
+		}
+		haystack, err := j.eval.containsTape(raw)
+		if err != nil {
+			value = triFalse
+			break
+		}
+		value = boolTri(evalJSONKeyExists(haystack.Root(), keys, expr.Insensitive))
 	default:
 		return triFalse, fmt.Errorf("query: unsupported ON expression kind %d", expr.Kind)
 	}

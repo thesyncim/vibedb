@@ -331,9 +331,15 @@ func (p *Parser) parsePrimary(ctx exprContext) (*Expr, error) {
 				}
 				return nil, p.errfHere("an aggregate is not allowed in %s: rows are filtered before they are reduced; use HAVING", ctx)
 			}
-			arg, distinctPos, _, err := p.parseAggregateArgsAllowDistinct(kind)
+			arg, argScalar, distinctPos, _, err := p.parseAggregateArgsAllowDistinct(kind)
 			if err != nil {
 				return nil, err
+			}
+			if argScalar != nil {
+				return nil, newFeatureNotSupportedError(
+					p.lx.src, argScalar.Pos,
+					"scalar expressions inside grouped aggregates are not supported yet; use OVER (...) for window expressions or project a subquery",
+				)
 			}
 			agg, path = kind, arg
 			if distinctPos >= 0 {
@@ -1878,6 +1884,7 @@ func shiftWindowPositions(w *WindowExpr, delta int) {
 	}
 	w.Pos += delta
 	shiftPathPosition(w.Argument, delta)
+	shiftScalarPositions(w.ArgumentScalar, delta)
 	if w.HasOffset {
 		w.Offset.Pos += delta
 	}
@@ -1911,11 +1918,15 @@ func shiftWindowSpecPositions(spec *WindowSpec, delta int) {
 		for _, path := range spec.PartitionBy {
 			shiftPathPosition(path, delta)
 		}
+		for _, sc := range spec.PartitionScalars {
+			shiftScalarPositions(sc, delta)
+		}
 	}
 	if !spec.OrderInherited {
 		for i := range spec.OrderBy {
 			spec.OrderBy[i].Pos += delta
 			shiftPathPosition(spec.OrderBy[i].Path, delta)
+			shiftScalarPositions(spec.OrderBy[i].Scalar, delta)
 		}
 	}
 	if spec.Frame.Explicit {
@@ -2074,15 +2085,50 @@ func (p *Parser) parseScalarBetweenTail(
 }
 
 // parseContainsTail parses '@>' and the JSON document that follows it.
+// It accepts PostgreSQL single-quoted JSON literals ('{"a":1}' with optional
+// ::json/::jsonb cast), '?' placeholders (with optional ::json/::jsonb cast),
+// and the dialect's unquoted raw JSON literal form ({"a":1}).
 func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr, error) {
 	if agg != AggNone {
 		return nil, p.errHere("containment does not apply to an aggregate, whose result is a number")
 	}
-	// The current token is '@>', so the lexer's position sits exactly at the
-	// first byte of the needle and the JSON is read straight from the source
-	// rather than reassembled from tokens. Reassembling it would mean lexing
-	// JSON with SQL's rules, which disagree about quotes, and would lose the
-	// verbatim spelling the engine's exact-decimal number comparison needs.
+	// The current token is '@>', so the lexer's position sits right after '@>'.
+	i := p.lx.pos
+	for i < len(p.lx.src) && isJSONSpace(p.lx.src[i]) {
+		i++
+	}
+	if i < len(p.lx.src) && (p.lx.src[i] == '\'' || p.lx.src[i] == '?') {
+		p.advance() // lex the SQL string literal or '?' placeholder
+		var val Operand
+		switch p.tok.kind {
+		case tokString:
+			val = Operand{Kind: OperandJSON, Text: p.internToken(p.tok), Pos: p.tok.pos}
+			p.advance()
+		case tokParam:
+			if p.params >= maxParams {
+				return nil, p.errfHere("a statement may hold at most %d placeholders", maxParams)
+			}
+			ordinal := p.params
+			p.params++
+			val = Operand{Kind: OperandParam, Ordinal: ordinal, Pos: p.tok.pos}
+			p.advance()
+		case tokError:
+			return nil, p.errAt(p.tok.pos, p.tok.text)
+		default:
+			return nil, p.errHere("expected a JSON document after '@>'")
+		}
+		if err := p.consumeOptionalJSONTypecast(); err != nil {
+			return nil, err
+		}
+		e := p.exprs.one()
+		*e = Expr{
+			Kind: ExprContains, Column: -1, Path: path, Pos: pos,
+			Value: val,
+		}
+		return e, nil
+	}
+	// Unquoted raw JSON document: read straight from source rather than
+	// reassembling from SQL tokens, preserving exact-decimal spelling.
 	text, needleStart, end, err := p.scanJSONValue(p.lx.pos)
 	if err != nil {
 		return nil, err
@@ -2095,6 +2141,29 @@ func (p *Parser) parseContainsTail(agg AggKind, path *PathExpr, pos int) (*Expr,
 		Value: Operand{Kind: OperandJSON, Text: p.internString(text), Pos: needleStart},
 	}
 	return e, nil
+}
+
+// consumeOptionalJSONTypecast consumes an optional ::json or ::jsonb (with
+// optional pg_catalog. qualification) following a JSONB containment operand.
+func (p *Parser) consumeOptionalJSONTypecast() error {
+	for p.tok.kind == tokDoubleColon {
+		p.advance() // '::'
+		if p.tok.kind == tokIdent && equalFoldASCII(p.tok.text, "pg_catalog") {
+			p.advance()
+			if err := p.expect(tokDot, "'.' after pg_catalog"); err != nil {
+				return err
+			}
+		}
+		if p.tok.kind != tokIdent {
+			return p.errHere("expected JSON or JSONB type name after '::'")
+		}
+		target, ok := scalarCastTargetOf(p.tok.text)
+		if !ok || target != ScalarCastJSON {
+			return p.errfHere("containment '@>' operand cast must be JSON or JSONB, not %q", p.tok.text)
+		}
+		p.advance()
+	}
+	return nil
 }
 
 func comparisonOp(k tokenKind) (CmpOp, bool) {

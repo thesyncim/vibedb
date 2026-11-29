@@ -560,13 +560,23 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 			SortReused: len(stage.exprs) > 1,
 			Functions:  make([]explainWindowFunction, 0, len(stage.exprs)),
 		}
-		for _, path := range stage.spec.PartitionBy {
-			explained.PartitionBy = append(explained.PartitionBy, w.input.spec(path))
+		for j, path := range stage.spec.PartitionBy {
+			if j < len(stage.spec.PartitionScalars) && stage.spec.PartitionScalars[j] != nil {
+				explained.PartitionBy = append(explained.PartitionBy, explainWindowScalar(w, stage.spec.PartitionScalars[j]))
+			} else {
+				explained.PartitionBy = append(explained.PartitionBy, w.input.spec(path))
+			}
 		}
 		for at := range stage.spec.OrderBy {
 			term := &stage.spec.OrderBy[at]
+			orderPath := ""
+			if term.Scalar != nil {
+				orderPath = explainWindowScalar(w, term.Scalar)
+			} else {
+				orderPath = w.input.spec(term.Path)
+			}
 			order := explainWindowOrder{
-				Path: w.input.spec(term.Path), Direction: "asc", Nulls: "last",
+				Path: orderPath, Direction: "asc", Nulls: "last",
 			}
 			if term.Desc {
 				order.Direction = "desc"
@@ -586,6 +596,8 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 			}
 			if expr.Argument != nil {
 				function.Argument = w.input.spec(expr.Argument)
+			} else if expr.ArgumentScalar != nil {
+				function.Argument = explainWindowScalar(w, expr.ArgumentScalar)
 			}
 			switch expr.Kind {
 			case sqlast.WindowLag, sqlast.WindowLead:
@@ -625,6 +637,18 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 		stages = append(stages, explained)
 	}
 	return stages
+}
+
+func explainWindowScalar(w *statementWindow, sc *sqlast.ScalarExpr) string {
+	if w != nil && sc != nil {
+		if ord := w.inputScalarOrdinal(sc); ord >= 0 && ord < len(w.input.Columns()) {
+			if name := w.input.Columns()[ord]; name != "" {
+				return name
+			}
+			return fmt.Sprintf("expr#%d", ord)
+		}
+	}
+	return "expr"
 }
 
 func explainWindowFrameUnit(unit windowFrameUnit) string {
@@ -839,6 +863,8 @@ func explainPredicateSummary(predicate *compiledPredicate) string {
 		return "correlation-known"
 	case predContains:
 		return "contains"
+	case predJSONExists:
+		return "json-exists"
 	case predMatch:
 		return "match"
 	case predExists:
@@ -881,6 +907,17 @@ func explainPredicateTree(predicate *compiledPredicate, paths []compiledPath) *e
 		node.Operator = "IS KNOWN"
 	case predContains:
 		node.Operator = "@>"
+	case predJSONExists:
+		if len(predicate.lits) > 1 {
+			if predicate.insensitive {
+				node.Operator = "?&"
+			} else {
+				node.Operator = "?|"
+			}
+		} else {
+			node.Operator = "?"
+		}
+		node.ValueCount = len(predicate.lits)
 	case predMatch:
 		node.Operator = "==>"
 	case predExists:
@@ -916,6 +953,8 @@ func explainPredicateKind(kind predKind) string {
 		return "correlation-known"
 	case predContains:
 		return "contains"
+	case predJSONExists:
+		return "json-exists"
 	case predMatch:
 		return "match"
 	case predExists:

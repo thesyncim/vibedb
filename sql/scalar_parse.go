@@ -99,7 +99,7 @@ func (p *Parser) atBooleanTruthTerminator() bool {
 
 func (p *Parser) booleanContinues() bool {
 	switch p.tok.kind {
-	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe:
+	case tokEq, tokNe, tokLt, tokLe, tokGt, tokGe, tokContains, tokParam, tokJSONAnyKey, tokJSONAllKeys:
 		return true
 	case tokIdent:
 		switch p.tok.kw {
@@ -733,7 +733,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 				"scalar subqueries are not supported in UPDATE SET; compute the value before the mutation",
 			)
 		}
-		if ctx == scalarSelect && p.atKeyword(kwNot) {
+		if (ctx == scalarSelect || ctx == scalarOrder) && p.atKeyword(kwNot) {
 			expr, err := p.parseSelectPredicate()
 			if err != nil {
 				return nil, err
@@ -747,7 +747,7 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 		if err != nil {
 			return nil, err
 		}
-		if ctx == scalarSelect && p.booleanContinues() {
+		if (ctx == scalarSelect || ctx == scalarOrder) && p.booleanContinues() {
 			if expr.Kind == ScalarPath && expr.Path != nil {
 				expr, err = p.continueSelectPredicate(ResultColumn{Path: expr.Path, Pos: expr.Pos}, nil)
 			} else {

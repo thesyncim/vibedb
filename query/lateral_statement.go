@@ -329,6 +329,9 @@ func (c *lateralClone) rejectResidualLocations(query *sqlast.SelectStmt) error {
 		if err := c.rejectPath(window.Argument, "window argument"); err != nil {
 			return err
 		}
+		if err := c.rejectScalar(window.ArgumentScalar, "window argument"); err != nil {
+			return err
+		}
 		if err := c.rejectWindowSpec(&window.Spec); err != nil {
 			return err
 		}
@@ -373,13 +376,56 @@ func (c *lateralClone) rejectWindowSpec(spec *sqlast.WindowSpec) error {
 	if spec == nil {
 		return nil
 	}
-	for _, path := range spec.PartitionBy {
+	for i, path := range spec.PartitionBy {
+		if i < len(spec.PartitionScalars) && spec.PartitionScalars[i] != nil {
+			if err := c.rejectScalar(spec.PartitionScalars[i], "window PARTITION BY"); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := c.rejectPath(path, "window PARTITION BY"); err != nil {
 			return err
 		}
 	}
 	for i := range spec.OrderBy {
+		if spec.OrderBy[i].Scalar != nil {
+			if err := c.rejectScalar(spec.OrderBy[i].Scalar, "window ORDER BY"); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := c.rejectPath(spec.OrderBy[i].Path, "window ORDER BY"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *lateralClone) rejectScalar(sc *sqlast.ScalarExpr, clause string) error {
+	if sc == nil {
+		return nil
+	}
+	if err := c.rejectPath(sc.Path, clause); err != nil {
+		return err
+	}
+	if err := c.rejectScalar(sc.Left, clause); err != nil {
+		return err
+	}
+	if err := c.rejectScalar(sc.Right, clause); err != nil {
+		return err
+	}
+	if err := c.rejectScalar(sc.Else, clause); err != nil {
+		return err
+	}
+	for i := range sc.Whens {
+		arm := &sc.Whens[i]
+		if err := c.rejectExpr(arm.Predicate, clause); err != nil {
+			return err
+		}
+		if err := c.rejectScalar(arm.Match, clause); err != nil {
+			return err
+		}
+		if err := c.rejectScalar(arm.Result, clause); err != nil {
 			return err
 		}
 	}

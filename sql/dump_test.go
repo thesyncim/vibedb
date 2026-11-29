@@ -184,6 +184,8 @@ func dumpWindow(b *strings.Builder, w *WindowExpr) {
 	b.WriteByte('(')
 	if w.Argument != nil {
 		dumpPath(b, w.Argument)
+	} else if w.ArgumentScalar != nil {
+		dumpScalar(b, w.ArgumentScalar)
 	} else if w.Kind == WindowCount {
 		b.WriteByte('*')
 	}
@@ -225,9 +227,13 @@ func dumpWindowSpec(b *strings.Builder, spec *WindowSpec) {
 			b.WriteByte(' ')
 		}
 		b.WriteString("partition")
-		for _, path := range spec.PartitionBy {
+		for i, path := range spec.PartitionBy {
 			b.WriteByte(' ')
-			dumpPath(b, path)
+			if i < len(spec.PartitionScalars) && spec.PartitionScalars[i] != nil {
+				dumpScalar(b, spec.PartitionScalars[i])
+			} else {
+				dumpPath(b, path)
+			}
 		}
 		wrote = true
 	}
@@ -239,7 +245,11 @@ func dumpWindowSpec(b *strings.Builder, spec *WindowSpec) {
 		for i := range spec.OrderBy {
 			term := &spec.OrderBy[i]
 			b.WriteByte(' ')
-			dumpPath(b, term.Path)
+			if term.Scalar != nil {
+				dumpScalar(b, term.Scalar)
+			} else {
+				dumpPath(b, term.Path)
+			}
 			if term.Desc {
 				b.WriteString(":desc")
 			} else {
@@ -462,6 +472,24 @@ func dumpExpr(b *strings.Builder, e *Expr) {
 		dumpLeaf(b, e)
 		b.WriteByte(' ')
 		dumpOperand(b, e.Value)
+	case ExprJSONExists:
+		if len(e.List) > 0 {
+			if e.Insensitive {
+				b.WriteString("json-all-keys ")
+			} else {
+				b.WriteString("json-any-key ")
+			}
+			dumpLeaf(b, e)
+			for _, op := range e.List {
+				b.WriteByte(' ')
+				dumpOperand(b, op)
+			}
+		} else {
+			b.WriteString("json-exists ")
+			dumpLeaf(b, e)
+			b.WriteByte(' ')
+			dumpOperand(b, e.Value)
+		}
 	case ExprLike:
 		if e.Insensitive {
 			b.WriteString(negated(e, "ilike", "notilike"))

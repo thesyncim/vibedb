@@ -348,6 +348,10 @@ func (s *Statement) compileHaving(
 			"query: '@>' is not available in HAVING: containment is answered on the " +
 				"execution path, and a post-reduction copy of it would be a second " +
 				"implementation of the same operator")
+	case sqlast.ExprJSONExists:
+		return 0, fmt.Errorf(
+			"query: '?' / '?|' / '?&' is not available in HAVING: JSON key existence is answered on the " +
+				"execution path, and a post-reduction copy of it would be a second implementation")
 	case sqlast.ExprLike:
 		return 0, fmt.Errorf(
 			"query: LIKE is not available in HAVING: pattern matching is answered on the " +

@@ -371,14 +371,16 @@ func checkWindowInvariants(
 		// COUNT(*) deliberately has no path; COUNT(path) does.
 		requiresArgument = false
 	}
-	if requiresArgument && w.Argument == nil {
+	if requiresArgument && w.Argument == nil && w.ArgumentScalar == nil {
 		t.Fatalf("%s has no argument", w.Kind)
 	}
+	seen := 0
 	if w.Argument != nil {
 		checkPath(t, s, w.Argument, outer)
 	}
-
-	seen := 0
+	if w.ArgumentScalar != nil {
+		seen += checkScalarInvariants(t, s, w.ArgumentScalar, outer)
+	}
 	if w.HasOffset {
 		seen += checkWindowCount(t, w.Offset, "LAG/LEAD offset")
 	}
@@ -403,23 +405,36 @@ func checkWindowSpecInvariants(
 	outer *LateralSpec,
 ) int {
 	t.Helper()
-	for _, path := range spec.PartitionBy {
+	seen := 0
+	for i, path := range spec.PartitionBy {
+		if i < len(spec.PartitionScalars) && spec.PartitionScalars[i] != nil {
+			if !spec.PartitionInherited {
+				seen += checkScalarInvariants(t, s, spec.PartitionScalars[i], outer)
+			}
+			continue
+		}
 		checkPath(t, s, path, outer)
 	}
 	for i := range spec.OrderBy {
+		if spec.OrderBy[i].Scalar != nil {
+			if !spec.OrderInherited {
+				seen += checkScalarInvariants(t, s, spec.OrderBy[i].Scalar, outer)
+			}
+			continue
+		}
 		checkPath(t, s, spec.OrderBy[i].Path, outer)
 	}
 	if !spec.Frame.Explicit {
-		return 0
+		return seen
 	}
 	if spec.Frame.Unit > WindowFrameRange ||
 		spec.Frame.Exclusion > WindowExcludeTies {
 		t.Fatalf("invalid window frame = %+v", spec.Frame)
 	}
 	if !countFrame {
-		return 0
+		return seen
 	}
-	return checkWindowFrameBound(t, spec.Frame.Start) +
+	return seen + checkWindowFrameBound(t, spec.Frame.Start) +
 		checkWindowFrameBound(t, spec.Frame.End)
 }
 
