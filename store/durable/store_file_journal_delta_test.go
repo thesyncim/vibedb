@@ -1179,6 +1179,7 @@ func TestBufferedJournalDeltaSameKeyHeadroomRotatesAtExplicitFlush(t *testing.T)
 	path := coll.file.Name()
 	baseline := coll.Stats()
 	baseRecycle := coll.journal.Header().RecycleCount
+	baseGeneration := coll.Generation()
 
 	want := primaryStoreContent(t, coll)
 	groups := make(map[string]int, documents)
@@ -1188,6 +1189,8 @@ func TestBufferedJournalDeltaSameKeyHeadroomRotatesAtExplicitFlush(t *testing.T)
 	keyString := templateHeavyOverlayKey(20)
 	key := []byte(keyString)
 	padding := strings.Repeat("x", 400)
+	var rotations uint64
+	var tailReclaimAdvances uint64
 	for mutation := 1; mutation <= mutations; mutation++ {
 		group := 40 + mutation&1
 		raw := fmt.Appendf(nil,
@@ -1201,16 +1204,35 @@ func TestBufferedJournalDeltaSameKeyHeadroomRotatesAtExplicitFlush(t *testing.T)
 			groups[keyString] = group
 		}
 		if mutation%checkpointEvery == 0 {
+			flushNum := mutation / checkpointEvery
+			preRecycle := coll.journal.Header().RecycleCount
+			preDelta := coll.Stats().JournalDeltaCheckpoints
+			preGen := coll.Generation()
 			if err := coll.Flush(); err != nil {
-				t.Fatalf("Flush %d: %v", mutation/checkpointEvery, err)
+				t.Fatalf("Flush %d: %v", flushNum, err)
+			}
+			dRecycle := coll.journal.Header().RecycleCount - preRecycle
+			dDelta := coll.Stats().JournalDeltaCheckpoints - preDelta
+			dGen := coll.Generation() - preGen
+			switch {
+			case dDelta == 1 && dRecycle == 0 && dGen == 0:
+			case dDelta == 0 && dRecycle == 1+dGen:
+				// One physical headroom rotation recycles the journal once for
+				// the data checkpoint, plus once per inline tail-reclaim root
+				// advance that advances BaseGeneration with the physical root.
+				rotations++
+				tailReclaimAdvances += dGen
+			default:
+				t.Fatalf("Flush %d unexpected accounting: dDelta=%d dRecycle=%d dGen=%d",
+					flushNum, dDelta, dRecycle, dGen)
 			}
 		}
 	}
 
 	stats := coll.Stats()
 	recycles := coll.journal.Header().RecycleCount - baseRecycle
-	if recycles < 2 {
-		t.Fatalf("journal headroom rotations = %d, want multiple", recycles)
+	if rotations < 2 {
+		t.Fatalf("journal headroom rotations = %d, want multiple", rotations)
 	}
 	if stats.AutomaticCheckpoints != baseline.AutomaticCheckpoints {
 		t.Fatalf("journal headroom forced automatic checkpoints: %d -> %d",
@@ -1223,12 +1245,19 @@ func TestBufferedJournalDeltaSameKeyHeadroomRotatesAtExplicitFlush(t *testing.T)
 			stats.JournalDeltaFullFallbacks)
 	}
 	if got, wantCheckpoints := stats.JournalDeltaCheckpoints-
-		baseline.JournalDeltaCheckpoints+recycles,
+		baseline.JournalDeltaCheckpoints+rotations,
 		uint64(checkpoints); got != wantCheckpoints {
 		t.Fatalf("delta checkpoints + rotations = %d, want %d",
 			got, wantCheckpoints)
 	}
+	if got, wantRecycles := recycles, rotations+tailReclaimAdvances; got != wantRecycles {
+		t.Fatalf("journal recycles = %d, want %d (rotations=%d tailReclaimAdvances=%d)",
+			got, wantRecycles, rotations, tailReclaimAdvances)
+	}
 	target := coll.Generation()
+	if wantGen := baseGeneration + uint64(mutations) + tailReclaimAdvances; target != wantGen {
+		t.Fatalf("generation = %d, want %d", target, wantGen)
+	}
 	if coll.DurableGeneration() != target {
 		t.Fatalf("durable generation = %d, want %d",
 			coll.DurableGeneration(), target)

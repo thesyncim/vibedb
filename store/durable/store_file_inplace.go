@@ -13,7 +13,7 @@ func (c *Collection) checkpointBufferedLocked() error {
 	if err := c.flushBufferedPublishedLocked(); err != nil {
 		return err
 	}
-	if !c.closed && !c.primaryStructuralActive && c.checkpointGroup.Load() == nil {
+	if !c.closed && !c.primaryStructuralActive && !c.journalReplaying && c.checkpointGroup.Load() == nil {
 		if c.primaryEmptyCount > 0 {
 			c.reclaimEmptyPrimaryLeavesLocked()
 		}
