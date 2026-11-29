@@ -39,8 +39,8 @@ single-consumer and own snapshot and result lifetimes.
 - **Aggregates, `DISTINCT ON`, and windows:** Exact JSON-decimal arithmetic
   with a dedicated exact aggregate state budget (16 MiB default). Extended
   aggregates (`STRING_AGG`, `ARRAY_AGG`, `JSON_AGG`/`JSONB_AGG`, `BOOL_AND`/
-  `BOOL_OR`, `DISTINCT`/`FILTER`) and `DISTINCT ON` reuse execution arenas for
-  zero-allocation steady-state execution.
+  `BOOL_OR`, `DISTINCT`/`FILTER`) and `DISTINCT ON` reuse execution arenas; warm
+  runs of the tested shapes allocate nothing (`query/sql_agg_ext_test.go`).
 - **CTEs & set ops:** Materialization, view expansion (depth 32, 1,024 refs),
   and recursion (1,000 iterations / 100,000 rows / 64 MiB) are hard-bounded.
 - **Plan inspection:** `Query.Explain()` outputs logical plan JSON; SQL
@@ -50,8 +50,8 @@ single-consumer and own snapshot and result lifetimes.
 
 The gateway resolves shard routes from a pinned catalog generation, pushes
 locality-preserving `GROUP BY` and exact shard-key filters to shards, and
-merges non-local partial aggregates using zero-alloc grouped merge and bounded
-top-K heaps ([distributed optimizer](../distributed-optimizer.md)).
+merges non-local partial aggregates with a grouped merge and bounded top-K
+heaps ([distributed optimizer](../distributed-optimizer.md)).
 
 ## Limitations
 

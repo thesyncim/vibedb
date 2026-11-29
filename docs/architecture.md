@@ -78,7 +78,7 @@ count, and replication factor are independent.
   per-group cuts, while interactive multi-shard transactions
   (`internal/distributedtxn`) coordinate HLC global MVCC `ReadCut` snapshots
   (`internal/hlc`).
-- **Topology changes:** Replica moves, seamless 3↔4 scaling, and hot-shard
+- **Topology changes:** Replica moves, online 3↔4 scaling, and hot-shard
   splits are durable, catalog-fenced operations driven by CAS-fenced
   active-standby controller leases (`internal/controllerlease`), moving state
   via certified snapshots rather than Raft `MsgSnap`.
@@ -91,7 +91,7 @@ count, and replication factor are independent.
 | Exact-index candidate rechecks | Exact JSON comparison semantics preserved | Recheck work scales with candidate count |
 | Bounded workspaces & admission | Predictable memory and fail-closed errors | Queries fall back to scan or return budget errors |
 | Shared node log | One sync per multi-group wave | Group ordering and fences remain strictly independent |
-| Lock-free COW snapshots (catalog, plan cache, authorizer) | Zero-contention hot-path reads | Writers pay small copy-on-update cost |
+| Lock-free COW snapshots (catalog, plan cache, authorizer) | Hot-path reads take no lock | Writers pay small copy-on-update cost |
 
 - Embedded packages open no sockets; distributed services require mTLS 1.3
   bound to binary NodeIDs and policy-generation capabilities (plaintext is

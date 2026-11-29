@@ -6,7 +6,7 @@
 (1 control plane, 3 workers, pinned K8s `v1.34.8`) and validates a fixed RF3
 topology across rolling StatefulSet restarts. For this Kind lane,
 `cmd/vibedb-operator` (`internal/kubeoperator`) acts as a manifest renderer and
-bootstrap helper; a zero-dependency reconciling Kubernetes operator for
+bootstrap helper; a reconciling Kubernetes operator (no client-go dependency) for
 `VibeDBCluster` lives in `internal/k8soperator`.
 
 ## Topology and checks

@@ -14,9 +14,8 @@ for the execution pipeline.
   every distribution-key path, shard groups are disjoint. The planner skips
   final re-aggregation and gathers finalized cells directly into contiguous
   arenas before global `ORDER BY`/`OFFSET`/`LIMIT`.
-- **Zero-alloc distributed merge & top-K:** Non-local grouped aggregates merge
-  partial shard aggregates with zero-allocation grouped merge, bounded top-K
-  heaps, and exact JSON decimal comparison (`vibejson/x/jsoncmp` and
+- **Distributed merge & top-K:** Non-local grouped aggregates merge partial
+  shard aggregates with a grouped merge, bounded top-K heaps, and exact JSON decimal comparison (`vibejson/x/jsoncmp` and
   `x/keyhash`).
 - **Costed global-index selection:** Eligible global indexes are ranked by
   probe count, skew-aware cardinality, locator traffic, and base-row width
