@@ -47,6 +47,11 @@ own service identity.
 - **Operator CLI:** `vibedb cluster init-operator`, `init-node`, `rotate-cert`,
   and `policy (show|grant|revoke)` manage credentials and policies from an
   existing CA (`vibedb cluster dev` generates disposable local credentials).
+- **Renewal:** A profile's identity and leaf key digest are fixed for the
+  process lifetime; its certificate chain and roots are one atomically
+  published credential. `rotate-cert --reuse-key` plus `SIGHUP` renews it in
+  place without closing streams ([CLI](../reference/cli.md)). Peers pin the
+  key digest per incarnation, so a new key needs a new physical peer record.
 
 ## Limitations
 

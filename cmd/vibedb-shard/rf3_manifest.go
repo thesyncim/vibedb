@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicaaction"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/snapshottransfer"
 	protocol "github.com/thesyncim/vibedb/shardcontrol"
 	"github.com/thesyncim/vibejson"
@@ -40,6 +41,7 @@ type rf3Manifest struct {
 	NodeIncarnation     uint64
 	reloadPath          string
 	reloadSignals       <-chan os.Signal
+	credentialReload    bool // set by serving commands, never a file: SIGHUP renews TLS credentials
 	Digest              [sha256.Size]byte
 	WAL                 rf3ManifestWAL
 	SQL                 rf3ManifestSQL
@@ -64,6 +66,9 @@ type rf3Manifest struct {
 	EnrolledTarget       *rf3ManifestEnrolledTarget
 	Groups               []rf3ManifestGroup
 	PITR                 *rf3PITRConfig
+	// ResourceGuard is the CLI-built process watermark bound to the native
+	// service (and the embedded gateway in serve-node). Never persisted.
+	ResourceGuard *resourceguard.Guard
 }
 
 type rf3ManifestGroup struct {

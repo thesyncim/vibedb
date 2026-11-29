@@ -81,12 +81,14 @@ Select a profile with `vibedb.WithDurability(p)` or configure
 - `Engine` — `durable.Options` (schema, indexes, geometry, bounds) for newly
   created collections. Conflicting `Engine.Durability` or
   `Engine.RecoveryJournal` is rejected; `Memory` accepts only `Engine.Collection`.
-  Do not set `Engine.OpaqueValues` through the facade.
+  `Engine.OpaqueValues` is rejected: facade collections store JSON.
 - `FileMode` / `DirMode` — permissions for new files (`0600`) and dirs (`0700`).
 - `TxnLimits` — whole-transaction dirty collection/key/byte bounds.
 
 Invalid options return `ErrInvalidOptions` before touching disk. Existing
-durable collections keep their persisted limits on reopen.
+durable collections keep their persisted limits on reopen. `Open` and
+`OpenFile` return `ErrOpaqueCollection` for a directory or file that holds a
+collection written by `store/durable` with opaque values.
 
 ## Collections, CRUD, and scans
 
@@ -210,6 +212,7 @@ Match errors with `errors.Is` (lower-level `store.Err*` errors pass through):
 | Error | Action |
 | --- | --- |
 | `ErrInvalidOptions`, `ErrInvalidCollectionName`, `ErrInvalidQuery` | Fix caller input; nothing published |
+| `ErrOpaqueCollection` | Open the file with `store/durable`; the facade serves JSON collections only |
 | `ErrKeyTooLarge`, `ErrDocumentTooLarge`, `ErrTxTooLarge` | Shrink payload or raise configured limits |
 | `ErrTxConflict` | Retry the full transaction |
 | `ErrTxReadOnly`, `ErrTxUnsupportedLane`, `ErrTxNested`, `ErrTxDone`, `ErrManagedCollection` | Fix transaction/lifecycle usage |

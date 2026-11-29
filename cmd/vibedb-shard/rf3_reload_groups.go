@@ -26,6 +26,7 @@ func stripRF3RuntimeOps(m rf3Manifest) rf3Manifest {
 		m.Gateway = &gw
 	}
 	m.PITR = nil
+	m.ResourceGuard = nil
 	return m
 }
 
@@ -235,6 +236,7 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 		next.Gateway.RuntimeOps = current.Gateway.RuntimeOps
 	}
 	next.PITR = current.PITR
+	next.ResourceGuard = current.ResourceGuard
 	if err := validateRF3GroupTransition(*current, next); err != nil {
 		return err
 	}
@@ -313,6 +315,7 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 			return err
 		}
 		next.reloadPath, next.reloadSignals = current.reloadPath, current.reloadSignals
+		next.credentialReload = current.credentialReload
 		*current = next
 		return nil
 	}

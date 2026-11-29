@@ -11,11 +11,11 @@ keep binaries, documentation, and data directories on the same build.
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
 | Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, automatic inline O(live) space reclamation & tail truncation (zero background compactor) | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); SHA-256-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming | Read-only postings stream from `.tin` sidecars (~93.3% lower Go heap) with lazy hydration on mutation; transactions with staged writes reject `==>` |
+| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming for `Collection.TinSearch` | Durable SQL `==>`/`SCORE()` and every mutation hydrate the index into the Go heap; transactions with staged writes reject `==>` |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, `COPY FROM`/`COPY TO`, transactions, savepoints | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | Selected v3 flows, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend` | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), automatic closed-timestamp propagation and `ReadStale` follower reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), zero-dep OTLP/HTTP tracing (`internal/tracing`), parallel shard-disjoint online splits/rebalance, online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), closed-timestamp propagation and `ReadStale` follower reads as library APIs (`internal/raftservice`, `shardservice`, `gateway`; not bound by the shipped binaries), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), zero-dep OTLP/HTTP tracing (`internal/tracing`), parallel shard-disjoint online splits/rebalance, online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
 | Kubernetes | Disposable Kind qualification helper (`cmd/vibedb-operator`) and zero-dep reconciling operator for `VibeDBCluster` (`internal/k8soperator`) | Kind lane validates static topology; reconciling operator lacks multi-zone production qualification |
 
 Generated ledgers link features directly to code and tests:
@@ -43,42 +43,70 @@ evidence levels.
 | Embedded engine (all profiles) | Yes | Yes |
 | RF3 create, serve, restart, replica replacement | Yes | Yes (`ci.yml` `portable-rf3`) |
 | Quorum read-authority fast path | Default-on when clock qualifies | Unavailable (falls back to `ReadIndex`) |
-| Process fault, scaling, split, and restore qualifications | Yes | Not run (process gates skip on Darwin) |
+| Process fault, scaling, split, restore, and controller-driven replica-replacement qualifications | Yes | Not run (process gates skip on Darwin) |
 
 See [durability](durability.md) for per-platform sync barriers.
 
 ## Known limitations
 
-- **JSON-only facade:** Root `vibedb` APIs require valid JSON documents;
-  low-level opaque-value options are not uniform across facade write paths.
-- **Full-text memory:** `.tin` sidecars enable zero-scan reopen and stream
-  read-only postings via `io.ReaderAt` `SealedReader` (~93.3% / 14.9× lower Go
-  heap vs full-heap hydration), hydrating lazily into RAM on mutation
+- **JSON-only facade:** Root `vibedb` collections store canonical JSON on
+  every profile and write path. `Engine.OpaqueValues` is rejected
+  (`ErrInvalidOptions`), and a database directory or file that holds an opaque
+  collection is refused at open (`ErrOpaqueCollection`); opaque byte values are
+  a `store/durable` engine mode only.
+- **Full-text memory:** A `.tin` sidecar gives zero-scan reopen, and
+  `Collection.TinSearch` streams term, all-term `AND`/`OR`, and phrase queries
+  from it via `io.ReaderAt` (~93.3% / 14.9× lower Go heap for posting data;
+  key and slot tables, document lengths, and the dictionary stay resident).
+  The full index is hydrated into the Go heap by any mutation, by every
+  durable SQL `==>`/`SCORE()`, by other TINQL shapes, and by each sidecar
+  save, and stays resident for the life of the process
   ([search](api/search.md#limitations)).
-- **Online splits:** Base-relation splits are Linux process-qualified
-  (`dev-hot-split.yml`), and repeated descendant splits (retained and
-  non-retained children) plus unique/non-unique global-index splits with atomic
-  capture retirement and crash/reopen recovery are qualified across
-  `internal/splitcontroller`, `internal/rangesplit`, `internal/replicatedstate`,
-  and `sql/driver`; multi-process Linux launcher qualification for global-index
-  and descendant splits is the remaining ops step, and a split cannot relieve a
-  single hot key ([topology changes](design/topology-changes.md#limitations)).
+- **Online splits:** A PK-only base relation is Linux launcher-qualified for
+  one split (`dev-hot-split.yml`), and a base relation with a local index and
+  a remote unique global index is process-qualified for one split (`ci.yml`
+  `hot-shard-mutation`). Repeated descendant splits (retained and
+  non-retained children) and unique/non-unique global-index splits with atomic
+  capture retirement and crash/reopen recovery are qualified in-process only
+  (`internal/splitcontroller`, `internal/rangesplit`,
+  `internal/replicatedstate`, `sql/driver`). The gateway registers split
+  sources only at startup and `CREATE TABLE`, so a non-retained child cannot
+  be split again without a manifest update and restart, and `vibedb cluster
+  dev` cannot provision global-index relations. A split cannot relieve a
+  single hot key; the planner reports it as unsplittable and admits no action
+  ([topology changes](design/topology-changes.md#limitations)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
-  `rotate-cert`, and `policy` bootstrap credentials from an existing CA, while
-  external CA lifecycle and multi-host process supervision remain
+  `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
+  `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`
+  applies it (and a changed roots bundle) to running `serve-node`, `serve-rf3`,
+  and gateway processes without closing connections;
+  `vibedb_tls_cert_not_after_seconds` exports expiry on gateway `/metrics`
+  (shard-only `serve-rf3` has no Prometheus endpoint and logs expiry on
+  reload). A new key still needs the node retired and re-enrolled at a newer
+  incarnation. CA custody and issuance and multi-host process supervision are
   operator-provided.
 - **Multi-group read cuts & follower reads:** Multi-group scatter-gather reads
-  propagate a shared `hlc.ReadCut` snapshot (`internal/hlc`), interactive
+  propagate a shared `hlc.ReadCut` snapshot (`internal/hlc`), and interactive
   multi-shard transactions (`internal/distributedtxn`) provide HLC global MVCC
-  with 2PC recovery, and live 3-node Raft RF3 clusters support automatic
-  leader-to-follower closed-timestamp propagation (`internal/raftservice`) plus
-  zero-alloc `ReadStale` SQL follower reads (`shardservice` + `gateway`, with
-  lagging-follower skip and leader fallback; bounded-staleness follower reads
-  are weaker than linearizable leader reads).
-- **Resource bounds:** `internal/resourceguard` (`gateway.Options.ResourceGuard`)
-  enforces process memory and disk admission watermarks; hard OS-level RSS and
-  FD ceilings still require host/container limits. See
-  [defaults and limits](reference/limits.md).
+  with 2PC recovery. Leader-to-follower closed-timestamp propagation
+  (`internal/raftservice`) and `ReadStale` follower reads (`shardservice` +
+  `gateway`, with lagging-follower skip and leader fallback) are qualified in
+  3-node RF3 tests, but `serve-rf3` and `serve-node` do not bind a
+  closed-timestamp tracker, so `ReadStale` fails closed there, and it is
+  selectable only through `gateway.Profile.ReadPolicy` (no SQL or session
+  surface). A follower read serves the follower's applied prefix once it has
+  reached the requested cut: bounded staleness, not a snapshot at that
+  timestamp and not linearizable.
+- **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
+  RF3 native data requests above memory and free-disk watermarks in the
+  gateway, `serve-node`, and `serve-rf3`. On Linux it samples resident
+  anonymous memory, derives its watermark and the Go soft memory limit from
+  the cgroup limit, and fails startup when listener caps cannot fit in
+  `RLIMIT_NOFILE`. It is admission control only: running work is not shed,
+  outbound connection pools are not budgeted, and the Linux paths (cgroup,
+  `/proc`) are not yet exercised by a Linux qualification gate. The kernel OOM
+  killer and `EMFILE` remain the hard ceilings. See
+  [defaults and limits](reference/limits.md#process-memory-and-file-descriptors).
 
 ## Verification and compatibility
 

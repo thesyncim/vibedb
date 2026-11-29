@@ -34,6 +34,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/serviceerrors"
 	"github.com/thesyncim/vibedb/internal/servicemetrics"
@@ -116,6 +117,7 @@ func runServeRF3(args []string) int {
 	manifestPath := fs.String("manifest", "", "canonical prepared RF3 member manifest")
 	reload := fs.Bool("reload-prepared-groups", false, "allow SIGHUP to append durably prepared groups from the same manifest")
 	executionLanes := fs.Int("execution-lanes", rf3DefaultExecutionLanes, "power-of-two Raft execution lanes")
+	resourceFlags := registerRF3ResourceFlags(fs)
 	pitrFlags := registerPITRFlags(fs)
 	if err := fs.Parse(args); err != nil || *manifestPath == "" || fs.NArg() != 0 ||
 		!validRF3ExecutionLanes(*executionLanes) {
@@ -133,10 +135,12 @@ func runServeRF3(args []string) int {
 		return 2
 	}
 	manifest.PITR = pitrCfg
+	manifest.ResourceGuard, _, _ = resourceFlags.configure(*manifestPath)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	stopReload := configureRF3ManifestReload(&manifest, *manifestPath, *reload)
 	defer stopReload()
+	manifest.credentialReload = true
 	err = servePreparedRF3WithExecutionLanes(ctx, manifest, *executionLanes, net.Listen)
 	if err = componentShutdownError(err, context.Cause(ctx)); err != nil {
 		fmt.Fprintf(os.Stderr, "error serve RF3: %v\n", err)
@@ -159,6 +163,44 @@ func configureRF3ManifestReload(manifest *rf3Manifest, path string, enabled bool
 	return func() {
 		signal.Stop(changes)
 	}
+}
+
+// newRF3CredentialReloader binds the node profile and, for serve-node, the
+// embedded gateway profile to their manifest files. Both are renewed in place
+// together or not at all, and the pair must still satisfy the startup
+// cross-trust checks of loadRF3EmbeddedGatewayCredentials.
+func newRF3CredentialReloader(
+	manifest rf3Manifest, nodeProfile, frontendProfile *rafttransport.PeerTLS,
+) (*servicetls.CredentialReloader, error) {
+	profiles := []servicetls.ReloadableProfile{{Name: "node", Profile: nodeProfile, Files: servicetls.ProfileFiles{
+		Certificate: manifest.TLS.Certificate, Key: manifest.TLS.Key,
+		Roots: manifest.TLS.Roots, IdentityOID: manifest.TLS.IdentityOID,
+	}}}
+	var validate func([]*rafttransport.PeerTLS) error
+	if frontendProfile != nil {
+		if manifest.Gateway == nil {
+			return nil, errRF3Serving
+		}
+		encoded := manifest.Gateway.TLS
+		profiles = append(profiles, servicetls.ReloadableProfile{Name: "gateway", Profile: frontendProfile, Files: servicetls.ProfileFiles{
+			Certificate: encoded.Certificate, Key: encoded.Key, Roots: encoded.Roots, IdentityOID: encoded.IdentityOID,
+		}})
+		validate = func(candidates []*rafttransport.PeerTLS) error {
+			node, gateway := candidates[0], candidates[1]
+			if err := node.ValidatePeerProfile(gateway); err != nil {
+				return fmt.Errorf("storage does not trust embedded gateway: %w", err)
+			}
+			if err := gateway.ValidatePeerProfile(node); err != nil {
+				return fmt.Errorf("embedded gateway does not trust storage: %w", err)
+			}
+			return nil
+		}
+	}
+	return servicetls.NewCredentialReloader(profiles, validate, time.Now)
+}
+
+func logRF3CredentialReload(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
 }
 
 func rf3ServiceDirectoryRefreshConfigured(manifest rf3Manifest, embeddedGateway bool) bool {
@@ -591,6 +633,16 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			return err
 		}
 	}
+	credentialReloader, err := newRF3CredentialReloader(manifest, profile, frontendProfile)
+	if err != nil {
+		return fmt.Errorf("%w: TLS credential reloader: %v", errRF3Serving, err)
+	}
+	if manifest.credentialReload {
+		// Independent of -reload-prepared-groups: signal.Notify fans SIGHUP out
+		// to both channels, and neither reload reads the other's state.
+		stopCredentialReload := credentialReloader.ServeSignals(parent, logRF3CredentialReload, syscall.SIGHUP)
+		defer stopCredentialReload()
+	}
 	gate, err := serviceauthz.NewGate(policy)
 	if err != nil {
 		return fmt.Errorf("%w: authorization gate: %v", errRF3Serving, err)
@@ -709,6 +761,15 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		}
 	}
 
+	// The descriptor budget is checked with the same exact bounds the listeners
+	// below are served with, and before any of them binds or the incarnation
+	// advances, so an unfittable RLIMIT_NOFILE is a restartable startup error
+	// instead of EMFILE under load.
+	if err := resourceguard.CheckFDBudget(
+		rf3ListenerSocketDemand(manifest, len(remoteNodes), nativeConfigured, embeddedGateway)...,
+	); err != nil {
+		return closePrepared(fmt.Errorf("%w: %w", errRF3Serving, err))
+	}
 	// Reserve every enabled socket before AdoptRuntime durably advances the node
 	// incarnation. A bind failure leaves the prepared member restartable without
 	// an unexplained incarnation jump.
@@ -1103,6 +1164,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		if err == nil {
 			err = server.BindConcurrentTransitionalServingAuthority(authorities.transitional)
 		}
+		if err == nil && manifest.ResourceGuard != nil {
+			// Only the native client service is gated; Raft peer, snapshot and
+			// control listeners keep replication and repair live under pressure.
+			err = server.BindResourceAdmission(manifest.ResourceGuard)
+		}
 		if err != nil {
 			return err
 		}
@@ -1213,6 +1279,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		if err != nil {
 			return err
 		}
+		preparedGateway.config.NodeTLSProfile = profile
 		// Followers install a ReadLatest proof from an authenticated source
 		// before they open the semantic catalog. Catalog leaders use the local
 		// row reader instead; a seed-less fixture must not wait on an empty
@@ -1332,8 +1399,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	snapshotDone := make(chan error, 1)
 	snapshotAdmission := newRF3AcceptReadyListener(snapshotListener)
 	snapshotAddress := snapshotListener.Addr().String()
-	snapshotConcurrency := max(manifest.ReplicaControl.MaxSourceConcurrent,
-		min(manifest.SplitControl.operationLimit(), 8))
+	snapshotConcurrency := rf3SnapshotConcurrency(manifest)
 	go func() {
 		snapshotDone <- snapshotTLS.Serve(snapshotCtx, snapshotAdmission, servicetls.Limits{
 			MaxConnections: snapshotConcurrency, MaxHandshakes: snapshotConcurrency,

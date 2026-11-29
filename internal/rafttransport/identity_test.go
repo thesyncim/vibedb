@@ -192,11 +192,15 @@ func uncheckedPeerTLSTestProfile(
 	certificate tls.Certificate,
 	now func() time.Time,
 ) *PeerTLS {
-	return &PeerTLS{
+	profile := &PeerTLS{
 		identityOID: append(asn1.ObjectIdentifier(nil), peerTLSTestIdentityOID...),
-		identity:    identity, certificate: cloneTLSCertificate(certificate),
-		roots: authority.roots.Clone(), now: now, build: buildgate.CurrentProfile(),
+		identity:    identity, credentials: &peerCredentialCell{},
+		now: now, build: buildgate.CurrentProfile(),
 	}
+	profile.credentials.current.Store(&peerCredential{
+		certificate: cloneTLSCertificate(certificate), roots: authority.roots.Clone(),
+	})
+	return profile
 }
 
 func peerTLSTestBuildProfile(source *PeerTLS, profile buildgate.Profile) *PeerTLS {
@@ -403,11 +407,11 @@ func TestPeerTLSMutualAuthenticationDerivesExactNode(t *testing.T) {
 		t.Fatalf("derived peers = client %+v/%d server %+v/%d",
 			client.PeerIdentity(), client.TrafficClass(), server.PeerIdentity(), server.TrafficClass())
 	}
-	serverLeaf, err := x509.ParseCertificate(serverTLS.certificate.Certificate[0])
+	serverLeaf, err := x509.ParseCertificate(serverTLS.credential().certificate.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientLeaf, err := x509.ParseCertificate(clientTLS.certificate.Certificate[0])
+	clientLeaf, err := x509.ParseCertificate(clientTLS.credential().certificate.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}

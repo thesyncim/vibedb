@@ -47,7 +47,14 @@ vibedb cluster init-node --ca-cert ca.pem --ca-key ca.key \
   --policy /abs/authorization-policy.vibejson [--update-policy] --failure-domain rack-4 \
   --peer host:p1 --native host:p2 --snapshot host:p3 --control host:p4 [--gateway host:p5]
 
-# Rotate leaf certificate in place (preserving binary NodeID)
+# Renew a leaf certificate for its existing key (same service-key digest), then
+# apply it to the running process with SIGHUP
+vibedb cluster rotate-cert --reuse-key --ca-cert ca.pem --ca-key ca.key \
+  --cert leaf.pem --key leaf.key [--valid-for 8760h] [--node-descriptor node-descriptor.vibejson]
+
+# Without --reuse-key a new P-256 key is generated: the service-key digest
+# changes, so peers refuse the node until it is retired from every group and
+# enrolled again at a newer incarnation
 vibedb cluster rotate-cert --ca-cert ca.pem --ca-key ca.key \
   --cert leaf.pem --key leaf.key [--valid-for 8760h] [--node-descriptor node-descriptor.vibejson]
 
@@ -94,14 +101,27 @@ All CLI `RuntimeOps` flags are preserved across `SIGHUP` manifest reloads:
 | `-execution-lanes` | `8` | Power-of-two Raft execution lanes (1–64) |
 | `-metrics-http-listen` | `""` | Loopback HTTP observability listener (`/healthz`, `/readyz`, `/metrics`) |
 | `-frontend-drain-grace-period` | `0` | Force-close lingering sessions after grace window (`0` waits indefinitely) |
-| `-max-memory-bytes` | `0` | Hard process memory admission watermark (`0` disables) |
+| `-max-memory-bytes` | unset | Memory admission watermark; unset derives 90% of a finite cgroup limit, explicit `0` disables ([limits](limits.md#process-memory-and-file-descriptors)) |
 | `-min-free-disk-bytes` / `-disk-watermark-path` | `0` / manifest dir | Hard minimum free filesystem bytes admission watermark |
 | `-slow-query-threshold` | `0` | Log slow reads/writes exceeding duration (`0` disables) |
 | `-controller-lease-dir` | `""` | Shared dir for durable CAS-fenced controller lease failover |
 | `-controller-lease-key` / `-controller-lease-ttl` | `vibedb/controller/primary` / `10s` | Lease key and TTL when `-controller-lease-dir` is set |
 
-Signals: `SIGUSR1` dumps `rf3-diagnostics.json`; `SIGHUP` reloads prepared
-groups (retaining all `RuntimeOps`); `SIGINT`/`SIGTERM` stop cleanly.
+Signals: `SIGUSR1` dumps `rf3-diagnostics.json`; `SIGINT`/`SIGTERM` stop
+cleanly. `SIGHUP` reloads TLS credentials from the manifest's certificate, key,
+and roots paths in `serve-node` and `serve-rf3` (and from
+`--tls-certificate`/`--tls-key`/`--tls-roots` in `vibedb-gateway serve`), and
+with `-reload-prepared-groups` also appends prepared groups (retaining all
+`RuntimeOps`); the two reloads succeed or fail independently.
+
+A credential reload loads and validates every file before applying anything.
+A missing or corrupt file, an untrusted chain, or a leaf for a different key
+is refused with one stderr line and the running credentials stay in force. On
+success, new handshakes present the new certificate and trust the new roots;
+established connections continue. Because the roots file is reloaded, a CA
+can be rolled with overlap: add the new CA to every roots bundle and `SIGHUP`,
+reissue leaves from the new CA with `--reuse-key` and `SIGHUP`, then remove
+the old CA and `SIGHUP`.
 
 ## `vibedb-gateway`
 

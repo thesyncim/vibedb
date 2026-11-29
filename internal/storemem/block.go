@@ -3,6 +3,21 @@
 // metadata has no file-descriptor, durability, or completion-queue semantics.
 package storemem
 
+import "sync/atomic"
+
+// mappedBytes is the process-wide live byte total of anonymous mappings owned
+// by Blocks. Heap-fallback platforms never change it.
+var mappedBytes atomic.Int64
+
+// MappedBytes returns the live bytes of anonymous memory currently mapped by
+// Blocks outside the Go heap: the sum of capacities of every successful
+// allocation not yet successfully released. It is a single atomic load and
+// is zero on platforms where Blocks live on the Go heap. Mapped bytes are an
+// upper bound on resident bytes: untouched pages are reserved, not resident.
+func MappedBytes() uint64 {
+	return uint64(max(mappedBytes.Load(), 0))
+}
+
 // Block is a fixed-size byte region. Bytes returns its complete mutable view;
 // callers must not retain that view after Close. A Block is not safe for
 // concurrent Close and use.

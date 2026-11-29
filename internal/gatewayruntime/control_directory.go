@@ -651,6 +651,48 @@ func (runtime *Runtime) applyLiveControlDirectoryProjection(
 	return nil
 }
 
+func isRetryableControlDirectoryApplyError(err error) bool {
+	return errors.Is(err, serviceauthz.ErrServiceDirectoryStale) ||
+		(errors.Is(err, gateway.ErrScalingRevision) && !errors.Is(err, gateway.ErrScalingIdentity))
+}
+
+func (runtime *Runtime) applyOrRefreshLiveControlDirectoryProjection(
+	ctx context.Context, initial liveControlDirectoryProjection,
+) (liveControlDirectoryProjection, error) {
+	projection := initial
+	var (
+		previousDigest [32]byte
+		hasPrevious    bool
+		lastApplyErr   error
+	)
+	const maxApplyAttempts = 3
+	for attempt := 0; attempt < maxApplyAttempts; attempt++ {
+		if attempt > 0 {
+			var readErr error
+			projection, readErr = runtime.readLiveControlDirectoryProjection(ctx)
+			if readErr != nil {
+				return liveControlDirectoryProjection{}, fmt.Errorf("read live control directory: %w", readErr)
+			}
+			if hasPrevious && projection.fullCut.Valid() && projection.fullCut.Digest() == previousDigest {
+				return liveControlDirectoryProjection{}, lastApplyErr
+			}
+		}
+		applyErr := runtime.applyLiveControlDirectoryProjection(ctx, projection)
+		if applyErr == nil {
+			return projection, nil
+		}
+		lastApplyErr = applyErr
+		if !isRetryableControlDirectoryApplyError(applyErr) || attempt+1 == maxApplyAttempts {
+			return liveControlDirectoryProjection{}, applyErr
+		}
+		if projection.fullCut.Valid() {
+			previousDigest = projection.fullCut.Digest()
+			hasPrevious = true
+		}
+	}
+	return liveControlDirectoryProjection{}, lastApplyErr
+}
+
 // refreshLiveControlDirectory synchronously publishes the latest catalog and
 // service-directory projections. Online table provisioning uses this fence
 // before reporting CREATE success so an immediately following topology DDL
@@ -664,11 +706,12 @@ func (runtime *Runtime) refreshLiveControlDirectory(ctx context.Context) (err er
 		return err
 	}
 	defer func() { ticket.release(err) }()
-	projection, err := runtime.readLiveControlDirectoryProjection(ctx)
-	if err != nil {
-		return fmt.Errorf("read live control directory: %w", err)
+	initial, readErr := runtime.readLiveControlDirectoryProjection(ctx)
+	if readErr != nil {
+		return fmt.Errorf("read live control directory: %w", readErr)
 	}
-	if err := runtime.applyLiveControlDirectoryProjection(ctx, projection); err != nil {
+	projection, err := runtime.applyOrRefreshLiveControlDirectoryProjection(ctx, initial)
+	if err != nil {
 		return err
 	}
 	if projection.fullCut.Valid() {
@@ -688,10 +731,11 @@ func (runtime *Runtime) refreshLiveControlDirectory(ctx context.Context) (err er
 		// that happens to return to this digest must still complete a fresh
 		// receiver barrier.
 		runtime.publishedFrontendDrainCutValid = false
-		if err := runtime.publishCanonicalFrontendDrainCut(ctx, nodeCut, projection.fullCut, projection.catalog); err != nil {
+		publishedDigest, err := runtime.publishCanonicalFrontendDrainCut(ctx, nodeCut, projection.fullCut, projection.catalog)
+		if err != nil {
 			return fmt.Errorf("publish canonical frontend drain cut: %w", err)
 		}
-		runtime.publishedFrontendDrainCutDigest = digest
+		runtime.publishedFrontendDrainCutDigest = publishedDigest
 		runtime.publishedFrontendDrainCutValid = true
 	} else {
 		runtime.publishedFrontendDrainCutValid = false

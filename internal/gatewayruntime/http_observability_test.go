@@ -158,6 +158,7 @@ func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 		ResourceGuard: func() resourceguard.Snapshot {
 			return resourceguard.Snapshot{
 				MemoryBytes:      512 << 20,
+				MemorySource:     resourceguard.MemorySourceResidentAnon,
 				MaxMemoryBytes:   1 << 30,
 				FreeDiskBytes:    10 << 30,
 				MinFreeDiskBytes: 2 << 30,
@@ -176,6 +177,7 @@ func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 	rgBody := rec.Body.String()
 	for _, want := range []string{
 		`vibedb_resource_memory_bytes 536870912`,
+		`vibedb_resource_memory_sample_source{source="rss_anon"} 1`,
 		`vibedb_resource_memory_limit_bytes 1073741824`,
 		`vibedb_resource_disk_free_bytes 10737418240`,
 		`vibedb_resource_disk_min_free_bytes 2147483648`,
@@ -186,6 +188,23 @@ func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 	} {
 		if !strings.Contains(rgBody, want) {
 			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, rgBody)
+		}
+	}
+	// Process descriptor and off-heap gauges are sampled on every scrape,
+	// independent of whether a guard is configured.
+	rec = httptest.NewRecorder()
+	NewObservabilityHandler(ObservabilitySource{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	processBody := rec.Body.String()
+	processGauges := []string{"vibedb_resource_offheap_mapped_bytes "}
+	if _, ok := resourceguard.OpenFDCount(); ok {
+		processGauges = append(processGauges, "vibedb_process_open_fds ")
+	}
+	if _, ok := resourceguard.FDSoftLimit(); ok {
+		processGauges = append(processGauges, "vibedb_process_fd_limit ")
+	}
+	for _, want := range processGauges {
+		if !strings.Contains(processBody, want) {
+			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, processBody)
 		}
 	}
 
