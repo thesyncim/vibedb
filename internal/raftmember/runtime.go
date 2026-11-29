@@ -1567,6 +1567,16 @@ func (runtime *Runtime) refreshLeaderTransfer() {
 // StepMessage admits one ordinary, non-snapshot peer message. The message is
 // detached by raftmodel.Node before this method returns.
 func (runtime *Runtime) StepMessage(message *pb.Message) error {
+	return runtime.stepMessage(message, false)
+}
+
+// StepOwnedMessage admits one already-detached ordinary, non-snapshot peer
+// message without cloning it. The caller must not retain or mutate message.
+func (runtime *Runtime) StepOwnedMessage(message *pb.Message) error {
+	return runtime.stepMessage(message, true)
+}
+
+func (runtime *Runtime) stepMessage(message *pb.Message, owned bool) error {
 	if err := runtime.requireEmptyInputWindow(); err != nil {
 		return err
 	}
@@ -1582,7 +1592,12 @@ func (runtime *Runtime) StepMessage(message *pb.Message) error {
 		}
 		return err
 	}
-	err := runtime.node.Step(message)
+	var err error
+	if owned {
+		err = runtime.node.StepOwned(message)
+	} else {
+		err = runtime.node.Step(message)
+	}
 	runtime.refreshAuthority()
 	if err == nil {
 		runtime.tracePeerStage("receive", message)
@@ -1878,14 +1893,14 @@ func deterministicPersistFailure(err error) bool {
 
 // CloneOrdinaryMessage validates a bounded flat ordinary-message graph and
 // returns an owned clone plus its encoded byte size. Structural rejection runs
-// before proto.Size or proto.Clone, so recursive Responses graphs and aliased
-// oversized entry payloads cannot amplify work at this boundary.
+// before sizing or cloning, so recursive Responses graphs and aliased oversized
+// entry payloads cannot amplify work at this boundary.
 func CloneOrdinaryMessage(message *pb.Message) (*pb.Message, int, error) {
 	size, err := MeasureOrdinaryMessage(message)
 	if err != nil {
 		return nil, 0, err
 	}
-	return proto.Clone(message).(*pb.Message), size, nil
+	return raftmodel.CloneMessage(message), size, nil
 }
 
 // MeasureOrdinaryMessage validates the same bounded flat graph accepted by

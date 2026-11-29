@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/confchange"
@@ -1160,8 +1159,18 @@ func (n *Node) AdvanceReady() error {
 }
 
 // Step applies one received Raft message within the bounded uncaptured-Ready
-// input window.
+// input window, detaching message before handing it to RawNode.
 func (n *Node) Step(message *pb.Message) error {
+	return n.stepMessage(message, true)
+}
+
+// StepOwned applies one already-detached received Raft message without cloning
+// it. The caller must not retain or mutate message after calling StepOwned.
+func (n *Node) StepOwned(message *pb.Message) error {
+	return n.stepMessage(message, false)
+}
+
+func (n *Node) stepMessage(message *pb.Message, clone bool) error {
 	units := 1
 	if message != nil && len(message.GetEntries()) > units {
 		units = len(message.GetEntries())
@@ -1182,10 +1191,14 @@ func (n *Node) Step(message *pb.Message) error {
 			return err
 		}
 	}
-	// RawNode may retain entry, snapshot, or ReadIndex protobuf backing beyond
-	// Step. The transport owns its message and is free to recycle it as soon as
-	// this call returns, so the integration boundary must detach the full graph.
-	err := n.raw.Step(proto.Clone(message).(*pb.Message))
+	stepped := message
+	if clone {
+		// RawNode may retain entry, snapshot, or ReadIndex protobuf backing beyond
+		// Step. The transport owns its message and is free to recycle it as soon as
+		// this call returns, so the integration boundary must detach the full graph.
+		stepped = CloneMessage(message)
+	}
+	err := n.raw.Step(stepped)
 	n.observeCommitAdvancement()
 	if err == nil {
 		n.recordProtocolInput(units, inputBytes)
@@ -1781,22 +1794,46 @@ func ValidateConfState(state *pb.ConfState, lastIndex uint64) error {
 		return errors.New("ConfState has no incoming voter")
 	}
 	memberCount := 0
-	memberSets := [][]uint64{
-		state.GetVoters(), state.GetVotersOutgoing(), state.GetLearners(), state.GetLearnersNext(),
-	}
+	voters := state.GetVoters()
+	votersOutgoing := state.GetVotersOutgoing()
+	learners := state.GetLearners()
+	learnersNext := state.GetLearnersNext()
+	memberSets := [4][]uint64{voters, votersOutgoing, learners, learnersNext}
 	for _, members := range memberSets {
-		if !slices.IsSorted(members) {
-			return errors.New("ConfState member lists are not canonically sorted")
-		}
 		if len(members) > MaxConfStateMembers-memberCount {
 			return fmt.Errorf("%w: ConfState members exceed %d", ErrAdmissionBound, MaxConfStateMembers)
 		}
 		memberCount += len(members)
-		for _, id := range members {
+		for i, id := range members {
 			if id == raft.None || raft.IsLocalMsgTarget(id) {
 				return errors.New("ConfState has invalid member ID")
 			}
+			if i > 0 {
+				if id < members[i-1] {
+					return errors.New("ConfState member lists are not canonically sorted")
+				}
+				if id == members[i-1] {
+					return errors.New("noncanonical ConfState: duplicate member ID")
+				}
+			}
 		}
+	}
+	// Zero-alloc fast path for non-joint ConfStates: voters and learners are
+	// already verified non-empty (voters), valid IDs, strictly ascending, and
+	// within MaxConfStateMembers. They form a valid canonical ProgressTracker
+	// configuration iff they are disjoint.
+	if len(votersOutgoing) == 0 && len(learnersNext) == 0 {
+		for vi, li := 0, 0; vi < len(voters) && li < len(learners); {
+			if voters[vi] == learners[li] {
+				return errors.New("restore ConfState: member is both voter and learner")
+			}
+			if voters[vi] < learners[li] {
+				vi++
+			} else {
+				li++
+			}
+		}
+		return nil
 	}
 	progress := tracker.MakeProgressTracker(MaxInflightMsgs, MaxInflightBytes)
 	config, members, err := confchange.Restore(confchange.Changer{

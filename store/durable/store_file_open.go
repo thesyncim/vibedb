@@ -40,9 +40,10 @@ type collectionOpenConfig struct {
 	// is repaired into both mutable root slots before bootstrap discovers page
 	// geometry or exposes allocator state, so ordinary root selection cannot
 	// combine a member's ahead root with the selected group cut.
-	exactRoot          *storeio.InlineSuperblock
-	exactRootStoreID   [16]byte
-	exactRecoveryFloor uint64
+	exactRoot           *storeio.InlineSuperblock
+	exactRootStoreID    [16]byte
+	exactRecoveryFloor  uint64
+	skipRecoveryJournal bool
 }
 
 // Create initializes an empty durable collection in file and fences its first
@@ -318,7 +319,7 @@ func openCollection(
 	// collection is reachable. A non-zero JournalID is authoritative regardless of
 	// the caller's option: the store may have acknowledged mutations only the
 	// journal records, so a missing or mismatched file fails closed here.
-	if root.JournalID != ([16]byte{}) {
+	if root.JournalID != ([16]byte{}) && !cfg.skipRecoveryJournal {
 		// A journaled root reopens only on a lane that consults the journal:
 		// buffered-visible (its opt-in) or the synchronous lane (where the journal
 		// is how sync acknowledges). Async-visible has no journal lane, so it must

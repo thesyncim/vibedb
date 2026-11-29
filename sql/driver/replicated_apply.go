@@ -74,6 +74,10 @@ type ReplicatedApplyOptions struct {
 	RetryWindow uint16
 	TxnLimits   durable.TxnLimits
 	Placement   ReplicatedPlacementProfile
+	// WALBacked activates Wave C exact-root-vector checkpoints (no per-member
+	// .rjournal redo writes or txn.vtm decision logging) when an external
+	// authoritative Raft WAL guarantees durability and replay.
+	WALBacked bool
 	// RequestLedgerCapacityBytes is the exact resident-plus-future byte budget
 	// for a dedicated request-ledger group. All request-ledger fields must be
 	// zero to keep the ordinary data-group path disabled.
@@ -682,12 +686,20 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 		return nil, identity, err
 	}
 	if core.checkpointGroup == nil {
+		cgOpts := durable.CheckpointGroupOptions{
+			CheckpointEvery:       replicatedCheckpointEvery,
+			BufferedJournalWrites: true,
+			OverlaySlotGeometry:   true,
+		}
+		if options.WALBacked {
+			cgOpts = durable.CheckpointGroupOptions{
+				WALBacked:              true,
+				WALBackedAdoptExisting: true,
+				OverlaySlotGeometry:    true,
+			}
+		}
 		core.checkpointGroup, err = durable.NewCheckpointGroup(
-			core.txnLog, groupMembers, durable.CheckpointGroupOptions{
-				CheckpointEvery:       replicatedCheckpointEvery,
-				BufferedJournalWrites: true,
-				OverlaySlotGeometry:   true,
-			},
+			core.txnLog, groupMembers, cgOpts,
 		)
 		if err != nil {
 			return nil, identity, fmt.Errorf(

@@ -155,6 +155,12 @@ type CheckpointGroupOptions struct {
 	// Raft's NodeStore WAL) to replay committed entries after the last durable
 	// exact-root-vector checkpoint (checkpoint.roots).
 	WALBacked bool
+	// WALBackedAdoptExisting permits NewCheckpointGroup(WALBacked: true) to
+	// adopt primary-layout collections that were originally opened with a
+	// recovery journal (detaching and truncating their .rjournal sidecars) and
+	// an unused freshly-minted txn.vtm marker. Direct callers using fresh
+	// journal-less buffered collections leave this false.
+	WALBackedAdoptExisting bool
 	// WALBackedGroupID and WALBackedLineage optionally bind the exact-root
 	// vector's group and lineage identity when WALBacked is true. Zero values
 	// mint fresh random 32-byte identities on creation.
@@ -448,6 +454,20 @@ func (workspace *checkpointGroupBatchWorkspace) prepare(
 	} else {
 		workspace.batches = workspace.batches[:len(members)]
 	}
+	type smallBatchHandles struct {
+		db      DatabaseBatch
+		handles [4]WriteBatch
+	}
+	var database *DatabaseBatch
+	var handleSlice []WriteBatch
+	if len(members) <= 4 {
+		slab := new(smallBatchHandles)
+		database = &slab.db
+		handleSlice = slab.handles[:len(members)]
+	} else {
+		database = &DatabaseBatch{}
+		handleSlice = make([]WriteBatch, len(members))
+	}
 	for index, member := range members {
 		backing := &workspace.writeBackings[index]
 		backing.collection = member.Collection
@@ -457,15 +477,15 @@ func (workspace *checkpointGroupBatchWorkspace) prepare(
 		}
 		backing.ensurePositionCapacity(hint)
 		backing.reset()
-		write := newWriteBatchHandle(backing)
+		write := &handleSlice[index]
+		write.writeBatchWorkspace = backing
+		backing.owner = write
 		workspace.batches[index] = write
 		workspace.byName[member.Name] = write
 	}
-	database := &DatabaseBatch{
-		byName:  workspace.byName,
-		members: members,
-		batches: workspace.batches,
-	}
+	database.byName = workspace.byName
+	database.members = members
+	database.batches = workspace.batches
 	database.owner = database
 	workspace.database = database
 	workspace.dirty = workspace.dirty[:0]
@@ -1089,11 +1109,14 @@ func validateCheckpointGroupDirectoryMembership(
 	log *TxnLog, members []checkpointGroupMember,
 ) error {
 	allowed := make(map[string]struct{}, len(members)*2)
+	optional := make(map[string]struct{}, len(members))
 	for _, member := range members {
 		primary := filepath.Base(member.collection.file.Name())
 		allowed[primary] = struct{}{}
 		if member.collection.journalEnabled() {
 			allowed[filepath.Base(RecoveryJournalPath(member.collection.file.Name()))] = struct{}{}
+		} else if member.journalID != ([16]byte{}) || member.collection.options.SealedRecoveryJournalBytes != 0 {
+			optional[filepath.Base(RecoveryJournalPath(member.collection.file.Name()))] = struct{}{}
 		}
 	}
 	entries, err := fs.ReadDir(log.root.FS(), ".")
@@ -1112,6 +1135,16 @@ func validateCheckpointGroupDirectoryMembership(
 				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnCollection, name)
 			}
 			seen[name] = struct{}{}
+			continue
+		}
+		if _, ok := optional[name]; ok {
+			info, infoErr := entry.Info()
+			if infoErr != nil {
+				return infoErr
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: checkpoint member entry %q is not regular", ErrTxnCollection, name)
+			}
 			continue
 		}
 		lower := strings.ToLower(name)
@@ -1309,7 +1342,13 @@ func (g *CheckpointGroup) Owns(members []NamedCollection) bool {
 	if g == nil {
 		return false
 	}
-	ordered, err := checkpointGroupMembersForMode(members, g.walBacked)
+	var ordered []checkpointGroupMember
+	var err error
+	if g.walBacked && g.opts.WALBackedAdoptExisting {
+		ordered, err = checkpointGroupMembersForWALBackedAdopt(members)
+	} else {
+		ordered, err = checkpointGroupMembersForMode(members, g.walBacked)
+	}
 	if err != nil || len(ordered) != len(g.members) {
 		return false
 	}
@@ -1421,6 +1460,21 @@ func (g *CheckpointGroup) qualifyLog(log *TxnLog) error {
 	defer g.mu.Unlock()
 	log.commitMu.Lock()
 	defer log.commitMu.Unlock()
+	if g.walBacked {
+		if g.log != log || log.checkpointGroup != g || g.rootVectorCheckpoint == nil {
+			return ErrCheckpointGroupOwned
+		}
+		if err := g.checkUsableLocked(); err != nil {
+			return err
+		}
+		if err := log.verifyRootDirectoryLocked(); err != nil {
+			return err
+		}
+		if err := log.validateCollectionsLocked(g.namedMembers); err != nil {
+			return err
+		}
+		return validateCheckpointGroupDirectoryMembership(log, g.members)
+	}
 	if g == nil || log == nil || g.log != log || log.checkpointGroup != g ||
 		g.file == nil || g.fileInfo == nil || log.marker == nil {
 		return ErrCheckpointGroupOwned
@@ -1938,11 +1992,11 @@ func (g *CheckpointGroup) commitTransitionLocked(
 	if log.checkpointGroup != g {
 		return ErrCheckpointGroupOwned
 	}
-	if err := log.validateCollectionsLocked(g.namedMembers); err != nil {
-		return err
-	}
 	if log.poison != nil {
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, log.poison)
+	}
+	if log.root == nil || log.rootInfo == nil {
+		return fmt.Errorf("vibedb: transaction log directory is not open")
 	}
 	if log.marker == nil || log.marker.Header().MarkerID != g.markerID ||
 		log.marker.Header().Epoch != g.markerEpoch {
@@ -1976,6 +2030,9 @@ func (g *CheckpointGroup) commitTransitionLocked(
 		c := order[i].Collection
 		if c.checkpointGroup.Load() != g || c.closed {
 			return ErrCheckpointGroupOwned
+		}
+		if failure := c.PersistenceError(); failure != nil {
+			return fmt.Errorf("vibedb: collection %q persistence: %w", order[i].Name, failure)
 		}
 	}
 	if err := canonicalizePrimaryTransactionBatches(dirty, byName, limits); err != nil {
@@ -2342,7 +2399,7 @@ func (g *CheckpointGroup) SealRetentionFloor(
 		return CheckpointRetentionWitness{}, err
 	}
 	if g.walBacked {
-		return CheckpointRetentionWitness{}, ErrCheckpointRetentionWitness
+		return g.sealWALBackedRetentionFloorLocked(applied)
 	}
 	if applied == 0 || applied == math.MaxUint64 || applied != g.applied {
 		return CheckpointRetentionWitness{}, ErrCheckpointGroupSequence
@@ -2473,7 +2530,7 @@ func (g *CheckpointGroup) ValidateRetentionWitness(
 		return err
 	}
 	if g.walBacked {
-		return ErrCheckpointRetentionWitness
+		return g.validateWALBackedRetentionWitnessLocked(witness)
 	}
 	if !validCheckpointRetentionWitness(witness) {
 		return ErrCheckpointRetentionWitness

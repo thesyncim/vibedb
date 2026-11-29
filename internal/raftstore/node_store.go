@@ -2798,8 +2798,7 @@ func (s *NodeStore) readEntry(group uint64, loc seglog.EntryLocation) (*pb.Entry
 
 func (s *NodeStore) readEntryWithWorkspace(ws *nodeReadWorkspace, loc seglog.EntryLocation) (*pb.Entry, error) {
 	if loc.Bytes == 0 {
-		index, term, entryType := loc.Index, loc.Term, loc.Type
-		return &pb.Entry{Index: &index, Term: &term, Type: &entryType}, nil
+		return newEntrySlab(loc.Term, loc.Index, loc.Type, nil), nil
 	}
 	if !ws.cacheValid || ws.cachedSegment != loc.SegmentID || ws.cachedOffset != loc.Offset || ws.cachedBatch != loc.BatchID || ws.cachedExtent != loc.ExtentID {
 		if err := s.engine.PrepareSegment(loc.SegmentID); err != nil {
@@ -2843,8 +2842,7 @@ func (s *NodeStore) readEntryWithWorkspace(ws *nodeReadWorkspace, loc seglog.Ent
 	if err != nil {
 		return nil, err
 	}
-	term, index, entryType := loc.Term, loc.Index, loc.Type
-	return &pb.Entry{Term: &term, Index: &index, Type: &entryType, Data: data}, nil
+	return newEntrySlab(loc.Term, loc.Index, loc.Type, data), nil
 }
 
 func (s *NodeStore) loadCheckpoint(group uint64, cp seglog.Checkpoint) (*pb.Snapshot, error) {

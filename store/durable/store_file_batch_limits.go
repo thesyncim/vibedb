@@ -109,5 +109,5 @@ func (c *Collection) HasIndexes() bool {
 // this to refuse volatile or deferred-acknowledgement handles before a
 // committed entry can reach apply.
 func (c *Collection) HasSynchronousDurability() bool {
-	return c != nil && c.options.Durability == DurabilitySync
+	return c != nil && (c.options.Durability == DurabilitySync || c.HasWALBackedCheckpointGroup())
 }

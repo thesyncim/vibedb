@@ -22,7 +22,6 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -904,7 +903,7 @@ func (host *Host) EnqueueMessage(key raftmember.GroupKey, message *pb.Message) e
 	if err := host.admitInput(group, int64(size)); err != nil {
 		return err
 	}
-	owned := proto.Clone(message).(*pb.Message)
+	owned := raftmodel.CloneMessage(message)
 	host.enqueueOwnedMessage(group, owned, size)
 	return nil
 }
@@ -2375,7 +2374,12 @@ func (host *Host) runInputBounded(
 				}
 				return progress, true, nil
 			}
-			stepErr := group.runtime.StepMessage(item.message)
+			var stepErr error
+			if ownedStepper, ok := group.runtime.(interface{ StepOwnedMessage(*pb.Message) error }); ok {
+				stepErr = ownedStepper.StepOwnedMessage(item.message)
+			} else {
+				stepErr = group.runtime.StepMessage(item.message)
+			}
 			if errors.Is(stepErr, raftmember.ErrAuthorityElectionBlocked) {
 				// A voter promise intentionally refuses election-bearing
 				// messages. The refusal is a benign protocol drop; returning it

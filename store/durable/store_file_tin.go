@@ -1,15 +1,17 @@
 package durable
 
 import (
+	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Generation-pinned full-text builds for durable collections.
@@ -311,19 +313,62 @@ func tinDefSpecsEqual(a, b []tinDefSpec) bool {
 	return true
 }
 
+type tinRowParser struct {
+	entries []vibejson.IndexEntry
+	textBuf []byte
+}
+
+func (p *tinRowParser) parse(value []byte) (vibejson.Index, error) {
+	if cap(p.entries) < 64 {
+		p.entries = make([]vibejson.IndexEntry, 64)
+	}
+	idx, err := vibejson.BuildIndex(value, p.entries[:cap(p.entries)])
+	if errors.Is(err, document.ErrIndexFull) {
+		need, reqErr := vibejson.RequiredIndexEntries(value)
+		if reqErr != nil {
+			return vibejson.Index{}, reqErr
+		}
+		p.entries = make([]vibejson.IndexEntry, need)
+		idx, err = vibejson.BuildIndex(value, p.entries)
+	}
+	return idx, err
+}
+
+func (p *tinRowParser) nodeText(node vibejson.Node) (string, bool) {
+	if raw, ok := node.StringBytes(); ok {
+		return byteview.String(raw), true
+	}
+	var ok bool
+	p.textBuf, ok = node.AppendText(p.textBuf[:0])
+	if !ok {
+		return "", false
+	}
+	return byteview.String(p.textBuf), true
+}
+
 // buildTinSnapshot scans every live document of the snapshot's generation,
 // indexing string values found at each declared tin path. Non-string values
-// are skipped: tin indexes text. Keys and spellings are copied: range
-// buffers are transient, while the build outlives the scan.
+// are skipped: tin indexes text. Keys are packed into contiguous slabs so
+// range buffers can be reused while the build outlives the scan.
 func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, error) {
 	build := &tinSnapshotBuild{
 		generation: snap.Generation(),
 		indexes:    make(map[string]*tin.Index, len(paths)),
 		paths:      paths,
 	}
-	for _, path := range paths {
-		build.indexes[path.name] = tin.NewIndex()
+	idxSlice := make([]*tin.Index, len(paths))
+	for i, path := range paths {
+		ix := tin.NewIndex()
+		build.indexes[path.name] = ix
+		idxSlice[i] = ix
 	}
+	if len(paths) > 0 {
+		if n := snap.Len(); n > 0 {
+			build.keys = make([][]byte, 0, n)
+		}
+	}
+	var parser tinRowParser
+	var keyArena []byte
 	ordinal := uint64(0)
 	err := snap.RangeRaw(func(key, value []byte) error {
 		docID := tin.DocID(ordinal)
@@ -331,12 +376,22 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 		if len(paths) == 0 {
 			return nil
 		}
-		build.keys = append(build.keys, append([]byte(nil), key...))
-		doc, err := vibejson.Parse(value)
+		if len(key) == 0 {
+			build.keys = append(build.keys, nil)
+		} else {
+			if cap(keyArena)-len(keyArena) < len(key) {
+				slabSize := max(4096, len(key))
+				keyArena = make([]byte, 0, slabSize)
+			}
+			start := len(keyArena)
+			keyArena = append(keyArena, key...)
+			build.keys = append(build.keys, keyArena[start:len(keyArena):len(keyArena)])
+		}
+		doc, err := parser.parse(value)
 		if err != nil {
 			return fmt.Errorf("vibedb: tin build parses document: %v", err)
 		}
-		for _, path := range paths {
+		for i, path := range paths {
 			cell, found, err := doc.PointerCompiled(path.pointer)
 			if err != nil {
 				return fmt.Errorf(
@@ -347,11 +402,11 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 			if !found {
 				continue
 			}
-			text, ok := cell.Text()
+			text, ok := parser.nodeText(cell)
 			if !ok {
 				continue
 			}
-			build.indexes[path.name].Add(docID, strings.Clone(text))
+			idxSlice[i].Add(docID, text)
 		}
 		return nil
 	})
@@ -559,24 +614,29 @@ func buildTinSnapshotIncremental(
 	}
 
 	// Phase 3: upsert every live row from the changed leaves.
+	idxSlice := make([]*tin.Index, len(paths))
+	for i, path := range paths {
+		idxSlice[i] = indexes[path.name]
+	}
+	var parser tinRowParser
 	for _, row := range updatedRows {
-		ks := string(row.key)
+		ks := byteview.String(row.key)
 		ord, existed := keyToOrdinal[ks]
 		if !existed {
 			ord = uint64(len(keys))
 			keys = append(keys, row.key)
 			slots = append(slots, row.slot)
-			keyToOrdinal[ks] = ord
+			keyToOrdinal[string(row.key)] = ord
 			liveRows++
 		} else {
 			slots[ord] = row.slot
 		}
-		doc, err := vibejson.Parse(row.value)
+		doc, err := parser.parse(row.value)
 		if err != nil {
 			return nil, false, fmt.Errorf("vibedb: tin build parses document: %v", err)
 		}
 		docID := tin.DocID(ord)
-		for _, path := range paths {
+		for i, path := range paths {
 			cell, found, err := doc.PointerCompiled(path.pointer)
 			if err != nil {
 				return nil, false, fmt.Errorf(
@@ -585,13 +645,13 @@ func buildTinSnapshotIncremental(
 				)
 			}
 			if found {
-				if text, ok := cell.Text(); ok {
-					indexes[path.name].Add(docID, strings.Clone(text))
+				if text, ok := parser.nodeText(cell); ok {
+					idxSlice[i].Add(docID, text)
 					continue
 				}
 			}
 			if existed {
-				indexes[path.name].Remove(docID)
+				idxSlice[i].Remove(docID)
 			}
 		}
 	}

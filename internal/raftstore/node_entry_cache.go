@@ -74,14 +74,38 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 		count++
 	}
 	// No allocation until the whole selected prefix is proven resident. Payloads
-	// and scalar pointers are detached before the publication lock is released.
-	result := make([]*pb.Entry, 0, count)
+	// and scalar pointers are detached into contiguous slabs before releasing
+	// the publication lock.
+	if count == 0 {
+		return []*pb.Entry{}, true, nil
+	}
+	totalPayload := 0
 	for index := lo; index < lo+uint64(count); index++ {
-		cached := cut.terms[index%nodeRecentTerms]
-		offset := (cached.payloadGeneration % nodeEntryCacheSlots) * nodeEntryCacheSlotBytes
-		data := append([]byte(nil), s.entryCacheArena[offset:offset+uint64(cached.payloadBytes)]...)
-		term, entryIndex, kind := cached.term, cached.index, cached.kind
-		result = append(result, &pb.Entry{Term: &term, Index: &entryIndex, Type: &kind, Data: data})
+		totalPayload += int(cut.terms[index%nodeRecentTerms].payloadBytes)
+	}
+	var payloadArena []byte
+	if totalPayload > 0 {
+		payloadArena = make([]byte, totalPayload)
+	}
+	slabs := make([]entrySlab, count)
+	result := make([]*pb.Entry, count)
+	off := 0
+	for i := 0; i < count; i++ {
+		cached := cut.terms[(lo+uint64(i))%nodeRecentTerms]
+		slab := &slabs[i]
+		slab.term = cached.term
+		slab.index = cached.index
+		slab.entryType = cached.kind
+		slab.entry.Term = &slab.term
+		slab.entry.Index = &slab.index
+		slab.entry.Type = &slab.entryType
+		if cached.payloadBytes > 0 {
+			offset := (cached.payloadGeneration % nodeEntryCacheSlots) * nodeEntryCacheSlotBytes
+			n := copy(payloadArena[off:off+int(cached.payloadBytes)], s.entryCacheArena[offset:offset+uint64(cached.payloadBytes)])
+			slab.entry.Data = payloadArena[off : off+n : off+n]
+			off += n
+		}
+		result[i] = &slab.entry
 	}
 	return result, true, nil
 }

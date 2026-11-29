@@ -6,10 +6,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	pb "go.etcd.io/raft/v3/raftpb"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -116,14 +118,56 @@ type State struct {
 // unchanged. Input strings must not overlap the writable append region in
 // dst's current backing array; such aliases are rejected before dst is
 // modified. Aliases into an old backing array are safe when append relocates.
+func appendConfStateDeterministic(dst []byte, cs *pb.ConfState) []byte {
+	for _, v := range cs.Voters {
+		dst = protowire.AppendTag(dst, 1, protowire.VarintType)
+		dst = protowire.AppendVarint(dst, v)
+	}
+	for _, v := range cs.Learners {
+		dst = protowire.AppendTag(dst, 2, protowire.VarintType)
+		dst = protowire.AppendVarint(dst, v)
+	}
+	for _, v := range cs.VotersOutgoing {
+		dst = protowire.AppendTag(dst, 3, protowire.VarintType)
+		dst = protowire.AppendVarint(dst, v)
+	}
+	for _, v := range cs.LearnersNext {
+		dst = protowire.AppendTag(dst, 4, protowire.VarintType)
+		dst = protowire.AppendVarint(dst, v)
+	}
+	if cs.AutoLeave != nil {
+		dst = protowire.AppendTag(dst, 5, protowire.VarintType)
+		dst = protowire.AppendVarint(dst, protowire.EncodeBool(*cs.AutoLeave))
+	}
+	return dst
+}
+
+func sizeConfState(cs *pb.ConfState) int {
+	n := 0
+	for _, v := range cs.Voters {
+		n += 1 + protowire.SizeVarint(v)
+	}
+	for _, v := range cs.Learners {
+		n += 1 + protowire.SizeVarint(v)
+	}
+	for _, v := range cs.VotersOutgoing {
+		n += 1 + protowire.SizeVarint(v)
+	}
+	for _, v := range cs.LearnersNext {
+		n += 1 + protowire.SizeVarint(v)
+	}
+	if cs.AutoLeave != nil {
+		n += 2
+	}
+	return n
+}
+
 func AppendState(dst []byte, state State) ([]byte, error) {
 	if err := validateState(state); err != nil {
 		return dst, err
 	}
-	conf, err := proto.MarshalOptions{Deterministic: true}.Marshal(state.ConfState)
-	if err != nil {
-		return dst, fmt.Errorf("%w: encode ConfState: %v", ErrStateCorrupt, err)
-	}
+	var confStack [256]byte
+	conf := appendConfStateDeterministic(confStack[:0], state.ConfState)
 	return appendStateWithConf(dst, state, conf)
 }
 
@@ -133,7 +177,7 @@ func AppendState(dst []byte, state State) ([]byte, error) {
 // batch adds no new correctness proof. The caller supplies the deterministic
 // encoding and this function still enforces exact envelope geometry/aliasing.
 func appendStateWithConf(dst []byte, state State, conf []byte) ([]byte, error) {
-	if state.ConfState == nil || len(conf) != proto.Size(state.ConfState) {
+	if state.ConfState == nil || len(conf) != sizeConfState(state.ConfState) {
 		return dst, ErrStateCorrupt
 	}
 	headerBytes := stateEncodingHeader(state)
@@ -147,7 +191,9 @@ func appendStateWithConf(dst []byte, state State, conf []byte) ([]byte, error) {
 		return dst, ErrCodecAlias
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, total)...)
+	dst = slices.Grow(dst, total)
+	dst = dst[:start+total]
+	clear(dst[start:])
 	frame := dst[start:]
 	copy(frame[0:8], stateMagic[:])
 	binary.LittleEndian.PutUint16(frame[8:10], stateCodecFormat)
@@ -489,15 +535,12 @@ func allZero(src []byte) bool {
 }
 
 func cloneConfState(state *pb.ConfState) *pb.ConfState {
-	if state == nil {
-		return nil
-	}
-	return proto.Clone(state).(*pb.ConfState)
+	return raftmodel.CloneConfState(state)
 }
 
 func equalStatePublication(state State, applied uint64, digest [32]byte, conf *pb.ConfState, version uint64) bool {
 	return state.Applied == applied && state.DataChainDigest == digest &&
-		state.ReplicaSetVersion == version && proto.Equal(state.ConfState, conf)
+		state.ReplicaSetVersion == version && raftmodel.EqualConfState(state.ConfState, conf)
 }
 
 func cloneState(state State) State {
@@ -538,7 +581,7 @@ func equalState(left, right State) bool {
 		left.HistoricalFenceCount == right.HistoricalFenceCount &&
 		left.HistoricalFenceSlots == right.HistoricalFenceSlots &&
 		left.UnfencedSessionSlots == right.UnfencedSessionSlots &&
-		proto.Equal(left.ConfState, right.ConfState)
+		raftmodel.EqualConfState(left.ConfState, right.ConfState)
 }
 
 func stateHasFence(state State) bool {

@@ -553,6 +553,7 @@ func (installer *coldRF3Installer) InstallPublishedLearner(
 func replicatedApplyOptions(identity sqldriver.ReplicatedApplyIdentity) sqldriver.ReplicatedApplyOptions {
 	return sqldriver.ReplicatedApplyOptions{
 		MaxSessions: identity.MaxSessions, RetryWindow: identity.RetryWindow,
+		WALBacked: true,
 		TxnLimits: identity.TxnLimits, Placement: identity.Placement,
 		RequestLedgerCapacityBytes:       identity.RequestLedgerCapacityBytes,
 		RequestLedgerCleanupReserveBytes: identity.RequestLedgerCleanupReserveBytes,

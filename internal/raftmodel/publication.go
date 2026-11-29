@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	pb "go.etcd.io/raft/v3/raftpb"
-	"google.golang.org/protobuf/proto"
 )
 
 func (n *Node) acceptNormalPublication(meta ApplyMeta, noop bool, returned Publication) error {
@@ -13,7 +12,7 @@ func (n *Node) acceptNormalPublication(meta ApplyMeta, noop bool, returned Publi
 	if err := n.validateObservedPublication(meta.Index, returned); err != nil {
 		return err
 	}
-	if !proto.Equal(returned.ConfState, previous.ConfState) {
+	if !EqualConfState(returned.ConfState, previous.ConfState) {
 		return errors.New("normal entry changed ConfState")
 	}
 	if returned.ReplicaSetVersion != previous.ReplicaSetVersion {
@@ -40,7 +39,7 @@ func (n *Node) acceptNormalBatchPublication(
 	if err := n.validateObservedPublication(final.Index, returned); err != nil {
 		return err
 	}
-	if !proto.Equal(returned.ConfState, previous.ConfState) {
+	if !EqualConfState(returned.ConfState, previous.ConfState) {
 		return errors.New("normal batch changed ConfState")
 	}
 	if returned.ReplicaSetVersion != previous.ReplicaSetVersion {
@@ -65,7 +64,7 @@ func (n *Node) acceptConfigurationPublication(meta ApplyMeta, state *pb.ConfStat
 	if err := n.validateObservedPublication(meta.Index, returned); err != nil {
 		return err
 	}
-	if !proto.Equal(returned.ConfState, state) {
+	if !EqualConfState(returned.ConfState, state) {
 		return errors.New("configuration publication differs from core ConfState")
 	}
 	if returned.ConfState.GetAutoLeave() {
@@ -122,10 +121,7 @@ func clonePublication(publication Publication) Publication {
 }
 
 func cloneConfState(state *pb.ConfState) *pb.ConfState {
-	if state == nil {
-		return nil
-	}
-	return proto.Clone(state).(*pb.ConfState)
+	return CloneConfState(state)
 }
 
 func confStateHasMembers(state *pb.ConfState) bool {
@@ -137,5 +133,5 @@ func equalPublication(left, right Publication) bool {
 	return left.Applied == right.Applied &&
 		left.DataChainDigest == right.DataChainDigest &&
 		left.ReplicaSetVersion == right.ReplicaSetVersion &&
-		proto.Equal(left.ConfState, right.ConfState)
+		EqualConfState(left.ConfState, right.ConfState)
 }
