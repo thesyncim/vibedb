@@ -72,7 +72,7 @@ func BenchmarkTinSearchSealedVsHeap(b *testing.B) {
 	}
 	parsed := make([]tin.Query, len(queries))
 	for i, input := range queries {
-		q, err := build.Index().ParseTINQL(input)
+		q, err := build.ParseTINQL(input)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -86,7 +86,7 @@ func BenchmarkTinSearchSealedVsHeap(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			for _, q := range parsed {
-				out = build.Index().Score(q, 0, out[:0])
+				out, _ = build.Score(q, 0, nil, out[:0])
 			}
 		}
 	})

@@ -2002,8 +2002,7 @@ func (r *statementScalar) executeOrdered(
 	// into the unchanged OFFSET/LIMIT slice. The plan-pointer match
 	// proves this execution's scan was restricted for this statement's
 	// own plan; any foreign or unrestricted scan sorts normally.
-	ranked := r.tinTopKPlan != nil && exec.Workspace.tinTopKUsed &&
-		exec.Workspace.tinTopKPlan == r.tinTopKPlan
+	ranked := r.tinTopKPlan != nil && exec.Workspace.tinTopKPlan == r.tinTopKPlan
 
 	perRow := saturatedBytes(
 		int64(unsafe.Sizeof(statementScalarOrderRow{})),

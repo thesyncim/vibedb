@@ -537,17 +537,36 @@ func canonCheck(t testing.TB, cc canonCase, ix *Index, sr *SealedReader, q Query
 		fail("SearchShardWithGlobalStats", "declined")
 	}
 
-	// Sealed stream reader, where it serves the shape.
+	// Sealed stream reader: every shape, dedicated streams and the shared
+	// evaluator alike, against the oracle.
 	if sr != nil {
 		for _, k := range []int{0, 10} {
-			got, _, ok, err := sr.Score(q, k, nil, nil)
+			got, _, err := sr.Score(q, k, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if ok {
-				fail(fmt.Sprintf("SealedReader.Score(%d)", k), canonDiff(got, topOf(want, k)))
-			} else if flatTerms(q) {
-				fail(fmt.Sprintf("SealedReader.Score(%d)", k), "declined")
+			fail(fmt.Sprintf("SealedReader.Score(%d)", k), canonDiff(got, topOf(want, k)))
+			gen, _, err := sr.scoreGeneric(q, k, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fail(fmt.Sprintf("SealedReader.scoreGeneric(%d)", k), canonDiff(gen, topOf(want, k)))
+		}
+		if got, err := sr.Match(q, nil, nil); err != nil || !slices.Equal(got, wantSet) {
+			fail("SealedReader.Match", fmt.Sprintf("got %d docs (%v), want %d", len(got), err, len(wantSet)))
+		}
+		srt, err := sr.RefreshScoreStats(q, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, text := range cc.texts {
+			ws, ok := o.eval(q, i)
+			if !ok {
+				ws = 0
+			}
+			if g := ScoreSingle(text, q, srt, &ts); math.Float64bits(g) != math.Float64bits(ws) {
+				fail("ScoreSingle(sealed stats)", fmt.Sprintf("doc %d: %v, want %v", cc.ids[i], g, ws))
+				break
 			}
 		}
 	}
@@ -571,10 +590,7 @@ func TestScoreCanonicalNested(t *testing.T) {
 		for _, seal := range []bool{false, true} {
 			cc := canonCase{texts: texts, ids: canonIDs(n, func(i int) DocID { return DocID(i + 1) }), seal: seal}
 			ix := cc.build()
-			var sr *SealedReader
-			if seal {
-				sr = sealedReaderOf(t, ix)
-			}
+			sr := sealedReaderOf(t, ix)
 			for _, sh := range canonShapes(t) {
 				for _, f := range canonCheck(t, cc, ix, sr, sh.q) {
 					t.Errorf("n=%d seal=%v %s: %s", n, seal, sh.name, f)
@@ -635,11 +651,11 @@ func canonScores(t testing.TB, cc canonCase, ix *Index, sr *SealedReader, q Quer
 		ix.mu.RUnlock()
 	}
 	if sr != nil {
-		if got, _, ok, err := sr.Score(q, 0, nil, nil); err != nil {
+		got, _, err := sr.Score(q, 0, nil, nil)
+		if err != nil {
 			t.Fatal(err)
-		} else if ok {
-			put(global, "SealedReader.Score(0)", got)
 		}
+		put(global, "SealedReader.Score(0)", got)
 	}
 	put(gathered, "ScoreGathered(0)", ScoreGathered(shards, q, 0, nil))
 	return global, gathered
@@ -699,10 +715,9 @@ func TestScoreCanonicalPermutedDocIDs(t *testing.T) {
 }
 
 // TestScoreCanonicalWarmZeroAlloc pins the canonical fold's budget: the
-// k-way run merge rides query scratch, so warm streaming ORs, all-term
-// ANDs, ORs of all-term ANDs, and the AND/WAND fast paths allocate
-// nothing. Shapes whose match side builds per-level lists (non-term AND
-// kids, AND NOT, AtLeast) allocate bounded by the query shape.
+// k-way run merge and the boolean match levels ride query scratch, so warm
+// streaming ORs, all-term ANDs, ORs of all-term ANDs, AND NOT, AtLeast,
+// and the AND/WAND fast paths allocate nothing.
 func TestScoreCanonicalWarmZeroAlloc(t *testing.T) {
 	a, b, c, d, g := cT(t, "apple"), cT(t, "banana"), cT(t, "cherry"), cT(t, "date"), cT(t, "gem")
 	shapes := []struct {
@@ -717,6 +732,8 @@ func TestScoreCanonicalWarmZeroAlloc(t *testing.T) {
 		{"and-fast", cAnd(a, g, b), 10},
 		{"wand", cOr(a, g, b), 10},
 		{"atleast-flat", cAtLeast(2, a, b, c), 0},
+		{"a&!(b|c)", cNot(a, cOr(b, c)), 10},
+		{"(a|b)&(c|d)", cAnd(cOr(a, b), cOr(c, d)), 0},
 	}
 	texts := canonCorpus(400, 0xa110c)
 	for _, seal := range []bool{false, true} {
@@ -724,12 +741,6 @@ func TestScoreCanonicalWarmZeroAlloc(t *testing.T) {
 		for _, sh := range shapes {
 			out := ix.Score(sh.q, sh.topK, nil)
 			n := testing.AllocsPerRun(20, func() { out = ix.Score(sh.q, sh.topK, out[:0]) })
-			if sh.name == "atleast-flat" {
-				// atLeastDocs stages per-kid lists: bounded by the shape,
-				// never by the merge.
-				t.Logf("seal=%v %s: %v allocs/op", seal, sh.name, n)
-				continue
-			}
 			if n != 0 {
 				t.Fatalf("seal=%v %s: %v allocs/op, want 0", seal, sh.name, n)
 			}

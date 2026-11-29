@@ -54,13 +54,13 @@ func bindFilePredMatches(
 			}
 			return err
 		}
-		if build == nil || build.Index() == nil {
+		if !build.Ready() {
 			return fmt.Errorf(
 				"query: ==> over %s requires a tin index over that path (CREATE INDEX ... USING tin)",
 				path,
 			)
 		}
-		q, err := build.Index().ParseTINQL(pd.pattern)
+		q, err := build.ParseTINQL(pd.pattern)
 		if err != nil {
 			return fmt.Errorf("query: ==> over %s: invalid TINQL query: %v", path, err)
 		}
@@ -307,4 +307,17 @@ func fileOverlayHasContent(overlay FileOverlay) bool {
 	}
 	_ = overlay.RangePresent(probe)
 	return found
+}
+
+// tinScratch returns the Workspace's streaming-read scratch for build,
+// allocating it on first use by a sidecar-backed build; an in-memory build
+// reads no stream and gets nil.
+func (w *Workspace) tinScratch(build *durable.TinBuild) *tin.SealedReadScratch {
+	if !build.Streams() {
+		return nil
+	}
+	if w.matchTinScratch == nil {
+		w.matchTinScratch = new(tin.SealedReadScratch)
+	}
+	return w.matchTinScratch
 }

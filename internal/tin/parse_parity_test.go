@@ -1,6 +1,7 @@
 package tin
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -21,6 +22,14 @@ func parityMatch(t *testing.T, ix *Index, input string) []DocID {
 	if err != nil {
 		t.Fatalf("%s: unexpected error %v", input, err)
 	}
+	// Every parity query also runs against the streaming reader of the
+	// same corpus: identical AST, Match, Score, and statistics.
+	sr := sealedReaderOf(t, ix)
+	qs, err := sr.ParseTINQL(input)
+	if err != nil || !reflect.DeepEqual(qs, q) {
+		t.Fatalf("%s: reader parse %+v (%v), heap %+v", input, qs, err, q)
+	}
+	checkSourceParity(t, input, ix, sr, q, nil)
 	return ix.Match(q, nil)
 }
 
@@ -61,6 +70,9 @@ func parityMustFail(t *testing.T, ix *Index, input string) {
 	t.Helper()
 	if q, err := ix.ParseTINQL(input); err == nil {
 		t.Fatalf("%s: parsed as op %d, want an error", input, q.Op)
+	}
+	if q, err := sealedReaderOf(t, ix).ParseTINQL(input); err == nil {
+		t.Fatalf("%s: reader parsed as op %d, want an error", input, q.Op)
 	}
 }
 

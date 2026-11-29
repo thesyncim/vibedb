@@ -755,12 +755,9 @@ func TestSealedStreamFullQueryParityConcurrentAndMaterialize(t *testing.T) {
 				t.Fatalf("sr.ParseTINQL(%q): %v", tc.tinql, err)
 			}
 			want := ix.Score(qMem, tc.topK, nil)
-			got, _, handled, err := sr.Score(qStream, tc.topK, nil, nil)
+			got, _, err := sr.Score(qStream, tc.topK, nil, nil)
 			if err != nil {
 				t.Fatalf("sr.Score(%q): %v", tc.tinql, err)
-			}
-			if !handled {
-				t.Fatalf("expected sr.Score(%q) to handle query directly", tc.tinql)
 			}
 			if len(got) != len(want) {
 				t.Fatalf("len=%d, want %d", len(got), len(want))
@@ -786,8 +783,8 @@ func TestSealedStreamFullQueryParityConcurrentAndMaterialize(t *testing.T) {
 					t.Errorf("concurrent ParseTINQL(%q): %v", tc.tinql, err)
 					return
 				}
-				if _, _, handled, err := sr.Score(q, tc.topK, nil, nil); err != nil || !handled {
-					t.Errorf("concurrent Score(%q): handled=%v err=%v", tc.tinql, handled, err)
+				if _, _, err := sr.Score(q, tc.topK, nil, nil); err != nil {
+					t.Errorf("concurrent Score(%q): %v", tc.tinql, err)
 					return
 				}
 			}
@@ -867,9 +864,9 @@ func TestSealedStreamEdgeCasesAndHardenedValidation(t *testing.T) {
 		t.Fatalf("ParseTINQL: %v", err)
 	}
 	wantPh := ix.Score(qPh, 10, nil)
-	gotPh, _, handled, err := sr.Score(qPh, 10, nil, nil)
-	if err != nil || !handled {
-		t.Fatalf("sr.Score large phrase: handled=%v err=%v", handled, err)
+	gotPh, _, err := sr.Score(qPh, 10, nil, nil)
+	if err != nil {
+		t.Fatalf("sr.Score large phrase: %v", err)
 	}
 	if len(gotPh) != len(wantPh) || len(gotPh) != 2 {
 		t.Fatalf("large phrase len=%d want=%d", len(gotPh), len(wantPh))

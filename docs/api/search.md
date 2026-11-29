@@ -136,12 +136,12 @@ flowchart LR
 
 ## Limitations
 
-- **Memory-resident:** Active cached generations (up to 4) must fit in RAM.
-  Only `Collection.TinSearch` on an unmodified reopened collection streams
-  from the sidecar (term, all-term `AND`/`OR`, phrase); any mutation, durable
-  SQL `==>`/`SCORE()`, or any other TINQL shape hydrates the whole index, and
-  the sidecar is rewritten in full for each generation that changed an
-  indexed leaf.
+- **Memory-resident after a write:** A reopened durable collection serves
+  every operator from the sidecar for `TinSearch` and SQL `==>`/`SCORE()`
+  without loading postings; a corrupt block fails the query closed. The first
+  mutation hydrates the whole index, cached generations (up to 4) then live
+  in RAM, and the sidecar is rewritten in full for each generation that
+  changed an indexed leaf.
 - **Single path:** One string path per index; no string arrays or multi-field
   weighting.
 - **Fixed analyzer:** No stemming, stop words, or custom analyzers; Latin-1

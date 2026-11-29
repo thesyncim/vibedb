@@ -138,79 +138,22 @@ type spanHit struct {
 // Match appends every document matching q, ascending, and returns out.
 // Term, match-all, and boolean queries run on document fast paths; phrases,
 // proximity, relations, filters, and thresholds evaluate span sets and
-// project. Per-level combination allocates bounded by the query shape, never
-// by the data size.
+// project. Boolean levels combine on the query's document stack, so a warm
+// boolean tree allocates nothing; span levels allocate bounded by the query
+// shape, never by the data size.
 func (ix *Index) Match(q Query, out []DocID) []DocID {
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 	switch q.Op {
-	case OpAll:
-		base := len(out)
-		for id := range ix.docs {
-			out = append(out, id)
-		}
-		sortDocIDs(out[base:])
-		return out
 	case OpTerm:
-		if p := ix.postingsOf(q.Term); p != nil {
-			if p.sealed == nil {
-				out = append(out, p.ids...)
-			} else {
-				out = p.sealed.sealedAppendIDs(out)
-			}
-		}
-		return out
-	case OpAnd:
-		if len(q.Kids) == 0 {
-			return out
-		}
-		sc := ix.getQueryScratch()
-		defer ix.putQueryScratch(sc)
-		if allTerms(q.Kids) {
-			// The keep set stages straight into caller-owned out:
-			// no intermediate array to copy and drop.
-			return ix.matchTermsIntoWithScratch(sc, q.Kids, out)
-		}
-		acc := ix.matchInto(sc, q.Kids[0], nil)
-		for _, k := range q.Kids[1:] {
-			other := ix.matchInto(sc, k, nil)
-			// In-place: the write head never outruns the read head.
-			acc = intersectInto(acc, other, acc[:0])
-		}
-		return append(out, acc...)
-	case OpOr:
-		sc := ix.getQueryScratch()
-		defer ix.putQueryScratch(sc)
-		var res []DocID
-		for _, k := range q.Kids {
-			res = ix.matchInto(sc, k, res)
-		}
-		sortDocIDs(res)
-		return append(out, dedupeInto(res)...)
-	case OpAndNot:
-		if len(q.Kids) == 0 {
-			return out
-		}
-		sc := ix.getQueryScratch()
-		defer ix.putQueryScratch(sc)
-		acc := ix.matchInto(sc, q.Kids[0], nil)
-		for _, k := range q.Kids[1:] {
-			other := ix.matchInto(sc, k, nil)
-			// In-place: survivors only move down.
-			acc = differenceInto(acc, other, acc[:0])
-		}
-		return append(out, acc...)
-	default:
-		sc := ix.getQueryScratch()
-		defer ix.putQueryScratch(sc)
-		if q.Op == OpPhrase {
-			// Phrases match at document level without span
-			// materialization: same verdicts, O(width) staging.
-			return ix.matchPhraseDocsWithScratch(sc, q.Phrase, q.Slop, out)
-		}
-		spans := ix.evalIntoWithScratch(sc, q, nil)
-		return append(out, projectDocs(spans)...)
+		// Scratch-free leaves skip the scratch round trip.
+		return ix.appendTermDocs(nil, q.Term, out)
+	case OpAll:
+		return ix.appendAllDocs(out)
 	}
+	sc := ix.getQueryScratch()
+	defer ix.putQueryScratch(sc)
+	return matchInto(ix, sc, q, out)
 }
 
 // gallopRatioGate selects probing over decoding: a list this many times
@@ -319,65 +262,106 @@ func (ix *Index) listContains(sc *queryScratch, p *postings, doc DocID) bool {
 	return ok
 }
 
-// matchInto is the document fast path shared by the boolean combinators.
-func (ix *Index) matchInto(sc *queryScratch, q Query, out []DocID) []DocID {
+// matchInto appends every document matching q over src, ascending: the
+// document evaluator Index.Match and SealedReader.Match share. Leaves that
+// have a whole-run document fast path append straight into out; every
+// other shape evaluates on the document stack and copies its result out.
+func matchInto(src postingSource, sc *queryScratch, q Query, out []DocID) []DocID {
 	switch q.Op {
 	case OpTerm:
-		// Terms stay on the document fast path even under booleans: span
-		// expansion would decode positions no boolean needs.
-		if p := ix.postingsOf(q.Term); p != nil {
-			out = ix.appendList(out, p)
-		}
-		return out
+		return src.appendTermDocs(sc, q.Term, out)
+	case OpAll:
+		return src.appendAllDocs(out)
+	case OpPhrase:
+		return src.matchPhraseDocsWithScratch(sc, q.Phrase, q.Slop, out)
 	case OpAnd:
-		if len(q.Kids) == 0 {
-			return out
-		}
-		if allTerms(q.Kids) {
+		if len(q.Kids) > 0 && allTerms(q.Kids) {
 			// The keep set stages straight into caller-owned out:
 			// no intermediate array to copy and drop.
-			return ix.matchTermsIntoWithScratch(sc, q.Kids, out)
+			return src.matchTermsIntoWithScratch(sc, q.Kids, out)
 		}
-		acc := ix.matchInto(sc, q.Kids[0], nil)
+	}
+	mark := len(sc.docStack)
+	pushMatch(src, sc, q)
+	out = append(out, sc.docStack[mark:]...)
+	sc.docStack = sc.docStack[:mark]
+	return out
+}
+
+// pushMatch pushes q's ascending distinct documents onto sc.docStack. A
+// boolean level evaluates its kids into consecutive stack runs above its
+// own mark and combines them in place there — the write head never passes
+// the read head, and a later kid's run lies above the accumulator — so
+// nesting stages nothing outside the stack. Levels hold offsets, never
+// stack slices, across recursion: a kid may grow (move) the stack. Terms
+// stay on the document fast path even under booleans: span expansion
+// would decode positions no boolean needs.
+func pushMatch(src postingSource, sc *queryScratch, q Query) {
+	switch q.Op {
+	case OpTerm:
+		sc.docStack = src.appendTermDocs(sc, q.Term, sc.docStack)
+	case OpAll:
+		sc.docStack = src.appendAllDocs(sc.docStack)
+	case OpPhrase:
+		// Phrases match at document level without span
+		// materialization: same verdicts, O(width) staging.
+		sc.docStack = src.matchPhraseDocsWithScratch(sc, q.Phrase, q.Slop, sc.docStack)
+	case OpAnd:
+		if len(q.Kids) == 0 {
+			return
+		}
+		if allTerms(q.Kids) {
+			sc.docStack = src.matchTermsIntoWithScratch(sc, q.Kids, sc.docStack)
+			return
+		}
+		mark := len(sc.docStack)
+		pushMatch(src, sc, q.Kids[0])
 		for _, k := range q.Kids[1:] {
-			other := ix.matchInto(sc, k, nil)
-			acc = intersectInto(acc, other, acc[:0])
+			mid := len(sc.docStack)
+			pushMatch(src, sc, k)
+			s := sc.docStack
+			acc := intersectInto(s[mark:mid], s[mid:], s[mark:mark])
+			sc.docStack = s[:mark+len(acc)]
 		}
-		return append(out, acc...)
 	case OpOr:
-		var res []DocID
+		mark := len(sc.docStack)
 		for _, k := range q.Kids {
-			res = ix.matchInto(sc, k, res)
+			pushMatch(src, sc, k)
 		}
-		sortDocIDs(res)
-		return append(out, dedupeInto(res)...)
+		run := sc.docStack[mark:]
+		sortDocIDs(run)
+		sc.docStack = sc.docStack[:mark+len(dedupeInto(run))]
 	case OpAndNot:
 		if len(q.Kids) == 0 {
-			return out
+			return
 		}
-		acc := ix.matchInto(sc, q.Kids[0], nil)
+		mark := len(sc.docStack)
+		pushMatch(src, sc, q.Kids[0])
 		for _, k := range q.Kids[1:] {
-			other := ix.matchInto(sc, k, nil)
-			acc = differenceInto(acc, other, acc[:0])
+			mid := len(sc.docStack)
+			pushMatch(src, sc, k)
+			s := sc.docStack
+			acc := differenceInto(s[mark:mid], s[mid:], s[mark:mark])
+			sc.docStack = s[:mark+len(acc)]
 		}
-		return append(out, acc...)
 	default:
-		if q.Op == OpPhrase {
-			// Phrases match at document level without span
-			// materialization: same verdicts, O(width) staging.
-			return ix.matchPhraseDocsWithScratch(sc, q.Phrase, q.Slop, out)
-		}
-		spans := ix.evalIntoWithScratch(sc, q, nil)
-		return append(out, projectDocs(spans)...)
+		spans := evalIntoWithScratch(src, sc, q, nil)
+		sc.docStack = appendProjectDocs(sc.docStack, spans)
 	}
 }
 
 // projectDocs extracts ascending distinct documents from (doc, start)
 // ordered spans.
 func projectDocs(spans []spanHit) []DocID {
-	var out []DocID
+	return appendProjectDocs(nil, spans)
+}
+
+// appendProjectDocs appends the ascending distinct documents of (doc,
+// start) ordered spans to out.
+func appendProjectDocs(out []DocID, spans []spanHit) []DocID {
+	base := len(out)
 	for _, s := range spans {
-		if n := len(out); n == 0 || out[n-1] != s.doc {
+		if n := len(out); n == base || out[n-1] != s.doc {
 			out = append(out, s.doc)
 		}
 	}
@@ -388,48 +372,34 @@ func projectDocs(spans []spanHit) []DocID {
 func (ix *Index) evalInto(q Query, out []spanHit) []spanHit {
 	sc := ix.getQueryScratch()
 	defer ix.putQueryScratch(sc)
-	return ix.evalIntoWithScratch(sc, q, out)
+	return evalIntoWithScratch(ix, sc, q, out)
 }
 
-// evalIntoWithScratch appends q's span hits sorted by (doc, start). Intermediate levels
-// allocate bounded by the query shape; leaves append into out directly.
-func (ix *Index) evalIntoWithScratch(sc *queryScratch, q Query, out []spanHit) []spanHit {
+// evalIntoWithScratch appends q's span hits over src sorted by (doc,
+// start). Intermediate levels allocate bounded by the query shape; leaves
+// append into out directly.
+func evalIntoWithScratch(src postingSource, sc *queryScratch, q Query, out []spanHit) []spanHit {
 	switch q.Op {
 	case OpTerm:
-		if p := ix.postingsOf(q.Term); p != nil {
-			if p.sealed == nil {
-				for i, id := range p.ids {
-					for _, pos := range positionsOf(p, i) {
-						out = append(out, spanHit{doc: id, start: pos, end: pos + 1})
-					}
-				}
-			} else {
-				out = ix.sealedTermSpans(p.sealed, out, sc.decPos)
-			}
-		}
-		return out
+		return src.appendTermSpans(sc, q.Term, out)
 	case OpAll:
-		for id, meta := range ix.docs {
-			out = append(out, spanHit{doc: id, start: 0, end: meta.length})
-		}
-		sortSpanHits(out)
-		return out
+		return src.appendAllSpans(out)
 	case OpPhrase:
-		return ix.phraseSpans(sc, q.Phrase, q.Slop, out)
+		return src.phraseSpans(sc, q.Phrase, q.Slop, out)
 	case OpAnd:
 		if len(q.Kids) == 0 {
 			return out
 		}
-		acc := ix.evalIntoWithScratch(sc, q.Kids[0], nil)
+		acc := evalIntoWithScratch(src, sc, q.Kids[0], nil)
 		for _, k := range q.Kids[1:] {
-			other := ix.evalIntoWithScratch(sc, k, nil)
+			other := evalIntoWithScratch(src, sc, k, nil)
 			acc = joinDocs(acc, other)
 		}
 		return append(out, acc...)
 	case OpOr:
 		var res []spanHit
 		for _, k := range q.Kids {
-			res = ix.evalIntoWithScratch(sc, k, res)
+			res = evalIntoWithScratch(src, sc, k, res)
 		}
 		sortSpanHits(res)
 		return append(out, res...)
@@ -437,9 +407,9 @@ func (ix *Index) evalIntoWithScratch(sc *queryScratch, q Query, out []spanHit) [
 		if len(q.Kids) == 0 {
 			return out
 		}
-		acc := ix.evalIntoWithScratch(sc, q.Kids[0], nil)
+		acc := evalIntoWithScratch(src, sc, q.Kids[0], nil)
 		for _, k := range q.Kids[1:] {
-			other := ix.evalIntoWithScratch(sc, k, nil)
+			other := evalIntoWithScratch(src, sc, k, nil)
 			acc = subtractDocs(acc, projectDocSet(other))
 		}
 		return append(out, acc...)
@@ -447,20 +417,20 @@ func (ix *Index) evalIntoWithScratch(sc *queryScratch, q Query, out []spanHit) [
 		if len(q.Kids) != 2 {
 			return out
 		}
-		return ix.proximitySpans(sc, q.Kids[0], q.Kids[1], q.Dist, out)
+		return proximitySpans(src, sc, q.Kids[0], q.Kids[1], q.Dist, out)
 	case OpNear:
 		if len(q.Kids) != 2 {
 			return out
 		}
-		out = ix.proximitySpans(sc, q.Kids[0], q.Kids[1], q.Dist, out)
-		out = ix.proximitySpans(sc, q.Kids[1], q.Kids[0], q.Dist, out)
+		out = proximitySpans(src, sc, q.Kids[0], q.Kids[1], q.Dist, out)
+		out = proximitySpans(src, sc, q.Kids[1], q.Kids[0], q.Dist, out)
 		sortSpanHits(out)
 		return out
 	case OpWithin:
 		if len(q.Kids) != 1 {
 			return out
 		}
-		for _, s := range ix.evalIntoWithScratch(sc, q.Kids[0], nil) {
+		for _, s := range evalIntoWithScratch(src, sc, q.Kids[0], nil) {
 			if int(s.end-s.start) <= q.Dist {
 				out = append(out, s)
 			}
@@ -470,19 +440,14 @@ func (ix *Index) evalIntoWithScratch(sc *queryScratch, q Query, out []spanHit) [
 		if len(q.Kids) != 2 {
 			return out
 		}
-		return relateSpans(q.Op, q.Neg, ix.evalIntoWithScratch(sc, q.Kids[0], nil), ix.evalIntoWithScratch(sc, q.Kids[1], nil), out)
+		return relateSpans(q.Op, q.Neg, evalIntoWithScratch(src, sc, q.Kids[0], nil), evalIntoWithScratch(src, sc, q.Kids[1], nil), out)
 	case OpFilter:
 		if len(q.Kids) != 1 {
 			return out
 		}
-		for _, s := range ix.evalIntoWithScratch(sc, q.Kids[0], nil) {
-			if window, ok := ix.filterWindow(q.Filter, s.doc); ok && s.start >= window[0] && s.end <= window[1] {
-				out = append(out, s)
-			}
-		}
-		return out
+		return src.filterSpans(q.Filter, evalIntoWithScratch(src, sc, q.Kids[0], nil), out)
 	case OpAtLeast:
-		return ix.atLeastSpans(sc, q, out)
+		return atLeastSpans(src, sc, q, out)
 	default:
 		return out
 	}
@@ -606,9 +571,9 @@ func pairSpans(aSpans, bSpans []spanHit, dist int, out []spanHit) []spanHit {
 }
 
 // proximitySpans pairs per-document span groups with pairSpans.
-func (ix *Index) proximitySpans(sc *queryScratch, aq, bq Query, dist int, out []spanHit) []spanHit {
-	a := ix.evalIntoWithScratch(sc, aq, nil)
-	b := ix.evalIntoWithScratch(sc, bq, nil)
+func proximitySpans(src postingSource, sc *queryScratch, aq, bq Query, dist int, out []spanHit) []spanHit {
+	a := evalIntoWithScratch(src, sc, aq, nil)
+	b := evalIntoWithScratch(src, sc, bq, nil)
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
 		switch {
@@ -771,6 +736,13 @@ func atLeastDocs(lists [][]DocID, threshold int) []DocID {
 	for _, l := range lists {
 		all = append(all, l...)
 	}
+	return atLeastRuns(all, threshold)
+}
+
+// atLeastRuns sorts the concatenated per-kid lists in all and compacts, in
+// place, the documents occurring at least threshold times: atLeastDocs
+// over lists already staged back to back.
+func atLeastRuns(all []DocID, threshold int) []DocID {
 	sortDocIDs(all)
 	// Compact qualifying run heads in place; the write head trails the read
 	// head, so this is safe.
@@ -791,11 +763,11 @@ func atLeastDocs(lists [][]DocID, threshold int) []DocID {
 
 // atLeastSpans keeps documents matching at least Threshold kids,
 // concatenating the contributing spans.
-func (ix *Index) atLeastSpans(sc *queryScratch, q Query, out []spanHit) []spanHit {
+func atLeastSpans(src postingSource, sc *queryScratch, q Query, out []spanHit) []spanHit {
 	kids := make([][]spanHit, 0, len(q.Kids))
 	lists := make([][]DocID, 0, len(q.Kids))
 	for _, k := range q.Kids {
-		spans := ix.evalIntoWithScratch(sc, k, nil)
+		spans := evalIntoWithScratch(src, sc, k, nil)
 		kids = append(kids, spans)
 		lists = append(lists, projectDocSet(spans))
 	}
@@ -848,7 +820,7 @@ func (ix *Index) phraseSpans(sc *queryScratch, ph []PhrasePos, slop int, out []s
 	for _, h := range ph[anchor].Alts {
 		altKids = append(altKids, Query{Op: OpTerm, Term: h})
 	}
-	cands := ix.matchInto(sc, Query{Op: OpOr, Kids: altKids}, nil)
+	cands := matchInto(ix, sc, Query{Op: OpOr, Kids: altKids}, nil)
 	slots := make([]uint32, len(ph))
 	// posStage carries every slot's positions for one candidate document:
 	// tails append sequentially and stay valid through the chain check,
@@ -941,9 +913,13 @@ func (ix *Index) slotPositions(sc *queryScratch, alts []uint64, doc DocID, stage
 			stage = stage2
 		}
 	}
+	// Positions are a set: alternatives repeated in one slot (a parse can
+	// emit them) must not count one occurrence twice, matching the
+	// single-document union ScoreSingle scores.
 	tail := stage[base:]
 	slices.Sort(tail)
-	return tail, stage
+	tail = slices.Compact(tail)
+	return tail, stage[:base+len(tail)]
 }
 
 // matchPhraseDocs is a convenience wrapper for tests calling matchPhraseDocs directly.
@@ -1356,7 +1332,7 @@ func (ix *Index) Score(q Query, topK int, out []Scored) []Scored {
 		}
 	}
 	sc.scratchS = sc.scratchS[:0]
-	ix.scoreIntoWithScratch(sc, q, &sc.scratchS)
+	scoreIntoWithScratch(ix, sc, q, &sc.scratchS)
 	s := sc.scratchS
 	s = topKScored(s, topK)
 	out = append(out, s...)
@@ -1368,7 +1344,7 @@ func (ix *Index) Score(q Query, topK int, out []Scored) []Scored {
 func (ix *Index) scoreInto(q Query, acc *[]Scored) {
 	sc := ix.getQueryScratch()
 	defer ix.putQueryScratch(sc)
-	ix.scoreIntoWithScratch(sc, q, acc)
+	scoreIntoWithScratch(ix, sc, q, acc)
 }
 
 // scoreIntoWithScratch appends q's BM25 over its matching documents to acc.
@@ -1389,65 +1365,62 @@ func (ix *Index) scoreInto(q Query, acc *[]Scored) {
 // run with one entry per matching document: boolean nodes work on their
 // own suffix, so nesting never merges, filters, or scales a sibling's
 // contributions.
-func (ix *Index) scoreIntoWithScratch(sc *queryScratch, q Query, acc *[]Scored) {
+func scoreIntoWithScratch(src postingSource, sc *queryScratch, q Query, acc *[]Scored) {
 	base := len(*acc)
 	switch q.Op {
 	case OpTerm:
-		ix.scoreTerm(sc, q.Term, q.boostOf(), acc)
+		src.scoreTerm(sc, q.Term, q.boostOf(), acc)
 	case OpPhrase:
-		ix.scorePhrase(sc, q.Phrase, q.Slop, q.boostOf(), acc)
+		scorePhrase(src, sc, q.Phrase, q.Slop, q.boostOf(), acc)
 	case OpAnd:
 		if len(q.Kids) == 0 {
 			return
 		}
-		ix.scoreKids(sc, q.Kids, acc)
-		// Summation ranges over the union; AND ranks only the intersection.
-		var keep []DocID
-		if allTerms(q.Kids) {
-			keep = ix.matchTermsIntoWithScratch(sc, q.Kids, sc.matchKeep[:0])
-			sc.matchKeep = keep[:0]
-		} else {
-			keep = ix.matchInto(sc, q.Kids[0], nil)
-			for _, k := range q.Kids[1:] {
-				other := ix.matchInto(sc, k, nil)
-				keep = intersectInto(keep, other, keep[:0])
-			}
-		}
-		filterScored(acc, base, keep)
+		scoreKids(src, sc, q.Kids, acc)
+		// Summation ranges over the union; AND ranks only the
+		// intersection, staged on the document stack.
+		mark := len(sc.docStack)
+		pushMatch(src, sc, q)
+		filterScored(acc, base, sc.docStack[mark:])
+		sc.docStack = sc.docStack[:mark]
 		scaleScores((*acc)[base:], q.boostOf())
 	case OpOr:
-		ix.scoreKids(sc, q.Kids, acc)
+		scoreKids(src, sc, q.Kids, acc)
 		scaleScores((*acc)[base:], q.boostOf())
 	case OpAndNot:
 		if len(q.Kids) == 0 {
 			return
 		}
-		ix.scoreIntoWithScratch(sc, q.Kids[0], acc)
-		var banned []DocID
+		scoreIntoWithScratch(src, sc, q.Kids[0], acc)
+		mark := len(sc.docStack)
 		for _, k := range q.Kids[1:] {
-			banned = ix.matchInto(sc, k, banned)
+			pushMatch(src, sc, k)
 		}
+		banned := sc.docStack[mark:]
 		sortDocIDs(banned)
-		banned = dedupeInto(banned)
-		subtractScored(acc, base, banned)
+		subtractScored(acc, base, dedupeInto(banned))
+		sc.docStack = sc.docStack[:mark]
 		scaleScores((*acc)[base:], q.boostOf())
 	case OpAll:
-		for id := range ix.docs {
+		mark := len(sc.docStack)
+		sc.docStack = src.appendAllDocs(sc.docStack)
+		for _, id := range sc.docStack[mark:] {
 			*acc = append(*acc, Scored{Doc: id, Score: q.boostOf()})
 		}
-		// Map order is random; the run contract wants ascending docs.
-		sortScoredByDoc((*acc)[base:])
+		sc.docStack = sc.docStack[:mark]
 	case OpAtLeast:
-		ix.scoreKids(sc, q.Kids, acc)
-		// Keep only documents matching enough kids.
-		lists := make([][]DocID, 0, len(q.Kids))
+		scoreKids(src, sc, q.Kids, acc)
+		// Keep only documents matching enough kids: every kid's match
+		// run stacks back to back, then one sort counts them.
+		mark := len(sc.docStack)
 		for _, k := range q.Kids {
-			lists = append(lists, ix.matchInto(sc, k, nil))
+			pushMatch(src, sc, k)
 		}
-		filterScored(acc, base, atLeastDocs(lists, q.Threshold))
+		filterScored(acc, base, atLeastRuns(sc.docStack[mark:], q.Threshold))
+		sc.docStack = sc.docStack[:mark]
 		scaleScores((*acc)[base:], q.boostOf())
 	default:
-		ix.scoreSpans(sc, ix.evalIntoWithScratch(sc, q, nil), q.boostOf(), acc)
+		scoreSpans(src, sc, evalIntoWithScratch(src, sc, q, nil), q.boostOf(), acc)
 	}
 }
 
@@ -1455,11 +1428,11 @@ func (ix *Index) scoreIntoWithScratch(sc *queryScratch, q Query, acc *[]Scored) 
 // into one document-ascending run whose per-document sums add kid
 // contributions in kid order (the canonical fold). Run boundaries ride a
 // scratch stack, so nested booleans push above their parent's marks.
-func (ix *Index) scoreKids(sc *queryScratch, kids []Query, acc *[]Scored) {
+func scoreKids(src postingSource, sc *queryScratch, kids []Query, acc *[]Scored) {
 	base := len(*acc)
 	mark := len(sc.runEnds)
 	for _, k := range kids {
-		ix.scoreIntoWithScratch(sc, k, acc)
+		scoreIntoWithScratch(src, sc, k, acc)
 		sc.runEnds = append(sc.runEnds, len(*acc))
 	}
 	sc.mergeRuns(acc, base, sc.runEnds[mark:])
@@ -1609,23 +1582,24 @@ func (ix *Index) scoreTerm(qsc *queryScratch, term uint64, boost float64, acc *[
 
 // scorePhrase scores phrase occurrences like a term whose frequency is the
 // occurrence count.
-func (ix *Index) scorePhrase(qsc *queryScratch, ph []PhrasePos, slop int, boost float64, acc *[]Scored) {
-	if len(ph) == 0 || ix.nDocs == 0 {
+func scorePhrase(src postingSource, qsc *queryScratch, ph []PhrasePos, slop int, boost float64, acc *[]Scored) {
+	if nDocs, _ := src.corpus(); len(ph) == 0 || nDocs == 0 {
 		return
 	}
-	spans := ix.phraseSpans(qsc, ph, slop, nil)
-	ix.scoreSpans(qsc, spans, boost, acc)
+	spans := src.phraseSpans(qsc, ph, slop, nil)
+	scoreSpans(src, qsc, spans, boost, acc)
 }
 
 // scoreSpans scores span hits with BM25 over occurrence counts: tf is the
 // document's span count, df the number of spanned documents.
-func (ix *Index) scoreSpans(qsc *queryScratch, spans []spanHit, boost float64, acc *[]Scored) {
-	if len(spans) == 0 || ix.nDocs == 0 {
+func scoreSpans(src postingSource, qsc *queryScratch, spans []spanHit, boost float64, acc *[]Scored) {
+	nDocs, tokens := src.corpus()
+	if len(spans) == 0 || nDocs == 0 {
 		return
 	}
 	matched := projectDocSet(spans)
-	idf := idf(ix.nDocs, len(matched))
-	avg := float64(ix.tokens) / float64(ix.nDocs)
+	idf := idf(nDocs, len(matched))
+	avg := float64(tokens) / float64(nDocs)
 	tf, dl, sc := qsc.scoreTF[:0], qsc.scoreDL[:0], qsc.scoreOut[:0]
 	i := 0
 	for i < len(spans) {
@@ -1635,9 +1609,9 @@ func (ix *Index) scoreSpans(qsc *queryScratch, spans []spanHit, boost float64, a
 			j++
 		}
 		tf = append(tf, float64(j-i))
-		dl = append(dl, float64(qsc.docLength(ix, d)))
 		i = j
 	}
+	dl = src.appendDocLens(qsc, matched, dl)
 	sc = bm25Scores(idf, avg, boost, tf, dl, sc)
 	for k, d := range matched {
 		*acc = append(*acc, Scored{Doc: d, Score: sc[k]})

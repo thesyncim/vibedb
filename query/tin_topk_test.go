@@ -103,7 +103,7 @@ func tinTopKRun(t *testing.T, db *store.Database, src string, workers int) (rows
 		}
 		rows = append(rows, [2]any{id, score})
 	}
-	engaged = exec.Workspace.tinTopKUsed
+	engaged = exec.Workspace.tinTopKPlan != nil
 	exec.Release()
 	return rows, engaged
 }
@@ -265,7 +265,7 @@ func tinSegmentedRun(t *testing.T, db *store.Database, src string) (rows [][2]an
 		}
 		rows = append(rows, [2]any{id, score})
 	}
-	engaged = exec.Workspace.tinTopKUsed
+	engaged = exec.Workspace.tinTopKPlan != nil
 	for _, sh := range exec.Workspace.matchShards {
 		for _, s := range sh {
 			if s.Ix != nil {
