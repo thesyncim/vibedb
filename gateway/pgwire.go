@@ -229,11 +229,16 @@ func (s *postgresSession) Commit(ctx context.Context) error {
 		s.txWrites = nil
 		s.savepoints = nil
 		s.state = driver.SessionIdle
-		if failed {
+		authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority)
+		if authErr != nil {
 			_ = dtx.Rollback(ctx)
+			return authErr
+		}
+		if failed {
+			_ = dtx.Rollback(authCtx)
 			return driver.ErrTransactionFailed
 		}
-		_, err := dtx.Commit(ctx)
+		_, err := dtx.Commit(authCtx)
 		return err
 	}
 	failed := s.state == driver.SessionFailedTransaction
@@ -274,6 +279,9 @@ func (s *postgresSession) Rollback(ctx context.Context) error {
 		s.txWrites = nil
 		s.savepoints = nil
 		s.state = driver.SessionIdle
+		if authCtx, authErr := serviceauthz.WithAuthority(ctx, s.authority); authErr == nil {
+			ctx = authCtx
+		}
 		return dtx.Rollback(ctx)
 	}
 	s.txWrites = nil

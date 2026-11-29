@@ -7,6 +7,7 @@ import (
 	"net"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -58,12 +59,40 @@ func (runtime *Runtime) runServe() {
 			defer close(writerDone)
 			writer.Run(runtime.ctx)
 		}()
+		var distCoord *distributedtxn.InteractiveCoordinator
+		if runtime.replicated != nil && runtime.holder != nil {
+			var refresh gateway.RefreshFunc
+			if runtime.authority != nil {
+				refresh = runtime.authority.Refresh
+			}
+			participantStore, pErr := gateway.NewReplicatedShardParticipantStore(gateway.ReplicatedShardParticipantStoreOptions{
+				Catalog:   runtime.holder,
+				Executor:  runtime.replicated,
+				Refresh:   refresh,
+				Authority: runtime.config.InternalAuthority,
+			})
+			if pErr != nil {
+				runtime.setServeError(pErr)
+				return
+			}
+			distCoord, err = distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
+				Clock:        runtime.exec.HLCClock(),
+				Decisions:    distributedtxn.NewMemoryDecisionStore(),
+				Participants: participantStore,
+				Isolation:    distributedtxn.IsolationSerializable,
+			})
+			if err != nil {
+				runtime.setServeError(err)
+				return
+			}
+		}
 		pg, err := startGatewayPostgreSQLWithOptions(runtime.ctx, PGEndpointOptions{
 			Address:        runtime.config.PGListenAddress,
 			TLSConfig:      runtime.config.PGTLSConfig,
 			Users:          runtime.config.PGUsers,
 			Database:       runtime.config.PGDatabase,
 			MaxConnections: runtime.config.PGMaxConnections,
+			DistributedTxn: distCoord,
 		}, runtime.exec, runtime.config.InternalAuthority, writer.Write, logf, runtime.frontend, runtime.pgDDL)
 		if err != nil {
 			runtime.setServeError(err)

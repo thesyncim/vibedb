@@ -8,6 +8,7 @@ import (
 	"net"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -51,6 +52,7 @@ type PGEndpointOptions struct {
 	Users          []PGUserCredential
 	Database       string
 	MaxConnections int
+	DistributedTxn *distributedtxn.InteractiveCoordinator
 }
 
 func validatePGEndpointOptions(opts PGEndpointOptions) error {
@@ -132,8 +134,9 @@ func startGatewayPostgreSQLWithOptions(
 	}
 
 	backend := &gateway.PostgreSQLBackend{
-		Executor: executor,
-		Write:    write,
+		Executor:       executor,
+		Write:          write,
+		DistributedTxn: opts.DistributedTxn,
 	}
 	if len(ddl) == 1 {
 		backend.DDL = ddl[0]
