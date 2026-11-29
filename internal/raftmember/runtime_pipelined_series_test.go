@@ -286,3 +286,87 @@ func waitPipelinedAppendResult(t *testing.T, p *pipelinedRuntime) DriveResult {
 		}
 	}
 }
+
+func TestPipelinedDirectQueueDispatchesBeforeStartingApply(t *testing.T) {
+	base, _, p := newPipelinedNodeSeriesHarness(t, 253)
+	p.appendProcessedID = 1
+
+	from := base.MemberID
+	peer := base.MemberID + 1
+	term := uint64(1)
+	localApply := uint64(raft.LocalApplyThread)
+	index := uint64(2)
+	msgApp := &pb.Message{
+		Type: pb.MsgApp.Enum(), From: &from, To: &peer, Term: &term,
+		Index: &index, LogTerm: &term,
+	}
+	applyMsg := &pb.Message{
+		Type: pb.MsgStorageApply.Enum(), From: &from, To: &localApply,
+		Entries: []*pb.Entry{{Type: pb.EntryNormal.Enum(), Term: &term, Index: &index}},
+	}
+	if !p.directQueue.push(msgApp) {
+		t.Fatal("push direct MsgApp failed")
+	}
+	if !p.applyQueue.push(pipelinedApplyTask{message: applyMsg, requiredAppendReadyID: 1}) {
+		t.Fatal("push apply task failed")
+	}
+
+	var sent []OutboundMessage
+	result, err := p.runtime.drivePipelinedReady(nil, func(out OutboundMessage) error {
+		sent = append(sent, out)
+		return nil
+	}, nil)
+	if err != nil {
+		t.Fatalf("drivePipelinedReady: %v", err)
+	}
+	if result.Kind != DriveMessage {
+		t.Fatalf("drive result kind=%v want=%v (direct MsgApp must precede apply)", result.Kind, DriveMessage)
+	}
+	if len(sent) != 1 || sent[0].Message.GetType() != pb.MsgApp || sent[0].To != peer {
+		t.Fatalf("sent=%+v want single MsgApp to peer %d", sent, peer)
+	}
+	if p.directQueue.len() != 0 {
+		t.Fatalf("directQueue len=%d want=0", p.directQueue.len())
+	}
+	if p.applyQueue.len() != 1 || p.applyCurrent.message != nil {
+		t.Fatalf("apply started prematurely: applyQueue=%d applyCurrent=%v", p.applyQueue.len(), p.applyCurrent.message != nil)
+	}
+}
+
+func TestPipelinedCommitOnlyAppendDoesNotBlockApply(t *testing.T) {
+	base, _, p := newPipelinedNodeSeriesHarness(t, 254)
+
+	// Durable entry append MUST advance lastDurableAppendReadyID.
+	durableMsg := pipelinedTestAppendMessage(base.MemberID, 2, 1)
+	if err := p.enqueueAppend(durableMsg); err != nil {
+		t.Fatalf("enqueueAppend(durable): %v", err)
+	}
+	durableID := p.appendReadyID
+	if p.lastDurableAppendReadyID != durableID {
+		t.Fatalf("lastDurableAppendReadyID=%d want=%d after entry append", p.lastDurableAppendReadyID, durableID)
+	}
+	waitPipelinedAppendResult(t, p)
+
+	// Commit-only append (MustSync=false, no entries, no snapshot, same term/vote)
+	// MUST NOT advance lastDurableAppendReadyID so already-durable MsgStorageApply
+	// tasks do not stall behind the volatile commit hint in NodeSubmissionSequencer.
+	term := p.appendTerm
+	vote := p.appendVote
+	commit := uint64(2)
+	from := base.MemberID
+	localAppend := uint64(raft.LocalAppendThread)
+	commitOnlyMsg := &pb.Message{
+		Type: pb.MsgStorageAppend.Enum(), From: &from, To: &localAppend,
+		Term: &term, Vote: &vote, Commit: &commit,
+	}
+	if err := p.enqueueAppend(commitOnlyMsg); err != nil {
+		t.Fatalf("enqueueAppend(commitOnly): %v", err)
+	}
+	if p.appendReadyID != durableID+1 {
+		t.Fatalf("appendReadyID=%d want=%d", p.appendReadyID, durableID+1)
+	}
+	if p.lastDurableAppendReadyID != durableID {
+		t.Fatalf("lastDurableAppendReadyID=%d want=%d (commit-only append must not block apply)", p.lastDurableAppendReadyID, durableID)
+	}
+	waitPipelinedAppendResult(t, p)
+}
