@@ -768,10 +768,10 @@ func TestOwnerPendingProposalBudgetIsIndependentAndReclaimable(t *testing.T) {
 		t.Fatalf("byte-bound reserve = %v", err)
 	}
 	if owner.pendingProposalItems != 1 || owner.pendingProposalBytes != 4 ||
-		owner.ingressItems != 0 || owner.ingressBytes != 0 {
+		owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 {
 		t.Fatalf("accounting = pending %d/%d ingress %d/%d",
 			owner.pendingProposalItems, owner.pendingProposalBytes,
-			owner.ingressItems, owner.ingressBytes)
+			owner.ingressItems.Load(), owner.ingressBytes.Load())
 	}
 	owner.releasePendingProposal(4)
 	if err := owner.reservePendingProposal(3); err != nil {
@@ -994,8 +994,8 @@ func TestOwnerDefersLinearizableReadAcrossAsyncReadyBoundary(t *testing.T) {
 	default:
 	}
 	owner.mu.Lock()
-	if owner.ingressItems != 1 || owner.pendingReadItems.Load() != 1 {
-		t.Fatalf("retained charges ingress=%d reads=%d", owner.ingressItems, owner.pendingReadItems.Load())
+	if owner.ingressItems.Load() != 1 || owner.pendingReadItems.Load() != 1 {
+		t.Fatalf("retained charges ingress=%d reads=%d", owner.ingressItems.Load(), owner.pendingReadItems.Load())
 	}
 	owner.mu.Unlock()
 
@@ -1018,8 +1018,8 @@ func TestOwnerDefersLinearizableReadAcrossAsyncReadyBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner.mu.Lock()
-	if owner.ingressItems != 0 || owner.pendingReadItems.Load() != 0 {
-		t.Fatalf("released charges ingress=%d reads=%d", owner.ingressItems, owner.pendingReadItems.Load())
+	if owner.ingressItems.Load() != 0 || owner.pendingReadItems.Load() != 0 {
+		t.Fatalf("released charges ingress=%d reads=%d", owner.ingressItems.Load(), owner.pendingReadItems.Load())
 	}
 	owner.mu.Unlock()
 	cancel()
@@ -1056,11 +1056,11 @@ func TestOwnerStopSettlesDeferredReadAndReleasesCharges(t *testing.T) {
 	}
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if owner.ingressItems != 0 || owner.ingressBytes != 0 ||
+	if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 ||
 		owner.pendingReadItems.Load() != 0 || owner.pendingReadBytes.Load() != 0 ||
 		len(owner.pendingReads) != 0 {
 		t.Fatalf("retained accounting ingress=%d/%d reads=%d/%d barriers=%d",
-			owner.ingressItems, owner.ingressBytes, owner.pendingReadItems.Load(),
+			owner.ingressItems.Load(), owner.ingressBytes.Load(), owner.pendingReadItems.Load(),
 			owner.pendingReadBytes.Load(), len(owner.pendingReads))
 	}
 }
@@ -1281,11 +1281,11 @@ func TestOwnerCollectorFlushFailureSettlesDetachedDeferredRead(t *testing.T) {
 	owner.releasePendingRead(1)
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if owner.ingressItems != 0 || owner.ingressBytes != 0 ||
+	if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 ||
 		owner.pendingReadItems.Load() != 0 || owner.pendingReadBytes.Load() != 0 ||
 		len(owner.pendingReads) != 0 {
 		t.Fatalf("retained accounting ingress=%d/%d reads=%d/%d barriers=%d",
-			owner.ingressItems, owner.ingressBytes, owner.pendingReadItems.Load(),
+			owner.ingressItems.Load(), owner.ingressBytes.Load(), owner.pendingReadItems.Load(),
 			owner.pendingReadBytes.Load(), len(owner.pendingReads))
 	}
 }
@@ -1426,8 +1426,8 @@ func TestOwnerQueuesSameGroupPrefixBeforeNextHostRunOne(t *testing.T) {
 	if err := <-runDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("owner shutdown=%v", err)
 	}
-	if owner.ingressItems != 0 || owner.ingressBytes != 0 {
-		t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems, owner.ingressBytes)
+	if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 {
+		t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems.Load(), owner.ingressBytes.Load())
 	}
 }
 
@@ -1500,8 +1500,8 @@ func TestOwnerAdmitsBoundedIngressBetweenSuccessfulHostTurns(t *testing.T) {
 	if host.runs != 2 {
 		t.Fatalf("Host turns before cancellation=%d, want 2", host.runs)
 	}
-	if owner.ingressItems != 0 || owner.ingressBytes != 0 {
-		t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems, owner.ingressBytes)
+	if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 {
+		t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems.Load(), owner.ingressBytes.Load())
 	}
 }
 
@@ -1537,8 +1537,8 @@ func TestOwnerRetainsControlBarrierUntilReadyIsDrained(t *testing.T) {
 	if err := <-runDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("owner shutdown=%v", err)
 	}
-	if owner.ingressItems != 0 || owner.ingressBytes != 0 {
-		t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems, owner.ingressBytes)
+	if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 {
+		t.Fatalf("ingress accounting after shutdown=%d/%d", owner.ingressItems.Load(), owner.ingressBytes.Load())
 	}
 }
 

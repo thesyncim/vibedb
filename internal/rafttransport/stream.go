@@ -1,6 +1,7 @@
 package rafttransport
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -202,6 +203,7 @@ type OrdinaryReceiver struct {
 	handle           InboundHandler
 	onPeerDisconnect func(NodeID)
 	frames           frameBufferPool
+	readers          sync.Pool
 }
 
 // NewOrdinaryReceiver validates and detaches a receiver profile.
@@ -278,6 +280,17 @@ func (receiver *OrdinaryReceiver) Serve(
 	stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stopCancellation()
 
+	reader, ok := receiver.readers.Get().(*bufio.Reader)
+	if !ok || reader == nil {
+		reader = bufio.NewReaderSize(connection, 4096)
+	} else {
+		reader.Reset(connection)
+	}
+	defer func() {
+		reader.Reset(nil)
+		receiver.readers.Put(reader)
+	}()
+
 	var header [StreamRecordHeaderBytes]byte
 	for {
 		if err := context.Cause(ctx); err != nil {
@@ -287,8 +300,12 @@ func (receiver *OrdinaryReceiver) Serve(
 		if deadline.IsZero() {
 			return ErrInvalidTransport
 		}
-		if err := connection.SetReadDeadline(deadline); err != nil {
-			return err
+		deadlineSet := false
+		if reader.Buffered() < StreamRecordHeaderBytes {
+			if err := connection.SetReadDeadline(deadline); err != nil {
+				return err
+			}
+			deadlineSet = true
 		}
 		// A PeerConnection may be held by a pooled service adapter while the
 		// control directory rotates a node's certificate. Revalidate the leaf
@@ -298,7 +315,7 @@ func (receiver *OrdinaryReceiver) Serve(
 			!errors.Is(err, ErrPeerUnauthorized) {
 			return err
 		}
-		read, err := io.ReadFull(connection, header[:])
+		read, err := io.ReadFull(reader, header[:])
 		if err != nil {
 			if contextErr := context.Cause(ctx); contextErr != nil {
 				return contextErr
@@ -314,7 +331,13 @@ func (receiver *OrdinaryReceiver) Serve(
 		}
 		ownedFrame := receiver.frames.get(int(frameBytes))
 		frame := ownedFrame.bytes
-		_, err = io.ReadFull(connection, frame)
+		if !deadlineSet && reader.Buffered() < int(frameBytes) {
+			if err := connection.SetReadDeadline(deadline); err != nil {
+				receiver.frames.put(ownedFrame)
+				return err
+			}
+		}
+		_, err = io.ReadFull(reader, frame)
 		if err != nil {
 			receiver.frames.put(ownedFrame)
 			if contextErr := context.Cause(ctx); contextErr != nil {

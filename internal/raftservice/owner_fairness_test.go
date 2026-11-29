@@ -70,7 +70,7 @@ func TestOwnerReadAndCancellationProgressWhileHostNeverIdle(t *testing.T) {
 			// Ensure admission precedes the Host's continuous progress window.
 			for {
 				owner.mu.Lock()
-				queued := owner.ingressItems
+				queued := owner.ingressItems.Load()
 				owner.mu.Unlock()
 				if queued != 0 {
 					break
@@ -100,7 +100,7 @@ func TestOwnerReadAndCancellationProgressWhileHostNeverIdle(t *testing.T) {
 				t.Fatalf("read admitted at turn %d, bound %d", host.admittedAt, maxTurns)
 			}
 			cut.Close()
-			if owner.ingressItems != 0 || owner.pendingReadItems.Load() != 0 {
+			if owner.ingressItems.Load() != 0 || owner.pendingReadItems.Load() != 0 {
 				t.Fatal("admission leaked")
 			}
 		})
@@ -227,7 +227,7 @@ func TestOwnerControlDrainStopsNewTicksThenResumesThem(t *testing.T) {
 	default:
 		t.Fatal("control completion lost")
 	}
-	if owner.ingressItems != 0 {
+	if owner.ingressItems.Load() != 0 {
 		t.Fatal("control ingress charge leaked")
 	}
 }

@@ -2,6 +2,8 @@ package raftservice
 
 import (
 	"errors"
+	"math"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -303,12 +305,12 @@ func TestSharedReadBarrierRetainsCanceledWaiterBudget(t *testing.T) {
 
 func TestSharedReadBarrierAdmissionSequenceDoesNotWrap(t *testing.T) {
 	f := newSharedBarrierFixture(t)
-	f.owner.readAdmissionSequence = ^uint64(0)
+	f.owner.readAdmissionSequence.Store(^uint64(0))
 	d := &readDelivery{reply: newOwnerReplySlot()}
 	if err := f.owner.publish(ownerRequest{reply: d.reply, read: readRequest{delivery: d}}); !errors.Is(err, ErrIngressFull) {
 		t.Fatal(err)
 	}
-	if len(f.owner.ingress) != 0 || f.owner.ingressItems != 0 || d.admission != 0 {
+	if len(f.owner.ingress) != 0 || f.owner.ingressItems.Load() != 0 || d.admission != 0 {
 		t.Fatal("overflow admitted a read")
 	}
 }
@@ -322,5 +324,64 @@ func TestSharedReadBarrierSoloDoesNotAllocateSharingMaps(t *testing.T) {
 		}
 		f.settleAll(t, nil)
 		settleDeliveryReply(t, d, 9)
+	}
+}
+
+func TestPublishBytesLimitDoesNotOverflowInt64(t *testing.T) {
+	f := newSharedBarrierFixture(t)
+	f.owner.limits.MaxIngressBytes = math.MaxInt64
+	f.owner.ingressBytes.Store(math.MaxInt64 - 16)
+	req := ownerRequest{
+		kind:  requestProposal,
+		reply: newOwnerReplySlot(),
+		bytes: 32,
+	}
+	if err := f.owner.publish(req); !errors.Is(err, ErrIngressFull) {
+		t.Fatalf("publish overflow err=%v want ErrIngressFull", err)
+	}
+	if got := f.owner.ingressItems.Load(); got != 0 {
+		t.Fatalf("ingressItems=%d want 0", got)
+	}
+	if got := f.owner.ingressBytes.Load(); got != math.MaxInt64-16 {
+		t.Fatalf("ingressBytes=%d want %d", got, int64(math.MaxInt64-16))
+	}
+}
+
+func TestPublishConcurrentStopAndMaxIngressItemsOne(t *testing.T) {
+	for iter := 0; iter < 64; iter++ {
+		f := newSharedBarrierFixture(t)
+		f.owner.limits.MaxIngressItems = 1
+		f.owner.ingress = make(chan ownerRequest, 1)
+		f.owner.stateAtomic.Store(uint32(ownerRunning))
+		f.owner.readAdmissionSequence.Store(^uint64(0) - 2)
+
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 16; i++ {
+					d := &readDelivery{reply: newOwnerReplySlot()}
+					err := f.owner.publish(ownerRequest{
+						kind:  requestReadLinear,
+						group: f.group,
+						reply: d.reply,
+						read:  readRequest{delivery: d},
+					})
+					if err == nil {
+						select {
+						case req := <-f.owner.ingress:
+							f.owner.release(req.bytes)
+						default:
+						}
+					} else if !errors.Is(err, ErrIngressFull) && !errors.Is(err, ErrOwnerClosed) {
+						t.Errorf("unexpected publish error: %v", err)
+						return
+					}
+				}
+			}()
+		}
+		f.owner.stop(errTestSharedBarrier)
+		wg.Wait()
 	}
 }
