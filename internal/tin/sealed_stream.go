@@ -176,6 +176,26 @@ type SealedReadScratch struct {
 	wandHdrs []streamBlockHeader
 	wandCurs []streamWandCursor
 	andKids  []Query
+	// Phrase staging shared by TopKPhrase and the generic phrase leaf: one
+	// positional cache per distinct alternative, plus candidate, slot,
+	// and position lanes.
+	posCaches  []streamPosTermCache
+	phHashes   []uint64
+	phIndex    map[uint64]int32
+	phAlt      []int32
+	phAltOff   []int32
+	phCands    []DocID
+	phSlotDocs []DocID
+	phMatched  []DocID
+	phLists    [][]uint32
+	phSlots    []uint32
+	phStage    []uint32
+	// spanCache decodes one term's positional blocks for span leaves.
+	spanCache streamPosTermCache
+	// qs is the generic evaluators' staging and src the per-query source
+	// view binding this scratch to a reader (sealed_source.go).
+	qs  queryScratch
+	src sealedSource
 }
 
 type streamWandCursor struct {
@@ -1071,29 +1091,8 @@ func (sr *SealedReader) findTerm(term uint64) (streamTermEntry, bool) {
 }
 
 func (sr *SealedReader) docLength(id DocID) uint32 {
-	u := uint64(id)
-	if sr.lenContig {
-		if u >= sr.lenBase {
-			d := u - sr.lenBase
-			if d < uint64(len(sr.lenVals)) {
-				return sr.lenVals[d]
-			}
-		}
-		return 0
-	}
-	lo, hi := 0, len(sr.lenIDs)
-	for lo < hi {
-		m := lo + (hi-lo)/2
-		if sr.lenIDs[m] < u {
-			lo = m + 1
-		} else {
-			hi = m
-		}
-	}
-	if lo < len(sr.lenIDs) && sr.lenIDs[lo] == u {
-		return sr.lenVals[lo]
-	}
-	return 0
+	length, _ := sr.docLen(id)
+	return length
 }
 
 func (sr *SealedReader) readBlockHeaders(entry streamTermEntry, rawBuf []byte, dst []streamBlockHeader) ([]byte, []streamBlockHeader, int64, error) {
@@ -1854,7 +1853,7 @@ func (sr *SealedReader) TopKPhrase(
 		return out, stats, nil
 	}
 	if !sr.hasPositions {
-		return out, stats, fmt.Errorf("tin stream: index has no positional streams")
+		return out, stats, errNoPositions
 	}
 	sc, pooled := borrowScratch(scratch)
 	defer releaseScratch(sc, pooled)
@@ -1874,7 +1873,7 @@ func (sr *SealedReader) TopKPhrase(
 	if anchor == -1 {
 		// All-Any phrase: every window of len(ph) words in every document.
 		nLen := uint32(len(ph))
-		var matched []DocID
+		matched := sc.phMatched[:0]
 		tf := sc.tf[:0]
 		dl := sc.dl[:0]
 		for i, length := range sr.lenVals {
@@ -1890,60 +1889,24 @@ func (sr *SealedReader) TopKPhrase(
 				dl = append(dl, float64(length))
 			}
 		}
-		if len(matched) == 0 {
-			return out, stats, nil
-		}
-		idfV := idf(int(sr.nDocs), len(matched))
-		avg := sr.AvgDocLen()
-		scores := bm25Scores(idfV, avg, boost, tf, dl, sc.sc[:0])
-		h := sc.heap[:0]
-		for i, d := range matched {
-			h = append(h, Scored{Doc: d, Score: scores[i]})
-		}
-		sortScored(h)
-		if topK > 0 && len(h) > topK {
-			h = h[:topK]
-		}
-		sc.tf, sc.dl, sc.sc, sc.heap = tf[:0], dl[:0], scores[:0], h[:0]
-		return append(out, h...), stats, nil
+		sc.phMatched = matched[:0]
+		return sr.phraseTopK(sc, matched, tf, dl, boost, topK, out), stats, nil
 	}
 
-	// Build term caches for every unique term hash appearing in ph.
-	termCaches := make(map[uint64]*streamPosTermCache, len(ph)*2)
-	for _, slot := range ph {
+	// One positional cache per distinct alternative, sized before use.
+	if err := sr.openPhraseCaches(sc, ph, &stats); err != nil {
+		return out, stats, err
+	}
+	for t, slot := range ph {
 		if slot.Any {
 			continue
 		}
-		if len(slot.Alts) == 0 {
-			return out, stats, nil
-		}
 		anyLive := false
-		for _, h := range slot.Alts {
-			if _, ok := termCaches[h]; ok {
+		for _, ci := range sc.slotCaches(t) {
+			if len(sc.posCaches[ci].hdrs) > 0 {
 				anyLive = true
-				continue
+				break
 			}
-			entry, ok := sr.findTerm(h)
-			if !ok || entry.docFreq == 0 || entry.nBlocks == 0 {
-				continue
-			}
-			var hdrRead int64
-			var err error
-			var hdrs []streamBlockHeader
-			sc.hdrBytes, hdrs, hdrRead, err = sr.readBlockHeaders(entry, sc.hdrBytes, nil)
-			if err != nil {
-				return out, stats, err
-			}
-			stats.BlocksTotal += len(hdrs)
-			stats.BytesRead += hdrRead
-			termCaches[h] = &streamPosTermCache{
-				entry:   entry,
-				hdrs:    hdrs,
-				payBase: entry.termMetaOff + uint64(entry.nBlocks)*streamBlkHdrSize,
-				blk:     -1,
-				posBlk:  -1,
-			}
-			anyLive = true
 		}
 		if !anyLive {
 			return out, stats, nil
@@ -1951,16 +1914,16 @@ func (sr *SealedReader) TopKPhrase(
 	}
 
 	// Collect candidate docs by intersecting all constrained slots' doc sets.
-	var cands []DocID
+	cands := sc.phCands[:0]
 	firstSlot := true
-	for _, slot := range ph {
+	for t, slot := range ph {
 		if slot.Any {
 			continue
 		}
-		var slotDocs []DocID
-		for _, h := range slot.Alts {
-			tc := termCaches[h]
-			if tc == nil {
+		slotDocs := sc.phSlotDocs[:0]
+		for _, ci := range sc.slotCaches(t) {
+			tc := &sc.posCaches[ci]
+			if len(tc.hdrs) == 0 {
 				continue
 			}
 			var err error
@@ -1974,23 +1937,25 @@ func (sr *SealedReader) TopKPhrase(
 			slotDocs = slices.Compact(slotDocs)
 		}
 		if firstSlot {
-			cands = slotDocs
+			cands = append(cands, slotDocs...)
 			firstSlot = false
 		} else {
 			cands = intersectInto(cands, slotDocs, cands[:0])
 		}
+		sc.phSlotDocs = slotDocs[:0]
 		if len(cands) == 0 {
+			sc.phCands = cands
 			return out, stats, nil
 		}
 	}
 
 	// Verify positional chains on candidate documents only.
-	slotsBuf := make([]uint32, len(ph))
-	var posStage []uint32
-	var matched []DocID
+	slotsBuf := extendN(sc.phSlots[:0], len(ph))
+	posStage := sc.phStage[:0]
+	matched := sc.phMatched[:0]
 	tf := sc.tf[:0]
 	dl := sc.dl[:0]
-	lists := make([][]uint32, len(ph))
+	lists := extendN(sc.phLists[:0], len(ph))
 
 	for _, doc := range cands {
 		docLen := sr.docLength(doc)
@@ -2005,9 +1970,9 @@ func (sr *SealedReader) TopKPhrase(
 				continue
 			}
 			start := len(stage)
-			for _, h := range slot.Alts {
-				tc := termCaches[h]
-				if tc == nil {
+			for _, ci := range sc.slotCaches(t) {
+				tc := &sc.posCaches[ci]
+				if len(tc.hdrs) == 0 {
 					continue
 				}
 				var err error
@@ -2044,10 +2009,17 @@ func (sr *SealedReader) TopKPhrase(
 			dl = append(dl, float64(docLen))
 		}
 	}
+	clear(lists)
+	sc.phCands, sc.phSlots, sc.phStage, sc.phLists, sc.phMatched = cands[:0], slotsBuf[:0], posStage[:0], lists[:0], matched[:0]
+	return sr.phraseTopK(sc, matched, tf, dl, boost, topK, out), stats, nil
+}
 
+// phraseTopK scores a phrase's matched documents from their occurrence
+// counts and appends the ranked top-K.
+func (sr *SealedReader) phraseTopK(sc *SealedReadScratch, matched []DocID, tf, dl []float64, boost float64, topK int, out []Scored) []Scored {
 	if len(matched) == 0 {
 		sc.tf, sc.dl = tf[:0], dl[:0]
-		return out, stats, nil
+		return out
 	}
 	idfV := idf(int(sr.nDocs), len(matched))
 	avg := sr.AvgDocLen()
@@ -2061,58 +2033,44 @@ func (sr *SealedReader) TopKPhrase(
 		h = h[:topK]
 	}
 	sc.tf, sc.dl, sc.sc, sc.heap = tf[:0], dl[:0], scores[:0], h[:0]
-	return append(out, h...), stats, nil
+	return append(out, h...)
 }
 
-// Score executes a parsed TINQL Query directly against io.ReaderAt when the
-// query shape is supported by the streaming engine (OpTerm, all-term OpOr,
-// all-term OpAnd, and OpPhrase when HasPositions() holds). For unsupported
-// compound/span-relation shapes, it returns handled=false cleanly so callers
-// can fall back to an in-memory Index.
+// Score executes a parsed TINQL Query directly against io.ReaderAt, for
+// every operator, with the bits and top-K Index.Score returns over the
+// same postings. Single terms, all-term ORs (Block-Max WAND), all-term
+// ANDs, and phrases run their dedicated streams; every other shape runs
+// the shared evaluator over the stream (sealed_source.go). A positional
+// shape against a stream without positional sections, or a corrupt block,
+// returns the error.
 func (sr *SealedReader) Score(
 	q Query,
 	topK int,
 	scratch *SealedReadScratch,
 	out []Scored,
-) ([]Scored, StreamStats, bool, error) {
-	var stats StreamStats
+) ([]Scored, StreamStats, error) {
 	switch q.Op {
 	case OpTerm:
-		res, st, err := sr.TopKTerm(q.Term, q.boostOf(), topK, scratch, out)
-		return res, st, true, err
+		return sr.TopKTerm(q.Term, q.boostOf(), topK, scratch, out)
 	case OpOr:
-		if len(q.Kids) == 0 {
-			return out, stats, true, nil
+		if len(q.Kids) > 0 && allTerms(q.Kids) {
+			return sr.TopKOrWAND(q.Kids, q.boostOf(), topK, scratch, out)
 		}
-		if allTerms(q.Kids) {
-			res, st, err := sr.TopKOrWAND(q.Kids, q.boostOf(), topK, scratch, out)
-			return res, st, true, err
-		}
-		return out, stats, false, nil
 	case OpAnd:
-		if len(q.Kids) == 0 {
-			return out, stats, true, nil
+		if len(q.Kids) > 0 && allTerms(q.Kids) {
+			return sr.TopKAnd(q.Kids, q.boostOf(), topK, scratch, out)
 		}
-		if allTerms(q.Kids) {
-			res, st, err := sr.TopKAnd(q.Kids, q.boostOf(), topK, scratch, out)
-			return res, st, true, err
-		}
-		return out, stats, false, nil
 	case OpPhrase:
-		if !sr.hasPositions {
-			return out, stats, false, nil
-		}
-		res, st, err := sr.TopKPhrase(q.Phrase, q.Slop, q.boostOf(), topK, scratch, out)
-		return res, st, true, err
-	default:
-		return out, stats, false, nil
+		return sr.TopKPhrase(q.Phrase, q.Slop, q.boostOf(), topK, scratch, out)
 	}
+	return sr.scoreGeneric(q, topK, scratch, out)
 }
 
 // MaterializeIndex reconstructs a full sealed in-memory *Index (including
 // postings, positions, dictionary, and docMeta.terms for Remove/Add) from sr's
-// backing io.ReaderAt. Callers use this lazily when an incremental mutation or
-// unsupported complex span-relation query requires an in-memory Index.
+// backing io.ReaderAt. Queries never need it (Match, Score, and
+// RefreshScoreStats stream every operator); callers hydrate only to mutate
+// (incremental builds) or on explicit request.
 func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 	if !sr.hasPositions {
 		return nil, fmt.Errorf("tin stream: cannot materialize index without positional streams")
@@ -2280,7 +2238,14 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 	}
 	ix.docTerms = make([]uint64, 0, totalDocTerms)
 	for id, terms := range docTerms {
-		meta := ix.docs[id]
+		// Only the length table defines documents: a posting row whose
+		// document it lacks stays a posting (scored at length 0) and never
+		// becomes a document for `*`, phrases, or filters, exactly as the
+		// reader evaluates it.
+		meta, ok := ix.docs[id]
+		if !ok {
+			continue
+		}
 		meta.termOff = uint32(len(ix.docTerms))
 		meta.termLen = uint32(len(terms))
 		ix.docTerms = append(ix.docTerms, terms...)

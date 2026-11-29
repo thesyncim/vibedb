@@ -120,7 +120,6 @@ type queryScratch struct {
 	blkVictim       uint64
 	termLists       []*postings
 	wandCurs        []wandCursor
-	matchKeep       []DocID
 	matchCands      []DocID
 	matchSlotLists  [][]uint32
 	matchChainSlots []uint32
@@ -134,6 +133,9 @@ type queryScratch struct {
 	runEnds  []int
 	runHeads []runHead
 	mergeOut []Scored
+	// docStack stages boolean match levels (see pushMatch): each level's
+	// kids land in consecutive runs above its mark and combine in place.
+	docStack []DocID
 	// Per-query memoized length chunk cache (race-free under RLock).
 	lenCacheOK   bool
 	lenCacheKey  uint32

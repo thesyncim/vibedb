@@ -691,9 +691,9 @@ func buildTinSnapshotIncremental(
 // TinSearch is the Go API for full-text search over one path: it resolves
 // the tin index covering path in the snapshot's generation, parses tinql
 // against that generation's index, and returns up to topK hits by BM25
-// score. When backed by a streaming on-disk SealedReader, supported queries
-// (single-term, AND, OR, prefix/wildcard, phrase) stream directly from disk
-// via io.ReaderAt without hydrating postings into Go heap. A missing index
+// score. When backed by a streaming on-disk SealedReader, every query
+// streams directly from disk via io.ReaderAt without hydrating postings
+// into the Go heap. A missing index
 // reports store.ErrIndexNotFound and an invalid query reports its TINQL parse
 // error; topK <= 0 returns no hits.
 func (c *Collection) TinSearch(
@@ -710,23 +710,14 @@ func (c *Collection) TinSearch(
 	}
 	var scored []tin.Scored
 	if sr := build.readers[name]; sr != nil {
+		// Every shape streams from the sidecar; a corrupt block fails the
+		// search closed rather than hydrating around it.
 		q, err := sr.ParseTINQL(tinql)
 		if err != nil {
 			return nil, err
 		}
-		res, _, handled, err := sr.Score(q, topK, nil, nil)
-		if err == nil && handled {
-			scored = res
-		} else {
-			ix, err := build.ensureIndex(name)
-			if err != nil {
-				return nil, err
-			}
-			q, err := ix.ParseTINQL(tinql)
-			if err != nil {
-				return nil, err
-			}
-			scored = ix.Score(q, topK, nil)
+		if scored, _, err = sr.Score(q, topK, nil, nil); err != nil {
+			return nil, err
 		}
 	} else {
 		ix, err := build.ensureIndex(name)

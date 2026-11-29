@@ -167,6 +167,12 @@ type Workspace struct {
 	// plan carries no ==> node, so a reused Workspace never retains a
 	// build past its snapshot.
 	matchTinBuilds []*durable.TinBuild
+	// matchTinScratch stages streaming sidecar reads for the durable
+	// probe and SCORE() statistics; both run once per execution, on the
+	// executing goroutine, so one warm scratch serves every slot. It is
+	// allocated on first durable ==> use (see tinScratch), so executions
+	// without full text never carry it.
+	matchTinScratch *tin.SealedReadScratch
 	// matchTinRouter is the live primary router the durable probe
 	// validates candidate buckets against at plan time. It is set before
 	// planning and read-only after, like matchQueries; a stale resolution
@@ -182,14 +188,11 @@ type Workspace struct {
 	// reuse its capacity; entries are valid only for the execution that
 	// filled them.
 	matchScored []tin.Scored
-	// tinTopKUsed reports whether the last execution restricted its scan
-	// through the index-driven top-K path. Tests assert engagement;
-	// production ignores it.
-	tinTopKUsed bool
-	// tinTopKPlan is the plan whose restriction engaged, set alongside
-	// tinTopKUsed. Sort-skip readers match it against their own
-	// statement's plan pointer, so a restriction decided for one plan
-	// can never skip work for another sharing this Workspace.
+	// tinTopKPlan is the plan whose index-driven top-K restriction engaged
+	// in the last execution, or nil when none did. The pointer is the whole
+	// signal: sort-skip readers match it against their own statement's
+	// plan, so a restriction decided for one plan can never skip work for
+	// another sharing this Workspace.
 	tinTopKPlan *plan
 	// matchScoreStats parallels matchQueries: the BM25 statistics for the
 	// SCORE() slot, refreshed per execution by the scalar stage (not by
@@ -807,7 +810,6 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 	}
 	w.candidateUsed = 0
 	w.storeMaskUsed = 0
-	w.tinTopKUsed = false
 	w.tinTopKPlan = nil
 	w.clearColumnarGroupOrdered()
 	w.text = w.text[:0]
@@ -972,7 +974,7 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 	// only compact mode enumerates the verdict set in storeRows; a
 	// non-compact scan leaves storeRows empty and filters by mask probe
 	// plus recheck, so it stays on the rechecked path.
-	proven := w.tinTopKUsed || (compact && maskExact && masks != nil)
+	proven := topK || (compact && maskExact && masks != nil)
 	if proven && !p.hasSQLJoinComparison() && !p.runtimeSQLPaths && len(p.joins) == 0 &&
 		p.where != nil && p.where.kind == predMatch && len(p.where.kids) == 0 {
 		// Extract the filter columns the later stages still read and

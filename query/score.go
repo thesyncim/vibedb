@@ -265,9 +265,14 @@ func (r *statementScalar) bindScore(w *Workspace) error {
 		// Segmented heap path: statistics merge exactly like the single
 		// index's, so per-row SCORE() stays bit-identical.
 		tin.RefreshSegmentedStats(w.matchShards[r.scoreSlot], w.matchQueries[r.scoreSlot], stats)
-	} else if r.scoreSlot < len(w.matchTinBuilds) && w.matchTinBuilds[r.scoreSlot] != nil &&
-		w.matchTinBuilds[r.scoreSlot].Index() != nil {
-		w.matchTinBuilds[r.scoreSlot].Index().RefreshScoreStats(w.matchQueries[r.scoreSlot], stats)
+	} else if r.scoreSlot < len(w.matchTinBuilds) && w.matchTinBuilds[r.scoreSlot].Ready() {
+		// Durable path: a sidecar-backed build pins the statistics from
+		// its streaming reader, without hydrating postings.
+		if _, err := w.matchTinBuilds[r.scoreSlot].RefreshScoreStats(
+			w.matchQueries[r.scoreSlot], stats, w.tinScratch(w.matchTinBuilds[r.scoreSlot]),
+		); err != nil {
+			return err
+		}
 	} else {
 		*stats = tin.ScoreStats{}
 	}
