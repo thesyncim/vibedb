@@ -294,9 +294,15 @@ func runServeNode(args []string) int {
 	controllerLeaseDir := fs.String("controller-lease-dir", "", "optional shared directory for durable CAS-fenced controller lease failover across physical-node frontends")
 	controllerLeaseKey := fs.String("controller-lease-key", "vibedb/controller/primary", "lease key name inside -controller-lease-dir")
 	controllerLeaseTTL := fs.Duration("controller-lease-ttl", 10*time.Second, "controller lease TTL when -controller-lease-dir is set")
+	pitrFlags := registerPITRFlags(fs)
 	if err := fs.Parse(args); err != nil || *manifestPath == "" || fs.NArg() != 0 ||
 		!validRF3ExecutionLanes(*executionLanes) || *frontendDrainGrace < 0 || *slowQueryThreshold < 0 || *controllerLeaseTTL < 0 {
 		usage()
+		return 2
+	}
+	pitrCfg, err := pitrFlags.config()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error PITR configuration: %v\n", err)
 		return 2
 	}
 	manifest, err := loadRF3Manifest(*manifestPath)
@@ -304,6 +310,7 @@ func runServeNode(args []string) int {
 		fmt.Fprintf(os.Stderr, "error RF3 node manifest: %v\n", err)
 		return 2
 	}
+	manifest.PITR = pitrCfg
 	if manifest.NodeLog == nil || len(manifest.Groups) == 0 && manifest.NodeIncarnation == 0 {
 		fmt.Fprintln(os.Stderr, "error RF3 node manifest: serve-node requires a grouped node_log and empty-node incarnation when groups are absent")
 		return 2

@@ -116,9 +116,15 @@ func runServeRF3(args []string) int {
 	manifestPath := fs.String("manifest", "", "canonical prepared RF3 member manifest")
 	reload := fs.Bool("reload-prepared-groups", false, "allow SIGHUP to append durably prepared groups from the same manifest")
 	executionLanes := fs.Int("execution-lanes", rf3DefaultExecutionLanes, "power-of-two Raft execution lanes")
+	pitrFlags := registerPITRFlags(fs)
 	if err := fs.Parse(args); err != nil || *manifestPath == "" || fs.NArg() != 0 ||
 		!validRF3ExecutionLanes(*executionLanes) {
 		usage()
+		return 2
+	}
+	pitrCfg, err := pitrFlags.config()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error PITR configuration: %v\n", err)
 		return 2
 	}
 	manifest, err := loadRF3Manifest(*manifestPath)
@@ -126,6 +132,7 @@ func runServeRF3(args []string) int {
 		fmt.Fprintf(os.Stderr, "error RF3 manifest: %v\n", err)
 		return 2
 	}
+	manifest.PITR = pitrCfg
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	stopReload := configureRF3ManifestReload(&manifest, *manifestPath, *reload)
@@ -1503,6 +1510,14 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			primary, nativeFinished = fmt.Errorf("RF3 native listener stopped during frontend startup: %w", err), true
 		}
 	}
+	var pitrArchiver *pitrShardArchiver
+	if manifest.PITR != nil && manifest.PITR.Enabled() && primary == nil && !frontendStartupCanceled {
+		var pitrErr error
+		pitrArchiver, pitrErr = startRF3PITRArchiver(parent, *manifest.PITR, preparedSet.groups)
+		if pitrErr != nil {
+			primary = fmt.Errorf("RF3 PITR archiver startup: %w", pitrErr)
+		}
+	}
 	topology := "RF3"
 	if manifest.DevelopmentOnly {
 		topology = "RF1-development-only-no-HA"
@@ -1597,6 +1612,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	stopControl(context.Canceled)
 	if !controlFinished {
 		primary = errors.Join(primary, componentShutdownError(<-controlDone))
+	}
+	if pitrArchiver != nil {
+		flushCtx, cancelFlush := context.WithTimeout(context.Background(), rf3PITRShutdownFlushTimeout)
+		primary = errors.Join(primary, pitrArchiver.Close(flushCtx))
+		cancelFlush()
 	}
 	primary = errors.Join(primary, splitRuntime.Close())
 	splitRuntime = nil

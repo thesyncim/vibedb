@@ -63,6 +63,7 @@ type rf3Manifest struct {
 	MemberCount          uint8
 	EnrolledTarget       *rf3ManifestEnrolledTarget
 	Groups               []rf3ManifestGroup
+	PITR                 *rf3PITRConfig
 }
 
 type rf3ManifestGroup struct {

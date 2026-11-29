@@ -25,6 +25,7 @@ func stripRF3RuntimeOps(m rf3Manifest) rf3Manifest {
 		gw.RuntimeOps = rf3ServeNodeRuntimeOps{}
 		m.Gateway = &gw
 	}
+	m.PITR = nil
 	return m
 }
 
@@ -233,6 +234,7 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 		// Preserve CLI-supplied process ops across manifest reloads.
 		next.Gateway.RuntimeOps = current.Gateway.RuntimeOps
 	}
+	next.PITR = current.PITR
 	if err := validateRF3GroupTransition(*current, next); err != nil {
 		return err
 	}
