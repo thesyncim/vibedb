@@ -223,7 +223,7 @@ func TestDevPhysicalPlannedPlacementAndCapacity(t *testing.T) {
 			var inventory devTableInventory
 			seen := map[string]bool{}
 			for ordinal := range 3 {
-				table, err := planDevPhysicalTable(cluster, fmt.Sprintf("table_%d", ordinal), "/id", fmt.Sprintf("CREATE TABLE table_%d (PRIMARY KEY (id))", ordinal), uint64(ordinal))
+				table, err := planDevPhysicalTable(cluster, devTableProvision{Table: fmt.Sprintf("table_%d", ordinal), PrimaryKey: "/id", CreateTable: fmt.Sprintf("CREATE TABLE table_%d (PRIMARY KEY (id))", ordinal)}, uint64(ordinal))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -271,7 +271,7 @@ func TestDevPhysicalPlannedPlacementAndCapacity(t *testing.T) {
 				}
 			}
 			before, _ := vibejson.Marshal(&cluster)
-			if _, err := planDevPhysicalTable(cluster, "full", "/id", "CREATE TABLE full (PRIMARY KEY (id))", inventory.NextPlacement); err == nil {
+			if _, err := planDevPhysicalTable(cluster, devTableProvision{Table: "full", PrimaryKey: "/id", CreateTable: "CREATE TABLE full (PRIMARY KEY (id))"}, inventory.NextPlacement); err == nil {
 				t.Fatal("accepted group above per-node capacity")
 			}
 			after, _ := vibejson.Marshal(&cluster)
@@ -454,7 +454,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 			if err := os.WriteFile(schema, []byte("CREATE TABLE recover_alpha (value TEXT, PRIMARY KEY (id))"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := ensureDevTables(root, wrapper, &cluster, schema); err == nil {
+			if err := ensureDevTables(root, wrapper, &cluster, schema, nil); err == nil {
 				t.Fatal("injected member preparation failure did not fail")
 			}
 			inventoryPath := filepath.Join(root, "tables.vibejson")
@@ -476,7 +476,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 			if err != nil {
 				t.Fatal("physical restart failed", err)
 			}
-			if err := ensureDevTables(root, binary, &cluster, ""); err != nil {
+			if err := ensureDevTables(root, binary, &cluster, "", nil); err != nil {
 				t.Fatal("resume failed", err)
 			}
 			after, err := os.ReadFile(inventoryPath)
@@ -502,7 +502,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 			if err := os.Remove(alphaBundlePath); err != nil {
 				t.Fatal(err)
 			}
-			if err := ensureDevTables(root, binary, &cluster, ""); err != nil {
+			if err := ensureDevTables(root, binary, &cluster, "", nil); err != nil {
 				t.Fatalf("exact bundle recovery from durable witnesses: %v", err)
 			}
 			retainedFragment, readErr := os.ReadFile(alphaFragmentPath)
@@ -519,7 +519,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 			if err := os.Remove(alphaFragmentPath); err != nil {
 				t.Fatal(err)
 			}
-			if err := ensureDevTables(root, binary, &cluster, ""); err != nil {
+			if err := ensureDevTables(root, binary, &cluster, "", nil); err != nil {
 				t.Fatalf("bundle-backed fragment recovery: %v", err)
 			}
 			restoredFragment, err := os.ReadFile(alphaFragmentPath)
@@ -594,7 +594,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 							t.Fatal(err)
 						}
 					})
-					if err := ensureDevTables(root, binary, &cluster, ""); err == nil {
+					if err := ensureDevTables(root, binary, &cluster, "", nil); err == nil {
 						t.Fatal("accepted a substituted completed preparation witness")
 					}
 					retained, err := os.ReadFile(mismatch.path)
@@ -607,7 +607,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 				if err := os.WriteFile(schema, []byte("CREATE TABLE "+name+" (value TEXT, PRIMARY KEY (id))"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				if err := ensureDevTables(root, binary, &cluster, schema); err != nil {
+				if err := ensureDevTables(root, binary, &cluster, schema, nil); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -632,7 +632,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 			if err := os.WriteFile(alphaBundlePath, betaBundle, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := ensureDevTables(root, binary, &cluster, ""); err == nil {
+			if err := ensureDevTables(root, binary, &cluster, "", nil); err == nil {
 				t.Fatal("accepted a foreign bundle for a marker-1 table")
 			}
 			if _, err := os.Stat(alphaFragmentPath); !errors.Is(err, os.ErrNotExist) {
@@ -645,7 +645,7 @@ func TestDevPhysicalRealPreparationRecoversExactPlans(t *testing.T) {
 			if err := os.WriteFile(alphaBundlePath, alphaBundle, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := ensureDevTables(root, binary, &cluster, ""); err != nil {
+			if err := ensureDevTables(root, binary, &cluster, "", nil); err != nil {
 				t.Fatalf("restoring alpha bundle after substitution: %v", err)
 			}
 			raw, _ = os.ReadFile(inventoryPath)

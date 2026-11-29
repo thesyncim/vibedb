@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibejson"
 )
@@ -64,18 +65,28 @@ func OpenReplicatedTableProvision(raw []byte) (*Snapshot, error) {
 }
 
 // BuildReplicatedTableAddition merges one explicitly provisioned independent
-// distribution into the current catalog. It cannot replace a table, alter a
-// route, or change an existing endpoint. An identical declaration is resumable.
-// This is a cold topology operation, not SQL execution or query fanout.
+// distribution into the current catalog. The distribution carries exactly one
+// base table (relation 1) plus the colocated relations of that table's own
+// global indexes, and every index descriptor names only that base table. It
+// cannot replace a table, alter a route, or change an existing endpoint. An
+// identical declaration is resumable. This is a cold topology operation, not
+// SQL execution or query fanout.
 func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error) {
 	if current == nil || addition == nil || current.generation == math.MaxUint64 ||
-		len(addition.config.Distributions) != 1 || len(addition.config.Placements) != 1 ||
-		len(addition.config.Manifests) != 1 || len(addition.replicatedTables) != 1 ||
-		len(addition.replicatedShards) != 1 || len(addition.plannerIndexes) != 0 || addition.durableRequestLedgerTopology != nil {
+		len(addition.config.Distributions) != 1 || len(addition.config.Placements) == 0 ||
+		len(addition.config.Manifests) != 1 || len(addition.replicatedTables) != len(addition.config.Placements) ||
+		len(addition.replicatedShards) != 1 || addition.durableRequestLedgerTopology != nil {
 		return nil, &CatalogError{Reason: "table addition requires one independent provisioned RF3 table"}
 	}
-	profile := addition.replicatedTableProfiles()[0]
-	placement := addition.config.Placements[0]
+	profiles := addition.replicatedTableProfiles()
+	profile, placement, err := replicatedProvisionBase(addition, profiles)
+	if err != nil {
+		return nil, err
+	}
+	indexes := addition.indexDescriptors()
+	if err := validateReplicatedProvisionRelations(addition, profile, profiles, indexes); err != nil {
+		return nil, err
+	}
 	if current.tableRetirement != nil && (current.tableRetirement.Table == profile.Table ||
 		current.tableRetirement.Distribution == placement.Distribution) {
 		// A supervisor restart may still present the immutable provision fragment
@@ -87,14 +98,17 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 		}
 		return nil, &CatalogError{Reason: "table addition conflicts with pending retirement cleanup"}
 	}
-	for _, existing := range current.replicatedTableProfiles() {
+	currentProfiles := current.replicatedTableProfiles()
+	for _, existing := range currentProfiles {
 		if existing.Table != profile.Table {
 			continue
 		}
-		old, ok := current.Placement(profile.Table)
-		if !ok || !replicatedProvisionProfileMatches(existing, profile) ||
-			old.Distribution != placement.Distribution || !slices.Equal(old.Columns, placement.Columns) {
-			return nil, &CatalogError{Reason: "table addition conflicts with an existing table"}
+		// Resume proves every provisioned relation, not only the base: a
+		// colocated global relation is part of the same immutable proof.
+		for _, origin := range profiles {
+			if !replicatedProvisionRelationRetained(current, addition, currentProfiles, origin) {
+				return nil, &CatalogError{Reason: "table addition conflicts with an existing table"}
+			}
 		}
 		var oldDeclarations []ReplicatedTableDeclaration
 		for _, d := range current.ReplicatedTableDeclarations() {
@@ -106,10 +120,19 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 			oldDeclarations, addition.ReplicatedTableDeclarations()) {
 			return nil, &CatalogError{Reason: "table declaration differs on resume"}
 		}
+		if !replicatedProvisionIndexesRetained(existing.SchemaGeneration, profile.SchemaGeneration,
+			current.indexDescriptors(), indexes) {
+			return nil, &CatalogError{Reason: "table index declaration differs on resume"}
+		}
 		return current, nil
 	}
 	if _, exists := current.Spec(placement.Distribution); exists {
 		return nil, &CatalogError{Reason: "table addition distribution already exists"}
+	}
+	for _, added := range addition.config.Placements {
+		if _, exists := current.Placement(added.Table); exists {
+			return nil, &CatalogError{Reason: "table addition relation name already exists"}
+		}
 	}
 	config := cloneConfig(current.config)
 	config.Distributions = append(config.Distributions, addition.config.Distributions...)
@@ -123,19 +146,108 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 		endpoints[id] = address
 	}
 	descriptors := append(current.replicatedDescriptors(), addition.replicatedDescriptors()...)
-	profiles := append(current.replicatedTableProfiles(), profile)
+	nextProfiles := append(currentProfiles, profiles...)
 	declarations := append(current.ReplicatedTableDeclarations(), addition.ReplicatedTableDeclarations()...)
-	next, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, current.generation+1, current.indexDescriptors(), current.statistics.Descriptors(), descriptors, profiles, declarations)
+	// The addition's index IDs were fixed at preparation; the lifetime
+	// high-water check in advanceCatalogState rejects any reused below it.
+	nextIndexes := append(current.indexDescriptors(), indexes...)
+	next, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, current.generation+1, nextIndexes, current.statistics.Descriptors(), descriptors, nextProfiles, declarations)
 	if err != nil {
 		return nil, err
 	}
 	return advanceCatalogState(current, next)
 }
 
+// replicatedProvisionBase selects the single base relation of a provisioning
+// fragment. Selection never depends on profile order.
+func replicatedProvisionBase(addition *Snapshot, profiles []ReplicatedTableProfile) (ReplicatedTableProfile, distribution.TablePlacement, error) {
+	var base ReplicatedTableProfile
+	found := 0
+	for _, candidate := range profiles {
+		if candidate.Relation == 1 {
+			base = candidate
+			found++
+		}
+	}
+	placement, placed := addition.Placement(base.Table)
+	if found != 1 || !placed {
+		return ReplicatedTableProfile{}, distribution.TablePlacement{}, &CatalogError{Reason: "table addition requires exactly one base relation"}
+	}
+	return base, placement, nil
+}
+
+// Every non-base relation must be the hidden relation of exactly one global
+// index on the base table, and every index must describe that base table. A
+// fragment therefore cannot smuggle a second user table into a shared group.
+func validateReplicatedProvisionRelations(addition *Snapshot, base ReplicatedTableProfile,
+	profiles []ReplicatedTableProfile, indexes []IndexDescriptor,
+) error {
+	owners := make(map[string]int, len(indexes))
+	for _, index := range indexes {
+		if index.Table != base.Table {
+			return &CatalogError{Reason: "table addition index names another table"}
+		}
+		if index.Flags&IndexGlobal != 0 {
+			owners[index.Relation]++
+		}
+	}
+	distributionName := addition.config.Distributions[0].Name
+	for _, candidate := range profiles {
+		placement, placed := addition.Placement(candidate.Table)
+		if !placed || placement.Distribution != distributionName {
+			return &CatalogError{Reason: "table addition relation is outside its distribution"}
+		}
+		if candidate.Relation != 1 && owners[candidate.Table] != 1 {
+			return &CatalogError{Reason: "table addition relation is not one global index of its base table"}
+		}
+		delete(owners, candidate.Table)
+	}
+	if len(owners) != 0 {
+		return &CatalogError{Reason: "table addition global index relation is not provisioned"}
+	}
+	return nil
+}
+
+func replicatedProvisionRelationRetained(current, addition *Snapshot, currentProfiles []ReplicatedTableProfile,
+	origin ReplicatedTableProfile,
+) bool {
+	added, _ := addition.Placement(origin.Table)
+	for _, existing := range currentProfiles {
+		if existing.Table != origin.Table {
+			continue
+		}
+		old, ok := current.Placement(origin.Table)
+		return ok && replicatedProvisionProfileMatches(existing, origin) &&
+			old.Distribution == added.Distribution && slices.Equal(old.Columns, added.Columns)
+	}
+	return false
+}
+
 func replicatedProvisionDeclarationsMatch(currentGeneration, originGeneration uint64,
 	current, origin []ReplicatedTableDeclaration,
 ) bool {
 	return currentGeneration > originGeneration || slices.Equal(current, origin)
+}
+
+// An authorized schema cut may drop a creation-time index; until one advances
+// the generation every provisioned descriptor must still be present unchanged.
+func replicatedProvisionIndexesRetained(currentGeneration, originGeneration uint64,
+	current, origin []IndexDescriptor,
+) bool {
+	if currentGeneration > originGeneration {
+		return true
+	}
+	for _, want := range origin {
+		if !slices.ContainsFunc(current, func(have IndexDescriptor) bool {
+			return have.IndexID == want.IndexID && have.Incarnation == want.Incarnation &&
+				have.Table == want.Table && have.Name == want.Name && have.Relation == want.Relation &&
+				slices.Equal(have.Paths, want.Paths) && slices.Equal(have.LocatorPaths, want.LocatorPaths) &&
+				have.PrimaryPath == want.PrimaryPath && have.Flags == want.Flags && have.Lifecycle == want.Lifecycle
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func replicatedProvisionProfileMatches(current, origin ReplicatedTableProfile) bool {
@@ -184,9 +296,13 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTable(ctx contex
 	if !ok {
 		return ErrReplicatedRoute
 	}
+	base, _, err := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
+	if err != nil {
+		return err
+	}
 	_, err = authority.executor.ReadPoint(authorized, route, ReplicatedPointRead{
-		Relation: addition.replicatedTableProfiles()[0].Relation, Key: key, MinimumApplied: 1,
-		MaxValueBytes: addition.replicatedTableProfiles()[0].MaxDocumentBytes, Linearizable: true,
+		Relation: base.Relation, Key: key, MinimumApplied: 1,
+		MaxValueBytes: base.MaxDocumentBytes, Linearizable: true,
 	})
 	if err != nil {
 		return err

@@ -25,13 +25,27 @@ Launches and supervises a local RF3 (or RF1 no-HA) development cluster
 ```sh
 vibedb cluster dev --root <abs-path> [--replicas 3] [--physical-nodes 3|6] \
   [--pg-listen 127.0.0.1:7432 | --pg-listens addr1,addr2,...] \
-  [--table-schema file.sql] [--read-authority=true|false] \
+  [--table-schema file.sql]... [--global-index name]... \
+  [--read-authority=true|false] \
   [--tls-ca-certificate ca.pem --tls-ca-key ca.key] \
   [--shard-binary path] [--diagnostics-on-exit]
 ```
 
 Child readiness timeout: 30 s; shutdown grace: 10 s; retained child log tail:
 64 KiB. Exits all children if any node stops.
+
+`--table-schema` takes one `CREATE TABLE` followed by zero or more
+`CREATE [UNIQUE] INDEX name ON table (cols);` statements. A non-unique index
+is local; `UNIQUE` is a global unique index; a non-unique index named by
+`--global-index` is a global non-unique index. A global index has exactly one
+column, which is not the primary key; its hidden relation is
+`<table>__<index>` in the table's own distribution. Each index needs an
+explicit lowercase name, `USING tin` is not accepted, and creation-time
+indexes need physical-node RF3. Indexes are created with the empty table, so
+no uniqueness build runs; online `CREATE UNIQUE INDEX` stays refused, a table
+with a global index cannot be dropped, and a duplicate unique value is
+reported as a transaction conflict (`40001`). SQL lookups by an indexed column
+are still scatter reads: the replicated read path has no global-index plan.
 
 ### PKI, policy, and version
 

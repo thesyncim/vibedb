@@ -94,7 +94,10 @@ bytes. Child roots follow the shard's rule,
   (`dev-hot-split.yml`); a base relation with a local index and a remote
   unique global index is process-qualified for one split (`ci.yml`
   `hot-shard-mutation`). Global-index and repeated descendant splits are
-  qualified in-process only.
+  qualified in-process; their launcher variants (`dev-hot-split.yml`,
+  repeated splits on the default table and an indexed table with local,
+  unique global, and non-unique global indexes) have no recorded passing run
+  yet.
 - Split roots are an explicit inventory registered at gateway startup and
   `CREATE TABLE`; no source is learned from a request. A retained child keeps
   its group, allocation generation, and digest, so it stays splittable under

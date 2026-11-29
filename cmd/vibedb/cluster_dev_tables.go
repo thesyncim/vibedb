@@ -16,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
@@ -40,6 +39,11 @@ type devTableProvision struct {
 	Distribution string `json:"distribution,omitempty"`
 	PrimaryKey   string `json:"primary_key"`
 	CreateTable  string `json:"create_table"`
+	// Indexes are the creation-time CREATE [UNIQUE] INDEX statements in
+	// declaration order; GlobalIndexes names the non-unique ones the operator
+	// placed as global relations. Everything else is derived on each start.
+	Indexes       []string `json:"indexes,omitempty"`
+	GlobalIndexes []string `json:"global_indexes,omitempty"`
 	// Zero is the original fragment-only grammar. New plans persist the
 	// bundle format before preparation so an interrupted fragment write cannot
 	// be silently downgraded to legacy startup.
@@ -70,27 +74,6 @@ func (table devTableProvision) artifactStem() string {
 	return "table-" + table.Table + "-" + table.GroupID[:12]
 }
 
-func parseDevTableDDL(source string) (string, string, error) {
-	tree, err := sqlast.ParseStatement(source)
-	if err != nil || tree.CreateTable == nil || tree.CreateTable.IfNotExists || len(tree.CreateTable.PrimaryKey) != 1 {
-		return "", "", fmt.Errorf("%w: one CREATE TABLE with one primary key is required", errDevCluster)
-	}
-	name := tree.CreateTable.Table
-	if name == devDataTable || name == devLedgerTable || name == gateway.ReplicatedCatalogTable || len(name) == 0 || len(name) > 63 {
-		return "", "", errDevCluster
-	}
-	for i, c := range name {
-		if !(c >= 'a' && c <= 'z' || c == '_' || i > 0 && c >= '0' && c <= '9') {
-			return "", "", errDevCluster
-		}
-	}
-	primary := string(tree.CreateTable.PrimaryKey[0].AppendPointer(nil))
-	if err := sqldriver.ValidateReplicatedChildSchemaDefinition(name, primary, source, nil, nil); err != nil {
-		return "", "", err
-	}
-	return name, primary, nil
-}
-
 func devRandomIdentity() (string, error) {
 	var id [16]byte
 	if _, err := cryptorand.Read(id[:]); err != nil {
@@ -99,7 +82,13 @@ func devRandomIdentity() (string, error) {
 	return hex.EncodeToString(id[:]), nil
 }
 
-func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, schemaPath string) error {
+// ensureDevTables reconciles the retained inventory and, when schemaPath is
+// set, declares one more table. globals selects that schema's non-unique
+// global indexes; it is meaningless without a schema path.
+func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, schemaPath string, globals []string) error {
+	if schemaPath == "" && len(globals) != 0 {
+		return fmt.Errorf("%w: --global-index requires the --table-schema that declares it", errDevCluster)
+	}
 	cluster.additionalCatalogs, cluster.dataServeManifests = nil, nil
 	inventoryPath := filepath.Join(root, "tables.vibejson")
 	var inventory devTableInventory
@@ -123,21 +112,23 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		return nil
 	}
 	if cluster.PhysicalNodes != 0 {
-		return ensureDevPhysicalTables(root, shardBinary, cluster, schemaPath, inventoryPath, inventory)
+		return ensureDevPhysicalTables(root, shardBinary, cluster, schemaPath, globals, inventoryPath, inventory)
 	}
 	if schemaPath != "" {
-		ddl, err := readDevFile(schemaPath, sqldriver.ReplicatedChildSchemaMaxBytes)
+		declared, err := readDevTableSchema(schemaPath, globals)
 		if err != nil {
 			return err
 		}
-		name, primary, err := parseDevTableDDL(string(ddl))
-		if err != nil {
-			return err
+		// The shared data-member layout has no relation bundle preparation;
+		// creation-time indexes exist only on physical-node RF3 groups.
+		if len(declared.Indexes) != 0 {
+			return fmt.Errorf("%w: table %q: creation-time indexes require physical-node RF3", errDevCluster, declared.Table)
 		}
+		name, primary, ddl := declared.Table, declared.PrimaryKey, declared.CreateTable
 		found := false
 		for _, table := range inventory.Tables {
 			if table.Table == name {
-				if table.CreateTable != string(ddl) {
+				if !sameDevTableDeclaration(table, declared) {
 					return fmt.Errorf("%w: table %q already has another declaration", errDevCluster, name)
 				}
 				found = true
@@ -147,7 +138,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			if len(inventory.Tables) >= 63 {
 				return fmt.Errorf("%w: data-node group limit", errDevCluster)
 			}
-			table := devTableProvision{Table: name, PrimaryKey: primary, CreateTable: string(ddl),
+			table := devTableProvision{Table: name, PrimaryKey: primary, CreateTable: ddl,
 				ProvisionBundleFormat: gateway.ReplicatedTableProvisionBundleFormat}
 			table.GroupID, err = devRandomIdentity()
 			if err != nil {
@@ -201,7 +192,8 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 	seen := make(map[string]bool, len(inventory.Tables))
 	for tableIndex, table := range inventory.Tables {
 		name, primary, err := parseDevTableDDL(table.CreateTable)
-		if err != nil || !validDevProvisionBundleFormat(table.ProvisionBundleFormat) || name != table.Table || primary != table.PrimaryKey || seen[name] ||
+		if err != nil || len(table.Indexes) != 0 || len(table.GlobalIndexes) != 0 ||
+			!validDevProvisionBundleFormat(table.ProvisionBundleFormat) || name != table.Table || primary != table.PrimaryKey || seen[name] ||
 			table.Distribution != "" && table.Distribution != "table-"+table.Table+"-"+table.GroupID[:min(12, len(table.GroupID))] {
 			return errors.Join(errDevCluster, err)
 		}
@@ -255,7 +247,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			// fragment or replacing the aggregate catalog. A substituted bundle
 			// must not poison either durable file on a failed restart.
 			if bundleErr == nil {
-				if err := validateDevPhysicalTableSplitSource(root, bundle, table, members, group); err != nil {
+				if err := validateDevPhysicalTableSplitSource(root, bundle, table, members, group, false); err != nil {
 					return err
 				}
 			}
@@ -287,7 +279,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			}
 			candidate := table
 			candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-			sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, true)
+			sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, true, false)
 			if sourceErr == nil {
 				bundle, bundleErr := gateway.AppendReplicatedTableProvisionBundle(nil, raw, sourceRaw)
 				if bundleErr != nil {
@@ -354,7 +346,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		}
 		candidate := table
 		candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-		sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, false)
+		sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, false, false)
 		if sourceErr != nil {
 			if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat {
 				return sourceErr
@@ -435,7 +427,7 @@ func retireDevTable(root, shardBinary string, cluster *devClusterManifest, table
 	if err = replaceDevFile(path, raw); err != nil {
 		return false, err
 	}
-	if err = ensureDevTables(root, shardBinary, cluster, ""); err != nil {
+	if err = ensureDevTables(root, shardBinary, cluster, "", nil); err != nil {
 		return false, err
 	}
 	return true, nil

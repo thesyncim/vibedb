@@ -454,32 +454,38 @@ type devPreparedRoute struct {
 	logicalSchemaDigest replication.Digest
 	schemaGeneration    uint64
 	table               gateway.ReplicatedTableProfile
+	// relations are the colocated global-index profiles, in slot order.
+	relations []gateway.ReplicatedTableProfile
 }
 
 type devPrepareManifest struct {
-	Root                  string                 `json:"root"`
-	Distribution          string                 `json:"distribution"`
-	Shard                 string                 `json:"shard"`
-	ClusterID             string                 `json:"cluster_id"`
-	ClusterIncarnation    string                 `json:"cluster_incarnation"`
-	TopologyRecoveryEpoch uint64                 `json:"topology_recovery_epoch"`
-	AllocationGeneration  uint64                 `json:"allocation_generation"`
-	ShardIncarnation      string                 `json:"shard_incarnation"`
-	GroupID               string                 `json:"group_id"`
-	MemberID              uint64                 `json:"member_id"`
-	StoreID               string                 `json:"store_id"`
-	Table                 string                 `json:"table"`
-	CreateTable           string                 `json:"create_table"`
-	Authority             devPrepareAuthority    `json:"authority"`
-	WAL                   devPrepareWAL          `json:"wal"`
-	Apply                 devPrepareApply        `json:"apply"`
-	Listeners             devPrepareListeners    `json:"listeners"`
-	TLS                   devPrepareTLS          `json:"tls"`
-	AuthorizationPolicy   string                 `json:"authorization_policy"`
-	SplitControl          devPrepareSplitControl `json:"split_control"`
-	DevelopmentOnly       bool                   `json:"development_only,omitempty"`
-	ReadAuthority         *devReadAuthority      `json:"read_authority,omitempty"`
-	Members               []devPrepareMember     `json:"members"`
+	Root                  string `json:"root"`
+	Distribution          string `json:"distribution"`
+	Shard                 string `json:"shard"`
+	ClusterID             string `json:"cluster_id"`
+	ClusterIncarnation    string `json:"cluster_incarnation"`
+	TopologyRecoveryEpoch uint64 `json:"topology_recovery_epoch"`
+	AllocationGeneration  uint64 `json:"allocation_generation"`
+	ShardIncarnation      string `json:"shard_incarnation"`
+	GroupID               string `json:"group_id"`
+	MemberID              uint64 `json:"member_id"`
+	StoreID               string `json:"store_id"`
+	Table                 string `json:"table"`
+	CreateTable           string `json:"create_table"`
+	// The preparer's exact grammar: local CREATE INDEX statements and one
+	// CREATE TABLE per global relation, then that relation's dense slot.
+	SchemaStatements    []string                                  `json:"schema_statements,omitempty"`
+	GlobalIndexes       []sqldriver.ReplicatedGlobalIndexRelation `json:"global_indexes,omitempty"`
+	Authority           devPrepareAuthority                       `json:"authority"`
+	WAL                 devPrepareWAL                             `json:"wal"`
+	Apply               devPrepareApply                           `json:"apply"`
+	Listeners           devPrepareListeners                       `json:"listeners"`
+	TLS                 devPrepareTLS                             `json:"tls"`
+	AuthorizationPolicy string                                    `json:"authorization_policy"`
+	SplitControl        devPrepareSplitControl                    `json:"split_control"`
+	DevelopmentOnly     bool                                      `json:"development_only,omitempty"`
+	ReadAuthority       *devReadAuthority                         `json:"read_authority,omitempty"`
+	Members             []devPrepareMember                        `json:"members"`
 }
 type devPrepareAuthority struct {
 	ActivePolicyGeneration uint64 `json:"active_policy_generation"`
@@ -580,8 +586,13 @@ func runClusterDev(args []string) int {
 	tlsCAKey := fs.String("tls-ca-key", "", "optional PEM CA private key paired with --tls-ca-certificate (never transmitted)")
 	readAuthority := fs.Bool("read-authority", false, "enable quorum read authority on every supported RF3 physical-node voter; omit to use the retained or platform default")
 	var tableSchemas []string
-	fs.Func("table-schema", "CREATE TABLE file to provision as an additional RF3 group; repeatable and retained on restart", func(path string) error {
+	fs.Func("table-schema", "CREATE TABLE file, optionally followed by CREATE [UNIQUE] INDEX statements, to provision as an additional RF3 group; repeatable and retained on restart", func(path string) error {
 		tableSchemas = append(tableSchemas, path)
+		return nil
+	})
+	var globalIndexes []string
+	fs.Func("global-index", "name of a non-unique index declared in one --table-schema to store as a global index; repeatable (UNIQUE indexes are always global)", func(name string) error {
+		globalIndexes = append(globalIndexes, name)
 		return nil
 	})
 	if err := fs.Parse(args); err != nil || fs.NArg() != 0 || *root == "" {
@@ -668,6 +679,12 @@ func runClusterDev(args []string) int {
 			return 1
 		}
 	}
+	// Refuse an unknown or ambiguous --global-index before any durable effect.
+	schemaGlobals, err := partitionDevGlobalIndexes(tableSchemas, globalIndexes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cluster dev: table schema: %v\n", err)
+		return 2
+	}
 	unlock, err := lockDevCluster(abs)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: acquire supervisor ownership: %v\n", err)
@@ -680,10 +697,10 @@ func runClusterDev(args []string) int {
 		return 1
 	}
 	if len(tableSchemas) == 0 {
-		tableSchemas = []string{""}
+		tableSchemas, schemaGlobals = []string{""}, [][]string{nil}
 	}
-	for _, schema := range tableSchemas {
-		if err := ensureDevTables(abs, shard, &manifest, schema); err != nil {
+	for index, schema := range tableSchemas {
+		if err := ensureDevTables(abs, shard, &manifest, schema, schemaGlobals[index]); err != nil {
 			fmt.Fprintf(os.Stderr, "cluster dev: prepare additional tables: %v\n", err)
 			return 1
 		}
@@ -1257,6 +1274,25 @@ func inspectDevPreparedRoute(
 	publishTable bool,
 	members []devClusterMember,
 ) (devPreparedRoute, error) {
+	return inspectDevPreparedBundleRoute(endpoints, role, distributionName, shard, table, primaryKey, group,
+		requestLedgerIdentity, publishTable, nil, members)
+}
+
+// inspectDevPreparedBundleRoute also authenticates the table's colocated
+// global relations; every member must expose the same dense relation slots.
+func inspectDevPreparedBundleRoute(
+	endpoints map[distribution.EndpointID]string,
+	role string,
+	distributionName distribution.DistributionName,
+	shard distribution.ShardID,
+	table string,
+	primaryKey string,
+	group raftmember.GroupKey,
+	requestLedgerIdentity replication.Digest,
+	publishTable bool,
+	globals []devTableGlobalIndex,
+	members []devClusterMember,
+) (devPreparedRoute, error) {
 	result := devPreparedRoute{
 		leaders:  make([]distribution.EndpointID, len(members)),
 		replicas: make([]gateway.ReplicatedReplicaDescriptor, len(members)),
@@ -1298,9 +1334,9 @@ func inspectDevPreparedRoute(
 		if imageErr != nil {
 			return devPreparedRoute{}, errors.Join(errDevCluster, imageErr)
 		}
-		profile, machineDigest, profileErr := readDevReplicatedTableProfile(
+		profile, relations, machineDigest, profileErr := readDevReplicatedBundleProfile(
 			member, distributionName, shard, table, primaryKey, group,
-			requestLedgerIdentity, image, opening,
+			requestLedgerIdentity, globals, image, opening,
 		)
 		if profileErr != nil {
 			return devPreparedRoute{}, profileErr
@@ -1313,13 +1349,13 @@ func inspectDevPreparedRoute(
 			// identity for durable group transitions and snapshot recovery.
 			result.logicalSchemaDigest = profile.LogicalSchemaDigest
 			if publishTable {
-				result.table = profile
+				result.table, result.relations = profile, relations
 			}
 		} else if result.digest != machineDigest ||
 			result.applyDigest != image.ApplyProfileDigest ||
 			result.schemaGeneration != image.SchemaGeneration ||
 			result.logicalSchemaDigest != profile.LogicalSchemaDigest ||
-			publishTable && result.table != profile {
+			publishTable && (result.table != profile || !slices.Equal(result.relations, relations)) {
 			return devPreparedRoute{}, errDevCluster
 		}
 	}
@@ -1429,26 +1465,48 @@ func readDevReplicatedTableProfile(
 	image sqldriver.ReplicatedSchemaCatalogImage,
 	opening ...sqldriver.ReplicatedOpenOptions,
 ) (gateway.ReplicatedTableProfile, [32]byte, error) {
+	profile, _, digest, err := readDevReplicatedBundleProfile(member, distributionName, shard, table, primaryKey,
+		group, requestLedgerIdentity, nil, image, opening...)
+	return profile, digest, err
+}
+
+// readDevReplicatedBundleProfile returns the base profile plus one profile
+// per colocated global relation. Each relation shares the bundle's portable
+// schema identity and publishes its own retained storage limits.
+func readDevReplicatedBundleProfile(
+	member devClusterMember,
+	distributionName distribution.DistributionName,
+	shard distribution.ShardID,
+	table, primaryKey string,
+	group raftmember.GroupKey,
+	requestLedgerIdentity replication.Digest,
+	globals []devTableGlobalIndex,
+	image sqldriver.ReplicatedSchemaCatalogImage,
+	opening ...sqldriver.ReplicatedOpenOptions,
+) (gateway.ReplicatedTableProfile, []gateway.ReplicatedTableProfile, [32]byte, error) {
+	fail := func(err error) (gateway.ReplicatedTableProfile, []gateway.ReplicatedTableProfile, [32]byte, error) {
+		return gateway.ReplicatedTableProfile{}, nil, [32]byte{}, err
+	}
 	root := devMemberRoot(member)
 	identityRaw, err := readDevFile(filepath.Join(root, "sql-identity.vibejson"), 1<<20)
 	if err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errors.Join(errDevCluster, err)
+		return fail(errors.Join(errDevCluster, err))
 	}
 	var identity sqldriver.ReplicatedShardStoreIdentity
 	if err := identity.UnmarshalJSON(identityRaw); err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errors.Join(errDevCluster, err)
+		return fail(errors.Join(errDevCluster, err))
 	}
 	applyRaw, err := readDevFile(filepath.Join(root, "apply-identity.vibejson"), 1<<20)
 	if err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errors.Join(errDevCluster, err)
+		return fail(errors.Join(errDevCluster, err))
 	}
 	var apply sqldriver.ReplicatedApplyIdentity
 	if err := apply.UnmarshalJSON(applyRaw); err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errors.Join(errDevCluster, err)
+		return fail(errors.Join(errDevCluster, err))
 	}
 	storeID, err := decodeDev16(member.Store)
 	if err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, err
+		return fail(err)
 	}
 	expectedBinding := sqldriver.ReplicatedShardStoreBinding{
 		ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation,
@@ -1480,15 +1538,15 @@ func readDevReplicatedTableProfile(
 			apply.RequestLedgerRangeIdentity == [sha256.Size]byte(requestLedgerIdentity)
 	}
 	if identity.Binding != expectedBinding || identity.UserTable != table ||
-		identity.UserPrimaryKey != primaryKey || identity.RelationCount != 1 ||
-		len(identity.Relations) != 1 || identity.RelationSchemaGeneration != image.SchemaGeneration ||
+		identity.UserPrimaryKey != primaryKey || int(identity.RelationCount) != 1+len(globals) ||
+		len(identity.Relations) != 1+len(globals) || identity.RelationSchemaGeneration != image.SchemaGeneration ||
 		identity.RelationManifestDigest != image.LocalRelationManifestDigest ||
 		apply.ValidationDigest != image.ApplyProfileDigest || apply.MaxSessions != 128 ||
 		apply.RetryWindow != 8 || apply.TxnLimits.MaxCollections != 16 ||
 		apply.TxnLimits.MaxDocuments != 4096 || apply.TxnLimits.MaxBytes != 384<<20 ||
 		apply.Placement != expectedPlacement ||
 		!ledgerMatches {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errDevCluster
+		return fail(errDevCluster)
 	}
 	relation := identity.Relations[0]
 	if relation.Relation != 1 || relation.Kind != sqldriver.ReplicatedShardRelationJSON ||
@@ -1497,21 +1555,25 @@ func readDevReplicatedTableProfile(
 		identity.UserLimits.MaxKeyBytes > replication.MaxMutationKeyBytes ||
 		identity.UserLimits.MaxDocumentBytes <= 0 ||
 		identity.UserLimits.MaxDocumentBytes > replication.MaxMutationValueBytes {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errDevCluster
+		return fail(errDevCluster)
 	}
 	database, err := sqldriver.OpenReplicatedShardStoreWithApply(
 		filepath.Join(root, "member.vdb"), identity, apply, opening...,
 	)
 	if err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errors.Join(errDevCluster, err)
+		return fail(errors.Join(errDevCluster, err))
 	}
 	manifestDigest, manifestErr := database.ReplicatedRelationManifestForBinding(identity, apply.Placement, identity.Binding)
 	if err := errors.Join(manifestErr, database.Close()); err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errors.Join(errDevCluster, err)
+		return fail(errors.Join(errDevCluster, err))
 	}
 	logicalDigest, err := devLogicalSchemaForPreparedImage(identity, manifestDigest, image)
 	if err != nil {
-		return gateway.ReplicatedTableProfile{}, [32]byte{}, errors.Join(errDevCluster, err)
+		return fail(errors.Join(errDevCluster, err))
+	}
+	relations, err := devGlobalRelationProfiles(identity, globals, image.SchemaGeneration, replication.Digest(logicalDigest))
+	if err != nil {
+		return fail(err)
 	}
 	return gateway.ReplicatedTableProfile{
 		Table: table, Relation: replication.RelationID(relation.Relation),
@@ -1519,7 +1581,37 @@ func readDevReplicatedTableProfile(
 		LogicalSchemaDigest: replication.Digest(logicalDigest),
 		MaxKeyBytes:         uint16(identity.UserLimits.MaxKeyBytes),
 		MaxDocumentBytes:    uint32(identity.UserLimits.MaxDocumentBytes),
-	}, manifestDigest, nil
+	}, relations, manifestDigest, nil
+}
+
+// devGlobalRelationProfiles binds each retained global relation slot to its
+// declared index before publishing it. The profile key is the index path: the
+// relation is placed by the index key in the base table's own distribution.
+func devGlobalRelationProfiles(identity sqldriver.ReplicatedShardStoreIdentity, globals []devTableGlobalIndex,
+	schemaGeneration uint64, logical replication.Digest,
+) ([]gateway.ReplicatedTableProfile, error) {
+	if len(identity.Relations) != 1+len(globals) {
+		return nil, errDevCluster
+	}
+	var profiles []gateway.ReplicatedTableProfile
+	for i, global := range globals {
+		relation, want := identity.Relations[i+1], devTableRelationSQL(global)
+		if relation.Relation != uint16(i+2) || relation.Kind != sqldriver.ReplicatedShardRelationGlobalIndex ||
+			relation.Table != want.Table || relation.IndexID != want.IndexID || relation.Incarnation != want.Incarnation ||
+			relation.LocatorCount != want.LocatorCount || relation.Unique != want.Unique || relation.KeyEncoding != want.KeyEncoding ||
+			relation.KeyArity != want.KeyArity || relation.TupleVersion != want.TupleVersion ||
+			relation.MapperVersion != want.MapperVersion || relation.BucketBits != want.BucketBits ||
+			relation.Limits.MaxKeyBytes <= 0 || relation.Limits.MaxKeyBytes > replication.MaxMutationKeyBytes ||
+			relation.Limits.MaxDocumentBytes <= 0 || relation.Limits.MaxDocumentBytes > replication.MaxMutationValueBytes {
+			return nil, fmt.Errorf("%w: global relation slot %d differs from index %q", errDevCluster, i+2, global.Name)
+		}
+		profiles = append(profiles, gateway.ReplicatedTableProfile{
+			Table: global.Relation, Relation: replication.RelationID(relation.Relation), PrimaryKey: global.Path,
+			SchemaGeneration: schemaGeneration, LogicalSchemaDigest: logical,
+			MaxKeyBytes: uint16(relation.Limits.MaxKeyBytes), MaxDocumentBytes: uint32(relation.Limits.MaxDocumentBytes),
+		})
+	}
+	return profiles, nil
 }
 
 // devMemberRoot points at the group-local SQL/WAL directory. Legacy role

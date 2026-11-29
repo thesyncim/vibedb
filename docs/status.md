@@ -74,9 +74,11 @@ See [durability](durability.md) for per-platform sync barriers.
   child's source from the committed catalog, so a non-retained child of a
   root that opted into nested roots can be split again without a manifest
   update (up to eight levels, while it stays on its creation replicas and
-  schema); this path is covered in-process and has not run through the Linux
-  launcher. The controller admits one split or move per pressure cut.
-  `vibedb cluster dev` cannot provision global-index relations. A split
+  schema). The controller admits one split or move per pressure cut.
+  `vibedb cluster dev` provisions local and single-column global indexes at
+  table creation, and `dev-hot-split.yml` carries launcher variants for
+  repeated splits and for an indexed table; no recorded passing run of those
+  variants exists yet. A split
   cannot relieve a single hot key; it is reported by
   `vibedb_hot_shard_unsplittable_sources` and no action is admitted
   ([topology changes](design/topology-changes.md#limitations)).
