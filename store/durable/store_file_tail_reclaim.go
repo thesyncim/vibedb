@@ -641,8 +641,16 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 				records, c.primaryUnifiedBuilder,
 			)
 			if encErr != nil {
+				if errors.Is(encErr, storeio.ErrCommonPrimaryLeafFull) {
+					_ = tx.Abort()
+					return false, nil
+				}
 				err = encErr
 				return false, err
+			}
+			if path.directLeaf && uint32(len(image)) > storeio.DirectPrimaryLeafMaxBytes {
+				_ = tx.Abort()
+				return false, nil
 			}
 			leafPage, err = tx.AllocateLow(
 				storeio.PagePrimaryLeaf, uint32(len(image)), path.leafRoute.Ref.LogicalID,

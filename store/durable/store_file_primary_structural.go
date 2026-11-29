@@ -233,6 +233,52 @@ func structuralFreeLocalID(leaves []structuralLeaf) (uint16, bool) {
 	return 0, false
 }
 
+// structuralFreeLocalIDs returns count distinct unused local IDs in the tablet,
+// or false when fewer than count remain.
+func structuralFreeLocalIDs(leaves []structuralLeaf, count int) ([]uint16, bool) {
+	if count <= 0 {
+		return nil, true
+	}
+	var used [storeio.TabletLocalIdentityLocalCount / 64]uint64
+	for i := range leaves {
+		id := leaves[i].localID
+		used[id>>6] |= uint64(1) << (id & 63)
+	}
+	ids := make([]uint16, 0, count)
+	for id := 0; id < storeio.TabletLocalIdentityLocalCount && len(ids) < count; id++ {
+		if used[id>>6]&(uint64(1)<<uint(id&63)) == 0 {
+			ids = append(ids, uint16(id))
+		}
+	}
+	if len(ids) < count {
+		return nil, false
+	}
+	return ids, true
+}
+
+// splitLeafNeedsMoreParts reports whether splitting rows into parts equal
+// slices produces any slice at or below CommonPrimaryLeafWideSlots that
+// overflows the wide-class hash-slot placement (e.g. splitting a ~490-row
+// compact stripe into two ~245-row halves that saturate stash slots).
+func (c *Collection) splitLeafNeedsMoreParts(
+	rows []storeio.CommonPrimaryLeafRecord, parts int,
+) bool {
+	for p := range parts {
+		start := len(rows) * p / parts
+		end := len(rows) * (p + 1) / parts
+		chunk := rows[start:end]
+		if len(chunk) <= storeio.CommonPrimaryLeafWideSlots {
+			if err := storeio.PlaceCommonPrimaryLeafRecords(
+				storeio.CommonPrimaryLeafWide, c.storeID, chunk,
+			); errors.Is(err, storeio.ErrCommonPrimaryLeafFull) ||
+				errors.Is(err, storeio.ErrCommonPrimaryLeafNeedsWide) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // structuralIndexOfBucket returns the enumeration index of bucket, or -1.
 func structuralIndexOfBucket(
 	leaves []structuralLeaf, bucket storeio.BucketID,
@@ -1440,6 +1486,74 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 					"%w: split needs at least two rows", storeio.ErrInvalidWrite,
 				)
 			}
+			parts := 2
+			for parts < len(rows) && c.splitLeafNeedsMoreParts(rows, parts) {
+				parts++
+			}
+			if parts > 2 {
+				extraLocalIDs, ok := structuralFreeLocalIDs(current, parts-1)
+				if !ok {
+					c.primaryMacroSplitRequired.Add(1)
+					return nil, nil, nil, ErrPrimaryMacroSplitRequired
+				}
+				replacements := make([]storeio.SegmentedTabletRouterLeaf, 0, parts)
+				for p := range parts {
+					start := len(rows) * p / parts
+					end := len(rows) * (p + 1) / parts
+					var (
+						localID uint16
+						bucket  storeio.BucketID
+						fence   []byte
+						zone    storeio.BucketZone
+					)
+					if p == 0 {
+						localID = current[sourceIndex].localID
+						bucket = route.Bucket
+						fence = current[sourceIndex].fence
+						zone = current[sourceIndex].zone
+					} else {
+						localID = extraLocalIDs[p-1]
+						bucketU, bucketOK := storeio.MakeTabletLocalIdentityBucket(
+							tabletID, uint32(localID),
+						)
+						if !bucketOK {
+							return nil, nil, nil, storeio.ErrSegmentedTabletRouterCorrupt
+						}
+						bucket = storeio.BucketID(bucketU)
+						fenceScratch := make([]byte, len(rows[start].Key))
+						var fenceErr error
+						fence, fenceErr = storeio.ShortestPrimaryFence(
+							fenceScratch, rows[start-1].Key, rows[start].Key,
+						)
+						if fenceErr != nil {
+							return nil, nil, nil, fenceErr
+						}
+					}
+					partRef, encErr := c.encodeStructuralLeaf(
+						tx, generation, bucket, rows[start:end],
+					)
+					if encErr != nil {
+						return nil, nil, nil, encErr
+					}
+					replacements = append(replacements, storeio.SegmentedTabletRouterLeaf{
+						LocalID: localID, Fence: fence, Ref: partRef, Zone: zone,
+					})
+				}
+				final := make(
+					[]storeio.SegmentedTabletRouterLeaf, 0, len(current)+parts-1,
+				)
+				for at := range current {
+					if at != sourceIndex {
+						final = append(final, storeio.SegmentedTabletRouterLeaf{
+							LocalID: current[at].localID, Fence: current[at].fence,
+							Ref: current[at].ref, Zone: current[at].zone,
+						})
+						continue
+					}
+					final = append(final, replacements...)
+				}
+				return final, []storeio.PageRef{current[sourceIndex].ref}, nil, nil
+			}
 			median := len(rows) / 2
 			rightLocalID, ok := structuralFreeLocalID(current)
 			if !ok {
@@ -1524,10 +1638,12 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 				}, nil
 		},
 	)
-	if errors.Is(commitErr, storeio.ErrSegmentedTabletRouterNoSpace) {
+	if errors.Is(commitErr, storeio.ErrSegmentedTabletRouterNoSpace) ||
+		(!path.directLeaf && len(current) >= 3 && errors.Is(commitErr, ErrPrimaryMacroSplitRequired)) {
 		// Exact whole-tablet packing can still exhaust all sixteen byte-packed
-		// anchors while LocalIDs remain. Spill bounded trailing metadata into a
-		// sibling, then let the caller retry the original leaf mutation.
+		// anchors while LocalIDs remain, or a multi-way split can need more
+		// LocalIDs than remain in the tablet. Spill bounded trailing metadata
+		// into a sibling, then let the caller retry the original leaf mutation.
 		return c.structuralSplitPrimaryMacroTablet(state, &path, current)
 	}
 	return commitErr
@@ -1670,7 +1786,7 @@ func (c *Collection) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 		return err
 	}
 	var path filePrimaryMutationPath
-	if err := c.acquirePrimaryMutationPath(
+	if err := c.acquirePrimaryRoutingPath(
 		&path, state, keyBytes, route,
 	); err != nil {
 		return fmt.Errorf("acquire empty-leaf path: %w", err)
@@ -1684,7 +1800,13 @@ func (c *Collection) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 	if sourceIndex < 0 {
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	if path.leaf.Len() != 0 || len(current) <= 1 {
+	stripe, ok := storeio.AdmittedCompactPrimaryStripe(
+		path.leafLease.Page(), c.storeID, route.Bucket,
+	)
+	if !ok {
+		return storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if stripe.Len() != 0 || len(current) <= 1 {
 		return nil
 	}
 	if err := c.commitRemoveEmptyLeaf(
@@ -1846,13 +1968,34 @@ func (c *Collection) splitPrimaryLeafForKey(key []byte) (err error) {
 	return nil
 }
 
-// deletePrimaryWithEmptyReclaim is the primary Delete entry point. After a
-// successful delete empties a leaf, it best-effort removes that leaf without
-// affecting the already-published delete if structural cleanup fails.
+// deletePrimaryWithEmptyReclaim is the primary Delete entry point. When the
+// routed compact stripe exceeds the raw mutation envelope (e.g. > 256 rows on
+// an unindexed direct or routed leaf), it performs the bounded split structural
+// transaction and retries. After a successful delete empties a leaf, it
+// best-effort removes that leaf without affecting the already-published delete
+// if structural cleanup fails.
 func (c *Collection) deletePrimaryWithEmptyReclaim(
 	key []byte,
 ) (deleted bool, err error) {
-	deleted, err = c.deletePrimary(key)
+	for attempt := 0; ; attempt++ {
+		deleted, err = c.deletePrimary(key)
+		if !errors.Is(err, ErrPrimaryLeafSplitRequired) {
+			if errors.Is(err, storeio.ErrCommonPrimaryLeafFull) {
+				return deleted, fmt.Errorf(
+					"delete primary attempt %d without split signal: %w", attempt, err,
+				)
+			}
+			break
+		}
+		if attempt >= primaryStructuralRetryLimit {
+			return false, err
+		}
+		if splitErr := c.splitPrimaryLeafForKey(key); splitErr != nil {
+			return false, errors.Join(
+				err, fmt.Errorf("split primary before delete after attempt %d: %w", attempt, splitErr),
+			)
+		}
+	}
 	if err != nil || !deleted {
 		return deleted, err
 	}
