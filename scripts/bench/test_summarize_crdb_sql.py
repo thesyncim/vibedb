@@ -337,6 +337,88 @@ class SummarizeCRDBSQLTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 MODULE.load(path, "vibedb")
 
+    def test_io_stats_validation_and_summary_rendering(self):
+        io_bracket = {
+            "available": True,
+            "source": "cgroup_v2_io_stat",
+            "elapsed_ns": 2_000_000_000,
+            "committed_ops": 100,
+            "committed_writes": 100,
+            "logical_row_bytes_written": 28400,
+            "delta": {"rbytes": 1048576, "wbytes": 4194304, "rios": 50, "wios": 200},
+            "engine_metrics_delta": {"rocksdb.flushes": 2},
+            "read_iops": 25.0,
+            "write_iops": 100.0,
+            "read_mb_per_sec": 0.5,
+            "write_mb_per_sec": 2.0,
+            "write_ios_per_op": 2.0,
+            "bytes_written_per_op": 41943.04,
+            "write_amplification": 147.69,
+        }
+        vibe = report(new=True, engine="vibedb")
+        vibe["config"]["Workloads"] = ["point_hit"]
+        vibe["config"]["Repetitions"] = 1
+        vibe["seed_io"] = io_bracket
+        vibe["results"][0]["io_stats"] = io_bracket
+        vibe["verification_error"] = ""
+        crdb = report(new=True, engine="cockroachdb")
+        crdb["config"]["Workloads"] = ["point_hit"]
+        crdb["config"]["Repetitions"] = 1
+        crdb["seed_io"] = io_bracket
+        crdb["results"][0]["io_stats"] = io_bracket
+        crdb["verification_error"] = ""
+        with tempfile.TemporaryDirectory() as directory:
+            vpath = Path(directory) / "vibedb.json"
+            cpath = Path(directory) / "cockroachdb.json"
+            vpath.write_text(json.dumps(vibe))
+            cpath.write_text(json.dumps(crdb))
+            (Path(directory) / "vibedb-storage.txt").write_text("4096\t/data/vibe\n")
+            (Path(directory) / "cockroachdb-storage.txt").write_text("1024\t/data/crdb-0\n2048\t/data/crdb-1\n")
+            v_loaded, _ = MODULE.load(vpath, "vibedb")
+            c_loaded, _ = MODULE.load(cpath, "cockroachdb")
+            lines = MODULE.render_io_summary(v_loaded, vpath, c_loaded, cpath)
+            rendered = "\n".join(lines)
+            self.assertIn("Seed Phase I/O", rendered)
+            self.assertIn("Per-Workload I/O Efficiency", rendered)
+            self.assertIn("147.69×", rendered)
+            self.assertIn("4.00", rendered)
+            self.assertIn("3.00", rendered)
+            self.assertIn("rocksdb.flushes=2", rendered)
+
+    def test_invalid_io_stats_negative_delta_is_rejected(self):
+        value = report(new=True)
+        value["results"][0]["io_stats"] = {
+            "available": True,
+            "elapsed_ns": 1000,
+            "delta": {"rbytes": -1, "wbytes": 0, "rios": 0, "wios": 0},
+            "read_iops": 0.0,
+            "write_iops": 0.0,
+            "read_mb_per_sec": 0.0,
+            "write_mb_per_sec": 0.0,
+            "write_ios_per_op": 0.0,
+            "bytes_written_per_op": 0.0,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "delta.rbytes"):
+                MODULE.load(write_report(directory, value), "vibedb")
+
+    def test_invalid_io_stats_negative_dbytes_is_rejected(self):
+        value = report(new=True)
+        value["results"][0]["io_stats"] = {
+            "available": True,
+            "elapsed_ns": 1000,
+            "delta": {"rbytes": 0, "wbytes": 0, "rios": 0, "wios": 0, "dbytes": -5},
+            "read_iops": 0.0,
+            "write_iops": 0.0,
+            "read_mb_per_sec": 0.0,
+            "write_mb_per_sec": 0.0,
+            "write_ios_per_op": 0.0,
+            "bytes_written_per_op": 0.0,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(ValueError, "delta.dbytes"):
+                MODULE.load(write_report(directory, value), "vibedb")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -349,6 +349,8 @@ def load(path, engine):
             validate_diagnostics(path, trial, nodes)
         else:
             require("diagnostics" not in trial, "unexpected diagnostic data")
+        if "io_stats" in trial:
+            validate_io_bracket(trial["io_stats"], "trial.io_stats")
         throughput = (count-errors) * 1e9 / elapsed
         reported_throughput = trial.get("successful_ops_per_second")
         require(isinstance(reported_throughput, (int, float)) and
@@ -361,7 +363,66 @@ def load(path, engine):
             require(is_integer(percentile) and percentile == latencies[math.ceil(count * percent / 100)-1],
                     "percentile does not match samples")
         samples_checked += count
+    if "seed_io" in report:
+        validate_io_bracket(report["seed_io"], "seed_io")
     return report, samples_checked
+
+
+def validate_io_bracket(bracket, label):
+    require(isinstance(bracket, dict), f"invalid {label} object")
+    require(isinstance(bracket.get("available"), bool), f"invalid {label}.available")
+    require(is_integer(bracket.get("elapsed_ns")) and bracket["elapsed_ns"] >= 0, f"invalid {label}.elapsed_ns")
+    if bracket["available"]:
+        delta = bracket.get("delta")
+        require(isinstance(delta, dict), f"missing {label}.delta")
+        for key in ("rbytes", "wbytes", "rios", "wios"):
+            val = delta.get(key)
+            require(is_integer(val) and val >= 0, f"invalid {label}.delta.{key}")
+        for key in ("dbytes", "dios"):
+            if key in delta:
+                val = delta[key]
+                require(is_integer(val) and val >= 0, f"invalid {label}.delta.{key}")
+        for key in ("read_iops", "write_iops", "read_mb_per_sec", "write_mb_per_sec", "write_ios_per_op", "bytes_written_per_op"):
+            val = bracket.get(key)
+            require(isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val >= 0,
+                    f"invalid {label}.{key}")
+        wa = bracket.get("write_amplification")
+        if wa is not None:
+            require(isinstance(wa, (int, float)) and not isinstance(wa, bool) and math.isfinite(wa) and wa >= 0,
+                    f"invalid {label}.write_amplification")
+
+
+def parse_storage_kib(report_path, engine):
+    """Read post-run on-disk size in KiB from sibling {engine}-storage.txt if present."""
+    storage_file = report_path.parent / f"{engine}-storage.txt"
+    if not storage_file.is_file():
+        return None
+    prefixes = ("/data/vibe",) if engine == "vibedb" else ("/data/crdb-",)
+    total_kib = 0
+    matched = False
+    for line in storage_file.read_text().splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        kib_str, target = parts
+        if any(target.startswith(p) for p in prefixes):
+            try:
+                total_kib += int(kib_str)
+                matched = True
+            except ValueError:
+                pass
+    return total_kib if matched else None
+
+
+def format_engine_metrics(metrics):
+    if not metrics:
+        return "-"
+    parts = []
+    for key in sorted(metrics):
+        val = metrics[key]
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            parts.append(f"{key}={val:g}")
+    return ", ".join(parts) if parts else "-"
 
 
 def complete_trials(report, workload, clients):
@@ -369,6 +430,73 @@ def complete_trials(report, workload, clients):
     if len(trials) != report["config"]["Repetitions"] or any(not r["verified"] or r["errors"] for r in trials):
         return None
     return trials
+
+
+def render_io_summary(vibe, vibe_path, crdb, crdb_path):
+    has_io = any(
+        r.get("seed_io") is not None or any(t.get("io_stats") is not None for t in r["results"])
+        for r in (vibe, crdb)
+    )
+    if not has_io:
+        return []
+    lines = ["", "### Seed Phase I/O & Post-Run Disk Usage", ""]
+    lines.append("| Engine | Rows | Elapsed (s) | Read MB | Write MB | Read IOPS | Write IOPS | Write Amp | Post-Run Disk (MiB) | Engine Metrics |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    for label, engine_key, report, path in (
+        ("VibeDB", "vibedb", vibe, vibe_path),
+        ("CRDB", "cockroachdb", crdb, crdb_path),
+    ):
+        seed_io = report.get("seed_io")
+        disk_kib = parse_storage_kib(path, engine_key)
+        disk_cell = f"{disk_kib / 1024.0:,.2f}" if disk_kib is not None else "N/A"
+        if not seed_io or not seed_io.get("available"):
+            lines.append(f"| {label} | N/A | N/A | N/A | N/A | N/A | N/A | N/A | {disk_cell} | - |")
+            continue
+        delta = seed_io["delta"]
+        elapsed_s = seed_io["elapsed_ns"] / 1e9
+        wa = seed_io.get("write_amplification")
+        wa_cell = f"{wa:.2f}×" if wa is not None else "N/A"
+        metrics_cell = format_engine_metrics(seed_io.get("engine_metrics_delta"))
+        lines.append(
+            f"| {label} | {seed_io.get('committed_ops', 0):,} | {elapsed_s:.2f} | "
+            f"{delta['rbytes'] / (1024 * 1024):,.2f} | {delta['wbytes'] / (1024 * 1024):,.2f} | "
+            f"{seed_io['read_iops']:,.1f} | {seed_io['write_iops']:,.1f} | {wa_cell} | "
+            f"{disk_cell} | {metrics_cell} |"
+        )
+
+    lines.extend(["", "### Per-Workload I/O Efficiency (Medians Across Verified Repetitions)", ""])
+    lines.append("| Workload | Clients | Engine | Read IOPS | Write IOPS | Read MB/s | Write MB/s | Write IOs/op | Bytes Written/op | Write Amp | Engine Metrics |")
+    lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|")
+    for workload in workloads_for(vibe["config"]):
+        for clients in map(int, vibe["config"]["Clients"].split(",")):
+            for label, report in (("VibeDB", vibe), ("CRDB", crdb)):
+                trials = complete_trials(report, workload, clients)
+                if not trials:
+                    lines.append(f"| {workload} | {clients} | {label} | Incomplete/failed | - | - | - | - | - | - | - |")
+                    continue
+                io_trials = [t["io_stats"] for t in trials if t.get("io_stats") and t["io_stats"].get("available")]
+                if len(io_trials) != len(trials):
+                    lines.append(f"| {workload} | {clients} | {label} | N/A | N/A | N/A | N/A | N/A | N/A | N/A | - |")
+                    continue
+                r_iops = median(b["read_iops"] for b in io_trials)
+                w_iops = median(b["write_iops"] for b in io_trials)
+                r_mbs = median(b["read_mb_per_sec"] for b in io_trials)
+                w_mbs = median(b["write_mb_per_sec"] for b in io_trials)
+                wios_op = median(b["write_ios_per_op"] for b in io_trials)
+                b_op = median(b["bytes_written_per_op"] for b in io_trials)
+                wa_vals = [b["write_amplification"] for b in io_trials if b.get("write_amplification") is not None]
+                wa_cell = f"{median(wa_vals):.2f}×" if len(wa_vals) == len(io_trials) else "N/A"
+                metric_keys = sorted({k for b in io_trials for k in (b.get("engine_metrics_delta") or {})})
+                med_metrics = {
+                    k: median(b["engine_metrics_delta"][k] for b in io_trials if k in (b.get("engine_metrics_delta") or {}))
+                    for k in metric_keys
+                }
+                lines.append(
+                    f"| {workload} | {clients} | {label} | {r_iops:,.1f} | {w_iops:,.1f} | "
+                    f"{r_mbs:,.2f} | {w_mbs:,.2f} | {wios_op:.3f} | {b_op:,.1f} | {wa_cell} | "
+                    f"{format_engine_metrics(med_metrics)} |"
+                )
+    return lines
 
 
 def main():
@@ -389,6 +517,8 @@ def main():
             cells = [f"{rate:,.1f}" if rate is not None else "Incomplete/failed" for rate in rates]
             ratio = f"{rates[0]/rates[1]:.3f}×" if all(rate is not None and rate > 0 for rate in rates) else "N/A"
             print(f"| {workload} | {clients} | {cells[0]} | {cells[1]} | {ratio} |")
+    for line in render_io_summary(vibe, args.vibedb, crdb, args.cockroachdb):
+        print(line)
     for engine, report in (("VibeDB", vibe), ("CRDB", crdb)):
         if report.get("verification_error"):
             print(f"\n{engine} recorded failure: {report['verification_error']}")
