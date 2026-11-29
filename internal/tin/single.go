@@ -752,18 +752,27 @@ func (v docView) evalInto(q Query, out []spanHit) []spanHit {
 		if len(q.Kids) != 2 {
 			return out
 		}
-		staged := pairSpans(v.evalTemp(q.Kids[0]), v.evalTemp(q.Kids[1]), q.Dist, v.scratch.comb[:0])
+		// pairSpans binary-searches the right side by start, and OR, AND,
+		// and AT LEAST concatenate kid spans unsorted here (the index
+		// evaluator sorts them): order the arena tail first.
+		left, right := v.evalTemp(q.Kids[0]), v.evalTemp(q.Kids[1])
+		slices.SortFunc(right, cmpSpanStart)
+		staged := pairSpans(left, right, q.Dist, v.scratch.comb[:0])
 		v.scratch.comb = staged
 		return append(out, staged...)
 	case OpNear:
 		if len(q.Kids) != 2 {
 			return out
 		}
+		// Both directions stage before out grows: out may begin where
+		// the kids' arena tails live, so appending the first direction
+		// early would overwrite the spans the second still reads (a warm
+		// arena has the room to do it in place).
 		left, right := v.evalTemp(q.Kids[0]), v.evalTemp(q.Kids[1])
+		slices.SortFunc(left, cmpSpanStart)
+		slices.SortFunc(right, cmpSpanStart)
 		staged := pairSpans(left, right, q.Dist, v.scratch.comb[:0])
-		v.scratch.comb = staged
-		out = append(out, staged...)
-		staged = pairSpans(right, left, q.Dist, v.scratch.comb[:0])
+		staged = pairSpans(right, left, q.Dist, staged)
 		v.scratch.comb = staged
 		return append(out, staged...)
 	case OpWithin:

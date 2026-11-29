@@ -24,8 +24,11 @@ type gatewayHotShardRuntime struct {
 	operations      gatewayHotShardOperationAuthorities
 	operationsBound bool
 	admitted        uint64
-	collector       atomic.Pointer[hotshard.Collector]
-	generation      atomic.Uint64
+	// unsplittableReported is the current controller's unsplittable window
+	// count already added to the process counter.
+	unsplittableReported uint64
+	collector            atomic.Pointer[hotshard.Collector]
+	generation           atomic.Uint64
 }
 
 type gatewayHotShardPressureAuthority interface {
@@ -120,13 +123,13 @@ func (runtime *gatewayHotShardRuntime) InstallOperationAuthorities(
 		return false
 	}
 	if splits && !moves {
-		policy := hotshard.DefaultPolicy()
+		policy := gatewayHotShardPolicy()
 		policy.DisableMoves = true
 		controller, err := hotshard.New(policy)
 		if err != nil {
 			return false
 		}
-		runtime.controller = controller
+		runtime.controller, runtime.unsplittableReported = controller, 0
 	}
 	runtime.operations = authorities
 	runtime.operationsBound = true
@@ -212,9 +215,13 @@ func (runtime *gatewayHotShardRuntime) runPressurePass(
 		sink = hotshard.OperationSink{Catalog: snapshot, Splits: operations.splits,
 			Journal: operations.journal, Moves: operations.moves, MoveRun: operations.moveRun}
 	}
-	return hotshard.RunReplicatedPass(
+	pass, err := hotshard.RunReplicatedPass(
 		ctx, snapshot, runtime.authority, runtime.controller, sink,
 	)
+	sources, windows := runtime.controller.Unsplittable()
+	gatewayControllerMetricsFromContext(ctx).observeHotShardUnsplittable(sources, windows-runtime.unsplittableReported)
+	runtime.unsplittableReported = windows
+	return pass, err
 }
 
 func (runtime *gatewayHotShardRuntime) rebuild(ctx context.Context) error {
@@ -243,7 +250,7 @@ func (runtime *gatewayHotShardRuntime) rebuild(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	policy := hotshard.DefaultPolicy()
+	policy := gatewayHotShardPolicy()
 	policy.Move.RequireEnrolledTarget = true
 	if runtime.operationsBound && runtime.operations.splits != nil && runtime.operations.moveRun == nil {
 		policy.DisableMoves = true
@@ -253,10 +260,20 @@ func (runtime *gatewayHotShardRuntime) rebuild(ctx context.Context) error {
 		return err
 	}
 	runtime.collector.Store(collector)
+	// A rebuilt controller starts with empty trackers, so unsplittable
+	// streaks restart at every catalog publication; the process counter
+	// keeps what was already reported.
 	runtime.controller = controller
-	runtime.admitted = 0
+	runtime.admitted, runtime.unsplittableReported = 0, 0
 	runtime.generation.Store(snapshot.Generation())
 	return nil
+}
+
+// gatewayHotShardPolicy is the controller policy for every runtime controller.
+// The shipped OperationSink admits one operation per pressure cut, so the
+// policy must select at most one.
+func gatewayHotShardPolicy() hotshard.Policy {
+	return hotshard.OperationSinkPolicy(hotshard.DefaultPolicy())
 }
 
 func runGatewayHotShardPublisher(

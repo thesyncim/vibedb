@@ -61,6 +61,9 @@ type tinSnapshotBuild struct {
 	leafRefs      map[storeio.BucketID]storeio.PageRef
 	bucketKeys    map[storeio.BucketID][][]byte
 	liveRows      int
+	// sharesBase marks a no-leaf-change build: every field is its base's
+	// content under a new generation stamp.
+	sharesBase bool
 }
 
 // ensureIndex returns the in-memory *tin.Index for name, lazily materializing
@@ -219,7 +222,10 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 	)
 	if base == nil && !c.tinSidecarLoaded && c.tinSidecarPath != "" && len(paths) > 0 {
 		c.tinSidecarLoaded = true
-		if persisted, f, loadErr := openTinSnapshotBuild(c.tinSidecarPath, snap.state.root.StoreID, paths); loadErr == nil {
+		// Sidecars are written only for committer-durable generations, so one
+		// naming a generation past this snapshot did not come from this store's
+		// durable history; it is never trusted, not even as a base.
+		if persisted, f, loadErr := openTinSnapshotBuild(c.tinSidecarPath, snap.state.root.StoreID, paths); loadErr == nil && persisted.generation <= generation {
 			if c.tinSidecarFile != nil {
 				_ = c.tinSidecarFile.Close()
 			}
@@ -230,11 +236,13 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 				persistedOK = true
 				c.tinPersistedLoads++
 			} else {
-				// Sidecar is from an older (or newer) generation; use it as an
-				// incremental base so only changed leaves are read and patched!
+				// An older durable sidecar is an incremental base: only leaves
+				// whose PageRef changed since it are read and patched.
 				base = persisted
 				c.tinPersistedLoads++
 			}
+		} else if loadErr == nil {
+			_ = f.Close()
 		}
 	}
 	if !persistedOK {
@@ -257,8 +265,15 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 			c.tinSidecarFile = nil
 			_ = openedSidecar.Close()
 		}
-		if c.tinSidecarPath != "" && build.leafRefs != nil && len(paths) > 0 {
-			_ = saveTinSnapshotBuild(c.tinSidecarPath, snap.state.root.StoreID, build)
+		// A build sharing its base's content adds nothing a reopen needs. Its
+		// base was offered (or loaded) itself, and a reopen at this generation
+		// from that older sidecar takes the same no-change share: one router
+		// walk, no leaf reads, no hydration. So it is never written, and the
+		// save path never hydrates a reader-backed build.
+		if c.tinSidecarPath != "" && build.leafRefs != nil && !build.sharesBase && len(paths) > 0 {
+			c.offerTinSidecarSave(&tinSidecarSave{
+				path: c.tinSidecarPath, storeID: snap.state.root.StoreID, build: build,
+			})
 		}
 	}
 	if c.tinBuilds == nil {
@@ -499,6 +514,7 @@ func buildTinSnapshotIncremental(
 			leafRefs:     base.leafRefs,
 			bucketKeys:   base.bucketKeys,
 			liveRows:     base.liveRows,
+			sharesBase:   true,
 		}, true, nil
 	}
 	if nLeaves > 2 && len(changedRoutes)+len(removedBuckets) > nLeaves/2 {
@@ -675,9 +691,9 @@ func buildTinSnapshotIncremental(
 // TinSearch is the Go API for full-text search over one path: it resolves
 // the tin index covering path in the snapshot's generation, parses tinql
 // against that generation's index, and returns up to topK hits by BM25
-// score. When backed by a streaming on-disk SealedReader, supported queries
-// (single-term, AND, OR, prefix/wildcard, phrase) stream directly from disk
-// via io.ReaderAt without hydrating postings into Go heap. A missing index
+// score. When backed by a streaming on-disk SealedReader, every query
+// streams directly from disk via io.ReaderAt without hydrating postings
+// into the Go heap. A missing index
 // reports store.ErrIndexNotFound and an invalid query reports its TINQL parse
 // error; topK <= 0 returns no hits.
 func (c *Collection) TinSearch(
@@ -694,23 +710,14 @@ func (c *Collection) TinSearch(
 	}
 	var scored []tin.Scored
 	if sr := build.readers[name]; sr != nil {
+		// Every shape streams from the sidecar; a corrupt block fails the
+		// search closed rather than hydrating around it.
 		q, err := sr.ParseTINQL(tinql)
 		if err != nil {
 			return nil, err
 		}
-		res, _, handled, err := sr.Score(q, topK, nil, nil)
-		if err == nil && handled {
-			scored = res
-		} else {
-			ix, err := build.ensureIndex(name)
-			if err != nil {
-				return nil, err
-			}
-			q, err := ix.ParseTINQL(tinql)
-			if err != nil {
-				return nil, err
-			}
-			scored = ix.Score(q, topK, nil)
+		if scored, _, err = sr.Score(q, topK, nil, nil); err != nil {
+			return nil, err
 		}
 	} else {
 		ix, err := build.ensureIndex(name)

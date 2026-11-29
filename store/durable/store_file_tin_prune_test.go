@@ -41,14 +41,14 @@ func TestTinBuildMasksRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if build.Index() == nil {
+	if !build.Ready() {
 		t.Fatal("nil index")
 	}
-	q, err := build.Index().ParseTINQL("luxury")
+	q, err := build.ParseTINQL("luxury")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := build.Index().Match(q, nil)
+	ids := mustTinMatch(t, build, q)
 	if len(ids) != 2 {
 		t.Fatalf("Match(luxury) = %d ids, want 2", len(ids))
 	}
@@ -75,24 +75,24 @@ func TestTinBuildMasksRoundTrip(t *testing.T) {
 		t.Fatalf("masked keys = %q, want [one three]", keys)
 	}
 	// Empty matches visit nothing with ok=true: bounded nothing-matches.
-	none, err := build.Index().ParseTINQL("aardvark")
+	none, err := build.ParseTINQL("aardvark")
 	if err != nil {
 		t.Fatal(err)
 	}
 	masks, _, ok = build.AppendCandidateMasks(
-		snap.PrimaryRouter(), build.Index().Match(none, nil), nil, nil,
+		snap.PrimaryRouter(), mustTinMatch(t, build, none), nil, nil,
 	)
 	if !ok || len(masks) != 0 {
 		t.Fatalf("empty match = %+v, %v; want no masks, ok", masks, ok)
 	}
 	// A full-corpus match declines: masking everything costs more than the
 	// sequential scan it replaces.
-	all, err := build.Index().ParseTINQL("*")
+	all, err := build.ParseTINQL("*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, ok = build.AppendCandidateMasks(
-		snap.PrimaryRouter(), build.Index().Match(all, nil), nil, nil,
+		snap.PrimaryRouter(), mustTinMatch(t, build, all), nil, nil,
 	); ok {
 		t.Fatal("full-corpus match did not decline")
 	}
@@ -129,11 +129,11 @@ func TestTinBuildDeclinesDenseHits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q, err := build.Index().ParseTINQL("luxury")
+	q, err := build.ParseTINQL("luxury")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ids := build.Index().Match(q, nil)
+	ids := mustTinMatch(t, build, q)
 	if len(ids) != 2 {
 		t.Fatalf("Match(luxury) = %d ids, want 2", len(ids))
 	}
@@ -191,4 +191,14 @@ func TestTinAppendMasksDeclines(t *testing.T) {
 	); ok {
 		t.Fatal("nil router did not decline")
 	}
+}
+
+// mustTinMatch matches q against build, failing the test on a read error.
+func mustTinMatch(t testing.TB, build *TinBuild, q tin.Query) []tin.DocID {
+	t.Helper()
+	ids, err := build.Match(q, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ids
 }

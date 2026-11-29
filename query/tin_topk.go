@@ -102,12 +102,11 @@ func applyTinTopK(w *Workspace, spec tinTopKSpec) bool {
 		return false
 	}
 	q := w.matchQueries[spec.slot]
+	// Heap executions only (runSnapshotRows): durable builds never bind
+	// here, since the heap binder clears matchTinBuilds.
 	var ix *tin.Index
 	if spec.slot < len(w.matchIndexes) && w.matchIndexes[spec.slot] != nil {
 		ix = w.matchIndexes[spec.slot]
-	} else if spec.slot < len(w.matchTinBuilds) && w.matchTinBuilds[spec.slot] != nil &&
-		w.matchTinBuilds[spec.slot].Index() != nil {
-		ix = w.matchTinBuilds[spec.slot].Index()
 	}
 	var survivors []tin.Scored
 	haveSeg := !q.Expanded && spec.slot < len(w.matchShards) && len(w.matchShards[spec.slot]) > 0
@@ -117,7 +116,6 @@ func applyTinTopK(w *Workspace, spec tinTopKSpec) bool {
 				return false
 			}
 			w.storeRows = w.storeRows[:0]
-			w.tinTopKUsed = true
 			return true
 		}
 		need := spec.offset + spec.limit
@@ -205,6 +203,5 @@ func applyTinTopK(w *Workspace, spec tinTopKSpec) bool {
 		rows = append(rows, store.Location{Chunk: chunk, Slot: uint8(slot)})
 	}
 	w.storeRows = rows
-	w.tinTopKUsed = true
 	return true
 }

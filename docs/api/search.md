@@ -115,7 +115,13 @@ flowchart LR
   leaves (`Durable`/`Buffered`), falling back to a full scan on >50% change,
   overflow rows, or schema changes. Durable collections persist sealed postings
   in a CRC32C-checksummed `.tin` sidecar (failing closed to a full scan on
-  corruption).
+  corruption). A sidecar is written off the query
+  path by one background saver, only for a generation the store's physical
+  root already covers, and never for a generation that changed no indexed
+  leaf; `Close` drains it. In lanes that root at checkpoints (`Buffered`, and
+  `Durable` between checkpoints) the sidecar therefore lands at the next
+  checkpoint or at `Close`, and a crash before then rebuilds by scan on
+  reopen.
 - **Optimizations & distributed FTS:** SIMD AVX2/NEON BM25 and postings decode,
   Block-Max WAND pruning, and zero-alloc streaming sealed postings accelerate
   single-node search; in-memory snapshots with ≥32,768 docs and
@@ -130,11 +136,12 @@ flowchart LR
 
 ## Limitations
 
-- **Memory-resident:** Active cached generations (up to 4) must fit in RAM.
-  Only `Collection.TinSearch` on an unmodified reopened collection streams
-  from the sidecar (term, all-term `AND`/`OR`, phrase); any mutation, durable
-  SQL `==>`/`SCORE()`, any other TINQL shape, or a sidecar save hydrates the
-  whole index, and the sidecar is rewritten in full for each new generation.
+- **Memory-resident after a write:** A reopened durable collection serves
+  every operator from the sidecar for `TinSearch` and SQL `==>`/`SCORE()`
+  without loading postings; a corrupt block fails the query closed. The first
+  mutation hydrates the whole index, cached generations (up to 4) then live
+  in RAM, and the sidecar is rewritten in full for each generation that
+  changed an indexed leaf.
 - **Single path:** One string path per index; no string arrays or multi-field
   weighting.
 - **Fixed analyzer:** No stemming, stop words, or custom analyzers; Latin-1

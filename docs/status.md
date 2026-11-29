@@ -11,11 +11,11 @@ keep binaries, documentation, and data directories on the same build.
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
 | Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, automatic inline O(live) space reclamation & tail truncation (zero background compactor) | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming for `Collection.TinSearch` | Durable SQL `==>`/`SCORE()` and every mutation hydrate the index into the Go heap; transactions with staged writes reject `==>` |
+| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming of every operator for `Collection.TinSearch` and SQL | A mutation hydrates the index into the Go heap; transactions with staged writes reject `==>` |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, `COPY FROM`/`COPY TO`, transactions, savepoints | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | Selected v3 flows, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend` | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), zero-dep OTLP/HTTP tracing (`internal/tracing`), parallel shard-disjoint online splits/rebalance, online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), zero-dep OTLP/HTTP tracing (`internal/tracing`), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
 | Kubernetes | Disposable Kind qualification helper (`cmd/vibedb-operator`) and zero-dep reconciling operator for `VibeDBCluster` (`internal/k8soperator`) | Kind lane validates static topology; reconciling operator lacks multi-zone production qualification |
 
 Generated ledgers link features directly to code and tests:
@@ -54,13 +54,14 @@ See [durability](durability.md) for per-platform sync barriers.
   (`ErrInvalidOptions`), and a database directory or file that holds an opaque
   collection is refused at open (`ErrOpaqueCollection`); opaque byte values are
   a `store/durable` engine mode only.
-- **Full-text memory:** A `.tin` sidecar gives zero-scan reopen, and
-  `Collection.TinSearch` streams term, all-term `AND`/`OR`, and phrase queries
-  from it via `io.ReaderAt` (~93.3% / 14.9× lower Go heap for posting data;
-  key and slot tables, document lengths, and the dictionary stay resident).
-  The full index is hydrated into the Go heap by any mutation, by every
-  durable SQL `==>`/`SCORE()`, by other TINQL shapes, and by each sidecar
-  save, and stays resident for the life of the process
+- **Full-text memory:** A `.tin` sidecar gives zero-scan reopen, and a
+  reopened durable collection serves every TINQL operator from it via
+  `io.ReaderAt`, for `Collection.TinSearch` and SQL `==>`/`SCORE()` alike:
+  read-only queries never load postings into the Go heap (key and slot
+  tables, document lengths, the term directory, and the dictionary stay
+  resident). The first mutation still hydrates the whole index, which then
+  stays resident for the life of the process, and a reopen behind an
+  unsaved write hydrates once to catch up
   ([search](api/search.md#limitations)).
 - **Online splits:** A PK-only base relation is Linux launcher-qualified for
   one split (`dev-hot-split.yml`), and a base relation with a local index and
@@ -69,11 +70,15 @@ See [durability](durability.md) for per-platform sync barriers.
   non-retained children) and unique/non-unique global-index splits with atomic
   capture retirement and crash/reopen recovery are qualified in-process only
   (`internal/splitcontroller`, `internal/rangesplit`,
-  `internal/replicatedstate`, `sql/driver`). The gateway registers split
-  sources only at startup and `CREATE TABLE`, so a non-retained child cannot
-  be split again without a manifest update and restart, and `vibedb cluster
-  dev` cannot provision global-index relations. A split cannot relieve a
-  single hot key; the planner reports it as unsplittable and admits no action
+  `internal/replicatedstate`, `sql/driver`). The gateway derives a split
+  child's source from the committed catalog, so a non-retained child of a
+  root that opted into nested roots can be split again without a manifest
+  update (up to eight levels, while it stays on its creation replicas and
+  schema); this path is covered in-process and has not run through the Linux
+  launcher. The controller admits one split or move per pressure cut.
+  `vibedb cluster dev` cannot provision global-index relations. A split
+  cannot relieve a single hot key; it is reported by
+  `vibedb_hot_shard_unsplittable_sources` and no action is admitted
   ([topology changes](design/topology-changes.md#limitations)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.

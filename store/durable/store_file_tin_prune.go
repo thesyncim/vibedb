@@ -54,12 +54,17 @@ type TinSlotHit struct {
 }
 
 // TinBuild is the query-facing full-text handle for one tin declaration:
-// the generation-pinned index to parse and match against, plus the
-// ordinal-to-stable-slot map. A nil slot map declines every probe to the
-// full scan.
+// the generation-pinned postings to parse, match, and pin SCORE()
+// statistics against, plus the ordinal-to-stable-slot map. A build opened
+// from a .tin sidecar serves every query from its streaming SealedReader,
+// so a read-only process never hydrates postings into the Go heap; any
+// other build serves from its in-memory index. Both sources return
+// identical ASTs, match sets, and statistics for identical postings. A nil
+// slot map declines every probe to the full scan.
 type TinBuild struct {
-	index *tin.Index
-	slots *tinSlotMap
+	index  *tin.Index
+	reader *tin.SealedReader
+	slots  *tinSlotMap
 }
 
 // tinSlotMap is one generation's ordinal-to-stable-slot table in indexed
@@ -70,20 +75,73 @@ type tinSlotMap struct {
 	rows  int
 }
 
-// Index returns the generation-pinned tin index to parse TINQL against.
-func (b *TinBuild) Index() *tin.Index {
-	if b == nil {
-		return nil
+// Ready reports whether the build holds postings to query.
+func (b *TinBuild) Ready() bool {
+	return b != nil && (b.reader != nil || b.index != nil)
+}
+
+// Streams reports whether the build serves from a streaming sidecar
+// reader, whose calls stage reads in a SealedReadScratch.
+func (b *TinBuild) Streams() bool {
+	return b != nil && b.reader != nil
+}
+
+// ParseTINQL compiles input against the build's dictionary: wildcard,
+// fuzzy, range, and MATCHES expansions pin to the generation's vocabulary.
+func (b *TinBuild) ParseTINQL(input string) (tin.Query, error) {
+	if !b.Ready() {
+		return tin.Query{}, store.ErrIndexNotFound
 	}
-	return b.index
+	if b.reader != nil {
+		return b.reader.ParseTINQL(input)
+	}
+	return b.index.ParseTINQL(input)
+}
+
+// Match appends q's matching ordinals, ascending. scratch (nil borrows a
+// pooled one) stages streaming reads; a corrupt sidecar block fails the
+// call closed.
+func (b *TinBuild) Match(q tin.Query, scratch *tin.SealedReadScratch, out []tin.DocID) ([]tin.DocID, error) {
+	if !b.Ready() {
+		return out, store.ErrIndexNotFound
+	}
+	if b.reader != nil {
+		return b.reader.Match(q, scratch, out)
+	}
+	return b.index.Match(q, out), nil
+}
+
+// RefreshScoreStats pins q's SCORE() statistics into st (allocated when
+// nil) for per-row tin.ScoreSingle.
+func (b *TinBuild) RefreshScoreStats(q tin.Query, st *tin.ScoreStats, scratch *tin.SealedReadScratch) (*tin.ScoreStats, error) {
+	if !b.Ready() {
+		return st, store.ErrIndexNotFound
+	}
+	if b.reader != nil {
+		return b.reader.RefreshScoreStats(q, st, scratch)
+	}
+	return b.index.RefreshScoreStats(q, st), nil
+}
+
+// Score appends q's BM25 ranking, truncated to topK when topK > 0.
+func (b *TinBuild) Score(q tin.Query, topK int, scratch *tin.SealedReadScratch, out []tin.Scored) ([]tin.Scored, error) {
+	if !b.Ready() {
+		return out, store.ErrIndexNotFound
+	}
+	if b.reader != nil {
+		res, _, err := b.reader.Score(q, topK, scratch, out)
+		return res, err
+	}
+	return b.index.Score(q, topK, out), nil
 }
 
 // TinBuildForPath returns the query-facing full-text handle for the first
-// definition covering path: the generation-pinned index plus the
+// definition covering path: the generation-pinned postings plus the
 // ordinal-to-stable-slot map. It shares the collection's cached
 // per-generation build, so concurrent readers of one generation share one
-// table. A snapshot whose pinned catalog defines no tin index over path
-// reports store.ErrIndexNotFound.
+// table. A sidecar-opened build hands out its streaming reader and is
+// never hydrated here. A snapshot whose pinned catalog defines no tin
+// index over path reports store.ErrIndexNotFound.
 func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
 	if s == nil || s.collection == nil {
 		return nil, store.ErrIndexNotFound
@@ -91,6 +149,10 @@ func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
 	build, name, err := s.collection.tinBuildForPath(s, path)
 	if err != nil {
 		return nil, err
+	}
+	// readers is immutable after publication: no lock to read it.
+	if sr := build.readers[name]; sr != nil {
+		return &TinBuild{reader: sr, slots: build.slots}, nil
 	}
 	ix, err := build.ensureIndex(name)
 	if err != nil {

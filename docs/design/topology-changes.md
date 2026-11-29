@@ -66,6 +66,28 @@ rate scaling (halving down to 12.5% under backpressure or >75% queue; pausing
 new phases at >90% for 2 windows; additive +12.5% recovery after 3 quiet
 windows; p99 Go scheduler latency >5 ms/20 ms throttles without pausing).
 
+## Split-child sources
+
+A split source confers what no catalog digest covers: the SQL preimage used to
+plan children, the apply template, per-node child roots, and snapshot
+addresses. The catalog commits only digests, so roots are listed explicitly.
+Descendants are a pure function of that inventory and one catalog snapshot:
+
+1. The catalog CAS that publishes a non-retained child also writes its
+   `split_origin.creation` checkpoint: initial range, command fence, and
+   replica-0 member. It is mandatory and immutable within the allocation.
+2. To plan a split of that child, the gateway walks `split_origin` to a
+   registered root in the same snapshot, recomputes each child identity with
+   the helper planning itself uses, and requires the recomputed group and the
+   derived schema digest to equal what the catalog committed.
+3. Each link derives only once its creating operation is terminal and
+   collected (absent from the operation journal).
+4. The derived entry passes the same validator as a listed root.
+
+Nothing is cached, so every gateway and every restart computes identical plan
+bytes. Child roots follow the shard's rule,
+`<parent root>/<operation>/child-<k>/split-children`.
+
 ## Limitations
 
 - A PK-only base relation is launcher-qualified for one split
@@ -73,13 +95,26 @@ windows; p99 Go scheduler latency >5 ms/20 ms throttles without pausing).
   unique global index is process-qualified for one split (`ci.yml`
   `hot-shard-mutation`). Global-index and repeated descendant splits are
   qualified in-process only.
-- Split sources are an explicit inventory registered at gateway startup and
-  `CREATE TABLE`. A retained child keeps its group and allocation generation;
-  a non-retained child gets new ones and cannot be split again until the
-  inventory is updated and the gateway restarted.
+- Split roots are an explicit inventory registered at gateway startup and
+  `CREATE TABLE`; no source is learned from a request. A retained child keeps
+  its group, allocation generation, and digest, so it stays splittable under
+  its root's entry. A non-retained child is derived on demand from the
+  catalog (see below) only when its root carries
+  `"descendant_roots": "nested"`; `vibedb cluster dev` sets that for node-log
+  clusters, and roots provisioned by `CREATE TABLE` do not carry it.
+- A derived child is refused, before admission, when its creating operation
+  is still journaled, its schema generation advanced, any replica moved off
+  its creation replicas, its lineage is deeper than 8, or its nested root
+  path exceeds 768 bytes. Each append-heavy split of the low child lengthens
+  the nested path; a flat child-root allocator is future work.
+- One split or move is admitted per pressure cut; a second hot source keeps
+  its evidence and is picked up by a later cut.
 - A split cannot relieve a single hot key. The planner isolates a dominant
   bucket when that helps and otherwise reports it unsplittable and admits no
-  action; that outcome is not exported as a metric.
+  action. `vibedb_hot_shard_unsplittable_sources` and
+  `vibedb_hot_shard_unsplittable_windows_total` export it, and a move is
+  nominated only at power-of-two streak lengths. Reads of a hot key can be
+  spread with `SET vibedb.read_policy = 'follower'`.
 - Dynamic pressure sampling applies only to the shared node-log lane, which
   `vibedb cluster dev` always uses; per-group WAL processes use static rates.
 - The controller-driven replica-replacement process gate is Linux-only (skips
