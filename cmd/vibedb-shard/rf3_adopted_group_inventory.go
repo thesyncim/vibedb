@@ -276,7 +276,7 @@ func (inventory *rf3AdoptedGroupInventory) CheckpointChildAdoption(ctx context.C
 	if !found || proof.PlanDigest() == ([32]byte{}) || proof.CutoverDigest() == ([32]byte{}) {
 		return errRF3Serving
 	}
-	raw, err := readRF3AdoptedReceipt(registry, [32]byte(proof.OperationID()), proof.Child())
+	raw, err := readRF3AdoptedReceiptWithWALPolicy(registry, [32]byte(proof.OperationID()), proof.Child(), inventory.manifest.NodeLog == nil && prepared.NodeGroup == nil)
 	if err != nil {
 		return err
 	}

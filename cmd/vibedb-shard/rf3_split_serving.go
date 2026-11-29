@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -301,15 +302,33 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 		}
 		defer clear(key.Material[:])
 		workspace := make([]byte, rangesplit.DefaultChildArtifactChunkBytes)
+		var nodeStore *raftstore.NodeStore
+		var nodeSequencer *raftstore.NodeSubmissionSequencer
+		var nodeCheckpoints *raftmember.NodeCheckpointCoordinator
+		var nodeCheckpointOptions raftmember.NodeCheckpointOptions
+		if options.nodeOwner != nil {
+			nodeStore = options.nodeOwner.store
+			nodeSequencer = options.nodeOwner.sequencer
+			nodeCheckpoints = options.nodeOwner.checkpoints
+			nodeCheckpointOptions = raftmember.NodeCheckpointOptions{
+				IntervalTicks: rf3WALGenerationIntervalTicks,
+				OnError:       func(err error) { fmt.Fprintf(os.Stderr, "RF3 node checkpoint deferred: %v\n", err) },
+			}
+		}
 		executor, openErr := splitcontroller.NewLazyReplicatedChildExecutor(
 			splitcontroller.LazyReplicatedChildExecutorOptions{
 				Plan: plan, PlanDigest: admission.PlanDigest, Child: child, Replica: replica, Lease: lease,
 				Registrar: options.registrar, StaticBootstrap: proto.Clone(bootstrap).(*pb.Snapshot),
-				AdoptionCheckpoint: adoptionCheckpoint,
-				ArtifactOptions:    replicatedstate.SnapshotArtifactOptions{}, WALKey: key,
-				WALOptions:      childRegistry.WAL.Options,
-				CheckpointBytes: childRegistry.StageCheckpointBytes,
-				Data:            data, Opener: opener, ReadDeadline: options.deadline, WriteDeadline: options.deadline,
+				AdoptionCheckpoint:    adoptionCheckpoint,
+				ArtifactOptions:       replicatedstate.SnapshotArtifactOptions{},
+				NodeStore:             nodeStore,
+				NodeSequencer:         nodeSequencer,
+				NodeCheckpoints:       nodeCheckpoints,
+				NodeCheckpointOptions: nodeCheckpointOptions,
+				WALKey:                key,
+				WALOptions:            childRegistry.WAL.Options,
+				CheckpointBytes:       childRegistry.StageCheckpointBytes,
+				Data:                  data, Opener: opener, ReadDeadline: options.deadline, WriteDeadline: options.deadline,
 				ChunkBytes: rangesplit.DefaultChildArtifactChunkBytes, MaxReconnects: 3, Workspace: workspace,
 			},
 		)

@@ -36,6 +36,7 @@ const (
 	submissionBeginIncarnations
 	submissionPersistIncarnations
 	submissionRegisterGroup
+	submissionRetireGroup
 	submissionDescriptorCatalog
 	submissionCheckpoint
 )
@@ -292,6 +293,21 @@ func (s *Submission) PrepareReplaceGroupWithSnapshotAt(previous, descriptor Grou
 		return err
 	}
 	s.replaces = &previous
+	return nil
+}
+
+// PrepareRetireGroup durably unregisters an active group from the node-wide
+// log and fences its previous log key through the sequencer.
+func (s *Submission) PrepareRetireGroup(groupID [16]byte) error {
+	if err := s.prepareControl(submissionRetireGroup, 1); err != nil {
+		return err
+	}
+	if groupID == ([16]byte{}) {
+		s.invalidatePrepare()
+		return ErrInvalid
+	}
+	s.descriptor = GroupDescriptor{GroupID: groupID}
+	s.replaces = nil
 	return nil
 }
 
@@ -982,6 +998,12 @@ func (q *NodeSubmissionSequencer) observeControlPersist(s *Submission) (err erro
 			q.SignalNodeMaintenance()
 		}
 		return registerErr
+	case submissionRetireGroup:
+		retireErr := q.store.retireGroupSequenced(s.descriptor.GroupID)
+		if retireErr == nil {
+			q.SignalNodeMaintenance()
+		}
+		return retireErr
 	case submissionDescriptorCatalog:
 		return q.store.publishDescriptorCatalogReferenceLocked(s.catalog, true)
 	case submissionCheckpoint:

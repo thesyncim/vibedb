@@ -43,7 +43,7 @@ func (inventory *rf3AdoptedGroupInventory) recoveryGroups(local rafttransport.No
 		if err != nil {
 			return nil, err
 		}
-		raw, err := readRF3AdoptedReceipt(registry, entry.operation, uint8(entry.child))
+		raw, err := readRF3AdoptedReceiptWithWALPolicy(registry, entry.operation, uint8(entry.child), inventory.manifest.NodeLog == nil)
 		if err != nil {
 			return nil, err
 		}
@@ -114,6 +114,10 @@ func (inventory *rf3AdoptedGroupInventory) entryResources(entry rf3AdoptedGroupE
 // In particular, a matching receipt hash does not authorize following a
 // replaced operation directory, child directory, or receipt symlink.
 func readRF3AdoptedReceipt(template rf3ManifestSplitChildRegistry, operation [32]byte, child uint8) ([]byte, error) {
+	return readRF3AdoptedReceiptWithWALPolicy(template, operation, child, true)
+}
+
+func readRF3AdoptedReceiptWithWALPolicy(template rf3ManifestSplitChildRegistry, operation [32]byte, child uint8, requireWAL bool) ([]byte, error) {
 	paths, err := template.childPaths(operation, child)
 	if err != nil {
 		return nil, err
@@ -137,11 +141,19 @@ func readRF3AdoptedReceipt(template rf3ManifestSplitChildRegistry, operation [32
 			return nil, errors.Join(errRF3Serving, err)
 		}
 	}
-	for _, name := range []string{filepath.Join(relative, rf3ChildPrepareReceiptName), filepath.Join(relative, filepath.Base(paths.Database)), filepath.Join(relative, filepath.Base(paths.WAL))} {
+	for _, name := range []string{filepath.Join(relative, rf3ChildPrepareReceiptName), filepath.Join(relative, filepath.Base(paths.Database))} {
 		info, err := root.Lstat(name)
 		if err != nil || !info.Mode().IsRegular() {
 			return nil, errors.Join(errRF3Serving, err)
 		}
+	}
+	walName := filepath.Join(relative, filepath.Base(paths.WAL))
+	if walInfo, walErr := root.Lstat(walName); walErr != nil {
+		if requireWAL || !errors.Is(walErr, os.ErrNotExist) {
+			return nil, errors.Join(errRF3Serving, walErr)
+		}
+	} else if !walInfo.Mode().IsRegular() {
+		return nil, errRF3Serving
 	}
 	file, err := root.Open(filepath.Join(relative, rf3ChildPrepareReceiptName))
 	if err != nil {

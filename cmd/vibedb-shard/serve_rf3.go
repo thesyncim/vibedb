@@ -330,24 +330,31 @@ func prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest rf3Manifest, profi
 		var nodeLog *raftstore.GroupView
 		var selectedOwner *rf3NodeOwner
 		var log rf3RecoveryLog
-		// Manifest groups are retained in the shared node log. Adopted split
-		// children are separately certified file-backed groups: their child.wal
-		// is the durable authority and the shared node store must never be asked
-		// to manufacture the original node-bootstrap.pb for them.
+		// Manifest groups are retained in the shared node log and verified via
+		// ensurePreparedGroup. Adopted split children created on a node-log host
+		// are registered directly in the shared NodeStore WAL (no node-bootstrap.pb
+		// and no standalone 256 MiB child.wal); legacy file-backed children fall
+		// back to opening their standalone child.wal.
 		selectedOwner = rf3SelectedNodeOwner(nodeOwner, index, initialCount)
 		if selectedOwner != nil {
 			nodeLog, err = selectedOwner.ensurePreparedGroup(single, base, applyIdentity, opening)
 			log = nodeLog
+		} else if nodeOwner != nil && nodeOwner.store != nil {
+			if _, found := nodeOwner.store.GroupByID(base.Binding.GroupID); found {
+				selectedOwner = nodeOwner
+				nodeLog, err = nodeOwner.group(base.Binding)
+				log = nodeLog
+			} else {
+				key, err = loadRF3WALKey(bundle.WAL.KeyID, bundle.WAL.KeyMaterialPath)
+				if err == nil {
+					wal, err = raftstore.Open(bundle.WAL.Path, walIdentityFromBinding(base.Binding), base.Binding.TopologyRecoveryEpoch, key, bundle.WAL.Options)
+				}
+				log = wal
+			}
 		} else {
-			if nodeOwner != nil {
-				if nodeOwner.store == nil {
-					return result, closePreparedRF3Groups(result.groups,
-						fmt.Errorf("%w: adopted child has no shared node store to check", errRF3Serving))
-				}
-				if _, found := nodeOwner.store.GroupByID(base.Binding.GroupID); found {
-					return result, closePreparedRF3Groups(result.groups,
-						fmt.Errorf("%w: adopted child group is already present in shared node log", errRF3Serving))
-				}
+			if nodeOwner != nil && nodeOwner.store == nil {
+				return result, closePreparedRF3Groups(result.groups,
+					fmt.Errorf("%w: adopted child has no shared node store to check", errRF3Serving))
 			}
 			key, err = loadRF3WALKey(bundle.WAL.KeyID, bundle.WAL.KeyMaterialPath)
 			if err == nil {
