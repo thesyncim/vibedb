@@ -218,14 +218,14 @@ type ReplicatedMuxConn struct {
 	slotMask           uint32
 	genMask            uint32
 	slots              []muxStreamSlot
-	slotSem            chan struct{}
 	freeMu             sync.Mutex
 	freeStack          []uint32
+	freeWaiters        int
+	slotWake           chan struct{}
 	disableRouteHandle bool
 	routes             *clientRouteTable
 
-	writeMu  sync.Mutex
-	writeEnc FrameEncoder
+	writer muxCoalescedWriter
 
 	readHeader  [5]byte
 	readPrefix  [5]byte
@@ -266,11 +266,9 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		slots[i].gen = 1
 		slots[i].done = make(chan struct{}, 1)
 	}
-	slotSem := make(chan struct{}, maxInFlight)
 	freeStack := make([]uint32, 0, maxInFlight)
 	for i := maxInFlight - 1; i >= 0; i-- {
 		freeStack = append(freeStack, uint32(i))
-		slotSem <- struct{}{}
 	}
 	c := &ReplicatedMuxConn{
 		conn:               conn,
@@ -280,12 +278,13 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		slotMask:           slotCount - 1,
 		genMask:            ^uint32(0) >> slotBits,
 		slots:              slots,
-		slotSem:            slotSem,
 		freeStack:          freeStack,
+		slotWake:           make(chan struct{}, 1),
 		disableRouteHandle: opts.DisableRouteHandle,
 		closedCh:           make(chan struct{}),
 		readerDone:         make(chan struct{}),
 	}
+	c.writer.init(conn)
 	if !opts.DisableRouteHandle {
 		c.routes = newClientRouteTable(opts.MaxRouteHandles)
 	}
@@ -350,6 +349,7 @@ func (c *ReplicatedMuxConn) fail(err error) {
 		c.closeErr = err
 		c.closed.Store(true)
 		_ = c.conn.Close()
+		c.writer.markFailed(err)
 		close(c.closedCh)
 	})
 }
@@ -498,18 +498,10 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	}
 
 	// Acquire a preallocated stream slot with backpressure + ctx cancellation.
-	select {
-	case <-c.slotSem:
-	case <-ctx.Done():
-		return false, 0, 0, context.Cause(ctx)
-	case <-c.closedCh:
-		return false, 0, 0, c.closedErr()
+	slotIdx, slotErr := c.acquireSlotIdx(ctx)
+	if slotErr != nil {
+		return false, 0, 0, slotErr
 	}
-	c.freeMu.Lock()
-	last := len(c.freeStack) - 1
-	slotIdx := c.freeStack[last]
-	c.freeStack = c.freeStack[:last]
-	c.freeMu.Unlock()
 
 	slot := &c.slots[slotIdx]
 	slot.mu.Lock()
@@ -543,21 +535,38 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	c.inFlight.Add(1)
 	c.requests.Add(1)
 
-	// Serialize only frame encoding + conn.Write under writeMu.
-	c.writeMu.Lock()
-	var writeErr error
+	// Encode into the coalesced write buffer under writer.mu (~50ns) and flush
+	// without holding writer.mu across conn.Write.
+	c.writer.mu.Lock()
+	var (
+		encErr   error
+		writeErr error
+	)
 	alreadyClosed := c.closed.Load()
 	if alreadyClosed {
 		writeErr = c.closedErr()
-	} else if useHandle != 0 {
-		c.compactRequests.Add(1)
-		writeErr = c.writeEnc.EncodeReplicatedMuxCompactRequest(c.conn, streamID, useHandle, request)
+		c.writer.mu.Unlock()
+	} else if c.writer.failed {
+		alreadyClosed = true
+		writeErr = c.writer.failErr
+		c.writer.mu.Unlock()
 	} else {
-		writeErr = c.writeEnc.EncodeReplicatedMuxRequest(c.conn, streamID, regHandle, request)
+		prevLen := len(c.writer.pending.buf)
+		if useHandle != 0 {
+			c.compactRequests.Add(1)
+			encErr = c.writer.enc.EncodeReplicatedMuxCompactRequest(&c.writer.pending, streamID, useHandle, request)
+		} else {
+			encErr = c.writer.enc.EncodeReplicatedMuxRequest(&c.writer.pending, streamID, regHandle, request)
+		}
+		if encErr != nil {
+			c.writer.pending.buf = c.writer.pending.buf[:prevLen]
+			c.writer.mu.Unlock()
+		} else {
+			writeErr = c.writer.flushAfterAppendLocked()
+		}
 	}
-	c.writeMu.Unlock()
 
-	if writeErr != nil {
+	if encErr != nil || writeErr != nil {
 		slot.mu.Lock()
 		slot.inUse = false
 		slot.hasResp = false
@@ -565,6 +574,9 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
 		c.releaseSlotIdx(slotIdx)
+		if encErr != nil {
+			return false, 0, 0, encErr
+		}
 		if alreadyClosed {
 			return false, 0, 0, writeErr
 		}
@@ -658,11 +670,87 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	}
 }
 
+func (c *ReplicatedMuxConn) acquireSlotIdx(ctx context.Context) (uint32, error) {
+	if c.closed.Load() {
+		return 0, c.closedErr()
+	}
+	if ctx.Err() != nil {
+		return 0, context.Cause(ctx)
+	}
+	c.freeMu.Lock()
+	if n := len(c.freeStack); n > 0 {
+		slotIdx := c.freeStack[n-1]
+		c.freeStack = c.freeStack[:n-1]
+		c.freeMu.Unlock()
+		return slotIdx, nil
+	}
+	c.freeWaiters++
+	c.freeMu.Unlock()
+
+	for {
+		select {
+		case <-c.slotWake:
+			c.freeMu.Lock()
+			if c.closed.Load() {
+				c.freeWaiters--
+				c.freeMu.Unlock()
+				return 0, c.closedErr()
+			}
+			if ctx.Err() != nil {
+				c.freeWaiters--
+				if c.freeWaiters > 0 && len(c.freeStack) > 0 {
+					select {
+					case c.slotWake <- struct{}{}:
+					default:
+					}
+				}
+				c.freeMu.Unlock()
+				return 0, context.Cause(ctx)
+			}
+			if n := len(c.freeStack); n > 0 {
+				slotIdx := c.freeStack[n-1]
+				c.freeStack = c.freeStack[:n-1]
+				c.freeWaiters--
+				if c.freeWaiters > 0 && len(c.freeStack) > 0 {
+					select {
+					case c.slotWake <- struct{}{}:
+					default:
+					}
+				}
+				c.freeMu.Unlock()
+				return slotIdx, nil
+			}
+			c.freeMu.Unlock()
+		case <-ctx.Done():
+			c.freeMu.Lock()
+			c.freeWaiters--
+			if c.freeWaiters > 0 && len(c.freeStack) > 0 {
+				select {
+				case c.slotWake <- struct{}{}:
+				default:
+				}
+			}
+			c.freeMu.Unlock()
+			return 0, context.Cause(ctx)
+		case <-c.closedCh:
+			c.freeMu.Lock()
+			c.freeWaiters--
+			c.freeMu.Unlock()
+			return 0, c.closedErr()
+		}
+	}
+}
+
 func (c *ReplicatedMuxConn) releaseSlotIdx(slotIdx uint32) {
 	c.freeMu.Lock()
 	c.freeStack = append(c.freeStack, slotIdx)
+	if c.freeWaiters > 0 {
+		select {
+		case c.slotWake <- struct{}{}:
+		default:
+		}
+	}
 	c.freeMu.Unlock()
-	c.slotSem <- struct{}{}
 }
 
 func wrapMuxTransportError(request *ReplicatedRequest, err error) error {

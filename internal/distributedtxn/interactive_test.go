@@ -1886,3 +1886,50 @@ func TestInteractiveTxnScanPrefixReadYourWritesAndSavepoints(t *testing.T) {
 		t.Fatalf("reader ScanPrefix = %+v, want [a, c]", got)
 	}
 }
+
+func TestInteractiveWorkspaceArenaBoundedOnRepeatedOverwrites(t *testing.T) {
+	ctx := context.Background()
+	clock := hlc.NewClock(nil, 0)
+	coord, err := NewInteractiveCoordinator(InteractiveConfig{
+		Clock:        clock,
+		Decisions:    NewMemoryDecisionStore(),
+		Participants: NewMemoryParticipantStore(),
+		Isolation:    IsolationSerializable,
+		MaxBytes:     256,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveCoordinator: %v", err)
+	}
+	tx, err := coord.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	key := []byte("hot-key")
+	val := bytes.Repeat([]byte("x"), 200)
+	// Repeatedly overwriting the same key keeps writeBytes <= MaxBytes (256),
+	// but ws.arena must still reject once it would exceed 4*MaxBytes (1024).
+	succeeded := 0
+	var limitErr error
+	for i := 0; i < 16; i++ {
+		if err := tx.Put(ctx, 1, key, val); err != nil {
+			limitErr = err
+			break
+		}
+		succeeded++
+	}
+	if !errors.Is(limitErr, ErrTxnLimitExceeded) {
+		t.Fatalf("repeated overwrite error = %v, want ErrTxnLimitExceeded (succeeded=%d)", limitErr, succeeded)
+	}
+	if succeeded == 0 {
+		t.Fatal("expected at least one Put to succeed before hitting arena cap")
+	}
+	if tx.ws == nil || int64(len(tx.ws.arena)) > 4*256 {
+		t.Fatalf("arena length = %d, exceeds 4*MaxBytes (%d)", len(tx.ws.arena), 4*256)
+	}
+	got, found, err := tx.Read(ctx, 1, key)
+	if err != nil || !found || !bytes.Equal(got, val) {
+		t.Fatalf("Read after arena cap rejection: found=%v err=%v len=%d", found, err, len(got))
+	}
+}

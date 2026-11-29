@@ -300,6 +300,8 @@ func ValidateReplicatedCall(call *ReplicatedCall) error {
 // remote adapter would emit for call. SQL includes its one inner SQL frame;
 // local dispatch uses this same value for the shared byte budget without
 // actually encoding the inner frame.
+var replicatedCallFrameMarker = [1]byte{1}
+
 func ReplicatedCallFrameBytes(call *ReplicatedCall) (int, error) {
 	if call == nil {
 		return 0, ErrReplicatedWire
@@ -323,9 +325,7 @@ func ReplicatedCallFrameBytes(call *ReplicatedCall) (int, error) {
 		return 0, ErrReplicatedWire
 	}
 	wireRequest := call.Request
-	var marker [1]byte
-	marker[0] = 1
-	wireRequest.Query = marker[:]
+	wireRequest.Query = replicatedCallFrameMarker[:]
 	if !validReplicatedRequest(&wireRequest) {
 		return 0, ErrReplicatedWire
 	}

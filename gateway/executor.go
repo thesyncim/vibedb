@@ -561,7 +561,6 @@ func (e *Executor) queryWithProfileValidation(
 		// The routed shells were borrowed for this dispatch alone; the
 		// dispatch below joins every fan-out worker before returning, so
 		// they are dead on every exit after this point.
-		defer releasePlan(pl)
 		e.observePressureCalls(pl.calls)
 		e.metrics.observeRoute(pl.kind, len(pl.calls), pl.scatter)
 
@@ -580,8 +579,10 @@ func (e *Executor) queryWithProfileValidation(
 			res.ScatterReason = pl.scatter
 			res.PlanFingerprint = pl.physical.Fingerprint()
 			res.Planning = pl.planning
+			releasePlan(pl)
 			return res, nil
 		}
+		releasePlan(pl)
 		if (isStaleErr(err) || errors.Is(err, ErrStaleGeneration) || errors.Is(err, raftservice.ErrServingFence)) && attempt < e.maxRetry {
 			staleGen = snap.Generation()
 			e.metrics.observeRetry()
@@ -1333,15 +1334,16 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 	}
 	obsTS := resp.ObservedTimestamp()
 	e.observeShardTimestamp(obsTS)
-	if attempt, ok := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt); ok &&
-		attempt.directTarget != nil && attempt.directTarget.Populated {
+	attempt, hasAttempt := ctx.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt)
+	if hasAttempt && attempt.directTarget != nil && attempt.directTarget.Populated {
 		rows := uint64(attempt.directTarget.RowCount)
 		bytes := attempt.directTarget.WireBytes
 		if err := checkAggregate(p, rows, bytes); err != nil {
 			return nil, err
 		}
 		e.metrics.observeResult(rows, bytes)
-		return &Result{Kind: resp.Kind, ReadCut: call.req.ReadCut, ObservedTimestamp: obsTS}, nil
+		attempt.result = Result{Kind: resp.Kind, ReadCut: call.req.ReadCut, ObservedTimestamp: obsTS}
+		return &attempt.result, nil
 	}
 	rows := uint64(len(resp.Rows))
 	bytes := responseBytes(resp)
@@ -1349,6 +1351,18 @@ func (e *Executor) single(ctx context.Context, call shardCall, p Profile) (*Resu
 		return nil, err
 	}
 	e.metrics.observeResult(rows, bytes)
+	if hasAttempt && attempt.directTarget != nil {
+		attempt.result = Result{
+			Kind:              resp.Kind,
+			ReadCut:           call.req.ReadCut,
+			ObservedTimestamp: obsTS,
+			Columns:           resp.Columns,
+			Rows:              resp.Rows,
+			TypedCells:        typedCells,
+			RowsAffected:      resp.RowsAffected,
+		}
+		return &attempt.result, nil
+	}
 	return &Result{
 		Kind:              resp.Kind,
 		ReadCut:           call.req.ReadCut,
