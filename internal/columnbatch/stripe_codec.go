@@ -817,6 +817,302 @@ func packUint32(dst []byte, vals []uint32, bw int) []byte {
 // DecodeBatchInto decodes a binary stripe into dst, reusing all backing
 // buffers in dst to achieve 0 B/op, 0 allocs/op on warm decode.
 // All bounds, 32-bit integer safety, and CRC32C checks are fail-closed.
+type stripeColSpan struct {
+	nameStart    int
+	nameEnd      int
+	colType      ColType
+	enc          Encoding
+	colFlags     uint8
+	scale        int8
+	payloadStart int
+	payloadEnd   int
+}
+
+// ValidateStripe validates a canonical VCSB stripe header, CRC32C checksum,
+// and every column header/length bound without allocating a Batch.
+func ValidateStripe(src []byte) (numCols, numRows int, err error) {
+	if len(src) < stripeHeaderSize {
+		return 0, 0, ErrCorruptStream
+	}
+	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
+		return 0, 0, ErrBadMagic
+	}
+	if src[4] != StripeVersion {
+		return 0, 0, ErrBadVersion
+	}
+	if src[5] != 0 {
+		return 0, 0, ErrBadFlags
+	}
+	colsU16 := binary.LittleEndian.Uint16(src[6:8])
+	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
+	wantCRC := binary.LittleEndian.Uint32(src[12:16])
+
+	if int(colsU16) > MaxBatchCols || rowsU32 > MaxBatchRows {
+		return 0, 0, ErrBoundsExceeded
+	}
+	if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
+		return 0, 0, ErrBadCRC
+	}
+
+	numCols = int(colsU16)
+	numRows = int(rowsU32)
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		if pos+2 > len(src) {
+			return 0, 0, ErrCorruptStream
+		}
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		pos += 2
+		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+			return 0, 0, ErrCorruptStream
+		}
+		pos += nameLen
+
+		colType := ColType(src[pos])
+		enc := Encoding(src[pos+1])
+		colFlags := src[pos+2]
+		payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
+		pos += 8
+
+		if !colType.Valid() {
+			return 0, 0, ErrInvalidColumn
+		}
+		if enc < EncRaw || enc > EncLZ4 {
+			return 0, 0, ErrInvalidEncoding
+		}
+		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
+			return 0, 0, ErrBadFlags
+		}
+		remaining := uint64(len(src) - pos)
+		if uint64(payloadLenU32) > remaining {
+			return 0, 0, ErrCorruptStream
+		}
+		pos += int(payloadLenU32)
+	}
+	if pos != len(src) {
+		return 0, 0, ErrCorruptStream
+	}
+	return numCols, numRows, nil
+}
+
+// DecodeBatchProjectedInto decodes only the requested 0-based column indices
+// from a canonical VCSB stripe into dst, skipping unreferenced columns
+// completely. When cols is nil, all columns are decoded (equivalent to
+// DecodeBatchInto). When cols is a non-nil empty slice, 0 columns are decoded
+// and dst.Rows is populated (useful for COUNT(*)).
+//
+// Warm reuse of dst performs 0 allocations for schemas with <= 64 columns.
+func DecodeBatchProjectedInto(dst *Batch, src []byte, cols []int) error {
+	if cols == nil {
+		return DecodeBatchInto(dst, src)
+	}
+	return decodeBatchProjected(dst, src, cols, false)
+}
+
+// DecodeBatchProjectedTrustedCRCInto is like DecodeBatchProjectedInto for
+// callers whose enclosing storage page (e.g., storeio.PagePrimaryLeaf) has
+// already verified a full-page CRC32C checksum and admitted the stripe.
+func DecodeBatchProjectedTrustedCRCInto(dst *Batch, src []byte, cols []int) error {
+	return decodeBatchProjected(dst, src, cols, true)
+}
+
+func decodeBatchProjected(dst *Batch, src []byte, cols []int, skipCRC bool) error {
+	if dst == nil {
+		return ErrInvalidBatch
+	}
+	if len(src) < stripeHeaderSize {
+		return ErrCorruptStream
+	}
+	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
+		return ErrBadMagic
+	}
+	if src[4] != StripeVersion {
+		return ErrBadVersion
+	}
+	if src[5] != 0 {
+		return ErrBadFlags
+	}
+	colsU16 := binary.LittleEndian.Uint16(src[6:8])
+	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
+	wantCRC := binary.LittleEndian.Uint32(src[12:16])
+
+	if int(colsU16) > MaxBatchCols || rowsU32 > MaxBatchRows {
+		return ErrBoundsExceeded
+	}
+	if !skipCRC {
+		if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
+			return ErrBadCRC
+		}
+	}
+
+	numCols := int(colsU16)
+	rows := int(rowsU32)
+
+	// Fast path: decode all columns in a single pass when cols == nil.
+	if cols == nil {
+		dst.Rows = rows
+		dst.HasSel = false
+		dst.Sel = dst.Sel[:0]
+		if cap(dst.Cols) >= numCols {
+			dst.Cols = dst.Cols[:numCols]
+		} else {
+			old := dst.Cols
+			dst.Cols = make([]Column, numCols)
+			copy(dst.Cols, old)
+		}
+		pos := stripeHeaderSize
+		for i := 0; i < numCols; i++ {
+			if pos+2 > len(src) {
+				dst.Reset()
+				return ErrCorruptStream
+			}
+			nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+			pos += 2
+			if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+				dst.Reset()
+				return ErrCorruptStream
+			}
+			nameBytes := src[pos : pos+nameLen]
+			pos += nameLen
+
+			colType := ColType(src[pos])
+			enc := Encoding(src[pos+1])
+			colFlags := src[pos+2]
+			scale := int8(src[pos+3])
+			payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
+			pos += 8
+
+			if !colType.Valid() {
+				dst.Reset()
+				return ErrInvalidColumn
+			}
+			if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
+				dst.Reset()
+				return ErrBadFlags
+			}
+			remaining := uint64(len(src) - pos)
+			if uint64(payloadLenU32) > remaining {
+				dst.Reset()
+				return ErrCorruptStream
+			}
+			payload := src[pos : pos+int(payloadLenU32)]
+			pos += int(payloadLenU32)
+
+			col := &dst.Cols[i]
+			if col.Name != string(nameBytes) {
+				col.Name = string(nameBytes)
+			}
+			col.Type = colType
+			col.Scale = scale
+			col.Rows = rows
+			if err := decodeColumn(dst, col, enc, colFlags, rows, payload); err != nil {
+				dst.Reset()
+				return err
+			}
+		}
+		if pos != len(src) {
+			dst.Reset()
+			return ErrCorruptStream
+		}
+		return nil
+	}
+
+	// Validate requested column indices before touching dst.
+	for _, idx := range cols {
+		if idx < 0 || idx >= numCols {
+			return ErrBoundsExceeded
+		}
+	}
+
+	// Index column spans on the stack for <= 64 columns (0 heap allocs).
+	var stackSpans [64]stripeColSpan
+	var spans []stripeColSpan
+	if numCols <= len(stackSpans) {
+		spans = stackSpans[:numCols]
+	} else {
+		spans = make([]stripeColSpan, numCols)
+	}
+
+	pos := stripeHeaderSize
+	for i := 0; i < numCols; i++ {
+		if pos+2 > len(src) {
+			return ErrCorruptStream
+		}
+		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+		pos += 2
+		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+			return ErrCorruptStream
+		}
+		nameStart := pos
+		nameEnd := pos + nameLen
+		pos = nameEnd
+
+		colType := ColType(src[pos])
+		enc := Encoding(src[pos+1])
+		colFlags := src[pos+2]
+		scale := int8(src[pos+3])
+		payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
+		pos += 8
+
+		if !colType.Valid() {
+			return ErrInvalidColumn
+		}
+		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
+			return ErrBadFlags
+		}
+		remaining := uint64(len(src) - pos)
+		if uint64(payloadLenU32) > remaining {
+			return ErrCorruptStream
+		}
+		payloadStart := pos
+		payloadEnd := pos + int(payloadLenU32)
+		pos = payloadEnd
+
+		spans[i] = stripeColSpan{
+			nameStart:    nameStart,
+			nameEnd:      nameEnd,
+			colType:      colType,
+			enc:          enc,
+			colFlags:     colFlags,
+			scale:        scale,
+			payloadStart: payloadStart,
+			payloadEnd:   payloadEnd,
+		}
+	}
+	if pos != len(src) {
+		return ErrCorruptStream
+	}
+
+	outCols := len(cols)
+	dst.Rows = rows
+	dst.HasSel = false
+	dst.Sel = dst.Sel[:0]
+	if cap(dst.Cols) >= outCols {
+		dst.Cols = dst.Cols[:outCols]
+	} else {
+		old := dst.Cols
+		dst.Cols = make([]Column, outCols)
+		copy(dst.Cols, old)
+	}
+
+	for outIdx, srcIdx := range cols {
+		sp := &spans[srcIdx]
+		col := &dst.Cols[outIdx]
+		nameBytes := src[sp.nameStart:sp.nameEnd]
+		if col.Name != string(nameBytes) {
+			col.Name = string(nameBytes)
+		}
+		col.Type = sp.colType
+		col.Scale = sp.scale
+		col.Rows = rows
+		if err := decodeColumn(dst, col, sp.enc, sp.colFlags, rows, src[sp.payloadStart:sp.payloadEnd]); err != nil {
+			dst.Reset()
+			return err
+		}
+	}
+	return nil
+}
+
 func DecodeBatchInto(dst *Batch, src []byte) error {
 	if dst == nil {
 		return ErrInvalidBatch

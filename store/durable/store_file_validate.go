@@ -147,16 +147,23 @@ func (v *fileStorePageValidator) validate(page []byte, ref storeio.PageRef) erro
 			FileEnd: v.fileEnd.Load(), NextLogicalID: v.nextLogicalID.Load(),
 			AllocationQuantum: v.pageSize,
 		}
-		if storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
+		switch storeio.PrimaryLeafClass(page) {
+		case storeio.CommonPrimaryLeafCompact:
+			_, err = storeio.OpenCompactPrimaryStripe(
+				page, header.StoreID, bucket, ref, v.generation.Load(), leafBounds,
+			)
+			return err
+		case storeio.CommonPrimaryLeafColumnar:
+			_, err = storeio.OpenColumnarPrimaryLeaf(
+				page, header.StoreID, bucket, ref, v.generation.Load(), leafBounds,
+			)
+			return err
+		default:
 			return fmt.Errorf(
-				"%w: non-compact primary leaf",
+				"%w: unsupported primary leaf class",
 				storeio.ErrCommonPrimaryLeafCorrupt,
 			)
 		}
-		_, err = storeio.OpenCompactPrimaryStripe(
-			page, header.StoreID, bucket, ref, v.generation.Load(), leafBounds,
-		)
-		return err
 	case storeio.PagePrimaryExactRoot:
 		header, payload, err := storeio.OpenPage(page)
 		if err != nil {
