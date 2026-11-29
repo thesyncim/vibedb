@@ -701,8 +701,11 @@ func (s *session) beginCancelable() {
 		} else {
 			s.statementTimer.Reset(timeout)
 		}
-	} else if s.statementTimer != nil {
-		s.statementTimer.Stop()
+	} else {
+		s.statementDeadline = time.Time{}
+		if s.statementTimer != nil {
+			s.statementTimer.Stop()
+		}
 	}
 	s.cancelMu.Unlock()
 }
@@ -710,7 +713,7 @@ func (s *session) beginCancelable() {
 func (s *session) triggerStatementTimeout() {
 	s.cancelMu.Lock()
 	defer s.cancelMu.Unlock()
-	if !s.cancelActive || time.Now().Before(s.statementDeadline) {
+	if !s.cancelActive || s.statementDeadline.IsZero() || time.Now().Before(s.statementDeadline) {
 		return
 	}
 	s.statementTimedOut = true
@@ -774,6 +777,7 @@ func (s *session) endCancelable() {
 	if s.statementTimer != nil {
 		s.statementTimer.Stop()
 	}
+	s.statementDeadline = time.Time{}
 	s.statementTimedOut = false
 	s.cancelActive = false
 	s.queryCancel.Reset()
@@ -2751,7 +2755,15 @@ func (s *session) drainDirectPending() error {
 			if resErr != nil {
 				pg, ok := classifiedProtocolError(asPGErrorIn(resErr, item.text))
 				if !ok {
-					clear(s.directPending[i:])
+					// Drain remaining in-flight pooled workers back to directPool
+					// so closeDirectPool can stop every goroutine cleanly.
+					for j := i + 1; j < len(s.directPending); j++ {
+						if rem := s.directPending[j]; rem.kind == pendingDirectExecResult && rem.pooled != nil {
+							<-rem.pooled.doneCh
+							s.directPool <- rem.pooled
+						}
+					}
+					clear(s.directPending)
 					s.directPending = s.directPending[:0]
 					return resErr
 				}

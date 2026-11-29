@@ -184,7 +184,9 @@ type muxServerConn struct {
 	header [5]byte
 
 	slots     []muxServerSlot
-	freeSlots chan *muxServerSlot
+	slotSem   chan struct{}
+	freeMu    sync.Mutex
+	freeStack []*muxServerSlot
 	jobs      chan *muxServerSlot
 
 	spawnedWorkers int
@@ -234,7 +236,10 @@ func (mc *muxServerConn) releaseSlot(slot *muxServerSlot) {
 	slot.decoded = decodedMuxRequest{}
 	slot.req = ReplicatedRequest{}
 	slot.resp = ReplicatedResponse{}
-	mc.freeSlots <- slot
+	mc.freeMu.Lock()
+	mc.freeStack = append(mc.freeStack, slot)
+	mc.freeMu.Unlock()
+	mc.slotSem <- struct{}{}
 }
 
 func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
@@ -389,13 +394,15 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 		cancelConn:    cancelConn,
 		routes:        newServerRouteTable(DefaultReplicatedMuxMaxRouteHandles),
 		slots:         make([]muxServerSlot, maxInFlight),
-		freeSlots:     make(chan *muxServerSlot, maxInFlight),
+		slotSem:       make(chan struct{}, maxInFlight),
+		freeStack:     make([]*muxServerSlot, 0, maxInFlight),
 		jobs:          make(chan *muxServerSlot),
 		maxWorkers:    maxInFlight,
 	}
 	for i := range mc.slots {
 		mc.slots[i].reqCtx.init(connCtx)
-		mc.freeSlots <- &mc.slots[i]
+		mc.freeStack = append(mc.freeStack, &mc.slots[i])
+		mc.slotSem <- struct{}{}
 	}
 
 	stopParentWatch := context.AfterFunc(connCtx, mc.cancelAllSlots)
@@ -409,9 +416,8 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 	for {
 		// Acquire concurrency slot BEFORE reading the next frame so TCP flow
 		// control applies natural backpressure when MaxInFlight is reached.
-		var slot *muxServerSlot
 		select {
-		case slot = <-mc.freeSlots:
+		case <-mc.slotSem:
 		case <-connCtx.Done():
 			close(mc.jobs)
 			mc.wg.Wait()
@@ -420,6 +426,12 @@ func (server *ReplicatedServer) serveReplicatedMuxConn(
 			}
 			return context.Cause(connCtx)
 		}
+		mc.freeMu.Lock()
+		last := len(mc.freeStack) - 1
+		slot := mc.freeStack[last]
+		mc.freeStack[last] = nil
+		mc.freeStack = mc.freeStack[:last]
+		mc.freeMu.Unlock()
 
 		decoded, body, fromScratch, charged, err := decodeReplicatedMuxRequestIntoReuse(
 			reader, &server.frames, mc.routes, slot.scratch[:0], true, &mc.header, &slot.req,

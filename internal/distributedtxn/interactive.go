@@ -1441,9 +1441,10 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		ws.intentsBuf = allIntents
 
 		var (
-			wg       sync.WaitGroup
-			errMu    sync.Mutex
-			firstErr error
+			wg        sync.WaitGroup
+			errMu     sync.Mutex
+			firstErr  error
+			fanoutCtx = sharedFanoutContext{Context: ctx}
 		)
 		wg.Add(len(ranges) - 1)
 		for i := 1; i < len(ranges); i++ {
@@ -1451,7 +1452,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			batch := allIntents[r.start:r.end:r.end]
 			go func(groupID uint64, b []WriteIntent) {
 				defer wg.Done()
-				if err := t.coord.cfg.Participants.StageIntents(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, b); err != nil {
+				if err := t.coord.cfg.Participants.StageIntents(fanoutCtx, groupID, t.id, t.readCut.ReadTS, commitTS, b); err != nil {
 					errMu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -1461,7 +1462,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			}(r.gid, batch)
 		}
 		// Run group 0 inline on caller goroutine.
-		if err := t.coord.cfg.Participants.StageIntents(ctx, ranges[0].gid, t.id, t.readCut.ReadTS, commitTS, allIntents[ranges[0].start:ranges[0].end:ranges[0].end]); err != nil {
+		if err := t.coord.cfg.Participants.StageIntents(fanoutCtx, ranges[0].gid, t.id, t.readCut.ReadTS, commitTS, allIntents[ranges[0].start:ranges[0].end:ranges[0].end]); err != nil {
 			errMu.Lock()
 			if firstErr == nil {
 				firstErr = err
@@ -1506,9 +1507,10 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 
 	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
+		wg        sync.WaitGroup
+		errMu     sync.Mutex
+		firstErr  error
+		fanoutCtx = sharedFanoutContext{Context: ctx}
 	)
 	wg.Add(len(readRanges) - 1)
 	for i := 1; i < len(readRanges); i++ {
@@ -1516,7 +1518,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		keys := allReadKeys[r.start:r.end:r.end]
 		go func(groupID uint64, readKeys [][]byte) {
 			defer wg.Done()
-			if err := t.coord.cfg.Participants.ValidateReads(ctx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys); err != nil {
+			if err := t.coord.cfg.Participants.ValidateReads(fanoutCtx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys); err != nil {
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = err
@@ -1525,7 +1527,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 			}
 		}(r.gid, keys)
 	}
-	if err := t.coord.cfg.Participants.ValidateReads(ctx, readRanges[0].gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[readRanges[0].start:readRanges[0].end:readRanges[0].end]); err != nil {
+	if err := t.coord.cfg.Participants.ValidateReads(fanoutCtx, readRanges[0].gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[readRanges[0].start:readRanges[0].end:readRanges[0].end]); err != nil {
 		errMu.Lock()
 		if firstErr == nil {
 			firstErr = err
@@ -1534,6 +1536,13 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	}
 	wg.Wait()
 	return firstErr
+}
+
+// sharedFanoutContext hides caller-owned single-goroutine reusable context
+// types (such as gateway.statementContext) when fanning out work across
+// concurrent goroutines.
+type sharedFanoutContext struct {
+	context.Context
 }
 
 func (t *InteractiveTxn) observeConflictError(err error) {

@@ -303,8 +303,11 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		return nil, ErrReplicatedRoute
 	}
 	sc, hasStmtCtx := ctx.(*statementContext)
-	if hasStmtCtx && (!sc.active || sc.shared != 0) {
+	if hasStmtCtx && (!sc.isExclusive() || !sc.rpcBusy.CompareAndSwap(false, true)) {
 		hasStmtCtx = false
+	}
+	if hasStmtCtx {
+		defer sc.rpcBusy.Store(false)
 	}
 	authClient, isAuthClient := client.(*AuthenticatedReplicatedClient)
 	var request *shardservice.ReplicatedRequest

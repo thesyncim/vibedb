@@ -359,7 +359,7 @@ func (e *Executor) queryWithProfileValidation(
 	opctx, cancel := tightenTimeout(ctx, profile.GlobalDeadline)
 	defer cancel()
 	var args []any
-	if sc, ok := opctx.(*statementContext); ok && sc.active && sc.shared == 0 {
+	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
 		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
 			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
 		)
@@ -627,7 +627,7 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 	opctx, cancel := tightenTimeout(ctx, profile.GlobalDeadline)
 	defer cancel()
 	var args []any
-	if sc, ok := opctx.(*statementContext); ok && sc.active && sc.shared == 0 {
+	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
 		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
 			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
 		)

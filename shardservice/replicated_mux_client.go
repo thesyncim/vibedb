@@ -218,7 +218,9 @@ type ReplicatedMuxConn struct {
 	slotMask           uint32
 	genMask            uint32
 	slots              []muxStreamSlot
-	freeSlots          chan uint32
+	slotSem            chan struct{}
+	freeMu             sync.Mutex
+	freeStack          []uint32
 	disableRouteHandle bool
 	routes             *clientRouteTable
 
@@ -264,9 +266,11 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		slots[i].gen = 1
 		slots[i].done = make(chan struct{}, 1)
 	}
-	freeSlots := make(chan uint32, maxInFlight)
-	for i := 0; i < maxInFlight; i++ {
-		freeSlots <- uint32(i)
+	slotSem := make(chan struct{}, maxInFlight)
+	freeStack := make([]uint32, 0, maxInFlight)
+	for i := maxInFlight - 1; i >= 0; i-- {
+		freeStack = append(freeStack, uint32(i))
+		slotSem <- struct{}{}
 	}
 	c := &ReplicatedMuxConn{
 		conn:               conn,
@@ -276,7 +280,8 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		slotMask:           slotCount - 1,
 		genMask:            ^uint32(0) >> slotBits,
 		slots:              slots,
-		freeSlots:          freeSlots,
+		slotSem:            slotSem,
+		freeStack:          freeStack,
 		disableRouteHandle: opts.DisableRouteHandle,
 		closedCh:           make(chan struct{}),
 		readerDone:         make(chan struct{}),
@@ -493,18 +498,22 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	}
 
 	// Acquire a preallocated stream slot with backpressure + ctx cancellation.
-	var slotIdx uint32
 	select {
-	case slotIdx = <-c.freeSlots:
+	case <-c.slotSem:
 	case <-ctx.Done():
 		return false, 0, 0, context.Cause(ctx)
 	case <-c.closedCh:
 		return false, 0, 0, c.closedErr()
 	}
+	c.freeMu.Lock()
+	last := len(c.freeStack) - 1
+	slotIdx := c.freeStack[last]
+	c.freeStack = c.freeStack[:last]
+	c.freeMu.Unlock()
 
 	slot := &c.slots[slotIdx]
 	slot.mu.Lock()
-	// Drain any stale notification (defensive; slot.inUse was false before freeSlots).
+	// Drain any stale notification (defensive; slot.inUse was false before release).
 	select {
 	case <-slot.done:
 	default:
@@ -555,7 +564,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		slot.respVal = ReplicatedResponse{}
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
+		c.releaseSlotIdx(slotIdx)
 		if alreadyClosed {
 			return false, 0, 0, writeErr
 		}
@@ -605,7 +614,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		slot.inUse = false
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
+		c.releaseSlotIdx(slotIdx)
 		return hasResp, status, flags, nil
 
 	case <-ctx.Done():
@@ -625,7 +634,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		}
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
+		c.releaseSlotIdx(slotIdx)
 		return false, 0, 0, wrapMuxTransportError(request, context.Cause(ctx))
 
 	case <-c.closedCh:
@@ -644,9 +653,16 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		}
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
+		c.releaseSlotIdx(slotIdx)
 		return false, 0, 0, wrapMuxTransportError(request, c.closedErr())
 	}
+}
+
+func (c *ReplicatedMuxConn) releaseSlotIdx(slotIdx uint32) {
+	c.freeMu.Lock()
+	c.freeStack = append(c.freeStack, slotIdx)
+	c.freeMu.Unlock()
+	c.slotSem <- struct{}{}
 }
 
 func wrapMuxTransportError(request *ReplicatedRequest, err error) error {

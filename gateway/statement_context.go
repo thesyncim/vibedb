@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -11,6 +13,34 @@ import (
 )
 
 var noopCancel context.CancelFunc = func() {}
+
+// sameContext compares two context.Context values without panicking when
+// either dynamic type is non-comparable (e.g. a struct containing a slice).
+func sameContext(a, b context.Context) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta := reflect.TypeOf(a)
+	tb := reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+// enterSharedContext marks a statementContext as shared across concurrent
+// goroutines so workers fall back to standard per-call contexts and pooled RPC
+// workspaces instead of aliasing the session-owned scratch state.
+func enterSharedContext(ctx context.Context) func() {
+	sc, ok := ctx.(*statementContext)
+	if !ok {
+		return noopCancel
+	}
+	sc.shared.Add(1)
+	return func() {
+		sc.shared.Add(-1)
+	}
+}
 
 type savedStatementDeadline struct {
 	deadline    time.Time
@@ -23,21 +53,23 @@ type savedStatementDeadline struct {
 // reusing one done channel (when not canceled), one time.Timer, a cached
 // serviceauthz value context, and an embedded replicatedSQLAttempt slot.
 type statementContext struct {
-	mu             sync.Mutex
-	active         bool
-	shared         int32
-	canceled       bool
-	err            error
-	deadline       time.Time
-	hasDeadline    bool
-	savedDeadlines [4]savedStatementDeadline
-	savedDepth     int
-	done           chan struct{}
-	timer          *time.Timer
-	onTimeoutFn    func()
-	popDeadlineFn  func()
-	cancelParentFn func()
-	stopParent     func() bool
+	mu                      sync.Mutex
+	active                  bool
+	shared                  atomic.Int32
+	rpcBusy                 atomic.Bool
+	canceled                bool
+	canceledByPushedTimeout bool
+	err                     error
+	deadline                time.Time
+	hasDeadline             bool
+	savedDeadlines          [4]savedStatementDeadline
+	savedDepth              int
+	done                    chan struct{}
+	timer                   *time.Timer
+	onTimeoutFn             func()
+	popDeadlineFn           func()
+	cancelParentFn          func()
+	stopParent              func() bool
 
 	parent        context.Context
 	watchedParent context.Context
@@ -47,7 +79,7 @@ type statementContext struct {
 	attempt       replicatedSQLAttempt
 
 	// Reusable per-session RPC and SQL response decode workspace. Only used
-	// when active && shared == 0 (single-shard sequential execution).
+	// when active && shared.Load() == 0 (single-shard sequential execution).
 	rpcReq       shardservice.ReplicatedRequest
 	rpcResp      shardservice.ReplicatedResponse
 	rpcPayload   []byte
@@ -57,6 +89,13 @@ type statementContext struct {
 	argsBuf      []any
 	numArgsBuf   []query.Number
 	strArgsBuf   []string
+}
+
+func (c *statementContext) isExclusive() bool {
+	c.mu.Lock()
+	ok := c.active && c.shared.Load() == 0
+	c.mu.Unlock()
+	return ok
 }
 
 func (c *statementContext) arm(
@@ -72,8 +111,10 @@ func (c *statementContext) arm(
 		if err != nil {
 			return nil, err
 		}
+		c.mu.Lock()
 		c.authCtx = ac
 		c.authAuthority = authority
+		c.mu.Unlock()
 	}
 	if c.onTimeoutFn == nil {
 		c.onTimeoutFn = c.onTimeout
@@ -87,8 +128,10 @@ func (c *statementContext) arm(
 	}
 	c.parent = parent
 	c.active = true
-	c.shared = 0
+	c.shared.Store(0)
+	c.rpcBusy.Store(false)
 	c.canceled = false
+	c.canceledByPushedTimeout = false
 	c.err = nil
 	c.savedDepth = 0
 	c.hasAttempt = false
@@ -109,7 +152,7 @@ func (c *statementContext) arm(
 	c.mu.Unlock()
 
 	if needWatch {
-		if c.watchedParent != parent {
+		if !sameContext(c.watchedParent, parent) {
 			if c.stopParent != nil {
 				c.stopParent()
 			}
@@ -127,7 +170,8 @@ func (c *statementContext) arm(
 func (c *statementContext) disarm() {
 	c.mu.Lock()
 	c.active = false
-	c.shared = 0
+	c.shared.Store(0)
+	c.rpcBusy.Store(false)
 	c.savedDepth = 0
 	c.hasAttempt = false
 	c.attempt = replicatedSQLAttempt{}
@@ -138,11 +182,18 @@ func (c *statementContext) disarm() {
 		// Channel was closed; next arm() will allocate a fresh one.
 		c.done = nil
 		c.canceled = false
+		c.canceledByPushedTimeout = false
 		c.err = nil
 	}
 	c.hasDeadline = false
 	c.deadline = time.Time{}
 	c.parent = nil
+	if cap(c.rpcPayload) > 64<<10 {
+		c.rpcPayload = nil
+	}
+	if cap(c.rpcEncodeBuf) > 64<<10 {
+		c.rpcEncodeBuf = nil
+	}
 	c.mu.Unlock()
 }
 
@@ -173,6 +224,7 @@ func (c *statementContext) cancel(err error) {
 	}
 	c.mu.Lock()
 	if c.active {
+		c.canceledByPushedTimeout = false
 		c.cancelLocked(err)
 	}
 	c.mu.Unlock()
@@ -181,6 +233,7 @@ func (c *statementContext) cancel(err error) {
 func (c *statementContext) cancelFromParent() {
 	c.mu.Lock()
 	if c.active && c.parent != nil {
+		c.canceledByPushedTimeout = false
 		c.cancelLocked(context.Cause(c.parent))
 	}
 	c.mu.Unlock()
@@ -189,6 +242,12 @@ func (c *statementContext) cancelFromParent() {
 func (c *statementContext) onTimeout() {
 	c.mu.Lock()
 	if c.active && !c.canceled && c.hasDeadline && !time.Now().Before(c.deadline) {
+		if c.savedDepth > 0 {
+			outer := c.savedDeadlines[0]
+			if !outer.hasDeadline || time.Now().Before(outer.deadline) {
+				c.canceledByPushedTimeout = true
+			}
+		}
 		c.cancelLocked(context.DeadlineExceeded)
 	}
 	c.mu.Unlock()
@@ -207,7 +266,7 @@ func (c *statementContext) cancelLocked(err error) {
 
 func (c *statementContext) pushDeadline(d time.Duration) (context.Context, context.CancelFunc) {
 	c.mu.Lock()
-	if !c.active || c.shared > 0 || c.savedDepth >= len(c.savedDeadlines) {
+	if !c.active || c.shared.Load() > 0 || c.savedDepth >= len(c.savedDeadlines) {
 		c.mu.Unlock()
 		return context.WithTimeout(c, d)
 	}
@@ -225,7 +284,16 @@ func (c *statementContext) pushDeadline(d time.Duration) (context.Context, conte
 	c.deadline = target
 	c.hasDeadline = true
 	if !c.canceled {
-		if c.timer == nil {
+		if d <= 0 {
+			if c.timer != nil {
+				c.timer.Stop()
+			}
+			outer := c.savedDeadlines[0]
+			if !outer.hasDeadline || now.Before(outer.deadline) {
+				c.canceledByPushedTimeout = true
+			}
+			c.cancelLocked(context.DeadlineExceeded)
+		} else if c.timer == nil {
 			c.timer = time.AfterFunc(d, c.onTimeoutFn)
 		} else {
 			c.timer.Reset(d)
@@ -245,6 +313,18 @@ func (c *statementContext) popDeadline() {
 	prev := c.savedDeadlines[c.savedDepth]
 	c.deadline = prev.deadline
 	c.hasDeadline = prev.hasDeadline
+	if c.canceled && c.canceledByPushedTimeout {
+		parentAlive := c.parent == nil || c.parent.Err() == nil
+		outerAlive := !c.hasDeadline || time.Now().Before(c.deadline)
+		if c.active && parentAlive && outerAlive {
+			// Only the inner attempt deadline expired; restore the outer
+			// context so subsequent failover attempts can proceed.
+			c.canceled = false
+			c.canceledByPushedTimeout = false
+			c.err = nil
+			c.done = make(chan struct{})
+		}
+	}
 	if c.timer != nil {
 		if !c.active || c.canceled || !c.hasDeadline {
 			c.timer.Stop()
@@ -252,6 +332,7 @@ func (c *statementContext) popDeadline() {
 			c.timer.Reset(rem)
 		} else {
 			c.timer.Stop()
+			c.canceledByPushedTimeout = false
 			c.cancelLocked(context.DeadlineExceeded)
 		}
 	}
@@ -259,8 +340,10 @@ func (c *statementContext) popDeadline() {
 }
 
 func (c *statementContext) setAttempt(snap *Snapshot, skipObservations bool) *replicatedSQLAttempt {
+	c.mu.Lock()
 	c.attempt = replicatedSQLAttempt{snapshot: snap, skipObservations: skipObservations}
 	c.hasAttempt = true
+	c.mu.Unlock()
 	return &c.attempt
 }
 
@@ -286,16 +369,21 @@ func (c *statementContext) Err() error {
 }
 
 func (c *statementContext) Value(key any) any {
+	c.mu.Lock()
 	if key == (replicatedSQLSnapshotKey{}) && c.hasAttempt {
+		c.mu.Unlock()
 		return &c.attempt
 	}
-	if c.authCtx != nil {
-		if v := c.authCtx.Value(key); v != nil {
+	authCtx := c.authCtx
+	parent := c.parent
+	c.mu.Unlock()
+	if authCtx != nil {
+		if v := authCtx.Value(key); v != nil {
 			return v
 		}
 	}
-	if c.parent != nil {
-		return c.parent.Value(key)
+	if parent != nil {
+		return parent.Value(key)
 	}
 	return nil
 }

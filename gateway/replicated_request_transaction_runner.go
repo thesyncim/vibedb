@@ -509,6 +509,7 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 		if n == 1 {
 			outcomes[0].result, outcomes[0].err = progress.runner.recovery.ReadTransactionRecovery(ctx, routes[0], request)
 		} else {
+			leaveShared := enterSharedContext(ctx)
 			var wg sync.WaitGroup
 			wg.Add(n)
 			for i := range n {
@@ -518,6 +519,7 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 				}(i, routes[i])
 			}
 			wg.Wait()
+			leaveShared()
 		}
 		for i := range n {
 			if outcomes[i].err != nil {

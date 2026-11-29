@@ -144,6 +144,24 @@ func (ws *sqlBatchReadWorkspace) reset() {
 	} else {
 		ws.keyArena = ws.keyArena[:0]
 	}
+	clear(ws.argsBuf)
+	if cap(ws.argsBuf) > 256 {
+		ws.argsBuf = nil
+	} else {
+		ws.argsBuf = ws.argsBuf[:0]
+	}
+	clear(ws.numArgsBuf)
+	if cap(ws.numArgsBuf) > 256 {
+		ws.numArgsBuf = nil
+	} else {
+		ws.numArgsBuf = ws.numArgsBuf[:0]
+	}
+	clear(ws.strArgsBuf)
+	if cap(ws.strArgsBuf) > 256 {
+		ws.strArgsBuf = nil
+	} else {
+		ws.strArgsBuf = ws.strArgsBuf[:0]
+	}
 }
 
 var sqlBatchReadWorkspacePool = sync.Pool{

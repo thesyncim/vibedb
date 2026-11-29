@@ -52,6 +52,11 @@ type ReplicatedShardParticipantStoreOptions struct {
 	InstanceSalt [16]byte
 }
 
+type scanSQLKey struct {
+	table string
+	pkCol string
+}
+
 // ReplicatedShardParticipantStore implements distributedtxn.ParticipantStore,
 // distributedtxn.SingleGroupCommitter, and distributedtxn.ParticipantKeyScanner
 // over real RF3 shardservice RPCs via ReplicatedExecutor.
@@ -67,7 +72,7 @@ type ReplicatedShardParticipantStore struct {
 
 	mu           sync.RWMutex
 	groups       map[uint64]*replicatedParticipantGroup
-	scanSQLCache map[string]string
+	scanSQLCache map[scanSQLKey]string
 }
 
 type replicatedKeyKind uint8
@@ -207,9 +212,10 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 }
 
 func (s *ReplicatedShardParticipantStore) cachedScanSQL(table, pkCol string) string {
+	key := scanSQLKey{table: table, pkCol: pkCol}
 	s.mu.RLock()
 	if s.scanSQLCache != nil {
-		if q, ok := s.scanSQLCache[table+"\x00"+pkCol]; ok {
+		if q, ok := s.scanSQLCache[key]; ok {
 			s.mu.RUnlock()
 			return q
 		}
@@ -218,9 +224,9 @@ func (s *ReplicatedShardParticipantStore) cachedScanSQL(table, pkCol string) str
 	q := "SELECT " + pkCol + " FROM " + table
 	s.mu.Lock()
 	if s.scanSQLCache == nil {
-		s.scanSQLCache = make(map[string]string, 8)
+		s.scanSQLCache = make(map[scanSQLKey]string, 8)
 	}
-	s.scanSQLCache[table+"\x00"+pkCol] = q
+	s.scanSQLCache[key] = q
 	s.mu.Unlock()
 	return q
 }
