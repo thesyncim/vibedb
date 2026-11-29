@@ -907,16 +907,18 @@ type Owner struct {
 	wakeAllNotify  chan struct{}
 	wakeAllPending atomic.Bool
 
-	mu                    sync.Mutex
-	ingressItems          int
-	ingressBytes          int64
-	pendingProposalItems  int
-	pendingProposalBytes  int64
-	pendingProposalCount  atomic.Int64
-	pendingReadItems      atomic.Int64
-	pendingReadBytes      atomic.Int64
-	stateAtomic           atomic.Uint32
-	readSequence          uint64
+	mu                   sync.Mutex
+	ingressItems         int
+	ingressBytes         int64
+	pendingProposalItems int
+	pendingProposalBytes int64
+	pendingProposalCount atomic.Int64
+	_                    [64]byte
+	pendingReadItems     atomic.Int64
+	pendingReadBytes     atomic.Int64
+	stateAtomic          atomic.Uint32
+	_                    [64]byte
+	readSequence         uint64
 	readAdmissionSequence uint64 // guarded by mu, including owner-lane snapshots
 	pendingReads          map[[16]byte]*readDelivery
 	// sharedBarrierWaiters attaches concurrent linearizable reads to one
@@ -1373,6 +1375,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		asyncNotify = host.AsyncNotify()
 	}
 	var concurrentProposalsUntil time.Time
+	var lastCoalescedWave int
 	var proposalCoalesceTimer *time.Timer
 	defer func() {
 		if proposalCoalesceTimer != nil {
@@ -1466,84 +1469,97 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				concurrentProposalsUntil = time.Now().Add(20 * time.Millisecond)
 			}
 			if drainErr == nil && !barrierPresent && asyncNotify != nil &&
-				!concurrentProposalsUntil.IsZero() && len(collector.requests) < 8 && !collector.full() {
+				!concurrentProposalsUntil.IsZero() && !collector.full() {
 				now := time.Now()
 				if now.Before(concurrentProposalsUntil) {
-					deadline := now.Add(180 * time.Microsecond)
-					for len(collector.requests) < 8 && !collector.full() && !barrierPresent && drainErr == nil {
-						remaining := deadline.Sub(time.Now())
-						if remaining <= 0 {
-							break
+					target := lastCoalescedWave
+					if target > 0 {
+						if pending := int(owner.pendingProposalCount.Load()); pending > target {
+							target = pending
 						}
-						if proposalCoalesceTimer == nil {
-							proposalCoalesceTimer = time.NewTimer(remaining)
-						} else {
-							proposalCoalesceTimer.Reset(remaining)
-						}
-						select {
-						case next, open := <-owner.ingress:
-							if !proposalCoalesceTimer.Stop() {
-								select {
-								case <-proposalCoalesceTimer.C:
-								default:
-								}
-							}
-							if !open {
-								deadline = time.Time{}
+					}
+					timedOut := false
+					if target == 0 || len(collector.requests) < target {
+						deadline := now.Add(180 * time.Microsecond)
+						for !collector.full() && !barrierPresent && drainErr == nil &&
+							(target == 0 || len(collector.requests) < target) {
+							remaining := deadline.Sub(time.Now())
+							if remaining <= 0 {
 								break
 							}
-							switch {
-							case collector.accepts(next):
-								collector.append(next)
-								b, bp, de := collector.drain(owner.ingress, handleRequest)
-								if bp {
-									barrier, barrierPresent = b, true
-								}
-								if de != nil {
-									drainErr = de
-								}
-							case next.kind == requestInbound || readIngressCandidate(next):
-								if err := handleRequest(next); err != nil {
-									if errors.Is(err, errOwnerReadDeferred) {
-										barrier, barrierPresent, drainErr = next, true, err
-									} else {
-										drainErr = err
+							if proposalCoalesceTimer == nil {
+								proposalCoalesceTimer = time.NewTimer(remaining)
+							} else {
+								proposalCoalesceTimer.Reset(remaining)
+							}
+							select {
+							case next, open := <-owner.ingress:
+								if !proposalCoalesceTimer.Stop() {
+									select {
+									case <-proposalCoalesceTimer.C:
+									default:
 									}
 								}
-							default:
-								barrier, barrierPresent = next, true
-							}
-						case _, ok := <-asyncNotify:
-							if !proposalCoalesceTimer.Stop() {
-								select {
-								case <-proposalCoalesceTimer.C:
-								default:
-								}
-							}
-							if !ok {
-								asyncNotify = nil
-								asyncHost = nil
-								deadline = time.Time{}
-							} else {
-								asyncHost.WakePipelined()
-								if len(collector.requests) >= 4 {
+								if !open {
 									deadline = time.Time{}
+									break
 								}
-							}
-						case <-ctx.Done():
-							if !proposalCoalesceTimer.Stop() {
-								select {
-								case <-proposalCoalesceTimer.C:
+								switch {
+								case collector.accepts(next):
+									collector.append(next)
+									b, bp, de := collector.drain(owner.ingress, handleRequest)
+									if bp {
+										barrier, barrierPresent = b, true
+									}
+									if de != nil {
+										drainErr = de
+									}
+								case next.kind == requestInbound || readIngressCandidate(next):
+									if err := handleRequest(next); err != nil {
+										if errors.Is(err, errOwnerReadDeferred) {
+											barrier, barrierPresent, drainErr = next, true, err
+										} else {
+											drainErr = err
+										}
+									}
 								default:
+									barrier, barrierPresent = next, true
 								}
+							case _, ok := <-asyncNotify:
+								if !proposalCoalesceTimer.Stop() {
+									select {
+									case <-proposalCoalesceTimer.C:
+									default:
+									}
+								}
+								if !ok {
+									asyncNotify = nil
+									asyncHost = nil
+								} else {
+									asyncHost.WakePipelined()
+								}
+								deadline = time.Time{}
+							case <-ctx.Done():
+								if !proposalCoalesceTimer.Stop() {
+									select {
+									case <-proposalCoalesceTimer.C:
+									default:
+									}
+								}
+								deadline = time.Time{}
+							case <-proposalCoalesceTimer.C:
+								timedOut = true
+								deadline = time.Time{}
 							}
-							deadline = time.Time{}
-						case <-proposalCoalesceTimer.C:
-							deadline = time.Time{}
 						}
+					}
+					if len(collector.requests) > lastCoalescedWave ||
+						(timedOut && len(collector.requests) >= 2) {
+						lastCoalescedWave = len(collector.requests)
 					}
 				} else {
 					concurrentProposalsUntil = time.Time{}
+					lastCoalescedWave = 0
 				}
 			}
 			if drainErr != nil && !errors.Is(drainErr, errOwnerReadDeferred) {
@@ -1840,84 +1856,97 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				concurrentProposalsUntil = time.Now().Add(20 * time.Millisecond)
 			}
 			if drainErr == nil && !barrierPresent && asyncNotify != nil &&
-				!concurrentProposalsUntil.IsZero() && len(collector.requests) < 8 && !collector.full() {
+				!concurrentProposalsUntil.IsZero() && !collector.full() {
 				now := time.Now()
 				if now.Before(concurrentProposalsUntil) {
-					deadline := now.Add(180 * time.Microsecond)
-					for len(collector.requests) < 8 && !collector.full() && !barrierPresent && drainErr == nil {
-						remaining := deadline.Sub(time.Now())
-						if remaining <= 0 {
-							break
+					target := lastCoalescedWave
+					if target > 0 {
+						if pending := int(owner.pendingProposalCount.Load()); pending > target {
+							target = pending
 						}
-						if proposalCoalesceTimer == nil {
-							proposalCoalesceTimer = time.NewTimer(remaining)
-						} else {
-							proposalCoalesceTimer.Reset(remaining)
-						}
-						select {
-						case next, open := <-owner.ingress:
-							if !proposalCoalesceTimer.Stop() {
-								select {
-								case <-proposalCoalesceTimer.C:
-								default:
-								}
-							}
-							if !open {
-								deadline = time.Time{}
+					}
+					timedOut := false
+					if target == 0 || len(collector.requests) < target {
+						deadline := now.Add(180 * time.Microsecond)
+						for !collector.full() && !barrierPresent && drainErr == nil &&
+							(target == 0 || len(collector.requests) < target) {
+							remaining := deadline.Sub(time.Now())
+							if remaining <= 0 {
 								break
 							}
-							switch {
-							case collector.accepts(next):
-								collector.append(next)
-								b, bp, de := collector.drain(owner.ingress, handleRequest)
-								if bp {
-									barrier, barrierPresent = b, true
-								}
-								if de != nil {
-									drainErr = de
-								}
-							case next.kind == requestInbound || readIngressCandidate(next):
-								if err := handleRequest(next); err != nil {
-									if errors.Is(err, errOwnerReadDeferred) {
-										barrier, barrierPresent, drainErr = next, true, err
-									} else {
-										drainErr = err
+							if proposalCoalesceTimer == nil {
+								proposalCoalesceTimer = time.NewTimer(remaining)
+							} else {
+								proposalCoalesceTimer.Reset(remaining)
+							}
+							select {
+							case next, open := <-owner.ingress:
+								if !proposalCoalesceTimer.Stop() {
+									select {
+									case <-proposalCoalesceTimer.C:
+									default:
 									}
 								}
-							default:
-								barrier, barrierPresent = next, true
-							}
-						case _, ok := <-asyncNotify:
-							if !proposalCoalesceTimer.Stop() {
-								select {
-								case <-proposalCoalesceTimer.C:
-								default:
-								}
-							}
-							if !ok {
-								asyncNotify = nil
-								asyncHost = nil
-								deadline = time.Time{}
-							} else {
-								asyncHost.WakePipelined()
-								if len(collector.requests) >= 4 {
+								if !open {
 									deadline = time.Time{}
+									break
 								}
-							}
-						case <-ctx.Done():
-							if !proposalCoalesceTimer.Stop() {
-								select {
-								case <-proposalCoalesceTimer.C:
+								switch {
+								case collector.accepts(next):
+									collector.append(next)
+									b, bp, de := collector.drain(owner.ingress, handleRequest)
+									if bp {
+										barrier, barrierPresent = b, true
+									}
+									if de != nil {
+										drainErr = de
+									}
+								case next.kind == requestInbound || readIngressCandidate(next):
+									if err := handleRequest(next); err != nil {
+										if errors.Is(err, errOwnerReadDeferred) {
+											barrier, barrierPresent, drainErr = next, true, err
+										} else {
+											drainErr = err
+										}
+									}
 								default:
+									barrier, barrierPresent = next, true
 								}
+							case _, ok := <-asyncNotify:
+								if !proposalCoalesceTimer.Stop() {
+									select {
+									case <-proposalCoalesceTimer.C:
+									default:
+									}
+								}
+								if !ok {
+									asyncNotify = nil
+									asyncHost = nil
+								} else {
+									asyncHost.WakePipelined()
+								}
+								deadline = time.Time{}
+							case <-ctx.Done():
+								if !proposalCoalesceTimer.Stop() {
+									select {
+									case <-proposalCoalesceTimer.C:
+									default:
+									}
+								}
+								deadline = time.Time{}
+							case <-proposalCoalesceTimer.C:
+								timedOut = true
+								deadline = time.Time{}
 							}
-							deadline = time.Time{}
-						case <-proposalCoalesceTimer.C:
-							deadline = time.Time{}
 						}
+					}
+					if len(collector.requests) > lastCoalescedWave ||
+						(timedOut && len(collector.requests) >= 2) {
+						lastCoalescedWave = len(collector.requests)
 					}
 				} else {
 					concurrentProposalsUntil = time.Time{}
+					lastCoalescedWave = 0
 				}
 			}
 			if drainErr != nil && !errors.Is(drainErr, errOwnerReadDeferred) {
@@ -4413,12 +4442,16 @@ func pointReadFenceMatches(fence replicatedstate.SnapshotFence, serving ServingF
 }
 
 func (owner *Owner) reservePendingRead(bytes int64) error {
+	checkedSlow := false
 	if owner.stateAtomic.Load() != uint32(ownerRunning) {
 		owner.mu.Lock()
-		defer owner.mu.Unlock()
-		if owner.state != ownerRunning {
-			return errors.Join(ErrOwnerClosed, owner.failure)
+		running := owner.state == ownerRunning
+		failure := owner.failure
+		owner.mu.Unlock()
+		if !running {
+			return errors.Join(ErrOwnerClosed, failure)
 		}
+		checkedSlow = true
 	}
 	maxItems := int64(owner.limits.MaxPendingReadItems)
 	if owner.pendingReadItems.Add(1) > maxItems {
@@ -4432,6 +4465,16 @@ func (owner *Owner) reservePendingRead(bytes int64) error {
 			owner.pendingReadItems.Add(-1)
 			return ErrPendingReadsFull
 		}
+	}
+	if !checkedSlow && owner.stateAtomic.Load() != uint32(ownerRunning) {
+		if bytes > 0 {
+			owner.pendingReadBytes.Add(-bytes)
+		}
+		owner.pendingReadItems.Add(-1)
+		owner.mu.Lock()
+		failure := owner.failure
+		owner.mu.Unlock()
+		return errors.Join(ErrOwnerClosed, failure)
 	}
 	return nil
 }

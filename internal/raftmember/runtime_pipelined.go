@@ -963,6 +963,15 @@ func (p *pipelinedRuntime) quiescent() bool {
 		p.applyCurrent.message == nil && !p.appendRetry)
 }
 
+// HasInFlightNodeSubmission reports whether this Runtime currently has an
+// in-flight node persistence submission awaiting durable completion in
+// NodeSubmissionSequencer. Schedulers may use this to coalesce arriving normal
+// proposals into one multi-entry batch while the current fdatasync wave runs.
+func (runtime *Runtime) HasInFlightNodeSubmission() bool {
+	return runtime != nil && runtime.pipelined != nil &&
+		runtime.nodePersistence != nil && runtime.pipelined.nodeSubmission
+}
+
 func (p *pipelinedRuntime) String() string {
 	return fmt.Sprintf("append=%d/%d done=%d apply=%d completed=%d direct=%d",
 		p.appendWork.len(), p.appendOutstanding, p.appendDone.len(), p.applyQueue.len(),

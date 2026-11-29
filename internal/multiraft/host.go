@@ -248,6 +248,14 @@ type proposalBatchRuntime interface {
 	ProposeBatch([][]byte) error
 }
 
+type inFlightNodeSubmissionRuntime interface {
+	HasInFlightNodeSubmission() bool
+}
+
+type readAuthoritySnapshotRuntime interface {
+	ReadAuthoritySnapshot() (raftmember.ReadAuthoritySnapshot, bool)
+}
+
 // proposalWindowRuntime is intentionally optional. The narrow query lets the
 // Host inspect the current uncaptured normal-proposal window without exposing
 // Runtime internals through the broader owner-facing API. Test and recovery
@@ -2379,6 +2387,25 @@ func (host *Host) runInputBounded(
 			item, ok := group.proposals.peek()
 			if !ok {
 				continue
+			}
+			// Adaptive write coalescing: while this group already has an
+			// in-flight NodeSubmissionSequencer fdatasync wave, let arriving
+			// tracked normal proposals accumulate in group.proposals up to one
+			// full multi-entry ProposeBatch (or half the queue budget) instead
+			// of fragmenting into 1-entry Ready waves. When the in-flight wave
+			// completes, WakePipelined re-wakes this group and drains the full
+			// coalesced batch into one ProposeBatch and one fdatasync wave.
+			// Single-client traffic has no in-flight submission and is never
+			// deferred.
+			if !enforceProposalCapacity && item.tracked &&
+				group.proposals.len() < raftmodel.MaxProposalBatchEntries &&
+				group.bytes < raftmodel.MaxProposalBatchBytes &&
+				group.bytes < host.limits.MaxGroupBytes/2 &&
+				host.queueBytes < host.limits.MaxQueueBytes/2 {
+				if inFlight, ok := group.runtime.(inFlightNodeSubmissionRuntime); ok &&
+					inFlight.HasInFlightNodeSubmission() {
+					continue
+				}
 			}
 			group.nextClass = (class + 1) % inputClassCount
 			progress.Kind = ProgressProposal

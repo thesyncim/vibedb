@@ -131,16 +131,16 @@ func (owner *Owner) tryReadLinearizableDataInto(
 	if !ok {
 		return false, nil
 	}
-	attempted, admitted, authorized, admission, err := direct.TryReadPointAdmission(
-		request.Fence.Group, view.identity, request.Fence.Term,
-		func(identity raftmember.RuntimeIdentity, status raftmember.RuntimeStatus, token raftauthority.AuthorityToken) bool {
-			if request.ConcurrentAuthorize == nil {
-				return true
-			}
+	var authorizeFn func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool
+	if request.ConcurrentAuthorize != nil {
+		authorizeFn = func(identity raftmember.RuntimeIdentity, status raftmember.RuntimeStatus, token raftauthority.AuthorityToken) bool {
 			return request.ConcurrentAuthorize(ServingState{
 				Identity: identity, Command: view.command, Status: status,
 			})
-		},
+		}
+	}
+	attempted, admitted, authorized, admission, err := direct.TryReadPointAdmission(
+		request.Fence.Group, view.identity, request.Fence.Term, authorizeFn,
 	)
 	if err != nil {
 		return true, err
@@ -306,16 +306,16 @@ func (owner *Owner) tryReadLinearizablePointInto(
 	var admitted bool
 	var err error
 	if direct, ok := owner.host.(pointReadAdmissionHost); ok {
-		attempted, admitted, authorized, admission, err = direct.TryReadPointAdmission(
-			request.Fence.Group, view.identity, request.Fence.Term,
-			func(identity raftmember.RuntimeIdentity, status raftmember.RuntimeStatus, token raftauthority.AuthorityToken) bool {
-				if request.ConcurrentAuthorize == nil {
-					return true
-				}
+		var authorizeFn func(raftmember.RuntimeIdentity, raftmember.RuntimeStatus, raftauthority.AuthorityToken) bool
+		if request.ConcurrentAuthorize != nil {
+			authorizeFn = func(identity raftmember.RuntimeIdentity, status raftmember.RuntimeStatus, token raftauthority.AuthorityToken) bool {
 				return request.ConcurrentAuthorize(ServingState{
 					Identity: identity, Command: view.command, Status: status,
 				})
-			},
+			}
+		}
+		attempted, admitted, authorized, admission, err = direct.TryReadPointAdmission(
+			request.Fence.Group, view.identity, request.Fence.Term, authorizeFn,
 		)
 	} else {
 		return false, nil
