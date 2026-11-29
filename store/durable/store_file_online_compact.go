@@ -856,6 +856,32 @@ func (c *Collection) buildOnlineCompactionGeneration(
 	if err != nil {
 		return result, err
 	}
+	if isCol, err := c.snapshotIsColumnar(snapshot.state); err != nil {
+		return result, err
+	} else if isCol {
+		if len(c.options.indexes) != 0 {
+			return result, ErrColumnarLeafMismatch
+		}
+		result.primary, result.documents, err = c.buildColumnarOnlineCompactionPrimary(snapshot.state, sink)
+		if err != nil {
+			return result, err
+		}
+		if c.options.pageCatalog != nil && c.options.pageCatalog.CanonicalSize() != 0 {
+			result.catalog, err = storeio.StageCanonicalPageCatalog(sink, c.options.pageCatalog, uint32(c.options.PageSize))
+			if err != nil {
+				return result, err
+			}
+		}
+		if err := sink.Sync(); err != nil {
+			return result, err
+		}
+		state := c.state.Load()
+		result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, storeio.GlobalTabletCatalogBounds{
+			StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
+			FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
+		})
+		return result, err
+	}
 	builder, err := storeio.NewPrimaryValueGraphStreamBuilderOptions(
 		sink, c.options.skipIndexes, c.options.OpaqueValues,
 	)

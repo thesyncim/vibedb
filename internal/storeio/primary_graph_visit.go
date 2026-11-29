@@ -57,7 +57,27 @@ func AppendPrimaryTabletKeyBounds(
 		if err != nil {
 			return dst, err
 		}
-		leaf, err := OpenCompactPrimaryStripe(leafLease.Page(), bounds.StoreID, leafRoute.Bucket, leafRoute.Ref, bounds.SelectedRootGeneration, CommonPrimaryLeafBounds{FileEnd: bounds.FileEnd, NextLogicalID: bounds.NextLogicalID, AllocationQuantum: uint32(cache.options.PageSize)})
+		leafBounds := CommonPrimaryLeafBounds{
+			FileEnd: bounds.FileEnd, NextLogicalID: bounds.NextLogicalID,
+			AllocationQuantum: uint32(cache.options.PageSize),
+		}
+		if PrimaryLeafClass(leafLease.Page()) == CommonPrimaryLeafColumnar {
+			leaf, err := OpenColumnarPrimaryLeaf(leafLease.Page(), bounds.StoreID, leafRoute.Bucket, leafRoute.Ref, bounds.SelectedRootGeneration, leafBounds)
+			if err != nil {
+				leafLease.Release()
+				return dst, err
+			}
+			if row < 0 {
+				row = leaf.Len() - 1
+			}
+			dst, ok = leaf.AppendKey(dst, row)
+			leafLease.Release()
+			if !ok {
+				return dst, ErrGlobalTabletCatalogCorrupt
+			}
+			return dst, nil
+		}
+		leaf, err := OpenCompactPrimaryStripe(leafLease.Page(), bounds.StoreID, leafRoute.Bucket, leafRoute.Ref, bounds.SelectedRootGeneration, leafBounds)
 		if err != nil {
 			leafLease.Release()
 			return dst, err
@@ -253,6 +273,18 @@ func (w *primaryGraphRefWalker) anchor(
 func (w *primaryGraphRefWalker) leaf(route SegmentedTabletRouterRoute) error {
 	lease, err := w.cache.Acquire(route.Ref)
 	if err != nil {
+		return err
+	}
+	if PrimaryLeafClass(lease.Page()) == CommonPrimaryLeafColumnar {
+		if _, err := OpenColumnarPrimaryLeaf(
+			lease.Page(), w.bounds.StoreID, route.Bucket, route.Ref,
+			w.bounds.SelectedRootGeneration, w.leafBounds,
+		); err != nil {
+			lease.Release()
+			return err
+		}
+		err = w.visit(route.Ref)
+		lease.Release()
 		return err
 	}
 	view, err := OpenCompactPrimaryStripe(

@@ -766,6 +766,16 @@ func (c *Collection) commitPrimaryStructural(
 	path *filePrimaryMutationPath,
 	kind primaryStructuralKind,
 	stage structuralLeafStager,
+) error {
+	return c.commitPrimaryStructuralWithCountDelta(state, path, kind, 0, stage)
+}
+
+func (c *Collection) commitPrimaryStructuralWithCountDelta(
+	state *fileStoreState,
+	path *filePrimaryMutationPath,
+	kind primaryStructuralKind,
+	docCountDelta int64,
+	stage structuralLeafStager,
 ) (err error) {
 	if err := c.checkpointGroupPhysicalFence(); err != nil {
 		return err
@@ -1185,10 +1195,21 @@ func (c *Collection) commitPrimaryStructural(
 			"vibedb: persist structural reusable extents: %w", err,
 		)
 	}
+	nextDocCount := state.root.DocumentCount
+	if docCountDelta > 0 {
+		nextDocCount += uint64(docCountDelta)
+	} else if docCountDelta < 0 {
+		dec := uint64(-docCountDelta)
+		if dec > nextDocCount {
+			nextDocCount = 0
+		} else {
+			nextDocCount -= dec
+		}
+	}
 	nextState, nextInline, err := c.stagePrimaryState(
 		tx, state, generation, catalogResult.root,
 		freeLog.head, freeLog.inline,
-		state.root.DocumentCount,
+		nextDocCount,
 	)
 	if err != nil {
 		return err

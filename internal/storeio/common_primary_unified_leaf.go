@@ -55,6 +55,11 @@ const (
 	// replaces class 5 as the only durable primary-leaf grammar emitted by the
 	// current writer.
 	CommonPrimaryLeafCompact CommonPrimaryLeafClass = 6
+	// CommonPrimaryLeafColumnar is the native "VCSB" typed columnar leaf format.
+	// It stores sorted primary keys in a restart-anchor front-coded block paired
+	// with a canonical columnbatch VCSB stripe for zero-JSON typed storage and
+	// column projection pushdown.
+	CommonPrimaryLeafColumnar CommonPrimaryLeafClass = 7
 
 	// commonPrimaryUnifiedHeaderBytes frames the two unified sections. The
 	// counts are duplicated from the section directories so an open can bound

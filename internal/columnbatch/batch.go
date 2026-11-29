@@ -661,3 +661,127 @@ func (b *Batch) NumActiveRows() int {
 	}
 	return b.Rows
 }
+
+// ResetSchemaFrom configures b to match src's column names, types, and scales
+// while retaining all existing Column backing capacities for zero-alloc reuse.
+func (b *Batch) ResetSchemaFrom(src *Batch) {
+	b.Rows = 0
+	b.HasSel = false
+	b.Sel = b.Sel[:0]
+	n := len(src.Cols)
+	if cap(b.Cols) >= n {
+		b.Cols = b.Cols[:n]
+	} else {
+		old := b.Cols
+		b.Cols = make([]Column, n)
+		copy(b.Cols, old)
+	}
+	for i := range n {
+		sc := &src.Cols[i]
+		dc := &b.Cols[i]
+		dc.Name = sc.Name
+		dc.Type = sc.Type
+		dc.Scale = sc.Scale
+		dc.Reset()
+	}
+}
+
+// AppendFrom appends row from src into c. c and src must share the same ColType.
+func (c *Column) AppendFrom(src *Column, row int) error {
+	if src == nil || row < 0 || row >= src.Rows || c.Type != src.Type {
+		return ErrInvalidColumn
+	}
+	if c.Rows >= MaxBatchRows {
+		return ErrBoundsExceeded
+	}
+	if src.IsNull(row) {
+		c.AppendNull()
+		return nil
+	}
+	switch c.Type {
+	case TypeInt64, TypeDecimal:
+		c.AppendInt64(src.I64[row])
+	case TypeFloat64:
+		c.AppendFloat64(src.F64[row])
+	case TypeBool:
+		c.AppendBool(src.Bool(row))
+	case TypeBytes:
+		c.AppendBytes(src.Bytes(row))
+	case TypeDynamic:
+		switch src.DynamicKindAt(row) {
+		case DynNull:
+			c.AppendNull()
+		case DynBool:
+			c.AppendDynamicBool(src.DynamicBool(row))
+		case DynInt64:
+			c.AppendDynamicInt64(src.DynamicInt64(row))
+		case DynFloat64:
+			c.AppendDynamicFloat64(src.DynamicFloat64(row))
+		case DynBytes:
+			c.AppendDynamicBytes(src.DynamicBytes(row))
+		case DynJSON:
+			c.AppendDynamicJSON(src.DynamicBytes(row))
+		default:
+			return ErrInvalidColumn
+		}
+	default:
+		return ErrInvalidColumn
+	}
+	return nil
+}
+
+// AppendRowFrom appends row from src into b. b must already be initialized with
+// the same column count and types as src. Validation is performed upfront so an
+// error never leaves b partially mutated.
+func (b *Batch) AppendRowFrom(src *Batch, row int) error {
+	if b == nil || src == nil || row < 0 || row >= src.Rows || len(b.Cols) != len(src.Cols) {
+		return ErrInvalidBatch
+	}
+	if b.Rows >= MaxBatchRows {
+		return ErrBoundsExceeded
+	}
+	for i := range b.Cols {
+		if b.Cols[i].Type != src.Cols[i].Type || row >= src.Cols[i].Rows {
+			return ErrInvalidColumn
+		}
+		if b.Cols[i].Rows >= MaxBatchRows {
+			return ErrBoundsExceeded
+		}
+		if src.Cols[i].Type == TypeDynamic && !src.Cols[i].IsNull(row) {
+			if !src.Cols[i].DynamicKindAt(row).Valid() {
+				return ErrInvalidColumn
+			}
+		}
+	}
+	for i := range b.Cols {
+		if err := b.Cols[i].AppendFrom(&src.Cols[i], row); err != nil {
+			return err
+		}
+	}
+	b.Rows++
+	return nil
+}
+
+// ExtractRowInto resets dst to b's schema and copies a single row into dst.
+func (b *Batch) ExtractRowInto(dst *Batch, row int) error {
+	if b == nil || dst == nil || row < 0 || row >= b.Rows {
+		return ErrInvalidBatch
+	}
+	dst.ResetSchemaFrom(b)
+	return dst.AppendRowFrom(b, row)
+}
+
+// SliceRowsInto resets dst to b's schema and copies rows [start, end) into dst.
+func (b *Batch) SliceRowsInto(dst *Batch, start, end int) error {
+	if b == nil || dst == nil || start < 0 || end < start || end > b.Rows {
+		return ErrInvalidBatch
+	}
+	dst.ResetSchemaFrom(b)
+	for r := start; r < end; r++ {
+		if err := dst.AppendRowFrom(b, r); err != nil {
+			dst.Reset()
+			return err
+		}
+	}
+	return nil
+}

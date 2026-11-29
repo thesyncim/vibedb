@@ -719,30 +719,53 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 			"read: %v", err)
 		return
 	}
-	if storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
-		w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
-			"non-compact leaf class %d", storeio.PrimaryLeafClass(page))
-		return
-	}
-	stripe, err := storeio.OpenCompactPrimaryStripe(
-		page, w.storeID, route.Bucket, route.Ref,
-		w.root.Generation, w.leafBounds,
-	)
-	if err != nil {
-		w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
-			"open compact: %v", err)
-		return
-	}
-	w.count("primary-leaf")
-	var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
-	for rank := 0; rank < stripe.Len(); rank++ {
-		key, ok := stripe.AppendKey(keyScratch[:0], rank)
-		if !ok {
+	switch storeio.PrimaryLeafClass(page) {
+	case storeio.CommonPrimaryLeafCompact:
+		stripe, err := storeio.OpenCompactPrimaryStripe(
+			page, w.storeID, route.Bucket, route.Ref,
+			w.root.Generation, w.leafBounds,
+		)
+		if err != nil {
 			w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
-				"unified row %d", rank)
+				"open compact: %v", err)
 			return
 		}
-		w.checkLeafOrder(route, key)
+		w.count("primary-leaf")
+		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+		for rank := 0; rank < stripe.Len(); rank++ {
+			key, ok := stripe.AppendKey(keyScratch[:0], rank)
+			if !ok {
+				w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
+					"unified row %d", rank)
+				return
+			}
+			w.checkLeafOrder(route, key)
+		}
+	case storeio.CommonPrimaryLeafColumnar:
+		colLeaf, err := storeio.OpenColumnarPrimaryLeaf(
+			page, w.storeID, route.Bucket, route.Ref,
+			w.root.Generation, w.leafBounds,
+		)
+		if err != nil {
+			w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
+				"open columnar: %v", err)
+			return
+		}
+		w.count("primary-leaf")
+		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
+		for rank := 0; rank < colLeaf.Len(); rank++ {
+			key, ok := colLeaf.AppendKey(keyScratch[:0], rank)
+			if !ok {
+				w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
+					"columnar row %d", rank)
+				return
+			}
+			w.checkLeafOrder(route, key)
+		}
+	default:
+		w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
+			"unsupported leaf class %d", storeio.PrimaryLeafClass(page))
+		return
 	}
 }
 

@@ -54,6 +54,9 @@ func PrimaryLeafClass(page []byte) CommonPrimaryLeafClass {
 	if string(page[PageHeaderSize:PageHeaderSize+4]) == compactPrimaryMagic {
 		return CommonPrimaryLeafCompact
 	}
+	if string(page[PageHeaderSize:PageHeaderSize+4]) == columnarPrimaryMagic {
+		return CommonPrimaryLeafColumnar
+	}
 	if int(header.PayloadLength) < commonPrimaryLeafPayloadHeader {
 		return 0
 	}
