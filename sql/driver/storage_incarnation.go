@@ -593,7 +593,7 @@ func (d *database) replaceTableStorageLockedContext(
 	copyDocuments bool,
 ) error {
 	return d.replaceTableStorageWithGeneratedLockedContext(
-		ctx, name, indexes, schema, copyDocuments, "", "",
+		ctx, name, indexes, schema, copyDocuments, "", "", nil,
 	)
 }
 
@@ -605,6 +605,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	copyDocuments bool,
 	addedGeneratedPath string,
 	addedGeneratedExpr string,
+	mutateSchemaMeta func(*schemaMeta),
 ) error {
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
@@ -641,6 +642,9 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 				break
 			}
 		}
+	}
+	if mutateSchemaMeta != nil && meta.Schema != nil {
+		mutateSchemaMeta(meta.Schema)
 	}
 	meta.Materialized = false
 	candidate := &table{

@@ -260,12 +260,13 @@ func (p *Parser) parseAlterTableBody() error {
 					return p.errHere("expected TYPE after SET DATA")
 				}
 				p.advance()
-				kind, err := p.parseColumnType()
+				kind, _, exactNumeric, err := p.parseColumnTypeWithSerial()
 				if err != nil {
 					return err
 				}
 				p.alter.Action = AlterSetType
 				p.alter.Column.Type = kind
+				p.alter.Column.ExactNumeric = exactNumeric
 			} else {
 				return p.errHere("expected NOT NULL, DEFAULT, or DATA TYPE after SET")
 			}
@@ -285,12 +286,13 @@ func (p *Parser) parseAlterTableBody() error {
 			}
 		case tokenTextEqual(p.tok, "TYPE"):
 			p.advance()
-			kind, err := p.parseColumnType()
+			kind, _, exactNumeric, err := p.parseColumnTypeWithSerial()
 			if err != nil {
 				return err
 			}
 			p.alter.Action = AlterSetType
 			p.alter.Column.Type = kind
+			p.alter.Column.ExactNumeric = exactNumeric
 		default:
 			return p.errHere("expected SET, DROP, or TYPE after ALTER COLUMN")
 		}
@@ -734,11 +736,12 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 		return column, p.errAt(path.Pos, "a column names a path inside the document; \"$doc\" denotes the whole replacement document")
 	}
 	column.Path = path
-	kind, serial, err := p.parseColumnTypeWithSerial()
+	kind, serial, exactNumeric, err := p.parseColumnTypeWithSerial()
 	if err != nil {
 		return column, err
 	}
 	column.Serial = serial
+	column.ExactNumeric = exactNumeric
 	// SQL columns are nullable unless constrained otherwise. Carry null in the
 	// type set itself so the AST and the lowered store schema say the same
 	// thing: absence is allowed by Required=false, while an explicit JSON null
@@ -952,13 +955,13 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 
 // parseColumnType reads one type name and answers the JSON types it admits.
 func (p *Parser) parseColumnType() (JSONType, error) {
-	kind, _, err := p.parseColumnTypeWithSerial()
+	kind, _, _, err := p.parseColumnTypeWithSerial()
 	return kind, err
 }
 
-func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, error) {
+func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, error) {
 	if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
-		return 0, SerialNone, p.errHere("expected a column type: one of NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, or ANY")
+		return 0, SerialNone, false, p.errHere("expected a column type: one of NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, or ANY")
 	}
 	var fold [maxTypeNameLen]byte
 	name := foldASCII(&fold, p.tok.text)
@@ -966,9 +969,9 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, error) {
 	kind, ok := jsonTypeOf(name)
 	if !ok {
 		if reason, refused := refusedTypeReason(name); refused {
-			return 0, SerialNone, p.errfAt(pos, "the type %s has no JSON equivalent: %s. The types are NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, and ANY", p.tok.text, reason)
+			return 0, SerialNone, false, p.errfAt(pos, "the type %s has no JSON equivalent: %s. The types are NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, and ANY", p.tok.text, reason)
 		}
-		return 0, SerialNone, p.errfAt(pos, "unknown type %q: the types are NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, and ANY", p.tok.text)
+		return 0, SerialNone, false, p.errfAt(pos, "unknown type %q: the types are NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, and ANY", p.tok.text)
 	}
 	upperName := string(name)
 	var serial SerialKind
@@ -980,6 +983,7 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, error) {
 	case "BIGSERIAL", "SERIAL8":
 		serial = SerialBig
 	}
+	exactNumeric := upperName == "NUMERIC" || upperName == "DECIMAL" || upperName == "MONEY"
 	p.advance()
 	// Handle standard PostgreSQL multi-word type spellings:
 	// DOUBLE PRECISION, CHARACTER VARYING, BIT VARYING,
@@ -998,29 +1002,29 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, error) {
 	if p.tok.kind == tokLParen {
 		p.advance()
 		if p.tok.kind != tokNumber {
-			return 0, SerialNone, p.errHere("expected positive integer type modifier")
+			return 0, SerialNone, false, p.errHere("expected positive integer type modifier")
 		}
 		p.advance()
 		if p.tok.kind == tokComma {
 			p.advance()
 			if p.tok.kind != tokNumber {
-				return 0, SerialNone, p.errHere("expected scale integer in type modifier")
+				return 0, SerialNone, false, p.errHere("expected scale integer in type modifier")
 			}
 			p.advance()
 		}
 		if err := p.expect(tokRParen, "')' after type modifier"); err != nil {
-			return 0, SerialNone, err
+			return 0, SerialNone, false, err
 		}
 	}
 	if upperName == "TIMESTAMP" || upperName == "TIME" {
 		if tokenTextEqual(p.tok, "WITH") || tokenTextEqual(p.tok, "WITHOUT") {
 			p.advance()
 			if !tokenTextEqual(p.tok, "TIME") {
-				return 0, SerialNone, p.errHere("expected TIME ZONE")
+				return 0, SerialNone, false, p.errHere("expected TIME ZONE")
 			}
 			p.advance()
 			if !tokenTextEqual(p.tok, "ZONE") {
-				return 0, SerialNone, p.errHere("expected ZONE after TIME")
+				return 0, SerialNone, false, p.errHere("expected ZONE after TIME")
 			}
 			p.advance()
 		}
@@ -1029,12 +1033,13 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, error) {
 	if p.tok.kind == tokLBracket {
 		p.advance()
 		if err := p.expect(tokRBracket, "']' for array type"); err != nil {
-			return 0, SerialNone, err
+			return 0, SerialNone, false, err
 		}
 		kind = TypeArray
 		serial = SerialNone
+		exactNumeric = false
 	}
-	return kind, serial, nil
+	return kind, serial, exactNumeric, nil
 }
 
 // jsonTypeOf maps a folded type spelling to its JSON type set.

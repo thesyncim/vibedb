@@ -35,6 +35,12 @@ func buildColumnarLayout(meta *tableMeta) ([]columnbatch.ColSpec, *query.Columna
 			)
 		}
 		colType := columnarTypeForMask(store.SchemaType(field.Types))
+		if field.ExactNumeric && (store.SchemaType(field.Types)&store.SchemaNumber) != 0 {
+			// NUMERIC / DECIMAL / MONEY columns carry arbitrary-precision decimal
+			// semantics; storing them as float64 would silently round values beyond
+			// 53 bits of significand and strip trailing decimal scale.
+			colType = columnbatch.TypeDynamic
+		}
 		specs = append(specs, columnbatch.ColSpec{
 			Name: name,
 			Type: colType,
@@ -474,7 +480,7 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				dst = append(dst, "null"...)
 			} else {
-				dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+				dst = appendColumnarFloat64JSON(dst, f)
 			}
 		case columnbatch.TypeBool:
 			if col.Bool(row) {
@@ -527,6 +533,17 @@ func appendColumnarBatchRowJSON(dst []byte, b *columnbatch.Batch, row int) []byt
 	}
 	dst = append(dst, '}')
 	return dst
+}
+
+func appendColumnarFloat64JSON(dst []byte, f float64) []byte {
+	start := len(dst)
+	dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+	for i := start; i < len(dst); i++ {
+		if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
+			return dst
+		}
+	}
+	return append(dst, '.', '0')
 }
 
 func appendColumnarScaledInt64(dst []byte, v int64, scale int) []byte {

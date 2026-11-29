@@ -600,6 +600,7 @@ func (d *database) createTableLockedContext(
 			identityByPath := make(map[string]string)
 			identitySeqByPath := make(map[string]string)
 			generatedByPath := make(map[string]string)
+			exactNumericByPath := make(map[string]bool)
 			for _, col := range ct.Columns {
 				if col.Path != nil {
 					colPath := string(col.Path.AppendPointer(nil))
@@ -609,6 +610,9 @@ func (d *database) createTableLockedContext(
 					}
 					if col.HasGenerated && col.GeneratedSQL != "" {
 						generatedByPath[colPath] = col.GeneratedSQL
+					}
+					if col.ExactNumeric {
+						exactNumericByPath[colPath] = true
 					}
 					if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
 						if createdSequences == nil {
@@ -657,6 +661,9 @@ func (d *database) createTableLockedContext(
 				}
 				if genSQL, ok := generatedByPath[p]; ok {
 					schemaMetaVal.Fields[i].GeneratedExpr = genSQL
+				}
+				if exactNumericByPath[p] {
+					schemaMetaVal.Fields[i].ExactNumeric = true
 				}
 			}
 		} else {

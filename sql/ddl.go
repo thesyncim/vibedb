@@ -209,6 +209,10 @@ type ColumnDef struct {
 	Path *PathExpr
 	// Type is the set of JSON types the path may hold.
 	Type JSONType
+	// ExactNumeric records that the column was declared with an exact arbitrary-
+	// precision decimal SQL type (NUMERIC, DECIMAL, MONEY) rather than binary
+	// floating-point (DOUBLE PRECISION, FLOAT, REAL).
+	ExactNumeric bool
 	// Required makes the path's absence a violation. It comes from NOT NULL and
 	// from PRIMARY KEY. Note that absence and null are one value in this
 	// engine, so Required means "present and not null" and a column declared
