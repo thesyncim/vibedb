@@ -302,8 +302,9 @@ type pipelinedRuntime struct {
 	appendOutstanding  int
 	appendRetry        bool
 	appendRetryReadyID uint64
-	appendReadyID      uint64
-	appendProcessedID  uint64
+	appendReadyID            uint64
+	lastDurableAppendReadyID uint64
+	appendProcessedID        uint64
 	applyCurrent       pipelinedApplyTask
 	applyResponseIndex int
 	applyFinished      bool
@@ -341,7 +342,7 @@ func newPipelinedRuntime(runtime *Runtime) (*pipelinedRuntime, error) {
 		// A dynamically installed replica keeps the physical incarnation
 		// certified by the directory on restart. Its append sequence therefore
 		// resumes after the authenticated cursor instead of restarting at one.
-		p.appendReadyID, p.appendProcessedID = readyID, readyID
+		p.appendReadyID, p.lastDurableAppendReadyID, p.appendProcessedID = readyID, readyID, readyID
 	}
 	if runtime.nodePersistence == nil {
 		p.workerWake = make(chan struct{}, 1)
@@ -523,6 +524,9 @@ func (p *pipelinedRuntime) enqueueAppend(message *pb.Message) error {
 		hard = &pb.HardState{Term: message.Term, Vote: message.Vote, Commit: message.Commit}
 		mustSync = mustSync || message.GetTerm() != p.appendTerm || message.GetVote() != p.appendVote
 		p.appendTerm, p.appendVote, p.appendCommit = message.GetTerm(), message.GetVote(), message.GetCommit()
+	}
+	if mustSync || message.GetSnapshot() != nil {
+		p.lastDurableAppendReadyID = p.appendReadyID
 	}
 	earlyResponses := 0
 	for _, response := range message.GetResponses() {
@@ -810,6 +814,14 @@ func (runtime *Runtime) drivePipelinedReady(
 	if result, progressed, err := p.driveResponses(send); progressed || err != nil {
 		return result, err
 	}
+	// Dispatch Raft-certified immediate outbound messages (notably leader MsgApp
+	// replication and commit updates) before starting a new local SQL apply
+	// task, so peer replication overlaps with local apply instead of stalling
+	// behind it. While an apply task is already active, finish it first so
+	// Node.phase returns to PhaseIdle.
+	if p.applyCurrent.message == nil && p.directQueue.len() != 0 {
+		goto driveDirect
+	}
 	if p.applyCurrent.message != nil || p.applyQueue.len() != 0 {
 		if p.applyCurrent.message == nil {
 			next, _ := p.applyQueue.front()
@@ -931,8 +943,17 @@ driveDirect:
 				return DriveResult{}, err
 			}
 		case pb.MsgStorageApply:
+			requiredAppendReadyID := p.appendReadyID
+			if runtime.nodePersistence != nil {
+				// On the node-wide sequencer, commit-only MsgStorageAppend
+				// messages (MustSync=false, no entries/snapshot) are volatile
+				// commit hints. Already-durable committed entries must not
+				// stall apply behind that sequencer round-trip or an in-flight
+				// fdatasync wave for another group/batch.
+				requiredAppendReadyID = p.lastDurableAppendReadyID
+			}
 			if !p.applyQueue.push(pipelinedApplyTask{
-				message: message, requiredAppendReadyID: p.appendReadyID,
+				message: message, requiredAppendReadyID: requiredAppendReadyID,
 			}) {
 				return DriveResult{}, runtime.fail(errors.New("raftmember: pipelined apply ring overflow"))
 			}

@@ -467,6 +467,9 @@ func BenchmarkRF3UpdateExisting(b *testing.B) {
 		{name: "NVMe400us_C8", concurrency: 8, simFsync: 400 * time.Microsecond, clientGap: 0},
 		{name: "NVMe400us_C8_Gap250us", concurrency: 8, simFsync: 400 * time.Microsecond, clientGap: 250 * time.Microsecond},
 		{name: "NVMe400us_C8_Gap400us", concurrency: 8, simFsync: 400 * time.Microsecond, clientGap: 400 * time.Microsecond},
+		{name: "NVMe4ms_C1", concurrency: 1, simFsync: 4 * time.Millisecond, clientGap: 0},
+		{name: "NVMe4ms_C8", concurrency: 8, simFsync: 4 * time.Millisecond, clientGap: 0},
+		{name: "NVMe4ms_C8_Gap250us", concurrency: 8, simFsync: 4 * time.Millisecond, clientGap: 250 * time.Microsecond},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
@@ -783,5 +786,89 @@ func TestProposalWaveMultiGroupIsolation(t *testing.T) {
 	cancel()
 	if err := <-runDone; !errors.Is(err, context.Canceled) {
 		t.Fatalf("owner shutdown=%v", err)
+	}
+}
+
+func TestRF3ParallelAppendSendsMsgAppWhileLeaderFsyncBlocked(t *testing.T) {
+	cluster := newRF3NodeStoreCluster(t, 100*time.Microsecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	epoch := cluster.openClientSession(t, ctx, 1)
+	seed := cluster.encodeUpdateCommand(t, 1, epoch, 2)
+	if _, err := cluster.members[cluster.leader].owners.SubmitOwned(ctx, cluster.fence, seed); err != nil {
+		t.Fatalf("seed row: %v", err)
+	}
+
+	leader := cluster.members[cluster.leader]
+	leaderEntered := make(chan struct{})
+	leaderRelease := make(chan struct{})
+	var leaderReleaseOnce sync.Once
+	releaseLeader := func() { leaderReleaseOnce.Do(func() { close(leaderRelease) }) }
+	t.Cleanup(releaseLeader)
+
+	var leaderGated atomic.Bool
+	leader.store.SetDataSyncForTesting(func(file *os.File) error {
+		if leaderGated.CompareAndSwap(false, true) {
+			close(leaderEntered)
+			<-leaderRelease
+		}
+		leader.syncCount.Add(1)
+		return nil
+	})
+
+	followerDone := make(chan int, 4)
+	for i := 1; i < 3; i++ {
+		m := cluster.members[i]
+		idx := i
+		m.store.SetDataSyncForTesting(func(file *os.File) error {
+			m.syncCount.Add(1)
+			select {
+			case followerDone <- idx:
+			default:
+			}
+			return nil
+		})
+	}
+
+	submitDone := make(chan error, 1)
+	go func() {
+		data := cluster.encodeUpdateCommand(t, 1, epoch, 3)
+		_, err := leader.owners.SubmitOwned(ctx, cluster.fence, data)
+		submitDone <- err
+	}()
+
+	select {
+	case <-leaderEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("leader did not enter local WAL fsync")
+	}
+
+	// Raft §10.2.1 Parallel Append liveness: at least one follower must receive
+	// MsgApp and complete its own WAL fsync while the leader's fsync is still blocked.
+	select {
+	case peer := <-followerDone:
+		t.Logf("follower %d completed WAL fsync while leader fsync was still blocked", peer)
+	case <-time.After(5 * time.Second):
+		t.Fatal("followers did not receive MsgApp / fsync while leader fsync was blocked (parallel append broken)")
+	}
+
+	// Raft safety / crash durability: leader must NOT commit/apply/acknowledge
+	// the proposal while its own local WAL fsync has not yet completed.
+	select {
+	case err := <-submitDone:
+		t.Fatalf("proposal completed while leader local WAL fsync was still blocked (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseLeader()
+
+	select {
+	case err := <-submitDone:
+		if err != nil {
+			t.Fatalf("proposal failed after releasing leader fsync: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("proposal did not complete after releasing leader fsync")
 	}
 }
