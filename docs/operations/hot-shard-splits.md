@@ -16,8 +16,9 @@ cutover pipeline.
 2. The active controller publishes a pressure cut every `hot-shard-interval`
    (default 1 s).
 3. A shard triggers a split when its dominant resource is ≥90% of window
-   capacity in **6 of the last 8 windows**, promises ≥10% benefit, and is not
-   in its 8-window cooldown.
+   capacity in **6 of the last 8 windows**, its fast and slow pressure
+   averages are both ≥90%, the split promises ≥10% benefit, and the shard is
+   not in its 8-window cooldown.
 4. One split or replica move is admitted per pressure cut; a second hot shard
    keeps its evidence for a later cut.
 

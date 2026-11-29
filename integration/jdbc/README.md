@@ -29,10 +29,10 @@ java --class-path "$PGJDBC_JAR" integration/jdbc/Employees.java \
   docs/examples/employees-1000.sql
 ```
 
-Seeds sixteen 64-row batches into `public.employees` (skipped if 1,000 rows
-already exist) and verifies a prepared 6-column city filter. Pass
-`--resume-confirmed-prefix=<multiple-of-64>` only after independently
-confirming a partial prefix.
+Seeds the fixture into `public.employees` as sixteen `INSERT` batches of at
+most 64 rows (skipped if 1,000 rows already exist) and verifies a prepared
+6-column city filter. Pass `--resume-confirmed-prefix=<current row count>` (a
+multiple of 64) only after independently confirming a partial prefix.
 
 ## Related Go tests
 

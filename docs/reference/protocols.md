@@ -11,10 +11,10 @@ listener with a different protocol.
 | Boundary | Transport & framing |
 | --- | --- |
 | Embedded Go (`vibedb`, `sql/driver`) | Direct Go calls (no wire) |
-| Client ↔ gateway | mTLS 1.3 + newline-delimited canonical JSON (1 MiB line cap) |
+| Client ↔ gateway | mTLS 1.3 (`vibedb-gateway-client`) + newline-delimited canonical JSON (1 MiB line cap) |
 | PostgreSQL client ↔ adapter | PostgreSQL v3 wire ([pgwire guide](../api/pgwire.md)) |
-| Gateway ↔ RF3 replica | mTLS 1.3 (`vibedb-shard-native`) + version-1 binary frames (`P`/`M`/`T`/`L`/`E`/`G` → `A`) |
-| Gateway ↔ static shard | `Q`/`R` length-prefixed binary frames (legacy static lane) |
+| Gateway ↔ RF3 replica | mTLS 1.3 (`vibedb-shard-native`) + version-1 binary frames (`P`/`M`/`T`/`L`/`E`/`G`/`S` → `A`) |
+| Gateway ↔ static shard | mTLS 1.3 (`vibedb-shard-sql`) + `Q`/`R` length-prefixed binary frames (`vibedb-shard serve`) |
 | Peers & control | mTLS 1.3 with per-class ALPN (`vibedb-raft-ordinary`, `vibedb-raft-snapshot`, `vibedb-shard-control`, `vibedb-gateway-control`) |
 | Observability | HTTP `/metrics` (Prometheus v0.0.4), `/healthz`, `/readyz` |
 
@@ -35,7 +35,8 @@ control). Recognized `op` values:
   vector), `get` (RF3 native point read: `{"op":"get","table":"documents",
   "key":"<raw-url-base64>","consistency":"linearizable"}` or `at_least_applied`
   with exact `route_id` + `applied`).
-- **Writes:** `issuer_open`, `exec_batch` (sequenced durable RF3 batch
+- **Writes:** `exec` (SQL routed to its single owning shard; scatter refused),
+  `issuer_open`, `exec_batch` (sequenced durable RF3 batch
   requiring `request_id`, `installation_id`, `issuer_epoch`, `lane_ordinal`,
   `grant_digest`, `issuer_sequence`), `ack_exec_batch`. `put`/`delete` decode
   and are rejected before I/O. `committed` and `outcome_unknown` are mutually
@@ -43,7 +44,7 @@ control). Recognized `op` values:
   `outcome_unknown`.
 - **Control & observability:** `metrics`, `backup`, `backup_status`,
   `cluster_nodes`, `cluster_join`, `cluster_rebalance`, `cluster_decommission`,
-  `cluster_status`.
+  `cluster_status`, and `ddl_forward` (gateway-to-gateway DDL forwarding).
 
 ## RF3 native service and static shard
 
@@ -53,16 +54,19 @@ control). Recognized `op` values:
   quorum read authority; `at_least_applied` follower reads guarantee only the
   floor; multi-group `read_batch` returns independent per-group cuts.
 - **Static shard SQL (`Q`/`R`):** Single-owner leader-only SQL frames with
-  optional read-only mutation capture markers (`0xdc` legacy, `0xe4`
-  before/after image).
+  optional read-only mutation capture markers (`0xdc` keys + old documents,
+  `0xe4` before/after images).
 
 ## PostgreSQL wire adapter
 
 - **Embedded `pgwire`:** Full local SQL transaction surface; explicit `Trust`
   (loopback) or `RequireTLS` + `SCRAM-SHA-256`.
-- **RF3 gateway `pgwire`:** Autocommit-only writes (`INSERT VALUES`,
-  branch-aware `ON CONFLICT`, `DELETE`, exact-PK `UPDATE` guarded by old-value
-  CAS); remote access requires `PGTLSConfig` + `PGUsers` (SCRAM).
+- **RF3 gateway `pgwire`:** Autocommit SQL writes (`INSERT VALUES`,
+  `INSERT ... SELECT`, branch-aware `ON CONFLICT`, exact-PK or non-PK
+  `UPDATE`/`DELETE` with CAS fencing); with the replicated catalog,
+  `BEGIN`…`COMMIT` runs as an interactive multi-shard transaction
+  ([pgwire guide](../api/pgwire.md)). Remote access requires `PGTLSConfig` +
+  `PGUsers` (SCRAM).
 
 ## TLS, build gate, and control protocols
 
@@ -70,8 +74,7 @@ Internal mTLS 1.3 certificates bind binary 16-byte NodeID + cluster ID +
 incarnation in a critical X.509 extension (DNS/CN ignored) and isolate traffic
 classes by ALPN. After handshake, streams exchange a 104-byte build preface
 (`internal/buildgate`) checking wire/disk grammar digests and capabilities.
-Treat the exact Git commit (verified with `vibedb cluster version --check-peers`)
-as the compatibility boundary.
+Treat the exact Git commit as the compatibility boundary.
 
 Shard split control (`shardcontrol`) uses one TLS stream per request with fixed
 fences and ≤1 MiB canonical JSON; `Accepted` proves the durable witness exists.

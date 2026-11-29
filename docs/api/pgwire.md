@@ -131,7 +131,8 @@ SELECT pg_stat_statements_reset();
   `UNLISTEN`/`NOTIFY`/`pg_notify`, materialized views, sequences, foreign keys,
   generated columns, `MERGE INTO`, and RBAC are supported).
 - `RowDescription` reports zero table OID and attribute number.
-- Tested in CI with `pgx` v5, `lib/pq`, `psql` 18.4, and JDBC 42.7.3.
+- CI runs `pgx` v5, `lib/pq`, and `psql` 18.4 against it (`integration/pgclient`).
+  The JDBC 42.7.3 probe in `integration/jdbc` is run by hand.
 
 ## Source map
 
