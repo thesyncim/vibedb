@@ -163,6 +163,7 @@ type schemaFieldMeta struct {
 	Identity         string `json:"identity,omitempty"`
 	IdentitySequence string `json:"identity_sequence,omitempty"`
 	GeneratedExpr    string `json:"generated_expr,omitempty"`
+	ExactNumeric     bool   `json:"exact_numeric,omitempty"`
 }
 
 type indexMeta struct {

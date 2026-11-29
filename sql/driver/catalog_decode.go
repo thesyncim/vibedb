@@ -62,7 +62,7 @@ var (
 	viewMetaFields           = vibejson.MakeFieldSet("query", "columns", "outputs", "view_dependencies", "table_dependencies")
 	sequenceMetaFields       = vibejson.MakeFieldSet("increment", "min_value", "max_value", "start", "cache", "cycle", "is_called", "persisted_value", "generation", "owner_table", "owner_column", "data_type")
 	schemaMetaFields         = vibejson.MakeFieldSet("root", "fields")
-	schemaFieldFields        = vibejson.MakeFieldSet("path", "types", "required", "default_sql", "identity", "identity_sequence", "generated_expr")
+	schemaFieldFields        = vibejson.MakeFieldSet("path", "types", "required", "default_sql", "identity", "identity_sequence", "generated_expr", "exact_numeric")
 	indexMetaFields          = vibejson.MakeFieldSet("name", "paths", "unique")
 	shardStoreIdentityFields = vibejson.MakeFieldSet("distribution", "shard", "allocation_generation", "log_id")
 	shardStoreFenceFields    = vibejson.MakeFieldSet("ownership_epoch", "routing_version")
@@ -588,6 +588,9 @@ func appendSchemaMeta(w vibejson.TrustedAppender, m schemaMeta) vibejson.Trusted
 			}
 			if f.GeneratedExpr != "" {
 				w = w.RawUnchecked(`,"generated_expr":`).String(f.GeneratedExpr)
+			}
+			if f.ExactNumeric {
+				w = w.RawUnchecked(`,"exact_numeric":true`)
 			}
 			w = w.RawByteUnchecked('}')
 		}
@@ -1322,6 +1325,8 @@ func decodeSchemaFieldVibe(c *vibejson.DecodeCursor, dst *schemaFieldMeta) error
 			err = decodeBoundedCatalogString(c, &decoded.IdentitySequence, maxCatalogBytes, "schema field identity sequence")
 		case 6:
 			err = decodeBoundedCatalogString(c, &decoded.GeneratedExpr, maxCatalogBytes, "schema field generated expression")
+		case 7:
+			err = c.Bool(&decoded.ExactNumeric)
 		}
 		if err != nil {
 			return err

@@ -640,7 +640,7 @@ func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cel
 		case columnbatch.TypeDecimal:
 			return columnarDecimalCell(st.sumI64, st.scale, r), nil
 		case columnbatch.TypeFloat64:
-			return Cell{kind: TypeNumber, word: math.Float64bits(st.sumF64)}, nil
+			return columnarFloatSumCell(st.sumF64), nil
 		default:
 			return nullCell(), nil
 		}
@@ -662,7 +662,7 @@ func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cel
 			}
 			return r.ownFileCell(cell), nil
 		case columnbatch.TypeFloat64:
-			return Cell{kind: TypeNumber, word: math.Float64bits(st.sumF64 / float64(st.count))}, nil
+			return columnarFloatAvgCell(st.sumF64, st.count, w, r)
 		default:
 			return nullCell(), nil
 		}
@@ -697,6 +697,54 @@ func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cel
 	default:
 		return nullCell(), nil
 	}
+}
+
+func columnarFloatSumCell(f float64) Cell {
+	var buf [32]byte
+	raw := strconv.AppendFloat(buf[:0], f, 'g', -1, 64)
+	if iv, ok := parseExactInt64Token(raw); ok {
+		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(iv)}
+	}
+	return Cell{kind: TypeNumber, word: math.Float64bits(f)}
+}
+
+func columnarFloatAvgCell(sum float64, count int64, w *Workspace, r *Result) (Cell, error) {
+	if math.IsNaN(sum) || math.IsInf(sum, 0) {
+		return Cell{kind: TypeNumber, word: math.Float64bits(sum / float64(count))}, nil
+	}
+	var buf [32]byte
+	raw := strconv.AppendFloat(buf[:0], sum, 'g', -1, 64)
+	sc := scalar{kind: kindNumber, num: raw}
+	if iv, ok := parseExactInt64Token(raw); ok {
+		sc.isInt = true
+		sc.ival = iv
+	}
+	var acc aggAcc
+	if err := acc.accumulateNumber(aggAvg, sc, &w.aggregateBudget); err != nil {
+		return Cell{}, err
+	}
+	acc.numN = int(count)
+	cell, err := w.exactAverageCell(&acc)
+	if err != nil {
+		return Cell{}, err
+	}
+	return r.ownFileCell(cell), nil
+}
+
+func parseExactInt64Token(raw []byte) (int64, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	for _, c := range raw {
+		if c == '.' || c == 'e' || c == 'E' {
+			return 0, false
+		}
+	}
+	iv, err := strconv.ParseInt(byteview.String(raw), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return iv, true
 }
 
 func columnarDecimalCell(unscaled int64, scale int8, r *Result) Cell {
@@ -1912,7 +1960,18 @@ func appendColumnarRowJSON(dst []byte, b *columnbatch.Batch, row int) []byte {
 			if math.IsNaN(f) || math.IsInf(f, 0) {
 				dst = append(dst, "null"...)
 			} else {
+				start := len(dst)
 				dst = strconv.AppendFloat(dst, f, 'g', -1, 64)
+				hasFrac := false
+				for i := start; i < len(dst); i++ {
+					if dst[i] == '.' || dst[i] == 'e' || dst[i] == 'E' {
+						hasFrac = true
+						break
+					}
+				}
+				if !hasFrac {
+					dst = append(dst, '.', '0')
+				}
 			}
 		case columnbatch.TypeBool:
 			if col.Bool(row) {

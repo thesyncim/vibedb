@@ -105,13 +105,27 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 			prevFields = append(prevFields, t.meta.Schema.Fields...)
 		}
 		var addedGeneratedPath, addedGeneratedExpr string
-		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.HasGenerated && alt.Column.Path != nil {
-			addedGeneratedPath = string(alt.Column.Path.AppendPointer(nil))
-			addedGeneratedExpr = alt.Column.GeneratedSQL
+		var mutateAddedMeta func(*schemaMeta)
+		if alt := statement.Tree().AlterTable; alt != nil && alt.Column.Path != nil {
+			colPtr := string(alt.Column.Path.AppendPointer(nil))
+			if alt.Column.HasGenerated {
+				addedGeneratedPath = colPtr
+				addedGeneratedExpr = alt.Column.GeneratedSQL
+			}
+			if alt.Column.ExactNumeric {
+				mutateAddedMeta = func(sm *schemaMeta) {
+					for i := range sm.Fields {
+						if sm.Fields[i].Path == colPtr {
+							sm.Fields[i].ExactNumeric = true
+							break
+						}
+					}
+				}
+			}
 		}
 		if err := d.replaceTableStorageWithGeneratedLockedContext(
 			ctx, definition.Table, t.meta.Indexes, schema, true,
-			addedGeneratedPath, addedGeneratedExpr,
+			addedGeneratedPath, addedGeneratedExpr, mutateAddedMeta,
 		); err != nil {
 			return err
 		}
@@ -194,7 +208,22 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
+		exactNumeric := false
+		if alt := statement.Tree().AlterTable; alt != nil {
+			exactNumeric = alt.Column.ExactNumeric
+		}
+		targetPtr := definition.Field.Path
+		return d.replaceTableStorageWithGeneratedLockedContext(
+			ctx, definition.Table, t.meta.Indexes, schema, true, "", "",
+			func(sm *schemaMeta) {
+				for i := range sm.Fields {
+					if sm.Fields[i].Path == targetPtr {
+						sm.Fields[i].ExactNumeric = exactNumeric
+						break
+					}
+				}
+			},
+		)
 	case sqlast.AlterRenameColumn:
 		if definition.Field.Path == t.meta.PrimaryKey {
 			return fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", definition.Field.Path)
@@ -227,7 +256,20 @@ func (d *database) alterTableAddColumnStorageLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		if err := d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true); err != nil {
+		var mutateRenamedMeta func(*schemaMeta)
+		if renamedMeta.ExactNumeric {
+			mutateRenamedMeta = func(sm *schemaMeta) {
+				for i := range sm.Fields {
+					if sm.Fields[i].Path == newPtr {
+						sm.Fields[i].ExactNumeric = true
+						break
+					}
+				}
+			}
+		}
+		if err := d.replaceTableStorageWithGeneratedLockedContext(
+			ctx, definition.Table, t.meta.Indexes, schema, true, "", "", mutateRenamedMeta,
+		); err != nil {
 			return err
 		}
 		return d.updateRenamedColumnMetadataLocked(
@@ -445,7 +487,7 @@ func (d *database) attachAddedColumnMetadataLocked(
 	if len(prevFields) > 0 {
 		prevByPath := make(map[string]schemaFieldMeta, len(prevFields))
 		for _, pf := range prevFields {
-			if pf.DefaultSQL != "" || pf.Identity != "" || pf.IdentitySequence != "" || pf.GeneratedExpr != "" {
+			if pf.DefaultSQL != "" || pf.Identity != "" || pf.IdentitySequence != "" || pf.GeneratedExpr != "" || pf.ExactNumeric {
 				prevByPath[pf.Path] = pf
 			}
 		}
@@ -455,6 +497,7 @@ func (d *database) attachAddedColumnMetadataLocked(
 				t.meta.Schema.Fields[i].Identity = pf.Identity
 				t.meta.Schema.Fields[i].IdentitySequence = pf.IdentitySequence
 				t.meta.Schema.Fields[i].GeneratedExpr = pf.GeneratedExpr
+				t.meta.Schema.Fields[i].ExactNumeric = pf.ExactNumeric
 				changed = true
 			}
 		}
@@ -475,6 +518,10 @@ func (d *database) attachAddedColumnMetadataLocked(
 			}
 			if col.HasGenerated && col.GeneratedSQL != "" {
 				t.meta.Schema.Fields[i].GeneratedExpr = col.GeneratedSQL
+				changed = true
+			}
+			if col.ExactNumeric {
+				t.meta.Schema.Fields[i].ExactNumeric = true
 				changed = true
 			}
 			if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
@@ -548,7 +595,7 @@ func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 	}
 	byPath := make(map[string]schemaFieldMeta, len(src.Fields))
 	for _, f := range src.Fields {
-		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" || f.GeneratedExpr != "" {
+		if f.DefaultSQL != "" || f.Identity != "" || f.IdentitySequence != "" || f.GeneratedExpr != "" || f.ExactNumeric {
 			byPath[f.Path] = f
 		}
 	}
@@ -561,6 +608,7 @@ func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
 			dst.Fields[i].Identity = prev.Identity
 			dst.Fields[i].IdentitySequence = prev.IdentitySequence
 			dst.Fields[i].GeneratedExpr = prev.GeneratedExpr
+			dst.Fields[i].ExactNumeric = prev.ExactNumeric
 		}
 	}
 }
@@ -614,13 +662,14 @@ func (d *database) updateRenamedColumnMetadataLocked(
 		return nil
 	}
 	changed := false
-	if oldField.DefaultSQL != "" || oldField.Identity != "" || oldField.IdentitySequence != "" || oldField.GeneratedExpr != "" {
+	if oldField.DefaultSQL != "" || oldField.Identity != "" || oldField.IdentitySequence != "" || oldField.GeneratedExpr != "" || oldField.ExactNumeric {
 		for i := range t.meta.Schema.Fields {
 			if t.meta.Schema.Fields[i].Path == newPtr {
 				t.meta.Schema.Fields[i].DefaultSQL = oldField.DefaultSQL
 				t.meta.Schema.Fields[i].Identity = oldField.Identity
 				t.meta.Schema.Fields[i].IdentitySequence = oldField.IdentitySequence
 				t.meta.Schema.Fields[i].GeneratedExpr = oldField.GeneratedExpr
+				t.meta.Schema.Fields[i].ExactNumeric = oldField.ExactNumeric
 				changed = true
 				break
 			}

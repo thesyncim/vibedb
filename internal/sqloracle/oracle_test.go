@@ -258,6 +258,24 @@ func TestSQLOraclePGWireDifferential(t *testing.T) {
 	}
 }
 
+func TestSQLOracleColumnarVCSBVsDocumentVCS1AndWindowJSONB(t *testing.T) {
+	t.Parallel()
+	numSeeds := envPositiveInt("VIBEDB_SQLORACLE_SEEDS", 4)
+	queriesPerSeed := envPositiveInt("VIBEDB_SQLORACLE_COLUMNAR_QUERIES", 60)
+	for i := 0; i < numSeeds; i++ {
+		seed := uint64(0xc01b5b0000000001) + uint64(i)
+		t.Run(fmt.Sprintf("seed=0x%016x", seed), func(t *testing.T) {
+			t.Parallel()
+			docDB := openOracleDB(t)
+			colDB := openOracleDB(t)
+			idxDB := openOracleDB(t)
+			if err := RunColumnarVCSBVsDocumentVCS1Seed(docDB, colDB, idxDB, seed, queriesPerSeed); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func FuzzSQLOracleDML(f *testing.F) {
 	// Keep default seed corpus lean so `go test -race` stays well under 10s;
 	// TestSQLOracleDMLMaintenance already covers all 3 FK modes in parallel,

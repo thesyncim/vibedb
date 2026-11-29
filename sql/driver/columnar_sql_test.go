@@ -626,3 +626,158 @@ func BenchmarkEndToEndSQLColumnarVsDocument(b *testing.B) {
 		})
 	}
 }
+
+func TestColumnarAlterTableExactNumericPrecision(t *testing.T) {
+	const exactVal = "9007199254740993.25"
+
+	queryAmt := func(t *testing.T, db *sql.DB, q string) string {
+		t.Helper()
+		var v any
+		if err := db.QueryRow(q).Scan(&v); err != nil {
+			t.Fatalf("query %q: %v", q, err)
+		}
+		if b, ok := v.([]byte); ok {
+			return string(b)
+		}
+		return fmt.Sprint(v)
+	}
+
+	t.Run("AddColumnNumeric", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "add_col_numeric.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE t (id BIGINT PRIMARY KEY) USING columnar`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO t (id) VALUES (1)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE t ADD COLUMN amt NUMERIC`); err != nil {
+			t.Fatalf("ALTER TABLE ADD COLUMN: %v", err)
+		}
+		if _, err := db.Exec(`UPDATE t SET amt = 9007199254740993.25 WHERE id = 1`); err != nil {
+			t.Fatalf("UPDATE: %v", err)
+		}
+		if got := queryAmt(t, db, `SELECT amt FROM t WHERE id = 1`); got != exactVal {
+			t.Fatalf("live SELECT amt = %q, want %q", got, exactVal)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		db2, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+		if got := queryAmt(t, db2, `SELECT amt FROM t WHERE id = 1`); got != exactVal {
+			t.Fatalf("reopened SELECT amt = %q, want %q", got, exactVal)
+		}
+	})
+
+	t.Run("AlterColumnTypeFloatToNumeric", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "alter_type_numeric.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE t (id BIGINT PRIMARY KEY, amt DOUBLE PRECISION) USING columnar`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO t (id, amt) VALUES (1, 1.5)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE t ALTER COLUMN amt TYPE NUMERIC`); err != nil {
+			t.Fatalf("ALTER COLUMN TYPE NUMERIC: %v", err)
+		}
+		if _, err := db.Exec(`UPDATE t SET amt = 9007199254740993.25 WHERE id = 1`); err != nil {
+			t.Fatalf("UPDATE: %v", err)
+		}
+		if got := queryAmt(t, db, `SELECT amt FROM t WHERE id = 1`); got != exactVal {
+			t.Fatalf("live SELECT amt = %q, want %q", got, exactVal)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		db2, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+		if got := queryAmt(t, db2, `SELECT amt FROM t WHERE id = 1`); got != exactVal {
+			t.Fatalf("reopened SELECT amt = %q, want %q", got, exactVal)
+		}
+	})
+
+	t.Run("AlterColumnSetDataTypeNumericAndBackToFloat", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "alter_set_data_type.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE t (id BIGINT PRIMARY KEY, amt DOUBLE PRECISION) USING columnar`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO t (id, amt) VALUES (1, 2.5)`); err != nil {
+			t.Fatalf("INSERT: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE t ALTER COLUMN amt SET DATA TYPE NUMERIC`); err != nil {
+			t.Fatalf("SET DATA TYPE NUMERIC: %v", err)
+		}
+		if _, err := db.Exec(`UPDATE t SET amt = 9007199254740993.25 WHERE id = 1`); err != nil {
+			t.Fatalf("UPDATE exact: %v", err)
+		}
+		if got := queryAmt(t, db, `SELECT amt FROM t WHERE id = 1`); got != exactVal {
+			t.Fatalf("after SET DATA TYPE NUMERIC: got %q, want %q", got, exactVal)
+		}
+		if _, err := db.Exec(`UPDATE t SET amt = 12.5 WHERE id = 1`); err != nil {
+			t.Fatalf("UPDATE 12.5: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE t ALTER COLUMN amt TYPE DOUBLE PRECISION`); err != nil {
+			t.Fatalf("TYPE DOUBLE PRECISION: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		db2, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+		if got := queryAmt(t, db2, `SELECT amt FROM t WHERE id = 1`); got != "12.5" {
+			t.Fatalf("after TYPE DOUBLE PRECISION reopen: got %q, want 12.5", got)
+		}
+	})
+
+	t.Run("RenameColumnNumeric", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "rename_numeric.vdb")
+		db, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("sql.Open: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE t (id BIGINT PRIMARY KEY, amt NUMERIC) USING columnar`); err != nil {
+			t.Fatalf("CREATE TABLE: %v", err)
+		}
+		if _, err := db.Exec(`ALTER TABLE t RENAME COLUMN amt TO amt2`); err != nil {
+			t.Fatalf("RENAME COLUMN: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO t (id, amt2) VALUES (1, 9007199254740993.25)`); err != nil {
+			t.Fatalf("INSERT after rename: %v", err)
+		}
+		if got := queryAmt(t, db, `SELECT amt2 FROM t WHERE id = 1`); got != exactVal {
+			t.Fatalf("live SELECT amt2 = %q, want %q", got, exactVal)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		db2, err := sql.Open("vibedb", path)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+		if got := queryAmt(t, db2, `SELECT amt2 FROM t WHERE id = 1`); got != exactVal {
+			t.Fatalf("reopened SELECT amt2 = %q, want %q", got, exactVal)
+		}
+	})
+}

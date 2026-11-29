@@ -82,6 +82,12 @@ type frontendMessage struct {
 // retained-buffer cap exists to prevent.
 func (m *frontendMessage) reset() {
 	m.releaseBodyViews()
+	m.tag = 0
+	m.target = 0
+	m.maxRows = 0
+	m.paramOIDs = m.paramOIDs[:0]
+	m.paramFormats = m.paramFormats[:0]
+	m.resultFormats = m.resultFormats[:0]
 }
 
 // releaseBodyViews drops every slice or string that aliases the current reader
