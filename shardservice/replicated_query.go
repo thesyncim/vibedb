@@ -493,6 +493,12 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		if inner.ExecutionMode != ExecutionReadOnly {
 			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadStale is only valid for read-only requests"))
 		}
+		// An empty cut would mean "whatever this replica last closed", an
+		// unbounded staleness. A replicated ReadStale read always names the
+		// cut its caller minted from its staleness bound.
+		if inner.ReadCut.IsEmpty() {
+			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: replicated ReadStale requires an explicit read cut"))
+		}
 		tracker := server.closedTimestamps.Load()
 		if tracker == nil {
 			if provider, ok := owner.(interface {

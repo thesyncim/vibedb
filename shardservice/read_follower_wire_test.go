@@ -267,6 +267,48 @@ func TestReplicatedReadBarrierWireRoundTripAndRejection(t *testing.T) {
 	}
 }
 
+// TestReplicatedReadBarrierStaleDemandWire pins the demand variant to the
+// same bare grammar as the barrier with its own published operation byte.
+func TestReplicatedReadBarrierStaleDemandWire(t *testing.T) {
+	request := testReadBarrierRequest()
+	request.Operation = ReplicatedReadBarrierStaleDemand
+	var canonical bytes.Buffer
+	if err := EncodeReplicatedRequest(&canonical, request); err != nil {
+		t.Fatal(err)
+	}
+	if canonical.Bytes()[0] != tagReplicatedRequest || canonical.Bytes()[6] != 15 ||
+		byte(ReplicatedReadBarrierStaleDemand) != 15 || canonical.Len() != 5+242 {
+		t.Fatalf("demand tag/op/bytes=%q/%d/%d", canonical.Bytes()[0], canonical.Bytes()[6], canonical.Len())
+	}
+	decoded, err := DecodeReplicatedRequest(bytes.NewReader(canonical.Bytes()))
+	if err != nil || !sameReadBarrierRequest(decoded, request) {
+		t.Fatalf("decoded demand=%+v err=%v", decoded, err)
+	}
+	var mux bytes.Buffer
+	var encoder FrameEncoder
+	if err := encoder.EncodeReplicatedMuxRequest(&mux, 9, 0, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, muxDecoded, err := DecodeReplicatedMuxRequest(bytes.NewReader(mux.Bytes())); err != nil ||
+		!sameReadBarrierRequest(muxDecoded, request) {
+		t.Fatalf("mux demand=%+v err=%v", muxDecoded, err)
+	}
+	if maximum, err := maximumReplicatedResponseBody(request); err != nil || maximum != replicatedReadResponseFixedBodyBytes {
+		t.Fatalf("demand response bound=%d err=%v", maximum, err)
+	}
+	if scope, ok := FrontendContinuationScopeForReplicatedRequestWithProtocol(request,
+		serviceauthz.FrontendScopeNative); !ok || scope.Operation != serviceauthz.ServiceOperationForwardedRead {
+		t.Fatalf("demand continuation scope=%+v ok=%t", scope, ok)
+	}
+	if canUseReplicatedRouteHandle(request) || !replicatedReadOperation(request.Operation) {
+		t.Fatal("demand barrier classified outside the barrier grammar")
+	}
+	request.MinimumApplied = 1
+	if err := ValidateReplicatedRequest(request); err == nil {
+		t.Fatal("demand barrier with a payload accepted")
+	}
+}
+
 type readBarrierFrameSink struct{ last []byte }
 
 func (sink *readBarrierFrameSink) Write(p []byte) (int, error) {

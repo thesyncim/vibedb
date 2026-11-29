@@ -285,7 +285,7 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 	e.u64(uint64(request.Capability))
 	encodeReplicatedFence(&e, request.Fence)
 	switch request.Operation {
-	case ReplicatedProbe, ReplicatedReadBarrier:
+	case ReplicatedProbe, ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
 	case ReplicatedPropose:
 		e.u32(uint32(len(payload)))
 	case ReplicatedMembership:

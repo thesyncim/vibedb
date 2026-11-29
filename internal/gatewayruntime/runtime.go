@@ -18,6 +18,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rebalanceexec"
@@ -138,6 +139,11 @@ type Config struct {
 	// Optional slow-query threshold. When > 0, reads and writes taking at least
 	// this duration emit a structured slow_query log line via Logf.
 	SlowQueryThreshold time.Duration
+	// Clock is the process Hybrid Logical Clock of an embedded frontend: the
+	// same clock its co-located shard owners emit closed timestamps from, so a
+	// ReadStale cut and the watermarks it is compared with share one time
+	// base. Nil gives the replicated executor its own clock.
+	Clock *hlc.Clock
 	// A participant forwards DDL once to this exact authenticated gateway
 	// principal. The owner retains the only schema journal and recovery loop.
 	DDLOwnerAddress string

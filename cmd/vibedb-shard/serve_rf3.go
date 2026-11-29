@@ -1173,6 +1173,10 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			return err
 		}
 	}
+	// serve-node reaches this same construction, so both binaries share it.
+	if err := bindRF3ClosedTimestamps(peer.Owners(), server); err != nil {
+		return err
+	}
 	var preparedAckControl shardcontrol.Handler
 	var preparedAckReader *rf3FrontendDrainPreparedAckCutReader
 	var canonicalRows gateway.FrontendDrainRuntimeCutRowReader

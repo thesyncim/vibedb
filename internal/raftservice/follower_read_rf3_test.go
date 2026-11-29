@@ -300,24 +300,32 @@ func TestRF3LiveFollowerReadsClosedTimestampAndLaggingIsolation(t *testing.T) {
 		t.Fatalf("follower2 AdvanceClosedTimestamp(t1) = (%v, %v), want (true, nil)", adv, err)
 	}
 
-	// Execute ReadStale at t1 AND with empty ReadCut on non-leader follower1.
-	for _, readCut := range []hlc.Timestamp{t1, {}} {
-		call = makeFollowerCall(follower1, `SELECT id FROM docs ORDER BY id`, shardservice.ReadStale, readCut)
-		res, err = remote.DoReplicatedCall(ctx, route.Replicas[follower1], &call)
-		if err != nil {
-			t.Fatalf("follower1 ReadStale(%v) err: %v", readCut, err)
-		}
-		if res.Response.Kind != shardservice.ReplicatedQueryResult || res.SQL == nil ||
-			res.SQL.Kind != shardservice.ResponseRows || len(res.SQL.Rows) != 2 {
-			t.Fatalf("follower1 ReadStale(%v) = (%+v, sql=%+v), want 2 rows", readCut, res.Response, res.SQL)
-		}
+	// Execute ReadStale at t1 on non-leader follower1. An empty ReadCut is an
+	// unbounded staleness and is refused before any read.
+	call = makeFollowerCall(follower1, `SELECT id FROM docs ORDER BY id`, shardservice.ReadStale, t1)
+	res, err = remote.DoReplicatedCall(ctx, route.Replicas[follower1], &call)
+	if err != nil {
+		t.Fatalf("follower1 ReadStale(%v) err: %v", t1, err)
+	}
+	if res.Response.Kind != shardservice.ReplicatedQueryResult || res.SQL == nil ||
+		res.SQL.Kind != shardservice.ResponseRows || len(res.SQL.Rows) != 2 {
+		t.Fatalf("follower1 ReadStale(%v) = (%+v, sql=%+v), want 2 rows", t1, res.Response, res.SQL)
+	}
+	call = makeFollowerCall(follower1, `SELECT id FROM docs ORDER BY id`, shardservice.ReadStale, hlc.Timestamp{})
+	res, err = remote.DoReplicatedCall(ctx, route.Replicas[follower1], &call)
+	if err != nil {
+		t.Fatalf("follower1 empty-cut ReadStale err: %v", err)
+	}
+	if res.Response.Kind != shardservice.ReplicatedQueryResult || res.SQL == nil ||
+		res.SQL.Kind != shardservice.ResponseError || res.SQL.ErrorKind != shardservice.ErrorUnsupportedReadPolicy {
+		t.Fatalf("follower1 empty-cut ReadStale = (%+v, sql=%+v), want ErrorUnsupportedReadPolicy", res.Response, res.SQL)
 	}
 	if owners[leader].readIndexCalls.Load() != 0 || owners[leader].pointReadCalls.Load() != 0 {
 		t.Fatalf("follower ReadStale contacted leader: readIndex=%d point=%d, want 0/0",
 			owners[leader].readIndexCalls.Load(), owners[leader].pointReadCalls.Load())
 	}
-	if owners[follower1].followerReadCalls.Load() != 2 {
-		t.Fatalf("follower1 followerReadCalls = %d, want 2", owners[follower1].followerReadCalls.Load())
+	if owners[follower1].followerReadCalls.Load() != 1 {
+		t.Fatalf("follower1 followerReadCalls = %d, want 1", owners[follower1].followerReadCalls.Load())
 	}
 
 	// ReadStrong on follower1 must still reject with ReplicatedNotLeader.
@@ -569,6 +577,12 @@ func BenchmarkOwnerReadFollowerDataInto(b *testing.B) {
 	}
 }
 
+// TestRF3AutomaticClosedTimestampPropagationAndFailover drives proof-gated
+// closed timestamps end to end over the real authenticated peer transport:
+// each leader emits only after its own quorum barrier, frames travel on the
+// existing peer streams, and followers serve ReadStale with zero leader reads.
+// An idle group freezes; a stale-read demand on the leader re-arms exactly one
+// emission. A partitioned stale leader never advances its watermark.
 func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 	cluster := newMultiGroupRF3Cluster(t, 1)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -579,65 +593,12 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 
 	var trackers [multiGroupRF3Voters]*hlc.ClosedTimestampTracker
 	var clocks [multiGroupRF3Voters]*hlc.Clock
-	type routedUpdate struct {
-		from   int
-		update raftservice.ClosedTimestampUpdate
-	}
-	// Bounded non-blocking delivery channel per target node so leader Publish
-	// never blocks the serialized Owner loop.
-	var inbox [multiGroupRF3Voters]chan routedUpdate
-	deliverCtx, stopDelivery := context.WithCancel(ctx)
-	var deliverDone [multiGroupRF3Voters]chan struct{}
-
 	for m := 0; m < multiGroupRF3Voters; m++ {
 		trackers[m] = hlc.NewClosedTimestampTracker()
 		clocks[m] = hlc.NewClock(nil, hlc.DefaultMaxOffset)
 		cluster.owners[m].BindClosedTimestampTracker(trackers[m])
-		inbox[m] = make(chan routedUpdate, 64)
-		deliverDone[m] = make(chan struct{})
-		target := m
-		go func() {
-			defer close(deliverDone[target])
-			for {
-				select {
-				case <-deliverCtx.Done():
-					return
-				case msg := <-inbox[target]:
-					cluster.network.mu.Lock()
-					blocked := cluster.network.blocked[msg.from][target]
-					cluster.network.mu.Unlock()
-					if blocked {
-						continue
-					}
-					_, _ = cluster.owners[target].ApplyClosedTimestampUpdate(deliverCtx, msg.update)
-				}
-			}
-		}()
-	}
-	t.Cleanup(func() {
-		stopDelivery()
-		for m := 0; m < multiGroupRF3Voters; m++ {
-			<-deliverDone[m]
-		}
-	})
-
-	for m := 0; m < multiGroupRF3Voters; m++ {
-		sender := m
 		if err := cluster.owners[m].BindClosedTimestampPropagation(raftservice.ClosedTimestampPropagationConfig{
-			Clock:          clocks[m],
-			TargetDuration: 15 * time.Millisecond,
-			EmitInterval:   5 * time.Millisecond,
-			Publish: func(u raftservice.ClosedTimestampUpdate) {
-				for target := 0; target < multiGroupRF3Voters; target++ {
-					if target == sender {
-						continue
-					}
-					select {
-					case inbox[target] <- routedUpdate{from: sender, update: u}:
-					default:
-					}
-				}
-			},
+			Clock: clocks[m], EmitInterval: time.Millisecond,
 		}); err != nil {
 			t.Fatalf("BindClosedTimestampPropagation(%d): %v", m, err)
 		}
@@ -784,6 +745,21 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 		return hlc.Timestamp{}
 	}
 
+	// demand runs the leader half of a stale-read fallback: one linearizable
+	// barrier that also arms a single closed-timestamp emission.
+	demand := func(member int) {
+		t.Helper()
+		st, err := cluster.owners[member].Probe(ctx, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cluster.owners[member].ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
+			Fence: st.Fence(), Capability: serviceauthz.CapabilityDataRead, StaleReadDemand: true,
+		}); err != nil {
+			t.Fatalf("member %d demand barrier: %v", member, err)
+		}
+	}
+
 	openSession := func(targetLeader int, clientByte byte) *gateway.NativeSession {
 		t.Helper()
 		exec, err := gateway.NewReplicatedExecutor(nodeClients[targetLeader], 4, 3*time.Second)
@@ -815,7 +791,9 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 		}
 	}
 
-	// 1) Commit rows ("a", "b") through initial leader with ZERO manual AdvanceClosedTimestamp calls.
+	// 1) Commit rows ("a", "b") through the initial leader with zero manual
+	// AdvanceClosedTimestamp calls. The writes' own commit arms emission; the
+	// demand covers a cut read after the last acknowledgement.
 	sess1 := openSession(leader, 0x61)
 	putDoc(sess1, "a")
 	putDoc(sess1, "b")
@@ -828,8 +806,8 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 	applied1 := leaderState1.Status.Applied
 	term1 := leaderState1.Status.Term
 	waitRF3Applied(t, ctx, cluster.owners[:], nil, group, applied1)
+	demand(leader)
 
-	// Non-leader followers automatically receive closedTS > afterWrite1TS from leader.
 	f1TS1 := waitClosedTSAfter(follower1, afterWrite1TS)
 	_ = waitClosedTSAfter(follower2, afterWrite1TS)
 
@@ -870,12 +848,22 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 		t.Fatalf("follower1 followerReadCalls=%d, want 1", owners[follower1].followerReadCalls.Load())
 	}
 
-	// 2) Leader failover: isolate old leader, elect new leader in a higher term,
-	// commit ("c", "d"), and verify automatic monotonic closed-timestamp advancement.
+	// 2) Stale-leader partition: isolate the old leader. Any barrier it issues
+	// from here on cannot reach a quorum, so its watermark stays below the
+	// clock value read at the isolation instant even while it still believes
+	// it leads and even when a stale read demands an emission from it.
 	oldLeader := leader
-	oldLeaderTSBeforeFailover := trackers[oldLeader].SafeFollowerReadTS(groupTrackerID)
 	cluster.network.isolate(oldLeader)
 	defer cluster.network.heal(oldLeader)
+	isolationTS := clocks[oldLeader].Now()
+	if st, err := cluster.owners[oldLeader].Probe(ctx, group); err == nil && st.Status.LeaderID == st.Identity.MemberID {
+		// The barrier itself can only fail or time out; it must not emit.
+		demandCtx, demandCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		_, _ = cluster.owners[oldLeader].ReadLinearizableBarrier(demandCtx, raftservice.LinearizableBarrierRequest{
+			Fence: st.Fence(), Capability: serviceauthz.CapabilityDataRead, StaleReadDemand: true,
+		})
+		demandCancel()
+	}
 
 	// Wait for a new leader among {follower1, follower2} in a higher term.
 	var newLeader, newFollower int
@@ -918,8 +906,10 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 		t.Fatalf("applied2=%d did not advance past applied1=%d", applied2, applied1)
 	}
 	waitRF3Applied(t, ctx, []*Owner{cluster.owners[newLeader], cluster.owners[newFollower]}, nil, group, applied2)
+	demand(newLeader)
 
-	// New follower automatically receives closedTS strictly advancing past both f1TS1 and afterWrite2TS.
+	// The new follower's closed timestamp strictly advances past both f1TS1
+	// and afterWrite2TS after the leader change.
 	minTargetTS := afterWrite2TS
 	if minTargetTS.Less(f1TS1) {
 		minTargetTS = f1TS1
@@ -927,6 +917,9 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 	newFollowerTS := waitClosedTSAfter(newFollower, minTargetTS)
 	if !f1TS1.Less(newFollowerTS) {
 		t.Fatalf("post-failover closedTS=%v did not advance monotonically past %v", newFollowerTS, f1TS1)
+	}
+	if got := trackers[oldLeader].SafeFollowerReadTS(groupTrackerID); !got.Less(isolationTS) {
+		t.Fatalf("partitioned stale leader advanced its closed timestamp to %v, at or past isolation %v", got, isolationTS)
 	}
 
 	owners[newLeader].readIndexCalls.Store(0)
@@ -948,14 +941,15 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 			owners[newLeader].readIndexCalls.Load(), owners[newLeader].pointReadCalls.Load())
 	}
 
-	// 3) Partitioned / lagging oldLeader MUST reject reads past its last applied closedTS.
+	// 3) The partitioned, lagging old leader MUST reject reads past its last
+	// applied closed timestamp.
 	oldState, err := cluster.owners[oldLeader].Probe(ctx, group)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := cluster.owners[oldLeader].ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
 		Fence: oldState.Fence(), Capability: serviceauthz.CapabilityDataRead,
-		ReadCut: oldLeaderTSBeforeFailover, MinimumApplied: applied2,
+		ReadCut: f1TS1, MinimumApplied: applied2,
 	}, &directCut); !errors.Is(err, replicatedstate.ErrReadBehind) {
 		t.Fatalf("lagging oldLeader ReadFollowerDataInto(minApplied=%d) err=%v, want ErrReadBehind", applied2, err)
 	}
@@ -975,10 +969,12 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 		t.Fatalf("lagging oldLeader ReadStale = (%+v, sql=%+v), want ErrorReadCutNotClosed", lagRes.Response, lagRes.SQL)
 	}
 
-	// 4) Heal oldLeader: it rejoins, catches up, automatically receives closedTS >= newFollowerTS,
-	// and serves all 4 rows locally!
+	// 4) Heal the old leader: it rejoins and catches up. The group is idle, so
+	// its watermark stays frozen until a stale-read demand on the current
+	// leader emits once more; then it serves all 4 rows locally.
 	cluster.network.heal(oldLeader)
 	waitRF3Applied(t, ctx, cluster.owners[:], nil, group, applied2)
+	demand(newLeader)
 	healedTS := waitClosedTSAfter(oldLeader, newFollowerTS.Prev())
 	healedCall := makeFollowerCall(oldLeader, `SELECT id FROM docs ORDER BY id`, healedTS)
 	healedRes, err := remote.DoReplicatedCall(ctx, route.Replicas[oldLeader], &healedCall)

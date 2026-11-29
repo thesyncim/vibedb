@@ -17,7 +17,8 @@ type replicatedReadBarrierOwner interface {
 // serialized read floor and no data. The floor is at least the commit index
 // when the barrier was invoked, so any replica of this group that has applied
 // it holds every write acknowledged before the caller's read began. It is
-// valid only for that read; callers must not reuse it for a later one.
+// valid only for that read; callers must not reuse it for a later one. The
+// StaleDemand variant additionally arms one closed-timestamp emission.
 func (server *ReplicatedServer) readLinearizableBarrier(
 	ctx context.Context, request *ReplicatedRequest, wireState ReplicatedMemberState,
 	authorize raftservice.ProposalAuthorization, dst *ReplicatedResponse,
@@ -27,9 +28,10 @@ func (server *ReplicatedServer) readLinearizableBarrier(
 		return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 	}
 	result, err := owner.ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
-		Fence:      replicatedServingFence(request.Fence),
-		Capability: request.Capability,
-		Authorize:  authorize,
+		Fence:           replicatedServingFence(request.Fence),
+		Capability:      request.Capability,
+		Authorize:       authorize,
+		StaleReadDemand: request.Operation == ReplicatedReadBarrierStaleDemand,
 	})
 	if err == nil {
 		// The owner admitted the barrier under exactly this fence. The floor is

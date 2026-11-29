@@ -160,6 +160,12 @@ const (
 	// returns only its applied floor (ReadApplied), never data. The body is
 	// the bare authenticated prefix with an exact serving fence.
 	ReplicatedReadBarrier
+	// ReplicatedReadBarrierStaleDemand is ReplicatedReadBarrier issued for a
+	// ReadStale read whose cut the group's closed timestamp had not reached.
+	// It returns the same floor and additionally arms one closed-timestamp
+	// emission on the leader, so an idle group stays silent until a stale read
+	// actually needs it. The body is the same bare prefix.
+	ReplicatedReadBarrierStaleDemand
 )
 
 type ReplicatedRouteSettlementMode uint8
@@ -595,7 +601,7 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 	encodeReplicatedFence(&e, request.Fence)
 	tag := byte(tagReplicatedRequest)
 	switch request.Operation {
-	case ReplicatedProbe, ReplicatedReadBarrier:
+	case ReplicatedProbe, ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
 	case ReplicatedPropose:
 		e.u32(uint32(len(payload)))
 	case ReplicatedMembership:
@@ -1340,7 +1346,7 @@ func maximumReplicatedResponseBodyValidated(request *ReplicatedRequest) (int, er
 	switch request.Operation {
 	case ReplicatedProbe:
 		return replicatedResponseFixedBodyBytes, nil
-	case ReplicatedReadBarrier:
+	case ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
 		return replicatedReadResponseFixedBodyBytes, nil
 	case ReplicatedPropose:
 		return replicatedResponseFixedBodyBytes +
@@ -1740,7 +1746,7 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 			request.MaxValueBytes == 0 &&
 			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
 			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
-	case ReplicatedReadBarrier:
+	case ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
 		// A data-read capability over one exact leader fence and nothing else:
 		// the leader returns only the floor, so no payload is representable.
 		return request.Capability == serviceauthz.CapabilityDataRead &&

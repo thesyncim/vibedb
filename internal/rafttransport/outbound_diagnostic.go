@@ -78,9 +78,12 @@ func peerFailureFromFrame(node NodeID, phase string, frame []byte, err error) Pe
 	failure.From, failure.To = header.from, header.to
 	failure.Version = header.version
 	failure.MessageType, failure.Index, failure.Term = outboundFrameMetadata(header, frame)
-	if header.kind == frameKindAuthority {
+	switch header.kind {
+	case frameKindAuthority:
 		failure.Kind = "authority"
-	} else {
+	case frameKindClosedTimestamp:
+		failure.Kind = "closed-timestamp"
+	default:
 		failure.Kind = "ordinary"
 	}
 	return failure
@@ -118,8 +121,8 @@ func (transport *OrdinaryTransport) recordPeerFailure(
 }
 
 // outboundFrameMetadata extracts protobuf metadata only after the frame
-// header has passed parseFrame. Authority frames intentionally have no Raft
-// message index/term and retain zero values.
+// header has passed parseFrame. Authority and closed-timestamp frames
+// intentionally have no Raft message index/term and retain zero values.
 func outboundFrameMetadata(header frameHeader, frame []byte) (int32, uint64, uint64) {
 	if header.kind != frameKindOrdinary || len(frame) < FrameHeaderBytes {
 		return 0, 0, 0
@@ -152,6 +155,8 @@ func outboundFailure(outbound raftmember.OutboundMessage, err error) error {
 		index, term = outbound.Message.GetIndex(), outbound.Message.GetTerm()
 	} else if outbound.Authority != nil {
 		kind = "authority"
+	} else if outbound.ClosedTimestamp.Present() {
+		kind, term = "closed-timestamp", outbound.ClosedTimestamp.Term
 	}
 	return fmt.Errorf("rafttransport: outbound send failed group=%x from=%d to=%d kind=%s message_type=%d index=%d term=%d: %w",
 		outbound.Group.GroupID, outbound.From, outbound.To, kind, messageType, index, term, err)

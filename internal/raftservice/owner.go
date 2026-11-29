@@ -291,7 +291,6 @@ type ownerRequest struct {
 	schemaApply           sqldriver.ReplicatedApplyIdentity
 	closedTimestamp       hlc.Timestamp
 	closedApplied         uint64
-	closedTerm            uint64
 }
 
 type ownerReply struct {
@@ -345,6 +344,10 @@ type readRequest struct {
 	// of the local replica until apply reaches it (see parkFollowerRead).
 	waitApplied          bool
 	readCut              hlc.Timestamp
+	// staleReadDemand marks a leader barrier issued because a ReadStale read
+	// found the group's closed timestamp behind its cut; see
+	// noteStaleReadDemand.
+	staleReadDemand bool
 }
 
 type readAuthorization struct {
@@ -957,6 +960,14 @@ type Owner struct {
 	readDeliveryPool     sync.Pool
 	closedTimestamps     atomic.Pointer[hlc.ClosedTimestampTracker]
 	closedTSPropagator   atomic.Pointer[closedTimestampPropagator]
+	// closedTimestampWork counts members with an in-flight closed-timestamp
+	// barrier, a stale-read demand, or a parked received update. It is owned
+	// by the serialized lane and lets a completed Host turn skip all
+	// closed-timestamp bookkeeping when it is zero.
+	closedTimestampWork int
+	// closedTimestampContext is lane-owned scratch for the ReadIndex context
+	// of the barrier being issued; the Host copies it before returning.
+	closedTimestampContext [16]byte
 }
 
 type ownerLifecycleState uint8
@@ -1073,13 +1084,17 @@ type ownerMember struct {
 	permit            *servingFencePermit
 	pointReadSlot     *pointReadViewSlot
 	ownershipProposal *ownershipProposal
-	closedTimestamp    hlc.Timestamp
-	closedApplied      uint64
-	lastClosedEmitTS   hlc.Timestamp
-	lastClosedEmitWall int64
-	lastClosedEmitTerm uint64
-	pendingWriteTS     hlc.Timestamp
-	pendingWriteTerm   uint64
+	// Closed-timestamp state, cleared as one unit by resetClosedTimestamp.
+	// closedTimestamp/closedApplied is this replica's own servable watermark;
+	// pendingWrite* clamps a leader's emission below its earliest uncommitted
+	// admission; closedEmit is leader emission state and closedSlot the
+	// receiver's one parked update.
+	closedTimestamp  hlc.Timestamp
+	closedApplied    uint64
+	pendingWriteTS   hlc.Timestamp
+	pendingWriteTerm uint64
+	closedEmit       closedTimestampEmission
+	closedSlot       closedTimestampSlot
 }
 
 type pendingLeaderTransfer struct {
@@ -2027,8 +2042,15 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				if owner.parkedReadItems.Load() != 0 {
 					owner.settleParkedReads(progress.Group)
 				}
-				if progress.CommitAdvancements > 0 || progress.AppliedCount > 0 {
-					owner.maybeEmitClosedTimestamp(progress.Group)
+				// The same turn boundary completes a closed-timestamp barrier,
+				// retries a parked received update, and re-arms emission.
+				if owner.closedTimestampWork != 0 || progress.CommitAdvancements > 0 || progress.AppliedCount > 0 {
+					if err := owner.observeClosedTimestampTurn(progress.Group, progress.ReadOutcomes); err != nil {
+						if cause := context.Cause(ctx); cause != nil {
+							return owner.stop(cause)
+						}
+						return owner.stop(err)
+					}
 				}
 				if progress.AppliedCount > 0 {
 					state := waveStateFor(progress.Group)
@@ -2509,9 +2531,12 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.waiter, reply.err = handoffProposalWaiter(request.delivery, reply.waiter)
 		}
 	case requestInbound:
-		if request.inbound.Group != request.group ||
-			(request.inbound.Message == nil) == (request.inbound.Authority == nil) {
+		if request.inbound.Group != request.group || inboundPayloadCount(request.inbound) != 1 {
 			reply.err = ErrInvalidOwner
+		} else if request.inbound.ClosedTimestamp.Present() {
+			// Never an error: a refused watermark is dropped and the peer
+			// stream, whose loss would wake every group, stays up.
+			owner.receiveClosedTimestamp(request.group, request.inbound.From, request.inbound.ClosedTimestamp)
 		} else if member, found := owner.members[request.group]; found &&
 			member.generation.isQuiescing() {
 			// The authenticated transport has already transferred ownership.
@@ -2833,6 +2858,12 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.err = &NotLeaderError{Status: status}
 			break
 		}
+		if request.read.staleReadDemand {
+			owner.noteStaleReadDemand(request.group, status.Term)
+			// The demand path republished the member; continue from that cut
+			// so no later store here can revert its emission state.
+			member = owner.members[request.group]
+		}
 		authorityTried := false
 		if request.kind == requestReadLinear && request.read.authorityEligible &&
 			!request.read.forceReadIndex && request.read.delivery != nil {
@@ -2927,10 +2958,6 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.err = ErrServingFence
 			break
 		}
-		if request.closedTerm != 0 && status.Term != request.closedTerm {
-			reply.err = &NotLeaderError{Status: status}
-			break
-		}
 		if status.Applied < request.closedApplied {
 			reply.err = replicatedstate.ErrReadBehind
 			break
@@ -2939,22 +2966,14 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.committed = false
 			break
 		}
-		if prop := owner.closedTSPropagator.Load(); prop != nil && prop.clock != nil {
-			if prop.clock.Peek().Less(request.closedTimestamp) {
-				if _, err := prop.clock.Update(request.closedTimestamp); err != nil && request.closedTerm != 0 {
-					reply.err = err
-					break
-				}
-			}
+		// The caller vouches for this watermark; a clock that cannot follow
+		// it is advisory here, unlike a received leader frame.
+		if prop := owner.closedTSPropagator.Load(); prop != nil && prop.clock != nil &&
+			prop.clock.Peek().Less(request.closedTimestamp) {
+			_, _ = prop.clock.Update(request.closedTimestamp)
 		}
-		member.closedTimestamp = request.closedTimestamp
-		if request.closedApplied > member.closedApplied {
-			member.closedApplied = request.closedApplied
-		}
+		owner.advanceLocalClosedTimestamp(request.group, &member, request.closedTimestamp, request.closedApplied)
 		owner.storeOwnerMember(request.group, member)
-		if tracker := owner.closedTimestamps.Load(); tracker != nil {
-			tracker.Advance(ClosedTimestampGroupID(request.group), request.closedTimestamp)
-		}
 		reply.committed = true
 	default:
 		reply.err = ErrInvalidOwner
@@ -3082,15 +3101,8 @@ func (owner *Owner) fenceCommittedSchemaGeneration(request ownerRequest) error {
 	// The committed schema fence changes serving eligibility even if the Host
 	// rejects the corresponding direct control; the old permit stays revoked.
 	owner.revokeServingFencePermit(request.group)
-	owner.removeClosedTimestamp(request.group)
 	member.generation.fence()
-	member.closedTimestamp = hlc.Timestamp{}
-	member.closedApplied = 0
-	member.lastClosedEmitTS = hlc.Timestamp{}
-	member.lastClosedEmitWall = 0
-	member.lastClosedEmitTerm = 0
-	member.pendingWriteTS = hlc.Timestamp{}
-	member.pendingWriteTerm = 0
+	owner.resetClosedTimestamp(request.group, &member)
 	owner.storeOwnerMember(request.group, member)
 	if err = owner.host.FenceCommittedSchemaGeneration(request.group); err != nil {
 		return err
@@ -3121,7 +3133,8 @@ func (owner *Owner) installSchemaGeneration(request ownerRequest) error {
 	// Host closes the old SQL handles so a concurrent cut cannot pass the old
 	// permit while installation is in progress or fails.
 	owner.revokeServingFencePermit(request.group)
-	owner.removeClosedTimestamp(request.group)
+	owner.resetClosedTimestamp(request.group, &member)
+	owner.storeOwnerMember(request.group, member)
 	if err := owner.host.InstallSQLGeneration(
 		request.group, request.database, request.apply, request.schemaSQL, request.schemaApply,
 	); err != nil {
@@ -3133,13 +3146,6 @@ func (owner *Owner) installSchemaGeneration(request ownerRequest) error {
 	member.command.SchemaGeneration = binding.Authority.SchemaGeneration
 	member.command.RelationManifestDigest = manifest
 	member.generation = &ownerGeneration{}
-	member.closedTimestamp = hlc.Timestamp{}
-	member.closedApplied = 0
-	member.lastClosedEmitTS = hlc.Timestamp{}
-	member.lastClosedEmitWall = 0
-	member.lastClosedEmitTerm = 0
-	member.pendingWriteTS = hlc.Timestamp{}
-	member.pendingWriteTerm = 0
 	owner.storeOwnerMember(request.group, member)
 	return nil
 }
@@ -3240,7 +3246,7 @@ func (owner *Owner) removeExecutionGroupNow(
 	// Host has closed the Runtime and released its applied-source ownership.
 	// Withdraw transport admission before deleting serving metadata.
 	withdraw()
-	owner.removeClosedTimestamp(group)
+	owner.resetClosedTimestamp(group, &member)
 	delete(owner.members, group)
 	for index, key := range owner.groups {
 		if key == group {
@@ -3373,9 +3379,16 @@ func (owner *Owner) nextReadContext(incarnation uint64) ([16]byte, error) {
 	}
 	owner.readSequence++
 	var context [16]byte
-	binary.LittleEndian.PutUint64(context[:8], incarnation)
-	binary.LittleEndian.PutUint64(context[8:], owner.readSequence)
+	putReadContext(&context, incarnation, owner.readSequence)
 	return context, nil
+}
+
+// putReadContext encodes one ReadIndex context. Every owner barrier, user
+// reads and closed-timestamp emissions alike, draws its sequence from the one
+// readSequence, so contexts never collide within a node incarnation.
+func putReadContext(context *[16]byte, incarnation, sequence uint64) {
+	binary.LittleEndian.PutUint64(context[:8], incarnation)
+	binary.LittleEndian.PutUint64(context[8:], sequence)
 }
 
 func (owner *Owner) finishReadOutcomes(outcomes []raftmodel.ReadOutcome) {
@@ -3650,7 +3663,7 @@ func (owner *Owner) retireReplica(request ownerRequest) error {
 	if err := owner.host.Remove(request.group); err != nil {
 		return err
 	}
-	owner.removeClosedTimestamp(request.group)
+	owner.resetClosedTimestamp(request.group, &member)
 	delete(owner.members, request.group)
 	for index, group := range owner.groups {
 		if group != request.group {
@@ -5238,13 +5251,37 @@ func (owner *Owner) releasePendingProposalForGroup(_ raftmember.GroupKey, bytes 
 	owner.mu.Unlock()
 }
 
+// inboundPayloadCount counts the carried alternatives; exactly one is valid.
+func inboundPayloadCount(inbound rafttransport.Inbound) int {
+	count := 0
+	if inbound.Message != nil {
+		count++
+	}
+	if inbound.Authority != nil {
+		count++
+	}
+	if inbound.ClosedTimestamp.Present() {
+		count++
+	}
+	return count
+}
+
+// inboundFixedPayloadBytes is the ingress charge of a fixed-width payload; an
+// ordinary message is measured instead.
+func inboundFixedPayloadBytes(inbound rafttransport.Inbound) int {
+	if inbound.ClosedTimestamp.Present() {
+		return rafttransport.ClosedTimestampPayloadBytes
+	}
+	return raftauthority.CanonicalMessageBytes
+}
+
 // HandleInbound is the authenticated rafttransport receiver callback. Inbound
 // already owns its protobuf message, so ingress transfers it without a clone.
 func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inbound) error {
-	if (inbound.Message == nil) == (inbound.Authority == nil) {
+	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
-	size := raftauthority.CanonicalMessageBytes
+	size := inboundFixedPayloadBytes(inbound)
 	if inbound.Message != nil {
 		measured, err := raftmember.MeasureOrdinaryMessage(inbound.Message)
 		if err != nil {
@@ -5264,10 +5301,10 @@ func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inb
 // acceptance means bounded local ownership, not Raft processing. A later Host
 // refusal is a lane invariant failure and stops the Owner.
 func (owner *Owner) TryInbound(inbound rafttransport.Inbound) error {
-	if (inbound.Message == nil) == (inbound.Authority == nil) {
+	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
-	size := raftauthority.CanonicalMessageBytes
+	size := inboundFixedPayloadBytes(inbound)
 	if inbound.Message != nil {
 		measured, err := raftmember.MeasureOrdinaryMessage(inbound.Message)
 		if err != nil {

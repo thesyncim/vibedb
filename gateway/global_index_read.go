@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -149,6 +150,16 @@ func (e *Executor) queryGlobalIndex(
 	if err != nil {
 		return globalIndexExecution{}, err
 	}
+	// Both legs of a ReadStale read carry the one cut minted for it.
+	var staleCut hlc.Timestamp
+	if profile.ReadPolicy == shardservice.ReadStale {
+		if staleCut, err = profile.staleReadCut(e.hlcClock(), q.ReadCut); err != nil {
+			return globalIndexExecution{}, err
+		}
+		for i := range indexCalls {
+			indexCalls[i].req.ReadCut = staleCut
+		}
+	}
 	indexKind, err := admitGlobalIndexTargets(
 		len(indexCalls), bound.globalIndex.program.indexManifest.ShardCount(), profile,
 	)
@@ -187,6 +198,11 @@ func (e *Executor) queryGlobalIndex(
 		if locatorErr != nil {
 			releaseErr := e.releaseReadFences(ctx, indexCalls, profile, id)
 			return globalIndexExecution{}, globalIndexReadError(locatorErr, releaseErr)
+		}
+		if !staleCut.IsEmpty() {
+			for i := range baseCalls {
+				baseCalls[i].req.ReadCut = staleCut
+			}
 		}
 		baseKind, admissionErr := admitGlobalIndexTargets(
 			len(baseCalls), bound.manifest.ShardCount(), profile,

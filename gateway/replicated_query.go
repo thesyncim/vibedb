@@ -167,7 +167,9 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 	}
 	if req.ReadPolicy == shardservice.ReadFollower {
 		// One leader barrier per target group, then a follower leg; see
-		// queryFollowerSQLDirect. ReadStale and ReadStrong are unaffected.
+		// queryFollowerSQLDirect. ReadStale takes the same path only when its
+		// cut is not closed on the last candidate (queryStaleThroughLeader);
+		// ReadStrong is unaffected.
 		return executor.queryFollowerSQLDirect(ctx, route, req, directTarget)
 	}
 	route.membershipStable = true
@@ -272,14 +274,19 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				return nil, nil, ErrReplicatedRoute
 			}
 			if result.Kind == shardservice.ResponseError {
-				if targetedFollower && result.ErrorKind == shardservice.ErrorReadCutNotClosed && attempt+1 < executor.maxAttempts {
-					if skippedCount < len(skippedFollowers) {
-						skippedFollowers[skippedCount] = endpoint.Member
-						skippedCount++
+				if req.ReadPolicy == shardservice.ReadStale && result.ErrorKind == shardservice.ErrorReadCutNotClosed {
+					if targetedFollower && attempt+1 < executor.maxAttempts && skippedCount+1 < len(route.Replicas)-1 {
+						if skippedCount < len(skippedFollowers) {
+							skippedFollowers[skippedCount] = endpoint.Member
+							skippedCount++
+						}
+						preferred = response.State.LeaderID
+						joined = errors.Join(joined, shardError(result))
+						continue
 					}
-					preferred = response.State.LeaderID
-					joined = errors.Join(joined, shardError(result))
-					continue
+					// The last candidate, follower or leader replica, has not
+					// closed the cut: an idle group's watermark is frozen.
+					return executor.queryStaleThroughLeader(ctx, route, req, directTarget)
 				}
 				return nil, nil, shardError(result)
 			}
@@ -314,6 +321,11 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				preferred = response.State.LeaderID
 				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
 				continue
+			}
+			if response.Refusal == shardservice.ReplicatedRefusalReadBehind && req.ReadPolicy == shardservice.ReadStale {
+				// Follower lag on the last attempt is never surfaced while a
+				// leader can answer.
+				return executor.queryStaleThroughLeader(ctx, route, req, directTarget)
 			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
 				return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}

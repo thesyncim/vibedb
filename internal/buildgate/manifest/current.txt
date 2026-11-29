@@ -7,8 +7,8 @@ disk scaling-intent=completed-total+internal-subset;parent-atomic-with-child;his
 disk sealed-sidecars=format=0;capacity=strict-bit0+portable-bit1;portable-requires-sealed
 disk sql-catalog=format=0;codec=vibejson;unknown-fields=reject
 wire build-preface=bytes=104;endian=big;grammar=exact
-wire raft=ordinary+snapshot;identity=mtls;frames=2;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;snapshot-state=2
+wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;snapshot-state=2
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS
 wire shard-control=identity=mtls;frames=current
-wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor
+wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16
 wire shard-sql=identity=mtls;frames=current;mutation-images=marker-e4;read-follower=policy-3+marker-ea+u64-floor;sql-param-types=marker-e3+u32-count+u8-vector

@@ -393,7 +393,9 @@ func loadRF3EmbeddedGatewayCredentials(
 
 // prepareRF3EmbeddedGateway binds the authenticated local capability before
 // native admission starts. Catalog/session Open is deferred until every node
-// service is accepting connections, so quorum startup cannot deadlock.
+// service is accepting connections, so quorum startup cannot deadlock. The
+// frontend mints ReadStale cuts from server's clock, the one its co-located
+// owners emit closed timestamps from (see bindRF3ClosedTimestamps).
 func prepareRF3EmbeddedGateway(
 	manifest rf3Manifest,
 	frontendProfile *rafttransport.PeerTLS,
@@ -502,6 +504,7 @@ func prepareRF3EmbeddedGateway(
 		FrontendDrainGracePeriod: encoded.RuntimeOps.FrontendDrainGracePeriod,
 		ResourceGuard:            admissionGuard,
 		SlowQueryThreshold:       encoded.RuntimeOps.SlowQueryThreshold,
+		Clock:                    server.HLCClock(),
 		ControllerLease:          leaseElector,
 		TLSCertificate: encoded.TLS.Certificate, TLSKey: encoded.TLS.Key,
 		TLSRoots: encoded.TLS.Roots, TLSIdentityOID: encoded.TLS.IdentityOID,

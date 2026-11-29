@@ -16,6 +16,7 @@ tracker (`internal/hlc`).
 | Leader read authority | Serving fence + valid quorum-granted elapsed-clock token | Linearizable per group (under clock-rate bound) |
 | Catalog / ledger / recovery reads | Leader quorum `ReadIndex` only (never lease or follower) | Linearizable authority observation |
 | Follower read | Serving fence + local applied index ≥ caller floor | Caller floor only (**not linearizable**, no staleness bound) |
+| Bounded-staleness follower read (`ReadStale`) | Replica's closed timestamp ≥ the gateway's cut (now − staleness); no leader contact | At least as fresh as the cut, within staleness + max clock offset; **not a snapshot** at the cut |
 | Follower read with leader barrier (`ReadFollower`) | Leader `ReplicatedReadBarrier` returns an applied floor ≥ the commit index at invocation; any replica serves once its applied index reaches it | Linearizable per group, no clock assumption |
 | `read_batch` / SQL `SELECT` | Per-group leader cuts (`read_batch` returns explicit sorted cut vector) | Independent per-group cuts |
 
@@ -61,6 +62,42 @@ A PostgreSQL session selects it with `SET vibedb.read_policy = 'follower'`
 read-only statements outside explicit transaction blocks; the Go API sets it
 per profile. See [PostgreSQL wire adapter](../api/pgwire.md). Peers exchanging
 these frames must run the same wire grammar.
+
+## Bounded-staleness follower reads
+
+`gateway.Profile.ReadPolicy = shardservice.ReadStale` reads from any replica
+whose closed timestamp has reached the cut, with no leader round trip.
+
+- **Emission is proof-gated.** A leader records `t0` from its HLC and the
+  pending-write cap, issues an ordinary quorum `ReadIndex` barrier, and only
+  on success at index `I` emits `{term, min(t0, cap), I}`. A quorum
+  acknowledged the leader in that term after `t0`, so any other leader was
+  elected later and had acknowledged nothing before it; every write
+  acknowledged before the closed timestamp is at an index ≤ `I`. No tick,
+  step-down, or lease assumption is involved: a partitioned leader never
+  completes the barrier and never emits.
+- **Carrier.** Raft frame kind 3 on the existing peer stream (108-byte
+  payload), never a log entry and never the heartbeat context. A replica
+  applies it only for its own term, from its known leader, once it has applied
+  `I`; an update that arrives early waits in one latest-wins slot. Sends drop
+  under backpressure and are repaired by the next emission.
+- **Idle groups stay idle.** A barrier is issued only when the commit index
+  advanced since the last proven one (at most one per 200 ms) or a stale read
+  demanded one. An idle group issues nothing and its closed timestamp freezes.
+- **Cut.** The gateway mints one cut, now − `Profile.Staleness` (default 3 s),
+  shared by every target of the statement; a fresher caller cut is kept.
+  Staleness below 700 ms (emit interval + maximum clock offset) is rejected.
+- **Fallback.** A replica that has not closed the cut, or lags, makes the
+  gateway run that target as a linearizable follower read whose barrier also
+  requests one emission, so the next stale read of an idle group is served
+  locally. A not-closed error is never returned while a leader exists.
+- **Guarantee.** The replica serves its applied state once its closed
+  timestamp has reached the cut: at least as fresh as the cut, within
+  staleness plus the maximum clock offset. It is not a snapshot at the cut,
+  and a multi-group read takes an independent cut per group.
+
+Under continuously overlapping writes the pending-write clamp can stop the
+closed timestamp from advancing; stale reads then all take the fallback.
 
 ## Read authority
 

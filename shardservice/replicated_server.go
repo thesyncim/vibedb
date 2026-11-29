@@ -1126,7 +1126,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	if request.Operation == ReplicatedQueryLeader {
 		return server.executeReplicatedQueryCallDirect(ctx, request, state, query, readAuthorize, queryValidated, sql != nil, fusedQuery, directSQL, concurrentReadAuthorize)
 	}
-	if request.Operation == ReplicatedReadBarrier {
+	if request.Operation == ReplicatedReadBarrier || request.Operation == ReplicatedReadBarrierStaleDemand {
 		return server.readLinearizableBarrier(ctx, request, wireState, readAuthorize, dst)
 	}
 	if request.Operation == ReplicatedReadBatchLeader {
@@ -1643,7 +1643,7 @@ func replicatedReadOperation(operation ReplicatedOperation) bool {
 	case ReplicatedReadLeader, ReplicatedReadFollower, ReplicatedReadBatchLeader,
 		ReplicatedTransactionRead, ReplicatedRequestLedgerRead,
 		ReplicatedExecutionPinRead, ReplicatedRouteGateRead, ReplicatedRouteSettlement,
-		ReplicatedReadBarrier:
+		ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
 		return true
 	default:
 		return false

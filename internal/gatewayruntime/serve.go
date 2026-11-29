@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -285,6 +286,7 @@ func newReplicatedCatalogGateway(
 	guard gateway.ResourceAdmissionGuard,
 	slowThreshold time.Duration,
 	slowObserver gateway.SlowQueryObserver,
+	clock *hlc.Clock,
 	injected ...gateway.ReplicatedRoundTripper,
 ) (*gateway.Executor, *gateway.CatalogHolder, *gateway.ReplicatedCatalogAuthority,
 	*gateway.ReplicatedExecutor, *gateway.AuthenticatedReplicatedClient, error) {
@@ -897,6 +899,7 @@ func newReplicatedCatalogGateway(
 		&gateway.ReplicatedSQLTransport{Executor: replicated}, holder, gateway.Options{
 			Refresh: authority.Refresh, InternalAuthority: internalAuthority,
 			ResourceGuard: guard, SlowQueryThreshold: slowThreshold, SlowQueryObserver: slowObserver,
+			Clock: clock,
 		},
 	)
 	return executor, holder, authority, replicated, replicatedPool, nil

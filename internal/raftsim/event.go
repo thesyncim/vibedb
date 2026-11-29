@@ -31,6 +31,11 @@ const (
 	EventFinishMessages
 	EventFinishReadStates
 	EventFailPersistAmbiguous
+	// EventRequestClosedTimestamp models a leader reading t0 and issuing the
+	// quorum barrier that gates a closed-timestamp emission. The event's
+	// position in the trace is t0: every response recorded before it was
+	// acknowledged before t0.
+	EventRequestClosedTimestamp
 	eventKindLimit
 )
 
@@ -73,7 +78,8 @@ func (e Event) Valid() bool {
 		return e.Peer == 0 && e.Ref != 0
 	case EventSendMessage:
 		return e.Peer == 0 && e.Ref != 0 && e.Value == 0
-	case EventPropose, EventRequestRead, EventServeRead, EventRespondProposal:
+	case EventPropose, EventRequestRead, EventServeRead, EventRespondProposal,
+		EventRequestClosedTimestamp:
 		return e.Peer == 0 && e.Ref != 0 && e.Value == 0
 	case EventRestart:
 		return e.Peer == 0 && e.Ref == 0 && e.Value != 0
@@ -133,6 +139,8 @@ func (k EventKind) String() string {
 		return "finish-read-states"
 	case EventFailPersistAmbiguous:
 		return "fail-persist-ambiguous"
+	case EventRequestClosedTimestamp:
+		return "request-closed-timestamp"
 	default:
 		return fmt.Sprintf("event-kind(%d)", uint8(k))
 	}

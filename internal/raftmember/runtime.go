@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -126,13 +127,41 @@ func (identity RuntimeIdentity) AppliedSourceOwner() AppliedSourceOwner {
 }
 
 // OutboundMessage is borrowed only for the duration of the DriveReady callback.
-// A caller retaining it must clone Message before returning.
+// A caller retaining it must clone Message before returning. Exactly one of
+// Message, Authority, and a present ClosedTimestamp is set.
 type OutboundMessage struct {
-	Group     GroupKey
-	From      uint64
-	To        uint64
-	Message   *pb.Message
-	Authority *raftauthority.Message
+	Group           GroupKey
+	From            uint64
+	To              uint64
+	Message         *pb.Message
+	Authority       *raftauthority.Message
+	ClosedTimestamp ClosedTimestampMessage
+}
+
+// ClosedTimestampMessage is one leader-proved closed-timestamp watermark for
+// its frame's group. It is carried by value so a send or a decode never
+// allocates, and it is never a replicated entry or part of the heartbeat
+// context: a periodic log entry would defeat idle quiescence, and the
+// heartbeat context belongs to etcd's read-only path. The emitting leader read
+// its clock at some t0 >= ClosedTS before a quorum acknowledged it in Term,
+// and the barrier that proved that acknowledgement returned MinimumApplied. A
+// replica that has applied MinimumApplied therefore holds every write
+// acknowledged before ClosedTS. The zero value (Term == 0) means absent.
+type ClosedTimestampMessage struct {
+	Term           uint64
+	ClosedTS       hlc.Timestamp
+	MinimumApplied uint64
+}
+
+// Present reports whether message is carried. A present message always has a
+// nonzero Term; Valid additionally checks every other field.
+func (message ClosedTimestampMessage) Present() bool { return message.Term != 0 }
+
+// Valid reports whether every field is in its canonical nonzero domain. A
+// negative wall time or logical counter is never produced by an hlc.Clock.
+func (message ClosedTimestampMessage) Valid() bool {
+	return message.Term != 0 && message.MinimumApplied != 0 &&
+		message.ClosedTS.WallTime > 0 && message.ClosedTS.Logical >= 0
 }
 
 // ReadyWorkspace is zero-value scratch for one serialized DriveReady lane. A

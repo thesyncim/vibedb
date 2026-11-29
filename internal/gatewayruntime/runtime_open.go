@@ -205,7 +205,8 @@ func (runtime *Runtime) open() error {
 			config.CatalogBootstrapIfMissing, config.CatalogRelation, config.CatalogAttempts,
 			config.CatalogAttemptTimeout, config.TLSHandshakeTimeout, config.MaxShardConnections,
 			config.MaxShardHandshakes, config.CatalogSessionJournal, clientID, retryHome,
-			config.CatalogSessionLease, runtime, admissionGuard, config.SlowQueryThreshold, slowObserver, config.Transport,
+			config.CatalogSessionLease, runtime, admissionGuard, config.SlowQueryThreshold, slowObserver,
+			config.Clock, config.Transport,
 		)
 		if err != nil {
 			return fmt.Errorf("open replicated catalog: %w", err)

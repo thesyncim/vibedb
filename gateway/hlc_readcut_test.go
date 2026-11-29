@@ -211,6 +211,125 @@ func TestExecutorReadStaleClosedTimestampMultiShard(t *testing.T) {
 	}
 }
 
+// TestExecutorReadStaleMintsOneCutForEveryTarget proves ReadStale never
+// carries an empty (unbounded) cut: single and multi-target reads both carry
+// exactly now - Staleness, shared by every target, and a fresher explicit cut
+// is kept.
+func TestExecutorReadStaleMintsOneCutForEveryTarget(t *testing.T) {
+	cluster := newE2ECluster(t)
+	holder := NewCatalogHolder(cluster.snapshot(t, 1))
+	physical := time.Now().UnixNano()
+	gwClock := hlc.NewClock(func() int64 { return physical }, hlc.DefaultMaxOffset)
+	const staleness = 2 * time.Second
+	profiles := DefaultProfiles()
+	for _, class := range []OperationClass{ClassInteractive, ClassBatch} {
+		p := profiles[class]
+		p.ReadPolicy, p.Staleness = shardservice.ReadStale, staleness
+		profiles[class] = p
+	}
+	rec := newRecordingReadCutTransport(cluster.client)
+	exec := NewExecutor(rec, holder, Options{Profiles: profiles, Clock: gwClock})
+	for _, sh := range cluster.shards {
+		sh.server.AdvanceClosedTimestamp(hlc.Timestamp{WallTime: physical})
+	}
+	want := hlc.Timestamp{WallTime: physical - int64(staleness)}
+	checkCuts := func(name string, wantShards int, cut hlc.Timestamp) {
+		t.Helper()
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		if len(rec.cutsByShard) != wantShards {
+			t.Fatalf("%s reached %d shards, want %d", name, len(rec.cutsByShard), wantShards)
+		}
+		for shardID, cuts := range rec.cutsByShard {
+			for index, got := range cuts {
+				if got != cut || rec.policies[shardID][index] != shardservice.ReadStale {
+					t.Fatalf("%s shard %s cut=%v policy=%s, want %v ReadStale", name, shardID, got,
+						rec.policies[shardID][index], cut)
+				}
+			}
+		}
+	}
+
+	key := cluster.shards[0].keys[0]
+	if _, err := exec.Query(t.Context(), Query{
+		SQL:    `SELECT tenant_id, n FROM messages WHERE tenant_id = ?`,
+		Params: []shardservice.Param{shardservice.StringParam(key)}, Class: ClassInteractive,
+	}); err != nil {
+		t.Fatalf("single-target ReadStale = %v", err)
+	}
+	checkCuts("single-target", 1, want)
+
+	rec.reset()
+	res, err := exec.Query(t.Context(), Query{SQL: `SELECT tenant_id, n FROM messages ORDER BY n`, Class: ClassBatch})
+	if err != nil {
+		t.Fatalf("multi-target ReadStale = %v", err)
+	}
+	checkCuts("multi-target", len(cluster.shards), want)
+	if res.ReadCut != want {
+		t.Fatalf("Result.ReadCut = %v, want %v", res.ReadCut, want)
+	}
+
+	// A fresher explicit cut wins; an older one cannot weaken the bound.
+	rec.reset()
+	fresher := hlc.Timestamp{WallTime: physical - int64(time.Second)}
+	if _, err := exec.Query(t.Context(), Query{SQL: `SELECT tenant_id, n FROM messages ORDER BY n`, Class: ClassBatch, ReadCut: fresher}); err != nil {
+		t.Fatal(err)
+	}
+	checkCuts("fresher explicit cut", len(cluster.shards), fresher)
+	rec.reset()
+	if _, err := exec.Query(t.Context(), Query{SQL: `SELECT tenant_id, n FROM messages ORDER BY n`, Class: ClassBatch,
+		ReadCut: hlc.Timestamp{WallTime: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	checkCuts("older explicit cut", len(cluster.shards), want)
+}
+
+func TestProfileReadStalenessValidation(t *testing.T) {
+	if MinReadStaleness != raftservice.DefaultClosedTimestampEmitInterval+hlc.DefaultMaxOffset {
+		t.Fatalf("MinReadStaleness = %v", MinReadStaleness)
+	}
+	stale := Profile{ReadPolicy: shardservice.ReadStale}
+	if got := stale.withDefaults(); got.Staleness != DefaultReadStaleness || got.ValidateReadStaleness() != nil {
+		t.Fatalf("default staleness = %v (%v)", got.Staleness, got.ValidateReadStaleness())
+	}
+	for _, staleness := range []time.Duration{-time.Second, time.Millisecond, MinReadStaleness - 1} {
+		p := stale
+		p.Staleness = staleness
+		if err := p.withDefaults().ValidateReadStaleness(); !errors.Is(err, ErrReadStaleness) {
+			t.Fatalf("staleness %v validation = %v, want ErrReadStaleness", staleness, err)
+		}
+		if _, err := p.withDefaults().staleReadCut(hlc.NewClock(nil, 0), hlc.Timestamp{}); !errors.Is(err, ErrReadStaleness) {
+			t.Fatalf("staleness %v minted a cut: %v", staleness, err)
+		}
+	}
+	p := stale
+	p.Staleness = MinReadStaleness
+	if err := p.ValidateReadStaleness(); err != nil {
+		t.Fatalf("minimum staleness refused: %v", err)
+	}
+	// Other policies never consult the bound.
+	if err := (Profile{ReadPolicy: shardservice.ReadStrong, Staleness: time.Nanosecond}).ValidateReadStaleness(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A too-small configured bound fails closed at routing, before any shard.
+	cluster := newE2ECluster(t)
+	profiles := DefaultProfiles()
+	bad := profiles[ClassBatch]
+	bad.ReadPolicy, bad.Staleness = shardservice.ReadStale, time.Millisecond
+	profiles[ClassBatch] = bad
+	rec := newRecordingReadCutTransport(cluster.client)
+	exec := NewExecutor(rec, NewCatalogHolder(cluster.snapshot(t, 1)), Options{Profiles: profiles})
+	if _, err := exec.Query(t.Context(), Query{SQL: `SELECT tenant_id, n FROM messages ORDER BY n`, Class: ClassBatch}); !errors.Is(err, ErrReadStaleness) {
+		t.Fatalf("too-small staleness query err = %v, want ErrReadStaleness", err)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.cutsByShard) != 0 {
+		t.Fatal("a too-small staleness reached a shard")
+	}
+}
+
 func TestExecutorReadSessionCausalReadYourWrites(t *testing.T) {
 	cluster := newE2ECluster(t)
 	holder := NewCatalogHolder(cluster.snapshot(t, 1))
@@ -302,14 +421,20 @@ func TestExecutorConcurrentScatterReadCutRace(t *testing.T) {
 }
 
 type mockReadStaleRoundTripper struct {
-	route               ReplicatedRoute
-	leaderMember        uint64
-	followerNotLeader   bool
-	unclosedMembers     map[uint64]bool
-	readBehindMembers   map[uint64]bool
-	observedTS          hlc.Timestamp
-	leaderQueryCalls    atomic.Int64
-	followerQueryCalls  atomic.Int64
+	route              ReplicatedRoute
+	leaderMember       uint64
+	followerNotLeader  bool
+	unclosedMembers    map[uint64]bool
+	readBehindMembers  map[uint64]bool
+	observedTS         hlc.Timestamp
+	leaderQueryCalls   atomic.Int64
+	followerQueryCalls atomic.Int64
+	// The fallback's leader barrier and its demand bit, and the policy each
+	// query carried, in arrival order.
+	barrierCalls atomic.Int64
+	demandCalls  atomic.Int64
+	policyMu     sync.Mutex
+	policies     []shardservice.ReadPolicy
 }
 
 func (m *mockReadStaleRoundTripper) stateFor(ep ReplicatedEndpoint) shardservice.ReplicatedMemberState {
@@ -343,6 +468,25 @@ func (m *mockReadStaleRoundTripper) DoReplicated(
 		}, nil
 	}
 	isLeader := ep.Member == m.leaderMember
+	if req.Operation == shardservice.ReplicatedReadBarrier || req.Operation == shardservice.ReplicatedReadBarrierStaleDemand {
+		m.barrierCalls.Add(1)
+		if req.Operation == shardservice.ReplicatedReadBarrierStaleDemand {
+			m.demandCalls.Add(1)
+		}
+		if !isLeader {
+			return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedNotLeader, HasState: true, State: st}, nil
+		}
+		return &shardservice.ReplicatedResponse{
+			Kind: shardservice.ReplicatedReadBarrierResult, HasState: true, State: st, ReadApplied: st.Commit,
+		}, nil
+	}
+	policy := shardservice.ReadStale
+	if decoded, err := shardservice.DecodeRequest(bytes.NewReader(req.Query)); err == nil {
+		policy = decoded.ReadPolicy
+	}
+	m.policyMu.Lock()
+	m.policies = append(m.policies, policy)
+	m.policyMu.Unlock()
 	if isLeader {
 		m.leaderQueryCalls.Add(1)
 	} else {
@@ -363,7 +507,9 @@ func (m *mockReadStaleRoundTripper) DoReplicated(
 			State:    st,
 		}, nil
 	}
-	if m.unclosedMembers[ep.Member] {
+	// Only a closed-timestamp read can be refused as not closed; the
+	// fallback's applied-floor and leader legs never consult the watermark.
+	if m.unclosedMembers[ep.Member] && policy == shardservice.ReadStale {
 		errResp := shardservice.NewErrorResponse(shardservice.ErrorReadCutNotClosed, shardservice.ErrReadCutNotClosed.Error())
 		var buf bytes.Buffer
 		if err := shardservice.EncodeResponse(&buf, errResp); err != nil {
@@ -542,7 +688,11 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		}
 	})
 
-	t.Run("AllFollowersLaggingFallsBackToLeader", func(t *testing.T) {
+	// The last follower candidate has not closed the cut: the read is re-run
+	// through the two-leg path whose barrier carries the stale-read demand,
+	// and an applied-floor follower serves it. The request shell keeps the
+	// caller's policy afterwards.
+	t.Run("AllFollowersUnclosedFallBackThroughDemandBarrier", func(t *testing.T) {
 		rt := &mockReadStaleRoundTripper{
 			route:           route,
 			leaderMember:    1,
@@ -555,35 +705,69 @@ func TestReplicatedExecutorReadStaleFollowerRoutingAndLeaderFallback(t *testing.
 		}
 		resp, _, err := re.QuerySQLDirect(t.Context(), route, req, nil)
 		if err != nil {
-			t.Fatalf("QuerySQLDirect(ReadStale all followers lagging) = %v", err)
+			t.Fatalf("QuerySQLDirect(ReadStale all followers unclosed) = %v", err)
 		}
 		if !resp.ObservedTimestamp().Equal(ts) {
 			t.Fatalf("ObservedTimestamp = %v, want %v", resp.ObservedTimestamp(), ts)
 		}
-		if rt.followerQueryCalls.Load() != 2 || rt.leaderQueryCalls.Load() != 1 {
-			t.Fatalf("calls: follower=%d leader=%d, want 2/1",
-				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
+		if rt.demandCalls.Load() != 1 || rt.barrierCalls.Load() != 1 || rt.leaderQueryCalls.Load() != 0 {
+			t.Fatalf("fallback barrier=%d demand=%d leader queries=%d, want 1/1/0",
+				rt.barrierCalls.Load(), rt.demandCalls.Load(), rt.leaderQueryCalls.Load())
+		}
+		if got := rt.policies; len(got) != 3 || got[0] != shardservice.ReadStale || got[1] != shardservice.ReadStale ||
+			got[2] != shardservice.ReadFollower {
+			t.Fatalf("policies = %v, want two stale attempts then one applied-floor leg", got)
+		}
+		if req.ReadPolicy != shardservice.ReadStale || req.ReadAppliedFloor != 0 {
+			t.Fatalf("fallback leaked policy=%s floor=%d into the caller's request", req.ReadPolicy, req.ReadAppliedFloor)
 		}
 	})
 
-	t.Run("AllReplicasUnclosedFailsClosed", func(t *testing.T) {
+	// A not-closed answer from the leader replica itself (reached after the
+	// follower refused leadership) is never surfaced either.
+	t.Run("LeaderReplicaUnclosedNeverSurfacesNotClosed", func(t *testing.T) {
 		rt := &mockReadStaleRoundTripper{
-			route:           route,
-			leaderMember:    1,
-			unclosedMembers: map[uint64]bool{1: true, 2: true, 3: true},
-			observedTS:      ts,
+			route:             route,
+			leaderMember:      1,
+			followerNotLeader: true,
+			unclosedMembers:   map[uint64]bool{1: true, 2: true, 3: true},
+			observedTS:        ts,
 		}
 		re, err := NewReplicatedExecutor(rt, 3, time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, err = re.QuerySQLDirect(t.Context(), route, req, nil)
-		if !errors.Is(err, ErrReadCutNotClosed) {
-			t.Fatalf("QuerySQLDirect(all unclosed) err = %v, want ErrReadCutNotClosed", err)
+		if _, _, err := re.QuerySQLDirect(t.Context(), route, req, nil); err != nil {
+			t.Fatalf("QuerySQLDirect(leader unclosed) = %v, want a leader-served result", err)
 		}
-		if rt.followerQueryCalls.Load() != 2 || rt.leaderQueryCalls.Load() != 1 {
-			t.Fatalf("calls: follower=%d leader=%d, want 2/1",
-				rt.followerQueryCalls.Load(), rt.leaderQueryCalls.Load())
+		if rt.demandCalls.Load() != 1 {
+			t.Fatalf("demand barriers = %d, want 1", rt.demandCalls.Load())
+		}
+		rt.policyMu.Lock()
+		last := rt.policies[len(rt.policies)-1]
+		rt.policyMu.Unlock()
+		if last != shardservice.ReadStrong {
+			t.Fatalf("final leg policy = %s, want the leader's linearizable read", last)
+		}
+	})
+
+	// Follower lag on the last attempt falls back the same way.
+	t.Run("AllFollowersReadBehindFallBack", func(t *testing.T) {
+		rt := &mockReadStaleRoundTripper{
+			route:             route,
+			leaderMember:      1,
+			readBehindMembers: map[uint64]bool{2: true, 3: true},
+			observedTS:        ts,
+		}
+		re, err := NewReplicatedExecutor(rt, 2, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := re.QuerySQLDirect(t.Context(), route, req, nil); err != nil {
+			t.Fatalf("QuerySQLDirect(all read-behind) = %v", err)
+		}
+		if rt.demandCalls.Load() != 1 || rt.leaderQueryCalls.Load() != 1 {
+			t.Fatalf("demand=%d leader=%d, want 1/1", rt.demandCalls.Load(), rt.leaderQueryCalls.Load())
 		}
 	})
 }

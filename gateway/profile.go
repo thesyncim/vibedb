@@ -1,11 +1,29 @@
 package gateway
 
 import (
+	"errors"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/shardservice"
 )
+
+const (
+	// DefaultReadStaleness is the staleness bound a ReadStale profile carries
+	// when it names none.
+	DefaultReadStaleness = 3 * time.Second
+	// MinReadStaleness is the smallest servable ReadStale bound: an active
+	// group closes at most one emission interval behind its leader's clock,
+	// and the leader's clock may run up to the maximum offset ahead of this
+	// gateway's. A smaller bound could never be served without the leader.
+	MinReadStaleness = raftservice.DefaultClosedTimestampEmitInterval + hlc.DefaultMaxOffset
+)
+
+// ErrReadStaleness reports a ReadStale profile whose staleness bound is below
+// MinReadStaleness, or whose cut cannot be represented.
+var ErrReadStaleness = errors.New("gateway: ReadStale staleness is below the servable minimum")
 
 // The operational profiles that layer a workload class over the core
 // distribution.RouteAdmission contract. The router itself carries no workload
@@ -58,6 +76,15 @@ type Profile struct {
 	// Writes, and every read issued on behalf
 	// of a write, use mutationReadPolicy instead.
 	ReadPolicy shardservice.ReadPolicy
+	// Staleness bounds a ReadStale read: the gateway mints one cut
+	// T = now - Staleness shared by every target of the read, and a replica
+	// serves its applied state once its closed timestamp has reached T. The
+	// result is at least as fresh as T, within Staleness plus the maximum
+	// clock offset; it is not a snapshot at T, and the targets of a multi-group
+	// read are independent per-group cuts. Zero selects DefaultReadStaleness;
+	// a nonzero value below MinReadStaleness is refused. Other policies ignore
+	// it.
+	Staleness time.Duration
 
 	// MaxConcurrency caps concurrent in-flight shard requests during a scatter.
 	MaxConcurrency int
@@ -149,7 +176,38 @@ func (p Profile) withDefaults() Profile {
 	if p.PerShardDeadline <= 0 {
 		p.PerShardDeadline = defaultPerShardDeadline
 	}
+	if p.Staleness == 0 {
+		p.Staleness = DefaultReadStaleness
+	}
 	return p
+}
+
+// ValidateReadStaleness refuses a ReadStale profile whose bound could never
+// be served from a follower. NewExecutor applies defaults first, so only an
+// explicitly configured too-small (or negative) bound fails.
+func (p Profile) ValidateReadStaleness() error {
+	if p.ReadPolicy == shardservice.ReadStale && p.Staleness < MinReadStaleness {
+		return ErrReadStaleness
+	}
+	return nil
+}
+
+// staleReadCut mints the one ReadStale cut shared by every target of a read:
+// now - Staleness, raised to an explicit caller cut that is fresher, so a
+// session's causal cut is never weakened.
+func (p Profile) staleReadCut(clock *hlc.Clock, requested hlc.Timestamp) (hlc.Timestamp, error) {
+	if err := p.ValidateReadStaleness(); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	now := clock.Now()
+	if now.WallTime <= int64(p.Staleness) {
+		return hlc.Timestamp{}, ErrReadStaleness
+	}
+	cut := hlc.Timestamp{WallTime: now.WallTime - int64(p.Staleness)}
+	if cut.Less(requested) {
+		cut = requested
+	}
+	return cut, nil
 }
 
 // DefaultProfiles returns the built-in profile for every operational class:
