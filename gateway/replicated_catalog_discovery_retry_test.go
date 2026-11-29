@@ -260,10 +260,11 @@ func TestCatalogDiscoveryReopensExpiredPooledConnections(t *testing.T) {
 			defer servers.Done()
 			defer peer.Close()
 			for {
-				if _, err := shardservice.DecodeReplicatedRequest(peer); err != nil {
+				streamID, _, err := shardservice.DecodeReplicatedMuxRequest(peer)
+				if err != nil {
 					return
 				}
-				if err := shardservice.EncodeReplicatedResponse(peer, &shardservice.ReplicatedResponse{
+				if err := shardservice.EncodeReplicatedMuxResponse(peer, streamID, &shardservice.ReplicatedResponse{
 					Kind: shardservice.ReplicatedHandshake, HasState: true, State: states[address],
 				}); err != nil {
 					return
@@ -298,7 +299,7 @@ func TestCatalogDiscoveryReopensExpiredPooledConnections(t *testing.T) {
 	if _, err := executor.catalogOperationalRoute(ctx, route, nil); err != nil {
 		t.Fatalf("catalog did not reopen expired pooled connections: %v", err)
 	}
-	if stats := client.Stats(); stats.Poisoned < ServingReplicaCount || stats.Dials <= ServingReplicaCount ||
+	if stats := client.Stats(); stats.Poisoned == 0 || stats.Dials <= ServingReplicaCount ||
 		stats.Connections != stats.Idle || stats.Handshakes != 0 || stats.Waiters != 0 {
 		t.Fatalf("catalog recovery did not discard expired streams and release checkouts: %+v", stats)
 	}

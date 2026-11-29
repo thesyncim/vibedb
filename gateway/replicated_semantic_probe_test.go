@@ -47,7 +47,7 @@ func newSemanticProbeClient(t *testing.T, local bool, route ReplicatedRoute, end
 		remote, _ := testPooledClient(t, endpoint, func(connection net.Conn) {
 			defer connection.Close()
 			for {
-				request, err := shardservice.DecodeReplicatedRequest(connection)
+				streamID, request, err := shardservice.DecodeReplicatedMuxRequest(connection)
 				if err != nil {
 					return
 				}
@@ -60,7 +60,7 @@ func newSemanticProbeClient(t *testing.T, local bool, route ReplicatedRoute, end
 				if request.Authority != actor {
 					response = shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalUnauthorized}
 				}
-				if err := shardservice.EncodeReplicatedResponse(connection, &response); err != nil {
+				if err := shardservice.EncodeReplicatedMuxResponse(connection, streamID, &response); err != nil {
 					return
 				}
 			}

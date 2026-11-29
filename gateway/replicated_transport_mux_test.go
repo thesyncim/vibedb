@@ -215,7 +215,6 @@ func TestAuthenticatedReplicatedClientMultiplexedZeroHOLBlockingAndSingleConn(t 
 		MaxWaiters:               16,
 		MaxIdleAge:               time.Minute,
 		MaxLifetime:              time.Hour,
-		Multiplexed:              true,
 		MaxInFlightPerConnection: 128,
 	})
 	if err != nil {
@@ -317,7 +316,6 @@ func TestAuthenticatedReplicatedClientMultiplexedConnectionDropRecovery(t *testi
 		MaxWaiters:               16,
 		MaxIdleAge:               time.Minute,
 		MaxLifetime:              time.Hour,
-		Multiplexed:              true,
 		MaxInFlightPerConnection: 64,
 	})
 	if err != nil {
@@ -386,7 +384,6 @@ func TestAuthenticatedReplicatedClientMultiplexedDialContentionRespectsContext(t
 		MaxWaiters:               16,
 		MaxIdleAge:               time.Minute,
 		MaxLifetime:              time.Hour,
-		Multiplexed:              true,
 		MaxInFlightPerConnection: 64,
 	})
 	if err != nil {
@@ -504,7 +501,6 @@ func TestAuthenticatedReplicatedClientMultiplexedIdleEvictionAcrossEndpoints(t *
 		MaxWaiters:               16,
 		MaxIdleAge:               time.Minute,
 		MaxLifetime:              time.Hour,
-		Multiplexed:              true,
 		MaxInFlightPerConnection: 64,
 	})
 	if err != nil {
@@ -571,7 +567,6 @@ func TestAuthenticatedReplicatedClientMultiplexedMaxLifetimeDoesNotKillInFlight(
 		MaxWaiters:               16,
 		MaxIdleAge:               40 * time.Millisecond,
 		MaxLifetime:              50 * time.Millisecond,
-		Multiplexed:              true,
 		MaxInFlightPerConnection: 64,
 	})
 	if err != nil {
@@ -605,7 +600,7 @@ func TestAuthenticatedReplicatedClientMultiplexedMaxLifetimeDoesNotKillInFlight(
 	}
 }
 
-func BenchmarkAuthenticatedReplicatedClientLegacyVsMux(b *testing.B) {
+func BenchmarkAuthenticatedReplicatedClientMux(b *testing.B) {
 	state := gatewayMuxTestServingState(7, [16]byte{9})
 	owner := &gatewayMuxTestOwner{state: state}
 	endpoint, clientProfile, _, userNode, cleanup := startGatewayMuxTLSServer(b, owner)
@@ -617,13 +612,11 @@ func BenchmarkAuthenticatedReplicatedClientLegacyVsMux(b *testing.B) {
 	cases := []struct {
 		name               string
 		maxPerEndpoint     int
-		multiplexed        bool
 		disableRouteHandle bool
 	}{
-		{"legacy_pool_1conn", 1, false, false},
-		{"legacy_pool_8conn", 8, false, false},
-		{"mux_1conn_no_route_handle", 1, true, true},
-		{"mux_1conn_route_handle", 1, true, false},
+		{"mux_1conn_no_route_handle", 1, true},
+		{"mux_1conn_route_handle", 1, false},
+		{"mux_4conn_route_handle", 4, false},
 	}
 
 	for _, tc := range cases {
@@ -646,7 +639,6 @@ func BenchmarkAuthenticatedReplicatedClientLegacyVsMux(b *testing.B) {
 				MaxWaiters:               256,
 				MaxIdleAge:               time.Minute,
 				MaxLifetime:              time.Hour,
-				Multiplexed:              tc.multiplexed,
 				MaxInFlightPerConnection: 256,
 				DisableRouteHandle:       tc.disableRouteHandle,
 			})
@@ -698,4 +690,146 @@ func (c *benchCountingConn) Write(p []byte) (int, error) {
 		c.w.Add(int64(n))
 	}
 	return n, err
+}
+
+func TestAuthenticatedReplicatedClientWakesDataWaiterWhenDataInFlightDropsWhileControlActive(t *testing.T) {
+	client, _ := testCapacityClient(t, 2, 1)
+	client.maxPerEndpoint = 1
+	client.maxIdlePerEndpoint = 1
+	client.maxWaiters = 4
+	client.waiterReserve = 1
+
+	epA := testCapacityEndpoint(1)
+	epB := testCapacityEndpoint(2)
+
+	// Control holds a connection on epA, and data shares that same connection
+	// (dataActiveConns = 1 == dataLimit).
+	ctrlMC, err := client.acquireMuxConn(context.Background(), epA, true)
+	if err != nil {
+		t.Fatalf("acquire control on epA: %v", err)
+	}
+	dataMC, err := client.acquireMuxConn(context.Background(), epA, false)
+	if err != nil {
+		t.Fatalf("acquire data on epA: %v", err)
+	}
+	if ctrlMC != dataMC {
+		t.Fatalf("expected data to share control mux conn on epA")
+	}
+
+	// Second data request for epB must block in the waiter queue because
+	// dataActiveConns == 1 == maxConnections - controlReserve.
+	waiterDone := make(chan error, 1)
+	waiterMC := make(chan *pooledMuxReplicatedConn, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		mc, acquireErr := client.acquireMuxConn(ctx, epB, false)
+		waiterMC <- mc
+		waiterDone <- acquireErr
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for client.Stats().Waiters != 1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := client.Stats().Waiters; got != 1 {
+		t.Fatalf("waiters = %d, want 1", got)
+	}
+
+	// Releasing data on epA drops dataInFlight 1->0 (and dataActiveConns 1->0)
+	// while ctrlMC is STILL in-flight (remaining == 1). The waiter on epB must
+	// wake immediately without waiting for ctrlMC to finish.
+	client.releaseMuxConn(dataMC, false, false)
+
+	select {
+	case err := <-waiterDone:
+		if err != nil {
+			t.Fatalf("epB data waiter failed after epA data release: %v", err)
+		}
+		client.releaseMuxConn(<-waiterMC, false, false)
+	case <-time.After(time.Second):
+		t.Fatalf("epB data waiter deadlocked when dataInFlight dropped to 0 while control remained active")
+	}
+
+	client.releaseMuxConn(ctrlMC, true, false)
+}
+
+func TestAuthenticatedReplicatedClientCloseClosesDrainingConnections(t *testing.T) {
+	client, _ := testCapacityClient(t, 3, 1)
+	client.maxPerEndpoint = 2
+	client.maxIdlePerEndpoint = 2
+	client.maxLifetime = 5 * time.Millisecond
+
+	ep := testCapacityEndpoint(10)
+	mc1, err := client.acquireMuxConn(context.Background(), ep, false)
+	if err != nil {
+		t.Fatalf("acquire mc1: %v", err)
+	}
+
+	// Wait past maxLifetime so a second acquire marks mc1 as draining while
+	// mc1 still has inFlight == 1.
+	time.Sleep(15 * time.Millisecond)
+	mc2, err := client.acquireMuxConn(context.Background(), ep, false)
+	if err != nil {
+		t.Fatalf("acquire mc2: %v", err)
+	}
+	if mc2 == mc1 {
+		t.Fatalf("expected fresh connection after mc1 exceeded maxLifetime")
+	}
+	if !mc1.draining.Load() {
+		t.Fatalf("expected mc1 to be marked draining")
+	}
+
+	// Close() must immediately close both mc2 AND the draining mc1.
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !mc1.mux.Closed() {
+		t.Fatalf("expected Close() to close draining connection mc1")
+	}
+	if got := client.Stats().Connections; got != 0 {
+		t.Fatalf("Stats().Connections after Close() = %d, want 0", got)
+	}
+	client.releaseMuxConn(mc1, false, false)
+	client.releaseMuxConn(mc2, false, false)
+}
+
+func TestAuthenticatedReplicatedClientEnforcesMaxIdlePerEndpoint(t *testing.T) {
+	// Case 1: MaxIdlePerEndpoint == 0 must retire connection immediately on idle.
+	client0, _ := testCapacityClient(t, 4, 1)
+	client0.maxPerEndpoint = 2
+	client0.maxIdlePerEndpoint = 0
+
+	ep := testCapacityEndpoint(20)
+	mc, err := client0.acquireMuxConn(context.Background(), ep, false)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	client0.releaseMuxConn(mc, false, false)
+	if stats := client0.Stats(); stats.Connections != 0 || stats.Idle != 0 {
+		t.Fatalf("MaxIdlePerEndpoint=0 stats = %+v, want 0 connections and 0 idle", stats)
+	}
+
+	// Case 2: MaxIdlePerEndpoint == 1 with 2 active conns trims down to 1 idle.
+	client1, _ := testCapacityClient(t, 4, 1)
+	client1.maxPerEndpoint = 2
+	client1.maxIdlePerEndpoint = 1
+	client1.maxInFlightPerConn = 1
+
+	mc1, err := client1.acquireMuxConn(context.Background(), ep, false)
+	if err != nil {
+		t.Fatalf("acquire mc1: %v", err)
+	}
+	mc2, err := client1.acquireMuxConn(context.Background(), ep, false)
+	if err != nil {
+		t.Fatalf("acquire mc2: %v", err)
+	}
+	if mc1 == mc2 {
+		t.Fatalf("expected 2 distinct connections when maxInFlightPerConn=1")
+	}
+	client1.releaseMuxConn(mc1, false, false)
+	client1.releaseMuxConn(mc2, false, false)
+	if stats := client1.Stats(); stats.Connections != 1 || stats.Idle != 1 {
+		t.Fatalf("MaxIdlePerEndpoint=1 stats = %+v, want 1 connection and 1 idle", stats)
+	}
 }

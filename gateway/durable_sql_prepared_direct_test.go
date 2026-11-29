@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -311,6 +316,7 @@ func TestRetryableDirectOutcomeRecoveryRetriesUnknownUntilStructural(t *testing.
 		want bool
 	}{
 		{"unknown stale fence", errors.Join(raftservice.ErrOutcomeUnknown, raftservice.ErrServingFence), true},
+		{"unknown observed command differs", errors.Join(raftservice.ErrOutcomeUnknown, ErrReplicatedRoute, raftservice.ErrServingFence), true},
 		{"unknown no leader", errors.Join(raftservice.ErrOutcomeUnknown, ErrReplicatedLeader), true},
 		{"admitted unknown lost again", errors.Join(raftservice.ErrOutcomeUnknown, raftservice.ErrOutcomeUnknown), true},
 		{"unknown invalid route", errors.Join(raftservice.ErrOutcomeUnknown, ErrReplicatedRoute), false},
@@ -451,5 +457,210 @@ func TestDurableSQLPreparedUpdateRequiresExactPreimageGuard(t *testing.T) {
 	plan, err := executor.PrepareDirect(t.Context(), key, tenant, query)
 	if plan != nil || !errors.Is(err, ErrDurableSQLDirectIneligible) || !errors.Is(err, ErrDurableSQLNotAdmitted) || reader.reads != 2 {
 		t.Fatalf("missing preimage plan=%+v reads=%d err=%v", plan, reader.reads, err)
+	}
+}
+
+type observedCommandDiffersDirectClient struct {
+	t            testing.TB
+	mu           sync.Mutex
+	replicaFence raftservice.CommandFence
+	probes       int
+	proposals    int
+}
+
+func (c *observedCommandDiffersDirectClient) ProbeReplicated(
+	_ context.Context,
+	route ReplicatedRoute,
+	endpoint ReplicatedEndpoint,
+	_ serviceauthz.Capability,
+) (*shardservice.ReplicatedResponse, error) {
+	c.mu.Lock()
+	fence := c.replicaFence
+	c.probes++
+	c.mu.Unlock()
+	resp := &shardservice.ReplicatedResponse{
+		Kind:     shardservice.ReplicatedHandshake,
+		HasState: true,
+		State: shardservice.ReplicatedMemberState{
+			Fence: shardservice.ReplicatedFence{
+				Group:                route.Group,
+				AllocationGeneration: route.AllocationGeneration,
+				Command:              fence,
+				MemberID:             endpoint.Member,
+				StoreID:              endpoint.StoreID,
+				NodeIncarnation:      endpoint.NodeIncarnation,
+				Term:                 7,
+			},
+			LeaderID: endpoint.Member,
+			Commit:   10,
+			Applied:  10,
+		},
+	}
+	if _, err := bindReplicatedObservation(route, endpoint, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (c *observedCommandDiffersDirectClient) DoReplicated(
+	_ context.Context,
+	endpoint ReplicatedEndpoint,
+	request *shardservice.ReplicatedRequest,
+) (*shardservice.ReplicatedResponse, error) {
+	c.mu.Lock()
+	fence := c.replicaFence
+	c.mu.Unlock()
+	if request.Operation == shardservice.ReplicatedProbe {
+		c.mu.Lock()
+		c.probes++
+		c.mu.Unlock()
+		return &shardservice.ReplicatedResponse{
+			Kind:     shardservice.ReplicatedHandshake,
+			HasState: true,
+			State: shardservice.ReplicatedMemberState{
+				Fence: shardservice.ReplicatedFence{
+					Group:                request.Fence.Group,
+					AllocationGeneration: request.Fence.AllocationGeneration,
+					Command:              fence,
+					MemberID:             endpoint.Member,
+					StoreID:              endpoint.StoreID,
+					NodeIncarnation:      endpoint.NodeIncarnation,
+					Term:                 7,
+				},
+				LeaderID: endpoint.Member,
+				Commit:   10,
+				Applied:  10,
+			},
+		}, nil
+	}
+	c.mu.Lock()
+	c.proposals++
+	c.mu.Unlock()
+	view, err := replication.OpenCommand(request.Command)
+	if err != nil {
+		return nil, err
+	}
+	control, err := distributedtxn.OpenReplicatedCommand(view.TransactionBytes())
+	if err != nil {
+		return nil, err
+	}
+	var result [24]byte
+	result[0] = byte(distributedtxn.ReplicatedRoleTarget)
+	result[1] = byte(distributedtxn.ReplicatedApplySingleTarget)
+	result[2] = 3
+	binary.LittleEndian.PutUint64(result[8:16], control.ExpectedRevision)
+	binary.LittleEndian.PutUint64(result[16:24], 1)
+	compView := appendNativeTransactionCompletion(
+		c.t, view, replicatedstate.ResultApplied, result[:],
+	)
+	completion := bytes.Clone(compView.Bytes())
+	return &shardservice.ReplicatedResponse{
+		Kind:          shardservice.ReplicatedCompletion,
+		HasState:      true,
+		RequestDigest: replicatedRequestDigest(request.Command),
+		Outcome: raftserve.Outcome{
+			Code:                      raftserve.OutcomeCompletion,
+			AppliedIndex:              11,
+			CompletionAppliedSequence: compView.AppliedSequence,
+			CompletionBytes:           len(completion),
+		},
+		Completion: completion,
+		State: shardservice.ReplicatedMemberState{
+			Fence:    request.Fence,
+			LeaderID: endpoint.Member,
+			Commit:   11,
+			Applied:  11,
+		},
+	}, nil
+}
+
+func TestDurableSQLDirectRecoveryRetriesObservedCommandDiffersDuringEvacuation(t *testing.T) {
+	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
+	oldSnapshot, err := NewSnapshotWithReplicatedTableMetadata(
+		config, endpoints, 1, nil, nil, []ReplicatedShardDescriptor{descriptor},
+		[]ReplicatedTableProfile{profile},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedConfig := cloneConfig(config)
+	shard, ok := updatedConfig.Manifests[0].ShardInfo(0)
+	if !ok {
+		t.Fatal("test manifest has no shard")
+	}
+	shard.Epoch++
+	updatedManifest, err := distribution.NewManifest(
+		updatedConfig.Manifests[0].Distribution(), updatedConfig.Manifests[0].Version()+1,
+		[]distribution.Shard{shard},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedConfig.Manifests[0] = updatedManifest
+	updatedDescriptor := descriptor
+	updatedDescriptor.Command.OwnershipEpoch++
+	updatedDescriptor.Command.RoutingVersion++
+	updatedDescriptor.Command.RouteGeneration++
+	updatedSnap, err := NewSnapshotWithReplicatedTableMetadata(
+		updatedConfig, endpoints, 2, nil, nil, []ReplicatedShardDescriptor{updatedDescriptor},
+		[]ReplicatedTableProfile{profile},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var refreshes atomic.Int32
+	planner := NewExecutor(nil, NewCatalogHolder(oldSnapshot), Options{
+		Refresh: func(_ context.Context, _ uint64) (*Snapshot, error) {
+			if refreshes.Add(1) == 1 {
+				// First refresh still lags behind the replica's new CommandFence.
+				return nil, ErrStaleGeneration
+			}
+			// Second refresh publishes the advanced OwnershipEpoch.
+			return updatedSnap, nil
+		},
+	})
+	queries := []Query{{SQL: `INSERT INTO messages (id,n) VALUES ('evac-row',1)`, Class: ClassInteractive}}
+	targets, handled, err := planner.planReplicatedSQLTransactionWithData(
+		t.Context(), oldSnapshot, queries, planner.profileFor(ClassInteractive), nil,
+	)
+	if err != nil || !handled || len(targets) != 1 {
+		t.Fatalf("plan=%+v handled=%v err=%v", targets, handled, err)
+	}
+
+	// Simulate node evacuation / cycle-1 decommission: the replica has already
+	// installed OwnershipEpoch+1 before the gateway's catalog catches up.
+	client := &observedCommandDiffersDirectClient{t: t, replicaFence: updatedDescriptor.Command}
+	data, err := NewReplicatedExecutor(client, 1, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := &DurableSQLRequestExecutor{planner: planner, data: data, singleFast: true}
+	tenant := []byte("direct-evac-recovery")
+	key := requestledger.RequestKey{
+		Scope: requestledger.ScopeAuthenticated, Principal: requestledger.PrincipalID{0x71},
+		Request: requestledger.RequestID{0x72}, TenantDigest: requestledger.Digest(sha256.Sum256(tenant)),
+		IssuerEpoch: 1, IssuerLane: requestledger.IssuerLane{0x73}, IssuerSequence: 1,
+	}
+	digest := replicatedSQLTransactionRequestDigest(queries)
+	request := ReplicatedDirectMutation{
+		Key: key, RequestDigest: replication.Digest(digest), Tenant: tenant, Target: targets[0],
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, err = serviceauthz.WithAuthority(ctx, serviceauthz.Authority{Node: [16]byte{7}, Generation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen, recovered, direct, err := executor.retryDirectOutcome(ctx, request, oldSnapshot.Generation())
+	if err != nil {
+		t.Fatalf("retryDirectOutcome failed on observed command differs: %v (refreshes=%d probes=%d proposals=%d)",
+			err, refreshes.Load(), client.probes, client.proposals)
+	}
+	if !direct.Committed || direct.AffectedRows != 1 || gen != updatedSnap.Generation() ||
+		recovered.Target.Route.Command != updatedDescriptor.Command || refreshes.Load() < 2 || client.proposals != 1 {
+		t.Fatalf("unexpected recovery result: gen=%d direct=%+v refreshes=%d proposals=%d",
+			gen, direct, refreshes.Load(), client.proposals)
 	}
 }

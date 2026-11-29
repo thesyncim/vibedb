@@ -45,30 +45,30 @@ func (client *AuthenticatedReplicatedClient) probeReplicatedBound(
 	if !validReplicatedRoute(route) || !validAuthenticatedEndpoint(endpoint) {
 		return nil, ErrReplicatedRoute
 	}
-	connection, err := client.acquireClass(ctx, endpoint, replicatedCapabilityUsesControlReserve(capability))
-	if err != nil {
-		return nil, err
-	}
 	request := &shardservice.ReplicatedRequest{
 		Operation: shardservice.ReplicatedProbe, Authority: authority, Capability: capability,
 		Fence: shardservice.ReplicatedFence{Group: route.Group, AllocationGeneration: route.AllocationGeneration,
 			Command: route.Command},
 	}
 	if err := attachFrontendContinuation(ctx, request); err != nil {
-		client.release(connection, false)
 		return nil, err
 	}
-	response, err := connection.encoder.RoundTripReplicated(ctx, connection.conn, request)
-	healthy := err == nil && context.Cause(ctx) == nil
+	control := replicatedCapabilityUsesControlReserve(capability)
+	mc, err := client.acquireMuxConn(ctx, endpoint, control)
+	if err != nil {
+		return nil, err
+	}
+	response, err := mc.mux.RoundTrip(ctx, request)
+	poison := false
 	if err == nil && !validReplicatedUnauthorizedWithoutState(response) {
 		if catalog && response != nil && catalogCommandProgression(route.Command, response.State.Fence.Command) {
 			route.Command = response.State.Fence.Command
 		}
 		if _, err = bindReplicatedObservation(route, endpoint, response); err != nil {
-			healthy = false
+			poison = true
 		}
 	}
-	client.release(connection, healthy)
+	client.releaseMuxConn(mc, control, poison)
 	if err != nil {
 		return nil, err
 	}
