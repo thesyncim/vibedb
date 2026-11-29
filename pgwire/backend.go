@@ -88,6 +88,33 @@ type BackendSessionParameterPreparer interface {
 	) (BackendStatement, error)
 }
 
+// ReadPolicy is the consistency contract a session's read-only statements
+// carry, selected by the vibedb.read_policy run-time parameter. The zero value
+// is ReadPolicyStrong.
+type ReadPolicy uint8
+
+const (
+	// ReadPolicyStrong serves reads from the leader. Every backend provides it.
+	ReadPolicyStrong ReadPolicy = iota
+	// ReadPolicyFollower serves linearizable reads from a follower at an
+	// applied floor the leader certifies per read.
+	ReadPolicyFollower
+)
+
+// BackendSessionReadPolicySetter is the optional capability to serve read-only
+// statements under a policy other than ReadPolicyStrong. pgwire calls it only
+// when the effective policy changes: with the session's vibedb.read_policy
+// outside an explicit transaction block, and with ReadPolicyStrong for the
+// duration of one, so an implementation applies the policy it was last given
+// to its standalone reads and never to writes or the reads a write issues.
+// It must refuse a policy it would ignore or could never serve, and must
+// always accept ReadPolicyStrong. A backend without this interface accepts
+// only strong: pgwire refuses any other value with 0A000 rather than let a
+// client believe its reads moved when they did not.
+type BackendSessionReadPolicySetter interface {
+	SetReadPolicy(ReadPolicy) error
+}
+
 // BackendStatement retains one parsed statement and its parameter/output
 // contract. QueryInto borrows caller-owned cursor storage to avoid allocating a
 // handle per execution. Rows and cells remain borrowed until that cursor closes.

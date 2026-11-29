@@ -48,6 +48,10 @@ type followerReadTestTransport struct {
 	barrierGroups      []raftmember.GroupKey
 	routes             map[raftmember.GroupKey]ReplicatedRoute
 	queries            []followerReadQuery
+	// value, when set, is the JSON cell every replica answers, so callers
+	// can compare rows across policies and identify the serving leg only
+	// through queries.
+	value string
 }
 
 func (c *followerReadTestTransport) state(member uint64, applied uint64) shardservice.ReplicatedMemberState {
@@ -151,6 +155,9 @@ func (c *followerReadTestTransport) DoReplicated(ctx context.Context, endpoint R
 			return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedNotLeader, HasState: true, State: state}, nil
 		}
 		value, applied = `"follower"`, inner.ReadAppliedFloor
+	}
+	if c.value != "" {
+		value = c.value
 	}
 	state := c.state(member, applied)
 	state.Fence.Term = req.Fence.Term
@@ -352,7 +359,10 @@ func followerProfiles() map[OperationClass]Profile {
 	return profiles
 }
 
-func TestExecutorReadFollowerProfileThroughQuery(t *testing.T) {
+// newTwoGroupFollowerReadExecutor routes messages across two RF3 groups served
+// by one followerReadTestTransport.
+func newTwoGroupFollowerReadExecutor(t testing.TB, profiles map[OperationClass]Profile) (*Executor, *Snapshot, *followerReadTestTransport) {
+	t.Helper()
 	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
 	boundary := distribution.KeyspacePoint{0x80}
 	manifest, err := distribution.NewManifest("data", 3, []distribution.Shard{
@@ -385,7 +395,12 @@ func TestExecutorReadFollowerProfileThroughQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	executor := NewExecutor(&ReplicatedSQLTransport{Executor: native}, NewCatalogHolder(snapshot),
-		Options{Profiles: followerProfiles()})
+		Options{Profiles: profiles})
+	return executor, snapshot, client
+}
+
+func TestExecutorReadFollowerProfileThroughQuery(t *testing.T) {
+	executor, snapshot, client := newTwoGroupFollowerReadExecutor(t, followerProfiles())
 	ctx := followerReadContext(t)
 
 	for _, test := range []struct {

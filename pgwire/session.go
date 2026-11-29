@@ -130,6 +130,12 @@ type session struct {
 	transactionIsolation sqldriver.IsolationLevel
 	txSavedParams        map[string]string
 	txLocalParams        map[string]string
+	// readPolicy is the session's vibedb.read_policy; appliedReadPolicy is
+	// the policy the backend last accepted. They differ only inside an
+	// explicit transaction block, whose reads run strong whatever the session
+	// value says.
+	readPolicy        ReadPolicy
+	appliedReadPolicy ReadPolicy
 
 	// msg is the decoded frontend message, reused so a session that serves a
 	// million messages allocates one set of parameter slices.
@@ -1105,6 +1111,10 @@ func (s *session) negotiate(body []byte) error {
 			"could not configure this connection's intermediate limit: "+err.Error())
 	}
 	s.sql = runtime
+	if err := s.applyReadPolicy(s.readPolicy); err != nil {
+		e := asPGError(err)
+		return fatal(e.code, e.message).withHint(e.hint)
+	}
 	if remote, ok := runtime.(interface{ Cancel() }); ok {
 		s.cancelMu.Lock()
 		s.cancelBackend = remote.Cancel
@@ -1208,6 +1218,12 @@ func (s *session) startupParameter(name, value string) error {
 		if err := p.check(value); err != nil {
 			return fatal(sqlstateInvalidParameterValue, err.Error())
 		}
+	}
+	if canonical == readPolicyParameter {
+		// The backend session does not exist yet; negotiate applies the
+		// policy once it does, and a refusal there is fatal like this one.
+		s.readPolicy, _ = parseReadPolicy(value)
+		value = readPolicyName(s.readPolicy)
 	}
 	s.params[canonical] = value
 	s.updateCachedParam(canonical, value)
@@ -2245,7 +2261,12 @@ func (s *session) execute(p *portal, limit int32) error {
 		// that exists here really is discardable: the prepared statements and
 		// the portals. A client pooling connections uses it to be sure it got a
 		// clean one, and a server that answered "DISCARD" without discarding
-		// would be answering a question about state with a lie.
+		// would be answering a question about state with a lie. The read policy
+		// is reset with them: a pooled connection must not hand the next
+		// borrower follower reads it never asked for.
+		if err := s.setReadPolicy(ReadPolicyStrong); err != nil {
+			return err
+		}
 		s.discardAll()
 		_ = s.takeCancel()
 		s.w.commandComplete(stmt.tag)
@@ -2288,6 +2309,7 @@ func (s *session) execute(p *portal, limit int32) error {
 }
 
 func (s *session) executeTransaction(stmt *prepared) error {
+	defer s.syncTransactionReadPolicy()
 	if s.takeCancel() {
 		return s.queryCanceledError()
 	}
@@ -3121,7 +3143,21 @@ func (s *session) clearDirectPoolCaches() {
 func (s *session) applySet(cmd setCommand) error {
 	inTx := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
 	if cmd.all {
+		// RESET ALL names no parameter, so inside a transaction it is refused
+		// only when it would actually move vibedb.read_policy; otherwise that
+		// parameter is already at its default and is left alone.
+		if inTx && s.readPolicy != ReadPolicyStrong {
+			return readPolicyInTransaction()
+		}
+		if !inTx {
+			if err := s.setReadPolicy(ReadPolicyStrong); err != nil {
+				return err
+			}
+		}
 		for name, p := range parameters {
+			if name == readPolicyParameter {
+				continue
+			}
 			s.saveTxParam(name, inTx, cmd.local)
 			s.setParameter(name, p, p.initial)
 		}
@@ -3139,9 +3175,80 @@ func (s *session) applySet(cmd setCommand) error {
 			return newError(sqlstateInvalidParameterValue, err.Error())
 		}
 	}
+	if canonical == readPolicyParameter {
+		if inTx {
+			return readPolicyInTransaction()
+		}
+		policy, _ := parseReadPolicy(value)
+		return s.setReadPolicy(policy)
+	}
 	s.saveTxParam(canonical, inTx, cmd.local)
 	s.setParameter(canonical, p, value)
 	return nil
+}
+
+func readPolicyInTransaction() *pgError {
+	return newError(sqlstateActiveSQLTransaction,
+		readPolicyParameter+" cannot be changed inside a transaction block").
+		withHint("set it before BEGIN; every statement inside a transaction block reads strong")
+}
+
+// setReadPolicy changes the session's vibedb.read_policy outside a
+// transaction block. The backend accepts the policy before the parameter
+// moves, so a refusal leaves both exactly as they were.
+func (s *session) setReadPolicy(policy ReadPolicy) error {
+	if err := s.applyReadPolicy(policy); err != nil {
+		return err
+	}
+	s.readPolicy = policy
+	s.setParameter(readPolicyParameter, parameters[readPolicyParameter], readPolicyName(policy))
+	return nil
+}
+
+// applyReadPolicy makes policy the backend's effective read policy. It is a
+// no-op when nothing changes, so a session that never leaves strong never
+// reaches the backend hook.
+func (s *session) applyReadPolicy(policy ReadPolicy) error {
+	if policy == s.appliedReadPolicy {
+		return nil
+	}
+	setter, ok := s.sql.(BackendSessionReadPolicySetter)
+	if !ok {
+		return newError(sqlstateFeatureNotSupported, fmt.Sprintf(
+			"%s = %s is not supported by this server's execution backend", readPolicyParameter,
+			readPolicyName(policy))).
+			withHint("only " + readPolicyParameter + " = strong is available here")
+	}
+	if err := setter.SetReadPolicy(policy); err != nil {
+		if pg, ok := err.(*pgError); ok {
+			return pg
+		}
+		return newError(sqlstateFeatureNotSupported, fmt.Sprintf(
+			"%s = %s was refused by the execution backend: %v", readPolicyParameter,
+			readPolicyName(policy), err)).withCause(err)
+	}
+	s.appliedReadPolicy = policy
+	return nil
+}
+
+// syncTransactionReadPolicy re-derives the backend's effective policy after a
+// transaction command: strong while an explicit block is open, the session
+// value once the session is idle. Strong is always accepted, and a backend
+// that later refuses a policy it accepted before is left strong with the
+// parameter reset to match, the safe direction for both.
+func (s *session) syncTransactionReadPolicy() {
+	if s.readPolicy == ReadPolicyStrong && s.appliedReadPolicy == ReadPolicyStrong {
+		return
+	}
+	want := s.readPolicy
+	if s.sql.State() != sqldriver.SessionIdle {
+		want = ReadPolicyStrong
+	}
+	if s.applyReadPolicy(want) != nil {
+		_ = s.applyReadPolicy(ReadPolicyStrong)
+		s.readPolicy = ReadPolicyStrong
+		s.setParameter(readPolicyParameter, parameters[readPolicyParameter], readPolicyName(ReadPolicyStrong))
+	}
 }
 
 func (s *session) saveTxParam(name string, inTx, local bool) {

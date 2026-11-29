@@ -124,6 +124,10 @@ type postgresSession struct {
 	txWrites            []Query
 	savepoints          []postgresSavepoint
 	distTx              *DistributedTxSession
+	// followerReads is the session's pgwire.ReadPolicyFollower. It reaches only
+	// the per-execute profile of a standalone SELECT, never a shared Executor
+	// profile or a write; pgwire withdraws it for every explicit transaction.
+	followerReads bool
 }
 
 func (s *postgresSession) releaseMaterialized() error {
@@ -174,6 +178,33 @@ func (s *postgresSession) AutocommitWrites() bool {
 func (s *postgresSession) DirectAutocommit() bool {
 	return s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write != nil
 }
+// SetReadPolicy implements pgwire.BackendSessionReadPolicySetter. Follower
+// reads need the RF3 barrier, so a single-copy transport, which would fail
+// every such read, refuses the policy; so does a backend whose standalone
+// SELECTs all run inside an ephemeral distributed transaction, which never
+// consults the profile and would silently stay strong.
+func (s *postgresSession) SetReadPolicy(policy pgwire.ReadPolicy) error {
+	switch policy {
+	case pgwire.ReadPolicyStrong:
+		s.followerReads = false
+		return nil
+	case pgwire.ReadPolicyFollower:
+	default:
+		return fmt.Errorf("%w: read policy %d", ErrReadPolicyUnsupported, policy)
+	}
+	if s.backend == nil || s.backend.Executor == nil {
+		return ErrReadPolicyUnsupported
+	}
+	if _, replicated := s.backend.Executor.client.(*ReplicatedSQLTransport); !replicated {
+		return fmt.Errorf("%w: follower reads require an RF3 replicated transport", ErrReadPolicyUnsupported)
+	}
+	if s.backend.DistributedTxn != nil && s.backend.Write == nil {
+		return fmt.Errorf("%w: every read of this backend runs in a distributed transaction snapshot", ErrReadPolicyUnsupported)
+	}
+	s.followerReads = true
+	return nil
+}
+
 func (s *postgresSession) MarkFailed() {
 	if s.state == driver.SessionInTransaction {
 		s.state = driver.SessionFailedTransaction
@@ -928,6 +959,12 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 	}
 	profile := s.backend.Executor.profileFor(ClassBatch)
+	if s.followerReads && p.tree != nil && p.tree.LockMode == sqlast.RowLockNone {
+		// profileFor returned this execution's copy; the shared profile and
+		// every other session on the Executor are untouched. A locking SELECT
+		// is not read-only in PostgreSQL's sense, so it stays on the leader.
+		profile.ReadPolicy = shardservice.ReadFollower
+	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 4)
 	if profile.PerShardDeadline > 0 && (profile.GlobalDeadline <= 0 || profile.PerShardDeadline < profile.GlobalDeadline) {
 		profile.GlobalDeadline = profile.PerShardDeadline

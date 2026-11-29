@@ -131,7 +131,7 @@ func (p *postgresDDLStatement) execCreateTableAsSelect(
 	if s.backend.Executor == nil || s.backend.DDL == nil || s.backend.Write == nil {
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed CREATE TABLE AS SELECT requires executor, DDL, and write backends")
 	}
-	sourceRes, err := s.backend.Executor.Query(ctx, Query{
+	sourceRes, err := s.backend.Executor.queryForMutation(ctx, Query{
 		SQL: ct.AsQuerySQL, Class: ClassBatch,
 	})
 	if err != nil {

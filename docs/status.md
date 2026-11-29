@@ -15,7 +15,7 @@ keep binaries, documentation, and data directories on the same build.
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, `COPY FROM`/`COPY TO`, transactions, savepoints | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | Selected v3 flows, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend` | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), closed-timestamp propagation and `ReadStale` follower reads as library APIs (`internal/raftservice`, `shardservice`, `gateway`; not bound by the shipped binaries), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), zero-dep OTLP/HTTP tracing (`internal/tracing`), parallel shard-disjoint online splits/rebalance, online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), closed-timestamp propagation and `ReadStale` as library APIs not bound by the shipped binaries (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), zero-dep OTLP/HTTP tracing (`internal/tracing`), parallel shard-disjoint online splits/rebalance, online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
 | Kubernetes | Disposable Kind qualification helper (`cmd/vibedb-operator`) and zero-dep reconciling operator for `VibeDBCluster` (`internal/k8soperator`) | Kind lane validates static topology; reconciling operator lacks multi-zone production qualification |
 
 Generated ledgers link features directly to code and tests:
@@ -88,15 +88,16 @@ See [durability](durability.md) for per-platform sync barriers.
 - **Multi-group read cuts & follower reads:** Multi-group scatter-gather reads
   propagate a shared `hlc.ReadCut` snapshot (`internal/hlc`), and interactive
   multi-shard transactions (`internal/distributedtxn`) provide HLC global MVCC
-  with 2PC recovery. Leader-to-follower closed-timestamp propagation
-  (`internal/raftservice`) and `ReadStale` follower reads (`shardservice` +
-  `gateway`, with lagging-follower skip and leader fallback) are qualified in
-  3-node RF3 tests, but `serve-rf3` and `serve-node` do not bind a
-  closed-timestamp tracker, so `ReadStale` fails closed there, and it is
-  selectable only through `gateway.Profile.ReadPolicy` (no SQL or session
-  surface). A follower read serves the follower's applied prefix once it has
-  reached the requested cut: bounded staleness, not a snapshot at that
-  timestamp and not linearizable.
+  with 2PC recovery. `SET vibedb.read_policy = 'follower'` serves read-only
+  statements outside transactions from a follower, linearizably and without a
+  clock assumption (leader barrier plus applied floor;
+  [reads](design/reads-and-time.md#linearizable-follower-reads)); it costs one
+  extra leader round trip without data and always reads from the first
+  non-leader replica. Bounded-staleness `ReadStale` reads, which need no
+  leader contact, remain a library API: `serve-rf3` and `serve-node` do not
+  bind closed-timestamp propagation, so they fail closed there. No follower
+  read is a snapshot at a chosen timestamp (`AS OF` is not supported), and
+  multi-group reads are independent per-group cuts.
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
   RF3 native data requests above memory and free-disk watermarks in the
   gateway, `serve-node`, and `serve-rf3`. On Linux it samples resident
