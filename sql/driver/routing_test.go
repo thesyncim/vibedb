@@ -589,3 +589,79 @@ func TestInsertAndPredicateRouteConsistently(t *testing.T) {
 		}
 	}
 }
+
+func TestConstraintProgramBindInto(t *testing.T) {
+	prog := CompileConstraintProgram(
+		[]string{"/tenant_id", "/user_id"},
+		andExpr(
+			eqExpr("tenant_id", paramOp(0)),
+			eqExpr("user_id", paramOp(1)),
+		),
+	)
+	var scratch ConstraintBindScratch
+	cases := [][]any{
+		{"acme", int64(42)},
+		{[]byte("globex"), int64(99)},
+		{[]byte("initech"), float64(3.5)},
+		{nil, int64(1)},
+		{true, "str"},
+	}
+	for _, args := range cases {
+		want, err := prog.Bind(args)
+		if err != nil {
+			t.Fatalf("Bind(%v): %v", args, err)
+		}
+		got, err := prog.BindInto(&scratch, args)
+		if err != nil {
+			t.Fatalf("BindInto(%v): %v", args, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("BindInto(%v) len=%d, want %d", args, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].Kind != want[i].Kind || len(got[i].Values) != len(want[i].Values) {
+				t.Fatalf("BindInto(%v)[%d] = %+v, want %+v", args, i, got[i], want[i])
+			}
+			for j := range want[i].Values {
+				if got[i].Values[j] != want[i].Values[j] {
+					t.Fatalf("BindInto(%v)[%d].Values[%d] = %+v, want %+v", args, i, j, got[i].Values[j], want[i].Values[j])
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkConstraintProgramBindVsBindInto(b *testing.B) {
+	prog := CompileConstraintProgram(
+		[]string{"/tenant_id", "/user_id"},
+		andExpr(
+			eqExpr("tenant_id", paramOp(0)),
+			eqExpr("user_id", paramOp(1)),
+		),
+	)
+	args := []any{[]byte("tenant-acme-0001"), int64(123456789)}
+
+	b.Run("Bind", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			cons, err := prog.Bind(args)
+			if err != nil || len(cons) != 2 {
+				b.Fatalf("Bind: %v", err)
+			}
+		}
+	})
+
+	b.Run("BindInto", func(b *testing.B) {
+		var scratch ConstraintBindScratch
+		if _, err := prog.BindInto(&scratch, args); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			cons, err := prog.BindInto(&scratch, args)
+			if err != nil || len(cons) != 2 {
+				b.Fatalf("BindInto: %v", err)
+			}
+		}
+	})
+}

@@ -60,7 +60,7 @@ func TestIntersectIntoMatchesScalar(t *testing.T) {
 func referenceMerge(ix *Index, kids []Query) []DocID {
 	var acc []DocID
 	for i, k := range kids {
-		p := ix.post[k.Term]
+		p := ix.postingsOf(k.Term)
 		if p == nil {
 			return nil
 		}

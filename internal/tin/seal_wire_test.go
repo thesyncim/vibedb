@@ -12,7 +12,8 @@ import (
 func wireRoundTrip(t *testing.T, ix *Index) map[uint64][]byte {
 	t.Helper()
 	wires := map[uint64][]byte{}
-	for term, p := range ix.post {
+	for term, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if p.sealed == nil {
 			continue
 		}
@@ -58,7 +59,7 @@ func TestSealWireRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ix.post[term].sealed = rt
+			ix.postingsOf(term).sealed = rt
 		}
 		for _, term := range []string{"zipf", "common", "rare"} {
 			q := Query{Op: OpTerm, Term: mustHash(t, term)}
@@ -96,7 +97,8 @@ func TestSealSaturatedCheckpoint(t *testing.T) {
 	open, sealed := sealTwin(t, texts)
 	var term uint64
 	var s *sealedPostings
-	for h, p := range sealed.post {
+	for h, idx := range sealed.postIdx {
+		p := &sealed.postHdrs[idx]
 		if p.sealed != nil && p.sealed.n == docs {
 			term, s = h, p.sealed
 		}
@@ -130,7 +132,7 @@ func TestSealSaturatedCheckpoint(t *testing.T) {
 	}
 	// Positions through saturated rows must match the open twin
 	// exactly, including a doc past the first saturated anchor.
-	op := open.post[term]
+	op := open.postingsOf(term)
 	for _, doc := range []DocID{1, 33, 64} {
 		got, _, ok := sealed.sealedRowPositions(s, doc, nil)
 		if !ok {
@@ -170,7 +172,8 @@ func TestSealWireRejects(t *testing.T) {
 	ix.Seal()
 	var good []byte
 	nb := 0
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			good, _ = MarshalSealed(p.sealed)
 			nb = len(p.sealed.blk)
@@ -252,7 +255,8 @@ func BenchmarkSealWire(b *testing.B) {
 	ix := skewTopKIndex(b, true)
 	var lists []*sealedPostings
 	var total uint64
-	for _, p := range ix.post {
+	for _, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			lists = append(lists, p.sealed)
 			total += p.sealed.sealedBytes()

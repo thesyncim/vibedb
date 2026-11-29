@@ -74,7 +74,7 @@ func gatherSegGlobals(shards []Shard, terms []uint64) SegGlobals {
 		g.nDocs += ix.nDocs
 		tokens += ix.tokens
 		for _, t := range terms {
-			if p := ix.post[t]; p != nil {
+			if p := ix.postingsOf(t); p != nil {
 				g.df[t] += p.docCount()
 			}
 		}
@@ -104,7 +104,7 @@ func (ix *Index) ScorePinned(q Query, topK int, out []Scored, gs *SegGlobals) ([
 		// gs covers q's own terms, so a missing key means the term is
 		// absent everywhere: df 0, and the nil list below contributes
 		// nothing.
-		return ix.scoreSingleTopKCore(sc, ix.post[q.Term], gs.nDocs, gs.avg,
+		return ix.scoreSingleTopKCore(sc, ix.postingsOf(q.Term), gs.nDocs, gs.avg,
 			gs.df[q.Term], q.boostOf(), topK, out)
 	case OpAnd:
 		kids := q.Kids
@@ -136,7 +136,7 @@ func (ix *Index) ScorePinnedFull(q Query, out []Scored, gs *SegGlobals) ([]Score
 	defer ix.putQueryScratch(sc)
 	switch q.Op {
 	case OpTerm:
-		p := ix.post[q.Term]
+		p := ix.postingsOf(q.Term)
 		if p == nil || gs.nDocs == 0 {
 			return out, true
 		}

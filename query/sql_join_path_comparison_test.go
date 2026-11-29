@@ -314,8 +314,11 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 3816 before columnbatch SIMD wire-up: execCtx gains a single lazy
 		// *columnBatchScratch pointer (8 bytes), nil until a columnbatch SIMD
 		// filter or aggregate runs so joinBinding pays no buffer overhead.
-		if got := unsafe.Sizeof(joinBinding{}); got != 3824 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3824", got)
+		// 3824 before flat grouped-aggregation slabs: stringHash/stringSlot
+		// (24 + 24 bytes) move alongside flat group scalars/accs into one lazy
+		// *groupedScratch pointer (8 bytes), shrinking joinBinding by 40 bytes.
+		if got := unsafe.Sizeof(joinBinding{}); got != 3784 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3784", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
@@ -349,8 +352,10 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// restricting plan pointer.
 		// 1896 before columnbatch SIMD wire-up: execCtx gains a single lazy
 		// 4-byte *columnBatchScratch pointer.
-		if got := unsafe.Sizeof(joinBinding{}); got != 1900 {
-			t.Fatalf("joinBinding size = %d, want unchanged 1900", got)
+		// 1900 before flat grouped-aggregation slabs: stringHash/stringSlot
+		// (12 + 12 bytes) move into one lazy 4-byte *groupedScratch pointer.
+		if got := unsafe.Sizeof(joinBinding{}); got != 1880 {
+			t.Fatalf("joinBinding size = %d, want unchanged 1880", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 4 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 4", got)

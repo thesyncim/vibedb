@@ -46,7 +46,7 @@ func (ix *Index) scoreAndTopK(sc *queryScratch, q Query, topK int, out []Scored)
 	}
 	return ix.scoreAndTopKCore(sc, kids, q.boostOf(), topK, out, ix.nDocs,
 		float64(ix.tokens)/float64(max(ix.nDocs, 1)), func(term uint64) int {
-			if p := ix.post[term]; p != nil {
+			if p := ix.postingsOf(term); p != nil {
 				return p.docCount()
 			}
 			return 0
@@ -66,7 +66,7 @@ func (ix *Index) scoreAndTopKCore(sc *queryScratch, kids []Query, boost float64,
 	lists := sc.termLists[:0]
 	total := 0
 	for _, k := range kids {
-		p := ix.post[k.Term]
+		p := ix.postingsOf(k.Term)
 		if p == nil {
 			// A missing kid empties the intersection, mirroring
 			// matchTermsInto; nothing scores, nothing appends.
@@ -145,7 +145,7 @@ func (ix *Index) scoreAndFull(sc *queryScratch, kids []Query, boost float64, out
 	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
 	lists := sc.termLists[:0]
 	for _, k := range kids {
-		p := ix.post[k.Term]
+		p := ix.postingsOf(k.Term)
 		if p == nil {
 			sc.termLists = lists
 			return out, true

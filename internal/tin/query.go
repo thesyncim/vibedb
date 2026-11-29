@@ -152,7 +152,7 @@ func (ix *Index) Match(q Query, out []DocID) []DocID {
 		sortDocIDs(out[base:])
 		return out
 	case OpTerm:
-		if p := ix.post[q.Term]; p != nil {
+		if p := ix.postingsOf(q.Term); p != nil {
 			if p.sealed == nil {
 				out = append(out, p.ids...)
 			} else {
@@ -250,7 +250,7 @@ func (ix *Index) matchTermsIntoWithScratch(sc *queryScratch, kids []Query, out [
 	}
 	lists := sc.termLists[:0]
 	for _, k := range kids {
-		p := ix.post[k.Term]
+		p := ix.postingsOf(k.Term)
 		if p == nil {
 			sc.termLists = lists
 			return out
@@ -325,7 +325,7 @@ func (ix *Index) matchInto(sc *queryScratch, q Query, out []DocID) []DocID {
 	case OpTerm:
 		// Terms stay on the document fast path even under booleans: span
 		// expansion would decode positions no boolean needs.
-		if p := ix.post[q.Term]; p != nil {
+		if p := ix.postingsOf(q.Term); p != nil {
 			out = ix.appendList(out, p)
 		}
 		return out
@@ -396,7 +396,7 @@ func (ix *Index) evalInto(q Query, out []spanHit) []spanHit {
 func (ix *Index) evalIntoWithScratch(sc *queryScratch, q Query, out []spanHit) []spanHit {
 	switch q.Op {
 	case OpTerm:
-		if p := ix.post[q.Term]; p != nil {
+		if p := ix.postingsOf(q.Term); p != nil {
 			if p.sealed == nil {
 				for i, id := range p.ids {
 					for _, pos := range positionsOf(p, i) {
@@ -894,7 +894,7 @@ func (ix *Index) phraseSpans(sc *queryScratch, ph []PhrasePos, slop int, out []s
 // resets the stage.
 func (ix *Index) slotPositions(sc *queryScratch, alts []uint64, doc DocID, stage []uint32) ([]uint32, []uint32) {
 	if len(alts) == 1 {
-		if p := ix.post[alts[0]]; p != nil {
+		if p := ix.postingsOf(alts[0]); p != nil {
 			if p.sealed == nil {
 				lo, hi := 0, len(p.ids)
 				for lo < hi {
@@ -918,7 +918,7 @@ func (ix *Index) slotPositions(sc *queryScratch, alts []uint64, doc DocID, stage
 	}
 	base := len(stage)
 	for _, h := range alts {
-		p := ix.post[h]
+		p := ix.postingsOf(h)
 		if p == nil {
 			continue
 		}
@@ -988,7 +988,7 @@ func (ix *Index) matchPhraseDocsWithScratch(sc *queryScratch, ph []PhrasePos, sl
 	// path, staged into the candidate lane.
 	cands := extendN(sc.matchCands[:0], 0)
 	for _, h := range ph[anchor].Alts {
-		if p := ix.post[h]; p != nil {
+		if p := ix.postingsOf(h); p != nil {
 			cands = ix.appendList(cands, p)
 		}
 	}
@@ -1098,8 +1098,8 @@ func (ix *Index) matchExactPairDocs(ha, hb uint64, out []DocID) []DocID {
 }
 
 func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, out []DocID) []DocID {
-	pa := ix.post[ha]
-	pb := ix.post[hb]
+	pa := ix.postingsOf(ha)
+	pb := ix.postingsOf(hb)
 	if pa == nil || pb == nil {
 		return out
 	}
@@ -1501,7 +1501,7 @@ func scaleScores(acc *[]Scored, boost float64) {
 // gathers frequencies and lengths into reused scratch, then runs the (wide
 // or scalar) kernel over the flat arrays.
 func (ix *Index) scoreTerm(qsc *queryScratch, term uint64, boost float64, acc *[]Scored) {
-	p := ix.post[term]
+	p := ix.postingsOf(term)
 	if p == nil || ix.nDocs == 0 {
 		return
 	}

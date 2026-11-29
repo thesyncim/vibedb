@@ -59,7 +59,7 @@ func TestSQLMatchPrunesHeapSnapshotScan(t *testing.T) {
 				t.Fatal(err)
 			}
 			var w Workspace
-			if err := plan.bindMatches(&w, snapshot, catalog); err != nil {
+			if err := plan.bindMatches(&w, snapshot, heapCatalog{db: catalog}); err != nil {
 				t.Fatal(err)
 			}
 			masks, err := plan.storeCandidateMasks(snapshot, &w)
@@ -169,7 +169,7 @@ func TestSQLMatchPrunesBooleanCombinations(t *testing.T) {
 				t.Fatal(err)
 			}
 			var w Workspace
-			if err := plan.bindMatches(&w, snapshot, catalog); err != nil {
+			if err := plan.bindMatches(&w, snapshot, heapCatalog{db: catalog}); err != nil {
 				t.Fatal(err)
 			}
 			masks, err := plan.storeCandidateMasks(snapshot, &w)

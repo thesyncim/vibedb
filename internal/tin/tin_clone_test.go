@@ -20,10 +20,10 @@ func TestIndexCloneSharesSealedAndIsIndependent(t *testing.T) {
 	clone := orig.Clone()
 	// Verify sealed posting lists are shared directly with zero byte copy.
 	commonHash, _ := FoldTerm("common")
-	if orig.post[commonHash].sealed == nil {
+	if orig.postingsOf(commonHash).sealed == nil {
 		t.Fatal("expected common term to be sealed")
 	}
-	if clone.post[commonHash].sealed != orig.post[commonHash].sealed {
+	if clone.postingsOf(commonHash).sealed != orig.postingsOf(commonHash).sealed {
 		t.Fatal("Clone did not share immutable sealedPostings pointer")
 	}
 

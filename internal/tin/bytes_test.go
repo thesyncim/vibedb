@@ -293,7 +293,7 @@ func TestAddBytesReusesBuffer(t *testing.T) {
 	}
 	// The vocabulary owns its spellings: the buffer now holds doc 2's
 	// bytes, but doc 1's spelling survives verbatim.
-	if spell := ix.dict[mustHash(t, "uniqueone")]; spell != "uniqueone" {
+	if spell, _ := ix.dictLookup(mustHash(t, "uniqueone")); spell != "uniqueone" {
 		t.Fatalf("dict spelling %q, want %q", spell, "uniqueone")
 	}
 	// Positions survive too: the exact bigram still resolves to doc 1.

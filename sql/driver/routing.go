@@ -270,6 +270,118 @@ var constraintBuilderPool = sync.Pool{
 	},
 }
 
+// ConstraintBindScratch holds caller-owned reusable staging buffers for
+// [ConstraintProgram.BindInto]. Slices and string views inside the returned
+// [distribution.BoundConstraints] borrow from scratch and from any []byte
+// elements in args until the next BindInto call on the same scratch.
+type ConstraintBindScratch struct {
+	constraints distribution.BoundConstraints
+	scalars     []distribution.Scalar
+	opScratch   []distribution.Scalar
+	numBuf      []byte
+	builder     *distribution.ConstraintBuilder
+}
+
+var constraintBindScratchPool = sync.Pool{
+	New: func() any {
+		return &ConstraintBindScratch{
+			constraints: make(distribution.BoundConstraints, 0, 4),
+			scalars:     make([]distribution.Scalar, 0, 4),
+			opScratch:   make([]distribution.Scalar, 0, 4),
+			numBuf:      make([]byte, 0, 128),
+		}
+	},
+}
+
+// BindInto converts the discovered predicates to distribution.BoundConstraints
+// for one set of typed arguments, writing into caller-owned scratch so
+// steady-state single-equality binds execute with zero heap allocations.
+// The returned BoundConstraints and any Scalar values backed by []byte args or
+// formatted numbers remain valid until scratch is reused or args are mutated.
+func (p *ConstraintProgram) BindInto(scratch *ConstraintBindScratch, args []any) (distribution.BoundConstraints, error) {
+	if scratch == nil {
+		return p.Bind(args)
+	}
+	if p.boolean != nil {
+		return p.boolean.bind(args)
+	}
+	nSlots := len(p.slots)
+	if cap(scratch.constraints) < nSlots {
+		scratch.constraints = make(distribution.BoundConstraints, nSlots)
+	} else {
+		scratch.constraints = scratch.constraints[:nSlots]
+	}
+	cons := scratch.constraints
+	if cap(scratch.scalars) < nSlots {
+		scratch.scalars = make([]distribution.Scalar, 0, nSlots)
+	} else {
+		scratch.scalars = scratch.scalars[:0]
+	}
+	if cap(scratch.numBuf) < nSlots*32 {
+		scratch.numBuf = make([]byte, 0, nSlots*32)
+	} else {
+		scratch.numBuf = scratch.numBuf[:0]
+	}
+	for i := range p.slots {
+		slot := &p.slots[i]
+		if len(slot.constraints) == 0 {
+			cons[i] = distribution.UnknownDomain()
+			continue
+		}
+		if len(slot.constraints) == 1 && !slot.constraints[0].unbindable && len(slot.constraints[0].operands) == 1 {
+			value, err := operandValue(slot.constraints[0].operands[0], args)
+			if err != nil {
+				return nil, err
+			}
+			if value == nil {
+				cons[i] = distribution.EmptyDomain()
+				continue
+			}
+			scalar, ok, err := scalarFromValueScratch(value, &scratch.numBuf, true)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				cons[i] = distribution.UnknownDomain()
+				continue
+			}
+			idx := len(scratch.scalars)
+			scratch.scalars = append(scratch.scalars, scalar)
+			cons[i] = distribution.ValueDomain{
+				Kind:   distribution.DomainFinite,
+				Values: scratch.scalars[idx : idx+1 : idx+1],
+			}
+			continue
+		}
+		if scratch.builder == nil {
+			scratch.builder = distribution.NewConstraintBuilder()
+		}
+		scratch.builder.Reset()
+		for _, c := range slot.constraints {
+			if c.unbindable {
+				scratch.builder.AddUnbindable()
+				continue
+			}
+			scalars, unbindable, err := bindOperandScalarsScratch(c.operands, args, scratch.opScratch[:0], &scratch.numBuf, true)
+			if err != nil {
+				scratch.builder.Reset()
+				return nil, err
+			}
+			scratch.opScratch = scalars
+			if unbindable {
+				scratch.builder.AddUnbindable()
+				continue
+			}
+			if err := scratch.builder.AddMembership(scalars); err != nil {
+				scratch.builder.Reset()
+				return nil, err
+			}
+		}
+		cons[i] = scratch.builder.Domain()
+	}
+	return cons, nil
+}
+
 // Bind converts the discovered predicates to distribution.BoundConstraints for
 // one set of typed arguments. An ordinal with no narrowing predicate is
 // DomainUnknown; intersecting predicates that contradict yield DomainEmpty; and
@@ -362,7 +474,17 @@ func (p *constraintProgram) Bind(args []any) (distribution.BoundConstraints, err
 // Route binds args and resolves the placed statement to an immutable route using
 // the caller-owned router. It is the route-after-bind entry point.
 func (p *constraintProgram) Route(router *distribution.Router, args []any) (distribution.Route, error) {
-	cons, err := p.Bind(args)
+	scratch := constraintBindScratchPool.Get().(*ConstraintBindScratch)
+	defer func() {
+		clear(scratch.constraints)
+		scratch.constraints = scratch.constraints[:0]
+		clear(scratch.scalars)
+		scratch.scalars = scratch.scalars[:0]
+		clear(scratch.opScratch)
+		scratch.opScratch = scratch.opScratch[:0]
+		constraintBindScratchPool.Put(scratch)
+	}()
+	cons, err := p.shared.BindInto(scratch, args)
 	if err != nil {
 		return distribution.Route{}, err
 	}
@@ -374,6 +496,16 @@ func (p *constraintProgram) Route(router *distribution.Router, args []any) (dist
 // operand resolves to a value outside the closed String/Number placement set, so
 // a predicate carrying such a value never narrows routing.
 func bindOperandScalars(operands []sqlast.Operand, args []any, dst []distribution.Scalar) ([]distribution.Scalar, bool, error) {
+	return bindOperandScalarsScratch(operands, args, dst, nil, false)
+}
+
+func bindOperandScalarsScratch(
+	operands []sqlast.Operand,
+	args []any,
+	dst []distribution.Scalar,
+	numBuf *[]byte,
+	borrowBytes bool,
+) ([]distribution.Scalar, bool, error) {
 	for _, operand := range operands {
 		value, err := operandValue(operand, args)
 		if err != nil {
@@ -382,7 +514,7 @@ func bindOperandScalars(operands []sqlast.Operand, args []any, dst []distributio
 		if value == nil {
 			continue
 		}
-		scalar, ok, err := scalarFromValue(value)
+		scalar, ok, err := scalarFromValueScratch(value, numBuf, borrowBytes)
 		if err != nil {
 			return dst, false, err
 		}
@@ -401,10 +533,17 @@ func bindOperandScalars(operands []sqlast.Operand, args []any, dst []distributio
 // them, so a constant and a parameter carrying the same value canonicalize to
 // one routing identity.
 func scalarFromValue(value any) (distribution.Scalar, bool, error) {
+	return scalarFromValueScratch(value, nil, false)
+}
+
+func scalarFromValueScratch(value any, numBuf *[]byte, borrowBytes bool) (distribution.Scalar, bool, error) {
 	switch v := value.(type) {
 	case string:
 		return distribution.NewString(v), true, nil
 	case []byte:
+		if borrowBytes {
+			return distribution.NewString(byteview.String(v)), true, nil
+		}
 		return distribution.NewString(string(v)), true, nil
 	case vibejson.RawValue:
 		spelling, ok := v.NumberBytes()
@@ -425,43 +564,70 @@ func scalarFromValue(value any) (distribution.Scalar, bool, error) {
 		}
 		return numberScalar(string(*v))
 	case int:
-		return numberScalar(strconv.FormatInt(int64(v), 10))
+		return formatIntNumberScalar(int64(v), numBuf)
 	case int8:
-		return numberScalar(strconv.FormatInt(int64(v), 10))
+		return formatIntNumberScalar(int64(v), numBuf)
 	case int16:
-		return numberScalar(strconv.FormatInt(int64(v), 10))
+		return formatIntNumberScalar(int64(v), numBuf)
 	case int32:
-		return numberScalar(strconv.FormatInt(int64(v), 10))
+		return formatIntNumberScalar(int64(v), numBuf)
 	case int64:
-		return numberScalar(strconv.FormatInt(v, 10))
+		return formatIntNumberScalar(v, numBuf)
 	case *int64:
 		if v == nil {
 			return distribution.Scalar{}, false, nil
 		}
-		return numberScalar(strconv.FormatInt(*v, 10))
+		return formatIntNumberScalar(*v, numBuf)
 	case uint:
-		return numberScalar(strconv.FormatUint(uint64(v), 10))
+		return formatUintNumberScalar(uint64(v), numBuf)
 	case uint8:
-		return numberScalar(strconv.FormatUint(uint64(v), 10))
+		return formatUintNumberScalar(uint64(v), numBuf)
 	case uint16:
-		return numberScalar(strconv.FormatUint(uint64(v), 10))
+		return formatUintNumberScalar(uint64(v), numBuf)
 	case uint32:
-		return numberScalar(strconv.FormatUint(uint64(v), 10))
+		return formatUintNumberScalar(uint64(v), numBuf)
 	case uint64:
-		return numberScalar(strconv.FormatUint(v, 10))
+		return formatUintNumberScalar(v, numBuf)
 	case float32:
-		return numberScalar(strconv.FormatFloat(float64(v), 'g', -1, 64))
+		return formatFloatNumberScalar(float64(v), numBuf)
 	case float64:
-		return numberScalar(strconv.FormatFloat(v, 'g', -1, 64))
+		return formatFloatNumberScalar(v, numBuf)
 	case *float64:
 		if v == nil {
 			return distribution.Scalar{}, false, nil
 		}
-		return numberScalar(strconv.FormatFloat(*v, 'g', -1, 64))
+		return formatFloatNumberScalar(*v, numBuf)
 	default:
 		// bool, *bool, and any non-scalar value are not placement scalars.
 		return distribution.Scalar{}, false, nil
 	}
+}
+
+func formatIntNumberScalar(v int64, numBuf *[]byte) (distribution.Scalar, bool, error) {
+	if numBuf == nil {
+		return numberScalar(strconv.FormatInt(v, 10))
+	}
+	start := len(*numBuf)
+	*numBuf = strconv.AppendInt(*numBuf, v, 10)
+	return numberScalar(byteview.String((*numBuf)[start:]))
+}
+
+func formatUintNumberScalar(v uint64, numBuf *[]byte) (distribution.Scalar, bool, error) {
+	if numBuf == nil {
+		return numberScalar(strconv.FormatUint(v, 10))
+	}
+	start := len(*numBuf)
+	*numBuf = strconv.AppendUint(*numBuf, v, 10)
+	return numberScalar(byteview.String((*numBuf)[start:]))
+}
+
+func formatFloatNumberScalar(v float64, numBuf *[]byte) (distribution.Scalar, bool, error) {
+	if numBuf == nil {
+		return numberScalar(strconv.FormatFloat(v, 'g', -1, 64))
+	}
+	start := len(*numBuf)
+	*numBuf = strconv.AppendFloat(*numBuf, v, 'g', -1, 64)
+	return numberScalar(byteview.String((*numBuf)[start:]))
 }
 
 // numberScalar builds a Number scalar from a JSON number spelling.

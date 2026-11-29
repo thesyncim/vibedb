@@ -545,7 +545,7 @@ func applyUpdateAssignmentDefaults(
 				break
 			}
 			if f.DefaultSQL != "" {
-				val, err := evalDefaultExpressionJSON(f.DefaultSQL, maxDocumentBytes, seqProvider)
+				val, err := evalDefaultExpressionJSONForMeta(meta, assignments[i].Column, f.DefaultSQL, maxDocumentBytes, seqProvider)
 				if err != nil {
 					return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", assignments[i].Column, err)
 				}

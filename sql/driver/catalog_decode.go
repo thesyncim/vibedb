@@ -341,7 +341,7 @@ func appendCatalogTables(w vibejson.TrustedAppender, values map[string]*tableMet
 		if values[name] == nil {
 			w = w.RawUnchecked("null")
 		} else {
-			w = appendTableMeta(w, *values[name])
+			w = appendTableMeta(w, values[name])
 		}
 	}
 	return w.RawByteUnchecked('}')
@@ -417,7 +417,7 @@ func appendSequenceMeta(w vibejson.TrustedAppender, m sequenceMeta) vibejson.Tru
 	return w.RawByteUnchecked('}')
 }
 
-func appendTableMeta(w vibejson.TrustedAppender, m tableMeta) vibejson.TrustedAppender {
+func appendTableMeta(w vibejson.TrustedAppender, m *tableMeta) vibejson.TrustedAppender {
 	w = w.RawUnchecked(`{"primary_key":`).String(m.PrimaryKey)
 	if len(m.PrimaryKeys) > 1 {
 		w = w.RawUnchecked(`,"primary_keys":[`)
@@ -948,7 +948,19 @@ func decodeTableMetaVibe(c *vibejson.DecodeCursor, dst *tableMeta) error {
 			return err
 		}
 	}
-	*dst = decoded
+	dst.PrimaryKey = decoded.PrimaryKey
+	dst.PrimaryKeys = decoded.PrimaryKeys
+	dst.Schema = decoded.Schema
+	dst.Indexes = decoded.Indexes
+	dst.Checks = decoded.Checks
+	dst.ForeignKeys = decoded.ForeignKeys
+	dst.Storage = decoded.Storage
+	dst.Materialized = decoded.Materialized
+	dst.Columnar = decoded.Columnar
+	dst.SealedRecoveryJournalBytes = decoded.SealedRecoveryJournalBytes
+	dst.MaterializedView = decoded.MaterializedView
+	dst.Stats = decoded.Stats
+	dst.invalidateCompiledConstraints()
 	return nil
 }
 

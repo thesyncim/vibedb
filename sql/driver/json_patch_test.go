@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -670,4 +672,157 @@ func BenchmarkEncodeAssignmentScalar(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestCompiledConstraintsConcurrent(t *testing.T) {
+	meta := &tableMeta{
+		Schema: &schemaMeta{
+			Fields: []schemaFieldMeta{
+				{Path: "/id"},
+				{Path: "/status", DefaultSQL: "lower('ACTIVE')"},
+				{Path: "/score", DefaultSQL: "10 + 5"},
+			},
+		},
+		Checks: []string{"score >= 0", "status <> ''"},
+	}
+	baseDoc := []byte(`{"id":1}`)
+	validDoc := []byte(`{"id":1,"status":"active","score":15}`)
+	invalidDoc := []byte(`{"id":1,"status":"active","score":-1}`)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 64; i++ {
+				out, err := applyColumnDefaults(baseDoc, meta, 64*1024)
+				if err != nil {
+					t.Errorf("applyColumnDefaults: %v", err)
+					return
+				}
+				if err := validateCheckConstraints(meta, out); err != nil {
+					t.Errorf("validateCheckConstraints(defaulted): %v", err)
+					return
+				}
+				if err := validateCheckConstraints(meta, validDoc); err != nil {
+					t.Errorf("validateCheckConstraints(valid): %v", err)
+					return
+				}
+				if err := validateCheckConstraints(meta, invalidDoc); !errors.Is(err, ErrCheckViolation) {
+					t.Errorf("validateCheckConstraints(invalid) = %v, want ErrCheckViolation", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+type stubSeqProvider struct {
+	next int64
+}
+
+func (s *stubSeqProvider) NextVal(string) (int64, error) {
+	s.next++
+	return s.next, nil
+}
+
+func (s *stubSeqProvider) CurrVal(string) (int64, error) {
+	return s.next, nil
+}
+
+func (s *stubSeqProvider) SetVal(string, int64, bool) (int64, error) {
+	return s.next, nil
+}
+
+func (s *stubSeqProvider) LastVal() (int64, error) {
+	return s.next, nil
+}
+
+func TestCompiledDefaultSerialAndCanonicalNumbers(t *testing.T) {
+	// Bug 1: SERIAL column (Identity == "", IdentitySequence != "", DefaultSQL == "nextval(...)")
+	// evaluated via UPDATE ... SET id = DEFAULT (evalDefaultExpressionJSONForMeta).
+	serialMeta := &tableMeta{
+		Schema: &schemaMeta{
+			Fields: []schemaFieldMeta{
+				{
+					Path:             "/id",
+					IdentitySequence: "items_id_seq",
+					DefaultSQL:       "nextval('items_id_seq')",
+				},
+			},
+		},
+	}
+	seq := &stubSeqProvider{next: 10}
+	val, err := evalDefaultExpressionJSONForMeta(serialMeta, "id", "nextval('items_id_seq')", 64*1024, seq)
+	if err != nil {
+		t.Fatalf("evalDefaultExpressionJSONForMeta(SERIAL): %v", err)
+	}
+	if string(val) != "11" {
+		t.Fatalf("SERIAL default = %q, want 11", val)
+	}
+
+	// Bug 2: Static numeric literals must match evalDefaultExpressionJSON canonicalization.
+	cases := []string{"-0", "0.0", "1.0", "1.00", "1.50", "42", "-7", "3.14"}
+	for _, sqlExpr := range cases {
+		want, err := evalDefaultExpressionJSON(sqlExpr, 64*1024, nil)
+		if err != nil {
+			t.Fatalf("evalDefaultExpressionJSON(%q): %v", sqlExpr, err)
+		}
+		meta := &tableMeta{
+			Schema: &schemaMeta{
+				Fields: []schemaFieldMeta{
+					{Path: "/v", DefaultSQL: sqlExpr},
+				},
+			},
+		}
+		got, err := evalDefaultExpressionJSONForMeta(meta, "v", sqlExpr, 64*1024, nil)
+		if err != nil {
+			t.Fatalf("evalDefaultExpressionJSONForMeta(%q): %v", sqlExpr, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("default %q: got %q, want %q", sqlExpr, got, want)
+		}
+	}
+}
+
+func BenchmarkApplyColumnDefaultsDynamic(b *testing.B) {
+	meta := &tableMeta{
+		Schema: &schemaMeta{
+			Fields: []schemaFieldMeta{
+				{Path: "/id"},
+				{Path: "/status", DefaultSQL: "lower('ACTIVE')"},
+				{Path: "/score", DefaultSQL: "10 + 5"},
+			},
+		},
+	}
+	missing := []byte(`{"id":42,"name":"alice"}`)
+	// Warm the compiled expression cache once.
+	if _, err := applyColumnDefaults(missing, meta, 64*1024); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := applyColumnDefaults(missing, meta, 64*1024)
+		if err != nil || len(out) == 0 {
+			b.Fatalf("err=%v", err)
+		}
+	}
+}
+
+func BenchmarkValidateCheckConstraints(b *testing.B) {
+	meta := &tableMeta{
+		Checks: []string{"balance >= 0", "credit_limit >= balance"},
+	}
+	doc := []byte(`{"id":42,"status":"active","balance":100,"credit_limit":500}`)
+	// Warm the compiled CHECK runner once.
+	if err := validateCheckConstraints(meta, doc); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := validateCheckConstraints(meta, doc); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

@@ -31,11 +31,11 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 				global.Limits = base.UserLimits
 				base.Relations = append(base.Relations, global)
 				base.RelationCount++
-				meta := *catalog.Tables[base.UserTable]
+				meta := cloneTableMeta(catalog.Tables[base.UserTable])
 				meta.PrimaryKey = "/key"
 				meta.Storage = global.Storage
 				meta.Indexes = nil
-				catalog.Tables[global.Table] = &meta
+				catalog.Tables[global.Table] = meta
 			}
 			for generation := 0; generation < 2; generation++ {
 				if generation != 0 {

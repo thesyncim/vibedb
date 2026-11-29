@@ -47,13 +47,14 @@ func (ix *Index) ExportSegment() *Segment {
 		Tokens: ix.tokens,
 		Lists:  make(map[uint64]*sealedPostings),
 	}
-	for h, spell := range ix.dict {
-		seg.Dict[h] = spell
+	for h, sp := range ix.dict {
+		seg.Dict[h] = string(ix.spellArena[sp.off : sp.off+sp.length])
 	}
 	for id, meta := range ix.docs {
 		seg.Lens[id] = meta.length
 	}
-	for term, p := range ix.post {
+	for term, idx := range ix.postIdx {
+		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			seg.Lists[term] = p.sealed
 		}
@@ -88,7 +89,7 @@ func OpenSegment(seg *Segment) (*Index, error) {
 		if s == nil || uint64(s.n) > uint64(seg.NDocs) {
 			return nil, fmt.Errorf("tin segment: bad list for term %d", term)
 		}
-		ix.post[term] = &postings{sealed: s}
+		ix.putPostingsLocked(term, postings{sealed: s})
 	}
 	for h, spell := range seg.Dict {
 		ix.learnLocked(h, []byte(spell))

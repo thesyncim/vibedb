@@ -203,7 +203,13 @@ func storageIdentityValid(identity string) bool {
 }
 
 func cloneTableMeta(source *tableMeta) *tableMeta {
-	clone := *source
+	clone := tableMeta{
+		PrimaryKey:                 source.PrimaryKey,
+		Storage:                    source.Storage,
+		Materialized:               source.Materialized,
+		Columnar:                   source.Columnar,
+		SealedRecoveryJournalBytes: source.SealedRecoveryJournalBytes,
+	}
 	if len(source.PrimaryKeys) != 0 {
 		clone.PrimaryKeys = append([]string(nil), source.PrimaryKeys...)
 	}

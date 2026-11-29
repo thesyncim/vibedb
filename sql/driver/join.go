@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibejson/x/byteview"
+
 	"github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -189,37 +191,56 @@ func (c *conn) materializeJoinRows(
 	if err != nil {
 		return query.Source{}, err
 	}
-	var database store.Database
-	collections := make(map[string]*store.Collection, len(dependencies))
-	for _, dependency := range dependencies {
-		collection, err := database.CreateCollection(dependency.name, store.Options{})
+	builders := make([]*store.Builder, len(dependencies))
+	for i := range dependencies {
+		b, err := store.NewBuilder(store.Options{})
 		if err != nil {
 			return query.Source{}, err
 		}
-		collections[dependency.name] = collection
+		builders[i] = b
 	}
 	budget := joinMaterializationBudget{limit: limit}
+	lastIdx := -1
 	var lastTable string
-	var lastCollection *store.Collection
 	if err := rows(func(table string, key, document []byte) error {
 		if err := budget.add(table, key, document); err != nil {
 			return err
 		}
-		collection := lastCollection
-		if collection == nil || table != lastTable {
-			collection = collections[table]
-			if collection == nil {
+		idx := lastIdx
+		if idx < 0 || table != lastTable {
+			idx = -1
+			for i := range dependencies {
+				if dependencies[i].name == table {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 {
 				return fmt.Errorf("vibedb: join materializer lost table %q", table)
 			}
+			lastIdx = idx
 			lastTable = table
-			lastCollection = collection
 		}
-		_, err := collection.Put(string(key), document)
-		return err
+		return builders[idx].Append(byteview.String(key), document)
 	}); err != nil {
 		return query.Source{}, err
 	}
-	return query.FromDatabase(database.Snapshot(), driving), nil
+	named := make([]query.NamedSnapshot, len(dependencies))
+	for i, dependency := range dependencies {
+		col, err := builders[i].Build()
+		if err != nil {
+			return query.Source{}, err
+		}
+		snap, err := col.Snapshot()
+		if err != nil {
+			return query.Source{}, err
+		}
+		named[i] = query.NamedSnapshot{
+			Name:     dependency.name,
+			Snapshot: snap,
+		}
+	}
+	return query.FromNamedSnapshots(named, driving), nil
 }
 
 type joinMaterializationBudget struct {
