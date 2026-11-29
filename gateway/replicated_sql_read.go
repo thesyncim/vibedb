@@ -125,14 +125,17 @@ func validateReplicatedSQLBatchReadRequest(
 }
 
 type sqlBatchReadWorkspace struct {
-	points     []ReplicatedTableBatchPoint
-	keyArena   []byte
-	argsBuf    []any
-	numArgsBuf []query.Number
-	strArgsBuf []string
+	points      []ReplicatedTableBatchPoint
+	keyArena    []byte
+	argsBuf     []any
+	numArgsBuf  []query.Number
+	strArgsBuf  []string
+	bound       BoundPlan
+	bindScratch planBindScratch
 }
 
 func (ws *sqlBatchReadWorkspace) reset() {
+	ws.bound = BoundPlan{}
 	clear(ws.points)
 	if cap(ws.points) > 1024 {
 		ws.points = nil
@@ -232,10 +235,10 @@ func lowerReplicatedSQLBatchReadInto(
 		if prepared.statement.Kind != sqlast.KindSelect || prepared.statement.Select == nil {
 			return nil, ErrReplicatedSQLReadUnsupported
 		}
-		bound, err := prepared.Bind(args)
-		if err != nil {
+		if err := prepared.bindIntoWithScratch(args, &ws.bound, &ws.bindScratch); err != nil {
 			return nil, err
 		}
+		bound := &ws.bound
 		entry, replicated := snapshot.replicatedTableAtBytes(byteview.Bytes(bound.table))
 		if !replicated {
 			seenLegacy = true

@@ -211,6 +211,42 @@ func (executor *Executor) planReplicatedSQLTransactionWithData(
 	)
 }
 
+type replicatedSQLPlanWorkspace struct {
+	argsBuf     []any
+	numArgsBuf  []query.Number
+	strArgsBuf  []string
+	boundWrite  BoundWritePlan
+	bindScratch sqldriver.ConstraintBindScratch
+}
+
+func (ws *replicatedSQLPlanWorkspace) reset() {
+	ws.boundWrite = BoundWritePlan{}
+	clear(ws.argsBuf)
+	if cap(ws.argsBuf) > 256 {
+		ws.argsBuf = nil
+	} else {
+		ws.argsBuf = ws.argsBuf[:0]
+	}
+	clear(ws.numArgsBuf)
+	if cap(ws.numArgsBuf) > 256 {
+		ws.numArgsBuf = nil
+	} else {
+		ws.numArgsBuf = ws.numArgsBuf[:0]
+	}
+	clear(ws.strArgsBuf)
+	if cap(ws.strArgsBuf) > 256 {
+		ws.strArgsBuf = nil
+	} else {
+		ws.strArgsBuf = ws.strArgsBuf[:0]
+	}
+}
+
+var replicatedSQLPlanWorkspacePool = sync.Pool{
+	New: func() any {
+		return &replicatedSQLPlanWorkspace{}
+	},
+}
+
 func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 	ctx context.Context,
 	snapshot *Snapshot,
@@ -261,13 +297,29 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 			}
 		}
 	}()
+	var singleWS *replicatedSQLPlanWorkspace
+	if len(queries) == 1 {
+		singleWS = replicatedSQLPlanWorkspacePool.Get().(*replicatedSQLPlanWorkspace)
+		defer func() {
+			singleWS.reset()
+			replicatedSQLPlanWorkspacePool.Put(singleWS)
+		}()
+	}
 	replicatedCount := 0
 	var encodedFlatBytes uint64
 	for index := range queries {
 		if err := validateTypedQuery(ctx, &queries[index]); err != nil {
 			return nil, false, err
 		}
-		args, err := queryRuntimeArgs(queries[index].Params)
+		var args []any
+		var err error
+		if singleWS != nil {
+			args, singleWS.argsBuf, singleWS.numArgsBuf, singleWS.strArgsBuf, err = queryRuntimeArgsRefInto(
+				queries[index].Params, singleWS.argsBuf, singleWS.numArgsBuf, singleWS.strArgsBuf,
+			)
+		} else {
+			args, err = queryRuntimeArgs(queries[index].Params)
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -319,6 +371,11 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 			if err != nil {
 				return nil, true, err
 			}
+		} else if singleWS != nil {
+			if err = prepared.bindWriteIntoWithScratch(args, &singleWS.boundWrite, &singleWS.bindScratch); err != nil {
+				return nil, false, err
+			}
+			bound = &singleWS.boundWrite
 		} else {
 			bound, err = prepared.BindWrite(args)
 			if err != nil {

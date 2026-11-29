@@ -286,3 +286,55 @@ func BenchmarkReplicatedLeaderHintCacheLookup(b *testing.B) {
 		_, _, _ = cache.lookup(route)
 	}
 }
+
+func TestReplicatedLeaderHintCacheAdvancingCommitAllocatesNothing(t *testing.T) {
+	route, _, states := testReplicatedRouteCommand(t)
+	endpoint := route.Replicas[1]
+	state := states[endpoint.Address]
+	cache := newReplicatedLeaderHintCache(4)
+	cache.publish(route, endpoint, state)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		state.Commit++
+		state.Applied++
+		cache.publish(route, endpoint, state)
+	}); allocs != 0 {
+		t.Fatalf("publish with advancing Commit/Applied allocs = %v, want 0", allocs)
+	}
+	// Invalidation with the advanced Commit/Applied still clears the same-fence hint.
+	cache.invalidate(route, endpoint, state)
+	if _, _, ok := cache.lookup(route); ok {
+		t.Fatal("invalidation with advanced Commit/Applied did not clear same-fence hint")
+	}
+}
+
+func BenchmarkReplicatedLeaderHintCachePublishAdvancingCommit(b *testing.B) {
+	route, _, states := testReplicatedRouteCommand(b)
+	endpoint := route.Replicas[1]
+	base := states[endpoint.Address]
+	cache := newReplicatedLeaderHintCache(DefaultReplicatedLeaderHintCapacity)
+	cache.publish(route, endpoint, base)
+
+	b.Run("C1", func(b *testing.B) {
+		st := base
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			st.Commit++
+			st.Applied++
+			cache.publish(route, endpoint, st)
+		}
+	})
+	b.Run("C8", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetParallelism(8)
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			st := base
+			for pb.Next() {
+				st.Commit++
+				st.Applied++
+				cache.publish(route, endpoint, st)
+			}
+		})
+	})
+}

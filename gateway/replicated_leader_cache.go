@@ -120,6 +120,14 @@ func sameReplicatedEndpoint(left, right ReplicatedEndpoint) bool {
 		left.Address == right.Address
 }
 
+// sameReplicatedLeaderHintState compares the routing-relevant leader identity
+// and serving fence of two member states. Monotonically advancing Commit,
+// Applied, and CheckpointApplied indices do not change the leader route, so
+// steady-state concurrent writes do not serialize on set.mu or churn set.hot.
+func sameReplicatedLeaderHintState(left, right shardservice.ReplicatedMemberState) bool {
+	return left.Fence == right.Fence && left.LeaderID == right.LeaderID
+}
+
 func (cache *replicatedLeaderHintCache) lookup(
 	route ReplicatedRoute,
 ) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, bool) {
@@ -178,17 +186,17 @@ func (cache *replicatedLeaderHintCache) publish(
 	if set == nil {
 		return
 	}
-	// Lock-free fast check: steady-state reads hit the unchanged hot leader hint
-	// without acquiring set.mu at all.
+	// Lock-free fast check: steady-state reads and writes hit the unchanged hot
+	// leader hint without acquiring set.mu or allocating a new entry.
 	if hot := set.hot.Load(); hot != nil && hot.matches(key) &&
 		hot.catalogIncarnation == next.catalogIncarnation &&
 		hot.catalogReplicaSet == next.catalogReplicaSet &&
 		sameReplicatedEndpoint(hot.endpoint, next.endpoint) &&
-		hot.state == next.state {
+		sameReplicatedLeaderHintState(hot.state, next.state) {
 		return
 	}
-	// Steady-state reads hit an unchanged leader hint; check under RLock first
-	// so concurrent readers do not serialize on an exclusive write lock.
+	// Steady-state reads and writes hit an unchanged leader hint; check under
+	// RLock first so concurrent callers do not serialize on an exclusive write lock.
 	set.mu.RLock()
 	for way := uint8(0); way < set.ways; way++ {
 		entry := &set.entries[way]
@@ -196,7 +204,7 @@ func (cache *replicatedLeaderHintCache) publish(
 			unchanged := entry.catalogIncarnation == next.catalogIncarnation &&
 				entry.catalogReplicaSet == next.catalogReplicaSet &&
 				sameReplicatedEndpoint(entry.endpoint, next.endpoint) &&
-				entry.state == next.state
+				sameReplicatedLeaderHintState(entry.state, next.state)
 			set.mu.RUnlock()
 			if unchanged {
 				published := next
@@ -255,10 +263,11 @@ func (cache *replicatedLeaderHintCache) invalidate(
 		// Compare the exact hint consumed by the caller. A slow failure must
 		// not erase a newer term concurrently published by another request.
 		if entry.matches(key) && sameReplicatedEndpoint(entry.endpoint, endpoint) &&
-			entry.state == state {
+			sameReplicatedLeaderHintState(entry.state, state) {
 			*entry = replicatedLeaderHintEntry{}
 			if hot := set.hot.Load(); hot != nil && hot.matches(key) &&
-				sameReplicatedEndpoint(hot.endpoint, endpoint) && hot.state == state {
+				sameReplicatedEndpoint(hot.endpoint, endpoint) &&
+				sameReplicatedLeaderHintState(hot.state, state) {
 				set.hot.Store(nil)
 			}
 			break

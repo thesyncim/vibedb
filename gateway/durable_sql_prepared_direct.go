@@ -166,7 +166,11 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 	}
 	if executor == nil || executor.data == nil || ctx == nil || plan == nil || plan.Key != key || !key.Valid() ||
 		len(tenant) == 0 || requestledger.Digest(sha256.Sum256(tenant)) != key.TenantDigest || plan.CatalogGeneration == 0 ||
-		plan.RequestDigest != replicatedSQLTransactionRequestDigest(queries) || !preparedDirectEligibleWithSnapshot(snap, queries, []ReplicatedTransactionTarget{plan.Target}) {
+		plan.RequestDigest != replicatedSQLTransactionRequestDigest(queries) {
+		return DurableSQLRequestResult{}, ErrDurableSQLRequest
+	}
+	singleTarget := [1]ReplicatedTransactionTarget{plan.Target}
+	if !preparedDirectEligibleWithSnapshot(snap, queries, singleTarget[:]) {
 		return DurableSQLRequestResult{}, ErrDurableSQLRequest
 	}
 	profile, err := executor.profile(queries)
@@ -190,7 +194,7 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 		// Attribute locality only while the prepared route belongs to this
 		// catalog generation; a recovered old recipe must not skew a new map.
 		if lease.generation == plan.CatalogGeneration {
-			executor.observeMutationPressure(lease.snapshot, []ReplicatedTransactionTarget{plan.Target})
+			executor.observeMutationPressure(lease.snapshot, singleTarget[:])
 		}
 		lease.release()
 	}

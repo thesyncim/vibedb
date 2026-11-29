@@ -505,28 +505,40 @@ func (b *BoundWritePlan) requiresIndexTransaction() bool {
 // predicate and, for a whole-document UPDATE, proves the replacement document
 // cannot move the row to another shard.
 func (p *PreparedPlan) BindWrite(args []any) (*BoundWritePlan, error) {
-	if p == nil || p.manifest == nil {
-		return nil, &PlanError{Reason: "incomplete prepared write plan", cause: ErrDistributedWriteUnsupported}
+	bound := &BoundWritePlan{}
+	if err := p.bindWriteIntoWithScratch(args, bound, nil); err != nil {
+		return nil, err
+	}
+	return bound, nil
+}
+
+func (p *PreparedPlan) bindWriteIntoWithScratch(
+	args []any,
+	bound *BoundWritePlan,
+	scratch *sqldriver.ConstraintBindScratch,
+) error {
+	if p == nil || p.manifest == nil || bound == nil {
+		return &PlanError{Reason: "incomplete prepared write plan", cause: ErrDistributedWriteUnsupported}
 	}
 	if len(args) != p.params {
-		return nil, &PlanError{
+		return &PlanError{
 			Table:  p.table,
 			Reason: fmt.Sprintf("got %d parameters, want %d", len(args), p.params),
 			cause:  ErrPlanParameters,
 		}
 	}
 	if err := validateGatewayBindArgs(args); err != nil {
-		return nil, err
+		return err
 	}
 	if p.alwaysReason != "" {
 		// A shape refused at prepare time is unbindable by design: it can never
 		// resolve to one shard for any parameter values, so refuse before binding
 		// or routing rather than carrying a plan that routeWrite would reject.
-		return nil, &PlanError{
+		return &PlanError{
 			Table: p.table, Reason: p.alwaysReason, cause: ErrDistributedWriteUnsupported,
 		}
 	}
-	bound := &BoundWritePlan{
+	*bound = BoundWritePlan{
 		generation:   p.generation,
 		table:        p.table,
 		distribution: p.distribution,
@@ -539,32 +551,40 @@ func (p *PreparedPlan) BindWrite(args []any) (*BoundWritePlan, error) {
 	case sqlast.KindInsert:
 		keys, document, documents, err := p.bindInsertRowKeys(args)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrPlanParameters, err)
+			return fmt.Errorf("%w: %w", ErrPlanParameters, err)
 		}
 		bound.rowKeys = keys
 		bound.insertDoc = document
 		bound.insertDocs = documents
 		if err := p.bindGlobalIndexInserts(bound, args); err != nil {
-			return nil, err
+			return err
 		}
 	case sqlast.KindUpdate, sqlast.KindDelete:
 		if p.constraints == nil {
-			return nil, &PlanError{
+			return &PlanError{
 				Table:  p.table,
 				Reason: "write predicate was not compiled at prepare time",
 				cause:  ErrDistributedWriteUnsupported,
 			}
 		}
-		cons, err := p.constraints.Bind(args)
+		var (
+			cons distribution.BoundConstraints
+			err  error
+		)
+		if scratch != nil {
+			cons, err = p.constraints.BindInto(scratch, args)
+		} else {
+			cons, err = p.constraints.Bind(args)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrPlanParameters, err)
+			return fmt.Errorf("%w: %w", ErrPlanParameters, err)
 		}
 		bound.constraints = cons
 		if p.statement.Kind == sqlast.KindUpdate {
 			if len(p.statement.Update.Assignments) == 0 {
 				doc, err := writeOperandDocument(p.statement.Update.Doc, args)
 				if err != nil {
-					return nil, fmt.Errorf("%w: %w", ErrPlanParameters, err)
+					return fmt.Errorf("%w: %w", ErrPlanParameters, err)
 				}
 				bound.updateDoc = doc
 			} else {
@@ -573,7 +593,7 @@ func (p *PreparedPlan) BindWrite(args []any) (*BoundWritePlan, error) {
 			}
 		}
 	}
-	return bound, nil
+	return nil
 }
 
 func (p *PreparedPlan) bindGlobalIndexInserts(
