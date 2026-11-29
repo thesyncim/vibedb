@@ -78,7 +78,10 @@ type session struct {
 	cancelActive      bool
 	cancelShutdown    bool
 	cancelBackend     func()
+	statementTimeout  time.Duration
+	statementDeadline time.Time
 	statementTimer    *time.Timer
+	statementTimerFn  func()
 	statementTimedOut bool
 	// Activity telemetry read concurrently by pg_stat_activity under cancelMu.
 	startedAt        time.Time
@@ -152,7 +155,7 @@ type session struct {
 	// directPending is the ordered, not-yet-answered queue for this connection.
 	directPool    chan *directPooledSession
 	directCreated int
-	directPending []*pendingDirectExec
+	directPending []pendingDirectExec
 	activeRoleSet bool
 
 	// Asynchronous LISTEN / NOTIFY state. notifyMu protects notifyQueue,
@@ -207,10 +210,96 @@ const directPreparedCacheMaxEntries = 32
 // cache of prepared statements validated by BackendStatementParseReuser
 // (layoutEpoch). Each pooled session is owned by at most one goroutine at a
 // time, so its cache needs no lock.
+type directExecWork struct {
+	text     string
+	rawSQL   string
+	kind     sqlast.Kind
+	args     []any
+	srv      *Server
+	dbName   string
+	userName string
+}
+
 type directPooledSession struct {
 	sess  BackendSession
 	cache map[string]BackendStatement
 	order []string
+
+	// Long-lived worker state for pipelined autocommit writes. At most one
+	// job is in flight per pooled session at any time (guarded by directPool).
+	workCh        chan directExecWork
+	doneCh        chan struct{}
+	workerDone    chan struct{}
+	detachedArgs  []any
+	detachedSlots []boundValueSlot
+	detachedBuf   []byte
+	resKind       sqlast.Kind
+	resRows       int64
+	resErr        error
+}
+
+func (p *directPooledSession) startWorker() {
+	if p.workCh != nil {
+		return
+	}
+	p.workCh = make(chan directExecWork, 1)
+	p.doneCh = make(chan struct{}, 1)
+	p.workerDone = make(chan struct{})
+	go p.workerLoop()
+}
+
+func (p *directPooledSession) workerLoop() {
+	defer close(p.workerDone)
+	const maxSerializationRetries = 8
+	for job := range p.workCh {
+		execStart := time.Now()
+		p.resKind = 0
+		p.resRows = 0
+		p.resErr = nil
+		for attempt := 0; ; attempt++ {
+			var (
+				prepared BackendStatement
+				cached   bool
+				prepErr  error
+			)
+			if attempt == 0 {
+				prepared, cached, prepErr = p.getOrPrepare(context.Background(), job.text)
+			} else {
+				p.evict(job.text)
+				prepared, prepErr = p.sess.Prepare(context.Background(), job.text)
+			}
+			if prepErr != nil {
+				p.resErr = prepErr
+				break
+			}
+			result, execErr := prepared.Exec(context.Background(), job.args)
+			if execErr == nil {
+				if !cached {
+					if reuser, ok := prepared.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
+						p.store(job.text, prepared)
+					} else {
+						_ = prepared.Close()
+					}
+				}
+				job.srv.recordStatementStat(job.dbName, job.userName, job.rawSQL, time.Since(execStart), result.RowsAffected)
+				p.resKind = job.kind
+				p.resRows = result.RowsAffected
+				break
+			}
+			if cached {
+				p.evict(job.text)
+			} else {
+				_ = prepared.Close()
+			}
+			if pg, ok := classifiedProtocolError(asPGErrorIn(execErr, job.text)); ok &&
+				pg.code == sqlstateSerializationFailure && attempt < maxSerializationRetries {
+				continue
+			}
+			p.resErr = execErr
+			break
+		}
+		p.doneCh <- struct{}{}
+	}
 }
 
 func (p *directPooledSession) getOrPrepare(ctx context.Context, text string) (st BackendStatement, cached bool, err error) {
@@ -288,9 +377,19 @@ func (p *directPooledSession) close() error {
 	if p == nil {
 		return nil
 	}
+	if p.workCh != nil {
+		close(p.workCh)
+		<-p.workerDone
+		p.workCh = nil
+		p.doneCh = nil
+		p.workerDone = nil
+	}
 	p.clearCache()
 	p.cache = nil
 	p.order = nil
+	p.detachedArgs = nil
+	p.detachedSlots = nil
+	p.detachedBuf = nil
 	if p.sess != nil {
 		return p.sess.Close()
 	}
@@ -302,13 +401,9 @@ func (p *directPooledSession) close() error {
 // drainDirectPending.
 type pendingDirectExec struct {
 	kind pendingDirectKind
-	// done, pooled, text, stmtKind, rows, and err apply only to pendingDirectExecResult.
-	done     chan struct{}
-	pooled   *directPooledSession
-	text     string
-	stmtKind sqlast.Kind
-	rows     int64
-	err      error
+	// pooled and text apply only to pendingDirectExecResult.
+	pooled *directPooledSession
+	text   string
 	// txStatus applies only to pendingDirectReadyForQuery.
 	txStatus byte
 }
@@ -585,20 +680,32 @@ func (s *session) shutdownCancel() {
 // execution is single-threaded, so command windows never nest.
 func (s *session) beginCancelable() {
 	s.bindCancellationCheck()
-	timeout := s.durationParam("statement_timeout")
+	timeout := s.statementTimeout
 	s.cancelMu.Lock()
-	if s.statementTimer != nil {
-		s.statementTimer.Stop()
-		s.statementTimer = nil
-	}
 	s.statementTimedOut = false
 	s.queryCancel.Reset()
 	s.cancelActive = true
 	s.activityState = "active"
 	if s.cancelShutdown {
+		if s.statementTimer != nil {
+			s.statementTimer.Stop()
+		}
 		s.queryCancel.Cancel()
 	} else if timeout > 0 {
-		s.statementTimer = time.AfterFunc(timeout, s.triggerStatementTimeout)
+		s.statementDeadline = time.Now().Add(timeout)
+		if s.statementTimer == nil {
+			if s.statementTimerFn == nil {
+				s.statementTimerFn = s.triggerStatementTimeout
+			}
+			s.statementTimer = time.AfterFunc(timeout, s.statementTimerFn)
+		} else {
+			s.statementTimer.Reset(timeout)
+		}
+	} else {
+		s.statementDeadline = time.Time{}
+		if s.statementTimer != nil {
+			s.statementTimer.Stop()
+		}
 	}
 	s.cancelMu.Unlock()
 }
@@ -606,7 +713,7 @@ func (s *session) beginCancelable() {
 func (s *session) triggerStatementTimeout() {
 	s.cancelMu.Lock()
 	defer s.cancelMu.Unlock()
-	if !s.cancelActive {
+	if !s.cancelActive || s.statementDeadline.IsZero() || time.Now().Before(s.statementDeadline) {
 		return
 	}
 	s.statementTimedOut = true
@@ -623,7 +730,26 @@ func (s *session) wasStatementTimeout() bool {
 	return timedOut
 }
 
+func (s *session) updateCachedParam(name, value string) {
+	if name != "statement_timeout" {
+		return
+	}
+	if value == "" || value == "0" {
+		s.statementTimeout = 0
+		return
+	}
+	ms, err := parsePGDurationMillis(value)
+	if err != nil || ms <= 0 {
+		s.statementTimeout = 0
+		return
+	}
+	s.statementTimeout = time.Duration(ms) * time.Millisecond
+}
+
 func (s *session) durationParam(name string) time.Duration {
+	if name == "statement_timeout" {
+		return s.statementTimeout
+	}
 	raw, ok := s.params[name]
 	if !ok || raw == "" || raw == "0" {
 		return 0
@@ -650,8 +776,8 @@ func (s *session) endCancelable() {
 	s.cancelMu.Lock()
 	if s.statementTimer != nil {
 		s.statementTimer.Stop()
-		s.statementTimer = nil
 	}
+	s.statementDeadline = time.Time{}
 	s.statementTimedOut = false
 	s.cancelActive = false
 	s.queryCancel.Reset()
@@ -723,11 +849,17 @@ func (s *session) release() {
 	// connection does not cancel it (matching this backend's documented "server
 	// retains the request for automatic recovery" outcome-unknown contract).
 	// Wait so every borrowed BackendSession can be closed below, not leaked.
-	for _, pending := range s.directPending {
-		if pending.done != nil {
-			<-pending.done
-		}
-		if pending.pooled != nil {
+	s.cancelMu.Lock()
+	if s.statementTimer != nil {
+		s.statementTimer.Stop()
+		s.statementTimer = nil
+	}
+	s.cancelMu.Unlock()
+
+	for i := range s.directPending {
+		pending := &s.directPending[i]
+		if pending.kind == pendingDirectExecResult && pending.pooled != nil {
+			<-pending.pooled.doneCh
 			_ = pending.pooled.close()
 		}
 	}
@@ -882,6 +1014,7 @@ func (s *session) startup() error {
 func (s *session) negotiate(body []byte) error {
 	for name, p := range parameters {
 		s.params[name] = p.initial
+		s.updateCachedParam(name, p.initial)
 	}
 	f := fields{b: body}
 	for {
@@ -1077,6 +1210,7 @@ func (s *session) startupParameter(name, value string) error {
 		}
 	}
 	s.params[canonical] = value
+	s.updateCachedParam(canonical, value)
 	return nil
 }
 
@@ -2399,71 +2533,26 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 		return false, nil
 	}
 	s.invalidateRuntimePortals(p)
-	args := detachBoundArgs(p.args)
+	pooled.startWorker()
+	args := detachBoundArgsInto(p.args, &pooled.detachedArgs, &pooled.detachedSlots, &pooled.detachedBuf)
 	// lowered is what stmt.runtime was itself compiled from (numbered
 	// parameters and schema-qualification already rewritten, see prepare);
 	// stmt.sql is the original client text, kept only for error messages.
-	text, kind := stmt.lowered, stmt.runtime.Kind()
-	rawSQL, srv, dbName, userName := stmt.sql, s.server, s.database, s.user
-	pending := &pendingDirectExec{kind: pendingDirectExecResult, done: make(chan struct{}), pooled: pooled, text: rawSQL}
-	go func() {
-		defer close(pending.done)
-		execStart := time.Now()
-		// A concurrent direct write can lose an optimistic-concurrency race
-		// against another lane committing to the same shard between this
-		// statement's planning and its proposal — SQLSTATE 40001,
-		// serialization_failure, guarantees nothing was applied. The
-		// single-lane synchronous path never had a concurrent lane to lose
-		// that race against, so it never needed to retry; concurrent lanes
-		// do. On attempt 0 we reuse the pooled session's cached preparation
-		// when ReusableForParse() (layoutEpoch) still holds; retries evict
-		// and re-prepare fresh against current catalog state.
-		const maxSerializationRetries = 8
-		for attempt := 0; ; attempt++ {
-			var (
-				prepared BackendStatement
-				cached   bool
-				prepErr  error
-			)
-			if attempt == 0 {
-				prepared, cached, prepErr = pooled.getOrPrepare(context.Background(), text)
-			} else {
-				pooled.evict(text)
-				prepared, prepErr = pooled.sess.Prepare(context.Background(), text)
-			}
-			if prepErr != nil {
-				pending.err = prepErr
-				return
-			}
-			result, execErr := prepared.Exec(context.Background(), args)
-			if execErr == nil {
-				if !cached {
-					if reuser, ok := prepared.(BackendStatementParseReuser); ok && reuser.ReusableForParse() {
-						pooled.store(text, prepared)
-					} else {
-						_ = prepared.Close()
-					}
-				}
-				srv.recordStatementStat(dbName, userName, rawSQL, time.Since(execStart), result.RowsAffected)
-				pending.stmtKind = kind
-				pending.rows = result.RowsAffected
-				return
-			}
-			if cached {
-				pooled.evict(text)
-			} else {
-				_ = prepared.Close()
-			}
-			if pg, ok := classifiedProtocolError(asPGErrorIn(execErr, text)); ok &&
-				pg.code == sqlstateSerializationFailure && attempt < maxSerializationRetries {
-				continue
-			}
-			pending.err = execErr
-			return
-		}
-	}()
+	pooled.workCh <- directExecWork{
+		text:     stmt.lowered,
+		rawSQL:   stmt.sql,
+		kind:     stmt.runtime.Kind(),
+		args:     args,
+		srv:      s.server,
+		dbName:   s.database,
+		userName: s.user,
+	}
 	p.state = portalExhausted
-	s.directPending = append(s.directPending, pending)
+	s.directPending = append(s.directPending, pendingDirectExec{
+		kind:   pendingDirectExecResult,
+		pooled: pooled,
+		text:   stmt.sql,
+	})
 	return true, nil
 }
 
@@ -2478,6 +2567,13 @@ func (s *session) executeRuntimeExecAsync(p *portal) (handled bool, err error) {
 // allocations remain O(1) regardless of parameter count while preserving the
 // exact pointer-shaped scalar types expected by the SQL runtime.
 func detachBoundArgs(args []any) []any {
+	var out []any
+	var slots []boundValueSlot
+	var buf []byte
+	return detachBoundArgsInto(args, &out, &slots, &buf)
+}
+
+func detachBoundArgsInto(args []any, outPtr *[]any, slotsPtr *[]boundValueSlot, bufPtr *[]byte) []any {
 	if len(args) == 0 {
 		return nil
 	}
@@ -2523,14 +2619,33 @@ func detachBoundArgs(args []any) []any {
 			totalBytes += len(v.Src)
 		}
 	}
-	out := make([]any, len(args))
+	out := *outPtr
+	if cap(out) < len(args) {
+		out = make([]any, len(args))
+	} else {
+		out = out[:len(args)]
+		clear(out)
+	}
+	*outPtr = out
 	var slots []boundValueSlot
 	if needSlots {
-		slots = make([]boundValueSlot, len(args))
+		slots = *slotsPtr
+		if cap(slots) < len(args) {
+			slots = make([]boundValueSlot, len(args))
+		} else {
+			slots = slots[:len(args)]
+			clear(slots)
+		}
+		*slotsPtr = slots
 	}
 	var buf []byte
 	if totalBytes > 0 {
-		buf = make([]byte, 0, totalBytes)
+		buf = *bufPtr
+		if cap(buf) < totalBytes {
+			buf = make([]byte, 0, totalBytes)
+		} else {
+			buf = buf[:0]
+		}
 	}
 	copyString := func(s string) string {
 		if len(s) == 0 {
@@ -2599,6 +2714,11 @@ func detachBoundArgs(args []any) []any {
 			out[i] = a
 		}
 	}
+	if cap(buf) <= 64<<10 {
+		*bufPtr = buf[:0]
+	} else {
+		*bufPtr = nil
+	}
 	return out
 }
 
@@ -2617,9 +2737,8 @@ func (s *session) drainDirectPendingIfAny() error {
 // group commits log entries strictly in submission order, entries already
 // resolve in the order they must be answered in — this never reorders.
 func (s *session) drainDirectPending() error {
-	for len(s.directPending) > 0 {
-		item := s.directPending[0]
-		s.directPending = s.directPending[1:]
+	for i := range s.directPending {
+		item := s.directPending[i]
 		switch item.kind {
 		case pendingDirectParseComplete:
 			s.w.parseComplete()
@@ -2628,16 +2747,29 @@ func (s *session) drainDirectPending() error {
 		case pendingDirectNoData:
 			s.w.noData()
 		case pendingDirectExecResult:
-			<-item.done
+			<-item.pooled.doneCh
+			resKind := item.pooled.resKind
+			resRows := item.pooled.resRows
+			resErr := item.pooled.resErr
 			s.directPool <- item.pooled
-			if item.err != nil {
-				pg, ok := classifiedProtocolError(asPGErrorIn(item.err, item.text))
+			if resErr != nil {
+				pg, ok := classifiedProtocolError(asPGErrorIn(resErr, item.text))
 				if !ok {
-					return item.err
+					// Drain remaining in-flight pooled workers back to directPool
+					// so closeDirectPool can stop every goroutine cleanly.
+					for j := i + 1; j < len(s.directPending); j++ {
+						if rem := s.directPending[j]; rem.kind == pendingDirectExecResult && rem.pooled != nil {
+							<-rem.pooled.doneCh
+							s.directPool <- rem.pooled
+						}
+					}
+					clear(s.directPending)
+					s.directPending = s.directPending[:0]
+					return resErr
 				}
 				s.w.errorResponse(pg)
 			} else {
-				s.w.commandCompleteRuntime(item.stmtKind, item.rows, "")
+				s.w.commandCompleteRuntime(resKind, resRows, "")
 			}
 		case pendingDirectReadyForQuery:
 			if item.txStatus == statusIdle {
@@ -2646,6 +2778,8 @@ func (s *session) drainDirectPending() error {
 			s.w.readyForQuery(item.txStatus)
 		}
 	}
+	clear(s.directPending)
+	s.directPending = s.directPending[:0]
 	return s.flush()
 }
 
@@ -3057,6 +3191,7 @@ func (s *session) setParameter(name string, p *parameter, value string) {
 	// SET text may borrow the current simple Query message. The session map
 	// outlives that reader buffer, so this is the ownership boundary.
 	s.params[name] = strings.Clone(value)
+	s.updateCachedParam(name, value)
 	if p.report {
 		s.w.parameterStatus(name, value)
 	}

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
@@ -442,7 +443,8 @@ func (p *PreparedPlan) BindInto(args []any, dst *BoundPlan) error {
 func validateGatewayBindArgs(args []any) error {
 	for ordinal, value := range args {
 		switch value.(type) {
-		case nil, bool, string, []byte, vibejson.RawValue,
+		case nil, bool, string, *string, []byte, *[]byte, vibejson.RawValue,
+			query.Number, *query.Number,
 			int, int8, int16, int32, int64,
 			uint, uint8, uint16, uint32, uint64,
 			float32, float64:
@@ -1189,6 +1191,13 @@ func bindPlanOperand(limit *sqlast.Operand, args []any, name string) (int, error
 			if !ok {
 				return 0, fmt.Errorf("%w: %s requires an integer", ErrPlanParameters, name)
 			}
+		case query.Number:
+			spelling = byteview.Bytes(string(value))
+		case *query.Number:
+			if value == nil {
+				return 0, fmt.Errorf("%w: %s requires an integer", ErrPlanParameters, name)
+			}
+			spelling = byteview.Bytes(string(*value))
 		case int:
 			if value < 0 || uint64(value) > 1<<31-1 {
 				return 0, fmt.Errorf("%w: invalid %s integer", ErrPlanParameters, name)

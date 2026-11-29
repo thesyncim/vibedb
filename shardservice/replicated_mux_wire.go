@@ -615,6 +615,18 @@ func decodeReplicatedMuxRequestInto(
 	reuseReadBuf bool,
 ) (decoded decodedMuxRequest, body []byte, fromScratch bool, charged int64, err error) {
 	var header [5]byte
+	return decodeReplicatedMuxRequestIntoReuse(r, budget, routes, scratch, reuseReadBuf, &header, nil)
+}
+
+func decodeReplicatedMuxRequestIntoReuse(
+	r io.Reader,
+	budget *replicatedFrameByteBudget,
+	routes *serverRouteTable,
+	scratch []byte,
+	reuseReadBuf bool,
+	header *[5]byte,
+	dstReq *ReplicatedRequest,
+) (decoded decodedMuxRequest, body []byte, fromScratch bool, charged int64, err error) {
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return decodedMuxRequest{}, nil, false, 0, err
 	}
@@ -684,12 +696,16 @@ func decodeReplicatedMuxRequestInto(
 			}, body, fromScratch, charged, nil
 		}
 		op := ReplicatedOperation(d.u8())
-		req := &ReplicatedRequest{
-			Operation:  op,
-			Authority:  key.authority,
-			Capability: key.capability,
-			Fence:      key.fence,
+		req := dstReq
+		if req == nil {
+			req = &ReplicatedRequest{}
+		} else {
+			*req = ReplicatedRequest{}
 		}
+		req.Operation = op
+		req.Authority = key.authority
+		req.Capability = key.capability
+		req.Fence = key.fence
 		switch op {
 		case ReplicatedReadLeader, ReplicatedReadFollower:
 			req.Relation = replication.RelationID(d.u8())
@@ -750,7 +766,13 @@ func decodeReplicatedMuxRequestInto(
 
 	// Full multiplexed request ('X').
 	regHandle := d.u32()
-	req := &ReplicatedRequest{Operation: ReplicatedOperation(d.u8())}
+	req := dstReq
+	if req == nil {
+		req = &ReplicatedRequest{}
+	} else {
+		*req = ReplicatedRequest{}
+	}
+	req.Operation = ReplicatedOperation(d.u8())
 	req.Authority.Node = d.fixed16()
 	req.Authority.Generation = d.u64()
 	req.Capability = serviceauthz.Capability(d.u64())
@@ -826,26 +848,39 @@ func decodeReplicatedMuxResponsePayload(
 	body []byte,
 	detachPayloads bool,
 ) (status uint8, flags uint8, resp *ReplicatedResponse, err error) {
+	var dst ReplicatedResponse
+	status, flags, ok, err := decodeReplicatedMuxResponsePayloadInto(body, &dst, detachPayloads)
+	if err != nil || !ok {
+		return status, flags, nil, err
+	}
+	return status, flags, &dst, nil
+}
+
+func decodeReplicatedMuxResponsePayloadInto(
+	body []byte,
+	response *ReplicatedResponse,
+	detachPayloads bool,
+) (status uint8, flags uint8, hasResp bool, err error) {
 	d := deccur{b: body}
 	status = d.u8()
 	flags = d.u8()
 	if status == muxStatusUnknownRouteHandle {
 		if err := d.end(); err != nil {
-			return 0, 0, nil, err
+			return 0, 0, false, err
 		}
-		return status, flags, nil, nil
+		return status, flags, false, nil
 	}
 	if status != muxStatusOK {
-		return 0, 0, nil, ErrReplicatedWire
+		return 0, 0, false, ErrReplicatedWire
 	}
-	response := &ReplicatedResponse{
+	*response = ReplicatedResponse{
 		Kind:    ReplicatedResponseKind(d.u8()),
 		Refusal: ReplicatedRefusalCode(d.u8()),
 	}
 	response.Outcome.Code = raftserve.OutcomeCode(d.u8())
 	stateMarker := d.u8()
 	if stateMarker > 1 {
-		return 0, 0, nil, errBadPresence
+		return 0, 0, false, errBadPresence
 	}
 	response.HasState = stateMarker == 1
 	if response.HasState {
@@ -871,12 +906,12 @@ func decodeReplicatedMuxResponsePayload(
 		}
 	}
 	if err := d.end(); err != nil {
-		return 0, 0, nil, err
+		return 0, 0, false, err
 	}
 	if !validReplicatedResponse(response) {
-		return 0, 0, nil, ErrReplicatedWire
+		return 0, 0, false, ErrReplicatedWire
 	}
-	return status, flags, response, nil
+	return status, flags, true, nil
 }
 
 // decodeReplicatedMuxCompactResponsePayload decodes a compact multiplexed read
@@ -888,6 +923,21 @@ func decodeReplicatedMuxCompactResponsePayload(
 	maxValueBytes int,
 	detachPayloads bool,
 ) (flags uint8, resp *ReplicatedResponse, err error) {
+	var dst ReplicatedResponse
+	flags, err = decodeReplicatedMuxCompactResponsePayloadInto(body, fence, maxValueBytes, &dst, detachPayloads)
+	if err != nil {
+		return 0, nil, err
+	}
+	return flags, &dst, nil
+}
+
+func decodeReplicatedMuxCompactResponsePayloadInto(
+	body []byte,
+	fence ReplicatedFence,
+	maxValueBytes int,
+	response *ReplicatedResponse,
+	detachPayloads bool,
+) (flags uint8, err error) {
 	d := deccur{b: body}
 	flags = d.u8()
 	kind := ReplicatedResponseKind(d.u8())
@@ -900,18 +950,18 @@ func decodeReplicatedMuxCompactResponsePayload(
 	commitDelta := d.uvarint()
 	checkpointDelta := d.uvarint()
 	if d.why != nil {
-		return 0, nil, d.why
+		return 0, d.why
 	}
 	applied := readApplied + appliedDelta
 	if applied < readApplied {
-		return 0, nil, ErrReplicatedWire
+		return 0, ErrReplicatedWire
 	}
 	commit := applied + commitDelta
 	if commit < applied {
-		return 0, nil, ErrReplicatedWire
+		return 0, ErrReplicatedWire
 	}
 	if checkpointDelta > applied {
-		return 0, nil, ErrReplicatedWire
+		return 0, ErrReplicatedWire
 	}
 	checkpointApplied := applied - checkpointDelta
 
@@ -925,9 +975,9 @@ func decodeReplicatedMuxCompactResponsePayload(
 		}
 	}
 	if err := d.end(); err != nil {
-		return 0, nil, err
+		return 0, err
 	}
-	response := &ReplicatedResponse{
+	*response = ReplicatedResponse{
 		Kind:     kind,
 		HasState: true,
 		State: ReplicatedMemberState{
@@ -941,15 +991,16 @@ func decodeReplicatedMuxCompactResponsePayload(
 		Value:       value,
 	}
 	if !validReplicatedResponse(response) {
-		return 0, nil, ErrReplicatedWire
+		return 0, ErrReplicatedWire
 	}
-	return flags, response, nil
+	return flags, nil
 }
 
 // DecodeReplicatedMuxRequest decodes a single full multiplexed replicated
 // request frame and returns its stream ID and request.
 func DecodeReplicatedMuxRequest(r io.Reader) (uint32, *ReplicatedRequest, error) {
-	decoded, _, _, _, err := decodeReplicatedMuxRequestInto(r, nil, nil, nil, false)
+	var header [5]byte
+	decoded, _, _, _, err := decodeReplicatedMuxRequestIntoReuse(r, nil, nil, nil, false, &header, nil)
 	if err != nil {
 		return 0, nil, err
 	}

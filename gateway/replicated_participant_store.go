@@ -52,6 +52,11 @@ type ReplicatedShardParticipantStoreOptions struct {
 	InstanceSalt [16]byte
 }
 
+type scanSQLKey struct {
+	table string
+	pkCol string
+}
+
 // ReplicatedShardParticipantStore implements distributedtxn.ParticipantStore,
 // distributedtxn.SingleGroupCommitter, and distributedtxn.ParticipantKeyScanner
 // over real RF3 shardservice RPCs via ReplicatedExecutor.
@@ -65,8 +70,9 @@ type ReplicatedShardParticipantStore struct {
 	maxScanBytes int64
 	instanceSalt [16]byte
 
-	mu     sync.RWMutex
-	groups map[uint64]*replicatedParticipantGroup
+	mu           sync.RWMutex
+	groups       map[uint64]*replicatedParticipantGroup
+	scanSQLCache map[scanSQLKey]string
 }
 
 type replicatedKeyKind uint8
@@ -102,11 +108,45 @@ type replicatedStagedTxn struct {
 }
 
 type replicatedParticipantGroup struct {
-	mu           sync.RWMutex
-	keys         map[string]*replicatedMVCCKeyState
-	stagedTxns   map[uint64]*replicatedStagedTxn
-	resolvedTxns map[uint64]bool
-	resolvedRing []uint64
+	mu            sync.RWMutex
+	keyIdx        map[string]uint32
+	keyStates     []replicatedMVCCKeyState
+	freeKeySlots  []uint32
+	stagedTxns    map[uint64]*replicatedStagedTxn
+	resolvedTxns  map[uint64]bool
+	resolvedRing  [maxRetainedResolvedTxns]uint64
+	resolvedHead  int
+	resolvedCount int
+}
+
+func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeyState {
+	if idx, ok := g.keyIdx[string(key)]; ok {
+		return &g.keyStates[idx]
+	}
+	return nil
+}
+
+func (g *replicatedParticipantGroup) getOrCreateKey(key []byte) *replicatedMVCCKeyState {
+	if idx, ok := g.keyIdx[string(key)]; ok {
+		return &g.keyStates[idx]
+	}
+	var idx uint32
+	if n := len(g.freeKeySlots); n > 0 {
+		idx = g.freeKeySlots[n-1]
+		g.freeKeySlots = g.freeKeySlots[:n-1]
+		g.keyStates[idx] = replicatedMVCCKeyState{}
+	} else {
+		idx = uint32(len(g.keyStates))
+		g.keyStates = append(g.keyStates, replicatedMVCCKeyState{})
+	}
+	g.keyIdx[string(key)] = idx
+	return &g.keyStates[idx]
+}
+
+func (g *replicatedParticipantGroup) deleteKeyLocked(kstr string, idx uint32) {
+	delete(g.keyIdx, kstr)
+	g.keyStates[idx] = replicatedMVCCKeyState{}
+	g.freeKeySlots = append(g.freeKeySlots, idx)
 }
 
 // NewReplicatedShardParticipantStore constructs a live RF3 shardservice RPC
@@ -163,12 +203,32 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 		return g
 	}
 	g := &replicatedParticipantGroup{
-		keys:         make(map[string]*replicatedMVCCKeyState),
+		keyIdx:       make(map[string]uint32),
 		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
 		resolvedTxns: make(map[uint64]bool),
 	}
 	s.groups[groupID] = g
 	return g
+}
+
+func (s *ReplicatedShardParticipantStore) cachedScanSQL(table, pkCol string) string {
+	key := scanSQLKey{table: table, pkCol: pkCol}
+	s.mu.RLock()
+	if s.scanSQLCache != nil {
+		if q, ok := s.scanSQLCache[key]; ok {
+			s.mu.RUnlock()
+			return q
+		}
+	}
+	s.mu.RUnlock()
+	q := "SELECT " + pkCol + " FROM " + table
+	s.mu.Lock()
+	if s.scanSQLCache == nil {
+		s.scanSQLCache = make(map[scanSQLKey]string, 8)
+	}
+	s.scanSQLCache[key] = q
+	s.mu.Unlock()
+	return q
 }
 
 // PendingIntentCount returns the number of locally tracked unresolved write
@@ -459,12 +519,11 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	if !ok {
 		return distributedtxn.ParticipantReadResult{}, fmt.Errorf("gateway: invalid distributed key %q", key)
 	}
-	kstr := string(key)
 	g := s.getOrCreateGroup(groupID)
 
 	var hint replicatedKeyKind
 	g.mu.RLock()
-	if ks := g.keys[kstr]; ks != nil {
+	if ks := g.lookupKey(key); ks != nil {
 		hint = ks.scalarKind
 		if ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID {
 			if cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
@@ -487,7 +546,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 			var conflictTxn uint64
 			var conflictTS hlc.Timestamp
 			g.mu.RLock()
-			if ks := g.keys[kstr]; ks != nil && ks.activeIntentTxn != 0 {
+			if ks := g.lookupKey(key); ks != nil && ks.activeIntentTxn != 0 {
 				conflictTxn = ks.activeIntentTxn
 				conflictTS = ks.activeIntentTS
 			}
@@ -503,11 +562,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	ks := g.keys[kstr]
-	if ks == nil {
-		ks = &replicatedMVCCKeyState{}
-		g.keys[kstr] = ks
-	}
+	ks := g.getOrCreateKey(key)
 	if discoveredKind != replicatedKeyKindUnknown {
 		ks.scalarKind = discoveredKind
 	}
@@ -612,7 +667,7 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 			OwnershipEpoch:       distribution.OwnershipEpoch(route.Command.OwnershipEpoch),
 			ExecutionMode:        shardservice.ExecutionReadOnly,
 			ReadPolicy:           shardservice.ReadStrong,
-			SQL:                  "SELECT " + pkCol + " FROM " + table,
+			SQL:                  s.cachedScanSQL(table, pkCol),
 			MaxRows:              uint64(s.maxScanRows),
 			MaxResultBytes:       uint64(s.maxScanBytes),
 		}
@@ -659,11 +714,7 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 			seen[kstr] = struct{}{}
 			keys = append(keys, encoded)
 		}
-		ks := g.keys[kstr]
-		if ks == nil {
-			ks = &replicatedMVCCKeyState{}
-			g.keys[kstr] = ks
-		}
+		ks := g.getOrCreateKey(encoded)
 		if kind != replicatedKeyKindUnknown {
 			ks.scalarKind = kind
 		}
@@ -671,7 +722,7 @@ func (s *ReplicatedShardParticipantStore) ScanKeys(
 	// Include any keys tracked in local MVCC history (e.g., recently deleted keys
 	// that remain visible to an older REPEATABLE READ snapshot).
 	prefixStr := string(prefix)
-	for kstr := range g.keys {
+	for kstr := range g.keyIdx {
 		if len(prefixStr) == 0 || strings.HasPrefix(kstr, prefixStr) {
 			if _, dup := seen[kstr]; !dup {
 				seen[kstr] = struct{}{}
@@ -769,7 +820,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		} else {
 			g.mu.RLock()
 			var hint replicatedKeyKind
-			if ks := g.keys[string(intent.Key)]; ks != nil {
+			if ks := g.lookupKey(intent.Key); ks != nil {
 				hint = ks.scalarKind
 			}
 			g.mu.RUnlock()
@@ -884,9 +935,8 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 ) map[string]replicatedPreImage {
 	preImages := make(map[string]replicatedPreImage, len(intents))
 	for _, intent := range intents {
-		kstr := string(intent.Key)
 		g.mu.RLock()
-		ks := g.keys[kstr]
+		ks := g.lookupKey(intent.Key)
 		alreadySeeded := ks != nil && ks.seeded
 		var hint replicatedKeyKind
 		if ks != nil {
@@ -903,14 +953,14 @@ func (s *ReplicatedShardParticipantStore) capturePreImages(
 		pt, discoveredKind, err := s.readPointFromShard(ctx, groupID, table, pk, hint)
 		if err == nil {
 			if !alreadySeeded {
-				preImages[kstr] = replicatedPreImage{
+				preImages[string(intent.Key)] = replicatedPreImage{
 					found: pt.Found,
 					value: bytes.Clone(pt.Value),
 				}
 			}
 			if discoveredKind != replicatedKeyKindUnknown {
 				g.mu.Lock()
-				if cur := g.keys[kstr]; cur != nil && cur.scalarKind == replicatedKeyKindUnknown {
+				if cur := g.lookupKey(intent.Key); cur != nil && cur.scalarKind == replicatedKeyKindUnknown {
 					cur.scalarKind = discoveredKind
 				}
 				g.mu.Unlock()
@@ -944,8 +994,7 @@ func reserveLocalIntents(
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, intent := range intents {
-		kstr := string(intent.Key)
-		if ks := g.keys[kstr]; ks != nil {
+		if ks := g.lookupKey(intent.Key); ks != nil {
 			if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
 				return &distributedtxn.WriteConflictError{
 					GroupID:       groupID,
@@ -964,8 +1013,7 @@ func reserveLocalIntents(
 		}
 	}
 	for _, rk := range readKeys {
-		kstr := string(rk)
-		if ks := g.keys[kstr]; ks != nil {
+		if ks := g.lookupKey(rk); ks != nil {
 			if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
 				return distributedtxn.ErrSerializationFailure
 			}
@@ -975,12 +1023,7 @@ func reserveLocalIntents(
 		}
 	}
 	for _, intent := range intents {
-		kstr := string(intent.Key)
-		ks := g.keys[kstr]
-		if ks == nil {
-			ks = &replicatedMVCCKeyState{}
-			g.keys[kstr] = ks
-		}
+		ks := g.getOrCreateKey(intent.Key)
 		ks.activeIntentTxn = txnID
 		ks.activeIntentTS = commitTS
 	}
@@ -990,7 +1033,7 @@ func reserveLocalIntents(
 func releaseLocalIntents(g *replicatedParticipantGroup, txnID uint64, intents []distributedtxn.WriteIntent) {
 	g.mu.Lock()
 	for _, intent := range intents {
-		if ks := g.keys[string(intent.Key)]; ks != nil && ks.activeIntentTxn == txnID {
+		if ks := g.lookupKey(intent.Key); ks != nil && ks.activeIntentTxn == txnID {
 			ks.activeIntentTxn = 0
 			ks.activeIntentTS = hlc.Timestamp{}
 		}
@@ -1136,15 +1179,10 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			g.mu.Lock()
 			clonedIntents := cloneWriteIntents(intents)
 			for _, intent := range clonedIntents {
-				kstr := string(intent.Key)
-				ks := g.keys[kstr]
-				if ks == nil {
-					ks = &replicatedMVCCKeyState{}
-					g.keys[kstr] = ks
-				}
+				ks := g.getOrCreateKey(intent.Key)
 				ks.activeIntentTxn = txnID
 				ks.activeIntentTS = commitTS
-				if k := scalarKinds[kstr]; k != replicatedKeyKindUnknown {
+				if k := scalarKinds[string(intent.Key)]; k != replicatedKeyKindUnknown {
 					ks.scalarKind = k
 				}
 			}
@@ -1198,8 +1236,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 
 	g.mu.RLock()
 	for _, key := range readKeys {
-		kstr := string(key)
-		ks := g.keys[kstr]
+		ks := g.lookupKey(key)
 		if ks != nil {
 			if ks.activeIntentTxn != 0 && ks.activeIntentTxn != txnID {
 				g.mu.RUnlock()
@@ -1225,7 +1262,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 		}
 		var hint replicatedKeyKind
 		g.mu.RLock()
-		if ks := g.keys[string(key)]; ks != nil {
+		if ks := g.lookupKey(key); ks != nil {
 			hint = ks.scalarKind
 		}
 		g.mu.RUnlock()
@@ -1343,15 +1380,10 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 				ts = staged.commitTS
 			}
 			for _, intent := range staged.intents {
-				kstr := string(intent.Key)
-				ks := g.keys[kstr]
-				if ks == nil {
-					ks = &replicatedMVCCKeyState{}
-					g.keys[kstr] = ks
-				}
+				ks := g.getOrCreateKey(intent.Key)
 				if commit {
 					if !ks.seeded {
-						if pre, hasPre := staged.preImages[kstr]; hasPre {
+						if pre, hasPre := staged.preImages[string(intent.Key)]; hasPre {
 							if pre.found {
 								ks.chain.Put(hlc.Timestamp{WallTime: 1}, bytes.Clone(pre.value))
 							} else {
@@ -1437,7 +1469,7 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 			}
 			var hint replicatedKeyKind
 			g.mu.RLock()
-			if ks := g.keys[kstr]; ks != nil {
+			if ks := g.lookupKey(rk); ks != nil {
 				hint = ks.scalarKind
 			}
 			g.mu.RUnlock()
@@ -1518,14 +1550,9 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 		case replicatedstate.ResultApplied:
 			g.mu.Lock()
 			for _, intent := range intents {
-				kstr := string(intent.Key)
-				ks := g.keys[kstr]
-				if ks == nil {
-					ks = &replicatedMVCCKeyState{}
-					g.keys[kstr] = ks
-				}
+				ks := g.getOrCreateKey(intent.Key)
 				if !ks.seeded {
-					if pre, hasPre := preImages[kstr]; hasPre {
+					if pre, hasPre := preImages[string(intent.Key)]; hasPre {
 						if pre.found {
 							ks.chain.Put(hlc.Timestamp{WallTime: 1}, bytes.Clone(pre.value))
 						} else {
@@ -1542,7 +1569,7 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 				if ks.latestCommitted.Less(commitTS) {
 					ks.latestCommitted = commitTS
 				}
-				if k := scalarKinds[kstr]; k != replicatedKeyKindUnknown {
+				if k := scalarKinds[string(intent.Key)]; k != replicatedKeyKindUnknown {
 					ks.scalarKind = k
 				}
 				if ks.activeIntentTxn == txnID {
@@ -1589,11 +1616,12 @@ func (s *ReplicatedShardParticipantStore) GC(safeTS hlc.Timestamp) int {
 	pruned := 0
 	for _, g := range groups {
 		g.mu.Lock()
-		for kstr, ks := range g.keys {
+		for kstr, idx := range g.keyIdx {
+			ks := &g.keyStates[idx]
 			pruned += ks.chain.GC(safeTS)
 			if ks.activeIntentTxn == 0 && ks.chain.Len() == 0 &&
 				(ks.latestCommitted.IsEmpty() || !safeTS.Less(ks.latestCommitted)) {
-				delete(g.keys, kstr)
+				g.deleteKeyLocked(kstr, idx)
 			}
 		}
 		g.mu.Unlock()
@@ -1622,9 +1650,10 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 
 	for _, g := range groups {
 		g.mu.Lock()
-		for kstr, ks := range g.keys {
+		for kstr, idx := range g.keyIdx {
+			ks := &g.keyStates[idx]
 			if ks.activeIntentTxn == 0 && len(kstr) >= len(prefix) && kstr[:len(prefix)] == prefix {
-				delete(g.keys, kstr)
+				g.deleteKeyLocked(kstr, idx)
 			}
 		}
 		g.mu.Unlock()
@@ -1633,12 +1662,16 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 
 func (s *ReplicatedShardParticipantStore) recordResolvedLocked(g *replicatedParticipantGroup, txnID uint64, commit bool) {
 	if _, exists := g.resolvedTxns[txnID]; !exists {
-		if len(g.resolvedRing) >= maxRetainedResolvedTxns {
-			evict := g.resolvedRing[0]
-			g.resolvedRing = g.resolvedRing[1:]
+		if g.resolvedCount >= maxRetainedResolvedTxns {
+			evict := g.resolvedRing[g.resolvedHead]
 			delete(g.resolvedTxns, evict)
+			g.resolvedRing[g.resolvedHead] = txnID
+			g.resolvedHead = (g.resolvedHead + 1) % maxRetainedResolvedTxns
+		} else {
+			tail := (g.resolvedHead + g.resolvedCount) % maxRetainedResolvedTxns
+			g.resolvedRing[tail] = txnID
+			g.resolvedCount++
 		}
-		g.resolvedRing = append(g.resolvedRing, txnID)
 	}
 	g.resolvedTxns[txnID] = commit
 }

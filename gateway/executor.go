@@ -358,8 +358,17 @@ func (e *Executor) queryWithProfileValidation(
 	}
 	opctx, cancel := tightenTimeout(ctx, profile.GlobalDeadline)
 	defer cancel()
-	var argsBuf [8]any
-	args, err := queryRuntimeArgsInto(q.Params, argsBuf[:0])
+	var args []any
+	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
+		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
+			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
+		)
+	} else {
+		var argsBuf [8]any
+		var numBuf [8]query.Number
+		var strBuf [8]string
+		args, _, _, _, err = queryRuntimeArgsRefInto(q.Params, argsBuf[:0], numBuf[:0], strBuf[:0])
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -380,8 +389,12 @@ func (e *Executor) queryWithProfileValidation(
 		attemptContext := opctx
 		var nativeAttempt *replicatedSQLAttempt
 		if _, native := e.client.(*ReplicatedSQLTransport); native {
-			nativeAttempt = &replicatedSQLAttempt{snapshot: snap, skipObservations: preparedParams >= 0}
-			attemptContext = context.WithValue(opctx, replicatedSQLSnapshotKey{}, nativeAttempt)
+			if sc, ok := opctx.(*statementContext); ok {
+				nativeAttempt = sc.setAttempt(snap, preparedParams >= 0)
+			} else {
+				nativeAttempt = &replicatedSQLAttempt{snapshot: snap, skipObservations: preparedParams >= 0}
+				attemptContext = context.WithValue(opctx, replicatedSQLSnapshotKey{}, nativeAttempt)
+			}
 		}
 		var cache *preparedQueryExecution
 		shared := false
@@ -613,8 +626,17 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 	profile := e.profileFor(q.Class)
 	opctx, cancel := tightenTimeout(ctx, profile.GlobalDeadline)
 	defer cancel()
-	var argsBuf [8]any
-	args, err := queryRuntimeArgsInto(q.Params, argsBuf[:0])
+	var args []any
+	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
+		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
+			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
+		)
+	} else {
+		var argsBuf [8]any
+		var numBuf [8]query.Number
+		var strBuf [8]string
+		args, _, _, _, err = queryRuntimeArgsRefInto(q.Params, argsBuf[:0], numBuf[:0], strBuf[:0])
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1148,6 +1170,41 @@ func queryRuntimeArgsInto(params []shardservice.Param, dst []any) ([]any, error)
 	return args, nil
 }
 
+func queryRuntimeArgsRefInto(
+	params []shardservice.Param,
+	dst []any,
+	nums []query.Number,
+	strs []string,
+) ([]any, []any, []query.Number, []string, error) {
+	if len(params) == 0 {
+		return nil, dst, nums, strs, nil
+	}
+	n := len(params)
+	if cap(dst) < n {
+		dst = make([]any, n)
+	} else {
+		dst = dst[:n]
+	}
+	if cap(nums) < n {
+		nums = make([]query.Number, n)
+	} else {
+		nums = nums[:n]
+	}
+	if cap(strs) < n {
+		strs = make([]string, n)
+	} else {
+		strs = strs[:n]
+	}
+	for i := range params {
+		if !params[i].Valid() {
+			return nil, dst, nums, strs, fmt.Errorf("%w: parameter %d has invalid kind %d",
+				ErrPlanParameters, i+1, params[i].Kind)
+		}
+		dst[i] = params[i].RuntimeRef(&nums[i], &strs[i])
+	}
+	return dst, dst, nums, strs, nil
+}
+
 // profileFor returns the operational profile for class, falling back to the
 // interactive profile for an unknown class.
 func (e *Executor) profileFor(class OperationClass) Profile {
@@ -1232,8 +1289,11 @@ func tightenTimeout(ctx context.Context, d time.Duration) (context.Context, cont
 		// non-positive fence must report done even when the parent is live.
 		return context.WithTimeout(ctx, d)
 	}
+	if sc, ok := ctx.(*statementContext); ok {
+		return sc.pushDeadline(d)
+	}
 	if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now().Add(d)) {
-		return ctx, func() {}
+		return ctx, noopCancel
 	}
 	return context.WithTimeout(ctx, d)
 }

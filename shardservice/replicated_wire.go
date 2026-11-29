@@ -121,10 +121,16 @@ func decodeReplicatedSQLRequestInto(frame []byte, req *ShardRequest) error {
 // DecodeReplicatedSQLResponse bounds nested SQL result allocation by the exact
 // authenticated native payload, rather than trusting a second length prefix.
 func DecodeReplicatedSQLResponse(frame []byte) (*ShardResponse, error) {
+	return DecodeReplicatedSQLResponseInto(frame, nil)
+}
+
+// DecodeReplicatedSQLResponseInto decodes a nested SQL response frame into ws
+// when non-nil, reusing ws's backing slices to avoid per-call allocations.
+func DecodeReplicatedSQLResponseInto(frame []byte, ws *ResponseDecodeWorkspace) (*ShardResponse, error) {
 	if !validReplicatedSQLFrame(frame, tagResponse, MaxReplicatedSQLResultBytes) {
 		return nil, ErrReplicatedWire
 	}
-	return decodeResponseBody(frame[5:])
+	return decodeResponseBodyInto(frame[5:], ws)
 }
 
 func validReplicatedSQLFrame(frame []byte, tag byte, limit int) bool {

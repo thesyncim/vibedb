@@ -12,6 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -547,6 +548,29 @@ func (p Param) RuntimeValue() any {
 		return vibejson.RawValue{Src: p.Bytes}
 	case ParamString, ParamDocument:
 		return p.Bytes
+	default:
+		return nil
+	}
+}
+
+// RuntimeRef materializes p as a pointer-shaped runtime value using caller-owned
+// scratch slots (numSlot for ParamNumber, strSlot for ParamString) so boxing
+// into `any` performs zero heap allocations. The returned value borrows p.Bytes
+// and the scratch slot for the duration of the statement call.
+func (p *Param) RuntimeRef(numSlot *query.Number, strSlot *string) any {
+	switch p.Kind {
+	case ParamNull:
+		return nil
+	case ParamBool:
+		return p.Bool
+	case ParamNumber:
+		*numSlot = query.Number(byteview.String(p.Bytes))
+		return numSlot
+	case ParamString:
+		*strSlot = byteview.String(p.Bytes)
+		return strSlot
+	case ParamDocument:
+		return &p.Bytes
 	default:
 		return nil
 	}

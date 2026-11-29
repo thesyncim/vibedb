@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"runtime/trace"
+	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -563,10 +564,26 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 		return ReplicatedBatchPointResult{}, ErrReplicatedRoute
 	}
 	route.membershipStable = true
-	packed, err := replicatedstate.AppendPointReadBatch(nil, read.Points)
+	var packedBuf []byte
+	if bufPtr, ok := replicatedBatchReadBufPool.Get().(*[]byte); ok {
+		packedBuf = (*bufPtr)[:0]
+		defer func() {
+			if cap(packedBuf) <= 64<<10 {
+				*bufPtr = packedBuf[:0]
+				replicatedBatchReadBufPool.Put(bufPtr)
+			}
+		}()
+	}
+	packed, err := replicatedstate.AppendPointReadBatch(packedBuf, read.Points)
 	if err != nil {
 		return ReplicatedBatchPointResult{}, ErrReplicatedRoute
 	}
+	packedBuf = packed
+	req := replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+	defer func() {
+		*req = shardservice.ReplicatedRequest{}
+		replicatedRequestPool.Put(req)
+	}()
 	preferred := route.Replicas[0].Member
 	var joined error
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
@@ -581,12 +598,13 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			preferred = 0
 			continue
 		}
-		response, callErr := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		*req = shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedReadBatchLeader,
 			Capability: serviceauthz.CapabilityDataRead, Fence: state.Fence,
 			BatchRead: packed, MinimumApplied: read.MinimumApplied,
 			MaxValueBytes: read.MaxResultBytes,
-		})
+		}
+		response, callErr := executor.doReplicated(ctx, endpoint, req)
 		if callErr != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, callErr)
@@ -1732,23 +1750,40 @@ func replicatedFailoverRetryDelay(attempt int) time.Duration {
 	return 20 * time.Millisecond * time.Duration(uint64(1)<<uint(shift))
 }
 
+var replicatedBatchReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 512)
+		return &b
+	},
+}
+
 func (executor *ReplicatedExecutor) doReplicated(
 	ctx context.Context,
 	endpoint ReplicatedEndpoint,
 	request *shardservice.ReplicatedRequest,
 ) (*shardservice.ReplicatedResponse, error) {
-	attemptCtx, cancel := context.WithTimeout(ctx, executor.attemptTimeout)
+	attemptCtx, cancel := tightenTimeout(ctx, executor.attemptTimeout)
 	defer cancel()
 	forwarded := request
-	if authority, ok := serviceauthz.FromContext(ctx); ok {
-		copy := *request
-		copy.Authority = authority
-		forwarded = &copy
+	var pooledCopy *shardservice.ReplicatedRequest
+	if authority, ok := serviceauthz.FromContext(ctx); ok && request.Authority != authority {
+		pooledCopy = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
+		*pooledCopy = *request
+		pooledCopy.Authority = authority
+		forwarded = pooledCopy
 	}
 	if err := attachFrontendContinuation(attemptCtx, forwarded); err != nil {
+		if pooledCopy != nil {
+			*pooledCopy = shardservice.ReplicatedRequest{}
+			replicatedRequestPool.Put(pooledCopy)
+		}
 		return nil, err
 	}
 	response, err := executor.client.DoReplicated(attemptCtx, endpoint, forwarded)
+	if pooledCopy != nil {
+		*pooledCopy = shardservice.ReplicatedRequest{}
+		replicatedRequestPool.Put(pooledCopy)
+	}
 	if err == nil && response != nil && response.HasState &&
 		(response.State.Fence.MemberID != endpoint.Member ||
 			response.State.Fence.StoreID != endpoint.StoreID ||

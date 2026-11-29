@@ -302,9 +302,22 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 	if client == nil || ctx == nil || call == nil {
 		return nil, ErrReplicatedRoute
 	}
-	_, poolable := client.(*AuthenticatedReplicatedClient)
+	sc, hasStmtCtx := ctx.(*statementContext)
+	if hasStmtCtx && (!sc.isExclusive() || !sc.rpcBusy.CompareAndSwap(false, true)) {
+		hasStmtCtx = false
+	}
+	if hasStmtCtx {
+		defer sc.rpcBusy.Store(false)
+	}
+	authClient, isAuthClient := client.(*AuthenticatedReplicatedClient)
 	var request *shardservice.ReplicatedRequest
-	if poolable {
+	if hasStmtCtx {
+		request = &sc.rpcReq
+		if err := semanticCallToWireIntoBuf(call, request, &sc.rpcEncodeBuf); err != nil {
+			*request = shardservice.ReplicatedRequest{}
+			return nil, err
+		}
+	} else if isAuthClient {
 		request = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
 		if err := semanticCallToWireInto(call, request); err != nil {
 			*request = shardservice.ReplicatedRequest{}
@@ -322,13 +335,28 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		stats.sqlRequestEncodings.Add(1)
 		stats.sqlRequestEncodedBytes.Add(uint64(len(request.Query)))
 	}
-	response, err := client.DoReplicated(ctx, endpoint, request)
-	if poolable {
+	var (
+		response *shardservice.ReplicatedResponse
+		err      error
+	)
+	if hasStmtCtx && isAuthClient {
+		sc.rpcResp = shardservice.ReplicatedResponse{}
+		err = authClient.DoReplicatedInto(ctx, endpoint, request, &sc.rpcResp, &sc.rpcPayload)
+		response = &sc.rpcResp
+	} else {
+		response, err = client.DoReplicated(ctx, endpoint, request)
+	}
+	if hasStmtCtx {
+		*request = shardservice.ReplicatedRequest{}
+	} else if isAuthClient {
 		*request = shardservice.ReplicatedRequest{}
 		replicatedRequestPool.Put(request)
 	}
 	if err != nil {
 		return nil, err
+	}
+	if hasStmtCtx {
+		return semanticReplyFromWireInto(response, &sc.rpcReply, &sc.sqlDecode)
 	}
 	return semanticReplyFromWire(response)
 }
@@ -342,6 +370,10 @@ func semanticCallToWire(call *shardservice.ReplicatedCall) (*shardservice.Replic
 }
 
 func semanticCallToWireInto(call *shardservice.ReplicatedCall, dst *shardservice.ReplicatedRequest) error {
+	return semanticCallToWireIntoBuf(call, dst, nil)
+}
+
+func semanticCallToWireIntoBuf(call *shardservice.ReplicatedCall, dst *shardservice.ReplicatedRequest, encodeBuf *[]byte) error {
 	if err := shardservice.ValidateReplicatedCall(call); err != nil {
 		return err
 	}
@@ -353,10 +385,18 @@ func semanticCallToWireInto(call *shardservice.ReplicatedCall, dst *shardservice
 	if call.SQL == nil {
 		return nil
 	}
-	// One exact allocation replaces the buffer growth chain plus the
-	// discarded one-shot encoder arena; the bound check below is the same
-	// limit the two-pass version enforced after encoding.
-	query, err := shardservice.EncodeRequestBytes(call.SQL)
+	var (
+		query []byte
+		err   error
+	)
+	if encodeBuf != nil {
+		query, err = shardservice.AppendRequestBytes((*encodeBuf)[:0], call.SQL)
+		if err == nil && cap(query) <= 64<<10 {
+			*encodeBuf = query
+		}
+	} else {
+		query, err = shardservice.EncodeRequestBytes(call.SQL)
+	}
 	if err != nil {
 		return err
 	}
@@ -368,14 +408,28 @@ func semanticCallToWireInto(call *shardservice.ReplicatedCall, dst *shardservice
 }
 
 func semanticReplyFromWire(response *shardservice.ReplicatedResponse) (*shardservice.ReplicatedReply, error) {
+	return semanticReplyFromWireInto(response, nil, nil)
+}
+
+func semanticReplyFromWireInto(
+	response *shardservice.ReplicatedResponse,
+	dstReply *shardservice.ReplicatedReply,
+	decodeWS *shardservice.ResponseDecodeWorkspace,
+) (*shardservice.ReplicatedReply, error) {
 	if err := shardservice.ValidateReplicatedResponse(response); err != nil {
 		return nil, err
 	}
-	reply := &shardservice.ReplicatedReply{Response: *response}
+	var reply *shardservice.ReplicatedReply
+	if dstReply != nil {
+		*dstReply = shardservice.ReplicatedReply{Response: *response}
+		reply = dstReply
+	} else {
+		reply = &shardservice.ReplicatedReply{Response: *response}
+	}
 	if response.Kind != shardservice.ReplicatedQueryResult {
 		return reply, nil
 	}
-	result, err := shardservice.DecodeReplicatedSQLResponse(response.Value)
+	result, err := shardservice.DecodeReplicatedSQLResponseInto(response.Value, decodeWS)
 	if err != nil ||
 		(result.Kind != shardservice.ResponseRows && result.Kind != shardservice.ResponseError) {
 		return nil, ErrReplicatedRoute

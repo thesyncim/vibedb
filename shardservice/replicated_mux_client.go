@@ -190,7 +190,9 @@ type muxStreamSlot struct {
 	maxValueBytes int
 	hasFence      bool
 	fence         ReplicatedFence
-	resp          *ReplicatedResponse
+	hasResp       bool
+	respVal       ReplicatedResponse
+	payloadBuf    []byte
 	muxStatus     uint8
 	muxFlags      uint8
 	done          chan struct{}
@@ -216,12 +218,18 @@ type ReplicatedMuxConn struct {
 	slotMask           uint32
 	genMask            uint32
 	slots              []muxStreamSlot
-	freeSlots          chan uint32
+	slotSem            chan struct{}
+	freeMu             sync.Mutex
+	freeStack          []uint32
 	disableRouteHandle bool
 	routes             *clientRouteTable
 
 	writeMu  sync.Mutex
 	writeEnc FrameEncoder
+
+	readHeader  [5]byte
+	readPrefix  [5]byte
+	readDecoded ReplicatedResponse
 
 	closed     atomic.Bool
 	closeOnce  sync.Once
@@ -258,9 +266,11 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		slots[i].gen = 1
 		slots[i].done = make(chan struct{}, 1)
 	}
-	freeSlots := make(chan uint32, maxInFlight)
-	for i := 0; i < maxInFlight; i++ {
-		freeSlots <- uint32(i)
+	slotSem := make(chan struct{}, maxInFlight)
+	freeStack := make([]uint32, 0, maxInFlight)
+	for i := maxInFlight - 1; i >= 0; i-- {
+		freeStack = append(freeStack, uint32(i))
+		slotSem <- struct{}{}
 	}
 	c := &ReplicatedMuxConn{
 		conn:               conn,
@@ -270,7 +280,8 @@ func NewReplicatedMuxConn(conn net.Conn, opts ReplicatedMuxOptions) (*Replicated
 		slotMask:           slotCount - 1,
 		genMask:            ^uint32(0) >> slotBits,
 		slots:              slots,
-		freeSlots:          freeSlots,
+		slotSem:            slotSem,
+		freeStack:          freeStack,
 		disableRouteHandle: opts.DisableRouteHandle,
 		closedCh:           make(chan struct{}),
 		readerDone:         make(chan struct{}),
@@ -357,15 +368,34 @@ func (c *ReplicatedMuxConn) RoundTrip(
 	ctx context.Context,
 	request *ReplicatedRequest,
 ) (*ReplicatedResponse, error) {
-	if c == nil || ctx == nil || request == nil {
-		return nil, ErrReplicatedWire
+	dst := new(ReplicatedResponse)
+	if err := c.RoundTripInto(ctx, request, dst, nil); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+// RoundTripInto sends request over the multiplexed connection and populates dst
+// in place. When payloadBuf is non-nil, response payload slices (Completion and
+// Value) are copied into (*payloadBuf)[:0] with zero heap allocations once
+// warmed; the caller owns *payloadBuf and must not alias it across concurrent
+// calls. When payloadBuf is nil, non-empty payload slices are detached onto the
+// heap.
+func (c *ReplicatedMuxConn) RoundTripInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	dst *ReplicatedResponse,
+	payloadBuf *[]byte,
+) error {
+	if c == nil || ctx == nil || request == nil || dst == nil {
+		return ErrReplicatedWire
 	}
 	if !validReplicatedRequest(request) {
-		return nil, ErrReplicatedWire
+		return ErrReplicatedWire
 	}
 	maxResp, err := maximumReplicatedResponseBodyValidated(request)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	canRoute := !c.disableRouteHandle && c.routes != nil && canUseReplicatedRouteHandle(request)
@@ -385,12 +415,12 @@ func (c *ReplicatedMuxConn) RoundTrip(
 			}
 		}
 
-		resp, status, flags, err := c.roundTripOnce(ctx, request, maxResp, useHandle, regHandle)
+		hasResp, status, flags, err := c.roundTripOnceInto(ctx, request, maxResp, useHandle, regHandle, dst, payloadBuf)
 		if err != nil {
 			if regHandle != 0 && c.routes != nil {
 				c.routes.evict(routeKey, regHandle)
 			}
-			return nil, err
+			return err
 		}
 
 		if status == muxStatusUnknownRouteHandle {
@@ -402,7 +432,7 @@ func (c *ReplicatedMuxConn) RoundTrip(
 				c.routeRetries.Add(1)
 				continue
 			}
-			return nil, ErrReplicatedUnknownRouteHandle
+			return ErrReplicatedUnknownRouteHandle
 		}
 
 		if c.routes != nil && canRoute {
@@ -415,14 +445,14 @@ func (c *ReplicatedMuxConn) RoundTrip(
 				}
 			}
 			if useHandle != 0 && (flags&muxFlagRouteEvicted != 0 ||
-				(resp != nil && resp.HasState && resp.State.Fence != request.Fence)) {
+				(hasResp && dst.HasState && dst.State.Fence != request.Fence)) {
 				c.routes.evict(routeKey, useHandle)
 				c.routeEvictions.Add(1)
 			}
 		}
-		return resp, nil
+		return nil
 	}
-	return nil, ErrReplicatedUnknownRouteHandle
+	return ErrReplicatedUnknownRouteHandle
 }
 
 // RoundTripCompactHandle sends a single compact request referencing an explicit
@@ -443,40 +473,47 @@ func (c *ReplicatedMuxConn) RoundTripCompactHandle(
 	if err != nil {
 		return nil, err
 	}
-	resp, status, _, err := c.roundTripOnce(ctx, request, maxResp, routeHandle, 0)
+	dst := new(ReplicatedResponse)
+	_, status, _, err := c.roundTripOnceInto(ctx, request, maxResp, routeHandle, 0, dst, nil)
 	if err != nil {
 		return nil, err
 	}
 	if status == muxStatusUnknownRouteHandle {
 		return nil, ErrReplicatedUnknownRouteHandle
 	}
-	return resp, nil
+	return dst, nil
 }
 
-func (c *ReplicatedMuxConn) roundTripOnce(
+func (c *ReplicatedMuxConn) roundTripOnceInto(
 	ctx context.Context,
 	request *ReplicatedRequest,
 	maxResp int,
 	useHandle uint32,
 	regHandle uint32,
-) (*ReplicatedResponse, uint8, uint8, error) {
+	dst *ReplicatedResponse,
+	payloadBuf *[]byte,
+) (bool, uint8, uint8, error) {
 	if c.closed.Load() {
-		return nil, 0, 0, c.closedErr()
+		return false, 0, 0, c.closedErr()
 	}
 
 	// Acquire a preallocated stream slot with backpressure + ctx cancellation.
-	var slotIdx uint32
 	select {
-	case slotIdx = <-c.freeSlots:
+	case <-c.slotSem:
 	case <-ctx.Done():
-		return nil, 0, 0, context.Cause(ctx)
+		return false, 0, 0, context.Cause(ctx)
 	case <-c.closedCh:
-		return nil, 0, 0, c.closedErr()
+		return false, 0, 0, c.closedErr()
 	}
+	c.freeMu.Lock()
+	last := len(c.freeStack) - 1
+	slotIdx := c.freeStack[last]
+	c.freeStack = c.freeStack[:last]
+	c.freeMu.Unlock()
 
 	slot := &c.slots[slotIdx]
 	slot.mu.Lock()
-	// Drain any stale notification (defensive; slot.inUse was false before freeSlots).
+	// Drain any stale notification (defensive; slot.inUse was false before release).
 	select {
 	case <-slot.done:
 	default:
@@ -497,7 +534,8 @@ func (c *ReplicatedMuxConn) roundTripOnce(
 	} else {
 		slot.fence = ReplicatedFence{}
 	}
-	slot.resp = nil
+	slot.hasResp = false
+	slot.respVal = ReplicatedResponse{}
 	slot.muxStatus = 0
 	slot.muxFlags = 0
 	slot.mu.Unlock()
@@ -522,31 +560,62 @@ func (c *ReplicatedMuxConn) roundTripOnce(
 	if writeErr != nil {
 		slot.mu.Lock()
 		slot.inUse = false
-		slot.resp = nil
+		slot.hasResp = false
+		slot.respVal = ReplicatedResponse{}
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
+		c.releaseSlotIdx(slotIdx)
 		if alreadyClosed {
-			return nil, 0, 0, writeErr
+			return false, 0, 0, writeErr
 		}
 		// A failed write may have left partial bytes on the TCP stream.
 		c.fail(writeErr)
-		return nil, 0, 0, wrapMuxTransportError(request, writeErr)
+		return false, 0, 0, wrapMuxTransportError(request, writeErr)
 	}
 
 	// Wait for matched response, context cancellation, or connection failure.
 	select {
 	case <-slot.done:
 		slot.mu.Lock()
-		resp := slot.resp
+		hasResp := slot.hasResp
 		status := slot.muxStatus
 		flags := slot.muxFlags
-		slot.resp = nil
+		if hasResp {
+			*dst = slot.respVal
+			if payloadBuf != nil {
+				buf := (*payloadBuf)[:0]
+				if len(slot.respVal.Completion) != 0 {
+					start := len(buf)
+					buf = append(buf, slot.respVal.Completion...)
+					dst.Completion = buf[start:len(buf):len(buf)]
+				}
+				if len(slot.respVal.Value) != 0 {
+					start := len(buf)
+					buf = append(buf, slot.respVal.Value...)
+					dst.Value = buf[start:len(buf):len(buf)]
+				}
+				*payloadBuf = buf
+			} else {
+				if len(slot.respVal.Completion) != 0 {
+					dst.Completion = detachReplicatedPayload(slot.respVal.Completion)
+				}
+				if len(slot.respVal.Value) != 0 {
+					dst.Value = detachReplicatedPayload(slot.respVal.Value)
+				}
+			}
+		} else {
+			*dst = ReplicatedResponse{}
+		}
+		slot.hasResp = false
+		slot.respVal = ReplicatedResponse{}
+		if cap(slot.payloadBuf) > replicatedReadScratchMaxPoolCap {
+			slot.payloadBuf = nil
+		}
 		slot.inUse = false
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
-		return resp, status, flags, nil
+		c.releaseSlotIdx(slotIdx)
+		return hasResp, status, flags, nil
 
 	case <-ctx.Done():
 		slot.mu.Lock()
@@ -558,11 +627,15 @@ func (c *ReplicatedMuxConn) roundTripOnce(
 			}
 		}
 		slot.inUse = false
-		slot.resp = nil
+		slot.hasResp = false
+		slot.respVal = ReplicatedResponse{}
+		if cap(slot.payloadBuf) > replicatedReadScratchMaxPoolCap {
+			slot.payloadBuf = nil
+		}
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
-		return nil, 0, 0, wrapMuxTransportError(request, context.Cause(ctx))
+		c.releaseSlotIdx(slotIdx)
+		return false, 0, 0, wrapMuxTransportError(request, context.Cause(ctx))
 
 	case <-c.closedCh:
 		slot.mu.Lock()
@@ -573,12 +646,23 @@ func (c *ReplicatedMuxConn) roundTripOnce(
 			}
 		}
 		slot.inUse = false
-		slot.resp = nil
+		slot.hasResp = false
+		slot.respVal = ReplicatedResponse{}
+		if cap(slot.payloadBuf) > replicatedReadScratchMaxPoolCap {
+			slot.payloadBuf = nil
+		}
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
-		c.freeSlots <- slotIdx
-		return nil, 0, 0, wrapMuxTransportError(request, c.closedErr())
+		c.releaseSlotIdx(slotIdx)
+		return false, 0, 0, wrapMuxTransportError(request, c.closedErr())
 	}
+}
+
+func (c *ReplicatedMuxConn) releaseSlotIdx(slotIdx uint32) {
+	c.freeMu.Lock()
+	c.freeStack = append(c.freeStack, slotIdx)
+	c.freeMu.Unlock()
+	c.slotSem <- struct{}{}
 }
 
 func wrapMuxTransportError(request *ReplicatedRequest, err error) error {
@@ -612,16 +696,14 @@ func (c *ReplicatedMuxConn) readLoop() {
 	defer close(c.readerDone)
 
 	readBuf := make([]byte, 0, replicatedReadScratchInitialCap)
-	var header [5]byte
-	var prefix [5]byte
 
 	for {
-		if _, err := io.ReadFull(c.reader, header[:]); err != nil {
+		if _, err := io.ReadFull(c.reader, c.readHeader[:]); err != nil {
 			c.fail(err)
 			return
 		}
-		tag := header[0]
-		length := int32(binary.BigEndian.Uint32(header[1:]))
+		tag := c.readHeader[0]
+		length := int32(binary.BigEndian.Uint32(c.readHeader[1:]))
 		if length < 4 {
 			c.fail(errBadLength)
 			return
@@ -635,15 +717,15 @@ func (c *ReplicatedMuxConn) readLoop() {
 			c.fail(ErrReplicatedWire)
 			return
 		}
-		if _, err := io.ReadFull(c.reader, prefix[:]); err != nil {
+		if _, err := io.ReadFull(c.reader, c.readPrefix[:]); err != nil {
 			c.fail(err)
 			return
 		}
-		if prefix[0] != replicatedWireVersion {
+		if c.readPrefix[0] != replicatedWireVersion {
 			c.fail(errBadVersion)
 			return
 		}
-		streamID := binary.BigEndian.Uint32(prefix[1:5])
+		streamID := binary.BigEndian.Uint32(c.readPrefix[1:5])
 		if streamID == 0 {
 			c.fail(ErrReplicatedWire)
 			return
@@ -693,17 +775,19 @@ func (c *ReplicatedMuxConn) readLoop() {
 		}
 
 		var (
-			status uint8
-			flags  uint8
-			resp   *ReplicatedResponse
-			decErr error
+			status  uint8
+			flags   uint8
+			hasResp bool
+			decErr  error
 		)
+		c.readDecoded = ReplicatedResponse{}
 		if tag == tagReplicatedMuxCompactResp {
 			c.compactResponses.Add(1)
 			status = muxStatusOK
-			flags, resp, decErr = decodeReplicatedMuxCompactResponsePayload(body, fence, maxVal, true)
+			hasResp = true
+			flags, decErr = decodeReplicatedMuxCompactResponsePayloadInto(body, fence, maxVal, &c.readDecoded, false)
 		} else {
-			status, flags, resp, decErr = decodeReplicatedMuxResponsePayload(body, true)
+			status, flags, hasResp, decErr = decodeReplicatedMuxResponsePayloadInto(body, &c.readDecoded, false)
 		}
 		if decErr != nil {
 			c.fail(decErr)
@@ -712,12 +796,30 @@ func (c *ReplicatedMuxConn) readLoop() {
 
 		slot.mu.Lock()
 		if slot.inUse && slot.streamID == streamID {
-			slot.resp = resp
+			slot.hasResp = hasResp
+			if hasResp {
+				slot.respVal = c.readDecoded
+				buf := slot.payloadBuf[:0]
+				if len(c.readDecoded.Completion) != 0 {
+					start := len(buf)
+					buf = append(buf, c.readDecoded.Completion...)
+					slot.respVal.Completion = buf[start:len(buf):len(buf)]
+				}
+				if len(c.readDecoded.Value) != 0 {
+					start := len(buf)
+					buf = append(buf, c.readDecoded.Value...)
+					slot.respVal.Value = buf[start:len(buf):len(buf)]
+				}
+				slot.payloadBuf = buf
+			} else {
+				slot.respVal = ReplicatedResponse{}
+			}
 			slot.muxStatus = status
 			slot.muxFlags = flags
 			slot.inUse = false
 			slot.done <- struct{}{}
 		}
 		slot.mu.Unlock()
+		c.readDecoded = ReplicatedResponse{}
 	}
 }

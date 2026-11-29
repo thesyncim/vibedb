@@ -3,11 +3,13 @@ package gateway
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -122,6 +124,52 @@ func validateReplicatedSQLBatchReadRequest(
 	return nil
 }
 
+type sqlBatchReadWorkspace struct {
+	points     []ReplicatedTableBatchPoint
+	keyArena   []byte
+	argsBuf    []any
+	numArgsBuf []query.Number
+	strArgsBuf []string
+}
+
+func (ws *sqlBatchReadWorkspace) reset() {
+	clear(ws.points)
+	if cap(ws.points) > 1024 {
+		ws.points = nil
+	} else {
+		ws.points = ws.points[:0]
+	}
+	if cap(ws.keyArena) > 64<<10 {
+		ws.keyArena = nil
+	} else {
+		ws.keyArena = ws.keyArena[:0]
+	}
+	clear(ws.argsBuf)
+	if cap(ws.argsBuf) > 256 {
+		ws.argsBuf = nil
+	} else {
+		ws.argsBuf = ws.argsBuf[:0]
+	}
+	clear(ws.numArgsBuf)
+	if cap(ws.numArgsBuf) > 256 {
+		ws.numArgsBuf = nil
+	} else {
+		ws.numArgsBuf = ws.numArgsBuf[:0]
+	}
+	clear(ws.strArgsBuf)
+	if cap(ws.strArgsBuf) > 256 {
+		ws.strArgsBuf = nil
+	} else {
+		ws.strArgsBuf = ws.strArgsBuf[:0]
+	}
+}
+
+var sqlBatchReadWorkspacePool = sync.Pool{
+	New: func() any {
+		return &sqlBatchReadWorkspace{}
+	},
+}
+
 func (reader *ReplicatedDataReader) readSQLBatchPinned(
 	ctx context.Context,
 	request ReplicatedSQLBatchReadRequest,
@@ -132,7 +180,12 @@ func (reader *ReplicatedDataReader) readSQLBatchPinned(
 	}
 	defer lease.release()
 
-	points, err := lowerReplicatedSQLBatchRead(ctx, lease.snapshot, request.Queries)
+	ws := sqlBatchReadWorkspacePool.Get().(*sqlBatchReadWorkspace)
+	defer func() {
+		ws.reset()
+		sqlBatchReadWorkspacePool.Put(ws)
+	}()
+	points, err := lowerReplicatedSQLBatchReadInto(ctx, lease.snapshot, request.Queries, ws)
 	if err != nil {
 		return ReplicatedTableScatterReadResult{}, lease.generation, err
 	}
@@ -141,20 +194,34 @@ func (reader *ReplicatedDataReader) readSQLBatchPinned(
 	}, lease.snapshot, lease.generation)
 }
 
-func lowerReplicatedSQLBatchRead(
+func lowerReplicatedSQLBatchReadInto(
 	ctx context.Context,
 	snapshot *Snapshot,
 	queries []Query,
+	ws *sqlBatchReadWorkspace,
 ) ([]ReplicatedTableBatchPoint, error) {
 	if snapshot == nil || len(queries) == 0 {
 		return nil, ErrReplicatedSQLReadUnsupported
 	}
-	points := make([]ReplicatedTableBatchPoint, len(queries))
-	keyArena := make([]byte, 0, min(len(queries), 256)*32)
+	if cap(ws.points) < len(queries) {
+		ws.points = make([]ReplicatedTableBatchPoint, len(queries))
+	} else {
+		ws.points = ws.points[:len(queries)]
+	}
+	points := ws.points
+	needArena := min(len(queries), 256) * 32
+	if cap(ws.keyArena) < needArena {
+		ws.keyArena = make([]byte, 0, needArena)
+	}
+	keyArena := ws.keyArena[:0]
 	seenReplicated, seenLegacy := false, false
 	for queryIndex := range queries {
 		query := &queries[queryIndex]
-		args, err := queryRuntimeArgs(query.Params)
+		var args []any
+		var err error
+		args, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf, err = queryRuntimeArgsRefInto(
+			query.Params, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -191,18 +258,19 @@ func lowerReplicatedSQLBatchRead(
 		if !ok {
 			return nil, ErrReplicatedSQLReadUnsupported
 		}
-		var encoded [replication.MaxMutationKeyBytes]byte
-		key, ok := appendReplicatedSQLScalarKey(encoded[:0], scalar)
-		if !ok || len(key) == 0 || len(key) > int(profile.MaxKeyBytes) {
+		start := len(keyArena)
+		appended, ok := appendReplicatedSQLScalarKey(keyArena, scalar)
+		keyLen := len(appended) - start
+		if !ok || keyLen == 0 || keyLen > int(profile.MaxKeyBytes) || keyLen > replication.MaxMutationKeyBytes {
 			return nil, ErrReplicatedSQLReadUnsupported
 		}
-		start := len(keyArena)
-		keyArena = append(keyArena, key...)
+		keyArena = appended
 		points[queryIndex] = ReplicatedTableBatchPoint{
 			Table: byteview.Bytes(bound.table),
 			Key:   keyArena[start:len(keyArena):len(keyArena)],
 		}
 	}
+	ws.keyArena = keyArena
 	if !seenReplicated {
 		return nil, ErrReplicatedSQLReadUnsupported
 	}

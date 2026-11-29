@@ -539,6 +539,11 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 		identities = make([]replicatedSQLMutationIdentity, 0, min(baseMutationCount, 256))
 	}
 	keyArena := make([]byte, 0, min(baseMutationCount, 256)*32)
+	targetHint := min(baseMutationCount, 4)
+	slab := replicatedSQLTargetSlab{
+		replicas: make([]ReplicatedEndpoint, 0, targetHint*ServingReplicaCount),
+		batches:  make([]replication.RelationMutationBatch, 0, targetHint),
+	}
 	var byGroup map[raftmember.GroupKey]int
 	var mutationBytes uint64
 	var mutationCount uint64
@@ -826,7 +831,7 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 				}
 			}
 			targetIndex, appendErr := appendReplicatedSQLMutation(
-				&targets, &byGroup, resolved.Route, bits,
+				&targets, &byGroup, &slab, resolved.Route, bits,
 				distributedtxn.IntentScope{Start: uint32(bucket), End: uint32(bucket) + 1},
 				statement.profile.Relation, baseMutation, min(baseMutationCount, replicatedstate.MaxDistinctMutations),
 			)
@@ -895,7 +900,7 @@ func (executor *Executor) planReplicatedSQLTransactionWithDataMode(
 					return nil, true, ErrReplicatedSQLTransactionUnsupported
 				}
 				indexTarget, indexErr := appendReplicatedSQLMutation(
-					&targets, &byGroup, indexRoute, index.bucketBits, index.scope,
+					&targets, &byGroup, &slab, indexRoute, index.bucketBits, index.scope,
 					indexProfile.Relation, indexMutation, 1,
 				)
 				if indexErr != nil {
@@ -1284,9 +1289,35 @@ func (snapshot *Snapshot) resolveReplicatedSQLGlobalIndex(
 	return route, profile, nil
 }
 
+type replicatedSQLTargetSlab struct {
+	replicas []ReplicatedEndpoint
+	batches  []replication.RelationMutationBatch
+}
+
+func (s *replicatedSQLTargetSlab) copyReplicas(src []ReplicatedEndpoint) []ReplicatedEndpoint {
+	if s != nil && len(s.replicas)+len(src) <= cap(s.replicas) {
+		start := len(s.replicas)
+		s.replicas = append(s.replicas, src...)
+		return s.replicas[start:len(s.replicas):len(s.replicas)]
+	}
+	replicas := make([]ReplicatedEndpoint, len(src))
+	copy(replicas, src)
+	return replicas
+}
+
+func (s *replicatedSQLTargetSlab) allocBatchSlice() []replication.RelationMutationBatch {
+	if s != nil && len(s.batches) < cap(s.batches) {
+		start := len(s.batches)
+		s.batches = s.batches[:start+1]
+		return s.batches[start:start : start+1]
+	}
+	return make([]replication.RelationMutationBatch, 0, 1)
+}
+
 func appendReplicatedSQLMutation(
 	targets *[]ReplicatedTransactionTarget,
 	byGroup *map[raftmember.GroupKey]int,
+	slab *replicatedSQLTargetSlab,
 	route ReplicatedRoute,
 	bucketBits uint8,
 	scope distributedtxn.IntentScope,
@@ -1303,12 +1334,10 @@ func appendReplicatedSQLMutation(
 	}
 	targetIndex := replicatedSQLTargetIndex(*targets, *byGroup, route.Group)
 	if targetIndex < 0 {
-		replicas := make([]ReplicatedEndpoint, len(route.Replicas))
-		copy(replicas, route.Replicas)
-		route.Replicas = replicas
+		route.Replicas = slab.copyReplicas(route.Replicas)
 		*targets = append(*targets, ReplicatedTransactionTarget{
 			Route: route, BucketBits: bucketBits,
-			Batches:      make([]replication.RelationMutationBatch, 0, 1),
+			Batches:      slab.allocBatchSlice(),
 			IntentScopes: make([]distributedtxn.IntentScope, 0, mutationHint),
 		})
 		targetIndex = len(*targets) - 1

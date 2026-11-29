@@ -598,18 +598,11 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			return nil, err
 		}
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	s.cancelMu.Lock()
-	s.cancel = cancel
-	if s.flag.Canceled() {
-		cancel()
-	}
-	s.cancelMu.Unlock()
-	defer func() { s.cancelMu.Lock(); s.cancel = nil; s.cancelMu.Unlock(); cancel() }()
-	ctx, err := serviceauthz.WithAuthority(ctx, s.authority)
+	ctx, err := s.beginStatement(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer s.endStatement()
 	result, err := s.backend.Write(ctx, s.authority, Query{
 		SQL: p.text, Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	})
@@ -658,19 +651,12 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 	if s.flag.Canceled() {
 		return nil, false, query.ErrCanceled
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	s.cancelMu.Lock()
-	s.cancel = cancel
-	if s.flag.Canceled() {
-		cancel()
-	}
-	s.cancelMu.Unlock()
-	defer func() { s.cancelMu.Lock(); s.cancel = nil; s.cancelMu.Unlock(); cancel() }()
 	var err error
-	ctx, err = serviceauthz.WithAuthority(ctx, s.authority)
+	ctx, err = s.beginStatement(ctx)
 	if err != nil {
 		return nil, false, err
 	}
+	defer s.endStatement()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
 		wasClean := s.distTx.IsClean()
 		res, returningDocs, err := s.distTx.ExecSQLWithReturning(ctx, p.text, args)
