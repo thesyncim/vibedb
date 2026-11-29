@@ -1006,8 +1006,10 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 		s.poisonWithStateLock(err)
 		return errors.Join(ErrPersistenceUnknown, err)
 	}
+	s.stateMu.Lock()
 	s.publishCoordinatesLocked(group, nil, nil)
 	s.cacheValid = false
+	s.stateMu.Unlock()
 	return nil
 }
 
@@ -2486,16 +2488,23 @@ func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
 	return &pb.HardState{Term: &term, Vote: &vote, Commit: &commit}, cloneConfState(snapshot.GetMetadata().GetConfState()), nil
 }
 func (v *GroupView) Snapshot() (*pb.Snapshot, error) {
+	cp, found, err := v.cachedCheckpoint()
+	if err != nil {
+		return nil, err
+	}
 	v.store.stateMu.RLock()
 	defer v.store.stateMu.RUnlock()
 	if err := v.store.usableReadLocked(); err != nil {
 		return nil, err
 	}
-	state, ok := v.store.engine.Metadata(v.group)
-	if !ok {
-		return nil, raft.ErrUnavailable
+	if !found {
+		state, ok := v.store.engine.Metadata(v.group)
+		if !ok {
+			return nil, raft.ErrUnavailable
+		}
+		cp = state.Checkpoint
 	}
-	return v.store.loadCheckpoint(v.group, state.Checkpoint)
+	return v.store.loadCheckpoint(v.group, cp)
 }
 func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 	if entries, found, err := v.cachedEntries(lo, hi, maxSize); found {

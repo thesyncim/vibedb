@@ -23,6 +23,7 @@ type nodeTermCoordinate struct {
 type nodeLogCoordinates struct {
 	first, last, commit, baseTerm uint64
 	liveCommit                    uint64
+	checkpoint                    seglog.Checkpoint
 	terms                         *[nodeRecentTerms]nodeTermCoordinate
 }
 type nodeCoordinateFailure struct{ err error }
@@ -124,7 +125,14 @@ func coordinatesFromMetadata(state seglog.GroupMetadata, terms *[nodeRecentTerms
 	if state.Checkpoint.Index == state.FirstIndex-1 {
 		baseTerm = state.Checkpoint.Term
 	}
-	return nodeLogCoordinates{first: state.FirstIndex, last: state.LastIndex, commit: state.Hard.Commit, baseTerm: baseTerm, terms: terms}
+	return nodeLogCoordinates{
+		first:      state.FirstIndex,
+		last:       state.LastIndex,
+		commit:     state.Hard.Commit,
+		baseTerm:   baseTerm,
+		checkpoint: state.Checkpoint,
+		terms:      terms,
+	}
 }
 
 func (s *NodeStore) coordinateReadError() error {
@@ -168,4 +176,21 @@ func (v *GroupView) cachedTerm(index uint64) (uint64, bool, error) {
 		return entry.term, true, nil
 	}
 	return 0, false, nil
+}
+
+// cachedCheckpoint returns the checkpoint from the published coordinate cut for
+// warmed groups without taking s.mu, keeping Snapshot() atomic with FirstIndex()
+// and decoupled from in-flight persistWave disk I/O.
+func (v *GroupView) cachedCheckpoint() (seglog.Checkpoint, bool, error) {
+	s := v.store
+	if err := s.coordinateReadError(); err != nil {
+		return seglog.Checkpoint{}, true, err
+	}
+	s.coordinateMu.RLock()
+	cut, found := s.coordinates[v.group]
+	s.coordinateMu.RUnlock()
+	if !found {
+		return seglog.Checkpoint{}, false, nil
+	}
+	return cut.checkpoint, true, nil
 }

@@ -267,7 +267,7 @@ func (c *Collection) shouldAdvanceTailReclaimLocked(state *fileStoreState) bool 
 // goroutines are used, no live documents are scanned, and active snapshots
 // immediately veto the pass.
 func (c *Collection) reclaimTrailingSpaceLocked() {
-	if c == nil || c.closed || c.file == nil || c.committer == nil ||
+	if c == nil || c.closed || c.journalReplaying || c.file == nil || c.committer == nil ||
 		c.onlineMigrationObserver != nil ||
 		c.options.PhysicalCapacityBytes != 0 ||
 		c.options.MaterializationDamageGranule != 0 ||
