@@ -115,6 +115,17 @@ func planPrimaryGraph(
 	if err != nil {
 		return PrimaryGraphPlan{}, err
 	}
+	if len(leaves) == 1 && leaves[0].extent <= DirectPrimaryLeafMaxBytes &&
+		len(records) <= directPrimaryLeafMaxBulkRecords {
+		return PrimaryGraphPlan{
+			storeID:   storeID,
+			records:   records,
+			leaves:    leaves,
+			summaries: summaries,
+			pages:     1,
+			placed:    placed,
+		}, nil
+	}
 	pages, err := primaryGraphPageCountForLeaves(len(leaves))
 	if err != nil {
 		return PrimaryGraphPlan{}, err
@@ -230,25 +241,26 @@ func BuildPrimaryGraph(
 // entry the ordered-primary exact-index build uses to key posting tiles.
 
 // EmptyPrimaryGraphPageCount is the exact number of transaction pages
-// BuildEmptyPrimaryGraph stages: one leaf, one tablet (anchor + locator +
-// route), one catalog leaf, and the catalog root. A creation transaction
-// reserves this plus its exact-index root when configured.
-const EmptyPrimaryGraphPageCount = 1 + 3 + 1 + 1
+// BuildEmptyPrimaryGraph stages: one direct empty leaf (4 KiB). A creation
+// transaction reserves this plus its exact-index root when configured.
+const (
+	EmptyPrimaryGraphPageCount = 1
+	// DirectPrimaryLeafMaxBytes is the maximum single-leaf extent size that
+	// stays published directly in StateRoot.PrimaryRoot without allocating a
+	// GlobalTabletCatalog + TabletRouter hierarchy. Keeping small/empty stores
+	// (<= 8 KiB leaf) direct keeps total disk footprint at 12-24 KiB even mid-COW;
+	// growing past 8 KiB or splitting to >= 2 leaves promotes seamlessly to a
+	// full GlobalTabletCatalog.
+	DirectPrimaryLeafMaxBytes       = 8 << 10
+	directPrimaryLeafMaxBulkRecords = 256
+)
 
-// BuildEmptyPrimaryGraph stages a valid ordered primary graph that holds no
-// documents: one empty compact stripe (tablet 0, local 0) spanning the entire key
-// range, its single-anchor tablet, and a one-child catalog root. It is the
-// creation-time counterpart of BuildPrimaryGraph — a freshly created collection
-// is a primary-layout store from its first byte, and its first Put routes to
-// this empty leaf and fills it exactly as a runtime insert fills a leaf a delete
-// emptied. Both halves are already exercised in production (a single-document
-// build produces one leaf/tablet/catalog; a delete of the last row produces an
-// empty leaf), so this only composes them. The returned reference is suitable
-// for StateRoot.PrimaryRoot.
-
-// BuildEmptyPrimaryGraphSummarized is BuildEmptyPrimaryGraph with the compact
-// summary catalog already embedded in the empty leaf, so its first mutation
-// cannot change leaf grammar behind an existing root.
+// BuildEmptyPrimaryGraphSummarized stages a valid ordered primary graph that
+// holds no documents as a single direct 4 KiB PagePrimaryLeaf (tablet 0,
+// local 0) spanning the entire key range, with the compact summary catalog
+// already embedded. The returned PagePrimaryLeaf reference is suitable for
+// StateRoot.PrimaryRoot; once a collection grows past one leaf, structural
+// splits promote it seamlessly to a full GlobalTabletCatalog.
 func BuildEmptyPrimaryGraphSummarized(
 	tx *WriteTransaction,
 	summaries []vibejson.CompiledPointer,
@@ -287,12 +299,129 @@ func BuildEmptyPrimaryGraphSummarized(
 	if err := page.Stage(); err != nil {
 		return PageRef{}, err
 	}
+	return page.Ref(), nil
+}
+
+// PromotePrimaryLeavesToCatalog builds a canonical single-tablet
+// GlobalTabletCatalog (anchor pages + locator + tablet root + catalog leaf +
+// catalog root) wrapping already-staged tablet-0 leaves. Callers use it when a
+// direct-leaf PrimaryRoot splits into >= 2 leaves.
+func PromotePrimaryLeavesToCatalog(
+	tx *WriteTransaction,
+	leaves []SegmentedTabletRouterLeaf,
+) (PageRef, error) {
+	if tx == nil || !tx.active || tx.options.PageSize != physicalPageQuantum ||
+		tx.options.StoreID == ([16]byte{}) || tx.options.Generation == 0 ||
+		tx.nextID < PrimaryFirstDynamicLogicalID ||
+		len(leaves) < 1 || len(leaves) > TabletLocalIdentityLocalCount {
+		return PageRef{}, fmt.Errorf("%w: promote primary leaves to catalog", ErrInvalidWrite)
+	}
 	sink := transactionPrimaryGraphSink{tx: tx}
-	tablets, err := buildPrimaryTablets(sink, []primaryBuiltLeaf{{ref: page.Ref()}})
+	const tabletID = uint32(0)
+	_, anchorPagesCount, err := PlanSegmentedTabletRouterAnchors(leaves)
 	if err != nil {
 		return PageRef{}, err
 	}
-	return buildPrimaryCatalog(sink, tablets)
+	if anchorPagesCount == 0 || anchorPagesCount > SegmentedTabletRouterMaxPages {
+		return PageRef{}, fmt.Errorf("%w: promote primary anchor count", ErrInvalidWrite)
+	}
+	anchorPages := make([]PrimaryGraphBuildPage, anchorPagesCount)
+	anchorRefs := make([]PageRef, anchorPagesCount)
+	for pageID := 0; pageID < anchorPagesCount; pageID++ {
+		anchorLogical, ok := GlobalTabletCatalogAnchorLogicalID(tabletID, uint8(pageID))
+		if !ok {
+			return PageRef{}, fmt.Errorf("%w: promote primary anchor identity", ErrInvalidWrite)
+		}
+		page, err := sink.AllocatePage(
+			PagePrimaryAnchor, SegmentedTabletRouterAnchorPageBytes, anchorLogical,
+		)
+		if err != nil {
+			return PageRef{}, err
+		}
+		anchorPages[pageID] = page
+		anchorRefs[pageID] = page.Ref()
+	}
+	locatorLogical, locatorOK := GlobalTabletCatalogLocatorLogicalID(tabletID)
+	routeLogical, routeOK := GlobalTabletCatalogTabletRootLogicalID(tabletID)
+	if !locatorOK || !routeOK {
+		return PageRef{}, fmt.Errorf("%w: promote primary tablet identity", ErrInvalidWrite)
+	}
+	locatorPage, err := sink.AllocatePage(
+		PagePrimaryLocator, GlobalTabletCatalogLocatorBytes, locatorLogical,
+	)
+	if err != nil {
+		return PageRef{}, err
+	}
+	routePage, err := sink.AllocatePage(
+		PageTabletRoute, GlobalTabletCatalogTabletBytes, routeLogical,
+	)
+	if err != nil {
+		return PageRef{}, err
+	}
+	rawRoot := make([]byte, SegmentedTabletRouterRootBytes)
+	rawLocator := make([]byte, SegmentedTabletRouterLocatorBytes)
+	rawAnchors := make([]byte, anchorPagesCount*SegmentedTabletRouterAnchorPageBytes)
+	header := SegmentedTabletRouterHeader{
+		StoreID: sink.StoreIdentity(), TabletID: tabletID,
+		Generation: sink.BuildGeneration(),
+		AnchorKind: PagePrimaryAnchor, LeafKind: PagePrimaryLeaf,
+	}
+	if _, _, _, _, err := EncodeSegmentedTabletRouter(
+		rawRoot, rawLocator, rawAnchors, header, anchorRefs, leaves,
+	); err != nil {
+		return PageRef{}, err
+	}
+	for pageID := range anchorPages {
+		start := pageID * SegmentedTabletRouterAnchorPageBytes
+		copy(
+			anchorPages[pageID].Bytes(),
+			rawAnchors[start:start+SegmentedTabletRouterAnchorPageBytes],
+		)
+		if err := anchorPages[pageID].Stage(); err != nil {
+			return PageRef{}, err
+		}
+	}
+	locatorEntries, err := BuildGlobalTabletCatalogLocatorEntries(rawLocator, leaves)
+	if err != nil {
+		return PageRef{}, err
+	}
+	bounds := primaryCatalogBounds(sink)
+	if _, err := EncodeGlobalTabletCatalogLocator(
+		locatorPage.Bytes(),
+		PageHeader{
+			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
+			LogicalID: locatorLogical,
+			PageSize:  GlobalTabletCatalogLocatorBytes,
+			PayloadLength: GlobalTabletCatalogLocatorHeader +
+				globalTabletCatalogPackedBytes,
+			Kind: PagePrimaryLocator,
+		},
+		bounds, tabletID, sink.BuildGeneration(), locatorEntries,
+	); err != nil {
+		return PageRef{}, err
+	}
+	if err := locatorPage.Stage(); err != nil {
+		return PageRef{}, err
+	}
+	if _, err := EncodeGlobalTabletCatalogTabletRoot(
+		routePage.Bytes(),
+		PageHeader{
+			StoreID: sink.StoreIdentity(), Generation: sink.BuildGeneration(),
+			LogicalID: routeLogical, PageSize: GlobalTabletCatalogTabletBytes,
+			PayloadLength: GlobalTabletCatalogRootHeader +
+				SegmentedTabletRouterRootBytes,
+			Kind: PageTabletRoute,
+		},
+		bounds, locatorPage.Ref(), rawRoot,
+	); err != nil {
+		return PageRef{}, err
+	}
+	if err := routePage.Stage(); err != nil {
+		return PageRef{}, err
+	}
+	return buildPrimaryCatalog(sink, []primaryCatalogChild{{
+		floor: nil, id: tabletID, ref: routePage.Ref(),
+	}})
 }
 
 func buildPrimaryGraphPlaced(
@@ -366,6 +495,10 @@ func BuildPlannedPrimaryGraphToSink(
 	)
 	if err != nil {
 		return PageRef{}, err
+	}
+	if len(built) == 1 && built[0].ref.Length <= DirectPrimaryLeafMaxBytes &&
+		len(plan.records) <= directPrimaryLeafMaxBulkRecords {
+		return built[0].ref, nil
 	}
 	tablets, err := buildPrimaryTablets(sink, built)
 	if err != nil {

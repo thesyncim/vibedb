@@ -142,6 +142,16 @@ func (c *Collection) walkPrimaryCatalogLeaves(
 	catBounds storeio.GlobalTabletCatalogBounds,
 	visit func(storeio.SegmentedTabletRouterRoute) error,
 ) error {
+	if rootRef.Kind == storeio.PagePrimaryLeaf {
+		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		return visit(storeio.SegmentedTabletRouterRoute{
+			Bucket: storeio.BucketID(bucketU),
+			Ref:    rootRef,
+		})
+	}
 	lease, err := c.cache.Acquire(rootRef)
 	if err != nil {
 		return err
@@ -363,6 +373,16 @@ func (c *Collection) routeKeyInPrimaryRoot(
 	catBounds storeio.GlobalTabletCatalogBounds,
 	key []byte,
 ) (storeio.SegmentedTabletRouterRoute, error) {
+	if rootRef.Kind == storeio.PagePrimaryLeaf {
+		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return storeio.SegmentedTabletRouterRoute{}, storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		return storeio.SegmentedTabletRouterRoute{
+			Bucket: storeio.BucketID(bucketU),
+			Ref:    rootRef,
+		}, nil
+	}
 	curRef := rootRef
 	for {
 		lease, err := c.cache.Acquire(curRef)
@@ -482,7 +502,7 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 		if err := c.acquirePrimaryRoutingPath(&path, state, firstKey, route); err != nil {
 			return err
 		}
-		tabletID := path.tablet.TabletID()
+		tabletID := path.tabletID()
 
 		// Find how many consecutive sortedKeys belong to this tablet.
 		endIdx := idx + 1
@@ -516,7 +536,7 @@ func (c *Collection) PutColumnarBatch(keys [][]byte, batch *columnbatch.Batch) e
 		}
 		if errors.Is(err, ErrPrimaryMacroSplitRequired) ||
 			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
-			current, enumErr := c.enumerateTabletLeaves(&path.tablet)
+			current, enumErr := c.enumeratePathTabletLeaves(&path)
 			if enumErr != nil {
 				path.Release()
 				return enumErr
@@ -605,14 +625,14 @@ func (c *Collection) putColumnarTabletLocked(
 	inOrder []int,
 	inBatch *columnbatch.Batch,
 ) error {
-	current, err := c.enumerateTabletLeaves(&path.tablet)
+	current, err := c.enumeratePathTabletLeaves(path)
 	if err != nil {
 		return err
 	}
 	if len(current) == 0 {
 		return storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	tabletID := path.tablet.TabletID()
+	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return storeio.ErrGenerationOrder
@@ -1311,7 +1331,7 @@ func (c *Collection) DeleteColumnarKeys(keys [][]byte) (int, error) {
 		if err := c.acquirePrimaryRoutingPath(&path, state, firstKey, route); err != nil {
 			return totalDeleted, err
 		}
-		tabletID := path.tablet.TabletID()
+		tabletID := path.tabletID()
 
 		endIdx := idx + 1
 		for endIdx < len(sortedKeys) {
@@ -1339,7 +1359,7 @@ func (c *Collection) DeleteColumnarKeys(keys [][]byte) (int, error) {
 		}
 		if errors.Is(err, ErrPrimaryMacroSplitRequired) ||
 			errors.Is(err, storeio.ErrSegmentedTabletRouterNoSpace) {
-			current, enumErr := c.enumerateTabletLeaves(&path.tablet)
+			current, enumErr := c.enumeratePathTabletLeaves(&path)
 			if enumErr != nil {
 				path.Release()
 				return totalDeleted, enumErr
@@ -1381,14 +1401,14 @@ func (c *Collection) deleteColumnarTabletLocked(
 	path *filePrimaryMutationPath,
 	delKeys [][]byte,
 ) (int, error) {
-	current, err := c.enumerateTabletLeaves(&path.tablet)
+	current, err := c.enumeratePathTabletLeaves(path)
 	if err != nil {
 		return 0, err
 	}
 	if len(current) == 0 {
 		return 0, storeio.ErrSegmentedTabletRouterCorrupt
 	}
-	tabletID := path.tablet.TabletID()
+	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return 0, storeio.ErrGenerationOrder

@@ -353,6 +353,28 @@ func (c *Collection) acquirePrimaryLeafPageWalk(
 		len(keyBytes) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return primaryLeafPageLookup{}, false, nil
 	}
+	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
+		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return primaryLeafPageLookup{}, false, storeio.ErrGlobalTabletCatalogCorrupt
+		}
+		leafLease, err := c.cache.Acquire(state.root.PrimaryRoot)
+		if err != nil {
+			return primaryLeafPageLookup{}, false, err
+		}
+		hash := storeio.KeyHashBytes(state.root.StoreID, keyBytes)
+		return primaryLeafPageLookup{
+			lease:   leafLease,
+			storeID: state.root.StoreID,
+			bucket:  storeio.BucketID(bucketU),
+			hash:    hash,
+			bounds: storeio.CommonPrimaryLeafBounds{
+				FileEnd:           state.fileEnd,
+				NextLogicalID:     state.root.NextLogicalID,
+				AllocationQuantum: state.root.PageSize,
+			},
+		}, true, nil
+	}
 	bounds := storeio.GlobalTabletCatalogBounds{
 		StoreID:                state.root.StoreID,
 		SelectedRootGeneration: state.root.Generation,
@@ -484,6 +506,35 @@ func validateOpenedPrimaryGraph(
 ) error {
 	if root.PrimaryRoot == (storeio.PageRef{}) {
 		return fmt.Errorf("vibedb: collection has no ordered-primary root")
+	}
+	if root.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
+		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return fmt.Errorf("vibedb: direct primary leaf identity")
+		}
+		lease, err := cache.Acquire(root.PrimaryRoot)
+		if err != nil {
+			return err
+		}
+		defer lease.Release()
+		leafBounds := storeio.CommonPrimaryLeafBounds{
+			FileEnd:           fileEnd,
+			NextLogicalID:     root.NextLogicalID,
+			AllocationQuantum: root.PageSize,
+		}
+		page := lease.Page()
+		if storeio.PrimaryLeafClass(page) == storeio.CommonPrimaryLeafColumnar {
+			_, err = storeio.OpenColumnarPrimaryLeaf(
+				page, root.StoreID, storeio.BucketID(bucketU),
+				root.PrimaryRoot, root.Generation, leafBounds,
+			)
+			return err
+		}
+		_, err = storeio.OpenCompactPrimaryStripe(
+			page, root.StoreID, storeio.BucketID(bucketU),
+			root.PrimaryRoot, root.Generation, leafBounds,
+		)
+		return err
 	}
 	bounds := storeio.GlobalTabletCatalogBounds{
 		StoreID: root.StoreID, SelectedRootGeneration: root.Generation,

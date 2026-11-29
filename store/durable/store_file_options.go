@@ -1744,12 +1744,7 @@ func initialCollectionPhysicalFileEnd(
 		)
 	}
 	result := layout.DataStart + uint64(segments)*uint64(o.PageSize) +
-		uint64(storeio.CommonPrimaryLeafNarrowBytes) +
-		uint64(storeio.SegmentedTabletRouterAnchorPageBytes) +
-		uint64(storeio.GlobalTabletCatalogLocatorBytes) +
-		uint64(storeio.GlobalTabletCatalogTabletBytes) +
-		uint64(storeio.GlobalTabletCatalogNodeBytes) +
-		uint64(storeio.GlobalTabletCatalogRootBytes)
+		uint64(storeio.CommonPrimaryLeafNarrowBytes)
 	if len(o.indexes) != 0 {
 		result += uint64(o.PageSize) // empty exact-index root
 	}

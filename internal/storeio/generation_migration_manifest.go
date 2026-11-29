@@ -76,6 +76,26 @@ func validGenerationMigrationRoot(ref PageRef, kind PageKind, required bool) boo
 		ref.Length != 0 && validPhysicalPageSize(ref.Length) && ref.Kind == kind
 }
 
+func validGenerationMigrationPrimaryRoot(ref PageRef, required bool) bool {
+	if ref == (PageRef{}) {
+		return !required
+	}
+	if ref.Offset == 0 || ref.LogicalID == 0 || ref.Generation == 0 || ref.Length == 0 {
+		return false
+	}
+	switch ref.Kind {
+	case PagePrimaryCatalog:
+		return validPhysicalPageSize(ref.Length)
+	case PagePrimaryLeaf:
+		return ref.LogicalID == PrimaryLeafLogicalIDBase &&
+			ref.Length >= CommonPrimaryLeafNarrowBytes &&
+			ref.Length <= CommonPrimaryLeafMaxExtentBytes &&
+			ref.Length%physicalPageQuantum == 0
+	default:
+		return false
+	}
+}
+
 func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest) ([]byte, error) {
 	if len(dst) < GenerationMigrationManifestBytes || m.StoreID == ([16]byte{}) ||
 		m.MigrationID == ([16]byte{}) || m.Phase < GenerationMigrationCopying ||
@@ -86,10 +106,10 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 		!validGenerationMigrationLegacyReservation(m) ||
 		m.ReservedOffset > ^uint64(0)-m.ReservedBytes ||
 		m.FirstLogicalID > ^uint64(0)-m.LogicalIDCount ||
-		!validGenerationMigrationRoot(m.SourcePrimaryRoot, PagePrimaryCatalog, true) ||
+		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
 		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
-		!validGenerationMigrationRoot(m.TargetPrimaryRoot, PagePrimaryCatalog, m.Phase >= GenerationMigrationReady) ||
+		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase >= GenerationMigrationReady) ||
 		!validGenerationMigrationRoot(m.TargetExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
 		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
@@ -208,10 +228,10 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 		!validGenerationMigrationLegacyReservation(m) ||
 		m.ReservedOffset > ^uint64(0)-m.ReservedBytes ||
 		m.FirstLogicalID > ^uint64(0)-m.LogicalIDCount ||
-		!validGenerationMigrationRoot(m.SourcePrimaryRoot, PagePrimaryCatalog, true) ||
+		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
 		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
-		!validGenerationMigrationRoot(m.TargetPrimaryRoot, PagePrimaryCatalog, m.Phase >= GenerationMigrationReady) ||
+		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase >= GenerationMigrationReady) ||
 		!validGenerationMigrationRoot(m.TargetExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
 		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
@@ -290,8 +310,8 @@ func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManife
 		previous.TargetPrimaryRoot != (PageRef{}) && next.TargetPrimaryRoot != previous.TargetPrimaryRoot ||
 		previous.TargetExactIndexRoot != (PageRef{}) && next.TargetExactIndexRoot != previous.TargetExactIndexRoot ||
 		previous.TargetCatalogHead != (PageRef{}) && next.TargetCatalogHead != previous.TargetCatalogHead ||
-		!validGenerationMigrationRoot(next.SourcePrimaryRoot, PagePrimaryCatalog, true) ||
-		!validGenerationMigrationRoot(next.TargetPrimaryRoot, PagePrimaryCatalog, next.Phase >= GenerationMigrationReady) ||
+		!validGenerationMigrationPrimaryRoot(next.SourcePrimaryRoot, true) ||
+		!validGenerationMigrationPrimaryRoot(next.TargetPrimaryRoot, next.Phase >= GenerationMigrationReady) ||
 		next.SourcePrimaryRoot.Generation > next.SourceGeneration ||
 		next.TargetPrimaryRoot.Generation > next.TargetGeneration ||
 		next.TargetFileEnd < previous.TargetFileEnd ||

@@ -87,6 +87,23 @@ func Verify(file *os.File) (VerifyReport, error) {
 	inline, root, slot, _, err := storeio.RecoverInlineStateRootWithFallback(
 		file, bootstrap.PageSize, scratch,
 	)
+	// Also inspect the newest structurally valid inline superblock directly.
+	// If its PrimaryRoot is a direct PagePrimaryLeaf that was corrupted on disk,
+	// RecoverInlineStateRootWithFallback would either fail with ErrSuperblockNotFound
+	// or silently fall back to an older generation; Verify must instead walk and
+	// report the corrupted leaf explicitly.
+	if layout, lerr := storeio.MutableStoreLayout(bootstrap.PageSize); lerr == nil {
+		var rawSlots [2][storeio.InlineSuperblockSize]byte
+		_, _ = file.ReadAt(rawSlots[0][:], int64(layout.RootOffsets[0]))
+		_, _ = file.ReadAt(rawSlots[1][:], int64(layout.RootOffsets[1]))
+		if newest, newestSlot, serr := storeio.SelectInlineSuperblock(
+			rawSlots[0][:], rawSlots[1][:],
+		); serr == nil && newest.State.PrimaryRoot.Kind == storeio.PagePrimaryLeaf {
+			if err != nil || newest.Generation > root.Generation {
+				inline, root, slot, err = newest, newest.State, newestSlot, nil
+			}
+		}
+	}
 	if err != nil {
 		report.Findings = append(report.Findings, VerifyFinding{
 			Kind: "root", Detail: err.Error(),
@@ -513,6 +530,18 @@ func (w *verifyWalker) walkPageCatalog() {
 // and structure-validated, and every live key is ordering-checked.
 func (w *verifyWalker) walkPrimary() {
 	ref := w.root.PrimaryRoot
+	if ref.Kind == storeio.PagePrimaryLeaf {
+		bucketU, ok := storeio.MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			w.fail("primary-leaf", ref.Offset, ref.LogicalID, "direct leaf bucket identity")
+			return
+		}
+		w.walkLeaf(storeio.SegmentedTabletRouterRoute{
+			Bucket: storeio.BucketID(bucketU),
+			Ref:    ref,
+		})
+		return
+	}
 	w.record(ref, "primary-catalog")
 	page, err := w.readExtent(ref.Offset, uint64(ref.Length))
 	if err != nil {

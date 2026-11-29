@@ -81,6 +81,20 @@ func InitPrimaryGraphCursor(
 	if len(upper) != 0 && bytes.Compare(lower, upper) >= 0 {
 		return nil
 	}
+	if root.Kind == PagePrimaryLeaf {
+		bucketU, ok := MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return fmt.Errorf("%w: direct primary cursor leaf identity", ErrGlobalTabletCatalogCorrupt)
+		}
+		if err := dst.openLeaf(SegmentedTabletRouterRoute{
+			Bucket: BucketID(bucketU), Ref: root,
+		}, true); err != nil {
+			dst.Close()
+			return err
+		}
+		dst.done = false
+		return nil
+	}
 	tabletRef, err := dst.openCatalog(lower)
 	if err != nil {
 		dst.Close()
@@ -113,7 +127,8 @@ func InitPrimaryGraphPrefixCursor(
 }
 
 func (c *PrimaryGraphCursor) validate() error {
-	if c.cache == nil || c.root.Kind != PagePrimaryCatalog ||
+	if c.cache == nil ||
+		(c.root.Kind != PagePrimaryCatalog && c.root.Kind != PagePrimaryLeaf) ||
 		!c.bounds.valid() || c.leafBounds.FileEnd != c.bounds.FileEnd ||
 		c.leafBounds.NextLogicalID != c.bounds.NextLogicalID ||
 		c.leafBounds.AllocationQuantum == 0 {
@@ -684,6 +699,10 @@ func (c *PrimaryGraphCursor) visitCurrentLeafInlineUntil(
 
 func (c *PrimaryGraphCursor) advanceLeaf() error {
 	c.leafLease.Release()
+	if c.root.Kind == PagePrimaryLeaf {
+		c.done = true
+		return nil
+	}
 	if c.rowRank+1 < c.anchor.Count() {
 		c.rowRank++
 		route, ok := c.anchor.RouteAt(c.rowRank, 0)

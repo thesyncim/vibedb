@@ -414,7 +414,7 @@ func (c *Collection) createInitialState() error {
 	catalog, err := planFilePageCatalog(
 		c.options.pageCatalog, c.cacheStoreID(), 1,
 		uint32(c.options.PageSize), layout.DataStart,
-		1,
+		storeio.PrimaryFirstDynamicLogicalID,
 	)
 	if err != nil {
 		return err
@@ -458,7 +458,7 @@ func (c *Collection) createInitialState() error {
 	// below that range and are written with catalog.nextID above.
 	tx, err := c.beginWriteTransaction(reserve, storeio.WriteTransactionOptions{
 		StoreID: c.cacheStoreID(), Generation: 1, PageSize: uint32(c.options.PageSize),
-		FileEnd: initialFileEnd, NextLogicalID: storeio.PrimaryFirstDynamicLogicalID,
+		FileEnd: initialFileEnd, NextLogicalID: catalog.nextID,
 	})
 	if err != nil {
 		return err

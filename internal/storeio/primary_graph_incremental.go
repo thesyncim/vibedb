@@ -211,6 +211,14 @@ func stagePrimaryTabletWindow(
 		}
 		first = ends[pageID]
 	}
+	if contiguous, ok := sink.(interface{ EnsureContiguousBuildBytes(uint64) error }); ok {
+		need := uint64(pageCount)*uint64(SegmentedTabletRouterAnchorPageBytes) +
+			uint64(GlobalTabletCatalogLocatorBytes) +
+			uint64(GlobalTabletCatalogTabletBytes)
+		if err := contiguous.EnsureContiguousBuildBytes(need); err != nil {
+			return primaryCatalogChild{}, err
+		}
+	}
 	anchorPages := make([]PrimaryGraphBuildPage, pageCount)
 	anchorRefs := make([]PageRef, pageCount)
 	for pageID := range pageCount {
@@ -528,6 +536,10 @@ func (b *PrimaryGraphStreamBuilder) Finish() (PageRef, error) {
 		return PageRef{}, ErrBatchState
 	}
 	b.finished = true
+	if b.tabletID == 0 && len(b.leaves) == 1 &&
+		b.leaves[0].ref.Length <= DirectPrimaryLeafMaxBytes {
+		return b.leaves[0].ref, nil
+	}
 	if err := b.flushTablet(); err != nil {
 		return PageRef{}, err
 	}

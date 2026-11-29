@@ -121,6 +121,15 @@ func VisitPrimaryGraphRefs(
 			AllocationQuantum: uint32(cache.options.PageSize),
 		},
 	}
+	if root.Kind == PagePrimaryLeaf {
+		bucketU, ok := MakeTabletLocalIdentityBucket(0, 0)
+		if !ok {
+			return ErrGlobalTabletCatalogCorrupt
+		}
+		return walker.leaf(SegmentedTabletRouterRoute{
+			Bucket: BucketID(bucketU), Ref: root,
+		})
+	}
 	return walker.catalog(root, GlobalTabletCatalogRoot)
 }
 

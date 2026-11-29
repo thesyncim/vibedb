@@ -148,6 +148,19 @@ func (c *Collection) flushPendingForStructural() error {
 // enumerateTabletLeaves walks a tablet's anchor pages in lexical order and
 // copies each current leaf's identity, handle, and fence. The first leaf's
 // fence is the empty tablet floor.
+func (c *Collection) enumeratePathTabletLeaves(
+	path *filePrimaryMutationPath,
+) ([]structuralLeaf, error) {
+	if path != nil && path.directLeaf {
+		return []structuralLeaf{{
+			bucket:  path.leafRoute.Bucket,
+			localID: 0,
+			ref:     path.leafRoute.Ref,
+		}}, nil
+	}
+	return c.enumerateTabletLeaves(&path.tablet)
+}
+
 func (c *Collection) enumerateTabletLeaves(
 	tablet *storeio.GlobalTabletCatalogTabletRootView,
 ) ([]structuralLeaf, error) {
@@ -785,7 +798,7 @@ func (c *Collection) commitPrimaryStructuralWithCountDelta(
 	if generation == 0 || generation >= uint64(1)<<48 {
 		return storeio.ErrGenerationOrder
 	}
-	tabletID := path.tablet.TabletID()
+	tabletID := path.tabletID()
 
 	if err := c.refreshReusableFor(
 		state, c.options.maxTransactionPages, c.options.freeFoldLimit,
@@ -868,6 +881,43 @@ func (c *Collection) commitPrimaryStructuralWithCountDelta(
 		}
 	}
 
+	var catalogResult primaryCatalogStructuralResult
+	var structuralRoutingStaged, structuralRoutingRetired uint64
+	if path.directLeaf {
+		if macro != nil || len(finalLeaves) == 0 {
+			return storeio.ErrSegmentedTabletRouterCorrupt
+		}
+		if len(finalLeaves) == 1 &&
+			finalLeaves[0].Ref.Length <= storeio.DirectPrimaryLeafMaxBytes {
+			if finalLeaves[0].LocalID != 0 ||
+				finalLeaves[0].Ref.Kind != storeio.PagePrimaryLeaf ||
+				finalLeaves[0].Ref.LogicalID != storeio.PrimaryLeafLogicalIDBase {
+				return storeio.ErrSegmentedTabletRouterCorrupt
+			}
+			catalogResult = primaryCatalogStructuralResult{
+				root: finalLeaves[0].Ref,
+			}
+		} else {
+			promotedRoot, promoteErr := storeio.PromotePrimaryLeavesToCatalog(
+				tx, finalLeaves,
+			)
+			if promoteErr != nil {
+				return promoteErr
+			}
+			catalogResult = primaryCatalogStructuralResult{
+				root:            promotedRoot,
+				allocatedLeaves: 1,
+			}
+		}
+		for _, ref := range retiredLeaves {
+			if err := c.appendPrimaryRetirement(state, ref); err != nil {
+				return err
+			}
+		}
+		goto stageStructuralExactAndState
+	}
+
+	{
 	oldLocator, ok := path.tablet.LocatorRef()
 	if !ok {
 		return storeio.ErrGlobalTabletCatalogCorrupt
@@ -896,7 +946,6 @@ func (c *Collection) commitPrimaryStructuralWithCountDelta(
 	// encoded-byte capacity requires it), locator, and segmented root.
 	var oldAnchorRefs []storeio.PageRef
 	var rawRoot []byte
-	var structuralRoutingStaged, structuralRoutingRetired uint64
 	if isLocalized {
 		oldAnchorRefs = []storeio.PageRef{path.anchorRoute.Ref}
 		leftLogical, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
@@ -1136,7 +1185,7 @@ func (c *Collection) commitPrimaryStructuralWithCountDelta(
 		structuralRoutingStaged += macroBytes
 	}
 
-	catalogResult, err := c.stagePrimaryStructuralCatalog(
+	catalogResult, err = c.stagePrimaryStructuralCatalog(
 		tx, state, path, generation, tabletPage.Ref(), macro, macroTabletRef,
 	)
 	if err != nil {
@@ -1170,7 +1219,9 @@ func (c *Collection) commitPrimaryStructuralWithCountDelta(
 	); err != nil {
 		return err
 	}
+	}
 
+stageStructuralExactAndState:
 	// Rebuild the affected exact-index postings from the leaves this transaction
 	// re-encoded (captured in encodeStructuralLeaf) and the buckets it removed,
 	// and stage them as durable pages in this same transaction so the postings
@@ -1337,7 +1388,7 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 		return err
 	}
 	defer path.Release()
-	current, err := c.enumerateTabletLeaves(&path.tablet)
+	current, err := c.enumeratePathTabletLeaves(&path)
 	if err != nil {
 		return err
 	}
@@ -1348,7 +1399,7 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 	if _, ok := structuralFreeLocalID(current); !ok {
 		return c.structuralSplitPrimaryMacroTablet(state, &path, current)
 	}
-	tabletID := path.tablet.TabletID()
+	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
 	commitErr := c.commitPrimaryStructural(
 		state, &path, structuralSplit,
@@ -1409,11 +1460,17 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 			if fenceErr != nil {
 				return nil, nil, nil, fenceErr
 			}
-			splitPlan, geometryErr := path.tablet.PlanLeafSplit(
-				&path.anchor, path.leafRoute, rightFence,
-			)
-			if geometryErr != nil {
-				return nil, nil, nil, geometryErr
+			var splitPlan storeio.GlobalTabletCatalogLeafSplitPlan
+			requiresRebuild := path.directLeaf
+			if !path.directLeaf {
+				var geometryErr error
+				splitPlan, geometryErr = path.tablet.PlanLeafSplit(
+					&path.anchor, path.leafRoute, rightFence,
+				)
+				if geometryErr != nil {
+					return nil, nil, nil, geometryErr
+				}
+				requiresRebuild = splitPlan.RequiresTabletRebuild()
 			}
 			leftRef, encErr := c.encodeStructuralLeaf(
 				tx, generation, route.Bucket, rows[:median],
@@ -1431,7 +1488,7 @@ func (c *Collection) structuralSplitPrimaryLeaf(keyBytes []byte) error {
 			// all 16 stable IDs already exist, or the two prospective halves and new
 			// root floor cannot remain localized, rebuild this tablet's bounded
 			// routing set so exact byte packing can choose every boundary together.
-			if splitPlan.RequiresTabletRebuild() {
+			if requiresRebuild {
 				final := make(
 					[]storeio.SegmentedTabletRouterLeaf, 0, len(current)+1,
 				)
@@ -1619,7 +1676,7 @@ func (c *Collection) structuralRemoveEmptyPrimaryLeaf(keyBytes []byte) error {
 		return fmt.Errorf("acquire empty-leaf path: %w", err)
 	}
 	defer path.Release()
-	current, err := c.enumerateTabletLeaves(&path.tablet)
+	current, err := c.enumeratePathTabletLeaves(&path)
 	if err != nil {
 		return fmt.Errorf("enumerate empty-leaf tablet: %w", err)
 	}
@@ -1958,7 +2015,7 @@ func (c *Collection) structuralMergeUnderfilledPrimaryLeaf(
 		return false, err
 	}
 	defer path.Release()
-	current, err := c.enumerateTabletLeaves(&path.tablet)
+	current, err := c.enumeratePathTabletLeaves(&path)
 	if err != nil {
 		return false, err
 	}

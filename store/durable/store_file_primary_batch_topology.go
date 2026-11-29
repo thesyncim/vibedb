@@ -109,7 +109,7 @@ func (c *Collection) preparePrimaryBatchTopology(
 		return err
 	}
 	defer path.Release()
-	currentLeaves, err := c.enumerateTabletLeaves(&path.tablet)
+	currentLeaves, err := c.enumeratePathTabletLeaves(&path)
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (c *Collection) preparePrimaryBatchTopology(
 	var localizedPartitionPlan storeio.GlobalTabletCatalogLeafPartitionPlan
 	isLocalized := false
 	isPartitionLocalized := false
-	if len(floors) == 2 {
+	if !path.directLeaf && len(floors) == 2 {
 		localizedPlan, err = path.tablet.PlanLeafSplit(
 			&path.anchor, path.leafRoute, floors[1],
 		)
@@ -217,7 +217,7 @@ func (c *Collection) preparePrimaryBatchTopology(
 			return err
 		}
 		isLocalized = !localizedPlan.RequiresTabletRebuild()
-	} else if len(floors) > 2 {
+	} else if !path.directLeaf && len(floors) > 2 {
 		localizedPartitionPlan, err = path.tablet.PlanLeafPartition(
 			&path.anchor, path.leafRoute, floors[1:],
 		)
@@ -240,7 +240,10 @@ func (c *Collection) preparePrimaryBatchTopology(
 	}
 
 	anchorPages := 0
-	retiredAnchors := path.tablet.AnchorCount()
+	retiredAnchors := 0
+	if !path.directLeaf {
+		retiredAnchors = path.tablet.AnchorCount()
+	}
 	if isLocalized {
 		// The localized stager COWs the selected anchor and allocates one more only
 		// when the scalar PlanLeafSplit says the new row needs it. All other anchors remain
@@ -289,7 +292,7 @@ func (c *Collection) preparePrimaryBatchTopology(
 		return err
 	}
 
-	tabletID := path.tablet.TabletID()
+	tabletID := path.tabletID()
 	generation := state.root.Generation + 1
 	c.absorbOverlayOnStructural = absorb
 	err = c.commitPrimaryStructural(

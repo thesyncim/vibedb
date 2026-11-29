@@ -489,8 +489,12 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 		highestLive = maxOverflowEnd
 		overflowDriven = true
 	}
-	// Ensure a low hole can actually hold the primary root (64 KiB) or target leaf.
-	needBytes := max(uint64(target.Ref.Length), uint64(storeio.GlobalTabletCatalogRootBytes))
+	// Ensure a low hole can actually hold the primary root (64 KiB for a catalog
+	// root, or the direct leaf itself) or target leaf.
+	needBytes := uint64(target.Ref.Length)
+	if state.root.PrimaryRoot.Kind == storeio.PagePrimaryCatalog {
+		needBytes = max(needBytes, uint64(storeio.GlobalTabletCatalogRootBytes))
+	}
 	if overflowDriven {
 		needBytes = uint64(c.options.PageSize)
 	}
@@ -732,6 +736,35 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 	}
 	nextLeaf := leafPage.Ref()
 
+	var nextPrimaryRoot storeio.PageRef
+	if path.directLeaf {
+		if !router.CanUpdateLeaf(target, nextLeaf, generation) {
+			err = storeio.ErrSegmentedTabletRouterCorrupt
+			return false, err
+		}
+		newMaxEnd := nextLeaf.Offset + uint64(nextLeaf.Length)
+		if len(retiredOverflows) > 0 {
+			if newMaxOverflowEnd >= oldMaxOverflowEnd || newMaxEnd > state.fileEnd {
+				_ = tx.Abort()
+				return false, nil
+			}
+		} else if overflowDriven || newMaxEnd >= highestLive {
+			_ = tx.Abort()
+			return false, nil
+		}
+		for _, ref := range retiredOverflows {
+			if err = c.appendPrimaryRetirement(state, ref); err != nil {
+				return false, err
+			}
+		}
+		if err = c.appendPrimaryRetirement(state, state.root.PrimaryRoot); err != nil {
+			return false, err
+		}
+		nextPrimaryRoot = nextLeaf
+		goto stageTailRelocateState
+	}
+
+	{
 	anchorPage, err := tx.AllocateLow(
 		storeio.PagePrimaryAnchor,
 		storeio.SegmentedTabletRouterAnchorPageBytes,
@@ -930,13 +963,16 @@ func (c *Collection) relocateHighestTailLeafLocked(state *fileStoreState) (moved
 	if err = c.appendPrimaryRetirement(state, state.root.PrimaryRoot); err != nil {
 		return false, err
 	}
+	nextPrimaryRoot = rootPage.Ref()
+	}
 
+stageTailRelocateState:
 	freeLog, err := c.syncFreeLogFor(tx, state, c.freeFoldLimit)
 	if err != nil {
 		return false, err
 	}
 	nextState, nextInline, err := c.stagePrimaryState(
-		tx, state, generation, rootPage.Ref(),
+		tx, state, generation, nextPrimaryRoot,
 		freeLog.head, freeLog.inline, state.root.DocumentCount,
 	)
 	if err != nil {
