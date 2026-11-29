@@ -999,7 +999,7 @@ func buildMacroColumnarBatch(startGroup, groupCount, rowsPerGroup int, payloadBy
 			keys = append(keys, makeMacroColumnarKey(group, r))
 			b.Cols[0].AppendInt64(int64(id))
 			b.Cols[1].AppendInt64(int64(id%1000 + 1))
-			x := uint64(id*2654435761 + 17)
+			x := uint64(id)*2654435761 + 17
 			for i := range buf {
 				x = x*6364136223846793005 + 1442695040888963407
 				buf[i] = byte(x >> 56)

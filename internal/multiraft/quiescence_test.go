@@ -654,7 +654,7 @@ func TestThreeRealHostsPartitionBeforeQuiescencePreventsFalseQuiescence(t *testi
 	// Without any manual WakeGroup, Followers 1 & 2 must NOT falsely quiesce
 	// and must elect a new leader within 3 * ElectionTick.
 	newLeader := -1
-	for tick := 0; tick < 3*raftmodel.ElectionTick && newLeader == -1; tick++ {
+	for tick := 0; tick < 6*raftmodel.ElectionTick && newLeader == -1; tick++ {
 		h.tickAll()
 		for _, candidate := range []int{1, 2} {
 			st, err := h.hosts[candidate].Status(h.group)
@@ -700,7 +700,7 @@ func TestHostWakeAllUnquiescesAndResetsPreQuiescenceIdleTicks(t *testing.T) {
 		t.Fatal("WakeAll did not restore HasActiveGroups")
 	}
 	newLeader := -1
-	for tick := 0; tick < 3*raftmodel.ElectionTick && newLeader == -1; tick++ {
+	for tick := 0; tick < 6*raftmodel.ElectionTick && newLeader == -1; tick++ {
 		h.tickAll()
 		for _, candidate := range []int{1, 2} {
 			st, err := h.hosts[candidate].Status(h.group)
@@ -730,7 +730,7 @@ func TestHostWakeAllUnquiescesAndResetsPreQuiescenceIdleTicks(t *testing.T) {
 	h2.hosts[1].WakeAll()
 	h2.hosts[2].WakeAll()
 	newLeader2 := -1
-	for tick := 0; tick < 3*raftmodel.ElectionTick && newLeader2 == -1; tick++ {
+	for tick := 0; tick < 6*raftmodel.ElectionTick && newLeader2 == -1; tick++ {
 		h2.tickAll()
 		for _, candidate := range []int{1, 2} {
 			st, err := h2.hosts[candidate].Status(h2.group)

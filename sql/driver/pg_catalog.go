@@ -950,7 +950,7 @@ func populatePGAttrdef(col *store.Collection, snap *pgCatalogSnapshot) error {
 func populatePGSequences(col *store.Collection, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, s := range snap.sequences {
-		dataType := s.meta.DataType
+		dataType := strings.ToLower(s.meta.DataType)
 		if dataType == "" {
 			dataType = "bigint"
 		}
@@ -1088,4 +1088,50 @@ func populatePGIndexes(col *store.Collection, snap *pgCatalogSnapshot) error {
 		}
 	}
 	return nil
+}
+
+
+// isVirtualCatalogTextColumn reports whether col is a text/name column on one
+// of the built-in pg_catalog virtual tables. Declaring OutputSQLText for these
+// columns lets pgwire advertise OID 25 (text) and emit unquoted strings rather
+// than JSON-quoted strings ("\"public\"").
+func isVirtualCatalogTextColumn(col string) bool {
+	switch strings.ToLower(col) {
+	case "nspname",
+		"typname", "typtype", "typcategory",
+		"relname", "relkind",
+		"attname",
+		"conname", "contype",
+		"adsrc", "adbin",
+		"schemaname", "sequencename", "sequenceowner", "data_type",
+		"matviewname", "matviewowner", "tablespace", "definition",
+		"tablename", "tableowner",
+		"viewname", "viewowner",
+		"indexname", "indexdef":
+		return true
+	default:
+		return false
+	}
+}
+
+func applyVirtualCatalogOutputSchema(s *stmt, cols []query.OutputColumn) {
+	if s == nil || !s.virtualCatalog {
+		return
+	}
+	for i := range cols {
+		if cols[i].Representation != 0 || cols[i].Reduction != query.ReductionNone {
+			continue
+		}
+		name := cols[i].Header
+		if s.tree != nil && s.tree.Select != nil && i < len(s.tree.Select.Columns) {
+			if path := s.tree.Select.Columns[i].Path; path != nil && len(path.Segments) > 0 {
+				if seg := path.Segments[len(path.Segments)-1]; !seg.IsIndex {
+					name = seg.Key
+				}
+			}
+		}
+		if isVirtualCatalogTextColumn(name) {
+			cols[i].Representation = query.OutputSQLText
+		}
+	}
 }

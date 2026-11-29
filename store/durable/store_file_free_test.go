@@ -566,6 +566,20 @@ func TestFileStoreCommitSpansSeveralFreeExtents(t *testing.T) {
 	}
 	defer fs.Close()
 	const keys = 48
+	// Seed inline incompressible documents exceeding DirectPrimaryLeafMaxBytes
+	// (8 KiB) so the store promotes to a routed PagePrimaryCatalog graph rather
+	// than staying in a single 4 KiB direct leaf where tail-trimming reclaims
+	// the sole page.
+	for i := range 25 {
+		pad := appendWideJSONSafePattern(nil, 360, i*37+11)
+		doc := fmt.Appendf(nil, `{"anchor":%d,"pad":"%s"}`, i, pad)
+		if _, err := fs.Put(fmt.Appendf(nil, "anchor-%02d", i), doc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fs.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	// Churn to steady state before measuring, checkpointing every round so the
 	// physical layout settles under the same per-round cadence the measurement loop
 	// below uses. The first few rounds grow the file as the root leaf widens into a

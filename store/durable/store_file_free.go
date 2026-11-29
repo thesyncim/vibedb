@@ -581,6 +581,37 @@ func (c *Collection) foldFreeLog(
 			inline: &c.nextInlineFree, changed: true, folded: true,
 		}, nil
 	}
+	// When no external free-log pages exist yet (e.g. a small/direct-leaf store
+	// that triggered a fold via TrimTailFreeExtent) and the complete live+fenced
+	// set fits inside the superblock's inline delta slot, rebuild the inline
+	// delta directly instead of allocating 3 external segment/index/delta pages.
+	if len(c.freeIndexPages) == 0 && len(c.freeDeltaPages) == 0 && len(c.freeSegments) == 0 &&
+		c.freeNonResident == 0 && !c.freeImageScratchInUse {
+		c.freeImageScratchInUse = true
+		bounds := fileStoreFreeLogBounds(state)
+		bounds.FileEnd = tx.FileEnd()
+		live, buildErr := c.buildFoldImage(bounds)
+		if buildErr == nil && len(live) <= storeio.InlineFreeDeltaCapacity {
+			deltas := c.freeDeltas[:0]
+			for _, extent := range live {
+				deltas = append(deltas, storeio.FreeDelta{Op: storeio.FreeOpSet, Extent: extent})
+			}
+			c.freeDeltas = deltas
+			c.nextInlineFree = storeio.NewInlineFreeDelta(storeio.PageRef{}, storeio.PageRef{})
+			appendErr := c.nextInlineFree.Append(deltas, uint32(c.options.PageSize), tx.FileEnd())
+			c.freeImageScratchInUse = false
+			if appendErr == nil {
+				return freeLogCommit{
+					inline: &c.nextInlineFree, changed: true, folded: true,
+				}, nil
+			}
+		} else {
+			c.freeImageScratchInUse = false
+			if buildErr != nil {
+				return freeLogCommit{}, buildErr
+			}
+		}
+	}
 	if liveCount == 0 && c.freeNonResident == 0 &&
 		len(c.retireScratch) == 0 && c.reclaimer.PendingCount() == 0 {
 		// Every resident extent was consumed or trimmed, so no existing segment

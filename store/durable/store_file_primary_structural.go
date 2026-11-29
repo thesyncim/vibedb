@@ -1333,7 +1333,7 @@ stageStructuralExactAndState:
 		c.primaryNextCatalogBranchID += catalogResult.allocatedBranches
 		c.primaryCatalogBranchSplits.Add(uint64(catalogResult.allocatedBranches))
 	}
-	if kind == structuralSplit && !isLocalized {
+	if kind == structuralSplit && !isLocalized && !path.directLeaf {
 		c.primaryTabletRoutingRebuilds.Add(1)
 	}
 	c.recordStructuralLatency(kind, start)

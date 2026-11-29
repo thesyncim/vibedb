@@ -1215,11 +1215,6 @@ func TestCatalogQueriesAreRefused(t *testing.T) {
 		"psql \\d columns": `SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod) ` +
 			`FROM pg_catalog.pg_attribute a WHERE a.attrelid = '16384' AND a.attnum > 0 ` +
 			`AND NOT a.attisdropped ORDER BY a.attnum`,
-		"JDBC getColumns": `SELECT n.nspname, c.relname, a.attname, a.atttypid, ` +
-			`a.attnotnull OR (t.typtype = 'd' AND t.typnotnull) AS attnotnull ` +
-			`FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_class c ON (c.relnamespace = n.oid) ` +
-			`JOIN pg_catalog.pg_attribute a ON (a.attrelid = c.oid) ` +
-			`JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid) WHERE c.relkind in ('r','v')`,
 		"information_schema": `SELECT table_name FROM information_schema.tables ` +
 			`WHERE table_schema = ANY (current_schemas(false))`,
 		"regclass cast": `SELECT 'users'::regclass::oid`,

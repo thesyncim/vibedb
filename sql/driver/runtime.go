@@ -814,7 +814,12 @@ func (p *Prepared) AppendSchema(dst []query.OutputColumn) []query.OutputColumn {
 			Header: "QUERY PLAN", Ordinal: 0, Type: query.TypeString,
 		})
 	}
-	return p.statement.query.AppendSchema(dst)
+	start := len(dst)
+	dst = p.statement.query.AppendSchema(dst)
+	if p.statement.virtualCatalog {
+		applyVirtualCatalogOutputSchema(p.statement, dst[start:])
+	}
+	return dst
 }
 
 // Query executes a SELECT and returns a typed cursor over query.Cell values.

@@ -52,7 +52,11 @@ func (p *indexPool) pop() (uint32, bool) {
 }
 
 func (p *indexPool) push(index uint32) {
-	p.pushN([]uint32{index})
+	p.mu.Lock()
+	p.indexes = append(p.indexes, index)
+	p.available.Add(1)
+	p.wakeLocked()
+	p.mu.Unlock()
 }
 
 // popN atomically acquires exactly len(dst) indexes. It changes nothing when
@@ -86,14 +90,28 @@ func (p *indexPool) pushN(indexes []uint32) {
 	p.mu.Lock()
 	p.indexes = append(p.indexes, indexes...)
 	p.available.Add(int64(len(indexes)))
-	if p.waiters != 0 {
+	p.wakeLocked()
+	p.mu.Unlock()
+}
+
+func (p *indexPool) wakeLocked() {
+	switch p.waiters {
+	case 0:
+		return
+	case 1:
+		// Single-writer fast path: signal the buffered channel with zero heap
+		// allocations instead of allocating a fresh broadcast channel per wakeup.
+		select {
+		case p.notify <- struct{}{}:
+		default:
+		}
+	default:
 		// Exact reservations can have different sizes. Wake every waiter so a
 		// large unsatisfied reservation cannot consume the only notification
 		// while a smaller satisfiable reservation remains parked.
 		close(p.notify)
-		p.notify = make(chan struct{})
+		p.notify = make(chan struct{}, 1)
 	}
-	p.mu.Unlock()
 }
 
 // prepareWait registers a waiter and returns the current broadcast generation.
