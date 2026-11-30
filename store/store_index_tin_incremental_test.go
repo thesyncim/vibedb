@@ -2,6 +2,9 @@ package store
 
 import (
 	"fmt"
+	"math"
+	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -134,5 +137,121 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 	}
 	if len(hits0Again) != len(hits0) {
 		t.Fatalf("snap0 hits changed: got %d, want %d", len(hits0Again), len(hits0))
+	}
+}
+
+// Given two tin indexes on one heap collection, when random inserts,
+// updates, deletes, and non-string values interleave, then every snapshot's
+// incremental index matches a fresh full build of the same state across
+// every operator family: ASTs (expansions included), match sets, and every
+// top-K cut bit for bit (slot DocIDs are stable, so ties compare strictly),
+// and older snapshots stay exact after newer ones exist.
+func TestHeapTinIncrementalRandomizedMultiIndexParity(t *testing.T) {
+	c := &Collection{}
+	for _, def := range []IndexDefinition{
+		{Name: "body_tin", Paths: []string{"/body"}, Kind: IndexTin},
+		{Name: "title_tin", Paths: []string{"/title"}, Kind: IndexTin},
+	} {
+		if _, err := c.CreateIndex(def); err != nil {
+			t.Fatal(err)
+		}
+	}
+	words := []string{"apple", "banana", "cherry", "date", "elder", "fig"}
+	text := func(i, v int) string {
+		s := fmt.Sprintf("%s %s filler %s", words[i%6], words[(i*7+v)%6], words[(i+v)%6])
+		if (i+v)%11 == 0 {
+			s += " gem"
+		}
+		return s
+	}
+	rng := uint64(0x9e37)
+	next := func(n int) int {
+		rng ^= rng << 13
+		rng ^= rng >> 7
+		rng ^= rng << 17
+		return int(rng % uint64(n))
+	}
+	n := 400
+	for i := 0; i < n; i++ {
+		if _, err := c.Put(fmt.Sprintf("k%04d", i), []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, 0), text(i*3, 1)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queries := []string{
+		`apple`, `gem`, `apple AND banana`, `apple OR gem OR cherry`, `apple AND NOT banana`,
+		`(apple OR banana) AND NOT (cherry AND date)`, `*`, `AT LEAST 2 OF [apple banana gem]`,
+		`"apple banana"`, `"apple _ cherry"~1`, `apple NEAR/2 banana`, `apple IN FIRST 2 WORDS`,
+		`app*`, `aple~1`, `gen~1`, `MATCHES [ab].*`, `apple TO cherry`, `luxury`, `lux*`,
+	}
+	check := func(label string, snap Snapshot) {
+		t.Helper()
+		for _, name := range []string{"body_tin", "title_tin"} {
+			ix, err := c.TinIndex(snap, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh, err := buildTinIndex(snap.state, c.tinDefs[name])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, input := range queries {
+				q, errI := ix.ParseTINQL(input)
+				qf, errF := fresh.ParseTINQL(input)
+				if (errI == nil) != (errF == nil) || (errF == nil && !reflect.DeepEqual(q, qf)) {
+					t.Fatalf("%s %s %q: AST %+v (%v), fresh %+v (%v)", label, name, input, q, errI, qf, errF)
+				}
+				if errF != nil {
+					continue
+				}
+				if got, want := ix.Match(q, nil), fresh.Match(qf, nil); !slices.Equal(got, want) {
+					t.Fatalf("%s %s %q: Match %v, want %v", label, name, input, got, want)
+				}
+				full := fresh.Score(qf, 0, nil)
+				for _, k := range []int{0, 1, 3, 10, len(full) + 1} {
+					got, want := ix.Score(q, k, nil), fresh.Score(qf, k, nil)
+					if len(got) != len(want) {
+						t.Fatalf("%s %s %q top-%d: %d hits, want %d", label, name, input, k, len(got), len(want))
+					}
+					for i := range want {
+						if got[i].Doc != want[i].Doc || math.Float64bits(got[i].Score) != math.Float64bits(want[i].Score) {
+							t.Fatalf("%s %s %q top-%d rank %d: %+v, want %+v", label, name, input, k, i, got[i], want[i])
+						}
+					}
+				}
+			}
+		}
+	}
+	var snaps []Snapshot
+	for step := 0; step < 12; step++ {
+		for m := 0; m < 1+step%3; m++ {
+			i := next(n)
+			key := fmt.Sprintf("k%04d", i)
+			var err error
+			switch next(5) {
+			case 0:
+				_, err = c.Put(fmt.Sprintf("k%04d", n), []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, step+1), text(i, step+2))))
+				n++
+			case 1:
+				_, err = c.Put(key, []byte(fmt.Sprintf(`{"body":%q,"title":%q}`, text(i, step+1), text(i, step+2))))
+			case 2:
+				_, err = c.Delete(key)
+			case 3:
+				_, err = c.Put(key, []byte(fmt.Sprintf(`{"body":42,"title":%q}`, text(i, step+3))))
+			case 4:
+				_, err = c.Put(key, []byte(fmt.Sprintf(`{"body":"luxury %s"}`, text(i, step+4))))
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		snap, err := c.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snaps = append(snaps, snap)
+		check(fmt.Sprintf("step %d", step), snap)
+	}
+	for i, snap := range snaps {
+		check(fmt.Sprintf("revisit %d", i), snap)
 	}
 }

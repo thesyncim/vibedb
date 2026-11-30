@@ -32,9 +32,14 @@ var errNoPositions = errors.New("tin stream: index has no positional streams")
 
 // sealedSource is one query's view of a SealedReader; it lives inside the
 // query's SealedReadScratch so binding it to an interface never allocates.
+// dead, when set, is the layered view's tombstone set (layered.go): every
+// leaf drops a dead base document before it reaches the evaluator, so the
+// source is exactly the base layer's live documents. A plain reader binds
+// with dead nil.
 type sealedSource struct {
 	sr    *SealedReader
 	rs    *SealedReadScratch
+	dead  *Tombstones
 	err   error
 	stats StreamStats
 }
@@ -111,9 +116,40 @@ func (s *sealedSource) appendTermDocs(_ *queryScratch, term uint64, out []DocID)
 		if !s.readBlock(payBase, bl) {
 			return out
 		}
-		out = append(out, rs.ids[:bl.rows]...)
+		if s.dead == nil {
+			out = append(out, rs.ids[:bl.rows]...)
+			continue
+		}
+		for _, id := range rs.ids[:bl.rows] {
+			if !s.dead.Has(id) {
+				out = append(out, id)
+			}
+		}
 	}
 	return out
+}
+
+// liveRows compacts the block just decoded into the scratch to its live
+// rows and returns their count.
+func (s *sealedSource) liveRows(rows int) int {
+	return compactLive(s.dead, s.rs.ids[:], s.rs.cnts[:], rows)
+}
+
+// compactLive compacts one decoded block's first rows (ids and counts
+// together, order kept) to the rows dead does not hold, returning their
+// count; a nil set keeps every row.
+func compactLive(dead *Tombstones, ids []DocID, cnts []uint32, rows int) int {
+	if dead == nil {
+		return rows
+	}
+	w := 0
+	for k := 0; k < rows; k++ {
+		if id := ids[k]; !dead.Has(id) {
+			ids[w], cnts[w] = id, cnts[k]
+			w++
+		}
+	}
+	return w
 }
 
 // scoreTerm mirrors Index.scoreTerm block by block: the same statistics,
@@ -124,12 +160,23 @@ func (s *sealedSource) scoreTerm(qsc *queryScratch, term uint64, boost float64, 
 	if sr.nDocs == 0 {
 		return
 	}
-	entry, payBase, ok := s.termHeaders(term)
+	entry, ok := sr.findTerm(term)
+	if !ok || entry.docFreq == 0 {
+		return
+	}
+	s.scoreTermWith(qsc, term, boost, idf(int(sr.nDocs), int(entry.docFreq)), float64(sr.tokens)/float64(sr.nDocs), acc)
+}
+
+// scoreTermWith appends term's BM25 run under caller-pinned statistics:
+// the reader's own (scoreTerm) or the layered view's combined ones. Dead
+// rows leave each block before the kernel runs; the kernel is element-wise,
+// so the surviving rows score exactly as they would unfiltered.
+func (s *sealedSource) scoreTermWith(qsc *queryScratch, term uint64, boost, idfV, avg float64, acc *[]Scored) {
+	_, payBase, ok := s.termHeaders(term)
 	if !ok {
 		return
 	}
-	idfV := idf(int(sr.nDocs), int(entry.docFreq))
-	avg := float64(sr.tokens) / float64(sr.nDocs)
+	sr := s.sr
 	rs := s.rs
 	tf, dl, sc := qsc.scoreTF[:0], qsc.scoreDL[:0], qsc.scoreOut[:0]
 	for b := range rs.blkHdrs {
@@ -137,7 +184,7 @@ func (s *sealedSource) scoreTerm(qsc *queryScratch, term uint64, boost float64, 
 		if !s.readBlock(payBase, bl) {
 			break
 		}
-		rows := int(bl.rows)
+		rows := s.liveRows(int(bl.rows))
 		tf = extendN(tf[:0], rows)
 		dl = extendN(dl[:0], rows)
 		u32ToF64(rs.cnts[:rows], tf)
@@ -280,6 +327,14 @@ func (s *sealedSource) appendTermSpans(_ *queryScratch, term uint64, out []spanH
 		for k := 0; k < tc.nRows; k++ {
 			doc := tc.ids[k]
 			cur := baseR.next(bl.baseW)
+			if s.dead.Has(doc) {
+				// The gap stream is shared by the block's rows: a
+				// dead row still consumes its gaps.
+				for t := uint32(1); t < tc.cnts[k]; t++ {
+					posR.next(bl.posW)
+				}
+				continue
+			}
 			out = append(out, spanHit{doc: doc, start: cur, end: cur + 1})
 			for t := uint32(1); t < tc.cnts[k]; t++ {
 				cur += posR.next(bl.posW)
@@ -293,7 +348,9 @@ func (s *sealedSource) appendTermSpans(_ *queryScratch, term uint64, out []spanH
 func (s *sealedSource) appendAllDocs(out []DocID) []DocID {
 	sr := s.sr
 	for i := range sr.lenVals {
-		out = append(out, sr.docAt(i))
+		if id := sr.docAt(i); !s.dead.Has(id) {
+			out = append(out, id)
+		}
 	}
 	return out
 }
@@ -301,7 +358,9 @@ func (s *sealedSource) appendAllDocs(out []DocID) []DocID {
 func (s *sealedSource) appendAllSpans(out []spanHit) []spanHit {
 	sr := s.sr
 	for i, length := range sr.lenVals {
-		out = append(out, spanHit{doc: sr.docAt(i), start: 0, end: length})
+		if id := sr.docAt(i); !s.dead.Has(id) {
+			out = append(out, spanHit{doc: id, start: 0, end: length})
+		}
 	}
 	// The table ascends; the sort orders out's earlier contents as the
 	// heap leaf does.
@@ -433,6 +492,9 @@ func (s *sealedSource) phrase(sc *queryScratch, ph []PhrasePos, slop int, docsOn
 		n := uint32(len(ph))
 		for i, length := range sr.lenVals {
 			id := sr.docAt(i)
+			if s.dead.Has(id) {
+				continue
+			}
 			if docsOnly {
 				if n <= length {
 					docs = append(docs, id)

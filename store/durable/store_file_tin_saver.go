@@ -1,6 +1,10 @@
 package durable
 
-import "sync"
+import (
+	"os"
+	"sync"
+	"weak"
+)
 
 // Off-query-path persistence of generation-pinned tin builds.
 //
@@ -93,8 +97,12 @@ func (c *Collection) runTinSidecarSaver() {
 	for c.tinSidecarSaveEligible(s.pending) {
 		save := s.pending
 		s.pending = nil
+		closed := s.closed
 		s.mu.Unlock()
 		err := saveTinSnapshotBuild(save.path, save.storeID, save.build)
+		if err == nil && !closed {
+			c.installTinSidecar(save)
+		}
 		s.mu.Lock()
 		s.recordLocked(err)
 	}
@@ -135,6 +143,72 @@ func (c *Collection) drainTinSidecarSaver() {
 	s.recordLocked(err)
 	s.mu.Unlock()
 }
+
+// installTinSidecar reopens the sidecar just written for save and installs
+// it as its generation's build: the new on-disk base. Derivations then
+// layer over it (ties prefer disk-backed bases), so the heap index or the
+// delta and tombstones the save folded retire with the builds that held
+// them. The reopened build has the saved build's documents and leaf
+// PageRefs under (for a compacted layered save) densely remapped ordinals;
+// a caller still holding the replaced build keeps its own consistent
+// ordinals. A failed reopen installs nothing: the sidecar stays a valid
+// base for the next reopen.
+//
+// The saver calls it without holding s.mu, and it takes only tinMu, the
+// order tinBuild uses (tinMu, then s.mu through offerTinSidecarSave), so
+// the two never deadlock. Close drains the saver before it takes tinMu to
+// close the current sidecar handle, so an install never races that close.
+func (c *Collection) installTinSidecar(save *tinSidecarSave) {
+	if tinSidecarInstallHook != nil {
+		tinSidecarInstallHook(save.build.generation)
+	}
+	persisted, f, err := openTinSnapshotBuild(save.path, save.storeID, save.build.paths)
+	if err != nil {
+		return
+	}
+	g := save.build.generation
+	c.tinMu.Lock()
+	defer c.tinMu.Unlock()
+	if persisted.generation != g || c.tinSidecarPath != save.path {
+		_ = f.Close()
+		return
+	}
+	if old := c.tinSidecarFile; old != nil {
+		// Older cached builds still read the superseded file.
+		c.retireTinFileLocked(old)
+	}
+	c.tinSidecarFile = f
+	c.tinSidecarLoaded = true
+	c.tinInstalls++
+	c.tinEpoch++
+	persisted.baseEpoch = c.tinEpoch
+	c.cacheTinBuildLocked(persisted)
+	c.pruneRetiredTinFilesLocked()
+}
+
+// retireTinFileLocked tracks a base file no current handle owns: older
+// cached builds may still read it, so it closes with the last of them
+// (os.File's own cleanup) or at Close, whichever comes first.
+func (c *Collection) retireTinFileLocked(f *os.File) {
+	c.tinSidecarRetired = append(c.tinSidecarRetired, weak.Make(f))
+	c.pruneRetiredTinFilesLocked()
+}
+
+// pruneRetiredTinFilesLocked drops retired entries the GC already closed.
+func (c *Collection) pruneRetiredTinFilesLocked() {
+	live := c.tinSidecarRetired[:0]
+	for _, w := range c.tinSidecarRetired {
+		if w.Value() != nil {
+			live = append(live, w)
+		}
+	}
+	clear(c.tinSidecarRetired[len(live):])
+	c.tinSidecarRetired = live
+}
+
+// tinSidecarInstallHook observes each install attempt for tests.
+// Production leaves it nil.
+var tinSidecarInstallHook func(generation uint64)
 
 // tinSidecarSaveStats reports completed saves, failed saves, and the newest
 // failure.

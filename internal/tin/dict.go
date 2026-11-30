@@ -84,9 +84,12 @@ type dictExpander interface {
 	expandRegexp(re *regexp.Regexp) []uint64
 }
 
+// dictLookup returns term's spelling only while term is posted: spellings
+// outlive Remove, but a fresh index over the same documents would not know
+// a term no document holds, and fuzzy expansion anchors on this lookup.
 func (ix *Index) dictLookup(term uint64) (string, bool) {
 	sp, ok := ix.dict[term]
-	if !ok {
+	if !ok || !ix.posted(term) {
 		return "", false
 	}
 	return string(ix.spellArena[sp.off : sp.off+sp.length]), true

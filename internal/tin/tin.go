@@ -157,8 +157,18 @@ func (ix *Index) getQueryScratch() *queryScratch {
 }
 
 func (ix *Index) putQueryScratch(sc *queryScratch) {
-	// Clear pointer-bearing fields so pooled scratch never pins old Indexes
-	// or posting lists across GC cycles.
+	sc.dropRefs()
+	if ix.hotScratch.Load() == nil && ix.hotScratch.CompareAndSwap(nil, sc) {
+		return
+	}
+	queryScratchPool.Put(sc)
+}
+
+// dropRefs clears sc's pointer-bearing fields so pooled scratch never pins
+// old Indexes or posting lists across GC cycles. It also invalidates the
+// length cache, whose key names a chunk but not the index it came from: a
+// scratch moving to another index must drop it first.
+func (sc *queryScratch) dropRefs() {
 	sc.lenCacheOK = false
 	sc.lenCacheArr = nil
 	sc.missSrc = nil
@@ -181,10 +191,6 @@ func (ix *Index) putQueryScratch(sc *queryScratch) {
 		clear(sc.wandCurs[:cap(sc.wandCurs)])
 		sc.wandCurs = sc.wandCurs[:0]
 	}
-	if ix.hotScratch.Load() == nil && ix.hotScratch.CompareAndSwap(nil, sc) {
-		return
-	}
-	queryScratchPool.Put(sc)
 }
 
 // rlockSorted acquires a shared read lock on ix, ensuring all posting lists

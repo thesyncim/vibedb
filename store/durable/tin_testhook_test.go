@@ -13,5 +13,5 @@ func TinBuildStateForTest(c *Collection, snap *Snapshot, name string) (streaming
 	}
 	build.materializeMu.Lock()
 	defer build.materializeMu.Unlock()
-	return build.readers[name] != nil, build.indexes[name] != nil, true
+	return build.readers[name] != nil || build.layers[name] != nil, build.indexes[name] != nil, true
 }

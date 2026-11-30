@@ -61,10 +61,15 @@ type TinSlotHit struct {
 // other build serves from its in-memory index. Both sources return
 // identical ASTs, match sets, and statistics for identical postings. A nil
 // slot map declines every probe to the full scan.
+//
+// A build derived from a sidecar after writes serves from its layered view
+// instead: the sidecar's postings minus tombstoned documents plus a small
+// in-memory delta, with the statistics and bits a fresh build returns.
 type TinBuild struct {
-	index  *tin.Index
-	reader *tin.SealedReader
-	slots  *tinSlotMap
+	index   *tin.Index
+	reader  *tin.SealedReader
+	layered *tin.Layered
+	slots   *tinSlotMap
 }
 
 // tinSlotMap is one generation's ordinal-to-stable-slot table in indexed
@@ -77,22 +82,25 @@ type tinSlotMap struct {
 
 // Ready reports whether the build holds postings to query.
 func (b *TinBuild) Ready() bool {
-	return b != nil && (b.reader != nil || b.index != nil)
+	return b != nil && (b.reader != nil || b.layered != nil || b.index != nil)
 }
 
-// Streams reports whether the build serves from a streaming sidecar
-// reader, whose calls stage reads in a SealedReadScratch.
+// Streams reports whether the build serves from disk-backed postings (a
+// sidecar reader or a layered view), whose calls stage reads in a
+// SealedReadScratch.
 func (b *TinBuild) Streams() bool {
-	return b != nil && b.reader != nil
+	return b != nil && (b.reader != nil || b.layered != nil)
 }
 
 // ParseTINQL compiles input against the build's dictionary: wildcard,
 // fuzzy, range, and MATCHES expansions pin to the generation's vocabulary.
 func (b *TinBuild) ParseTINQL(input string) (tin.Query, error) {
-	if !b.Ready() {
+	switch {
+	case !b.Ready():
 		return tin.Query{}, store.ErrIndexNotFound
-	}
-	if b.reader != nil {
+	case b.layered != nil:
+		return b.layered.ParseTINQL(input)
+	case b.reader != nil:
 		return b.reader.ParseTINQL(input)
 	}
 	return b.index.ParseTINQL(input)
@@ -102,10 +110,12 @@ func (b *TinBuild) ParseTINQL(input string) (tin.Query, error) {
 // pooled one) stages streaming reads; a corrupt sidecar block fails the
 // call closed.
 func (b *TinBuild) Match(q tin.Query, scratch *tin.SealedReadScratch, out []tin.DocID) ([]tin.DocID, error) {
-	if !b.Ready() {
+	switch {
+	case !b.Ready():
 		return out, store.ErrIndexNotFound
-	}
-	if b.reader != nil {
+	case b.layered != nil:
+		return b.layered.Match(q, scratch, out)
+	case b.reader != nil:
 		return b.reader.Match(q, scratch, out)
 	}
 	return b.index.Match(q, out), nil
@@ -114,10 +124,12 @@ func (b *TinBuild) Match(q tin.Query, scratch *tin.SealedReadScratch, out []tin.
 // RefreshScoreStats pins q's SCORE() statistics into st (allocated when
 // nil) for per-row tin.ScoreSingle.
 func (b *TinBuild) RefreshScoreStats(q tin.Query, st *tin.ScoreStats, scratch *tin.SealedReadScratch) (*tin.ScoreStats, error) {
-	if !b.Ready() {
+	switch {
+	case !b.Ready():
 		return st, store.ErrIndexNotFound
-	}
-	if b.reader != nil {
+	case b.layered != nil:
+		return b.layered.RefreshScoreStats(q, st, scratch)
+	case b.reader != nil:
 		return b.reader.RefreshScoreStats(q, st, scratch)
 	}
 	return b.index.RefreshScoreStats(q, st), nil
@@ -125,10 +137,13 @@ func (b *TinBuild) RefreshScoreStats(q tin.Query, st *tin.ScoreStats, scratch *t
 
 // Score appends q's BM25 ranking, truncated to topK when topK > 0.
 func (b *TinBuild) Score(q tin.Query, topK int, scratch *tin.SealedReadScratch, out []tin.Scored) ([]tin.Scored, error) {
-	if !b.Ready() {
+	switch {
+	case !b.Ready():
 		return out, store.ErrIndexNotFound
-	}
-	if b.reader != nil {
+	case b.layered != nil:
+		res, _, err := b.layered.Score(q, topK, scratch, out)
+		return res, err
+	case b.reader != nil:
 		res, _, err := b.reader.Score(q, topK, scratch, out)
 		return res, err
 	}
@@ -150,15 +165,24 @@ func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
 	if err != nil {
 		return nil, err
 	}
-	// readers is immutable after publication: no lock to read it.
-	if sr := build.readers[name]; sr != nil {
-		return &TinBuild{reader: sr, slots: build.slots}, nil
+	return build.handle(name)
+}
+
+// handle returns the query-facing handle for index name: the layered
+// view, the sidecar reader, or the heap index, in that order.
+func (b *tinSnapshotBuild) handle(name string) (*TinBuild, error) {
+	// layers and readers are immutable after publication: no lock.
+	if l := b.layers[name]; l != nil {
+		return &TinBuild{layered: l, slots: b.slots}, nil
 	}
-	ix, err := build.ensureIndex(name)
+	if sr := b.readers[name]; sr != nil {
+		return &TinBuild{reader: sr, slots: b.slots}, nil
+	}
+	ix, err := b.ensureIndex(name)
 	if err != nil {
 		return nil, err
 	}
-	return &TinBuild{index: ix, slots: build.slots}, nil
+	return &TinBuild{index: ix, slots: b.slots}, nil
 }
 
 // PrimaryRouter exposes the snapshot's live primary router for probe-time

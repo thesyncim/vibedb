@@ -1560,8 +1560,14 @@ func (ix *Index) scoreTerm(qsc *queryScratch, term uint64, boost float64, acc *[
 	if p == nil || ix.nDocs == 0 {
 		return
 	}
-	idf := idf(ix.nDocs, p.docCount())
-	avg := float64(ix.tokens) / float64(ix.nDocs)
+	ix.scoreTermPinned(qsc, p, boost, idf(ix.nDocs, p.docCount()), float64(ix.tokens)/float64(ix.nDocs), acc)
+}
+
+// scoreTermPinned appends p's BM25 run under caller-pinned (idf, avg): the
+// index's own statistics (scoreTerm), or the layered view's combined ones
+// when this index is a delta layer, which must never score with its local
+// document count, length average, or frequency.
+func (ix *Index) scoreTermPinned(qsc *queryScratch, p *postings, boost, idf, avg float64, acc *[]Scored) {
 	tf, dl, sc := qsc.scoreTF[:0], qsc.scoreDL[:0], qsc.scoreOut[:0]
 	var ids []DocID
 	if p.sealed == nil {
