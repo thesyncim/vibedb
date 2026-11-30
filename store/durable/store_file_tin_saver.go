@@ -181,9 +181,13 @@ func (c *Collection) installTinSidecar(save *tinSidecarSave) {
 	c.tinSidecarFile = f
 	c.tinSidecarLoaded = true
 	c.tinInstalls++
-	c.tinEpoch++
-	persisted.baseEpoch = c.tinEpoch
-	c.cacheTinBuildLocked(persisted)
+	persisted.baseEpoch = tinBaseEpoch(g)
+	// A base at least this new already serving g (a compaction installed
+	// it meanwhile) stays; a save finishing after a compaction of a newer
+	// generation ranks below that base, so derivations keep preferring it.
+	if cur := c.tinBuilds[g]; cur == nil || cur.baseEpoch < persisted.baseEpoch {
+		c.cacheTinBuildLocked(persisted)
+	}
 	c.pruneRetiredTinFilesLocked()
 }
 

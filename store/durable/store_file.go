@@ -158,10 +158,8 @@ type Collection struct {
 	tinPersistedLoads    uint64
 	tinInstalls          uint64
 	tinCompactions       uint64
-	// tinEpoch numbers on-disk bases as they open (see
-	// tinSnapshotBuild.baseEpoch); tinCompactLeftovers names scratch bases
-	// the platform would not unlink while open, removed at Close.
-	tinEpoch            uint64
+	// tinCompactLeftovers names scratch bases the platform would not
+	// unlink while open, retried at every install and removed at Close.
 	tinUseClock         uint64 // orders tinBuilds by recency of use
 	tinCompactLeftovers []string
 	tinCompactor        tinCompactor // layered builds onto scratch bases, off the query path

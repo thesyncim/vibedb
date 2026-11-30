@@ -243,14 +243,13 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 		liveRows:     ord.liveRows,
 	}
 	c.tinMu.Lock()
-	// A newer base already serving this generation (a save installed it
-	// meanwhile) makes the scratch base redundant.
-	if cur := c.tinBuilds[build.generation]; cur != nil && cur != build && cur.baseEpoch > build.baseEpoch {
+	compacted.baseEpoch = tinBaseEpoch(build.generation)
+	// A base at least this new already serving this generation (a save
+	// installed it meanwhile) makes the scratch base redundant.
+	if cur := c.tinBuilds[build.generation]; cur != nil && cur != build && cur.baseEpoch >= compacted.baseEpoch {
 		c.tinMu.Unlock()
 		return fail(nil)
 	}
-	c.tinEpoch++
-	compacted.baseEpoch = c.tinEpoch
 	c.tinCompactions++
 	c.cacheTinBuildLocked(compacted)
 	c.retireTinFileLocked(f)

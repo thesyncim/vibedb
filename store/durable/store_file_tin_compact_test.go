@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -34,6 +35,54 @@ func TestTinCompactLeftoverRetriedAtNextInstall(t *testing.T) {
 	defer c.tinMu.Unlock()
 	if len(c.tinCompactLeftovers) != 0 {
 		t.Fatalf("leftovers still tracked: %v", c.tinCompactLeftovers)
+	}
+}
+
+// Given a compaction installed for a newer generation, when a save of an
+// older generation installs afterwards, then later derivations still layer
+// over the newer base: bases rank by the generation they hold, not by the
+// order their installs finish.
+func TestTinBaseOrderFollowsGenerationNotInstallOrder(t *testing.T) {
+	setTinCompactRows(t, math.MaxInt/8)
+	_, c := openReopenedLayeredFixture(t, t.TempDir(), 1200)
+	derive := func(key string, v int) (*tinSnapshotBuild, [16]byte) {
+		t.Helper()
+		mustPut(t, c, key, layeredDoc(v, 17))
+		snap, err := c.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snap.Close()
+		build, err := c.tinBuild(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitTinSidecarSaverIdle(c)
+		return build, snap.state.root.StoreID
+	}
+	older, storeID := derive("doc-00011", 1)
+	newer, _ := derive("doc-00733", 2)
+	if !newer.diskBacked() {
+		t.Fatal("setup: the newer build is not layered")
+	}
+	if err := c.compactTinBuild(c.tinSidecarPath, newer); err != nil {
+		t.Fatal(err)
+	}
+	c.tinMu.Lock()
+	newerBase := c.tinBuilds[newer.generation]
+	c.tinMu.Unlock()
+	if newerBase == nil || newerBase.readers["body_tin"] == nil {
+		t.Fatal("setup: the compaction installed no base")
+	}
+	save := &tinSidecarSave{path: c.tinSidecarPath, storeID: storeID, build: older}
+	if err := saveTinSnapshotBuild(save.path, save.storeID, save.build); err != nil {
+		t.Fatal(err)
+	}
+	c.installTinSidecar(save)
+	latest, _ := derive("doc-00211", 3)
+	l := latest.layers["body_tin"]
+	if l == nil || l.Base() != newerBase.readers["body_tin"] {
+		t.Fatalf("generation %d derived from base epoch %d, want the generation %d base", latest.generation, latest.baseEpoch, newer.generation)
 	}
 }
 

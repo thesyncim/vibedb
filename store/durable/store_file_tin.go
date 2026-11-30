@@ -62,9 +62,10 @@ type tinSnapshotBuild struct {
 	readers       map[string]*tin.SealedReader
 	layers        map[string]*tin.Layered
 	dead          *tin.Tombstones
-	// baseEpoch numbers the on-disk base the build reads (0 for heap
-	// builds): every sidecar load, save install, and compaction install
-	// opens a newer one, and derivations prefer the newest.
+	// baseEpoch orders the on-disk base the build reads by the generation
+	// that base represents (tinBaseEpoch; 0 for heap builds), whatever
+	// order sidecar loads, save installs, and compaction installs finish
+	// in: derivations prefer the newest base.
 	baseEpoch     uint64
 	materializeMu sync.Mutex
 	keys          [][]byte
@@ -288,8 +289,7 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 			}
 			c.tinSidecarFile = f
 			openedSidecar = f
-			c.tinEpoch++
-			persisted.baseEpoch = c.tinEpoch
+			persisted.baseEpoch = tinBaseEpoch(persisted.generation)
 			if persisted.generation == generation && tinLeafRefsMatchRouter(snap, persisted.leafRefs) {
 				build = persisted
 				persistedOK = true
@@ -360,6 +360,12 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 	}
 	c.cacheTinBuildLocked(build)
 	return build, nil
+}
+
+// tinBaseEpoch is the baseEpoch of an on-disk base holding generation's
+// documents: above every heap build's 0, ordered by generation.
+func tinBaseEpoch(generation uint64) uint64 {
+	return generation + 1
 }
 
 // tinGenDist is the distance between two generations.
