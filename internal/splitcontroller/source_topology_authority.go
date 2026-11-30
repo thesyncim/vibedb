@@ -154,8 +154,28 @@ func authorizeSourceTopology(record gateway.ReplicatedOperationRecord, catalog *
 	return route, destination, nil
 }
 
+// validSourceTopologyCommand admits only the topology grammar of the
+// committed step. A retained-prune step whose witness shows the prune complete
+// (release) admits the capture retirement on the prune session and the
+// retirement and release of either operation session, and nothing that opens
+// a session or deletes rows.
 func validSourceTopologyCommand(plan *Plan, observed Observation, payload remoteStepPayload, action ActionKind, command replication.CommandView) bool {
+	release := false
+	if action == ActionPruneRetained {
+		step, err := plan.retainedSourceStep(observed)
+		if err != nil {
+			return false
+		}
+		release = step != retainedStepPrune
+	}
 	capture := action != ActionPruneRetained
+	if release && command.ClientID == SourceCaptureClientID(plan.operation) {
+		kind := command.Kind()
+		if kind != replication.CommandSessionRetire && kind != replication.CommandSessionRelease {
+			return false
+		}
+		capture = true
+	}
 	client, tenant, domain := RetainedPruneClientID(plan.operation), RetainedPruneTenant(plan.operation), "vibedb/split-prune/retry-home\x00"
 	if capture {
 		client, tenant, domain = SourceCaptureClientID(plan.operation), SourceCaptureTenant(plan.operation), "vibedb/split-capture/retry-home\x00"
@@ -169,9 +189,9 @@ func validSourceTopologyCommand(plan *Plan, observed Observation, payload remote
 	}
 	switch command.Kind() {
 	case replication.CommandSessionOpen:
-		return action != ActionBuildArtifacts && command.ClientEpoch == 0 && command.ClientSequence == 1 && command.ExpectedDeadlineUnixNano == 0 && command.NextDeadlineUnixNano == math.MaxInt64
+		return !release && action != ActionBuildArtifacts && command.ClientEpoch == 0 && command.ClientSequence == 1 && command.ExpectedDeadlineUnixNano == 0 && command.NextDeadlineUnixNano == math.MaxInt64
 	case replication.CommandSessionRetire, replication.CommandSessionRelease:
-		return action == ActionBuildArtifacts
+		return action == ActionBuildArtifacts || release
 	case replication.CommandSplitCaptureActivate:
 		if action != ActionStartCapture {
 			return false
@@ -187,8 +207,19 @@ func validSourceTopologyCommand(plan *Plan, observed Observation, payload remote
 		// prior cut's exact entry/data digests before activation.
 		return err == nil && actualErr == nil && sameSourceCaptureAuthority(expected.Command, actual.Command) &&
 			actual.PriorApplied >= expected.PriorApplied && actual.PriorTerm >= expected.PriorTerm
+	case replication.CommandSplitCaptureRetire:
+		if !release || capture {
+			return false
+		}
+		certificate, err := gateway.OpenRetainedPruneCertificate(payload.RetainedPrune)
+		if err != nil || !validSourceTopologyPruneCertificate(plan, payload, observed, certificate) {
+			return false
+		}
+		retire, err := command.OpenSplitCaptureRetire()
+		return err == nil && retire.Operation == [32]byte(plan.operation) &&
+			retire.PlanDigest == plan.sourceCapturePlanDigest() && retire.PartitionerDigest == plan.partitioner.Digest()
 	case replication.CommandRetainedPrune:
-		if action != ActionPruneRetained || observed.Certificate == nil {
+		if action != ActionPruneRetained || release || observed.Certificate == nil {
 			return false
 		}
 		certificate, err := gateway.OpenRetainedPruneCertificate(payload.RetainedPrune)

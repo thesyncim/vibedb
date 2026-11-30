@@ -63,6 +63,7 @@ type SourcePlanObservation struct {
 	Tail        *rangesplit.TailCursor
 	Certificate *rangesplit.CutoverCertificate
 	Prune       *rangesplit.RetainedPruneCursor
+	Release     SourceRelease
 }
 
 // ChildPlanObservation is one destination's durable stage/runtime cut. A nil
@@ -225,6 +226,7 @@ func (observer *CoherentPlanObserver) observeAttempt(
 			observed.CaptureHead = cut.CaptureHead
 			observed.Artifacts, observed.Tail = cloneObservationPointer(cut.Artifacts), cloneObservationPointer(cut.Tail)
 			observed.Certificate, observed.Prune = cloneObservationPointer(cut.Certificate), cloneObservationPointer(cut.Prune)
+			observed.Release = cut.Release
 			continue
 		}
 		cut := results[index].child

@@ -75,12 +75,11 @@ See [durability](durability.md) for per-platform sync barriers.
   local and single-column global indexes at table creation; the gateway
   derives a non-retained child's split source from the committed catalog (up
   to eight levels, while the child stays on its creation replicas and
-  schema). A finished split retires its capture on every replica with a
-  replicated command and closes its own sessions on the source; a
-  shard-only `serve-rf3` node that proposes topology commands through a
-  gateway does neither, and a shard process that restarts between the
-  retained prune and that retirement skips both, so on those the source
-  keeps capturing and refuses its next split. A source's relation set must
+  schema). A split completes only after its capture retirement has
+  committed on the source group and its own sessions there are released,
+  including on a shard-only `serve-rf3` node that proposes through a
+  gateway. A split whose source leadership moves off the replica that ran it
+  waits until that replica leads again. A source's relation set must
   fit one
   40 KiB plan intent (24 KiB for three relations); a wider source is refused
   before admission. A split waits at its seal step while the source holds an

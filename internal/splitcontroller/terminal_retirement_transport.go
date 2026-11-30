@@ -104,8 +104,8 @@ func (retirer *LocalTerminalRetirer) RetireTerminal(
 		return err
 	}
 	retirer.grants.retire(retirement.Operation, retirement.PlanDigest)
-	// The source's capture retirement is replicated, so it commits before the
-	// data entry that holds its proposer is dropped.
+	// The operation completed only after its capture retirement committed on
+	// the source group; dropping the data entry only reclaims local backlog.
 	if err := retirer.data.retireTerminal(ctx, retirement.Operation, retirement.PlanDigest); err != nil {
 		return err
 	}

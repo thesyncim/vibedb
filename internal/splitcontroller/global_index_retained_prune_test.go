@@ -31,7 +31,7 @@ func testGlobalIndexRetainedPruneAuthorityWithCertificate(
 		CatalogDigest: digest,
 		RetainedPrune: rawCert,
 	}
-	observed := Observation{Catalog: published, Certificate: &cutover}
+	observed := Observation{Catalog: published, Certificate: &cutover, Release: SourceRelease{Observed: true, CaptureActive: true}}
 
 	buildPruneCmd := func(relation replication.RelationID) replication.CommandView {
 		t.Helper()

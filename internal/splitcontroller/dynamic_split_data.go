@@ -222,9 +222,18 @@ func (registry *DynamicSplitData) retireTerminal(ctx context.Context, operation 
 		source, plan = entry.source, entry.plan
 	}
 	registry.mu.RUnlock()
-	if source != nil && plan != nil {
-		if err := source.retireAndReclaimCapture(ctx, plan); err != nil {
+	// The split completed only after its capture retirement committed on the
+	// source group, so terminal retirement only reclaims this replica's backlog.
+	for source != nil && plan != nil {
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		done, err := source.ReclaimRetiredCapture(plan, defaultCaptureReclaimBatchLimit)
+		if err != nil {
+			return err
+		}
+		if done {
+			break
 		}
 	}
 	return registry.retire(operation, digest)

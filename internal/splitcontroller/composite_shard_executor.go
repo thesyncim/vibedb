@@ -39,9 +39,9 @@ type CompositeShardActionExecutorOptions struct {
 	Prune          RetainedPruneProposer
 	PruneFactory   RetainedPruneProposerFactory
 	PruneLimits    rangesplit.RetainedPruneLimits
-	// RetireFactory opens the proposer that retires the source capture at
-	// terminal retirement. It is bound to the post-cutover observation the
-	// prune action carries.
+	// RetireFactory retires the source capture and settles the operation's
+	// source topology sessions once the retained prune is complete. Both run
+	// under the committed retained-prune action.
 	RetireFactory SourceCaptureRetireProposerFactory
 
 	Child     uint8
@@ -85,7 +85,7 @@ func NewCompositeShardActionExecutor(
 			return nil, ErrRemoteExecution
 		}
 		if options.Actions&actionBit(ActionPruneRetained) != 0 &&
-			(options.Prune == nil) == (options.PruneFactory == nil) {
+			((options.Prune == nil) == (options.PruneFactory == nil) || options.RetireFactory == nil) {
 			return nil, ErrRemoteExecution
 		}
 	}
@@ -229,16 +229,24 @@ func (executor *CompositeShardActionExecutor) ExecuteAuthorizedSplitAction(
 		}
 		return options.Lifecycle.ExecuteAdoptChildRuntime(ctx, plan)
 	case ActionPruneRetained:
+		step, stepErr := plan.retainedSourceStep(observed)
+		if stepErr != nil {
+			return stepErr
+		}
+		switch step {
+		case retainedStepRetire:
+			return options.Source.ExecuteRetireCapture(ctx, plan, observed,
+				func(ctx context.Context) (SourceCaptureRetireProposer, func() error, error) {
+					return options.RetireFactory.OpenSourceCaptureRetireProposer(ctx, plan, observed)
+				})
+		case retainedStepSettle:
+			return options.RetireFactory.SettleSourceTopologySessions(ctx, plan, observed)
+		case retainedStepPrune:
+		default:
+			return ErrRemoteExecution
+		}
 		if _, openErr := options.Source.ExecuteStartCapture(plan); openErr != nil {
 			return openErr
-		}
-		if options.RetireFactory != nil {
-			retireObserved := observed
-			options.Source.BindCaptureRetire(func(ctx context.Context) (SourceCaptureRetireProposer, func() error, error) {
-				return options.RetireFactory.OpenSourceCaptureRetireProposer(ctx, plan, retireObserved)
-			}, func(ctx context.Context) error {
-				return options.RetireFactory.SettleSourceTopologySessions(ctx, plan, retireObserved)
-			})
 		}
 		proposer := options.Prune
 		release := func() error { return nil }

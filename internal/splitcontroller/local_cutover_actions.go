@@ -85,55 +85,6 @@ type RetainedPruneProposer interface {
 	) error
 }
 
-// ExecutePruneRetained advances at most one bounded scan/verification step or
-// admits one bounded replicated delete batch. The cursor is durable before
-// admission, making response loss and process death replay-safe. This method
-// is deliberately callable only after Reconcile proves publish-before-prune.
-func (a *LocalSourceActions) ExecutePruneRetained(
-	ctx context.Context,
-	plan *Plan,
-	observed Observation,
-	serving raftservice.ServingState,
-	authorities RetainedPruneAuthoritySource,
-	proposer RetainedPruneProposer,
-	limits rangesplit.RetainedPruneLimits,
-) error {
-	if a == nil || ctx == nil || plan == nil || authorities == nil || proposer == nil ||
-		plan.operation != a.store.operation || observed.Catalog == nil ||
-		observed.Certificate == nil {
-		return ErrInvalidPlan
-	}
-	action, err := Reconcile(plan, observed)
-	if err != nil || action.Kind != ActionPruneRetained {
-		return errors.Join(ErrTopologyConflict, err)
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !activeCaptureMatchesObservation(a.active, observed) {
-		return ErrTopologyConflict
-	}
-	manifest, err := a.runtime.RangeSplitRelationManifestDigest()
-	if err != nil || !sourceServingStateMatches(
-		observed.SourceState, serving, manifest,
-	) {
-		return errors.Join(ErrTopologyConflict, err)
-	}
-	certificate := *observed.Certificate
-	authority, err := authorities.AuthorizeRetainedPrune(
-		ctx, plan.source.Distribution, [32]byte(plan.operation), certificate.Digest(),
-	)
-	if err != nil {
-		return err
-	}
-	proof, err := rangesplit.NewRetainedPruneAuthorityProof(
-		plan.partitioner, certificate, authority.Manifest(), authority.Generation(), authority.Operation(),
-	)
-	if err != nil || authority.Certificate() != certificate.Digest() {
-		return errors.Join(ErrTopologyConflict, err)
-	}
-	return a.executeCertifiedPruneLocked(ctx, plan, observed, serving, proposer, limits, certificate, proof)
-}
-
 // ExecuteCertifiedPruneRetained is the shipped gateway-to-shard path. The
 // shard validates the fixed external certificate against its admitted Plan,
 // exact published catalog, and cutover before rangesplit issues its immutable
@@ -211,18 +162,6 @@ func activeCaptureContainsObservation(active *rangesplit.SourceCapture, observed
 	}
 	var workspace rangesplit.SourceCaptureWorkspace
 	return active.ValidateDescriptorAncestor(descriptor, &workspace) == nil
-}
-
-func activeCaptureMatchesObservation(active *rangesplit.SourceCapture, observed Observation) bool {
-	if active == nil {
-		return false
-	}
-	head, ok := observationCaptureHead(observed)
-	if !ok {
-		return false
-	}
-	descriptor, err := active.Descriptor()
-	return err == nil && descriptor.Head.Applied == head
 }
 
 func (a *LocalSourceActions) executeCertifiedPruneLocked(

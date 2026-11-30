@@ -29,8 +29,12 @@ type LocalChildRuntimeObserver interface {
 	ObserveLocalSplitChild(context.Context, PlanObservationRequest, uint64) (*ChildObservation, error)
 }
 
+// LocalSourceCaptureObserver reads the live capture head and the source's
+// replicated release rows. RangeSplitCaptureHeadAt needs an attached capture;
+// it is consulted only while the operation's activation row exists.
 type LocalSourceCaptureObserver interface {
 	RangeSplitCaptureHeadAt(replicatedstate.State, rangesplit.SourceCaptureDescriptor) (uint64, error)
+	RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error)
 }
 
 // LocalObservationGroup binds one retained group to its durable split runtime
@@ -272,6 +276,16 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 		RequestDigest: request.RequestDigest, State: state, Serving: serving,
 		Status: serving.Status,
 	}
+	if group.Capture != nil {
+		cut, cutErr := group.Capture.RangeSplitSnapshot()
+		if cutErr != nil {
+			return SourcePlanObservation{}, errors.Join(ErrPlanObservation, cutErr)
+		}
+		result.Release, err = observeSourceRelease(cut, state, request.Operation)
+		if closeErr := cut.Close(); err != nil || closeErr != nil {
+			return SourcePlanObservation{}, errors.Join(ErrPlanObservation, err, closeErr)
+		}
+	}
 	if raw, present, loadErr := lease.Load(RuntimeStateCapture, 0); loadErr != nil {
 		return SourcePlanObservation{}, loadErr
 	} else if present {
@@ -280,7 +294,9 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 			return SourcePlanObservation{}, errors.Join(ErrPlanObservation, openErr)
 		}
 		result.CaptureHead = descriptor.Head.Applied
-		if group.Capture != nil {
+		// A retired or superseded activation detaches the capture; the
+		// descriptor then names a head no live capture extends.
+		if group.Capture != nil && result.Release.CaptureActive {
 			result.CaptureHead, err = group.Capture.RangeSplitCaptureHeadAt(state, descriptor)
 			if err != nil {
 				return SourcePlanObservation{}, errors.Join(ErrPlanObservation, err)

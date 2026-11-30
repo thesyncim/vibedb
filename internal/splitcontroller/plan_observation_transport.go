@@ -64,6 +64,7 @@ type planObservationWireResponse struct {
 	Tail          []byte                            `json:"tail,omitempty"`
 	Certificate   []byte                            `json:"certificate,omitempty"`
 	Prune         []byte                            `json:"prune,omitempty"`
+	Release       uint8                             `json:"release,omitempty"`
 	Stage         []byte                            `json:"stage,omitempty"`
 	Runtime       *planObservationWireChild         `json:"runtime,omitempty"`
 	Ready         []planObservationWireServingState `json:"ready,omitempty"`
@@ -210,6 +211,7 @@ func (service *PlanObservationService) Serve(
 			return errors.Join(ErrPlanObservation, err)
 		}
 		response.Serving, response.CaptureHead = appendWireServingState(cut.Serving), cut.CaptureHead
+		response.Release = cut.Release.wire()
 		if response.Artifacts, err = appendOptionalArtifacts(cut.Artifacts); err != nil {
 			return err
 		}
@@ -755,10 +757,14 @@ func openSourcePlanObservation(response planObservationWireResponse) (SourcePlan
 	if err != nil {
 		return SourcePlanObservation{}, err
 	}
+	release, err := openSourceRelease(response.Release)
+	if err != nil {
+		return SourcePlanObservation{}, err
+	}
 	result := SourcePlanObservation{
 		RequestDigest: response.RequestDigest, State: state,
 		Status: serving.Status, Serving: serving,
-		CaptureHead: response.CaptureHead,
+		CaptureHead: response.CaptureHead, Release: release,
 	}
 	if len(response.Artifacts) != 0 {
 		value, openErr := rangesplit.OpenChildArtifactSet(response.Artifacts)
