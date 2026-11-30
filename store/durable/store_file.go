@@ -162,6 +162,7 @@ type Collection struct {
 	// tinSnapshotBuild.baseEpoch); tinCompactLeftovers names scratch bases
 	// the platform would not unlink while open, removed at Close.
 	tinEpoch            uint64
+	tinUseClock         uint64 // orders tinBuilds by recency of use
 	tinCompactLeftovers []string
 	tinCompactor        tinCompactor // layered builds onto scratch bases, off the query path
 	tinSaver             tinSidecarSaver // durable builds to tinSidecarPath, off the query path

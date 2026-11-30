@@ -77,6 +77,10 @@ type tinSnapshotBuild struct {
 	// sharesBase marks a no-leaf-change build: every field is its base's
 	// content under a new generation stamp.
 	sharesBase bool
+	// lastUse is the collection's use clock at the build's latest cache
+	// hit, derivation, or insertion; eviction drops the smallest. Guarded
+	// by the collection's tinMu.
+	lastUse uint64
 }
 
 // diskBacked reports a build whose postings live on disk: derivations from
@@ -220,6 +224,7 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 	c.tinMu.Lock()
 	defer c.tinMu.Unlock()
 	if build, ok := c.tinBuilds[generation]; ok {
+		c.touchTinBuildLocked(build)
 		return build, nil
 	}
 	paths, err := compileSnapshotTinPaths(snap)
@@ -303,10 +308,15 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 			if err != nil {
 				return nil, err
 			}
-			if !incremental && nearest != nil && nearest != base {
+			if incremental {
+				c.touchTinBuildLocked(base)
+			} else if nearest != nil && nearest != base {
 				build, incremental, err = buildTinSnapshotIncremental(snap, nearest, paths)
 				if err != nil {
 					return nil, err
+				}
+				if incremental {
+					c.touchTinBuildLocked(nearest)
 				}
 			}
 		}
@@ -360,24 +370,40 @@ func tinGenDist(a, b uint64) uint64 {
 	return b - a
 }
 
+// touchTinBuildLocked marks build as just used: a query hit, a derivation
+// base, or a fresh cache entry. The caller holds tinMu.
+func (c *Collection) touchTinBuildLocked(build *tinSnapshotBuild) {
+	c.tinUseClock++
+	build.lastUse = c.tinUseClock
+}
+
 // cacheTinBuildLocked caches build under its generation and evicts down to
-// maxDurableTinCacheGenerations: oldest on-disk base first, then farthest
-// from the generation just cached, so the newest base (the one later
-// derivations prefer) is the last to go. The caller holds tinMu.
+// maxDurableTinCacheGenerations, least recently used first. The build just
+// cached and the build on the newest on-disk base (the one later
+// derivations prefer) are never evicted here, so a reader still querying an
+// older snapshot, whose build only a full scan produces, keeps it while it
+// is in use. The caller holds tinMu.
 func (c *Collection) cacheTinBuildLocked(build *tinSnapshotBuild) {
 	if c.tinBuilds == nil {
 		c.tinBuilds = make(map[uint64]*tinSnapshotBuild)
 	}
 	keep := build.generation
 	c.tinBuilds[keep] = build
+	c.touchTinBuildLocked(build)
+	var preferred *tinSnapshotBuild
+	for _, b := range c.tinBuilds {
+		if b.baseEpoch > 0 && (preferred == nil || b.baseEpoch > preferred.baseEpoch ||
+			(b.baseEpoch == preferred.baseEpoch && b.lastUse > preferred.lastUse)) {
+			preferred = b
+		}
+	}
 	for len(c.tinBuilds) > maxDurableTinCacheGenerations {
 		var victim *tinSnapshotBuild
 		for gen, b := range c.tinBuilds {
-			if gen == keep {
+			if gen == keep || b == preferred {
 				continue
 			}
-			if victim == nil || b.baseEpoch < victim.baseEpoch ||
-				(b.baseEpoch == victim.baseEpoch && tinGenDist(keep, gen) > tinGenDist(keep, victim.generation)) {
+			if victim == nil || b.lastUse < victim.lastUse {
 				victim = b
 			}
 		}

@@ -400,31 +400,67 @@ func TestDurableTinLayeredReopenNoFullScan(t *testing.T) {
 // current generation still loads the sidecar and serves layered from disk,
 // and later generations stay layered.
 func TestDurableTinLayeredStaleSnapshotFirstKeepsSidecarBase(t *testing.T) {
+	for _, staleFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("staleFirst=%v", staleFirst), func(t *testing.T) {
+			_, c := openReopenedLayeredFixture(t, t.TempDir(), 1200)
+			old, err := c.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Close()
+			mustPut(t, c, "doc-00007", layeredDoc(7, 11))
+			stale := func() {
+				assertLayeredDurableParity(t, c, old, "stale snapshot", false)
+				if c.tinFullBuilds != 1 {
+					t.Fatalf("stale snapshot: full builds %d, want 1", c.tinFullBuilds)
+				}
+			}
+			if staleFirst {
+				stale()
+			}
+			for step := 0; step < 3; step++ {
+				if step > 0 {
+					mustPut(t, c, fmt.Sprintf("doc-%05d", step*311), layeredDoc(step, 12))
+				}
+				snap, err := c.Snapshot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertLayeredDurableParity(t, c, snap, fmt.Sprintf("current step %d", step))
+				_ = snap.Close()
+				if step == 0 && !staleFirst {
+					stale()
+				}
+			}
+			if c.tinFullBuilds != 1 || c.tinPersistedLoads != 1 || c.tinIncrementalBuilds != 3 {
+				t.Fatalf("builds full=%d loads=%d incremental=%d, want 1/1/3", c.tinFullBuilds, c.tinPersistedLoads, c.tinIncrementalBuilds)
+			}
+		})
+	}
+}
+
+// Given a reader querying a snapshot older than every later write, when
+// more newer generations are built than the cache holds, then the older
+// snapshot's build stays cached while it is queried: only its first query
+// full-scans.
+func TestDurableTinStaleSnapshotBuildSurvivesNewerGenerations(t *testing.T) {
 	_, c := openReopenedLayeredFixture(t, t.TempDir(), 1200)
 	old, err := c.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer old.Close()
-	mustPut(t, c, "doc-00007", layeredDoc(7, 11))
-	assertLayeredDurableParity(t, c, old, "stale snapshot", false)
-	if c.tinFullBuilds != 1 {
-		t.Fatalf("stale snapshot: full builds %d, want 1", c.tinFullBuilds)
-	}
-	for step := 0; step < 3; step++ {
-		if step > 0 {
-			mustPut(t, c, fmt.Sprintf("doc-%05d", step*311), layeredDoc(step, 12))
-		}
-		snap, err := c.Snapshot()
-		if err != nil {
+	for w := 0; w < 2*maxDurableTinCacheGenerations; w++ {
+		mustPut(t, c, fmt.Sprintf("doc-%05d", w*131), layeredDoc(w, 13))
+		_ = tinSearchKeys(t, c, "apple")
+		if _, err := old.TinBuildForPath("/body"); err != nil {
 			t.Fatal(err)
 		}
-		assertLayeredDurableParity(t, c, snap, fmt.Sprintf("current step %d", step))
-		_ = snap.Close()
+		if c.tinFullBuilds != 1 {
+			t.Fatalf("write %d: full builds %d, want 1 (the older snapshot's first query)", w, c.tinFullBuilds)
+		}
 	}
-	if c.tinFullBuilds != 1 || c.tinPersistedLoads != 1 || c.tinIncrementalBuilds != 3 {
-		t.Fatalf("builds full=%d loads=%d incremental=%d, want 1/1/3", c.tinFullBuilds, c.tinPersistedLoads, c.tinIncrementalBuilds)
-	}
+	assertLayeredDurableParity(t, c, old, "older snapshot", false)
 }
 
 // Given layered builds, when the durable save runs, then it compacts by
