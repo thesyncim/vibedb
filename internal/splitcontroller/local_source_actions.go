@@ -506,6 +506,11 @@ func (a *LocalSourceActions) ExecuteCatchUpTail(
 			return rangesplit.TailCursor{}, false, err
 		}
 	}
+	if cursor.Sealed() {
+		// A sealed tail does not advance; Reconcile proves that any capture
+		// suffix past it applies no data.
+		return cursor, false, nil
+	}
 	entry, present, err := capture.NextTailEntry(cursor, &a.read)
 	if err != nil || !present {
 		return cursor, false, err

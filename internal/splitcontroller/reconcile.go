@@ -809,8 +809,7 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 		return Action{Kind: ActionCatchUpTail}, nil
 	}
 	if observed.Certificate == nil {
-		if captureHead != tail.SourceCut().Applied ||
-			!plan.sourceStateMatchesCut(observed.SourceState, tail) {
+		if !cutHolds(observed.SourceState, tail.SourceCut(), tail.SourceCoordinates()) {
 			return Action{}, ErrTopologyConflict
 		}
 		return Action{Kind: ActionCertifyCutover}, nil
@@ -957,17 +956,32 @@ func (p *Plan) sourceStateAfterCutover(
 	state replicatedstate.State,
 	certificate rangesplit.CutoverCertificate,
 ) bool {
-	cut := certificate.SourceCut()
-	coordinates := certificate.SourceCoordinates()
+	return state.Binding.OwnedRange == p.children[p.retained].Range &&
+		cutHolds(state, certificate.SourceCut(), certificate.SourceCoordinates())
+}
+
+// cutHolds reports whether state still stands at a sealed cut. A sealed cut
+// holds under a non-data suffix: an entry that applies no data (a leader's
+// empty entry, a membership change) advances Applied but leaves the binding
+// coordinates, snapshot base, and data chain unchanged, while every data
+// mutation advances the data chain. At the cut index the entry must be the
+// cut's own entry.
+func cutHolds(
+	state replicatedstate.State,
+	cut rangesplit.ChildArtifactSourceCut,
+	coordinates rangesplit.TailSourceCoordinates,
+) bool {
 	if state.Binding.OwnershipEpoch != coordinates.OwnershipEpoch ||
 		state.Binding.RoutingVersion != coordinates.RoutingVersion ||
 		state.Binding.RouteGeneration != coordinates.RouteGeneration ||
-		state.Binding.OwnedRange != p.children[p.retained].Range ||
-		state.SnapshotBaseDigest != cut.BaseDigest || state.Applied < cut.Applied {
+		state.SnapshotBaseDigest != cut.BaseDigest ||
+		state.DataChainDigest != cut.DataChainDigest || state.Applied < cut.Applied {
 		return false
 	}
-	return state.Applied == cut.Applied && state.LastTerm == cut.Term &&
-		state.DataChainDigest == cut.DataChainDigest && state.LastEntryDigest == cut.EntryDigest
+	if state.Applied == cut.Applied {
+		return state.LastTerm == cut.Term && state.LastEntryDigest == cut.EntryDigest
+	}
+	return state.LastTerm >= cut.Term
 }
 
 func (p *Plan) sourceStateAfterPublication(
@@ -985,8 +999,7 @@ func (p *Plan) sourceStateAfterPublication(
 		return false
 	}
 	if prune == nil {
-		return state.Applied == cut.Applied && state.LastTerm == cut.Term &&
-			state.DataChainDigest == cut.DataChainDigest && state.LastEntryDigest == cut.EntryDigest
+		return cutHolds(state, cut, coordinates)
 	}
 	pruneCut := prune.SourceCut()
 	return prune.SourceCoordinates() == coordinates && state.Applied == pruneCut.Applied &&
