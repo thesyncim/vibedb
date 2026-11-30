@@ -50,12 +50,17 @@ type e2eShard struct {
 	factoryCalls  int
 
 	// Session state for user writes, capture activation, and retained prune.
+	// The two topology identities are the canonical ones of the operation the
+	// shard is the source of (bindOperation), so the release barrier reads
+	// exactly the sessions the split opened.
 	userClient    replication.ID128
 	userEpoch     uint64
 	userSeq       uint64
+	topoTenant    []byte
 	topoClient    replication.ID128
 	topoEpoch     uint64
 	topoSeq       uint64
+	pruneTenant   []byte
 	pruneClient   replication.ID128
 	pruneEpoch    uint64
 	pruneSeq      uint64
@@ -63,6 +68,11 @@ type e2eShard struct {
 	topoOpened    bool
 	userOpened    bool
 	openBaseRange distribution.KeyRange
+	operation     OperationID
+
+	// applyMu stands in for the serving apply lock: an apply holds it
+	// exclusively, a coherent source read shares it.
+	applyMu sync.RWMutex
 }
 
 type e2eBaseValidator struct {
@@ -300,8 +310,6 @@ func newE2EShard(
 		nextIndex:     2,
 		term:          2,
 		userClient:    replication.ID128(testID(40 + groupNum)),
-		topoClient:    replication.ID128(testID(60 + groupNum)),
-		pruneClient:   replication.ID128(testID(80 + groupNum)),
 	}
 	t.Cleanup(s.closeAll)
 
@@ -472,6 +480,86 @@ func (s *e2eShard) currentState(t testing.TB) replicatedstate.State {
 	return st
 }
 
+// bindOperation gives the shard the canonical topology session identities of
+// one split operation.
+func (s *e2eShard) bindOperation(operation OperationID) {
+	s.operation = operation
+	s.topoTenant, s.topoClient = SourceCaptureTenant(operation), SourceCaptureClientID(operation)
+	s.pruneTenant, s.pruneClient = RetainedPruneTenant(operation), RetainedPruneClientID(operation)
+	s.topoOpened, s.pruneOpened = false, false
+	s.topoSeq, s.pruneSeq = 0, 0
+}
+
+// release reads the operation's release rows from the shard's current cut.
+func (s *e2eShard) release(t testing.TB, operation OperationID) SourceRelease {
+	t.Helper()
+	cut, err := s.machine.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cut.Close() }()
+	release, err := observeSourceRelease(cut, cut.State(), operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return release
+}
+
+func (s *e2eShard) topologySession(t testing.TB, tenant []byte, client replication.ID128) (replicatedstate.SessionView, replicatedstate.SessionSlotView, bool) {
+	t.Helper()
+	cut, err := s.machine.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cut.Close() }()
+	header, slot, found, err := cut.TopologySession(tenant, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return header, slot, found
+}
+
+func (s *e2eShard) topologyCommand(t testing.TB, kind replication.CommandKind, tenant []byte, client replication.ID128, epoch, sequence, ack uint64) replication.Command {
+	t.Helper()
+	st := s.currentState(t)
+	return replication.Command{
+		ClusterID: st.Binding.ClusterID, ClusterIncarnation: st.Binding.ClusterIncarnation,
+		TopologyRecoveryEpoch: st.Binding.TopologyRecoveryEpoch, ShardIncarnation: st.Binding.ShardIncarnation,
+		GroupID: st.Binding.GroupID, Distribution: st.Binding.Distribution, Shard: st.Binding.Shard, AllocationGeneration: st.Binding.AllocationGeneration, ReplicaSetVersion: st.ReplicaSetVersion,
+		ActivePolicyGeneration: st.Binding.ActivePolicyGeneration, ProtectionEpoch: st.Binding.ProtectionEpoch,
+		OwnershipEpoch: st.Binding.OwnershipEpoch, SchemaGeneration: st.Binding.SchemaGeneration,
+		RoutingVersion: st.Binding.RoutingVersion, RouteGeneration: st.Binding.RouteGeneration,
+		AuthorityClass: replication.CommandAuthorityTopology, Kind: kind,
+		Tenant: tenant, ClientID: client, ClientEpoch: epoch, ClientSequence: sequence, AckThrough: ack,
+	}
+}
+
+// settleTopologySession retires and releases one topology session from its
+// replicated header, as the RF3 cleanup does: an active session is retired
+// first, a retired one is only released, an absent one is a no-op.
+func (s *e2eShard) settleTopologySession(t testing.TB, tenant []byte, client replication.ID128, entry func() error) error {
+	t.Helper()
+	header, slot, found := s.topologySession(t, tenant, client)
+	if !found {
+		return nil
+	}
+	sequence, fingerprint := slot.ClientSequence, slot.Fingerprint
+	if header.Status == replicatedstate.SessionActive {
+		sequence = header.HighSequence + 1
+		retire := s.topologyCommand(t, replication.CommandSessionRetire, tenant, client, header.ClientEpoch, sequence, sequence-1)
+		retire.Fingerprint = sha256.Sum256(binary.LittleEndian.AppendUint64(append([]byte("close:"), client[:]...), sequence))
+		s.applyEncodedCommand(t, retire)
+		fingerprint = retire.Fingerprint
+		if err := entry(); err != nil {
+			return err
+		}
+	}
+	release := s.topologyCommand(t, replication.CommandSessionRelease, tenant, client, header.ClientEpoch, sequence, sequence-1)
+	release.Fingerprint = fingerprint
+	s.applyEncodedCommand(t, release)
+	return entry()
+}
+
 func (s *e2eShard) servingState(t testing.TB) raftservice.ServingState {
 	t.Helper()
 	st := s.currentState(t)
@@ -507,14 +595,56 @@ func (s *e2eShard) applyEncodedCommand(t testing.TB, cmd replication.Command) ui
 	if err != nil {
 		t.Fatalf("encode command: %v", err)
 	}
+	s.applyMu.Lock()
 	idx := s.nextIndex
 	s.nextIndex++
-	if _, err := s.machine.ApplyNormal(raftmodel.ApplyMeta{
+	_, err = s.machine.ApplyNormal(raftmodel.ApplyMeta{
 		Index: idx, Term: s.term, Type: pb.EntryNormal,
-	}, raw); err != nil {
+	}, raw)
+	s.applyMu.Unlock()
+	if err != nil {
 		t.Fatalf("ApplyNormal idx=%d: %v", idx, err)
 	}
 	return idx
+}
+
+// applyUserPut applies one user write through the already open user session
+// as a single entry under the apply lock. It reports failures instead of
+// failing the test, so a concurrent writer can call it.
+func (s *e2eShard) applyUserPut(key, value []byte) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	cut, err := s.machine.Snapshot()
+	if err != nil {
+		return err
+	}
+	st := cut.State()
+	if err := cut.Close(); err != nil {
+		return err
+	}
+	s.userSeq++
+	raw, err := replication.AppendCommand(nil, replication.Command{
+		ClusterID: st.Binding.ClusterID, ClusterIncarnation: st.Binding.ClusterIncarnation,
+		TopologyRecoveryEpoch: st.Binding.TopologyRecoveryEpoch, ShardIncarnation: st.Binding.ShardIncarnation,
+		GroupID: st.Binding.GroupID, Distribution: st.Binding.Distribution, Shard: st.Binding.Shard, AllocationGeneration: st.Binding.AllocationGeneration, ReplicaSetVersion: st.ReplicaSetVersion,
+		ActivePolicyGeneration: st.Binding.ActivePolicyGeneration, ProtectionEpoch: st.Binding.ProtectionEpoch,
+		OwnershipEpoch: st.Binding.OwnershipEpoch, SchemaGeneration: st.Binding.SchemaGeneration,
+		RoutingVersion: st.Binding.RoutingVersion, RouteGeneration: st.Binding.RouteGeneration,
+		AuthorityClass: replication.CommandAuthorityData, Kind: replication.CommandMutationBatch,
+		Tenant: []byte("tenant-a"), ClientID: s.userClient, ClientEpoch: s.userEpoch,
+		ClientSequence: s.userSeq, AckThrough: s.userSeq - 1,
+		Fingerprint: sha256.Sum256(append(binary.LittleEndian.AppendUint64(nil, s.userSeq), value...)),
+		Batches: []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPut, Key: key, Value: value,
+		}}}},
+	})
+	if err != nil {
+		return err
+	}
+	idx := s.nextIndex
+	s.nextIndex++
+	_, err = s.machine.ApplyNormal(raftmodel.ApplyMeta{Index: idx, Term: s.term, Type: pb.EntryNormal}, raw)
+	return err
 }
 
 func (s *e2eShard) openSession(t testing.TB, auth replication.CommandAuthorityClass, tenant []byte, client replication.ID128) uint64 {
@@ -537,8 +667,8 @@ func (s *e2eShard) openSession(t testing.TB, auth replication.CommandAuthorityCl
 
 // closeAllSessions stands in for the gateway draining client sessions and
 // for the capture-session cleanup the RF3 executor runs at ActionBuildArtifacts.
-// The retained-prune session is never closed here: only the executor's
-// terminal settlement may release it.
+// The retained-prune session is never closed here: only the retained-prune
+// action's settlement step may release it.
 func (s *e2eShard) closeAllSessions(t testing.TB) {
 	s.closeSessions(t, false)
 }
@@ -568,11 +698,11 @@ func (s *e2eShard) closeSessions(t testing.TB, prune bool) {
 		s.userOpened = false
 	}
 	if s.topoOpened {
-		closeOne(replication.CommandAuthorityTopology, []byte("topo"), s.topoClient, s.topoEpoch, &s.topoSeq)
+		closeOne(replication.CommandAuthorityTopology, s.topoTenant, s.topoClient, s.topoEpoch, &s.topoSeq)
 		s.topoOpened = false
 	}
 	if prune && s.pruneOpened {
-		closeOne(replication.CommandAuthorityTopology, []byte("prune"), s.pruneClient, s.pruneEpoch, &s.pruneSeq)
+		closeOne(replication.CommandAuthorityTopology, s.pruneTenant, s.pruneClient, s.pruneEpoch, &s.pruneSeq)
 		s.pruneOpened = false
 	}
 }
@@ -648,7 +778,7 @@ type e2eCaptureProposer struct {
 
 func (p *e2eCaptureProposer) ProposeSourceCaptureActivation(_ context.Context, _ OperationID, _ raftservice.ServingFence, body []byte) error {
 	if !p.shard.topoOpened {
-		p.shard.topoEpoch = p.shard.openSession(p.t, replication.CommandAuthorityTopology, []byte("topo"), p.shard.topoClient)
+		p.shard.topoEpoch = p.shard.openSession(p.t, replication.CommandAuthorityTopology, p.shard.topoTenant, p.shard.topoClient)
 		p.shard.topoSeq = 1
 		p.shard.topoOpened = true
 	}
@@ -664,7 +794,7 @@ func (p *e2eCaptureProposer) ProposeSourceCaptureActivation(_ context.Context, _
 		OwnershipEpoch: st.Binding.OwnershipEpoch, SchemaGeneration: st.Binding.SchemaGeneration,
 		RoutingVersion: st.Binding.RoutingVersion, RouteGeneration: st.Binding.RouteGeneration,
 		AuthorityClass: replication.CommandAuthorityTopology, Kind: replication.CommandSplitCaptureActivate,
-		Tenant: []byte("topo"), ClientID: p.shard.topoClient, ClientEpoch: p.shard.topoEpoch,
+		Tenant: p.shard.topoTenant, ClientID: p.shard.topoClient, ClientEpoch: p.shard.topoEpoch,
 		ClientSequence: p.shard.topoSeq, AckThrough: p.shard.topoSeq - 1,
 		Fingerprint: sha256.Sum256(body), SplitCaptureActivation: body,
 	}
@@ -675,62 +805,91 @@ func (p *e2eCaptureProposer) ProposeSourceCaptureActivation(_ context.Context, _
 	return nil
 }
 
-// e2eRetireProposer applies CommandSplitCaptureRetire through the shard's
-// topology session with the shard's current (sealed) binding.
+// errE2EReleaseFault is the injected loss of a release entry's reply.
+var errE2EReleaseFault = errors.New("e2e: release reply lost")
+
+// e2eReleaseFaults interrupts the release sub-steps of one split.
+type e2eReleaseFaults struct {
+	// after is the release entry (1 = capture retirement, then each session
+	// Retire and Release in order) whose reply is lost once it has applied.
+	after int
+	// crash also reopens the source shard and rebuilds its local actions and
+	// executors, as a process restart would.
+	crash bool
+	// rebuildAfterPrune rebuilds the source's local actions and executors once,
+	// on the first observation whose retained step is the capture retirement.
+	rebuildAfterPrune bool
+	// observe sees every post-drain observation together with its action.
+	observe func(*Plan, Observation, Action, error)
+
+	fired, rebuilt, reopen bool
+}
+
+// e2eRetireProposer stands in for the RF3 factory: the retirement is proposed
+// through the retained-prune session rebuilt from its replicated header, and
+// settlement decides from the replicated headers of both operation sessions.
 type e2eRetireProposer struct {
 	t           testing.TB
 	shard       *e2eShard
+	faults      *e2eReleaseFaults
 	proposals   int
 	settlements int
+	entries     int
 }
 
 func (p *e2eRetireProposer) OpenSourceCaptureRetireProposer(context.Context, *Plan, Observation) (SourceCaptureRetireProposer, func() error, error) {
 	return p, func() error { return nil }, nil
 }
 
-// SettleSourceTopologySessions retires and releases the operation's topology
-// sessions (capture/retire and retained prune) on the shard; the data session
-// stays open.
+// entry counts one applied release entry and loses its reply when the
+// injected fault names it.
+func (p *e2eRetireProposer) entry() error {
+	p.entries++
+	if p.faults == nil || p.faults.fired || p.faults.after != p.entries {
+		return nil
+	}
+	p.faults.fired = true
+	if p.faults.crash {
+		p.shard.crashAndReopen(p.t)
+		p.faults.reopen = true
+	}
+	return errE2EReleaseFault
+}
+
 func (p *e2eRetireProposer) SettleSourceTopologySessions(context.Context, *Plan, Observation) error {
 	p.settlements++
-	user := p.shard.userOpened
-	p.shard.userOpened = false
-	p.shard.closeSessions(p.t, true)
-	p.shard.userOpened = user
+	if err := p.shard.settleTopologySession(p.t, p.shard.pruneTenant, p.shard.pruneClient, p.entry); err != nil {
+		return err
+	}
+	p.shard.pruneOpened = false
+	if err := p.shard.settleTopologySession(p.t, p.shard.topoTenant, p.shard.topoClient, p.entry); err != nil {
+		return err
+	}
+	p.shard.topoOpened = false
 	return nil
 }
 
 func (p *e2eRetireProposer) ProposeSourceCaptureRetire(_ context.Context, _ OperationID, body []byte) error {
 	p.proposals++
-	if !p.shard.topoOpened {
-		p.shard.topoEpoch = p.shard.openSession(p.t, replication.CommandAuthorityTopology, []byte("topo"), p.shard.topoClient)
-		p.shard.topoSeq = 1
-		p.shard.topoOpened = true
+	header, _, found := p.shard.topologySession(p.t, p.shard.pruneTenant, p.shard.pruneClient)
+	if !found || header.Status != replicatedstate.SessionActive {
+		return ErrTopologyConflict
 	}
-	st := p.shard.currentState(p.t)
-	p.shard.topoSeq++
-	cmd := replication.Command{
-		ClusterID: st.Binding.ClusterID, ClusterIncarnation: st.Binding.ClusterIncarnation,
-		TopologyRecoveryEpoch: st.Binding.TopologyRecoveryEpoch, ShardIncarnation: st.Binding.ShardIncarnation,
-		GroupID: st.Binding.GroupID, Distribution: st.Binding.Distribution, Shard: st.Binding.Shard, AllocationGeneration: st.Binding.AllocationGeneration, ReplicaSetVersion: st.ReplicaSetVersion,
-		ActivePolicyGeneration: st.Binding.ActivePolicyGeneration, ProtectionEpoch: st.Binding.ProtectionEpoch,
-		OwnershipEpoch: st.Binding.OwnershipEpoch, SchemaGeneration: st.Binding.SchemaGeneration,
-		RoutingVersion: st.Binding.RoutingVersion, RouteGeneration: st.Binding.RouteGeneration,
-		AuthorityClass: replication.CommandAuthorityTopology, Kind: replication.CommandSplitCaptureRetire,
-		Tenant: []byte("topo"), ClientID: p.shard.topoClient, ClientEpoch: p.shard.topoEpoch,
-		ClientSequence: p.shard.topoSeq, AckThrough: p.shard.topoSeq - 1,
-		Fingerprint: sha256.Sum256(body), SplitCaptureRetire: body,
-	}
+	sequence := header.HighSequence + 1
+	cmd := p.shard.topologyCommand(p.t, replication.CommandSplitCaptureRetire, p.shard.pruneTenant, p.shard.pruneClient,
+		header.ClientEpoch, sequence, header.AckThrough)
+	cmd.Fingerprint, cmd.SplitCaptureRetire = sha256.Sum256(body), body
 	p.shard.applyEncodedCommand(p.t, cmd)
+	p.shard.pruneSeq = sequence
 	cut, err := p.shard.machine.Snapshot()
 	if err != nil {
 		return err
 	}
-	defer cut.Close()
-	if _, found, err := cut.SplitCaptureActivationRecord(); err != nil || found {
-		return errors.Join(err, ErrTopologyConflict)
+	_, found, err = cut.SplitCaptureActivationRecord()
+	if closeErr := cut.Close(); err != nil || closeErr != nil || found {
+		return errors.Join(err, closeErr, ErrTopologyConflict)
 	}
-	return nil
+	return p.entry()
 }
 
 type e2eSealProposer struct {
@@ -759,7 +918,7 @@ type e2ePruneProposer struct {
 
 func (p *e2ePruneProposer) ProposeRetainedPrune(_ context.Context, op OperationID, _ raftservice.ServingFence, batch rangesplit.RetainedPruneBatch) error {
 	if !p.shard.pruneOpened {
-		p.shard.pruneEpoch = p.shard.openSession(p.t, replication.CommandAuthorityTopology, []byte("prune"), p.shard.pruneClient)
+		p.shard.pruneEpoch = p.shard.openSession(p.t, replication.CommandAuthorityTopology, p.shard.pruneTenant, p.shard.pruneClient)
 		p.shard.pruneSeq = 1
 		p.shard.pruneOpened = true
 	}
@@ -789,7 +948,7 @@ func (p *e2ePruneProposer) ProposeRetainedPrune(_ context.Context, op OperationI
 		OwnershipEpoch: st.Binding.OwnershipEpoch, SchemaGeneration: st.Binding.SchemaGeneration,
 		RoutingVersion: st.Binding.RoutingVersion, RouteGeneration: st.Binding.RouteGeneration,
 		AuthorityClass: replication.CommandAuthorityTopology, Kind: replication.CommandRetainedPrune,
-		Tenant: []byte("prune"), ClientID: p.shard.pruneClient, ClientEpoch: p.shard.pruneEpoch,
+		Tenant: p.shard.pruneTenant, ClientID: p.shard.pruneClient, ClientEpoch: p.shard.pruneEpoch,
 		ClientSequence: p.shard.pruneSeq, AckThrough: p.shard.pruneSeq - 1,
 		Fingerprint: batch.Digest,
 		RetainedPrune: replication.RetainedPruneProof{
@@ -928,6 +1087,7 @@ func runFullControllerSplit(
 	crashMidSplit bool,
 	crashPrePrune bool,
 	crashMidReclaim bool,
+	faults *e2eReleaseFaults,
 ) *e2eShard {
 	t.Helper()
 	ctx := t.Context()
@@ -1051,6 +1211,7 @@ func runFullControllerSplit(
 	if plan.RecipeRelationCount() != max(1, len(indexRelations)) {
 		t.Fatalf("plan recipe routes %d relations, child owns %d", plan.RecipeRelationCount(), len(indexRelations))
 	}
+	source.bindOperation(plan.OperationID())
 
 	// Open durable runtime stores for source and non-retained child.
 	srcStoreDir := t.TempDir()
@@ -1097,7 +1258,7 @@ func runFullControllerSplit(
 		t.Fatal(err)
 	}
 
-	retireProposer := &e2eRetireProposer{t: t, shard: source}
+	retireProposer := &e2eRetireProposer{t: t, shard: source, faults: faults}
 	makeExec := func(sa *LocalSourceActions) (*CompositeShardActionExecutor, *CompositeShardActionExecutor) {
 		srcExec, err := NewCompositeShardActionExecutor(CompositeShardActionExecutorOptions{
 			Operation:     plan.OperationID(),
@@ -1132,7 +1293,7 @@ func runFullControllerSplit(
 	// Open the topology session BEFORE capture activation so cutState matches
 	// the exact prior cut when ProposeSourceCaptureActivation applies.
 	if !source.topoOpened {
-		source.topoEpoch = source.openSession(t, replication.CommandAuthorityTopology, []byte("topo"), source.topoClient)
+		source.topoEpoch = source.openSession(t, replication.CommandAuthorityTopology, source.topoTenant, source.topoClient)
 		source.topoSeq = 1
 		source.topoOpened = true
 	}
@@ -1187,15 +1348,23 @@ func runFullControllerSplit(
 			}
 		}
 		obs.Children[1] = childObs
+		obs.Release = source.release(t, plan.OperationID())
 		return obs
 	}
 
 	var lastAction Action
 	var lastErr error
-	for step := 0; step < 512; step++ {
+	for step := 0; step < 2048; step++ {
 		obs := buildObservation()
 		action, err := Reconcile(plan, obs)
 		lastAction, lastErr = action, err
+		if faults != nil && faults.observe != nil && olderDrained {
+			faults.observe(plan, obs, action, err)
+			if source.currentState(t).Applied != obs.SourceState.Applied {
+				// The hook applied entries to the source; act on a fresh cut.
+				continue
+			}
+		}
 		if errors.Is(err, ErrSessionTransferRequired) {
 			source.closeAllSessions(t)
 			continue
@@ -1290,8 +1459,6 @@ func runFullControllerSplit(
 				files:         childFiles,
 				term:          2,
 				userClient:    replication.ID128(testID(40 + rightGroupNum)),
-				topoClient:    replication.ID128(testID(60 + rightGroupNum)),
-				pruneClient:   replication.ID128(testID(80 + rightGroupNum)),
 			}
 			t.Cleanup(childShard.closeAll)
 			childShard.machineOpts = replicatedstate.Options{
@@ -1382,24 +1549,54 @@ func runFullControllerSplit(
 				srcExec, childExec = makeExec(srcActions)
 				obs = buildObservation()
 			}
+			if faults != nil && faults.rebuildAfterPrune && !faults.rebuilt {
+				if step, stepErr := plan.retainedSourceStep(obs); stepErr == nil && step == retainedStepRetire {
+					// A fresh process holds no memory of the prune it ran.
+					faults.rebuilt = true
+					srcActions, err = NewLocalSourceActions(srcStore, source.machine, source.capture)
+					if err != nil {
+						t.Fatal(err)
+					}
+					srcExec, childExec = makeExec(srcActions)
+				}
+			}
 			if err := srcExec.ExecuteAuthorizedSplitAction(ctx, plan, obs, action); err != nil {
-				t.Fatalf("ActionPruneRetained: %v", err)
+				if !errors.Is(err, errE2EReleaseFault) {
+					t.Fatalf("ActionPruneRetained: %v", err)
+				}
+				if faults.reopen {
+					faults.reopen = false
+					srcActions, err = NewLocalSourceActions(srcStore, source.machine, source.capture)
+					if err != nil {
+						t.Fatal(err)
+					}
+					srcExec, childExec = makeExec(srcActions)
+				}
+				continue
 			}
 			if onMidPrune != nil && !midPruneRan {
 				midPruneRan = true
 				onMidPrune()
 			}
 		case ActionComplete:
-			// Verify terminal retirement automatically finishes & reclaims retired capture!
+			// Completion is admitted only once the source shows the capture
+			// retired and both operation sessions released.
+			if release := source.release(t, plan.OperationID()); release.CaptureActive || release.PruneSession || release.CaptureSession {
+				t.Fatalf("split completed with source state outstanding: %+v", release)
+			}
+			if retireProposer.proposals != 1 {
+				t.Fatalf("retirement proposed %d times, want once", retireProposer.proposals)
+			}
+			if retireProposer.settlements == 0 {
+				t.Fatal("operation sessions were never settled before completion")
+			}
+			// Terminal retirement only reclaims the retired backlog.
 			if crashMidReclaim {
 				// Reclaim 1 batch at a time and crash/reopen mid-reclamation!
 				for i := 0; i < 64; i++ {
-					done, err := srcActions.ExecuteRetireAndReclaimCapture(ctx, plan, retireProposer, 1)
-					if errors.Is(err, errCaptureRetireApplying) {
-						continue
-					}
+					done, err := srcActions.ReclaimRetiredCapture(plan, 1)
 					if err != nil {
-						t.Fatalf("ExecuteRetireAndReclaimCapture step=%d: %v", i, err)
+						t.Fatalf("ReclaimRetiredCapture step=%d: %v", i, err)
 					}
 					if done {
 						break
@@ -1414,11 +1611,6 @@ func runFullControllerSplit(
 					if err != nil {
 						t.Fatal(err)
 					}
-				}
-				// The rebuilt actions hold no bound settlement; settle the
-				// operation's sessions as terminal retirement would.
-				if err := retireProposer.SettleSourceTopologySessions(ctx, plan, Observation{}); err != nil {
-					t.Fatal(err)
 				}
 			} else {
 				// Drive automatic finish & reclaim through TerminalSplitOperationRetirer + DynamicSplitData!
@@ -1468,15 +1660,8 @@ func runFullControllerSplit(
 			if source.capture.Len() != 0 {
 				t.Fatalf("retired capture not empty after terminal retirement: len=%d", source.capture.Len())
 			}
-			if retireProposer.proposals != 1 {
-				t.Fatalf("retirement proposed %d times, want once", retireProposer.proposals)
-			}
 			// The retained source carries no session of this operation, so
 			// the next split of it can seal.
-			if retireProposer.settlements == 0 || source.pruneOpened || source.topoOpened {
-				t.Fatalf("operation sessions not settled: settlements=%d prune=%v topo=%v",
-					retireProposer.settlements, source.pruneOpened, source.topoOpened)
-			}
 			userSessions := uint64(0)
 			if source.userOpened {
 				userSessions = 1
@@ -1502,7 +1687,7 @@ func runFullControllerSplit(
 			t.Fatalf("unexpected action %+v", action)
 		}
 	}
-	t.Fatalf("controller split did not converge within 512 steps: lastAction=%+v lastErr=%v state=%+v", lastAction, lastErr, source.currentState(t))
+	t.Fatalf("controller split did not converge within 2048 steps: lastAction=%+v lastErr=%v state=%+v", lastAction, lastErr, source.currentState(t))
 	return nil
 }
 
@@ -1586,7 +1771,7 @@ func TestControllerRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 			// Concurrent post-publication write in retained left range during prune!
 			seedInto(root, grandL1Range, "gl1-prune1", 2)
 		},
-		true, true, false,
+		true, true, false, nil,
 	)
 
 	// Capture post-Split-1 catalog for independent non-retained child split (epoch 2 -> 3).
@@ -1608,7 +1793,7 @@ func TestControllerRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 		func() {
 			seedInto(root, grandL1Range, "gl1-prune2", 2)
 		},
-		true, true, true, // Exercise mid-reclaim crash/reopen on Split 2!
+		true, true, true, nil, // Exercise mid-reclaim crash/reopen on Split 2!
 	)
 
 	// ---- SPLIT 3 (NON-RETAINED CHILD): right [mid1, Max) -> grandR1 [mid1, mid3) + grandR2 [mid3, Max) (epoch 2 -> 3) ----
@@ -1621,7 +1806,7 @@ func TestControllerRepeatedDescendantSplitsEndToEnd(t *testing.T) {
 		func() {
 			seedInto(right, grandR1Range, "gr1-prune3", 2)
 		},
-		true, true, false,
+		true, true, false, nil,
 	)
 
 	// Verify ALL FOUR grandchildren against oracle: zero data loss, zero duplicates, exact boundaries!
@@ -1732,8 +1917,8 @@ func TestControllerGlobalIndexSplitEndToEnd(t *testing.T) {
 		{Relation: 1, Kind: sqldriver.ReplicatedShardRelationJSON, Table: "docs", Storage: "docs", Limits: relLimits},
 		{
 			Relation: 2, Kind: sqldriver.ReplicatedShardRelationGlobalIndex, Table: "docs", Storage: "docs_idx_email",
-			Limits:       relLimits,
-			IndexID:      101, Incarnation: 1, LocatorCount: 1, Unique: false,
+			Limits:  relLimits,
+			IndexID: 101, Incarnation: 1, LocatorCount: 1, Unique: false,
 			KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      1,
 			TupleVersion:  distribution.CurrentTupleVersion,
@@ -1804,7 +1989,7 @@ func TestControllerGlobalIndexSplitEndToEnd(t *testing.T) {
 			// Concurrent post-publication base + global-index write in retained range during prune!
 			seedPair(root, grandL1Range, grandL1Range, "prune-l1l1", 2)
 		},
-		true, true, false,
+		true, true, false, nil,
 	)
 
 	// Capture post-Split-1 catalog for independent non-retained child split (epoch 2 -> 3).
@@ -1826,7 +2011,7 @@ func TestControllerGlobalIndexSplitEndToEnd(t *testing.T) {
 		func() {
 			seedPair(root, grandL1Range, grandL1Range, "prune2-l1l1", 2)
 		},
-		true, true, true,
+		true, true, true, nil,
 	)
 
 	// ---- GLOBAL-INDEX SPLIT 3 (NON-RETAINED CHILD): right [mid1, Max) -> grandR1 [mid1, mid3) + grandR2 [mid3, Max) ----
@@ -1840,7 +2025,7 @@ func TestControllerGlobalIndexSplitEndToEnd(t *testing.T) {
 		func() {
 			seedPair(right, grandR1Range, grandR1Range, "prune3-r1r1", 2)
 		},
-		true, true, false,
+		true, true, false, nil,
 	)
 
 	// Verify ALL FOUR global-index grandchildren against oracle + exact index-to-base consistency!
@@ -1954,8 +2139,8 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		{Relation: 1, Kind: sqldriver.ReplicatedShardRelationJSON, Table: "docs", Storage: "docs", Limits: relLimits},
 		{
 			Relation: 2, Kind: sqldriver.ReplicatedShardRelationGlobalIndex, Table: "docs", Storage: "docs_idx_email",
-			Limits:        relLimits,
-			IndexID:       202, Incarnation: 1, LocatorCount: 1, Unique: true,
+			Limits:  relLimits,
+			IndexID: 202, Incarnation: 1, LocatorCount: 1, Unique: true,
 			KeyEncoding:   sqldriver.ReplicatedRelationKeyCanonicalTuple,
 			KeyArity:      1,
 			TupleVersion:  distribution.CurrentTupleVersion,
@@ -2008,7 +2193,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		indexRelations, indexProfiles,
 		func() { seedPair(root, grandL1Range, rightRange, "u-tail1", 2) },
 		func() { seedPair(root, grandL1Range, grandL1Range, "u-prune1", 2) },
-		true, true, false,
+		true, true, false, nil,
 	)
 	verifyGlobalIndexShards(t, prog, idxValidator, baseOracle, indexOracle, indexToBase,
 		[]*e2eShard{root, right}, []distribution.KeyRange{leftRange, rightRange},
@@ -2125,8 +2310,9 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 	// Activate capture through the log and seal source ownership (epoch 2 -> 3)
 	// so capture is post-seal live. The previous split settled its topology
 	// session; this one opens its own before observing the capture cut.
+	root.bindOperation(plan.OperationID())
 	if !root.topoOpened {
-		root.topoEpoch = root.openSession(t, replication.CommandAuthorityTopology, []byte("topo"), root.topoClient)
+		root.topoEpoch = root.openSession(t, replication.CommandAuthorityTopology, root.topoTenant, root.topoClient)
 		root.topoSeq = 1
 		root.topoOpened = true
 	}
@@ -2219,6 +2405,9 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The retirement rides the operation's retained-prune session.
+	root.pruneEpoch = root.openSession(t, replication.CommandAuthorityTopology, root.pruneTenant, root.pruneClient)
+	root.pruneSeq, root.pruneOpened = 1, true
 	if err := (&e2eRetireProposer{t: t, shard: root}).ProposeSourceCaptureRetire(ctx, plan.OperationID(), retireBody); err != nil {
 		t.Fatalf("retire after retained writes failed: %v", err)
 	}

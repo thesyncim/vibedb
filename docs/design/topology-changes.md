@@ -113,18 +113,15 @@ bytes. Child roots follow the shard's rule,
 - A retained prune deletes at most one relation batch per command (64 keys
   for a default table).
 - A finished split retires its capture with a replicated command
-  (`CommandSplitCaptureRetire`), proposed at terminal retirement: every
-  replica deletes the activation row at the same log index, finishes and
-  detaches the capture, and reclaims the records in batches of 64 after each
-  applied entry (to completion before the next split's activation or a
-  schema capture). The same step retires and releases the sessions the
-  split opened on the source. A snapshot taken while an activation exists
-  carries the row and the installed replica attaches the capture. Two cases
-  do neither and leave the source capturing, with its next split refused: a
-  shard-only node whose topology proposals go through a gateway has no
-  proposer for a terminal operation, and a shard process that restarts
-  between the retained prune and terminal retirement has lost the proposer
-  it bound in memory.
+  (`CommandSplitCaptureRetire`), proposed by the retained-prune step before
+  the operation completes: every replica deletes the activation row at the
+  same log index, finishes and detaches the capture, and reclaims the records
+  in batches of 64 after each applied entry (to completion before the next
+  split's activation or a schema capture). The same step retires and releases
+  the sessions the split opened on the source. A snapshot taken while an
+  activation exists carries the row and the installed replica attaches the
+  capture. A split whose source leadership moves off the replica that ran it
+  waits until that replica leads again.
 - Split roots are an explicit inventory registered at gateway startup and
   `CREATE TABLE`; no source is learned from a request. A retained child keeps
   its group, allocation generation, and digest, so it stays splittable under

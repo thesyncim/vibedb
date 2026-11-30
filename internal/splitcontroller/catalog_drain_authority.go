@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
@@ -24,12 +25,15 @@ func (authority ClusterPlanCatalogDrainAuthority) ObservePlanCatalogDrain(
 	ctx context.Context, request PlanCatalogDrainRequest,
 ) (PlanCatalogDrainProof, error) {
 	if authority.Certifier == nil || ctx == nil || request.RequestDigest == ([sha256.Size]byte{}) {
-		return PlanCatalogDrainProof{}, ErrPlanObservation
+		return PlanCatalogDrainProof{}, fmt.Errorf("%w: drain request invalid", ErrPlanObservation)
 	}
 	clusterRequest := clusterPlanCatalogDrainRequest(request)
 	certificate, err := authority.Certifier.CertifyClusterCatalogDrain(ctx, clusterRequest)
-	if err != nil || !certificate.ValidFor(clusterRequest) {
-		return PlanCatalogDrainProof{}, errors.Join(ErrPlanObservation, err)
+	if err != nil {
+		return PlanCatalogDrainProof{}, fmt.Errorf("%w: catalog drain certification: %w", ErrPlanObservation, err)
+	}
+	if !certificate.ValidFor(clusterRequest) {
+		return PlanCatalogDrainProof{}, fmt.Errorf("%w: catalog drain certificate invalid for request", ErrPlanObservation)
 	}
 	return PlanCatalogDrainProof{RequestDigest: request.RequestDigest, Certificate: certificate}, nil
 }

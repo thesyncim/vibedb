@@ -259,6 +259,12 @@ func TestReconcileRealProofFlowRecoversAtEveryPublishBeforePrunePhase(t *testing
 	assertCrashRecovery(observed, ActionAwaitCatalogDrain)
 	observed.OlderCatalogDrained = true
 	observed.RetainedPruneCertificate = testRetainedPruneCertificate(t, plan, next, certificate)
+	unobserved := observed
+	if action, reconcileErr := Reconcile(plan, unobserved); action != (Action{}) ||
+		!errors.Is(reconcileErr, ErrTopologyConflict) {
+		t.Fatalf("post-publication step without source release rows action=%+v err=%v", action, reconcileErr)
+	}
+	observed.Release = SourceRelease{Observed: true, CaptureActive: true, PruneSession: true}
 	assertCrashRecovery(observed, ActionPruneRetained)
 	pruneRequest, err := appendRemoteStepRequest(
 		nil, plan, observed, Action{Kind: ActionPruneRetained},
@@ -395,7 +401,18 @@ func TestReconcileRealProofFlowRecoversAtEveryPublishBeforePrunePhase(t *testing
 		!errors.Is(err, ErrTopologyConflict) {
 		t.Fatalf("divergent completion action=%+v err=%v", action, err)
 	}
-	assertCrashRecovery(observed, ActionComplete)
+	// The prune is complete at the exact cut while the capture is still
+	// active: the next step retires it, not completion.
+	assertCrashRecovery(observed, ActionPruneRetained)
+	if step, stepErr := plan.retainedSourceStep(observed); stepErr != nil || step != retainedStepRetire {
+		t.Fatalf("complete prune step=%d err=%v", step, stepErr)
+	}
+	retiredAtCut := observed
+	retiredAtCut.Release = SourceRelease{Observed: true}
+	if action, reconcileErr := Reconcile(plan, retiredAtCut); action != (Action{}) ||
+		!errors.Is(reconcileErr, ErrTopologyConflict) {
+		t.Fatalf("capture retired without a retirement entry action=%+v err=%v", action, reconcileErr)
+	}
 	if _, err := source.machine.ApplyConfiguration(raftmodel.ApplyMeta{
 		Index: 4, Term: 2, Type: pb.EntryConfChange,
 	}, &pb.ConfState{Voters: []uint64{1, 2}}); err != nil {
@@ -430,7 +447,7 @@ func TestReconcileRealProofFlowRecoversAtEveryPublishBeforePrunePhase(t *testing
 	}
 	prune = pruner.Cursor()
 	observed.Prune = &prune
-	assertCrashRecovery(observed, ActionComplete)
+	assertCrashRecovery(observed, ActionPruneRetained)
 	if _, err := plan.BuildCatalogTransition(next, state, certificate); err == nil {
 		t.Fatal("already-published catalog accepted as a new transition source")
 	}

@@ -69,6 +69,18 @@ func NewNativeTopologySessionCleanup(options NativeSessionOptions, cut *replicat
 	return &NativeTopologySessionCleanup{session: session}, nil
 }
 
+// SplitCaptureRetire proposes one canonical split-capture retirement at the
+// next sequence of the operation's still-active session, as its replicated
+// header describes it. It never opens a session and never replays a locally
+// journaled command. A re-proposal from the same header is the same slot with
+// the same bytes, which apply answers as an exact duplicate.
+func (cleanup *NativeTopologySessionCleanup) SplitCaptureRetire(ctx context.Context, retire []byte) (NativeResult, error) {
+	if cleanup == nil || ctx == nil || cleanup.session == nil || cleanup.session.phase != nativeSessionActive {
+		return NativeResult{}, ErrNativeSession
+	}
+	return cleanup.session.SplitCaptureRetire(ctx, retire)
+}
+
 func (cleanup *NativeTopologySessionCleanup) Run(ctx context.Context) error {
 	if cleanup == nil || ctx == nil {
 		return ErrNativeSession

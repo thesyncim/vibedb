@@ -677,6 +677,10 @@ type Observation struct {
 	Certificate *rangesplit.CutoverCertificate
 	Children    [autosplit.MaxSplitChildren]*ChildObservation
 	Prune       *rangesplit.RetainedPruneCursor
+	// Release is read from the same source cut as SourceState. A split
+	// completes only once it shows the capture retired and the operation's
+	// source sessions released.
+	Release SourceRelease
 
 	OlderCatalogDrained      bool
 	CatalogDrainCertificate  gateway.ClusterCatalogDrainCertificate
@@ -718,35 +722,49 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 		if observed.Prune != nil && observed.Prune.OperationID() != [sha256.Size]byte(plan.operation) {
 			return Action{}, ErrTopologyConflict
 		}
-		if observed.Prune != nil &&
-			plan.sourceStateAheadOfPrune(observed.SourceState, certificate, *observed.Prune) {
-			captureHead, captureOK := observationCaptureHead(observed)
-			if !captureOK || captureHead != observed.SourceState.Applied {
+		step, err := plan.retainedSourceStep(observed)
+		if err != nil {
+			return Action{}, err
+		}
+		if step == retainedStepPrune {
+			if observed.Prune != nil &&
+				plan.sourceStateAheadOfPrune(observed.SourceState, certificate, *observed.Prune) ||
+				observed.Prune == nil && plan.sourceStateAheadOfCutover(observed.SourceState, certificate) {
+				captureHead, captureOK := observationCaptureHead(observed)
+				if !captureOK || captureHead != observed.SourceState.Applied {
+					return Action{}, ErrTopologyConflict
+				}
+				if !sourceLeader(observed.SourceStatus, observed.SourceState) {
+					return Action{Kind: ActionAwaitSourceLeader}, nil
+				}
+				return Action{Kind: ActionPruneRetained}, nil
+			}
+			if !plan.sourceStateAfterPublication(observed.SourceState, certificate, observed.Prune) {
 				return Action{}, ErrTopologyConflict
 			}
-			if !sourceLeader(observed.SourceStatus, observed.SourceState) {
-				return Action{Kind: ActionAwaitSourceLeader}, nil
+			if observed.Prune == nil || observed.Prune.Phase() != rangesplit.RetainedPruneComplete {
+				if !sourceLeader(observed.SourceStatus, observed.SourceState) {
+					return Action{Kind: ActionAwaitSourceLeader}, nil
+				}
+				return Action{Kind: ActionPruneRetained}, nil
 			}
-			return Action{Kind: ActionPruneRetained}, nil
-		}
-		if !plan.sourceStateAfterPublication(observed.SourceState, certificate, observed.Prune) {
 			return Action{}, ErrTopologyConflict
-		}
-		if observed.Prune == nil || observed.Prune.Phase() != rangesplit.RetainedPruneComplete {
-			if !sourceLeader(observed.SourceStatus, observed.SourceState) {
-				return Action{Kind: ActionAwaitSourceLeader}, nil
-			}
-			return Action{Kind: ActionPruneRetained}, nil
 		}
 		manifest, ok := observed.Catalog.Manifest(plan.source.Distribution)
 		if !ok || plan.partitioner.ValidateRetainedPruneAuthority(
 			manifest, plan.next, certificate,
-		) != nil || plan.partitioner.VerifyRetainedPruneCompletion(
-			certificate, [sha256.Size]byte(plan.operation), *observed.Prune,
 		) != nil {
 			return Action{}, ErrTopologyConflict
 		}
-		return Action{Kind: ActionComplete}, nil
+		if step == retainedStepDone {
+			return Action{Kind: ActionComplete}, nil
+		}
+		// Capture retirement and session settlement run under the same
+		// committed retained-prune wave as the deletes they follow.
+		if !sourceLeader(observed.SourceStatus, observed.SourceState) {
+			return Action{Kind: ActionAwaitSourceLeader}, nil
+		}
+		return Action{Kind: ActionPruneRetained}, nil
 	}
 
 	if err := plan.validateSourceObservation(observed); err != nil {

@@ -46,6 +46,7 @@ type remoteStepPayload struct {
 	Certificate       []byte                          `json:"certificate,omitempty"`
 	Stages            []remoteWitnessStage            `json:"stages,omitempty"`
 	Prune             []byte                          `json:"prune,omitempty"`
+	Release           uint8                           `json:"release,omitempty"`
 	RetainedPrune     []byte                          `json:"retained_prune,omitempty"`
 }
 
@@ -135,6 +136,7 @@ func appendRemoteStepRequestForTarget(
 			return shardcontrol.Request{}, errors.Join(ErrRemoteExecution, err)
 		}
 	}
+	payload.Release = observed.Release.wire()
 	for child, stage := range observed.Stages {
 		if stage == nil {
 			continue
@@ -221,11 +223,15 @@ func remoteStepPredecessorDigest(payload remoteStepPayload) [32]byte {
 		_, _ = hash.Write([]byte{stage.Child})
 		_, _ = hash.Write(stage.Value)
 	}
-	// Preserve pre-prune and older witness digests while binding every byte
-	// of the durable prune cursor when one is present.
+	// Bind every byte of the durable prune cursor and the source release rows
+	// when they are present.
 	if len(payload.Prune) != 0 {
 		_, _ = hash.Write([]byte("\x00retained-prune-cursor\x00"))
 		_, _ = hash.Write(payload.Prune)
+	}
+	if payload.Release != 0 {
+		_, _ = hash.Write([]byte("\x00source-release\x00"))
+		_, _ = hash.Write([]byte{payload.Release})
 	}
 	var result [32]byte
 	copy(result[:], hash.Sum(nil))

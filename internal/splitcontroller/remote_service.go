@@ -153,8 +153,13 @@ func openRemoteWitnessObservation(payload remoteStepPayload) (Observation, error
 	if err != nil {
 		return Observation{}, err
 	}
+	release, err := openSourceRelease(payload.Release)
+	if err != nil {
+		return Observation{}, err
+	}
 	result := Observation{SourceState: state, SourceStatus: serving.Status,
-		SourceServing: serving, SourceNode: payload.SourceNode, CaptureHead: payload.CaptureHead}
+		SourceServing: serving, SourceNode: payload.SourceNode, CaptureHead: payload.CaptureHead,
+		Release: release}
 	if len(payload.Artifacts) != 0 {
 		value, openErr := rangesplit.OpenChildArtifactSet(payload.Artifacts)
 		if openErr != nil {

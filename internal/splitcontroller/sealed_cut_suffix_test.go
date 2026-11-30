@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -47,6 +48,24 @@ func newSealedFlowFixture(t *testing.T) *sealedFlowFixture {
 	}
 	if err = source.machine.BeginTransitionCapture(capture); err != nil {
 		t.Fatal(err)
+	}
+	// The capture is activated through the source group, as a split's start
+	// does: a capture-session Open, the activation entry, then the session is
+	// retired and released before the artifacts are built.
+	activate := sealedFlowShard(t, source.machine, plan)
+	epoch := activate.openSession(t, replication.CommandAuthorityTopology, activate.topoTenant, activate.topoClient)
+	body, err := plan.AppendSourceCaptureActivation(nil, activate.currentState(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := activate.topologyCommand(t, replication.CommandSplitCaptureActivate, activate.topoTenant, activate.topoClient, epoch, 2, 1)
+	command.Fingerprint, command.SplitCaptureActivation = sha256.Sum256(body), body
+	activate.applyEncodedCommand(t, command)
+	if err = activate.settleTopologySession(t, activate.topoTenant, activate.topoClient, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if release := activate.release(t, plan.OperationID()); release != (SourceRelease{Observed: true, CaptureActive: true}) {
+		t.Fatalf("activated source release=%+v", release)
 	}
 	cut, err := source.machine.Snapshot("docs")
 	if err != nil {
@@ -84,7 +103,7 @@ func newSealedFlowFixture(t *testing.T) *sealedFlowFixture {
 		t.Fatal(err)
 	}
 	if _, err = source.machine.ApplyConfiguration(raftmodel.ApplyMeta{
-		Index: 2, Term: 2, Type: pb.EntryConfChange,
+		Index: flowSourceState(t, source.machine).Applied + 1, Term: 2, Type: pb.EntryConfChange,
 	}, &pb.ConfState{Voters: []uint64{1, 2}}); err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +116,7 @@ func newSealedFlowFixture(t *testing.T) *sealedFlowFixture {
 		t.Fatal(err)
 	}
 	if _, err = source.machine.ApplyNormal(raftmodel.ApplyMeta{
-		Index: 3, Term: 2, Type: pb.EntryNormal,
+		Index: state.Applied + 1, Term: 2, Type: pb.EntryNormal,
 	}, seal); err != nil {
 		t.Fatal(err)
 	}
@@ -137,11 +156,22 @@ func newSealedFlowFixture(t *testing.T) *sealedFlowFixture {
 	return f
 }
 
+// sealedFlowShard drives the flow source's topology sessions through the e2e
+// session helpers at the source's next index.
+func sealedFlowShard(t *testing.T, machine *replicatedstate.Machine, plan *Plan) *e2eShard {
+	t.Helper()
+	state := flowSourceState(t, machine)
+	shard := &e2eShard{machine: machine, nextIndex: state.Applied + 1, term: state.LastTerm}
+	shard.bindOperation(plan.OperationID())
+	return shard
+}
+
 func (f *sealedFlowFixture) refresh(t *testing.T) {
 	t.Helper()
 	state := flowSourceState(t, f.source.machine)
 	f.observed.SourceState = state
 	f.observed.SourceStatus = testLeaderStatus(state)
+	f.observed.Release = sealedFlowShard(t, f.source.machine, f.plan).release(t, f.plan.OperationID())
 }
 
 // applyElectionEntry applies the empty entry a newly elected leader commits.
@@ -157,7 +187,8 @@ func (f *sealedFlowFixture) applyElectionEntry(t *testing.T) {
 	after := f.observed.SourceState
 	if after.Applied != state.Applied+1 || after.DataChainDigest != state.DataChainDigest ||
 		after.SnapshotBaseDigest != state.SnapshotBaseDigest || after.Binding != state.Binding ||
-		after.LastEntryDigest == state.LastEntryDigest || f.capture.Head() != after.Applied {
+		after.LastEntryDigest == state.LastEntryDigest ||
+		f.source.machine.ActiveTransitionCapture() != nil && f.capture.Head() != after.Applied {
 		t.Fatalf("empty entry state %+v from %+v capture head %d", after, state, f.capture.Head())
 	}
 }
@@ -175,16 +206,28 @@ func (f *sealedFlowFixture) certify(t *testing.T) rangesplit.CutoverCertificate 
 	return certificate
 }
 
+// Points in the retained-prune walk where a non-data entry can apply.
+const (
+	beforeFirstPrune       = "before-first-prune"
+	betweenPruneSteps      = "between-prune-steps"
+	beforeRetire           = "before-retire"
+	betweenRetireAndSettle = "between-retire-and-settle"
+	beforeComplete         = "before-complete"
+)
+
 // driveToComplete takes a certified split through child activation,
-// publication, drain, and every retained-prune step to completion through the
-// real source actions. With emptyBeforePrune, one empty entry applies after
-// publication and before the first prune step.
+// publication, drain, every retained-prune step, the capture retirement and
+// the session settlement to completion through the real source actions. at
+// runs at each named point of the walk.
 func (f *sealedFlowFixture) driveToComplete(
 	t *testing.T,
 	certificate rangesplit.CutoverCertificate,
-	emptyBeforePrune bool,
+	at func(point string),
 ) {
 	t.Helper()
+	if at == nil {
+		at = func(string) {}
+	}
 	action := assertFlowAction(t, f.plan, f.observed, ActionActivateChild)
 	if action.Child != 1 {
 		t.Fatalf("activation child = %d, want 1", action.Child)
@@ -222,38 +265,125 @@ func (f *sealedFlowFixture) driveToComplete(
 	assertFlowAction(t, f.plan, f.observed, ActionAwaitCatalogDrain)
 	f.observed.OlderCatalogDrained = true
 	f.observed.RetainedPruneCertificate = testRetainedPruneCertificate(t, f.plan, next, certificate)
-	if emptyBeforePrune {
-		f.applyElectionEntry(t)
-	}
+	at(beforeFirstPrune)
+	// The retained-prune session opens before the first batch.
+	pruneSession := sealedFlowShard(t, f.source.machine, f.plan)
+	pruneSession.openSession(t, replication.CommandAuthorityTopology, pruneSession.pruneTenant, pruneSession.pruneClient)
+	f.refresh(t)
+	pruned, retired, settled := 0, false, false
 	for steps := 0; ; steps++ {
-		if steps > 8 {
-			t.Fatal("bounded retained prune did not complete")
+		if steps > 16 {
+			t.Fatal("retained prune, retirement and settlement did not complete")
 		}
-		if f.observed.Prune != nil && f.observed.Prune.Phase() == rangesplit.RetainedPruneComplete {
+		action, err := Reconcile(f.plan, f.observed)
+		if err != nil {
+			t.Fatalf("step %d release=%+v: %v", steps, f.observed.Release, err)
+		}
+		if action.Kind == ActionComplete {
 			break
 		}
-		assertFlowAction(t, f.plan, f.observed, ActionPruneRetained)
+		if action.Kind != ActionPruneRetained {
+			t.Fatalf("step %d action=%+v", steps, action)
+		}
+		step, err := f.plan.retainedSourceStep(f.observed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A non-data entry never changes the selected step.
+		reselect := func(point string) {
+			t.Helper()
+			at(point)
+			f.refresh(t)
+			again, err := f.plan.retainedSourceStep(f.observed)
+			if err != nil || again != step {
+				t.Fatalf("%s: step %d became %d err=%v", point, step, again, err)
+			}
+			if action, err := Reconcile(f.plan, f.observed); err != nil || action.Kind != ActionPruneRetained {
+				t.Fatalf("%s: action=%+v err=%v", point, action, err)
+			}
+		}
 		witness := f.observed
 		witness.Capture, witness.CaptureHead = nil, f.observed.SourceState.Applied
 		witness.Children = [autosplit.MaxSplitChildren]*ChildObservation{}
 		witness.SourceServing = sourceServingState(t, f.source.machine, witness.SourceState)
-		if err = f.local.ExecuteCertifiedPruneRetained(
-			t.Context(), f.plan, witness, witness.SourceServing,
-			testRetainedPruneProposer{}, rangesplit.RetainedPruneLimits{},
-		); err != nil {
-			t.Fatalf("prune step %d: %v", steps, err)
+		switch step {
+		case retainedStepPrune:
+			if err = f.local.ExecuteCertifiedPruneRetained(
+				t.Context(), f.plan, witness, witness.SourceServing,
+				testRetainedPruneProposer{}, rangesplit.RetainedPruneLimits{},
+			); err != nil {
+				t.Fatalf("prune step %d: %v", steps, err)
+			}
+			cursor, _, present, err := f.store.LoadRetainedPrune(f.plan.partitioner, certificate)
+			if err != nil || !present {
+				t.Fatalf("prune step %d cursor present=%t err=%v", steps, present, err)
+			}
+			f.observed.Prune = &cursor
+			if pruned++; pruned == 1 {
+				at(betweenPruneSteps)
+			}
+		case retainedStepRetire:
+			if !retired {
+				retired = true
+				reselect(beforeRetire)
+				continue
+			}
+			retire := &e2eRetireProposer{t: t, shard: sealedFlowShard(t, f.source.machine, f.plan)}
+			if err = f.local.ExecuteRetireCapture(t.Context(), f.plan, witness,
+				func(context.Context) (SourceCaptureRetireProposer, func() error, error) {
+					return retire, func() error { return nil }, nil
+				}); err != nil {
+				t.Fatalf("retire: %v", err)
+			}
+		case retainedStepSettle:
+			if !settled {
+				settled = true
+				reselect(betweenRetireAndSettle)
+				continue
+			}
+			settle := &e2eRetireProposer{t: t, shard: sealedFlowShard(t, f.source.machine, f.plan)}
+			if err = settle.SettleSourceTopologySessions(t.Context(), f.plan, witness); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			at(beforeComplete)
+		default:
+			t.Fatalf("step %d retained step %d", steps, step)
 		}
-		cursor, _, present, err := f.store.LoadRetainedPrune(f.plan.partitioner, certificate)
-		if err != nil || !present {
-			t.Fatalf("prune step %d cursor present=%t err=%v", steps, present, err)
-		}
-		f.observed.Prune = &cursor
+		f.refresh(t)
 	}
-	assertFlowAction(t, f.plan, f.observed, ActionComplete)
+	if !retired || !settled {
+		t.Fatalf("completed without retirement=%t settlement=%t", retired, settled)
+	}
+	if f.observed.Release != (SourceRelease{Observed: true}) {
+		t.Fatalf("completed with source release %+v", f.observed.Release)
+	}
 	if err = f.plan.partitioner.VerifyRetainedPruneCompletion(
 		certificate, [32]byte(f.plan.OperationID()), *f.observed.Prune,
 	); err != nil {
 		t.Fatalf("retained prune completion: %v", err)
+	}
+}
+
+// TestSplitReleaseToleratesNonDataEntries applies a leader's empty entry at
+// each point of the post-publication walk. None of them may change the
+// selected step or stop the split before its capture and sessions are gone.
+func TestSplitReleaseToleratesNonDataEntries(t *testing.T) {
+	points := []string{beforeFirstPrune, betweenPruneSteps, beforeRetire, betweenRetireAndSettle, beforeComplete}
+	for _, point := range append(points, "every-point") {
+		t.Run(point, func(t *testing.T) {
+			f := newSealedFlowFixture(t)
+			certificate := f.certify(t)
+			hit := false
+			f.driveToComplete(t, certificate, func(at string) {
+				if at == point || point == "every-point" {
+					hit = true
+					f.applyElectionEntry(t)
+				}
+			})
+			if !hit {
+				t.Fatalf("walk never reached %s", point)
+			}
+		})
 	}
 }
 
@@ -265,18 +395,22 @@ func TestReconcileToleratesEmptyEntryAfterSeal(t *testing.T) {
 		if certificate.SourceCut() != f.tail.SourceCut() {
 			t.Fatalf("certificate cut %+v, sealed tail cut %+v", certificate.SourceCut(), f.tail.SourceCut())
 		}
-		f.driveToComplete(t, certificate, false)
+		f.driveToComplete(t, certificate, nil)
 	})
 	t.Run("after-certification", func(t *testing.T) {
 		f := newSealedFlowFixture(t)
 		certificate := f.certify(t)
 		f.applyElectionEntry(t)
-		f.driveToComplete(t, certificate, false)
+		f.driveToComplete(t, certificate, nil)
 	})
 	t.Run("after-publication", func(t *testing.T) {
 		f := newSealedFlowFixture(t)
 		certificate := f.certify(t)
-		f.driveToComplete(t, certificate, true)
+		f.driveToComplete(t, certificate, func(point string) {
+			if point == beforeFirstPrune {
+				f.applyElectionEntry(t)
+			}
+		})
 	})
 }
 

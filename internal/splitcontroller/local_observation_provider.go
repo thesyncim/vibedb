@@ -29,8 +29,13 @@ type LocalChildRuntimeObserver interface {
 	ObserveLocalSplitChild(context.Context, PlanObservationRequest, uint64) (*ChildObservation, error)
 }
 
+// LocalSourceCaptureObserver reads one coherent apply cut of the source. When
+// the ancestor descriptor names the plan of the split capture attached at that
+// cut, it also returns that capture's head proven at exactly the cut. The cut
+// and the head are read under the apply lock, so no applied entry falls
+// between them.
 type LocalSourceCaptureObserver interface {
-	RangeSplitCaptureHeadAt(replicatedstate.State, rangesplit.SourceCaptureDescriptor) (uint64, error)
+	RangeSplitSourceCut(*rangesplit.SourceCaptureDescriptor) (*replicatedstate.ReadSnapshot, uint64, error)
 }
 
 // LocalObservationGroup binds one retained group to its durable split runtime
@@ -244,13 +249,53 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 ) (SourcePlanObservation, error) {
 	group, ok := provider.resolve(request, targetMember)
 	if !ok || ctx == nil {
-		return SourcePlanObservation{}, ErrPlanObservation
+		return SourcePlanObservation{}, fmt.Errorf("%w: source group not resolved", ErrPlanObservation)
+	}
+	lease, err := group.Registry.Acquire(request.Operation)
+	if err != nil {
+		return SourcePlanObservation{}, err
+	}
+	defer lease.Release()
+	var descriptor *rangesplit.SourceCaptureDescriptor
+	if raw, present, loadErr := lease.Load(RuntimeStateCapture, 0); loadErr != nil {
+		return SourcePlanObservation{}, loadErr
+	} else if present {
+		opened, openErr := rangesplit.OpenSourceCaptureDescriptor(raw.Payload)
+		if openErr != nil {
+			return SourcePlanObservation{}, fmt.Errorf("%w: capture descriptor: %w", ErrPlanObservation, openErr)
+		}
+		descriptor = &opened
+	}
+	// The state, the release rows and the live capture head come from one
+	// apply cut. Leadership is read afterwards: the owner lane has then
+	// applied and committed at least that cut, so the member reports, at the
+	// cut's index, the applied state it serves.
+	var cut *replicatedstate.ReadSnapshot
+	var captureHead uint64
+	if group.Capture != nil {
+		cut, captureHead, err = group.Capture.RangeSplitSourceCut(descriptor)
+		if err != nil {
+			return SourcePlanObservation{}, fmt.Errorf("%w: source cut: %w", ErrPlanObservation, err)
+		}
+		defer cut.Close()
 	}
 	observation, err := provider.owners.ObserveReplica(ctx, request.Group, targetMember)
 	if err != nil || observation.Status.MemberID != targetMember {
-		return SourcePlanObservation{}, errors.Join(ErrPlanObservation, err)
+		return SourcePlanObservation{}, fmt.Errorf("%w: owner observation: %w", ErrPlanObservation, err)
 	}
-	state := observation.State
+	state, status := observation.State, observation.Status
+	var release SourceRelease
+	if cut != nil {
+		state = cut.State()
+		if observation.State.Applied < state.Applied || status.Commit < state.Applied {
+			return SourcePlanObservation{}, fmt.Errorf("%w: owner lane behind source cut", ErrPlanObservation)
+		}
+		status.Applied = state.Applied
+		status.CheckpointApplied = min(status.CheckpointApplied, state.Applied)
+		if release, err = observeSourceRelease(cut, state, request.Operation); err != nil {
+			return SourcePlanObservation{}, err
+		}
+	}
 	command := request.Command
 	command.ReplicaSetVersion = state.ReplicaSetVersion
 	command.ActivePolicyGeneration, command.ProtectionEpoch = state.Binding.ActivePolicyGeneration, state.Binding.ProtectionEpoch
@@ -258,33 +303,24 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 	command.RoutingVersion, command.RouteGeneration = state.Binding.RoutingVersion, state.Binding.RouteGeneration
 	serving := raftservice.ServingState{
 		Identity: group.Identity,
-		Command:  command, Status: observation.Status,
+		Command:  command, Status: status,
 	}
 	if !validNetworkSourceObservation(planObservationWireRequest{Request: request, TargetMember: targetMember}, SourcePlanObservation{State: state, Serving: serving}) {
-		return SourcePlanObservation{}, ErrPlanObservation
+		return SourcePlanObservation{}, fmt.Errorf("%w: source state outside request fence", ErrPlanObservation)
 	}
-	lease, err := group.Registry.Acquire(request.Operation)
-	if err != nil {
-		return SourcePlanObservation{}, err
-	}
-	defer lease.Release()
 	result := SourcePlanObservation{
 		RequestDigest: request.RequestDigest, State: state, Serving: serving,
-		Status: serving.Status,
+		Status: serving.Status, Release: release,
 	}
-	if raw, present, loadErr := lease.Load(RuntimeStateCapture, 0); loadErr != nil {
-		return SourcePlanObservation{}, loadErr
-	} else if present {
-		descriptor, openErr := rangesplit.OpenSourceCaptureDescriptor(raw.Payload)
-		if openErr != nil {
-			return SourcePlanObservation{}, errors.Join(ErrPlanObservation, openErr)
-		}
+	if descriptor != nil {
 		result.CaptureHead = descriptor.Head.Applied
-		if group.Capture != nil {
-			result.CaptureHead, err = group.Capture.RangeSplitCaptureHeadAt(state, descriptor)
-			if err != nil {
-				return SourcePlanObservation{}, errors.Join(ErrPlanObservation, err)
+		// A retired or superseded activation detaches the capture; the
+		// descriptor then names a head no live capture extends.
+		if group.Capture != nil && release.CaptureActive {
+			if captureHead == 0 {
+				return SourcePlanObservation{}, fmt.Errorf("%w: active capture has no head at the cut", ErrPlanObservation)
 			}
+			result.CaptureHead = captureHead
 		}
 	}
 	if result.Artifacts, err = loadObservedArtifacts(lease); err != nil {

@@ -168,6 +168,10 @@ func TestCompositeShardActionExecutorRequiresOnePruneSessionAuthority(t *testing
 		t.Fatalf("missing authority executor=%v err=%v", executor, err)
 	}
 	base.PruneFactory = testPruneFactory{}
+	if executor, err := NewCompositeShardActionExecutor(base); executor != nil || err == nil {
+		t.Fatalf("prune without release authority executor=%v err=%v", executor, err)
+	}
+	base.RetireFactory = testRetireFactory{}
 	if _, err = NewCompositeShardActionExecutor(base); err != nil {
 		t.Fatal(err)
 	}
@@ -175,4 +179,14 @@ func TestCompositeShardActionExecutorRequiresOnePruneSessionAuthority(t *testing
 	if executor, err := NewCompositeShardActionExecutor(base); executor != nil || err == nil {
 		t.Fatalf("ambiguous authority executor=%v err=%v", executor, err)
 	}
+}
+
+type testRetireFactory struct{}
+
+func (testRetireFactory) OpenSourceCaptureRetireProposer(context.Context, *Plan, Observation) (SourceCaptureRetireProposer, func() error, error) {
+	return nil, nil, ErrRemoteExecution
+}
+
+func (testRetireFactory) SettleSourceTopologySessions(context.Context, *Plan, Observation) error {
+	return ErrRemoteExecution
 }

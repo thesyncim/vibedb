@@ -63,6 +63,7 @@ type SourcePlanObservation struct {
 	Tail        *rangesplit.TailCursor
 	Certificate *rangesplit.CutoverCertificate
 	Prune       *rangesplit.RetainedPruneCursor
+	Release     SourceRelease
 }
 
 // ChildPlanObservation is one destination's durable stage/runtime cut. A nil
@@ -215,7 +216,7 @@ func (observer *CoherentPlanObserver) observeAttempt(
 		if index == sourceIndex {
 			cut := results[index].source
 			if cut.RequestDigest != request.RequestDigest {
-				return Observation{}, false, ErrPlanObservation
+				return Observation{}, false, fmt.Errorf("%w: source cut answers another request", ErrPlanObservation)
 			}
 			observed.SourceState, observed.SourceStatus = cut.State, cut.Status
 			if cut.Serving.Identity != (raftmember.RuntimeIdentity{}) {
@@ -225,11 +226,12 @@ func (observer *CoherentPlanObserver) observeAttempt(
 			observed.CaptureHead = cut.CaptureHead
 			observed.Artifacts, observed.Tail = cloneObservationPointer(cut.Artifacts), cloneObservationPointer(cut.Tail)
 			observed.Certificate, observed.Prune = cloneObservationPointer(cut.Certificate), cloneObservationPointer(cut.Prune)
+			observed.Release = cut.Release
 			continue
 		}
 		cut := results[index].child
 		if cut.RequestDigest != request.RequestDigest || request.Child >= autosplit.MaxSplitChildren {
-			return Observation{}, false, ErrPlanObservation
+			return Observation{}, false, fmt.Errorf("%w: child cut answers another request", ErrPlanObservation)
 		}
 		if cut.Stage != nil {
 			copy := *cut.Stage
@@ -249,7 +251,7 @@ func (observer *CoherentPlanObserver) observeAttempt(
 		return Observation{}, false, err
 	}
 	if after.Generation() != catalog.Generation() || afterDigest != catalogDigest {
-		return Observation{}, true, ErrPlanObservation
+		return Observation{}, true, fmt.Errorf("%w: catalog moved during observation", ErrPlanObservation)
 	}
 	if after.Generation() == plan.next {
 		drainRequest := planCatalogDrainRequest(plan, catalogDigest)
@@ -258,16 +260,16 @@ func (observer *CoherentPlanObserver) observeAttempt(
 			return Observation{}, false, proofErr
 		}
 		if proof.RequestDigest != drainRequest.RequestDigest {
-			return Observation{}, false, ErrPlanObservation
+			return Observation{}, false, fmt.Errorf("%w: drain proof answers another request", ErrPlanObservation)
 		}
 		request := clusterPlanCatalogDrainRequest(drainRequest)
 		if !proof.Certificate.ValidFor(request) {
-			return Observation{}, false, ErrPlanObservation
+			return Observation{}, false, fmt.Errorf("%w: drain certificate invalid for request", ErrPlanObservation)
 		}
 		observed.OlderCatalogDrained = true
 		observed.CatalogDrainCertificate = proof.Certificate
 		if observed.Certificate == nil {
-			return Observation{}, false, ErrPlanObservation
+			return Observation{}, false, fmt.Errorf("%w: published catalog without source cutover certificate", ErrPlanObservation)
 		}
 		pruneCertificate, certificateErr := deriveRetainedPruneCertificate(
 			plan, catalog, *observed.Certificate, proof.Certificate,
@@ -300,7 +302,7 @@ func (plan *Plan) observationRequests(
 	requests := make([]PlanObservationRequest, 0, plan.childCount)
 	sourceEndpoints, ok := manifestControlEndpoints(plan.sourceManifest, plan.source.Shard)
 	if !ok {
-		return nil, 0, ErrPlanObservation
+		return nil, 0, fmt.Errorf("%w: source control endpoints", ErrPlanObservation)
 	}
 	requests = append(requests, newPlanObservationRequest(
 		plan, catalog, catalogDigest, plan.source.Distribution, plan.source.Shard,
@@ -331,7 +333,7 @@ func (plan *Plan) observationRequests(
 		}
 		endpoints, found := manifestControlEndpoints(plan.targetManifest, identity.Shard)
 		if !found || len(endpoints) != int(plan.leaderCounts[child]) {
-			return nil, 0, ErrPlanObservation
+			return nil, 0, fmt.Errorf("%w: child %d control endpoints", ErrPlanObservation, child)
 		}
 		requests = append(requests, newPlanObservationRequest(
 			plan, catalog, catalogDigest, plan.source.Distribution, identity.Shard,
