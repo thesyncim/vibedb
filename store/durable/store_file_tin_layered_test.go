@@ -394,6 +394,39 @@ func TestDurableTinLayeredReopenNoFullScan(t *testing.T) {
 	}
 }
 
+// Given a reopened collection and a snapshot taken before a write, when the
+// older snapshot builds first — its router has advanced past it, so it can
+// neither match nor diff against the sidecar and full-scans — then the
+// current generation still loads the sidecar and serves layered from disk,
+// and later generations stay layered.
+func TestDurableTinLayeredStaleSnapshotFirstKeepsSidecarBase(t *testing.T) {
+	_, c := openReopenedLayeredFixture(t, t.TempDir(), 1200)
+	old, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	mustPut(t, c, "doc-00007", layeredDoc(7, 11))
+	assertLayeredDurableParity(t, c, old, "stale snapshot", false)
+	if c.tinFullBuilds != 1 {
+		t.Fatalf("stale snapshot: full builds %d, want 1", c.tinFullBuilds)
+	}
+	for step := 0; step < 3; step++ {
+		if step > 0 {
+			mustPut(t, c, fmt.Sprintf("doc-%05d", step*311), layeredDoc(step, 12))
+		}
+		snap, err := c.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertLayeredDurableParity(t, c, snap, fmt.Sprintf("current step %d", step))
+		_ = snap.Close()
+	}
+	if c.tinFullBuilds != 1 || c.tinPersistedLoads != 1 || c.tinIncrementalBuilds != 3 {
+		t.Fatalf("builds full=%d loads=%d incremental=%d, want 1/1/3", c.tinFullBuilds, c.tinPersistedLoads, c.tinIncrementalBuilds)
+	}
+}
+
 // Given layered builds, when the durable save runs, then it compacts by
 // streaming merge (no hydration), the reopened sidecar matches a fresh build
 // under densely remapped ordinals, and a crash at every save stage reopens

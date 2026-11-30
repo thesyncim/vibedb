@@ -265,7 +265,14 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 		persistedOK   bool
 		openedSidecar *os.File
 	)
-	if base == nil && !c.tinSidecarLoaded && c.tinSidecarPath != "" && len(paths) > 0 {
+	// Only a snapshot whose router still describes its own generation can
+	// match the sidecar's leaf PageRefs or diff against them; a stale one
+	// leaves the sidecar for a current generation to load.
+	routerCurrent := func() bool {
+		router := snap.primaryRouter
+		return router != nil && router.Generation() == generation
+	}
+	if base == nil && !c.tinSidecarLoaded && c.tinSidecarPath != "" && len(paths) > 0 && routerCurrent() {
 		c.tinSidecarLoaded = true
 		// Sidecars are written only for committer-durable generations, so one
 		// naming a generation past this snapshot did not come from this store's
@@ -281,12 +288,10 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 			if persisted.generation == generation && tinLeafRefsMatchRouter(snap, persisted.leafRefs) {
 				build = persisted
 				persistedOK = true
-				c.tinPersistedLoads++
 			} else {
 				// An older durable sidecar is an incremental base: only leaves
 				// whose PageRef changed since it are read and patched.
 				base = persisted
-				c.tinPersistedLoads++
 			}
 		} else if loadErr == nil {
 			_ = f.Close()
@@ -314,9 +319,17 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 		} else {
 			c.tinIncrementalBuilds++
 		}
-		if openedSidecar != nil && !build.diskBacked() && c.tinSidecarFile == openedSidecar {
-			c.tinSidecarFile = nil
-			_ = openedSidecar.Close()
+		if openedSidecar != nil && !build.diskBacked() {
+			if c.tinSidecarFile == openedSidecar {
+				c.tinSidecarFile = nil
+				_ = openedSidecar.Close()
+			}
+			// A write that advanced the router during the derivation made
+			// this snapshot stale, not the sidecar unusable: the next
+			// current snapshot loads it again.
+			if !routerCurrent() {
+				c.tinSidecarLoaded = false
+			}
 		}
 		// A build sharing its base's content adds nothing a reopen needs. Its
 		// base was offered (or loaded) itself, and a reopen at this generation
@@ -331,6 +344,9 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 		if build.needsCompaction() {
 			c.offerTinCompaction(build)
 		}
+	}
+	if openedSidecar != nil && build.diskBacked() {
+		c.tinPersistedLoads++
 	}
 	c.cacheTinBuildLocked(build)
 	return build, nil
