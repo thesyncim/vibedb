@@ -147,11 +147,77 @@ func assertFileSnapshotMatchesModel(t *testing.T, fileSnapshot *Snapshot, model 
 }
 
 func TestFileStoreCrashImagesRecoverWholeGeneration(t *testing.T) {
+	file, collection, options := openCrashSweepStore(t, false)
+	tearKeyUpdateCommit(t, file, collection, options)
+}
+
+// TestFileStoreCrashImagesRecoverAcrossTailTruncation tears the commit whose
+// post-fence step shrinks the file. A generation that trims its trailing free
+// extent publishes a lower file end while the alternate superblock still names
+// the old one, so the file keeps its length until the next commit overwrites
+// that slot; only then does Flush truncate the tail. The torn images of that
+// commit must keep the pre-truncation length, because a crash inside the commit
+// happens before the truncation.
+func TestFileStoreCrashImagesRecoverAcrossTailTruncation(t *testing.T) {
+	file, collection, options := openCrashSweepStore(t, true)
+	pinTailBehindAlternateRoot(t, file, collection)
+	before, after := tearKeyUpdateCommit(t, file, collection, options)
+	if len(after) >= len(before) {
+		t.Fatalf("commit under test did not truncate the tail: %d -> %d bytes", len(before), len(after))
+	}
+}
+
+// pinTailBehindAlternateRoot grows the file, frees the growth, and flushes one
+// generation at a time until the current generation's file end has fallen
+// below the file's length. The alternate superblock is then the only root
+// still reaching the tail, so the next commit's Flush truncates it.
+func pinTailBehindAlternateRoot(t *testing.T, file *os.File, collection *Collection) {
+	t.Helper()
+	tail := []byte(fmt.Sprintf(`{"status":"tail","padding":%q}`, strings.Repeat("t", 30000)))
+	if _, err := collection.Put([]byte("tail"), tail); err != nil {
+		t.Fatal(err)
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := collection.Delete([]byte("tail")); err != nil || !deleted {
+		t.Fatalf("delete tail = (%v,%v)", deleted, err)
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Each flushed rewrite advances the reclaim fence by one generation, and
+	// the first one that can reuse the freed tail trims it from its file end.
+	for touch := range 8 {
+		id := 4 + touch
+		doc := []byte(fmt.Sprintf(`{"id":%d,"status":"old","touch":%d}`, id, touch))
+		if _, err := collection.Put([]byte(fmt.Sprintf("key-%02d", id)), doc); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		info, err := file.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if collection.state.Load().fileEnd < uint64(info.Size()) {
+			return
+		}
+	}
+	t.Fatal("no flushed generation trimmed the file end below the file length")
+}
+
+// openCrashSweepStore loads twelve documents on the async lane. flushEachPut
+// commits them one generation per device commit; otherwise the committer may
+// group them, which varies which generations reach the superblock slots.
+func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Collection, Options) {
+	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "file-store-crash-source-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
+	t.Cleanup(func() { _ = file.Close() })
 	options := testFileStoreOptions()
 	// The synchronous primary lane acknowledges through a synced recovery-journal
 	// record and folds its root at the next checkpoint, so a per-Put store image
@@ -173,18 +239,30 @@ func TestFileStoreCrashImagesRecoverWholeGeneration(t *testing.T) {
 		if _, err := collection.Put([]byte(fmt.Sprintf("key-%02d", i)), doc); err != nil {
 			t.Fatal(err)
 		}
+		if flushEachPut {
+			if err := collection.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	// Drain the background committer so the store bytes captured below reflect
 	// every acknowledged generation.
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
+	return file, collection, options
+}
+
+// tearKeyUpdateCommit rewrites key-03, closes the store, and recovers every torn
+// image of that one commit. It returns the store bytes around the commit.
+func tearKeyUpdateCommit(t *testing.T, file *os.File, collection *Collection, options Options) (before, after []byte) {
+	t.Helper()
 	oldGeneration := collection.Generation()
 	oldValue, ok, err := collection.AppendRaw(nil, []byte("key-03"))
 	if err != nil || !ok {
 		t.Fatal(err)
 	}
-	before, err := os.ReadFile(file.Name())
+	before, err = os.ReadFile(file.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +275,7 @@ func TestFileStoreCrashImagesRecoverWholeGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	newGeneration := collection.Generation()
-	after, err := os.ReadFile(file.Name())
+	after, err = os.ReadFile(file.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,29 +287,35 @@ func TestFileStoreCrashImagesRecoverWholeGeneration(t *testing.T) {
 	dataStart := testMutableDataStart(pageSize)
 	dataCuts := changedPageCrashCuts(before, after, dataStart, pageSize)
 	for _, cut := range dataCuts {
-		image := make([]byte, max(len(before), len(after)))
-		copy(image, before)
-		copy(image[dataStart:dataStart+cut], after[dataStart:dataStart+cut])
+		image := tornDataCrashImage(before, after, dataStart, cut)
 		assertCrashImage(t, image, options, oldGeneration, newGeneration, string(oldValue), string(newValue),
 			fmt.Sprintf("data-cut-%d", cut))
 	}
 
-	rootOffset := int((newGeneration-1)&1) * pageSize
+	rootOffset := writtenRootOffset(t, before, after, pageSize)
 	for cut := 0; cut <= storeio.InlineSuperblockSize; cut++ {
-		image := append([]byte(nil), after...)
-		copy(image[rootOffset:rootOffset+pageSize], before[rootOffset:rootOffset+pageSize])
-		copy(image[rootOffset:rootOffset+cut], after[rootOffset:rootOffset+cut])
+		image := tornRootCrashImage(before, after, dataStart, rootOffset, pageSize, cut)
 		assertCrashImage(t, image, options, oldGeneration, newGeneration, string(oldValue), string(newValue),
 			fmt.Sprintf("root-cut-%d", cut))
 	}
+	// The post-fence truncation, when the commit shrank the file, is the last
+	// step; the file as Flush left it is its own crash point.
+	assertCrashImage(t, append([]byte(nil), after...), options, oldGeneration, newGeneration,
+		string(oldValue), string(newValue), "flushed")
+	return before, after
 }
 
 // changedPageCrashCuts models the sorted positional-write phase used by both
 // commit devices. Each returned prefix stops immediately before, inside, or
 // after one changed physical page. Unchanged holes do not multiply the test
 // matrix, and the final cut represents the completed data barrier.
+//
+// The data phase writes only pages of the new image, so the cuts span after
+// alone. When after is shorter than before, the commit's post-fence step
+// truncated a tail that no superblock reached any more; the commit never wrote
+// those bytes, and a crash inside it leaves them as they were.
 func changedPageCrashCuts(before, after []byte, start, quantum int) []int {
-	length := max(len(before), len(after)) - start
+	length := len(after) - start
 	cuts := make([]int, 0, 16)
 	appendCut := func(cut int) {
 		if cut < 0 || cut > length {
@@ -247,14 +331,11 @@ func changedPageCrashCuts(before, after []byte, start, quantum int) []int {
 		changed := false
 		for offset := blockStart; offset < blockEnd; offset++ {
 			absolute := start + offset
-			var oldByte, newByte byte
+			var oldByte byte
 			if absolute < len(before) {
 				oldByte = before[absolute]
 			}
-			if absolute < len(after) {
-				newByte = after[absolute]
-			}
-			if oldByte != newByte {
+			if oldByte != after[absolute] {
 				changed = true
 				break
 			}
@@ -268,6 +349,103 @@ func changedPageCrashCuts(before, after []byte, start, quantum int) []int {
 	}
 	appendCut(length)
 	return cuts
+}
+
+// tornDataCrashImage is the device after the data phase wrote the first cut
+// bytes of after's data region. The file is never shorter than before: growth
+// is written by the data phase, and shrinking is a truncation the store runs
+// only after both the data and the superblock barriers.
+func tornDataCrashImage(before, after []byte, start, cut int) []byte {
+	image := make([]byte, max(len(before), len(after)))
+	copy(image, before)
+	copy(image[start:start+cut], after[start:start+cut])
+	return image
+}
+
+// tornRootCrashImage is the device after the whole data phase and the first cut
+// bytes of the new superblock at rootOffset, still at its pre-truncation length.
+func tornRootCrashImage(before, after []byte, start, rootOffset, pageSize, cut int) []byte {
+	image := tornDataCrashImage(before, after, start, len(after)-start)
+	copy(image[rootOffset:rootOffset+pageSize], before[rootOffset:rootOffset+pageSize])
+	copy(image[rootOffset:rootOffset+cut], after[rootOffset:rootOffset+cut])
+	return image
+}
+
+// writtenRootOffset names the superblock slot the commit between before and
+// after wrote. The committer alternates slots against its last device commit,
+// not by generation parity, so grouping earlier generations moves the slot a
+// given generation lands in.
+func writtenRootOffset(t *testing.T, before, after []byte, pageSize int) int {
+	t.Helper()
+	layout, err := storeio.MutableStoreLayout(uint32(pageSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	written := -1
+	for _, offset := range layout.RootOffsets {
+		start, end := int(offset), int(offset)+storeio.InlineSuperblockSize
+		if string(before[start:end]) == string(after[start:end]) {
+			continue
+		}
+		if written >= 0 {
+			t.Fatal("the commit under test rewrote both superblock slots")
+		}
+		written = start
+	}
+	if written < 0 {
+		t.Fatal("the commit under test rewrote neither superblock slot")
+	}
+	return written
+}
+
+func TestTornCrashImagesKeepPreTruncationLength(t *testing.T) {
+	const pageSize = 64
+	start := pageSize
+	fill := func(length int, b byte) []byte {
+		// os.ReadFile leaves one spare byte of capacity, as here.
+		out := make([]byte, length, length+1)
+		for i := range out {
+			out[i] = b
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after []byte
+	}{
+		{"truncated", fill(6*pageSize, 'b'), fill(4*pageSize, 'b')},
+		{"grown", fill(4*pageSize, 'b'), fill(6*pageSize, 'b')},
+	} {
+		// The commit rewrote one page, and any page past before's end is new.
+		for i := 2 * pageSize; i < len(tc.after); i++ {
+			if i < 3*pageSize || i >= len(tc.before) {
+				tc.after[i] = 'a'
+			}
+		}
+		cuts := changedPageCrashCuts(tc.before, tc.after, start, pageSize)
+		if last := cuts[len(cuts)-1]; last != len(tc.after)-start {
+			t.Fatalf("%s: final cut %d, want the completed data phase %d", tc.name, last, len(tc.after)-start)
+		}
+		length := max(len(tc.before), len(tc.after))
+		for _, cut := range cuts {
+			image := tornDataCrashImage(tc.before, tc.after, start, cut)
+			if len(image) != length {
+				t.Fatalf("%s cut %d: image length %d, want %d", tc.name, cut, len(image), length)
+			}
+			if string(image[:start+cut]) != string(tc.after[:start+cut]) {
+				t.Fatalf("%s cut %d: written prefix does not match the new image", tc.name, cut)
+			}
+			for i := start + cut; i < length; i++ {
+				var want byte
+				if i < len(tc.before) {
+					want = tc.before[i]
+				}
+				if image[i] != want {
+					t.Fatalf("%s cut %d: unwritten byte %d = %q, want %q", tc.name, cut, i, image[i], want)
+				}
+			}
+		}
+	}
 }
 
 func assertCrashImage(t *testing.T, image []byte, options Options, oldGeneration, newGeneration uint64, oldValue, newValue string, name string) {

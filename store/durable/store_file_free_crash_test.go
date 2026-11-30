@@ -253,11 +253,7 @@ func tearCommitAtEveryWritePoint(
 	dataStart := testMutableDataStart(pageSize)
 	checked := 0
 	for _, cut := range changedPageCrashCuts(before, after, dataStart, pageSize) {
-		image := make([]byte, max(len(before), len(after)))
-		copy(image, before)
-		if end := min(dataStart+cut, len(after)); end > dataStart {
-			copy(image[dataStart:end], after[dataStart:end])
-		}
+		image := tornDataCrashImage(before, after, dataStart, cut)
 		assertCrashImageFreeSetIsDead(t, image, options, oldGeneration, newGeneration,
 			fmt.Sprintf("%s/data-cut-%d", label, cut))
 		checked++
@@ -267,9 +263,7 @@ func tearCommitAtEveryWritePoint(
 	// names a state root whose own high-water extent was never written.
 	rootOffset := int((newGeneration-1)&1) * pageSize
 	for _, cut := range []int{0, 1, storeio.InlineSuperblockSize / 2, storeio.InlineSuperblockSize - 1, storeio.InlineSuperblockSize} {
-		image := append([]byte(nil), after...)
-		copy(image[rootOffset:rootOffset+pageSize], before[rootOffset:rootOffset+pageSize])
-		copy(image[rootOffset:rootOffset+cut], after[rootOffset:rootOffset+cut])
+		image := tornRootCrashImage(before, after, dataStart, rootOffset, pageSize, cut)
 		assertCrashImageFreeSetIsDead(t, image, options, oldGeneration, newGeneration,
 			fmt.Sprintf("%s/root-cut-%d", label, cut))
 		checked++
