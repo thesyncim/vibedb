@@ -607,16 +607,7 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 	if err := cluster.owners[0].Campaign(ctx, group); err != nil {
 		t.Fatal(err)
 	}
-	leader := waitRF3Leader(t, ctx, cluster.owners[:], nil, group)
 	waitRF3Applied(t, ctx, cluster.owners[:], nil, group, 2)
-
-	var followers []int
-	for m := 0; m < multiGroupRF3Voters; m++ {
-		if m != leader {
-			followers = append(followers, m)
-		}
-	}
-	follower1, follower2 := followers[0], followers[1]
 
 	route := cluster.route(0)
 	domain := rafttransport.TrustDomain{ClusterID: group.ClusterID, ClusterIncarnation: group.ClusterIncarnation}
@@ -746,67 +737,117 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 	}
 
 	// demand runs the leader half of a stale-read fallback: one linearizable
-	// barrier that also arms a single closed-timestamp emission.
-	demand := func(member int) {
-		t.Helper()
+	// barrier that also arms a single closed-timestamp emission. It returns
+	// the term whose leader admitted it.
+	demand := func(member int) (uint64, error) {
 		st, err := cluster.owners[member].Probe(ctx, group)
 		if err != nil {
-			t.Fatal(err)
+			return 0, err
 		}
 		if _, err := cluster.owners[member].ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
 			Fence: st.Fence(), Capability: serviceauthz.CapabilityDataRead, StaleReadDemand: true,
 		}); err != nil {
-			t.Fatalf("member %d demand barrier: %v", member, err)
+			return 0, err
+		}
+		return st.Status.Term, nil
+	}
+
+	// onCurrentLeader runs step against the member leading now and returns
+	// it once step succeeds there. CheckQuorum legitimately deposes a leader
+	// whose quorum heartbeats stall, so leadership may move while step runs;
+	// a deposed member refuses leader work (a stale-read demand included)
+	// before arming anything, and the next term emits on its own, so step is
+	// rerun on the new leader exactly as a redirected client would. An error
+	// while the same member still leads the same term is a real failure.
+	// Every step here is idempotent: puts upsert identical documents.
+	onCurrentLeader := func(removed map[int]bool, step func(leader int) error) int {
+		t.Helper()
+		for {
+			leader := waitRF3Leader(t, ctx, cluster.owners[:], removed, group)
+			before, err := cluster.owners[leader].Probe(ctx, group)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = step(leader)
+			if err == nil {
+				return leader
+			}
+			after, probeErr := cluster.owners[leader].Probe(ctx, group)
+			if probeErr == nil && after.Status.Term == before.Status.Term &&
+				after.Status.LeaderID == after.Identity.MemberID {
+				t.Fatalf("member %d leading term %d: %v", leader, before.Status.Term, err)
+			}
+			t.Logf("member %d lost leadership of term %d mid-step (%v); rerunning on the current leader",
+				leader, before.Status.Term, err)
 		}
 	}
 
-	openSession := func(targetLeader int, clientByte byte) *gateway.NativeSession {
-		t.Helper()
+	nextClient := byte(0x61)
+	openSession := func(targetLeader int) (*gateway.NativeSession, error) {
 		exec, err := gateway.NewReplicatedExecutor(nodeClients[targetLeader], 4, 3*time.Second)
 		if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
 		sess, err := gateway.NewNativeSession(gateway.NativeSessionOptions{
 			Executor: exec, Route: route, Distribution: string(route.Distribution), Shard: string(route.Shard),
-			Tenant: []byte("tenant"), ClientID: replication.ID128{clientByte}, ProposalCapability: serviceauthz.CapabilityDataWrite,
+			Tenant: []byte("tenant"), ClientID: replication.ID128{nextClient}, ProposalCapability: serviceauthz.CapabilityDataWrite,
 			Resolver: gateway.BaseRelationResolver{Relation: 1}, MaxRelationBatches: 4, MaxMutations: 8,
 			InitialCommandBytes: 512, MaxCommandBytes: 1 << 20,
 		})
 		if err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
+		nextClient++
 		if _, err := sess.Open(ctx, 2_000_000_000_000_000_000); err != nil {
-			t.Fatal(err)
+			return nil, err
 		}
-		return sess
+		return sess, nil
 	}
-	putDoc := func(sess *gateway.NativeSession, id string) {
-		t.Helper()
-		key, ok := orderedkey.AppendJSONString(nil, []byte(`"`+id+`"`), orderedkey.Ascending)
-		if !ok {
-			t.Fatal("key encoding")
+	putDocs := func(targetLeader int, ids ...string) error {
+		sess, err := openSession(targetLeader)
+		if err != nil {
+			return err
 		}
-		if _, err := sess.Put(ctx, key, []byte(`{"id":"`+id+`","value":"v-`+id+`"}`)); err != nil {
-			t.Fatalf("put %s: %v", id, err)
+		for _, id := range ids {
+			key, ok := orderedkey.AppendJSONString(nil, []byte(`"`+id+`"`), orderedkey.Ascending)
+			if !ok {
+				t.Fatal("key encoding")
+			}
+			if _, err := sess.Put(ctx, key, []byte(`{"id":"`+id+`","value":"v-`+id+`"}`)); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
 
-	// 1) Commit rows ("a", "b") through the initial leader with zero manual
+	// 1) Commit rows ("a", "b") through the leader with zero manual
 	// AdvanceClosedTimestamp calls. The writes' own commit arms emission; the
-	// demand covers a cut read after the last acknowledgement.
-	sess1 := openSession(leader, 0x61)
-	putDoc(sess1, "a")
-	putDoc(sess1, "b")
-	afterWrite1TS := clocks[leader].Now()
+	// demand covers a cut read after the last acknowledgement. Roles are bound
+	// to the leader that admitted the demand.
+	var afterWrite1TS hlc.Timestamp
+	var applied1, term1 uint64
+	leader := onCurrentLeader(nil, func(leader int) error {
+		if err := putDocs(leader, "a", "b"); err != nil {
+			return err
+		}
+		afterWrite1TS = clocks[leader].Now()
+		st, err := cluster.owners[leader].Probe(ctx, group)
+		if err != nil {
+			return err
+		}
+		applied1 = st.Status.Applied
+		waitRF3Applied(t, ctx, cluster.owners[:], nil, group, applied1)
+		term1, err = demand(leader)
+		return err
+	})
 
-	leaderState1, err := cluster.owners[leader].Probe(ctx, group)
-	if err != nil {
-		t.Fatal(err)
+	var followers []int
+	for m := 0; m < multiGroupRF3Voters; m++ {
+		if m != leader {
+			followers = append(followers, m)
+		}
 	}
-	applied1 := leaderState1.Status.Applied
-	term1 := leaderState1.Status.Term
-	waitRF3Applied(t, ctx, cluster.owners[:], nil, group, applied1)
-	demand(leader)
+	follower1, follower2 := followers[0], followers[1]
 
 	f1TS1 := waitClosedTSAfter(follower1, afterWrite1TS)
 	_ = waitClosedTSAfter(follower2, afterWrite1TS)
@@ -865,48 +906,35 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 		demandCancel()
 	}
 
-	// Wait for a new leader among {follower1, follower2} in a higher term.
-	var newLeader, newFollower int
-	electDeadline := time.Now().Add(10 * time.Second)
-	for {
-		if time.Now().After(electDeadline) {
-			t.Fatal("timed out waiting for new leader after isolating old leader")
+	// A new leader among {follower1, follower2} in a higher term commits rows
+	// ("c", "d") and admits the demand; roles are bound to that leader.
+	isolated := map[int]bool{oldLeader: true}
+	var afterWrite2TS hlc.Timestamp
+	var applied2, term2 uint64
+	newLeader := onCurrentLeader(isolated, func(leader int) error {
+		if err := putDocs(leader, "c", "d"); err != nil {
+			return err
 		}
-		found := false
-		for _, candidate := range []int{follower1, follower2} {
-			st, err := cluster.owners[candidate].Probe(ctx, group)
-			if err == nil && st.Status.Term > term1 && st.Status.LeaderID == st.Identity.MemberID {
-				newLeader = candidate
-				if candidate == follower1 {
-					newFollower = follower2
-				} else {
-					newFollower = follower1
-				}
-				found = true
-				break
-			}
+		afterWrite2TS = clocks[leader].Now()
+		st, err := cluster.owners[leader].Probe(ctx, group)
+		if err != nil {
+			return err
 		}
-		if found {
-			break
+		applied2 = st.Status.Applied
+		if applied2 <= applied1 {
+			t.Fatalf("applied2=%d did not advance past applied1=%d", applied2, applied1)
 		}
-		time.Sleep(15 * time.Millisecond)
+		waitRF3Applied(t, ctx, cluster.owners[:], isolated, group, applied2)
+		term2, err = demand(leader)
+		return err
+	})
+	if term2 <= term1 {
+		t.Fatalf("new leader %d admitted the demand in term %d, not past term %d", newLeader, term2, term1)
 	}
-
-	sess2 := openSession(newLeader, 0x62)
-	putDoc(sess2, "c")
-	putDoc(sess2, "d")
-	afterWrite2TS := clocks[newLeader].Now()
-
-	newLeaderState, err := cluster.owners[newLeader].Probe(ctx, group)
-	if err != nil {
-		t.Fatal(err)
+	newFollower := follower1
+	if newLeader == follower1 {
+		newFollower = follower2
 	}
-	applied2 := newLeaderState.Status.Applied
-	if applied2 <= applied1 {
-		t.Fatalf("applied2=%d did not advance past applied1=%d", applied2, applied1)
-	}
-	waitRF3Applied(t, ctx, []*Owner{cluster.owners[newLeader], cluster.owners[newFollower]}, nil, group, applied2)
-	demand(newLeader)
 
 	// The new follower's closed timestamp strictly advances past both f1TS1
 	// and afterWrite2TS after the leader change.
@@ -974,7 +1002,10 @@ func TestRF3AutomaticClosedTimestampPropagationAndFailover(t *testing.T) {
 	// leader emits once more; then it serves all 4 rows locally.
 	cluster.network.heal(oldLeader)
 	waitRF3Applied(t, ctx, cluster.owners[:], nil, group, applied2)
-	demand(newLeader)
+	onCurrentLeader(nil, func(leader int) error {
+		_, err := demand(leader)
+		return err
+	})
 	healedTS := waitClosedTSAfter(oldLeader, newFollowerTS.Prev())
 	healedCall := makeFollowerCall(oldLeader, `SELECT id FROM docs ORDER BY id`, healedTS)
 	healedRes, err := remote.DoReplicatedCall(ctx, route.Replicas[oldLeader], &healedCall)
