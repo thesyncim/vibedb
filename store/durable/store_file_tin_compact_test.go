@@ -120,6 +120,29 @@ func TestTinCompactionFailureBacksOff(t *testing.T) {
 	}
 	defer snap.Close()
 	assertLayeredDurableParity(t, c, snap, "after failed compactions", false)
+
+	// Once the failure clears, a save install (a new base) lifts the
+	// backoff and later builds compact again without waiting for the
+	// corpus to double.
+	c.tinMu.Lock()
+	c.tinSidecarPath = filepath.Join(dir, filepath.Base(c.tinSidecarPath))
+	c.tinMu.Unlock()
+	installs := c.tinInstalls
+	for step := 0; step < 12; step++ {
+		mustPut(t, c, fmt.Sprintf("doc-%05d", (step*389+7)%3000), layeredDoc(step, 31))
+		_ = tinSearchKeys(t, c, "apple")
+		waitTinSidecarSaverIdle(c)
+		waitTinCompactorIdle(c)
+	}
+	c.tinMu.Lock()
+	installed := c.tinInstalls > installs
+	c.tinMu.Unlock()
+	if !installed {
+		t.Fatal("setup: no save installed after the failure cleared")
+	}
+	if st := c.Stats(); st.TinCompactions == 0 {
+		t.Fatalf("no compaction succeeded after the failure cleared (errors=%d)", st.TinCompactionErrors)
+	}
 }
 
 // Given a save waiting for the committer's root with the layered build of

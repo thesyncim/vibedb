@@ -54,10 +54,10 @@ type tinCompactor struct {
 	// written totals the scratch-base bytes compactions wrote.
 	written uint64
 	// failedRows is the compactionRows of the newest failed attempt, 0
-	// after a success. Until a build holds twice as many rows, offers are
-	// refused: a persistent failure (a full disk, say) costs a number of
-	// whole-base rewrites logarithmic in the delta's growth, not one per
-	// write.
+	// after a success or a save install (a new base). Until a build holds
+	// twice as many rows, offers are refused: a persistent failure (a full
+	// disk, say) costs a number of whole-base rewrites logarithmic in the
+	// delta's growth, not one per write.
 	failedRows int
 }
 

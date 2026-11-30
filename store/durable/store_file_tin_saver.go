@@ -195,6 +195,11 @@ func (c *Collection) installTinSidecar(save *tinSidecarSave) {
 	c.tinSidecarFile = f
 	c.tinSidecarLoaded = true
 	c.tinInstalls++
+	// A new base changes what a compaction would fold: a backoff from a
+	// failure over the old base no longer applies.
+	c.tinCompactor.mu.Lock()
+	c.tinCompactor.failedRows = 0
+	c.tinCompactor.mu.Unlock()
 	persisted.baseEpoch = tinBaseEpoch(g)
 	// A base at least this new already serving g (a compaction installed
 	// it meanwhile) stays; a save finishing after a compaction of a newer
