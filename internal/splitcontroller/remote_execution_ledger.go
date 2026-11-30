@@ -15,8 +15,9 @@ import (
 )
 
 // One bounded wave occupies the existing catalog operation row. No local
-// controller journal, growing per-wave catalog directory, or larger document
-// quota is introduced. An oversized wave fails catalog admission before RPC.
+// controller journal or growing per-wave catalog directory is introduced. The
+// row's document bound admits any wave within the execution bound next to any
+// admissible intent; a wave above the execution bound fails before RPC.
 type remoteExecutionImage struct {
 	Requests [][]byte `json:"requests"`
 }
@@ -141,7 +142,7 @@ func buildRemoteExecution(plan *Plan, observed Observation, action Action, revis
 		requests[index] = request
 	}
 	raw, err := appendCanonicalVibeJSON(nil, &image)
-	if err != nil || len(raw) > gateway.MaxReplicatedOperationBytes {
+	if err != nil || len(raw) > gateway.MaxReplicatedOperationExecutionBytes {
 		return nil, nil, errors.Join(ErrRemoteExecution, err)
 	}
 	return requests, raw, nil

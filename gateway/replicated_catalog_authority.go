@@ -27,8 +27,21 @@ var (
 )
 
 const (
-	MaxReplicatedOperationBytes          = 64 << 10
-	maxReplicatedOperationIntentBytes    = 40 << 10
+	// An operation row carries two opaque byte fields, its immutable plan
+	// intent and the current remote-execution wave, both base64 in the
+	// canonical payload. The document bound is derived from their bounds, so
+	// a record whose intent and wave are each admissible always fits; a
+	// bound chosen beside them would strand an admitted operation at the
+	// first wave that, with its intent, exceeds it.
+	maxReplicatedOperationIntentBytes = 40 << 10
+	// MaxReplicatedOperationExecutionBytes bounds one remote-execution wave.
+	MaxReplicatedOperationExecutionBytes = 64 << 10
+	// replicatedOperationScalarBytes covers the envelope, identifier, member
+	// names, the proof and intent digest, and every scalar at its widest.
+	replicatedOperationScalarBytes = 1 << 10
+	MaxReplicatedOperationBytes    = replicatedOperationScalarBytes +
+		(maxReplicatedOperationIntentBytes+2)/3*4 +
+		(MaxReplicatedOperationExecutionBytes+2)/3*4
 	maxReplicatedOperations              = 64
 	maxReplicatedOperationDirectoryBytes = 16 << 10
 	maxReplicatedCatalogHeadWitnessBytes = 512
@@ -1040,7 +1053,7 @@ func validReplicatedOperationExecution(record ReplicatedOperationRecord) bool {
 	if len(record.Execution) == 0 {
 		return record.ExecutionRevision == 0 && !record.ExecutionSettled
 	}
-	return record.Kind == ReplicatedOperationSplit && len(record.Execution) <= MaxReplicatedOperationBytes &&
+	return record.Kind == ReplicatedOperationSplit && len(record.Execution) <= MaxReplicatedOperationExecutionBytes &&
 		record.ExecutionRevision != 0 && record.ExecutionRevision <= record.Revision &&
 		record.State == ReplicatedOperationRunning
 }

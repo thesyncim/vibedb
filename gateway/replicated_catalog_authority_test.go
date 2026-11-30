@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +24,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
+	vibejson "github.com/thesyncim/vibejson"
 )
 
 type catalogAuthorityClient struct {
@@ -2628,9 +2630,30 @@ func TestReplicatedOperationRetainsExactPendingExecutionWithinOriginalBound(t *t
 		t.Fatalf("settled wave prevented a later exact invocation: %v", err)
 	}
 	tooLarge := changed
-	tooLarge.Execution = make([]byte, MaxReplicatedOperationBytes)
+	tooLarge.Execution = make([]byte, MaxReplicatedOperationExecutionBytes+1)
 	if _, err := appendReplicatedOperation(nil, tooLarge); err == nil {
-		t.Fatal("action execution silently expanded the catalog document ceiling")
+		t.Fatal("a wave above the execution bound was encoded")
+	}
+	// The document bound is derived from its parts: the widest intent beside
+	// the widest wave, with every scalar at its maximum, still encodes, and
+	// the scalar allowance is not a second hidden payload budget.
+	widest := changed
+	widest.Revision, widest.ExecutionRevision, widest.CatalogGeneration = math.MaxUint64, math.MaxUint64, math.MaxUint64
+	for index := range widest.Cursor {
+		widest.Cursor[index] = math.MaxUint64
+	}
+	widest.Intent = widestCanonicalIntent(t, maxReplicatedOperationIntentBytes)
+	widest.IntentDigest = sha256.Sum256(widest.Intent)
+	widest.Execution = bytes.Repeat([]byte{0xff}, MaxReplicatedOperationExecutionBytes)
+	encoded, err := appendReplicatedOperation(nil, widest)
+	if err != nil {
+		t.Fatalf("widest admissible intent and wave do not fit one operation row: %v", err)
+	}
+	if slack := MaxReplicatedOperationBytes - len(encoded); slack < 0 || slack > replicatedOperationScalarBytes {
+		t.Fatalf("operation document bound slack=%d bytes", slack)
+	}
+	if reopened, err := openReplicatedOperation(encoded); err != nil || !bytes.Equal(reopened.Execution, widest.Execution) {
+		t.Fatalf("widest operation row did not reopen: %v", err)
 	}
 	for _, mutate := range []func(*ReplicatedOperationRecord){
 		func(r *ReplicatedOperationRecord) { r.ExecutionRevision = 0 },
@@ -3083,4 +3106,16 @@ func BenchmarkReplicatedCatalogCutOnceParallel(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// widestCanonicalIntent returns a canonical JSON intent of exactly size bytes.
+func widestCanonicalIntent(t testing.TB, size int) []byte {
+	t.Helper()
+	const frame = len(`{"k":""}`)
+	intent := append(append([]byte(`{"k":"`), bytes.Repeat([]byte{'x'}, size-frame)...), `"}`...)
+	canonical, err := vibejson.AppendCanonicalize(nil, intent)
+	if err != nil || !bytes.Equal(canonical, intent) || len(intent) != size {
+		t.Fatalf("intent fixture is not canonical: %v", err)
+	}
+	return intent
 }
