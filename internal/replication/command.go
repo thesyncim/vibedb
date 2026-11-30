@@ -301,7 +301,7 @@ func (v CommandView) OpenExecutionPin() (executionpin.Command, error) {
 	if v.kind != CommandExecutionPin || len(v.executionPinBytes) != executionpin.CommandBytes {
 		return executionpin.Command{}, ErrEnvelopeSemantic
 	}
-	return executionpin.OpenCommand(v.executionPinBytes)
+	return openExecutionPinCommand(v.executionPinBytes)
 }
 
 func (v CommandView) SplitCaptureActivationBytes() []byte {
@@ -1012,7 +1012,7 @@ func validateCommandHeader(command Command) error {
 			len(command.ExecutionPin) != executionpin.CommandBytes {
 			return semantic("execution-pin command payload or authority")
 		}
-		if _, err := executionpin.OpenCommand(command.ExecutionPin); err != nil {
+		if _, err := openExecutionPinCommand(command.ExecutionPin); err != nil {
 			return semantic("execution-pin command")
 		}
 	case CommandSplitCaptureActivate:
@@ -1780,7 +1780,7 @@ func OpenCommand(src []byte) (CommandView, error) {
 		if len(payload) != executionpin.CommandBytes {
 			return CommandView{}, semantic("execution-pin body length")
 		}
-		if _, err := executionpin.OpenCommand(payload); err != nil {
+		if _, err := openExecutionPinCommand(payload); err != nil {
 			return CommandView{}, semantic("execution-pin command")
 		}
 		view.executionPinBytes = payload

@@ -2,7 +2,9 @@ package executionpin
 
 import "bytes"
 
-const CompletionBytes = 888
+// CompletionBytes is a 16-byte header, the acquire, lease, and terminal
+// certificate slots, and a 32-byte checksum.
+const CompletionBytes = 16 + AcquireCertificateBytes + LeaseCertificateBytes + TerminalCertificateBytes + 32
 
 var (
 	completionMagic          = [8]byte{'V', 'E', 'L', 'C', 'P', 'L', 0, 0}

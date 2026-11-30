@@ -61,9 +61,9 @@ func TestExecutionPinActiveIndexSurvivesDurableReopen(t *testing.T) {
 			if err != nil || !found || got != record {
 				t.Fatalf("reopened pin %d: found=%t err=%v", index, found, err)
 			}
-			active, err := store.machine.ScanActiveExecutionPins(record.Binding.LedgerHomeGroup, executionpin.PinID{}, 2)
-			if err != nil || len(active) != 1 || active[0] != record {
-				t.Fatalf("reopened active scope %d: rows=%d err=%v", index, len(active), err)
+			active, err := store.machine.ScanActiveExecutionPins(record.Binding.LedgerHomeGroup, executionpin.PinID{}, 2, 1)
+			if err != nil || len(active.Records) != 1 || active.Records[0] != record {
+				t.Fatalf("reopened active scope %d: rows=%d err=%v", index, len(active.Records), err)
 			}
 			outer, proof := openExecutionPinProof(t, store.machine, commands[index])
 			if outer.ResultCode != ResultApplied || proof.Acquire.PinID != record.PinID {

@@ -104,7 +104,7 @@ func TestBuildDurableRequestLogicalProgramDerivesCompleteAggregateContract(t *te
 		t.Fatalf("incomplete derived contract: %+v", contract)
 	}
 	binding := executionpin.Binding{
-		RequestKeyDigest:          executionpin.Digest(program.KeyDigest),
+		RequestKey:                mustExecutionPinRequestKey(t, build.Key.RequestKey),
 		RequestDigest:             executionpin.Digest(program.RequestDigest),
 		CatalogGeneration:         program.Identity.CatalogGeneration,
 		SchemaManifestDigest:      executionpin.Digest(contract.SchemaManifestDigest),

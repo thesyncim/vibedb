@@ -58,8 +58,11 @@ func ValidateReleasePair(
 		completion.Terminal.ControllerEpoch != command.ExpectedControllerEpoch ||
 		completion.Terminal.ExpectedLeaseAppliedThrough != command.ExpectedLeaseAppliedThrough ||
 		completion.Terminal.AuthorityDigest != expectedAuthority ||
-		completion.Terminal.PrepareTerminalDigest != command.PrepareTerminalDigest ||
-		completion.Terminal.RequestKeyDigest != command.Binding.RequestKeyDigest {
+		completion.Terminal.PrepareTerminalDigest != command.PrepareTerminalDigest {
+		return ErrCorrupt
+	}
+	bindingDigest, err := BindingDigest(command.Binding)
+	if err != nil || completion.Terminal.BindingDigest != bindingDigest {
 		return ErrCorrupt
 	}
 	acquireDigest, err := AcquireCertificateDigest(completion.Acquire)

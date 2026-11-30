@@ -165,8 +165,8 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			if err != nil {
 				t.Fatal("machine reopen", err)
 			}
-			active, err := reopened.ScanActiveExecutionPins(pin.Binding.LedgerHomeGroup, executionpin.PinID{}, 1)
-			if err != nil || len(active) != 0 {
+			active, err := reopened.ScanActiveExecutionPins(pin.Binding.LedgerHomeGroup, executionpin.PinID{}, 1, 1)
+			if err != nil || len(active.Records) != 0 {
 				t.Fatal("released pin reappeared in active index after reopen", err)
 			}
 			beforeRetry := reopened.state

@@ -10,8 +10,8 @@ const (
 	MaxRouteGatePinCompletionBytes = 1185
 	// Atomic ledger release stores only the fixed pin command and proof;
 	// neither carries a separate replication/session envelope.
-	MaxExecutionPinCommandBytes    = 436
-	MaxExecutionPinCompletionBytes = 888
+	MaxExecutionPinCommandBytes    = 493
+	MaxExecutionPinCompletionBytes = 945
 	routePinHeaderBytes            = 416
 	MaxRoutePinRecordBytes         = routePinHeaderBytes + MaxRouteGatePinCommandBytes + MaxRouteGatePinCompletionBytes + checksumBytes
 )

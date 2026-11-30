@@ -128,7 +128,7 @@ func FrontendContinuationScopeForReplicatedRequestWithProtocol(
 			return serviceauthz.FrontendContinuationScopeRecord{}, false
 		}
 		scope.Action, scope.Operation = serviceauthz.FrontendActionGatewayExecutionPin, serviceauthz.ServiceOperationExecutionPin
-	case ReplicatedTransactionRead:
+	case ReplicatedTransactionRead, ReplicatedExecutionPinScan:
 		if request.Capability != serviceauthz.CapabilityTransactionRecovery {
 			return serviceauthz.FrontendContinuationScopeRecord{}, false
 		}
@@ -178,7 +178,8 @@ func replicatedRequestRequiresServiceScope(request *ReplicatedRequest) bool {
 		return false
 	}
 	switch request.Operation {
-	case ReplicatedRequestLedgerRead, ReplicatedExecutionPinRead, ReplicatedTransactionRead, ReplicatedRouteSettlement:
+	case ReplicatedRequestLedgerRead, ReplicatedExecutionPinRead, ReplicatedTransactionRead, ReplicatedRouteSettlement,
+		ReplicatedExecutionPinScan:
 		return true
 	case ReplicatedMembership:
 		// Membership proposals are cluster-topology control, not tenant/frontend

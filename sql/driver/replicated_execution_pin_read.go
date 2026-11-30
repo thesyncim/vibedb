@@ -25,3 +25,25 @@ func (a *ReplicatedApply) ExecutionPinRead(
 	}
 	return a.machine.ExecutionPinRead(pin, minimumApplied)
 }
+
+// ScanActiveExecutionPins exposes one bounded page of the active pin index
+// under the same apply and activation fences as ExecutionPinRead.
+func (a *ReplicatedApply) ScanActiveExecutionPins(
+	group executionpin.ID,
+	after executionpin.PinID,
+	limit int,
+	minimumApplied uint64,
+) (replicatedstate.ExecutionPinScanResult, error) {
+	if a == nil || a.database == nil {
+		return replicatedstate.ExecutionPinScanResult{}, ErrReplicatedApplyClosed
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return replicatedstate.ExecutionPinScanResult{}, err
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return replicatedstate.ExecutionPinScanResult{}, err
+	}
+	return a.machine.ScanActiveExecutionPins(group, after, limit, minimumApplied)
+}

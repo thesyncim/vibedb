@@ -63,7 +63,13 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   drains; route-pin rows in the ledger make every step resumable.
 - **Execution pins:** Logical leases measured in catalog applied indexes (no
   wall-clock dependency); takeover requires catalog progress strictly past the
-  prior lease fence.
+  prior lease fence. A pin's binding carries its request's full 89-byte
+  canonical `RequestKey` (replication admission rejects a key that does not
+  decode), so an active pin is enough to rebuild the ledger key and read the
+  request's head. The ledger-home group keeps an index of active pins; a
+  leader-only, ReadIndex-fenced scan under the transaction-recovery capability
+  pages it by PinID (at most 256 records per call, resumable from the last
+  PinID). No gateway component consumes the scan yet.
 
 ### Stalled requests
 
@@ -100,5 +106,6 @@ client idempotency.
 
 - Ledger & apply: [internal/requestledger/types.go](../../internal/requestledger/types.go), [internal/replicatedstate/request_ledger_apply.go](../../internal/replicatedstate/request_ledger_apply.go)
 - Service, gates & pins: [gateway/replicated_request_service.go](../../gateway/replicated_request_service.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [internal/routegate/machine.go](../../internal/routegate/machine.go), [internal/executionpin/transition.go](../../internal/executionpin/transition.go)
+- Active-pin scan: [internal/replicatedstate/execution_pin_read.go](../../internal/replicatedstate/execution_pin_read.go), [shardservice/replicated_execution_pin_scan.go](../../shardservice/replicated_execution_pin_scan.go), [gateway/replicated_native.go](../../gateway/replicated_native.go)
 - Direct lane & pgwire outbox: [gateway/replicated_direct_mutation.go](../../gateway/replicated_direct_mutation.go), [internal/gatewayruntime/pgwire_write.go](../../internal/gatewayruntime/pgwire_write.go)
 - Chaos gates: [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml), [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml)

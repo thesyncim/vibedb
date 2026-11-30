@@ -78,3 +78,42 @@ func TestReplicatedExecutionPinReadUsesPublicationAndActivationFences(t *testing
 		t.Fatalf("closed owner read=%+v/%v", got, err)
 	}
 }
+
+func TestReplicatedExecutionPinScanUsesPublicationAndActivationFences(t *testing.T) {
+	for _, apply := range []*ReplicatedApply{nil, {}} {
+		if _, err := apply.ScanActiveExecutionPins(executionpin.ID{1}, executionpin.PinID{}, 1, 1); !errors.Is(err, ErrReplicatedApplyClosed) {
+			t.Fatalf("absent owner scan err=%v", err)
+		}
+	}
+	_, database, base := bindReplicatedApplyTestRoot(t, "execution-pin-scan")
+	defer database.Close()
+	apply, _, err := database.OpenReplicatedApply(base, testReplicatedApplyBootstrap(), testReplicatedApplyOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer apply.Close()
+	group := executionpin.ID{1}
+	if _, err = apply.ScanActiveExecutionPins(group, executionpin.PinID{}, 1, 1); !errors.Is(err, replicatedstate.ErrWrongBinding) {
+		t.Fatalf("uninitialized owner scan err=%v", err)
+	}
+	if _, err = apply.InstallSnapshot(testReplicatedApplyBootstrap()); err != nil {
+		t.Fatal(err)
+	}
+	page, err := apply.ScanActiveExecutionPins(group, executionpin.PinID{}, 1, 1)
+	if err != nil || len(page.Records) != 0 || page.Next != (executionpin.PinID{}) || page.Fence.Applied == 0 {
+		t.Fatalf("empty scan=%+v/%v", page, err)
+	}
+	if _, err = apply.ScanActiveExecutionPins(group, executionpin.PinID{}, 1, 2); !errors.Is(err, replicatedstate.ErrReadBehind) {
+		t.Fatalf("scan above applied err=%v", err)
+	}
+	apply.activationBasePending[0] = 1
+	if _, err = apply.ScanActiveExecutionPins(group, executionpin.PinID{}, 1, 1); err == nil {
+		t.Fatal("scan crossed an uninstalled activation base")
+	}
+	apply.activationBasePending = [32]byte{}
+	apply.walBaseState = walBaseSelectActive
+	if _, err = apply.ScanActiveExecutionPins(group, executionpin.PinID{}, 1, 1); !errors.Is(err, ErrReplicatedApplyBusy) {
+		t.Fatalf("WAL selection scan err=%v", err)
+	}
+	apply.walBaseState = walBaseIdle
+}
