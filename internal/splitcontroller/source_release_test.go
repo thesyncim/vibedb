@@ -557,26 +557,6 @@ func (o *e2eCaptureObserver) cutAt(applied uint64) (SourceRelease, bool) {
 	return release, found
 }
 
-func (o *e2eCaptureObserver) RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error) {
-	o.shard.applyMu.RLock()
-	defer o.shard.applyMu.RUnlock()
-	cut, err := o.shard.machine.Snapshot()
-	if err == nil {
-		err = o.record(cut)
-	}
-	return cut, err
-}
-
-func (o *e2eCaptureObserver) RangeSplitCaptureHeadAt(state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor) (uint64, error) {
-	o.shard.applyMu.RLock()
-	defer o.shard.applyMu.RUnlock()
-	capture, ok := o.shard.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
-	if !ok || capture == nil {
-		return 0, rangesplit.ErrSourceCapture
-	}
-	return e2eCaptureHeadAt(capture, state, ancestor)
-}
-
 func (o *e2eCaptureObserver) RangeSplitSourceCut(ancestor *rangesplit.SourceCaptureDescriptor) (*replicatedstate.ReadSnapshot, uint64, error) {
 	o.shard.applyMu.RLock()
 	defer o.shard.applyMu.RUnlock()

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
@@ -124,7 +125,7 @@ func (p *Plan) retainedSourceStep(observed Observation) (retainedStep, error) {
 		certificate, [sha256.Size]byte(p.operation), *observed.Prune,
 	) == nil
 	if release.CaptureActive {
-		if complete && p.sourceStateAfterPublication(observed.SourceState, certificate, observed.Prune) {
+		if complete && p.sourceStateAtPruneCut(observed.SourceState, certificate, *observed.Prune) {
 			return retainedStepRetire, nil
 		}
 		return retainedStepPrune, nil
@@ -138,4 +139,35 @@ func (p *Plan) retainedSourceStep(observed Observation) (retainedStep, error) {
 		return retainedStepSettle, nil
 	}
 	return retainedStepDone, nil
+}
+
+// sourceStateAtPruneCut reports whether the source still stands at the prune
+// cursor's cut: the retained binding of this cutover, and only non-data
+// entries (a leader's empty entry, a membership change) after the cut. A data
+// entry after the cut is left to the pruner, which audits it first.
+func (p *Plan) sourceStateAtPruneCut(
+	state replicatedstate.State,
+	certificate rangesplit.CutoverCertificate,
+	prune rangesplit.RetainedPruneCursor,
+) bool {
+	return prune.SourceCoordinates() == certificate.SourceCoordinates() &&
+		state.Binding.OwnedRange == p.children[p.retained].Range &&
+		cutHolds(state, prune.SourceCut(), prune.SourceCoordinates())
+}
+
+// sourceStateAheadOfCutover reports that the published retained source applied
+// entries after the cutover cut before any prune cursor exists. Like a source
+// ahead of its prune cursor, it is pruned from the capture suffix: the pruner
+// audits each entry after the cut before it deletes anything.
+func (p *Plan) sourceStateAheadOfCutover(
+	state replicatedstate.State,
+	certificate rangesplit.CutoverCertificate,
+) bool {
+	cut, coordinates := certificate.SourceCut(), certificate.SourceCoordinates()
+	return state.Applied > cut.Applied &&
+		state.Binding.OwnershipEpoch == coordinates.OwnershipEpoch &&
+		state.Binding.RoutingVersion == coordinates.RoutingVersion &&
+		state.Binding.RouteGeneration == coordinates.RouteGeneration &&
+		state.Binding.OwnedRange == p.children[p.retained].Range &&
+		state.SnapshotBaseDigest == cut.BaseDigest
 }

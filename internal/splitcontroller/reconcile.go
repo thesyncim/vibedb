@@ -728,7 +728,8 @@ func Reconcile(plan *Plan, observed Observation) (Action, error) {
 		}
 		if step == retainedStepPrune {
 			if observed.Prune != nil &&
-				plan.sourceStateAheadOfPrune(observed.SourceState, certificate, *observed.Prune) {
+				plan.sourceStateAheadOfPrune(observed.SourceState, certificate, *observed.Prune) ||
+				observed.Prune == nil && plan.sourceStateAheadOfCutover(observed.SourceState, certificate) {
 				captureHead, captureOK := observationCaptureHead(observed)
 				if !captureOK || captureHead != observed.SourceState.Applied {
 					return Action{}, ErrTopologyConflict

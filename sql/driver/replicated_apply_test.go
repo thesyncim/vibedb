@@ -3070,16 +3070,15 @@ func TestReplicatedApplyCaptureTargetCommitsAndRecoversWithCheckpointGroup(t *te
 	if err != nil || recovered.Head() != 3 {
 		t.Fatalf("recovered capture head=%d err=%v", recovered.Head(), err)
 	}
-	cut, err := reopenedClaim.RangeSplitSnapshot()
-	if err != nil {
-		t.Fatal(err)
+	// The cut and the live capture head are read together at one applied
+	// index; a lagging controller descriptor recovers the exact live head.
+	sourceCut, head, err := reopenedClaim.RangeSplitSourceCut(&ancestor)
+	if err != nil || head != 3 || sourceCut.State().Applied != head {
+		t.Fatalf("coherent source cut head=%d err=%v", head, err)
 	}
-	state := cut.State()
-	if err := cut.Close(); err != nil {
+	state := sourceCut.State()
+	if err := sourceCut.Close(); err != nil {
 		t.Fatal(err)
-	}
-	if head, err := reopenedClaim.RangeSplitCaptureHeadAt(state, ancestor); err != nil || head != 3 {
-		t.Fatalf("lagging controller descriptor did not recover the exact live head: head=%d err=%v", head, err)
 	}
 	for _, mutate := range []func(*replicatedstate.State){
 		func(s *replicatedstate.State) { s.Applied-- },
@@ -3088,17 +3087,9 @@ func TestReplicatedApplyCaptureTargetCommitsAndRecoversWithCheckpointGroup(t *te
 	} {
 		forged := state
 		mutate(&forged)
-		if _, err := reopenedClaim.RangeSplitCaptureHeadAt(forged, ancestor); err == nil {
+		if _, err := rangeSplitCaptureHeadAtLocked(recovered, forged, ancestor); err == nil {
 			t.Fatal("mixed source/capture cut was accepted")
 		}
-	}
-	// The cut and the live capture head are read together at one applied index.
-	sourceCut, head, err := reopenedClaim.RangeSplitSourceCut(&ancestor)
-	if err != nil || head != 3 || sourceCut.State().Applied != head {
-		t.Fatalf("coherent source cut head=%d err=%v", head, err)
-	}
-	if err := sourceCut.Close(); err != nil {
-		t.Fatal(err)
 	}
 	if sourceCut, head, err = reopenedClaim.RangeSplitSourceCut(nil); err != nil || head != 0 {
 		t.Fatalf("source cut without a descriptor head=%d err=%v", head, err)
@@ -3115,9 +3106,6 @@ func TestReplicatedApplyCaptureTargetCommitsAndRecoversWithCheckpointGroup(t *te
 		t.Fatal(err)
 	}
 	ancestor.Head.EntryDigest[0]++
-	if _, err := reopenedClaim.RangeSplitCaptureHeadAt(state, ancestor); err == nil {
-		t.Fatal("forged controller descriptor was accepted")
-	}
 	if _, _, err := reopenedClaim.RangeSplitSourceCut(&ancestor); err == nil {
 		t.Fatal("forged controller descriptor was accepted with a source cut")
 	}

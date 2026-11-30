@@ -1714,25 +1714,6 @@ func (a *ReplicatedApply) CheckpointAppliedIndex() uint64 {
 	return a.machine.CheckpointAppliedIndex()
 }
 
-// RangeSplitCaptureHeadAt proves a retained descriptor is an ancestor of the
-// exact observed source publication. Controller files can lag committed Raft
-// entries (including the terminal seal); they are not the live capture head.
-func (a *ReplicatedApply) RangeSplitCaptureHeadAt(state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor) (uint64, error) {
-	if a == nil || a.database == nil {
-		return 0, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return 0, err
-	}
-	capture, ok := a.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
-	if !ok || capture == nil {
-		return 0, rangesplit.ErrSourceCapture
-	}
-	return rangeSplitCaptureHeadAtLocked(capture, state, ancestor)
-}
-
 // RangeSplitSourceCut returns one coherent apply cut. When ancestor names the
 // plan of the split capture attached at that cut, it also returns the capture
 // head proven at exactly that cut. Apply holds the database write lock, so the
@@ -1768,6 +1749,10 @@ func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *rangesplit.SourceCapture
 	return cut, head, nil
 }
 
+// rangeSplitCaptureHeadAtLocked proves a retained descriptor is an ancestor of
+// the exact observed source publication. Controller files can lag committed
+// Raft entries (including the terminal seal); they are not the live capture
+// head.
 func rangeSplitCaptureHeadAtLocked(
 	capture *rangesplit.SourceCapture, state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor,
 ) (uint64, error) {
