@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -84,6 +85,41 @@ func TestTinBaseOrderFollowsGenerationNotInstallOrder(t *testing.T) {
 	if l == nil || l.Base() != newerBase.readers["body_tin"] {
 		t.Fatalf("generation %d derived from base epoch %d, want the generation %d base", latest.generation, latest.baseEpoch, newer.generation)
 	}
+}
+
+// Given compactions that always fail, when writes keep growing the delta,
+// then offers back off until the build doubles instead of rewriting a base
+// per write, the builds stay correct, and Stats reports the failures.
+func TestTinCompactionFailureBacksOff(t *testing.T) {
+	setTinCompactRows(t, 300)
+	dir := t.TempDir()
+	_, c := openReopenedLayeredFixture(t, dir, 3000)
+	_ = tinSearchKeys(t, c, "apple")
+	c.tinMu.Lock()
+	c.tinSidecarPath = filepath.Join(dir, "missing", "docs.tin")
+	c.tinMu.Unlock()
+	const steps = 12
+	for step := 0; step < steps; step++ {
+		mustPut(t, c, fmt.Sprintf("doc-%05d", (step*263)%3000), layeredDoc(step, 23))
+		_ = tinSearchKeys(t, c, "apple")
+		waitTinCompactorIdle(c)
+	}
+	runs, errs, err := c.tinCompactStats()
+	if errs == 0 || errs != runs || err == nil {
+		t.Fatalf("setup: runs=%d errs=%d err=%v, want every attempt failed", runs, errs, err)
+	}
+	if runs > 4 {
+		t.Fatalf("%d failing compactions over %d writes, want at most 4", runs, steps)
+	}
+	if st := c.Stats(); st.TinCompactionErrors != errs || st.TinCompactions != 0 {
+		t.Fatalf("Stats compactions=%d errors=%d, want 0/%d", st.TinCompactions, st.TinCompactionErrors, errs)
+	}
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	assertLayeredDurableParity(t, c, snap, "after failed compactions", false)
 }
 
 func (c *Collection) tinCompactionsLocked() uint64 {

@@ -970,6 +970,20 @@ func (b *tinSnapshotBuild) needsCompaction() bool {
 	return false
 }
 
+// compactionRows is the resident row count a compaction of b would fold:
+// a heap build's live rows, or the largest delta plus dead rows of its
+// layered indexes.
+func (b *tinSnapshotBuild) compactionRows() int {
+	if !b.diskBacked() {
+		return b.liveRows
+	}
+	rows := 0
+	for _, l := range b.layers {
+		rows = max(rows, l.DeltaDocs()+l.DeadDocs())
+	}
+	return rows
+}
+
 // applyTinDiffLayered derives a layered build over base's on-disk postings:
 // each index's view derives from base's (or wraps base's sidecar reader),
 // all sharing one copy-on-write tombstone set. A vanished key, and every

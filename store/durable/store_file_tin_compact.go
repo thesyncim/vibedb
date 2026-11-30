@@ -53,6 +53,12 @@ type tinCompactor struct {
 	err  error
 	// written totals the scratch-base bytes compactions wrote.
 	written uint64
+	// failedRows is the compactionRows of the newest failed attempt, 0
+	// after a success. Until a build holds twice as many rows, offers are
+	// refused: a persistent failure (a full disk, say) costs a number of
+	// whole-base rewrites logarithmic in the delta's growth, not one per
+	// write.
+	failedRows int
 }
 
 // tinCompactInfix names scratch bases: `<primary>.tin.compact-<random>`.
@@ -84,6 +90,9 @@ func (c *Collection) offerTinCompaction(build *tinSnapshotBuild) {
 	if s.closed {
 		return
 	}
+	if s.failedRows > 0 && build.compactionRows() < 2*s.failedRows {
+		return
+	}
 	if s.pending == nil || build.generation >= s.pending.generation {
 		s.pending = build
 	}
@@ -110,6 +119,9 @@ func (c *Collection) runTinCompactor(sidecar string) {
 		if err != nil {
 			s.errs++
 			s.err = err
+			s.failedRows = max(1, build.compactionRows())
+		} else {
+			s.failedRows = 0
 		}
 	}
 	s.pending = nil

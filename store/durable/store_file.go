@@ -1044,4 +1044,9 @@ type Stats struct {
 	// here like hole punching rather than as a persistence failure.
 	TinSidecarSaves      uint64
 	TinSidecarSaveErrors uint64
+	// TinCompactions/Errors count completed and failed background
+	// compactions of full-text builds onto scratch bases, reported the
+	// same way: a failure leaves the build it would have folded in service.
+	TinCompactions      uint64
+	TinCompactionErrors uint64
 }
