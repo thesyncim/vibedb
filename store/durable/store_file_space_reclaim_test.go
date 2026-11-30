@@ -1526,10 +1526,7 @@ func TestInlineSpaceReclaimSingleCommitTailTrimCrashSafety(t *testing.T) {
 	opts.ResidentBytes = 8 << 20
 	opts.BufferCount = 1024
 	opts.MaxRetiredExtents = 1024
-	c, err := Create(f, opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+	c, recorder := createRecordedStore(t, f, opts)
 	defer c.Close()
 
 	// Insert enough keys with 8 KiB payloads to exceed 512 KiB, then delete
@@ -1591,40 +1588,22 @@ func TestInlineSpaceReclaimSingleCommitTailTrimCrashSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	beforeState := c.state.Load()
-	beforeFileEnd := beforeState.fileEnd
-	oldGen := beforeState.root.Generation
-	before, readErr := os.ReadFile(path)
-	if readErr != nil {
-		c.writer.Unlock()
-		t.Fatal(readErr)
-	}
-	if err := c.advanceFreeReclaimRootLocked(); err != nil {
-		c.writer.Unlock()
-		t.Fatalf("tail-trim commit: %v", err)
-	}
-	afterState := c.state.Load()
-	afterFileEnd := afterState.fileEnd
-	newGen := afterState.root.Generation
-	c.writer.Unlock()
-
-	if newGen != oldGen+1 {
-		t.Fatalf("expected single commit: oldGen=%d newGen=%d", oldGen, newGen)
+	beforeFileEnd := c.state.Load().fileEnd
+	commits := recorder.capture(t, c, func() {
+		defer c.writer.Unlock()
+		if err := c.advanceFreeReclaimRootLocked(); err != nil {
+			t.Fatalf("tail-trim commit: %v", err)
+		}
+	})
+	afterFileEnd := c.state.Load().fileEnd
+	if len(commits) != 1 {
+		t.Fatalf("tail-trim advance issued %d device commits, want 1", len(commits))
 	}
 	if afterFileEnd >= beforeFileEnd {
 		t.Fatalf("expected TrimTailFreeExtent to lower fileEnd: before=%d after=%d", beforeFileEnd, afterFileEnd)
 	}
-	after, readErr := os.ReadFile(path)
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	torn := tearCommitAtEveryWritePoint(
-		t, opts, before, after, oldGen, newGen,
-		fmt.Sprintf("tail-trim(%d->%d)", beforeFileEnd, afterFileEnd),
-	)
-	if torn == 0 {
-		t.Fatal("expected torn images for tail-trim commit")
-	}
+	torn := tearDeviceCommits(t, opts, commits,
+		fmt.Sprintf("tail-trim(%d->%d)", beforeFileEnd, afterFileEnd))
 	t.Logf("tore %d images for single tail-trim commit (fileEnd %d -> %d)", torn, beforeFileEnd, afterFileEnd)
 }
 

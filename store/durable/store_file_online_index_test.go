@@ -939,10 +939,7 @@ func TestOnlineCreateIndexFreeSetFoldAfterLoad(t *testing.T) {
 		options.Durability = DurabilityAsyncVisible
 		options.ResidentBytes = 16 << 20
 		options.MaxBatchDocuments = 1
-		collection, err := Create(file, options)
-		if err != nil {
-			t.Fatal(err)
-		}
+		collection, recorder := createRecordedStore(t, file, options)
 		defer func() {
 			if closeErr := collection.Close(); closeErr != nil {
 				t.Fatalf("Close: %v", closeErr)
@@ -968,32 +965,25 @@ func TestOnlineCreateIndexFreeSetFoldAfterLoad(t *testing.T) {
 			t.Fatal(err)
 		}
 		oldGen := collection.Generation()
-		before, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		collection.writer.Lock()
-		collection.freeFoldRequired = true
-		collection.writer.Unlock()
-		if _, err := collection.CreateIndex(store.IndexDefinition{
-			Name: "idx_b", Paths: []string{"/b"},
-		}); err != nil {
-			t.Fatalf("CreateIndex(idx_b) during forced fold: %v", err)
-		}
-		newGen := collection.Generation()
-		if newGen != oldGen+1 {
-			t.Fatalf("expected single commit: oldGen=%d newGen=%d", oldGen, newGen)
-		}
-		after, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		torn := tearCommitAtEveryWritePoint(
-			t, options, before, after, oldGen, newGen, "create-index-fold",
-		)
-		if torn == 0 {
-			t.Fatal("expected torn images for CreateIndex fold commit")
-		}
+		commits := recorder.capture(t, collection, func() {
+			collection.writer.Lock()
+			collection.freeFoldRequired = true
+			collection.writer.Unlock()
+			if _, err := collection.CreateIndex(store.IndexDefinition{
+				Name: "idx_b", Paths: []string{"/b"},
+			}); err != nil {
+				t.Fatalf("CreateIndex(idx_b) during forced fold: %v", err)
+			}
+			if newGen := collection.Generation(); newGen != oldGen+1 {
+				t.Fatalf("expected one CreateIndex generation: oldGen=%d newGen=%d", oldGen, newGen)
+			}
+			// The async committer may not have written the CreateIndex root
+			// yet; the sweep tears device commits, so drain it first.
+			if err := collection.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		tearDeviceCommits(t, options, commits, "create-index-fold")
 	})
 
 	t.Run("multipage_catalog_fold_crash_safety", func(t *testing.T) {
@@ -1006,10 +996,7 @@ func TestOnlineCreateIndexFreeSetFoldAfterLoad(t *testing.T) {
 		options.Durability = DurabilityAsyncVisible
 		options.ResidentBytes = 16 << 20
 		options.MaxBatchDocuments = 1
-		collection, err := Create(file, options)
-		if err != nil {
-			t.Fatal(err)
-		}
+		collection, recorder := createRecordedStore(t, file, options)
 		defer func() {
 			if closeErr := collection.Close(); closeErr != nil {
 				t.Fatalf("Close: %v", closeErr)
@@ -1051,33 +1038,26 @@ func TestOnlineCreateIndexFreeSetFoldAfterLoad(t *testing.T) {
 			t.Fatal(err)
 		}
 		oldGen := collection.Generation()
-		before, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		collection.writer.Lock()
-		collection.freeFoldRequired = true
-		collection.writer.Unlock()
-		if _, err := collection.CreateIndex(store.IndexDefinition{
-			Name:  "idx_final_multipage_fold_" + suffix,
-			Paths: []string{"/v"},
-		}); err != nil {
-			t.Fatalf("CreateIndex(multipage fold): %v", err)
-		}
-		newGen := collection.Generation()
-		if newGen != oldGen+1 {
-			t.Fatalf("expected single commit: oldGen=%d newGen=%d", oldGen, newGen)
-		}
-		after, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		torn := tearCommitAtEveryWritePoint(
-			t, options, before, after, oldGen, newGen, "create-index-multipage-fold",
-		)
-		if torn == 0 {
-			t.Fatal("expected torn images for multipage CreateIndex fold commit")
-		}
+		commits := recorder.capture(t, collection, func() {
+			collection.writer.Lock()
+			collection.freeFoldRequired = true
+			collection.writer.Unlock()
+			if _, err := collection.CreateIndex(store.IndexDefinition{
+				Name:  "idx_final_multipage_fold_" + suffix,
+				Paths: []string{"/v"},
+			}); err != nil {
+				t.Fatalf("CreateIndex(multipage fold): %v", err)
+			}
+			if newGen := collection.Generation(); newGen != oldGen+1 {
+				t.Fatalf("expected one CreateIndex generation: oldGen=%d newGen=%d", oldGen, newGen)
+			}
+			// The async committer may not have written the CreateIndex root
+			// yet; the sweep tears device commits, so drain it first.
+			if err := collection.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		tearDeviceCommits(t, options, commits, "create-index-multipage-fold")
 	})
 }
 
