@@ -31,8 +31,10 @@ type LocalSourceActions struct {
 	// committed; a retry only waits for the local replica to apply it.
 	retireProposed bool
 	// retire opens the retirement proposer bound to the post-cutover source
-	// route, once the executor has observed it.
+	// route, once the executor has observed it; settle retires and releases
+	// every topology session the operation opened on the source.
 	retire func(context.Context) (SourceCaptureRetireProposer, func() error, error)
+	settle func(context.Context) error
 	read   rangesplit.SourceCaptureWorkspace
 }
 
@@ -569,25 +571,49 @@ func (a *LocalSourceActions) ExecuteCertifyCutover(
 const defaultCaptureReclaimBatchLimit = 64
 
 // BindCaptureRetire records how to open the retirement proposer for this
-// operation. The composite executor binds it once it has observed the
-// post-cutover source route; terminal retirement uses it.
+// operation and how to settle its source topology sessions. The composite
+// executor binds both once it has observed the post-cutover source route;
+// terminal retirement uses them.
 func (a *LocalSourceActions) BindCaptureRetire(
 	open func(context.Context) (SourceCaptureRetireProposer, func() error, error),
+	settle func(context.Context) error,
 ) {
-	if a == nil || open == nil {
+	if a == nil || open == nil || settle == nil {
 		return
 	}
 	a.mu.Lock()
-	a.retire = open
+	a.retire, a.settle = open, settle
 	a.mu.Unlock()
 }
 
 // retireAndReclaimCapture drives ExecuteRetireAndReclaimCapture to completion
-// with the bound proposer, opening it only when a proposal is still needed.
+// with the bound proposer, opening it only when a proposal is still needed,
+// and then settles the operation's source topology sessions. The sessions
+// settle last: the retirement is proposed through the retained-prune session,
+// and nothing of the operation uses a source session after it. The source
+// cannot be sealed by another split while any of them remains, so terminal
+// retirement fails (and is retried) until they are released.
 func (a *LocalSourceActions) retireAndReclaimCapture(ctx context.Context, plan *Plan) error {
 	a.mu.Lock()
-	open := a.retire
+	open, settle := a.retire, a.settle
 	a.mu.Unlock()
+	if err := a.retireAndReclaimCaptureOnly(ctx, plan, open); err != nil {
+		return err
+	}
+	if settle == nil {
+		// No executor on this process observed the post-cutover route.
+		return nil
+	}
+	if err := settle(ctx); err != nil && !errors.Is(err, ErrCaptureRetireUnavailable) {
+		return err
+	}
+	return nil
+}
+
+func (a *LocalSourceActions) retireAndReclaimCaptureOnly(
+	ctx context.Context, plan *Plan,
+	open func(context.Context) (SourceCaptureRetireProposer, func() error, error),
+) error {
 	var proposer SourceCaptureRetireProposer
 	release := func() error { return nil }
 	defer func() { _ = release() }()

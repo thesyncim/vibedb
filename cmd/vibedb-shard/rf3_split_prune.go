@@ -50,6 +50,55 @@ func (factory *rf3RetainedPruneFactory) RetireSourceCaptureActivationSession(ctx
 	if err != nil || !found || activation.Command.Operation != [32]byte(plan.OperationID()) {
 		return errors.Join(err, splitcontroller.ErrSourceCaptureActivation)
 	}
+	if err := cut.Close(); err != nil {
+		return err
+	}
+	return factory.settleRF3TopologySession(ctx, observed,
+		splitcontroller.SourceCaptureClientID(plan.OperationID()), splitcontroller.SourceCaptureTenant(plan.OperationID()),
+		[]byte("vibedb/split-capture/retry-home\x00"))
+}
+
+// SettleSourceTopologySessions retires and releases the operation's capture
+// activation and retained-prune sessions on the source. Each settles from its
+// replicated session header, so a source replica that never held the local
+// journal finishes what another began, and an already released session is a
+// no-op. The capture session is normally settled before the seal; settling it
+// again here is idempotent.
+func (factory *rf3RetainedPruneFactory) SettleSourceTopologySessions(
+	ctx context.Context, plan *splitcontroller.Plan, observed splitcontroller.Observation,
+) error {
+	if factory == nil || factory.source == nil || ctx == nil || plan == nil || observed.Catalog == nil {
+		return errRF3Serving
+	}
+	if factory.transport != nil {
+		if _, stepped := splitcontroller.SourceTopologyStepFromContext(ctx); !stepped {
+			// A proxied source proposes only under a committed gateway action
+			// step; a terminal operation has none.
+			return splitcontroller.ErrCaptureRetireUnavailable
+		}
+	}
+	operation := plan.OperationID()
+	if err := factory.settleRF3TopologySession(ctx, observed,
+		splitcontroller.RetainedPruneClientID(operation), splitcontroller.RetainedPruneTenant(operation),
+		[]byte("vibedb/split-prune/retry-home\x00")); err != nil {
+		return err
+	}
+	return factory.settleRF3TopologySession(ctx, observed,
+		splitcontroller.SourceCaptureClientID(operation), splitcontroller.SourceCaptureTenant(operation),
+		[]byte("vibedb/split-capture/retry-home\x00"))
+}
+
+// settleRF3TopologySession retires and releases one operation-owned topology
+// session on the source from its replicated header at the current cut.
+func (factory *rf3RetainedPruneFactory) settleRF3TopologySession(
+	ctx context.Context, observed splitcontroller.Observation,
+	client replication.ID128, tenant, retryDomain []byte,
+) error {
+	cut, err := factory.source.RangeSplitSnapshot()
+	if err != nil {
+		return err
+	}
+	defer cut.Close()
 	state := cut.State()
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	route, found := observed.Catalog.ResolveReplicatedRoute(distribution.DistributionName(state.Binding.Distribution), distribution.ShardID(state.Binding.Shard), replicas[:0])
@@ -65,11 +114,10 @@ func (factory *rf3RetainedPruneFactory) RetireSourceCaptureActivationSession(ctx
 	if err != nil {
 		return err
 	}
-	client := splitcontroller.SourceCaptureClientID(plan.OperationID())
 	cleanup, err := gateway.NewNativeTopologySessionCleanup(gateway.NativeSessionOptions{
 		Executor: executor, Route: route, Distribution: state.Binding.Distribution, Shard: state.Binding.Shard,
-		Tenant: splitcontroller.SourceCaptureTenant(plan.OperationID()), ClientID: client,
-		RetryHome: rf3SplitTopologyRetryHome([]byte("vibedb/split-capture/retry-home\x00"), client),
+		Tenant: tenant, ClientID: client,
+		RetryHome: rf3SplitTopologyRetryHome(retryDomain, client),
 		Resolver:  gateway.BaseRelationResolver{Relation: 1}, ProposalCapability: serviceauthz.CapabilityTopology,
 		MaxRelationBatches: 1, MaxMutations: 1, InitialCommandBytes: 4 << 10, MaxCommandBytes: 4 << 10,
 	}, cut)

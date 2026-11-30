@@ -535,7 +535,15 @@ func (s *e2eShard) openSession(t testing.TB, auth replication.CommandAuthorityCl
 	return s.currentState(t).SessionEpochHighWater
 }
 
+// closeAllSessions stands in for the gateway draining client sessions and
+// for the capture-session cleanup the RF3 executor runs at ActionBuildArtifacts.
+// The retained-prune session is never closed here: only the executor's
+// terminal settlement may release it.
 func (s *e2eShard) closeAllSessions(t testing.TB) {
+	s.closeSessions(t, false)
+}
+
+func (s *e2eShard) closeSessions(t testing.TB, prune bool) {
 	t.Helper()
 	closeOne := func(auth replication.CommandAuthorityClass, tenant []byte, client replication.ID128, epoch uint64, seq *uint64) {
 		st := s.currentState(t)
@@ -563,7 +571,7 @@ func (s *e2eShard) closeAllSessions(t testing.TB) {
 		closeOne(replication.CommandAuthorityTopology, []byte("topo"), s.topoClient, s.topoEpoch, &s.topoSeq)
 		s.topoOpened = false
 	}
-	if s.pruneOpened {
+	if prune && s.pruneOpened {
 		closeOne(replication.CommandAuthorityTopology, []byte("prune"), s.pruneClient, s.pruneEpoch, &s.pruneSeq)
 		s.pruneOpened = false
 	}
@@ -670,13 +678,26 @@ func (p *e2eCaptureProposer) ProposeSourceCaptureActivation(_ context.Context, _
 // e2eRetireProposer applies CommandSplitCaptureRetire through the shard's
 // topology session with the shard's current (sealed) binding.
 type e2eRetireProposer struct {
-	t         testing.TB
-	shard     *e2eShard
-	proposals int
+	t           testing.TB
+	shard       *e2eShard
+	proposals   int
+	settlements int
 }
 
 func (p *e2eRetireProposer) OpenSourceCaptureRetireProposer(context.Context, *Plan, Observation) (SourceCaptureRetireProposer, func() error, error) {
 	return p, func() error { return nil }, nil
+}
+
+// SettleSourceTopologySessions retires and releases the operation's topology
+// sessions (capture/retire and retained prune) on the shard; the data session
+// stays open.
+func (p *e2eRetireProposer) SettleSourceTopologySessions(context.Context, *Plan, Observation) error {
+	p.settlements++
+	user := p.shard.userOpened
+	p.shard.userOpened = false
+	p.shard.closeSessions(p.t, true)
+	p.shard.userOpened = user
+	return nil
 }
 
 func (p *e2eRetireProposer) ProposeSourceCaptureRetire(_ context.Context, _ OperationID, body []byte) error {
@@ -1394,6 +1415,11 @@ func runFullControllerSplit(
 						t.Fatal(err)
 					}
 				}
+				// The rebuilt actions hold no bound settlement; settle the
+				// operation's sessions as terminal retirement would.
+				if err := retireProposer.SettleSourceTopologySessions(ctx, plan, Observation{}); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				// Drive automatic finish & reclaim through TerminalSplitOperationRetirer + DynamicSplitData!
 				data, err := NewDynamicSplitData(4)
@@ -1444,6 +1470,19 @@ func runFullControllerSplit(
 			}
 			if retireProposer.proposals != 1 {
 				t.Fatalf("retirement proposed %d times, want once", retireProposer.proposals)
+			}
+			// The retained source carries no session of this operation, so
+			// the next split of it can seal.
+			if retireProposer.settlements == 0 || source.pruneOpened || source.topoOpened {
+				t.Fatalf("operation sessions not settled: settlements=%d prune=%v topo=%v",
+					retireProposer.settlements, source.pruneOpened, source.topoOpened)
+			}
+			userSessions := uint64(0)
+			if source.userOpened {
+				userSessions = 1
+			}
+			if st := source.currentState(t); st.SessionCount != userSessions {
+				t.Fatalf("source sessions after terminal retirement = %d, want %d", st.SessionCount, userSessions)
 			}
 			if source.machine.ActiveTransitionCapture() != nil {
 				t.Fatal("retired capture still attached after terminal retirement")
@@ -2084,7 +2123,13 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Activate capture through the log and seal source ownership (epoch 2 -> 3)
-	// so capture is post-seal live.
+	// so capture is post-seal live. The previous split settled its topology
+	// session; this one opens its own before observing the capture cut.
+	if !root.topoOpened {
+		root.topoEpoch = root.openSession(t, replication.CommandAuthorityTopology, []byte("topo"), root.topoClient)
+		root.topoSeq = 1
+		root.topoOpened = true
+	}
 	if _, err := srcActions.ExecuteActivateCapture(
 		ctx, plan, root.currentState(t), root.servingState(t), &e2eCaptureProposer{t: t, shard: root},
 	); err != nil {

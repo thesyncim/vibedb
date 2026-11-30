@@ -22,10 +22,17 @@ type SourceCaptureRetireProposer interface {
 // session for the retirement and returns its exact handle release. observed is
 // the post-cutover observation of the retained source, whose route fence is
 // the sealed binding the retirement must carry.
+//
+// SettleSourceTopologySessions retires and releases every topology session
+// the operation opened on the source (capture activation and retained prune),
+// deciding from the replicated session header so any source replica can
+// finish a settlement another began. A released or never-opened session is a
+// no-op; it never opens a session to retire it.
 type SourceCaptureRetireProposerFactory interface {
 	OpenSourceCaptureRetireProposer(
 		context.Context, *Plan, Observation,
 	) (SourceCaptureRetireProposer, func() error, error)
+	SettleSourceTopologySessions(context.Context, *Plan, Observation) error
 }
 
 // RF3SourceCaptureRetireProposer proposes the retirement through the

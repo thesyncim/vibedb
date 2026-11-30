@@ -236,6 +236,8 @@ func (executor *CompositeShardActionExecutor) ExecuteAuthorizedSplitAction(
 			retireObserved := observed
 			options.Source.BindCaptureRetire(func(ctx context.Context) (SourceCaptureRetireProposer, func() error, error) {
 				return options.RetireFactory.OpenSourceCaptureRetireProposer(ctx, plan, retireObserved)
+			}, func(ctx context.Context) error {
+				return options.RetireFactory.SettleSourceTopologySessions(ctx, plan, retireObserved)
 			})
 		}
 		proposer := options.Prune
