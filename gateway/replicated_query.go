@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -69,11 +70,22 @@ func (transport *ReplicatedSQLTransport) DoTyped(ctx context.Context, _ string, 
 		epSlice = endpoints[:0]
 	}
 	route, ok := attempt.snapshot.ResolveReplicatedRoute(req.Distribution, req.Shard, epSlice)
+	// The planner stamps the pinned manifest's version. A command fence keeps
+	// the routing version of its own shard's last ownership transition, so it
+	// trails the manifest whenever another shard of the distribution moved or
+	// split later. The exact allocation and ownership epoch identify the
+	// target; only a fence ahead of the manifest belongs to another catalog.
+	planned := req.RoutingVersion
 	if !ok || route.AllocationGeneration != uint64(req.AllocationGeneration) ||
-		route.Command.RoutingVersion != uint64(req.RoutingVersion) || route.Command.OwnershipEpoch != uint64(req.OwnershipEpoch) {
+		route.Command.RoutingVersion > uint64(planned) || route.Command.OwnershipEpoch != uint64(req.OwnershipEpoch) {
 		return nil, nil, ErrStaleGeneration
 	}
-	return transport.Executor.QuerySQLDirect(ctx, route, req, attempt.directTarget)
+	// The shard admits the statement against its own fence. The shell is used
+	// synchronously, so the fence's version is stamped for this dispatch only.
+	req.RoutingVersion = distribution.RoutingVersion(route.Command.RoutingVersion)
+	response, cells, err := transport.Executor.QuerySQLDirect(ctx, route, req, attempt.directTarget)
+	req.RoutingVersion = planned
+	return response, cells, err
 }
 
 // DoBatches splits a fully admitted bounded native result into the existing

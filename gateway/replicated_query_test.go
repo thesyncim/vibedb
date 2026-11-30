@@ -47,7 +47,11 @@ func (c *sqlRF3TestTransport) DoReplicated(ctx context.Context, endpoint Replica
 	if err != nil {
 		return nil, err
 	}
-	if inner.Authority != req.Authority || inner.Shard != route.Shard {
+	// The shard admits a statement only against its own fence.
+	if inner.Authority != req.Authority || inner.Shard != route.Shard ||
+		uint64(inner.AllocationGeneration) != req.Fence.AllocationGeneration ||
+		uint64(inner.RoutingVersion) != req.Fence.Command.RoutingVersion ||
+		uint64(inner.OwnershipEpoch) != req.Fence.Command.OwnershipEpoch {
 		return nil, ErrReplicatedRoute
 	}
 	if inner.Transaction.Operation != 0 || !inner.ReadFenceID.IsZero() {
@@ -119,6 +123,15 @@ func TestRF3SQLRetriesNoStateUnavailableAfterRefreshingLeaderHint(t *testing.T) 
 
 func newSQLRF3TestExecutor(t testing.TB) (*Executor, *sqlRF3TestTransport) {
 	t.Helper()
+	return newSQLRF3TestExecutorWithShards(t, nil)
+}
+
+// newSQLRF3TestExecutorWithShards lets a test adjust the two shard
+// descriptors before the catalog is sealed.
+func newSQLRF3TestExecutorWithShards(
+	t testing.TB, adjust func(left, right *ReplicatedShardDescriptor),
+) (*Executor, *sqlRF3TestTransport) {
+	t.Helper()
 	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
 	boundary := distribution.KeyspacePoint{0x80}
 	manifest, err := distribution.NewManifest("data", 3, []distribution.Shard{
@@ -135,6 +148,9 @@ func newSQLRF3TestExecutor(t testing.TB) (*Executor, *sqlRF3TestTransport) {
 	right.AllocationGeneration = 2
 	right.Group.GroupID[0]++
 	right.Group.ShardIncarnation[0]++
+	if adjust != nil {
+		adjust(&left, &right)
+	}
 	snapshot, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, 5, nil, nil, []ReplicatedShardDescriptor{left, right}, []ReplicatedTableProfile{profile})
 	if err != nil {
 		t.Fatal(err)
@@ -218,5 +234,34 @@ func TestRF3SQLReusesTargetingScatterGlobalOrderAndAggregate(t *testing.T) {
 	}
 	if position, ok := sqlErr.SQLPosition(); !ok || position != 9 {
 		t.Fatalf("RF3 SQL position = (%d, %v), want (9, true)", position, ok)
+	}
+}
+
+// A split or move of one shard advances the distribution's manifest version;
+// the other shard's command fence keeps the version of its own last
+// transition. A scatter statement plans against the manifest and must still
+// reach the shard whose fence trails it.
+func TestRF3SQLReachesAShardWhoseFenceTrailsTheManifestVersion(t *testing.T) {
+	executor, client := newSQLRF3TestExecutorWithShards(t, func(left, _ *ReplicatedShardDescriptor) {
+		left.Command.RoutingVersion--
+	})
+	queryContext, err := serviceauthz.WithAuthority(context.Background(), serviceauthz.Authority{
+		Node: [16]byte{0x71}, Generation: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`SELECT COUNT(*) FROM messages`,
+		`SELECT id FROM messages WHERE id = 'a'`,
+	} {
+		before := client.queries
+		result, err := executor.Query(queryContext, Query{SQL: statement, Class: ClassBatch})
+		if err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+		if len(result.Rows) != 1 || client.queries == before {
+			t.Fatalf("%s: rows=%v calls=%d", statement, result.Rows, client.queries-before)
+		}
 	}
 }
