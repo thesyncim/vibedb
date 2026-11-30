@@ -13,6 +13,7 @@ build that wrote them. Codecs in `internal/storeio`, `store/durable`, and
 | Collection primary (`.vjc`) | Immutable pages + alternating roots | Keep with `.rjournal` |
 | `.rjournal` | Redo/delta records & conditional prepares | Never separate from primary |
 | `.tin` sidecar | CRC32C-checksummed sealed full-text postings (`vdbT` metadata, footer-indexed `tinF` streams) | Optional cache; rebuilt on mismatch; written only for physically durable generations |
+| `.tin.compact-*` | Process-private compacted full-text base (`tinF` streams), unlinked once written (opened with delete sharing on Windows) | Never back up; never trusted; removed at open, at the next install, `Close`, and drop |
 | `txn.vtm` | Cross-collection commit decision log | Keep with complete DB directory |
 | Shared node log | Descriptor catalog, segmented Raft log, checkpoints | Preserve whole node dir + keys |
 | Raft WAL family | AES-256-GCM authenticated consensus state | Preserve identity, keys, manifest |

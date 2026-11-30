@@ -12,8 +12,9 @@ string path across three interfaces:
 | SQL / pgwire | `CREATE INDEX name ON tbl(path) USING tin` | `path ==> 'tinql'` and `SCORE()` |
 
 Postings are maintained incrementally across generations and persisted in a
-CRC32C-checksummed `.tin` sidecar for zero-scan reopen, while the active index
-remains memory-resident.
+CRC32C-checksummed `.tin` sidecar for zero-scan reopen. Once a durable
+collection has an on-disk base, mutations layer over it instead of loading it
+into memory (see [layered builds](#layered-builds)).
 
 ## Search from Go
 
@@ -139,14 +140,77 @@ flowchart LR
   table with staged writes in an active transaction (commit/rollback first),
   and on `FromSegment` / `FromValidatedRaw` sources.
 
+## Layered builds
+
+A durable generation derived after a write keeps its postings on disk. Per
+index it holds the sealed on-disk base, a tombstone bitset over base
+ordinals (copy-on-write, shared by every index of the collection), and an
+in-memory delta with only the rows of rewritten primary leaves; an updated
+row is tombstoned in the base and re-indexed in the delta under the same
+ordinal. Document count, token total, and every document frequency are
+exact integer identities over the two layers, so scores, matches, and
+top-K are bit-identical to a fresh build (checked against fresh builds after
+every randomized mutation by `TestLayeredRandomizedParity` and
+`TestDurableTinLayeredRandomizedParity`). Pruned top-K kernels drop dead
+documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
+
+- **Folding the delta back:** Each durable save writes the sidecar as a
+  streaming merge of base minus dead plus delta under a dense ordinal
+  remap, then installs it as the new base. Independently of durability, a
+  background compaction runs when delta plus dead rows exceed
+  max(4096, base documents / 8), or when a heap build holds more than 4096
+  rows, writing a process-private `.tin.compact-*` base that is never
+  trusted across a restart; a save still waiting for its generation's
+  durable root adopts that base instead of the delta it replaced. Bases
+  rank by the generation they hold, so a save finishing after a
+  compaction of a newer generation does not displace it
+  (`TestTinBaseOrderFollowsGenerationNotInstallOrder`). Past 4x the
+  trigger a derivation falls back to a full scan. After a failed
+  compaction, the next attempt waits until a build holds twice the failed
+  attempt's rows (`TestTinCompactionFailureBacksOff`);
+  `Stats.TinCompactions` and `Stats.TinCompactionErrors` count outcomes.
+- **Reopen behind an unsaved write:** The older sidecar becomes the base and
+  only changed leaves are re-read into the delta; nothing is hydrated
+  (`TestDurableTinLayeredReopenNoFullScan`). The first current snapshot to
+  query loads it, whether or not a snapshot older than a later write
+  queried first (`TestDurableTinLayeredStaleSnapshotFirstKeepsSidecarBase`).
+- **Measured residency:** `BenchmarkTinLayeredResidentHeap`
+  (`store/durable`, `-benchtime=1x`, reopened collection, one query per
+  single-row write) retained 1.2 MB of tin heap after 1 write and 4.6 MB
+  after 1,000 writes on 4,000 documents, and 24 MB after 1 write and 55 MB
+  after 1,000 writes on 100,000 documents (Apple M4 Max, darwin/arm64; the
+  100,000-document figure varies with how far compaction lags the writes).
+
 ## Limitations
 
-- **Memory-resident after a write:** A reopened durable collection serves
-  every operator from the sidecar for `TinSearch` and SQL `==>`/`SCORE()`
-  without loading postings; a corrupt block fails the query closed. The first
-  mutation hydrates the whole index, cached generations (up to 4) then live
-  in RAM, and the sidecar is rewritten in full for each generation that
-  changed an indexed leaf.
+- **Write amplification and metadata copies:** A reopened durable collection
+  serves every operator from disk-backed postings for `TinSearch` and SQL
+  `==>`/`SCORE()`, before and after writes; a corrupt block fails the query
+  closed. Each durable save rewrites the whole sidecar (a streaming merge of
+  base minus dead plus delta, not a delta file), compaction rewrites the whole
+  base, and every cached generation copies the key, slot, and key-to-ordinal
+  tables (O(documents) each). Each derivation also copies its parent's delta
+  index (documents, posting directory, dictionary; sealed posting lists are
+  shared): 98 KB for a 953-document delta and 243 KB for a 3,293-document
+  delta (`BenchmarkLayeredDerive`, Apple M4 Max). A full scan (first build
+  without a sidecar, a leaf diff past 50%, or a query on a snapshot older
+  than a later write) is heap-resident until compaction or a save folds it;
+  an older snapshot's build stays cached while it is queried
+  (`TestDurableTinStaleSnapshotBuildSurvivesNewerGenerations`). The
+  explicit `TinIndex`/`TinIndexForPath` APIs still materialize a heap
+  `*tin.Index`.
+- **Compaction memory:** One compaction of a 100,000-document layered build
+  peaked at 44–58 MB of Go heap for deltas of 3,356 to 50,188 rows
+  (`BenchmarkTinCompactionPeakHeap`, Apple M4 Max), changing little with
+  the delta. Its allocations are per-document tables (live document
+  lengths, the remapped key, slot, and key-to-ordinal tables), the term
+  directory, and one term's postings at a time, so they grow with the
+  corpus and vocabulary; derivation caps
+  the delta.
+- **Superseded base files:** A sidecar or scratch base that a newer base
+  replaced stays open, and an unlinked scratch base keeps its disk space,
+  until the Go garbage collector frees the last cached or caller-held
+  build reading it, or the collection closes.
 - **Single path:** One string path per index; no string arrays or multi-field
   weighting.
 - **Fixed analyzer:** No stemming, stop words, or custom analyzers; Latin-1
@@ -162,6 +226,7 @@ flowchart LR
 ## Source map
 
 - Analyzer, TINQL, BM25: [internal/tin/tin.go](../../internal/tin/tin.go), [parse.go](../../internal/tin/parse.go), [bm25.go](../../internal/tin/bm25.go)
-- Heap & durable index builds: [store/store_index_tin.go](../../store/store_index_tin.go), [store/durable/store_file_tin.go](../../store/durable/store_file_tin.go)
+- Heap & durable index builds: [store/store_index_tin.go](../../store/store_index_tin.go), [store/durable/store_file_tin.go](../../store/durable/store_file_tin.go), [store/durable/store_file_tin_compact.go](../../store/durable/store_file_tin_compact.go)
+- Layered view and streaming merge: [internal/tin/layered.go](../../internal/tin/layered.go), [layered_write.go](../../internal/tin/layered_write.go), [tombstones.go](../../internal/tin/tombstones.go)
 - Query binding & scoring: [query/match.go](../../query/match.go), [query/tin_topk.go](../../query/tin_topk.go), [query/score.go](../../query/score.go)
 - Tests: [internal/tin/parse_parity_test.go](../../internal/tin/parse_parity_test.go), [sql/driver/tin_fulltext_test.go](../../sql/driver/tin_fulltext_test.go), [vibedb_tin_test.go](../../vibedb_tin_test.go)

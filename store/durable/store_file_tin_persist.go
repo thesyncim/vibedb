@@ -88,7 +88,11 @@ func tinLeafRefsMatchRouter(snap *Snapshot, leafRefs map[storeio.BucketID]storei
 	return router.Generation() == generation
 }
 
+// setTinSidecarPath names the collection's sidecar and removes any scratch
+// compaction base a crash left beside it: scratch bases are never trusted
+// across a restart.
 func (c *Collection) setTinSidecarPath(path string) {
+	removeTinCompactLeftovers(path)
 	c.tinMu.Lock()
 	c.tinSidecarPath = path
 	c.tinMu.Unlock()
@@ -102,12 +106,25 @@ func (c *Collection) closeTinSidecars() error {
 	if c == nil {
 		return nil
 	}
+	c.drainTinCompactor()
 	c.drainTinSidecarSaver()
 	c.tinMu.Lock()
 	f := c.tinSidecarFile
+	retired := c.tinSidecarRetired
+	leftovers := c.tinCompactLeftovers
 	c.tinSidecarFile = nil
+	c.tinSidecarRetired = nil
+	c.tinCompactLeftovers = nil
 	c.tinBuilds = nil
 	c.tinMu.Unlock()
+	for _, w := range retired {
+		if old := w.Value(); old != nil {
+			_ = old.Close()
+		}
+	}
+	for _, name := range leftovers {
+		_ = os.Remove(name)
+	}
 	if f != nil {
 		return f.Close()
 	}
@@ -140,26 +157,73 @@ const tinSidecarWriteBuffer = 64 << 10
 // table and metadata CRC are back-patched before the fsync; a crash at any
 // point leaves either the previous sidecar or this complete one.
 //
-// Only heap-resident builds are saved: a reader-backed build shares content
-// already on disk, and hydrating it to rewrite identical bytes is exactly the
-// cost this path exists to avoid, so it is refused rather than materialized.
+// A heap build writes its indexes. A layered build compacts: each index's
+// stream is the streaming merge of its base minus dead plus its delta
+// (tin.WriteLayeredStream, never a hydration), under a dense-rank ordinal
+// remap that reclaims every dead or vacated ordinal, and the metadata's
+// key table is written densely under the same remap. A reader build (a
+// compaction's scratch base the saver adopted for its generation) streams
+// each base unchanged through the same merge with nothing dead and no
+// delta.
 func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild) error {
 	if path == "" || build == nil || build.leafRefs == nil || build.slots == nil || len(build.paths) == 0 {
 		return nil
 	}
-	indexes := make([]*tin.Index, len(build.paths))
-	build.materializeMu.Lock()
-	for i, p := range build.paths {
-		indexes[i] = build.indexes[p.name]
+	var (
+		remap   []uint64
+		streams = make([]func(io.Writer) (int64, error), len(build.paths))
+	)
+	if len(build.layers) == 0 && len(build.readers) > 0 {
+		layers := make(map[string]*tin.Layered, len(build.readers))
+		for name, sr := range build.readers {
+			layers[name] = tin.NewLayered(sr)
+		}
+		build = &tinSnapshotBuild{
+			generation:   build.generation,
+			layers:       layers,
+			baseEpoch:    build.baseEpoch,
+			keys:         build.keys,
+			slots:        build.slots,
+			paths:        build.paths,
+			keyToOrdinal: build.keyToOrdinal,
+			leafRefs:     build.leafRefs,
+			bucketKeys:   build.bucketKeys,
+			liveRows:     build.liveRows,
+		}
 	}
-	build.materializeMu.Unlock()
-	for i, ix := range indexes {
-		if ix == nil {
-			return fmt.Errorf("vibedb: tin sidecar index %q is not heap-resident", build.paths[i].name)
+	if len(build.layers) > 0 {
+		remap = make([]uint64, len(build.keys))
+		rank := uint64(0)
+		for ord, k := range build.keys {
+			if k != nil {
+				remap[ord] = rank
+				rank++
+			}
+		}
+		remapID := func(id tin.DocID) tin.DocID { return tin.DocID(remap[id]) }
+		for i, p := range build.paths {
+			l := build.layers[p.name]
+			if l == nil {
+				return fmt.Errorf("vibedb: tin sidecar index %q has no layered view", p.name)
+			}
+			streams[i] = func(w io.Writer) (int64, error) { return tin.WriteLayeredStream(l, remapID, w) }
+		}
+	} else {
+		build.materializeMu.Lock()
+		for i, p := range build.paths {
+			if ix := build.indexes[p.name]; ix != nil {
+				streams[i] = func(w io.Writer) (int64, error) { return tin.WriteSealedStream(ix, w) }
+			}
+		}
+		build.materializeMu.Unlock()
+		for i, s := range streams {
+			if s == nil {
+				return fmt.Errorf("vibedb: tin sidecar index %q is not heap-resident", build.paths[i].name)
+			}
 		}
 	}
 
-	meta, err := marshalTinSidecarMeta(storeID, build)
+	meta, err := marshalTinSidecarMeta(storeID, build, remap)
 	if err != nil {
 		return err
 	}
@@ -182,11 +246,11 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 	if _, err := w.Write(meta); err != nil {
 		return cleanup(err)
 	}
-	// The stream table is the last len(indexes)*16 bytes before the CRC.
-	tableOff := len(meta) - tinSidecarCRCSize - len(indexes)*16
+	// The stream table is the last len(streams)*16 bytes before the CRC.
+	tableOff := len(meta) - tinSidecarCRCSize - len(streams)*16
 	streamOff := uint64(len(meta))
-	for i, ix := range indexes {
-		n, err := tin.WriteSealedStream(ix, w)
+	for i, write := range streams {
+		n, err := write(w)
 		if err != nil {
 			return cleanup(fmt.Errorf("vibedb: tin sidecar write stream %q: %w", build.paths[i].name, err))
 		}
@@ -216,7 +280,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 	if tinSidecarSaveHook != nil {
 		tinSidecarSaveHook(tinSidecarSaveRename)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := replaceTinSidecar(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}
@@ -228,7 +292,10 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 
 // marshalTinSidecarMeta encodes the metadata header with a zeroed stream
 // table and CRC; the save back-patches both once the sections are written.
-func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild) ([]byte, error) {
+// remap, when non-nil, is the dense rank of every live ordinal: the key
+// table is written without holes and bucket ordinals through it, matching
+// the remapped streams.
+func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []uint64) ([]byte, error) {
 	out := make([]byte, 0, 256+len(build.keys)*32)
 	out = append(out, tinSidecarMagic...)
 	out = append(out, tinSidecarVersion)
@@ -247,11 +314,18 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild) ([]byte, e
 		out = append(out, p.path...)
 	}
 
-	// Ordinal keys & slots (nil keys encode presence byte 0).
-	out = binary.LittleEndian.AppendUint32(out, uint32(len(build.keys)))
+	// Ordinal keys & slots (nil keys encode presence byte 0; a remapped
+	// table has none).
+	nKeys := len(build.keys)
+	if remap != nil {
+		nKeys = build.liveRows
+	}
+	out = binary.LittleEndian.AppendUint32(out, uint32(nKeys))
 	for i, k := range build.keys {
 		if k == nil {
-			out = append(out, 0)
+			if remap == nil {
+				out = append(out, 0)
+			}
 			continue
 		}
 		out = append(out, 1)
@@ -285,6 +359,9 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild) ([]byte, e
 			if !ok {
 				return nil, fmt.Errorf("vibedb: tin sidecar missing ordinal for bucket key")
 			}
+			if remap != nil {
+				ord = remap[ord]
+			}
 			out = binary.LittleEndian.AppendUint64(out, ord)
 		}
 	}
@@ -311,7 +388,7 @@ func openTinSnapshotBuild(
 	if path == "" || len(expectedPaths) == 0 {
 		return nil, nil, fmt.Errorf("vibedb: tin sidecar unavailable")
 	}
-	f, err := os.Open(path)
+	f, err := openTinBaseFile(path)
 	if err != nil {
 		return nil, nil, err
 	}

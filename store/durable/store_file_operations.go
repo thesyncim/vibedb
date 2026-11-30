@@ -865,6 +865,7 @@ func (c *Collection) Stats() Stats {
 	retired := c.reclaimer.Stats()
 	overlay := c.primaryUnifiedOverlay.stats()
 	tinSaves, tinSaveErrors, _ := c.tinSidecarSaveStats()
+	tinCompactions, tinCompactionErrors, _ := c.tinCompactStats()
 	concurrentPrimaryScratch := c.primaryConcurrentContexts.capacityBytes()
 	if c.primaryConcurrentStripes != nil {
 		concurrentPrimaryScratch += uint64(unsafe.Sizeof(*c.primaryConcurrentStripes))
@@ -980,6 +981,8 @@ func (c *Collection) Stats() Stats {
 		HolePunchErrors:                       c.holePunchErrors.Load(),
 		TinSidecarSaves:                       tinSaves,
 		TinSidecarSaveErrors:                  tinSaveErrors,
+		TinCompactions:                        tinCompactions - tinCompactionErrors,
+		TinCompactionErrors:                   tinCompactionErrors,
 		PrimaryMutationScratchBytes: uint64(
 			len(c.primaryLeafScratch)+len(c.primaryRootScratch),
 		) + uint64(cap(c.primaryUnifiedReplacementScratch))*

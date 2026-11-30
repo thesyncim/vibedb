@@ -483,7 +483,8 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	}
 
 	// 2. Reopen, mutate BEFORE calling TinSearch so the on-disk sidecar is stale
-	// and used as an incremental base; after rebuild, tinSidecarFile must be closed.
+	// and used as an incremental base: the derived build layers over it, so the
+	// sidecar stays open (its postings are the build's base) and nothing hydrates.
 	db3, err := OpenDatabase(dir, DatabaseOptions{Options: testDatabaseOptions()})
 	if err != nil {
 		t.Fatal(err)
@@ -500,8 +501,14 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil || len(hits) != 1 || hits[0].Key != "doc-000" {
 		t.Fatalf("stale sidecar incremental TinSearch: hits=%+v err=%v", hits, err)
 	}
-	if docs3.tinSidecarFile != nil {
-		t.Fatal("expected stale tinSidecarFile to be closed immediately after incremental rebuild")
+	docs3.tinMu.Lock()
+	sidecarOpen := docs3.tinSidecarFile != nil
+	docs3.tinMu.Unlock()
+	if !sidecarOpen {
+		t.Fatal("the layered build's on-disk base was closed under it")
+	}
+	if streaming, hydrated, cached := TinBuildStateForTest(docs3, snap3, "body_tin"); !cached || !streaming || hydrated {
+		t.Fatalf("incremental build over the stale sidecar: streaming=%v hydrated=%v cached=%v, want streaming and unhydrated", streaming, hydrated, cached)
 	}
 	if err := snap3.Close(); err != nil {
 		t.Fatal(err)

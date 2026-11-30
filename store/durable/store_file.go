@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
@@ -147,10 +148,21 @@ type Collection struct {
 	tinBuilds            map[uint64]*tinSnapshotBuild
 	tinSidecarPath       string
 	tinSidecarFile       *os.File
+	// tinSidecarRetired tracks sidecar files a save superseded while
+	// older cached builds may still read them; Close closes any still
+	// open.
+	tinSidecarRetired    []weak.Pointer[os.File]
 	tinSidecarLoaded     bool
 	tinFullBuilds        uint64
 	tinIncrementalBuilds uint64
 	tinPersistedLoads    uint64
+	tinInstalls          uint64
+	tinCompactions       uint64
+	// tinCompactLeftovers names scratch bases the platform would not
+	// unlink while open, retried at every install and removed at Close.
+	tinUseClock         uint64 // orders tinBuilds by recency of use
+	tinCompactLeftovers []string
+	tinCompactor        tinCompactor // layered builds onto scratch bases, off the query path
 	tinSaver             tinSidecarSaver // durable builds to tinSidecarPath, off the query path
 	closed               bool
 	closeDone            bool
@@ -1032,4 +1044,9 @@ type Stats struct {
 	// here like hole punching rather than as a persistence failure.
 	TinSidecarSaves      uint64
 	TinSidecarSaveErrors uint64
+	// TinCompactions/Errors count completed and failed background
+	// compactions of full-text builds onto scratch bases, reported the
+	// same way: a failure leaves the build it would have folded in service.
+	TinCompactions      uint64
+	TinCompactionErrors uint64
 }

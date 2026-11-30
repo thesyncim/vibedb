@@ -176,6 +176,7 @@ type SealedReadScratch struct {
 	wandHdrs []streamBlockHeader
 	wandCurs []streamWandCursor
 	andKids  []Query
+	kidDF    []int
 	// Phrase staging shared by TopKPhrase and the generic phrase leaf: one
 	// positional cache per distinct alternative, plus candidate, slot,
 	// and position lanes.
@@ -196,6 +197,9 @@ type SealedReadScratch struct {
 	// view binding this scratch to a reader (sealed_source.go).
 	qs  queryScratch
 	src sealedSource
+	// lay stages a layered query (layered.go): its source views and the
+	// delta layer's runs before they merge with the base layer's.
+	lay layeredScratch
 }
 
 type streamWandCursor struct {
@@ -339,28 +343,21 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 
 	sw := &streamWriter{w: w, buf: make([]byte, 0, streamWriteChunk)}
 	entries := make([]streamTermEntry, len(termHashes))
-
+	enc := &streamTermEncoder{}
 	var deltas [sealedBlockRows]uint32
-	var freqsM1 [sealedBlockRows]uint32
-	var baseVals [sealedBlockRows]uint32
-	var packedIDs []uint32
-	var packedCnts []uint32
-	var packedBases []uint32
-	var packedPos []uint32
-	var gapsBuf []uint32
 	var decIDs [sealedBlockRows]DocID
-	var hdrs []streamBlockHeader
-	var payload []byte
-	var hdrBuf [streamBlkHdrSize]byte
 
 	for ti, h := range termHashes {
 		p := ix.postingsOf(h)
 		n := p.docCount()
-		nb := (n + sealedBlockRows - 1) / sealedBlockRows
-		hdrs = extendN(hdrs[:0], nb)
-		payload = payload[:0]
-
-		if p.sealed != nil {
+		if p.sealed == nil {
+			if err := enc.encodeOpen(p.ids, p.off, p.pos, ix.docLength); err != nil {
+				return sw.n, err
+			}
+		} else {
+			nb := (n + sealedBlockRows - 1) / sealedBlockRows
+			hdrs := extendN(enc.hdrs[:0], nb)
+			payload := enc.payload[:0]
 			s := p.sealed
 			for b := range s.blk {
 				bl := &s.blk[b]
@@ -445,142 +442,218 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 					payloadCRC:    payCRC,
 				}
 			}
-		} else {
-			for b := 0; b < nb; b++ {
-				start := b * sealedBlockRows
-				end := start + sealedBlockRows
-				if end > n {
-					end = n
-				}
-				rows := end - start
-				idW, cntW := uint8(0), uint8(0)
-				baseW, posW := uint8(1), uint8(0)
-				maxTF := uint32(0)
-				minDL := uint32(math.MaxUint32)
-				gapsBuf = gapsBuf[:0]
-
-				for i := 0; i < rows; i++ {
-					g := start + i
-					c := p.off[g+1] - p.off[g]
-					if c > maxTF {
-						maxTF = c
-					}
-					cm1 := c - 1
-					freqsM1[i] = cm1
-					if w := packWidthOf(cm1); w > cntW {
-						cntW = w
-					}
-					if dl := ix.docLength(p.ids[g]); dl < minDL {
-						minDL = dl
-					}
-					baseVals[i] = p.pos[p.off[g]]
-					if w := packWidth(baseVals[i]); w > baseW {
-						baseW = w
-					}
-					if i > 0 {
-						d := uint64(p.ids[g]) - uint64(p.ids[g-1])
-						if d >= 1<<32 {
-							return 0, fmt.Errorf("tin stream: docID gap %d exceeds 32 bits", d)
-						}
-						dm1 := uint32(d - 1)
-						deltas[i-1] = dm1
-						if w := packWidthOf(dm1); w > idW {
-							idW = w
-						}
-					}
-					base := p.off[g]
-					for k := base + 1; k < base+c; k++ {
-						gap := p.pos[k] - p.pos[k-1]
-						gapsBuf = append(gapsBuf, gap)
-						if w := packWidth(gap); w > posW {
-							posW = w
-						}
-					}
-				}
-				if minDL == math.MaxUint32 {
-					minDL = 0
-				}
-
-				packedIDs = packedIDs[:0]
-				if idW > 0 {
-					packedIDs = packAppend(deltas[:rows-1], idW, packedIDs)
-				}
-				packedCnts = packedCnts[:0]
-				if cntW > 0 {
-					packedCnts = packAppend(freqsM1[:rows], cntW, packedCnts)
-				}
-				packedBases = packAppend(baseVals[:rows], baseW, packedBases[:0])
-				packedPos = packedPos[:0]
-				if posW > 0 && len(gapsBuf) > 0 {
-					packedPos = packAppend(gapsBuf, posW, packedPos)
-				}
-
-				payRelOff := uint32(len(payload))
-				idCntStart := len(payload)
-				for _, v := range packedIDs {
-					payload = binary.LittleEndian.AppendUint32(payload, v)
-				}
-				for _, v := range packedCnts {
-					payload = binary.LittleEndian.AppendUint32(payload, v)
-				}
-				var payCRC uint32
-				if len(payload) > idCntStart {
-					payCRC = crc32.Checksum(payload[idCntStart:], streamCRCTable)
-				}
-				for _, v := range packedBases {
-					payload = binary.LittleEndian.AppendUint32(payload, v)
-				}
-				for _, v := range packedPos {
-					payload = binary.LittleEndian.AppendUint32(payload, v)
-				}
-
-				hdrs[b] = streamBlockHeader{
-					firstDocID:    uint64(p.ids[start]),
-					rows:          uint8(rows),
-					idW:           idW,
-					cntW:          cntW,
-					baseW:         baseW,
-					posW:          posW,
-					flags:         streamBlkFlagHasPos,
-					idsWords:      uint16(len(packedIDs)),
-					cntsWords:     uint16(len(packedCnts)),
-					basesWords:    uint16(len(packedBases)),
-					maxTF:         maxTF,
-					minDocLen:     minDL,
-					payloadRelOff: payRelOff,
-					posWords:      uint32(len(packedPos)),
-					payloadCRC:    payCRC,
-				}
-			}
+			enc.hdrs, enc.payload = hdrs, payload
 		}
-
-		entries[ti] = streamTermEntry{
-			hash:        h,
-			termMetaOff: uint64(sw.n),
-			docFreq:     uint32(n),
-			nBlocks:     uint32(nb),
-		}
-		for i := range hdrs {
-			bh := &hdrs[i]
-			binary.LittleEndian.PutUint64(hdrBuf[0:8], bh.firstDocID)
-			hdrBuf[8], hdrBuf[9], hdrBuf[10] = bh.rows, bh.idW, bh.cntW
-			hdrBuf[11], hdrBuf[12], hdrBuf[13] = bh.baseW, bh.posW, bh.flags
-			binary.LittleEndian.PutUint16(hdrBuf[14:16], bh.idsWords)
-			binary.LittleEndian.PutUint16(hdrBuf[16:18], bh.cntsWords)
-			binary.LittleEndian.PutUint16(hdrBuf[18:20], bh.basesWords)
-			binary.LittleEndian.PutUint32(hdrBuf[20:24], bh.maxTF)
-			binary.LittleEndian.PutUint32(hdrBuf[24:28], bh.minDocLen)
-			binary.LittleEndian.PutUint32(hdrBuf[28:32], bh.payloadRelOff)
-			binary.LittleEndian.PutUint32(hdrBuf[32:36], bh.posWords)
-			binary.LittleEndian.PutUint32(hdrBuf[36:40], bh.payloadCRC)
-			sw.write(hdrBuf[:])
-		}
-		sw.write(payload)
+		entries[ti] = enc.writeTerm(sw, h, n)
 		if sw.err != nil {
 			return sw.n, sw.err
 		}
 	}
 
+	docIDs := make([]DocID, 0, len(ix.docs))
+	for id := range ix.docs {
+		docIDs = append(docIDs, id)
+	}
+	slices.Sort(docIDs)
+	docLens := make([]uint32, len(docIDs))
+	for i, id := range docIDs {
+		docLens[i] = ix.docs[id].length
+	}
+	// Only posted spellings: Remove keeps a removed term's spelling, but
+	// a fresh index over the same documents would not hold it.
+	dictHashes := make([]uint64, 0, len(ix.dict))
+	for h := range ix.dict {
+		if ix.posted(h) {
+			dictHashes = append(dictHashes, h)
+		}
+	}
+	slices.Sort(dictHashes)
+	return writeStreamTail(sw, w, entries, docIDs, docLens, dictHashes, func(h uint64) []byte {
+		sp := ix.dict[h]
+		return ix.spellArena[sp.off : sp.off+sp.length]
+	}, ix.minDocLen, uint64(ix.nDocs), ix.tokens)
+}
+
+// streamTermEncoder stages one term's encoded blocks: headers and the packed
+// payload, plus the per-block packing lanes. A writer reuses one across
+// terms, so it holds a single term's blocks at a time.
+type streamTermEncoder struct {
+	deltas      [sealedBlockRows]uint32
+	freqsM1     [sealedBlockRows]uint32
+	baseVals    [sealedBlockRows]uint32
+	packedIDs   []uint32
+	packedCnts  []uint32
+	packedBases []uint32
+	packedPos   []uint32
+	gapsBuf     []uint32
+	hdrs        []streamBlockHeader
+	payload     []byte
+	hdrBuf      [streamBlkHdrSize]byte
+}
+
+// encodeOpen encodes one open posting run — ids ascending, entry i's
+// positions pos[off[i]:off[i+1]] ascending — into 128-row blocks with
+// exact (maxTF, minDocLen) headers, docLength giving each id's length.
+func (e *streamTermEncoder) encodeOpen(ids []DocID, off, pos []uint32, docLength func(DocID) uint32) error {
+	n := len(ids)
+	nb := (n + sealedBlockRows - 1) / sealedBlockRows
+	e.hdrs = extendN(e.hdrs[:0], nb)
+	e.payload = e.payload[:0]
+	for b := 0; b < nb; b++ {
+		start := b * sealedBlockRows
+		end := start + sealedBlockRows
+		if end > n {
+			end = n
+		}
+		rows := end - start
+		idW, cntW := uint8(0), uint8(0)
+		baseW, posW := uint8(1), uint8(0)
+		maxTF := uint32(0)
+		minDL := uint32(math.MaxUint32)
+		e.gapsBuf = e.gapsBuf[:0]
+
+		for i := 0; i < rows; i++ {
+			g := start + i
+			c := off[g+1] - off[g]
+			if c > maxTF {
+				maxTF = c
+			}
+			cm1 := c - 1
+			e.freqsM1[i] = cm1
+			if w := packWidthOf(cm1); w > cntW {
+				cntW = w
+			}
+			if dl := docLength(ids[g]); dl < minDL {
+				minDL = dl
+			}
+			e.baseVals[i] = pos[off[g]]
+			if w := packWidth(e.baseVals[i]); w > baseW {
+				baseW = w
+			}
+			if i > 0 {
+				d := uint64(ids[g]) - uint64(ids[g-1])
+				if d >= 1<<32 {
+					return fmt.Errorf("tin stream: docID gap %d exceeds 32 bits", d)
+				}
+				dm1 := uint32(d - 1)
+				e.deltas[i-1] = dm1
+				if w := packWidthOf(dm1); w > idW {
+					idW = w
+				}
+			}
+			base := off[g]
+			for k := base + 1; k < base+c; k++ {
+				gap := pos[k] - pos[k-1]
+				e.gapsBuf = append(e.gapsBuf, gap)
+				if w := packWidth(gap); w > posW {
+					posW = w
+				}
+			}
+		}
+		if minDL == math.MaxUint32 {
+			minDL = 0
+		}
+
+		e.packedIDs = e.packedIDs[:0]
+		if idW > 0 {
+			e.packedIDs = packAppend(e.deltas[:rows-1], idW, e.packedIDs)
+		}
+		e.packedCnts = e.packedCnts[:0]
+		if cntW > 0 {
+			e.packedCnts = packAppend(e.freqsM1[:rows], cntW, e.packedCnts)
+		}
+		e.packedBases = packAppend(e.baseVals[:rows], baseW, e.packedBases[:0])
+		e.packedPos = e.packedPos[:0]
+		if posW > 0 && len(e.gapsBuf) > 0 {
+			e.packedPos = packAppend(e.gapsBuf, posW, e.packedPos)
+		}
+
+		payload := e.payload
+		payRelOff := uint32(len(payload))
+		idCntStart := len(payload)
+		for _, v := range e.packedIDs {
+			payload = binary.LittleEndian.AppendUint32(payload, v)
+		}
+		for _, v := range e.packedCnts {
+			payload = binary.LittleEndian.AppendUint32(payload, v)
+		}
+		var payCRC uint32
+		if len(payload) > idCntStart {
+			payCRC = crc32.Checksum(payload[idCntStart:], streamCRCTable)
+		}
+		for _, v := range e.packedBases {
+			payload = binary.LittleEndian.AppendUint32(payload, v)
+		}
+		for _, v := range e.packedPos {
+			payload = binary.LittleEndian.AppendUint32(payload, v)
+		}
+		e.payload = payload
+
+		e.hdrs[b] = streamBlockHeader{
+			firstDocID:    uint64(ids[start]),
+			rows:          uint8(rows),
+			idW:           idW,
+			cntW:          cntW,
+			baseW:         baseW,
+			posW:          posW,
+			flags:         streamBlkFlagHasPos,
+			idsWords:      uint16(len(e.packedIDs)),
+			cntsWords:     uint16(len(e.packedCnts)),
+			basesWords:    uint16(len(e.packedBases)),
+			maxTF:         maxTF,
+			minDocLen:     minDL,
+			payloadRelOff: payRelOff,
+			posWords:      uint32(len(e.packedPos)),
+			payloadCRC:    payCRC,
+		}
+	}
+	return nil
+}
+
+// writeTerm writes the staged blocks of term h (n documents) at the
+// writer's offset and returns its directory entry.
+func (e *streamTermEncoder) writeTerm(sw *streamWriter, h uint64, n int) streamTermEntry {
+	entry := streamTermEntry{
+		hash:        h,
+		termMetaOff: uint64(sw.n),
+		docFreq:     uint32(n),
+		nBlocks:     uint32(len(e.hdrs)),
+	}
+	hdrBuf := e.hdrBuf[:]
+	for i := range e.hdrs {
+		bh := &e.hdrs[i]
+		binary.LittleEndian.PutUint64(hdrBuf[0:8], bh.firstDocID)
+		hdrBuf[8], hdrBuf[9], hdrBuf[10] = bh.rows, bh.idW, bh.cntW
+		hdrBuf[11], hdrBuf[12], hdrBuf[13] = bh.baseW, bh.posW, bh.flags
+		binary.LittleEndian.PutUint16(hdrBuf[14:16], bh.idsWords)
+		binary.LittleEndian.PutUint16(hdrBuf[16:18], bh.cntsWords)
+		binary.LittleEndian.PutUint16(hdrBuf[18:20], bh.basesWords)
+		binary.LittleEndian.PutUint32(hdrBuf[20:24], bh.maxTF)
+		binary.LittleEndian.PutUint32(hdrBuf[24:28], bh.minDocLen)
+		binary.LittleEndian.PutUint32(hdrBuf[28:32], bh.payloadRelOff)
+		binary.LittleEndian.PutUint32(hdrBuf[32:36], bh.posWords)
+		binary.LittleEndian.PutUint32(hdrBuf[36:40], bh.payloadCRC)
+		sw.write(hdrBuf)
+	}
+	sw.write(e.payload)
+	return entry
+}
+
+// writeStreamTail writes the term directory, the doc-length table (docIDs
+// ascending with their lengths), the dictionary (dictHashes ascending,
+// spelling resolving each), and the footer with its file CRC, returning the
+// stream's total size.
+func writeStreamTail(
+	sw *streamWriter,
+	w io.Writer,
+	entries []streamTermEntry,
+	docIDs []DocID,
+	docLens []uint32,
+	dictHashes []uint64,
+	spelling func(h uint64) []byte,
+	minDocLen uint32,
+	nDocs, tokens uint64,
+) (int64, error) {
 	dirOff := uint64(sw.n)
 	for _, e := range entries {
 		sw.u64(e.hash)
@@ -591,11 +664,6 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 
 	// Doc-length section.
 	docLenOff := uint64(sw.n)
-	docIDs := make([]DocID, 0, len(ix.docs))
-	for id := range ix.docs {
-		docIDs = append(docIDs, id)
-	}
-	slices.Sort(docIDs)
 	contig := true
 	if len(docIDs) > 0 {
 		base := uint64(docIDs[0])
@@ -620,17 +688,12 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 			sw.u64(uint64(id))
 		}
 	}
-	for _, id := range docIDs {
-		sw.u32(ix.docs[id].length)
+	for _, length := range docLens {
+		sw.u32(length)
 	}
 
 	// Flat CompactDict section (sorted by hash).
 	dictOff := uint64(sw.n)
-	dictHashes := make([]uint64, 0, len(ix.dict))
-	for h := range ix.dict {
-		dictHashes = append(dictHashes, h)
-	}
-	slices.Sort(dictHashes)
 	sw.u32(uint32(len(dictHashes)))
 	for _, h := range dictHashes {
 		sw.u64(h)
@@ -638,21 +701,20 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 	arenaOff := uint32(0)
 	sw.u32(0)
 	for _, h := range dictHashes {
-		arenaOff += ix.dict[h].length
+		arenaOff += uint32(len(spelling(h)))
 		sw.u32(arenaOff)
 	}
 	for _, h := range dictHashes {
-		sp := ix.dict[h]
-		sw.write(ix.spellArena[sp.off : sp.off+sp.length])
+		sw.write(spelling(h))
 	}
 
 	var ft [streamFooterSize]byte
 	copy(ft[0:4], streamMagic)
 	binary.LittleEndian.PutUint32(ft[4:8], streamVersion)
 	binary.LittleEndian.PutUint32(ft[8:12], streamFileFlagHasPositions)
-	binary.LittleEndian.PutUint32(ft[12:16], ix.minDocLen)
-	binary.LittleEndian.PutUint64(ft[16:24], uint64(ix.nDocs))
-	binary.LittleEndian.PutUint64(ft[24:32], ix.tokens)
+	binary.LittleEndian.PutUint32(ft[12:16], minDocLen)
+	binary.LittleEndian.PutUint64(ft[16:24], nDocs)
+	binary.LittleEndian.PutUint64(ft[24:32], tokens)
 	binary.LittleEndian.PutUint32(ft[32:36], uint32(len(entries)))
 	binary.LittleEndian.PutUint64(ft[36:44], dirOff)
 	binary.LittleEndian.PutUint64(ft[44:52], docLenOff)
@@ -954,7 +1016,7 @@ func (sr *SealedReader) ParseTINQL(input string) (Query, error) {
 
 func (sr *SealedReader) dictLookup(term uint64) (string, bool) {
 	b := sr.dict.Lookup(term)
-	if b == nil {
+	if b == nil || !sr.posted(term) {
 		return "", false
 	}
 	return string(b), true
@@ -1239,6 +1301,25 @@ func (sr *SealedReader) TopKTermWithStats(
 	scratch *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
+	sc, pooled := borrowScratch(scratch)
+	defer releaseScratch(sc, pooled)
+	return sr.topKTermStats(term, idfV, avg, boost, topK, nil, sc, out)
+}
+
+// topKTermStats is TopKTermWithStats over the reader's live documents:
+// dead (nil for a plain reader) drops tombstoned rows before any heap
+// push, so a dead document can never raise the threshold that prunes live
+// blocks. Block bounds stay sound under tombstones: (maxTF, minDocLen) of
+// a block's live rows can only be lower and longer than the header's, and
+// the bound is computed from the caller's statistics, not the reader's.
+func (sr *SealedReader) topKTermStats(
+	term uint64,
+	idfV, avg, boost float64,
+	topK int,
+	dead *Tombstones,
+	sc *SealedReadScratch,
+	out []Scored,
+) ([]Scored, StreamStats, error) {
 	var stats StreamStats
 	if sr.nDocs == 0 {
 		return out, stats, nil
@@ -1247,9 +1328,6 @@ func (sr *SealedReader) TopKTermWithStats(
 	if !ok || entry.docFreq == 0 {
 		return out, stats, nil
 	}
-	sc, pooled := borrowScratch(scratch)
-	defer releaseScratch(sc, pooled)
-
 	var err error
 	var hdrRead int64
 	sc.hdrBytes, sc.blkHdrs, hdrRead, err = sr.readBlockHeaders(entry, sc.hdrBytes, sc.blkHdrs)
@@ -1285,7 +1363,7 @@ func (sr *SealedReader) TopKTermWithStats(
 		stats.BlocksRead++
 		stats.BytesRead += nRead
 
-		rows := int(bl.rows)
+		rows := compactLive(dead, sc.ids[:], sc.cnts[:], int(bl.rows))
 		tf = extendN(tf[:0], rows)
 		dl = extendN(dl[:0], rows)
 		u32ToF64(sc.cnts[:rows], tf)
@@ -1342,13 +1420,43 @@ func (sr *SealedReader) TopKOrWANDWithStats(
 	scratch *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
+	sc, pooled := borrowScratch(scratch)
+	defer releaseScratch(sc, pooled)
+	return sr.topKOrWAND(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, sc, out)
+}
+
+// fillKidDF stages one document frequency per kid, in kid order, so the
+// kernels take plain values: a layered caller resolves its live
+// frequencies (with I/O and error latching) before the kernel runs.
+func (sc *SealedReadScratch) fillKidDF(kids []Query, df func(term uint64) int) []int {
+	dfs := sc.kidDF[:0]
+	for _, k := range kids {
+		dfs = append(dfs, df(k.Term))
+	}
+	sc.kidDF = dfs
+	return dfs
+}
+
+// topKOrWAND is TopKOrWANDWithStats over the reader's live documents, with
+// dfs[i] kid i's document frequency. A dead pivot (dead nil for a plain
+// reader) advances its cursors without scoring, before any heap push: a
+// dead document never raises the threshold. Block bounds stay sound for
+// the reason topKTermStats gives.
+func (sr *SealedReader) topKOrWAND(
+	kids []Query,
+	outerBoost float64,
+	topK int,
+	nDocs int,
+	avg float64,
+	dfs []int,
+	dead *Tombstones,
+	sc *SealedReadScratch,
+	out []Scored,
+) ([]Scored, StreamStats, error) {
 	var stats StreamStats
 	if sr.nDocs == 0 || nDocs == 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, stats, nil
 	}
-	sc, pooled := borrowScratch(scratch)
-	defer releaseScratch(sc, pooled)
-
 	wandHdrs := sc.wandHdrs[:0]
 	curs := sc.wandCurs[:0]
 	bounded := topK > 0
@@ -1377,7 +1485,7 @@ func (sr *SealedReader) TopKOrWANDWithStats(
 			kidIdx:   ki,
 			hdrStart: start,
 			hdrLen:   len(sc.blkHdrs),
-			idfV:     idf(nDocs, df(k.Term)),
+			idfV:     idf(nDocs, dfs[ki]),
 			boost:    k.boostOf(),
 			avg:      avg,
 			blk:      0,
@@ -1455,23 +1563,27 @@ func (sr *SealedReader) TopKOrWANDWithStats(
 		}
 
 		if curs[0].doc == pivot {
-			dl := float64(sr.docLength(pivot))
-			sum := 0.0
 			i := 0
 			for i < len(curs) && curs[i].doc == pivot {
-				if err := sr.streamWandEnsureLoaded(&curs[i], wandHdrs, sc, &stats); err != nil {
-					return out, stats, err
-				}
-				sum += bm25One(curs[i].idfV, avg, curs[i].boost, float64(curs[i].cnts[curs[i].wrow]), dl)
 				i++
 			}
-			c := Scored{Doc: pivot, Score: sum * outerBoost}
-			if bounded {
-				if len(h) < topK || worseScored(h[0], c) {
-					h = heapPush(h, topK, c)
+			if !dead.Has(pivot) {
+				dl := float64(sr.docLength(pivot))
+				sum := 0.0
+				for j := 0; j < i; j++ {
+					if err := sr.streamWandEnsureLoaded(&curs[j], wandHdrs, sc, &stats); err != nil {
+						return out, stats, err
+					}
+					sum += bm25One(curs[j].idfV, avg, curs[j].boost, float64(curs[j].cnts[curs[j].wrow]), dl)
 				}
-			} else {
-				h = append(h, c)
+				c := Scored{Doc: pivot, Score: sum * outerBoost}
+				if bounded {
+					if len(h) < topK || worseScored(h[0], c) {
+						h = heapPush(h, topK, c)
+					}
+				} else {
+					h = append(h, c)
+				}
 			}
 			for j := 0; j < i; j++ {
 				if err := sr.streamWandAdvance(&curs[j], wandHdrs, pivot+1, negBoost, sc, &stats); err != nil {
@@ -1532,18 +1644,35 @@ func (sr *SealedReader) TopKAndWithStats(
 	scratch *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
+	sc, pooled := borrowScratch(scratch)
+	defer releaseScratch(sc, pooled)
+	return sr.topKAnd(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, sc, out)
+}
+
+// topKAnd is TopKAndWithStats over the reader's live documents, with
+// dfs[i] kid i's document frequency. A dead intersection document (dead
+// nil for a plain reader) advances every cursor without scoring, before
+// any heap push.
+func (sr *SealedReader) topKAnd(
+	kids []Query,
+	outerBoost float64,
+	topK int,
+	nDocs int,
+	avg float64,
+	dfs []int,
+	dead *Tombstones,
+	sc *SealedReadScratch,
+	out []Scored,
+) ([]Scored, StreamStats, error) {
 	var stats StreamStats
 	if sr.nDocs == 0 || nDocs == 0 || len(kids) == 0 || !allTerms(kids) {
 		return out, stats, nil
 	}
-	sc, pooled := borrowScratch(scratch)
-	defer releaseScratch(sc, pooled)
-
 	// Reorder shortest-first by df (matching scoreAndTopKCore); the
 	// reorder drives the leapfrog only, never the summation order.
 	short := 0
 	for i := range kids {
-		if df(kids[i].Term) < df(kids[short].Term) {
+		if dfs[i] < dfs[short] {
 			short = i
 		}
 	}
@@ -1579,7 +1708,7 @@ func (sr *SealedReader) TopKAndWithStats(
 			kidIdx:   ki,
 			hdrStart: start,
 			hdrLen:   len(sc.blkHdrs),
-			idfV:     idf(nDocs, df(k.Term)),
+			idfV:     idf(nDocs, dfs[swappedLane(ki, short)]),
 			boost:    k.boostOf(),
 			avg:      avg,
 			blk:      0,
@@ -1609,25 +1738,28 @@ func (sr *SealedReader) TopKAndWithStats(
 			break
 		}
 		if allEqual {
-			dl := float64(sr.docLength(maxDoc))
-			sum := 0.0
-			// Fold in query-kid order (cursor short holds kid 0 and
-			// cursor 0 kid short): the canonical sum, identical to the
-			// in-memory AND cores and the streaming pipeline.
-			for ki := range curs {
-				c := &curs[swappedLane(ki, short)]
-				if err := sr.streamWandEnsureLoaded(c, wandHdrs, sc, &stats); err != nil {
-					return out, stats, err
+			if !dead.Has(maxDoc) {
+				dl := float64(sr.docLength(maxDoc))
+				sum := 0.0
+				// Fold in query-kid order (cursor short holds kid 0
+				// and cursor 0 kid short): the canonical sum,
+				// identical to the in-memory AND cores and the
+				// streaming pipeline.
+				for ki := range curs {
+					c := &curs[swappedLane(ki, short)]
+					if err := sr.streamWandEnsureLoaded(c, wandHdrs, sc, &stats); err != nil {
+						return out, stats, err
+					}
+					sum += bm25One(c.idfV, avg, c.boost, float64(c.cnts[c.wrow]), dl)
 				}
-				sum += bm25One(c.idfV, avg, c.boost, float64(c.cnts[c.wrow]), dl)
-			}
-			c := Scored{Doc: maxDoc, Score: sum * outerBoost}
-			if bounded {
-				if len(h) < topK || worseScored(h[0], c) {
-					h = heapPush(h, topK, c)
+				c := Scored{Doc: maxDoc, Score: sum * outerBoost}
+				if bounded {
+					if len(h) < topK || worseScored(h[0], c) {
+						h = heapPush(h, topK, c)
+					}
+				} else {
+					h = append(h, c)
 				}
-			} else {
-				h = append(h, c)
 			}
 			nextTarget := maxDoc + 1
 			for i := range curs {
@@ -1857,14 +1989,32 @@ func (sr *SealedReader) TopKPhrase(
 	}
 	sc, pooled := borrowScratch(scratch)
 	defer releaseScratch(sc, pooled)
+	matched, tf, dl, err := sr.phraseCollect(ph, slop, nil, sc, &stats)
+	if err != nil {
+		return out, stats, err
+	}
+	return sr.phraseTopK(sc, matched, tf, dl, idf(int(sr.nDocs), len(matched)), sr.AvgDocLen(), boost, topK, out), stats, nil
+}
 
+// phraseCollect gathers a phrase's matching live documents (dead nil for a
+// plain reader) with their occurrence counts and lengths into sc.phMatched,
+// sc.tf, and sc.dl, which the returned slices alias. Scoring is the
+// caller's: a layered phrase needs both layers' match counts before its
+// idf exists.
+func (sr *SealedReader) phraseCollect(
+	ph []PhrasePos,
+	slop int,
+	dead *Tombstones,
+	sc *SealedReadScratch,
+	stats *StreamStats,
+) ([]DocID, []float64, []float64, error) {
 	anchor := -1
 	for i, slot := range ph {
 		if slot.Any {
 			continue
 		}
 		if len(slot.Alts) == 0 {
-			return out, stats, nil
+			return nil, nil, nil, nil
 		}
 		if anchor == -1 {
 			anchor = i
@@ -1878,24 +2028,22 @@ func (sr *SealedReader) TopKPhrase(
 		dl := sc.dl[:0]
 		for i, length := range sr.lenVals {
 			if length >= nLen && length > 0 {
-				var id DocID
-				if sr.lenContig {
-					id = DocID(sr.lenBase + uint64(i))
-				} else {
-					id = DocID(sr.lenIDs[i])
+				id := sr.docAt(i)
+				if dead.Has(id) {
+					continue
 				}
 				matched = append(matched, id)
 				tf = append(tf, float64(length-nLen+1))
 				dl = append(dl, float64(length))
 			}
 		}
-		sc.phMatched = matched[:0]
-		return sr.phraseTopK(sc, matched, tf, dl, boost, topK, out), stats, nil
+		sc.phMatched, sc.tf, sc.dl = matched[:0], tf[:0], dl[:0]
+		return matched, tf, dl, nil
 	}
 
 	// One positional cache per distinct alternative, sized before use.
-	if err := sr.openPhraseCaches(sc, ph, &stats); err != nil {
-		return out, stats, err
+	if err := sr.openPhraseCaches(sc, ph, stats); err != nil {
+		return nil, nil, nil, err
 	}
 	for t, slot := range ph {
 		if slot.Any {
@@ -1909,7 +2057,7 @@ func (sr *SealedReader) TopKPhrase(
 			}
 		}
 		if !anyLive {
-			return out, stats, nil
+			return nil, nil, nil, nil
 		}
 	}
 
@@ -1927,9 +2075,9 @@ func (sr *SealedReader) TopKPhrase(
 				continue
 			}
 			var err error
-			slotDocs, err = sr.collectTermDocIDs(tc, sc, &stats, slotDocs)
+			slotDocs, err = sr.collectTermDocIDs(tc, sc, stats, slotDocs)
 			if err != nil {
-				return out, stats, err
+				return nil, nil, nil, err
 			}
 		}
 		if len(slot.Alts) > 1 && len(slotDocs) > 1 {
@@ -1945,7 +2093,7 @@ func (sr *SealedReader) TopKPhrase(
 		sc.phSlotDocs = slotDocs[:0]
 		if len(cands) == 0 {
 			sc.phCands = cands
-			return out, stats, nil
+			return nil, nil, nil, nil
 		}
 	}
 
@@ -1959,7 +2107,7 @@ func (sr *SealedReader) TopKPhrase(
 
 	for _, doc := range cands {
 		docLen := sr.docLength(doc)
-		if docLen == 0 {
+		if docLen == 0 || dead.Has(doc) {
 			continue
 		}
 		stage := posStage[:0]
@@ -1976,9 +2124,9 @@ func (sr *SealedReader) TopKPhrase(
 					continue
 				}
 				var err error
-				stage, err = sr.appendTermDocPositions(tc, doc, sc, &stats, stage)
+				stage, err = sr.appendTermDocPositions(tc, doc, sc, stats, stage)
 				if err != nil {
-					return out, stats, err
+					return nil, nil, nil, err
 				}
 			}
 			tail := stage[start:]
@@ -2010,19 +2158,17 @@ func (sr *SealedReader) TopKPhrase(
 		}
 	}
 	clear(lists)
-	sc.phCands, sc.phSlots, sc.phStage, sc.phLists, sc.phMatched = cands[:0], slotsBuf[:0], posStage[:0], lists[:0], matched[:0]
-	return sr.phraseTopK(sc, matched, tf, dl, boost, topK, out), stats, nil
+	sc.phCands, sc.phSlots, sc.phStage, sc.phLists = cands[:0], slotsBuf[:0], posStage[:0], lists[:0]
+	sc.phMatched, sc.tf, sc.dl = matched[:0], tf[:0], dl[:0]
+	return matched, tf, dl, nil
 }
 
 // phraseTopK scores a phrase's matched documents from their occurrence
-// counts and appends the ranked top-K.
-func (sr *SealedReader) phraseTopK(sc *SealedReadScratch, matched []DocID, tf, dl []float64, boost float64, topK int, out []Scored) []Scored {
+// counts under (idfV, avg) and appends the ranked top-K.
+func (sr *SealedReader) phraseTopK(sc *SealedReadScratch, matched []DocID, tf, dl []float64, idfV, avg, boost float64, topK int, out []Scored) []Scored {
 	if len(matched) == 0 {
-		sc.tf, sc.dl = tf[:0], dl[:0]
 		return out
 	}
-	idfV := idf(int(sr.nDocs), len(matched))
-	avg := sr.AvgDocLen()
 	scores := bm25Scores(idfV, avg, boost, tf, dl, sc.sc[:0])
 	h := sc.heap[:0]
 	for i, d := range matched {
