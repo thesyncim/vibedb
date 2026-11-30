@@ -432,6 +432,29 @@ func waitOwnerTransferIngressItems(t *testing.T, owner *Owner, want int) {
 	}
 }
 
+// waitOwnerTransferQueued waits until want requests sit in the ingress channel.
+// publish charges ingressItems before its channel send, so the charge alone
+// proves neither that a request is visible to the owner nor the order in which
+// concurrent publishers land; a script that steps a parked owner one turn at a
+// time must sequence on the channel itself.
+func waitOwnerTransferQueued(t *testing.T, owner *Owner, want int) {
+	t.Helper()
+	timer := time.NewTimer(leaderTransferTestTimeout)
+	defer timer.Stop()
+	for {
+		queued := len(owner.ingress)
+		if queued >= want {
+			return
+		}
+		select {
+		case <-timer.C:
+			t.Fatalf("timed out waiting for queued transfer requests=%d, want at least %d", queued, want)
+		default:
+			runtime.Gosched()
+		}
+	}
+}
+
 func assertOwnerTransferIngressEmpty(t *testing.T, owner *Owner) {
 	t.Helper()
 	timer := time.NewTimer(leaderTransferTestTimeout)
@@ -630,7 +653,9 @@ func TestOwnerLeaderTransferCancellationSweepRetainsAppend(t *testing.T) {
 				ctx, fixture.fences[index], 2,
 			)
 		}()
-		waitOwnerTransferIngressItems(t, fixture.owner, index+1)
+		// The owner is parked in RunOne, so the channel holds every request in
+		// publication order and pendingTransferOrder becomes groups[0..4].
+		waitOwnerTransferQueued(t, fixture.owner, index+1)
 	}
 
 	preparedGroups := make(map[raftmember.GroupKey]struct{}, transferGroups)
@@ -700,6 +725,9 @@ func TestOwnerLeaderTransferCancellationSweepRetainsAppend(t *testing.T) {
 	// The canceled entries have already settled and released their charges; the
 	// survivor, tail, and newly appended request are the three live entries.
 	waitOwnerTransferIngressItems(t, fixture.owner, 3)
+	// The owner is parked in the survivor's ready check; the appended request
+	// must already be queued when the sweep resumes.
+	waitOwnerTransferQueued(t, fixture.owner, 1)
 	releaseReady()
 	waitOwnerTransfer(t, fixture.host.runOneBlocked)
 	fixture.host.runOneRelease <- struct{}{}

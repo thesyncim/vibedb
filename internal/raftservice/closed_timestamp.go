@@ -74,7 +74,9 @@ type closedTimestampEmission struct {
 	// issuedWall paces barriers by EmitInterval.
 	issuedWall int64
 	// demand is set when a ReadStale read for this group had to fall back to
-	// the leader. It arms exactly one barrier; the group then re-quiesces.
+	// the leader. It arms exactly one barrier issued after the demand, so a
+	// demand arriving while a barrier is in flight outlives that barrier; the
+	// group then re-quiesces.
 	demand bool
 	// The in-flight barrier: its ReadIndex context, the candidate
 	// min(t0, pending-write cap) captured before it was issued, and the
@@ -374,13 +376,19 @@ func (owner *Owner) publishClosedTimestamp(
 // issue it immediately: a group served through a read authority may issue no
 // ReadIndex and see no tick, so waiting for one could wait forever. A failed
 // attempt stays armed and is retried after the next completed Host turn.
+//
+// The demanded barrier reads its candidate after the demand. An in-flight
+// barrier read its candidate earlier, possibly below the demanding read's
+// cut, so it does not answer the demand: the demand stays armed across it and
+// issues one follow-up barrier once it completes. Demands arriving meanwhile
+// coalesce into that one barrier.
 func (owner *Owner) noteStaleReadDemand(group raftmember.GroupKey, term uint64) {
 	if owner.closedTSPropagator.Load() == nil {
 		return
 	}
 	member, found := owner.members[group]
-	if !found || (member.closedEmit.term == term && (member.closedEmit.demand || member.closedEmit.inflight)) {
-		// An armed or in-flight barrier of this term already answers it.
+	if !found || (member.closedEmit.term == term && member.closedEmit.demand) {
+		// An armed, not yet issued barrier of this term already answers it.
 		return
 	}
 	had := member.closedTimestampWork()
