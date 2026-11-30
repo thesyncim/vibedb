@@ -103,7 +103,14 @@ bytes. Child roots follow the shard's rule,
   `"descendant_roots": "nested"`. Neither `vibedb cluster dev` nor
   `CREATE TABLE` sets it: `vibedb-shard` does not register an adopted split
   child as a split source and refuses child preparation for a split of one,
-  so the gateway refuses that split before admission instead.
+  so the gateway refuses that split before admission instead. The refusal is
+  returned before the next pressure cut is published, so while that child
+  stays the selected source the controller re-selects it on every tick and
+  admits no other split or move for that catalog generation.
+- A source is sealed only when its replicated state holds no exactly-once
+  session (`splitcontroller: retained session transfer is required`
+  otherwise). Nothing transfers or retires a session on the split's behalf,
+  so a split waits at the seal step for as long as one remains.
 - A derived child is refused, before admission, when its creating operation
   is still journaled, its schema generation advanced, any replica moved off
   its creation replicas, its lineage is deeper than 8, or its nested root
