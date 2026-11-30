@@ -27,7 +27,12 @@ var (
 )
 
 const (
-	DefaultRetainedPruneKeys       = 256
+	// A retained prune deletes one relation's keys in one replicated command,
+	// and the state machine refuses a relation batch above its distinct-
+	// mutation limit. The default is that limit's ceiling: a larger batch
+	// could be planned and persisted but never applied, and its retry would
+	// replan the same batch forever.
+	DefaultRetainedPruneKeys       = replicatedstate.MaxDistinctMutations
 	DefaultRetainedPruneKeyBytes   = 1 << 20
 	DefaultRetainedPruneBatchBytes = replication.MaxCommandBytes
 	DefaultRetainedPruneScanRows   = 64 << 10
