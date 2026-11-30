@@ -199,11 +199,17 @@ func TestPlanObservationServiceRejectsWrongServingFence(t *testing.T) {
 	}
 }
 
-func TestCatalogPlanObservationPeerDirectoryBindsExactRF3Cut(t *testing.T) {
+// catalogPlanObservationDirectoryFixture publishes one RF3 shard whose
+// manifest names replicas a, b and c by leaders, and returns a request that
+// carries endpoints together with a directory over that catalog.
+func catalogPlanObservationDirectoryFixture(
+	t *testing.T, leaders, endpoints []distribution.EndpointID,
+) (*CatalogPlanObservationPeerDirectory, PlanObservationRequest, []gateway.ReplicatedReplicaDescriptor) {
+	t.Helper()
 	manifest, err := distribution.NewManifest("orders", 11, []distribution.Shard{{
 		ID: "source", AllocationGeneration: 7,
 		Range:   distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
-		Leaders: []distribution.EndpointID{"data-a", "data-b", "data-c"}, Epoch: 5,
+		Leaders: leaders, Epoch: 5,
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -264,13 +270,21 @@ func TestCatalogPlanObservationPeerDirectoryBindsExactRF3Cut(t *testing.T) {
 		Operation:         OperationID(sha256.Sum256([]byte("operation"))),
 		CatalogGeneration: 19, CatalogDigest: digest, Distribution: "orders",
 		Shard: "source", Allocation: 7, Group: group, Command: command,
-		ControlEndpoints: []distribution.EndpointID{"control-a", "control-b", "control-c"},
+		ControlEndpoints: endpoints,
 	}
 	request.RequestDigest = planObservationRequestDigest(request)
 	directory, err := NewCatalogPlanObservationPeerDirectory(planObservationCatalogReader{snapshot})
 	if err != nil {
 		t.Fatal(err)
 	}
+	return directory, request, replicas
+}
+
+func TestCatalogPlanObservationPeerDirectoryBindsExactRF3Cut(t *testing.T) {
+	directory, request, replicas := catalogPlanObservationDirectoryFixture(t,
+		[]distribution.EndpointID{"data-a", "data-b", "data-c"},
+		[]distribution.EndpointID{"control-a", "control-b", "control-c"},
+	)
 	peer, err := directory.ResolvePlanObservationPeer(t.Context(), request, "control-b")
 	if err != nil || peer.MemberID != 2 || peer.Node != replicas[1].Node {
 		t.Fatalf("peer=%+v err=%v", peer, err)
@@ -279,6 +293,28 @@ func TestCatalogPlanObservationPeerDirectoryBindsExactRF3Cut(t *testing.T) {
 	request.RequestDigest = planObservationRequestDigest(request)
 	if _, err = directory.ResolvePlanObservationPeer(t.Context(), request, "control-b"); !errors.Is(err, ErrPlanObservation) {
 		t.Fatalf("wrong command error=%v", err)
+	}
+}
+
+// A published split child's manifest names its replicas by native endpoint,
+// so a plan that splits that child again requests exactly those endpoints.
+func TestCatalogPlanObservationPeerDirectoryResolvesNativeNamedPublishedShard(t *testing.T) {
+	leaders := []distribution.EndpointID{"native-a", "native-b", "native-c"}
+	directory, request, replicas := catalogPlanObservationDirectoryFixture(t, leaders, leaders)
+	for index, endpoint := range leaders {
+		peer, err := directory.ResolvePlanObservationPeer(t.Context(), request, endpoint)
+		if err != nil || peer.MemberID != replicas[index].Member || peer.Node != replicas[index].Node {
+			t.Fatalf("endpoint %s peer=%+v err=%v", endpoint, peer, err)
+		}
+	}
+	for index, endpoint := range []distribution.EndpointID{"data-a", "control-b"} {
+		peer, err := directory.ResolvePlanObservationPeer(t.Context(), request, endpoint)
+		if err != nil || peer.MemberID != replicas[index].Member {
+			t.Fatalf("endpoint %s peer=%+v err=%v", endpoint, peer, err)
+		}
+	}
+	if _, err := directory.ResolvePlanObservationPeer(t.Context(), request, "native-d"); !errors.Is(err, ErrPlanObservation) {
+		t.Fatalf("unknown endpoint error=%v", err)
 	}
 }
 

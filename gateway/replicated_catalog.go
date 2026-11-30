@@ -205,9 +205,9 @@ func (snapshot *Snapshot) attachReplicatedMetadata(
 			address, endpointExists := snapshot.endpoints[replica.Endpoint]
 			nativeAddress, nativeExists := snapshot.endpoints[replica.NativeEndpoint]
 			controlAddress, controlExists := snapshot.endpoints[replica.ControlEndpoint]
-			// Static RF3 manifests name peer endpoints; certified split
-			// manifests name native endpoints. Both must resolve to this
-			// exact replica, whose transport roles remain stored separately.
+			// The manifest leader at this ordinal must name this exact replica
+			// by one of its manifest aliases (manifestEndpointNamesReplica);
+			// its transport roles remain stored separately.
 			if replica.Member == 0 || replica.Node == (rafttransport.NodeID{}) ||
 				replica.StoreID == ([16]byte{}) || replica.NodeIncarnation == 0 ||
 				replica.Endpoint == "" || replica.NativeEndpoint == "" || replica.ControlEndpoint == "" ||
@@ -215,7 +215,7 @@ func (snapshot *Snapshot) attachReplicatedMetadata(
 				replica.ControlEndpoint == replica.NativeEndpoint || !endpointExists || !nativeExists ||
 				!controlExists || address == "" || nativeAddress == "" || controlAddress == "" ||
 				address == nativeAddress || address == controlAddress || nativeAddress == controlAddress ||
-				(replica.Endpoint != manifestEndpoint && replica.NativeEndpoint != manifestEndpoint) {
+				!replica.NamedByManifestEndpoint(manifestEndpoint) {
 				return &CatalogError{Reason: fmt.Sprintf(
 					"replicated shard %q/%q replica %d does not match its manifest endpoint",
 					descriptor.Distribution, descriptor.Shard, replicaOrdinal,
