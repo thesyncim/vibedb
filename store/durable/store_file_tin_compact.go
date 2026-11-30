@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/tin"
@@ -269,8 +270,13 @@ func removeTinCompactLeftovers(sidecar string) {
 	if sidecar == "" {
 		return
 	}
-	matches, _ := filepath.Glob(sidecar + tinCompactInfix + "*")
-	for _, m := range matches {
-		_ = os.Remove(m)
+	// The prefix matches literally: a directory or collection name may hold
+	// glob metacharacters.
+	dir, prefix := filepath.Dir(sidecar), filepath.Base(sidecar)+tinCompactInfix
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), prefix) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
 	}
 }
