@@ -306,16 +306,23 @@ func (directory *CatalogPlanObservationPeerDirectory) ResolvePlanObservationPeer
 		route.AllocationGeneration != uint64(request.Allocation) || route.Command != request.Command {
 		return PlanObservationPeer{}, ErrPlanObservation
 	}
-	for _, replica := range route.Replicas {
-		if distribution.EndpointID(replica.ControlEndpoint) == endpoint ||
-			distribution.EndpointID(replica.Endpoint) == endpoint {
-			if replica.Node == (rafttransport.NodeID{}) || replica.Member == 0 {
-				return PlanObservationPeer{}, ErrPlanObservation
+	// Request endpoints are the shard's manifest leaders, which name a replica
+	// by its data or native alias. A caller may also address a member by its
+	// shard-control endpoint, the service the observation stream opens; that
+	// is accepted here by design and is not a manifest alias.
+	replica, _, found := route.ReplicaForManifestEndpoint(endpoint)
+	if !found {
+		for _, candidate := range route.Replicas {
+			if distribution.EndpointID(candidate.ControlEndpoint) == endpoint {
+				replica, found = candidate, true
+				break
 			}
-			return PlanObservationPeer{Node: replica.Node, MemberID: replica.Member}, nil
 		}
 	}
-	return PlanObservationPeer{}, ErrPlanObservation
+	if !found || replica.Node == (rafttransport.NodeID{}) || replica.Member == 0 {
+		return PlanObservationPeer{}, ErrPlanObservation
+	}
+	return PlanObservationPeer{Node: replica.Node, MemberID: replica.Member}, nil
 }
 
 type PlanObservationStreamOpener interface {

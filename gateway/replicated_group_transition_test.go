@@ -105,6 +105,56 @@ func TestBuildGroupOwnedShardTransitionReplacesNonFirstRouteLeader(t *testing.T)
 	}
 }
 
+// A published split child's manifest names its replicas by native endpoint.
+// Replacing one keeps the alias in the manifest and the exact target identity
+// in the roster.
+func TestBuildGroupOwnedShardTransitionReplacesNativeNamedRouteLeader(t *testing.T) {
+	config, endpoints, source := testReplicatedCatalogInput(t)
+	shard, _ := config.Manifests[0].ShardInfo(0)
+	other, _ := config.Manifests[0].ShardInfo(1)
+	shard.Leaders = []distribution.EndpointID{"ep-a-native", "ep-c-native", "ep-d-native"}
+	manifest, err := distribution.NewManifest(
+		config.Manifests[0].Distribution(), config.Manifests[0].Version(), []distribution.Shard{shard, other},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Manifests[0] = manifest
+	source.LogicalSchemaDigest = [32]byte{0x93}
+	testReplicatedCatalogEnrollTarget(&source)
+	current, err := NewSnapshotWithReplicatedMetadata(config, endpoints, 5, nil, nil, []ReplicatedShardDescriptor{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current, err = initialCatalogState(current); err != nil {
+		t.Fatal(err)
+	}
+	source = current.ReplicatedShardDescriptors()[0]
+	_, _, target, command := testCertifiedReplicaReplacement(t, current, source)
+	intent := testGroupTransitionIntent(t, current, source, target, source.Replicas[1].Member)
+
+	next, err := BuildGroupOwnedShardTransition(current, intent, TransitionPhasePreRemove, target, command)
+	if err != nil {
+		t.Fatalf("build pre-remove transition: %v", err)
+	}
+	published, _ := next.Manifest(source.Distribution)
+	ordinal, _ := manifestShardOrdinal(published, source.Shard)
+	for index, want := range []distribution.EndpointID{"ep-a-native", target.NativeEndpoint, "ep-d-native"} {
+		if leader, ok := published.ShardLeaderAt(ordinal, index); !ok || leader != want {
+			t.Fatalf("leader %d = %q, want %q", index, leader, want)
+		}
+	}
+	descriptor := next.ReplicatedShardDescriptors()[0]
+	if descriptor.Replicas[1] != target {
+		t.Fatalf("transition roster replica 1 = %+v, want exact target %+v", descriptor.Replicas[1], target)
+	}
+	postCommand := command
+	postCommand.ReplicaSetVersion++
+	if _, err = BuildGroupOwnedShardTransition(next, intent, TransitionPhasePostRemove, target, postCommand); err != nil {
+		t.Fatalf("build post-remove transition: %v", err)
+	}
+}
+
 func TestGroupTransitionReceiptAtomicRecoveryAndOwnerFence(t *testing.T) {
 	authority, client, current := newCatalogAuthorityFixtureWithDescriptor(t, func(source *ReplicatedShardDescriptor) {
 		source.LogicalSchemaDigest = [32]byte{0x93}

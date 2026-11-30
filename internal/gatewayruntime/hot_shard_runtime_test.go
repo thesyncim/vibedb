@@ -173,6 +173,30 @@ func TestGatewayHotShardPressurePassCreatesExactEnrolledReplicaMove(t *testing.T
 	}
 }
 
+// A published split child's manifest names its replicas by native endpoint,
+// so a hot move selection names its source by that endpoint.
+func TestGatewayHotReplicaMoveResolvesNativeNamedSource(t *testing.T) {
+	catalog, _, observations := gatewayHotShardMoveFixtureWithLeaders(t,
+		[]distribution.EndpointID{"one-native", "two-native", "three-native"})
+	group := catalog.ReplicatedShardDescriptors()[0].Group
+	factory := gatewayHotReplicaMoveFactory{observations: observations, grants: observations}
+	plan, err := factory.BuildHotReplicaMove(context.Background(), catalog, [32]byte{7}, hotshard.MoveWork{
+		Group: group,
+		Selection: topologyscheduler.ReplicaMoveSelection{
+			Source:         autosplit.SourceIdentity{Distribution: "data", Shard: "all"},
+			SourceEndpoint: "one-native", TargetEndpoint: "target",
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildHotReplicaMove: %v", err)
+	}
+	request := plan.Request()
+	if request.RetiringMember != 1 || request.SnapshotSourceMember == 1 || request.TargetMember != 4 ||
+		request.Source != "one-native" {
+		t.Fatalf("move request = %+v", request)
+	}
+}
+
 func TestGatewayHotShardOutcomeUnknownRestartRetriesSameOperation(t *testing.T) {
 	catalog, record, observations := gatewayHotShardMoveFixture(t)
 	submitter := &gatewayHotMoveSubmitter{fail: true}
@@ -243,12 +267,21 @@ func gatewayHotShardMoveFixture(
 	t testing.TB,
 ) (*gateway.Snapshot, gateway.ReplicatedPressureRecord, gatewayHotMoveObservations) {
 	t.Helper()
+	return gatewayHotShardMoveFixtureWithLeaders(t, []distribution.EndpointID{"one", "two", "three"})
+}
+
+// gatewayHotShardMoveFixtureWithLeaders names replicas one, two and three in
+// the manifest by leaders, either their data or their native endpoints.
+func gatewayHotShardMoveFixtureWithLeaders(
+	t testing.TB, leaders []distribution.EndpointID,
+) (*gateway.Snapshot, gateway.ReplicatedPressureRecord, gatewayHotMoveObservations) {
+	t.Helper()
 	group := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
 		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}
 	manifest, err := distribution.NewManifest("data", 7, []distribution.Shard{{
 		ID: "all", AllocationGeneration: 11,
 		Range:   distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
-		Leaders: []distribution.EndpointID{"one", "two", "three"}, Epoch: 13,
+		Leaders: leaders, Epoch: 13,
 	}})
 	if err != nil {
 		t.Fatal(err)

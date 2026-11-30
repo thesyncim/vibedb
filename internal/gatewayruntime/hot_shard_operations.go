@@ -45,13 +45,12 @@ func (factory gatewayHotReplicaMoveFactory) BuildHotReplicaMove(
 			work.Selection.Source.Distribution, work.Selection.Source.Shard, work.Selection.TargetEndpoint, hotshard.ErrInvalidPressureCut)
 	}
 
-	var retiring, donor gateway.ReplicatedEndpoint
-	for _, replica := range route.Serving.Replicas {
-		if distribution.EndpointID(replica.Endpoint) == work.Selection.SourceEndpoint {
-			retiring = replica
-			continue
-		}
-		if donor.Member == 0 {
+	// The selection's source is the shard's manifest leader, which names the
+	// retiring replica by its data or native alias.
+	retiring, retiringOrdinal, _ := route.Serving.ReplicaForManifestEndpoint(work.Selection.SourceEndpoint)
+	var donor gateway.ReplicatedEndpoint
+	for ordinal, replica := range route.Serving.Replicas {
+		if ordinal != retiringOrdinal && donor.Member == 0 {
 			donor = replica
 		}
 	}
