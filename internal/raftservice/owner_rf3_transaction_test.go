@@ -775,12 +775,14 @@ func TestRF3IsolatedLeaderCannotCompleteTransactionRecoveryRead(t *testing.T) {
 			},
 		},
 	)
-	// An isolated leader either exhausts the read deadline or observes its
-	// genuine quorum-loss stepdown first; both prove the read cannot
-	// complete. Faster store paths park the read in the ReadIndex wait
-	// sooner, so the stepdown increasingly wins this race — assert
-	// non-completion, not which loss surfaces first.
-	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, raftmodel.ErrReadLeadershipLost) ||
+	// The property is that an isolated leader never completes the read. It
+	// refuses in one of three ways, depending on where its CheckQuorum
+	// step-down lands relative to the read: admission after the step-down
+	// refuses with not-leader, a read parked in the ReadIndex wait fails with
+	// leadership lost, and a read whose deadline expires first reports that.
+	// Every other error would be a broken setup, not a refusal.
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, raftmodel.ErrReadLeadershipLost) &&
+		!errors.Is(err, raftmodel.ErrNotLeader) ||
 		lease != nil || len(result.Records) != 0 {
 		t.Fatalf("isolated leader recovery result=%+v lease=%T err=%v", result, lease, err)
 	}
