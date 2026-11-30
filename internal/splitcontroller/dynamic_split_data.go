@@ -211,7 +211,7 @@ func (registry *DynamicSplitData) AuthorizeTail(
 	return false
 }
 
-func (registry *DynamicSplitData) retireTerminal(operation OperationID, digest [32]byte) error {
+func (registry *DynamicSplitData) retireTerminal(ctx context.Context, operation OperationID, digest [32]byte) error {
 	if registry == nil {
 		return nil
 	}
@@ -223,14 +223,8 @@ func (registry *DynamicSplitData) retireTerminal(operation OperationID, digest [
 	}
 	registry.mu.RUnlock()
 	if source != nil && plan != nil {
-		for {
-			done, err := source.ExecuteFinishAndReclaimCapture(plan, defaultCaptureReclaimBatchLimit)
-			if err != nil {
-				return err
-			}
-			if done {
-				break
-			}
+		if err := source.retireAndReclaimCapture(ctx, plan); err != nil {
+			return err
 		}
 	}
 	return registry.retire(operation, digest)

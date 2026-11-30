@@ -273,7 +273,7 @@ type SnapshotArtifactCursor struct {
 	currentCollection     SnapshotArtifactCollection
 	nextRelation          replication.RelationID
 	stateRowSeen          bool
-	routeGateRows         uint64
+	uncountedSystemRows   uint64
 	captureImageDigest    [sha256.Size]byte
 }
 
@@ -1194,7 +1194,7 @@ func ContinueSnapshotArtifact(
 			seenState, err := consumeSnapshotArtifactRows(
 				chunk, rowPayload, visit, candidate.previousKey[:], &previousKeyBytes,
 				candidate.expectedStateDocument, candidate.stateRowSeen,
-				&candidate.routeGateRows, &transactionScratch,
+				&candidate.uncountedSystemRows, &transactionScratch,
 			)
 			if err != nil {
 				return SnapshotArtifactManifest{}, &current, err
@@ -1207,12 +1207,12 @@ func ContinueSnapshotArtifact(
 			var priorRelationRows uint64
 			if chunk.Collection == SnapshotArtifactSystem {
 				candidate.manifest.SystemRows += chunk.Rows
-				if candidate.routeGateRows != 0 {
+				if candidate.uncountedSystemRows != 0 {
 					baseRows, ok := stateSystemRowCount(candidate.manifest.State)
-					if !ok || baseRows > math.MaxUint64-candidate.routeGateRows ||
-						candidate.manifest.SystemRows != baseRows+candidate.routeGateRows {
+					if !ok || baseRows > math.MaxUint64-candidate.uncountedSystemRows ||
+						candidate.manifest.SystemRows != baseRows+candidate.uncountedSystemRows {
 						return SnapshotArtifactManifest{}, &current,
-							fmt.Errorf("%w: route-gate row accounting", ErrSnapshotArtifact)
+							fmt.Errorf("%w: uncounted system row accounting", ErrSnapshotArtifact)
 					}
 				}
 			} else if chunk.Collection == SnapshotArtifactUser {
@@ -1287,7 +1287,7 @@ func ContinueSnapshotArtifact(
 			}
 			if err := validateSnapshotArtifactFooter(
 				footer[:], current.manifest, current.previousDigest,
-				current.encodedBytes, current.stateRowSeen, current.routeGateRows,
+				current.encodedBytes, current.stateRowSeen, current.uncountedSystemRows,
 			); err != nil {
 				return SnapshotArtifactManifest{}, &current, err
 			}
@@ -1430,10 +1430,10 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 		uint64(completedRelations), false,
 	)
 	wantSystemRows, systemRowsOK := stateSystemRowCount(cursor.manifest.State)
-	if wantSystemRows > math.MaxUint64-cursor.routeGateRows {
+	if wantSystemRows > math.MaxUint64-cursor.uncountedSystemRows {
 		systemRowsOK = false
 	} else {
-		wantSystemRows += cursor.routeGateRows
+		wantSystemRows += cursor.uncountedSystemRows
 	}
 	if err != nil || headerDigest != cursor.manifest.HeaderDigest ||
 		!encodedBytesOK || cursor.encodedBytes != wantEncodedBytes ||
@@ -1446,7 +1446,7 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 			cursor.manifest.CaptureRows != 0 ||
 			cursor.manifest.PayloadBytes != 0 || cursor.previousKeyBytes != 0 ||
 			cursor.currentCollection != SnapshotArtifactSystem || cursor.stateRowSeen ||
-			cursor.routeGateRows != 0 ||
+			cursor.uncountedSystemRows != 0 ||
 			cursor.previousDigest != cursor.manifest.HeaderDigest ||
 			cursor.captureImageDigest != snapshotArtifactEmptyCaptureImageDigest() {
 			return fmt.Errorf("%w: empty resume prefix", ErrSnapshotArtifact)
@@ -1716,7 +1716,7 @@ func consumeSnapshotArtifactRows(
 	previousKeyBytes *int,
 	expectedStateDocument []byte,
 	stateRowAlreadySeen bool,
-	routeGateRows *uint64,
+	uncountedSystemRows *uint64,
 	transactionScratch *snapshotArtifactTransactionScratch,
 ) (bool, error) {
 	cursor := 0
@@ -1770,10 +1770,10 @@ func consumeSnapshotArtifactRows(
 					return false, errors.Join(err,
 						fmt.Errorf("%w: route-gate head", ErrSnapshotArtifact))
 				}
-				if routeGateRows == nil || *routeGateRows == math.MaxUint64 {
-					return false, fmt.Errorf("%w: route-gate row count", ErrSnapshotArtifactBound)
+				if uncountedSystemRows == nil || *uncountedSystemRows == math.MaxUint64 {
+					return false, fmt.Errorf("%w: uncounted system row count", ErrSnapshotArtifactBound)
 				}
-				*routeGateRows++
+				*uncountedSystemRows++
 			case len(key) == routeGatePinKeyBytes && key[0] == routeGatePinPrefix:
 				var identity routegate.Identity
 				copy(identity[:], key[1:])
@@ -1783,10 +1783,10 @@ func consumeSnapshotArtifactRows(
 					return false, errors.Join(err, keyErr,
 						fmt.Errorf("%w: route-gate pin", ErrSnapshotArtifact))
 				}
-				if routeGateRows == nil || *routeGateRows == math.MaxUint64 {
-					return false, fmt.Errorf("%w: route-gate row count", ErrSnapshotArtifactBound)
+				if uncountedSystemRows == nil || *uncountedSystemRows == math.MaxUint64 {
+					return false, fmt.Errorf("%w: uncounted system row count", ErrSnapshotArtifactBound)
 				}
-				*routeGateRows++
+				*uncountedSystemRows++
 			case len(key) == routeGateResultKeyBytes && key[0] == routeGateResultPrefix:
 				view, err := openRouteGateResult(value)
 				want, keyErr := routeGateResultStorageKey(view.SessionDigest, view.Slot)
@@ -1794,10 +1794,10 @@ func consumeSnapshotArtifactRows(
 					return false, errors.Join(err, keyErr,
 						fmt.Errorf("%w: route-gate result", ErrSnapshotArtifact))
 				}
-				if routeGateRows == nil || *routeGateRows == math.MaxUint64 {
-					return false, fmt.Errorf("%w: route-gate row count", ErrSnapshotArtifactBound)
+				if uncountedSystemRows == nil || *uncountedSystemRows == math.MaxUint64 {
+					return false, fmt.Errorf("%w: uncounted system row count", ErrSnapshotArtifactBound)
 				}
-				*routeGateRows++
+				*uncountedSystemRows++
 			case len(key) == transactionControlStorageKeyBytes && key[0] == transactionControlPrefix:
 				view, err := OpenTransactionControl(value)
 				want, keyErr := view.StorageKey()
@@ -1889,6 +1889,19 @@ func consumeSnapshotArtifactRows(
 				if len(value) != executionPinActiveValueBytes {
 					return false, fmt.Errorf("%w: execution-pin active index", ErrSnapshotArtifact)
 				}
+			case bytes.Equal(key, splitCaptureActivationKey[:]):
+				// The opened candidate re-validates the row against its state
+				// and reattaches the capture through TransitionCaptureFactory.
+				// Like route-gate rows, the state document does not count it;
+				// it sorts after every row the document does count.
+				if _, err := openSplitCaptureActivation(value); err != nil {
+					return false, errors.Join(err,
+						fmt.Errorf("%w: split capture activation", ErrSnapshotArtifact))
+				}
+				if uncountedSystemRows == nil || *uncountedSystemRows == math.MaxUint64 {
+					return false, fmt.Errorf("%w: uncounted system row count", ErrSnapshotArtifactBound)
+				}
+				*uncountedSystemRows++
 			default:
 				return false, fmt.Errorf("%w: hidden system key", ErrSnapshotArtifact)
 			}
@@ -2003,7 +2016,7 @@ func validateSnapshotArtifactFooter(
 	previousDigest [sha256.Size]byte,
 	encodedBeforeFooter uint64,
 	stateRowSeen bool,
-	routeGateRows uint64,
+	uncountedSystemRows uint64,
 ) error {
 	if len(footer) != snapshotArtifactFooterBytes ||
 		!bytes.Equal(footer[0:8], snapshotArtifactFooterMagic[:]) ||
@@ -2039,10 +2052,10 @@ func validateSnapshotArtifactFooter(
 		return fmt.Errorf("%w: footer totals or digest", ErrSnapshotArtifact)
 	}
 	wantSystemRows, systemRowsOK := stateSystemRowCount(manifest.State)
-	if wantSystemRows > math.MaxUint64-routeGateRows {
+	if wantSystemRows > math.MaxUint64-uncountedSystemRows {
 		systemRowsOK = false
 	} else {
-		wantSystemRows += routeGateRows
+		wantSystemRows += uncountedSystemRows
 	}
 	if !stateRowSeen || !systemRowsOK || manifest.SystemRows != wantSystemRows {
 		return fmt.Errorf("%w: hidden state image", ErrSnapshotArtifact)

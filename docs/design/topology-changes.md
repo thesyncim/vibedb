@@ -91,9 +91,11 @@ bytes. Child roots follow the shard's rule,
 ## Limitations
 
 - Launcher-qualified (`dev-hot-split.yml`): one split of a PK-only base
-  relation, and a split, a split of the non-retained child, and a restart of
-  a table with a local index, a unique global index, and a non-unique global
-  index. A base relation with a local index and a remote unique global index
+  relation; on the default table, a split, a split of the non-retained
+  child, a restart, a second split of the retained root, and a split two
+  levels below it; and a split, a split of the non-retained child, and a
+  restart of a table with a local index, a unique global index, and a
+  non-unique global index. A base relation with a local index and a remote unique global index
   is process-qualified for one split (`ci.yml` `hot-shard-mutation`).
 - Global-index relations stored in the source shard are bound into the split
   recipe and travel through capture, artifacts, tail, child activation, and
@@ -110,11 +112,19 @@ bytes. Child roots follow the shard's rule,
   most 64 KiB) and is bounded by their sum.
 - A retained prune deletes at most one relation batch per command (64 keys
   for a default table).
-- Only the replica that ran a split finishes and reclaims that split's
-  capture log. The other two keep the capture attached, keep appending
-  post-split writes to it, and reattach it after a restart; when one of them
-  leads, the shard's next split is refused at capture begin. Splitting a
-  retained source a second time is therefore covered in-process only.
+- A finished split retires its capture with a replicated command
+  (`CommandSplitCaptureRetire`), proposed at terminal retirement: every
+  replica deletes the activation row at the same log index, finishes and
+  detaches the capture, and reclaims the records in batches of 64 after each
+  applied entry (to completion before the next split's activation or a
+  schema capture). The same step retires and releases the sessions the
+  split opened on the source. A snapshot taken while an activation exists
+  carries the row and the installed replica attaches the capture. Two cases
+  do neither and leave the source capturing, with its next split refused: a
+  shard-only node whose topology proposals go through a gateway has no
+  proposer for a terminal operation, and a shard process that restarts
+  between the retained prune and terminal retirement has lost the proposer
+  it bound in memory.
 - Split roots are an explicit inventory registered at gateway startup and
   `CREATE TABLE`; no source is learned from a request. A retained child keeps
   its group, allocation generation, and digest, so it stays splittable under
@@ -131,8 +141,9 @@ bytes. Child roots follow the shard's rule,
   catalog generation.
 - A source is sealed only when its replicated state holds no exactly-once
   session (`splitcontroller: retained session transfer is required`
-  otherwise). Nothing transfers or retires a session on the split's behalf,
-  so a split waits at the seal step for as long as one remains.
+  otherwise). A split settles the sessions it opened itself; nothing
+  transfers or retires any other session on its behalf, so a split waits at
+  the seal step for as long as one remains.
 - A derived child is refused, before admission, when its creating operation
   is still journaled, its schema generation advanced, any replica moved off
   its creation replicas, its lineage is deeper than 8, or its nested root

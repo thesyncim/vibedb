@@ -164,7 +164,6 @@ type ReplicatedApply struct {
 	machine                 *replicatedstate.Machine
 	table                   *table
 	identity                ReplicatedApplyIdentity
-	rangeSplitCapture       *rangesplit.SourceCapture
 	schemaCapture           *schemachange.SourceCapture
 	closed                  bool
 	attemptState            replicatedApplyAttemptState
@@ -1680,11 +1679,12 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 	); err != nil {
 		return nil, err
 	}
-	if a.rangeSplitCapture != nil {
-		if a.rangeSplitCapture.PartitionerDigest() != partitioner.Digest() {
+	if attached := a.machine.ActiveTransitionCapture(); attached != nil {
+		active, ok := attached.(*rangesplit.SourceCapture)
+		if !ok || active.PartitionerDigest() != partitioner.Digest() {
 			return nil, replicatedstate.ErrSplitCaptureActivation
 		}
-		return a.rangeSplitCapture, nil
+		return active, nil
 	}
 	capture, err := rangesplit.NewSourceCapture(
 		partitioner, replicatedstate.TransitionCaptureCollectionName,
@@ -1696,7 +1696,6 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 	if err = a.machine.BeginTransitionCapture(capture); err != nil {
 		return nil, err
 	}
-	a.rangeSplitCapture = capture
 	return capture, nil
 }
 
@@ -1727,10 +1726,11 @@ func (a *ReplicatedApply) RangeSplitCaptureHeadAt(state replicatedstate.State, a
 	if err := a.checkLocked(); err != nil {
 		return 0, err
 	}
-	if a.rangeSplitCapture == nil {
+	capture, ok := a.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
+	if !ok || capture == nil {
 		return 0, rangesplit.ErrSourceCapture
 	}
-	current, err := a.rangeSplitCapture.Descriptor()
+	current, err := capture.Descriptor()
 	if err != nil {
 		return 0, err
 	}
@@ -1742,7 +1742,7 @@ func (a *ReplicatedApply) RangeSplitCaptureHeadAt(state replicatedstate.State, a
 		return 0, rangesplit.ErrSourceCapture
 	}
 	var workspace rangesplit.SourceCaptureWorkspace
-	if err := a.rangeSplitCapture.ValidateDescriptorAncestor(ancestor, &workspace); err != nil {
+	if err := capture.ValidateDescriptorAncestor(ancestor, &workspace); err != nil {
 		return 0, err
 	}
 	return current.Head.Applied, nil
@@ -1965,35 +1965,10 @@ func (a *ReplicatedApply) ActiveRangeSplitCapture(
 	return active, nil
 }
 
-// FinishRangeSplitCapture durably finishes and detaches the active split
-// capture at the current applied publication so retired capture records can be
-// reclaimed and subsequent descendant splits or schema captures can attach.
-func (a *ReplicatedApply) FinishRangeSplitCapture(
-	capture *rangesplit.SourceCapture,
-) error {
-	if a == nil || a.database == nil {
-		return ErrReplicatedApplyClosed
-	}
-	if capture == nil {
-		return replicatedstate.ErrTransitionCapture
-	}
-	a.database.mu.Lock()
-	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil {
-		return err
-	}
-	if err := a.machine.FinishTransitionCaptureAtHead(capture); err != nil {
-		return err
-	}
-	if a.rangeSplitCapture == capture {
-		a.rangeSplitCapture = nil
-	}
-	return nil
-}
-
 // ReclaimRetiredSplitCapture removes one bounded batch of records from the
-// retired split capture collection once the capture is detached and the
-// shard's ownership epoch has advanced past sourceOwnershipEpoch.
+// retired split capture collection once CommandSplitCaptureRetire has detached
+// the capture and the shard's ownership epoch has advanced past
+// sourceOwnershipEpoch. Apply drains the same backlog one batch per entry.
 func (a *ReplicatedApply) ReclaimRetiredSplitCapture(
 	header [32]byte,
 	sourceOwnershipEpoch uint64,

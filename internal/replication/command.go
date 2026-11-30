@@ -108,6 +108,9 @@ type Command struct {
 	// only for CommandExecutionPin and carries no relation mutations.
 	ExecutionPin           []byte
 	SplitCaptureActivation []byte
+	// SplitCaptureRetire is one fixed splitcapture.Retire body, present only
+	// for CommandSplitCaptureRetire.
+	SplitCaptureRetire []byte
 	// Batches retains the shared multi-relation mutation payload used by data
 	// and transaction commands; control commands require it to be empty.
 	Batches []RelationMutationBatch
@@ -302,7 +305,26 @@ func (v CommandView) OpenExecutionPin() (executionpin.Command, error) {
 }
 
 func (v CommandView) SplitCaptureActivationBytes() []byte {
+	if v.kind != CommandSplitCaptureActivate {
+		return nil
+	}
 	return v.splitCaptureBytes[:len(v.splitCaptureBytes):len(v.splitCaptureBytes)]
+}
+
+// SplitCaptureRetireBytes returns the exact validated retirement body,
+// borrowing the outer envelope. Other command kinds return nil.
+func (v CommandView) SplitCaptureRetireBytes() []byte {
+	if v.kind != CommandSplitCaptureRetire {
+		return nil
+	}
+	return v.splitCaptureBytes[:len(v.splitCaptureBytes):len(v.splitCaptureBytes)]
+}
+
+func (v CommandView) OpenSplitCaptureRetire() (splitcapture.Retire, error) {
+	if v.kind != CommandSplitCaptureRetire {
+		return splitcapture.Retire{}, ErrEnvelopeSemantic
+	}
+	return splitcapture.OpenRetire(v.splitCaptureBytes)
 }
 
 func (v CommandView) OpenSplitCaptureActivation() (splitcapture.View, error) {
@@ -628,6 +650,9 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 	if command.Kind == CommandSplitCaptureActivate {
 		cursor += copy(frame[cursor:], command.SplitCaptureActivation)
 	}
+	if command.Kind == CommandSplitCaptureRetire {
+		cursor += copy(frame[cursor:], command.SplitCaptureRetire)
+	}
 	for batchIndex := range command.Batches {
 		batch := &command.Batches[batchIndex]
 		headerAt := -1
@@ -716,6 +741,7 @@ func commandOverlapsAppendRegion(dst []byte, total int, command Command) bool {
 		byteSlicesOverlap(region, command.RouteGate) ||
 		byteSlicesOverlap(region, command.ExecutionPin) ||
 		byteSlicesOverlap(region, command.SplitCaptureActivation) ||
+		byteSlicesOverlap(region, command.SplitCaptureRetire) ||
 		typedSliceOverlapsBytes(region, command.Batches) {
 		return true
 	}
@@ -760,6 +786,8 @@ func commandWireKind(kind CommandKind) uint8 {
 		return commandWireRetainedPrune
 	case CommandSplitCaptureActivate:
 		return commandWireSplitCaptureActivate
+	case CommandSplitCaptureRetire:
+		return commandWireSplitCaptureRetire
 	default:
 		panic("replication: validated command kind has no wire encoding")
 	}
@@ -835,6 +863,13 @@ func measureValidatedCommand(command Command, transactionBytes int) (int, error)
 			return 0, ErrEnvelopeTooLarge
 		}
 	}
+	if command.Kind == CommandSplitCaptureRetire {
+		var ok bool
+		total, ok = checkedAdd(total, uint64(len(command.SplitCaptureRetire)), MaxCommandBytes)
+		if !ok {
+			return 0, ErrEnvelopeTooLarge
+		}
+	}
 	if len(command.Batches) > 1 {
 		var ok bool
 		total, ok = checkedAdd(
@@ -876,6 +911,9 @@ func validateCommandHeader(command Command) error {
 	}
 	if command.Kind != CommandSplitCaptureActivate && len(command.SplitCaptureActivation) != 0 {
 		return semantic("unrelated split capture payload")
+	}
+	if command.Kind != CommandSplitCaptureRetire && len(command.SplitCaptureRetire) != 0 {
+		return semantic("unrelated split capture retirement payload")
 	}
 	if (command.Kind == CommandRequestLedger) !=
 		(command.AuthorityClass == CommandAuthorityRequestLedger) {
@@ -986,6 +1024,16 @@ func validateCommandHeader(command Command) error {
 		}
 		if _, err := splitcapture.OpenCommand(command.SplitCaptureActivation); err != nil {
 			return semantic("split capture command")
+		}
+	case CommandSplitCaptureRetire:
+		if command.AuthorityClass != CommandAuthorityTopology || len(command.Batches) != 0 ||
+			len(command.Transaction) != 0 || len(command.RequestLedger) != 0 ||
+			len(command.RouteGate) != 0 || len(command.ExecutionPin) != 0 ||
+			len(command.SplitCaptureActivation) != 0 {
+			return semantic("split capture retirement payload")
+		}
+		if _, err := splitcapture.OpenRetire(command.SplitCaptureRetire); err != nil {
+			return semantic("split capture retirement")
 		}
 	default:
 		return semantic("unknown command kind")
@@ -1561,7 +1609,7 @@ func OpenCommand(src []byte) (CommandView, error) {
 			inlineRelationID != 0 {
 			return CommandView{}, semantic("execution-pin command header")
 		}
-	case CommandSplitCaptureActivate:
+	case CommandSplitCaptureActivate, CommandSplitCaptureRetire:
 		if authorityClass != CommandAuthorityTopology || count != 0 || relationCount != 0 || inlineRelationID != 0 {
 			return CommandView{}, semantic("split capture command header")
 		}
@@ -1741,6 +1789,11 @@ func OpenCommand(src []byte) (CommandView, error) {
 			return CommandView{}, semantic("split capture command body")
 		}
 		view.splitCaptureBytes = payload
+	case CommandSplitCaptureRetire:
+		if _, err := splitcapture.OpenRetire(payload); err != nil {
+			return CommandView{}, semantic("split capture retirement body")
+		}
+		view.splitCaptureBytes = payload
 	}
 	view.raw = src[:len(src):len(src)]
 	view.mutationCount = count
@@ -1787,6 +1840,8 @@ func openCommandKind(wire uint8) (CommandKind, bool) {
 		return CommandRetainedPrune, true
 	case commandWireSplitCaptureActivate:
 		return CommandSplitCaptureActivate, true
+	case commandWireSplitCaptureRetire:
+		return CommandSplitCaptureRetire, true
 	default:
 		return 0, false
 	}

@@ -37,6 +37,32 @@ func TestGlobalIndexLocatorComparisonAllocatesZero(t *testing.T) {
 	}
 }
 
+// After a split capture is retired and its backlog drained, the per-entry
+// drain step on the apply path is a single field check.
+func TestRetiredCaptureDrainStepAllocatesZeroWithoutBacklog(t *testing.T) {
+	r := newRetireReplica(t)
+	log := openSplitSession(t, r)
+	index := uint64(5)
+	step := func(data []byte) {
+		r.apply(index, data)
+		index++
+	}
+	step(log.activation(r.f.machine.state, 1))
+	step(log.seal(r.f.machine.state))
+	step(log.retire(r.f.machine.state, testSplitRetire(1)))
+	if err := r.f.machine.DrainRetiredCaptureBacklog(); err != nil || r.f.machine.RetiredCaptureBacklog() {
+		t.Fatalf("drain err=%v backlog=%v", err, r.f.machine.RetiredCaptureBacklog())
+	}
+	m := r.f.machine
+	if allocations := testing.AllocsPerRun(1000, func() {
+		m.mu.Lock()
+		codecErrSink = m.drainRetiredCaptureStepLocked()
+		m.mu.Unlock()
+	}); allocations != 0 {
+		t.Fatalf("drain step without backlog allocations = %v, want 0", allocations)
+	}
+}
+
 func BenchmarkGlobalIndexLocatorSemanticEquality(b *testing.B) {
 	left := []byte(`["doc\u002d1",1.00]`)
 	right := []byte(`["doc-1",1e0]`)

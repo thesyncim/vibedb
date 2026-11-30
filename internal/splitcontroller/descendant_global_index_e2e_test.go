@@ -23,6 +23,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/splitcapture"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -534,7 +535,15 @@ func (s *e2eShard) openSession(t testing.TB, auth replication.CommandAuthorityCl
 	return s.currentState(t).SessionEpochHighWater
 }
 
+// closeAllSessions stands in for the gateway draining client sessions and
+// for the capture-session cleanup the RF3 executor runs at ActionBuildArtifacts.
+// The retained-prune session is never closed here: only the executor's
+// terminal settlement may release it.
 func (s *e2eShard) closeAllSessions(t testing.TB) {
+	s.closeSessions(t, false)
+}
+
+func (s *e2eShard) closeSessions(t testing.TB, prune bool) {
 	t.Helper()
 	closeOne := func(auth replication.CommandAuthorityClass, tenant []byte, client replication.ID128, epoch uint64, seq *uint64) {
 		st := s.currentState(t)
@@ -562,7 +571,7 @@ func (s *e2eShard) closeAllSessions(t testing.TB) {
 		closeOne(replication.CommandAuthorityTopology, []byte("topo"), s.topoClient, s.topoEpoch, &s.topoSeq)
 		s.topoOpened = false
 	}
-	if s.pruneOpened {
+	if prune && s.pruneOpened {
 		closeOne(replication.CommandAuthorityTopology, []byte("prune"), s.pruneClient, s.pruneEpoch, &s.pruneSeq)
 		s.pruneOpened = false
 	}
@@ -662,6 +671,64 @@ func (p *e2eCaptureProposer) ProposeSourceCaptureActivation(_ context.Context, _
 	p.shard.applyEncodedCommand(p.t, cmd)
 	if _, ok := p.shard.machine.SplitCaptureActivation(); !ok {
 		return ErrTopologyConflict
+	}
+	return nil
+}
+
+// e2eRetireProposer applies CommandSplitCaptureRetire through the shard's
+// topology session with the shard's current (sealed) binding.
+type e2eRetireProposer struct {
+	t           testing.TB
+	shard       *e2eShard
+	proposals   int
+	settlements int
+}
+
+func (p *e2eRetireProposer) OpenSourceCaptureRetireProposer(context.Context, *Plan, Observation) (SourceCaptureRetireProposer, func() error, error) {
+	return p, func() error { return nil }, nil
+}
+
+// SettleSourceTopologySessions retires and releases the operation's topology
+// sessions (capture/retire and retained prune) on the shard; the data session
+// stays open.
+func (p *e2eRetireProposer) SettleSourceTopologySessions(context.Context, *Plan, Observation) error {
+	p.settlements++
+	user := p.shard.userOpened
+	p.shard.userOpened = false
+	p.shard.closeSessions(p.t, true)
+	p.shard.userOpened = user
+	return nil
+}
+
+func (p *e2eRetireProposer) ProposeSourceCaptureRetire(_ context.Context, _ OperationID, body []byte) error {
+	p.proposals++
+	if !p.shard.topoOpened {
+		p.shard.topoEpoch = p.shard.openSession(p.t, replication.CommandAuthorityTopology, []byte("topo"), p.shard.topoClient)
+		p.shard.topoSeq = 1
+		p.shard.topoOpened = true
+	}
+	st := p.shard.currentState(p.t)
+	p.shard.topoSeq++
+	cmd := replication.Command{
+		ClusterID: st.Binding.ClusterID, ClusterIncarnation: st.Binding.ClusterIncarnation,
+		TopologyRecoveryEpoch: st.Binding.TopologyRecoveryEpoch, ShardIncarnation: st.Binding.ShardIncarnation,
+		GroupID: st.Binding.GroupID, Distribution: st.Binding.Distribution, Shard: st.Binding.Shard, AllocationGeneration: st.Binding.AllocationGeneration, ReplicaSetVersion: st.ReplicaSetVersion,
+		ActivePolicyGeneration: st.Binding.ActivePolicyGeneration, ProtectionEpoch: st.Binding.ProtectionEpoch,
+		OwnershipEpoch: st.Binding.OwnershipEpoch, SchemaGeneration: st.Binding.SchemaGeneration,
+		RoutingVersion: st.Binding.RoutingVersion, RouteGeneration: st.Binding.RouteGeneration,
+		AuthorityClass: replication.CommandAuthorityTopology, Kind: replication.CommandSplitCaptureRetire,
+		Tenant: []byte("topo"), ClientID: p.shard.topoClient, ClientEpoch: p.shard.topoEpoch,
+		ClientSequence: p.shard.topoSeq, AckThrough: p.shard.topoSeq - 1,
+		Fingerprint: sha256.Sum256(body), SplitCaptureRetire: body,
+	}
+	p.shard.applyEncodedCommand(p.t, cmd)
+	cut, err := p.shard.machine.Snapshot()
+	if err != nil {
+		return err
+	}
+	defer cut.Close()
+	if _, found, err := cut.SplitCaptureActivationRecord(); err != nil || found {
+		return errors.Join(err, ErrTopologyConflict)
 	}
 	return nil
 }
@@ -1030,15 +1097,17 @@ func runFullControllerSplit(
 		t.Fatal(err)
 	}
 
+	retireProposer := &e2eRetireProposer{t: t, shard: source}
 	makeExec := func(sa *LocalSourceActions) (*CompositeShardActionExecutor, *CompositeShardActionExecutor) {
 		srcExec, err := NewCompositeShardActionExecutor(CompositeShardActionExecutorOptions{
-			Operation: plan.OperationID(),
-			Actions:   SourceSplitActionMask(),
-			Source:    sa,
-			Capture:   &e2eCaptureProposer{t: t, shard: source},
-			TailSinks: e2eTailResolver{retained: 0, child: 1, actions: childActions},
-			Seal:      &e2eSealProposer{t: t, shard: source},
-			Prune:     &e2ePruneProposer{t: t, shard: source, store: srcStore, plan: plan},
+			Operation:     plan.OperationID(),
+			Actions:       SourceSplitActionMask(),
+			Source:        sa,
+			Capture:       &e2eCaptureProposer{t: t, shard: source},
+			TailSinks:     e2eTailResolver{retained: 0, child: 1, actions: childActions},
+			Seal:          &e2eSealProposer{t: t, shard: source},
+			Prune:         &e2ePruneProposer{t: t, shard: source, store: srcStore, plan: plan},
+			RetireFactory: retireProposer,
 			PruneLimits: rangesplit.RetainedPruneLimits{
 				MaxKeys: 2, MaxKeyBytes: 1024, MaxScanRows: 16,
 			},
@@ -1325,9 +1394,12 @@ func runFullControllerSplit(
 			if crashMidReclaim {
 				// Reclaim 1 batch at a time and crash/reopen mid-reclamation!
 				for i := 0; i < 64; i++ {
-					done, err := srcActions.ExecuteFinishAndReclaimCapture(plan, 1)
+					done, err := srcActions.ExecuteRetireAndReclaimCapture(ctx, plan, retireProposer, 1)
+					if errors.Is(err, errCaptureRetireApplying) {
+						continue
+					}
 					if err != nil {
-						t.Fatalf("ExecuteFinishAndReclaimCapture step=%d: %v", i, err)
+						t.Fatalf("ExecuteRetireAndReclaimCapture step=%d: %v", i, err)
 					}
 					if done {
 						break
@@ -1342,6 +1414,11 @@ func runFullControllerSplit(
 					if err != nil {
 						t.Fatal(err)
 					}
+				}
+				// The rebuilt actions hold no bound settlement; settle the
+				// operation's sessions as terminal retirement would.
+				if err := retireProposer.SettleSourceTopologySessions(ctx, plan, Observation{}); err != nil {
+					t.Fatal(err)
 				}
 			} else {
 				// Drive automatic finish & reclaim through TerminalSplitOperationRetirer + DynamicSplitData!
@@ -1390,6 +1467,22 @@ func runFullControllerSplit(
 			}
 			if source.capture.Len() != 0 {
 				t.Fatalf("retired capture not empty after terminal retirement: len=%d", source.capture.Len())
+			}
+			if retireProposer.proposals != 1 {
+				t.Fatalf("retirement proposed %d times, want once", retireProposer.proposals)
+			}
+			// The retained source carries no session of this operation, so
+			// the next split of it can seal.
+			if retireProposer.settlements == 0 || source.pruneOpened || source.topoOpened {
+				t.Fatalf("operation sessions not settled: settlements=%d prune=%v topo=%v",
+					retireProposer.settlements, source.pruneOpened, source.topoOpened)
+			}
+			userSessions := uint64(0)
+			if source.userOpened {
+				userSessions = 1
+			}
+			if st := source.currentState(t); st.SessionCount != userSessions {
+				t.Fatalf("source sessions after terminal retirement = %d, want %d", st.SessionCount, userSessions)
 			}
 			if source.machine.ActiveTransitionCapture() != nil {
 				t.Fatal("retired capture still attached after terminal retirement")
@@ -1923,9 +2016,8 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 
 	// Now test TWO critical retirement edge cases directly on retained child (root)
 	// before Split 2:
-	// (1) Concurrent retained-child writes racing with FinishTransitionCaptureAtHead
-	//     + ExecuteFinishAndReclaimCapture under -race.
-	// (2) Crash specifically BETWEEN FinishTransitionCaptureAtHead and the first
+	// (1) Retained-child writes captured up to the replicated retirement.
+	// (2) Crash specifically BETWEEN the retirement and the first
 	//     ReclaimRetiredSplitCapture batch, followed by TerminalSplitOperationRetirer retry.
 	ctx := t.Context()
 	srcState := root.currentState(t)
@@ -2030,8 +2122,17 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Start capture and seal source ownership (epoch 2 -> 3) so capture is post-seal live.
-	if _, err := srcActions.ExecuteStartCapture(plan); err != nil {
+	// Activate capture through the log and seal source ownership (epoch 2 -> 3)
+	// so capture is post-seal live. The previous split settled its topology
+	// session; this one opens its own before observing the capture cut.
+	if !root.topoOpened {
+		root.topoEpoch = root.openSession(t, replication.CommandAuthorityTopology, []byte("topo"), root.topoClient)
+		root.topoSeq = 1
+		root.topoOpened = true
+	}
+	if _, err := srcActions.ExecuteActivateCapture(
+		ctx, plan, root.currentState(t), root.servingState(t), &e2eCaptureProposer{t: t, shard: root},
+	); err != nil {
 		t.Fatal(err)
 	}
 	preSeal := root.currentState(t)
@@ -2056,8 +2157,7 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		t.Fatal("expected finishable capture to remain attached after seal")
 	}
 
-	// Race concurrent retained-child writes against ExecuteFinishAndReclaimCapture(plan, 1)
-	// (which calls FinishTransitionCaptureAtHead under m.mu).
+	// Retained-child writes, then the retirement entry.
 	var wg sync.WaitGroup
 	stopWrites := make(chan struct{})
 	writeErr := make(chan error, 1)
@@ -2096,15 +2196,34 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 		}
 	}()
 
-	// Finish capture while concurrent writes are hammering root.machine!
+	// The retirement is an ordered log entry: the writes above and it share
+	// one apply sequence, so the writer settles before the entry is proposed.
+	wg.Wait()
 	capObj, ok := root.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
 	if !ok || capObj == nil {
 		t.Fatal("expected active SourceCapture")
 	}
-	if err := root.machine.FinishTransitionCaptureAtHead(capObj); err != nil {
-		close(stopWrites)
-		wg.Wait()
-		t.Fatalf("FinishTransitionCaptureAtHead under concurrent writes failed: %v", err)
+	retireCut, err := root.machine.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, found, err := retireCut.SplitCaptureActivationRecord()
+	_ = retireCut.Close()
+	if err != nil || !found {
+		t.Fatalf("sealed activation record: found=%v err=%v", found, err)
+	}
+	retireBody, err := splitcapture.AppendRetire(nil, splitcapture.Retire{
+		Operation: record.Command.Operation, PlanDigest: record.Command.PlanDigest,
+		PartitionerDigest: record.Command.PartitionerDigest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&e2eRetireProposer{t: t, shard: root}).ProposeSourceCaptureRetire(ctx, plan.OperationID(), retireBody); err != nil {
+		t.Fatalf("retire after retained writes failed: %v", err)
+	}
+	if !capObj.CaptureStopped() || root.machine.ActiveTransitionCapture() != nil {
+		t.Fatal("retirement did not stop and detach the capture")
 	}
 	close(stopWrites)
 	wg.Wait()
@@ -2114,8 +2233,8 @@ func TestControllerUniqueGlobalIndexSplitAndConcurrentRetire(t *testing.T) {
 	default:
 	}
 
-	// Crash & reopen SPECIFICALLY between FinishTransitionCaptureAtHead and the
-	// first ReclaimRetiredSplitCapture batch!
+	// Crash & reopen SPECIFICALLY between the retirement and the first
+	// ReclaimRetiredSplitCapture batch!
 	if root.capture.Len() < 2 {
 		t.Fatalf("expected non-empty finished capture before crash, got len=%d", root.capture.Len())
 	}

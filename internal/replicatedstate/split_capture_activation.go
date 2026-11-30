@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/splitcapture"
+	"github.com/thesyncim/vibedb/internal/systemkey"
 )
 
 var splitCaptureBindingDomain = []byte("vibedb/replicated-state/split-capture-binding\x00")
@@ -42,7 +43,7 @@ func SplitCaptureBindingDigest(b Binding) [32]byte {
 
 var ErrSplitCaptureActivation = errors.New("replicatedstate: invalid split capture activation")
 
-var splitCaptureActivationKey = [...]byte{13}
+var splitCaptureActivationKey = [...]byte{systemkey.SplitCaptureFirst}
 
 // SplitCaptureActivation is the durable witness materialized at the committed
 // entry. Command aliases persisted storage only during Open; callers receive a clone.
@@ -138,10 +139,10 @@ func (m *Machine) planSplitCaptureActivation(plan commandPlan, command replicati
 	return plan, nil
 }
 
-func (m *Machine) activateAppliedSplitCapture(command replication.CommandView, applied uint64) error {
-	if m.options.TransitionCaptureFactory == nil || m.capture != nil {
-		return ErrSplitCaptureActivation
-	}
+// activateAppliedSplitCapture binds the committed activation to its capture.
+// adopted is a local capture prepareSplitCaptureActivationLocked found already
+// recording the same partitioner; otherwise the factory reconstructs one.
+func (m *Machine) activateAppliedSplitCapture(command replication.CommandView, applied uint64, adopted TransitionCapture) error {
 	view, err := command.OpenSplitCaptureActivation()
 	if err != nil {
 		return err
@@ -149,12 +150,26 @@ func (m *Machine) activateAppliedSplitCapture(command replication.CommandView, a
 	c := view.Command
 	c.Spec = bytes.Clone(c.Spec)
 	a := SplitCaptureActivation{Applied: applied, Command: c}
+	if adopted != nil {
+		if m.capture != adopted {
+			return ErrSplitCaptureActivation
+		}
+		m.splitCaptureActivation, m.splitCapture = &a, adopted
+		return nil
+	}
+	if m.options.TransitionCaptureFactory == nil || m.capture != nil {
+		return ErrSplitCaptureActivation
+	}
 	capture, err := m.options.TransitionCaptureFactory(a)
 	if err != nil || capture == nil {
 		return errors.Join(err, ErrSplitCaptureActivation)
 	}
 	m.splitCaptureActivation = &a
-	return m.beginTransitionCapture(capture)
+	if err := m.beginTransitionCapture(capture); err != nil {
+		return err
+	}
+	m.splitCapture = capture
+	return nil
 }
 
 func (m *Machine) retireSplitCaptureOnOwnershipEpochLocked() {
@@ -163,9 +178,10 @@ func (m *Machine) retireSplitCaptureOnOwnershipEpochLocked() {
 	}
 	m.splitCaptureActivation = nil
 	if m.capture != nil {
-		// Finishable captures (such as rangesplit.SourceCapture) must stay
-		// attached past ownership-epoch seal so post-seal retained-range prune
-		// and concurrent retained writes are captured until FinishTransitionCapture.
+		// Finishable captures (such as rangesplit.SourceCapture) stay attached
+		// past the ownership-epoch seal so post-seal retained-range prune and
+		// concurrent retained writes are captured until the replicated
+		// CommandSplitCaptureRetire applies.
 		if _, finishable := m.capture.(FinishingTransitionCapture); !finishable {
 			m.capture = nil
 			m.captureBuffer = nil

@@ -374,6 +374,17 @@ type Options struct {
 	// TransitionCaptureFactory deterministically reconstructs a capture from a
 	// Raft-applied activation witness before Open permits subsequent apply.
 	TransitionCaptureFactory func(SplitCaptureActivation) (TransitionCapture, error)
+	// SplitCaptureHeader recognizes the header record (key zero) of a split
+	// source capture. The reserved capture collection is shared with schema
+	// builds; only records under a recognized split header are reclaimed as a
+	// retired split capture's backlog when no activation row names them.
+	SplitCaptureHeader func(header []byte) bool
+	// candidateProof opens a non-serving machine only to prove a staged
+	// snapshot image when the caller supplies no TransitionCaptureFactory. It
+	// reattaches no capture and reclaims nothing, so the staged capture image
+	// stays exactly as certified; a machine that deferred a capture this way
+	// is fenced from apply.
+	candidateProof bool
 	// TransitionCaptureTarget reserves an authenticated target in the
 	// fixed checkpoint membership before capture begins. A non-nil capture must
 	// name this exact target. It may be installed later under the Machine lock.

@@ -473,6 +473,7 @@ func (s *SnapshotArtifactStage) openCandidate(
 		}
 		options.TransitionCaptureTarget = want
 	}
+	options.candidateProof = options.TransitionCaptureFactory == nil
 	var machine *Machine
 	var err error
 	if bundle {
@@ -537,6 +538,11 @@ func (s *SnapshotArtifactStage) openCandidate(
 		return nil, fmt.Errorf("%w: candidate publication", ErrSnapshotStage)
 	}
 	s.opened = true
+	if machine.captureDeferred {
+		// Without its split capture this machine must never apply: every
+		// later entry would go unrecorded.
+		machine.fail(fmt.Errorf("%w: proof-only candidate defers its split capture", ErrSplitCaptureActivation))
+	}
 	return machine, nil
 }
 
