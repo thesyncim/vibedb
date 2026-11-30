@@ -585,8 +585,14 @@ func replicatedDataPressureSource(snapshot *Snapshot, route ReplicatedRoute) aut
 		route.AllocationGeneration == 0 {
 		return autosplit.SourceIdentity{}
 	}
+	// A command fence keeps the routing version of its own shard's last
+	// ownership transition, while the manifest version advances on every
+	// transition in the distribution. A shard that took no part in the newest
+	// one therefore trails the manifest; only a route ahead of this snapshot's
+	// manifest belongs to another catalog. The shard metadata match below pins
+	// the exact allocation and ownership epoch.
 	manifest, ok := snapshot.Manifest(route.Distribution)
-	if !ok || uint64(manifest.Version()) != route.Command.RoutingVersion {
+	if !ok || route.Command.RoutingVersion > uint64(manifest.Version()) {
 		return autosplit.SourceIdentity{}
 	}
 	var bucketBits uint8
