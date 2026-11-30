@@ -228,10 +228,19 @@ func (sink *memoryFailedReplicaSink) SubmitFailedReplicaMove(
 
 func failedReplicaTestCut(t testing.TB, candidateCount int) FailedReplicaPlanningCut {
 	t.Helper()
+	return failedReplicaTestCutWithLeaders(t, candidateCount, []distribution.EndpointID{"source", "donor", "other"})
+}
+
+// failedReplicaTestCutWithLeaders names the source, donor and other replicas
+// in the manifest by leaders, either their data or their native endpoints.
+func failedReplicaTestCutWithLeaders(
+	t testing.TB, candidateCount int, leaders []distribution.EndpointID,
+) FailedReplicaPlanningCut {
+	t.Helper()
 	manifest, err := distribution.NewManifest("data", 7, []distribution.Shard{{
 		ID: "all", AllocationGeneration: 11,
 		Range:   distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
-		Leaders: []distribution.EndpointID{"source", "donor", "other"}, Epoch: 13,
+		Leaders: leaders, Epoch: 13,
 	}})
 	if err != nil {
 		t.Fatal(err)

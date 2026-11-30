@@ -738,9 +738,17 @@ func bindRetiringReplica(current *gateway.Snapshot, request MoveRequest) (MoveRe
 			if replica.Member != request.RetiringMember {
 				continue
 			}
-			if distribution.EndpointID(replica.Endpoint) != request.Source {
+			// Source may name the retiring replica by either manifest alias.
+			// The plan carries the manifest's own leader for it, because the
+			// target manifest replaces exactly that leader entry.
+			if !replica.NamedByManifestEndpoint(request.Source) {
 				return MoveRequest{}, ErrInvalidPlan
 			}
+			leader, found := manifestLeaderNaming(current, request, &replica)
+			if !found {
+				return MoveRequest{}, ErrInvalidPlan
+			}
+			request.Source = leader
 			exact = ReplicaIdentity{
 				Member: replica.Member, Node: replica.Node, StoreID: replica.StoreID,
 				NodeIncarnation: replica.NodeIncarnation,
@@ -763,6 +771,29 @@ func bindRetiringReplica(current *gateway.Snapshot, request MoveRequest) (MoveRe
 		return MoveRequest{}, ErrInvalidPlan
 	}
 	return request, nil
+}
+
+// manifestLeaderNaming returns the request shard's manifest leader that names
+// replica under the catalog's manifest-endpoint rule.
+func manifestLeaderNaming(
+	current *gateway.Snapshot, request MoveRequest, replica *gateway.ReplicatedEndpoint,
+) (distribution.EndpointID, bool) {
+	manifest, ok := current.Manifest(request.Distribution)
+	if !ok {
+		return "", false
+	}
+	ordinal, ok := exactShard(manifest, request.Shard)
+	if !ok {
+		return "", false
+	}
+	metadata, _ := manifest.ShardMetadataAt(ordinal)
+	for index := 0; index < metadata.LeaderCount; index++ {
+		leader, found := manifest.ShardLeaderAt(ordinal, index)
+		if found && replica.NamedByManifestEndpoint(leader) {
+			return leader, true
+		}
+	}
+	return "", false
 }
 
 func targetManifestForMove(

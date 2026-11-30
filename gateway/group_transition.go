@@ -379,7 +379,7 @@ func BuildGroupOwnedShardTransition(
 			source := descriptor.Replicas[changedOrdinal]
 			sourceRouteSource = source
 			for routeIndex, endpoint := range intent.SourceRoute {
-				if endpoint != source.Endpoint && endpoint != source.NativeEndpoint && endpoint != source.ControlEndpoint {
+				if !source.NamedByManifestEndpoint(endpoint) {
 					continue
 				}
 				if sourceRouteIndex >= 0 {
@@ -395,21 +395,6 @@ func BuildGroupOwnedShardTransition(
 			descriptor.EnrolledTarget = nil
 			retiringSource := source
 			descriptor.RetiringSource = &retiringSource
-			// Route leaders can deliberately use NativeEndpoint. Preserve the
-			// chosen alias while replacing the same ordered source position.
-			if source.Endpoint == sourceRouteEndpoint {
-				// public route alias
-			} else if source.NativeEndpoint == sourceRouteEndpoint {
-				replacementEndpoint := replacement.NativeEndpoint
-				if replacementEndpoint == "" {
-					return nil, ErrGroupTransition
-				}
-				descriptor.Replicas[changedOrdinal].Endpoint = replacementEndpoint
-			} else if source.ControlEndpoint == sourceRouteEndpoint {
-				descriptor.Replicas[changedOrdinal].Endpoint = replacement.ControlEndpoint
-			} else {
-				return nil, ErrGroupTransition
-			}
 			descriptor.Command = command
 			changed = true
 			continue
@@ -465,13 +450,13 @@ func BuildGroupOwnedShardTransition(
 		if sourceRouteIndex < 0 || sourceRouteIndex >= metadata.LeaderCount {
 			return nil, ErrGroupTransition
 		}
+		// The replacement takes the source's route position under the same
+		// manifest alias, so a native-named shard stays native-named. The
+		// roster keeps the replacement's exact identity; the catalog accepts
+		// either alias as its manifest endpoint.
 		targetEndpoint := replacement.Endpoint
 		if sourceRouteEndpoint == sourceRouteSource.NativeEndpoint {
 			targetEndpoint = replacement.NativeEndpoint
-		} else if sourceRouteEndpoint == sourceRouteSource.ControlEndpoint {
-			targetEndpoint = replacement.ControlEndpoint
-		} else if sourceRouteEndpoint != sourceRouteSource.Endpoint {
-			return nil, ErrGroupTransition
 		}
 		var err error
 		nextManifest, err = manifest.ReplaceShardLeader(ordinal, intent.TargetDistributionVersion, sourceRouteIndex, targetEndpoint, metadata.Epoch+1)
