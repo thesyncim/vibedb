@@ -460,7 +460,7 @@ func (progress *durableDistributedProgress) prepare(
 					progress.state.conflict = true
 					return nil
 				default:
-					return ErrReplicatedTransaction
+					return durableRequestParticipantRefusal(code)
 				}
 			}, false)
 		if err != nil {
@@ -603,7 +603,7 @@ func (progress *durableDistributedProgress) decide(
 	_, err := progress.command(ctx, coordinator, route, control, nil,
 		func(code uint32, _ replicatedstate.TransactionCompletionResult) error {
 			if code != replicatedstate.ResultApplied {
-				return ErrReplicatedTransaction
+				return durableRequestParticipantRefusal(code)
 			}
 			progress.state.branch = branch
 			return nil
@@ -654,7 +654,7 @@ func (progress *durableDistributedProgress) finish(
 			if _, err = progress.command(ctx, logical, route, fence, nil,
 				func(code uint32, _ replicatedstate.TransactionCompletionResult) error {
 					if code != replicatedstate.ResultApplied && code != replicatedstate.ResultTransactionConflict {
-						return ErrReplicatedTransaction
+						return durableRequestParticipantRefusal(code)
 					}
 					return nil
 				}, false); err != nil {
@@ -675,7 +675,7 @@ func (progress *durableDistributedProgress) finish(
 				accepted := code == replicatedstate.ResultApplied ||
 					progress.state.branch == durableDistributedAborted && code == replicatedstate.ResultTransactionConflict
 				if !accepted {
-					return ErrReplicatedTransaction
+					return durableRequestParticipantRefusal(code)
 				}
 				if progress.state.branch == durableDistributedCommitted {
 					if !value.AffectedRowsValid || value.AffectedRows > math.MaxInt64-progress.state.affected {
@@ -715,8 +715,10 @@ func (progress *durableDistributedProgress) retire(
 	}
 	_, err = progress.command(ctx, coordinator, route, control, nil,
 		func(code uint32, value replicatedstate.TransactionCompletionResult) error {
-			if code != replicatedstate.ResultApplied || value.AffectedRowsValid != summary.AffectedRowsValid ||
-				value.AffectedRows != summary.AffectedRows {
+			if code != replicatedstate.ResultApplied {
+				return durableRequestParticipantRefusal(code)
+			}
+			if value.AffectedRowsValid != summary.AffectedRowsValid || value.AffectedRows != summary.AffectedRows {
 				return ErrReplicatedTransaction
 			}
 			return nil
@@ -832,7 +834,7 @@ func (progress *durableDistributedProgress) beginManifest(
 					return nil
 				}
 				if code != replicatedstate.ResultApplied {
-					return ErrReplicatedTransaction
+					return durableRequestParticipantRefusal(code)
 				}
 				return nil
 			}, false)
@@ -857,7 +859,7 @@ func (progress *durableDistributedProgress) beginManifest(
 		_, err = progress.command(ctx, coordinator, coordinatorRoute, control, nil,
 			func(code uint32, _ replicatedstate.TransactionCompletionResult) error {
 				if code != replicatedstate.ResultApplied {
-					return ErrReplicatedTransaction
+					return durableRequestParticipantRefusal(code)
 				}
 				return nil
 			}, false)
@@ -896,7 +898,7 @@ func (progress *durableDistributedProgress) beginManifest(
 	}
 	got, err := builder.Seal()
 	if err != nil || got != descriptor {
-		return errors.Join(err, ErrDurableRequestConflict)
+		return errors.Join(err, ErrDurableRequestDescriptorMismatch)
 	}
 	if err = flushStart(); err != nil {
 		return err
@@ -1039,7 +1041,7 @@ func (progress *durableDistributedProgress) resolve(
 	if !durableRequestRouteMatchesTarget(route, logical) ||
 		!distributedtxn.ValidateIntentScopes(logical.IntentScopes, logical.BucketBits) ||
 		logical.MutationDigest == (distributedtxn.Digest{}) {
-		return ReplicatedRoute{}, distributedtxn.TransactionTargetRef{}, ErrDurableRequestConflict
+		return ReplicatedRoute{}, distributedtxn.TransactionTargetRef{}, ErrDurableRequestRouteMismatch
 	}
 	route.membershipStable = progress.encoder.membershipStable
 	return route, distributedtxn.TransactionTargetRef{

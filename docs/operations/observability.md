@@ -37,12 +37,31 @@ curl -s http://127.0.0.1:9090/metrics
 | RF3 Raft | `vibedb_rf3_samples`, `vibedb_rf3_collection_reads_total`, `vibedb_rf3_collection_faults_total` | gauge / counter | Cached shard-control samples and refresh outcomes |
 | RF3 progress | `vibedb_rf3_committed_entries_total`, `vibedb_rf3_applied_entries_total`, `vibedb_rf3_raft_faults_total` | counter | Summed Raft progress and faults across sampled groups |
 | Controller & HA | `vibedb_controller_passes_total`, `vibedb_controller_faults_total`, `vibedb_controller_lease_leader`, `vibedb_controller_lease_epoch` | counter / gauge | Reconcile loops and CAS-fenced active-standby lease state (`1`=leader) |
+| Durable requests | `vibedb_durable_request_stalls_total{reason}` | counter | Coordinated-lane `Begin`, `ExecuteBegun`, and `Replay` calls that returned without a terminal outcome, by [reason](#durable-request-stall-reasons) |
 | Hot keys | `vibedb_hot_shard_unsplittable_sources`, `vibedb_hot_shard_unsplittable_windows_total` | gauge / counter | Sources whose load is one unsplittable bucket, and pressure windows spent in that state |
 | Cluster version | `vibedb_cluster_binary_version_info` | gauge | Running binary version window (`current`, `min_supported`, `max_supported` labels) |
 | TLS expiry | `vibedb_tls_cert_not_after_seconds{profile="gateway"\|"node",certificate="leaf"\|"chain"}` | gauge | Unix time the loaded leaf (`leaf`) or the earliest certificate in the presented chain (`chain`) expires; current after every `SIGHUP` reload |
 | `ResourceGuard` | `vibedb_resource_memory_bytes`, `vibedb_resource_memory_limit_bytes`, `vibedb_resource_disk_free_bytes`, `vibedb_resource_disk_min_free_bytes`, `vibedb_resource_watermark_tripped`, `vibedb_resource_admission_rejections_total` | gauge / counter | Hard process memory & free-disk admission watermarks and rejections |
 | Host limits | `vibedb_resource_memory_sample_source{source="rss_anon"\|"runtime_mapped"}`, `vibedb_resource_offheap_mapped_bytes`, `vibedb_resource_cgroup_memory_limit_bytes`, `vibedb_process_fd_limit`, `vibedb_process_open_fds` | gauge | What `vibedb_resource_memory_bytes` measures, mapped off-heap arena bytes, the cgroup limit read at startup (if finite), and soft `RLIMIT_NOFILE` against open descriptors |
 | `pgwire` & SQL | `vibedb_pgwire_sessions`, `vibedb_pgwire_statements_tracked`, `vibedb_pgwire_statement_calls_total`, `vibedb_pgwire_statement_rows_total`, `vibedb_pgwire_statement_exec_seconds_total` | gauge / counter | Active sessions by state and cumulative `pg_stat_statements` totals |
+
+### Durable request stall reasons
+
+Each failed call is counted once, under the most specific reason in its error.
+The direct single-shard lane is not counted.
+
+| `reason` | Sentinel | Cause |
+| --- | --- | --- |
+| `identity_conflict` | `ErrDurableRequestConflict` | Retained identity, revision, or byte-CAS conflict (ledger result 13) |
+| `ledger_capacity` | `ErrDurableRequestCapacity` | Request-ledger byte budget full (ledger result 14) |
+| `ledger_not_found` | `ErrDurableRequestLedgerNotFound` | Non-creation CAS named an absent row (ledger result 15) |
+| `ledger_wrong_range` | `ErrDurableRequestStaleHome` | Ledger group does not own the request's range (ledger result 16) |
+| `descriptor_mismatch` | `ErrDurableRequestDescriptorMismatch` | Re-resolved targets no longer seal to the coordinator manifest descriptor |
+| `payload_mismatch` | `ErrDurableRequestPayloadMismatch` | Retained staged payload or command epoch differs from the rebuilt wave |
+| `route_mismatch` | `ErrDurableRequestRouteMismatch` | Logical target no longer resolves to the recorded route |
+| `participant_refused` | `ErrDurableRequestParticipantRefused` | Coordinator or target settled a transaction command with a refusal (for example wrong shard) |
+| `pin_session_unavailable` | `ErrDurableRequestPinSession` | Execution-pin proposal session could not be opened |
+| `pin_held` | `ErrDurableRequestPinHeld` | Live execution pin owned by another controller |
 
 ## Live SQL introspection (`pgwire`)
 
@@ -85,6 +104,6 @@ run `vibedb cluster status --json`.
 ## Source map
 
 - HTTP `/metrics`, `/healthz`, `/readyz`: [internal/gatewayruntime/http_observability.go](../../internal/gatewayruntime/http_observability.go), [serve_metrics.go](../../internal/gatewayruntime/serve_metrics.go)
-- Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
+- Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
 - OpenTelemetry tracing: [internal/tracing/tracer.go](../../internal/tracing/tracer.go), [internal/tracing/otlp_exporter.go](../../internal/tracing/otlp_exporter.go), [internal/tracing/traceparent.go](../../internal/tracing/traceparent.go)

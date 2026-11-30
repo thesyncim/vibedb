@@ -144,11 +144,11 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 			return DurableRequestDynamicPayload{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 	}
 	if build.CommandEpoch != commandEpoch || !durableRequestDynamicBuildMatches(build, head, root, uint64(len(exact))) {
-		return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+		return DurableRequestDynamicPayload{}, ErrDurableRequestPayloadMismatch
 	}
 
 	for build.Phase == requestledger.PayloadBuildStaging && build.NextChunkOrdinal < build.ChunkCount {
@@ -171,7 +171,7 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 			return DurableRequestDynamicPayload{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		build = next
 	}
@@ -189,7 +189,7 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 			return DurableRequestDynamicPayload{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		build = sealed
 	}
@@ -364,7 +364,7 @@ func (store *DurableRequestDynamicPayloadStore) Cleanup(
 			return 0, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return 0, ErrDurableRequestConflict
+			return 0, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		// AdvancePayloadCleanup re-derives the post-batch head and validates
 		// it; the loop re-reads the canonical head, so only the error matters.

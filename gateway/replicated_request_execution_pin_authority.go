@@ -154,7 +154,7 @@ func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 		!sameReplicatedCatalogRoute(session.route, route) ||
 		session.retryHome != execution.Recipe.Identity.RetryHome {
 		return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
-			errors.Join(openErr, ErrDurableRequestConflict)
+			errors.Join(openErr, ErrDurableRequestPinSession)
 	}
 	authorizedCtx, authErr := serviceauthz.WithAuthority(ctx, principal)
 	if authErr != nil {
@@ -196,7 +196,7 @@ func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 				if !durableRequestPinRecoverableAtNextApply(read.Record, read.Applied) {
 					return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
 						fmt.Errorf("%w: live execution pin belongs to another controller (applied=%d through=%d epoch=%d)",
-							ErrDurableRequestConflict, read.Applied, lease.LeaseAppliedThrough, lease.ControllerEpoch)
+							ErrDurableRequestPinHeld, read.Applied, lease.LeaseAppliedThrough, lease.ControllerEpoch)
 				}
 			}
 			if !durableRequestPinRecoverableAtNextApply(read.Record, read.Applied) {

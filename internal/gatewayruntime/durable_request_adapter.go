@@ -29,6 +29,16 @@ type replicatedDurableSQL interface {
 type replicatedDurableRequestService struct {
 	issuers replicatedDurableIssuer
 	sql     replicatedDurableSQL
+	// requests is the typed request service whose stall counters /metrics
+	// exports. It is nil only in adapter tests.
+	requests *gateway.DurableRequestService
+}
+
+func (service *replicatedDurableRequestService) stallSnapshot() gateway.DurableRequestStallSnapshot {
+	if service == nil {
+		return gateway.DurableRequestStallSnapshot{}
+	}
+	return service.requests.StallSnapshot()
 }
 
 func newReplicatedDurableRequestService(

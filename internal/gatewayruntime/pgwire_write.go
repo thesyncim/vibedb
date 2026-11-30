@@ -380,10 +380,13 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 		}
 	}
 	if err != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) {
-		if fresh && errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !preAdmissionWriteRetry(err) {
+		if fresh && (errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !preAdmissionWriteRetry(err) ||
+			errors.Is(err, gateway.ErrDurableSQLAdmissionBackpressure)) {
 			// A definite refusal checked by one authority before any proposal
 			// (mode, version, authorization). Reuse the sequence but never the
-			// failed command's nonce for the next independent write.
+			// failed command's nonce for the next independent write. A ledger
+			// capacity refusal is also final: the ledger proved no head exists
+			// for this identity and wrote nothing.
 			if saveErr := w.dropRefusedRecipe(); saveErr != nil {
 				// The old durable outbox may still authorize recovery. A refusal
 				// is final only after its removal is durable too.
@@ -636,7 +639,8 @@ func (w *postgresDurableWriter) writeFresh(ctx context.Context, authority servic
 	// bounded slow path adds no work to successful writes and never mints a new
 	// nonce, reorders the table lane, or retries a final refusal/abort.
 	result, err := w.resolveLeaderChanges(ctx, true)
-	if err != nil && !errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !errors.Is(err, gateway.ErrDurableSQLAborted) {
+	if err != nil && !errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !errors.Is(err, gateway.ErrDurableSQLAborted) &&
+		!errors.Is(err, gateway.ErrDurableSQLAdmissionBackpressure) {
 		return nil, w.outcomeError(identity.RequestID, err, false)
 	}
 	return result, err

@@ -136,7 +136,7 @@ func (coordinator *DurableRequestTerminalCoordinator) Complete(
 			return DurableRequestTerminalResult{}, applyErr
 		}
 		if cas.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestTerminalResult{}, ErrDurableRequestConflict
+			return DurableRequestTerminalResult{}, durableRequestLedgerRefusal(cas.Ledger.ResultCode)
 		}
 		head, err = requestledger.MarkTerminalPrepared(head, continuation, prepared)
 		if err != nil {
@@ -171,7 +171,7 @@ func (coordinator *DurableRequestTerminalCoordinator) Complete(
 			return DurableRequestTerminalResult{}, applyErr
 		}
 		if cas.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestTerminalResult{}, ErrDurableRequestConflict
+			return DurableRequestTerminalResult{}, durableRequestLedgerRefusal(cas.Ledger.ResultCode)
 		}
 		// The RF3 apply releases the co-located pin and seals its proof into
 		// this ledger row. Reopen that committed cut; a local proposal payload
@@ -211,7 +211,7 @@ func (coordinator *DurableRequestTerminalCoordinator) Complete(
 		return DurableRequestTerminalResult{}, err
 	}
 	if cas.Ledger.ResultCode != replicatedstate.ResultApplied {
-		return DurableRequestTerminalResult{}, ErrDurableRequestConflict
+		return DurableRequestTerminalResult{}, durableRequestLedgerRefusal(cas.Ledger.ResultCode)
 	}
 	return DurableRequestTerminalResult{
 		Terminal: terminal, Revision: terminal.Revision, Applied: cas.Applied,

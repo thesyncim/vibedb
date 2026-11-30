@@ -25,9 +25,8 @@ func TestCatalogDurableRequestRouteResolverAcceptsOnlyExactLogicalAuthority(t *t
 		t.Fatalf("resolved route=%+v err=%v", got, err)
 	}
 	logical.LineageDigest[0]++
-	if _, err := resolver.ResolveDurableRequestTarget(context.Background(), logical); !errors.Is(err, ErrDurableRequestConflict) {
-		t.Fatalf("lineage drift error=%v", err)
-	}
+	_, err = resolver.ResolveDurableRequestTarget(context.Background(), logical)
+	requireDurableRequestStall(t, err, DurableRequestStallRouteMismatch)
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := resolver.ResolveDurableRequestTarget(canceled, logical); !errors.Is(err, context.Canceled) {

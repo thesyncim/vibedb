@@ -183,6 +183,7 @@ type distributedRunnerWaves struct {
 	retiredRecord        *replicatedstate.TransactionRecoveryRecord
 	retirementCommand    []byte
 	prepareConflict      bool
+	prepareRefusal       uint32
 	manifestPayload      []byte
 	decisionSettled      bool
 	admissionFailures    int
@@ -272,6 +273,9 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 	if waves.prepareConflict && control.Operation == distributedtxn.ReplicatedStagePrepareTarget {
 		waves.prepareConflict = false
 		code = replicatedstate.ResultIndexConflict
+	}
+	if waves.prepareRefusal != 0 && control.Operation == distributedtxn.ReplicatedStagePrepareTarget {
+		code = waves.prepareRefusal
 	}
 	result := transactionOrchestratorResult(control.Role, control.Operation, max(uint64(1), control.ExpectedRevision+1), affected)
 	observation := appendTransactionOrchestratorCompletion(command, code, result[:], wave.Ordinal+1)

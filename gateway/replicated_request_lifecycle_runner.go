@@ -239,7 +239,7 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 		return DurableRequestWaveResult{}, err
 	}
 	if !bytes.Equal(payload.Target, wave.Target) || !bytes.Equal(payload.Command, wave.Command) {
-		return DurableRequestWaveResult{}, ErrDurableRequestConflict
+		return DurableRequestWaveResult{}, ErrDurableRequestPayloadMismatch
 	}
 	wave.Build, wave.Step, wave.Target, wave.Command = payload.Build, payload.Step, payload.Target, payload.Command
 	if _, err = validateDurableRequestWave(wave); err != nil {
@@ -382,7 +382,7 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 			return DurableRequestWaveResult{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestWaveResult{}, ErrDurableRequestConflict
+			return DurableRequestWaveResult{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		head, err = requestledger.InstallPendingWave(
 			acquiredHead, nextPending, wave.Build, next,
@@ -423,7 +423,7 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 			return DurableRequestWaveResult{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestWaveResult{}, ErrDurableRequestConflict
+			return DurableRequestWaveResult{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		head, err = requestledger.InstallPendingWave(head, pending, wave.Build, routePin)
 		if err != nil {
@@ -448,6 +448,10 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 		transition, cursor := wave.Transition, wave.Cursor
 		if wave.Settle != nil {
 			transition, cursor, err = wave.Settle(observation)
+			if reason := ClassifyDurableRequestStall(err); reason != DurableRequestStallNone &&
+				reason != DurableRequestStallIdentityConflict {
+				return DurableRequestWaveResult{}, err
+			}
 			if err != nil || transition == 0 || len(cursor) == 0 ||
 				len(cursor) > requestledger.MaxContinuationCursorBytes {
 				return DurableRequestWaveResult{}, errors.Join(err, ErrDurableRequestConflict)
@@ -484,7 +488,7 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 			return DurableRequestWaveResult{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestWaveResult{}, ErrDurableRequestConflict
+			return DurableRequestWaveResult{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		if wave.Build != (requestledger.PayloadBuildRecord{}) {
 			head, err = requestledger.AdvancePendingWithBuild(head, pending, continuation, wave.Build)
@@ -879,7 +883,7 @@ func (runner *DurableRequestLifecycleRunner) applyRoutePin(
 		return requestledger.HeadRecord{}, err
 	}
 	if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-		return requestledger.HeadRecord{}, fmt.Errorf("gateway: ledger route transition %d result %d (expected revision %d, observed %d, phase %d): %w", operation, result.Ledger.ResultCode, head.Revision, result.Ledger.Revision, result.Ledger.Phase, ErrDurableRequestConflict)
+		return requestledger.HeadRecord{}, fmt.Errorf("gateway: ledger route transition %d result %d (expected revision %d, observed %d, phase %d): %w", operation, result.Ledger.ResultCode, head.Revision, result.Ledger.Revision, result.Ledger.Phase, durableRequestLedgerRefusal(result.Ledger.ResultCode))
 	}
 	if operation == requestledger.OperationRecordRoutePinReleased {
 		return requestledger.MarkRoutePinReleased(head, next, head.Revision+1)
@@ -897,7 +901,7 @@ func (runner *DurableRequestLifecycleRunner) resolveWave(
 	}
 	if !durableRequestRouteMatchesTarget(route, wave.LogicalTarget) ||
 		!commandMatchesRoute(wave.Command, route) {
-		return ReplicatedRoute{}, ErrDurableRequestConflict
+		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
 	}
 	return route, nil
 }
@@ -913,7 +917,7 @@ func (runner *DurableRequestLifecycleRunner) resolvePersistedRoute(
 	}
 	if !durableRequestRouteMatchesTarget(route, wave.LogicalTarget) ||
 		!commandMatchesRoute(exact, route) {
-		return ReplicatedRoute{}, ErrDurableRequestConflict
+		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
 	}
 	return route, nil
 }
