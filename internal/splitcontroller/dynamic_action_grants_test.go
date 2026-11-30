@@ -229,57 +229,45 @@ func TestBoundPlanAdmissionRollsBackAllPreparedExecutorsBeforeVisibility(t *test
 	}
 }
 
-func TestSourceActionGrantSurvivesLeaderChangeWithoutChangingChildScope(t *testing.T) {
+func TestSourceActionGrantTargetsOnlyTheEvidenceOwner(t *testing.T) {
 	plan, catalog, _, _ := testPlan(t)
 	state := testSourceState(plan)
 	observed := Observation{Catalog: catalog, SourceState: state}
-	observed.SourceStatus.MemberID = 1
-	action := Action{Kind: ActionBuildArtifacts}
-	first, err := remoteActionTarget(plan, observed, action)
-	if err != nil {
-		t.Fatal(err)
-	}
 	observed.SourceStatus.MemberID = 2
-	second, err := remoteActionTarget(plan, observed, action)
-	if err != nil || first != second || first.Member != 0 {
-		t.Fatalf("source target changed on election: %v", err)
-	}
 	admission, err := NewPlanAdmission(catalog, plan)
 	if err != nil {
 		t.Fatal(err)
 	}
-	local := first
-	local.Member = 2
+	// Every source action, BuildArtifacts included, names the member whose
+	// cut the decision read: the split's evidence owner.
+	for _, kind := range []ActionKind{ActionStartCapture, ActionBuildArtifacts, ActionCatchUpTail, ActionSealSource, ActionCertifyCutover} {
+		target, err := remoteActionTarget(plan, observed, Action{Kind: kind})
+		if err != nil || target.Member != 2 {
+			t.Fatalf("action %d target=%+v err=%v", kind, target, err)
+		}
+	}
+	local, err := remoteActionTarget(plan, observed, Action{Kind: ActionBuildArtifacts})
+	if err != nil {
+		t.Fatal(err)
+	}
 	grant := ShardActionGrant{Operation: plan.OperationID(), PlanDigest: admission.PlanDigest, Target: local, Plan: plan, Observer: &testPlanObserver{}, Executor: new(recordingShardActionExecutor), Actions: sourceSplitActionMask()}
 	grants, _ := NewDynamicShardActionGrants(1)
 	if err := grants.Install([]ShardActionGrant{grant}); err != nil {
 		t.Fatal(err)
 	}
-	resolved, ok := grants.resolve(plan.OperationID(), admission.PlanDigest, first)
-	if !ok || resolved.Actions != actionBit(ActionBuildArtifacts) {
-		t.Fatal("group grant must authorize only artifact recovery")
+	if resolved, ok := grants.resolve(plan.OperationID(), admission.PlanDigest, local); !ok || resolved.Actions != sourceSplitActionMask() {
+		t.Fatal("owner grant did not resolve")
 	}
-	for _, kind := range []ActionKind{ActionStartCapture, ActionCatchUpTail, ActionSealSource, ActionCertifyCutover} {
-		target, err := remoteActionTarget(plan, observed, Action{Kind: kind})
-		if err != nil || target.Member != 2 {
-			t.Fatalf("action %d lost its exact evidence owner: target=%+v err=%v", kind, target, err)
+	for _, member := range []uint64{0, 3} {
+		other := local
+		other.Member = member
+		if _, ok := grants.resolve(plan.OperationID(), admission.PlanDigest, other); ok {
+			t.Fatalf("member %d accepted the owner's grant", member)
 		}
 	}
-	changed := first
+	changed := local
 	changed.Authority.ProtectionEpoch++
 	if _, ok := grants.resolve(plan.OperationID(), admission.PlanDigest, changed); ok {
 		t.Fatal("changed authority accepted")
-	}
-	changed = first
-	changed.Member = 3
-	if _, ok := grants.resolve(plan.OperationID(), admission.PlanDigest, changed); ok {
-		t.Fatal("another exact member accepted")
-	}
-	grant.Actions = childSplitActionMask()
-	if err := grants.Install([]ShardActionGrant{grant}); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := grants.resolve(plan.OperationID(), admission.PlanDigest, first); ok {
-		t.Fatal("child grant became group-scoped")
 	}
 }

@@ -59,9 +59,9 @@ func newSourceTopologyFixture(t *testing.T) sourceTopologyFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor := replicatedActionCursor(action)
+	cursor := testOperationCursor(action)
 	record := gateway.ReplicatedOperationRecord{ID: [32]byte(plan.operation), Kind: gateway.ReplicatedOperationSplit, State: gateway.ReplicatedOperationRunning,
-		Revision: 3, CatalogGeneration: catalog.Generation(), Intent: intent, IntentDigest: sha256.Sum256(intent), Cursor: cursor, Proof: replicatedActionProof([32]byte(plan.operation), cursor),
+		Revision: 3, CatalogGeneration: catalog.Generation(), Intent: intent, IntentDigest: sha256.Sum256(intent), Cursor: cursor, Proof: operationProof([32]byte(plan.operation), cursor),
 		ExecutionRevision: 3, Execution: execution}
 	if !record.Valid() {
 		t.Fatal("record")

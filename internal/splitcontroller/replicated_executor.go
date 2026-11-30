@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
 )
@@ -80,36 +81,90 @@ func AdmitReplicatedPlan(
 	}
 }
 
-// ExecuteReplicatedStep records intent in the catalog RF3 group before invoking
-// one reconciled action. On restart, an outcome-unknown remote wave settles
-// before observation may advance the operation to the next planned action.
+// ReplicatedActionRoute resolves every destination of a decided action
+// before anything is written. A nil route means the action has none.
+type ReplicatedActionRoute func(context.Context, Action) error
+
+// ExecuteReplicatedStep decides one step with Resume before writing anything,
+// then records the decided action in the catalog RF3 row before invoking it.
+// A row that retains an outcome-unknown wave replays that wave instead. A
+// barrier, including an action whose destinations do not route, writes no
+// action and no wave: it records only a changed barrier reason.
 func ExecuteReplicatedStep(
 	ctx context.Context,
 	journal ReplicatedOperationJournal,
 	plan *Plan,
-	observed Observation,
+	view SourceView,
+	route ReplicatedActionRoute,
 	execute ReplicatedActionExecutor,
-) (Action, error) {
+) (Decision, error) {
+	observed := view.Observed
 	if ctx == nil || journal == nil || plan == nil || execute == nil || observed.Catalog == nil {
-		return Action{}, ErrReplicatedExecution
-	}
-	action, err := Reconcile(plan, observed)
-	if err != nil {
-		return Action{}, err
+		return Decision{}, ErrReplicatedExecution
 	}
 	id := [32]byte(plan.OperationID())
 	intent, err := AppendPlanIntent(nil, observed.Catalog, plan)
 	if err != nil {
-		return Action{}, errors.Join(ErrReplicatedExecution, err)
+		return Decision{}, errors.Join(ErrReplicatedExecution, err)
 	}
 	intentDigest := sha256.Sum256(intent)
-	wantCursor := replicatedActionCursor(action)
-	wantProof := replicatedActionProof(id, wantCursor)
 	record, readErr := journal.ReadOperation(ctx, id)
+	present := true
 	switch {
 	case errors.Is(readErr, gateway.ErrReplicatedOperationMissing):
+		present, record = false, gateway.ReplicatedOperationRecord{}
+	case readErr != nil:
+		return Decision{}, readErr
+	case record.ID != id || record.Kind != gateway.ReplicatedOperationSplit ||
+		record.IntentDigest != intentDigest || !bytes.Equal(record.Intent, intent) ||
+		record.CatalogGeneration > observed.Catalog.Generation() ||
+		record.State < gateway.ReplicatedOperationPlanned ||
+		record.State > gateway.ReplicatedOperationComplete:
+		return Decision{}, ErrReplicatedExecution
+	case len(record.Execution) != 0 && !record.ExecutionSettled:
+		prior, err := pendingRemoteAction(record)
+		if err != nil {
+			return Decision{}, err
+		}
+		return Decision{Action: prior, Phase: SplitRowPhase(record)}, execute(ctx, plan.OperationID(), prior)
+	}
+	decision, err := Resume(plan, record, view)
+	if err != nil {
+		return Decision{}, err
+	}
+	if !decision.Waiting() && route != nil {
+		if routeErr := route(ctx, decision.Action); routeErr != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return Decision{}, errors.Join(routeErr, cause)
+			}
+			decision = Decision{
+				Phase: SplitRowPhase(record), Barrier: BarrierActionUnroutable,
+				Cause: fmt.Errorf("action %d child %d: %w", decision.Action.Kind, decision.Action.Child, routeErr),
+			}
+		}
+	}
+	if decision.Waiting() {
+		if present {
+			return decision, recordSplitBarrier(ctx, journal, record, decision.Barrier)
+		}
+		return decision, nil
+	}
+	action := decision.Action
+	var owner uint64
+	if present && record.Cursor[0] != 0 {
+		owner = record.Cursor[gateway.SplitCursorOwner]
+	}
+	if owner == 0 && decision.Phase >= PhaseArtifacts {
+		// The member whose capture the first artifact action reads owns
+		// every later source action and every later source observation.
+		owner = view.Member
+	}
+	wantCursor := operationCursor(action, decision.Phase, owner)
+	wantProof := operationProof(id, wantCursor)
+	switch {
+	case !present:
 		if action.Kind == ActionComplete {
-			return action, nil
+			return decision, nil
 		}
 		record = gateway.ReplicatedOperationRecord{
 			ID: id, Kind: gateway.ReplicatedOperationSplit,
@@ -118,37 +173,28 @@ func ExecuteReplicatedStep(
 			Proof: wantProof, IntentDigest: intentDigest, Intent: intent,
 		}
 		if err := settleReplicatedOperationSubmit(ctx, journal, record); err != nil {
-			return Action{}, err
+			return Decision{}, err
 		}
-	case readErr != nil:
-		return Action{}, readErr
-	case record.ID != id || record.Kind != gateway.ReplicatedOperationSplit ||
-		record.IntentDigest != intentDigest || !bytes.Equal(record.Intent, intent) ||
-		record.CatalogGeneration > observed.Catalog.Generation() ||
-		record.State < gateway.ReplicatedOperationPlanned ||
-		record.State > gateway.ReplicatedOperationComplete:
-		return Action{}, ErrReplicatedExecution
 	case record.Cursor != wantCursor || record.Proof != wantProof:
-		if len(record.Execution) != 0 && !record.ExecutionSettled {
-			prior, err := pendingRemoteAction(record)
-			if err != nil {
-				return Action{}, err
-			}
-			return prior, execute(ctx, plan.OperationID(), prior)
-		}
 		unbound := record.Cursor == preparationCursor(preparationPending) && record.Proof == preparationProof(id, intentDigest, preparationPending)
 		if record.State != gateway.ReplicatedOperationRunning &&
 			!(record.State == gateway.ReplicatedOperationPlanned && unbound) {
-			return Action{}, ErrReplicatedExecution
+			return Decision{}, ErrReplicatedExecution
 		}
 		next := record
 		next.State = gateway.ReplicatedOperationPlanned
 		next.Revision++
 		next.CatalogGeneration = observed.Catalog.Generation()
 		next.Cursor, next.Proof = wantCursor, wantProof
-		next.Execution, next.ExecutionRevision, next.ExecutionSettled = nil, 0, false
+		if cursorWithoutBarrier(record.Cursor) != wantCursor || record.Proof != wantProof {
+			next.Execution, next.ExecutionRevision, next.ExecutionSettled = nil, 0, false
+		} else {
+			// Only the barrier reason is cleared: the settled wave still names
+			// this action.
+			next.State = record.State
+		}
 		if err := settleReplicatedOperationPublish(ctx, journal, record.Revision, next); err != nil {
-			return Action{}, err
+			return Decision{}, err
 		}
 		record = next
 	}
@@ -159,7 +205,7 @@ func ExecuteReplicatedStep(
 			next.Execution, next.ExecutionRevision, next.ExecutionSettled = nil, 0, false
 			next.Revision++
 			if err := settleReplicatedOperationPublish(ctx, journal, record.Revision, next); err != nil {
-				return Action{}, err
+				return Decision{}, err
 			}
 			record = next
 		}
@@ -169,23 +215,45 @@ func ExecuteReplicatedStep(
 		// directory forever. Collect regardless, and only surface execute
 		// errors when the delete itself cannot settle.
 		if err := settleReplicatedOperationDelete(ctx, journal, record); err != nil {
-			return Action{}, errors.Join(execErr, err)
+			return Decision{}, errors.Join(execErr, err)
 		}
-		return action, nil
+		return decision, nil
 	}
 	if record.State == gateway.ReplicatedOperationComplete ||
 		record.State == gateway.ReplicatedOperationCancelled {
-		return Action{}, ErrReplicatedExecution
+		return Decision{}, ErrReplicatedExecution
 	}
 	if record.State == gateway.ReplicatedOperationPlanned {
 		next := record
 		next.State = gateway.ReplicatedOperationRunning
 		next.Revision++
 		if err := settleReplicatedOperationPublish(ctx, journal, record.Revision, next); err != nil {
-			return Action{}, err
+			return Decision{}, err
 		}
 	}
-	return action, execute(ctx, plan.OperationID(), action)
+	return decision, execute(ctx, plan.OperationID(), action)
+}
+
+// recordSplitBarrier writes reason into the barrier slot of a split row
+// whose cursor names an action, and nothing else. A preparation cursor and a
+// terminal row carry no barrier reason.
+func recordSplitBarrier(
+	ctx context.Context, journal ReplicatedOperationJournal,
+	record gateway.ReplicatedOperationRecord, reason BarrierReason,
+) error {
+	if record.Cursor[0] == 0 || record.Cursor[gateway.SplitCursorBarrier] == uint64(reason) ||
+		(record.State != gateway.ReplicatedOperationPlanned && record.State != gateway.ReplicatedOperationRunning) {
+		return nil
+	}
+	next := record
+	next.Revision++
+	next.Cursor[gateway.SplitCursorBarrier] = uint64(reason)
+	return settleReplicatedOperationPublish(ctx, journal, record.Revision, next)
+}
+
+func cursorWithoutBarrier(cursor [8]uint64) [8]uint64 {
+	cursor[gateway.SplitCursorBarrier] = 0
+	return cursor
 }
 
 func settleReplicatedOperationSubmit(

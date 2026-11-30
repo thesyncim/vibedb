@@ -16,9 +16,39 @@ import (
 )
 
 type testShardControlRouter struct {
-	calls   int
-	request shardcontrol.Request
-	lost    bool
+	calls    int
+	request  shardcontrol.Request
+	lost     bool
+	routeErr error
+	routed   int
+}
+
+func (router *testShardControlRouter) RouteShardControl(context.Context, Action, shardcontrol.Request) error {
+	router.routed++
+	return router.routeErr
+}
+
+func (fn testShardControlRouterFunc) RouteShardControl(context.Context, Action, shardcontrol.Request) error {
+	return nil
+}
+
+// testOperationCursor is the row cursor of action in its phase, reading an
+// unsealed source for CatchUpTail.
+func testOperationCursor(action Action) [8]uint64 {
+	phase, ok := phaseOf(nil, action, Observation{})
+	if !ok {
+		phase = PhaseCapture
+	}
+	return operationCursor(action, phase, 0)
+}
+
+// testView is the view of one answering source member.
+func testView(observed Observation) SourceView {
+	view := SourceView{Observed: observed, Member: observed.SourceStatus.MemberID}
+	if sourceLeader(observed.SourceStatus, observed.SourceState) {
+		view.Leader = view.Member
+	}
+	return view
 }
 
 func TestRemoteExecutionRevisionOrdersAfterLegacyActions(t *testing.T) {
@@ -55,11 +85,11 @@ func TestRemoteExecutionPartialFanoutRecoversExactWaveBeforeAdvancing(t *testing
 	}
 	action := Action{Kind: ActionActivateChild, Child: 1}
 	id := [32]byte(plan.OperationID())
-	cursor := replicatedActionCursor(action)
+	cursor := testOperationCursor(action)
 	journal := &memoryReplicatedOperationJournal{present: true, record: gateway.ReplicatedOperationRecord{
 		ID: id, Kind: gateway.ReplicatedOperationSplit, State: gateway.ReplicatedOperationRunning,
 		Revision: 2, CatalogGeneration: catalog.Generation(), Cursor: cursor,
-		Proof: replicatedActionProof(id, cursor), Intent: intent, IntentDigest: sha256.Sum256(intent),
+		Proof: operationProof(id, cursor), Intent: intent, IntentDigest: sha256.Sum256(intent),
 	}}
 	var mu sync.Mutex
 	frames := make(map[uint64][]byte)
@@ -105,14 +135,14 @@ func TestRemoteExecutionPartialFanoutRecoversExactWaveBeforeAdvancing(t *testing
 	if err != nil || next == action {
 		t.Fatalf("fixture did not advance observation: action=%+v err=%v", next, err)
 	}
-	got, err := ExecuteReplicatedStep(t.Context(), restarted, plan, observed,
+	got, err := ExecuteReplicatedStep(t.Context(), restarted, plan, testView(observed), nil,
 		func(ctx context.Context, _ OperationID, pending Action) error {
 			if pending != action {
 				return errors.New("observation skipped an unsettled child wave")
 			}
 			return executeRemoteActionWave(ctx, restarted, plan, observed, pending, router, true)
 		})
-	if err != nil || got != action || !restarted.record.ExecutionSettled || restarted.record.Cursor != cursor {
+	if err != nil || got.Action != action || !restarted.record.ExecutionSettled || restarted.record.Cursor != cursor {
 		t.Fatalf("restart action=%+v settled=%t err=%v", got, restarted.record.ExecutionSettled, err)
 	}
 	for member := uint64(1); member <= gateway.ServingReplicaCount; member++ {
@@ -142,10 +172,10 @@ func TestRemoteExecutionRetriesFrozenRequestThenAdvancesRepeatedAction(t *testin
 	plan, catalog, _, _ := testPlan(t)
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
-	observed := Observation{Catalog: catalog, SourceState: state, SourceNode: rafttransport.NodeID{1}}
+	observed := Observation{Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
 	journal := &memoryReplicatedOperationJournal{}
 	router := &testShardControlRouter{lost: true}
-	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, observed, router); err == nil {
+	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, testView(observed), router); err == nil {
 		t.Fatal("expected lost reply")
 	}
 	first, err := shardcontrol.AppendRequest(nil, &router.request)
@@ -156,7 +186,8 @@ func TestRemoteExecutionRetriesFrozenRequestThenAdvancesRepeatedAction(t *testin
 	// A new controller observes a harmless later apply cut. It must still
 	// replay exactly the request that may already be in the shard journal.
 	observed.SourceState.Applied++
-	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, observed, router); err != nil {
+	observed.SourceStatus = testLeaderStatus(observed.SourceState)
+	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, testView(observed), router); err != nil {
 		t.Fatal(err)
 	}
 	retried, err := shardcontrol.AppendRequest(nil, &router.request)
@@ -165,7 +196,7 @@ func TestRemoteExecutionRetriesFrozenRequestThenAdvancesRepeatedAction(t *testin
 	}
 	// Once the preceding invocation settles, the same action at a newer cut
 	// is a new wave, never a same-step payload substitution.
-	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, observed, router); err != nil {
+	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, testView(observed), router); err != nil {
 		t.Fatal(err)
 	}
 	if router.request.Step == firstStep {
@@ -177,13 +208,14 @@ func TestExecuteRemoteReplicatedStepPersistsThenSendsExactFencedAction(t *testin
 	plan, catalog, _, _ := testPlan(t)
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
-	observed := Observation{Catalog: catalog, SourceState: state, SourceNode: rafttransport.NodeID{1}}
+	observed := Observation{Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
 	journal := &memoryReplicatedOperationJournal{unknownNext: true}
 	router := new(testShardControlRouter)
-	action, err := ExecuteRemoteReplicatedStep(
-		context.Background(), journal, plan, observed, router,
+	decision, err := ExecuteRemoteReplicatedStep(
+		context.Background(), journal, plan, testView(observed), router,
 	)
-	if err != nil || action.Kind != ActionAwaitSourceLeader || router.calls != 1 ||
+	action := decision.Action
+	if err != nil || action.Kind != ActionStartCapture || router.calls != 1 ||
 		journal.retries != 1 || router.request.Operation != [32]byte(plan.OperationID()) ||
 		router.request.PlanDigest == router.request.Operation ||
 		router.request.Fence.CatalogGeneration != catalog.Generation() ||

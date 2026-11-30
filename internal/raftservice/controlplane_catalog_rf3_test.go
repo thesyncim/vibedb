@@ -271,7 +271,7 @@ func TestReplicatedCatalogAuthorityRF3QuorumReplayAndControllerRestart(t *testin
 	record := gateway.ReplicatedOperationRecord{
 		ID: [32]byte{0xc1}, Kind: gateway.ReplicatedOperationSplit,
 		State: gateway.ReplicatedOperationPlanned, Revision: 1,
-		CatalogGeneration: 1, Cursor: [8]uint64{1}, Proof: [32]byte{0xd1},
+		CatalogGeneration: 1, Cursor: [8]uint64{2, 0, 0, 1}, Proof: [32]byte{0xd1},
 	}
 	record.Intent = []byte(`{}`)
 	record.IntentDigest = sha256.Sum256(record.Intent)

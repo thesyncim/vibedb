@@ -38,7 +38,7 @@ func TestDirectControllerPassKeepsCatalogAuthorityInGateway(t *testing.T) {
 	plan, snapshot, _, _ := testPlan(t)
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
-	observed := Observation{Catalog: snapshot, SourceState: state, SourceNode: rafttransport.NodeID{1}}
+	observed := Observation{Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
 	action, err := Reconcile(plan, observed)
 	if err != nil {
 		t.Fatal(err)
@@ -48,12 +48,12 @@ func TestDirectControllerPassKeepsCatalogAuthorityInGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := [32]byte(plan.OperationID())
-	cursor := replicatedActionCursor(action)
+	cursor := testOperationCursor(action)
 	record := gateway.ReplicatedOperationRecord{
 		ID: id, Kind: gateway.ReplicatedOperationSplit,
 		State: gateway.ReplicatedOperationPlanned, Revision: 1,
 		CatalogGeneration: snapshot.Generation(), Cursor: cursor,
-		Proof: replicatedActionProof(id, cursor), IntentDigest: sha256.Sum256(intent), Intent: intent,
+		Proof: operationProof(id, cursor), IntentDigest: sha256.Sum256(intent), Intent: intent,
 	}
 	journal := &memoryReplicatedOperationJournal{record: record, present: true}
 	catalog := &testControllerCatalog{memoryReplicatedOperationJournal: journal, catalog: snapshot}
@@ -72,20 +72,20 @@ func TestDirectControllerPassKeepsCatalogAuthorityInGateway(t *testing.T) {
 }
 
 func (observer *testPlanObserver) ObservePlan(
-	_ context.Context, plan *Plan,
-) (Observation, error) {
+	_ context.Context, plan *Plan, _ SourceSelection,
+) (SourceView, error) {
 	if plan.OperationID() != observer.operation {
-		return Observation{}, ErrControllerTrigger
+		return SourceView{}, ErrControllerTrigger
 	}
 	observer.calls++
-	return observer.observed, nil
+	return testView(observer.observed), nil
 }
 
 func TestControllerServiceReconstructsRF3PlanBeforeFencedRemoteStep(t *testing.T) {
 	plan, snapshot, _, _ := testPlan(t)
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
-	observed := Observation{Catalog: snapshot, SourceState: state, SourceNode: rafttransport.NodeID{1}}
+	observed := Observation{Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
 	action, err := Reconcile(plan, observed)
 	if err != nil {
 		t.Fatal(err)
@@ -95,12 +95,12 @@ func TestControllerServiceReconstructsRF3PlanBeforeFencedRemoteStep(t *testing.T
 		t.Fatal(err)
 	}
 	id := [32]byte(plan.OperationID())
-	cursor := replicatedActionCursor(action)
+	cursor := testOperationCursor(action)
 	record := gateway.ReplicatedOperationRecord{
 		ID: id, Kind: gateway.ReplicatedOperationSplit,
 		State: gateway.ReplicatedOperationPlanned, Revision: 1,
 		CatalogGeneration: snapshot.Generation(), Cursor: cursor,
-		Proof: replicatedActionProof(id, cursor), IntentDigest: sha256.Sum256(intent), Intent: intent,
+		Proof: operationProof(id, cursor), IntentDigest: sha256.Sum256(intent), Intent: intent,
 	}
 	journal := &memoryReplicatedOperationJournal{record: record, present: true}
 	catalog := &testControllerCatalog{memoryReplicatedOperationJournal: journal, catalog: snapshot}
@@ -148,10 +148,10 @@ func TestControllerServiceRecoversPendingWaveWithoutNewObservation(t *testing.T)
 	plan, snapshot, _, _ := testPlan(t)
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
-	observed := Observation{Catalog: snapshot, SourceState: state, SourceNode: rafttransport.NodeID{1}}
+	observed := Observation{Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
 	journal := &memoryReplicatedOperationJournal{}
 	router := &testShardControlRouter{lost: true}
-	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, observed, router); err == nil {
+	if _, err := ExecuteRemoteReplicatedStep(t.Context(), journal, plan, testView(observed), router); err == nil {
 		t.Fatal("expected lost reply")
 	}
 	first, err := shardcontrol.AppendRequest(nil, &router.request)

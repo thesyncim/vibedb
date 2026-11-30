@@ -121,6 +121,16 @@ func newGatewayServingSplitRuntime(
 	if err != nil {
 		return nil, err
 	}
+	ownerClient, err := splitcontroller.NewSourceOwnerRestoreClient(
+		options.opener, options.read, options.write,
+	)
+	if err != nil {
+		return nil, err
+	}
+	owners, err := splitcontroller.NewRF3SourceOwnerRestorer(ownerClient)
+	if err != nil {
+		return nil, err
+	}
 
 	client, err := splitcontroller.NewAuthenticatedShardControlClient(
 		splitcontroller.AuthenticatedShardControlClientOptions{
@@ -143,7 +153,7 @@ func newGatewayServingSplitRuntime(
 	controller, err := splitcontroller.NewServingControllerService(
 		options.catalog, observer, router, coordinator,
 		splitcontroller.CatalogGatewaySplitActions{Authority: options.catalog, Terminal: terminal, Refresh: options.refresh},
-		gatewayCommittedChildPreparer{client: prepareClient},
+		gatewayCommittedChildPreparer{client: prepareClient}, owners,
 	)
 	if err != nil {
 		_ = client.Close()
@@ -232,6 +242,9 @@ func runServingSplitControllerLoop(
 		} else if pass.Triggered != 0 {
 			logf("gateway: split controller attempted %d/%d operation(s), progressed %d, completed %d",
 				pass.Triggered, pass.Discovered, pass.Progressed, pass.Completed)
+		}
+		for _, barrier := range pass.Waiting {
+			logf("gateway: split controller: %v", barrier)
 		}
 		// A successful pass durably advances at most one step per operation. Run
 		// the next bounded step immediately while there is proven progress; the

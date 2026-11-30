@@ -22,6 +22,21 @@ import (
 )
 
 func TestReconcileRealProofFlowRecoversAtEveryPublishBeforePrunePhase(t *testing.T) {
+	runRealProofFlow(t, nil)
+}
+
+// flowBoundary is one step boundary of the real proof flow: the observation
+// a controller reads there and the action it must derive.
+type flowBoundary struct {
+	observed Observation
+	action   Action
+}
+
+// runRealProofFlow drives one split from capture to its retained prune
+// through real source, artifact, tail, stage, certificate and prune
+// authorities, asserting the derived action at every step boundary. record,
+// when set, receives a detached copy of each boundary.
+func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	plan, catalog, target, split := testPlan(t)
 	assertCrashRecovery := func(observed Observation, want ActionKind) Action {
 		t.Helper()
@@ -34,7 +49,11 @@ func TestReconcileRealProofFlowRecoversAtEveryPublishBeforePrunePhase(t *testing
 		if recovered.OperationID() != plan.OperationID() {
 			t.Fatalf("operation identity changed before %v", want)
 		}
-		return assertFlowAction(t, recovered, observed, want)
+		action := assertFlowAction(t, recovered, observed, want)
+		if record != nil {
+			record(plan, flowBoundary{observed: detachFlowObservation(observed), action: action})
+		}
+		return action
 	}
 	source := newFlowSource(t, plan)
 	if _, err := source.machine.InstallSnapshot(source.bootstrap); err != nil {
@@ -450,6 +469,9 @@ func TestReconcileRealProofFlowRecoversAtEveryPublishBeforePrunePhase(t *testing
 	assertCrashRecovery(observed, ActionPruneRetained)
 	if _, err := plan.BuildCatalogTransition(next, state, certificate); err == nil {
 		t.Fatal("already-published catalog accepted as a new transition source")
+	}
+	if record != nil {
+		return
 	}
 	t.Run("certified-source-action-after-session-open", func(t *testing.T) {
 		root := t.TempDir()

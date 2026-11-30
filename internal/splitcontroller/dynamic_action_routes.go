@@ -3,6 +3,7 @@ package splitcontroller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -77,7 +78,7 @@ func (directory *DynamicShardActionRoutes) ResolveShardControl(
 ) (gateway.ReplicatedRoute, error) {
 	if directory == nil || !target.valid() || request.Operation == ([32]byte{}) ||
 		request.PlanDigest == ([32]byte{}) {
-		return gateway.ReplicatedRoute{}, ErrShardControlRoute
+		return gateway.ReplicatedRoute{}, fmt.Errorf("%w: request names no operation, plan or valid target", ErrShardControlRoute)
 	}
 	key := admittedPlanRouteKey{operation: OperationID(request.Operation), digest: request.PlanDigest}
 	directory.mu.RLock()
@@ -97,7 +98,10 @@ func (directory *DynamicShardActionRoutes) ResolveShardControl(
 		}
 	}
 	directory.mu.RUnlock()
-	return gateway.ReplicatedRoute{}, ErrShardControlRoute
+	if !found {
+		return gateway.ReplicatedRoute{}, fmt.Errorf("%w: operation has no admitted route set", ErrShardControlRoute)
+	}
+	return gateway.ReplicatedRoute{}, fmt.Errorf("%w: no admitted route matches the target fence", ErrShardControlRoute)
 }
 
 // retire removes only the exact admitted route set. It is intentionally

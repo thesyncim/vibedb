@@ -42,6 +42,26 @@ measure and supply real capacity numbers for realistic workloads.
   `split_completed`, and `split_faults`.
 - **Shard counters:** `split_control_requests`, `split_control_completions`,
   `split_control_faults`.
+- **Waiting splits:** a pass that cannot act on a split records a barrier
+  instead of an action. `vibedb_split_barriers_total{reason=...}` (Native:
+  `split_barriers_<reason>`) counts them, and the gateway logs
+  `split controller: operation <id> waits at phase <n>: <reason>: <detail>`.
+  The reason is also slot 5 of the operation row's cursor. Reasons:
+  `source_leader_unknown` (no source member answered as leader),
+  `source_owner_not_leader` (the member holding the split's source progress is
+  a follower), `observation_behind_cursor` (no answering member holds the
+  progress the row records), `sessions_held` (the source still holds
+  exactly-once sessions), `pending_wave` (a retained request wave did not
+  settle on replay), `action_unroutable` (a destination of the next action
+  has no shard-control route), `source_owner_unreachable` (the source replica
+  that holds the split's progress did not answer), and
+  `source_transactions_active` (the seal is next and the source holds an open
+  distributed transaction). `source_owner_not_leader` clears by itself: every
+  pass asks the source leader to hand leadership back to that replica. A waiting split resumes from its row when the
+  barrier clears; it never re-runs an earlier phase. A barrier held on every
+  pass names what is missing, typically a down source replica or a
+  distributed transaction that no request is resolving
+  ([split operation cursor](../design/topology-changes.md#split-operation-cursor)).
 - **Success check:** `split_completed` advances while existing keys remain
   readable.
 

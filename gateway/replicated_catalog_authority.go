@@ -1452,7 +1452,7 @@ func (authority *ReplicatedCatalogAuthority) PublishOperation(
 			prior.IntentDigest != record.IntentDigest || !bytes.Equal(prior.Intent, record.Intent) {
 			return errors.Join(openErr, ErrReplicatedCatalogConflict)
 		}
-		if !validReplicatedExecutionSuccessor(prior, record) {
+		if !ValidReplicatedOperationSuccessor(prior, record) {
 			return ErrReplicatedCatalogConflict
 		}
 		digest := sha256.Sum256(current.Value)
@@ -1475,21 +1475,71 @@ func (authority *ReplicatedCatalogAuthority) PublishOperation(
 	return nil
 }
 
-func validReplicatedExecutionSuccessor(prior, next ReplicatedOperationRecord) bool {
+// Split operation cursor slots. Slots 0-2 name the action (kind, child,
+// catalog generation); a zero kind is the committed-preparation cursor.
+const (
+	// SplitCursorPhase is the phase high-water mark. It never decreases once
+	// the cursor names an action.
+	SplitCursorPhase = 3
+	// SplitCursorOwner is the source evidence-owner member. Once nonzero it
+	// never changes.
+	SplitCursorOwner = 4
+	// SplitCursorBarrier is the reason the split last waited instead of
+	// acting; zero while it acts. It is the only slot a barrier writes.
+	SplitCursorBarrier = 5
+	// MaxSplitOperationPhase is the Complete phase.
+	MaxSplitOperationPhase = 11
+)
+
+// ValidReplicatedOperationSuccessor is the catalog's successor rule for one
+// operation row. An outcome-unknown wave can only be settled, never replaced.
+// A split cursor that names an action keeps a non-decreasing phase and a
+// write-once evidence owner, and never returns to preparation.
+func ValidReplicatedOperationSuccessor(prior, next ReplicatedOperationRecord) bool {
+	if prior.Kind == ReplicatedOperationSplit && !validSplitCursorSuccessor(prior.Cursor, next.Cursor) {
+		return false
+	}
 	if len(prior.Execution) != 0 && !prior.ExecutionSettled {
 		// Observing an effect cannot discard an outcome-unknown request: every
-		// destination must first settle the exact retained wave.
-		return next.Cursor == prior.Cursor && next.Proof == prior.Proof &&
+		// destination must first settle the exact retained wave. A split may
+		// still record why it waits.
+		return sameOperationCursor(prior, next) && next.Proof == prior.Proof &&
 			next.ExecutionRevision == prior.ExecutionRevision && bytes.Equal(next.Execution, prior.Execution)
 	}
 	if len(next.Execution) == 0 {
 		return true
 	}
 	if next.ExecutionRevision == prior.ExecutionRevision {
-		return prior.ExecutionSettled && next.ExecutionSettled && next.Cursor == prior.Cursor &&
+		return prior.ExecutionSettled && next.ExecutionSettled && sameOperationCursor(prior, next) &&
 			next.Proof == prior.Proof && bytes.Equal(next.Execution, prior.Execution)
 	}
 	return next.ExecutionRevision == next.Revision && !next.ExecutionSettled
+}
+
+func validSplitCursorSuccessor(prior, next [8]uint64) bool {
+	if next[0] != 0 && (next[SplitCursorPhase] == 0 || next[SplitCursorPhase] > MaxSplitOperationPhase ||
+		next[6] != 0 || next[7] != 0) {
+		return false
+	}
+	if prior[0] == 0 {
+		return true
+	}
+	return next[0] != 0 && next[SplitCursorPhase] >= prior[SplitCursorPhase] &&
+		(prior[SplitCursorOwner] == 0 || next[SplitCursorOwner] == prior[SplitCursorOwner])
+}
+
+// sameOperationCursor compares the cursors a retained wave depends on. A
+// split's barrier slot is not part of its action.
+func sameOperationCursor(prior, next ReplicatedOperationRecord) bool {
+	if prior.Kind == ReplicatedOperationSplit {
+		return splitCursorWithoutBarrier(prior.Cursor) == splitCursorWithoutBarrier(next.Cursor)
+	}
+	return prior.Cursor == next.Cursor
+}
+
+func splitCursorWithoutBarrier(cursor [8]uint64) [8]uint64 {
+	cursor[SplitCursorBarrier] = 0
+	return cursor
 }
 
 // PublishReplicaMoveAbandonment is the sole exception to immutable operation

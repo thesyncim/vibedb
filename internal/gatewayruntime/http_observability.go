@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
+	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/pgwire"
 )
 
@@ -254,6 +255,12 @@ func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetr
 	buf.WriteString("# TYPE vibedb_controller_faults_total counter\n")
 	fmt.Fprintf(buf, "vibedb_controller_faults_total{controller=\"split\"} %d\n", c.SplitFaults)
 	fmt.Fprintf(buf, "vibedb_controller_faults_total{controller=\"replica_move\"} %d\n", c.MoveFaults)
+
+	buf.WriteString("# HELP vibedb_split_barriers_total Split operations a controller pass left waiting instead of acting, by reason.\n")
+	buf.WriteString("# TYPE vibedb_split_barriers_total counter\n")
+	for reason := splitcontroller.BarrierNone + 1; reason < splitcontroller.BarrierReasonCount; reason++ {
+		fmt.Fprintf(buf, "vibedb_split_barriers_total{reason=%q} %d\n", reason.String(), c.SplitBarriers[reason])
+	}
 
 	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_sources Hot-shard sources whose latest pressure window was an unsplittable hot bucket.\n")
 	buf.WriteString("# TYPE vibedb_hot_shard_unsplittable_sources gauge\n")

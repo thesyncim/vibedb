@@ -25,12 +25,12 @@ func TestShardControlServiceRejectsGatewayControllerTrigger(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := [32]byte(plan.OperationID())
-	cursor := replicatedActionCursor(action)
+	cursor := testOperationCursor(action)
 	record := gateway.ReplicatedOperationRecord{
 		ID: id, Kind: gateway.ReplicatedOperationSplit,
 		State: gateway.ReplicatedOperationPlanned, Revision: 1,
 		CatalogGeneration: snapshot.Generation(), Cursor: cursor,
-		Proof: replicatedActionProof(id, cursor), IntentDigest: sha256.Sum256(intent), Intent: intent,
+		Proof: operationProof(id, cursor), IntentDigest: sha256.Sum256(intent), Intent: intent,
 	}
 	observer := &testPlanObserver{operation: plan.OperationID(), observed: observed}
 	router := new(testShardControlRouter)

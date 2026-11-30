@@ -47,10 +47,8 @@ func (service *ControllerService) prepareCommittedPlan(ctx context.Context, reco
 		return ErrReplicatedExecution
 	}
 	if record.Cursor[0] != 0 {
-		kind := ActionKind(record.Cursor[0])
-		if record.Cursor[0] > uint64(ActionComplete) || kind < ActionAwaitSourceLeader || record.Cursor[1] >= autosplit.MaxSplitChildren ||
-			record.Cursor[3] != 0 || record.Cursor[4] != 0 || record.Cursor[5] != 0 || record.Cursor[6] != 0 || record.Cursor[7] != 0 ||
-			record.Proof != replicatedActionProof(record.ID, record.Cursor) {
+		action, ok := rowAction(record)
+		if !ok || action.Child >= autosplit.MaxSplitChildren {
 			return ErrReplicatedExecution
 		}
 		return nil

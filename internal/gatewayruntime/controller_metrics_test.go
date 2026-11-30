@@ -23,6 +23,17 @@ func TestGatewayControllerMetricsObserveActualPasses(t *testing.T) {
 		got.SplitFaults != 0 || got.SplitDurationNS != 31 || got.SplitDurationMaxNS != 30 {
 		t.Fatalf("metrics=%+v", got)
 	}
+	var waiting splitcontroller.ControllerPass
+	waiting.Barriers[splitcontroller.BarrierObservationBehindCursor] = 2
+	waiting.Barriers[splitcontroller.BarrierSourceOwnerNotLeader] = 1
+	metrics.observeSplit(waiting, nil, time.Nanosecond)
+	metrics.observeSplit(waiting, nil, time.Nanosecond)
+	got = metrics.Snapshot()
+	if got.SplitBarriers[splitcontroller.BarrierObservationBehindCursor] != 4 ||
+		got.SplitBarriers[splitcontroller.BarrierSourceOwnerNotLeader] != 2 ||
+		got.SplitBarriers[splitcontroller.BarrierPendingWave] != 0 || got.SplitTriggered != 3 {
+		t.Fatalf("barrier counters=%v", got.SplitBarriers)
+	}
 }
 
 func BenchmarkGatewayControllerMetricsSnapshot(b *testing.B) {

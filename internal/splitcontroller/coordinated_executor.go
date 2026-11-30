@@ -21,27 +21,44 @@ func ExecuteCoordinatedReplicatedStep(
 	ctx context.Context,
 	journal ReplicatedOperationJournal,
 	plan *Plan,
-	observed Observation,
+	view SourceView,
 	router ShardControlRouter,
 	gatewayExecutor GatewaySplitActionExecutor,
-) (Action, error) {
+) (Decision, error) {
 	if router == nil || gatewayExecutor == nil {
-		return Action{}, ErrRemoteExecution
+		return Decision{}, ErrRemoteExecution
 	}
-	return ExecuteReplicatedStep(ctx, journal, plan, observed,
+	observed := view.Observed
+	return ExecuteReplicatedStep(ctx, journal, plan, view,
+		func(ctx context.Context, action Action) error {
+			if !coordinatedRemoteAction(action.Kind) {
+				return nil
+			}
+			return routeRemoteActionWave(ctx, plan, observed, action, router, true)
+		},
 		func(ctx context.Context, operation OperationID, action Action) error {
 			if operation != plan.OperationID() {
 				return ErrReplicatedExecution
 			}
-			switch action.Kind {
-			case ActionAwaitSourceLeader, ActionAwaitChildReady, ActionAwaitCatalogDrain:
+			switch {
+			case action.Kind == ActionPublishCatalog, action.Kind == ActionComplete:
+				return gatewayExecutor.ExecuteGatewaySplitAction(ctx, plan, observed, action)
+			case !coordinatedRemoteAction(action.Kind):
 				return nil
-			case ActionPublishCatalog:
-				return gatewayExecutor.ExecuteGatewaySplitAction(ctx, plan, observed, action)
-			case ActionComplete:
-				return gatewayExecutor.ExecuteGatewaySplitAction(ctx, plan, observed, action)
 			default:
 				return executeRemoteActionWave(ctx, journal, plan, observed, action, router, true)
 			}
 		})
+}
+
+// coordinatedRemoteAction reports whether the gateway sends action to shards.
+// Pure waits settle without a network hop and publication runs in the gateway.
+func coordinatedRemoteAction(kind ActionKind) bool {
+	switch kind {
+	case ActionAwaitSourceLeader, ActionAwaitChildReady, ActionAwaitCatalogDrain,
+		ActionPublishCatalog, ActionComplete:
+		return false
+	default:
+		return true
+	}
 }

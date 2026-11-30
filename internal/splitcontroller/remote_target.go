@@ -103,13 +103,9 @@ func remoteActionTarget(plan *Plan, observed Observation, action Action) (ShardA
 		return ShardActionTarget{}, ErrRemoteExecution
 	}
 	binding := observed.SourceState.Binding
+	// A source action runs on the member whose cut the decision read: the
+	// split's evidence owner once it has one.
 	member := observed.SourceStatus.MemberID
-	// Artifact recovery may transfer leadership back to the durable artifact
-	// owner. Its pending witness must reach the current leader after election.
-	// Other actions retain the member owning their captured local evidence.
-	if action.Kind == ActionBuildArtifacts {
-		member = 0
-	}
 	result := ShardActionTarget{
 		Group: raftmember.GroupKey{
 			ClusterID: [16]byte(binding.ClusterID), ClusterIncarnation: [16]byte(binding.ClusterIncarnation),
@@ -358,11 +354,11 @@ func (runtime *ShardActionRuntimeDispatcher) ObserveSplit(
 	if !ok {
 		return nil, Observation{}, ErrRemoteExecution
 	}
-	observed, err := grant.Observer.ObservePlan(ctx, grant.Plan)
+	view, err := grant.Observer.ObservePlan(ctx, grant.Plan, SourceSelection{})
 	if err != nil {
 		return nil, Observation{}, err
 	}
-	return grant.Plan, observed, nil
+	return grant.Plan, view.Observed, nil
 }
 
 func (runtime *ShardActionRuntimeDispatcher) ExecuteSplitAction(

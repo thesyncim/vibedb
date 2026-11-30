@@ -46,9 +46,9 @@ type preparationStoppingObserver struct{ calls int }
 
 var errStopAfterCommittedPreparation = errors.New("stop after committed preparation")
 
-func (o *preparationStoppingObserver) ObservePlan(context.Context, *Plan) (Observation, error) {
+func (o *preparationStoppingObserver) ObservePlan(context.Context, *Plan, SourceSelection) (SourceView, error) {
 	o.calls++
-	return Observation{}, errStopAfterCommittedPreparation
+	return SourceView{}, errStopAfterCommittedPreparation
 }
 
 type preparationUnusedGateway struct{}
@@ -65,7 +65,7 @@ func TestServingPreparationRequiresCommittedIntentAndResumesLostReceipt(t *testi
 	admission := &committedAdmissionProbe{journal: journal}
 	observer := &preparationStoppingObserver{}
 	newService := func() *ControllerService {
-		s, err := NewServingControllerService(catalog, observer, new(testShardControlRouter), admission, preparationUnusedGateway{}, prepare)
+		s, err := NewServingControllerService(catalog, observer, new(testShardControlRouter), admission, preparationUnusedGateway{}, prepare, noSourceOwnerRestore{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,13 +96,22 @@ func TestServingPreparationRequiresCommittedIntentAndResumesLostReceipt(t *testi
 		t.Fatal("restart repeated settled preparation")
 	}
 	for _, kind := range []ActionKind{ActionActivateChild, ActionAwaitCatalogDrain, ActionComplete} {
-		journal.record.Cursor = replicatedActionCursor(Action{Kind: kind})
-		journal.record.Proof = replicatedActionProof(journal.record.ID, journal.record.Cursor)
+		journal.record.Cursor = testOperationCursor(Action{Kind: kind})
+		journal.record.Proof = operationProof(journal.record.ID, journal.record.Cursor)
 		journal.record.State = gateway.ReplicatedOperationRunning
 		if kind == ActionComplete {
 			journal.record.State = gateway.ReplicatedOperationComplete
 		}
-		if _, err := newService().ExecuteReplicatedOperation(t.Context(), [32]byte(plan.OperationID())); !errors.Is(err, errStopAfterCommittedPreparation) || prepare.calls != 2 {
+		_, err := newService().ExecuteReplicatedOperation(t.Context(), [32]byte(plan.OperationID()))
+		if kind == ActionComplete {
+			// A Complete row is deleted before preparation, admission or
+			// observation.
+			if err != nil || journal.present || prepare.calls != 2 {
+				t.Fatalf("complete row present=%t prepare=%d err=%v", journal.present, prepare.calls, err)
+			}
+			continue
+		}
+		if !errors.Is(err, errStopAfterCommittedPreparation) || prepare.calls != 2 {
 			t.Fatalf("late state recreated preparation kind=%d: %v", kind, err)
 		}
 	}
@@ -116,7 +125,6 @@ func TestCommittedPreparationRejectsForgedReservedCursorBeforeEffects(t *testing
 			r.Cursor = preparationCursor(preparationSettled)
 			r.Proof = preparationProof(r.ID, [32]byte{99}, preparationSettled)
 		},
-		func(r *gateway.ReplicatedOperationRecord) { r.State = gateway.ReplicatedOperationComplete },
 		func(r *gateway.ReplicatedOperationRecord) { r.Revision = ^uint64(0) },
 	} {
 		plan, snapshot, _, _ := testPlan(t)
@@ -154,7 +162,7 @@ func TestCommittedPreparationCrashAfterReceiptsBeforeCompletionRecord(t *testing
 	catalog := &preparationPublishCrashCatalog{testControllerCatalog: &testControllerCatalog{memoryReplicatedOperationJournal: journal, catalog: snapshot}, crash: true}
 	prepare := &committedPreparationProbe{journal: journal}
 	observer := &preparationStoppingObserver{}
-	service, err := NewServingControllerService(catalog, observer, new(testShardControlRouter), &committedAdmissionProbe{journal: journal}, preparationUnusedGateway{}, prepare)
+	service, err := NewServingControllerService(catalog, observer, new(testShardControlRouter), &committedAdmissionProbe{journal: journal}, preparationUnusedGateway{}, prepare, noSourceOwnerRestore{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +172,7 @@ func TestCommittedPreparationCrashAfterReceiptsBeforeCompletionRecord(t *testing
 	if journal.record.Cursor != preparationCursor(preparationPending) {
 		t.Fatal("failed completion lost retry authority")
 	}
-	restarted, err := NewServingControllerService(catalog, observer, new(testShardControlRouter), &committedAdmissionProbe{journal: journal}, preparationUnusedGateway{}, prepare)
+	restarted, err := NewServingControllerService(catalog, observer, new(testShardControlRouter), &committedAdmissionProbe{journal: journal}, preparationUnusedGateway{}, prepare, noSourceOwnerRestore{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,8 @@ type memoryReplicatedOperationJournal struct {
 	unknownNext bool
 	pending     bool
 	retries     int
+	// published is every row the journal accepted, in order.
+	published []gateway.ReplicatedOperationRecord
 }
 
 func (journal *memoryReplicatedOperationJournal) ReadOperation(
@@ -35,6 +37,12 @@ func (journal *memoryReplicatedOperationJournal) PublishOperation(
 	if current != expected || record.Revision != expected+1 {
 		return gateway.ErrReplicatedCatalogConflict
 	}
+	// The catalog's own successor rule, so a test cannot pass on a row the
+	// catalog would refuse.
+	if journal.present && (!record.Valid() || !gateway.ValidReplicatedOperationSuccessor(journal.record, record)) {
+		return gateway.ErrReplicatedCatalogConflict
+	}
+	journal.published = append(journal.published, record)
 	journal.record, journal.present = record, true
 	if journal.unknownNext {
 		journal.unknownNext, journal.pending = false, true
@@ -78,29 +86,30 @@ func (journal *memoryReplicatedOperationJournal) RetryPending(context.Context) e
 
 func TestExecuteReplicatedStepCrashResumeAndAdvance(t *testing.T) {
 	plan, catalog, _, _ := testPlan(t)
-	observed := Observation{Catalog: catalog, SourceState: testSourceState(plan)}
+	state := testSourceState(plan)
+	observed := Observation{Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state)}
 	journal := &memoryReplicatedOperationJournal{unknownNext: true}
 	calls := 0
 	execute := func(_ context.Context, id OperationID, action Action) error {
 		calls++
-		if id != plan.OperationID() || action.Kind != ActionAwaitSourceLeader {
+		if id != plan.OperationID() || action.Kind != ActionStartCapture {
 			t.Fatalf("execution id=%x action=%+v", id, action)
 		}
 		return nil
 	}
-	action, err := ExecuteReplicatedStep(context.Background(), journal, plan, observed, execute)
-	if err != nil || action.Kind != ActionAwaitSourceLeader || calls != 1 ||
+	action, err := ExecuteReplicatedStep(context.Background(), journal, plan, testView(observed), nil, execute)
+	if err != nil || action.Action.Kind != ActionStartCapture || calls != 1 ||
 		journal.record.State != gateway.ReplicatedOperationRunning || journal.retries != 1 {
 		t.Fatalf("first action=%+v calls=%d record=%+v err=%v", action, calls, journal.record, err)
 	}
 	// Crash after execute but before observation changes: exact action retries.
-	if _, err = ExecuteReplicatedStep(context.Background(), journal, plan, observed, execute); err != nil || calls != 2 {
+	if _, err = ExecuteReplicatedStep(context.Background(), journal, plan, testView(observed), nil, execute); err != nil || calls != 2 {
 		t.Fatalf("resume calls=%d err=%v", calls, err)
 	}
 	// A controller-local stale/non-running record cannot authorize another action.
 	journal.record.State = gateway.ReplicatedOperationPlanned
 	journal.record.Cursor[0]++
-	if _, err = ExecuteReplicatedStep(context.Background(), journal, plan, observed, execute); !errors.Is(err, ErrReplicatedExecution) {
+	if _, err = ExecuteReplicatedStep(context.Background(), journal, plan, testView(observed), nil, execute); !errors.Is(err, ErrReplicatedExecution) {
 		t.Fatalf("conflicting record err=%v", err)
 	}
 }
@@ -115,19 +124,20 @@ func TestAdmitReplicatedPlanBindsFirstObservedActionAfterRestart(t *testing.T) {
 	}
 	// A controller restart has no remembered first action. The source binds it
 	// from the coherent observation before the action is made Running.
-	observed := Observation{Catalog: catalog, SourceState: testSourceState(plan)}
+	state := testSourceState(plan)
+	observed := Observation{Catalog: catalog, SourceState: state, SourceStatus: testLeaderStatus(state)}
 	calls := 0
 	action, err := ExecuteReplicatedStep(
-		context.Background(), journal, plan, observed,
+		context.Background(), journal, plan, testView(observed), nil,
 		func(_ context.Context, id OperationID, action Action) error {
 			calls++
-			if id != plan.OperationID() || action.Kind != ActionAwaitSourceLeader {
+			if id != plan.OperationID() || action.Kind != ActionStartCapture {
 				t.Fatalf("execution id=%x action=%+v", id, action)
 			}
 			return nil
 		},
 	)
-	if err != nil || calls != 1 || action.Kind != ActionAwaitSourceLeader ||
+	if err != nil || calls != 1 || action.Action.Kind != ActionStartCapture ||
 		journal.record.State != gateway.ReplicatedOperationRunning ||
 		journal.record.Revision != 3 || journal.record.Cursor == ([8]uint64{}) ||
 		journal.record.Proof == ([32]byte{}) {

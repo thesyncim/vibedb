@@ -162,8 +162,12 @@ func TestNetworkPlanObservationClientServesExactSourceAndMultiMemberChild(t *tes
 	service, client, serverErrors := networkPlanObservationPair(t, request, trust, provider, MaxPlanObservationResponseBytes)
 	_ = service
 
-	source, err := client.ObserveSplitSource(t.Context(), request)
-	if err != nil || source.State.Applied != state.Applied ||
+	sources, err := client.ObserveSplitSource(t.Context(), request)
+	if err != nil || len(sources) != len(request.ControlEndpoints) {
+		t.Fatalf("sources=%d err=%v", len(sources), err)
+	}
+	source := sources[0]
+	if source.State.Applied != state.Applied ||
 		source.State.Binding != state.Binding ||
 		source.Serving.Status.RaftState != raft.StateLeader ||
 		source.RequestDigest != request.RequestDigest {
@@ -183,8 +187,8 @@ func TestNetworkPlanObservationClientServesExactSourceAndMultiMemberChild(t *tes
 	}
 	provider.mu.Lock()
 	defer provider.mu.Unlock()
-	if len(provider.requests) != 4 {
-		t.Fatalf("provider requests=%d want=4", len(provider.requests))
+	if len(provider.requests) != 2*len(request.ControlEndpoints) {
+		t.Fatalf("provider requests=%d want one source and one child read per member", len(provider.requests))
 	}
 }
 

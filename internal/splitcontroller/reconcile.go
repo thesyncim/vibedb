@@ -1,8 +1,8 @@
 // Package splitcontroller derives one safe next step for an online range
-// split from independently durable authorities. Given the same caller-retained
-// immutable Plan, the reconciler needs no separate progress journal: after a
-// crash, the catalog, capture, stage cursors, SQL binding, WAL binding, and Raft
-// runtime reconstruct the same answer.
+// split from independently durable authorities. Reconcile maps one coherent
+// observation to an action. Source progress is member-local, so an observation
+// can lag what the split already did; the catalog operation row's phase
+// high-water mark is the authority Resume holds every derived action to.
 package splitcontroller
 
 import (

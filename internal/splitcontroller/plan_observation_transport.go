@@ -374,13 +374,16 @@ func NewNetworkPlanObservationClient(
 	}, nil
 }
 
+// ObserveSplitSource asks every source member in catalog order and returns
+// every answer inside the request fence. Source progress is member-local, so
+// the caller chooses among the cuts; an error means no member answered.
 func (client *NetworkPlanObservationClient) ObserveSplitSource(
 	ctx context.Context, request PlanObservationRequest,
-) (SourcePlanObservation, error) {
+) ([]SourcePlanObservation, error) {
 	if client == nil || !validNetworkPlanObservationRequest(request) {
-		return SourcePlanObservation{}, fmt.Errorf("%w: source request invalid", ErrPlanObservation)
+		return nil, fmt.Errorf("%w: source request invalid", ErrPlanObservation)
 	}
-	var first *SourcePlanObservation
+	cuts := make([]SourcePlanObservation, 0, len(request.ControlEndpoints))
 	var failures error
 	for _, endpoint := range request.ControlEndpoints {
 		peer, err := client.directory.ResolvePlanObservationPeer(ctx, request, endpoint)
@@ -405,19 +408,12 @@ func (client *NetworkPlanObservationClient) ObserveSplitSource(
 			failures = errors.Join(failures, fmt.Errorf("%w: member %d source answer outside request fence", ErrPlanObservation, peer.MemberID))
 			continue
 		}
-		if first == nil {
-			copy := cut
-			first = &copy
-		}
-		if cut.Serving.Status.MemberID == cut.Serving.Status.LeaderID &&
-			cut.Serving.Status.RaftState == raft.StateLeader {
-			return cut, nil
-		}
+		cuts = append(cuts, cut)
 	}
-	if first != nil {
-		return *first, nil
+	if len(cuts) == 0 {
+		return nil, errors.Join(ErrPlanObservation, failures)
 	}
-	return SourcePlanObservation{}, errors.Join(ErrPlanObservation, failures)
+	return cuts, nil
 }
 
 func (client *NetworkPlanObservationClient) ObserveSplitChild(

@@ -32,8 +32,10 @@ func (catalog *coherentObserverCatalog) Read(context.Context) (*gateway.Snapshot
 }
 
 type coherentObservationClient struct {
-	mu             sync.Mutex
-	state          SourcePlanObservation
+	mu    sync.Mutex
+	state SourcePlanObservation
+	// members, when set, are the cuts of every answering source member.
+	members        []SourcePlanObservation
 	sourceRequests []PlanObservationRequest
 	childRequests  []PlanObservationRequest
 	inFlight       int
@@ -58,18 +60,25 @@ func (client *coherentObservationClient) enter() func() {
 
 func (client *coherentObservationClient) ObserveSplitSource(
 	_ context.Context, request PlanObservationRequest,
-) (SourcePlanObservation, error) {
+) ([]SourcePlanObservation, error) {
 	leave := client.enter()
 	defer leave()
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	client.sourceRequests = append(client.sourceRequests, request)
-	result := client.state
-	result.RequestDigest = request.RequestDigest
-	if client.badDigest {
-		result.RequestDigest[0] ^= 0xff
+	members := client.members
+	if len(members) == 0 {
+		members = []SourcePlanObservation{client.state}
 	}
-	return result, nil
+	results := make([]SourcePlanObservation, len(members))
+	for index, result := range members {
+		result.RequestDigest = request.RequestDigest
+		if client.badDigest {
+			result.RequestDigest[0] ^= 0xff
+		}
+		results[index] = result
+	}
+	return results, nil
 }
 
 func (client *coherentObservationClient) ObserveSplitChild(
@@ -125,16 +134,16 @@ func TestCoherentPlanObserverUsesBoundedParallelExactWaveAndRestarts(t *testing.
 		}
 		return observer
 	}
-	first, err := newObserver().ObservePlan(t.Context(), plan)
+	first, err := newObserver().ObservePlan(t.Context(), plan, SourceSelection{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := newObserver().ObservePlan(t.Context(), plan)
+	second, err := newObserver().ObservePlan(t.Context(), plan, SourceSelection{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.SourceState != second.SourceState || first.Catalog.Generation() != 19 ||
-		second.Catalog.Generation() != 19 {
+	if first.Observed.SourceState != second.Observed.SourceState || first.Observed.Catalog.Generation() != 19 ||
+		second.Observed.Catalog.Generation() != 19 {
 		t.Fatalf("restart observations differ: first=%+v second=%+v", first, second)
 	}
 	client.mu.Lock()
@@ -180,8 +189,8 @@ func TestCoherentPlanObserverRetriesMixedCatalogCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	observed, err := observer.ObservePlan(t.Context(), plan)
-	if err != nil || observed.Catalog.Generation() != source.Generation() {
+	observed, err := observer.ObservePlan(t.Context(), plan, SourceSelection{})
+	if err != nil || observed.Observed.Catalog.Generation() != source.Generation() {
 		t.Fatalf("observation=%+v err=%v", observed, err)
 	}
 	if catalog.reads != 4 {
@@ -206,7 +215,7 @@ func TestCoherentPlanObserverRejectsUnboundResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = observer.ObservePlan(t.Context(), plan); !errors.Is(err, ErrPlanObservation) {
+	if _, err = observer.ObservePlan(t.Context(), plan, SourceSelection{}); !errors.Is(err, ErrPlanObservation) {
 		t.Fatalf("unbound response error=%v", err)
 	}
 }

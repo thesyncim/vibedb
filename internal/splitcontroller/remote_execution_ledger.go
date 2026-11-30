@@ -28,19 +28,40 @@ type remoteExecutionImage struct {
 const remoteExecutionSequenceBase = uint64(ActionComplete+1) << 8
 
 func pendingRemoteAction(record gateway.ReplicatedOperationRecord) (Action, error) {
-	action := Action{Kind: ActionKind(record.Cursor[0]), Child: uint8(record.Cursor[1]), CatalogGeneration: record.Cursor[2]}
-	if !record.Valid() || record.State != gateway.ReplicatedOperationRunning || len(record.Execution) == 0 || record.ExecutionSettled ||
-		action.Kind < ActionAwaitSourceLeader || action.Kind >= ActionComplete || replicatedActionCursor(action) != record.Cursor ||
-		replicatedActionProof(record.ID, record.Cursor) != record.Proof {
+	action, ok := rowAction(record)
+	if !ok || !record.Valid() || record.State != gateway.ReplicatedOperationRunning || len(record.Execution) == 0 || record.ExecutionSettled ||
+		action.Kind >= ActionComplete {
 		return Action{}, ErrReplicatedExecution
 	}
 	return action, nil
 }
 
+// routeRemoteActionWave resolves the exact shard-control route of every
+// destination of action. It runs before the action or its wave is written,
+// so an action that cannot reach a destination is never journaled.
+func routeRemoteActionWave(ctx context.Context, plan *Plan, observed Observation, action Action, router ShardControlRouter, allChildren bool) error {
+	if router == nil {
+		return ErrRemoteExecution
+	}
+	requests, _, err := buildRemoteExecution(plan, observed, action, 1, allChildren)
+	if err != nil {
+		return err
+	}
+	for index := range requests {
+		if err = router.RouteShardControl(ctx, action, requests[index]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func executeRemoteActionWave(ctx context.Context, journal ReplicatedOperationJournal, plan *Plan, observed Observation, action Action, router ShardControlRouter, allChildren bool) error {
 	record, err := journal.ReadOperation(ctx, [32]byte(plan.OperationID()))
-	if err != nil || record.State != gateway.ReplicatedOperationRunning || record.Cursor != replicatedActionCursor(action) || record.Revision == math.MaxUint64 {
+	if err != nil {
 		return errors.Join(ErrReplicatedExecution, err)
+	}
+	if named, ok := rowAction(record); !ok || named != action || record.State != gateway.ReplicatedOperationRunning || record.Revision == math.MaxUint64 {
+		return ErrReplicatedExecution
 	}
 	var requests []shardcontrol.Request
 	if len(record.Execution) != 0 {
@@ -69,6 +90,11 @@ func executeRemoteActionWave(ctx context.Context, journal ReplicatedOperationJou
 		if err != nil {
 			return err
 		}
+		for index := range requests {
+			if err = router.RouteShardControl(ctx, action, requests[index]); err != nil {
+				return err
+			}
+		}
 		if err = settleReplicatedOperationPublish(ctx, journal, record.Revision, next); err != nil {
 			return err
 		}
@@ -88,7 +114,11 @@ func executeRemoteActionWave(ctx context.Context, journal ReplicatedOperationJou
 				failures[index] = err
 				return
 			}
-			if response.Code != shardcontrol.ResultAccepted || response.Operation != request.Operation || response.Step != request.Step {
+			// Conflict is the destination's journaled refusal of a request that
+			// had no effect and never will: the wave is settled all the same,
+			// and the next pass decides from a fresh observation.
+			if response.Code != shardcontrol.ResultAccepted && response.Code != shardcontrol.ResultConflict ||
+				response.Operation != request.Operation || response.Step != request.Step {
 				failures[index] = ErrRemoteExecution
 			}
 		}(index)
