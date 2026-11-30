@@ -113,3 +113,47 @@ func autosplitSourceForBenchmark() (source autosplit.SourceIdentity) {
 	source.Range.End.Max = true
 	return source
 }
+
+// A split or move of another shard advances the distribution's manifest
+// version, while this shard's command fence keeps the version of its own last
+// transition. Its traffic must still be attributed to the identity the
+// hot-shard collector keys: the manifest's version, range, and ownership epoch.
+func TestReplicatedDataPressureSourceSurvivesALaterManifestVersion(t *testing.T) {
+	config, endpoints, descriptor, profile := testReplicatedTableInput(t)
+	manifest := config.Manifests[0]
+	current, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, 5, nil, nil,
+		[]ReplicatedShardDescriptor{descriptor}, []ReplicatedTableProfile{profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descriptor.Command.RoutingVersion != uint64(manifest.Version()) || descriptor.Command.RoutingVersion < 2 {
+		t.Fatalf("fixture fence version=%d manifest=%d", descriptor.Command.RoutingVersion, manifest.Version())
+	}
+	trailing := descriptor
+	trailing.Command.RoutingVersion--
+	lagged, err := NewSnapshotWithReplicatedTableMetadata(config, endpoints, 5, nil, nil,
+		[]ReplicatedShardDescriptor{trailing}, []ReplicatedTableProfile{profile})
+	if err != nil {
+		t.Fatalf("a fence behind its manifest is a valid catalog: %v", err)
+	}
+	resolve := func(snapshot *Snapshot) ReplicatedRoute {
+		var replicas [ServingReplicaCount]ReplicatedEndpoint
+		route, ok := snapshot.ResolveReplicatedRoute("data", "all", replicas[:0])
+		if !ok {
+			t.Fatal("route")
+		}
+		return route
+	}
+	want := replicatedDataPressureSource(current, resolve(current))
+	if want == (autosplit.SourceIdentity{}) || want.RoutingVersion != manifest.Version() {
+		t.Fatalf("current source=%+v", want)
+	}
+	if got := replicatedDataPressureSource(lagged, resolve(lagged)); got != want {
+		t.Fatalf("trailing fence source=%+v want=%+v", got, want)
+	}
+	ahead := resolve(current)
+	ahead.Command.RoutingVersion++
+	if got := replicatedDataPressureSource(current, ahead); got != (autosplit.SourceIdentity{}) {
+		t.Fatalf("a route ahead of the manifest was attributed: %+v", got)
+	}
+}
