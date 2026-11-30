@@ -201,9 +201,12 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   `*tin.Index`.
 - **Compaction memory:** One compaction of a 100,000-document layered build
   peaked at 44–58 MB of Go heap for deltas of 3,356 to 50,188 rows
-  (`BenchmarkTinCompactionPeakHeap`, Apple M4 Max): proportional to the
-  corpus (live document lengths, the rebuilt key and slot tables, the
-  largest posting list), nearly flat in the delta, which derivation caps.
+  (`BenchmarkTinCompactionPeakHeap`, Apple M4 Max), changing little with
+  the delta. Its allocations are per-document tables (live document
+  lengths, the remapped key, slot, and key-to-ordinal tables), the term
+  directory, and one term's postings at a time, so they grow with the
+  corpus and vocabulary; derivation caps
+  the delta.
 - **Superseded base files:** A sidecar or scratch base that a newer base
   replaced stays open, and an unlinked scratch base keeps its disk space,
   until the Go garbage collector frees the last cached or caller-held
