@@ -115,12 +115,35 @@ type SourceCaptureWorkspace struct {
 }
 
 // MaximumSourceCaptureRecordBytes returns the exact provisioning bound for one
-// admitted replicated mutation batch.
+// admitted replicated mutation batch of a single-relation source.
 func MaximumSourceCaptureRecordBytes(
 	maxMutations, maxKeyBytes, maxDocumentBytes, maxBatchBytes int,
 ) (int, error) {
+	return maximumSourceCaptureRecordBytes(
+		maxMutations, maxKeyBytes, maxDocumentBytes, maxBatchBytes,
+		replicatedstate.MaxDistinctMutations,
+	)
+}
+
+// MaximumBundleSourceCaptureRecordBytes returns the exact provisioning bound
+// for one admitted command of a multi-relation source. Its inputs are the
+// relation limits folded by replicatedstate.AccumulateBundleCaptureLimits: one
+// command may mutate every relation, so its transition count is bounded by the
+// replicated command rather than by one collection's batch.
+func MaximumBundleSourceCaptureRecordBytes(
+	maxMutations, maxKeyBytes, maxDocumentBytes, maxBatchBytes int,
+) (int, error) {
+	return maximumSourceCaptureRecordBytes(
+		maxMutations, maxKeyBytes, maxDocumentBytes, maxBatchBytes,
+		replication.MaxMutations,
+	)
+}
+
+func maximumSourceCaptureRecordBytes(
+	maxMutations, maxKeyBytes, maxDocumentBytes, maxBatchBytes, mutationLimit int,
+) (int, error) {
 	if maxMutations <= 0 || maxKeyBytes <= 0 || maxDocumentBytes <= 0 || maxBatchBytes <= 0 ||
-		maxMutations > replicatedstate.MaxDistinctMutations ||
+		maxMutations > mutationLimit ||
 		uint64(maxMutations) > math.MaxUint32 || uint64(maxKeyBytes) > math.MaxUint32 ||
 		uint64(maxDocumentBytes) > math.MaxUint32 || uint64(maxBatchBytes) > math.MaxUint32 {
 		return 0, ErrSourceCapture

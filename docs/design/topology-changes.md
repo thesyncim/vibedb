@@ -90,23 +90,45 @@ bytes. Child roots follow the shard's rule,
 
 ## Limitations
 
-- A PK-only base relation is launcher-qualified for one split
-  (`dev-hot-split.yml`); a base relation with a local index and a remote
-  unique global index is process-qualified for one split (`ci.yml`
-  `hot-shard-mutation`). Global-index and repeated descendant splits are
-  qualified in-process only.
+- Launcher-qualified (`dev-hot-split.yml`): one split of a PK-only base
+  relation, and a split, a split of the non-retained child, and a restart of
+  a table with a local index, a unique global index, and a non-unique global
+  index. A base relation with a local index and a remote unique global index
+  is process-qualified for one split (`ci.yml` `hot-shard-mutation`).
+- Global-index relations stored in the source shard are bound into the split
+  recipe and travel through capture, artifacts, tail, child activation, and
+  retained pruning; a plan, capture, or child stage whose recipe routes fewer
+  relations than the shard store owns is refused before any state moves. The
+  split-capture collection is sized for the largest relation bundle (59
+  relations), because its limits are frozen at first activation while a
+  schema change may add relations: 16,989,184 bytes of recovery journal per
+  shard, 207,872 more than a single relation needs.
+- A plan intent is at most 40 KiB and repeats each child replica's relation
+  identities, so it grows with the source's relation count (24 KiB for three
+  relations). A source whose intent does not fit is refused before
+  admission. An operation row holds its intent and one execution wave (at
+  most 64 KiB) and is bounded by their sum.
+- A retained prune deletes at most one relation batch per command (64 keys
+  for a default table).
+- Only the replica that ran a split finishes and reclaims that split's
+  capture log. The other two keep the capture attached, keep appending
+  post-split writes to it, and reattach it after a restart; when one of them
+  leads, the shard's next split is refused at capture begin. Splitting a
+  retained source a second time is therefore covered in-process only.
 - Split roots are an explicit inventory registered at gateway startup and
   `CREATE TABLE`; no source is learned from a request. A retained child keeps
   its group, allocation generation, and digest, so it stays splittable under
   its root's entry. A non-retained child is derived on demand from the
-  catalog ([split-child sources](#split-child-sources)) only when its root carries
-  `"descendant_roots": "nested"`. Neither `vibedb cluster dev` nor
-  `CREATE TABLE` sets it: `vibedb-shard` does not register an adopted split
-  child as a split source and refuses child preparation for a split of one,
-  so the gateway refuses that split before admission instead. The refusal is
-  returned before the next pressure cut is published, so while that child
-  stays the selected source the controller re-selects it on every tick and
-  admits no other split or move for that catalog generation.
+  catalog ([split-child sources](#split-child-sources)) when its root carries
+  `"descendant_roots": "nested"`. `vibedb cluster dev` sets it on node-log
+  clusters; `CREATE TABLE` does not. `vibedb-shard` registers an adopted
+  child's schema generation and donor services at adoption, so the child is a
+  split source, a schema-install target, and a replica-move source without a
+  restart.
+- A split the gateway cannot plan is refused before the next pressure cut is
+  published, so while that shard stays the selected source the controller
+  re-selects it on every tick and admits no other split or move for that
+  catalog generation.
 - A source is sealed only when its replicated state holds no exactly-once
   session (`splitcontroller: retained session transfer is required`
   otherwise). Nothing transfers or retires a session on the split's behalf,

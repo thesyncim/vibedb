@@ -474,7 +474,9 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 		t.Fatal(err)
 	}
 	epoch := applyReplicatedApplySessionOpen(t, claim, base, 2)
-	capture, err := claim.BeginRangeSplitCapture(replicatedApplyCapturePartitioner(t, base))
+	capture, err := claim.BeginRangeSplitCapture(bindReplicatedApplyCapturePartitioner(
+		t, claim, base, replicatedApplyCapturePartitioner(t, base),
+	))
 	if err != nil || capture.Head() != 2 {
 		t.Fatalf("bundle capture head=%d err=%v", capture.Head(), err)
 	}
@@ -724,9 +726,9 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 			reopenedProof, secondPlacementProof, proofErr, reopenedCloseErr,
 		)
 	}
-	recoveredCapture, err := reopenedClaim.BeginRangeSplitCapture(
-		replicatedApplyCapturePartitioner(t, base),
-	)
+	recoveredCapture, err := reopenedClaim.BeginRangeSplitCapture(bindReplicatedApplyCapturePartitioner(
+		t, reopenedClaim, base, replicatedApplyCapturePartitioner(t, base),
+	))
 	if err != nil || recoveredCapture.Head() != 4 {
 		t.Fatalf("reopened bundle capture head=%d err=%v", recoveredCapture.Head(), err)
 	}
@@ -3200,7 +3202,7 @@ func TestReplicatedApplyTransactionByteFloorIsMandatoryAndExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	captureLimits, err := replicatedCaptureLimits(base)
+	captureLimits, err := replicatedCaptureLimits()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -903,6 +903,7 @@ func runFullControllerSplit(
 	if err != nil {
 		t.Fatalf("NewPartitioner: %v", err)
 	}
+	baseOnly := partitioner
 	if len(indexProfiles) > 0 {
 		partitioner, err = partitioner.BindRelations(rangesplit.BundleProfile{
 			SchemaGeneration: srcState.Binding.SchemaGeneration,
@@ -969,9 +970,19 @@ func runFullControllerSplit(
 			CertificateDigest: sha256.Sum256([]byte("e2e-cert")),
 		}},
 	}
+	if len(indexRelations) > 1 {
+		// A recipe that routes only the base relation would move base rows
+		// without their index rows; admission must refuse it.
+		if _, err := NewPlan(catalogAuth.current, splitPlan, baseOnly, []ChildTarget{target}); !errors.Is(err, ErrInvalidPlan) {
+			t.Fatalf("base-only recipe for an index bundle: %v", err)
+		}
+	}
 	plan, err := NewPlan(catalogAuth.current, splitPlan, partitioner, []ChildTarget{target})
 	if err != nil {
 		t.Fatalf("NewPlan: %v", err)
+	}
+	if plan.RecipeRelationCount() != max(1, len(indexRelations)) {
+		t.Fatalf("plan recipe routes %d relations, child owns %d", plan.RecipeRelationCount(), len(indexRelations))
 	}
 
 	// Open durable runtime stores for source and non-retained child.

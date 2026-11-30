@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,6 +91,12 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 	customTable := os.Getenv("VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE") == "1"
 	if customTable {
 		tableName = "dev_hot_messages"
+	}
+	// Live DDL is its own qualification. It needs the custom table's
+	// PostgreSQL endpoint, but the custom table does not imply it.
+	liveDDL := os.Getenv("VIBEDB_DEV_HOT_SPLIT_LIVE_DDL") == "1"
+	if liveDDL && !customTable {
+		t.Fatal("VIBEDB_DEV_HOT_SPLIT_LIVE_DDL requires VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE")
 	}
 	bin := filepath.Join(root, "bin")
 	if err := os.Mkdir(bin, 0o700); err != nil {
@@ -195,6 +202,8 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	if liveDDL {
 		// Exercise the authenticated live DDL forwarding path on a quiet
 		// independently provisioned table. Its ALTER must not rederive or
 		// rewrite the original --table-schema bundle.
@@ -270,7 +279,7 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 	client := &hotMutationWireClient{connection: connection, reader: bufio.NewReader(connection)}
 	reference := client.openIssuer(t)
 	keySetupStarted := time.Now()
-	keys := devHotStableSplitKeys(t, 16)
+	keys := devHotStableSplitKeys(t, 16, []int{autosplit.BinCount / 4, autosplit.BinCount * 3 / 4})
 	keySetup := time.Since(keySetupStarted)
 	if keySetup > 2*time.Second {
 		t.Fatalf("stable split key setup=%s", keySetup)
@@ -318,41 +327,24 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 		if reads%8 != 0 {
 			continue
 		}
-		ids, readErr := authority.ReadOperationIDs(ctx)
+		entries, splits, readErr := devHotSplitOperations(t, ctx, authority)
 		if readErr != nil {
 			continue
 		}
-		entries := make([]string, 0, len(ids))
-		var splitCount int
 		var matchingSplit [32]byte
-		for _, id := range ids {
-			record, recordErr := authority.ReadOperation(ctx, id)
-			if errors.Is(recordErr, gateway.ErrReplicatedOperationMissing) {
-				continue
-			}
-			if recordErr != nil || record.ID != id || !record.Valid() {
-				t.Fatalf("invalid pressure operation id=%x record=%+v err=%v", id, record, recordErr)
-			}
-			entries = append(entries, fmt.Sprintf("%x(kind=%d,state=%d,revision=%d)", id, record.Kind, record.State, record.Revision))
-			if record.Kind != gateway.ReplicatedOperationSplit {
-				continue
-			}
-			splitCount++
-			if splitCount > 1 {
-				t.Fatalf("hot pressure admitted multiple split operations: %s", strings.Join(entries, ","))
-			}
+		for _, record := range splits {
 			plan, openErr := splitcontroller.OpenPlanIntent(record.Intent, snapshot)
 			if openErr != nil {
-				t.Fatalf("pressure split operation id=%x could not reopen its plan: %v", id, openErr)
+				t.Fatalf("pressure split operation id=%x could not reopen its plan: %v", record.ID, openErr)
 			}
 			distributionName, shard, allocation := plan.SourceAllocation()
 			if distributionName != source.Distribution || shard != source.Shard || uint64(allocation) != source.AllocationGeneration {
 				continue
 			}
-			matchingSplit = id
+			matchingSplit = record.ID
 		}
 		operationDirectory = strings.Join(entries, ",")
-		if splitCount == 1 && matchingSplit != ([32]byte{}) {
+		if len(splits) == 1 && matchingSplit != ([32]byte{}) {
 			operation = matchingSplit
 			t.Logf("selected split operation id=%x source=%s/%s allocation=%d directory=%s", operation, source.Distribution, source.Shard, source.AllocationGeneration, operationDirectory)
 			break
@@ -408,6 +400,13 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 		restartedClient := &hotMutationWireClient{connection: restartedConnection, reader: bufio.NewReader(restartedConnection)}
 		readOrdinal++
 		devHotReadDocuments(t, restartedClient, readRequest, keys, readOrdinal, readDiagnostic)
+		customBundleAfterRestart, err := os.ReadFile(customBundlePath)
+		if err != nil || !bytes.Equal(customBundleAfterRestart, customBundleBefore) {
+			t.Fatalf("restart changed original custom bundle: %v", err)
+		}
+		t.Logf("custom-table split/restart exact row oracle: table=%s rows=%d children=%d", tableName, len(keys), children)
+	}
+	if liveDDL {
 		ddlDeadline := time.Now().Add(15 * time.Second)
 		if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(ddlDeadline) {
 			ddlDeadline = parentDeadline
@@ -457,15 +456,10 @@ func TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t *testing.T) {
 			}
 		}
 		t.Logf("post-restart live DDL leader readiness: attempts=%d elapsed=%s", attempts, time.Since(readStarted))
-		customBundleAfterRestart, err := os.ReadFile(customBundlePath)
-		if err != nil || !bytes.Equal(customBundleAfterRestart, customBundleBefore) {
-			t.Fatalf("restart changed original custom bundle: %v", err)
-		}
 		onlineBundleAfterRestart, err := os.ReadFile(onlineBundlePath)
 		if err != nil || !bytes.Equal(onlineBundleAfterRestart, onlineBundleBefore) {
 			t.Fatalf("restart changed live DDL provision bundle: %v", err)
 		}
-		t.Logf("custom-table split/restart exact row oracle: table=%s rows=%d children=%d", tableName, len(keys), children)
 	}
 	sort.Slice(latencies, func(left, right int) bool { return latencies[left] < latencies[right] })
 	p99 := latencies[(len(latencies)*99+99)/100-1]
@@ -511,6 +505,7 @@ func TestGatewayCustomTableDevPressureCompletesReplicatedSplitAndRestart(t *test
 		t.Skip("set VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE_E2E=1 for custom-table split/restart qualification")
 	}
 	t.Setenv("VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE", "1")
+	t.Setenv("VIBEDB_DEV_HOT_SPLIT_LIVE_DDL", "1")
 	TestGatewayZeroConfigDevPressureCompletesReplicatedSplit(t)
 }
 
@@ -749,6 +744,28 @@ func devHotReadDocuments(
 	diagnostic *devHotReadDiagnostic,
 ) (elapsed time.Duration) {
 	t.Helper()
+	values := make([]uint64, len(keys))
+	for index := range values {
+		values[index] = uint64(index + 1)
+	}
+	return devHotReadDocumentValues(t, client, request, keys, values, readOrdinal, diagnostic)
+}
+
+// devHotReadDocumentValues is devHotReadDocuments with an explicit expected
+// "value" per key, for workloads whose rows have been updated.
+func devHotReadDocumentValues(
+	t *testing.T,
+	client *hotMutationWireClient,
+	request []byte,
+	keys []string,
+	values []uint64,
+	readOrdinal uint64,
+	diagnostic *devHotReadDiagnostic,
+) (elapsed time.Duration) {
+	t.Helper()
+	if len(values) != len(keys) {
+		t.Fatal("expected values do not match keys")
+	}
 	started := time.Now()
 	deadline := started.Add(durableRF3ExternalForegroundObjective + durableRF3ExternalForegroundGrace)
 	attempts := devHotReadAttempts{}
@@ -855,7 +872,7 @@ func devHotReadDocuments(
 			t.Fatalf("development native SQL read response=%s", response)
 		}
 		for index, key := range keys {
-			if !envelope.Found[index] || envelope.Documents[index].ID != key || envelope.Documents[index].Value != uint64(index+1) {
+			if !envelope.Found[index] || envelope.Documents[index].ID != key || envelope.Documents[index].Value != values[index] {
 				attempts.add(devHotReadAttempt{Number: attempt, Code: "row_mismatch", Elapsed: latency})
 				markFailure(fmt.Sprintf("successful_row_mismatch index=%d key=%q", index, key))
 				t.Fatalf("development native SQL read position=%d key=%q found=%t document=%+v",
@@ -933,55 +950,89 @@ func devHotProcessTreeRSS(t testing.TB, root int) uint64 {
 	return total
 }
 
-// devHotStableSplitKeys selects two well-separated SABLE bins, then
-// alternates them. This keeps the qualifying boundary byte-identical across
-// evidence windows without pinning traffic to one virtual bucket or relying
-// on wall time. Keys remain unique and use the exact production tuple/hash
-// grammar consumed by the development table's native mapper.
-func devHotStableSplitKeys(t testing.TB, count int) []string {
+// devHotSplitOperations lists the present operation records. Admission is
+// one operation per pressure cut, so at most one split may be in flight at
+// any instant; sequential splits are expected and each is collected before
+// the next one's source can be derived.
+func devHotSplitOperations(t *testing.T, ctx context.Context, authority *gateway.ReplicatedCatalogAuthority,
+) ([]string, []gateway.ReplicatedOperationRecord, error) {
+	t.Helper()
+	ids, err := authority.ReadOperationIDs(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries := make([]string, 0, len(ids))
+	var splits []gateway.ReplicatedOperationRecord
+	for _, id := range ids {
+		record, recordErr := authority.ReadOperation(ctx, id)
+		if errors.Is(recordErr, gateway.ErrReplicatedOperationMissing) {
+			continue
+		}
+		if recordErr != nil || record.ID != id || !record.Valid() {
+			t.Fatalf("invalid pressure operation id=%x record=%+v err=%v", id, record, recordErr)
+		}
+		entries = append(entries, fmt.Sprintf("%x(kind=%d,state=%d,revision=%d)", id, record.Kind, record.State, record.Revision))
+		if record.Kind == gateway.ReplicatedOperationSplit {
+			splits = append(splits, record)
+		}
+	}
+	if len(splits) > 1 {
+		t.Fatalf("more than one split operation in flight: %s", strings.Join(entries, ","))
+	}
+	return entries, splits, nil
+}
+
+// devHotKeyPoint is the exact production tuple/hash point of one string
+// primary key under the development tables' native mapper.
+func devHotKeyPoint(t testing.TB, key string) distribution.KeyspacePoint {
+	t.Helper()
+	var values [1]distribution.Scalar
+	values[0] = distribution.NewString(key)
+	var storage [64]byte
+	encoded, err := distribution.CurrentTupleCodec.AppendTuple(storage[:0], values[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	point, consumed, ok := distribution.NativePointForEncodedTuplePrefix(
+		encoded, len(values), distribution.DefaultVirtualBucketBits,
+	)
+	if !ok || consumed != len(encoded) {
+		t.Fatal("stable split key placement failed")
+	}
+	return point
+}
+
+// devHotStableSplitKeys selects count/len(bins) keys in each listed SABLE bin
+// of the whole keyspace, then interleaves the bins. Well-separated bins keep
+// each qualifying boundary byte-identical across evidence windows without
+// pinning traffic to one virtual bucket or relying on wall time. Keys remain
+// unique and use the exact production tuple/hash grammar.
+func devHotStableSplitKeys(t testing.TB, count int, bins []int) []string {
 	t.Helper()
 	const maxKeyCount = 1 << 20
-	if count <= 0 || count > maxKeyCount {
+	if count <= 0 || count > maxKeyCount || len(bins) == 0 || count%len(bins) != 0 {
 		t.Fatal("invalid stable split key count")
 	}
-	const leftBin, rightBin = autosplit.BinCount / 4, autosplit.BinCount * 3 / 4
-	left := make([]string, 0, (count+1)/2)
-	right := make([]string, 0, count/2)
+	perBin := count / len(bins)
+	selected := make([][]string, len(bins))
+	found := 0
 	searchLimit := count * 256
-	for candidate := 0; candidate < searchLimit && len(left)+len(right) < count; candidate++ {
+	for candidate := 0; candidate < searchLimit && found < count; candidate++ {
 		key := fmt.Sprintf("dev-hot-%08d", candidate)
-		var values [1]distribution.Scalar
-		values[0] = distribution.NewString(key)
-		var storage [64]byte
-		encoded, err := distribution.CurrentTupleCodec.AppendTuple(storage[:0], values[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		point, consumed, ok := distribution.NativePointForEncodedTuplePrefix(
-			encoded, len(values), distribution.DefaultVirtualBucketBits,
-		)
-		if !ok || consumed != len(encoded) {
-			t.Fatal("stable split key placement failed")
-		}
+		point := devHotKeyPoint(t, key)
 		bin := int(point[0]) * autosplit.BinCount / 256
-		switch {
-		case bin == leftBin && len(left) < cap(left):
-			left = append(left, key)
-		case bin == rightBin && len(right) < cap(right):
-			right = append(right, key)
+		if slot := slices.Index(bins, bin); slot >= 0 && len(selected[slot]) < perBin {
+			selected[slot] = append(selected[slot], key)
+			found++
 		}
 	}
-	if len(left) != cap(left) || len(right) != cap(right) {
-		t.Fatalf("stable split key search exhausted left=%d/%d right=%d/%d limit=%d",
-			len(left), cap(left), len(right), cap(right), searchLimit)
+	if found != count {
+		t.Fatalf("stable split key search exhausted found=%d/%d bins=%v limit=%d", found, count, bins, searchLimit)
 	}
 	keys := make([]string, 0, count)
-	for index := 0; len(keys) < count; index++ {
-		if index < len(left) {
-			keys = append(keys, left[index])
-		}
-		if index < len(right) {
-			keys = append(keys, right[index])
+	for index := 0; index < perBin; index++ {
+		for slot := range bins {
+			keys = append(keys, selected[slot][index])
 		}
 	}
 	return keys

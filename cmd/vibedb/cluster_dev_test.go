@@ -449,6 +449,15 @@ func TestInitializeDevRF3BindsHotSplitSourceToDataGroup(t *testing.T) {
 	if err != nil || !bytes.Equal(first, second) {
 		t.Fatal("source authority changed on restart", err)
 	}
+	// Only a node-log cluster opts its root into nested descendant sources.
+	if (source.DescendantRoots == "nested") != manifest.NodeLog || source.DescendantRoots != "" && source.DescendantRoots != "nested" {
+		t.Fatalf("descendant roots=%q node log=%t", source.DescendantRoots, manifest.NodeLog)
+	}
+	nodeLog := manifest
+	nodeLog.NodeLog = !manifest.NodeLog
+	if flipped, err := devReplicaSplitSourceForCluster(nodeLog); err != nil || (flipped.DescendantRoots == "nested") != nodeLog.NodeLog {
+		t.Fatalf("descendant roots did not follow node log: %q %v", flipped.DescendantRoots, err)
+	}
 	for _, change := range []struct {
 		name   string
 		mutate func(*devPrepareManifest)
@@ -827,7 +836,7 @@ func TestDevNonphysicalBundleValidationPrecedesFragmentRestore(t *testing.T) {
 	// unusable command can materialize its first member. This gives the test a
 	// real retained inventory and lets the prepared roots be filled with the
 	// existing strict fixture helper below.
-	if err := ensureDevTables(root, "/usr/bin/true", &cluster, schemaPath); err == nil {
+	if err := ensureDevTables(root, "/usr/bin/true", &cluster, schemaPath, nil); err == nil {
 		t.Fatal("unmaterialized nonphysical preparation unexpectedly succeeded")
 	}
 	inventoryRaw, err := os.ReadFile(filepath.Join(root, "tables.vibejson"))
@@ -887,7 +896,7 @@ func TestDevNonphysicalBundleValidationPrecedesFragmentRestore(t *testing.T) {
 		}
 		writeDevTestProcessManifest(t, root, cluster, prepared, customPrepare)
 	}
-	if err := ensureDevTables(root, "/usr/bin/true", &cluster, ""); err != nil {
+	if err := ensureDevTables(root, "/usr/bin/true", &cluster, "", nil); err != nil {
 		t.Fatalf("prepared nonphysical table: %v", err)
 	}
 	inventoryRaw, err = os.ReadFile(filepath.Join(root, "tables.vibejson"))
@@ -932,7 +941,7 @@ func TestDevNonphysicalBundleValidationPrecedesFragmentRestore(t *testing.T) {
 	if err := os.WriteFile(bundlePath, mutatedBundle, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureDevTables(root, "/usr/bin/true", &cluster, ""); err == nil {
+	if err := ensureDevTables(root, "/usr/bin/true", &cluster, "", nil); err == nil {
 		t.Fatal("invalid nonphysical bundle was accepted")
 	}
 	if _, err := os.Stat(fragmentPath); !errors.Is(err, os.ErrNotExist) {
@@ -945,7 +954,7 @@ func TestDevNonphysicalBundleValidationPrecedesFragmentRestore(t *testing.T) {
 	if err := os.WriteFile(bundlePath, bundle, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureDevTables(root, "/usr/bin/true", &cluster, ""); err != nil {
+	if err := ensureDevTables(root, "/usr/bin/true", &cluster, "", nil); err != nil {
 		t.Fatalf("valid bundle-only recovery: %v", err)
 	}
 	restored, err := os.ReadFile(fragmentPath)

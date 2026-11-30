@@ -489,8 +489,10 @@ func TestCaptureBeforeImagesAreFixedWitnessesAndBoundMatchesSnapshot(t *testing.
 		BeforeBytes: maxMutations * replication.MaxMutationValueBytes,
 		AfterBytes:  replication.MaxCommandBytes - maxMutations*replication.MaxMutationKeyBytes,
 	})
-	if err != nil || maximum != replicatedstate.MaxTransitionCaptureRecordBytes {
-		t.Fatalf("maximum=%d err=%v", maximum, err)
+	// The snapshot-transfer ceiling also admits the split log, whose
+	// transition header is 8 bytes wider than this log's 48-byte witness.
+	if err != nil || maximum != replicatedstate.MaxTransitionCaptureRecordBytes-maxMutations*8 {
+		t.Fatalf("maximum=%d ceiling=%d err=%v", maximum, replicatedstate.MaxTransitionCaptureRecordBytes, err)
 	}
 	f := newCaptureFixture(t, false)
 	f.begin(t)

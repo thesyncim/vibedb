@@ -142,6 +142,15 @@ func TestGatewayHotSplitComposedLocalGlobalBundle(t *testing.T) {
 			if err != nil || reopened.OperationID() != operation {
 				t.Fatalf("composed intent reopen: %v", err)
 			}
+			// The recipe must route every relation the source owns, and every
+			// replica reopening the intent must rebuild the identical recipe.
+			if plan.RecipeRelationCount() != int(entry.SQL.RelationCount) ||
+				reopened.RecipeRelationCount() != plan.RecipeRelationCount() ||
+				reopened.RecipeDigest() != plan.RecipeDigest() {
+				t.Fatalf("plan recipe relations=%d reopened=%d source=%d digest-equal=%t",
+					plan.RecipeRelationCount(), reopened.RecipeRelationCount(),
+					entry.SQL.RelationCount, reopened.RecipeDigest() == plan.RecipeDigest())
+			}
 			for i, replica := range target.Replicas {
 				if replica.SQL.RelationCount != entry.SQL.RelationCount {
 					t.Fatal("allocator lost bundle relation")

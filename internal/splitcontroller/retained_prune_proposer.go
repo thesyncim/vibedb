@@ -49,16 +49,9 @@ func NewRF3RetainedPruneProposerForPlan(
 		plan.retained >= plan.childCount {
 		return nil, ErrInvalidPlan
 	}
-	var indexRelations []replication.RelationID
-	if len(plan.indexRelations) != 0 {
-		indexRelations = make([]replication.RelationID, len(plan.indexRelations))
-		for i, rel := range plan.indexRelations {
-			indexRelations[i] = replication.RelationID(rel.Relation)
-		}
-	}
 	return NewRF3RetainedPruneProposer(RF3RetainedPruneProposerOptions{
 		Operation: plan.operation, Session: session, Relation: 1,
-		Relations: indexRelations,
+		Relations: plan.IndexRelations(),
 		MaxKeys: maxKeys, MaxKeyBytes: maxKeyBytes,
 		Certificate: *observed.Certificate, RetainedRange: plan.children[plan.retained].Range,
 	})

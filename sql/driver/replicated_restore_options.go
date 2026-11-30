@@ -1,6 +1,9 @@
 package driver
 
 import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
@@ -16,4 +19,50 @@ func replicatedSnapshotLedgerOptions(identity ReplicatedApplyIdentity, options r
 		Identity: requestledger.Digest(identity.RequestLedgerRangeIdentity),
 	}
 	return options
+}
+
+// servingMachineOptions is the configuration every serving state machine of
+// this claim shares, however the claim was minted: opened from disk, activated
+// from a split child, installed from a snapshot, or restored. A split-capture
+// activation is a replicated command, so a serving machine without the capture
+// factory fails the moment it applies one; no minting path may omit it.
+func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentity) replicatedstate.Options {
+	core, identity := a.database, a.identity
+	return replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
+		TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
+		RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
+		TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
+			Name:       replicatedstate.TransitionCaptureCollectionName,
+			Collection: core.replicatedCaptureCollection,
+		},
+		TransitionCaptureFactory: a.splitCaptureFactory(base),
+	})
+}
+
+// splitCaptureFactory rebuilds the source capture a committed activation
+// names and records it as this claim's active split capture.
+func (a *ReplicatedApply) splitCaptureFactory(
+	base ReplicatedShardStoreIdentity,
+) func(replicatedstate.SplitCaptureActivation) (replicatedstate.TransitionCapture, error) {
+	base = base.Clone()
+	return func(activation replicatedstate.SplitCaptureActivation) (replicatedstate.TransitionCapture, error) {
+		partitioner, err := rangesplit.OpenPortablePartitioner(activation.Command.Spec)
+		if err != nil || partitioner.Digest() != activation.Command.PartitionerDigest {
+			return nil, errors.Join(err, replicatedstate.ErrSplitCaptureActivation)
+		}
+		if err := validateReplicatedSplitRelations(
+			base, partitioner, replicatedstate.ErrSplitCaptureActivation,
+		); err != nil {
+			return nil, err
+		}
+		capture, err := rangesplit.NewSourceCapture(
+			partitioner, replicatedstate.TransitionCaptureCollectionName,
+			a.database.replicatedCaptureCollection,
+		)
+		if err != nil {
+			return nil, err
+		}
+		a.rangeSplitCapture = capture
+		return capture, nil
+	}
 }

@@ -123,7 +123,7 @@ func startDevDDLAt(ctx context.Context, cluster devClusterManifest, binary strin
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
-			if err := ensureDevTables(root, binary, &cluster, schemaPath); err != nil {
+			if err := ensureDevTables(root, binary, &cluster, schemaPath, nil); err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
