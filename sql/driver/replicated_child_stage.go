@@ -360,14 +360,7 @@ func (s *ReplicatedChildStage) activate(
 		Validation: replicatedstate.ValidationOpaqueBinary,
 		Limits:     replicatedStateCollectionLimits(identity.SystemLimits),
 	}
-	machineOptions := replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
-		TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
-		RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
-		TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-			Name:       replicatedstate.TransitionCaptureCollectionName,
-			Collection: core.replicatedCaptureCollection,
-		},
-	})
+	machineOptions := claim.servingMachineOptions(s.base)
 	var groupMembers []durable.NamedCollection
 	var prepared *replicatedstate.StagedSnapshotPreparation
 	var seedImages []durable.CheckpointGroupSeedImage

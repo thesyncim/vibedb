@@ -123,14 +123,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 		replicatedstate.CollectionTarget{Collection: core.replicatedApplyCollection,
 			Validation: replicatedstate.ValidationOpaqueBinary,
 			Limits:     replicatedStateCollectionLimits(identity.SystemLimits)},
-		relations, core.txnLog, replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
-			TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
-			RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
-			TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-				Name:       replicatedstate.TransitionCaptureCollectionName,
-				Collection: core.replicatedCaptureCollection,
-			},
-		}),
+		relations, core.txnLog, claim.servingMachineOptions(expected),
 	)
 	if err != nil {
 		return activation, false, errors.Join(ErrReplicatedSnapshotStageProof, err)
@@ -536,14 +529,7 @@ func (s *ReplicatedSnapshotStage) Activate(
 				Limits:     replicatedStateCollectionLimits(s.identity.SystemLimits),
 			},
 			relations,
-			core.txnLog, replicatedSnapshotLedgerOptions(s.identity, replicatedstate.Options{
-				TxnLimits: s.identity.TxnLimits, MaxSessions: s.identity.MaxSessions,
-				RetryWindow: s.identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
-				TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-					Name:       replicatedstate.TransitionCaptureCollectionName,
-					Collection: core.replicatedCaptureCollection,
-				},
-			}),
+			core.txnLog, s.claim.servingMachineOptions(s.base),
 		)
 		if err != nil {
 			return ReplicatedChildActivation{}, errors.Join(ErrReplicatedSnapshotStageProof, err)

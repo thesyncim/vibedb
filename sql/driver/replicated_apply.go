@@ -22,7 +22,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/schemachange"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -726,6 +725,13 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 		return nil, identity, err
 	}
 	initialBinding := replicatedStateBindingAt(expected, options.Placement.Range)
+	machineOptions := claim.servingMachineOptions(expected)
+	machineOptions.SchemaTransition = core.schemaTransition
+	machineOptions.SchemaMembershipWitness = core.schemaMembership
+	machineOptions.SchemaAuthorizationDigest = core.schemaAuthorization
+	machineOptions.SchemaCatalogCASDigest = core.schemaCatalogCAS
+	machineOptions.SchemaSourceRecovery = core.schemaSourceRecovery
+	machineOptions.SchemaImageAudit = audit
 	machine, err := replicatedstate.OpenBundle(
 		initialBinding, bootstrap,
 		replicatedstate.CollectionTarget{
@@ -735,46 +741,7 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 		},
 		relations,
 		core.txnLog,
-		replicatedstate.Options{
-			TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
-			RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
-			RequestLedgerCapacityBytes:       identity.RequestLedgerCapacityBytes,
-			RequestLedgerCleanupReserveBytes: identity.RequestLedgerCleanupReserveBytes,
-			RequestLedgerRange: replicatedstate.RequestLedgerRange{
-				Start:    requestledger.LedgerHome(identity.RequestLedgerRangeStart),
-				End:      requestledger.LedgerHome(identity.RequestLedgerRangeEnd),
-				Identity: requestledger.Digest(identity.RequestLedgerRangeIdentity),
-			},
-			TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-				Name:       replicatedstate.TransitionCaptureCollectionName,
-				Collection: core.replicatedCaptureCollection,
-			},
-			TransitionCaptureFactory: func(activation replicatedstate.SplitCaptureActivation) (replicatedstate.TransitionCapture, error) {
-				partitioner, openErr := rangesplit.OpenPortablePartitioner(activation.Command.Spec)
-				if openErr != nil || partitioner.Digest() != activation.Command.PartitionerDigest {
-					return nil, errors.Join(openErr, replicatedstate.ErrSplitCaptureActivation)
-				}
-				if relationErr := validateReplicatedSplitRelations(
-					expected, partitioner, replicatedstate.ErrSplitCaptureActivation,
-				); relationErr != nil {
-					return nil, relationErr
-				}
-				capture, captureErr := rangesplit.NewSourceCapture(
-					partitioner, replicatedstate.TransitionCaptureCollectionName,
-					core.replicatedCaptureCollection,
-				)
-				if captureErr == nil {
-					claim.rangeSplitCapture = capture
-				}
-				return capture, captureErr
-			},
-			SchemaTransition:          core.schemaTransition,
-			SchemaMembershipWitness:   core.schemaMembership,
-			SchemaAuthorizationDigest: core.schemaAuthorization,
-			SchemaCatalogCASDigest:    core.schemaCatalogCAS,
-			SchemaSourceRecovery:      core.schemaSourceRecovery,
-			SchemaImageAudit:          audit,
-		},
+		machineOptions,
 	)
 	if err != nil {
 		return nil, identity, fmt.Errorf("vibedb: open replicated state machine: %w", err)
