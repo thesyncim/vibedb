@@ -28,64 +28,78 @@ func (inventory *rf3AdoptedGroupInventory) recoveryGroups(local rafttransport.No
 	if inventory.root == nil || inventory.failed {
 		return nil, errRF3Serving
 	}
-	roots := inventory.manifest.groupBundles()
 	result := make([]rf3AdoptedGroupRecovery, 0, inventory.liveCount())
 	for _, entry := range inventory.entries {
 		if entry.operation == ([32]byte{}) {
 			continue
 		}
-		resources, err := inventory.entryResources(entry)
+		group, err := inventory.recoveryGroup(entry, local)
 		if err != nil {
 			return nil, err
 		}
-		registry := resources.Registry
-		paths, err := registry.childPaths(entry.operation, uint8(entry.child))
-		if err != nil {
-			return nil, err
-		}
-		raw, err := readRF3AdoptedReceiptWithWALPolicy(registry, entry.operation, uint8(entry.child), inventory.manifest.NodeLog == nil)
-		if err != nil {
-			return nil, err
-		}
-		receipt, err := splitcontroller.OpenChildPrepareReceipt(raw)
-		if err != nil || receipt.Operation != splitcontroller.OperationID(entry.operation) || uint64(receipt.Child) != entry.child ||
-			receipt.ReceiptDigest != entry.receipt || receipt.Target.CertificateDigest != entry.certificate || receipt.Target.Node != local ||
-			entry.group == rf3DynamicTemplateSlot && receipt.RequestDigest != resources.PreparationDigest {
-			return nil, errors.Join(errRF3Serving, err)
-		}
-		target := receipt.Target
-		if entry.group == rf3DynamicTemplateSlot {
-			if _, found, err := inventory.templates.Resolve(entry.operation, uint8(entry.child), target); err != nil || !found {
-				return nil, errors.Join(errRF3Serving, err)
-			}
-		} else {
-			index, _, found := rf3SplitChildRegistryForTarget(inventory.manifest, entry.operation, uint8(entry.child), target)
-			if !found || uint64(index) != entry.group {
-				return nil, errRF3Serving
-			}
-		}
-		bundle := rf3ManifestGroup{ChildRegistry: registry}
-		bundle.WAL = rf3ManifestWAL{Path: paths.WAL, KeyID: registry.WAL.KeyID,
-			KeyMaterialPath: registry.WAL.KeyMaterialPath, Options: registry.WAL.Options}
-		bundle.SQL = rf3ManifestSQL{Path: paths.Database}
-		binding := target.SQL.Binding
-		bundle.Route = rf3ManifestGroupRoute{Group: groupFromBinding(binding), Distribution: binding.Distribution, Shard: binding.Shard,
-			AllocationGeneration: binding.AllocationGeneration, MemberID: binding.MemberID, StoreID: binding.StoreID,
-			MemberRoot: paths.Root, SplitRuntimeRoot: paths.Root, MembershipGrantPath: filepath.Join(paths.Root, "membership-grant")}
-		bundle.Members, bundle.MemberCount, bundle.EnrolledTarget = registry.Members, registry.MemberCount, nil
 		for _, prior := range result {
-			if prior.bundle.Route.Group == bundle.Route.Group || prior.bundle.Route.StoreID == bundle.Route.StoreID {
+			if prior.bundle.Route.Group == group.bundle.Route.Group || prior.bundle.Route.StoreID == group.bundle.Route.StoreID {
 				return nil, errRF3Serving
 			}
 		}
-		for _, initial := range roots {
-			if initial.Route.Group == bundle.Route.Group || initial.Route.StoreID == bundle.Route.StoreID {
-				return nil, errRF3Serving
-			}
-		}
-		result = append(result, rf3AdoptedGroupRecovery{bundle: bundle, base: target.SQL, apply: target.Apply, runtimeDigest: entry.certificate, peers: resources.Peers})
+		result = append(result, group)
 	}
 	return result, nil
+}
+
+// recoveryGroup is the only construction of a hosted group from a durable
+// adoption entry. Restart recovery and runtime child adoption both use it, so
+// a runtime-adopted child serves exactly the bundle a restart reopens. The
+// caller holds inventory.mu.
+func (inventory *rf3AdoptedGroupInventory) recoveryGroup(entry rf3AdoptedGroupEntry, local rafttransport.NodeID) (rf3AdoptedGroupRecovery, error) {
+	if entry.operation == ([32]byte{}) {
+		return rf3AdoptedGroupRecovery{}, errRF3Serving
+	}
+	resources, err := inventory.entryResources(entry)
+	if err != nil {
+		return rf3AdoptedGroupRecovery{}, err
+	}
+	registry := resources.Registry
+	paths, err := registry.childPaths(entry.operation, uint8(entry.child))
+	if err != nil {
+		return rf3AdoptedGroupRecovery{}, err
+	}
+	raw, err := readRF3AdoptedReceiptWithWALPolicy(registry, entry.operation, uint8(entry.child), inventory.manifest.NodeLog == nil)
+	if err != nil {
+		return rf3AdoptedGroupRecovery{}, err
+	}
+	receipt, err := splitcontroller.OpenChildPrepareReceipt(raw)
+	if err != nil || receipt.Operation != splitcontroller.OperationID(entry.operation) || uint64(receipt.Child) != entry.child ||
+		receipt.ReceiptDigest != entry.receipt || receipt.Target.CertificateDigest != entry.certificate || receipt.Target.Node != local ||
+		entry.group == rf3DynamicTemplateSlot && receipt.RequestDigest != resources.PreparationDigest {
+		return rf3AdoptedGroupRecovery{}, errors.Join(errRF3Serving, err)
+	}
+	target := receipt.Target
+	if entry.group == rf3DynamicTemplateSlot {
+		if _, found, err := inventory.templates.Resolve(entry.operation, uint8(entry.child), target); err != nil || !found {
+			return rf3AdoptedGroupRecovery{}, errors.Join(errRF3Serving, err)
+		}
+	} else {
+		index, _, found := rf3SplitChildRegistryForTarget(inventory.manifest, entry.operation, uint8(entry.child), target)
+		if !found || uint64(index) != entry.group {
+			return rf3AdoptedGroupRecovery{}, errRF3Serving
+		}
+	}
+	bundle := rf3ManifestGroup{ChildRegistry: registry}
+	bundle.WAL = rf3ManifestWAL{Path: paths.WAL, KeyID: registry.WAL.KeyID,
+		KeyMaterialPath: registry.WAL.KeyMaterialPath, Options: registry.WAL.Options}
+	bundle.SQL = rf3ManifestSQL{Path: paths.Database}
+	binding := target.SQL.Binding
+	bundle.Route = rf3ManifestGroupRoute{Group: groupFromBinding(binding), Distribution: binding.Distribution, Shard: binding.Shard,
+		AllocationGeneration: binding.AllocationGeneration, MemberID: binding.MemberID, StoreID: binding.StoreID,
+		MemberRoot: paths.Root, SplitRuntimeRoot: paths.Root, MembershipGrantPath: filepath.Join(paths.Root, "membership-grant")}
+	bundle.Members, bundle.MemberCount, bundle.EnrolledTarget = registry.Members, registry.MemberCount, nil
+	for _, initial := range inventory.manifest.groupBundles() {
+		if initial.Route.Group == bundle.Route.Group || initial.Route.StoreID == bundle.Route.StoreID {
+			return rf3AdoptedGroupRecovery{}, errRF3Serving
+		}
+	}
+	return rf3AdoptedGroupRecovery{bundle: bundle, base: target.SQL, apply: target.Apply, runtimeDigest: entry.certificate, peers: resources.Peers}, nil
 }
 
 // Caller holds inventory.mu. A dynamic template carries the immediate source

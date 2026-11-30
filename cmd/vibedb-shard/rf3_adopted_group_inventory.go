@@ -47,6 +47,12 @@ type rf3AdoptedGroupInventory struct {
 type rf3AdoptedRuntime struct {
 	identity raftmember.RuntimeIdentity
 	apply    *sqldriver.ReplicatedApply
+	// log and entry are retained only for a runtime checkpointed by
+	// CheckpointChildAdoption: the exact recovery log adopted into the
+	// runtime and the durable entry that certifies it. Registration derives
+	// the child's hosted-group state from them as restart recovery would.
+	log   rf3RecoveryLog
+	entry rf3AdoptedGroupEntry
 }
 
 func openRF3AdoptedGroupInventory(manifest rf3Manifest) (*rf3AdoptedGroupInventory, error) {
@@ -247,6 +253,17 @@ func (inventory *rf3AdoptedGroupInventory) CheckpointChildAdoption(ctx context.C
 	if inventory == nil || ctx == nil || prepared.Runtime == nil || prepared.Apply == nil {
 		return errRF3Serving
 	}
+	// Exactly one recovery log was adopted into the runtime: a per-group WAL
+	// or a view of the shared node log.
+	var log rf3RecoveryLog
+	switch {
+	case prepared.WAL != nil && prepared.NodeGroup == nil:
+		log = prepared.WAL
+	case prepared.NodeGroup != nil && prepared.WAL == nil:
+		log = prepared.NodeGroup
+	default:
+		return errRF3Serving
+	}
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
@@ -298,7 +315,7 @@ func (inventory *rf3AdoptedGroupInventory) CheckpointChildAdoption(ctx context.C
 	}
 	entry := rf3AdoptedGroupEntry{operation: [32]byte(proof.OperationID()), receipt: receipt.ReceiptDigest,
 		plan: proof.PlanDigest(), certificate: target.CertificateDigest, cutover: proof.CutoverDigest(), group: uint64(index), child: uint64(proof.Child())}
-	return inventory.recordNativeChild(entry, rf3AdoptedRuntime{identity: identity, apply: prepared.Apply})
+	return inventory.recordNativeChild(entry, rf3AdoptedRuntime{identity: identity, apply: prepared.Apply, log: log})
 }
 
 // Caller holds mu. An uncertain publication poisons all retries until reopen.

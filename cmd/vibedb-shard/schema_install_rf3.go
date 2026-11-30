@@ -92,22 +92,69 @@ func newRF3SchemaActivator(
 		groups: make(map[raftmember.GroupKey]*rf3SchemaGeneration, len(groups))}
 	for i := range groups {
 		item := &groups[i]
-		group := groupFromBinding(item.base.Binding)
-		if group == (raftmember.GroupKey{}) || validateRF3RecoveryLog(item.recoveryLog()) != nil || item.apply == nil ||
-			item.manifest.SQL.Path == "" {
+		state, err := newRF3HostedGroupGeneration(item.manifest, identities[i], item.recoveryLog(), item.base, item.applyIdentity, item.apply)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := result.groups[state.identity.Group]; exists {
 			return nil, errRF3Serving
 		}
-		if _, exists := result.groups[group]; exists {
-			return nil, errRF3Serving
-		}
-		if identities[i].Group != group {
-			return nil, errRF3Serving
-		}
-		result.groups[group] = &rf3SchemaGeneration{manifest: item.manifest, identity: identities[i], path: item.manifest.SQL.Path,
-			wal: item.recoveryLog(), base: item.base.Clone(), applyID: item.applyIdentity,
-			apply: item.apply}
+		result.groups[state.identity.Group] = state
 	}
 	return result, nil
+}
+
+// newRF3HostedGroupGeneration is the live schema state of a group hosted from
+// its own durable provenance: a startup group or an adopted split child,
+// whether recovered at restart or adopted at runtime. It carries no
+// preparation; only a certified learner retains one.
+func newRF3HostedGroupGeneration(manifest rf3Manifest, identity raftmember.RuntimeIdentity, log rf3RecoveryLog,
+	base sqldriver.ReplicatedShardStoreIdentity, applyID sqldriver.ReplicatedApplyIdentity, apply *sqldriver.ReplicatedApply,
+) (*rf3SchemaGeneration, error) {
+	group := groupFromBinding(base.Binding)
+	if group == (raftmember.GroupKey{}) || identity.Group != group || validateRF3RecoveryLog(log) != nil || apply == nil ||
+		manifest.SQL.Path == "" {
+		return nil, errRF3Serving
+	}
+	return &rf3SchemaGeneration{manifest: manifest, identity: identity, path: manifest.SQL.Path,
+		wal: log, base: base.Clone(), applyID: applyID, apply: apply}, nil
+}
+
+// publishHosted adds a hosted generation for a group that has none. It never
+// replaces or reuses an existing generation, so a caller rolling back a failed
+// registration withdraws only the exact state it published.
+func (a *rf3SchemaActivator) publishHosted(state *rf3SchemaGeneration) error {
+	if a == nil || state == nil || state.preparation != nil || state.apply == nil {
+		return schemainstall.ErrInvalid
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.groups[state.identity.Group] != nil {
+		return schemainstall.ErrConflict
+	}
+	if len(a.groups) >= maxRF3ManifestGroups {
+		return schemainstall.ErrBound
+	}
+	a.groups[state.identity.Group] = state
+	return nil
+}
+
+// withdrawHosted removes exactly the generation publishHosted added. A group
+// whose directory entry has since been replaced or removed is a conflict.
+func (a *rf3SchemaActivator) withdrawHosted(state *rf3SchemaGeneration) error {
+	if a == nil || state == nil {
+		return schemainstall.ErrInvalid
+	}
+	// Same order as removeGeneration: generation lock before the directory.
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.groups[state.identity.Group] != state {
+		return schemainstall.ErrConflict
+	}
+	delete(a.groups, state.identity.Group)
+	return nil
 }
 
 func (a *rf3SchemaActivator) bindArtifacts(source rf3SchemaArtifactSource) error {
