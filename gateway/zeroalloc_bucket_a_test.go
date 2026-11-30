@@ -12,8 +12,8 @@ import (
 )
 
 func TestStatementContextReuseZeroAlloc(t *testing.T) {
-	var sc statementContext
-	defer sc.close()
+	sc := &statementContext{}
+	defer func() { sc.close() }()
 	var flag query.CancelFlag
 	auth := serviceauthz.Authority{
 		Node:       rafttransport.NodeID{1, 2, 3, 4},
@@ -26,9 +26,13 @@ func TestStatementContextReuseZeroAlloc(t *testing.T) {
 		t.Fatalf("warmup arm: %v", err)
 	}
 	tctx, cancel := tightenTimeout(ctx, 5*time.Second)
+	t2ctx, cancel2 := tightenTimeout(tctx, 2*time.Second)
+	cancel2()
 	cancel()
-	_ = tctx
-	sc.disarm()
+	_ = t2ctx
+	if next := sc.disarm(); next != sc {
+		t.Fatal("a statement context that was not canceled must be reused")
+	}
 
 	allocs := testing.AllocsPerRun(500, func() {
 		c, armErr := sc.arm(parent, auth, &flag)
@@ -37,15 +41,22 @@ func TestStatementContextReuseZeroAlloc(t *testing.T) {
 		}
 		c1, cancel1 := tightenTimeout(c, 5*time.Second)
 		c2, cancel2 := tightenTimeout(c1, 2*time.Second)
-		if scPtr, ok := c2.(*statementContext); ok {
-			scPtr.setAttempt(nil, true)
+		scPtr, ok := statementContextOf(c2)
+		if !ok || scPtr != sc {
+			t.Fatalf("attempt context does not resolve to its statement context")
+		}
+		scPtr.setAttempt(nil, true)
+		if got, ok := c2.Value(replicatedSQLSnapshotKey{}).(*replicatedSQLAttempt); !ok || got != &sc.attempt {
+			t.Fatalf("attempt context does not expose the statement's SQL attempt")
 		}
 		if got, ok := serviceauthz.FromContext(c2); !ok || got != auth {
 			t.Fatalf("FromContext mismatch: %v %v", got, ok)
 		}
 		cancel2()
 		cancel1()
-		sc.disarm()
+		if next := sc.disarm(); next != sc {
+			t.Fatal("a statement context that was not canceled must be reused")
+		}
 	})
 	if allocs != 0 {
 		t.Fatalf("statementContext reuse allocs/op = %.1f, want 0", allocs)
@@ -79,8 +90,8 @@ type nonComparableTestContext struct {
 }
 
 func TestStatementContextInnerTimeoutDoesNotCancelOuter(t *testing.T) {
-	var sc statementContext
-	defer sc.close()
+	sc := &statementContext{}
+	defer func() { sc.close() }()
 	var flag query.CancelFlag
 	auth := serviceauthz.Authority{
 		Node:       rafttransport.NodeID{1, 2, 3, 4},
@@ -90,7 +101,7 @@ func TestStatementContextInnerTimeoutDoesNotCancelOuter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("arm: %v", err)
 	}
-	defer sc.disarm()
+	defer func() { sc = sc.disarm() }()
 
 	outerCtx, outerCancel := tightenTimeout(ctx, 5*time.Second)
 	defer outerCancel()
@@ -129,8 +140,8 @@ func TestStatementContextInnerTimeoutDoesNotCancelOuter(t *testing.T) {
 }
 
 func TestStatementContextNonComparableParent(t *testing.T) {
-	var sc statementContext
-	defer sc.close()
+	sc := &statementContext{}
+	defer func() { sc.close() }()
 	var flag query.CancelFlag
 	auth := serviceauthz.Authority{
 		Node:       rafttransport.NodeID{1, 2, 3, 4},
@@ -144,7 +155,7 @@ func TestStatementContextNonComparableParent(t *testing.T) {
 	if _, err := sc.arm(parent1, auth, &flag); err != nil {
 		t.Fatalf("arm parent1: %v", err)
 	}
-	sc.disarm()
+	sc = sc.disarm()
 	if _, err := sc.arm(parent2, auth, &flag); err != nil {
 		t.Fatalf("arm parent2: %v", err)
 	}
@@ -154,12 +165,12 @@ func TestStatementContextNonComparableParent(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("non-comparable parent cancel did not propagate")
 	}
-	sc.disarm()
+	sc = sc.disarm()
 }
 
 func TestStatementContextConcurrentValueAndCancelRace(t *testing.T) {
-	var sc statementContext
-	defer sc.close()
+	sc := &statementContext{}
+	defer func() { sc.close() }()
 	var flag query.CancelFlag
 	auth := serviceauthz.Authority{
 		Node:       rafttransport.NodeID{1, 2, 3, 4},
@@ -195,7 +206,7 @@ func TestStatementContextConcurrentValueAndCancelRace(t *testing.T) {
 		}()
 		wg.Wait()
 		leave()
-		sc.disarm()
+		sc = sc.disarm()
 	}
 }
 

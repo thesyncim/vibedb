@@ -302,7 +302,7 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 	if client == nil || ctx == nil || call == nil {
 		return nil, ErrReplicatedRoute
 	}
-	sc, hasStmtCtx := ctx.(*statementContext)
+	sc, hasStmtCtx := statementContextOf(ctx)
 	if hasStmtCtx && (!sc.isExclusive() || !sc.rpcBusy.CompareAndSwap(false, true)) {
 		hasStmtCtx = false
 	}
@@ -312,8 +312,8 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 	authClient, isAuthClient := client.(*AuthenticatedReplicatedClient)
 	var request *shardservice.ReplicatedRequest
 	if hasStmtCtx {
-		request = &sc.rpcReq
-		if err := semanticCallToWireIntoBuf(call, request, &sc.rpcEncodeBuf); err != nil {
+		request = &sc.ws.rpcReq
+		if err := semanticCallToWireIntoBuf(call, request, &sc.ws.rpcEncodeBuf); err != nil {
 			*request = shardservice.ReplicatedRequest{}
 			return nil, err
 		}
@@ -340,9 +340,9 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		err      error
 	)
 	if hasStmtCtx && isAuthClient {
-		sc.rpcResp = shardservice.ReplicatedResponse{}
-		err = authClient.DoReplicatedInto(ctx, endpoint, request, &sc.rpcResp, &sc.rpcPayload)
-		response = &sc.rpcResp
+		sc.ws.rpcResp = shardservice.ReplicatedResponse{}
+		err = authClient.DoReplicatedInto(ctx, endpoint, request, &sc.ws.rpcResp, &sc.ws.rpcPayload)
+		response = &sc.ws.rpcResp
 	} else {
 		response, err = client.DoReplicated(ctx, endpoint, request)
 	}
@@ -356,7 +356,7 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		return nil, err
 	}
 	if hasStmtCtx {
-		return semanticReplyFromWireInto(response, &sc.rpcReply, &sc.sqlDecode)
+		return semanticReplyFromWireInto(response, &sc.ws.rpcReply, &sc.ws.sqlDecode)
 	}
 	return semanticReplyFromWire(response)
 }

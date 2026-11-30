@@ -121,7 +121,7 @@ type postgresSession struct {
 	directTarget        shardservice.DirectSQLTarget
 	cancelMu            sync.Mutex
 	cancel              context.CancelFunc
-	stmtCtx             statementContext
+	stmtCtx             *statementContext
 	stmtCtxActive       bool
 	txWrites            []Query
 	savepoints          []postgresSavepoint
@@ -247,6 +247,9 @@ func (s *postgresSession) SetIntermediateLimit(bytes int64) error {
 	return nil
 }
 func (s *postgresSession) beginStatement(parent context.Context) (context.Context, error) {
+	if s.stmtCtx == nil {
+		s.stmtCtx = &statementContext{}
+	}
 	ctx, err := s.stmtCtx.arm(parent, s.authority, s.flag)
 	if err != nil {
 		return nil, err
@@ -263,8 +266,8 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 func (s *postgresSession) endStatement() {
 	s.cancelMu.Lock()
 	s.stmtCtxActive = false
+	s.stmtCtx = s.stmtCtx.disarm()
 	s.cancelMu.Unlock()
-	s.stmtCtx.disarm()
 }
 
 func (s *postgresSession) Cancel() {
@@ -440,7 +443,9 @@ func (s *postgresSession) RollbackTo(_ context.Context, name string) error {
 }
 func (s *postgresSession) Close() error {
 	s.Cancel()
-	s.stmtCtx.close()
+	if s.stmtCtx != nil {
+		s.stmtCtx.close()
+	}
 	if s.distTx != nil {
 		_ = s.distTx.Rollback(context.Background())
 		s.distTx = nil
