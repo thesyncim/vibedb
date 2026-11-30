@@ -104,7 +104,9 @@ func (c CutoverCertificate) ChildImageDigest(child int) ([sha256.Size]byte, bool
 
 // CertifyCutover reconstructs the terminal capture record, recomputes every
 // child seal batch, and requires each non-retained stage to have durably
-// persisted that exact batch at the exact terminal source cut.
+// persisted that exact batch at the exact terminal source cut. The capture may
+// extend past the cut only by non-data entries; the certificate states the
+// cut, not the capture head.
 func (p *Partitioner) CertifyCutover(
 	capture *SourceCapture,
 	cursor TailCursor,
@@ -136,8 +138,7 @@ func (p *Partitioner) CertifyCutover(
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
 	if !capture.begun.Load() || capture.pending != 0 ||
-		capture.head.Load() != cursor.applied ||
-		capture.current != publicationFromTailCursor(cursor) ||
+		!capture.nonDataSuffixLocked(cursor, &workspace.capture) ||
 		capture.base.BaseDigest != cursor.baseDigest ||
 		capture.base.Applied >= cursor.applied ||
 		capture.base.RouteGeneration == math.MaxUint64 ||
@@ -383,6 +384,47 @@ func validCutoverCertificate(certificate *CutoverCertificate) bool {
 		}
 	}
 	return true
+}
+
+// nonDataSuffixLocked proves from the capture's own records that the sealed
+// cut still holds: every entry captured after cursor up to the current
+// publication applies no data, so it carries no transitions, keeps the data
+// chain and the sealed coordinates, and extends the entry chain. With no
+// suffix the current publication is the cut itself. The caller holds c.mu.
+func (c *SourceCapture) nonDataSuffixLocked(
+	cursor TailCursor,
+	workspace *SourceCaptureWorkspace,
+) bool {
+	previous := publicationFromTailCursor(cursor)
+	head := c.current.applied
+	if head < cursor.applied || c.head.Load() != head {
+		return false
+	}
+	for applied := cursor.applied; applied < head; {
+		applied++
+		binary.BigEndian.PutUint64(workspace.key[:], applied)
+		raw, found, err := c.target.Collection.AppendRaw(workspace.raw[:0], workspace.key[:])
+		if err != nil || !found {
+			return false
+		}
+		workspace.raw = raw
+		record, err := c.decodeEntry(raw, workspace)
+		if err != nil || record.Applied != applied || record.Term < previous.term ||
+			len(record.Transitions) != 0 ||
+			record.PreviousEntryDigest != previous.entryDigest ||
+			record.BeforeDataChainDigest != previous.dataChainDigest ||
+			record.AfterDataChainDigest != previous.dataChainDigest ||
+			record.BeforeOwnershipEpoch != previous.ownershipEpoch ||
+			record.AfterOwnershipEpoch != previous.ownershipEpoch ||
+			record.BeforeRoutingVersion != previous.routingVersion ||
+			record.AfterRoutingVersion != previous.routingVersion ||
+			record.BeforeRouteGeneration != previous.routeGeneration ||
+			record.AfterRouteGeneration != previous.routeGeneration {
+			return false
+		}
+		previous = publicationFromEntry(record)
+	}
+	return previous == c.current
 }
 
 func publicationFromTailCursor(cursor TailCursor) sourceCapturePublication {

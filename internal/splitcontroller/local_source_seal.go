@@ -43,13 +43,21 @@ func (a *LocalSourceActions) ExecuteSealSource(
 		return errors.Join(err, snapshotErr)
 	}
 	cutState := cut.State()
+	if !sameSplitCut(state, cutState) {
+		// An applied seal's placement was proved before it was proposed, so a
+		// replay does not re-prove it against the narrowed source.
+		if closeErr := cut.Close(); closeErr != nil {
+			return closeErr
+		}
+		if a.sealApplied(plan, state, tail, cutState) {
+			return nil
+		}
+		return ErrTopologyConflict
+	}
 	placementErr := plan.validateGlobalIndexCut(cut)
 	closeErr := cut.Close()
 	if placementErr != nil || closeErr != nil {
 		return errors.Join(placementErr, closeErr)
-	}
-	if !sameSplitCut(state, cutState) {
-		return ErrTopologyConflict
 	}
 	if !sourceServingStateMatches(state, serving, manifest) {
 		return ErrTopologyConflict
@@ -80,6 +88,40 @@ func (a *LocalSourceActions) ExecuteSealSource(
 		return err
 	}
 	return nil
+}
+
+// sealApplied reports that the seal's postcondition already holds for a
+// re-executed seal action: the local binding is this plan's sealed binding and
+// the action's witness is an earlier, unsealed state of this source's captured
+// chain at the tail cut the seal was built from.
+func (a *LocalSourceActions) sealApplied(
+	plan *Plan,
+	witness replicatedstate.State,
+	tail rangesplit.TailCursor,
+	current replicatedstate.State,
+) bool {
+	if !plan.SourceAdmissionIsSealed(current) || !plan.initialSourceState(witness) ||
+		witness.Applied >= current.Applied || witness.SnapshotBaseDigest != current.SnapshotBaseDigest ||
+		plan.partitioner.ValidateTailCursor(tail) != nil || !plan.sourceStateMatchesCut(witness, tail) {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	capture := a.active
+	if capture == nil {
+		reclaimer, ok := a.runtime.(splitSourceCaptureReclaimer)
+		if !ok {
+			return false
+		}
+		attached, err := reclaimer.ActiveRangeSplitCapture(plan.partitioner)
+		if err != nil {
+			return false
+		}
+		capture = attached
+	}
+	return activeCaptureContainsObservation(
+		capture, Observation{SourceState: witness, CaptureHead: witness.Applied},
+	)
 }
 
 func sourceServingStateMatches(
