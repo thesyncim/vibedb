@@ -97,7 +97,7 @@ func TestReplicatedTableRegistrationDoesNotAcknowledgeUnrelatedPendingOperation(
 	operation := testReplicatedOperation(ReplicatedOperationRecord{
 		ID: [32]byte{0x61}, Kind: ReplicatedOperationSplit, State: ReplicatedOperationPlanned,
 		Revision: 1, CatalogGeneration: authority.holder.Current().Generation(),
-		Cursor: [8]uint64{1}, Proof: [32]byte{7},
+		Cursor: [8]uint64{2, 0, 0, 1}, Proof: [32]byte{7},
 	})
 	client.catalog.unknownNext = true
 	if err := authority.SubmitOperation(context.Background(), operation); !errors.Is(err, ErrReplicatedCatalogPending) {
