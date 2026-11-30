@@ -267,6 +267,7 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	}
 	c.tinCompactions++
 	c.cacheTinBuildLocked(compacted)
+	c.adoptTinCompactedSave(compacted)
 	c.retireTinFileLocked(f)
 	if !unlinked {
 		c.tinCompactLeftovers = append(c.tinCompactLeftovers, name)

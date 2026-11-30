@@ -122,6 +122,65 @@ func TestTinCompactionFailureBacksOff(t *testing.T) {
 	assertLayeredDurableParity(t, c, snap, "after failed compactions", false)
 }
 
+// Given a save waiting for the committer's root with the layered build of
+// a generation, when a compaction installs that generation's scratch
+// base, then the save holds the scratch base instead of the delta and
+// tombstones, and the sidecar it writes at Close reopens to that
+// generation's documents.
+func TestTinPendingSaveAdoptsCompactedBase(t *testing.T) {
+	setTinCompactRows(t, math.MaxInt/8)
+	dir := t.TempDir()
+	db, c := openReopenedLayeredFixture(t, dir, 1200)
+	mustPut(t, c, "doc-00021", layeredDoc(21, 29))
+	snap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	layered, err := c.tinBuild(snap)
+	storeID := snap.state.root.StoreID
+	_ = snap.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(layered.layers) == 0 {
+		t.Fatal("setup: the build is not layered")
+	}
+	waitTinSidecarSaverIdle(c)
+	c.tinSaver.mu.Lock()
+	c.tinSaver.pending = &tinSidecarSave{path: c.tinSidecarPath, storeID: storeID, build: layered}
+	c.tinSaver.mu.Unlock()
+	if err := c.compactTinBuild(c.tinSidecarPath, layered); err != nil {
+		t.Fatal(err)
+	}
+	c.tinSaver.mu.Lock()
+	pending := c.tinSaver.pending.build
+	c.tinSaver.mu.Unlock()
+	if pending == layered || len(pending.layers) != 0 || len(pending.readers) == 0 {
+		t.Fatalf("pending save still holds the layered build (layers=%d readers=%d)", len(pending.layers), len(pending.readers))
+	}
+	savesBefore, _, _ := c.tinSidecarSaveStats()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if saves, errs, err := c.tinSidecarSaveStats(); saves != savesBefore+1 || errs != 0 {
+		t.Fatalf("Close saves %d -> %d errs=%d err=%v, want the adopted save written", savesBefore, saves, errs, err)
+	}
+	if gen, ok := tinSidecarFileGeneration(t, c.tinSidecarPath); !ok || gen != layered.generation {
+		t.Fatalf("sidecar generation %d (%v), want %d", gen, ok, layered.generation)
+	}
+	dbReopened, reopened := openLayeredTinDatabase(t, dir)
+	t.Cleanup(func() { _ = dbReopened.Close() })
+	snap, err = reopened.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+	assertLayeredDurableParity(t, reopened, snap, "reopened from the adopted save")
+	if reopened.tinFullBuilds != 0 {
+		t.Fatalf("reopen full-scanned %d times", reopened.tinFullBuilds)
+	}
+}
+
 func (c *Collection) tinCompactionsLocked() uint64 {
 	c.tinMu.Lock()
 	defer c.tinMu.Unlock()

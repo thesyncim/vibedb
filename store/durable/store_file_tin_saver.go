@@ -66,6 +66,20 @@ func (c *Collection) offerTinSidecarSave(save *tinSidecarSave) {
 	c.kickTinSidecarSaverLocked()
 }
 
+// adoptTinCompactedSave points a pending save of base's generation at base,
+// the compaction just installed for it: the same documents, keys, and leaf
+// PageRefs on disk, so the save no longer pins the delta, tombstones, or
+// heap index compaction folded while it waits for the committer's root.
+// The caller holds tinMu, the order tinBuild uses.
+func (c *Collection) adoptTinCompactedSave(base *tinSnapshotBuild) {
+	s := &c.tinSaver
+	s.mu.Lock()
+	if s.pending != nil && s.pending.build.generation == base.generation {
+		s.pending.build = base
+	}
+	s.mu.Unlock()
+}
+
 // kickTinSidecarSaver re-evaluates the pending build after the committer's
 // durable generation advanced. It never blocks on a save in progress.
 func (c *Collection) kickTinSidecarSaver() {

@@ -161,8 +161,10 @@ const tinSidecarWriteBuffer = 64 << 10
 // stream is the streaming merge of its base minus dead plus its delta
 // (tin.WriteLayeredStream, never a hydration), under a dense-rank ordinal
 // remap that reclaims every dead or vacated ordinal, and the metadata's
-// key table is written densely under the same remap. A plain reader build
-// shares content already on disk and is refused rather than rewritten.
+// key table is written densely under the same remap. A reader build (a
+// compaction's scratch base the saver adopted for its generation) streams
+// each base unchanged through the same merge with nothing dead and no
+// delta.
 func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild) error {
 	if path == "" || build == nil || build.leafRefs == nil || build.slots == nil || len(build.paths) == 0 {
 		return nil
@@ -171,6 +173,24 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 		remap   []uint64
 		streams = make([]func(io.Writer) (int64, error), len(build.paths))
 	)
+	if len(build.layers) == 0 && len(build.readers) > 0 {
+		layers := make(map[string]*tin.Layered, len(build.readers))
+		for name, sr := range build.readers {
+			layers[name] = tin.NewLayered(sr)
+		}
+		build = &tinSnapshotBuild{
+			generation:   build.generation,
+			layers:       layers,
+			baseEpoch:    build.baseEpoch,
+			keys:         build.keys,
+			slots:        build.slots,
+			paths:        build.paths,
+			keyToOrdinal: build.keyToOrdinal,
+			leafRefs:     build.leafRefs,
+			bucketKeys:   build.bucketKeys,
+			liveRows:     build.liveRows,
+		}
+	}
 	if len(build.layers) > 0 {
 		remap = make([]uint64, len(build.keys))
 		rank := uint64(0)
