@@ -109,29 +109,9 @@ func (resources *rf3DynamicChildResources) PrepareResources(ctx context.Context,
 		}
 		return retained, err
 	}
-	resources.schemas.mu.RLock()
-	states := make([]*rf3SchemaGeneration, 0, len(resources.schemas.groups))
-	for _, state := range resources.schemas.groups {
-		states = append(states, state)
-	}
-	resources.schemas.mu.RUnlock()
-	var selected *rf3SchemaGeneration
-	for _, state := range states {
-		state.mu.Lock()
-		root := splitcontroller.SplitChildRegistryRoot(state.manifest.Route.MemberRoot)
-		paths, pathErr := (rf3ManifestSplitChildRegistry{Root: root}).childPaths(operation, child)
-		matches := pathErr == nil && replica.RuntimeRoot == paths.Root && replica.SQLPath == paths.Database && replica.WALPath == paths.WAL
-		state.mu.Unlock()
-		if !matches {
-			continue
-		}
-		if selected != nil {
-			return rf3SplitChildResources{}, splitcontroller.ErrChildPreparation
-		}
-		selected = state
-	}
-	if selected == nil {
-		return rf3SplitChildResources{}, splitcontroller.ErrChildPreparation
+	selected, err := resources.hostedSource(operation, child, replica)
+	if err != nil {
+		return rf3SplitChildResources{}, err
 	}
 	template, identity, publication, peers, err := resources.sourceTemplate(selected, preparation)
 	if err != nil {
@@ -157,6 +137,39 @@ func (resources *rf3DynamicChildResources) PrepareResources(ctx context.Context,
 		return rf3SplitChildResources{}, err
 	}
 	return resources.catalog.Publish(preparation, identity.Group, template, bootstrap, peers)
+}
+
+// hostedSource selects the one live schema generation whose member root owns
+// the replica's child paths. Every hosted group is a candidate: startup
+// groups, adopted learners, and split children however they were adopted.
+func (resources *rf3DynamicChildResources) hostedSource(operation [32]byte, child uint8,
+	replica splitcontroller.ChildReplicaTarget,
+) (*rf3SchemaGeneration, error) {
+	resources.schemas.mu.RLock()
+	states := make([]*rf3SchemaGeneration, 0, len(resources.schemas.groups))
+	for _, state := range resources.schemas.groups {
+		states = append(states, state)
+	}
+	resources.schemas.mu.RUnlock()
+	var selected *rf3SchemaGeneration
+	for _, state := range states {
+		state.mu.Lock()
+		root := splitcontroller.SplitChildRegistryRoot(state.manifest.Route.MemberRoot)
+		paths, pathErr := (rf3ManifestSplitChildRegistry{Root: root}).childPaths(operation, child)
+		matches := pathErr == nil && replica.RuntimeRoot == paths.Root && replica.SQLPath == paths.Database && replica.WALPath == paths.WAL
+		state.mu.Unlock()
+		if !matches {
+			continue
+		}
+		if selected != nil {
+			return nil, splitcontroller.ErrChildPreparation
+		}
+		selected = state
+	}
+	if selected == nil {
+		return nil, splitcontroller.ErrChildPreparation
+	}
+	return selected, nil
 }
 
 func (resources *rf3DynamicChildResources) sourceTemplate(state *rf3SchemaGeneration,

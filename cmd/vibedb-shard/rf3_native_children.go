@@ -24,6 +24,7 @@ func (inventory *rf3AdoptedGroupInventory) recordNativeChild(entry rf3AdoptedGro
 	if inventory.runtimes == nil {
 		inventory.runtimes = make(map[raftmember.GroupKey]rf3AdoptedRuntime)
 	}
+	runtime.entry = entry
 	inventory.runtimes[runtime.identity.Group] = runtime
 	inventory.publishNativeChild(runtime.identity)
 	return nil
