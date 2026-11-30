@@ -5,6 +5,7 @@ package durable
 import (
 	"errors"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/windows"
 )
@@ -18,6 +19,35 @@ import (
 // openTinBaseFile opens a sidecar for reading with deletion shared.
 func openTinBaseFile(name string) (*os.File, error) {
 	return openTinSharedDelete(name, windows.GENERIC_READ)
+}
+
+// replaceTinSidecar renames a written sidecar over path. Replacing a name
+// that open handles still read may be refused even with deletion shared,
+// while renaming such a file away is allowed: on refusal the open sidecar
+// moves aside under a scratch-base name (removed now where possible, else
+// at the next open or drop) and the new one takes the free name. A crash
+// between the two renames leaves no sidecar, which the reopen answers with
+// a full build.
+func replaceTinSidecar(tmp, path string) error {
+	err := os.Rename(tmp, path)
+	if err == nil || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
+		return err
+	}
+	aside, claimErr := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+tinCompactInfix+"*")
+	if claimErr != nil {
+		return errors.Join(err, claimErr)
+	}
+	asideName := aside.Name()
+	_ = aside.Close()
+	if moveErr := os.Rename(path, asideName); moveErr != nil {
+		_ = os.Remove(asideName)
+		return errors.Join(err, moveErr)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	_ = os.Remove(asideName)
+	return nil
 }
 
 // createTinScratchFile creates a compaction scratch base with deletion

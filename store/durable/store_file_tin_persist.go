@@ -280,7 +280,7 @@ func saveTinSnapshotBuild(path string, storeID [16]byte, build *tinSnapshotBuild
 	if tinSidecarSaveHook != nil {
 		tinSidecarSaveHook(tinSidecarSaveRename)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := replaceTinSidecar(tmpName, path); err != nil {
 		_ = os.Remove(tmpName)
 		return err
 	}

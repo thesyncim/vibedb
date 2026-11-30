@@ -25,7 +25,7 @@ func TestTinBaseFilesAllowReplaceAndUnlinkWhileOpen(t *testing.T) {
 	if err := os.WriteFile(tmp, []byte("new sidecar"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(tmp, sidecar); err != nil {
+	if err := replaceTinSidecar(tmp, sidecar); err != nil {
 		t.Fatalf("rename over an open sidecar: %v", err)
 	}
 	got, err := os.ReadFile(sidecar)
