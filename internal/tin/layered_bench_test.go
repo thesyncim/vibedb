@@ -86,6 +86,22 @@ func BenchmarkLayeredDFFirstTouch(b *testing.B) {
 	}
 }
 
+// BenchmarkLayeredDerive measures one derivation's fixed cost: the copy
+// of the parent's delta index (documents, posting directory, dictionary;
+// sealed posting lists are shared) and df memo that every write's new
+// generation pays before it indexes its own rows, by delta size.
+func BenchmarkLayeredDerive(b *testing.B) {
+	for _, pct := range []int{1, 10, 40} {
+		l, _ := layeredBenchView(b, 20000, pct)
+		b.Run(fmt.Sprintf("docs=20000/dead=%d%%/delta=%d", pct, l.DeltaDocs()), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = l.Derive(l.dead.Derive())
+			}
+		})
+	}
+}
+
 // BenchmarkLayeredCompaction streams a 10%-dead layered view of 100k
 // documents into a new stream: bytes written per second and allocation
 // volume per compaction.
