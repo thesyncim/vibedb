@@ -70,15 +70,18 @@ See [durability](durability.md) for per-platform sync barriers.
   non-retained children) and unique/non-unique global-index splits with atomic
   capture retirement and crash/reopen recovery are qualified in-process only
   (`internal/splitcontroller`, `internal/rangesplit`,
-  `internal/replicatedstate`, `sql/driver`). The gateway derives a split
-  child's source from the committed catalog, so a non-retained child of a
-  root that opted into nested roots can be split again without a manifest
-  update (up to eight levels, while it stays on its creation replicas and
-  schema). The controller admits one split or move per pressure cut.
-  `vibedb cluster dev` provisions local and single-column global indexes at
-  table creation, and `dev-hot-split.yml` carries launcher variants for
-  repeated splits and for an indexed table; no recorded passing run of those
-  variants exists yet. A split
+  `internal/replicatedstate`, `sql/driver`). The gateway can derive a
+  non-retained child's split source from the committed catalog when its root
+  is registered with `"descendant_roots": "nested"` (up to eight levels, while
+  the child stays on its creation replicas and schema). That derivation is
+  covered in-process only and no launcher sets the option: `vibedb-shard`
+  does not register an adopted split child as a split source and refuses
+  child preparation for a split of one, so a non-retained child is not split
+  again; while such a child stays the selected hot source, no other split or
+  move is admitted for that catalog generation. A split also waits at its
+  seal step while the source holds an exactly-once session. The controller
+  admits one split or move per pressure cut.
+  `vibedb cluster dev` cannot provision global-index relations. A split
   cannot relieve a single hot key; it is reported by
   `vibedb_hot_shard_unsplittable_sources` and no action is admitted
   ([topology changes](design/topology-changes.md#limitations)).

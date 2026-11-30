@@ -1061,8 +1061,10 @@ per-source templates with no fallback. A non-retained child of a root registered
 descendant_roots nested becomes a split source by derivation from its committed
 split_origin.creation checkpoint, refused before admission when its creating operation is still
 journaled, its schema generation advanced, a replica moved off its creation replicas, or its
-lineage is deeper than eight; the derivation has run only in-process. Retained-source ownership
-fencing remains enforced. There is no general operator split CLI.
+lineage is deeper than eight; the derivation has run only in-process and no launcher sets the
+option, because vibedb-shard does not register an adopted split child as a split source and
+refuses child preparation for a split of one. Retained-source ownership fencing remains
+enforced. There is no general operator split CLI.
 
 _Evidence:_ [E290](#evidence-290), [E291](#evidence-291), [E292](#evidence-292), [E5](#evidence-5), [E293](#evidence-293), [E294](#evidence-294), [E295](#evidence-295), [E44](#evidence-44), [E296](#evidence-296), [E264](#evidence-264), [E297](#evidence-297)
 
