@@ -117,3 +117,48 @@ func validate(c Command) error {
 	}
 	return nil
 }
+
+// RetireBytes is the exact size of a canonical retirement command.
+const RetireBytes = 8 + 3*32
+
+var retireMagic = [8]byte{'V', 'D', 'B', 'S', 'C', 'R', 0, 1}
+
+// Retire names exactly one activation to retire: the split operation, its plan
+// and the partitioner whose capture that activation attached. The replicated
+// envelope checksum covers these bytes.
+type Retire struct {
+	Operation, PlanDigest, PartitionerDigest [32]byte
+}
+
+func (r Retire) valid() bool {
+	return r.Operation != ([32]byte{}) && r.PlanDigest != ([32]byte{}) && r.PartitionerDigest != ([32]byte{})
+}
+
+// Names reports whether c is the activation r retires.
+func (r Retire) Names(c Command) bool {
+	return c.Operation == r.Operation && c.PlanDigest == r.PlanDigest && c.PartitionerDigest == r.PartitionerDigest
+}
+
+func AppendRetire(dst []byte, r Retire) ([]byte, error) {
+	if !r.valid() {
+		return dst, ErrCommand
+	}
+	dst = append(dst, retireMagic[:]...)
+	dst = append(dst, r.Operation[:]...)
+	dst = append(dst, r.PlanDigest[:]...)
+	return append(dst, r.PartitionerDigest[:]...), nil
+}
+
+func OpenRetire(raw []byte) (Retire, error) {
+	if len(raw) != RetireBytes || !bytes.Equal(raw[:8], retireMagic[:]) {
+		return Retire{}, ErrCommand
+	}
+	var r Retire
+	copy(r.Operation[:], raw[8:40])
+	copy(r.PlanDigest[:], raw[40:72])
+	copy(r.PartitionerDigest[:], raw[72:104])
+	if !r.valid() {
+		return Retire{}, ErrCommand
+	}
+	return r, nil
+}

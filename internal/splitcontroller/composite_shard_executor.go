@@ -39,6 +39,10 @@ type CompositeShardActionExecutorOptions struct {
 	Prune          RetainedPruneProposer
 	PruneFactory   RetainedPruneProposerFactory
 	PruneLimits    rangesplit.RetainedPruneLimits
+	// RetireFactory opens the proposer that retires the source capture at
+	// terminal retirement. It is bound to the post-cutover observation the
+	// prune action carries.
+	RetireFactory SourceCaptureRetireProposerFactory
 
 	Child     uint8
 	Lifecycle *LocalChildLifecycle
@@ -227,6 +231,12 @@ func (executor *CompositeShardActionExecutor) ExecuteAuthorizedSplitAction(
 	case ActionPruneRetained:
 		if _, openErr := options.Source.ExecuteStartCapture(plan); openErr != nil {
 			return openErr
+		}
+		if options.RetireFactory != nil {
+			retireObserved := observed
+			options.Source.BindCaptureRetire(func(ctx context.Context) (SourceCaptureRetireProposer, func() error, error) {
+				return options.RetireFactory.OpenSourceCaptureRetireProposer(ctx, plan, retireObserved)
+			})
 		}
 		proposer := options.Prune
 		release := func() error { return nil }

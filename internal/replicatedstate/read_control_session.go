@@ -48,6 +48,17 @@ func (s *ReadSnapshot) TopologySession(tenant []byte, client replication.ID128) 
 // SplitCaptureActivation reads the retained activation witness from the same
 // cut as the session header. An absent witness never authorizes cleanup.
 func (s *ReadSnapshot) SplitCaptureActivation() (SplitCaptureActivation, bool, error) {
+	activation, found, err := s.SplitCaptureActivationRecord()
+	if err != nil || !found || activation.Command.BindingDigest != SplitCaptureBindingDigest(s.state.Binding) {
+		return SplitCaptureActivation{}, false, err
+	}
+	return activation, true, nil
+}
+
+// SplitCaptureActivationRecord reads the committed activation row whatever
+// binding it was admitted under. A row sealed by an ownership transition stays
+// until CommandSplitCaptureRetire deletes it.
+func (s *ReadSnapshot) SplitCaptureActivationRecord() (SplitCaptureActivation, bool, error) {
 	if s == nil {
 		return SplitCaptureActivation{}, false, ErrInconsistentSnapshot
 	}
@@ -62,9 +73,6 @@ func (s *ReadSnapshot) SplitCaptureActivation() (SplitCaptureActivation, bool, e
 	activation, err := openSplitCaptureActivation(raw)
 	if err != nil || activation.Applied > s.state.Applied {
 		return SplitCaptureActivation{}, false, errors.Join(err, ErrInconsistentSnapshot)
-	}
-	if activation.Command.BindingDigest != SplitCaptureBindingDigest(s.state.Binding) {
-		return SplitCaptureActivation{}, false, nil
 	}
 	return activation, true, nil
 }

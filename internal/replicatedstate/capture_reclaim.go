@@ -32,8 +32,8 @@ func (m *Machine) ReclaimRetiredTransitionCapture(header [32]byte, sourceSchema 
 }
 
 // ReclaimRetiredSplitCapture removes one bounded batch from the reserved
-// replica-local capture collection after a completed split's capture has been
-// durably finished and detached. It is fenced by the exact header digest and
+// replica-local capture collection after CommandSplitCaptureRetire detached a
+// completed split's capture. It is fenced by the exact header digest and
 // requires the shard's ownership epoch to have advanced past the source epoch.
 func (m *Machine) ReclaimRetiredSplitCapture(header [32]byte, sourceOwnershipEpoch uint64, limit int) (bool, error) {
 	if m == nil || header == ([32]byte{}) || sourceOwnershipEpoch == 0 || limit < 1 || limit > 1024 {
@@ -47,7 +47,17 @@ func (m *Machine) ReclaimRetiredSplitCapture(header [32]byte, sourceOwnershipEpo
 	if !m.initialized || m.capture != nil || m.reservedCaptureTarget.Collection == nil || sourceOwnershipEpoch >= m.binding.OwnershipEpoch {
 		return false, ErrTransitionCapture
 	}
-	return m.reclaimRetiredCaptureLocked(header, limit)
+	// Apply drains the same backlog one batch per entry, so the collection may
+	// already be empty when the executor's own loop reaches it.
+	if m.reservedCaptureTarget.Collection.Len() == 0 {
+		m.retiredCaptureBacklog = false
+		return true, nil
+	}
+	done, err := m.reclaimRetiredCaptureLocked(header, limit)
+	if done && err == nil {
+		m.retiredCaptureBacklog = false
+	}
+	return done, err
 }
 
 func (m *Machine) reclaimRetiredCaptureLocked(header [32]byte, limit int) (bool, error) {

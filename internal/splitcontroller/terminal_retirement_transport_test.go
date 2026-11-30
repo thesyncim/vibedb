@@ -72,7 +72,7 @@ func TestLocalTerminalRetirementValidatesBeforeRevocationAndCollectsOnce(t *test
 	}
 	forged := retirement
 	forged.CatalogGeneration++
-	if err = retirer.RetireTerminal(forged); err == nil {
+	if err = retirer.RetireTerminal(t.Context(), forged); err == nil {
 		t.Fatal("mismatched catalog generation retired a live admission")
 	}
 	if len(grants.grants) != 1 {
@@ -81,7 +81,7 @@ func TestLocalTerminalRetirementValidatesBeforeRevocationAndCollectsOnce(t *test
 	if _, err = lease.PinnedStore(); err != nil {
 		t.Fatalf("lease was released before exact admission validation: %v", err)
 	}
-	if err = retirer.RetireTerminal(retirement); err != nil {
+	if err = retirer.RetireTerminal(t.Context(), retirement); err != nil {
 		t.Fatal(err)
 	}
 	if len(grants.grants) != 0 || len(binder.active) != 0 {
@@ -90,7 +90,7 @@ func TestLocalTerminalRetirementValidatesBeforeRevocationAndCollectsOnce(t *test
 	if _, err = registry.Acquire(operation); !errors.Is(err, ErrRuntimeTerminal) {
 		t.Fatalf("collected operation remained acquirable: %v", err)
 	}
-	if err = retirer.RetireTerminal(retirement); err != nil {
+	if err = retirer.RetireTerminal(t.Context(), retirement); err != nil {
 		t.Fatalf("terminal retirement replay: %v", err)
 	}
 }

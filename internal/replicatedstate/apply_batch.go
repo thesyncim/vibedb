@@ -383,7 +383,8 @@ func (m *Machine) applyNormalBatch(
 			if command.Kind() == replication.CommandRequestLedger ||
 				command.Kind() == replication.CommandRouteGate ||
 				command.Kind() == replication.CommandExecutionPin ||
-				command.Kind() == replication.CommandSplitCaptureActivate {
+				command.Kind() == replication.CommandSplitCaptureActivate ||
+				command.Kind() == replication.CommandSplitCaptureRetire {
 				break
 			}
 			transaction = command.Kind() == replication.CommandTransaction
@@ -681,6 +682,9 @@ func (m *Machine) applyNormalBatch(
 	m.state = working
 	m.initialized = true
 	m.publication = publicationFromState(working)
+	if err := m.drainRetiredCaptureStepLocked(); err != nil {
+		return 0, raftmodel.Publication{}, err
+	}
 	return planned, clonePublication(m.publication), nil
 }
 

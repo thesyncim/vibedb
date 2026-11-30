@@ -787,6 +787,27 @@ func (session *NativeSession) SplitCaptureActivate(
 	return session.prepareAndExecute(ctx, command, false)
 }
 
+// SplitCaptureRetire proposes one canonical split-capture retirement through a
+// durable topology session. The body is fixed by the activation it names, so an
+// outcome-unknown retry carries byte-identical bytes.
+func (session *NativeSession) SplitCaptureRetire(
+	ctx context.Context,
+	retire []byte,
+) (NativeResult, error) {
+	if session == nil || ctx == nil || session.phase != nativeSessionActive || session.pending ||
+		session.proposalCapability != serviceauthz.CapabilityTopology ||
+		session.nextSequence == 0 || session.nextSequence == math.MaxUint64 ||
+		len(retire) == 0 || len(retire) > replication.MaxCommandBytes {
+		return NativeResult{}, sessionStateError(session)
+	}
+	command := session.commandHeader(
+		replication.CommandSplitCaptureRetire,
+		session.epoch, session.nextSequence, session.ackThrough,
+	)
+	command.SplitCaptureRetire = retire
+	return session.prepareAndExecute(ctx, command, false)
+}
+
 func (session *NativeSession) validateNativeMutation(mutation NativeMutation) error {
 	// Reject byte bounds before vibejson validation, resolver fanout, command
 	// hashing, or buffer growth. An oversized value cannot fit this session's
@@ -1488,7 +1509,7 @@ func nativeCompletionResultMatches(kind replication.CommandKind, result uint32) 
 		return nativeExecutionPinResultCode(result)
 	case replication.CommandRouteGate:
 		return result == replicatedstate.ResultStaleFence
-	case replication.CommandSplitCaptureActivate:
+	case replication.CommandSplitCaptureActivate, replication.CommandSplitCaptureRetire:
 		return result == replicatedstate.ResultApplied ||
 			result == replicatedstate.ResultStaleFence ||
 			result == replicatedstate.ResultIndexConflict
@@ -1595,6 +1616,11 @@ func nativeCommandFingerprint(command replication.Command) replication.Digest {
 	binary.LittleEndian.PutUint64(scalar[:], uint64(len(command.SplitCaptureActivation)))
 	_, _ = hasher.Write(scalar[:])
 	_, _ = hasher.Write(command.SplitCaptureActivation)
+	if command.Kind == replication.CommandSplitCaptureRetire {
+		binary.LittleEndian.PutUint64(scalar[:], uint64(len(command.SplitCaptureRetire)))
+		_, _ = hasher.Write(scalar[:])
+		_, _ = hasher.Write(command.SplitCaptureRetire)
+	}
 	binary.LittleEndian.PutUint64(scalar[:], uint64(len(command.Batches)))
 	_, _ = hasher.Write(scalar[:])
 	for _, batch := range command.Batches {
@@ -1700,6 +1726,12 @@ func nativeCommandViewFingerprint(command replication.CommandView) replication.D
 	binary.LittleEndian.PutUint64(scalar[:], uint64(len(splitCapture)))
 	_, _ = hasher.Write(scalar[:])
 	_, _ = hasher.Write(splitCapture)
+	if command.Kind() == replication.CommandSplitCaptureRetire {
+		retire := command.SplitCaptureRetireBytes()
+		binary.LittleEndian.PutUint64(scalar[:], uint64(len(retire)))
+		_, _ = hasher.Write(scalar[:])
+		_, _ = hasher.Write(retire)
+	}
 	binary.LittleEndian.PutUint64(scalar[:], uint64(command.RelationCount()))
 	_, _ = hasher.Write(scalar[:])
 	relations := command.RelationBatches()

@@ -19,9 +19,14 @@ const (
 	ExecutionPinFirst byte = 0x50
 	ExecutionPinLast  byte = 0x5f
 
+	// SplitCapture holds the split-capture activation row. It sorts after
+	// every row the hidden state document counts.
+	SplitCaptureFirst byte = 0x60
+	SplitCaptureLast  byte = 0x6f
+
 	// ReservedFirst through ReservedLast are unavailable until the registry is
 	// deliberately extended. Unknown hidden keys remain reopen-fatal.
-	ReservedFirst byte = 0x60
+	ReservedFirst byte = 0x70
 	ReservedLast  byte = 0xff
 )
 
@@ -35,8 +40,10 @@ const (
 	ledgerWidth      = int(RequestLedgerLast) - int(RequestLedgerFirst) - 15
 	ledgerPin        = int(ExecutionPinFirst) - int(RequestLedgerLast) - 1
 	pinWidth         = int(ExecutionPinLast) - int(ExecutionPinFirst) - 15
-	pinReserved      = int(ReservedFirst) - int(ExecutionPinLast) - 1
-	reservedWidth    = int(ReservedLast) - int(ReservedFirst) - 159
+	pinSplit         = int(SplitCaptureFirst) - int(ExecutionPinLast) - 1
+	splitWidth       = int(SplitCaptureLast) - int(SplitCaptureFirst) - 15
+	splitReserved    = int(ReservedFirst) - int(SplitCaptureLast) - 1
+	reservedWidth    = int(ReservedLast) - int(ReservedFirst) - 143
 )
 
 // Paired positive/negative array bounds require every geometry expression to
@@ -61,8 +68,12 @@ var (
 	_ [-ledgerPin]struct{}
 	_ [pinWidth]struct{}
 	_ [-pinWidth]struct{}
-	_ [pinReserved]struct{}
-	_ [-pinReserved]struct{}
+	_ [pinSplit]struct{}
+	_ [-pinSplit]struct{}
+	_ [splitWidth]struct{}
+	_ [-splitWidth]struct{}
+	_ [splitReserved]struct{}
+	_ [-splitReserved]struct{}
 	_ [reservedWidth]struct{}
 	_ [-reservedWidth]struct{}
 )
@@ -76,6 +87,7 @@ const (
 	OwnerBackup
 	OwnerRequestLedger
 	OwnerExecutionPin
+	OwnerSplitCapture
 	OwnerReserved
 )
 
@@ -98,6 +110,8 @@ func ForOwner(owner Owner) (Block, bool) {
 		return Block{RequestLedgerFirst, RequestLedgerLast}, true
 	case OwnerExecutionPin:
 		return Block{ExecutionPinFirst, ExecutionPinLast}, true
+	case OwnerSplitCapture:
+		return Block{SplitCaptureFirst, SplitCaptureLast}, true
 	case OwnerReserved:
 		return Block{ReservedFirst, ReservedLast}, true
 	default:

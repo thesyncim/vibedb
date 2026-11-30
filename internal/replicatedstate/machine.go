@@ -73,15 +73,26 @@ type Machine struct {
 	applyCut               durable.DatabaseSnapshot
 	capture                TransitionCapture
 	splitCaptureActivation *SplitCaptureActivation
-	captureTarget          TransitionCaptureTarget
-	reservedCaptureTarget  TransitionCaptureTarget
-	captureBuffer          []byte
-	stateEncodeBuf         []byte
-	cachedConfState        *pb.ConfState
-	cachedConfBytes        []byte
-	captureChanges         []capturedMutation
-	captureKey             [8]byte
-	requestLedgerSteps     [requestledger.MaxPendingWaveSteps]requestledger.StepRef
+	// splitCapture is the capture the activation row attached (through
+	// TransitionCaptureFactory or by adopting an identical local capture).
+	// It names the attached capture only while it equals capture.
+	splitCapture TransitionCapture
+	// retiredCaptureBacklog records that the reserved capture collection holds
+	// records of a retired split capture that nothing references. Apply drains
+	// one bounded batch per entry; begin paths drain it to completion.
+	retiredCaptureBacklog bool
+	// captureDeferred marks a proof-only machine that opened over an
+	// activation row without attaching its capture.
+	captureDeferred bool
+	captureTarget         TransitionCaptureTarget
+	reservedCaptureTarget TransitionCaptureTarget
+	captureBuffer         []byte
+	stateEncodeBuf        []byte
+	cachedConfState       *pb.ConfState
+	cachedConfBytes       []byte
+	captureChanges        []capturedMutation
+	captureKey            [8]byte
+	requestLedgerSteps    [requestledger.MaxPendingWaveSteps]requestledger.StepRef
 
 	state                 State
 	publication           raftmodel.Publication
@@ -446,6 +457,7 @@ func OpenBundle(
 	m.transactionIntents = openedTransactions.intents
 	m.transactionIntentKeys = openedTransactions.intentKeys
 	activeActivation := openedTransactions.activation
+	activationRow := activeActivation != nil
 	var retiredCaptureActivation *SplitCaptureActivation
 	if activeActivation != nil &&
 		activeActivation.Command.BindingDigest != SplitCaptureBindingDigest(state.Binding) {
@@ -466,6 +478,10 @@ func OpenBundle(
 		m.schemaTransitioned = true
 		return m, nil
 	}
+	if options.candidateProof {
+		m.captureDeferred = activationRow
+		return m, nil
+	}
 	if activeActivation != nil {
 		if options.TransitionCaptureFactory == nil || options.TransitionCapture != nil {
 			return nil, ErrSplitCaptureActivation
@@ -477,6 +493,7 @@ func OpenBundle(
 		if err := m.beginTransitionCapture(capture); err != nil {
 			return nil, err
 		}
+		m.splitCapture = capture
 	} else if retiredCaptureActivation != nil {
 		if options.TransitionCaptureFactory == nil || options.TransitionCapture != nil {
 			return nil, ErrSplitCaptureActivation
@@ -491,11 +508,19 @@ func OpenBundle(
 			if err := m.beginTransitionCapture(capture); err != nil {
 				return nil, err
 			}
+			m.splitCapture = m.capture
 		}
 	} else if options.TransitionCapture != nil {
 		if err := m.beginTransitionCapture(options.TransitionCapture); err != nil {
 			return nil, err
 		}
+	}
+	// Records under a split header that no activation row names belong to a
+	// retired capture. They resume draining through apply rather than here:
+	// a staged snapshot candidate must still match its manifest's capture
+	// image when InstallSnapshot binds it.
+	if !activationRow && m.capture == nil && m.recognizesSplitCaptureLocked() {
+		m.retiredCaptureBacklog = true
 	}
 	return m, nil
 }

@@ -187,9 +187,9 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 		cursor.previousKeyBytes != 0 && cursor.previousKey[0] >= routeGateHeadPrefix {
 		baseRows, ok := stateSystemRowCount(cursor.manifest.State)
 		if !ok || cursor.manifest.SystemRows < baseRows {
-			return nil, fmt.Errorf("%w: cursor route-gate rows", ErrSnapshotArtifact)
+			return nil, fmt.Errorf("%w: cursor uncounted system rows", ErrSnapshotArtifact)
 		}
-		cursor.routeGateRows = cursor.manifest.SystemRows - baseRows
+		cursor.uncountedSystemRows = cursor.manifest.SystemRows - baseRows
 	}
 	if nextRelation == 0 {
 		if relationStart != relationEnd {

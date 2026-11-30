@@ -355,6 +355,54 @@ func TestNativeSessionSplitCaptureActivationRetainsExactUnknownCommand(t *testin
 	}
 }
 
+func TestNativeSessionSplitCaptureRetireRetainsExactUnknownCommand(t *testing.T) {
+	route, _, states := testReplicatedRouteCommand(t)
+	client := &nativeSessionClient{
+		state: states["m2"], unknownKind: replication.CommandSplitCaptureRetire,
+	}
+	executor, err := NewReplicatedExecutor(client, 1, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := NewNativeSession(NativeSessionOptions{
+		Executor: executor, Route: route, Distribution: "orders", Shard: "0000-ffff",
+		Tenant: []byte("split:test"), ClientID: replication.ID128{20},
+		ProposalCapability: serviceauthz.CapabilityTopology,
+		RetryHome:          replication.RetryHome{7},
+		Resolver:           BaseRelationResolver{Relation: 1},
+		MaxRelationBatches: 1, MaxMutations: 1,
+		InitialCommandBytes: 512, MaxCommandBytes: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = session.Open(t.Context(), time.Now().Add(time.Minute).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	body, err := splitcapture.AppendRetire(nil, splitcapture.Retire{
+		Operation: [32]byte{1}, PlanDigest: [32]byte{2}, PartitionerDigest: [32]byte{3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = session.SplitCaptureRetire(t.Context(), body); !errors.Is(err, raftservice.ErrOutcomeUnknown) ||
+		!session.Status().Pending {
+		t.Fatalf("retire unknown=%v status=%+v", err, session.Status())
+	}
+	view, err := replication.OpenCommand(session.PendingCommand())
+	if err != nil || view.Kind() != replication.CommandSplitCaptureRetire ||
+		!bytes.Equal(view.SplitCaptureRetireBytes(), body) || len(view.SplitCaptureActivationBytes()) != 0 ||
+		nativeCommandViewFingerprint(view) != view.Fingerprint {
+		t.Fatalf("pending retire view=%+v err=%v", view, err)
+	}
+	result, err := session.RetryPending(t.Context())
+	if err != nil || result.Completion.ResultCode != replicatedstate.ResultApplied ||
+		!bytes.Equal(client.unknownCommand, client.retriedCommand) {
+		t.Fatalf("retry result=%+v err=%v exact=%v", result, err,
+			bytes.Equal(client.unknownCommand, client.retriedCommand))
+	}
+}
+
 func TestNativeSessionRetryPreservesUnknownAcrossCalls(t *testing.T) {
 	route, _, states := testReplicatedRouteCommand(t)
 	client := &nativeSessionClient{

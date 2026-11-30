@@ -493,9 +493,9 @@ type rf3PreparedChildRetirer struct {
 	preparer  *rf3GroupChildPreparer
 }
 
-func (retirer rf3PreparedChildRetirer) RetireTerminal(retirement splitcontroller.TerminalRetirement) error {
+func (retirer rf3PreparedChildRetirer) RetireTerminal(ctx context.Context, retirement splitcontroller.TerminalRetirement) error {
 	if retirer.preparer == nil {
-		return retirer.certified.RetireTerminal(retirement)
+		return retirer.certified.RetireTerminal(ctx, retirement)
 	}
 	preparer := retirer.preparer
 	preparer.mu.Lock()
@@ -508,7 +508,7 @@ func (retirer rf3PreparedChildRetirer) RetireTerminal(retirement splitcontroller
 			return splitcontroller.ErrRuntimeRegistryInUse
 		}
 	}
-	if err := retirer.certified.RetireTerminal(retirement); err != nil {
+	if err := retirer.certified.RetireTerminal(ctx, retirement); err != nil {
 		return err
 	}
 	for _, slot := range preparer.slots {

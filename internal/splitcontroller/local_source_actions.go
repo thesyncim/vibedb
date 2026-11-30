@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -26,7 +27,13 @@ type LocalSourceActions struct {
 	runtime splitSourceRuntime
 	active  *rangesplit.SourceCapture
 	tail    rangesplit.TailWorkspace
-	read    rangesplit.SourceCaptureWorkspace
+	// retireProposed records that this executor's retirement proposal
+	// committed; a retry only waits for the local replica to apply it.
+	retireProposed bool
+	// retire opens the retirement proposer bound to the post-cutover source
+	// route, once the executor has observed it.
+	retire func(context.Context) (SourceCaptureRetireProposer, func() error, error)
+	read   rangesplit.SourceCaptureWorkspace
 }
 
 // CaptureActivated consults replicated authority before a replay can open a
@@ -122,7 +129,6 @@ type splitSourceRuntime interface {
 
 type splitSourceCaptureReclaimer interface {
 	ActiveRangeSplitCapture(*rangesplit.Partitioner) (*rangesplit.SourceCapture, error)
-	FinishRangeSplitCapture(*rangesplit.SourceCapture) error
 	ReclaimRetiredSplitCapture([32]byte, uint64, int) (bool, error)
 	RangeSplitCaptureHeaderDigest(*rangesplit.Partitioner) ([32]byte, bool, error)
 }
@@ -180,12 +186,6 @@ func (runtime machineSplitSourceRuntime) ActiveRangeSplitCapture(
 		return nil, replicatedstate.ErrSplitCaptureActivation
 	}
 	return active, nil
-}
-
-func (runtime machineSplitSourceRuntime) FinishRangeSplitCapture(
-	capture *rangesplit.SourceCapture,
-) error {
-	return runtime.machine.FinishTransitionCaptureAtHead(capture)
 }
 
 func (runtime machineSplitSourceRuntime) ReclaimRetiredSplitCapture(
@@ -568,88 +568,68 @@ func (a *LocalSourceActions) ExecuteCertifyCutover(
 
 const defaultCaptureReclaimBatchLimit = 64
 
-// ExecuteFinishAndReclaimCapture finishes (if not already stopped) and reclaims
-// one bounded batch of the retired split capture collection after the split has
-// advanced the source's ownership epoch and reached terminal completion.
-// Calling this repeatedly until done==true leaves the reserved capture
-// collection empty and ready for a descendant split.
-func (a *LocalSourceActions) ExecuteFinishAndReclaimCapture(
-	plan *Plan,
-	limit int,
-) (bool, error) {
-	if a == nil || plan == nil || plan.operation != a.store.operation {
-		return false, ErrInvalidPlan
-	}
-	if limit <= 0 {
-		limit = defaultCaptureReclaimBatchLimit
+// BindCaptureRetire records how to open the retirement proposer for this
+// operation. The composite executor binds it once it has observed the
+// post-cutover source route; terminal retirement uses it.
+func (a *LocalSourceActions) BindCaptureRetire(
+	open func(context.Context) (SourceCaptureRetireProposer, func() error, error),
+) {
+	if a == nil || open == nil {
+		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	reclaimer, ok := a.runtime.(splitSourceCaptureReclaimer)
-	if !ok {
-		a.active = nil
-		return true, nil
-	}
-	cut, err := a.runtime.RangeSplitSnapshot()
-	if err != nil {
-		return false, err
-	}
-	cutState := cut.State()
-	closeErr := cut.Close()
-	if closeErr != nil {
-		return false, closeErr
-	}
-	if !plan.sourceBindingSealed(cutState.Binding) {
-		return false, ErrTopologyConflict
-	}
-	captureCount, err := a.runtime.RangeSplitCaptureCount()
-	if err != nil {
-		return false, err
-	}
-	if captureCount == 0 {
-		a.active = nil
-		return true, nil
-	}
-	if a.active == nil {
-		active, activeErr := reclaimer.ActiveRangeSplitCapture(plan.partitioner)
-		if activeErr != nil {
-			return false, activeErr
+	a.retire = open
+	a.mu.Unlock()
+}
+
+// retireAndReclaimCapture drives ExecuteRetireAndReclaimCapture to completion
+// with the bound proposer, opening it only when a proposal is still needed.
+func (a *LocalSourceActions) retireAndReclaimCapture(ctx context.Context, plan *Plan) error {
+	a.mu.Lock()
+	open := a.retire
+	a.mu.Unlock()
+	var proposer SourceCaptureRetireProposer
+	release := func() error { return nil }
+	defer func() { _ = release() }()
+	var deadline time.Time
+	for {
+		done, err := a.ExecuteRetireAndReclaimCapture(ctx, plan, proposer, defaultCaptureReclaimBatchLimit)
+		if errors.Is(err, errCaptureRetireApplying) {
+			if deadline.IsZero() {
+				deadline = time.Now().Add(captureRetireApplyBound)
+			} else if time.Now().After(deadline) {
+				return ErrCaptureRetireLagging
+			}
+			select {
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			case <-time.After(captureRetireWait):
+			}
+			continue
 		}
-		a.active = active
-	}
-	if a.active != nil && !a.active.CaptureStopped() {
-		if err := reclaimer.FinishRangeSplitCapture(a.active); err != nil {
-			return false, err
+		if errors.Is(err, errCaptureRetireProposer) && open == nil {
+			// No executor on this process observed the post-cutover route.
+			return nil
 		}
-	}
-	var headerDigest [32]byte
-	if a.active != nil {
-		var hasHeader bool
-		headerDigest, hasHeader = a.active.HeaderDigest()
-		if !hasHeader {
-			return false, ErrRuntimeStore
+		if errors.Is(err, errCaptureRetireProposer) {
+			var openErr error
+			proposer, release, openErr = open(ctx)
+			if errors.Is(openErr, ErrCaptureRetireUnavailable) {
+				release = func() error { return nil }
+				return nil
+			}
+			if openErr != nil || proposer == nil || release == nil {
+				if release == nil {
+					release = func() error { return nil }
+				}
+				return errors.Join(ErrRemoteExecution, openErr)
+			}
+			continue
 		}
-	} else {
-		var found bool
-		headerDigest, found, err = reclaimer.RangeSplitCaptureHeaderDigest(plan.partitioner)
-		if err != nil {
-			return false, err
-		}
-		if !found {
-			a.active = nil
-			return true, nil
+		if err != nil || done {
+			return err
 		}
 	}
-	done, err := reclaimer.ReclaimRetiredSplitCapture(
-		headerDigest, uint64(plan.source.OwnershipEpoch), limit,
-	)
-	if err != nil {
-		return false, err
-	}
-	if done {
-		a.active = nil
-	}
-	return done, nil
 }
 
 func (a *LocalSourceActions) verifyArtifactSet(plan *Plan, set rangesplit.ChildArtifactSet) error {

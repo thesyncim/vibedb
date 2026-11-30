@@ -36,11 +36,12 @@ func (a *ReplicatedApply) servingMachineOptions(base ReplicatedShardStoreIdentit
 			Collection: core.replicatedCaptureCollection,
 		},
 		TransitionCaptureFactory: a.splitCaptureFactory(base),
+		SplitCaptureHeader:       rangesplit.RecognizesSourceCaptureHeader,
 	})
 }
 
 // splitCaptureFactory rebuilds the source capture a committed activation
-// names and records it as this claim's active split capture.
+// names. The machine owns which capture is attached.
 func (a *ReplicatedApply) splitCaptureFactory(
 	base ReplicatedShardStoreIdentity,
 ) func(replicatedstate.SplitCaptureActivation) (replicatedstate.TransitionCapture, error) {
@@ -62,7 +63,6 @@ func (a *ReplicatedApply) splitCaptureFactory(
 		if err != nil {
 			return nil, err
 		}
-		a.rangeSplitCapture = capture
 		return capture, nil
 	}
 }

@@ -92,7 +92,7 @@ func NewLocalTerminalRetirer(
 }
 
 func (retirer *LocalTerminalRetirer) RetireTerminal(
-	retirement TerminalRetirement,
+	ctx context.Context, retirement TerminalRetirement,
 ) error {
 	if retirer == nil || !validTerminalRetirement(retirement) {
 		return ErrSplitOperationRetirement
@@ -104,7 +104,9 @@ func (retirer *LocalTerminalRetirer) RetireTerminal(
 		return err
 	}
 	retirer.grants.retire(retirement.Operation, retirement.PlanDigest)
-	if err := retirer.data.retire(retirement.Operation, retirement.PlanDigest); err != nil {
+	// The source's capture retirement is replicated, so it commits before the
+	// data entry that holds its proposer is dropped.
+	if err := retirer.data.retireTerminal(ctx, retirement.Operation, retirement.PlanDigest); err != nil {
 		return err
 	}
 	return retirer.binder.retireCertified(
@@ -127,7 +129,7 @@ type TerminalRetirementService struct {
 
 // TerminalRetirer settles certified local retirement before a response.
 type TerminalRetirer interface {
-	RetireTerminal(TerminalRetirement) error
+	RetireTerminal(context.Context, TerminalRetirement) error
 }
 
 func NewTerminalRetirementService(
@@ -169,7 +171,7 @@ func (service *TerminalRetirementService) Serve(
 	if err != nil || !service.authorize(connection.PeerIdentity(), retirement) {
 		return errors.Join(ErrSplitOperationRetirement, err)
 	}
-	if err = service.retirer.RetireTerminal(retirement); err != nil {
+	if err = service.retirer.RetireTerminal(ctx, retirement); err != nil {
 		return err
 	}
 	response := appendTerminalRetirementResponse(nil, retirement)

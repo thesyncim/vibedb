@@ -12,7 +12,7 @@ import (
 // restoreSchemaCaptureLocked runs only during apply-claim construction, before
 // serving or Raft replay can advance beyond an unfinished local build stream.
 func (a *ReplicatedApply) restoreSchemaCaptureLocked() error {
-	if a.rangeSplitCapture != nil || a.database.replicatedCaptureCollection == nil || a.database.replicatedCaptureCollection.Len() == 0 {
+	if a.machine.ActiveTransitionCapture() != nil || a.database.replicatedCaptureCollection == nil || a.database.replicatedCaptureCollection.Len() == 0 {
 		return nil
 	}
 	target := replicatedstate.TransitionCaptureTarget{Name: replicatedstate.TransitionCaptureCollectionName, Collection: a.database.replicatedCaptureCollection}
@@ -86,7 +86,15 @@ func (a *ReplicatedApply) BeginReplicatedSchemaCapture(ctx context.Context, oper
 		}
 		return d, nil
 	}
-	if a.rangeSplitCapture != nil || a.database.replicatedCaptureCollection == nil || a.database.replicatedCaptureCollection.Len() != 0 {
+	if a.machine.ActiveTransitionCapture() != nil || a.database.replicatedCaptureCollection == nil {
+		return schemachange.CaptureDescriptor{}, ErrReplicatedSchemaDDLConflict
+	}
+	// A retired split capture's records drain through apply; a schema build
+	// waits for none of them.
+	if err := a.machine.DrainRetiredCaptureBacklog(); err != nil {
+		return schemachange.CaptureDescriptor{}, err
+	}
+	if a.database.replicatedCaptureCollection.Len() != 0 {
 		return schemachange.CaptureDescriptor{}, ErrReplicatedSchemaDDLConflict
 	}
 	fence, err := a.machine.SnapshotAuthorizationFence()

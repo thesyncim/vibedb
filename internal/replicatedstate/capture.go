@@ -167,29 +167,28 @@ func (m *Machine) FinishTransitionCapture(capture FinishingTransitionCapture, ex
 	return m.finishTransitionCaptureLocked(capture)
 }
 
-// FinishTransitionCaptureAtHead durably finishes the currently attached
-// capture at the state machine's current applied publication under the apply
-// mutex. This avoids a TOCTOU race with concurrent post-cutover writes on a
-// live retained shard while still letting capture.Finish authenticate the
-// exact current state.
-func (m *Machine) FinishTransitionCaptureAtHead(capture FinishingTransitionCapture) error {
-	if m == nil || capture == nil {
+func (m *Machine) finishTransitionCaptureLocked(capture FinishingTransitionCapture) error {
+	published, finishErr := m.publishCaptureFinishLocked(capture)
+	if finishErr != nil {
+		if published {
+			m.fail(finishErr)
+		}
+		return errors.Join(ErrTransitionCapture, finishErr)
+	}
+	if !published || !capture.CaptureStopped() {
+		m.fail(ErrTransitionCapture)
 		return ErrTransitionCapture
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.checkUsable(); err != nil {
-		return err
-	}
-	if m.capture != capture || capture.Target() != m.captureTarget {
-		return ErrTransitionCapture
-	}
-	return m.finishTransitionCaptureLocked(capture)
+	m.capture, m.captureBuffer, m.captureChanges = nil, nil, nil
+	return nil
 }
 
-func (m *Machine) finishTransitionCaptureLocked(capture FinishingTransitionCapture) error {
+// publishCaptureFinishLocked lets capture publish its one terminal record at
+// the current applied publication. published reports whether that record
+// reached the capture collection.
+func (m *Machine) publishCaptureFinishLocked(capture FinishingTransitionCapture) (bool, error) {
 	published := false
-	finishErr := capture.Finish(cloneState(m.state), func(key, value []byte) error {
+	err := capture.Finish(cloneState(m.state), func(key, value []byte) error {
 		if published || len(key) == 0 || len(value) == 0 {
 			return ErrTransitionCapture
 		}
@@ -213,18 +212,7 @@ func (m *Machine) finishTransitionCaptureLocked(capture FinishingTransitionCaptu
 		}
 		return err
 	})
-	if finishErr != nil {
-		if published {
-			m.fail(finishErr)
-		}
-		return errors.Join(ErrTransitionCapture, finishErr)
-	}
-	if !published || !capture.CaptureStopped() {
-		m.fail(ErrTransitionCapture)
-		return ErrTransitionCapture
-	}
-	m.capture, m.captureBuffer, m.captureChanges = nil, nil, nil
-	return nil
+	return published, err
 }
 
 func captureStopped(capture TransitionCapture) bool {
@@ -339,6 +327,21 @@ func (m *Machine) BeginTransitionCapture(capture TransitionCapture) error {
 	defer m.mu.Unlock()
 	if err := m.checkUsable(); err != nil {
 		return err
+	}
+	if m.retiredCaptureBacklog && m.capture == nil {
+		// Records with no activation row are either a retired capture's
+		// backlog or the stream of a capture begun locally for the same
+		// recipe. A capture that recovers them owns them; otherwise they are
+		// reclaimed before the new header is published.
+		if err := m.beginTransitionCapture(capture); err == nil || m.poisonError() != nil {
+			if err == nil {
+				m.retiredCaptureBacklog = false
+			}
+			return err
+		}
+		if err := m.drainRetiredCaptureLocked(); err != nil {
+			return err
+		}
 	}
 	return m.beginTransitionCapture(capture)
 }

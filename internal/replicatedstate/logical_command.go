@@ -93,6 +93,12 @@ func LogicalCommandDigest(command replication.CommandView) [32]byte {
 		}
 		_, _ = h.Write(marker[:])
 	}
+	if command.Kind() == replication.CommandSplitCaptureRetire {
+		retire := command.SplitCaptureRetireBytes()
+		binary.LittleEndian.PutUint64(length[:], uint64(len(retire)))
+		_, _ = h.Write(length[:])
+		_, _ = h.Write(retire)
+	}
 	binary.LittleEndian.PutUint64(scalar[:], uint64(command.RelationCount()))
 	_, _ = h.Write(scalar[:])
 	binary.LittleEndian.PutUint64(scalar[:], uint64(command.MutationCount()))

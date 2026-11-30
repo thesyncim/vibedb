@@ -137,6 +137,40 @@ func (factory *rf3RetainedPruneFactory) OpenRetainedPruneProposer(
 	return rf3AuthorizedRetainedPruneProposer{authority: factory.authority, proposer: proposer}, release, nil
 }
 
+// OpenSourceCaptureRetireProposer reuses the operation's retained-prune
+// session: it is journal-backed, bound to the post-cutover route that carries
+// the sealed source binding, and settles any outstanding prune first.
+func (factory *rf3RetainedPruneFactory) OpenSourceCaptureRetireProposer(
+	ctx context.Context, plan *splitcontroller.Plan, observed splitcontroller.Observation,
+) (splitcontroller.SourceCaptureRetireProposer, func() error, error) {
+	if factory == nil || ctx == nil || factory.tls == nil || factory.lease == nil ||
+		plan == nil || observed.Catalog == nil {
+		return nil, nil, errRF3Serving
+	}
+	if factory.transport != nil {
+		if _, stepped := splitcontroller.SourceTopologyStepFromContext(ctx); !stepped {
+			// A proxied source proposes only under a committed gateway action
+			// step; a terminal operation has none.
+			return nil, nil, splitcontroller.ErrCaptureRetireUnavailable
+		}
+	}
+	session, release, err := openRF3SplitTopologySession(
+		ctx, observed.Catalog, observed.SourceState.Binding,
+		factory.tls, factory.authority, factory.lease,
+		splitcontroller.RetainedPruneClientID(plan.OperationID()),
+		splitcontroller.RetainedPruneTenant(plan.OperationID()),
+		[]byte("vibedb/split-prune/retry-home\x00"), false, plan.IndexRelations(), factory.transport,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	proposer, err := splitcontroller.NewRF3SourceCaptureRetireProposer(plan.OperationID(), session)
+	if err != nil {
+		return nil, release, errors.Join(err, release())
+	}
+	return rf3AuthorizedSourceCaptureRetireProposer{authority: factory.authority, proposer: proposer}, release, nil
+}
+
 func openRF3SplitTopologySession(
 	ctx context.Context,
 	catalog *gateway.Snapshot,
@@ -310,6 +344,21 @@ func (proposer rf3AuthorizedSourceCaptureActivationProposer) ProposeSourceCaptur
 	)
 }
 
+type rf3AuthorizedSourceCaptureRetireProposer struct {
+	authority serviceauthz.Authority
+	proposer  splitcontroller.SourceCaptureRetireProposer
+}
+
+func (proposer rf3AuthorizedSourceCaptureRetireProposer) ProposeSourceCaptureRetire(
+	ctx context.Context, operation splitcontroller.OperationID, body []byte,
+) error {
+	authorized, err := serviceauthz.WithAuthority(ctx, proposer.authority)
+	if err != nil {
+		return err
+	}
+	return proposer.proposer.ProposeSourceCaptureRetire(authorized, operation, body)
+}
+
 func (proposer rf3AuthorizedRetainedPruneProposer) ProposeRetainedPrune(
 	ctx context.Context, operation splitcontroller.OperationID,
 	fence raftservice.ServingFence, batch rangesplit.RetainedPruneBatch,
@@ -323,3 +372,4 @@ func (proposer rf3AuthorizedRetainedPruneProposer) ProposeRetainedPrune(
 
 var _ splitcontroller.RetainedPruneProposerFactory = (*rf3RetainedPruneFactory)(nil)
 var _ splitcontroller.SourceCaptureActivationProposerFactory = (*rf3RetainedPruneFactory)(nil)
+var _ splitcontroller.SourceCaptureRetireProposerFactory = (*rf3RetainedPruneFactory)(nil)

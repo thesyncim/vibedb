@@ -75,6 +75,7 @@ const (
 	commandWireExecutionPin         = uint8(10)
 	commandWireRetainedPrune        = uint8(11)
 	commandWireSplitCaptureActivate = uint8(12)
+	commandWireSplitCaptureRetire   = uint8(13)
 	sessionLeaseBodyBytes           = 16
 	transactionLengthBytes          = 4
 )
@@ -266,6 +267,10 @@ const (
 	// split/cut/batch proof plus ordinary relation delete frames.
 	CommandRetainedPrune        CommandKind = 11
 	CommandSplitCaptureActivate CommandKind = 12
+	// CommandSplitCaptureRetire retires one sealed split-capture activation on
+	// every replica at the same applied index. It is topology-only and carries
+	// one fixed splitcapture.Retire body naming the activation.
+	CommandSplitCaptureRetire CommandKind = 13
 )
 
 // MutationKind selects one logical relation mutation.

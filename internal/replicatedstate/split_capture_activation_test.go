@@ -613,16 +613,33 @@ func TestSplitCaptureFinishableMidReclaimCrashReopen(t *testing.T) {
 		t.Fatalf("post-reopen post-seal capture head=%d, want 11", active.current)
 	}
 
-	// Finish capture atomically at current head: writes finish sentinel and detaches m.capture.
-	if err := reopened.FinishTransitionCaptureAtHead(active); err != nil {
-		t.Fatalf("FinishTransitionCaptureAtHead: %v", err)
+	// The replicated retirement writes the finish sentinel and detaches m.capture.
+	state := cloneState(reopened.state)
+	retireBody, err := splitcapture.AppendRetire(nil, splitcapture.Retire{
+		Operation: nested.Operation, PlanDigest: nested.PlanDigest, PartitionerDigest: nested.PartitionerDigest,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retire := commandValue(state.Binding, 1)
+	retire.AuthorityClass = replication.CommandAuthorityTopology
+	retire.ReplicaSetVersion = state.ReplicaSetVersion
+	retire.ClientID = id128(99)
+	retire.ClientEpoch = sessionEpoch
+	retire.ClientSequence = 3
+	retire.Kind = replication.CommandSplitCaptureRetire
+	retire.Batches = nil
+	retire.SplitCaptureRetire = retireBody
+	retire.Fingerprint = sha256.Sum256(retireBody)
+	if _, err := reopened.ApplyNormal(normalMeta(12), encodeCommand(t, retire)); err != nil {
+		t.Fatalf("apply retire: %v", err)
 	}
 	if reopened.ActiveTransitionCapture() != nil || !active.CaptureStopped() {
-		t.Fatal("FinishTransitionCaptureAtHead did not detach or stop capture")
+		t.Fatal("retire did not detach or stop capture")
 	}
 
-	// Crash & reopen specifically BETWEEN FinishTransitionCaptureAtHead and the
-	// first ReclaimRetiredSplitCapture batch: factory MUST NOT resurrect capture!
+	// Crash & reopen specifically BETWEEN the retirement and the first
+	// ReclaimRetiredSplitCapture batch: factory MUST NOT resurrect capture!
 	beforeFinishReopen := captures
 	reopenOpts = f.options
 	reopenOpts.TransitionCaptureFactory = makeFactory()

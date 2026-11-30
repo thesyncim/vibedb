@@ -54,6 +54,7 @@ type commandPlan struct {
 	refusal            error
 	writeSession          bool
 	splitCaptureActivated bool
+	splitCaptureRetired   bool
 	writeAuthority     bool
 	deleteAuthority    bool
 	writeSlot          bool
@@ -316,6 +317,16 @@ func (m *Machine) applyNormal(meta raftmodel.ApplyMeta, data []byte, completion 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer m.releaseMutationPlan()
+	publication, err := m.applyNormalLocked(meta, data, completion)
+	if err == nil && m.retiredCaptureBacklog {
+		if err = m.drainRetiredCaptureStepLocked(); err != nil {
+			return raftmodel.Publication{}, err
+		}
+	}
+	return publication, err
+}
+
+func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, completion *[]byte) (raftmodel.Publication, error) {
 	schema := IsSchemaTransition(data)
 	if m.schemaTransitioned {
 		if !schema || meta.Type != pb.EntryNormal || meta.Term == 0 || meta.Term == math.MaxUint64 {
@@ -502,11 +513,30 @@ func (m *Machine) applyNormal(meta raftmodel.ApplyMeta, data []byte, completion 
 	if err := applyExecutionPinStateDelta(&next, plan.executionPinDelta); err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
+	activate := command.Kind() == replication.CommandSplitCaptureActivate && plan.splitCaptureActivated &&
+		plan.resultCode == ResultApplied && !plan.conflict && !plan.exactDuplicate
+	retire := command.Kind() == replication.CommandSplitCaptureRetire && plan.splitCaptureRetired &&
+		plan.resultCode == ResultApplied && !plan.conflict && !plan.exactDuplicate
+	var adopted TransitionCapture
+	if activate {
+		// The superseded capture is retired and its records drained before the
+		// new activation row is durable, so no reopen can find a current
+		// activation above another capture's records.
+		var err error
+		if adopted, err = m.prepareSplitCaptureActivationLocked(command); err != nil {
+			return raftmodel.Publication{}, m.fail(err)
+		}
+	}
 	if err := m.persistTransitionRows(next, plan.changes, plan, plan.systemRows); err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
-	if command.Kind() == replication.CommandSplitCaptureActivate && plan.splitCaptureActivated && plan.resultCode == ResultApplied && !plan.conflict && !plan.exactDuplicate && m.capture == nil {
-		if err := m.activateAppliedSplitCapture(command, meta.Index); err != nil {
+	if activate {
+		if err := m.activateAppliedSplitCapture(command, meta.Index, adopted); err != nil {
+			return raftmodel.Publication{}, m.fail(err)
+		}
+	}
+	if retire {
+		if err := m.retireAppliedSplitCaptureLocked(); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
 	}
@@ -546,6 +576,9 @@ func (m *Machine) ApplyConfiguration(meta raftmodel.ApplyMeta, conf *pb.ConfStat
 	next.ReplicaSetVersion = meta.Index
 	if err := m.persistTransition(next, nil, commandPlan{}); err != nil {
 		return raftmodel.Publication{}, m.fail(err)
+	}
+	if err := m.drainRetiredCaptureStepLocked(); err != nil {
+		return raftmodel.Publication{}, err
 	}
 	return clonePublication(m.publication), nil
 }
@@ -1446,6 +1479,15 @@ func (m *Machine) planBundleCommandUnaccounted(
 			break
 		}
 		plan, err = m.planSplitCaptureActivation(plan, command, applied, state, systemSnapshot)
+		if err != nil {
+			return commandPlan{}, err
+		}
+	case replication.CommandSplitCaptureRetire:
+		if !m.mutableBindingMatchesState(command, state) {
+			plan.resultCode = ResultStaleFence
+			break
+		}
+		plan, err = m.planSplitCaptureRetire(plan, command, state, systemSnapshot)
 		if err != nil {
 			return commandPlan{}, err
 		}
