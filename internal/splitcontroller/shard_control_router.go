@@ -3,6 +3,7 @@ package splitcontroller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -95,20 +96,32 @@ func NewRoutedShardControl(options ShardControlRouterOptions) (*RoutedShardContr
 	}, nil
 }
 
-func (router *RoutedShardControl) ExecuteShardControl(
+// RouteShardControl resolves the exact route ExecuteShardControl would use
+// and sends nothing.
+func (router *RoutedShardControl) RouteShardControl(
 	ctx context.Context, action Action, request shardcontrol.Request,
-) (shardcontrol.Response, error) {
+) error {
+	_, _, _, _, err := router.route(ctx, action, request)
+	return err
+}
+
+func (router *RoutedShardControl) route(
+	ctx context.Context, action Action, request shardcontrol.Request,
+) (gateway.ReplicatedRoute, shardControlHintKey, int, int, error) {
 	if router == nil || ctx == nil || shardcontrol.Action(action.Kind) != request.Action ||
 		action.Child != request.Child {
-		return shardcontrol.Response{}, ErrShardControlRoute
+		return gateway.ReplicatedRoute{}, shardControlHintKey{}, 0, 0, fmt.Errorf("%w: request does not carry the action", ErrShardControlRoute)
 	}
 	target, err := OpenRemoteActionTarget(request)
 	if err != nil {
-		return shardcontrol.Response{}, errors.Join(ErrShardControlRoute, err)
+		return gateway.ReplicatedRoute{}, shardControlHintKey{}, 0, 0, fmt.Errorf("%w: request target: %w", ErrShardControlRoute, err)
 	}
 	route, err := router.resolver.ResolveShardControl(ctx, target, action, request)
-	if err != nil || !validShardControlRoute(route, target) {
-		return shardcontrol.Response{}, errors.Join(ErrShardControlRoute, err)
+	if err != nil {
+		return gateway.ReplicatedRoute{}, shardControlHintKey{}, 0, 0, fmt.Errorf("%w: action %d child %d member %d: %w", ErrShardControlRoute, action.Kind, action.Child, target.Member, err)
+	}
+	if !validShardControlRoute(route, target) {
+		return gateway.ReplicatedRoute{}, shardControlHintKey{}, 0, 0, fmt.Errorf("%w: resolved route does not match the target fence", ErrShardControlRoute)
 	}
 	key := shardControlRouteKey(route)
 	start := router.hintedReplica(key, route.Replicas)
@@ -124,8 +137,18 @@ func (router *RoutedShardControl) ExecuteShardControl(
 			}
 		}
 		if !found {
-			return shardcontrol.Response{}, ErrShardControlRoute
+			return gateway.ReplicatedRoute{}, shardControlHintKey{}, 0, 0, fmt.Errorf("%w: target member %d is not in the route", ErrShardControlRoute, target.Member)
 		}
+	}
+	return route, key, start, attempts, nil
+}
+
+func (router *RoutedShardControl) ExecuteShardControl(
+	ctx context.Context, action Action, request shardcontrol.Request,
+) (shardcontrol.Response, error) {
+	route, key, start, attempts, err := router.route(ctx, action, request)
+	if err != nil {
+		return shardcontrol.Response{}, err
 	}
 	var joined error
 	sawNotLeader := false
@@ -142,7 +165,7 @@ func (router *RoutedShardControl) ExecuteShardControl(
 			continue
 		}
 		if response.Operation != request.Operation || response.Step != request.Step {
-			return shardcontrol.Response{}, errors.Join(ErrShardControlRoute, shardcontrol.ErrWire)
+			return shardcontrol.Response{}, fmt.Errorf("%w: response names another step: %w", ErrShardControlRoute, shardcontrol.ErrWire)
 		}
 		if response.Code == shardcontrol.ResultNotLeader || response.Code == shardcontrol.ResultRetry {
 			if response.Code == shardcontrol.ResultNotLeader {
@@ -278,13 +301,13 @@ func (client *AuthenticatedShardControlClient) DoShardControl(
 ) (shardcontrol.Response, error) {
 	if client == nil || client.secure == nil || ctx == nil || endpoint.ControlAddress == "" ||
 		endpoint.Node == (rafttransport.NodeID{}) {
-		return shardcontrol.Response{}, ErrShardControlRoute
+		return shardcontrol.Response{}, fmt.Errorf("%w: endpoint has no control address or node", ErrShardControlRoute)
 	}
 	client.mu.RLock()
 	defer client.mu.RUnlock()
 	expected, configured := client.nodes[endpoint.ControlAddress]
 	if !configured || expected != endpoint.Node {
-		return shardcontrol.Response{}, ErrShardControlRoute
+		return shardcontrol.Response{}, fmt.Errorf("%w: control address %s is not configured for the route's node", ErrShardControlRoute, endpoint.ControlAddress)
 	}
 	protocol, err := shardcontrol.NewClient(client.secure.Dial, endpoint.ControlAddress, client.timeout)
 	if err != nil {

@@ -45,8 +45,8 @@ func TestDirectOperationProgressUsesMonotonicValidatedRecordState(t *testing.T) 
 		t.Run(waitCase.name, func(t *testing.T) {
 			wait := before
 			wait.State, wait.Revision = gateway.ReplicatedOperationRunning, 2
-			wait.Cursor = replicatedActionCursor(Action{Kind: waitCase.kind, Child: 1, CatalogGeneration: 20})
-			wait.Proof = replicatedActionProof(wait.ID, wait.Cursor)
+			wait.Cursor = testOperationCursor(Action{Kind: waitCase.kind, Child: 1, CatalogGeneration: 20})
+			wait.Proof = operationProof(wait.ID, wait.Cursor)
 			progressed, progressErr := directOperationProgress(wait.ID, wait, wait, nil)
 			if progressErr != nil || progressed {
 				t.Fatalf("stable wait progressed=%t err=%v", progressed, progressErr)
@@ -56,8 +56,8 @@ func TestDirectOperationProgressUsesMonotonicValidatedRecordState(t *testing.T) 
 
 	settled := before
 	settled.State, settled.Revision = gateway.ReplicatedOperationRunning, 2
-	settled.Cursor = replicatedActionCursor(Action{Kind: ActionStartCapture})
-	settled.Proof = replicatedActionProof(settled.ID, settled.Cursor)
+	settled.Cursor = testOperationCursor(Action{Kind: ActionStartCapture})
+	settled.Proof = operationProof(settled.ID, settled.Cursor)
 	settled.Execution = []byte("exact settled action wave")
 	settled.ExecutionRevision, settled.ExecutionSettled = settled.Revision, true
 	progressed, err = directOperationProgress(settled.ID, settled, settled, nil)
@@ -145,9 +145,10 @@ func TestDirectControllerPassCountsProgressOnlyFromReadback(t *testing.T) {
 				testControllerCatalog: catalog,
 				postRead: func(record gateway.ReplicatedOperationRecord) (gateway.ReplicatedOperationRecord, error) {
 					if name == "authoritative advance" {
-						// The service has published Planned→Running before this read.
-						if record.State != gateway.ReplicatedOperationRunning || record.Revision != 2 {
-							t.Fatalf("service record=%+v, want Running revision 2", record)
+						// The service has published Planned→Running and settled the
+						// StartCapture wave before this read.
+						if record.State != gateway.ReplicatedOperationRunning || record.Revision != 4 || !record.ExecutionSettled {
+							t.Fatalf("service record=%+v, want Running revision 4 with a settled wave", record)
 						}
 					}
 					return postRead(record)

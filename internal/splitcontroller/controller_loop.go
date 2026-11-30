@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/shardcontrol"
@@ -30,6 +31,24 @@ type ControllerPass struct {
 	// changed after execution. Remote trigger passes cannot observe this value.
 	Progressed uint16
 	Completed  uint16
+	// Barriers counts operations that waited this pass, by reason. A barrier
+	// is neither triggered nor progressed, even when it records its reason.
+	Barriers [BarrierReasonCount]uint16
+	// Waiting names each operation that waited and why.
+	Waiting []OperationBarrier
+}
+
+// OperationBarrier is one operation's barrier in one pass.
+type OperationBarrier struct {
+	Operation [32]byte
+	Phase     SplitPhase
+	Reason    BarrierReason
+	Cause     error
+}
+
+func (barrier OperationBarrier) String() string {
+	return fmt.Sprintf("operation %x waits at phase %d: %s: %v",
+		barrier.Operation[:8], barrier.Phase, barrier.Reason, barrier.Cause)
 }
 
 // RunDirectControllerPass is the production authority composition. The
@@ -75,12 +94,21 @@ func RunDirectControllerPass(
 		before := record
 		before.Intent = bytes.Clone(record.Intent)
 		before.Execution = bytes.Clone(record.Execution)
-		action, executeErr := controller.ExecuteReplicatedOperation(ctx, id)
+		decision, executeErr := controller.ExecuteReplicatedOperation(ctx, id)
 		if executeErr != nil {
 			return pass, executeErr
 		}
+		if decision.Waiting() {
+			if decision.Barrier < BarrierReasonCount {
+				pass.Barriers[decision.Barrier]++
+			}
+			pass.Waiting = append(pass.Waiting, OperationBarrier{
+				Operation: id, Phase: decision.Phase, Reason: decision.Barrier, Cause: decision.Cause,
+			})
+			continue
+		}
 		pass.Triggered++
-		if action.Kind == ActionComplete {
+		if decision.Action.Kind == ActionComplete {
 			pass.Completed++
 		}
 		if cause := context.Cause(ctx); cause != nil {

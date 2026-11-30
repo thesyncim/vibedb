@@ -83,8 +83,11 @@ See [durability](durability.md) for per-platform sync barriers.
   schema). A split completes only after its capture retirement has
   committed on the source group and its own sessions there are released,
   including on a shard-only `serve-rf3` node that proposes through a
-  gateway. A split whose source leadership moves off the replica that ran it
-  waits until that replica leads again. A source's relation set must
+  gateway. A split's catalog cursor never returns to an earlier phase; a pass
+  that cannot act records a barrier reason instead (in-process qualified). A
+  split whose source leadership moves off the replica that ran it waits
+  until that replica leads again, and cannot finish if that replica is lost.
+  A source's relation set must
   fit one
   40 KiB plan intent (24 KiB for three relations); a wider source is refused
   before admission. A split waits at its seal step while the source holds an

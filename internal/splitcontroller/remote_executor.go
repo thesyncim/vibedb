@@ -25,6 +25,9 @@ const MaxRemoteStepPayloadBytes = 256 << 10
 // for one already-reconciled action. It must not rebuild or reinterpret request.
 type ShardControlRouter interface {
 	ExecuteShardControl(context.Context, Action, shardcontrol.Request) (shardcontrol.Response, error)
+	// RouteShardControl performs every check ExecuteShardControl performs
+	// before I/O and sends nothing.
+	RouteShardControl(context.Context, Action, shardcontrol.Request) error
 }
 
 type remoteStepPayload struct {
@@ -63,13 +66,20 @@ func ExecuteRemoteReplicatedStep(
 	ctx context.Context,
 	journal ReplicatedOperationJournal,
 	plan *Plan,
-	observed Observation,
+	view SourceView,
 	router ShardControlRouter,
-) (Action, error) {
+) (Decision, error) {
 	if router == nil {
-		return Action{}, ErrRemoteExecution
+		return Decision{}, ErrRemoteExecution
 	}
-	return ExecuteReplicatedStep(ctx, journal, plan, observed,
+	observed := view.Observed
+	return ExecuteReplicatedStep(ctx, journal, plan, view,
+		func(ctx context.Context, action Action) error {
+			if action.Kind == ActionComplete {
+				return nil
+			}
+			return routeRemoteActionWave(ctx, plan, observed, action, router, false)
+		},
 		func(ctx context.Context, operation OperationID, action Action) error {
 			if action.Kind == ActionComplete {
 				return nil

@@ -15,6 +15,9 @@ type gatewayControllerMetrics struct {
 	moveDurationNS, moveDurationMaxNS                                         atomic.Uint64
 	splitPasses, splitDiscovered, splitTriggered, splitCompleted, splitFaults atomic.Uint64
 	splitDurationNS, splitDurationMaxNS                                       atomic.Uint64
+	// splitBarriers counts, by reason, the split operations a pass left
+	// waiting instead of acting.
+	splitBarriers [splitcontroller.BarrierReasonCount]atomic.Uint64
 	// hotUnsplittableSources is a gauge of hot-shard sources whose latest
 	// window was an unsplittable hot bucket; hotUnsplittableWindows counts
 	// such windows. Neither carries per-key labels.
@@ -26,6 +29,7 @@ type gatewayControllerMetricsSnapshot struct {
 	MoveDurationNS, MoveDurationMaxNS                                         uint64
 	SplitPasses, SplitDiscovered, SplitTriggered, SplitCompleted, SplitFaults uint64
 	SplitDurationNS, SplitDurationMaxNS                                       uint64
+	SplitBarriers                                                             [splitcontroller.BarrierReasonCount]uint64
 	HotUnsplittableSources, HotUnsplittableWindows                            uint64
 }
 
@@ -64,6 +68,9 @@ func (metrics *gatewayControllerMetrics) observeSplit(pass splitcontroller.Contr
 	metrics.splitDiscovered.Add(uint64(pass.Discovered))
 	metrics.splitTriggered.Add(uint64(pass.Triggered))
 	metrics.splitCompleted.Add(uint64(pass.Completed))
+	for reason, count := range pass.Barriers {
+		metrics.splitBarriers[reason].Add(uint64(count))
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		metrics.splitFaults.Add(1)
 	}
@@ -78,8 +85,12 @@ func (metrics *gatewayControllerMetrics) Snapshot() gatewayControllerMetricsSnap
 	if metrics == nil {
 		return gatewayControllerMetricsSnapshot{}
 	}
-	return gatewayControllerMetricsSnapshot{MovePasses: metrics.movePasses.Load(), MoveDiscovered: metrics.moveDiscovered.Load(), MoveAdvanced: metrics.moveAdvanced.Load(), MoveCompleted: metrics.moveCompleted.Load(), MoveFaults: metrics.moveFaults.Load(), MoveDurationNS: metrics.moveDurationNS.Load(), MoveDurationMaxNS: metrics.moveDurationMaxNS.Load(), SplitPasses: metrics.splitPasses.Load(), SplitDiscovered: metrics.splitDiscovered.Load(), SplitTriggered: metrics.splitTriggered.Load(), SplitCompleted: metrics.splitCompleted.Load(), SplitFaults: metrics.splitFaults.Load(), SplitDurationNS: metrics.splitDurationNS.Load(), SplitDurationMaxNS: metrics.splitDurationMaxNS.Load(),
+	snapshot := gatewayControllerMetricsSnapshot{MovePasses: metrics.movePasses.Load(), MoveDiscovered: metrics.moveDiscovered.Load(), MoveAdvanced: metrics.moveAdvanced.Load(), MoveCompleted: metrics.moveCompleted.Load(), MoveFaults: metrics.moveFaults.Load(), MoveDurationNS: metrics.moveDurationNS.Load(), MoveDurationMaxNS: metrics.moveDurationMaxNS.Load(), SplitPasses: metrics.splitPasses.Load(), SplitDiscovered: metrics.splitDiscovered.Load(), SplitTriggered: metrics.splitTriggered.Load(), SplitCompleted: metrics.splitCompleted.Load(), SplitFaults: metrics.splitFaults.Load(), SplitDurationNS: metrics.splitDurationNS.Load(), SplitDurationMaxNS: metrics.splitDurationMaxNS.Load(),
 		HotUnsplittableSources: metrics.hotUnsplittableSources.Load(), HotUnsplittableWindows: metrics.hotUnsplittableWindows.Load()}
+	for reason := range snapshot.SplitBarriers {
+		snapshot.SplitBarriers[reason] = metrics.splitBarriers[reason].Load()
+	}
+	return snapshot
 }
 
 // observeHotShardUnsplittable publishes one controller's unsplittable state.

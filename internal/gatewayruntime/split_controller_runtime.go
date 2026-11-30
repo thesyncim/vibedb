@@ -233,6 +233,9 @@ func runServingSplitControllerLoop(
 			logf("gateway: split controller attempted %d/%d operation(s), progressed %d, completed %d",
 				pass.Triggered, pass.Discovered, pass.Progressed, pass.Completed)
 		}
+		for _, barrier := range pass.Waiting {
+			logf("gateway: split controller: %v", barrier)
+		}
 		// A successful pass durably advances at most one step per operation. Run
 		// the next bounded step immediately while there is proven progress; the
 		// configured interval is the idle/error retry cadence, not an artificial

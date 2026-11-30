@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -20,11 +21,12 @@ type ControllerCatalog interface {
 	Read(context.Context) (*gateway.Snapshot, error)
 }
 
-// PlanObserver returns one coherent cut from the local durable split, SQL,
-// WAL, runtime, and catalog-drain authorities. It receives the plan decoded
-// from RF3; controller correctness never depends on remembered process state.
+// PlanObserver returns one coherent cut from the durable split, SQL, WAL,
+// runtime, and catalog-drain authorities. It receives the plan decoded from
+// RF3 and the row's phase, which selects the source member whose cut carries
+// the evidence that phase implies; it retains no process state.
 type PlanObserver interface {
-	ObservePlan(context.Context, *Plan) (Observation, error)
+	ObservePlan(context.Context, *Plan, SplitPhase) (SourceView, error)
 }
 
 type reconcileTriggerPayload struct {
@@ -80,42 +82,51 @@ type ControllerService struct {
 }
 
 // ExecuteReplicatedOperation reconstructs and advances one operation directly
-// from catalog RF3. It owns no local progress record: ExecuteRemoteReplicatedStep
-// persists Running before the shard RPC and the next pass resumes after a
-// gateway crash or an outcome-unknown response.
+// from catalog RF3. It owns no local progress record. Its order is fixed: a
+// Complete row is deleted without admission; otherwise the plan is admitted,
+// an outcome-unknown wave is replayed exactly, and only then is the source
+// observed and the next step decided by Resume.
 func (service *ControllerService) ExecuteReplicatedOperation(
 	ctx context.Context,
 	operation [32]byte,
-) (Action, error) {
+) (Decision, error) {
 	if service == nil || ctx == nil || operation == ([32]byte{}) {
-		return Action{}, ErrControllerTrigger
+		return Decision{}, ErrControllerTrigger
 	}
 	record, err := service.catalog.ReadOperation(ctx, operation)
 	if err != nil {
-		return Action{}, errors.Join(err, ErrControllerTrigger)
+		return Decision{}, errors.Join(err, ErrControllerTrigger)
 	}
 	if record.ID != operation || !record.Valid() || record.Kind != gateway.ReplicatedOperationSplit {
-		return Action{}, ErrControllerTrigger
+		return Decision{}, ErrControllerTrigger
+	}
+	if record.State == gateway.ReplicatedOperationComplete {
+		// The catalog already certified completion; the runtimes may have
+		// collected the operation, so admission would be refused.
+		if err := settleReplicatedOperationDelete(ctx, service.catalog, record); err != nil {
+			return Decision{}, err
+		}
+		return Decision{Action: Action{Kind: ActionComplete}, Phase: PhaseComplete}, nil
 	}
 	catalog, err := service.catalog.Read(ctx)
 	if err != nil {
-		return Action{}, err
+		return Decision{}, err
 	}
 	plan, err := OpenPlanIntent(record.Intent, catalog)
 	if err != nil || [32]byte(plan.OperationID()) != operation ||
 		record.IntentDigest != sha256.Sum256(record.Intent) {
-		return Action{}, errors.Join(err, ErrControllerTrigger)
+		return Decision{}, errors.Join(err, ErrControllerTrigger)
 	}
 	if err := service.prepareCommittedPlan(ctx, record, plan, catalog); err != nil {
-		return Action{}, err
+		return Decision{}, err
 	}
 	if service.admission != nil {
 		admission, admissionErr := NewPlanAdmission(catalog, plan)
 		if admissionErr != nil {
-			return Action{}, admissionErr
+			return Decision{}, admissionErr
 		}
 		if admissionErr = service.admission.AdmitPlan(ctx, catalog, plan, admission); admissionErr != nil {
-			return Action{}, admissionErr
+			return Decision{}, admissionErr
 		}
 	}
 	if len(record.Execution) != 0 && !record.ExecutionSettled {
@@ -124,20 +135,34 @@ func (service *ControllerService) ExecuteReplicatedOperation(
 		// the catalog already owns every byte and target of this pending wave.
 		action, err := pendingRemoteAction(record)
 		if err != nil {
-			return Action{}, err
+			return Decision{}, err
 		}
-		return action, executeRemoteActionWave(ctx, service.catalog, plan, Observation{}, action, service.router, service.gateway != nil)
+		phase := SplitRowPhase(record)
+		replayErr := executeRemoteActionWave(ctx, service.catalog, plan, Observation{}, action, service.router, service.gateway != nil)
+		if replayErr == nil {
+			return Decision{Action: action, Phase: phase}, nil
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			return Decision{}, errors.Join(replayErr, cause)
+		}
+		current, err := service.catalog.ReadOperation(ctx, operation)
+		if err != nil {
+			return Decision{}, errors.Join(replayErr, err)
+		}
+		decision := Decision{Phase: phase, Barrier: BarrierPendingWave,
+			Cause: fmt.Errorf("replay action %d child %d: %w", action.Kind, action.Child, replayErr)}
+		return decision, recordSplitBarrier(ctx, service.catalog, current, BarrierPendingWave)
 	}
-	observed, err := service.observer.ObservePlan(ctx, plan)
+	view, err := service.observer.ObservePlan(ctx, plan, SplitRowPhase(record))
 	if err != nil {
-		return Action{}, err
+		return Decision{}, err
 	}
 	if service.gateway != nil {
 		return ExecuteCoordinatedReplicatedStep(
-			ctx, service.catalog, plan, observed, service.router, service.gateway,
+			ctx, service.catalog, plan, view, service.router, service.gateway,
 		)
 	}
-	return ExecuteRemoteReplicatedStep(ctx, service.catalog, plan, observed, service.router)
+	return ExecuteRemoteReplicatedStep(ctx, service.catalog, plan, view, service.router)
 }
 
 func NewServingControllerService(
@@ -192,10 +217,11 @@ func (service *ControllerService) ExecuteAction(
 		record.IntentDigest != payload.IntentDigest {
 		return shardcontrol.Response{}, errors.Join(err, ErrControllerTrigger)
 	}
-	action, err := service.ExecuteReplicatedOperation(ctx, request.Operation)
+	decision, err := service.ExecuteReplicatedOperation(ctx, request.Operation)
 	if err != nil {
 		return shardcontrol.Response{}, err
 	}
+	action := decision.Action
 	result := reconcileTriggerResult{
 		Action: uint8(action.Kind), Child: action.Child, Revision: payload.Revision,
 	}

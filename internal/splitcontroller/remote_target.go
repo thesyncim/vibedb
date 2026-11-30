@@ -358,11 +358,11 @@ func (runtime *ShardActionRuntimeDispatcher) ObserveSplit(
 	if !ok {
 		return nil, Observation{}, ErrRemoteExecution
 	}
-	observed, err := grant.Observer.ObservePlan(ctx, grant.Plan)
+	view, err := grant.Observer.ObservePlan(ctx, grant.Plan, PhasePreparation)
 	if err != nil {
 		return nil, Observation{}, err
 	}
-	return grant.Plan, observed, nil
+	return grant.Plan, view.Observed, nil
 }
 
 func (runtime *ShardActionRuntimeDispatcher) ExecuteSplitAction(

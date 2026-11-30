@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"go.etcd.io/raft/v3"
 )
 
 var ErrPlanObservation = errors.New("splitcontroller: invalid coherent plan observation")
@@ -78,7 +79,8 @@ type ChildPlanObservation struct {
 // must use authenticated bounded streams and must not synthesize observations
 // from cached gateway routing state.
 type AuthenticatedPlanObservationClient interface {
-	ObserveSplitSource(context.Context, PlanObservationRequest) (SourcePlanObservation, error)
+	// ObserveSplitSource returns the cut of every source member that answered.
+	ObserveSplitSource(context.Context, PlanObservationRequest) ([]SourcePlanObservation, error)
 	ObserveSplitChild(context.Context, PlanObservationRequest) (ChildPlanObservation, error)
 }
 
@@ -112,10 +114,11 @@ type CoherentPlanObserverOptions struct {
 	MaxAttempts   int
 }
 
-// CoherentPlanObserver reconstructs every decision from durable authorities.
-// It retains no progress or lease state, so a replacement process can resume
-// immediately. One attempt issues at most MaxSplitChildren authenticated reads
-// and one drain proof, with caller-configured concurrency and retry bounds.
+// CoherentPlanObserver reads every input of a decision from durable
+// authorities. It retains no progress or lease state, so a replacement process
+// can resume immediately. One attempt reads every source member, at most
+// MaxSplitChildren child groups and one drain proof, with caller-configured
+// concurrency and retry bounds. It does not decide: Resume does.
 type CoherentPlanObserver struct {
 	catalog      ControllerCatalog
 	observations AuthenticatedPlanObservationClient
@@ -138,46 +141,54 @@ func NewCoherentPlanObserver(options CoherentPlanObserverOptions) (*CoherentPlan
 }
 
 func (observer *CoherentPlanObserver) ObservePlan(
-	ctx context.Context, plan *Plan,
-) (Observation, error) {
+	ctx context.Context, plan *Plan, phase SplitPhase,
+) (SourceView, error) {
 	if observer == nil || ctx == nil || plan == nil {
-		return Observation{}, ErrPlanObservation
+		return SourceView{}, ErrPlanObservation
 	}
 	var last error
 	for attempt := 0; attempt < observer.attempts; attempt++ {
-		observed, retry, err := observer.observeAttempt(ctx, plan)
+		view, retry, err := observer.observeAttempt(ctx, plan, phase)
 		if err == nil {
-			return observed, nil
+			return view, nil
 		}
 		last = errors.Join(last, err)
 		if !retry || ctx.Err() != nil {
 			break
 		}
 	}
-	return Observation{}, errors.Join(ErrPlanObservation, last, ctx.Err())
+	return SourceView{}, errors.Join(ErrPlanObservation, last, ctx.Err())
 }
 
 func (observer *CoherentPlanObserver) observeAttempt(
-	ctx context.Context, plan *Plan,
-) (Observation, bool, error) {
+	ctx context.Context, plan *Plan, phase SplitPhase,
+) (SourceView, bool, error) {
+	observed, member, leader, retry, err := observer.observeCut(ctx, plan, phase)
+	return SourceView{Observed: observed, Member: member, Leader: leader}, retry, err
+}
+
+func (observer *CoherentPlanObserver) observeCut(
+	ctx context.Context, plan *Plan, phase SplitPhase,
+) (Observation, uint64, uint64, bool, error) {
+	var member, leader uint64
 	catalog, err := observer.catalog.Read(ctx)
 	if err != nil || catalog == nil {
-		return Observation{}, false, err
+		return Observation{}, 0, 0, false, err
 	}
 	if _, err = plan.catalogStage(catalog); err != nil {
-		return Observation{}, false, fmt.Errorf("catalog stage generation=%d source=%d target=%d: %w", catalog.Generation(), plan.current, plan.next, err)
+		return Observation{}, 0, 0, false, fmt.Errorf("catalog stage generation=%d source=%d target=%d: %w", catalog.Generation(), plan.current, plan.next, err)
 	}
 	catalogDigest, err := gateway.CatalogSnapshotDigest(catalog)
 	if err != nil {
-		return Observation{}, false, err
+		return Observation{}, 0, 0, false, err
 	}
 	requests, sourceIndex, err := plan.observationRequests(catalog, catalogDigest)
 	if err != nil {
-		return Observation{}, false, err
+		return Observation{}, 0, 0, false, err
 	}
 
 	type result struct {
-		source SourcePlanObservation
+		source []SourcePlanObservation
 		child  ChildPlanObservation
 		err    error
 	}
@@ -210,13 +221,17 @@ func (observer *CoherentPlanObserver) observeAttempt(
 	observed := Observation{Catalog: catalog}
 	for index := range results {
 		if results[index].err != nil {
-			return Observation{}, false, fmt.Errorf("observation member group %d (source=%d): %w", index, sourceIndex, results[index].err)
+			return Observation{}, 0, 0, false, fmt.Errorf("observation member group %d (source=%d): %w", index, sourceIndex, results[index].err)
 		}
 		request := requests[index]
 		if index == sourceIndex {
-			cut := results[index].source
+			cut, chosen, leaderMember, ok := selectSourceCut(plan, results[index].source, phase)
+			if !ok {
+				return Observation{}, 0, 0, false, fmt.Errorf("%w: no source member answered", ErrPlanObservation)
+			}
+			member, leader = chosen, leaderMember
 			if cut.RequestDigest != request.RequestDigest {
-				return Observation{}, false, fmt.Errorf("%w: source cut answers another request", ErrPlanObservation)
+				return Observation{}, 0, 0, false, fmt.Errorf("%w: source cut answers another request", ErrPlanObservation)
 			}
 			observed.SourceState, observed.SourceStatus = cut.State, cut.Status
 			if cut.Serving.Identity != (raftmember.RuntimeIdentity{}) {
@@ -231,7 +246,7 @@ func (observer *CoherentPlanObserver) observeAttempt(
 		}
 		cut := results[index].child
 		if cut.RequestDigest != request.RequestDigest || request.Child >= autosplit.MaxSplitChildren {
-			return Observation{}, false, fmt.Errorf("%w: child cut answers another request", ErrPlanObservation)
+			return Observation{}, 0, 0, false, fmt.Errorf("%w: child cut answers another request", ErrPlanObservation)
 		}
 		if cut.Stage != nil {
 			copy := *cut.Stage
@@ -244,45 +259,118 @@ func (observer *CoherentPlanObserver) observeAttempt(
 
 	after, err := observer.catalog.Read(ctx)
 	if err != nil || after == nil {
-		return Observation{}, false, err
+		return Observation{}, 0, 0, false, err
 	}
 	afterDigest, err := gateway.CatalogSnapshotDigest(after)
 	if err != nil {
-		return Observation{}, false, err
+		return Observation{}, 0, 0, false, err
 	}
 	if after.Generation() != catalog.Generation() || afterDigest != catalogDigest {
-		return Observation{}, true, fmt.Errorf("%w: catalog moved during observation", ErrPlanObservation)
+		return Observation{}, 0, 0, true, fmt.Errorf("%w: catalog moved during observation", ErrPlanObservation)
 	}
 	if after.Generation() == plan.next {
 		drainRequest := planCatalogDrainRequest(plan, catalogDigest)
 		proof, proofErr := observer.drain.ObservePlanCatalogDrain(ctx, drainRequest)
 		if proofErr != nil {
-			return Observation{}, false, proofErr
+			return Observation{}, 0, 0, false, proofErr
 		}
 		if proof.RequestDigest != drainRequest.RequestDigest {
-			return Observation{}, false, fmt.Errorf("%w: drain proof answers another request", ErrPlanObservation)
+			return Observation{}, 0, 0, false, fmt.Errorf("%w: drain proof answers another request", ErrPlanObservation)
 		}
 		request := clusterPlanCatalogDrainRequest(drainRequest)
 		if !proof.Certificate.ValidFor(request) {
-			return Observation{}, false, fmt.Errorf("%w: drain certificate invalid for request", ErrPlanObservation)
+			return Observation{}, 0, 0, false, fmt.Errorf("%w: drain certificate invalid for request", ErrPlanObservation)
 		}
 		observed.OlderCatalogDrained = true
 		observed.CatalogDrainCertificate = proof.Certificate
 		if observed.Certificate == nil {
-			return Observation{}, false, fmt.Errorf("%w: published catalog without source cutover certificate", ErrPlanObservation)
+			return Observation{}, 0, 0, false, fmt.Errorf("%w: published catalog without source cutover certificate", ErrPlanObservation)
 		}
 		pruneCertificate, certificateErr := deriveRetainedPruneCertificate(
 			plan, catalog, *observed.Certificate, proof.Certificate,
 		)
 		if certificateErr != nil {
-			return Observation{}, false, errors.Join(ErrPlanObservation, certificateErr)
+			return Observation{}, 0, 0, false, errors.Join(ErrPlanObservation, certificateErr)
 		}
 		observed.RetainedPruneCertificate = pruneCertificate
 	}
-	if _, err = Reconcile(plan, observed); err != nil {
-		return Observation{}, false, fmt.Errorf("reconcile source applied=%d capture=%d artifacts=%t tail=%t certificate=%t: %w", observed.SourceState.Applied, observed.CaptureHead, observed.Artifacts != nil, observed.Tail != nil, observed.Certificate != nil, err)
+	return observed, member, leader, false, nil
+}
+
+// selectSourceCut chooses the source member cut a decision reads. Through
+// the capture phase it is the leader's, as the capture starts there. Past it,
+// the source evidence lives only on the members that executed the source
+// actions, so the leader's cut is used only when it carries the evidence the
+// row's phase implies; otherwise the cut with the most evidence that does.
+// When no cut carries it, the leader's (or the first) cut is returned and
+// Resume finds it behind the cursor.
+func selectSourceCut(
+	plan *Plan, cuts []SourcePlanObservation, phase SplitPhase,
+) (SourcePlanObservation, uint64, uint64, bool) {
+	if len(cuts) == 0 {
+		return SourcePlanObservation{}, 0, 0, false
 	}
-	return observed, false, nil
+	leaderIndex := -1
+	for index := range cuts {
+		status := sourceCutStatus(cuts[index])
+		if status.MemberID != 0 && status.MemberID == status.LeaderID && status.RaftState == raft.StateLeader {
+			leaderIndex = index
+			break
+		}
+	}
+	var leader uint64
+	if leaderIndex >= 0 {
+		leader = sourceCutStatus(cuts[leaderIndex]).MemberID
+	}
+	chosen := leaderIndex
+	if phase > PhaseCapture {
+		implied := impliedEvidence(phase)
+		carries := func(index int) bool {
+			return implied&^sourceCutEvidence(cuts[index]) == 0
+		}
+		if chosen < 0 || !carries(chosen) {
+			best := -1
+			for index := range cuts {
+				if carries(index) && (best < 0 ||
+					evidenceRank(sourceCutEvidence(cuts[index])) > evidenceRank(sourceCutEvidence(cuts[best]))) {
+					best = index
+				}
+			}
+			if best >= 0 {
+				chosen = best
+			}
+		}
+	}
+	if chosen < 0 {
+		chosen = 0
+	}
+	return cuts[chosen], sourceCutStatus(cuts[chosen]).MemberID, leader, true
+}
+
+func sourceCutStatus(cut SourcePlanObservation) raftmember.RuntimeStatus {
+	if cut.Serving.Identity != (raftmember.RuntimeIdentity{}) {
+		return cut.Serving.Status
+	}
+	return cut.Status
+}
+
+func sourceCutEvidence(cut SourcePlanObservation) sourceEvidence {
+	return observationEvidence(Observation{
+		CaptureHead: cut.CaptureHead, Artifacts: cut.Artifacts, Tail: cut.Tail,
+		Certificate: cut.Certificate, Prune: cut.Prune,
+	})
+}
+
+// evidenceRank orders evidence by how far the source actions that produce it
+// progress.
+func evidenceRank(evidence sourceEvidence) int {
+	rank := 0
+	for bit := evidenceCapture; bit <= evidencePrune; bit <<= 1 {
+		if evidence&bit != 0 {
+			rank++
+		}
+	}
+	return rank
 }
 
 func cloneObservationPointer[T any](value *T) *T {

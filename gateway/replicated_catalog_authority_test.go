@@ -2393,7 +2393,7 @@ func TestReplicatedOperationCrashResumeCASAndTerminalGC(t *testing.T) {
 	record := testReplicatedOperation(ReplicatedOperationRecord{
 		ID: [32]byte{9}, Kind: ReplicatedOperationSplit,
 		State: ReplicatedOperationPlanned, Revision: 1, CatalogGeneration: 5,
-		Cursor: [8]uint64{1, 2, 3}, Proof: [32]byte{7},
+		Cursor: [8]uint64{1, 2, 3, 1}, Proof: [32]byte{7},
 	})
 	if err := authority.SubmitOperation(context.Background(), record); err != nil {
 		t.Fatal(err)
@@ -2434,7 +2434,7 @@ func TestReplicatedMoveAbandonmentAtomicallyReplacesIntentOnlyAtCancellation(t *
 	record := testReplicatedOperation(ReplicatedOperationRecord{
 		ID: [32]byte{0x19}, Kind: ReplicatedOperationMove,
 		State: ReplicatedOperationPlanned, Revision: 1, CatalogGeneration: 12,
-		Cursor: [8]uint64{1}, Proof: [32]byte{7},
+		Cursor: [8]uint64{1, 0, 0, 1}, Proof: [32]byte{7},
 	})
 	if err := authority.SubmitOperation(context.Background(), record); err != nil {
 		t.Fatal(err)
@@ -2465,7 +2465,7 @@ func TestReplicatedOperationSubmissionPublishesBoundedSortedDirectoryAtomically(
 	second := testReplicatedOperation(ReplicatedOperationRecord{
 		ID: [32]byte{9}, Kind: ReplicatedOperationSplit,
 		State: ReplicatedOperationPlanned, Revision: 1, CatalogGeneration: 5,
-		Cursor: [8]uint64{1}, Proof: [32]byte{7},
+		Cursor: [8]uint64{1, 0, 0, 1}, Proof: [32]byte{7},
 	})
 	first := second
 	first.ID = [32]byte{3}
@@ -2502,7 +2502,7 @@ func TestReplicatedOperationUnknownPublishAndDeleteSettleExactCommand(t *testing
 	record := testReplicatedOperation(ReplicatedOperationRecord{
 		ID: [32]byte{0x31}, Kind: ReplicatedOperationSplit,
 		State: ReplicatedOperationPlanned, Revision: 1, CatalogGeneration: 5,
-		Cursor: [8]uint64{1}, Proof: [32]byte{0x41},
+		Cursor: [8]uint64{1, 0, 0, 1}, Proof: [32]byte{0x41},
 	})
 	client.unknownNext = true
 	err := authority.SubmitOperation(context.Background(), record)

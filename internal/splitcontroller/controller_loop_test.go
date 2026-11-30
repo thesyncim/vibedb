@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/shardcontrol"
 )
@@ -68,7 +69,7 @@ func newControllerLoopFixture(t testing.TB, plan *Plan, snapshot *gateway.Snapsh
 	t.Helper()
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
-	observed := Observation{Catalog: snapshot, SourceState: state, SourceNode: rafttransport.NodeID{1}}
+	observed := Observation{Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
 	action, err := Reconcile(plan, observed)
 	if err != nil {
 		t.Fatal(err)
@@ -81,8 +82,8 @@ func newControllerLoopFixture(t testing.TB, plan *Plan, snapshot *gateway.Snapsh
 	record := gateway.ReplicatedOperationRecord{
 		ID: operation, Kind: gateway.ReplicatedOperationSplit,
 		State: gateway.ReplicatedOperationPlanned, Revision: 1,
-		CatalogGeneration: snapshot.Generation(), Cursor: replicatedActionCursor(action),
-		Proof:        replicatedActionProof(operation, replicatedActionCursor(action)),
+		CatalogGeneration: snapshot.Generation(), Cursor: testOperationCursor(action),
+		Proof:        operationProof(operation, testOperationCursor(action)),
 		IntentDigest: sha256.Sum256(intent), Intent: intent,
 	}
 	journal := &memoryReplicatedOperationJournal{record: record, present: true}
@@ -100,44 +101,54 @@ func (noOpGatewayAwaitExecutor) ExecuteGatewaySplitAction(
 	return nil
 }
 
-func TestDirectControllerPassDoesNotMistakeRepeatedAwaitForProgress(t *testing.T) {
+func TestBarrierWritesOnlyReasonAndIsNotProgress(t *testing.T) {
 	_, catalog, observer, router, _ := newDirectControllerLoopFixture(t)
-	plan, err := OpenPlanIntent(catalog.record.Intent, catalog.catalog)
-	if err != nil {
-		t.Fatal(err)
-	}
-	action, err := Reconcile(plan, observer.observed)
-	if err != nil || action.Kind != ActionAwaitSourceLeader {
-		t.Fatalf("initial action=%+v err=%v, want a pure source-leader wait", action, err)
-	}
 	controller, err := NewControllerService(catalog, observer, router)
 	if err != nil {
 		t.Fatal(err)
 	}
 	controller.gateway = noOpGatewayAwaitExecutor{}
+	// Bind the first action while the source has a leader.
+	if _, err = RunDirectControllerPass(t.Context(), catalog, controller); err != nil ||
+		catalog.record.State != gateway.ReplicatedOperationRunning || router.calls != 1 {
+		t.Fatalf("bind record=%+v router=%d err=%v", catalog.record, router.calls, err)
+	}
+	bound := catalog.record
+	// The leader is lost: StartCapture needs it, so the pass waits.
+	observer.observed.SourceStatus = raftmember.RuntimeStatus{}
+	published := len(catalog.published)
 
 	first, err := RunDirectControllerPass(t.Context(), catalog, controller)
-	if err != nil || first.Discovered != 1 || first.Triggered != 1 || first.Progressed != 1 || router.calls != 0 {
-		t.Fatalf("first pass=%+v router_calls=%d err=%v", first, router.calls, err)
+	if err != nil || first.Discovered != 1 || first.Triggered != 0 || first.Progressed != 0 ||
+		first.Barriers[BarrierSourceLeaderUnknown] != 1 || len(first.Waiting) != 1 ||
+		first.Waiting[0].Reason != BarrierSourceLeaderUnknown || router.calls != 1 {
+		t.Fatalf("first barrier pass=%+v router=%d err=%v", first, router.calls, err)
 	}
-	if catalog.record.State != gateway.ReplicatedOperationRunning {
-		t.Fatalf("first await did not bind a running cursor: %+v", catalog.record)
+	if len(catalog.published) != published+1 {
+		t.Fatalf("barrier published %d rows, want 1", len(catalog.published)-published)
 	}
-	beforeRetry := catalog.record
+	want := bound
+	want.Revision++
+	want.Cursor[gateway.SplitCursorBarrier] = uint64(BarrierSourceLeaderUnknown)
+	if !catalog.record.Equal(want) {
+		t.Fatalf("barrier changed more than its reason slot:\nbefore=%+v\nafter=%+v", bound, catalog.record)
+	}
 
 	second, err := RunDirectControllerPass(t.Context(), catalog, controller)
-	if err != nil || second.Discovered != 1 || second.Triggered != 1 || second.Progressed != 0 || router.calls != 0 {
-		t.Fatalf("second pass=%+v router_calls=%d err=%v", second, router.calls, err)
+	if err != nil || second.Triggered != 0 || second.Progressed != 0 ||
+		second.Barriers[BarrierSourceLeaderUnknown] != 1 || router.calls != 1 ||
+		len(catalog.published) != published+1 || !catalog.record.Equal(want) {
+		t.Fatalf("repeated barrier pass=%+v router=%d published=%d err=%v",
+			second, router.calls, len(catalog.published)-published, err)
 	}
-	if !catalog.record.Equal(beforeRetry) {
-		t.Fatalf("repeated await changed the durable operation: before=%+v after=%+v",
-			beforeRetry, catalog.record)
-	}
-	// Triggered retains its attempt-count meaning; only the validated read-back
-	// distinguishes the repeated pure wait from the first durable transition.
-	if second.Triggered == 0 || catalog.record.Revision != beforeRetry.Revision {
-		t.Fatalf("repeated wait attempt/progress mismatch: pass=%+v record_revision=%d",
-			second, catalog.record.Revision)
+
+	// Leadership returns: the same action clears the reason and keeps its
+	// settled wave, so nothing is resent.
+	observer.observed.SourceStatus = testLeaderStatus(observer.observed.SourceState)
+	resumed, err := RunDirectControllerPass(t.Context(), catalog, controller)
+	if err != nil || resumed.Triggered != 1 || resumed.Barriers != ([BarrierReasonCount]uint16{}) ||
+		catalog.record.Cursor != bound.Cursor || router.calls != 1 {
+		t.Fatalf("resumed pass=%+v record=%+v router=%d err=%v", resumed, catalog.record, router.calls, err)
 	}
 }
 
