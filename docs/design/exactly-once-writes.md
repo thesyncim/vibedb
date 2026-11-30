@@ -13,6 +13,7 @@ identity and canonical bytes until settled.
 | --- | --- | --- |
 | Terminal committed / aborted | Final outcome retained under request ID | Use result; ACK (coordinated lane) to allow GC |
 | Pre-admission refusal (`ErrDurableSQLNotAdmitted`) | Never reached a Raft log | Safe to re-plan under a newer catalog / new ID |
+| Ledger capacity refusal (`ErrDurableSQLAdmissionBackpressure`, SQLSTATE `53000`) | Create was refused by the ledger byte budget; no request head exists | Retry later; nothing was admitted |
 | Outcome unknown (disconnect, timeout, leader change) | May have committed | Re-drive the **exact same** identity and bytes |
 | Deterministic abort (guard/intent conflict) | Durably rejected by state machine | Start a new attempt with a new identity if retrying |
 
@@ -64,6 +65,19 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   wall-clock dependency); takeover requires catalog progress strictly past the
   prior lease fence.
 
+### Stalled requests
+
+A request whose drive cannot advance returns `ErrDurableRequestUnresolved` joined with
+the sentinel that names why. Only a retained identity, revision, or byte-CAS
+conflict (ledger result 13) is `ErrDurableRequestConflict`; ledger results 14,
+15, and 16 are `ErrDurableRequestCapacity`, `ErrDurableRequestLedgerNotFound`,
+and `ErrDurableRequestStaleHome`, and a mismatched manifest descriptor, staged
+payload, or target route, a participant refusal, an unavailable pin session, or
+a pin held by another controller each have their own sentinel. Every one of
+them makes the drive re-read the head and resume only proven progress. The
+reasons are counted in `vibedb_durable_request_stalls_total`
+([observability](../operations/observability.md#durable-request-stall-reasons)).
+
 ## PostgreSQL autocommit writes
 
 Because the PostgreSQL wire protocol has no client idempotency key, the
@@ -85,6 +99,6 @@ client idempotency.
 ## Source map
 
 - Ledger & apply: [internal/requestledger/types.go](../../internal/requestledger/types.go), [internal/replicatedstate/request_ledger_apply.go](../../internal/replicatedstate/request_ledger_apply.go)
-- Service, gates & pins: [gateway/replicated_request_service.go](../../gateway/replicated_request_service.go), [internal/routegate/machine.go](../../internal/routegate/machine.go), [internal/executionpin/transition.go](../../internal/executionpin/transition.go)
+- Service, gates & pins: [gateway/replicated_request_service.go](../../gateway/replicated_request_service.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [internal/routegate/machine.go](../../internal/routegate/machine.go), [internal/executionpin/transition.go](../../internal/executionpin/transition.go)
 - Direct lane & pgwire outbox: [gateway/replicated_direct_mutation.go](../../gateway/replicated_direct_mutation.go), [internal/gatewayruntime/pgwire_write.go](../../internal/gatewayruntime/pgwire_write.go)
 - Chaos gates: [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml), [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml)

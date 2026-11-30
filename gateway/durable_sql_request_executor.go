@@ -27,6 +27,20 @@ var ErrDurableSQLRequest = errors.New("gateway: durable RF3 SQL request is unava
 var ErrDurableSQLNotAdmitted = errors.New("gateway: SQL request was not admitted by this invocation")
 var ErrDurableSQLAborted = errors.New("gateway: durable SQL transaction aborted")
 
+// ErrDurableSQLAdmissionBackpressure is a definite refusal of the fused ledger
+// Create because the request ledger's byte budget is full. Admission was
+// attempted and refused; no request state exists, so the client may retry the
+// statement. PostgreSQL clients see SQLSTATE 53000 (insufficient_resources).
+var ErrDurableSQLAdmissionBackpressure error = &durableSQLStateError{
+	message: "gateway: durable SQL request refused by request-ledger capacity; nothing was admitted, retry later",
+	state:   "53000",
+}
+
+type durableSQLStateError struct{ message, state string }
+
+func (err *durableSQLStateError) Error() string    { return err.message }
+func (err *durableSQLStateError) SQLState() string { return err.state }
+
 const durableSQLAbortDiagnosticEnvironment = "VIBEDB_RF3_DIAGNOSTIC_ABORT_REASON"
 const durableSQLAbortDiagnosticTableEnvironment = "VIBEDB_RF3_DIAGNOSTIC_ABORT_TABLE"
 
@@ -329,6 +343,10 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 	request := DurableRequest{Key: key, Program: program}
 	admitted = true // Even an unsuccessful Begin can have an unknown outcome.
 	begin, err := executor.requests.Begin(opctx, request)
+	if errors.Is(err, ErrDurableRequestCapacity) {
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
+			errors.Join(ErrDurableSQLAdmissionBackpressure, err))
+	}
 	if err != nil {
 		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w", err)
 	}

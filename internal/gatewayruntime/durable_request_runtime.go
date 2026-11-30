@@ -113,5 +113,10 @@ func newReplicatedDurableRuntime(
 	if err != nil {
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}
-	return newReplicatedDurableRequestService(issuers, sql)
+	service, err := newReplicatedDurableRequestService(issuers, sql)
+	if err != nil {
+		return nil, err
+	}
+	service.requests = requests
+	return service, nil
 }

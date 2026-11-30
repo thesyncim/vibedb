@@ -19,6 +19,8 @@ build, original directories, operation/request IDs, and logs.
 | Scaling response has blockers | In-flight moves, sessions, or readiness pending | Check [blocker table](scaling.md#read-blockers) |
 | Reads/writes stall after node loss | Group dropped below 2 reachable voters | Restore quorum ([node failure](node-failure.md)); never force membership |
 | Stale fence refusal | Catalog/route changed under request | Re-observe catalog and rebuild from original request |
+| `durable SQL request refused by request-ledger capacity` (SQLSTATE `53000`) | Request-ledger byte budget full; non-terminal requests hold their reservation | Retry later; check `vibedb_durable_request_stalls_total{reason="ledger_capacity"}` |
+| `durable request has no terminal proof` | A coordinated request stopped; the joined sentinel names why | Read the `reason` in `vibedb_durable_request_stalls_total` ([reasons](observability.md#durable-request-stall-reasons)); re-drive the same identity |
 | Admission / watermark errors | Frame, result, or `ResourceGuard` memory/disk cap hit | Check `/metrics`, [limits](../reference/limits.md), and release open handles |
 | Slow replica moves | Migration budget or foreground pressure throttle | Check `vibedb cluster status --json` (`budget` object) |
 

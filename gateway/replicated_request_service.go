@@ -48,6 +48,18 @@ type DurableRequestService struct {
 	runner   DurableRequestTypedRunner
 	pins     DurableRequestExecutionPinAuthority
 	acks     *DurableRequestAckCollector
+	// stalls counts Begin, ExecuteBegun and Replay calls that returned a
+	// classified stall, by reason.
+	stalls durableRequestStallCounters
+}
+
+// StallSnapshot returns the per-reason count of calls that stopped without a
+// terminal outcome.
+func (service *DurableRequestService) StallSnapshot() DurableRequestStallSnapshot {
+	if service == nil {
+		return DurableRequestStallSnapshot{}
+	}
+	return service.stalls.snapshot()
 }
 
 // DurableRequestBeginResult is the authoritative settlement of the fused
@@ -119,11 +131,16 @@ func (service *DurableRequestService) Execute(
 func (service *DurableRequestService) Begin(
 	ctx context.Context,
 	request DurableRequest,
-) (DurableRequestBeginResult, error) {
+) (_ DurableRequestBeginResult, err error) {
 	if service == nil || ctx == nil || !validDurableRequestLedgerKey(request.Key) ||
 		!validDurableRequestLogicalProgram(request.Program) {
 		return DurableRequestBeginResult{}, ErrDurableRequest
 	}
+	defer func() {
+		if err != nil {
+			service.stalls.observe(err)
+		}
+	}()
 	if !matchesDurableRequestProgramKey(request.Key, request.Program) {
 		return DurableRequestBeginResult{}, fmt.Errorf("gateway: logical program key mismatch: %w", ErrDurableRequestConflict)
 	}
@@ -155,7 +172,7 @@ func (service *DurableRequestService) ExecuteBegun(
 	ctx context.Context,
 	request DurableRequest,
 	begin DurableRequestBeginResult,
-) (DurableRequestOutcome, error) {
+) (_ DurableRequestOutcome, err error) {
 	if service == nil || ctx == nil || begin.Applied == 0 ||
 		begin.PlanningLeaseExpiryIndex == 0 ||
 		!begin.ProgramMatches ||
@@ -165,6 +182,11 @@ func (service *DurableRequestService) ExecuteBegun(
 		!matchesDurableRequestProgramKey(request.Key, request.Program) {
 		return DurableRequestOutcome{}, ErrDurableRequest
 	}
+	defer func() {
+		if err != nil {
+			service.stalls.observe(err)
+		}
+	}()
 	release, err := acquireDurableRequestStream(ctx)
 	if err != nil {
 		return DurableRequestOutcome{}, err
@@ -197,10 +219,15 @@ func (service *DurableRequestService) ExecuteBegun(
 func (service *DurableRequestService) Replay(
 	ctx context.Context,
 	key DurableRequestLedgerKey,
-) (DurableRequestOutcome, bool, error) {
+) (_ DurableRequestOutcome, _ bool, err error) {
 	if service == nil || ctx == nil || !validDurableRequestLedgerKey(key) {
 		return DurableRequestOutcome{}, false, ErrDurableRequest
 	}
+	defer func() {
+		if err != nil {
+			service.stalls.observe(err)
+		}
+	}()
 	home, err := service.home(key)
 	if err != nil {
 		return DurableRequestOutcome{}, false, err
@@ -406,9 +433,15 @@ func (service *DurableRequestService) create(
 			}
 			applyErr = errors.Join(materializeErr, ErrDurableRequestConflict)
 			minimum = result.Applied
+		} else if result.Ledger.ResultCode == replicatedstate.ResultRequestLedgerCapacity {
+			// The ledger checks an existing head before its byte budget, so a
+			// capacity refusal proves no head exists and nothing was written.
+			// It is a definite admission refusal, not an unknown outcome.
+			return requestledger.HeadRecord{}, 0, false, fmt.Errorf("%w: Create settlement code=%d phase=%d revision=%d",
+				ErrDurableRequestCapacity, result.Ledger.ResultCode, result.Ledger.Phase, result.Ledger.Revision)
 		} else {
 			applyErr = fmt.Errorf("%w: Create settlement code=%d phase=%d revision=%d",
-				ErrDurableRequestConflict, result.Ledger.ResultCode, result.Ledger.Phase, result.Ledger.Revision)
+				durableRequestLedgerRefusal(result.Ledger.ResultCode), result.Ledger.ResultCode, result.Ledger.Phase, result.Ledger.Revision)
 		}
 	}
 	head, ack, applied, readErr := service.openHead(ctx, home, key.RequestKey, minimum)
@@ -479,7 +512,7 @@ func (service *DurableRequestService) appendPlan(
 				if result.Ledger.ResultCode == replicatedstate.ResultApplied {
 					minimum = result.Applied
 				} else {
-					applyErr = ErrDurableRequestConflict
+					applyErr = durableRequestLedgerRefusal(result.Ledger.ResultCode)
 				}
 			}
 			next, ack, nextApplied, readErr := service.openHead(ctx, home, key.RequestKey, minimum)
@@ -511,7 +544,9 @@ func (service *DurableRequestService) drive(
 	for {
 		outcome, err := service.driveOnce(ctx, home, key, head, applied)
 		var advanced *durableRequestAdvancedError
-		if !errors.As(err, &advanced) && !errors.Is(err, ErrDurableRequestConflict) {
+		// An identity conflict and every classified stall re-read the head;
+		// only proven revision progress continues the drive.
+		if !errors.As(err, &advanced) && !durableRequestStalled(err) {
 			return outcome, err
 		}
 		minimumApplied, minimumRevision := applied, head.Revision

@@ -82,7 +82,7 @@ func (collector *DurableRequestAckCollector) AcknowledgeAndCollect(
 		minimum := applied
 		if applyErr == nil {
 			if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-				return DurableRequestAckResult{}, ErrDurableRequestConflict
+				return DurableRequestAckResult{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 			}
 			minimum = result.Applied
 		}
@@ -119,7 +119,7 @@ func (collector *DurableRequestAckCollector) AcknowledgeAndCollect(
 		minimum := applied
 		if applyErr == nil {
 			if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-				return DurableRequestAckResult{}, ErrDurableRequestConflict
+				return DurableRequestAckResult{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 			}
 			minimum = result.Applied
 		}

@@ -113,6 +113,10 @@ func (runtime *Runtime) runServe() {
 			},
 			Dist:       func() *gateway.DistributedMetrics { return runtime.distributedMetrics },
 			Controller: func() *gatewayControllerMetrics { return runtime.controllerMetrics },
+			DurableRequests: func() gateway.DurableRequestStallSnapshot {
+				service, _ := runtime.durable.(*replicatedDurableRequestService)
+				return service.stallSnapshot()
+			},
 		}
 		if runtime.config.TLSProfile != nil {
 			obsSrc.TLS = append(obsSrc.TLS, ObservedTLSProfile{Name: "gateway", Profile: runtime.config.TLSProfile})
