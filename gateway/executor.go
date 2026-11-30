@@ -370,11 +370,12 @@ func (e *Executor) queryWithProfileValidation(
 	defer cancel()
 	var args []any
 	var bindScratch *planBindScratch
-	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
-		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
-			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
+	if sc, ok := statementContextOf(opctx); ok && sc.isExclusive() {
+		ws := sc.ws
+		args, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf, err = queryRuntimeArgsRefInto(
+			q.Params, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf,
 		)
-		bindScratch = &sc.bindScratch
+		bindScratch = &ws.bindScratch
 	} else {
 		var argsBuf [8]any
 		var numBuf [8]query.Number
@@ -404,7 +405,7 @@ func (e *Executor) queryWithProfileValidation(
 		attemptContext := opctx
 		var nativeAttempt *replicatedSQLAttempt
 		if _, native := e.client.(*ReplicatedSQLTransport); native {
-			if sc, ok := opctx.(*statementContext); ok {
+			if sc, ok := statementContextOf(opctx); ok {
 				nativeAttempt = sc.setAttempt(snap, preparedParams >= 0)
 			} else {
 				nativeAttempt = &replicatedSQLAttempt{snapshot: snap, skipObservations: preparedParams >= 0}
@@ -644,11 +645,12 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 	defer cancel()
 	var args []any
 	var bindScratch *planBindScratch
-	if sc, ok := opctx.(*statementContext); ok && sc.isExclusive() {
-		args, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf, err = queryRuntimeArgsRefInto(
-			q.Params, sc.argsBuf, sc.numArgsBuf, sc.strArgsBuf,
+	if sc, ok := statementContextOf(opctx); ok && sc.isExclusive() {
+		ws := sc.ws
+		args, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf, err = queryRuntimeArgsRefInto(
+			q.Params, ws.argsBuf, ws.numArgsBuf, ws.strArgsBuf,
 		)
-		bindScratch = &sc.bindScratch
+		bindScratch = &ws.bindScratch
 	} else {
 		var argsBuf [8]any
 		var numBuf [8]query.Number
@@ -1314,8 +1316,11 @@ func tightenTimeout(ctx context.Context, d time.Duration) (context.Context, cont
 		// non-positive fence must report done even when the parent is live.
 		return context.WithTimeout(ctx, d)
 	}
-	if sc, ok := ctx.(*statementContext); ok {
-		return sc.pushDeadline(d)
+	switch c := ctx.(type) {
+	case *statementContext:
+		return c.pushAttempt(nil, d)
+	case *statementAttemptContext:
+		return c.stmt.pushAttempt(c, d)
 	}
 	if deadline, ok := ctx.Deadline(); ok && !deadline.After(time.Now().Add(d)) {
 		return ctx, noopCancel
