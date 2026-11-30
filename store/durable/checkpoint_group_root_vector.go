@@ -144,6 +144,49 @@ func OpenExactRootVectorCheckpoint(path string, memberCount int) (*ExactRootVect
 	return checkpoint, nil
 }
 
+// ReadExactRootVector returns the newest complete vector of an existing
+// exact-root sidecar without claiming its writer lock, so a process that owns
+// the sidecar through a live checkpoint group can still validate against it.
+// Publish writes each bank whole and selection is by checksum, so a read that
+// overlaps a publish selects the previous or the next complete vector.
+func ReadExactRootVector(path string) (RootVector, error) {
+	if path == "" || filepath.Base(path) == "." || filepath.Base(path) == ".." {
+		return RootVector{}, ErrExactRootVectorPath
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return RootVector{}, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return RootVector{}, err
+	}
+	entry, err := os.Lstat(path)
+	if err != nil {
+		return RootVector{}, err
+	}
+	if !info.Mode().IsRegular() || !entry.Mode().IsRegular() || !os.SameFile(info, entry) {
+		return RootVector{}, fmt.Errorf("%w: sidecar entry identity", storeio.ErrRootVectorCorrupt)
+	}
+	if info.Size() == 0 {
+		return RootVector{}, storeio.ErrRootVectorMissing
+	}
+	minimumBank, _ := storeio.RootVectorBankBytes(1)
+	maximumBank, _ := storeio.RootVectorBankBytes(storeio.RootVectorMaxMembers)
+	bankBytes := info.Size() / 2
+	if info.Size()%2 != 0 || bankBytes < int64(minimumBank) || bankBytes > int64(maximumBank) ||
+		bankBytes%storeio.InlineSuperblockSize != 0 {
+		return RootVector{}, fmt.Errorf("%w: file size %d", storeio.ErrRootVectorCorrupt, info.Size())
+	}
+	banks := make([]byte, info.Size())
+	if err := readFullAt(file, banks, 0); err != nil {
+		return RootVector{}, err
+	}
+	vector, _, err := storeio.SelectRootVectorBanks(banks[:bankBytes], banks[bankBytes:])
+	return vector, err
+}
+
 // Path returns the sidecar path.
 
 // Close releases the sidecar descriptor. It is safe to call repeatedly.
