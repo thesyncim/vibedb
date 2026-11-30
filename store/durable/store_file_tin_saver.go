@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"weak"
@@ -204,6 +205,17 @@ func (c *Collection) pruneRetiredTinFilesLocked() {
 	}
 	clear(c.tinSidecarRetired[len(live):])
 	c.tinSidecarRetired = live
+	// A scratch base the platform would not unlink while open is retried
+	// at every install, so it goes once its last handle closed instead of
+	// waiting for Close.
+	kept := c.tinCompactLeftovers[:0]
+	for _, name := range c.tinCompactLeftovers {
+		if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			kept = append(kept, name)
+		}
+	}
+	clear(c.tinCompactLeftovers[len(kept):])
+	c.tinCompactLeftovers = kept
 }
 
 // tinSidecarInstallHook observes each install attempt for tests.
