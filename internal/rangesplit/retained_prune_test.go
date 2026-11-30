@@ -573,6 +573,23 @@ func newRetainedPruneFixture(
 	t testing.TB,
 ) (*Partitioner, sourceCaptureFixture, *SourceCapture, CutoverCertificate) {
 	t.Helper()
+	partitioner, fixture, capture, cursor, stageCursor := newSealedRetainedPruneCut(t)
+	var cutoverWorkspace CutoverWorkspace
+	certificate, err := partitioner.CertifyCutover(
+		capture, cursor, []ChildStageCursor{stageCursor}, &cutoverWorkspace,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return partitioner, fixture, capture, certificate
+}
+
+// newSealedRetainedPruneCut returns a source sealed at the tail cursor, with
+// its non-retained child stage sealed at the same cut, before certification.
+func newSealedRetainedPruneCut(
+	t testing.TB,
+) (*Partitioner, sourceCaptureFixture, *SourceCapture, TailCursor, ChildStageCursor) {
+	t.Helper()
 	partitioner, err := NewPartitioner(
 		testSplitPlan(t, "node-b"), "docs", []string{"/tenant", "/sequence"},
 		distribution.DefaultVirtualBucketBits,
@@ -692,14 +709,7 @@ func newRetainedPruneFixture(
 		t.Fatal(err)
 	}
 	stageCursor, _ := stage.Cursor()
-	var cutoverWorkspace CutoverWorkspace
-	certificate, err := partitioner.CertifyCutover(
-		capture, cursor, []ChildStageCursor{stageCursor}, &cutoverWorkspace,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return partitioner, fixture, capture, certificate
+	return partitioner, fixture, capture, cursor, stageCursor
 }
 
 func newTestRetainedPruner(

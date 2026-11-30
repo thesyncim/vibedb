@@ -29,6 +29,8 @@ type sealedFlowFixture struct {
 	capture  *rangesplit.SourceCapture
 	tail     rangesplit.TailCursor
 	stage    rangesplit.ChildStageCursor
+	store    *DurableRuntimeStore
+	local    *LocalSourceActions
 	observed Observation
 }
 
@@ -107,9 +109,23 @@ func newSealedFlowFixture(t *testing.T) *sealedFlowFixture {
 	if !ok {
 		t.Fatal("missing child stage cursor")
 	}
+	store, err := OpenDurableRuntimeStore(t.TempDir(), plan.OperationID(), testManifestDigest("sealed-suffix"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if err = store.PersistTailCursor(1, tail); err != nil {
+		t.Fatal(err)
+	}
+	local, err := NewLocalSourceActions(store, source.machine, source.capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local.active = capture
 	f := &sealedFlowFixture{
 		plan: plan, catalog: catalog, target: target, split: split,
 		source: source, capture: capture, tail: tail, stage: stageCursor,
+		store: store, local: local,
 	}
 	f.observed = Observation{
 		Catalog: catalog, Capture: capture, Artifacts: &artifacts,
@@ -148,113 +164,119 @@ func (f *sealedFlowFixture) applyElectionEntry(t *testing.T) {
 
 func (f *sealedFlowFixture) certify(t *testing.T) rangesplit.CutoverCertificate {
 	t.Helper()
-	var workspace rangesplit.CutoverWorkspace
-	certificate, err := f.plan.partitioner.CertifyCutover(
-		f.capture, f.tail, []rangesplit.ChildStageCursor{f.stage}, &workspace,
+	assertFlowAction(t, f.plan, f.observed, ActionCertifyCutover)
+	certificate, err := f.local.ExecuteCertifyCutover(
+		f.plan, f.capture, f.tail, []rangesplit.ChildStageCursor{f.stage},
 	)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("certify cutover: %v", err)
 	}
 	f.observed.Certificate = &certificate
 	return certificate
 }
 
+// driveToComplete takes a certified split through child activation,
+// publication, drain, and every retained-prune step to completion through the
+// real source actions. With emptyBeforePrune, one empty entry applies after
+// publication and before the first prune step.
+func (f *sealedFlowFixture) driveToComplete(
+	t *testing.T,
+	certificate rangesplit.CutoverCertificate,
+	emptyBeforePrune bool,
+) {
+	t.Helper()
+	action := assertFlowAction(t, f.plan, f.observed, ActionActivateChild)
+	if action.Child != 1 {
+		t.Fatalf("activation child = %d, want 1", action.Child)
+	}
+	child := &ChildObservation{
+		Child: 1, Phase: ChildPhaseActivated,
+		ApplyIdentity: sqldriver.ReplicatedApplyIdentity{
+			Storage: "apply", ValidationDigest: sha256.Sum256([]byte("flow-apply")),
+			MaxSessions: 8, RetryWindow: 8,
+		},
+		ApplyProfile: sqldriver.ReplicatedApplyCapacityProfile{
+			Binding: f.target.SQL.Binding, Initialized: true,
+			RelationManifestDigest: f.target.RelationManifestDigest,
+			Applied:                certificate.SourceCut().Applied,
+			SessionEpochHighWater:  certificate.SourceCut().Applied,
+			MaxSessions:            8, RetryWindow: 8,
+		},
+	}
+	f.observed.Children[1] = child
+	assertFlowAction(t, f.plan, f.observed, ActionCreateChildWAL)
+	child.Phase = ChildPhaseWALCreated
+	child.WALBinding = f.target.SQL.Binding
+	assertFlowAction(t, f.plan, f.observed, ActionAdoptChildRuntime)
+	child.Phase = ChildPhaseRuntimeAdopted
+	child.RuntimeIdentity = testRuntimeIdentity(f.target)
+	child.ReadyReplicas = testReadyServingStates(
+		f.target, child.ApplyProfile, int(f.plan.leaderCounts[1]), certificate.SourceCut().Applied,
+	)
+	assertFlowAction(t, f.plan, f.observed, ActionPublishCatalog)
+	next, err := f.plan.BuildCatalogTransition(f.catalog, f.observed.SourceState, certificate)
+	if err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	f.observed.Catalog = next
+	assertFlowAction(t, f.plan, f.observed, ActionAwaitCatalogDrain)
+	f.observed.OlderCatalogDrained = true
+	f.observed.RetainedPruneCertificate = testRetainedPruneCertificate(t, f.plan, next, certificate)
+	if emptyBeforePrune {
+		f.applyElectionEntry(t)
+	}
+	for steps := 0; ; steps++ {
+		if steps > 8 {
+			t.Fatal("bounded retained prune did not complete")
+		}
+		if f.observed.Prune != nil && f.observed.Prune.Phase() == rangesplit.RetainedPruneComplete {
+			break
+		}
+		assertFlowAction(t, f.plan, f.observed, ActionPruneRetained)
+		witness := f.observed
+		witness.Capture, witness.CaptureHead = nil, f.observed.SourceState.Applied
+		witness.Children = [autosplit.MaxSplitChildren]*ChildObservation{}
+		witness.SourceServing = sourceServingState(t, f.source.machine, witness.SourceState)
+		if err = f.local.ExecuteCertifiedPruneRetained(
+			t.Context(), f.plan, witness, witness.SourceServing,
+			testRetainedPruneProposer{}, rangesplit.RetainedPruneLimits{},
+		); err != nil {
+			t.Fatalf("prune step %d: %v", steps, err)
+		}
+		cursor, _, present, err := f.store.LoadRetainedPrune(f.plan.partitioner, certificate)
+		if err != nil || !present {
+			t.Fatalf("prune step %d cursor present=%t err=%v", steps, present, err)
+		}
+		f.observed.Prune = &cursor
+	}
+	assertFlowAction(t, f.plan, f.observed, ActionComplete)
+	if err = f.plan.partitioner.VerifyRetainedPruneCompletion(
+		certificate, [32]byte(f.plan.OperationID()), *f.observed.Prune,
+	); err != nil {
+		t.Fatalf("retained prune completion: %v", err)
+	}
+}
+
 func TestReconcileToleratesEmptyEntryAfterSeal(t *testing.T) {
-	t.Run("certify", func(t *testing.T) {
+	t.Run("before-certification", func(t *testing.T) {
 		f := newSealedFlowFixture(t)
 		f.applyElectionEntry(t)
-		// Reconcile still asks for certification; rangesplit.CertifyCutover
-		// itself requires the capture head at the sealed tail cut.
-		assertFlowAction(t, f.plan, f.observed, ActionCertifyCutover)
+		certificate := f.certify(t)
+		if certificate.SourceCut() != f.tail.SourceCut() {
+			t.Fatalf("certificate cut %+v, sealed tail cut %+v", certificate.SourceCut(), f.tail.SourceCut())
+		}
+		f.driveToComplete(t, certificate, false)
 	})
-	t.Run("certified", func(t *testing.T) {
+	t.Run("after-certification", func(t *testing.T) {
 		f := newSealedFlowFixture(t)
 		certificate := f.certify(t)
 		f.applyElectionEntry(t)
-		action := assertFlowAction(t, f.plan, f.observed, ActionActivateChild)
-		if action.Child != 1 {
-			t.Fatalf("activation child = %d, want 1", action.Child)
-		}
-		child := &ChildObservation{
-			Child: 1, Phase: ChildPhaseActivated,
-			ApplyIdentity: sqldriver.ReplicatedApplyIdentity{
-				Storage: "apply", ValidationDigest: sha256.Sum256([]byte("flow-apply")),
-				MaxSessions: 8, RetryWindow: 8,
-			},
-			ApplyProfile: sqldriver.ReplicatedApplyCapacityProfile{
-				Binding: f.target.SQL.Binding, Initialized: true,
-				RelationManifestDigest: f.target.RelationManifestDigest,
-				Applied:                certificate.SourceCut().Applied,
-				SessionEpochHighWater:  certificate.SourceCut().Applied,
-				MaxSessions:            8, RetryWindow: 8,
-			},
-		}
-		f.observed.Children[1] = child
-		assertFlowAction(t, f.plan, f.observed, ActionCreateChildWAL)
-		child.Phase = ChildPhaseWALCreated
-		child.WALBinding = f.target.SQL.Binding
-		assertFlowAction(t, f.plan, f.observed, ActionAdoptChildRuntime)
-		child.Phase = ChildPhaseRuntimeAdopted
-		child.RuntimeIdentity = testRuntimeIdentity(f.target)
-		child.ReadyReplicas = testReadyServingStates(
-			f.target, child.ApplyProfile, int(f.plan.leaderCounts[1]), certificate.SourceCut().Applied,
-		)
-		assertFlowAction(t, f.plan, f.observed, ActionPublishCatalog)
-		next, err := f.plan.BuildCatalogTransition(f.catalog, f.observed.SourceState, certificate)
-		if err != nil {
-			t.Fatalf("publish after an empty entry: %v", err)
-		}
-		f.observed.Catalog = next
-		assertFlowAction(t, f.plan, f.observed, ActionAwaitCatalogDrain)
-		f.observed.OlderCatalogDrained = true
-		f.observed.RetainedPruneCertificate = testRetainedPruneCertificate(t, f.plan, next, certificate)
-		assertFlowAction(t, f.plan, f.observed, ActionPruneRetained)
-
-		published, ok := next.Manifest(f.split.Source.Distribution)
-		if !ok {
-			t.Fatal("published manifest absent")
-		}
-		authority, err := rangesplit.NewRetainedPruneAuthorityProof(
-			f.plan.partitioner, certificate, published, next.Generation(), [32]byte(f.plan.OperationID()),
-		)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var pruneRaw []byte
-		var workspace rangesplit.RetainedPruneWorkspace
-		for steps := 0; ; steps++ {
-			if steps > 8 {
-				t.Fatal("bounded retained prune did not complete")
-			}
-			pruner, err := rangesplit.NewRetainedPruner(f.plan.partitioner, certificate, authority, pruneRaw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if pruner.Cursor().Phase() == rangesplit.RetainedPruneComplete {
-				cursor := pruner.Cursor()
-				f.observed.Prune = &cursor
-				break
-			}
-			if steps > 0 {
-				cursor := pruner.Cursor()
-				f.observed.Prune = &cursor
-				assertFlowAction(t, f.plan, f.observed, ActionPruneRetained)
-			}
-			cut, err := f.source.machine.Snapshot("docs")
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _, advanceErr := pruner.Advance(
-				cut, f.capture, rangesplit.RetainedPruneLimits{},
-				func(raw []byte) error { pruneRaw = append(pruneRaw[:0], raw...); return nil },
-				&workspace,
-			)
-			closeErr := cut.Close()
-			if advanceErr != nil || closeErr != nil {
-				t.Fatalf("prune advance err=%v close=%v", advanceErr, closeErr)
-			}
-		}
-		assertFlowAction(t, f.plan, f.observed, ActionComplete)
+		f.driveToComplete(t, certificate, false)
+	})
+	t.Run("after-publication", func(t *testing.T) {
+		f := newSealedFlowFixture(t)
+		certificate := f.certify(t)
+		f.driveToComplete(t, certificate, true)
 	})
 }
 

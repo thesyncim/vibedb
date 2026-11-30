@@ -8,7 +8,9 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -221,9 +223,59 @@ func testCapturedCutover(t *testing.T, lagged bool) {
 	if _, err := fixture.machine.ApplyNormal(sourceCaptureMeta(configurationIndex+2), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := partitioner.CertifyCutover(
+	if advanced, err := partitioner.CertifyCutover(
 		capture, cursor, []ChildStageCursor{stageCursor}, &cutoverWorkspace,
-	); !errors.Is(err, ErrCutoverCertificate) {
-		t.Fatalf("advanced source certificate error=%v", err)
+	); err != nil || advanced != certificate {
+		t.Fatalf("certificate past an empty entry: identical=%t err=%v", advanced == certificate, err)
+	}
+}
+
+// A sealed cut holds under a non-data suffix: the certificate is a statement
+// about the cut, so an empty entry after it certifies the identical bytes,
+// and a data entry after it is refused.
+func TestCertifyCutoverToleratesNonDataSuffix(t *testing.T) {
+	partitioner, fixture, capture, cursor, stage := newSealedRetainedPruneCut(t)
+	certify := func() (CutoverCertificate, []byte, error) {
+		var workspace CutoverWorkspace
+		certificate, err := partitioner.CertifyCutover(
+			capture, cursor, []ChildStageCursor{stage}, &workspace,
+		)
+		if err != nil {
+			return certificate, nil, err
+		}
+		raw, err := AppendCutoverCertificate(nil, &certificate)
+		return certificate, raw, err
+	}
+	exact, exactRaw, err := certify()
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied := cursor.SourceCut().Applied
+	for index := applied + 1; index <= applied+2; index++ {
+		if _, err := fixture.machine.ApplyNormal(sourceCaptureMeta(index), nil); err != nil {
+			t.Fatal(err)
+		}
+		suffixed, suffixedRaw, err := certify()
+		if err != nil || suffixed != exact || !bytes.Equal(suffixedRaw, exactRaw) {
+			t.Fatalf("certificate with %d empty entries: identical=%t err=%v",
+				index-applied, bytes.Equal(suffixedRaw, exactRaw), err)
+		}
+	}
+
+	sealed := fixture.binding
+	sealed.OwnershipEpoch++
+	sealed.RoutingVersion++
+	sealed.RouteGeneration++
+	sealed.OwnedRange = partitioner.children[partitioner.retained].Range
+	retained, err := vibejson.AppendCanonicalize(nil, documentForChild(t, partitioner, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyRetainedMutation(t, fixture, applied+3, retainedMutationCommand(
+		t, fixture, sealed, 5, 2,
+		replication.Mutation{Kind: replication.MutationPut, Key: []byte("e-retained"), Value: retained},
+	))
+	if _, _, err := certify(); !errors.Is(err, ErrCutoverCertificate) {
+		t.Fatalf("certificate past a data entry err=%v", err)
 	}
 }
