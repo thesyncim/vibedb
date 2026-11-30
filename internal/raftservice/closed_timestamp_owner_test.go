@@ -389,16 +389,70 @@ func TestClosedTimestampPropagationQuiescentZeroChurn(t *testing.T) {
 	if fixture.host.readIndexes != 2 || fixture.owner.closedTimestampWork != 1 {
 		t.Fatalf("demand issued %d barriers (work=%d), want 2 (1)", fixture.host.readIndexes, fixture.owner.closedTimestampWork)
 	}
-	fixture.owner.noteStaleReadDemand(fixture.group, 2)
-	if fixture.host.readIndexes != 2 {
-		t.Fatal("a second demand duplicated the in-flight barrier")
-	}
 	if err := fixture.complete(10, 2, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !frozen.Less(fixture.trackerTS()) || fixture.owner.closedTimestampWork != 0 {
 		t.Fatalf("demand emission tracker=%v after %v (work=%d)", fixture.trackerTS(), frozen, fixture.owner.closedTimestampWork)
 	}
+	for i := 0; i < 4; i++ {
+		fixture.wall.Add(int64(time.Second))
+		fixture.owner.maybeEmitActiveClosedTimestamps()
+		if err := fixture.owner.observeClosedTimestampTurn(fixture.group, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fixture.host.readIndexes != 2 {
+		t.Fatalf("group did not re-quiesce after its demanded emission: %d barriers", fixture.host.readIndexes)
+	}
+}
+
+// A barrier in flight when a stale read demands one read its candidate before
+// the demand, so it cannot close the demanding read's cut. The demand outlives
+// it and issues exactly one follow-up barrier whose candidate is read after
+// the demand; demands arriving meanwhile coalesce into that barrier, and the
+// group re-quiesces after it.
+func TestClosedTimestampDemandOutlivesInFlightBarrier(t *testing.T) {
+	fixture := newClosedTSTestFixture(t)
+	fixture.host.quiescent = true
+	// Commit 10 arms a barrier of term 2 whose candidate predates the demand.
+	fixture.owner.maybeEmitClosedTimestamp(fixture.group)
+	if fixture.host.readIndexes != 1 {
+		t.Fatalf("armed leader issued %d barriers, want 1", fixture.host.readIndexes)
+	}
+	early := fixture.member().closedEmit.candidate
+
+	fixture.wall.Add(int64(time.Second))
+	demandAt := fixture.clock.Now()
+	fixture.owner.noteStaleReadDemand(fixture.group, 2)
+	fixture.owner.noteStaleReadDemand(fixture.group, 2)
+	if fixture.host.readIndexes != 1 {
+		t.Fatalf("demand duplicated the in-flight barrier: %d", fixture.host.readIndexes)
+	}
+	if member := fixture.member(); !member.closedEmit.demand || fixture.owner.closedTimestampWork != 1 {
+		t.Fatalf("demand absorbed by the in-flight barrier: emit=%+v work=%d",
+			member.closedEmit, fixture.owner.closedTimestampWork)
+	}
+
+	// The in-flight barrier's completion emits its own candidate and, on the
+	// same turn, issues the demanded barrier.
+	if err := fixture.complete(10, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixture.trackerTS(); got != early {
+		t.Fatalf("in-flight barrier tracker=%v, want %v", got, early)
+	}
+	if fixture.host.readIndexes != 2 {
+		t.Fatalf("demand outliving the in-flight barrier issued %d barriers, want 2", fixture.host.readIndexes)
+	}
+	if err := fixture.complete(10, 2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixture.trackerTS(); got.Less(demandAt) || fixture.owner.closedTimestampWork != 0 {
+		t.Fatalf("demanded emission tracker=%v, want at least %v (work=%d)",
+			got, demandAt, fixture.owner.closedTimestampWork)
+	}
+
 	for i := 0; i < 4; i++ {
 		fixture.wall.Add(int64(time.Second))
 		fixture.owner.maybeEmitActiveClosedTimestamps()
