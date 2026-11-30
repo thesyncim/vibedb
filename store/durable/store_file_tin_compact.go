@@ -29,7 +29,7 @@ import (
 //
 // The scratch base is never trusted across a restart: it is not the sidecar
 // (only the durability-gated saver writes `<primary>.tin`), it is unlinked as
-// soon as it is open where the platform allows, and any `<primary>.tin.compact-*`
+// soon as it is written where the platform allows, and any `<primary>.tin.compact-*`
 // a crash leaves behind is removed when the collection opens or drops. A crash
 // at any compaction step therefore reopens from the durable sidecar exactly as
 // if compaction never ran. Readers never block on it: the merge reads immutable
@@ -160,10 +160,12 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 		return err
 	}
 	name := f.Name()
-	// Unlinked while open: the data lives until the last reader closes the
-	// file and nothing survives a crash. A platform that refuses keeps the
-	// name until the collection closes, drops, or reopens.
-	unlinked := os.Remove(name) == nil
+	// The name stays while the base is written, so a crash mid-write leaves
+	// a scratch file the reopen removes; once written it is unlinked while
+	// open, so the data lives until the last reader closes the file. A
+	// platform that refuses keeps the name until the next install, Close,
+	// drop, or reopen.
+	unlinked := false
 	fail := func(err error) error {
 		_ = f.Close()
 		if !unlinked {
@@ -243,6 +245,7 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	if tinCompactHook != nil {
 		tinCompactHook(tinCompactWritten, build.generation)
 	}
+	unlinked = os.Remove(name) == nil
 	compacted := &tinSnapshotBuild{
 		generation:   build.generation,
 		readers:      readers,

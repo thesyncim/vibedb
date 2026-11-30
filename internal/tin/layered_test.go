@@ -3,6 +3,7 @@ package tin
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -403,10 +404,35 @@ func checkLayeredStream(t *testing.T, label string, lf *layeredFields) {
 				checkViewParity(t, fmt.Sprintf("%s field%d merged %q", label, f, input), ix, sr, qi, nil)
 			}
 		}
-		// The merged stream is a valid base for further layering.
-		var lbuf bytes.Buffer
-		if _, err := WriteSealedStream(ix, &lbuf); err != nil {
-			t.Fatal(err)
+		// The merged stream is a valid base for further layering: rewrite
+		// its first document, add one past its last ordinal, and the new
+		// view matches a fresh build of the edited corpus.
+		if len(remapped) == 0 {
+			continue
+		}
+		next := NewLayered(sr).Derive(new(Tombstones).Derive())
+		dead := next.dead
+		first, last := DocID(math.MaxUint32), DocID(0)
+		for id := range remapped {
+			first, last = min(first, id), max(last, id)
+		}
+		TombstoneLayers(dead, []*Layered{next}, first)
+		next.Add(first, "apple rewritten banana")
+		next.Add(last+1, "gem gem apple")
+		next.Freeze()
+		edited := maps.Clone(remapped)
+		edited[first] = "apple rewritten banana"
+		edited[last+1] = "gem gem apple"
+		want := freshIndex(edited)
+		for _, input := range sourceQueries {
+			qi, errI := want.ParseTINQL(input)
+			qs, errS := next.ParseTINQL(input)
+			if (errI == nil) != (errS == nil) || (errI == nil && !reflect.DeepEqual(qi, qs)) {
+				t.Fatalf("%s field%d %q: layered over merged parse %+v %v, fresh %+v %v", label, f, input, qs, errS, qi, errI)
+			}
+			if errI == nil {
+				checkViewParity(t, fmt.Sprintf("%s field%d layered over merged %q", label, f, input), want, next, qi, nil)
+			}
 		}
 	}
 }
@@ -717,11 +743,27 @@ func TestLayeredWarmZeroAlloc(t *testing.T) {
 			t.Errorf("RefreshScoreStats(%q): %v allocs/op, want 0", input, n)
 		}
 	}
-	for _, input := range []string{`(apple OR banana) AND NOT (cherry AND date)`, `AT LEAST 2 OF [apple banana cherry]`, `apple NEAR/2 banana`} {
+	// Generic shapes: boolean ones are allocation-free like the kernels.
+	// Span operators allocate their span lists in the generic evaluator,
+	// which the layered top-K runs once over the base and once over the
+	// delta before merging: bounded by three base evaluations.
+	for _, input := range []string{`(apple OR banana) AND NOT (cherry AND date)`, `AT LEAST 2 OF [apple banana cherry]`} {
 		q, _ := l.ParseTINQL(input)
 		out, _, _ = l.Score(q, 10, &scratch, out[:0])
-		n := testing.AllocsPerRun(20, func() { out, _, _ = l.Score(q, 10, &scratch, out[:0]) })
-		t.Logf("generic layered Score(%q): %v allocs/op", input, n)
+		if n := testing.AllocsPerRun(20, func() { out, _, _ = l.Score(q, 10, &scratch, out[:0]) }); n != 0 {
+			t.Errorf("generic Score(%q): %v allocs/op, want 0", input, n)
+		}
+	}
+	for _, input := range []string{`apple NEAR/2 banana`, `"apple banana"~2`, `apple IN FIRST 3 WORDS`} {
+		q, _ := l.ParseTINQL(input)
+		qb, _ := l.Base().ParseTINQL(input)
+		out, _, _ = l.Score(q, 10, &scratch, out[:0])
+		layered := testing.AllocsPerRun(20, func() { out, _, _ = l.Score(q, 10, &scratch, out[:0]) })
+		out, _, _ = l.Base().Score(qb, 10, &scratch, out[:0])
+		base := testing.AllocsPerRun(20, func() { out, _, _ = l.Base().Score(qb, 10, &scratch, out[:0]) })
+		if layered > 3*base {
+			t.Errorf("span Score(%q): layered %v allocs/op, base reader %v", input, layered, base)
+		}
 	}
 }
 

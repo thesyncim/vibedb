@@ -637,15 +637,36 @@ func TestDurableTinLayeredCompactionCrashAndConcurrency(t *testing.T) {
 		if !captured[stage] {
 			t.Fatalf("no image for compaction stage %d", stage)
 		}
-		// A scratch base a platform could not unlink survives a crash:
-		// the reopen must remove it, never trust it.
+		// The scratch base keeps its name until it is written: a crash
+		// before install leaves it (empty at creation, whole once
+		// written), and an installed one is already unlinked.
+		scratch, _ := filepath.Glob(filepath.Join(images[stage], "*"+tinCompactInfix+"*"))
+		switch stage {
+		case tinCompactCreated, tinCompactWritten:
+			if len(scratch) != 1 {
+				t.Fatalf("stage %d image scratch bases %v, want one", stage, scratch)
+			}
+			fi, err := os.Stat(scratch[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if written := fi.Size() > 0; written != (stage == tinCompactWritten) {
+				t.Fatalf("stage %d image scratch base holds %d bytes", stage, fi.Size())
+			}
+		case tinCompactInstalled:
+			if len(scratch) != 0 {
+				t.Fatalf("installed image scratch bases %v, want none", scratch)
+			}
+		}
+		// A scratch base a platform could not unlink survives a crash
+		// too: the reopen must remove it, never trust it.
 		stray := filepath.Join(images[stage], filepath.Base(c.tinSidecarPath)+tinCompactInfix+"stray")
 		if err := os.WriteFile(stray, []byte("not a base"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		dbImage, cImage := openLayeredTinDatabase(t, images[stage])
-		if _, err := os.Stat(stray); !os.IsNotExist(err) {
-			t.Fatalf("stage %d: stray scratch base survived the reopen (%v)", stage, err)
+		if left, _ := filepath.Glob(filepath.Join(images[stage], "*"+tinCompactInfix+"*")); len(left) != 0 {
+			t.Fatalf("stage %d: scratch bases survived the reopen: %v", stage, left)
 		}
 		snapImage, err := cImage.Snapshot()
 		if err != nil {
