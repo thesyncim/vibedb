@@ -3092,9 +3092,34 @@ func TestReplicatedApplyCaptureTargetCommitsAndRecoversWithCheckpointGroup(t *te
 			t.Fatal("mixed source/capture cut was accepted")
 		}
 	}
+	// The cut and the live capture head are read together at one applied index.
+	sourceCut, head, err := reopenedClaim.RangeSplitSourceCut(&ancestor)
+	if err != nil || head != 3 || sourceCut.State().Applied != head {
+		t.Fatalf("coherent source cut head=%d err=%v", head, err)
+	}
+	if err := sourceCut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if sourceCut, head, err = reopenedClaim.RangeSplitSourceCut(nil); err != nil || head != 0 {
+		t.Fatalf("source cut without a descriptor head=%d err=%v", head, err)
+	}
+	if err := sourceCut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	otherPlan := ancestor
+	otherPlan.PlanDigest[0]++
+	if sourceCut, head, err = reopenedClaim.RangeSplitSourceCut(&otherPlan); err != nil || head != 0 {
+		t.Fatalf("source cut for another plan head=%d err=%v", head, err)
+	}
+	if err := sourceCut.Close(); err != nil {
+		t.Fatal(err)
+	}
 	ancestor.Head.EntryDigest[0]++
 	if _, err := reopenedClaim.RangeSplitCaptureHeadAt(state, ancestor); err == nil {
 		t.Fatal("forged controller descriptor was accepted")
+	}
+	if _, _, err := reopenedClaim.RangeSplitSourceCut(&ancestor); err == nil {
+		t.Fatal("forged controller descriptor was accepted with a source cut")
 	}
 }
 

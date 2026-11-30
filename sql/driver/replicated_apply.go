@@ -1730,6 +1730,47 @@ func (a *ReplicatedApply) RangeSplitCaptureHeadAt(state replicatedstate.State, a
 	if !ok || capture == nil {
 		return 0, rangesplit.ErrSourceCapture
 	}
+	return rangeSplitCaptureHeadAtLocked(capture, state, ancestor)
+}
+
+// RangeSplitSourceCut returns one coherent apply cut. When ancestor names the
+// plan of the split capture attached at that cut, it also returns the capture
+// head proven at exactly that cut. Apply holds the database write lock, so the
+// cut and the capture cannot straddle an applied entry. A capture recording
+// another plan, or none, yields head zero.
+func (a *ReplicatedApply) RangeSplitSourceCut(ancestor *rangesplit.SourceCaptureDescriptor) (*replicatedstate.ReadSnapshot, uint64, error) {
+	if a == nil || a.database == nil {
+		return nil, 0, ErrReplicatedApplyClosed
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return nil, 0, err
+	}
+	if err := a.checkActivationBaseLocked(); err != nil {
+		return nil, 0, err
+	}
+	if base := a.database.catalog.ReplicatedShardStore; base == nil || base.RelationCount == 0 {
+		return nil, 0, ErrReplicatedApplyMismatch
+	}
+	cut, err := a.machine.Snapshot()
+	if err != nil || ancestor == nil {
+		return cut, 0, err
+	}
+	capture, ok := a.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
+	if !ok || capture == nil || capture.PartitionerDigest() != ancestor.PlanDigest {
+		return cut, 0, nil
+	}
+	head, err := rangeSplitCaptureHeadAtLocked(capture, cut.State(), *ancestor)
+	if err != nil {
+		return nil, 0, errors.Join(err, cut.Close())
+	}
+	return cut, head, nil
+}
+
+func rangeSplitCaptureHeadAtLocked(
+	capture *rangesplit.SourceCapture, state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor,
+) (uint64, error) {
 	current, err := capture.Descriptor()
 	if err != nil {
 		return 0, err

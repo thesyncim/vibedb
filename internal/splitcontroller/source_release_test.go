@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -523,19 +524,81 @@ func TestSourceTopologyAuthorityForwardsReleaseOnlyAfterPrune(t *testing.T) {
 	}
 }
 
-// e2eCaptureObserver gives the local observation provider the same live
-// capture and replicated cut ReplicatedApply exposes.
-type e2eCaptureObserver struct{ shard *e2eShard }
-
-func (o e2eCaptureObserver) RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error) {
-	return o.shard.machine.Snapshot()
+// e2eCaptureObserver gives the local observation provider the cut and live
+// capture ReplicatedApply exposes, read under the shard's apply lock as
+// ReplicatedApply reads them under its database lock. Each cut it hands out is
+// recorded with the release rows it holds.
+type e2eCaptureObserver struct {
+	shard *e2eShard
+	mu    sync.Mutex
+	cuts  map[uint64]SourceRelease
 }
 
-func (o e2eCaptureObserver) RangeSplitCaptureHeadAt(state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor) (uint64, error) {
+func newE2ECaptureObserver(shard *e2eShard) *e2eCaptureObserver {
+	return &e2eCaptureObserver{shard: shard, cuts: make(map[uint64]SourceRelease)}
+}
+
+func (o *e2eCaptureObserver) record(cut *replicatedstate.ReadSnapshot) error {
+	release, err := observeSourceRelease(cut, cut.State(), o.shard.operation)
+	if err != nil {
+		return err
+	}
+	o.mu.Lock()
+	o.cuts[cut.State().Applied] = release
+	o.mu.Unlock()
+	return nil
+}
+
+// cutAt reports the release rows of the cut handed out at applied.
+func (o *e2eCaptureObserver) cutAt(applied uint64) (SourceRelease, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	release, found := o.cuts[applied]
+	return release, found
+}
+
+func (o *e2eCaptureObserver) RangeSplitSnapshot() (*replicatedstate.ReadSnapshot, error) {
+	o.shard.applyMu.RLock()
+	defer o.shard.applyMu.RUnlock()
+	cut, err := o.shard.machine.Snapshot()
+	if err == nil {
+		err = o.record(cut)
+	}
+	return cut, err
+}
+
+func (o *e2eCaptureObserver) RangeSplitCaptureHeadAt(state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor) (uint64, error) {
+	o.shard.applyMu.RLock()
+	defer o.shard.applyMu.RUnlock()
 	capture, ok := o.shard.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
 	if !ok || capture == nil {
 		return 0, rangesplit.ErrSourceCapture
 	}
+	return e2eCaptureHeadAt(capture, state, ancestor)
+}
+
+func (o *e2eCaptureObserver) RangeSplitSourceCut(ancestor *rangesplit.SourceCaptureDescriptor) (*replicatedstate.ReadSnapshot, uint64, error) {
+	o.shard.applyMu.RLock()
+	defer o.shard.applyMu.RUnlock()
+	cut, err := o.shard.machine.Snapshot()
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := o.record(cut); err != nil {
+		return nil, 0, errors.Join(err, cut.Close())
+	}
+	capture, ok := o.shard.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
+	if ancestor == nil || !ok || capture == nil || capture.PartitionerDigest() != ancestor.PlanDigest {
+		return cut, 0, nil
+	}
+	head, err := e2eCaptureHeadAt(capture, cut.State(), *ancestor)
+	if err != nil {
+		return nil, 0, errors.Join(err, cut.Close())
+	}
+	return cut, head, nil
+}
+
+func e2eCaptureHeadAt(capture *rangesplit.SourceCapture, state replicatedstate.State, ancestor rangesplit.SourceCaptureDescriptor) (uint64, error) {
 	current, err := capture.Descriptor()
 	if err != nil || current.Head.Applied != state.Applied {
 		return 0, errors.Join(rangesplit.ErrSourceCapture, err)
@@ -545,6 +608,185 @@ func (o e2eCaptureObserver) RangeSplitCaptureHeadAt(state replicatedstate.State,
 		return 0, err
 	}
 	return current.Head.Applied, nil
+}
+
+// e2eLiveOwner reports the shard's applied state and leadership at the time
+// of the call, as the serialized owner lane does.
+type e2eLiveOwner struct{ shard *e2eShard }
+
+func (o e2eLiveOwner) ObserveReplica(_ context.Context, _ raftmember.GroupKey, target uint64) (raftservice.ReplicaObservation, error) {
+	o.shard.applyMu.RLock()
+	defer o.shard.applyMu.RUnlock()
+	cut, err := o.shard.machine.Snapshot()
+	if err != nil {
+		return raftservice.ReplicaObservation{}, err
+	}
+	state := cut.State()
+	if err := cut.Close(); err != nil {
+		return raftservice.ReplicaObservation{}, err
+	}
+	status := testLeaderStatus(state)
+	status.MemberID, status.LeaderID = target, target
+	return raftservice.ReplicaObservation{State: state, Status: status}, nil
+}
+
+// e2eSourceRequest is an observation request for the shard's current
+// serving fence.
+func e2eSourceRequest(t *testing.T, shard *e2eShard) (PlanObservationRequest, raftmember.RuntimeIdentity) {
+	t.Helper()
+	state := shard.currentState(t)
+	serving := shard.servingState(t)
+	request, _, _ := networkPlanObservationFixture(t)
+	request.Operation = shard.operation
+	request.Group = serving.Identity.Group
+	request.Distribution = distribution.DistributionName(state.Binding.Distribution)
+	request.Shard = distribution.ShardID(state.Binding.Shard)
+	request.Allocation = distribution.ShardAllocationGeneration(state.Binding.AllocationGeneration)
+	request.Command = serving.Command
+	request.RequestDigest = planObservationRequestDigest(request)
+	return request, raftmember.RuntimeIdentity{Group: request.Group, MemberID: 1,
+		AllocationGeneration: state.Binding.AllocationGeneration, StoreID: [16]byte{1}, NodeIncarnation: 1}
+}
+
+func TestLocalPlanObservationIsCoherentUnderConcurrentApplies(t *testing.T) {
+	h := newReleaseSplitHarness(t)
+	runtimeRoot := filepath.Join(t.TempDir(), "split-runtime")
+	if err := os.Mkdir(runtimeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	registry, err := OpenRuntimeStoreRegistry(runtimeRoot, [32]byte{1}, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	observer := newE2ECaptureObserver(h.root)
+	retained := distribution.KeyRange{End: distribution.KeyspaceEnd{Point: releaseMid2}}
+	keys := make([][]byte, 64)
+	for i := range keys {
+		key, _, next := e2eDocInRange(t, h.prog, retained, "conc", h.next)
+		h.next = next
+		keys[i] = []byte(key)
+	}
+	persisted := false
+	phases := make(map[string]bool)
+	// observeUnderLoad calls ObserveSplitSource while another goroutine keeps
+	// applying user writes to the source.
+	observeUnderLoad := func(phase string) {
+		t.Helper()
+		if !persisted {
+			capture, ok := h.root.machine.ActiveTransitionCapture().(*rangesplit.SourceCapture)
+			if !ok || capture == nil {
+				t.Fatalf("%s: no live capture to persist", phase)
+			}
+			h.root.applyMu.RLock()
+			descriptor, err := capture.Descriptor()
+			h.root.applyMu.RUnlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := rangesplit.AppendSourceCaptureDescriptor(nil, descriptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := registry.Acquire(h.root.operation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := errors.Join(lease.Persist(RuntimeStateCapture, 0, 1, raw), lease.Release()); err != nil {
+				t.Fatal(err)
+			}
+			persisted = true
+		}
+		if !h.root.userOpened {
+			h.seed(retained, "conc-open", 1)
+		}
+		request, identity := e2eSourceRequest(t, h.root)
+		provider, err := NewLocalPlanObservationProvider(e2eLiveOwner{h.root}, []LocalObservationGroup{{
+			Identity: identity, Command: request.Command, Registry: registry, Capture: observer,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Each call releases one write that races the call itself, so every
+		// observation overlaps an apply without growing the backlog the tail
+		// and the pruner must later walk.
+		stop, done := make(chan struct{}), make(chan error, 1)
+		next := make(chan struct{})
+		go func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					done <- nil
+					return
+				case <-next:
+				}
+				key := keys[i%len(keys)]
+				if err := h.root.applyUserPut(key, []byte(fmt.Sprintf(`{"id":%q,"val":%d}`, key, i))); err != nil {
+					done <- err
+					return
+				}
+			}
+		}()
+		applied := make(map[uint64]bool)
+		var failure error
+		for call := 0; call < 100 && failure == nil; call++ {
+			select {
+			case next <- struct{}{}:
+			case err := <-done:
+				t.Fatalf("%s: concurrent writer: %v", phase, err)
+			}
+			got, err := provider.ObserveSplitSource(t.Context(), request, 1)
+			if err != nil {
+				failure = fmt.Errorf("%s call %d: %w", phase, call, err)
+				break
+			}
+			release, found := observer.cutAt(got.State.Applied)
+			switch {
+			case !found || release != got.Release:
+				failure = fmt.Errorf("%s call %d: release %+v not read at applied %d (cut %+v found=%t)", phase, call, got.Release, got.State.Applied, release, found)
+			case got.Serving.Status.Applied != got.State.Applied:
+				failure = fmt.Errorf("%s call %d: status applied %d, state %d", phase, call, got.Serving.Status.Applied, got.State.Applied)
+			case got.Release.CaptureActive && got.CaptureHead != got.State.Applied:
+				failure = fmt.Errorf("%s call %d: capture head %d, state %d", phase, call, got.CaptureHead, got.State.Applied)
+			}
+			applied[got.State.Applied] = true
+		}
+		close(stop)
+		if err := <-done; err != nil {
+			t.Fatalf("%s: concurrent writer: %v", phase, err)
+		}
+		if failure != nil {
+			t.Fatal(failure)
+		}
+		if len(applied) < 2 {
+			t.Fatalf("%s: observations never interleaved with applies", phase)
+		}
+		phases[phase] = true
+	}
+	// Reconcile requires the source at the exact cutover cut until the first
+	// prune cursor exists, so the prune phase is loaded once a cursor does.
+	observe := func(plan *Plan, observed Observation, _ Action, err error) {
+		if err != nil {
+			return
+		}
+		step, stepErr := plan.retainedSourceStep(observed)
+		phase := fmt.Sprintf("retained step %d", step)
+		if stepErr != nil || phases[phase] || step == retainedStepDone ||
+			step == retainedStepPrune && observed.Prune == nil {
+			return
+		}
+		observeUnderLoad(phase)
+	}
+	runFullControllerSplit(t, h.catalog, h.root, h.dist, "shard-right", 2, "node-b", 2, releaseMid1,
+		nil, nil, func() { observeUnderLoad("before seal") }, nil, false, false, false,
+		&e2eReleaseFaults{observe: observe})
+	for _, phase := range []string{"before seal",
+		fmt.Sprintf("retained step %d", retainedStepPrune), fmt.Sprintf("retained step %d", retainedStepRetire),
+		fmt.Sprintf("retained step %d", retainedStepSettle)} {
+		if !phases[phase] {
+			t.Fatalf("no observation under load in phase %q", phase)
+		}
+	}
 }
 
 func TestLocalPlanObservationReportsSourceRelease(t *testing.T) {
@@ -584,7 +826,7 @@ func TestLocalPlanObservationReportsSourceRelease(t *testing.T) {
 		provider, err := NewLocalPlanObservationProvider(localObservationOwnerStub{raftservice.ReplicaObservation{
 			State: state, Status: serving.Status,
 		}}, []LocalObservationGroup{{
-			Identity: identity, Command: request.Command, Registry: registry, Capture: e2eCaptureObserver{h.root},
+			Identity: identity, Command: request.Command, Registry: registry, Capture: newE2ECaptureObserver(h.root),
 		}})
 		if err != nil {
 			t.Fatal(err)

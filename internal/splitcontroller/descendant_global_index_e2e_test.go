@@ -68,6 +68,11 @@ type e2eShard struct {
 	topoOpened    bool
 	userOpened    bool
 	openBaseRange distribution.KeyRange
+	operation     OperationID
+
+	// applyMu stands in for the serving apply lock: an apply holds it
+	// exclusively, a coherent source read shares it.
+	applyMu sync.RWMutex
 }
 
 type e2eBaseValidator struct {
@@ -478,6 +483,7 @@ func (s *e2eShard) currentState(t testing.TB) replicatedstate.State {
 // bindOperation gives the shard the canonical topology session identities of
 // one split operation.
 func (s *e2eShard) bindOperation(operation OperationID) {
+	s.operation = operation
 	s.topoTenant, s.topoClient = SourceCaptureTenant(operation), SourceCaptureClientID(operation)
 	s.pruneTenant, s.pruneClient = RetainedPruneTenant(operation), RetainedPruneClientID(operation)
 	s.topoOpened, s.pruneOpened = false, false
@@ -589,14 +595,56 @@ func (s *e2eShard) applyEncodedCommand(t testing.TB, cmd replication.Command) ui
 	if err != nil {
 		t.Fatalf("encode command: %v", err)
 	}
+	s.applyMu.Lock()
 	idx := s.nextIndex
 	s.nextIndex++
-	if _, err := s.machine.ApplyNormal(raftmodel.ApplyMeta{
+	_, err = s.machine.ApplyNormal(raftmodel.ApplyMeta{
 		Index: idx, Term: s.term, Type: pb.EntryNormal,
-	}, raw); err != nil {
+	}, raw)
+	s.applyMu.Unlock()
+	if err != nil {
 		t.Fatalf("ApplyNormal idx=%d: %v", idx, err)
 	}
 	return idx
+}
+
+// applyUserPut applies one user write through the already open user session
+// as a single entry under the apply lock. It reports failures instead of
+// failing the test, so a concurrent writer can call it.
+func (s *e2eShard) applyUserPut(key, value []byte) error {
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
+	cut, err := s.machine.Snapshot()
+	if err != nil {
+		return err
+	}
+	st := cut.State()
+	if err := cut.Close(); err != nil {
+		return err
+	}
+	s.userSeq++
+	raw, err := replication.AppendCommand(nil, replication.Command{
+		ClusterID: st.Binding.ClusterID, ClusterIncarnation: st.Binding.ClusterIncarnation,
+		TopologyRecoveryEpoch: st.Binding.TopologyRecoveryEpoch, ShardIncarnation: st.Binding.ShardIncarnation,
+		GroupID: st.Binding.GroupID, Distribution: st.Binding.Distribution, Shard: st.Binding.Shard, AllocationGeneration: st.Binding.AllocationGeneration, ReplicaSetVersion: st.ReplicaSetVersion,
+		ActivePolicyGeneration: st.Binding.ActivePolicyGeneration, ProtectionEpoch: st.Binding.ProtectionEpoch,
+		OwnershipEpoch: st.Binding.OwnershipEpoch, SchemaGeneration: st.Binding.SchemaGeneration,
+		RoutingVersion: st.Binding.RoutingVersion, RouteGeneration: st.Binding.RouteGeneration,
+		AuthorityClass: replication.CommandAuthorityData, Kind: replication.CommandMutationBatch,
+		Tenant: []byte("tenant-a"), ClientID: s.userClient, ClientEpoch: s.userEpoch,
+		ClientSequence: s.userSeq, AckThrough: s.userSeq - 1,
+		Fingerprint: sha256.Sum256(append(binary.LittleEndian.AppendUint64(nil, s.userSeq), value...)),
+		Batches: []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPut, Key: key, Value: value,
+		}}}},
+	})
+	if err != nil {
+		return err
+	}
+	idx := s.nextIndex
+	s.nextIndex++
+	_, err = s.machine.ApplyNormal(raftmodel.ApplyMeta{Index: idx, Term: s.term, Type: pb.EntryNormal}, raw)
+	return err
 }
 
 func (s *e2eShard) openSession(t testing.TB, auth replication.CommandAuthorityClass, tenant []byte, client replication.ID128) uint64 {
@@ -1306,12 +1354,16 @@ func runFullControllerSplit(
 
 	var lastAction Action
 	var lastErr error
-	for step := 0; step < 512; step++ {
+	for step := 0; step < 2048; step++ {
 		obs := buildObservation()
 		action, err := Reconcile(plan, obs)
 		lastAction, lastErr = action, err
 		if faults != nil && faults.observe != nil && olderDrained {
 			faults.observe(plan, obs, action, err)
+			if source.currentState(t).Applied != obs.SourceState.Applied {
+				// The hook applied entries to the source; act on a fresh cut.
+				continue
+			}
 		}
 		if errors.Is(err, ErrSessionTransferRequired) {
 			source.closeAllSessions(t)
@@ -1635,7 +1687,7 @@ func runFullControllerSplit(
 			t.Fatalf("unexpected action %+v", action)
 		}
 	}
-	t.Fatalf("controller split did not converge within 512 steps: lastAction=%+v lastErr=%v state=%+v", lastAction, lastErr, source.currentState(t))
+	t.Fatalf("controller split did not converge within 2048 steps: lastAction=%+v lastErr=%v state=%+v", lastAction, lastErr, source.currentState(t))
 	return nil
 }
 
