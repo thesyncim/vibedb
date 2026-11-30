@@ -204,7 +204,7 @@ func (service *PlanObservationService) Serve(
 		}
 		if cut.RequestDigest != request.Request.RequestDigest ||
 			!validNetworkSourceObservation(request, cut) {
-			return ErrPlanObservation
+			return fmt.Errorf("%w: source answer outside request fence", ErrPlanObservation)
 		}
 		response.State, err = replicatedstate.AppendState(nil, cut.State)
 		if err != nil {
@@ -378,7 +378,7 @@ func (client *NetworkPlanObservationClient) ObserveSplitSource(
 	ctx context.Context, request PlanObservationRequest,
 ) (SourcePlanObservation, error) {
 	if client == nil || !validNetworkPlanObservationRequest(request) {
-		return SourcePlanObservation{}, ErrPlanObservation
+		return SourcePlanObservation{}, fmt.Errorf("%w: source request invalid", ErrPlanObservation)
 	}
 	var first *SourcePlanObservation
 	var failures error
@@ -402,7 +402,7 @@ func (client *NetworkPlanObservationClient) ObserveSplitSource(
 			continue
 		}
 		if !validNetworkSourceObservation(planObservationWireRequest{Request: request, TargetMember: peer.MemberID}, cut) {
-			failures = errors.Join(failures, ErrPlanObservation)
+			failures = errors.Join(failures, fmt.Errorf("%w: member %d source answer outside request fence", ErrPlanObservation, peer.MemberID))
 			continue
 		}
 		if first == nil {

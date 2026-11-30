@@ -249,7 +249,7 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 ) (SourcePlanObservation, error) {
 	group, ok := provider.resolve(request, targetMember)
 	if !ok || ctx == nil {
-		return SourcePlanObservation{}, ErrPlanObservation
+		return SourcePlanObservation{}, fmt.Errorf("%w: source group not resolved", ErrPlanObservation)
 	}
 	lease, err := group.Registry.Acquire(request.Operation)
 	if err != nil {
@@ -262,7 +262,7 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 	} else if present {
 		opened, openErr := rangesplit.OpenSourceCaptureDescriptor(raw.Payload)
 		if openErr != nil {
-			return SourcePlanObservation{}, errors.Join(ErrPlanObservation, openErr)
+			return SourcePlanObservation{}, fmt.Errorf("%w: capture descriptor: %w", ErrPlanObservation, openErr)
 		}
 		descriptor = &opened
 	}
@@ -275,20 +275,20 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 	if group.Capture != nil {
 		cut, captureHead, err = group.Capture.RangeSplitSourceCut(descriptor)
 		if err != nil {
-			return SourcePlanObservation{}, errors.Join(ErrPlanObservation, err)
+			return SourcePlanObservation{}, fmt.Errorf("%w: source cut: %w", ErrPlanObservation, err)
 		}
 		defer cut.Close()
 	}
 	observation, err := provider.owners.ObserveReplica(ctx, request.Group, targetMember)
 	if err != nil || observation.Status.MemberID != targetMember {
-		return SourcePlanObservation{}, errors.Join(ErrPlanObservation, err)
+		return SourcePlanObservation{}, fmt.Errorf("%w: owner observation: %w", ErrPlanObservation, err)
 	}
 	state, status := observation.State, observation.Status
 	var release SourceRelease
 	if cut != nil {
 		state = cut.State()
 		if observation.State.Applied < state.Applied || status.Commit < state.Applied {
-			return SourcePlanObservation{}, ErrPlanObservation
+			return SourcePlanObservation{}, fmt.Errorf("%w: owner lane behind source cut", ErrPlanObservation)
 		}
 		status.Applied = state.Applied
 		status.CheckpointApplied = min(status.CheckpointApplied, state.Applied)
@@ -306,7 +306,7 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 		Command:  command, Status: status,
 	}
 	if !validNetworkSourceObservation(planObservationWireRequest{Request: request, TargetMember: targetMember}, SourcePlanObservation{State: state, Serving: serving}) {
-		return SourcePlanObservation{}, ErrPlanObservation
+		return SourcePlanObservation{}, fmt.Errorf("%w: source state outside request fence", ErrPlanObservation)
 	}
 	result := SourcePlanObservation{
 		RequestDigest: request.RequestDigest, State: state, Serving: serving,
@@ -318,7 +318,7 @@ func (provider *LocalPlanObservationProvider) ObserveSplitSource(
 		// descriptor then names a head no live capture extends.
 		if group.Capture != nil && release.CaptureActive {
 			if captureHead == 0 {
-				return SourcePlanObservation{}, ErrPlanObservation
+				return SourcePlanObservation{}, fmt.Errorf("%w: active capture has no head at the cut", ErrPlanObservation)
 			}
 			result.CaptureHead = captureHead
 		}

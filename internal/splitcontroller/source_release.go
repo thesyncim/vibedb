@@ -2,7 +2,7 @@ package splitcontroller
 
 import (
 	"crypto/sha256"
-	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
@@ -49,7 +49,7 @@ func (release SourceRelease) wire() uint8 {
 
 func openSourceRelease(bits uint8) (SourceRelease, error) {
 	if bits&^sourceReleaseMask != 0 || bits != 0 && bits&sourceReleaseObserved == 0 {
-		return SourceRelease{}, ErrPlanObservation
+		return SourceRelease{}, fmt.Errorf("%w: release bits", ErrPlanObservation)
 	}
 	return SourceRelease{
 		Observed:       bits&sourceReleaseObserved != 0,
@@ -66,11 +66,11 @@ func observeSourceRelease(
 	cut *replicatedstate.ReadSnapshot, state replicatedstate.State, operation OperationID,
 ) (SourceRelease, error) {
 	if cut == nil || operation == (OperationID{}) || cut.State().Applied != state.Applied {
-		return SourceRelease{}, ErrPlanObservation
+		return SourceRelease{}, fmt.Errorf("%w: release cut differs from source state", ErrPlanObservation)
 	}
 	activation, found, err := cut.SplitCaptureActivationRecord()
 	if err != nil {
-		return SourceRelease{}, errors.Join(ErrPlanObservation, err)
+		return SourceRelease{}, fmt.Errorf("%w: activation row: %w", ErrPlanObservation, err)
 	}
 	release := SourceRelease{
 		Observed:      true,
@@ -79,12 +79,12 @@ func observeSourceRelease(
 	if _, _, release.PruneSession, err = cut.TopologySession(
 		RetainedPruneTenant(operation), RetainedPruneClientID(operation),
 	); err != nil {
-		return SourceRelease{}, errors.Join(ErrPlanObservation, err)
+		return SourceRelease{}, fmt.Errorf("%w: prune session header: %w", ErrPlanObservation, err)
 	}
 	if _, _, release.CaptureSession, err = cut.TopologySession(
 		SourceCaptureTenant(operation), SourceCaptureClientID(operation),
 	); err != nil {
-		return SourceRelease{}, errors.Join(ErrPlanObservation, err)
+		return SourceRelease{}, fmt.Errorf("%w: capture session header: %w", ErrPlanObservation, err)
 	}
 	return release, nil
 }
