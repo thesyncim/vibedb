@@ -5,7 +5,7 @@
 VibeDB provides embedded SQL over JSON document tables through two Go surfaces:
 
 - **`database/sql`** (driver `"vibedb"`): standard Go pooling and scanning.
-- **`sql/driver` typed runtime**: explicit sessions, typed `Cell`s, and zero-alloc reuse.
+- **`sql/driver` typed runtime**: explicit sessions, typed `Cell`s, and cursor reuse (warm reused-cursor and point-read shapes allocate nothing in `sql/driver` allocation tests).
 
 See the [SQL reference](../reference/sql.md) for dialect syntax and
 [pgwire](pgwire.md) for network access.

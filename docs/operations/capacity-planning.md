@@ -8,14 +8,15 @@ your target workload and set OS-level RSS, disk, and file-descriptor limits.
 
 ## Admission watermarks (`ResourceGuard`)
 
-Both `vibedb-gateway serve` and `vibedb-shard serve-node` expose hard process
-memory and disk free-space admission watermarks via `internal/resourceguard`:
-
-- `-max-memory-bytes` — Rejects new work when process memory exceeds threshold.
-- `-min-free-disk-bytes` + `-disk-watermark-path` — Rejects writes when free
-  disk space falls below threshold.
-
-Metrics and refusal counts are exported on Prometheus `/metrics`.
+`vibedb-gateway serve`, `vibedb-shard serve-node`, and `vibedb-shard serve-rf3`
+refuse new requests above a memory watermark (`-max-memory-bytes`, by default
+90% of a finite cgroup limit) or below a free-disk watermark
+(`-min-free-disk-bytes`, `-disk-watermark-path`), and fail startup when
+listener caps do not fit `RLIMIT_NOFILE`. This is admission control, not a
+hard cap; defaults, the memory sample, and the Go soft memory limit are in
+[defaults and limits](../reference/limits.md#process-memory-and-file-descriptors).
+The gateway and `serve-node` export the samples and refusal counts on
+Prometheus `/metrics` ([observability](observability.md)).
 
 ## Key per-node bounds
 

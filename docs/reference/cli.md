@@ -59,7 +59,8 @@ vibedb cluster init-operator --ca-cert ca.pem --ca-key ca.key \
 vibedb cluster init-node --ca-cert ca.pem --ca-key ca.key \
   --trust-domain-from existing-leaf.pem --root /abs/node-data --out-dir /abs/node-out \
   --policy /abs/authorization-policy.vibejson [--update-policy] --failure-domain rack-4 \
-  --peer host:p1 --native host:p2 --snapshot host:p3 --control host:p4 [--gateway host:p5]
+  --peer host:p1 --native host:p2 --snapshot host:p3 --control host:p4 \
+  --grant-node <32-hex>[,<32-hex>...] [--gateway host:p5]
 
 # Renew a leaf certificate for its existing key (same service-key digest), then
 # apply it to the running process with SIGHUP
@@ -67,15 +68,20 @@ vibedb cluster rotate-cert --reuse-key --ca-cert ca.pem --ca-key ca.key \
   --cert leaf.pem --key leaf.key [--valid-for 8760h] [--node-descriptor node-descriptor.vibejson]
 
 # Without --reuse-key a new P-256 key is generated: the service-key digest
-# changes, so peers refuse the node until it is retired from every group and
-# enrolled again at a newer incarnation
+# changes, so peers refuse the node until a fresh physical peer record is
+# published and the process restarts
 vibedb cluster rotate-cert --ca-cert ca.pem --ca-key ca.key \
   --cert leaf.pem --key leaf.key [--valid-for 8760h] [--node-descriptor node-descriptor.vibejson]
 
 # Inspect or atomically edit authorization-policy.vibejson
 vibedb cluster policy show   --policy /abs/authorization-policy.vibejson
-vibedb cluster policy grant  --policy /abs/authorization-policy.vibejson --node-id <hex> <cap>...
-vibedb cluster policy revoke --policy /abs/authorization-policy.vibejson --node-id <hex> [--all | <cap>...]
+vibedb cluster policy grant  --policy /abs/authorization-policy.vibejson --node-id <hex> --capabilities <cap>[,<cap>...]
+vibedb cluster policy revoke --policy /abs/authorization-policy.vibejson --node-id <hex> (--all | --capabilities <cap>[,<cap>...])
+
+# Inspect, prune, or replay a PITR WAL archive (filesystem path or s3://)
+vibedb cluster pitr status  --archive <path|s3://...> [--json]
+vibedb cluster pitr prune   --archive <path|s3://...> --before <RFC3339|LSN>
+vibedb cluster pitr restore --archive <path|s3://...> (--to-timestamp <RFC3339> | --to-lsn <n> | --latest) --out <dir>
 
 # Check binary version window & peer rolling-upgrade compatibility
 vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json]
@@ -120,6 +126,8 @@ All CLI `RuntimeOps` flags are preserved across `SIGHUP` manifest reloads:
 | `-slow-query-threshold` | `0` | Log slow reads/writes exceeding duration (`0` disables) |
 | `-controller-lease-dir` | `""` | Shared dir for durable CAS-fenced controller lease failover |
 | `-controller-lease-key` / `-controller-lease-ttl` | `vibedb/controller/primary` / `10s` | Lease key and TTL when `-controller-lease-dir` is set |
+| `-pitr-archive-dir` / `-pitr-s3-bucket` | `""` / `""` | Continuous PITR WAL archive target, filesystem or S3-compatible (mutually exclusive; neither disables archiving); `-pitr-s3-endpoint`, `-pitr-s3-region`, `-pitr-s3-prefix`, `-pitr-s3-path-style` configure S3 |
+| `-pitr-interval` / `-pitr-max-segment-records` | `5s` / `4096` | Archive flush interval and WAL records per `VPIT` segment |
 
 Signals: `SIGUSR1` dumps `rf3-diagnostics.json`; `SIGINT`/`SIGTERM` stop
 cleanly. `SIGHUP` reloads TLS credentials from the manifest's certificate, key,

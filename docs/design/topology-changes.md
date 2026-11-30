@@ -21,7 +21,7 @@ controller memory. For commands, see [scaling](../operations/scaling.md),
   snapshot → promote to RF4 → transfer leader if source leads → publish catalog
   + drain old route → remove and retire source.
 
-## Seamless scale-out, scale-in, and frontend drain
+## Online scale-out, scale-in, and frontend drain
 
 ```mermaid
 stateDiagram-v2
@@ -102,14 +102,14 @@ bytes. Child roots follow the shard's rule,
   `CREATE TABLE`; no source is learned from a request. A retained child keeps
   its group, allocation generation, and digest, so it stays splittable under
   its root's entry. A non-retained child is derived on demand from the
-  catalog (see below) only when its root carries
+  catalog ([split-child sources](#split-child-sources)) only when its root carries
   `"descendant_roots": "nested"`; `vibedb cluster dev` sets that for node-log
   clusters, and roots provisioned by `CREATE TABLE` do not carry it.
 - A derived child is refused, before admission, when its creating operation
   is still journaled, its schema generation advanced, any replica moved off
   its creation replicas, its lineage is deeper than 8, or its nested root
   path exceeds 768 bytes. Each append-heavy split of the low child lengthens
-  the nested path; a flat child-root allocator is future work.
+  the nested path.
 - One split or move is admitted per pressure cut; a second hot source keeps
   its evidence and is picked up by a later cut.
 - A split cannot relieve a single hot key. The planner isolates a dominant
@@ -117,12 +117,14 @@ bytes. Child roots follow the shard's rule,
   action. `vibedb_hot_shard_unsplittable_sources` and
   `vibedb_hot_shard_unsplittable_windows_total` export it, and a move is
   nominated only at power-of-two streak lengths. Reads of a hot key can be
-  spread with `SET vibedb.read_policy = 'follower'`.
+  moved off the leader with `SET vibedb.read_policy = 'follower'` or
+  `'stale'`; both prefer the first reachable follower in route order and do
+  not spread load across followers.
 - Dynamic pressure sampling applies only to the shared node-log lane, which
   `vibedb cluster dev` always uses; per-group WAL processes use static rates.
 - The controller-driven replica-replacement process gate is Linux-only (skips
-  on Darwin); manual learner-promotion replacement runs on macOS in
-  `portable-rf3`.
+  on Darwin); on macOS, `portable-rf3` runs learner-promotion and membership
+  unit tests but no replica replacement.
 
 ## Source map
 

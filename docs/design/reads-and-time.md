@@ -136,16 +136,20 @@ sequenceDiagram
 | Raft & logical ticks | Term/index + 50 ms owner ticker | Commit order, elections, WAL cadence, checkpoints |
 | Catalog / execution pins | Monotone generations & applied-index intervals | Routing, route gates, cooldowns, request takeover |
 | Read authority | `CLOCK_BOOTTIME` elapsed clock | Leader read leases only |
+| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
 | Wall clock (UTC) | System clock | TLS cert validity, RPC deadlines, retry backoff |
 
-No consensus or ordering decision derives from UTC. CI runs
+Raft commit order, elections, routing, and catalog fences do not derive from
+UTC. A closed timestamp is emitted only after a quorum barrier, but the
+freshness bound of a `ReadStale` read assumes clock offsets stay within the
+HLC maximum offset. CI runs
 [`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) on
 Linux to qualify UTC steps (TLS fail-closed), logical pulses, leader isolation,
 and process `SIGSTOP`/resume.
 
 ## Limitations
 
-- Default non-transactional multi-group reads still use independent per-group
+- Default non-transactional multi-group reads use independent per-group
   cuts (global MVCC `ReadCut` is provided by `internal/hlc` +
   `internal/distributedtxn` for interactive multi-shard transactions).
 - Read authority is Linux-only and adds up to `D` to crash failover latency.

@@ -5,7 +5,7 @@
 Use this guide to choose a benchmark harness and follow VibeDB's measurement
 rules. Reusable comparison methods live in [benchmark methods](benchmarks/README.md);
 the separate formal registry [`bench/competitive/RESULTS.md`](../bench/competitive/RESULTS.md)
-currently has no endorsed entries.
+has no endorsed entries.
 
 ## Harnesses
 

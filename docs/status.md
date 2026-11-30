@@ -10,13 +10,13 @@ keep binaries, documentation, and data directories on the same build.
 
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
-| Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, automatic inline O(live) space reclamation & tail truncation (zero background compactor) | API and disk format can change |
+| Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, space reclaimed inline at commit and checkpoint with file tail truncation (no background compactor) | API and disk format can change |
 | Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming of every operator for `Collection.TinSearch` and SQL | A mutation hydrates the index into the Go heap; transactions with staged writes reject `==>` |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, `COPY FROM`/`COPY TO`, transactions, savepoints | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | Selected v3 flows, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend` | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), zero-dep OTLP/HTTP tracing (`internal/tracing`), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
-| Kubernetes | Disposable Kind qualification helper (`cmd/vibedb-operator`) and zero-dep reconciling operator for `VibeDBCluster` (`internal/k8soperator`) | Kind lane validates static topology; reconciling operator lacks multi-zone production qualification |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), OTLP/HTTP tracing (`internal/tracing`), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| Kubernetes | Disposable Kind qualification helper (`cmd/vibedb-operator`) and reconciling operator for `VibeDBCluster` (`internal/k8soperator`) | Kind lane validates static topology; reconciling operator lacks multi-zone production qualification |
 
 Generated ledgers link features directly to code and tests:
 [embedded capabilities](capabilities.md) and
@@ -27,7 +27,7 @@ evidence levels.
 ## Build and data compatibility
 
 - Reopen data only with the exact commit that wrote it. Rolling mixed-build
-  upgrades, downgrades, and cross-build restore are not yet qualified
+  upgrades, downgrades, and cross-build restore are not qualified
   end-to-end (`internal/clusterversion` and `vibedb cluster version --check-peers`
   provide pre-flight version-window checks).
 - Build identities require matching wire/disk grammar and symmetric capability
@@ -41,9 +41,9 @@ evidence levels.
 | Capability | Linux | macOS |
 | --- | --- | --- |
 | Embedded engine (all profiles) | Yes | Yes |
-| RF3 create, serve, restart, replica replacement | Yes | Yes (`ci.yml` `portable-rf3`) |
+| RF3 create, serve, restart | Yes | Yes (`ci.yml` `portable-rf3`) |
 | Quorum read-authority fast path | Default-on when clock qualifies | Unavailable (falls back to `ReadIndex`) |
-| Process fault, scaling, split, restore, and controller-driven replica-replacement qualifications | Yes | Not run (process gates skip on Darwin) |
+| Process fault, scaling, split, restore, and replica-replacement qualifications | Yes | Not run (process gates skip on Darwin) |
 
 See [durability](durability.md) for per-platform sync barriers.
 
@@ -59,7 +59,7 @@ See [durability](durability.md) for per-platform sync barriers.
   `io.ReaderAt`, for `Collection.TinSearch` and SQL `==>`/`SCORE()` alike:
   read-only queries never load postings into the Go heap (key and slot
   tables, document lengths, the term directory, and the dictionary stay
-  resident). The first mutation still hydrates the whole index, which then
+  resident). The first mutation hydrates the whole index, which then
   stays resident for the life of the process, and a reopen behind an
   unsaved write hydrates once to catch up
   ([search](api/search.md#limitations)).
@@ -87,29 +87,32 @@ See [durability](durability.md) for per-platform sync barriers.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`
   applies it (and a changed roots bundle) to running `serve-node`, `serve-rf3`,
   and gateway processes without closing connections;
-  `vibedb_tls_cert_not_after_seconds` exports expiry on gateway `/metrics`
+  `vibedb_tls_cert_not_after_seconds` exports expiry on gateway and
+  `serve-node` `/metrics`
   (shard-only `serve-rf3` has no Prometheus endpoint and logs expiry on
-  reload). A new key still needs the node retired and re-enrolled at a newer
-  incarnation. CA custody and issuance and multi-host process supervision are
+  reload). A new key needs a fresh physical peer record and a restart. CA
+  custody and issuance and multi-host process supervision are
   operator-provided.
 - **Multi-group read cuts & follower reads:** Multi-group scatter-gather reads
-  propagate a shared `hlc.ReadCut` snapshot (`internal/hlc`), and interactive
+  carry one HLC timestamp (`hlc.ReadCut`) to every target, but each group
+  serves its own current state, so outside a transaction the result is
+  independent per-group cuts. Interactive
   multi-shard transactions (`internal/distributedtxn`) provide HLC global MVCC
   with 2PC recovery. `SET vibedb.read_policy = 'follower'` serves read-only
   statements outside transactions from a follower, linearizably and without a
   clock assumption (leader barrier plus applied floor;
   [reads](design/reads-and-time.md#linearizable-follower-reads)); it costs one
-  extra leader round trip without data and always reads from the first
-  non-leader replica. Bounded-staleness `ReadStale` reads need no leader
+  extra leader round trip without data, reads from the first reachable
+  non-leader replica in route order, and falls back to the leader when that
+  follower cannot serve. Bounded-staleness `ReadStale` reads need no leader
   contact: `serve-rf3` and `serve-node` propagate quorum-proven closed
   timestamps over the peer stream
   ([reads](design/reads-and-time.md#bounded-staleness-follower-reads)). A
   session selects them with `SET vibedb.read_policy = 'stale'` and bounds them
   with `SET vibedb.read_staleness` (default 3 s, minimum 700 ms), as
-  `gateway.Profile` does for the Go API; no process test runs them through a
-  shipped binary. No follower read is a
-  snapshot at a chosen timestamp (`AS OF` is not supported), and multi-group
-  reads are independent per-group cuts.
+  `gateway.Profile` does for the Go API. No process test runs a follower or
+  stale read through a shipped binary. No follower read is a snapshot at a
+  chosen timestamp (`AS OF` is not supported).
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
   RF3 native data requests above memory and free-disk watermarks in the
   gateway, `serve-node`, and `serve-rf3`. On Linux it samples resident
@@ -117,14 +120,15 @@ See [durability](durability.md) for per-platform sync barriers.
   the cgroup limit, and fails startup when listener caps cannot fit in
   `RLIMIT_NOFILE`. It is admission control only: running work is not shed,
   outbound connection pools are not budgeted, and the Linux paths (cgroup,
-  `/proc`) are not yet exercised by a Linux qualification gate. The kernel OOM
+  `/proc`) are covered by unit tests only, not by a process qualification
+  gate. The kernel OOM
   killer and `EMFILE` remain the hard ceilings. See
   [defaults and limits](reference/limits.md#process-memory-and-file-descriptors).
 
 ## Verification and compatibility
 
 - **CI qualification:** See [qualification workflows](qualification/README.md)
-  for every workflow's bounds, runner, and pass criteria. Note that
+  for every workflow's bounds, runner, and pass criteria.
   `seamless-scale-in-out.yml` runs the `shared-runner` profile in CI, not the
   stricter `dedicated` hardware latency targets.
 - **Ground-truth & differential verification:** SQLancer metamorphic and

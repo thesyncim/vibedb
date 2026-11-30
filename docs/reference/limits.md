@@ -53,8 +53,9 @@ gated. The kernel OOM killer and `EMFILE` remain the hard ceilings.
 | SQL text / placeholders / depth / clause list | 16 MiB / 65,536 / 64 (subquery 32) / 1,024 | hard |
 | `database/sql` single param / all params / savepoints | 4 MiB / 16 MiB / 64 | hard |
 | `pgwire` startup / body / DataRow / Bind params | 10,000 B / 16 MiB / 16 MiB / 32,767 | hard |
-| `pgwire` stmts / portals / simple batch / retained buf | 1,024 / 1,024 / 1,024 / 16 MiB each | hard |
-| `pgwire` connections (standalone / dev gateway) | 128 (`-1` disables) / 16 (4 MiB result cap) | default / fixed |
+| `pgwire` stmts / portals / simple batch | 1,024 each | hard |
+| `pgwire` retained prepared-input and portal bytes / idle read buffer | 16 MiB each / 64 KiB | hard |
+| `pgwire` connections (standalone / dev gateway) | 128 (`-1` disables) / 16 (4 MiB result cap; no flag) | default |
 
 ## Routing and gateway profiles
 
@@ -63,11 +64,12 @@ gated. The kernel OOM killer and `EMFILE` remain the hard ceilings.
 | Virtual buckets | 20 bits (1,048,576; range 8–24) | default / hard |
 | Route candidates / targeted shards / manifest delta | 256 / 4,096 / 64 shards | default / hard |
 | Catalog file / NDJSON request line | 16 MiB / 1 MiB | hard |
+| `ReadStale` staleness (`Profile.Staleness`, `vibedb.read_staleness`) | 3 s default; 700 ms minimum (200 ms closed-timestamp emit interval + 500 ms maximum clock offset) | default / hard |
 | Native RF3 reads: concurrency / bytes / scatter | 256 (max 65,536) / 256 MiB (max 64 GiB) / 16 (max 1,024) | default / hard |
 
 | Operation class | Scatter | Concurrency | Aggregate rows / bytes | Per-shard rows / bytes | Whole / shard deadline |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `interactive` | no | 4 | 50,000 / 16 MiB | 50,000 / 16 MiB | 5 s / 2 s |
+| `interactive` | no | 32 | 50,000 / 16 MiB | 50,000 / 16 MiB | 5 s / 2 s |
 | `batch` | yes | 16 | 1,000,000 / 256 MiB | 500,000 / 128 MiB | 60 s / 30 s |
 | `admin` | yes | 32 | 10,000,000 / 1 GiB | 5,000,000 / 512 MiB | 5 min / 2 min |
 
@@ -76,15 +78,15 @@ gated. The kernel OOM killer and `EMFILE` remain the hard ceilings.
 | Resource | Value | Kind |
 | --- | ---: | --- |
 | Serving replicas / manifest groups / execution lanes | 3 / 4,096 / 8 (power of two, 1–64) | invariant / hard / default |
-| Node-log segment / max wave | 32 MiB / 20 MiB | default |
-| RF3 native conns / handshakes / frame pool / timeout | 64 / 16 / 112 MiB (max 1 GiB) / 15 s (max 5 min) | default / hard |
+| Node-log segment / max wave | 24 MiB / 16 MiB | default |
+| RF3 native conns / handshakes / frame pool / timeout | 512 / 64 / 112 MiB (max 1 GiB) / 15 s (max 5 min) | default / hard |
 | RF3 SQL req / result / work / rows / reservation | 1 MiB / 4 MiB / 8 MiB / 100,000 / 40 MiB | hard |
 | Replicated command / result / user relations / mutations | 16 MiB / 16 MiB / 59 / 65,536 | hard |
-| Frontend client conns / shard pool conns / replica-ctl | 1,024 (64 hs) / 4,096 (64 hs) / 32 (8 hs) | default |
+| Frontend client conns / shard pool conns / RF3 control / retired-source control | 1,024 (64 hs) / 4,096 (64 hs) / 256 (32 hs) / 32 (8 hs) | default |
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |
 | Migration rates: CPU & disk / net / active / workspace | 64 MiB/s (4 MiB) / 32 MiB/s (2 MiB) / 2 / 16 MiB | default |
 | Backup defaults: backups / artifacts / artifact / repo | 16 / 4,096 / 64 GiB / 256 GiB | default |
-| Schema rollout: plan / bundle / gw ops / shard storage | 4 MiB / 64 MiB / 64 / 1 GiB (256 records) | hard |
+| Schema rollout: manifest file / bundle / concurrent replica installs per gateway rollout / per-shard install storage | 4 MiB / 64 MiB / ≤64 / 1 GiB (256 records) | hard |
 | Exchange mailbox: batch / lifetime / static registry | 65,536 rows & 4 MiB / 16M rows & 1 GiB / 1,024 (512 MiB) | hard / default |
 
 ## Durable storage
@@ -93,7 +95,7 @@ gated. The kernel OOM killer and `EMFILE` remain the hard ceilings.
 | --- | ---: | --- |
 | Base page / default max extent / codec hard max | 4,096 B / 64 KiB / 64 MiB | invariant / default / hard |
 | Resident page cache / snapshot leases / retired extents | 64 MiB / 1,024 / 65,536 (max 16,777,216) | default / hard |
-| Exact index tuple / aliases / physical / page catalog | 4 comps (4,096 B) / 4,096 / 64 / 32 MiB | hard |
+| Exact index tuple / aliases / physical / page catalog | 4 components / 4,096 / 64 / 32 MiB | hard |
 | `txn.vtm` decision log | 1 MiB default (16 MiB hard; 64 participants/record) | default / hard |
 | Per-group Raft WAL (file / record / live) | 256 MiB / 80 MiB / 128 MiB (max 4 GiB / 96 MiB / 2 GiB) | default / hard |
 

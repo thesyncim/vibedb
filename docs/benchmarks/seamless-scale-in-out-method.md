@@ -10,9 +10,10 @@ retrying identical operation IDs.
 
 ## Workload and conservation
 
-- 16 open-loop workers (each holding SQL + mTLS native sessions); calibrates at
-  1,200 req/s (fallback 1,000 req/s on missed arrivals; fixed 400 req/s under
-  `shared-runner`).
+- 16 open-loop workers (each holding SQL + mTLS native sessions); calibration
+  descends 1,200 / 1,000 / 800 / 600 / 400 req/s and keeps the first rate that
+  completes ≥97% of offered load with no missed arrivals and p99 queue lag
+  ≤500 ms (fixed 400 req/s under `shared-runner`).
 - Zero errors, timeouts, or missed arrivals permitted; exact
   `(table, key, version, value, request)` acknowledgement digest must match
   post-stop verification.
@@ -26,7 +27,8 @@ Requires ≥5 baseline, ≥3 during, and ≥3 after 10-second windows (≥10,000
 samples/phase), plus markers `empty_target_at_enrollment`,
 `controller_restarted`, `target_restarted`, `duplicate_operation_stable`,
 `post_restart_operation_recovered`, `safe_to_stop`, `node_stopped`,
-`acknowledged_data_intact`, and `no_skipped_success` all equal to `1`.
+`acknowledged_data_intact`, `no_skipped_success`, `survivor_session_stable`,
+`retiring_session_blocked`, and `retiring_session_released` all equal to `1`.
 
 During-migration windows intersecting 10 s after an injected restart go to
 `during_recovery` (10 s pause/p99 ceiling); all other windows go to

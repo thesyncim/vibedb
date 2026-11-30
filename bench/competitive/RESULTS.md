@@ -6,12 +6,11 @@
 
 ## Registry status: no endorsed entries
 
-**There are currently zero endorsed competitive results.**
+**There are zero endorsed competitive results.**
 
-This registry has no admitted publication bundle. The repository separately
-retains [dated engineering benchmark reports](../../docs/benchmarks/README.md),
-including measurements with raw evidence. Those reports are scoped to their
-own methods and have not been admitted through this registry's contract.
+This registry has no admitted publication bundle. The
+[benchmark methods](../../docs/benchmarks/README.md) describe comparison
+protocols, not admitted results.
 
 For this harness:
 

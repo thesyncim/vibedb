@@ -32,7 +32,7 @@ reconstructs it), and **physically rooted** (primary root points to it).
   together.
 - **Fixed-capacity RF3 sidecars:** RF3 journals and `txn.vtm` use portable
   fixed-capacity allocation on macOS and Linux (validated at reopen without
-  rewriting). Strict private physical allocation remains opt-in on Linux
+  rewriting). Strict private physical allocation is opt-in on Linux
   ([strict allocation](../internal/storeio/strict_allocation_linux.go)).
 
 ## Low-level `store/durable` modes
@@ -48,9 +48,10 @@ reconstructs it), and **physically rooted** (primary root points to it).
 
 - `Collection.Flush` persists the current visible generation. `Database.Flush`
   walks collections sequentially (not a cross-collection cut).
-- `Close` stops admission, persists as required, and releases locks. Check
-  `CloseCompleted(err)` to distinguish retryable teardown (active snapshots/tx)
-  from a terminal close with a sticky error.
+- `Close` stops admission, persists as required, and releases locks.
+  `CloseCompleted()` stays false while teardown returned a retryable reader,
+  cache, or writer-unlock error; retry `Close` until it reports true. After
+  that, `Close` returns the same terminal error.
 - **Poison & unknown outcomes:** An append/sync error or
   `ErrCommitOutcomeUnknown` poisons writers. Stop writing, close, reopen the
   complete directory, and reconcile by application identity.

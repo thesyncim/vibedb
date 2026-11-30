@@ -3,8 +3,9 @@
 [Documentation](../README.md) / [Operations](README.md) / Hot-shard splits
 
 Hot data shards split automatically into three-replica child groups while
-traffic continues. There is no manual split or merge command. Qualified on
-Linux via `dev-hot-split.yml`. See
+traffic continues. There is no manual split or merge command. The Linux
+`dev-hot-split.yml` workflow checks one split of a PK-only base relation
+([deployment readiness](production-readiness.md) lists the other gates). See
 [topology changes](../design/topology-changes.md#hot-shard-splits) for the
 cutover pipeline.
 
@@ -15,9 +16,11 @@ cutover pipeline.
 2. The active controller publishes a pressure cut every `hot-shard-interval`
    (default 1 s).
 3. A shard triggers a split when its dominant resource is ≥90% of window
-   capacity in **6 of the last 8 windows**, promises ≥10% benefit, and is not
-   in its 8-window cooldown.
-4. At most one split (and one replica move) is admitted per pressure cut.
+   capacity in **6 of the last 8 windows**, its fast and slow pressure
+   averages are both ≥90%, the split promises ≥10% benefit, and the shard is
+   not in its 8-window cooldown.
+4. One split or replica move is admitted per pressure cut; a second hot shard
+   keeps its evidence for a later cut.
 
 ## Capacity configuration
 
@@ -43,14 +46,12 @@ measure and supply real capacity numbers for realistic workloads.
 ## Limitations
 
 - Automatic only (no manual split, pause, cancel, or cold-shard merge).
-- Each child consumes a group slot on 3 nodes (64-group manifest ceiling).
-- Cannot split a single hot key or the request-ledger group; repeated
-  descendant splits (retained and non-retained children) and unique/non-unique
-  global-index splits with atomic capture retirement and crash/reopen recovery
-  are qualified across `internal/splitcontroller`, `internal/rangesplit`,
-  `internal/replicatedstate`, and `sql/driver`, while multi-process Linux
-  launcher qualification for global-index and descendant splits is the
-  remaining ops step.
+- Each child consumes a group slot on 3 nodes (4,096-group manifest ceiling).
+- The request-ledger group is never split. A single hot key cannot be split:
+  it is counted by `vibedb_hot_shard_unsplittable_sources` and
+  `vibedb_hot_shard_unsplittable_windows_total` and no action is admitted.
+- Repeated descendant splits and global-index splits are covered by
+  in-process tests only ([topology changes](../design/topology-changes.md#limitations)).
 
 ## Source map
 

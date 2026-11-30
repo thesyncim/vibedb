@@ -10,7 +10,7 @@ build, original directories, operation/request IDs, and logs.
 | Symptom / message | Cause | Action |
 | --- | --- | --- |
 | `invalid local development cluster` | Relative/unclean root, nonempty first start, or mismatched `--replicas`/`--physical-nodes`/build | Use a clean absolute path; match original flags or start a fresh root |
-| `cluster root is too long for the PostgreSQL DDL Unix socket` | `<root>/node-1/pg-ddl.sock` exceeds OS socket path limit | Use a shorter root (≤80 chars) |
+| `cluster root is too long for the PostgreSQL DDL Unix socket` | `<root>/node-1/pg-ddl.sock` does not fit the Unix socket path field (104 bytes on macOS, 108 on Linux, including the terminator) | Use a shorter root |
 | `PostgreSQL endpoints must be distinct literal loopback addresses` | Non-loopback, `localhost`, `0.0.0.0`, or duplicate | Use distinct `127.0.0.1:<port>` addresses |
 | `development cluster readiness timeout` / `physical node <n> exited` | Child failed to start or crashed | Rerun with `--diagnostics-on-exit` for last 64 KiB of each node's stderr |
 | `psql` cannot connect | Node not ready, wrong port/user, or TLS mismatch | Check readiness line; loopback dev uses `user=local db=vibedb sslmode=disable` |

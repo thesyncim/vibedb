@@ -77,10 +77,12 @@ the byte-identical manifest and journals.
 
 ## Continuous PITR WAL archiving
 
-For continuous point-in-time recovery, `internal/pitr` provides SHA-256-chained
-WAL segment archiving, point-in-time replay, and a zero-dependency object store
-supporting both local filesystem (`store_file.go`) and S3 SigV4 (`store_s3.go`)
-backends.
+`internal/pitr` archives SHA-256-chained WAL segments to a local filesystem
+(`store_file.go`) or an S3-compatible bucket signed with SigV4
+(`store_s3.go`), and replays them to a point in time. `serve-node` and
+`serve-rf3` archive when `-pitr-archive-dir` or `-pitr-s3-bucket` is set;
+`vibedb cluster pitr status|prune|restore` inspects and replays an archive
+([CLI](../reference/cli.md#pki-policy-and-version)).
 
 ## Rules and limitations
 

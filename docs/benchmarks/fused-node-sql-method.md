@@ -2,8 +2,9 @@
 
 [Benchmark methods](README.md)
 
-`scripts/bench/run-fused-node-comparison.py` compares legacy multi-process RF3
-(parent) vs fused physical-node RF3 (candidate, 3 or 6 nodes) and CockroachDB
+`scripts/bench/run-fused-node-comparison.py` compares a parent revision
+(`--parent-ref`, default a pinned commit) vs a candidate revision
+(`--candidate-ref`, physical-node RF3 with 3 or 6 nodes) and CockroachDB
 v26.3.1 (pinned by digest, RF3, inter-node TLS, 512 MiB cache + 512 MiB SQL
 memory/node) in isolated Docker containers (12 CPUs, 24 GiB RAM, swap off).
 
@@ -21,8 +22,8 @@ python3 scripts/bench/run-fused-node-comparison.py /abs/new/evidence \
   --multigroup-workloads mixed_read_update --multigroup-clients 8 \
   --vibedb-sql-ports 5432,5433,5434,5435,5436,5437 --order both
 
-# Summarize pair:
-python3 scripts/bench/summarize-crdb-sql.py <report-a.json> <report-b.json>
+# Summarize a VibeDB report against a CockroachDB report:
+python3 scripts/bench/summarize-crdb-sql.py <vibedb.json> <cockroachdb.json>
 ```
 
 ## Protocol and gate
@@ -33,6 +34,7 @@ python3 scripts/bench/summarize-crdb-sql.py <report-a.json> <report-b.json>
 - **Verification:** Shared `rf3-sqlbench` binary (`integration/pgclient`)
   checks every returned field and full table contents after each trial;
   candidates capture `SIGUSR1` `rf3-diagnostics.json` deltas around each trial.
-- **Promotion gate:** ≥1.25× parent geomean throughput, ≤5% per-cell median
-  throughput regression, and ≤10% per-cell median p99 regression in both
-  engine orderings with zero failed/unverified trials.
+- **Promotion gate:** `manifest.json` records the thresholds (≥1.25× parent
+  geomean throughput, ≤5% per-cell throughput regression, ≤10% per-cell p99
+  regression, both orderings required) with status `not_evaluated`; the runner
+  does not apply them. It exits non-zero when any run fails or is incomplete.

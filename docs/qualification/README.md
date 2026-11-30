@@ -10,16 +10,16 @@ scenario. See [build and test](../development/build-and-test.md) and
 
 ## Standalone workflows
 
-| Workflow | Proves | Trigger | Gate / profile |
+| Workflow | Checks | Trigger | Gate / profile |
 | --- | --- | --- | --- |
 | [`seamless-scale-in-out.yml`](../../.github/workflows/seamless-scale-in-out.yml) | Online 3 → 4 → 3 physical-node scaling (≥3 cycles) under open-loop load with session continuity, restarts, and `safe_to_stop` | PR, `main`, manual | `VIBEDB_SEAMLESS_SCALE_E2E=1`, `shared-runner` |
-| [`fused-node-rf3.yml`](../../.github/workflows/fused-node-rf3.yml) | Physical nodes hosting many RF3 groups (3 and 6 nodes), live enrollment, `SIGKILL`, reopen | PR, `main`, manual | `VIBEDB_FUSED_RF3_PROCESS_E2E=1` |
+| [`fused-node-rf3.yml`](../../.github/workflows/fused-node-rf3.yml) | Physical nodes hosting many RF3 groups (3 and 6 nodes), live enrollment, `SIGKILL`, reopen | PR and `main` (path-filtered), manual | `VIBEDB_FUSED_RF3_PROCESS_E2E=1` |
 | [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml) | Gateway replacement, shard `SIGSTOP`/`SIGKILL`, lost terminal/ACK replay; multi-table read batches under partition (`count=3`) | PR, `main`, manual | `VIBEDB_DURABLE_RF3_PROCESS_E2E=1`, `VIBEDB_READ_BATCH_RF3_PROCESS_E2E=1` |
 | [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml) | Multi-table + global-index churn under leader kill and partition (`count=3`) | PR, `main`, manual | `VIBEDB_DURABLE_RF3_MULTIRELATION_E2E=1`, `VIBEDB_DURABLE_SQL_RF3_E2E=1` |
 | [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml) | Fresh-identity restore, global index serving, leader `SIGKILL` failover (`count=3`) | PR, `main`, manual | `VIBEDB_RESTORE_RF3_PROCESS_E2E=1` |
 | [`wal-retention.yml`](../../.github/workflows/wal-retention.yml) | Crash loop with bounded WAL growth (≤1 MiB), RSS, FD, and latency bounds (`count=3`) | PR, `main` | `VIBEDB_WAL_RETENTION_E2E=1` |
 | [`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) | UTC step TLS rejection, logical-pulse stall recovery, leader isolation retries, process suspend (`live_process_utc_step` not injected) | PR, manual | `scripts/ci/clock-fault-matrix.sh` |
-| [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml) | Zero-config and custom-table pressure-driven hot-shard splits + restart (`count=3`) | PR, manual | `VIBEDB_DEV_HOT_SPLIT_COUNT=3` |
+| [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml) | Zero-config and custom-table pressure-driven hot-shard splits + restart (`count=3`) | PR, manual | `VIBEDB_DEV_HOT_SPLIT_COUNT=3`, `VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE_E2E=1` |
 | [`competitive-evidence.yml`](../../.github/workflows/competitive-evidence.yml) | Bounded matched-durability competitive + RF3 smoke run with receipt | PR, manual | `scripts/bench/run-ci-competitive-evidence.sh` |
 | [`bench-gate.yml`](../../.github/workflows/bench-gate.yml) | Allocation gate (`allocs/op`, `B/op` vs base; time not gated) | PR | `go run ./bench/gate` |
 | [`packed-simd.yml`](../../.github/workflows/packed-simd.yml) | SIMD parity, `checkptr` race, scalar fallback, AMD64 AVX2 extrema check | PR (packed), manual | `VIBEDB_TEST_REQUIRE_AVX2=1` |
@@ -38,8 +38,9 @@ scenario. See [build and test](../development/build-and-test.md) and
   exhaustive RF3 quorum cuts.
 - **Repository contracts:** Six restore-activation publication cuts (`count=3`),
   stale generated contract checks, and deterministic Kubernetes manifest render.
-- **Portable RF3 (`ubuntu-latest` + `macos-latest`):** Create, write, restart,
-  and live replica replacement.
+- **Portable RF3 (`ubuntu-latest` + `macos-latest`):** Create a table, write,
+  restart, and read back; three `serve-rf3` processes elect a leader and answer
+  authenticated probes; learner-promotion and membership unit tests.
 - **Kubernetes RF3 (Kind):** Three-worker Kind cluster render, bootstrap,
   rolling restart, and readiness check.
 
