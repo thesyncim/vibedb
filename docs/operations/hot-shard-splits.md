@@ -52,10 +52,15 @@ measure and supply real capacity numbers for realistic workloads.
   a follower), `observation_behind_cursor` (no answering member holds the
   progress the row records), `sessions_held` (the source still holds
   exactly-once sessions), `pending_wave` (a retained request wave did not
-  settle on replay), and `action_unroutable` (a destination of the next action
-  has no shard-control route). A waiting split resumes from its row when the
+  settle on replay), `action_unroutable` (a destination of the next action
+  has no shard-control route), `source_owner_unreachable` (the source replica
+  that holds the split's progress did not answer), and
+  `source_transactions_active` (the seal is next and the source holds an open
+  distributed transaction). `source_owner_not_leader` clears by itself: every
+  pass asks the source leader to hand leadership back to that replica. A waiting split resumes from its row when the
   barrier clears; it never re-runs an earlier phase. A barrier held on every
-  pass names what is missing, typically a down or non-leading source replica
+  pass names what is missing, typically a down source replica or a
+  distributed transaction that no request is resolving
   ([split operation cursor](../design/topology-changes.md#split-operation-cursor)).
 - **Success check:** `split_completed` advances while existing keys remain
   readable.

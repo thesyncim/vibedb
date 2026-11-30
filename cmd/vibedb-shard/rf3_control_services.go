@@ -32,6 +32,7 @@ type rf3ControlServices struct {
 	backup, source, action, split, schema, schemaBuild                       shardcontrol.Handler
 	planObservation, admission, tail, terminal, childPrepare, restoreServing shardcontrol.Handler
 	nodeInfo, nodeControl, bootstrap, preparedAck, canonicalSource           shardcontrol.Handler
+	sourceOwner                                                              shardcontrol.Handler
 }
 
 func (services rf3ControlServices) mux() (*shardcontrol.Mux, error) {
@@ -64,6 +65,7 @@ func (services rf3ControlServices) mux() (*shardcontrol.Mux, error) {
 	add(splitcontroller.PlanAdmissionRequestDiscriminator(), services.admission)
 	add(splitcontroller.TailStreamRequestDiscriminator(), services.tail)
 	add(splitcontroller.TerminalRetirementRequestDiscriminator(), services.terminal)
+	add(splitcontroller.SourceOwnerRestoreRequestDiscriminator(), services.sourceOwner)
 	add(splitcontroller.ChildPrepareRequestDiscriminator(), services.childPrepare)
 	add(shardservice.RestoreServingRequestDiscriminator(), services.restoreServing)
 	add(nodecontrol.NodeInfoRequestDiscriminator(), services.nodeInfo)

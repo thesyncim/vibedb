@@ -23,10 +23,18 @@ type ControllerCatalog interface {
 
 // PlanObserver returns one coherent cut from the durable split, SQL, WAL,
 // runtime, and catalog-drain authorities. It receives the plan decoded from
-// RF3 and the row's phase, which selects the source member whose cut carries
-// the evidence that phase implies; it retains no process state.
+// RF3 and the row's phase and evidence owner, which select the source member
+// whose cut the decision reads; it retains no process state.
 type PlanObserver interface {
-	ObservePlan(context.Context, *Plan, SplitPhase) (SourceView, error)
+	ObservePlan(context.Context, *Plan, SourceSelection) (SourceView, error)
+}
+
+// SourceSelection names the source member cut a decision reads: the evidence
+// owner once the split has one, otherwise the member whose cut carries the
+// evidence the row's phase implies.
+type SourceSelection struct {
+	Phase SplitPhase
+	Owner uint64
 }
 
 type reconcileTriggerPayload struct {
@@ -79,12 +87,14 @@ type ControllerService struct {
 	admission PlanAdmissionCoordinator
 	gateway   GatewaySplitActionExecutor
 	preparer  CommittedPlanPreparer
+	owners    SourceOwnerRestorer
 }
 
 // ExecuteReplicatedOperation reconstructs and advances one operation directly
 // from catalog RF3. It owns no local progress record. Its order is fixed: a
 // Complete row is deleted without admission; otherwise the plan is admitted,
-// an outcome-unknown wave is replayed exactly, and only then is the source
+// leadership is offered back to the split's evidence owner, an
+// outcome-unknown wave is replayed exactly, and only then is the source
 // observed and the next step decided by Resume.
 func (service *ControllerService) ExecuteReplicatedOperation(
 	ctx context.Context,
@@ -129,6 +139,16 @@ func (service *ControllerService) ExecuteReplicatedOperation(
 			return Decision{}, admissionErr
 		}
 	}
+	if owner := SplitRowOwner(record); owner != 0 && service.owners != nil {
+		// Unjournaled and offered on every pass: a refusal, or a source that
+		// cannot be reached, is retried by the next pass while the split
+		// waits for its owner to lead.
+		if restoreErr := service.owners.RestoreSourceOwner(ctx, catalog, plan, owner); restoreErr != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return Decision{}, errors.Join(restoreErr, cause)
+			}
+		}
+	}
 	if len(record.Execution) != 0 && !record.ExecutionSettled {
 		// A destination may already have changed ownership. Obtaining another
 		// global cut is neither necessary nor safe as a prerequisite to replay:
@@ -153,7 +173,7 @@ func (service *ControllerService) ExecuteReplicatedOperation(
 			Cause: fmt.Errorf("replay action %d child %d: %w", action.Kind, action.Child, replayErr)}
 		return decision, recordSplitBarrier(ctx, service.catalog, current, BarrierPendingWave)
 	}
-	view, err := service.observer.ObservePlan(ctx, plan, SplitRowPhase(record))
+	view, err := service.observer.ObservePlan(ctx, plan, SourceSelection{Phase: SplitRowPhase(record), Owner: SplitRowOwner(record)})
 	if err != nil {
 		return Decision{}, err
 	}
@@ -172,13 +192,15 @@ func NewServingControllerService(
 	admission PlanAdmissionCoordinator,
 	gateway GatewaySplitActionExecutor,
 	preparer CommittedPlanPreparer,
+	owners SourceOwnerRestorer,
 ) (*ControllerService, error) {
-	if catalog == nil || observer == nil || router == nil || admission == nil || gateway == nil || preparer == nil {
+	if catalog == nil || observer == nil || router == nil || admission == nil || gateway == nil || preparer == nil ||
+		owners == nil {
 		return nil, ErrControllerTrigger
 	}
 	return &ControllerService{
 		catalog: catalog, observer: observer, router: router,
-		admission: admission, gateway: gateway, preparer: preparer,
+		admission: admission, gateway: gateway, preparer: preparer, owners: owners,
 	}, nil
 }
 

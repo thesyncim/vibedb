@@ -1287,6 +1287,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		backup: backupControl, source: donors.Control, action: actionControl,
 		split: splitRuntime.action, schema: schemaControl, planObservation: splitRuntime.observation.service,
 		admission: splitRuntime.admission, tail: splitRuntime.tail, terminal: splitRuntime.terminal, childPrepare: childPrepareControl,
+		sourceOwner:    splitRuntime.sourceOwner,
 		restoreServing: restoreServingControl, schemaBuild: schemaBuildControl, capacity: capacityControl,
 		preparation: preparationSource, enrollment: enrollmentControl, preparedAck: preparedAckControl, canonicalSource: canonicalSourceControl,
 	}

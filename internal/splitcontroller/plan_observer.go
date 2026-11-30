@@ -141,14 +141,14 @@ func NewCoherentPlanObserver(options CoherentPlanObserverOptions) (*CoherentPlan
 }
 
 func (observer *CoherentPlanObserver) ObservePlan(
-	ctx context.Context, plan *Plan, phase SplitPhase,
+	ctx context.Context, plan *Plan, selection SourceSelection,
 ) (SourceView, error) {
 	if observer == nil || ctx == nil || plan == nil {
 		return SourceView{}, ErrPlanObservation
 	}
 	var last error
 	for attempt := 0; attempt < observer.attempts; attempt++ {
-		view, retry, err := observer.observeAttempt(ctx, plan, phase)
+		view, retry, err := observer.observeAttempt(ctx, plan, selection)
 		if err == nil {
 			return view, nil
 		}
@@ -161,14 +161,14 @@ func (observer *CoherentPlanObserver) ObservePlan(
 }
 
 func (observer *CoherentPlanObserver) observeAttempt(
-	ctx context.Context, plan *Plan, phase SplitPhase,
+	ctx context.Context, plan *Plan, selection SourceSelection,
 ) (SourceView, bool, error) {
-	observed, member, leader, retry, err := observer.observeCut(ctx, plan, phase)
+	observed, member, leader, retry, err := observer.observeCut(ctx, plan, selection)
 	return SourceView{Observed: observed, Member: member, Leader: leader}, retry, err
 }
 
 func (observer *CoherentPlanObserver) observeCut(
-	ctx context.Context, plan *Plan, phase SplitPhase,
+	ctx context.Context, plan *Plan, selection SourceSelection,
 ) (Observation, uint64, uint64, bool, error) {
 	var member, leader uint64
 	catalog, err := observer.catalog.Read(ctx)
@@ -225,7 +225,7 @@ func (observer *CoherentPlanObserver) observeCut(
 		}
 		request := requests[index]
 		if index == sourceIndex {
-			cut, chosen, leaderMember, ok := selectSourceCut(plan, results[index].source, phase)
+			cut, chosen, leaderMember, ok := selectSourceCut(plan, results[index].source, selection)
 			if !ok {
 				return Observation{}, 0, 0, false, fmt.Errorf("%w: no source member answered", ErrPlanObservation)
 			}
@@ -303,13 +303,16 @@ func (observer *CoherentPlanObserver) observeCut(
 // actions, so the leader's cut is used only when it carries the evidence the
 // row's phase implies; otherwise the cut with the most evidence that does.
 // When no cut carries it, the leader's (or the first) cut is returned and
-// Resume finds it behind the cursor.
+// Resume finds it behind the cursor. Once the split has an evidence owner,
+// only the owner's cut is used; without it the leader's (or the first) cut
+// is returned and Resume finds the owner unreachable.
 func selectSourceCut(
-	plan *Plan, cuts []SourcePlanObservation, phase SplitPhase,
+	plan *Plan, cuts []SourcePlanObservation, selection SourceSelection,
 ) (SourcePlanObservation, uint64, uint64, bool) {
 	if len(cuts) == 0 {
 		return SourcePlanObservation{}, 0, 0, false
 	}
+	phase := selection.Phase
 	leaderIndex := -1
 	for index := range cuts {
 		status := sourceCutStatus(cuts[index])
@@ -323,7 +326,13 @@ func selectSourceCut(
 		leader = sourceCutStatus(cuts[leaderIndex]).MemberID
 	}
 	chosen := leaderIndex
-	if phase > PhaseCapture {
+	if selection.Owner != 0 {
+		for index := range cuts {
+			if sourceCutStatus(cuts[index]).MemberID == selection.Owner {
+				return cuts[index], selection.Owner, leader, true
+			}
+		}
+	} else if phase > PhaseCapture {
 		implied := impliedEvidence(phase)
 		carries := func(index int) bool {
 			return implied&^sourceCutEvidence(cuts[index]) == 0

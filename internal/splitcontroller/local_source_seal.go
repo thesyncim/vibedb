@@ -52,6 +52,12 @@ func (a *LocalSourceActions) ExecuteSealSource(
 		if a.sealApplied(plan, state, tail, cutState) {
 			return nil
 		}
+		if cutState.Applied > state.Applied {
+			// The source applied past this action's cut without the seal. The
+			// exact request can never propose again; a new decision must
+			// observe the source first.
+			return errors.Join(ErrActionWitnessStale, ErrTopologyConflict)
+		}
 		return ErrTopologyConflict
 	}
 	placementErr := plan.validateGlobalIndexCut(cut)

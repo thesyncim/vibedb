@@ -8,6 +8,8 @@ import (
 	"fmt"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -27,6 +29,56 @@ type ShardActionRuntime interface {
 // the witness, then executes only local proof-checking primitives.
 type WitnessedShardActionRuntime interface {
 	ExecuteWitnessedAction(context.Context, shardcontrol.Request, remoteStepPayload, Observation) error
+}
+
+// ErrActionWitnessStale reports that the source applied past the cut an
+// action's witness names, without the action's effect. The exact request can
+// never take effect afterwards.
+var ErrActionWitnessStale = errors.New("splitcontroller: action witness is behind the source")
+
+// RemoteActionWitnessServing is the source serving state an action's witness
+// was decided from. A witness carries the term of the member that answered
+// the observation; once that member is in a later term, every fenced use of
+// the witness is refused, so the exact request can never take effect.
+func RemoteActionWitnessServing(request shardcontrol.Request) (raftservice.ServingState, error) {
+	payload, err := openRemoteStepPayload(request)
+	if err != nil {
+		return raftservice.ServingState{}, err
+	}
+	return openWireServingState(payload.Serving)
+}
+
+// RemoteActionWitnessTermPassed reports that the source member whose serving
+// state a source action's witness carries is, on this node, in a later term.
+// The witness's fence is then refused by every fenced source primitive, so the
+// exact request can never take effect.
+func RemoteActionWitnessTermPassed(
+	ctx context.Context,
+	local interface {
+		Probe(context.Context, raftmember.GroupKey) (raftservice.ServingState, error)
+	},
+	target raftmember.GroupKey, request shardcontrol.Request,
+) bool {
+	if ctx == nil || local == nil {
+		return false
+	}
+	witness, err := RemoteActionWitnessServing(request)
+	if err != nil || witness.Identity.Group != target || witness.Status.MemberID == 0 || witness.Status.Term == 0 {
+		return false
+	}
+	current, err := local.Probe(ctx, target)
+	return err == nil && current.Status.MemberID == witness.Status.MemberID && current.Status.Term > witness.Status.Term
+}
+
+// RemoteActionConflict is the journaled refusal of a request that had no
+// effect and never will. The controller settles its wave and decides again
+// from a fresh observation.
+func RemoteActionConflict(request shardcontrol.Request) shardcontrol.Response {
+	resultPayload := []byte(`{"accepted":false}`)
+	return shardcontrol.Response{
+		Code: shardcontrol.ResultConflict, Operation: request.Operation, Step: request.Step,
+		ResultDigest: sha256.Sum256(append(request.Step[:], resultPayload...)), Payload: resultPayload,
+	}
 }
 
 // RemoteActionService validates the independently reconstructed action before
@@ -59,6 +111,12 @@ func (service *RemoteActionService) ExecuteAction(
 			return shardcontrol.Response{}, fmt.Errorf("%w: open action observation: %w", ErrRemoteExecution, openErr)
 		}
 		if err = witnessed.ExecuteWitnessedAction(ctx, request, payload, observed); err != nil {
+			if errors.Is(err, ErrActionWitnessStale) {
+				// A definite, journaled refusal: this exact request had no
+				// effect and never will, so its wave may settle and the
+				// controller decide again from a fresh observation.
+				return RemoteActionConflict(request), nil
+			}
 			return shardcontrol.Response{}, err
 		}
 		resultPayload := []byte(`{"accepted":true}`)

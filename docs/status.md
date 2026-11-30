@@ -85,8 +85,9 @@ See [durability](durability.md) for per-platform sync barriers.
   including on a shard-only `serve-rf3` node that proposes through a
   gateway. A split's catalog cursor never returns to an earlier phase; a pass
   that cannot act records a barrier reason instead (in-process qualified). A
-  split whose source leadership moves off the replica that ran it waits
-  until that replica leads again, and cannot finish if that replica is lost.
+  split's source leadership is handed back to the replica that holds its
+  progress on every controller pass; the split waits while that replica is
+  down and cannot finish if it is lost.
   A source's relation set must
   fit one
   40 KiB plan intent (24 KiB for three relations); a wider source is refused

@@ -38,6 +38,8 @@ type rf3SplitServingRuntime struct {
 	tail      shardcontrol.Handler
 	artifact  shardcontrol.Handler
 	terminal  shardcontrol.Handler
+	// sourceOwner returns source leadership to a split's evidence owner.
+	sourceOwner shardcontrol.Handler
 }
 
 type rf3SplitServingOptions struct {
@@ -207,17 +209,6 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 					RetireFactory:      topologyFactory,
 					PruneLimits:        rangesplit.RetainedPruneLimits{MaxKeys: plan.RetainedPruneKeyLimit()},
 					ArtifactChunkBytes: rangesplit.DefaultChildArtifactChunkBytes,
-					RecoverArtifacts: func(ctx context.Context, plan *splitcontroller.Plan, observed splitcontroller.Observation) (bool, error) {
-						// The durable action witness predates a possible election.
-						// Leadership transfer must use the current local serving fence;
-						// the admitted plan and immutable artifact proof stay unchanged.
-						serving, err := options.owners.Probe(ctx, identity.Group)
-						if err != nil {
-							return false, err
-						}
-						observed.SourceStatus, observed.SourceServing = serving.Status, serving
-						return splitcontroller.RecoverSourceArtifactOwner(ctx, plan, observed, opener, options.deadline, options.owners)
-					},
 				})
 				if openErr != nil {
 					return nil, openErr
@@ -446,7 +437,16 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 	if err != nil {
 		return closeOnError(err)
 	}
+	sourceOwner, err := splitcontroller.NewSourceOwnerRestoreService(
+		options.owners, func(peer rafttransport.PeerIdentity, _ splitcontroller.SourceOwnerRestore) bool {
+			return options.policy.Check(peer.Node, serviceauthz.CapabilityTopology) == serviceauthz.DecisionAllow
+		}, options.deadline, options.deadline,
+	)
+	if err != nil {
+		return closeOnError(err)
+	}
 	result.admission, result.tail, result.artifact, result.terminal = admission, tail, artifact, terminal
+	result.sourceOwner = sourceOwner
 	return result, nil
 }
 
@@ -620,6 +620,12 @@ func (actions rf3LeaderSplitActions) ExecuteAction(ctx context.Context, peer raf
 		if state.Status.MemberID == 0 || state.Status.LeaderID != state.Status.MemberID {
 			return protocol.Response{}, splitcontroller.ErrShardControlNotLeader
 		}
+	}
+	// A witness from an earlier term of its source member is refused by
+	// every fenced source primitive; answer it with a journaled Conflict so
+	// its wave settles instead of replaying forever.
+	if splitcontroller.RemoteActionWitnessTermPassed(ctx, actions.owners, target.Group, request) {
+		return splitcontroller.RemoteActionConflict(request), nil
 	}
 	return actions.next.ExecuteAction(ctx, peer, request)
 }

@@ -154,6 +154,11 @@ func ExecuteReplicatedStep(
 	if present && record.Cursor[0] != 0 {
 		owner = record.Cursor[gateway.SplitCursorOwner]
 	}
+	if owner == 0 && decision.Phase >= PhaseArtifacts {
+		// The member whose capture the first artifact action reads owns
+		// every later source action and every later source observation.
+		owner = view.Member
+	}
 	wantCursor := operationCursor(action, decision.Phase, owner)
 	wantProof := operationProof(id, wantCursor)
 	switch {

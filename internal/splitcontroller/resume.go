@@ -73,18 +73,26 @@ const (
 	// BarrierActionUnroutable: a destination of the decided action has no
 	// exact shard-control route.
 	BarrierActionUnroutable
+	// BarrierSourceOwnerUnreachable: the source member that owns the split's
+	// evidence did not answer.
+	BarrierSourceOwnerUnreachable
+	// BarrierSourceTransactionsActive: the source still has open distributed
+	// transactions, which an ownership seal refuses.
+	BarrierSourceTransactionsActive
 	// BarrierReasonCount bounds the reason values.
 	BarrierReasonCount
 )
 
 var barrierReasonNames = [BarrierReasonCount]string{
-	BarrierNone:                    "none",
-	BarrierSourceLeaderUnknown:     "source_leader_unknown",
-	BarrierSourceOwnerNotLeader:    "source_owner_not_leader",
-	BarrierObservationBehindCursor: "observation_behind_cursor",
-	BarrierSessionsHeld:            "sessions_held",
-	BarrierPendingWave:             "pending_wave",
-	BarrierActionUnroutable:        "action_unroutable",
+	BarrierNone:                     "none",
+	BarrierSourceLeaderUnknown:      "source_leader_unknown",
+	BarrierSourceOwnerNotLeader:     "source_owner_not_leader",
+	BarrierObservationBehindCursor:  "observation_behind_cursor",
+	BarrierSessionsHeld:             "sessions_held",
+	BarrierPendingWave:              "pending_wave",
+	BarrierActionUnroutable:         "action_unroutable",
+	BarrierSourceOwnerUnreachable:   "source_owner_unreachable",
+	BarrierSourceTransactionsActive: "source_transactions_active",
 }
 
 func (reason BarrierReason) String() string {
@@ -109,13 +117,24 @@ type Decision struct {
 func (decision Decision) Waiting() bool { return decision.Barrier != BarrierNone }
 
 // SourceView is the observation a decision is made from, with the source
-// members the observer heard from.
+// members the observer heard from. Once a split has an evidence owner, the
+// observer reads the source only from that owner: Member differs from the
+// owner exactly when the owner did not answer.
 type SourceView struct {
 	Observed Observation
 	// Member is the source member whose cut Observed carries.
 	Member uint64
 	// Leader is the source member that answered as leader; zero when none did.
 	Leader uint64
+}
+
+// SplitRowOwner is the source member that owns a split's member-local
+// evidence; zero before the cursor first reaches BuildArtifacts.
+func SplitRowOwner(record gateway.ReplicatedOperationRecord) uint64 {
+	if record.Kind != gateway.ReplicatedOperationSplit || record.Cursor[0] == 0 {
+		return 0
+	}
+	return record.Cursor[gateway.SplitCursorOwner]
 }
 
 // SplitRowPhase is the phase high-water mark of a split row; zero while its
@@ -273,6 +292,10 @@ func Resume(plan *Plan, row gateway.ReplicatedOperationRecord, view SourceView) 
 	wait := func(reason BarrierReason, cause error) (Decision, error) {
 		return Decision{Phase: rowPhase, Barrier: reason, Cause: cause}, nil
 	}
+	if owner := SplitRowOwner(row); owner != 0 && view.Member != owner {
+		return wait(BarrierSourceOwnerUnreachable, fmt.Errorf(
+			"evidence owner member %d did not answer (leader %d)", owner, view.Leader))
+	}
 	evidence := observationEvidence(view.Observed)
 	if missing := impliedEvidence(rowPhase) &^ evidence; missing != 0 {
 		return wait(BarrierObservationBehindCursor, fmt.Errorf(
@@ -293,6 +316,11 @@ func Resume(plan *Plan, row gateway.ReplicatedOperationRecord, view SourceView) 
 		}
 		return wait(BarrierSourceLeaderUnknown, fmt.Errorf(
 			"member %d holds %v; no member answered as leader", view.Member, evidence))
+	}
+	if action.Kind == ActionSealSource && view.Observed.SourceState.ActiveTransactionCount != 0 {
+		return wait(BarrierSourceTransactionsActive, fmt.Errorf(
+			"source holds %d active transaction(s) at applied %d",
+			view.Observed.SourceState.ActiveTransactionCount, view.Observed.SourceState.Applied))
 	}
 	phase, ok := phaseOf(plan, action, view.Observed)
 	if !ok {

@@ -61,8 +61,8 @@ prune retained → complete`.
 
 A split's catalog-RF3 operation row is its only progress record. Cursor slots
 0-2 name the current action (kind, child, catalog generation); slot 3 is the
-phase high-water mark; slot 4 is reserved for the source evidence owner and,
-once nonzero, never changes; slot 5 is the barrier reason. Phases are 1
+phase high-water mark; slot 4 is the source evidence owner and, once nonzero,
+never changes; slot 5 is the barrier reason. Phases are 1
 capture, 2 artifacts, 3 stage (child staging, unsealed tail catch-up, and the
 seal proposal), 4 seal applied, 5 certify (sealed tail, cutover certificate),
 6 children, 7 publish, 8 drain, 9 prune (including capture retirement and
@@ -77,14 +77,24 @@ controller loop does not count it as progress. Before an action is journaled,
 every destination's shard-control route is resolved; an action that cannot
 reach a destination is the `action_unroutable` barrier. A row that retains an
 outcome-unknown wave replays that wave before observing; a replay that does not
-settle is the `pending_wave` barrier. A row already Complete is deleted without
-admission or observation.
+settle is the `pending_wave` barrier. A destination answers a request that can
+never take effect (a seal whose witness the source has applied past) with a
+journaled Conflict; the wave then settles and the next pass decides from a new
+observation. A row already Complete is deleted without admission or
+observation.
 
 Source progress (capture descriptor, artifacts, tail, certificate, prune
 cursor) is stored only on the members that executed the source actions. The
-observer reads every source member and, past the capture phase, uses the
-leader's cut only when it carries the evidence the row's phase implies;
-otherwise it uses the cut of a member that does. Barrier reasons:
+member whose capture the first BuildArtifacts reads becomes the evidence owner
+(slot 4). From then on the source is observed only through the owner, and
+every source action is sent to the owner. Before that, the observer uses the
+leader's cut. Each pass, before it replays or observes, the controller sends
+an unjournaled restore to every source member; the leader, if it is not the
+owner, hands leadership to the owner (`TransferSplitSourceLeadership`, which
+needs the leader's fence and a caught-up owner). A refused or lost restore is
+offered again on the next pass. A seal is not decided while the source holds
+an open distributed transaction, which the ownership transition refuses.
+Barrier reasons:
 
 | Reason | Meaning |
 |---|---|
@@ -94,9 +104,14 @@ otherwise it uses the cut of a member that does. Barrier reasons:
 | `sessions_held` | The source still holds exactly-once sessions at the seal or the publication. |
 | `pending_wave` | The retained outcome-unknown wave did not settle on replay. |
 | `action_unroutable` | A destination of the decided action has no exact shard-control route. |
+| `source_owner_unreachable` | The evidence owner did not answer. |
+| `source_transactions_active` | The seal is next and the source holds an open distributed transaction. |
 
 A waiting split holds every effect it has applied and resumes from the same
-row when the barrier clears; it never re-runs an earlier phase.
+row when the barrier clears; it never re-runs an earlier phase. A split whose
+owner is down waits for it; when the owner returns, the restore makes it the
+leader again and the split continues. A split whose owner is lost for good
+cannot finish.
 
 ## Migration pacing
 
@@ -161,10 +176,10 @@ bytes. Child roots follow the shard's rule,
   split's activation or a schema capture). The same step retires and releases
   the sessions the split opened on the source. A snapshot taken while an
   activation exists carries the row and the installed replica attaches the
-  capture. A split whose source leadership moves off the replica that ran it
-  waits (`source_owner_not_leader`) until that replica leads again; nothing
-  moves leadership back. While that replica is down the split waits
-  (`observation_behind_cursor`), and if it is lost the split cannot finish.
+  capture. A split whose source leadership moves off its evidence owner
+  hands leadership back to the owner on the next controller pass. While the
+  owner is down the split waits (`source_owner_unreachable`); if the owner is
+  lost for good the split cannot finish.
 - Split roots are an explicit inventory registered at gateway startup and
   `CREATE TABLE`; no source is learned from a request. A retained child keeps
   its group, allocation generation, and digest, so it stays splittable under

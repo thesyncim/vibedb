@@ -116,16 +116,6 @@ func (grants *DynamicShardActionGrants) resolve(
 			}
 			source := candidate.Target
 			if target.Member == 0 {
-				// Only artifact recovery follows the leader; other actions
-				// retain their exact destination and all authority fields.
-				source.Member = 0
-				if source == target {
-					grant, found = candidate, true
-					grant.Target, grant.Actions = target, candidate.Actions&actionBit(ActionBuildArtifacts)
-					break
-				}
-			}
-			if target.Member == 0 {
 				continue
 			}
 			sealed := source

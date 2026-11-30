@@ -114,7 +114,11 @@ func executeRemoteActionWave(ctx context.Context, journal ReplicatedOperationJou
 				failures[index] = err
 				return
 			}
-			if response.Code != shardcontrol.ResultAccepted || response.Operation != request.Operation || response.Step != request.Step {
+			// Conflict is the destination's journaled refusal of a request that
+			// had no effect and never will: the wave is settled all the same,
+			// and the next pass decides from a fresh observation.
+			if response.Code != shardcontrol.ResultAccepted && response.Code != shardcontrol.ResultConflict ||
+				response.Operation != request.Operation || response.Step != request.Step {
 				failures[index] = ErrRemoteExecution
 			}
 		}(index)

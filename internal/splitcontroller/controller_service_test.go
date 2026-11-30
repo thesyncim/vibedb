@@ -72,7 +72,7 @@ func TestDirectControllerPassKeepsCatalogAuthorityInGateway(t *testing.T) {
 }
 
 func (observer *testPlanObserver) ObservePlan(
-	_ context.Context, plan *Plan, _ SplitPhase,
+	_ context.Context, plan *Plan, _ SourceSelection,
 ) (SourceView, error) {
 	if plan.OperationID() != observer.operation {
 		return SourceView{}, ErrControllerTrigger

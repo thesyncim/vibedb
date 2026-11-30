@@ -134,11 +134,11 @@ func TestCoherentPlanObserverUsesBoundedParallelExactWaveAndRestarts(t *testing.
 		}
 		return observer
 	}
-	first, err := newObserver().ObservePlan(t.Context(), plan, PhasePreparation)
+	first, err := newObserver().ObservePlan(t.Context(), plan, SourceSelection{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := newObserver().ObservePlan(t.Context(), plan, PhasePreparation)
+	second, err := newObserver().ObservePlan(t.Context(), plan, SourceSelection{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +189,7 @@ func TestCoherentPlanObserverRetriesMixedCatalogCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	observed, err := observer.ObservePlan(t.Context(), plan, PhasePreparation)
+	observed, err := observer.ObservePlan(t.Context(), plan, SourceSelection{})
 	if err != nil || observed.Observed.Catalog.Generation() != source.Generation() {
 		t.Fatalf("observation=%+v err=%v", observed, err)
 	}
@@ -215,7 +215,7 @@ func TestCoherentPlanObserverRejectsUnboundResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = observer.ObservePlan(t.Context(), plan, PhasePreparation); !errors.Is(err, ErrPlanObservation) {
+	if _, err = observer.ObservePlan(t.Context(), plan, SourceSelection{}); !errors.Is(err, ErrPlanObservation) {
 		t.Fatalf("unbound response error=%v", err)
 	}
 }

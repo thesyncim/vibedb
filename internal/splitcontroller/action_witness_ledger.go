@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 )
 
 const (
@@ -132,11 +133,15 @@ func BeginActionWitness(leases []*RuntimeStoreLease, witness ActionWitness) erro
 		}
 		if present {
 			prior, openErr := OpenActionWitness(current.Payload)
-			if openErr != nil || prior.Operation != witness.Operation || prior.PlanDigest != witness.PlanDigest ||
-				prior.CatalogGeneration > witness.CatalogGeneration || prior.Sequence > witness.Sequence ||
-				prior.Sequence == witness.Sequence && !sameActionWitnessStep(prior, witness) ||
-				prior.Sequence < witness.Sequence && !prior.Settled {
-				return errors.Join(ErrRemoteExecution, openErr)
+			switch {
+			case openErr != nil || prior.Operation != witness.Operation || prior.PlanDigest != witness.PlanDigest:
+				return errors.Join(fmt.Errorf("%w: local action witness names another plan", ErrRemoteExecution), openErr)
+			case prior.CatalogGeneration > witness.CatalogGeneration || prior.Sequence > witness.Sequence:
+				return fmt.Errorf("%w: action sequence %d is behind local witness %d", ErrRemoteExecution, witness.Sequence, prior.Sequence)
+			case prior.Sequence == witness.Sequence && !sameActionWitnessStep(prior, witness):
+				return fmt.Errorf("%w: action sequence %d names another step", ErrRemoteExecution, witness.Sequence)
+			case prior.Sequence < witness.Sequence && !prior.Settled:
+				return fmt.Errorf("%w: action sequence %d follows unsettled local witness %d", ErrRemoteExecution, witness.Sequence, prior.Sequence)
 			}
 			if prior.Sequence == witness.Sequence {
 				continue
