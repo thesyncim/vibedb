@@ -147,8 +147,8 @@ func assertFileSnapshotMatchesModel(t *testing.T, fileSnapshot *Snapshot, model 
 }
 
 func TestFileStoreCrashImagesRecoverWholeGeneration(t *testing.T) {
-	file, collection, options := openCrashSweepStore(t, false)
-	tearKeyUpdateCommit(t, file, collection, options)
+	file, collection, recorder, options := openCrashSweepStore(t, false)
+	tearKeyUpdateCommit(t, file, collection, recorder, options)
 }
 
 // TestFileStoreCrashImagesRecoverAcrossTailTruncation tears the commit whose
@@ -159,11 +159,11 @@ func TestFileStoreCrashImagesRecoverWholeGeneration(t *testing.T) {
 // commit must keep the pre-truncation length, because a crash inside the commit
 // happens before the truncation.
 func TestFileStoreCrashImagesRecoverAcrossTailTruncation(t *testing.T) {
-	file, collection, options := openCrashSweepStore(t, true)
+	file, collection, recorder, options := openCrashSweepStore(t, true)
 	pinTailBehindAlternateRoot(t, file, collection)
-	before, after := tearKeyUpdateCommit(t, file, collection, options)
-	if len(after) >= len(before) {
-		t.Fatalf("commit under test did not truncate the tail: %d -> %d bytes", len(before), len(after))
+	before, flushed := tearKeyUpdateCommit(t, file, collection, recorder, options)
+	if len(flushed) >= len(before) {
+		t.Fatalf("commit under test did not truncate the tail: %d -> %d bytes", len(before), len(flushed))
 	}
 }
 
@@ -211,7 +211,7 @@ func pinTailBehindAlternateRoot(t *testing.T, file *os.File, collection *Collect
 // openCrashSweepStore loads twelve documents on the async lane. flushEachPut
 // commits them one generation per device commit; otherwise the committer may
 // group them, which varies which generations reach the superblock slots.
-func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Collection, Options) {
+func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Collection, *deviceCommitRecorder, Options) {
 	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "file-store-crash-source-*")
 	if err != nil {
@@ -230,10 +230,7 @@ func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Collection
 	options.BufferCount = 1024
 	options.MaxRetiredExtents = 1024
 	options.Indexes = []store.IndexDefinition{{Name: "status", Paths: []string{"/status"}}}
-	collection, err := Create(file, options)
-	if err != nil {
-		t.Fatal(err)
-	}
+	collection, recorder := createRecordedStore(t, file, options)
 	for i := range 12 {
 		doc := []byte(fmt.Sprintf(`{"id":%d,"status":"old","padding":%q}`, i, strings.Repeat("a", i*80)))
 		if _, err := collection.Put([]byte(fmt.Sprintf("key-%02d", i)), doc); err != nil {
@@ -250,32 +247,39 @@ func openCrashSweepStore(t *testing.T, flushEachPut bool) (*os.File, *Collection
 	if err := collection.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	return file, collection, options
+	return file, collection, recorder, options
 }
 
 // tearKeyUpdateCommit rewrites key-03, closes the store, and recovers every torn
-// image of that one commit. It returns the store bytes around the commit.
-func tearKeyUpdateCommit(t *testing.T, file *os.File, collection *Collection, options Options) (before, after []byte) {
+// image of the device commit that carried it. It returns the store bytes
+// before that commit and as Flush left them.
+func tearKeyUpdateCommit(
+	t *testing.T, file *os.File, collection *Collection, recorder *deviceCommitRecorder, options Options,
+) (before, flushed []byte) {
 	t.Helper()
-	oldGeneration := collection.Generation()
 	oldValue, ok, err := collection.AppendRaw(nil, []byte("key-03"))
 	if err != nil || !ok {
 		t.Fatal(err)
 	}
-	before, err = os.ReadFile(file.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
 	newInput := []byte(fmt.Sprintf(`{"id":3,"status":"new","padding":%q}`, strings.Repeat("z", 7000)))
 	newValue := canonicalDurableTestDocument(t, newInput)
-	if created, err := collection.Put([]byte("key-03"), newInput); err != nil || created {
-		t.Fatalf("update = (%v,%v)", created, err)
+	commits := recorder.capture(t, collection, func() {
+		if created, err := collection.Put([]byte("key-03"), newInput); err != nil || created {
+			t.Fatalf("update = (%v,%v)", created, err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// The recovered-value oracle below knows two states, so the update must be
+	// the only device commit; a Flush that also reclaimed would add roots this
+	// sweep does not model.
+	if len(commits) != 1 {
+		t.Fatalf("key update issued %d device commits, want 1", len(commits))
 	}
-	if err := collection.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	newGeneration := collection.Generation()
-	after, err = os.ReadFile(file.Name())
+	before = commits[0].before
+	after := commits[0].after
+	flushed, err = os.ReadFile(file.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,24 +289,23 @@ func tearKeyUpdateCommit(t *testing.T, file *os.File, collection *Collection, op
 
 	pageSize := options.PageSize
 	dataStart := testMutableDataStart(pageSize)
+	rootOffset, oldGeneration, newGeneration := committedGenerations(t, before, after, pageSize)
 	dataCuts := changedPageCrashCuts(before, after, dataStart, pageSize)
 	for _, cut := range dataCuts {
 		image := tornDataCrashImage(before, after, dataStart, cut)
 		assertCrashImage(t, image, options, oldGeneration, newGeneration, string(oldValue), string(newValue),
 			fmt.Sprintf("data-cut-%d", cut))
 	}
-
-	rootOffset := writtenRootOffset(t, before, after, pageSize)
 	for cut := 0; cut <= storeio.InlineSuperblockSize; cut++ {
 		image := tornRootCrashImage(before, after, dataStart, rootOffset, pageSize, cut)
 		assertCrashImage(t, image, options, oldGeneration, newGeneration, string(oldValue), string(newValue),
 			fmt.Sprintf("root-cut-%d", cut))
 	}
-	// The post-fence truncation, when the commit shrank the file, is the last
-	// step; the file as Flush left it is its own crash point.
-	assertCrashImage(t, append([]byte(nil), after...), options, oldGeneration, newGeneration,
+	// A post-fence truncation, when the commit let Flush shrink the file, runs
+	// after the commit; the file as Flush left it is its own crash point.
+	assertCrashImage(t, append([]byte(nil), flushed...), options, oldGeneration, newGeneration,
 		string(oldValue), string(newValue), "flushed")
-	return before, after
+	return before, flushed
 }
 
 // changedPageCrashCuts models the sorted positional-write phase used by both

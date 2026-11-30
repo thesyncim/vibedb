@@ -55,10 +55,7 @@ func TestFileStoreFreeSetSurvivesCrashAtEveryWritePoint(t *testing.T) {
 	options.ResidentBytes = 8 << 20
 	options.BufferCount = 1024
 	options.MaxRetiredExtents = 1024
-	collection, err := Create(file, options)
-	if err != nil {
-		t.Fatal(err)
-	}
+	collection, recorder := createRecordedStore(t, file, options)
 	// Enough churn that the free set is non-empty, the delta chain has grown, and
 	// the commits under test are ordinary steady-state ones rather than the first
 	// few a fresh store makes.
@@ -106,11 +103,12 @@ func TestFileStoreFreeSetSurvivesCrashAtEveryWritePoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Advance past the two-generation fence so the freed holes enter c.reusable,
-	// refill them so reusableBytes drops well below tailRelocateMinFreeBytes
-	// (128 KiB), and drain the refill's own pending retirements. That keeps each
-	// Put+Flush in the tear loop below a single physical commit (oldGen -> oldGen+1)
-	// with no background tail relocation advancing extra generations inside Flush,
-	// while retaining external free-log pages.
+	// refill them, and drain the refill's own pending retirements, so the tear
+	// loop's commits allocate from reused holes while the free log keeps its
+	// external pages. Whether a Flush below also runs tail reclamation (extra
+	// metadata-only roots and leaf relocations, each its own device commit)
+	// depends on how the async committer grouped this setup; the sweep tears
+	// every device commit either way.
 	for fence := range 2 {
 		doc := []byte(fmt.Sprintf(`{"fence":%d,"padding":%q}`, fence, strings.Repeat("f", 160)))
 		if _, err := collection.Put([]byte("key-00"), doc); err != nil {
@@ -146,56 +144,77 @@ func TestFileStoreFreeSetSurvivesCrashAtEveryWritePoint(t *testing.T) {
 	// write completely different page sets — a fold republishes the index and
 	// truncates the chain — and only a fold exercises carrying a segment forward
 	// by reference across a torn write.
-	folds, torn := 0, 0
+	folds, torn, commits := 0, 0, 0
 	for attempt := range 8 {
 		if attempt == 0 {
 			collection.freeFoldRequired = true
 		}
-		before, readErr := os.ReadFile(file.Name())
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
 		segmentsBefore := append([]storeio.FreeSegment(nil), collection.freeSegments...)
 		chainBefore := len(collection.freeDeltaPages)
-		oldGeneration := collection.Generation()
 
 		key := fmt.Sprintf("key-%02d", attempt%keys)
 		doc := []byte(fmt.Sprintf(`{"crash":%d,"padding":%q}`,
 			attempt, strings.Repeat("q", 200+attempt*300)))
-		if _, err := collection.Put([]byte(key), doc); err != nil {
-			t.Fatal(err)
-		}
-		if err := collection.Flush(); err != nil {
-			t.Fatal(err)
-		}
-		newGeneration := collection.Generation()
-		if newGeneration != oldGeneration+1 {
-			t.Fatalf("attempt %d committed %d generations (%d -> %d); single-commit tear requires +1",
-				attempt, newGeneration-oldGeneration, oldGeneration, newGeneration)
-		}
-		after, readErr := os.ReadFile(file.Name())
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
+		recorded := recorder.capture(t, collection, func() {
+			if _, err := collection.Put([]byte(key), doc); err != nil {
+				t.Fatal(err)
+			}
+			if err := collection.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		})
 		folded := len(collection.freeDeltaPages) < chainBefore ||
 			!sameSegmentRefs(segmentsBefore, collection.freeSegments)
 		if folded {
 			folds++
 		}
-
-		torn += tearCommitAtEveryWritePoint(t, options, before, after,
-			oldGeneration, newGeneration,
-			fmt.Sprintf("commit-%d(folded=%v)", attempt, folded))
+		commits += len(recorded)
+		torn += tearDeviceCommits(t, options, recorded,
+			fmt.Sprintf("attempt-%d(folded=%v)", attempt, folded))
 	}
 	if folds == 0 {
 		t.Fatal("no commit under test folded the free log, so the index republish and " +
 			"chain truncation — the writes this change added — were never torn")
 	}
-	if torn < 40 {
-		t.Fatalf("only %d torn images were exercised across 8 commits, which is too few "+
-			"to have covered every changed page", torn)
+
+	// A Flush that finds a quarter of the file free reclaims its tail: it lifts
+	// pending retirements, relocates high-offset leaves into low holes, and
+	// trims the trailing extent, each step a metadata-only root of its own.
+	// Deleting the spill documents without a Flush leaves that state for the
+	// next Put's Flush, so this window always issues several device commits,
+	// and every one of them must tear safely.
+	for i := range spillDocs {
+		if _, err := collection.Delete([]byte(fmt.Sprintf("spill-%03d", i))); err != nil {
+			t.Fatal(err)
+		}
 	}
-	t.Logf("tore %d images across 8 commits, %d of which folded the free log", torn, folds)
+	if err := collection.waitPublished(collection.Generation()); err != nil {
+		t.Fatal(err)
+	}
+	fileEndBefore := collection.state.Load().fileEnd
+	reclaimed := recorder.capture(t, collection, func() {
+		if _, err := collection.Put([]byte("key-00"), []byte(`{"reclaim":true}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if len(reclaimed) < 2 {
+		t.Fatalf("reclaiming flush issued %d device commits, want the Put and its reclaim roots",
+			len(reclaimed))
+	}
+	if fileEnd := collection.state.Load().fileEnd; fileEnd >= fileEndBefore {
+		t.Fatalf("reclaiming flush left file end %d, was %d", fileEnd, fileEndBefore)
+	}
+	commits += len(reclaimed)
+	torn += tearDeviceCommits(t, options, reclaimed, "reclaim")
+	if torn < 40 {
+		t.Fatalf("only %d torn images were exercised across %d device commits, which is too few "+
+			"to have covered every changed page", torn, commits)
+	}
+	t.Logf("tore %d images across %d device commits, %d of 8 flushes folded the free log, "+
+		"the reclaiming flush issued %d", torn, commits, folds, len(reclaimed))
 	if err := collection.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -239,18 +258,22 @@ func sameSegmentRefs(a, b []storeio.FreeSegment) bool {
 	return true
 }
 
-// tearCommitAtEveryWritePoint builds one image per write point of a commit and
-// checks each. The data phase is a sorted positional write vector, so a crash
-// can land before, inside, or after any changed page; the superblock is written
-// afterwards, byte by byte, so a crash can land anywhere inside it. Both devices
-// commit in that order, which is why the same two sweeps model both.
+// tearCommitAtEveryWritePoint builds one image per write point of one device
+// commit and checks each. before and after are the file immediately around
+// that commit (see deviceCommitRecorder). The data phase is a sorted
+// positional write vector, so a crash can land before, inside, or after any
+// changed page; the superblock is written afterwards, byte by byte, so a crash
+// can land anywhere inside it. Both devices commit in that order, which is why
+// the same two sweeps model both. The torn root is the slot whose bytes the
+// commit changed, and the two legal recovered generations are the newest root
+// before the commit and the root it wrote.
 func tearCommitAtEveryWritePoint(
-	t *testing.T, options Options, before, after []byte,
-	oldGeneration, newGeneration uint64, label string,
+	t *testing.T, options Options, before, after []byte, label string,
 ) int {
 	t.Helper()
 	pageSize := options.PageSize
 	dataStart := testMutableDataStart(pageSize)
+	rootOffset, oldGeneration, newGeneration := committedGenerations(t, before, after, pageSize)
 	checked := 0
 	for _, cut := range changedPageCrashCuts(before, after, dataStart, pageSize) {
 		image := tornDataCrashImage(before, after, dataStart, cut)
@@ -261,7 +284,6 @@ func tearCommitAtEveryWritePoint(
 	// The root write is the moment the new generation becomes the truth. A cut
 	// inside it is the case the group-commit bug produced: a superblock that
 	// names a state root whose own high-water extent was never written.
-	rootOffset := int((newGeneration-1)&1) * pageSize
 	for _, cut := range []int{0, 1, storeio.InlineSuperblockSize / 2, storeio.InlineSuperblockSize - 1, storeio.InlineSuperblockSize} {
 		image := tornRootCrashImage(before, after, dataStart, rootOffset, pageSize, cut)
 		assertCrashImageFreeSetIsDead(t, image, options, oldGeneration, newGeneration,
