@@ -127,9 +127,28 @@ func (d *Database) OpenReplicatedChildStage(
 			"%w: replicated user collection is unavailable", ErrReplicatedApplyMismatch,
 		)
 	}
-	stage, err := rangesplit.NewChildStageWithOptions(
-		partitioner, artifact, t.collection, persistedCursor, stageOptions,
-	)
+	var stage *rangesplit.ChildStage
+	var err error
+	if expected.RelationCount == 1 {
+		stage, err = rangesplit.NewChildStageWithOptions(
+			partitioner, artifact, t.collection, persistedCursor, stageOptions,
+		)
+	} else {
+		collections := make([]*durable.Collection, len(expected.Relations))
+		for ordinal := range expected.Relations {
+			relation := core.tables[expected.Relations[ordinal].Table]
+			if relation == nil || relation.collection == nil {
+				return nil, fmt.Errorf(
+					"%w: replicated relation %q is unavailable",
+					ErrReplicatedApplyMismatch, expected.Relations[ordinal].Table,
+				)
+			}
+			collections[ordinal] = relation.collection
+		}
+		stage, err = rangesplit.NewChildStageBundleWithOptions(
+			partitioner, artifact, collections, persistedCursor, stageOptions,
+		)
+	}
 	if err != nil {
 		return nil, errors.Join(ErrReplicatedChildStageProof, err)
 	}
@@ -174,7 +193,9 @@ func validateReplicatedChildArtifactProfile(
 	if err != nil || program.Digest() != artifact.PlacementDigest {
 		return errors.Join(ErrReplicatedChildStageProof, err)
 	}
-	return nil
+	// A recipe that routes only the base relation of a multi-relation store
+	// would stage a child without its index rows; refuse before the claim.
+	return validateReplicatedSplitRelations(expected, partitioner, ErrReplicatedChildStageProof)
 }
 
 func expectedTxnLogOptions(
@@ -334,60 +355,103 @@ func (s *ReplicatedChildStage) activate(
 		owner: connector, database: core, table: s.table, identity: identity,
 		exclusiveConnector: true,
 	}
-	validator := newReplicatedSQLMutationValidator(
-		s.base, s.table, identity.Placement,
-	)
-	groupMembers := []durable.NamedCollection{
-		{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
-		{Name: s.base.UserTable, Collection: s.table.collection},
-		{Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection},
+	system := replicatedstate.CollectionTarget{
+		Collection: core.replicatedApplyCollection,
+		Validation: replicatedstate.ValidationOpaqueBinary,
+		Limits:     replicatedStateCollectionLimits(identity.SystemLimits),
 	}
-	prepared, err := s.stage.PrepareReplicatedChild(
-		certificate,
-		rangesplit.ChildActivationTarget{
-			Binding: replicatedStateBindingAt(s.base, s.owned), StaticBootstrap: staticBootstrap,
-			System: replicatedstate.CollectionTarget{
-				Collection: core.replicatedApplyCollection,
-				Validation: replicatedstate.ValidationOpaqueBinary,
-				Limits:     replicatedStateCollectionLimits(identity.SystemLimits),
-			},
-			User: replicatedstate.UserCollection{
-				Name:         s.base.UserTable,
-				LocalIndexes: replicatedApplyLocalIndexes(s.table),
-				Target: replicatedstate.CollectionTarget{
-					Collection:       s.table.collection,
-					Validation:       replicatedstate.ValidationProfile(identity.ValidationProfile),
-					ValidationDigest: identity.ValidationDigest,
-					Validator:        validator, ObserveMutationAttempt: claim.observeMutationAttempt,
-					Limits: replicatedStateCollectionLimits(s.base.UserLimits),
-				},
-			},
-			TxnLog: core.txnLog,
-			MachineOptions: replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
-				TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
-				RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
-				TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
-					Name:       replicatedstate.TransitionCaptureCollectionName,
-					Collection: core.replicatedCaptureCollection,
-				},
-			}),
-			ArtifactOptions: artifactOptions,
+	machineOptions := replicatedSnapshotLedgerOptions(identity, replicatedstate.Options{
+		TxnLimits: identity.TxnLimits, MaxSessions: identity.MaxSessions,
+		RetryWindow: identity.RetryWindow, CheckpointGroup: core.checkpointGroup,
+		TransitionCaptureTarget: replicatedstate.TransitionCaptureTarget{
+			Name:       replicatedstate.TransitionCaptureCollectionName,
+			Collection: core.replicatedCaptureCollection,
 		},
-	)
-	if err != nil {
-		return result, fmt.Errorf("vibedb: activate replicated child: %w", err)
+	})
+	var groupMembers []durable.NamedCollection
+	var prepared *replicatedstate.StagedSnapshotPreparation
+	var seedImages []durable.CheckpointGroupSeedImage
+	if s.base.RelationCount == 1 {
+		validator := newReplicatedSQLMutationValidator(
+			s.base, s.table, identity.Placement,
+		)
+		groupMembers = []durable.NamedCollection{
+			{Name: replicatedstate.SystemCollectionName, Collection: core.replicatedApplyCollection},
+			{Name: s.base.UserTable, Collection: s.table.collection},
+			{Name: replicatedstate.TransitionCaptureCollectionName, Collection: core.replicatedCaptureCollection},
+		}
+		prepared, err = s.stage.PrepareReplicatedChild(
+			certificate,
+			rangesplit.ChildActivationTarget{
+				Binding: replicatedStateBindingAt(s.base, s.owned), StaticBootstrap: staticBootstrap,
+				System: system,
+				User: replicatedstate.UserCollection{
+					Name:         s.base.UserTable,
+					LocalIndexes: replicatedApplyLocalIndexes(s.table),
+					Target: replicatedstate.CollectionTarget{
+						Collection:       s.table.collection,
+						Validation:       replicatedstate.ValidationProfile(identity.ValidationProfile),
+						ValidationDigest: identity.ValidationDigest,
+						Validator:        validator, ObserveMutationAttempt: claim.observeMutationAttempt,
+						Limits: replicatedStateCollectionLimits(s.base.UserLimits),
+					},
+				},
+				TxnLog: core.txnLog, MachineOptions: machineOptions,
+				ArtifactOptions: artifactOptions,
+			},
+		)
+		if err != nil {
+			return result, fmt.Errorf("vibedb: activate replicated child: %w", err)
+		}
+		seedImages = []durable.CheckpointGroupSeedImage{{
+			Collection: s.table.collection, Generation: prepared.UserGeneration(),
+		}, {
+			Collection: core.replicatedCaptureCollection,
+			Generation: prepared.CaptureGeneration(),
+		}}
+	} else {
+		groupMembers, err = replicatedApplyCheckpointMembers(s.base, core)
+		if err != nil {
+			return result, err
+		}
+		relations, relationErr := replicatedApplyRelations(s.base, identity, core, claim)
+		if relationErr != nil {
+			return result, relationErr
+		}
+		prepared, err = s.stage.PrepareReplicatedChildBundle(
+			certificate,
+			rangesplit.ChildBundleActivationTarget{
+				Binding: replicatedStateBindingAt(s.base, s.owned), StaticBootstrap: staticBootstrap,
+				System: system, Relations: relations,
+				TxnLog: core.txnLog, MachineOptions: machineOptions,
+				ArtifactOptions: artifactOptions,
+			},
+		)
+		if err != nil {
+			return result, fmt.Errorf("vibedb: activate replicated child: %w", err)
+		}
+		// Every fixed member except the seed owner is an imported image whose
+		// exact scanned generation fences the scan-to-ownership handoff.
+		seedImages = make([]durable.CheckpointGroupSeedImage, 0, len(relations)+1)
+		for ordinal := range relations {
+			generation, ok := prepared.RelationGeneration(ordinal)
+			if !ok {
+				return result, ErrReplicatedChildStageProof
+			}
+			seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
+				Collection: relations[ordinal].Target.Collection, Generation: generation,
+			})
+		}
+		seedImages = append(seedImages, durable.CheckpointGroupSeedImage{
+			Collection: core.replicatedCaptureCollection,
+			Generation: prepared.CaptureGeneration(),
+		})
 	}
 	seedEnvelope := prepared.AppendSeedEnvelope(nil)
 	seedKey := prepared.AppendSeedKey(nil)
 	seed := durable.CheckpointGroupSeed{
 		Applied: prepared.AppliedIndex(), Member: prepared.SeedMember(),
-		Envelope: seedEnvelope,
-		Images: []durable.CheckpointGroupSeedImage{{
-			Collection: s.table.collection, Generation: prepared.UserGeneration(),
-		}, {
-			Collection: core.replicatedCaptureCollection,
-			Generation: prepared.CaptureGeneration(),
-		}},
+		Envelope: seedEnvelope, Images: seedImages,
 	}
 	if core.checkpointGroup == nil {
 		core.checkpointGroup, err = durable.NewSeededCheckpointGroup(

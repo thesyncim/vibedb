@@ -312,6 +312,17 @@ func (p *StagedSnapshotPreparation) UserGeneration() uint64 {
 	return p.userGeneration
 }
 
+// RelationGeneration returns the exact generation of one dense bundle relation,
+// in relation order, pinned by the same preparation scan. Seeded
+// checkpoint-group activation fences every relation image with it. A singleton
+// preparation has no bundle relations and reports false.
+func (p *StagedSnapshotPreparation) RelationGeneration(ordinal int) (uint64, bool) {
+	if p == nil || ordinal < 0 || ordinal >= len(p.relationGenerations) {
+		return 0, false
+	}
+	return p.relationGenerations[ordinal], true
+}
+
 // CaptureGeneration returns the exact authenticated empty capture generation
 // pinned in the same coherent preparation cut as the imported user image.
 func (p *StagedSnapshotPreparation) CaptureGeneration() uint64 {

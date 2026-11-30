@@ -453,6 +453,9 @@ func newPlan(
 			}
 		}
 	}
+	if err := plan.bindRelationBundle(relationTemplate); err != nil {
+		return nil, err
+	}
 	plan.operation = splitOperationID(plan)
 	return plan, nil
 }

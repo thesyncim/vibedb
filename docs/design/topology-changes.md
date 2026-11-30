@@ -97,7 +97,13 @@ bytes. Child roots follow the shard's rule,
   qualified in-process; their launcher variants (`dev-hot-split.yml`,
   repeated splits on the default table and an indexed table with local,
   unique global, and non-unique global indexes) have no recorded passing run
-  yet.
+  yet. Global-index relations stored in the source shard are bound into the
+  split recipe and travel through capture, artifacts, tail, child activation,
+  and retained pruning; a plan, capture, or child stage whose recipe routes
+  fewer relations than the shard store owns is refused before any state
+  moves. The split-capture collection is sized for the largest relation
+  bundle, because its limits are frozen at first activation while a schema
+  change may add relations.
 - Split roots are an explicit inventory registered at gateway startup and
   `CREATE TABLE`; no source is learned from a request. A retained child keeps
   its group, allocation generation, and digest, so it stays splittable under

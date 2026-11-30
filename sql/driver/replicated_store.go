@@ -158,12 +158,7 @@ func (r ReplicatedShardRelationIdentity) GlobalIndexStorageKeyPoint(
 	if r.Kind != ReplicatedShardRelationGlobalIndex {
 		return distribution.KeyspacePoint{}, false
 	}
-	return (replicatedstate.GlobalIndexProfile{
-		IndexID: r.IndexID, Incarnation: r.Incarnation, LocatorCount: r.LocatorCount,
-		Unique: r.Unique, KeyEncoding: replicatedstate.GlobalIndexKeyEncoding(r.KeyEncoding),
-		KeyArity: r.KeyArity, TupleVersion: r.TupleVersion, MapperVersion: r.MapperVersion,
-		BucketBits: r.BucketBits,
-	}).GlobalIndexStorageKeyPoint(key)
+	return r.globalIndexProfile().GlobalIndexStorageKeyPoint(key)
 }
 
 func validReplicatedGlobalIndexPlacement(

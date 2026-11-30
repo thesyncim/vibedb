@@ -467,10 +467,17 @@ func replicatedApplyDurableOptions(limits ReplicatedShardStoreLimits) durable.Op
 	return options
 }
 
-func replicatedCaptureLimits(base ReplicatedShardStoreIdentity) (ReplicatedShardStoreLimits, error) {
-	maximum, err := rangesplit.MaximumSourceCaptureRecordBytes(
-		base.UserLimits.MaxBatchDocuments, base.UserLimits.MaxKeyBytes,
-		base.UserLimits.MaxDocumentBytes, base.UserLimits.MaxBatchBytes,
+// replicatedCaptureLimits sizes the hidden split-capture collection for the
+// worst-case record of any relation set a replicated shard store can carry.
+// The limits are frozen in the apply identity at first activation, a schema
+// successor may add global-index relations, and a multi-relation split
+// captures every relation a command mutates in one record. The bound therefore
+// uses the per-relation replicated maxima over the largest relation bundle and
+// never the store's current relation set.
+func replicatedCaptureLimits() (ReplicatedShardStoreLimits, error) {
+	maximum, err := rangesplit.MaximumBundleSourceCaptureRecordBytes(
+		replication.MaxRelationsPerBundle*replicatedMaxDistinctMutations,
+		replicatedMaxKeyBytes, replicatedMaxDocumentBytes, replication.MaxCommandBytes,
 	)
 	if err != nil || maximum > math.MaxInt-8 {
 		return ReplicatedShardStoreLimits{}, errors.Join(err, ErrReplicatedApplyMismatch)
@@ -530,7 +537,7 @@ func replicatedApplyTransactionByteFloor(
 		return 0, ErrReplicatedApplyMismatch
 	}
 	systemBytes := int64(replicatedApplyTransactionSystemLimits(identity, retryWindow, ledger, documents).MaxBatchBytes)
-	capture, err := replicatedCaptureLimits(identity)
+	capture, err := replicatedCaptureLimits()
 	if err != nil || systemBytes <= 0 || capture.MaxBatchBytes <= 0 ||
 		relationBytes > math.MaxInt64-systemBytes ||
 		relationBytes+systemBytes > math.MaxInt64-int64(capture.MaxBatchBytes) {
@@ -746,6 +753,11 @@ func (d *Database) openReplicatedApplyWithSchemaAudit(
 				partitioner, openErr := rangesplit.OpenPortablePartitioner(activation.Command.Spec)
 				if openErr != nil || partitioner.Digest() != activation.Command.PartitionerDigest {
 					return nil, errors.Join(openErr, replicatedstate.ErrSplitCaptureActivation)
+				}
+				if relationErr := validateReplicatedSplitRelations(
+					expected, partitioner, replicatedstate.ErrSplitCaptureActivation,
+				); relationErr != nil {
+					return nil, relationErr
 				}
 				capture, captureErr := rangesplit.NewSourceCapture(
 					partitioner, replicatedstate.TransitionCaptureCollectionName,
@@ -1692,8 +1704,14 @@ func (a *ReplicatedApply) BeginRangeSplitCapture(
 	}
 	a.database.mu.Lock()
 	defer a.database.mu.Unlock()
-	if err := a.checkLocked(); err != nil || a.database.replicatedCaptureCollection == nil {
+	if err := a.checkLocked(); err != nil || a.database.replicatedCaptureCollection == nil ||
+		a.database.catalog.ReplicatedShardStore == nil {
 		return nil, errors.Join(err, ErrReplicatedApplyMismatch)
+	}
+	if err := validateReplicatedSplitRelations(
+		*a.database.catalog.ReplicatedShardStore, partitioner, ErrReplicatedApplyMismatch,
+	); err != nil {
+		return nil, err
 	}
 	if a.rangeSplitCapture != nil {
 		if a.rangeSplitCapture.PartitionerDigest() != partitioner.Digest() {
@@ -2554,7 +2572,7 @@ func newReplicatedApplyMeta(
 	storage, captureStorage string,
 	options ReplicatedApplyOptions,
 ) replicatedApplyMeta {
-	captureLimits, _ := replicatedCaptureLimits(identity)
+	captureLimits, _ := replicatedCaptureLimits()
 	systemLimits := replicatedApplyTransactionSystemLimits(identity, options.RetryWindow,
 		options.RequestLedgerRangeIdentity != ([sha256.Size]byte{}), options.TxnLimits.MaxDocuments)
 	return replicatedApplyMeta{
@@ -2787,7 +2805,7 @@ func validateReplicatedApplyMeta(
 		m.RequestLedgerRangeIdentity != ([sha256.Size]byte{}), m.TxnMaxDocuments) {
 		return fmt.Errorf("%w: system collection limits", ErrReplicatedApplyMismatch)
 	}
-	captureLimits, err := replicatedCaptureLimits(*identity)
+	captureLimits, err := replicatedCaptureLimits()
 	if err != nil || m.CaptureLimits != captureLimits {
 		return fmt.Errorf("%w: capture collection limits", ErrReplicatedApplyMismatch)
 	}
