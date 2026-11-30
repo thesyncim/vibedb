@@ -64,7 +64,9 @@ See [durability](durability.md) for per-platform sync barriers.
   unsaved write hydrates once to catch up
   ([search](api/search.md#limitations)).
 - **Online splits:** Linux launcher-qualified (`dev-hot-split.yml`): one
-  split of a PK-only base relation, and, for a table created with a local
+  split of a PK-only base relation; on the default table, a split, a split
+  of the non-retained child, a restart, a second split of the retained root,
+  and a split two levels below it; and, for a table created with a local
   index, a unique global index, and a non-unique global index, a split, a
   split of its non-retained child, and a restart. A base relation with a local
   index and a remote unique global index is process-qualified for one split
@@ -73,13 +75,16 @@ See [durability](durability.md) for per-platform sync barriers.
   local and single-column global indexes at table creation; the gateway
   derives a non-retained child's split source from the committed catalog (up
   to eight levels, while the child stays on its creation replicas and
-  schema). Splitting a retained source again is covered in-process only: the
-  replica that ran a split finishes and reclaims its capture log, the other
-  two keep the capture attached and appending, and one of them refuses that
-  shard's next split when it leads. A source's relation set must fit one
+  schema). A finished split retires its capture on every replica with a
+  replicated command and closes its own sessions on the source; a
+  shard-only `serve-rf3` node that proposes topology commands through a
+  gateway does neither, and a shard process that restarts between the
+  retained prune and that retirement skips both, so on those the source
+  keeps capturing and refuses its next split. A source's relation set must
+  fit one
   40 KiB plan intent (24 KiB for three relations); a wider source is refused
   before admission. A split waits at its seal step while the source holds an
-  exactly-once session. The controller admits one split or move per pressure
+  exactly-once session other than its own. The controller admits one split or move per pressure
   cut, and a refused split of the selected hot source blocks other admissions
   for that catalog generation. A split cannot relieve a single hot key; it is
   reported by `vibedb_hot_shard_unsplittable_sources` and no action is
