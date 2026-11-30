@@ -11,7 +11,7 @@ keep binaries, documentation, and data directories on the same build.
 | Interface | Current scope | Primary boundary |
 | --- | --- | --- |
 | Native Go (`vibedb`) | JSON collections, exact indexes, `tin` full-text indexes, typed queries, serializable transactions, space reclaimed inline at commit and checkpoint with file tail truncation (no background compactor) | API and disk format can change |
-| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming of every operator for `Collection.TinSearch` and SQL; mutations layer an in-memory delta over the on-disk postings | Each save rewrites the whole sidecar; per-generation key/slot tables are copied; transactions with staged writes reject `==>` |
+| Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming of every operator for `Collection.TinSearch` and SQL; mutations layer an in-memory delta over the on-disk postings | Each save rewrites the whole sidecar; per-generation key/slot tables and the delta index are copied; transactions with staged writes reject `==>` |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, `COPY FROM`/`COPY TO`, transactions, savepoints | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | Selected v3 flows, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend` | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility |
@@ -61,10 +61,13 @@ See [durability](durability.md) for per-platform sync barriers.
   tables, document lengths, the term directory, and the dictionary stay
   resident). Mutations do not hydrate: a derived generation keeps the
   on-disk postings and holds only a delta of the rewritten leaves' rows and
-  a tombstone bitset, and background compaction folds them back to disk.
-  Every durable save still rewrites the whole sidecar, and each cached
-  generation copies the key, slot, and key-to-ordinal tables
-  ([search](api/search.md#limitations)).
+  a tombstone bitset, and background compaction folds them back to disk
+  (44–58 MB of peak heap per compaction at 100,000 documents). Every
+  durable save still rewrites the whole sidecar; each derived generation
+  copies the key, slot, and key-to-ordinal tables and its parent's delta
+  index; a query on a snapshot older than a later write builds by full
+  scan; and superseded base files close when the garbage collector frees
+  the last build reading them ([search](api/search.md#limitations)).
 - **Online splits:** Linux launcher-qualified (`dev-hot-split.yml`): one
   split of a PK-only base relation; on the default table, a split, a split
   of the non-retained child, a restart, a second split of the retained root,

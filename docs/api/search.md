@@ -160,15 +160,24 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   background compaction runs when delta plus dead rows exceed
   max(4096, base documents / 8), or when a heap build holds more than 4096
   rows, writing a process-private `.tin.compact-*` base that is never
-  trusted across a restart. Past 4x that trigger a derivation falls back to
-  a full scan.
+  trusted across a restart; a save still waiting for its generation's
+  durable root adopts that base instead of the delta it replaced. Bases
+  rank by the generation they hold, so a save finishing after a
+  compaction of a newer generation does not displace it
+  (`TestTinBaseOrderFollowsGenerationNotInstallOrder`). Past 4x the
+  trigger a derivation falls back to a full scan. After a failed
+  compaction, the next attempt waits until a build holds twice the failed
+  attempt's rows (`TestTinCompactionFailureBacksOff`);
+  `Stats.TinCompactions` and `Stats.TinCompactionErrors` count outcomes.
 - **Reopen behind an unsaved write:** The older sidecar becomes the base and
   only changed leaves are re-read into the delta; nothing is hydrated
-  (`TestDurableTinLayeredReopenNoFullScan`).
+  (`TestDurableTinLayeredReopenNoFullScan`). The first current snapshot to
+  query loads it, whether or not a snapshot older than a later write
+  queried first (`TestDurableTinLayeredStaleSnapshotFirstKeepsSidecarBase`).
 - **Measured residency:** `BenchmarkTinLayeredResidentHeap`
   (`store/durable`, `-benchtime=1x`, reopened collection, one query per
   single-row write) retained 1.2 MB of tin heap after 1 write and 4.6 MB
-  after 1,000 writes on 4,000 documents, and 24 MB after 1 write and 63 MB
+  after 1,000 writes on 4,000 documents, and 24 MB after 1 write and 55 MB
   after 1,000 writes on 100,000 documents (Apple M4 Max, darwin/arm64; the
   100,000-document figure varies with how far compaction lags the writes).
 
@@ -180,10 +189,25 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   closed. Each durable save rewrites the whole sidecar (a streaming merge of
   base minus dead plus delta, not a delta file), compaction rewrites the whole
   base, and every cached generation copies the key, slot, and key-to-ordinal
-  tables (O(documents) each). A full scan (first build without a sidecar, or a
-  leaf diff past 50%) is heap-resident until compaction or a save folds it,
-  and the explicit `TinIndex`/`TinIndexForPath` APIs still materialize a heap
+  tables (O(documents) each). Each derivation also copies its parent's delta
+  index (documents, posting directory, dictionary; sealed posting lists are
+  shared): 98 KB for a 953-document delta and 243 KB for a 3,293-document
+  delta (`BenchmarkLayeredDerive`, Apple M4 Max). A full scan (first build
+  without a sidecar, a leaf diff past 50%, or a query on a snapshot older
+  than a later write) is heap-resident until compaction or a save folds it;
+  an older snapshot's build stays cached while it is queried
+  (`TestDurableTinStaleSnapshotBuildSurvivesNewerGenerations`). The
+  explicit `TinIndex`/`TinIndexForPath` APIs still materialize a heap
   `*tin.Index`.
+- **Compaction memory:** One compaction of a 100,000-document layered build
+  peaked at 44–58 MB of Go heap for deltas of 3,356 to 50,188 rows
+  (`BenchmarkTinCompactionPeakHeap`, Apple M4 Max): proportional to the
+  corpus (live document lengths, the rebuilt key and slot tables, the
+  largest posting list), nearly flat in the delta, which derivation caps.
+- **Superseded base files:** A sidecar or scratch base that a newer base
+  replaced stays open, and an unlinked scratch base keeps its disk space,
+  until the Go garbage collector frees the last cached or caller-held
+  build reading it, or the collection closes.
 - **Single path:** One string path per index; no string arrays or multi-field
   weighting.
 - **Fixed analyzer:** No stemming, stop words, or custom analyzers; Latin-1
