@@ -94,7 +94,7 @@ func (factory *rf3RetainedPruneFactory) OpenSourceCaptureActivationProposer(
 		factory.tls, factory.authority, factory.lease,
 		splitcontroller.SourceCaptureClientID(plan.OperationID()),
 		splitcontroller.SourceCaptureTenant(plan.OperationID()),
-		[]byte("vibedb/split-capture/retry-home\x00"), true, factory.transport,
+		[]byte("vibedb/split-capture/retry-home\x00"), true, nil, factory.transport,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -122,7 +122,7 @@ func (factory *rf3RetainedPruneFactory) OpenRetainedPruneProposer(
 		factory.tls, factory.authority, factory.lease,
 		splitcontroller.RetainedPruneClientID(plan.OperationID()),
 		splitcontroller.RetainedPruneTenant(plan.OperationID()),
-		[]byte("vibedb/split-prune/retry-home\x00"), false, factory.transport,
+		[]byte("vibedb/split-prune/retry-home\x00"), false, plan.IndexRelations(), factory.transport,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -148,6 +148,7 @@ func openRF3SplitTopologySession(
 	tenant []byte,
 	retryDomain []byte,
 	capture bool,
+	indexRelations []replication.RelationID,
 	transport rf3SplitTopologyTransportFactory,
 ) (*gateway.NativeSession, func() error, error) {
 	if ctx == nil || catalog == nil || tls == nil || lease == nil ||
@@ -203,13 +204,20 @@ func openRF3SplitTopologySession(
 	if err != nil {
 		return nil, release, errors.Join(err, release())
 	}
+	// A retained prune deletes moved rows from every relation the split moved,
+	// so its session resolves exactly the base relation plus the plan's
+	// global-index relations; capture activation touches only the base.
+	var resolver gateway.BundleResolver = gateway.BaseRelationResolver{Relation: 1}
+	if len(indexRelations) != 0 {
+		resolver = gateway.ExactRelationResolver{Base: 1, Relations: indexRelations}
+	}
 	session, err := gateway.NewNativeSession(gateway.NativeSessionOptions{
 		Executor: executor, Route: route,
 		Distribution: string(binding.Distribution), Shard: string(binding.Shard),
 		Tenant: tenant, ClientID: clientID, RetryHome: retryHome,
-		Resolver: gateway.BaseRelationResolver{Relation: 1}, Journal: journal,
+		Resolver: resolver, Journal: journal,
 		ProposalCapability: serviceauthz.CapabilityTopology,
-		MaxRelationBatches: 1, MaxMutations: replication.MaxMutations,
+		MaxRelationBatches: 1 + len(indexRelations), MaxMutations: replication.MaxMutations,
 		InitialCommandBytes: 4 << 10, MaxCommandBytes: replication.MaxCommandBytes,
 	})
 	if err != nil {

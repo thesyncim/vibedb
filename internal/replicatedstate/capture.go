@@ -417,12 +417,21 @@ func (m *Machine) captureCollectionLimits(capture TransitionCapture) CollectionL
 	}
 	var limits CollectionLimits
 	for i := range m.relations {
-		l := m.relations[i].target.Limits
-		limits.MaxDistinctMutations = min(replication.MaxMutations, limits.MaxDistinctMutations+l.MaxDistinctMutations)
-		limits.MaxDocumentBytes = max(limits.MaxDocumentBytes, l.MaxDocumentBytes)
-		limits.MaxKeyBytes = max(limits.MaxKeyBytes, l.MaxKeyBytes)
-		limits.MaxBatchBytes += min(replication.MaxCommandBytes-limits.MaxBatchBytes, l.MaxBatchBytes)
+		limits = AccumulateBundleCaptureLimits(limits, m.relations[i].target.Limits)
 	}
+	return limits
+}
+
+// AccumulateBundleCaptureLimits folds one relation's limits into the bound an
+// all-relation transition capture must admit for one replicated command.
+// Starting from the zero value and folding every dense relation yields the
+// exact limits the machine validates its capture collection against, so
+// storage provisioning and capture admission share one formula.
+func AccumulateBundleCaptureLimits(limits, relation CollectionLimits) CollectionLimits {
+	limits.MaxDistinctMutations = min(replication.MaxMutations, limits.MaxDistinctMutations+relation.MaxDistinctMutations)
+	limits.MaxDocumentBytes = max(limits.MaxDocumentBytes, relation.MaxDocumentBytes)
+	limits.MaxKeyBytes = max(limits.MaxKeyBytes, relation.MaxKeyBytes)
+	limits.MaxBatchBytes += min(replication.MaxCommandBytes-limits.MaxBatchBytes, relation.MaxBatchBytes)
 	return limits
 }
 

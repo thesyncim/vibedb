@@ -78,7 +78,9 @@ See [durability](durability.md) for per-platform sync barriers.
   `vibedb cluster dev` provisions local and single-column global indexes at
   table creation, and `dev-hot-split.yml` carries launcher variants for
   repeated splits and for an indexed table; no recorded passing run of those
-  variants exists yet. A split
+  variants exists yet. Global indexes stored in the base table's shard move
+  with it: the split recipe binds every relation, and a recipe covering fewer
+  relations than the shard owns is refused before admission. A split
   cannot relieve a single hot key; it is reported by
   `vibedb_hot_shard_unsplittable_sources` and no action is admitted
   ([topology changes](design/topology-changes.md#limitations)).

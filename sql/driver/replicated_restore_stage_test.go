@@ -27,7 +27,9 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	epoch := applyReplicatedApplySessionOpen(t, apply, sourceIdentity, 2)
-	capture, err := apply.BeginRangeSplitCapture(replicatedApplyCapturePartitioner(t, sourceIdentity))
+	capture, err := apply.BeginRangeSplitCapture(bindReplicatedApplyCapturePartitioner(
+		t, apply, sourceIdentity, replicatedApplyCapturePartitioner(t, sourceIdentity),
+	))
 	if err != nil {
 		t.Fatal(err)
 	}

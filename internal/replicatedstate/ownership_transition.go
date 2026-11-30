@@ -237,8 +237,12 @@ func (m *Machine) ownershipTransitionBinding(
 	transition OwnershipTransitionView,
 ) (Binding, error) {
 	current := m.binding
-	if m.state.ActiveTransactionCount != 0 ||
-		transition.ClusterID != current.ClusterID ||
+	if m.state.ActiveTransactionCount != 0 {
+		return Binding{}, fmt.Errorf(
+			"%w: %d active transaction(s)", ErrOwnershipTransition, m.state.ActiveTransactionCount,
+		)
+	}
+	if transition.ClusterID != current.ClusterID ||
 		transition.ClusterIncarnation != current.ClusterIncarnation ||
 		transition.TopologyRecoveryEpoch != current.TopologyRecoveryEpoch ||
 		!bytes.Equal(transition.Distribution, []byte(current.Distribution)) ||
@@ -254,13 +258,13 @@ func (m *Machine) ownershipTransitionBinding(
 		transition.RouteGeneration != current.RouteGeneration ||
 		transition.FromOwnedRange != current.OwnedRange ||
 		transition.ExpectedReplicaSetVersion != m.state.ReplicaSetVersion {
-		return Binding{}, ErrOwnershipTransition
+		return Binding{}, fmt.Errorf("%w: source coordinates", ErrOwnershipTransition)
 	}
 	if len(m.state.ConfState.GetVotersOutgoing()) != 0 ||
 		len(m.state.ConfState.GetLearnersNext()) != 0 || m.state.ConfState.GetAutoLeave() ||
 		!memberInSorted(m.state.ConfState.GetVoters(), transition.SourceMember) ||
 		!memberInSorted(m.state.ConfState.GetVoters(), transition.TargetMember) {
-		return Binding{}, ErrOwnershipTransition
+		return Binding{}, fmt.Errorf("%w: voter membership", ErrOwnershipTransition)
 	}
 	if transition.ToRoutingVersion != current.RoutingVersion+1 ||
 		transition.ToRouteGeneration != current.RouteGeneration+1 {
@@ -276,7 +280,9 @@ func (m *Machine) ownershipTransitionBinding(
 			activation.Command.BindingDigest != SplitCaptureBindingDigest(current) ||
 			authorizer.PartitionerDigest() != activation.Command.PartitionerDigest ||
 			!authorizer.AuthorizesOwnershipTransition(transition) {
-			return Binding{}, ErrOwnershipTransition
+			return Binding{}, fmt.Errorf(
+				"%w: coordinate jump lacks split-capture authority", ErrOwnershipTransition,
+			)
 		}
 	}
 	current.OwnershipEpoch = transition.ToOwnershipEpoch

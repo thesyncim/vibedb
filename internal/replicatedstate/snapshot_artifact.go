@@ -49,12 +49,14 @@ const (
 		sha256.Size + replication.MaxRelationsPerBundle*(snapshotArtifactRelationFixedBytes+replication.MaxIdentityBytes)
 )
 
-// MaxTransitionCaptureRecordBytes covers both the legacy base-only split log
-// and the all-relation schema log. The latter has a 48-byte witness per changed
-// row and a 296-byte envelope. Collection-specific limits remain enforced by
-// their durable target; this is the hostile snapshot-transfer ceiling.
+// MaxTransitionCaptureRecordBytes covers the split log and the all-relation
+// schema log for the largest relation bundle. A changed row costs at most a
+// 56-byte split transition header (the schema log's witness is 48 bytes) and a
+// record envelope at most 296 bytes. Collection-specific limits remain
+// enforced by their durable target; this is the hostile snapshot-transfer
+// ceiling.
 const MaxTransitionCaptureRecordBytes = replication.MaxCommandBytes +
-	replication.MaxRelationsPerBundle*MaxDistinctMutations*48 + 296
+	replication.MaxRelationsPerBundle*MaxDistinctMutations*56 + 296
 
 // This bound is embedded in historical artifact headers and cursor hashes.
 // Expanding the supported capture ceiling must not rewrite those identities.

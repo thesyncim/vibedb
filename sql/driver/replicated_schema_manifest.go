@@ -1,8 +1,10 @@
 package driver
 
 import (
+	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store"
@@ -91,13 +93,88 @@ func replicatedRelationSchemas(base ReplicatedShardStoreIdentity, apply Replicat
 		case ReplicatedShardRelationGlobalIndex:
 			spec.Kind = replicatedstate.RelationGlobalIndex
 			spec.Target.ValidationDigest = replicatedGlobalIndexValidationDigest(base, relation, logicalManifest)
-			spec.GlobalIndex = replicatedstate.GlobalIndexProfile{IndexID: relation.IndexID, Incarnation: relation.Incarnation,
-				LocatorCount: relation.LocatorCount, Unique: relation.Unique, KeyEncoding: replicatedstate.GlobalIndexKeyEncoding(relation.KeyEncoding),
-				KeyArity: relation.KeyArity, TupleVersion: relation.TupleVersion, MapperVersion: relation.MapperVersion, BucketBits: relation.BucketBits}
+			spec.GlobalIndex = relation.globalIndexProfile()
 		default:
 			return nil, ErrReplicatedApplyMismatch
 		}
 		result[ordinal] = spec
 	}
 	return result, nil
+}
+
+// globalIndexProfile is the exact stored-key contract of one global-index
+// relation. Apply validation, split routing, and child activation all compare
+// this one value, so it has a single construction.
+func (r ReplicatedShardRelationIdentity) globalIndexProfile() replicatedstate.GlobalIndexProfile {
+	return replicatedstate.GlobalIndexProfile{
+		IndexID: r.IndexID, Incarnation: r.Incarnation, LocatorCount: r.LocatorCount,
+		Unique: r.Unique, KeyEncoding: replicatedstate.GlobalIndexKeyEncoding(r.KeyEncoding),
+		KeyArity: r.KeyArity, TupleVersion: r.TupleVersion, MapperVersion: r.MapperVersion,
+		BucketBits: r.BucketBits,
+	}
+}
+
+// ReplicatedSplitRelationProfiles returns the dense relation slots a split
+// recipe binds for a multi-relation shard store, in relation order. Relation 1
+// is the base JSON table; every later slot is one global-index relation routed
+// by its own stored key. A singleton store has no bundle recipe and is refused.
+func ReplicatedSplitRelationProfiles(
+	identity ReplicatedShardStoreIdentity,
+) ([]rangesplit.RelationProfile, error) {
+	if err := validateReplicatedShardStoreIdentity(identity); err != nil {
+		return nil, err
+	}
+	if identity.RelationCount < 2 || len(identity.Relations) != int(identity.RelationCount) {
+		return nil, ErrReplicatedShardStoreProfile
+	}
+	result := make([]rangesplit.RelationProfile, len(identity.Relations))
+	for ordinal := range identity.Relations {
+		relation := identity.Relations[ordinal]
+		profile := rangesplit.RelationProfile{
+			Relation: replication.RelationID(relation.Relation), Collection: relation.Table,
+		}
+		switch relation.Kind {
+		case ReplicatedShardRelationJSON:
+			profile.Kind = replicatedstate.RelationJSON
+		case ReplicatedShardRelationGlobalIndex:
+			profile.Kind = replicatedstate.RelationGlobalIndex
+			profile.GlobalIndex = relation.globalIndexProfile()
+		default:
+			return nil, ErrReplicatedShardStoreProfile
+		}
+		result[ordinal] = profile
+	}
+	return result, nil
+}
+
+// validateReplicatedSplitRelations requires a split recipe to route exactly
+// the dense relations of identity. Capture, artifacts, tail translation, and
+// pruning all follow the recipe's relation set, so a recipe that covers fewer
+// relations than the store owns would move base rows without their index rows.
+// The refusal is classified by the caller's error.
+func validateReplicatedSplitRelations(
+	identity ReplicatedShardStoreIdentity,
+	partitioner *rangesplit.Partitioner,
+	class error,
+) error {
+	if partitioner == nil || partitioner.RelationCount() != int(identity.RelationCount) {
+		return fmt.Errorf(
+			"%w: split recipe routes %d of %d relations",
+			class, partitioner.RelationCount(), identity.RelationCount,
+		)
+	}
+	if identity.RelationCount == 1 {
+		return nil
+	}
+	profiles, err := ReplicatedSplitRelationProfiles(identity)
+	if err != nil {
+		return errors.Join(class, err)
+	}
+	for ordinal := range profiles {
+		bound, ok := partitioner.Relation(profiles[ordinal].Relation)
+		if !ok || bound != profiles[ordinal] {
+			return fmt.Errorf("%w: split recipe relation %d", class, ordinal+1)
+		}
+	}
+	return nil
 }

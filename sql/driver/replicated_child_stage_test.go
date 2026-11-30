@@ -27,6 +27,7 @@ func TestReplicatedChildStageArtifactProfileBindsExactSQLTarget(t *testing.T) {
 	fixture := newReplicatedChildSourceFixture(t)
 	identity := ReplicatedShardStoreIdentity{
 		Binding: testReplicatedBinding(71), UserTable: "docs", UserPrimaryKey: "/id",
+		RelationCount: 1,
 	}
 	identity.Binding.Distribution = "accounts"
 	identity.Binding.Shard = "right"
