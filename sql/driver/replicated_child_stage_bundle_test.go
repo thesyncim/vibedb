@@ -170,12 +170,14 @@ func applyBundleSplitRow(
 func TestReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T) {
 	for _, unknownPublication := range []bool{false, true} {
 		t.Run(fmt.Sprintf("unknown_publication=%t", unknownPublication), func(t *testing.T) {
-			testReplicatedChildStageBundleMovesIndexRelationRows(t, unknownPublication)
+			testReplicatedChildStageBundleMovesIndexRelationRows(t, unknownPublication, false)
 		})
 	}
 }
 
-func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownPublication bool) {
+// splitSource stops after the activated child's base install and proves that
+// child as the source of a further split instead of checking its rows.
+func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownPublication, splitSource bool) {
 	_, source, binding, _ := prepareReplicatedTestRoot(t, "bundle-split-source", false)
 	createBundleSplitTables(t, source)
 	base, err := source.BindReplicatedShardStoreBundle(
@@ -456,6 +458,15 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 	}
 	if _, err := activated.Apply.InstallSnapshot(activated.SnapshotBase); err != nil {
 		t.Fatal(err)
+	}
+	if splitSource {
+		requireStageMintedSplitSource(t, stageSplitSource{
+			database: db, claim: activated.Apply, base: childBase, identity: activated.ApplyIdentity,
+			options: applyOptions, bootstrap: targetBootstrap,
+			partitioner: replicatedApplyOwnedRangePartitioner(t, childBase, childRange),
+			release:     stage.Close,
+		})
+		return
 	}
 	if err := activated.Apply.Close(); err != nil {
 		t.Fatal(err)

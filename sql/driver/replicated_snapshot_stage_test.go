@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -324,6 +325,16 @@ func newReplicatedSnapshotStageFixture(t *testing.T, schema ...string) (
 	*ReplicatedSnapshotStage, *Database, *pb.Snapshot, []byte, []byte,
 ) {
 	t.Helper()
+	return newReplicatedSnapshotStageSourceFixture(t, true, schema...)
+}
+
+// newReplicatedSnapshotStageSourceFixture stages a snapshot of a source that
+// applied one write; capture decides whether that write landed under an
+// attached split capture, whose image the artifact then carries.
+func newReplicatedSnapshotStageSourceFixture(t *testing.T, capture bool, schema ...string) (
+	*ReplicatedSnapshotStage, *Database, *pb.Snapshot, []byte, []byte,
+) {
+	t.Helper()
 	_, source, sourceBinding, _ := prepareReplicatedTestRoot(t, "snapshot-source", false)
 	t.Cleanup(func() { _ = source.Close() })
 	addSchema := func(database *Database) {
@@ -354,17 +365,23 @@ func newReplicatedSnapshotStageFixture(t *testing.T, schema ...string) (
 		t.Fatal(err)
 	}
 	epoch := applyReplicatedApplySessionOpen(t, apply, sourceIdentity, 2)
-	capture, err := apply.BeginRangeSplitCapture(replicatedApplyCapturePartitioner(t, sourceIdentity))
-	if err != nil {
-		t.Fatal(err)
+	var sourceCapture *rangesplit.SourceCapture
+	if capture {
+		sourceCapture, err = apply.BeginRangeSplitCapture(replicatedApplyCapturePartitioner(t, sourceIdentity))
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	document := []byte(`{"id":"snapshot-capture","value":1}`)
 	key := testReplicatedApplyKey(t, source, document)
 	command := testReplicatedApplyCommand(sourceIdentity, epoch, 2, replication.Mutation{
 		Kind: replication.MutationPut, Key: key, Value: document,
 	})
-	if _, err = apply.ApplyNormal(testReplicatedApplyMeta(3), command); err != nil || capture.Head() != 3 {
-		t.Fatalf("captured snapshot source head=%d err=%v", capture.Head(), err)
+	if _, err = apply.ApplyNormal(testReplicatedApplyMeta(3), command); err != nil {
+		t.Fatalf("snapshot source write: %v", err)
+	}
+	if capture && sourceCapture.Head() != 3 {
+		t.Fatalf("captured snapshot source head=%d", sourceCapture.Head())
 	}
 	cut, err := apply.SnapshotArtifactCut()
 	if err != nil {
