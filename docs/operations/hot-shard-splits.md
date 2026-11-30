@@ -4,7 +4,8 @@
 
 Hot data shards split automatically into three-replica child groups while
 traffic continues. There is no manual split or merge command. The Linux
-`dev-hot-split.yml` workflow checks one split of a PK-only base relation
+`dev-hot-split.yml` workflow checks one split of a PK-only base relation and
+a split, child split, and restart of an indexed table
 ([deployment readiness](production-readiness.md) lists the other gates). See
 [topology changes](../design/topology-changes.md#hot-shard-splits) for the
 cutover pipeline.

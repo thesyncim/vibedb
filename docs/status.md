@@ -63,28 +63,27 @@ See [durability](durability.md) for per-platform sync barriers.
   stays resident for the life of the process, and a reopen behind an
   unsaved write hydrates once to catch up
   ([search](api/search.md#limitations)).
-- **Online splits:** A PK-only base relation is Linux launcher-qualified for
-  one split (`dev-hot-split.yml`), and a base relation with a local index and
-  a remote unique global index is process-qualified for one split (`ci.yml`
-  `hot-shard-mutation`). Repeated descendant splits (retained and
-  non-retained children) and unique/non-unique global-index splits with atomic
-  capture retirement and crash/reopen recovery are qualified in-process only
-  (`internal/splitcontroller`, `internal/rangesplit`,
-  `internal/replicatedstate`, `sql/driver`). The gateway can derive a
-  non-retained child's split source from the committed catalog when its root
-  is registered with `"descendant_roots": "nested"` (up to eight levels, while
-  the child stays on its creation replicas and schema). That derivation is
-  covered in-process only and no launcher sets the option: `vibedb-shard`
-  does not register an adopted split child as a split source and refuses
-  child preparation for a split of one, so a non-retained child is not split
-  again; while such a child stays the selected hot source, no other split or
-  move is admitted for that catalog generation. A split also waits at its
-  seal step while the source holds an exactly-once session. The controller
-  admits one split or move per pressure cut.
-  `vibedb cluster dev` cannot provision global-index relations. A split
-  cannot relieve a single hot key; it is reported by
-  `vibedb_hot_shard_unsplittable_sources` and no action is admitted
-  ([topology changes](design/topology-changes.md#limitations)).
+- **Online splits:** Linux launcher-qualified (`dev-hot-split.yml`): one
+  split of a PK-only base relation, and, for a table created with a local
+  index, a unique global index, and a non-unique global index, a split, a
+  split of its non-retained child, and a restart. A base relation with a local
+  index and a remote unique global index is process-qualified for one split
+  (`ci.yml` `hot-shard-mutation`). `vibedb cluster dev` registers its split
+  roots with nested descendant sources on node-log clusters and provisions
+  local and single-column global indexes at table creation; the gateway
+  derives a non-retained child's split source from the committed catalog (up
+  to eight levels, while the child stays on its creation replicas and
+  schema). Splitting a retained source again is covered in-process only: the
+  replica that ran a split finishes and reclaims its capture log, the other
+  two keep the capture attached and appending, and one of them refuses that
+  shard's next split when it leads. A source's relation set must fit one
+  40 KiB plan intent (24 KiB for three relations); a wider source is refused
+  before admission. A split waits at its seal step while the source holds an
+  exactly-once session. The controller admits one split or move per pressure
+  cut, and a refused split of the selected hot source blocks other admissions
+  for that catalog generation. A split cannot relieve a single hot key; it is
+  reported by `vibedb_hot_shard_unsplittable_sources` and no action is
+  admitted ([topology changes](design/topology-changes.md#limitations)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`
