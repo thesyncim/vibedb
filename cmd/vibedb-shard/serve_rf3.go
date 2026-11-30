@@ -342,24 +342,10 @@ func prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest rf3Manifest, profi
 			base.Binding.MemberID, base.Binding.StoreID, base.Binding.AllocationGeneration) {
 			continue
 		}
-		description, err := sqldriver.DescribeReplicatedSchemaCatalog(bundle.SQL.Path)
+		single, err = rf3HostedGroupManifest(manifest, bundle, base, applyIdentity)
 		if err != nil {
 			return result, closePreparedRF3Groups(result.groups,
-				errors.Join(fmt.Errorf("describe retained schema group %d: %w", index, err), rf3PreparingMarkerReadError(bundle.SQL.Path)))
-		}
-		single.SplitControl.ChildRegistry, err = refreshRF3SplitChildSchema(
-			single.SplitControl.ChildRegistry, description)
-		if err != nil {
-			return result, closePreparedRF3Groups(result.groups,
-				errors.Join(fmt.Errorf("refresh split child schema group %d: %w", index, err), rf3PreparingMarkerReadError(bundle.SQL.Path)))
-		}
-		if !rf3SplitChildTemplateMatchesRetained(
-			single.SplitControl.ChildRegistry, base, applyIdentity,
-		) || !rf3SplitChildSchemaMatchesRetained(single.SplitControl.ChildRegistry, base) {
-			return result, closePreparedRF3Groups(result.groups, errors.Join(
-				fmt.Errorf("%w: group %d split child template differs from retained SQL/apply", errRF3Serving, index),
-				rf3PreparingMarkerReadError(bundle.SQL.Path),
-			))
+				errors.Join(fmt.Errorf("retained group %d: %w", index, err), rf3PreparingMarkerReadError(bundle.SQL.Path)))
 		}
 		group := groupFromBinding(base.Binding)
 		if !rf3RouteMatchesBinding(bundle.Route, base.Binding) {
@@ -421,23 +407,16 @@ func prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest rf3Manifest, profi
 			return result, closePreparedRF3Groups(result.groups,
 				errors.Join(fmt.Errorf("open RF3 SQL/apply group %d: %w", index, err), wal.Close()))
 		}
-		description, err = sqldriver.DescribeReplicatedSchemaCatalog(bundle.SQL.Path)
-		if err == nil {
-			single.SplitControl.ChildRegistry, err = refreshRF3SplitChildSchema(
-				single.SplitControl.ChildRegistry, description)
-		}
+		// Recovery may have selected a successor schema generation; derive the
+		// served manifest again against the activated SQL/apply identities.
+		single, err = refreshRF3HostedGroupManifest(single, base, applyIdentity)
 		if err != nil {
 			return result, closePreparedRF3Groups(append(result.groups, preparedRF3Group{
 				manifest: single, base: base, applyIdentity: applyIdentity, key: key,
 				wal: wal, nodeLog: nodeLog, nodeOwner: selectedOwner, database: database, apply: apply,
-				adoptedChild: adoptedChild}), err)
+				adoptedChild: adoptedChild}), fmt.Errorf("activated group %d: %w", index, err))
 		}
 		item := preparedRF3Group{manifest: single, base: base, applyIdentity: applyIdentity, key: key, wal: wal, nodeLog: nodeLog, nodeOwner: selectedOwner, database: database, apply: apply, publication: apply.Published(), splitRuntimeDigest: runtimeDigest, adoptedChild: adoptedChild}
-		if !rf3SplitChildTemplateMatchesRetained(single.SplitControl.ChildRegistry, base, applyIdentity) ||
-			!rf3SplitChildSchemaMatchesRetained(single.SplitControl.ChildRegistry, base) {
-			return result, closePreparedRF3Groups(append(result.groups, item),
-				fmt.Errorf("%w: group %d split child template differs from activated schema", errRF3Serving, index))
-		}
 		item.restoreOperation, err = validateRestoredRF3Bootstrap(log, bundle.SQL.Path, base.Binding.MemberID)
 		if err != nil {
 			return result, closePreparedRF3Groups(append(result.groups, item), err)
@@ -494,6 +473,39 @@ func rf3RegistryPeerDialer(registry *rafttransport.StaticRegistry) rafttransport
 		}
 		return dialer.DialContext(ctx, "tcp", peer.Endpoint)
 	}
+}
+
+// rf3HostedGroupManifest is the single-group manifest a hosted group serves
+// under: the node manifest narrowed to bundle, with the split-child template
+// refreshed from the group's SQL catalog. Restart recovery and runtime child
+// adoption both derive it here, so a child's later splits, schema installs
+// and donor exports do not depend on how the process acquired it.
+func rf3HostedGroupManifest(manifest rf3Manifest, bundle rf3ManifestGroup,
+	base sqldriver.ReplicatedShardStoreIdentity, apply sqldriver.ReplicatedApplyIdentity,
+) (rf3Manifest, error) {
+	return refreshRF3HostedGroupManifest(manifest.withGroup(bundle), base, apply)
+}
+
+// refreshRF3HostedGroupManifest re-derives single's split-child template from
+// its SQL catalog and requires it to agree with the retained identities.
+// Refreshing an already refreshed manifest against an unchanged catalog
+// returns it unchanged.
+func refreshRF3HostedGroupManifest(single rf3Manifest,
+	base sqldriver.ReplicatedShardStoreIdentity, apply sqldriver.ReplicatedApplyIdentity,
+) (rf3Manifest, error) {
+	description, err := sqldriver.DescribeReplicatedSchemaCatalog(single.SQL.Path)
+	if err != nil {
+		return single, fmt.Errorf("describe retained schema: %w", err)
+	}
+	registry, err := refreshRF3SplitChildSchema(single.SplitControl.ChildRegistry, description)
+	if err != nil {
+		return single, fmt.Errorf("refresh split child schema: %w", err)
+	}
+	if !rf3SplitChildTemplateMatchesRetained(registry, base, apply) || !rf3SplitChildSchemaMatchesRetained(registry, base) {
+		return single, fmt.Errorf("%w: split child template differs from retained SQL/apply", errRF3Serving)
+	}
+	single.SplitControl.ChildRegistry = registry
+	return single, nil
 }
 
 func rf3SplitChildTemplateMatchesRetained(
@@ -1095,9 +1107,18 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			return newRF3ProxiedSplitTopologyActions(profile, serviceauthz.Authority{Node: profile.LocalIdentity().Node, Generation: policy.Generation()}, manifest.GatewaySeeds, identity, lease, apply)
 		}
 	}
+	// A split child adopted at runtime receives the schema generation and
+	// donor services a restart would give it before it becomes executable.
+	var splitRegistrar splitcontroller.ExecutionGroupRegistrar = nodeRuntime
+	if adoptedInventory != nil {
+		splitRegistrar, err = newRF3SplitChildRegistrar(nodeRuntime, adoptedInventory, schemaActivator, donors, profile.LocalIdentity().Node)
+		if err != nil {
+			return err
+		}
+	}
 	splitRuntime, splitRuntimeErr := newRF3SplitServingRuntime(rf3SplitServingOptions{
 		manifest: manifest, prepared: preparedSet.groups, identities: identities, commands: commands,
-		owners: peer.Owners(), registrar: nodeRuntime, profile: profile, policy: policy, deadline: deadline,
+		owners: peer.Owners(), registrar: splitRegistrar, profile: profile, policy: policy, deadline: deadline,
 		registry:        transportRegistry,
 		topologyProfile: frontendProfile,
 		topologyActions: topologyActions,
