@@ -203,7 +203,7 @@ func newRF3SplitServingRuntime(options rf3SplitServingOptions) (*rf3SplitServing
 					Source: source, TailSinks: splitcontroller.RF3TailSinkResolver{Client: tailClient},
 					CaptureFactory: topologyFactory, Seal: options.owners,
 					PruneFactory:       topologyFactory,
-					PruneLimits:        rangesplit.RetainedPruneLimits{},
+					PruneLimits:        rangesplit.RetainedPruneLimits{MaxKeys: plan.RetainedPruneKeyLimit()},
 					ArtifactChunkBytes: rangesplit.DefaultChildArtifactChunkBytes,
 					RecoverArtifacts: func(ctx context.Context, plan *splitcontroller.Plan, observed splitcontroller.Observation) (bool, error) {
 						// The durable action witness predates a possible election.

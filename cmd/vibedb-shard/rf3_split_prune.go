@@ -128,7 +128,7 @@ func (factory *rf3RetainedPruneFactory) OpenRetainedPruneProposer(
 		return nil, nil, err
 	}
 	proposer, err := splitcontroller.NewRF3RetainedPruneProposerForPlan(
-		plan, observed, session, rangesplit.DefaultRetainedPruneKeys,
+		plan, observed, session, plan.RetainedPruneKeyLimit(),
 		rangesplit.DefaultRetainedPruneKeyBytes,
 	)
 	if err != nil {
