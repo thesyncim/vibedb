@@ -368,7 +368,7 @@ func openTinSnapshotBuild(
 	if path == "" || len(expectedPaths) == 0 {
 		return nil, nil, fmt.Errorf("vibedb: tin sidecar unavailable")
 	}
-	f, err := os.Open(path)
+	f, err := openTinBaseFile(path)
 	if err != nil {
 		return nil, nil, err
 	}

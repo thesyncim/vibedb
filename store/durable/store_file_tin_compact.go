@@ -142,7 +142,7 @@ func (c *Collection) tinCompactStats() (runs, errs uint64, err error) {
 // compactTinBuild streams build's layered views into one scratch base and
 // installs a reader build over it.
 func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
-	f, err := os.CreateTemp(filepath.Dir(sidecar), filepath.Base(sidecar)+tinCompactInfix+"*")
+	f, err := createTinScratchFile(filepath.Dir(sidecar), filepath.Base(sidecar)+tinCompactInfix+"*")
 	if err != nil {
 		return err
 	}
