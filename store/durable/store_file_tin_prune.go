@@ -37,9 +37,10 @@ var errTinSlotSkew = errors.New("vibedb: tin slot join skew")
 // write path, and tin declare repartitions pre-existing wide stripes.
 // Anything else declines to the full scan.
 //
-// A TinBuild is immutable after publication: the snapshot may close while
-// a caller still probes against its build. Query execution shares builds
-// read-only across workers exactly like the tin indexes beside them.
+// A TinBuild is valid only while the snapshot that returned it is open: it
+// reads postings the snapshot's pin holds open, and after Snapshot.Close
+// every call refuses with ErrClosed. Query execution shares one TinBuild
+// read-only across workers for the snapshot's lifetime.
 
 // tinPruneDeclineFraction bounds the hit set a probe will mask: beyond
 // one quarter of the indexed rows the masked reads cost more than the
@@ -65,11 +66,19 @@ type TinSlotHit struct {
 // A build derived from a sidecar after writes serves from its layered view
 // instead: the sidecar's postings minus tombstoned documents plus a small
 // in-memory delta, with the statistics and bits a fresh build returns.
+//
+// A TinBuild borrows its snapshot: it stops working when the snapshot
+// closes (Ready reports false, AppendCandidateMasks declines, and every
+// other call returns ErrClosed). Each
+// call holds the snapshot's pin for its duration with one atomic
+// increment and decrement, so a concurrent Close never closes a base file
+// under a running call.
 type TinBuild struct {
 	index   *tin.Index
 	reader  *tin.SealedReader
 	layered *tin.Layered
 	slots   *tinSlotMap
+	pin     *tinSnapshotPin
 }
 
 // tinSlotMap is one generation's ordinal-to-stable-slot table in indexed
@@ -80,9 +89,26 @@ type tinSlotMap struct {
 	rows  int
 }
 
-// Ready reports whether the build holds postings to query.
+// Ready reports whether the build holds postings to query and its snapshot
+// is still open.
 func (b *TinBuild) Ready() bool {
+	return b.hasPostings() && b.pin.live()
+}
+
+func (b *TinBuild) hasPostings() bool {
 	return b != nil && (b.reader != nil || b.layered != nil || b.index != nil)
+}
+
+// enter holds the snapshot's pin for one call: ErrIndexNotFound for a build
+// with no postings, ErrClosed once its snapshot closed.
+func (b *TinBuild) enter() error {
+	if !b.hasPostings() {
+		return store.ErrIndexNotFound
+	}
+	if !b.pin.enter() {
+		return ErrClosed
+	}
+	return nil
 }
 
 // Streams reports whether the build serves from disk-backed postings (a
@@ -95,9 +121,11 @@ func (b *TinBuild) Streams() bool {
 // ParseTINQL compiles input against the build's dictionary: wildcard,
 // fuzzy, range, and MATCHES expansions pin to the generation's vocabulary.
 func (b *TinBuild) ParseTINQL(input string) (tin.Query, error) {
+	if err := b.enter(); err != nil {
+		return tin.Query{}, err
+	}
+	defer b.pin.release()
 	switch {
-	case !b.Ready():
-		return tin.Query{}, store.ErrIndexNotFound
 	case b.layered != nil:
 		return b.layered.ParseTINQL(input)
 	case b.reader != nil:
@@ -110,9 +138,11 @@ func (b *TinBuild) ParseTINQL(input string) (tin.Query, error) {
 // pooled one) stages streaming reads; a corrupt sidecar block fails the
 // call closed.
 func (b *TinBuild) Match(q tin.Query, scratch *tin.SealedReadScratch, out []tin.DocID) ([]tin.DocID, error) {
+	if err := b.enter(); err != nil {
+		return out, err
+	}
+	defer b.pin.release()
 	switch {
-	case !b.Ready():
-		return out, store.ErrIndexNotFound
 	case b.layered != nil:
 		return b.layered.Match(q, scratch, out)
 	case b.reader != nil:
@@ -124,9 +154,11 @@ func (b *TinBuild) Match(q tin.Query, scratch *tin.SealedReadScratch, out []tin.
 // RefreshScoreStats pins q's SCORE() statistics into st (allocated when
 // nil) for per-row tin.ScoreSingle.
 func (b *TinBuild) RefreshScoreStats(q tin.Query, st *tin.ScoreStats, scratch *tin.SealedReadScratch) (*tin.ScoreStats, error) {
+	if err := b.enter(); err != nil {
+		return st, err
+	}
+	defer b.pin.release()
 	switch {
-	case !b.Ready():
-		return st, store.ErrIndexNotFound
 	case b.layered != nil:
 		return b.layered.RefreshScoreStats(q, st, scratch)
 	case b.reader != nil:
@@ -137,9 +169,11 @@ func (b *TinBuild) RefreshScoreStats(q tin.Query, st *tin.ScoreStats, scratch *t
 
 // Score appends q's BM25 ranking, truncated to topK when topK > 0.
 func (b *TinBuild) Score(q tin.Query, topK int, scratch *tin.SealedReadScratch, out []tin.Scored) ([]tin.Scored, error) {
+	if err := b.enter(); err != nil {
+		return out, err
+	}
+	defer b.pin.release()
 	switch {
-	case !b.Ready():
-		return out, store.ErrIndexNotFound
 	case b.layered != nil:
 		res, _, err := b.layered.Score(q, topK, scratch, out)
 		return res, err
@@ -152,37 +186,50 @@ func (b *TinBuild) Score(q tin.Query, topK int, scratch *tin.SealedReadScratch, 
 
 // TinBuildForPath returns the query-facing full-text handle for the first
 // definition covering path: the generation-pinned postings plus the
-// ordinal-to-stable-slot map. It shares the collection's cached
-// per-generation build, so concurrent readers of one generation share one
-// table. A sidecar-opened build hands out its streaming reader and is
-// never hydrated here. A snapshot whose pinned catalog defines no tin
-// index over path reports store.ErrIndexNotFound.
+// ordinal-to-stable-slot map, valid until the snapshot closes. Every call
+// on one snapshot resolves the same build, which the snapshot pins at its
+// first full-text resolution; concurrent snapshots of one generation share
+// the collection's cached build. A sidecar-opened build hands out its
+// streaming reader and is never hydrated here. A snapshot whose pinned
+// catalog defines no tin index over path reports store.ErrIndexNotFound,
+// and a closed snapshot ErrClosed.
 func (s *Snapshot) TinBuildForPath(path string) (*TinBuild, error) {
-	if s == nil || s.collection == nil {
+	if s == nil {
 		return nil, store.ErrIndexNotFound
 	}
-	build, name, err := s.collection.tinBuildForPath(s, path)
+	if s.tinClosed.Load() {
+		return nil, ErrClosed
+	}
+	if s.collection == nil {
+		return nil, store.ErrIndexNotFound
+	}
+	pin, name, err := s.collection.tinPinForPath(s, path)
 	if err != nil {
 		return nil, err
 	}
-	return build.handle(name)
+	if !pin.enter() {
+		return nil, ErrClosed
+	}
+	defer pin.release()
+	return pin.build.handle(name, pin)
 }
 
-// handle returns the query-facing handle for index name: the layered
-// view, the sidecar reader, or the heap index, in that order.
-func (b *tinSnapshotBuild) handle(name string) (*TinBuild, error) {
+// handle returns the query-facing handle for index name, bound to pin: the
+// layered view, the sidecar reader, or the heap index, in that order. The
+// caller holds pin.
+func (b *tinSnapshotBuild) handle(name string, pin *tinSnapshotPin) (*TinBuild, error) {
 	// layers and readers are immutable after publication: no lock.
 	if l := b.layers[name]; l != nil {
-		return &TinBuild{layered: l, slots: b.slots}, nil
+		return &TinBuild{layered: l, slots: b.slots, pin: pin}, nil
 	}
 	if sr := b.readers[name]; sr != nil {
-		return &TinBuild{reader: sr, slots: b.slots}, nil
+		return &TinBuild{reader: sr, slots: b.slots, pin: pin}, nil
 	}
 	ix, err := b.ensureIndex(name)
 	if err != nil {
 		return nil, err
 	}
-	return &TinBuild{index: ix, slots: b.slots}, nil
+	return &TinBuild{index: ix, slots: b.slots, pin: pin}, nil
 }
 
 // PrimaryRouter exposes the snapshot's live primary router for probe-time
@@ -343,8 +390,8 @@ func joinTinSlots(keys [][]byte, snap *Snapshot) *tinSlotMap {
 // It reports ok=false — decline to the full scan — when the build cannot
 // prune, an ordinal escapes the indexed rows, the ordinals arrive out of
 // order, a candidate bucket no longer resolves, or the hit set is too
-// large to beat a sequential scan. Empty ids match nothing and return dst
-// unchanged with ok=true. scratch carries the resolved slots in chunk
+// large to beat a sequential scan, and once the build's snapshot closed.
+// Empty ids match nothing and return dst unchanged with ok=true. scratch carries the resolved slots in chunk
 // order for zero-alloc reuse.
 //
 // Masks name only live-as-of-the-build-generation slots; the scan still
@@ -358,7 +405,7 @@ func (b *TinBuild) AppendCandidateMasks(
 	if len(ids) == 0 {
 		return dst, scratch, true
 	}
-	if b == nil || b.slots == nil || router == nil {
+	if b == nil || b.slots == nil || router == nil || !b.pin.live() {
 		return dst, scratch, false
 	}
 	m := b.slots

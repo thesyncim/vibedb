@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -27,12 +26,13 @@ import (
 //
 // DocIDs are dense per-build ordinals; the build carries the ordinal-to-key
 // table beside the indexes so hits resolve without touching the snapshot.
-// Builds are immutable after publication: the snapshot may close while a
-// caller still scores against its build.
+// Builds are immutable after publication. A snapshot exposes exactly one
+// build, pinned from its first full-text resolution until it closes
+// (store_file_tin_ref.go); a TinBuild handle refuses every call after that.
 
 // maxDurableTinCacheGenerations bounds generation-pinned tin builds retained
-// by a collection. Executing callers hold their own build reference, so
-// eviction never invalidates a live reader.
+// by a collection. A snapshot holds its own build reference, so eviction
+// never invalidates a live reader.
 const maxDurableTinCacheGenerations = 4
 
 // tinDefSpec is one compiled tin declaration pinned to a snapshot build.
@@ -57,11 +57,11 @@ type tinDefSpec struct {
 // tombstone set dead shared by every index of the build). Disk-backed
 // builds never hydrate on the query or derivation path.
 type tinSnapshotBuild struct {
-	generation    uint64
-	indexes       map[string]*tin.Index
-	readers       map[string]*tin.SealedReader
-	layers        map[string]*tin.Layered
-	dead          *tin.Tombstones
+	generation uint64
+	indexes    map[string]*tin.Index
+	readers    map[string]*tin.SealedReader
+	layers     map[string]*tin.Layered
+	dead       *tin.Tombstones
 	// baseEpoch orders the on-disk base the build reads by the generation
 	// that base represents (tinBaseEpoch; 0 for heap builds), whatever
 	// order sidecar loads, save installs, and compaction installs finish
@@ -82,6 +82,11 @@ type tinSnapshotBuild struct {
 	// hit, derivation, or insertion; eviction drops the smallest. Guarded
 	// by the collection's tinMu.
 	lastUse uint64
+	// refs counts the build's holders and base is the file its readers
+	// read (nil for a heap build); the last holder releases the file
+	// (store_file_tin_ref.go).
+	refs tinRefs
+	base *tinBaseFile
 }
 
 // diskBacked reports a build whose postings live on disk: derivations from
@@ -151,8 +156,10 @@ func (s *Snapshot) TinIndexForPath(path string) (*tin.Index, error) {
 // TinIndex returns the tin index built over the snapshot's generation for
 // the named declaration, building it on first use by scanning the
 // generation's own documents. The index is shared by every concurrent
-// reader of the generation and must not be mutated. A snapshot whose
-// pinned catalog declares no tin index under name reports
+// reader of the generation and must not be mutated. It lives in the Go heap
+// (a disk-backed build materializes it while the snapshot is open) and
+// reads no base file, so it stays valid after the snapshot closes. A
+// snapshot whose pinned catalog declares no tin index under name reports
 // store.ErrIndexNotFound.
 func (c *Collection) TinIndex(snap *Snapshot, name string) (*tin.Index, error) {
 	if c == nil || snap == nil || snap.state == nil {
@@ -168,32 +175,41 @@ func (c *Collection) TinIndex(snap *Snapshot, name string) (*tin.Index, error) {
 	if !declared {
 		return nil, store.ErrIndexNotFound
 	}
-	build, err := c.tinBuild(snap)
+	pin, err := c.tinPin(snap)
 	if err != nil {
 		return nil, err
 	}
-	return build.ensureIndex(name)
+	return pin.materialize(name)
 }
 
 // TinIndexForPath returns the tin index built over the snapshot's generation
-// for the first definition covering path. The index is shared by every
-// concurrent reader of the generation and must not be mutated. A snapshot
-// whose pinned catalog defines no tin index over path reports
+// for the first definition covering path, under TinIndex's contract. A
+// snapshot whose pinned catalog defines no tin index over path reports
 // store.ErrIndexNotFound.
 func (c *Collection) TinIndexForPath(snap *Snapshot, path string) (*tin.Index, error) {
-	build, name, err := c.tinBuildForPath(snap, path)
+	pin, name, err := c.tinPinForPath(snap, path)
 	if err != nil {
 		return nil, err
 	}
-	return build.ensureIndex(name)
+	return pin.materialize(name)
 }
 
-// tinBuildForPath resolves the definition covering path to its catalog name
-// and returns the generation's build with it.
-func (c *Collection) tinBuildForPath(
+// materialize returns the pinned build's heap index for name, holding the
+// pin while a disk-backed build reads its base.
+func (p *tinSnapshotPin) materialize(name string) (*tin.Index, error) {
+	if !p.enter() {
+		return nil, ErrClosed
+	}
+	defer p.release()
+	return p.build.ensureIndex(name)
+}
+
+// tinPinForPath resolves the definition covering path to its catalog name
+// and returns the snapshot's pinned build with it.
+func (c *Collection) tinPinForPath(
 	snap *Snapshot,
 	path string,
-) (*tinSnapshotBuild, string, error) {
+) (*tinSnapshotPin, string, error) {
 	if c == nil || snap == nil || snap.state == nil {
 		return nil, "", store.ErrIndexNotFound
 	}
@@ -208,23 +224,31 @@ func (c *Collection) tinBuildForPath(
 	if name == "" {
 		return nil, "", store.ErrIndexNotFound
 	}
-	build, err := c.tinBuild(snap)
+	pin, err := c.tinPin(snap)
 	if err != nil {
 		return nil, "", err
 	}
-	return build, name, nil
+	return pin, name, nil
 }
 
-// tinBuild returns the snapshot generation's build, maintaining postings
-// incrementally from the closest cached generation's leaf diff when eligible
-// and falling back to a full generation scan otherwise. Definitions come from
-// the snapshot's pinned catalog, so an online index change between the
-// snapshot and the build cannot smuggle a foreign declaration in.
+// tinBuild returns the build snap exposes, valid until the snapshot closes.
 func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
+	pin, err := c.tinPin(snap)
+	if err != nil {
+		return nil, err
+	}
+	return pin.build, nil
+}
+
+// tinBuildLocked returns the snapshot generation's build with one reference
+// for the caller, maintaining postings incrementally from the closest cached
+// generation's leaf diff when eligible and falling back to a full generation
+// scan otherwise. Definitions come from the snapshot's pinned catalog, so an
+// online index change between the snapshot and the build cannot smuggle a
+// foreign declaration in. The caller holds tinMu.
+func (c *Collection) tinBuildLocked(snap *Snapshot) (*tinSnapshotBuild, error) {
 	generation := snap.Generation()
-	c.tinMu.Lock()
-	defer c.tinMu.Unlock()
-	if build, ok := c.tinBuilds[generation]; ok {
+	if build, ok := c.tinBuilds[generation]; ok && build.acquire() {
 		c.touchTinBuildLocked(build)
 		return build, nil
 	}
@@ -235,7 +259,11 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 	// Two derivation bases: the build on the newest on-disk base (a
 	// compaction or save installed it), so a delta folded away is never
 	// re-grown from an older build, and the nearest generation, the
-	// cheapest leaf diff, as the fallback when the first declines.
+	// cheapest leaf diff, as the fallback when the first declines. A build
+	// over a base file a layered derivation already declined over for size,
+	// at or before this generation, is skipped: every build over that file
+	// layers onto the same postings, and the rows changed since them only
+	// grow.
 	var (
 		base, nearest *tinSnapshotBuild
 		nearestDist   uint64
@@ -245,6 +273,9 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 			continue
 		}
 		if !tinDefSpecsEqual(candidate.paths, paths) {
+			continue
+		}
+		if f := candidate.base; f != nil && f.declinedAt != 0 && generation >= f.declinedAt {
 			continue
 		}
 		var dist uint64
@@ -266,11 +297,20 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 		base = nearest
 	}
 	var (
-		build         *tinSnapshotBuild
-		incremental   bool
-		persistedOK   bool
-		openedSidecar *os.File
+		build       *tinSnapshotBuild
+		incremental bool
+		persistedOK bool
+		loaded      bool
+		// persisted is a sidecar opened as a base and not served itself:
+		// its reference drops once the derivation finished, so its file
+		// stays open only if the derived build reads it.
+		persisted *tinSnapshotBuild
 	)
+	defer func() {
+		if persisted != nil {
+			persisted.release()
+		}
+	}()
 	// Only a snapshot whose router still describes its own generation can
 	// match the sidecar's leaf PageRefs or diff against them; a stale one
 	// leaves the sidecar for a current generation to load.
@@ -283,35 +323,33 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 		// Sidecars are written only for committer-durable generations, so one
 		// naming a generation past this snapshot did not come from this store's
 		// durable history; it is never trusted, not even as a base.
-		if persisted, f, loadErr := openTinSnapshotBuild(c.tinSidecarPath, snap.state.root.StoreID, paths); loadErr == nil && persisted.generation <= generation {
-			if c.tinSidecarFile != nil {
-				_ = c.tinSidecarFile.Close()
-			}
-			c.tinSidecarFile = f
-			openedSidecar = f
-			persisted.baseEpoch = tinBaseEpoch(persisted.generation)
-			if persisted.generation == generation && tinLeafRefsMatchRouter(snap, persisted.leafRefs) {
-				build = persisted
-				persistedOK = true
+		if opened, loadErr := c.openTinBase(c.tinSidecarPath, snap.state.root.StoreID, paths); loadErr == nil {
+			if opened.generation > generation {
+				opened.release()
 			} else {
-				// An older durable sidecar is an incremental base: only leaves
-				// whose PageRef changed since it are read and patched.
-				base = persisted
+				loaded = true
+				opened.baseEpoch = tinBaseEpoch(opened.generation)
+				if opened.generation == generation && tinLeafRefsMatchRouter(snap, opened.leafRefs) {
+					build = opened
+					persistedOK = true
+				} else {
+					// An older durable sidecar is an incremental base: only leaves
+					// whose PageRef changed since it are read and patched.
+					persisted, base = opened, opened
+				}
 			}
-		} else if loadErr == nil {
-			_ = f.Close()
 		}
 	}
 	if !persistedOK {
 		if base != nil {
-			build, incremental, err = buildTinSnapshotIncremental(snap, base, paths)
+			build, incremental, err = c.deriveTinBuildLocked(snap, base, paths)
 			if err != nil {
 				return nil, err
 			}
 			if incremental {
 				c.touchTinBuildLocked(base)
 			} else if nearest != nil && nearest != base {
-				build, incremental, err = buildTinSnapshotIncremental(snap, nearest, paths)
+				build, incremental, err = c.deriveTinBuildLocked(snap, nearest, paths)
 				if err != nil {
 					return nil, err
 				}
@@ -329,17 +367,11 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 		} else {
 			c.tinIncrementalBuilds++
 		}
-		if openedSidecar != nil && !build.diskBacked() {
-			if c.tinSidecarFile == openedSidecar {
-				c.tinSidecarFile = nil
-				_ = openedSidecar.Close()
-			}
-			// A write that advanced the router during the derivation made
-			// this snapshot stale, not the sidecar unusable: the next
-			// current snapshot loads it again.
-			if !routerCurrent() {
-				c.tinSidecarLoaded = false
-			}
+		// A write that advanced the router during the derivation made this
+		// snapshot stale, not the sidecar unusable: the next current
+		// snapshot loads it again.
+		if persisted != nil && !build.diskBacked() && !routerCurrent() {
+			c.tinSidecarLoaded = false
 		}
 		// A build sharing its base's content adds nothing a reopen needs. Its
 		// base was offered (or loaded) itself, and a reopen at this generation
@@ -355,11 +387,32 @@ func (c *Collection) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
 			c.offerTinCompaction(build)
 		}
 	}
-	if openedSidecar != nil && build.diskBacked() {
+	if loaded && build.diskBacked() {
 		c.tinPersistedLoads++
 	}
 	c.cacheTinBuildLocked(build)
 	return build, nil
+}
+
+// deriveTinBuildLocked derives snap's build from base, recording a layered
+// derivation that declined for size on base's file, so later generations
+// skip every build over it. The caller holds tinMu.
+func (c *Collection) deriveTinBuildLocked(
+	snap *Snapshot,
+	base *tinSnapshotBuild,
+	paths []tinDefSpec,
+) (*tinSnapshotBuild, bool, error) {
+	build, incremental, err := buildTinSnapshotIncremental(snap, base, paths)
+	if errors.Is(err, errTinLayeredTooLarge) {
+		// Only a forward derivation's decline carries to later generations;
+		// a stale snapshot's reverse diff says nothing about them.
+		if g := snap.Generation(); g > base.generation && base.base != nil {
+			base.base.declinedAt = g
+		}
+		c.tinLayeredDeclines++
+		return nil, false, nil
+	}
+	return build, incremental, err
 }
 
 // tinBaseEpoch is the baseEpoch of an on-disk base holding generation's
@@ -388,12 +441,23 @@ func (c *Collection) touchTinBuildLocked(build *tinSnapshotBuild) {
 // cached and the build on the newest on-disk base (the one later
 // derivations prefer) are never evicted here, so a reader still querying an
 // older snapshot, whose build only a full scan produces, keeps it while it
-// is in use. The caller holds tinMu.
+// is in use. Each entry holds one build reference: caching acquires it, and
+// replacement and eviction release it, so an evicted build's base file
+// closes as soon as no snapshot, save, or compaction still holds it. The
+// caller holds tinMu and a reference to build.
 func (c *Collection) cacheTinBuildLocked(build *tinSnapshotBuild) {
 	if c.tinBuilds == nil {
 		c.tinBuilds = make(map[uint64]*tinSnapshotBuild)
 	}
 	keep := build.generation
+	if old := c.tinBuilds[keep]; old != build {
+		if !build.acquire() {
+			panic("vibedb: caching a released tin build")
+		}
+		if old != nil {
+			old.release()
+		}
+	}
 	c.tinBuilds[keep] = build
 	c.touchTinBuildLocked(build)
 	var preferred *tinSnapshotBuild
@@ -417,7 +481,17 @@ func (c *Collection) cacheTinBuildLocked(build *tinSnapshotBuild) {
 			break
 		}
 		delete(c.tinBuilds, victim.generation)
+		victim.release()
 	}
+}
+
+// releaseTinCacheLocked empties the cache, releasing every entry's
+// reference. The caller holds tinMu.
+func (c *Collection) releaseTinCacheLocked() {
+	for _, b := range c.tinBuilds {
+		b.release()
+	}
+	c.tinBuilds = nil
 }
 
 func compileSnapshotTinPaths(snap *Snapshot) ([]tinDefSpec, error) {
@@ -490,11 +564,11 @@ func (p *tinRowParser) nodeText(node vibejson.Node) (string, bool) {
 // are skipped: tin indexes text. Keys are packed into contiguous slabs so
 // range buffers can be reused while the build outlives the scan.
 func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, error) {
-	build := &tinSnapshotBuild{
+	build := sealTinBuild(&tinSnapshotBuild{
 		generation: snap.Generation(),
 		indexes:    make(map[string]*tin.Index, len(paths)),
 		paths:      paths,
-	}
+	}, nil)
 	idxSlice := make([]*tin.Index, len(paths))
 	for i, path := range paths {
 		ix := tin.NewIndex()
@@ -578,9 +652,10 @@ func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, er
 // Soundness: router.Generation() must equal snap.Generation() both before
 // collecting routes and after reading every changed leaf. Any concurrent
 // router advance, overflow value, leaf read error, bulk change (>50% leaves),
-// ordinal bloat, or (layered) a delta past tinLayeredDeclineRows declines
-// cleanly with (nil, false, nil) so the caller falls back to a full rooted
-// RangeRaw scan.
+// or ordinal bloat declines cleanly with (nil, false, nil) so the caller
+// falls back to a full rooted RangeRaw scan; a layered delta past
+// tinLayeredDeclineRows declines with errTinLayeredTooLarge, which the
+// caller records against base (deriveTinBuildLocked).
 func buildTinSnapshotIncremental(
 	snap *Snapshot,
 	base *tinSnapshotBuild,
@@ -610,7 +685,11 @@ func buildTinSnapshotIncremental(
 			indexesCopy[k] = v
 		}
 		base.materializeMu.Unlock()
-		return &tinSnapshotBuild{
+		file, ok := shareTinBase(base)
+		if !ok {
+			return nil, false, nil
+		}
+		return sealTinBuild(&tinSnapshotBuild{
 			generation:   generation,
 			indexes:      indexesCopy,
 			readers:      base.readers,
@@ -625,7 +704,7 @@ func buildTinSnapshotIncremental(
 			bucketKeys:   base.bucketKeys,
 			liveRows:     base.liveRows,
 			sharesBase:   true,
-		}, true, nil
+		}, file), true, nil
 	}
 	if base.diskBacked() {
 		return applyTinDiffLayered(base, paths, generation, diff)
@@ -894,7 +973,7 @@ func applyTinDiffHeap(
 	for _, ix := range idxSlice {
 		ix.Seal()
 	}
-	return &tinSnapshotBuild{
+	return sealTinBuild(&tinSnapshotBuild{
 		generation:   generation,
 		indexes:      indexes,
 		keys:         t.keys,
@@ -904,7 +983,7 @@ func applyTinDiffHeap(
 		leafRefs:     diff.curLeafRefs,
 		bucketKeys:   t.bucketKeys,
 		liveRows:     t.liveRows,
-	}, true, nil
+	}, nil), true, nil
 }
 
 // Layered derivation bounds. A delta folds back onto disk two ways: every
@@ -928,6 +1007,10 @@ const (
 	// scan, whose heap build the next save or compaction folds back.
 	tinLayeredDeclineFactor = 4
 )
+
+// errTinLayeredTooLarge declines a layered derivation whose delta plus dead
+// rows passed tinLayeredDeclineRows.
+var errTinLayeredTooLarge = errors.New("vibedb: tin layered derivation past its decline bound")
 
 // tinLayeredCompactRows is the delta-plus-dead row count past which a
 // layered build over a base of baseDocs documents is compacted.
@@ -1039,13 +1122,17 @@ func applyTinDiffLayered(
 	}
 	for _, l := range lays {
 		if l.DeltaDocs()+l.DeadDocs() > tinLayeredDeclineRows(int(l.Base().Docs())) {
-			return nil, false, nil
+			return nil, false, errTinLayeredTooLarge
 		}
 	}
 	for _, l := range lays {
 		l.Freeze()
 	}
-	return &tinSnapshotBuild{
+	file, ok := shareTinBase(base)
+	if !ok {
+		return nil, false, nil
+	}
+	return sealTinBuild(&tinSnapshotBuild{
 		generation:   generation,
 		layers:       layers,
 		dead:         dead,
@@ -1057,7 +1144,7 @@ func applyTinDiffLayered(
 		leafRefs:     diff.curLeafRefs,
 		bucketKeys:   t.bucketKeys,
 		liveRows:     t.liveRows,
-	}, true, nil
+	}, file), true, nil
 }
 
 // TinSearch is the Go API for full-text search over one path: it resolves
@@ -1076,13 +1163,18 @@ func (c *Collection) TinSearch(
 	if topK <= 0 {
 		return nil, nil
 	}
-	build, name, err := c.tinBuildForPath(snap, path)
+	pin, name, err := c.tinPinForPath(snap, path)
 	if err != nil {
 		return nil, err
 	}
+	if !pin.enter() {
+		return nil, ErrClosed
+	}
+	defer pin.release()
+	build := pin.build
 	// Every shape streams from a disk-backed build; a corrupt block fails
 	// the search closed rather than hydrating around it.
-	handle, err := build.handle(name)
+	handle, err := build.handle(name, pin)
 	if err != nil {
 		return nil, err
 	}

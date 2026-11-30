@@ -1,5 +1,7 @@
 package durable
 
+import "testing"
+
 // TinBuildStateForTest reports, for snap's cached generation build, whether
 // tin index name is served by a streaming sidecar reader and whether its
 // postings were hydrated into an in-memory index. cached is false when no
@@ -14,4 +16,26 @@ func TinBuildStateForTest(c *Collection, snap *Snapshot, name string) (streaming
 	build.materializeMu.Lock()
 	defer build.materializeMu.Unlock()
 	return build.readers[name] != nil || build.layers[name] != nil, build.indexes[name] != nil, true
+}
+
+// retainTinBuild returns snap's build with a reference the test owns until
+// cleanup, for tests that drive saves or compactions with a build after its
+// snapshot closed.
+func retainTinBuild(t testing.TB, c *Collection, snap *Snapshot) *tinSnapshotBuild {
+	t.Helper()
+	build, err := c.tinBuild(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !build.acquire() {
+		t.Fatal("retain a released tin build")
+	}
+	t.Cleanup(build.release)
+	return build
+}
+
+// tinBaseFileStats reports c's open base files and their bytes, and how
+// many closed by their last release or were force-closed by Close.
+func tinBaseFileStats(c *Collection) (open int, bytes int64, closes, forced uint64) {
+	return c.tinBases.stats()
 }

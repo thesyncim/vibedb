@@ -807,3 +807,71 @@ func TestLayeredCorruptBaseFailsClosed(t *testing.T) {
 		t.Fatal("RefreshScoreStats succeeded over a corrupt base block")
 	}
 }
+
+// TestLayeredDeriveCopiesDeltaAndMemo pins what one derivation copies: a
+// new delta Index (its own document, length, posting-directory, and
+// dictionary tables, so the child's writes never reach the parent) whose
+// sealed posting lists are the parent's own, and the parent's exact df memo
+// entries, each marked stale for the child to advance.
+func TestLayeredDeriveCopiesDeltaAndMemo(t *testing.T) {
+	r := layeredRNG(0xc0b1)
+	docs := map[DocID]string{}
+	for i := 0; i < 400; i++ {
+		docs[DocID(i)] = layeredText(&r, layeredVocabs[0])
+	}
+	lf := newLayeredFields(t, []map[DocID]string{docs})
+	target := copyDocs(docs)
+	for i := 0; i < 40; i++ {
+		target[DocID(r.intn(420))] = layeredText(&r, layeredVocabs[0])
+	}
+	parent := lf.deriveTo([]map[DocID]string{target}, nil).layers[0]
+	if parent.DeltaDocs() == 0 || parent.DeadDocs() == 0 {
+		t.Fatalf("need both layers: dead=%d delta=%d", parent.DeadDocs(), parent.DeltaDocs())
+	}
+	for _, input := range []string{`apple`, `banana`, `apple AND gem`} {
+		q, err := parent.ParseTINQL(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := parent.Score(q, 5, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exact := 0
+	for _, e := range parent.memo.m {
+		if !e.stale {
+			exact++
+		}
+	}
+	if exact == 0 {
+		t.Fatal("setup: the parent resolved no df memo entry")
+	}
+
+	child := parent.Derive(parent.dead.Derive())
+	if child.delta == parent.delta || child.base != parent.base {
+		t.Fatal("the child must copy the delta and share the base")
+	}
+	for h, idx := range parent.delta.postIdx {
+		cidx, ok := child.delta.postIdx[h]
+		if !ok {
+			t.Fatal("the child's posting directory lost a term")
+		}
+		if p := parent.delta.postHdrs[idx].sealed; p == nil || child.delta.postHdrs[cidx].sealed != p {
+			t.Fatal("a sealed posting list was copied rather than shared")
+		}
+	}
+	if len(child.memo.m) != exact {
+		t.Fatalf("child memo holds %d entries, want the parent's %d exact ones", len(child.memo.m), exact)
+	}
+	for term, e := range child.memo.m {
+		if !e.stale || parent.memo.m[term].dead != e.dead {
+			t.Fatalf("child memo entry %x = %+v, want the parent's count marked stale", term, e)
+		}
+	}
+	parentDocs, parentLen := parent.DeltaDocs(), len(parent.delta.dict)
+	child.Add(DocID(5000), "zzyzx quokka apple")
+	child.Freeze()
+	if parent.DeltaDocs() != parentDocs || len(parent.delta.dict) != parentLen {
+		t.Fatal("a write to the child's delta reached the parent")
+	}
+}

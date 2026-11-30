@@ -98,10 +98,12 @@ func (c *Collection) setTinSidecarPath(path string) {
 	c.tinMu.Unlock()
 }
 
-// closeTinSidecars drains the saver and closes any open streaming .tin sidecar
-// file handle owned by the collection. Called during Collection.Close() after
-// active snapshots have drained and after the committer's final durable mark,
-// so the drain can write the newest build that mark covers.
+// closeTinSidecars drains the compactor and the saver, then releases the
+// cache's build references, which closes every base file no snapshot still
+// holds. Called during Collection.Close() after active snapshots have
+// drained and after the committer's final durable mark, so the drain can
+// write the newest build that mark covers. A base file still open after that
+// is a leaked reference: it is closed here and counted (tinBases.forced).
 func (c *Collection) closeTinSidecars() error {
 	if c == nil {
 		return nil
@@ -109,25 +111,9 @@ func (c *Collection) closeTinSidecars() error {
 	c.drainTinCompactor()
 	c.drainTinSidecarSaver()
 	c.tinMu.Lock()
-	f := c.tinSidecarFile
-	retired := c.tinSidecarRetired
-	leftovers := c.tinCompactLeftovers
-	c.tinSidecarFile = nil
-	c.tinSidecarRetired = nil
-	c.tinCompactLeftovers = nil
-	c.tinBuilds = nil
+	c.releaseTinCacheLocked()
 	c.tinMu.Unlock()
-	for _, w := range retired {
-		if old := w.Value(); old != nil {
-			_ = old.Close()
-		}
-	}
-	for _, name := range leftovers {
-		_ = os.Remove(name)
-	}
-	if f != nil {
-		return f.Close()
-	}
+	c.tinBases.closeLeaked()
 	return nil
 }
 
@@ -377,9 +363,23 @@ func marshalTinSidecarMeta(storeID [16]byte, build *tinSnapshotBuild, remap []ui
 	return out, nil
 }
 
+// openTinBase opens the sidecar at path as a reader build that owns its
+// file: the build's last release closes it.
+func (c *Collection) openTinBase(
+	path string,
+	expectedStoreID [16]byte,
+	expectedPaths []tinDefSpec,
+) (*tinSnapshotBuild, error) {
+	build, f, err := openTinSnapshotBuild(path, expectedStoreID, expectedPaths)
+	if err != nil {
+		return nil, err
+	}
+	return sealTinBuild(build, c.tinBases.adopt(f, "")), nil
+}
+
 // openTinSnapshotBuild opens a streaming "vdbT" sidecar file without
 // hydrating any posting lists into Go heap. The caller owns the returned
-// *os.File and must close it when no longer referenced (e.g. Collection.Close).
+// *os.File; openTinBase hands it to the reference-counted build.
 func openTinSnapshotBuild(
 	path string,
 	expectedStoreID [16]byte,
