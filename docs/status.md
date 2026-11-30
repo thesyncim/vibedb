@@ -77,7 +77,10 @@ See [durability](durability.md) for per-platform sync barriers.
   covered in-process only and no launcher sets the option: `vibedb-shard`
   does not register an adopted split child as a split source and refuses
   child preparation for a split of one, so a non-retained child is not split
-  again. The controller admits one split or move per pressure cut.
+  again; while such a child stays the selected hot source, no other split or
+  move is admitted for that catalog generation. A split also waits at its
+  seal step while the source holds an exactly-once session. The controller
+  admits one split or move per pressure cut.
   `vibedb cluster dev` cannot provision global-index relations. A split
   cannot relieve a single hot key; it is reported by
   `vibedb_hot_shard_unsplittable_sources` and no action is admitted
