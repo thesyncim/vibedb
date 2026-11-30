@@ -765,19 +765,32 @@ func TestFileStoreReusesExtentsWithoutViolatingSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for version := 21; version <= 40; version++ {
+	// A retired extent is reusable once both superblock slots name a
+	// generation past its retirement. On the async lane the committer trails
+	// publication by a varying number of generations, and every generation it
+	// trails keeps one more copy of the rewritten pages pinned, so an
+	// unflushed FileEnd wanders with the committer's lag rather than with any
+	// growth in what the store holds. Flushing each version makes the reuse
+	// fence a function of the workload alone: steady-state overwrites must
+	// then fit in the file they already have, at every step.
+	putFlushed := func(version int) {
+		t.Helper()
 		if _, err := fs.Put([]byte("hot"), []byte(fmt.Sprintf(`{"version":%d}`, version))); err != nil {
 			t.Fatal(err)
 		}
+		if err := fs.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for version := 21; version <= 40; version++ {
+		putFlushed(version)
 	}
 	plateau := fs.state.Load().fileEnd
 	for version := 41; version <= 80; version++ {
-		if _, err := fs.Put([]byte("hot"), []byte(fmt.Sprintf(`{"version":%d}`, version))); err != nil {
-			t.Fatal(err)
+		putFlushed(version)
+		if got := fs.state.Load().fileEnd; got != plateau {
+			t.Fatalf("copy-on-write file did not plateau: %d -> %d at version %d", plateau, got, version)
 		}
-	}
-	if got := fs.state.Load().fileEnd; got != plateau {
-		t.Fatalf("copy-on-write file did not plateau: %d -> %d", plateau, got)
 	}
 	if got, ok, err := fs.AppendRaw(nil, []byte("hot")); err != nil || !ok || string(got) != `{"version":80}` {
 		t.Fatalf("latest value = (%q,%v,%v)", got, ok, err)
