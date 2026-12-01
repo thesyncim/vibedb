@@ -436,6 +436,18 @@ func (runtime *Runtime) startOptionalServices() error {
 				runtime.config.ControllerLease, runtime.config.Logf)
 		}()
 	}
+	if service, ok := runtime.durable.(*replicatedDurableRequestService); ok && service.recovery != nil &&
+		service.requests != nil {
+		done := make(chan struct{})
+		runtime.txnRecoveryDone = done
+		demands := service.requests.RecoveryDemand().Demands()
+		go func() {
+			defer close(done)
+			runDurableRequestRecovery(controllerCtx, service.recovery, demands,
+				runtime.config.ControllerInterval, !runtime.config.ControlParticipantOnly,
+				runtime.config.ControllerLease, runtime.config.Logf)
+		}()
+	}
 	runtime.servingContext = servingContext
 	return nil
 }

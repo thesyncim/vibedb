@@ -20,7 +20,7 @@ func executionPinTestBinding() executionpin.Binding {
 		return value
 	}
 	return executionpin.Binding{
-		RequestKeyDigest: digest(1), RequestDigest: digest(2),
+		RequestKey: testExecutionPinRequestKey(1), RequestDigest: digest(2),
 		CatalogGeneration:    3,
 		SchemaManifestDigest: digest(5), TransactionManifestDigest: digest(6),
 		TargetAuthorityRoot: digest(7), TargetCount: 8,
@@ -134,9 +134,9 @@ func TestExecutionPinAcquirePrepareTerminalReleaseRetryAndReopen(t *testing.T) {
 		t.Fatalf("active scope index = found %v err %v", found, readErr)
 	}
 	active, err := fixture.machine.ScanActiveExecutionPins(
-		binding.LedgerHomeGroup, executionpin.PinID{}, 1,
+		binding.LedgerHomeGroup, executionpin.PinID{}, 1, 1,
 	)
-	if err != nil || len(active) != 1 || active[0].PinID != pin {
+	if err != nil || len(active.Records) != 1 || active.Records[0].PinID != pin || active.Next != (executionpin.PinID{}) {
 		t.Fatalf("active recovery scan = %+v, %v", active, err)
 	}
 	acquireDigest, err := executionpin.AcquireCertificateDigest(acquireProof.Acquire)
@@ -164,9 +164,9 @@ func TestExecutionPinAcquirePrepareTerminalReleaseRetryAndReopen(t *testing.T) {
 		t.Fatalf("terminal active scope index = found %v err %v", found, readErr)
 	}
 	active, err = fixture.machine.ScanActiveExecutionPins(
-		binding.LedgerHomeGroup, executionpin.PinID{}, 1,
+		binding.LedgerHomeGroup, executionpin.PinID{}, 1, 1,
 	)
-	if err != nil || len(active) != 0 {
+	if err != nil || len(active.Records) != 0 || active.Next != (executionpin.PinID{}) {
 		t.Fatalf("terminal recovery scan = %+v, %v", active, err)
 	}
 	if _, err := fixture.machine.ApplyNormal(normalMeta(5), releaseBytes); err != nil {

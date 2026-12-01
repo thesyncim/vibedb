@@ -40,7 +40,8 @@ func TestExecutionPinReadsCertifyCheckpointPressure(t *testing.T) {
 					t.Fatalf("lookup under pressure: found=%t err=%v", found, err)
 				}
 			case "scan":
-				rows, err := machine.ScanActiveExecutionPins(executionpin.ID{1}, executionpin.PinID{}, 1)
+				page, err := machine.ScanActiveExecutionPins(executionpin.ID{1}, executionpin.PinID{}, 1, 1)
+				rows := page.Records
 				if err != nil || len(rows) != 0 {
 					t.Fatalf("scan under pressure: rows=%d err=%v", len(rows), err)
 				}

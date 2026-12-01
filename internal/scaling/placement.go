@@ -147,7 +147,11 @@ type ReplicaMove struct {
 // not be selected. Code values are stable enough for operator diagnostics;
 // Detail carries the exact node/group fence that caused the refusal.
 type PlacementBlocker struct {
-	Code           string
+	Code string
+	// Advisory marks a reason that does not hold the operation open: the
+	// no-improvement objective, or (for scale-out and rebalance only) a
+	// placement constraint that leaves the replica legally where it is.
+	Advisory       bool
 	Detail         string
 	Group          raftmember.GroupKey
 	Distribution   distribution.DistributionName
@@ -169,6 +173,17 @@ type PlacementPlan struct {
 	Blockers                  []PlacementBlocker
 	ConsideredReplicas        uint32
 	RemainingReplicas         uint32
+	// Unplaced counts, per constraint code, the replicas a scale-out or
+	// rebalance leaves where they are because every target that could receive
+	// them violates that placement constraint. The counts are exact, unlike
+	// the bounded Blockers list, and are ordered by code.
+	Unplaced []PlacementAdvisory
+}
+
+// PlacementAdvisory is a settled, non-blocking placement outcome.
+type PlacementAdvisory struct {
+	Code     string
+	Replicas uint32
 }
 
 func (plan PlacementPlan) HasMoves() bool { return len(plan.Moves) != 0 }
@@ -476,10 +491,20 @@ func Plan(input PlacementInput) (PlacementPlan, error) {
 				continue
 			}
 		}
-		selected, blocker := chooseTarget(
+		selected, blocker, settled := chooseTarget(
 			candidate, targets, nodes, freshScaleOutTargets, &state, input.Request, policy,
 		)
 		if blocker.Code != "" {
+			if blocker.Code != BlockerNoImprovement && settled.Code != "" &&
+				settledByConstraint(input.Request.Kind, settled.Code) {
+				// The replica may legally stay where it is and every target
+				// that could receive it would violate a placement constraint.
+				// Report it, count it for the terminal status, and keep the
+				// plan terminal-capable.
+				blocker = settled
+				blocker.Advisory = true
+				addPlacementAdvisory(&plan, blocker.Code)
+			}
 			addCandidateBlocker(&plan, *candidate, blocker)
 			plan.RemainingReplicas++
 			continue
@@ -1062,6 +1087,16 @@ func compareCandidates(left, right placementCandidate, kind gateway.ScalingKind)
 	return cmp.Compare(left.replica.Member, right.replica.Member)
 }
 
+// chooseTarget returns the best admissible target, or the blocker that
+// explains why none was admitted. settled is set only when no target was
+// admitted and every refused target is one that can never legally receive
+// this replica (it already hosts the group, or shares a failure domain with
+// another replica of it), or was refused by the no-improvement objective. It
+// names the first such constraint. Any other refusal (capacity, pressure,
+// stale or invalid target evidence, or a busy target the constraints would
+// otherwise admit) leaves settled empty, so a refusal that may clear later is
+// never mistaken for a settled placement. blocker is unchanged by this
+// classification.
 func chooseTarget(
 	candidate *placementCandidate,
 	targets []int,
@@ -1070,8 +1105,32 @@ func chooseTarget(
 	state *placementState,
 	request gateway.ScalingIntentRequest,
 	policy PlacementPolicy,
-) (int, PlacementBlocker) {
+) (selected int, blocker PlacementBlocker, settled PlacementBlocker) {
 	best := -1
+	var firstConstraint PlacementBlocker
+	sawOther := false
+	noteConstraint := func(code, detail string, node *gateway.NodeRecord) {
+		if firstConstraint.Code == "" {
+			firstConstraint = PlacementBlocker{Code: code, Detail: detail, Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
+		}
+	}
+	// noteRefusal classifies a target refused before the constraint checks.
+	// A target that could never legally receive this replica is a constraint
+	// refusal however busy or stale it is; anything else may clear later.
+	noteRefusal := func(target int) {
+		node := &nodes[target]
+		if memberOnRoute(candidate.route, node.NodeID) {
+			noteConstraint(BlockerExistingMember, "target physical node already hosts this group", node)
+			return
+		}
+		if policy.DistinctFailureDomains {
+			if ok, stale := targetDomainAvailable(candidate.route, candidate.ordinal, node, nodes); !ok && !stale {
+				noteConstraint(BlockerFailureDomain, "target failure domain is already used by another replica", node)
+				return
+			}
+		}
+		sawOther = true
+	}
 	bestObjective := uint64(math.MaxUint64)
 	bestPressure := uint64(math.MaxUint64)
 	bestReceives := uint32(math.MaxUint32)
@@ -1083,14 +1142,14 @@ func chooseTarget(
 		candidate, nodes[sourceNode], sourceNode, state,
 	)
 	if !sourceOK {
-		return -1, PlacementBlocker{Code: BlockerSourceCapacity, Detail: "measured source demand exceeds the source's resident usage"}
+		return -1, PlacementBlocker{Code: BlockerSourceCapacity, Detail: "measured source demand exceeds the source's resident usage"}, PlacementBlocker{}
 	}
 	if policy.MaxMovesPerSource != 0 && state.sourceMoves[sourceNode] >= uint32(policy.MaxMovesPerSource) {
 		return -1, PlacementBlocker{
 			Code: BlockerConcurrency, Detail: "source move concurrency limit reached",
 			Node: nodes[sourceNode].NodeID, Revision: nodes[sourceNode].Revision,
 			SourceNode: nodes[sourceNode].NodeID,
-		}
+		}, PlacementBlocker{}
 	}
 	for _, target := range targets {
 		node := &nodes[target]
@@ -1098,6 +1157,7 @@ func chooseTarget(
 			continue
 		}
 		if blocker, invalid := state.invalidTargets[target]; invalid {
+			noteRefusal(target)
 			if firstBlocker.Code == "" {
 				firstBlocker = blocker
 				firstBlocker.TargetNode = node.NodeID
@@ -1105,24 +1165,28 @@ func chooseTarget(
 			continue
 		}
 		if _, duplicate := state.groupTargets[groupNodeKey{group: candidate.route.Group, node: target}]; duplicate {
+			noteRefusal(target)
 			if firstBlocker.Code == "" {
 				firstBlocker = PlacementBlocker{Code: BlockerConcurrentGroup, Detail: "target already selected for this group"}
 			}
 			continue
 		}
 		if policy.MaxMovesPerTarget != 0 && state.targetMoves[target] >= uint32(policy.MaxMovesPerTarget) {
+			noteRefusal(target)
 			if firstBlocker.Code == "" {
 				firstBlocker = PlacementBlocker{Code: BlockerConcurrency, Detail: "target move concurrency limit reached", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
 			}
 			continue
 		}
 		if node.ActiveReceives > node.MaxReceives || uint64(node.ActiveReceives)+uint64(state.targetMoves[target]) >= uint64(node.MaxReceives) {
+			noteRefusal(target)
 			if firstBlocker.Code == "" {
 				firstBlocker = PlacementBlocker{Code: BlockerConcurrency, Detail: "target receive slots are exhausted", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
 			}
 			continue
 		}
 		if memberOnRoute(candidate.route, node.NodeID) {
+			noteConstraint(BlockerExistingMember, "target physical node already hosts this group", node)
 			if firstBlocker.Code == "" {
 				firstBlocker = PlacementBlocker{Code: BlockerExistingMember, Detail: "target physical node already hosts this group", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
 			}
@@ -1131,6 +1195,11 @@ func chooseTarget(
 		if policy.DistinctFailureDomains {
 			ok, stale := targetDomainAvailable(candidate.route, candidate.ordinal, node, nodes)
 			if !ok {
+				if stale {
+					sawOther = true
+				} else {
+					noteConstraint(BlockerFailureDomain, "target failure domain is already used by another replica", node)
+				}
 				if firstBlocker.Code == "" {
 					code := BlockerFailureDomain
 					detail := "target failure domain is already used by another replica"
@@ -1144,6 +1213,7 @@ func chooseTarget(
 		}
 		projected, targetPressure, ok, reason := projectedTarget(*candidate, *node, target, state)
 		if !ok {
+			sawOther = true
 			if firstHardBlocker.Code == "" {
 				firstHardBlocker = PlacementBlocker{Code: reason, Detail: "target projected usage violates a hard capacity or migration bound", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
 			}
@@ -1167,6 +1237,7 @@ func chooseTarget(
 		// Drain and empty-node bootstrap bypass the improving-objective
 		// requirement, but every admission obeys the configured target bound.
 		if policy.MaxProjectedPressurePPM != 0 && targetPressure > policy.MaxProjectedPressurePPM {
+			sawOther = true
 			if firstHardBlocker.Code == "" {
 				firstHardBlocker = PlacementBlocker{Code: BlockerTargetPressure, Detail: "projected target pressure exceeds policy", Node: node.NodeID, Revision: node.Revision, TargetNode: node.NodeID}
 			}
@@ -1183,15 +1254,18 @@ func chooseTarget(
 		_ = projected
 	}
 	if best >= 0 {
-		return best, PlacementBlocker{}
+		return best, PlacementBlocker{}, PlacementBlocker{}
+	}
+	if !sawOther {
+		settled = firstConstraint
 	}
 	if firstHardBlocker.Code != "" {
-		return -1, firstHardBlocker
+		return -1, firstHardBlocker, PlacementBlocker{}
 	}
 	if firstNoImprovement.Code != "" {
-		return -1, firstNoImprovement
+		return -1, firstNoImprovement, settled
 	}
-	return -1, firstBlocker
+	return -1, firstBlocker, settled
 }
 
 func projectedSource(candidate *placementCandidate, node gateway.NodeRecord, index int, state *placementState) (uint64, uint64, bool) {
@@ -1452,11 +1526,39 @@ func addCandidateBlocker(plan *PlacementPlan, candidate placementCandidate, bloc
 	addBlocker(plan, blocker)
 }
 
+// settledByConstraint reports whether a placement-constraint refusal leaves
+// the replica legally where it is. Scale-out and rebalance never oblige a
+// source to give up its replica, so a group whose every remaining target
+// would duplicate a member or a failure domain is settled. Scale-in and
+// decommission must evacuate the source, so the same refusal stays hard.
+func settledByConstraint(kind gateway.ScalingKind, code string) bool {
+	if kind != gateway.ScalingScaleOut && kind != gateway.ScalingRebalance {
+		return false
+	}
+	return code == BlockerFailureDomain || code == BlockerExistingMember
+}
+
+func addPlacementAdvisory(plan *PlacementPlan, code string) {
+	for index := range plan.Unplaced {
+		if plan.Unplaced[index].Code == code {
+			plan.Unplaced[index].Replicas++
+			return
+		}
+	}
+	plan.Unplaced = append(plan.Unplaced, PlacementAdvisory{Code: code, Replicas: 1})
+	slices.SortFunc(plan.Unplaced, func(left, right PlacementAdvisory) int {
+		return cmp.Compare(left.Code, right.Code)
+	})
+}
+
 func addBlocker(plan *PlacementPlan, blocker PlacementBlocker) {
 	if blocker.Code == "" {
 		return
 	}
-	if blocker.Code != BlockerNoImprovement {
+	if blocker.Code == BlockerNoImprovement {
+		blocker.Advisory = true
+	}
+	if !blocker.Advisory {
 		plan.State = PlacementBlocked
 	}
 	for _, existing := range plan.Blockers {
@@ -1467,11 +1569,11 @@ func addBlocker(plan *PlacementPlan, blocker PlacementBlocker) {
 		}
 	}
 	if len(plan.Blockers) >= gateway.MaxScalingBlockers {
-		if blocker.Code != BlockerNoImprovement {
-			// Retain an actionable reason when harmless balance diagnostics
-			// have filled the bounded output before a hard failure is found.
+		if !blocker.Advisory {
+			// Retain an actionable reason when advisory diagnostics have
+			// filled the bounded output before a hard failure is found.
 			for index := len(plan.Blockers) - 1; index >= 0; index-- {
-				if plan.Blockers[index].Code == BlockerNoImprovement {
+				if plan.Blockers[index].Advisory {
 					plan.Blockers[index] = blocker
 					break
 				}

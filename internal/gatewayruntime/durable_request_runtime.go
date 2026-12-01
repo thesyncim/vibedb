@@ -23,6 +23,7 @@ type replicatedDurableRuntimeOptions struct {
 	Authority      serviceauthz.Authority
 	AckKey         gateway.DurableRequestAckDerivationKey
 	JournalBase    string
+	Logf           func(string, ...any)
 }
 
 // newReplicatedDurableRuntime builds the single shipped RF3 request path. All
@@ -113,5 +114,25 @@ func newReplicatedDurableRuntime(
 	if err != nil {
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}
-	return newReplicatedDurableRequestService(issuers, sql)
+	service, err := newReplicatedDurableRequestService(issuers, sql)
+	if err != nil {
+		return nil, err
+	}
+	recovery, err := gateway.NewDurableRequestRecovery(gateway.DurableRequestRecoveryOptions{
+		Topology: topologyHolder, Requests: requests,
+		Scanner: options.Replicated, Pins: options.Replicated,
+		RoutingVersion: func() uint64 {
+			if snapshot := options.Catalog.Current(); snapshot != nil {
+				return snapshot.Generation()
+			}
+			return 0
+		},
+		Logf: options.Logf,
+	})
+	if err != nil {
+		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
+	}
+	service.requests = requests
+	service.recovery = recovery
+	return service, nil
 }

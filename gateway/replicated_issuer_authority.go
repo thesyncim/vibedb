@@ -69,7 +69,7 @@ func (authority *ReplicatedIssuerAuthority) OpenIssuerLane(
 	minimum := uint64(1)
 	if applyErr == nil {
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied && result.Ledger.ResultCode != replicatedstate.ResultRequestLedgerConflict {
-			return ReplicatedIssuerLaneGrant{}, ErrDurableRequestConflict
+			return ReplicatedIssuerLaneGrant{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		// An already-used lane has advanced past the initial highwater CAS.
 		// Its exact authenticated identity, not byte equality with revision one,

@@ -363,6 +363,251 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 	return ReplicatedExecutionPinReadResult{}, errors.Join(ErrReplicatedLeader, joined)
 }
 
+// ReplicatedExecutionPinScan requests one page of the active execution pins
+// homed on a ledger-home group. After is the exclusive cursor; zero starts the
+// scan. Limit is at most shardservice.MaxReplicatedExecutionPinScanRows.
+type ReplicatedExecutionPinScan struct {
+	After          executionpin.PinID
+	Limit          uint16
+	MinimumApplied uint64
+}
+
+// ReplicatedExecutionPinScanResult is one page. Each record's binding carries
+// the canonical request key; DurableRequestLedgerKeyFromExecutionPin rebuilds
+// the request's ledger key from it. Next is zero when the scan is complete;
+// otherwise pass it as the next After.
+type ReplicatedExecutionPinScanResult struct {
+	Applied uint64
+	Records []executionpin.Record
+	Next    executionpin.PinID
+	State   shardservice.ReplicatedMemberState
+	Retries int
+}
+
+// ScanExecutionPins pages the active execution-pin index of route's group
+// through a leader ReadIndex barrier under the transaction-recovery
+// capability. It is read-only and never falls back to a follower.
+func (executor *ReplicatedExecutor) ScanExecutionPins(
+	ctx context.Context,
+	route ReplicatedRoute,
+	scan ReplicatedExecutionPinScan,
+) (ReplicatedExecutionPinScanResult, error) {
+	if executor == nil || executor.client == nil || ctx == nil || !validReplicatedRoute(route) ||
+		scan.MinimumApplied == 0 || scan.Limit == 0 ||
+		scan.Limit > shardservice.MaxReplicatedExecutionPinScanRows {
+		return ReplicatedExecutionPinScanResult{}, ErrReplicatedRoute
+	}
+	group := executionpin.ID(route.Group.GroupID)
+	preferred := route.Replicas[0].Member
+	var joined error
+	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
+		endpoint, state, err := executor.discoverLeader(
+			ctx, route, preferred, serviceauthz.CapabilityTransactionRecovery,
+		)
+		if err != nil {
+			joined = errors.Join(joined, err)
+			if terminalReplicatedDiscoveryError(err) {
+				return ReplicatedExecutionPinScanResult{}, joined
+			}
+			preferred = 0
+			continue
+		}
+		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+			Operation:  shardservice.ReplicatedExecutionPinScan,
+			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
+			ExecutionPinScan: shardservice.ReplicatedExecutionPinScanRequest{
+				After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
+			},
+		})
+		if err != nil {
+			executor.leaderHints.invalidate(route, endpoint, state)
+			joined = errors.Join(joined, err)
+			preferred = 0
+			continue
+		}
+		if validReplicatedUnauthorizedWithoutState(response) {
+			return ReplicatedExecutionPinScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+		}
+		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
+			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
+			response.State.Fence.MemberID != endpoint.Member ||
+			response.State.Fence.Command != route.Command {
+			executor.leaderHints.invalidate(route, endpoint, state)
+			joined = errors.Join(joined, ErrReplicatedRoute)
+			preferred = 0
+			continue
+		}
+		switch response.Kind {
+		case shardservice.ReplicatedExecutionPinScanResult:
+			value, openErr := shardservice.OpenReplicatedExecutionPinScanValue(response.Value)
+			if openErr != nil || response.ReadApplied < scan.MinimumApplied ||
+				response.State.Applied < response.ReadApplied ||
+				!replicatedstate.ValidExecutionPinScanPage(
+					group, scan.After, int(scan.Limit), value.Records, value.Next,
+				) {
+				joined = errors.Join(joined, openErr, ErrReplicatedRoute)
+				continue
+			}
+			executor.leaderHints.publish(route, endpoint, response.State)
+			return ReplicatedExecutionPinScanResult{
+				Applied: response.ReadApplied, Records: value.Records, Next: value.Next,
+				State: response.State, Retries: attempt,
+			}, nil
+		case shardservice.ReplicatedNotLeader:
+			executor.leaderHints.invalidate(route, endpoint, state)
+			preferred = response.State.LeaderID
+			joined = errors.Join(joined, raftmodel.ErrNotLeader)
+		case shardservice.ReplicatedRefusal:
+			if response.Refusal == shardservice.ReplicatedRefusalStaleFence ||
+				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
+				response.Refusal == shardservice.ReplicatedRefusalUnauthorized ||
+				response.Refusal == shardservice.ReplicatedRefusalExecutionPinReadMalformed {
+				return ReplicatedExecutionPinScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			}
+			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
+				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+					return ReplicatedExecutionPinScanResult{}, err
+				}
+			}
+			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			preferred = 0
+		default:
+			joined = errors.Join(joined, ErrReplicatedRoute)
+			preferred = 0
+		}
+	}
+	return ReplicatedExecutionPinScanResult{}, errors.Join(ErrReplicatedLeader, joined)
+}
+
+// ReplicatedOpenRequestScan requests one page of the open request heads on a
+// ledger group. RangeIdentity is the group's ledger range identity
+// (DurableRequestLedgerHome.Identity). After is the exclusive cursor; the zero
+// key starts the scan. Limit is at most
+// shardservice.MaxReplicatedOpenRequestScanRows.
+type ReplicatedOpenRequestScan struct {
+	RangeIdentity  requestledger.Digest
+	After          requestledger.RequestKey
+	Limit          uint16
+	MinimumApplied uint64
+}
+
+// ReplicatedOpenRequestScanResult is one page. Each entry carries the
+// request's key and request digest, which together are the
+// DurableRequestLedgerKey that DurableRequestService.Replay takes. Next is zero
+// when the scan is complete; otherwise pass it as the next After.
+type ReplicatedOpenRequestScanResult struct {
+	Applied  uint64
+	Requests []requestledger.OpenRequest
+	Next     requestledger.RequestKey
+	State    shardservice.ReplicatedMemberState
+	Retries  int
+}
+
+// DurableRequestLedgerKeyFromOpenRequest rebuilds the ledger key that
+// DurableRequestService.Replay takes from one scanned open-request entry.
+func DurableRequestLedgerKeyFromOpenRequest(entry requestledger.OpenRequest) (DurableRequestLedgerKey, error) {
+	key := DurableRequestLedgerKey{RequestKey: entry.Key, Digest: replication.Digest(entry.RequestDigest)}
+	if !entry.Valid() || !validDurableRequestLedgerKey(key) {
+		return DurableRequestLedgerKey{}, ErrDurableRequestConflict
+	}
+	return key, nil
+}
+
+// ScanOpenRequests pages the open-request index of route's ledger group
+// through a leader ReadIndex barrier under the transaction-recovery
+// capability. It is read-only and never falls back to a follower.
+func (executor *ReplicatedExecutor) ScanOpenRequests(
+	ctx context.Context,
+	route ReplicatedRoute,
+	scan ReplicatedOpenRequestScan,
+) (ReplicatedOpenRequestScanResult, error) {
+	if executor == nil || executor.client == nil || ctx == nil || !validReplicatedRoute(route) ||
+		scan.MinimumApplied == 0 || scan.Limit == 0 || scan.RangeIdentity == (requestledger.Digest{}) ||
+		scan.Limit > shardservice.MaxReplicatedOpenRequestScanRows ||
+		scan.After != (requestledger.RequestKey{}) && !scan.After.Valid() {
+		return ReplicatedOpenRequestScanResult{}, ErrReplicatedRoute
+	}
+	preferred := route.Replicas[0].Member
+	var joined error
+	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
+		endpoint, state, err := executor.discoverLeader(
+			ctx, route, preferred, serviceauthz.CapabilityTransactionRecovery,
+		)
+		if err != nil {
+			joined = errors.Join(joined, err)
+			if terminalReplicatedDiscoveryError(err) {
+				return ReplicatedOpenRequestScanResult{}, joined
+			}
+			preferred = 0
+			continue
+		}
+		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+			Operation:  shardservice.ReplicatedOpenRequestScan,
+			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
+			OpenRequestScan: shardservice.ReplicatedOpenRequestScanRequest{
+				RangeIdentity: scan.RangeIdentity, After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
+			},
+		})
+		if err != nil {
+			executor.leaderHints.invalidate(route, endpoint, state)
+			joined = errors.Join(joined, err)
+			preferred = 0
+			continue
+		}
+		if validReplicatedUnauthorizedWithoutState(response) {
+			return ReplicatedOpenRequestScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+		}
+		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
+			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
+			response.State.Fence.MemberID != endpoint.Member ||
+			response.State.Fence.Command != route.Command {
+			executor.leaderHints.invalidate(route, endpoint, state)
+			joined = errors.Join(joined, ErrReplicatedRoute)
+			preferred = 0
+			continue
+		}
+		switch response.Kind {
+		case shardservice.ReplicatedOpenRequestScanResult:
+			value, openErr := shardservice.OpenReplicatedOpenRequestScanValue(response.Value)
+			if openErr != nil || response.ReadApplied < scan.MinimumApplied ||
+				response.State.Applied < response.ReadApplied ||
+				!replicatedstate.ValidOpenRequestScanPage(
+					scan.After, int(scan.Limit), value.Requests, value.Next,
+				) {
+				joined = errors.Join(joined, openErr, ErrReplicatedRoute)
+				continue
+			}
+			executor.leaderHints.publish(route, endpoint, response.State)
+			return ReplicatedOpenRequestScanResult{
+				Applied: response.ReadApplied, Requests: value.Requests, Next: value.Next,
+				State: response.State, Retries: attempt,
+			}, nil
+		case shardservice.ReplicatedNotLeader:
+			executor.leaderHints.invalidate(route, endpoint, state)
+			preferred = response.State.LeaderID
+			joined = errors.Join(joined, raftmodel.ErrNotLeader)
+		case shardservice.ReplicatedRefusal:
+			if response.Refusal == shardservice.ReplicatedRefusalStaleFence ||
+				response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
+				response.Refusal == shardservice.ReplicatedRefusalUnauthorized ||
+				response.Refusal == shardservice.ReplicatedRefusalRequestLedgerReadMalformed {
+				return ReplicatedOpenRequestScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
+			}
+			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
+				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+					return ReplicatedOpenRequestScanResult{}, err
+				}
+			}
+			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+			preferred = 0
+		default:
+			joined = errors.Join(joined, ErrReplicatedRoute)
+			preferred = 0
+		}
+	}
+	return ReplicatedOpenRequestScanResult{}, errors.Join(ErrReplicatedLeader, joined)
+}
+
 // ValidateExecutionPinFence obtains a fresh leader ReadIndex cut and verifies
 // that lease remains the exact current controller certificate at that cut.
 // Callers invoke it immediately before each externally visible side effect.

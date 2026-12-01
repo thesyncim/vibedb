@@ -893,6 +893,35 @@ func (c *Committer) DurableGeneration() uint64 {
 	return c.durable.Load()
 }
 
+// settleFrameFence releases every cache frame that a published generation
+// still holds dirty and that persistence alone can release. It is the writer's
+// explicit barrier when a frame-native reservation finds no span.
+//
+// A self-driving committer persists every published generation without being
+// asked, so the writer waits for the newest one: Wait returns only after the
+// durable callback ran and the batch's frames dropped their write pins, which
+// is the point at which MarkDurable makes them eviction candidates. The caller
+// is the single writer and is mid-transaction, so nothing newer can be
+// published while it waits and the wait is bounded by one commit.
+//
+// A manual committer persists only what a checkpoint authorizes, and the
+// collection owns that decision along with the fences it needs first. Waiting
+// here would park the writer on a worker that is deliberately asleep, so that
+// lane only refreshes the mark for what is already durable and leaves any
+// remaining pressure to the collection's checkpoint path.
+func (c *Committer) settleFrameFence(cache *PageCache) error {
+	if c == nil || cache == nil {
+		return ErrInvalidWrite
+	}
+	if !c.options.ManualCheckpoint {
+		if err := c.Wait(c.published.Load()); err != nil {
+			return err
+		}
+	}
+	cache.MarkDurable(c.durable.Load())
+	return nil
+}
+
 // StagingCapacityBytes reports the remaining fixed Device arena. Transaction
 // data pages are staged in PageCache and are intentionally excluded.
 func (c *Committer) StagingCapacityBytes() uint64 {

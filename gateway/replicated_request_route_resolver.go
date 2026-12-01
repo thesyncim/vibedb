@@ -46,7 +46,7 @@ func (resolver *CatalogDurableRequestRouteResolver) ResolveDurableRequestTarget(
 		target.Distribution, target.Shard, replicas,
 	)
 	if !ok || !durableRequestRouteMatchesTarget(route, target) {
-		return ReplicatedRoute{}, ErrDurableRequestConflict
+		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
 	}
 	return route, nil
 }

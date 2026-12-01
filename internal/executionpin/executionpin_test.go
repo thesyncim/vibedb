@@ -16,6 +16,14 @@ func testDigest(value byte) Digest {
 	return digest
 }
 
+// testRequestKey is opaque to this package; replication admission validates
+// the canonical request-ledger encoding.
+func testRequestKey(value byte) RequestKey {
+	var key RequestKey
+	key[0], key[len(key)-1] = value, value^0xff
+	return key
+}
+
 func testID(value byte) ID {
 	var id ID
 	id[0], id[len(id)-1] = value, value^0xff
@@ -24,7 +32,7 @@ func testID(value byte) ID {
 
 func testBinding() Binding {
 	return Binding{
-		RequestKeyDigest: testDigest(1), RequestDigest: testDigest(2),
+		RequestKey: testRequestKey(1), RequestDigest: testDigest(2),
 		CatalogGeneration:    3,
 		SchemaManifestDigest: testDigest(5), TransactionManifestDigest: testDigest(6),
 		TargetAuthorityRoot: testDigest(7), TargetCount: 8,
@@ -103,7 +111,8 @@ func TestPinIDBindsEveryLogicalFieldButNotControllerLease(t *testing.T) {
 		t.Fatal("zero binding digest reconstructed a pin identity")
 	}
 	mutations := []func(*Binding){
-		func(value *Binding) { value.RequestKeyDigest[0]++ },
+		func(value *Binding) { value.RequestKey[0]++ },
+		func(value *Binding) { value.RequestKey[RequestKeyBytes-1]++ },
 		func(value *Binding) { value.RequestDigest[0]++ },
 		func(value *Binding) { value.CatalogGeneration++ },
 		func(value *Binding) { value.SchemaManifestDigest[0]++ },

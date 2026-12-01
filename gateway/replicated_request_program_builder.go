@@ -150,9 +150,6 @@ func BuildDurableRequestLogicalProgram(
 		requestledger.MaxLifecyclePayloadBytes-requestledger.MaxTerminalResultBytes,
 		requestledger.MaxPreparedTerminalRecordBytes-requestledger.MaxPreparedTerminalResultBytes,
 	) + durableRequestResultHeaderBytes
-	contract.MaxActivePayloadBytes = uint64(len(replication.ID128{})) + replication.MaxCommandBytes
-	contract.MaxActivePayloadChunks = (contract.MaxActivePayloadBytes + requestledger.MaxPlanPageBytes - 1) /
-		requestledger.MaxPlanPageBytes
 	contract.ResultGrammarDigest = durableRequestResultGrammarDigest()
 
 	var mutationDigester replication.TransactionMutationDigester
@@ -162,6 +159,14 @@ func BuildDurableRequestLogicalProgram(
 			return DurableRequestLogicalProgram{}, digestErr
 		}
 		program.Targets[index].MutationDigest = digest
+	}
+	// The live-payload reservation is this program's own largest wave command,
+	// not the replication.MaxCommandBytes ceiling: a request prepays only what
+	// it can stage. A program with a wave above that ceiling is refused here.
+	contract.MaxActivePayloadBytes, contract.MaxActivePayloadChunks, err =
+		durableRequestProgramActivePayload(program.Tenant, program.Identity.CoordinatorOrdinal, program.Targets)
+	if err != nil {
+		return DurableRequestLogicalProgram{}, err
 	}
 	contract.ApplyContractDigest = durableRequestApplyContractDigest(program.Targets)
 	contract.TransactionManifestDigest = durableRequestTransactionManifestDigest(program)
@@ -194,8 +199,12 @@ func BuildDurableRequestLogicalProgram(
 		contract.ProtocolProgramDigest = durableRequestMembershipStableProgramDigest(*contract)
 	}
 
+	requestKey, err := replication.EncodeExecutionPinRequestKey(build.Key.RequestKey)
+	if err != nil {
+		return DurableRequestLogicalProgram{}, errors.Join(err, ErrDurableRequestConflict)
+	}
 	binding := executionpin.Binding{
-		RequestKeyDigest:          executionpin.Digest(program.KeyDigest),
+		RequestKey:                requestKey,
 		RequestDigest:             executionpin.Digest(program.RequestDigest),
 		CatalogGeneration:         program.Identity.CatalogGeneration,
 		SchemaManifestDigest:      executionpin.Digest(contract.SchemaManifestDigest),

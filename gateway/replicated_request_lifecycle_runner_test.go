@@ -798,9 +798,8 @@ func TestDurableRequestLifecycleRunnerRejectsCommandAfterRouteRefresh(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = runner.RunWave(t.Context(), wave); !errors.Is(err, ErrDurableRequestConflict) {
-		t.Fatalf("route mismatch error = %v", err)
-	}
+	_, err = runner.RunWave(t.Context(), wave)
+	requireDurableRequestStall(t, err, DurableRequestStallRouteMismatch)
 	if len(proposer.attempts) != 0 || ledger.head.Revision != head.Revision {
 		t.Fatal("mismatched live route crossed durable or proposal boundary")
 	}

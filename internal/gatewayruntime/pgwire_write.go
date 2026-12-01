@@ -368,6 +368,9 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 		} else {
 			result, found, err = w.service.ReplayBatch(ctx, w.record.Authority, w.record.Identity, queries)
 		}
+		if errors.Is(err, gateway.ErrDurableSQLExpired) {
+			return nil, errors.Join(w.retireExpiredRecipe(), err)
+		}
 		if err != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) {
 			return nil, err
 		}
@@ -379,11 +382,17 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 			result, err = w.service.ExecBatch(ctx, w.record.Authority, w.record.Identity, queries)
 		}
 	}
+	if errors.Is(err, gateway.ErrDurableSQLExpired) {
+		return nil, errors.Join(w.retireExpiredRecipe(), err)
+	}
 	if err != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) {
-		if fresh && errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !preAdmissionWriteRetry(err) {
+		if fresh && (errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !preAdmissionWriteRetry(err) ||
+			errors.Is(err, gateway.ErrDurableSQLAdmissionBackpressure)) {
 			// A definite refusal checked by one authority before any proposal
 			// (mode, version, authorization). Reuse the sequence but never the
-			// failed command's nonce for the next independent write.
+			// failed command's nonce for the next independent write. A ledger
+			// capacity refusal is also final: the ledger proved no head exists
+			// for this identity and wrote nothing.
 			if saveErr := w.dropRefusedRecipe(); saveErr != nil {
 				// The old durable outbox may still authorize recovery. A refusal
 				// is final only after its removal is durable too.
@@ -433,6 +442,7 @@ func (w *postgresDurableWriter) resolveLeaderChanges(ctx context.Context, fresh 
 	// durable identity. A new statement cannot overtake either one.
 	for retry := 0; retry < 3 && w.poison == nil && w.record.Query != nil && ctx.Err() == nil &&
 		!errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !errors.Is(err, gateway.ErrDurableSQLAborted) &&
+		!errors.Is(err, gateway.ErrDurableSQLExpired) &&
 		(errors.Is(err, gateway.ErrReplicatedLeader) || errors.Is(err, gateway.ErrReplicatedReadBehind)); retry++ {
 		timer := time.NewTimer(time.Duration(retry+1) * 100 * time.Millisecond)
 		select {
@@ -464,7 +474,7 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 		return nil, w.poison
 	}
 	previousID := w.record.Identity.RequestID
-	if _, err := w.resolveLeaderChanges(ctx, false); err != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) || w.record.Query != nil {
+	if _, err := w.resolveLeaderChanges(ctx, false); err != nil && !postgresWriteSettled(err) || w.record.Query != nil {
 		return nil, w.outcomeError(previousID, err, true)
 	}
 	if err := ctx.Err(); err != nil {
@@ -513,7 +523,7 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 		}
 		result, err = w.writeFresh(ctx, authority, q, mode)
 	}
-	if err != nil && w.record.Query != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) {
+	if err != nil && w.record.Query != nil && !postgresWriteSettled(err) {
 		// The retained attempt could not be settled within the window. Its
 		// outcome is unknown; it is resolved before the next statement.
 		return nil, w.outcomeError(w.record.Identity.RequestID, err, false)
@@ -537,6 +547,36 @@ func (w *postgresDurableWriter) retainedIdentityRecoverable(ctx context.Context,
 	current, err := service.PrepareDirectBatch(ctx, authority, w.record.Identity, []gateway.Query{*w.record.Query})
 	return err == nil && current != nil &&
 		gateway.DirectMutationRecoverableRoute(w.record.DirectPlan.Target.Route, current.Target.Route)
+}
+
+// postgresWriteSettled reports a definite statement outcome that leaves no
+// retained recipe: a durable abort, or a request recovery settled as not
+// executed.
+func postgresWriteSettled(err error) bool {
+	return errors.Is(err, gateway.ErrDurableSQLAborted) || errors.Is(err, gateway.ErrDurableSQLExpired)
+}
+
+// retireExpiredRecipe durably discards a recipe whose request recovery
+// settled as not executed and advances the lane past its sequence: the ledger
+// admitted that sequence, so the next statement must take the next one. The
+// statement's caller gets the definite ErrDurableSQLExpired. A retained
+// recipe found expired after a writer restart is retired the same way.
+func (w *postgresDurableWriter) retireExpiredRecipe() error {
+	sequence := &w.record.Sequence
+	if w.record.Mode == gateway.DurableSQLCoordinated {
+		if w.record.Coordinated == nil {
+			return errInvalidDurableRequestAdapter
+		}
+		sequence = &w.record.Coordinated.Sequence
+	}
+	if *sequence == ^uint64(0) {
+		return errInvalidDurableRequestAdapter
+	}
+	(*sequence)++
+	w.record.Identity = durableExecBatchIdentity{}
+	w.record.Query, w.record.Ack, w.record.DirectPlan = nil, nil, nil
+	w.record.Version = postgresWriteJournalVersionUntyped
+	return w.save()
 }
 
 // dropRefusedRecipe durably discards a refused direct recipe that recovery
@@ -636,7 +676,8 @@ func (w *postgresDurableWriter) writeFresh(ctx context.Context, authority servic
 	// bounded slow path adds no work to successful writes and never mints a new
 	// nonce, reorders the table lane, or retries a final refusal/abort.
 	result, err := w.resolveLeaderChanges(ctx, true)
-	if err != nil && !errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !errors.Is(err, gateway.ErrDurableSQLAborted) {
+	if err != nil && !errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && !postgresWriteSettled(err) &&
+		!errors.Is(err, gateway.ErrDurableSQLAdmissionBackpressure) {
 		return nil, w.outcomeError(identity.RequestID, err, false)
 	}
 	return result, err

@@ -301,7 +301,7 @@ func (v CommandView) OpenExecutionPin() (executionpin.Command, error) {
 	if v.kind != CommandExecutionPin || len(v.executionPinBytes) != executionpin.CommandBytes {
 		return executionpin.Command{}, ErrEnvelopeSemantic
 	}
-	return executionpin.OpenCommand(v.executionPinBytes)
+	return openExecutionPinCommand(v.executionPinBytes)
 }
 
 func (v CommandView) SplitCaptureActivationBytes() []byte {
@@ -728,6 +728,33 @@ func TransactionCommandSize(command Command, transactionBytes int) (int, error) 
 	return measureValidatedCommand(command, transactionBytes)
 }
 
+// TransactionEnvelopeBytes is the exact length AppendCommand produces for a
+// CommandTransaction with these variable-width fields and a control body of
+// transactionBytes. Every route fence, epoch, identity and digest field of
+// the envelope is fixed width, so this is the size of the command for any
+// route that carries the same distribution and shard. It runs the same
+// measurement as CommandSize and AppendCommand and fails with
+// ErrEnvelopeTooLarge above MaxCommandBytes.
+func TransactionEnvelopeBytes(
+	tenant []byte, distribution, shard string, transactionBytes int,
+	batches []RelationMutationBatch,
+) (int, error) {
+	if transactionBytes <= 0 {
+		return 0, semantic("transaction envelope size")
+	}
+	if transactionBytes > distributedtxn.MaxReplicatedCommandBytes {
+		return 0, ErrEnvelopeTooLarge
+	}
+	if len(batches) != 0 {
+		if err := validateRelationBatches(batches); err != nil {
+			return 0, err
+		}
+	}
+	return measureValidatedCommand(Command{
+		Kind: CommandTransaction, Tenant: tenant, Distribution: distribution, Shard: shard, Batches: batches,
+	}, transactionBytes)
+}
+
 func commandOverlapsAppendRegion(dst []byte, total int, command Command) bool {
 	region := writableAppendRegion(dst, total)
 	if len(region) == 0 {
@@ -1012,7 +1039,7 @@ func validateCommandHeader(command Command) error {
 			len(command.ExecutionPin) != executionpin.CommandBytes {
 			return semantic("execution-pin command payload or authority")
 		}
-		if _, err := executionpin.OpenCommand(command.ExecutionPin); err != nil {
+		if _, err := openExecutionPinCommand(command.ExecutionPin); err != nil {
 			return semantic("execution-pin command")
 		}
 	case CommandSplitCaptureActivate:
@@ -1780,7 +1807,7 @@ func OpenCommand(src []byte) (CommandView, error) {
 		if len(payload) != executionpin.CommandBytes {
 			return CommandView{}, semantic("execution-pin body length")
 		}
-		if _, err := executionpin.OpenCommand(payload); err != nil {
+		if _, err := openExecutionPinCommand(payload); err != nil {
 			return CommandView{}, semantic("execution-pin command")
 		}
 		view.executionPinBytes = payload

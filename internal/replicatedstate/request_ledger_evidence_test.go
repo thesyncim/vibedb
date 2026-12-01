@@ -36,14 +36,10 @@ func requestLedgerPreparedForExecutionPinRows(t testing.TB) (
 		TenantDigest: requestLedgerStateTestDigest("execution-pin tenant"),
 		Principal:    requestledger.PrincipalID{0x21}, Request: requestledger.RequestID{0x31},
 	}
-	keyDigest, err := requestledger.KeyDigest(key)
-	if err != nil {
-		t.Fatal(err)
-	}
 	requestDigest := requestLedgerStateTestDigest("execution-pin request")
 	routeCertificate := requestLedgerStateTestDigest("execution-pin route schema certificate")
 	binding := executionpin.Binding{
-		RequestKeyDigest:          executionpin.Digest(keyDigest),
+		RequestKey:                mustExecutionPinRequestKey(t, key),
 		RequestDigest:             executionpin.Digest(requestDigest),
 		CatalogGeneration:         7,
 		SchemaManifestDigest:      executionpin.Digest(requestLedgerStateTestDigest("logical schema manifest")),

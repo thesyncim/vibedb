@@ -314,9 +314,23 @@ func (controller *ScalingController) advance(ctx context.Context, intent gateway
 			}
 			return advanced, false, 0, true, nil
 		}
-		_, err = controller.completeIntent(ctx, intent, nil)
+		// A scale-out or rebalance may settle with replicas that no target
+		// can legally receive (every remaining target shares a failure domain
+		// with, or already is, another member of the group). That is a
+		// terminal outcome, not a blocker; record it on the completed intent so
+		// status reports it instead of completing silently.
+		completion := intent
+		completion.Unplaced = scalingUnplaced(plan.Unplaced)
+		_, err = controller.completeIntent(ctx, completion, nil)
 		if err != nil {
 			return advanced, false, 0, false, err
+		}
+		for _, unplaced := range completion.Unplaced {
+			if controller.logf == nil {
+				break
+			}
+			controller.logf("gateway: scaling intent %x complete; %d replicas left in place: %s",
+				intent.ID[:8], unplaced.Replicas, unplaced.Code)
 		}
 		return true, true, 0, false, nil
 	}
@@ -1188,6 +1202,20 @@ func (controller *ScalingController) admitMoves(ctx context.Context, intent gate
 		}
 	}
 	return nil
+}
+
+func scalingUnplaced(advisories []scaling.PlacementAdvisory) []gateway.ScalingUnplaced {
+	if len(advisories) == 0 {
+		return nil
+	}
+	result := make([]gateway.ScalingUnplaced, 0, min(len(advisories), gateway.MaxScalingUnplaced))
+	for _, advisory := range advisories {
+		if len(result) == gateway.MaxScalingUnplaced {
+			break
+		}
+		result = append(result, gateway.ScalingUnplaced{Code: advisory.Code, Replicas: advisory.Replicas})
+	}
+	return result
 }
 
 func (controller *ScalingController) recordPlacementBlockers(ctx context.Context, intent gateway.ScalingIntent, blockers []scaling.PlacementBlocker) error {

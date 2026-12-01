@@ -206,7 +206,7 @@ func TestDistributedMetricsAddsCurrentTargetBudgetWithoutManifestMutation(t *tes
 			t.Fatal(sampleErr)
 		}
 		if sample.Node == target.Node {
-			foundTarget = sample.NodeAggregate && sample.Budget == wantBudget
+			foundTarget = sample.NodeAggregate && sample.NodeIncarnation == target.NodeIncarnation && sample.Budget == wantBudget
 		}
 	}
 	if !foundTarget {

@@ -1878,6 +1878,12 @@ func consumeSnapshotArtifactRows(
 					return false, errors.Join(keyErr, recordErr,
 						fmt.Errorf("%w: request ledger issuer sequence", ErrSnapshotArtifact))
 				}
+			case len(key) == requestledger.OpenRequestKeyBytes && key[0] == requestledger.OpenRequestStoragePrefix:
+				if _, _, keyErr := requestledger.OpenOpenRequestKey(key); keyErr != nil ||
+					!requestledger.ValidOpenRequestValue(value) {
+					return false, errors.Join(keyErr,
+						fmt.Errorf("%w: request ledger open-request index", ErrSnapshotArtifact))
+				}
 			case len(key) == executionPinRecordStorageKeyBytes && key[0] == executionPinRecordPrefix:
 				record, err := executionpin.OpenRecord(value)
 				want := executionPinRecordStorageKey(record.PinID)

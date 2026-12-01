@@ -42,6 +42,8 @@ type ObservabilitySource struct {
 	ClusterVersion  func() (local clusterversion.NodeVersion, active clusterversion.Version)
 	ResourceGuard   func() resourceguard.Snapshot
 	PGWire          func() pgwire.MetricsSnapshot
+	DurableRequests func() gateway.DurableRequestStallSnapshot
+	TxnRecovery     func() gateway.DurableRequestRecoverySnapshot
 	// TLS lists the process's live renewable profiles. Scrapes read each
 	// published credential's expiry lock-free, so reloads need no update.
 	TLS []ObservedTLSProfile
@@ -121,6 +123,12 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 		}
 		if src.ControllerLease != nil {
 			writePrometheusControllerLeaseMetrics(&buf, src.ControllerLease())
+		}
+		if src.TxnRecovery != nil {
+			writePrometheusTxnRecoveryMetrics(&buf, src.TxnRecovery())
+		}
+		if src.DurableRequests != nil {
+			writePrometheusDurableRequestMetrics(&buf, src.DurableRequests())
 		}
 		if src.ResourceGuard != nil {
 			writePrometheusResourceGuardMetrics(&buf, src.ResourceGuard())
@@ -269,6 +277,14 @@ func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetr
 	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_windows_total Pressure windows that recommended an unsplittable hot bucket.\n")
 	buf.WriteString("# TYPE vibedb_hot_shard_unsplittable_windows_total counter\n")
 	fmt.Fprintf(buf, "vibedb_hot_shard_unsplittable_windows_total %d\n", c.HotUnsplittableWindows)
+}
+
+func writePrometheusDurableRequestMetrics(buf *bytes.Buffer, stalls gateway.DurableRequestStallSnapshot) {
+	buf.WriteString("# HELP vibedb_durable_request_stalls_total Durable request calls that returned without a terminal outcome, by reason.\n")
+	buf.WriteString("# TYPE vibedb_durable_request_stalls_total counter\n")
+	for reason := gateway.DurableRequestStallNone + 1; reason < gateway.DurableRequestStallReasonCount; reason++ {
+		fmt.Fprintf(buf, "vibedb_durable_request_stalls_total{reason=%q} %d\n", reason.String(), stalls[reason])
+	}
 }
 
 func writePrometheusControllerLeaseMetrics(buf *bytes.Buffer, st controllerlease.Status) {

@@ -495,6 +495,9 @@ func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hin
 		frameIndex, buffer, err = t.cache.reserveDirtyFrame(
 			ref, t.options.Generation,
 		)
+		if err != nil && errors.Is(err, ErrPageCachePinned) {
+			frameIndex, buffer, err = t.reserveDirtyFrameBehindFence(ref)
+		}
 		if err != nil {
 			t.rollbackPhysicalAllocation(reused, allocateLogicalID)
 			return TransactionPage{}, err
@@ -512,6 +515,30 @@ func (t *WriteTransaction) allocate(kind PageKind, length uint32, logicalID, hin
 		tx: t, index: index, ref: ref,
 		bytes: buffer[:int(length):int(length)], frame: frameIndex,
 	}, nil
+}
+
+// reserveDirtyFrameBehindFence is the refusal path of a frame-native
+// allocation. A dirty frame leaves the cache's pinned set only when the store
+// marks its generation durable, and the store does that once, before the
+// transaction begins. A generation published earlier can therefore still be
+// counted dirty here for two reasons that have nothing to do with this
+// transaction: its commit finished after that mark was taken, or its commit is
+// still in flight. Neither is a property of the workload, so neither may
+// surface as a refusal: the fence is settled first and the reservation retried
+// exactly once. What is left after that are frames no commit can release
+// (this transaction's own pages, leases, and volatile frames awaiting a
+// checkpoint), and that refusal names them.
+func (t *WriteTransaction) reserveDirtyFrameBehindFence(
+	ref PageRef,
+) (int, []byte, error) {
+	if err := t.committer.settleFrameFence(t.cache); err != nil {
+		return 0, nil, err
+	}
+	index, buffer, err := t.cache.reserveDirtyFrame(ref, t.options.Generation)
+	if err != nil && errors.Is(err, ErrPageCachePinned) {
+		err = t.cache.dirtyReservationRefusal(ref.Length, t.options.Generation)
+	}
+	return index, buffer, err
 }
 
 func (t *WriteTransaction) rollbackPhysicalAllocation(

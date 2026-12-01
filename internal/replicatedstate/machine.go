@@ -1501,6 +1501,12 @@ func scanSessionSystemSnapshot(
 			}
 			return ledgerScan.observeIssuerSequence(key, value)
 
+		case len(key) == requestledger.OpenRequestKeyBytes && key[0] == requestledger.OpenRequestStoragePrefix:
+			if !statePresent {
+				return fmt.Errorf("%w: request ledger open-request index before state", ErrStateCorrupt)
+			}
+			return ledgerScan.observeOpenRequest(key, value)
+
 		case len(key) == executionPinRecordStorageKeyBytes && key[0] == executionPinRecordPrefix:
 			if !statePresent {
 				return ErrExecutionPinStateCorrupt

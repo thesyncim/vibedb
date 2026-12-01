@@ -20,7 +20,7 @@ func testExecutionPinNested(t testing.TB) []byte {
 		return value
 	}
 	binding := executionpin.Binding{
-		RequestKeyDigest: digest(1), RequestDigest: digest(2),
+		RequestKey: testExecutionPinRequestKey(1), RequestDigest: digest(2),
 		CatalogGeneration:    3,
 		SchemaManifestDigest: digest(5), TransactionManifestDigest: digest(6),
 		TargetAuthorityRoot: digest(7), TargetCount: 8,
@@ -92,5 +92,32 @@ func TestExecutionPinCommandKindAuthorityAndNestedBytesAreFrozen(t *testing.T) {
 	wrong.Kind = CommandMutationBatch
 	if _, err := AppendCommand(nil, wrong); err == nil {
 		t.Fatal("ordinary mutation encoded a hidden execution-pin body")
+	}
+
+	// A pin binding must name a canonical request key: executionpin checks
+	// only that the opaque bytes are nonzero, so admission decodes them.
+	nested, err := executionpin.OpenCommand(command.ExecutionPin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested.Binding.RequestKey[0] = 0x7f // not a valid ScopeKind
+	nested.PinID, err = executionpin.DerivePinID(nested.Binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opaque, err := executionpin.AppendCommand(nil, nested)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong = command
+	wrong.ExecutionPin = opaque
+	if _, err := AppendCommand(nil, wrong); err == nil {
+		t.Fatal("execution-pin command with an undecodable request key encoded")
+	}
+	if _, err := openExecutionPinCommand(opaque); err == nil {
+		t.Fatal("command open admitted an undecodable request key")
+	}
+	if _, err := openExecutionPinCommand(command.ExecutionPin); err != nil {
+		t.Fatalf("command open refused a canonical request key: %v", err)
 	}
 }

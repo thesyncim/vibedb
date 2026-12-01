@@ -14,7 +14,7 @@ import (
 
 func settlementPinAcquire(t testing.TB) executionpin.Command {
 	t.Helper()
-	binding := executionpin.Binding{RequestKeyDigest: executionpin.Digest{1}, RequestDigest: executionpin.Digest{2},
+	binding := executionpin.Binding{RequestKey: testExecutionPinRequestKey(1), RequestDigest: executionpin.Digest{2},
 		CatalogGeneration: 3, SchemaManifestDigest: executionpin.Digest{4}, TransactionManifestDigest: executionpin.Digest{5},
 		TargetAuthorityRoot: executionpin.Digest{6}, TargetCount: 2, ExecutionContractDigest: executionpin.Digest{7}, LedgerHomeGroup: executionpin.ID{8}}
 	pin, err := executionpin.DerivePinID(binding)

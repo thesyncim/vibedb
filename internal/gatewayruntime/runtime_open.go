@@ -295,7 +295,7 @@ func (runtime *Runtime) open() error {
 		runtime.durable, err = newReplicatedDurableRuntime(replicatedDurableRuntimeOptions{
 			Planner: runtime.exec, Catalog: runtime.holder, CatalogControl: runtime.authority,
 			Replicated: runtime.replicated, Authority: runtime.config.InternalAuthority,
-			AckKey: ackKey, JournalBase: config.CatalogSessionJournal,
+			AckKey: ackKey, JournalBase: config.CatalogSessionJournal, Logf: config.Logf,
 		})
 		if err != nil {
 			return fmt.Errorf("initialize durable request service: %w", err)

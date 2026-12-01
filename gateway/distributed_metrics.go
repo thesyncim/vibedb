@@ -31,15 +31,18 @@ type DistributedMetricsEndpointOpen interface {
 }
 
 type DistributedMetricsSample struct {
-	Group         raftmember.GroupKey
-	Member        uint64
-	Node          rafttransport.NodeID
-	Cut           raftservice.ProgressMetricsSnapshot
-	Stages        servicemetrics.StageMetricsSnapshot
-	Budget        servicemetrics.MigrationBudgetSnapshot
-	NodeAggregate bool
-	Reads         uint64
-	Faults        uint64
+	Group  raftmember.GroupKey
+	Member uint64
+	Node   rafttransport.NodeID
+	// NodeIncarnation is the directory incarnation a node-aggregate slot was
+	// registered for; zero for group samples.
+	NodeIncarnation uint64
+	Cut             raftservice.ProgressMetricsSnapshot
+	Stages          servicemetrics.StageMetricsSnapshot
+	Budget          servicemetrics.MigrationBudgetSnapshot
+	NodeAggregate   bool
+	Reads           uint64
+	Faults          uint64
 }
 
 type DistributedMetricsAggregate struct {
@@ -478,6 +481,7 @@ func (metrics *DistributedMetrics) snapshotAt(index int) (DistributedMetricsSamp
 	}
 	slot := &metrics.slots[metrics.active[index]]
 	group, member, node, nodeAggregate := slot.group, slot.member, slot.node, slot.nodeAggregate
+	nodeIncarnation := slot.nodeIncarnation
 	metrics.mu.RUnlock()
 	var values [9]uint64
 	var stages [27]uint64
@@ -499,7 +503,10 @@ func (metrics *DistributedMetrics) snapshotAt(index int) (DistributedMetricsSamp
 		if slot.seq.Load() != before {
 			continue
 		}
-		return DistributedMetricsSample{Group: group, Member: member, Node: node,
+		if !nodeAggregate {
+			nodeIncarnation = 0
+		}
+		return DistributedMetricsSample{Group: group, Member: member, Node: node, NodeIncarnation: nodeIncarnation,
 			NodeAggregate: nodeAggregate, Reads: slot.reads.Load(), Faults: slot.faults.Load(),
 			Cut:    raftservice.ProgressMetricsSnapshot{ProposalCommands: values[0], ProposalBytes: values[1], AppliedEntries: values[2], ReadyPersisted: values[3], SnapshotsFinished: values[4], ReadCompletions: values[5], Faults: values[6], CommitAdvancements: values[7], CommittedEntries: values[8]},
 			Stages: servicemetrics.StageMetricsSnapshot{CheckpointApplied: stages[0], Checkpoints: stages[1], PhysicalCheckpoints: stages[2], CheckpointBarrierSyncs: stages[3], WALLiveBytes: stages[4], WALEntries: stages[5], WALSyncs: stages[6], BackupRequests: stages[7], BackupFaults: stages[8], BackupLogicalBytes: stages[9], BackupScanBytes: stages[10], SnapshotTransferChunks: stages[11], SnapshotTransferBytes: stages[12], SnapshotResidentBytes: stages[13], ReplicaActionRequests: stages[14], ReplicaActionCompletions: stages[15], ReplicaActionFaults: stages[16], SplitControlRequests: stages[17], SplitControlCompletions: stages[18], SplitControlFaults: stages[19], BootstrapRequests: stages[20], BootstrapChunks: stages[21], BootstrapBytes: stages[22], BootstrapCompletions: stages[23], BootstrapFaults: stages[24], BootstrapResidentBytes: stages[25], BootstrapInflight: stages[26]},

@@ -84,6 +84,58 @@ func (key RequestKey) Valid() bool {
 			(key.IssuerEpoch != 0 && key.IssuerSequence != 0 && key.IssuerLane != (IssuerLane{})))
 }
 
+// RequestKeyBytes is the canonical fixed-width RequestKey: Scope (1),
+// Principal (16), Request (16), TenantDigest (32), then IssuerEpoch and
+// IssuerSequence as big-endian uint64 and IssuerLane (8). The shard wire and
+// the execution-pin binding carry exactly these bytes.
+const RequestKeyBytes = 1 + 16 + 16 + 32 + 8 + 8 + 8
+
+// AppendRequestKey appends the canonical encoding of a valid key.
+func AppendRequestKey(dst []byte, key RequestKey) ([]byte, error) {
+	if !key.Valid() {
+		return dst, ErrInvalidKey
+	}
+	return AppendRequestKeyFields(dst, key), nil
+}
+
+// AppendRequestKeyFields appends the canonical field layout without checking
+// validity. Wire encoders use it so a malformed key reaches the receiver's
+// validation instead of being silently dropped by the sender.
+func AppendRequestKeyFields(dst []byte, key RequestKey) []byte {
+	dst = append(dst, byte(key.Scope))
+	dst = append(dst, key.Principal[:]...)
+	dst = append(dst, key.Request[:]...)
+	dst = append(dst, key.TenantDigest[:]...)
+	dst = binary.BigEndian.AppendUint64(dst, key.IssuerEpoch)
+	dst = binary.BigEndian.AppendUint64(dst, key.IssuerSequence)
+	return append(dst, key.IssuerLane[:]...)
+}
+
+// OpenRequestKeyFields decodes the canonical layout without checking validity.
+func OpenRequestKeyFields(raw []byte) (RequestKey, bool) {
+	if len(raw) != RequestKeyBytes {
+		return RequestKey{}, false
+	}
+	var key RequestKey
+	key.Scope = ScopeKind(raw[0])
+	copy(key.Principal[:], raw[1:17])
+	copy(key.Request[:], raw[17:33])
+	copy(key.TenantDigest[:], raw[33:65])
+	key.IssuerEpoch = binary.BigEndian.Uint64(raw[65:73])
+	key.IssuerSequence = binary.BigEndian.Uint64(raw[73:81])
+	copy(key.IssuerLane[:], raw[81:89])
+	return key, true
+}
+
+// OpenRequestKey decodes and validates one canonical key.
+func OpenRequestKey(raw []byte) (RequestKey, error) {
+	key, ok := OpenRequestKeyFields(raw)
+	if !ok || !key.Valid() {
+		return RequestKey{}, ErrInvalidKey
+	}
+	return key, nil
+}
+
 var keyDigestDomain = []byte("vibedb/request-ledger/key\x00")
 
 // KeyDigest returns the fixed durable key. The seven zero framing bytes after
@@ -165,7 +217,9 @@ func (phase Phase) CanTransitionTo(next Phase) bool {
 	case PhasePlanning:
 		return next == PhasePlanning || next == PhaseExpired || next == PhaseSealed
 	case PhaseExpired:
-		return next == PhaseExpired || next == PhasePlanning
+		// Expired -> Acked is OperationRetireExpiredPlanning: the not-executed
+		// tombstone replaces the terminal a Planning head never reached.
+		return next == PhaseExpired || next == PhasePlanning || next == PhaseAcked
 	case PhaseSealed:
 		return next == PhaseSealed || next == PhasePrepared
 	case PhasePrepared:

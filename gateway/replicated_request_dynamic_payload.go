@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -124,6 +125,14 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 		}
 		build = buildRow.PayloadBuild
 	} else {
+		// The head's sealed reservation is derived from this program's own
+		// largest wave; exceeding it is named rather than reported as the
+		// identity conflict NewPayloadBuild and apply would otherwise return.
+		if uint64(len(exact)) > head.MaxActivePayloadBytes ||
+			(uint64(len(exact))+requestledger.MaxPlanPageBytes-1)/requestledger.MaxPlanPageBytes > head.MaxActivePayloadChunks {
+			return DurableRequestDynamicPayload{}, fmt.Errorf("%w: wave %d payload %d bytes, reserved %d",
+				ErrDurableRequestPayloadOverReservation, ordinal, len(exact), head.MaxActivePayloadBytes)
+		}
 		build, err = requestledger.NewPayloadBuild(
 			head, root, uint64(len(exact)),
 			(uint64(len(exact))+requestledger.MaxPlanPageBytes-1)/requestledger.MaxPlanPageBytes,
@@ -144,11 +153,11 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 			return DurableRequestDynamicPayload{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 	}
 	if build.CommandEpoch != commandEpoch || !durableRequestDynamicBuildMatches(build, head, root, uint64(len(exact))) {
-		return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+		return DurableRequestDynamicPayload{}, ErrDurableRequestPayloadMismatch
 	}
 
 	for build.Phase == requestledger.PayloadBuildStaging && build.NextChunkOrdinal < build.ChunkCount {
@@ -171,7 +180,7 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 			return DurableRequestDynamicPayload{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		build = next
 	}
@@ -189,7 +198,7 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 			return DurableRequestDynamicPayload{}, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		build = sealed
 	}
@@ -364,7 +373,7 @@ func (store *DurableRequestDynamicPayloadStore) Cleanup(
 			return 0, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return 0, ErrDurableRequestConflict
+			return 0, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 		// AdvancePayloadCleanup re-derives the post-batch head and validates
 		// it; the loop re-reads the canonical head, so only the error matters.

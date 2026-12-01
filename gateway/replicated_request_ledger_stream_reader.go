@@ -685,6 +685,9 @@ type durableRequestStreamContractValidator struct {
 	previousRange             replication.Digest
 	hasPrevious               bool
 	scratch                   [8]byte
+	// activePayload re-derives MaxActivePayloadBytes from the replayed
+	// targets, so a resumed request reserves exactly what its builder did.
+	activePayload durableRequestPayloadBound
 }
 
 func newDurableRequestStreamContractValidator(
@@ -693,6 +696,7 @@ func newDurableRequestStreamContractValidator(
 	validator := durableRequestStreamContractValidator{
 		manifest: sha256.New(), schema: sha256.New(), lineage: sha256.New(), coordinator: sha256.New(),
 		coordinatorOrdinal: reader.Identity.CoordinatorOrdinal,
+		activePayload:      newDurableRequestPayloadBound(reader.Tenant, reader.Identity.CoordinatorOrdinal),
 	}
 	_, _ = validator.manifest.Write(byteview.Bytes(durableRequestManifestDomain))
 	writeDurableRequestIdentity(validator.manifest, &validator.scratch, reader.Identity)
@@ -740,6 +744,9 @@ func (validator *durableRequestStreamContractValidator) observe(
 	if ordinal == uint64(validator.coordinatorOrdinal) {
 		writeDurableRequestTargetIdentity(validator.coordinator, &validator.scratch, target)
 	}
+	if err := validator.activePayload.observe(ordinal, target); err != nil {
+		return errors.Join(err, ErrDurableRequestConflict)
+	}
 	return nil
 }
 
@@ -751,6 +758,10 @@ func (validator *durableRequestStreamContractValidator) finish(
 		sumDurableRequestDigest(validator.lineage) != contract.LineageForwardingDigest ||
 		sumDurableRequestDigest(validator.coordinator) != contract.CoordinatorIdentityDigest {
 		return ErrDurableRequestConflict
+	}
+	activeBytes, activeChunks, err := validator.activePayload.finish()
+	if err != nil || activeBytes != contract.MaxActivePayloadBytes || activeChunks != contract.MaxActivePayloadChunks {
+		return errors.Join(err, ErrDurableRequestConflict)
 	}
 	return nil
 }

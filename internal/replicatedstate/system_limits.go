@@ -63,7 +63,7 @@ func RequiredSystemCollectionLimits(
 			requestledger.PageStorageKeyBytes, requestledger.PayloadStorageKeyBytes,
 			requestledger.ReadyStorageKeyBytes, requestledger.PlanningExpiryKeyBytes,
 			requestledger.PrincipalQuotaKeyBytes, requestledger.IssuerHighwaterKeyBytes,
-			requestledger.IssuerSequenceKeyBytes,
+			requestledger.IssuerSequenceKeyBytes, requestledger.OpenRequestKeyBytes,
 		)
 		maxDocumentBytes = max(maxDocumentBytes, requestledger.MaxCommandBytes)
 		maxDocuments = max(maxDocuments, MaxDistinctMutations+1)

@@ -345,7 +345,7 @@ func (w *postgresDurableWriter) drainPrevious(ctx context.Context) error {
 		return w.poison
 	}
 	previous := w.record.Identity.RequestID
-	if _, err := w.resolveLeaderChanges(ctx, false); err != nil && !errors.Is(err, gateway.ErrDurableSQLAborted) || w.record.Query != nil {
+	if _, err := w.resolveLeaderChanges(ctx, false); err != nil && !postgresWriteSettled(err) || w.record.Query != nil {
 		return w.outcomeError(previous, err, true)
 	}
 	return nil

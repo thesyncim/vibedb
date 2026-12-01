@@ -27,6 +27,40 @@ var ErrDurableSQLRequest = errors.New("gateway: durable RF3 SQL request is unava
 var ErrDurableSQLNotAdmitted = errors.New("gateway: SQL request was not admitted by this invocation")
 var ErrDurableSQLAborted = errors.New("gateway: durable SQL transaction aborted")
 
+// ErrDurableSQLAdmissionBackpressure is a definite refusal of the fused ledger
+// Create because the request ledger's byte budget is full. Admission was
+// attempted and refused; no request state exists, so the client may retry the
+// statement. PostgreSQL clients see SQLSTATE 53000 (insufficient_resources).
+var ErrDurableSQLAdmissionBackpressure error = &durableSQLStateError{
+	message: "gateway: durable SQL request refused by request-ledger capacity; nothing was admitted, retry later",
+	state:   "53000",
+}
+
+// ErrDurableSQLExpired is the definite outcome of a coordinated request whose
+// planning lease passed before its plan was sealed: recovery settled it as not
+// executed, and nothing was applied. The identity is spent (its issuer
+// sequence was admitted), so the caller retries the statement under the next
+// sequence. PostgreSQL clients see SQLSTATE 40001 (serialization_failure), the
+// class clients retry.
+var ErrDurableSQLExpired error = &durableSQLStateError{
+	message: "gateway: durable SQL request expired before execution; nothing was applied, retry",
+	state:   "40001",
+}
+
+// durableSQLDefinite marks a durable request that recovery settled as not
+// executed with the SQL lane's definite, retryable class.
+func durableSQLDefinite(err error) error {
+	if errors.Is(err, ErrDurableRequestExpired) && !errors.Is(err, ErrDurableSQLExpired) {
+		return errors.Join(ErrDurableSQLExpired, err)
+	}
+	return err
+}
+
+type durableSQLStateError struct{ message, state string }
+
+func (err *durableSQLStateError) Error() string    { return err.message }
+func (err *durableSQLStateError) SQLState() string { return err.state }
+
 const durableSQLAbortDiagnosticEnvironment = "VIBEDB_RF3_DIAGNOSTIC_ABORT_REASON"
 const durableSQLAbortDiagnosticTableEnvironment = "VIBEDB_RF3_DIAGNOSTIC_ABORT_TABLE"
 
@@ -329,8 +363,12 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 	request := DurableRequest{Key: key, Program: program}
 	admitted = true // Even an unsuccessful Begin can have an unknown outcome.
 	begin, err := executor.requests.Begin(opctx, request)
+	if errors.Is(err, ErrDurableRequestCapacity) {
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
+			errors.Join(ErrDurableSQLAdmissionBackpressure, err))
+	}
 	if err != nil {
-		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w", err)
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w", durableSQLDefinite(err))
 	}
 	var outcome DurableRequestOutcome
 	if begin.ProgramMatches {
@@ -350,7 +388,7 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		}
 	}
 	if err != nil {
-		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL execution (matching plan=%t): %w", begin.ProgramMatches, err)
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL execution (matching plan=%t): %w", begin.ProgramMatches, durableSQLDefinite(err))
 	}
 	res, resErr := executor.result(key, outcome)
 	if resErr == nil && res.Result != nil && len(targets) > 0 && len(targets[0].ReturningDocs) > 0 {
@@ -638,7 +676,7 @@ func (executor *DurableSQLRequestExecutor) Replay(
 	}
 	outcome, found, err := executor.requests.Replay(ctx, key)
 	if err != nil || !found {
-		return DurableSQLRequestResult{}, found, err
+		return DurableSQLRequestResult{}, found, durableSQLDefinite(err)
 	}
 	result, err := executor.result(key, outcome)
 	return result, true, err

@@ -113,6 +113,14 @@ func (runtime *Runtime) runServe() {
 			},
 			Dist:       func() *gateway.DistributedMetrics { return runtime.distributedMetrics },
 			Controller: func() *gatewayControllerMetrics { return runtime.controllerMetrics },
+			DurableRequests: func() gateway.DurableRequestStallSnapshot {
+				service, _ := runtime.durable.(*replicatedDurableRequestService)
+				return service.stallSnapshot()
+			},
+			TxnRecovery: func() gateway.DurableRequestRecoverySnapshot {
+				service, _ := runtime.durable.(*replicatedDurableRequestService)
+				return service.recoverySnapshot()
+			},
 		}
 		if runtime.config.TLSProfile != nil {
 			obsSrc.TLS = append(obsSrc.TLS, ObservedTLSProfile{Name: "gateway", Profile: runtime.config.TLSProfile})
@@ -334,6 +342,9 @@ func (runtime *Runtime) waitOptionalServices() {
 	}
 	if runtime.splitControllerDone != nil {
 		<-runtime.splitControllerDone
+	}
+	if runtime.txnRecoveryDone != nil {
+		<-runtime.txnRecoveryDone
 	}
 	if runtime.controllerLeaseDone != nil {
 		<-runtime.controllerLeaseDone

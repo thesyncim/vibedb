@@ -222,9 +222,8 @@ func TestDurableRequestDynamicPayloadFreezesEpochBeforeFirstChunk(t *testing.T) 
 		if err != nil || epoch != 1 || epoch >= takeover {
 			t.Fatal("lost prior epoch", epoch, err)
 		}
-		if _, err = store.Stage(t.Context(), home, key, 0, target, command, takeover); !errors.Is(err, ErrDurableRequestConflict) {
-			t.Fatal("takeover rewrote admitted command epoch", err)
-		}
+		_, err = store.Stage(t.Context(), home, key, 0, target, command, takeover)
+		requireDurableRequestStall(t, err, DurableRequestStallPayloadMismatch)
 		if len(ledger.chunks) != 0 {
 			t.Fatal("conflicting epoch wrote chunks")
 		}
@@ -292,9 +291,8 @@ func TestDurableRequestDynamicPayloadReopensExactChunksAndRejectsReplacement(t *
 		!bytes.Equal(reopened.Target, target) || !bytes.Equal(reopened.Command, command) {
 		t.Fatal("reopened payload changed exact bytes")
 	}
-	if _, err = store.Stage(context.Background(), home, key, ledger.head.NextStepOrdinal, target, append(bytes.Clone(command), 1), 1); !errors.Is(err, ErrDurableRequestConflict) {
-		t.Fatalf("replacement err=%v", err)
-	}
+	_, err = store.Stage(context.Background(), home, key, ledger.head.NextStepOrdinal, target, append(bytes.Clone(command), 1), 1)
+	requireDurableRequestStall(t, err, DurableRequestStallPayloadMismatch)
 	chunk := ledger.chunks[1]
 	chunk.Data = bytes.Clone(chunk.Data)
 	chunk.Data[0] ^= 0xff

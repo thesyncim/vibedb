@@ -7,7 +7,9 @@ import (
 )
 
 const (
-	AcquireCertificateBytes  = 368
+	// acquireBindingEnd follows the 8-byte magic and 32-byte PinID.
+	acquireBindingEnd        = 40 + bindingBytes
+	AcquireCertificateBytes  = acquireBindingEnd + 104
 	LeaseCertificateBytes    = 184
 	TerminalCertificateBytes = 288
 )
@@ -60,9 +62,11 @@ func (certificate LeaseCertificate) Valid() bool {
 }
 
 type TerminalCertificate struct {
-	Status                      Status
-	PinID                       PinID
-	RequestKeyDigest            Digest
+	Status Status
+	PinID  PinID
+	// BindingDigest is BindingDigest of the terminated pin's binding, which
+	// includes its request key; it ties the terminal proof to that request.
+	BindingDigest               Digest
 	AcquireCertificateDigest    Digest
 	LeaseCertificateDigest      Digest
 	AuthorityDigest             Digest
@@ -74,7 +78,7 @@ type TerminalCertificate struct {
 }
 
 func (certificate TerminalCertificate) Valid() bool {
-	if certificate.PinID == (PinID{}) || certificate.RequestKeyDigest == (Digest{}) ||
+	if certificate.PinID == (PinID{}) || certificate.BindingDigest == (Digest{}) ||
 		certificate.AuthorityDigest == (Digest{}) || certificate.Controller == (ID{}) ||
 		certificate.ControllerEpoch == 0 || certificate.ExpectedLeaseAppliedThrough == 0 ||
 		certificate.Applied == 0 {
@@ -110,11 +114,12 @@ func AppendAcquireCertificate(dst []byte, certificate AcquireCertificate) ([]byt
 	if len(encodedBinding) != bindingBytes {
 		panic("executionpin: impossible acquire binding geometry")
 	}
-	copy(frame[264:296], certificate.AuthorityDigest[:])
-	binary.LittleEndian.PutUint64(frame[296:304], certificate.Applied)
-	copy(frame[304:320], certificate.Controller[:])
-	binary.LittleEndian.PutUint64(frame[320:328], certificate.ControllerEpoch)
-	binary.LittleEndian.PutUint64(frame[328:336], certificate.LeaseAppliedThrough)
+	tail := frame[acquireBindingEnd:]
+	copy(tail[0:32], certificate.AuthorityDigest[:])
+	binary.LittleEndian.PutUint64(tail[32:40], certificate.Applied)
+	copy(tail[40:56], certificate.Controller[:])
+	binary.LittleEndian.PutUint64(tail[56:64], certificate.ControllerEpoch)
+	binary.LittleEndian.PutUint64(tail[64:72], certificate.LeaseAppliedThrough)
 	sealSHA(frame, acquireCertificateDomain)
 	return dst, nil
 }
@@ -124,17 +129,18 @@ func OpenAcquireCertificate(raw []byte) (AcquireCertificate, error) {
 		!verifySHA(raw, acquireCertificateDomain) {
 		return AcquireCertificate{}, ErrCorrupt
 	}
-	binding, ok := openBinding(raw[40:264])
+	binding, ok := openBinding(raw[40:acquireBindingEnd])
 	if !ok {
 		return AcquireCertificate{}, ErrCorrupt
 	}
 	certificate := AcquireCertificate{Binding: binding}
 	copy(certificate.PinID[:], raw[8:40])
-	copy(certificate.AuthorityDigest[:], raw[264:296])
-	certificate.Applied = binary.LittleEndian.Uint64(raw[296:304])
-	copy(certificate.Controller[:], raw[304:320])
-	certificate.ControllerEpoch = binary.LittleEndian.Uint64(raw[320:328])
-	certificate.LeaseAppliedThrough = binary.LittleEndian.Uint64(raw[328:336])
+	tail := raw[acquireBindingEnd:]
+	copy(certificate.AuthorityDigest[:], tail[0:32])
+	certificate.Applied = binary.LittleEndian.Uint64(tail[32:40])
+	copy(certificate.Controller[:], tail[40:56])
+	certificate.ControllerEpoch = binary.LittleEndian.Uint64(tail[56:64])
+	certificate.LeaseAppliedThrough = binary.LittleEndian.Uint64(tail[64:72])
 	if !certificate.Valid() {
 		return AcquireCertificate{}, ErrCorrupt
 	}
@@ -191,7 +197,7 @@ func AppendTerminalCertificate(dst []byte, certificate TerminalCertificate) ([]b
 	copy(frame[0:8], terminalCertificateMagic[:])
 	frame[8] = byte(certificate.Status)
 	copy(frame[16:48], certificate.PinID[:])
-	copy(frame[48:80], certificate.RequestKeyDigest[:])
+	copy(frame[48:80], certificate.BindingDigest[:])
 	copy(frame[80:112], certificate.AcquireCertificateDigest[:])
 	copy(frame[112:144], certificate.LeaseCertificateDigest[:])
 	copy(frame[144:176], certificate.AuthorityDigest[:])
@@ -212,7 +218,7 @@ func OpenTerminalCertificate(raw []byte) (TerminalCertificate, error) {
 	}
 	certificate := TerminalCertificate{Status: Status(raw[8])}
 	copy(certificate.PinID[:], raw[16:48])
-	copy(certificate.RequestKeyDigest[:], raw[48:80])
+	copy(certificate.BindingDigest[:], raw[48:80])
 	copy(certificate.AcquireCertificateDigest[:], raw[80:112])
 	copy(certificate.LeaseCertificateDigest[:], raw[112:144])
 	copy(certificate.AuthorityDigest[:], raw[144:176])
@@ -298,9 +304,13 @@ func (record Record) TerminalCertificate() (TerminalCertificate, bool) {
 			return TerminalCertificate{}, false
 		}
 	}
+	bindingDigest, err := BindingDigest(record.Binding)
+	if err != nil {
+		return TerminalCertificate{}, false
+	}
 	return TerminalCertificate{
 		Status: record.Status, PinID: record.PinID,
-		RequestKeyDigest:         record.Binding.RequestKeyDigest,
+		BindingDigest:            bindingDigest,
 		AcquireCertificateDigest: acquireDigest, LeaseCertificateDigest: leaseDigest,
 		AuthorityDigest:       record.TerminalAuthorityDigest,
 		PrepareTerminalDigest: record.PrepareTerminalDigest,

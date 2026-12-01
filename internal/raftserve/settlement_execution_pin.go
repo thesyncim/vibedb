@@ -58,8 +58,9 @@ func validateExecutionPinSettlement(identity commandIdentity, outer replication.
 		}
 	case executionpin.OperationExpire:
 		terminal := proof.Terminal
-		if proof.Status != executionpin.StatusExpired || terminal.PinID != command.PinID ||
-			terminal.RequestKeyDigest != command.Binding.RequestKeyDigest || terminal.AuthorityDigest != authority ||
+		bindingDigest, err := executionpin.BindingDigest(command.Binding)
+		if err != nil || proof.Status != executionpin.StatusExpired || terminal.PinID != command.PinID ||
+			terminal.BindingDigest != bindingDigest || terminal.AuthorityDigest != authority ||
 			terminal.Applied != outer.AppliedSequence || terminal.Controller != command.ExpectedController ||
 			terminal.ControllerEpoch != command.ExpectedControllerEpoch ||
 			terminal.ExpectedLeaseAppliedThrough != command.ExpectedLeaseAppliedThrough ||

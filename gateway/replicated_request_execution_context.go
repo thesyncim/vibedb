@@ -37,8 +37,14 @@ func BuildDurableRequestExecutionPinBinding(
 ) (executionpin.Binding, error) {
 	contract := execution.Recipe.Contract
 	homeRoute := execution.Home.borrowedRoute()
+	requestKey, keyErr := replication.EncodeExecutionPinRequestKey(execution.Key.RequestKey)
+	keyDigest, digestErr := requestledger.KeyDigest(execution.Key.RequestKey)
+	if keyErr != nil || digestErr != nil ||
+		replication.Digest(keyDigest) != execution.Recipe.KeyDigest {
+		return executionpin.Binding{}, errors.Join(keyErr, digestErr, ErrDurableRequestConflict)
+	}
 	binding := executionpin.Binding{
-		RequestKeyDigest:          executionpin.Digest(execution.Recipe.KeyDigest),
+		RequestKey:                requestKey,
 		RequestDigest:             executionpin.Digest(execution.Recipe.RequestDigest),
 		CatalogGeneration:         execution.Recipe.CatalogGeneration,
 		SchemaManifestDigest:      executionpin.Digest(contract.SchemaManifestDigest),
@@ -56,6 +62,22 @@ func BuildDurableRequestExecutionPinBinding(
 		return executionpin.Binding{}, ErrDurableRequestConflict
 	}
 	return binding, nil
+}
+
+// DurableRequestLedgerKeyFromExecutionPin rebuilds the full ledger key of the
+// request an execution pin fences. Ledger reads require the full key; the pin
+// binding carries it so an active-pin scan reaches each durable request.
+func DurableRequestLedgerKeyFromExecutionPin(record executionpin.Record) (DurableRequestLedgerKey, error) {
+	if !record.Valid() {
+		return DurableRequestLedgerKey{}, ErrDurableRequestConflict
+	}
+	key, _, err := replication.ExecutionPinRequestKey(record.Binding)
+	if err != nil {
+		return DurableRequestLedgerKey{}, errors.Join(err, ErrDurableRequestConflict)
+	}
+	return DurableRequestLedgerKey{
+		RequestKey: key, Digest: replication.Digest(record.Binding.RequestDigest),
+	}, nil
 }
 
 // BindDurableRequestExecutionPin installs the exact acquired certificate pair
@@ -76,8 +98,7 @@ func BindDurableRequestExecutionPin(
 	wantBinding, wantErr := BuildDurableRequestExecutionPinBinding(execution)
 	if err != nil || bindingErr != nil || acquireDigest != lease.AcquireCertificateDigest ||
 		wantErr != nil || acquire.Binding != wantBinding ||
-		replication.Digest(bindingDigest) != execution.Recipe.Contract.PinDigest ||
-		acquire.Binding.RequestKeyDigest != executionpin.Digest(execution.Recipe.KeyDigest) {
+		replication.Digest(bindingDigest) != execution.Recipe.Contract.PinDigest {
 		return DurableRequestTypedExecutionContext{}, errors.Join(err, bindingErr, wantErr, ErrDurableRequestConflict)
 	}
 	execution.ExecutionPinRoute = route
