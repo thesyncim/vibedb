@@ -289,8 +289,12 @@ func (m *Machine) planRequestLedgerRestartPlanning(
 		return plan, ErrStateCorrupt
 	}
 	additional := afterReserved - beforeReserved
+	// Restart re-inserts the planning-expiry row that ExpirePlanning deleted,
+	// so its bytes are new resident state admitted under the same ordinary
+	// capacity as the restored page reservation.
 	consumed, ok := checkedRequestLedgerConsumption(
-		state.RequestLedgerResidentBytes, state.RequestLedgerReservedBytes, additional,
+		state.RequestLedgerResidentBytes, state.RequestLedgerReservedBytes,
+		additional+requestledger.PlanningExpiryReservationBytes,
 	)
 	ordinaryCapacity := m.options.RequestLedgerCapacityBytes - m.options.RequestLedgerCleanupReserveBytes
 	if !ok || consumed > ordinaryCapacity {
@@ -485,6 +489,14 @@ func (m *Machine) planRequestLedgerCreate(
 		}
 		resident += uint64(len(expiryKey) + len(expiryRaw))
 	}
+	if !requestledger.PhaseOpen(head.Phase) {
+		return plan, ErrStateCorrupt
+	}
+	openKey, openErr := requestledger.AppendOpenRequestKey(nil, head.Key)
+	if openErr != nil || resident > math.MaxUint64-requestledger.OpenRequestResidentBytes {
+		return plan, errors.Join(openErr, ErrStateCorrupt)
+	}
+	resident += requestledger.OpenRequestResidentBytes
 	_, reserved, reservationErr := requestledger.Reservation(head)
 	if reservationErr != nil || resident > math.MaxUint64-reserved {
 		return plan, ErrAdmissionBound
@@ -501,6 +513,7 @@ func (m *Machine) planRequestLedgerCreate(
 	if len(expiryKey) != 0 {
 		plan.rows = append(plan.rows, newTransactionPut(expiryKey, expiryRaw))
 	}
+	plan.rows = append(plan.rows, newTransactionPut(openKey, requestLedgerOpenRequestValue[:]))
 	plan.delta = requestLedgerStateDelta{rows: int64(len(plan.rows)), residentBytes: int64(resident), reservedBytes: int64(reserved)}
 	plan = witnessedRequestLedgerApplied(plan, head.Revision, head.Phase, encoded, false)
 	plan.completion.PlanningLeaseExpiryIndex = head.PlanningLeaseExpiryIndex
@@ -1387,10 +1400,34 @@ func planRequestLedgerGC(plan requestLedgerCommandPlan, command requestledger.Co
 	return witnessedRequestLedgerApplied(plan, next.Revision, requestledger.PhaseAcked, nextRaw, false), nil
 }
 
+// requestLedgerOpenRequestValue is the constant open-request index value.
+var requestLedgerOpenRequestValue = [requestledger.OpenRequestValueBytes]byte{requestledger.OpenRequestValueMarker}
+
+// replaceRequestLedgerHead is the sole writer of an existing head. It keeps
+// the open-request index exact in the same batch: the head leaving the open
+// set (Complete, into PhaseTerminal) loses its row. No transition re-enters
+// the open set; only Create inserts the row.
 func replaceRequestLedgerHead(plan requestLedgerCommandPlan, rows requestLedgerRows, next requestledger.HeadRecord) (requestLedgerCommandPlan, error) {
 	encoded, err := requestledger.AppendHead(nil, next)
 	if err != nil {
 		return plan, err
+	}
+	if wasOpen, isOpen := requestledger.PhaseOpen(rows.head.Phase), requestledger.PhaseOpen(next.Phase); wasOpen != isOpen {
+		if next.Key != rows.head.Key {
+			return plan, ErrStateCorrupt
+		}
+		openKey, keyErr := requestledger.AppendOpenRequestKey(nil, next.Key)
+		if keyErr != nil {
+			return plan, errors.Join(keyErr, ErrStateCorrupt)
+		}
+		if isOpen {
+			// The phase grammar has no edge from Terminal or Acked back to an
+			// open phase.
+			return plan, ErrStateCorrupt
+		}
+		plan.rows = append(plan.rows, newTransactionDelete(openKey))
+		plan.delta.rows--
+		plan.delta.residentBytes -= requestledger.OpenRequestResidentBytes
 	}
 	key := requestledger.AppendHeadKey(nil, rows.home, next.KeyDigest)
 	plan.rows = append(plan.rows, newTransactionPut(key, encoded))

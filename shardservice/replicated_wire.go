@@ -33,6 +33,7 @@ const (
 	tagReplicatedRouteGateRead     = 'G'
 	tagReplicatedRouteSettlement   = 'S'
 	tagReplicatedExecutionPinScan  = 'N'
+	tagReplicatedOpenRequestScan   = 'O'
 	tagReplicatedResponse          = 'A'
 	// A response with state has a 297-byte body before a completion. The fixed
 	// request digest is zero for nonterminal responses and binds terminal
@@ -171,6 +172,10 @@ const (
 	// serving ledger-home group after a leader ReadIndex barrier. It is a
 	// transaction-recovery read under CapabilityTransactionRecovery.
 	ReplicatedExecutionPinScan
+	// ReplicatedOpenRequestScan pages the open-request index of the serving
+	// ledger group after a leader ReadIndex barrier. It is a
+	// transaction-recovery read under CapabilityTransactionRecovery.
+	ReplicatedOpenRequestScan
 )
 
 type ReplicatedRouteSettlementMode uint8
@@ -265,6 +270,7 @@ type ReplicatedRequest struct {
 	RequestLedgerRead ReplicatedRequestLedgerReadRequest
 	ExecutionPinRead  ReplicatedExecutionPinReadRequest
 	ExecutionPinScan  ReplicatedExecutionPinScanRequest
+	OpenRequestScan   ReplicatedOpenRequestScanRequest
 	RouteSettlement   ReplicatedRouteSettlementRequest
 }
 
@@ -305,6 +311,7 @@ const (
 	// exceed the leader's applied index but never its commit index.
 	ReplicatedReadBarrierResult
 	ReplicatedExecutionPinScanResult
+	ReplicatedOpenRequestScanResult
 )
 
 // ReplicatedRefusalCode is a closed diagnostic class. Deterministic state-
@@ -426,6 +433,8 @@ func (f *FrameEncoder) EncodeReplicatedRequest(w io.Writer, request *ReplicatedR
 		encodeReplicatedRouteSettlement(&e, request.RouteSettlement)
 	case ReplicatedExecutionPinScan:
 		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
+	case ReplicatedOpenRequestScan:
+		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
 	}
 	if request.Continuation != nil {
 		encodeFrontendContinuation(&e, request.Continuation)
@@ -436,6 +445,8 @@ func (f *FrameEncoder) EncodeReplicatedRequest(w io.Writer, request *ReplicatedR
 	tag := byte(tagReplicatedRequest)
 	if request.Operation == ReplicatedExecutionPinScan {
 		tag = tagReplicatedExecutionPinScan
+	} else if request.Operation == ReplicatedOpenRequestScan {
+		tag = tagReplicatedOpenRequestScan
 	} else if request.Operation == ReplicatedMembership {
 		tag = tagReplicatedMembershipRequest
 	} else if request.Operation == ReplicatedTransactionRead {
@@ -515,6 +526,10 @@ func ReplicatedRequestFrameBytes(request *ReplicatedRequest) (int, error) {
 		}
 	case ReplicatedExecutionPinScan:
 		if err := add(replicatedExecutionPinScanRequestBodyBytes - 242); err != nil {
+			return 0, err
+		}
+	case ReplicatedOpenRequestScan:
+		if err := add(replicatedOpenRequestScanRequestBodyBytes - 242); err != nil {
 			return 0, err
 		}
 	case ReplicatedRouteGateRead:
@@ -655,6 +670,9 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 	case ReplicatedExecutionPinScan:
 		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
 		tag = tagReplicatedExecutionPinScan
+	case ReplicatedOpenRequestScan:
+		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
+		tag = tagReplicatedOpenRequestScan
 	}
 	var continuation encbuf
 	if request.Continuation != nil {
@@ -878,6 +896,8 @@ func decodeReplicatedRequestInto(
 		request.RouteSettlement = decodeReplicatedRouteSettlement(&d)
 	case ReplicatedExecutionPinScan:
 		request.ExecutionPinScan = decodeReplicatedExecutionPinScan(&d)
+	case ReplicatedOpenRequestScan:
+		request.OpenRequestScan = decodeReplicatedOpenRequestScan(&d)
 	}
 	if len(d.b) != 0 {
 		if len(d.b) != continuationEnvelopeBytes {
@@ -988,6 +1008,11 @@ func readReplicatedRequestFrameInto(
 			return nil, false, 0, tag, ErrReplicatedWire
 		}
 		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedExecutionPinScan)
+	case tagReplicatedOpenRequestScan:
+		if !validContinuationBodySize(size, replicatedOpenRequestScanRequestBodyBytes) {
+			return nil, false, 0, tag, ErrReplicatedWire
+		}
+		return readPrefixedReplicatedRequestBody(r, budget, scratch, grow, tag, size, ReplicatedOpenRequestScan)
 	case tagReplicatedRequest:
 		if size > maxFrameBody {
 			return nil, false, 0, tag, errFrameTooLarge
@@ -1395,6 +1420,9 @@ func maximumReplicatedResponseBodyValidated(request *ReplicatedRequest) (int, er
 	case ReplicatedExecutionPinScan:
 		return replicatedReadResponseFixedBodyBytes + ReplicatedExecutionPinScanValueHeaderBytes +
 			int(request.ExecutionPinScan.Limit)*executionpin.RecordBytes, nil
+	case ReplicatedOpenRequestScan:
+		return replicatedReadResponseFixedBodyBytes + ReplicatedOpenRequestScanValueHeaderBytes +
+			int(request.OpenRequestScan.Limit)*requestledger.OpenRequestBytes, nil
 	case ReplicatedRouteSettlement:
 		return replicatedReadResponseFixedBodyBytes + MaxReplicatedRouteSettlementValueBytes, nil
 	default:
@@ -1416,6 +1444,8 @@ func replicatedRequestTagMatches(operation ReplicatedOperation, tag byte) bool {
 		return tag == tagReplicatedExecutionPinRead
 	case ReplicatedExecutionPinScan:
 		return tag == tagReplicatedExecutionPinScan
+	case ReplicatedOpenRequestScan:
+		return tag == tagReplicatedOpenRequestScan
 	case ReplicatedRouteSettlement:
 		return tag == tagReplicatedRouteSettlement
 	default:
@@ -1644,6 +1674,10 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 		request.ExecutionPinScan != (ReplicatedExecutionPinScanRequest{}) {
 		return false
 	}
+	if request.Operation != ReplicatedOpenRequestScan &&
+		request.OpenRequestScan != (ReplicatedOpenRequestScanRequest{}) {
+		return false
+	}
 	if request.Operation != ReplicatedRouteSettlement &&
 		!replicatedRouteSettlementRequestZero(request.RouteSettlement) {
 		return false
@@ -1780,6 +1814,16 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
 			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{}) &&
 			request.ExecutionPinScan.valid()
+	case ReplicatedOpenRequestScan:
+		return request.Capability == serviceauthz.CapabilityTransactionRecovery &&
+			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
+			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
+			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied == 0 &&
+			request.MaxValueBytes == 0 &&
+			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
+			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{}) &&
+			request.ExecutionPinRead == (ReplicatedExecutionPinReadRequest{}) &&
+			request.OpenRequestScan.valid()
 	case ReplicatedRouteGateRead:
 		return request.Capability == serviceauthz.CapabilityDataWrite &&
 			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
@@ -2055,6 +2099,12 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
 			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
 			validReplicatedExecutionPinScanValue(response.Value)
+	case ReplicatedOpenRequestScanResult:
+		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
+			response.RequestDigest == ([sha256.Size]byte{}) &&
+			response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
+			response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
+			validReplicatedOpenRequestScanValue(response.Value)
 	case ReplicatedRouteGateReadResult:
 		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
 			response.RequestDigest == ([sha256.Size]byte{}) &&

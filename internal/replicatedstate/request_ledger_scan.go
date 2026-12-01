@@ -1,6 +1,7 @@
 package replicatedstate
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -56,6 +57,8 @@ type requestLedgerImageScanner struct {
 	expectedIssuerSequenceDigest, actualIssuerSequenceDigest requestledger.Digest
 	expectedPlanningExpiry, actualPlanningExpiry             uint64
 	expectedPlanningExpiryDigest, actualPlanningExpiryDigest requestledger.Digest
+	expectedOpenRequests, actualOpenRequests                 uint64
+	expectedOpenRequestDigest, actualOpenRequestDigest       requestledger.Digest
 }
 
 type requestLedgerIssuerScanKey struct {
@@ -353,6 +356,15 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 		xorRequestLedgerDigest(&scan.expectedPlanningExpiryDigest,
 			requestledger.PlanningExpiryIndexDigest(expiry))
 	}
+	if requestledger.PhaseOpen(scan.head.Phase) {
+		var openKey [requestledger.OpenRequestKeyBytes]byte
+		if _, openErr := requestledger.AppendOpenRequestKey(openKey[:0], scan.head.Key); openErr != nil ||
+			scan.expectedOpenRequests == math.MaxUint64 {
+			return errors.Join(openErr, ErrStateCorrupt)
+		}
+		scan.expectedOpenRequests++
+		xorRequestLedgerDigest(&scan.expectedOpenRequestDigest, requestledger.Digest(sha256.Sum256(openKey[:])))
+	}
 	if scan.payloadBuildFound {
 		build := scan.payloadBuild
 		if scan.head.Phase != requestledger.PhaseSealed || build.RequestDigest != scan.head.RequestDigest ||
@@ -540,6 +552,29 @@ func (scan *requestLedgerImageScanner) observePlanningExpiry(key, value []byte) 
 	return scan.addIssuerRowBytes(key, value)
 }
 
+// observeOpenRequest admits one open-request index row. Its home must be
+// inside the authority range; finish proves the rows name exactly the open
+// heads by count and order-independent digest, as for planning expiry.
+func (scan *requestLedgerImageScanner) observeOpenRequest(key, value []byte) error {
+	if scan == nil || !scan.authority.enabled() {
+		return ErrStateCorrupt
+	}
+	if scan.current {
+		if err := scan.finishRequest(); err != nil {
+			return err
+		}
+		scan.resetRequest()
+	}
+	home, _, keyErr := requestledger.OpenOpenRequestKey(key)
+	if keyErr != nil || !requestledger.ValidOpenRequestValue(value) || !scan.authority.contains(home) ||
+		scan.actualOpenRequests == math.MaxUint64 {
+		return errors.Join(keyErr, ErrStateCorrupt)
+	}
+	scan.actualOpenRequests++
+	xorRequestLedgerDigest(&scan.actualOpenRequestDigest, requestledger.Digest(sha256.Sum256(key)))
+	return scan.addIssuerRowBytes(key, value)
+}
+
 func (scan *requestLedgerImageScanner) observeIssuerSequence(key, value []byte) error {
 	if scan == nil || !scan.authority.enabled() {
 		return ErrStateCorrupt
@@ -592,6 +627,8 @@ func (scan *requestLedgerImageScanner) resetRequest() {
 	expectedIssuerSequenceDigest, actualIssuerSequenceDigest := scan.expectedIssuerSequenceDigest, scan.actualIssuerSequenceDigest
 	expectedPlanningExpiry, actualPlanningExpiry := scan.expectedPlanningExpiry, scan.actualPlanningExpiry
 	expectedPlanningExpiryDigest, actualPlanningExpiryDigest := scan.expectedPlanningExpiryDigest, scan.actualPlanningExpiryDigest
+	expectedOpenRequests, actualOpenRequests := scan.expectedOpenRequests, scan.actualOpenRequests
+	expectedOpenRequestDigest, actualOpenRequestDigest := scan.expectedOpenRequestDigest, scan.actualOpenRequestDigest
 	*scan = requestLedgerImageScanner{capacity: capacity, cleanup: cleanup, authority: authority,
 		inlinePlan: inlinePlan,
 		rows:       rows, resident: resident, reserved: reserved, ackRows: ackRows, ackBytes: ackBytes,
@@ -601,7 +638,10 @@ func (scan *requestLedgerImageScanner) resetRequest() {
 		actualIssuerSequenceDigest:   actualIssuerSequenceDigest,
 		expectedPlanningExpiry:       expectedPlanningExpiry, actualPlanningExpiry: actualPlanningExpiry,
 		expectedPlanningExpiryDigest: expectedPlanningExpiryDigest,
-		actualPlanningExpiryDigest:   actualPlanningExpiryDigest}
+		actualPlanningExpiryDigest:   actualPlanningExpiryDigest,
+		expectedOpenRequests:         expectedOpenRequests, actualOpenRequests: actualOpenRequests,
+		expectedOpenRequestDigest: expectedOpenRequestDigest,
+		actualOpenRequestDigest:   actualOpenRequestDigest}
 }
 
 func (scan *requestLedgerImageScanner) finish(state State) error {
@@ -618,6 +658,10 @@ func (scan *requestLedgerImageScanner) finish(state State) error {
 	if scan.expectedPlanningExpiry != scan.actualPlanningExpiry ||
 		scan.expectedPlanningExpiryDigest != scan.actualPlanningExpiryDigest {
 		return fmt.Errorf("%w: request ledger planning expiry image", ErrStateCorrupt)
+	}
+	if scan.expectedOpenRequests != scan.actualOpenRequests ||
+		scan.expectedOpenRequestDigest != scan.actualOpenRequestDigest {
+		return fmt.Errorf("%w: request ledger open-request index image", ErrStateCorrupt)
 	}
 	if scan.rows != state.RequestLedgerRows || scan.resident != state.RequestLedgerResidentBytes ||
 		scan.reserved != state.RequestLedgerReservedBytes || scan.ackRows != state.RequestLedgerAckRows ||

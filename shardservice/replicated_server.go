@@ -1428,6 +1428,9 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	if request.Operation == ReplicatedExecutionPinScan {
 		return server.scanExecutionPins(ctx, request, wireState, readAuthorize)
 	}
+	if request.Operation == ReplicatedOpenRequestScan {
+		return server.scanOpenRequests(ctx, request, wireState, readAuthorize)
+	}
 	if request.Operation == ReplicatedExecutionPinRead {
 		wireRead := request.ExecutionPinRead
 		result, readLease, readErr := server.owner.ReadExecutionPin(ctx,
@@ -1646,7 +1649,8 @@ func replicatedReadOperation(operation ReplicatedOperation) bool {
 	case ReplicatedReadLeader, ReplicatedReadFollower, ReplicatedReadBatchLeader,
 		ReplicatedTransactionRead, ReplicatedRequestLedgerRead,
 		ReplicatedExecutionPinRead, ReplicatedRouteGateRead, ReplicatedRouteSettlement,
-		ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand, ReplicatedExecutionPinScan:
+		ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand, ReplicatedExecutionPinScan,
+		ReplicatedOpenRequestScan:
 		return true
 	default:
 		return false

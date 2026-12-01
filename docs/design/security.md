@@ -29,7 +29,7 @@ for trust boundaries and reporting.
 | `data_read`, `data_write`, `schema` | SQL and native data/DDL access (derived from parsed statement kind; malformed fails closed) |
 | `delegate` | Allows a frontend to forward an end-user's `(NodeID, policy generation)` authority |
 | `membership`, `topology` | Sealed membership transitions; catalog publication, splits, and moves |
-| `transaction_recovery`, `request_ledger`, `execution_pin` | Hidden txn recovery reads and the active execution-pin scan, ledger grammar, catalog execution pins |
+| `transaction_recovery`, `request_ledger`, `execution_pin` | Hidden txn recovery reads, the active execution-pin scan and the open-request scan, ledger grammar, catalog execution pins |
 | `backup`, `restore_activate` | Export / non-serving staging; one-time cluster activation |
 
 Replicas verify **both** the frontend's `delegate` capability and the forwarded

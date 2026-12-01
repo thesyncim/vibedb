@@ -17,7 +17,13 @@ func Reservation(head HeadRecord) (residentNow, future uint64, err error) {
 		return 0, 0, err
 	}
 	residentPageCount := head.AppendedPageCount - head.ExpiredCleanupNextPage
+	// An inline plan is resident in the head row and counted with it below;
+	// AppendedPlanBytes also records its length, so only paged plan bytes
+	// live in page rows.
 	residentPlanBytes := head.AppendedPlanBytes
+	if head.PlanPageCount == 0 {
+		residentPlanBytes = 0
+	}
 	if head.ExpiredCleanupNextPage != 0 {
 		deletedBytes, multiplyErr := checkedMul(head.ExpiredCleanupNextPage, MaxPlanPageBytes)
 		if multiplyErr != nil || deletedBytes > residentPlanBytes {
@@ -58,6 +64,12 @@ func Reservation(head HeadRecord) (residentNow, future uint64, err error) {
 	}
 	if head.Phase == PhasePlanning {
 		residentNow, err = checkedSum(residentNow, PlanningExpiryReservationBytes)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	if PhaseOpen(head.Phase) {
+		residentNow, err = checkedSum(residentNow, OpenRequestResidentBytes)
 		if err != nil {
 			return 0, 0, err
 		}

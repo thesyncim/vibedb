@@ -70,6 +70,21 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   leader-only, ReadIndex-fenced scan under the transaction-recovery capability
   pages it by PinID (at most 256 records per call, resumable from the last
   PinID). No gateway component consumes the scan yet.
+- **Open-request index:** Active pins do not find every unfinished request:
+  Create precedes pin acquisition, and a Planning or Expired head has no pin.
+  The ledger group therefore indexes every head that is not yet Terminal
+  (Planning, Expired, Sealed, Prepared), since each still holds ledger
+  reservation; an Expired head keeps its wave, terminal and payload
+  reservation until RestartPlanning. Create inserts the row and Complete, the
+  only transition into Terminal, deletes it, each in the same apply batch as
+  the head. Each row is 123 resident bytes charged to the ledger's ordinary
+  capacity; reopen and snapshot admission prove the rows equal the open
+  heads. A leader-only, ReadIndex-fenced scan under the
+  transaction-recovery capability pages it in (ledger home, request key)
+  order, at most 256 entries per call, each carrying the request key, request
+  digest, phase, revision, next step ordinal and planning-lease expiry index,
+  enough to call `Replay` directly. No gateway component consumes the scan
+  yet.
 
 ### Stalled requests
 
@@ -107,5 +122,6 @@ client idempotency.
 - Ledger & apply: [internal/requestledger/types.go](../../internal/requestledger/types.go), [internal/replicatedstate/request_ledger_apply.go](../../internal/replicatedstate/request_ledger_apply.go)
 - Service, gates & pins: [gateway/replicated_request_service.go](../../gateway/replicated_request_service.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [internal/routegate/machine.go](../../internal/routegate/machine.go), [internal/executionpin/transition.go](../../internal/executionpin/transition.go)
 - Active-pin scan: [internal/replicatedstate/execution_pin_read.go](../../internal/replicatedstate/execution_pin_read.go), [shardservice/replicated_execution_pin_scan.go](../../shardservice/replicated_execution_pin_scan.go), [gateway/replicated_native.go](../../gateway/replicated_native.go)
+- Open-request scan: [internal/requestledger/open_request_index.go](../../internal/requestledger/open_request_index.go), [internal/replicatedstate/request_ledger_open_scan.go](../../internal/replicatedstate/request_ledger_open_scan.go), [shardservice/replicated_open_request_scan.go](../../shardservice/replicated_open_request_scan.go)
 - Direct lane & pgwire outbox: [gateway/replicated_direct_mutation.go](../../gateway/replicated_direct_mutation.go), [internal/gatewayruntime/pgwire_write.go](../../internal/gatewayruntime/pgwire_write.go)
 - Chaos gates: [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml), [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml)
