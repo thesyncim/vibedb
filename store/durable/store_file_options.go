@@ -239,8 +239,8 @@ type Options struct {
 	// finite memory bound the budget is granted from the node page-cache
 	// share: a collection opened when the share cannot grant the preferred
 	// size receives the largest grant down to its exact dirty-transaction
-	// minimum, and the open fails with *nodemem.PageCacheShareError below
-	// that.
+	// minimum, and always at least that minimum (a shortfall is recorded as
+	// page-cache over-commit, never an open failure).
 	ResidentBytes int64
 	// ResidentShare overrides the share ResidentBytes is granted from. Nil
 	// selects the process node ledger's page-cache share when a serving node

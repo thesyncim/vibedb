@@ -206,9 +206,9 @@ func TestPlanProcessMemory(t *testing.T) {
 			if got != test.want {
 				t.Fatalf("plan = %+v, want %+v", got, test.want)
 			}
-			if got.Node.Finite() && got.GoMemoryLimitSet && uint64(got.GoMemoryLimitBytes)+got.Node.PageCacheBytes != got.Node.BoundBytes {
+			if got.Node.Finite() && got.GoMemoryLimitSet && uint64(got.GoMemoryLimitBytes)+got.Node.Bytes(nodemem.SharePageCache) != got.Node.BoundBytes {
 				t.Fatalf("Go limit %d plus page-cache share %d is not the bound %d",
-					got.GoMemoryLimitBytes, got.Node.PageCacheBytes, got.Node.BoundBytes)
+					got.GoMemoryLimitBytes, got.Node.Bytes(nodemem.SharePageCache), got.Node.BoundBytes)
 			}
 		})
 	}

@@ -531,24 +531,26 @@ func writePrometheusNodeMemoryMetrics(buf *bytes.Buffer, ledger *nodemem.Ledger,
 	if ledger == nil {
 		return
 	}
-	connections := stats.ConnectionsReported + int64(min(pgSessions, uint64(math.MaxInt64)/pgwire.SessionWorstCaseBytes))*pgwire.SessionWorstCaseBytes
+	stats.Charged[nodemem.ShareConnections] += int64(min(pgSessions, uint64(math.MaxInt64)/pgwire.SessionWorstCaseBytes)) * pgwire.SessionWorstCaseBytes
 	buf.WriteString("# HELP vibedb_memory_share_bytes Size of each node memory share.\n")
 	buf.WriteString("# TYPE vibedb_memory_share_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"page_cache\",mode=\"enforced\"} %d\n", stats.Plan.PageCacheBytes)
-	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"query\",mode=\"enforced\"} %d\n", stats.Plan.QueryBytes)
-	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"raft\",mode=\"reported\"} %d\n", stats.Plan.RaftBytes)
-	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"connections\",mode=\"reported\"} %d\n", stats.Plan.ConnectionBytes)
+	for _, id := range nodemem.Shares() {
+		spec := id.Spec()
+		fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=%q,mode=%q} %d\n", spec.Name, spec.Mode.String(), stats.Plan.Bytes(id))
+	}
 	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"headroom\",mode=\"uncharged\"} %d\n", stats.Plan.HeadroomBytes)
-	buf.WriteString("# HELP vibedb_memory_share_charged_bytes Current charge of each share: reserved bytes for enforced shares; worst-case bytes of live Raft groups and PostgreSQL sessions for reported shares, which may exceed the share.\n")
+	buf.WriteString("# HELP vibedb_memory_share_charged_bytes Current charge of each share: granted bytes for enforced shares; worst-case bytes of live Raft groups and PostgreSQL sessions for reported shares, which may exceed the share.\n")
 	buf.WriteString("# TYPE vibedb_memory_share_charged_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"page_cache\"} %d\n", stats.PageCacheUsed)
-	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"query\"} %d\n", stats.QueryUsed)
-	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"raft\"} %d\n", stats.RaftReported)
-	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"connections\"} %d\n", connections)
-	buf.WriteString("# HELP vibedb_memory_share_refusals_total Reservations refused because the enforced share was full.\n")
+	for _, id := range nodemem.Shares() {
+		fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=%q} %d\n", id.Spec().Name, stats.Charged[id])
+	}
+	buf.WriteString("# HELP vibedb_memory_share_refusals_total Query reservations refused because the query share was full, and page-cache grants made past the page-cache share at a collection's minimum.\n")
 	buf.WriteString("# TYPE vibedb_memory_share_refusals_total counter\n")
-	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"page_cache\"} %d\n", stats.PageCacheRefused)
-	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"query\"} %d\n", stats.QueryRefused)
+	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"page_cache\"} %d\n", stats.Refused[nodemem.SharePageCache])
+	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"query\"} %d\n", stats.Refused[nodemem.ShareQuery])
+	buf.WriteString("# HELP vibedb_memory_page_cache_overcommit_bytes Page-cache grants above the page-cache share: collections opened at their dirty-transaction minimum after the share was full.\n")
+	buf.WriteString("# TYPE vibedb_memory_page_cache_overcommit_bytes gauge\n")
+	fmt.Fprintf(buf, "vibedb_memory_page_cache_overcommit_bytes %d\n", stats.Overcommit[nodemem.SharePageCache])
 	shedding := 0
 	if stats.Shedding {
 		shedding = 1

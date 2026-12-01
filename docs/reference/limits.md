@@ -21,7 +21,7 @@ Applied at startup by `vibedb-gateway serve`, `vibedb-shard serve-node`, and
 | Plan shares of the bound | page cache 30% and query 35% (reserved); Raft 15% and connections 10% (reported); headroom 10% (never charged) | invariant |
 | Statement reservation quantum | 32 KiB per per-statement budget; shed candidates from 1 MiB | invariant |
 | Shedding | starts when a sample exceeds the bound, stops when one falls below 15/16 of it; cancels the largest running statements holding at least 1 MiB until the live query charge is at most half its value at the trip (and at most half the share) | invariant |
-| Collection resident minimum | its exact dirty-transaction residency: about 17 MiB for RF3 system and capture collections, about 23 MiB for a default SQL table | derived |
+| Collection resident minimum | the smallest budget with the same transaction geometry as the preferred one: about 17 MiB for RF3 replicated-apply system and capture collections (opaque values, no primary overlay); the full 64 MiB for collections with a primary overlay, whose dirty window is sized from the whole budget; always granted, even past the page-cache share | derived |
 | Go soft memory limit | with a plan: the bound minus the page-cache share; with the watermark disabled: 80% of the cgroup limit; only when `GOMEMLIMIT` is unset | default |
 | Free-disk watermark (`-min-free-disk-bytes`) | `0` (disabled) | default |
 | File-descriptor reserve beyond listener caps | 1,024 | invariant |
@@ -38,22 +38,36 @@ topology, and transaction-recovery traffic are never gated.
 
 The node memory plan (`internal/nodemem`) applies to already admitted work.
 Every SQL read a gateway PostgreSQL session executes (including a `RETURNING`
-projection) and every RF3 shard SQL read reserves from the query share as its result, heap-work, aggregate, and
+projection and the gateway's cross-shard coordinator sources) and every RF3
+shard SQL read reserves from the query share as its result, heap-work, aggregate, and
 join-pair budgets grow, before the storage grows (join pair addresses are
 charged when committed). A statement whose next quantum does not fit fails
 with SQLSTATE `53200` (out_of_memory); it is not retried on a larger tier.
 Each durable collection's resident budget (64 MiB by default) is granted from
 the page-cache share when it opens: with less left it gets the largest budget
-down to its exact dirty-transaction minimum, and below that the open fails, so
-a node opens at most (page-cache share / minimum) collections. When a memory
+down to its minimum, the smallest budget whose transaction geometry (page and
+byte bounds, overlay window, buffer count) equals the preferred budget's, so a
+smaller grant shrinks only the read cache and never changes which
+transactions the collection accepts. The minimum is always granted, so
+opening a collection never fails on the share; a minimum granted past the
+share is page-cache over-commit (`vibedb_memory_page_cache_overcommit_bytes`,
+and a log line naming the bound that would cover it). Grants are fixed while a
+collection is open: a collection opened after the share is full gets its
+minimum even while earlier collections keep their full budget. The arenas are
+anonymous mappings made resident only as pages are cached, so a grant is an
+upper bound on a collection's resident cache, not its current use. When a memory
 sample crosses the bound, the largest running statements holding at least
 1 MiB are cancelled and fail with SQLSTATE `53200`; smaller statements are
-never shed, and a trip with no such statement running cancels nothing. Not accounted: Go runtime overhead
+never shed, and a trip with no such statement running cancels nothing. No
+single SQL read can exceed the query share on its own: per-statement budgets
+(shard tiers of 8 MiB working and 4 MiB result, the 16 MiB interactive
+coordinator, the session result bound) sit far below it at any bound a node
+runs in, so share refusals come from many concurrent statements. Not accounted: Go runtime overhead
 and goroutine stacks; Raft buffers (reported as 84 MiB per hosted group);
 PostgreSQL session buffers (reported as 80 MiB per session); durable executor
 batch frontiers and fixed worker storage; warm capacity retained by pooled
-executors; results a gateway has returned and is still sending; gateway
-merging of shard rows; SQL write execution inside the embedded SQL driver
+executors; results a gateway has returned and is still sending; shard
+responses a gateway buffers before they become coordinator sources; SQL write execution inside the embedded SQL driver
 (DML apply and `INSERT ... SELECT` staging); full-text index builds; committer, retirement, and
 snapshot-transfer buffers. The embedded library has no plan. The kernel OOM
 killer and `EMFILE` remain the hard ceilings.

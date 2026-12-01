@@ -2,23 +2,28 @@
 //
 // A serving node derives one Plan from its finite memory bound (the
 // resourceguard admission watermark) at start and installs one Ledger for the
-// whole process. Two shares are enforced by reservation before the memory
-// they describe is allocated: query workspaces (statement reservations that
-// grow in quanta as the per-query budgets grow) and page-cache arenas (each
-// collection's resident budget is granted from the share when the collection
-// is opened and returned when it is closed). The raft and connection shares
-// are reported, not enforced: their worst cases are products of per-object
-// constants and live object counts, so they are published as gauges against
-// their share instead of refusing a replica or a client. Headroom is never
-// charged; it covers Go runtime overhead, goroutine stacks, and memory no
-// share accounts.
+// whole process. The query share is enforced by reservation before the
+// memory it describes is allocated: statement reservations grow in quanta as
+// the per-query budgets grow and fail when the share is full. The page-cache
+// share is enforced above each collection's dirty-transaction minimum: a
+// collection always gets that minimum (a shortfall is recorded as
+// over-commit, never an open failure) and gets more only while the share has
+// room. The raft and connection shares are reported, not enforced: their
+// worst cases are products of per-object constants and live object counts,
+// so they are published as gauges against their share instead of refusing a
+// replica or a client. Headroom is never charged; it covers Go runtime
+// overhead, goroutine stacks, and memory no share accounts.
 //
 // When the process memory sample crosses the watermark, Ledger.Observe sheds
 // in-flight statements largest-reservation-first until the query share's
 // live reservations fall to half of what they were at the trip (and to at
-// most half the share). Shedding is driven by the
-// sample itself and is hysteretic: it starts above the watermark and stops
-// only once a sample falls below the clear level.
+// most half the share). Shedding is driven by the sample itself and is
+// hysteretic: it starts above the watermark and stops only once a sample
+// falls below the clear level.
+//
+// Adding a share is one change: a ShareID constant before numShares and its
+// row in shareSpecs. Plan, Ledger, Stats, the startup record, and the
+// vibedb_memory_* metrics all iterate the table.
 //
 // The package is a leaf: query, store/durable, and resourceguard import it,
 // and it imports none of them.
@@ -29,14 +34,65 @@ import (
 	"strings"
 )
 
-// Share percentages of the bound. They sum to 100.
+// ShareID names one share of the plan.
+type ShareID int
+
+// The plan's shares, in table order. Headroom is the remainder and is not a
+// share.
 const (
-	pageCachePercent   = 30
-	queryPercent       = 35
-	raftPercent        = 15
-	connectionsPercent = 10
-	headroomPercent    = 10
+	SharePageCache ShareID = iota
+	ShareQuery
+	ShareRaft
+	ShareConnections
+	numShares
 )
+
+// ShareMode says how a share's charge is governed.
+type ShareMode uint8
+
+const (
+	// ShareEnforced shares refuse (or record over-commit for) charges beyond
+	// their size.
+	ShareEnforced ShareMode = iota
+	// ShareReported shares publish a worst-case charge and never refuse.
+	ShareReported
+)
+
+func (m ShareMode) String() string {
+	if m == ShareReported {
+		return "reported"
+	}
+	return "enforced"
+}
+
+// ShareSpec is one row of the share table.
+type ShareSpec struct {
+	// Name is the metric label and startup-log name.
+	Name string
+	// Percent of the bound. All percents sum to at most 100; the rest is
+	// headroom.
+	Percent uint64
+	Mode    ShareMode
+}
+
+var shareSpecs = [numShares]ShareSpec{
+	SharePageCache:   {Name: "page_cache", Percent: 30, Mode: ShareEnforced},
+	ShareQuery:       {Name: "query", Percent: 35, Mode: ShareEnforced},
+	ShareRaft:        {Name: "raft", Percent: 15, Mode: ShareReported},
+	ShareConnections: {Name: "connections", Percent: 10, Mode: ShareReported},
+}
+
+// Shares returns every share id in table order.
+func Shares() []ShareID {
+	ids := make([]ShareID, numShares)
+	for i := range ids {
+		ids[i] = ShareID(i)
+	}
+	return ids
+}
+
+// Spec returns the share's table row.
+func (id ShareID) Spec() ShareSpec { return shareSpecs[id] }
 
 // Plan is the node memory plan derived once from the bound.
 type Plan struct {
@@ -45,15 +101,9 @@ type Plan struct {
 	// limit). Zero means the node has no finite bound and no plan: every share
 	// is zero and nothing is reserved or shed.
 	BoundBytes uint64
-	// PageCacheBytes is the enforced share for collection page-cache arenas.
-	PageCacheBytes uint64
-	// QueryBytes is the enforced share for statement workspaces and results.
-	QueryBytes uint64
-	// RaftBytes is the reported share for Raft group buffers.
-	RaftBytes uint64
-	// ConnectionBytes is the reported share for client connection buffers.
-	ConnectionBytes uint64
-	// HeadroomBytes is never charged.
+	// ShareBytes is each share's size, indexed by ShareID.
+	ShareBytes [numShares]uint64
+	// HeadroomBytes is the never-charged remainder.
 	HeadroomBytes uint64
 }
 
@@ -62,17 +112,16 @@ func PlanFor(bound uint64) Plan {
 	if bound == 0 {
 		return Plan{}
 	}
-	share := func(percent uint64) uint64 { return bound / 100 * percent }
-	plan := Plan{
-		BoundBytes:      bound,
-		PageCacheBytes:  share(pageCachePercent),
-		QueryBytes:      share(queryPercent),
-		RaftBytes:       share(raftPercent),
-		ConnectionBytes: share(connectionsPercent),
+	plan := Plan{BoundBytes: bound, HeadroomBytes: bound}
+	for id, spec := range shareSpecs {
+		plan.ShareBytes[id] = bound / 100 * spec.Percent
+		plan.HeadroomBytes -= plan.ShareBytes[id]
 	}
-	plan.HeadroomBytes = bound - plan.PageCacheBytes - plan.QueryBytes - plan.RaftBytes - plan.ConnectionBytes
 	return plan
 }
+
+// Bytes is the size of share id.
+func (p Plan) Bytes(id ShareID) uint64 { return p.ShareBytes[id] }
 
 // Finite reports whether the plan has a bound.
 func (p Plan) Finite() bool { return p.BoundBytes != 0 }
@@ -81,7 +130,7 @@ func (p Plan) Finite() bool { return p.BoundBytes != 0 }
 // share except the page cache, whose arenas are anonymous mappings the Go
 // runtime neither sees nor collects. It is the Go soft memory limit the plan
 // implies (0 without a bound).
-func (p Plan) GoHeapBytes() uint64 { return p.BoundBytes - p.PageCacheBytes }
+func (p Plan) GoHeapBytes() uint64 { return p.BoundBytes - p.Bytes(SharePageCache) }
 
 // TripBytes is the process memory sample above which shedding starts: the
 // bound itself, which is also the admission watermark.
@@ -95,7 +144,14 @@ func (p Plan) ClearBytes() uint64 { return p.BoundBytes - p.BoundBytes/16 }
 // ReleaseBytes is the most query-share charge shedding leaves running: half
 // the query share (lower when the charge at the trip was lower; see
 // Ledger.Observe).
-func (p Plan) ReleaseBytes() uint64 { return p.QueryBytes / 2 }
+func (p Plan) ReleaseBytes() uint64 { return p.Bytes(ShareQuery) / 2 }
+
+// BoundCovering is the smallest bound whose page-cache share covers
+// pageCacheBytes: what an operator sets to remove a page-cache over-commit.
+func BoundCovering(pageCacheBytes uint64) uint64 {
+	percent := shareSpecs[SharePageCache].Percent
+	return (pageCacheBytes + percent - 1) / percent * 100
+}
 
 // Describe is the one-line startup record of the plan.
 func (p Plan) Describe() string {
@@ -104,7 +160,10 @@ func (p Plan) Describe() string {
 			"no shares are reserved and no statement is shed"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "memory plan: bound %d bytes; page cache %d, query %d (enforced); raft %d, connections %d (reported); headroom %d",
-		p.BoundBytes, p.PageCacheBytes, p.QueryBytes, p.RaftBytes, p.ConnectionBytes, p.HeadroomBytes)
+	fmt.Fprintf(&b, "memory plan: bound %d bytes;", p.BoundBytes)
+	for id, spec := range shareSpecs {
+		fmt.Fprintf(&b, " %s %d (%s),", spec.Name, p.ShareBytes[id], spec.Mode)
+	}
+	fmt.Fprintf(&b, " headroom %d", p.HeadroomBytes)
 	return b.String()
 }

@@ -673,7 +673,17 @@ func AdoptNodeRuntime(
 	if err != nil {
 		return runtime.abortAdoption(fmt.Errorf("raftmember: construct node append lane: %w", err))
 	}
+	runtime.reportRaftMemory()
 	return runtime, nil
+}
+
+// reportRaftMemory reports this group's raftmodel.GroupWorstCaseBytes to the
+// installed node ledger until Close completes.
+func (runtime *Runtime) reportRaftMemory() {
+	if ledger := nodemem.Installed(); ledger != nil {
+		ledger.Raft.Add(raftmodel.GroupWorstCaseBytes)
+		runtime.memory = ledger
+	}
 }
 
 // RuntimeIdentityFromNodeGroup returns the exact portable member identity that
@@ -808,10 +818,7 @@ func adoptRuntime(
 			return runtime.abortAdoption(fmt.Errorf("raftmember: construct append lane: %w", err))
 		}
 	}
-	if ledger := nodemem.Installed(); ledger != nil {
-		ledger.Raft.Add(raftmodel.GroupWorstCaseBytes)
-		runtime.memory = ledger
-	}
+	runtime.reportRaftMemory()
 	return runtime, nil
 }
 

@@ -2,6 +2,8 @@ package nodemem
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,11 +38,14 @@ func TestPlanForSharesSumToBound(t *testing.T) {
 			}
 			continue
 		}
-		sum := plan.PageCacheBytes + plan.QueryBytes + plan.RaftBytes + plan.ConnectionBytes + plan.HeadroomBytes
-		if sum != bound || plan.HeadroomBytes < bound/100*headroomPercent {
+		sum := plan.HeadroomBytes
+		for _, id := range Shares() {
+			sum += plan.Bytes(id)
+		}
+		if sum != bound || plan.HeadroomBytes < bound/100*10 {
 			t.Fatalf("bound %d: shares %+v sum to %d", bound, plan, sum)
 		}
-		if plan.GoHeapBytes() != bound-plan.PageCacheBytes || plan.ClearBytes() >= plan.TripBytes() && bound >= 16 {
+		if plan.GoHeapBytes() != bound-plan.Bytes(SharePageCache) || plan.ClearBytes() >= plan.TripBytes() && bound >= 16 {
 			t.Fatalf("bound %d: derived levels %+v", bound, plan)
 		}
 	}
@@ -49,6 +54,16 @@ func TestPlanForSharesSumToBound(t *testing.T) {
 func TestReservationConcurrentChargeNeverExceedsShare(t *testing.T) {
 	ledger := testLedger(t, 100<<20) // query share 35 MiB
 	limit := ledger.Query.Limit()
+	// A held statement leaves 6 MiB, so every worker that reaches 8 MiB is
+	// refused whatever the scheduling; concurrent workers contend for the
+	// remainder.
+	var held Reservation
+	var heldMark atomic.Int64
+	held.Begin(ledger)
+	if err := held.Raise(&heldMark, limit-6<<20); err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
 	var peak atomic.Int64
 	var refused atomic.Int64
 	var wg sync.WaitGroup
@@ -204,21 +219,39 @@ func TestObserveShedsWhenShareIsUnderThreshold(t *testing.T) {
 	small.Release()
 }
 
-func TestPageCacheReserveUpTo(t *testing.T) {
+func TestPageCacheReserveAtLeastOvercommitsOnlyTheMinimum(t *testing.T) {
 	ledger := testLedger(t, 100<<20) // page cache 30 MiB
-	first, err := ledger.PageCache.ReserveUpTo(20<<20, 1<<20)
+	var logged []string
+	ledger.SetLogf(func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) })
+	share := ledger.PageCache
+	first, err := share.ReserveAtLeast(20<<20, 1<<20)
 	if err != nil || first != 20<<20 {
 		t.Fatalf("first grant = %d, %v", first, err)
 	}
-	second, err := ledger.PageCache.ReserveUpTo(20<<20, 1<<20)
-	if err != nil || second != 10<<20 {
-		t.Fatalf("shrunk grant = %d, %v", second, err)
+	second, err := share.ReserveAtLeast(20<<20, 1<<20)
+	if err != nil || second != 10<<20 || share.Overcommit() != 0 {
+		t.Fatalf("shrunk grant = %d, %v, over %d", second, err, share.Overcommit())
 	}
-	_, err = ledger.PageCache.ReserveUpTo(20<<20, 1)
-	var shareErr *PageCacheShareError
-	if !errors.As(err, &shareErr) || !errors.Is(err, ErrPageCacheMemory) || shareErr.Available != 0 {
-		t.Fatalf("exhausted grant = %v", err)
+	// The share is full: the next collection still gets exactly its minimum.
+	third, err := share.ReserveAtLeast(20<<20, 3<<20)
+	if err != nil || third != 3<<20 || share.Overcommit() != 3<<20 || share.Refused() != 1 {
+		t.Fatalf("over-committed grant = %d, %v, over %d", third, err, share.Overcommit())
 	}
-	ledger.PageCache.Release(first)
-	ledger.PageCache.Release(second)
+	fourth, _ := share.ReserveAtLeast(20<<20, 1<<20) // over 4 MiB: no new line
+	fifth, _ := share.ReserveAtLeast(20<<20, 2<<20)  // over 6 MiB: doubled
+	if len(logged) != 2 || !strings.Contains(logged[1], "a bound of") {
+		t.Fatalf("over-commit log lines = %q", logged)
+	}
+	if got, want := BoundCovering(uint64(share.Used())), uint64(share.Used())*100/30; got < want || got > want+100 {
+		t.Fatalf("covering bound %d, want about %d", got, want)
+	}
+	if _, err := share.ReserveAtLeast(1, 2); err == nil {
+		t.Fatal("inverted range accepted")
+	}
+	for _, grant := range []int64{first, second, third, fourth, fifth} {
+		share.Release(grant)
+	}
+	if share.Overcommit() != 0 {
+		t.Fatal("release left over-commit")
+	}
 }

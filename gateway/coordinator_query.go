@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"errors"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"slices"
 	"strconv"
 	"strings"
@@ -107,7 +109,11 @@ func quoteSQLIdentifier(name string) string { return `"` + strings.ReplaceAll(na
 // in its distribution in one SQL statement, preserving its coherent catalog
 // snapshot. RF3 retains the ordinary independent group observation vector.
 // Nothing from these transient relations is published back to a shard.
-func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query, prepared *PreparedPlan, profile Profile, args []any) (*Result, error) {
+//
+// The retained sources and the statement's workspaces are charged to the node
+// query share when the process installed a memory plan; a shed statement
+// fails with nodemem.ErrQueryShed.
+func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query, prepared *PreparedPlan, profile Profile, args []any) (result *Result, err error) {
 	types, err := postgresQueryParameterTypes(q.ParamTypes, prepared.params)
 	if err != nil {
 		return nil, err
@@ -137,6 +143,19 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	e.metrics.observeRoute(all.kind, len(all.calls), all.scatter)
 	// dispatch bounds the sum across every distribution, including all shard
 	// response headers and source cells, before any source is retained.
+	var cancel query.CancelFlag
+	var memory nodemem.Reservation
+	var sourceMark int64
+	memory.Begin(nodemem.Installed())
+	if memory.Active() {
+		cancel.BindShed(memory.ShedSignal())
+		defer func() {
+			if err != nil && memory.Shed() && (errors.Is(err, query.ErrCanceled) || errors.Is(err, context.Canceled)) {
+				result, err = nil, nodemem.ErrQueryShed
+			}
+			memory.Release()
+		}()
+	}
 	input, err := e.dispatch(ctx, all, profile)
 	if err != nil {
 		return nil, err
@@ -160,12 +179,14 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 			return nil, ErrResultLimit
 		}
 		sourceBytes += cost
+		if err := memory.RaiseOwned(&sourceMark, int64(sourceBytes)); err != nil {
+			return nil, err
+		}
 		if _, err := collections[index].Put(strconv.Itoa(ordinal), row[0].Bytes); err != nil {
 			return nil, err
 		}
 	}
 	input = nil
-	var cancel query.CancelFlag
 	// An uncancellable context can never arm the cooperative flag.
 	if ctx.Done() != nil {
 		stop := context.AfterFunc(ctx, cancel.Cancel)
@@ -174,6 +195,9 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	var exec query.Exec
 	defer exec.Release()
 	exec.Options.Cancel = &cancel
+	if memory.Active() {
+		exec.Options.Memory = &memory
+	}
 	exec.Options.ResultRows = int(min(profile.MaxAggregateRows, uint64(^uint(0)>>1)))
 	exec.Options.ResultBytes = int64(profile.MaxAggregateBytes - sourceBytes)
 	exec.Options.IntermediateBytes = exec.Options.ResultBytes
@@ -187,7 +211,7 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 		}
 		return nil, err
 	}
-	result := &Result{Kind: shardservice.ResponseRows, Generation: snap.Generation(), RouteKind: all.kind, ShardsFanned: len(all.calls), ScatterReason: all.scatter, PlanFingerprint: sourcePlan.explanation.PlanFingerprint, Planning: sourcePlan.explanation.Planning}
+	result = &Result{Kind: shardservice.ResponseRows, Generation: snap.Generation(), RouteKind: all.kind, ShardsFanned: len(all.calls), ScatterReason: all.scatter, PlanFingerprint: sourcePlan.explanation.PlanFingerprint, Planning: sourcePlan.explanation.Planning}
 	for _, column := range compiled.Columns() {
 		result.Columns = append(result.Columns, shardservice.Column{Name: column, TypeOID: 114})
 	}

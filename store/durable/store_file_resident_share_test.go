@@ -1,7 +1,6 @@
 package durable
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,22 +22,60 @@ func residentShareTestLedger(t *testing.T, bound uint64) *nodemem.Ledger {
 
 func residentMinimum(t *testing.T, options Options) int64 {
 	t.Helper()
-	options.ResidentBytes = 1
 	options.ResidentShare = nil
-	var capacity *ResidentCapacityError
-	if _, err := NormalizeOptions(options); !errors.As(err, &capacity) {
-		t.Fatalf("probe normalization = %v, want ResidentCapacityError", err)
+	preferred, err := options.normalized()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return int64(capacity.Required)
+	minimum := residentCacheMinimum(options, preferred, Options.normalized)
+	if minimum >= preferred.ResidentBytes {
+		t.Fatalf("profile cannot shrink: minimum %d of %d", minimum, preferred.ResidentBytes)
+	}
+	return minimum
 }
 
-func TestPageCacheShareBoundsCollectionsAndShrinksToMinimum(t *testing.T) {
-	options := Options{Backend: BackendPortable, Durability: DurabilityAsyncVisible, MaxBatchDocuments: 1}
+// The replicated-apply profile (opaque values, synchronous) has no primary
+// overlay, so its read cache can shrink without changing its transaction
+// geometry. A profile with an overlay derives its dirty window from the whole
+// budget and never shrinks (TestPageCacheShareNeverChangesOverlayGeometry).
+func shrinkableResidentOptions() Options {
+	return Options{Backend: BackendPortable, Durability: DurabilitySync, OpaqueValues: true}
+}
+
+func TestPageCacheShareNeverChangesOverlayGeometry(t *testing.T) {
+	ledger := residentShareTestLedger(t, 1<<20) // a share far below one budget
+	options := Options{Backend: BackendPortable, Durability: DurabilityAsyncVisible, ResidentShare: ledger.PageCache}
+	preferred, err := options.normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if minimum := residentCacheMinimum(options, preferred, Options.normalized); minimum != preferred.ResidentBytes {
+		t.Fatalf("overlay profile minimum %d, want the full %d", minimum, preferred.ResidentBytes)
+	}
+	file, err := os.OpenFile(filepath.Join(t.TempDir(), "overlay.vibe"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	collection, err := Create(file, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if collection.residentGrant != preferred.ResidentBytes || !sameTransactionGeometry(collection.options, preferred) {
+		t.Fatalf("grant %d changed geometry", collection.residentGrant)
+	}
+	if err := collection.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
+	options := shrinkableResidentOptions()
 	minimum := residentMinimum(t, options)
 	// A page-cache share (30% of the bound) of two full 64 MiB arenas plus
 	// one arena between the minimum and the preferred size.
 	ledger := residentShareTestLedger(t, uint64(128<<20+minimum+(4<<20))*100/30+100)
-	share := &ledger.PageCache
+	share := ledger.PageCache
 	options.ResidentShare = share
 	dir := t.TempDir()
 	var opened []*Collection
@@ -47,29 +84,16 @@ func TestPageCacheShareBoundsCollectionsAndShrinksToMinimum(t *testing.T) {
 			_ = collection.Close()
 		}
 	}()
+	const collections = 8
 	var granted int64
-	for i := 0; ; i++ {
-		if i > 64 {
-			t.Fatal("share never refused a collection")
-		}
+	for i := range collections {
 		file, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("c%d.vibe", i)), os.O_RDWR|os.O_CREATE, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
 		collection, err := Create(file, options)
 		if err != nil {
-			_ = file.Close()
-			var shareErr *PageCacheShareErrorAlias
-			if !errors.As(err, &shareErr) || !errors.Is(err, nodemem.ErrPageCacheMemory) {
-				t.Fatalf("collection %d error = %v, want page-cache share refusal", i, err)
-			}
-			if shareErr.Minimum != minimum || shareErr.Available >= minimum {
-				t.Fatalf("refusal %+v, minimum %d", shareErr, minimum)
-			}
-			if share.Used() != granted {
-				t.Fatalf("refused create charged: used %d, granted %d", share.Used(), granted)
-			}
-			break
+			t.Fatalf("collection %d open failed with the share full: %v", i, err)
 		}
 		opened = append(opened, collection)
 		grant := collection.residentGrant
@@ -80,15 +104,30 @@ func TestPageCacheShareBoundsCollectionsAndShrinksToMinimum(t *testing.T) {
 			t.Fatalf("collection %d grant %d but arena sized %d", i, grant, collection.options.ResidentBytes)
 		}
 		granted += grant
-		if share.Used() != granted || granted > share.Limit() {
-			t.Fatalf("after %d collections share used %d, granted %d, limit %d", i+1, share.Used(), granted, share.Limit())
+		if share.Used() != granted {
+			t.Fatalf("after %d collections share used %d, granted %d", i+1, share.Used(), granted)
+		}
+		// Only minimum grants may take the share past its size: the charge
+		// above the share is never more than the minimums granted past it.
+		if over := share.Overcommit(); over > 0 && grant != minimum {
+			t.Fatalf("collection %d got %d above its minimum while the share is over-committed by %d", i, grant, over)
 		}
 		if _, err := collection.Put([]byte(fmt.Sprintf("key-%d", i)), []byte(`{"v":1}`)); err != nil {
 			t.Fatalf("collection %d (grant %d) put: %v", i, grant, err)
 		}
 	}
-	if len(opened) < 3 || opened[2].residentGrant >= 64<<20 {
-		t.Fatalf("expected two full grants and a shrunk third, got %d collections", len(opened))
+	if opened[0].residentGrant != 64<<20 || opened[1].residentGrant != 64<<20 ||
+		opened[2].residentGrant >= 64<<20 || opened[2].residentGrant < minimum {
+		t.Fatalf("expected two full grants and a shrunk third: %d %d %d",
+			opened[0].residentGrant, opened[1].residentGrant, opened[2].residentGrant)
+	}
+	for _, collection := range opened[3:] {
+		if collection.residentGrant != minimum {
+			t.Fatalf("late collection granted %d, want its minimum %d", collection.residentGrant, minimum)
+		}
+	}
+	if want := granted - share.Limit(); share.Overcommit() != want || want <= 0 {
+		t.Fatalf("over-commit %d, want %d", share.Overcommit(), want)
 	}
 	for _, collection := range opened {
 		if err := collection.Close(); err != nil {
@@ -96,19 +135,17 @@ func TestPageCacheShareBoundsCollectionsAndShrinksToMinimum(t *testing.T) {
 		}
 	}
 	opened = nil
-	if share.Used() != 0 {
+	if share.Used() != 0 || share.Overcommit() != 0 {
 		t.Fatalf("closing every collection left %d charged", share.Used())
 	}
 }
 
-// PageCacheShareErrorAlias keeps the test's errors.As target readable.
-type PageCacheShareErrorAlias = nodemem.PageCacheShareError
-
 func TestPageCacheShareReopensAtMinimumGrant(t *testing.T) {
 	ledger := residentShareTestLedger(t, 500<<20)
-	share := &ledger.PageCache
-	options := Options{Backend: BackendPortable, Durability: DurabilitySync, ResidentShare: share}
+	share := ledger.PageCache
+	options := shrinkableResidentOptions()
 	minimum := residentMinimum(t, options)
+	options.ResidentShare = share
 	path := filepath.Join(t.TempDir(), "reopen.vibe")
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -133,7 +170,7 @@ func TestPageCacheShareReopensAtMinimumGrant(t *testing.T) {
 	_ = file.Close()
 
 	// Leave exactly the dirty-transaction minimum in the share.
-	hold, err := share.ReserveUpTo(share.Limit()-minimum, share.Limit()-minimum)
+	hold, err := share.ReserveAtLeast(share.Limit()-minimum, share.Limit()-minimum)
 	if err != nil {
 		t.Fatal(err)
 	}

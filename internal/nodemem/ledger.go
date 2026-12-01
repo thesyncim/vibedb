@@ -11,9 +11,6 @@ import (
 // ErrQueryMemory is the sentinel of every query-share refusal.
 var ErrQueryMemory = errors.New("vibedb: node query memory share exhausted")
 
-// ErrPageCacheMemory is the sentinel of every page-cache-share refusal.
-var ErrPageCacheMemory = errors.New("vibedb: node page-cache memory share exhausted")
-
 // ErrQueryShed reports a statement the node cancelled to shed memory after
 // the process memory sample crossed the watermark. It does not wrap any query
 // cancellation sentinel: it is a resource failure, not a client cancel, and
@@ -52,23 +49,6 @@ func (e *QueryShareError) Unwrap() error { return ErrQueryMemory }
 // SQLState classifies the refusal as out_of_memory.
 func (e *QueryShareError) SQLState() string { return SQLStateOutOfMemory }
 
-// PageCacheShareError reports a collection whose minimum resident budget does
-// not fit what remains of the node page-cache share.
-type PageCacheShareError struct {
-	Wanted    int64
-	Minimum   int64
-	Available int64
-	Limit     int64
-}
-
-func (e *PageCacheShareError) Error() string {
-	return fmt.Sprintf("vibedb: collection needs at least %d resident bytes (wanted %d) but %d of the node page-cache memory share of %d remain: %v",
-		e.Minimum, e.Wanted, e.Available, e.Limit, ErrPageCacheMemory)
-}
-
-// Unwrap lets callers classify the error with errors.Is.
-func (e *PageCacheShareError) Unwrap() error { return ErrPageCacheMemory }
-
 // Share is one named share of the plan. Charge and release are single atomic
 // operations; there is no lock.
 type Share struct {
@@ -77,6 +57,10 @@ type Share struct {
 	used    atomic.Int64
 	_       [56]byte
 	refused atomic.Uint64
+	// overcommitLogged is the over-commit last written to the log (see
+	// ReserveAtLeast); a new line is written only when it doubles.
+	overcommitLogged atomic.Int64
+	logf             func(format string, args ...any)
 }
 
 func (s *Share) init(limit uint64) {
@@ -95,6 +79,11 @@ func (s *Share) Used() int64 { return s.used.Load() }
 
 // Refused counts refused reservations.
 func (s *Share) Refused() uint64 { return s.refused.Load() }
+
+// Overcommit is how far the charge is above the share (0 when within it).
+// Only the page-cache share can over-commit: each collection is always
+// granted its dirty-transaction minimum.
+func (s *Share) Overcommit() int64 { return max(s.used.Load()-s.limit, 0) }
 
 // tryCharge charges n bytes if the result stays within the limit. It is a
 // compare-and-swap loop, so the charge is never above the limit even
@@ -121,29 +110,50 @@ func (s *Share) release(n int64) {
 	}
 }
 
-// ReserveUpTo grants the largest amount in [minimum, want] that fits the
-// share and charges it, or refuses with *PageCacheShareError when even
-// minimum does not fit. It is the page-cache arena grant: callers size their
-// arena from the returned amount and return exactly that amount with Release.
-func (s *Share) ReserveUpTo(want, minimum int64) (int64, error) {
+// ReserveAtLeast grants the largest amount in [minimum, want] that fits the
+// share, and never less than minimum: when even minimum does not fit, it is
+// granted anyway and the shortfall is over-commit (Overcommit, and one log
+// line each time the over-commit doubles naming the bound that would cover
+// it). It is the page-cache arena grant: opening a collection never fails
+// because of the share, while everything above the minimum stays within it.
+// Callers size their arena from the returned amount and return exactly that
+// amount with Release.
+func (s *Share) ReserveAtLeast(want, minimum int64) (int64, error) {
 	if minimum < 0 || want < minimum {
 		return 0, fmt.Errorf("nodemem: invalid reservation range [%d, %d]", minimum, want)
 	}
 	for {
 		used := s.used.Load()
-		available := max(s.limit-used, 0)
-		grant := min(want, available)
-		if grant < minimum {
+		grant := max(min(want, max(s.limit-used, 0)), minimum)
+		if !s.used.CompareAndSwap(used, used+grant) {
+			continue
+		}
+		if over := used + grant - s.limit; over > 0 {
 			s.refused.Add(1)
-			return 0, &PageCacheShareError{Wanted: want, Minimum: minimum, Available: available, Limit: s.limit}
+			s.noteOvercommit(over, used+grant)
 		}
-		if s.used.CompareAndSwap(used, used+grant) {
-			return grant, nil
-		}
+		return grant, nil
 	}
 }
 
-// Release returns bytes previously granted by ReserveUpTo.
+func (s *Share) noteOvercommit(over, charged int64) {
+	for {
+		logged := s.overcommitLogged.Load()
+		if over < 2*logged {
+			return
+		}
+		if s.overcommitLogged.CompareAndSwap(logged, over) {
+			break
+		}
+	}
+	if s.logf != nil {
+		s.logf("memory plan: page-cache share over-committed by %d bytes (%d charged, share %d); "+
+			"collections were opened at their dirty-transaction minimum; a bound of %d bytes covers them",
+			over, charged, s.limit, BoundCovering(uint64(charged)))
+	}
+}
+
+// Release returns bytes previously granted by ReserveAtLeast.
 func (s *Share) Release(n int64) {
 	if s != nil {
 		s.release(n)
@@ -155,11 +165,10 @@ func (s *Share) Add(n int64) { s.used.Add(n) }
 
 // Ledger is the process-wide reservation ledger for one plan.
 type Ledger struct {
-	plan        Plan
-	PageCache   Share
-	Query       Share
-	Raft        Share
-	Connections Share
+	plan   Plan
+	shares [numShares]Share
+	// Convenience views of shares; Share(id) reaches every share.
+	PageCache, Query, Raft, Connections *Share
 
 	// sample, when set before the ledger is shared, is invoked on the
 	// reservation slow path so memory growth by admitted work drives the
@@ -186,11 +195,25 @@ func NewLedger(plan Plan) *Ledger {
 		return nil
 	}
 	l := &Ledger{plan: plan}
-	l.PageCache.init(plan.PageCacheBytes)
-	l.Query.init(plan.QueryBytes)
-	l.Raft.init(plan.RaftBytes)
-	l.Connections.init(plan.ConnectionBytes)
+	for id := range l.shares {
+		l.shares[id].init(plan.ShareBytes[id])
+	}
+	l.PageCache, l.Query = &l.shares[SharePageCache], &l.shares[ShareQuery]
+	l.Raft, l.Connections = &l.shares[ShareRaft], &l.shares[ShareConnections]
 	return l
+}
+
+// Share returns share id.
+func (l *Ledger) Share(id ShareID) *Share { return &l.shares[id] }
+
+// SetLogf installs the over-commit log sink. Call it before the ledger is
+// installed.
+func (l *Ledger) SetLogf(logf func(format string, args ...any)) {
+	if l != nil {
+		for id := range l.shares {
+			l.shares[id].logf = logf
+		}
+	}
 }
 
 // SetSampler installs the slow-path sampler. Call it before the ledger is
@@ -211,13 +234,13 @@ func (l *Ledger) Plan() Plan {
 
 // Stats is a detached snapshot for metrics.
 type Stats struct {
-	Plan                  Plan
-	PageCacheUsed         int64
-	PageCacheRefused      uint64
-	QueryUsed             int64
-	QueryRefused          uint64
-	RaftReported          int64
-	ConnectionsReported   int64
+	Plan Plan
+	// Charged, Refused, and Overcommit are indexed by ShareID. Refused counts
+	// refusals of the query share and over-committed grants of the page-cache
+	// share.
+	Charged               [numShares]int64
+	Refused               [numShares]uint64
+	Overcommit            [numShares]int64
 	Shedding              bool
 	ShedTrips             uint64
 	ShedQueries           uint64
@@ -241,11 +264,8 @@ func (l *Ledger) Stats() Stats {
 	}
 	pending, target := l.pendingShed, l.shedTarget
 	l.mu.Unlock()
-	return Stats{
-		Plan:          l.plan,
-		PageCacheUsed: l.PageCache.Used(), PageCacheRefused: l.PageCache.Refused(),
-		QueryUsed: l.Query.Used(), QueryRefused: l.Query.Refused(),
-		RaftReported: l.Raft.Used(), ConnectionsReported: l.Connections.Used(),
+	stats := Stats{
+		Plan:      l.plan,
 		Shedding:  l.shedding.Load(),
 		ShedTrips: l.trips.Load(), ShedQueries: l.shedQueries.Load(), ShedBytes: l.shedBytes.Load(),
 		LastObservedMemory:    l.lastObserved.Load(),
@@ -254,6 +274,12 @@ func (l *Ledger) Stats() Stats {
 		ReleaseThresholdBytes: int64(l.plan.ReleaseBytes()),
 		ShedTargetBytes:       target,
 	}
+	for id := range l.shares {
+		stats.Charged[id] = l.shares[id].Used()
+		stats.Refused[id] = l.shares[id].Refused()
+		stats.Overcommit[id] = l.shares[id].Overcommit()
+	}
+	return stats
 }
 
 // Observe is called with every process memory sample. A sample above the

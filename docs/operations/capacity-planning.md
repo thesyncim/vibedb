@@ -19,10 +19,13 @@ share (35%) and fail with SQLSTATE `53200` when it is full, collection
 page caches are granted from the page-cache share (30%), and running
 statements are cancelled, largest first, when sampled memory crosses the
 bound. A node with many collections therefore runs with smaller page caches
-rather than more memory, and a collection that cannot get its
-dirty-transaction minimum (about 17 MiB for RF3 system and capture
-collections, about 23 MiB for a default SQL table) fails to open: size the
-bound to at least 3.4 times the hosted collections' minimums. Raft
+rather than more memory. Every collection still opens with its minimum (about
+17 MiB for RF3 system and capture collections; the full 64 MiB for
+collections with a primary overlay); minimums granted past the
+share show as `vibedb_memory_page_cache_overcommit_bytes` and in one log line
+naming the bound that covers them. Collections opened first keep their full
+64 MiB budget; later ones get what is left, so restart order decides which
+caches are small. Raft
 (15%) and connection (10%) shares are reported, not enforced. Defaults, the
 memory sample, the Go soft memory limit, and what the plan does not account
 are in

@@ -201,14 +201,17 @@ See [durability](durability.md) for per-platform sync barriers.
   enforces one memory plan on admitted work: SQL reads reserve their result
   and workspace growth from a query share and fail with SQLSTATE
   `53200` when it is full, collection page caches are granted from a
-  page-cache share (shrinking to their dirty-transaction minimum, then
-  refusing to open), and a sample above the watermark cancels the largest
+  page-cache share (shrinking only the read cache, never the transaction
+  geometry; the minimum is always granted and recorded as over-commit past
+  the share; grants are not rebalanced while collections stay open), and a sample above the watermark cancels the largest
   running statements that hold at least 1 MiB. Raft and connection buffers are only reported against
   the plan; Go runtime overhead, full-text index builds, and the other items
   listed in the limits reference are not accounted. Free-disk limits remain
-  admission control only, outbound connection pools are not budgeted, and the
-  Linux paths (cgroup, `/proc`) and shedding are covered by unit tests only,
-  not by a process qualification gate. The kernel OOM killer and `EMFILE`
+  admission control only and outbound connection pools are not budgeted. The
+  [node memory qualification](../.github/workflows/node-memory.yml) boots
+  `cluster dev` with 50 tables under a container memory limit and sheds
+  concurrent reads under a low explicit bound; query-share refusals are
+  covered by unit tests only. The kernel OOM killer and `EMFILE`
   remain the hard ceilings. See
   [defaults and limits](reference/limits.md#process-memory-and-file-descriptors).
 

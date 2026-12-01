@@ -1,6 +1,11 @@
 package resourceguard
 
-import "github.com/thesyncim/vibedb/internal/nodemem"
+import (
+	"fmt"
+	"os"
+
+	"github.com/thesyncim/vibedb/internal/nodemem"
+)
 
 // StartNode is the serving-node counterpart of New. It builds the node
 // memory ledger from plan.Node, binds it to the guard (every memory sample
@@ -20,6 +25,9 @@ func StartNode(plan MemoryPlan, opts Options) *Guard {
 	guard := New(opts)
 	if ledger != nil {
 		ledger.SetSampler(guard.MaybeRefresh)
+		ledger.SetLogf(func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, format+"\n", args...)
+		})
 		nodemem.Install(ledger)
 	}
 	return guard
