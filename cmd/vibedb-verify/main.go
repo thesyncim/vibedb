@@ -3,8 +3,11 @@
 // quiescent file, directory, or a copy: it does not take the writer lock and
 // does not apply the in-place materialization rollback that opening the store
 // would, so a concurrent writer may retire and reuse the extents it reads.
-// Database-directory verify likewise opens txn.vtm and collection journals only
-// to scan; it never appends, syncs, recycles, or removes residue.
+// Database-directory verify runs the full store verifier on every collection
+// primary, opens txn.vtm and collection journals only to scan (it never
+// appends, syncs, recycles, or removes residue), reports a collection whose
+// journal or decisions remain but whose primary is absent, and lists every
+// unrecognized entry.
 //
 // Usage:
 //
@@ -91,15 +94,18 @@ func runVerify(path string) int {
 	return runVerifyStore(path)
 }
 
-func runVerifyStore(path string) int {
+// verifyFile runs the full offline store verifier over one store file.
+func verifyFile(path string) (durable.VerifyReport, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error open=%q: %v\n", path, err)
-		return 1
+		return durable.VerifyReport{}, err
 	}
-	defer file.Close()
-
 	report, err := durable.Verify(file)
+	return report, errors.Join(err, file.Close())
+}
+
+func runVerifyStore(path string) int {
+	report, err := verifyFile(path)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", path, err)
 		return 1
@@ -137,19 +143,37 @@ func runVerifyStore(path string) int {
 	return 1
 }
 
-// txnVerifyFinding is one machine-parseable pairing/integrity violation for a
-// database directory. Kind values are stable diagnostics the tests pin.
+// txnVerifyFinding is one machine-parseable violation for a database
+// directory. Kind values are stable diagnostics the tests pin. Member names
+// the collection whose store file the full store verifier rejected.
 type txnVerifyFinding struct {
+	Member  string
 	Kind    string
 	Offset  int64
 	Logical uint64
 	Detail  string
 }
 
+// memberVerifyReport is the full store verification of one collection primary.
+type memberVerifyReport struct {
+	Collection string
+	File       string
+	Report     durable.VerifyReport
+}
+
+// unknownEntry is a directory entry that is not a collection primary, a
+// collection journal, or txn.vtm. It is listed, not treated as a violation.
+type unknownEntry struct {
+	Name string
+	Type string
+}
+
 type txnVerifyReport struct {
 	TxnLog    string
 	Decisions int
 	Journals  int
+	Members   []memberVerifyReport
+	Unknown   []unknownEntry
 	Findings  []txnVerifyFinding
 }
 
@@ -161,15 +185,37 @@ func runVerifyDatabase(dir string) int {
 		fmt.Fprintf(os.Stderr, "error verify=%q: %v\n", dir, err)
 		return 1
 	}
+	for _, member := range report.Members {
+		result := "ok"
+		if !member.Report.OK() {
+			result = "fail"
+		}
+		fmt.Printf(
+			"member collection=%q file=%s documents=%d index_check=%q row_terms=%d postings=%d findings=%d result=%s\n",
+			member.Collection, member.File, member.Report.Documents, member.Report.IndexCheck,
+			member.Report.IndexRowTerms, member.Report.IndexPostings, len(member.Report.Findings), result,
+		)
+	}
+	for _, entry := range report.Unknown {
+		fmt.Printf("unknown entry=%q type=%s\n", entry.Name, entry.Type)
+	}
 	for _, finding := range report.Findings {
+		if finding.Member != "" {
+			fmt.Printf(
+				"finding member=%q kind=%s offset=%d logical=%d detail=%q\n",
+				finding.Member, finding.Kind, finding.Offset, finding.Logical, finding.Detail,
+			)
+			continue
+		}
 		fmt.Printf(
 			"finding kind=%s offset=%d logical=%d detail=%q\n",
 			finding.Kind, finding.Offset, finding.Logical, finding.Detail,
 		)
 	}
 	fmt.Printf(
-		"summary txn_log=%s decisions=%d journals=%d findings=%d\n",
-		report.TxnLog, report.Decisions, report.Journals, len(report.Findings),
+		"summary txn_log=%s decisions=%d journals=%d members=%d unknown=%d findings=%d\n",
+		report.TxnLog, report.Decisions, report.Journals, len(report.Members),
+		len(report.Unknown), len(report.Findings),
 	)
 	if report.OK() {
 		fmt.Println("result ok")
@@ -191,12 +237,24 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 	var conditionals []conditionalRecord
 
 	for _, entry := range entries {
+		base := entry.Name()
 		if entry.IsDir() {
+			report.Unknown = append(report.Unknown, unknownEntry{Name: base, Type: "directory"})
 			continue
 		}
-		base := entry.Name()
 		path := filepath.Join(dir, base)
-		if _, ok := collectionname.Decode(base); ok {
+		if name, ok := collectionname.Decode(base); ok {
+			member, err := verifyFile(path)
+			if err != nil {
+				return report, err
+			}
+			report.Members = append(report.Members, memberVerifyReport{Collection: name, File: base, Report: member})
+			for _, finding := range member.Findings {
+				report.Findings = append(report.Findings, txnVerifyFinding{
+					Member: name, Kind: finding.Kind, Offset: int64(finding.Offset),
+					Logical: finding.LogicalID, Detail: finding.Detail,
+				})
+			}
 			id, err := readPrimaryIdentity(path)
 			if err != nil {
 				report.Findings = append(report.Findings, txnVerifyFinding{
@@ -220,7 +278,31 @@ func verifyDatabaseTxn(dir string) (txnVerifyReport, error) {
 			journals[id.JournalID] = id
 			report.Journals++
 			conditionals = append(conditionals, conds...)
+			continue
 		}
+		if base != txnMarkerFilename {
+			kind := "file"
+			if !entry.Type().IsRegular() {
+				kind = "other"
+			}
+			report.Unknown = append(report.Unknown, unknownEntry{Name: base, Type: kind})
+		}
+	}
+	// A clean close leaves no orphan journal: database open removes them. A
+	// journal whose primary is absent therefore names a collection the copy
+	// lost.
+	for _, journal := range journals {
+		if _, ok := primaries[journal.StoreID]; ok {
+			continue
+		}
+		name, _ := collectionname.DecodeJournal(filepath.Base(journal.Path))
+		report.Findings = append(report.Findings, txnVerifyFinding{
+			Kind: "missing_collection",
+			Detail: fmt.Sprintf(
+				"journal %s names collection %q (store %x) but its primary is absent",
+				filepath.Base(journal.Path), name, journal.StoreID,
+			),
+		})
 	}
 
 	markerPath := filepath.Join(dir, txnMarkerFilename)

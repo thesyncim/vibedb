@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -58,7 +59,7 @@ func backupTestGroup(value byte) raftmember.GroupKey {
 		ShardIncarnation: backupTest16(value), GroupID: backupTest16(value)}
 }
 func backupTestCut(group raftmember.GroupKey, value byte) clusterbackup.GroupCut {
-	return clusterbackup.GroupCut{Group: group, SourceMember: 1, SchemaGeneration: 2,
+	return clusterbackup.GroupCut{Group: group, SourceMember: 1, OwnershipEpoch: 1, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, SchemaGeneration: 2,
 		ReplicaSetVersion: 3, SnapshotIndex: 4, SnapshotTerm: 5, Lineage: backupTest32(value),
 		RelationManifestDigest: backupTest32(value + 1), ArtifactHash: backupTest32(value + 2),
 		ArtifactBytes: 4096, ArtifactManifestDigest: backupTest32(value + 3)}

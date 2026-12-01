@@ -27,8 +27,9 @@ evidence levels.
 ## Build and data compatibility
 
 - Reopen data only with the exact commit that wrote it. Rolling mixed-build
-  upgrades, downgrades, and cross-build restore are not qualified
-  end-to-end. `vibedb cluster version --check-peers` validates version
+  upgrades and downgrades are not qualified end-to-end, and RF3 restore
+  refuses a backup whose recorded wire or disk grammar differs from the
+  running build. `vibedb cluster version --check-peers` validates version
   strings you supply against this binary's window; it does not query running
   nodes.
 - Build identities require matching wire/disk grammar and symmetric capability

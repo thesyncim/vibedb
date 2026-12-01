@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -28,7 +29,7 @@ func backupGroup(value byte) raftmember.GroupKey {
 		TopologyRecoveryEpoch: 3, ShardIncarnation: filled16(value), GroupID: filled16(value)}
 }
 func backupCut(value byte) GroupCut {
-	return GroupCut{Group: backupGroup(value), SourceMember: 1, SchemaGeneration: 2,
+	return GroupCut{Group: backupGroup(value), SourceMember: 1, OwnershipEpoch: 1, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, SchemaGeneration: 2,
 		ReplicaSetVersion: 3, SnapshotIndex: uint64(10 + value), SnapshotTerm: 4,
 		Lineage: filled32(value), RelationManifestDigest: filled32(value + 10),
 		ArtifactHash: filled32(value + 20), ArtifactBytes: uint64(100 + value),
@@ -132,7 +133,7 @@ func TestGroupCutComesFromCompleteVerifierManifestNotLearnerDescriptor(t *testin
 			Binding: replicatedstate.Binding{ClusterID: replication.ID128(filled16(1)),
 				ClusterIncarnation: replication.ID128(filled16(2)), TopologyRecoveryEpoch: 3,
 				ShardIncarnation: replication.ID128(filled16(4)), GroupID: replication.ID128(filled16(5)),
-				SchemaGeneration: 6}, Applied: 7, LastTerm: 8, LastEntryDigest: filled32(9),
+				SchemaGeneration: 6, OwnershipEpoch: 1, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}, Applied: 7, LastTerm: 8, LastEntryDigest: filled32(9),
 			ReplicaSetVersion: 10}}
 	cut, err := GroupCutFromVerifiedArtifact(11, manifest, filled32(12), 4096)
 	if err != nil || cut.SnapshotIndex != 7 || cut.SchemaGeneration != 6 || cut.ArtifactBytes != 4096 {
@@ -154,7 +155,7 @@ func TestGroupCutAcceptsAuthenticatedSingletonWithoutBundleManifestDigest(t *tes
 			Binding: replicatedstate.Binding{ClusterID: replication.ID128(filled16(1)),
 				ClusterIncarnation: replication.ID128(filled16(2)), TopologyRecoveryEpoch: 3,
 				ShardIncarnation: replication.ID128(filled16(4)), GroupID: replication.ID128(filled16(5)),
-				SchemaGeneration: 6}, Applied: 7, LastTerm: 8, LastEntryDigest: filled32(9),
+				SchemaGeneration: 6, OwnershipEpoch: 1, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}}, Applied: 7, LastTerm: 8, LastEntryDigest: filled32(9),
 			ReplicaSetVersion: 10}}
 	cut, err := GroupCutFromVerifiedArtifact(11, manifest, filled32(12), 4096)
 	if err != nil || !cut.Valid() || cut.RelationManifestDigest != ([32]byte{}) {

@@ -17,7 +17,6 @@ type TargetSpec struct {
 	CatalogOrdinal      uint32
 	PolicyGeneration    uint64
 	TopologyEpoch       uint64
-	BuildGrammarDigest  [sha256.Size]byte
 	TargetPolicyDigest  [sha256.Size]byte
 	TargetCatalogDigest [sha256.Size]byte
 }
@@ -40,7 +39,7 @@ func sealFreshOperation(entropy io.Reader, permit clusterbackup.RestoreStagingPe
 		return Operation{}, err
 	}
 	return NewOperation(permit, certificate, spec.CatalogOrdinal, spec.PolicyGeneration,
-		spec.BuildGrammarDigest, spec.TargetPolicyDigest, spec.TargetCatalogDigest, targets)
+		spec.TargetPolicyDigest, spec.TargetCatalogDigest, targets)
 }
 
 // PlanFreshTargets mints identities before the caller constructs its fresh

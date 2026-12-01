@@ -19,7 +19,12 @@ clusters, see [RF3 backup and restore](backup-restore.md).
    ./bin/vibedb-verify verify "$backup_dir"
    ```
 
-3. Expect `summary txn_log=... findings=0` and `result ok` (exit 0). Record the
+3. Expect one `member collection=... result=ok` line per collection, no
+   `unknown entry=` line you did not put there, `summary ... findings=0`, and
+   `result ok` (exit 0). Directory verify runs the full store check, including
+   the exact-index cross-check, on every collection primary, checks
+   journal and `txn.vtm` pairing, and reports a collection whose journal or
+   transaction decisions remain but whose primary was not copied. Record the
    writer commit alongside the backup.
 
 ## Test a restore

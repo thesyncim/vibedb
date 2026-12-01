@@ -115,7 +115,7 @@ func TestBackupRepositoryCoordinatorCollectsCompleteLiveInventory(t *testing.T) 
 			Exporter: gatewayLiveExporter{payload: bytes.Repeat([]byte{byte(index + 1)}, 8192),
 				cut: backupTestCut(group, byte(index+11))}}
 	}
-	exported, certificate, err := coordinator.CollectLive(t.Context(), record, cut, sources)
+	exported, certificate, err := coordinator.CollectLive(t.Context(), record, cut, sources, func(context.Context, []clusterbackup.GroupCut) error { return nil })
 	if err != nil || exported.Cursor[0] != backupStageExported || len(certificate.Groups) != len(groups) ||
 		repository.Stats().Artifacts != len(groups) {
 		t.Fatalf("exported=%+v certificate=%+v stats=%+v err=%v",
