@@ -525,3 +525,55 @@ func startLiveRF3ShardGroup(
 	}
 	return g
 }
+
+// liveRF3MultiShardHarness is two live RF3 groups, "left" and "right", that
+// split one "messages" table, and the catalog that routes to them.
+type liveRF3MultiShardHarness struct {
+	left   *liveRF3ShardGroup
+	right  *liveRF3ShardGroup
+	holder *CatalogHolder
+}
+
+func newLiveRF3MultiShardHarness(t *testing.T) *liveRF3MultiShardHarness {
+	t.Helper()
+	tlsAuth := newGatewayTLSAuthority(t)
+	domain := rafttransport.TrustDomain{
+		ClusterID:          [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		ClusterIncarnation: [16]byte{21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36},
+	}
+	gatewayNode := rafttransport.NodeID{0x50}
+	userNode := rafttransport.NodeID{0x60}
+	boundary := distribution.KeyspacePoint{0x80}
+	leftRange := distribution.KeyRange{End: distribution.KeyspaceEnd{Point: boundary}}
+	rightRange := distribution.KeyRange{Start: boundary, End: distribution.KeyspaceEnd{Max: true}}
+	left := startLiveRF3ShardGroup(t, tlsAuth, domain, gatewayNode, userNode, "left", 1, leftRange, 0x10, 0x01)
+	right := startLiveRF3ShardGroup(t, tlsAuth, domain, gatewayNode, userNode, "right", 2, rightRange, 0x20, 0x02)
+	manifest, err := distribution.NewManifest("data", 17, []distribution.Shard{
+		{ID: "left", AllocationGeneration: 1, Epoch: 11,
+			Leaders: []distribution.EndpointID{"left-a", "left-b", "left-c"}, Range: leftRange},
+		{ID: "right", AllocationGeneration: 2, Epoch: 11,
+			Leaders: []distribution.EndpointID{"right-a", "right-b", "right-c"}, Range: rightRange},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := distribution.ClusterConfig{
+		Distributions: []distribution.DistributionSpec{{Name: "data", Arity: 1, MapperVersion: distribution.NativeMapperVersion}},
+		Placements:    []distribution.TablePlacement{{Table: "messages", Distribution: "data", Columns: []string{"/id"}}},
+		Manifests:     []*distribution.Manifest{manifest},
+	}
+	endpoints := map[distribution.EndpointID]string{
+		"left-a": "127.0.0.1:17001", "left-b": "127.0.0.1:17002", "left-c": "127.0.0.1:17003",
+		"left-native-a": left.rpcAddrs[0], "left-native-b": left.rpcAddrs[1], "left-native-c": left.rpcAddrs[2],
+		"left-control-a": "127.0.0.1:17201", "left-control-b": "127.0.0.1:17202", "left-control-c": "127.0.0.1:17203",
+		"right-a": "127.0.0.1:18001", "right-b": "127.0.0.1:18002", "right-c": "127.0.0.1:18003",
+		"right-native-a": right.rpcAddrs[0], "right-native-b": right.rpcAddrs[1], "right-native-c": right.rpcAddrs[2],
+		"right-control-a": "127.0.0.1:18201", "right-control-b": "127.0.0.1:18202", "right-control-c": "127.0.0.1:18203",
+	}
+	snapshot, err := NewSnapshotWithReplicatedTableMetadata(cfg, endpoints, 5, nil, nil,
+		[]ReplicatedShardDescriptor{left.descriptor, right.descriptor}, []ReplicatedTableProfile{left.profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &liveRF3MultiShardHarness{left: left, right: right, holder: NewCatalogHolder(snapshot)}
+}
