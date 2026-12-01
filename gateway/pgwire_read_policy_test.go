@@ -626,7 +626,7 @@ func TestPostgreSQLReadPolicyRefusesUnservableFollower(t *testing.T) {
 		}
 	}
 
-	// A backend whose every read runs in a distributed transaction snapshot
+	// A backend whose every read runs in an interactive transaction
 	// would never consult the profile, so follower would be silently ignored.
 	executor, _ = newSQLRF3TestExecutor(t)
 	backend = &PostgreSQLBackend{Executor: executor, Authorize: backend.Authorize,

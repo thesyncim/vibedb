@@ -79,9 +79,6 @@ type InteractiveCommitter struct {
 	// apply replaces the ledger path in package tests that run on an
 	// in-memory store. It is nil in every shipped composition.
 	apply func(context.Context, []ReplicatedTransactionTarget) error
-	// afterCreate is a test seam invoked after the ledger Create settles and
-	// before the request executes.
-	afterCreate func(DurableRequestLedgerKey)
 }
 
 // InteractiveReader is the read side of interactive transactions: the latest
@@ -339,9 +336,6 @@ func (c *InteractiveCommitter) commitOnce(
 	}
 	if begin.Created {
 		executor.observeMutationPressure(lease.snapshot, targets)
-	}
-	if c.afterCreate != nil {
-		c.afterCreate(key)
 	}
 	result, err := executor.finishTargets(ctx, request, begin)
 	switch {

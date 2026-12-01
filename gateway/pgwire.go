@@ -186,10 +186,10 @@ func (s *postgresSession) DirectAutocommit() bool {
 }
 
 // CopyRowLimit implements pgwire.BackendCopyRowLimit. An interactive
-// transaction commits at most replicatedstate.MaxDistinctMutations writes per
-// table per shard group; past that its COMMIT fails. Bounding a COPY by the
-// per-group cap keeps every load committable however its rows spread, so a
-// larger load is refused up front instead of failing at COMMIT.
+// transaction holds at most replicatedstate.MaxDistinctMutations keys per
+// table per shard group; past that its statement fails. Bounding a COPY by
+// the per-group cap keeps every load committable however its rows spread, so
+// a larger load is refused up front instead of partway through.
 func (s *postgresSession) CopyRowLimit() int {
 	if s.backend != nil && s.backend.DistributedTxn != nil {
 		return replicatedstate.MaxDistinctMutations
@@ -222,7 +222,7 @@ func (s *postgresSession) SetReadPolicy(policy pgwire.ReadPolicy) error {
 		return fmt.Errorf("%w: %s reads require an RF3 replicated transport", ErrReadPolicyUnsupported, read)
 	}
 	if s.backend.DistributedTxn != nil && s.backend.Write == nil {
-		return fmt.Errorf("%w: every read of this backend runs in a distributed transaction snapshot", ErrReadPolicyUnsupported)
+		return fmt.Errorf("%w: every read of this backend runs in an interactive transaction on the leader", ErrReadPolicyUnsupported)
 	}
 	s.readPolicy = read
 	return nil
@@ -916,9 +916,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		return nil
 	}
 	if p.explain && p.analyze && s.distTx != nil {
-		// EXPLAIN ANALYZE executes through the standalone distributed path, not
-		// at the transaction's read cut; inside a block it would measure a read
-		// of a different snapshot than the block's own statements see.
+		// EXPLAIN ANALYZE executes through the standalone distributed path,
+		// without the block's buffered writes; inside a block it would measure
+		// different rows than the block's own statements see.
 		return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
 			"EXPLAIN ANALYZE is not supported inside a transaction block on the cluster endpoint; run it as a standalone statement")
 	}

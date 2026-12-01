@@ -147,7 +147,7 @@ SELECT pg_stat_statements_reset();
   `BEGIN`…`COMMIT` stay on the leader. Any other value is `22023`; changing
   it inside a transaction block is `25001` (`RESET ALL` only when it would
   change the value); a backend that cannot serve replica reads (embedded,
-  single-copy, or distributed-snapshot reads) refuses `follower` and `stale`
+  single-copy, or one whose every read runs in an interactive transaction) refuses `follower` and `stale`
   with `0A000`. A `follower` read, or a `stale` read whose cut no replica has
   closed, needs a leader barrier; while its group has no reachable leader it
   fails with `XX000` (`gateway: replicated shard has no reachable leader`),

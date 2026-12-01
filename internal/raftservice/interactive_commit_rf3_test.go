@@ -303,6 +303,17 @@ func TestInteractiveCommitRF3IsolationAcrossGateways(t *testing.T) {
 	})
 
 	t.Run("SerializableReadOnlyCommitValidates", func(t *testing.T) {
+		unchanged := a.begin(t, ctx, driver.TxOptions{Isolation: driver.IsolationSerializable, ReadOnly: true})
+		_ = mustInteractiveRF3Read(t, ctx, unchanged, "orders_a", "acct")
+		_ = mustInteractiveRF3Read(t, ctx, unchanged, "orders_b", "acct")
+		before := len(a.client.proposalTrace())
+		if err := unchanged.Commit(ctx); err != nil {
+			t.Fatalf("check-only commit over unchanged reads: %v", err)
+		}
+		if len(a.client.proposalTrace()) == before {
+			t.Fatal("read-only SERIALIZABLE COMMIT submitted no request")
+		}
+
 		tx := a.begin(t, ctx, driver.TxOptions{Isolation: driver.IsolationSerializable, ReadOnly: true})
 		_ = mustInteractiveRF3Read(t, ctx, tx, "orders_a", "acct")
 		_, found, err := interactiveRF3Read(t, ctx, tx, "orders_b", "missing")
