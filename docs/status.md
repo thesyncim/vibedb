@@ -132,9 +132,8 @@ See [durability](durability.md) for per-platform sync barriers.
   statements outside transactions from a follower, linearizably and without a
   clock assumption (leader barrier plus applied floor;
   [reads](design/reads-and-time.md#linearizable-follower-reads)); it costs one
-  extra leader round trip without data, reads from the first reachable
-  non-leader replica in route order, and falls back to the leader when that
-  follower cannot serve. Bounded-staleness `ReadStale` reads need no leader
+  extra leader round trip without data, reads from the healthiest responsive
+  follower, and falls back to the leader when that follower cannot serve. Bounded-staleness `ReadStale` reads need no leader
   contact: `serve-rf3` and `serve-node` propagate quorum-proven closed
   timestamps over the peer stream
   ([reads](design/reads-and-time.md#bounded-staleness-follower-reads)). A
@@ -145,10 +144,15 @@ See [durability](durability.md) for per-platform sync barriers.
   writers, checks every stale result against a client-side freshness oracle,
   proves the serving path with the frontend's
   [replica-read counters](operations/observability.md#replica-read-serving),
-  and SIGSTOPs the node leading the table's group. While that node is frozen,
-  each replica read that probes it first waits one attempt timeout (default 5 s)
-  before a remaining replica serves; writes are unaffected. No follower
-  read is a snapshot at a chosen timestamp (`AS OF` is not supported).
+  and SIGSTOPs the node leading the table's group. Replica selection hedges a
+  slow probe ([replica selection](design/reads-and-time.md#replica-selection)),
+  so while that node is frozen reads that need no leader stay under 2 s. A
+  `stale` read whose cut no remaining replica has closed takes the
+  leader-barrier fallback; the first such barrier uses the frozen leader's
+  cached hint and waits one attempt timeout (default 5 s), even when a new
+  leader is elected sooner.
+  No follower read is a snapshot at a chosen timestamp (`AS OF` is not
+  supported).
 - **Random-key batches into 256-slot leaves:** Batch splits leave both
   halves room to grow only for compact primary leaves
   ([format](format.md#page-envelope-and-collection-graph)). Collections with

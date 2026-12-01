@@ -156,6 +156,7 @@ type ReplicatedExecutor struct {
 	attemptTimeout time.Duration
 	leaderHints    replicatedLeaderHintCache
 	readServing    replicatedReadServingCounters
+	replicaHealth  replicaHealthTable
 }
 
 // ReplicatedExecutorOptions bounds retry resources and the in-memory leader

@@ -54,8 +54,9 @@ that requested it.
   leader-only. Multi-group reads take one barrier per group and remain
   independent per-group cuts.
 - **Cost.** One barrier RPC, one or two follower probes, and the read, against
-  one RPC for a hinted leader read. The follower leg picks the first
-  non-leader in route order and does not spread load across followers.
+  one RPC for a hinted leader read. The follower leg picks the healthiest
+  responsive follower ([replica selection](#replica-selection)) and does not
+  spread load across followers.
 
 A PostgreSQL session selects it with `SET vibedb.read_policy = 'follower'`
 (default `strong`), applied only to the per-execute profile of that session's
@@ -107,10 +108,35 @@ closed timestamp from advancing; stale reads then all take the fallback.
 
 Each frontend counts how its `stale` and `follower` reads were served
 ([replica-read counters](../operations/observability.md#replica-read-serving)).
-Replica selection probes route members in order on every read and keeps no
-record of an unresponsive one, so while a replica is frozen a read that
-probes it first waits one attempt timeout (default 5 s) before another replica
-serves.
+
+## Replica selection
+
+A `stale` read and the follower leg of a `follower` read (or of a stale
+fallback) choose a replica by probing route members. The executor keeps, per
+(group, member), an EWMA of successful probe round trips and a count of
+consecutive probes that did not answer, in a fixed 4,096-slot lock-free table
+(a colliding member reads as cold).
+
+- **Order.** Members with no outstanding miss first, by lowest EWMA (cold
+  counts as zero), then the hinted leader (a follower is preferred), then
+  members whose last probe did not answer.
+- **Hedge.** If a probe has not answered within 3 × its member's EWMA
+  (at least 5 ms), the next candidate is probed concurrently; the first answer
+  wins and the loser is cancelled. At most one extra probe is in flight per
+  step. Once the leader has answered, a remaining follower probed alone is
+  waited for at most one hedge delay of the slower of the two before the
+  leader's answer is used. The attempt timeout only bounds failure.
+- **Recovery.** A member that did not answer stays last until it answers a
+  probe, which clears its miss count; no timer restores it. It is still
+  probed when it is the last candidate left.
+- **Admission is unchanged.** The selected replica still admits the read only
+  at a closed timestamp at or past the cut, or at the barrier's applied floor;
+  a hedge never relaxes either.
+
+Leader discovery for barriers and writes is separate: it starts from the
+cached leader hint, so while the hinted leader is frozen the first request
+that uses the hint waits one attempt timeout before the hint is dropped, even
+when the remaining replicas have already elected a new leader.
 
 ## Read authority
 

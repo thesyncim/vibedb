@@ -223,8 +223,9 @@ bytes. Child roots follow the shard's rule,
   `vibedb_hot_shard_unsplittable_windows_total` export it, and a move is
   nominated only at power-of-two streak lengths. Reads of a hot key can be
   moved off the leader with `SET vibedb.read_policy = 'follower'` or
-  `'stale'`; both prefer the first reachable follower in route order and do
-  not spread load across followers.
+  `'stale'`; both prefer the healthiest responsive follower
+  ([replica selection](reads-and-time.md#replica-selection)) and do not
+  spread load across followers.
 - Dynamic pressure sampling applies only to the shared node-log lane, which
   `vibedb cluster dev` always uses; per-group WAL processes use static rates.
 - The controller-driven replica-replacement process gate is Linux-only (skips
