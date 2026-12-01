@@ -104,7 +104,7 @@ func interactiveLoadKey(id string) string { return "@" + id + "\x00\x00" }
 
 func runInteractiveCommitRF3Load(t *testing.T, lanes int, faults bool) {
 	ctx, a, b, cluster := newInteractiveRF3Pair(t)
-	quiesce, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Minute)
+	quiesce, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Minute)
 	defer cancel()
 	identities := make([]gateway.InteractiveCommitLaneIdentity, lanes)
 	for slot := range identities {
@@ -302,7 +302,9 @@ func runInteractiveCommitRF3Load(t *testing.T, lanes int, faults bool) {
 // open request.
 func interactiveLoadQuiesce(t *testing.T, ctx context.Context, g *interactiveRF3Gateway) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Minute)
+	// One recovery pass drives open requests one at a time; under -race a
+	// load iteration leaves twenty and each can take tens of seconds.
+	deadline := time.Now().Add(20 * time.Minute)
 	for {
 		open, err := interactiveLoadOpenRequests(ctx, g)
 		if err == nil && open == 0 {
