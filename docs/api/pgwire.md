@@ -72,9 +72,10 @@ SELECT pg_stat_statements_reset();
 - **Cluster endpoint (RF3 gateway backend):** A standalone write is one
   durable statement: `INSERT VALUES`, branch-aware primary-key
   `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and exact-PK or
-  non-PK `UPDATE`/`DELETE` with CAS fencing. A standalone write with
-  `RETURNING` (not with `ON CONFLICT`) runs in its own interactive
-  transaction and returns every written row.
+  non-PK `UPDATE`/`DELETE` with CAS fencing. `RETURNING` (not with
+  `ON CONFLICT`) returns every written row; a standalone `INSERT ... VALUES`
+  or exact-PK `UPDATE` with `RETURNING` runs in its own interactive
+  transaction, because the durable direct path does not carry its rows.
   With the replicated catalog, `BEGIN`…`COMMIT` (with `SAVEPOINT`,
   `ROLLBACK TO`, `RELEASE`) runs as an interactive multi-shard transaction
   (`internal/distributedtxn`). Inside it, the block stages `INSERT VALUES`
@@ -86,17 +87,16 @@ SELECT pg_stat_statements_reset();
   block ever commits on its own. A block commits at most 64 written rows per
   table per shard group (`replicatedstate.MaxDistinctMutations`); past that,
   `COMMIT` fails with `40001`. `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY
-  SHARE` takes no lock: it is admitted only in a SERIALIZABLE block (the
-  default, and what `READ COMMITTED` runs as), whose writing `COMMIT` fails
-  with `40001` if another transaction committed a write to any row the block
-  read after its read cut. Standalone, under `REPEATABLE READ`, or with
-  `NOWAIT`/`SKIP LOCKED` it is `0A000`. `COPY ... FROM STDIN` is one atomic
+  SHARE` (with or without `NOWAIT`/`SKIP LOCKED`) is `0A000`, standalone and
+  inside a block: the cluster takes no row locks, and a standalone write to a
+  row a block read does not stop that block from committing. `COPY ... FROM STDIN` is one atomic
   transaction of at most 64 rows; a larger load is `54000` with nothing
   written. A gateway without the replicated catalog rejects explicit
   multi-statement write transactions and `COPY FROM`.
 - **Cluster DDL:** `CREATE TABLE` with exactly one single-column
   `PRIMARY KEY` and column types with optional `NOT NULL`; `ALTER TABLE ...
-  ADD COLUMN` of a nullable, unconstrained column; `CREATE INDEX` (not
+  ADD COLUMN` of a nullable, unconstrained column (an existing column is
+  `42701`); `CREATE INDEX` (not
   `UNIQUE`); `DROP INDEX`; `DROP TABLE`; `TRUNCATE`; `CREATE TABLE ... AS
   SELECT`; views. Refused with `0A000`: `DEFAULT`, `CHECK`, `UNIQUE`,
   `REFERENCES`/`FOREIGN KEY`, `SERIAL`, `GENERATED ... AS IDENTITY`,
@@ -111,7 +111,7 @@ SELECT pg_stat_statements_reset();
   `stale` serves them as
   [bounded-staleness reads](../design/reads-and-time.md#bounded-staleness-follower-reads)
   at a cut of now − `vibedb.read_staleness`. Under either, writes, DDL, the
-  reads a write issues, locking `SELECT`s, and every statement inside
+  reads a write issues, and every statement inside
   `BEGIN`…`COMMIT` stay on the leader. Any other value is `22023`; changing
   it inside a transaction block is `25001` (`RESET ALL` only when it would
   change the value); a backend that cannot serve replica reads (embedded,

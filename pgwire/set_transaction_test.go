@@ -31,6 +31,19 @@ func TestSetTransactionModesMatchBegin(t *testing.T) {
 	expectError(t, c.query(`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`), sqlstateActiveSQLTransaction)
 	execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
 
+	// An extended-protocol statement uses the block too: SET TRANSACTION
+	// after it is refused and must not restart the block under it.
+	execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
+	c.send(msgParse, parseMsg("del", `DELETE FROM users WHERE id = $1`))
+	c.send(msgBind, bindMsg("", "del", nil, [][]byte{[]byte("1")}, nil))
+	c.send(msgExecute, executeMsg("", 0))
+	c.send(msgSync, nil)
+	if got := commandTagOf(t, c.until(msgReadyForQuery)); got != "DELETE 1" {
+		t.Fatalf("extended DELETE tag = %q", got)
+	}
+	expectError(t, c.query(`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`), sqlstateActiveSQLTransaction)
+	execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
+
 	for _, refused := range []string{
 		`SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED`,
 		`SET TRANSACTION DEFERRABLE`,

@@ -843,38 +843,19 @@ func (p *postgresStatement) Close() error {
 	delete(p.session.statements, p)
 	return nil
 }
-// lockingReadError admits SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY
-// SHARE only where the cluster gives the guarantee the clause asks for. No row
-// lock is taken. Inside a SERIALIZABLE interactive transaction (the default,
-// and what READ COMMITTED runs as) every row the SELECT reads enters the
-// transaction's read set, and a COMMIT that writes succeeds only if no other
-// transaction committed a write to any of those rows after this transaction's
-// read cut; otherwise COMMIT fails with 40001. A transaction that writes
-// nothing commits at its read cut, where the rows it read were current. That is the outcome a held row lock
-// protects, reached optimistically: a concurrent writer is never blocked, and
-// this transaction aborts instead. REPEATABLE READ (snapshot isolation) does
-// not validate reads, a standalone SELECT has no transaction to validate, and
-// SKIP LOCKED and NOWAIT describe lock waits that do not exist, so all of
-// those are refused by name.
+// lockingReadError refuses SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY
+// SHARE, with or without SKIP LOCKED or NOWAIT, by name. The cluster takes no
+// row locks, and no commit path proves the guarantee a lock gives: a block
+// that read a row FOR UPDATE commits its own writes even after a standalone
+// write to that row has committed, because the standalone durable path does
+// not pass through the interactive transaction's read validation. Running
+// the clause as a plain read would lock nothing while claiming to.
 func (p *postgresStatement) lockingReadError() error {
 	if p.tree == nil || p.tree.LockMode == sqlast.RowLockNone {
 		return nil
 	}
-	text := p.compiled.SQL()
-	if p.tree.SkipLocked || p.tree.NoWait {
-		return sqlast.NewFeatureNotSupportedError(text, 0,
-			"SKIP LOCKED and NOWAIT are not supported on the cluster endpoint: it takes no row locks, so there is no lock wait to skip or refuse")
-	}
-	dtx := p.session.distTx
-	if dtx == nil {
-		return sqlast.NewFeatureNotSupportedError(text, 0,
-			"SELECT ... FOR UPDATE/SHARE on the cluster endpoint requires an explicit SERIALIZABLE or READ COMMITTED transaction block, whose commit validates the rows read")
-	}
-	if dtx.txn.Isolation() != distributedtxn.IsolationSerializable {
-		return sqlast.NewFeatureNotSupportedError(text, 0,
-			"SELECT ... FOR UPDATE/SHARE is not supported in a REPEATABLE READ transaction on the cluster endpoint: snapshot isolation does not validate the rows read; use SERIALIZABLE or READ COMMITTED")
-	}
-	return nil
+	return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
+		"SELECT ... FOR UPDATE/SHARE is not supported on the cluster endpoint: it takes no row locks, and a concurrent write to the rows read would not stop the transaction from committing")
 }
 
 func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {

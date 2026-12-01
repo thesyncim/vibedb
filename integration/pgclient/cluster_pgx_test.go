@@ -27,9 +27,11 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	if os.Getenv("VIBEDB_TEST_CLUSTER_PGX") != "1" {
 		t.Skip("set VIBEDB_TEST_CLUSTER_PGX=1 to start a development cluster and run pgx against it")
 	}
+	dsn, log := startDevCluster(t)
+	// The statement budget starts once the commands are built and the
+	// cluster is ready.
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	dsn, log := startDevCluster(t, ctx)
 
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
@@ -61,6 +63,14 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		expectCode(t, refused, "0A000", err)
 	}
 	mustExec(t, ctx, conn, `ALTER TABLE accounts ADD COLUMN region TEXT`)
+	_, err = conn.Exec(ctx, `ALTER TABLE accounts ADD COLUMN region TEXT`)
+	expectCode(t, "duplicate ADD COLUMN", "42701", err)
+	mustExec(t, ctx, conn, `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS region TEXT`)
+	// The declarations rewritten by ADD COLUMN keep NOT NULL: a row without
+	// owner is still refused (reported as 40001; see expectCode below).
+	_, err = conn.Exec(ctx, `INSERT INTO accounts (id, balance) VALUES ($1, $2)`, "no-owner", int64(1))
+	expectCode(t, "NOT NULL after ADD COLUMN", "40001", err)
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts`, 0)
 
 	// Extended protocol, prepared statements, typed parameters.
 	if _, err := conn.Prepare(ctx, "insert_account", `INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)`); err != nil {
@@ -98,6 +108,17 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		t.Fatalf("DELETE ... RETURNING = %q, %v; want carol", owner, err)
 	}
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts`, 2)
+	scanned, err := conn.Query(ctx, `UPDATE accounts SET balance = balance + 0 WHERE balance > $1 RETURNING id`, int64(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updated int
+	for scanned.Next() {
+		updated++
+	}
+	if scanned.Close(); scanned.Err() != nil || updated != 2 {
+		t.Fatalf("non-key UPDATE ... RETURNING rows = %d, %v; want 2", updated, scanned.Err())
+	}
 
 	// 23505: a duplicate primary key inside a block. A standalone write that
 	// the shard refuses (duplicate key, NOT NULL, column type) is reported as
@@ -180,9 +201,19 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	}
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger`, 1)
 
-	// FOR UPDATE outside a block locks nothing, so it is refused.
+	// The cluster takes no row locks, so FOR UPDATE is refused, standalone
+	// and inside a block.
 	_, err = conn.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0")
 	expectCode(t, "standalone FOR UPDATE", "0A000", err)
+	tx, err = conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.Exec(ctx, `SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, "acct-0")
+	expectCode(t, "FOR UPDATE inside BEGIN", "0A000", err)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	// COPY FROM is atomic: a failing row commits nothing, and a load past the
 	// transaction bound is refused with 54000 before anything is written.
@@ -267,8 +298,10 @@ func (l *processLog) String() string {
 
 // startDevCluster builds the cluster commands from this repository and runs
 // `vibedb cluster dev` with a PostgreSQL listener, returning a pgx DSN.
-func startDevCluster(t *testing.T, ctx context.Context) (string, *processLog) {
+func startDevCluster(t *testing.T) (string, *processLog) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 	// The cluster keeps Unix sockets under its root; keep the path short.
 	root, err := os.MkdirTemp("/tmp", "vdb-pgx-")
 	if err != nil {

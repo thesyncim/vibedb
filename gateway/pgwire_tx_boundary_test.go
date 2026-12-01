@@ -41,16 +41,13 @@ func newTxBoundaryServer(t *testing.T) (*distributedPGWireTestHarness, *pgwire.S
 	return h, server, &writes
 }
 
-// The cluster takes no row locks. A locking SELECT is admitted only inside a
-// SERIALIZABLE (or READ COMMITTED) block, whose commit validates every row it
-// read; every other placement is refused by name rather than run as a plain
-// read that locks nothing.
-func TestPGWireLockingSelectGuaranteeOrRefusal(t *testing.T) {
-	h := newDistributedPGWireTestHarness(t)
-	client := openSQLDiagnosticWireSession(t, h.server)
-	other := openSQLDiagnosticWireSession(t, h.server)
-	wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 1)`, h.leftKey)), 'I')
-
+// The cluster takes no row locks, and a standalone write to a row a block
+// read does not stop that block from committing, so a locking SELECT is
+// refused by name everywhere rather than run as a plain read that locks
+// nothing. Inside a block the refusal fails the block.
+func TestPGWireLockingSelectIsRefused(t *testing.T) {
+	h, server, _ := newTxBoundaryServer(t)
+	client := openSQLDiagnosticWireSession(t, server)
 	refused := func(t *testing.T, sql string, status byte) {
 		t.Helper()
 		msgs := client.query(t, sql)
@@ -61,36 +58,22 @@ func TestPGWireLockingSelectGuaranteeOrRefusal(t *testing.T) {
 			t.Fatalf("%s: ReadyForQuery %q, want %q", sql, got, status)
 		}
 	}
-	lock := fmt.Sprintf(`SELECT id, n FROM messages WHERE id = '%s' FOR UPDATE`, h.leftKey)
-	refused(t, lock, 'I')
-	wireRequireOK(t, client.query(t, `BEGIN ISOLATION LEVEL REPEATABLE READ`), 'T')
-	refused(t, lock, 'E')
-	wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
-	for _, wait := range []string{" SKIP LOCKED", " NOWAIT"} {
-		wireRequireOK(t, client.query(t, `BEGIN`), 'T')
-		refused(t, lock+wait, 'E')
-		wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
-	}
-
-	// Admitted: a concurrent committed write to a row this block read with FOR
-	// UPDATE makes this block's writing COMMIT fail with 40001.
-	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
-	if rows := wireRows(t, client.query(t, lock)); len(rows) != 1 {
-		t.Fatalf("FOR UPDATE rows = %v", rows)
-	}
-	wireRequireOK(t, other.query(t, fmt.Sprintf(`UPDATE messages SET n = 2 WHERE id = '%s'`, h.leftKey)), 'I')
-	wireRequireOK(t, client.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 3)`, h.rightKey)), 'T')
-	if got := wireErrorSQLState(t, client.query(t, `COMMIT`)); got != "40001" {
-		t.Fatalf("COMMIT after a concurrent write to a FOR UPDATE row: SQLSTATE %s, want 40001", got)
-	}
-	if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
-		t.Fatal("aborted COMMIT left intents behind")
+	base := fmt.Sprintf(`SELECT id, n FROM messages WHERE id = '%s'`, h.leftKey)
+	for _, clause := range []string{" FOR UPDATE", " FOR NO KEY UPDATE", " FOR SHARE", " FOR KEY SHARE", " FOR UPDATE SKIP LOCKED", " FOR UPDATE NOWAIT"} {
+		refused(t, base+clause, 'I')
+		for _, begin := range []string{`BEGIN`, `BEGIN ISOLATION LEVEL SERIALIZABLE`, `BEGIN ISOLATION LEVEL REPEATABLE READ`} {
+			wireRequireOK(t, client.query(t, begin), 'T')
+			refused(t, base+clause, 'E')
+			wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
+		}
 	}
 }
 
-// A standalone INSERT/UPDATE/DELETE ... RETURNING on the cluster runs in its
-// own interactive transaction, which carries every written document; the
-// durable autocommit path committed the row but returned none of them.
+// A standalone INSERT ... VALUES or primary-key UPDATE with RETURNING on the
+// cluster runs in its own interactive transaction, which carries every
+// written document; the durable direct path committed the row but returned
+// none of them. Other RETURNING shapes stay on the durable path, which
+// returns their rows (covered against a real cluster by the pgx test).
 func TestPGWireClusterStandaloneReturningReturnsTheWrittenRows(t *testing.T) {
 	h, server, writes := newTxBoundaryServer(t)
 	client := openSQLDiagnosticWireSession(t, server)
@@ -102,10 +85,6 @@ func TestPGWireClusterStandaloneReturningReturnsTheWrittenRows(t *testing.T) {
 	rows = wireRows(t, client.query(t, fmt.Sprintf(`UPDATE messages SET n = n + 10 WHERE id = '%s' RETURNING n`, h.leftKey)))
 	if len(rows) != 1 || rows[0][0] != "11" {
 		t.Fatalf("UPDATE ... RETURNING rows = %v, want [[11]]", rows)
-	}
-	rows = wireRows(t, client.query(t, fmt.Sprintf(`DELETE FROM messages WHERE id = '%s' RETURNING n`, h.rightKey)))
-	if len(rows) != 1 || rows[0][0] != "2" {
-		t.Fatalf("DELETE ... RETURNING rows = %v, want [[2]]", rows)
 	}
 	if got := writes.Load(); got != 0 {
 		t.Fatalf("RETURNING statements reached the autocommit write path %d times", got)

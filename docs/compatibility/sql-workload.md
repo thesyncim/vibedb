@@ -50,7 +50,7 @@ endpoint's narrower surface is in [PostgreSQL wire](../api/pgwire.md).
 | --- | --- | --- |
 | `non_primary_key_conflict_target` | `ON CONFLICT` on columns other than the declared primary key (a secondary unique key) | Unique-index conflict arbitration in embedded and RF3 upsert paths |
 | `database_sql_copy` | `COPY` through `database/sql` | `database/sql` has no copy channel; `pgwire` implements `COPY ... FROM STDIN / TO STDOUT`, and file-path `COPY` is refused everywhere |
-| Cluster row locking | `FOR UPDATE` takes no lock on the cluster endpoint | Admitted only in a SERIALIZABLE block, whose commit validates the rows read; `NOWAIT` and `SKIP LOCKED` are refused there |
+| Cluster row locking | `FOR UPDATE`/`FOR SHARE` on the cluster endpoint | Refused with `0A000`: the cluster takes no row locks and no commit path validates a locked row against standalone writes |
 | Procedural & collations | Stored procedures, triggers, collations | Procedural runtime, trigger execution, locale collations |
 | Excluded | PostgreSQL FTS (`tsvector`/`tsquery`) | VibeDB uses its own `USING tin` / `==>` / `SCORE()` surface ([search](../api/search.md)) |
 

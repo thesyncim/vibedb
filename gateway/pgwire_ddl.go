@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -106,6 +107,32 @@ func clusterColumnRefusal(text string, column *sqlast.ColumnDef, added bool) err
 	return nil
 }
 
+// rejectExistingColumn answers ADD COLUMN of a declared column with 42701
+// before the schema rollout, which would otherwise fail it as an internal
+// rollout conflict. IF NOT EXISTS stays a no-op handled by the rollout.
+func (s *postgresSession) rejectExistingColumn(statement *sqlast.Statement) error {
+	if statement == nil || statement.Kind != sqlast.KindAlterTable || statement.AlterTable == nil ||
+		statement.AlterTable.Action != sqlast.AlterAddColumn || statement.AlterTable.IfNotExists ||
+		statement.AlterTable.Column.Path == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
+		return nil
+	}
+	snapshot := s.backend.Executor.catalog.Current()
+	if snapshot == nil {
+		return nil
+	}
+	info, ok := snapshot.declaredTableInfo(statement.AlterTable.Table)
+	if !ok {
+		return nil
+	}
+	path := string(statement.AlterTable.Column.Path.AppendPointer(nil))
+	for _, column := range info.Columns {
+		if column.Path == path {
+			return fmt.Errorf("%w: %q", driver.ErrColumnExists, statement.AlterTable.Column.Path.Spec())
+		}
+	}
+	return nil
+}
+
 type postgresDDLStatement struct{ postgresWriteStatement }
 
 func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgwire.BackendStatement, error) {
@@ -116,6 +143,9 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 		return nil, err
 	}
 	if err := ValidateClusterDDL(text, parsed); err != nil {
+		return nil, err
+	}
+	if err := s.rejectExistingColumn(parsed); err != nil {
 		return nil, err
 	}
 	isViewDDL := parsed.Kind == sqlast.KindCreateView || parsed.Kind == sqlast.KindDropView

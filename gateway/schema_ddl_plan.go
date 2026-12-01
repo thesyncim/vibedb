@@ -478,10 +478,11 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 	if statement.Kind != sqlast.KindAlterTable {
 		return declarations, false, nil
 	}
-	// The declaration is re-rendered below with only path, type, NOT NULL and
-	// PRIMARY KEY. ValidateClusterDDL admits nothing else into a cluster
-	// declaration, so the rendering is lossless; it also refuses every ALTER
-	// action other than ADD COLUMN, which this function would misread as one.
+	// The declaration is re-rendered below with only path, type (NUMERIC
+	// exactness included), NOT NULL and PRIMARY KEY. ValidateClusterDDL keeps
+	// any other column attribute out of a declaration created through SQL, and
+	// it refuses every ALTER action other than ADD COLUMN, which this function
+	// would misread as one.
 	if err := ValidateClusterDDL(text, statement); err != nil {
 		return nil, false, err
 	}

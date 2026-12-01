@@ -16,6 +16,7 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (p *postgresStatement) Exec(context.Context, []any) (driver.Result, error) {
@@ -553,13 +554,14 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
 		return p.execDistributedWrite(ctx, args)
 	}
-	// A standalone RETURNING statement runs in its own interactive
-	// transaction, which stages the complete new or old document of every
-	// row it writes. The durable autocommit path commits the write but its
-	// direct recipe carries no complete RETURNING documents, so it answered
-	// INSERT ... RETURNING with no rows and UPDATE ... RETURNING with an
-	// error after committing.
-	if p.returning != nil && s.state == driver.SessionIdle && s.backend != nil && s.backend.DistributedTxn != nil {
+	// The durable autocommit path commits INSERT ... VALUES and exact
+	// primary-key UPDATE through a direct recipe that carries no RETURNING
+	// documents, so it answered both with no rows after committing. Those two
+	// shapes run in their own interactive transaction, which stages and
+	// returns the complete written document; every other RETURNING shape
+	// returns its rows through the durable path.
+	if p.returning != nil && s.state == driver.SessionIdle && s.backend != nil &&
+		s.backend.DistributedTxn != nil && p.directReturningLosesRows() {
 		return p.execDistributedWrite(ctx, args)
 	}
 	if s.state == driver.SessionInTransaction {
@@ -587,6 +589,35 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
 	return p.execAutoCommitWrite(ctx, args)
+}
+
+// directReturningLosesRows reports a RETURNING statement the durable direct
+// path would commit without returning its rows: INSERT ... VALUES, and UPDATE
+// whose condition is one exact primary-key equality.
+func (p *postgresWriteStatement) directReturningLosesRows() bool {
+	statement, err := sqlast.ParseStatement(p.text)
+	if err != nil {
+		return false
+	}
+	switch statement.Kind {
+	case sqlast.KindInsert:
+		return statement.Insert != nil && statement.Insert.Source == nil
+	case sqlast.KindUpdate:
+		if statement.Update == nil {
+			return false
+		}
+		snapshot := p.session.backend.Executor.catalog.Current()
+		if snapshot == nil {
+			return false
+		}
+		entry, ok := snapshot.replicatedTableAtBytes(byteview.Bytes(statement.Update.Table))
+		if !ok {
+			return false
+		}
+		profile, ok := snapshot.replicatedTableProfileAt(entry)
+		return ok && replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKey)
+	}
+	return false
 }
 
 func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (*Result, error) {
