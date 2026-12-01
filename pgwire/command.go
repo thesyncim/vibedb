@@ -233,7 +233,7 @@ func parseTransactionCommandCancelable(
 	leading := s.word()
 	switch kind {
 	case kindBegin:
-		mode.isolation = sqldriver.IsolationReadCommitted
+		// IsolationDefault leaves the level to default_transaction_isolation.
 		if strings.EqualFold(leading, "START") {
 			if !strings.EqualFold(s.word(), "TRANSACTION") {
 				return transactionMode{}, newError(sqlstateSyntaxError,
@@ -243,63 +243,10 @@ func parseTransactionCommandCancelable(
 			strings.EqualFold(next, "TRANSACTION") {
 			s.word()
 		}
-		seenAccess := false
-		seenIsolation := false
-		afterComma := false
-		for {
-			next := s.peekWord()
-			switch {
-			case next == "":
-				if afterComma || !s.atEnd() {
-					return transactionMode{}, newError(sqlstateSyntaxError,
-						"malformed BEGIN transaction mode")
-				}
-				return mode, nil
-			case strings.EqualFold(next, "READ"):
-				s.word()
-				access := s.word()
-				if seenAccess || (!strings.EqualFold(access, "ONLY") &&
-					!strings.EqualFold(access, "WRITE")) {
-					return transactionMode{}, newError(sqlstateSyntaxError,
-						"READ must be followed once by ONLY or WRITE")
-				}
-				seenAccess = true
-				mode.readOnly = strings.EqualFold(access, "ONLY")
-				afterComma = s.symbol(',')
-			case strings.EqualFold(next, "ISOLATION"):
-				s.word()
-				if seenIsolation || !strings.EqualFold(s.word(), "LEVEL") {
-					return transactionMode{}, newError(sqlstateSyntaxError,
-						"ISOLATION must be followed once by LEVEL and an isolation mode")
-				}
-				switch level := s.word(); {
-				case strings.EqualFold(level, "READ"):
-					if !strings.EqualFold(s.word(), "COMMITTED") {
-						return transactionMode{}, newError(sqlstateFeatureNotSupported,
-							"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
-					}
-					mode.isolation = sqldriver.IsolationReadCommitted
-				case strings.EqualFold(level, "REPEATABLE"):
-					if !strings.EqualFold(s.word(), "READ") {
-						return transactionMode{}, newError(sqlstateSyntaxError,
-							"REPEATABLE must be followed by READ")
-					}
-					mode.isolation = sqldriver.IsolationRepeatableRead
-				case strings.EqualFold(level, "SERIALIZABLE"):
-					mode.isolation = sqldriver.IsolationSerializable
-				default:
-					return transactionMode{}, newError(sqlstateFeatureNotSupported,
-						"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
-				}
-				seenIsolation = true
-				afterComma = s.symbol(',')
-			default:
-				return transactionMode{}, newError(sqlstateFeatureNotSupported,
-					"unsupported transaction mode").
-					withHint("supported access modes are READ ONLY and READ WRITE; " +
-						"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
-			}
+		if _, _, err := parseTransactionModes(&s, &mode, "BEGIN"); err != nil {
+			return transactionMode{}, err
 		}
+		return mode, nil
 	case kindCommit:
 		if next := s.peekWord(); strings.EqualFold(next, "WORK") ||
 			strings.EqualFold(next, "TRANSACTION") {
@@ -321,6 +268,69 @@ func parseTransactionCommandCancelable(
 			"chained transactions and additional transaction modes are not supported")
 	}
 	return mode, nil
+}
+
+// parseTransactionModes reads the transaction_mode list shared by BEGIN,
+// SET TRANSACTION, and SET SESSION CHARACTERISTICS AS TRANSACTION through the
+// end of the statement. It reports which modes were named, so a SET can change
+// only those. The accepted modes are exactly BEGIN's: every statement that
+// sets a transaction mode admits the same set.
+func parseTransactionModes(s *scanner, mode *transactionMode, statement string) (seenIsolation, seenAccess bool, err error) {
+	afterComma := false
+	for {
+		next := s.peekWord()
+		switch {
+		case next == "":
+			if afterComma || !s.atEnd() {
+				return false, false, newError(sqlstateSyntaxError,
+					"malformed "+statement+" transaction mode")
+			}
+			return seenIsolation, seenAccess, nil
+		case strings.EqualFold(next, "READ"):
+			s.word()
+			access := s.word()
+			if seenAccess || (!strings.EqualFold(access, "ONLY") &&
+				!strings.EqualFold(access, "WRITE")) {
+				return false, false, newError(sqlstateSyntaxError,
+					"READ must be followed once by ONLY or WRITE")
+			}
+			seenAccess = true
+			mode.readOnly = strings.EqualFold(access, "ONLY")
+			afterComma = s.symbol(',')
+		case strings.EqualFold(next, "ISOLATION"):
+			s.word()
+			if seenIsolation || !strings.EqualFold(s.word(), "LEVEL") {
+				return false, false, newError(sqlstateSyntaxError,
+					"ISOLATION must be followed once by LEVEL and an isolation mode")
+			}
+			switch level := s.word(); {
+			case strings.EqualFold(level, "READ"):
+				if !strings.EqualFold(s.word(), "COMMITTED") {
+					return false, false, newError(sqlstateFeatureNotSupported,
+						"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+				}
+				mode.isolation = sqldriver.IsolationReadCommitted
+			case strings.EqualFold(level, "REPEATABLE"):
+				if !strings.EqualFold(s.word(), "READ") {
+					return false, false, newError(sqlstateSyntaxError,
+						"REPEATABLE must be followed by READ")
+				}
+				mode.isolation = sqldriver.IsolationRepeatableRead
+			case strings.EqualFold(level, "SERIALIZABLE"):
+				mode.isolation = sqldriver.IsolationSerializable
+			default:
+				return false, false, newError(sqlstateFeatureNotSupported,
+					"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+			}
+			seenIsolation = true
+			afterComma = s.symbol(',')
+		default:
+			return false, false, newError(sqlstateFeatureNotSupported,
+				"unsupported transaction mode").
+				withHint("supported access modes are READ ONLY and READ WRITE; " +
+					"supported isolation levels are READ COMMITTED, REPEATABLE READ, and SERIALIZABLE")
+		}
+	}
 }
 
 // parseSavepointCommandCancelable admits SAVEPOINT, RELEASE [SAVEPOINT], and
@@ -1141,7 +1151,7 @@ func requireReadStaleness(v string) error {
 // refusalHints gives a longer answer for the parameters clients most often try
 // to set and this server refuses.
 var refusalHints = map[string]string{
-	"transaction_isolation": "choose READ COMMITTED, REPEATABLE READ, or SERIALIZABLE explicitly on BEGIN",
+	"transaction_isolation": "use BEGIN ISOLATION LEVEL ..., SET TRANSACTION ISOLATION LEVEL ... before the block's first statement, or SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...",
 	"role":                  "there is no role system",
 	"session_authorization": "there is no role system",
 }
@@ -1253,6 +1263,44 @@ type setCommand struct {
 	reset bool
 	// all marks RESET ALL.
 	all bool
+	// transaction is set for SET TRANSACTION and SET SESSION CHARACTERISTICS
+	// AS TRANSACTION, which name transaction modes rather than a parameter.
+	transaction *setTransaction
+}
+
+// setTransaction is one SET TRANSACTION (session false) or SET SESSION
+// CHARACTERISTICS AS TRANSACTION (session true). Only the modes it names
+// change; isolation and access record which ones those are.
+type setTransaction struct {
+	mode      transactionMode
+	isolation bool
+	access    bool
+	session   bool
+}
+
+// parseSetTransactionModes reads the mode list after SET TRANSACTION or SET
+// SESSION CHARACTERISTICS AS TRANSACTION with BEGIN's grammar, so SET admits
+// exactly the modes BEGIN admits. SET TRANSACTION SNAPSHOT names a snapshot
+// export this server does not have.
+func parseSetTransactionModes(s *scanner, session bool) (setCommand, error) {
+	if strings.EqualFold(s.peekWord(), "SNAPSHOT") {
+		return setCommand{}, newError(sqlstateFeatureNotSupported,
+			"SET TRANSACTION SNAPSHOT is not supported: there are no exported snapshots")
+	}
+	cmd := &setTransaction{session: session}
+	statement := "SET TRANSACTION"
+	if session {
+		statement = "SET SESSION CHARACTERISTICS"
+	}
+	isolation, access, err := parseTransactionModes(s, &cmd.mode, statement)
+	if err != nil {
+		return setCommand{}, err
+	}
+	if !isolation && !access {
+		return setCommand{}, newError(sqlstateSyntaxError, statement+" requires a transaction mode")
+	}
+	cmd.isolation, cmd.access = isolation, access
+	return setCommand{transaction: cmd}, nil
 }
 
 // parseSet decodes "SET [SESSION|LOCAL] name [=|TO] value" and its two special
@@ -1279,6 +1327,14 @@ func parseSetCancelable(
 	switch next := s.peekWord(); {
 	case strings.EqualFold(next, "SESSION"):
 		s.word()
+		if strings.EqualFold(s.peekWord(), "CHARACTERISTICS") {
+			s.word()
+			if !strings.EqualFold(s.word(), "AS") || !strings.EqualFold(s.word(), "TRANSACTION") {
+				return setCommand{}, newError(sqlstateSyntaxError,
+					"SET SESSION CHARACTERISTICS must be followed by AS TRANSACTION")
+			}
+			return parseSetTransactionModes(&s, true)
+		}
 	case strings.EqualFold(next, "LOCAL"):
 		local = true
 		s.word()
@@ -1286,6 +1342,9 @@ func parseSetCancelable(
 	name := s.parameterName()
 	if name == "" {
 		return setCommand{}, newError(sqlstateSyntaxError, "SET requires a parameter name")
+	}
+	if strings.EqualFold(name, "TRANSACTION") && !local {
+		return parseSetTransactionModes(&s, false)
 	}
 	// SET TIME ZONE and SET NAMES are PostgreSQL's two spellings that do not
 	// name their parameter directly. Clients do send them.

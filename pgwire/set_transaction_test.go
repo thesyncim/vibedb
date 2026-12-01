@@ -1,0 +1,57 @@
+package pgwire
+
+import "testing"
+
+// SET TRANSACTION and SET SESSION CHARACTERISTICS AS TRANSACTION admit exactly
+// the modes BEGIN admits. SET TRANSACTION changes the open block only before
+// it has run a statement; the session form sets the defaults later BEGINs use.
+func TestSetTransactionModesMatchBegin(t *testing.T) {
+	c := connect(t)
+	show := func(name string) string {
+		t.Helper()
+		rows := rowsOf(t, c.query(`SHOW `+name))
+		if len(rows) != 1 {
+			t.Fatalf("SHOW %s = %v", name, rows)
+		}
+		return string(rows[0][0])
+	}
+
+	expectError(t, c.query(`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`), sqlstateNoActiveTransaction)
+
+	execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
+	execSimpleExpectTag(t, c, `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY`, "SET")
+	if got := show("transaction_isolation"); got != "serializable" {
+		t.Fatalf("transaction_isolation after SET TRANSACTION = %q", got)
+	}
+	expectError(t, c.query(`DELETE FROM users WHERE id = 'nobody'`), sqlstateReadOnlyTransaction)
+	execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
+
+	execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
+	execSimpleExpectTag(t, c, `SELECT id FROM users LIMIT 1`, "")
+	expectError(t, c.query(`SET TRANSACTION ISOLATION LEVEL SERIALIZABLE`), sqlstateActiveSQLTransaction)
+	execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
+
+	for _, refused := range []string{
+		`SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED`,
+		`SET TRANSACTION DEFERRABLE`,
+		`SET TRANSACTION SNAPSHOT '00000003-0000001B-1'`,
+		`SET SESSION CHARACTERISTICS AS TRANSACTION NOT DEFERRABLE`,
+	} {
+		execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
+		expectError(t, c.query(refused), sqlstateFeatureNotSupported)
+		execSimpleExpectTag(t, c, `ROLLBACK`, "ROLLBACK")
+	}
+
+	execSimpleExpectTag(t, c, `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, "SET")
+	if got := show("default_transaction_isolation"); got != "repeatable read" {
+		t.Fatalf("default_transaction_isolation = %q", got)
+	}
+	if got := show("default_transaction_read_only"); got != "on" {
+		t.Fatalf("default_transaction_read_only = %q", got)
+	}
+	execSimpleExpectTag(t, c, `BEGIN`, "BEGIN")
+	if got := show("transaction_isolation"); got != "repeatable read" {
+		t.Fatalf("transaction_isolation from session characteristics = %q", got)
+	}
+	execSimpleExpectTag(t, c, `COMMIT`, "COMMIT")
+}
