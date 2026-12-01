@@ -63,7 +63,7 @@ func TestParseArchiveURIAndOpenStore(t *testing.T) {
 	}
 }
 
-func TestInspectPruneAndRestoreToDirEndToEnd(t *testing.T) {
+func TestInspectPruneAndExportToDirEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	archiveDir := t.TempDir()
 	store, err := NewFileStore(archiveDir)
@@ -144,31 +144,39 @@ func TestInspectPruneAndRestoreToDirEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected LSN/record range: %+v", status)
 	}
 
-	// 2. Restore to T1+2s (strictly after good writes at T1, before bad writes at T2).
-	outDir := filepath.Join(t.TempDir(), "restored-t1")
-	restoreRes, err := RestoreToDir(ctx, store, TargetTime(t1.Add(2*time.Second).UnixNano()), outDir)
+	// 2. Export through T1+2s (strictly after good writes at T1, before bad writes at T2).
+	outDir := filepath.Join(t.TempDir(), "export-t1")
+	restoreRes, err := ExportToDir(ctx, store, TargetTime(t1.Add(2*time.Second).UnixNano()), outDir)
 	if err != nil {
-		t.Fatalf("RestoreToDir(T1): %v", err)
+		t.Fatalf("ExportToDir(T1): %v", err)
 	}
-	if restoreRes.Recovery.RecoveredLSN != 2 || restoreRes.Recovery.RecordsReplayed != 2 {
-		t.Fatalf("unexpected recovery result: %+v", restoreRes.Recovery)
+	if restoreRes.Recovery.RecoveredLSN != 2 || restoreRes.Recovery.RecordsReplayed != 2 ||
+		restoreRes.Recovery.RecoveredTimestampUnixNano != t1.Add(time.Second).UnixNano() {
+		t.Fatalf("unexpected export result: %+v", restoreRes.Recovery)
 	}
 
-	// Verify restored state.vibejson has alice=1000 and bob=500, and NO corrupted T2 writes.
-	rawState, err := os.ReadFile(restoreRes.StatePath)
+	// The exported segment holds exactly LSN 1..2 and none of the T2 records.
+	rawRecords, err := os.ReadFile(restoreRes.RecordsPath)
 	if err != nil {
-		t.Fatalf("read state.vibejson: %v", err)
+		t.Fatalf("read wal_export.vpit: %v", err)
 	}
-	var stateDoc RestoredState
-	if err := vibejson.Unmarshal(rawState, &stateDoc); err != nil {
-		t.Fatalf("unmarshal state.vibejson: %v", err)
-	}
-	got := make(map[string]string, len(stateDoc.Entries))
-	for _, e := range stateDoc.Entries {
-		got[e.Key] = e.Value
+	got := make(map[string]string)
+	if _, _, err := NewSegmentDecoder().Decode(rawRecords, func(rec WALRecord) error {
+		got[string(rec.Key)] = string(rec.Value)
+		return nil
+	}); err != nil {
+		t.Fatalf("decode wal_export.vpit: %v", err)
 	}
 	if got["account/alice"] != "1000" || got["account/bob"] != "500" || len(got) != 2 {
-		t.Fatalf("unexpected restored state at T1: %+v", got)
+		t.Fatalf("unexpected exported records at T1: %+v", got)
+	}
+	rawManifest, err := os.ReadFile(restoreRes.ManifestPath)
+	if err != nil {
+		t.Fatalf("read export manifest: %v", err)
+	}
+	var manifest ExportManifest
+	if err := vibejson.Unmarshal(rawManifest, &manifest); err != nil || manifest.ExportedThroughLSN != 2 || manifest.Records != 2 {
+		t.Fatalf("unexpected export manifest %+v err=%v", manifest, err)
 	}
 
 	// Verify base artifact was restored.
@@ -215,7 +223,7 @@ func TestInspectPruneAndRestoreToDirEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected post-prune status: %+v", statusAfterPrune)
 	}
 
-	// 4. Tamper with a remaining WAL segment on disk -> InspectArchive and RestoreToDir MUST fail closed!
+	// 4. Tamper with a remaining WAL segment on disk -> InspectArchive and ExportToDir MUST fail closed!
 	tamperKey := statusAfterPrune.Segments[0].Key
 	tamperPath := filepath.Join(archiveDir, filepath.FromSlash(tamperKey))
 	rawTamper, err := os.ReadFile(tamperPath)
@@ -230,15 +238,15 @@ func TestInspectPruneAndRestoreToDirEndToEnd(t *testing.T) {
 	if _, err := InspectArchive(ctx, store); !errors.Is(err, ErrCorrupted) {
 		t.Fatalf("expected ErrCorrupted from InspectArchive on tampered segment, got %v", err)
 	}
-	failOutDir := filepath.Join(t.TempDir(), "restored-tampered")
-	if _, err := RestoreToDir(ctx, store, TargetLatest(), failOutDir); !errors.Is(err, ErrCorrupted) {
-		t.Fatalf("expected ErrCorrupted from RestoreToDir on tampered segment, got %v", err)
+	failOutDir := filepath.Join(t.TempDir(), "export-tampered")
+	if _, err := ExportToDir(ctx, store, TargetLatest(), failOutDir); !errors.Is(err, ErrCorrupted) {
+		t.Fatalf("expected ErrCorrupted from ExportToDir on tampered segment, got %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(failOutDir, "restore_manifest.vibejson")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected no restore_manifest.vibejson after failed restore, statErr=%v", statErr)
+	if _, statErr := os.Stat(filepath.Join(failOutDir, "export_manifest.vibejson")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no export_manifest.vibejson after failed export, statErr=%v", statErr)
 	}
 	if _, statErr := os.Stat(filepath.Join(failOutDir, "base")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("expected no base/ artifacts leaked after failed restore, statErr=%v", statErr)
+		t.Fatalf("expected no base/ artifacts leaked after failed export, statErr=%v", statErr)
 	}
 }
 

@@ -67,10 +67,22 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	expectCode(t, "duplicate ADD COLUMN", "42701", err)
 	mustExec(t, ctx, conn, `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS region TEXT`)
 	// The declarations rewritten by ADD COLUMN keep NOT NULL: a row without
-	// owner is still refused (reported as 40001; see expectCode below).
+	// owner is still refused, as a NOT NULL violation.
 	_, err = conn.Exec(ctx, `INSERT INTO accounts (id, balance) VALUES ($1, $2)`, "no-owner", int64(1))
-	expectCode(t, "NOT NULL after ADD COLUMN", "40001", err)
+	expectCode(t, "NOT NULL after ADD COLUMN", "23502", err)
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts`, 0)
+	// A refused DDL statement leaves no table behind and does not block the
+	// next one on the same connection.
+	_, err = conn.Exec(ctx, `CREATE TABLE bad (id TEXT PRIMARY KEY, account TEXT REFERENCES accounts (id))`)
+	expectCode(t, "refused CREATE TABLE", "0A000", err)
+	mustExec(t, ctx, conn, `CREATE TABLE audit (id TEXT PRIMARY KEY, note TEXT)`)
+	mustExec(t, ctx, conn, `INSERT INTO audit (id, note) VALUES ($1, $2)`, "a-1", "after a refused DDL")
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM audit`, 1)
+	// The cluster reports an unknown table as an internal planning error
+	// rather than 42P01; only its absence is asserted here.
+	if _, err = conn.Exec(ctx, `SELECT 1 FROM bad`); err == nil || !strings.Contains(err.Error(), `no placement`) {
+		t.Fatalf("refused CREATE TABLE left a table behind: %v", err)
+	}
 
 	// Extended protocol, prepared statements, typed parameters.
 	if _, err := conn.Prepare(ctx, "insert_account", `INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)`); err != nil {
@@ -120,10 +132,20 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		t.Fatalf("non-key UPDATE ... RETURNING rows = %d, %v; want 2", updated, scanned.Err())
 	}
 
-	// 23505: a duplicate primary key inside a block. A standalone write that
-	// the shard refuses (duplicate key, NOT NULL, column type) is reported as
-	// 40001 today because the shard's refusal code does not distinguish it
-	// from a conflict; docs/api/pgwire.md records that gap.
+	// A standalone write the shard refuses for its data reports the
+	// violation, at once and without retries: the same write fails the same
+	// way every time, so it is never a retryable 40001.
+	started := time.Now()
+	_, err = conn.Exec(ctx, `INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)`, "acct-0", "dup", int64(1))
+	expectCode(t, "standalone duplicate key", "23505", err)
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("standalone duplicate key took %s; a data refusal must not be retried", elapsed)
+	}
+	_, err = conn.Exec(ctx, `INSERT INTO accounts (id, owner, balance) VALUES ('typed', 'x', 'not a number')`)
+	expectCode(t, "standalone column type", "23514", err)
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts WHERE id = 'typed'`, 0)
+
+	// 23505: a duplicate primary key inside a block.
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +155,18 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	if err := tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
+
+	// A block whose COMMIT the shard refuses for its data aborts with the
+	// violation, writes nothing, and leaves the connection usable.
+	tx, err = conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustTxExec(t, ctx, tx, `INSERT INTO ledger (id, account, amount) VALUES ($1, $2, $3)`, "blk-1", "acct-0", int64(1))
+	mustTxExec(t, ctx, tx, `INSERT INTO accounts (id, balance) VALUES ($1, $2)`, "blk-no-owner", int64(1))
+	expectCode(t, "COMMIT refused for NOT NULL", "23502", tx.Commit(ctx))
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM ledger WHERE id = 'blk-1'`, 0)
+	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM accounts WHERE id = 'blk-no-owner'`, 0)
 
 	// BEGIN / COMMIT across both groups.
 	tx, err = conn.Begin(ctx)

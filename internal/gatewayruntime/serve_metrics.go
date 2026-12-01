@@ -6,6 +6,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/rebalance"
 	"github.com/thesyncim/vibedb/internal/servicemetrics"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	vibejson "github.com/thesyncim/vibejson"
@@ -309,6 +310,14 @@ func writeGatewayControllerMetrics(writer *vibejson.Writer, metrics gatewayContr
 			return err
 		}
 		if err := writer.Uint(metrics.SplitBarriers[reason]); err != nil {
+			return err
+		}
+	}
+	for reason := rebalance.BarrierNone + 1; reason < rebalance.BarrierReasonCount; reason++ {
+		if err := writer.Key("move_barriers_" + reason.String()); err != nil {
+			return err
+		}
+		if err := writer.Uint(metrics.MoveBarriers[reason]); err != nil {
 			return err
 		}
 	}

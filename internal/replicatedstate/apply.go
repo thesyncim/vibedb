@@ -363,12 +363,19 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		kind = RecordSchema
 	}
 	digest := normalEntryDigest(meta, data)
+	if kind != RecordNormal && meta.Index == m.state.Applied && m.state.LastKind == RecordTransitionRefused {
+		kind = RecordTransitionRefused
+	}
 	replay, err := m.checkTransition(meta, kind, digest)
 	if err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
 	if replay {
-		if kind == RecordOwnership {
+		if kind == RecordTransitionRefused {
+			if m.state.TransitionRefusal.Digest != TransitionCommandDigest(data) {
+				return raftmodel.Publication{}, m.fail(ErrTransitionRefused)
+			}
+		} else if kind == RecordOwnership {
 			transition, openErr := OpenOwnershipTransition(data)
 			if openErr != nil || m.state.Binding.OwnershipEpoch != transition.ToOwnershipEpoch ||
 				m.state.Binding.RoutingVersion != transition.ToRoutingVersion ||
@@ -390,7 +397,10 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if openErr != nil {
 			return raftmodel.Publication{}, m.fail(openErr)
 		}
-		binding, transitionErr := m.ownershipTransitionBinding(transition)
+		binding, reason, transitionErr := m.ownershipTransitionOutcome(transition)
+		if reason != TransitionRefusedNone {
+			return m.refuseTransitionLocked(meta, digest, data, reason)
+		}
 		if transitionErr != nil {
 			return raftmodel.Publication{}, m.fail(transitionErr)
 		}
@@ -411,11 +421,10 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if openErr != nil {
 			return raftmodel.Publication{}, m.fail(openErr)
 		}
-		if transition.From != m.binding ||
-			transition.ExpectedReplicaSetVersion != m.state.ReplicaSetVersion ||
-			transition.FromManifest != m.manifestDigest ||
-			transition.FromApplyContract != m.applyContract || transition.FromPlacementDigest != m.state.RelationPlacementDigest {
-			return raftmodel.Publication{}, m.fail(ErrSchemaTransition)
+		if reason, transitionErr := m.schemaTransitionOutcome(transition); reason != TransitionRefusedNone {
+			return m.refuseTransitionLocked(meta, digest, data, reason)
+		} else if transitionErr != nil {
+			return raftmodel.Publication{}, m.fail(transitionErr)
 		}
 		next := m.nextState(meta, RecordSchema, digest)
 		next.Binding = schemaTransitionBinding(transition)
@@ -805,12 +814,11 @@ func (m *Machine) AdmitCommand(data []byte) error {
 		if err := m.checkUsable(); err != nil {
 			return err
 		}
-		if !m.initialized || m.state.Applied == math.MaxUint64-1 ||
-			transition.From != m.binding ||
-			transition.ExpectedReplicaSetVersion != m.state.ReplicaSetVersion ||
-			transition.FromManifest != m.manifestDigest ||
-			transition.FromApplyContract != m.applyContract || transition.FromPlacementDigest != m.state.RelationPlacementDigest {
+		if !m.initialized || m.state.Applied == math.MaxUint64-1 {
 			return ErrSchemaTransition
+		}
+		if _, err := m.schemaTransitionOutcome(transition); err != nil {
+			return err
 		}
 		meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
 		next := m.nextState(meta, RecordSchema, normalEntryDigest(meta, transition.Bytes()))
@@ -907,7 +915,7 @@ func (m *Machine) AdmitCommand(data []byte) error {
 		}
 		if transactionPlan.command.resultCode != ResultApplied &&
 			transactionPlan.command.resultCode != ResultTransactionConflict &&
-			transactionPlan.command.resultCode != ResultIndexConflict &&
+			!transactionRejectedVote(transactionPlan.command.resultCode) &&
 			transactionPlan.command.resultCode != ResultIntentBusy {
 			return ErrAdmissionBound
 		}
@@ -1077,6 +1085,7 @@ func (m *Machine) nextState(meta raftmodel.ApplyMeta, kind RecordKind, digest [3
 		FenceOriginDigest:          m.state.FenceOriginDigest, FenceApplied: m.state.FenceApplied,
 		HistoricalFenceCount: m.state.HistoricalFenceCount, HistoricalFenceSlots: m.state.HistoricalFenceSlots,
 		UnfencedSessionSlots: m.state.UnfencedSessionSlots,
+		TransitionRefusal:    m.state.TransitionRefusal,
 	}
 }
 
@@ -2036,6 +2045,11 @@ func (m *Machine) planMutations(
 				return nil, 0, ResultInvalidDocument, nil
 			}
 			if relation.kind == RelationGlobalIndex {
+				if relation.globalIndex.Unique && !ordered[at].delete &&
+					mutation.Kind != replication.MutationDeleteDigestEqual {
+					// Two rows of one command claim the same unique entry.
+					return nil, 0, ResultUniqueIndexViolation, nil
+				}
 				return nil, 0, ResultIndexConflict, nil
 			}
 			ordered[at].delete = mutation.Kind == replication.MutationDelete ||
@@ -2125,16 +2139,12 @@ func (m *Machine) planMutations(
 				return nil, 0, code, nil
 			}
 			value, matched, validation := validator.MaterializeConflict(mutation.key, candidate, program, current, found)
-			switch validation {
-			case MutationValidationAccept:
-			case MutationValidationInvalid:
-				return nil, 0, ResultInvalidDocument, nil
-			case MutationValidationTargetBound:
-				return nil, 0, ResultTargetBound, nil
-			case MutationValidationWrongShard:
-				return nil, 0, ResultWrongShard, nil
-			default:
-				return nil, 0, 0, fmt.Errorf("%w: conflict validator returned %d", ErrInvalidCollection, validation)
+			if validation != MutationValidationAccept {
+				code, ok := mutationValidationResult(validation)
+				if !ok {
+					return nil, 0, 0, fmt.Errorf("%w: conflict validator returned %d", ErrInvalidCollection, validation)
+				}
+				return nil, 0, code, nil
 			}
 			mutation.value = value
 			conflictMatched = matched
@@ -2214,18 +2224,14 @@ func (m *Machine) planMutations(
 					validation = ownership
 				}
 			}
-			switch validation {
-			case MutationValidationAccept:
-			case MutationValidationInvalid:
-				return nil, 0, ResultInvalidDocument, nil
-			case MutationValidationTargetBound:
-				return nil, 0, ResultTargetBound, nil
-			case MutationValidationWrongShard:
-				return nil, 0, ResultWrongShard, nil
-			default:
-				return nil, 0, 0, fmt.Errorf(
-					"%w: mutation validator returned %d", ErrInvalidCollection, validation,
-				)
+			if validation != MutationValidationAccept {
+				code, ok := mutationValidationResult(validation)
+				if !ok {
+					return nil, 0, 0, fmt.Errorf(
+						"%w: mutation validator returned %d", ErrInvalidCollection, validation,
+					)
+				}
+				return nil, 0, code, nil
 			}
 		}
 		// A false conflict condition still passes the schema/key and current
@@ -2244,7 +2250,9 @@ func (m *Machine) planMutations(
 		}
 		if mutation.condition == mutationPutAbsent {
 			if found {
-				return nil, 0, ResultIndexConflict, nil
+				// An insert-only put of a present key fails identically on
+				// every retry: it is the key's uniqueness, not a race.
+				return nil, 0, ResultKeyExists, nil
 			}
 		}
 		if mutation.condition == mutationPutDigestEqual {
@@ -2279,6 +2287,10 @@ func (m *Machine) planMutations(
 						continue
 					}
 					if mutation.condition != mutationPutDigestEqual {
+						if relation.globalIndex.Unique {
+							// Another row owns this unique entry.
+							return nil, 0, ResultUniqueIndexViolation, nil
+						}
 						return nil, 0, ResultIndexConflict, nil
 					}
 				}
@@ -2378,16 +2390,12 @@ func planMutationCheck(
 				target.Validator, mutation, current, found, owned,
 			)
 		}
-		switch validation {
-		case MutationValidationAccept:
-		case MutationValidationInvalid:
-			return ResultInvalidDocument, nil
-		case MutationValidationTargetBound:
-			return ResultTargetBound, nil
-		case MutationValidationWrongShard:
-			return ResultWrongShard, nil
-		default:
-			return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidCollection, validation)
+		if validation != MutationValidationAccept {
+			code, ok := mutationValidationResult(validation)
+			if !ok {
+				return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidCollection, validation)
+			}
+			return code, nil
 		}
 	}
 	if mutation.condition == mutationCheckAbsent {

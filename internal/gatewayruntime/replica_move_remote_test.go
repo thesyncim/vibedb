@@ -303,6 +303,7 @@ func TestGatewayReplicaMoveObserverAllowsUnhostedTargetBeforeAddLearner(t *testi
 				Status: raftmember.RuntimeStatus{MemberID: 2, LeaderID: 2, Term: 4,
 					Commit: observed.publication.Applied, Applied: observed.publication.Applied,
 					RaftState: raft.StateLeader},
+				State: replicatedstate.State{Applied: observed.publication.Applied, ActiveTransactionCount: 2},
 			},
 		},
 		drainer: gatewayReplicaMoveTestDrainer{},
@@ -310,6 +311,10 @@ func TestGatewayReplicaMoveObserverAllowsUnhostedTargetBeforeAddLearner(t *testi
 	cut, err := observer.ObserveReplicaMove(t.Context(), plan.OperationID(), gateway.ReplicatedOperationRecord{}, plan)
 	if err != nil {
 		t.Fatalf("unhosted target prevented leader-side learner admission: %v", err)
+	}
+	// The ownership step's transaction barrier reads the leader's state.
+	if cut.Observation.LeaderState.ActiveTransactionCount != 2 {
+		t.Fatalf("leader state did not reach the cut: %+v", cut.Observation.LeaderState)
 	}
 	if cut.Observation.TargetState != (replicatedstate.State{}) || cut.Observation.TargetStatus != (raftmember.RuntimeStatus{}) {
 		t.Fatalf("failed target observation invented target state: %+v", cut.Observation)

@@ -16,6 +16,7 @@ identity and canonical bytes until settled.
 | Ledger capacity refusal (`ErrDurableSQLAdmissionBackpressure`, SQLSTATE `53000`) | Create was refused by the ledger byte budget; no request head exists | Retry later; nothing was admitted |
 | Outcome unknown (disconnect, timeout, leader change) | May have committed | Re-drive the **exact same** identity and bytes |
 | Deterministic abort (guard/intent conflict) | Durably rejected by state machine | Start a new attempt with a new identity if retrying |
+| Data refusal (`ResultKeyExists`, `ResultUniqueIndexViolation`, `ResultNotNullViolation`, `ResultTypeViolation`; SQLSTATE `23505`/`23502`/`23514`) | Durably rejected by state machine for the written data; the same write fails the same way on every retry | Do not retry; correct the data |
 | Expired before execution (`ErrDurableRequestExpired`; SQL lane `ErrDurableSQLExpired`, SQLSTATE `40001`) | The planning lease passed before the plan was sealed and recovery settled the identity as not executed; nothing was applied | Retry the statement under the next issuer sequence; the PostgreSQL outbox does this itself |
 
 ## Direct vs coordinated lanes
@@ -62,8 +63,13 @@ stateDiagram-v2
 Once **Sealed**, recovery replays immutable plan pages without re-planning SQL.
 Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Route-gate sessions (`AcquireShared`/`ReleaseShared` vs `BeginExclusive`/
-  `ReleaseExclusive`):** Order request waves against splits, moves, and schema
-  drains; route-pin rows in the ledger make every step resumable.
+  `ReleaseExclusive`):** Request waves take the shared gate; only schema DDL
+  takes the exclusive gate, so waves are ordered against schema drains.
+  Splits and replica moves take no route gate: a split waits at its seal
+  while the source holds exactly-once sessions (`sessions_held`), and both a
+  split's seal and a move's ownership step wait while the group holds an open
+  transaction (`source_transactions_active`). Route-pin rows in the ledger
+  make every step resumable.
 - **Execution pins:** Logical leases measured in catalog applied indexes (no
   wall-clock dependency); takeover requires catalog progress strictly past the
   prior lease fence. A pin's binding carries its request's full 89-byte
@@ -142,7 +148,12 @@ runner takes the abort branch in the same drive: the coordinator aborts,
 every participant is fenced and released, and the request reaches the aborted
 terminal, which the SQL lane reports as `ErrDurableSQLAborted`. The loser
 keeps no intent and leaves the open-request index, so the recovery driver has
-nothing to do for it; the intent holder is untouched.
+nothing to do for it; the intent holder is untouched. A prepare refused for
+its data (a data-refusal vote) takes the same branch to the same terminal;
+the runner keeps the first refusal in its progress cursor and the SQL lane
+reports it with its SQLSTATE instead of `40001`. The fixed terminal record
+does not carry the reason, so a replay of the settled request, or a drive
+resumed after the final wave, reports the bare abort (`40001`).
 
 ### Abandoned requests
 

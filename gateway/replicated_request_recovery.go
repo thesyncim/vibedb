@@ -55,11 +55,15 @@ type DurableRequestRecoveryTrigger uint8
 const (
 	DurableRequestRecoveryBackground DurableRequestRecoveryTrigger = iota
 	DurableRequestRecoveryCapacityDemand
+	// DurableRequestRecoveryTopologyDemand: a topology controller found a
+	// group it must change held by an open transaction
+	// (source_transactions_active) and demanded a pass over every range.
+	DurableRequestRecoveryTopologyDemand
 	DurableRequestRecoveryTriggerCount
 )
 
 var durableRequestRecoveryTriggerLabels = [DurableRequestRecoveryTriggerCount]string{
-	"background", "capacity_demand",
+	"background", "capacity_demand", "topology_barrier",
 }
 
 func (trigger DurableRequestRecoveryTrigger) String() string {
@@ -175,15 +179,45 @@ type DurableRequestRecoveryPinReader interface {
 	ReadExecutionPin(context.Context, ReplicatedRoute, ReplicatedExecutionPinRead) (ReplicatedExecutionPinReadResult, error)
 }
 
-// DurableRequestRecoveryDemand carries a capacity refusal's ledger home to the
-// recovery driver. Signalling never blocks and never allocates; a full buffer
-// drops the signal, and the next background pass covers the home anyway.
+// DurableRequestRecoveryDemand carries a capacity refusal's ledger home, or a
+// topology barrier's demand for every range, to the recovery driver.
+// Signalling never blocks and never allocates; a full buffer drops the
+// signal, and the next background pass covers the ranges anyway.
 type DurableRequestRecoveryDemand struct {
 	ch chan replication.Digest
+	// topology holds at most one pending whole-topology demand. A data group
+	// does not record which ledger range homes the request whose transaction
+	// pins it, so a topology barrier demands every range.
+	topology chan struct{}
 }
 
-func newDurableRequestRecoveryDemand() DurableRequestRecoveryDemand {
-	return DurableRequestRecoveryDemand{ch: make(chan replication.Digest, durableRequestRecoveryDemandBuffer)}
+// NewDurableRequestRecoveryDemand returns an empty demand channel pair.
+func NewDurableRequestRecoveryDemand() DurableRequestRecoveryDemand {
+	return DurableRequestRecoveryDemand{
+		ch:       make(chan replication.Digest, durableRequestRecoveryDemandBuffer),
+		topology: make(chan struct{}, 1),
+	}
+}
+
+// DemandTopology asks for a pass over every ledger range on behalf of a
+// topology change waiting on an open transaction. Repeated demands before the
+// driver takes the first collapse into one.
+func (demand *DurableRequestRecoveryDemand) DemandTopology() {
+	if demand == nil || demand.topology == nil {
+		return
+	}
+	select {
+	case demand.topology <- struct{}{}:
+	default:
+	}
+}
+
+// TopologyDemands is the stream of whole-topology demands.
+func (demand *DurableRequestRecoveryDemand) TopologyDemands() <-chan struct{} {
+	if demand == nil {
+		return nil
+	}
+	return demand.topology
 }
 
 func (demand *DurableRequestRecoveryDemand) demand(identity replication.Digest) {
@@ -265,8 +299,10 @@ type durableRequestRecoveryStuck struct {
 // that finds it busy leaves one pending demand, which the owning pass runs as
 // soon as it releases the range.
 type durableRequestRecoveryRange struct {
-	busy          bool
-	pendingDemand bool
+	busy bool
+	// pendingDemand is the trigger of a demand that found the range busy;
+	// DurableRequestRecoveryBackground when none is pending.
+	pendingDemand DurableRequestRecoveryTrigger
 	cursor        requestledger.RequestKey
 	looked        bool
 	observed      map[requestledger.RequestKey]durableRequestRecoveryObservation
@@ -342,6 +378,14 @@ func (recovery *DurableRequestRecovery) Demand(ctx context.Context, identity rep
 	return recovery.run(ctx, DurableRequestRecoveryCapacityDemand, &identity)
 }
 
+// DemandTopology runs one pass over every ledger range for a topology
+// barrier. Like any pass it acts only on requests that held still between two
+// reads of their page, so a barrier that persists demands again on its next
+// controller pass and the second demand acts.
+func (recovery *DurableRequestRecovery) DemandTopology(ctx context.Context) error {
+	return recovery.run(ctx, DurableRequestRecoveryTopologyDemand, nil)
+}
+
 func (recovery *DurableRequestRecovery) run(
 	ctx context.Context,
 	trigger DurableRequestRecoveryTrigger,
@@ -412,8 +456,8 @@ func (recovery *DurableRequestRecovery) claimRange(
 		recovery.ranges[identity] = state
 	}
 	if state.busy {
-		if trigger == DurableRequestRecoveryCapacityDemand {
-			state.pendingDemand = true
+		if trigger != DurableRequestRecoveryBackground {
+			state.pendingDemand = trigger
 		}
 		return nil, false
 	}
@@ -421,15 +465,17 @@ func (recovery *DurableRequestRecovery) claimRange(
 	return state, true
 }
 
-// releaseRange frees the range and reports whether a demand arrived while it
-// was busy; the caller runs that demand next.
-func (recovery *DurableRequestRecovery) releaseRange(state *durableRequestRecoveryRange) bool {
+// releaseRange frees the range and returns the trigger of a demand that
+// arrived while it was busy, if any; the caller runs that demand next.
+func (recovery *DurableRequestRecovery) releaseRange(
+	state *durableRequestRecoveryRange,
+) (DurableRequestRecoveryTrigger, bool) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	state.busy = false
 	demanded := state.pendingDemand
-	state.pendingDemand = false
-	return demanded
+	state.pendingDemand = DurableRequestRecoveryBackground
+	return demanded, demanded != DurableRequestRecoveryBackground
 }
 
 type durableRequestRecoveryCandidate struct {
@@ -449,12 +495,13 @@ func (recovery *DurableRequestRecovery) passRange(
 			return joined
 		}
 		joined = errors.Join(joined, recovery.passClaimedRange(ctx, trigger, ledgerRange, state))
-		if !recovery.releaseRange(state) || ctx.Err() != nil {
+		demanded, pending := recovery.releaseRange(state)
+		if !pending || ctx.Err() != nil {
 			return joined
 		}
 		// A demand arrived while this pass held the range: honour it now
 		// rather than at the next background tick.
-		trigger = DurableRequestRecoveryCapacityDemand
+		trigger = demanded
 	}
 }
 

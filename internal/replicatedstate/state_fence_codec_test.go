@@ -229,3 +229,46 @@ func TestStateFenceSystemRowCount(t *testing.T) {
 		t.Fatal("accepted overflowing historical row count")
 	}
 }
+
+func TestStateTransitionRefusalRoundTripAndBound(t *testing.T) {
+	state := fenceCodecState()
+	state.FenceOriginDigest[0], state.FenceApplied = 1, 7
+	state.TransitionRefusal = TransitionRefusal{
+		Applied: 9, Reason: TransitionRefusedActiveTransactions, Digest: [32]byte{7},
+	}
+	encoded, err := AppendState(nil, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := binary.LittleEndian.Uint16(encoded[12:14]); got != stateRefusalHeaderBytes {
+		t.Fatalf("header = %d, want %d", got, stateRefusalHeaderBytes)
+	}
+	decoded, err := OpenState(encoded)
+	if err != nil || !equalState(decoded, state) {
+		t.Fatalf("round trip state = %+v, err = %v", decoded, err)
+	}
+	// A refusal without a fence keeps the fence extension present but empty.
+	state.FenceOriginDigest, state.FenceApplied = [32]byte{}, 0
+	encoded, err = AppendState(nil, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded, err = OpenState(encoded); err != nil || !equalState(decoded, state) {
+		t.Fatalf("refusal-only round trip = %+v, err = %v", decoded, err)
+	}
+	for name, mutate := range map[string]func(*State){
+		"future index": func(s *State) { s.TransitionRefusal.Applied = s.Applied + 1 },
+		"no reason":    func(s *State) { s.TransitionRefusal.Reason = TransitionRefusedNone },
+		"no digest":    func(s *State) { s.TransitionRefusal.Digest = [32]byte{} },
+		"kind without record": func(s *State) {
+			s.LastKind = RecordTransitionRefused
+			s.TransitionRefusal.Applied = s.Applied - 1
+		},
+	} {
+		bad := state
+		mutate(&bad)
+		if _, err := AppendState(nil, bad); !errors.Is(err, ErrStateCorrupt) {
+			t.Fatalf("%s: AppendState error = %v", name, err)
+		}
+	}
+}

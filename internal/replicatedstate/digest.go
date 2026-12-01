@@ -172,7 +172,7 @@ func (h *canonicalImageHasher) add(key, value []byte) error {
 	}
 	switch result := h.validator.ValidatePut(key, value); result {
 	case MutationValidationAccept:
-	case MutationValidationInvalid:
+	case MutationValidationInvalid, MutationValidationNotNull, MutationValidationType:
 		return fmt.Errorf("%w: logical image contains an invalid row", ErrSchemaProfile)
 	case MutationValidationTargetBound:
 		return fmt.Errorf("%w: logical image row exceeds the validator target", ErrSchemaProfile)
@@ -383,7 +383,7 @@ func bundleApplyContractDigest(
 	_, _ = h.Write(manifest[:])
 	_, _ = h.Write(applySemanticsDigest[:])
 	_, _ = h.Write(bundleApplySemanticsDigest[:])
-	var grammar [4 + 40*4]byte
+	var grammar [4 + 44*4]byte
 	binary.LittleEndian.PutUint16(grammar[0:2], ResultFormatMutation)
 	binary.LittleEndian.PutUint16(grammar[2:4], ResultFormatRouteGate)
 	for index, code := range [...]uint32{
@@ -399,6 +399,10 @@ func bundleApplyContractDigest(
 		ResultSessionRevoked,
 		ResultIndexConflict,
 		ResultIntentBusy,
+		ResultKeyExists,
+		ResultUniqueIndexViolation,
+		ResultNotNullViolation,
+		ResultTypeViolation,
 		MaxDistinctMutations,
 		uint32(replication.MutationPut),
 		uint32(replication.MutationDelete),

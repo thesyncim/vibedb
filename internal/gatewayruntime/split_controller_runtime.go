@@ -215,6 +215,7 @@ func runServingSplitControllerWithLease(
 			}
 		}
 		gatewayControllerMetricsFromContext(passCtx).observeSplit(pass, err, time.Since(started))
+		demandTopologyRecovery(passCtx, uint64(pass.Barriers[splitcontroller.BarrierSourceTransactionsActive]))
 		return pass, err
 	}, func(ctx context.Context) bool {
 		select {

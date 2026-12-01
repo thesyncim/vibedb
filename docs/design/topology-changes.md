@@ -106,6 +106,24 @@ owner, hands leadership to the owner (`TransferSplitSourceLeadership`, which
 needs the leader's fence and a caught-up owner). A refused or lost restore is
 offered again on the next pass. A seal is not decided while the source holds
 an open distributed transaction, which the ownership transition refuses.
+
+Admission of an ownership transition (a split seal or a replica-move step)
+or a schema transition reads only applied state, so an entry already in the
+log can move its preconditions before it applies: a transaction stage or
+coordinator begin, a configuration change, an earlier copy of the same
+transition, or a capture retire. Such a transition applies as a recorded
+refusal: every replica keeps its binding, advances its applied index, and
+stores the refused command's digest and reason in `State.TransitionRefusal`.
+The proposing owner sees the refusal on the next retry, releases its
+user-data latch, and re-proposes the exact bytes; the split decides again
+from a fresh observation, the replica move retries the same step, and a
+schema rollout's settlement probe reports the command as refused. A
+transition whose immutable identity (cluster, shard, allocation, group) or
+envelope does not match still stops the replica: admission on the same group
+already proved those, so a mismatch at apply is divergence. The owner also
+releases the latch when the transition is cancelled before admission or its
+term ends.
+
 Barrier reasons:
 
 | Reason | Meaning |
@@ -117,13 +135,51 @@ Barrier reasons:
 | `pending_wave` | The retained outcome-unknown wave did not settle on replay. |
 | `action_unroutable` | A destination of the decided action has no exact shard-control route. |
 | `source_owner_unreachable` | The evidence owner did not answer. |
-| `source_transactions_active` | The seal is next and the source holds an open distributed transaction. |
+| `source_transactions_active` | The seal is next and the source holds an open distributed transaction ([transaction barriers](#transaction-barriers)). |
 
 A waiting split holds every effect it has applied and resumes from the same
 row when the barrier clears; it never re-runs an earlier phase. A split whose
 owner is down waits for it; when the owner returns, the restore makes it the
 leader again and the split continues. A split whose owner is lost for good
 cannot finish.
+
+### Transaction barriers
+
+A split's seal and a replica move's ownership step are ownership
+transitions, which a group refuses while it holds an open distributed
+transaction. The move reaches its ownership step after the target is a
+fourth voter and leadership has left the retiring replica. Both controllers read the group's
+`ActiveTransactionCount` before proposing: the split from its source
+evidence, the move from the serving leader's applied state. While it is
+non-zero the operation records barrier `source_transactions_active` and
+neither proposes nor journals the step. The split's barrier is cursor slot 5
+of its row; the move's record is unchanged, so the move stays at four voters.
+Both are counted by reason (`vibedb_split_barriers_total`,
+`vibedb_move_barriers_total`) and logged with the operation id.
+
+A controller pass that records this barrier demands a durable request
+recovery pass over every ledger range from the gateway running the
+controller (`vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`).
+The group does not record which ledger range homes the request that holds
+it. Recovery acts on a request only after two reads in which it held still,
+so a barrier held for two controller passes supplies both reads. The barrier
+clears when recovery commits or aborts the request, or its client retries it
+to a terminal; the next controller pass then proposes the step.
+
+A demand does not clear the barrier when the transaction belongs to a
+request recovery classifies as stuck (`vibedb_txn_recovery_stuck`, for
+example a request naming a target a completed split superseded), to a
+request whose execution pin is held under a live lease (recovery waits for
+the lease), or to an interactive `BEGIN` transaction, which recovery does
+not drive. Until it settles, the split waits before its seal and the move
+stays at four voters, and every pass counts and logs the barrier.
+
+The check reads applied state, so a transaction that begins after it can
+still make the group refuse the step. A refused seal waits as `pending_wave` until the source applies past it,
+then settles as a definite conflict and the split decides again. A refused move step reaches the move
+controller as an unnamed execution failure, because the replica-action
+control stream returns no reason, and is retried; the next pass reads the
+open transaction and records the barrier.
 
 ## Migration pacing
 

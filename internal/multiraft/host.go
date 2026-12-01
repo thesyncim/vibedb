@@ -496,9 +496,14 @@ type groupState struct {
 	idleLastTerm           uint64
 	idleLastLeader         uint64
 	idleHeartbeatAge       int
-	idleReadIndexPending   int
-	idleReadIndexTerm      uint64
-	idleReadIndexLeader    uint64
+	// idleAwaitHeartbeat is set when a quiescent group is woken and cleared
+	// by the next leader keepalive MsgHeartbeat. Until then a follower may not
+	// re-enter quiescence: the silence it quiesced on is not evidence that the
+	// leader is still alive after the wake.
+	idleAwaitHeartbeat   bool
+	idleReadIndexPending int
+	idleReadIndexTerm    uint64
+	idleReadIndexLeader  uint64
 }
 
 type outboundItem struct {
@@ -953,6 +958,7 @@ func (host *Host) enqueueOwnedMessage(group *groupState, message *pb.Message, si
 	} else if isIdleKeepaliveMessage(group, message) {
 		if message.GetType() == pb.MsgHeartbeat {
 			group.idleHeartbeatAge = 0
+			group.idleAwaitHeartbeat = false
 		}
 	} else {
 		host.recordActivity(group)

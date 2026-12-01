@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/rebalance"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -44,6 +45,9 @@ type ObservabilitySource struct {
 	PGWire          func() pgwire.MetricsSnapshot
 	DurableRequests func() gateway.DurableRequestStallSnapshot
 	TxnRecovery     func() gateway.DurableRequestRecoverySnapshot
+	// NodeMetrics appends node-owned metric families (for example the Raft
+	// log archive of an embedding serve-node) in Prometheus text format.
+	NodeMetrics func(*bytes.Buffer)
 	// TLS lists the process's live renewable profiles. Scrapes read each
 	// published credential's expiry lock-free, so reloads need no update.
 	TLS []ObservedTLSProfile
@@ -137,6 +141,9 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 			writePrometheusResourceGuardMetrics(&buf, src.ResourceGuard())
 		}
 		writePrometheusProcessResourceMetrics(&buf)
+		if src.NodeMetrics != nil {
+			src.NodeMetrics(&buf)
+		}
 		if src.PGWire != nil {
 			writePrometheusPGWireMetrics(&buf, src.PGWire())
 		}
@@ -289,6 +296,12 @@ func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetr
 	buf.WriteString("# TYPE vibedb_split_barriers_total counter\n")
 	for reason := splitcontroller.BarrierNone + 1; reason < splitcontroller.BarrierReasonCount; reason++ {
 		fmt.Fprintf(buf, "vibedb_split_barriers_total{reason=%q} %d\n", reason.String(), c.SplitBarriers[reason])
+	}
+
+	buf.WriteString("# HELP vibedb_move_barriers_total Replica moves a controller pass left waiting instead of acting, by reason.\n")
+	buf.WriteString("# TYPE vibedb_move_barriers_total counter\n")
+	for reason := rebalance.BarrierNone + 1; reason < rebalance.BarrierReasonCount; reason++ {
+		fmt.Fprintf(buf, "vibedb_move_barriers_total{reason=%q} %d\n", reason.String(), c.MoveBarriers[reason])
 	}
 
 	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_sources Hot-shard sources whose latest pressure window was an unsplittable hot bucket.\n")

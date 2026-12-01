@@ -227,7 +227,9 @@ func (controller *ScalingController) RunPass(ctx context.Context) (ScalingContro
 		failures = errors.Join(failures, stepErr)
 	}
 	if controller.moves != nil {
-		_, moveErr := controller.moves.RunPass(ctx)
+		started := time.Now()
+		movePass, moveErr := controller.moves.RunPass(ctx)
+		observeMovePass(ctx, movePass, moveErr, time.Since(started), controller.logf)
 		failures = errors.Join(failures, moveErr)
 	}
 	return pass, failures

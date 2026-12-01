@@ -171,7 +171,7 @@ func newDurableRequestService(
 	}
 	return &DurableRequestService{
 		topology: topology, ledger: ledger, runner: runner, pins: pins, acks: acks,
-		recovery: newDurableRequestRecoveryDemand(),
+		recovery: NewDurableRequestRecoveryDemand(),
 	}, nil
 }
 
@@ -824,7 +824,11 @@ func (service *DurableRequestService) driveOnce(
 		if retireErr := retirer.RetireTerminal(ctx, execution); retireErr != nil {
 			return DurableRequestOutcome{}, errors.Join(retireErr, ErrDurableRequestUnresolved)
 		}
-		return durableRequestTypedOutcome(terminal.Terminal)
+		outcome, err := durableRequestTypedOutcome(terminal.Terminal)
+		if err == nil && !outcome.Committed {
+			outcome.AbortRefusal = terminal.AbortRefusal
+		}
+		return outcome, err
 	}
 	var advanced *durableRequestAdvancedError
 	if errors.As(runErr, &advanced) {

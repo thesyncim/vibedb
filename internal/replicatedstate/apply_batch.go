@@ -722,6 +722,7 @@ func (m *Machine) nextBatchState(
 		FenceOriginDigest:          current.FenceOriginDigest, FenceApplied: current.FenceApplied,
 		HistoricalFenceCount: current.HistoricalFenceCount, HistoricalFenceSlots: current.HistoricalFenceSlots,
 		UnfencedSessionSlots: current.UnfencedSessionSlots,
+		TransitionRefusal:    current.TransitionRefusal,
 	}
 }
 

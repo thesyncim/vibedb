@@ -46,7 +46,14 @@ type RecordKind uint8
 const (
 	RecordPut    RecordKind = 1
 	RecordDelete RecordKind = 2
+	// RecordGap marks Raft log indexes that left the source log before they
+	// were archived. Its key is GapKey(group) and its value EncodeGap(from, to).
+	RecordGap RecordKind = 3
 )
+
+func validRecordKind(kind RecordKind) bool {
+	return kind == RecordPut || kind == RecordDelete || kind == RecordGap
+}
 
 // WALRecord represents a single archived WAL mutation.
 // When yielded by SegmentDecoder.Decode, Key and Value alias the decoder's
@@ -121,7 +128,7 @@ func (e *SegmentEncoder) AppendRecord(rec WALRecord) error {
 	if rec.LSN == 0 {
 		return fmt.Errorf("%w: record LSN must be > 0", ErrCorrupted)
 	}
-	if rec.Kind != RecordPut && rec.Kind != RecordDelete {
+	if !validRecordKind(rec.Kind) {
 		return fmt.Errorf("%w: invalid record kind %d", ErrCorrupted, rec.Kind)
 	}
 	if e.recordCount > 0 {
@@ -498,7 +505,7 @@ func (d *SegmentDecoder) decodePayload(data []byte, hdr SegmentHeader, fn func(W
 		if lsn == 0 {
 			return fmt.Errorf("%w: record %d has LSN 0", ErrCorrupted, i)
 		}
-		if kind != RecordPut && kind != RecordDelete {
+		if !validRecordKind(kind) {
 			return fmt.Errorf("%w: record %d has invalid kind %d", ErrCorrupted, i, kind)
 		}
 		if i == 0 {
