@@ -62,7 +62,7 @@ type VerifyReport struct {
 	// UnlistedFindings counts per-posting index findings detected beyond the
 	// per-index listing cap. Each index with any has one
 	// index-findings-truncated finding stating its share, so the listed
-	// per-posting findings plus UnlistedFindings is the exact total.
+	// per-posting findings plus UnlistedFindings is every one the walk named.
 	UnlistedFindings int
 }
 

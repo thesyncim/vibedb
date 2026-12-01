@@ -86,3 +86,50 @@ func BenchmarkCompactPrimaryFindKeyPrefixInt(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkOpenCompactPrimaryStripePrefixInt measures leaf admission of a
+// 1000-row leaf keyed by a restart-block prefix-integer stream, which decodes
+// and admits every stored integer.
+func BenchmarkOpenCompactPrimaryStripePrefixInt(b *testing.B) {
+	for _, width := range []string{"variable", "fixed"} {
+		b.Run(width, func(b *testing.B) {
+			keys := make([][]byte, 1000)
+			for at := range keys {
+				id := (at*7919)%100000 + 1
+				if width == "fixed" {
+					keys[at] = fmt.Appendf(nil, "@k-%06d", id)
+				} else {
+					keys[at] = fmt.Appendf(nil, "@k-%d", id)
+				}
+			}
+			slices.SortFunc(keys, bytes.Compare)
+			records := make([]CommonPrimaryLeafRecord, len(keys))
+			for row, key := range keys {
+				records[row] = CommonPrimaryLeafRecord{
+					Key: key, Value: CommonPrimaryLeafValue{Inline: fmt.Appendf(nil, `{"r":%d}`, row)},
+				}
+			}
+			storeID := unifiedTestStoreID()
+			page, err := EncodeBestCompactPrimaryStripe(
+				make([]byte, CommonPrimaryLeafMaxExtentBytes),
+				CommonPrimaryLeafHeader{StoreID: storeID, Generation: 1, Bucket: 0},
+				storeID, records, NewUnifiedPrimaryLeafBuilder(),
+			)
+			if err != nil {
+				b.Fatal(err)
+			}
+			logicalID, _ := CommonPrimaryLeafLogicalID(0)
+			ref := PageRef{
+				Offset: 4096, Length: uint32(len(page)), LogicalID: logicalID,
+				Generation: 1, Kind: PagePrimaryLeaf,
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if _, err := OpenCompactPrimaryStripe(page, storeID, 0, ref, 1, unifiedTestBounds()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

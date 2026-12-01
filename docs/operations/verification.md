@@ -46,7 +46,7 @@ the document count the root records. `Len` and full scans read that count.
 
 | Finding kind | Meaning |
 | --- | --- |
-| `document-count` | The primary graph holds a different number of rows than the root counts. Every page can be sound and the count still wrong, for example after a write that point lookup did not match to its existing row was counted as a new one. A full scan of such a store also fails, because it checks the rows it visits against the same count. |
+| `document-count` | The primary graph holds a different number of rows than the root counts. Every page can be sound and the count still wrong, for example after a write that point lookup did not match to its existing row was counted as a new one. `RangeRawCurrent` on such a store also fails, because it checks the rows it visits against the same count. |
 
 Stores written before point lookup found variable-width prefix-integer keys
 (`@k-13` sorting before `@k-2` in one leaf) can carry this damage and, in an
@@ -105,9 +105,11 @@ Limits:
   primary graph together with its posting cannot be detected.
 - Full-text (tin) indexes and skip indexes are not checked.
 - Each index lists at most 32 per-posting findings and counts the rest in
-  `unlisted=`, so listed plus unlisted per-posting findings is the exact
-  total. Postings are named for every mismatched primary bucket, 64 buckets
-  per extra pass over the index.
+  `unlisted=`, so listed plus unlisted is every per-posting finding the walk
+  names. Postings are named for every mismatched primary bucket, 64 buckets
+  per extra pass over the index. Two rows of a `UNIQUE` index that share a
+  term and both lack postings are named only when their buckets fall in the
+  same pass.
 - Cost: one extra decode of every row (including its overflow chain) per
   index, plus one pass over every index leaf. Memory grows with the number of
   primary leaves, not postings. Only mismatched buckets are read a second
