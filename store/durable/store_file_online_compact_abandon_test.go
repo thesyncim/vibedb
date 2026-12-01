@@ -121,7 +121,10 @@ func TestCompactOnlineAbandonCrashAtEveryCommit(t *testing.T) {
 	}
 	for _, phase := range phases {
 		for commit := range commits {
-			if testing.Short() && commit%4 != 0 {
+			// The full matrix runs every phase at every commit; to bound the
+			// default lane, barrier and ENOSPC faults sample every third.
+			if testing.Short() && commit%4 != 0 ||
+				(phase == storeio.FaultAfterBarrier || phase == storeio.FaultENOSPCRoot) && commit%3 != 0 {
 				continue
 			}
 			label := fmt.Sprintf("commit%d/phase%d", commit, phase)

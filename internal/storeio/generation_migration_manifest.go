@@ -366,10 +366,11 @@ func validGenerationMigrationStagingState(m GenerationMigrationManifest) bool {
 // ValidateGenerationMigrationAdvance rejects rollback or identity substitution
 // before a newer manifest record is made durable.
 func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManifest) error {
-	// The advance into Abandoned drops a list written for a target that was
-	// never installed and a growth intent whose root never published; the
-	// abandon list that follows replaces them.
-	abandoning := next.Phase == GenerationMigrationAbandoned && previous.Phase != GenerationMigrationAbandoned
+	// Until its abandon list is recorded, an Abandoned manifest may drop a
+	// list written for a target that was never installed and a growth intent
+	// whose root never published; the abandon list replaces them.
+	abandoning := next.Phase == GenerationMigrationAbandoned && !next.RetirementListWritten() &&
+		!(previous.Phase == GenerationMigrationAbandoned && previous.RetirementListWritten())
 	if previous.StoreID != next.StoreID || previous.MigrationID != next.MigrationID ||
 		previous.SourceGeneration != next.SourceGeneration ||
 		previous.TargetGeneration != next.TargetGeneration || next.Phase < previous.Phase ||
