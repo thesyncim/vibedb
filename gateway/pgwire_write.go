@@ -553,6 +553,15 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
 		return p.execDistributedWrite(ctx, args)
 	}
+	// A standalone RETURNING statement runs in its own interactive
+	// transaction, which stages the complete new or old document of every
+	// row it writes. The durable autocommit path commits the write but its
+	// direct recipe carries no complete RETURNING documents, so it answered
+	// INSERT ... RETURNING with no rows and UPDATE ... RETURNING with an
+	// error after committing.
+	if p.returning != nil && s.state == driver.SessionIdle && s.backend != nil && s.backend.DistributedTxn != nil {
+		return p.execDistributedWrite(ctx, args)
+	}
 	if s.state == driver.SessionInTransaction {
 		if s.backend == nil || s.backend.WriteBatch == nil || p.returning != nil || p.insertSelectSQL != "" {
 			return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")

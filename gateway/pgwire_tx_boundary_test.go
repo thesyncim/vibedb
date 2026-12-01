@@ -88,6 +88,30 @@ func TestPGWireLockingSelectGuaranteeOrRefusal(t *testing.T) {
 	}
 }
 
+// A standalone INSERT/UPDATE/DELETE ... RETURNING on the cluster runs in its
+// own interactive transaction, which carries every written document; the
+// durable autocommit path committed the row but returned none of them.
+func TestPGWireClusterStandaloneReturningReturnsTheWrittenRows(t *testing.T) {
+	h, server, writes := newTxBoundaryServer(t)
+	client := openSQLDiagnosticWireSession(t, server)
+	rows := wireRows(t, client.query(t, fmt.Sprintf(
+		`INSERT INTO messages (id, n) VALUES ('%s', 1), ('%s', 2) RETURNING id, n`, h.leftKey, h.rightKey)))
+	if len(rows) != 2 {
+		t.Fatalf("INSERT ... RETURNING rows = %v, want 2", rows)
+	}
+	rows = wireRows(t, client.query(t, fmt.Sprintf(`UPDATE messages SET n = n + 10 WHERE id = '%s' RETURNING n`, h.leftKey)))
+	if len(rows) != 1 || rows[0][0] != "11" {
+		t.Fatalf("UPDATE ... RETURNING rows = %v, want [[11]]", rows)
+	}
+	rows = wireRows(t, client.query(t, fmt.Sprintf(`DELETE FROM messages WHERE id = '%s' RETURNING n`, h.rightKey)))
+	if len(rows) != 1 || rows[0][0] != "2" {
+		t.Fatalf("DELETE ... RETURNING rows = %v, want [[2]]", rows)
+	}
+	if got := writes.Load(); got != 0 {
+		t.Fatalf("RETURNING statements reached the autocommit write path %d times", got)
+	}
+}
+
 // copyIn sends one COPY ... FROM STDIN with its data and CopyDone in a single
 // pipeline and returns every message through ReadyForQuery.
 func copyIn(t *testing.T, client sqlDiagnosticWireSession, sql string, data string) map[byte][][]byte {
