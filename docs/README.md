@@ -37,6 +37,7 @@ Start with [Architecture](architecture.md) and the [Design guide](design/README.
   [Exactly-once writes](design/exactly-once-writes.md) ·
   [Distributed transactions](design/distributed-transactions.md) ·
   [Reads, leases, and time](design/reads-and-time.md) ·
+  [Snapshot-read checker](design/snapshot-history-checker.md) ·
   [Topology changes](design/topology-changes.md) ·
   [Backup and restore](design/backup-restore.md) ·
   [Security model](design/security.md)

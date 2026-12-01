@@ -66,7 +66,8 @@ flowchart TD
   `tracing`, `kubeoperator`, `k8soperator`, `servicetls`, `serviceauthz`,
   `servicemetrics`, `serviceerrors`, `processprofile`, `conformance`,
   `featurestate`, `sqloracle`, `sqllogictest`, `tpch`, `unsafeaudit`,
-  `rf3bench`, `rf3testfixture`.
+  `rf3bench`, `rf3testfixture`, `histcheck` (snapshot-read history checker),
+  `snapshotmodel` (its executable reference model).
 
 ## Nested modules and directories
 
