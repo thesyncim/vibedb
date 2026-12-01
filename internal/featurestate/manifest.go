@@ -99,6 +99,19 @@ var Distributed = []Feature{
 		}},
 	},
 	{
+		Name: "Snapshot reads at one timestamp across groups",
+		Primitive: Stage{StatusNo, "No snapshot-read feature exists. internal/snapshotmodel is an executable specification of the intended design and internal/histcheck an independent history checker; neither is used by any serving path. In the model, strong reads and writes are linearizable regardless of clock skew and every read at T is consistent and unfractured. By default two writes on disjoint groups through different gateways may take timestamps out of real-time order by up to the clock skew, so a read at a timestamp between them can see the later write without the earlier one (causal reverse); an optional StrictOrder mode with clock rounds and stamping leases makes that order exact at the cost of a confirmation round per write.", []Reference{
+			ref("internal/snapshotmodel/model.go", "Run"), ref("internal/histcheck/check.go", "CheckHistory"),
+		}},
+		Integrated: Stage{StatusNo, "No serving path stamps Raft entries with an HLC or keeps a replicated per-group commit clock. Non-transactional multi-group reads take independent per-group cuts; the interactive-transaction HLC ReadCut is a separate mechanism this row does not cover.", nil},
+		Shipped:    Stage{StatusNo, "No command exposes snapshot reads.", nil},
+		Qualification: Stage{StatusNo, "Tests run the checker against the model: the unmutated model passes it over seed sweeps in every profile, StrictOrder keeps real-time timestamp order exact under skew, cuts, restarts and joins, and each of 22 seeded model bugs is caught by the check that exists for it on fixed seeds. Against current code the checker reports a fractured read when an injected, legal delay holds one leg of a cross-group read_batch across a durable two-group write; that is the documented limitation of per-group cuts.", []Reference{
+			ref("internal/snapshotmodel/model_test.go", "TestModelSweepPassesChecker"), ref("internal/snapshotmodel/strict_test.go", "TestStrictOrderIsExactUnderChaos"),
+			ref("internal/snapshotmodel/model_test.go", "TestMutationsAreCaught"),
+			ref("internal/raftservice/snapshot_history_rf3_test.go", "TestRF3CrossGroupReadBatchFracturesADurableWrite"),
+		}},
+	},
+	{
 		Name: "Bounded distributed metrics",
 		Primitive: Stage{StatusYes, "Fixed-width counters and gauges observe proposal commands and bytes, authoritative commit-index advancements and committed entries, applied entries, persisted Ready steps, snapshot apply, ReadIndex completion, Raft faults, checkpoints, WAL, backup, snapshot transfer, replica actions, split control, and target bootstrap. Group and node cuts use no unbounded labels.", []Reference{
 			ref("internal/raftservice/progress_metrics.go", "ProgressMetrics"), ref("internal/servicemetrics/service.go", "StageMetricsSnapshot"),
