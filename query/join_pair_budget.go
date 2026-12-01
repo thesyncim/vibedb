@@ -42,7 +42,16 @@ type joinPairBudget struct {
 	base    int64
 	perPair int64
 	active  bool
+	// node charges used to the statement's node reservation. Join budgets
+	// are admitted only by the execution's calling goroutine.
+	node ownedNodeAccount
 }
+
+// chargeNode charges the committed pair workspace to the node reservation.
+// Pair addresses are appended before their count is committed, so this
+// charge follows the growth it describes; the build and text admissions
+// charge before theirs.
+func (b *joinPairBudget) chargeNode() error { return b.node.charge(b.used) }
 
 func normalizeJoinPairBytes(options ExecOptions) (int64, error) {
 	bytes := options.JoinPairBytes
@@ -121,6 +130,9 @@ func (b *joinPairBudget) admitBuild(bytes int64) error {
 			Limit: b.limit,
 		}
 	}
+	if err := b.node.charge(required); err != nil {
+		return err
+	}
 	b.used = required
 	return nil
 }
@@ -157,6 +169,9 @@ func (b *joinPairBudget) admitText(bytes int) error {
 			Bytes: need,
 			Limit: b.limit,
 		}
+	}
+	if err := b.node.charge(b.used + add); err != nil {
+		return err
 	}
 	b.used += add
 	return nil

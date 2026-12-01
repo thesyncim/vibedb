@@ -103,7 +103,7 @@ func (client *ReplicatedNodeClient) probeReplicatedBound(ctx context.Context, ro
 			return nil, err
 		}
 	}
-	if !validReplicatedUnauthorizedWithoutState(response) {
+	if !validReplicatedTerminalWithoutState(response) {
 		if catalog && response != nil && catalogCommandProgression(route.Command, response.State.Fence.Command) {
 			route.Command = response.State.Fence.Command
 		}

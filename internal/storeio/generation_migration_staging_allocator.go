@@ -35,7 +35,9 @@ func AppendGenerationMigrationStagingExtent(
 		return data, GenerationMigrationManifest{}, fmt.Errorf("%w: migration staging append", ErrInvalidWrite)
 	}
 	manifest, err := manifestStore.Load()
-	if err != nil || manifest.Phase == GenerationMigrationPublished || manifest.PendingExtentBytes != 0 {
+	if err != nil || manifest.Phase == GenerationMigrationPublished ||
+		manifest.Phase == GenerationMigrationAbandoned && manifest.RetirementListWritten() ||
+		manifest.PendingExtentBytes != 0 {
 		if err != nil {
 			return data, GenerationMigrationManifest{}, err
 		}
@@ -49,12 +51,15 @@ func AppendGenerationMigrationStagingExtent(
 	pending.PendingFirstLogicalID = expectedNextLogicalID
 	pending.PendingLogicalIDCount = totalLogicalIDs
 	if err := manifestStore.Advance(pending); err != nil {
-		return data, GenerationMigrationManifest{}, err
+		// The intent may be durable despite the error: report it so the
+		// caller treats the growth as outcome-unknown.
+		return data, pending, err
 	}
-	pending, err = manifestStore.Load()
+	loaded, err := manifestStore.Load()
 	if err != nil {
-		return data, GenerationMigrationManifest{}, err
+		return data, pending, err
 	}
+	pending = loaded
 	reservation, publishedFileEnd, err := reserve(totalBytes, totalLogicalIDs)
 	if err != nil {
 		return data, pending, err
@@ -65,10 +70,33 @@ func AppendGenerationMigrationStagingExtent(
 		publishedFileEnd != expectedFileEnd+totalBytes {
 		return data, pending, fmt.Errorf("%w: migration reservation witness", ErrInvalidWrite)
 	}
+	linked, err := linkGenerationMigrationStagingExtent(
+		file, manifestStore, pending, reservation, pageSize, publishedFileEnd,
+	)
+	if err != nil {
+		return data, pending, err
+	}
+	data = UnrootedGenerationReservation{
+		Offset: reservation.Offset + uint64(pageSize), Length: dataBytes,
+		FirstLogicalID: reservation.FirstLogicalID + 1,
+		LogicalIDCount: dataLogicalIDs,
+	}
+	return data, linked, nil
+}
+
+// linkGenerationMigrationStagingExtent performs the last two cuts for a
+// published reservation: it writes the reservation's chain page and installs
+// it as the manifest's chain tail.
+func linkGenerationMigrationStagingExtent(
+	file *os.File, manifestStore *GenerationMigrationManifestStore,
+	manifest GenerationMigrationManifest, reservation UnrootedGenerationReservation,
+	pageSize uint32, publishedFileEnd uint64,
+) (GenerationMigrationManifest, error) {
+	totalBytes := reservation.Length
 	extent := GenerationMigrationStagingExtent{
 		Offset: reservation.Offset, Length: reservation.Length,
 		FirstLogicalID: reservation.FirstLogicalID,
-		LogicalIDCount: reservation.LogicalIDCount, DataBytes: dataBytes,
+		LogicalIDCount: reservation.LogicalIDCount, DataBytes: totalBytes - uint64(pageSize),
 	}
 	chainRef := PageRef{
 		Offset: reservation.Offset, LogicalID: reservation.FirstLogicalID,
@@ -76,7 +104,7 @@ func AppendGenerationMigrationStagingExtent(
 		Kind: PageMigrationStagingChain,
 	}
 	image := make([]byte, pageSize)
-	_, err = EncodeGenerationMigrationStagingChainPage(
+	_, err := EncodeGenerationMigrationStagingChainPage(
 		image, manifest.StoreID, manifest.MigrationID, manifest.TargetGeneration,
 		chainRef.LogicalID, manifest.StagingChainSequence+1,
 		manifest.StagingChainTail, manifest.StagingExtentCount+1,
@@ -85,15 +113,15 @@ func AppendGenerationMigrationStagingExtent(
 		[]GenerationMigrationStagingExtent{extent},
 	)
 	if err != nil {
-		return data, pending, err
+		return manifest, err
 	}
 	if _, err := file.WriteAt(image, int64(chainRef.Offset)); err != nil {
-		return data, pending, err
+		return manifest, err
 	}
 	if err := file.Sync(); err != nil {
-		return data, pending, err
+		return manifest, err
 	}
-	linked := pending
+	linked := manifest
 	linked.PendingExtentOffset, linked.PendingExtentBytes = 0, 0
 	linked.PendingFirstLogicalID, linked.PendingLogicalIDCount = 0, 0
 	linked.StagingChainTail = chainRef
@@ -103,18 +131,44 @@ func AppendGenerationMigrationStagingExtent(
 	linked.StagingUsedBytes += totalBytes
 	linked.TargetFileEnd = publishedFileEnd
 	if err := manifestStore.Advance(linked); err != nil {
-		return data, pending, err
+		return manifest, err
 	}
-	linked, err = manifestStore.Load()
+	return manifestStore.Load()
+}
+
+// ResolveGenerationMigrationPendingExtent settles a staging growth that a
+// crash or an error cut after its manifest intent. It must run at open,
+// before anything can allocate, when the selected root's high waters still
+// decide the reservation exactly. A reservation whose allocator root
+// published gets its chain link written; one whose root never published
+// allocated nothing, and the migration, which can no longer grow, is marked
+// Abandoned so the next compaction frees it.
+func ResolveGenerationMigrationPendingExtent(
+	file *os.File, manifestStore *GenerationMigrationManifestStore,
+	pageSize uint32, fileEnd, nextLogicalID uint64,
+) error {
+	manifest, err := manifestStore.Load()
+	if err != nil || manifest.PendingExtentBytes == 0 {
+		return err
+	}
+	if manifest.Phase.targetRequired() {
+		return fmt.Errorf("%w: staging growth pending after the target was staged", ErrGenerationMigrationManifestCorrupt)
+	}
+	reservation, state, err := InspectGenerationMigrationPendingExtent(manifest, fileEnd, nextLogicalID)
 	if err != nil {
-		return data, GenerationMigrationManifest{}, err
+		return err
 	}
-	data = UnrootedGenerationReservation{
-		Offset: reservation.Offset + uint64(pageSize), Length: dataBytes,
-		FirstLogicalID: reservation.FirstLogicalID + 1,
-		LogicalIDCount: dataLogicalIDs,
+	if state == GenerationMigrationPendingPublished {
+		_, err = linkGenerationMigrationStagingExtent(file, manifestStore, manifest, reservation, pageSize, fileEnd)
+		return err
 	}
-	return data, linked, nil
+	abandoned := manifest
+	abandoned.Phase = GenerationMigrationAbandoned
+	abandoned.PendingExtentOffset, abandoned.PendingExtentBytes = 0, 0
+	abandoned.PendingFirstLogicalID, abandoned.PendingLogicalIDCount = 0, 0
+	abandoned.RetirementList = GenerationMigrationRetirementListHead{}
+	abandoned.RetirementCursor = GenerationMigrationRetirementCursor{}
+	return manifestStore.Advance(abandoned)
 }
 
 type GenerationMigrationPendingExtentState uint8

@@ -39,7 +39,7 @@ func run(args []string) int {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  vibedb cluster dev --replicas 1|3 [--physical-nodes 3|6] [--pg-listen address | --pg-listens address,...] [--metrics-http-listens address,...] [--table-schema file ...] --root <absolute-path>")
+	fmt.Fprintln(os.Stderr, "  vibedb cluster dev --replicas 1|3 [--physical-nodes 3|6] [--pg-listen address | --pg-listens address,...] [--metrics-http-listens address,...] [--node-max-memory-bytes N] [--table-schema file ...] --root <absolute-path>")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster init-operator --ca-cert <pem> --ca-key <pem> (--trust-domain-from <cert.pem> | --cluster-id <hex> --cluster-incarnation <hex>) --address <host:port> --server-node <hex> --out-dir <abs-path> [--roots <pem>] [--policy <path> --update-policy]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster init-node --ca-cert <pem> --ca-key <pem> (--trust-domain-from <cert.pem> | --cluster-id <hex> --cluster-incarnation <hex>) --root <abs-path> --out-dir <abs-path> --policy <abs-path> --failure-domain <name> --peer <host:port> --native <host:port> --snapshot <host:port> --control <host:port> --grant-node <hex>[,<hex>...]")
 	fmt.Fprintln(os.Stderr, "  vibedb cluster rotate-cert --ca-cert <pem> --ca-key <pem> --cert <pem> --key <pem> [--reuse-key] [--valid-for 8760h] [--node-descriptor <path>]")

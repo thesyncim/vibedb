@@ -100,6 +100,11 @@ const (
 	// extent. Making slack self-describing lets crash cleanup retire it without
 	// trusting zero-filled or filesystem-specific sparse bytes.
 	PageMigrationPadding
+	// PageMigrationRetirementList is one page of an online migration's
+	// retirement list: the extents that become free once its target is
+	// installed. The list is written while the migration still owns every
+	// extent it names and is the only input retirement reads.
+	PageMigrationRetirementList
 )
 
 // PageHeader is the decoded identity of one immutable physical page. StoreID
@@ -264,5 +269,5 @@ func validPageExtentSize(kind PageKind, size uint32) bool {
 }
 
 func validPageKind(kind PageKind) bool {
-	return kind >= PageOverflow && kind <= PageMigrationPadding
+	return kind >= PageOverflow && kind <= PageMigrationRetirementList
 }

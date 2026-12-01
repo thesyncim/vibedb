@@ -82,12 +82,13 @@ func createCollection(
 	if info.Size() != 0 {
 		return nil, ErrNotEmpty
 	}
-	normalized, err := options.normalized()
+	normalized, share, grant, err := reserveResidentAndNormalize(options, Options.normalized)
 	if err != nil {
 		return nil, err
 	}
 	var storeID [16]byte
 	if _, err := rand.Read(storeID[:]); err != nil {
+		share.Release(grant)
 		return nil, fmt.Errorf("vibedb: create collection identity: %w", err)
 	}
 	// A freshly created store is ordered-primary from its first byte:
@@ -99,8 +100,10 @@ func createCollection(
 		normalized.Durability != DurabilityAsyncVisible,
 	)
 	if err != nil {
+		share.Release(grant)
 		return nil, err
 	}
+	collection.residentShare, collection.residentGrant = share, grant
 	collection.writerLocked = true
 	locked = false
 	if err := collection.createInitialState(); err != nil {
@@ -230,12 +233,20 @@ func openCollection(
 	inline, root := recovery.Root, recovery.State
 	rootSlot, fallbackGeneration :=
 		recovery.RootSlot, recovery.FallbackGeneration
-	normalized, err := normalizeOpenedFileStoreOptions(
-		options, root, recovery.Catalog,
+	normalized, share, grant, err := reserveResidentAndNormalize(
+		options, func(options Options) (normalizedFileStoreOptions, error) {
+			return normalizeOpenedFileStoreOptions(options, root, recovery.Catalog)
+		},
 	)
 	if err != nil {
 		return nil, err
 	}
+	granted := false
+	defer func() {
+		if !granted {
+			share.Release(grant)
+		}
+	}()
 	if normalized.SealedRecoveryJournalBytes != 0 &&
 		root.JournalID == ([16]byte{}) {
 		return nil, fmt.Errorf(
@@ -260,6 +271,8 @@ func openCollection(
 	if err != nil {
 		return nil, err
 	}
+	collection.residentShare, collection.residentGrant = share, grant
+	granted = true
 	collection.physicalHighWater = physicalHighWater
 	if cfg.exactRecoveryFloor != 0 {
 		if err := collection.installExactRootRecoveryFloor(cfg.exactRecoveryFloor); err != nil {

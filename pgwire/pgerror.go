@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -78,6 +79,8 @@ const (
 	sqlstateObjectNotInPrereqState        = "55000"
 	sqlstateInternalError                 = "XX000"
 	sqlstateTooManyConnections            = "53300"
+	sqlstateDiskFull                      = "53100"
+	sqlstateOutOfMemory                   = "53200"
 	sqlstateQueryCanceled                 = "57014"
 	sqlstateUniqueViolation               = "23505"
 	sqlstateForeignKeyViolation           = "23503"
@@ -398,6 +401,12 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateProgramLimitExceeded, err.Error())
 	}
 	switch {
+	case errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded):
+		// A tripped watermark admitted nothing; the statement can be retried
+		// once the node's memory recovers.
+		return newError(sqlstateOutOfMemory, err.Error())
+	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded):
+		return newError(sqlstateDiskFull, err.Error())
 	case errors.Is(err, query.ErrCanceled):
 		return queryCanceled()
 	case errors.Is(err, query.ErrCardinalityViolation),

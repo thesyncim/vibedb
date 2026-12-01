@@ -25,7 +25,7 @@ Launches and supervises a local RF3 (or RF1 no-HA) development cluster
 ```sh
 vibedb cluster dev --root <abs-path> [--replicas 3] [--physical-nodes 3|6] \
   [--pg-listen 127.0.0.1:7432 | --pg-listens addr1,addr2,...] \
-  [--metrics-http-listens addr1,addr2,...] \
+  [--metrics-http-listens addr1,addr2,...] [--node-max-memory-bytes N] \
   [--table-schema file.sql]... [--global-index name]... \
   [--read-authority=true|false] \
   [--tls-ca-certificate ca.pem --tls-ca-key ca.key] \
@@ -34,6 +34,9 @@ vibedb cluster dev --root <abs-path> [--replicas 3] [--physical-nodes 3|6] \
 
 Child readiness timeout: 30 s; shutdown grace: 10 s; retained child log tail:
 64 KiB. Exits all children if any node stops.
+
+`--node-max-memory-bytes` passes `-max-memory-bytes` to every physical node;
+unset, each node derives its bound from a cgroup limit.
 
 `--metrics-http-listens` gives each physical node, in order, its loopback
 `/healthz`, `/readyz`, and Prometheus `/metrics` endpoint (`serve-node
@@ -130,7 +133,7 @@ All CLI `RuntimeOps` flags are preserved across `SIGHUP` manifest reloads:
 | `-execution-lanes` | `8` | Power-of-two Raft execution lanes (1–64) |
 | `-metrics-http-listen` | `""` | Loopback HTTP observability listener (`/healthz`, `/readyz`, `/metrics`) |
 | `-frontend-drain-grace-period` | `0` | Force-close lingering sessions after grace window (`0` waits indefinitely) |
-| `-max-memory-bytes` | unset | Memory admission watermark; unset derives 90% of a finite cgroup limit, explicit `0` disables ([limits](limits.md#process-memory-and-file-descriptors)) |
+| `-max-memory-bytes` | unset | Memory admission watermark and node memory plan bound; unset derives 90% of a finite cgroup limit, explicit `0` disables both ([limits](limits.md#process-memory-and-file-descriptors)) |
 | `-min-free-disk-bytes` / `-disk-watermark-path` | `0` / manifest dir | Hard minimum free filesystem bytes admission watermark |
 | `-slow-query-threshold` | `0` | Log slow reads/writes exceeding duration (`0` disables) |
 | `-controller-lease-dir` | `""` | Shared dir for durable CAS-fenced controller lease failover |

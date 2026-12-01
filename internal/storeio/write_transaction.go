@@ -569,7 +569,8 @@ func variableTransactionExtent(kind PageKind) bool {
 		PagePrimaryAnchor, PagePrimaryLeaf,
 		PagePrimaryExactRoot, PagePrimaryExactLeaf, PagePrimaryExactCatalog,
 		PagePrimaryExactPack, PagePrimaryExactInventory,
-		PageMigrationExactRun, PageMigrationStagingChain, PageMigrationPadding:
+		PageMigrationExactRun, PageMigrationStagingChain, PageMigrationPadding,
+		PageMigrationRetirementList:
 		return true
 	default:
 		return false

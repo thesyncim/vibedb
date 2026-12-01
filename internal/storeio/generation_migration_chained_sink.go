@@ -25,6 +25,24 @@ type GenerationMigrationChainedSink struct {
 	nextLogicalID, finalFileEnd uint64
 	allocatedBytes              uint64
 	scratchUsed                 int
+	// unreachable records every page the sink writes that the target never
+	// references: external-sort runs and extent padding. They go on the
+	// migration's retirement list.
+	unreachable []FreeExtent
+}
+
+// UnreachableExtents returns the run and padding pages written so far, in
+// write order with adjacent pages merged.
+func (s *GenerationMigrationChainedSink) UnreachableExtents() []FreeExtent {
+	return s.unreachable
+}
+
+func (s *GenerationMigrationChainedSink) recordUnreachable(offset, length uint64) {
+	if n := len(s.unreachable); n != 0 && s.unreachable[n-1].Offset+s.unreachable[n-1].Length == offset {
+		s.unreachable[n-1].Length += length
+		return
+	}
+	s.unreachable = append(s.unreachable, FreeExtent{Offset: offset, Length: length})
 }
 
 func NewGenerationMigrationChainedSink(
@@ -92,6 +110,9 @@ func (s *GenerationMigrationChainedSink) AllocatePage(
 	}
 	image := s.scratch[s.scratchUsed : s.scratchUsed+int(length) : s.scratchUsed+int(length)]
 	clear(image)
+	if kind == PageMigrationExactRun {
+		s.recordUnreachable(ref.Offset, uint64(length))
+	}
 	s.scratchUsed += int(length)
 	s.allocatedBytes += uint64(length)
 	return &generationMigrationChainedPage{owner: s, ref: ref, image: image}, nil
@@ -166,6 +187,7 @@ func (s *GenerationMigrationChainedSink) sealCurrentExtent() error {
 		if err := s.writer.Append(ref, page); err != nil {
 			return err
 		}
+		s.recordUnreachable(ref.Offset, uint64(s.pageSize))
 		s.nextLogicalID++
 	}
 	s.allocatedBytes = s.writer.written

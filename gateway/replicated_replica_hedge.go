@@ -210,7 +210,7 @@ func (executor *ReplicatedExecutor) probeReplicatedBounded(ctx context.Context, 
 		return replicaProbeResult{response: response, observed: endpoint, err: err}
 	}
 	response, err := observer.ProbeReplicated(ctx, route, endpoint, capability)
-	if err != nil || validReplicatedUnauthorizedWithoutState(response) {
+	if err != nil || validReplicatedTerminalWithoutState(response) {
 		return replicaProbeResult{response: response, observed: endpoint, err: err}
 	}
 	observed, err := bindReplicatedObservation(route, endpoint, response)

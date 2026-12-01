@@ -9,13 +9,7 @@ topology across rolling StatefulSet restarts. `cmd/vibedb-operator`
 `render`, `validate`, `prepare`, and `prepare-gateway` produce test PKI,
 deterministic manifests, and per-ordinal volume state, and `restore-group` and
 `adopt-restore` build restored roots. It runs no watch loop and never talks to
-the Kubernetes API.
-
-There is no reconciling operator. `internal/k8soperator` holds a
-`VibeDBCluster` spec type, manifest builders, and a single-step `Reconcile`
-function over `ClusterClient` and `NodeAdmin` interfaces; the only
-implementations of those interfaces are test fakes, and no binary or other
-package imports it.
+the Kubernetes API; there is no reconciling operator.
 
 ## Topology and checks
 

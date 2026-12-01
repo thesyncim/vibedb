@@ -23,51 +23,48 @@ type onlineCompactionBuild struct {
 	router    *storeio.ResidentPrimaryRouter
 	epoch     *primaryExactEpoch
 	documents uint64
+	// retirement is the durable list of what the install makes free.
+	retirement storeio.GenerationMigrationRetirementListHead
 }
 
-func onlineMigrationTargetRootExactMatch(
+// onlineMigrationInstalled reports whether root installed manifest's target.
+// The install root sets root.MigrationInstalledGeneration and every later
+// root carries it until the root that clears the manifest locator, so the
+// answer survives any number of later writes. A manifest phase that
+// disagrees with the marker is corruption: Published is written only after
+// the install root is durable, and only Ready or Published can have one.
+func onlineMigrationInstalled(
 	root storeio.StateRoot, manifest storeio.GenerationMigrationManifest,
-) bool {
-	return manifest.Phase >= storeio.GenerationMigrationReady &&
-		manifest.TargetPrimaryRoot != (storeio.PageRef{}) &&
-		root.Generation >= manifest.TargetGeneration &&
-		(manifest.CapturedSequence == 0 || root.Generation > manifest.CapturedSequence) &&
-		root.PrimaryRoot == manifest.TargetPrimaryRoot &&
-		root.ExactIndexRoot == manifest.TargetExactIndexRoot &&
-		root.PageCatalogHead == manifest.TargetCatalogHead
+) (bool, error) {
+	if root.MigrationInstalledGeneration == 0 {
+		if manifest.Phase == storeio.GenerationMigrationPublished {
+			return false, fmt.Errorf("%w: published migration without an installed target",
+				storeio.ErrGenerationMigrationManifestCorrupt)
+		}
+		return false, nil
+	}
+	if !(manifest.Phase == storeio.GenerationMigrationReady || manifest.Phase == storeio.GenerationMigrationPublished) ||
+		root.MigrationInstalledGeneration != manifest.CapturedSequence+1 {
+		return false, fmt.Errorf("%w: install marker %d against phase %d captured at %d",
+			storeio.ErrGenerationMigrationManifestCorrupt, root.MigrationInstalledGeneration,
+			manifest.Phase, manifest.CapturedSequence)
+	}
+	return true, nil
 }
 
-func onlineMigrationTargetRootInstalled(
-	root storeio.StateRoot, manifest storeio.GenerationMigrationManifest,
-) bool {
-	if manifest.Phase < storeio.GenerationMigrationReady {
-		return false
-	}
-	// While the manifest is still Ready (not yet Published), only an exact
-	// match against the staged TargetPrimaryRoot proves the target superblock
-	// was installed. A foreground write on top of SourcePrimaryRoot after
-	// reopen also mutates PrimaryRoot and advances Generation, and must NEVER
-	// be mistaken for an installed target generation.
-	if manifest.Phase == storeio.GenerationMigrationReady {
-		return onlineMigrationTargetRootExactMatch(root, manifest)
-	}
-	if root.Generation < manifest.TargetGeneration {
-		return false
-	}
-	if manifest.CapturedSequence != 0 && root.Generation <= manifest.CapturedSequence {
-		return false
-	}
-	if root.PrimaryRoot == manifest.SourcePrimaryRoot {
-		return false
-	}
-	return true
-}
-
-// reconcileOnlineMigrationOnOpenLocked closes the crash window between durable
-// target-superblock publication and advancing the migration manifest from Ready
-// to Published. Because it runs at open before journal replay or any foreground
-// write can mutate PrimaryRoot, an exact match against TargetPrimaryRoot is
-// unambiguous.
+// reconcileOnlineMigrationOnOpenLocked settles every migration state a
+// crash or a sticky failure can leave, before journal replay or any
+// allocation, so that nothing reachable from here makes the store refuse to
+// open:
+//
+//   - A pending staging growth is linked when the selected root published its
+//     reservation, and otherwise abandons the migration. A growth intent is
+//     recorded only against a durable root under the writer, so the selected
+//     root is either that root or the reservation root after it.
+//   - A Ready manifest becomes Published when the root carries the install
+//     marker, and Abandoned when it does not: the install never became
+//     durable, and nothing may later mistake a newer root for it.
+//   - A retirement intent is adopted or discarded against the root's free set.
 func (c *Collection) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState) error {
 	if state == nil || state.root.MigrationManifestOffset == 0 {
 		return nil
@@ -78,18 +75,78 @@ func (c *Collection) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState)
 	if err != nil {
 		return err
 	}
+	if err := storeio.ResolveGenerationMigrationPendingExtent(
+		c.file, manifestStore, uint32(c.options.PageSize),
+		state.fileEnd, state.root.NextLogicalID,
+	); err != nil {
+		return err
+	}
 	manifest, err := manifestStore.Load()
 	if err != nil {
 		return err
 	}
-	if manifest.Phase == storeio.GenerationMigrationReady &&
-		onlineMigrationTargetRootExactMatch(state.root, manifest) {
-		manifest.Phase = storeio.GenerationMigrationPublished
-		if err := manifestStore.Advance(manifest); err != nil {
+	installed, err := onlineMigrationInstalled(state.root, manifest)
+	if err != nil {
+		return err
+	}
+	if manifest.Phase == storeio.GenerationMigrationReady {
+		next := manifest
+		if installed {
+			next.Phase = storeio.GenerationMigrationPublished
+		} else {
+			next.Phase = storeio.GenerationMigrationAbandoned
+			next.RetirementList = storeio.GenerationMigrationRetirementListHead{}
+			next.RetirementCursor = storeio.GenerationMigrationRetirementCursor{}
+		}
+		if err := manifestStore.Advance(next); err != nil {
+			return err
+		}
+		if manifest, err = manifestStore.Load(); err != nil {
 			return err
 		}
 	}
-	return nil
+	return c.resolveOnlineMigrationRetirementIntentLocked(state, manifestStore, manifest)
+}
+
+// settleOnlineMigrationBaseLocked refuses a collection with a sticky
+// persistence failure and makes the current root durable, so a migration
+// step records nothing in its manifest against high waters a crash could
+// still take back. On the deferred lanes the structural flush checkpoints;
+// on async-visible and the chain-fence sync lane it waits for the committer.
+// The caller holds writer.
+func (c *Collection) settleOnlineMigrationBaseLocked() (*fileStoreState, error) {
+	if c.closed {
+		return nil, ErrClosed
+	}
+	if failure := c.PersistenceError(); failure != nil {
+		return nil, failure
+	}
+	if err := c.rejectCheckpointGroupOwner(); err != nil {
+		return nil, err
+	}
+	if err := c.flushPendingForStructural(); err != nil {
+		return nil, err
+	}
+	state := c.state.Load()
+	if state == nil {
+		return nil, ErrClosed
+	}
+	if !c.deferredCanonicalLane() {
+		if err := c.waitPublished(state.root.Generation); err != nil {
+			return nil, err
+		}
+	}
+	return state, nil
+}
+
+// poisonOnlineMigration makes a migration failure whose durable outcome this
+// process cannot know sticky. Only a reopen, which reads the root and the
+// manifest that survived, settles it.
+func (c *Collection) poisonOnlineMigration(what string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return c.poisonJournal(fmt.Errorf("vibedb: online compaction %s: %w", what, err))
 }
 
 func emptyMigrationPublicationDescriptor() ([]byte, error) {
@@ -103,14 +160,11 @@ func (c *Collection) beginOnlineGenerationMigrationLocked() (*storeio.Generation
 	if c == nil || c.closed || c.file == nil {
 		return nil, storeio.GenerationMigrationManifest{}, ErrClosed
 	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	state, err := c.settleOnlineMigrationBaseLocked()
+	if err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
-	if err := c.flushPendingForStructural(); err != nil {
-		return nil, storeio.GenerationMigrationManifest{}, err
-	}
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+	if state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return nil, storeio.GenerationMigrationManifest{}, storeio.ErrInvalidWrite
 	}
 	if state.root.MigrationManifestOffset != 0 {
@@ -159,6 +213,34 @@ func (c *Collection) beginOnlineGenerationMigrationLocked() (*storeio.Generation
 	nextState.root.Generation = generation
 	nextState.root.NextLogicalID = tx.NextLogicalID()
 	nextState.root.MigrationManifestOffset = reservation.Offset
+	// The manifest is durable before the root that names it, so every root
+	// with a locator has a manifest to open. If that root never lands, the
+	// manifest bytes lie past the file end and the next begin overwrites them.
+	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(c.file, int64(reservation.Offset))
+	if err != nil {
+		return nil, storeio.GenerationMigrationManifest{}, err
+	}
+	var migrationID [16]byte
+	for migrationID == ([16]byte{}) {
+		if _, err := rand.Read(migrationID[:]); err != nil {
+			return nil, storeio.GenerationMigrationManifest{}, err
+		}
+	}
+	if err := manifestStore.Create(storeio.GenerationMigrationManifest{
+		StoreID: c.storeID, MigrationID: migrationID,
+		Phase:                storeio.GenerationMigrationCopying,
+		SourceGeneration:     nextState.root.Generation,
+		TargetGeneration:     nextState.root.Generation + 1,
+		SourceFileEnd:        nextState.fileEnd,
+		SourceNextLogicalID:  nextState.root.NextLogicalID,
+		SourcePrimaryRoot:    nextState.root.PrimaryRoot,
+		SourceExactIndexRoot: nextState.root.ExactIndexRoot,
+		SourceCatalogHead:    nextState.root.PageCatalogHead,
+		SourceCatalogBytes:   nextState.root.PageCatalogBytes,
+		SourceIndexCount:     nextState.root.IndexCount,
+	}); err != nil {
+		return nil, storeio.GenerationMigrationManifest{}, err
+	}
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	if err := tx.PublishInline(nextState.root, c.inlineFree); err != nil {
@@ -180,33 +262,7 @@ func (c *Collection) beginOnlineGenerationMigrationLocked() (*storeio.Generation
 	if err != nil {
 		return nil, storeio.GenerationMigrationManifest{}, err
 	}
-	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(c.file, int64(reservation.Offset))
-	if err != nil {
-		return nil, storeio.GenerationMigrationManifest{}, err
-	}
-	var migrationID [16]byte
-	for migrationID == ([16]byte{}) {
-		if _, err := rand.Read(migrationID[:]); err != nil {
-			return nil, storeio.GenerationMigrationManifest{}, err
-		}
-	}
-	manifest := storeio.GenerationMigrationManifest{
-		StoreID: c.storeID, MigrationID: migrationID,
-		Phase:                storeio.GenerationMigrationCopying,
-		SourceGeneration:     nextState.root.Generation,
-		TargetGeneration:     nextState.root.Generation + 1,
-		SourceFileEnd:        nextState.fileEnd,
-		SourceNextLogicalID:  nextState.root.NextLogicalID,
-		SourcePrimaryRoot:    nextState.root.PrimaryRoot,
-		SourceExactIndexRoot: nextState.root.ExactIndexRoot,
-		SourceCatalogHead:    nextState.root.PageCatalogHead,
-		SourceCatalogBytes:   nextState.root.PageCatalogBytes,
-		SourceIndexCount:     nextState.root.IndexCount,
-	}
-	if err := manifestStore.Create(manifest); err != nil {
-		return nil, storeio.GenerationMigrationManifest{}, err
-	}
-	manifest, err = manifestStore.Load()
+	manifest, err := manifestStore.Load()
 	return manifestStore, manifest, err
 }
 
@@ -290,22 +346,14 @@ func (c *Collection) growOnlineMigrationStaging(
 	var reservation storeio.UnrootedGenerationReservation
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return reservation, storeio.GenerationMigrationManifest{}, ErrClosed
-	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	// Foreground publications can accumulate between staging grows. Make
+	// them durable while the observer is still attached, before the growth
+	// intent names the high waters: the intent must name a durable root, or
+	// a crash could select an older one that matches neither the intent nor
+	// its reservation.
+	state, err := c.settleOnlineMigrationBaseLocked()
+	if err != nil {
 		return reservation, storeio.GenerationMigrationManifest{}, err
-	}
-	// Foreground packed publications can accumulate between staging grows.
-	// Materialize them while the observer is still attached before the allocator
-	// root advances the physical generation; otherwise a later grow could leap
-	// over an unmaterialized logical cut.
-	if err := c.flushPendingForStructural(); err != nil {
-		return reservation, storeio.GenerationMigrationManifest{}, err
-	}
-	state := c.state.Load()
-	if state == nil {
-		return reservation, storeio.GenerationMigrationManifest{}, storeio.ErrInvalidWrite
 	}
 	if c.onlineMigrationObserver != nil {
 		if err := c.committer.SetPublicationObserver(nil); err != nil {
@@ -318,11 +366,18 @@ func (c *Collection) growOnlineMigrationStaging(
 	pageSize := uint64(c.options.PageSize)
 	dataBytes := max(minimumDataBytes, uint64(c.options.MaxPageSize))
 	dataBytes = (dataBytes + pageSize - 1) &^ (pageSize - 1)
-	return storeio.AppendGenerationMigrationStagingExtent(
+	reservation, manifest, err := storeio.AppendGenerationMigrationStagingExtent(
 		c.file, manifestStore, state.fileEnd, state.root.NextLogicalID,
 		uint32(c.options.PageSize), dataBytes, minimumLogicalIDs,
 		c.publishOnlineMigrationReservationLocked,
 	)
+	if err != nil && manifest.PendingExtentBytes != 0 {
+		// The growth's intent may be durable and its allocator root may be
+		// too. Only the high waters at the next open decide which, so nothing
+		// may allocate before then.
+		err = c.poisonOnlineMigration("staging growth", err)
+	}
+	return reservation, manifest, err
 }
 
 // CompactOnline rewrites the live primary graph into bounded same-file staging
@@ -351,6 +406,10 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 		c.writer.Unlock()
 		return total, err
 	}
+	if failure := c.PersistenceError(); failure != nil {
+		c.writer.Unlock()
+		return total, failure
+	}
 	c.onlineCompactionWait.Add(1)
 	defer c.onlineCompactionWait.Done()
 	c.writer.Unlock()
@@ -365,11 +424,18 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 		if err != nil {
 			return total, err
 		}
-		if onlineMigrationTargetRootInstalled(state.root, manifest) {
+		installed, err := onlineMigrationInstalled(state.root, manifest)
+		if err != nil {
+			return total, err
+		}
+		if installed {
 			if manifest.Phase != storeio.GenerationMigrationPublished {
+				// Open settles Ready, and an attempt that installs advances
+				// it under its own writer hold, so this only finishes an
+				// advance whose failure left the collection sticky.
 				manifest.Phase = storeio.GenerationMigrationPublished
 				if err := manifestStore.Advance(manifest); err != nil {
-					return total, err
+					return total, c.poisonOnlineMigration("published manifest", err)
 				}
 			}
 			total.SourceFileEnd = manifest.SourceFileEnd
@@ -379,11 +445,9 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 			total.StagingExtentCount = manifest.StagingExtentCount
 			return total, c.retirePublishedOnlineMigration()
 		}
-		// Copying/Ready — or a Published manifest whose target superblock never
-		// became durable on disk — without an installed target root is a
-		// crash-abandoned generation. Its authenticated extent chain makes
-		// whole-reservation cleanup exact; begin a fresh source cut after
-		// clearing it.
+		// A migration whose target root was never installed is abandoned.
+		// Its authenticated extent chain makes whole-reservation cleanup
+		// exact; begin a fresh source cut after clearing it.
 		if err := c.abandonOnlineMigration(); err != nil {
 			return total, err
 		}
@@ -415,231 +479,6 @@ func (c *Collection) CompactOnline() (OnlineCompactionReport, error) {
 		}
 	}
 	return total, storeio.ErrGenerationMigrationStarved
-}
-
-func (c *Collection) abandonOnlineMigration() error {
-	state := c.state.Load()
-	if state == nil || state.root.MigrationManifestOffset == 0 {
-		return nil
-	}
-	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
-		c.file, int64(state.root.MigrationManifestOffset),
-	)
-	if err != nil {
-		return err
-	}
-	manifest, err := manifestStore.Load()
-	if err != nil {
-		return err
-	}
-	if onlineMigrationTargetRootInstalled(state.root, manifest) {
-		return storeio.ErrPublicationConflict
-	}
-	retired := make([]storeio.FreeExtent, 0, min(cap(c.retireScratch), int(manifest.StagingExtentCount)+1))
-	retired, err = storeio.AppendGenerationMigrationStagingRetirements(
-		retired, c.file, manifest, make([]byte, c.options.PageSize), state.root.Generation,
-	)
-	if err != nil {
-		return err
-	}
-	if len(retired) == cap(retired) {
-		return storeio.ErrRetiredExtentCapacity
-	}
-	retired = append(retired, storeio.FreeExtent{
-		Offset:            state.root.MigrationManifestOffset,
-		Length:            uint64(2 * storeio.GenerationMigrationManifestBytes),
-		RetiredGeneration: state.root.Generation,
-	})
-	return c.retireOnlineMigrationMetadata(retired)
-}
-
-func (c *Collection) retirePublishedOnlineMigration() error {
-	state := c.state.Load()
-	if state == nil || state.root.MigrationManifestOffset == 0 {
-		return nil
-	}
-	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
-		c.file, int64(state.root.MigrationManifestOffset),
-	)
-	if err != nil {
-		return err
-	}
-	manifest, err := manifestStore.Load()
-	if err != nil {
-		return err
-	}
-	if manifest.Phase != storeio.GenerationMigrationPublished ||
-		!onlineMigrationTargetRootInstalled(state.root, manifest) {
-		return storeio.ErrPublicationConflict
-	}
-	driver := storeio.GenerationMigrationRetirementDriver{
-		Manifest: manifestStore, Cache: c.cache, File: c.file,
-		Scratch:  make([]byte, c.options.MaxPageSize),
-		PageSize: uint32(c.options.PageSize), MaxPageSize: uint32(c.options.MaxPageSize),
-		BatchExtents:  min(4096, cap(c.retireScratch)),
-		RetireDurably: c.retireOnlineMigrationExtents,
-	}
-	for {
-		done, err := driver.Step()
-		if err != nil {
-			return err
-		}
-		if done {
-			break
-		}
-	}
-	manifest, err = manifestStore.Load()
-	if err != nil {
-		return err
-	}
-	state = c.state.Load()
-	if state == nil || state.root.MigrationManifestOffset == 0 {
-		return nil
-	}
-	metadata := make([]storeio.FreeExtent, 0, min(cap(c.retireScratch), int(manifest.StagingExtentCount)+1))
-	metadata, err = storeio.AppendGenerationMigrationChainRetirements(
-		metadata, c.file, manifest, make([]byte, c.options.PageSize), state.root.Generation,
-	)
-	if err != nil {
-		return err
-	}
-	if len(metadata) == cap(metadata) {
-		return storeio.ErrRetiredExtentCapacity
-	}
-	metadata = append(metadata, storeio.FreeExtent{
-		Offset:            state.root.MigrationManifestOffset,
-		Length:            uint64(2 * storeio.GenerationMigrationManifestBytes),
-		RetiredGeneration: state.root.Generation,
-	})
-	return c.retireOnlineMigrationMetadata(metadata)
-}
-
-func samePhysicalExtent(a, b storeio.FreeExtent) bool {
-	return a.Offset == b.Offset && a.Length == b.Length
-}
-
-// retireOnlineMigrationExtents persists one bounded visitor batch through the
-// ordinary free-log grammar. Repeated delivery after a crash is idempotent by
-// physical identity; the fresh publication generation is a conservative fence.
-func (c *Collection) retireOnlineMigrationExtents(extents []storeio.FreeExtent) (err error) {
-	return c.retireOnlineMigrationExtentsAndMaybeClear(extents, false)
-}
-
-func (c *Collection) retireOnlineMigrationMetadata(extents []storeio.FreeExtent) error {
-	return c.retireOnlineMigrationExtentsAndMaybeClear(extents, true)
-}
-
-func (c *Collection) retireOnlineMigrationExtentsAndMaybeClear(
-	extents []storeio.FreeExtent, clearManifest bool,
-) (err error) {
-	c.writer.Lock()
-	defer c.writer.Unlock()
-	if c.closed {
-		return ErrClosed
-	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
-		return err
-	}
-	if err := c.flushPendingForStructural(); err != nil {
-		return err
-	}
-	state := c.state.Load()
-	if state == nil || len(extents) == 0 || len(extents) > cap(c.retireScratch) ||
-		clearManifest && state.root.MigrationManifestOffset == 0 {
-		return storeio.ErrRetiredExtentCapacity
-	}
-	existing := c.reclaimer.AppendPending(c.freeFenced[:0])
-	c.retireScratch = c.retireScratch[:0]
-	for _, extent := range extents {
-		known := false
-		for _, held := range existing {
-			if samePhysicalExtent(extent, held) {
-				known = true
-				break
-			}
-		}
-		if !known {
-			for _, held := range c.reusable {
-				if samePhysicalExtent(extent, held) {
-					known = true
-					break
-				}
-			}
-		}
-		if known {
-			continue
-		}
-		extent.RetiredGeneration = state.root.Generation
-		c.retireScratch = append(c.retireScratch, extent)
-	}
-	if len(c.retireScratch) == 0 && !clearManifest {
-		return nil
-	}
-	generation := state.root.Generation + 1
-	if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
-		return err
-	}
-	tx, err := c.beginWriteTransaction(c.options.singleDocumentTransactionPages, storeio.WriteTransactionOptions{
-		StoreID: c.storeID, Generation: generation,
-		PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
-		NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
-		ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
-		ReusablePromoter: c.reusableExtentPromoter(),
-	})
-	if err != nil {
-		return err
-	}
-	reserved := false
-	defer func() {
-		if err != nil {
-			if reserved {
-				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
-			}
-			err = errors.Join(err, tx.Abort())
-		}
-	}()
-	freeLog, err := c.syncFreeLogFor(tx, state, c.options.freeFoldLimit)
-	if err != nil {
-		return err
-	}
-	descriptor, err := emptyMigrationPublicationDescriptor()
-	if err != nil {
-		return err
-	}
-	if err = tx.SetPublicationDescriptor(descriptor); err != nil {
-		return err
-	}
-	next := &fileStoreState{root: state.root, fileEnd: tx.FileEnd(), freeHead: freeLog.head}
-	next.root.Generation = generation
-	next.root.NextLogicalID = tx.NextLogicalID()
-	if clearManifest {
-		next.root.MigrationManifestOffset = 0
-	}
-	nextInline := *freeLog.inline
-	if err = c.reserveFileRetirements(); err != nil {
-		return err
-	}
-	reserved = true
-	c.snapshotGate.Lock()
-	c.beginReaderFence()
-	if err = tx.PublishInline(next.root, nextInline); err == nil {
-		c.primaryRouter.Load().AdvanceGeneration(generation)
-		c.pageValidator.update(next)
-		c.publishFileState(next)
-	}
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
-	if err != nil {
-		return err
-	}
-	reserved = false
-	c.finalizeReusable()
-	c.commitFreeLog(freeLog)
-	c.inlineFree = nextInline
-	if c.deferredCanonicalLane() {
-		return c.flushPublishedPhysicalLocked()
-	}
-	return c.waitPublished(generation)
 }
 
 func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
@@ -711,17 +550,12 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return report, ErrClosed
-	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
-		return report, err
-	}
 	// A packed/overlay mutation may have advanced the logical root without a
 	// physical committer publication while the scan ran. Materialize it while
-	// the observer is still attached so the attempt is invalidated, and so a
-	// later clean attempt's conditional witness is the physical root generation.
-	if err := c.flushPendingForStructural(); err != nil {
+	// the observer is still attached so the attempt is invalidated, and make
+	// the root durable so the Ready manifest names a captured generation no
+	// crash can take back.
+	if _, err := c.settleOnlineMigrationBaseLocked(); err != nil {
 		return report, fmt.Errorf("online compaction final structural flush state=%d published=%d: %w",
 			c.state.Load().root.Generation, c.committer.PublishedGeneration(), err)
 	}
@@ -754,6 +588,7 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	}()
 	target := current.root
 	target.Generation = generation
+	target.MigrationInstalledGeneration = generation
 	target.PrimaryRoot = build.primary
 	target.ExactIndexRoot = build.exact
 	if build.catalog.Head != (storeio.PageRef{}) {
@@ -769,14 +604,27 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	if err != nil {
 		return report, err
 	}
+	// The retirement list names the source cut's pages. The dirty observer
+	// already refuses an install after any publication since the cut; this
+	// makes the list's premise explicit.
+	if current.root.PrimaryRoot != ready.SourcePrimaryRoot ||
+		current.root.ExactIndexRoot != ready.SourceExactIndexRoot ||
+		current.root.PageCatalogHead != ready.SourceCatalogHead {
+		return report, storeio.ErrGenerationMigrationStarved
+	}
 	ready.Phase = storeio.GenerationMigrationReady
 	ready.CapturedSequence = current.root.Generation
 	ready.AppliedSequence = ready.CapturedSequence
 	ready.TargetPrimaryRoot = build.primary
 	ready.TargetExactIndexRoot = build.exact
 	ready.TargetCatalogHead = build.catalog.Head
+	ready.RetirementList = build.retirement
+	ready.RetirementCursor = storeio.GenerationMigrationRetirementCursor{Page: build.retirement.Tail}
+	// From the Ready advance on, every failure is sticky: the advance or the
+	// install root may have landed despite its error, and only a reopen,
+	// which reads the install marker, settles the phase.
 	if err := manifestStore.Advance(ready); err != nil {
-		return report, fmt.Errorf("online compaction ready manifest: %w", err)
+		return report, c.poisonOnlineMigration("ready manifest", err)
 	}
 
 	nextState := &fileStoreState{root: target, fileEnd: current.fileEnd, freeHead: current.freeHead}
@@ -788,8 +636,8 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 	if err := storeio.PublishStagedStateConditional(tx, current.root, target, c.inlineFree, descriptor); err != nil {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
-		return report, fmt.Errorf("online compaction conditional install expected=%d published=%d: %w",
-			current.root.Generation, c.committer.PublishedGeneration(), err)
+		return report, c.poisonOnlineMigration("conditional install", fmt.Errorf(
+			"expected=%d published=%d: %w", current.root.Generation, c.committer.PublishedGeneration(), err))
 	}
 	abort = false
 	build.router.AdvanceGeneration(generation)
@@ -815,15 +663,15 @@ func (c *Collection) compactOnlineAttempt() (OnlineCompactionReport, error) {
 		err = c.waitPublished(generation)
 	}
 	if err != nil {
-		return report, err
+		return report, c.poisonOnlineMigration("install durability", err)
 	}
 	published, err := manifestStore.Load()
 	if err != nil {
-		return report, err
+		return report, c.poisonOnlineMigration("install manifest", err)
 	}
 	published.Phase = storeio.GenerationMigrationPublished
 	if err := manifestStore.Advance(published); err != nil {
-		return report, err
+		return report, c.poisonOnlineMigration("published manifest", err)
 	}
 	report.InstalledFileEnd = nextState.fileEnd
 	report.StagingAllocatedBytes = published.StagingAllocatedBytes
@@ -873,6 +721,9 @@ func (c *Collection) buildOnlineCompactionGeneration(
 			}
 		}
 		if err := sink.Sync(); err != nil {
+			return result, err
+		}
+		if result.retirement, err = c.stageOnlineCompactionRetirementList(manifestStore, manifest, sink, result); err != nil {
 			return result, err
 		}
 		state := c.state.Load()
@@ -1032,6 +883,9 @@ func (c *Collection) buildOnlineCompactionGeneration(
 	if err := sink.Sync(); err != nil {
 		return result, err
 	}
+	if result.retirement, err = c.stageOnlineCompactionRetirementList(manifestStore, manifest, sink, result); err != nil {
+		return result, err
+	}
 	state := c.state.Load()
 	result.router, err = storeio.BuildResidentPrimaryRouter(c.cache, result.primary, storeio.GlobalTabletCatalogBounds{
 		StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
@@ -1048,4 +902,78 @@ func (c *Collection) buildOnlineCompactionGeneration(
 		result.epoch, err = c.buildPrimaryExactEpoch(target, result.router)
 	}
 	return result, err
+}
+
+// stageOnlineCompactionRetirementList collects everything the install will
+// make free and writes it as the migration's retirement list. It runs while
+// the build's snapshot still pins the source cut, so every source page it
+// reads is intact, and after the target sink is synced, so the target's
+// staging extents are final. The list goes into staging extents of its own.
+func (c *Collection) stageOnlineCompactionRetirementList(
+	manifestStore *storeio.GenerationMigrationManifestStore,
+	manifest storeio.GenerationMigrationManifest,
+	sink *storeio.GenerationMigrationChainedSink,
+	build onlineCompactionBuild,
+) (storeio.GenerationMigrationRetirementListHead, error) {
+	var head storeio.GenerationMigrationRetirementListHead
+	pageSize := uint32(c.options.PageSize)
+	retired := slices.Clone(sink.UnreachableExtents())
+	visit := func(ref storeio.PageRef) error {
+		retired = append(retired, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+		return nil
+	}
+	if err := storeio.VisitPrimaryGraphRefs(c.cache, manifest.SourcePrimaryRoot, storeio.GlobalTabletCatalogBounds{
+		StoreID: manifest.StoreID, SelectedRootGeneration: manifest.SourceGeneration,
+		FileEnd: manifest.SourceFileEnd, NextLogicalID: manifest.SourceNextLogicalID,
+	}, visit); err != nil {
+		return head, fmt.Errorf("online compaction retirement list: source primary graph: %w", err)
+	}
+	if manifest.SourceExactIndexRoot != (storeio.PageRef{}) {
+		if err := storeio.VisitPrimaryExactIndexRefs(c.cache, manifest.SourceExactIndexRoot, storeio.PrimaryExactIndexBounds{
+			StoreID: manifest.StoreID, Generation: manifest.SourceGeneration,
+			FileEnd: manifest.SourceFileEnd, NextLogicalID: manifest.SourceNextLogicalID,
+			AllocationQuantum: pageSize, MaxPageSize: uint32(c.options.MaxPageSize),
+			IndexCount: manifest.SourceIndexCount,
+		}, visit); err != nil {
+			return head, fmt.Errorf("online compaction retirement list: source exact index: %w", err)
+		}
+	}
+	if build.catalog.Head != (storeio.PageRef{}) {
+		extent, ok, err := storeio.GenerationMigrationSourceCatalogExtent(manifest, pageSize)
+		if err != nil {
+			return head, err
+		}
+		if ok {
+			retired = append(retired, extent)
+		}
+	}
+	staged, err := manifestStore.Load()
+	if err != nil {
+		return head, err
+	}
+	retired, err = storeio.AppendGenerationMigrationChainLinks(retired, c.file, staged, make([]byte, pageSize))
+	if err != nil {
+		return head, err
+	}
+	retired, err = storeio.NormalizeGenerationMigrationRetirements(retired, pageSize)
+	if err != nil {
+		return head, err
+	}
+	listSink, err := storeio.NewGenerationMigrationChainedSink(
+		c.file, c.storeID, manifest.TargetGeneration, pageSize, 4<<20, 1,
+		make([]byte, pageSize),
+		func(bytes, logicalIDs uint64) (storeio.UnrootedGenerationReservation, storeio.GenerationMigrationManifest, error) {
+			return c.growOnlineMigrationStaging(manifestStore, bytes, logicalIDs)
+		},
+	)
+	if err != nil {
+		return head, err
+	}
+	head, err = storeio.WriteGenerationMigrationRetirementList(
+		listSink, manifest.MigrationID, pageSize, staged.TargetFileEnd, retired,
+	)
+	if err != nil {
+		return head, err
+	}
+	return head, listSink.Sync()
 }

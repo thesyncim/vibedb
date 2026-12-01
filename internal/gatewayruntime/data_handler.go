@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -57,6 +58,12 @@ func nativeDataResponseForError(err error) nativeDataWireResponse {
 		return nativeDataError(nativeDataResponseInternal, false)
 	}
 	switch {
+	case errors.Is(err, resourceguard.ErrMemoryWatermarkExceeded):
+		// A tripped watermark admits nothing; the same read can succeed once the
+		// node's memory or free disk recovers.
+		return nativeDataError(nativeDataResponseOutOfMemory, true)
+	case errors.Is(err, resourceguard.ErrDiskWatermarkExceeded):
+		return nativeDataError(nativeDataResponseDiskFull, true)
 	case errors.Is(err, raftservice.ErrServingFence), errors.Is(err, gateway.ErrStaleGeneration):
 		// A definite data-route fence remains the public failure even when the
 		// trusted topology refresh also fails validation, authorization, or

@@ -7,6 +7,7 @@ import (
 	"net"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -129,7 +130,14 @@ func (runtime *Runtime) runServe() {
 			obsSrc.ControllerLease = runtime.config.ControllerLease.Status
 		}
 		if runtime.config.ResourceGuard != nil {
-			obsSrc.ResourceGuard = runtime.config.ResourceGuard.Snapshot
+			// A scrape refreshes a sample older than the sample interval, so an
+			// idle node reports current memory rather than its last admitted
+			// request's sample.
+			guard := runtime.config.ResourceGuard
+			obsSrc.ResourceGuard = func() resourceguard.Snapshot {
+				guard.MaybeRefresh()
+				return guard.Snapshot()
+			}
 		}
 		obsSrc.NodeMetrics = runtime.config.NodeMetrics
 		if pgMetrics, ok := runtime.pg.(interface{ MetricsSnapshot() pgwire.MetricsSnapshot }); ok {

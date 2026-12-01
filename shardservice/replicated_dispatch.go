@@ -24,6 +24,11 @@ type DirectSQLTarget struct {
 	Populated bool
 	RowCount  int
 	WireBytes uint64
+	// PayloadBytes is the sum of the non-null cells' wire payload lengths:
+	// the cell bytes the same result would carry over a socket. Callers that
+	// bound a retained result use it so both delivery paths reach the same
+	// verdict for the same rows.
+	PayloadBytes uint64
 }
 
 // ReplicatedCall is the transport-neutral operation envelope. SQL remains a
@@ -203,6 +208,13 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 		return &replicatedReplyLease{reply: &ReplicatedReply{Response: ReplicatedResponse{
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnauthorized,
 		}}}, nil
+	}
+	// The resource watermark applies to in-process dispatch exactly as to a
+	// socket: the embedded gateway reaches this server from paths (catalog,
+	// distributed transactions, recovery) that do not all pass a gateway-side
+	// gate, so admission is enforced here, at the one shared entry.
+	if code := server.admitReplicatedResources(&call.Request); code != ReplicatedRefusalNone {
+		return &replicatedReplyLease{reply: &ReplicatedReply{Response: *replicatedResourceRefusal(code)}}, nil
 	}
 	// SubmitOwned may outlive a canceled call. Its bytes become private only
 	// after grammar, size, authentication and shared admission have succeeded.

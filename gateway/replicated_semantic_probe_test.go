@@ -166,7 +166,7 @@ func TestReplicatedNodeDiscoveryRebindsIncarnationAndKeepsExactOperations(t *tes
 			stale.Generation--
 			staleCtx, _ := serviceauthz.WithAuthority(t.Context(), stale)
 			refused, err := client.ProbeReplicated(staleCtx, route, endpoint, serviceauthz.CapabilityDataRead)
-			if err != nil || !validReplicatedUnauthorizedWithoutState(refused) {
+			if err != nil || !validReplicatedTerminalWithoutState(refused) {
 				t.Fatalf("stale actor response=%+v err=%v", refused, err)
 			}
 			owner.mu.Lock()

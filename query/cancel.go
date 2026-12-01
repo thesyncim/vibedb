@@ -28,7 +28,15 @@ var ErrCanceled = errors.New("query: execution canceled")
 type CancelFlag struct {
 	canceled atomic.Bool
 	done     <-chan struct{}
+	// shed is an optional bound node-memory shed signal (see BindShed).
+	shed *atomic.Bool
 }
+
+// BindShed binds a node-memory shed signal: once the ledger sets it, the
+// flag reads as canceled. Like BindDone it must only be called while no
+// execution is running; BindShed(nil) removes the binding. Reset and Take do
+// not clear a set shed signal, which belongs to the statement reservation.
+func (f *CancelFlag) BindShed(shed *atomic.Bool) { f.shed = shed }
 
 // BindDone binds a cancellation channel without starting a watcher. It must
 // only be called while no execution or concurrent flag operation is running.
@@ -58,6 +66,9 @@ func (f *CancelFlag) Canceled() bool {
 		return false
 	}
 	if f.canceled.Load() {
+		return true
+	}
+	if f.shed != nil && f.shed.Load() {
 		return true
 	}
 	return f.doneCanceled()

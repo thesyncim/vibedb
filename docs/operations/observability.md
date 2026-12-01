@@ -43,6 +43,7 @@ curl -s http://127.0.0.1:9090/metrics
 | Cluster version | `vibedb_cluster_binary_version_info` | gauge | Running binary version window (`current`, `min_supported`, `max_supported` labels) |
 | TLS expiry | `vibedb_tls_cert_not_after_seconds{profile="gateway"\|"node",certificate="leaf"\|"chain"}` | gauge | Unix time the loaded leaf (`leaf`) or the earliest certificate in the presented chain (`chain`) expires; current after every `SIGHUP` reload |
 | `ResourceGuard` | `vibedb_resource_memory_bytes`, `vibedb_resource_memory_limit_bytes`, `vibedb_resource_disk_free_bytes`, `vibedb_resource_disk_min_free_bytes`, `vibedb_resource_watermark_tripped`, `vibedb_resource_admission_rejections_total` | gauge / counter | Hard process memory & free-disk admission watermarks and rejections |
+| Node memory plan | `vibedb_memory_plan_bound_bytes`, `vibedb_memory_share_bytes{share,mode}`, `vibedb_memory_share_charged_bytes{share}`, `vibedb_memory_share_refusals_total{share}`, `vibedb_memory_page_cache_grants_over_share_bytes`, `vibedb_memory_shedding`, `vibedb_memory_shed_trips_total`, `vibedb_memory_shed_statements_total`, `vibedb_memory_shed_bytes_total` | gauge / counter | The bound the plan divides (`0`: no plan); each share (`page_cache`, `query` enforced; `raft`, `connections` reported; `headroom`) and its charge (reported shares count 84 MiB per hosted Raft group and 80 MiB per PostgreSQL session and may exceed the share); refused query reservations and page-cache minimums granted past the share, with the granted capacity past it (arena capacity, not resident memory); whether statements are being shed and how many were |
 | Host limits | `vibedb_resource_memory_sample_source{source="rss_anon"\|"runtime_mapped"}`, `vibedb_resource_offheap_mapped_bytes`, `vibedb_resource_cgroup_memory_limit_bytes`, `vibedb_process_fd_limit`, `vibedb_process_open_fds` | gauge | What `vibedb_resource_memory_bytes` measures, mapped off-heap arena bytes, the cgroup limit read at startup (if finite), and soft `RLIMIT_NOFILE` against open descriptors |
 | Raft log archive (`serve-node` with `-pitr-*`) | `vibedb_pitr_archive_lag_entries`, `vibedb_pitr_archive_lag_seconds`, `vibedb_pitr_archived_records_total`, `vibedb_pitr_flush_failures_total`, `vibedb_pitr_gaps_total`, `vibedb_pitr_gap_entries_total`, `vibedb_pitr_retained_log_bytes`, `vibedb_pitr_retention_ceiling_bytes`, `vibedb_pitr_retention_ceiling_exceeded`, `vibedb_pitr_retention_ceiling_releases_total`, `vibedb_pitr_held_checkpoint_attempts_total` | gauge / counter | Committed entries not yet archived (behind each group's commit index, measured at each flush) and seconds since the archiver was last caught up; failed flush rounds; gap records and the entries they cover; retained node-log bytes (measured after a failed flush) against `-pitr-retention-ceiling-bytes` and whether checkpoints currently bypass the [hold](backup-restore.md#raft-log-archiving-and-wal-export) |
 | `pgwire` & SQL | `vibedb_pgwire_sessions`, `vibedb_pgwire_statements_tracked`, `vibedb_pgwire_statement_calls_total`, `vibedb_pgwire_statement_rows_total`, `vibedb_pgwire_statement_exec_seconds_total` | gauge / counter | Active sessions by state and cumulative `pg_stat_statements` totals |
@@ -169,9 +170,8 @@ run `vibedb cluster status --json`.
 - Pair VibeDB metrics with host CPU, disk, and network telemetry; memory and
   descriptor headroom are exported above. Shard-only `serve-rf3` has no
   Prometheus endpoint.
-- There is no distributed tracing. `internal/tracing` (an OTLP/HTTP span
-  exporter and W3C `traceparent` codec) has tests but no importer: no
-  command or library package creates a span or exports one.
+- There is no distributed tracing: no command or library package creates or
+  exports a span.
 
 ## Source map
 
@@ -179,4 +179,3 @@ run `vibedb cluster status --json`.
 - Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_read_serving_metrics.go](../../gateway/replicated_read_serving_metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
 - Raft log archive metrics: [cmd/vibedb-shard/pitr_archiver.go](../../cmd/vibedb-shard/pitr_archiver.go)
-- Unwired tracing library: [internal/tracing/tracer.go](../../internal/tracing/tracer.go)

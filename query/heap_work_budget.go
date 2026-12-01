@@ -44,6 +44,8 @@ type heapWorkBudget struct {
 	rowBytes        int64
 	groupRows       int
 	groupKeyScratch int64
+	// node charges used to the statement's node reservation.
+	node nodeAccount
 }
 
 func normalizeHeapMemoryBytes(options ExecOptions) (int64, error) {
@@ -103,6 +105,10 @@ func (b *heapWorkBudget) admit(resource string, bytes int64) error {
 			}
 		}
 		if b.used.CompareAndSwap(used, required) {
+			if err := b.node.charge(required); err != nil {
+				b.used.Add(used - required)
+				return err
+			}
 			return nil
 		}
 	}

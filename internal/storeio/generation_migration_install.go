@@ -5,7 +5,8 @@ import "fmt"
 // PublishStagedStateConditional is the short writer-exclusive installation
 // boundary for an already fsynced, unreachable generation. It preserves every
 // logical/configuration field from current, permits only physical graph/catalog
-// roots to change, and atomically publishes iff current.Generation is still the
+// roots to change, sets the migration install marker to the target's
+// generation, and atomically publishes iff current.Generation is still the
 // committer's published generation. descriptor must be the canonical topology
 // publication descriptor for observer/inventory completeness.
 func PublishStagedStateConditional(
@@ -21,6 +22,9 @@ func PublishStagedStateConditional(
 		target.Generation != tx.Generation() ||
 		target.NextLogicalID != tx.NextLogicalID() ||
 		target.PrimaryRoot == (PageRef{}) ||
+		current.MigrationManifestOffset == 0 ||
+		current.MigrationInstalledGeneration != 0 ||
+		target.MigrationInstalledGeneration != target.Generation ||
 		!stagedStateLogicalFieldsEqual(current, target) {
 		return fmt.Errorf("%w: staged state install", ErrInvalidWrite)
 	}

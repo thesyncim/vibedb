@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -46,9 +47,11 @@ type replicatedSQLLease struct {
 	point     sqldriver.ReplicatedReadLease
 	cursor    sqldriver.Cursor
 	cancel    query.CancelFlag
-	pointBuf  []byte
-	pointCut  raftservice.LinearizablePointReadCut
-	dataCut   raftservice.LinearizableDataReadCut
+	// memory is the attempt's reservation against the node query share.
+	memory   nodemem.Reservation
+	pointBuf []byte
+	pointCut raftservice.LinearizablePointReadCut
+	dataCut  raftservice.LinearizableDataReadCut
 }
 
 var replicatedSQLRequestPool = sync.Pool{
@@ -1135,8 +1138,10 @@ func executeFencedSQLBudget(ctx context.Context, source interface {
 		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
-		AggregateBytes: budget.workingBytes,
+		AggregateBytes:               budget.workingBytes,
 	}
+	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
+	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
 	if reusable, ok := source.(replicatedSQLDataReadReuseSource); ok {
 		lease, acquireErr := reusable.AcquireReplicatedDataRead(
 			ctx, cut, req.SQL, req.ParamTypes, req.PartialAggregate, options,
@@ -1230,8 +1235,10 @@ func executeFencedSQLPointBudget(
 		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
 		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
 		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
-		AggregateBytes: budget.workingBytes,
+		AggregateBytes:               budget.workingBytes,
 	}
+	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
+	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
 	if reusable, ok := source.(interface {
 		AcquireReplicatedTrustedPointReadInto(context.Context, replication.RelationID, []byte,
 			replicatedstate.PointReadResult, []byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
@@ -1437,4 +1444,32 @@ func (budget *replicatedFrameByteBudget) reserveSQL(ctx context.Context, bytes i
 		}
 		budget.waitMu.Lock()
 	}
+}
+
+// beginReplicatedSQLMemory starts one SQL attempt's reservation against the
+// installed node ledger and binds its shed signal into the attempt's flag.
+// It returns the reservation for ExecOptions.Memory, or nil when the node has
+// no memory plan.
+func beginReplicatedSQLMemory(memory *nodemem.Reservation, flag *query.CancelFlag) *nodemem.Reservation {
+	memory.Begin(nodemem.Installed())
+	if !memory.Active() {
+		return nil
+	}
+	flag.BindShed(memory.ShedSignal())
+	return memory
+}
+
+// endReplicatedSQLMemory reports a shed attempt as nodemem.ErrQueryShed
+// rather than a cancellation, unbinds the shed signal before the pooled flag
+// can be reused, and returns every byte the attempt charged.
+func endReplicatedSQLMemory(memory *nodemem.Reservation, flag *query.CancelFlag, err error) error {
+	if !memory.Active() {
+		return err
+	}
+	if err != nil && memory.Shed() && errors.Is(err, query.ErrCanceled) {
+		err = nodemem.ErrQueryShed
+	}
+	flag.BindShed(nil)
+	memory.Release()
+	return err
 }

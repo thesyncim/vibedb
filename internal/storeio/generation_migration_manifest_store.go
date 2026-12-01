@@ -67,15 +67,17 @@ func (s *GenerationMigrationManifestStore) Load() (GenerationMigrationManifest, 
 	return best, nil
 }
 
+// Create writes a fresh manifest into a newly reserved locator. Nothing
+// names the reservation yet, so whatever bytes it held are overwritten: the
+// other slot is cleared in the same write, which is synced before the root
+// that publishes the locator.
 func (s *GenerationMigrationManifestStore) Create(manifest GenerationMigrationManifest) error {
-	if _, err := s.Load(); !errors.Is(err, ErrGenerationMigrationManifestNotFound) {
-		if err == nil {
-			return fmt.Errorf("%w: migration manifest already exists", ErrInvalidWrite)
-		}
+	manifest.ManifestSequence = 1
+	var image [2 * GenerationMigrationManifestBytes]byte
+	if _, err := EncodeGenerationMigrationManifest(image[GenerationMigrationManifestBytes:], manifest); err != nil {
 		return err
 	}
-	manifest.ManifestSequence = 1
-	return s.write(manifest)
+	return s.writeAt(image[:], s.offset)
 }
 
 // Advance validates identity and monotonic progress before writing the other
@@ -92,18 +94,112 @@ func (s *GenerationMigrationManifestStore) Advance(next GenerationMigrationManif
 	if err := ValidateGenerationMigrationAdvance(previous, next); err != nil {
 		return err
 	}
-	return s.write(next)
-}
-
-func (s *GenerationMigrationManifestStore) write(manifest GenerationMigrationManifest) error {
 	var image [GenerationMigrationManifestBytes]byte
-	encoded, err := EncodeGenerationMigrationManifest(image[:], manifest)
+	encoded, err := EncodeGenerationMigrationManifest(image[:], next)
 	if err != nil {
 		return err
 	}
-	slot := manifest.ManifestSequence & 1
-	if _, err := s.file.WriteAt(encoded, s.offset+int64(slot)*GenerationMigrationManifestBytes); err != nil {
+	slot := next.ManifestSequence & 1
+	return s.writeAt(encoded, s.offset+int64(slot)*GenerationMigrationManifestBytes)
+}
+
+// writeAt writes and syncs one manifest image. Every manifest write goes
+// through it, so the test fault plan sees each one.
+func (s *GenerationMigrationManifestStore) writeAt(image []byte, at int64) error {
+	if mode := generationMigrationManifestFaultAt(s.file); mode != GenerationMigrationManifestFaultNone {
+		return s.fault(mode, image, at)
+	}
+	if _, err := s.file.WriteAt(image, at); err != nil {
 		return err
 	}
 	return s.file.Sync()
+}
+
+// RecordRetirementIntent records, before a retirement root publishes at
+// generation, the cursor and ordinal that root's batch reaches.
+func (s *GenerationMigrationManifestStore) RecordRetirementIntent(
+	generation uint64, cursor GenerationMigrationRetirementCursor, ordinal uint64,
+) error {
+	m, err := s.Load()
+	if err != nil {
+		return err
+	}
+	if generation == 0 || m.RetirementIntentGeneration != 0 {
+		return fmt.Errorf("%w: retirement intent", ErrInvalidWrite)
+	}
+	m.RetirementIntentGeneration = generation
+	m.RetirementIntentCursor = cursor
+	m.RetirementIntentOrdinal = ordinal
+	return s.Advance(m)
+}
+
+// AdoptRetirementIntent moves the cursor to the recorded intent once its root
+// is durable.
+func (s *GenerationMigrationManifestStore) AdoptRetirementIntent() error {
+	m, err := s.Load()
+	if err != nil {
+		return err
+	}
+	if m.RetirementIntentGeneration == 0 {
+		return fmt.Errorf("%w: no retirement intent", ErrInvalidWrite)
+	}
+	m.RetirementCursor, m.RetirementOrdinal = m.RetirementIntentCursor, m.RetirementIntentOrdinal
+	clearRetirementIntent(&m)
+	return s.Advance(m)
+}
+
+func clearRetirementIntent(m *GenerationMigrationManifest) {
+	m.RetirementIntentGeneration = 0
+	m.RetirementIntentCursor = GenerationMigrationRetirementCursor{}
+	m.RetirementIntentOrdinal = 0
+}
+
+// ResolveRetirementIntent settles an intent left by a crash or by a failed
+// publication against the selected root, before anything can allocate. freed
+// reports whether an extent lies inside the selected root's free or fenced
+// set. The batch landed when the root is at or past the intent's generation
+// and its free set holds every extent of the batch: the intent is adopted. It
+// never landed when the root is older and holds none of them: the intent is
+// discarded and the batch is retired again. Any other combination means the
+// root and the manifest disagree, and resolution fails instead of guessing.
+func (s *GenerationMigrationManifestStore) ResolveRetirementIntent(
+	rootGeneration uint64, scratch []byte, freed func(FreeExtent) bool,
+) error {
+	m, err := s.Load()
+	if err != nil || m.RetirementIntentGeneration == 0 {
+		return err
+	}
+	if freed == nil {
+		return fmt.Errorf("%w: retirement intent resolver", ErrInvalidWrite)
+	}
+	want := m.RetirementIntentOrdinal - m.RetirementOrdinal
+	batch, cursor, err := AppendGenerationMigrationRetirementBatch(
+		make([]FreeExtent, 0, min(want, 1<<16)), s.file, m, m.RetirementCursor, int(want), scratch,
+	)
+	if err != nil {
+		return err
+	}
+	if uint64(len(batch)) != want || cursor != m.RetirementIntentCursor {
+		return fmt.Errorf("%w: retirement intent does not match the list", ErrGenerationMigrationManifestCorrupt)
+	}
+	contained := 0
+	for _, extent := range batch {
+		if freed(extent) {
+			contained++
+		}
+	}
+	landed := rootGeneration >= m.RetirementIntentGeneration
+	switch {
+	case landed && contained == len(batch):
+		m.RetirementCursor, m.RetirementOrdinal = m.RetirementIntentCursor, m.RetirementIntentOrdinal
+	case !landed && contained == 0:
+	default:
+		return fmt.Errorf(
+			"%w: retirement intent at generation %d against root %d with %d of %d extents free",
+			ErrGenerationMigrationManifestCorrupt, m.RetirementIntentGeneration,
+			rootGeneration, contained, len(batch),
+		)
+	}
+	clearRetirementIntent(&m)
+	return s.Advance(m)
 }

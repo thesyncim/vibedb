@@ -11,6 +11,11 @@
 // pauses) plus the storemem and storeio anonymous mmap arena counters, which
 // the Go runtime cannot see. Disk uses platform free-space queries. Hot-path
 // AdmitRead and AdmitWrite calls perform only atomic loads in steady state.
+//
+// A serving node also binds the node memory ledger (StartNode): every memory
+// sample is passed to nodemem.Ledger.Observe, which sheds running statements
+// above the watermark, so the memory bound applies to admitted work and not
+// only to new requests.
 package resourceguard
 
 import (
@@ -22,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 )
@@ -48,9 +54,17 @@ type Options struct {
 	MinFreeDiskBytes uint64
 	SampleInterval   time.Duration
 
+	// Ledger, when non-nil, observes every memory sample: a sample above the
+	// node plan's watermark sheds in-flight statements (nodemem.Ledger.Observe).
+	// The ledger's slow path in turn drives MaybeRefresh, so statement growth
+	// samples memory without a timer.
+	Ledger *nodemem.Ledger
+
 	// Optional test hooks overriding the OS/runtime samplers.
 	sampleMemory func() uint64
-	sampleDisk   func(path string) (uint64, error)
+	// now overrides the sample clock (nanoseconds); nil uses the wall clock.
+	now        func() int64
+	sampleDisk func(path string) (uint64, error)
 	// statusReader replaces the retained /proc/self/status descriptor; a
 	// non-nil value is used on every platform.
 	statusReader io.ReaderAt
@@ -79,8 +93,11 @@ type Guard struct {
 	sampleIntervalNS int64
 
 	sampleMemory func() uint64
-	sampleDisk   func(path string) (uint64, error)
-	status       io.ReaderAt
+	// now is the sample clock in nanoseconds; tests replace it.
+	now        func() int64
+	sampleDisk func(path string) (uint64, error)
+	status     io.ReaderAt
+	ledger     *nodemem.Ledger
 
 	refreshMu sync.Mutex
 	// statusBuf is the fixed pread target for status; guarded by refreshMu.
@@ -117,8 +134,13 @@ func New(opts Options) *Guard {
 		minFreeDiskBytes: opts.MinFreeDiskBytes,
 		sampleIntervalNS: interval.Nanoseconds(),
 		sampleMemory:     opts.sampleMemory,
+		now:              opts.now,
 		sampleDisk:       diskFn,
 		status:           status,
+		ledger:           opts.Ledger,
+	}
+	if g.now == nil {
+		g.now = func() int64 { return time.Now().UnixNano() }
 	}
 	g.Refresh()
 	return g
@@ -163,7 +185,7 @@ func (g *Guard) Refresh() {
 	}
 	g.refreshMu.Lock()
 	defer g.refreshMu.Unlock()
-	g.refreshLocked(time.Now().UnixNano())
+	g.refreshLocked(g.now())
 }
 
 // Snapshot returns the most recently sampled values and rejection counts.
@@ -184,8 +206,17 @@ func (g *Guard) Snapshot() Snapshot {
 	}
 }
 
+// MaybeRefresh samples if the last sample is older than the sample interval
+// and no other goroutine is sampling. It is the node ledger's slow-path
+// sampler: lock-free (TryLock) and syscall-free while the sample is fresh.
+func (g *Guard) MaybeRefresh() {
+	if g != nil {
+		g.maybeRefresh()
+	}
+}
+
 func (g *Guard) maybeRefresh() {
-	now := time.Now().UnixNano()
+	now := g.now()
 	last := g.lastSample.Load()
 	if now-last < g.sampleIntervalNS {
 		return
@@ -206,6 +237,7 @@ func (g *Guard) refreshLocked(nowNS int64) {
 		g.memSource.Store(uint32(source))
 		g.memoryBytes.Store(mem)
 		g.memTripped.Store(mem > g.maxMemoryBytes)
+		g.ledger.Observe(mem)
 	}
 	if g.minFreeDiskBytes > 0 && g.diskPath != "" {
 		if avail, err := g.sampleDisk(g.diskPath); err == nil {
