@@ -183,7 +183,8 @@ Nothing reaches a shard before `COMMIT`.
   (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"payload_mismatch"|"route_mismatch"}`)
   with its intents held; no abort path exists for it.
 - Interactive transactions have in-process tests on real RF3 owners
-  (two gateways, coordinator abandonment) but no process-level fault test.
+  (two gateways, coordinator abandonment) and a fault-free process test
+  (`TestPGXClusterEndpoint`), but no process-level fault test.
 
 ## Source map
 
