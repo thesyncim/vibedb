@@ -10,8 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
 
-func TestBuildDurableRequestLogicalProgramReservesOneLiveWave(t *testing.T) {
-	var liveBytes, liveChunks uint64
+func TestBuildDurableRequestLogicalProgramReservesItsOwnLargestWave(t *testing.T) {
 	for _, count := range []int{1, 2, 65, 512} {
 		t.Run(fmt.Sprintf("participants_%d", count), func(t *testing.T) {
 			build := durableRequestProgramBuildFixture(t)
@@ -34,12 +33,16 @@ func TestBuildDurableRequestLogicalProgramReservesOneLiveWave(t *testing.T) {
 			if err != nil || resident+future > 56<<20 {
 				t.Fatalf("admission reservation resident=%d future=%d: %v", resident, future, err)
 			}
-			if count == 1 {
-				liveBytes, liveChunks = head.MaxActivePayloadBytes, head.MaxActivePayloadChunks
-			}
-			if head.MaxActivePayloadBytes != liveBytes || head.MaxActivePayloadChunks != liveChunks ||
+			// The live-wave reservation is the program's own largest command,
+			// re-derived independently of the builder, never the 16 MiB ceiling.
+			liveBytes, liveChunks, err := durableRequestProgramActivePayload(
+				program.Tenant, program.Identity.CoordinatorOrdinal, program.Targets,
+			)
+			if err != nil || head.MaxActivePayloadBytes != liveBytes || head.MaxActivePayloadChunks != liveChunks ||
+				liveBytes >= uint64(durableRequestWaveTargetBytes)+replication.MaxCommandBytes ||
 				head.MaxPendingWaveBytes != requestledger.SingleStepPendingWaveRecordBytes {
-				t.Fatal("sequential participant count inflated the live wave reservation")
+				t.Fatalf("head live=%d/%d program=%d/%d: %v", head.MaxActivePayloadBytes,
+					head.MaxActivePayloadChunks, liveBytes, liveChunks, err)
 			}
 			t.Logf("participants=%d plan=%d reserved=%d live_payload=%d chunks=%d",
 				count, head.TotalPlanBytes, resident+future, liveBytes, liveChunks)
@@ -49,14 +52,16 @@ func TestBuildDurableRequestLogicalProgramReservesOneLiveWave(t *testing.T) {
 			if head.Phase != requestledger.PhaseSealed {
 				t.Fatal("single-participant fixture must use the inline sealed plan")
 			}
-			// The tighter contract still admits the largest encoded command plus
-			// its exact group-ID target, including the final partial payload page.
+			// The contract admits the program's largest command plus its group-ID
+			// target exactly, and not one byte more.
 			payload, err := requestledger.NewPayloadBuild(head, requestledger.Digest{1}, liveBytes, liveChunks, 1)
-			if err != nil || payload.TotalBytes != uint64(len(replication.ID128{}))+replication.MaxCommandBytes {
-				t.Fatalf("maximum one-command wave was under-reserved: %+v %v", payload, err)
+			if err != nil || payload.TotalBytes != liveBytes {
+				t.Fatalf("largest wave was under-reserved: %+v %v", payload, err)
 			}
-			if _, err = requestledger.NewPayloadBuild(head, requestledger.Digest{1}, liveBytes+1, liveChunks, 1); err == nil {
-				t.Fatal("accepted payload above the authenticated runner bound")
+			over := liveBytes + 1
+			if _, err = requestledger.NewPayloadBuild(head, requestledger.Digest{1}, over,
+				(over+requestledger.MaxPlanPageBytes-1)/requestledger.MaxPlanPageBytes, 1); err == nil {
+				t.Fatal("accepted payload above the authenticated program bound")
 			}
 		})
 	}

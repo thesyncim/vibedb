@@ -31,6 +31,22 @@ Prometheus `/metrics` ([observability](observability.md)).
 | Query result / intermediate / join / heap | 64 MiB each | Statement |
 | Migration workspace & rates | 16 MiB workspace; 64 MiB/s CPU/disk, 32 MiB/s net, 2 active phases | Physical node |
 | Schema artifact retention | 1 GiB | Shard process until drain |
+| Request ledger | `request_ledger_capacity_bytes` minus `request_ledger_cleanup_reserve_bytes` (local dev cluster: 64 MiB − 8 MiB) | Ledger group |
+
+## Request-ledger budget
+
+Each non-terminal coordinated request holds a reservation from Create until
+Terminal: its head, its plan (which carries every target's mutations), its
+own largest wave command (one target's mutations, intent scopes, and up to 15
+manifest pages, not the 16 MiB command ceiling), and fixed-size future rows.
+Per-request admission therefore grows with the bytes a request writes, and
+the number of concurrent requests a budget admits is the ordinary budget
+divided by that admission. For the two-target write in the gateway tests one
+request admits 14,177 bytes (1,670 plan, 880 live payload, 11,627 head,
+open-request and fixed rows), and the local dev budget admits 4,141 of them.
+Size the budget for the concurrency of your largest writes. Refusals surface as SQLSTATE `53000` and
+`vibedb_durable_request_stalls_total{reason="ledger_capacity"}`
+([exactly-once writes](../design/exactly-once-writes.md#ledger-byte-accounting)).
 
 ## Listener connection limits
 

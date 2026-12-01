@@ -86,6 +86,35 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   enough to call `Replay` directly. No gateway component consumes the scan
   yet.
 
+### Ledger byte accounting
+
+Create admits a request only if the ledger group's ordinary budget
+(capacity minus cleanup reserve) covers the head row plus every future row the
+request may write; Terminal returns the reservation. A request's admission is
+its head and open-request index row, its plan (which carries every target's
+mutations), the live-wave payload, and fixed-size future rows (pending wave,
+continuation, route pin, terminal records, ACK, issuer sequence). The live-wave payload
+(`MaxActivePayloadBytes`) is one wave's 16-byte target group ID plus its exact
+replicated command. The gateway derives
+it at Begin from the sealed program as the largest command any wave can stage
+on the commit, abort, or conflict branch: manifest begin (coordinator scopes,
+manifest record, first 15 manifest pages, coordinator mutations), each further
+15-page manifest append, each participant prepare (scopes and mutations), and
+the fixed-size decide, fence, release, and retire commands. Every route fence
+and epoch in the command is fixed width, so the size is exact and identical on
+every gateway; the replay validator re-derives it from the plan pages and the
+protocol and terminal contract digests bind it. A program with a wave above
+`replication.MaxCommandBytes` (16 MiB) is refused at Begin. A staged payload
+above the reservation is refused before any ledger write with
+`ErrDurableRequestPayloadOverReservation`; apply also refuses it.
+
+For the two-target test write, one request admits 14,177 bytes: its 1,670-byte
+inline plan, an 880-byte live payload, and 11,627 bytes of head, open-request
+and fixed-size rows. The development budget (64 MiB capacity, 8 MiB cleanup reserve) admits
+⌊(58,720,256 − 545) / 14,177⌋ = 4,141 concurrent requests; 545 bytes is the
+issuer lane's one-time high-water row. Under a 16 MiB live-payload reservation
+the same request admitted 16,801,729 bytes, so three fit.
+
 ### Stalled requests
 
 A request whose drive cannot advance returns `ErrDurableRequestUnresolved` joined with
@@ -93,8 +122,9 @@ the sentinel that names why. Only a retained identity, revision, or byte-CAS
 conflict (ledger result 13) is `ErrDurableRequestConflict`; ledger results 14,
 15, and 16 are `ErrDurableRequestCapacity`, `ErrDurableRequestLedgerNotFound`,
 and `ErrDurableRequestStaleHome`, and a mismatched manifest descriptor, staged
-payload, or target route, a participant refusal, an unavailable pin session, or
-a pin held by another controller each have their own sentinel. Every one of
+payload, or target route, a participant refusal, an unavailable pin session, a
+pin held by another controller, or a wave payload above its sealed reservation
+each have their own sentinel. Every one of
 them makes the drive re-read the head and resume only proven progress. The
 reasons are counted in `vibedb_durable_request_stalls_total`
 ([observability](../operations/observability.md#durable-request-stall-reasons)).
@@ -119,7 +149,8 @@ client idempotency.
 
 ## Source map
 
-- Ledger & apply: [internal/requestledger/types.go](../../internal/requestledger/types.go), [internal/replicatedstate/request_ledger_apply.go](../../internal/replicatedstate/request_ledger_apply.go)
+- Ledger & apply: [internal/requestledger/types.go](../../internal/requestledger/types.go), [internal/requestledger/accounting.go](../../internal/requestledger/accounting.go), [internal/replicatedstate/request_ledger_apply.go](../../internal/replicatedstate/request_ledger_apply.go)
+- Live-payload bound: [gateway/replicated_request_payload_bound.go](../../gateway/replicated_request_payload_bound.go)
 - Service, gates & pins: [gateway/replicated_request_service.go](../../gateway/replicated_request_service.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [internal/routegate/machine.go](../../internal/routegate/machine.go), [internal/executionpin/transition.go](../../internal/executionpin/transition.go)
 - Active-pin scan: [internal/replicatedstate/execution_pin_read.go](../../internal/replicatedstate/execution_pin_read.go), [shardservice/replicated_execution_pin_scan.go](../../shardservice/replicated_execution_pin_scan.go), [gateway/replicated_native.go](../../gateway/replicated_native.go)
 - Open-request scan: [internal/requestledger/open_request_index.go](../../internal/requestledger/open_request_index.go), [internal/replicatedstate/request_ledger_open_scan.go](../../internal/replicatedstate/request_ledger_open_scan.go), [shardservice/replicated_open_request_scan.go](../../shardservice/replicated_open_request_scan.go)

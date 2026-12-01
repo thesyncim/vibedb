@@ -172,17 +172,14 @@ func (b *ManifestBuilder) Append(target TransactionTargetRef) error {
 			return b.failed
 		}
 	}
-	entryBytes := manifestEntryFixedBytes + len(target.Distribution) + len(target.Shard)
-	if b.pageCount != 0 {
-		entryBytes -= commonPrefix(b.priorDistribution[:b.priorDistLen], target.Distribution)
-		entryBytes -= commonPrefix(b.priorShard[:b.priorShardLen], target.Shard)
-	}
-	if len(b.scratch)+entryBytes+4 > ManifestSegmentBytes {
+	entryBytes, newPage := manifestEntryPlacement(len(b.scratch), b.pageCount,
+		b.priorDistribution[:b.priorDistLen], b.priorShard[:b.priorShardLen],
+		target.Distribution, target.Shard)
+	if newPage {
 		if err := b.flush(); err != nil {
 			b.failed = err
 			return err
 		}
-		entryBytes = manifestEntryFixedBytes + len(target.Distribution) + len(target.Shard)
 	}
 	if uint64(entryBytes)+b.totalBytes > MaxManifestBytes {
 		b.failed = ErrTooLarge
@@ -200,6 +197,130 @@ func (b *ManifestBuilder) Append(target TransactionTargetRef) error {
 	b.pageCount++
 	b.totalCount++
 	return nil
+}
+
+// manifestEntryPlacement is the single page-packing rule shared by
+// ManifestBuilder, which encodes pages, and ManifestLayout, which only sizes
+// them. pageBytes includes the page header and pageCount is the number of
+// entries already on the page. A prefix-compressed entry that would overflow
+// the page starts a new page, where it is stored uncompressed.
+func manifestEntryPlacement(
+	pageBytes int, pageCount uint32,
+	priorDistribution, priorShard, distribution, shard []byte,
+) (entryBytes int, newPage bool) {
+	entryBytes = manifestEntryFixedBytes + len(distribution) + len(shard)
+	if pageCount == 0 {
+		return entryBytes, false
+	}
+	compressed := entryBytes - commonPrefix(priorDistribution, distribution) - commonPrefix(priorShard, shard)
+	if pageBytes+compressed+4 > ManifestSegmentBytes {
+		return entryBytes, true
+	}
+	return compressed, false
+}
+
+// ManifestLayout computes, without encoding, the exact page lengths a
+// ManifestBuilder emits for the same ordered target identities. Every other
+// entry field is fixed width, so the layout depends only on distribution and
+// shard bytes. An identity equal to its predecessor is folded: the builder
+// folds such a target when its fields are equal and rejects it otherwise, so
+// no encodable manifest differs from this layout. The zero value is ready.
+type ManifestLayout struct {
+	pageBytes         int
+	pageCount         uint32
+	segmentCount      uint32
+	totalBytes        uint64
+	priorDistribution [MaxShardIdentityBytes]byte
+	priorShard        [MaxShardIdentityBytes]byte
+	priorDistLen      uint8
+	priorShardLen     uint8
+	havePrior         bool
+	sealed            bool
+	failed            error
+}
+
+// Append places one identity in strict (distribution, shard) order. When the
+// identity starts a new page, closed is the exact encoded length (header,
+// entries and checksum) of the page it closed; otherwise closed is zero.
+func (l *ManifestLayout) Append(distribution, shard []byte) (closed int, err error) {
+	if l.sealed {
+		return 0, ErrInvalidState
+	}
+	if l.failed != nil {
+		return 0, l.failed
+	}
+	if len(distribution) == 0 || len(distribution) > MaxShardIdentityBytes || !utf8.Valid(distribution) ||
+		len(shard) == 0 || len(shard) > MaxShardIdentityBytes || !utf8.Valid(shard) {
+		l.failed = ErrCorrupt
+		return 0, l.failed
+	}
+	priorDistribution := l.priorDistribution[:l.priorDistLen]
+	priorShard := l.priorShard[:l.priorShardLen]
+	if l.havePrior {
+		order := compareIdentityBytes(priorDistribution, priorShard, distribution, shard)
+		if order > 0 {
+			l.failed = ErrCorrupt
+			return 0, l.failed
+		}
+		if order == 0 {
+			return 0, nil
+		}
+	}
+	if l.pageBytes == 0 {
+		l.pageBytes = manifestSegmentHeaderBytes
+	}
+	entryBytes, newPage := manifestEntryPlacement(l.pageBytes, l.pageCount,
+		priorDistribution, priorShard, distribution, shard)
+	if newPage {
+		if closed, err = l.closePage(); err != nil {
+			return 0, err
+		}
+	}
+	if uint64(entryBytes)+l.totalBytes > MaxManifestBytes {
+		l.failed = ErrTooLarge
+		return 0, l.failed
+	}
+	l.pageBytes += entryBytes
+	copy(l.priorDistribution[:], distribution)
+	copy(l.priorShard[:], shard)
+	l.priorDistLen, l.priorShardLen = uint8(len(distribution)), uint8(len(shard))
+	l.havePrior = true
+	l.pageCount++
+	return closed, nil
+}
+
+// Seal closes the final page and returns its exact encoded length.
+func (l *ManifestLayout) Seal() (closed int, err error) {
+	if l.sealed {
+		return 0, ErrInvalidState
+	}
+	if l.failed != nil {
+		return 0, l.failed
+	}
+	if !l.havePrior {
+		return 0, ErrCorrupt
+	}
+	closed, err = l.closePage()
+	l.sealed = err == nil
+	return closed, err
+}
+
+// SegmentCount is the number of pages closed so far; after Seal it equals the
+// descriptor's SegmentCount.
+func (l *ManifestLayout) SegmentCount() uint32 { return l.segmentCount }
+
+func (l *ManifestLayout) closePage() (int, error) {
+	total := l.pageBytes + 4
+	if l.totalBytes+uint64(total) > MaxManifestBytes {
+		l.failed = ErrTooLarge
+		return 0, l.failed
+	}
+	l.totalBytes += uint64(total)
+	l.segmentCount++
+	// The prior identity stays for ordering; a page's first entry is never
+	// prefix-compressed (manifestEntryPlacement ignores it at pageCount 0).
+	l.pageBytes, l.pageCount = manifestSegmentHeaderBytes, 0
+	return total, nil
 }
 
 func (b *ManifestBuilder) appendEntry(target TransactionTargetRef, entryBytes int) {
