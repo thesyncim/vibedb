@@ -749,14 +749,14 @@ func TestInteractiveCommitRF3ReclaimSkipsALiveCommit(t *testing.T) {
 	pinned := identity.Key(1)
 	before := ledgerResidentBytes(t, cluster)
 	live := func(key requestledger.RequestKey) bool { return key == pinned }
-	result, err := a.requests.ReclaimIssuerLane(ctx, identity.Key, live, 8)
+	result, err := a.requests.ReclaimIssuerLane(ctx, identity.Key, live, 8, 0)
 	if err != nil || !result.Waiting || result.Pin != pinned || result.Acknowledged != 0 || result.Advances != 0 {
 		t.Fatalf("pass over a live COMMIT: %+v err=%v", result, err)
 	}
 	if after := ledgerResidentBytes(t, cluster); after != before {
 		t.Fatalf("a pass changed the ledger behind a live COMMIT: %d -> %d bytes", before, after)
 	}
-	result, err = a.requests.ReclaimIssuerLane(ctx, identity.Key, nil, 8)
+	result, err = a.requests.ReclaimIssuerLane(ctx, identity.Key, nil, 8, 0)
 	if err != nil || result.Waiting || result.Acknowledged != 1 || result.Advances != 1 {
 		t.Fatalf("pass once the COMMIT returned: %+v err=%v", result, err)
 	}

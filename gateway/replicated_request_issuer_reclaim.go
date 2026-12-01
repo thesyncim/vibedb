@@ -73,6 +73,9 @@ type DurableIssuerLaneReclaim struct {
 	// collected: only their sequence row and ACK tombstone remain until
 	// the high-water reaches them.
 	BeyondPin int
+	// BeyondNext is where the next pass behind the same pin continues its
+	// walk past the pin; the caller passes it back as beyond.
+	BeyondNext uint64
 }
 
 // ReclaimIssuerLane returns an issuer lane's ledger residue to its lane row.
@@ -90,6 +93,11 @@ type DurableIssuerLaneReclaim struct {
 // terminal's outcome, and acknowledging it first would retire the terminal
 // the client is about to read.
 //
+// While the high-water is pinned, a pass walks the sequences past the pin
+// from beyond (the previous pass's BeyondNext; zero starts right after the
+// pin) and wraps, so a tail longer than one pass's budget is covered across
+// passes instead of re-reading its first sequences every time.
+//
 // The caller must hold the lane exclusively: a concurrent Create on the same
 // lane changes the high-water revision the advance compares against.
 func (service *DurableRequestService) ReclaimIssuerLane(
@@ -97,6 +105,7 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 	keyFor func(sequence uint64) requestledger.RequestKey,
 	live func(requestledger.RequestKey) bool,
 	maxSteps uint32,
+	beyond uint64,
 ) (DurableIssuerLaneReclaim, error) {
 	var out DurableIssuerLaneReclaim
 	if service == nil || ctx == nil || keyFor == nil || maxSteps == 0 ||
@@ -128,8 +137,8 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 		}
 		if (live != nil && live(key)) || service.inflight.contains(key) {
 			out.Waiting, out.Pin = true, key
-			out.BeyondPin, err = service.settleBeyondPin(ctx, home, keyFor, live, next+1,
-				status.AdmittedSequence, maxSteps-step)
+			out.BeyondPin, out.BeyondNext, err = service.settleBeyondPin(ctx, home, keyFor, live, next+1,
+				status.AdmittedSequence, beyond, maxSteps-step)
 			return out, err
 		}
 		head, ack, applied, err := service.openHead(ctx, home, key, status.Applied)
@@ -168,8 +177,8 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 			// driver for a pass on its ledger home.
 			service.recovery.demand(home.Identity)
 			out.Waiting, out.Pin = true, key
-			out.BeyondPin, err = service.settleBeyondPin(ctx, home, keyFor, live, next+1,
-				status.AdmittedSequence, maxSteps-step)
+			out.BeyondPin, out.BeyondNext, err = service.settleBeyondPin(ctx, home, keyFor, live, next+1,
+				status.AdmittedSequence, beyond, maxSteps-step)
 			return out, err
 		default:
 			terminal, _, err := service.readTerminal(ctx, home, key, applied)
@@ -190,7 +199,9 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 
 // settleBeyondPin acknowledges and collects the terminal requests of
 // sequences first..last that a pinned high-water cannot reach yet, within
-// budget ledger steps. The high-water stays contiguous: it is the lane's one
+// budget ledger steps. It starts at from (first when from is outside the
+// range), wraps to first after last, and returns where the next pass
+// continues. The high-water stays contiguous: it is the lane's one
 // replay witness ("every sequence at or below it is retired"), so it cannot
 // pass the pinned request, and each sequence row above it stays as the proof
 // that its sequence was admitted. What a collection frees is the request's
@@ -202,45 +213,71 @@ func (service *DurableRequestService) settleBeyondPin(
 	home DurableRequestLedgerHome,
 	keyFor func(uint64) requestledger.RequestKey,
 	live func(requestledger.RequestKey) bool,
-	first, last uint64,
+	first, last, from uint64,
 	budget uint32,
-) (int, error) {
+) (int, uint64, error) {
 	settled := 0
-	for sequence := first; sequence <= last && budget > 0; sequence++ {
-		budget--
+	next, err := walkBeyondPin(first, last, from, budget, func(sequence uint64) error {
 		key := keyFor(sequence)
 		if !key.Valid() || (live != nil && live(key)) || service.inflight.contains(key) {
-			continue
+			return nil
 		}
 		head, ack, applied, err := service.openHead(ctx, home, key, 1)
 		if err != nil {
-			return settled, err
+			return err
 		}
 		switch {
 		case ack.Revision != 0 && ack.GCPhase == requestledger.AckGCComplete:
 		case ack.Revision != 0:
 			if _, err := service.acks.CollectAcknowledged(ctx, home, key); err != nil {
-				return settled, err
+				return err
 			}
 			if err := service.retireAcknowledged(ctx, home, key); err != nil {
-				return settled, err
+				return err
 			}
 			settled++
 		case head.Revision == 0 || head.Phase != requestledger.PhaseTerminal:
 		default:
 			terminal, _, err := service.readTerminal(ctx, home, key, applied)
 			if err != nil {
-				return settled, err
+				return err
 			}
 			ledgerKey := DurableRequestLedgerKey{RequestKey: key, Digest: replication.Digest(head.RequestDigest)}
 			if _, err := service.Acknowledge(ctx, ledgerKey, terminal.Revision,
 				replication.Digest(terminal.ResultDigest), DurableRequestAckToken(terminal.AckToken)); err != nil {
-				return settled, err
+				return err
 			}
 			settled++
 		}
+		return nil
+	})
+	return settled, next, err
+}
+
+// walkBeyondPin visits at most budget sequences of first..last, each at most
+// once, starting at from (first when from is outside the range) and wrapping
+// to first after last. It returns the sequence the next walk starts at: the
+// one after the last visited, or the failed one when visit fails.
+func walkBeyondPin(first, last, from uint64, budget uint32, visit func(uint64) error) (uint64, error) {
+	if first > last {
+		return first, nil
 	}
-	return settled, nil
+	if from < first || from > last {
+		from = first
+	}
+	sequence := from
+	for visited := uint64(0); visited <= last-first && budget > 0; visited++ {
+		budget--
+		if err := visit(sequence); err != nil {
+			return sequence, err
+		}
+		if sequence == last {
+			sequence = first
+		} else {
+			sequence++
+		}
+	}
+	return sequence, nil
 }
 
 // retireAcknowledged releases the execution pin of an acknowledged request,

@@ -256,7 +256,22 @@ func (c *InteractiveCommitter) commitOnce(
 	for attempt := 0; ; attempt++ {
 		if err := c.prepareLane(ctx, lane); err != nil {
 			c.releaseLane(lane, false)
+			if errors.Is(err, ErrInteractiveLaneUnusable) {
+				// Deterministic: a retry of the transaction meets it again.
+				return false, errors.Join(err, ErrDurableSQLNotAdmitted)
+			}
 			return false, interactiveNotAdmitted(err)
+		}
+		if !c.laneAdmits(lane) {
+			// Reading the lane's status found its tail at the bound after
+			// acquireUnpinned accepted it; admitting here would pass the
+			// bound. Reclaim it and take another lane.
+			c.reclaimInBackground(lane)
+			if lane, err = c.acquireUnpinned(ctx); err != nil {
+				return false, err
+			}
+			attempt--
+			continue
 		}
 		key, err = NewDurableRequestLedgerKey(lane.keyFor(lane.next), digest)
 		if err == nil {

@@ -170,10 +170,12 @@ a shard before `COMMIT`.
   the same per-mutation bounds the exact lowering applies (key and document
   bytes of the row and of every index entry, one route per group); only when
   a bound reaches its limit, two entries net onto one index entry, or the
-  bytes pass 8 MiB does it run the exact lowering. A statement is thus
-  refused for size at the statement, never first at `COMMIT`
+  bytes pass 8 MiB does it run the exact lowering. A block is thus refused
+  for size at the statement that crosses a limit
   (`TestInteractiveLimitTrackerAgreesWithGlobalIndexes`). `COMMIT` lowers
-  exactly again. The workspace (64 MiB) counts its undo log.
+  exactly again at the `COMMIT`-time catalog, so a catalog change between
+  the statement and `COMMIT` (a new index, a moved shard) can still refuse
+  the block with `54000` at `COMMIT`. The workspace (64 MiB) counts its undo log.
 - **Issuer lanes:** A gateway commits on eight request-ledger issuer lanes
   under its internal authority. Their installation identities and request
   secrets are written to the gateway's local state
@@ -196,13 +198,21 @@ a shard before `COMMIT`.
   client reads it, `TestInteractiveCommitRF3ReclaimSkipsALiveCommit`) or
   that has not reached its terminal. Past such a pin it still acknowledges
   and collects the terminals it can, leaving each one's 393-byte sequence
-  row and 706-byte ACK tombstone, and it asks recovery for a pass; a pass
-  that made no progress leaves its trigger armed. A lane whose unreclaimed
+  row and 706-byte ACK tombstone, and it asks recovery for a pass. Each pass
+  behind the same pin continues that walk where the previous one stopped
+  and wraps, so a tail longer than one pass's budget is covered across
+  passes. A pass that made no progress leaves its trigger armed, except
+  behind a `COMMIT` still running in this gateway, which acknowledges its
+  own terminal. A lane whose unreclaimed
   tail reaches 1024 sequences admits nothing new: COMMITs use the other
-  lanes, and when every lane is pinned a `COMMIT` is refused with `53000`
-  (`TestInteractiveCommitRF3PinnedLanesStopAdmitting`). The gateway logs a
-  line naming the pinning sequence and reports pinned lanes and the
-  unreclaimed tail (`InteractiveCommitter.LaneStats`). A pass over a lane
+  lanes, and a `COMMIT` is refused with `53000` only once every distinct
+  lane was found pinned; a lane another `COMMIT` holds is waited for
+  (`TestInteractiveCommitRF3PinnedLanesStopAdmitting`,
+  `TestInteractiveCommitLanesRefuseOnlyWhenEveryLaneIsPinned`). A lane whose
+  status read finds its tail at the bound after it was taken is passed over
+  too. The gateway logs a line naming the pinning sequence; the pinned lanes
+  and the unreclaimed tail are available in process
+  (`InteractiveCommitter.LaneStats`) and are not yet exported as metrics. A pass over a lane
   with no unfinished request returns the ledger to exactly its lane rows,
   including after a lost ACK or an unknown outcome that recovery finished
   (`TestInteractiveCommitRF3LaneReclaimLeavesNoResidue`); closing the
