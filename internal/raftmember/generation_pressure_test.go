@@ -184,9 +184,9 @@ func TestPipelinedWALPressureDrainsUncapturedReady(t *testing.T) {
 	command := testApplyCommand(fixture.base, completion.ClientEpoch, 2, key, document)
 	// Fill the WAL with maintenance disabled, stopping at the settled cut
 	// before an idle DriveReady can run admission maintenance. In pipelined
-	// mode one proposal can emit two Ready appends (entries + commit); if the
-	// first Ready exhausts the WAL while maintenance is still disabled, stop
-	// once the pipeline is quiescent at the full WAL cut.
+	// mode one proposal emits two Readys (entries, then commit/apply); if the
+	// entries Ready spends the last credit, stop once the pipeline is
+	// quiescent at the full WAL cut with the commit Ready still uncaptured.
 	for i := 0; ; i++ {
 		if err := fixture.wal.ReserveReady(); errors.Is(err, raftstore.ErrFull) {
 			break
@@ -201,8 +201,15 @@ func TestPipelinedWALPressureDrainsUncapturedReady(t *testing.T) {
 	if err := fixture.runtime.ConfigureWALGeneration(WALGenerationDriverOptions{IntervalTicks: 12000, Key: fixture.walKey}); err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.runtime.Propose(command); err != nil {
+	// A commit Ready left uncaptured by the fill is already the state under
+	// test, and it closes the input window: Propose is admissible only when
+	// the fill ended without one.
+	if pending, err := fixture.runtime.node.HasReady(); err != nil {
 		t.Fatal(err)
+	} else if !pending {
+		if err := fixture.runtime.Propose(command); err != nil {
+			t.Fatal(err)
+		}
 	}
 	ready, err := fixture.runtime.node.HasReady()
 	if err != nil || !ready || !fixture.runtime.pipelined.quiescent() {
