@@ -131,9 +131,9 @@ func runVerifyStore(path string) int {
 		)
 	}
 	fmt.Printf(
-		"summary root_slot=%d generation=%d file_end=%d documents=%d free_extents=%d findings=%d\n",
+		"summary root_slot=%d generation=%d file_end=%d documents=%d free_extents=%d findings=%d unlisted=%d\n",
 		report.RootSlot, report.Generation, report.FileEnd,
-		report.Documents, report.FreeExtents, len(report.Findings),
+		report.Documents, report.FreeExtents, len(report.Findings), report.UnlistedFindings,
 	)
 	if report.OK() {
 		fmt.Println("result ok")
@@ -191,9 +191,10 @@ func runVerifyDatabase(dir string) int {
 			result = "fail"
 		}
 		fmt.Printf(
-			"member collection=%q file=%s documents=%d index_check=%q row_terms=%d postings=%d findings=%d result=%s\n",
+			"member collection=%q file=%s documents=%d index_check=%q row_terms=%d postings=%d findings=%d unlisted=%d result=%s\n",
 			member.Collection, member.File, member.Report.Documents, member.Report.IndexCheck,
-			member.Report.IndexRowTerms, member.Report.IndexPostings, len(member.Report.Findings), result,
+			member.Report.IndexRowTerms, member.Report.IndexPostings, len(member.Report.Findings),
+			member.Report.UnlistedFindings, result,
 		)
 	}
 	for _, entry := range report.Unknown {

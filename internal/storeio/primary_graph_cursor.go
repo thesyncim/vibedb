@@ -54,6 +54,11 @@ type PrimaryGraphCursor struct {
 
 	spliceScratch []byte
 
+	// drainedRows counts the rows of every leaf an unbounded drain
+	// (visitAllInline) finished, so a full scan can check it against the
+	// root's document count at one addition per leaf.
+	drainedRows uint64
+
 	done bool
 }
 
@@ -624,6 +629,7 @@ func (c *PrimaryGraphCursor) visitAllInline(
 		if key != nil {
 			return key, ref, nil
 		}
+		c.drainedRows += uint64(c.leaf.Len())
 		if err := c.advanceLeaf(); err != nil {
 			c.Close()
 			return nil, PageRef{}, err
@@ -632,6 +638,16 @@ func (c *PrimaryGraphCursor) visitAllInline(
 			return nil, PageRef{}, nil
 		}
 	}
+}
+
+// DrainedRows is the number of rows in the leaves an unbounded
+// VisitInline/VisitInlineDecoded drain has finished. After a drain of a
+// cursor opened without bounds completes, it is every row the graph holds.
+func (c *PrimaryGraphCursor) DrainedRows() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.drainedRows
 }
 
 // visitCurrentLeafInlineUntil reconstructs one exact compact base span.

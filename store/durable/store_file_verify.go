@@ -59,6 +59,11 @@ type VerifyReport struct {
 	IndexRowTerms int64
 	IndexPostings int64
 	Findings      []VerifyFinding
+	// UnlistedFindings counts per-posting index findings detected beyond the
+	// per-index listing cap. Each index with any has one
+	// index-findings-truncated finding stating its share, so the listed
+	// per-posting findings plus UnlistedFindings is the exact total.
+	UnlistedFindings int
 }
 
 // OK reports whether the walk found no violations.
@@ -72,8 +77,9 @@ func (r VerifyReport) OK() bool { return len(r.Findings) == 0 }
 // catalog -> catalog-branch -> catalog-leaf -> tablet -> locator/anchor -> leaf
 // graph shape; that leaf keys are globally lexically ordered across the whole
 // traversal (which is exactly the fences-ordered / keys-within-fences invariant
-// for an ordered graph); that no two reachable pages alias one extent; and that
-// no durable free extent overlaps a reachable page.
+// for an ordered graph); that no two reachable pages alias one extent; that
+// no durable free extent overlaps a reachable page; and, when the primary walk
+// is complete, that the root's DocumentCount equals the rows it found.
 //
 // For an indexed store it also proves that every physical exact index holds
 // exactly the postings its primary rows imply (store_file_verify_index.go):
@@ -165,12 +171,20 @@ func Verify(file *os.File) (VerifyReport, error) {
 			emitted = w.idx.emitted
 		}
 		w.walkPrimary()
-		if w.idx != nil && !w.idx.disabled &&
-			len(report.Findings)-before != w.idx.emitted-emitted {
+		structural := len(report.Findings) - before
+		if w.idx != nil {
+			structural -= w.idx.emitted - emitted
+		}
+		if w.idx != nil && !w.idx.disabled && structural != 0 {
 			// A primary page that failed to open leaves its rows out of the live
 			// map; every posting into it would read as dead.
 			w.idx.disabled = true
 			w.idx.skipped = "primary graph findings"
+		}
+		if structural == 0 {
+			// Only a complete walk counts every row. This finding comes after
+			// the check above so it does not switch off the index cross-check.
+			w.checkDocumentCount()
 		}
 	}
 	if root.ExactIndexRoot != (storeio.PageRef{}) {
@@ -952,6 +966,18 @@ func (w *verifyWalker) checkLeafOrder(
 	w.lastKey = append(w.lastKey[:0], key...)
 	w.haveLast = true
 	w.report.Documents++
+}
+
+// checkDocumentCount compares the rows the primary walk found with the
+// document count the root records. Len, scans and the planner's row bounds
+// read that count, so drift (a Put counted as new over an existing row, a
+// Delete that missed its row) is damage even when every page is sound.
+func (w *verifyWalker) checkDocumentCount() {
+	if rows := uint64(w.report.Documents); rows != w.root.DocumentCount {
+		w.fail("document-count", 0, 0,
+			"primary graph holds %d rows, root records %d documents",
+			rows, w.root.DocumentCount)
+	}
 }
 
 // checkReachableOverlap proves that no two reachable pages claim overlapping
