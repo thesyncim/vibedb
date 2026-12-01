@@ -72,6 +72,14 @@ builds fail closed.
   sequence, issuer lane) followed by the request digest, catalog generation,
   manifest and authority digests, target count, contract digest, and
   ledger-home group. The pin command is 493 bytes and the pin record 649.
+  The request ledger's open-request index (prefix `0x46`) holds one row per
+  head that is not yet Terminal (Planning, Expired, Sealed or Prepared): a
+  122-byte key (prefix, 32-byte
+  ledger home, 89-byte canonical request key) and a 1-byte constant value. It
+  is written in the Create batch and deleted in the Complete batch, and counts
+  123 bytes against the ledger's resident budget. A scan entry is 146
+  bytes: request key, request digest, phase, then big-endian revision, next
+  step ordinal, and planning-lease expiry index.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).

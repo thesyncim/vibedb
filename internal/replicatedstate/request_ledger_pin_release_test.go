@@ -39,19 +39,31 @@ func seedPreparedPinLedger(t *testing.T, f machineFixture) (requestledger.HeadRe
 	headRaw, _ := requestledger.AppendHead(nil, head)
 	contRaw, _ := requestledger.AppendContinuation(nil, continuation)
 	preparedRaw, _ := requestledger.AppendPreparedTerminal(nil, prepared)
+	openKey, err := requestledger.AppendOpenRequestKey(nil, head.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rows := []transactionRowMutation{
 		newTransactionPut(requestledger.AppendHeadKey(nil, home, head.KeyDigest), headRaw),
 		newTransactionPut(requestledger.AppendContinuationKey(nil, home, head.KeyDigest), contRaw),
 		newTransactionPut(requestledger.AppendPreparedTerminalKey(nil, home, head.KeyDigest), preparedRaw),
+		// A prepared head is open, so the seeded cut carries its index row.
+		newTransactionPut(openKey, requestLedgerOpenRequestValue[:]),
 	}
 	sort.Slice(rows, func(i, j int) bool { return bytes.Compare(rows[i].key, rows[j].key) < 0 })
 	scan := newRequestLedgerImageScanner(f.machine.options.RequestLedgerCapacityBytes, f.machine.options.RequestLedgerCleanupReserveBytes, f.machine.options.RequestLedgerRange)
 	for _, row := range rows {
-		if err = scan.observe(row.key, row.value); err != nil {
+		if row.key[0] == requestledger.OpenRequestStoragePrefix {
+			err = scan.observeOpenRequest(row.key, row.value)
+		} else {
+			err = scan.observe(row.key, row.value)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err = scan.finishRequest(); err != nil {
+	if err = scan.finish(State{RequestLedgerRows: scan.rows, RequestLedgerResidentBytes: scan.resident,
+		RequestLedgerReservedBytes: scan.reserved}); err != nil {
 		t.Fatal(err)
 	}
 	next := f.machine.nextState(normalMeta(4), RecordNormal, normalEntryDigest(normalMeta(4), []byte("prepared-fixture")))

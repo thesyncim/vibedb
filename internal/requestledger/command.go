@@ -500,6 +500,8 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 	_, _ = hash.Write([]byte("vibedb/request-ledger/semantics\x00"))
 	_, _ = hash.Write([]byte("payload-build-command-epoch-u64-reserved288-digest-bound;"))
 	_, _ = hash.Write([]byte("schema-release-atomic-local-pin-and-certificate-current-gateway;"))
+	_, _ = hash.Write([]byte("open-request-index-every-non-terminal-head-create-inserts-complete-deletes;"))
+	_, _ = hash.Write([]byte("restart-admits-planning-expiry-row;resident-inline-plan-once;"))
 	for _, magic := range [...][4]byte{
 		commandMagic, headMagic, pageMagic, planMagic, pageBatchMagic,
 		pendingWaveMagic, continuationMagic, terminalMagic, ackMagic,
@@ -574,6 +576,8 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		uint64(IssuerSequenceActive), uint64(IssuerSequenceGCComplete),
 		uint64(IssuerHighwaterStoragePrefix), uint64(IssuerSequenceStoragePrefix),
 		uint64(ReadyStoragePrefix), uint64(PlanningExpiryStoragePrefix), uint64(PrincipalQuotaStoragePrefix),
+		uint64(OpenRequestStoragePrefix), OpenRequestKeyBytes, OpenRequestValueBytes,
+		uint64(OpenRequestValueMarker), OpenRequestBytes,
 		uint64(ReadinessDeriveWave), uint64(ReadinessDispatchPending),
 		uint64(ReadinessPlanningExpiry), uint64(ReadinessRestartPlanning),
 		uint64(ReadinessPinAcquiring), uint64(ReadinessPinRelease),

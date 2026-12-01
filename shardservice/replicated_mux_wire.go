@@ -317,6 +317,8 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 		e.bytes(request.RouteSettlement.Command)
 	case ReplicatedExecutionPinScan:
 		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
+	case ReplicatedOpenRequestScan:
+		encodeReplicatedOpenRequestScan(&e, request.OpenRequestScan)
 	}
 	var continuation encbuf
 	if request.Continuation != nil {
@@ -595,7 +597,7 @@ func isReplicatedReadResponseKind(kind ReplicatedResponseKind) bool {
 		kind == ReplicatedRequestLedgerReadResult ||
 		kind == ReplicatedExecutionPinReadResult || kind == ReplicatedRouteGateReadResult ||
 		kind == ReplicatedRouteSettlementResult || kind == ReplicatedReadBarrierResult ||
-		kind == ReplicatedExecutionPinScanResult
+		kind == ReplicatedExecutionPinScanResult || kind == ReplicatedOpenRequestScanResult
 }
 
 type decodedMuxRequest struct {
@@ -810,6 +812,8 @@ func decodeReplicatedMuxRequestIntoReuse(
 		req.RouteSettlement = decodeReplicatedRouteSettlement(&d)
 	case ReplicatedExecutionPinScan:
 		req.ExecutionPinScan = decodeReplicatedExecutionPinScan(&d)
+	case ReplicatedOpenRequestScan:
+		req.OpenRequestScan = decodeReplicatedOpenRequestScan(&d)
 	}
 	if len(d.b) != 0 {
 		if len(d.b) != continuationEnvelopeBytes {

@@ -15,6 +15,12 @@ import (
 
 func newRequestLedgerMachineFixture(t testing.TB, capacity uint64) machineFixture {
 	t.Helper()
+	return newRequestLedgerMachineFixtureForRange(t, capacity,
+		RequestLedgerRange{Identity: requestledger.Digest{0x91}})
+}
+
+func newRequestLedgerMachineFixtureForRange(t testing.TB, capacity uint64, ledgerRange RequestLedgerRange) machineFixture {
+	t.Helper()
 	dir := t.TempDir()
 	openCollection := func(name string, options durable.Options) CollectionTarget {
 		file, err := os.OpenFile(filepath.Join(dir, name+".vdb"), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
@@ -46,7 +52,7 @@ func newRequestLedgerMachineFixture(t testing.TB, capacity uint64) machineFixtur
 		TxnLimits:   durable.TxnLimits{MaxCollections: 2, MaxDocuments: system.Limits.MaxDistinctMutations, MaxBytes: 128 << 20},
 		MaxSessions: 128, RetryWindow: 8,
 		RequestLedgerCapacityBytes: capacity, RequestLedgerCleanupReserveBytes: 1 << 20,
-		RequestLedgerRange: RequestLedgerRange{Identity: requestledger.Digest{0x91}},
+		RequestLedgerRange: ledgerRange,
 	}
 	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)
 	if err != nil {
@@ -484,8 +490,9 @@ func TestRequestLedgerFusedAcquirePendingIsAtomicAndReplayExact(t *testing.T) {
 	if first.ResultCode != ResultApplied || !first.ExactDuplicate || first.Revision != pending.Revision {
 		t.Fatalf("first fused completion=%+v", first)
 	}
+	// Head, route pin, pending, and the open-request index row.
 	usage, err := fixture.machine.RequestLedgerUsage()
-	if err != nil || usage.Rows != 3 {
+	if err != nil || usage.Rows != 4 {
 		t.Fatalf("usage after fused apply=%+v err=%v", usage, err)
 	}
 	read := RequestLedgerReadRequest{
@@ -618,7 +625,7 @@ func TestRequestLedgerFusedAcquirePendingIsAtomicAndReplayExact(t *testing.T) {
 	advanceUsage, err := fixture.machine.RequestLedgerUsage()
 	if err != nil || advanceReleaseCompletion.ResultCode != ResultApplied ||
 		!advanceReleaseCompletion.ExactDuplicate ||
-		advanceReleaseCompletion.Revision != legacyReleasedIntent.Revision || advanceUsage.Rows != 3 {
+		advanceReleaseCompletion.Revision != legacyReleasedIntent.Revision || advanceUsage.Rows != 4 {
 		t.Fatalf("advance-release completion=%+v usage=%+v err=%v",
 			advanceReleaseCompletion, advanceUsage, err)
 	}
@@ -709,8 +716,9 @@ func TestRequestLedgerCreateSettlesWithoutSessionAndReopens(t *testing.T) {
 	if _, err := fixture.machine.ApplyNormal(normalMeta(2), create); err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	// Head and its open-request index row.
 	usage, err := fixture.machine.RequestLedgerUsage()
-	if err != nil || usage.Rows != 1 || usage.ResidentBytes == 0 || usage.ReservedBytes == 0 {
+	if err != nil || usage.Rows != 2 || usage.ResidentBytes == 0 || usage.ReservedBytes == 0 {
 		t.Fatalf("usage after create = %+v, %v", usage, err)
 	}
 	lookup, err := fixture.machine.LookupCompletion(create)
@@ -800,8 +808,9 @@ func TestRequestLedgerSequencedCreateReopensExactUsage(t *testing.T) {
 	if _, err := fixture.machine.ApplyNormal(normalMeta(2), create); err != nil {
 		t.Fatalf("sequenced create: %v", err)
 	}
+	// Head, issuer high-water, issuer sequence, and the open-request index row.
 	usage, err := fixture.machine.RequestLedgerUsage()
-	if err != nil || usage.Rows != 3 || usage.ResidentBytes == 0 || usage.ReservedBytes == 0 {
+	if err != nil || usage.Rows != 4 || usage.ResidentBytes == 0 || usage.ReservedBytes == 0 {
 		t.Fatalf("sequenced usage = %+v, %v", usage, err)
 	}
 	reopened, err := Open(
