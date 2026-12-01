@@ -235,7 +235,7 @@ func compactFindGenerators() []compactFindGenerator {
 				keys: func(rng *rand.Rand) [][]byte {
 					ids := make([]int, 0, rows)
 					for at := range rows {
-						id := at + 1
+						id := at
 						if at%8 == 3 {
 							id = 1_000_000_000_000 + rng.Intn(1_000_000_000)
 						}

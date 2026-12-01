@@ -7,32 +7,12 @@ import (
 	"testing"
 )
 
-func barePrefixIntegerDescriptor(
-	t testing.TB, count int, first, step int64,
-) compactStreamView {
-	t.Helper()
-	data := make([]byte, 18)
-	data[0] = 2
-	binary.LittleEndian.PutUint64(data[2:], uint64(first))
-	binary.LittleEndian.PutUint64(data[10:], uint64(step))
-	binaryStream, err := (compactStreamEncoding{
-		kind: compactStreamPrefixInt, count: count, data: data,
-		dict: [][]byte{nil, nil},
-	}).appendBinary(nil)
-	if err != nil {
-		t.Fatalf("append bare descriptor: %v", err)
-	}
-	view, err := openCompactStream(binaryStream)
-	if err != nil {
-		t.Fatalf("open bare descriptor: %v", err)
-	}
-	return view
-}
-
-func prefixIntegerDescriptor(
+// prefixIntegerDescriptorBytes encodes a linear prefix-integer descriptor
+// without admitting it.
+func prefixIntegerDescriptorBytes(
 	t testing.TB, count int, first, step int64,
 	prefix, suffix string, width int,
-) compactStreamView {
+) []byte {
 	t.Helper()
 	data := make([]byte, 18)
 	data[0] = 2
@@ -48,9 +28,45 @@ func prefixIntegerDescriptor(
 	if err != nil {
 		t.Fatalf("append prefix descriptor: %v", err)
 	}
-	view, err := openCompactStream(binaryStream)
+	return binaryStream
+}
+
+func barePrefixIntegerDescriptor(
+	t testing.TB, count int, first, step int64,
+) compactStreamView {
+	t.Helper()
+	return prefixIntegerDescriptor(t, count, first, step, "", "", 0)
+}
+
+func prefixIntegerDescriptor(
+	t testing.TB, count int, first, step int64,
+	prefix, suffix string, width int,
+) compactStreamView {
+	t.Helper()
+	view, err := openCompactStream(prefixIntegerDescriptorBytes(
+		t, count, first, step, prefix, suffix, width,
+	))
 	if err != nil {
 		t.Fatalf("open prefix descriptor: %v", err)
+	}
+	return view
+}
+
+// rejectedPrefixIntegerDescriptor requires admission to refuse a linear
+// descriptor with a row outside the nonnegative int64 domain, then returns
+// the unadmitted view so the arithmetic lanes' own guards stay covered.
+func rejectedPrefixIntegerDescriptor(
+	t testing.TB, count int, first, step int64,
+	prefix, suffix string, width int,
+) compactStreamView {
+	t.Helper()
+	raw := prefixIntegerDescriptorBytes(t, count, first, step, prefix, suffix, width)
+	if _, err := openCompactStream(raw); err == nil {
+		t.Fatalf("admitted descriptor count=%d first=%d step=%d", count, first, step)
+	}
+	view, ok := admittedCompactStream(raw)
+	if !ok {
+		t.Fatal("descriptor section bounds")
 	}
 	return view
 }
@@ -244,7 +260,7 @@ func TestCompactBarePrefixIntegerEqualityDomainGuards(t *testing.T) {
 		{name: "minimum-step", count: 2, first: math.MaxInt64, step: math.MinInt64},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			view := barePrefixIntegerDescriptor(t, test.count, test.first, test.step)
+			view := rejectedPrefixIntegerDescriptor(t, test.count, test.first, test.step, "", "", 0)
 			if got, supported := view.countIntegerEqual(0); supported || got != 0 {
 				t.Fatalf("malformed count=%d first=%d step=%d got=%d supported=%v",
 					test.count, test.first, test.step, got, supported)
@@ -388,8 +404,11 @@ func TestCompactPrefixIntegerSpellingArithmeticShortcut(t *testing.T) {
 	}
 }
 
+// TestCompactPrefixIntegerSpellingArithmeticOverflowFallback: admission
+// refuses a descriptor whose rows leave the nonnegative int64 domain; the
+// spelling count still evaluates an unadmitted one row by row.
 func TestCompactPrefixIntegerSpellingArithmeticOverflowFallback(t *testing.T) {
-	view := prefixIntegerDescriptor(
+	view := rejectedPrefixIntegerDescriptor(
 		t, compactStreamRestart, math.MaxInt64, 1, "id:", ":end", 0,
 	)
 	got, supported := view.countPrefixIntegerEqual(
@@ -399,7 +418,7 @@ func TestCompactPrefixIntegerSpellingArithmeticOverflowFallback(t *testing.T) {
 		t.Fatalf("overflow endpoint count=%d supported=%v want=1,true", got, supported)
 	}
 
-	view = prefixIntegerDescriptor(t, compactStreamRestart, 0, -1, "id:", ":end", 0)
+	view = rejectedPrefixIntegerDescriptor(t, compactStreamRestart, 0, -1, "id:", ":end", 0)
 	got, supported = view.countPrefixIntegerEqual([]byte("id:0:end"))
 	if !supported || got != 1 {
 		t.Fatalf("underflow endpoint count=%d supported=%v want=1,true", got, supported)
@@ -547,7 +566,7 @@ func TestCompactPrefixIntegerOrderedIntervalExtremaDeclines(t *testing.T) {
 		t.Fatal("affixed fixture rejected")
 	}
 	affixedView := compactCodecRoundTrip(t, encoded, affixed)
-	overflow := barePrefixIntegerDescriptor(t, 64, math.MaxInt64, 1)
+	overflow := rejectedPrefixIntegerDescriptor(t, 64, math.MaxInt64, 1, "", "", 0)
 	for _, test := range []struct {
 		name string
 		view compactStreamView
