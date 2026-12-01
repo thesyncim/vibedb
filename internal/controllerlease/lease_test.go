@@ -211,17 +211,209 @@ func TestElectorGracefulReleaseImmediateHandoff(t *testing.T) {
 	}
 }
 
+// slowCASStore advances a fake clock while a CompareAndSwap is in flight,
+// modelling a store write (fsync, consensus round) slower than the lease TTL.
+type slowCASStore struct {
+	Store
+	clock   *fakeClock
+	latency atomic.Int64
+}
+
+func (s *slowCASStore) CompareAndSwap(ctx context.Context, key string, expected *LeaseRecord, next LeaseRecord) (bool, LeaseRecord, error) {
+	swapped, observed, err := s.Store.CompareAndSwap(ctx, key, expected, next)
+	s.clock.Advance(time.Duration(s.latency.Load()))
+	return swapped, observed, err
+}
+
+func TestElectorAcquireConfirmedAfterTTLIsNotLeadership(t *testing.T) {
+	const key = "vibedb/controller/split"
+	const ttl = 10 * time.Second
+	clock := newFakeClock(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	store := &slowCASStore{Store: NewMemoryStore(), clock: clock}
+	store.latency.Store(int64(ttl))
+
+	acquired := make(chan uint64, 2)
+	e1, err := NewElector(store, Config{
+		Key: key, Holder: "frontend-1", LeaseTTL: ttl, Clock: clock.Now,
+		OnAcquire: func(_ context.Context, epoch uint64) { acquired <- epoch },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+
+	// The acquire write lands, but its deadline has passed by the time the
+	// store acknowledges it: the Elector must not report leadership.
+	if ok, epoch, err := e1.Step(ctx); err != nil || ok || epoch != 0 {
+		t.Fatalf("lapsed acquire Step = (%v, %d, %v), want (false, 0, nil)", ok, epoch, err)
+	}
+	if epoch, ok := e1.Lease(); ok {
+		t.Fatalf("Lease() after lapsed acquire = (%d, true), want not held", epoch)
+	}
+	if st := e1.Status(); st.Leader {
+		t.Fatalf("Status() after lapsed acquire = %+v, want not leader", st)
+	}
+	select {
+	case epoch := <-acquired:
+		t.Fatalf("OnAcquire(%d) fired for a lapsed acquire", epoch)
+	default:
+	}
+	rec, exists, err := store.Read(ctx, key)
+	if err != nil || !exists || rec.Holder != "frontend-1" || rec.Epoch != 1 || !rec.IsExpired(clock.Now()) {
+		t.Fatalf("store after lapsed acquire = (%+v, %v, %v), want expired frontend-1 record at epoch 1", rec, exists, err)
+	}
+
+	// The expired record is an ordinary lapsed lease: the next acquisition,
+	// by anyone, advances past it.
+	store.latency.Store(0)
+	if ok, epoch, err := e1.Step(ctx); err != nil || !ok || epoch != 2 {
+		t.Fatalf("Step after lapsed acquire = (%v, %d, %v), want (true, 2, nil)", ok, epoch, err)
+	}
+	if epoch := <-acquired; epoch != 2 {
+		t.Fatalf("OnAcquire epoch = %d, want 2", epoch)
+	}
+}
+
+func TestElectorRenewalConfirmedAfterTTLStepsDown(t *testing.T) {
+	const key = "vibedb/controller/split"
+	const ttl = 10 * time.Second
+	clock := newFakeClock(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	store := &slowCASStore{Store: NewMemoryStore(), clock: clock}
+
+	var lost []uint64
+	e1, err := NewElector(store, Config{
+		Key: key, Holder: "frontend-1", LeaseTTL: ttl, Clock: clock.Now,
+		OnLose: func(epoch uint64) { lost = append(lost, epoch) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := NewElector(store, Config{Key: key, Holder: "frontend-2", LeaseTTL: ttl, Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if ok, epoch, err := e1.Step(ctx); err != nil || !ok || epoch != 1 {
+		t.Fatalf("e1 acquire = (%v, %d, %v), want (true, 1, nil)", ok, epoch, err)
+	}
+
+	clock.Advance(time.Second)
+	store.latency.Store(int64(ttl))
+	if ok, epoch, err := e1.Step(ctx); err != nil || ok || epoch != 0 {
+		t.Fatalf("lapsed renewal Step = (%v, %d, %v), want (false, 0, nil)", ok, epoch, err)
+	}
+	if epoch, ok := e1.Lease(); ok {
+		t.Fatalf("Lease() after lapsed renewal = (%d, true), want not held", epoch)
+	}
+	if len(lost) != 1 || lost[0] != 1 {
+		t.Fatalf("OnLose calls = %v, want [1]", lost)
+	}
+
+	store.latency.Store(0)
+	if ok, epoch, err := e2.Step(ctx); err != nil || !ok || epoch != 2 {
+		t.Fatalf("e2 after e1 lapsed renewal = (%v, %d, %v), want (true, 2, nil)", ok, epoch, err)
+	}
+}
+
+// Run steps down through Step when its context is cancelled mid-loop, before
+// its deferred Release runs. Release must still clear the committed record so
+// a standby takes over without waiting out the TTL.
+func TestElectorReleaseAfterCancelledStepHandsOffImmediately(t *testing.T) {
+	const key = "vibedb/controller/split"
+	store := NewMemoryStore()
+	clock := newFakeClock(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	e1, err := NewElector(store, Config{Key: key, Holder: "frontend-1", LeaseTTL: 10 * time.Second, Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := NewElector(store, Config{Key: key, Holder: "frontend-2", LeaseTTL: 10 * time.Second, Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if ok, epoch, err := e1.Step(ctx); err != nil || !ok || epoch != 1 {
+		t.Fatalf("e1 acquire = (%v, %d, %v), want (true, 1, nil)", ok, epoch, err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if ok, _, err := e1.Step(cancelled); ok || !errors.Is(err, context.Canceled) {
+		t.Fatalf("e1 Step on cancelled context = (%v, %v), want (false, context.Canceled)", ok, err)
+	}
+	if epoch, ok := e1.Lease(); ok {
+		t.Fatalf("e1.Lease() after cancelled Step = (%d, true), want not held", epoch)
+	}
+	if err := e1.Release(ctx); err != nil {
+		t.Fatalf("e1.Release: %v", err)
+	}
+	rec, exists, err := store.Read(ctx, key)
+	if err != nil || !exists || rec != (LeaseRecord{Epoch: 1}) {
+		t.Fatalf("store after Release = (%+v, %v, %v), want released record at epoch 1", rec, exists, err)
+	}
+	if ok, epoch, err := e2.Step(ctx); err != nil || !ok || epoch != 2 {
+		t.Fatalf("e2 handoff at the same instant = (%v, %d, %v), want (true, 2, nil)", ok, epoch, err)
+	}
+	// A repeated Release must not disturb the new holder.
+	if err := e1.Release(ctx); err != nil {
+		t.Fatalf("second e1.Release: %v", err)
+	}
+	if epoch, ok := e2.Lease(); !ok || epoch != 2 {
+		t.Fatalf("e2.Lease() after repeated e1.Release = (%d, %v), want (2, true)", epoch, ok)
+	}
+	rec, _, _ = store.Read(ctx, key)
+	if rec.Holder != "frontend-2" || rec.Epoch != 2 {
+		t.Fatalf("store after repeated e1.Release = %+v, want frontend-2 at epoch 2", rec)
+	}
+}
+
+// A Release of a record this Elector no longer holds in the store (another
+// frontend took over after it lapsed) must not touch the store.
+func TestElectorReleaseAfterTakeoverLeavesNewHolder(t *testing.T) {
+	const key = "vibedb/controller/split"
+	store := NewMemoryStore()
+	clock := newFakeClock(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	e1, err := NewElector(store, Config{Key: key, Holder: "frontend-1", LeaseTTL: 10 * time.Second, Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, err := NewElector(store, Config{Key: key, Holder: "frontend-2", LeaseTTL: 10 * time.Second, Clock: clock.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if ok, _, err := e1.Step(ctx); err != nil || !ok {
+		t.Fatalf("e1 acquire = (%v, %v)", ok, err)
+	}
+	clock.Advance(11 * time.Second)
+	if ok, epoch, err := e2.Step(ctx); err != nil || !ok || epoch != 2 {
+		t.Fatalf("e2 takeover = (%v, %d, %v), want (true, 2, nil)", ok, epoch, err)
+	}
+	if err := e1.Release(ctx); err != nil {
+		t.Fatalf("e1.Release: %v", err)
+	}
+	if epoch, ok := e2.Lease(); !ok || epoch != 2 {
+		t.Fatalf("e2.Lease() after stale e1.Release = (%d, %v), want (2, true)", epoch, ok)
+	}
+}
+
 func TestElectorConcurrentContentionSingleLeader(t *testing.T) {
 	store := NewMemoryStore()
+	// A frozen clock keeps every lease valid until its holder releases it, so
+	// leadership moves only through Release and the test does not depend on
+	// how quickly a loaded runner schedules renewals.
+	clock := newFakeClock(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
 	const workers = 5
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
+	type term struct {
+		worker int
+		epoch  uint64
+	}
 	var activeLeaders atomic.Int32
 	var maxConcurrent atomic.Int32
-	var lastEpoch atomic.Uint64
-	var acquisitions atomic.Int64
+	terms := make(chan term, 64)
 
 	electors := make([]*Elector, workers)
 	var wg sync.WaitGroup
@@ -229,9 +421,10 @@ func TestElectorConcurrentContentionSingleLeader(t *testing.T) {
 		e, err := NewElector(store, Config{
 			Key:           "vibedb/controller/split",
 			Holder:        fmt.Sprintf("frontend-%d", i),
-			LeaseTTL:      60 * time.Millisecond,
-			RenewInterval: 15 * time.Millisecond,
-			RetryInterval: 10 * time.Millisecond,
+			LeaseTTL:      10 * time.Second,
+			RenewInterval: 5 * time.Millisecond,
+			RetryInterval: 5 * time.Millisecond,
+			Clock:         clock.Now,
 			OnAcquire: func(lctx context.Context, epoch uint64) {
 				cur := activeLeaders.Add(1)
 				for {
@@ -240,11 +433,7 @@ func TestElectorConcurrentContentionSingleLeader(t *testing.T) {
 						break
 					}
 				}
-				prevEpoch := lastEpoch.Swap(epoch)
-				if epoch <= prevEpoch {
-					t.Errorf("non-monotonic epoch: got %d after %d", epoch, prevEpoch)
-				}
-				acquisitions.Add(1)
+				terms <- term{worker: i, epoch: epoch}
 				<-lctx.Done()
 				activeLeaders.Add(-1)
 			},
@@ -253,45 +442,51 @@ func TestElectorConcurrentContentionSingleLeader(t *testing.T) {
 			t.Fatal(err)
 		}
 		electors[i] = e
-		wg.Add(1)
-		go func(el *Elector) {
-			defer wg.Done()
-			_ = el.Run(ctx)
-		}(e)
+		wg.Go(func() { _ = e.Run(ctx) })
 	}
 
-	// Wait for initial election, then trigger two graceful releases to verify
-	// clean failover under live contention.
-	deadline := time.Now().Add(3 * time.Second)
-	for acquisitions.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if acquisitions.Load() == 0 {
-		t.Fatal("no frontend acquired lease")
+	nextTerm := func(what string) term {
+		t.Helper()
+		select {
+		case got := <-terms:
+			return got
+		case <-time.After(30 * time.Second):
+			t.Fatalf("timed out waiting for %s", what)
+			return term{}
+		}
 	}
 
-	for round := 0; round < 2; round++ {
-		before := acquisitions.Load()
-		for _, el := range electors {
-			if _, ok := el.Lease(); ok {
-				_ = el.Release(ctx)
-				break
-			}
+	// The initial election, then two graceful releases under live contention:
+	// each release hands the lease to exactly one next term at the next epoch.
+	current := nextTerm("the initial election")
+	if current.epoch != 1 {
+		t.Fatalf("initial term epoch = %d, want 1", current.epoch)
+	}
+	for round := range 2 {
+		if epoch, ok := electors[current.worker].Lease(); !ok || epoch != current.epoch {
+			t.Fatalf("round %d: holder frontend-%d Lease() = (%d, %v), want (%d, true)",
+				round, current.worker, epoch, ok, current.epoch)
 		}
-		waitUntil := time.Now().Add(2 * time.Second)
-		for acquisitions.Load() == before && time.Now().Before(waitUntil) {
-			time.Sleep(5 * time.Millisecond)
+		if err := electors[current.worker].Release(ctx); err != nil {
+			t.Fatalf("round %d: Release: %v", round, err)
 		}
+		next := nextTerm("failover after a graceful release")
+		if next.epoch != current.epoch+1 {
+			t.Fatalf("round %d: failover epoch = %d after %d, want %d", round, next.epoch, current.epoch, current.epoch+1)
+		}
+		current = next
 	}
 
 	cancel()
 	wg.Wait()
 
-	if mc := maxConcurrent.Load(); mc > 1 {
-		t.Fatalf("split brain detected: max concurrent leaders = %d, want <= 1", mc)
+	if mc := maxConcurrent.Load(); mc != 1 {
+		t.Fatalf("max concurrent leaders = %d, want 1", mc)
 	}
-	if acquisitions.Load() < 2 {
-		t.Fatalf("expected failover acquisitions >= 2, got %d", acquisitions.Load())
+	select {
+	case extra := <-terms:
+		t.Fatalf("unexpected leadership term %+v without a release", extra)
+	default:
 	}
 }
 
