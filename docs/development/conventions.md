@@ -39,7 +39,8 @@ Patterns enforced by tests and code review across VibeDB.
 - **Platform splits:** Use `_linux.go`, `_darwin.go`, `_windows.go`, and a
   fail-closed `_other.go` fallback (CI cross-compiles `linux/386` and Windows).
   SIMD kernels require a portable fallback and differential test ([SIMD](../simd.md)).
-- **`unsafe`:** Follow the review contract in [UNSAFE.md](../../UNSAFE.md).
+- **`unsafe`:** Follow [UNSAFE.md](../../UNSAFE.md) and update the inventory
+  with `go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update`.
 - **Generated files:** Never hand-edit generated blocks; regenerate via
   [Contributing](../../CONTRIBUTING.md#generated-contracts).
 

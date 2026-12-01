@@ -225,11 +225,17 @@ See [durability](durability.md) for per-platform sync barriers.
   for every workflow's bounds, runner, and pass criteria.
   `seamless-scale-in-out.yml` runs the `shared-runner` profile in CI, not the
   stricter `dedicated` hardware latency targets.
-- **Ground-truth & differential verification:** Live PostgreSQL 18.6
-  grammar-guided differential oracle (`integration/pgcompat` `vibedb-pgdiff`,
-  tracking semantic differences rather than certifying upstream PG parity; see
-  [`integration/pgcompat`](../integration/pgcompat/README.md)) and Multi-Raft
-  Chaos DST fuzzer (`internal/raftsim`).
+- **Ground-truth & differential verification:** Test-only harnesses whose
+  package tests run in the CI `unit (core)` shard: SQLancer-style TLP, NoREC,
+  DQP, DML-maintenance, columnar, and `pgwire` differential oracles over the
+  embedded SQL engine (`internal/sqloracle`), a SQLLogicTest runner over a
+  146-record embedded corpus (`internal/sqllogictest`), and a 14-query TPC-H
+  ground-truth parity test against Go-computed reference answers
+  (`internal/tpch`). Also: the live PostgreSQL 18.6 grammar-guided differential
+  oracle (`integration/pgcompat` `vibedb-pgdiff`, tracking semantic
+  differences rather than certifying upstream PG parity; see
+  [`integration/pgcompat`](../integration/pgcompat/README.md)) and the
+  Multi-Raft Chaos DST fuzzer (`internal/raftsim`).
 - **Benchmarks:** See [performance](performance.md) and
   [benchmark methods](benchmarks/README.md). The
   [competitive registry](../bench/competitive/RESULTS.md) has no endorsed

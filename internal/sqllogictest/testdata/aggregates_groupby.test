@@ -1,0 +1,154 @@
+# Aggregates, GROUP BY, HAVING, FILTER (WHERE ...),
+# STRING_AGG, ARRAY_AGG, BOOL_AND, BOOL_OR.
+
+statement ok
+CREATE TABLE sales (
+    id INTEGER PRIMARY KEY,
+    dept TEXT,
+    item TEXT,
+    amount INTEGER,
+    ok BOOLEAN
+)
+
+# Empty table aggregate ground truth
+query IIIIR
+SELECT COUNT(*), COUNT(amount), COUNT(DISTINCT amount), SUM(amount), AVG(amount) FROM sales
+----
+0	0	0	NULL	NULL
+
+query BB
+SELECT BOOL_AND(ok), BOOL_OR(ok) FROM sales
+----
+NULL	NULL
+
+statement ok
+INSERT INTO sales (id, dept, item, amount, ok) VALUES
+    (1, 'eng', 'laptop', 100, true),
+    (2, 'eng', 'laptop', 200, true),
+    (3, 'eng', 'mouse', NULL, true),
+    (4, 'ops', 'cable', 50, true),
+    (5, 'ops', 'rack', 50, false),
+    (6, 'hr', 'chair', NULL, NULL),
+    (7, NULL, 'desk', 300, false),
+    (8, NULL, 'desk', 100, false)
+
+# Global aggregates
+query IIIIIRII
+SELECT
+    COUNT(*),
+    COUNT(amount),
+    COUNT(DISTINCT amount),
+    SUM(amount),
+    SUM(DISTINCT amount),
+    AVG(amount),
+    MIN(amount),
+    MAX(amount)
+FROM sales
+----
+8	6	4	800	650	133.333	50	300
+
+# GROUP BY with NULL group, COUNT/SUM/AVG/MIN/MAX
+query TIIIRII rowsort
+SELECT
+    dept,
+    COUNT(*),
+    COUNT(amount),
+    SUM(amount),
+    AVG(amount),
+    MIN(amount),
+    MAX(amount)
+FROM sales
+GROUP BY dept
+----
+NULL	2	2	400	200.000	100	300
+eng	3	2	300	150.000	100	200
+hr	1	0	NULL	NULL	NULL	NULL
+ops	2	2	100	50.000	50	50
+
+# HAVING filtering grouped aggregates
+query TI rowsort
+SELECT dept, SUM(amount)
+FROM sales
+GROUP BY dept
+HAVING COUNT(amount) >= 2 AND SUM(amount) >= 300
+----
+NULL	400
+eng	300
+
+# FILTER (WHERE ...) on aggregates
+query TIII rowsort
+SELECT
+    dept,
+    COUNT(*) FILTER (WHERE amount IS NOT NULL),
+    COUNT(*) FILTER (WHERE amount >= 100),
+    SUM(amount) FILTER (WHERE ok = true)
+FROM sales
+GROUP BY dept
+----
+NULL	2	2	NULL
+eng	2	2	300
+hr	0	0	NULL
+ops	2	0	50
+
+# BOOL_AND and BOOL_OR per group
+query TBB rowsort
+SELECT dept, BOOL_AND(ok), BOOL_OR(ok)
+FROM sales
+GROUP BY dept
+----
+NULL	false	false
+eng	true	true
+hr	NULL	NULL
+ops	false	true
+
+# STRING_AGG (preserving duplicates) and STRING_AGG(DISTINCT ...)
+query TT rowsort
+SELECT dept, STRING_AGG(item, ',')
+FROM sales
+WHERE dept = 'eng'
+GROUP BY dept
+----
+eng	laptop,laptop,mouse
+
+query TT rowsort
+SELECT dept, STRING_AGG(DISTINCT item, ',')
+FROM sales
+WHERE dept IS NOT NULL
+GROUP BY dept
+----
+eng	laptop,mouse
+hr	chair
+ops	cable,rack
+
+# STRING_AGG skips NULL values
+query T
+SELECT STRING_AGG(dept, ',')
+FROM sales
+WHERE id IN (1, 6, 7)
+----
+eng,hr
+
+# STRING_AGG with FILTER
+query T
+SELECT STRING_AGG(DISTINCT dept, '|') FILTER (WHERE amount >= 100)
+FROM sales
+----
+eng
+
+# ARRAY_AGG (preserving duplicates) and ARRAY_AGG(DISTINCT ...)
+query TT rowsort
+SELECT dept, ARRAY_AGG(item)
+FROM sales
+WHERE dept = 'eng'
+GROUP BY dept
+----
+eng	["laptop","laptop","mouse"]
+
+query TT rowsort
+SELECT dept, ARRAY_AGG(DISTINCT item)
+FROM sales
+WHERE dept IN ('eng', 'hr')
+GROUP BY dept
+----
+eng	["laptop","mouse"]
+hr	["chair"]

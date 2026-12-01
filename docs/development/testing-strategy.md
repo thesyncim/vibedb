@@ -10,8 +10,8 @@ satisfy the [evidence table](../../CONTRIBUTING.md#match-evidence-to-the-change)
 | Layer | Proves | Where |
 | --- | --- | --- |
 | Unit & table tests | Codec grammar, validation, planner, bounded queues | Every package |
-| Differential & ground-truth oracles | SIMD vs portable, heap vs durable, Vitess golden vectors; live PostgreSQL 18.6 grammar-guided diff (`vibedb-pgdiff`) | `storeio`, `query`, `raftstore`, `x/vitessroute`, `integration/pgcompat` |
-| Fuzz targets | Malformed-input rejection & valid round-trips (121 `Fuzz*` targets across 80 files) | `query`, `replicatedstate`, `storeio`, `sql` (run locally; seed corpora run in CI) |
+| Differential & ground-truth oracles | SIMD vs portable, heap vs durable, Vitess golden vectors; SQLancer metamorphic & DML-interleaved oracles (TLP/NoREC/DQP + `pgwire` diff); SQLLogicTest runner & embedded corpus; live PostgreSQL 18.6 grammar-guided diff (`vibedb-pgdiff`); 14-query TPC-H ground-truth suite | `storeio`, `query`, `raftstore`, `x/vitessroute`, `integration/pgcompat`; test-only harnesses `internal/sqloracle`, `internal/sqllogictest`, `internal/tpch` (CI `unit (core)` shard) |
+| Fuzz targets | Malformed-input rejection & valid round-trips (124 `Fuzz*` targets across 82 files) | `query`, `replicatedstate`, `storeio`, `sql` (run locally; seed corpora run in CI) |
 | Crash-point & fault devices | Atomic recovery across every write/barrier/sync + reopen | `storeio` (`FaultDevice`, `FaultJournal`), `store/durable`, `clusterrestore` |
 | Deterministic Raft & Chaos DST | Replayable Raft faults and Multi-Raft chaos fuzzing without wall time | `internal/raftsim` (`chaos.go`), `raftmodel`, `raftstore` |
 | `testing/synctest` bubbles | Virtual-time retries, backoffs, leases without `time.Sleep` | `raftservice`, `gatewayruntime`, `gateway`, `cmd/vibedb-shard` |

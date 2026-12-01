@@ -66,6 +66,8 @@ flowchart TD
   `kubeoperator`, `servicetls`, `serviceauthz`, `servicemetrics`,
   `serviceerrors`, `processprofile`, `conformance`, `featurestate`, `rf3bench`,
   `rf3testfixture`.
+- **Test-only harnesses** (no production importer; their tests run in the CI
+  `unit (core)` shard): `sqloracle`, `sqllogictest`, `tpch`, `unsafeaudit`.
 
 ## Nested modules and directories
 
