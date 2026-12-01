@@ -745,8 +745,9 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 		t.Fatalf("foreground/state amplification requests=%d bytes=%d storage_growth=%d planned_storage_growth=%d snapshot_network_growth=%d",
 			client.requests, client.bytes, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth)
 	}
-	hotMutationVerifyFinalStores(t, root, splitCatalog, splitPlan, client, processes, coldProcess, gatewayProcess)
+	// Scrape before the final store check, which stops the gateway.
 	leaderWatch.add(requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "after the split phase"))
+	hotMutationVerifyFinalStores(t, root, splitCatalog, splitPlan, client, processes, coldProcess, gatewayProcess)
 	t.Logf("write-driven hot move: split=true atomic_relation_index_visibility=true leader_kill=true source_partition=true response_partition=true reopen=true p99=%s split_p99=%s operations=%d pressure_bytes=%d foreground_requests=%d foreground_bytes=%d rss_growth=%d storage_growth=%d planned_storage_growth=%d snapshot_network_growth=%d %s",
 		p99, splitP99, maximumOperations, len(record.Payload), client.requests, client.bytes,
 		max(finalRSS, baselineRSS)-baselineRSS, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth, leaderWatch)
