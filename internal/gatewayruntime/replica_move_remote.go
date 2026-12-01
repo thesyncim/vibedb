@@ -262,6 +262,7 @@ func (observer gatewayReplicaMoveObserver) ObserveReplicaMove(
 	}
 	cut := rebalance.ReplicatedMoveCut{Observation: rebalance.Observation{
 		Catalog: catalog, Publication: leader.Publication, LeaderStatus: leader.Status,
+		LeaderState:  leader.State,
 		TargetStatus: target.Status, TargetState: target.State,
 		TargetProgress: leader.Progress, ProgressFound: leader.ProgressFound,
 	}}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -32,7 +33,7 @@ func restoreOperationFixture(t *testing.T, groups int) Operation {
 		value := byte(index + 1)
 		group := raftmember.GroupKey{ClusterID: filled16(1), ClusterIncarnation: filled16(2),
 			TopologyRecoveryEpoch: 1, ShardIncarnation: filled16(10 + value), GroupID: filled16(20 + value)}
-		cut := clusterbackup.GroupCut{Group: group, SourceMember: 1, SchemaGeneration: 3,
+		cut := clusterbackup.GroupCut{Group: group, SourceMember: 1, OwnershipEpoch: 1, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, SchemaGeneration: 3,
 			ReplicaSetVersion: 4, SnapshotIndex: uint64(100 + index), SnapshotTerm: 7,
 			Lineage: filled32(30 + value), RelationManifestDigest: filled32(40 + value),
 			ArtifactHash: filled32(50 + value), ArtifactBytes: uint64(4096 + index),
@@ -63,7 +64,7 @@ func restoreOperationFixture(t *testing.T, groups int) Operation {
 				Node: node, Store: filled16(byte(120 + index*3 + replica)), NodeIncarnation: 1}
 		}
 	}
-	operation, err := NewOperation(permit, certificate, 0, 1, filled32(75), filled32(76), filled32(77), targets)
+	operation, err := NewOperation(permit, certificate, 0, 1, filled32(76), filled32(77), targets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,20 +103,20 @@ func TestOperationRejectsCorruptionPartialAndReusedIdentity(t *testing.T) {
 	targets := cloneTargets(operation.Targets)
 	targets[1].Replicas[0].Node = targets[0].Replicas[0].Node
 	if _, err := NewOperation(operation.Permit, operation.Certificate, 0, 1,
-		operation.BuildGrammarDigest, operation.TargetPolicyDigest, operation.TargetCatalogDigest, targets); err == nil {
+		operation.TargetPolicyDigest, operation.TargetCatalogDigest, targets); err == nil {
 		t.Fatal("accepted duplicate node identity")
 	}
 	targets = cloneTargets(operation.Targets)
 	targets[0].Group.ClusterID = operation.Certificate.Groups[0].Group.ClusterID
 	targets[0].Group.ClusterIncarnation = operation.Certificate.Groups[0].Group.ClusterIncarnation
 	if _, err := NewOperation(operation.Permit, operation.Certificate, 0, 1,
-		operation.BuildGrammarDigest, operation.TargetPolicyDigest, operation.TargetCatalogDigest, targets); err == nil {
+		operation.TargetPolicyDigest, operation.TargetCatalogDigest, targets); err == nil {
 		t.Fatal("accepted source trust domain")
 	}
 	targets = cloneTargets(operation.Targets)
 	targets[0].Group.GroupID = operation.Certificate.Groups[1].Group.GroupID
 	if _, err := NewOperation(operation.Permit, operation.Certificate, 0, 1,
-		operation.BuildGrammarDigest, operation.TargetPolicyDigest, operation.TargetCatalogDigest, targets); err == nil {
+		operation.TargetPolicyDigest, operation.TargetCatalogDigest, targets); err == nil {
 		t.Fatal("accepted reused source group identity")
 	}
 }

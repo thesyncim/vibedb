@@ -170,14 +170,14 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 	targets := []clusterrestore.TargetGroup{target, catalogTarget}
 	plan := clusterrestore.Operation{Targets: targets, Certificate: certificate}
 	schemaRaw, policy := restoreTestSchemaProjection(t, []restoreSchemaTemplate{template, catalogTemplate}, plan, targetSchema, catalogDigest)
-	operation, err = clusterrestore.NewOperation(permit, certificate, 1, 1, [32]byte{16}, sha256.Sum256(policy), sha256.Sum256(schemaRaw), targets)
+	operation, err = clusterrestore.NewOperation(permit, certificate, 1, 1, sha256.Sum256(policy), sha256.Sum256(schemaRaw), targets)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wrongDigest := targetSchema
 	wrongDigest.Machine[0] ^= 1
 	wrongSchema, wrongPolicy := restoreTestSchemaProjection(t, []restoreSchemaTemplate{template, catalogTemplate}, plan, wrongDigest, catalogDigest)
-	wrongOperation, err := clusterrestore.NewOperation(permit, certificate, 1, 1, [32]byte{16}, sha256.Sum256(wrongPolicy), sha256.Sum256(wrongSchema), targets)
+	wrongOperation, err := clusterrestore.NewOperation(permit, certificate, 1, 1, sha256.Sum256(wrongPolicy), sha256.Sum256(wrongSchema), targets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestRestoreReplicaFactoryBindsExactBundle(t *testing.T) {
 	wrongLogical := targetSchema
 	wrongLogical.Logical[0] ^= 1
 	wrongSchema, wrongPolicy = restoreTestSchemaProjection(t, []restoreSchemaTemplate{template, catalogTemplate}, plan, wrongLogical, catalogDigest)
-	wrongOperation, err = clusterrestore.NewOperation(permit, certificate, 1, 1, [32]byte{16}, sha256.Sum256(wrongPolicy), sha256.Sum256(wrongSchema), targets)
+	wrongOperation, err = clusterrestore.NewOperation(permit, certificate, 1, 1, sha256.Sum256(wrongPolicy), sha256.Sum256(wrongSchema), targets)
 	if err != nil {
 		t.Fatal(err)
 	}

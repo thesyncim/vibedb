@@ -18,7 +18,7 @@ import (
 var ErrOperation = errors.New("clusterrestore: invalid activation operation")
 
 const (
-	operationHeaderBytes  = 128 + clusterbackup.RestoreStagingPermitBytes
+	operationHeaderBytes  = 96 + clusterbackup.RestoreStagingPermitBytes
 	targetGroupBytes      = 72 + 3*(8+16+16+8)
 	operationTrailerBytes = sha256.Size
 )
@@ -40,13 +40,14 @@ type TargetGroup struct {
 }
 
 // Operation is the canonical replicated bootstrap command. Certificate order
-// is preserved exactly; Targets[index] is the fresh identity for that cut.
+// is preserved exactly; Targets[index] is the fresh identity for that cut. The
+// certificate's build identity must equal the running build: an operation over
+// a backup from another build cannot be sealed, encoded, or opened.
 type Operation struct {
 	Permit              clusterbackup.RestoreStagingPermit
 	Certificate         clusterbackup.Certificate
 	CatalogOrdinal      uint32
 	PolicyGeneration    uint64
-	BuildGrammarDigest  [sha256.Size]byte
 	TargetPolicyDigest  [sha256.Size]byte
 	TargetCatalogDigest [sha256.Size]byte
 	Targets             []TargetGroup
@@ -55,12 +56,12 @@ type Operation struct {
 
 func NewOperation(permit clusterbackup.RestoreStagingPermit,
 	certificate clusterbackup.Certificate, catalogOrdinal uint32, policyGeneration uint64,
-	buildGrammarDigest, targetPolicyDigest, targetCatalogDigest [sha256.Size]byte,
+	targetPolicyDigest, targetCatalogDigest [sha256.Size]byte,
 	targets []TargetGroup,
 ) (Operation, error) {
 	operation := Operation{Permit: permit, Certificate: certificate,
 		CatalogOrdinal: catalogOrdinal, PolicyGeneration: policyGeneration,
-		BuildGrammarDigest: buildGrammarDigest, TargetPolicyDigest: targetPolicyDigest,
+		TargetPolicyDigest:  targetPolicyDigest,
 		TargetCatalogDigest: targetCatalogDigest, Targets: cloneTargets(targets)}
 	raw, err := AppendOperation(nil, operation)
 	if err != nil {
@@ -73,6 +74,9 @@ func NewOperation(permit clusterbackup.RestoreStagingPermit,
 func cloneTargets(targets []TargetGroup) []TargetGroup { return slices.Clone(targets) }
 
 func AppendOperation(dst []byte, operation Operation) ([]byte, error) {
+	if err := clusterbackup.CheckBuildIdentity(operation.Certificate); err != nil {
+		return dst, errors.Join(ErrOperation, err)
+	}
 	certificateRaw, err := clusterbackup.AppendCertificate(nil, operation.Certificate)
 	count := len(operation.Targets)
 	if err != nil || !validOperation(operation, certificateRaw) ||
@@ -88,10 +92,9 @@ func AppendOperation(dst []byte, operation Operation) ([]byte, error) {
 	binary.BigEndian.PutUint32(raw[16:20], operation.CatalogOrdinal)
 	binary.BigEndian.PutUint32(raw[20:24], uint32(len(certificateRaw)))
 	binary.BigEndian.PutUint64(raw[24:32], operation.PolicyGeneration)
-	copy(raw[32:64], operation.BuildGrammarDigest[:])
-	copy(raw[64:96], operation.TargetPolicyDigest[:])
-	copy(raw[96:128], operation.TargetCatalogDigest[:])
-	_, _ = clusterbackup.AppendRestoreStagingPermit(raw[:128], operation.Permit)
+	copy(raw[32:64], operation.TargetPolicyDigest[:])
+	copy(raw[64:96], operation.TargetCatalogDigest[:])
+	_, _ = clusterbackup.AppendRestoreStagingPermit(raw[:96], operation.Permit)
 	copy(raw[operationHeaderBytes:], certificateRaw)
 	offset := operationHeaderBytes + len(certificateRaw)
 	for _, target := range operation.Targets {
@@ -128,7 +131,7 @@ func OpenOperation(raw []byte) (Operation, error) {
 	if digest != [sha256.Size]byte(raw[len(raw)-operationTrailerBytes:]) {
 		return Operation{}, ErrOperation
 	}
-	permit, err := clusterbackup.OpenRestoreStagingPermit(raw[128:operationHeaderBytes])
+	permit, err := clusterbackup.OpenRestoreStagingPermit(raw[96:operationHeaderBytes])
 	certificate, certificateErr := clusterbackup.OpenCertificate(
 		raw[operationHeaderBytes : operationHeaderBytes+certificateBytes])
 	if err != nil || certificateErr != nil {
@@ -150,9 +153,8 @@ func OpenOperation(raw []byte) (Operation, error) {
 	operation := Operation{Permit: permit, Certificate: certificate,
 		CatalogOrdinal:   binary.BigEndian.Uint32(raw[16:20]),
 		PolicyGeneration: binary.BigEndian.Uint64(raw[24:32]), Targets: targets, Digest: digest}
-	copy(operation.BuildGrammarDigest[:], raw[32:64])
-	copy(operation.TargetPolicyDigest[:], raw[64:96])
-	copy(operation.TargetCatalogDigest[:], raw[96:128])
+	copy(operation.TargetPolicyDigest[:], raw[32:64])
+	copy(operation.TargetCatalogDigest[:], raw[64:96])
 	canonical, canonicalErr := AppendOperation(nil, operation)
 	if canonicalErr != nil || !bytes.Equal(canonical, raw) {
 		return Operation{}, errors.Join(ErrOperation, canonicalErr)
@@ -168,7 +170,6 @@ func validOperation(operation Operation, certificateRaw []byte) bool {
 		operation.Permit.CatalogGeneration != operation.Certificate.CatalogGeneration ||
 		operation.Permit.CatalogDigest != operation.Certificate.CatalogDigest ||
 		operation.Permit.Restore == ([sha256.Size]byte{}) || operation.PolicyGeneration == 0 ||
-		operation.BuildGrammarDigest == ([sha256.Size]byte{}) ||
 		operation.TargetPolicyDigest == ([sha256.Size]byte{}) ||
 		operation.TargetCatalogDigest == ([sha256.Size]byte{}) || len(certificateRaw) == 0 {
 		return false

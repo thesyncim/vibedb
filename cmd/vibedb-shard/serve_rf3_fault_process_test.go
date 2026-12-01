@@ -1249,11 +1249,22 @@ func (fixture *rf3FaultFixture) waitDocument(
 	timeout time.Duration,
 ) uint64 {
 	t.Helper()
+	return fixture.waitDocumentValue(t, member, state, id, fmt.Sprintf(`{"id":%q}`, id), timeout)
+}
+
+func (fixture *rf3FaultFixture) waitDocumentValue(
+	t testing.TB,
+	member int,
+	state shardservice.ReplicatedMemberState,
+	id, want string,
+	timeout time.Duration,
+) uint64 {
+	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		response, err := fixture.roundTrip(t, member, fixture.readRequest(member, state, rf3FaultKey(t, id)))
 		if err == nil && response.Kind == shardservice.ReplicatedReadFound &&
-			string(response.Value) == fmt.Sprintf(`{"id":%q}`, id) {
+			string(response.Value) == want {
 			return response.ReadApplied
 		}
 		time.Sleep(10 * time.Millisecond)

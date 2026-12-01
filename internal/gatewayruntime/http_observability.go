@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/rebalance"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -309,6 +310,12 @@ func writePrometheusControllerMetrics(buf *bytes.Buffer, c gatewayControllerMetr
 	buf.WriteString("# TYPE vibedb_split_barriers_total counter\n")
 	for reason := splitcontroller.BarrierNone + 1; reason < splitcontroller.BarrierReasonCount; reason++ {
 		fmt.Fprintf(buf, "vibedb_split_barriers_total{reason=%q} %d\n", reason.String(), c.SplitBarriers[reason])
+	}
+
+	buf.WriteString("# HELP vibedb_move_barriers_total Replica moves a controller pass left waiting instead of acting, by reason.\n")
+	buf.WriteString("# TYPE vibedb_move_barriers_total counter\n")
+	for reason := rebalance.BarrierNone + 1; reason < rebalance.BarrierReasonCount; reason++ {
+		fmt.Fprintf(buf, "vibedb_move_barriers_total{reason=%q} %d\n", reason.String(), c.MoveBarriers[reason])
 	}
 
 	buf.WriteString("# HELP vibedb_hot_shard_unsplittable_sources Hot-shard sources whose latest pressure window was an unsplittable hot bucket.\n")

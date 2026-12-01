@@ -29,6 +29,14 @@ func (operator *testGatewayBackupOperator) Run(_ context.Context, operation [sha
 	return operator.record, operator.certificate, nil
 }
 
+func (operator *testGatewayBackupOperator) List(context.Context) ([]clusterbackup.BackupSummary, error) {
+	return nil, nil
+}
+
+func (operator *testGatewayBackupOperator) Release(context.Context, [sha256.Size]byte) ([sha256.Size]byte, error) {
+	return [sha256.Size]byte{}, clusterbackup.ErrNotFound
+}
+
 func (operator *testGatewayBackupOperator) Status(_ context.Context, operation [sha256.Size]byte) (
 	gateway.ReplicatedOperationRecord, error,
 ) {
