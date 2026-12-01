@@ -322,9 +322,12 @@ type Collection struct {
 	// per-mutation durable acknowledgement for buffered-visible; without it, Flush
 	// may append one complete VCS1 delta batch after a physical root has named
 	// the lazy journal. Full checkpoints fold and recycle the log.
+	// syncCounters is shared by the Device and the journal; it counts every
+	// durable sync either issues, by role, for Stats.
 	// journalID mirrors the root identity so recovery cannot pair a stray file;
 	// journalPowerSafe selects the barrier strength from CheckpointStrength.
 	journal          *storeio.RecoveryJournal
+	syncCounters     *storeio.SyncCounters
 	journalID        [16]byte
 	journalPowerSafe bool
 	journalReady     atomic.Bool
@@ -927,6 +930,19 @@ type Stats struct {
 	JournalDeltaBatchRecords StatsHistogram
 	JournalDeltaBatchBytes   StatsHistogram
 	JournalDeltaSyncNS       StatsHistogram
+	// DeviceDataBarrierSyncs, DeviceRootSyncs, MaterializationBarrierSyncs,
+	// MaterializationRootSyncs, JournalRecordSyncs, and JournalHeaderSyncs
+	// count every durable sync this Store's Device and recovery journal
+	// issued since open, by role. On Darwin power-safe stores the barrier
+	// roles are F_BARRIERFSYNC and the root and journal roles F_FULLFSYNC; on
+	// Linux every role is fsync (fdatasync at filesystem strength). Group
+	// certificate and marker syncs are reported by CheckpointGroupStats.
+	DeviceDataBarrierSyncs      uint64
+	DeviceRootSyncs             uint64
+	MaterializationBarrierSyncs uint64
+	MaterializationRootSyncs    uint64
+	JournalRecordSyncs          uint64
+	JournalHeaderSyncs          uint64
 	// PrimaryLeafSplitRequired counts inserts rejected before publication
 	// because the selected wide leaf needs the deferred structural split.
 	PrimaryLeafSplitRequired uint64

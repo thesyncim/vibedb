@@ -91,6 +91,10 @@ type DeviceOptions struct {
 	// lock its goroutine to one OS thread before OpenDevice and keep it locked
 	// through every operation and Close. Store's background writer does this.
 	SingleIssuer bool
+	// SyncCounters, when non-nil, receives one count per durable sync the
+	// Device issues, by role. It is shared with the owning Store's recovery
+	// journal so one snapshot reports every sync of that Store.
+	SyncCounters *SyncCounters
 }
 
 func (o DeviceOptions) normalized() (DeviceOptions, error) {
