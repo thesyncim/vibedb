@@ -78,7 +78,7 @@ func TestBeginDurableTargetsSettlements(t *testing.T) {
 func TestInteractiveNotAdmittedSQLState(t *testing.T) {
 	err := interactiveNotAdmitted(errors.Join(ErrDurableRequestUnavailable, errDurableRequestNotProposed))
 	var diagnostic interface{ SQLState() string }
-	if !errors.As(err, &diagnostic) || diagnostic.SQLState() != "57P03" ||
+	if !errors.As(err, &diagnostic) || diagnostic.SQLState() != "40001" ||
 		!errors.Is(err, ErrDurableSQLNotAdmitted) {
 		t.Fatalf("not-admitted COMMIT error %v", err)
 	}

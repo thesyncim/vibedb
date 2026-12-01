@@ -202,7 +202,7 @@ a shard before `COMMIT`.
   admitted head or a terminal is definite, so a later capacity or refusal
   answer reports `40003`. A Create refused before any proposal, or refused
   by the ledger with no head written and no earlier ambiguity, reports
-  `57P03` (nothing was written). The ACK after the terminal runs detached
+  `40001` (nothing was written; retry the block), or `53000` for capacity. The ACK after the terminal runs detached
   from the statement under its own 2-second bound and its failure is
   harmless: the next reclamation pass acknowledges the terminal.
 

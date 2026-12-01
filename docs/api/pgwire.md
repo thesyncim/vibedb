@@ -116,9 +116,9 @@ SELECT pg_stat_statements_reset();
     the request, so a `COMMIT` whose request another gateway's recovery
     finished reports `40001` instead. `40001` when a guarded or validated row
     changed or the request expired before executing (nothing applied; retry
-    the block). `53000` when the request ledger is full and `57P03` when the
+    the block). `53000` when the request ledger is full, and `40001` when the
     ledger did not admit the request for another reason (unavailable, or it
-    refused the Create): nothing was admitted. `40003` when the gateway could
+    refused the Create): nothing was admitted, so retry the block. `40003` when the gateway could
     not learn the outcome, for example a lost reply, or a retried Create whose
     first attempt was ambiguous: the request still reaches its terminal
     through any gateway's recovery, so verify by reading before retrying. A

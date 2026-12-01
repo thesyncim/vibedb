@@ -207,6 +207,7 @@ func (runtime *Runtime) openInteractiveCommitter() (*gateway.InteractiveCommitte
 	committer, err := gateway.NewInteractiveCommitter(gateway.InteractiveCommitterOptions{
 		Requests: service.executor, Reader: reader, Tenant: tenant[:],
 		OpenLane: lanes.opener(service.issuers), Lanes: gateway.DefaultInteractiveCommitLanes,
+		Logf: runtime.config.Logf,
 	})
 	if err != nil {
 		_ = lanes.Close()

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -89,11 +90,11 @@ func openInteractiveLaneStore(path string, authority serviceauthz.Authority, lan
 		return nil, err
 	default:
 		if len(raw) <= sha256.Size || len(raw) > 64<<10 {
-			return nil, errInvalidDurableRequestAdapter
+			return nil, interactiveLaneFileDamaged(path)
 		}
 		digest := sha256.Sum256(raw[sha256.Size:])
 		if !bytes.Equal(raw[:sha256.Size], digest[:]) {
-			return nil, errInvalidDurableRequestAdapter
+			return nil, interactiveLaneFileDamaged(path)
 		}
 		if err = vibejson.Unmarshal(raw[sha256.Size:], &store.record); err != nil {
 			return nil, err
@@ -101,16 +102,29 @@ func openInteractiveLaneStore(path string, authority serviceauthz.Authority, lan
 	}
 	record := &store.record
 	if record.Version != 1 || record.Authority != authority || len(record.Lanes) != lanes {
-		return nil, errInvalidDurableRequestAdapter
+		return nil, interactiveLaneFileDamaged(path)
 	}
 	seen := make(map[replication.ID128]bool, lanes)
 	for _, lane := range record.Lanes {
 		if lane.Installation == (replication.ID128{}) || lane.Secret == ([32]byte{}) || seen[lane.Installation] {
-			return nil, errInvalidDurableRequestAdapter
+			return nil, interactiveLaneFileDamaged(path)
 		}
 		seen[lane.Installation] = true
 	}
 	return store, nil
+}
+
+// interactiveLaneFileDamaged refuses to start on a lane file that is torn,
+// corrupt, or written for another authority or pool size. Nothing is
+// repaired automatically: the file holds the only copy of each lane's
+// request secret. Removing it lets the gateway start with eight new lanes;
+// the old lanes' catalog grants and ledger high-water rows, and every request
+// those lanes admitted that was not yet reclaimed, then stay in the ledger
+// for good, since no process can name those requests again.
+func interactiveLaneFileDamaged(path string) error {
+	return fmt.Errorf("gatewayruntime: interactive commit lane file %s is torn, corrupt, or belongs to another "+
+		"gateway authority; remove it to start with new lanes (the old lanes' unreclaimed ledger rows then stay "+
+		"in the ledger permanently): %w", path, errInvalidDurableRequestAdapter)
 }
 
 // writeInteractiveLaneRecord publishes record with a digest prefix through

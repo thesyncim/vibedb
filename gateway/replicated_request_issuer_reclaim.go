@@ -64,9 +64,15 @@ type DurableIssuerLaneReclaim struct {
 	// sequence row and one ACK tombstone.
 	Advances uint32
 	// Waiting is set when the next unreclaimed sequence is a request that
-	// has not reached its terminal; any gateway's recovery driver finishes
-	// it, and a later pass continues from there.
+	// has not reached its terminal, or whose COMMIT is still running here;
+	// any gateway's recovery driver finishes it, and a later pass continues
+	// from there. Pin is that request's key.
 	Waiting bool
+	Pin     requestledger.RequestKey
+	// BeyondPin counts terminals past the pin this pass acknowledged and
+	// collected: only their sequence row and ACK tombstone remain until
+	// the high-water reaches them.
+	BeyondPin int
 }
 
 // ReclaimIssuerLane returns an issuer lane's ledger residue to its lane row.
@@ -121,8 +127,10 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 			return out, ErrDurableRequestConflict
 		}
 		if (live != nil && live(key)) || service.inflight.contains(key) {
-			out.Waiting = true
-			return out, nil
+			out.Waiting, out.Pin = true, key
+			out.BeyondPin, err = service.settleBeyondPin(ctx, home, keyFor, live, next+1,
+				status.AdmittedSequence, maxSteps-step)
+			return out, err
 		}
 		head, ack, applied, err := service.openHead(ctx, home, key, status.Applied)
 		if err != nil {
@@ -156,8 +164,13 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 			// not this issuer's request.
 			return out, ErrDurableRequestConflict
 		case head.Phase != requestledger.PhaseTerminal:
-			out.Waiting = true
-			return out, nil
+			// The pin is an unfinished request: ask this gateway's recovery
+			// driver for a pass on its ledger home.
+			service.recovery.demand(home.Identity)
+			out.Waiting, out.Pin = true, key
+			out.BeyondPin, err = service.settleBeyondPin(ctx, home, keyFor, live, next+1,
+				status.AdmittedSequence, maxSteps-step)
+			return out, err
 		default:
 			terminal, _, err := service.readTerminal(ctx, home, key, applied)
 			if err != nil {
@@ -173,6 +186,61 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 	}
 	out.Status, err = service.IssuerLaneStatus(ctx, witness)
 	return out, err
+}
+
+// settleBeyondPin acknowledges and collects the terminal requests of
+// sequences first..last that a pinned high-water cannot reach yet, within
+// budget ledger steps. The high-water stays contiguous: it is the lane's one
+// replay witness ("every sequence at or below it is retired"), so it cannot
+// pass the pinned request, and each sequence row above it stays as the proof
+// that its sequence was admitted. What a collection frees is the request's
+// body (head, plan pages, pending and continuation, terminal and result),
+// leaving the 393-byte sequence row and the 706-byte ACK tombstone until the
+// high-water advances over them.
+func (service *DurableRequestService) settleBeyondPin(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	keyFor func(uint64) requestledger.RequestKey,
+	live func(requestledger.RequestKey) bool,
+	first, last uint64,
+	budget uint32,
+) (int, error) {
+	settled := 0
+	for sequence := first; sequence <= last && budget > 0; sequence++ {
+		budget--
+		key := keyFor(sequence)
+		if !key.Valid() || (live != nil && live(key)) || service.inflight.contains(key) {
+			continue
+		}
+		head, ack, applied, err := service.openHead(ctx, home, key, 1)
+		if err != nil {
+			return settled, err
+		}
+		switch {
+		case ack.Revision != 0 && ack.GCPhase == requestledger.AckGCComplete:
+		case ack.Revision != 0:
+			if _, err := service.acks.CollectAcknowledged(ctx, home, key); err != nil {
+				return settled, err
+			}
+			if err := service.retireAcknowledged(ctx, home, key); err != nil {
+				return settled, err
+			}
+			settled++
+		case head.Revision == 0 || head.Phase != requestledger.PhaseTerminal:
+		default:
+			terminal, _, err := service.readTerminal(ctx, home, key, applied)
+			if err != nil {
+				return settled, err
+			}
+			ledgerKey := DurableRequestLedgerKey{RequestKey: key, Digest: replication.Digest(head.RequestDigest)}
+			if _, err := service.Acknowledge(ctx, ledgerKey, terminal.Revision,
+				replication.Digest(terminal.ResultDigest), DurableRequestAckToken(terminal.AckToken)); err != nil {
+				return settled, err
+			}
+			settled++
+		}
+	}
+	return settled, nil
 }
 
 // retireAcknowledged releases the execution pin of an acknowledged request,

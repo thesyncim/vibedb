@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -41,7 +42,24 @@ const (
 	interactiveLaneReclaimTimeout = 10 * time.Second
 	// interactiveCommitAckTimeout bounds the ACK after a COMMIT's terminal.
 	interactiveCommitAckTimeout = 2 * time.Second
+	// DefaultInteractiveLanePinnedTail bounds a lane's unreclaimed tail: the
+	// sequences admitted past its high-water. Behind a request that never
+	// finishes, every later admission leaves its 393-byte sequence row and
+	// 706-byte ACK tombstone (its body is collected); at 1024 per lane the
+	// eight lanes hold at most about 9 MiB, a sixth of the development
+	// ledger range's 56 MiB ordinary budget. A lane past the bound admits
+	// nothing new until its pin clears; COMMITs use the other lanes.
+	DefaultInteractiveLanePinnedTail = 1024
 )
+
+// ErrInteractiveLanesPinned refuses a COMMIT when every issuer lane is
+// pinned behind a request that has not reached its terminal and has reached
+// its unreclaimed-tail bound. Nothing was admitted. PostgreSQL clients see
+// SQLSTATE 53000 (insufficient_resources).
+var ErrInteractiveLanesPinned error = &durableSQLStateError{
+	message: "gateway: every interactive commit lane is pinned behind an unfinished request; nothing was written",
+	state:   "53000",
+}
 
 // InteractiveCommitLaneIdentity is one opened request-ledger issuer lane and
 // the secret its request IDs are derived from. The identity and the secret
@@ -70,8 +88,14 @@ type interactiveCommitLane struct {
 	identity InteractiveCommitLaneIdentity
 	next     uint64
 	known    bool
-	// sinceReclaim counts admissions since the lane's last reclamation pass.
+	// sinceReclaim counts admissions since the lane's last reclamation pass
+	// that made progress.
 	sinceReclaim uint64
+	// tail is the lane's unreclaimed tail as of its last pass, plus its
+	// admissions since; pinned is set while a pass found the high-water
+	// held by an unfinished request and the tail at its bound.
+	tail   uint64
+	pinned bool
 }
 
 // keyFor is the lane's request key of sequence. Its request ID is a keyed
@@ -102,7 +126,12 @@ type interactiveCommitLanes struct {
 	open         InteractiveCommitLaneOpener
 	idle         chan *interactiveCommitLane
 	reclaimEvery uint64
+	pinnedTail   uint64
 	background   sync.WaitGroup
+	logf         func(string, ...any)
+	// pinnedCount and unreclaimed mirror the lanes' state for observers.
+	pinnedCount atomic.Int64
+	unreclaimed []atomic.Uint64
 }
 
 func newInteractiveCommitLanes(count int, open InteractiveCommitLaneOpener, reclaimEvery int) *interactiveCommitLanes {
@@ -111,6 +140,7 @@ func newInteractiveCommitLanes(count int, open InteractiveCommitLaneOpener, recl
 	}
 	lanes := &interactiveCommitLanes{
 		open: open, idle: make(chan *interactiveCommitLane, count), reclaimEvery: uint64(reclaimEvery),
+		pinnedTail: DefaultInteractiveLanePinnedTail, unreclaimed: make([]atomic.Uint64, count),
 	}
 	for slot := range count {
 		lanes.idle <- &interactiveCommitLane{slot: slot}
@@ -161,7 +191,62 @@ func (c *InteractiveCommitter) prepareLane(ctx context.Context, lane *interactiv
 	}
 	lane.next, lane.known = status.AdmittedSequence+1, true
 	lane.sinceReclaim = status.AdmittedSequence - status.HighwaterSequence
+	c.lanes.setTail(lane, lane.sinceReclaim)
 	return nil
+}
+
+func (lanes *interactiveCommitLanes) setTail(lane *interactiveCommitLane, tail uint64) {
+	lane.tail = tail
+	lanes.unreclaimed[lane.slot].Store(tail)
+}
+
+func (lanes *interactiveCommitLanes) setPinned(lane *interactiveCommitLane, pinned bool) {
+	if lane.pinned != pinned {
+		lane.pinned = pinned
+		if pinned {
+			lanes.pinnedCount.Add(1)
+		} else {
+			lanes.pinnedCount.Add(-1)
+		}
+	}
+}
+
+// InteractiveLaneStats is the issuer lanes' reclamation state.
+type InteractiveLaneStats struct {
+	// Pinned counts lanes that admit nothing new because their high-water
+	// is held by an unfinished request and their tail reached its bound.
+	Pinned int
+	// Unreclaimed counts sequences admitted past the lanes' high-water rows.
+	Unreclaimed uint64
+}
+
+// LaneStats reports the lanes' reclamation state.
+func (c *InteractiveCommitter) LaneStats() InteractiveLaneStats {
+	if c == nil || c.lanes == nil {
+		return InteractiveLaneStats{}
+	}
+	stats := InteractiveLaneStats{Pinned: int(c.lanes.pinnedCount.Load())}
+	for slot := range c.lanes.unreclaimed {
+		stats.Unreclaimed += c.lanes.unreclaimed[slot].Load()
+	}
+	return stats
+}
+
+// acquireUnpinned takes a lane that may admit a new sequence. A pinned lane
+// met on the way gets a background reclamation pass (which may clear its
+// pin) and is passed over; when every lane is pinned the COMMIT is refused.
+func (c *InteractiveCommitter) acquireUnpinned(ctx context.Context) (*interactiveCommitLane, error) {
+	for tried := 0; tried < cap(c.lanes.idle); tried++ {
+		lane, err := c.lanes.acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !lane.pinned && lane.tail < c.lanes.pinnedTail {
+			return lane, nil
+		}
+		c.reclaimInBackground(lane)
+	}
+	return nil, ErrInteractiveLanesPinned
 }
 
 // releaseLane returns lane to the pool. When it has accumulated enough
@@ -171,6 +256,16 @@ func (c *InteractiveCommitter) prepareLane(ctx context.Context, lane *interactiv
 func (c *InteractiveCommitter) releaseLane(lane *interactiveCommitLane, reclaim bool) {
 	if !lane.opened || !lane.known || lane.sinceReclaim == 0 ||
 		lane.sinceReclaim < c.lanes.reclaimEvery && !reclaim {
+		c.lanes.release(lane)
+		return
+	}
+	c.reclaimInBackground(lane)
+}
+
+// reclaimInBackground runs one bounded pass over lane, which the caller
+// holds, and then returns it to the pool.
+func (c *InteractiveCommitter) reclaimInBackground(lane *interactiveCommitLane) {
+	if !lane.opened {
 		c.lanes.release(lane)
 		return
 	}
@@ -187,14 +282,28 @@ func (c *InteractiveCommitter) releaseLane(lane *interactiveCommitLane, reclaim 
 // reclaimLane runs one bounded reclamation pass over lane, which the caller
 // holds.
 func (c *InteractiveCommitter) reclaimLane(ctx context.Context, lane *interactiveCommitLane) error {
-	if !lane.opened {
+	if !lane.opened || c.executor == nil || c.executor.requests == nil {
 		return nil
 	}
 	result, err := c.executor.requests.ReclaimIssuerLane(ctx, lane.keyFor, c.isLive, interactiveLaneReclaimBudget)
-	lane.sinceReclaim = 0
-	if result.Status.Found && lane.known && result.Status.AdmittedSequence+1 != lane.next {
-		lane.known = false
+	if result.Advances > 0 || result.Acknowledged > 0 {
+		// A pass that made no progress leaves the trigger armed: the next
+		// release tries again rather than waiting a full window.
+		lane.sinceReclaim = 0
 	}
+	if result.Status.Found {
+		c.lanes.setTail(lane, result.Status.AdmittedSequence-result.Status.HighwaterSequence)
+		if lane.known && result.Status.AdmittedSequence+1 != lane.next {
+			lane.known = false
+		}
+	}
+	pinned := result.Waiting && lane.tail >= c.lanes.pinnedTail
+	if pinned && !lane.pinned && c.lanes.logf != nil {
+		c.lanes.logf("interactive commit lane %d pinned: request sequence %d has not reached its terminal; "+
+			"%d sequences past the lane's high-water; new COMMITs use the other lanes",
+			lane.slot, result.Pin.IssuerSequence, lane.tail)
+	}
+	c.lanes.setPinned(lane, pinned)
 	return err
 }
 
@@ -232,9 +341,15 @@ func (c *InteractiveCommitter) ReclaimLanes(ctx context.Context) error {
 	return first
 }
 
-// Close waits for background reclamation passes to finish.
+// Close waits for background reclamation passes, then runs one bounded pass
+// over every opened lane, so a quiet gateway leaves at most the requests
+// still unfinished in the ledger. Call it after the last COMMIT returned.
 func (c *InteractiveCommitter) Close() {
-	if c != nil && c.lanes != nil {
-		c.lanes.background.Wait()
+	if c == nil || c.lanes == nil {
+		return
 	}
+	c.lanes.background.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), interactiveLaneReclaimTimeout)
+	defer cancel()
+	_ = c.ReclaimLanes(ctx)
 }

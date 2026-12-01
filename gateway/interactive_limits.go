@@ -26,6 +26,17 @@ type interactiveLimitItem struct {
 	bytes   uint64
 	index   bool
 	install bool
+	// route and bits are what the exact lowering requires every mutation
+	// of one group to agree on.
+	route ReplicatedRoute
+	bits  uint8
+}
+
+// interactiveGroupRoute is the route every mutation of one group carries.
+type interactiveGroupRoute struct {
+	route ReplicatedRoute
+	bits  uint8
+	refs  int
 }
 
 type interactiveGroupRelation struct {
@@ -57,6 +68,7 @@ type interactiveLimitTracker struct {
 	buckets   map[raftmember.GroupKey]int
 	installs  map[string]int
 	removes   map[string]int
+	routes    map[raftmember.GroupKey]*interactiveGroupRoute
 	mutations uint64
 	bytes     uint64
 }
@@ -69,6 +81,7 @@ func (tracker *interactiveLimitTracker) reset(snapshot *Snapshot) {
 		groups:   make(map[raftmember.GroupKey]int),
 		scopes:   make(map[interactiveGroupBucket]int), buckets: make(map[raftmember.GroupKey]int),
 		installs: make(map[string]int), removes: make(map[string]int),
+		routes: make(map[raftmember.GroupKey]*interactiveGroupRoute),
 	}
 }
 
@@ -82,6 +95,14 @@ func interactiveItemID(item *interactiveLimitItem) string {
 func (tracker *interactiveLimitTracker) apply(items []interactiveLimitItem, delta int) {
 	for index := range items {
 		item := &items[index]
+		if route := tracker.routes[item.group]; route != nil {
+			route.refs += delta
+			if route.refs == 0 {
+				delete(tracker.routes, item.group)
+			}
+		} else if delta > 0 {
+			tracker.routes[item.group] = &interactiveGroupRoute{route: item.route, bits: item.bits, refs: 1}
+		}
 		id := interactiveItemID(item)
 		tracker.items[id] += delta
 		if count := tracker.items[id]; count == 0 || count == 1 && delta > 0 {
@@ -139,6 +160,15 @@ func (tracker *interactiveLimitTracker) update(key []byte, entry distributedtxn.
 	if err != nil {
 		return err
 	}
+	// The exact lowering builds one target per group and refuses a mutation
+	// whose route or bucket bits differ from that target's.
+	for index := range items {
+		item := &items[index]
+		if route := tracker.routes[item.group]; route != nil &&
+			(route.bits != item.bits || !sameReplicatedSQLRoute(route.route, item.route)) {
+			return ErrReplicatedSQLTransactionUnsupported
+		}
+	}
 	tracker.keys[string(key)] = items
 	tracker.apply(items, 1)
 	return nil
@@ -158,7 +188,7 @@ func (tracker *interactiveLimitTracker) itemsFor(entry *distributedtxn.CommitEnt
 	items := make([]interactiveLimitItem, 0, 1+len(sides))
 	items = append(items, interactiveLimitItem{
 		group: base.route.Group, relation: base.relation, bucket: base.scope.Start,
-		name: string(entry.Key), bytes: bytes,
+		name: string(entry.Key), bytes: bytes, route: base.route, bits: base.bits,
 	})
 	for index := range sides {
 		side := &sides[index]
@@ -166,8 +196,17 @@ func (tracker *interactiveLimitTracker) itemsFor(entry *distributedtxn.CommitEnt
 		if err != nil {
 			return nil, err
 		}
+		// The bounds the exact lowering applies to every index entry it
+		// writes; netting only removes entries, so a side that fails them
+		// fails COMMIT too unless netted away by a later change of the
+		// same key, which the next check recomputes.
+		if len(side.route.EntryKey) == 0 || len(side.route.EntryKey) > int(indexProfile.MaxKeyBytes) ||
+			len(side.route.LocatorValue) > int(indexProfile.MaxDocumentBytes) {
+			return nil, ErrTransactionByteLimit
+		}
 		items = append(items, interactiveLimitItem{
 			group: indexRoute.Group, relation: indexProfile.Relation, bucket: side.route.IndexScope.Start,
+			route: indexRoute, bits: side.route.IndexBucketBits,
 			name: name, index: true, install: side.install,
 			bytes: uint64(len(side.route.EntryKey)) + uint64(len(side.route.LocatorValue)) +
 				replication.MutationDigestCompareBytes,

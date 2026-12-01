@@ -37,6 +37,11 @@ type InteractiveCommitterOptions struct {
 	// ReclaimEvery is how many admissions a lane accumulates before its
 	// reclamation pass; zero selects DefaultInteractiveLaneReclaimEvery.
 	ReclaimEvery int
+	// PinnedTail is a lane's unreclaimed-tail bound; zero selects
+	// DefaultInteractiveLanePinnedTail.
+	PinnedTail int
+	// Logf receives one line when a lane becomes pinned.
+	Logf func(string, ...any)
 }
 
 // InteractiveCommitter lowers an interactive transaction's buffered writes and
@@ -77,11 +82,16 @@ func NewInteractiveCommitter(options InteractiveCommitterOptions) (*InteractiveC
 	if count <= 0 {
 		count = DefaultInteractiveCommitLanes
 	}
-	return &InteractiveCommitter{
+	committer := &InteractiveCommitter{
 		planner: options.Requests.planner, executor: options.Requests, reader: options.Reader,
 		tenant: append([]byte(nil), options.Tenant...),
 		lanes:  newInteractiveCommitLanes(count, options.OpenLane, options.ReclaimEvery),
-	}, nil
+	}
+	if options.PinnedTail > 0 {
+		committer.lanes.pinnedTail = uint64(options.PinnedTail)
+	}
+	committer.lanes.logf = options.Logf
+	return committer, nil
 }
 
 // Reader returns the read side shared by every transaction of this committer.
@@ -234,7 +244,7 @@ func (c *InteractiveCommitter) commitOnce(
 		return false, err
 	}
 	digest := interactiveCommitRequestDigest(targets)
-	lane, err := c.lanes.acquire(ctx)
+	lane, err := c.acquireUnpinned(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -268,10 +278,12 @@ func (c *InteractiveCommitter) commitOnce(
 		case durableBeginAdmitted:
 			lane.next++
 			lane.sinceReclaim++
+			c.lanes.setTail(lane, lane.tail+1)
 		case durableBeginExpired:
 			// Settled as not executed; the sequence was admitted.
 			lane.next++
 			lane.sinceReclaim++
+			c.lanes.setTail(lane, lane.tail+1)
 			c.releaseLane(lane, false)
 			return false, err
 		case durableBeginCapacity:
@@ -335,11 +347,12 @@ func (c *InteractiveCommitter) acknowledge(ctx context.Context, key DurableReque
 // ErrInteractiveCommitNotAdmitted reports a COMMIT the request ledger
 // definitely did not admit: refused before any proposal (the ledger home or
 // the lane is unavailable) or refused by the ledger with no head written.
-// Nothing was written; the block may be retried. PostgreSQL clients see
-// SQLSTATE 57P03 (cannot_connect_now).
+// Nothing was written and retrying the whole block is the client's correct
+// action, so PostgreSQL clients see SQLSTATE 40001 (serialization_failure).
+// A capacity refusal is ErrDurableSQLAdmissionBackpressure (53000) instead.
 var ErrInteractiveCommitNotAdmitted error = &durableSQLStateError{
-	message: "gateway: the request ledger did not admit the COMMIT; nothing was written",
-	state:   "57P03",
+	message: "gateway: the request ledger did not admit the COMMIT; nothing was written, retry the transaction",
+	state:   "40001",
 }
 
 func interactiveNotAdmitted(err error) error {
@@ -566,6 +579,17 @@ type interactiveLowerer struct {
 	replicas      [ServingReplicaCount]ReplicatedEndpoint
 	oldWorkspace  GlobalIndexWorkspace
 	newWorkspace  GlobalIndexWorkspace
+	// sides and arena own one entry's index sides: a route's byte slices
+	// alias the workspace that routed it only until that workspace routes
+	// the next index, so each side's entry key and locator are copied here.
+	sides []interactiveIndexSide
+	arena []byte
+	spans []interactiveSideSpan
+}
+
+// interactiveSideSpan locates one side's entry key and locator in the arena.
+type interactiveSideSpan struct {
+	keyStart, keyEnd, locatorEnd int
 }
 
 func newInteractiveLowerer(snapshot *Snapshot) *interactiveLowerer {
@@ -573,8 +597,9 @@ func newInteractiveLowerer(snapshot *Snapshot) *interactiveLowerer {
 }
 
 // entry routes one commit entry and returns its base-row mutation and the
-// global-index entries it changes. The returned mutation and routes alias
-// entry and the lowerer's catalog state.
+// global-index entries it changes. The returned mutation aliases entry; the
+// sides and their entry keys and locators are owned by the lowerer and are
+// valid until its next call.
 func (lowerer *interactiveLowerer) entry(
 	entry *distributedtxn.CommitEntry,
 ) (interactiveBase, []interactiveIndexSide, error) {
@@ -616,7 +641,14 @@ func (lowerer *interactiveLowerer) entry(
 	if err != nil {
 		return interactiveBase{}, nil, err
 	}
-	var sides []interactiveIndexSide
+	lowerer.sides, lowerer.arena, lowerer.spans = lowerer.sides[:0], lowerer.arena[:0], lowerer.spans[:0]
+	own := func(route GlobalIndexRoute) {
+		start := len(lowerer.arena)
+		lowerer.arena = append(lowerer.arena, route.EntryKey...)
+		keyEnd := len(lowerer.arena)
+		lowerer.arena = append(lowerer.arena, route.LocatorValue...)
+		lowerer.spans = append(lowerer.spans, interactiveSideSpan{keyStart: start, keyEnd: keyEnd, locatorEnd: len(lowerer.arena)})
+	}
 	for programIndex := range indexes.programs {
 		program := indexes.programs[programIndex]
 		var oldRoute, newRoute GlobalIndexRoute
@@ -652,14 +684,25 @@ func (lowerer *interactiveLowerer) entry(
 			bytes.Equal(oldRoute.LocatorValue, newRoute.LocatorValue) {
 			continue
 		}
+		// The next program routes through the same workspaces: own this
+		// program's bytes before it does.
 		if hasOld {
-			sides = append(sides, interactiveIndexSide{program: program, route: oldRoute})
+			own(oldRoute)
+			lowerer.sides = append(lowerer.sides, interactiveIndexSide{program: program, route: oldRoute})
 		}
 		if hasNew {
-			sides = append(sides, interactiveIndexSide{program: program, route: newRoute, install: true})
+			own(newRoute)
+			lowerer.sides = append(lowerer.sides, interactiveIndexSide{program: program, route: newRoute, install: true})
 		}
 	}
-	return base, sides, nil
+	for index := range lowerer.sides {
+		span := lowerer.spans[index]
+		route := &lowerer.sides[index].route
+		route.EntryKey = lowerer.arena[span.keyStart:span.keyEnd:span.keyEnd]
+		route.LocatorValue = lowerer.arena[span.keyEnd:span.locatorEnd:span.locatorEnd]
+		route.KeyTuple, route.LocatorTuple, route.BasePrimaryKey = nil, nil, nil
+	}
+	return base, lowerer.sides, nil
 }
 
 func interactiveBaseMutation(
