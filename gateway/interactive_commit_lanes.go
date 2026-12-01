@@ -102,12 +102,18 @@ type interactiveCommitLane struct {
 // hash of the sequence, so the issuer can rebuild the key of any sequence it
 // admitted, after a restart included, to reclaim it.
 func (lane *interactiveCommitLane) keyFor(sequence uint64) requestledger.RequestKey {
+	return lane.identity.Key(sequence)
+}
+
+// Key is the lane's request key of sequence: its request ID is a keyed hash
+// of the sequence under the lane's secret.
+func (identity InteractiveCommitLaneIdentity) Key(sequence uint64) requestledger.RequestKey {
 	key := requestledger.RequestKey{
-		Scope: lane.identity.Scope, Principal: lane.identity.Principal,
-		TenantDigest: lane.identity.TenantDigest, IssuerEpoch: lane.identity.IssuerEpoch,
-		IssuerSequence: sequence, IssuerLane: lane.identity.IssuerLane,
+		Scope: identity.Scope, Principal: identity.Principal,
+		TenantDigest: identity.TenantDigest, IssuerEpoch: identity.IssuerEpoch,
+		IssuerSequence: sequence, IssuerLane: identity.IssuerLane,
 	}
-	mac := hmac.New(sha256.New, lane.identity.RequestSecret[:])
+	mac := hmac.New(sha256.New, identity.RequestSecret[:])
 	_, _ = mac.Write([]byte(interactiveLaneRequestDomain))
 	var scratch [8]byte
 	binary.LittleEndian.PutUint64(scratch[:], sequence)

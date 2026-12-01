@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -87,5 +88,62 @@ func TestInteractiveLimitTrackerAgreesWithTheExactLowering(t *testing.T) {
 	}
 	if refused == 0 || statements < 1000 {
 		t.Fatalf("statements=%d refused=%d: the blocks never reached the bound", statements, refused)
+	}
+}
+
+// The same agreement on a table with a unique global index across two data
+// groups: random inserts, updates and deletes with colliding, moving and
+// oversized indexed values. A statement the tracker accepts never leaves a
+// block the exact lowering refuses, and an oversized index entry is refused
+// at its statement.
+func TestInteractiveLimitTrackerAgreesWithGlobalIndexes(t *testing.T) {
+	cluster, _ := newRF3DMLCluster(t)
+	executor := cluster.planner
+	committer, _ := newMemoryInteractiveCommitter(t, executor)
+	left := cluster.findKeysOnShard("left", "glim-", 40)
+	right := cluster.findKeysOnShard("right", "glim-", 40)
+	pool := append(append([]string{}, left...), right...)
+	ctx := t.Context()
+	random := rand.New(rand.NewPCG(3, 5))
+	oversized, refusedAtStatement := 0, 0
+	for block := range 16 {
+		dtx, err := executor.BeginDistributedTx(ctx, committer, driver.TxOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for step := range 160 {
+			key := pool[random.IntN(len(pool))]
+			email := fmt.Sprintf("u%d@x", random.IntN(48))
+			if random.IntN(25) == 0 {
+				email = strings.Repeat("e", 300) + "@x"
+				oversized++
+			}
+			var text string
+			switch op := random.IntN(10); {
+			case op < 6:
+				text = fmt.Sprintf(`INSERT INTO accounts (id, tier, email, n) VALUES ('%s', 'gold', '%s', %d)`, key, email, step)
+			case op < 8:
+				text = fmt.Sprintf(`UPDATE accounts SET email = '%s' WHERE id = '%s'`, email, key)
+			default:
+				text = fmt.Sprintf(`DELETE FROM accounts WHERE id = '%s'`, key)
+			}
+			_, err := dtx.ExecSQL(ctx, text, nil)
+			if errors.Is(err, distributedtxn.ErrTxnLimitExceeded) {
+				refusedAtStatement++
+				break
+			}
+			entries, entriesErr := dtx.txn.Entries()
+			if entriesErr != nil {
+				t.Fatal(entriesErr)
+			}
+			if exact := committer.CheckLimits(entries); exact != nil {
+				t.Fatalf("block %d step %d after %q (err=%v): the tracker accepted a block the exact lowering refuses: %v",
+					block, step, text, err, exact)
+			}
+		}
+		_ = dtx.Rollback(ctx)
+	}
+	if oversized == 0 || refusedAtStatement == 0 {
+		t.Fatalf("oversized=%d refusedAtStatement=%d: the bound was never exercised", oversized, refusedAtStatement)
 	}
 }

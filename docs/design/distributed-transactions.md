@@ -166,10 +166,14 @@ a shard before `COMMIT`.
   rows, validated reads, and index entries, or once a wave of the request
   would exceed 16 MiB. The session keeps upper bounds of the lowered request
   per changed key ([`gateway/interactive_limits.go`](../../gateway/interactive_limits.go)),
-  so a statement costs its own keys; only when a bound reaches its limit, or
-  the bytes pass 8 MiB, does it run the exact lowering, so it refuses exactly
-  what `COMMIT` would. `COMMIT` lowers exactly again. The workspace (64 MiB)
-  counts its undo log.
+  so a statement costs its own keys. Each key's contribution is checked with
+  the same per-mutation bounds the exact lowering applies (key and document
+  bytes of the row and of every index entry, one route per group); only when
+  a bound reaches its limit, two entries net onto one index entry, or the
+  bytes pass 8 MiB does it run the exact lowering. A statement is thus
+  refused for size at the statement, never first at `COMMIT`
+  (`TestInteractiveLimitTrackerAgreesWithGlobalIndexes`). `COMMIT` lowers
+  exactly again. The workspace (64 MiB) counts its undo log.
 - **Issuer lanes:** A gateway commits on eight request-ledger issuer lanes
   under its internal authority. Their installation identities and request
   secrets are written to the gateway's local state
@@ -186,15 +190,28 @@ a shard before `COMMIT`.
   for each sequence past its high-water it acknowledges a terminal nobody
   acknowledged (the terminal row carries the raw ACK capability), finishes
   a collection an interrupted ACK left, and advances the high-water, which
-  deletes the sequence row and the ACK tombstone. The pass stops at a
-  request whose `COMMIT` is still running in this gateway, so it never
-  acknowledges a terminal before its client reads it. A lane therefore
-  stays at most one window (sixteen requests and the one in flight) behind
-  its admissions, and a pass over a quiet lane returns the ledger to exactly
-  its lane rows, including after a lost ACK or an unknown outcome that
-  recovery finished (`TestInteractiveCommitRF3LaneReclaimLeavesNoResidue`).
-  A request that never reaches its terminal holds its lane's high-water
-  until recovery finishes it.
+  deletes the sequence row and the ACK tombstone. The high-water stays
+  contiguous, so the pass stops at a request whose `COMMIT` is still
+  running in this gateway (it never acknowledges a terminal before its
+  client reads it, `TestInteractiveCommitRF3ReclaimSkipsALiveCommit`) or
+  that has not reached its terminal. Past such a pin it still acknowledges
+  and collects the terminals it can, leaving each one's 393-byte sequence
+  row and 706-byte ACK tombstone, and it asks recovery for a pass; a pass
+  that made no progress leaves its trigger armed. A lane whose unreclaimed
+  tail reaches 1024 sequences admits nothing new: COMMITs use the other
+  lanes, and when every lane is pinned a `COMMIT` is refused with `53000`
+  (`TestInteractiveCommitRF3PinnedLanesStopAdmitting`). The gateway logs a
+  line naming the pinning sequence and reports pinned lanes and the
+  unreclaimed tail (`InteractiveCommitter.LaneStats`). A pass over a lane
+  with no unfinished request returns the ledger to exactly its lane rows,
+  including after a lost ACK or an unknown outcome that recovery finished
+  (`TestInteractiveCommitRF3LaneReclaimLeavesNoResidue`); closing the
+  committer runs one last pass.
+- **Lane file loss:** the lane file holds the only copy of each lane's
+  request secret. A torn or corrupt file stops the endpoint from starting
+  with an error naming the file; removing it starts eight new lanes, and the
+  old lanes' catalog grants, ledger high-water rows and every request they
+  admitted that was not yet reclaimed then stay in the ledger for good.
 - **Outcome:** `COMMIT` succeeds only when the ledger terminal says
   committed. A gateway that stops after the Create leaves an ordinary open
   request, which any gateway's recovery driver finishes. An ambiguous Create

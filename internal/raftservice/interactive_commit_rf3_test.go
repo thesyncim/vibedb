@@ -35,6 +35,7 @@ type interactiveRF3Gateway struct {
 	lanesOpened    atomic.Int64
 	laneIdentities [2]gateway.InteractiveCommitLaneIdentity
 	reclaimEvery   int
+	pinnedTail     int
 }
 
 // newCommitter builds a committer over the gateway's lanes, as a gateway
@@ -43,7 +44,7 @@ func (g *interactiveRF3Gateway) newCommitter(t *testing.T, reader gateway.Intera
 	t.Helper()
 	committer, err := gateway.NewInteractiveCommitter(gateway.InteractiveCommitterOptions{
 		Requests: g.sql, Reader: reader, Tenant: interactiveRF3Tenant, Lanes: len(g.laneIdentities),
-		ReclaimEvery: g.reclaimEvery,
+		ReclaimEvery: g.reclaimEvery, PinnedTail: g.pinnedTail,
 		OpenLane: func(_ context.Context, slot int) (gateway.InteractiveCommitLaneIdentity, error) {
 			g.lanesOpened.Add(1)
 			return g.laneIdentities[slot], nil
@@ -639,5 +640,124 @@ func TestInteractiveCommitRF3LanesReclaimAutomatically(t *testing.T) {
 	}
 	if unreclaimed := baseline + automatic*perAcknowledged; residue >= unreclaimed {
 		t.Fatalf("no automatic reclamation: %d resident bytes after %d COMMITs", residue, automatic)
+	}
+}
+
+// commitTwoRows commits one row into each of two groups through a.
+func (g *interactiveRF3Gateway) commitTwoRows(t *testing.T, ctx context.Context, id string, n int) error {
+	t.Helper()
+	tx := g.begin(t, ctx, driver.TxOptions{})
+	interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_a (id, n) VALUES ('%s', %d)`, id, n)
+	interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_b (id, n) VALUES ('%s', %d)`, id, n)
+	commitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	return tx.Commit(commitCtx)
+}
+
+// TestInteractiveCommitRF3PinnedLanesStopAdmitting holds one request per lane
+// unfinished (its coordinator stopped after the Create and no recovery runs
+// yet). Each lane keeps admitting until its unreclaimed tail reaches its
+// bound, then admits nothing new; with every lane pinned a COMMIT is refused
+// with a named resource error instead of growing the ledger. Once recovery
+// finishes the held requests, the lanes reclaim back to the baseline and
+// admit again.
+func TestInteractiveCommitRF3PinnedLanesStopAdmitting(t *testing.T) {
+	ctx, a, b, cluster := newInteractiveRF3Pair(t)
+	reader, err := gateway.NewReplicatedKeyReader(gateway.ReplicatedKeyReaderOptions{
+		Catalog: a.catalog, Executor: a.native,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tail = 3
+	a.reclaimEvery, a.pinnedTail = 1, tail
+	a.committer = a.newCommitter(t, reader)
+	for index := range 2 {
+		if err := a.commitTwoRows(t, ctx, fmt.Sprintf("warm-%d", index), index); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.committer.ReclaimLanes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseline := ledgerResidentBytes(t, cluster)
+
+	// One unfinished request on each lane.
+	for index := range 2 {
+		a.client.armCallerStop(requestledger.OperationCreate)
+		err := a.commitTwoRows(t, ctx, fmt.Sprintf("held-%d", index), index)
+		a.client.reconnectCaller()
+		if !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+			t.Fatalf("held COMMIT %d: err=%v, want an unknown outcome", index, err)
+		}
+	}
+	refused := false
+	for index := range 4 * tail {
+		err := a.commitTwoRows(t, ctx, fmt.Sprintf("behind-%d", index), index)
+		if errors.Is(err, gateway.ErrInteractiveLanesPinned) {
+			refused = true
+			break
+		}
+		if err != nil {
+			t.Fatalf("COMMIT %d behind the held requests: %v", index, err)
+		}
+	}
+	if !refused {
+		t.Fatalf("no COMMIT was refused with every lane past its tail bound; stats %+v", a.committer.LaneStats())
+	}
+	a.committer.Close()
+	if stats := a.committer.LaneStats(); stats.Pinned != 2 || stats.Unreclaimed < 2*tail {
+		t.Fatalf("lane stats with both lanes held: %+v", stats)
+	}
+
+	// Recovery finishes the held requests; the lanes then reclaim everything
+	// and admit again.
+	b.requireNoOpenRequests(t, ctx)
+	if err := a.committer.ReclaimLanes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if stats := a.committer.LaneStats(); stats.Pinned != 0 || stats.Unreclaimed != 0 {
+		t.Fatalf("lane stats after recovery and reclamation: %+v", stats)
+	}
+	if err := a.commitTwoRows(t, ctx, "after", 1); err != nil {
+		t.Fatalf("COMMIT after the pins cleared: %v", err)
+	}
+	if err := a.committer.ReclaimLanes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if residue := ledgerResidentBytes(t, cluster); residue != baseline {
+		t.Fatalf("resident bytes %d after the pins cleared, baseline %d", residue, baseline)
+	}
+}
+
+// TestInteractiveCommitRF3ReclaimSkipsALiveCommit: a pass never
+// acknowledges the terminal of a COMMIT still running in its gateway, since
+// that would retire the terminal before the client reads it.
+func TestInteractiveCommitRF3ReclaimSkipsALiveCommit(t *testing.T) {
+	ctx, a, b, cluster := newInteractiveRF3Pair(t)
+	// The first COMMIT takes lane slot 0, sequence 1; it stops after its
+	// first wave, and the other gateway's recovery brings it to a terminal
+	// nobody acknowledged.
+	a.client.armCallerStop(requestledger.OperationAdvanceBeginRoutePinRelease)
+	err := a.commitTwoRows(t, ctx, "live", 1)
+	a.client.reconnectCaller()
+	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("COMMIT: err=%v, want an unknown outcome", err)
+	}
+	b.requireNoOpenRequests(t, ctx)
+	identity := a.laneIdentities[0]
+	pinned := identity.Key(1)
+	before := ledgerResidentBytes(t, cluster)
+	live := func(key requestledger.RequestKey) bool { return key == pinned }
+	result, err := a.requests.ReclaimIssuerLane(ctx, identity.Key, live, 8)
+	if err != nil || !result.Waiting || result.Pin != pinned || result.Acknowledged != 0 || result.Advances != 0 {
+		t.Fatalf("pass over a live COMMIT: %+v err=%v", result, err)
+	}
+	if after := ledgerResidentBytes(t, cluster); after != before {
+		t.Fatalf("a pass changed the ledger behind a live COMMIT: %d -> %d bytes", before, after)
+	}
+	result, err = a.requests.ReclaimIssuerLane(ctx, identity.Key, nil, 8)
+	if err != nil || result.Waiting || result.Acknowledged != 1 || result.Advances != 1 {
+		t.Fatalf("pass once the COMMIT returned: %+v err=%v", result, err)
 	}
 }
