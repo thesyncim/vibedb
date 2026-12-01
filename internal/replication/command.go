@@ -728,6 +728,33 @@ func TransactionCommandSize(command Command, transactionBytes int) (int, error) 
 	return measureValidatedCommand(command, transactionBytes)
 }
 
+// TransactionEnvelopeBytes is the exact length AppendCommand produces for a
+// CommandTransaction with these variable-width fields and a control body of
+// transactionBytes. Every route fence, epoch, identity and digest field of
+// the envelope is fixed width, so this is the size of the command for any
+// route that carries the same distribution and shard. It runs the same
+// measurement as CommandSize and AppendCommand and fails with
+// ErrEnvelopeTooLarge above MaxCommandBytes.
+func TransactionEnvelopeBytes(
+	tenant []byte, distribution, shard string, transactionBytes int,
+	batches []RelationMutationBatch,
+) (int, error) {
+	if transactionBytes <= 0 {
+		return 0, semantic("transaction envelope size")
+	}
+	if transactionBytes > distributedtxn.MaxReplicatedCommandBytes {
+		return 0, ErrEnvelopeTooLarge
+	}
+	if len(batches) != 0 {
+		if err := validateRelationBatches(batches); err != nil {
+			return 0, err
+		}
+	}
+	return measureValidatedCommand(Command{
+		Kind: CommandTransaction, Tenant: tenant, Distribution: distribution, Shard: shard, Batches: batches,
+	}, transactionBytes)
+}
+
 func commandOverlapsAppendRegion(dst []byte, total int, command Command) bool {
 	region := writableAppendRegion(dst, total)
 	if len(region) == 0 {

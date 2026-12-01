@@ -493,8 +493,15 @@ func ReplicatedCommandSize(command ReplicatedCommand) (int, error) {
 }
 
 func replicatedCommandEncodedSize(command ReplicatedCommand) int {
-	return replicatedCommandHeaderBytes + len(command.Target.IntentScopes)*8 +
-		len(command.Payload) + replicatedCommandChecksumBytes
+	return ReplicatedCommandBytes(len(command.Target.IntentScopes), len(command.Payload))
+}
+
+// ReplicatedCommandBytes is the exact control-body length for scopeCount
+// intent scopes and payloadBytes of payload. Every other control field is
+// fixed width, so callers can size a command before its route-dependent
+// fields (controller epoch, coordinator allocation) are known.
+func ReplicatedCommandBytes(scopeCount, payloadBytes int) int {
+	return replicatedCommandHeaderBytes + scopeCount*8 + payloadBytes + replicatedCommandChecksumBytes
 }
 
 func replicatedPayloadOverlapsAppendRegion(dst []byte, total int, payload []byte) bool {

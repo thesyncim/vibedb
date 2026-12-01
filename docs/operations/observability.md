@@ -62,6 +62,7 @@ The direct single-shard lane is not counted.
 | `participant_refused` | `ErrDurableRequestParticipantRefused` | Coordinator or target settled a transaction command with a refusal (for example wrong shard) |
 | `pin_session_unavailable` | `ErrDurableRequestPinSession` | Execution-pin proposal session could not be opened |
 | `pin_held` | `ErrDurableRequestPinHeld` | Live execution pin owned by another controller |
+| `payload_over_reservation` | `ErrDurableRequestPayloadOverReservation` | Wave command larger than the request's sealed `MaxActivePayloadBytes`; refused before staging |
 
 ## Live SQL introspection (`pgwire`)
 

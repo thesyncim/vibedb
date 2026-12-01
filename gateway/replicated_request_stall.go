@@ -35,6 +35,11 @@ var (
 	// ErrDurableRequestPinHeld is a live execution-pin lease owned by another
 	// controller that is not yet recoverable.
 	ErrDurableRequestPinHeld = errors.New("gateway: durable request execution pin held by another controller")
+	// ErrDurableRequestPayloadOverReservation is a wave command larger than
+	// the MaxActivePayloadBytes its request sealed at Begin. The bound is
+	// derived from the same program that encodes the command, so this names
+	// a builder/encoder divergence; the ledger would refuse the build anyway.
+	ErrDurableRequestPayloadOverReservation = errors.New("gateway: durable request wave payload exceeds its sealed reservation")
 )
 
 // DurableRequestStallReason is the closed set of causes for which a durable
@@ -54,36 +59,39 @@ const (
 	DurableRequestStallParticipantRefused
 	DurableRequestStallPinSession
 	DurableRequestStallPinHeld
+	DurableRequestStallPayloadOverReservation
 	DurableRequestStallReasonCount
 )
 
 var durableRequestStallLabels = [DurableRequestStallReasonCount]string{
-	DurableRequestStallNone:               "none",
-	DurableRequestStallIdentityConflict:   "identity_conflict",
-	DurableRequestStallLedgerCapacity:     "ledger_capacity",
-	DurableRequestStallLedgerNotFound:     "ledger_not_found",
-	DurableRequestStallLedgerWrongRange:   "ledger_wrong_range",
-	DurableRequestStallDescriptorMismatch: "descriptor_mismatch",
-	DurableRequestStallPayloadMismatch:    "payload_mismatch",
-	DurableRequestStallRouteMismatch:      "route_mismatch",
-	DurableRequestStallParticipantRefused: "participant_refused",
-	DurableRequestStallPinSession:         "pin_session_unavailable",
-	DurableRequestStallPinHeld:            "pin_held",
+	DurableRequestStallNone:                   "none",
+	DurableRequestStallIdentityConflict:       "identity_conflict",
+	DurableRequestStallLedgerCapacity:         "ledger_capacity",
+	DurableRequestStallLedgerNotFound:         "ledger_not_found",
+	DurableRequestStallLedgerWrongRange:       "ledger_wrong_range",
+	DurableRequestStallDescriptorMismatch:     "descriptor_mismatch",
+	DurableRequestStallPayloadMismatch:        "payload_mismatch",
+	DurableRequestStallRouteMismatch:          "route_mismatch",
+	DurableRequestStallParticipantRefused:     "participant_refused",
+	DurableRequestStallPinSession:             "pin_session_unavailable",
+	DurableRequestStallPinHeld:                "pin_held",
+	DurableRequestStallPayloadOverReservation: "payload_over_reservation",
 }
 
 // durableRequestStallSentinels maps each reason to its sentinel. Codes 14 and
 // 16 reuse the existing capacity and stale-home sentinels.
 var durableRequestStallSentinels = [DurableRequestStallReasonCount]error{
-	DurableRequestStallIdentityConflict:   ErrDurableRequestConflict,
-	DurableRequestStallLedgerCapacity:     ErrDurableRequestCapacity,
-	DurableRequestStallLedgerNotFound:     ErrDurableRequestLedgerNotFound,
-	DurableRequestStallLedgerWrongRange:   ErrDurableRequestStaleHome,
-	DurableRequestStallDescriptorMismatch: ErrDurableRequestDescriptorMismatch,
-	DurableRequestStallPayloadMismatch:    ErrDurableRequestPayloadMismatch,
-	DurableRequestStallRouteMismatch:      ErrDurableRequestRouteMismatch,
-	DurableRequestStallParticipantRefused: ErrDurableRequestParticipantRefused,
-	DurableRequestStallPinSession:         ErrDurableRequestPinSession,
-	DurableRequestStallPinHeld:            ErrDurableRequestPinHeld,
+	DurableRequestStallIdentityConflict:       ErrDurableRequestConflict,
+	DurableRequestStallLedgerCapacity:         ErrDurableRequestCapacity,
+	DurableRequestStallLedgerNotFound:         ErrDurableRequestLedgerNotFound,
+	DurableRequestStallLedgerWrongRange:       ErrDurableRequestStaleHome,
+	DurableRequestStallDescriptorMismatch:     ErrDurableRequestDescriptorMismatch,
+	DurableRequestStallPayloadMismatch:        ErrDurableRequestPayloadMismatch,
+	DurableRequestStallRouteMismatch:          ErrDurableRequestRouteMismatch,
+	DurableRequestStallParticipantRefused:     ErrDurableRequestParticipantRefused,
+	DurableRequestStallPinSession:             ErrDurableRequestPinSession,
+	DurableRequestStallPinHeld:                ErrDurableRequestPinHeld,
+	DurableRequestStallPayloadOverReservation: ErrDurableRequestPayloadOverReservation,
 }
 
 func (reason DurableRequestStallReason) String() string {

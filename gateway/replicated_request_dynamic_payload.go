@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -124,6 +125,14 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 		}
 		build = buildRow.PayloadBuild
 	} else {
+		// The head's sealed reservation is derived from this program's own
+		// largest wave; exceeding it is named rather than reported as the
+		// identity conflict NewPayloadBuild and apply would otherwise return.
+		if uint64(len(exact)) > head.MaxActivePayloadBytes ||
+			(uint64(len(exact))+requestledger.MaxPlanPageBytes-1)/requestledger.MaxPlanPageBytes > head.MaxActivePayloadChunks {
+			return DurableRequestDynamicPayload{}, fmt.Errorf("%w: wave %d payload %d bytes, reserved %d",
+				ErrDurableRequestPayloadOverReservation, ordinal, len(exact), head.MaxActivePayloadBytes)
+		}
 		build, err = requestledger.NewPayloadBuild(
 			head, root, uint64(len(exact)),
 			(uint64(len(exact))+requestledger.MaxPlanPageBytes-1)/requestledger.MaxPlanPageBytes,
