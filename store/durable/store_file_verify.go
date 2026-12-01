@@ -188,6 +188,7 @@ func Verify(file *os.File) (VerifyReport, error) {
 	}
 	w.checkReachableOverlap()
 	w.walkFreeSet(&inline.FreeDelta)
+	w.checkSpaceAccounting()
 	return report, nil
 }
 
@@ -205,6 +206,12 @@ type verifyWalker struct {
 	reachable []reachExtent
 	haveLast  bool
 	lastKey   []byte
+
+	// free and freePages are the replayed durable free set (fenced extents
+	// included) and the free log's own pages, kept for space accounting.
+	free         []storeio.FreeExtent
+	freePages    []storeio.FreeExtent
+	freeReplayed bool
 
 	exactSeen        map[storeio.PageRef]struct{}
 	exactPackDecoder storeio.PrimaryExactPackDecoder
@@ -862,6 +869,9 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 				return
 			}
 			w.checkLeafOrder(route, key)
+			if head, ok := stripe.OverflowRef(rank); ok {
+				w.walkOverflowChain(head)
+			}
 		}
 		if w.idx != nil {
 			w.idx.observeLeaf(w, route, &stripe)
@@ -900,6 +910,30 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 		w.fail("primary-leaf", route.Ref.Offset, route.Ref.LogicalID,
 			"unsupported leaf class %d", storeio.PrimaryLeafClass(page))
 		return
+	}
+}
+
+// walkOverflowChain records and authenticates every page of one value's
+// overflow chain, so overflow pages take part in the aliasing, free-overlap,
+// and space-accounting checks like every other reachable page.
+func (w *verifyWalker) walkOverflowChain(ref storeio.PageRef) {
+	for steps := uint64(0); ref != (storeio.PageRef{}); steps++ {
+		if steps > w.fileEnd/uint64(w.pageSize) {
+			w.fail("overflow", ref.Offset, ref.LogicalID, "overflow chain does not terminate")
+			return
+		}
+		w.record(ref, "overflow")
+		page, ok := w.openAndCheckIdentity(ref, "overflow")
+		if !ok {
+			return
+		}
+		view, err := storeio.OpenOverflowPage(page, w.fileEnd, w.root.NextLogicalID, w.pageSize)
+		if err != nil {
+			w.fail("overflow", ref.Offset, ref.LogicalID, "open: %v", err)
+			return
+		}
+		w.count("overflow")
+		ref = view.Header().Next
 	}
 }
 
@@ -968,7 +1002,7 @@ func (w *verifyWalker) walkFreeSet(inlineFree *storeio.InlineFreeDelta) {
 	// exact arena the replay API requires to be pre-sized.
 	limit := int(w.fileEnd/uint64(w.pageSize)) + 1
 	dst := make([]storeio.FreeExtent, 0, limit)
-	extents, _, err := storeio.ReplayInlineFreeLog(
+	extents, pages, err := storeio.ReplayInlineFreeLog(
 		cache, inlineFree, bounds, dst, limit, math.MaxInt32,
 	)
 	if err != nil {
@@ -980,6 +1014,16 @@ func (w *verifyWalker) walkFreeSet(inlineFree *storeio.InlineFreeDelta) {
 	free := make([]storeio.FreeExtent, len(extents))
 	copy(free, extents)
 	sort.Slice(free, func(i, j int) bool { return free[i].Offset < free[j].Offset })
+	w.free, w.freeReplayed = free, true
+	for _, ref := range pages.Index {
+		w.freePages = append(w.freePages, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+	}
+	for _, ref := range pages.Delta {
+		w.freePages = append(w.freePages, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+	}
+	for _, segment := range pages.Segments {
+		w.freePages = append(w.freePages, storeio.FreeExtent{Offset: segment.Ref.Offset, Length: uint64(segment.Ref.Length)})
+	}
 	// w.reachable is already offset-sorted by checkReachableOverlap.
 	at := 0
 	for _, e := range free {
