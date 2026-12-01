@@ -51,12 +51,15 @@ func AppendGenerationMigrationStagingExtent(
 	pending.PendingFirstLogicalID = expectedNextLogicalID
 	pending.PendingLogicalIDCount = totalLogicalIDs
 	if err := manifestStore.Advance(pending); err != nil {
-		return data, GenerationMigrationManifest{}, err
+		// The intent may be durable despite the error: report it so the
+		// caller treats the growth as outcome-unknown.
+		return data, pending, err
 	}
-	pending, err = manifestStore.Load()
+	loaded, err := manifestStore.Load()
 	if err != nil {
-		return data, GenerationMigrationManifest{}, err
+		return data, pending, err
 	}
+	pending = loaded
 	reservation, publishedFileEnd, err := reserve(totalBytes, totalLogicalIDs)
 	if err != nil {
 		return data, pending, err
@@ -147,6 +150,9 @@ func ResolveGenerationMigrationPendingExtent(
 	manifest, err := manifestStore.Load()
 	if err != nil || manifest.PendingExtentBytes == 0 {
 		return err
+	}
+	if manifest.Phase.targetRequired() {
+		return fmt.Errorf("%w: staging growth pending after the target was staged", ErrGenerationMigrationManifestCorrupt)
 	}
 	reservation, state, err := InspectGenerationMigrationPendingExtent(manifest, fileEnd, nextLogicalID)
 	if err != nil {

@@ -50,9 +50,13 @@ const (
 	// makes recovery independent of trailing-byte discovery.
 	stateRootMigrationManifestOffset = stateRootPhysicalCapacityEnd
 	stateRootMigrationManifestEnd    = stateRootMigrationManifestOffset + 8
+	// stateRootMigrationInstalledOffset carries the generation of the root
+	// that installed the active migration's target, zero before that.
+	stateRootMigrationInstalledOffset = stateRootMigrationManifestEnd
+	stateRootMigrationInstalledEnd    = stateRootMigrationInstalledOffset + 8
 	// stateRootReservedOffset begins the zero-filled suffix described on
 	// StateRootPayloadSize.
-	stateRootReservedOffset = stateRootMigrationManifestEnd
+	stateRootReservedOffset = stateRootMigrationInstalledEnd
 )
 
 // State-root option bits are durable equivalents of Store construction
@@ -182,6 +186,12 @@ type StateRoot struct {
 	// slots. They remain allocator-owned until the root clears this field and
 	// snapshot/recovery floors permit retirement.
 	MigrationManifestOffset uint64
+	// MigrationInstalledGeneration is the generation of the root that
+	// installed the active migration's target. The install root sets it,
+	// every later root copies it, and the root that clears
+	// MigrationManifestOffset clears it, so it is durable evidence of the
+	// install that later writes cannot erase. Zero means not installed.
+	MigrationInstalledGeneration uint64
 }
 
 // encodeStateRootPayload writes the identity-free StateRoot body shared by the
@@ -245,6 +255,10 @@ func encodeStateRootPayload(payload []byte, root StateRoot) {
 		payload[stateRootMigrationManifestOffset:stateRootMigrationManifestEnd],
 		root.MigrationManifestOffset,
 	)
+	binary.LittleEndian.PutUint64(
+		payload[stateRootMigrationInstalledOffset:stateRootMigrationInstalledEnd],
+		root.MigrationInstalledGeneration,
+	)
 }
 
 // decodeStateRootPayload decodes the identity-free StateRoot body shared by
@@ -303,6 +317,9 @@ func decodeStateRootPayload(
 		),
 		MigrationManifestOffset: binary.LittleEndian.Uint64(
 			payload[stateRootMigrationManifestOffset:stateRootMigrationManifestEnd],
+		),
+		MigrationInstalledGeneration: binary.LittleEndian.Uint64(
+			payload[stateRootMigrationInstalledOffset:stateRootMigrationInstalledEnd],
 		),
 	}
 	copy(root.JournalID[:], payload[stateRootJournalIDOffset:stateRootJournalIDEnd])
@@ -375,6 +392,10 @@ func validateStateRoot(root StateRoot, fileEnd uint64) error {
 			root.MigrationManifestOffset > fileEnd-
 				uint64(2*GenerationMigrationManifestBytes)) {
 		return fmt.Errorf("%w: migration manifest locator", ErrInvalidWrite)
+	}
+	if root.MigrationInstalledGeneration != 0 &&
+		(root.MigrationManifestOffset == 0 || root.MigrationInstalledGeneration > root.Generation) {
+		return fmt.Errorf("%w: migration install marker", ErrInvalidWrite)
 	}
 	if root.PhysicalCapacityBytes != 0 &&
 		(root.JournalID != ([16]byte{}) || materializationEnabled) {

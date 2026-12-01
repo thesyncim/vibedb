@@ -211,7 +211,7 @@ func TestCompactOnlineInstallsReopenableServingRoot(t *testing.T) {
 	}
 }
 
-func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t *testing.T) {
+func TestOnlineCompactionRecoveryAbandonsReadyManifestWhoseInstallNeverLanded(t *testing.T) {
 	verifyAllRows := func(t *testing.T, coll *Collection, want map[string][]byte) {
 		t.Helper()
 		snap, err := coll.Snapshot()
@@ -273,8 +273,8 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 			t.Fatalf("unexpected pre-crash state gen=%d source=%d target=%d",
 				state.root.Generation, manifest.SourceGeneration, manifest.TargetGeneration)
 		}
-		// Simulate the P0 bug window: manifest reached GenerationMigrationPublished
-		// while only the SourceGeneration superblock survived on disk.
+		// The Ready advance landed but the install root did not: the root
+		// carries no install marker, so open abandons the migration.
 		ready := manifest
 		ready.Phase = storeio.GenerationMigrationReady
 		ready.CapturedSequence = state.root.Generation
@@ -288,14 +288,6 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 		}
 		setReadyRetirementListForTest(&ready, storeio.GenerationMigrationRetirementListHead{}, collection.options.PageSize)
 		if err := manifestStore.Advance(ready); err != nil {
-			t.Fatal(err)
-		}
-		published, err := manifestStore.Load()
-		if err != nil {
-			t.Fatal(err)
-		}
-		published.Phase = storeio.GenerationMigrationPublished
-		if err := manifestStore.Advance(published); err != nil {
 			t.Fatal(err)
 		}
 		if err := collection.Close(); err != nil {
@@ -356,8 +348,9 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 			state.root.PrimaryRoot != linked.SourcePrimaryRoot {
 			t.Fatalf("unexpected post-grow state=%+v manifest=%+v", state.root, linked)
 		}
-		// Manifest reaches Published while the superblock is still at the
-		// post-grow source root (Generation == CapturedSequence >= TargetGeneration).
+		// The manifest is Ready while the root is still the post-grow source
+		// root (Generation == CapturedSequence >= TargetGeneration) with no
+		// install marker.
 		ready := linked
 		ready.Phase = storeio.GenerationMigrationReady
 		ready.CapturedSequence = state.root.Generation
@@ -371,14 +364,6 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 		}
 		setReadyRetirementListForTest(&ready, storeio.GenerationMigrationRetirementListHead{}, collection.options.PageSize)
 		if err := manifestStore.Advance(ready); err != nil {
-			t.Fatal(err)
-		}
-		published, err := manifestStore.Load()
-		if err != nil {
-			t.Fatal(err)
-		}
-		published.Phase = storeio.GenerationMigrationPublished
-		if err := manifestStore.Advance(published); err != nil {
 			t.Fatal(err)
 		}
 		if err := collection.Close(); err != nil {
@@ -451,6 +436,7 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 		}
 		target := current.root
 		target.Generation = generation
+		target.MigrationInstalledGeneration = generation
 		target.PrimaryRoot = build.primary
 		target.ExactIndexRoot = build.exact
 		if build.catalog.Head != (storeio.PageRef{}) {
@@ -650,6 +636,7 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 		}
 		target := current.root
 		target.Generation = generation
+		target.MigrationInstalledGeneration = generation
 		target.PrimaryRoot = build.primary
 		target.ExactIndexRoot = build.exact
 		if build.catalog.Head != (storeio.PageRef{}) {

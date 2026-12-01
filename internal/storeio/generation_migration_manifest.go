@@ -53,10 +53,6 @@ type GenerationMigrationManifest struct {
 	AppliedSequence                                             uint64
 	SourceFileEnd                                               uint64
 	TargetFileEnd                                               uint64
-	ReservedOffset                                              uint64
-	ReservedBytes                                               uint64
-	FirstLogicalID                                              uint64
-	LogicalIDCount                                              uint64
 	SourcePrimaryRoot, SourceExactIndexRoot, SourceCatalogHead  PageRef
 	TargetPrimaryRoot, TargetExactIndexRoot, TargetCatalogHead  PageRef
 	SourceCatalogBytes, SourceIndexCount                        uint32
@@ -177,9 +173,6 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 		m.TargetGeneration <= m.SourceGeneration ||
 		m.AppliedSequence > m.CapturedSequence || len(m.Cursor) >
 		generationMigrationTrailerAt-generationMigrationHeaderBytes ||
-		!validGenerationMigrationLegacyReservation(m) ||
-		m.ReservedOffset > ^uint64(0)-m.ReservedBytes ||
-		m.FirstLogicalID > ^uint64(0)-m.LogicalIDCount ||
 		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
 		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
@@ -207,10 +200,6 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 	binary.LittleEndian.PutUint64(image[72:80], m.AppliedSequence)
 	binary.LittleEndian.PutUint64(image[80:88], m.SourceFileEnd)
 	binary.LittleEndian.PutUint64(image[88:96], m.TargetFileEnd)
-	binary.LittleEndian.PutUint64(image[96:104], m.ReservedOffset)
-	binary.LittleEndian.PutUint64(image[104:112], m.ReservedBytes)
-	binary.LittleEndian.PutUint64(image[112:120], m.FirstLogicalID)
-	binary.LittleEndian.PutUint64(image[120:128], m.LogicalIDCount)
 	encodePageRef(image[128:160], m.SourcePrimaryRoot)
 	encodePageRef(image[160:192], m.SourceExactIndexRoot)
 	encodePageRef(image[192:224], m.SourceCatalogHead)
@@ -270,10 +259,6 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 	m.AppliedSequence = binary.LittleEndian.Uint64(src[72:80])
 	m.SourceFileEnd = binary.LittleEndian.Uint64(src[80:88])
 	m.TargetFileEnd = binary.LittleEndian.Uint64(src[88:96])
-	m.ReservedOffset = binary.LittleEndian.Uint64(src[96:104])
-	m.ReservedBytes = binary.LittleEndian.Uint64(src[104:112])
-	m.FirstLogicalID = binary.LittleEndian.Uint64(src[112:120])
-	m.LogicalIDCount = binary.LittleEndian.Uint64(src[120:128])
 	m.SourcePrimaryRoot = decodePageRef(src[128:160])
 	m.SourceExactIndexRoot = decodePageRef(src[160:192])
 	m.SourceCatalogHead = decodePageRef(src[192:224])
@@ -309,9 +294,6 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 		m.Phase < GenerationMigrationCopying || m.Phase > GenerationMigrationAbandoned ||
 		m.SourceGeneration == 0 || m.TargetGeneration <= m.SourceGeneration ||
 		m.AppliedSequence > m.CapturedSequence || cursorBytes < 0 ||
-		!validGenerationMigrationLegacyReservation(m) ||
-		m.ReservedOffset > ^uint64(0)-m.ReservedBytes ||
-		m.FirstLogicalID > ^uint64(0)-m.LogicalIDCount ||
 		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
 		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
@@ -324,25 +306,13 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 		!validGenerationMigrationStagingState(m) ||
 		m.SourcePrimaryRoot.Generation > m.SourceGeneration ||
 		m.TargetPrimaryRoot.Generation > m.TargetGeneration ||
-		!allZero(src[332:336]) ||
+		!allZero(src[96:128]) || !allZero(src[332:336]) ||
 		cursorBytes > generationMigrationTrailerAt-generationMigrationHeaderBytes ||
 		!allZero(src[generationMigrationHeaderBytes+cursorBytes:generationMigrationTrailerAt]) {
 		return GenerationMigrationManifest{}, ErrGenerationMigrationManifestCorrupt
 	}
 	m.Cursor = src[generationMigrationHeaderBytes : generationMigrationHeaderBytes+cursorBytes]
 	return m, nil
-}
-
-func validGenerationMigrationLegacyReservation(m GenerationMigrationManifest) bool {
-	absent := m.ReservedOffset == 0 && m.ReservedBytes == 0 &&
-		m.FirstLogicalID == 0 && m.LogicalIDCount == 0
-	if absent {
-		return true
-	}
-	return m.ReservedOffset != 0 && m.ReservedBytes != 0 &&
-		m.FirstLogicalID != 0 && m.LogicalIDCount != 0 &&
-		m.ReservedOffset <= ^uint64(0)-m.ReservedBytes &&
-		m.FirstLogicalID <= ^uint64(0)-m.LogicalIDCount
 }
 
 func validGenerationMigrationStagingState(m GenerationMigrationManifest) bool {
@@ -379,10 +349,6 @@ func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManife
 		next.AppliedSequence > next.CapturedSequence ||
 		next.SourceFileEnd != previous.SourceFileEnd ||
 		next.SourceNextLogicalID != previous.SourceNextLogicalID ||
-		next.ReservedOffset != previous.ReservedOffset ||
-		next.ReservedBytes != previous.ReservedBytes ||
-		next.FirstLogicalID != previous.FirstLogicalID ||
-		next.LogicalIDCount != previous.LogicalIDCount ||
 		next.SourcePrimaryRoot != previous.SourcePrimaryRoot ||
 		next.SourceExactIndexRoot != previous.SourceExactIndexRoot ||
 		next.SourceCatalogHead != previous.SourceCatalogHead ||

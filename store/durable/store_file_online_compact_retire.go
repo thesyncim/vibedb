@@ -110,21 +110,9 @@ var onlineRetirementBatchCap int
 func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint64, error) {
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return 0, 0, ErrClosed
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		return 0, 0, failure
-	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	state, err := c.settleOnlineMigrationBaseLocked()
+	if err != nil {
 		return 0, 0, err
-	}
-	if err := c.flushPendingForStructural(); err != nil {
-		return 0, 0, err
-	}
-	state := c.state.Load()
-	if state == nil {
-		return 0, 0, ErrClosed
 	}
 	if state.root.MigrationManifestOffset == 0 {
 		return onlineRetirementCleared, 0, nil
@@ -139,7 +127,11 @@ func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint
 	if err != nil {
 		return 0, 0, err
 	}
-	if !(manifest.Phase == storeio.GenerationMigrationPublished && onlineMigrationTargetRootInstalled(state.root, manifest)) &&
+	installed, err := onlineMigrationInstalled(state.root, manifest)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !(manifest.Phase == storeio.GenerationMigrationPublished && installed) &&
 		!(manifest.Phase == storeio.GenerationMigrationAbandoned && manifest.RetirementListWritten()) {
 		return 0, 0, storeio.ErrPublicationConflict
 	}
@@ -296,20 +288,11 @@ func (c *Collection) abandonOnlineMigration() error {
 func (c *Collection) abandonOnlineMigrationDirectly() (listWritten bool, owned []storeio.FreeExtent, done bool, err error) {
 	c.writer.Lock()
 	defer c.writer.Unlock()
-	if c.closed {
-		return false, nil, false, ErrClosed
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		return false, nil, false, failure
-	}
-	if err := c.rejectCheckpointGroupOwner(); err != nil {
+	state, err := c.settleOnlineMigrationBaseLocked()
+	if err != nil {
 		return false, nil, false, err
 	}
-	if err := c.flushPendingForStructural(); err != nil {
-		return false, nil, false, err
-	}
-	state := c.state.Load()
-	if state == nil || state.root.MigrationManifestOffset == 0 {
+	if state.root.MigrationManifestOffset == 0 {
 		return false, nil, true, nil
 	}
 	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
@@ -322,8 +305,14 @@ func (c *Collection) abandonOnlineMigrationDirectly() (listWritten bool, owned [
 	if err != nil {
 		return false, nil, false, err
 	}
-	if onlineMigrationTargetRootInstalled(state.root, manifest) {
-		return false, nil, false, storeio.ErrPublicationConflict
+	// An installed target is live: its staging extents are reachable from
+	// the root, and only retirement of the source may follow. The install
+	// marker, which every root after the install carries, decides this.
+	if installed, err := onlineMigrationInstalled(state.root, manifest); err != nil || installed {
+		if err == nil {
+			err = storeio.ErrPublicationConflict
+		}
+		return false, nil, false, err
 	}
 	if manifest.Phase == storeio.GenerationMigrationAbandoned && manifest.RetirementListWritten() {
 		return true, nil, false, nil
@@ -368,7 +357,7 @@ func (c *Collection) abandonOnlineMigrationDirectly() (listWritten bool, owned [
 		abandoned.RetirementList = storeio.GenerationMigrationRetirementListHead{}
 		abandoned.RetirementCursor = storeio.GenerationMigrationRetirementCursor{}
 		if err := manifestStore.Advance(abandoned); err != nil {
-			return false, nil, false, err
+			return false, nil, false, c.poisonOnlineMigration("abandon manifest", err)
 		}
 	}
 	return false, owned, false, nil
@@ -379,6 +368,9 @@ func (c *Collection) abandonOnlineMigrationDirectly() (listWritten bool, owned [
 // Abandoned without a list; the next attempt names the partial list's
 // extents too and starts over.
 func (c *Collection) writeOnlineAbandonList(owned []storeio.FreeExtent) error {
+	if failure := c.PersistenceError(); failure != nil {
+		return failure
+	}
 	state := c.state.Load()
 	if state == nil || state.root.MigrationManifestOffset == 0 {
 		return storeio.ErrPublicationConflict
@@ -419,7 +411,7 @@ func (c *Collection) writeOnlineAbandonList(owned []storeio.FreeExtent) error {
 	}
 	listed.RetirementList = head
 	listed.RetirementCursor = storeio.GenerationMigrationRetirementCursor{Page: head.Tail}
-	return manifestStore.Advance(listed)
+	return c.poisonOnlineMigration("abandon list manifest", manifestStore.Advance(listed))
 }
 
 // publishOnlineMigrationRetirementLocked publishes one root that retires
@@ -456,9 +448,11 @@ func (c *Collection) publishOnlineMigrationRetirementLocked(
 	if err != nil {
 		return err
 	}
-	reserved := false
+	// Once the root is published the transaction is the committer's; a later
+	// durability or adopt error must not also try to abort it.
+	reserved, published := false, false
 	defer func() {
-		if err != nil {
+		if err != nil && !published {
 			if reserved {
 				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
 			}
@@ -481,6 +475,7 @@ func (c *Collection) publishOnlineMigrationRetirementLocked(
 	next.root.NextLogicalID = tx.NextLogicalID()
 	if clearManifest {
 		next.root.MigrationManifestOffset = 0
+		next.root.MigrationInstalledGeneration = 0
 	}
 	nextInline := *freeLog.inline
 	if err = c.reserveFileRetirements(); err != nil {
@@ -523,7 +518,7 @@ func (c *Collection) publishOnlineMigrationRetirementLocked(
 		}
 		return err
 	}
-	reserved = false
+	reserved, published = false, true
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline

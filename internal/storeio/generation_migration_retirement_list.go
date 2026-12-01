@@ -29,9 +29,13 @@ import (
 //	[72:80) bytes those entries name
 //	[80:)   entries: offset u64, length u64
 //
-// Entries are offset-ordered and disjoint across the whole list, so the pages
-// form a backward chain from the manifest's tail whose cumulative counts make
-// omission or substitution fail closed.
+// Entries are offset-ordered and disjoint across the whole list, the first
+// page holding the lowest offsets. The pages form a backward chain from the
+// manifest's tail, whose sequence and entry count the manifest pins. Every
+// step of a backward walk checks the link: the older page's sequence is one
+// less, its cumulative entry and byte counts are the newer page's minus the
+// newer page's own, and its entries end below the newer page's first. A page
+// that is dropped, repeated, reordered or substituted therefore fails closed.
 
 const (
 	generationMigrationRetirementListHeaderBytes = 80
@@ -168,7 +172,44 @@ type GenerationMigrationRetirementListPage struct {
 	Sequence          uint64
 	CumulativeEntries uint64
 	CumulativeBytes   uint64
+	// Bytes is what this page's own entries name; First and End bound them.
+	Bytes, First, End uint64
 	entries           []byte
+}
+
+// follows reports whether older is the page newer links back to: one
+// sequence earlier, cumulative counts short by exactly newer's own entries,
+// and every entry below newer's first.
+func (older GenerationMigrationRetirementListPage) follows(newer GenerationMigrationRetirementListPage) bool {
+	return older.Sequence+1 == newer.Sequence &&
+		older.CumulativeEntries+uint64(newer.Len()) == newer.CumulativeEntries &&
+		older.CumulativeBytes+newer.Bytes == newer.CumulativeBytes &&
+		older.End < newer.First
+}
+
+// generationMigrationRetirementListWalk reads list pages backwards from one
+// page and checks each link against the page before it in the walk.
+type generationMigrationRetirementListWalk struct {
+	file     *os.File
+	manifest GenerationMigrationManifest
+	scratch  []byte
+	newer    GenerationMigrationRetirementListPage
+	started  bool
+}
+
+func (w *generationMigrationRetirementListWalk) read(ref PageRef) (GenerationMigrationRetirementListPage, error) {
+	page, err := readGenerationMigrationRetirementListPage(w.file, w.manifest, ref, w.scratch)
+	if err != nil {
+		return page, err
+	}
+	if w.started && !page.follows(w.newer) {
+		return GenerationMigrationRetirementListPage{}, fmt.Errorf(
+			"%w: retirement list page %d does not precede page %d",
+			ErrGenerationMigrationManifestCorrupt, page.Sequence, w.newer.Sequence,
+		)
+	}
+	w.newer, w.started = page, true
+	return page, nil
 }
 
 func (p GenerationMigrationRetirementListPage) Len() int {
@@ -224,12 +265,16 @@ func OpenGenerationMigrationRetirementListPage(
 			extent.Offset <= end && index != 0 || bytes > ^uint64(0)-extent.Length {
 			return GenerationMigrationRetirementListPage{}, ErrGenerationMigrationManifestCorrupt
 		}
+		if index == 0 {
+			view.First = extent.Offset
+		}
 		end = extent.Offset + extent.Length
 		bytes += extent.Length
 	}
 	if view.CumulativeBytes < bytes || (view.Sequence == 1 && view.CumulativeBytes != bytes) {
 		return GenerationMigrationRetirementListPage{}, ErrGenerationMigrationManifestCorrupt
 	}
+	view.Bytes, view.End = bytes, end
 	return view, nil
 }
 
@@ -269,8 +314,9 @@ func AppendGenerationMigrationRetirementBatch(
 	if manifest.RetirementList.Tail == (PageRef{}) || limit <= 0 {
 		return dst, cursor, fmt.Errorf("%w: retirement batch", ErrInvalidWrite)
 	}
+	walk := generationMigrationRetirementListWalk{file: file, manifest: manifest, scratch: scratch}
 	for added := 0; cursor.Page != (PageRef{}) && added < limit; {
-		page, err := readGenerationMigrationRetirementListPage(file, manifest, cursor.Page, scratch)
+		page, err := walk.read(cursor.Page)
 		if err != nil {
 			return dst, cursor, err
 		}
@@ -295,8 +341,9 @@ func VisitGenerationMigrationRetirementList(
 	cursor GenerationMigrationRetirementCursor, scratch []byte,
 	visit func(FreeExtent) error,
 ) error {
+	walk := generationMigrationRetirementListWalk{file: file, manifest: manifest, scratch: scratch}
 	for cursor.Page != (PageRef{}) {
-		page, err := readGenerationMigrationRetirementListPage(file, manifest, cursor.Page, scratch)
+		page, err := walk.read(cursor.Page)
 		if err != nil {
 			return err
 		}

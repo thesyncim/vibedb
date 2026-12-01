@@ -43,6 +43,10 @@ func TestPublishStagedStateConditionalInstallsFsyncedPrimaryRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manifestAt, err := tx.ReserveUnrootedGeneration(2*GenerationMigrationManifestBytes, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
 	reservation, err := tx.ReserveUnrootedGeneration(32<<20, 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +57,8 @@ func TestPublishStagedStateConditionalInstallsFsyncedPrimaryRoot(t *testing.T) {
 		MaxPageSize:      CommonPrimaryLeafMaxExtentBytes,
 		MaxKeyBytes:      CommonPrimaryLeafMaxKeyBytes,
 		InlineValueBytes: 1 << 20, MaxDocumentBytes: 16 << 20,
-		PrimaryRoot: initialRoot,
+		PrimaryRoot:             initialRoot,
+		MigrationManifestOffset: manifestAt.Offset,
 	}
 	if err := tx.PublishInline(current, InlineFreeDelta{}); err != nil {
 		t.Fatal(err)
@@ -108,6 +113,13 @@ func TestPublishStagedStateConditionalInstallsFsyncedPrimaryRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The install must set the migration install marker to its generation.
+	if err := PublishStagedStateConditional(
+		install, current, target, InlineFreeDelta{}, descriptor,
+	); err == nil {
+		t.Fatal("an install without the install marker was accepted")
+	}
+	target.MigrationInstalledGeneration = 2
 	if err := PublishStagedStateConditional(
 		install, current, target, InlineFreeDelta{}, descriptor,
 	); err != nil {
@@ -127,7 +139,8 @@ func TestPublishStagedStateConditionalInstallsFsyncedPrimaryRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if selected.State.Generation != 2 || selected.State.PrimaryRoot != targetPrimary {
+	if selected.State.Generation != 2 || selected.State.PrimaryRoot != targetPrimary ||
+		selected.State.MigrationInstalledGeneration != 2 {
 		t.Fatalf("selected staged root = %+v", selected.State)
 	}
 	t.Logf("installed staged root %s at generation %d", fmt.Sprint(targetPrimary), 2)

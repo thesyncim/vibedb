@@ -103,8 +103,8 @@ func TestCompactOnlineAbandonsThroughAnAbandonList(t *testing.T) {
 }
 
 // TestCompactOnlineAbandonCrashAtEveryCommit crashes a CompactOnline that
-// abandons through an abandon list, at every device commit, then reopens and
-// resumes.
+// abandons through an abandon list at device commits, sampled as the loop
+// below says, then reopens and resumes.
 func TestCompactOnlineAbandonCrashAtEveryCommit(t *testing.T) {
 	useAbandonList(t)
 	fixture := retireFixture{rows: 300, durability: DurabilitySync}
@@ -121,8 +121,9 @@ func TestCompactOnlineAbandonCrashAtEveryCommit(t *testing.T) {
 	}
 	for _, phase := range phases {
 		for commit := range commits {
-			// The full matrix runs every phase at every commit; to bound the
-			// default lane, barrier and ENOSPC faults sample every third.
+			// Root-write and torn-root faults run at every commit, barrier
+			// and ENOSPC faults at every third; short mode runs root-write
+			// faults at every fourth.
 			if testing.Short() && commit%4 != 0 ||
 				(phase == storeio.FaultAfterBarrier || phase == storeio.FaultENOSPCRoot) && commit%3 != 0 {
 				continue

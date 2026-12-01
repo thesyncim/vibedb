@@ -70,6 +70,9 @@ type FaultPlan struct {
 	// DataIndex selects the data page for FaultAfterDataWrite, FaultENOSPCData,
 	// and FaultDropDataThenApply.
 	DataIndex int
+	// Hold, when set, makes the target commit wait for it to close before
+	// writing anything, so a test can act while that root is still queued.
+	Hold <-chan struct{}
 }
 
 // FaultWrite records one physical write a commit issued.
@@ -201,6 +204,9 @@ func (d *FaultDevice) Commit(pages []Write, root Write) error {
 	d.mu.Unlock()
 
 	active := plan.Phase != FaultNone && ordinal == plan.Commit
+	if active && plan.Hold != nil {
+		<-plan.Hold
+	}
 	growthArmed := active && plan.Phase == FaultENOSPCGrowth
 
 	// Data phase: each page as its own positional write so a crash can land
