@@ -131,6 +131,12 @@ func walSegmentObjectKey(firstLSN, lastLSN, segmentID uint64) string {
 	return fmt.Sprintf("%s%020d-%020d-%020d.wal", prefixWAL, firstLSN, lastLSN, segmentID)
 }
 
+// ParseWALSegmentObjectKey parses the LSN range and segment ID of a WAL
+// segment object key.
+func ParseWALSegmentObjectKey(key string) (firstLSN, lastLSN, segmentID uint64, ok bool) {
+	return parseWALSegmentObjectKey(key)
+}
+
 func parseWALSegmentObjectKey(key string) (firstLSN, lastLSN, segmentID uint64, ok bool) {
 	// Canonical format from walSegmentObjectKey: "wal/%020d-%020d-%020d.wal" (62-byte body).
 	if !strings.HasPrefix(key, prefixWAL) || !strings.HasSuffix(key, ".wal") {

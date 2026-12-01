@@ -16,7 +16,7 @@ on-disk formats can change between commits.
   tests. No CI job builds for macOS amd64.
 - Development-grade: embedded SQL, the PostgreSQL wire frontend, and the RF3
   cluster. These include distributed transactions, follower reads, online
-  splits and scaling, backup and point-in-time recovery, and a Kind
+  splits and scaling, backup and restore, Raft log archiving, and a Kind
   qualification lane for Kubernetes (there is no reconciling operator). One
   three-process RF3 replica-replacement test also runs on macOS; process-level
   fault, scaling, split, and restore tests run on Linux only.

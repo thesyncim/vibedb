@@ -10,10 +10,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/thesyncim/vibejson"
 )
@@ -177,8 +175,12 @@ type SegmentSummary struct {
 	SHA256            string `json:"sha256"`
 }
 
-// ArchiveStatus summarizes the verified contents and cryptographic chain state of a PITR archive.
+// ArchiveStatus summarizes the verified contents of a PITR archive.
+// ChainVerified covers the SHA-256 segment chain and LSN continuity only.
+// Continuous additionally requires that every group's Raft indexes are
+// contiguous from its range start: it is false when Gaps is non-empty.
 type ArchiveStatus struct {
+	Owners            []string         `json:"owners"`
 	BackupCount       int              `json:"backup_count"`
 	Backups           []BackupSummary  `json:"backups"`
 	SegmentCount      int              `json:"segment_count"`
@@ -190,6 +192,9 @@ type ArchiveStatus struct {
 	TotalRecords      uint64           `json:"total_records"`
 	TotalArchiveBytes int64            `json:"total_archive_bytes"`
 	ChainVerified     bool             `json:"chain_verified"`
+	Continuous        bool             `json:"continuous"`
+	Groups            []GroupRange     `json:"groups"`
+	Gaps              []ArchiveGap     `json:"gaps"`
 }
 
 func compressionName(c CompressionKind) string {
@@ -218,10 +223,17 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 		return ArchiveStatus{}, err
 	}
 
+	owners, err := ArchiveOwners(ctx, store)
+	if err != nil {
+		return ArchiveStatus{}, err
+	}
 	status := ArchiveStatus{
+		Owners:   owners,
 		Backups:  make([]BackupSummary, 0, len(manifests)),
 		Segments: make([]SegmentSummary, 0),
+		Gaps:     make([]ArchiveGap, 0),
 	}
+	tracker := newContinuityTracker()
 
 	verifiedBlobs := make(map[string]int64)
 	for _, m := range manifests {
@@ -337,6 +349,19 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 		prevSHA = sum
 		hasPrev = true
 
+		if err := decoder.decodePayload(raw, hdr, func(rec WALRecord) error {
+			gap, err := tracker.observe(rec)
+			if err != nil {
+				return err
+			}
+			if gap != nil {
+				status.Gaps = append(status.Gaps, *gap)
+			}
+			return nil
+		}); err != nil {
+			return ArchiveStatus{}, fmt.Errorf("pitr: segment %q: %w", obj.Key, err)
+		}
+
 		status.Segments = append(status.Segments, SegmentSummary{
 			Key:               obj.Key,
 			SegmentID:         hdr.SegmentID,
@@ -372,6 +397,8 @@ func InspectArchive(ctx context.Context, store ObjectStore) (ArchiveStatus, erro
 		status.EarliestLSN = manifests[0].manifest.BaseLSN
 	}
 	status.ChainVerified = true
+	status.Groups = tracker.ranges()
+	status.Continuous = len(status.Gaps) == 0
 	return status, nil
 }
 
@@ -452,46 +479,30 @@ func PruneBeforeTime(ctx context.Context, store ObjectStore, cutoffUnixNano int6
 	return res, cutoffLSN, nil
 }
 
-// RestoredState is the canonical vibejson wrapper written to state.vibejson.
-type RestoredState struct {
-	Entries []RestoredEntry `json:"entries"`
+// ExportManifest describes a completed WAL export written to an output
+// directory. An export holds verified archived records; it is not a database
+// and nothing in VibeDB can rebuild a database from it.
+type ExportManifest struct {
+	Version                          int    `json:"version"`
+	BackupID                         string `json:"backup_id"`
+	BaseLSN                          uint64 `json:"base_lsn"`
+	ExportedThroughLSN               uint64 `json:"exported_through_lsn"`
+	ExportedThroughTimestampUnixNano int64  `json:"exported_through_timestamp_unix_nano"`
+	Segments                         int    `json:"segments"`
+	Records                          int64  `json:"records"`
+	TargetKind                       string `json:"target_kind"`
+	TargetLSN                        uint64 `json:"target_lsn,omitempty"`
+	TargetTimestampUnixNano          int64  `json:"target_timestamp_unix_nano,omitempty"`
+	ExportedAtUnixNano               int64  `json:"exported_at_unix_nano"`
+	RecordsSHA256                    string `json:"records_sha256,omitempty"`
 }
 
-// RestoredEntry represents a surviving key-value entry materialized by RestoreToDir.
-type RestoredEntry struct {
-	Key               string `json:"key"`
-	Value             string `json:"value,omitempty"`
-	KeyHex            string `json:"key_hex"`
-	ValueHex          string `json:"value_hex"`
-	LSN               uint64 `json:"lsn"`
-	TimestampUnixNano int64  `json:"timestamp_unix_nano"`
-}
-
-// RestoreManifest describes a completed point-in-time restore written to an output directory.
-type RestoreManifest struct {
-	Version                 int    `json:"version"`
-	BackupID                string `json:"backup_id"`
-	BaseLSN                 uint64 `json:"base_lsn"`
-	RecoveredLSN            uint64 `json:"recovered_lsn"`
-	SegmentsReplayed        int    `json:"segments_replayed"`
-	RecordsReplayed         int64  `json:"records_replayed"`
-	TargetKind              string `json:"target_kind"`
-	TargetLSN               uint64 `json:"target_lsn,omitempty"`
-	TargetTimestampUnixNano int64  `json:"target_timestamp_unix_nano,omitempty"`
-	RestoredAtUnixNano      int64  `json:"restored_at_unix_nano"`
-	StateEntryCount         int    `json:"state_entry_count"`
-	StateSHA256             string `json:"state_sha256"`
-}
-
-// RestoreDirResult reports the outputs written by RestoreToDir.
-type RestoreDirResult struct {
-	Recovery        RecoveryResult
-	ManifestPath    string
-	StatePath       string
-	WALReplayPath   string
-	BaseDir         string
-	StateEntryCount int
-	StateSHA256     string
+// ExportDirResult reports the outputs written by ExportToDir.
+type ExportDirResult struct {
+	Recovery     RecoveryResult
+	ManifestPath string
+	RecordsPath  string
+	BaseDir      string
 }
 
 func targetKindName(k RecoveryTargetKind) string {
@@ -507,36 +518,29 @@ func targetKindName(k RecoveryTargetKind) string {
 	}
 }
 
-type stateValue struct {
-	key               []byte
-	value             []byte
-	lsn               uint64
-	timestampUnixNano int64
-}
-
-// RestoreToDir performs a cryptographically verified point-in-time recovery from store
-// up to target and materializes the verified base artifacts, replayed WAL segment,
-// deterministic key-value state snapshot, and restore manifest into outDir.
-// On any integrity, chain, or target error, RestoreToDir fails closed without writing
-// restore_manifest.vibejson.
-func RestoreToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, outDir string) (RestoreDirResult, error) {
+// ExportToDir verifies the archive from the selected base backup up to target
+// and writes the verified base artifacts (base/), the verified records
+// re-encoded as one VPIT segment (wal_export.vpit), and export_manifest.vibejson
+// into outDir. It fails closed, writing no manifest, on any integrity, chain,
+// continuity or target error.
+func ExportToDir(ctx context.Context, store ObjectStore, target RecoveryTarget, outDir string) (ExportDirResult, error) {
 	if err := ctx.Err(); err != nil {
-		return RestoreDirResult{}, err
+		return ExportDirResult{}, err
 	}
 	if store == nil {
-		return RestoreDirResult{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
+		return ExportDirResult{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
 	}
 	if strings.TrimSpace(outDir) == "" {
-		return RestoreDirResult{}, fmt.Errorf("%w: empty output directory", ErrInvalidKey)
+		return ExportDirResult{}, fmt.Errorf("%w: empty output directory", ErrInvalidKey)
 	}
 	absOut, err := filepath.Abs(outDir)
 	if err != nil {
-		return RestoreDirResult{}, fmt.Errorf("pitr: resolve output directory: %w", err)
+		return ExportDirResult{}, fmt.Errorf("pitr: resolve output directory: %w", err)
 	}
 	_, statErr := os.Stat(absOut)
 	outExisted := statErr == nil
 	if err := os.MkdirAll(absOut, 0o750); err != nil {
-		return RestoreDirResult{}, fmt.Errorf("pitr: create output directory: %w", err)
+		return ExportDirResult{}, fmt.Errorf("pitr: create output directory: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -545,9 +549,9 @@ func RestoreToDir(ctx context.Context, store ObjectStore, target RecoveryTarget,
 		}
 	}()
 
-	stageDir, err := os.MkdirTemp(absOut, ".pitr-restore-stage-*")
+	stageDir, err := os.MkdirTemp(absOut, ".pitr-export-stage-*")
 	if err != nil {
-		return RestoreDirResult{}, fmt.Errorf("pitr: create restore staging dir: %w", err)
+		return ExportDirResult{}, fmt.Errorf("pitr: create export staging dir: %w", err)
 	}
 	defer func() {
 		_ = os.RemoveAll(stageDir)
@@ -556,12 +560,10 @@ func RestoreToDir(ctx context.Context, store ObjectStore, target RecoveryTarget,
 	stageBaseDir := filepath.Join(stageDir, "base")
 	baseDir := filepath.Join(absOut, "base")
 	wroteBaseArtifact := false
-	state := make(map[string]stateValue)
-	replayEnc := NewSegmentEncoder()
-	replayEnc.Reset(1, [32]byte{}, DefaultCompression)
+	exportEnc := NewSegmentEncoder()
+	exportEnc.Reset(1, [32]byte{}, DefaultCompression)
 
-	replayer := NewReplayer(store)
-	recRes, err := replayer.Recover(ctx, target,
+	recRes, err := NewReplayer(store).Recover(ctx, target,
 		func(art BackupArtifact, data []byte) error {
 			if err := ValidateKey(art.Path); err != nil {
 				return fmt.Errorf("%w: invalid artifact path %q", ErrCorrupted, art.Path)
@@ -575,152 +577,68 @@ func RestoreToDir(ctx context.Context, store ObjectStore, target RecoveryTarget,
 				return err
 			}
 			wroteBaseArtifact = true
-			// If the base backup includes a canonical state.vibejson snapshot, seed the
-			// materialized state from it before WAL replay applies subsequent mutations.
-			if art.Path == "state.vibejson" {
-				var baseState RestoredState
-				if unmarshalErr := vibejson.Unmarshal(data, &baseState); unmarshalErr == nil {
-					for _, e := range baseState.Entries {
-						kb, kErr := hex.DecodeString(e.KeyHex)
-						if kErr != nil {
-							kb = []byte(e.Key)
-						}
-						vb, vErr := hex.DecodeString(e.ValueHex)
-						if vErr != nil {
-							vb = []byte(e.Value)
-						}
-						state[string(kb)] = stateValue{
-							key:               kb,
-							value:             vb,
-							lsn:               e.LSN,
-							timestampUnixNano: e.TimestampUnixNano,
-						}
-					}
-				}
-			}
 			return nil
 		},
 		func(rec WALRecord) error {
-			kCopy := append([]byte(nil), rec.Key...)
-			var vCopy []byte
-			if len(rec.Value) > 0 {
-				vCopy = append([]byte(nil), rec.Value...)
-			}
-			switch rec.Kind {
-			case RecordPut:
-				state[string(kCopy)] = stateValue{
-					key:               kCopy,
-					value:             vCopy,
-					lsn:               rec.LSN,
-					timestampUnixNano: rec.TimestampUnixNano,
-				}
-			case RecordDelete:
-				delete(state, string(kCopy))
-			}
-			return replayEnc.AppendRecord(WALRecord{
-				LSN:               rec.LSN,
-				TimestampUnixNano: rec.TimestampUnixNano,
-				Kind:              rec.Kind,
-				Key:               kCopy,
-				Value:             vCopy,
-			})
+			return exportEnc.AppendRecord(rec)
 		},
 	)
 	if err != nil {
-		return RestoreDirResult{}, err
+		return ExportDirResult{}, err
 	}
 
 	if wroteBaseArtifact {
 		if err := os.RemoveAll(baseDir); err != nil {
-			return RestoreDirResult{}, fmt.Errorf("pitr: replace base output dir: %w", err)
+			return ExportDirResult{}, fmt.Errorf("pitr: replace base output dir: %w", err)
 		}
 		if err := os.Rename(stageBaseDir, baseDir); err != nil {
-			return RestoreDirResult{}, fmt.Errorf("pitr: commit staged base dir: %w", err)
+			return ExportDirResult{}, fmt.Errorf("pitr: commit staged base dir: %w", err)
 		}
 		_ = syncDir(absOut)
 	}
 
-	var walReplayPath string
+	var recordsPath, recordsSHA string
 	if recRes.RecordsReplayed > 0 {
-		segBytes, _, encErr := replayEnc.Finalize()
+		segBytes, _, encErr := exportEnc.Finalize()
 		if encErr != nil {
-			return RestoreDirResult{}, fmt.Errorf("pitr: encode replayed WAL segment: %w", encErr)
+			return ExportDirResult{}, fmt.Errorf("pitr: encode exported WAL segment: %w", encErr)
 		}
-		walReplayPath = filepath.Join(absOut, "wal_replay.vpit")
-		if err := writeFileAtomic(walReplayPath, segBytes); err != nil {
-			return RestoreDirResult{}, err
+		recordsPath = filepath.Join(absOut, "wal_export.vpit")
+		if err := writeFileAtomic(recordsPath, segBytes); err != nil {
+			return ExportDirResult{}, err
 		}
+		recordsSHA = sha256Hex(segBytes)
 	}
 
-	keys := make([]string, 0, len(state))
-	for k := range state {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	entries := make([]RestoredEntry, 0, len(keys))
-	for _, k := range keys {
-		sv := state[k]
-		entry := RestoredEntry{
-			KeyHex:            hex.EncodeToString(sv.key),
-			ValueHex:          hex.EncodeToString(sv.value),
-			LSN:               sv.lsn,
-			TimestampUnixNano: sv.timestampUnixNano,
-		}
-		if utf8.Valid(sv.key) {
-			entry.Key = string(sv.key)
-		} else {
-			entry.Key = entry.KeyHex
-		}
-		if utf8.Valid(sv.value) {
-			entry.Value = string(sv.value)
-		}
-		entries = append(entries, entry)
-	}
-
-	stateDoc := RestoredState{Entries: entries}
-	stateRaw, err := vibejson.Marshal(&stateDoc)
-	if err != nil {
-		return RestoreDirResult{}, fmt.Errorf("pitr: marshal restored state: %w", err)
-	}
-	stateSHA := sha256Hex(stateRaw)
-	statePath := filepath.Join(absOut, "state.vibejson")
-	if err := writeFileAtomic(statePath, stateRaw); err != nil {
-		return RestoreDirResult{}, err
-	}
-
-	manifest := RestoreManifest{
-		Version:                 manifestFormatVersion,
-		BackupID:                recRes.BackupID,
-		BaseLSN:                 recRes.BaseLSN,
-		RecoveredLSN:            recRes.RecoveredLSN,
-		SegmentsReplayed:        recRes.SegmentsReplayed,
-		RecordsReplayed:         recRes.RecordsReplayed,
-		TargetKind:              targetKindName(target.Kind),
-		TargetLSN:               target.LSN,
-		TargetTimestampUnixNano: target.TimestampUnixNano,
-		RestoredAtUnixNano:      time.Now().UTC().UnixNano(),
-		StateEntryCount:         len(entries),
-		StateSHA256:             stateSHA,
+	manifest := ExportManifest{
+		Version:                          manifestFormatVersion,
+		BackupID:                         recRes.BackupID,
+		BaseLSN:                          recRes.BaseLSN,
+		ExportedThroughLSN:               recRes.RecoveredLSN,
+		ExportedThroughTimestampUnixNano: recRes.RecoveredTimestampUnixNano,
+		Segments:                         recRes.SegmentsReplayed,
+		Records:                          recRes.RecordsReplayed,
+		TargetKind:                       targetKindName(target.Kind),
+		TargetLSN:                        target.LSN,
+		TargetTimestampUnixNano:          target.TimestampUnixNano,
+		ExportedAtUnixNano:               time.Now().UTC().UnixNano(),
+		RecordsSHA256:                    recordsSHA,
 	}
 	manifestRaw, err := vibejson.Marshal(&manifest)
 	if err != nil {
-		return RestoreDirResult{}, fmt.Errorf("pitr: marshal restore manifest: %w", err)
+		return ExportDirResult{}, fmt.Errorf("pitr: marshal export manifest: %w", err)
 	}
-	manifestPath := filepath.Join(absOut, "restore_manifest.vibejson")
+	manifestPath := filepath.Join(absOut, "export_manifest.vibejson")
 	if err := writeFileAtomic(manifestPath, manifestRaw); err != nil {
-		return RestoreDirResult{}, err
+		return ExportDirResult{}, err
 	}
 	committed = true
 
-	return RestoreDirResult{
-		Recovery:        recRes,
-		ManifestPath:    manifestPath,
-		StatePath:       statePath,
-		WALReplayPath:   walReplayPath,
-		BaseDir:         baseDir,
-		StateEntryCount: len(entries),
-		StateSHA256:     stateSHA,
+	return ExportDirResult{
+		Recovery:     recRes,
+		ManifestPath: manifestPath,
+		RecordsPath:  recordsPath,
+		BaseDir:      baseDir,
 	}, nil
 }
 

@@ -84,10 +84,12 @@ vibedb cluster policy show   --policy /abs/authorization-policy.vibejson
 vibedb cluster policy grant  --policy /abs/authorization-policy.vibejson --node-id <hex> --capabilities <cap>[,<cap>...]
 vibedb cluster policy revoke --policy /abs/authorization-policy.vibejson --node-id <hex> (--all | --capabilities <cap>[,<cap>...])
 
-# Inspect, prune, or replay a PITR WAL archive (filesystem path or s3://)
-vibedb cluster pitr status  --archive <path|s3://...> [--json]
-vibedb cluster pitr prune   --archive <path|s3://...> --before <RFC3339|LSN>
-vibedb cluster pitr restore --archive <path|s3://...> (--to-timestamp <RFC3339> | --to-lsn <n> | --latest) --out <dir>
+# Verify, prune, or export a Raft log archive (filesystem path or s3://).
+# status reports chain verification, per-group index ranges, and gaps;
+# export writes archived entries to <dir> and does not restore a database.
+vibedb cluster pitr status --archive <path|s3://...> [--json]
+vibedb cluster pitr prune  --archive <path|s3://...> --before <RFC3339|LSN>
+vibedb cluster pitr export --archive <path|s3://...> (--to-timestamp <RFC3339> | --to-lsn <n> | --latest) --out <dir>
 
 # Print this binary's version window; --check-peers validates version
 # strings you supply against it and does not query running nodes
@@ -133,8 +135,9 @@ All CLI `RuntimeOps` flags are preserved across `SIGHUP` manifest reloads:
 | `-slow-query-threshold` | `0` | Log slow reads/writes exceeding duration (`0` disables) |
 | `-controller-lease-dir` | `""` | Shared dir for durable CAS-fenced controller lease failover |
 | `-controller-lease-key` / `-controller-lease-ttl` | `vibedb/controller/primary` / `10s` | Lease key and TTL when `-controller-lease-dir` is set |
-| `-pitr-archive-dir` / `-pitr-s3-bucket` | `""` / `""` | Continuous PITR WAL archive target, filesystem or S3-compatible (mutually exclusive; neither disables archiving); `-pitr-s3-endpoint`, `-pitr-s3-region`, `-pitr-s3-prefix`, `-pitr-s3-path-style` configure S3 |
-| `-pitr-interval` / `-pitr-max-segment-records` | `5s` / `4096` | Archive flush interval and WAL records per `VPIT` segment |
+| `-pitr-archive-dir` / `-pitr-s3-bucket` | `""` / `""` | Raft log archive target, filesystem or S3-compatible, one per node (mutually exclusive; neither disables archiving); `-pitr-s3-endpoint`, `-pitr-s3-region`, `-pitr-s3-prefix`, `-pitr-s3-path-style` configure S3 ([archive](../operations/backup-restore.md#raft-log-archiving-and-wal-export)) |
+| `-pitr-interval` / `-pitr-max-segment-records` | `5s` / `4096` | Archive flush interval and records per `VPIT` segment |
+| `-pitr-retention-ceiling-bytes` | `1073741824` | Retained node-log bytes up to which checkpoints wait for a failing archiver; above it they proceed and the archive records a gap |
 
 Signals: `SIGUSR1` dumps `rf3-diagnostics.json`; `SIGINT`/`SIGTERM` stop
 cleanly. `SIGHUP` reloads TLS credentials from the manifest's certificate, key,
