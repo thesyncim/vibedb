@@ -24,14 +24,19 @@ flowchart LR
 3. After every draft is verified and fsynced, publish the **certificate last**
    and advance the catalog operation.
 
-Only the certificate grants publication authority (orphan drafts are cleaned on
+The certificate also records the writing build's `buildgate` wire and disk
+grammar identities. Only the certificate grants publication authority (orphan drafts are cleaned on
 recovery; replay after certificate is idempotent). Export is target-free and
 requires only the `backup` capability.
 
 ## Restore: fresh identities and gated activation
 
 1. A sealed restore operation binds the certificate, artifact vector, target
-   schemas, fresh generation-1 catalog, and policy.
+   schemas, fresh generation-1 catalog, and policy. Artifact verification,
+   admission, staging, and operation sealing and opening each compare the
+   certificate's grammar identities with the running build first and refuse
+   any difference (`clusterbackup.ErrBuildIdentity`), so no artifact byte from
+   another build is read.
 2. Each target root builds non-serving with fresh cluster, group, member, node,
    store, and incarnation IDs; catalog import installs only fresh genesis/head/
    policy rows.
@@ -54,7 +59,8 @@ requires only the `backup` capability.
 ## Limitations
 
 - Per-group cuts only (no cluster-wide MVCC snapshot, RPO, or RTO).
-- Cross-build restore and schema migration during restore are unsupported.
+- Cross-build restore is refused; schema migration during restore is
+  unsupported.
 - A restore target catalog may declare only ready global indexes; a backup
   taken while an index was building cannot be restored with that index.
 - Every export pays 2× logical scan reads; no mandatory CI gate yet combines

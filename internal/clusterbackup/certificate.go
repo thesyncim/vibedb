@@ -8,15 +8,17 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/buildgate"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
 const (
-	HeaderBytes                 = 96
+	HeaderBytes                 = 128
 	GroupCutBytes               = 248
 	TrailerBytes                = sha256.Size
 	AbsoluteMaxCertificateBytes = 16 << 20
@@ -27,7 +29,10 @@ var (
 	ErrCertificate      = errors.New("clusterbackup: invalid certificate")
 	ErrCatalogCut       = errors.New("clusterbackup: catalog cut mismatch")
 	ErrArtifactEvidence = errors.New("clusterbackup: artifact evidence mismatch")
-	certificateMagic    = [8]byte{'V', 'B', 'C', 'L', 'U', 'S', 'B', 'K'}
+	// ErrBuildIdentity refuses a backup written by a build whose disk or wire
+	// grammar differs from the running build. Restore is same-build only.
+	ErrBuildIdentity = errors.New("clusterbackup: backup was written by a different build")
+	certificateMagic = [8]byte{'V', 'B', 'C', 'L', 'U', 'S', 'B', 'K'}
 )
 
 // CatalogCut is the exact replicated catalog authority a controller observed.
@@ -56,7 +61,12 @@ type GroupCut struct {
 }
 
 type Certificate struct {
-	Operation         [sha256.Size]byte
+	Operation [sha256.Size]byte
+	// WireGrammar and DiskGrammar are the writing build's exact buildgate
+	// grammar identities. Restore compares both with the running build before
+	// it reads any artifact content.
+	WireGrammar       buildgate.GrammarID
+	DiskGrammar       buildgate.GrammarID
 	CatalogGeneration uint64
 	CatalogDigest     [sha256.Size]byte
 	PolicyGeneration  uint64
@@ -126,7 +136,9 @@ func Certify(operation [sha256.Size]byte, authority CatalogCut, cuts []GroupCut)
 			return Certificate{}, ErrCatalogCut
 		}
 	}
-	certificate := Certificate{Operation: operation, CatalogGeneration: authority.Generation,
+	profile := buildgate.CurrentProfile()
+	certificate := Certificate{Operation: operation, WireGrammar: profile.WireGrammar,
+		DiskGrammar: profile.DiskGrammar, CatalogGeneration: authority.Generation,
 		CatalogDigest: authority.Digest, PolicyGeneration: authority.PolicyGeneration, Groups: owned}
 	raw, err := AppendCertificate(nil, certificate)
 	if err != nil {
@@ -139,6 +151,7 @@ func Certify(operation [sha256.Size]byte, authority CatalogCut, cuts []GroupCut)
 func AppendCertificate(dst []byte, certificate Certificate) ([]byte, error) {
 	count := len(certificate.Groups)
 	if certificate.Operation == ([sha256.Size]byte{}) || certificate.CatalogGeneration == 0 ||
+		!certificate.WireGrammar.Valid() || !certificate.DiskGrammar.Valid() ||
 		certificate.CatalogDigest == ([sha256.Size]byte{}) || certificate.PolicyGeneration == 0 ||
 		count == 0 || count > AbsoluteMaxGroupCuts || len(dst) > math.MaxInt-(HeaderBytes+count*GroupCutBytes+TrailerBytes) {
 		return dst, ErrCertificate
@@ -152,6 +165,8 @@ func AppendCertificate(dst []byte, certificate Certificate) ([]byte, error) {
 	copy(raw[48:80], certificate.CatalogDigest[:])
 	binary.BigEndian.PutUint64(raw[80:88], certificate.PolicyGeneration)
 	binary.BigEndian.PutUint32(raw[88:92], uint32(count))
+	copy(raw[96:112], certificate.WireGrammar[:])
+	copy(raw[112:128], certificate.DiskGrammar[:])
 	for index, cut := range certificate.Groups {
 		if !cut.Valid() || index != 0 && compareGroup(certificate.Groups[index-1].Group, cut.Group) >= 0 {
 			return dst[:start], ErrCertificate
@@ -191,6 +206,8 @@ func OpenCertificateInto(raw []byte, groups []GroupCut) (Certificate, error) {
 		PolicyGeneration: binary.BigEndian.Uint64(raw[80:88]), Groups: groups}
 	copy(certificate.Operation[:], raw[8:40])
 	copy(certificate.CatalogDigest[:], raw[48:80])
+	copy(certificate.WireGrammar[:], raw[96:112])
+	copy(certificate.DiskGrammar[:], raw[112:128])
 	for index := range certificate.Groups {
 		certificate.Groups[index] = openGroupCut(raw[HeaderBytes+index*GroupCutBytes:])
 		if !certificate.Groups[index].Valid() || index != 0 && compareGroup(certificate.Groups[index-1].Group, certificate.Groups[index].Group) >= 0 {
@@ -199,10 +216,23 @@ func OpenCertificateInto(raw []byte, groups []GroupCut) (Certificate, error) {
 	}
 	copy(certificate.Digest[:], raw[len(raw)-TrailerBytes:])
 	if certificate.Operation == ([sha256.Size]byte{}) || certificate.CatalogGeneration == 0 ||
+		!certificate.WireGrammar.Valid() || !certificate.DiskGrammar.Valid() ||
 		certificate.CatalogDigest == ([sha256.Size]byte{}) || certificate.PolicyGeneration == 0 {
 		return Certificate{}, ErrCertificate
 	}
 	return certificate, nil
+}
+
+// CheckBuildIdentity refuses a certificate whose writing build differs from
+// the running build in either grammar. Its error states both identities.
+func CheckBuildIdentity(certificate Certificate) error {
+	profile := buildgate.CurrentProfile()
+	if certificate.WireGrammar == profile.WireGrammar && certificate.DiskGrammar == profile.DiskGrammar {
+		return nil
+	}
+	return fmt.Errorf("%w: backup wire grammar %x disk grammar %x, running wire grammar %x disk grammar %x",
+		ErrBuildIdentity, certificate.WireGrammar[:], certificate.DiskGrammar[:],
+		profile.WireGrammar[:], profile.DiskGrammar[:])
 }
 
 func appendGroup(dst []byte, group raftmember.GroupKey) []byte {

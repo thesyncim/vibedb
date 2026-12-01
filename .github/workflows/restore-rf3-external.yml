@@ -76,7 +76,7 @@ jobs:
                 contains("marker_removal_refused=true") and
                 contains("catalog_witness=replicated_readindex") and
                 contains("catalog_observations=2") and contains("restored_read=true") and
-                contains("restored_global_index=true") and contains("inconsistent_index_refused=true") and
+                contains("restored_global_index=true") and contains("inconsistent_index_refused=true") and contains("foreign_build_refused=true") and
                 contains("acknowledged_write_survived=true") and contains("leader_sigkill=true") and
                 contains("restart_closed=true") and contains("regrant=true") and
                 contains("write=") and contains("failover=") and contains("rss_bytes=") and

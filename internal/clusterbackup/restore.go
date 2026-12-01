@@ -44,6 +44,9 @@ func AdmitRestore(certificate Certificate, evidence []ArtifactEvidence,
 		targetClusterID == ([16]byte{}) || targetClusterIncarnation == ([16]byte{}) {
 		return RestoreStagingPermit{}, ErrArtifactEvidence
 	}
+	if err := CheckBuildIdentity(certificate); err != nil {
+		return RestoreStagingPermit{}, err
+	}
 	raw, err := AppendCertificate(nil, certificate)
 	if err != nil || !bytes.Equal(raw[len(raw)-TrailerBytes:], certificate.Digest[:]) ||
 		(targetClusterID == certificate.Groups[0].Group.ClusterID &&

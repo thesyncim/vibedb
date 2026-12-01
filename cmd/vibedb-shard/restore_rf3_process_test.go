@@ -20,6 +20,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/buildgate"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
 	"github.com/thesyncim/vibedb/internal/kubeoperator"
@@ -59,6 +60,7 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	restoreRF3RejectInconsistentIndex(t, binary, refusedManifest, inconsistent, options.Installer.(*restoreRF3Installer).root)
+	restoreRF3RejectForeignBuild(t, binary, fixtures, options, snapshot)
 	started := time.Now()
 	for _, fixture := range fixtures {
 		restoreRF3RejectMissingMarker(t, fixture)
@@ -146,7 +148,7 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 	if rssFinal > 1536<<20 || rssFinal > rssBaseline+256<<20 || walFinal > 1536<<20 || walFinal > walBaseline+64<<20 || storageFinal > 2<<30 || storageFinal > storageBaseline+128<<20 {
 		t.Fatalf("space bound: rss=%d/%d wal=%d/%d storage=%d/%d", rssBaseline, rssFinal, walBaseline, walFinal, storageBaseline, storageFinal)
 	}
-	t.Logf("restored external RF3: shard_processes=6 certified_groups=2 certified_artifact=true fresh_roots=true marker_removal_refused=true closed_before_catalog=true activation_cli=true source_catalog_discarded=true fresh_catalog=true catalog_witness=replicated_readindex catalog_observations=2 restored_read=true restored_global_index=true inconsistent_index_refused=true acknowledged_write_survived=true leader_sigkill=true restart_closed=true regrant=true total=%s write=%s failover=%s rss_bytes=%d rss_growth=%d storage_growth=%d wal_growth=%d", time.Since(started), writeLatency, failoverLatency, rssFinal, max(int64(rssFinal)-int64(rssBaseline), 0), max(storageFinal-storageBaseline, 0), max(walFinal-walBaseline, 0))
+	t.Logf("restored external RF3: shard_processes=6 certified_groups=2 certified_artifact=true fresh_roots=true marker_removal_refused=true closed_before_catalog=true activation_cli=true source_catalog_discarded=true fresh_catalog=true catalog_witness=replicated_readindex catalog_observations=2 restored_read=true restored_global_index=true inconsistent_index_refused=true foreign_build_refused=true acknowledged_write_survived=true leader_sigkill=true restart_closed=true regrant=true total=%s write=%s failover=%s rss_bytes=%d rss_growth=%d storage_growth=%d wal_growth=%d", time.Since(started), writeLatency, failoverLatency, rssFinal, max(int64(rssFinal)-int64(rssBaseline), 0), max(storageFinal-storageBaseline, 0), max(walFinal-walBaseline, 0))
 }
 
 type restoreRF3Installer struct {
@@ -384,11 +386,11 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 	if err != nil {
 		t.Fatal(err)
 	}
-	operation, err := clusterrestore.NewOperation(permit, certificate, 0, 5, sha256.Sum256([]byte("restore-process-grammar")), sha256.Sum256(policyRaw), sha256.Sum256(templateRaw), targets)
+	operation, err := clusterrestore.NewOperation(permit, certificate, 0, 5, sha256.Sum256(policyRaw), sha256.Sum256(templateRaw), targets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	refusedOperation, err := clusterrestore.NewOperation(refusedPermit, refusedCertificate, 0, 5, sha256.Sum256([]byte("restore-process-grammar")), sha256.Sum256(policyRaw), sha256.Sum256(templateRaw), targets)
+	refusedOperation, err := clusterrestore.NewOperation(refusedPermit, refusedCertificate, 0, 5, sha256.Sum256(policyRaw), sha256.Sum256(templateRaw), targets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,6 +499,54 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 // restoreRF3RejectInconsistentIndex runs the shipped activation CLI over a
 // certified backup whose global-index relation disagrees with its base
 // relation. The audit must refuse it before any activation or root effect.
+// restoreRF3RejectForeignBuild runs the shipped activation CLI over an
+// operation whose certificate claims another build's wire grammar. The CLI
+// must refuse it by naming both identities before reading any artifact.
+func restoreRF3RejectForeignBuild(t *testing.T, binary string, fixtures [2]*rf3FaultFixture, options gateway.RestoreActivationOptions, snapshot *gateway.Snapshot) {
+	t.Helper()
+	root := fixtures[0].root
+	foreign := options
+	foreign.Root = filepath.Join(root, "foreign-build-activation")
+	manifest := restoreRF3WriteCLIManifest(t, fixtures, foreign, snapshot, "foreign-build-")
+	raw, err := clusterrestore.AppendOperation(nil, options.Operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificateRaw, err := clusterbackup.AppendCertificate(nil, options.Operation.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := len(raw) - sha256.Size - len(options.Operation.Targets)*(72+3*48) - len(certificateRaw)
+	certificate := raw[start : start+len(certificateRaw)]
+	if !bytes.Equal(certificate, certificateRaw) {
+		t.Fatal("operation layout does not embed the certificate where expected")
+	}
+	certificate[96] ^= 0xff // first wire-grammar byte
+	digest := sha256.Sum256(certificate[:len(certificate)-sha256.Size])
+	copy(certificate[len(certificate)-sha256.Size:], digest[:])
+	digest = sha256.Sum256(raw[:len(raw)-sha256.Size])
+	copy(raw[len(raw)-sha256.Size:], digest[:])
+	if err = os.WriteFile(filepath.Join(root, "foreign-build-operation.bin"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "restore-activate", "-manifest", manifest)
+	stdout, stderr := &rf3CommandDiagnostic{maximum: 4096}, &rf3CommandDiagnostic{maximum: rf3CommandDiagnosticBytes}
+	command.Stdout, command.Stderr = stdout, stderr
+	err = command.Run()
+	profile := buildgate.CurrentProfile()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || stdout.String() != "" ||
+		!strings.Contains(stderr.String(), clusterbackup.ErrBuildIdentity.Error()) ||
+		!strings.Contains(stderr.String(), fmt.Sprintf("running wire grammar %x disk grammar %x", profile.WireGrammar[:], profile.DiskGrammar[:])) {
+		t.Fatalf("foreign-build backup was not refused by identity: err=%v stdout=%q stderr=%s", err, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(foreign.Root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("foreign-build restore created activation state: %v", err)
+	}
+}
+
 func restoreRF3RejectInconsistentIndex(t *testing.T, binary, manifest string, refused gateway.RestoreActivationOptions, targetRoot string) {
 	t.Helper()
 	before, err := os.ReadDir(targetRoot)

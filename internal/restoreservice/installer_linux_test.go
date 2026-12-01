@@ -63,7 +63,7 @@ func TestGroupInstallerBuildsAndRecoversThreeAuthorityFreeRoots(t *testing.T) {
 		}
 	}
 	operation, err := clusterrestore.NewOperation(
-		permit, certificate, 0, 7, filledDigest(8), filledDigest(9), filledDigest(10),
+		permit, certificate, 0, 7, filledDigest(9), filledDigest(10),
 		[]clusterrestore.TargetGroup{target},
 	)
 	if err != nil {

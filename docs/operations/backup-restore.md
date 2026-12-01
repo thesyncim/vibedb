@@ -4,7 +4,11 @@
 
 Export a running RF3 cluster as a certified **vector of per-group Raft cuts**
 (not a global point-in-time snapshot), and restore it into a fresh cluster with
-brand-new identities. Same-build only; cross-build restore is unsupported. See
+brand-new identities. Same-build only: every backup certificate records the
+writing build's wire and disk grammar identities (`internal/buildgate`), and
+restore compares both with the running build before it reads any artifact,
+refusing a mismatch with `clusterbackup: backup was written by a different
+build` followed by both identities. See
 [backup internals](../design/backup-restore.md) for protocol design.
 
 ## Configure live backup
