@@ -65,9 +65,13 @@ default SQL table) has a minimum equal to its full 64 MiB budget, the
 page-cache share today is a reporting upper bound for SQL tables, not a
 reservation: only RF3 system and capture collections shrink to fit it.
 Follow-up: charge resident frames at first use and rebalance grants. When a memory
-sample crosses the bound, the largest running statements holding at least
-1 MiB are cancelled and fail with SQLSTATE `53200`; smaller statements are
-never shed, and a trip with no such statement running cancels nothing. No
+sample crosses the bound, shedding starts and stays on until a sample falls
+below 15/16 of the bound. While it is on, each sample cancels running
+statements holding at least 1 MiB, largest first, until the query share's
+charge is at most half the charge at the trip (and at most half the share);
+they fail with SQLSTATE `53200`. Smaller statements are never shed. A trip
+with no such statement running sets that target to zero, so a statement of
+1 MiB or more admitted before memory falls below 15/16 of the bound is shed. No
 single SQL read can exceed the query share on its own: per-statement budgets
 (shard tiers of 8 MiB working and 4 MiB result, the 16 MiB interactive
 coordinator, the session result bound) sit far below it at any bound a node

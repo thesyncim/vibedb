@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -1113,12 +1114,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		if s.rows > 0 && s.directTarget.RowCount > s.rows {
 			return ErrResultLimit
 		}
-		if s.bytes > 0 {
-			retained := int64(s.directTarget.RowCount)*int64(len(materialized.Columns))*64 +
-				int64(2*len(s.materializedArena))
-			if retained > s.bytes {
-				return ErrResultLimit
-			}
+		if s.bytes > 0 && retainedResultBytes(s.directTarget.RowCount, len(materialized.Columns),
+			s.directTarget.PayloadBytes) > s.bytes {
+			return ErrResultLimit
 		}
 		cursor, err := query.NewResultCursor(materialized)
 		if err != nil {
@@ -1134,13 +1132,13 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		return ErrResultLimit
 	}
 	if s.bytes > 0 {
-		retained := int64(len(result.Rows)) * int64(len(result.Columns)) * 64
+		var payload uint64
 		for _, row := range result.Rows {
 			for _, cell := range row {
-				retained += int64(2 * len(cell.Bytes))
+				payload += uint64(len(cell.Bytes))
 			}
 		}
-		if retained > s.bytes {
+		if retainedResultBytes(len(result.Rows), len(result.Columns), payload) > s.bytes {
 			return ErrResultLimit
 		}
 	}
@@ -1204,4 +1202,14 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	installed = true
 	return nil
+}
+
+// retainedResultBytes is the session's estimate of a materialized result it
+// will hold until the client has read it: a fixed cost per cell plus twice
+// the cells' wire payload. Both delivery paths (a socket reply's decoded
+// cells, an in-process reply materialized straight into the session) measure
+// the same payload, so one statement gets one verdict whichever replica
+// served it.
+func retainedResultBytes(rows, columns int, payload uint64) int64 {
+	return int64(rows)*int64(columns)*64 + 2*int64(min(payload, uint64(math.MaxInt64/4)))
 }

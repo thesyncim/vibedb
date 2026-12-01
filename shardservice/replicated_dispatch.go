@@ -24,6 +24,11 @@ type DirectSQLTarget struct {
 	Populated bool
 	RowCount  int
 	WireBytes uint64
+	// PayloadBytes is the sum of the non-null cells' wire payload lengths:
+	// the cell bytes the same result would carry over a socket. Callers that
+	// bound a retained result use it so both delivery paths reach the same
+	// verdict for the same rows.
+	PayloadBytes uint64
 }
 
 // ReplicatedCall is the transport-neutral operation envelope. SQL remains a
