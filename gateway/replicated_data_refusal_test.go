@@ -149,6 +149,44 @@ func TestDirectSQLDataRefusalKeepsItsReasonToTheClient(t *testing.T) {
 	}
 }
 
+// A coordinated request whose participant refuses its data reaches the same
+// definite aborted terminal as a conflict, and the invocation that drove it
+// reports the refusal instead of a bare abort.
+func TestDurableRequestDistributedRunnerAbortsDataRefusalWithItsReason(t *testing.T) {
+	execution := typedExecutionFixture(t)
+	execution.Recipe.Contract.CommitFinalWaveCount, execution.Recipe.Contract.AbortFinalWaveCount = 8, 11
+	commitCursor, abortCursor := []byte("terminal-commit"), []byte("terminal-abort")
+	execution.Recipe.Contract.CommitTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.CommitTransitionTag, commitCursor))
+	execution.Recipe.Contract.AbortTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.AbortTransitionTag, abortCursor))
+	_, head, route := lifecycleRunnerFixture(t)
+	execution, release := bindTypedExecutionPin(t, execution, route)
+	head.NextStepOrdinal, head.Revision = 0, 1
+	ledger := &distributedRunnerLedger{head: head}
+	waves := &distributedRunnerWaves{ledger: ledger, prepareRefusal: replicatedstate.ResultNotNullViolation}
+	terminal := &distributedRunnerTerminal{}
+	authority := DurableRequestTerminalAuthority{CommitCursor: commitCursor, AbortCursor: abortCursor, AckToken: requestledger.AckToken{1}, Release: release}
+	runner, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves, distributedRunnerPayloads{}, terminal, distributedRunnerAuthority{value: authority})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.RunTyped(context.Background(), execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if terminal.plan.Outcome != requestledger.OutcomeAborted || terminal.plan.AffectedRowsValid ||
+		ledger.head.NextStepOrdinal != 11 || result.AbortRefusal != replicatedstate.ResultNotNullViolation {
+		t.Fatalf("terminal=%+v waves=%d refusal=%d", terminal.plan, ledger.head.NextStepOrdinal, result.AbortRefusal)
+	}
+	// The SQL executor turns the aborted outcome into the refusal the client
+	// sees; a replayed outcome carries no refusal and stays a bare abort.
+	outcome := DurableRequestOutcome{CatalogGeneration: 1, ShardsFanned: 2, TerminalRevision: 3,
+		ResultDigest: replication.Digest{4}, AckToken: DurableRequestAckToken{5}, AbortRefusal: result.AbortRefusal}
+	_, err = (&DurableSQLRequestExecutor{}).result(DurableRequestLedgerKey{}, outcome)
+	if code, typed := DurableSQLAbortResultCode(err); !typed || code != replicatedstate.ResultNotNullViolation {
+		t.Fatalf("client error %v, want the NOT NULL refusal", err)
+	}
+}
+
 // The distributed request runner keeps a participant's data refusal through
 // its progress cursor, so a request resumed before its decision still reports
 // it with the aborted outcome.
