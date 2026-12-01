@@ -79,6 +79,7 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 	cut := StagedSnapshotCut{
 		Applied: source.machine.state.Applied, Term: source.machine.state.LastTerm,
 		EntryDigest: sha256.Sum256([]byte("direct-mutation-lost-ack-split-cut")),
+		CommitClock: source.machine.CommitClock(),
 	}
 	child, _, manifest, err := InitializeStagedSnapshot(
 		childBinding, testBootstrap(), childSystem,
@@ -87,6 +88,13 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The anchored state continues the source's commit clock, as a restore
+	// seeds it from the source artifact's state.
+	if cut.CommitClock.IsEmpty() || child.CommitClock() != cut.CommitClock ||
+		manifest.State.CommitClock != cut.CommitClock {
+		t.Fatalf("staged commit clock = %s / manifest %s, want %s",
+			child.CommitClock(), manifest.State.CommitClock, cut.CommitClock)
 	}
 	if manifest.SystemRows != 0 || childSystem.Collection.Len() != 1 {
 		t.Fatalf("child snapshot system image rows=%d local rows=%d", manifest.SystemRows, childSystem.Collection.Len())

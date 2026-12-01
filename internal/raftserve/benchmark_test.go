@@ -338,7 +338,7 @@ func stepRealSettlementAppend(
 		entryTerm := term
 		entryType := pb.EntryNormal
 		entries[index] = &pb.Entry{
-			Term: &entryTerm, Index: &entryIndex, Type: &entryType, Data: data[index],
+			Term: &entryTerm, Index: &entryIndex, Type: &entryType, Data: raftmodel.AppendEntryData(nil, raftmodel.EntryStamp{Form: raftmodel.EntryStampDelta, Logical: 1}, data[index]),
 		}
 	}
 	messageType := pb.MsgApp

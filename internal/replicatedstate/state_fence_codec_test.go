@@ -6,12 +6,15 @@ import (
 	"errors"
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
 func fenceCodecState() State {
 	state := codecState()
 	state.Applied = 10
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.SessionCount = 1
 	state.SessionSlotCount = 4
 	state.AuthorityBindingCount = 1
@@ -47,12 +50,12 @@ func TestStateFenceRoundTripAndCompactGeometry(t *testing.T) {
 			if got := binary.LittleEndian.Uint16(encoded[12:14]); got != stateFenceHeaderBytes {
 				t.Fatalf("header = %d, want %d", got, stateFenceHeaderBytes)
 			}
-			if !bytes.Equal(encoded[536:568], state.FenceOriginDigest[:]) {
+			if !bytes.Equal(encoded[552:584], state.FenceOriginDigest[:]) {
 				t.Fatal("incorrect fence origin bytes")
 			}
 			for i, want := range []uint64{state.FenceApplied, state.HistoricalFenceCount,
 				state.HistoricalFenceSlots, state.UnfencedSessionSlots} {
-				if got := binary.LittleEndian.Uint64(encoded[568+i*8 : 576+i*8]); got != want {
+				if got := binary.LittleEndian.Uint64(encoded[584+i*8 : 592+i*8]); got != want {
 					t.Fatalf("fence field %d = %d, want %d", i, got, want)
 				}
 			}
@@ -102,13 +105,13 @@ func TestStateFenceRejectsInvalidCounters(t *testing.T) {
 		value  uint64
 		set    func(*State)
 	}{
-		{"future_applied", 568, 11, func(s *State) { s.FenceApplied = 11 }},
-		{"history_without_applied", 568, 0, func(s *State) { s.FenceApplied = 0 }},
-		{"count_exceeds_slots", 576, 4, func(s *State) { s.HistoricalFenceCount = 4 }},
-		{"history_exceeds_total", 584, 5, func(s *State) { s.HistoricalFenceSlots = 5 }},
-		{"combined_exceeds_total", 592, 2, func(s *State) { s.UnfencedSessionSlots = 2 }},
-		{"history_overflow", 584, math.MaxUint64, func(s *State) { s.HistoricalFenceSlots = math.MaxUint64 }},
-		{"unfenced_overflow", 592, math.MaxUint64, func(s *State) { s.UnfencedSessionSlots = math.MaxUint64 }},
+		{"future_applied", 584, 11, func(s *State) { s.FenceApplied = 11 }},
+		{"history_without_applied", 584, 0, func(s *State) { s.FenceApplied = 0 }},
+		{"count_exceeds_slots", 592, 4, func(s *State) { s.HistoricalFenceCount = 4 }},
+		{"history_exceeds_total", 600, 5, func(s *State) { s.HistoricalFenceSlots = 5 }},
+		{"combined_exceeds_total", 608, 2, func(s *State) { s.UnfencedSessionSlots = 2 }},
+		{"history_overflow", 600, math.MaxUint64, func(s *State) { s.HistoricalFenceSlots = math.MaxUint64 }},
+		{"unfenced_overflow", 608, math.MaxUint64, func(s *State) { s.UnfencedSessionSlots = math.MaxUint64 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			invalid := valid
@@ -136,9 +139,9 @@ func TestStateFenceRejectsInvalidCounters(t *testing.T) {
 			t.Fatalf("missing origin (history %t) encode error = %v", history, err)
 		}
 		bad := bytes.Clone(encoded)
-		clear(bad[536:568])
+		clear(bad[552:584])
 		if !history {
-			clear(bad[576:592])
+			clear(bad[592:608])
 		}
 		sealRecord(bad, stateChecksumDomain)
 		if _, err := OpenState(bad); !errors.Is(err, ErrStateCorrupt) {
@@ -158,7 +161,7 @@ func TestStateFenceRejectsMalformedExtension(t *testing.T) {
 		t.Fatal(err)
 	}
 	empty := bytes.Clone(encoded)
-	clear(empty[536:600])
+	clear(empty[552:616])
 	sealRecord(empty, stateChecksumDomain)
 	if _, err := OpenState(empty); !errors.Is(err, ErrStateCorrupt) {
 		t.Fatalf("empty fence extension error = %v", err)
@@ -262,6 +265,7 @@ func TestStateTransitionRefusalRoundTripAndBound(t *testing.T) {
 		"no digest":    func(s *State) { s.TransitionRefusal.Digest = [32]byte{} },
 		"kind without record": func(s *State) {
 			s.LastKind = RecordTransitionRefused
+			s.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 			s.TransitionRefusal.Applied = s.Applied - 1
 		},
 	} {

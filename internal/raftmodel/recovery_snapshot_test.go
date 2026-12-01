@@ -25,8 +25,8 @@ func TestRecoveryStorageDefersSnapshotsButPreservesRecoveryState(t *testing.T) {
 	index2, index3 := uint64(2), uint64(3)
 	durableCommit := uint64(1)
 	entries := []*pb.Entry{
-		{Index: &index2, Term: &term, Type: pb.EntryNormal.Enum(), Data: []byte("committed-2")},
-		{Index: &index3, Term: &term, Type: pb.EntryNormal.Enum(), Data: []byte("committed-3")},
+		{Index: &index2, Term: &term, Type: pb.EntryNormal.Enum(), Data: testStampedEntryData([]byte("committed-2"))},
+		{Index: &index3, Term: &term, Type: pb.EntryNormal.Enum(), Data: testStampedEntryData([]byte("committed-3"))},
 	}
 	if err := stable.Append(entries); err != nil {
 		t.Fatalf("append durable suffix: %v", err)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -17,6 +18,10 @@ type StagedSnapshotCut struct {
 	Applied     uint64
 	Term        uint64
 	EntryDigest [32]byte
+	// CommitClock seeds the anchored state's commit clock. A restore passes
+	// the source state's clock so the restored group's clock continues above
+	// every timestamp the source committed; zero starts a fresh clock.
+	CommitClock hlc.Timestamp
 	// ImageAudit, when present, observes the exact same pinned user-image rows
 	// as the canonical digest pass. Visit borrows key and value for the call;
 	// Finish must authenticate the complete observed image. Supplying only one
@@ -214,6 +219,7 @@ func prepareStagedSnapshot(
 		// epoch that could have been allocated before this certified source cut,
 		// so a delayed command cannot create a fresh child-local session.
 		SessionEpochHighWater: cut.Applied,
+		CommitClock:           cut.CommitClock,
 	}
 	if err := validateState(state); err != nil {
 		return nil, errors.Join(

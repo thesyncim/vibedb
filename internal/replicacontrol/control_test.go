@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -277,7 +278,8 @@ func controlFixture() (Request, raftservice.ReplicaObservation) {
 	}, Applied: 19, LastTerm: 4, LastKind: replicatedstate.RecordNormal,
 		LastEntryType: pb.EntryNormal, LastEntryDigest: digest, DataChainDigest: digest,
 		ApplyContractDigest: digest, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}},
-		ReplicaSetVersion: 17, BootstrapDigest: digest, SnapshotBaseDigest: digest}
+		ReplicaSetVersion: 17, BootstrapDigest: digest, SnapshotBaseDigest: digest,
+		CommitClock: hlc.Timestamp{WallTime: 1_798_000_000_000_000_000, Logical: 2}}
 	request := Request{Operation: sha256.Sum256([]byte("operation")), Step: sha256.Sum256([]byte("step")),
 		Group: group, TargetMember: 2, ExpectedReplicaSetVersion: state.ReplicaSetVersion}
 	publication := raftmodel.Publication{Applied: state.Applied, DataChainDigest: state.DataChainDigest,

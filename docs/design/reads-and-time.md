@@ -192,6 +192,53 @@ sequenceDiagram
 - **Tradeoff:** Leader crash failover waits up to `D` for voter promises to
   expire before electing a replacement.
 
+## Entry timestamps and the commit clock
+
+Every Raft entry a leader appends with a command carries that leader's HLC
+stamp, and every group keeps a replicated commit clock. Nothing reads at a
+timestamp yet: reads, transactions, and closed timestamps are unchanged, and a
+multi-group read still takes one cut per group.
+
+- **Stamp:** before each append the leader's HLC absorbs the group's commit
+  clock without any maximum-offset refusal, so a stamp exceeds the commit clock
+  and every earlier stamp from that clock, even when the leader's wall clock is
+  behind. Entries are stamped from a dedicated entry clock, not the process
+  HLC that closes timestamps and mints `ReadStale` cuts: absorbing a commit
+  clock that a skewed leader pushed an hour ahead would otherwise close
+  timestamps an hour past physical time, which followers refuse
+  (`TestClosedTimestampClockMustNotStampEntries`, `internal/raftservice`).
+  The two time bases stay separate until a clock-offset guard refuses such
+  commit clocks.
+- **Carrier:** the stamp is a canonical varint prefix ahead of the sealed
+  command bytes; command digests and identities are computed on the command
+  alone. Raft's empty leader entries and configuration entries carry no stamp.
+  The stamp is a delta against the commit clock the entry applies on top of
+  while the leader can prove that value (every entry of its term applied, every
+  later append its own); otherwise it is absolute. A delta is 1 byte for the
+  next logical tick and 2 to 5 bytes for wall gaps from 4 µs to 1 s; an
+  absolute stamp is 10 bytes, at most 16.
+- **Commit clock:** `State.CommitClock` is part of the sealed state envelope
+  and of every snapshot base. Each applied entry sets it to
+  `max(stamp, clock.Next())`; an unstamped entry takes `clock.Next()`. Apply
+  refuses a transition that would not advance it, so it strictly increases per
+  entry across leader changes, snapshot install, and reopen, and is identical
+  on every replica at an index. A restore seeds the restored group's clock
+  from the source artifact's state. A split child still starts a fresh clock,
+  so a key's timestamps can regress across a split until children inherit
+  the parent's clock at the cut.
+  `RuntimeStatus.CommitClock` exposes it.
+
+`TestThreeRealHostsCommitClockAcrossLeaderChangeSkewTruncationAndRestart`
+(`internal/multiraft`) drives replicated old-term proposals that commit in a
+new leader's term, a truncated tail, replacement leaders an hour behind, and a
+restarted replica. `TestLeaderStampsDecodeExactlyToAssignedStamps` and
+`TestEntryStampRoundTripAndSize` (`internal/raftmodel`) prove exact decoding
+and the sizes above; `TestMachineCommitClockRuleForEveryEntryKind` and
+`TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries`
+(`internal/replicatedstate`) cover each entry kind, reopen, and snapshot
+install; `TestStagedSnapshotStartsFreshDirectMutationHistory` covers a seeded
+anchor clock.
+
 ## Time domains
 
 | Domain | Source | Used for |
@@ -199,7 +246,7 @@ sequenceDiagram
 | Raft & logical ticks | Term/index + 50 ms owner ticker | Commit order, elections, WAL cadence, checkpoints |
 | Catalog / execution pins | Monotone generations & applied-index intervals | Routing, route gates, cooldowns, request takeover |
 | Read authority | `CLOCK_BOOTTIME` elapsed clock | Leader read leases only |
-| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
+| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Raft entry stamps and per-group commit clocks, interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
 | Wall clock (UTC) | System clock | TLS cert validity, RPC deadlines, retry backoff |
 
 Raft commit order, elections, routing, and catalog fences do not derive from
@@ -224,3 +271,4 @@ and process `SIGSTOP`/resume.
 - Read authority: [internal/raftauthority/authority.go](../../internal/raftauthority/authority.go), [clock_linux.go](../../internal/raftauthority/clock_linux.go), [internal/raftmember/read_authority.go](../../internal/raftmember/read_authority.go)
 - HLC global MVCC & interactive 2PC: [internal/hlc/clock.go](../../internal/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../internal/hlc/mvcc_cut.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go)
 - Conflict clock: [internal/txnclock/clock.go](../../internal/txnclock/clock.go)
+- Entry stamps & commit clock: [internal/raftmodel/entry_stamp.go](../../internal/raftmodel/entry_stamp.go), [internal/replicatedstate/apply.go](../../internal/replicatedstate/apply.go)

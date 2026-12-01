@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -36,7 +37,7 @@ func TestStateRoundTripGoldenAndStrictness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantDigest = "8f73fd7a66c088cc502b9e4177c79da13020b2017147a91ae1ef065843a2f35f"
+	const wantDigest = "1904c6a6ac56d7a89aaaa32e798af676da61ed35f77b24b07a127c809c54e0d8"
 	gotDigest := sha256.Sum256(encoded)
 	if hex.EncodeToString(gotDigest[:]) != wantDigest {
 		t.Fatalf("state golden digest = %x, want %s", gotDigest, wantDigest)
@@ -73,6 +74,7 @@ func TestStateSessionEpochHighWaterRoundTripAndBounds(t *testing.T) {
 	state.Applied = 3
 	state.LastTerm = 2
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryDigest = sha256.Sum256([]byte("normal-entry"))
 	state.SessionEpochHighWater = state.Applied
 
@@ -112,6 +114,7 @@ func TestStateAuthorityBindingCountBoundsSessionAndApplied(t *testing.T) {
 	state.Applied = 3
 	state.LastTerm = 2
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryDigest = sha256.Sum256([]byte("authority-count"))
 	state.AuthorityBindingCount = 1
 	if encoded, err := AppendState(nil, state); err != nil {
@@ -145,6 +148,7 @@ func TestStateTransactionAccountingRoundTripBoundsAndCompactGeometry(t *testing.
 	state.Applied = 3
 	state.LastTerm = 2
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryDigest = sha256.Sum256([]byte("transaction-accounting"))
 	state.TransactionControlCount = 1
 	state.ActiveTransactionCount = 1
@@ -181,7 +185,7 @@ func TestStateTransactionAccountingRoundTripBoundsAndCompactGeometry(t *testing.
 		})
 	}
 	emptyExtended := bytes.Clone(encoded)
-	clear(emptyExtended[376:416])
+	clear(emptyExtended[416:456])
 	sealRecord(emptyExtended, stateChecksumDomain)
 	if _, err := OpenState(emptyExtended); !errors.Is(err, ErrStateCorrupt) {
 		t.Fatalf("accepted noncanonical empty extension: %v", err)
@@ -198,6 +202,7 @@ func TestStateEnvelopeBoundCoversMaximumConfiguration(t *testing.T) {
 	}
 	// Every optional extension is present, so the header is at its widest.
 	state.Applied, state.LastKind = 2, RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: math.MaxInt64, Logical: math.MaxInt32}
 	state.FenceOriginDigest[0] = 1
 	state.TransitionRefusal = TransitionRefusal{
 		Applied: state.Applied, Reason: maxTransitionRefusalReason, Digest: [32]byte{1},
@@ -244,6 +249,7 @@ func TestStateRejectsResealedReconstructibleDigestMismatch(t *testing.T) {
 	configuration.Applied = 2
 	configuration.LastTerm = 2
 	configuration.LastKind = RecordConfiguration
+	configuration.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	configuration.LastEntryType = pb.EntryConfChange
 	configuration.ReplicaSetVersion = 2
 	var err error

@@ -213,7 +213,10 @@ func installReplica(
 	if err == nil && closeArtifact == nil {
 		activation, err = stage.Activate(
 			root.Bootstrap,
-			replicatedstate.StagedSnapshotCut{Applied: applied, Term: term, EntryDigest: entryDigest},
+			replicatedstate.StagedSnapshotCut{
+				Applied: applied, Term: term, EntryDigest: entryDigest,
+				CommitClock: manifest.State.CommitClock,
+			},
 			replicatedstate.SnapshotArtifactOptions{},
 		)
 	}

@@ -22,10 +22,11 @@ const (
 	// for late core responses. Withdrawal happens only on leadership
 	// change, so this cap is reached only under sustained flapping.
 	MaxCancelledReadContexts = MaxPendingReads
-	// MaxProposalBytes matches the independently versioned command-envelope
-	// ceiling. MaxSizePerMsg is a batching target; Raft still sends one entry
-	// larger than that target as a single message.
-	MaxProposalBytes = 16 << 20
+	// MaxProposalBytes bounds one normal entry's data: the independently
+	// versioned 16 MiB command-envelope ceiling plus the leader's entry stamp.
+	// MaxSizePerMsg is a batching target; Raft still sends one entry larger
+	// than that target as a single message.
+	MaxProposalBytes = 16<<20 + MaxEntryStampBytes
 	// MaxInboundMessageBytes includes one maximum command plus bounded Raft
 	// protobuf framing. Transport admission must enforce the same or a smaller
 	// complete-frame limit before allocating a decoded message.

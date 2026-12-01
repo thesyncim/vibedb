@@ -737,7 +737,9 @@ func TestRuntimeRestartsFromCertifiedImmutableBaseAndAppendsNormally(t *testing.
 	if err != nil || after.Applied != before.Applied ||
 		after.DataChainDigest != before.DataChainDigest ||
 		after.ReplicaSetVersion != before.ReplicaSetVersion ||
-		after.ConfState.Equivalent(before.ConfState) != nil {
+		after.ConfState.Equivalent(before.ConfState) != nil ||
+		before.CommitClock.IsEmpty() || after.CommitClock != before.CommitClock ||
+		manifest.State.CommitClock != before.CommitClock {
 		t.Fatalf("restarted publication = %+v, %v; before %+v", after, err, before)
 	}
 	retained, err := restarted.SnapshotBaseCertificate()
@@ -762,7 +764,7 @@ func TestRuntimeRestartsFromCertifiedImmutableBaseAndAppendsNormally(t *testing.
 	}
 	drainRuntime(t, restarted, nil)
 	final, err := restarted.Publication()
-	if err != nil || final.Applied <= after.Applied {
+	if err != nil || final.Applied <= after.Applied || !after.CommitClock.Less(final.CommitClock) {
 		t.Fatalf("ordinary suffix publication = %+v, %v; base %+v", final, err, after)
 	}
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -42,7 +43,7 @@ func TestRF3SchemaReplayNeutralSuffix(t *testing.T) {
 			t.Fatal(err)
 		}
 		entryType, term := pb.EntryNormal, uint64(1)
-		return &pb.Entry{Index: &index, Term: &term, Type: &entryType, Data: data}
+		return &pb.Entry{Index: &index, Term: &term, Type: &entryType, Data: testStampedEntryData(data)}
 	}
 	open := base
 	open.Kind, open.ClientSequence, open.NextDeadlineUnixNano = replication.CommandSessionOpen, 1, 10
@@ -111,7 +112,7 @@ func TestRF3SchemaEmptyNormalSuffix(t *testing.T) {
 func TestRF3SchemaCommittedTransitionAlias(t *testing.T) {
 	index, term, entryType := uint64(11), uint64(3), pb.EntryNormal
 	command := []byte("committed schema command")
-	entry := &pb.Entry{Index: &index, Term: &term, Type: &entryType, Data: command}
+	entry := &pb.Entry{Index: &index, Term: &term, Type: &entryType, Data: testStampedEntryData(command)}
 	alias, err := rf3SchemaCommittedTransitionAlias(schemaRecoveryWAL{entries: []*pb.Entry{entry}}, index)
 	if err != nil || !bytes.Equal(alias, command) {
 		t.Fatalf("retained committed command = %q, %v", alias, err)
@@ -144,7 +145,7 @@ func TestRF3SchemaLiveTransitionAliasWaitsOnNonTransitionTip(t *testing.T) {
 	normal, confChange := pb.EntryNormal, pb.EntryConfChange
 	command := []byte("committed schema command")
 	alias, err := rf3SchemaLiveTransitionAlias(schemaRecoveryWAL{entries: []*pb.Entry{
-		{Index: &index, Term: &term, Type: &normal, Data: command}}}, index)
+		{Index: &index, Term: &term, Type: &normal, Data: testStampedEntryData(command)}}}, index)
 	if err != nil || !bytes.Equal(alias, command) {
 		t.Fatalf("committed tip = %q, %v", alias, err)
 	}
@@ -496,7 +497,7 @@ func TestRF3SchemaCommittedTransitionAdoptsPeerCommit(t *testing.T) {
 	request, authorization, transition := testRF3SchemaRecoveryCommand(t)
 	normal := func(index uint64, data []byte) *pb.Entry {
 		entryType, term := pb.EntryNormal, uint64(2)
-		return &pb.Entry{Index: &index, Term: &term, Type: &entryType, Data: data}
+		return &pb.Entry{Index: &index, Term: &term, Type: &entryType, Data: testStampedEntryData(data)}
 	}
 	wal := schemaRecoveryWAL{entries: []*pb.Entry{
 		normal(8, nil), normal(9, transition.Bytes()), normal(10, []byte("later traffic")),
@@ -523,4 +524,10 @@ func TestRF3SchemaCommittedTransitionAdoptsPeerCommit(t *testing.T) {
 	if _, _, _, err = rf3SchemaCommittedTransition(schemaRecoveryWAL{err: errors.New("wal unavailable")}, 7, 10, request, authorization); !errors.Is(err, schemainstall.ErrConflict) {
 		t.Fatalf("unreadable suffix accepted: %v", err)
 	}
+}
+
+// testStampedEntryData frames command as a leader-stamped normal entry (one
+// logical tick over the commit clock it applies on), as Raft appends it.
+func testStampedEntryData(command []byte) []byte {
+	return raftmodel.AppendEntryData(nil, raftmodel.EntryStamp{Form: raftmodel.EntryStampDelta, Logical: 1}, command)
 }

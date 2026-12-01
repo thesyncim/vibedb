@@ -65,7 +65,7 @@ func TestRF3NodeSchemaStartupCommitBoundary(t *testing.T) {
 					durableCommit = proof.SourceApplied
 				}
 				if err := group.Persist(raftmodel.PersistBatch{NodeIncarnation: incarnations[0].Incarnation, ReadyID: 1, MustSync: true,
-					HardState: &pb.HardState{Term: &term, Commit: &durableCommit}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &typ, Data: command}}}); err != nil {
+					HardState: &pb.HardState{Term: &term, Commit: &durableCommit}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &typ, Data: testStampedEntryData(command)}}}); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := claim.ApplyNormal(raftmodel.ApplyMeta{Index: index, Term: term, Type: typ}, command); err != nil {

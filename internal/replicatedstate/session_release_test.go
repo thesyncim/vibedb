@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -450,6 +451,7 @@ func TestSessionReleaseFullRetryWindowIsBounded(t *testing.T) {
 	state.Applied = uint64(MaxSessionRetryWindow) + 2
 	state.LastTerm = 2
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryType = normalMeta(state.Applied).Type
 	state.LastEntryDigest = normalEntryDigest(normalMeta(state.Applied), retirementBytes)
 	state.SessionCount = 1

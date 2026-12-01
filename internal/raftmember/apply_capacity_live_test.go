@@ -78,8 +78,8 @@ func TestValidateImmutableBaseApplyCapacityChecksActualCut(t *testing.T) {
 		ReadyID:         1,
 		HardState:       &pb.HardState{Term: &term, Commit: &index},
 		Entries: []*pb.Entry{
-			{Term: &term, Index: &openIndex, Type: &entryType, Data: open},
-			{Term: &term, Index: &index, Type: &entryType, Data: command},
+			{Term: &term, Index: &openIndex, Type: &entryType, Data: testStampedEntryData(open)},
+			{Term: &term, Index: &index, Type: &entryType, Data: testStampedEntryData(command)},
 		},
 		MustSync: true,
 	}); err != nil {
@@ -215,8 +215,8 @@ func TestImmutableBaseApplyCapacityRequalifiesAfterRestart(t *testing.T) {
 		NodeIncarnation: incarnation, ReadyID: 1,
 		HardState: &pb.HardState{Term: &term, Commit: &index},
 		Entries: []*pb.Entry{
-			{Term: &term, Index: &openIndex, Type: &entryType, Data: open},
-			{Term: &term, Index: &index, Type: &entryType, Data: command},
+			{Term: &term, Index: &openIndex, Type: &entryType, Data: testStampedEntryData(open)},
+			{Term: &term, Index: &index, Type: &entryType, Data: testStampedEntryData(command)},
 		}, MustSync: true,
 	}); err != nil {
 		t.Fatal(err)

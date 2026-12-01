@@ -3,7 +3,8 @@ disk checkpoint-group=format=0;certificate=current;recovery=current
 disk enrollment-descriptor=intent=authenticated-install-input;recovery=durable-registration-before-catalog
 disk generation-migration=manifest=SGMIGR00;header=608;retirement-list=page-kind-20+entry-16+backward-chain+own-staging-extents;cursor=list-page+entry+ordinal;intent=generation+cursor+ordinal;resolve=at-open-before-replay+free-set-containment;abandon=phase-5+own-retirement-list;pending-growth=resolve-at-open;steps=durable-root-first+sticky-unknown-outcome;install-marker=state-root-216+settles-ready;create=before-locator-root;bytes-96-128=reserved-zero;list-walk=sequence+cumulative-link-check
 disk primary-stripe=class=6;format=VCS1;rank-affine=physical-leaf;shape-ordinal=ordinary
-disk replicated-apply=format=0;state=2;validation-contract=immutable-schema-and-placement;catalog=current;global-index-put=absent-or-equal+digest-equal;settlement=current;sql-param-types=count-bit31+u8-vector;data-refusals=key-exists-17+unique-index-18+not-null-19+type-20+prepare-vote-byte9;transaction-prepare-conflicts=normalize-invalid-document+target-bound+foreign-intent-to-index-conflict;check-mutations=digest-equal+absent-read-only-intent-holding
+disk raft-log=normal-entry=hlc-stamp-prefix+sealed-command;empty-entry=unstamped;stamp=canonical-uvarint+delta-on-commit-clock-or-absolute
+disk replicated-apply=format=0;state=2;validation-contract=immutable-schema-and-placement;catalog=current;global-index-put=absent-or-equal+digest-equal;settlement=current;sql-param-types=count-bit31+u8-vector;data-refusals=key-exists-17+unique-index-18+not-null-19+type-20+prepare-vote-byte9;transaction-prepare-conflicts=normalize-invalid-document+target-bound+foreign-intent-to-index-conflict;check-mutations=digest-equal+absent-read-only-intent-holding;commit-clock=state-400+wall-i64+logical-i32+pad-4
 disk request-ledger=$REQUEST_LEDGER_SEMANTICS
 disk restore-operation=format=1;header=96+staging-permit;certificate=same-build-only
 disk scaling-intent=completed-total+internal-subset;parent-atomic-with-child;history-independent;unplaced=complete-only+scale-out-or-rebalance
@@ -11,7 +12,7 @@ disk sealed-sidecars=format=0;capacity=strict-bit0+portable-bit1;portable-requir
 disk sql-catalog=format=0;codec=vibejson;unknown-fields=reject
 wire backup-export=request=160;response=352;group-cut=280+ownership-epoch+owned-range
 wire build-preface=bytes=104;endian=big;grammar=exact
-wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;snapshot-state=2
+wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;snapshot-state=2;entry-stamp=hlc-prefix-uvarint+delta-on-commit-clock
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS
 wire shard-control=identity=mtls;frames=current
 wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16

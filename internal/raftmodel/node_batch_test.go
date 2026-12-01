@@ -70,7 +70,7 @@ func newDirectNodeBatch(
 		entryIndex := base.pub.Applied + uint64(index) + 1
 		node.ready.CommittedEntries[index] = &pb.Entry{
 			Type: pb.EntryType_EntryNormal.Enum(), Term: &term, Index: &entryIndex,
-			Data: slices.Clone(data[index]),
+			Data: testStampedEntryData(data[index]),
 		}
 	}
 	return node, machine

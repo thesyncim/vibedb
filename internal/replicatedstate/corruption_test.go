@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -79,6 +80,7 @@ func TestOpenRejectsPersistedAuthorityCountAboveConfiguredBoundBeforeRows(t *tes
 	state.Applied = MaxRetainedSessions + 1
 	state.LastTerm = 2
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryType = normalMeta(state.Applied).Type
 	state.LastEntryDigest = sha256.Sum256([]byte("hostile-authority-count"))
 	state.AuthorityBindingCount = MaxRetainedSessions

@@ -16,6 +16,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -1898,7 +1899,15 @@ func publicationFromState(state State) raftmodel.Publication {
 	return raftmodel.Publication{
 		Applied: state.Applied, DataChainDigest: state.DataChainDigest,
 		ConfState: state.ConfState, ReplicaSetVersion: state.ReplicaSetVersion,
+		CommitClock: state.CommitClock,
 	}
+}
+
+// CommitClock returns the replicated commit clock of the published state.
+func (m *Machine) CommitClock() hlc.Timestamp {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.publication.CommitClock
 }
 
 func clonePublication(p raftmodel.Publication) raftmodel.Publication {

@@ -91,7 +91,7 @@ func seedRF3CASAliasRow(t *testing.T, identity sqldriver.ReplicatedShardStoreIde
 	term, kind := uint64(2), pb.EntryNormal
 	if err := owner.log.Persist(raftmodel.PersistBatch{NodeIncarnation: owner.identity.NodeIncarnation,
 		ReadyID: 1, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &indexOpen},
-		Entries: []*pb.Entry{{Index: &indexOpen, Term: &term, Type: &kind, Data: openRaw}},
+		Entries: []*pb.Entry{{Index: &indexOpen, Term: &term, Type: &kind, Data: testStampedEntryData(openRaw)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func seedRF3CASAliasRow(t *testing.T, identity sqldriver.ReplicatedShardStoreIde
 	indexPut := indexOpen + 1
 	if err := owner.log.Persist(raftmodel.PersistBatch{NodeIncarnation: owner.identity.NodeIncarnation,
 		ReadyID: 2, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &indexPut},
-		Entries: []*pb.Entry{{Index: &indexPut, Term: &term, Type: &kind, Data: putRaw}},
+		Entries: []*pb.Entry{{Index: &indexPut, Term: &term, Type: &kind, Data: testStampedEntryData(putRaw)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -240,7 +240,7 @@ func TestRF3DynamicSchemaAdoptsCommittedPeerCatalogCAS(t *testing.T) {
 		ReadyID: 3, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &peerIndex},
 		Entries: []*pb.Entry{
 			{Index: &noopIndex, Term: &term, Type: &kind},
-			{Index: &peerIndex, Term: &term, Type: &kind, Data: peer},
+			{Index: &peerIndex, Term: &term, Type: &kind, Data: testStampedEntryData(peer)},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -332,7 +332,7 @@ func TestRF3DynamicSchemaAdoptsCommittedPeerCatalogCAS(t *testing.T) {
 		t.Fatal("local activation changed replicated transition fields beyond CatalogCASDigest")
 	}
 	entries, err := log.Entries(noopIndex, peerIndex+1, 1<<20)
-	if err != nil || len(entries) != 2 || !bytes.Equal(entries[1].Data, peer) {
+	if err != nil || len(entries) != 2 || !bytes.Equal(entries[1].Data, testStampedEntryData(peer)) {
 		t.Fatalf("peer WAL command changed after local aliasing: entries=%d err=%v", len(entries), err)
 	}
 	if err := errors.Join(owner.apply.Close(), owner.db.Close()); err != nil {
@@ -447,7 +447,7 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 		ReadyID: 3, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &peerIndex},
 		Entries: []*pb.Entry{
 			{Index: &noopIndex, Term: &term, Type: &kind},
-			{Index: &peerIndex, Term: &term, Type: &kind, Data: peer},
+			{Index: &peerIndex, Term: &term, Type: &kind, Data: testStampedEntryData(peer)},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -565,7 +565,7 @@ func TestRF3DynamicSchemaAliasColdRecoveryBeforePublish(t *testing.T) {
 		t.Fatalf("cold-recovered published alias found=%t CAS=%x err=%v", found, published.CatalogCASDigest, err)
 	}
 	entries, err := log.Entries(noopIndex, peerIndex+1, 1<<20)
-	if err != nil || len(entries) != 2 || !bytes.Equal(entries[1].Data, peer) {
+	if err != nil || len(entries) != 2 || !bytes.Equal(entries[1].Data, testStampedEntryData(peer)) {
 		t.Fatalf("peer WAL command changed during cold recovery: entries=%d err=%v", len(entries), err)
 	}
 	if err := errors.Join(recoveredApply.Close(), recoveredDB.Close()); err != nil {

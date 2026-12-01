@@ -185,6 +185,33 @@ func (c *Clock) Update(remote Timestamp) (Timestamp, error) {
 	return Timestamp{WallTime: newW, Logical: newL}, nil
 }
 
+// Absorb incorporates floor without any max-offset refusal and returns a
+// Timestamp strictly greater than floor and than every Timestamp this Clock
+// produced or observed before, and at least the physical reading. It is the
+// unconditional form of Update for a floor that is already committed history
+// (a replicated commit clock), which the local clock must exceed even when the
+// floor is ahead of local physical time. At {math.MaxInt64, math.MaxInt32} it
+// saturates and returns that maximum, which is not strictly greater; callers
+// that require strictness compare the result with floor.
+func (c *Clock) Absorb(floor Timestamp) Timestamp {
+	pt := c.physicalNow()
+
+	locked := c.lock()
+	cur := Timestamp{WallTime: c.wallTime.Load(), Logical: c.logical.Load()}
+	high := cur
+	if high.Less(floor) {
+		high = floor
+	}
+	next := high.Next()
+	if pt > next.WallTime {
+		next = Timestamp{WallTime: pt}
+	}
+	c.wallTime.Store(next.WallTime)
+	c.logical.Store(next.Logical)
+	c.unlock(locked)
+	return next
+}
+
 // NewReadCut generates a fresh ReadTS via Now and returns a ReadCut whose
 // uncertainty window spans [ReadTS, ReadTS + MaxOffset].
 func (c *Clock) NewReadCut() ReadCut {

@@ -56,7 +56,7 @@ func TestRuntimeReadAuthorityConfiguresBeforeRecoveredReadyReplay(t *testing.T) 
 		Commit: runtimeUint64Ptr(sessionIndex),
 		Entries: []*pb.Entry{{
 			Type: pb.EntryNormal.Enum(), Index: runtimeUint64Ptr(sessionIndex),
-			Term: runtimeUint64Ptr(sessionTerm), Data: sessionOpen,
+			Term: runtimeUint64Ptr(sessionTerm), Data: testStampedEntryData(sessionOpen),
 		}},
 	}); err != nil {
 		t.Fatalf("append initialization entry: %v", err)
@@ -86,7 +86,7 @@ func TestRuntimeReadAuthorityConfiguresBeforeRecoveredReadyReplay(t *testing.T) 
 		Commit: runtimeUint64Ptr(entryIndex),
 		Entries: []*pb.Entry{{
 			Type: pb.EntryNormal.Enum(), Index: runtimeUint64Ptr(entryIndex),
-			Term: runtimeUint64Ptr(entryTerm), Data: suffixOpen,
+			Term: runtimeUint64Ptr(entryTerm), Data: testStampedEntryData(suffixOpen),
 		}},
 	}); err != nil {
 		t.Fatalf("append committed replay suffix: %v", err)
@@ -246,4 +246,10 @@ func TestRuntimeReadAuthorityLateFirstConfigureRetainsReadyBoundary(t *testing.T
 	}); err != nil {
 		t.Fatalf("ConfigureReadAuthority after Ready drain: %v", err)
 	}
+}
+
+// testStampedEntryData frames command as a leader-stamped normal entry (one
+// logical tick over the commit clock it applies on), as Raft appends it.
+func testStampedEntryData(command []byte) []byte {
+	return raftmodel.AppendEntryData(nil, raftmodel.EntryStamp{Form: raftmodel.EntryStampDelta, Logical: 1}, command)
 }

@@ -235,6 +235,13 @@ func TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The certified base carries the source's commit clock exactly.
+	sourceClock := source.machine.CommitClock()
+	if sourceClock.IsEmpty() || manifest.State.CommitClock != sourceClock ||
+		candidate.CommitClock() != sourceClock || node.CommitClock() != sourceClock {
+		t.Fatalf("installed commit clock = %s / manifest %s, source %s",
+			candidate.CommitClock(), manifest.State.CommitClock, sourceClock)
+	}
 	tailIndex, tailTerm, entryType := manifest.State.Applied+1, uint64(3), raftpb.EntryNormal
 	tailCommand := snapshotBaseTestCommand(
 		source.binding, 2, manifest.State.ReplicaSetVersion,
@@ -246,7 +253,7 @@ func TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries(t *testing.T) {
 		Type: &messageType, From: &leader, To: &identity.MemberID, Term: &tailTerm,
 		Index: &manifest.State.Applied, LogTerm: &manifest.State.LastTerm, Commit: &tailIndex,
 		Entries: []*raftpb.Entry{{
-			Term: &tailTerm, Index: &tailIndex, Type: &entryType, Data: tailCommand,
+			Term: &tailTerm, Index: &tailIndex, Type: &entryType, Data: testStampedEntryData(tailCommand),
 		}},
 	}
 	if err := node.Step(message); err != nil {
@@ -256,6 +263,9 @@ func TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries(t *testing.T) {
 	publication := candidate.Published()
 	if publication.Applied != tailIndex || publication.DataChainDigest == manifest.State.DataChainDigest {
 		t.Fatalf("learner publication = %+v, base=%+v", publication, manifest.State)
+	}
+	if publication.CommitClock != sourceClock.Next() {
+		t.Fatalf("learner commit clock after tail = %s, want %s", publication.CommitClock, sourceClock.Next())
 	}
 	last, err := wal.LastIndex()
 	if err != nil || last != tailIndex {
@@ -318,4 +328,10 @@ func FuzzOpenSnapshotBase(f *testing.F) {
 			t.Fatalf("accepted certificate is not canonical: rebuilt=%v error=%v", proto.Equal(rebuilt, input), err)
 		}
 	})
+}
+
+// testStampedEntryData frames command as a leader-stamped normal entry (one
+// logical tick over the commit clock it applies on), as Raft appends it.
+func testStampedEntryData(command []byte) []byte {
+	return raftmodel.AppendEntryData(nil, raftmodel.EntryStamp{Form: raftmodel.EntryStampDelta, Logical: 1}, command)
 }

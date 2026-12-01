@@ -8,8 +8,9 @@ import (
 )
 
 func TestProposalAdmissionMatchesCommandEnvelopeAndHardGroupBound(t *testing.T) {
-	if raftmodel.MaxProposalBytes != replication.MaxCommandBytes {
-		t.Fatalf("proposal bytes %d differ from command envelope %d", raftmodel.MaxProposalBytes, replication.MaxCommandBytes)
+	if raftmodel.MaxProposalCommandBytes != replication.MaxCommandBytes ||
+		raftmodel.MaxProposalCommandBytes+raftmodel.MaxEntryStampBytes != raftmodel.MaxProposalBytes {
+		t.Fatalf("proposed command bytes %d differ from command envelope %d", raftmodel.MaxProposalCommandBytes, replication.MaxCommandBytes)
 	}
 	if raftmodel.MaxProposalBytes > raftmodel.MaxUncommittedEntriesSize {
 		t.Fatalf("one proposal %d exceeds hard uncommitted bound %d", raftmodel.MaxProposalBytes, raftmodel.MaxUncommittedEntriesSize)
