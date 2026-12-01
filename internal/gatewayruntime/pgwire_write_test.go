@@ -29,6 +29,13 @@ type postgresWriteServiceStub struct {
 	queries                     []gateway.Query
 	unknown, ackUnknown, refuse bool
 	direct                      bool
+	// expired settles every call as not executed, as recovery does for a
+	// request whose planning lease passed.
+	expired bool
+}
+
+func postgresExpiredOutcome() error {
+	return errors.Join(gateway.ErrDurableSQLExpired, gateway.ErrDurableRequestExpired)
 }
 
 type postgresLeaderChangeStub struct{ postgresWriteServiceStub }
@@ -379,6 +386,9 @@ func TestPostgreSQLDirectWriteAdvancesOutboxWithoutAckRoundTrip(t *testing.T) {
 func (s *postgresWriteServiceStub) ExecBatch(_ context.Context, _ serviceauthz.Authority, id durableExecBatchIdentity, q []gateway.Query) (durableExecBatchExecuteResult, error) {
 	s.writes++
 	s.identity, s.queries = id, q
+	if s.expired {
+		return durableExecBatchExecuteResult{}, postgresExpiredOutcome()
+	}
 	if s.refuse {
 		return durableExecBatchExecuteResult{}, gateway.ErrDurableSQLNotAdmitted
 	}
@@ -391,6 +401,9 @@ func (s *postgresWriteServiceStub) ReplayBatch(_ context.Context, _ serviceauthz
 	s.replays++
 	if id != s.identity || !reflect.DeepEqual(q, s.queries) {
 		return durableExecBatchExecuteResult{}, false, errors.New("retry changed request")
+	}
+	if s.expired {
+		return durableExecBatchExecuteResult{}, true, postgresExpiredOutcome()
 	}
 	return s.result(), true, nil
 }
@@ -565,5 +578,80 @@ func TestPostgreSQLWriteFenceRefusalRetriesSameIdentity(t *testing.T) {
 	}
 	if w.record.Query != nil || w.record.Sequence != first.IssuerSequence+1 {
 		t.Fatalf("settled write left record=%+v", w.record)
+	}
+}
+
+// TestPostgreSQLWriteExpiredRequestAdvancesLane: a statement whose request
+// recovery settled as not executed gets the definite, retryable 40001 class;
+// the writer drops its recipe and moves its lane past the spent sequence, so
+// the next statement is admitted under the next sequence.
+func TestPostgreSQLWriteExpiredRequestAdvancesLane(t *testing.T) {
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 6
+	s := &postgresWriteServiceStub{expired: true}
+	w, err := openPostgresDurableWriter(filepath.Join(t.TempDir(), "writes"), authority, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Write(t.Context(), authority, gateway.Query{SQL: "DELETE FROM documents WHERE id=?"})
+	var state interface{ SQLState() string }
+	if !errors.Is(err, gateway.ErrDurableSQLExpired) || errors.Is(err, durable.ErrCommitOutcomeUnknown) ||
+		!errors.As(err, &state) || state.SQLState() != "40001" {
+		t.Fatalf("expired write err=%v", err)
+	}
+	if w.record.Sequence != 2 || w.record.Query != nil || w.record.Ack != nil {
+		t.Fatalf("expired recipe retained: %+v", w.record)
+	}
+	expired := s.identity
+	s.expired = false
+	if _, err = w.Write(t.Context(), authority, gateway.Query{SQL: "DELETE FROM documents WHERE id=?"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.identity.IssuerSequence != expired.IssuerSequence+1 || s.identity.RequestID == expired.RequestID {
+		t.Fatalf("next statement identity=%+v after expired %+v", s.identity, expired)
+	}
+}
+
+// TestPostgreSQLWriteRestartRetiresRetainedExpiredRecipe: a writer restarted
+// with a retained recipe whose request has since expired retires it, advances
+// its lane, and admits the next statement instead of wedging on the identity.
+func TestPostgreSQLWriteRestartRetiresRetainedExpiredRecipe(t *testing.T) {
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 7
+	path := filepath.Join(t.TempDir(), "writes")
+	s := &postgresWriteServiceStub{unknown: true}
+	w, err := openPostgresDurableWriter(path, authority, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write(t.Context(), authority, gateway.Query{SQL: "DELETE FROM documents WHERE id=?"}); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("unknown=%v", err)
+	}
+	retained := s.identity
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s.unknown, s.expired = false, true
+	w, err = openPostgresDurableWriter(path, authority, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if w.record.Query == nil {
+		t.Fatal("restart lost the retained recipe")
+	}
+	if _, err = w.resolve(t.Context(), false); !errors.Is(err, gateway.ErrDurableSQLExpired) {
+		t.Fatalf("restart resolve err=%v", err)
+	}
+	if w.record.Query != nil || w.record.Sequence != retained.IssuerSequence+1 {
+		t.Fatalf("expired recipe not retired: %+v", w.record)
+	}
+	s.expired = false
+	if _, err = w.Write(t.Context(), authority, gateway.Query{SQL: "DELETE FROM documents WHERE id=?"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.identity.IssuerSequence != retained.IssuerSequence+1 {
+		t.Fatalf("next statement sequence=%d, want %d", s.identity.IssuerSequence, retained.IssuerSequence+1)
 	}
 }

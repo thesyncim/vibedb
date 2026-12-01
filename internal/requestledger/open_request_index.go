@@ -25,7 +25,7 @@ const (
 	OpenRequestValueMarker   byte = 1
 	OpenRequestResidentBytes      = OpenRequestKeyBytes + OpenRequestValueBytes
 	// OpenRequestBytes is the fixed-width scan entry encoding.
-	OpenRequestBytes = RequestKeyBytes + 32 + 1 + 8 + 8 + 8
+	OpenRequestBytes = RequestKeyBytes + 32 + 1 + 8 + 8 + 8 + 32
 )
 
 // PhaseOpen reports whether a head in phase holds an open-request index row:
@@ -89,6 +89,10 @@ type OpenRequest struct {
 	Revision                 uint64
 	NextStepOrdinal          uint64
 	PlanningLeaseExpiryIndex uint64
+	// PinDigest is the execution-pin binding digest the request's recipe
+	// seals; the pin identity derives from it, so a reader can point-read the
+	// request's execution pin without reading the head.
+	PinDigest Digest
 }
 
 // NewOpenRequest projects an open head.
@@ -99,18 +103,19 @@ func NewOpenRequest(head HeadRecord) (OpenRequest, error) {
 	return OpenRequest{
 		Key: head.Key, RequestDigest: head.RequestDigest, Phase: head.Phase,
 		Revision: head.Revision, NextStepOrdinal: head.NextStepOrdinal,
-		PlanningLeaseExpiryIndex: head.PlanningLeaseExpiryIndex,
+		PlanningLeaseExpiryIndex: head.PlanningLeaseExpiryIndex, PinDigest: head.PinDigest,
 	}, nil
 }
 
 // Valid checks the entry's standalone shape.
 func (r OpenRequest) Valid() bool {
-	return r.Key.Valid() && nonzeroDigest(r.RequestDigest) && PhaseOpen(r.Phase) && r.Revision != 0
+	return r.Key.Valid() && nonzeroDigest(r.RequestDigest) && PhaseOpen(r.Phase) && r.Revision != 0 &&
+		nonzeroDigest(r.PinDigest)
 }
 
 // AppendOpenRequest appends the fixed-width entry: canonical RequestKey,
 // RequestDigest, Phase, then Revision, NextStepOrdinal and
-// PlanningLeaseExpiryIndex as big-endian uint64.
+// PlanningLeaseExpiryIndex as big-endian uint64, then PinDigest.
 func AppendOpenRequest(dst []byte, r OpenRequest) ([]byte, error) {
 	if !r.Valid() {
 		return dst, ErrCorrupt
@@ -120,7 +125,8 @@ func AppendOpenRequest(dst []byte, r OpenRequest) ([]byte, error) {
 	dst = append(dst, byte(r.Phase))
 	dst = binary.BigEndian.AppendUint64(dst, r.Revision)
 	dst = binary.BigEndian.AppendUint64(dst, r.NextStepOrdinal)
-	return binary.BigEndian.AppendUint64(dst, r.PlanningLeaseExpiryIndex), nil
+	dst = binary.BigEndian.AppendUint64(dst, r.PlanningLeaseExpiryIndex)
+	return append(dst, r.PinDigest[:]...), nil
 }
 
 // OpenOpenRequest decodes and validates one fixed-width entry.
@@ -141,6 +147,7 @@ func OpenOpenRequest(raw []byte) (OpenRequest, error) {
 	r.Revision = binary.BigEndian.Uint64(raw[at : at+8])
 	r.NextStepOrdinal = binary.BigEndian.Uint64(raw[at+8 : at+16])
 	r.PlanningLeaseExpiryIndex = binary.BigEndian.Uint64(raw[at+16 : at+24])
+	copy(r.PinDigest[:], raw[at+24:at+56])
 	if !r.Valid() {
 		return OpenRequest{}, ErrCorrupt
 	}

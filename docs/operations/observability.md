@@ -38,6 +38,7 @@ curl -s http://127.0.0.1:9090/metrics
 | RF3 progress | `vibedb_rf3_committed_entries_total`, `vibedb_rf3_applied_entries_total`, `vibedb_rf3_raft_faults_total` | counter | Summed Raft progress and faults across sampled groups |
 | Controller & HA | `vibedb_controller_passes_total`, `vibedb_controller_faults_total`, `vibedb_controller_lease_leader`, `vibedb_controller_lease_epoch` | counter / gauge | Reconcile loops and CAS-fenced active-standby lease state (`1`=leader) |
 | Durable requests | `vibedb_durable_request_stalls_total{reason}` | counter | Coordinated-lane `Begin`, `ExecuteBegun`, and `Replay` calls that returned without a terminal outcome, by [reason](#durable-request-stall-reasons) |
+| Transaction recovery | `vibedb_txn_recovery_passes_total`, `vibedb_txn_recovery_requests_scanned_total`, `vibedb_txn_recovery_attempts_total{trigger}`, `vibedb_txn_recovery_resolved_total{outcome}`, `vibedb_txn_recovery_advanced_total`, `vibedb_txn_recovery_live_total`, `vibedb_txn_recovery_waiting_total{reason}`, `vibedb_txn_recovery_stuck{reason}`, `vibedb_txn_recovery_open_requests` | counter / gauge | Abandoned-request [recovery driver](#transaction-recovery) |
 | Hot keys | `vibedb_hot_shard_unsplittable_sources`, `vibedb_hot_shard_unsplittable_windows_total` | gauge / counter | Sources whose load is one unsplittable bucket, and pressure windows spent in that state |
 | Cluster version | `vibedb_cluster_binary_version_info` | gauge | Running binary version window (`current`, `min_supported`, `max_supported` labels) |
 | TLS expiry | `vibedb_tls_cert_not_after_seconds{profile="gateway"\|"node",certificate="leaf"\|"chain"}` | gauge | Unix time the loaded leaf (`leaf`) or the earliest certificate in the presented chain (`chain`) expires; current after every `SIGHUP` reload |
@@ -63,6 +64,28 @@ The direct single-shard lane is not counted.
 | `pin_session_unavailable` | `ErrDurableRequestPinSession` | Execution-pin proposal session could not be opened |
 | `pin_held` | `ErrDurableRequestPinHeld` | Live execution pin owned by another controller |
 | `payload_over_reservation` | `ErrDurableRequestPayloadOverReservation` | Wave command larger than the request's sealed `MaxActivePayloadBytes`; refused before staging |
+
+### Transaction recovery
+
+The gateway's recovery driver
+([abandoned requests](../design/exactly-once-writes.md#abandoned-requests))
+classifies each attempt exactly once. Label sets are fixed.
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `vibedb_txn_recovery_passes_total` | none | Passes run (background and demanded) |
+| `vibedb_txn_recovery_requests_scanned_total` | none | Open-request entries read |
+| `vibedb_txn_recovery_attempts_total` | `trigger`: `background`, `capacity_demand` | Attempts on requests that held still for two reads; `capacity_demand` passes follow a Create refused for ledger capacity |
+| `vibedb_txn_recovery_resolved_total` | `outcome`: `committed`, `aborted`, `expired` | Attempts that reached a terminal; `expired` is a Planning request settled as not executed |
+| `vibedb_txn_recovery_advanced_total` | none | Attempts that moved a request without reaching its terminal; the next pass continues |
+| `vibedb_txn_recovery_live_total` | none | Requests left alone because another party moved them between reads, acknowledged them, or holds their execution pin under a live lease |
+| `vibedb_txn_recovery_waiting_total` | `reason`: `pin_session_unavailable`, `ledger_capacity`, `deadline`, `unavailable`, `unresolved` | Attempts that stopped for a reason expected to clear |
+| `vibedb_txn_recovery_stuck` | `reason`: the [stall reasons](#durable-request-stall-reasons) | Requests the driver cannot advance and no longer attempts until their head or the catalog generation changes; each is logged once with its key digest, phase and wave |
+| `vibedb_txn_recovery_open_requests` | none | Open requests counted by the last completed sweep of every ledger range |
+
+A non-zero `vibedb_txn_recovery_stuck` with `route_mismatch`,
+`descriptor_mismatch` or `payload_mismatch` usually means the request names a
+target that a completed split superseded; nothing aborts it.
 
 ## Live SQL introspection (`pgwire`)
 
@@ -105,6 +128,6 @@ run `vibedb cluster status --json`.
 ## Source map
 
 - HTTP `/metrics`, `/healthz`, `/readyz`: [internal/gatewayruntime/http_observability.go](../../internal/gatewayruntime/http_observability.go), [serve_metrics.go](../../internal/gatewayruntime/serve_metrics.go)
-- Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
+- Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
 - OpenTelemetry tracing: [internal/tracing/tracer.go](../../internal/tracing/tracer.go), [internal/tracing/otlp_exporter.go](../../internal/tracing/otlp_exporter.go), [internal/tracing/traceparent.go](../../internal/tracing/traceparent.go)

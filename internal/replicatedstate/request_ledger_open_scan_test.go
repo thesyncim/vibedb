@@ -204,7 +204,7 @@ func reopenOpenScanMachine(t *testing.T, f machineFixture, options Options) *Mac
 func TestOpenRequestIndexRowWidths(t *testing.T) {
 	// prefix + LedgerHome + canonical RequestKey, one marker byte.
 	if requestledger.OpenRequestKeyBytes != 122 || requestledger.OpenRequestValueBytes != 1 ||
-		requestledger.OpenRequestResidentBytes != 123 || requestledger.OpenRequestBytes != 146 {
+		requestledger.OpenRequestResidentBytes != 123 || requestledger.OpenRequestBytes != 178 {
 		t.Fatalf("open-request widths key=%d value=%d resident=%d entry=%d",
 			requestledger.OpenRequestKeyBytes, requestledger.OpenRequestValueBytes,
 			requestledger.OpenRequestResidentBytes, requestledger.OpenRequestBytes)

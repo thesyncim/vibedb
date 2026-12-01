@@ -341,6 +341,9 @@ func durableRequestLifecycleCommand(
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = cas.PlanningRestart.NextPlanBuildID
 		command.Payload, err = requestledger.AppendPlanningRestartRequest(nil, cas.PlanningRestart)
+	case requestledger.OperationRetireExpiredPlanning:
+		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
+		command.SubjectDigest = cas.Head.PlanBuildID
 	case requestledger.OperationCleanupPlanning:
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = cas.PlanningCleanup.PlanBuildID

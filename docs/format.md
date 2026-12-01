@@ -76,10 +76,19 @@ builds fail closed.
   head that is not yet Terminal (Planning, Expired, Sealed or Prepared): a
   122-byte key (prefix, 32-byte
   ledger home, 89-byte canonical request key) and a 1-byte constant value. It
-  is written in the Create batch and deleted in the Complete batch, and counts
-  123 bytes against the ledger's resident budget. A scan entry is 146
+  is written in the Create batch and deleted in the Complete or
+  RetireExpiredPlanning batch, and counts
+  123 bytes against the ledger's resident budget. A scan entry is 178
   bytes: request key, request digest, phase, then big-endian revision, next
-  step ordinal, and planning-lease expiry index.
+  step ordinal, and planning-lease expiry index, then the 32-byte
+  execution-pin binding digest. RetireExpiredPlanning (ledger operation 26,
+  no payload, revision CAS from the head revision to revision plus two)
+  requires a cleaned Expired head; it deletes the head and open-request rows
+  and writes the request's ordinary 640-byte ACK record as a collected
+  not-executed tombstone: GC phase complete, the head row's bytes reclaimed,
+  terminal-result length zero, and result, ACK-token and release certificate
+  digests all equal to SHA-256 over the domain
+  `vibedb/request-ledger/not-executed\x00` and the SHA-256 of the key digest.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).

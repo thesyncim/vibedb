@@ -36,6 +36,26 @@ var ErrDurableSQLAdmissionBackpressure error = &durableSQLStateError{
 	state:   "53000",
 }
 
+// ErrDurableSQLExpired is the definite outcome of a coordinated request whose
+// planning lease passed before its plan was sealed: recovery settled it as not
+// executed, and nothing was applied. The identity is spent (its issuer
+// sequence was admitted), so the caller retries the statement under the next
+// sequence. PostgreSQL clients see SQLSTATE 40001 (serialization_failure), the
+// class clients retry.
+var ErrDurableSQLExpired error = &durableSQLStateError{
+	message: "gateway: durable SQL request expired before execution; nothing was applied, retry",
+	state:   "40001",
+}
+
+// durableSQLDefinite marks a durable request that recovery settled as not
+// executed with the SQL lane's definite, retryable class.
+func durableSQLDefinite(err error) error {
+	if errors.Is(err, ErrDurableRequestExpired) && !errors.Is(err, ErrDurableSQLExpired) {
+		return errors.Join(ErrDurableSQLExpired, err)
+	}
+	return err
+}
+
 type durableSQLStateError struct{ message, state string }
 
 func (err *durableSQLStateError) Error() string    { return err.message }
@@ -348,7 +368,7 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 			errors.Join(ErrDurableSQLAdmissionBackpressure, err))
 	}
 	if err != nil {
-		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w", err)
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w", durableSQLDefinite(err))
 	}
 	var outcome DurableRequestOutcome
 	if begin.ProgramMatches {
@@ -368,7 +388,7 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		}
 	}
 	if err != nil {
-		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL execution (matching plan=%t): %w", begin.ProgramMatches, err)
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL execution (matching plan=%t): %w", begin.ProgramMatches, durableSQLDefinite(err))
 	}
 	res, resErr := executor.result(key, outcome)
 	if resErr == nil && res.Result != nil && len(targets) > 0 && len(targets[0].ReturningDocs) > 0 {
@@ -656,7 +676,7 @@ func (executor *DurableSQLRequestExecutor) Replay(
 	}
 	outcome, found, err := executor.requests.Replay(ctx, key)
 	if err != nil || !found {
-		return DurableSQLRequestResult{}, found, err
+		return DurableSQLRequestResult{}, found, durableSQLDefinite(err)
 	}
 	result, err := executor.result(key, outcome)
 	return result, true, err

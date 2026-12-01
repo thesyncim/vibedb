@@ -139,6 +139,13 @@ func (m *Machine) planRequestLedgerCommand(
 		if command.Operation == requestledger.OperationGC {
 			return planRequestLedgerGC(plan, command, rows, snapshot)
 		}
+		if command.Operation == requestledger.OperationRetireExpiredPlanning &&
+			command.ExpectedRevision == rows.ack.TerminalRevision && command.Revision == rows.ack.Revision &&
+			requestledger.ValidNotExecutedTombstone(rows.ack) {
+			return witnessedRequestLedgerApplied(
+				plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw, true,
+			), nil
+		}
 		if command.Operation == requestledger.OperationAck {
 			request, ok := command.AckRequest()
 			if ok && command.Revision == rows.ack.Revision &&
@@ -205,6 +212,8 @@ func (m *Machine) planRequestLedgerCommand(
 		return m.planRequestLedgerRestartPlanning(plan, command, rows, state, snapshot)
 	case requestledger.OperationCleanupPlanning:
 		return planRequestLedgerCleanupPlanning(plan, command, rows, snapshot)
+	case requestledger.OperationRetireExpiredPlanning:
+		return planRequestLedgerRetireExpiredPlanning(plan, command, rows, snapshot)
 	default:
 		// The inner decoder has already accepted the canonical operation. A
 		// newer-but-not-yet-integrated lifecycle operation must fail closed as
@@ -253,6 +262,68 @@ func planRequestLedgerExpirePlanning(
 		return plan, err
 	}
 	return replaceRequestLedgerHead(plan, rows, next)
+}
+
+// planRequestLedgerRetireExpiredPlanning settles a cleaned Expired head as
+// not executed, leaving nothing to reclaim. In one batch it deletes the head
+// row and the open-request row, releases every byte the head reserves, marks
+// a sequenced request's issuer sequence GC-complete, and installs the
+// request's prepaid ACK tombstone already collected (AckGCComplete, the head
+// row's bytes reclaimed). Until this batch applies, the head is Expired and
+// indexed, so a recovery driver that fails at any earlier step finds it again.
+// From this apply on every command for the identity meets the tombstone, so
+// RestartPlanning, a client ACK and a second Create are conflicts.
+func planRequestLedgerRetireExpiredPlanning(
+	plan requestLedgerCommandPlan,
+	command requestledger.CommandView,
+	rows requestLedgerRows,
+	snapshot pointSnapshot,
+) (requestLedgerCommandPlan, error) {
+	if rows.head.Revision != command.ExpectedRevision || command.SubjectDigest != rows.head.PlanBuildID ||
+		requestledger.ValidateRetireExpired(rows.head) != nil ||
+		rows.pendingFound || rows.continuationFound || rows.terminalFound || rows.payloadBuildFound ||
+		rows.routePinFound || rows.preparedFound || rows.schemaPinFound {
+		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+	}
+	headKey := requestledger.AppendHeadKey(nil, rows.home, rows.head.KeyDigest)
+	headBytes := uint64(len(headKey) + len(rows.headRaw))
+	if prior, err := requestLedgerPriorBytes(snapshot, rows); err != nil || prior != headBytes {
+		// A cleaned Expired head owns no row but itself.
+		return plan, errors.Join(err, ErrStateCorrupt)
+	}
+	ack, err := requestledger.NewNotExecutedTombstone(rows.head, command.Revision, headBytes)
+	if err != nil {
+		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+	}
+	encoded, err := requestledger.AppendAck(nil, ack)
+	if err != nil {
+		return plan, err
+	}
+	reserved, ok := requestLedgerReservedBytes(rows.head, materializedRequestLedgerRows(rows))
+	ackKey := requestledger.AppendAckKey(nil, command.Home, command.KeyDigest)
+	ackBytes := uint64(len(ackKey) + len(encoded))
+	if !ok || reserved < ackBytes || reserved > math.MaxInt64 || headBytes > math.MaxInt64 {
+		return plan, ErrStateCorrupt
+	}
+	openKey, err := requestledger.AppendOpenRequestKey(nil, rows.head.Key)
+	if err != nil {
+		return plan, errors.Join(err, ErrStateCorrupt)
+	}
+	if _, found, readErr := snapshot.appendRaw(nil, openKey); readErr != nil || !found {
+		return plan, errors.Join(readErr, ErrStateCorrupt)
+	}
+	plan, err = planRequestLedgerSequencedAckGCComplete(plan, rows, ack, snapshot)
+	if err != nil {
+		return plan, err
+	}
+	plan.rows = append(plan.rows, newTransactionDelete(headKey), newTransactionDelete(openKey),
+		newTransactionPut(ackKey, encoded))
+	plan.delta.rows--
+	plan.delta.residentBytes += int64(ackBytes) - int64(headBytes) - requestledger.OpenRequestResidentBytes
+	plan.delta.ackRows++
+	plan.delta.ackBytes += int64(ackBytes)
+	plan.delta.reservedBytes -= int64(reserved)
+	return witnessedRequestLedgerApplied(plan, ack.Revision, requestledger.PhaseAcked, encoded, false), nil
 }
 
 func (m *Machine) planRequestLedgerRestartPlanning(
