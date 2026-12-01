@@ -201,8 +201,11 @@ type Config struct {
 	// Clock supplies the current time. Defaults to time.Now when nil.
 	Clock func() time.Time
 	// OnAcquire is invoked asynchronously whenever this Elector acquires
-	// leadership. leaderCtx is cancelled immediately upon step-down, expiry,
-	// Release, or Run cancellation.
+	// leadership. leaderCtx is cancelled when the Elector steps down: on
+	// Release, Run cancellation, a lost renewal, or the first Step or renewal
+	// to observe that the lease deadline passed. It is not cancelled at the
+	// deadline itself, so work that must stop at expiry gates on Lease or
+	// VerifyEpoch.
 	OnAcquire func(leaderCtx context.Context, epoch uint64)
 	// OnLose is invoked when this Elector steps down from leadership.
 	OnLose func(epoch uint64)
@@ -243,6 +246,10 @@ type Status struct {
 type Elector struct {
 	store Store
 	cfg   Config
+
+	// opMu serializes Step and Release so a renewal in flight cannot rewrite
+	// the store record after Release has decided which record to clear.
+	opMu sync.Mutex
 
 	mu            sync.Mutex
 	holding       bool
@@ -329,6 +336,8 @@ func (e *Elector) Status() Status {
 // Step performs one acquisition or renewal attempt against the backing Store.
 // Exported for deterministic step-by-step testing as well as Run().
 func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		e.stepDown()
 		return false, 0, err
@@ -486,14 +495,20 @@ func (e *Elector) stepDown() {
 // Release gracefully steps down from leadership and clears Holder in the Store
 // (preserving Epoch) so a standby frontend can acquire Epoch+1 immediately
 // without waiting out LeaseTTL. Safe to call when not currently leader.
+//
+// Release clears the last record this Elector committed even when it has
+// already stepped down locally (for example because Step observed a cancelled
+// context first). The CompareAndSwap matches only that exact record, so a lease
+// another frontend has since acquired is never disturbed.
 func (e *Elector) Release(ctx context.Context) error {
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
 	e.mu.Lock()
-	holding := e.holding
 	current := e.record
 	e.mu.Unlock()
 
 	e.stepDown()
-	if !holding {
+	if current.Holder != e.cfg.Holder || current.Epoch == 0 {
 		return nil
 	}
 
@@ -502,7 +517,14 @@ func (e *Elector) Release(ctx context.Context) error {
 		Epoch:             current.Epoch,
 		ExpiresAtUnixNano: 0,
 	}
-	_, _, err := e.store.CompareAndSwap(ctx, e.cfg.Key, &current, released)
+	swapped, _, err := e.store.CompareAndSwap(ctx, e.cfg.Key, &current, released)
+	if err == nil && swapped {
+		e.mu.Lock()
+		if !e.holding && e.record == current {
+			e.record = released
+		}
+		e.mu.Unlock()
+	}
 	return err
 }
 
