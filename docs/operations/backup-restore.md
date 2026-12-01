@@ -44,6 +44,45 @@ Each group leader takes a `ReadIndex` cut and streams a two-pass artifact
 authority, and replay after certificate publication is idempotent. Never delete
 repository files by hand.
 
+## List and release backups
+
+The repository is bounded (`-backup-max-*`); a full repository refuses new
+backups. Release one with the same `backup`-capable principal:
+
+```json
+{"op":"backup_list"}
+{"op":"backup_release","backup_id":"0101010101010101010101010101010101010101010101010101010101010101"}
+```
+
+`backup_list` returns `backups`, one entry per published backup with its
+`backup_id`, `backup_proof` (certificate digest), `catalog_generation`,
+`groups`, and `bytes`. `backup_release` answers `"backup_released":true` and
+the released `backup_proof`. Release is crash-safe: the certificate is renamed
+to a deletion marker and synced before any artifact is unlinked, and opening
+the repository finishes an interrupted release. The catalog keeps the backup
+operation record; retrying `backup` with a released `backup_id` fails, so use a
+new ID.
+
+Releasing a backup that a restore is reading is safe. An artifact a restore
+already opened keeps its bytes (release unlinks names and never truncates an
+open file), and restore activation reads only its own verified staging copy,
+which release never touches. A restore that has not yet opened an artifact
+fails with `clusterbackup: backup not found`.
+
+With the gateway stopped, the same operations run offline against the
+repository directory; the repository's writer lock refuses them while a
+gateway holds it:
+
+```sh
+vibedb-gateway backup-repository list -repository /var/lib/vibedb/backups
+vibedb-gateway backup-repository release -repository /var/lib/vibedb/backups \
+  -backup-id 0101010101010101010101010101010101010101010101010101010101010101
+```
+
+Pass the gateway's `-backup-max-*` values as `-max-backups`, `-max-artifacts`,
+`-max-artifact-bytes`, and `-max-disk-bytes` when they differ from the
+defaults.
+
 ## Restore into fresh identities
 
 Restore requires fresh cluster, group, member, node, store, and incarnation IDs

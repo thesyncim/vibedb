@@ -27,7 +27,11 @@ flowchart LR
 The certificate also records the writing build's `buildgate` wire and disk
 grammar identities. Only the certificate grants publication authority (orphan drafts are cleaned on
 recovery; replay after certificate is idempotent). Export is target-free and
-requires only the `backup` capability.
+requires only the `backup` capability. Release reverses publication in the same
+order: the certificate is renamed to a deletion marker and synced before any
+artifact is unlinked, and repository recovery completes a marked release.
+Restore never depends on the source repository after staging: the verified
+staging root is a separate repository.
 
 ## Restore: fresh identities and gated activation
 

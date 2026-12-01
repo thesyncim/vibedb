@@ -10,7 +10,7 @@ runtime failures exit `1` (`vibedb-operator` exits `2` on all errors;
 | --- | --- |
 | `vibedb` | Local RF3 cluster launcher (`cluster dev`) and operator CLI (PKI, policy, version, scaling) |
 | `vibedb-shard` | Physical-node (`serve-node`), RF3 member (`serve-rf3`), and static shard server |
-| `vibedb-gateway` | Standalone gateway, schema rollout, and restore activation |
+| `vibedb-gateway` | Standalone gateway, schema rollout, restore activation, and offline backup repository list/release |
 | `vibedb-verify` | Offline `verify`, `salvage`, and `repack` for durable store files |
 | `vibedb-operator` | Kind manifest renderer/bootstrapper and RF3 restore helpers |
 | `vibedb-kube-qualify` | Kind qualification probe (`write`, `verify`, `measure`, `dns`) |
@@ -159,6 +159,7 @@ the old CA and `SIGHUP`.
 | `serve` | Standalone gateway (`-catalog`, `-catalog-route-seed`, TLS/policy, `-replica-control-manifest`, `-backup-repository`, `-metrics-http-listen`, `-max-memory-bytes`, `-min-free-disk-bytes`, `-disk-watermark-path`, `-slow-query-threshold`, `-pg-dev-listen`, etc.) |
 | `schema-rollout` | Run one `N → N+1` schema rollout (`-schema-rollout-plan`) |
 | `restore-activate` | Activate restored RF3 groups (`-manifest`) |
+| `backup-repository list\|release` | List or release published backups in a stopped gateway's repository (`-repository`, `-backup-id`, `-max-*` limits); see [backup and restore](../operations/backup-restore.md#list-and-release-backups) |
 
 ## `vibedb-verify` and Kubernetes helpers
 

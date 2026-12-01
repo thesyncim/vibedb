@@ -1,6 +1,7 @@
 package clusterbackup
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -562,6 +564,63 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 		return nil, err
 	}
 	return &PublishedArtifact{file: file, remaining: record.certificate.Groups[index].ArtifactBytes}, nil
+}
+
+// BackupSummary describes one published backup without exposing a path.
+type BackupSummary struct {
+	Operation         [sha256.Size]byte
+	Certificate       [sha256.Size]byte
+	CatalogGeneration uint64
+	Groups            int
+	Bytes             uint64
+}
+
+// List returns every published backup ordered by operation then certificate.
+func (r *BackupRepository) List() ([]BackupSummary, error) {
+	if r == nil {
+		return nil, ErrRepository
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.closed || r.failed {
+		return nil, ErrRepository
+	}
+	summaries := make([]BackupSummary, 0, len(r.records))
+	for digest, record := range r.records {
+		summaries = append(summaries, BackupSummary{Operation: record.certificate.Operation,
+			Certificate: digest, CatalogGeneration: record.certificate.CatalogGeneration,
+			Groups: len(record.certificate.Groups), Bytes: record.rawBytes})
+	}
+	slices.SortFunc(summaries, func(a, b BackupSummary) int {
+		if order := bytes.Compare(a.Operation[:], b.Operation[:]); order != 0 {
+			return order
+		}
+		return bytes.Compare(a.Certificate[:], b.Certificate[:])
+	})
+	return summaries, nil
+}
+
+// ReleaseOperation releases the one published backup of operation and returns
+// its certificate digest. Artifact views opened before the release keep their
+// exact bytes: release unlinks names and never truncates an open file.
+func (r *BackupRepository) ReleaseOperation(operation [sha256.Size]byte) ([sha256.Size]byte, error) {
+	if r == nil || operation == ([sha256.Size]byte{}) {
+		return [sha256.Size]byte{}, ErrRepository
+	}
+	r.mu.RLock()
+	var digest [sha256.Size]byte
+	matches := 0
+	for candidate, record := range r.records {
+		if record.certificate.Operation == operation {
+			digest = candidate
+			matches++
+		}
+	}
+	r.mu.RUnlock()
+	if matches != 1 {
+		return [sha256.Size]byte{}, ErrNotFound
+	}
+	return digest, r.Release(digest)
 }
 
 // Release durably removes publication authority before reclaiming bytes.
