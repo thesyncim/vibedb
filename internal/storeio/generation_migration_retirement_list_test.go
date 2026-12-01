@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"testing"
@@ -113,5 +114,64 @@ func TestGenerationMigrationRetirementListRoundTripsInBatches(t *testing.T) {
 	short.RetirementList.Entries--
 	if _, _, err := AppendGenerationMigrationRetirementBatch(nil, file, short, short.RetirementCursor, 1, scratch); !errors.Is(err, ErrGenerationMigrationManifestCorrupt) {
 		t.Fatalf("omitted entry error = %v", err)
+	}
+}
+
+// TestGenerationMigrationRetirementListChecksEveryLink rewrites the middle
+// page of a three-page list with a valid seal but a broken link to the tail:
+// a wrong sequence, a wrong cumulative entry count, a wrong cumulative byte
+// count, or entries that do not end below the tail's. The backward walk
+// refuses each.
+func TestGenerationMigrationRetirementListChecksEveryLink(t *testing.T) {
+	capacity := GenerationMigrationRetirementListCapacity(4096)
+	entries := make([]FreeExtent, 2*capacity+17)
+	for i := range entries {
+		entries[i] = FreeExtent{Offset: uint64(i+1) * 8192, Length: 4096}
+	}
+	scratch := make([]byte, 4096)
+	for _, tc := range []struct {
+		name   string
+		mutate func(payload []byte)
+	}{
+		{"sequence", func(p []byte) { binary.LittleEndian.PutUint64(p[8:16], 5) }},
+		{"entries", func(p []byte) { binary.LittleEndian.PutUint64(p[64:72], binary.LittleEndian.Uint64(p[64:72])+1) }},
+		{"bytes", func(p []byte) { binary.LittleEndian.PutUint64(p[72:80], binary.LittleEndian.Uint64(p[72:80])+4096) }},
+		{"order", func(p []byte) {
+			last := generationMigrationRetirementListHeaderBytes + (capacity-1)*generationMigrationRetirementEntryBytes
+			binary.LittleEndian.PutUint64(p[last:last+8], uint64(len(entries)+10)*8192)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, manifest := writeTestRetirementList(t, entries)
+			tail, err := readGenerationMigrationRetirementListPage(file, manifest, manifest.RetirementList.Tail, scratch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			middle := tail.Previous
+			image := make([]byte, 4096)
+			if _, err := file.ReadAt(image, int64(middle.Offset)); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(image[PageHeaderSize:])
+			if _, err := sealInitializedPage(image); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenGenerationMigrationRetirementListPage(image, middle, manifest, 4096); err != nil {
+				t.Fatalf("the rewritten page must open on its own: %v", err)
+			}
+			if _, err := file.WriteAt(image, int64(middle.Offset)); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := AppendGenerationMigrationRetirementBatch(
+				nil, file, manifest, manifest.RetirementCursor, len(entries), scratch,
+			); !errors.Is(err, ErrGenerationMigrationManifestCorrupt) {
+				t.Fatalf("batch walk error = %v", err)
+			}
+			if err := VisitGenerationMigrationRetirementList(
+				file, manifest, manifest.RetirementCursor, scratch, func(FreeExtent) error { return nil },
+			); !errors.Is(err, ErrGenerationMigrationManifestCorrupt) {
+				t.Fatalf("visit error = %v", err)
+			}
+		})
 	}
 }
