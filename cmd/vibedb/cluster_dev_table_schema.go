@@ -134,6 +134,13 @@ func declareDevTableSchema(source string, globals []string) (devTableProvision, 
 
 func declareDevTable(createTable string, indexes, globals []string) (devTableProvision, error) {
 	tree, err := sqlast.ParseStatement(createTable)
+	if err == nil && tree.CreateTable != nil {
+		// Every provisioning entry refuses, by name, what no cluster write
+		// would enforce, before any plan or file exists.
+		if err := sqldriver.ValidateClusterSchemaStatement(createTable, tree, sqldriver.ClusterSchemaProvisioning); err != nil {
+			return devTableProvision{}, fmt.Errorf("%w: %w", errDevCluster, err)
+		}
+	}
 	if err != nil || tree.CreateTable == nil || tree.CreateTable.IfNotExists || len(tree.CreateTable.PrimaryKey) != 1 {
 		return devTableProvision{}, fmt.Errorf("%w: one CREATE TABLE with one primary key is required", errDevCluster)
 	}
@@ -148,6 +155,9 @@ func declareDevTable(createTable string, indexes, globals []string) (devTablePro
 		statement, err := sqlast.ParseStatement(source)
 		if err != nil || statement.CreateIndex == nil {
 			return devTableProvision{}, fmt.Errorf("%w: table %q: only CREATE [UNIQUE] INDEX may follow CREATE TABLE", errDevCluster, name)
+		}
+		if err := sqldriver.ValidateClusterSchemaStatement(source, statement, sqldriver.ClusterSchemaProvisioning); err != nil {
+			return devTableProvision{}, fmt.Errorf("%w: table %q: %w", errDevCluster, name, err)
 		}
 		index := statement.CreateIndex
 		if !index.HasName || index.IfNotExists || !validDevTableIdentifier(index.Name) {

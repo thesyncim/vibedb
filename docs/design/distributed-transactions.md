@@ -74,7 +74,14 @@ lane).
   persisting anything. The read-only `MutationCheckDigestEqual` (key present
   with the expected length and SHA-256) and `MutationCheckAbsent` (key absent)
   run the ownership fence, change no row, count no affected row, and hold an
-  intent until the decision; a failed check is the same rejected vote. Exact-key point reads return
+  intent until the decision; a failed check is the same rejected vote.
+  A prepare that fails on the target's data votes no the same way but keeps
+  the reason in its vote: `ResultKeyExists` (an insert-only put of a present
+  key), `ResultUniqueIndexViolation` (a unique global-index entry another row
+  owns), `ResultNotNullViolation`, or `ResultTypeViolation` (the relation's
+  declared column refuses the document). These data refusals are
+  deterministic, so neither the direct pool nor a client retries them; the
+  concurrency conflicts above stay `ResultIndexConflict`. Exact-key point reads return
   `ErrTransactionIntentActive`; general SQL reads on a group with *any* active
   intent fail closed (`ErrReplicatedReadIntentActive`) rather than blocking.
 - **Deterministic recovery:** Any authorized frontend holding

@@ -112,6 +112,10 @@ func newDurableRequestDistributedRunner(
 type durableDistributedState struct {
 	branch   uint8
 	conflict bool
+	// refusal is the first data refusal a participant voted, or zero. It
+	// rides the progress cursor until the decision and is reported with the
+	// aborted outcome; the fixed terminal cursor does not carry it.
+	refusal  uint32
 	affected int64
 }
 
@@ -361,7 +365,7 @@ func (runner *DurableRequestDistributedRunner) completeTerminalAttempt(
 	if state.branch == durableDistributedAborted {
 		outcome = requestledger.OutcomeAborted
 	}
-	return runner.terminal.Complete(ctx, DurableRequestTerminalPlan{
+	terminal, err := runner.terminal.Complete(ctx, DurableRequestTerminalPlan{
 		Execution: execution,
 		Home:      execution.Home, Key: execution.Key.RequestKey, Outcome: outcome,
 		AffectedRows:      state.affected,
@@ -371,6 +375,10 @@ func (runner *DurableRequestDistributedRunner) completeTerminalAttempt(
 		AckToken:          authority.AckToken, Release: authority.Release,
 		Lease: execution.ExecutionPinLease,
 	})
+	if err == nil && state.branch == durableDistributedAborted {
+		terminal.AbortRefusal = state.refusal
+	}
+	return terminal, err
 }
 
 func (runner *DurableRequestDistributedRunner) refreshExecutionPin(ctx context.Context, execution DurableRequestTypedExecutionContext) (DurableRequestTypedExecutionContext, error) {
@@ -460,6 +468,10 @@ func (progress *durableDistributedProgress) prepare(
 					progress.state.conflict = true
 					return nil
 				default:
+					if replicatedstate.ResultDataRefusal(code) {
+						progress.state.recordRefusal(code)
+						return nil
+					}
 					return durableRequestParticipantRefusal(code)
 				}
 			}, false)
@@ -833,6 +845,10 @@ func (progress *durableDistributedProgress) beginManifest(
 					progress.state.conflict = true
 					return nil
 				}
+				if replicatedstate.ResultDataRefusal(code) {
+					progress.state.recordRefusal(code)
+					return nil
+				}
 				if code != replicatedstate.ResultApplied {
 					return durableRequestParticipantRefusal(code)
 				}
@@ -1113,8 +1129,17 @@ func appendDurableDistributedState(dst []byte, state durableDistributedState) []
 	if state.conflict {
 		out[9] = 1
 	}
+	binary.LittleEndian.PutUint32(out[10:14], state.refusal)
 	binary.LittleEndian.PutUint64(out[16:24], uint64(state.affected))
 	return dst
+}
+
+// recordRefusal votes the abort branch and keeps the first data refusal.
+func (state *durableDistributedState) recordRefusal(code uint32) {
+	state.conflict = true
+	if state.refusal == 0 {
+		state.refusal = code
+	}
 }
 
 func openDurableDistributedState(raw []byte) (durableDistributedState, error) {
@@ -1122,14 +1147,16 @@ func openDurableDistributedState(raw []byte) (durableDistributedState, error) {
 		return durableDistributedState{}, nil
 	}
 	if len(raw) != durableDistributedCursorBytes || !bytes.Equal(raw[:8], durableDistributedCursorMagic[:]) ||
-		raw[8] > durableDistributedAborted || raw[9] > 1 || !allZero(raw[10:16]) || !allZero(raw[24:]) {
+		raw[8] > durableDistributedAborted || raw[9] > 1 || !allZero(raw[14:16]) || !allZero(raw[24:]) {
 		return durableDistributedState{}, ErrDurableRequestConflict
 	}
 	state := durableDistributedState{
 		branch: raw[8], conflict: raw[9] == 1,
+		refusal:  binary.LittleEndian.Uint32(raw[10:14]),
 		affected: int64(binary.LittleEndian.Uint64(raw[16:24])),
 	}
-	if state.affected < 0 || state.branch == durableDistributedAborted && state.affected != 0 {
+	if state.affected < 0 || state.branch == durableDistributedAborted && state.affected != 0 ||
+		state.refusal != 0 && (!replicatedstate.ResultDataRefusal(state.refusal) || !state.conflict) {
 		return durableDistributedState{}, ErrDurableRequestConflict
 	}
 	return state, nil

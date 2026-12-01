@@ -741,6 +741,9 @@ func (executor *DurableSQLRequestExecutor) result(
 		ResultDigest:     outcome.ResultDigest, AckToken: outcome.AckToken,
 	}
 	if !outcome.Committed {
+		if outcome.AbortRefusal != 0 {
+			return result, durableSQLAborted(outcome.AbortRefusal)
+		}
 		return result, ErrDurableSQLAborted
 	}
 	return result, nil

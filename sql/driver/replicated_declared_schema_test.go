@@ -140,7 +140,7 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 		completion, err := replication.OpenCompletion(lookup.Bytes)
 		want := uint32(replicatedstate.ResultApplied)
 		if i == 1 {
-			want = replicatedstate.ResultInvalidDocument
+			want = replicatedstate.ResultTypeViolation
 		}
 		if err != nil || completion.ResultCode != want {
 			t.Fatalf("typed apply %d: %+v %v", i, completion, err)
@@ -296,14 +296,23 @@ func TestReplicatedDeclaredSchemaValidationAllocationFree(t *testing.T) {
 	if got := v.ValidatePut(key, value); got != replicatedstate.MutationValidationAccept {
 		t.Fatalf("valid put: %v", got)
 	}
-	for _, invalid := range []string{
-		strings.Replace(string(value), `"score":92`, `"score":"92"`, 1),
-		strings.Replace(string(value), `"name":"Alex",`, ``, 1),
-		strings.Replace(string(value), `"active":true`, `"active":null`, 1),
+	// The shard names the declared constraint a refused row violates, so the
+	// client sees NOT NULL or the column type rather than a retryable
+	// conflict; a document that is not even a row stays invalid.
+	for _, invalid := range []struct {
+		document string
+		want     replicatedstate.MutationValidation
+	}{
+		{strings.Replace(string(value), `"score":92`, `"score":"92"`, 1), replicatedstate.MutationValidationType},
+		{strings.Replace(string(value), `"name":"Alex",`, ``, 1), replicatedstate.MutationValidationNotNull},
+		{strings.Replace(string(value), `"active":true`, `"active":null`, 1), replicatedstate.MutationValidationNotNull},
+		{`["not","a","row"]`, replicatedstate.MutationValidationInvalid},
 	} {
-		if v.ValidatePut(key, []byte(invalid)) != replicatedstate.MutationValidationInvalid ||
-			v.ValidatePutOwnership(key, []byte(invalid), owned) != replicatedstate.MutationValidationInvalid {
-			t.Fatalf("accepted invalid declared document: %s", invalid)
+		if got := v.ValidatePut(key, []byte(invalid.document)); got != invalid.want {
+			t.Fatalf("ValidatePut(%s) = %d, want %d", invalid.document, got, invalid.want)
+		}
+		if got := v.ValidatePutOwnership(key, []byte(invalid.document), owned); got != invalid.want {
+			t.Fatalf("ValidatePutOwnership(%s) = %d, want %d", invalid.document, got, invalid.want)
 		}
 	}
 	if allocs := testing.AllocsPerRun(1000, func() {

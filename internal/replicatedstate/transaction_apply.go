@@ -389,7 +389,7 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		return transactionConflict(plan), nil
 	}
 	if targetPlan.command.resultCode != ResultApplied &&
-		targetPlan.command.resultCode != ResultIndexConflict &&
+		!transactionRejectedVote(targetPlan.command.resultCode) &&
 		targetPlan.command.resultCode != ResultWrongShard {
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
@@ -884,7 +884,7 @@ func (m *Machine) planCoordinatorTransition(
 		return transactionConflict(plan), nil
 	}
 	if next == distributedtxn.CoordinatorCommitted &&
-		(existing.PrepareResultCode == ResultIndexConflict ||
+		(transactionRejectedVote(existing.PrepareResultCode) ||
 			existing.PrepareResultCode == ResultWrongShard) {
 		return transactionConflict(plan), nil
 	}
@@ -1068,7 +1068,7 @@ func (m *Machine) planSingleTargetApply(
 		if planErr != nil {
 			return transactionCommandPlan{}, planErr
 		}
-		if code != ResultApplied && code != ResultIndexConflict && code != ResultWrongShard {
+		if code != ResultApplied && !transactionRejectedVote(code) && code != ResultWrongShard {
 			return transactionCommandPlan{}, fmt.Errorf(
 				"%w: direct participant result %d", ErrTransactionStateCorrupt, code,
 			)
@@ -1236,7 +1236,7 @@ relationLoop:
 				return transactionCommandPlan{}, err
 			}
 		}
-		if code != ResultApplied && code != ResultIndexConflict && code != ResultWrongShard {
+		if code != ResultApplied && !transactionRejectedVote(code) && code != ResultWrongShard {
 			return transactionCommandPlan{}, fmt.Errorf(
 				"%w: fused participant prepare result %d", ErrTransactionStateCorrupt, code,
 			)
@@ -1539,10 +1539,11 @@ func (m *Machine) planStoredTransactionMutations(
 			)
 		}
 		if code == ResultInvalidDocument || code == ResultTargetBound {
-			// The replicated transaction control format intentionally has one
-			// deterministic abort vote. Invalid or relation-bounded mutation bytes
-			// are caller-data conflicts, not corrupt transaction state; normalize
-			// them before either fused or split prepare persists its vote.
+			// Invalid or relation-bounded mutation bytes are caller-data
+			// failures with no SQL class of their own, not corrupt transaction
+			// state; normalize them to the conflict vote before either fused or
+			// split prepare persists it. Data refusals (key present, NOT NULL,
+			// type, unique index) keep their own vote.
 			code = ResultIndexConflict
 		}
 		if code != ResultApplied {

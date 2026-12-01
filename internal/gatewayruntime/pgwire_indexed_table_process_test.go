@@ -113,13 +113,19 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 			t.Fatalf("%s: %+v want %s", sql, result, tag)
 		}
 	}
-	// A unique-entry collision fails the conditional put of the global
-	// relation, which the replicated write path reports as a serialization
-	// conflict rather than 23505.
 	refuse := func(connection net.Conn, sql, code string) {
 		t.Helper()
 		if result := ddlWireQuery(t, connection, sql, true); result.code != code {
 			t.Fatalf("%s: %+v want SQLSTATE %s", sql, result, code)
+		}
+	}
+	// A unique-entry collision is a data refusal the shard reports as such:
+	// 23505 naming the table's one unique index, never a retryable 40001.
+	duplicate := func(connection net.Conn, sql string) {
+		t.Helper()
+		result := ddlWireQuery(t, connection, sql, true)
+		if result.code != "23505" || !strings.Contains(result.message, `unique index "by_email"`) {
+			t.Fatalf("%s: %+v want SQLSTATE 23505 naming by_email", sql, result)
 		}
 	}
 	rows := func(connection net.Conn, sql string, want ...string) {
@@ -136,7 +142,7 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 	exec(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-1','one@example.com','red','a')`, "INSERT 0 1")
 	exec(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-2','two@example.com','red','b'),('u-3','three@example.com','blue','a')`, "INSERT 0 2")
 	// A duplicate unique value is refused whatever its primary key.
-	refuse(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-4','one@example.com','blue','c')`, "40001")
+	duplicate(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-4','one@example.com','blue','c')`)
 	check := func(connection net.Conn) {
 		t.Helper()
 		rows(connection, `SELECT id,team FROM dev_indexed WHERE email='two@example.com'`, `"u-2"|"red"`)
@@ -151,7 +157,7 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 	exec(connection, `UPDATE dev_indexed SET email='moved@example.com', team='green' WHERE id='u-3'`, "UPDATE 1")
 	rows(connection, `SELECT id FROM dev_indexed WHERE team='green'`, `"u-3"`)
 	exec(connection, `UPDATE dev_indexed SET team='blue' WHERE id='u-3'`, "UPDATE 1")
-	refuse(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-5','moved@example.com','blue','c')`, "40001")
+	duplicate(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-5','moved@example.com','blue','c')`)
 	exec(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-5','three@example.com','green','c')`, "INSERT 0 1")
 	exec(connection, `DELETE FROM dev_indexed WHERE id='u-5'`, "DELETE 1")
 	exec(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-6','three@example.com','green','c')`, "INSERT 0 1")
@@ -179,7 +185,7 @@ func TestPostgreSQLDevIndexedTableSchemaMaintainsIndexesAcrossRestart(t *testing
 	defer connection.Close()
 	exec(connection, `UPDATE dev_indexed SET team='blue' WHERE id='u-6'`, "UPDATE 1")
 	check(connection)
-	refuse(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-7','moved@example.com','blue','c')`, "40001")
+	duplicate(connection, `INSERT INTO dev_indexed (id,email,team,kind) VALUES ('u-7','moved@example.com','blue','c')`)
 	bundleAfter, err := os.ReadFile(bundles[0])
 	if err != nil || string(bundleAfter) != string(bundleBefore) {
 		t.Fatalf("restart rewrote the indexed table bundle: %v", err)

@@ -114,8 +114,8 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 		t.Fatalf("apply child exact replay: %v", err)
 	}
 	completion, replay := openTransactionCompletion(t, child, childCommand)
-	if completion.ResultCode != ResultIndexConflict || replay.AffectedRowsValid {
-		t.Fatalf("child replay completion=%+v result=%+v, want fresh IndexConflict verdict", completion, replay)
+	if completion.ResultCode != ResultKeyExists || replay.AffectedRowsValid {
+		t.Fatalf("child replay completion=%+v result=%+v, want fresh KeyExists verdict", completion, replay)
 	}
 	childRow, found, err = child.user.Collection.AppendRaw(childRow[:0], documentKey)
 	if err != nil || !found || !bytes.Equal(childRow, document) {
@@ -133,7 +133,7 @@ func TestStagedSnapshotStartsFreshDirectMutationHistory(t *testing.T) {
 	}
 	again, againResult := openTransactionCompletion(t, child, childCommand)
 	witnessAfter, found, err := childSystem.Collection.AppendRaw(nil, controlKey[:])
-	if err != nil || !found || again.ResultCode != ResultIndexConflict || againResult != replay ||
+	if err != nil || !found || again.ResultCode != ResultKeyExists || againResult != replay ||
 		!bytes.Equal(witnessAfter, witness) {
 		t.Fatalf("child second replay=%+v result=%+v witnessEqual=%t err=%v",
 			again, againResult, bytes.Equal(witnessAfter, witness), err)

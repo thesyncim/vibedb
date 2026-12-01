@@ -84,6 +84,8 @@ func classifySQLDiagnostic(err error) (SQLDiagnostic, bool) {
 		code = "42P09"
 	case errors.Is(err, sqldriver.ErrDuplicatePrimaryKey), errors.Is(err, sqldriver.ErrUniqueConstraint):
 		code = "23505"
+	case store.IsNotNullViolation(err):
+		code = "23502"
 	case errors.Is(err, store.ErrSchemaViolation):
 		code = "23514"
 	case errors.Is(err, store.ErrSchemaDefinition), errors.Is(err, store.ErrIndexDefinition):
@@ -219,7 +221,7 @@ func classifySQLDiagnostic(err error) (SQLDiagnostic, bool) {
 // classification merely because it implements a similarly named method.
 func transportSQLState(code string) bool {
 	switch code {
-	case "0A000", "21000", "22003", "22012", "22023", "22P02", "23505", "23514",
+	case "0A000", "21000", "22003", "22012", "22023", "22P02", "23502", "23505", "23514",
 		"25001", "25006", "25P01", "25P02", "3B001", "40001", "42601", "42701",
 		"42702", "42703", "42704", "42710", "42712", "42804", "42809", "42846",
 		"42883", "42P01", "42P07", "42P09", "42P10", "42P16", "42P17", "54000",

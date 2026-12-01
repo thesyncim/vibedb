@@ -1308,14 +1308,32 @@ func newReplicatedSQLMutationValidator(
 	return validator
 }
 
+// replicatedSchemaValidation classifies a refused document. A declared
+// column's NOT NULL and type are data refusals the client sees as their own
+// SQL class; every other failure (malformed JSON, a non-object root, the
+// document bound) stays an invalid document.
+func replicatedSchemaValidation(err error) replicatedstate.MutationValidation {
+	var violation *store.SchemaViolationError
+	switch {
+	case !errors.As(err, &violation) || violation == nil || violation.Path == "":
+		return replicatedstate.MutationValidationInvalid
+	case violation.NotNull():
+		return replicatedstate.MutationValidationNotNull
+	default:
+		return replicatedstate.MutationValidationType
+	}
+}
+
 func (v *replicatedSQLMutationValidator) ValidatePut(
 	key, value []byte,
 ) replicatedstate.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	if v.schema != nil && validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape) != nil {
-		return replicatedstate.MutationValidationInvalid
+	if v.schema != nil {
+		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
+			return replicatedSchemaValidation(err)
+		}
 	}
 	encoded, _, err := appendDocumentKey(
 		v.keyScratch[:0], value, v.primaryKey, v.primary, v.maxKeyBytes,
@@ -1364,8 +1382,10 @@ func (v *replicatedSQLMutationValidator) ValidatePutOwnership(
 ) replicatedstate.MutationValidation {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.schema != nil && validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape) != nil {
-		return replicatedstate.MutationValidationInvalid
+	if v.schema != nil {
+		if err := validateDocument(v.schema, value, v.maxDocumentBytes, &v.schemaTape); err != nil {
+			return replicatedSchemaValidation(err)
+		}
 	}
 	encoded, _, err := appendDocumentKey(
 		v.keyScratch[:0], value, v.primaryKey, v.primary, v.maxKeyBytes,
