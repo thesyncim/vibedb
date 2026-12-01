@@ -2007,6 +2007,13 @@ func (v compactStreamView) findPrefixInteger(needle []byte) (int, bool) {
 		row := difference / delta
 		return int(row), row >= 0 && row < int64(v.count)
 	}
+	// Rows are in byte order. Equal-width digit runs sort numerically, but a
+	// variable-width canonical stream does not ("k-13" < "k-2"), so it is
+	// searched by spelling: digits then the shared suffix, against the
+	// needle past the shared prefix.
+	spelled := v.data[0]&1 == 0
+	rest := needle[len(prefix):]
+	var scratch [24 + CommonPrimaryLeafMaxKeyBytes]byte
 	lo, hi := 0, v.count
 	want := int64(parsed.value)
 	for lo < hi {
@@ -2015,7 +2022,12 @@ func (v compactStreamView) findPrefixInteger(needle []byte) (int, bool) {
 		if !ok {
 			return 0, false
 		}
-		if value < want {
+		less := value < want
+		if spelled {
+			candidate := append(strconv.AppendUint(scratch[:0], uint64(value), 10), suffix...)
+			less = bytes.Compare(candidate, rest) < 0
+		}
+		if less {
 			lo = mid + 1
 		} else {
 			hi = mid
