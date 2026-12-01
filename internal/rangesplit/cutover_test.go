@@ -116,6 +116,7 @@ func testCapturedCutover(t *testing.T, lagged bool) {
 		ToRouteGeneration: seal.RouteGeneration,
 		ToOwnedRange:      partitioner.children[partitioner.retained].Range,
 	}
+	ownershipIndex := configurationIndex
 	if lagged {
 		for _, mutate := range []func(*replicatedstate.OwnershipTransition){
 			func(v *replicatedstate.OwnershipTransition) { v.ToRoutingVersion++ },
@@ -128,25 +129,48 @@ func testCapturedCutover(t *testing.T, lagged bool) {
 			if encodeErr != nil {
 				t.Fatal(encodeErr)
 			}
-			if _, applyErr := fixture.machine.ApplyNormal(sourceCaptureMeta(configurationIndex+1), raw); !errors.Is(applyErr, replicatedstate.ErrOwnershipTransition) {
-				t.Fatalf("unauthorized jump accepted: %v", applyErr)
+			// A jump the capture does not authorize is recorded as a refusal and
+			// leaves the binding in place: the authorized transition below
+			// still applies from it.
+			ownershipIndex++
+			if _, applyErr := fixture.machine.ApplyNormal(sourceCaptureMeta(ownershipIndex), raw); applyErr != nil {
+				t.Fatalf("unauthorized jump: %v", applyErr)
+			}
+			refusal := fixture.machine.LastTransitionRefusal()
+			if refusal.Applied != ownershipIndex ||
+				refusal.Reason != replicatedstate.TransitionRefusedCaptureAuthority {
+				t.Fatalf("unauthorized jump not refused: refusal=%+v", refusal)
 			}
 			capture = reopenLaggedCapture(t, &fixture)
 		}
 	}
+	ownershipIndex++
 	ownership, err := replicatedstate.AppendOwnershipTransition(nil, transition)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.machine.ApplyNormal(sourceCaptureMeta(configurationIndex+1), ownership); err != nil {
+	if _, err := fixture.machine.ApplyNormal(sourceCaptureMeta(ownershipIndex), ownership); err != nil {
 		t.Fatal(err)
 	}
 	if lagged {
 		capture = reopenLaggedCapture(t, &fixture)
 	}
-	entry, ok, err = capture.NextTailEntry(cursor, &captureWorkspace)
-	if err != nil || !ok || !tailEntrySeals(entry) {
-		t.Fatalf("seal capture=%+v ok=%v err=%v", entry, ok, err)
+	// Each refused jump is an ordinary captured entry with no transition; the
+	// tail translates them before it reaches the seal.
+	for {
+		entry, ok, err = capture.NextTailEntry(cursor, &captureWorkspace)
+		if err != nil || !ok {
+			t.Fatalf("seal capture=%+v ok=%v err=%v", entry, ok, err)
+		}
+		if tailEntrySeals(entry) {
+			break
+		}
+		if !lagged || len(entry.Transitions) != 0 {
+			t.Fatalf("unexpected entry before the seal: %+v", entry)
+		}
+		if cursor, _, err = partitioner.TranslateTailEntry(cursor, entry, sinks, &tailWorkspace); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cursor, _, err = partitioner.TranslateTailEntry(cursor, entry, sinks, &tailWorkspace)
 	if err != nil || !cursor.Sealed() {
@@ -220,7 +244,7 @@ func testCapturedCutover(t *testing.T, lagged bool) {
 		t.Fatalf("corrupt error=%v", err)
 	}
 
-	if _, err := fixture.machine.ApplyNormal(sourceCaptureMeta(configurationIndex+2), nil); err != nil {
+	if _, err := fixture.machine.ApplyNormal(sourceCaptureMeta(ownershipIndex+1), nil); err != nil {
 		t.Fatal(err)
 	}
 	if advanced, err := partitioner.CertifyCutover(
