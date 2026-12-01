@@ -1679,6 +1679,20 @@ func (a *ReplicatedApply) Applied() uint64 {
 	return a.machine.Applied()
 }
 
+// RequestLedgerUsage reports this replica's request-ledger residency and
+// budget at its applied index.
+func (a *ReplicatedApply) RequestLedgerUsage() (replicatedstate.RequestLedgerUsage, error) {
+	if a == nil || a.database == nil {
+		return replicatedstate.RequestLedgerUsage{}, ErrReplicatedApplyClosed
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return replicatedstate.RequestLedgerUsage{}, err
+	}
+	return a.machine.RequestLedgerUsage()
+}
+
 // BeginRangeSplitCapture installs or recovers the exact source transition log
 // in the capture target reserved at first apply activation. The database
 // lock orders this cold control operation before subsequent committed apply.

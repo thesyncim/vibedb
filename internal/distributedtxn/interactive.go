@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"unsafe"
 )
 
 // DefaultMaxBytes bounds the bytes one interactive transaction may stage in
@@ -160,6 +161,10 @@ type txnWorkspace struct {
 	index      map[string]int
 	undo       []undoEntry
 	savepoints []savepointEntry
+	// dirty holds the keys whose net entry changed since the last
+	// TakeDirty, so a caller can maintain per-key derived state without
+	// rescanning every entry.
+	dirty map[string]struct{}
 }
 
 func (ws *txnWorkspace) reset() {
@@ -185,6 +190,18 @@ func (ws *txnWorkspace) reset() {
 	}
 	clear(ws.savepoints)
 	ws.savepoints = ws.savepoints[:0]
+	if len(ws.dirty) > 256 {
+		ws.dirty = nil
+	} else {
+		clear(ws.dirty)
+	}
+}
+
+func (ws *txnWorkspace) markDirty(key []byte) {
+	if ws.dirty == nil {
+		ws.dirty = make(map[string]struct{})
+	}
+	ws.dirty[string(key)] = struct{}{}
 }
 
 func (ws *txnWorkspace) appendBytes(b []byte) arenaSpan {
@@ -256,11 +273,20 @@ func (t *InteractiveTxn) workspaceLocked() *txnWorkspace {
 	return t.ws
 }
 
+// undoEntryBytes and txnEntryBytes are what one undo record and one entry
+// cost the workspace; both count against MaxBytes with the arena.
+const (
+	undoEntryBytes = int(unsafe.Sizeof(undoEntry{}))
+	txnEntryBytes  = int(unsafe.Sizeof(txnEntry{}))
+)
+
 func (t *InteractiveTxn) roomLocked(add int) error {
 	cur := 0
 	if t.ws != nil {
-		cur = len(t.ws.arena)
+		cur = len(t.ws.arena) + len(t.ws.undo)*undoEntryBytes + len(t.ws.entries)*txnEntryBytes
 	}
+	// The change being staged may log one undo record and add one entry.
+	add += undoEntryBytes + txnEntryBytes
 	if add < 0 || int64(cur)+int64(add) > t.maxBytes {
 		return ErrTxnLimitExceeded
 	}
@@ -282,6 +308,7 @@ func (t *InteractiveTxn) findLocked(key []byte) int {
 // current state so a rollback restores it.
 func (t *InteractiveTxn) entryLocked(key []byte) int {
 	ws := t.workspaceLocked()
+	ws.markDirty(key)
 	if index, ok := ws.index[string(key)]; ok {
 		ws.undo = append(ws.undo, undoEntry{index: index, prev: ws.entries[index]})
 		return index
@@ -440,9 +467,10 @@ func (t *InteractiveTxn) Savepoint(name string) error {
 	return nil
 }
 
-// RollbackTo restores the write buffer, preimages and read tokens to the most
-// recent savepoint named name. That savepoint stays active; nested savepoints
-// created after it are discarded.
+// RollbackTo restores the write buffer and preimages to the most recent
+// savepoint named name. SERIALIZABLE read tokens taken after the savepoint are
+// kept and still validated at COMMIT. That savepoint stays active; nested
+// savepoints created after it are discarded.
 func (t *InteractiveTxn) RollbackTo(name string) error {
 	if name == "" {
 		return ErrInvalidSavepoint
@@ -467,22 +495,63 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 		return ErrSavepointNotFound
 	}
 	sp := ws.savepoints[at]
+	// A SERIALIZABLE read is not undone: the client already saw the row, so
+	// its token stays validated at COMMIT. Collect the validated reads taken
+	// after the savepoint before the write state is rolled back.
+	var kept []keptRead
+	for i := sp.undoLen; i < len(ws.undo); i++ {
+		index := ws.undo[i].index
+		if index < sp.entriesLen && ws.entries[index].validated && !ws.undo[i].prev.validated {
+			kept = append(kept, keptRead{index: index, token: ws.entries[index].token})
+		}
+	}
+	for i := sp.entriesLen; i < len(ws.entries); i++ {
+		if entry := ws.entries[i]; entry.validated {
+			kept = append(kept, keptRead{
+				index: -1, key: bytes.Clone(ws.slice(entry.key)), token: entry.token,
+			})
+		}
+	}
 	for i := len(ws.undo) - 1; i >= sp.undoLen; i-- {
 		undo := ws.undo[i]
 		if undo.index < sp.entriesLen {
 			ws.entries[undo.index] = undo.prev
+			ws.markDirty(ws.slice(undo.prev.key))
 		}
 	}
 	ws.undo = ws.undo[:sp.undoLen]
 	for i := sp.entriesLen; i < len(ws.entries); i++ {
-		delete(ws.index, string(ws.slice(ws.entries[i].key)))
+		key := ws.slice(ws.entries[i].key)
+		ws.markDirty(key)
+		delete(ws.index, string(key))
 	}
 	clear(ws.entries[sp.entriesLen:])
 	ws.entries = ws.entries[:sp.entriesLen]
 	ws.arena = ws.arena[:sp.arenaLen]
 	clear(ws.savepoints[at+1:])
 	ws.savepoints = ws.savepoints[:at+1]
+	for _, read := range kept {
+		index := read.index
+		if index < 0 {
+			// The entry was created after the savepoint, so its key went with
+			// the truncated arena; re-create it as a read-only entry. A later
+			// rollback to the same savepoint keeps it again the same way.
+			index = t.entryLocked(read.key)
+		} else {
+			ws.undo = append(ws.undo, undoEntry{index: index, prev: ws.entries[index]})
+		}
+		ws.entries[index].validated = true
+		ws.entries[index].token = read.token
+	}
 	return nil
+}
+
+// keptRead is a validated read that survives ROLLBACK TO SAVEPOINT: an entry
+// that existed at the savepoint (index), or one created after it (key).
+type keptRead struct {
+	index int
+	key   []byte
+	token Observation
 }
 
 // ReleaseSavepoint destroys the most recent savepoint named name and any
@@ -514,6 +583,56 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 	return ErrSavepointNotFound
 }
 
+// TakeDirty calls fn for every key whose net entry changed since the previous
+// TakeDirty, with its current entry (present is false when the key no longer
+// contributes to the commit), and then forgets them. entry aliases the
+// workspace and is valid only during the call.
+func (t *InteractiveTxn) TakeDirty(fn func(key []byte, entry CommitEntry, present bool) error) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state != txnActive {
+		return ErrTxnClosed
+	}
+	if t.ws == nil {
+		return nil
+	}
+	ws := t.ws
+	var first error
+	for key := range ws.dirty {
+		index, ok := ws.index[key]
+		var commit CommitEntry
+		present := false
+		if ok {
+			commit, present = ws.commitEntry(index)
+		}
+		if err := fn([]byte(key), commit, present); err != nil && first == nil {
+			first = err
+		}
+	}
+	clear(ws.dirty)
+	return first
+}
+
+// commitEntry is entry index as a CommitEntry, or false when it contributes
+// nothing to the commit (a read that is not validated).
+func (ws *txnWorkspace) commitEntry(index int) (CommitEntry, bool) {
+	entry := &ws.entries[index]
+	if entry.op == WriteOpNone && !entry.validated {
+		return CommitEntry{}, false
+	}
+	commit := CommitEntry{
+		Key: ws.slice(entry.key), Op: entry.op,
+		Validated: entry.validated && entry.op == WriteOpNone, Token: entry.token,
+	}
+	if entry.op != WriteOpNone {
+		commit.Preimage = Preimage{Found: entry.preFound, Value: ws.slice(entry.pre)}
+		if entry.op == WriteOpPut {
+			commit.Value = ws.slice(entry.value)
+		}
+	}
+	return commit, true
+}
+
 // Entries returns the transaction's net effect, one entry per key, in byte
 // order of the key. The returned slices alias the workspace and are valid
 // until Close.
@@ -529,21 +648,9 @@ func (t *InteractiveTxn) Entries() ([]CommitEntry, error) {
 	ws := t.ws
 	out := make([]CommitEntry, 0, len(ws.entries))
 	for i := range ws.entries {
-		entry := &ws.entries[i]
-		commit := CommitEntry{
-			Key: ws.slice(entry.key), Op: entry.op,
-			Validated: entry.validated && entry.op == WriteOpNone, Token: entry.token,
+		if commit, ok := ws.commitEntry(i); ok {
+			out = append(out, commit)
 		}
-		if entry.op == WriteOpNone && !entry.validated {
-			continue
-		}
-		if entry.op != WriteOpNone {
-			commit.Preimage = Preimage{Found: entry.preFound, Value: ws.slice(entry.pre)}
-			if entry.op == WriteOpPut {
-				commit.Value = ws.slice(entry.value)
-			}
-		}
-		out = append(out, commit)
 	}
 	slices.SortFunc(out, func(a, b CommitEntry) int { return bytes.Compare(a.Key, b.Key) })
 	return out, nil

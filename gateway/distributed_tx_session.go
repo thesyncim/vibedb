@@ -34,6 +34,8 @@ type DistributedTxSession struct {
 	readOnly       bool
 	isolation      distributedtxn.IsolationLevel
 	savepointNames []string
+	// limits tracks the size bounds of txn per changed key.
+	limits interactiveLimitTracker
 }
 
 // IsClean reports whether the session's transaction is active and holds no
@@ -221,11 +223,10 @@ func (s *DistributedTxSession) refuseUnvalidatedRead(text string) error {
 
 // checkLimits reports whether the transaction still fits one durable request.
 func (s *DistributedTxSession) checkLimits() error {
-	entries, err := s.txn.Entries()
-	if err != nil {
+	if err := s.committer.checkInteractiveLimits(&s.limits, s.txn); err != nil {
 		return wrapDistributedTxError(err)
 	}
-	return s.committer.CheckLimits(entries)
+	return nil
 }
 
 // ExecSQL parses and executes an INSERT, UPDATE, or DELETE statement inside the

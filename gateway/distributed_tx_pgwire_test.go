@@ -286,6 +286,21 @@ func TestDistributedPGWireReadCommittedGuardsWrittenRows(t *testing.T) {
 			t.Fatalf("value after the aborted lost update = %s, want 110", got)
 		}
 	})
+	t.Run("ConcurrentInsertOfTheSameKeyIsAUniqueViolation", func(t *testing.T) {
+		h := newDistributedPGWireTestHarness(t)
+		a := openSQLDiagnosticWireSession(t, h.server)
+		b := openSQLDiagnosticWireSession(t, h.server)
+
+		// The key is absent when a inserts it, so the statement succeeds; b
+		// inserts it first, and a's COMMIT is refused by the primary key.
+		wireRequireOK(t, a.query(t, `BEGIN`), 'T')
+		wireRequireOK(t, a.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 1), ('%s', 1)`, h.leftKey, h.rightKey)), 'T')
+		wireRequireOK(t, b.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 2)`, h.rightKey)), 'I')
+		wireRequireError(t, a.query(t, `COMMIT`), "23505", 'I')
+		if got := wireValue(t, b, h.rightKey); got != "2" || h.store.rowCount() != 1 {
+			t.Fatalf("after the refused COMMIT right=%s rows=%d", got, h.store.rowCount())
+		}
+	})
 	t.Run("StatementReadsTheLatestCommittedRow", func(t *testing.T) {
 		h := newDistributedPGWireTestHarness(t)
 		a := openSQLDiagnosticWireSession(t, h.server)
@@ -401,21 +416,29 @@ func TestDistributedPGWireSerializableValidatesReads(t *testing.T) {
 			wireRequireOK(t, a.query(t, `ROLLBACK`), 'I')
 		}
 	})
-	t.Run("SavepointRollbackRestoresReadTokens", func(t *testing.T) {
+	t.Run("SavepointRollbackKeepsReadTokens", func(t *testing.T) {
 		h := newDistributedPGWireTestHarness(t)
 		a := openSQLDiagnosticWireSession(t, h.server)
 		b := openSQLDiagnosticWireSession(t, h.server)
 		wireRequireOK(t, a.query(t, fmt.Sprintf(`INSERT INTO messages (id, n) VALUES ('%s', 1), ('%s', 1)`, h.leftKey, h.rightKey)), 'I')
 
+		// A read taken after a savepoint and rolled back past was still seen
+		// by the client, so it stays validated: a reads left, rolls back, and
+		// writes right from it; b read right and wrote left first. Committing
+		// both would be write skew.
 		wireRequireOK(t, a.query(t, `BEGIN ISOLATION LEVEL SERIALIZABLE`), 'T')
-		_ = wireValue(t, a, h.leftKey)
+		wireRequireOK(t, b.query(t, `BEGIN ISOLATION LEVEL SERIALIZABLE`), 'T')
 		wireRequireOK(t, a.query(t, `SAVEPOINT s`), 'T')
-		_ = wireValue(t, a, h.rightKey)
-		wireRequireOK(t, a.query(t, fmt.Sprintf(`UPDATE messages SET n = 5 WHERE id = '%s'`, h.leftKey2)), 'T')
+		_ = wireValue(t, a, h.leftKey)
 		wireRequireOK(t, a.query(t, `ROLLBACK TO SAVEPOINT s`), 'T')
-		// right's read was rolled back: its change no longer fails the COMMIT.
-		wireRequireOK(t, b.query(t, fmt.Sprintf(`UPDATE messages SET n = 2 WHERE id = '%s'`, h.rightKey)), 'I')
-		wireRequireOK(t, a.query(t, `COMMIT`), 'I')
+		_ = wireValue(t, b, h.rightKey)
+		wireRequireOK(t, b.query(t, fmt.Sprintf(`UPDATE messages SET n = 7 WHERE id = '%s'`, h.leftKey)), 'T')
+		wireRequireOK(t, a.query(t, fmt.Sprintf(`UPDATE messages SET n = 8 WHERE id = '%s'`, h.rightKey)), 'T')
+		wireRequireOK(t, b.query(t, `COMMIT`), 'I')
+		wireRequireError(t, a.query(t, `COMMIT`), "40001", 'I')
+		if wireValue(t, b, h.leftKey) != "7" || wireValue(t, b, h.rightKey) != "1" {
+			t.Fatal("a's write committed after b changed the row a read")
+		}
 
 		wireRequireOK(t, a.query(t, `BEGIN ISOLATION LEVEL SERIALIZABLE`), 'T')
 		_ = wireValue(t, a, h.leftKey)

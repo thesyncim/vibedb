@@ -117,22 +117,24 @@ lane).
 `BEGIN`…`COMMIT` on the cluster's PostgreSQL endpoint keeps a workspace in
 the gateway session ([`internal/distributedtxn/interactive.go`](../../internal/distributedtxn/interactive.go)):
 the buffered writes, the preimage each written row was observed with, the
-read tokens a `SERIALIZABLE` block validates, and savepoints over all three.
-Nothing reaches a shard before `COMMIT`.
+read tokens a `SERIALIZABLE` block validates, and savepoints. Nothing reaches
+a shard before `COMMIT`.
 
 - **Reads:** Each statement reads the latest committed row: a linearizable
   leader point read for an exact primary-key lookup, a strong scan of every
   shard otherwise, merged with the block's own buffered writes. A read that
   meets another request's in-flight intent retries briefly and then fails
-  with `40001`; intents cover whole virtual buckets, and a scan is refused
-  while any intent is active on its group, so this can report a conflict on
-  a row nobody is writing.
+  with `40001` (`TestInteractiveCommitRF3AbandonedCoordinatorIsFinishedByAnotherGateway`);
+  intents cover whole virtual buckets, and a scan is refused while any
+  intent is active on its group, so this can report a conflict on a row
+  nobody is writing.
 - **Read tokens:** A token is absent, or the row's length and SHA-256.
   `READ COMMITTED` keeps the last observation of a row, frozen once the
   block writes it; `SERIALIZABLE` keeps the first observation of every row
   read by primary key, and a later read that observes a different value
-  fails at once with `40001`. Savepoint rollback restores tokens with the
-  write buffer.
+  fails at once with `40001`. `ROLLBACK TO SAVEPOINT` undoes writes only: a
+  token taken after the savepoint is kept and validated at `COMMIT`, since
+  the client already saw that row, and it counts toward the size limit.
 - **Lowering at `COMMIT`:** Every key is re-routed at the `COMMIT`-time
   catalog, not at the group a statement saw. A written row becomes
   `PutDigestEqual`/`DeleteDigestEqual` on its preimage, or `PutAbsent` when
@@ -144,9 +146,13 @@ Nothing reaches a shard before `COMMIT`.
   `PutDigestEqual` for an entry that moves between rows), the same mutation
   kinds the autocommit lowering uses. The targets, one per group, are
   ordered canonically and committed through the same fused Create and runner
-  as a write program (`DurableSQLRequestExecutor.ExecuteTargets`); a
-  single-group block takes the same coordinated path. A failed compare is a
-  rejected vote and the request aborts.
+  as a write program; a single-group block takes the same coordinated path.
+  A failed compare is a rejected vote and the request aborts with `40001`. A
+  `PutAbsent` of a present key (`ResultKeyExists`) or a unique-index entry
+  another row owns (`ResultUniqueIndexViolation`) is a data refusal the
+  shard reports to the gateway driving the request, which answers `23505`;
+  a `COMMIT` finished by another gateway's recovery learns only that it
+  aborted and answers `40001`.
 - **Isolation:** `READ COMMITTED` guards only written rows, so a lost update
   aborts but write skew commits. `SERIALIZABLE` also validates every primary
   key read, read-only blocks included (they submit a check-only request);
@@ -154,24 +160,50 @@ Nothing reaches a shard before `COMMIT`.
   protection. Validation runs at commit, not against a snapshot: a block
   that later aborts may have seen rows that were never committed together.
   `REPEATABLE READ` is refused until shards carry commit timestamps.
-- **Size:** Each statement re-lowers the block without I/O and fails with
-  `54000` (leaving the block failed) once a relation in one group would hold
-  more than `replicatedstate.MaxDistinctMutations` (64) distinct keys,
-  counting written rows, validated reads, and index entries, or once a wave
-  of the request would exceed 16 MiB. `COMMIT` checks again.
-- **Issuer lanes:** Each gateway process opens a small pool of request-ledger
-  issuer lanes (8), lazily, each under a fresh random installation identity
-  with a catalog grant and no disk state. A `COMMIT` holds a lane only across
-  its ledger Create, which admits the lane's next sequence. An ambiguous
-  Create is retried under the same key; if it stays unknown the `COMMIT`
-  reports `40003` and the lane is abandoned, and the pool opens a fresh lane
-  in its slot. An abandoned or retired lane leaves its catalog grant and its
-  ledger high-water row behind; nothing reclaims them.
+- **Size:** A statement fails with `54000` (leaving the block failed) once a
+  relation in one group would hold more than
+  `replicatedstate.MaxDistinctMutations` (64) distinct keys, counting written
+  rows, validated reads, and index entries, or once a wave of the request
+  would exceed 16 MiB. The session keeps upper bounds of the lowered request
+  per changed key ([`gateway/interactive_limits.go`](../../gateway/interactive_limits.go)),
+  so a statement costs its own keys; only when a bound reaches its limit, or
+  the bytes pass 8 MiB, does it run the exact lowering, so it refuses exactly
+  what `COMMIT` would. `COMMIT` lowers exactly again. The workspace (64 MiB)
+  counts its undo log.
+- **Issuer lanes:** A gateway commits on eight request-ledger issuer lanes
+  under its internal authority. Their installation identities and request
+  secrets are written to the gateway's local state
+  (`<catalog-session-journal>.interactive-lanes`) before any grant is
+  opened, so a restart or a failed open reopens the same lanes and opens no
+  new grant. A lane reads its next sequence from its ledger high-water row
+  when it opens and whenever an ambiguous Create left the sequence unknown;
+  request IDs are a keyed hash of the sequence, so the lane can rebuild the
+  key of any request it admitted. A `COMMIT` holds a lane only across its
+  Create.
+- **Reclamation:** Every sixteen admissions, and when the ledger refuses a
+  Create for capacity, a lane runs a bounded pass with the lane held
+  ([`ReclaimIssuerLane`](../../gateway/replicated_request_issuer_reclaim.go)):
+  for each sequence past its high-water it acknowledges a terminal nobody
+  acknowledged (the terminal row carries the raw ACK capability), finishes
+  a collection an interrupted ACK left, and advances the high-water, which
+  deletes the sequence row and the ACK tombstone. Once a lane has advanced,
+  an interactive `COMMIT` leaves no ledger rows, including after a lost ACK
+  or an unknown outcome that recovery finished
+  (`TestInteractiveCommitRF3LaneReclaimLeavesNoResidue`). A request that
+  never reaches its terminal holds its lane's high-water until recovery
+  finishes it. The direct autocommit pool writes no per-request ledger rows; the
+  coordinated autocommit lane leaves an issuer-sequence row and an ACK
+  tombstone per request, which nothing advances.
 - **Outcome:** `COMMIT` succeeds only when the ledger terminal says
   committed. A gateway that stops after the Create leaves an ordinary open
-  request, which any gateway's recovery driver finishes. The gateway
-  acknowledges the terminal after `COMMIT`; a gateway that stops before that
-  leaves the terminal record unacknowledged in the ledger.
+  request, which any gateway's recovery driver finishes. An ambiguous Create
+  is retried under the same key; once any attempt was ambiguous, only an
+  admitted head or a terminal is definite, so a later capacity or refusal
+  answer reports `40003`. A Create refused before any proposal, or refused
+  by the ledger with no head written and no earlier ambiguity, reports
+  `57P03` (nothing was written). The ACK after the terminal runs detached
+  from the statement under its own 2-second bound and its failure is
+  harmless: the next reclamation pass acknowledges the terminal.
 
 ## Limitations
 
@@ -190,13 +222,13 @@ Nothing reaches a shard before `COMMIT`.
   (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"payload_mismatch"|"route_mismatch"}`)
   with its intents held; no abort path exists for it.
 - Interactive transactions have in-process tests on real RF3 owners
-  (two gateways, coordinator abandonment) and a fault-free process test
-  (`TestPGXClusterEndpoint`), but no process-level fault test.
+  (two gateways, coordinator abandonment, lane reclamation) and a fault-free
+  process test (`TestPGXClusterEndpoint`), but no process-level fault test.
 
 ## Source map
 
 - Codecs & apply: [internal/distributedtxn/replicated_codec.go](../../internal/distributedtxn/replicated_codec.go), [internal/replicatedstate/transaction_apply.go](../../internal/replicatedstate/transaction_apply.go)
-- Interactive transactions: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [gateway/distributed_tx_session.go](../../gateway/distributed_tx_session.go), [gateway/interactive_commit.go](../../gateway/interactive_commit.go), [gateway/replicated_participant_store.go](../../gateway/replicated_participant_store.go)
+- Interactive transactions: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [gateway/distributed_tx_session.go](../../gateway/distributed_tx_session.go), [gateway/interactive_commit.go](../../gateway/interactive_commit.go), [gateway/interactive_commit_lanes.go](../../gateway/interactive_commit_lanes.go), [gateway/interactive_limits.go](../../gateway/interactive_limits.go), [gateway/replicated_request_issuer_reclaim.go](../../gateway/replicated_request_issuer_reclaim.go), [gateway/replicated_participant_store.go](../../gateway/replicated_participant_store.go)
 - Runner & recovery: [gateway/replicated_request_transaction_runner.go](../../gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](../../gateway/replicated_transaction_recovery.go), [replicated_request_recovery.go](../../gateway/replicated_request_recovery.go)
 - Process tests: [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml), [`owner_rf3_multigroup_transaction_test.go`](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go)
 - Interactive tests: [`interactive_commit_rf3_test.go`](../../internal/raftservice/interactive_commit_rf3_test.go) (real RF3 owners and ledger), [`distributed_tx_pgwire_test.go`](../../gateway/distributed_tx_pgwire_test.go), [`interactive_index_test.go`](../../gateway/interactive_index_test.go)

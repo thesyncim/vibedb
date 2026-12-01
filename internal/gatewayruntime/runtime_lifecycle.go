@@ -2,13 +2,11 @@ package gatewayruntime
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -172,9 +170,11 @@ func (runtime *Runtime) runServe() {
 
 // openInteractiveCommitter builds the commit side of the PostgreSQL
 // endpoint's interactive transactions on the same durable request service the
-// autocommit path uses. It keeps no local state: each COMMIT is one request on
-// the replicated request ledger, and a lane opened here is a fresh issuer
-// identity for this process incarnation only.
+// autocommit path uses. Each COMMIT is one request on the replicated request
+// ledger. The only local state is the persisted identity of its issuer lanes,
+// which the gateway owns under its internal authority like the direct
+// autocommit pool: a restart reopens the same lanes and reads each lane's
+// next sequence from the ledger.
 func (runtime *Runtime) openInteractiveCommitter() (*gateway.InteractiveCommitter, error) {
 	service, ok := runtime.durable.(*replicatedDurableRequestService)
 	if !ok || service == nil || service.executor == nil || service.issuers == nil {
@@ -196,24 +196,24 @@ func (runtime *Runtime) openInteractiveCommitter() (*gateway.InteractiveCommitte
 	if err != nil {
 		return nil, err
 	}
-	return gateway.NewInteractiveCommitter(gateway.InteractiveCommitterOptions{
+	if runtime.config.CatalogSessionJournal == "" {
+		return nil, fmt.Errorf("gatewayruntime: interactive transactions require a catalog session journal")
+	}
+	lanes, err := openInteractiveLaneStore(runtime.config.CatalogSessionJournal+".interactive-lanes",
+		authority, gateway.DefaultInteractiveCommitLanes)
+	if err != nil {
+		return nil, fmt.Errorf("gatewayruntime: open interactive commit lanes: %w", err)
+	}
+	committer, err := gateway.NewInteractiveCommitter(gateway.InteractiveCommitterOptions{
 		Requests: service.executor, Reader: reader, Tenant: tenant[:],
-		OpenLane: func(ctx context.Context) (gateway.InteractiveCommitLaneIdentity, error) {
-			var installation replication.ID128
-			if _, err := rand.Read(installation[:]); err != nil {
-				return gateway.InteractiveCommitLaneIdentity{}, err
-			}
-			grant, err := service.issuers.OpenIssuerLane(ctx, authority,
-				gateway.ReplicatedIssuerOpen{Installation: installation, Epoch: 1})
-			if err != nil {
-				return gateway.InteractiveCommitLaneIdentity{}, err
-			}
-			return gateway.InteractiveCommitLaneIdentity{
-				Scope: grant.Scope, TenantDigest: grant.TenantDigest, Principal: grant.Principal,
-				IssuerEpoch: grant.Epoch, IssuerLane: grant.Lane,
-			}, nil
-		},
+		OpenLane: lanes.opener(service.issuers), Lanes: gateway.DefaultInteractiveCommitLanes,
 	})
+	if err != nil {
+		_ = lanes.Close()
+		return nil, err
+	}
+	runtime.interactive, runtime.interactiveLanes = committer, lanes
+	return committer, nil
 }
 
 func gatewayClientTLSLimits(config Config) gateway.ClientTLSLimits {
@@ -266,6 +266,12 @@ func (runtime *Runtime) waitOptionalServices() {
 	}
 	if runtime.observabilityHTTP != nil {
 		runtime.setDrainError(stopGatewayObservabilityHTTP(runtime.observabilityHTTP, runtime.observabilityDone))
+	}
+	if runtime.interactive != nil {
+		runtime.interactive.Close()
+	}
+	if runtime.interactiveLanes != nil {
+		runtime.setDrainError(runtime.interactiveLanes.Close())
 	}
 	if runtime.pgWriter != nil {
 		runtime.setDrainError(runtime.pgWriter.Close())

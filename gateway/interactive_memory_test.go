@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -13,11 +12,10 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
-	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 // memoryInteractiveStore is an in-memory stand-in for the RF3 groups behind
@@ -130,12 +128,19 @@ func (store *memoryInteractiveStore) apply(_ context.Context, targets []Replicat
 				key := memoryRowKey(string(target.Route.Distribution), batch.Relation, mutation.Key)
 				current, found := store.rows[key]
 				ok := true
+				// The refusal code the shard reports for a failed mutation:
+				// a present key under PutAbsent and a unique-index entry
+				// another row owns are data refusals; a failed compare is a
+				// concurrency conflict.
+				code := replicatedstate.ResultIndexConflict
 				switch mutation.Kind {
 				case replication.MutationPutAbsent:
 					ok = !found
+					code = replicatedstate.ResultKeyExists
 					writes = append(writes, write{key: key, value: mutation.Value})
 				case replication.MutationPutAbsentOrEqual:
 					ok = !found || bytes.Equal(current, mutation.Value)
+					code = replicatedstate.ResultUniqueIndexViolation
 					writes = append(writes, write{key: key, value: mutation.Value})
 				case replication.MutationPutDigestEqual:
 					ok = memoryCompareMatches(current, found, mutation)
@@ -152,7 +157,7 @@ func (store *memoryInteractiveStore) apply(_ context.Context, targets []Replicat
 				}
 				if !ok {
 					store.aborts.Add(1)
-					return errors.Join(driver.ErrTransactionConflict, distributedtxn.ErrWriteConflict, ErrDurableSQLAborted)
+					return durableSQLAborted(code)
 				}
 			}
 		}

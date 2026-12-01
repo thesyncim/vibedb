@@ -102,23 +102,29 @@ SELECT pg_stat_statements_reset();
     `ORDER BY`/`LIMIT` on a mutation, and `EXPLAIN ANALYZE` are refused with
     `0A000` and the block is failed (`25P02`) until `ROLLBACK`; nothing in a
     block ever commits on its own. Global indexes are maintained at `COMMIT`;
-    a unique-index collision with a committed row aborts `COMMIT` with
-    `40001`, and two rows of one block claiming one unique entry fail the
-    statement with `23505`.
+    two rows of one block claiming one unique entry fail the statement with
+    `23505`.
   - *Size:* one block holds at most 64 distinct keys per table (or index
     relation) per shard group (`replicatedstate.MaxDistinctMutations`),
     counting written rows, `SERIALIZABLE`-validated reads, and global-index
     entries, and every wave of its request must fit 16 MiB. The statement
     that would exceed either fails with `54000` and the block is failed.
-  - *`COMMIT` outcomes:* `40001` when a guarded or validated row changed, a
-    unique index collided, or the request expired before executing (nothing
-    applied; retry the block); `53000` when the request ledger is full
-    (nothing admitted); `40003` when the gateway could not learn the outcome,
-    for example a lost reply: the request still reaches its terminal through
-    any gateway's recovery, so verify by reading before retrying. A read
-    inside a block that meets another request's in-flight commit retries
-    briefly, then fails with `40001`; a commit's intents cover whole virtual
-    buckets, so this can name a row nobody is writing.
+  - *`COMMIT` outcomes:* `23505` when a row the block inserts already exists
+    or a unique-index entry it writes is owned by another row, whether that
+    row was committed before the block or by a concurrent transaction that
+    committed first; the shard reports this only to the gateway that drives
+    the request, so a `COMMIT` whose request another gateway's recovery
+    finished reports `40001` instead. `40001` when a guarded or validated row
+    changed or the request expired before executing (nothing applied; retry
+    the block). `53000` when the request ledger is full and `57P03` when the
+    ledger did not admit the request for another reason (unavailable, or it
+    refused the Create): nothing was admitted. `40003` when the gateway could
+    not learn the outcome, for example a lost reply, or a retried Create whose
+    first attempt was ambiguous: the request still reaches its terminal
+    through any gateway's recovery, so verify by reading before retrying. A
+    read inside a block that meets another request's in-flight commit
+    retries briefly, then fails with `40001`; a commit's intents cover whole
+    virtual buckets, so this can name a row nobody is writing.
   `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY SHARE` (with or without
   `NOWAIT`/`SKIP LOCKED`) is `0A000`, standalone and inside a block: the
   cluster takes no row locks. `COPY ... FROM STDIN` is one atomic

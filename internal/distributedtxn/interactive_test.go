@@ -136,7 +136,7 @@ func TestInteractiveTxnSerializableValidatesFirstObservation(t *testing.T) {
 	}
 }
 
-func TestInteractiveTxnSavepointRestoresTokensAndWrites(t *testing.T) {
+func TestInteractiveTxnSavepointRestoresWritesAndKeepsReads(t *testing.T) {
 	ctx := context.Background()
 	txn, reader := newTestTxn(t, IsolationSerializable, map[string]string{"a": "1", "b": "2", "c": "3"})
 	if _, _, err := txn.Read(ctx, []byte("a")); err != nil {
@@ -175,7 +175,7 @@ func TestInteractiveTxnSavepointRestoresTokensAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, _ := txn.Entries()
-	if len(entries) != 2 {
+	if len(entries) != 3 {
 		t.Fatalf("entries after rollback=%+v", entries)
 	}
 	a, _ := entryFor(t, txn, "a")
@@ -186,14 +186,22 @@ func TestInteractiveTxnSavepointRestoresTokensAndWrites(t *testing.T) {
 	if b.Op != WriteOpPut || string(b.Value) != "20" || string(b.Preimage.Value) != "2" {
 		t.Fatalf("b after rollback=%+v", b)
 	}
-	if _, ok := entryFor(t, txn, "c"); ok {
-		t.Fatal("c's read token survived the rollback that removed it")
+	// c was read after s1: the client saw it, so the rollback keeps its token.
+	c, ok = entryFor(t, txn, "c")
+	if !ok || c.Op != WriteOpNone || !c.Validated || c.Token != Observe([]byte("3"), true) {
+		t.Fatalf("c after rollback to s1=%+v ok=%v", c, ok)
 	}
-	// The restored state is what the transaction now validates: a re-read of
-	// c is a fresh first observation.
+	// A second rollback to the same savepoint keeps it again.
+	if err := txn.RollbackTo("s1"); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok = entryFor(t, txn, "c"); !ok || !c.Validated || c.Token != Observe([]byte("3"), true) {
+		t.Fatalf("c after a second rollback to s1=%+v ok=%v", c, ok)
+	}
+	// The kept token is still checked: a changed re-read fails.
 	reader.rows["c"] = "30"
-	if _, _, err := txn.Read(ctx, []byte("c")); err != nil {
-		t.Fatalf("re-read of a rolled-back read=%v", err)
+	if _, _, err := txn.Read(ctx, []byte("c")); !errors.Is(err, ErrSerializationFailure) {
+		t.Fatalf("re-read of a kept read after the row changed=%v", err)
 	}
 	if err := txn.RollbackTo("s2"); !errors.Is(err, ErrSavepointNotFound) {
 		t.Fatalf("nested savepoint survived its parent's rollback: %v", err)
@@ -233,8 +241,10 @@ func TestInteractiveTxnReadCommittedRollbackRestoresPreimage(t *testing.T) {
 
 func TestInteractiveTxnByteBound(t *testing.T) {
 	ctx := context.Background()
+	// One write costs its bytes plus one entry and one undo record.
+	perWrite := 11 + txnEntryBytes + undoEntryBytes
 	txn, err := NewInteractiveTxn(InteractiveConfig{
-		Reader: &mapReader{}, Isolation: IsolationReadCommitted, MaxBytes: 16,
+		Reader: &mapReader{}, Isolation: IsolationReadCommitted, MaxBytes: int64(perWrite + 16),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -245,6 +255,32 @@ func TestInteractiveTxnByteBound(t *testing.T) {
 	}
 	if err := txn.Put(ctx, []byte("j"), []byte("0123456789"), Preimage{}); !errors.Is(err, ErrTxnLimitExceeded) {
 		t.Fatalf("over-bound write error=%v", err)
+	}
+
+	// The undo log counts too: rewriting one key under a savepoint grows only
+	// the undo log, and that growth reaches the bound.
+	undo, err := NewInteractiveTxn(InteractiveConfig{
+		Reader: &mapReader{}, Isolation: IsolationReadCommitted,
+		MaxBytes: int64(2 + 2*txnEntryBytes + 8*undoEntryBytes),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer undo.Close()
+	if err := undo.Savepoint("s"); err != nil {
+		t.Fatal(err)
+	}
+	var rewrites int
+	for ; rewrites < 64; rewrites++ {
+		if err := undo.Put(ctx, []byte("k"), []byte("v"), Preimage{}); err != nil {
+			if !errors.Is(err, ErrTxnLimitExceeded) {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if rewrites == 0 || rewrites == 64 {
+		t.Fatalf("rewrites of one key before the bound = %d, want the undo log to reach it", rewrites)
 	}
 }
 

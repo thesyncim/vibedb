@@ -69,12 +69,26 @@ func TestInteractiveCommitMaintainsGlobalIndexes(t *testing.T) {
 	wireRequireOK(t, client.query(t, `COMMIT`), 'I')
 	requireIndexMatchesBase(t, h, map[string]string{"a@x": a, "c@x": b})
 
-	// A unique collision with a committed entry aborts the whole request.
+	// A unique collision with a committed entry aborts the whole request and
+	// reports the violated constraint, not a serialization failure.
 	c := cluster.findKeysOnShard("left", "acct-new-", 1)[0]
 	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
 	wireRequireOK(t, client.query(t, fmt.Sprintf(
 		`INSERT INTO accounts (id, tier, email, n) VALUES ('%s', 'gold', 'a@x', 3)`, c)), 'T')
-	wireRequireError(t, client.query(t, `COMMIT`), "40001", 'I')
+	wireRequireError(t, client.query(t, `COMMIT`), "23505", 'I')
+	requireIndexMatchesBase(t, h, map[string]string{"a@x": a, "c@x": b})
+
+	// The same when the entry is taken by a concurrent transaction that
+	// commits first.
+	other := openSQLDiagnosticWireSession(t, h.server)
+	racer := cluster.findKeysOnShard("right", "acct-race-", 1)[0]
+	wireRequireOK(t, client.query(t, `BEGIN`), 'T')
+	wireRequireOK(t, client.query(t, fmt.Sprintf(
+		`INSERT INTO accounts (id, tier, email, n) VALUES ('%s', 'gold', 'r@x', 3)`, c)), 'T')
+	wireRequireOK(t, other.query(t, fmt.Sprintf(
+		`INSERT INTO accounts (id, tier, email, n) VALUES ('%s', 'gold', 'r@x', 9)`, racer)), 'I')
+	wireRequireError(t, client.query(t, `COMMIT`), "23505", 'I')
+	wireRequireOK(t, other.query(t, fmt.Sprintf(`DELETE FROM accounts WHERE id = '%s'`, racer)), 'I')
 	requireIndexMatchesBase(t, h, map[string]string{"a@x": a, "c@x": b})
 
 	// Moving an entry between rows inside one transaction nets to one

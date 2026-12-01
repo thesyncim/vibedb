@@ -3,55 +3,26 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/requestledger"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// DefaultInteractiveCommitLanes is the number of request-ledger issuer lanes
-// one gateway process opens for interactive COMMITs. A lane is held only
-// across one ledger Create, so this bounds concurrent admissions, not
-// concurrent transactions.
-const DefaultInteractiveCommitLanes = 8
-
 const (
 	interactiveCommitDigestDomain = "vibedb/interactive-commit/request/1\x00"
-	// interactiveCommitBeginAttempts bounds how often COMMIT retries an
-	// ambiguous ledger Create under the same request key before it reports an
-	// unknown outcome and abandons the lane.
-	interactiveCommitBeginAttempts = 4
-	interactiveCommitBeginBackoff  = 25 * time.Millisecond
 	// interactiveCommitClass selects the profile whose deadline bounds one
 	// COMMIT, the same class the autocommit PostgreSQL path uses.
 	interactiveCommitClass = ClassBatch
 )
-
-// InteractiveCommitLaneIdentity is one opened request-ledger issuer lane. Its
-// sequence counter starts at one and lives only in this process.
-type InteractiveCommitLaneIdentity struct {
-	Scope        requestledger.ScopeKind
-	TenantDigest requestledger.Digest
-	Principal    requestledger.PrincipalID
-	IssuerEpoch  uint64
-	IssuerLane   requestledger.IssuerLane
-}
-
-// InteractiveCommitLaneOpener opens one fresh issuer lane, normally under a
-// new random installation identity. It is called lazily, the first time a
-// lane slot is used and again after a lane is abandoned.
-type InteractiveCommitLaneOpener func(ctx context.Context) (InteractiveCommitLaneIdentity, error)
 
 // InteractiveCommitterOptions configures the commit side of interactive
 // transactions on an RF3 cluster.
@@ -115,83 +86,6 @@ func (c *InteractiveCommitter) profile() Profile {
 	return c.planner.profiles[interactiveCommitClass]
 }
 
-// interactiveCommitLane is one issuer lane and its next unused sequence.
-type interactiveCommitLane struct {
-	identity InteractiveCommitLaneIdentity
-	next     uint64
-}
-
-// interactiveCommitLanes is a fixed pool of lane slots. A slot is either idle
-// (holding an opened lane), free (no lane opened yet, or its lane was
-// abandoned), or held by one COMMIT across its ledger Create.
-type interactiveCommitLanes struct {
-	open  InteractiveCommitLaneOpener
-	idle  chan *interactiveCommitLane
-	slots chan struct{}
-}
-
-func newInteractiveCommitLanes(count int, open InteractiveCommitLaneOpener) *interactiveCommitLanes {
-	lanes := &interactiveCommitLanes{
-		open: open, idle: make(chan *interactiveCommitLane, count), slots: make(chan struct{}, count),
-	}
-	for range count {
-		lanes.slots <- struct{}{}
-	}
-	return lanes
-}
-
-func (lanes *interactiveCommitLanes) acquire(ctx context.Context) (*interactiveCommitLane, error) {
-	select {
-	case lane := <-lanes.idle:
-		return lane, nil
-	default:
-	}
-	select {
-	case lane := <-lanes.idle:
-		return lane, nil
-	case <-lanes.slots:
-		identity, err := lanes.open(ctx)
-		if err != nil {
-			lanes.slots <- struct{}{}
-			return nil, fmt.Errorf("gateway: open interactive commit issuer lane: %w", err)
-		}
-		return &interactiveCommitLane{identity: identity, next: 1}, nil
-	case <-ctx.Done():
-		return nil, context.Cause(ctx)
-	}
-}
-
-// release returns a lane whose sequence is definitely known: consumed when
-// admitted, unchanged when the Create was definitely refused.
-func (lanes *interactiveCommitLanes) release(lane *interactiveCommitLane, admitted bool) {
-	if admitted {
-		lane.next++
-	}
-	lanes.idle <- lane
-}
-
-// abandon drops a lane whose last Create has an unknown outcome. The slot
-// opens a fresh lane on its next use; nothing ever issues on the old lane
-// again, so its sequence can never be reused.
-func (lanes *interactiveCommitLanes) abandon(*interactiveCommitLane) {
-	lanes.slots <- struct{}{}
-}
-
-func (lane *interactiveCommitLane) key() (requestledger.RequestKey, error) {
-	key := requestledger.RequestKey{
-		Scope: lane.identity.Scope, Principal: lane.identity.Principal,
-		TenantDigest: lane.identity.TenantDigest, IssuerEpoch: lane.identity.IssuerEpoch,
-		IssuerSequence: lane.next, IssuerLane: lane.identity.IssuerLane,
-	}
-	if _, err := rand.Read(key.Request[:]); err != nil {
-		return requestledger.RequestKey{}, err
-	}
-	if !key.Valid() {
-		return requestledger.RequestKey{}, ErrDurableSQLRequest
-	}
-	return key, nil
-}
-
 // interactiveLimitError reports an interactive transaction that no longer fits
 // one durable request. PostgreSQL clients see SQLSTATE 54000.
 func interactiveLimitError(err error) error {
@@ -228,8 +122,9 @@ func (c *InteractiveCommitter) CheckLimits(entries []distributedtxn.CommitEntry)
 
 // Commit lowers entries at the COMMIT-time catalog and commits them as one
 // durable request. It returns nil only when the ledger terminal says
-// committed. A durable abort, including a changed guarded or validated row
-// and a unique-index collision, is a serialization failure (SQLSTATE 40001);
+// committed. A durable abort on a changed guarded or validated row is a
+// serialization failure (SQLSTATE 40001); a duplicate key or a unique-index
+// entry another row owns is a unique violation (SQLSTATE 23505);
 // an outcome the gateway could not settle is durable.ErrCommitOutcomeUnknown
 // (SQLSTATE 40003).
 func (c *InteractiveCommitter) Commit(ctx context.Context, entries []distributedtxn.CommitEntry) error {
@@ -275,7 +170,43 @@ func (c *InteractiveCommitter) applyInMemory(
 		}
 		return err
 	}
-	return c.apply(ctx, targets)
+	if err := c.apply(ctx, targets); err != nil {
+		if errors.Is(err, ErrDurableSQLAborted) {
+			return interactiveCommitAbort(err, snapshot, entries)
+		}
+		return err
+	}
+	return nil
+}
+
+// interactiveCommitAbort maps a durable abort of an interactive COMMIT to its
+// client error. A data refusal the shard reported while this invocation drove
+// the request (a present primary key under PutAbsent, a unique-index entry
+// another row owns, NOT NULL, type) is that constraint's SQLSTATE; any other
+// abort, a failed digest compare of a written or validated row, is a
+// serialization failure.
+func interactiveCommitAbort(err error, snapshot *Snapshot, entries []distributedtxn.CommitEntry) error {
+	if refusal := replicatedDataRefusal(err, snapshot, interactiveWrittenTable(entries)); refusal != nil {
+		return refusal
+	}
+	return errors.Join(driver.ErrTransactionConflict, distributedtxn.ErrWriteConflict, err)
+}
+
+// interactiveWrittenTable is the one table entries write, or "" when they
+// write none or several.
+func interactiveWrittenTable(entries []distributedtxn.CommitEntry) string {
+	table := ""
+	for index := range entries {
+		if entries[index].Op == distributedtxn.WriteOpNone {
+			continue
+		}
+		name, _, ok := decodeInteractiveKey(entries[index].Key)
+		if !ok || table != "" && name != table {
+			return ""
+		}
+		table = name
+	}
+	return table
 }
 
 func (c *InteractiveCommitter) commitOnce(
@@ -297,61 +228,113 @@ func (c *InteractiveCommitter) commitOnce(
 		}
 		return false, err
 	}
+	digest := interactiveCommitRequestDigest(targets)
 	lane, err := c.lanes.acquire(ctx)
 	if err != nil {
 		return false, err
 	}
-	requestKey, err := lane.key()
-	if err != nil {
-		c.lanes.release(lane, false)
-		return false, err
+	var (
+		key     DurableRequestLedgerKey
+		request DurableRequest
+		begin   DurableRequestBeginResult
+	)
+	for attempt := 0; ; attempt++ {
+		if err := c.prepareLane(ctx, lane); err != nil {
+			c.releaseLane(lane, false)
+			return false, interactiveNotAdmitted(err)
+		}
+		key, err = NewDurableRequestLedgerKey(lane.keyFor(lane.next), digest)
+		if err == nil {
+			request, err = executor.targetsRequest(key, c.tenant, lease.generation, targets)
+		}
+		if err != nil {
+			c.releaseLane(lane, false)
+			// A catalog generation that moved past the ledger topology is the
+			// only retryable pre-admission refusal; it is re-lowered at the
+			// new one.
+			if errors.Is(err, errDurableTargetsGeneration) {
+				return true, err
+			}
+			return false, interactiveNotAdmitted(err)
+		}
+		var settlement durableBeginSettlement
+		begin, settlement, err = beginDurableTargets(ctx, executor.requests.Begin, request)
+		switch settlement {
+		case durableBeginAdmitted:
+			lane.next++
+			lane.sinceReclaim++
+		case durableBeginExpired:
+			// Settled as not executed; the sequence was admitted.
+			lane.next++
+			lane.sinceReclaim++
+			c.releaseLane(lane, false)
+			return false, err
+		case durableBeginCapacity:
+			// Nothing was admitted. Reclaiming the lane's own residue is the
+			// part of the ledger's budget this gateway can return.
+			c.releaseLane(lane, true)
+			return false, err
+		case durableBeginRefused:
+			// The sequence was not the lane's next one; re-read the lane and
+			// try its actual next sequence.
+			lane.known = false
+			if attempt+1 < interactiveCommitSequenceAttempts {
+				continue
+			}
+			c.releaseLane(lane, false)
+			return false, interactiveNotAdmitted(err)
+		case durableBeginNotProposed:
+			c.releaseLane(lane, false)
+			return false, interactiveNotAdmitted(err)
+		default:
+			// The Create may still apply: the next use of this lane reads
+			// the lane's actual next sequence from the ledger.
+			lane.known = false
+			c.releaseLane(lane, false)
+			return false, errors.Join(durable.ErrCommitOutcomeUnknown, err)
+		}
+		break
 	}
-	key, err := NewDurableRequestLedgerKey(requestKey, interactiveCommitRequestDigest(targets))
-	if err != nil {
-		c.lanes.release(lane, false)
-		return false, err
-	}
-	request, err := executor.targetsRequest(key, c.tenant, lease.generation, targets)
-	if err != nil {
-		c.lanes.release(lane, false)
-		// A catalog generation that moved past the ledger topology is the only
-		// retryable pre-admission refusal; it is re-lowered at the new one.
-		return errors.Is(err, errDurableTargetsGeneration), err
-	}
-	begin, err := executor.beginTargets(ctx, request)
-	switch {
-	case err == nil:
-		c.lanes.release(lane, true)
-	case errors.Is(err, ErrDurableSQLAdmissionBackpressure):
-		// The ledger proved no head exists for this key; the sequence is free.
-		c.lanes.release(lane, false)
-		return false, err
-	case errors.Is(err, ErrDurableSQLExpired):
-		// Settled as not executed; the sequence was admitted.
-		c.lanes.release(lane, true)
-		return false, err
-	default:
-		c.lanes.abandon(lane)
-		return false, errors.Join(durable.ErrCommitOutcomeUnknown, err)
-	}
+	c.releaseLane(lane, false)
 	if begin.Created {
 		executor.observeMutationPressure(lease.snapshot, targets)
 	}
 	result, err := executor.finishTargets(ctx, request, begin)
 	switch {
 	case err == nil:
-		_, _ = executor.Acknowledge(context.WithoutCancel(ctx), key, result.TerminalRevision,
-			result.ResultDigest, result.AckToken)
+		c.acknowledge(ctx, key, result)
 		return false, nil
 	case errors.Is(err, ErrDurableSQLAborted):
-		_, _ = executor.Acknowledge(context.WithoutCancel(ctx), key, result.TerminalRevision,
-			result.ResultDigest, result.AckToken)
-		return false, errors.Join(driver.ErrTransactionConflict, distributedtxn.ErrWriteConflict, err)
+		c.acknowledge(ctx, key, result)
+		return false, interactiveCommitAbort(err, lease.snapshot, entries)
 	case errors.Is(err, ErrDurableSQLExpired):
 		return false, err
 	default:
 		return false, errors.Join(durable.ErrCommitOutcomeUnknown, err)
 	}
+}
+
+// acknowledge acknowledges a COMMIT's terminal within a short bound of its
+// own, detached from the statement's cancellation. A failed or cut-short ACK
+// is harmless: the lane's reclamation pass acknowledges the terminal later.
+func (c *InteractiveCommitter) acknowledge(ctx context.Context, key DurableRequestLedgerKey, result DurableSQLRequestResult) {
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), interactiveCommitAckTimeout)
+	defer cancel()
+	_, _ = c.executor.Acknowledge(ackCtx, key, result.TerminalRevision, result.ResultDigest, result.AckToken)
+}
+
+// ErrInteractiveCommitNotAdmitted reports a COMMIT the request ledger
+// definitely did not admit: refused before any proposal (the ledger home or
+// the lane is unavailable) or refused by the ledger with no head written.
+// Nothing was written; the block may be retried. PostgreSQL clients see
+// SQLSTATE 57P03 (cannot_connect_now).
+var ErrInteractiveCommitNotAdmitted error = &durableSQLStateError{
+	message: "gateway: the request ledger did not admit the COMMIT; nothing was written",
+	state:   "57P03",
+}
+
+func interactiveNotAdmitted(err error) error {
+	return errors.Join(ErrInteractiveCommitNotAdmitted, ErrDurableSQLNotAdmitted, err)
 }
 
 // interactiveCommitRequestDigest is the request digest of a lowered commit: a
@@ -450,12 +433,8 @@ func lowerInteractiveCommit(
 		slab          replicatedSQLTargetSlab
 		mutationCount uint64
 		mutationBytes uint64
-		scalarScratch [replication.MaxMutationKeyBytes + 16]byte
-		replicas      [ServingReplicaCount]ReplicatedEndpoint
-		oldWorkspace  GlobalIndexWorkspace
-		newWorkspace  GlobalIndexWorkspace
 	)
-	tableIndexes := make(map[string]*interactiveTableIndexes)
+	lowerer := newInteractiveLowerer(snapshot)
 	indexOps := make(map[string]*interactiveIndexOp)
 	var indexOrder []string
 
@@ -470,87 +449,16 @@ func lowerInteractiveCommit(
 	}
 
 	for index := range entries {
-		entry := &entries[index]
-		table, ordered, ok := decodeInteractiveKey(entry.Key)
-		if !ok {
-			return nil, fmt.Errorf("gateway: invalid interactive key %q", entry.Key)
-		}
-		prep, prepOK := snapshot.replicatedTableResolvePrepFor([]byte(table))
-		if !prepOK {
-			return nil, &CatalogError{Reason: fmt.Sprintf("table %q is not placed in catalog generation %d", table, snapshot.Generation())}
-		}
-		resolved, resolvedOK := snapshot.resolveReplicatedTableKeyPrepared(
-			&prep, ordered, scalarScratch[:0], replicas[:0], false, ReplicatedRoute{}, false,
-		)
-		if !resolvedOK {
-			return nil, &CatalogError{Reason: fmt.Sprintf("table %q key does not resolve in catalog generation %d", table, snapshot.Generation())}
-		}
-		bits := prep.mapper.VirtualBucketBits()
-		bucket, bucketOK := distribution.VirtualBucketForPoint(resolved.Point, bits)
-		owner, ownerOK := prep.manifest.ResolveVirtualBucket(bucket, bits)
-		if !bucketOK || !ownerOK || owner.Shard != resolved.Route.Shard ||
-			uint64(owner.AllocationGeneration) != resolved.Route.AllocationGeneration {
-			return nil, ErrReplicatedSQLTransactionUnsupported
-		}
-		scope := distributedtxn.IntentScope{Start: uint32(bucket), End: uint32(bucket) + 1}
-		mutation, err := interactiveBaseMutation(entry, ordered, resolved.Profile)
+		base, sides, err := lowerer.entry(&entries[index])
 		if err != nil {
 			return nil, err
 		}
-		if err := appendMutation(resolved.Route, bits, scope, resolved.Profile.Relation, mutation); err != nil {
+		if err := appendMutation(base.route, base.bits, base.scope, base.relation, base.mutation); err != nil {
 			return nil, err
 		}
-		if entry.Op == distributedtxn.WriteOpNone {
-			continue
-		}
-		indexes, err := snapshot.interactiveTableIndexes(table, tableIndexes)
-		if err != nil {
-			return nil, err
-		}
-		for programIndex := range indexes.programs {
-			program := indexes.programs[programIndex]
-			var oldRoute, newRoute GlobalIndexRoute
-			hasOld := entry.Preimage.Found
-			hasNew := entry.Op == distributedtxn.WriteOpPut
-			if hasOld {
-				oldIndex, indexErr := oldWorkspace.indexDocument(entry.Preimage.Value)
-				if indexErr != nil {
-					return nil, indexErr
-				}
-				oldRoute, err = program.routeIndexedDocument(oldIndex, len(entry.Preimage.Value), &oldWorkspace)
-				if err != nil {
-					return nil, fmt.Errorf("global index %s preimage: %w", program.metadata.Name, err)
-				}
-				if !bytes.Equal(oldRoute.BasePrimaryKey, ordered) {
-					return nil, &CatalogError{Reason: "global index locator does not identify the written base row"}
-				}
-			}
-			if hasNew {
-				newIndex, indexErr := newWorkspace.indexDocument(entry.Value)
-				if indexErr != nil {
-					return nil, indexErr
-				}
-				newRoute, err = program.routeIndexedDocument(newIndex, len(entry.Value), &newWorkspace)
-				if err != nil {
-					return nil, fmt.Errorf("global index %s row: %w", program.metadata.Name, err)
-				}
-				if !bytes.Equal(newRoute.BasePrimaryKey, ordered) {
-					return nil, &CatalogError{Reason: "global index locator does not identify the written base row"}
-				}
-			}
-			if hasOld && hasNew && bytes.Equal(oldRoute.EntryKey, newRoute.EntryKey) &&
-				bytes.Equal(oldRoute.LocatorValue, newRoute.LocatorValue) {
-				continue
-			}
-			if hasOld {
-				if err := snapshot.addInteractiveIndexOp(indexOps, &indexOrder, program, oldRoute, false); err != nil {
-					return nil, err
-				}
-			}
-			if hasNew {
-				if err := snapshot.addInteractiveIndexOp(indexOps, &indexOrder, program, newRoute, true); err != nil {
-					return nil, err
-				}
+		for _, side := range sides {
+			if err := snapshot.addInteractiveIndexOp(indexOps, &indexOrder, side.program, side.route, side.install); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -622,6 +530,129 @@ func lowerInteractiveCommit(
 	return targets, nil
 }
 
+// interactiveBase is the lowered base-row mutation of one commit entry.
+type interactiveBase struct {
+	route    ReplicatedRoute
+	bits     uint8
+	scope    distributedtxn.IntentScope
+	relation replication.RelationID
+	mutation replication.Mutation
+}
+
+// interactiveIndexSide is one global-index entry a commit entry removes (its
+// preimage's) or installs (its new row's), before netting across entries.
+type interactiveIndexSide struct {
+	program GlobalIndexProgram
+	route   GlobalIndexRoute
+	install bool
+}
+
+// interactiveLowerer lowers commit entries one at a time against one catalog
+// snapshot. The COMMIT lowering and the per-statement limit tracker share it,
+// so both see the same mutations.
+type interactiveLowerer struct {
+	snapshot      *Snapshot
+	tableIndexes  map[string]*interactiveTableIndexes
+	scalarScratch [replication.MaxMutationKeyBytes + 16]byte
+	replicas      [ServingReplicaCount]ReplicatedEndpoint
+	oldWorkspace  GlobalIndexWorkspace
+	newWorkspace  GlobalIndexWorkspace
+}
+
+func newInteractiveLowerer(snapshot *Snapshot) *interactiveLowerer {
+	return &interactiveLowerer{snapshot: snapshot, tableIndexes: make(map[string]*interactiveTableIndexes)}
+}
+
+// entry routes one commit entry and returns its base-row mutation and the
+// global-index entries it changes. The returned mutation and routes alias
+// entry and the lowerer's catalog state.
+func (lowerer *interactiveLowerer) entry(
+	entry *distributedtxn.CommitEntry,
+) (interactiveBase, []interactiveIndexSide, error) {
+	snapshot := lowerer.snapshot
+	table, ordered, ok := decodeInteractiveKey(entry.Key)
+	if !ok {
+		return interactiveBase{}, nil, fmt.Errorf("gateway: invalid interactive key %q", entry.Key)
+	}
+	prep, prepOK := snapshot.replicatedTableResolvePrepFor([]byte(table))
+	if !prepOK {
+		return interactiveBase{}, nil, &CatalogError{Reason: fmt.Sprintf("table %q is not placed in catalog generation %d", table, snapshot.Generation())}
+	}
+	resolved, resolvedOK := snapshot.resolveReplicatedTableKeyPrepared(
+		&prep, ordered, lowerer.scalarScratch[:0], lowerer.replicas[:0], false, ReplicatedRoute{}, false,
+	)
+	if !resolvedOK {
+		return interactiveBase{}, nil, &CatalogError{Reason: fmt.Sprintf("table %q key does not resolve in catalog generation %d", table, snapshot.Generation())}
+	}
+	bits := prep.mapper.VirtualBucketBits()
+	bucket, bucketOK := distribution.VirtualBucketForPoint(resolved.Point, bits)
+	owner, ownerOK := prep.manifest.ResolveVirtualBucket(bucket, bits)
+	if !bucketOK || !ownerOK || owner.Shard != resolved.Route.Shard ||
+		uint64(owner.AllocationGeneration) != resolved.Route.AllocationGeneration {
+		return interactiveBase{}, nil, ErrReplicatedSQLTransactionUnsupported
+	}
+	mutation, err := interactiveBaseMutation(entry, ordered, resolved.Profile)
+	if err != nil {
+		return interactiveBase{}, nil, err
+	}
+	base := interactiveBase{
+		route: resolved.Route, bits: bits,
+		scope:    distributedtxn.IntentScope{Start: uint32(bucket), End: uint32(bucket) + 1},
+		relation: resolved.Profile.Relation, mutation: mutation,
+	}
+	if entry.Op == distributedtxn.WriteOpNone {
+		return base, nil, nil
+	}
+	indexes, err := snapshot.interactiveTableIndexes(table, lowerer.tableIndexes)
+	if err != nil {
+		return interactiveBase{}, nil, err
+	}
+	var sides []interactiveIndexSide
+	for programIndex := range indexes.programs {
+		program := indexes.programs[programIndex]
+		var oldRoute, newRoute GlobalIndexRoute
+		hasOld := entry.Preimage.Found
+		hasNew := entry.Op == distributedtxn.WriteOpPut
+		if hasOld {
+			oldIndex, indexErr := lowerer.oldWorkspace.indexDocument(entry.Preimage.Value)
+			if indexErr != nil {
+				return interactiveBase{}, nil, indexErr
+			}
+			oldRoute, err = program.routeIndexedDocument(oldIndex, len(entry.Preimage.Value), &lowerer.oldWorkspace)
+			if err != nil {
+				return interactiveBase{}, nil, fmt.Errorf("global index %s preimage: %w", program.metadata.Name, err)
+			}
+			if !bytes.Equal(oldRoute.BasePrimaryKey, ordered) {
+				return interactiveBase{}, nil, &CatalogError{Reason: "global index locator does not identify the written base row"}
+			}
+		}
+		if hasNew {
+			newIndex, indexErr := lowerer.newWorkspace.indexDocument(entry.Value)
+			if indexErr != nil {
+				return interactiveBase{}, nil, indexErr
+			}
+			newRoute, err = program.routeIndexedDocument(newIndex, len(entry.Value), &lowerer.newWorkspace)
+			if err != nil {
+				return interactiveBase{}, nil, fmt.Errorf("global index %s row: %w", program.metadata.Name, err)
+			}
+			if !bytes.Equal(newRoute.BasePrimaryKey, ordered) {
+				return interactiveBase{}, nil, &CatalogError{Reason: "global index locator does not identify the written base row"}
+			}
+		}
+		if hasOld && hasNew && bytes.Equal(oldRoute.EntryKey, newRoute.EntryKey) &&
+			bytes.Equal(oldRoute.LocatorValue, newRoute.LocatorValue) {
+			continue
+		}
+		if hasOld {
+			sides = append(sides, interactiveIndexSide{program: program, route: oldRoute})
+		}
+		if hasNew {
+			sides = append(sides, interactiveIndexSide{program: program, route: newRoute, install: true})
+		}
+	}
+	return base, sides, nil
+}
+
 func interactiveBaseMutation(
 	entry *distributedtxn.CommitEntry, ordered []byte, profile ReplicatedTableProfile,
 ) (replication.Mutation, error) {
@@ -687,13 +718,11 @@ func (snapshot *Snapshot) interactiveTableIndexes(
 	return result, nil
 }
 
-func (snapshot *Snapshot) addInteractiveIndexOp(
-	ops map[string]*interactiveIndexOp,
-	order *[]string,
-	program GlobalIndexProgram,
-	route GlobalIndexRoute,
-	install bool,
-) error {
+// interactiveIndexTarget resolves the index relation one global-index entry
+// lives in and names the entry: index identity, incarnation, and entry key.
+func (snapshot *Snapshot) interactiveIndexTarget(
+	program GlobalIndexProgram, route GlobalIndexRoute,
+) (string, ReplicatedRoute, ReplicatedTableProfile, error) {
 	bound := boundGlobalIndexMutation{
 		metadata: program.metadata, distribution: program.indexSpec.Name,
 		target: route.IndexTarget, address: route.IndexAddress,
@@ -702,20 +731,34 @@ func (snapshot *Snapshot) addInteractiveIndexOp(
 	}
 	indexRoute, indexProfile, err := snapshot.resolveReplicatedSQLGlobalIndex(&bound)
 	if err != nil {
-		return err
+		return "", ReplicatedRoute{}, ReplicatedTableProfile{}, err
 	}
-	var name []byte
+	name := make([]byte, 0, 16+len(route.EntryKey))
 	name = binary.LittleEndian.AppendUint64(name, uint64(program.metadata.IndexID))
 	name = binary.LittleEndian.AppendUint64(name, uint64(program.metadata.Incarnation))
 	name = append(name, route.EntryKey...)
-	op := ops[string(name)]
+	return string(name), indexRoute, indexProfile, nil
+}
+
+func (snapshot *Snapshot) addInteractiveIndexOp(
+	ops map[string]*interactiveIndexOp,
+	order *[]string,
+	program GlobalIndexProgram,
+	route GlobalIndexRoute,
+	install bool,
+) error {
+	name, indexRoute, indexProfile, err := snapshot.interactiveIndexTarget(program, route)
+	if err != nil {
+		return err
+	}
+	op := ops[name]
 	if op == nil {
 		op = &interactiveIndexOp{
 			route: indexRoute, profile: indexProfile, bucketBits: route.IndexBucketBits,
 			scope: route.IndexScope, entryKey: bytes.Clone(route.EntryKey),
 		}
-		ops[string(name)] = op
-		*order = append(*order, string(name))
+		ops[name] = op
+		*order = append(*order, name)
 	} else if !sameReplicatedSQLRoute(op.route, indexRoute) {
 		return ErrReplicatedSQLTransactionUnsupported
 	}

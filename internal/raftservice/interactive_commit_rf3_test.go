@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -29,9 +30,28 @@ var (
 // recovery driver, sharing only the RF3 cluster with other gateways.
 type interactiveRF3Gateway struct {
 	multiGroupRF3DurableGateway
-	committer   *gateway.InteractiveCommitter
-	recovery    *gateway.DurableRequestRecovery
-	lanesOpened atomic.Int64
+	committer      *gateway.InteractiveCommitter
+	recovery       *gateway.DurableRequestRecovery
+	lanesOpened    atomic.Int64
+	laneIdentities [2]gateway.InteractiveCommitLaneIdentity
+}
+
+// newCommitter builds a committer over the gateway's lanes, as a gateway
+// restart does: the same persisted lanes, sequences read from the ledger.
+func (g *interactiveRF3Gateway) newCommitter(t *testing.T, reader gateway.InteractiveReader) *gateway.InteractiveCommitter {
+	t.Helper()
+	committer, err := gateway.NewInteractiveCommitter(gateway.InteractiveCommitterOptions{
+		Requests: g.sql, Reader: reader, Tenant: interactiveRF3Tenant, Lanes: len(g.laneIdentities),
+		OpenLane: func(_ context.Context, slot int) (gateway.InteractiveCommitLaneIdentity, error) {
+			g.lanesOpened.Add(1)
+			return g.laneIdentities[slot], nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(committer.Close)
+	return committer
 }
 
 func newInteractiveRF3Gateway(
@@ -47,22 +67,23 @@ func newInteractiveRF3Gateway(
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.committer, err = gateway.NewInteractiveCommitter(gateway.InteractiveCommitterOptions{
-		Requests: g.sql, Reader: reader, Tenant: interactiveRF3Tenant, Lanes: 2,
-		OpenLane: func(context.Context) (gateway.InteractiveCommitLaneIdentity, error) {
-			g.lanesOpened.Add(1)
-			identity := gateway.InteractiveCommitLaneIdentity{
-				Scope:        requestledger.ScopeAuthenticated,
-				TenantDigest: requestledger.Digest(sha256.Sum256(interactiveRF3Tenant)),
-				Principal:    interactiveRF3Principal, IssuerEpoch: 1,
-			}
-			_, err := rand.Read(identity.IssuerLane[:])
-			return identity, err
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+	// The lane identities stand in for the gateway's persisted lane store:
+	// every open of a slot returns the same lane.
+	for slot := range g.laneIdentities {
+		identity := gateway.InteractiveCommitLaneIdentity{
+			Scope:        requestledger.ScopeAuthenticated,
+			TenantDigest: requestledger.Digest(sha256.Sum256(interactiveRF3Tenant)),
+			Principal:    interactiveRF3Principal, IssuerEpoch: 1,
+		}
+		if _, err := rand.Read(identity.IssuerLane[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rand.Read(identity.RequestSecret[:]); err != nil {
+			t.Fatal(err)
+		}
+		g.laneIdentities[slot] = identity
 	}
+	g.committer = g.newCommitter(t, reader)
 	g.recovery, err = gateway.NewDurableRequestRecovery(gateway.DurableRequestRecoveryOptions{
 		Topology: g.topology, Requests: g.requests, Scanner: g.native, Pins: g.native,
 		RoutingVersion: func() uint64 { return g.catalog.Current().Generation() },
@@ -235,6 +256,30 @@ func TestInteractiveCommitRF3IsolationAcrossGateways(t *testing.T) {
 		}
 	})
 
+	t.Run("ConcurrentInsertOfOneKeyIsAUniqueViolation", func(t *testing.T) {
+		// Both inserts see the key absent; the loser's PutAbsent is refused by
+		// the shard as a duplicate key (23505), not a serialization failure.
+		txA := a.begin(t, ctx, driver.TxOptions{})
+		interactiveRF3Exec(t, ctx, txA, `INSERT INTO orders_a (id, n) VALUES ('dup', 1)`)
+		interactiveRF3Exec(t, ctx, txA, `INSERT INTO orders_b (id, n) VALUES ('dup', 1)`)
+		txB := b.begin(t, ctx, driver.TxOptions{})
+		interactiveRF3Exec(t, ctx, txB, `INSERT INTO orders_b (id, n) VALUES ('dup', 2)`)
+		if err := txB.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		err := txA.Commit(ctx)
+		var refusal *gateway.ReplicatedDataRefusalError
+		if !errors.As(err, &refusal) || refusal.SQLState() != "23505" ||
+			errors.Is(err, driver.ErrTransactionConflict) {
+			t.Fatalf("commit over a concurrently inserted key: err=%v, want 23505", err)
+		}
+		if _, found := b.committedValue(t, ctx, "orders_a", "dup"); found {
+			t.Fatal("the refused commit wrote its other group")
+		}
+		// A changed digest of a written row stays a serialization failure;
+		// ReadCommittedLostUpdateAborts pins that case.
+	})
+
 	t.Run("ReadCommittedStatementReadsLatest", func(t *testing.T) {
 		txA := a.begin(t, ctx, driver.TxOptions{})
 		if n := mustInteractiveRF3Read(t, ctx, txA, "orders_a", "acct"); n != 110 {
@@ -363,6 +408,25 @@ func TestInteractiveCommitRF3AbandonedCoordinatorIsFinishedByAnotherGateway(t *t
 			if !a.client.callerDisconnected() {
 				t.Fatalf("gateway A never reached ledger operation %d", stop.operation)
 			}
+			if stop.operation == requestledger.OperationAdvanceBeginRoutePinRelease {
+				// The first wave left intents nobody drives until recovery
+				// runs: a read inside a block that meets one waits briefly
+				// and then fails as a serialization conflict (40001).
+				reader := b.begin(t, ctx, driver.TxOptions{})
+				conflicts := 0
+				for _, table := range []string{"orders_a", "orders_b"} {
+					_, _, err := interactiveRF3Read(t, ctx, reader, table, "moved")
+					if errors.Is(err, distributedtxn.ErrWriteConflict) {
+						conflicts++
+					} else if err != nil {
+						t.Fatalf("read of %s under an intent: %v", table, err)
+					}
+				}
+				_ = reader.Rollback(ctx)
+				if conflicts == 0 {
+					t.Fatal("no read met the abandoned request's intents")
+				}
+			}
 
 			b.requireNoOpenRequests(t, ctx)
 			na, foundA := b.committedValue(t, ctx, "orders_a", "moved")
@@ -385,5 +449,136 @@ func TestInteractiveCommitRF3AbandonedCoordinatorIsFinishedByAnotherGateway(t *t
 			}
 			b.requireNoOpenRequests(t, ctx)
 		})
+	}
+}
+
+// ledgerResidentBytes is the request ledger's resident bytes on the ledger
+// group, once every replica has applied the same state.
+func ledgerResidentBytes(t *testing.T, cluster *multiGroupTransactionRF3Cluster) uint64 {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var resident, applied [multiGroupRF3Voters]uint64
+		for member := range multiGroupRF3Voters {
+			apply := cluster.groups[multiGroupRF3LedgerGroup].reads[member]
+			usage, err := apply.RequestLedgerUsage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			resident[member], applied[member] = usage.ResidentBytes, apply.Applied()
+		}
+		if applied[0] == applied[1] && applied[1] == applied[2] && resident[0] == resident[1] &&
+			resident[1] == resident[2] {
+			return resident[0]
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ledger replicas did not converge: applied=%v resident=%v", applied, resident)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestInteractiveCommitRF3LaneReclaimLeavesNoResidue runs COMMITs on one
+// gateway's lanes, some with the ACK cut off after it applied, some
+// abandoned after their Create and finished by another gateway's recovery
+// (which acknowledges nothing), and then reclaims the lanes. The ledger's
+// resident bytes return exactly to their value before those COMMITs: an
+// interactive COMMIT leaves no permanent ledger residue once its lane
+// advances, and a lost ACK or an unknown outcome costs nothing permanent.
+// A restarted committer over the same persisted lanes resumes each lane at
+// its ledger high-water and opens no new lane.
+func TestInteractiveCommitRF3LaneReclaimLeavesNoResidue(t *testing.T) {
+	ctx, a, b, cluster := newInteractiveRF3Pair(t)
+	commit := func(id string, n int) error {
+		t.Helper()
+		tx := a.begin(t, ctx, driver.TxOptions{})
+		interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_a (id, n) VALUES ('%s', %d)`, id, n)
+		interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_b (id, n) VALUES ('%s', %d)`, id, n)
+		commitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		return tx.Commit(commitCtx)
+	}
+	// Open both lanes and reclaim them: the baseline holds their high-water
+	// rows, which a lane keeps for its lifetime.
+	for index := range 4 {
+		if err := commit(fmt.Sprintf("warm-%d", index), index); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.committer.ReclaimLanes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseline := ledgerResidentBytes(t, cluster)
+
+	faults := []struct {
+		name string
+		arm  func()
+		// unknown is set when the fault stops the COMMIT before its
+		// outcome: it reports 40003.
+		unknown bool
+	}{
+		{"plain", func() {}, false},
+		{"AckAppliedReplyLost", func() { a.client.armCallerStop(requestledger.OperationAck) }, false},
+		{"plain", func() {}, false},
+		{"AckCollectionCut", func() { a.client.armCallerStop(requestledger.OperationGC) }, false},
+		{"AbandonedAfterCreate", func() { a.client.armCallerStop(requestledger.OperationCreate) }, true},
+		{"plain", func() {}, false},
+		{"AbandonedAfterFirstWave", func() {
+			a.client.armCallerStop(requestledger.OperationAdvanceBeginRoutePinRelease)
+		}, true},
+		{"plain", func() {}, false},
+	}
+	for index, fault := range faults {
+		fault.arm()
+		err := commit(fmt.Sprintf("k-%d", index), index)
+		a.client.reconnectCaller()
+		switch {
+		case fault.unknown && !errors.Is(err, durable.ErrCommitOutcomeUnknown):
+			t.Fatalf("%s: err=%v, want an unknown outcome", fault.name, err)
+		case !fault.unknown && err != nil:
+			t.Fatalf("%s: %v", fault.name, err)
+		}
+	}
+	b.requireNoOpenRequests(t, ctx)
+	if residue := ledgerResidentBytes(t, cluster); residue <= baseline {
+		t.Fatalf("faulted COMMITs left %d resident bytes, baseline %d: the test exercises nothing", residue, baseline)
+	}
+	// Reclaim until every lane's high-water reaches its admission frontier.
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		err := a.committer.ReclaimLanes(ctx)
+		if err == nil && ledgerResidentBytes(t, cluster) == baseline {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ledger residue after reclamation: %d bytes, baseline %d (last err %v)",
+				ledgerResidentBytes(t, cluster), baseline, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// A restarted committer over the same lanes: it reopens them (no new
+	// installation) and continues each at its ledger high-water.
+	reader, err := gateway.NewReplicatedKeyReader(gateway.ReplicatedKeyReaderOptions{
+		Catalog: a.catalog, Executor: a.native,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := a.lanesOpened.Load()
+	a.committer = a.newCommitter(t, reader)
+	for index := range 4 {
+		if err := commit(fmt.Sprintf("after-restart-%d", index), index); err != nil {
+			t.Fatalf("COMMIT after restart: %v", err)
+		}
+	}
+	if reopened := a.lanesOpened.Load() - opened; reopened != 2 {
+		t.Fatalf("restart opened %d lanes, want each of the 2 persisted lanes once", reopened)
+	}
+	if err := a.committer.ReclaimLanes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if residue := ledgerResidentBytes(t, cluster); residue != baseline {
+		t.Fatalf("after restart and reclamation: %d resident bytes, baseline %d", residue, baseline)
 	}
 }

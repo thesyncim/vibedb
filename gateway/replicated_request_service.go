@@ -61,6 +61,15 @@ type DurableRequestService struct {
 	inflight durableRequestInFlight
 }
 
+var (
+	// errDurableRequestNotProposed marks a Begin refused before any ledger
+	// proposal: nothing was admitted.
+	errDurableRequestNotProposed = errors.New("gateway: durable request was not proposed")
+	// errDurableRequestCreateRefused marks a Create the ledger refused, read
+	// back with no head for the key: that proposal admitted nothing.
+	errDurableRequestCreateRefused = errors.New("gateway: durable request Create was refused")
+)
+
 // durableRequestInFlight is a bounded in-process multiset of request keys:
 // one entry per concurrent coordinated-lane call, removed when the call
 // returns. The direct single-shard lane does not use it.
@@ -212,15 +221,16 @@ func (service *DurableRequestService) Begin(
 		}
 	}()
 	if !matchesDurableRequestProgramKey(request.Key, request.Program) {
-		return DurableRequestBeginResult{}, fmt.Errorf("gateway: logical program key mismatch: %w", ErrDurableRequestConflict)
+		return DurableRequestBeginResult{}, fmt.Errorf("gateway: logical program key mismatch: %w: %w",
+			ErrDurableRequestConflict, errDurableRequestNotProposed)
 	}
 	measurement, err := measureDurableRequestPlan(request.Key, request.Program)
 	if err != nil {
-		return DurableRequestBeginResult{}, err
+		return DurableRequestBeginResult{}, errors.Join(err, errDurableRequestNotProposed)
 	}
 	home, err := service.home(request.Key)
 	if err != nil {
-		return DurableRequestBeginResult{}, err
+		return DurableRequestBeginResult{}, errors.Join(err, errDurableRequestNotProposed)
 	}
 	head, applied, created, err := service.create(ctx, home, request.Key, measurement)
 	if err != nil {
@@ -501,6 +511,7 @@ func (service *DurableRequestService) create(
 		Operation: requestledger.OperationCreate, Revision: 1, Head: want,
 	})
 	minimum := uint64(1)
+	refused := false
 	if applyErr == nil {
 		if result.Ledger.ResultCode == replicatedstate.ResultApplied {
 			materialized, materializeErr := requestledger.MaterializeCreateAtExpiry(
@@ -521,6 +532,8 @@ func (service *DurableRequestService) create(
 			return requestledger.HeadRecord{}, 0, false, fmt.Errorf("%w: Create settlement code=%d phase=%d revision=%d",
 				ErrDurableRequestCapacity, result.Ledger.ResultCode, result.Ledger.Phase, result.Ledger.Revision)
 		} else {
+			refused = true
+			minimum = result.Applied
 			applyErr = fmt.Errorf("%w: Create settlement code=%d phase=%d revision=%d",
 				durableRequestLedgerRefusal(result.Ledger.ResultCode), result.Ledger.ResultCode, result.Ledger.Phase, result.Ledger.Revision)
 		}
@@ -529,6 +542,13 @@ func (service *DurableRequestService) create(
 	if readErr == nil && ack.Revision != 0 {
 		_, ackErr := durableRequestAckOutcome(ack)
 		return requestledger.HeadRecord{}, 0, false, ackErr
+	}
+	if readErr == nil && head.Revision == 0 && refused {
+		// The ledger applied a refusal of this Create and, read at or after
+		// that refusal, holds no head for the key: this proposal admitted
+		// nothing.
+		return requestledger.HeadRecord{}, 0, false,
+			errors.Join(applyErr, errDurableRequestCreateRefused, ErrDurableRequestUnresolved)
 	}
 	if readErr != nil || head.Revision == 0 {
 		return requestledger.HeadRecord{}, 0, false, errors.Join(applyErr, readErr, ErrDurableRequestUnresolved)
