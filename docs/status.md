@@ -72,10 +72,13 @@ See [durability](durability.md) for per-platform sync barriers.
   and other `ALTER TABLE` actions are refused with `0A000`, and only virtual
   `pg_catalog` tables and discovery shims exist. A transaction block commits
   at most 64 written rows per table per shard group and `COPY FROM` at most 64
-  rows (`54000` past it). A standalone write the shard refuses for its data
-  (duplicate key, `NOT NULL`, type), and a block whose `COMMIT` the shard
-  refuses for `NOT NULL` or type, report `40001` rather than their own
-  SQLSTATE ([PostgreSQL wire](api/pgwire.md)).
+  rows (`54000` past it).
+
+- **Failed online DDL:** No production path aborts a schema change that fails
+  after its plan is recorded (`AbortSchemaRollout` in
+  `gateway/schema_rollout.go` has no caller outside tests). A `CREATE TABLE`
+  that fails there leaves its plan in place, and an `ALTER TABLE` that fails
+  mid-rollout does not return and blocks later DDL.
 
 - **JSON-only facade:** Root `vibedb` collections store canonical JSON on
   every profile and write path. `Engine.OpaqueValues` is rejected

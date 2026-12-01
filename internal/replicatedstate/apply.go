@@ -915,7 +915,7 @@ func (m *Machine) AdmitCommand(data []byte) error {
 		}
 		if transactionPlan.command.resultCode != ResultApplied &&
 			transactionPlan.command.resultCode != ResultTransactionConflict &&
-			transactionPlan.command.resultCode != ResultIndexConflict &&
+			!transactionRejectedVote(transactionPlan.command.resultCode) &&
 			transactionPlan.command.resultCode != ResultIntentBusy {
 			return ErrAdmissionBound
 		}
@@ -2045,6 +2045,11 @@ func (m *Machine) planMutations(
 				return nil, 0, ResultInvalidDocument, nil
 			}
 			if relation.kind == RelationGlobalIndex {
+				if relation.globalIndex.Unique && !ordered[at].delete &&
+					mutation.Kind != replication.MutationDeleteDigestEqual {
+					// Two rows of one command claim the same unique entry.
+					return nil, 0, ResultUniqueIndexViolation, nil
+				}
 				return nil, 0, ResultIndexConflict, nil
 			}
 			ordered[at].delete = mutation.Kind == replication.MutationDelete ||
@@ -2134,16 +2139,12 @@ func (m *Machine) planMutations(
 				return nil, 0, code, nil
 			}
 			value, matched, validation := validator.MaterializeConflict(mutation.key, candidate, program, current, found)
-			switch validation {
-			case MutationValidationAccept:
-			case MutationValidationInvalid:
-				return nil, 0, ResultInvalidDocument, nil
-			case MutationValidationTargetBound:
-				return nil, 0, ResultTargetBound, nil
-			case MutationValidationWrongShard:
-				return nil, 0, ResultWrongShard, nil
-			default:
-				return nil, 0, 0, fmt.Errorf("%w: conflict validator returned %d", ErrInvalidCollection, validation)
+			if validation != MutationValidationAccept {
+				code, ok := mutationValidationResult(validation)
+				if !ok {
+					return nil, 0, 0, fmt.Errorf("%w: conflict validator returned %d", ErrInvalidCollection, validation)
+				}
+				return nil, 0, code, nil
 			}
 			mutation.value = value
 			conflictMatched = matched
@@ -2223,18 +2224,14 @@ func (m *Machine) planMutations(
 					validation = ownership
 				}
 			}
-			switch validation {
-			case MutationValidationAccept:
-			case MutationValidationInvalid:
-				return nil, 0, ResultInvalidDocument, nil
-			case MutationValidationTargetBound:
-				return nil, 0, ResultTargetBound, nil
-			case MutationValidationWrongShard:
-				return nil, 0, ResultWrongShard, nil
-			default:
-				return nil, 0, 0, fmt.Errorf(
-					"%w: mutation validator returned %d", ErrInvalidCollection, validation,
-				)
+			if validation != MutationValidationAccept {
+				code, ok := mutationValidationResult(validation)
+				if !ok {
+					return nil, 0, 0, fmt.Errorf(
+						"%w: mutation validator returned %d", ErrInvalidCollection, validation,
+					)
+				}
+				return nil, 0, code, nil
 			}
 		}
 		// A false conflict condition still passes the schema/key and current
@@ -2253,7 +2250,9 @@ func (m *Machine) planMutations(
 		}
 		if mutation.condition == mutationPutAbsent {
 			if found {
-				return nil, 0, ResultIndexConflict, nil
+				// An insert-only put of a present key fails identically on
+				// every retry: it is the key's uniqueness, not a race.
+				return nil, 0, ResultKeyExists, nil
 			}
 		}
 		if mutation.condition == mutationPutDigestEqual {
@@ -2288,6 +2287,10 @@ func (m *Machine) planMutations(
 						continue
 					}
 					if mutation.condition != mutationPutDigestEqual {
+						if relation.globalIndex.Unique {
+							// Another row owns this unique entry.
+							return nil, 0, ResultUniqueIndexViolation, nil
+						}
 						return nil, 0, ResultIndexConflict, nil
 					}
 				}
@@ -2387,16 +2390,12 @@ func planMutationCheck(
 				target.Validator, mutation, current, found, owned,
 			)
 		}
-		switch validation {
-		case MutationValidationAccept:
-		case MutationValidationInvalid:
-			return ResultInvalidDocument, nil
-		case MutationValidationTargetBound:
-			return ResultTargetBound, nil
-		case MutationValidationWrongShard:
-			return ResultWrongShard, nil
-		default:
-			return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidCollection, validation)
+		if validation != MutationValidationAccept {
+			code, ok := mutationValidationResult(validation)
+			if !ok {
+				return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidCollection, validation)
+			}
+			return code, nil
 		}
 	}
 	if mutation.condition == mutationCheckAbsent {

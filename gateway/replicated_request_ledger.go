@@ -489,6 +489,9 @@ type DurableRequestOutcome struct {
 	ResultDigest      replication.Digest
 	AckToken          DurableRequestAckToken
 	Acknowledged      bool
+	// AbortRefusal is the data refusal of an aborted request when this
+	// invocation drove it to its terminal; a replay reports zero.
+	AbortRefusal uint32
 }
 
 // DurableRequestAckToken is an opaque terminal-possession witness. Possessing

@@ -72,6 +72,9 @@ func validateReplicatedChildSchemaDefinition(table, primaryKey, createTable stri
 	if err != nil || !replicatedChildTableMatches(base, table, primaryKey) {
 		return fail()
 	}
+	if err := ValidateClusterSchemaStatement(createTable, base, ClusterSchemaProvisioning); err != nil {
+		return fmt.Errorf("%w: %w", ErrReplicatedShardStoreProfile, err)
+	}
 	prepared, err := query.PrepareParsedDML(createTable, base)
 	if err != nil {
 		return fail()

@@ -528,6 +528,26 @@ func TestPostgreSQLDirectRetryBudgetsAndTerminalErrorStayTyped(t *testing.T) {
 		}
 	})
 
+	t.Run("data refusals execute once", func(t *testing.T) {
+		for _, refused := range []uint32{
+			replicatedstate.ResultKeyExists, replicatedstate.ResultUniqueIndexViolation,
+			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation,
+		} {
+			s := &directPoolService{}
+			p := testDirectPool(t, s)
+			calls := 0
+			s.execute = func(context.Context, durableExecBatchIdentity, []gateway.Query, *gateway.DurableSQLDirectPlan) (durableExecBatchExecuteResult, error) {
+				calls++
+				return durableExecBatchExecuteResult{}, &gateway.DurableSQLAbortError{ResultCode: refused}
+			}
+			_, _, err := p.Write(t.Context(), gateway.Query{SQL: "INSERT INTO docs VALUES ('stable-id')"})
+			code, typed := gateway.DurableSQLAbortResultCode(err)
+			if !errors.Is(err, gateway.ErrDurableSQLAborted) || !typed || code != refused || calls != 1 {
+				t.Fatalf("refusal %d: code=%d typed=%t calls=%d err=%v", refused, code, typed, calls, err)
+			}
+		}
+	})
+
 	t.Run("intent busy retries with fresh identity", func(t *testing.T) {
 		s := &directPoolService{}
 		p := testDirectPool(t, s)
