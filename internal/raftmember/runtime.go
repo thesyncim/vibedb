@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"

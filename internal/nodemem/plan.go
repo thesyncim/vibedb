@@ -6,8 +6,8 @@
 // memory it describes is allocated: statement reservations grow in quanta as
 // the per-query budgets grow and fail when the share is full. The page-cache
 // share is enforced above each collection's dirty-transaction minimum: a
-// collection always gets that minimum (a shortfall is recorded as
-// over-commit, never an open failure) and gets more only while the share has
+// collection always gets that minimum (a grant past the share is
+// recorded, never an open failure) and gets more only while the share has
 // room. The raft and connection shares are reported, not enforced: their
 // worst cases are products of per-object constants and live object counts,
 // so they are published as gauges against their share instead of refusing a
@@ -51,7 +51,7 @@ const (
 type ShareMode uint8
 
 const (
-	// ShareEnforced shares refuse (or record over-commit for) charges beyond
+	// ShareEnforced shares refuse (or, for the page-cache minimum, record grants past the share for) charges beyond
 	// their size.
 	ShareEnforced ShareMode = iota
 	// ShareReported shares publish a worst-case charge and never refuse.
@@ -147,7 +147,7 @@ func (p Plan) ClearBytes() uint64 { return p.BoundBytes - p.BoundBytes/16 }
 func (p Plan) ReleaseBytes() uint64 { return p.Bytes(ShareQuery) / 2 }
 
 // BoundCovering is the smallest bound whose page-cache share covers
-// pageCacheBytes: what an operator sets to remove a page-cache over-commit.
+// pageCacheBytes: what an operator sets to remove a page-cache grant past the share.
 func BoundCovering(pageCacheBytes uint64) uint64 {
 	percent := shareSpecs[SharePageCache].Percent
 	return (pageCacheBytes + percent - 1) / percent * 100

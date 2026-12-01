@@ -200,11 +200,14 @@ See [durability](durability.md) for per-platform sync barriers.
   cannot fit in `RLIMIT_NOFILE`. With a finite memory bound the node also
   enforces one memory plan on admitted work: SQL reads reserve their result
   and workspace growth from a query share and fail with SQLSTATE
-  `53200` when it is full, collection page caches are granted from a
-  page-cache share (shrinking only the read cache, never the transaction
-  geometry; the minimum is always granted and recorded as over-commit past
-  the share; grants are not rebalanced while collections stay open), and a sample above the watermark cancels the largest
-  running statements that hold at least 1 MiB. Raft and connection buffers are only reported against
+  `53200` when it is full, and a sample above the watermark cancels the
+  largest running statements that hold at least 1 MiB; watermark refusals
+  reach PostgreSQL clients as `53200` (memory) or `53100` (free disk) whether
+  the gateway or an RF3 shard refused. The page-cache share is a reporting
+  upper bound, not a reservation, for SQL tables: a collection with a primary
+  overlay always takes its full 64 MiB arena (resident only as pages are
+  cached), only RF3 system and capture collections shrink to fit the share,
+  and grants are not rebalanced while collections stay open. Raft and connection buffers are only reported against
   the plan; Go runtime overhead, full-text index builds, and the other items
   listed in the limits reference are not accounted. Free-disk limits remain
   admission control only and outbound connection pools are not budgeted. The

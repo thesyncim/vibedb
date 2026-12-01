@@ -5,12 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -240,7 +240,7 @@ type Options struct {
 	// share: a collection opened when the share cannot grant the preferred
 	// size receives the largest grant down to its exact dirty-transaction
 	// minimum, and always at least that minimum (a shortfall is recorded as
-	// page-cache over-commit, never an open failure).
+	// page-cache grant past the share, never an open failure).
 	ResidentBytes int64
 	// ResidentShare overrides the share ResidentBytes is granted from. Nil
 	// selects the process node ledger's page-cache share when a serving node

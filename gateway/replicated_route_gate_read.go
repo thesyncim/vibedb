@@ -66,7 +66,7 @@ func (executor *ReplicatedExecutor) ReadRouteGate(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedRouteGateReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||

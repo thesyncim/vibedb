@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -201,6 +201,7 @@ func (s *postgresSession) CopyRowLimit() int {
 	}
 	return 0
 }
+
 // SetReadPolicy implements pgwire.BackendSessionReadPolicySetter. Follower
 // and stale reads both need RF3 replicas (the barrier, and the stale
 // fallback's barrier), so a single-copy transport, which would fail every
@@ -878,6 +879,7 @@ func (p *postgresStatement) Close() error {
 	delete(p.session.statements, p)
 	return nil
 }
+
 // lockingReadError refuses SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY
 // SHARE, with or without SKIP LOCKED or NOWAIT, by name. The cluster takes no
 // row locks, and no commit path proves the guarantee a lock gives: a block

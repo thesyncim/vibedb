@@ -4,13 +4,18 @@ package gatewayruntime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +27,10 @@ import (
 )
 
 const nodeMemoryProcessEnvironment = "VIBEDB_NODE_MEMORY_PROCESS_E2E"
+
+// nodeMemoryLargeRows is the row count of nm01, which every large statement
+// returns in full.
+const nodeMemoryLargeRows = 300
 
 // nodeMemoryTables is how many tables the qualification cluster hosts: each
 // table is one RF3 group with its own collections on every physical node.
@@ -138,11 +147,11 @@ func (c *nodeMemoryCluster) logPlan(t *testing.T, ctx context.Context, label str
 	t.Helper()
 	for node := range c.metrics {
 		m := c.scrape(t, ctx, node)
-		t.Logf("node memory %s node=%d bound=%.0f rss=%.0f page_cache_share=%.0f page_cache_charged=%.0f overcommit=%.0f query_share=%.0f query_charged=%.0f query_refusals=%.0f raft_charged=%.0f connections_charged=%.0f shed=%.0f trips=%.0f",
+		t.Logf("node memory %s node=%d bound=%.0f rss=%.0f page_cache_share=%.0f page_cache_charged=%.0f grants_over_share=%.0f query_share=%.0f query_charged=%.0f query_refusals=%.0f raft_charged=%.0f connections_charged=%.0f shed=%.0f trips=%.0f",
 			label, node+1, m["vibedb_memory_plan_bound_bytes"], m["vibedb_resource_memory_bytes"],
 			m[`vibedb_memory_share_bytes{share="page_cache",mode="enforced"}`],
 			m[`vibedb_memory_share_charged_bytes{share="page_cache"}`],
-			m["vibedb_memory_page_cache_overcommit_bytes"],
+			m["vibedb_memory_page_cache_grants_over_share_bytes"],
 			m[`vibedb_memory_share_bytes{share="query",mode="enforced"}`],
 			m[`vibedb_memory_share_charged_bytes{share="query"}`],
 			m[`vibedb_memory_share_refusals_total{share="query"}`],
@@ -226,13 +235,13 @@ func TestNodeMemoryPlanDevClusterUnderCgroup(t *testing.T) {
 		}
 	}
 	cluster.logPlan(t, ctx, "served")
-	overcommit := cluster.sum(t, ctx, "vibedb_memory_page_cache_overcommit_bytes")
-	logged := strings.Contains(cluster.process.Diagnostics(), "page-cache share over-committed")
-	if overcommit > 0 && !logged {
-		t.Logf("over-commit %.0f bytes but no over-commit line in the retained supervisor diagnostics", overcommit)
+	overShare := cluster.sum(t, ctx, "vibedb_memory_page_cache_grants_over_share_bytes")
+	logged := strings.Contains(cluster.process.Diagnostics(), "page-cache grants exceed the share")
+	if overShare > 0 && !logged {
+		t.Logf("grants over share %.0f bytes but no log line in the retained supervisor diagnostics", overShare)
 	}
-	t.Logf("node memory cgroup qualification: cgroup_limit=%d tables=%d open_failures=0 served=true page_cache_overcommit=%.0f overcommit_logged=%t",
-		limit, nodeMemoryTables, overcommit, logged)
+	t.Logf("node memory cgroup qualification: cgroup_limit=%d tables=%d open_failures=0 served=true page_cache_grants_over_share=%.0f over_share_logged=%t",
+		limit, nodeMemoryTables, overShare, logged)
 }
 
 // TestNodeMemoryPlanEnforcesAndSheds runs concurrent large sorts against a
@@ -240,7 +249,10 @@ func TestNodeMemoryPlanDevClusterUnderCgroup(t *testing.T) {
 // are shed with SQLSTATE 53200 and the shed message, that small statements are
 // never shed, that every shed reached the client exactly once (the gateway did
 // not retry it on another replica), that a session keeps working after its
-// statement failed, and that every node's query charge returns to zero.
+// statement failed, and that every node's query charge returns to zero. It
+// counts every SQLSTATE a client saw: memory pressure must reach clients only
+// as resource states (53200 for a shed, a share refusal, or a tripped memory
+// watermark, wherever in the cluster it tripped), never as XX000.
 func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	if os.Getenv(nodeMemoryProcessEnvironment) != "1" {
 		t.Skip("set " + nodeMemoryProcessEnvironment + "=1 for the Linux node memory process qualification")
@@ -282,8 +294,17 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	cluster.logPlan(t, ctx, "loaded")
 
 	const largeWorkers, smallWorkers = 12, 4
-	var shedLarge, shedSmall, shareRefusals, otherLargeErrors, largeOK, smallOK, recovered atomic.Int64
+	var shedLarge, shedSmall, shareRefusals, watermarkRefusals, shardWatermarkRefusals, otherErrors, largeOK, smallOK, recovered atomic.Int64
+	// messages keeps up to 32 distinct failure texts for the log.
 	var messages sync.Map
+	var distinctMessages atomic.Int64
+	note := func(message string) {
+		if _, loaded := messages.LoadOrStore(message, true); !loaded && distinctMessages.Add(1) > 32 {
+			messages.Delete(message)
+		}
+	}
+	var histogramMu sync.Mutex
+	histogram := map[string]int64{}
 	runCtx, stop := context.WithTimeout(ctx, 90*time.Second)
 	defer stop()
 	var workers sync.WaitGroup
@@ -296,15 +317,45 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 			for runCtx.Err() == nil {
 				connection, err := fusedOpenDDLWire(ctx, address)
 				if err != nil {
+					// A failed session start is counted too, under its
+					// startup SQLSTATE when the server sent one.
+					state := "startup_transport"
+					if _, rest, ok := strings.Cut(err.Error(), "PostgreSQL startup "); ok && len(rest) >= 5 {
+						state = rest[:5]
+					}
+					histogramMu.Lock()
+					histogram[state]++
+					histogramMu.Unlock()
+					if runCtx.Err() == nil {
+						note("startup " + err.Error())
+					}
 					continue
 				}
 				sql := "SELECT id FROM nm00 WHERE id = '000-00'"
 				if large {
 					sql = "SELECT id, v FROM nm01 ORDER BY v DESC"
 				}
-				result, err := fusedDDLWireQuery(ctx, connection, sql, true)
+				result, err := nodeMemoryWireQuery(ctx, connection, sql)
+				state := result.code
 				switch {
 				case err != nil:
+					state = "transport"
+					if runCtx.Err() == nil {
+						note("transport " + err.Error())
+					}
+				case state == "":
+					state = "ok"
+				}
+				histogramMu.Lock()
+				histogram[state]++
+				histogramMu.Unlock()
+				followUp := false
+				switch {
+				case err != nil:
+				case result.code == "" && large && result.rows != nodeMemoryLargeRows,
+					result.code == "" && !large && result.rows != 1:
+					otherErrors.Add(1)
+					note(fmt.Sprintf("short result: large=%t rows=%d", large, result.rows))
 				case result.code == "":
 					if large {
 						largeOK.Add(1)
@@ -317,16 +368,27 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 					} else {
 						shedSmall.Add(1)
 					}
+					followUp = true
 				case result.code == "53200" && strings.Contains(result.message, "node query memory share"):
 					shareRefusals.Add(1)
+					followUp = true
+				case result.code == "53200" && strings.Contains(result.message, "memory ceiling exceeded"):
+					// The process watermark refused admission, at this gateway
+					// or at a shard it dispatched to; nothing ran.
+					watermarkRefusals.Add(1)
+					if strings.Contains(result.message, "replicated shard refused the request") {
+						// The typed refusal of a shard's dispatch gate, socket or
+						// in process, not this gateway's own admission.
+						shardWatermarkRefusals.Add(1)
+					}
 				default:
-					otherLargeErrors.Add(1)
-					messages.Store(result.code+" "+result.message, true)
+					otherErrors.Add(1)
+					note(result.code + " " + result.message)
 				}
-				if err == nil && result.code == "53200" {
+				if followUp {
 					// The session keeps working after its statement failed.
-					follow, followErr := fusedDDLWireQuery(ctx, connection, "SELECT 1", true)
-					if followErr == nil && follow.code == "" && len(follow.rows) == 1 {
+					follow, followErr := nodeMemoryWireQuery(ctx, connection, "SELECT 1")
+					if followErr == nil && follow.code == "" && follow.rows == 1 {
 						recovered.Add(1)
 					}
 				}
@@ -339,6 +401,19 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 		t.Logf("other error: %v", key)
 		return true
 	})
+	states := make([]string, 0, len(histogram))
+	for state := range histogram {
+		states = append(states, state)
+	}
+	slices.Sort(states)
+	var line strings.Builder
+	for _, state := range states {
+		fmt.Fprintf(&line, " %s=%d", state, histogram[state])
+	}
+	t.Logf("node memory process SQLSTATE histogram:%s", line.String())
+	if histogram["XX000"] != 0 {
+		t.Fatalf("%d statements failed with XX000 under memory pressure", histogram["XX000"])
+	}
 	cluster.logPlan(t, ctx, "after-load")
 	// Charges return to zero once every statement has ended.
 	deadline := time.Now().Add(30 * time.Second)
@@ -352,9 +427,9 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	nodeSheds := cluster.sum(t, ctx, "vibedb_memory_shed_statements_total")
 	nodeRefusals := cluster.sum(t, ctx, `vibedb_memory_share_refusals_total{share="query"}`)
 	retries := cluster.sum(t, ctx, "vibedb_gateway_retries_total")
-	t.Logf("node memory process: bound=%d large_ok=%d small_ok=%d shed_large=%d shed_small=%d share_refusals=%d other_errors=%d recovered_sessions=%d node_sheds=%.0f node_query_refusals=%.0f gateway_retries=%.0f",
+	t.Logf("node memory process: bound=%d large_ok=%d small_ok=%d shed_large=%d shed_small=%d share_refusals=%d watermark_refusals=%d shard_watermark_refusals=%d other_errors=%d recovered_sessions=%d node_sheds=%.0f node_query_refusals=%.0f gateway_retries=%.0f",
 		bound, largeOK.Load(), smallOK.Load(), shedLarge.Load(), shedSmall.Load(), shareRefusals.Load(),
-		otherLargeErrors.Load(), recovered.Load(), nodeSheds, nodeRefusals, retries)
+		watermarkRefusals.Load(), shardWatermarkRefusals.Load(), otherErrors.Load(), recovered.Load(), nodeSheds, nodeRefusals, retries)
 	if shedLarge.Load() == 0 {
 		t.Fatal("no large statement was shed")
 	}
@@ -377,5 +452,80 @@ func TestNodeMemoryPlanEnforcesAndSheds(t *testing.T) {
 	}
 	if recovered.Load() != shedLarge.Load()+shareRefusals.Load() {
 		t.Fatalf("%d of %d failed sessions kept working", recovered.Load(), shedLarge.Load()+shareRefusals.Load())
+	}
+}
+
+// nodeMemoryWireResult is one extended-protocol statement's outcome: its
+// SQLSTATE and message on failure, else its command tag and DataRow count.
+type nodeMemoryWireResult struct {
+	tag, code, message string
+	rows               int
+}
+
+// nodeMemoryWireQuery runs one statement and counts its rows without
+// retaining them, so a large result is read to completion as a client would
+// (the shared fixture reader caps results at 32 rows).
+func nodeMemoryWireQuery(ctx context.Context, connection net.Conn, sql string) (nodeMemoryWireResult, error) {
+	var result nodeMemoryWireResult
+	stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stopCancellation()
+	if err := connection.SetDeadline(minFusedDeadline(ctx, time.Now().Add(30*time.Second))); err != nil {
+		return result, err
+	}
+	var packet []byte
+	frame := func(tag byte, payload []byte) {
+		packet = append(packet, tag)
+		packet = binary.BigEndian.AppendUint32(packet, uint32(len(payload)+4))
+		packet = append(packet, payload...)
+	}
+	parse := append([]byte{0}, sql...)
+	frame('P', append(parse, 0, 0, 0))
+	frame('B', []byte{0, 0, 0, 0, 0, 0, 0, 0})
+	frame('D', []byte{'P', 0})
+	frame('E', []byte{0, 0, 0, 0, 0})
+	frame('S', nil)
+	if _, err := connection.Write(packet); err != nil {
+		return result, err
+	}
+	reader := bufio.NewReader(connection)
+	var payload []byte
+	for {
+		var header [5]byte
+		if _, err := io.ReadFull(reader, header[:]); err != nil {
+			return result, err
+		}
+		size := int(binary.BigEndian.Uint32(header[1:])) - 4
+		if size < 0 || size > 64<<20 {
+			return result, fmt.Errorf("invalid PostgreSQL message size %d", size)
+		}
+		if cap(payload) < size {
+			payload = make([]byte, size)
+		}
+		payload = payload[:size]
+		if _, err := io.ReadFull(reader, payload); err != nil {
+			return result, err
+		}
+		switch header[0] {
+		case 'Z':
+			return result, nil
+		case 'D':
+			result.rows++
+		case 'C':
+			result.tag = strings.TrimSuffix(string(payload), "\x00")
+		case 'E':
+			for fields := payload; len(fields) > 1; {
+				end := bytes.IndexByte(fields[1:], 0)
+				if end < 0 {
+					return result, errors.New("invalid PostgreSQL ErrorResponse")
+				}
+				switch fields[0] {
+				case 'C':
+					result.code = string(fields[1 : 1+end])
+				case 'M':
+					result.message = string(fields[1 : 1+end])
+				}
+				fields = fields[end+2:]
+			}
+		}
 	}
 }

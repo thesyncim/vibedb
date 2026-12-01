@@ -209,7 +209,8 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 		switch refusal.Code {
 		case shardservice.ReplicatedRefusalUnavailable, shardservice.ReplicatedRefusalStaleFence,
 			shardservice.ReplicatedRefusalUnauthorized, shardservice.ReplicatedRefusalAdmissionBound,
-			shardservice.ReplicatedRefusalProposalRefused:
+			shardservice.ReplicatedRefusalProposalRefused,
+			shardservice.ReplicatedRefusalMemoryPressure, shardservice.ReplicatedRefusalDiskPressure:
 			// This invocation has a validated pre-admission refusal. An earlier
 			// invocation of the same durable recipe may still be unresolved.
 			err = errors.Join(ErrDurableSQLNotAdmitted, err)

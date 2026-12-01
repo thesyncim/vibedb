@@ -109,8 +109,8 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 		}
 		// Only minimum grants may take the share past its size: the charge
 		// above the share is never more than the minimums granted past it.
-		if over := share.Overcommit(); over > 0 && grant != minimum {
-			t.Fatalf("collection %d got %d above its minimum while the share is over-committed by %d", i, grant, over)
+		if over := share.OverShare(); over > 0 && grant != minimum {
+			t.Fatalf("collection %d got %d above its minimum while grants exceed the share by %d", i, grant, over)
 		}
 		if _, err := collection.Put([]byte(fmt.Sprintf("key-%d", i)), []byte(`{"v":1}`)); err != nil {
 			t.Fatalf("collection %d (grant %d) put: %v", i, grant, err)
@@ -126,8 +126,8 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 			t.Fatalf("late collection granted %d, want its minimum %d", collection.residentGrant, minimum)
 		}
 	}
-	if want := granted - share.Limit(); share.Overcommit() != want || want <= 0 {
-		t.Fatalf("over-commit %d, want %d", share.Overcommit(), want)
+	if want := granted - share.Limit(); share.OverShare() != want || want <= 0 {
+		t.Fatalf("grants over share %d, want %d", share.OverShare(), want)
 	}
 	for _, collection := range opened {
 		if err := collection.Close(); err != nil {
@@ -135,7 +135,7 @@ func TestPageCacheShareBoundsCollectionsAndNeverRefusesOpen(t *testing.T) {
 		}
 	}
 	opened = nil
-	if share.Used() != 0 || share.Overcommit() != 0 {
+	if share.Used() != 0 || share.OverShare() != 0 {
 		t.Fatalf("closing every collection left %d charged", share.Used())
 	}
 }

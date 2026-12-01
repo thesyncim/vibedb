@@ -122,7 +122,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 				startNext(0)
 				continue
 			}
-			if validReplicatedUnauthorizedWithoutState(result.response) {
+			if validReplicatedTerminalWithoutState(result.response) {
 				if catalog {
 					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, catalogProbeResultError(result.endpoint, result.response, &ReplicatedRefusalError{Code: result.response.Refusal})
 				}

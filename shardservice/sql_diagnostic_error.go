@@ -2,8 +2,8 @@ package shardservice
 
 import (
 	"errors"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"

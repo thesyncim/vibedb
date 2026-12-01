@@ -57,10 +57,10 @@ type Share struct {
 	used    atomic.Int64
 	_       [56]byte
 	refused atomic.Uint64
-	// overcommitLogged is the over-commit last written to the log (see
+	// overShareLogged is the excess grant last written to the log (see
 	// ReserveAtLeast); a new line is written only when it doubles.
-	overcommitLogged atomic.Int64
-	logf             func(format string, args ...any)
+	overShareLogged atomic.Int64
+	logf            func(format string, args ...any)
 }
 
 func (s *Share) init(limit uint64) {
@@ -80,10 +80,10 @@ func (s *Share) Used() int64 { return s.used.Load() }
 // Refused counts refused reservations.
 func (s *Share) Refused() uint64 { return s.refused.Load() }
 
-// Overcommit is how far the charge is above the share (0 when within it).
-// Only the page-cache share can over-commit: each collection is always
+// OverShare is how far the charge is above the share (0 when within it).
+// Only the page-cache share can exceed its size: each collection is always
 // granted its dirty-transaction minimum.
-func (s *Share) Overcommit() int64 { return max(s.used.Load()-s.limit, 0) }
+func (s *Share) OverShare() int64 { return max(s.used.Load()-s.limit, 0) }
 
 // tryCharge charges n bytes if the result stays within the limit. It is a
 // compare-and-swap loop, so the charge is never above the limit even
@@ -112,8 +112,8 @@ func (s *Share) release(n int64) {
 
 // ReserveAtLeast grants the largest amount in [minimum, want] that fits the
 // share, and never less than minimum: when even minimum does not fit, it is
-// granted anyway and the shortfall is over-commit (Overcommit, and one log
-// line each time the over-commit doubles naming the bound that would cover
+// granted anyway and the excess is recorded (OverShare, and one log
+// line each time the excess doubles naming the bound that would cover
 // it). It is the page-cache arena grant: opening a collection never fails
 // because of the share, while everything above the minimum stays within it.
 // Callers size their arena from the returned amount and return exactly that
@@ -130,25 +130,25 @@ func (s *Share) ReserveAtLeast(want, minimum int64) (int64, error) {
 		}
 		if over := used + grant - s.limit; over > 0 {
 			s.refused.Add(1)
-			s.noteOvercommit(over, used+grant)
+			s.noteOverShare(over, used+grant)
 		}
 		return grant, nil
 	}
 }
 
-func (s *Share) noteOvercommit(over, charged int64) {
+func (s *Share) noteOverShare(over, charged int64) {
 	for {
-		logged := s.overcommitLogged.Load()
+		logged := s.overShareLogged.Load()
 		if over < 2*logged {
 			return
 		}
-		if s.overcommitLogged.CompareAndSwap(logged, over) {
+		if s.overShareLogged.CompareAndSwap(logged, over) {
 			break
 		}
 	}
 	if s.logf != nil {
-		s.logf("memory plan: page-cache share over-committed by %d bytes (%d charged, share %d); "+
-			"collections were opened at their dirty-transaction minimum; a bound of %d bytes covers them",
+		s.logf("memory plan: page-cache grants exceed the share by %d bytes (%d granted, share %d); "+
+			"collections were opened at their dirty-transaction minimum (granted arena capacity, resident only as pages are cached); a bound of %d bytes covers them",
 			over, charged, s.limit, BoundCovering(uint64(charged)))
 	}
 }
@@ -206,7 +206,7 @@ func NewLedger(plan Plan) *Ledger {
 // Share returns share id.
 func (l *Ledger) Share(id ShareID) *Share { return &l.shares[id] }
 
-// SetLogf installs the over-commit log sink. Call it before the ledger is
+// SetLogf installs the excess-grant log sink. Call it before the ledger is
 // installed.
 func (l *Ledger) SetLogf(logf func(format string, args ...any)) {
 	if l != nil {
@@ -235,12 +235,12 @@ func (l *Ledger) Plan() Plan {
 // Stats is a detached snapshot for metrics.
 type Stats struct {
 	Plan Plan
-	// Charged, Refused, and Overcommit are indexed by ShareID. Refused counts
-	// refusals of the query share and over-committed grants of the page-cache
+	// Charged, Refused, and OverShare are indexed by ShareID. Refused counts
+	// refusals of the query share and grants past the share of the page-cache
 	// share.
 	Charged               [numShares]int64
 	Refused               [numShares]uint64
-	Overcommit            [numShares]int64
+	OverShare             [numShares]int64
 	Shedding              bool
 	ShedTrips             uint64
 	ShedQueries           uint64
@@ -277,7 +277,7 @@ func (l *Ledger) Stats() Stats {
 	for id := range l.shares {
 		stats.Charged[id] = l.shares[id].Used()
 		stats.Refused[id] = l.shares[id].Refused()
-		stats.Overcommit[id] = l.shares[id].Overcommit()
+		stats.OverShare[id] = l.shares[id].OverShare()
 	}
 	return stats
 }

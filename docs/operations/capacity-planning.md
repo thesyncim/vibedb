@@ -15,17 +15,20 @@ refuse new requests above a memory watermark (`-max-memory-bytes`, by default
 listener caps do not fit `RLIMIT_NOFILE`. The free-disk watermark is
 admission control only. With a finite memory bound the node also divides it
 into one memory plan (logged at startup): SQL reads reserve from the query
-share (35%) and fail with SQLSTATE `53200` when it is full, collection
-page caches are granted from the page-cache share (30%), and running
+share (35%) and fail with SQLSTATE `53200` when it is full, and running
 statements are cancelled, largest first, when sampled memory crosses the
-bound. A node with many collections therefore runs with smaller page caches
-rather than more memory. Every collection still opens with its minimum (about
-17 MiB for RF3 system and capture collections; the full 64 MiB for
-collections with a primary overlay); minimums granted past the
-share show as `vibedb_memory_page_cache_overcommit_bytes` and in one log line
-naming the bound that covers them. Collections opened first keep their full
-64 MiB budget; later ones get what is left, so restart order decides which
-caches are small. Raft
+bound. Collection page caches are measured against the page-cache share (30%)
+but not held to it for SQL tables: every collection opens with its minimum,
+which is about 17 MiB for RF3 system and capture collections and the full
+64 MiB for collections with a primary overlay (every default SQL table), so
+only the system and capture caches shrink when the share is short. Capacity
+granted past the share shows as
+`vibedb_memory_page_cache_grants_over_share_bytes` and in one log line naming
+the bound that covers it; arenas are resident only as pages are cached, so
+this is granted capacity, not memory in use. Size the node for 64 MiB per SQL
+table collection that will be read hot. Collections opened first keep their
+full budget; later ones get what is left, so restart order decides which
+system caches are small. Raft
 (15%) and connection (10%) shares are reported, not enforced. Defaults, the
 memory sample, the Go soft memory limit, and what the plan does not account
 are in

@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"net"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
@@ -548,9 +548,9 @@ func writePrometheusNodeMemoryMetrics(buf *bytes.Buffer, ledger *nodemem.Ledger,
 	buf.WriteString("# TYPE vibedb_memory_share_refusals_total counter\n")
 	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"page_cache\"} %d\n", stats.Refused[nodemem.SharePageCache])
 	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"query\"} %d\n", stats.Refused[nodemem.ShareQuery])
-	buf.WriteString("# HELP vibedb_memory_page_cache_overcommit_bytes Page-cache grants above the page-cache share: collections opened at their dirty-transaction minimum after the share was full.\n")
-	buf.WriteString("# TYPE vibedb_memory_page_cache_overcommit_bytes gauge\n")
-	fmt.Fprintf(buf, "vibedb_memory_page_cache_overcommit_bytes %d\n", stats.Overcommit[nodemem.SharePageCache])
+	buf.WriteString("# HELP vibedb_memory_page_cache_grants_over_share_bytes Page-cache arena capacity granted above the page-cache share: collections opened at their dirty-transaction minimum after the share was full. Arenas are resident only as pages are cached, so this is granted capacity, not committed memory.\n")
+	buf.WriteString("# TYPE vibedb_memory_page_cache_grants_over_share_bytes gauge\n")
+	fmt.Fprintf(buf, "vibedb_memory_page_cache_grants_over_share_bytes %d\n", stats.OverShare[nodemem.SharePageCache])
 	shedding := 0
 	if stats.Shedding {
 		shedding = 1

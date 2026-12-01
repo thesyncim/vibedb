@@ -33,8 +33,12 @@ listener connection caps plus the reserve exceeds the soft `RLIMIT_NOFILE`;
 outbound connection pools are not budgeted beyond the reserve. Above a
 watermark, new gateway SQL requests and data reads and writes on the RF3
 native service, over a socket or dispatched in process by an embedded gateway,
-are refused as retryable unavailability; Raft replication, snapshots, control,
-topology, and transaction-recovery traffic are never gated.
+are refused before any work with a typed resource refusal: PostgreSQL clients
+get SQLSTATE `53200` (memory) or `53100` (free disk) and the native data API
+`out_of_memory` or `disk_full`, all retryable once the node recovers. A gateway
+reports the refusal as is: it neither treats it as a lost leader nor retries it
+on another replica. Raft replication, snapshots, control, topology, and
+transaction-recovery traffic are never gated.
 
 The node memory plan (`internal/nodemem`) applies to already admitted work.
 Every SQL read a gateway PostgreSQL session executes (including a `RETURNING`
@@ -50,12 +54,17 @@ byte bounds, overlay window, buffer count) equals the preferred budget's, so a
 smaller grant shrinks only the read cache and never changes which
 transactions the collection accepts. The minimum is always granted, so
 opening a collection never fails on the share; a minimum granted past the
-share is page-cache over-commit (`vibedb_memory_page_cache_overcommit_bytes`,
-and a log line naming the bound that would cover it). Grants are fixed while a
-collection is open: a collection opened after the share is full gets its
-minimum even while earlier collections keep their full budget. The arenas are
-anonymous mappings made resident only as pages are cached, so a grant is an
-upper bound on a collection's resident cache, not its current use. When a memory
+share is counted in `vibedb_memory_page_cache_grants_over_share_bytes` (granted
+arena capacity, not memory in use) and a log line naming the bound that would
+cover it. Grants are fixed while a collection is open: a collection opened
+after the share is full gets its minimum even while earlier collections keep
+their full budget. The arenas are anonymous mappings made resident only as
+pages are cached, so a grant is an upper bound on a collection's resident
+cache, not its current use. Because a collection with a primary overlay (every
+default SQL table) has a minimum equal to its full 64 MiB budget, the
+page-cache share today is a reporting upper bound for SQL tables, not a
+reservation: only RF3 system and capture collections shrink to fit it.
+Follow-up: charge resident frames at first use and rebalance grants. When a memory
 sample crosses the bound, the largest running statements holding at least
 1 MiB are cancelled and fail with SQLSTATE `53200`; smaller statements are
 never shed, and a trip with no such statement running cancels nothing. No

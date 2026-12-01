@@ -3,11 +3,11 @@ package gateway
 import (
 	"context"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"

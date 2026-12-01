@@ -1,12 +1,12 @@
 package durable
 
 import (
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 	vibejson "github.com/thesyncim/vibejson"

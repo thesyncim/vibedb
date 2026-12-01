@@ -62,6 +62,8 @@ jobs:
               contains("served=true"))) | .Test' "${result}" | wc -l)" -eq 1
           test "$(jq -r 'select(.Action == "output" and .Test == "TestNodeMemoryPlanEnforcesAndSheds" and
             (.Output | contains("node memory process:") and contains("shed_small=0"))) | .Test' "${result}" | wc -l)" -eq 1
+          test "$(jq -r 'select(.Action == "output" and .Test == "TestNodeMemoryPlanEnforcesAndSheds" and
+            (.Output | contains("SQLSTATE histogram:") and (contains("XX000=") | not))) | .Test' "${result}" | wc -l)" -eq 1
       - name: Upload node memory evidence
         if: always()
         uses: actions/upload-artifact@v4

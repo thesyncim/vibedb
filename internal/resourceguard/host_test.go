@@ -2,13 +2,14 @@ package resourceguard
 
 import (
 	"errors"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/nodemem"
 )
 
 func TestParseCgroupLimit(t *testing.T) {

@@ -60,7 +60,7 @@ func (client *AuthenticatedReplicatedClient) probeReplicatedBound(
 	}
 	response, err := mc.mux.RoundTrip(ctx, request)
 	poison := false
-	if err == nil && !validReplicatedUnauthorizedWithoutState(response) {
+	if err == nil && !validReplicatedTerminalWithoutState(response) {
 		if catalog && response != nil && catalogCommandProgression(route.Command, response.State.Fence.Command) {
 			route.Command = response.State.Fence.Command
 		}
@@ -144,7 +144,7 @@ func (executor *ReplicatedExecutor) probeReplicated(ctx context.Context, route R
 	attempt, cancel := context.WithTimeout(ctx, executor.attemptTimeout)
 	defer cancel()
 	response, err := observer.ProbeReplicated(attempt, route, endpoint, capability)
-	if err != nil || validReplicatedUnauthorizedWithoutState(response) {
+	if err != nil || validReplicatedTerminalWithoutState(response) {
 		return response, endpoint, err
 	}
 	observed, err := bindReplicatedObservation(route, endpoint, response)

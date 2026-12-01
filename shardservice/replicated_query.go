@@ -3,7 +3,6 @@ package shardservice
 import (
 	"context"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"runtime/trace"
 	"sync"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"

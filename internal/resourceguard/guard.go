@@ -21,13 +21,13 @@ package resourceguard
 import (
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"io"
 	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 )

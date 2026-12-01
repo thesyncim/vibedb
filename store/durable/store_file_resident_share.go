@@ -29,8 +29,8 @@ func residentShareFor(options Options) *nodemem.Share {
 // window, buffer count, free folding) is identical to the preferred
 // budget's. A smaller grant therefore shrinks only the read cache; it never
 // changes which transactions the collection accepts. The minimum is always
-// granted, even past the share: that shortfall is recorded as page-cache
-// over-commit, never an open failure. Everything above the minimum stays
+// granted, even past the share: that excess is recorded as a page-cache
+// grant past the share, never an open failure. Everything above the minimum stays
 // within the share.
 //
 // Grants are fixed for the collection's lifetime: a collection opened while

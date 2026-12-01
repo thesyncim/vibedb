@@ -27,8 +27,10 @@ var (
 	ErrClientClosed = errors.New("gateway: shard client is closed")
 	// ErrShardDeadlineExceeded reports a shard whose execution budget elapsed.
 	ErrShardDeadlineExceeded = errors.New("gateway: shard deadline exceeded")
-	// ErrResultLimit reports a result that exceeded the request's row or byte cap.
-	ErrResultLimit = errors.New("gateway: shard result limit exceeded")
+	// ErrResultLimit reports a result that exceeded the request's row or byte
+	// cap. It is a configured limit, so PostgreSQL clients see 54000
+	// (program_limit_exceeded), never an internal error.
+	ErrResultLimit error = resultLimitError{}
 	// ErrMalformedRequest reports a request the shard refused as not well-formed.
 	ErrMalformedRequest = errors.New("gateway: shard rejected the request as malformed")
 	// ErrReadPolicyUnsupported reports a consistency policy the shard cannot
@@ -88,12 +90,24 @@ func (e *ShardError) Error() string { return e.Message }
 
 func (e *ShardError) Unwrap() error { return e.sentinel }
 
+// resultLimitError is ErrResultLimit: a configured row or byte cap, reported
+// to PostgreSQL clients as program_limit_exceeded.
+type resultLimitError struct{}
+
+func (resultLimitError) Error() string    { return "gateway: shard result limit exceeded" }
+func (resultLimitError) SQLState() string { return "54000" }
+
 // SQLState exposes an authenticated shard SQL diagnostic to protocol
-// adapters. It is empty for legacy malformed-request errors, which therefore
-// retain their fail-closed XX000 behavior.
+// adapters. A resource-limit frame without a diagnostic is a configured row
+// or byte cap and reports 54000 like ErrResultLimit. It is empty for legacy
+// malformed-request errors, which therefore retain their fail-closed XX000
+// behavior.
 func (e *ShardError) SQLState() string {
 	if e == nil {
 		return ""
+	}
+	if e.sqlState == "" && e.Kind == shardservice.ErrorResourceLimit {
+		return resultLimitError{}.SQLState()
 	}
 	return e.sqlState
 }

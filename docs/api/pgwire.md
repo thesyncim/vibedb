@@ -134,7 +134,10 @@ SELECT pg_stat_statements_reset();
   No other dotted name is accepted.
 - **Errors & SQLSTATEs:** `42601` syntax, `0A000` unsupported, `23503` foreign
   key violation, `23505` unique, `23514` check constraint, `40001`
-  serialization, `54000` resource cap, `57014` cancellation/timeout, `08P01`
+  serialization, `54000` resource cap, `53200` node memory (a share
+  refusal, a shed statement, or a tripped memory watermark at the gateway or
+  an RF3 shard; retry later), `53100` free-disk watermark (retry later),
+  `57014` cancellation/timeout, `08P01`
   protocol violation, `40003` unknown outcome (reconnect and reconcile; never
   blind-retry). On the cluster endpoint a standalone write the shard refuses
   for its data (duplicate primary key, `NOT NULL`, column type) is reported as

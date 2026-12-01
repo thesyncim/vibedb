@@ -219,7 +219,7 @@ func TestObserveShedsWhenShareIsUnderThreshold(t *testing.T) {
 	small.Release()
 }
 
-func TestPageCacheReserveAtLeastOvercommitsOnlyTheMinimum(t *testing.T) {
+func TestPageCacheReserveAtLeastExceedsShareOnlyByTheMinimum(t *testing.T) {
 	ledger := testLedger(t, 100<<20) // page cache 30 MiB
 	var logged []string
 	ledger.SetLogf(func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) })
@@ -229,18 +229,18 @@ func TestPageCacheReserveAtLeastOvercommitsOnlyTheMinimum(t *testing.T) {
 		t.Fatalf("first grant = %d, %v", first, err)
 	}
 	second, err := share.ReserveAtLeast(20<<20, 1<<20)
-	if err != nil || second != 10<<20 || share.Overcommit() != 0 {
-		t.Fatalf("shrunk grant = %d, %v, over %d", second, err, share.Overcommit())
+	if err != nil || second != 10<<20 || share.OverShare() != 0 {
+		t.Fatalf("shrunk grant = %d, %v, over %d", second, err, share.OverShare())
 	}
 	// The share is full: the next collection still gets exactly its minimum.
 	third, err := share.ReserveAtLeast(20<<20, 3<<20)
-	if err != nil || third != 3<<20 || share.Overcommit() != 3<<20 || share.Refused() != 1 {
-		t.Fatalf("over-committed grant = %d, %v, over %d", third, err, share.Overcommit())
+	if err != nil || third != 3<<20 || share.OverShare() != 3<<20 || share.Refused() != 1 {
+		t.Fatalf("grant past the share = %d, %v, over %d", third, err, share.OverShare())
 	}
 	fourth, _ := share.ReserveAtLeast(20<<20, 1<<20) // over 4 MiB: no new line
 	fifth, _ := share.ReserveAtLeast(20<<20, 2<<20)  // over 6 MiB: doubled
 	if len(logged) != 2 || !strings.Contains(logged[1], "a bound of") {
-		t.Fatalf("over-commit log lines = %q", logged)
+		t.Fatalf("excess-grant log lines = %q", logged)
 	}
 	if got, want := BoundCovering(uint64(share.Used())), uint64(share.Used())*100/30; got < want || got > want+100 {
 		t.Fatalf("covering bound %d, want about %d", got, want)
@@ -251,7 +251,7 @@ func TestPageCacheReserveAtLeastOvercommitsOnlyTheMinimum(t *testing.T) {
 	for _, grant := range []int64{first, second, third, fourth, fifth} {
 		share.Release(grant)
 	}
-	if share.Overcommit() != 0 {
-		t.Fatal("release left over-commit")
+	if share.OverShare() != 0 {
+		t.Fatal("release left an excess grant")
 	}
 }

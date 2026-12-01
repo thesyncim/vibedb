@@ -2,11 +2,12 @@ package resourceguard
 
 import (
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"os"
 	"runtime/debug"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/nodemem"
 )
 
 // MaxMemoryFlagUsage is the shared help text of every command's
