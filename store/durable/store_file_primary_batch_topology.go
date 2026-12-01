@@ -30,6 +30,16 @@ func (c *Collection) canAbsorbOverlayIntoBatchTopology(
 		len(c.primaryPendingOverflowRetire) != 0 {
 		return false
 	}
+	if c.primaryExactActive() {
+		// A pending overlay row on an exact-indexed collection already has
+		// published exact records at its overlay slot. The structural commit
+		// diffs each bucket's posting contribution against its published leaf
+		// image, which holds none of those rows, so absorbing them would leave
+		// their records neither retracted nor rebased. Fold the overlay first,
+		// as the single-key split does, so the image is the whole published
+		// state.
+		return false
+	}
 	overlay := c.primaryUnifiedOverlay
 	return overlay.bucketCount.Load() == 1 && overlay.pendingBucket(source)
 }

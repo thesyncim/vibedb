@@ -463,17 +463,6 @@ func (h *randomIngestHarness) leafRows(tb testing.TB) (minRows, median, maxRows,
 	return rows[0], rows[len(rows)/2], maxRows, nearMax
 }
 
-// randomIngestSkipKnownFailure skips the standalone indexed Update variants:
-// on origin/main they fail at the first split of a leaf that crosses 256
-// rows ("ordered primary leaf split required ... corrupt exact-term index
-// leaf"), independent of key order and of the cut policy measured here.
-func randomIngestSkipKnownFailure(tb testing.TB, v randomIngestVariant, err error) {
-	if v.lane == randomIngestUpdate &&
-		(v.shape == randomIngestJSON200 || v.shape == randomIngestJSON2700) {
-		tb.Skipf("known indexed batch-split failure: %v", err)
-	}
-}
-
 func (h *randomIngestHarness) fileBytes(tb testing.TB) int64 {
 	info, err := os.Stat(filepath.Join(h.dir, "system.vjc"))
 	if err != nil {
@@ -525,7 +514,6 @@ func TestRandomKeyBatchIngestReport(t *testing.T) {
 			for i := 1; i <= ops; i++ {
 				start := time.Now()
 				if err := h.op(); err != nil {
-					randomIngestSkipKnownFailure(t, v, err)
 					t.Fatalf("op %d: %v", i, err)
 				}
 				lat = append(lat, time.Since(start))
@@ -568,7 +556,6 @@ func BenchmarkRandomKeyBatchIngest(b *testing.B) {
 			h := newRandomIngestHarness(b, b.TempDir(), v, 1)
 			for i := range preload {
 				if err := h.op(); err != nil {
-					randomIngestSkipKnownFailure(b, v, err)
 					b.Fatalf("preload %d: %v", i, err)
 				}
 			}
@@ -577,7 +564,6 @@ func BenchmarkRandomKeyBatchIngest(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				if err := h.op(); err != nil {
-					randomIngestSkipKnownFailure(b, v, err)
 					b.Fatal(err)
 				}
 			}

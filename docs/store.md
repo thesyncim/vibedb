@@ -43,7 +43,9 @@ file descriptors, page geometry, `OpaqueValues`, or I/O backends.
 - **Batches:** `Collection.Update` provides logical failure-atomic publication
   (rows + exact indexes together). Topology preparation may publish a
   content-equivalent topology generation so `Generation may advance` even if a
-  later step fails.
+  later step fails. A batch that splits a leaf of an exact-indexed collection
+  first checkpoints the rows already acknowledged, so the split publishes
+  against a leaf image that holds every indexed row.
 - **Snapshots & open cost:** Close snapshots promptly (`SnapshotInto` reuses
   storage) or retired extents will block writers. Opening an exact-indexed
   collection rebuilds its resident index epoch from persisted leaves.

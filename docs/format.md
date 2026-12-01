@@ -47,7 +47,10 @@ of a checkpoint group with `OverlaySlotGeometry`, keeps 256-slot leaves of at
 most 256 rows. A single-row write into a full leaf splits it at the
 median row. A batch that overflows a leaf first publishes a
 content-equivalent split into K ranges (K from the canonical span planner),
-then the batch itself. If every new key sorts after the leaf's last row
+then the batch itself. The split follows a checkpoint of the rows already
+acknowledged; a collection without an exact index skips that checkpoint when
+the only pending rows are the leaf's own row overlay and folds them into the
+split instead. If every new key sorts after the leaf's last row
 (time-ordered ingest), the cuts are the planner's maximal prefixes, so full
 leaves stay full. Otherwise the K−1 cuts sit at equal-weight quantiles of the
 leaf and batch keys, provided each range is still one canonical span for both
