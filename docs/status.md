@@ -193,15 +193,23 @@ See [durability](durability.md) for per-platform sync barriers.
   sort before a leaf's last row are never treated as appends: time-ordered
   keys followed by a fixed higher key fill compact leaves to about half.
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
-  RF3 native data requests above memory and free-disk watermarks in the
-  gateway, `serve-node`, and `serve-rf3`. On Linux it samples resident
-  anonymous memory, derives its watermark and the Go soft memory limit from
-  the cgroup limit, and fails startup when listener caps cannot fit in
-  `RLIMIT_NOFILE`. It is admission control only: running work is not shed,
-  outbound connection pools are not budgeted, and the Linux paths (cgroup,
-  `/proc`) are covered by unit tests only, not by a process qualification
-  gate. The kernel OOM
-  killer and `EMFILE` remain the hard ceilings. See
+  RF3 native data requests (socket or in-process) above memory and free-disk
+  watermarks in the gateway, `serve-node`, and `serve-rf3`. On Linux it
+  samples resident anonymous memory, derives its watermark and the Go soft
+  memory limit from the cgroup limit, and fails startup when listener caps
+  cannot fit in `RLIMIT_NOFILE`. With a finite memory bound the node also
+  enforces one memory plan on admitted work: SQL reads reserve their result
+  and workspace growth from a query share and fail with SQLSTATE
+  `53200` when it is full, collection page caches are granted from a
+  page-cache share (shrinking to their dirty-transaction minimum, then
+  refusing to open), and a sample above the watermark cancels the largest
+  running statements that hold at least 1 MiB. Raft and connection buffers are only reported against
+  the plan; Go runtime overhead, full-text index builds, and the other items
+  listed in the limits reference are not accounted. Free-disk limits remain
+  admission control only, outbound connection pools are not budgeted, and the
+  Linux paths (cgroup, `/proc`) and shedding are covered by unit tests only,
+  not by a process qualification gate. The kernel OOM killer and `EMFILE`
+  remain the hard ceilings. See
   [defaults and limits](reference/limits.md#process-memory-and-file-descriptors).
 
 ## Verification and compatibility

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,7 +29,7 @@ const (
 // PostgreSQLBackend exposes distributed reads and optional durable autocommit
 // writes, never an embedded database or a replica-local mutation path.
 type PostgreSQLBackend struct {
-	Executor *Executor
+	Executor  *Executor
 	Authorize func(pgwire.SessionIdentity) (serviceauthz.Authority, error)
 	// AuthorizeCapabilities optionally resolves both the backing Authority and
 	// the explicit SQL capability subset (CapabilityDataRead,
@@ -134,6 +135,10 @@ type postgresSession struct {
 	// transaction. Neither is captured by a cached or prepared statement.
 	readPolicy shardservice.ReadPolicy
 	staleness  time.Duration
+	// memory is the current statement's reservation against the node query
+	// share; active between beginStatement and endStatement when the process
+	// installed a node memory ledger.
+	memory nodemem.Reservation
 }
 
 func (s *postgresSession) releaseMaterialized() error {
@@ -273,6 +278,10 @@ func (s *postgresSession) beginStatement(parent context.Context) (context.Contex
 		s.stmtCtx.cancel(context.Canceled)
 	}
 	s.cancelMu.Unlock()
+	s.memory.Begin(nodemem.Installed())
+	if s.memory.Active() && s.flag != nil {
+		s.flag.BindShed(s.memory.ShedSignal())
+	}
 	return ctx, nil
 }
 
@@ -281,6 +290,32 @@ func (s *postgresSession) endStatement() {
 	s.stmtCtxActive = false
 	s.stmtCtx = s.stmtCtx.disarm()
 	s.cancelMu.Unlock()
+	// Unbind before pgwire inspects the session flag again: a shed statement
+	// must not read as a client cancellation (57014) afterwards.
+	if s.memory.Active() && s.flag != nil {
+		s.flag.BindShed(nil)
+	}
+	s.memory.Release()
+}
+
+// statementMemory is the ExecOptions.Memory of the current statement, or nil
+// when the node has no memory plan.
+func (s *postgresSession) statementMemory() *nodemem.Reservation {
+	if s.memory.Active() {
+		return &s.memory
+	}
+	return nil
+}
+
+// statementError reports a statement the node shed for memory as
+// nodemem.ErrQueryShed (SQLSTATE 53200) instead of a cancellation.
+func (s *postgresSession) statementError(err error) error {
+	// The statement context is armed with the session flag, so a shed can
+	// also surface as the context's cancellation.
+	if err != nil && s.memory.Shed() && (errors.Is(err, query.ErrCanceled) || errors.Is(err, context.Canceled)) {
+		return nodemem.ErrQueryShed
+	}
+	return err
 }
 
 func (s *postgresSession) Cancel() {
@@ -858,7 +893,7 @@ func (p *postgresStatement) lockingReadError() error {
 		"SELECT ... FOR UPDATE/SHARE is not supported on the cluster endpoint: it takes no row locks, and a concurrent write to the rows read would not stop the transaction from committing")
 }
 
-func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
+func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) (err error) {
 	s := p.session
 	if s.state == driver.SessionClosed {
 		return driver.ErrSessionClosed
@@ -872,11 +907,14 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	if err := p.lockingReadError(); err != nil {
 		return err
 	}
-	ctx, err := s.beginStatement(ctx)
+	ctx, err = s.beginStatement(ctx)
 	if err != nil {
 		return err
 	}
-	defer s.endStatement()
+	defer func() {
+		err = s.statementError(err)
+		s.endStatement()
+	}()
 	if p.local {
 		if p.explain && !p.analyze {
 			plan, err := p.compiled.ExplainBoundWith(args, query.ExplainOptions{})
@@ -886,7 +924,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 		}
 		started := time.Now()
-		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate}}
+		exec := &query.Exec{Options: query.ExecOptions{Cancel: s.flag, Memory: s.statementMemory(), ResultRows: s.rows, ResultBytes: s.bytes, IntermediateBytes: s.intermediate}}
 		cursor, err := p.compiled.RunInto(exec, query.Source{}, args)
 		if err != nil {
 			exec.Release()
@@ -936,6 +974,7 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 		execOpts := query.ExecOptions{
 			Cancel:            s.flag,
+			Memory:            s.statementMemory(),
 			ResultRows:        s.rows,
 			ResultBytes:       s.bytes,
 			IntermediateBytes: s.intermediate,

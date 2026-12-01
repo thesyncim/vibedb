@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"strings"
 
@@ -507,6 +508,9 @@ func (result DriveResult) Progressed() bool { return result.Kind != DriveIdle }
 // Runtime is a non-serving kernel. Proposal success means only local core
 // admission. It does not certify leadership, commit, apply, or a client result.
 type Runtime struct {
+	// memory is the node ledger this group's raftmodel.GroupWorstCaseBytes is
+	// reported to, from construction until Close completes.
+	memory          *nodemem.Ledger
 	wal             *raftstore.Store
 	stable          runtimeStableStore
 	database        *sqldriver.Database
@@ -519,13 +523,13 @@ type Runtime struct {
 	pipelined       *pipelinedRuntime
 	nodePersistence *NodeRuntimePersistence
 
-	proposalBatchEntries     int
-	proposalBatchBytes       int64
-	promotionScan            durablePromotionScan
-	configurationReplay      *runtimeConfigurationReplay
-	authority                *runtimeAuthority
-	leaderTransfer           *leaderTransferState
-	leaderTransferSequence   uint64
+	proposalBatchEntries   int
+	proposalBatchBytes     int64
+	promotionScan          durablePromotionScan
+	configurationReplay    *runtimeConfigurationReplay
+	authority              *runtimeAuthority
+	leaderTransfer         *leaderTransferState
+	leaderTransferSequence uint64
 	failure                error
 	state                  runtimeLifecycleState
 }
@@ -803,6 +807,10 @@ func adoptRuntime(
 		if err != nil {
 			return runtime.abortAdoption(fmt.Errorf("raftmember: construct append lane: %w", err))
 		}
+	}
+	if ledger := nodemem.Installed(); ledger != nil {
+		ledger.Raft.Add(raftmodel.GroupWorstCaseBytes)
+		runtime.memory = ledger
 	}
 	return runtime, nil
 }
@@ -2085,5 +2093,9 @@ func (runtime *Runtime) Close() error {
 	runtime.stable = nil
 	runtime.nodePersistence = nil
 	runtime.state = runtimeClosed
+	if runtime.memory != nil {
+		runtime.memory.Raft.Add(-raftmodel.GroupWorstCaseBytes)
+		runtime.memory = nil
+	}
 	return checkpointErr
 }

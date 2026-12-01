@@ -15,6 +15,14 @@ const (
 	MaxUncommittedEntriesSize = 64 << 20
 	MaxInflightMsgs           = 64
 	MaxInflightBytes          = 8 << 20
+
+	// GroupWorstCaseBytes is the memory one RF3 group's Raft buffers can hold
+	// at once under these limits, as its leader: the uncommitted log tail,
+	// one committed Ready batch, and a full inflight window to each of two
+	// followers. The node memory plan reports hosted groups times this
+	// constant against its raft share; it is not reserved, because refusing a
+	// replica for a worst case the group rarely reaches would break placement.
+	GroupWorstCaseBytes = MaxUncommittedEntriesSize + MaxCommittedSizePerReady + 2*MaxInflightBytes
 )
 
 // NewConfig returns the audited baseline configuration for one Raft member.

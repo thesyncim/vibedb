@@ -17,7 +17,12 @@ Applied at startup by `vibedb-gateway serve`, `vibedb-shard serve-node`, and
 | Memory admission watermark (`-max-memory-bytes`) | unset: 90% of a finite cgroup memory limit, else disabled; explicit `0` disables | default |
 | Memory sample | Linux: `RssAnon` (resident anonymous memory); elsewhere or on read failure: Go-runtime memory not released to the OS plus mapped off-heap arenas (an upper bound) | invariant |
 | Sample refresh | at most every 250 ms | invariant |
-| Go soft memory limit | 80% of min(cgroup limit, explicit `-max-memory-bytes`), only when `GOMEMLIMIT` is unset | default |
+| Node memory plan bound | the memory watermark, capped at 90% of a finite cgroup limit; none when the watermark is disabled | default |
+| Plan shares of the bound | page cache 30% and query 35% (reserved); Raft 15% and connections 10% (reported); headroom 10% (never charged) | invariant |
+| Statement reservation quantum | 32 KiB per per-statement budget; shed candidates from 1 MiB | invariant |
+| Shedding | starts when a sample exceeds the bound, stops when one falls below 15/16 of it; cancels the largest running statements holding at least 1 MiB until the live query charge is at most half its value at the trip (and at most half the share) | invariant |
+| Collection resident minimum | its exact dirty-transaction residency: about 17 MiB for RF3 system and capture collections, about 23 MiB for a default SQL table | derived |
+| Go soft memory limit | with a plan: the bound minus the page-cache share; with the watermark disabled: 80% of the cgroup limit; only when `GOMEMLIMIT` is unset | default |
 | Free-disk watermark (`-min-free-disk-bytes`) | `0` (disabled) | default |
 | File-descriptor reserve beyond listener caps | 1,024 | invariant |
 
@@ -26,10 +31,32 @@ The cgroup limit is the minimum finite `memory.max` (v2) or
 read once. Startup fails with the required `ulimit -n` value when the sum of
 listener connection caps plus the reserve exceeds the soft `RLIMIT_NOFILE`;
 outbound connection pools are not budgeted beyond the reserve. Above a
-watermark, new gateway SQL requests and network data reads and writes on the
-RF3 native service are refused as retryable unavailability; Raft replication,
-snapshots, control, topology, and transaction-recovery traffic are never
-gated. The kernel OOM killer and `EMFILE` remain the hard ceilings.
+watermark, new gateway SQL requests and data reads and writes on the RF3
+native service, over a socket or dispatched in process by an embedded gateway,
+are refused as retryable unavailability; Raft replication, snapshots, control,
+topology, and transaction-recovery traffic are never gated.
+
+The node memory plan (`internal/nodemem`) applies to already admitted work.
+Every SQL read a gateway PostgreSQL session executes (including a `RETURNING`
+projection) and every RF3 shard SQL read reserves from the query share as its result, heap-work, aggregate, and
+join-pair budgets grow, before the storage grows (join pair addresses are
+charged when committed). A statement whose next quantum does not fit fails
+with SQLSTATE `53200` (out_of_memory); it is not retried on a larger tier.
+Each durable collection's resident budget (64 MiB by default) is granted from
+the page-cache share when it opens: with less left it gets the largest budget
+down to its exact dirty-transaction minimum, and below that the open fails, so
+a node opens at most (page-cache share / minimum) collections. When a memory
+sample crosses the bound, the largest running statements holding at least
+1 MiB are cancelled and fail with SQLSTATE `53200`; smaller statements are
+never shed, and a trip with no such statement running cancels nothing. Not accounted: Go runtime overhead
+and goroutine stacks; Raft buffers (reported as 84 MiB per hosted group);
+PostgreSQL session buffers (reported as 80 MiB per session); durable executor
+batch frontiers and fixed worker storage; warm capacity retained by pooled
+executors; results a gateway has returned and is still sending; gateway
+merging of shard rows; SQL write execution inside the embedded SQL driver
+(DML apply and `INSERT ... SELECT` staging); full-text index builds; committer, retirement, and
+snapshot-transfer buffers. The embedded library has no plan. The kernel OOM
+killer and `EMFILE` remain the hard ceilings.
 
 ## Facade, transactions, and full-text search
 

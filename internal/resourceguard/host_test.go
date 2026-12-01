@@ -2,6 +2,7 @@ package resourceguard
 
 import (
 	"errors"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"os"
 	"path/filepath"
@@ -157,6 +158,8 @@ func TestCgroupMemoryLimitOffLinux(t *testing.T) {
 
 func TestPlanProcessMemory(t *testing.T) {
 	const gib = uint64(1 << 30)
+	node := func(bound uint64) nodemem.Plan { return nodemem.PlanFor(bound) }
+	goLimit := func(bound uint64) int64 { return int64(nodemem.PlanFor(bound).GoHeapBytes()) }
 	for _, test := range []struct {
 		name          string
 		configured    uint64
@@ -165,38 +168,47 @@ func TestPlanProcessMemory(t *testing.T) {
 		envSet        bool
 		want          MemoryPlan
 	}{
-		{name: "nothing known is a no-op", want: MemoryPlan{}},
+		{name: "no bound: no plan, runtime untouched", want: MemoryPlan{}},
 		{
-			name: "cgroup derives watermark and Go limit", cgroup: 10 * gib,
+			name: "cgroup derives watermark, plan, and Go limit", cgroup: 10 * gib,
 			want: MemoryPlan{CgroupLimitBytes: 10 * gib, MaxMemoryBytes: 9 * gib, Derived: true,
-				GoMemoryLimitBytes: int64(8 * gib), GoMemoryLimitSet: true},
+				GoMemoryLimitBytes: goLimit(9 * gib), GoMemoryLimitSet: true, Node: node(9 * gib)},
 		},
 		{
-			name: "GOMEMLIMIT set keeps runtime limit untouched", cgroup: 10 * gib, envSet: true,
-			want: MemoryPlan{CgroupLimitBytes: 10 * gib, MaxMemoryBytes: 9 * gib, Derived: true},
+			name: "GOMEMLIMIT set keeps runtime limit untouched but still plans", cgroup: 10 * gib, envSet: true,
+			want: MemoryPlan{CgroupLimitBytes: 10 * gib, MaxMemoryBytes: 9 * gib, Derived: true, Node: node(9 * gib)},
 		},
 		{
-			name: "explicit watermark is authoritative and bounds Go limit", configured: 5 * gib, configuredSet: true, cgroup: 10 * gib,
+			name: "explicit watermark is authoritative and bounds the plan", configured: 5 * gib, configuredSet: true, cgroup: 10 * gib,
 			want: MemoryPlan{CgroupLimitBytes: 10 * gib, MaxMemoryBytes: 5 * gib,
-				GoMemoryLimitBytes: int64(4 * gib), GoMemoryLimitSet: true},
+				GoMemoryLimitBytes: goLimit(5 * gib), GoMemoryLimitSet: true, Node: node(5 * gib)},
 		},
 		{
-			name: "explicit zero disables admission but cgroup bounds GC", configuredSet: true, cgroup: 10 * gib,
+			name: "explicit zero disables admission and the plan but cgroup bounds GC", configuredSet: true, cgroup: 10 * gib,
 			want: MemoryPlan{CgroupLimitBytes: 10 * gib, GoMemoryLimitBytes: int64(8 * gib), GoMemoryLimitSet: true},
 		},
 		{
-			name: "explicit without cgroup", configured: 10 * gib, configuredSet: true,
-			want: MemoryPlan{MaxMemoryBytes: 10 * gib, GoMemoryLimitBytes: int64(8 * gib), GoMemoryLimitSet: true},
+			name: "explicit without cgroup (flag bound)", configured: 10 * gib, configuredSet: true,
+			want: MemoryPlan{MaxMemoryBytes: 10 * gib, GoMemoryLimitBytes: goLimit(10 * gib), GoMemoryLimitSet: true, Node: node(10 * gib)},
 		},
 		{
-			name: "cgroup below explicit bounds Go limit", configured: 20 * gib, configuredSet: true, cgroup: 10 * gib,
+			name: "flag bound with GOMEMLIMIT set", configured: 10 * gib, configuredSet: true, envSet: true,
+			want: MemoryPlan{MaxMemoryBytes: 10 * gib, Node: node(10 * gib)},
+		},
+		{
+			name: "cgroup below explicit caps the plan at the derived watermark", configured: 20 * gib, configuredSet: true, cgroup: 10 * gib,
 			want: MemoryPlan{CgroupLimitBytes: 10 * gib, MaxMemoryBytes: 20 * gib,
-				GoMemoryLimitBytes: int64(8 * gib), GoMemoryLimitSet: true},
+				GoMemoryLimitBytes: goLimit(9 * gib), GoMemoryLimitSet: true, Node: node(9 * gib)},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := planProcessMemory(test.configured, test.configuredSet, test.cgroup, test.envSet); got != test.want {
+			got := planProcessMemory(test.configured, test.configuredSet, test.cgroup, test.envSet)
+			if got != test.want {
 				t.Fatalf("plan = %+v, want %+v", got, test.want)
+			}
+			if got.Node.Finite() && got.GoMemoryLimitSet && uint64(got.GoMemoryLimitBytes)+got.Node.PageCacheBytes != got.Node.BoundBytes {
+				t.Fatalf("Go limit %d plus page-cache share %d is not the bound %d",
+					got.GoMemoryLimitBytes, got.Node.PageCacheBytes, got.Node.BoundBytes)
 			}
 		})
 	}

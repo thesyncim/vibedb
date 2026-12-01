@@ -2,6 +2,7 @@ package shardservice
 
 import (
 	"errors"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -23,6 +24,8 @@ func classifySQLDiagnostic(err error) (SQLDiagnostic, bool) {
 	message := err.Error()
 	hint := ""
 	switch {
+	case errors.Is(err, nodemem.ErrQueryMemory), errors.Is(err, nodemem.ErrQueryShed):
+		code = nodemem.SQLStateOutOfMemory
 	case errors.Is(err, query.ErrCardinalityViolation):
 		code = "21000"
 	case errors.Is(err, query.ErrParameterType), errors.Is(err, query.ErrScalarType):

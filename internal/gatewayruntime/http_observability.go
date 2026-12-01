@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/nodemem"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -143,6 +145,11 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 		if src.NodeMetrics != nil {
 			src.NodeMetrics(&buf)
 		}
+		var pgSessions uint64
+		if src.PGWire != nil {
+			pgSessions = src.PGWire().SessionsActive
+		}
+		writePrometheusNodeMemoryMetrics(&buf, nodemem.Installed(), pgSessions)
 		if src.PGWire != nil {
 			writePrometheusPGWireMetrics(&buf, src.PGWire())
 		}
@@ -510,4 +517,52 @@ func stopGatewayObservabilityHTTP(srv *http.Server, done <-chan struct{}) error 
 		<-done
 	}
 	return err
+}
+
+// writePrometheusNodeMemoryMetrics publishes the node memory plan: every
+// share's size and current charge, refusals of the enforced shares, and the
+// shed counters. Without a plan it publishes only
+// vibedb_memory_plan_bound_bytes 0, which says the node has no finite bound.
+func writePrometheusNodeMemoryMetrics(buf *bytes.Buffer, ledger *nodemem.Ledger, pgSessions uint64) {
+	stats := ledger.Stats()
+	buf.WriteString("# HELP vibedb_memory_plan_bound_bytes Memory the node memory plan divides into shares (the admission watermark); 0 means no finite bound and no plan.\n")
+	buf.WriteString("# TYPE vibedb_memory_plan_bound_bytes gauge\n")
+	fmt.Fprintf(buf, "vibedb_memory_plan_bound_bytes %d\n", stats.Plan.BoundBytes)
+	if ledger == nil {
+		return
+	}
+	connections := stats.ConnectionsReported + int64(min(pgSessions, uint64(math.MaxInt64)/pgwire.SessionWorstCaseBytes))*pgwire.SessionWorstCaseBytes
+	buf.WriteString("# HELP vibedb_memory_share_bytes Size of each node memory share.\n")
+	buf.WriteString("# TYPE vibedb_memory_share_bytes gauge\n")
+	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"page_cache\",mode=\"enforced\"} %d\n", stats.Plan.PageCacheBytes)
+	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"query\",mode=\"enforced\"} %d\n", stats.Plan.QueryBytes)
+	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"raft\",mode=\"reported\"} %d\n", stats.Plan.RaftBytes)
+	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"connections\",mode=\"reported\"} %d\n", stats.Plan.ConnectionBytes)
+	fmt.Fprintf(buf, "vibedb_memory_share_bytes{share=\"headroom\",mode=\"uncharged\"} %d\n", stats.Plan.HeadroomBytes)
+	buf.WriteString("# HELP vibedb_memory_share_charged_bytes Current charge of each share: reserved bytes for enforced shares; worst-case bytes of live Raft groups and PostgreSQL sessions for reported shares, which may exceed the share.\n")
+	buf.WriteString("# TYPE vibedb_memory_share_charged_bytes gauge\n")
+	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"page_cache\"} %d\n", stats.PageCacheUsed)
+	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"query\"} %d\n", stats.QueryUsed)
+	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"raft\"} %d\n", stats.RaftReported)
+	fmt.Fprintf(buf, "vibedb_memory_share_charged_bytes{share=\"connections\"} %d\n", connections)
+	buf.WriteString("# HELP vibedb_memory_share_refusals_total Reservations refused because the enforced share was full.\n")
+	buf.WriteString("# TYPE vibedb_memory_share_refusals_total counter\n")
+	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"page_cache\"} %d\n", stats.PageCacheRefused)
+	fmt.Fprintf(buf, "vibedb_memory_share_refusals_total{share=\"query\"} %d\n", stats.QueryRefused)
+	shedding := 0
+	if stats.Shedding {
+		shedding = 1
+	}
+	buf.WriteString("# HELP vibedb_memory_shedding Whether the node is shedding statements because sampled memory crossed the watermark (1) and has not yet fallen below the clear level.\n")
+	buf.WriteString("# TYPE vibedb_memory_shedding gauge\n")
+	fmt.Fprintf(buf, "vibedb_memory_shedding %d\n", shedding)
+	buf.WriteString("# HELP vibedb_memory_shed_trips_total Transitions into shedding.\n")
+	buf.WriteString("# TYPE vibedb_memory_shed_trips_total counter\n")
+	fmt.Fprintf(buf, "vibedb_memory_shed_trips_total %d\n", stats.ShedTrips)
+	buf.WriteString("# HELP vibedb_memory_shed_statements_total Statements cancelled to shed memory (SQLSTATE 53200).\n")
+	buf.WriteString("# TYPE vibedb_memory_shed_statements_total counter\n")
+	fmt.Fprintf(buf, "vibedb_memory_shed_statements_total %d\n", stats.ShedQueries)
+	buf.WriteString("# HELP vibedb_memory_shed_bytes_total Query-share bytes held by statements when they were shed.\n")
+	buf.WriteString("# TYPE vibedb_memory_shed_bytes_total counter\n")
+	fmt.Fprintf(buf, "vibedb_memory_shed_bytes_total %d\n", stats.ShedBytes)
 }

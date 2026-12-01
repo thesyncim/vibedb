@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"math"
 	"slices"
 	"strings"
@@ -233,7 +234,18 @@ type Options struct {
 	// without a private physical reservation. Write and sync failures still
 	// propagate; a disk-full filesystem may refuse an overwrite.
 	PortableSealedCapacity bool
-	ResidentBytes          int64
+	// ResidentBytes is the collection's preferred resident budget (page cache
+	// plus overlay arena). Zero selects 64 MiB. On a serving node with a
+	// finite memory bound the budget is granted from the node page-cache
+	// share: a collection opened when the share cannot grant the preferred
+	// size receives the largest grant down to its exact dirty-transaction
+	// minimum, and the open fails with *nodemem.PageCacheShareError below
+	// that.
+	ResidentBytes int64
+	// ResidentShare overrides the share ResidentBytes is granted from. Nil
+	// selects the process node ledger's page-cache share when a serving node
+	// installed one, and no share otherwise.
+	ResidentShare *nodemem.Share
 	// ReadConcurrency bounds portable positional-read workers.
 	ReadConcurrency int
 	// ReadQueueDepth bounds one native asynchronous read submission.

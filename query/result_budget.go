@@ -135,6 +135,9 @@ func (r *Result) checkResultBudget(columns, rows int, payloadBytes int64) (int64
 	} else if err := r.checkRootResultByteBudgets(rows, required); err != nil {
 		return 0, err
 	}
+	if err := r.node.charge(required); err != nil {
+		return 0, err
+	}
 	return required, nil
 }
 
@@ -200,6 +203,10 @@ func (r *Result) admitResultBytes(additional int64) error {
 			return err
 		}
 	} else if err := r.checkRootResultByteBudgets(r.RowCount, required); err != nil {
+		r.abortResult()
+		return err
+	}
+	if err := r.node.charge(required); err != nil {
 		r.abortResult()
 		return err
 	}

@@ -11,11 +11,17 @@
 // pauses) plus the storemem and storeio anonymous mmap arena counters, which
 // the Go runtime cannot see. Disk uses platform free-space queries. Hot-path
 // AdmitRead and AdmitWrite calls perform only atomic loads in steady state.
+//
+// A serving node also binds the node memory ledger (StartNode): every memory
+// sample is passed to nodemem.Ledger.Observe, which sheds running statements
+// above the watermark, so the memory bound applies to admitted work and not
+// only to new requests.
 package resourceguard
 
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"io"
 	"runtime/metrics"
 	"sync"
@@ -47,6 +53,12 @@ type Options struct {
 	DiskPath         string
 	MinFreeDiskBytes uint64
 	SampleInterval   time.Duration
+
+	// Ledger, when non-nil, observes every memory sample: a sample above the
+	// node plan's watermark sheds in-flight statements (nodemem.Ledger.Observe).
+	// The ledger's slow path in turn drives MaybeRefresh, so statement growth
+	// samples memory without a timer.
+	Ledger *nodemem.Ledger
 
 	// Optional test hooks overriding the OS/runtime samplers.
 	sampleMemory func() uint64
@@ -81,6 +93,7 @@ type Guard struct {
 	sampleMemory func() uint64
 	sampleDisk   func(path string) (uint64, error)
 	status       io.ReaderAt
+	ledger       *nodemem.Ledger
 
 	refreshMu sync.Mutex
 	// statusBuf is the fixed pread target for status; guarded by refreshMu.
@@ -119,6 +132,7 @@ func New(opts Options) *Guard {
 		sampleMemory:     opts.sampleMemory,
 		sampleDisk:       diskFn,
 		status:           status,
+		ledger:           opts.Ledger,
 	}
 	g.Refresh()
 	return g
@@ -184,6 +198,15 @@ func (g *Guard) Snapshot() Snapshot {
 	}
 }
 
+// MaybeRefresh samples if the last sample is older than the sample interval
+// and no other goroutine is sampling. It is the node ledger's slow-path
+// sampler: lock-free (TryLock) and syscall-free while the sample is fresh.
+func (g *Guard) MaybeRefresh() {
+	if g != nil {
+		g.maybeRefresh()
+	}
+}
+
 func (g *Guard) maybeRefresh() {
 	now := time.Now().UnixNano()
 	last := g.lastSample.Load()
@@ -206,6 +229,7 @@ func (g *Guard) refreshLocked(nowNS int64) {
 		g.memSource.Store(uint32(source))
 		g.memoryBytes.Store(mem)
 		g.memTripped.Store(mem > g.maxMemoryBytes)
+		g.ledger.Observe(mem)
 	}
 	if g.minFreeDiskBytes > 0 && g.diskPath != "" {
 		if avail, err := g.sampleDisk(g.diskPath); err == nil {

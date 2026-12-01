@@ -204,6 +204,15 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnauthorized,
 		}}}, nil
 	}
+	// The resource watermark applies to in-process dispatch exactly as to a
+	// socket: the embedded gateway reaches this server from paths (catalog,
+	// distributed transactions, recovery) that do not all pass a gateway-side
+	// gate, so admission is enforced here, at the one shared entry.
+	if !server.admitReplicatedResources(&call.Request) {
+		return &replicatedReplyLease{reply: &ReplicatedReply{Response: ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable,
+		}}}, nil
+	}
 	// SubmitOwned may outlive a canceled call. Its bytes become private only
 	// after grammar, size, authentication and shared admission have succeeded.
 	// A semantic SQL read is different: executeReplicatedAuthenticatedCall runs

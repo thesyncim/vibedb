@@ -107,9 +107,9 @@ type ReplicatedResourceAdmission interface {
 }
 
 // BindResourceAdmission installs the resource watermark before the listener
-// starts. It applies to network callers only (sequential and mux streams);
-// in-process semantic dispatch from an embedded gateway is not re-gated.
-// Only client data traffic is gated: proposals carrying DataWrite (or
+// starts. It applies to network callers (sequential and mux streams) and to
+// in-process semantic dispatch from an embedded gateway (DispatchReplicated)
+// alike. Only client data traffic is gated: proposals carrying DataWrite (or
 // the unscoped capability 0) are checked with AdmitWrite, and point, batch and
 // SQL reads carrying DataRead (or 0) with AdmitRead. A rejection is the
 // definite pre-admission, state-free ReplicatedRefusalUnavailable that

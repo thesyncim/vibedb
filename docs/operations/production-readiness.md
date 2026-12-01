@@ -67,8 +67,11 @@ process test serves is seven, in `TestGatewayDevRepeatedSplitsOnDefaultTable`
    WAL/ACK keys securely.
 3. **Exact-build rollouts:** Keep every process on the same commit.
 4. **Off-host backups & alerting:** Copy server-local backups off-host; scrape
-   `/metrics`. `ResourceGuard` is admission control only; the kernel OOM
-   killer and `RLIMIT_NOFILE` remain the hard ceilings
+   `/metrics`. With a finite memory bound the node reserves statement and
+   page-cache memory and sheds the largest statements above the watermark,
+   but Raft and connection buffers, Go runtime overhead, and full-text builds
+   are not reserved; the kernel OOM killer and `RLIMIT_NOFILE` remain the
+   hard ceilings
    ([defaults and limits](../reference/limits.md#process-memory-and-file-descriptors)).
 
 ## Source map
