@@ -800,8 +800,11 @@ two-group cluster match their catalog routes at rest; they use an in-process cat
 than a real split. Command-level tests drive backup_list and backup_release over a real
 repository, including authority refusal, durability across reopen, and release while a restore
 reads an opened artifact and holds its staging copy, plus the offline command and its
-writer-lock refusal. There is no mandatory checked-in multi-process foreground-load,
-leader-loss, retention-release, or restore-readback gate, so qualification remains Partial.
+writer-lock refusal. Group cuts are taken one after another, so a multi-group transaction
+committed during collection can be certified in some groups and not others; restore refuses that
+only when it breaks a global index. There is no mandatory checked-in multi-process
+foreground-load, leader-loss, retention-release, or restore-readback gate, so qualification
+remains Partial.
 
 _Evidence:_ [E213](#evidence-213), [E214](#evidence-214), [E215](#evidence-215), [E216](#evidence-216), [E217](#evidence-217), [E218](#evidence-218), [E219](#evidence-219), [E220](#evidence-220), [E221](#evidence-221), [E222](#evidence-222)
 
