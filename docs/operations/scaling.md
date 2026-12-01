@@ -138,8 +138,12 @@ response warns that the new node's label is already in use.
 - `status` lists each active group enrollment of the operation
   (`enrollment group=... ordinal=... state=... target=... move_operation_id=...`;
   `enrollments` in JSON), so a stalled move names its row state and move.
-- `nodes` includes the node-wide `budget` throttle totals when the frontend reports pacing. They are
-  process-lifetime counters: compare against a value read before the operation.
+- `nodes` and `status` report migration throttling per node
+  (`throttled_calls`, `throttled_bytes`) and as a cluster `budget` sum. Both
+  are process-lifetime counters: a process restart resets a node's values and
+  a retired node stops reporting, so the cluster sum can drop. To measure the
+  throttling of one operation, compare each node's values against a reading
+  taken before it, per node and incarnation.
 
 ## Limitations
 

@@ -22,6 +22,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/scaling"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/servicemetrics"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -248,11 +249,32 @@ func (backend *ScalingOperatorBackend) nodesResponse(ctx context.Context, respon
 	response.GroupInventoryDigest = progress.inventoryDigest
 	response.Nodes = make([]clustercontrol.NodeStatus, 0, len(nodes))
 	acknowledged := backend.terminalDrainAcknowledgements(ctx)
+	pacing := backend.nodePacing()
 	for _, node := range nodes {
-		status := backend.nodeStatus(ctx, node, acknowledged[NodeReferenceKey{NodeID: node.NodeID, Incarnation: node.Incarnation}])
+		key := NodeReferenceKey{NodeID: node.NodeID, Incarnation: node.Incarnation}
+		status := backend.nodeStatus(ctx, node, acknowledged[key])
+		status.ThrottledCalls, status.ThrottledBytes = pacing[key].ThrottledCalls, pacing[key].ThrottledBytes
 		response.Nodes = append(response.Nodes, status)
 	}
 	return response
+}
+
+// nodePacing returns each registered node aggregate's process-lifetime
+// throttle counters keyed by the exact node incarnation that registered it.
+func (backend *ScalingOperatorBackend) nodePacing() map[NodeReferenceKey]servicemetrics.MigrationBudgetSnapshot {
+	if backend == nil || backend.distributedMetrics == nil {
+		return nil
+	}
+	count := backend.distributedMetrics.Len()
+	result := make(map[NodeReferenceKey]servicemetrics.MigrationBudgetSnapshot, count)
+	for index := 0; index < count; index++ {
+		sample, err := backend.distributedMetrics.SnapshotAt(index)
+		if err != nil || !sample.NodeAggregate || sample.NodeIncarnation == 0 {
+			continue
+		}
+		result[NodeReferenceKey{NodeID: sample.Node, Incarnation: sample.NodeIncarnation}] = sample.Budget
+	}
+	return result
 }
 
 func (backend *ScalingOperatorBackend) observeResponse(ctx context.Context, response clustercontrol.Response, operation [32]byte, waitMillis uint64) clustercontrol.Response {
@@ -612,9 +634,12 @@ func (backend *ScalingOperatorBackend) nodeStatuses(ctx context.Context) ([]clus
 	})
 	result := make([]clustercontrol.NodeStatus, 0, len(nodes))
 	acknowledged := backend.terminalDrainAcknowledgements(ctx)
+	pacing := backend.nodePacing()
 	for _, node := range nodes {
-		result = append(result, backend.nodeStatus(ctx, node,
-			acknowledged[NodeReferenceKey{NodeID: node.NodeID, Incarnation: node.Incarnation}]))
+		key := NodeReferenceKey{NodeID: node.NodeID, Incarnation: node.Incarnation}
+		status := backend.nodeStatus(ctx, node, acknowledged[key])
+		status.ThrottledCalls, status.ThrottledBytes = pacing[key].ThrottledCalls, pacing[key].ThrottledBytes
+		result = append(result, status)
 	}
 	return result, generation, revision
 }

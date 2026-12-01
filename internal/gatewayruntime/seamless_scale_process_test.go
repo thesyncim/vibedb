@@ -1953,16 +1953,13 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 			t.Fatalf("cycle %d expected initial three physical nodes: %+v", cycle+1, currentNodes)
 		}
 		physicalPeak = maxInt(physicalPeak, countSeamlessScaleServingNodes(currentNodes))
-		// Throttle counters are process-lifetime totals. This cycle's pacing
-		// proof is the increase over the counters observed before its join;
-		// a total carried over from an earlier cycle proves nothing here.
-		// A nil budget means the frontend reports no pacing yet (zero totals).
-		var cycleBudgetBase clustercontrol.BudgetStatus
-		if currentNodes.Budget != nil {
-			cycleBudgetBase = *currentNodes.Budget
-		}
-		t.Logf("scale cycle %d pacing baseline: reported=%t throttled_calls=%d throttled_bytes=%d", cycle+1,
-			currentNodes.Budget != nil, cycleBudgetBase.ThrottledCalls, cycleBudgetBase.ThrottledBytes)
+		// This cycle's pacing proof is throttling that happened during this
+		// cycle, accumulated per node incarnation from the per-node counters.
+		// The cluster-wide budget is a sum of process-lifetime counters over
+		// the live processes, so it drops when the previous cycle's retired
+		// node stops or a process restarts and cannot serve as a baseline.
+		pacing := newSeamlessScalePacingTracker(currentNodes, hex.EncodeToString(target.NodeID[:]))
+		t.Logf("scale cycle %d pacing baseline: %s", cycle+1, pacing)
 
 		joinRequestID := mustSeamlessScaleRequestID(t)
 		join := runSeamlessScaleCLI(t, ctx, vibedbBinary, "join", profilePath,
@@ -1980,7 +1977,8 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		joinPacingObserved := false
 		for _, initial := range []clustercontrol.Response{join, joinDuplicate} {
 			joinFinal = initial
-			if seamlessScalePacingObserved(initial, cycleBudgetBase) {
+			pacing.Observe(initial)
+			if seamlessScalePacingObserved(initial, pacing) {
 				joinPacingResponse = initial
 				joinPacingObserved = true
 				break
@@ -1989,7 +1987,8 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		if !joinPacingObserved && !seamlessScaleTerminalSuccess(joinFinal) {
 			if err := waitSeamlessScaleOperationWithWait(ctx, vibedbBinary, profilePath, join.OperationID, 0, func(response clustercontrol.Response) bool {
 				joinFinal = response
-				if seamlessScalePacingObserved(response, cycleBudgetBase) {
+				pacing.Observe(response)
+				if seamlessScalePacingObserved(response, pacing) {
 					joinPacingResponse = response
 					joinPacingObserved = true
 					return true
@@ -2029,7 +2028,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 			}
 		}
 		if !joinPacingObserved {
-			if seamlessScaleTerminalSuccess(joinFinal) && seamlessScaleBudgetAdvanced(joinFinal.Budget, cycleBudgetBase) &&
+			if seamlessScaleTerminalSuccess(joinFinal) && pacing.Throttled() &&
 				(joinFinal.ApplicationGroupsMoved > 0 || joinFinal.InternalGroupsMoved > 0) {
 				joinPacingResponse = joinFinal
 				joinPacingObserved = true
@@ -3221,62 +3220,6 @@ func seamlessScaleNodeIncarnation(response clustercontrol.Response, nodeID strin
 		}
 	}
 	return 0
-}
-
-func seamlessScaleTerminalSuccess(response clustercontrol.Response) bool {
-	return response.OK && response.OperationID != "" &&
-		(response.State == "complete" || response.State == "completed" || response.State == "succeeded")
-}
-
-// seamlessScaleBudgetAdvanced reports throttling after base: both counters
-// must exceed the cycle-start totals.
-func seamlessScaleBudgetAdvanced(budget *clustercontrol.BudgetStatus, base clustercontrol.BudgetStatus) bool {
-	return budget != nil && budget.ThrottledCalls > base.ThrottledCalls && budget.ThrottledBytes > base.ThrottledBytes
-}
-
-func seamlessScalePacingObserved(response clustercontrol.Response, base clustercontrol.BudgetStatus) bool {
-	if !seamlessScaleBudgetAdvanced(response.Budget, base) || seamlessScaleTerminalSuccess(response) {
-		return false
-	}
-	switch strings.ToLower(response.Phase) {
-	case "moving", "copying":
-		return true
-	default:
-		return false
-	}
-}
-
-func TestSeamlessScalePacingObservedRequiresActiveCanonicalPhase(t *testing.T) {
-	positive := clustercontrol.Response{OK: true, OperationID: "operation", State: "running", Phase: "moving",
-		Budget: &clustercontrol.BudgetStatus{ThrottledCalls: 1, ThrottledBytes: 1}}
-	if !seamlessScalePacingObserved(positive, clustercontrol.BudgetStatus{}) {
-		t.Fatal("active moving response with positive budget was rejected")
-	}
-	// A later cycle starts from the totals an earlier cycle left behind.
-	carried := clustercontrol.BudgetStatus{ThrottledCalls: 1, ThrottledBytes: 1}
-	if seamlessScalePacingObserved(positive, carried) {
-		t.Fatal("throttle totals carried over from an earlier cycle proved this cycle's pacing")
-	}
-	advanced := positive
-	advanced.Budget = &clustercontrol.BudgetStatus{ThrottledCalls: 2, ThrottledBytes: 1}
-	if seamlessScalePacingObserved(advanced, carried) {
-		t.Fatal("a throttled call without throttled bytes since the cycle start proved pacing")
-	}
-	advanced.Budget = &clustercontrol.BudgetStatus{ThrottledCalls: 2, ThrottledBytes: 2}
-	if !seamlessScalePacingObserved(advanced, carried) {
-		t.Fatal("throttling after the cycle start was rejected")
-	}
-	for name, response := range map[string]clustercontrol.Response{
-		"completed": {OK: true, OperationID: "operation", State: "complete", Phase: "moving",
-			Budget: &clustercontrol.BudgetStatus{ThrottledCalls: 1, ThrottledBytes: 1}},
-		"noncanonical phase": {OK: true, OperationID: "operation", State: "running", Phase: "move",
-			Budget: &clustercontrol.BudgetStatus{ThrottledCalls: 1, ThrottledBytes: 1}},
-		"zero budget": {OK: true, OperationID: "operation", State: "running", Phase: "moving"},
-	} {
-		if seamlessScalePacingObserved(response, clustercontrol.BudgetStatus{}) {
-			t.Fatalf("%s response incorrectly proved active pacing", name)
-		}
-	}
 }
 
 func runSeamlessScaleCommand(ctx context.Context, binary string, args ...string) int {

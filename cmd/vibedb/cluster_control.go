@@ -166,8 +166,12 @@ func writeClusterResponse(out io.Writer, response clustercontrol.Response, asJSO
 	fmt.Fprintf(out, " catalog_generation=%d directory_revision=%d safe_to_stop=%t\n",
 		response.CatalogGeneration, response.DirectoryRevision, response.SafeToStop)
 	for _, node := range response.Nodes {
-		fmt.Fprintf(out, "node=%s incarnation=%d lifecycle=%s revision=%d catalog_generation=%d safe_to_stop=%t\n",
+		fmt.Fprintf(out, "node=%s incarnation=%d lifecycle=%s revision=%d catalog_generation=%d safe_to_stop=%t",
 			node.NodeID, node.Incarnation, node.Lifecycle, node.Revision, node.CatalogGeneration, node.SafeToStop)
+		if node.ThrottledCalls != 0 || node.ThrottledBytes != 0 {
+			fmt.Fprintf(out, " throttled_calls=%d throttled_bytes=%d", node.ThrottledCalls, node.ThrottledBytes)
+		}
+		fmt.Fprintln(out)
 	}
 	for _, blocker := range response.Blockers {
 		fmt.Fprintf(out, "blocker=%s detail=%s", blocker.Code, blocker.Detail)

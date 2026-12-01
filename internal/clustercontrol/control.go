@@ -132,6 +132,13 @@ type NodeStatus struct {
 	Revision          uint64 `json:"revision"`
 	CatalogGeneration uint64 `json:"catalog_generation"`
 	SafeToStop        bool   `json:"safe_to_stop"`
+	// ThrottledCalls and ThrottledBytes are the migration-pacing counters of
+	// the node's serving process. They are process-lifetime counters: a
+	// process restart resets them and a retired node stops reporting, so a
+	// consumer measures pacing per node and incarnation, never as a delta of
+	// the cluster-wide budget sum.
+	ThrottledCalls uint64 `json:"throttled_calls,omitempty"`
+	ThrottledBytes uint64 `json:"throttled_bytes,omitempty"`
 }
 
 // Blocker identifies a concrete reference or revision preventing progress.
