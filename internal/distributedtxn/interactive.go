@@ -3,48 +3,23 @@ package distributedtxn
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"sync"
-	"sync/atomic"
-	"time"
-
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"unsafe"
 )
 
-const (
-	// DefaultMaxGroups is the default maximum number of distinct shard groups
-	// a single interactive distributed transaction may touch.
-	DefaultMaxGroups = 256
-
-	// DefaultMaxKeys is the default maximum number of tracked read+write keys
-	// in a single interactive distributed transaction.
-	DefaultMaxKeys = 65536
-
-	// DefaultMaxBytes is the default maximum staged key+value payload size
-	// in a single interactive distributed transaction (64 MiB).
-	DefaultMaxBytes int64 = 64 << 20
-
-	// DefaultMaxUncertaintyRestarts bounds in-place ReadCut restarts on a single Read.
-	DefaultMaxUncertaintyRestarts = 8
-
-	// DefaultIntentConflictRetries bounds intent-resolution retries on a single Read.
-	DefaultIntentConflictRetries = 4
-
-	// txnArenaMaxMultiplier bounds the append-only workspace arena against
-	// pathological repeated overwrites of the same key within one transaction.
-	txnArenaMaxMultiplier int64 = 4
-	txnArenaHardCapBytes  int64 = 1<<32 - 1
-)
+// DefaultMaxBytes bounds the bytes one interactive transaction may stage in
+// its workspace (keys, buffered values and the preimages its writes are
+// guarded by). The commit-time request bounds are smaller and are enforced by
+// the caller at every statement; this cap only keeps a single statement from
+// staging an unbounded amount before that check runs.
+const DefaultMaxBytes int64 = 64 << 20
 
 var (
 	// ErrTxnClosed is returned when operating on an already committed or rolled-back transaction.
 	ErrTxnClosed = errors.New("distributed transaction is already closed")
-
-	// ErrTxnRestartRequired is returned when a read encounters a version inside
-	// the HLC uncertainty window after prior reads/writes have already occurred,
-	// requiring the caller to retry the transaction at a newer snapshot timestamp.
-	ErrTxnRestartRequired = errors.New("distributed transaction restart required due to read uncertainty")
 
 	// ErrSavepointNotFound is returned when RollbackTo or ReleaseSavepoint
 	// references a savepoint name that does not exist in the active transaction.
@@ -53,450 +28,143 @@ var (
 	// ErrInvalidSavepoint is returned when a savepoint name is empty.
 	ErrInvalidSavepoint = errors.New("distributed transaction savepoint name must not be empty")
 
-	// ErrTxnLimitExceeded is returned when a transaction exceeds its configured
-	// MaxGroups, MaxKeys, or MaxBytes bound.
+	// ErrTxnLimitExceeded is returned when a transaction exceeds a size bound.
 	ErrTxnLimitExceeded = errors.New("distributed transaction resource limit exceeded")
 
-	// ErrInvalidConfig is returned by NewInteractiveCoordinator when required
-	// dependencies are missing or invalid.
-	ErrInvalidConfig = errors.New("distributed transaction coordinator configuration is invalid")
+	// ErrInvalidConfig is returned when a transaction is constructed without
+	// its required dependencies.
+	ErrInvalidConfig = errors.New("distributed transaction configuration is invalid")
+
+	// ErrWriteConflict reports that a row the transaction wrote changed
+	// between the transaction's read of it and its commit.
+	ErrWriteConflict = errors.New("distributed transaction write conflict")
+
+	// ErrSerializationFailure reports that a row a SERIALIZABLE transaction
+	// read changed before the transaction could commit.
+	ErrSerializationFailure = errors.New("distributed transaction serialization failure")
 )
 
-// RestartRequiredError wraps ErrTxnRestartRequired with the conflicting
-// timestamp observed inside the HLC uncertainty window.
-type RestartRequiredError struct {
-	GroupID    uint64
-	ObservedTS hlc.Timestamp
-}
-
-func (e *RestartRequiredError) Error() string {
-	return ErrTxnRestartRequired.Error()
-}
-
-func (e *RestartRequiredError) Unwrap() error {
-	return ErrTxnRestartRequired
-}
-
-// IsolationLevel controls commit-time conflict validation for interactive transactions.
+// IsolationLevel selects what an interactive transaction validates at commit.
 type IsolationLevel uint8
 
 const (
-	// IsolationSerializable validates both write-write conflicts and read-set
-	// freshness (preventing write-skew across shards).
-	IsolationSerializable IsolationLevel = iota
-
-	// IsolationSnapshot enforces globally consistent MVCC snapshots and
-	// first-committer-wins write-write conflict detection without read-set validation.
-	IsolationSnapshot
+	// IsolationReadCommitted guards only the rows the transaction writes: each
+	// write commits only if the row still holds the value the transaction last
+	// observed for it. Reads are not validated.
+	IsolationReadCommitted IsolationLevel = iota + 1
+	// IsolationSerializable additionally validates every row read by exact
+	// primary key: the commit fails unless each still holds the value first
+	// observed. Scans and predicate reads cannot be validated; the caller
+	// refuses them.
+	IsolationSerializable
 )
 
-// InteractiveConfig configures an InteractiveCoordinator.
-type InteractiveConfig struct {
-	Clock        *hlc.Clock
-	Decisions    DecisionStore
-	Participants ParticipantStore
-
-	Isolation IsolationLevel
-	MaxGroups int
-	MaxKeys   int
-	MaxBytes  int64
-
-	MaxUncertaintyRestarts int
-	IntentConflictRetries  int
-}
-
-// BeginOptions allows per-transaction overrides on BeginWithOptions.
-type BeginOptions struct {
-	Isolation *IsolationLevel
-	ReadCut   *hlc.ReadCut
-}
-
-// InteractiveCoordinator coordinates multi-statement interactive distributed
-// transactions with HLC global MVCC read cuts and atomic 2-phase write-intent commits.
-type InteractiveCoordinator struct {
-	cfg        InteractiveConfig
-	nextTxnID  atomic.Uint64
-	activeMu   sync.Mutex
-	activeTxns map[uint64]hlc.Timestamp
-}
-
-// NewInteractiveCoordinator validates cfg and constructs an InteractiveCoordinator.
-func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, error) {
-	if cfg.Clock == nil || cfg.Decisions == nil || cfg.Participants == nil {
-		return nil, ErrInvalidConfig
-	}
-	if cfg.MaxGroups <= 0 {
-		cfg.MaxGroups = DefaultMaxGroups
-	}
-	if cfg.MaxKeys <= 0 {
-		cfg.MaxKeys = DefaultMaxKeys
-	}
-	if cfg.MaxBytes <= 0 {
-		cfg.MaxBytes = DefaultMaxBytes
-	}
-	if cfg.MaxUncertaintyRestarts <= 0 {
-		cfg.MaxUncertaintyRestarts = DefaultMaxUncertaintyRestarts
-	}
-	if cfg.IntentConflictRetries <= 0 {
-		cfg.IntentConflictRetries = DefaultIntentConflictRetries
-	}
-	coord := &InteractiveCoordinator{
-		cfg:        cfg,
-		activeTxns: make(map[uint64]hlc.Timestamp),
-	}
-	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
-		if maxID := maxProvider.MaxDecisionTxnID(); maxID > 0 {
-			coord.advanceNextTxnID(maxID)
-		}
-	}
-	return coord, nil
-}
-
-func (c *InteractiveCoordinator) advanceNextTxnID(minID uint64) {
-	for {
-		cur := c.nextTxnID.Load()
-		if cur >= minID {
-			return
-		}
-		if c.nextTxnID.CompareAndSwap(cur, minID) {
-			return
-		}
-	}
-}
-
-func (c *InteractiveCoordinator) registerActive(txnID uint64, readTS hlc.Timestamp) {
-	c.activeMu.Lock()
-	c.activeTxns[txnID] = readTS
-	c.activeMu.Unlock()
-}
-
-func (c *InteractiveCoordinator) updateActiveReadTS(txnID uint64, readTS hlc.Timestamp) {
-	c.activeMu.Lock()
-	if _, ok := c.activeTxns[txnID]; ok {
-		c.activeTxns[txnID] = readTS
-	}
-	c.activeMu.Unlock()
-}
-
-func (c *InteractiveCoordinator) unregisterActive(txnID uint64) {
-	c.activeMu.Lock()
-	delete(c.activeTxns, txnID)
-	c.activeMu.Unlock()
-}
-
-// ActiveTxnCount returns the number of currently open interactive transactions.
-func (c *InteractiveCoordinator) ActiveTxnCount() int {
-	c.activeMu.Lock()
-	n := len(c.activeTxns)
-	c.activeMu.Unlock()
-	return n
-}
-
-// BegunTxnCount returns the total number of interactive transactions started
-// through this coordinator (monotonically increasing).
-func (c *InteractiveCoordinator) BegunTxnCount() uint64 {
-	if c == nil {
-		return 0
-	}
-	return c.nextTxnID.Load()
-}
-
-// SafeGCTimestamp computes the highest HLC timestamp that is safe for MVCC
-// version garbage collection: no newer than the closed timestamp
-// (now - maxOffset - retentionWindow) and bounded at or below the minimum
-// ReadTS of all currently active transactions.
-// Returns an empty Timestamp when no safe horizon can be established yet.
-func (c *InteractiveCoordinator) SafeGCTimestamp(retentionWindow time.Duration) hlc.Timestamp {
-	if c == nil || c.cfg.Clock == nil {
-		return hlc.Timestamp{}
-	}
-	if retentionWindow < 0 {
-		retentionWindow = 0
-	}
-	now := c.cfg.Clock.Now()
-	maxOff := int64(c.cfg.Clock.MaxOffset())
-	if maxOff < 0 {
-		maxOff = 0
-	}
-	if now.WallTime <= maxOff || now.WallTime-maxOff <= int64(retentionWindow) {
-		return hlc.Timestamp{}
-	}
-	safe := hlc.Timestamp{WallTime: now.WallTime - maxOff - int64(retentionWindow), Logical: 0}
-
-	c.activeMu.Lock()
-	for _, readTS := range c.activeTxns {
-		if readTS.IsEmpty() {
-			c.activeMu.Unlock()
-			return hlc.Timestamp{}
-		}
-		if readTS.Less(safe) {
-			safe = readTS
-		}
-	}
-	c.activeMu.Unlock()
-	return safe
-}
-
-// Clock returns the coordinator's Hybrid Logical Clock.
-func (c *InteractiveCoordinator) Clock() *hlc.Clock {
-	return c.cfg.Clock
-}
-
-// Participants returns the coordinator's shard participant store.
-func (c *InteractiveCoordinator) Participants() ParticipantStore {
-	return c.cfg.Participants
-}
-
-// Begin starts a new interactive distributed transaction with a fresh global
-// HLC ReadCut spanning [ReadTS, ReadTS + MaxOffset].
-func (c *InteractiveCoordinator) Begin(ctx context.Context) (*InteractiveTxn, error) {
-	return c.BeginWithOptions(ctx, BeginOptions{})
-}
-
-// BeginWithOptions starts a new interactive distributed transaction with optional
-// isolation level or explicit ReadCut (e.g., closed-timestamp follower read cut).
-func (c *InteractiveCoordinator) BeginWithOptions(ctx context.Context, opts BeginOptions) (*InteractiveTxn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cut := c.cfg.Clock.NewReadCut()
-	if opts.ReadCut != nil {
-		cut = *opts.ReadCut
-	}
-	iso := c.cfg.Isolation
-	if opts.Isolation != nil {
-		iso = *opts.Isolation
-	}
-	id := c.nextTxnID.Add(1)
-	c.registerActive(id, cut.ReadTS)
-	return &InteractiveTxn{
-		coord:     c,
-		id:        id,
-		isolation: iso,
-		readCut:   cut,
-		state:     txnActive,
-	}, nil
-}
-
-// Recover scans all unresolved durable coordinator decisions left behind by a
-// previous process incarnation and resolves their participant intents:
-//   - PENDING (in-doubt): transitions to ABORTED and aborts intents on all participants.
-//   - COMMITTED: rolls forward intents on all participants at CommitTS.
-//   - ABORTED: rolls back intents on all participants.
-//
-// When the DecisionStore implements DecisionResolutionStore, successfully
-// resolved transactions are durably marked resolved so subsequent restarts
-// do not re-drive them.
-func (c *InteractiveCoordinator) Recover(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var (
-		decisions []DecisionRecord
-		err       error
-	)
-	resStore, hasResStore := c.cfg.Decisions.(DecisionResolutionStore)
-	if hasResStore {
-		decisions, err = resStore.ListUnresolvedDecisions(ctx)
-	} else if enum, ok := c.cfg.Decisions.(DecisionEnumerator); ok {
-		decisions, err = enum.ListDecisions(ctx)
-	} else {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	slices.SortFunc(decisions, func(a, b DecisionRecord) int {
-		switch {
-		case a.TxnID < b.TxnID:
-			return -1
-		case a.TxnID > b.TxnID:
-			return 1
-		default:
-			return 0
-		}
-	})
-	var recoverErr error
-	for _, rec := range decisions {
-		c.advanceNextTxnID(rec.TxnID)
-		if _, err := c.RecoverTransaction(ctx, rec.TxnID); err != nil {
-			recoverErr = errors.Join(recoverErr, err)
-			continue
-		}
-		if hasResStore {
-			if err := resStore.MarkDecisionResolved(ctx, rec.TxnID); err != nil {
-				recoverErr = errors.Join(recoverErr, err)
-			}
-		}
-	}
-	return recoverErr
-}
-
-// ResolveIntent resolves all write intents for txnID on groupID either forward
-// (commit=true) or backward (commit=false).
-func (c *InteractiveCoordinator) ResolveIntent(ctx context.Context, groupID uint64, txnID uint64, commitTS hlc.Timestamp, commit bool) error {
-	return c.cfg.Participants.ResolveIntent(ctx, groupID, txnID, commitTS, commit)
-}
-
-// RecoverTransaction performs dead-coordinator recovery for txnID:
-//   - If PENDING: atomically transitions PENDING -> ABORTED in DecisionStore, then
-//     aborts intents on all participants (or rolls forward if a concurrent commit won).
-//   - If COMMITTED: rolls forward intents on all participants at CommitTS.
-//   - If ABORTED: rolls back intents on all participants.
-//   - If not found: returns TxnDecisionUnknown, nil.
-func (c *InteractiveCoordinator) RecoverTransaction(ctx context.Context, txnID uint64) (TxnDecisionStatus, error) {
-	if err := ctx.Err(); err != nil {
-		return TxnDecisionUnknown, err
-	}
-	rec, found, err := c.cfg.Decisions.GetDecision(ctx, txnID)
-	if err != nil {
-		return TxnDecisionUnknown, err
-	}
-	if !found {
-		return TxnDecisionUnknown, nil
-	}
-
-	if rec.Status == TxnDecisionPending {
-		abortRec := DecisionRecord{
-			TxnID:        rec.TxnID,
-			Status:       TxnDecisionAborted,
-			CommitTS:     rec.CommitTS,
-			Participants: rec.Participants,
-		}
-		if putErr := c.cfg.Decisions.PutDecision(ctx, abortRec); putErr != nil {
-			if !errors.Is(putErr, ErrDecisionConflict) {
-				return TxnDecisionUnknown, putErr
-			}
-			// Another coordinator or recovery won the race; re-read authoritative state.
-			rec, found, err = c.cfg.Decisions.GetDecision(ctx, txnID)
-			if err != nil {
-				return TxnDecisionUnknown, err
-			}
-			if !found {
-				return TxnDecisionUnknown, nil
-			}
-		} else {
-			rec.Status = TxnDecisionAborted
-		}
-	}
-
-	commit := rec.Status == TxnDecisionCommitted
-	if err := c.resolveAllParticipants(ctx, rec.Participants, rec.TxnID, rec.CommitTS, commit); err != nil {
-		return rec.Status, err
-	}
-	return rec.Status, nil
-}
-
-func (c *InteractiveCoordinator) resolveAllParticipants(ctx context.Context, groups []uint64, txnID uint64, commitTS hlc.Timestamp, commit bool) error {
-	if len(groups) == 0 {
-		return nil
-	}
-	if len(groups) == 1 {
-		return c.cfg.Participants.ResolveIntent(ctx, groups[0], txnID, commitTS, commit)
-	}
-	var (
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
-	)
-	wg.Add(len(groups))
-	for _, gid := range groups {
-		go func(groupID uint64) {
-			defer wg.Done()
-			if err := c.cfg.Participants.ResolveIntent(ctx, groupID, txnID, commitTS, commit); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-			}
-		}(gid)
-	}
-	wg.Wait()
-	return firstErr
-}
-
-type txnLifecycleState uint8
+// WriteOp is the buffered operation on one key.
+type WriteOp uint8
 
 const (
-	txnActive txnLifecycleState = iota
-	txnCommitted
-	txnAborted
+	// WriteOpNone marks a key that was only read (and is validated).
+	WriteOpNone WriteOp = iota
+	WriteOpPut
+	WriteOpDelete
 )
+
+// Observation is the compare token for one observed row: absent, or present
+// with the exact value length and SHA-256 digest.
+type Observation struct {
+	Found  bool
+	Length uint64
+	Digest [sha256.Size]byte
+}
+
+// Observe returns the token for value when found.
+func Observe(value []byte, found bool) Observation {
+	if !found {
+		return Observation{}
+	}
+	return Observation{Found: true, Length: uint64(len(value)), Digest: sha256.Sum256(value)}
+}
+
+// KeyReader reads the latest committed value of one key.
+type KeyReader interface {
+	ReadKey(ctx context.Context, key []byte) (value []byte, found bool, err error)
+}
+
+// InteractiveConfig configures one interactive transaction.
+type InteractiveConfig struct {
+	Reader    KeyReader
+	Isolation IsolationLevel
+	// MaxBytes bounds the workspace; zero selects DefaultMaxBytes.
+	MaxBytes int64
+}
+
+// Preimage is the row a statement observed before writing it: absent, or
+// present with its document. The preimage of a key's first write is the value
+// the write is guarded by at commit and the document whose index entries the
+// commit replaces.
+type Preimage struct {
+	Found bool
+	Value []byte
+}
+
+// CommitEntry is the net effect of the transaction on one key.
+type CommitEntry struct {
+	Key []byte
+	// Op is the final buffered operation; WriteOpNone for a validated read.
+	Op    WriteOp
+	Value []byte
+	// Preimage is set when Op != WriteOpNone.
+	Preimage Preimage
+	// Validated reports a SERIALIZABLE read whose Token must still hold at
+	// commit. A written key's guard is its preimage.
+	Validated bool
+	Token     Observation
+}
 
 type arenaSpan struct {
 	off    uint32
 	length uint32
 }
 
-type stagedWrite struct {
-	op     WriteOp
-	active bool
-	key    arenaSpan
-	value  arenaSpan
+type txnEntry struct {
+	key       arenaSpan
+	op        WriteOp
+	value     arenaSpan
+	preFound  bool
+	pre       arenaSpan
+	validated bool
+	token     Observation
 }
 
-func (w stagedWrite) byteSize() int64 {
-	if w.op == WriteOpDelete {
-		return int64(w.key.length)
-	}
-	return int64(w.key.length) + int64(w.value.length)
-}
-
-type writeLogEntry struct {
-	groupIdx int
-	writeIdx int
-	existed  bool
-	prev     stagedWrite
-}
-
-type readLogEntry struct {
-	groupIdx int
+type undoEntry struct {
+	index int
+	prev  txnEntry
 }
 
 type savepointEntry struct {
-	name        string
-	writeLogLen int
-	readLogLen  int
+	name       string
+	undoLen    int
+	entriesLen int
+	arenaLen   int
 }
 
-const txnGroupLinearThreshold = 16
+type txnLifecycleState uint8
 
-type txnGroupState struct {
-	groupID      uint64
-	writes       []stagedWrite
-	activeWrites int
-	writeMap     map[string]int
-	reads        []arenaSpan
-	readMap      map[string]int
-}
-
-func (g *txnGroupState) reset() {
-	g.groupID = 0
-	g.writes = g.writes[:0]
-	g.activeWrites = 0
-	if g.writeMap != nil {
-		clear(g.writeMap)
-		if len(g.writes) == 0 {
-			g.writeMap = nil
-		}
-	}
-	g.reads = g.reads[:0]
-	if g.readMap != nil {
-		clear(g.readMap)
-		g.readMap = nil
-	}
-}
+const (
+	txnActive txnLifecycleState = iota
+	txnClosed
+)
 
 type txnWorkspace struct {
-	arena           []byte
-	groups          []txnGroupState
-	writeLog        []writeLogEntry
-	readLog         []readLogEntry
-	savepoints      []savepointEntry
-	intentsBuf      []WriteIntent
-	readKeysBuf     [][]byte
-	participantsBuf []uint64
+	arena      []byte
+	entries    []txnEntry
+	index      map[string]int
+	undo       []undoEntry
+	savepoints []savepointEntry
+	// dirty holds the keys whose net entry changed since the last
+	// TakeDirty, so a caller can maintain per-key derived state without
+	// rescanning every entry.
+	dirty map[string]struct{}
 }
 
 func (ws *txnWorkspace) reset() {
@@ -505,69 +173,35 @@ func (ws *txnWorkspace) reset() {
 	} else {
 		ws.arena = ws.arena[:0]
 	}
-	for i := range ws.groups {
-		ws.groups[i].reset()
-	}
-	if cap(ws.groups) > 32 {
-		ws.groups = nil
+	if cap(ws.entries) > 256 {
+		ws.entries = nil
 	} else {
-		ws.groups = ws.groups[:0]
+		ws.entries = ws.entries[:0]
 	}
-	if cap(ws.writeLog) > 256 {
-		ws.writeLog = nil
+	if len(ws.index) > 256 {
+		ws.index = nil
 	} else {
-		ws.writeLog = ws.writeLog[:0]
+		clear(ws.index)
 	}
-	if cap(ws.readLog) > 256 {
-		ws.readLog = nil
+	if cap(ws.undo) > 256 {
+		ws.undo = nil
 	} else {
-		ws.readLog = ws.readLog[:0]
+		ws.undo = ws.undo[:0]
 	}
 	clear(ws.savepoints)
-	if cap(ws.savepoints) > 32 {
-		ws.savepoints = nil
+	ws.savepoints = ws.savepoints[:0]
+	if len(ws.dirty) > 256 {
+		ws.dirty = nil
 	} else {
-		ws.savepoints = ws.savepoints[:0]
-	}
-	clear(ws.intentsBuf)
-	if cap(ws.intentsBuf) > 256 {
-		ws.intentsBuf = nil
-	} else {
-		ws.intentsBuf = ws.intentsBuf[:0]
-	}
-	clear(ws.readKeysBuf)
-	if cap(ws.readKeysBuf) > 256 {
-		ws.readKeysBuf = nil
-	} else {
-		ws.readKeysBuf = ws.readKeysBuf[:0]
-	}
-	if cap(ws.participantsBuf) > 32 {
-		ws.participantsBuf = nil
-	} else {
-		ws.participantsBuf = ws.participantsBuf[:0]
+		clear(ws.dirty)
 	}
 }
 
-func (t *InteractiveTxn) maxArenaBytesLocked() int64 {
-	maxBytes := t.coord.cfg.MaxBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxBytes
+func (ws *txnWorkspace) markDirty(key []byte) {
+	if ws.dirty == nil {
+		ws.dirty = make(map[string]struct{})
 	}
-	if maxBytes > txnArenaHardCapBytes/txnArenaMaxMultiplier {
-		return txnArenaHardCapBytes
-	}
-	return maxBytes * txnArenaMaxMultiplier
-}
-
-func (t *InteractiveTxn) ensureArenaRoomLocked(addBytes int64) error {
-	var cur int64
-	if t.ws != nil {
-		cur = int64(len(t.ws.arena))
-	}
-	if addBytes < 0 || cur+addBytes > t.maxArenaBytesLocked() {
-		return ErrTxnLimitExceeded
-	}
-	return nil
+	ws.dirty[string(key)] = struct{}{}
 }
 
 func (ws *txnWorkspace) appendBytes(b []byte) arenaSpan {
@@ -587,520 +221,273 @@ func (ws *txnWorkspace) slice(s arenaSpan) []byte {
 	return ws.arena[s.off:end:end]
 }
 
-func (ws *txnWorkspace) findGroup(groupID uint64) int {
-	for i := range ws.groups {
-		if ws.groups[i].groupID == groupID {
-			return i
-		}
-	}
-	return -1
-}
+var txnWorkspacePool = sync.Pool{New: func() any { return &txnWorkspace{} }}
 
-func (ws *txnWorkspace) getOrCreateGroup(groupID uint64) int {
-	if idx := ws.findGroup(groupID); idx >= 0 {
-		return idx
-	}
-	idx := len(ws.groups)
-	if idx < cap(ws.groups) {
-		ws.groups = ws.groups[:idx+1]
-		ws.groups[idx].reset()
-		ws.groups[idx].groupID = groupID
-	} else {
-		ws.groups = append(ws.groups, txnGroupState{groupID: groupID})
-	}
-	return idx
-}
-
-func (ws *txnWorkspace) findWrite(g *txnGroupState, key []byte) int {
-	if g.writeMap != nil {
-		if idx, ok := g.writeMap[string(key)]; ok {
-			return idx
-		}
-		return -1
-	}
-	for i := range g.writes {
-		if g.writes[i].active && bytes.Equal(ws.slice(g.writes[i].key), key) {
-			return i
-		}
-	}
-	return -1
-}
-
-func (ws *txnWorkspace) findRead(g *txnGroupState, key []byte) int {
-	if g.readMap != nil {
-		if idx, ok := g.readMap[string(key)]; ok {
-			return idx
-		}
-		return -1
-	}
-	for i := range g.reads {
-		if bytes.Equal(ws.slice(g.reads[i]), key) {
-			return i
-		}
-	}
-	return -1
-}
-
-var txnWorkspacePool = sync.Pool{
-	New: func() any {
-		return &txnWorkspace{}
-	},
-}
-
-// InteractiveTxn is an active multi-statement distributed transaction spanning
-// up to MaxGroups independent shard/Raft groups.
+// InteractiveTxn is the workspace of one multi-statement transaction: its
+// write buffer, the preimage each written key is guarded by, the read tokens a
+// SERIALIZABLE transaction validates, and savepoints over all three. It holds
+// no commit protocol; the caller lowers its entries to one durable request.
 type InteractiveTxn struct {
-	mu            sync.Mutex
-	coord         *InteractiveCoordinator
-	id            uint64
-	isolation     IsolationLevel
-	readCut       hlc.ReadCut
-	state         txnLifecycleState
-	maxConflictTS hlc.Timestamp
-
-	ws *txnWorkspace
-
-	writeKeys  int
-	readKeys   int
-	writeBytes int64
+	mu        sync.Mutex
+	reader    KeyReader
+	isolation IsolationLevel
+	maxBytes  int64
+	state     txnLifecycleState
+	ws        *txnWorkspace
 }
 
-func (t *InteractiveTxn) ensureWorkspaceLocked() *txnWorkspace {
+// NewInteractiveTxn starts an empty transaction workspace.
+func NewInteractiveTxn(cfg InteractiveConfig) (*InteractiveTxn, error) {
+	if cfg.Reader == nil ||
+		(cfg.Isolation != IsolationReadCommitted && cfg.Isolation != IsolationSerializable) {
+		return nil, ErrInvalidConfig
+	}
+	maxBytes := cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+	if maxBytes > 1<<32-1 {
+		maxBytes = 1<<32 - 1
+	}
+	return &InteractiveTxn{reader: cfg.Reader, isolation: cfg.Isolation, maxBytes: maxBytes}, nil
+}
+
+// Isolation returns the transaction's isolation level.
+func (t *InteractiveTxn) Isolation() IsolationLevel { return t.isolation }
+
+// IsClean reports whether the transaction is active and holds no write and no
+// validated read.
+func (t *InteractiveTxn) IsClean() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.state == txnActive && (t.ws == nil || len(t.ws.entries) == 0)
+}
+
+func (t *InteractiveTxn) workspaceLocked() *txnWorkspace {
 	if t.ws == nil {
 		t.ws = txnWorkspacePool.Get().(*txnWorkspace)
+		if t.ws.index == nil {
+			t.ws.index = make(map[string]int)
+		}
 	}
 	return t.ws
 }
 
-// ID returns the unique transaction identifier.
-func (t *InteractiveTxn) ID() uint64 {
-	return t.id
-}
+// undoEntryBytes and txnEntryBytes are what one undo record and one entry
+// cost the workspace; both count against MaxBytes with the arena.
+const (
+	undoEntryBytes = int(unsafe.Sizeof(undoEntry{}))
+	txnEntryBytes  = int(unsafe.Sizeof(txnEntry{}))
+)
 
-// ReadCut returns the transaction's current global MVCC ReadCut.
-func (t *InteractiveTxn) ReadCut() hlc.ReadCut {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.readCut
-}
-
-// Isolation returns the transaction's configured isolation level.
-func (t *InteractiveTxn) Isolation() IsolationLevel {
-	return t.isolation
-}
-
-// IsClean reports whether the transaction is active and has neither staged
-// writes nor recorded reads.
-func (t *InteractiveTxn) IsClean() bool {
-	t.mu.Lock()
-	clean := t.state == txnActive && t.writeKeys == 0 && t.readKeys == 0
-	t.mu.Unlock()
-	return clean
-}
-
-func (t *InteractiveTxn) hasGroupLocked(groupID uint64) bool {
-	if t.ws == nil {
-		return false
-	}
-	idx := t.ws.findGroup(groupID)
-	if idx < 0 {
-		return false
-	}
-	g := &t.ws.groups[idx]
-	return g.activeWrites > 0 || len(g.reads) > 0
-}
-
-func (t *InteractiveTxn) groupCountLocked() int {
-	if t.ws == nil {
-		return 0
-	}
-	n := 0
-	for i := range t.ws.groups {
-		if t.ws.groups[i].activeWrites > 0 || len(t.ws.groups[i].reads) > 0 {
-			n++
-		}
-	}
-	return n
-}
-
-func (t *InteractiveTxn) recordReadLocked(groupID uint64, key []byte) error {
+func (t *InteractiveTxn) roomLocked(add int) error {
+	cur := 0
 	if t.ws != nil {
-		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
-			if t.ws.findRead(&t.ws.groups[gidx], key) >= 0 {
-				return nil
-			}
-		}
+		cur = len(t.ws.arena) + len(t.ws.undo)*undoEntryBytes + len(t.ws.entries)*txnEntryBytes
 	}
-	if !t.hasGroupLocked(groupID) && t.groupCountLocked() >= t.coord.cfg.MaxGroups {
+	// The change being staged may log one undo record and add one entry.
+	add += undoEntryBytes + txnEntryBytes
+	if add < 0 || int64(cur)+int64(add) > t.maxBytes {
 		return ErrTxnLimitExceeded
 	}
-	if t.writeKeys+t.readKeys >= t.coord.cfg.MaxKeys {
-		return ErrTxnLimitExceeded
-	}
-	if err := t.ensureArenaRoomLocked(int64(len(key))); err != nil {
-		return err
-	}
-	ws := t.ensureWorkspaceLocked()
-	gidx := ws.getOrCreateGroup(groupID)
-	g := &ws.groups[gidx]
-	span := ws.appendBytes(key)
-	ridx := len(g.reads)
-	g.reads = append(g.reads, span)
-	if g.readMap != nil {
-		g.readMap[string(key)] = ridx
-	} else if len(g.reads) > txnGroupLinearThreshold {
-		g.readMap = make(map[string]int, len(g.reads)*2)
-		for i, sp := range g.reads {
-			g.readMap[string(ws.slice(sp))] = i
-		}
-	}
-	t.readKeys++
-	ws.readLog = append(ws.readLog, readLogEntry{groupIdx: gidx})
 	return nil
 }
 
-// Read reads key from groupID under the transaction's global MVCC ReadCut.
-// Own staged writes are observed first (read-your-writes). When a storage read
-// encounters ReadUncertainRestart, ReadTS is bumped in-place if no prior reads
-// or writes have occurred; otherwise ErrTxnRestartRequired is returned.
-func (t *InteractiveTxn) Read(ctx context.Context, groupID uint64, key []byte) ([]byte, bool, error) {
+func (t *InteractiveTxn) findLocked(key []byte) int {
+	if t.ws == nil {
+		return -1
+	}
+	if index, ok := t.ws.index[string(key)]; ok {
+		return index
+	}
+	return -1
+}
+
+// entryLocked returns the index of key's entry, creating it (and logging the
+// creation for savepoint undo) when absent; otherwise it logs the entry's
+// current state so a rollback restores it.
+func (t *InteractiveTxn) entryLocked(key []byte) int {
+	ws := t.workspaceLocked()
+	ws.markDirty(key)
+	if index, ok := ws.index[string(key)]; ok {
+		ws.undo = append(ws.undo, undoEntry{index: index, prev: ws.entries[index]})
+		return index
+	}
+	index := len(ws.entries)
+	ws.entries = append(ws.entries, txnEntry{key: ws.appendBytes(key)})
+	ws.index[string(key)] = index
+	return index
+}
+
+// Read returns the transaction's view of key. A buffered write is returned
+// first (read-your-writes). Otherwise the latest committed value is read; in
+// SERIALIZABLE the first observation is recorded for validation at commit and
+// a later read that observes a different value fails with
+// ErrSerializationFailure, since that validation could no longer succeed.
+func (t *InteractiveTxn) Read(ctx context.Context, key []byte) ([]byte, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if t.state != txnActive {
-		return nil, false, ErrTxnClosed
-	}
-
-	// 1. Read-your-writes: check local staged buffer first.
-	if t.ws != nil {
-		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
-			g := &t.ws.groups[gidx]
-			if widx := t.ws.findWrite(g, key); widx >= 0 {
-				staged := g.writes[widx]
-				if staged.op == WriteOpDelete {
-					return nil, false, nil
-				}
-				return bytes.Clone(t.ws.slice(staged.value)), true, nil
-			}
-		}
-	}
-
-	// 2. Read shard MVCC state at t.readCut, handling intent conflicts and uncertainty restarts.
-	uncertaintyRestarts := 0
-	intentRetries := 0
-
-	for {
-		res, err := t.coord.cfg.Participants.ReadMVCC(ctx, groupID, key, t.readCut, t.id)
-		if err != nil {
-			return nil, false, err
-		}
-
-		if res.IntentConflict {
-			resolved, resolveErr := t.tryResolveConflictingIntent(ctx, groupID, res.ConflictTxnID, res.VersionTS)
-			if resolveErr != nil {
-				return nil, false, resolveErr
-			}
-			if resolved && intentRetries < t.coord.cfg.IntentConflictRetries {
-				intentRetries++
-				continue
-			}
-			t.bumpConflictTSLocked(res.VersionTS)
-			return nil, false, &WriteConflictError{
-				GroupID:       groupID,
-				Key:           bytes.Clone(key),
-				ConflictTxnID: res.ConflictTxnID,
-				ConflictTS:    res.VersionTS,
-			}
-		}
-
-		if res.Decision == hlc.ReadUncertainRestart {
-			// Best-effort HLC causal update so future transactions advance past observedTS.
-			_, _ = t.coord.cfg.Clock.Update(res.VersionTS)
-			t.bumpConflictTSLocked(res.VersionTS)
-
-			// Only safe to bump ReadTS in-place if this transaction has not yet
-			// observed any prior storage reads or staged any writes.
-			if t.readKeys == 0 && t.writeKeys == 0 && uncertaintyRestarts < t.coord.cfg.MaxUncertaintyRestarts {
-				nextCut := t.readCut.Restart(res.VersionTS)
-				if !nextCut.ReadTS.Equal(t.readCut.ReadTS) {
-					t.readCut = nextCut
-					t.coord.updateActiveReadTS(t.id, t.readCut.ReadTS)
-					uncertaintyRestarts++
-					continue
-				}
-			}
-			return nil, false, &RestartRequiredError{
-				GroupID:    groupID,
-				ObservedTS: res.VersionTS,
-			}
-		}
-
-		// ReadVisible: record key in readSet for serializable commit validation.
-		if err := t.recordReadLocked(groupID, key); err != nil {
-			return nil, false, err
-		}
-		if !res.Found {
-			return nil, false, nil
-		}
-		return bytes.Clone(res.Value), true, nil
-	}
-}
-
-func (t *InteractiveTxn) tryResolveConflictingIntent(ctx context.Context, groupID uint64, conflictTxnID uint64, intentTS hlc.Timestamp) (bool, error) {
-	if conflictTxnID == 0 {
-		return false, nil
-	}
-	rec, found, err := t.coord.cfg.Decisions.GetDecision(ctx, conflictTxnID)
-	if err != nil {
-		return false, err
-	}
-	if !found || rec.Status == TxnDecisionPending {
-		return false, nil
-	}
-	commit := rec.Status == TxnDecisionCommitted
-	ts := rec.CommitTS
-	if ts.IsEmpty() {
-		ts = intentTS
-	}
-	if err := t.coord.cfg.Participants.ResolveIntent(ctx, groupID, conflictTxnID, ts, commit); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (t *InteractiveTxn) bumpConflictTSLocked(ts hlc.Timestamp) {
-	if t.maxConflictTS.Less(ts) {
-		t.maxConflictTS = ts
-	}
-}
-
-// KeyValue holds a single key-value pair returned by InteractiveTxn.ScanPrefix.
-type KeyValue struct {
-	Key   []byte
-	Value []byte
-}
-
-// ScanPrefix returns all live key-value pairs in groupID whose keys begin with
-// prefix, visible at the transaction's global MVCC ReadCut merged with own
-// staged writes. Every candidate key is read through Read so MVCC visibility,
-// intent resolution, uncertainty restarts, and Serializable read-set tracking
-// are enforced uniformly.
-func (t *InteractiveTxn) ScanPrefix(ctx context.Context, groupID uint64, prefix []byte) ([]KeyValue, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
 	t.mu.Lock()
 	if t.state != txnActive {
 		t.mu.Unlock()
-		return nil, ErrTxnClosed
+		return nil, false, ErrTxnClosed
 	}
-	var stagedKeys [][]byte
-	if t.ws != nil {
-		if gidx := t.ws.findGroup(groupID); gidx >= 0 {
-			g := &t.ws.groups[gidx]
-			for i := range g.writes {
-				if !g.writes[i].active {
-					continue
-				}
-				k := t.ws.slice(g.writes[i].key)
-				if len(prefix) == 0 || bytes.HasPrefix(k, prefix) {
-					stagedKeys = append(stagedKeys, bytes.Clone(k))
-				}
-			}
+	if index := t.findLocked(key); index >= 0 {
+		entry := t.ws.entries[index]
+		switch entry.op {
+		case WriteOpPut:
+			value := bytes.Clone(t.ws.slice(entry.value))
+			t.mu.Unlock()
+			return value, true, nil
+		case WriteOpDelete:
+			t.mu.Unlock()
+			return nil, false, nil
 		}
 	}
-	participants := t.coord.cfg.Participants
+	reader := t.reader
 	t.mu.Unlock()
 
-	var remoteKeys [][]byte
-	if scanner, ok := participants.(ParticipantKeyScanner); ok {
-		var err error
-		remoteKeys, err = scanner.ScanKeys(ctx, groupID, prefix)
-		if err != nil {
-			return nil, err
-		}
+	value, found, err := reader.ReadKey(ctx, key)
+	if err != nil {
+		return nil, false, err
 	}
-
-	allKeys := make([][]byte, 0, len(remoteKeys)+len(stagedKeys))
-	allKeys = append(allKeys, remoteKeys...)
-	allKeys = append(allKeys, stagedKeys...)
-	if len(allKeys) == 0 {
-		return nil, nil
+	if t.isolation != IsolationSerializable {
+		return value, found, nil
 	}
-	slices.SortFunc(allKeys, bytes.Compare)
-
-	results := make([]KeyValue, 0, len(allKeys))
-	var prev []byte
-	for i, key := range allKeys {
-		if i > 0 && bytes.Equal(prev, key) {
-			continue
-		}
-		prev = key
-		val, found, err := t.Read(ctx, groupID, key)
-		if err != nil {
-			return nil, err
-		}
-		if found {
-			results = append(results, KeyValue{Key: bytes.Clone(key), Value: val})
-		}
-	}
-	return results, nil
-}
-
-// Put stages a key-value write on groupID within the active transaction.
-func (t *InteractiveTxn) Put(ctx context.Context, groupID uint64, key, value []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return t.stageLocalWrite(groupID, WriteOpPut, key, value)
-}
-
-// Delete stages a key deletion (tombstone) on groupID within the active transaction.
-func (t *InteractiveTxn) Delete(ctx context.Context, groupID uint64, key []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return t.stageLocalWrite(groupID, WriteOpDelete, key, nil)
-}
-
-func (t *InteractiveTxn) stageLocalWrite(groupID uint64, op WriteOp, key, value []byte) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.state != txnActive {
+		return nil, false, ErrTxnClosed
+	}
+	token := Observe(value, found)
+	if index := t.findLocked(key); index >= 0 {
+		entry := &t.ws.entries[index]
+		if entry.op != WriteOpNone {
+			// A concurrent statement of this session cannot exist; a write
+			// landed only if the caller interleaved, so prefer the buffer.
+			if entry.op == WriteOpPut {
+				return bytes.Clone(t.ws.slice(entry.value)), true, nil
+			}
+			return nil, false, nil
+		}
+		if entry.validated {
+			if entry.token != token {
+				return nil, false, ErrSerializationFailure
+			}
+			return value, found, nil
+		}
+	}
+	if err := t.roomLocked(len(key)); err != nil {
+		return nil, false, err
+	}
+	index := t.entryLocked(key)
+	entry := &t.ws.entries[index]
+	entry.validated = true
+	entry.token = token
+	return value, found, nil
+}
 
+// Put buffers value for key. pre is the row the statement observed before
+// writing; the first write of a key fixes its preimage, later writes keep it.
+func (t *InteractiveTxn) Put(ctx context.Context, key, value []byte, pre Preimage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return t.stage(key, WriteOpPut, value, pre)
+}
+
+// Delete buffers the deletion of key; pre is as for Put.
+func (t *InteractiveTxn) Delete(ctx context.Context, key []byte, pre Preimage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return t.stage(key, WriteOpDelete, nil, pre)
+}
+
+func (t *InteractiveTxn) stage(key []byte, op WriteOp, value []byte, pre Preimage) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.state != txnActive {
 		return ErrTxnClosed
 	}
-
-	var (
-		prev    stagedWrite
-		existed bool
-		gidx    = -1
-		widx    = -1
-	)
-	if t.ws != nil {
-		gidx = t.ws.findGroup(groupID)
-		if gidx >= 0 {
-			widx = t.ws.findWrite(&t.ws.groups[gidx], key)
-			if widx >= 0 {
-				prev = t.ws.groups[gidx].writes[widx]
-				existed = true
-			}
-		}
+	if len(key) == 0 {
+		return ErrInvalidConfig
 	}
-
-	nextSize := int64(len(key))
-	if op == WriteOpPut {
-		nextSize += int64(len(value))
+	existing := t.findLocked(key)
+	firstWrite := existing < 0 || t.ws.entries[existing].op == WriteOpNone
+	add := len(value)
+	if existing < 0 {
+		add += len(key)
 	}
-
-	var oldBytes int64
-	if existed {
-		oldBytes = prev.byteSize()
-	} else {
-		if !t.hasGroupLocked(groupID) && t.groupCountLocked() >= t.coord.cfg.MaxGroups {
-			return ErrTxnLimitExceeded
-		}
-		if t.writeKeys+t.readKeys >= t.coord.cfg.MaxKeys {
-			return ErrTxnLimitExceeded
-		}
+	if firstWrite {
+		add += len(pre.Value)
 	}
-
-	newBytes := t.writeBytes - oldBytes + nextSize
-	if newBytes > t.coord.cfg.MaxBytes {
-		return ErrTxnLimitExceeded
-	}
-	var addedArena int64
-	if !existed {
-		addedArena += int64(len(key))
-	}
-	if op == WriteOpPut {
-		addedArena += int64(len(value))
-	}
-	if err := t.ensureArenaRoomLocked(addedArena); err != nil {
+	if err := t.roomLocked(add); err != nil {
 		return err
 	}
-
-	ws := t.ensureWorkspaceLocked()
-	if gidx < 0 {
-		gidx = ws.getOrCreateGroup(groupID)
-	}
-	g := &ws.groups[gidx]
-	next := stagedWrite{
-		op:     op,
-		active: true,
-	}
-	if existed {
-		next.key = prev.key
-	} else {
-		next.key = ws.appendBytes(key)
-	}
-	if op == WriteOpPut {
-		next.value = ws.appendBytes(value)
-	}
-	if existed {
-		g.writes[widx] = next
-	} else {
-		widx = len(g.writes)
-		g.writes = append(g.writes, next)
-		g.activeWrites++
-		t.writeKeys++
-		if g.writeMap != nil {
-			g.writeMap[string(key)] = widx
-		} else if len(g.writes) > txnGroupLinearThreshold {
-			g.writeMap = make(map[string]int, len(g.writes)*2)
-			for i := range g.writes {
-				if g.writes[i].active {
-					g.writeMap[string(ws.slice(g.writes[i].key))] = i
-				}
-			}
+	if firstWrite && existing >= 0 {
+		entry := t.ws.entries[existing]
+		if entry.validated && entry.token != Observe(pre.Value, pre.Found) {
+			return ErrSerializationFailure
 		}
 	}
-	t.writeBytes = newBytes
-	ws.writeLog = append(ws.writeLog, writeLogEntry{
-		groupIdx: gidx,
-		writeIdx: widx,
-		existed:  existed,
-		prev:     prev,
-	})
+	index := t.entryLocked(key)
+	entry := &t.ws.entries[index]
+	if firstWrite {
+		entry.preFound = pre.Found
+		entry.pre = arenaSpan{}
+		if pre.Found {
+			entry.pre = t.ws.appendBytes(pre.Value)
+		}
+	}
+	entry.op = op
+	entry.value = arenaSpan{}
+	if op == WriteOpPut {
+		entry.value = t.ws.appendBytes(value)
+	}
 	return nil
 }
 
-// Savepoint creates a named savepoint over the transaction's multi-shard staged
-// writes and read set. Duplicate names shadow earlier savepoints per SQL semantics.
+// Savepoint creates a named savepoint over the write buffer and the read
+// tokens. Duplicate names shadow earlier savepoints per SQL semantics.
 func (t *InteractiveTxn) Savepoint(name string) error {
 	if name == "" {
 		return ErrInvalidSavepoint
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	if t.state != txnActive {
 		return ErrTxnClosed
 	}
-	ws := t.ensureWorkspaceLocked()
+	ws := t.workspaceLocked()
 	ws.savepoints = append(ws.savepoints, savepointEntry{
-		name:        name,
-		writeLogLen: len(ws.writeLog),
-		readLogLen:  len(ws.readLog),
+		name: name, undoLen: len(ws.undo), entriesLen: len(ws.entries), arenaLen: len(ws.arena),
 	})
 	return nil
 }
 
-// RollbackTo rolls back all staged writes and reads performed after the most
-// recent savepoint with the given name. The named savepoint itself remains active
-// while any nested savepoints created after it are discarded.
+// RollbackTo restores the write buffer and preimages to the most recent
+// savepoint named name. SERIALIZABLE read tokens taken after the savepoint are
+// kept and still validated at COMMIT. That savepoint stays active; nested
+// savepoints created after it are discarded.
 func (t *InteractiveTxn) RollbackTo(name string) error {
+	return t.rollbackTo(name, true)
+}
+
+// RollbackFailedStatement rolls back to savepoint name like RollbackTo but
+// also discards the read tokens taken after it: it undoes a statement that
+// failed, whose rows the client never received.
+func (t *InteractiveTxn) RollbackFailedStatement(name string) error {
+	return t.rollbackTo(name, false)
+}
+
+func (t *InteractiveTxn) rollbackTo(name string, keepReads bool) error {
 	if name == "" {
 		return ErrInvalidSavepoint
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	if t.state != txnActive {
 		return ErrTxnClosed
 	}
@@ -1108,68 +495,84 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 		return ErrSavepointNotFound
 	}
 	ws := t.ws
-	idx := -1
+	at := -1
 	for i := len(ws.savepoints) - 1; i >= 0; i-- {
 		if ws.savepoints[i].name == name {
-			idx = i
+			at = i
 			break
 		}
 	}
-	if idx < 0 {
+	if at < 0 {
 		return ErrSavepointNotFound
 	}
-	sp := ws.savepoints[idx]
-
-	// Undo staged writes back to sp.writeLogLen.
-	for i := len(ws.writeLog) - 1; i >= sp.writeLogLen; i-- {
-		entry := ws.writeLog[i]
-		g := &ws.groups[entry.groupIdx]
-		cur := g.writes[entry.writeIdx]
-		if entry.existed {
-			g.writes[entry.writeIdx] = entry.prev
-			t.writeBytes += entry.prev.byteSize() - cur.byteSize()
+	sp := ws.savepoints[at]
+	// A SERIALIZABLE read is not undone: the client already saw the row, so
+	// its token stays validated at COMMIT. Collect the validated reads taken
+	// after the savepoint before the write state is rolled back.
+	var kept []keptRead
+	for i := sp.undoLen; keepReads && i < len(ws.undo); i++ {
+		index := ws.undo[i].index
+		if index < sp.entriesLen && ws.entries[index].validated && !ws.undo[i].prev.validated {
+			kept = append(kept, keptRead{index: index, token: ws.entries[index].token})
+		}
+	}
+	for i := sp.entriesLen; keepReads && i < len(ws.entries); i++ {
+		if entry := ws.entries[i]; entry.validated {
+			kept = append(kept, keptRead{
+				index: -1, key: bytes.Clone(ws.slice(entry.key)), token: entry.token,
+			})
+		}
+	}
+	for i := len(ws.undo) - 1; i >= sp.undoLen; i-- {
+		undo := ws.undo[i]
+		if undo.index < sp.entriesLen {
+			ws.entries[undo.index] = undo.prev
+			ws.markDirty(ws.slice(undo.prev.key))
+		}
+	}
+	ws.undo = ws.undo[:sp.undoLen]
+	for i := sp.entriesLen; i < len(ws.entries); i++ {
+		key := ws.slice(ws.entries[i].key)
+		ws.markDirty(key)
+		delete(ws.index, string(key))
+	}
+	clear(ws.entries[sp.entriesLen:])
+	ws.entries = ws.entries[:sp.entriesLen]
+	ws.arena = ws.arena[:sp.arenaLen]
+	clear(ws.savepoints[at+1:])
+	ws.savepoints = ws.savepoints[:at+1]
+	for _, read := range kept {
+		index := read.index
+		if index < 0 {
+			// The entry was created after the savepoint, so its key went with
+			// the truncated arena; re-create it as a read-only entry. A later
+			// rollback to the same savepoint keeps it again the same way.
+			index = t.entryLocked(read.key)
 		} else {
-			if g.writeMap != nil {
-				delete(g.writeMap, string(ws.slice(cur.key)))
-			}
-			g.writes[entry.writeIdx].active = false
-			g.activeWrites--
-			t.writeKeys--
-			t.writeBytes -= cur.byteSize()
+			ws.undo = append(ws.undo, undoEntry{index: index, prev: ws.entries[index]})
 		}
+		ws.entries[index].validated = true
+		ws.entries[index].token = read.token
 	}
-	ws.writeLog = ws.writeLog[:sp.writeLogLen]
-
-	// Undo tracked reads back to sp.readLogLen.
-	for i := len(ws.readLog) - 1; i >= sp.readLogLen; i-- {
-		entry := ws.readLog[i]
-		g := &ws.groups[entry.groupIdx]
-		if len(g.reads) > 0 {
-			last := g.reads[len(g.reads)-1]
-			if g.readMap != nil {
-				delete(g.readMap, string(ws.slice(last)))
-			}
-			g.reads = g.reads[:len(g.reads)-1]
-			t.readKeys--
-		}
-	}
-	ws.readLog = ws.readLog[:sp.readLogLen]
-
-	// Keep sp itself active; discard nested savepoints after idx.
-	clear(ws.savepoints[idx+1:])
-	ws.savepoints = ws.savepoints[:idx+1]
 	return nil
 }
 
-// ReleaseSavepoint destroys the most recent savepoint with the given name and
-// any nested savepoints created after it without rolling back their changes.
+// keptRead is a validated read that survives ROLLBACK TO SAVEPOINT: an entry
+// that existed at the savepoint (index), or one created after it (key).
+type keptRead struct {
+	index int
+	key   []byte
+	token Observation
+}
+
+// ReleaseSavepoint destroys the most recent savepoint named name and any
+// nested savepoints created after it without rolling back their changes.
 func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 	if name == "" {
 		return ErrInvalidSavepoint
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
 	if t.state != txnActive {
 		return ErrTxnClosed
 	}
@@ -1177,428 +580,102 @@ func (t *InteractiveTxn) ReleaseSavepoint(name string) error {
 		return ErrSavepointNotFound
 	}
 	ws := t.ws
-	idx := -1
 	for i := len(ws.savepoints) - 1; i >= 0; i-- {
 		if ws.savepoints[i].name == name {
-			idx = i
-			break
+			clear(ws.savepoints[i:])
+			ws.savepoints = ws.savepoints[:i]
+			if len(ws.savepoints) == 0 {
+				// Nothing can roll back past this point any more.
+				ws.undo = ws.undo[:0]
+			}
+			return nil
 		}
 	}
-	if idx < 0 {
-		return ErrSavepointNotFound
-	}
-	clear(ws.savepoints[idx:])
-	ws.savepoints = ws.savepoints[:idx]
-	return nil
+	return ErrSavepointNotFound
 }
 
-// Rollback aborts the active transaction and discards all staged state.
-// Rolling back an already-aborted transaction is idempotent.
-func (t *InteractiveTxn) Rollback(ctx context.Context) error {
+// TakeDirty calls fn for every key whose net entry changed since the previous
+// TakeDirty, with its current entry (present is false when the key no longer
+// contributes to the commit), and then forgets them. entry aliases the
+// workspace and is valid only during the call.
+func (t *InteractiveTxn) TakeDirty(fn func(key []byte, entry CommitEntry, present bool) error) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	switch t.state {
-	case txnAborted:
-		return nil
-	case txnCommitted:
+	if t.state != txnActive {
 		return ErrTxnClosed
-	default:
-		t.clearLocalStateLocked()
-		t.state = txnAborted
-		t.coord.unregisterActive(t.id)
+	}
+	if t.ws == nil {
 		return nil
 	}
+	ws := t.ws
+	var first error
+	for key := range ws.dirty {
+		index, ok := ws.index[key]
+		var commit CommitEntry
+		present := false
+		if ok {
+			commit, present = ws.commitEntry(index)
+		}
+		if err := fn([]byte(key), commit, present); err != nil && first == nil {
+			first = err
+		}
+	}
+	clear(ws.dirty)
+	return first
 }
 
-func (t *InteractiveTxn) clearLocalStateLocked() {
+// commitEntry is entry index as a CommitEntry, or false when it contributes
+// nothing to the commit (a read that is not validated).
+func (ws *txnWorkspace) commitEntry(index int) (CommitEntry, bool) {
+	entry := &ws.entries[index]
+	if entry.op == WriteOpNone && !entry.validated {
+		return CommitEntry{}, false
+	}
+	commit := CommitEntry{
+		Key: ws.slice(entry.key), Op: entry.op,
+		Validated: entry.validated && entry.op == WriteOpNone, Token: entry.token,
+	}
+	if entry.op != WriteOpNone {
+		commit.Preimage = Preimage{Found: entry.preFound, Value: ws.slice(entry.pre)}
+		if entry.op == WriteOpPut {
+			commit.Value = ws.slice(entry.value)
+		}
+	}
+	return commit, true
+}
+
+// Entries returns the transaction's net effect, one entry per key, in byte
+// order of the key. The returned slices alias the workspace and are valid
+// until Close.
+func (t *InteractiveTxn) Entries() ([]CommitEntry, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state != txnActive {
+		return nil, ErrTxnClosed
+	}
+	if t.ws == nil || len(t.ws.entries) == 0 {
+		return nil, nil
+	}
+	ws := t.ws
+	out := make([]CommitEntry, 0, len(ws.entries))
+	for i := range ws.entries {
+		if commit, ok := ws.commitEntry(i); ok {
+			out = append(out, commit)
+		}
+	}
+	slices.SortFunc(out, func(a, b CommitEntry) int { return bytes.Compare(a.Key, b.Key) })
+	return out, nil
+}
+
+// Close ends the transaction and releases its workspace. Closing an already
+// closed transaction is a no-op.
+func (t *InteractiveTxn) Close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.state = txnClosed
 	if t.ws != nil {
 		t.ws.reset()
 		txnWorkspacePool.Put(t.ws)
 		t.ws = nil
 	}
-	t.writeKeys = 0
-	t.readKeys = 0
-	t.writeBytes = 0
-}
-
-// Commit atomically commits the interactive distributed transaction across all
-// dirty shard groups using either the single-shard fast path or the 2-phase
-// parallel-commit write-intent protocol.
-func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
-	if err := ctx.Err(); err != nil {
-		return hlc.Timestamp{}, err
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if t.state != txnActive {
-		return hlc.Timestamp{}, ErrTxnClosed
-	}
-	defer t.coord.unregisterActive(t.id)
-
-	// Read-only fast path: MVCC snapshot consistency was already enforced on every Read.
-	if t.writeKeys == 0 || t.ws == nil {
-		t.clearLocalStateLocked()
-		t.state = txnCommitted
-		return t.readCut.ReadTS, nil
-	}
-
-	minCommitTS := t.readCut.ReadTS.Next()
-	if !t.maxConflictTS.IsEmpty() {
-		if nextConflict := t.maxConflictTS.Next(); minCommitTS.Less(nextConflict) {
-			minCommitTS = nextConflict
-		}
-	}
-	commitTS := maxTimestamp(minCommitTS, t.coord.cfg.Clock.Now(), hlc.Timestamp{})
-
-	// Collect sorted dirty groups using workspace buffer.
-	ws := t.ws
-	dirtyGroups := ws.participantsBuf[:0]
-	for i := range ws.groups {
-		if ws.groups[i].activeWrites > 0 {
-			dirtyGroups = append(dirtyGroups, ws.groups[i].groupID)
-		}
-	}
-	if len(dirtyGroups) > 1 {
-		slices.Sort(dirtyGroups)
-	}
-	ws.participantsBuf = dirtyGroups
-
-	// Single-shard 1PC fast path when all writes and (if serializable) all reads
-	// target the same single shard group and the participant supports atomic 1PC.
-	if len(dirtyGroups) == 1 && t.canUseSingleGroupFastPathLocked(dirtyGroups[0]) {
-		if committer, ok := t.coord.cfg.Participants.(SingleGroupCommitter); ok {
-			gid := dirtyGroups[0]
-			intents := t.collectGroupIntentsLocked(gid, ws.intentsBuf[:0])
-			ws.intentsBuf = intents
-
-			var readKeys [][]byte
-			if t.isolation == IsolationSerializable {
-				readKeys = t.collectGroupReadKeysLocked(gid, ws.readKeysBuf[:0])
-				ws.readKeysBuf = readKeys
-			}
-
-			if err := committer.CommitSingleGroup(ctx, gid, t.id, t.readCut.ReadTS, commitTS, readKeys, intents); err != nil {
-				t.observeConflictError(err)
-				t.clearLocalStateLocked()
-				t.state = txnAborted
-				return hlc.Timestamp{}, err
-			}
-			t.clearLocalStateLocked()
-			t.state = txnCommitted
-			return commitTS, nil
-		}
-	}
-
-	// Multi-shard Atomic 2-Phase Parallel-Commit / Write-Intent Protocol.
-	// Phase 0: Durably record PENDING decision with exact sorted participant list.
-	participantsCopy := slices.Clone(dirtyGroups)
-	pendingRec := DecisionRecord{
-		TxnID:        t.id,
-		Status:       TxnDecisionPending,
-		CommitTS:     commitTS,
-		Participants: participantsCopy,
-	}
-	if err := t.coord.cfg.Decisions.PutDecision(ctx, pendingRec); err != nil {
-		t.clearLocalStateLocked()
-		t.state = txnAborted
-		return hlc.Timestamp{}, err
-	}
-
-	// Phase 1: Stage intents on all dirty groups + validate read set in parallel.
-	if err := t.executePhase1Locked(ctx, dirtyGroups, commitTS); err != nil {
-		t.observeConflictError(err)
-		cleanupCtx := context.WithoutCancel(ctx)
-		abortRec := DecisionRecord{
-			TxnID:        t.id,
-			Status:       TxnDecisionAborted,
-			CommitTS:     commitTS,
-			Participants: participantsCopy,
-		}
-		_ = t.coord.cfg.Decisions.PutDecision(cleanupCtx, abortRec)
-		if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
-			t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-		}
-		t.clearLocalStateLocked()
-		t.state = txnAborted
-		return hlc.Timestamp{}, err
-	}
-
-	// Phase 2: Atomic durable commit point (PENDING -> COMMITTED).
-	commitRec := DecisionRecord{
-		TxnID:        t.id,
-		Status:       TxnDecisionCommitted,
-		CommitTS:     commitTS,
-		Participants: participantsCopy,
-	}
-	if err := t.coord.cfg.Decisions.PutDecision(ctx, commitRec); err != nil {
-		cleanupCtx := context.WithoutCancel(ctx)
-		if !errors.Is(err, ErrDecisionConflict) {
-			// The commit write failed with a non-conflict error (e.g. timeout/I/O).
-			// The DecisionStore may or may not have durably persisted COMMITTED.
-			// Attempt to seal ABORTED; only resolve intents backward if ABORTED is
-			// durably confirmed.
-			abortRec := DecisionRecord{
-				TxnID:        t.id,
-				Status:       TxnDecisionAborted,
-				CommitTS:     commitTS,
-				Participants: participantsCopy,
-			}
-			abortErr := t.coord.cfg.Decisions.PutDecision(cleanupCtx, abortRec)
-			if abortErr == nil {
-				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
-					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-				}
-				t.clearLocalStateLocked()
-				t.state = txnAborted
-				return hlc.Timestamp{}, err
-			}
-			if !errors.Is(abortErr, ErrDecisionConflict) {
-				// Durable outcome is unknown (DecisionStore unreachable).
-				// Leave intents intact for RecoverTransaction to resolve deterministically.
-				t.clearLocalStateLocked()
-				t.state = txnAborted
-				return hlc.Timestamp{}, err
-			}
-		}
-
-		// A conflicting terminal decision already exists; consult the authoritative state.
-		if existing, found, getErr := t.coord.cfg.Decisions.GetDecision(cleanupCtx, t.id); getErr == nil && found {
-			switch existing.Status {
-			case TxnDecisionCommitted:
-				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, existing.CommitTS, true); resolveErr == nil {
-					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-				}
-				t.clearLocalStateLocked()
-				t.state = txnCommitted
-				return existing.CommitTS, nil
-			case TxnDecisionAborted:
-				if resolveErr := t.coord.resolveAllParticipants(cleanupCtx, dirtyGroups, t.id, commitTS, false); resolveErr == nil {
-					t.coord.markDecisionResolvedBestEffort(cleanupCtx, t.id)
-				}
-			}
-		}
-		// If GetDecision failed or status was not terminal, leave intents intact for RecoverTransaction.
-		t.clearLocalStateLocked()
-		t.state = txnAborted
-		return hlc.Timestamp{}, err
-	}
-
-	// Phase 3: Transaction is durably COMMITTED; resolve intents forward across all participants.
-	// Use WithoutCancel so a late caller timeout cannot leave intents unresolved after commit.
-	resolveCtx := context.WithoutCancel(ctx)
-	if resolveErr := t.coord.resolveAllParticipants(resolveCtx, dirtyGroups, t.id, commitTS, true); resolveErr == nil {
-		t.coord.markDecisionResolvedBestEffort(resolveCtx, t.id)
-	}
-	t.clearLocalStateLocked()
-	t.state = txnCommitted
-	return commitTS, nil
-}
-
-func (c *InteractiveCoordinator) markDecisionResolvedBestEffort(ctx context.Context, txnID uint64) {
-	if resStore, ok := c.cfg.Decisions.(DecisionResolutionStore); ok {
-		_ = resStore.MarkDecisionResolved(ctx, txnID)
-	}
-}
-
-func (t *InteractiveTxn) canUseSingleGroupFastPathLocked(dirtyGroup uint64) bool {
-	if t.isolation != IsolationSerializable || t.readKeys == 0 || t.ws == nil {
-		return true
-	}
-	for i := range t.ws.groups {
-		if len(t.ws.groups[i].reads) > 0 && t.ws.groups[i].groupID != dirtyGroup {
-			return false
-		}
-	}
-	return true
-}
-
-func (t *InteractiveTxn) collectGroupIntentsLocked(groupID uint64, dst []WriteIntent) []WriteIntent {
-	if t.ws == nil {
-		return dst
-	}
-	gidx := t.ws.findGroup(groupID)
-	if gidx < 0 {
-		return dst
-	}
-	g := &t.ws.groups[gidx]
-	for i := range g.writes {
-		w := g.writes[i]
-		if !w.active {
-			continue
-		}
-		dst = append(dst, WriteIntent{
-			Op:    w.op,
-			Key:   t.ws.slice(w.key),
-			Value: t.ws.slice(w.value),
-		})
-	}
-	return dst
-}
-
-func (t *InteractiveTxn) collectGroupReadKeysLocked(groupID uint64, dst [][]byte) [][]byte {
-	if t.ws == nil {
-		return dst
-	}
-	gidx := t.ws.findGroup(groupID)
-	if gidx < 0 {
-		return dst
-	}
-	g := &t.ws.groups[gidx]
-	for i := range g.reads {
-		dst = append(dst, t.ws.slice(g.reads[i]))
-	}
-	return dst
-}
-
-func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []uint64, commitTS hlc.Timestamp) error {
-	ws := t.ws
-	// Phase 1a: Stage write intents across all dirty groups in parallel.
-	// Staging MUST complete before read-set validation so concurrent write-skew
-	// transactions are guaranteed to observe each other's intents or commits.
-	if len(dirtyGroups) == 1 {
-		intents := t.collectGroupIntentsLocked(dirtyGroups[0], ws.intentsBuf[:0])
-		ws.intentsBuf = intents
-		if err := t.coord.cfg.Participants.StageIntents(ctx, dirtyGroups[0], t.id, t.readCut.ReadTS, commitTS, intents); err != nil {
-			return err
-		}
-	} else {
-		// Pack all groups' intents into a single flat slice to avoid per-group allocations.
-		allIntents := ws.intentsBuf[:0]
-		type intentRange struct {
-			gid        uint64
-			start, end int
-		}
-		var rangesBuf [8]intentRange
-		ranges := rangesBuf[:0]
-		for _, gid := range dirtyGroups {
-			start := len(allIntents)
-			allIntents = t.collectGroupIntentsLocked(gid, allIntents)
-			ranges = append(ranges, intentRange{gid: gid, start: start, end: len(allIntents)})
-		}
-		ws.intentsBuf = allIntents
-
-		var (
-			wg        sync.WaitGroup
-			errMu     sync.Mutex
-			firstErr  error
-			fanoutCtx = sharedFanoutContext{Context: ctx}
-		)
-		wg.Add(len(ranges) - 1)
-		for i := 1; i < len(ranges); i++ {
-			r := ranges[i]
-			batch := allIntents[r.start:r.end:r.end]
-			go func(groupID uint64, b []WriteIntent) {
-				defer wg.Done()
-				if err := t.coord.cfg.Participants.StageIntents(fanoutCtx, groupID, t.id, t.readCut.ReadTS, commitTS, b); err != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = err
-					}
-					errMu.Unlock()
-				}
-			}(r.gid, batch)
-		}
-		// Run group 0 inline on caller goroutine.
-		if err := t.coord.cfg.Participants.StageIntents(fanoutCtx, ranges[0].gid, t.id, t.readCut.ReadTS, commitTS, allIntents[ranges[0].start:ranges[0].end:ranges[0].end]); err != nil {
-			errMu.Lock()
-			if firstErr == nil {
-				firstErr = err
-			}
-			errMu.Unlock()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return firstErr
-		}
-	}
-
-	// Phase 1b: For Serializable isolation, validate all read keys across all
-	// read groups in parallel after all write intents are durably staged.
-	if t.isolation != IsolationSerializable || t.readKeys == 0 {
-		return nil
-	}
-	type readRange struct {
-		gid        uint64
-		start, end int
-	}
-	var readRangesBuf [8]readRange
-	readRanges := readRangesBuf[:0]
-	allReadKeys := ws.readKeysBuf[:0]
-	for i := range ws.groups {
-		if len(ws.groups[i].reads) == 0 {
-			continue
-		}
-		start := len(allReadKeys)
-		for _, sp := range ws.groups[i].reads {
-			allReadKeys = append(allReadKeys, ws.slice(sp))
-		}
-		readRanges = append(readRanges, readRange{gid: ws.groups[i].groupID, start: start, end: len(allReadKeys)})
-	}
-	ws.readKeysBuf = allReadKeys
-	if len(readRanges) == 0 {
-		return nil
-	}
-	if len(readRanges) == 1 {
-		r := readRanges[0]
-		return t.coord.cfg.Participants.ValidateReads(ctx, r.gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[r.start:r.end:r.end])
-	}
-
-	var (
-		wg        sync.WaitGroup
-		errMu     sync.Mutex
-		firstErr  error
-		fanoutCtx = sharedFanoutContext{Context: ctx}
-	)
-	wg.Add(len(readRanges) - 1)
-	for i := 1; i < len(readRanges); i++ {
-		r := readRanges[i]
-		keys := allReadKeys[r.start:r.end:r.end]
-		go func(groupID uint64, readKeys [][]byte) {
-			defer wg.Done()
-			if err := t.coord.cfg.Participants.ValidateReads(fanoutCtx, groupID, t.id, t.readCut.ReadTS, commitTS, readKeys); err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = err
-				}
-				errMu.Unlock()
-			}
-		}(r.gid, keys)
-	}
-	if err := t.coord.cfg.Participants.ValidateReads(fanoutCtx, readRanges[0].gid, t.id, t.readCut.ReadTS, commitTS, allReadKeys[readRanges[0].start:readRanges[0].end:readRanges[0].end]); err != nil {
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-		}
-		errMu.Unlock()
-	}
-	wg.Wait()
-	return firstErr
-}
-
-// sharedFanoutContext hides caller-owned single-goroutine reusable context
-// types (such as gateway.statementContext) when fanning out work across
-// concurrent goroutines.
-type sharedFanoutContext struct {
-	context.Context
-}
-
-func (t *InteractiveTxn) observeConflictError(err error) {
-	var wce *WriteConflictError
-	if errors.As(err, &wce) && !wce.ConflictTS.IsEmpty() {
-		_, _ = t.coord.cfg.Clock.Update(wce.ConflictTS)
-	}
-}
-
-func maxTimestamp(a, b, c hlc.Timestamp) hlc.Timestamp {
-	out := a
-	if out.Less(b) {
-		out = b
-	}
-	if out.Less(c) {
-		out = c
-	}
-	return out
 }

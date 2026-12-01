@@ -74,10 +74,10 @@ count, and replication factor are independent.
   program through route-gate pins and fused prepare/decide/apply waves.
 - **Distributed reads:** Leader reads provide per-group linearizability via
   `ReadIndex` or quorum read authority; follower reads enforce an applied-index
-  floor. Default non-transactional multi-group reads combine independent
-  per-group cuts, while interactive multi-shard transactions
-  (`internal/distributedtxn`) coordinate HLC global MVCC `ReadCut` snapshots
-  (`internal/hlc`).
+  floor. Multi-group reads combine independent per-group cuts; interactive
+  transactions read each statement's latest committed rows and commit as one
+  request-ledger write program that validates what their isolation level
+  requires.
 - **Topology changes:** Replica moves, online 3↔4 scaling, and hot-shard
   splits are durable, catalog-fenced operations that move state via certified
   snapshots rather than Raft `MsgSnap`. An active-standby controller lease

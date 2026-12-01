@@ -127,8 +127,9 @@ RETURNING t.id, t.balance;
   `ORDER BY`/`LIMIT` and nested targets remain fenced on RF3 mutations.
   `RETURNING` and `BEGIN`…`COMMIT` blocks follow
   [PostgreSQL wire](../api/pgwire.md).
-  Interactive multi-shard transactions with HLC global MVCC live in
-  `internal/distributedtxn`.
+  `BEGIN`…`COMMIT` on the cluster's PostgreSQL endpoint commits as one
+  request-ledger write program
+  ([interactive transactions](../design/distributed-transactions.md#interactive-transactions)).
 
 ## SELECT, expressions, and predicates
 

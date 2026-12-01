@@ -77,19 +77,57 @@ SELECT pg_stat_statements_reset();
   or exact-PK `UPDATE` with `RETURNING` runs in its own interactive
   transaction, because the durable direct path does not carry its rows.
   With the replicated catalog, `BEGIN`…`COMMIT` (with `SAVEPOINT`,
-  `ROLLBACK TO`, `RELEASE`) runs as an interactive multi-shard transaction
-  (`internal/distributedtxn`). Inside it, the block stages `INSERT VALUES`
-  (optionally `ON CONFLICT DO NOTHING`) and `UPDATE`/`DELETE` whose condition
-  reads only the target row; `INSERT ... SELECT`, `ON CONFLICT DO UPDATE`,
-  `UPDATE ... FROM`, `DELETE ... USING`, a subquery in the condition,
-  `ORDER BY`/`LIMIT` on a mutation, and `EXPLAIN ANALYZE` are refused with
-  `0A000` and the block is failed (`25P02`) until `ROLLBACK`; nothing in a
-  block ever commits on its own. A block commits at most 64 written rows per
-  table per shard group (`replicatedstate.MaxDistinctMutations`); past that,
-  `COMMIT` fails with `40001`. `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY
-  SHARE` (with or without `NOWAIT`/`SKIP LOCKED`) is `0A000`, standalone and
-  inside a block: the cluster takes no row locks, and a standalone write to a
-  row a block read does not stop that block from committing. `COPY ... FROM STDIN` is one atomic
+  `ROLLBACK TO`, `RELEASE`) runs as an interactive transaction: statements
+  stage their writes in the gateway and nothing reaches a shard before
+  `COMMIT`, which lowers the block to one durable request on the replicated
+  request ledger and returns success only when the ledger terminal says
+  committed ([interactive transactions](../design/distributed-transactions.md#interactive-transactions)).
+  - *Isolation:* `READ COMMITTED` is the default and what
+    `SHOW transaction_isolation` reports: each statement reads the latest
+    committed row, and every row the block writes commits only if it still
+    holds the value the block last observed for it, so a lost update fails
+    `COMMIT` with `40001` while write skew commits. `SERIALIZABLE`
+    additionally validates at `COMMIT` every row read by exact primary key,
+    read-only blocks included; any other read (a scan, a predicate, a join)
+    is refused with `0A000` because it cannot be validated, so there is no
+    phantom protection. Validation is at commit, not a snapshot: a block that
+    later aborts may have seen rows that were never committed together.
+    `REPEATABLE READ` (in `BEGIN`, `SET TRANSACTION`, or as
+    `default_transaction_isolation` when the block begins) is refused with
+    `0A000`.
+  - *Statements:* a block stages `INSERT VALUES` (optionally
+    `ON CONFLICT DO NOTHING`) and `UPDATE`/`DELETE` whose condition reads
+    only the target row; `INSERT ... SELECT`, `ON CONFLICT DO UPDATE`,
+    `UPDATE ... FROM`, `DELETE ... USING`, a subquery in the condition,
+    `ORDER BY`/`LIMIT` on a mutation, and `EXPLAIN ANALYZE` are refused with
+    `0A000` and the block is failed (`25P02`) until `ROLLBACK`; nothing in a
+    block ever commits on its own. Global indexes are maintained at `COMMIT`;
+    two rows of one block claiming one unique entry fail the statement with
+    `23505`.
+  - *Size:* one block holds at most 64 distinct keys per table (or index
+    relation) per shard group (`replicatedstate.MaxDistinctMutations`),
+    counting written rows, `SERIALIZABLE`-validated reads, and global-index
+    entries, and every wave of its request must fit 16 MiB. The statement
+    that would exceed either fails with `54000` and the block is failed.
+  - *`COMMIT` outcomes:* `23505` when a row the block inserts already exists
+    or a unique-index entry it writes is owned by another row, whether that
+    row was committed before the block or by a concurrent transaction that
+    committed first; the shard reports this only to the gateway that drives
+    the request, so a `COMMIT` whose request another gateway's recovery
+    finished reports `40001` instead. `40001` when a guarded or validated row
+    changed or the request expired before executing (nothing applied; retry
+    the block). `53000` when the request ledger is full, and `40001` when the
+    ledger did not admit the request for another reason (unavailable, or it
+    refused the Create): nothing was admitted, so retry the block. `40003` when the gateway could
+    not learn the outcome, for example a lost reply, or a retried Create whose
+    first attempt was ambiguous: the request still reaches its terminal
+    through any gateway's recovery, so verify by reading before retrying. A
+    read inside a block that meets another request's in-flight commit
+    retries briefly, then fails with `40001`; a commit's intents cover whole
+    virtual buckets, so this can name a row nobody is writing.
+  `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY SHARE` (with or without
+  `NOWAIT`/`SKIP LOCKED`) is `0A000`, standalone and inside a block: the
+  cluster takes no row locks. `COPY ... FROM STDIN` is one atomic
   transaction of at most 64 rows; a larger load is `54000` with nothing
   written. A gateway without the replicated catalog rejects explicit
   multi-statement write transactions and `COPY FROM`.
@@ -115,7 +153,7 @@ SELECT pg_stat_statements_reset();
   `BEGIN`…`COMMIT` stay on the leader. Any other value is `22023`; changing
   it inside a transaction block is `25001` (`RESET ALL` only when it would
   change the value); a backend that cannot serve replica reads (embedded,
-  single-copy, or distributed-snapshot reads) refuses `follower` and `stale`
+  single-copy, or one whose every read runs in an interactive transaction) refuses `follower` and `stale`
   with `0A000`. A `follower` read, or a `stale` read whose cut no replica has
   closed, needs a leader barrier; while its group has no reachable leader it
   fails with `XX000` (`gateway: replicated shard has no reachable leader`),

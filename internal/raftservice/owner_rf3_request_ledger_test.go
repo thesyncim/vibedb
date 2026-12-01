@@ -123,6 +123,7 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 
 	mu            sync.Mutex
 	hideOperation requestledger.Operation
+	stopAfter     requestledger.Operation
 	hidden        bool
 	hiddenMember  int
 	disconnected  bool
@@ -177,6 +178,16 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) armLostResponse(
 	client.hideOperation = operation
 }
 
+// armCallerStop stops this gateway's caller right after it receives the
+// settlement of the next ledger proposal of operation; no member is isolated.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armCallerStop(
+	operation requestledger.Operation,
+) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.stopAfter = operation
+}
+
 func (client *multiGroupRequestLedgerRF3RoundTripper) proposalTrace() []multiGroupRequestLedgerRF3Trace {
 	client.mu.Lock()
 	defer client.mu.Unlock()
@@ -214,6 +225,12 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) recordProposal(
 		client.hiddenMember = trace.member
 		client.disconnected = true
 		trace.hidden = true
+	} else if client.stopAfter != requestledger.OperationInvalid && trace.operation == client.stopAfter &&
+		response != nil && response.Kind == shardservice.ReplicatedCompletion {
+		// The caller receives this settlement and then stops: every later
+		// call of this gateway fails, as if its process had exited.
+		client.stopAfter = requestledger.OperationInvalid
+		client.disconnected = true
 	}
 	client.trace = append(client.trace, trace)
 	return hide
@@ -408,6 +425,10 @@ type multiGroupRF3DurableGateway struct {
 	ledger   *gateway.DurableRequestLedgerRF3
 	topology *gateway.DurableRequestLedgerTopologyHolder
 	client   *multiGroupRequestLedgerRF3RoundTripper
+	planner  *gateway.Executor
+	catalog  *gateway.CatalogHolder
+	native   *gateway.ReplicatedExecutor
+	requests *gateway.DurableRequestService
 }
 
 func multiGroupRF3DurableCallerContext(t testing.TB, parent context.Context,
@@ -554,6 +575,7 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 	profile.GlobalDeadline = 30 * time.Second
 	planner := gateway.NewExecutor(nil, catalog, gateway.Options{Profiles: map[gateway.OperationClass]gateway.Profile{
 		gateway.ClassInteractive: profile,
+		gateway.ClassBatch:       gateway.DefaultProfiles()[gateway.ClassBatch],
 	}})
 	sql, err := gateway.NewDurableSQLRequestExecutor(gateway.DurableSQLRequestExecutorOptions{
 		Planner: planner, ReplicatedData: native, Requests: requests,
@@ -564,6 +586,7 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 	}
 	return multiGroupRF3DurableGateway{
 		sql: sql, ledger: ledger, topology: topology, client: client,
+		planner: planner, catalog: catalog, native: native, requests: requests,
 	}
 }
 

@@ -675,13 +675,6 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	if result == nil || result.Kind != shardservice.ResponseCompletion {
 		return nil, ErrDurableSQLRequest
 	}
-	if s.backend != nil && s.backend.DistributedTxn != nil && p.table != "" {
-		if s.backend.DistributedTxn.ActiveTxnCount() == 0 {
-			if inv, ok := s.backend.DistributedTxn.Participants().(interface{ InvalidateTable(string) }); ok {
-				inv.InvalidateTable(p.table)
-			}
-		}
-	}
 	return result, nil
 }
 
@@ -722,7 +715,7 @@ func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args 
 		_ = dtx.Rollback(ctx)
 		return nil, err
 	}
-	if _, err := dtx.Commit(ctx); err != nil {
+	if err := dtx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return &Result{

@@ -28,10 +28,10 @@ var (
 	ErrBatchClassMismatch = errors.New("gateway: atomic write batch mixes operation classes")
 	// ErrTransactionMutationLimit reports an atomic write whose exact mutation
 	// count exceeds its operational profile before any target is staged.
-	ErrTransactionMutationLimit = errors.New("gateway: distributed transaction exceeds the mutation bound")
+	ErrTransactionMutationLimit error = &programLimitError{"gateway: distributed transaction exceeds the mutation bound"}
 	// ErrTransactionByteLimit reports an atomic write whose canonical mutation
 	// bytes exceed its operational profile before any target is staged.
-	ErrTransactionByteLimit = errors.New("gateway: distributed transaction exceeds the byte bound")
+	ErrTransactionByteLimit error = &programLimitError{"gateway: distributed transaction exceeds the byte bound"}
 	// ErrBatchRequestIdentityUnsupported prevents a caller request ID from being
 	// silently ignored by the non-replicated transaction path.
 	ErrBatchRequestIdentityUnsupported = errors.New(

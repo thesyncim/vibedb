@@ -18,7 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -202,20 +201,18 @@ type Config struct {
 	// target and public preparation-spec adapters. They are supplied by the
 	// node-control/bootstrap owner; a missing adapter leaves a durable operator
 	// blocker and never activates a learner from a guessed manifest.
-	ScalingProvisioner     gateway.NodeProvisioner
-	ScalingReadiness       ScalingNodeReadiness
-	ScalingEnrollment      ScalingEnrollmentBuilder
-	BackupRepositoryPath   string
-	BackupMaxBackups       int
-	BackupMaxArtifacts     int
-	BackupMaxArtifactBytes uint64
-	BackupMaxDiskBytes     uint64
-	ControllerInterval        time.Duration
-	FrontendDrainGracePeriod  time.Duration
-	DistributedTxnGCInterval  time.Duration
-	DistributedTxnGCRetention time.Duration
-	SchemaRolloutPlan         string
-	SchemaRolloutOnce         bool
+	ScalingProvisioner       gateway.NodeProvisioner
+	ScalingReadiness         ScalingNodeReadiness
+	ScalingEnrollment        ScalingEnrollmentBuilder
+	BackupRepositoryPath     string
+	BackupMaxBackups         int
+	BackupMaxArtifacts       int
+	BackupMaxArtifactBytes   uint64
+	BackupMaxDiskBytes       uint64
+	ControllerInterval       time.Duration
+	FrontendDrainGracePeriod time.Duration
+	SchemaRolloutPlan        string
+	SchemaRolloutOnce        bool
 
 	Logf func(format string, args ...any)
 }
@@ -246,12 +243,10 @@ type Runtime struct {
 	routeSeedControl      *gateway.ReplicatedCatalogRouteSeedControl
 	pg                    interface{ Close() error }
 	pgWriter              interface{ Close() error }
+	interactive           *gateway.InteractiveCommitter
+	interactiveLanes      *interactiveLaneStore
 	pgWriterDone          <-chan struct{}
 	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
-	distDecisionJournal   *distributedtxn.Journal
-	distCoord             *distributedtxn.InteractiveCoordinator
-	distParticipants      *gateway.ReplicatedShardParticipantStore
-	distMVCCGCDone        <-chan struct{}
 	ddlForwardTLS         *servicetls.Client
 	ddlForwardOwner       *gatewayDDLForwardOwner
 	observabilityHTTP     *http.Server

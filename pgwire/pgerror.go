@@ -511,8 +511,7 @@ func asPGErrorAcyclic(err error) (mapped *pgError) {
 		return newError(sqlstateInvalidObjectDefinition, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionConflict),
 		errors.Is(err, distributedtxn.ErrWriteConflict),
-		errors.Is(err, distributedtxn.ErrSerializationFailure),
-		errors.Is(err, distributedtxn.ErrTxnRestartRequired):
+		errors.Is(err, distributedtxn.ErrSerializationFailure):
 		return newError(sqlstateSerializationFailure, err.Error())
 	case errors.Is(err, sqldriver.ErrTransactionFailed):
 		return newError(sqlstateFailedTransaction, err.Error())

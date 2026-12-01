@@ -56,6 +56,13 @@ func durableSQLDefinite(err error) error {
 	return err
 }
 
+// programLimitError is a request that exceeds a size bound of one durable
+// request. PostgreSQL clients see SQLSTATE 54000 (program_limit_exceeded).
+type programLimitError struct{ message string }
+
+func (err *programLimitError) Error() string    { return err.message }
+func (err *programLimitError) SQLState() string { return "54000" }
+
 type durableSQLStateError struct{ message, state string }
 
 func (err *durableSQLStateError) Error() string    { return err.message }
@@ -395,6 +402,143 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		res.Result.ReturningDocs = targets[0].ReturningDocs
 	}
 	return res, resErr
+}
+
+// errDurableTargetsGeneration refuses targets lowered under a catalog
+// generation other than the request ledger's topology generation. Nothing was
+// admitted; the caller re-lowers at the current generation.
+var errDurableTargetsGeneration = errors.New("gateway: lowered targets' catalog generation differs from the ledger topology")
+
+// targetsRequest builds the durable request for already-lowered targets. It
+// performs every check Begin would make before its ledger Create, so a later
+// Begin error is a ledger outcome, never a deterministic local refusal.
+func (executor *DurableSQLRequestExecutor) targetsRequest(
+	key DurableRequestLedgerKey, tenant []byte, catalogGeneration uint64,
+	targets []ReplicatedTransactionTarget,
+) (DurableRequest, error) {
+	if executor == nil || executor.requests == nil || !validDurableRequestLedgerKey(key) ||
+		len(tenant) == 0 || requestledger.Digest(sha256.Sum256(tenant)) != key.RequestKey.TenantDigest ||
+		catalogGeneration == 0 || len(targets) == 0 {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, ErrDurableSQLRequest)
+	}
+	home, err := executor.requests.home(key)
+	if err != nil {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, err)
+	}
+	if home.TopologyGeneration != catalogGeneration {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, errDurableTargetsGeneration,
+			fmt.Errorf("gateway: catalog generation %d, ledger topology %d", catalogGeneration, home.TopologyGeneration))
+	}
+	program, err := BuildDurableRequestLogicalProgram(DurableRequestLogicalProgramBuild{
+		Home: home, Key: key, Tenant: tenant, CatalogGeneration: catalogGeneration,
+		RecoveryDeadline:        int64(executor.recoveryPulses),
+		PlanningLeaseSpan:       executor.planningLeaseSpan,
+		PlanningLeaseGeneration: home.TopologyGeneration,
+		PinEpoch:                home.TopologyGeneration, Targets: targets,
+		MembershipStable: true,
+	})
+	if err != nil {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted,
+			fmt.Errorf("gateway: durable program construction: %w", err))
+	}
+	request := DurableRequest{Key: key, Program: program}
+	if !matchesDurableRequestProgramKey(request.Key, request.Program) {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, ErrDurableRequestConflict)
+	}
+	if _, err := measureDurableRequestPlan(request.Key, request.Program); err != nil {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, err)
+	}
+	return request, nil
+}
+
+// durableBeginSettlement classifies the fused ledger Create of one request.
+type durableBeginSettlement uint8
+
+const (
+	// durableBeginAdmitted: the request is admitted and its plan matches.
+	durableBeginAdmitted durableBeginSettlement = iota
+	// durableBeginNotProposed: refused before any ledger proposal.
+	durableBeginNotProposed
+	// durableBeginCapacity: the ledger applied a capacity refusal and no
+	// earlier attempt was ambiguous; nothing was admitted.
+	durableBeginCapacity
+	// durableBeginRefused: the ledger applied a refusal of this Create (for
+	// a lane, its sequence was no longer next) and holds no head for the key,
+	// and no earlier attempt was ambiguous.
+	durableBeginRefused
+	// durableBeginExpired: the key's request was settled as not executed.
+	durableBeginExpired
+	// durableBeginUnknown: some attempt's outcome is unknown and no later
+	// answer proved the request admitted or settled.
+	durableBeginUnknown
+)
+
+// beginDurableTargets performs the fused ledger Create of request through
+// begin. An ambiguous Create is retried under the same key until it settles
+// or the attempts are spent. Once any attempt was ambiguous, only an admitted
+// head or a settled terminal is definite: a later refusal (capacity
+// included) proves nothing about the earlier proposal, which may still
+// apply, so it is reported as unknown.
+func beginDurableTargets(
+	ctx context.Context,
+	begin func(context.Context, DurableRequest) (DurableRequestBeginResult, error),
+	request DurableRequest,
+) (DurableRequestBeginResult, durableBeginSettlement, error) {
+	ambiguous := false
+	var lastErr error
+	for attempt := 0; attempt < interactiveCommitBeginAttempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(interactiveCommitBeginBackoff << attempt)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return DurableRequestBeginResult{}, durableBeginUnknown, errors.Join(lastErr, context.Cause(ctx))
+			case <-timer.C:
+			}
+		}
+		result, err := begin(ctx, request)
+		switch {
+		case err == nil && result.ProgramMatches:
+			return result, durableBeginAdmitted, nil
+		case err == nil:
+			// A head with this key and request digest but another plan: the
+			// key's sequence belongs to a request this call did not build.
+			return DurableRequestBeginResult{}, durableBeginUnknown, ErrDurableRequestConflict
+		case errors.Is(durableSQLDefinite(err), ErrDurableSQLExpired):
+			return DurableRequestBeginResult{}, durableBeginExpired, durableSQLDefinite(err)
+		case ambiguous:
+			// Fall through to retry: only an admitted head or a terminal can
+			// settle an earlier ambiguous proposal.
+		case errors.Is(err, errDurableRequestNotProposed):
+			return DurableRequestBeginResult{}, durableBeginNotProposed, errors.Join(ErrDurableSQLNotAdmitted, err)
+		case errors.Is(err, ErrDurableRequestCapacity):
+			return DurableRequestBeginResult{}, durableBeginCapacity, errors.Join(ErrDurableSQLAdmissionBackpressure, err)
+		case errors.Is(err, errDurableRequestCreateRefused):
+			return DurableRequestBeginResult{}, durableBeginRefused, errors.Join(ErrDurableSQLNotAdmitted, err)
+		}
+		if !errors.Is(err, errDurableRequestNotProposed) {
+			ambiguous = true
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if !ambiguous {
+		return DurableRequestBeginResult{}, durableBeginNotProposed, errors.Join(ErrDurableSQLNotAdmitted, lastErr)
+	}
+	return DurableRequestBeginResult{}, durableBeginUnknown, lastErr
+}
+
+// finishTargets executes an admitted request to its ledger terminal.
+func (executor *DurableSQLRequestExecutor) finishTargets(
+	ctx context.Context, request DurableRequest, begin DurableRequestBeginResult,
+) (DurableSQLRequestResult, error) {
+	outcome, err := executor.requests.ExecuteBegun(ctx, request, begin)
+	if err != nil {
+		return DurableSQLRequestResult{}, durableSQLDefinite(err)
+	}
+	return executor.result(request.Key, outcome)
 }
 
 type directSQLRequestResult struct {

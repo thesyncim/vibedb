@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"errors"
 	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -86,12 +85,3 @@ func newReplicatedDataRefusal(code uint32, snapshot *Snapshot, table string, cau
 	}
 	return refusal
 }
-
-// replicatedParticipantDataRefusal is a participant prepare or single-group
-// commit that the shard refused for its data. It aborts the transaction like
-// a conflict, but reports the violation instead of a serialization failure.
-func replicatedParticipantDataRefusal(code uint32) error {
-	return &ReplicatedDataRefusalError{Code: code, cause: errReplicatedParticipantRefused}
-}
-
-var errReplicatedParticipantRefused = errors.New("gateway: participant refused the transaction's data")

@@ -170,8 +170,8 @@ A demand does not clear the barrier when the transaction belongs to a
 request recovery classifies as stuck (`vibedb_txn_recovery_stuck`, for
 example a request naming a target a completed split superseded), to a
 request whose execution pin is held under a live lease (recovery waits for
-the lease), or to an interactive `BEGIN` transaction, which recovery does
-not drive. Until it settles, the split waits before its seal and the move
+the lease). An interactive `COMMIT` is an ordinary ledger request, which
+recovery drives like any other. Until it settles, the split waits before its seal and the move
 stays at four voters, and every pass counts and logs the barrier.
 
 The check reads applied state, so a transaction that begins after it can

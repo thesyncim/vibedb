@@ -29,6 +29,10 @@ type replicatedDurableSQL interface {
 type replicatedDurableRequestService struct {
 	issuers replicatedDurableIssuer
 	sql     replicatedDurableSQL
+	// executor is the concrete SQL executor behind sql. The PostgreSQL
+	// endpoint's interactive COMMIT lowers to targets and executes them on it
+	// directly. It is nil only in adapter tests.
+	executor *gateway.DurableSQLRequestExecutor
 	// requests is the typed request service whose stall counters /metrics
 	// exports. It is nil only in adapter tests.
 	requests *gateway.DurableRequestService

@@ -20,7 +20,7 @@ import (
 var (
 	ErrDurableRequest             = errors.New("gateway: invalid durable request")
 	ErrDurableRequestConflict     = errors.New("gateway: durable request identity conflict")
-	ErrDurableRequestBound        = errors.New("gateway: durable request exceeds its byte bound")
+	ErrDurableRequestBound        error = &programLimitError{"gateway: durable request exceeds its byte bound"}
 	ErrDurableRequestStaleHome    = errors.New("gateway: durable request ledger home is stale")
 	ErrDurableRequestUnavailable  = errors.New("gateway: durable request ledger is unavailable")
 	ErrDurableRequestUnresolved   = errors.New("gateway: durable request has no terminal proof")

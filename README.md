@@ -106,7 +106,7 @@ Operations
 
 - Data is only guaranteed to reopen with the exact build that wrote it. Back it up before you change builds.
 - PostgreSQL compatibility is at the protocol level (v3 simple and extended query, TLS, SCRAM, COPY, LISTEN/NOTIFY), not SQL parity. A plain column projection is typed `json`, so text arrives as `"text"`; date, time, UUID and bytea columns are strings. There are no extensions, procedural code, or transactional DDL. CI runs pgx, lib/pq and psql against the embedded server and pgx against the cluster endpoint. The cluster endpoint's DDL takes one single-column primary key, column types, `NOT NULL`, `ADD COLUMN` and non-unique indexes; it refuses sequences, unique indexes, `DEFAULT`, `CHECK`, and foreign keys, and has no `pg_catalog` tables beyond discovery shims. See [PostgreSQL wire](docs/api/pgwire.md) and the [SQL reference](docs/reference/sql.md).
-- Interactive multi-shard transactions over the cluster's PostgreSQL wire (`BEGIN` ... `COMMIT`) have no process-level fault test.
+- Interactive transactions over the cluster's PostgreSQL wire (`BEGIN` ... `COMMIT`) are `READ COMMITTED` or `SERIALIZABLE` validated at commit (no snapshot reads), hold at most 64 keys per table per shard group, and have no process-level fault test.
 - Follower reads are per-group cuts, not a snapshot at a timestamp.
 - Memory and free-disk limits are admission control for new requests, not hard caps; the kernel OOM killer and `RLIMIT_NOFILE` remain the ceilings.
 

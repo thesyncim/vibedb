@@ -94,7 +94,46 @@ func (collector *DurableRequestAckCollector) AcknowledgeAndCollect(
 	if !ackMatchesPlan(ack, plan) {
 		return DurableRequestAckResult{}, ErrDurableRequestConflict
 	}
+	return collector.collect(ctx, plan.Home, plan.Key, ack, applied, func(next requestledger.AckRecord) bool {
+		return ackMatchesPlan(next, plan)
+	})
+}
 
+// CollectAcknowledged resumes the bounded reclamation of a request whose ACK
+// already applied. It needs no terminal capability: the ACK tombstone is the
+// witness every collection step is checked against.
+func (collector *DurableRequestAckCollector) CollectAcknowledged(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+) (DurableRequestAckResult, error) {
+	if collector == nil || collector.ledger == nil || ctx == nil || !key.Valid() ||
+		home.Identity == ([32]byte{}) {
+		return DurableRequestAckResult{}, ErrDurableRequest
+	}
+	_, ack, applied, err := collector.openAckState(ctx, DurableRequestAckPlan{Home: home, Key: key}, 1)
+	if err != nil {
+		return DurableRequestAckResult{}, err
+	}
+	if ack.Revision == 0 || ack.Key != key {
+		return DurableRequestAckResult{}, ErrDurableRequestUnresolved
+	}
+	first := ack
+	return collector.collect(ctx, home, key, ack, applied, func(next requestledger.AckRecord) bool {
+		return next.Key == first.Key && next.TerminalRevision == first.TerminalRevision &&
+			next.ResultDigest == first.ResultDigest && next.AckTokenDigest == first.AckTokenDigest
+	})
+}
+
+func (collector *DurableRequestAckCollector) collect(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+	ack requestledger.AckRecord,
+	applied uint64,
+	matches func(requestledger.AckRecord) bool,
+) (DurableRequestAckResult, error) {
+	plan := DurableRequestAckPlan{Home: home, Key: key}
 	var rounds uint64
 	for ack.GCPhase != requestledger.AckGCComplete {
 		if err := ctx.Err(); err != nil {
@@ -129,7 +168,7 @@ func (collector *DurableRequestAckCollector) AcknowledgeAndCollect(
 				errors.Join(applyErr, readErr)
 		}
 		if next.Revision <= ack.Revision || next.PriorAckDigest != ack.AckDigest ||
-			next.ReclaimedBytes <= ack.ReclaimedBytes || !ackMatchesPlan(next, plan) {
+			next.ReclaimedBytes <= ack.ReclaimedBytes || !matches(next) {
 			return DurableRequestAckResult{}, ErrDurableRequestConflict
 		}
 		ack, applied = next, nextApplied

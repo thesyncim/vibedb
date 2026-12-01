@@ -64,8 +64,8 @@ control). Recognized `op` values:
 - **RF3 gateway `pgwire`:** Autocommit SQL writes (`INSERT VALUES`,
   `INSERT ... SELECT`, branch-aware `ON CONFLICT`, exact-PK or non-PK
   `UPDATE`/`DELETE` with CAS fencing); with the replicated catalog,
-  `BEGIN`…`COMMIT` runs as an interactive multi-shard transaction
-  ([pgwire guide](../api/pgwire.md)). Remote access requires `PGTLSConfig` +
+  `BEGIN`…`COMMIT` runs as an interactive transaction committed as one
+  request-ledger write program ([pgwire guide](../api/pgwire.md)). Remote access requires `PGTLSConfig` +
   `PGUsers` (SCRAM).
 
 ## TLS, build gate, and control protocols

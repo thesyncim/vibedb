@@ -32,7 +32,7 @@ func newTxBoundaryServer(t *testing.T) (*distributedPGWireTestHarness, *pgwire.S
 			writes.Add(1)
 			return &Result{Kind: shardservice.ResponseCompletion, RowsAffected: 1}, nil
 		},
-		DistributedTxn: h.coord,
+		DistributedTxn: h.committer,
 	}, pgwire.Options{Auth: pgwire.Trust(), Database: "app"})
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestPGWireLockingSelectIsRefused(t *testing.T) {
 	base := fmt.Sprintf(`SELECT id, n FROM messages WHERE id = '%s'`, h.leftKey)
 	for _, clause := range []string{" FOR UPDATE", " FOR NO KEY UPDATE", " FOR SHARE", " FOR KEY SHARE", " FOR UPDATE SKIP LOCKED", " FOR UPDATE NOWAIT"} {
 		refused(t, base+clause, 'I')
-		for _, begin := range []string{`BEGIN`, `BEGIN ISOLATION LEVEL SERIALIZABLE`, `BEGIN ISOLATION LEVEL REPEATABLE READ`} {
+		for _, begin := range []string{`BEGIN`, `BEGIN ISOLATION LEVEL SERIALIZABLE`} {
 			wireRequireOK(t, client.query(t, begin), 'T')
 			refused(t, base+clause, 'E')
 			wireRequireOK(t, client.query(t, `ROLLBACK`), 'I')
@@ -154,9 +154,6 @@ func TestPGWireClusterCopyFromIsAtomic(t *testing.T) {
 	if n := count(); n != 2 {
 		t.Fatalf("COPY of 2 rows committed %d", n)
 	}
-	if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
-		t.Fatal("COPY left intents behind")
-	}
 }
 
 // A statement the interactive transaction cannot stage must fail inside the
@@ -201,8 +198,8 @@ func TestPGWireTransactionRefusesUnstageableStatementWithoutAutocommit(t *testin
 				if got := writes.Load(); got != 0 {
 					t.Fatalf("%s reached the autocommit write path %d times inside BEGIN", text, got)
 				}
-				if h.participants.PendingIntentCount(h.leftGroup) != 0 || h.participants.PendingIntentCount(h.rightGroup) != 0 {
-					t.Fatalf("%s left intents behind after ROLLBACK", text)
+				if h.store.commits.Load() != 0 || h.store.rowCount() != 0 {
+					t.Fatalf("%s committed rows despite ROLLBACK", text)
 				}
 			})
 		}

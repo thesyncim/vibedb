@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -37,10 +36,11 @@ type PostgreSQLBackend struct {
 	AuthorizeCapabilities func(pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error)
 	Write                 func(context.Context, serviceauthz.Authority, Query) (*Result, error)
 	WriteBatch            func(context.Context, serviceauthz.Authority, []Query) (*Result, error)
-	// DistributedTxn optionally enables interactive multi-shard ACID
-	// transactions (BEGIN / SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT /
-	// ROLLBACK) with HLC global MVCC ReadCut, 1PC fast path, and atomic 2PC.
-	DistributedTxn *distributedtxn.InteractiveCoordinator
+	// DistributedTxn optionally enables interactive multi-shard transactions
+	// (BEGIN / SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT / ROLLBACK). COMMIT
+	// lowers the block to one durable request on the replicated request
+	// ledger; see InteractiveCommitter for the isolation each level gives.
+	DistributedTxn *InteractiveCommitter
 	// DDL is a cold, coordinated schema operation. It must return success only
 	// after the serving catalog is durable; it is never a replica-local Exec.
 	DDL func(context.Context, serviceauthz.Authority, string) error
@@ -186,10 +186,10 @@ func (s *postgresSession) DirectAutocommit() bool {
 }
 
 // CopyRowLimit implements pgwire.BackendCopyRowLimit. An interactive
-// transaction commits at most replicatedstate.MaxDistinctMutations writes per
-// table per shard group; past that its COMMIT fails. Bounding a COPY by the
-// per-group cap keeps every load committable however its rows spread, so a
-// larger load is refused up front instead of failing at COMMIT.
+// transaction holds at most replicatedstate.MaxDistinctMutations keys per
+// table per shard group; past that its statement fails. Bounding a COPY by
+// the per-group cap keeps every load committable however its rows spread, so
+// a larger load is refused up front instead of partway through.
 func (s *postgresSession) CopyRowLimit() int {
 	if s.backend != nil && s.backend.DistributedTxn != nil {
 		return replicatedstate.MaxDistinctMutations
@@ -222,7 +222,7 @@ func (s *postgresSession) SetReadPolicy(policy pgwire.ReadPolicy) error {
 		return fmt.Errorf("%w: %s reads require an RF3 replicated transport", ErrReadPolicyUnsupported, read)
 	}
 	if s.backend.DistributedTxn != nil && s.backend.Write == nil {
-		return fmt.Errorf("%w: every read of this backend runs in a distributed transaction snapshot", ErrReadPolicyUnsupported)
+		return fmt.Errorf("%w: every read of this backend runs in an interactive transaction on the leader", ErrReadPolicyUnsupported)
 	}
 	s.readPolicy = read
 	return nil
@@ -336,8 +336,7 @@ func (s *postgresSession) Commit(ctx context.Context) error {
 			_ = dtx.Rollback(authCtx)
 			return driver.ErrTransactionFailed
 		}
-		_, err := dtx.Commit(authCtx)
-		return err
+		return dtx.Commit(authCtx)
 	}
 	failed := s.state == driver.SessionFailedTransaction
 	pending := s.txWrites
@@ -917,9 +916,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		return nil
 	}
 	if p.explain && p.analyze && s.distTx != nil {
-		// EXPLAIN ANALYZE executes through the standalone distributed path, not
-		// at the transaction's read cut; inside a block it would measure a read
-		// of a different snapshot than the block's own statements see.
+		// EXPLAIN ANALYZE executes through the standalone distributed path,
+		// without the block's buffered writes; inside a block it would measure
+		// different rows than the block's own statements see.
 		return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
 			"EXPLAIN ANALYZE is not supported inside a transaction block on the cluster endpoint; run it as a standalone statement")
 	}
