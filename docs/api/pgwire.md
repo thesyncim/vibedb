@@ -132,7 +132,9 @@ SELECT pg_stat_statements_reset();
   replica reads, accepts only the default and refuses any other bound with
   `0A000`.
   No other dotted name is accepted.
-- **Errors & SQLSTATEs:** `42601` syntax, `0A000` unsupported, `23502`
+- **Errors & SQLSTATEs:** `42601` syntax, `42P01` unknown table (on the
+  cluster endpoint too, for every statement kind and at Parse when the
+  statement names the table), `0A000` unsupported, `23502`
   `NOT NULL` violation, `23503` foreign key violation, `23505` unique, `23514`
   check constraint or a value of the wrong column type, `40001`
   serialization, `54000` resource cap, `53200` node memory (a share
@@ -176,8 +178,8 @@ SELECT pg_stat_statements_reset();
   views, sequences, foreign keys, generated columns, `MERGE INTO`, and RBAC.
 - `pg_catalog`: the embedded engine has SQL-queryable `pg_catalog` tables. The
   cluster endpoint answers only the virtual tables above and the captured
-  discovery shims; another `pg_catalog` relation (such as `pg_class`) fails
-  with `XX000`.
+  discovery shims; another `pg_catalog` relation (such as `pg_class`) does
+  not exist there and fails with `42P01`.
 - `RowDescription` reports zero table OID and attribute number.
 - CI runs `pgx` v5, `lib/pq`, and `psql` 18.4 against the embedded server, and
   `pgx` v5 against the cluster endpoint started by `vibedb cluster dev

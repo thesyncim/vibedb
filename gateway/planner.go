@@ -20,8 +20,12 @@ import (
 )
 
 // ErrTableNotPlaced reports a physical table with no distributed placement in
-// the pinned catalog generation.
-var ErrTableNotPlaced = errors.New("gateway: table has no distributed placement")
+// the pinned catalog generation. The serving catalog is the cluster's only
+// table namespace, so once a catalog refresh has not found it, such a table
+// does not exist for SQL: the sentinel wraps sqldriver.ErrTableNotFound, which
+// pgwire reports as PostgreSQL's undefined_table (42P01) on the cluster
+// endpoint exactly as it does for the embedded engine.
+var ErrTableNotPlaced = fmt.Errorf("gateway: table has no distributed placement: %w", sqldriver.ErrTableNotFound)
 
 // ErrDistributedPlanUnsupported reports a SQL shape that cannot yet be merged
 // correctly across more than one shard. The planner fails before dispatch; it
