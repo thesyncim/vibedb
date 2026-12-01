@@ -321,6 +321,13 @@ func TestRetireExpiredPlanningLeavesNothingToReclaim(t *testing.T) {
 					Revision: ack.TerminalRevision + 1, SubjectDigest: requestledger.AckRequestDigest(ackRequest), Payload: ackRaw},
 				"collect": {Operation: requestledger.OperationGC, ExpectedRevision: ack.Revision,
 					Revision: ack.Revision + 1, SubjectDigest: ack.AckDigest, Payload: collectRaw},
+				// A retire built against another head revision (before the
+				// last cleanup chunk, or after a restart that never applied)
+				// is not the exact repeat of the one that wrote the tombstone.
+				"stale_retire": {Operation: requestledger.OperationRetireExpiredPlanning,
+					ExpectedRevision: head.Revision - 1, Revision: head.Revision + 1, SubjectDigest: head.PlanBuildID},
+				"later_retire": {Operation: requestledger.OperationRetireExpiredPlanning,
+					ExpectedRevision: head.Revision + 1, Revision: head.Revision + 3, SubjectDigest: head.PlanBuildID},
 			} {
 				command.KeyDigest, command.RequestDigest, command.PlanRoot, command.Home =
 					created.KeyDigest, created.RequestDigest, created.PlanRoot, home

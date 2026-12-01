@@ -186,8 +186,13 @@ A Create refused for capacity signals its ledger range without blocking, and
 the driver runs a pass on that range at once, on its own goroutine, under
 the same two-read rule; two demanded passes back to back can supply both
 reads, so for a sealed request only the pin fence protects a live client.
-One pass works on one range at a time and spends at most a bounded attempt
-budget there. Background passes run on the controller interval while the
+Passes over one ledger range never overlap: a demand that finds its range
+held by another pass is remembered (one per range) and that pass runs it as
+soon as it releases the range. A pass spends at most a bounded attempt budget
+on one range; requests whose last attempt was left waiting are attempted
+after the others, and the cursor never passes a request the pass did not
+attempt, so every request of a page is attempted within a bounded number of
+passes. Background passes run on the controller interval while the
 gateway holds the controller lease; the lease only avoids duplicate work.
 
 The production planning lease is `requestledger.MaxPlanningLeaseSpan`
