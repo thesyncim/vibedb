@@ -916,6 +916,10 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	if err != nil {
 		return errors.Join(closeAdopted(err), servingRegistry.Close())
 	}
+	entryClock := newRF3EntryClock()
+	if err := lanes.BindEntryClock(entryClock); err != nil {
+		return errors.Join(closeAdopted(err), lanes.Close(), servingRegistry.Close())
+	}
 	for index, runtime := range runtimes {
 		if err := lanes.Add(runtime); err != nil {
 			// Failed Add leaves this runtime and the remaining suffix owned

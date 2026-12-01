@@ -465,6 +465,8 @@ type RuntimeStatus struct {
 	CheckpointApplied uint64
 	LeadTransferee    uint64
 	RaftState         raft.StateType
+	// CommitClock is the replicated commit clock at Applied.
+	CommitClock hlc.Timestamp
 }
 
 // LeaderTransferGuard is an opaque, single-use preparation capability for a
@@ -1351,6 +1353,16 @@ func (runtime *Runtime) SnapshotBaseCertificate() (replicatedstate.SnapshotBaseC
 	return replicatedstate.OpenSnapshotBase(snapshot)
 }
 
+// BindEntryClock makes clock the source of every entry stamp this Runtime
+// assigns as leader. It must run on the Runtime's owner before or between
+// proposals; a nil clock is ignored.
+func (runtime *Runtime) BindEntryClock(clock *hlc.Clock) {
+	if runtime == nil || runtime.node == nil {
+		return
+	}
+	runtime.node.BindEntryClock(clock)
+}
+
 // Status returns detached local Raft status without allocating the leader's
 // complete progress map.
 func (runtime *Runtime) Status() (RuntimeStatus, error) {
@@ -1373,6 +1385,7 @@ func (runtime *Runtime) Status() (RuntimeStatus, error) {
 		Commit: status.GetCommit(), Applied: publishedApplied,
 		CheckpointApplied: checkpointApplied,
 		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
+		CommitClock: runtime.node.CommitClock(),
 	}, nil
 }
 
@@ -1398,6 +1411,7 @@ func (runtime *Runtime) StatusReadOnly() (RuntimeStatus, bool, error) {
 		Commit: status.GetCommit(), Applied: publishedApplied,
 		CheckpointApplied: checkpointApplied,
 		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
+		CommitClock: runtime.node.CommitClock(),
 	}, true, nil
 }
 

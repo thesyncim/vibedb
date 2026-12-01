@@ -55,7 +55,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 			seedSchemaBuildReplica(t, member, func(index uint64, raw []byte) {
 				seedReady++
 				term, kind := uint64(2), pb.EntryNormal
-				if err := wal.Persist(raftmodel.PersistBatch{NodeIncarnation: seedIncarnation, ReadyID: seedReady, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &index}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &kind, Data: raw}}}); err != nil {
+				if err := wal.Persist(raftmodel.PersistBatch{NodeIncarnation: seedIncarnation, ReadyID: seedReady, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &index}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &kind, Data: testStampedEntryData(raw)}}}); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -119,7 +119,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 					ready = 1
 				}
 				index, term, entryType := before+1, uint64(step+2), pb.EntryNormal
-				if err := wal.Persist(raftmodel.PersistBatch{NodeIncarnation: incarnation, ReadyID: ready, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &index}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &entryType, Data: command}}}); err != nil {
+				if err := wal.Persist(raftmodel.PersistBatch{NodeIncarnation: incarnation, ReadyID: ready, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &index}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &entryType, Data: testStampedEntryData(command)}}}); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := apply.ApplyNormal(raftmodel.ApplyMeta{Index: index, Term: term, Type: entryType}, command); err != nil {

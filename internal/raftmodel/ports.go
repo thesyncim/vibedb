@@ -3,6 +3,7 @@ package raftmodel
 import (
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -52,10 +53,13 @@ type StableStore interface {
 
 // ApplyMeta identifies an ordered committed log entry. Data is passed
 // separately so implementations can keep the metadata allocation-free.
+// Stamp is the entry's unresolved leader stamp; the Node strips it from
+// normal entry data, so state machines receive only the sealed command.
 type ApplyMeta struct {
 	Index uint64
 	Term  uint64
 	Type  pb.EntryType
+	Stamp EntryStamp
 }
 
 const (
@@ -199,9 +203,13 @@ func (batch AppliedNormalBatch) Entry(index int) (NormalApply, bool) {
 		return NormalApply{}, false
 	}
 	entry := batch.entries[index]
+	stamp, command, err := SplitEntryData(entry.GetData())
+	if err != nil {
+		return NormalApply{}, false
+	}
 	return NormalApply{
-		Meta: ApplyMeta{Index: entry.GetIndex(), Term: entry.GetTerm(), Type: entry.GetType()},
-		Data: entry.GetData(),
+		Meta: ApplyMeta{Index: entry.GetIndex(), Term: entry.GetTerm(), Type: entry.GetType(), Stamp: stamp},
+		Data: command,
 	}, true
 }
 
@@ -253,6 +261,9 @@ type Publication struct {
 	DataChainDigest   [32]byte
 	ConfState         *pb.ConfState
 	ReplicaSetVersion uint64
+	// CommitClock is the replicated commit clock after Applied: the timestamp
+	// of the last applied entry. It is zero only before the first apply.
+	CommitClock hlc.Timestamp
 }
 
 // StateMachine is the ordered apply and reader-publication boundary. Each

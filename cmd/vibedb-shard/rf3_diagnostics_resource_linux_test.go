@@ -59,7 +59,7 @@ func TestRF3DiagnosticRealApplyCurrentSchemaAndDynamicCoverage(t *testing.T) {
 	index, term, typ := proof.SourceApplied+1, uint64(2), pb.EntryNormal
 	if err := wal.Persist(raftmodel.PersistBatch{NodeIncarnation: incarnations[0].Incarnation, ReadyID: 1, MustSync: true,
 		HardState: &pb.HardState{Term: &term, Commit: &index},
-		Entries:   []*pb.Entry{{Index: &index, Term: &term, Type: &typ, Data: command}}}); err != nil {
+		Entries:   []*pb.Entry{{Index: &index, Term: &term, Type: &typ, Data: testStampedEntryData(command)}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := source.ApplyNormal(raftmodel.ApplyMeta{Index: index, Term: term, Type: typ}, command); err != nil {

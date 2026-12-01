@@ -102,6 +102,9 @@ func (n *Node) acceptSnapshotPublication(index uint64, state *pb.ConfState, retu
 }
 
 func (n *Node) validateObservedPublication(index uint64, returned Publication) error {
+	if returned.CommitClock.Less(n.published.CommitClock) {
+		return fmt.Errorf("returned commit clock %s regresses %s", returned.CommitClock, n.published.CommitClock)
+	}
 	if returned.Applied != index {
 		return fmt.Errorf("returned publication index %d, want %d", returned.Applied, index)
 	}
@@ -133,5 +136,6 @@ func equalPublication(left, right Publication) bool {
 	return left.Applied == right.Applied &&
 		left.DataChainDigest == right.DataChainDigest &&
 		left.ReplicaSetVersion == right.ReplicaSetVersion &&
+		left.CommitClock == right.CommitClock &&
 		EqualConfState(left.ConfState, right.ConfState)
 }

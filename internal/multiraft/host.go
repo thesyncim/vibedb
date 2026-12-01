@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -37,6 +38,7 @@ const (
 
 var (
 	ErrInvalidLimits             = errors.New("multiraft: invalid host limits")
+	ErrInvalidEntryClock         = errors.New("multiraft: nil entry clock")
 	ErrHostClosed                = errors.New("multiraft: host is closed")
 	ErrHostFull                  = errors.New("multiraft: host group capacity reached")
 	ErrGroupExists               = errors.New("multiraft: group already exists")
@@ -582,6 +584,33 @@ type Host struct {
 	asyncReady  atomic.Pointer[groupState]
 	snapshotRev uint64
 	closed      bool
+	// entryClock, when bound, stamps every entry a hosted Runtime appends as
+	// leader. It is the process time base shared with closed timestamps.
+	entryClock *hlc.Clock
+}
+
+// entryClockRuntime is implemented by Runtimes whose leader stamps can be
+// bound to the host's clock.
+type entryClockRuntime interface {
+	BindEntryClock(*hlc.Clock)
+}
+
+// BindEntryClock binds clock to every hosted Runtime and to every Runtime
+// added later. It runs on the Host owner; a nil clock is refused.
+func (host *Host) BindEntryClock(clock *hlc.Clock) error {
+	if host == nil || host.closed {
+		return ErrHostClosed
+	}
+	if clock == nil {
+		return ErrInvalidEntryClock
+	}
+	host.entryClock = clock
+	for _, group := range host.order {
+		if binder, ok := group.runtime.(entryClockRuntime); ok {
+			binder.BindEntryClock(clock)
+		}
+	}
+	return nil
 }
 
 // NewHost validates every limit and relationship before allocating the Host.
@@ -730,6 +759,9 @@ func (host *Host) addRuntime(runtime memberRuntime) error {
 	}
 	if provider, ok := runtime.(commitMetricsRuntime); ok {
 		group.commitMetrics = provider.CommitMetrics()
+	}
+	if binder, ok := runtime.(entryClockRuntime); ok && host.entryClock != nil {
+		binder.BindEntryClock(host.entryClock)
 	}
 	host.groups[key] = group
 	host.order = append(host.order, group)
@@ -1005,7 +1037,7 @@ func (host *Host) enqueueProposal(
 	if group.schemaTransitionFenced {
 		return ErrGroupBusy
 	}
-	if len(data) > raftmodel.MaxProposalBytes {
+	if len(data) > raftmodel.MaxProposalCommandBytes {
 		return fmt.Errorf("%w: proposal exceeds bound", raftmodel.ErrAdmissionBound)
 	}
 	if err := host.admitInput(group, int64(len(data))); err != nil {
@@ -1491,7 +1523,7 @@ func (host *Host) ProposeControl(key raftmember.GroupKey, data []byte) error {
 	if group.schemaTransitionFenced || group.schemaQuiescing || group.schemaQuiesced {
 		return ErrGroupBusy
 	}
-	if len(data) > raftmodel.MaxProposalBytes {
+	if len(data) > raftmodel.MaxProposalCommandBytes {
 		return fmt.Errorf("%w: proposal exceeds bound", raftmodel.ErrAdmissionBound)
 	}
 	host.recordActivity(group)

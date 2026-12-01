@@ -58,7 +58,11 @@ func rf3SchemaReplayNeutralSuffix(wal rf3SchemaWALReader, sourceApplied, current
 				}
 				continue
 			}
-			command, err := replication.OpenCommand(entry.GetData())
+			_, data, err := raftmodel.SplitEntryData(entry.GetData())
+			if err != nil {
+				return errors.Join(err, schemainstall.ErrConflict)
+			}
+			command, err := replication.OpenCommand(data)
 			if err != nil || command.AuthorityClass != replication.CommandAuthorityTopology ||
 				command.MutationCount() != 0 || command.RelationCount() != 0 {
 				return errors.Join(err, schemainstall.ErrConflict)
@@ -117,10 +121,17 @@ func rf3SchemaCommittedTransition(wal rf3SchemaWALReader, sourceApplied, current
 				return 0, nil, false, schemainstall.ErrConflict
 			}
 			next++
-			if entry.GetType() != pb.EntryNormal || !replicatedstate.IsSchemaTransition(entry.GetData()) {
+			if entry.GetType() != pb.EntryNormal {
 				continue
 			}
-			transition, openErr := replicatedstate.OpenSchemaTransition(entry.GetData())
+			_, data, splitErr := raftmodel.SplitEntryData(entry.GetData())
+			if splitErr != nil {
+				return 0, nil, false, errors.Join(splitErr, schemainstall.ErrConflict)
+			}
+			if !replicatedstate.IsSchemaTransition(data) {
+				continue
+			}
+			transition, openErr := replicatedstate.OpenSchemaTransition(data)
 			if openErr != nil {
 				return 0, nil, false, errors.Join(openErr, schemainstall.ErrConflict)
 			}

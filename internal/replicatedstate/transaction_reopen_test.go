@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -70,6 +71,7 @@ func TestTransactionImageReopenAccountingIntentOwnershipAndTopologyFence(t *test
 	state.Applied = 2
 	state.LastTerm = 1
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryDigest = sha256.Sum256([]byte("transaction-image"))
 	state.TransactionControlCount = 1
 	state.ActiveTransactionCount = 1
@@ -187,6 +189,7 @@ func TestFusedCoordinatorZeroVoteCannotReopenOrCommit(t *testing.T) {
 	state.Applied = 2
 	state.LastTerm = 1
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryDigest = sha256.Sum256([]byte("zero-vote-fused-coordinator"))
 	state.TransactionControlCount = 1
 	state.ActiveTransactionCount = 1
@@ -274,6 +277,7 @@ func TestTargetAbortFenceReopensAndSettlesExactRetry(t *testing.T) {
 	state.Applied = 2
 	state.LastTerm = 1
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	state.LastEntryDigest = sha256.Sum256([]byte("abort-fence-image"))
 	state.TransactionControlCount = 1
 	state.TransactionResidentBytes = controlBytes

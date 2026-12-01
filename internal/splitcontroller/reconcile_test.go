@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -598,6 +599,7 @@ func testSourceState(plan *Plan) replicatedstate.State {
 		ApplyContractDigest: sha256.Sum256([]byte("apply-contract")),
 		SnapshotBaseDigest:  sha256.Sum256([]byte("base")),
 		ConfState:           &raftpb.ConfState{Voters: []uint64{1, 2, 3}},
+		CommitClock:         hlc.Timestamp{WallTime: 1_798_000_000_000_000_000, Logical: 1},
 	}
 }
 

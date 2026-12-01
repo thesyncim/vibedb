@@ -365,6 +365,10 @@ func (m *Machine) applyNormalBatch(
 
 		digest := normalEntryDigest(meta, data)
 		next := m.nextBatchState(working, meta, digest)
+		if !working.CommitClock.Less(next.CommitClock) {
+			deferredErr = fmt.Errorf("%w: commit clock does not advance", ErrApplySequence)
+			break
+		}
 		plan := commandPlan{dataChainDigest: working.DataChainDigest}
 		transaction := false
 		var transactionCommand distributedtxn.ReplicatedCommandView
@@ -723,6 +727,7 @@ func (m *Machine) nextBatchState(
 		HistoricalFenceCount: current.HistoricalFenceCount, HistoricalFenceSlots: current.HistoricalFenceSlots,
 		UnfencedSessionSlots: current.UnfencedSessionSlots,
 		TransitionRefusal:    current.TransitionRefusal,
+		CommitClock:          entryCommitClock(current.CommitClock, meta),
 	}
 }
 

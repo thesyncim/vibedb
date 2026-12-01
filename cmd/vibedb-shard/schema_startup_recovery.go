@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/schemainstall"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"go.etcd.io/raft/v3"
@@ -93,7 +94,11 @@ func openRF3RetainedApply(path string, wal rf3RecoveryLog,
 					return base, applyID, nil, nil, fmt.Errorf("inspect retained schema command: %w", entryErr)
 				}
 				if len(entries) == 1 {
-					sourceOpening[0].SchemaCommittedTransition = string(entries[0].GetData())
+					command, splitErr := raftmodel.SplitEntryCommand(entries[0].GetType(), entries[0].GetData())
+					if splitErr != nil {
+						return base, applyID, nil, nil, fmt.Errorf("inspect retained schema command: %w", splitErr)
+					}
+					sourceOpening[0].SchemaCommittedTransition = string(command)
 				}
 			}
 			database, source, err := openRF3SchemaSourceLog(path, wal, base, applyID, transition.Bytes(), sourceOpening...)
@@ -195,7 +200,11 @@ func rf3SchemaCommittedTransitionAlias(wal rf3SchemaWALReader, committedApplied 
 		entries[0].GetType() != raftpb.EntryNormal || len(entries[0].GetData()) == 0 {
 		return nil, errors.Join(err, schemainstall.ErrConflict)
 	}
-	return append([]byte(nil), entries[0].GetData()...), nil
+	_, command, err := raftmodel.SplitEntryData(entries[0].GetData())
+	if err != nil {
+		return nil, errors.Join(err, schemainstall.ErrConflict)
+	}
+	return append([]byte(nil), command...), nil
 }
 
 // rf3SchemaLiveTransitionAlias reads the entry at the live apply tip while a
@@ -221,7 +230,11 @@ func rf3SchemaLiveTransitionAlias(wal rf3SchemaWALReader, applied uint64) ([]byt
 	if entries[0].GetType() != raftpb.EntryNormal || len(entries[0].GetData()) == 0 {
 		return nil, nil
 	}
-	return append([]byte(nil), entries[0].GetData()...), nil
+	_, command, err := raftmodel.SplitEntryData(entries[0].GetData())
+	if err != nil {
+		return nil, errors.Join(err, schemainstall.ErrConflict)
+	}
+	return append([]byte(nil), command...), nil
 }
 
 type rf3SchemaSourceRecovery interface {

@@ -33,7 +33,7 @@ const (
 	nodeMetaHeaderBytes = 48
 
 	DefaultNodeSegmentBytes       = 24 << 20
-	DefaultNodeMaxWaveBytes       = 16 << 20
+	DefaultNodeMaxWaveBytes       = raftmodel.MaxProposalBytes + 1<<20
 	DefaultNodeMaxSegmentEvents   = 64 << 10
 	DefaultNodeReclaimMinSegments = 2
 	DefaultNodeRecentWaves        = 4 << 10

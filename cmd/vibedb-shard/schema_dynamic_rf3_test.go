@@ -55,7 +55,7 @@ func (o *dynamicSchemaOwner) ProposeSchemaTransition(_ context.Context, _ raftse
 	index, term, kind := o.apply.Applied()+1, uint64(2), pb.EntryNormal
 	if err := o.log.Persist(raftmodel.PersistBatch{NodeIncarnation: o.identity.NodeIncarnation,
 		ReadyID: 1, MustSync: true, HardState: &pb.HardState{Term: &term, Commit: &index},
-		Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &kind, Data: raw}},
+		Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &kind, Data: testStampedEntryData(raw)}},
 	}); err != nil {
 		return err
 	}

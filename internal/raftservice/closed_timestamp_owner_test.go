@@ -282,6 +282,39 @@ func TestClosedTimestampEmissionRequiresBarrierProof(t *testing.T) {
 	}
 }
 
+// TestClosedTimestampClockMustNotStampEntries records why Raft entry stamps
+// use their own clock. A stamp absorbs the group's commit clock with no
+// maximum-offset refusal; if the closed-timestamp clock did that, a commit
+// clock an hour ahead (as a skewed leader leaves it) would make this leader
+// close timestamps an hour past physical time, which every follower within
+// the maximum offset refuses ("clock-offset-refused" below), so ReadStale
+// cuts minted from the same clock could not be served by followers. A
+// separate entry clock leaves emission on physical time.
+func TestClosedTimestampClockMustNotStampEntries(t *testing.T) {
+	hour := int64(time.Hour)
+	emit := func(t *testing.T, absorbIntoClosedClock bool) hlc.Timestamp {
+		fixture := newClosedTSTestFixture(t)
+		ahead := hlc.Timestamp{WallTime: fixture.wall.Load() + hour}
+		if absorbIntoClosedClock {
+			fixture.clock.Absorb(ahead)
+		} else {
+			hlc.NewClock(func() int64 { return fixture.wall.Load() }, 0).Absorb(ahead)
+		}
+		fixture.owner.maybeEmitClosedTimestamp(fixture.group)
+		if err := fixture.complete(10, 2, nil); err != nil {
+			t.Fatal(err)
+		}
+		return fixture.trackerTS()
+	}
+	physical := int64(100 * time.Millisecond)
+	if shared := emit(t, true); shared.WallTime < physical+hour {
+		t.Fatalf("shared clock closed %v, want the absorbed hour-ahead wall", shared)
+	}
+	if separate := emit(t, false); separate.IsEmpty() || separate.WallTime >= physical+hour/2 {
+		t.Fatalf("separate entry clock left emission at %v, want physical time", separate)
+	}
+}
+
 func TestClosedTimestampBarrierFailureAndLeadershipLossNeverEmit(t *testing.T) {
 	t.Run("failed-outcome", func(t *testing.T) {
 		fixture := newClosedTSTestFixture(t)

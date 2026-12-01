@@ -7,6 +7,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
@@ -204,8 +205,8 @@ func TestNormalProposalsShareOneBoundedUncapturedReady(t *testing.T) {
 	if captured, err := node.CaptureReady(); err != nil || !captured {
 		t.Fatalf("CaptureReady() = %v, %v", captured, err)
 	}
-	if len(node.ready.Entries) != 2 || string(node.ready.Entries[0].GetData()) != "first" ||
-		string(node.ready.Entries[1].GetData()) != "second" {
+	if len(node.ready.Entries) != 2 || string(testEntryCommand(t, node.ready.Entries[0])) != "first" ||
+		string(testEntryCommand(t, node.ready.Entries[1])) != "second" {
 		t.Fatalf(
 			"batched Ready entries=%d data=%q/%q",
 			len(node.ready.Entries),
@@ -231,8 +232,8 @@ func TestMultiEntryProposalIsOneCoreInputWithIndependentEntries(t *testing.T) {
 	if captured, err := node.CaptureReady(); err != nil || !captured {
 		t.Fatalf("CaptureReady() = %v, %v", captured, err)
 	}
-	if len(node.ready.Entries) != 2 || string(node.ready.Entries[0].GetData()) != "first" ||
-		string(node.ready.Entries[1].GetData()) != "second" {
+	if len(node.ready.Entries) != 2 || string(testEntryCommand(t, node.ready.Entries[0])) != "first" ||
+		string(testEntryCommand(t, node.ready.Entries[1])) != "second" {
 		t.Fatalf("multi-entry Ready = %+v", node.ready.Entries)
 	}
 }
@@ -1565,8 +1566,8 @@ func TestApplyNextExposesEntryLevelCrashCuts(t *testing.T) {
 		Type: pb.MsgApp.Enum(), From: uint64Ptr(2), To: uint64Ptr(1), Term: &term,
 		Index: uint64Ptr(1), LogTerm: uint64Ptr(1), Commit: &commit,
 		Entries: []*pb.Entry{
-			{Term: &term, Index: uint64Ptr(2), Data: []byte("first")},
-			{Term: &term, Index: uint64Ptr(3), Data: []byte("second")},
+			{Term: &term, Index: uint64Ptr(2), Data: testStampedEntryData([]byte("first"))},
+			{Term: &term, Index: uint64Ptr(3), Data: testStampedEntryData([]byte("second"))},
 		},
 	}); err != nil {
 		t.Fatalf("Step(two committed entries) error = %v", err)
@@ -1777,10 +1778,10 @@ func TestInboundEntryStoreIncompatibleFieldsAreRejectedBeforeCoreStep(t *testing
 func TestReadAndProposalAdmissionBounds(t *testing.T) {
 	node, _, _ := newTestNode(t, 1, []uint64{1, 2})
 	driveCampaignWithPeer(t, node, 2)
-	if err := admitProposalBytes(MaxProposalBytes); err != nil {
+	if err := admitProposalBytes(MaxProposalCommandBytes); err != nil {
 		t.Fatalf("exact-size proposal admission error = %v", err)
 	}
-	if err := admitProposalBytes(MaxProposalBytes + 1); !errors.Is(err, ErrAdmissionBound) {
+	if err := admitProposalBytes(MaxProposalCommandBytes + 1); !errors.Is(err, ErrAdmissionBound) {
 		t.Fatalf("oversized proposal error = %v, want ErrAdmissionBound", err)
 	}
 	if err := node.ReadIndex(make([]byte, MaxReadContextBytes+1)); !errors.Is(err, ErrAdmissionBound) {
@@ -1874,9 +1875,39 @@ type fakeStateMachine struct {
 	snapshotDigest                 [32]byte
 	snapshotReplicaSetVersion      uint64
 	snapshotConfState              *pb.ConfState
+	stamps                         []appliedStamp
+	clocks                         []hlc.Timestamp
 }
 
 func (m *fakeStateMachine) Applied() uint64 { return m.pub.Applied }
+
+// advanceClock applies the replicated commit-clock rule exactly as a
+// production state machine does, recording each resolved stamp.
+func (m *fakeStateMachine) advanceClock(meta ApplyMeta) error {
+	stamped := meta.Stamp.Form != EntryStampNone
+	var stamp hlc.Timestamp
+	if stamped {
+		resolved, err := meta.Stamp.Resolve(m.pub.CommitClock)
+		if err != nil {
+			return err
+		}
+		stamp = resolved
+		m.stamps = append(m.stamps, appliedStamp{index: meta.Index, stamp: resolved, form: meta.Stamp.Form})
+	}
+	next, ok := NextCommitClock(m.pub.CommitClock, stamp, stamped)
+	if !ok {
+		return errors.New("fake state machine: saturated commit clock")
+	}
+	m.pub.CommitClock = next
+	m.clocks = append(m.clocks, next)
+	return nil
+}
+
+type appliedStamp struct {
+	index uint64
+	stamp hlc.Timestamp
+	form  EntryStampForm
+}
 
 func (m *fakeStateMachine) Published() Publication { return clonePublication(m.pub) }
 
@@ -1885,6 +1916,9 @@ func (m *fakeStateMachine) ApplyNormal(meta ApplyMeta, data []byte) (Publication
 		return Publication{}, m.fail
 	}
 	m.calls = append(m.calls, applyCall{meta: meta, data: slices.Clone(data)})
+	if err := m.advanceClock(meta); err != nil {
+		return Publication{}, err
+	}
 	m.pub.Applied = meta.Index
 	if len(data) != 0 {
 		payload := make([]byte, 0, len(m.pub.DataChainDigest)+len(data))
@@ -1900,6 +1934,9 @@ func (m *fakeStateMachine) ApplyConfiguration(meta ApplyMeta, state *pb.ConfStat
 		return Publication{}, m.fail
 	}
 	m.calls = append(m.calls, applyCall{meta: meta, conf: cloneConfState(state)})
+	if err := m.advanceClock(meta); err != nil {
+		return Publication{}, err
+	}
 	m.pub.Applied = meta.Index
 	m.pub.ConfState = cloneConfState(state)
 	m.pub.ReplicaSetVersion = meta.Index
@@ -2187,7 +2224,7 @@ func captureCommittedReady(t *testing.T, node *Node, data []byte) {
 			t.Fatalf("CaptureReady() = %v, %v", captured, err)
 		}
 		for _, entry := range node.ready.CommittedEntries {
-			if slices.Equal(entry.GetData(), data) {
+			if entry.GetType() == pb.EntryNormal && slices.Equal(testEntryCommand(t, entry), data) {
 				return
 			}
 		}
@@ -2238,3 +2275,19 @@ func clonePersistBatch(batch PersistBatch) PersistBatch {
 }
 
 func uint64Ptr(value uint64) *uint64 { return &value }
+
+// testEntryCommand returns the command of a normal entry, without its stamp.
+func testEntryCommand(t testing.TB, entry *pb.Entry) []byte {
+	t.Helper()
+	_, command, err := SplitEntryData(entry.GetData())
+	if err != nil {
+		t.Fatalf("entry %d stamp: %v", entry.GetIndex(), err)
+	}
+	return command
+}
+
+// testStampedEntryData frames command as a delta-stamped entry (one logical
+// tick over its base), as a leader append would.
+func testStampedEntryData(command []byte) []byte {
+	return AppendEntryData(nil, EntryStamp{Form: EntryStampDelta, Logical: 1}, command)
+}

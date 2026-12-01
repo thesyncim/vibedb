@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"go.etcd.io/raft/v3"
 	"go.etcd.io/raft/v3/confchange"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -67,6 +68,12 @@ type Node struct {
 	electionGate       func(ElectionInput) error
 	pendingConfChange  bool
 	pendingDurableLast uint64
+
+	// clock stamps every entry this Node appends as leader.
+	clock *hlc.Clock
+	// stamps is the leader-side commit-clock projection that lets an entry
+	// carry a compact delta instead of an absolute stamp.
+	stamps entryStampProjection
 }
 
 // ElectionInput identifies one protocol edge that can begin or support a
@@ -88,6 +95,9 @@ const (
 // ungated behavior by passing zero options.
 type NodeOptions struct {
 	ElectionGate func(ElectionInput) error
+	// Clock stamps the entries this Node appends as leader. Nil selects a
+	// private clock on the system wall clock with no max-offset refusal.
+	Clock *hlc.Clock
 }
 
 // CommitMetrics is the allocation-free cumulative observation produced at the
@@ -323,6 +333,7 @@ func newNode(
 		machine:              machine,
 		phase:                PhaseIdle,
 		electionGate:         options.ElectionGate,
+		clock:                options.Clock,
 		electionGatePristine: true,
 		published:            pub,
 		issuedReads:          make(map[readContextKey]readIssue),
@@ -335,6 +346,9 @@ func newNode(
 			}
 			return 0
 		}(),
+	}
+	if n.clock == nil {
+		n.clock = hlc.NewClock(nil, 0)
 	}
 	return n, nil
 }
@@ -945,15 +959,20 @@ func (n *Node) selectNormalApplyBatch(workspace *NormalApplyBatchWorkspace) int 
 		if entry.GetIndex() != expected || entry.GetTerm() == 0 {
 			break
 		}
-		entryBytes := len(entry.GetData())
+		stamp, command, err := SplitEntryData(entry.GetData())
+		if err != nil {
+			break
+		}
+		entryBytes := len(command)
 		if entryBytes > MaxNormalApplyBatchBytes-totalBytes {
 			break
 		}
 		workspace.entries[count] = NormalApply{
 			Meta: ApplyMeta{
 				Index: entry.GetIndex(), Term: entry.GetTerm(), Type: entry.GetType(),
+				Stamp: stamp,
 			},
-			Data: entry.GetData(),
+			Data: command,
 		}
 		totalBytes += entryBytes
 		count++
@@ -1390,19 +1409,33 @@ func (n *Node) TransferLeader(transferee uint64) error {
 	return nil
 }
 
-// Propose submits a normal entry. The payload is copied before the core can
-// retain it.
+// Propose submits a normal entry. The payload is copied, behind the leader's
+// entry stamp, before the core can retain it. An empty payload stays an empty,
+// unstamped entry.
 func (n *Node) Propose(data []byte) error {
-	if err := n.admitProtocolInput("Propose", 1, int64(len(data))); err != nil {
+	if err := n.admitProtocolInput("Propose", 1, int64(stampedEntryBound(len(data)))); err != nil {
 		return err
 	}
 	if err := admitProposalBytes(len(data)); err != nil {
 		return err
 	}
-	err := n.raw.Propose(append([]byte(nil), data...))
+	var framed []byte
+	var stamp hlc.Timestamp
+	if len(data) != 0 {
+		var encoded EntryStamp
+		stamp, encoded = n.stampNext()
+		framed = AppendEntryData(make([]byte, 0, EntryStampSize(encoded)+len(data)), encoded, data)
+	} else {
+		// An unstamped append still counts toward the projection of the
+		// current term, so the term must be observed first.
+		n.stampPrepare()
+		framed = append([]byte(nil), data...)
+	}
+	err := n.raw.Propose(framed)
 	n.observeCommitAdvancement()
 	if err == nil {
-		n.recordProtocolInput(1, int64(len(data)))
+		n.stamps.appended(stamp, len(data) != 0)
+		n.recordProtocolInput(1, int64(len(framed)))
 	}
 	return err
 }
@@ -1415,9 +1448,8 @@ func (n *Node) ProposeBatch(commands [][]byte) error {
 	if len(commands) < 2 || len(commands) > MaxProposalBatchEntries {
 		return fmt.Errorf("%w: proposal batch entries %d exceed bound", ErrAdmissionBound, len(commands))
 	}
-	total := int64(0)
-	entries := make([]*pb.Entry, len(commands))
-	for index, data := range commands {
+	total, bound := int64(0), int64(0)
+	for _, data := range commands {
 		if err := admitProposalBytes(len(data)); err != nil {
 			return err
 		}
@@ -1425,17 +1457,37 @@ func (n *Node) ProposeBatch(commands [][]byte) error {
 			return fmt.Errorf("%w: proposal batch bytes exceed %d", ErrAdmissionBound, MaxProposalBatchBytes)
 		}
 		total += int64(len(data))
-		entries[index] = &pb.Entry{Data: append([]byte(nil), data...)}
+		bound += int64(stampedEntryBound(len(data)))
 	}
-	if err := n.admitProtocolInput("ProposeBatch", len(entries), total); err != nil {
+	if err := n.admitProtocolInput("ProposeBatch", len(commands), bound); err != nil {
 		return err
+	}
+	// The batch is appended all-or-none at consecutive indexes, so each
+	// entry is stamped over the projection its predecessor leaves.
+	entries := make([]*pb.Entry, len(commands))
+	saved := n.stamps
+	framedTotal := int64(0)
+	for index, data := range commands {
+		if len(data) == 0 {
+			n.stampPrepare()
+			entries[index] = &pb.Entry{Data: append([]byte(nil), data...)}
+			n.stamps.appended(hlc.Timestamp{}, false)
+			continue
+		}
+		stamp, encoded := n.stampNext()
+		framed := AppendEntryData(make([]byte, 0, EntryStampSize(encoded)+len(data)), encoded, data)
+		entries[index] = &pb.Entry{Data: framed}
+		framedTotal += int64(len(entries[index].Data))
+		n.stamps.appended(stamp, true)
 	}
 	err := n.raw.Step(&pb.Message{
 		Type: pb.MsgProp.Enum(), From: new(n.id), Entries: entries,
 	})
 	n.observeCommitAdvancement()
 	if err == nil {
-		n.recordProtocolInput(len(entries), total)
+		n.recordProtocolInput(len(entries), framedTotal)
+	} else {
+		n.stamps = saved
 	}
 	return err
 }
@@ -1479,18 +1531,28 @@ func (n *Node) ProposeConfChange(change pb.ConfChangeI) error {
 	if err := n.admitProtocolInput("ProposeConfChange", 1, int64(len(encoded))); err != nil {
 		return err
 	}
+	n.stampPrepare()
 	err = n.raw.ProposeConfChange(change)
 	n.observeCommitAdvancement()
 	if err == nil {
+		n.stamps.appended(hlc.Timestamp{}, false)
 		n.pendingConfChange = true
 		n.recordProtocolInput(1, int64(len(encoded)))
 	}
 	return err
 }
 
+// stampedEntryBound is the largest entry a command of size bytes can become.
+func stampedEntryBound(size int) int {
+	if size == 0 {
+		return 0
+	}
+	return size + MaxEntryStampBytes
+}
+
 func admitProposalBytes(size int) error {
-	if size > MaxProposalBytes {
-		return fmt.Errorf("%w: proposal bytes %d exceed %d", ErrAdmissionBound, size, MaxProposalBytes)
+	if size > MaxProposalCommandBytes {
+		return fmt.Errorf("%w: proposal bytes %d exceed %d", ErrAdmissionBound, size, MaxProposalCommandBytes)
 	}
 	return nil
 }
@@ -1512,13 +1574,17 @@ func (n *Node) applyEntry(entry *pb.Entry) error {
 	meta := ApplyMeta{Index: entry.GetIndex(), Term: entry.GetTerm(), Type: entry.GetType()}
 	switch entry.GetType() {
 	case pb.EntryType_EntryNormal:
+		stamp, command, err := SplitEntryData(entry.GetData())
+		if err != nil {
+			return n.fail(PhaseEntriesApplied, meta.Index, err)
+		}
+		meta.Stamp = stamp
 		var pub Publication
 		var completion []byte
-		var err error
 		if machine, ok := n.machine.(NormalCompletionStateMachine); ok {
-			pub, completion, err = machine.ApplyNormalWithCompletion(meta, entry.GetData())
+			pub, completion, err = machine.ApplyNormalWithCompletion(meta, command)
 		} else {
-			pub, err = n.machine.ApplyNormal(meta, entry.GetData())
+			pub, err = n.machine.ApplyNormal(meta, command)
 		}
 		if err != nil {
 			return n.fail(PhaseEntriesApplied, meta.Index, err)
@@ -1573,6 +1639,7 @@ func (n *Node) applyEntry(entry *pb.Entry) error {
 }
 
 func (n *Node) recordAppliedTerm(term uint64) {
+	n.stamps.applied(term)
 	n.observeCurrentTerm()
 	if term != 0 && term == n.observedTerm {
 		n.currentTermCommit = true

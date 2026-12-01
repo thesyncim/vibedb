@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -936,6 +937,24 @@ func (set *ExecutionLanes) addRuntime(runtime memberRuntime) error {
 	}
 	lane.syncSnapshotLocked()
 	return err
+}
+
+// BindEntryClock binds clock to every lane's Host, so every hosted Runtime and
+// every Runtime added later stamps its leader entries from clock.
+func (set *ExecutionLanes) BindEntryClock(clock *hlc.Clock) error {
+	if set == nil {
+		return ErrHostClosed
+	}
+	for index := range set.lanes {
+		lane := &set.lanes[index]
+		lane.mu.Lock()
+		err := lane.host.BindEntryClock(clock)
+		lane.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Add transfers runtime ownership to its deterministic lane only on success.

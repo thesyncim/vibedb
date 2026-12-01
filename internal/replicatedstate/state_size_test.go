@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -18,6 +19,7 @@ func stateSizeFixture(extensions uint8) State {
 	state := codecState()
 	state.Applied = 100
 	state.LastKind = RecordNormal
+	state.CommitClock = hlc.Timestamp{WallTime: 1, Logical: 1}
 	if extensions&1 != 0 {
 		state.TransactionControlCount, state.ActiveTransactionCount = 1, 1
 		state.TransactionResidentBytes = 4096

@@ -178,7 +178,7 @@ func TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption(t *testing.
 				}
 				index, term, entryType := proof.SourceApplied+1, uint64(2), pb.EntryNormal
 				if err := member.WAL.Persist(raftmodel.PersistBatch{NodeIncarnation: incarnation, ReadyID: 1, MustSync: true,
-					HardState: &pb.HardState{Term: &term, Commit: &index}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &entryType, Data: command}}}); err != nil {
+					HardState: &pb.HardState{Term: &term, Commit: &index}, Entries: []*pb.Entry{{Index: &index, Term: &term, Type: &entryType, Data: testStampedEntryData(command)}}}); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := member.Apply.ApplyNormal(raftmodel.ApplyMeta{Index: index, Term: term, Type: pb.EntryNormal}, command); err != nil {

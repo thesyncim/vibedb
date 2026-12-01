@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibejson/x/jsoncmp"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -1086,7 +1087,28 @@ func (m *Machine) nextState(meta raftmodel.ApplyMeta, kind RecordKind, digest [3
 		HistoricalFenceCount: m.state.HistoricalFenceCount, HistoricalFenceSlots: m.state.HistoricalFenceSlots,
 		UnfencedSessionSlots: m.state.UnfencedSessionSlots,
 		TransitionRefusal:    m.state.TransitionRefusal,
+		CommitClock:          entryCommitClock(m.state.CommitClock, meta),
 	}
+}
+
+// entryCommitClock applies the commit-clock rule for the entry meta names on
+// top of prev. A stamp that cannot be resolved, or a saturated clock, leaves
+// prev unchanged; persistence then refuses the non-advancing transition.
+func entryCommitClock(prev hlc.Timestamp, meta raftmodel.ApplyMeta) hlc.Timestamp {
+	stamped := meta.Stamp.Form != raftmodel.EntryStampNone
+	var stamp hlc.Timestamp
+	if stamped {
+		resolved, err := meta.Stamp.Resolve(prev)
+		if err != nil {
+			return prev
+		}
+		stamp = resolved
+	}
+	next, ok := raftmodel.NextCommitClock(prev, stamp, stamped)
+	if !ok {
+		return prev
+	}
+	return next
 }
 
 func normalEntryDigest(meta raftmodel.ApplyMeta, data []byte) [32]byte {
@@ -2827,6 +2849,12 @@ func (m *Machine) persistTransitionRows(
 	transactionRows []transactionRowMutation,
 ) error {
 	defer m.releaseCaptureChanges()
+	// Every transition to a new applied index is one applied entry and must
+	// strictly advance the commit clock; rebinding the same cut to a newer
+	// snapshot certificate keeps it.
+	if m.initialized && next.Applied != m.state.Applied && !m.state.CommitClock.Less(next.CommitClock) {
+		return fmt.Errorf("%w: commit clock does not advance", ErrApplySequence)
+	}
 	nextPlacements, err := m.nextRelationPlacements(changes, plan)
 	if err != nil {
 		return err
