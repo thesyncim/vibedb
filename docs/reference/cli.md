@@ -89,7 +89,8 @@ vibedb cluster pitr status  --archive <path|s3://...> [--json]
 vibedb cluster pitr prune   --archive <path|s3://...> --before <RFC3339|LSN>
 vibedb cluster pitr restore --archive <path|s3://...> (--to-timestamp <RFC3339> | --to-lsn <n> | --latest) --out <dir>
 
-# Check binary version window & peer rolling-upgrade compatibility
+# Print this binary's version window; --check-peers validates version
+# strings you supply against it and does not query running nodes
 vibedb cluster version [--check-peers 1.0,1.1] [--active 1.0] [--json]
 ```
 

@@ -209,8 +209,15 @@ func TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic(t *testing.T) {
 		requestledger.MaxPlanPageBytes
 	formerPerRequest := budgetAdmission(t, former)
 	formerWant := (devOrdinary - shared) / formerPerRequest
-	if formerWant != 3 || devWant < 1000 {
-		t.Fatalf("dev budget admits %d (former %d)", devWant, formerWant)
+	// docs/operations/capacity-planning.md and docs/design/exactly-once-writes.md
+	// quote these figures; a change to the ledger encoding or the dev budget
+	// must update them.
+	if perRequest != 14177 || sample.TotalPlanBytes != 1670 || sample.MaxActivePayloadBytes != 880 ||
+		shared != 545 || devOrdinary != 58720256 || devWant != 4141 ||
+		formerPerRequest != 16801729 || formerWant != 3 {
+		t.Fatalf("documented figures changed: per_request=%d plan=%d live_payload=%d shared=%d dev_ordinary=%d dev_admitted=%d former_per_request=%d former_dev_admitted=%d",
+			perRequest, sample.TotalPlanBytes, sample.MaxActivePayloadBytes, shared, devOrdinary, devWant,
+			formerPerRequest, formerWant)
 	}
 	t.Logf("per_request=%d live_payload=%d dev_admitted=%d former_per_request=%d former_dev_admitted=%d",
 		perRequest, sample.MaxActivePayloadBytes, devWant, formerPerRequest, formerWant)

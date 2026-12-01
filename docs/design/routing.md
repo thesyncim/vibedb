@@ -68,9 +68,13 @@ Each `ReplicatedRoute` binds:
 - **Replicas:** exactly 3 serving endpoints (plus at most 1 discovery endpoint
   during moves).
 
-After a split or move, the catalog's **route-forward** table binds old-route
-commands to immutable targets (wrapping, never rewriting bytes) until the
-source route gate and request-ledger low-water mark pass.
+Each route also carries a `RangeIdentity`, `LineageDigest`, and
+`ForwardingRuleDigest`. A durable request's contract hashes them per target,
+and a request-ledger home route refresh is refused if any of them changes
+(`validDurableRequestHomeRouteRefresh`). The catalog stores no forwarding
+table: `internal/routeforward` implements a forwarding-authority state
+machine and codec that wrap an old command for an immutable target, but no
+non-test package imports it.
 
 ## Schema generations
 
@@ -94,4 +98,4 @@ Schema rollouts advance N → N+1 in four fenced steps:
 
 - Catalog & refresh: [gateway/catalog.go](../../gateway/catalog.go), [replicated_catalog_authority.go](../../gateway/replicated_catalog_authority.go), [replicated_catalog_route_seed.go](../../gateway/replicated_catalog_route_seed.go)
 - Routes, fences & local dispatch: [gateway/replicated_native.go](../../gateway/replicated_native.go), [internal/raftservice/owner.go](../../internal/raftservice/owner.go), [shardservice/replicated_dispatch.go](../../shardservice/replicated_dispatch.go)
-- Forwarding, schema & controller lease: [internal/routeforward/resolve.go](../../internal/routeforward/resolve.go), [internal/schemainstall/types.go](../../internal/schemainstall/types.go), [internal/controllerlease/](../../internal/controllerlease/)
+- Forwarding, schema & controller lease: [gateway/replicated_request_ledger.go](../../gateway/replicated_request_ledger.go), [internal/schemainstall/types.go](../../internal/schemainstall/types.go), [internal/controllerlease/](../../internal/controllerlease/)

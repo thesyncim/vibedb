@@ -67,6 +67,28 @@ func BenchmarkProgressMetricsObserveProposal(b *testing.B) {
 	}
 }
 
+// TestProgressMetricsObserveDoesNotAllocate asserts the counter hot path's
+// zero-allocation contract for both an unconfigured and a configured group
+// directory; the benchmarks above only report it.
+func TestProgressMetricsObserveDoesNotAllocate(t *testing.T) {
+	group := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
+		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}
+	configured := new(ProgressMetrics)
+	if err := configured.ConfigureGroups([]raftmember.RuntimeIdentity{{Group: group, MemberID: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	progress := multiraft.Progress{Group: group, Kind: multiraft.ProgressProposal,
+		ProposalCount: 1, ProposalBytes: 128}
+	for _, test := range []struct {
+		name    string
+		metrics *ProgressMetrics
+	}{{"unconfigured", new(ProgressMetrics)}, {"configured", configured}} {
+		if allocs := testing.AllocsPerRun(1000, func() { test.metrics.observeProgress(progress, true, nil) }); allocs != 0 {
+			t.Fatalf("%s observeProgress allocs=%v, want 0", test.name, allocs)
+		}
+	}
+}
+
 func TestProgressMetricsGroupDirectoryIsExactAndBounded(t *testing.T) {
 	groupA := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
 		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}

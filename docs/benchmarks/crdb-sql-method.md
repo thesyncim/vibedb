@@ -5,7 +5,8 @@
 `scripts/bench/run-crdb-sql-comparison.py` compares VibeDB RF3 against
 CockroachDB v26.3.1 (pinned by digest) inside a single 12-CPU / 24 GiB Linux
 Docker container on the same native volume with loopback SQL and inter-node TLS
-enabled (durability intact on both engines).
+enabled. The run manifest's method string says no durability setting is
+disabled; the script records that, it does not check it.
 
 ## Run
 
@@ -16,6 +17,24 @@ python3 scripts/bench/run-crdb-sql-comparison.py /abs/new/indexed-evidence \
 ```
 
 Use `--order crdb-first` to reverse engine order.
+
+## Engine configuration
+
+Both engines share the container's 12 CPUs and 24 GiB `--memory` limit and
+run one after the other.
+
+- **CockroachDB:** three `cockroach start` processes, each with
+  `--cache=512MiB --max-sql-memory=512MiB`. The script changes one cluster
+  setting (host-based authentication) and no storage or sync setting.
+- **VibeDB:** `vibedb cluster dev --root /data/vibe --replicas 3
+  --pg-listen 127.0.0.1:5432 --diagnostics-on-exit`, plus `--node-log` when
+  the runner is given `--node-log`. The script passes no cache, memory, or
+  sync flag and sets no `GOMEMLIMIT`, so every process runs with its default
+  memory admission and Go soft limit, which derive from the container's
+  cgroup limit ([limits](../reference/limits.md#process-memory-and-file-descriptors)),
+  and every durable store with its default resident page cache.
+- The script sets no flag or cluster setting that disables or relaxes sync
+  on either engine.
 
 ## Workloads and verification
 

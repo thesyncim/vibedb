@@ -43,3 +43,12 @@ func BenchmarkGatewayControllerMetricsSnapshot(b *testing.B) {
 		_ = metrics.Snapshot()
 	}
 }
+
+// TestGatewayControllerMetricsSnapshotDoesNotAllocate asserts the controller
+// snapshot's zero-allocation contract; the benchmark above only reports it.
+func TestGatewayControllerMetricsSnapshotDoesNotAllocate(t *testing.T) {
+	metrics := new(gatewayControllerMetrics)
+	if allocs := testing.AllocsPerRun(1000, func() { _ = metrics.Snapshot() }); allocs != 0 {
+		t.Fatalf("controller Snapshot allocs=%v, want 0", allocs)
+	}
+}

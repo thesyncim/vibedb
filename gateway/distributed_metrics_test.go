@@ -263,6 +263,30 @@ func BenchmarkDistributedMetricsSnapshotInto(b *testing.B) {
 	}
 }
 
+// TestDistributedMetricsSnapshotIntoDoesNotAllocate asserts the cached
+// snapshot's zero-allocation contract; the benchmark above only reports it.
+func TestDistributedMetricsSnapshotIntoDoesNotAllocate(t *testing.T) {
+	group := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
+		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}
+	metrics, err := NewDistributedMetrics(distributedMetricsTestOpener{}, []ReplicatedRoute{{Group: group,
+		Replicas: []ReplicatedEndpoint{
+			{Member: 1, Node: rafttransport.NodeID{1}}, {Member: 2, Node: rafttransport.NodeID{2}},
+			{Member: 3, Node: rafttransport.NodeID{3}},
+		}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := make([]DistributedMetricsSample, 0, metrics.Len())
+	allocs := testing.AllocsPerRun(1000, func() {
+		if _, _, err := metrics.SnapshotInto(workspace); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("SnapshotInto allocs=%v, want 0", allocs)
+	}
+}
+
 func TestDistributedMetricsAggregateSaturatesOverflow(t *testing.T) {
 	base := raftmember.GroupKey{ClusterID: [16]byte{1}, ClusterIncarnation: [16]byte{2},
 		TopologyRecoveryEpoch: 3, ShardIncarnation: [16]byte{4}, GroupID: [16]byte{5}}

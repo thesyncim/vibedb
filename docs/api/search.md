@@ -208,9 +208,13 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   explicit `TinIndex`/`TinIndexForPath` APIs still materialize a heap
   `*tin.Index`.
 - **Compaction memory:** One compaction of a 100,000-document layered build
-  peaked at 44–58 MB of Go heap for deltas of 3,356 to 50,188 rows
-  (`BenchmarkTinCompactionPeakHeap`, Apple M4 Max), changing little with
-  the delta. Its allocations are per-document tables (live document
+  reached a sampled peak of 44,428,400 / 55,651,296 / 57,812,432 bytes of Go
+  heap above its starting `HeapAlloc` for deltas of 3,356 / 11,786 / 50,188
+  rows, identical within 640 bytes across three runs (`go test
+  ./store/durable -run '^$' -bench '^BenchmarkTinCompactionPeakHeap$'
+  -benchtime=1x -count=3`, Apple M4 Max, darwin/arm64, Go 1.27.0). The
+  benchmark samples `HeapAlloc` every 200 µs and only reports; no test
+  asserts a bound. Its allocations are per-document tables (live document
   lengths, the remapped key, slot, and key-to-ordinal tables), the term
   directory, and one term's postings at a time, so they grow with the
   corpus and vocabulary; derivation caps
