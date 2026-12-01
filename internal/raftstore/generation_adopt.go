@@ -19,6 +19,7 @@ func (store *Store) AdoptSelectedGeneration() error {
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if store.closed || store.file == nil {
 		return ErrClosed
 	}
