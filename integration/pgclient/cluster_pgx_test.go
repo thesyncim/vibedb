@@ -78,11 +78,14 @@ func TestPGXClusterEndpoint(t *testing.T) {
 	mustExec(t, ctx, conn, `CREATE TABLE audit (id TEXT PRIMARY KEY, note TEXT)`)
 	mustExec(t, ctx, conn, `INSERT INTO audit (id, note) VALUES ($1, $2)`, "a-1", "after a refused DDL")
 	expectRows(t, ctx, conn, `SELECT COUNT(*) FROM audit`, 1)
-	// The cluster reports an unknown table as an internal planning error
-	// rather than 42P01; only its absence is asserted here.
-	if _, err = conn.Exec(ctx, `SELECT 1 FROM bad`); err == nil || !strings.Contains(err.Error(), `no placement`) {
-		t.Fatalf("refused CREATE TABLE left a table behind: %v", err)
-	}
+	// The refused table does not exist: reading or writing it is 42P01, as on
+	// the embedded endpoint.
+	_, err = conn.Exec(ctx, `SELECT 1 FROM bad`)
+	expectCode(t, "SELECT from a refused table", "42P01", err)
+	_, err = conn.Exec(ctx, `INSERT INTO bad (id) VALUES ($1)`, "b-1")
+	expectCode(t, "INSERT into a refused table", "42P01", err)
+	_, err = conn.Prepare(ctx, "select_bad", `SELECT id FROM bad WHERE id = $1`)
+	expectCode(t, "prepare against a refused table", "42P01", err)
 
 	// Extended protocol, prepared statements, typed parameters.
 	if _, err := conn.Prepare(ctx, "insert_account", `INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)`); err != nil {

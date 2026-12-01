@@ -3,6 +3,7 @@ package gatewayruntime
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -354,5 +355,60 @@ func TestFrontendDrainPreparedAckWireBindsExactPreparedGrant(t *testing.T) {
 	wrong.GrantDigest[0]++
 	if _, err := openFrontendDrainPreparedAckResponse(wrong.marshal(), request); !errors.Is(err, errFrontendParticipantWire) {
 		t.Fatalf("wrong prepared grant acknowledgement = %v", err)
+	}
+}
+
+// frontendParticipantDeadlinePeer cancels the scan at one deadline call and
+// then fails that call the way a connection closed by the cancellation does.
+type frontendParticipantDeadlinePeer struct {
+	*frontendParticipantWirePeer
+	cancel      context.CancelFunc
+	onWriteCall bool
+}
+
+func (peer *frontendParticipantDeadlinePeer) SetWriteDeadline(deadline time.Time) error {
+	if !peer.onWriteCall {
+		return peer.frontendParticipantWirePeer.SetWriteDeadline(deadline)
+	}
+	peer.cancel()
+	return io.ErrClosedPipe
+}
+
+func (peer *frontendParticipantDeadlinePeer) SetReadDeadline(deadline time.Time) error {
+	if peer.onWriteCall {
+		return peer.frontendParticipantWirePeer.SetReadDeadline(deadline)
+	}
+	peer.cancel()
+	return io.ErrClosedPipe
+}
+
+// A scan cancelled while it arms a deadline reports the cancellation. The
+// cancellation closes the connection, so the deadline call itself fails with
+// a closed-connection error; that error must not hide the cause.
+func TestRemoteGatewayParticipantScanCancelledAtDeadlineReportsCancellation(t *testing.T) {
+	for _, onWriteCall := range []bool{true, false} {
+		profiles, _ := runtimeControlTLSFixture(t, []serviceauthz.Entry{
+			{Node: rafttransport.NodeID{41}, Capabilities: serviceauthz.AllCapabilities},
+			{Node: rafttransport.NodeID{42}, Capabilities: serviceauthz.AllCapabilities},
+		})
+		record := frontendParticipantWireRecord(profiles[1])
+		clientRaw, serverRaw := net.Pipe()
+		ctx, cancel := context.WithCancel(t.Context())
+		client := &frontendParticipantDeadlinePeer{
+			frontendParticipantWirePeer: &frontendParticipantWirePeer{Conn: clientRaw,
+				peer: profiles[1].LocalIdentity(), key: profiles[1].LocalServiceKeyDigest(), class: rafttransport.TrafficGatewayControl},
+			cancel: cancel, onWriteCall: onWriteCall,
+		}
+		// Drain what the scan writes so the read-deadline case reaches its call.
+		go func() { _, _ = io.Copy(io.Discard, serverRaw) }()
+		opener := frontendParticipantCancelOpener{connection: client, opened: make(chan struct{})}
+		addressOf := func(gateway.ClusterCatalogDrainMember) (string, bool) { return record.GatewayAddress, true }
+		deadline := func() time.Time { return time.Now().Add(time.Minute) }
+		_, err := scanRemoteGatewayParticipantOverControl(ctx, record, profiles[0], opener, addressOf, deadline, deadline)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("write deadline case=%t: cancelled scan = %v, want context cancellation", onWriteCall, err)
+		}
+		cancel()
+		_ = serverRaw.Close()
 	}
 }
