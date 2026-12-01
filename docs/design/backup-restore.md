@@ -41,12 +41,14 @@ staging root is a separate repository.
    certificate's grammar identities with the running build first and refuse
    any difference (`clusterbackup.ErrBuildIdentity`), so no artifact byte from
    another build is read.
-2. Each target root builds non-serving with fresh cluster, group, member, node,
-   store, and incarnation IDs; catalog import installs only fresh genesis/head/
+2. Each target root builds non-serving under a target trust domain whose
+   cluster id and incarnation pair differs from the source's (a matching pair is
+   refused; a new incarnation of the source cluster id is admitted), with group,
+   shard-incarnation, member, node, and store IDs that no source group uses; catalog import installs only fresh genesis/head/
    policy rows.
 3. Restore copies user relation rows verbatim, global-index relations
-   included, so before any root is built `restore-activate` audits derived
-   state: for every ready global index of the sealed target catalog it streams
+   included, so before it installs any group, opens a target-catalog session,
+   or publishes the catalog witness, `restore-activate` audits derived state: for every ready global index of the sealed target catalog it streams
    all artifacts, derives each base row's entry key and locator with the
    gateway's own index program, and compares that multiset with the stored
    entries through a fixed 1024-bucket additive SHA-256 digest per index.
@@ -63,6 +65,8 @@ staging root is a separate repository.
 ## Limitations
 
 - Per-group cuts only (no cluster-wide MVCC snapshot, RPO, or RTO).
+- Restore does not fence the source cluster; the restored cluster is a fork
+  in a separate trust domain.
 - Cross-build restore is refused; schema migration during restore is
   unsupported.
 - A restore target catalog may declare only ready global indexes; a backup

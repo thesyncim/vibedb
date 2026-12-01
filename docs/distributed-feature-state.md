@@ -821,14 +821,15 @@ _Evidence:_ [E219](#evidence-219), [E220](#evidence-220), [E221](#evidence-221),
 Restore validates the source artifact against the source machine schema and independently
 derives the fresh target machine manifest, rather than reusing the logical SQL digest. A bounded
 source-verifying rehash computes unchanged row images under fresh validation profiles. The
-catalog uses its fresh projection instead. Before any root effect, the gateway proves every
-ready global index of the sealed target catalog equals the entries its base rows imply across
-all certified artifacts, refusing a disagreement or an undeclared global-index relation by name;
-local exact indexes are rebuilt by restored-row writes. The gateway then installs every exact
-group, publishes a one-time target-catalog RF3 CAS witness through a narrowly fenced
-activation-only path, separately observes it with ReadIndex, and installs the complete transient
-per-replica grant vector. Dedicated restore_activate authority, authenticated
-current-incarnation binding, and immutable restored-root fencing remain required after restart.
+catalog uses its fresh projection instead. Before it installs a group, opens a target-catalog
+session, or publishes the witness, the gateway proves every ready global index of the sealed
+target catalog equals the entries its base rows imply across all certified artifacts, refusing a
+disagreement or an undeclared global-index relation by name; local exact indexes are rebuilt by
+restored-row writes. The gateway then installs every exact group, publishes a one-time
+target-catalog RF3 CAS witness through a narrowly fenced activation-only path, separately
+observes it with ReadIndex, and installs the complete transient per-replica grant vector.
+Dedicated restore_activate authority, authenticated current-incarnation binding, and immutable
+restored-root fencing remain required after restart.
 
 _Evidence:_ [E224](#evidence-224), [E225](#evidence-225), [E226](#evidence-226), [E227](#evidence-227), [E228](#evidence-228), [E229](#evidence-229), [E230](#evidence-230), [E231](#evidence-231), [E232](#evidence-232)
 

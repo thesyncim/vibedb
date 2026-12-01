@@ -85,8 +85,15 @@ defaults.
 
 ## Restore into fresh identities
 
-Restore requires fresh cluster, group, member, node, store, and incarnation IDs
-(never reuse source serving authority). Build the sealed operation and schema
+Restore requires a target trust domain whose cluster id and cluster
+incarnation pair differs from the source's: artifact admission and staging
+refuse a target that matches both, so a target may keep the source cluster id
+with a new incarnation. Every target group must differ from its source group,
+and no target group may reuse any source shard incarnation or group id; target
+members, nodes, and stores are fresh and unique within the operation. Source
+serving authority is never reused. A restore does not fence the source cluster:
+it keeps running, and the restored cluster is an independent fork in a
+different trust domain. Build the sealed operation and schema
 set via `internal/clusterrestore`, then run:
 
 1. **Materialize each group ordinal (0..N-1):**
@@ -113,7 +120,9 @@ set via `internal/clusterrestore`, then run:
    vibedb-gateway restore-activate -manifest /abs/private/restore-activation.vibejson
    ```
 
-Before any root or catalog effect, `restore-activate` audits every global index
+Before it installs any group root itself, opens a target-catalog session,
+publishes the activation witness, or grants serving, `restore-activate` audits
+every global index
 the sealed target catalog declares against the certified artifacts: the stored
 index entries must equal exactly the entries the base rows imply, across all
 groups. A disagreement (a base row without its entry, an orphan entry, a stale
@@ -121,8 +130,9 @@ locator, a foreign fence marker) or a global-index relation the catalog does
 not declare as a ready index refuses activation with
 `gateway: restored global index disagrees with its base relation`, naming the
 index, its relation, its base table, and up to 16 keys. The audit reads every
-artifact once more (twice when it must name keys). Local exact indexes are not
-copied: restore rebuilds them from the restored rows.
+artifact once more (twice when it must name keys). Roots already built by
+`vibedb-operator restore-group` stay closed when the audit refuses. Local exact
+indexes are not copied: restore rebuilds them from the restored rows.
 
 Activation writes one activation witness into the target catalog RF3 group,
 confirms it via a separate `ReadIndex` read, and installs process-local serving
