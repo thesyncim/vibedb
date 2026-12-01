@@ -1,7 +1,7 @@
 disk backup-certificate=format=1;header=128;build-identity=wire-grammar+disk-grammar;group-cut=280+ownership-epoch+owned-range
 disk checkpoint-group=format=0;certificate=current;recovery=current
 disk enrollment-descriptor=intent=authenticated-install-input;recovery=durable-registration-before-catalog
-disk generation-migration=manifest=SGMIGR00;header=608;retirement-list=page-kind-20+entry-16+backward-chain+own-staging-extents;cursor=list-page+entry+ordinal;intent=generation+cursor+ordinal;resolve=at-open-before-replay+free-set-containment;abandon=phase-5+own-retirement-list;pending-growth=resolve-at-open
+disk generation-migration=manifest=SGMIGR00;header=608;retirement-list=page-kind-20+entry-16+backward-chain+own-staging-extents;cursor=list-page+entry+ordinal;intent=generation+cursor+ordinal;resolve=at-open-before-replay+free-set-containment;abandon=phase-5+own-retirement-list;pending-growth=resolve-at-open;steps=durable-root-first+sticky-unknown-outcome;install-marker=state-root-216+settles-ready;create=before-locator-root;bytes-96-128=reserved-zero;list-walk=sequence+cumulative-link-check
 disk primary-stripe=class=6;format=VCS1;rank-affine=physical-leaf;shape-ordinal=ordinary
 disk replicated-apply=format=0;state=2;validation-contract=immutable-schema-and-placement;catalog=current;global-index-put=absent-or-equal+digest-equal;settlement=current;sql-param-types=count-bit31+u8-vector;data-refusals=key-exists-17+unique-index-18+not-null-19+type-20+prepare-vote-byte9;transaction-prepare-conflicts=normalize-invalid-document+target-bound+foreign-intent-to-index-conflict;check-mutations=digest-equal+absent-read-only-intent-holding
 disk request-ledger=$REQUEST_LEDGER_SEMANTICS

@@ -233,11 +233,13 @@ func installThenRetire(t *testing.T, collection *Collection, between func(step i
 	}
 }
 
-// TestCompactOnlineRetiresLargeSourceAcrossManyBatches is reproducer R1: a
-// 9000-row source whose retirement needs many batches. Retirement used to
-// re-walk the source graph from its root after the first batch had freed and
-// hole-punched the root and interior pages.
-func TestCompactOnlineRetiresLargeSourceAcrossManyBatches(t *testing.T) {
+// TestCompactOnlineRetiresLargeSource is reproducer R1 on a 9000-row
+// source. Retirement used to re-walk the source graph from its root after the
+// first batch had freed and hole-punched the root and interior pages. The
+// unchurned list coalesces into few entries, so with the default table this
+// takes one batch; TestCompactOnlineRetirementTakesManyProductionBatches and
+// the capped-batch tests cover the multi-batch walk.
+func TestCompactOnlineRetiresLargeSource(t *testing.T) {
 	if testing.Short() {
 		t.Skip("9000-row fixture")
 	}
@@ -344,10 +346,10 @@ func resumeAfterRetirementCrash(
 	checkCompactedCollection(t, label, reopened, file, expected)
 }
 
-// TestCompactOnlineRetiresPrimaryAcrossBatches retires a churned store whose
-// list needs at least three batches, on both durability lanes, with and
-// without exact indexes and hole punching, and with ordinary writes between
-// the steps.
+// TestCompactOnlineRetiresPrimaryAcrossBatches retires a churned store in at
+// least three batches under a 64-entry test cap on the batch size, on both
+// journaled durability lanes, with and without exact indexes and hole
+// punching, and with ordinary writes between the steps.
 func TestCompactOnlineRetiresPrimaryAcrossBatches(t *testing.T) {
 	for _, fixture := range []retireFixture{
 		{rows: 1200, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024},
@@ -431,7 +433,9 @@ func TestCompactOnlineRetirementCrashAtEveryCommit(t *testing.T) {
 }
 
 // TestCompactOnlineRetirementFitsSmallRetiredExtentTables completes on
-// stores far larger than the pending retired-extent table.
+// stores with many times more pages than the pending retired-extent table
+// has slots. Their lists coalesce, so most take one or two batches; the
+// batch count itself is TestCompactOnlineRetirementTakesManyProductionBatches'.
 func TestCompactOnlineRetirementFitsSmallRetiredExtentTables(t *testing.T) {
 	for _, rows := range []int{2600, 6000, 9000} {
 		for _, maxRetired := range []int{1024, 2048} {
