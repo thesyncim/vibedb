@@ -105,6 +105,13 @@ them per profile. See [PostgreSQL wire adapter](../api/pgwire.md).
 Under continuously overlapping writes the pending-write clamp can stop the
 closed timestamp from advancing; stale reads then all take the fallback.
 
+Each frontend counts how its `stale` and `follower` reads were served
+([replica-read counters](../operations/observability.md#replica-read-serving)).
+Replica selection probes route members in order on every read and keeps no
+record of an unresponsive one, so while a replica is frozen a read that
+probes it first waits one attempt timeout (default 5 s) before another replica
+serves.
+
 ## Read authority
 
 Replaces per-read `ReadIndex` round trips with a quorum-granted lease bound to

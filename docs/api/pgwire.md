@@ -89,7 +89,10 @@ SELECT pg_stat_statements_reset();
   it inside a transaction block is `25001` (`RESET ALL` only when it would
   change the value); a backend that cannot serve replica reads (embedded,
   single-copy, or distributed-snapshot reads) refuses `follower` and `stale`
-  with `0A000`.
+  with `0A000`. A `follower` read, or a `stale` read whose cut no replica has
+  closed, needs a leader barrier; while its group has no reachable leader it
+  fails with `XX000` (`gateway: replicated shard has no reachable leader`),
+  never with a read-cut-not-closed error.
 - **Read staleness:** `SET vibedb.read_staleness = '3s'` is the bound `stale`
   reads use (default `3s`, minimum `700ms`). The syntax is
   `statement_timeout`'s: an integer with an optional `ms`, `s`, `min`, `h`,

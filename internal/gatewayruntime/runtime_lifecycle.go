@@ -122,6 +122,9 @@ func (runtime *Runtime) runServe() {
 				return service.recoverySnapshot()
 			},
 		}
+		if runtime.replicated != nil {
+			obsSrc.ReadServing = runtime.replicated.ReadServingSnapshot
+		}
 		if runtime.config.TLSProfile != nil {
 			obsSrc.TLS = append(obsSrc.TLS, ObservedTLSProfile{Name: "gateway", Profile: runtime.config.TLSProfile})
 		}

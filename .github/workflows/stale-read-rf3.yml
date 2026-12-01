@@ -1,0 +1,119 @@
+name: stale read RF3 process qualification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stale-read-rf3-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOEXPERIMENT: simd
+
+jobs:
+  qualify:
+    name: Ubuntu bounded-staleness and follower reads through cluster dev (count=3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27'
+      - name: Prepare strict bounded evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/stale-read-rf3"
+          test_root="${RUNNER_TEMP}/stale-read-rf3-tmp"
+          mkdir -p "${evidence}" "${test_root}"
+          git rev-parse HEAD > "${evidence}/revision.txt"
+          go version > "${evidence}/go-version.txt"
+          go env GOOS GOARCH GOVERSION GOTOOLCHAIN > "${evidence}/go-env.txt"
+          uname -a > "${evidence}/uname.txt"
+          df -T -B1 "${test_root}" > "${evidence}/filesystem.txt"
+          stat -f -c 'filesystem_type=%T block_size=%S' "${test_root}" >> "${evidence}/filesystem.txt"
+          command -v fallocate > "${evidence}/fallocate-path.txt"
+          fallocate --version > "${evidence}/fallocate-version.txt"
+          preflight="${test_root}/strict-allocation-preflight"
+          fallocate -l 1048576 "${preflight}"
+          sync "${preflight}"
+          stat -c 'size=%s blocks=%b block_size=%B' "${preflight}" > "${evidence}/allocation.txt"
+          test "$(stat -c %s "${preflight}")" -eq 1048576
+          test "$(( $(stat -c %b "${preflight}") * $(stat -c %B "${preflight}") ))" -ge 1048576
+          rm -f "${preflight}"
+          test_name='TestStaleReadRF3ProcessQualification'
+          go test -list "^${test_name}$" ./internal/gatewayruntime > "${evidence}/test-list.txt"
+          grep -Fqx "${test_name}" "${evidence}/test-list.txt"
+          printf 'TMPDIR=%s VIBEDB_STALE_READ_RF3_PROCESS_E2E=1 go test -json -count=3 -timeout=40m -run %s ./internal/gatewayruntime\n' \
+            "${test_root}" "^${test_name}$" > "${evidence}/command.txt"
+      - name: Run shipped stale read RF3 qualification
+        shell: bash
+        env:
+          TMPDIR: ${{ runner.temp }}/stale-read-rf3-tmp
+          VIBEDB_STALE_READ_RF3_PROCESS_E2E: "1"
+        run: |
+          set -euo pipefail
+          go test -json -count=3 -timeout=40m \
+            -run '^TestStaleReadRF3ProcessQualification$' \
+            ./internal/gatewayruntime \
+            | tee "${RUNNER_TEMP}/stale-read-rf3/go-test.jsonl"
+      - name: Validate exact no-skip evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/stale-read-rf3"
+          result="${evidence}/go-test.jsonl"
+          test_name='TestStaleReadRF3ProcessQualification'
+          test -s "${result}"
+          test "$(stat -c %s "${result}")" -le 67108864
+          jq -c . "${result}" >/dev/null
+          if jq -e 'select(.Action == "fail")' "${result}" >/dev/null; then
+            echo "stale read RF3 qualification reported a failure" >&2
+            exit 1
+          fi
+          test "$(jq -r --arg test_name "${test_name}" \
+            'select(.Action == "pass" and .Test == $test_name) | .Test' \
+            "${result}" | wc -l)" -eq 3
+          if jq -e 'select(.Action == "skip")' "${result}" >/dev/null; then
+            echo "stale read RF3 qualification emitted a skip" >&2
+            exit 1
+          fi
+          test "$(jq -r --arg test_name "${test_name}" \
+            'select(.Action == "output" and .Test == $test_name and
+              (.Output | contains("stale read RF3 process:") and
+                contains("shipped_binary=true") and
+                contains("physical_nodes=3") and
+                contains("frozen_node_led_group=true") and
+                contains("oracle_violations=0") and
+                contains("not_closed_surfaced=false") and
+                contains("quiesce_complete=true") and
+                contains("freeze_post_window_read=true") and
+                contains("final_exact=true") and
+                contains("warm_follower_served=") and
+                contains("quiesce_follower_closed=") and
+                contains("freeze_follower_closed=") and
+                contains("thaw_follower_served=") and
+                contains("thaw_follower_closed=") and
+                contains("ryw_before=") and
+                contains("ryw_after=") and
+                contains("acked_rows="))) | .Test' \
+            "${result}" | wc -l)" -eq 3
+          printf 'schema\tvibedb.stale-read-rf3-process\t1\nresult\tpass\nrevision\t%s\nruns\t3\n' \
+            "$(cat "${evidence}/revision.txt")" > "${evidence}/summary.tsv"
+          test "$(stat -c %s "${evidence}/summary.tsv")" -le 65536
+      - name: Upload bounded stale read evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stale-read-rf3-${{ github.sha }}
+          path: ${{ runner.temp }}/stale-read-rf3
+          if-no-files-found: error
+          retention-days: 30

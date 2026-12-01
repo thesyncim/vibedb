@@ -307,8 +307,18 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				execution.observations = append(execution.observations, ReplicatedGroupReadObservation{Group: route.Group, RouteID: replicatedRouteID(route), Applied: response.ReadApplied, Retries: attempt})
 				execution.mu.Unlock()
 			}
-			if response.State.LeaderID == response.State.Fence.MemberID {
+			servedByLeader := response.State.LeaderID == response.State.Fence.MemberID
+			if servedByLeader {
 				executor.leaderHints.publish(route, endpoint, response.State)
+			}
+			if req.ReadPolicy == shardservice.ReadStale {
+				// The two-leg paths re-enter here only as ReadStrong, so a
+				// ReadStale success is always a closed-timestamp read.
+				if servedByLeader {
+					executor.readServing.staleLeaderClosed.Add(1)
+				} else {
+					executor.readServing.staleFollowerClosed.Add(1)
+				}
 			}
 			return result, reply.TypedCells, nil
 		case shardservice.ReplicatedNotLeader:

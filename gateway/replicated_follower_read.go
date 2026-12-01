@@ -72,6 +72,9 @@ func (executor *ReplicatedExecutor) queryTwoLegSQLDirect(
 	}
 	resp, cells, served, legErr := executor.queryFollowerLeg(ctx, route, req, floor, deadline, directTarget)
 	if served {
+		if legErr == nil {
+			executor.observeTwoLegServed(staleDemand, true)
+		}
 		return resp, cells, legErr
 	}
 	if err := ctx.Err(); err != nil {
@@ -79,7 +82,25 @@ func (executor *ReplicatedExecutor) queryTwoLegSQLDirect(
 	}
 	// The leader's own linearizable read is at least as strong as the floor.
 	req.ReadPolicy, req.ReadAppliedFloor, req.Deadline = shardservice.ReadStrong, 0, deadline
-	return executor.QuerySQLDirect(ctx, route, req, directTarget)
+	resp, cells, err = executor.QuerySQLDirect(ctx, route, req, directTarget)
+	if err == nil {
+		executor.observeTwoLegServed(staleDemand, false)
+	}
+	return resp, cells, err
+}
+
+// observeTwoLegServed counts one successful two-leg read: a ReadStale
+// fallback (staleDemand) whichever replica served it, otherwise a ReadFollower
+// read by the replica that served it.
+func (executor *ReplicatedExecutor) observeTwoLegServed(staleDemand, byFollower bool) {
+	switch {
+	case staleDemand:
+		executor.readServing.staleLeaderFallback.Add(1)
+	case byFollower:
+		executor.readServing.followerServedFollower.Add(1)
+	default:
+		executor.readServing.followerServedLeader.Add(1)
+	}
 }
 
 // replicatedReadBarrier obtains one leader floor for route. A leader change

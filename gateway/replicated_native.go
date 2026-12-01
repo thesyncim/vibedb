@@ -155,6 +155,7 @@ type ReplicatedExecutor struct {
 	maxAttempts    int
 	attemptTimeout time.Duration
 	leaderHints    replicatedLeaderHintCache
+	readServing    replicatedReadServingCounters
 }
 
 // ReplicatedExecutorOptions bounds retry resources and the in-memory leader

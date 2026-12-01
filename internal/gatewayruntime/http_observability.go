@@ -36,6 +36,7 @@ type ObservabilitySource struct {
 	Alive           func() bool
 	Ready           func() (bool, string)
 	Metrics         func() gateway.MetricsSnapshot
+	ReadServing     func() gateway.ReplicatedReadServingSnapshot
 	Dist            func() *gateway.DistributedMetrics
 	Controller      func() *gatewayControllerMetrics
 	ControllerLease func() controllerlease.Status
@@ -108,6 +109,9 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 		buf.Grow(4096)
 		if src.Metrics != nil {
 			writePrometheusGatewayMetrics(&buf, src.Metrics())
+		}
+		if src.ReadServing != nil {
+			writePrometheusReadServingMetrics(&buf, src.ReadServing())
 		}
 		if src.Dist != nil {
 			if dist := src.Dist(); dist != nil {
@@ -225,6 +229,19 @@ func writePrometheusLatencyHistogram(
 	fmt.Fprintf(buf, "%s_bucket{le=\"+Inf\"} %d\n", name, cumulative)
 	fmt.Fprintf(buf, "%s_sum %s\n", name, strconv.FormatFloat(float64(h.SumUS)/1e6, 'f', -1, 64))
 	fmt.Fprintf(buf, "%s_count %d\n", name, h.Count)
+}
+
+func writePrometheusReadServingMetrics(buf *bytes.Buffer, m gateway.ReplicatedReadServingSnapshot) {
+	buf.WriteString("# HELP vibedb_gateway_stale_reads_total Bounded-staleness target-group reads by how they were served.\n")
+	buf.WriteString("# TYPE vibedb_gateway_stale_reads_total counter\n")
+	fmt.Fprintf(buf, "vibedb_gateway_stale_reads_total{served=\"follower_closed\"} %d\n", m.StaleFollowerClosed)
+	fmt.Fprintf(buf, "vibedb_gateway_stale_reads_total{served=\"leader_closed\"} %d\n", m.StaleLeaderClosed)
+	fmt.Fprintf(buf, "vibedb_gateway_stale_reads_total{served=\"leader_fallback\"} %d\n", m.StaleLeaderFallback)
+
+	buf.WriteString("# HELP vibedb_gateway_follower_reads_total Linearizable follower-policy target-group reads by the replica that served them.\n")
+	buf.WriteString("# TYPE vibedb_gateway_follower_reads_total counter\n")
+	fmt.Fprintf(buf, "vibedb_gateway_follower_reads_total{served=\"follower\"} %d\n", m.FollowerServedFollower)
+	fmt.Fprintf(buf, "vibedb_gateway_follower_reads_total{served=\"leader\"} %d\n", m.FollowerServedLeader)
 }
 
 func writePrometheusDistributedMetrics(buf *bytes.Buffer, agg gateway.DistributedMetricsAggregate) {

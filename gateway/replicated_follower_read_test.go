@@ -286,6 +286,60 @@ func TestReplicatedFollowerReadFallsBackToLeader(t *testing.T) {
 	}
 }
 
+// TestReplicatedReadServingCounters proves each replica-read outcome moves
+// exactly its own counter, once per successful target-group read.
+func TestReplicatedReadServingCounters(t *testing.T) {
+	for _, testCase := range []struct {
+		name           string
+		policy         shardservice.ReadPolicy
+		mode           followerLegMode
+		staleNotClosed bool
+		want           ReplicatedReadServingSnapshot
+	}{
+		{name: "follower-by-follower", policy: shardservice.ReadFollower,
+			want: ReplicatedReadServingSnapshot{FollowerServedFollower: 1}},
+		{name: "follower-by-leader", policy: shardservice.ReadFollower, mode: followerBehind,
+			want: ReplicatedReadServingSnapshot{FollowerServedLeader: 1}},
+		{name: "stale-closed-on-follower", policy: shardservice.ReadStale,
+			want: ReplicatedReadServingSnapshot{StaleFollowerClosed: 1}},
+		{name: "stale-not-closed-fallback", policy: shardservice.ReadStale, staleNotClosed: true,
+			want: ReplicatedReadServingSnapshot{StaleLeaderFallback: 1}},
+		{name: "stale-not-closed-fallback-to-leader", policy: shardservice.ReadStale, staleNotClosed: true, mode: followerBehind,
+			want: ReplicatedReadServingSnapshot{StaleLeaderFallback: 1}},
+		{name: "strong-uncounted", policy: shardservice.ReadStrong},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			executor, client := newFollowerReadTestExecutor(t, 200*time.Millisecond)
+			client.mode, client.staleNotClosed = testCase.mode, testCase.staleNotClosed
+			req := followerReadTestRequest(client.route)
+			req.ReadPolicy = testCase.policy
+			if testCase.policy == shardservice.ReadStale {
+				req.ReadCut = hlc.Timestamp{WallTime: 1}
+			}
+			ctx, cancel := context.WithTimeout(followerReadContext(t), 10*time.Second)
+			defer cancel()
+			if result, _, err := executor.QuerySQLDirect(ctx, client.route, req, nil); err != nil || result == nil {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+			if got := executor.ReadServingSnapshot(); got != testCase.want {
+				t.Fatalf("counters=%+v, want %+v", got, testCase.want)
+			}
+		})
+	}
+	// A failed read counts nothing.
+	executor, client := newFollowerReadTestExecutor(t, time.Second)
+	client.leader = 0
+	if _, _, err := executor.QuerySQLDirect(followerReadContext(t), client.route, followerReadTestRequest(client.route), nil); err == nil {
+		t.Fatal("leaderless follower read succeeded")
+	}
+	if got := executor.ReadServingSnapshot(); got != (ReplicatedReadServingSnapshot{}) {
+		t.Fatalf("failed read moved counters %+v", got)
+	}
+	if got := (*ReplicatedExecutor)(nil).ReadServingSnapshot(); got != (ReplicatedReadServingSnapshot{}) {
+		t.Fatalf("nil executor counters %+v", got)
+	}
+}
+
 func TestReplicatedFollowerReadRetriesMovedFollowerTermWithSameFloor(t *testing.T) {
 	executor, client := newFollowerReadTestExecutor(t, time.Second)
 	client.mode = followerTermMovesOnce

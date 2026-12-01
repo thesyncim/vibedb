@@ -33,6 +33,7 @@ curl -s http://127.0.0.1:9090/metrics
 | --- | --- | --- | --- |
 | Gateway routing | `vibedb_gateway_route_total`, `vibedb_gateway_scatter_reason_total` | counter | Routed operations by class; scatters by reason |
 | Gateway volume | `vibedb_gateway_shards_fanned_total`, `vibedb_gateway_rows_returned_total`, `vibedb_gateway_bytes_returned_total`, `vibedb_gateway_retries_total` | counter | Shards fanned, rows/bytes returned, stale-generation retries |
+| Replica reads | `vibedb_gateway_stale_reads_total{served="follower_closed"\|"leader_closed"\|"leader_fallback"}`, `vibedb_gateway_follower_reads_total{served="follower"\|"leader"}` | counter | Successful [replica reads](#replica-read-serving), one per target group |
 | Gateway latency | `vibedb_gateway_read_duration_seconds`, `vibedb_gateway_write_duration_seconds` | histogram | Lock-free per-P read/write latency distributions |
 | RF3 Raft | `vibedb_rf3_samples`, `vibedb_rf3_collection_reads_total`, `vibedb_rf3_collection_faults_total` | gauge / counter | Cached shard-control samples and refresh outcomes |
 | RF3 progress | `vibedb_rf3_committed_entries_total`, `vibedb_rf3_applied_entries_total`, `vibedb_rf3_raft_faults_total` | counter | Summed Raft progress and faults across sampled groups |
@@ -88,6 +89,24 @@ A non-zero `vibedb_txn_recovery_stuck` with `route_mismatch`,
 `descriptor_mismatch` or `payload_mismatch` usually means the request names a
 target that a completed split superseded; nothing aborts it.
 
+### Replica read serving
+
+Each counter counts one successful read of one target group by this frontend
+(a statement that reads two groups adds two). Failed reads and `strong` reads
+are not counted. See [reads](../design/reads-and-time.md).
+
+| Metric | `served` | Meaning |
+| --- | --- | --- |
+| `vibedb_gateway_stale_reads_total` | `follower_closed` | `stale` read served by a follower at its closed timestamp, with no leader contact |
+| | `leader_closed` | `stale` read served by the leader replica at its closed timestamp, without a barrier, because no follower answered first |
+| | `leader_fallback` | `stale` read whose cut no replica had closed, or whose replicas lagged, served through a leader barrier (by a follower at the barrier's floor or by the leader) |
+| `vibedb_gateway_follower_reads_total` | `follower` | `follower` read served by a follower at the leader barrier's floor |
+| | `leader` | `follower` read served by the leader because no follower could within its sub-deadline |
+
+A `leader_fallback` share that stays high while writes run means the
+pending-write clamp is holding the closed timestamp back; on an idle group it
+is the expected first read after the closed timestamp froze.
+
 ## Live SQL introspection (`pgwire`)
 
 ```sql
@@ -129,6 +148,6 @@ run `vibedb cluster status --json`.
 ## Source map
 
 - HTTP `/metrics`, `/healthz`, `/readyz`: [internal/gatewayruntime/http_observability.go](../../internal/gatewayruntime/http_observability.go), [serve_metrics.go](../../internal/gatewayruntime/serve_metrics.go)
-- Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
+- Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_read_serving_metrics.go](../../gateway/replicated_read_serving_metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
 - OpenTelemetry tracing: [internal/tracing/tracer.go](../../internal/tracing/tracer.go), [internal/tracing/otlp_exporter.go](../../internal/tracing/otlp_exporter.go), [internal/tracing/traceparent.go](../../internal/tracing/traceparent.go)

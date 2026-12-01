@@ -25,6 +25,7 @@ Launches and supervises a local RF3 (or RF1 no-HA) development cluster
 ```sh
 vibedb cluster dev --root <abs-path> [--replicas 3] [--physical-nodes 3|6] \
   [--pg-listen 127.0.0.1:7432 | --pg-listens addr1,addr2,...] \
+  [--metrics-http-listens addr1,addr2,...] \
   [--table-schema file.sql]... [--global-index name]... \
   [--read-authority=true|false] \
   [--tls-ca-certificate ca.pem --tls-ca-key ca.key] \
@@ -33,6 +34,11 @@ vibedb cluster dev --root <abs-path> [--replicas 3] [--physical-nodes 3|6] \
 
 Child readiness timeout: 30 s; shutdown grace: 10 s; retained child log tail:
 64 KiB. Exits all children if any node stops.
+
+`--metrics-http-listens` gives each physical node, in order, its loopback
+`/healthz`, `/readyz`, and Prometheus `/metrics` endpoint (`serve-node
+-metrics-http-listen`). It needs exactly one distinct literal loopback address
+per physical node and is not retained across restarts.
 
 `--table-schema` takes one `CREATE TABLE` followed by zero or more
 `CREATE [UNIQUE] INDEX name ON table (cols);` statements. A non-unique index

@@ -231,6 +231,28 @@ func TestPostgreSQLReadPolicyFollowerServesSelectsThroughBarrier(t *testing.T) {
 	}
 }
 
+// TestPostgreSQLReplicaReadWithoutLeaderSQLState pins what a replica read
+// surfaces while its group has no reachable leader: a stale read whose cut no
+// replica has closed and a follower read (both need a leader barrier) fail
+// with the no-reachable-leader error, never with read-cut-not-closed.
+func TestPostgreSQLReplicaReadWithoutLeaderSQLState(t *testing.T) {
+	for _, policy := range []string{"stale", "follower"} {
+		t.Run(policy, func(t *testing.T) {
+			server, _, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
+			session := openSQLDiagnosticWireSession(t, server)
+			readPolicyCommand(t, session, `SET vibedb.read_policy = '`+policy+`'`)
+			client.mu.Lock()
+			client.leader, client.staleNotClosed = 0, true
+			client.mu.Unlock()
+			fields := sqlDiagnosticErrorFields(t, session.query(t, readPolicyPointSQL))
+			if fields['C'] != "XX000" || !strings.Contains(fields['M'], ErrReplicatedLeader.Error()) ||
+				strings.Contains(fields['M'], shardservice.ErrReadCutNotClosed.Error()) {
+				t.Fatalf("leaderless %s read error fields=%q", policy, fields)
+			}
+		})
+	}
+}
+
 func TestPostgreSQLReadPolicyPreparedStatementFollowsSession(t *testing.T) {
 	server, _, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
 	session := openSQLDiagnosticWireSession(t, server)

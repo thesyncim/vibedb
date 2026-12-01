@@ -36,6 +36,30 @@ func TestObservabilityExportsHotShardUnsplittableMetrics(t *testing.T) {
 	}
 }
 
+func TestObservabilityExportsReplicaReadServingMetrics(t *testing.T) {
+	rec := httptest.NewRecorder()
+	NewObservabilityHandler(ObservabilitySource{
+		ReadServing: func() gateway.ReplicatedReadServingSnapshot {
+			return gateway.ReplicatedReadServingSnapshot{StaleFollowerClosed: 7, StaleLeaderClosed: 2,
+				StaleLeaderFallback: 3, FollowerServedFollower: 5, FollowerServedLeader: 1}
+		},
+	}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, want := range []string{
+		"# TYPE vibedb_gateway_stale_reads_total counter\n",
+		"vibedb_gateway_stale_reads_total{served=\"follower_closed\"} 7\n",
+		"vibedb_gateway_stale_reads_total{served=\"leader_closed\"} 2\n",
+		"vibedb_gateway_stale_reads_total{served=\"leader_fallback\"} 3\n",
+		"# TYPE vibedb_gateway_follower_reads_total counter\n",
+		"vibedb_gateway_follower_reads_total{served=\"follower\"} 5\n",
+		"vibedb_gateway_follower_reads_total{served=\"leader\"} 1\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, body)
+		}
+	}
+}
+
 func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 	alive := true
 	ready := true
