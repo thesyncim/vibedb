@@ -16,7 +16,7 @@ keep binaries, documentation, and data directories on the same build.
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
 | RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), per-node Raft log archiving with gap records and WAL export (`internal/pitr` `"VPIT"`; no point-in-time restore), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, opt-in active-standby controller lease (`-controller-lease-dir`, in-process tests only) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
-| Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator binary; `internal/k8soperator` is a reconcile-function library tested only against fakes and imported by nothing |
+| Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator |
 
 Generated ledgers link features directly to code and tests:
 [embedded capabilities](capabilities.md) and
@@ -208,15 +208,31 @@ See [durability](durability.md) for per-platform sync barriers.
   sort before a leaf's last row are never treated as appends: time-ordered
   keys followed by a fixed higher key fill compact leaves to about half.
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
-  RF3 native data requests above memory and free-disk watermarks in the
-  gateway, `serve-node`, and `serve-rf3`. On Linux it samples resident
-  anonymous memory, derives its watermark and the Go soft memory limit from
-  the cgroup limit, and fails startup when listener caps cannot fit in
-  `RLIMIT_NOFILE`. It is admission control only: running work is not shed,
-  outbound connection pools are not budgeted, and the Linux paths (cgroup,
-  `/proc`) are covered by unit tests only, not by a process qualification
-  gate. The kernel OOM
-  killer and `EMFILE` remain the hard ceilings. See
+  RF3 native data requests (socket or in-process) above memory and free-disk
+  watermarks in the gateway, `serve-node`, and `serve-rf3`. On Linux it
+  samples resident anonymous memory, derives its watermark and the Go soft
+  memory limit from the cgroup limit, and fails startup when listener caps
+  cannot fit in `RLIMIT_NOFILE`. With a finite memory bound the node also
+  enforces one memory plan on admitted work: SQL reads reserve their result
+  and workspace growth from a query share and fail with SQLSTATE
+  `53200` when it is full, and a sample above the watermark cancels the
+  largest running statements that hold at least 1 MiB; watermark refusals
+  reach PostgreSQL clients as `53200` (memory) or `53100` (free disk) whether
+  the gateway or an RF3 shard refused. The page-cache share is a reporting
+  upper bound, not a reservation, for SQL tables: a collection with a primary
+  overlay always takes its full 64 MiB arena (resident only as pages are
+  cached), only RF3 system and capture collections shrink to fit the share,
+  and grants are not rebalanced while collections stay open. Raft and connection buffers are only reported against
+  the plan; Go runtime overhead, full-text index builds, and the other items
+  listed in the limits reference are not accounted. Free-disk limits remain
+  admission control only and outbound connection pools are not budgeted. The
+  [node memory qualification](../.github/workflows/node-memory.yml) boots
+  `cluster dev` with 50 tables under a container memory limit and, under a
+  bound calibrated on the runner from its own idle and loaded memory, writes
+  data until a node trips and sheds the reads running across the trip;
+  query-share refusals are
+  covered by unit tests only. The kernel OOM killer and `EMFILE`
+  remain the hard ceilings. See
   [defaults and limits](reference/limits.md#process-memory-and-file-descriptors).
 
 ## Verification and compatibility
@@ -225,15 +241,18 @@ See [durability](durability.md) for per-platform sync barriers.
   for every workflow's bounds, runner, and pass criteria.
   `seamless-scale-in-out.yml` runs the `shared-runner` profile in CI, not the
   stricter `dedicated` hardware latency targets.
-- **Ground-truth & differential verification:** SQLancer metamorphic and
-  DML-interleaved oracles (`internal/sqloracle`), SQLLogicTest runner and
-  embedded corpus (`internal/sqllogictest`), live PostgreSQL 18.6
-  grammar-guided differential oracle (`integration/pgcompat` `vibedb-pgdiff`,
-  tracking semantic differences rather than certifying upstream PG parity; see
-  [`integration/pgcompat`](../integration/pgcompat/README.md)), 14-query TPC-H
-  correctness and analytical suite (`internal/tpch`), Multi-Raft Chaos DST
-  fuzzer (`internal/raftsim`), and a history checker with a reference model
-  for timestamped snapshot reads (`internal/histcheck`,
+- **Ground-truth & differential verification:** Test-only harnesses whose
+  package tests run in the CI `unit (core)` shard: SQLancer-style TLP, NoREC,
+  DQP, DML-maintenance, columnar, and `pgwire` differential oracles over the
+  embedded SQL engine (`internal/sqloracle`), a SQLLogicTest runner over a
+  146-record embedded corpus (`internal/sqllogictest`), and a 14-query TPC-H
+  ground-truth parity test against Go-computed reference answers
+  (`internal/tpch`). Also: the live PostgreSQL 18.6 grammar-guided differential
+  oracle (`integration/pgcompat` `vibedb-pgdiff`, tracking semantic
+  differences rather than certifying upstream PG parity; see
+  [`integration/pgcompat`](../integration/pgcompat/README.md)), the
+  Multi-Raft Chaos DST fuzzer (`internal/raftsim`), and a history checker with
+  a reference model for timestamped snapshot reads (`internal/histcheck`,
   `internal/snapshotmodel`; no snapshot-read feature exists yet, see
   [the design page](design/snapshot-history-checker.md)).
 - **Benchmarks:** See [performance](performance.md) and

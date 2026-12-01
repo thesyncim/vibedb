@@ -204,7 +204,7 @@ func (executor *ReplicatedExecutor) catalogOperationalRouteOnce(ctx context.Cont
 				&ReplicatedRefusalError{Code: response.Refusal}))
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedRoute{}, catalogProbeResultError(endpoint, response, &ReplicatedRefusalError{Code: response.Refusal})
 		}
 		if response == nil || !catalogCommandProgression(bootstrap.Command, response.State.Fence.Command) {

@@ -80,18 +80,17 @@ func runServeThroughRuntime(
 	if line := memory.Describe(); line != "" {
 		fmt.Fprintf(os.Stderr, "gateway: %s\n", line)
 	}
-	var guard *resourceguard.Guard
-	if memory.MaxMemoryBytes > 0 || ops.minFreeDiskBytes > 0 {
-		diskPath := ops.diskWatermarkPath
-		if diskPath == "" && ops.minFreeDiskBytes > 0 {
-			diskPath = filepath.Dir(catalog)
-		}
-		guard = resourceguard.New(resourceguard.Options{
-			MaxMemoryBytes:   memory.MaxMemoryBytes,
-			DiskPath:         diskPath,
-			MinFreeDiskBytes: ops.minFreeDiskBytes,
-		})
+	if !memory.Node.Finite() {
+		fmt.Fprintf(os.Stderr, "gateway: %s\n", memory.Node.Describe())
 	}
+	diskPath := ops.diskWatermarkPath
+	if diskPath == "" && ops.minFreeDiskBytes > 0 {
+		diskPath = filepath.Dir(catalog)
+	}
+	guard := resourceguard.StartNode(memory, resourceguard.Options{
+		DiskPath:         diskPath,
+		MinFreeDiskBytes: ops.minFreeDiskBytes,
+	})
 	var leaseElector *controllerlease.Elector
 	if ops.controllerLeaseDir != "" {
 		store, lerr := controllerlease.NewFileStore(ops.controllerLeaseDir)

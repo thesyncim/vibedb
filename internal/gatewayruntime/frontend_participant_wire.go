@@ -510,7 +510,7 @@ func scanRemoteGatewayParticipantOverControl(
 	if deadline := frontendParticipantDeadline(ctx, configuredWriteDeadline); deadline.IsZero() {
 		return gateway.GatewayParticipantEvidence{}, errFrontendParticipantWire
 	} else if err := connection.SetWriteDeadline(deadline); err != nil {
-		return gateway.GatewayParticipantEvidence{}, err
+		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
 	}
 	if err := writeFrontendParticipantFrame(connection, request.marshal()); err != nil {
 		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
@@ -522,7 +522,7 @@ func scanRemoteGatewayParticipantOverControl(
 	if deadline := frontendParticipantDeadline(ctx, configuredReadDeadline); deadline.IsZero() {
 		return gateway.GatewayParticipantEvidence{}, errFrontendParticipantWire
 	} else if err := connection.SetReadDeadline(deadline); err != nil {
-		return gateway.GatewayParticipantEvidence{}, err
+		return gateway.GatewayParticipantEvidence{}, frontendParticipantRemoteError(ctx, err)
 	}
 	encoded := make([]byte, frontendParticipantResponseWireSize)
 	if _, err := io.ReadFull(connection, encoded); err != nil {

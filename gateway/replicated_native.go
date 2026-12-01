@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -318,7 +319,7 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedExecutionPinReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
@@ -433,7 +434,7 @@ func (executor *ReplicatedExecutor) ScanExecutionPins(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedExecutionPinScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
@@ -564,7 +565,7 @@ func (executor *ReplicatedExecutor) ScanOpenRequests(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedOpenRequestScanResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
@@ -714,7 +715,7 @@ func (executor *ReplicatedExecutor) ReadRequestLedger(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedRequestLedgerReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
@@ -875,7 +876,7 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedBatchPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) ||
@@ -1061,7 +1062,7 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) ||
@@ -1192,6 +1193,9 @@ type ReplicatedRefusalError struct {
 }
 
 func (e *ReplicatedRefusalError) Error() string {
+	if e.Code.ResourcePressure() {
+		return "gateway: replicated shard refused the request: " + e.Unwrap().Error()
+	}
 	if e.Outcome.Code != 0 {
 		// Deterministic and retry-retired refusals carry the state machine's
 		// exact outcome; without it the refusal class alone is ambiguous.
@@ -1246,6 +1250,12 @@ func (e *ReplicatedRefusalError) Unwrap() error {
 	}
 	if e.Code == shardservice.ReplicatedRefusalUnauthorized {
 		return ErrReplicatedUnauthorized
+	}
+	if e.Code == shardservice.ReplicatedRefusalMemoryPressure {
+		return resourceguard.ErrMemoryWatermarkExceeded
+	}
+	if e.Code == shardservice.ReplicatedRefusalDiskPressure {
+		return resourceguard.ErrDiskWatermarkExceeded
 	}
 	return ErrReplicatedLeader
 }
@@ -1354,7 +1364,7 @@ func (executor *ReplicatedExecutor) ApplyMembership(
 		// Authorization runs before proposal admission and deliberately returns
 		// no member state. It is therefore a definite refusal, not an unknown
 		// membership outcome and not a route-integrity failure.
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedMembershipResult{}, &ReplicatedRefusalError{
 				Code: shardservice.ReplicatedRefusalUnauthorized,
 			}
@@ -1812,7 +1822,7 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 				Code: response.Refusal, Outcome: response.Outcome,
 			}
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			if lastUnknown != nil {
 				continue
 			}
@@ -2258,7 +2268,7 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 			member = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{},
 				&ReplicatedRefusalError{Code: response.Refusal}
 		}
@@ -2349,7 +2359,7 @@ func (executor *ReplicatedExecutor) discoverMembershipLeaderFresh(
 			member = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{},
 				&ReplicatedRefusalError{Code: response.Refusal}
 		}
@@ -2408,11 +2418,16 @@ func validReplicatedUnavailableWithoutState(
 		response.ReadApplied == 0 && len(response.Value) == 0
 }
 
-func validReplicatedUnauthorizedWithoutState(
+// validReplicatedTerminalWithoutState reports a state-free refusal that ends
+// the operation on any replica: the caller is not authorized, or the server's
+// resource watermark is tripped. Neither is a leadership or routing signal,
+// so callers return it without rediscovery or hint invalidation.
+func validReplicatedTerminalWithoutState(
 	response *shardservice.ReplicatedResponse,
 ) bool {
 	return response != nil && response.Kind == shardservice.ReplicatedRefusal &&
-		response.Refusal == shardservice.ReplicatedRefusalUnauthorized &&
+		(response.Refusal == shardservice.ReplicatedRefusalUnauthorized ||
+			response.Refusal.ResourcePressure()) &&
 		!response.HasState && response.State == (shardservice.ReplicatedMemberState{}) &&
 		response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
 		response.ReadApplied == 0 && len(response.Value) == 0

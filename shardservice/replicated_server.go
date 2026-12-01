@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
@@ -107,9 +108,9 @@ type ReplicatedResourceAdmission interface {
 }
 
 // BindResourceAdmission installs the resource watermark before the listener
-// starts. It applies to network callers only (sequential and mux streams);
-// in-process semantic dispatch from an embedded gateway is not re-gated.
-// Only client data traffic is gated: proposals carrying DataWrite (or
+// starts. It applies to network callers (sequential and mux streams) and to
+// in-process semantic dispatch from an embedded gateway (DispatchReplicated)
+// alike. Only client data traffic is gated: proposals carrying DataWrite (or
 // the unscoped capability 0) are checked with AdmitWrite, and point, batch and
 // SQL reads carrying DataRead (or 0) with AdmitRead. A rejection is the
 // definite pre-admission, state-free ReplicatedRefusalUnavailable that
@@ -131,10 +132,11 @@ func (server *ReplicatedServer) BindResourceAdmission(admission ReplicatedResour
 }
 
 // admitReplicatedResources applies the bound watermark to the operations
-// documented on BindResourceAdmission.
-func (server *ReplicatedServer) admitReplicatedResources(request *ReplicatedRequest) bool {
+// documented on BindResourceAdmission. It returns ReplicatedRefusalNone to
+// admit, else the typed resource refusal to send.
+func (server *ReplicatedServer) admitReplicatedResources(request *ReplicatedRequest) ReplicatedRefusalCode {
 	if server.resources == nil {
-		return true
+		return ReplicatedRefusalNone
 	}
 	var err error
 	switch request.Operation {
@@ -147,11 +149,14 @@ func (server *ReplicatedServer) admitReplicatedResources(request *ReplicatedRequ
 			err = server.resources.AdmitRead()
 		}
 	}
-	if err != nil {
-		server.resourceRejected.Add(1)
-		return false
+	if err == nil {
+		return ReplicatedRefusalNone
 	}
-	return true
+	server.resourceRejected.Add(1)
+	if errors.Is(err, resourceguard.ErrDiskWatermarkExceeded) {
+		return ReplicatedRefusalDiskPressure
+	}
+	return ReplicatedRefusalMemoryPressure
 }
 
 // BindHLCClock installs the Hybrid Logical Clock used by replicated SQL
@@ -917,18 +922,15 @@ func (server *ReplicatedServer) executeReplicated(
 }
 
 // executeReplicatedAuthenticated and executeReplicatedAuthenticatedInto are
-// the network entries (sequential stream and mux). They alone apply the
-// resource watermark: in-process semantic dispatch (DispatchReplicated) enters
-// executeReplicatedAuthenticatedCallDirect directly, so a statement the local
-// gateway admitted against the same shared guard is never refused mid-flight
-// by its own dispatch.
+// the network entries (sequential stream and mux). They apply the resource
+// watermark exactly as DispatchReplicated does for in-process callers.
 func (server *ReplicatedServer) executeReplicatedAuthenticated(
 	ctx context.Context,
 	request *ReplicatedRequest,
 	authenticated bool,
 ) *ReplicatedResponse {
-	if !server.admitReplicatedResources(request) {
-		return replicatedResourceRefusal()
+	if code := server.admitReplicatedResources(request); code != ReplicatedRefusalNone {
+		return replicatedResourceRefusal(code)
 	}
 	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, nil, false, nil, nil)
 }
@@ -939,18 +941,18 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedInto(
 	authenticated bool,
 	dst *ReplicatedResponse,
 ) *ReplicatedResponse {
-	if !server.admitReplicatedResources(request) {
-		return replicatedResourceRefusal()
+	if code := server.admitReplicatedResources(request); code != ReplicatedRefusalNone {
+		return replicatedResourceRefusal(code)
 	}
 	return server.executeReplicatedAuthenticatedCallDirectInto(ctx, request, authenticated, nil, false, nil, dst)
 }
 
 // replicatedResourceRefusal is returned before Probe or proposal submission,
-// so provably nothing was admitted. State-free Unavailable is the only
-// wire-valid refusal without a member state, and gateways treat it as
-// definite pre-admission.
-func replicatedResourceRefusal() *ReplicatedResponse {
-	return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
+// so provably nothing was admitted. It is state-free and typed by the
+// tripped watermark, so the caller reports a resource condition rather than
+// an unreachable leader.
+func replicatedResourceRefusal(code ReplicatedRefusalCode) *ReplicatedResponse {
+	return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: code}
 }
 
 func ensureReplicatedResponse(dst *ReplicatedResponse) *ReplicatedResponse {

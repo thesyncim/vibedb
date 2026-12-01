@@ -423,6 +423,7 @@ func (c *Collection) closeResourcesLocked() (bool, error) {
 				c.rememberCloseError(err)
 			}
 		}
+		c.releaseResidentShare()
 		c.closePhase = closePhasePageCache
 	}
 	if c.closePhase < closePhaseFiles {

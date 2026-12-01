@@ -21,7 +21,7 @@ the workflow checks, not that its latest run passed.
 | Distributed FTS & RF3 distributed DML | Development | `gateway`, `shardservice`, `internal/tin` tests (global BM25, CAS-fenced DML) | [Search](../api/search.md) |
 | Single schema generation rollout | Development | Unit & process tests | [Schema rollouts](schema-rollouts.md) |
 | Kubernetes Kind topology | Kind gate (static topology); no reconciling operator exists | `ci.yml` (`kubernetes-rf3`) | [Kubernetes](kubernetes.md) |
-| Ground-truth & differential verification | Development / Nightly CI | `internal/sqloracle`, `internal/sqllogictest`, `integration/pgcompat` (`vibedb-pgdiff`), `internal/tpch`, `internal/raftsim`, `internal/histcheck`, `internal/snapshotmodel` | [Testing strategy](../development/testing-strategy.md) |
+| Ground-truth & differential verification | Development / Nightly CI | `internal/sqloracle`, `internal/sqllogictest`, `internal/tpch` test harnesses (CI `unit (core)` shard), `integration/pgcompat` (`vibedb-pgdiff`), `internal/raftsim`, `internal/histcheck`, `internal/snapshotmodel` | [Testing strategy](../development/testing-strategy.md) |
 | Embedded backup, verify, salvage, repack | Development | `cmd/vibedb-verify` tests | [Embedded backup](embedded-backup.md), [Verification](verification.md) |
 | Rolling mixed-build upgrades | Not supported | None; `cluster version --check-peers` checks version strings you type, not running nodes | [Upgrades](upgrades.md) |
 
@@ -67,8 +67,11 @@ process test serves is seven, in `TestGatewayDevRepeatedSplitsOnDefaultTable`
    WAL/ACK keys securely.
 3. **Exact-build rollouts:** Keep every process on the same commit.
 4. **Off-host backups & alerting:** Copy server-local backups off-host; scrape
-   `/metrics`. `ResourceGuard` is admission control only; the kernel OOM
-   killer and `RLIMIT_NOFILE` remain the hard ceilings
+   `/metrics`. With a finite memory bound the node reserves statement and
+   page-cache memory and sheds the largest statements above the watermark,
+   but Raft and connection buffers, Go runtime overhead, and full-text builds
+   are not reserved; the kernel OOM killer and `RLIMIT_NOFILE` remain the
+   hard ceilings
    ([defaults and limits](../reference/limits.md#process-memory-and-file-descriptors)).
 
 ## Source map

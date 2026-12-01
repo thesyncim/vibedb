@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -57,6 +58,14 @@ type ExecOptions struct {
 	// have been cleaned up. Clear a canceled flag with [CancelFlag.Reset] only
 	// after the execution has returned.
 	Cancel *CancelFlag
+	// Memory is the optional statement reservation against the node memory
+	// plan's query share. When it is active, the result, heap-work,
+	// aggregate, and join-pair budgets charge it as they grow, in whole
+	// quanta, before the storage they describe is grown; a quantum that does
+	// not fit the share fails the execution with *nodemem.QueryShareError.
+	// The caller owns its lifetime (Begin before the statement, Release after
+	// its result is consumed). Nil, the default, adds one pointer comparison.
+	Memory *nodemem.Reservation
 	// Sequences evaluates PostgreSQL sequence functions (nextval, currval,
 	// setval, lastval) against the caller's catalog and session state.
 	Sequences SequenceProvider

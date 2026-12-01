@@ -37,25 +37,25 @@ const (
 
 // Backend message tags: what this server sends.
 const (
-	msgAuthentication  = 'R'
-	msgBackendKeyData  = 'K'
-	msgBindComplete    = '2'
-	msgCloseComplete   = '3'
-	msgCommandComplete = 'C'
-	msgCopyInResponse  = 'G'
-	msgCopyOutResponse = 'H'
-	msgDataRow         = 'D'
-	msgEmptyQuery      = 'I'
-	msgErrorResponse   = 'E'
+	msgAuthentication       = 'R'
+	msgBackendKeyData       = 'K'
+	msgBindComplete         = '2'
+	msgCloseComplete        = '3'
+	msgCommandComplete      = 'C'
+	msgCopyInResponse       = 'G'
+	msgCopyOutResponse      = 'H'
+	msgDataRow              = 'D'
+	msgEmptyQuery           = 'I'
+	msgErrorResponse        = 'E'
 	msgNoData               = 'n'
 	msgNoticeResponse       = 'N'
 	msgNotificationResponse = 'A'
 	msgParameterDesc        = 't'
-	msgParameterStatus = 'S'
-	msgParseComplete   = '1'
-	msgPortalSuspended = 's'
-	msgReadyForQuery   = 'Z'
-	msgRowDescription  = 'T'
+	msgParameterStatus      = 'S'
+	msgParseComplete        = '1'
+	msgPortalSuspended      = 's'
+	msgReadyForQuery        = 'Z'
+	msgRowDescription       = 'T'
 )
 
 // Authentication request subtypes, the int32 that follows the 'R' tag.
@@ -180,6 +180,15 @@ const (
 	// before the protocol's signed Int32 lengths can overflow.
 	maxDataRowBytes        = maxMessageBody
 	maxRowDescriptionBytes = maxMessageBody
+
+	// SessionWorstCaseBytes is the most input and output one session can
+	// retain at once under these limits: one maximum message body being read,
+	// the prepared-input, bind, and portal retention bounds, and one maximum
+	// DataRow being written. The node memory plan reports active sessions
+	// times this constant against its connection share. Statement execution
+	// memory is not included; it is charged to the query share.
+	SessionWorstCaseBytes = maxMessageBody + maxPreparedInputBytes +
+		maxPreparedBindBytes + maxPortalBytes + maxDataRowBytes
 	// Error fields are diagnostics, not an echo channel for a statement or a
 	// bound value. Keeping each one small prevents an error on a maximal input
 	// from permanently growing the session writer to that input's quoted size.

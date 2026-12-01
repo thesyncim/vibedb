@@ -789,10 +789,12 @@ func (s *session) bindCancellationCheck() {
 }
 
 // endCancelable closes the current cancellation window and consumes any
-// request which raced with its final response. Holding cancelMu across both
-// operations is the crucial handshake: a cancel either arms this command
-// before the reset or observes the backend as idle and is ignored; it cannot
-// arm the next command.
+// request which raced with its final response, then publishes the session's
+// idle activity state. A command that answers with ReadyForQuery reaches it
+// through writeReadyForQuery, before that message is written; calling it again
+// is harmless. Holding cancelMu across the close and the reset is the crucial
+// handshake: a cancel either arms this command before the reset or observes
+// the backend as idle and is ignored; it cannot arm the next command.
 func (s *session) endCancelable() {
 	s.cancelMu.Lock()
 	if s.statementTimer != nil {
@@ -1550,7 +1552,18 @@ func (s *session) simpleQuery(sql string) error {
 	return s.flush()
 }
 
+// writeReadyForQuery closes the current command and acknowledges it.
+//
+// The command's cancellation window and activity state are closed before the
+// message is buffered, not by the caller's deferred endCancelable after the
+// flush. ReadyForQuery is the client's evidence that the command finished, and
+// a client may act on it at once, for example by reading pg_stat_activity
+// from another connection; publishing the new state only after the write
+// would let that reader see the session still "active" in a transaction it
+// has already been told is open, aborted or closed. The deferred
+// endCancelable that follows is then a no-op repeat.
 func (s *session) writeReadyForQuery() {
+	s.endCancelable()
 	status := s.transactionStatus()
 	if status == statusIdle {
 		s.writePendingNotifications()

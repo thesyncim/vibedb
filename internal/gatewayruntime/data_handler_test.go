@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -87,6 +88,9 @@ func TestNativeDataResponseForErrorIsClosedAndTyped(t *testing.T) {
 		{errors.Join(raftservice.ErrServingFence, gateway.ErrReplicatedDataRead), nativeDataResponseStaleCatalog, true},
 		{context.DeadlineExceeded, nativeDataResponseUnavailable, true},
 		{&gateway.ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalUnavailable}, nativeDataResponseUnavailable, true},
+		{&gateway.ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalMemoryPressure}, nativeDataResponseOutOfMemory, true},
+		{&gateway.ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalDiskPressure}, nativeDataResponseDiskFull, true},
+		{resourceguard.ErrMemoryWatermarkExceeded, nativeDataResponseOutOfMemory, true},
 		{errors.New("unexpected"), nativeDataResponseInternal, false},
 	}
 	for _, test := range tests {

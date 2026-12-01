@@ -76,7 +76,7 @@ func (executor *ReplicatedExecutor) ReadRouteReleaseReceipt(
 			}
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != currentSource.Group ||

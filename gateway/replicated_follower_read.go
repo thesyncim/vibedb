@@ -143,7 +143,7 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return 0, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if validReplicatedUnavailableWithoutState(response) {
@@ -253,7 +253,7 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 			return nil, nil, false, err
 		}
 		response := &reply.Response
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return nil, nil, true, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||

@@ -60,7 +60,7 @@ func TestReplicatedResourceAdmissionClassifiesOperations(t *testing.T) {
 		if err := server.BindResourceAdmission(&fakeResourceAdmission{readErr: tripped}); err != nil {
 			t.Fatal(err)
 		}
-		if admitted := server.admitReplicatedResources(request); admitted == test.readGated {
+		if admitted := server.admitReplicatedResources(request) == ReplicatedRefusalNone; admitted == test.readGated {
 			t.Errorf("operation %d capability %d read-tripped admitted=%v, want %v",
 				test.operation, test.capability, admitted, !test.readGated)
 		}
@@ -68,7 +68,7 @@ func TestReplicatedResourceAdmissionClassifiesOperations(t *testing.T) {
 		if err := server.BindResourceAdmission(&fakeResourceAdmission{writeErr: tripped}); err != nil {
 			t.Fatal(err)
 		}
-		if admitted := server.admitReplicatedResources(request); admitted == test.writeGated {
+		if admitted := server.admitReplicatedResources(request) == ReplicatedRefusalNone; admitted == test.writeGated {
 			t.Errorf("operation %d capability %d write-tripped admitted=%v, want %v",
 				test.operation, test.capability, admitted, !test.writeGated)
 		}
@@ -95,7 +95,7 @@ func TestReplicatedResourceAdmissionRefusesBeforeOwnerWork(t *testing.T) {
 	propose := &ReplicatedRequest{Operation: ReplicatedPropose, Fence: fence, Command: command}
 	for _, request := range []*ReplicatedRequest{read, propose} {
 		response := server.executeReplicated(context.Background(), request)
-		if response.Kind != ReplicatedRefusal || response.Refusal != ReplicatedRefusalUnavailable ||
+		if response.Kind != ReplicatedRefusal || response.Refusal != ReplicatedRefusalMemoryPressure ||
 			response.HasState || !validReplicatedResponse(response) {
 			t.Fatalf("operation %d refused response = %+v", request.Operation, response)
 		}
@@ -105,7 +105,7 @@ func TestReplicatedResourceAdmissionRefusesBeforeOwnerWork(t *testing.T) {
 			t.Fatalf("encode refusal: %v", err)
 		}
 		decoded, err := DecodeReplicatedResponse(&frame)
-		if err != nil || decoded.Kind != ReplicatedRefusal || decoded.Refusal != ReplicatedRefusalUnavailable || decoded.HasState {
+		if err != nil || decoded.Kind != ReplicatedRefusal || decoded.Refusal != ReplicatedRefusalMemoryPressure || decoded.HasState {
 			t.Fatalf("decoded refusal = %+v, %v", decoded, err)
 		}
 	}
@@ -113,8 +113,9 @@ func TestReplicatedResourceAdmissionRefusesBeforeOwnerWork(t *testing.T) {
 		t.Fatalf("refused requests reached the owner: probes=%d submissions=%d",
 			owner.probeCalls.Load(), owner.authorizedCalls.Load())
 	}
-	// In-process semantic dispatch (the embedded gateway, which already
-	// admitted the statement against the same guard) is never re-gated.
+	// The owner-side executor below the dispatch gates is not itself gated;
+	// DispatchReplicated and the socket paths gate before reaching it
+	// (TestReplicatedResourceAdmissionGatesInProcessDispatch).
 	if response := server.executeReplicatedAuthenticatedCallDirect(context.Background(), read, false, nil, false, nil); response.Kind != ReplicatedReadFound {
 		t.Fatalf("in-process read under memory pressure = %+v, want served", response)
 	}
@@ -126,12 +127,14 @@ func TestReplicatedResourceAdmissionRefusesBeforeOwnerWork(t *testing.T) {
 		t.Fatalf("ResourceRejected = %d, want 2", got)
 	}
 
-	// Disk floor only: reads proceed, proposals are refused.
+	// Disk floor only: reads proceed, proposals are refused as disk pressure.
 	admission.readErr = nil
+	admission.writeErr = resourceguard.ErrDiskWatermarkExceeded
 	if response := server.executeReplicated(context.Background(), read); response.Kind != ReplicatedReadFound {
 		t.Fatalf("read with only disk tripped = %+v", response)
 	}
-	if response := server.executeReplicated(context.Background(), propose); response.Refusal != ReplicatedRefusalUnavailable {
+	if response := server.executeReplicated(context.Background(), propose); response.Refusal != ReplicatedRefusalDiskPressure ||
+		!validReplicatedResponse(response) {
 		t.Fatalf("propose with disk tripped = %+v", response)
 	}
 }
@@ -156,10 +159,37 @@ func TestReplicatedResourceAdmissionAdmitPathAllocatesNothing(t *testing.T) {
 	propose := &ReplicatedRequest{Operation: ReplicatedPropose, Capability: serviceauthz.CapabilityDataWrite}
 	query := &ReplicatedRequest{Operation: ReplicatedQueryLeader, Capability: serviceauthz.CapabilityDataRead}
 	if allocs := testing.AllocsPerRun(1000, func() {
-		if !server.admitReplicatedResources(propose) || !server.admitReplicatedResources(query) {
+		if server.admitReplicatedResources(propose) != ReplicatedRefusalNone ||
+			server.admitReplicatedResources(query) != ReplicatedRefusalNone {
 			t.Fatal("untripped guard refused")
 		}
 	}); allocs != 0 {
 		t.Fatalf("admit path allocations = %v, want 0", allocs)
+	}
+}
+
+func TestReplicatedResourceAdmissionGatesInProcessDispatch(t *testing.T) {
+	state := testReplicatedServingState()
+	owner := &fakeReplicatedOwner{state: state, readResult: raftservice.PointReadResult{
+		Applied: state.Status.Applied, Found: true, Value: []byte("value"),
+	}}
+	fixture := bindSemanticServer(t, owner, time.Second)
+	admission := &fakeResourceAdmission{readErr: resourceguard.ErrMemoryWatermarkExceeded}
+	if err := fixture.server.BindResourceAdmission(admission); err != nil {
+		t.Fatal(err)
+	}
+	read := ReplicatedCall{Request: ReplicatedRequest{Operation: ReplicatedReadLeader, Authority: fixture.actor,
+		Capability: serviceauthz.CapabilityDataRead, Fence: replicatedWireState(state).Fence,
+		Relation: 1, Key: []byte("key"), MinimumApplied: state.Status.Applied, MaxValueBytes: 1024}}
+	// The in-process refusal is the same typed resource refusal the socket
+	// path sends, never the leadership-shaped Unavailable.
+	requireSemanticResponse(t, fixture, read, ReplicatedRefusal, ReplicatedRefusalMemoryPressure)
+	if got := fixture.server.Stats().ResourceRejected; got != 1 {
+		t.Fatalf("ResourceRejected = %d, want 1", got)
+	}
+	// Control traffic is never gated, in process or over a socket.
+	requireSemanticResponse(t, fixture, fixture.probe(), ReplicatedHandshake, ReplicatedRefusalNone)
+	if got := fixture.server.frames.used.Load(); got != 0 {
+		t.Fatalf("refused dispatch leaked frame bytes: %d", got)
 	}
 }

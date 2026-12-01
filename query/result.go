@@ -50,6 +50,9 @@ type Result struct {
 	rootIntermediate       *intermediateBudget
 	rootIntermediateLimit  int64
 	rootIntermediateActive bool
+
+	// node charges resultBytesUsed to the statement's node reservation.
+	node ownedNodeAccount
 }
 
 // Release drops all storage retained by r. Reusing r through [Query.RunInto]

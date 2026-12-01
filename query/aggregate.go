@@ -65,6 +65,8 @@ type aggregateBudget struct {
 	limit int64
 	epoch uint64
 	used  atomic.Int64
+	// node charges used to the statement's node reservation.
+	node nodeAccount
 }
 
 func (b *aggregateBudget) begin(limit int64) {
@@ -103,6 +105,10 @@ func (l *aggregateLease) reserve(b *aggregateBudget, need int64) error {
 			}
 		}
 		if b.used.CompareAndSwap(used, used+delta) {
+			if err := b.node.charge(used + delta); err != nil {
+				b.used.Add(-delta)
+				return err
+			}
 			l.reserved = need
 			return nil
 		}

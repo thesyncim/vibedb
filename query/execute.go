@@ -2314,7 +2314,7 @@ func (ctx *execCtx) expandPairs(p *plan, j *planJoin, b *joinBinding, selected [
 	w.pairOuterScan, w.pairOuterRows = outerScan, outerRows
 	w.pairInner, w.pairInnerPair = inner, innerPair
 	w.joinPairBudget.commitPairs(len(outerScan))
-	return nil
+	return w.joinPairBudget.chargeNode()
 }
 
 // pairLimit is the number of pairs the expansion may stop at, or zero when it
