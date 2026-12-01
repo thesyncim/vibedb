@@ -36,6 +36,36 @@ type ControllerPass struct {
 	Barriers [BarrierReasonCount]uint16
 	// Waiting names each operation that waited and why.
 	Waiting []OperationBarrier
+	// Faults names each operation whose step failed this pass. A failing
+	// operation is recorded and the pass continues with the next row, so one
+	// row that fails on every pass never starves the rows after it.
+	Faults []OperationFault
+}
+
+// OperationFault is one operation's failed step in one pass.
+type OperationFault struct {
+	Operation [32]byte
+	Err       error
+}
+
+func (fault OperationFault) Error() string {
+	return fmt.Sprintf("operation %x: %v", fault.Operation[:8], fault.Err)
+}
+
+func (fault OperationFault) Unwrap() error { return fault.Err }
+
+// fault records err against operation.
+func (pass *ControllerPass) fault(operation [32]byte, err error) {
+	pass.Faults = append(pass.Faults, OperationFault{Operation: operation, Err: err})
+}
+
+// err joins every recorded fault.
+func (pass *ControllerPass) err() error {
+	var joined error
+	for _, fault := range pass.Faults {
+		joined = errors.Join(joined, fault)
+	}
+	return joined
 }
 
 // OperationBarrier is one operation's barrier in one pass.
@@ -72,14 +102,18 @@ func RunDirectControllerPass(
 	pass := ControllerPass{Discovered: uint16(len(ids))}
 	for _, id := range ids {
 		if cause := context.Cause(ctx); cause != nil {
-			return pass, cause
+			return pass, errors.Join(pass.err(), cause)
 		}
 		record, readErr := directory.ReadOperation(ctx, id)
 		if errors.Is(readErr, gateway.ErrReplicatedOperationMissing) {
 			continue
 		}
+		if cause := context.Cause(ctx); cause != nil {
+			return pass, errors.Join(pass.err(), cause)
+		}
 		if readErr != nil || record.ID != id || !record.Valid() {
-			return pass, errors.Join(readErr, ErrControllerTrigger)
+			pass.fault(id, errors.Join(readErr, ErrControllerTrigger))
+			continue
 		}
 		// The shared directory also carries schema, move, and backup witnesses.
 		// Direct split execution is intentionally limited to split records; the
@@ -95,8 +129,12 @@ func RunDirectControllerPass(
 		before.Intent = bytes.Clone(record.Intent)
 		before.Execution = bytes.Clone(record.Execution)
 		decision, executeErr := controller.ExecuteReplicatedOperation(ctx, id)
+		if cause := context.Cause(ctx); cause != nil {
+			return pass, errors.Join(pass.err(), cause)
+		}
 		if executeErr != nil {
-			return pass, executeErr
+			pass.fault(id, executeErr)
+			continue
 		}
 		if decision.Waiting() {
 			if decision.Barrier < BarrierReasonCount {
@@ -112,21 +150,22 @@ func RunDirectControllerPass(
 			pass.Completed++
 		}
 		if cause := context.Cause(ctx); cause != nil {
-			return pass, cause
+			return pass, errors.Join(pass.err(), cause)
 		}
 		after, postReadErr := directory.ReadOperation(ctx, id)
 		if cause := context.Cause(ctx); cause != nil {
-			return pass, cause
+			return pass, errors.Join(pass.err(), cause)
 		}
 		progressed, progressErr := directOperationProgress(id, before, after, postReadErr)
 		if progressErr != nil {
-			return pass, progressErr
+			pass.fault(id, progressErr)
+			continue
 		}
 		if progressed {
 			pass.Progressed++
 		}
 	}
-	return pass, nil
+	return pass, pass.err()
 }
 
 func directOperationProgress(
@@ -181,15 +220,20 @@ func RunControllerPass(
 	pass := ControllerPass{Discovered: uint16(len(ids))}
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	for index := range ids {
+		if cause := context.Cause(ctx); cause != nil {
+			return pass, errors.Join(pass.err(), cause)
+		}
 		record, readErr := directory.ReadOperation(ctx, ids[index])
 		if errors.Is(readErr, gateway.ErrReplicatedOperationMissing) {
 			continue
 		}
 		if readErr != nil {
-			return pass, readErr
+			pass.fault(ids[index], readErr)
+			continue
 		}
 		if record.ID != ids[index] || !record.Valid() {
-			return pass, ErrControllerTrigger
+			pass.fault(ids[index], ErrControllerTrigger)
+			continue
 		}
 		// Schema, move, and backup witnesses share the bounded directory but
 		// are dispatched by their own controllers. A split trigger must never
@@ -199,38 +243,51 @@ func RunControllerPass(
 		}
 		plan, openErr := OpenPlanIntent(record.Intent, catalog)
 		if openErr != nil || [32]byte(plan.OperationID()) != record.ID {
-			return pass, errors.Join(openErr, ErrControllerTrigger)
+			pass.fault(record.ID, errors.Join(openErr, ErrControllerTrigger))
+			continue
 		}
 		route, ok := catalog.ResolveReplicatedRoute(
 			plan.source.Distribution, plan.source.Shard, replicas[:0],
 		)
 		if !ok || len(route.Replicas) != gateway.ServingReplicaCount {
-			return pass, ErrControllerTrigger
+			pass.fault(record.ID, ErrControllerTrigger)
+			continue
 		}
+		routable := true
 		for replica := range route.Replicas {
 			if route.Replicas[replica].ControlEndpoint == "" ||
 				route.Replicas[replica].ControlAddress == "" {
-				return pass, ErrControllerTrigger
+				routable = false
 			}
+		}
+		if !routable {
+			pass.fault(record.ID, ErrControllerTrigger)
+			continue
 		}
 		request, requestErr := AppendReconcileTrigger(nil, record)
 		if requestErr != nil {
-			return pass, requestErr
+			pass.fault(record.ID, requestErr)
+			continue
 		}
 		response, triggerErr := client.TriggerSplitController(ctx, route, request)
+		if cause := context.Cause(ctx); cause != nil {
+			return pass, errors.Join(pass.err(), cause)
+		}
 		if triggerErr != nil {
-			return pass, triggerErr
+			pass.fault(record.ID, triggerErr)
+			continue
 		}
 		if response.Code != shardcontrol.ResultAccepted || response.Operation != request.Operation ||
 			response.Step != request.Step {
-			return pass, ErrControllerTrigger
+			pass.fault(record.ID, ErrControllerTrigger)
+			continue
 		}
 		pass.Triggered++
 		if record.State == gateway.ReplicatedOperationComplete {
 			pass.Completed++
 		}
 	}
-	return pass, nil
+	return pass, pass.err()
 }
 
 const maxControllerPassOperations = 64

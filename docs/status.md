@@ -128,7 +128,10 @@ See [durability](durability.md) for per-platform sync barriers.
   before admission. A split waits at its seal step while the source holds an
   exactly-once session other than its own. The controller admits one split or move per pressure
   cut, and a refused split of the selected hot source blocks other admissions
-  for that catalog generation. A split cannot relieve a single hot key; it is
+  for that catalog generation. Any other catalog publication (including
+  `CREATE TABLE`) between a split's admission and its own publication leaves
+  that split unable to finish
+  ([limitations](design/topology-changes.md#limitations)). A split cannot relieve a single hot key; it is
   reported by `vibedb_hot_shard_unsplittable_sources` and no action is
   admitted ([topology changes](design/topology-changes.md#limitations)).
 - **Abandoned durable requests:** A gateway recovery driver drives a
