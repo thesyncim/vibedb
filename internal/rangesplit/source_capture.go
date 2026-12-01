@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -41,7 +42,7 @@ const (
 
 	sourceCaptureEnvelopeBytes         = 16
 	sourceCaptureHeaderFixedBytes      = 264
-	sourceCaptureEntryFixedBytes       = 248
+	sourceCaptureEntryFixedBytes       = 264
 	sourceCaptureFinishFixedBytes      = 224
 	sourceCaptureTransitionHeaderBytes = 56
 
@@ -65,8 +66,9 @@ func RecognizesSourceCaptureHeader(raw []byte) bool {
 // Both record kinds start with magic[8], format[2], kind[1], reserved[1], and
 // totalBytes[4]. Bytes 16:20 are the collection length or transition count;
 // bytes 20:24 are reserved. Header metadata occupies bytes 24:264 before the
-// collection. Entry metadata and all five digests occupy bytes 24:248 before
-// the packed transition frames.
+// collection. Entry metadata and all five digests occupy bytes 24:248, the
+// commit clock after the entry (wall i64, logical i32, zero pad) bytes
+// 248:264, before the packed transition frames.
 
 type sourceCapturePublication struct {
 	applied         uint64
@@ -531,6 +533,7 @@ type sourceCaptureEntry struct {
 	EntryDigest           [sha256.Size]byte
 	BeforeDataChainDigest [sha256.Size]byte
 	AfterDataChainDigest  [sha256.Size]byte
+	AfterCommitClock      hlc.Timestamp
 	Transitions           []TailTransition
 	Digest                [sha256.Size]byte
 }
@@ -633,6 +636,7 @@ func (c *SourceCapture) appendEntry(
 		EntryDigest:           transition.EntryDigest,
 		BeforeDataChainDigest: transition.BeforeDataChainDigest,
 		AfterDataChainDigest:  transition.AfterDataChainDigest,
+		AfterCommitClock:      transition.AfterCommitClock,
 		Transitions:           workspace.transitions,
 	}
 	digest := c.hashEntry(record, workspace)
@@ -656,6 +660,8 @@ func (c *SourceCapture) appendEntry(
 		start := 88 + index*sha256.Size
 		copy(frame[start:start+sha256.Size], value[:])
 	}
+	binary.LittleEndian.PutUint64(frame[248:256], uint64(transition.AfterCommitClock.WallTime))
+	binary.LittleEndian.PutUint32(frame[256:260], uint32(transition.AfterCommitClock.Logical))
 	cursor := sourceCaptureEntryFixedBytes
 	for index := 0; index < transition.MutationCount(); index++ {
 		mutation := &workspace.transitions[index]
@@ -899,6 +905,13 @@ func (c *SourceCapture) decodeEntry(
 		start := 88 + index*sha256.Size
 		copy(target[:], raw[start:start+sha256.Size])
 	}
+	record.AfterCommitClock = hlc.Timestamp{
+		WallTime: int64(binary.LittleEndian.Uint64(raw[248:256])),
+		Logical:  int32(binary.LittleEndian.Uint32(raw[256:260])),
+	}
+	if !allChildArtifactZero(raw[260:264]) {
+		return sourceCaptureEntry{}, ErrSourceCapture
+	}
 	count := int(transitionCount)
 	clear(workspace.transitions)
 	if cap(workspace.transitions) < count {
@@ -1060,6 +1073,9 @@ func (c *SourceCapture) hashEntry(
 	_, _ = h.Write(record.EntryDigest[:])
 	_, _ = h.Write(record.BeforeDataChainDigest[:])
 	_, _ = h.Write(record.AfterDataChainDigest[:])
+	clock := binary.LittleEndian.AppendUint64(workspace.fixed[:0], uint64(record.AfterCommitClock.WallTime))
+	clock = binary.LittleEndian.AppendUint32(clock, uint32(record.AfterCommitClock.Logical))
+	_, _ = h.Write(clock)
 	multiRelation := c.partitioner.RelationCount() > 1
 	for index := range record.Transitions {
 		transition := &record.Transitions[index]
@@ -1210,7 +1226,8 @@ func validSourceCaptureEntry(record *sourceCaptureEntry) bool {
 		record.BeforeRoutingVersion != 0 && record.AfterRoutingVersion != 0 &&
 		record.BeforeRouteGeneration != 0 && record.AfterRouteGeneration != 0 &&
 		record.PreviousEntryDigest != ([32]byte{}) && record.EntryDigest != ([32]byte{}) &&
-		record.BeforeDataChainDigest != ([32]byte{}) && record.AfterDataChainDigest != ([32]byte{})
+		record.BeforeDataChainDigest != ([32]byte{}) && record.AfterDataChainDigest != ([32]byte{}) &&
+		!record.AfterCommitClock.IsEmpty() && record.AfterCommitClock.Logical >= 0
 }
 
 func publicationFromState(state replicatedstate.State) sourceCapturePublication {

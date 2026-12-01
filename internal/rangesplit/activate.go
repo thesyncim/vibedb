@@ -75,7 +75,7 @@ func (s *ChildStage) PrepareReplicatedChild(
 		target.TxnLog, target.MachineOptions,
 		replicatedstate.StagedSnapshotCut{
 			Applied: certificate.cut.Applied, Term: certificate.cut.Term,
-			EntryDigest: entryDigest,
+			EntryDigest: entryDigest, CommitClock: certificate.commitClock,
 		},
 		target.ArtifactOptions, replicatedstate.CertifiedStagedImage{
 			Rows: s.cursor.imageRows, ImageDigest: s.sealedRoot,
@@ -150,7 +150,7 @@ func (s *ChildStage) PrepareReplicatedChildBundle(
 		target.TxnLog, target.MachineOptions,
 		replicatedstate.StagedSnapshotCut{
 			Applied: certificate.cut.Applied, Term: certificate.cut.Term,
-			EntryDigest: entryDigest,
+			EntryDigest: entryDigest, CommitClock: certificate.commitClock,
 		},
 		target.ArtifactOptions,
 	)

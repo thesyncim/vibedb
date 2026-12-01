@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -35,10 +36,20 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := source.machine.ApplyNormal(sourceCaptureMeta(3), source.command(2,
+	// The parent's leader clock runs far ahead of any child leader's clock
+	// below, so a child that restarted its commit clock would stamp the next
+	// write of "right" below this one.
+	const parentWall = int64(1) << 50
+	preSplitMeta := sourceCaptureMeta(3)
+	preSplitMeta.Stamp = raftmodel.EntryStamp{Form: raftmodel.EntryStampAbsolute, Wall: parentWall}
+	if _, err := source.machine.ApplyNormal(preSplitMeta, source.command(2,
 		replication.Mutation{Kind: replication.MutationPut, Key: []byte("right"), Value: right},
 	)); err != nil {
 		t.Fatal(err)
+	}
+	preSplitWrite := source.machine.CommitClock()
+	if preSplitWrite != (hlc.Timestamp{WallTime: parentWall}) {
+		t.Fatalf("pre-split write clock = %v, want wall %d", preSplitWrite, parentWall)
 	}
 	capture, err := NewSourceCapture(partitioner, "split-capture", source.capture)
 	if err != nil {
@@ -156,6 +167,19 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cutClock := source.machine.CommitClock()
+	if certificate.CommitClock() != cutClock || !preSplitWrite.Less(cutClock) {
+		t.Fatalf("certificate clock = %v, parent clock at cut = %v, pre-split write = %v",
+			certificate.CommitClock(), cutClock, preSplitWrite)
+	}
+	encodedCertificate, err := AppendCutoverCertificate(nil, &certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedCertificate, err := OpenCutoverCertificate(encodedCertificate)
+	if err != nil || reopenedCertificate.CommitClock() != cutClock {
+		t.Fatalf("decoded certificate clock = %v err=%v, want %v", reopenedCertificate.CommitClock(), err, cutClock)
+	}
 
 	targetOf := func(
 		collection *durable.Collection,
@@ -170,7 +194,9 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 		}
 		if validation == replicatedstate.ValidationDeterministicMutation {
 			target.ValidationDigest = sha256.Sum256([]byte("range-split-activated-child"))
-			target.Validator = sourceCaptureValidator{}
+			// The child owns a narrowed range, so its writes pass the
+			// ownership fence only through a placement-aware validator.
+			target.Validator = retainedPruneValidator{partitioner: partitioner}
 		}
 		return target
 	}
@@ -303,8 +329,16 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	if err != nil || !found || !bytes.Equal(before, right) {
 		t.Fatalf("staged row=%q found=%v err=%v", before, found, err)
 	}
+	if opened.Manifest.State.CommitClock != cutClock || machine.CommitClock() != cutClock ||
+		retryMachine.CommitClock() != cutClock {
+		t.Fatalf("child base clock = %v machine = %v retry = %v, want parent clock at cut %v",
+			opened.Manifest.State.CommitClock, machine.CommitClock(), retryMachine.CommitClock(), cutClock)
+	}
 	if _, err := machine.InstallSnapshot(base); err != nil {
 		t.Fatal(err)
+	}
+	if machine.CommitClock() != cutClock {
+		t.Fatalf("installed child clock = %v, want %v", machine.CommitClock(), cutClock)
 	}
 	beforeMachineReopenScans := userCollection.Stats().SnapshotFullScanCalls
 	reopened, err := replicatedstate.Open(
@@ -317,5 +351,54 @@ func TestInitializeReplicatedChildBuildsNoCopyRaftBase(t *testing.T) {
 	}
 	if scans := userCollection.Stats().SnapshotFullScanCalls - beforeMachineReopenScans; scans != 1 {
 		t.Fatalf("activated child reopen scans=%d, want one validation pass", scans)
+	}
+	if reopened.CommitClock() != cutClock {
+		t.Fatalf("reopened child clock = %v, want %v", reopened.CommitClock(), cutClock)
+	}
+
+	// The child's leader stamps the next write of "right" from a clock far
+	// behind the parent's; the child's commit clock still moves forward from
+	// the cut, so the key's timestamps increase across the split.
+	childWriter := source
+	childWriter.binding = binding
+	childWriter.machine = reopened
+	childWriter.clientEpoch = childWriter.openSession(t, base.GetMetadata().GetIndex()+1, []byte("tenant"), sourceCaptureID(20))
+	postSplit := append([]byte(nil), right[:len(right)-1]...)
+	postSplit, err = vibejson.AppendCanonicalize(nil, append(postSplit, []byte(`,"payload":"after-split"}`)...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	postSplitMeta := sourceCaptureMeta(base.GetMetadata().GetIndex() + 2)
+	postSplitMeta.Stamp = raftmodel.EntryStamp{Form: raftmodel.EntryStampAbsolute, Wall: 1}
+	postSplitCommand := childWriter.command(2,
+		replication.Mutation{Kind: replication.MutationPut, Key: []byte("right"), Value: postSplit},
+	)
+	if _, err := reopened.ApplyNormal(postSplitMeta, postSplitCommand); err != nil {
+		t.Fatal(err)
+	}
+	lookup, err := reopened.LookupCompletion(postSplitCommand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completion, err := replication.OpenCompletion(lookup.Bytes); err != nil ||
+		completion.ResultCode != replicatedstate.ResultApplied {
+		t.Fatalf("post-split write result = %d err=%v", completion.ResultCode, err)
+	}
+	postSplitWrite := reopened.CommitClock()
+	if !cutClock.Less(postSplitWrite) || !preSplitWrite.Less(postSplitWrite) {
+		t.Fatalf("post-split write clock = %v, want after cut %v and pre-split write %v",
+			postSplitWrite, cutClock, preSplitWrite)
+	}
+	if after, found, err := userCollection.AppendRaw(nil, []byte("right")); err != nil || !found ||
+		!bytes.Equal(after, postSplit) {
+		t.Fatalf("post-split row=%q found=%v err=%v", after, found, err)
+	}
+	restarted, err := replicatedstate.Open(
+		binding, bootstrap, system,
+		replicatedstate.UserCollection{Name: "docs", Target: user},
+		txnLog, target.MachineOptions,
+	)
+	if err != nil || restarted.CommitClock() != postSplitWrite {
+		t.Fatalf("restarted child clock = %v err=%v, want %v", restarted.CommitClock(), err, postSplitWrite)
 	}
 }
