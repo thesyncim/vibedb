@@ -204,6 +204,30 @@ func TestDevPhysicalPGEndpointsAreExplicitAndUnambiguous(t *testing.T) {
 	}
 }
 
+func TestDevPhysicalMetricsEndpointsAreExplicitAndUnambiguous(t *testing.T) {
+	for _, tc := range []struct {
+		value              string
+		replicas, physical int
+	}{
+		{"127.0.0.1:9001,127.0.0.1:9002", 3, 3},
+		{"127.0.0.1:9001,127.0.0.1:9001,127.0.0.1:9003", 3, 3},
+		{"127.0.0.1:9001,,127.0.0.1:9003", 3, 3},
+		{"0.0.0.0:9001,127.0.0.1:9002,127.0.0.1:9003", 3, 3},
+		{"127.0.0.1:09001,127.0.0.1:9002,127.0.0.1:9003", 3, 3},
+		{"127.0.0.1:9001", 1, 0},
+	} {
+		if _, err := devPhysicalMetricsListens(tc.value, tc.replicas, tc.physical); err == nil {
+			t.Fatalf("accepted metrics endpoints %+v", tc)
+		}
+	}
+	if values, err := devPhysicalMetricsListens("", 1, 0); err != nil || values != nil {
+		t.Fatalf("omitted metrics endpoints: %v %v", values, err)
+	}
+	if values, err := devPhysicalMetricsListens("127.0.0.1:9001,[::1]:9002,127.0.0.2:9003", 3, 3); err != nil || len(values) != 3 {
+		t.Fatalf("valid metrics endpoints: %v %v", values, err)
+	}
+}
+
 func TestDevPhysicalPlannedPlacementAndCapacity(t *testing.T) {
 	for _, physical := range []int{3, 6} {
 		t.Run(fmt.Sprint(physical), func(t *testing.T) {

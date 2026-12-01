@@ -582,6 +582,7 @@ func runClusterDev(args []string) int {
 	diagnosticsOnExit := fs.Bool("diagnostics-on-exit", false, "print bounded shard and gateway log tails when the development cluster stops")
 	pgListen := fs.String("pg-listen", "", "optional loopback PostgreSQL endpoint with durable auto-commit writes (RF3 only)")
 	pgListens := fs.String("pg-listens", "", "comma-separated PostgreSQL loopback endpoints, one per physical node (RF3 only)")
+	metricsHTTPListens := fs.String("metrics-http-listens", "", "comma-separated loopback HTTP observability endpoints (/healthz, /readyz, /metrics), one per physical node (RF3 only; not retained)")
 	tlsCACertificate := fs.String("tls-ca-certificate", "", "optional PEM CA certificate used to sign this local cluster's leaf identities")
 	tlsCAKey := fs.String("tls-ca-key", "", "optional PEM CA private key paired with --tls-ca-certificate (never transmitted)")
 	readAuthority := fs.Bool("read-authority", false, "enable quorum read authority on every supported RF3 physical-node voter; omit to use the retained or platform default")
@@ -654,6 +655,11 @@ func runClusterDev(args []string) int {
 		fmt.Fprintf(os.Stderr, "cluster dev: PostgreSQL endpoints: %v\n", err)
 		return 2
 	}
+	metricsListeners, err := devPhysicalMetricsListens(*metricsHTTPListens, *replicas, *physicalNodes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cluster dev: metrics endpoints: %v\n", err)
+		return 2
+	}
 	if !filepath.IsAbs(*root) || filepath.Clean(*root) != *root {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", errDevCluster)
 		return 2
@@ -711,7 +717,7 @@ func runClusterDev(args []string) int {
 	if *diagnosticsOnExit {
 		diagnostics = os.Stderr
 	}
-	if err := serveDevCluster(ctx, manifest, shard, gw, diagnostics, *pgListen); err != nil {
+	if err := serveDevCluster(ctx, manifest, shard, gw, diagnostics, metricsListeners, *pgListen); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
 		return 1
 	}
@@ -1725,9 +1731,12 @@ type devChildExit struct {
 	err  error
 }
 
-func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gatewayBinary string, diagnostics io.Writer, pgListen ...string) error {
+func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gatewayBinary string, diagnostics io.Writer, metricsListens []string, pgListen ...string) error {
 	if m.PhysicalNodes != 0 {
-		return serveDevPhysicalCluster(ctx, m, shardBinary, diagnostics)
+		return serveDevPhysicalCluster(ctx, m, shardBinary, diagnostics, metricsListens)
+	}
+	if len(metricsListens) != 0 {
+		return fmt.Errorf("%w: metrics endpoints require RF3 physical nodes", errDevCluster)
 	}
 	memberCount := len(m.Members) + len(m.LedgerMembers) + len(m.DataMembers)
 	children := make([]*devChild, 0, memberCount+1)
@@ -1822,7 +1831,10 @@ func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gat
 	}
 }
 
-func serveDevPhysicalCluster(ctx context.Context, manifest devClusterManifest, shardBinary string, diagnostics io.Writer) error {
+func serveDevPhysicalCluster(ctx context.Context, manifest devClusterManifest, shardBinary string, diagnostics io.Writer, metricsListens []string) error {
+	if len(metricsListens) != 0 && len(metricsListens) != len(manifest.NodeManifests) {
+		return fmt.Errorf("%w: --metrics-http-listens needs exactly %d endpoints", errDevCluster, len(manifest.NodeManifests))
+	}
 	children := make([]*devChild, 0, len(manifest.NodeManifests))
 	exits := make(chan devChildExit, len(manifest.NodeManifests)+1)
 	defer func() {
@@ -1835,7 +1847,11 @@ func serveDevPhysicalCluster(ctx context.Context, manifest devClusterManifest, s
 		}
 	}()
 	for index, node := range manifest.NodeManifests {
-		child, err := startDevChild(shardBinary, []string{"serve-node", "-manifest", node.ServeManifest, "-reload-prepared-groups"}, "vibedb-shard RF3 ready")
+		args := []string{"serve-node", "-manifest", node.ServeManifest, "-reload-prepared-groups"}
+		if len(metricsListens) != 0 {
+			args = append(args, "-metrics-http-listen", metricsListens[index])
+		}
+		child, err := startDevChild(shardBinary, args, "vibedb-shard RF3 ready")
 		if err != nil {
 			return err
 		}

@@ -140,9 +140,15 @@ See [durability](durability.md) for per-platform sync barriers.
   ([reads](design/reads-and-time.md#bounded-staleness-follower-reads)). A
   session selects them with `SET vibedb.read_policy = 'stale'` and bounds them
   with `SET vibedb.read_staleness` (default 3 s, minimum 700 ms), as
-  `gateway.Profile` does for the Go API. No process test runs a follower or
-  stale read through a shipped binary. No follower read is a snapshot at a
-  chosen timestamp (`AS OF` is not supported).
+  `gateway.Profile` does for the Go API. `stale-read-rf3.yml` runs both
+  policies through `vibedb cluster dev` over PostgreSQL wire with concurrent
+  writers, checks every stale result against a client-side freshness oracle,
+  proves the serving path with the frontend's
+  [replica-read counters](operations/observability.md#replica-read-serving),
+  and SIGSTOPs the node leading the table's group. While that node is frozen,
+  each replica read that probes it first waits one attempt timeout (default 5 s)
+  before a remaining replica serves; writes are unaffected. No follower
+  read is a snapshot at a chosen timestamp (`AS OF` is not supported).
 - **Random-key batches into 256-slot leaves:** Batch splits leave both
   halves room to grow only for compact primary leaves
   ([format](format.md#page-envelope-and-collection-graph)). Collections with

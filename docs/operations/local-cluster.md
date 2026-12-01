@@ -39,7 +39,9 @@ Wait for `VibeDB development RF3 physical cluster ready: 127.0.0.1:<port> (3 nod
 This starts 3 `serve-node` processes hosting the catalog, request-ledger, and
 built-in data RF3 groups, with node 1 as controller and loopback SQL on
 `127.0.0.1:7432` (user `local`, DB `vibedb`, no TLS). Use `--pg-listens
-127.0.0.1:7432,127.0.0.1:7532,127.0.0.1:7632` for SQL on all nodes, or
+127.0.0.1:7432,127.0.0.1:7532,127.0.0.1:7632` for SQL on all nodes,
+`--metrics-http-listens 127.0.0.1:9090,127.0.0.1:9091,127.0.0.1:9092` for each
+node's [`/metrics`](observability.md#prometheus-metrics-healthz-readyz), or
 `--physical-nodes 6` for a 6-node cluster.
 
 ### Read-authority policy

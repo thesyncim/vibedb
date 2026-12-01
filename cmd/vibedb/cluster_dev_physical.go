@@ -708,6 +708,32 @@ func devPhysicalPGListens(single, multiple string, replicas, physical int) ([]st
 	return result, nil
 }
 
+// devPhysicalMetricsListens validates --metrics-http-listens: empty, or
+// exactly one distinct literal loopback endpoint per RF3 physical node. The
+// endpoints are passed to each serve-node child and never persisted.
+func devPhysicalMetricsListens(value string, replicas, physical int) ([]string, error) {
+	if value == "" {
+		return nil, nil
+	}
+	if replicas != devClusterRF3 || physical != devClusterPhysicalNodes3 && physical != devClusterPhysicalNodes6 {
+		return nil, errDevCluster
+	}
+	result := strings.Split(value, ",")
+	if len(result) != physical {
+		return nil, fmt.Errorf("%w: --metrics-http-listens needs exactly %d endpoints", errDevCluster, physical)
+	}
+	seen := make(map[string]bool, len(result))
+	for _, address := range result {
+		if !validDevPGAddress(address) || seen[address] {
+			return nil, fmt.Errorf("%w: metrics endpoints must be distinct literal loopback addresses", errDevCluster)
+		}
+		seen[address] = true
+	}
+	return result, nil
+}
+
+// validDevPGAddress reports a literal loopback host:port with a canonical
+// decimal port; it validates every supervisor-assigned listener.
 func validDevPGAddress(address string) bool {
 	host, port, err := net.SplitHostPort(address)
 	ip := net.ParseIP(host)
