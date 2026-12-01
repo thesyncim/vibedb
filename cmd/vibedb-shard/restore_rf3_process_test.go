@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -50,12 +51,14 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 		t.Skip("set " + restoreRF3ProcessEnvironment + "=1 for the bounded Linux process gate")
 	}
 
-	fixtures, options, snapshot := newRestoredRF3ProcessFixture(t)
+	fixtures, options, inconsistent, snapshot := newRestoredRF3ProcessFixture(t)
 	binary := restoreRF3GatewayBinary(t, fixtures[0].root)
-	manifest := restoreRF3WriteCLIManifest(t, fixtures, options, snapshot)
-	if err := options.Staging.Close(); err != nil {
+	manifest := restoreRF3WriteCLIManifest(t, fixtures, options, snapshot, "")
+	refusedManifest := restoreRF3WriteCLIManifest(t, fixtures, inconsistent, snapshot, "inconsistent-")
+	if err := errors.Join(options.Staging.Close(), inconsistent.Staging.Close()); err != nil {
 		t.Fatal(err)
 	}
+	restoreRF3RejectInconsistentIndex(t, binary, refusedManifest, inconsistent, options.Installer.(*restoreRF3Installer).root)
 	started := time.Now()
 	for _, fixture := range fixtures {
 		restoreRF3RejectMissingMarker(t, fixture)
@@ -80,7 +83,7 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 		restoreRF3ReadRelation(t, catalog, catalogLeader, catalogStates[catalogLeader], 1, row.Key, row.Value, true)
 	}
 	leader, states := data.waitLeader(t, []int{0, 1, 2}, 15*time.Second)
-	data.waitDocument(t, leader, states[leader], "restored-row", 5*time.Second)
+	data.waitDocumentValue(t, leader, states[leader], "restored-row", string(restoreRF3Document("restored-row")), 5*time.Second)
 	restoredIndexKey, restoredLocator := restoreRF3IndexEntry(t, "restored-email", "restored-row")
 	restoreRF3ReadRelation(t, data, leader, states[leader], 2, restoredIndexKey, restoredLocator, true)
 	command := data.command(states[leader], 0, 1, sha256.Sum256([]byte("restored-data-session")), nil)
@@ -94,7 +97,7 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 		t.Fatalf("restored data session: %+v %v", completion, err)
 	}
 	states[leader] = data.probe(t, leader)
-	command = data.command(states[leader], completion.ClientEpoch, 2, sha256.Sum256([]byte("acknowledged-after-restore")), []replication.Mutation{{Kind: replication.MutationPut, Key: rf3FaultKey(t, "acknowledged-after-restore"), Value: []byte("{\"id\":\"acknowledged-after-restore\"}")}})
+	command = data.command(states[leader], completion.ClientEpoch, 2, sha256.Sum256([]byte("acknowledged-after-restore")), []replication.Mutation{{Kind: replication.MutationPut, Key: rf3FaultKey(t, "acknowledged-after-restore"), Value: restoreRF3Document("acknowledged-after-restore")}})
 	command.Distribution, command.Shard = "items", "items-0"
 	newIndexKey, newLocator := restoreRF3IndexEntry(t, "new-email", "acknowledged-after-restore")
 	command.Batches = append(command.Batches, replication.RelationMutationBatch{Relation: 2, Mutations: []replication.Mutation{{
@@ -118,8 +121,8 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 	failoverStarted := time.Now()
 	data.kill(t, leader)
 	newLeader, liveStates := data.waitLeader(t, rf3FaultOtherMembers(leader), 15*time.Second)
-	data.waitDocument(t, newLeader, liveStates[newLeader], "restored-row", 5*time.Second)
-	data.waitDocument(t, newLeader, liveStates[newLeader], "acknowledged-after-restore", 5*time.Second)
+	data.waitDocumentValue(t, newLeader, liveStates[newLeader], "restored-row", string(restoreRF3Document("restored-row")), 5*time.Second)
+	data.waitDocumentValue(t, newLeader, liveStates[newLeader], "acknowledged-after-restore", string(restoreRF3Document("acknowledged-after-restore")), 5*time.Second)
 	restoreRF3ReadRelation(t, data, newLeader, liveStates[newLeader], 2, newIndexKey, newLocator, true)
 	restoreRF3ReadRelation(t, data, newLeader, liveStates[newLeader], 2, restoredIndexKey, restoredLocator, true)
 	failoverLatency := time.Since(failoverStarted)
@@ -132,7 +135,7 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 	}
 	data.waitCaughtUp(t, leader, settled.Outcome.AppliedIndex, 10*time.Second)
 	newLeader, liveStates = data.waitLeader(t, []int{0, 1, 2}, 15*time.Second)
-	data.waitDocument(t, newLeader, liveStates[newLeader], "acknowledged-after-restore", 5*time.Second)
+	data.waitDocumentValue(t, newLeader, liveStates[newLeader], "acknowledged-after-restore", string(restoreRF3Document("acknowledged-after-restore")), 5*time.Second)
 	restoreRF3ReadRelation(t, data, newLeader, liveStates[newLeader], 2, newIndexKey, newLocator, true)
 	restoreRF3ReadRelation(t, data, newLeader, liveStates[newLeader], 2, restoredIndexKey, restoredLocator, true)
 	rssFinal, walFinal := restoreRF3Resources(t, fixtures)
@@ -143,7 +146,7 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 	if rssFinal > 1536<<20 || rssFinal > rssBaseline+256<<20 || walFinal > 1536<<20 || walFinal > walBaseline+64<<20 || storageFinal > 2<<30 || storageFinal > storageBaseline+128<<20 {
 		t.Fatalf("space bound: rss=%d/%d wal=%d/%d storage=%d/%d", rssBaseline, rssFinal, walBaseline, walFinal, storageBaseline, storageFinal)
 	}
-	t.Logf("restored external RF3: shard_processes=6 certified_groups=2 certified_artifact=true fresh_roots=true marker_removal_refused=true closed_before_catalog=true activation_cli=true source_catalog_discarded=true fresh_catalog=true catalog_witness=replicated_readindex catalog_observations=2 restored_read=true restored_global_index=true acknowledged_write_survived=true leader_sigkill=true restart_closed=true regrant=true total=%s write=%s failover=%s rss_bytes=%d rss_growth=%d storage_growth=%d wal_growth=%d", time.Since(started), writeLatency, failoverLatency, rssFinal, max(int64(rssFinal)-int64(rssBaseline), 0), max(storageFinal-storageBaseline, 0), max(walFinal-walBaseline, 0))
+	t.Logf("restored external RF3: shard_processes=6 certified_groups=2 certified_artifact=true fresh_roots=true marker_removal_refused=true closed_before_catalog=true activation_cli=true source_catalog_discarded=true fresh_catalog=true catalog_witness=replicated_readindex catalog_observations=2 restored_read=true restored_global_index=true inconsistent_index_refused=true acknowledged_write_survived=true leader_sigkill=true restart_closed=true regrant=true total=%s write=%s failover=%s rss_bytes=%d rss_growth=%d storage_growth=%d wal_growth=%d", time.Since(started), writeLatency, failoverLatency, rssFinal, max(int64(rssFinal)-int64(rssBaseline), 0), max(storageFinal-storageBaseline, 0), max(walFinal-walBaseline, 0))
 }
 
 type restoreRF3Installer struct {
@@ -238,7 +241,7 @@ type restoreRF3GlobalIndex struct {
 	BucketBits    uint8  `json:"bucket_bits"`
 }
 
-func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.RestoreActivationOptions, *gateway.Snapshot) {
+func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.RestoreActivationOptions, gateway.RestoreActivationOptions, *gateway.Snapshot) {
 	t.Helper()
 	root := restoreRF3PrivateProcessRoot(t)
 	fixtures := [2]*rf3FaultFixture{}
@@ -316,36 +319,44 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 	cuts := make([]clusterbackup.GroupCut, 2)
 	fences := make([]raftservice.CommandFence, 2)
 	logicalSchemas := make([]replication.Digest, 2)
-	for ordinal := range schemas {
-		artifacts[ordinal], manifests[ordinal], fences[ordinal], logicalSchemas[ordinal] = restoreRF3SourceArtifact(t, root, ordinal, schemas[ordinal])
-		cuts[ordinal], err = clusterbackup.GroupCutFromVerifiedArtifact(1, manifests[ordinal], sha256.Sum256(artifacts[ordinal]), uint64(len(artifacts[ordinal])))
+	limits := clusterbackup.RepositoryLimits{MaxBackups: 1, MaxArtifacts: 2, MaxArtifactBytes: 16 << 20, MaxDiskBytes: 64 << 20}
+	// stage certifies one source backup and builds its verified staging root.
+	// The inconsistent backup restores a base row without the indexed field
+	// beside an index entry claiming it; the global-index audit must refuse it.
+	stage := func(label string, consistent bool) (clusterbackup.Certificate, clusterbackup.RestoreStagingPermit, *clusterbackup.RestoreStagingRoot) {
+		for ordinal := range schemas {
+			artifacts[ordinal], manifests[ordinal], fences[ordinal], logicalSchemas[ordinal] = restoreRF3SourceArtifact(t, root, label, ordinal, schemas[ordinal], consistent)
+			cuts[ordinal], err = clusterbackup.GroupCutFromVerifiedArtifact(1, manifests[ordinal], sha256.Sum256(artifacts[ordinal]), uint64(len(artifacts[ordinal])))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		certificate, err := clusterbackup.Certify(sha256.Sum256([]byte(label+"restore-process-backup")), clusterbackup.CatalogCut{Generation: 1, Digest: sha256.Sum256([]byte("source-catalog")), PolicyGeneration: 5, Groups: []raftmember.GroupKey{cuts[0].Group, cuts[1].Group}}, cuts)
 		if err != nil {
 			t.Fatal(err)
 		}
+		repository, err := clusterbackup.OpenBackupRepository(filepath.Join(root, label+"backup"), limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repository.Close()
+		inputs := []clusterbackup.ArtifactInput{{Reader: bytes.NewReader(artifacts[0])}, {Reader: bytes.NewReader(artifacts[1])}}
+		if err = repository.Publish(certificate, inputs...); err != nil {
+			t.Fatal(err)
+		}
+		permit, err := clusterbackup.VerifyRestoreArtifacts(t.Context(), certificate, sha256.Sum256([]byte(label+"restore-process-operation")), fixtures[0].group.ClusterID, fixtures[0].group.ClusterIncarnation, clusterbackup.RestoreVerifyOptions{Source: repository, MaxArtifactBytes: 16 << 20, MaxTotalBytes: 32 << 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		staging, err := clusterbackup.BuildRestoreStagingRoot(t.Context(), filepath.Join(root, label+"verified"), limits, certificate, permit, repository)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = staging.Close() })
+		return certificate, permit, staging
 	}
-	certificate, err := clusterbackup.Certify(sha256.Sum256([]byte("restore-process-backup")), clusterbackup.CatalogCut{Generation: 1, Digest: sha256.Sum256([]byte("source-catalog")), PolicyGeneration: 5, Groups: []raftmember.GroupKey{cuts[0].Group, cuts[1].Group}}, cuts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	limits := clusterbackup.RepositoryLimits{MaxBackups: 1, MaxArtifacts: 2, MaxArtifactBytes: 16 << 20, MaxDiskBytes: 64 << 20}
-	repository, err := clusterbackup.OpenBackupRepository(filepath.Join(root, "backup"), limits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer repository.Close()
-	inputs := []clusterbackup.ArtifactInput{{Reader: bytes.NewReader(artifacts[0])}, {Reader: bytes.NewReader(artifacts[1])}}
-	if err = repository.Publish(certificate, inputs...); err != nil {
-		t.Fatal(err)
-	}
-	permit, err := clusterbackup.VerifyRestoreArtifacts(t.Context(), certificate, sha256.Sum256([]byte("restore-process-operation")), fixtures[0].group.ClusterID, fixtures[0].group.ClusterIncarnation, clusterbackup.RestoreVerifyOptions{Source: repository, MaxArtifactBytes: 16 << 20, MaxTotalBytes: 32 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	staging, err := clusterbackup.BuildRestoreStagingRoot(t.Context(), filepath.Join(root, "verified"), limits, certificate, permit, repository)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = staging.Close() })
+	refusedCertificate, refusedPermit, refusedStaging := stage("inconsistent-", false)
+	certificate, permit, staging := stage("", true)
 	targets := make([]clusterrestore.TargetGroup, 2)
 	for ordinal, fixture := range fixtures {
 		targets[ordinal].Group = fixture.group
@@ -374,6 +385,10 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 		t.Fatal(err)
 	}
 	operation, err := clusterrestore.NewOperation(permit, certificate, 0, 5, sha256.Sum256([]byte("restore-process-grammar")), sha256.Sum256(policyRaw), sha256.Sum256(templateRaw), targets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refusedOperation, err := clusterrestore.NewOperation(refusedPermit, refusedCertificate, 0, 5, sha256.Sum256([]byte("restore-process-grammar")), sha256.Sum256(policyRaw), sha256.Sum256(templateRaw), targets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +489,43 @@ func newRestoredRF3ProcessFixture(t *testing.T) ([2]*rf3FaultFixture, gateway.Re
 			t.Fatalf("restored RF3 probe command is invalid: %+v", fixture.probeCommand)
 		}
 	}
-	return fixtures, gateway.RestoreActivationOptions{Root: activationRoot, Staging: staging, Operation: operation, Installer: installer, Catalog: catalog, Gate: gate, Operator: serviceauthz.Authority{Node: operatorNode, Generation: 5}}, snapshot
+	return fixtures, gateway.RestoreActivationOptions{Root: activationRoot, Staging: staging, Operation: operation, Installer: installer, Catalog: catalog, Gate: gate, Operator: serviceauthz.Authority{Node: operatorNode, Generation: 5}},
+		gateway.RestoreActivationOptions{Root: filepath.Join(root, "inconsistent-activation"), Staging: refusedStaging, Operation: refusedOperation, Installer: installer},
+		snapshot
+}
+
+// restoreRF3RejectInconsistentIndex runs the shipped activation CLI over a
+// certified backup whose global-index relation disagrees with its base
+// relation. The audit must refuse it before any activation or root effect.
+func restoreRF3RejectInconsistentIndex(t *testing.T, binary, manifest string, refused gateway.RestoreActivationOptions, targetRoot string) {
+	t.Helper()
+	before, err := os.ReadDir(targetRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "restore-activate", "-manifest", manifest)
+	stdout, stderr := &rf3CommandDiagnostic{maximum: 4096}, &rf3CommandDiagnostic{maximum: rf3CommandDiagnosticBytes}
+	command.Stdout, command.Stderr = stdout, stderr
+	err = command.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || stdout.String() != "" ||
+		!strings.Contains(stderr.String(), gateway.ErrRestoreGlobalIndex.Error()) ||
+		!strings.Contains(stderr.String(), `relation "email_claims"`) ||
+		!strings.Contains(stderr.String(), "restored-row") {
+		t.Fatalf("inconsistent global index was not refused by name: err=%v stdout=%q stderr=%s", err, stdout.String(), stderr.String())
+	}
+	after, err := os.ReadDir(targetRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("refused restore touched target roots: before=%d after=%d", len(before), len(after))
+	}
+	if entries, err := os.ReadDir(refused.Root); err != nil || len(entries) != 0 {
+		t.Fatalf("refused restore wrote activation state: entries=%d err=%v", len(entries), err)
+	}
 }
 func restoreRF3TargetIdentity(fixture *rf3FaultFixture, ordinal, member int, schema restoreRF3Schema) raftstore.Identity {
 	identity := rf3CommandStoreIdentity(uint64(member + 1))
@@ -483,9 +534,9 @@ func restoreRF3TargetIdentity(fixture *rf3FaultFixture, ordinal, member int, sch
 	identity.StoreID[0] += byte(ordinal * 16)
 	return identity
 }
-func restoreRF3SourceArtifact(t *testing.T, root string, ordinal int, schema restoreRF3Schema) ([]byte, replicatedstate.SnapshotArtifactManifest, raftservice.CommandFence, replication.Digest) {
+func restoreRF3SourceArtifact(t *testing.T, root, label string, ordinal int, schema restoreRF3Schema, consistent bool) ([]byte, replicatedstate.SnapshotArtifactManifest, raftservice.CommandFence, replication.Digest) {
 	t.Helper()
-	if err := os.Mkdir(filepath.Join(root, fmt.Sprintf("source-%d", ordinal)), 0o700); err != nil {
+	if err := os.Mkdir(filepath.Join(root, fmt.Sprintf("%ssource-%d", label, ordinal)), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	identity := rf3CommandStoreIdentity(1)
@@ -497,7 +548,7 @@ func restoreRF3SourceArtifact(t *testing.T, root string, ordinal int, schema res
 	copy(key.Material[:], []byte("0123456789abcdef0123456789abcdef"))
 	bootstrap := rf3testfixture.InitialBootstrap([]uint64{1})
 	bootstrap.TopologyRecoveryEpoch = 1
-	prepared, err := rf3testfixture.PrepareMember(rf3testfixture.MemberOptions{Root: filepath.Join(root, fmt.Sprintf("source-%d", ordinal)),
+	prepared, err := rf3testfixture.PrepareMember(rf3testfixture.MemberOptions{Root: filepath.Join(root, fmt.Sprintf("%ssource-%d", label, ordinal)),
 		Table: schema.BaseTable, CreateTable: schema.DDL[0], SchemaStatements: schema.DDL[1:], GlobalIndexes: restoreRF3GlobalRelations(schema),
 		Identity: identity, Key: key, WAL: raftstore.Options{MaxFileBytes: 256 << 20, MaxRecordBytes: raftstore.DefaultMaxRecordBytes,
 			MaxRecords: 4096, MaxEntries: 16384, MaxLiveBytes: raftstore.DefaultMaxLiveBytes}, Bootstrap: bootstrap,
@@ -556,8 +607,12 @@ func restoreRF3SourceArtifact(t *testing.T, root string, ordinal int, schema res
 			}}}}
 		} else {
 			indexKey, locator := restoreRF3IndexEntry(t, "restored-email", "restored-row")
+			document := restoreRF3Document("restored-row")
+			if !consistent {
+				document = []byte(`{"id":"restored-row"}`)
+			}
 			cmd.Batches = []replication.RelationMutationBatch{
-				{Relation: 1, Mutations: []replication.Mutation{{Kind: replication.MutationPut, Key: rf3FaultKey(t, "restored-row"), Value: []byte("{\"id\":\"restored-row\"}")}}},
+				{Relation: 1, Mutations: []replication.Mutation{{Kind: replication.MutationPut, Key: rf3FaultKey(t, "restored-row"), Value: document}}},
 				{Relation: 2, Mutations: []replication.Mutation{{Kind: replication.MutationPutAbsentOrEqual, Key: indexKey, Value: locator}}}}
 		}
 		encoded, err = replication.AppendCommand(nil, cmd)
@@ -673,6 +728,7 @@ func restoreRF3TargetSnapshot(t *testing.T, fixtures [2]*rf3FaultFixture, target
 	endpoints := make(map[distribution.EndpointID]string)
 	descriptors := make([]gateway.ReplicatedShardDescriptor, 0, 2)
 	profiles := make([]gateway.ReplicatedTableProfile, 0, 2)
+	var indexes []gateway.IndexDescriptor
 	for ordinal, fixture := range fixtures {
 		schema := schemas[ordinal]
 		distributionName, shard := distribution.DistributionName(schema.Distribution), distribution.ShardID(schema.Shard)
@@ -691,6 +747,9 @@ func restoreRF3TargetSnapshot(t *testing.T, fixtures [2]*rf3FaultFixture, target
 		}
 		config.Distributions = append(config.Distributions, distribution.DistributionSpec{Name: distributionName, Arity: 1, MapperVersion: distribution.NativeMapperVersion})
 		config.Placements = append(config.Placements, distribution.TablePlacement{Table: schema.BaseTable, Distribution: distributionName, Columns: []string{"/id"}})
+		for _, global := range schema.GlobalIndexes {
+			config.Placements = append(config.Placements, distribution.TablePlacement{Table: global.Table, Distribution: distributionName, Columns: []string{"/email"}})
+		}
 		config.Manifests = append(config.Manifests, manifest)
 		descriptors = append(descriptors, gateway.ReplicatedShardDescriptor{Distribution: distributionName, Shard: shard, Group: fixture.group, AllocationGeneration: 23, Command: fences[ordinal], LogicalSchemaDigest: logicalSchemas[ordinal],
 			RangeIdentity: sha256.Sum256(append([]byte("restored/full-keyspace/"), fixture.group.GroupID[:]...)), LineageDigest: sha256.Sum256(append([]byte("restored/fresh-lineage/"), fixture.group.GroupID[:]...)), ForwardingRuleDigest: sha256.Sum256(append([]byte("restored/no-forwarding/"), fixture.group.GroupID[:]...)), Replicas: replicas})
@@ -698,8 +757,17 @@ func restoreRF3TargetSnapshot(t *testing.T, fixtures [2]*rf3FaultFixture, target
 			descriptors[ordinal].RequestLedgerRanges = []gateway.DurableRequestLedgerRangeDescriptor{{Identity: sha256.Sum256(append([]byte("restored/request-ledger/"), fixture.group.GroupID[:]...))}}
 		}
 		profiles = append(profiles, gateway.ReplicatedTableProfile{Table: schema.BaseTable, Relation: 1, PrimaryKey: "/id", SchemaGeneration: 13, LogicalSchemaDigest: logicalSchemas[ordinal], MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20})
+		for _, global := range schema.GlobalIndexes {
+			profiles = append(profiles, gateway.ReplicatedTableProfile{Table: global.Table, Relation: replication.RelationID(global.Relation), PrimaryKey: "/email", SchemaGeneration: 13, LogicalSchemaDigest: logicalSchemas[ordinal], MaxKeyBytes: 256, MaxDocumentBytes: 4 << 20})
+			flags := gateway.IndexGlobal | gateway.IndexOrdered
+			if global.Unique {
+				flags |= gateway.IndexUnique
+			}
+			indexes = append(indexes, gateway.IndexDescriptor{IndexID: global.IndexID, Incarnation: global.Incarnation, Table: schema.BaseTable, Name: "by_email_global",
+				Relation: global.Table, Paths: []string{"/email"}, LocatorPaths: []string{"/id"}, PrimaryPath: "/id", Flags: flags, Lifecycle: gateway.IndexReady})
+		}
 	}
-	snapshot, err := gateway.NewSnapshotWithReplicatedTableMetadata(config, endpoints, 1, nil, nil, descriptors, profiles)
+	snapshot, err := gateway.NewSnapshotWithReplicatedTableMetadata(config, endpoints, 1, indexes, nil, descriptors, profiles)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,17 +841,17 @@ func restoreRF3GatewayBinary(t *testing.T, root string) string {
 	}
 	return binary
 }
-func restoreRF3WriteCLIManifest(t *testing.T, fixtures [2]*rf3FaultFixture, options gateway.RestoreActivationOptions, snapshot *gateway.Snapshot) string {
+func restoreRF3WriteCLIManifest(t *testing.T, fixtures [2]*rf3FaultFixture, options gateway.RestoreActivationOptions, snapshot *gateway.Snapshot, label string) string {
 	t.Helper()
 	root := fixtures[0].root
 	installer := options.Installer.(*restoreRF3Installer)
 	manifest := restoreRF3CLIManifest{
-		Format: 1, Operation: filepath.Join(root, "operation.bin"), SchemaSet: filepath.Join(root, "schema-set.vibejson"),
-		StagingRoot: filepath.Join(root, "verified"), ActivationRoot: options.Root, TargetCatalog: filepath.Join(root, "target-catalog.vibejson"), Policy: filepath.Join(root, "policy.vibejson"),
+		Format: 1, Operation: filepath.Join(root, label+"operation.bin"), SchemaSet: filepath.Join(root, label+"schema-set.vibejson"),
+		StagingRoot: filepath.Join(root, label+"verified"), ActivationRoot: options.Root, TargetCatalog: filepath.Join(root, label+"target-catalog.vibejson"), Policy: filepath.Join(root, "policy.vibejson"),
 		TLS:        restoreRF3CLITLS{fixtures[0].credentials[3].Certificate, fixtures[0].credentials[3].Key, fixtures[0].roots, rf3testfixture.ProcessIdentityOID},
 		Repository: restoreRF3CLIRepository{2, 16 << 20, 64 << 20}, TimeoutMS: 30000, AttemptTimeoutMS: 2000, SessionLeaseMS: 60000, Attempts: 8, MaxConnections: 12}
 	for i := range manifest.Sessions {
-		manifest.Sessions[i] = restoreRF3CLISession{fmt.Sprintf("%032x", i+0xc1), fmt.Sprintf("%016x", i+0xd1), filepath.Join(root, fmt.Sprintf("cli-session-%d.journal", i))}
+		manifest.Sessions[i] = restoreRF3CLISession{fmt.Sprintf("%032x", i+0xc1), fmt.Sprintf("%016x", i+0xd1), filepath.Join(root, fmt.Sprintf("%scli-session-%d.journal", label, i))}
 	}
 	for ordinal, fixture := range fixtures {
 		manifest.Groups = append(manifest.Groups, restoreRF3CLIGroup{uint32(ordinal), installer.root, fixture.controlAddresses})
@@ -804,7 +872,7 @@ func restoreRF3WriteCLIManifest(t *testing.T, fixtures [2]*rf3FaultFixture, opti
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(root, "restore-activate.vibejson")
+	path := filepath.Join(root, label+"restore-activate.vibejson")
 	if err = os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -873,7 +941,7 @@ func restoreRF3WaitDocumentCurrentLeader(
 	}
 	deadline := time.Now().Add(timeout)
 	key := rf3FaultKey(t, id)
-	want := []byte(fmt.Sprintf(`{"id":%q}`, id))
+	want := restoreRF3Document(id)
 	for time.Now().Before(deadline) {
 		if state, ok := states[leader]; ok {
 			request := restoreRF3PointReadRequest(state,
@@ -980,4 +1048,12 @@ func restoreRF3Resources(t *testing.T, fixtures [2]*rf3FaultFixture) (uint64, in
 		wal += rf3FaultWALAllocatedBytes(t, fixture.walPaths)
 	}
 	return rss, wal
+}
+
+// restoreRF3Document is the restored base row for id. Its email is the
+// globally indexed field, so every row written by this gate agrees with the
+// email_claims entry written beside it.
+func restoreRF3Document(id string) []byte {
+	email := map[string]string{"restored-row": "restored-email", "acknowledged-after-restore": "new-email"}[id]
+	return fmt.Appendf(nil, `{"email":%q,"id":%q}`, email, id)
 }

@@ -35,7 +35,18 @@ requires only the `backup` capability.
 2. Each target root builds non-serving with fresh cluster, group, member, node,
    store, and incarnation IDs; catalog import installs only fresh genesis/head/
    policy rows.
-3. Restored replicas start **closed**. `restore-activate` writes an activation
+3. Restore copies user relation rows verbatim, global-index relations
+   included, so before any root is built `restore-activate` audits derived
+   state: for every ready global index of the sealed target catalog it streams
+   all artifacts, derives each base row's entry key and locator with the
+   gateway's own index program, and compares that multiset with the stored
+   entries through a fixed 1024-bucket additive SHA-256 digest per index.
+   Disagreeing buckets are rescanned, retaining at most 4096 rows per side, to
+   name up to 16 keys. Activation requires the resulting proof
+   (`gateway.RestoreIndexAudit`). An artifact carrying a global-index relation
+   no ready catalog index describes is refused. Local exact indexes are rebuilt
+   by the ordinary durable writes that materialize restored rows.
+4. Restored replicas start **closed**. `restore-activate` writes an activation
    witness through the target catalog RF3 group, confirms it via a separate
    `ReadIndex` read, and installs process-local serving grants (a restarted
    replica re-observes before serving).
@@ -44,11 +55,13 @@ requires only the `backup` capability.
 
 - Per-group cuts only (no cluster-wide MVCC snapshot, RPO, or RTO).
 - Cross-build restore and schema migration during restore are unsupported.
+- A restore target catalog may declare only ready global indexes; a backup
+  taken while an index was building cannot be restored with that index.
 - Every export pays 2× logical scan reads; no mandatory CI gate yet combines
   live backup with foreground load and leader loss.
 
 ## Source map
 
 - Backup: [internal/clusterbackup/certificate.go](../../internal/clusterbackup/certificate.go), [repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go)
-- Restore: [internal/clusterrestore/operation.go](../../internal/clusterrestore/operation.go), [serving_grant.go](../../internal/clusterrestore/serving_grant.go), [internal/restoreservice/installer.go](../../internal/restoreservice/installer.go)
+- Restore: [gateway/restore_index_audit.go](../../gateway/restore_index_audit.go), [internal/clusterrestore/operation.go](../../internal/clusterrestore/operation.go), [serving_grant.go](../../internal/clusterrestore/serving_grant.go), [internal/restoreservice/installer.go](../../internal/restoreservice/installer.go)
 - CI gate: [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml)

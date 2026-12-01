@@ -70,6 +70,17 @@ set via `internal/clusterrestore`, then run:
    vibedb-gateway restore-activate -manifest /abs/private/restore-activation.vibejson
    ```
 
+Before any root or catalog effect, `restore-activate` audits every global index
+the sealed target catalog declares against the certified artifacts: the stored
+index entries must equal exactly the entries the base rows imply, across all
+groups. A disagreement (a base row without its entry, an orphan entry, a stale
+locator, a foreign fence marker) or a global-index relation the catalog does
+not declare as a ready index refuses activation with
+`gateway: restored global index disagrees with its base relation`, naming the
+index, its relation, its base table, and up to 16 keys. The audit reads every
+artifact once more (twice when it must name keys). Local exact indexes are not
+copied: restore rebuilds them from the restored rows.
+
 Activation writes one activation witness into the target catalog RF3 group,
 confirms it via a separate `ReadIndex` read, and installs process-local serving
 grants (a restarted replica re-observes before serving). On interruption, rerun
