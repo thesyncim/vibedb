@@ -470,7 +470,21 @@ func TestTransactionCheckReplayIsDeterministicAcrossReopen(t *testing.T) {
 	leftMachine, rightMachine := left.machine, right.machine
 	for index := range leftSteps {
 		if index == 1 {
+			// Cut a snapshot artifact while the check intents are held, then
+			// reopen from the checkpoint and continue on the reopened replica.
+			snapshot, err := rightMachine.Snapshot()
+			if err != nil {
+				t.Fatalf("snapshot with check intents held: %v", err)
+			}
+			if err := snapshot.Close(); err != nil {
+				t.Fatal(err)
+			}
 			rightMachine = reopenRelationBundleFixture(t, right.relationBundleFixture)
+			if uint64(len(rightMachine.transactionIntents)) != rightMachine.state.TransactionIntentRows ||
+				rightMachine.state.TransactionIntentRows != 3 {
+				t.Fatalf("reopen lost check intents: %d rows, state %+v",
+					len(rightMachine.transactionIntents), rightMachine.state)
+			}
 		}
 		leftCode, leftResult, leftErr := applyTransactionCommandCode(t, leftMachine, uint64(4+index), leftSteps[index])
 		rightCode, rightResult, rightErr := applyTransactionCommandCode(t, rightMachine, uint64(4+index), rightSteps[index])
@@ -480,6 +494,46 @@ func TestTransactionCheckReplayIsDeterministicAcrossReopen(t *testing.T) {
 		}
 		if !reflect.DeepEqual(leftMachine.state, rightMachine.state) {
 			t.Fatalf("step %d state diverged:\nleft=%+v\nright=%+v", index, leftMachine.state, rightMachine.state)
+		}
+	}
+}
+
+// TestCheckKindsOnGlobalIndexRelation applies both checks to a global-index
+// relation: passing checks change nothing, failing ones are the conflict.
+func TestCheckKindsOnGlobalIndexRelation(t *testing.T) {
+	fixture := newRelationBundleFixture(t, true)
+	key, absent := []byte{0x91, 0x02, 'g'}, []byte{0x91, 0x02, 'h'}
+	seed := fixture.command(t, 1, replication.RelationMutationBatch{Relation: 2, Mutations: []replication.Mutation{{
+		Kind: replication.MutationPutAbsentOrEqual, Key: key, Value: []byte(`["global-check"]`),
+	}}})
+	if _, err := fixture.machine.ApplyNormal(normalMeta(3), seed); err != nil {
+		t.Fatal(err)
+	}
+	if code := bundleCompletionResult(t, fixture.machine, seed); code != ResultApplied {
+		t.Fatalf("seed global row result=%d", code)
+	}
+	raw, found, err := fixture.global.Collection.AppendRaw(nil, key)
+	if err != nil || !found {
+		t.Fatalf("seeded global row found=%v err=%v", found, err)
+	}
+	for index, test := range []struct {
+		mutations []replication.Mutation
+		want      uint32
+	}{
+		{[]replication.Mutation{checkDigestEqual(key, raw), checkAbsent(absent)}, ResultApplied},
+		{[]replication.Mutation{checkAbsent(key)}, ResultIndexConflict},
+		{[]replication.Mutation{checkDigestEqual(absent, raw)}, ResultIndexConflict},
+	} {
+		chain := fixture.machine.state.DataChainDigest
+		command := fixture.command(t, uint64(index+2), replication.RelationMutationBatch{Relation: 2, Mutations: test.mutations})
+		if _, err := fixture.machine.ApplyNormal(normalMeta(uint64(4+index)), command); err != nil {
+			t.Fatal(err)
+		}
+		if code := bundleCompletionResult(t, fixture.machine, command); code != test.want {
+			t.Fatalf("global check %d result=%d, want %d", index, code, test.want)
+		}
+		if fixture.machine.state.DataChainDigest != chain {
+			t.Fatalf("global check %d changed the data chain", index)
 		}
 	}
 }

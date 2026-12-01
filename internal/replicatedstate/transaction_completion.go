@@ -18,7 +18,8 @@ const (
 	ResultFormatTransaction uint16 = resultformat.Transaction
 	// ResultTransactionConflict is a transaction-control CAS loss. It is
 	// intentionally distinct from ResultIndexConflict, which is a user-data
-	// mutation precondition failure.
+	// mutation precondition failure and, for a fused prepare, also the
+	// rejected vote cast on meeting another transaction's intent.
 	ResultTransactionConflict uint32 = 13
 
 	transactionCompletionResultBytes      = 24
