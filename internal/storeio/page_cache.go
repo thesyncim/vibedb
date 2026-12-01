@@ -22,7 +22,11 @@ var (
 	ErrPageCacheClosed = errors.New("vibedb: Store page cache is closed")
 	// ErrPageCachePinned reports that no clean, unpinned contiguous slot span
 	// can admit the requested extent. Releasing leases or fencing dirty pages
-	// can make a victim available without growing the cache.
+	// can make a victim available without growing the cache. A write
+	// transaction never returns it for dirty pages its committer can still
+	// release: that reservation settles the durability fence first (see
+	// WriteTransaction.reserveDirtyFrameBehindFence) and refuses only for what
+	// is left, naming the holders.
 	ErrPageCachePinned = errors.New("vibedb: no clean unpinned Store page-cache extent is available")
 	// ErrPageCacheReference reports a malformed or physically unordered page
 	// reference before any file I/O is attempted.
@@ -589,6 +593,46 @@ func (c *PageCache) reserveDirtyFrame(
 	page := c.extentBytes(index, ref.Length)
 	frame.lock.Unlock()
 	return index, page, nil
+}
+
+// dirtyReservationRefusal names what occupies the arena when a writer's
+// reservation finds no span after its durability fence settled. Every dirty
+// frame of an older published generation has been released by then, so the
+// remaining holders are the ones no commit can move: the transaction's own
+// staged pages, frames that stay dirty until a checkpoint, and leases. Free
+// bytes are reported beside them because an extent is placed inside a single
+// MaxPageSize zone: scattered free quanta do not add up to a span.
+func (c *PageCache) dirtyReservationRefusal(length uint32, generation uint64) error {
+	quantum := uint64(c.options.PageSize)
+	var own, unfenced, leased, free uint64
+	c.mu.Lock()
+	for index := range c.frames {
+		frame := &c.frames[index]
+		switch frame.state.Load() {
+		case pageCacheEmpty:
+			free += quantum
+		case pageCacheLoading, pageCacheReady, pageCacheExclusive:
+			reserved := uint64(frame.reservationSpan) * quantum
+			switch {
+			case frame.dirty == generation:
+				own += reserved
+			case frame.dirty != 0:
+				unfenced += reserved
+			case frame.pins.Load() != 0 ||
+				frame.flags.Load()&pageCacheFrameWritePinned != 0:
+				leased += reserved
+			}
+		}
+	}
+	capacity := uint64(len(c.frames)) * quantum
+	c.mu.Unlock()
+	return fmt.Errorf(
+		"%w: a %d-byte extent needs one contiguous run inside a %d-byte zone; "+
+			"of %d cache bytes, generation %d's own transaction holds %d dirty, "+
+			"frames awaiting a checkpoint hold %d, leases hold %d, and %d are free",
+		ErrPageCachePinned, length, c.options.MaxPageSize,
+		capacity, generation, own, unfenced, leased, free,
+	)
 }
 
 // sealDirtyFrame completes a writer-owned reservation without copying. The
