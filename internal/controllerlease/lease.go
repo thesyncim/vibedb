@@ -39,6 +39,9 @@ var (
 	ErrInvalidRecord = errors.New("controllerlease: invalid lease record")
 	// ErrStaleEpoch is returned when a fencing check rejects a stale epoch.
 	ErrStaleEpoch = errors.New("controllerlease: stale lease epoch")
+	// ErrRetired is returned by Step and Run once Retire has withdrawn the
+	// Elector from the election.
+	ErrRetired = errors.New("controllerlease: elector retired")
 )
 
 // LeaseRecord is the durable CAS state for one controller lease key.
@@ -239,6 +242,9 @@ type Status struct {
 	Epoch             uint64
 	Leader            bool
 	ExpiresAtUnixNano int64
+	// Retired reports that Retire withdrew this Elector from the election; it
+	// is no longer a candidate for the life of the process.
+	Retired bool
 }
 
 // Elector manages CAS-fenced leadership acquisition, renewal, deadline-bounded
@@ -252,6 +258,7 @@ type Elector struct {
 	opMu sync.Mutex
 
 	mu            sync.Mutex
+	retired       bool
 	holding       bool
 	record        LeaseRecord
 	localDeadline time.Time
@@ -274,7 +281,7 @@ func NewElector(store Store, cfg Config) (*Elector, error) {
 }
 
 func (e *Elector) localExpiredLocked(now time.Time) bool {
-	if !e.holding || e.record.IsExpired(now) {
+	if e.retired || !e.holding || e.record.IsExpired(now) {
 		return true
 	}
 	// When Clock is time.Now (production), localDeadline carries Go's monotonic
@@ -330,6 +337,7 @@ func (e *Elector) Status() Status {
 		Epoch:             e.record.Epoch,
 		Leader:            leader,
 		ExpiresAtUnixNano: e.record.ExpiresAtUnixNano,
+		Retired:           e.retired,
 	}
 }
 
@@ -341,6 +349,13 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		e.stepDown()
 		return false, 0, err
+	}
+	e.mu.Lock()
+	retired := e.retired
+	e.mu.Unlock()
+	if retired {
+		e.stepDown()
+		return false, 0, ErrRetired
 	}
 
 	now := e.cfg.Clock()
@@ -391,6 +406,13 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 		e.mu.Lock()
 		if e.holding && e.record == current {
 			e.record = next
+			if e.retired {
+				// Retire began while the renewal was in flight. Keep the
+				// committed record so Retire's release clears it.
+				e.mu.Unlock()
+				e.stepDown()
+				return false, 0, ErrRetired
+			}
 			e.localDeadline = localDeadline
 			epoch := next.Epoch
 			e.mu.Unlock()
@@ -436,6 +458,15 @@ func (e *Elector) Step(ctx context.Context) (bool, uint64, error) {
 	if next.IsExpired(after) || after.Sub(localDeadline) >= 0 {
 		return false, 0, nil
 	}
+	e.mu.Lock()
+	if e.retired {
+		// Retire began while the acquisition was in flight. Record what was
+		// committed, without holding it, so Retire's release clears it.
+		e.record = next
+		e.mu.Unlock()
+		return false, 0, ErrRetired
+	}
+	e.mu.Unlock()
 	e.becomeLeader(ctx, next, localDeadline)
 	return true, next.Epoch, nil
 }
@@ -528,6 +559,19 @@ func (e *Elector) Release(ctx context.Context) error {
 	return err
 }
 
+// Retire permanently withdraws this Elector from the election, for example
+// when its frontend begins draining. Lease and VerifyEpoch fail closed from
+// the moment Retire is called, even while a Step is still in flight; Retire
+// then waits for that Step, steps down, and releases the last committed record
+// as Release does. Every later Step returns ErrRetired without touching the
+// Store, so Run returns. Retire is idempotent and cannot be undone.
+func (e *Elector) Retire(ctx context.Context) error {
+	e.mu.Lock()
+	e.retired = true
+	e.mu.Unlock()
+	return e.Release(ctx)
+}
+
 // Run drives the election and renewal loop until ctx is cancelled. On exit it
 // steps down and attempts a best-effort graceful Release so standby frontends
 // fail over immediately.
@@ -539,9 +583,12 @@ func (e *Elector) Run(ctx context.Context) error {
 	}()
 
 	for {
-		leader, _, _ := e.Step(ctx)
+		leader, _, err := e.Step(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if errors.Is(err, ErrRetired) {
+			return err
 		}
 
 		wait := e.cfg.RetryInterval

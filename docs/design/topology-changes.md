@@ -49,7 +49,10 @@ stateDiagram-v2
   (`Prepared`), issues a continuation grant for existing sessions (`Enforcing`),
   then retires (`Retired`). By default `safe_to_stop` waits until clients
   disconnect; configuring `FrontendDrainGracePeriod` force-closes lingering
-  sessions after the grace window.
+  sessions after the grace window. Drain is one-way: it also retires the
+  frontend from the controller lease election, releasing a held lease so a
+  standby takes over at the next epoch, and the frontend never competes for
+  it again.
 
 ## Hot-shard splits
 

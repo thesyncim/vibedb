@@ -299,6 +299,14 @@ func writePrometheusControllerLeaseMetrics(buf *bytes.Buffer, st controllerlease
 	buf.WriteString("# HELP vibedb_controller_lease_epoch Monotonic CAS-fenced controller lease epoch observed by this frontend.\n")
 	buf.WriteString("# TYPE vibedb_controller_lease_epoch gauge\n")
 	fmt.Fprintf(buf, "vibedb_controller_lease_epoch{holder=%q} %d\n", st.Holder, st.Epoch)
+
+	buf.WriteString("# HELP vibedb_controller_lease_candidate Whether this gateway frontend still competes for the controller lease (0 once frontend drain retired it).\n")
+	buf.WriteString("# TYPE vibedb_controller_lease_candidate gauge\n")
+	candidateVal := 1
+	if st.Retired {
+		candidateVal = 0
+	}
+	fmt.Fprintf(buf, "vibedb_controller_lease_candidate{holder=%q} %d\n", st.Holder, candidateVal)
 }
 
 func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversion.NodeVersion, active clusterversion.Version) {
