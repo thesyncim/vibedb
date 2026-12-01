@@ -493,6 +493,9 @@ func TestCompactOnlineRetirementIntentFailures(t *testing.T) {
 			if !errors.Is(err, injected) {
 				t.Fatalf("step error = %v", err)
 			}
+			if strings.Contains(err.Error(), "not owned") {
+				t.Fatalf("a failure after the root published also aborted its transaction: %v", err)
+			}
 			if collection.PersistenceError() == nil {
 				t.Fatal("a failed retirement publication must leave a sticky failure")
 			}

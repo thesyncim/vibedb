@@ -456,9 +456,11 @@ func (c *Collection) publishOnlineMigrationRetirementLocked(
 	if err != nil {
 		return err
 	}
-	reserved := false
+	// Once the root is published the transaction is the committer's; a later
+	// durability or adopt error must not also try to abort it.
+	reserved, published := false, false
 	defer func() {
-		if err != nil {
+		if err != nil && !published {
 			if reserved {
 				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
 			}
@@ -523,7 +525,7 @@ func (c *Collection) publishOnlineMigrationRetirementLocked(
 		}
 		return err
 	}
-	reserved = false
+	reserved, published = false, true
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
