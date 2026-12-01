@@ -363,12 +363,19 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		kind = RecordSchema
 	}
 	digest := normalEntryDigest(meta, data)
+	if kind != RecordNormal && meta.Index == m.state.Applied && m.state.LastKind == RecordTransitionRefused {
+		kind = RecordTransitionRefused
+	}
 	replay, err := m.checkTransition(meta, kind, digest)
 	if err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
 	if replay {
-		if kind == RecordOwnership {
+		if kind == RecordTransitionRefused {
+			if m.state.TransitionRefusal.Digest != TransitionCommandDigest(data) {
+				return raftmodel.Publication{}, m.fail(ErrTransitionRefused)
+			}
+		} else if kind == RecordOwnership {
 			transition, openErr := OpenOwnershipTransition(data)
 			if openErr != nil || m.state.Binding.OwnershipEpoch != transition.ToOwnershipEpoch ||
 				m.state.Binding.RoutingVersion != transition.ToRoutingVersion ||
@@ -390,7 +397,10 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if openErr != nil {
 			return raftmodel.Publication{}, m.fail(openErr)
 		}
-		binding, transitionErr := m.ownershipTransitionBinding(transition)
+		binding, reason, transitionErr := m.ownershipTransitionOutcome(transition)
+		if reason != TransitionRefusedNone {
+			return m.refuseTransitionLocked(meta, digest, data, reason)
+		}
 		if transitionErr != nil {
 			return raftmodel.Publication{}, m.fail(transitionErr)
 		}
@@ -411,11 +421,10 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if openErr != nil {
 			return raftmodel.Publication{}, m.fail(openErr)
 		}
-		if transition.From != m.binding ||
-			transition.ExpectedReplicaSetVersion != m.state.ReplicaSetVersion ||
-			transition.FromManifest != m.manifestDigest ||
-			transition.FromApplyContract != m.applyContract || transition.FromPlacementDigest != m.state.RelationPlacementDigest {
-			return raftmodel.Publication{}, m.fail(ErrSchemaTransition)
+		if reason, transitionErr := m.schemaTransitionOutcome(transition); reason != TransitionRefusedNone {
+			return m.refuseTransitionLocked(meta, digest, data, reason)
+		} else if transitionErr != nil {
+			return raftmodel.Publication{}, m.fail(transitionErr)
 		}
 		next := m.nextState(meta, RecordSchema, digest)
 		next.Binding = schemaTransitionBinding(transition)
@@ -805,12 +814,11 @@ func (m *Machine) AdmitCommand(data []byte) error {
 		if err := m.checkUsable(); err != nil {
 			return err
 		}
-		if !m.initialized || m.state.Applied == math.MaxUint64-1 ||
-			transition.From != m.binding ||
-			transition.ExpectedReplicaSetVersion != m.state.ReplicaSetVersion ||
-			transition.FromManifest != m.manifestDigest ||
-			transition.FromApplyContract != m.applyContract || transition.FromPlacementDigest != m.state.RelationPlacementDigest {
+		if !m.initialized || m.state.Applied == math.MaxUint64-1 {
 			return ErrSchemaTransition
+		}
+		if _, err := m.schemaTransitionOutcome(transition); err != nil {
+			return err
 		}
 		meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
 		next := m.nextState(meta, RecordSchema, normalEntryDigest(meta, transition.Bytes()))
@@ -1077,6 +1085,7 @@ func (m *Machine) nextState(meta raftmodel.ApplyMeta, kind RecordKind, digest [3
 		FenceOriginDigest:          m.state.FenceOriginDigest, FenceApplied: m.state.FenceApplied,
 		HistoricalFenceCount: m.state.HistoricalFenceCount, HistoricalFenceSlots: m.state.HistoricalFenceSlots,
 		UnfencedSessionSlots: m.state.UnfencedSessionSlots,
+		TransitionRefusal:    m.state.TransitionRefusal,
 	}
 }
 

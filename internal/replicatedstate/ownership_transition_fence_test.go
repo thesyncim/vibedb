@@ -23,10 +23,18 @@ func TestOwnershipGenerationJumpRequiresDurableCaptureAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.machine.ApplyNormal(normalMeta(3), raw); !errors.Is(err, ErrOwnershipTransition) {
-		t.Fatalf("unwitnessed jump: %v", err)
+	if err := f.machine.AdmitCommand(raw); !errors.Is(err, ErrOwnershipTransition) {
+		t.Fatalf("unwitnessed jump admitted: %v", err)
 	}
-	if f.machine.state.Applied != 2 || f.machine.state.Binding != f.binding {
-		t.Fatal("unwitnessed jump published")
+	// A committed copy is refused deterministically: recorded, unpublished,
+	// and the replica keeps serving.
+	if _, err := f.machine.ApplyNormal(normalMeta(3), raw); err != nil {
+		t.Fatalf("unwitnessed jump at apply: %v", err)
+	}
+	if f.machine.state.Applied != 3 || f.machine.state.Binding != f.binding ||
+		f.machine.state.LastKind != RecordTransitionRefused ||
+		f.machine.state.TransitionRefusal.Reason != TransitionRefusedCaptureAuthority ||
+		f.machine.poisonError() != nil {
+		t.Fatalf("unwitnessed jump published: %+v", f.machine.state)
 	}
 }

@@ -187,6 +187,7 @@ func (host *Host) recordActivity(group *groupState) {
 	group.idleTicks = 0
 	if group.idleQuiescent {
 		group.idleQuiescent = false
+		group.idleAwaitHeartbeat = true
 		if host.quiescentGroups > 0 {
 			host.quiescentGroups--
 		}
@@ -333,6 +334,16 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 		// Simultaneously bound idleHeartbeatAge strictly below ElectionTick so
 		// a partitioned follower (or one that never heard from the leader)
 		// cannot falsely quiesce instead of running an election.
+		//
+		// A follower woken from quiescence must first hear a fresh leader
+		// keepalive. Its heartbeat age survives the wake, so with a small
+		// quiescence threshold the age can still be inside the window when
+		// idleTicks refills, and the follower would re-quiesce on the same
+		// silence before its election timer fires. If the leader is gone,
+		// nothing would wake it again.
+		if group.idleAwaitHeartbeat {
+			return
+		}
 		minHeartbeatAge := raftmodel.HeartbeatTick + followerQuiescenceMargin
 		maxHeartbeatAge := max(minHeartbeatAge, raftmodel.ElectionTick-2)
 		if group.idleHeartbeatAge < minHeartbeatAge || group.idleHeartbeatAge > maxHeartbeatAge {

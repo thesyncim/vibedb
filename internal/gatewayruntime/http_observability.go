@@ -44,6 +44,9 @@ type ObservabilitySource struct {
 	PGWire          func() pgwire.MetricsSnapshot
 	DurableRequests func() gateway.DurableRequestStallSnapshot
 	TxnRecovery     func() gateway.DurableRequestRecoverySnapshot
+	// NodeMetrics appends node-owned metric families (for example the Raft
+	// log archive of an embedding serve-node) in Prometheus text format.
+	NodeMetrics func(*bytes.Buffer)
 	// TLS lists the process's live renewable profiles. Scrapes read each
 	// published credential's expiry lock-free, so reloads need no update.
 	TLS []ObservedTLSProfile
@@ -137,6 +140,9 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 			writePrometheusResourceGuardMetrics(&buf, src.ResourceGuard())
 		}
 		writePrometheusProcessResourceMetrics(&buf)
+		if src.NodeMetrics != nil {
+			src.NodeMetrics(&buf)
+		}
 		if src.PGWire != nil {
 			writePrometheusPGWireMetrics(&buf, src.PGWire())
 		}
