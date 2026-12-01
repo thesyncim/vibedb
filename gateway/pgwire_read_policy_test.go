@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -631,7 +630,7 @@ func TestPostgreSQLReadPolicyRefusesUnservableFollower(t *testing.T) {
 	// would never consult the profile, so follower would be silently ignored.
 	executor, _ = newSQLRF3TestExecutor(t)
 	backend = &PostgreSQLBackend{Executor: executor, Authorize: backend.Authorize,
-		DistributedTxn: &distributedtxn.InteractiveCoordinator{}}
+		DistributedTxn: &InteractiveCommitter{}}
 	raw, err := backend.NewSession(t.Context(), pgwire.SessionIdentity{})
 	if err != nil {
 		t.Fatal(err)

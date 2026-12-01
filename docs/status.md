@@ -15,7 +15,7 @@ keep binaries, documentation, and data directories on the same build.
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, opt-in active-standby controller lease (`-controller-lease-dir`, in-process tests only) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions committed as one request-ledger write program (`READ COMMITTED` or validated `SERIALIZABLE`; `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, opt-in active-standby controller lease (`-controller-lease-dir`, in-process tests only) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
 | Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator binary; `internal/k8soperator` is a reconcile-function library tested only against fakes and imported by nothing |
 
 Generated ledgers link features directly to code and tests:
@@ -62,9 +62,13 @@ See [durability](durability.md) for per-platform sync barriers.
   non-unique indexes, `DROP`, and `TRUNCATE`; `DEFAULT`, `CHECK`, `UNIQUE`,
   foreign keys, `SERIAL`/identity/generated columns, sequences, unique indexes,
   and other `ALTER TABLE` actions are refused with `0A000`, and only virtual
-  `pg_catalog` tables and discovery shims exist. A transaction block commits
-  at most 64 written rows per table per shard group and `COPY FROM` at most 64
-  rows (`54000` past it). A standalone write the shard refuses for its data
+  `pg_catalog` tables and discovery shims exist. A transaction block holds at
+  most 64 distinct keys per table per shard group (written rows,
+  `SERIALIZABLE`-validated reads, and global-index entries) and `COPY FROM` at
+  most 64 rows (`54000` past either). Its isolation is `READ COMMITTED` or
+  `SERIALIZABLE` validated at commit (no snapshot, no phantom protection;
+  scans inside `SERIALIZABLE` are refused), and `REPEATABLE READ` is refused.
+  A standalone write the shard refuses for its data
   (duplicate key, `NOT NULL`, type), and a block whose `COMMIT` the shard
   refuses for `NOT NULL` or type, report `40001` rather than their own
   SQLSTATE ([PostgreSQL wire](api/pgwire.md)).
@@ -130,8 +134,7 @@ See [durability](durability.md) for per-platform sync barriers.
   slow live upload on a very busy ledger can be expired before it seals
   (nothing executes; the client gets a retryable expired error). A request
   naming a target that a completed split superseded stays stuck with its
-  intents held (exported as `vibedb_txn_recovery_stuck`); interactive
-  `BEGIN` transactions are not recovered; a split's seal does not demand a
+  intents held (exported as `vibedb_txn_recovery_stuck`); a split's seal does not demand a
   recovery pass and benefits only from background passes
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
@@ -148,9 +151,9 @@ See [durability](durability.md) for per-platform sync barriers.
 - **Multi-group read cuts & follower reads:** Multi-group scatter-gather reads
   carry one HLC timestamp (`hlc.ReadCut`) to every target, but each group
   serves its own current state, so outside a transaction the result is
-  independent per-group cuts. Interactive
-  multi-shard transactions (`internal/distributedtxn`) provide HLC global MVCC
-  with 2PC recovery. `SET vibedb.read_policy = 'follower'` serves read-only
+  independent per-group cuts. Interactive transactions
+  (`BEGIN`…`COMMIT`) read each statement's latest committed rows and are no
+  snapshot either. `SET vibedb.read_policy = 'follower'` serves read-only
   statements outside transactions from a follower, linearizably and without a
   clock assumption (leader barrier plus applied floor;
   [reads](design/reads-and-time.md#linearizable-follower-reads)); it costs one

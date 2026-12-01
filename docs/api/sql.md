@@ -115,8 +115,10 @@ RF3 SQL via the gateway runs a standalone write as one durable statement
 `ORDER BY`/`LIMIT`, nested targets, or PK moves); `RETURNING` and
 `BEGIN`…`COMMIT` blocks follow [PostgreSQL wire](pgwire.md). Computed top-level `UPDATE` assignments and non-PK
 mutations evaluate against a committed preimage with old-length + SHA-256 CAS
-fencing for idempotent replay. Interactive multi-shard transactions with HLC
-global MVCC live in `internal/distributedtxn`. See
+fencing for idempotent replay. `BEGIN`…`COMMIT` on the cluster's PostgreSQL
+endpoint is an interactive transaction committed as one request-ledger write
+program, `READ COMMITTED` or validated-at-commit `SERIALIZABLE`
+([interactive transactions](../design/distributed-transactions.md#interactive-transactions)). See
 [SQL reference](../reference/sql.md#update-delete-and-merge).
 
 ## Limitations

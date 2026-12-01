@@ -56,6 +56,13 @@ func durableSQLDefinite(err error) error {
 	return err
 }
 
+// programLimitError is a request that exceeds a size bound of one durable
+// request. PostgreSQL clients see SQLSTATE 54000 (program_limit_exceeded).
+type programLimitError struct{ message string }
+
+func (err *programLimitError) Error() string    { return err.message }
+func (err *programLimitError) SQLState() string { return "54000" }
+
 type durableSQLStateError struct{ message, state string }
 
 func (err *durableSQLStateError) Error() string    { return err.message }
@@ -395,6 +402,137 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		res.Result.ReturningDocs = targets[0].ReturningDocs
 	}
 	return res, resErr
+}
+
+// errDurableTargetsGeneration refuses targets lowered under a catalog
+// generation other than the request ledger's topology generation. Nothing was
+// admitted; the caller re-lowers at the current generation.
+var errDurableTargetsGeneration = errors.New("gateway: lowered targets' catalog generation differs from the ledger topology")
+
+// targetsRequest builds the durable request for already-lowered targets. It
+// performs every check Begin would make before its ledger Create, so a later
+// Begin error is a ledger outcome, never a deterministic local refusal.
+func (executor *DurableSQLRequestExecutor) targetsRequest(
+	key DurableRequestLedgerKey, tenant []byte, catalogGeneration uint64,
+	targets []ReplicatedTransactionTarget,
+) (DurableRequest, error) {
+	if executor == nil || executor.requests == nil || !validDurableRequestLedgerKey(key) ||
+		len(tenant) == 0 || requestledger.Digest(sha256.Sum256(tenant)) != key.RequestKey.TenantDigest ||
+		catalogGeneration == 0 || len(targets) == 0 {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, ErrDurableSQLRequest)
+	}
+	home, err := executor.requests.home(key)
+	if err != nil {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, err)
+	}
+	if home.TopologyGeneration != catalogGeneration {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, errDurableTargetsGeneration,
+			fmt.Errorf("gateway: catalog generation %d, ledger topology %d", catalogGeneration, home.TopologyGeneration))
+	}
+	program, err := BuildDurableRequestLogicalProgram(DurableRequestLogicalProgramBuild{
+		Home: home, Key: key, Tenant: tenant, CatalogGeneration: catalogGeneration,
+		RecoveryDeadline:        int64(executor.recoveryPulses),
+		PlanningLeaseSpan:       executor.planningLeaseSpan,
+		PlanningLeaseGeneration: home.TopologyGeneration,
+		PinEpoch:                home.TopologyGeneration, Targets: targets,
+		MembershipStable: true,
+	})
+	if err != nil {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted,
+			fmt.Errorf("gateway: durable program construction: %w", err))
+	}
+	request := DurableRequest{Key: key, Program: program}
+	if !matchesDurableRequestProgramKey(request.Key, request.Program) {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, ErrDurableRequestConflict)
+	}
+	if _, err := measureDurableRequestPlan(request.Key, request.Program); err != nil {
+		return DurableRequest{}, errors.Join(ErrDurableSQLNotAdmitted, err)
+	}
+	return request, nil
+}
+
+// beginTargets performs the fused ledger Create of request. An ambiguous
+// Create is retried under the same key until it settles or the attempts are
+// spent. A nil error means the request is admitted and its plan matches. A
+// capacity refusal is definite and admitted nothing; ErrDurableSQLExpired is
+// definite and spent the key's sequence; any other error leaves the Create's
+// outcome unknown.
+func (executor *DurableSQLRequestExecutor) beginTargets(
+	ctx context.Context, request DurableRequest,
+) (DurableRequestBeginResult, error) {
+	var lastErr error
+	for attempt := 0; attempt < interactiveCommitBeginAttempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(interactiveCommitBeginBackoff << attempt)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return DurableRequestBeginResult{}, errors.Join(lastErr, context.Cause(ctx))
+			case <-timer.C:
+			}
+		}
+		begin, err := executor.requests.Begin(ctx, request)
+		if errors.Is(err, ErrDurableRequestCapacity) {
+			return DurableRequestBeginResult{}, errors.Join(ErrDurableSQLAdmissionBackpressure, err)
+		}
+		if err == nil {
+			if !begin.ProgramMatches {
+				return DurableRequestBeginResult{}, ErrDurableRequestConflict
+			}
+			return begin, nil
+		}
+		if errors.Is(durableSQLDefinite(err), ErrDurableSQLExpired) {
+			return DurableRequestBeginResult{}, durableSQLDefinite(err)
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return DurableRequestBeginResult{}, lastErr
+}
+
+// finishTargets executes an admitted request to its ledger terminal.
+func (executor *DurableSQLRequestExecutor) finishTargets(
+	ctx context.Context, request DurableRequest, begin DurableRequestBeginResult,
+) (DurableSQLRequestResult, error) {
+	outcome, err := executor.requests.ExecuteBegun(ctx, request, begin)
+	if err != nil {
+		return DurableSQLRequestResult{}, durableSQLDefinite(err)
+	}
+	return executor.result(request.Key, outcome)
+}
+
+// ExecuteTargets commits already-lowered targets as one coordinated durable
+// request under key, through the same fused ledger Create and typed runner as
+// ExecuteMode. catalogGeneration is the generation the targets were lowered
+// under; it must equal the ledger topology generation. A single-group request
+// takes the same coordinated path. The result is committed only when the
+// ledger terminal says so; a durable abort is ErrDurableSQLAborted.
+func (executor *DurableSQLRequestExecutor) ExecuteTargets(
+	ctx context.Context,
+	key requestledger.RequestKey,
+	tenant []byte,
+	catalogGeneration uint64,
+	targets []ReplicatedTransactionTarget,
+	requestDigest replication.Digest,
+) (DurableSQLRequestResult, error) {
+	if executor == nil || ctx == nil || !key.Valid() {
+		return DurableSQLRequestResult{}, errors.Join(ErrDurableSQLNotAdmitted, ErrDurableSQLRequest)
+	}
+	ledgerKey, err := NewDurableRequestLedgerKey(key, requestDigest)
+	if err != nil {
+		return DurableSQLRequestResult{}, errors.Join(ErrDurableSQLNotAdmitted, err)
+	}
+	request, err := executor.targetsRequest(ledgerKey, tenant, catalogGeneration, targets)
+	if err != nil {
+		return DurableSQLRequestResult{}, err
+	}
+	begin, err := executor.beginTargets(ctx, request)
+	if err != nil {
+		return DurableSQLRequestResult{}, err
+	}
+	return executor.finishTargets(ctx, request, begin)
 }
 
 type directSQLRequestResult struct {

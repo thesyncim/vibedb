@@ -14,9 +14,8 @@ func TestDistributedTxnErrorSQLStates(t *testing.T) {
 		want string
 	}{
 		{"WriteConflict", distributedtxn.ErrWriteConflict, sqlstateSerializationFailure},
-		{"WriteConflictWrapped", fmt.Errorf("shard 2: %w", &distributedtxn.WriteConflictError{GroupID: 2}), sqlstateSerializationFailure},
+		{"WriteConflictWrapped", fmt.Errorf("shard 2: %w", distributedtxn.ErrWriteConflict), sqlstateSerializationFailure},
 		{"SerializationFailure", distributedtxn.ErrSerializationFailure, sqlstateSerializationFailure},
-		{"RestartRequired", &distributedtxn.RestartRequiredError{GroupID: 1}, sqlstateSerializationFailure},
 		{"SavepointNotFound", distributedtxn.ErrSavepointNotFound, sqlstateInvalidSavepointSpecification},
 		{"InvalidSavepoint", distributedtxn.ErrInvalidSavepoint, sqlstateInvalidSavepointSpecification},
 		{"TxnLimitExceeded", distributedtxn.ErrTxnLimitExceeded, sqlstateProgramLimitExceeded},

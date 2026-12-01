@@ -265,8 +265,7 @@ client idempotency.
 - Direct-lane retries cannot recover across a split of their target group.
 - A coordinated request naming a target that a completed split superseded
   cannot advance and the recovery driver leaves it stuck with its stall
-  reason exported; nothing aborts it. Interactive `BEGIN` transactions are
-  not ledger-bound and the driver does not recover them. The planning lease
+  reason exported; nothing aborts it. The planning lease
   limits above apply.
 - Coordinated waves run sequentially per target; ledger-home ranges do not
   split online.

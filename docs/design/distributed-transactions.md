@@ -9,16 +9,15 @@ serializable transactions, see [transactions](../transactions.md).
 
 ## Scope and roles
 
-RF3 supports two distributed transaction surfaces:
+RF3 has one commit path, the fused write program driven by the request
+ledger. Two surfaces lower to it:
 
-- **Fused write-program transactions (SQL wire / `exec_batch`):** A single
-  atomic write program (`exec_batch` or one PostgreSQL autocommit statement)
-  driven by the request ledger. Every participant applies or none does.
-- **Interactive multi-shard transactions (`internal/distributedtxn` +
-  `internal/hlc`):** A Go coordinator supporting multi-statement `Read`/`Write`,
-  savepoints (`Savepoint`/`RollbackTo`/`ReleaseSavepoint`), HLC global MVCC
-  `ReadCut` snapshots with uncertainty-window restarts, and 2PC commit/abort
-  recovery.
+- **Write programs (SQL wire / `exec_batch`):** A single atomic write program
+  (`exec_batch` or one PostgreSQL autocommit statement). Every participant
+  applies or none does.
+- **Interactive transactions (PostgreSQL `BEGIN`…`COMMIT`):** Statements
+  stage writes in the gateway; `COMMIT` lowers the whole block to one
+  write program ([interactive transactions](#interactive-transactions)).
 
 In the fused write-program lane:
 
@@ -106,27 +105,90 @@ lane).
   with logical recovery pulses (note: static journal compaction omits pulse
   records and is not qualified recovery authority for in-flight coordinators).
 
+## Interactive transactions
+
+`BEGIN`…`COMMIT` on the cluster's PostgreSQL endpoint keeps a workspace in
+the gateway session ([`internal/distributedtxn/interactive.go`](../../internal/distributedtxn/interactive.go)):
+the buffered writes, the preimage each written row was observed with, the
+read tokens a `SERIALIZABLE` block validates, and savepoints over all three.
+Nothing reaches a shard before `COMMIT`.
+
+- **Reads:** Each statement reads the latest committed row: a linearizable
+  leader point read for an exact primary-key lookup, a strong scan of every
+  shard otherwise, merged with the block's own buffered writes. A read that
+  meets another request's in-flight intent retries briefly and then fails
+  with `40001`; intents cover whole virtual buckets, and a scan is refused
+  while any intent is active on its group, so this can report a conflict on
+  a row nobody is writing.
+- **Read tokens:** A token is absent, or the row's length and SHA-256.
+  `READ COMMITTED` keeps the last observation of a row, frozen once the
+  block writes it; `SERIALIZABLE` keeps the first observation of every row
+  read by primary key, and a later read that observes a different value
+  fails at once with `40001`. Savepoint rollback restores tokens with the
+  write buffer.
+- **Lowering at `COMMIT`:** Every key is re-routed at the `COMMIT`-time
+  catalog, not at the group a statement saw. A written row becomes
+  `PutDigestEqual`/`DeleteDigestEqual` on its preimage, or `PutAbsent` when
+  the row was observed absent; a row inserted and deleted again becomes
+  `CheckAbsent`. A `SERIALIZABLE` read becomes `CheckDigestEqual` or
+  `CheckAbsent`; a written row's guard subsumes its read. Every maintained
+  global index of a written table receives the net change of each entry
+  across the block (`PutAbsentOrEqual`, `DeleteDigestEqual`, or
+  `PutDigestEqual` for an entry that moves between rows), the same mutation
+  kinds the autocommit lowering uses. The targets, one per group, are
+  ordered canonically and committed through the same fused Create and runner
+  as a write program (`DurableSQLRequestExecutor.ExecuteTargets`); a
+  single-group block takes the same coordinated path. A failed compare is a
+  rejected vote and the request aborts.
+- **Isolation:** `READ COMMITTED` guards only written rows, so a lost update
+  aborts but write skew commits. `SERIALIZABLE` also validates every primary
+  key read, read-only blocks included (they submit a check-only request);
+  scans and predicate reads are refused with `0A000`, so there is no phantom
+  protection. Validation runs at commit, not against a snapshot: a block
+  that later aborts may have seen rows that were never committed together.
+  `REPEATABLE READ` is refused until shards carry commit timestamps.
+- **Size:** Each statement re-lowers the block without I/O and fails with
+  `54000` (leaving the block failed) once a relation in one group would hold
+  more than `replicatedstate.MaxDistinctMutations` (64) distinct keys,
+  counting written rows, validated reads, and index entries, or once a wave
+  of the request would exceed 16 MiB. `COMMIT` checks again.
+- **Issuer lanes:** Each gateway process opens a small pool of request-ledger
+  issuer lanes (8), lazily, each under a fresh random installation identity
+  with a catalog grant and no disk state. A `COMMIT` holds a lane only across
+  its ledger Create, which admits the lane's next sequence. An ambiguous
+  Create is retried under the same key; if it stays unknown the `COMMIT`
+  reports `40003` and the lane is abandoned, and the pool opens a fresh lane
+  in its slot. An abandoned or retired lane leaves its catalog grant and its
+  ledger high-water row behind; nothing reclaims them.
+- **Outcome:** `COMMIT` succeeds only when the ledger terminal says
+  committed. A gateway that stops after the Create leaves an ordinary open
+  request, which any gateway's recovery driver finishes. The gateway
+  acknowledges the terminal after `COMMIT`; a gateway that stops before that
+  leaves the terminal record unacknowledged in the ledger.
+
 ## Limitations
 
 - A standalone SQL/`pgwire` write on the RF3 path is one autocommit atomic
-  write program. `BEGIN`…`COMMIT` on the cluster's PostgreSQL endpoint runs
-  through the interactive coordinator (`internal/distributedtxn`) with HLC
-  global MVCC; a statement it cannot stage is refused inside the block, never
-  committed on its own ([PostgreSQL wire](../api/pgwire.md)). One block
-  commits at most 64 written rows per table per shard group
-  (`replicatedstate.MaxDistinctMutations`).
+  write program; `BEGIN`…`COMMIT` is one write program built at `COMMIT`. A
+  statement the block cannot stage is refused inside it, never committed on
+  its own ([PostgreSQL wire](../api/pgwire.md)). One block holds at most 64
+  distinct keys per relation per shard group.
+- Interactive isolation is `READ COMMITTED` or validated-at-commit
+  `SERIALIZABLE` without phantom protection; there is no snapshot read.
 - Targets prepare sequentially in the fused write-program lane (latency scales
   linearly with participant count).
 - Group-granular SQL read refusal while any intent is active on a group.
 - Abandoned-request recovery covers ledger-bound requests only. A request
   naming a target that a completed split superseded stays stuck
   (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"payload_mismatch"|"route_mismatch"}`)
-  with its intents held; no abort path exists for it. Interactive `BEGIN`
-  transactions are not ledger-bound and are not recovered by the driver.
+  with its intents held; no abort path exists for it.
+- Interactive transactions have in-process tests on real RF3 owners
+  (two gateways, coordinator abandonment) but no process-level fault test.
 
 ## Source map
 
 - Codecs & apply: [internal/distributedtxn/replicated_codec.go](../../internal/distributedtxn/replicated_codec.go), [internal/replicatedstate/transaction_apply.go](../../internal/replicatedstate/transaction_apply.go)
-- Interactive 2PC & HLC MVCC: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go), [internal/hlc/clock.go](../../internal/hlc/clock.go)
+- Interactive transactions: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [gateway/distributed_tx_session.go](../../gateway/distributed_tx_session.go), [gateway/interactive_commit.go](../../gateway/interactive_commit.go), [gateway/replicated_participant_store.go](../../gateway/replicated_participant_store.go)
 - Runner & recovery: [gateway/replicated_request_transaction_runner.go](../../gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](../../gateway/replicated_transaction_recovery.go), [replicated_request_recovery.go](../../gateway/replicated_request_recovery.go)
 - Process tests: [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml), [`owner_rf3_multigroup_transaction_test.go`](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go)
+- Interactive tests: [`interactive_commit_rf3_test.go`](../../internal/raftservice/interactive_commit_rf3_test.go) (real RF3 owners and ledger), [`distributed_tx_pgwire_test.go`](../../gateway/distributed_tx_pgwire_test.go), [`interactive_index_test.go`](../../gateway/interactive_index_test.go)

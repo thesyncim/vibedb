@@ -2,11 +2,13 @@
 
 [Documentation](../README.md) / [Design](README.md) / Reads and time
 
-Every single-group RF3 read observes a cut of one Raft group. Default
-non-transactional multi-group reads return independent per-group cuts, while
-interactive multi-shard transactions (`internal/distributedtxn`) coordinate a
-global MVCC `ReadCut` using a lock-free Hybrid Logical Clock and closed-timestamp
-tracker (`internal/hlc`).
+Every single-group RF3 read observes a cut of one Raft group. Multi-group
+reads return independent per-group cuts; there is no cross-group snapshot.
+Interactive transactions read each statement's latest committed rows and
+validate what they must at commit
+([interactive transactions](distributed-transactions.md#interactive-transactions)).
+The Hybrid Logical Clock and closed-timestamp tracker (`internal/hlc`) serve
+bounded-staleness reads.
 
 ## Read modes
 
@@ -169,7 +171,7 @@ sequenceDiagram
 | Raft & logical ticks | Term/index + 50 ms owner ticker | Commit order, elections, WAL cadence, checkpoints |
 | Catalog / execution pins | Monotone generations & applied-index intervals | Routing, route gates, cooldowns, request takeover |
 | Read authority | `CLOCK_BOOTTIME` elapsed clock | Leader read leases only |
-| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
+| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Closed timestamps, `ReadStale` cuts |
 | Wall clock (UTC) | System clock | TLS cert validity, RPC deadlines, retry backoff |
 
 Raft commit order, elections, routing, and catalog fences do not derive from
@@ -182,9 +184,8 @@ and process `SIGSTOP`/resume.
 
 ## Limitations
 
-- Default non-transactional multi-group reads use independent per-group
-  cuts (global MVCC `ReadCut` is provided by `internal/hlc` +
-  `internal/distributedtxn` for interactive multi-shard transactions).
+- Multi-group reads, inside interactive transactions included, use
+  independent per-group cuts; there is no snapshot read at one timestamp.
 - Read authority is Linux-only and adds up to `D` to crash failover latency.
 - Live process UTC stepping is not injected by the clock-fault matrix.
 
@@ -192,5 +193,5 @@ and process `SIGSTOP`/resume.
 
 - Data reads: [internal/raftservice/data_read.go](../../internal/raftservice/data_read.go), [gateway/replicated_sql_read.go](../../gateway/replicated_sql_read.go)
 - Read authority: [internal/raftauthority/authority.go](../../internal/raftauthority/authority.go), [clock_linux.go](../../internal/raftauthority/clock_linux.go), [internal/raftmember/read_authority.go](../../internal/raftmember/read_authority.go)
-- HLC global MVCC & interactive 2PC: [internal/hlc/clock.go](../../internal/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../internal/hlc/mvcc_cut.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go)
+- HLC & closed timestamps: [internal/hlc/clock.go](../../internal/hlc/clock.go), [internal/hlc/mvcc_cut.go](../../internal/hlc/mvcc_cut.go)
 - Conflict clock: [internal/txnclock/clock.go](../../internal/txnclock/clock.go)

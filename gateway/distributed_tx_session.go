@@ -5,13 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -25,237 +24,69 @@ const (
 	distributedStmtSavepointName  = "\x00stmt"
 )
 
-// EncodeDistributedKey encodes (table, primaryKey) into a canonical byte key
-// scoped to the table namespace within a shard group.
-func EncodeDistributedKey(table, pk string) []byte {
-	key := make([]byte, len(table)+1+len(pk))
-	copy(key, table)
-	key[len(table)] = 0
-	copy(key[len(table)+1:], pk)
-	return key
-}
-
-// EncodeDistributedTablePrefix returns the byte prefix matching all keys of table.
-func EncodeDistributedTablePrefix(table string) []byte {
-	prefix := make([]byte, len(table)+1)
-	copy(prefix, table)
-	prefix[len(table)] = 0
-	return prefix
-}
-
-// DecodeDistributedKey splits an encoded distributed key back into (table, pk).
-func DecodeDistributedKey(encoded []byte) (table, pk string, ok bool) {
-	sep := bytes.IndexByte(encoded, 0)
-	if sep <= 0 || sep+1 >= len(encoded) {
-		return "", "", false
-	}
-	return string(encoded[:sep]), string(encoded[sep+1:]), true
-}
-
-// DistributedShardGroupID maps a (distribution, shard) pair deterministically to
-// a non-zero 64-bit participant group ID for distributedtxn.InteractiveCoordinator.
-func DistributedShardGroupID(dist distribution.DistributionName, shard distribution.ShardID) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(dist))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(shard))
-	id := h.Sum64()
-	if id == 0 {
-		return 1
-	}
-	return id
-}
-
-// ShardParticipantAdapter bridges distributedtxn.ParticipantStore,
-// SingleGroupCommitter, and ParticipantKeyScanner to shard-level MVCC storage
-// with optional hooks for shard RPC forwarding, observability, and fault testing.
-type ShardParticipantAdapter struct {
-	Store distributedtxn.ParticipantStore
-
-	OnReadMVCC          func(ctx context.Context, groupID uint64, key []byte, cut hlc.ReadCut, readerTxnID uint64) error
-	OnStageIntents      func(ctx context.Context, groupID uint64, txnID uint64, readTS, commitTS hlc.Timestamp, intents []distributedtxn.WriteIntent) error
-	OnValidateReads     func(ctx context.Context, groupID uint64, txnID uint64, readTS, commitTS hlc.Timestamp, readKeys [][]byte) error
-	OnResolveIntent     func(ctx context.Context, groupID uint64, txnID uint64, commitTS hlc.Timestamp, commit bool) error
-	OnCommitSingleGroup func(ctx context.Context, groupID uint64, txnID uint64, readTS, commitTS hlc.Timestamp, readKeys [][]byte, intents []distributedtxn.WriteIntent) error
-}
-
-// NewShardParticipantAdapter wraps store (or a fresh MemoryParticipantStore if nil).
-func NewShardParticipantAdapter(store distributedtxn.ParticipantStore) *ShardParticipantAdapter {
-	if store == nil {
-		store = distributedtxn.NewMemoryParticipantStore()
-	}
-	return &ShardParticipantAdapter{Store: store}
-}
-
-// ReadMVCC implements distributedtxn.ParticipantStore.
-func (a *ShardParticipantAdapter) ReadMVCC(
-	ctx context.Context,
-	groupID uint64,
-	key []byte,
-	cut hlc.ReadCut,
-	readerTxnID uint64,
-) (distributedtxn.ParticipantReadResult, error) {
-	if a.OnReadMVCC != nil {
-		if err := a.OnReadMVCC(ctx, groupID, key, cut, readerTxnID); err != nil {
-			return distributedtxn.ParticipantReadResult{}, err
-		}
-	}
-	return a.Store.ReadMVCC(ctx, groupID, key, cut, readerTxnID)
-}
-
-// StageIntents implements distributedtxn.ParticipantStore.
-func (a *ShardParticipantAdapter) StageIntents(
-	ctx context.Context,
-	groupID uint64,
-	txnID uint64,
-	readTS, commitTS hlc.Timestamp,
-	intents []distributedtxn.WriteIntent,
-) error {
-	if a.OnStageIntents != nil {
-		if err := a.OnStageIntents(ctx, groupID, txnID, readTS, commitTS, intents); err != nil {
-			return err
-		}
-	}
-	return a.Store.StageIntents(ctx, groupID, txnID, readTS, commitTS, intents)
-}
-
-// ValidateReads implements distributedtxn.ParticipantStore.
-func (a *ShardParticipantAdapter) ValidateReads(
-	ctx context.Context,
-	groupID uint64,
-	txnID uint64,
-	readTS, commitTS hlc.Timestamp,
-	readKeys [][]byte,
-) error {
-	if a.OnValidateReads != nil {
-		if err := a.OnValidateReads(ctx, groupID, txnID, readTS, commitTS, readKeys); err != nil {
-			return err
-		}
-	}
-	return a.Store.ValidateReads(ctx, groupID, txnID, readTS, commitTS, readKeys)
-}
-
-// ResolveIntent implements distributedtxn.ParticipantStore.
-func (a *ShardParticipantAdapter) ResolveIntent(
-	ctx context.Context,
-	groupID uint64,
-	txnID uint64,
-	commitTS hlc.Timestamp,
-	commit bool,
-) error {
-	if a.OnResolveIntent != nil {
-		if err := a.OnResolveIntent(ctx, groupID, txnID, commitTS, commit); err != nil {
-			return err
-		}
-	}
-	return a.Store.ResolveIntent(ctx, groupID, txnID, commitTS, commit)
-}
-
-// CommitSingleGroup implements distributedtxn.SingleGroupCommitter when the
-// wrapped store supports single-group atomic 1PC commits.
-func (a *ShardParticipantAdapter) CommitSingleGroup(
-	ctx context.Context,
-	groupID uint64,
-	txnID uint64,
-	readTS, commitTS hlc.Timestamp,
-	readKeys [][]byte,
-	intents []distributedtxn.WriteIntent,
-) error {
-	if a.OnCommitSingleGroup != nil {
-		if err := a.OnCommitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, intents); err != nil {
-			return err
-		}
-	}
-	if committer, ok := a.Store.(distributedtxn.SingleGroupCommitter); ok {
-		return committer.CommitSingleGroup(ctx, groupID, txnID, readTS, commitTS, readKeys, intents)
-	}
-	if err := a.Store.StageIntents(ctx, groupID, txnID, readTS, commitTS, intents); err != nil {
-		return err
-	}
-	if len(readKeys) > 0 {
-		if err := a.Store.ValidateReads(ctx, groupID, txnID, readTS, commitTS, readKeys); err != nil {
-			_ = a.Store.ResolveIntent(context.WithoutCancel(ctx), groupID, txnID, commitTS, false)
-			return err
-		}
-	}
-	return a.Store.ResolveIntent(context.WithoutCancel(ctx), groupID, txnID, commitTS, true)
-}
-
-// ScanKeys implements distributedtxn.ParticipantKeyScanner.
-func (a *ShardParticipantAdapter) ScanKeys(ctx context.Context, groupID uint64, prefix []byte) ([][]byte, error) {
-	if scanner, ok := a.Store.(distributedtxn.ParticipantKeyScanner); ok {
-		return scanner.ScanKeys(ctx, groupID, prefix)
-	}
-	return nil, fmt.Errorf("gateway: participant store %T does not implement ParticipantKeyScanner", a.Store)
-}
-
-// DistributedTxSession binds one active interactive distributed SQL transaction
-// to a gateway Executor's shard catalog and a distributedtxn.InteractiveCoordinator.
+// DistributedTxSession binds one active interactive SQL transaction to a
+// gateway Executor's catalog and to the committer that commits it through the
+// replicated request ledger.
 type DistributedTxSession struct {
 	executor       *Executor
-	coord          *distributedtxn.InteractiveCoordinator
+	committer      *InteractiveCommitter
 	txn            *distributedtxn.InteractiveTxn
 	readOnly       bool
-	isolation      driver.IsolationLevel
+	isolation      distributedtxn.IsolationLevel
 	savepointNames []string
 }
 
-// IsClean reports whether the session's transaction is active and has neither
-// staged writes nor recorded reads.
+// IsClean reports whether the session's transaction is active and holds no
+// write and no validated read.
 func (s *DistributedTxSession) IsClean() bool {
 	return s != nil && s.txn != nil && s.txn.IsClean()
 }
 
-// BeginDistributedTx starts an interactive multi-shard SQL transaction backed
-// by coord and routed through e's current catalog snapshot.
+// ErrRepeatableReadUnsupported refuses REPEATABLE READ on the cluster
+// endpoint: a statement-spanning snapshot needs commit timestamps the shards
+// do not carry.
+var ErrRepeatableReadUnsupported = errors.Join(driver.ErrUnsupportedIsolation,
+	errors.New("REPEATABLE READ is not supported on the cluster endpoint; use READ COMMITTED or SERIALIZABLE"))
+
+// BeginDistributedTx starts an interactive transaction routed through e's
+// catalog and committed by committer. READ COMMITTED (the default) guards the
+// rows the transaction writes; SERIALIZABLE also validates every row it reads
+// by primary key and refuses reads it cannot validate.
 func (e *Executor) BeginDistributedTx(
 	ctx context.Context,
-	coord *distributedtxn.InteractiveCoordinator,
+	committer *InteractiveCommitter,
 	opts driver.TxOptions,
 ) (*DistributedTxSession, error) {
 	if e == nil || e.catalog == nil || e.catalog.Current() == nil {
 		return nil, ErrNoCatalog
 	}
-	if coord == nil {
+	if committer == nil {
 		return nil, distributedtxn.ErrInvalidConfig
 	}
-	var beginOpts distributedtxn.BeginOptions
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var isolation distributedtxn.IsolationLevel
 	switch opts.Isolation {
 	case driver.IsolationDefault, driver.IsolationReadCommitted:
-		// Use coordinator default isolation.
-	case driver.IsolationRepeatableRead:
-		iso := distributedtxn.IsolationSnapshot
-		beginOpts.Isolation = &iso
+		isolation = distributedtxn.IsolationReadCommitted
 	case driver.IsolationSerializable:
-		iso := distributedtxn.IsolationSerializable
-		beginOpts.Isolation = &iso
+		isolation = distributedtxn.IsolationSerializable
+	case driver.IsolationRepeatableRead:
+		return nil, ErrRepeatableReadUnsupported
 	default:
 		return nil, fmt.Errorf("%w: unsupported isolation level %v", driver.ErrUnsupportedIsolation, opts.Isolation)
 	}
-	txn, err := coord.BeginWithOptions(ctx, beginOpts)
+	txn, err := distributedtxn.NewInteractiveTxn(distributedtxn.InteractiveConfig{
+		Reader: committer.Reader(), Isolation: isolation,
+	})
 	if err != nil {
 		return nil, err
 	}
 	return &DistributedTxSession{
-		executor:  e,
-		coord:     coord,
-		txn:       txn,
-		readOnly:  opts.ReadOnly,
-		isolation: opts.Isolation,
+		executor: e, committer: committer, txn: txn,
+		readOnly: opts.ReadOnly, isolation: isolation,
 	}, nil
-}
-
-// Txn returns the underlying interactive distributed transaction.
-func (s *DistributedTxSession) Txn() *distributedtxn.InteractiveTxn {
-	return s.txn
-}
-
-// ReadCut returns the transaction's global HLC MVCC ReadCut.
-func (s *DistributedTxSession) ReadCut() hlc.ReadCut {
-	if s == nil || s.txn == nil {
-		return hlc.ReadCut{}
-	}
-	return s.txn.ReadCut()
 }
 
 // ReadOnly reports whether the transaction was opened READ ONLY.
@@ -263,7 +94,7 @@ func (s *DistributedTxSession) ReadOnly() bool {
 	return s != nil && s.readOnly
 }
 
-// Savepoint creates a named savepoint over all staged multi-shard writes and reads.
+// Savepoint creates a named savepoint over the write buffer and read tokens.
 func (s *DistributedTxSession) Savepoint(name string) error {
 	if s == nil || s.txn == nil {
 		return driver.ErrNoTransaction
@@ -281,7 +112,7 @@ func (s *DistributedTxSession) Savepoint(name string) error {
 	return nil
 }
 
-// RollbackTo rolls back staged multi-shard writes and reads to the most recent
+// RollbackTo restores the write buffer and read tokens to the most recent
 // savepoint with name, keeping that savepoint active.
 func (s *DistributedTxSession) RollbackTo(name string) error {
 	if s == nil || s.txn == nil {
@@ -323,29 +154,34 @@ func (s *DistributedTxSession) ReleaseSavepoint(name string) error {
 	return nil
 }
 
-// Commit atomically commits the transaction (1PC for single-shard, 2PC for multi-shard).
-func (s *DistributedTxSession) Commit(ctx context.Context) (hlc.Timestamp, error) {
+// Commit lowers the transaction at the COMMIT-time catalog and commits it as
+// one durable request. A transaction with no write and no validated read
+// commits without touching any shard. It returns nil only when the ledger
+// terminal says committed.
+func (s *DistributedTxSession) Commit(ctx context.Context) error {
 	if s == nil || s.txn == nil {
-		return hlc.Timestamp{}, driver.ErrNoTransaction
+		return driver.ErrNoTransaction
 	}
-	ts, err := s.txn.Commit(ctx)
 	s.savepointNames = nil
+	defer s.txn.Close()
+	entries, err := s.txn.Entries()
 	if err != nil {
-		return hlc.Timestamp{}, wrapDistributedTxError(err)
+		return wrapDistributedTxError(err)
 	}
-	if s.executor != nil && !ts.IsEmpty() {
-		s.executor.observeShardTimestamp(ts)
+	if len(entries) == 0 {
+		return nil
 	}
-	return ts, nil
+	return wrapDistributedTxError(s.committer.Commit(ctx, entries))
 }
 
-// Rollback aborts the transaction and discards all staged writes across all shards.
-func (s *DistributedTxSession) Rollback(ctx context.Context) error {
+// Rollback discards the transaction. Nothing was written to any shard.
+func (s *DistributedTxSession) Rollback(context.Context) error {
 	if s == nil || s.txn == nil {
 		return nil
 	}
 	s.savepointNames = nil
-	return wrapDistributedTxError(s.txn.Rollback(ctx))
+	s.txn.Close()
+	return nil
 }
 
 func wrapDistributedTxError(err error) error {
@@ -353,8 +189,10 @@ func wrapDistributedTxError(err error) error {
 		return nil
 	}
 	if errors.Is(err, distributedtxn.ErrWriteConflict) ||
-		errors.Is(err, distributedtxn.ErrSerializationFailure) ||
-		errors.Is(err, distributedtxn.ErrTxnRestartRequired) {
+		errors.Is(err, distributedtxn.ErrSerializationFailure) {
+		if errors.Is(err, driver.ErrTransactionConflict) {
+			return err
+		}
 		return errors.Join(driver.ErrTransactionConflict, err)
 	}
 	if errors.Is(err, distributedtxn.ErrSavepointNotFound) ||
@@ -364,10 +202,30 @@ func wrapDistributedTxError(err error) error {
 	if errors.Is(err, distributedtxn.ErrTxnClosed) {
 		return errors.Join(driver.ErrNoTransaction, err)
 	}
-	if errors.Is(err, distributedtxn.ErrTxnLimitExceeded) {
+	if errors.Is(err, distributedtxn.ErrTxnLimitExceeded) && !errors.Is(err, driver.ErrTransactionTooLarge) {
 		return errors.Join(driver.ErrTransactionTooLarge, err)
 	}
 	return err
+}
+
+// refuseUnvalidatedRead refuses, inside a SERIALIZABLE transaction, a read
+// that is not an exact primary-key point read: a scan or predicate read
+// cannot be validated at commit, so it would leave phantoms undetected.
+func (s *DistributedTxSession) refuseUnvalidatedRead(text string) error {
+	if s.isolation != distributedtxn.IsolationSerializable {
+		return nil
+	}
+	return sqlast.NewFeatureNotSupportedError(text, 0,
+		"a SERIALIZABLE transaction on the cluster endpoint reads only by exact primary key; a scan or predicate read cannot be validated at commit")
+}
+
+// checkLimits reports whether the transaction still fits one durable request.
+func (s *DistributedTxSession) checkLimits() error {
+	entries, err := s.txn.Entries()
+	if err != nil {
+		return wrapDistributedTxError(err)
+	}
+	return s.committer.CheckLimits(entries)
 }
 
 // ExecSQL parses and executes an INSERT, UPDATE, or DELETE statement inside the
@@ -401,6 +259,9 @@ func (s *DistributedTxSession) ExecParsed(
 	return res, err
 }
 
+// execParsedWithReturning runs one statement under a statement savepoint. A
+// failed statement, including one that would push the transaction past the
+// size of one durable request, leaves the transaction exactly as before it.
 func (s *DistributedTxSession) execParsedWithReturning(
 	ctx context.Context,
 	parsed *sqlast.Statement,
@@ -441,10 +302,13 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	default:
 		execErr = sqlast.NewFeatureNotSupportedError(text, 0, "distributed interactive transactions support SELECT, INSERT, UPDATE, and DELETE")
 	}
+	if execErr == nil {
+		execErr = s.checkLimits()
+	}
 	if execErr != nil {
 		_ = s.txn.RollbackTo(distributedStmtSavepointName)
 		_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
-		return driver.Result{}, nil, execErr
+		return driver.Result{}, nil, wrapDistributedTxError(execErr)
 	}
 	_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
 	return res, returningDocs, nil
@@ -471,84 +335,46 @@ func (s *DistributedTxSession) tableMeta(snap *Snapshot, table string) (pkPointe
 	return pkPointer, pkColumn, maxDocBytes
 }
 
-func (s *DistributedTxSession) routeTableScalar(
-	snap *Snapshot,
-	table string,
-	scalar distribution.Scalar,
-) (uint64, distribution.ShardID, error) {
-	placement, spec, manifest, ok := snap.plannerTableFor(table)
-	if !ok || manifest == nil {
-		return 0, "", &CatalogError{Reason: fmt.Sprintf("table %q has no placement in pinned catalog generation", table)}
-	}
-	mapper := distribution.NewNativeMapperWithBucketBits(spec.Arity, spec.EffectiveBucketBits())
-	var tuple [1]distribution.Scalar
-	tuple[0] = scalar
-	point, err := mapper.PointFor(tuple[:])
-	if err != nil {
-		return 0, "", err
-	}
-	target, ok := manifest.ResolvePointTarget(point)
-	if !ok {
-		return 0, "", &CatalogError{Reason: fmt.Sprintf("table %q primary key did not resolve to a shard", table)}
-	}
-	return DistributedShardGroupID(placement.Distribution, target.Shard), target.Shard, nil
-}
-
-type distributedShardTarget struct {
-	groupID uint64
-	shard   distribution.ShardID
-}
-
-func (s *DistributedTxSession) tableShards(snap *Snapshot, table string) ([]distributedShardTarget, error) {
-	placement, _, manifest, ok := snap.plannerTableFor(table)
-	if !ok || manifest == nil {
-		return nil, &CatalogError{Reason: fmt.Sprintf("table %q has no placement in pinned catalog generation", table)}
-	}
-	count := manifest.ShardCount()
-	shards := make([]distributedShardTarget, 0, count)
-	for i := 0; i < count; i++ {
-		sh, shOK := manifest.ShardInfo(i)
-		if !shOK {
-			continue
-		}
-		shards = append(shards, distributedShardTarget{
-			groupID: DistributedShardGroupID(placement.Distribution, sh.ID),
-			shard:   sh.ID,
-		})
-	}
-	return shards, nil
-}
-
 type distributedCandidateRow struct {
-	groupID uint64
-	key     []byte
-	pk      string
-	doc     []byte
+	key []byte
+	pk  string
+	doc []byte
 }
 
-func (s *DistributedTxSession) scanTable(ctx context.Context, snap *Snapshot, table string) ([]distributedCandidateRow, error) {
-	shards, err := s.tableShards(snap, table)
+// candidateRowKey is the in-memory row name of an interactive key: its
+// ordered primary key, which sorts like the stored rows.
+func candidateRowKey(key []byte) string {
+	_, ordered, _ := decodeInteractiveKey(key)
+	return string(ordered)
+}
+
+// scanTable returns every row of table visible to the transaction: the
+// latest committed rows merged with its own buffered writes.
+func (s *DistributedTxSession) scanTable(ctx context.Context, table string) ([]distributedCandidateRow, error) {
+	keys, err := s.committer.reader.ScanTableKeys(ctx, table)
 	if err != nil {
-		return nil, err
+		return nil, wrapDistributedTxError(err)
 	}
-	prefix := EncodeDistributedTablePrefix(table)
-	var rows []distributedCandidateRow
-	for _, sh := range shards {
-		kvs, err := s.txn.ScanPrefix(ctx, sh.groupID, prefix)
+	entries, err := s.txn.Entries()
+	if err != nil {
+		return nil, wrapDistributedTxError(err)
+	}
+	prefix := interactiveKey(table, nil)
+	for _, entry := range entries {
+		if entry.Op == distributedtxn.WriteOpPut && bytes.HasPrefix(entry.Key, prefix) {
+			keys = append(keys, bytes.Clone(entry.Key))
+		}
+	}
+	slices.SortFunc(keys, bytes.Compare)
+	keys = slices.CompactFunc(keys, bytes.Equal)
+	rows := make([]distributedCandidateRow, 0, len(keys))
+	for _, key := range keys {
+		doc, found, err := s.txn.Read(ctx, key)
 		if err != nil {
 			return nil, wrapDistributedTxError(err)
 		}
-		for _, kv := range kvs {
-			_, pk, ok := DecodeDistributedKey(kv.Key)
-			if !ok {
-				continue
-			}
-			rows = append(rows, distributedCandidateRow{
-				groupID: sh.groupID,
-				key:     kv.Key,
-				pk:      pk,
-				doc:     kv.Value,
-			})
+		if found {
+			rows = append(rows, distributedCandidateRow{key: key, pk: candidateRowKey(key), doc: doc})
 		}
 	}
 	return rows, nil
@@ -613,16 +439,15 @@ func (s *DistributedTxSession) execInsert(
 	)
 	wantReturning := parsed.ReturnsRows()
 	for _, doc := range docs {
-		scalar, pkStr, err := extractDistributedPrimaryKey(doc, pkPointer)
+		scalar, err := extractDistributedPrimaryKey(doc, pkPointer)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		groupID, _, err := s.routeTableScalar(snap, table, scalar)
+		key, err := interactiveScalarKey(table, scalar)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		key := EncodeDistributedKey(table, pkStr)
-		_, found, err := s.txn.Read(ctx, groupID, key)
+		_, found, err := s.txn.Read(ctx, key)
 		if err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
@@ -632,7 +457,7 @@ func (s *DistributedTxSession) execInsert(
 			}
 			return driver.Result{}, nil, driver.ErrDuplicatePrimaryKey
 		}
-		if err := s.txn.Put(ctx, groupID, key, doc); err != nil {
+		if err := s.txn.Put(ctx, key, doc, distributedtxn.Preimage{}); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
 		if wantReturning {
@@ -657,7 +482,7 @@ func (s *DistributedTxSession) execUpdate(
 	table := parsed.Table()
 	pkPointer, pkCol, maxDocBytes := s.tableMeta(snap, table)
 
-	candidates, err := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, update.Filter, args)
+	candidates, err := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, update.Filter, text, args)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -720,14 +545,19 @@ func (s *DistributedTxSession) execUpdate(
 				return driver.Result{}, nil, err
 			}
 		}
-		_, newPK, err := extractDistributedPrimaryKey(newDoc, pkPointer)
+		newScalar, err := extractDistributedPrimaryKey(newDoc, pkPointer)
 		if err != nil {
 			return driver.Result{}, nil, err
 		}
-		if newPK != row.pk {
+		newKey, err := interactiveScalarKey(table, newScalar)
+		if err != nil {
+			return driver.Result{}, nil, err
+		}
+		if !bytes.Equal(newKey, row.key) {
 			return driver.Result{}, nil, driver.ErrUpdatePrimaryKey
 		}
-		if err := s.txn.Put(ctx, row.groupID, row.key, newDoc); err != nil {
+		pre := distributedtxn.Preimage{Found: true, Value: row.doc}
+		if err := s.txn.Put(ctx, row.key, newDoc, pre); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
 		if wantReturning {
@@ -752,7 +582,7 @@ func (s *DistributedTxSession) execDelete(
 	table := parsed.Table()
 	pkPointer, pkCol, _ := s.tableMeta(snap, table)
 
-	candidates, err := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, del.Filter, args)
+	candidates, err := s.selectDMLCandidates(ctx, snap, table, pkPointer, pkCol, del.Filter, text, args)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -776,7 +606,8 @@ func (s *DistributedTxSession) execDelete(
 	)
 	wantReturning := parsed.ReturnsRows()
 	for _, row := range matched {
-		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
+		pre := distributedtxn.Preimage{Found: true, Value: row.doc}
+		if err := s.txn.Delete(ctx, row.key, pre); err != nil {
 			return driver.Result{}, nil, wrapDistributedTxError(err)
 		}
 		if wantReturning {
@@ -795,6 +626,37 @@ func (s *DistributedTxSession) tableShardedByPrimaryKey(snap *Snapshot, table, p
 	return placement.Columns[0] == pkPointer
 }
 
+// pointRead reads the row named by an exact primary-key literal. A literal
+// whose text is also a valid literal of the other key kind (the string "7"
+// against a numeric key, or the reverse) reads that spelling too, so a
+// comparison matches the stored row whichever kind the column holds.
+func (s *DistributedTxSession) pointRead(
+	ctx context.Context, table string, scalar distribution.Scalar,
+) (distributedCandidateRow, bool, error) {
+	candidates := []distribution.Scalar{scalar}
+	if text, ok := scalar.StringValue(); ok {
+		if number, err := distribution.NewNumber(text); err == nil {
+			candidates = append(candidates, number)
+		}
+	} else if text, ok := scalar.NumberSpelling(); ok {
+		candidates = append(candidates, distribution.NewString(text))
+	}
+	for _, candidate := range candidates {
+		key, err := interactiveScalarKey(table, candidate)
+		if err != nil {
+			return distributedCandidateRow{}, false, err
+		}
+		doc, found, err := s.txn.Read(ctx, key)
+		if err != nil {
+			return distributedCandidateRow{}, false, wrapDistributedTxError(err)
+		}
+		if found {
+			return distributedCandidateRow{key: key, pk: candidateRowKey(key), doc: doc}, true, nil
+		}
+	}
+	return distributedCandidateRow{}, false, nil
+}
+
 func (s *DistributedTxSession) selectDMLCandidates(
 	ctx context.Context,
 	snap *Snapshot,
@@ -802,31 +664,22 @@ func (s *DistributedTxSession) selectDMLCandidates(
 	pkPointer string,
 	pkCol string,
 	filter *sqlast.SelectStmt,
+	text string,
 	args []any,
 ) ([]distributedCandidateRow, error) {
 	if filter != nil && !exprHasSubquery(filter.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
-		if scalar, pkStr, ok := extractExactPKFromExpr(filter.Where, pkCol, args); ok {
-			groupID, _, err := s.routeTableScalar(snap, table, scalar)
-			if err != nil {
+		if scalar, _, ok := extractExactPKFromExpr(filter.Where, pkCol, args); ok {
+			row, found, err := s.pointRead(ctx, table, scalar)
+			if err != nil || !found {
 				return nil, err
 			}
-			key := EncodeDistributedKey(table, pkStr)
-			doc, found, err := s.txn.Read(ctx, groupID, key)
-			if err != nil {
-				return nil, wrapDistributedTxError(err)
-			}
-			if !found {
-				return nil, nil
-			}
-			return []distributedCandidateRow{{
-				groupID: groupID,
-				key:     key,
-				pk:      pkStr,
-				doc:     doc,
-			}}, nil
+			return []distributedCandidateRow{row}, nil
 		}
 	}
-	return s.scanTable(ctx, snap, table)
+	if err := s.refuseUnvalidatedRead(text); err != nil {
+		return nil, err
+	}
+	return s.scanTable(ctx, table)
 }
 
 func filterDistributedCandidates(
@@ -865,7 +718,9 @@ func filterDistributedCandidates(
 }
 
 // QueryPrepared executes a prepared SELECT inside the active interactive
-// distributed transaction at its HLC global MVCC ReadCut (with read-your-own-writes).
+// transaction. Each statement reads the latest committed rows merged with the
+// transaction's own buffered writes. Inside SERIALIZABLE only an exact
+// primary-key point read of one table is accepted; it is validated at commit.
 func (s *DistributedTxSession) QueryPrepared(
 	ctx context.Context,
 	compiled *query.Statement,
@@ -883,6 +738,25 @@ func (s *DistributedTxSession) QueryPrepared(
 	if snap == nil {
 		return query.Cursor{}, nil, ErrNoCatalog
 	}
+	if err := s.txn.Savepoint(distributedStmtSavepointName); err != nil {
+		return query.Cursor{}, nil, wrapDistributedTxError(err)
+	}
+	cursor, release, err := s.queryPrepared(ctx, snap, compiled, tree, args, execOpts)
+	if err != nil {
+		_ = s.txn.RollbackTo(distributedStmtSavepointName)
+	}
+	_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
+	return cursor, release, err
+}
+
+func (s *DistributedTxSession) queryPrepared(
+	ctx context.Context,
+	snap *Snapshot,
+	compiled *query.Statement,
+	tree *sqlast.SelectStmt,
+	args []any,
+	execOpts query.ExecOptions,
+) (query.Cursor, func() error, error) {
 	tables := collectSelectPhysicalTables(tree)
 	var db store.Database
 	primaryTable := ""
@@ -895,31 +769,25 @@ func (s *DistributedTxSession) QueryPrepared(
 			return query.Cursor{}, nil, err
 		}
 		pkPointer, pkCol, _ := s.tableMeta(snap, table)
-		var rows []distributedCandidateRow
 		if len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
 			!exprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointer) {
-			if scalar, pkStr, ok := extractExactPKFromExpr(tree.Where, pkCol, args); ok {
-				groupID, _, routeErr := s.routeTableScalar(snap, table, scalar)
-				if routeErr != nil {
-					return query.Cursor{}, nil, routeErr
-				}
-				key := EncodeDistributedKey(table, pkStr)
-				doc, found, readErr := s.txn.Read(ctx, groupID, key)
+			if scalar, _, ok := extractExactPKFromExpr(tree.Where, pkCol, args); ok {
+				row, found, readErr := s.pointRead(ctx, table, scalar)
 				if readErr != nil {
-					return query.Cursor{}, nil, wrapDistributedTxError(readErr)
+					return query.Cursor{}, nil, readErr
 				}
 				if found {
-					rows = append(rows, distributedCandidateRow{pk: pkStr, doc: doc})
-				}
-				for _, r := range rows {
-					if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
+					if _, putErr := col.Put(row.pk, row.doc); putErr != nil {
 						return query.Cursor{}, nil, putErr
 					}
 				}
 				continue
 			}
 		}
-		rows, err = s.scanTable(ctx, snap, table)
+		if err := s.refuseUnvalidatedRead(compiled.SQL()); err != nil {
+			return query.Cursor{}, nil, err
+		}
+		rows, err := s.scanTable(ctx, table)
 		if err != nil {
 			return query.Cursor{}, nil, err
 		}
@@ -928,6 +796,9 @@ func (s *DistributedTxSession) QueryPrepared(
 				return query.Cursor{}, nil, putErr
 			}
 		}
+	}
+	if err := s.checkLimits(); err != nil {
+		return query.Cursor{}, nil, err
 	}
 
 	exec := &query.Exec{Options: execOpts}
@@ -1213,52 +1084,46 @@ func operandToDistributedScalar(op sqlast.Operand, args []any) (distribution.Sca
 	}
 }
 
-func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Scalar, string, error) {
+func extractDistributedPrimaryKey(doc []byte, pkPointer string) (distribution.Scalar, error) {
 	ptr, err := vibejson.CompilePointer(pkPointer)
 	if err != nil {
-		return distribution.Scalar{}, "", err
+		return distribution.Scalar{}, err
 	}
 	entries := make([]vibejson.IndexEntry, 64)
 	idx, err := vibejson.BuildIndex(doc, entries)
 	if errors.Is(err, jsondoc.ErrIndexFull) {
 		needed, reqErr := vibejson.RequiredIndexEntries(doc)
 		if reqErr != nil {
-			return distribution.Scalar{}, "", reqErr
+			return distribution.Scalar{}, reqErr
 		}
 		entries = make([]vibejson.IndexEntry, needed)
 		idx, err = vibejson.BuildIndex(doc, entries)
 	}
 	if err != nil {
-		return distribution.Scalar{}, "", err
+		return distribution.Scalar{}, err
 	}
 	node, found, err := idx.Root().PointerCompiled(ptr)
 	if err != nil || !found || node.Raw().IsNull() {
-		return distribution.Scalar{}, "", fmt.Errorf("gateway: document missing primary key %s", pkPointer)
+		return distribution.Scalar{}, fmt.Errorf("gateway: document missing primary key %s", pkPointer)
 	}
 	val := node.Raw()
 	switch val.Kind() {
 	case jsondoc.String:
 		if text, ok := val.StringBytes(); ok {
-			s := string(text)
-			return distribution.NewString(s), s, nil
+			return distribution.NewString(string(text)), nil
 		}
 		decoded, ok, decErr := val.AppendText(nil)
 		if decErr != nil || !ok {
-			return distribution.Scalar{}, "", fmt.Errorf("gateway: invalid string primary key %s", pkPointer)
+			return distribution.Scalar{}, fmt.Errorf("gateway: invalid string primary key %s", pkPointer)
 		}
-		s := string(decoded)
-		return distribution.NewString(s), s, nil
+		return distribution.NewString(string(decoded)), nil
 	case jsondoc.Number:
 		raw, ok := val.NumberText()
 		if !ok {
-			return distribution.Scalar{}, "", fmt.Errorf("gateway: invalid numeric primary key %s", pkPointer)
+			return distribution.Scalar{}, fmt.Errorf("gateway: invalid numeric primary key %s", pkPointer)
 		}
-		scalar, numErr := distribution.NewNumber(raw)
-		if numErr != nil {
-			return distribution.Scalar{}, "", numErr
-		}
-		return scalar, raw, nil
+		return distribution.NewNumber(raw)
 	default:
-		return distribution.Scalar{}, "", fmt.Errorf("gateway: unsupported primary key type %v", val.Kind())
+		return distribution.Scalar{}, fmt.Errorf("gateway: unsupported primary key type %v", val.Kind())
 	}
 }

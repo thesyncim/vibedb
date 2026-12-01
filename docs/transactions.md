@@ -5,6 +5,10 @@
 The native `vibedb` package provides optimistic **serializable** transactions
 across collections. For SQL isolation levels (Read Committed, Repeatable Read,
 Serializable) and savepoints, see [SQL API](api/sql.md#transactions-and-savepoints).
+The cluster's PostgreSQL endpoint runs `BEGIN`…`COMMIT` differently: `READ
+COMMITTED` or validated-at-commit `SERIALIZABLE`, committed as one
+request-ledger write program; see
+[interactive transactions](design/distributed-transactions.md#interactive-transactions).
 
 ## Transaction APIs
 

@@ -3,6 +3,8 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -14,8 +16,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
-	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -110,24 +112,41 @@ func startLiveRF3ReadBenchCluster(b *testing.B, rowCount int) *liveRF3ReadBenchC
 	}
 	exec := NewExecutor(&ReplicatedSQLTransport{Executor: replicatedExec}, holder, Options{})
 
-	// Seed rows via a temporary DistributedTxn PGWire session, then serve
-	// autocommit reads on the production direct-read PostgreSQLBackend path.
-	partStore, err := NewReplicatedShardParticipantStore(ReplicatedShardParticipantStoreOptions{
-		Catalog:   holder,
-		Executor:  replicatedExec,
-		Authority: userAuth,
+	// Seed rows via a temporary PGWire session whose statements each lower to
+	// one single-group request applied by a direct mutation (this fixture has
+	// no request-ledger group), then serve autocommit reads on the production
+	// direct-read PostgreSQLBackend path.
+	reader, err := NewReplicatedKeyReader(ReplicatedKeyReaderOptions{
+		Catalog: holder, Executor: replicatedExec, Authority: userAuth,
 	})
 	if err != nil {
 		b.Fatal(err)
 	}
-	coord, err := distributedtxn.NewInteractiveCoordinator(distributedtxn.InteractiveConfig{
-		Clock:        hlc.NewClock(nil, 0),
-		Decisions:    distributedtxn.NewMemoryDecisionStore(),
-		Participants: partStore,
-		Isolation:    distributedtxn.IsolationSerializable,
-	})
-	if err != nil {
-		b.Fatal(err)
+	seedTenant := []byte("live-rf3-read-bench")
+	coord := &InteractiveCommitter{
+		planner: exec, reader: reader, tenant: seedTenant,
+		apply: func(ctx context.Context, targets []ReplicatedTransactionTarget) error {
+			for _, target := range targets {
+				key := requestledger.RequestKey{
+					Scope: requestledger.ScopeAuthenticated, Principal: requestledger.PrincipalID(userAuth.Node),
+					TenantDigest: requestledger.Digest(sha256.Sum256(seedTenant)),
+					IssuerEpoch:  1, IssuerSequence: 1,
+				}
+				_, _ = rand.Read(key.Request[:])
+				_, _ = rand.Read(key.IssuerLane[:])
+				result, err := replicatedExec.DirectMutate(ctx, ReplicatedDirectMutation{
+					Key: key, RequestDigest: replication.Digest(sha256.Sum256(key.Request[:])),
+					Tenant: seedTenant, Target: target,
+				})
+				if err != nil {
+					return err
+				}
+				if !result.Committed {
+					return ErrDurableSQLAborted
+				}
+			}
+			return nil
+		},
 	}
 	seedSrv, err := pgwire.NewServerWithBackend(
 		&PostgreSQLBackend{

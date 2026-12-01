@@ -63,27 +63,6 @@ func TestStatementContextReuseZeroAlloc(t *testing.T) {
 	}
 }
 
-func TestReplicatedParticipantGroupSlabLookupZeroAlloc(t *testing.T) {
-	g := &replicatedParticipantGroup{
-		keyIdx:       make(map[string]uint32),
-		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
-		resolvedTxns: make(map[uint64]bool),
-	}
-	key := EncodeDistributedKey("users", "42")
-	ks := g.getOrCreateKey(key)
-	ks.scalarKind = replicatedKeyKindNumber
-
-	allocs := testing.AllocsPerRun(500, func() {
-		got := g.lookupKey(key)
-		if got == nil || got.scalarKind != replicatedKeyKindNumber {
-			t.Fatalf("lookupKey failed")
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("replicatedParticipantGroup.lookupKey allocs/op = %.1f, want 0", allocs)
-	}
-}
-
 type nonComparableTestContext struct {
 	context.Context
 	tags []string // slice makes this struct non-comparable
@@ -210,18 +189,3 @@ func TestStatementContextConcurrentValueAndCancelRace(t *testing.T) {
 	}
 }
 
-func TestCachedScanSQLZeroAlloc(t *testing.T) {
-	store := &ReplicatedShardParticipantStore{}
-	// Warm cache entry.
-	if got := store.cachedScanSQL("users", "id"); got != "SELECT id FROM users" {
-		t.Fatalf("cachedScanSQL = %q", got)
-	}
-	allocs := testing.AllocsPerRun(500, func() {
-		if got := store.cachedScanSQL("users", "id"); got != "SELECT id FROM users" {
-			t.Fatalf("cachedScanSQL = %q", got)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("cachedScanSQL lookup allocs/op = %.1f, want 0", allocs)
-	}
-}

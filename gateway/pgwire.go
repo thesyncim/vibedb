@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -37,10 +36,11 @@ type PostgreSQLBackend struct {
 	AuthorizeCapabilities func(pgwire.SessionIdentity) (serviceauthz.Authority, serviceauthz.Capability, error)
 	Write                 func(context.Context, serviceauthz.Authority, Query) (*Result, error)
 	WriteBatch            func(context.Context, serviceauthz.Authority, []Query) (*Result, error)
-	// DistributedTxn optionally enables interactive multi-shard ACID
-	// transactions (BEGIN / SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT /
-	// ROLLBACK) with HLC global MVCC ReadCut, 1PC fast path, and atomic 2PC.
-	DistributedTxn *distributedtxn.InteractiveCoordinator
+	// DistributedTxn optionally enables interactive multi-shard transactions
+	// (BEGIN / SAVEPOINT / ROLLBACK TO / RELEASE / COMMIT / ROLLBACK). COMMIT
+	// lowers the block to one durable request on the replicated request
+	// ledger; see InteractiveCommitter for the isolation each level gives.
+	DistributedTxn *InteractiveCommitter
 	// DDL is a cold, coordinated schema operation. It must return success only
 	// after the serving catalog is durable; it is never a replica-local Exec.
 	DDL func(context.Context, serviceauthz.Authority, string) error
@@ -336,8 +336,7 @@ func (s *postgresSession) Commit(ctx context.Context) error {
 			_ = dtx.Rollback(authCtx)
 			return driver.ErrTransactionFailed
 		}
-		_, err := dtx.Commit(authCtx)
-		return err
+		return dtx.Commit(authCtx)
 	}
 	failed := s.state == driver.SessionFailedTransaction
 	pending := s.txWrites
