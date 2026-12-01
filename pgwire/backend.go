@@ -54,6 +54,22 @@ func directAutocommit(s BackendSession) bool {
 	return ok && b.DirectAutocommit()
 }
 
+// BackendCopyRowLimit reports the largest number of rows one COPY FROM can
+// carry in a single atomic transaction on this backend, or zero when the
+// transaction itself bounds it. COPY FROM is all-or-nothing: a load that would
+// pass the limit is rolled back and refused with 54000 before anything is
+// written, never committed as a prefix.
+type BackendCopyRowLimit interface {
+	CopyRowLimit() int
+}
+
+func copyRowLimit(s BackendSession) int {
+	if b, ok := s.(BackendCopyRowLimit); ok {
+		return b.CopyRowLimit()
+	}
+	return 0
+}
+
 // BackendSession is the execution boundary beneath the PostgreSQL protocol.
 // Implementations must provide the transaction semantics they report. An
 // unsupported transaction mode must be rejected before executing mutations.

@@ -478,6 +478,14 @@ func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]Replica
 	if statement.Kind != sqlast.KindAlterTable {
 		return declarations, false, nil
 	}
+	// The declaration is re-rendered below with only path, type (NUMERIC
+	// exactness included), NOT NULL and PRIMARY KEY. ValidateClusterDDL keeps
+	// any other column attribute out of a declaration created through SQL, and
+	// it refuses every ALTER action other than ADD COLUMN, which this function
+	// would misread as one.
+	if err := ValidateClusterDDL(text, statement); err != nil {
+		return nil, false, err
+	}
 	for i := range declarations {
 		if declarations[i].Table != table {
 			continue
@@ -514,6 +522,8 @@ func renderReplicatedCreateTable(table *sqlast.CreateTableStmt) string {
 		b.WriteByte(' ')
 		if column.Type == sqlast.TypeAny {
 			b.WriteString("ANY")
+		} else if column.ExactNumeric && column.Type&^sqlast.TypeNull == sqlast.TypeNumber {
+			b.WriteString("NUMERIC")
 		} else {
 			b.WriteString((column.Type &^ sqlast.TypeNull).String())
 		}

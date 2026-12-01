@@ -40,10 +40,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS accounts_email ON accounts(profile.email);
 CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
 ```
 
-- **Types:** `NULL`, `BOOL`/`BOOLEAN`, `NUMBER`/`DECIMAL`/`NUMERIC`/`FLOAT`/
-  `REAL`/`DOUBLE`, `INTEGER`/`INT`/`INT2`/`INT4`/`INT8`/`BIGINT`/`SMALLINT`/
-  `TINYINT`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`, `STRING`/`TEXT`/`VARCHAR`/
-  `CLOB`, `ARRAY`, `OBJECT`, `ANY`/`JSON`, `TIMESTAMP`/`INTERVAL`.
+- **Types:** `NULL`, `BOOL`/`BOOLEAN`, `NUMBER`/`DECIMAL`/`NUMERIC`/`MONEY`/
+  `FLOAT`/`REAL`/`DOUBLE`, `INTEGER`/`INT`/`INT2`/`INT4`/`INT8`/`BIGINT`/
+  `SMALLINT`/`TINYINT`/`OID`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`,
+  `STRING`/`TEXT`/`VARCHAR`/`CLOB`/`CHAR`/`NAME`, `ARRAY` (and `type[]`),
+  `OBJECT`, `ANY`/`JSON`/`JSONB`.
+- **Type names with string semantics:** `DATE`, `TIME`, `DATETIME`,
+  `TIMESTAMP`, `TIMESTAMPTZ`, `INTERVAL`, `UUID`, `BYTEA`, `INET`, `CIDR`,
+  `MACADDR`, and `XML` are accepted and declare a `STRING` column: the value is
+  a JSON string, compared and ordered as text, and never validated as a date,
+  time, UUID, byte, or address value on write. Scalar functions such as
+  `now()`, `current_date`, and timestamp-interval arithmetic produce and parse
+  such strings when they are evaluated. `JSONB` declares `ANY` and keeps
+  the JSON text as written. `BLOB`/`BINARY`/`VARBINARY`, `ENUM`, `NVARCHAR`,
+  `RECORD`/`STRUCT`, and `GEOMETRY`/`GEOGRAPHY`/`POINT` are refused by name.
 - **Table constraints & DDL:** Composite primary keys (up to 4 columns),
   `UNIQUE`, `DEFAULT`, `CHECK` (`23514`), `FOREIGN KEY ... REFERENCES` (all 5
   `ON DELETE`/`ON UPDATE` actions: `NO ACTION`, `RESTRICT`, `CASCADE`,
@@ -53,6 +63,9 @@ CREATE INDEX accounts_bio_tin ON accounts(profile.bio) USING tin;
   STORED` columns, `ALTER TABLE` (`ADD`/`DROP`/`RENAME`/`SET TYPE`/
   `SET NOT NULL`/`DROP NOT NULL`/`SET DEFAULT`/`DROP DEFAULT`/
   `ADD CONSTRAINT CHECK`/`RENAME TO`), and `CREATE TABLE ... AS SELECT`.
+  These are the embedded engine's; the cluster endpoint accepts a narrower
+  set and refuses the rest by name
+  ([cluster DDL](../api/pgwire.md#protocol-timeouts-and-live-introspection)).
   `CREATE INDEX` parses `WHERE`, expression keys, `INCLUDE`, and
   `DESC`/`NULLS` but builds an ordinary exact index: an expression key indexes
   its first referenced path, and the predicate, covering list, and ordering are

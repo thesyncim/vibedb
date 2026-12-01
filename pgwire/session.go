@@ -128,6 +128,11 @@ type session struct {
 	catalogOIDs          []catalogOIDEntry
 	nextCatalogOID       uint32
 	transactionIsolation sqldriver.IsolationLevel
+	// transactionReadOnly is the access mode the open block began with, and
+	// transactionUsed records that the block has run a statement. SET
+	// TRANSACTION may change the block's modes only while it is unused.
+	transactionReadOnly bool
+	transactionUsed     bool
 	txSavedParams        map[string]string
 	txLocalParams        map[string]string
 	// readPolicy is the session's vibedb.read_policy; appliedReadPolicy is
@@ -1825,7 +1830,7 @@ func (s *session) prepare(
 		if err != nil {
 			return nil, asPGErrorIn(err, text)
 		}
-		if !cmd.all {
+		if !cmd.all && cmd.transaction == nil {
 			if _, _, ok := lookupParameter(cmd.name); !ok {
 				return nil, unsupportedParameter(cmd.name)
 			}
@@ -2293,6 +2298,7 @@ func (s *session) execute(p *portal, limit int32) error {
 		return nil
 
 	case stmt.kind == kindCopy:
+		s.transactionUsed = true
 		return s.executeCopy(stmt.copy)
 
 	case stmt.kind == kindListen:
@@ -2314,12 +2320,15 @@ func (s *session) execute(p *portal, limit int32) error {
 		return s.executeTransaction(stmt)
 
 	case isSavepointCommandKind(stmt.kind):
+		s.transactionUsed = true
 		return s.executeSavepoint(stmt)
 
 	case stmt.runtime != nil && stmt.runtime.ReturnsRows():
+		s.transactionUsed = true
 		return s.executeRuntimeQuery(p, limit)
 
 	case stmt.runtime != nil:
+		s.transactionUsed = true
 		return s.executeRuntimeExec(p)
 	}
 
@@ -2357,6 +2366,8 @@ func (s *session) executeTransaction(stmt *prepared) error {
 		err = s.sql.Begin(s.operationContext(), txOpts)
 		if err == nil {
 			s.transactionIsolation = txOpts.Isolation
+			s.transactionReadOnly = txOpts.ReadOnly
+			s.transactionUsed = false
 		}
 	case kindCommit:
 		s.closeRuntimePortals()
@@ -3161,6 +3172,9 @@ func (s *session) clearDirectPoolCaches() {
 // applySet assigns or resets a run-time parameter, announcing the change when
 // the parameter is one clients cache.
 func (s *session) applySet(cmd setCommand) error {
+	if cmd.transaction != nil {
+		return s.applySetTransaction(cmd.transaction)
+	}
 	inTx := s.sql != nil && s.sql.State() != sqldriver.SessionIdle
 	if cmd.all {
 		// RESET ALL names no parameter, so inside a transaction it is refused
@@ -3460,4 +3474,65 @@ func statementTimeoutCanceled() *pgError {
 func cancelPortal(p *portal) {
 	p.release()
 	p.state = portalExhausted
+}
+
+// applySetTransaction applies SET TRANSACTION and SET SESSION CHARACTERISTICS
+// AS TRANSACTION with the modes BEGIN accepts. The session form sets the
+// default_transaction_* parameters later BEGINs read. SET TRANSACTION changes
+// the open block's modes, which is possible only before the block has run a
+// statement: the block is begun again with the merged modes, exactly as if
+// BEGIN had named them, and the backend refuses what BEGIN would refuse.
+func (s *session) applySetTransaction(cmd *setTransaction) error {
+	if cmd.session {
+		if cmd.isolation {
+			value := "read committed"
+			switch cmd.mode.isolation {
+			case sqldriver.IsolationRepeatableRead:
+				value = "repeatable read"
+			case sqldriver.IsolationSerializable:
+				value = "serializable"
+			}
+			if err := s.applySet(setCommand{name: "default_transaction_isolation", value: value}); err != nil {
+				return err
+			}
+		}
+		if cmd.access {
+			value := "off"
+			if cmd.mode.readOnly {
+				value = "on"
+			}
+			if err := s.applySet(setCommand{name: "default_transaction_read_only", value: value}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if s.sql == nil || s.sql.State() != sqldriver.SessionInTransaction || s.implicitExtended {
+		return newError(sqlstateNoActiveTransaction,
+			"SET TRANSACTION can only be used in transaction blocks")
+	}
+	if s.transactionUsed {
+		return newError(sqlstateActiveSQLTransaction,
+			"SET TRANSACTION must be called before any query or savepoint in the transaction block")
+	}
+	previous := sqldriver.TxOptions{Isolation: s.transactionIsolation, ReadOnly: s.transactionReadOnly}
+	next := previous
+	if cmd.isolation {
+		next.Isolation = cmd.mode.isolation
+	}
+	if cmd.access {
+		next.ReadOnly = cmd.mode.readOnly
+	}
+	ctx := s.operationContext()
+	if err := s.sql.Rollback(ctx); err != nil {
+		return asPGError(err)
+	}
+	if err := s.sql.Begin(ctx, next); err != nil {
+		if restoreErr := s.sql.Begin(ctx, previous); restoreErr != nil {
+			return asPGError(errors.Join(err, restoreErr))
+		}
+		return asPGError(err)
+	}
+	s.transactionIsolation, s.transactionReadOnly = next.Isolation, next.ReadOnly
+	return nil
 }

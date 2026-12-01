@@ -10,10 +10,11 @@ type UnsupportedSQLCase struct {
 
 // UnsupportedSQLCases is intentionally small but crosses the major missing
 // statement families. The SQL parser owns the complete taxonomy; this manifest
-// makes both public adapters execute representative entries from it.
+// makes both public adapters execute representative entries from it, and each
+// entry is refused by both with the same reason.
 var UnsupportedSQLCases = []UnsupportedSQLCase{
-	{ID: "copy", Statement: "COPY docs TO STDOUT", ReasonContains: "COPY is not supported"},
 	{ID: "lock", Statement: "LOCK TABLE docs IN ACCESS EXCLUSIVE MODE", ReasonContains: "there is no SQL lock manager"},
-	{ID: "cte", Statement: "WITH x AS (SELECT 1) SELECT * FROM x", ReasonContains: "common table expressions"},
-	{ID: "listen", Statement: "LISTEN changes", ReasonContains: "asynchronous notification"},
+	{ID: "maintenance", Statement: "VACUUM docs", ReasonContains: "storage maintenance"},
+	{ID: "procedure", Statement: "CALL refresh_docs()", ReasonContains: "there are no stored procedures"},
+	{ID: "recursive_search", Statement: "WITH RECURSIVE x(id) AS (SELECT id FROM docs UNION ALL SELECT id FROM x) SEARCH DEPTH FIRST BY id SET ord SELECT id FROM x", ReasonContains: "SEARCH"},
 }

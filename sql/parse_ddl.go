@@ -1071,28 +1071,20 @@ func jsonTypeOf(name []byte) (JSONType, bool) {
 // refusedTypeReason names the types that exist in other dialects, have no JSON
 // counterpart, and are therefore refused rather than mapped. Refusing by name
 // with a reason is the difference between "unknown type" — which reads as a
-// typo — and an answer.
+// typo — and an answer. It is consulted only for names jsonTypeOf does not
+// map; the date/time, UUID, BYTEA, network, MONEY, CHAR, XML, and JSONB names
+// are accepted there as string or ANY aliases.
 func refusedTypeReason(name []byte) (string, bool) {
 	switch string(name) {
-	case "DATE", "TIME", "DATETIME", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL":
-		return "JSON has no date or time value, so a column of one would be a string or a number by an unwritten convention this engine could not enforce", true
-	case "UUID":
-		return "JSON has no UUID value; store it as STRING, which is what its textual form already is", true
-	case "BYTEA", "BLOB", "BINARY", "VARBINARY":
+	case "BLOB", "BINARY", "VARBINARY":
 		return "JSON has no byte string; store it as STRING with an encoding your application chooses", true
 	case "ENUM":
 		return "the schema constrains types rather than value sets, so an enumeration would be accepted and never checked", true
-	case "MONEY":
-		return "MONEY has fixed fractional and locale-dependent currency semantics this engine cannot enforce; use NUMBER for an exact JSON decimal", true
-	case "CHAR", "CHARACTER", "NCHAR":
-		return "a bare fixed-width character type implies length and padding semantics this engine cannot enforce; use STRING or VARCHAR", true
 	case "NVARCHAR":
 		return "its omitted-length semantics vary by SQL dialect and are not part of this PostgreSQL-oriented subset; use STRING or VARCHAR", true
-	case "JSONB":
-		return "JSONB normalizes object order, duplicate keys, whitespace, and number spellings, while this engine preserves JSON text; use JSON or ANY", true
 	case "RECORD", "STRUCT":
 		return "a composite type promises a declared field shape, while OBJECT constrains only the JSON kind; use OBJECT", true
-	case "GEOMETRY", "GEOGRAPHY", "POINT", "INET", "CIDR", "MACADDR", "XML":
+	case "GEOMETRY", "GEOGRAPHY", "POINT":
 		return "this engine stores JSON and has no such value", true
 	}
 	return "", false

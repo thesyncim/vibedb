@@ -102,7 +102,7 @@ func TestUnsupportedSQLManifestIsComplete(t *testing.T) {
 		}
 		seen[c.ID] = true
 	}
-	for _, id := range []string{"copy", "lock", "cte", "listen"} {
+	for _, id := range []string{"lock", "maintenance", "procedure", "recursive_search"} {
 		if !seen[id] {
 			t.Fatalf("unsupported SQL matrix is missing %q", id)
 		}

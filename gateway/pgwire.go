@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -182,6 +183,18 @@ func (s *postgresSession) AutocommitWrites() bool {
 }
 func (s *postgresSession) DirectAutocommit() bool {
 	return s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write != nil
+}
+
+// CopyRowLimit implements pgwire.BackendCopyRowLimit. An interactive
+// transaction commits at most replicatedstate.MaxDistinctMutations writes per
+// table per shard group; past that its COMMIT fails. Bounding a COPY by the
+// per-group cap keeps every load committable however its rows spread, so a
+// larger load is refused up front instead of failing at COMMIT.
+func (s *postgresSession) CopyRowLimit() int {
+	if s.backend != nil && s.backend.DistributedTxn != nil {
+		return replicatedstate.MaxDistinctMutations
+	}
+	return 0
 }
 // SetReadPolicy implements pgwire.BackendSessionReadPolicySetter. Follower
 // and stale reads both need RF3 replicas (the barrier, and the stale
@@ -830,6 +843,21 @@ func (p *postgresStatement) Close() error {
 	delete(p.session.statements, p)
 	return nil
 }
+// lockingReadError refuses SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY
+// SHARE, with or without SKIP LOCKED or NOWAIT, by name. The cluster takes no
+// row locks, and no commit path proves the guarantee a lock gives: a block
+// that read a row FOR UPDATE commits its own writes even after a standalone
+// write to that row has committed, because the standalone durable path does
+// not pass through the interactive transaction's read validation. Running
+// the clause as a plain read would lock nothing while claiming to.
+func (p *postgresStatement) lockingReadError() error {
+	if p.tree == nil || p.tree.LockMode == sqlast.RowLockNone {
+		return nil
+	}
+	return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
+		"SELECT ... FOR UPDATE/SHARE is not supported on the cluster endpoint: it takes no row locks, and a concurrent write to the rows read would not stop the transaction from committing")
+}
+
 func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
 	s := p.session
 	if s.state == driver.SessionClosed {
@@ -840,6 +868,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	if s.flag.Canceled() {
 		return query.ErrCanceled
+	}
+	if err := p.lockingReadError(); err != nil {
+		return err
 	}
 	ctx, err := s.beginStatement(ctx)
 	if err != nil {
@@ -884,6 +915,13 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return err
 		}
 		return nil
+	}
+	if p.explain && p.analyze && s.distTx != nil {
+		// EXPLAIN ANALYZE executes through the standalone distributed path, not
+		// at the transaction's read cut; inside a block it would measure a read
+		// of a different snapshot than the block's own statements see.
+		return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
+			"EXPLAIN ANALYZE is not supported inside a transaction block on the cluster endpoint; run it as a standalone statement")
 	}
 	if !p.explain && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil)) {
 		dtx := s.distTx
@@ -985,11 +1023,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 	}
 	profile := s.backend.Executor.profileFor(ClassBatch)
-	if s.readPolicy != shardservice.ReadStrong && p.tree != nil && p.tree.LockMode == sqlast.RowLockNone {
+	if s.readPolicy != shardservice.ReadStrong {
 		// profileFor returned this execution's copy; the shared profile and
 		// every other session on the Executor are untouched. A locking SELECT
-		// is not read-only in PostgreSQL's sense, so it stays on the leader.
-		// The cut is minted from Staleness when this execution routes.
+		// never reaches this path (see lockingReadError). The cut is minted
+		// from Staleness when this execution routes.
 		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
 	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 4)

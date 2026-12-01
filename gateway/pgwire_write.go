@@ -16,6 +16,7 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 func (p *postgresStatement) Exec(context.Context, []any) (driver.Result, error) {
@@ -547,12 +548,21 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.state == driver.SessionFailedTransaction {
 		return nil, driver.ErrTransactionFailed
 	}
+	// Inside an explicit transaction every write is staged in the interactive
+	// transaction or refused there. Nothing falls back to the autocommit path:
+	// a statement committed by itself would survive the block's ROLLBACK.
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
-		res, fallback, err := p.execDistributedWrite(ctx, args)
-		if !fallback {
-			return res, err
-		}
-		return p.execAutoCommitWrite(ctx, args)
+		return p.execDistributedWrite(ctx, args)
+	}
+	// The durable autocommit path commits INSERT ... VALUES and exact
+	// primary-key UPDATE through a direct recipe that carries no RETURNING
+	// documents, so it answered both with no rows after committing. Those two
+	// shapes run in their own interactive transaction, which stages and
+	// returns the complete written document; every other RETURNING shape
+	// returns its rows through the durable path.
+	if p.returning != nil && s.state == driver.SessionIdle && s.backend != nil &&
+		s.backend.DistributedTxn != nil && p.directReturningLosesRows() {
+		return p.execDistributedWrite(ctx, args)
 	}
 	if s.state == driver.SessionInTransaction {
 		if s.backend == nil || s.backend.WriteBatch == nil || p.returning != nil || p.insertSelectSQL != "" {
@@ -579,6 +589,35 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 		return nil, sqlast.NewFeatureNotSupportedError(p.text, 0, "distributed writes require auto-commit mode")
 	}
 	return p.execAutoCommitWrite(ctx, args)
+}
+
+// directReturningLosesRows reports a RETURNING statement the durable direct
+// path would commit without returning its rows: INSERT ... VALUES, and UPDATE
+// whose condition is one exact primary-key equality.
+func (p *postgresWriteStatement) directReturningLosesRows() bool {
+	statement, err := sqlast.ParseStatement(p.text)
+	if err != nil {
+		return false
+	}
+	switch statement.Kind {
+	case sqlast.KindInsert:
+		return statement.Insert != nil && statement.Insert.Source == nil
+	case sqlast.KindUpdate:
+		if statement.Update == nil {
+			return false
+		}
+		snapshot := p.session.backend.Executor.catalog.Current()
+		if snapshot == nil {
+			return false
+		}
+		entry, ok := snapshot.replicatedTableAtBytes(byteview.Bytes(statement.Update.Table))
+		if !ok {
+			return false
+		}
+		profile, ok := snapshot.replicatedTableProfileAt(entry)
+		return ok && replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKey)
+	}
+	return false
 }
 
 func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args []any) (*Result, error) {
@@ -630,11 +669,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		return nil, ErrDurableSQLRequest
 	}
 	if s.backend != nil && s.backend.DistributedTxn != nil && p.table != "" {
-		maxSelf := 0
-		if s.distTx != nil && s.distTx.IsClean() {
-			maxSelf = 1
-		}
-		if s.backend.DistributedTxn.ActiveTxnCount() <= maxSelf {
+		if s.backend.DistributedTxn.ActiveTxnCount() == 0 {
 			if inv, ok := s.backend.DistributedTxn.Participants().(interface{ InvalidateTable(string) }); ok {
 				inv.InvalidateTable(p.table)
 			}
@@ -643,60 +678,51 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	return result, nil
 }
 
-func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (*Result, bool, error) {
+func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (*Result, error) {
 	s := p.session
 	if len(args) != p.params {
-		return nil, false, ErrPlanParameters
+		return nil, ErrPlanParameters
 	}
 	if s.flag.Canceled() {
-		return nil, false, query.ErrCanceled
+		return nil, query.ErrCanceled
 	}
 	var err error
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer s.endStatement()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
-		wasClean := s.distTx.IsClean()
 		res, returningDocs, err := s.distTx.ExecSQLWithReturning(ctx, p.text, args)
 		if err != nil {
-			var unsupported *sqlast.FeatureNotSupportedError
-			if wasClean && s.backend.Write != nil && errors.As(err, &unsupported) {
-				return nil, true, nil
-			}
-			return nil, false, err
+			return nil, err
 		}
 		return &Result{
 			Kind:          shardservice.ResponseCompletion,
 			RowsAffected:  res.RowsAffected,
 			ReturningDocs: returningDocs,
-		}, false, nil
+		}, nil
 	}
 	if s.state != driver.SessionIdle {
-		return nil, false, driver.ErrNoTransaction
+		return nil, driver.ErrNoTransaction
 	}
 	dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	res, returningDocs, err := dtx.ExecSQLWithReturning(ctx, p.text, args)
 	if err != nil {
 		_ = dtx.Rollback(ctx)
-		var unsupported *sqlast.FeatureNotSupportedError
-		if s.backend.Write != nil && errors.As(err, &unsupported) {
-			return nil, true, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
 	if _, err := dtx.Commit(ctx); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	return &Result{
 		Kind:          shardservice.ResponseCompletion,
 		RowsAffected:  res.RowsAffected,
 		ReturningDocs: returningDocs,
-	}, false, nil
+	}, nil
 }
 
 func postgresDMLParameterTypes(

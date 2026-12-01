@@ -46,10 +46,10 @@ import "strings"
 // one edit and tells them exactly what was dropped; accepting costs them a
 // constraint they believe they have.
 //
-// The types with no mapping at all are refused by name: DATE, TIME, TIMESTAMP,
-// UUID, BYTEA, BLOB, and the rest. JSON has no date and no byte string, so
-// there is nothing for them to become that would not be a second convention
-// invented here and enforced nowhere.
+// Date/time, UUID, BYTEA, network, and XML names are accepted as STRING
+// aliases: the column holds a JSON string that is never validated as such a
+// value. Types with no mapping at all are refused by name: BLOB, ENUM,
+// RECORD, GEOMETRY, and the rest (see refusedTypeReason).
 
 // A JSONType is a set of JSON types one column may hold. The values are a bit
 // set so a column may accept several — which is how NULL is spelled: a column

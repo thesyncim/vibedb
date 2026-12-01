@@ -25,7 +25,7 @@ scenario. See [build and test](../development/build-and-test.md) and
 | [`bench-gate.yml`](../../.github/workflows/bench-gate.yml) | Allocation gate (`allocs/op`, `B/op` vs base; time not gated) | PR | `go run ./bench/gate` |
 | [`packed-simd.yml`](../../.github/workflows/packed-simd.yml) | SIMD parity, `checkptr` race, scalar fallback, AMD64 AVX2 extrema check | PR (packed), manual | `VIBEDB_TEST_REQUIRE_AVX2=1` |
 | [`packed-read-throughput.yml`](../../.github/workflows/packed-read-throughput.yml) | Observation-only ABBA packed scan/point benchmarks (no threshold) | PR (packed) | none |
-| [`postgresql-compatibility.yml`](../../.github/workflows/postgresql-compatibility.yml) | Pinned PostgreSQL 18.6 regression corpus via `pgwire` | Nightly, manual | `integration/pgcompat/run-postgres-regression.sh` |
+| [`postgresql-compatibility.yml`](../../.github/workflows/postgresql-compatibility.yml) | Pinned PostgreSQL 18.6 regression corpus via `pgwire`. It records mismatches but gates no SQL result: `approved-tests.txt` lists 0 tests, so only timeouts and client failures fail it | Nightly, manual | `integration/pgcompat/run-postgres-regression.sh` |
 | [`p01-apply-10m.yml`](../../.github/workflows/p01-apply-10m.yml) | Point update on 10M rows within page-read/split/alloc/growth bounds | Manual, label | `VIBEDB_APPLY_10M=1` |
 | [`docs.yml`](../../.github/workflows/docs.yml) | Markdown links, anchors, and structure | PR, `main` | `make docs-check` |
 
