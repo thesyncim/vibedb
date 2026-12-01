@@ -282,6 +282,7 @@ type ownerRequest struct {
 	retirementProof       *ReplicaRetirementProof
 	retirementAuthorized  bool
 	ownershipDrainExpired bool
+	ownershipRelease      bool
 	install               ExecutionGroup
 	pointReadSlot         *pointReadViewSlot
 	registryChange        func(func(func()) error) error
@@ -1084,6 +1085,9 @@ type ownerMember struct {
 	permit            *servingFencePermit
 	pointReadSlot     *pointReadViewSlot
 	ownershipProposal *ownershipProposal
+	// quiescedTerm is the leadership term in which memberProposalQuiesced was
+	// latched. A latch from an older term belongs to a superseded transition.
+	quiescedTerm uint64
 	// Closed-timestamp state, cleared as one unit by resetClosedTimestamp.
 	// closedTimestamp/closedApplied is this replica's own servable watermark;
 	// pendingWrite* clamps a leader's emission below its earliest uncommitted
@@ -1111,6 +1115,11 @@ type ownershipProposal struct {
 	command CommandFence
 	term    uint64
 	digest  [32]byte
+	// applied is the published apply index observed before proposing. The
+	// accepted copy can only apply above it, so a durable refusal of the same
+	// bytes above it settles this proposal as refused.
+	applied uint64
+	data    []byte
 }
 
 // ReplicaRetirementRequest is the exact final local-source fence for one
@@ -2443,7 +2452,8 @@ func (owner *Owner) handle(request ownerRequest) error {
 			// Once the applied epochs have moved, a command that matches them
 			// is the post-publish write and must be admitted. Until then, user
 			// data stays out of the registry while topology still runs.
-			if owner.memberEpochsLagApplied(request.group, member.command) {
+			if owner.memberEpochsLagApplied(request.group, member.command) ||
+				owner.ownershipQuiesceSuperseded(request.group, &member) {
 				member.state = memberServing
 				owner.storeOwnerMember(request.group, member)
 			} else {
@@ -2646,6 +2656,10 @@ func (owner *Owner) handle(request ownerRequest) error {
 			}
 		}
 	case requestOwnershipTransition:
+		if request.ownershipRelease {
+			owner.releaseOwnershipQuiesce(request.fence)
+			break
+		}
 		reply.err = owner.applyOwnershipTransition(request.fence, request.data, request.ownershipDrainExpired)
 	case requestSplitSourceLeadership:
 		err := owner.beginLeaderTransfer(request)
@@ -3482,6 +3496,7 @@ func (owner *Owner) applyOwnershipTransition(fence ServingFence, command []byte,
 	}
 	digest := sha256.Sum256(command)
 	member.state = memberProposalQuiesced
+	member.quiescedTerm = status.Term
 	owner.storeOwnerMember(fence.Group, member)
 	if pending := member.ownershipProposal; pending != nil &&
 		pending.term == status.Term && pending.command == fence.Command {
@@ -3490,7 +3505,13 @@ func (owner *Owner) applyOwnershipTransition(fence ServingFence, command []byte,
 			owner.storeOwnerMember(fence.Group, member)
 			return ErrServingFence
 		}
-		return nil
+		if !owner.ownershipProposalRefused(fence.Group, pending) {
+			return nil
+		}
+		// The accepted copy applied as a recorded refusal. Forget it so this
+		// retry is admitted against the current state and proposed afresh.
+		member.ownershipProposal = nil
+		owner.storeOwnerMember(fence.Group, member)
 	}
 	// New user data is already refused. Wait briefly so admitted data can finish,
 	// then propose even if a topology command is still registered. Leaving the
@@ -3503,9 +3524,68 @@ func (owner *Owner) applyOwnershipTransition(fence ServingFence, command []byte,
 		owner.storeOwnerMember(fence.Group, member)
 		return err
 	}
-	member.ownershipProposal = &ownershipProposal{command: fence.Command, term: status.Term, digest: digest}
+	member.ownershipProposal = &ownershipProposal{
+		command: fence.Command, term: status.Term, digest: digest,
+		applied: publication.Applied, data: command,
+	}
 	owner.storeOwnerMember(fence.Group, member)
 	return nil
+}
+
+// ownershipProposalRefused reports whether the group durably refused the
+// exact pending proposal at apply. A refusal is a no-op on every replica, so
+// settling it here only lets the retry re-propose; it can never hide an
+// applied transition.
+func (owner *Owner) ownershipProposalRefused(group raftmember.GroupKey, pending *ownershipProposal) bool {
+	state, err := owner.host.SnapshotState(group)
+	return err == nil && state.TransitionRefusal.RefusedAfter(pending.data, pending.applied)
+}
+
+// releaseOwnershipQuiesce drops a user-data latch that no admitted proposal
+// backs: its transition was cancelled while still waiting for admitted data
+// to drain. A latch backing an accepted proposal stays until that proposal
+// settles.
+func (owner *Owner) releaseOwnershipQuiesce(fence ServingFence) {
+	member, found := owner.members[fence.Group]
+	if !found || member.state != memberProposalQuiesced || !servingFenceMatchesIdentity(fence, member) {
+		return
+	}
+	if pending := member.ownershipProposal; pending != nil && pending.term == member.quiescedTerm &&
+		!owner.ownershipProposalRefused(fence.Group, pending) {
+		return
+	}
+	member.state = memberServing
+	member.ownershipProposal = nil
+	owner.storeOwnerMember(fence.Group, member)
+}
+
+// submitOwnershipQuiesceRelease sends the release through the serialized
+// lane after any earlier request from the same caller. It outlives the
+// caller's context because the latch it clears outlives that context.
+func (owner *Owner) submitOwnershipQuiesceRelease(ctx context.Context, fence ServingFence) {
+	_, _ = owner.enqueue(context.WithoutCancel(ctx), ownerRequest{
+		kind: requestOwnershipTransition, group: fence.Group, fence: fence,
+		ownershipRelease: true,
+	})
+}
+
+// ownershipQuiesceSuperseded reports whether a user-data latch outlived the
+// transition that set it: leadership moved to another term, or its accepted
+// proposal was durably refused and nothing re-proposed it.
+func (owner *Owner) ownershipQuiesceSuperseded(group raftmember.GroupKey, member *ownerMember) bool {
+	status, err := owner.host.Status(group)
+	if err != nil {
+		return false
+	}
+	if status.Term != member.quiescedTerm {
+		return true
+	}
+	if pending := member.ownershipProposal; pending != nil && pending.term == status.Term &&
+		owner.ownershipProposalRefused(group, pending) {
+		member.ownershipProposal = nil
+		return true
+	}
+	return false
 }
 
 func ownershipTransitionMatchesFence(
@@ -5392,9 +5472,18 @@ func (owner *Owner) ProposeOwnershipTransition(
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			// Nothing was admitted: the drain wait latched user data off and
+			// this caller is leaving. Release the latch so a cancelled
+			// transition cannot leave the source refusing user data.
+			owner.submitOwnershipQuiesceRelease(ctx, fence)
 			return context.Cause(ctx)
 		case <-timer.C:
 		}
+	}
+	if err != nil && !errors.Is(err, ErrOutcomeUnknown) {
+		// A definite refusal releases any latch this call set and no accepted
+		// proposal backs; the owner keeps a latch an in-flight proposal owns.
+		owner.submitOwnershipQuiesceRelease(ctx, fence)
 	}
 	if err != nil && context.Cause(ctx) != nil {
 		return errors.Join(ErrOutcomeUnknown, err)
