@@ -142,9 +142,14 @@ See [durability](durability.md) for per-platform sync barriers.
   (nothing executes; the client gets a retryable expired error). A request
   naming a target that a completed split superseded stays stuck with its
   intents held (exported as `vibedb_txn_recovery_stuck`); interactive
-  `BEGIN` transactions are not recovered; a split's seal does not demand a
-  recovery pass and benefits only from background passes
+  `BEGIN` transactions are not recovered
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
+  A split's seal and a replica move's ownership step wait on barrier
+  `source_transactions_active` while the group holds an open transaction and
+  demand a recovery pass; a stuck request or an interactive transaction on
+  the group holds the split before its seal, or the move at four voters,
+  until it settles
+  ([transaction barriers](design/topology-changes.md#transaction-barriers)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`

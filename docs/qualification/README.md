@@ -52,6 +52,29 @@ scenario. See [build and test](../development/build-and-test.md) and
 - **Kubernetes RF3 (Kind):** Three-worker Kind cluster render, bootstrap,
   rolling restart, and readiness check.
 
+## Client load during topology gates
+
+What each topology gate runs while its split or move executes:
+
+- **`dev-hot-split.yml`:** the pressure that admits each split is serial
+  point reads on one connection; once the split is seen the test only polls
+  the catalog and operation row, so the split runs without client traffic.
+  Writes (seed inserts, per-shard updates, the indexed table's
+  insert/update/delete checks) run only before admission or after the split
+  completes.
+- **`ci.yml` `hot-shard-mutation`:** the replica move runs after its writes
+  finish, with no traffic. The explicitly admitted split runs under four
+  serial single-row `UPDATE`s on one key, two before and two after a source
+  leader kill and follower pause.
+- **`seamless-scale-in-out.yml`:** node join, rebalance and decommission
+  (replica moves, no splits) under open-loop load: about one in five jobs is
+  an autocommit single-row `INSERT` on a PK-only table, the rest are point
+  reads; no statement or transaction spans groups.
+
+None of these gates runs multi-group transactions or concurrent writes
+against a group while it splits, and none publishes a second topology
+operation on a distribution while a split on it is open.
+
 ## Seamless-scale profiles
 
 `TestSeamlessScaleInOutProcessQualification` selects bounds via

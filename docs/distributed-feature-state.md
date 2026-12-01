@@ -390,13 +390,14 @@ vibedb-shard serve-rf3 installs the authenticated recovery reader. vibedb-gatewa
 structured requests from replicated ledger state, reuses the sealed program after admission, and
 exposes terminal ACK plus bounded collection. Recovery authority is replicated. The gateway also
 runs a background recovery driver on the controller interval, while it holds the controller
-lease, plus an immediate pass on a ledger range whose Create was refused for capacity: it drives
-requests no client is retrying to their terminal, and settles Planning requests whose planning
-lease expired as not executed; the production lease is 2^20 ledger applies and page appends do
-not renew it, so a quiet ledger does not reclaim an abandoned Planning request. The PostgreSQL
-outbox reports such a statement as retryable SQLSTATE 40001 and moves its lane to the next
-issuer sequence. Its per-page observation map is pacing state, not authority; every step it
-takes is a ledger CAS.
+lease, plus an immediate pass on a ledger range whose Create was refused for capacity, and a
+pass over every ledger range when a split or replica-move controller pass waits on
+source_transactions_active: it drives requests no client is retrying to their terminal, and
+settles Planning requests whose planning lease expired as not executed; the production lease is
+2^20 ledger applies and page appends do not renew it, so a quiet ledger does not reclaim an
+abandoned Planning request. The PostgreSQL outbox reports such a statement as retryable SQLSTATE
+40001 and moves its lane to the next issuer sequence. Its per-page observation map is pacing
+state, not authority; every step it takes is a ledger CAS.
 
 _Evidence:_ [E44](#evidence-44), [E108](#evidence-108), [E109](#evidence-109), [E110](#evidence-110)
 
