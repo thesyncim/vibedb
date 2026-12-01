@@ -18,8 +18,8 @@ func TestGenerationMigrationManifestStoreFallsBackAcrossTornAdvance(t *testing.T
 	}
 	m := GenerationMigrationManifest{
 		StoreID: testStoreID, MigrationID: [16]byte{2}, Phase: GenerationMigrationCopying,
-		SourceGeneration: 3, TargetGeneration: 4, ReservedOffset: 1 << 20, ReservedBytes: 8 << 20,
-		FirstLogicalID: 10, LogicalIDCount: 100, SourceFileEnd: 1 << 20,
+		SourceGeneration: 3, TargetGeneration: 4,
+		SourceFileEnd:     1 << 20,
 		SourcePrimaryRoot: PageRef{Offset: 64 << 10, LogicalID: GlobalTabletCatalogRootLogicalID, Generation: 3, Length: GlobalTabletCatalogRootBytes, Kind: PagePrimaryCatalog},
 		Cursor:            []byte("a"),
 	}
@@ -67,8 +67,8 @@ func TestGenerationMigrationManifestStoreRejectsDivergentEqualSequence(t *testin
 	}
 	m := GenerationMigrationManifest{
 		StoreID: testStoreID, MigrationID: [16]byte{2}, Phase: GenerationMigrationCopying,
-		SourceGeneration: 3, TargetGeneration: 4, ReservedOffset: 1 << 20, ReservedBytes: 8 << 20,
-		FirstLogicalID: 10, LogicalIDCount: 100, SourceFileEnd: 1 << 20,
+		SourceGeneration: 3, TargetGeneration: 4,
+		SourceFileEnd:     1 << 20,
 		SourcePrimaryRoot: PageRef{Offset: 64 << 10, LogicalID: GlobalTabletCatalogRootLogicalID, Generation: 3, Length: GlobalTabletCatalogRootBytes, Kind: PagePrimaryCatalog},
 		Cursor:            []byte("a"),
 	}

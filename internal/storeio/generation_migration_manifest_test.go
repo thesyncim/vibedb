@@ -13,8 +13,6 @@ func TestGenerationMigrationManifestCanonicalAndCrashRejecting(t *testing.T) {
 		SourceGeneration: 41, TargetGeneration: 42,
 		CapturedSequence: 99, AppliedSequence: 87,
 		SourceFileEnd: 1 << 20, TargetFileEnd: 512 << 10,
-		ReservedOffset: 2 << 20, ReservedBytes: 8 << 20,
-		FirstLogicalID: 100, LogicalIDCount: 1000,
 		SourcePrimaryRoot: PageRef{
 			Offset: 64 << 10, LogicalID: GlobalTabletCatalogRootLogicalID,
 			Generation: 41, Length: GlobalTabletCatalogRootBytes,
@@ -57,14 +55,14 @@ func TestGenerationMigrationManifestCanonicalAndCrashRejecting(t *testing.T) {
 	next.AppliedSequence = next.CapturedSequence
 	next.TargetFileEnd++
 	next.TargetPrimaryRoot = PageRef{
-		Offset: m.ReservedOffset, LogicalID: GlobalTabletCatalogRootLogicalID,
+		Offset: 2 << 20, LogicalID: GlobalTabletCatalogRootLogicalID,
 		Generation: 42, Length: GlobalTabletCatalogRootBytes,
 		Kind: PagePrimaryCatalog,
 	}
 	if err := ValidateGenerationMigrationAdvance(m, next); err == nil {
 		t.Fatal("Ready advance without a retirement list accepted")
 	}
-	listAt := m.ReservedOffset + 64<<10
+	listAt := uint64(2<<20) + 64<<10
 	next.RetirementList = GenerationMigrationRetirementListHead{
 		Tail:  PageRef{Offset: listAt, LogicalID: 500, Generation: 42, Length: 4096, Kind: PageMigrationRetirementList},
 		Pages: 1, Entries: 3, Start: listAt,
@@ -88,8 +86,7 @@ func TestGenerationMigrationManifestStagesCrashDiscoverableExtent(t *testing.T) 
 	m := GenerationMigrationManifest{
 		StoreID: [16]byte{1}, MigrationID: [16]byte{2},
 		Phase: GenerationMigrationCopying, SourceGeneration: 9, TargetGeneration: 10,
-		SourceFileEnd: 1 << 20, ReservedOffset: 1 << 20, ReservedBytes: 4096,
-		FirstLogicalID: 50, LogicalIDCount: 1,
+		SourceFileEnd:     1 << 20,
 		SourcePrimaryRoot: PageRef{Offset: 64 << 10, LogicalID: GlobalTabletCatalogRootLogicalID, Generation: 9, Length: GlobalTabletCatalogRootBytes, Kind: PagePrimaryCatalog},
 	}
 	pending := m
