@@ -10,13 +10,16 @@ on-disk formats can change between commits.
 ## Status
 
 - Most mature: the embedded engine. It provides JSON collections, exact
-  indexes, full-text search, serializable transactions, and crash recovery,
-  and it runs on Linux and macOS.
+  indexes, full-text search, serializable transactions, and crash recovery.
+  CI runs the unit, SQL, SIMD, and storage race suites on Linux amd64 and
+  arm64 only; on macOS (`macos-latest`) it runs only the portable sealed-store
+  tests. No CI job builds for macOS amd64.
 - Development-grade: embedded SQL, the PostgreSQL wire frontend, and the RF3
   cluster. These include distributed transactions, follower reads, online
-  splits and scaling, backup and point-in-time recovery, and the Kubernetes
-  operator. Process-level fault, scaling, split, and restore tests run on
-  Linux only.
+  splits and scaling, backup and point-in-time recovery, and a Kind
+  qualification lane for Kubernetes (there is no reconciling operator). One
+  three-process RF3 replica-replacement test also runs on macOS; process-level
+  fault, scaling, split, and restore tests run on Linux only.
 - Not supported: reopening data with a different build, rolling mixed-version
   upgrades, and full PostgreSQL compatibility.
 
@@ -87,15 +90,15 @@ Query and SQL
 - Embedded `database/sql` driver with tables, views, foreign keys, sequences, and savepoints.
 
 PostgreSQL wire
-- Works with `psql`, `pgx`, `lib/pq`, and JDBC for the supported subset of SQL.
+- Works with `psql`, `pgx`, and `lib/pq` for the supported subset of SQL (CI runs all three). JDBC: manual probe only, not run in CI.
 - TLS with SCRAM-SHA-256 authentication, `COPY`, `LISTEN`/`NOTIFY`, and SQL roles and grants.
 
 Cluster and replication
-- Multi-Raft replication with three replicas per group and exactly-once writes.
+- Multi-Raft replication with three replicas per group. Writes are exactly-once per authenticated request identity: native `exec_batch` requests and the gateway's internal durable-request outbox. A PostgreSQL client has no replay identity of its own; after an unknown outcome (`40003`) it must reconcile, not retry.
 - Multi-shard transactions, follower reads, online splits, and online scaling.
 
 Operations
-- Prometheus metrics, health endpoints, and OpenTelemetry tracing.
+- Prometheus metrics, health endpoints, slow-query logging, and `pg_stat_*` views.
 - Backup and restore for embedded and cluster data, plus offline verification.
 - Cluster CLI for certificates, joining nodes, rebalancing, and decommissioning.
 

@@ -71,9 +71,12 @@ VALUES ('employee-0001', 'Ada', 'Platform', 1, true);
 SELECT id, name, team, score, active FROM employees WHERE id = 'employee-0001';
 ```
 
-RF3 SQL writes are durable autocommit statements (no explicit write
-transactions or `RETURNING`). To pre-create tables at startup, pass
-`--table-schema <file>` (must be repeated on restart).
+A standalone RF3 SQL write is one durable statement; `RETURNING` and
+`BEGIN`…`COMMIT` blocks are supported with the limits in
+[PostgreSQL wire](../api/pgwire.md) (`TestPGXClusterEndpoint` in
+`integration/pgclient` drives both through `cluster dev`). To pre-create a table, pass
+`--table-schema <file>`; the root's `tables.vibejson` inventory retains it, so
+a restart does not need the flag again.
 
 ## 4. Stop and verify restart
 

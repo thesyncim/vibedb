@@ -109,10 +109,11 @@ if cur.Next() {
 
 ## Distributed RF3 differences
 
-RF3 SQL via the gateway is **autocommit-only** for SQL writes (`INSERT VALUES`,
-branch-aware `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and exact-PK
-or non-PK `UPDATE`/`DELETE` without `RETURNING`, `ORDER BY`/`LIMIT`, nested
-targets, or PK moves). Computed top-level `UPDATE` assignments and non-PK
+RF3 SQL via the gateway runs a standalone write as one durable statement
+(`INSERT VALUES`, branch-aware `ON CONFLICT DO NOTHING/UPDATE`,
+`INSERT ... SELECT`, and exact-PK or non-PK `UPDATE`/`DELETE` without
+`ORDER BY`/`LIMIT`, nested targets, or PK moves); `RETURNING` and
+`BEGIN`…`COMMIT` blocks follow [PostgreSQL wire](pgwire.md). Computed top-level `UPDATE` assignments and non-PK
 mutations evaluate against a committed preimage with old-length + SHA-256 CAS
 fencing for idempotent replay. Interactive multi-shard transactions with HLC
 global MVCC live in `internal/distributedtxn`. See
