@@ -97,13 +97,6 @@ jobs:
                 contains("quiesce_complete=true") and
                 contains("freeze_post_window_read=true") and
                 contains("freeze_fallback_exercised=true") and
-                contains("freeze_long_reads=") and
-                contains("freeze_long_max=") and
-                contains("new_leader_after=") and
-                contains("freeze_slow_reads=") and
-                contains("freeze_stale_hedges=") and
-                contains("freeze_stale_hedge_wins=") and
-                contains("final_exact=true") and
                 contains("warm_follower_served=") and
                 contains("quiesce_follower_closed=") and
                 contains("freeze_follower_closed=") and
@@ -111,7 +104,24 @@ jobs:
                 contains("thaw_follower_closed=") and
                 contains("ryw_before=") and
                 contains("ryw_after=") and
-                contains("acked_rows="))) | .Test' \
+                contains("acked_rows=") and
+                contains("final_exact=true"))) | .Test' \
+            "${result}" | wc -l)" -eq 3
+          test "$(jq -r --arg test_name "${test_name}" \
+            'select(.Action == "output" and .Test == $test_name and
+              (.Output | contains("stale read RF3 freeze:") and
+                contains("freeze_long_reads=") and
+                contains("freeze_long_max=") and
+                contains("new_leader_after=") and
+                contains("past_agreement_stale_max=") and
+                contains("past_agreement_follower_max=") and
+                contains("first_write_after_freeze=") and
+                contains("freeze_slow_reads=") and
+                contains("freeze_leader_hedges=") and
+                contains("freeze_leader_aborts=") and
+                contains("proposal_aborts=0 ") and
+                contains("freeze_stale_hedges=") and
+                contains("freeze_stale_hedge_wins="))) | .Test' \
             "${result}" | wc -l)" -eq 3
           printf 'schema\tvibedb.stale-read-rf3-process\t1\nresult\tpass\nrevision\t%s\nruns\t3\n' \
             "$(cat "${evidence}/revision.txt")" > "${evidence}/summary.tsv"

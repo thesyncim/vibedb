@@ -57,6 +57,20 @@ const (
 	// probe attempt timeout a frozen member used to cost every read is 5 s,
 	// so the bound still fails any read that waits on the frozen member.
 	staleReadReplicaCeiling = 2 * time.Second
+	// staleReadPastAgreementCeiling bounds how long a stale or follower read
+	// may run past the moment the remaining replicas agree on a new leader.
+	// What the system promises there is that no request waits out the 5 s
+	// attempt timeout on the frozen member; it does not promise a latency
+	// after an election, which includes discovery and the new leader's first
+	// barrier on a loaded host. The bound sits well under the attempt
+	// timeout: in nine Linux container runs the worst read was 1.89 s past
+	// agreement, while the defect this guards against cost 4.6 s.
+	staleReadPastAgreementCeiling = 3 * time.Second
+	// staleReadLogLineLimit keeps every evidence log line, with its file and
+	// line prefix, under the 1024 bytes test2json emits as one output event;
+	// a longer line is split across events and the workflow's token check
+	// cannot match it.
+	staleReadLogLineLimit = 1000
 )
 
 // TestStaleReadRF3ProcessQualification drives bounded-staleness and
@@ -314,9 +328,16 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 		// must take the leader-barrier fallback.
 		fallback := m.StaleLeaderFallback - beforeFreeze.StaleLeaderFallback
 		long := h.stats[staleReadPhaseFrozen].longOK.Load()
-		return closed > 0 && postWindow && acks > 0 && fallback > 0 && long >= 50,
-			fmt.Sprintf("follower_closed=%d post_window_read=%t write_acks=%d leader_fallback=%d long_reads=%d",
-				closed, postWindow, acks, fallback, long)
+		// Leader-dependent reads must also run after the remaining replicas
+		// agreed on a new leader, so their bound below is not vacuous.
+		agreed := newLeaderAfter.Load()
+		after := 0
+		if agreed > 0 {
+			after = h.countFrozenSentAfter("stale", frozenAt.Add(time.Duration(agreed)))
+		}
+		return closed > 0 && postWindow && acks > 0 && fallback > 0 && long >= 50 && after >= 5,
+			fmt.Sprintf("follower_closed=%d post_window_read=%t write_acks=%d leader_fallback=%d long_reads=%d new_leader_after=%s stale_reads_after_agreement=%d",
+				closed, postWindow, acks, fallback, long, time.Duration(agreed), after)
 	})
 	if err := staleReadRequireState(victim, 'T'); err != nil {
 		t.Fatalf("frozen node: %v", err)
@@ -329,6 +350,29 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 	// leader (the 700 ms reader's fallback, follower-policy barriers) may
 	// wait out the election and are reported, not bounded.
 	frozenStats := &h.stats[staleReadPhaseFrozen]
+	agreement := frozenAt.Add(time.Duration(newLeaderAfter.Load()))
+	// A read may wait for the election, never on the frozen leader: past the
+	// moment the remaining replicas agree on a new leader, no stale or
+	// follower read (sent before or after it) may take longer than the
+	// ceiling, because a leader request whose hint still names the frozen
+	// member hedges to the new leader.
+	postAgreement := h.frozenMaxSentAfter(agreement)
+	pastAgreement := h.frozenMaxPast(agreement)
+	if slow := pastAgreement["stale"] > staleReadPastAgreementCeiling || pastAgreement["follower"] > staleReadPastAgreementCeiling; slow {
+		h.mu.Lock()
+		trace := strings.Join(h.trace, "\n")
+		h.mu.Unlock()
+		t.Fatalf("reads ran past new-leader agreement (%s after the freeze) by more than %s: stale %s, follower %s; reads of 50 ms or more:\n%s",
+			time.Duration(newLeaderAfter.Load()).Round(time.Millisecond), staleReadPastAgreementCeiling,
+			pastAgreement["stale"], pastAgreement["follower"], trace)
+	}
+	// The leader watch never aborts a proposal: a write that may still
+	// commit must not become an unknown outcome because another member was
+	// seen leading a newer term.
+	if frozen.LeaderAborts.Proposal != 0 {
+		t.Fatalf("leader watch aborted %d proposals during the freeze", frozen.LeaderAborts.Proposal)
+	}
+	firstWrite := h.frozenFirst("write", frozenAt)
 	if frozenStats.longSlow.Load() != 0 || frozenStats.longOK.Load() < 50 {
 		h.mu.Lock()
 		trace := strings.Join(h.trace, "\n")
@@ -388,17 +432,20 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 			staleServed, followerServed, staleOK, rywOK)
 	}
 
+	if end.LeaderAborts.Proposal != 0 {
+		t.Fatalf("leader watch aborted %d proposals", end.LeaderAborts.Proposal)
+	}
+
 	acked := 0
 	for writer := 1; writer <= staleReadWriters; writer++ {
 		acked += final[writer]
 	}
-	t.Logf("stale read RF3 process: shipped_binary=true physical_nodes=3 frozen_node_led_group=true staleness=%s "+
+	// Two evidence lines, each kept under one test2json output event.
+	staleReadLogLine(t, fmt.Sprintf("stale read RF3 process: shipped_binary=true physical_nodes=3 frozen_node_led_group=true staleness=%s "+
 		"oracle_violations=0 not_closed_surfaced=false "+
 		"warm_follower_served=%d warm_stale_ok=%d quiesce_follower_closed=%d quiesce_complete=true "+
-		"freeze_follower_closed=%d freeze_leader_closed=%d freeze_fallback=%d freeze_stale_ok=%d freeze_stale_errors=%d freeze_post_window_read=true freeze_fallback_exercised=true freeze_write_acks=%d "+
-		"freeze_long_reads=%d freeze_long_max=%s new_leader_after=%s sessions_moved=%t freeze_slow_reads=%d freeze_stale_hedges=%d freeze_stale_hedge_wins=%d freeze_follower_hedges=%d freeze_follower_hedge_wins=%d freeze_ryw_ok=%d "+
+		"freeze_follower_closed=%d freeze_leader_closed=%d freeze_fallback=%d freeze_stale_ok=%d freeze_stale_errors=%d freeze_post_window_read=true freeze_fallback_exercised=true freeze_write_acks=%d freeze_ryw_ok=%d "+
 		"thaw_follower_served=%d thaw_follower_closed=%d ryw_before=%d ryw_frozen=%d ryw_after=%d "+
-		"frozen_for=%s stale_max_warm=%s stale_max_frozen=%s stale_max_thawed=%s ryw_max_warm=%s ryw_max_frozen=%s ryw_max_thawed=%s "+
 		"error_codes=%s acked_rows=%d final_exact=true",
 		staleReadStaleness,
 		warmFollowerServed, h.stats[staleReadPhaseWarm].staleOK.Load(),
@@ -406,17 +453,32 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 		frozen.StaleFollowerClosed-beforeFreeze.StaleFollowerClosed, frozen.StaleLeaderClosed-beforeFreeze.StaleLeaderClosed,
 		frozen.StaleLeaderFallback-beforeFreeze.StaleLeaderFallback,
 		h.stats[staleReadPhaseFrozen].staleOK.Load(), h.stats[staleReadPhaseFrozen].staleErr.Load(),
-		h.stats[staleReadPhaseFrozen].writeAcks.Load(),
-		frozenStats.longOK.Load(), frozenStats.maxLong(), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond), sessionsMoved,
-		frozenStats.staleSlow.Load(), frozen.StaleProbeHedges-beforeFreeze.StaleProbeHedges, frozen.StaleProbeHedgeWins-beforeFreeze.StaleProbeHedgeWins,
-		frozen.FollowerProbeHedges-beforeFreeze.FollowerProbeHedges, frozen.FollowerProbeHedgeWins-beforeFreeze.FollowerProbeHedgeWins,
-		h.stats[staleReadPhaseFrozen].rywOK.Load(),
+		h.stats[staleReadPhaseFrozen].writeAcks.Load(), h.stats[staleReadPhaseFrozen].rywOK.Load(),
 		end.FollowerServedFollower-afterThaw.FollowerServedFollower, end.StaleFollowerClosed-afterThaw.StaleFollowerClosed,
 		h.stats[staleReadPhaseWarm].rywOK.Load(), h.stats[staleReadPhaseFrozen].rywOK.Load(), h.stats[staleReadPhaseThawed].rywOK.Load(),
+		h.errorCodes(), acked))
+	staleReadLogLine(t, fmt.Sprintf("stale read RF3 freeze: "+
+		"freeze_long_reads=%d freeze_long_max=%s new_leader_after=%s post_agreement_stale_max=%s post_agreement_follower_max=%s post_agreement_write_max=%s "+
+		"past_agreement_stale_max=%s past_agreement_follower_max=%s past_agreement_write_max=%s first_write_after_freeze=%s first_write_sent_after=%s sessions_moved=%t "+
+		"freeze_slow_reads=%d freeze_leader_hedges=%d/%d/%d freeze_leader_hedge_wins=%d/%d/%d freeze_leader_aborts=%d/%d/%d proposal_aborts=%d "+
+		"freeze_stale_hedges=%d freeze_stale_hedge_wins=%d freeze_follower_hedges=%d freeze_follower_hedge_wins=%d "+
+		"frozen_for=%s stale_max=%s/%s/%s ryw_max=%s/%s/%s",
+		frozenStats.longOK.Load(), frozenStats.maxLong(), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond),
+		postAgreement["stale"].Round(time.Millisecond), postAgreement["follower"].Round(time.Millisecond), postAgreement["write"].Round(time.Millisecond),
+		pastAgreement["stale"].Round(time.Millisecond), pastAgreement["follower"].Round(time.Millisecond), pastAgreement["write"].Round(time.Millisecond),
+		firstWrite.elapsed.Round(time.Millisecond), firstWrite.sent.Sub(frozenAt).Round(time.Millisecond), sessionsMoved,
+		frozenStats.staleSlow.Load(),
+		frozen.LeaderHedges.Barrier-beforeFreeze.LeaderHedges.Barrier, frozen.LeaderHedges.Read-beforeFreeze.LeaderHedges.Read,
+		frozen.LeaderHedges.Proposal-beforeFreeze.LeaderHedges.Proposal,
+		frozen.LeaderHedgeWins.Barrier-beforeFreeze.LeaderHedgeWins.Barrier, frozen.LeaderHedgeWins.Read-beforeFreeze.LeaderHedgeWins.Read,
+		frozen.LeaderHedgeWins.Proposal-beforeFreeze.LeaderHedgeWins.Proposal,
+		frozen.LeaderAborts.Barrier-beforeFreeze.LeaderAborts.Barrier, frozen.LeaderAborts.Read-beforeFreeze.LeaderAborts.Read,
+		frozen.LeaderAborts.Proposal-beforeFreeze.LeaderAborts.Proposal, end.LeaderAborts.Proposal,
+		frozen.StaleProbeHedges-beforeFreeze.StaleProbeHedges, frozen.StaleProbeHedgeWins-beforeFreeze.StaleProbeHedgeWins,
+		frozen.FollowerProbeHedges-beforeFreeze.FollowerProbeHedges, frozen.FollowerProbeHedgeWins-beforeFreeze.FollowerProbeHedgeWins,
 		frozenFor.Round(time.Millisecond),
 		h.stats[staleReadPhaseWarm].maxStale(), h.stats[staleReadPhaseFrozen].maxStale(), h.stats[staleReadPhaseThawed].maxStale(),
-		h.stats[staleReadPhaseWarm].maxRYW(), h.stats[staleReadPhaseFrozen].maxRYW(), h.stats[staleReadPhaseThawed].maxRYW(),
-		h.errorCodes(), acked)
+		h.stats[staleReadPhaseWarm].maxRYW(), h.stats[staleReadPhaseFrozen].maxRYW(), h.stats[staleReadPhaseThawed].maxRYW()))
 	h.mu.Lock()
 	t.Logf("stale read RF3 reads of 50 ms or more, frozen at %s, new leader %s later, thawed %s later:\n%s",
 		frozenAt.Format("15:04:05.000"), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond),
@@ -466,7 +528,81 @@ func staleReadObserveMax(target *atomic.Uint64, elapsed time.Duration) {
 	}
 }
 
+type staleReadEvent struct {
+	kind    string
+	sent    time.Time
+	elapsed time.Duration
+}
+
+// countFrozenSentAfter counts frozen-phase operations of kind sent at or
+// after at.
+func (h *staleReadHarness) countFrozenSentAfter(kind string, at time.Time) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	count := 0
+	for _, event := range h.events {
+		if event.kind == kind && !event.sent.Before(at) {
+			count++
+		}
+	}
+	return count
+}
+
+// frozenMaxSentAfter reports, per kind, the worst latency of frozen-phase
+// operations sent at or after at.
+func (h *staleReadHarness) frozenMaxSentAfter(at time.Time) map[string]time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	worst := make(map[string]time.Duration)
+	for _, event := range h.events {
+		if !event.sent.Before(at) && event.elapsed > worst[event.kind] {
+			worst[event.kind] = event.elapsed
+		}
+	}
+	return worst
+}
+
+// frozenMaxPast reports, per kind, how far frozen-phase operations ran past
+// max(their send time, at): the time spent after a moment they could no
+// longer have been waiting for.
+func (h *staleReadHarness) frozenMaxPast(at time.Time) map[string]time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	worst := make(map[string]time.Duration)
+	for _, event := range h.events {
+		from := at
+		if event.sent.After(from) {
+			from = event.sent
+		}
+		if past := event.sent.Add(event.elapsed).Sub(from); past > worst[event.kind] {
+			worst[event.kind] = past
+		}
+	}
+	return worst
+}
+
+// frozenFirst returns the first frozen-phase operation of kind sent at or
+// after at.
+func (h *staleReadHarness) frozenFirst(kind string, at time.Time) staleReadEvent {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var first staleReadEvent
+	for _, event := range h.events {
+		if event.kind == kind && !event.sent.Before(at) && (first.sent.IsZero() || event.sent.Before(first.sent)) {
+			first = event
+		}
+	}
+	return first
+}
+
 func (h *staleReadHarness) traceRead(kind string, phase int32, sent time.Time, elapsed time.Duration, outcome string) {
+	if phase == staleReadPhaseFrozen {
+		h.mu.Lock()
+		if len(h.events) < 1<<18 {
+			h.events = append(h.events, staleReadEvent{kind: kind, sent: sent, elapsed: elapsed})
+		}
+		h.mu.Unlock()
+	}
 	// Only reads slow enough to explain a latency bound are kept.
 	if phase != staleReadPhaseFrozen && phase != staleReadPhaseThawed || elapsed < 50*time.Millisecond {
 		return
@@ -541,6 +677,8 @@ type staleReadHarness struct {
 	violations []string
 	codes      map[string]int
 	trace      []string
+	// events records every frozen-phase operation: kind, send time, latency.
+	events []staleReadEvent
 }
 
 func (h *staleReadHarness) setPhase(phase int) { h.phase.Store(int32(phase)) }
@@ -690,7 +828,8 @@ func (h *staleReadHarness) write(ctx context.Context, writer int) {
 			continue
 		}
 		phase := h.phase.Load()
-		seq := h.logs[writer].invoke(time.Now())
+		invoked := time.Now()
+		seq := h.logs[writer].invoke(invoked)
 		id := writer*staleReadIDBase + seq
 		insert := fmt.Sprintf("INSERT INTO %s (id, writer) VALUES (%d, %d) ON CONFLICT DO NOTHING", staleReadTable, id, writer)
 		// The row is retried to an acknowledgement even past cancellation,
@@ -728,7 +867,9 @@ func (h *staleReadHarness) write(ctx context.Context, writer int) {
 				return
 			}
 		}
-		h.logs[writer].ack(time.Now())
+		acked := time.Now()
+		h.logs[writer].ack(acked)
+		h.traceRead("write", phase, invoked, acked.Sub(invoked), "")
 		h.stats[phase].writeAcks.Add(1)
 		if writer == staleReadRYWWriter {
 			h.readOwnWrite(connection, id)
@@ -981,6 +1122,16 @@ func staleReadAddServed(a, b gateway.ReplicatedReadServingSnapshot) gateway.Repl
 	}
 }
 
+// staleReadLogLine logs one evidence line, failing if it could not reach
+// the workflow's token check as one test2json output event.
+func staleReadLogLine(t *testing.T, line string) {
+	t.Helper()
+	if len(line) > staleReadLogLineLimit-64 {
+		t.Fatalf("evidence line of %d bytes would be split by test2json: %s", len(line), line)
+	}
+	t.Log(line)
+}
+
 // staleReadScrape reads the replica-read serving counters from one node's
 // Prometheus /metrics endpoint.
 func staleReadScrape(ctx context.Context, address string) (gateway.ReplicatedReadServingSnapshot, error) {
@@ -1009,6 +1160,15 @@ func staleReadScrape(ctx context.Context, address string) (gateway.ReplicatedRea
 		`vibedb_gateway_replica_probe_hedges_total{policy="follower"}`:     &snapshot.FollowerProbeHedges,
 		`vibedb_gateway_replica_probe_hedge_wins_total{policy="stale"}`:    &snapshot.StaleProbeHedgeWins,
 		`vibedb_gateway_replica_probe_hedge_wins_total{policy="follower"}`: &snapshot.FollowerProbeHedgeWins,
+		`vibedb_gateway_leader_request_hedges_total{class="barrier"}`:      &snapshot.LeaderHedges.Barrier,
+		`vibedb_gateway_leader_request_hedges_total{class="read"}`:         &snapshot.LeaderHedges.Read,
+		`vibedb_gateway_leader_request_hedges_total{class="proposal"}`:     &snapshot.LeaderHedges.Proposal,
+		`vibedb_gateway_leader_request_hedge_wins_total{class="barrier"}`:  &snapshot.LeaderHedgeWins.Barrier,
+		`vibedb_gateway_leader_request_hedge_wins_total{class="read"}`:     &snapshot.LeaderHedgeWins.Read,
+		`vibedb_gateway_leader_request_hedge_wins_total{class="proposal"}`: &snapshot.LeaderHedgeWins.Proposal,
+		`vibedb_gateway_leader_request_aborts_total{class="barrier"}`:      &snapshot.LeaderAborts.Barrier,
+		`vibedb_gateway_leader_request_aborts_total{class="read"}`:         &snapshot.LeaderAborts.Read,
+		`vibedb_gateway_leader_request_aborts_total{class="proposal"}`:     &snapshot.LeaderAborts.Proposal,
 	}
 	found := 0
 	scanner := bufio.NewScanner(response.Body)

@@ -32,7 +32,7 @@ curl -s http://127.0.0.1:9090/metrics
 | --- | --- | --- | --- |
 | Gateway routing | `vibedb_gateway_route_total`, `vibedb_gateway_scatter_reason_total` | counter | Routed operations by class; scatters by reason |
 | Gateway volume | `vibedb_gateway_shards_fanned_total`, `vibedb_gateway_rows_returned_total`, `vibedb_gateway_bytes_returned_total`, `vibedb_gateway_retries_total` | counter | Shards fanned, rows/bytes returned, stale-generation retries |
-| Replica reads | `vibedb_gateway_stale_reads_total{served="follower_closed"\|"leader_closed"\|"leader_fallback"}`, `vibedb_gateway_follower_reads_total{served="follower"\|"leader"}`, `vibedb_gateway_replica_probe_hedges_total{policy}`, `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | counter | Successful [replica reads](#replica-read-serving), one per target group, and replica-selection hedges |
+| Replica reads | `vibedb_gateway_stale_reads_total{served="follower_closed"\|"leader_closed"\|"leader_fallback"}`, `vibedb_gateway_follower_reads_total{served="follower"\|"leader"}`, `vibedb_gateway_replica_probe_hedges_total{policy}`, `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | counter | Successful [replica reads](#replica-read-serving), one per target group, and replica-selection and leader-request hedges |
 | Gateway latency | `vibedb_gateway_read_duration_seconds`, `vibedb_gateway_write_duration_seconds` | histogram | Lock-free per-P read/write latency distributions |
 | RF3 Raft | `vibedb_rf3_samples`, `vibedb_rf3_collection_reads_total`, `vibedb_rf3_collection_faults_total` | gauge / counter | Cached shard-control samples and refresh outcomes |
 | RF3 progress | `vibedb_rf3_committed_entries_total`, `vibedb_rf3_applied_entries_total`, `vibedb_rf3_raft_faults_total` | counter | Summed Raft progress and faults across sampled groups |
@@ -114,11 +114,23 @@ follower leg, or `follower`):
 
 | Metric | Meaning |
 | --- | --- |
-| `vibedb_gateway_replica_probe_hedges_total{policy}` | Hedge probes sent because the first candidate had not answered within its hedge delay |
+| `vibedb_gateway_replica_probe_hedges_total{policy}` | Hedges sent because the first candidate had not answered within its hedge delay |
 | `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | Hedge probes that answered first and selected the replica |
 
 Hedges that rarely win mean the hedge delay is too tight for the network;
 wins that keep rising name a member that is slow or unreachable.
+
+Leader requests are watched per class (`class` is `barrier`, `read` or
+`proposal`; [reads](../design/reads-and-time.md#replica-selection)):
+
+| Metric | Meaning |
+| --- | --- |
+| `vibedb_gateway_leader_request_hedges_total{class}` | Requests whose hinted leader had not answered within the class's hedge delay, so the other members were probed |
+| `vibedb_gateway_leader_request_hedge_wins_total{class}` | Hedges that found a member leading a newer term and moved the leader hint to it |
+| `vibedb_gateway_leader_request_aborts_total{class}` | Requests the watch aborted to retry on the new leader; `proposal` is never aborted and stays zero |
+
+Wins without a frozen or partitioned leader are expected during planned
+leadership moves; a nonzero `proposal` abort count is a defect.
 
 ## Live SQL introspection (`pgwire`)
 

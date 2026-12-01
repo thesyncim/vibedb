@@ -41,7 +41,10 @@ func TestObservabilityExportsReplicaReadServingMetrics(t *testing.T) {
 		ReadServing: func() gateway.ReplicatedReadServingSnapshot {
 			return gateway.ReplicatedReadServingSnapshot{StaleFollowerClosed: 7, StaleLeaderClosed: 2,
 				StaleLeaderFallback: 3, FollowerServedFollower: 5, FollowerServedLeader: 1,
-				StaleProbeHedges: 9, StaleProbeHedgeWins: 4, FollowerProbeHedges: 8, FollowerProbeHedgeWins: 6}
+				StaleProbeHedges: 9, StaleProbeHedgeWins: 4, FollowerProbeHedges: 8, FollowerProbeHedgeWins: 6,
+				LeaderHedges:    gateway.LeaderCallCounters{Barrier: 3, Read: 2, Proposal: 1},
+				LeaderHedgeWins: gateway.LeaderCallCounters{Barrier: 2, Proposal: 1},
+				LeaderAborts:    gateway.LeaderCallCounters{Barrier: 2}}
 		},
 	}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	body := rec.Body.String()
@@ -59,6 +62,16 @@ func TestObservabilityExportsReplicaReadServingMetrics(t *testing.T) {
 		"# TYPE vibedb_gateway_replica_probe_hedge_wins_total counter\n",
 		"vibedb_gateway_replica_probe_hedge_wins_total{policy=\"stale\"} 4\n",
 		"vibedb_gateway_replica_probe_hedge_wins_total{policy=\"follower\"} 6\n",
+		"# TYPE vibedb_gateway_leader_request_hedges_total counter\n",
+		"vibedb_gateway_leader_request_hedges_total{class=\"barrier\"} 3\n",
+		"vibedb_gateway_leader_request_hedges_total{class=\"read\"} 2\n",
+		"vibedb_gateway_leader_request_hedges_total{class=\"proposal\"} 1\n",
+		"vibedb_gateway_leader_request_hedge_wins_total{class=\"barrier\"} 2\n",
+		"vibedb_gateway_leader_request_hedge_wins_total{class=\"proposal\"} 1\n",
+		"# TYPE vibedb_gateway_leader_request_aborts_total counter\n",
+		"vibedb_gateway_leader_request_aborts_total{class=\"barrier\"} 2\n",
+		"vibedb_gateway_leader_request_aborts_total{class=\"read\"} 0\n",
+		"vibedb_gateway_leader_request_aborts_total{class=\"proposal\"} 0\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, body)
