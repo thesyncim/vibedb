@@ -24,7 +24,9 @@ reconstructs it), and **physically rooted** (primary root points to it).
   `Options.RecoveryJournal` upgrades acknowledgement to sync redo before
   returning (durability-before-success).
 - **Async (`DurabilityAsyncVisible`):** Low-level bounded queue with background
-  committer; `Flush` waits for the sampled generation.
+  committer; `Flush` waits for the sampled generation. A writer that outruns
+  the committer waits for it at two bounds: the commit queue, and the page
+  cache (below).
 - **Recovery journal (`.rjournal`):** Cross-bound by identity to its primary
   root with alternating headers and checksummed records. Missing journal or
   identity mismatch fails closed. Recovery replays contiguous valid records,
@@ -58,6 +60,18 @@ reconstructs it), and **physically rooted** (primary root points to it).
 - **Long-lived snapshots:** Holding durable snapshots pins retired extents
   (up to `MaxRetiredExtents`, default 65,536) and causes bounded write
   refusals until closed.
+- **Page-cache pressure:** A written page stays pinned in the collection page
+  cache (`ResidentBytes`) until its generation is durable. A transaction that
+  finds no room for its next page first waits for every generation the
+  committer has already been handed, then retries once, so a slow device
+  delays the write instead of failing it. The buffered and journal-backed
+  lanes persist only at a checkpoint and never wait here; their pressure is
+  resolved by the collection's checkpoint. The refusal that remains,
+  `no clean unpinned Store page-cache extent is available`, means the
+  transaction's own pages, open leases, and frames awaiting a checkpoint
+  leave no contiguous run, and it reports each of those shares and the free
+  bytes. An extent occupies one run inside a `MaxPageSize` zone, so free bytes
+  scattered across zones do not add up to room for a large extent.
 - **Platform barriers:** "Power-safe" uses the strongest barrier exposed by the
   OS (including Darwin full-sync); it cannot certify disk firmware, volatile
   controller caches, or hypervisors.
@@ -73,4 +87,5 @@ reconstructs it), and **physically rooted** (primary root points to it).
 ## Source map
 
 - Profiles & modes: [vibedb.go](../vibedb.go), [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_durability.go](../store/durable/store_file_durability.go)
+- Page-cache admission: [internal/storeio/write_transaction.go](../internal/storeio/write_transaction.go), [page_cache.go](../internal/storeio/page_cache.go), [write_transaction_dirty_fence_test.go](../internal/storeio/write_transaction_dirty_fence_test.go)
 - Journal, lifecycle & crash tests: [store/durable/store_file_journal.go](../store/durable/store_file_journal.go), [store_file_lifecycle.go](../store/durable/store_file_lifecycle.go), [store_file_journal_crash_test.go](../store/durable/store_file_journal_crash_test.go)
