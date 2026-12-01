@@ -209,7 +209,9 @@ func (c *Collection) preparePrimaryBatchTopology(
 		// then let the caller re-plan the untouched logical batch against the new
 		// generation. Keeping this one structural publication separate preserves
 		// the batch's journal and content-atomicity contract.
-		return c.structuralSplitPrimaryMacroTablet(state, &path, currentLeaves)
+		return c.spillPrimaryBatchTopologyTablet(
+			state, &path, currentLeaves, absorb,
+		)
 	}
 	// A two-way batch cut uses the scalar localized representation. Larger cuts
 	// can use the bounded one-anchor partition representation when its exact
@@ -246,7 +248,9 @@ func (c *Collection) preparePrimaryBatchTopology(
 		// the bounded anchor-page geometry. Spill two trailing leaves and retry
 		// the exact batch plan after that publication, as structuralSplitPrimaryLeaf
 		// does when a single split reaches the same bound.
-		return c.structuralSplitPrimaryMacroTablet(state, &path, currentLeaves)
+		return c.spillPrimaryBatchTopologyTablet(
+			state, &path, currentLeaves, absorb,
+		)
 	}
 
 	anchorPages := 0
@@ -290,7 +294,9 @@ func (c *Collection) preparePrimaryBatchTopology(
 			// Byte-packed fences can exhaust the anchor geometry before the simple
 			// leaf-count bound. The macro spill frees bounded routing space without
 			// touching the pending logical batch; the outer stage loop then re-plans.
-			return c.structuralSplitPrimaryMacroTablet(state, &path, currentLeaves)
+			return c.spillPrimaryBatchTopologyTablet(
+				state, &path, currentLeaves, absorb,
+			)
 		}
 		if err != nil {
 			return err
@@ -429,6 +435,27 @@ func (c *Collection) preparePrimaryBatchTopology(
 		c.absorbOverlayOnStructural = false
 	}
 	return err
+}
+
+// spillPrimaryBatchTopologyTablet frees local identities for a batch topology
+// whose tablet cannot hold the replacement leaves. The macro spill re-encodes
+// the tablet's two trailing leaves from their published images under the
+// sibling tablet's bucket identities and never marks the row overlay folded,
+// so it cannot run while the batch means to absorb a pending overlay: were the
+// source leaf one of the two, its acknowledged overlay rows would stay keyed by
+// a bucket the router no longer names. Fold the overlay instead and let the
+// caller re-plan; the next attempt has nothing to absorb and takes the spill.
+func (c *Collection) spillPrimaryBatchTopologyTablet(
+	state *fileStoreState,
+	path *filePrimaryMutationPath,
+	currentLeaves []structuralLeaf,
+	absorb bool,
+) error {
+	if absorb {
+		path.Release()
+		return c.flushPendingForStructural()
+	}
+	return c.structuralSplitPrimaryMacroTablet(state, path, currentLeaves)
 }
 
 // appendPrimaryTopologyKeyBounded grows geometrically but never beyond
