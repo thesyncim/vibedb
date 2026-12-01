@@ -168,6 +168,7 @@ func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 	for _, want := range []string{
 		`vibedb_controller_lease_leader{holder="frontend-1"} 1`,
 		`vibedb_controller_lease_epoch{holder="frontend-1"} 4`,
+		`vibedb_controller_lease_candidate{holder="frontend-1"} 1`,
 		`vibedb_cluster_binary_version_info{current="1.1",min_supported="1.0",max_supported="1.1"} 1`,
 		`vibedb_cluster_active_version_info{active="1.1"} 1`,
 	} {

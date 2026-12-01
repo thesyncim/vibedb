@@ -135,19 +135,29 @@ func newFrontendAdmission(identity FrontendDrainIdentity, initiallyDraining, pgR
 	return frontend
 }
 
-// BeginFrontendDrain closes only public native and PostgreSQL admission. It
-// leaves control listeners, controller contexts, and every already-admitted
-// session untouched. The operation is idempotent and safe before Serve starts.
+// BeginFrontendDrain closes only public native and PostgreSQL admission and
+// retires this frontend from the controller lease election. It leaves control
+// listeners, controller contexts, and every already-admitted session
+// untouched. The operation is idempotent and safe before Serve starts.
 func (runtime *Runtime) BeginFrontendDrain() FrontendDrainAck {
 	if runtime == nil {
 		return FrontendDrainAck{}
 	}
-	if runtime.config.ControllerLease != nil {
-		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = runtime.config.ControllerLease.Release(releaseCtx)
-		cancel()
-	}
+	runtime.retireControllerLease()
 	return runtime.frontend.begin(runtime.listener)
+}
+
+// retireControllerLease withdraws a draining frontend from the controller
+// lease election. Drain is one-way, so the frontend never becomes a candidate
+// again: its lease-gated controllers stop at once and a standby takes over at
+// the next epoch.
+func (runtime *Runtime) retireControllerLease() {
+	if runtime.config.ControllerLease == nil {
+		return
+	}
+	retireCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = runtime.config.ControllerLease.Retire(retireCtx)
+	cancel()
 }
 
 // FrontendDrainStatus returns a consistent acknowledgement cut without
@@ -240,8 +250,12 @@ func (runtime *Runtime) syncFrontendDrainFromDirectoryWithAdmission(
 			}
 		}
 		runtime.frontend.mu.Unlock()
-		if record.Lifecycle >= gateway.NodeDraining && !wasDraining && beginAdmission {
-			runtime.BeginFrontendDrain()
+		if record.Lifecycle >= gateway.NodeDraining && !wasDraining {
+			if beginAdmission {
+				runtime.BeginFrontendDrain()
+			} else {
+				runtime.retireControllerLease()
+			}
 		}
 		return true
 	}
