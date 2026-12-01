@@ -21,7 +21,7 @@ the workflow checks, not that its latest run passed.
 | Distributed FTS & RF3 distributed DML | Development | `gateway`, `shardservice`, `internal/tin` tests (global BM25, CAS-fenced DML) | [Search](../api/search.md) |
 | Single schema generation rollout | Development | Unit & process tests | [Schema rollouts](schema-rollouts.md) |
 | Kubernetes Kind topology | Kind gate (static topology); no reconciling operator exists | `ci.yml` (`kubernetes-rf3`) | [Kubernetes](kubernetes.md) |
-| Ground-truth & differential verification | Development / Nightly CI | `internal/sqloracle`, `internal/sqllogictest`, `integration/pgcompat` (`vibedb-pgdiff`), `internal/tpch`, `internal/raftsim` | [Testing strategy](../development/testing-strategy.md) |
+| Ground-truth & differential verification | Development / Nightly CI | `integration/pgcompat` (`vibedb-pgdiff`), `internal/raftsim` | [Testing strategy](../development/testing-strategy.md) |
 | Embedded backup, verify, salvage, repack | Development | `cmd/vibedb-verify` tests | [Embedded backup](embedded-backup.md), [Verification](verification.md) |
 | Rolling mixed-build upgrades | Not supported | None; `cluster version --check-peers` checks version strings you type, not running nodes | [Upgrades](upgrades.md) |
 

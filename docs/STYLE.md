@@ -43,7 +43,6 @@ Never hand-edit generated pages; regenerate them from source:
 | `docs/capabilities.md` | `go generate ./internal/conformance` |
 | `docs/distributed-feature-state.md` | `go generate ./internal/featurestate` |
 | `bench/competitive/COVERAGE.md` | `cd bench/competitive && go generate .` |
-| `UNSAFE.md` | `go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update` |
 
 ## Verify changes
 

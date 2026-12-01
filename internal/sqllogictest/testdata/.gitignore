@@ -1,2 +1,0 @@
-# Override repository-level *.test ignore for SQLLogicTest corpus files.
-!*.test

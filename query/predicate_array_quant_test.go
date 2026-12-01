@@ -78,11 +78,11 @@ func BenchmarkEvalArrayQuantStrings(b *testing.B) {
 	}
 }
 
-// TestJoinInnerDenseIntColumnBatchPreservesScalar pins the regression from
-// TestSQLOracleDQPIndexedVsScan/seed=0xd09cafe000000001 where an inner join
-// whose WHERE predicate is column-batch-eligible on the join-key column skipped
-// populating ctx.values[j.innerPath], causing observeSQLInnerKinds / drainBuild
-// / drainCollect to panic with index out of range [0] with length 0.
+// TestJoinInnerDenseIntColumnBatchPreservesScalar pins the regression where an
+// inner join whose WHERE predicate is column-batch-eligible on the join-key
+// column skipped populating ctx.values[j.innerPath], causing
+// observeSQLInnerKinds / drainBuild / drainCollect to panic with index out of
+// range [0] with length 0.
 func TestJoinInnerDenseIntColumnBatchPreservesScalar(t *testing.T) {
 	db := legacySQLJoinDatabase(
 		t,

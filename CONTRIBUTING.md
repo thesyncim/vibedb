@@ -50,17 +50,15 @@ affected:
 ## Generated contracts
 
 Never hand-edit generated blocks (`docs/capabilities.md`,
-`docs/distributed-feature-state.md`, `bench/competitive/COVERAGE.md`,
-`UNSAFE.md`). Regenerate from source. CI `repository contracts` rejects a stale
-build-gate manifest, `docs/distributed-feature-state.md`, or `COVERAGE.md`;
-the `internal/conformance` and `internal/unsafeaudit` package tests reject a
-stale `docs/capabilities.md` or `UNSAFE.md`:
+`docs/distributed-feature-state.md`, `bench/competitive/COVERAGE.md`).
+Regenerate from source. CI `repository contracts` rejects a stale build-gate
+manifest, `docs/distributed-feature-state.md`, or `COVERAGE.md`; the
+`internal/conformance` package test rejects a stale `docs/capabilities.md`:
 
 ```sh
 go generate ./internal/buildgate ./internal/featurestate ./internal/conformance
 (cd bench/competitive && go generate .)
 go test ./internal/buildgate ./internal/featurestate ./internal/conformance
-go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update
 ```
 
 ## Allocation gate and documentation checks

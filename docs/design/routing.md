@@ -72,9 +72,7 @@ Each route also carries a `RangeIdentity`, `LineageDigest`, and
 `ForwardingRuleDigest`. A durable request's contract hashes them per target,
 and a request-ledger home route refresh is refused if any of them changes
 (`validDurableRequestHomeRouteRefresh`). The catalog stores no forwarding
-table: `internal/routeforward` implements a forwarding-authority state
-machine and codec that wrap an old command for an immutable target, but no
-non-test package imports it.
+table.
 
 ## Schema generations
 
