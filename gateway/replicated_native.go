@@ -1770,10 +1770,10 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 			Command: original,
 		}
 		*respBuf = shardservice.ReplicatedResponse{}
-		// The proposal is watched like any leader request. An abort after
-		// a higher term is proven takes the same unknown-outcome retry as a
-		// timed-out proposal: the retained command is resubmitted under a
-		// fresh leader discovery, never assumed lost.
+		// The proposal is watched, but never aborted by the watch: a newer
+		// leader seen elsewhere only prepares the hint for the next request.
+		// The proposal ends with its member's answer, a transport failure or
+		// the attempt timeout, exactly as without the watch.
 		callCtx, watch := executor.watchLeaderCall(ctx, route, state, capability, leaderCallProposal)
 		response, err := executor.doReplicatedInto(callCtx, endpoint, req, respBuf, completionBuf)
 		watch.finish(err == nil)
