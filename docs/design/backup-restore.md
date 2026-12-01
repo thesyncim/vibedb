@@ -72,7 +72,12 @@ staging root is a separate repository.
 
 ## Limitations
 
-- Per-group cuts only (no cluster-wide MVCC snapshot, RPO, or RTO).
+- Per-group cuts only (no cluster-wide MVCC snapshot, RPO, or RTO). A
+  certified backup is not yet transaction-consistent across groups: a fused
+  multi-group transaction can be released in one group's cut and only staged,
+  or absent, in another's, and restore drops staged transaction state. When the
+  torn pair is a base row and its global-index entry, the restore global-index
+  audit refuses activation; other torn transactions restore silently.
 - Restore does not fence the source cluster; the restored cluster is a fork
   in a separate trust domain.
 - Cross-build restore is refused; schema migration during restore is

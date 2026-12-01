@@ -161,6 +161,10 @@ the byte-identical manifest and journals.
 ## Rules and limitations
 
 - A learner snapshot or live filesystem copy is **not** a backup.
+- Group cuts are taken one after another, so a multi-group transaction that
+  commits during a backup can be present in some groups and missing from
+  others after restore. Restore refuses that state only when it breaks a
+  global index.
 - Copying live RF3 backups off-host, scheduling, and target plan assembly remain
   operator-provided. No RPO/RTO or cross-build restore is provided.
 
