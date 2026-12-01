@@ -94,12 +94,12 @@ func AppendTransactionMutationBytes(
 			binary.LittleEndian.PutUint32(frame[cursor+4:cursor+8], uint32(mutationWireValueBytes(*mutation)))
 			cursor += mutationHeaderBytes
 			cursor += copy(frame[cursor:], mutation.Key)
-			if mutation.Kind == MutationDeleteDigestEqual || mutation.Kind == MutationPutDigestEqual {
+			if mutation.Kind.carriesCompare() {
 				binary.LittleEndian.PutUint64(frame[cursor:cursor+8], mutation.ExpectedValueLength)
 				copy(frame[cursor+8:cursor+mutationDigestCompareBytes], mutation.ExpectedValueDigest[:])
 				cursor += mutationDigestCompareBytes
 			}
-			if mutation.Kind != MutationDeleteDigestEqual {
+			if !mutation.Kind.compareOnly() {
 				cursor += copy(frame[cursor:], mutation.Value)
 			}
 		}

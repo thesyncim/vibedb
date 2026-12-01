@@ -135,6 +135,15 @@ to another controller is followed to the terminal
 reasons are counted in `vibedb_durable_request_stalls_total`
 ([observability](../operations/observability.md#durable-request-stall-reasons)).
 
+A conflicting prepare is not a stall. When a participant's fused prepare, or
+the coordinator's begin, meets another transaction's intent, apply records a
+rejected vote (`ResultIndexConflict`) exactly as for a failed condition. The
+runner takes the abort branch in the same drive: the coordinator aborts,
+every participant is fenced and released, and the request reaches the aborted
+terminal, which the SQL lane reports as `ErrDurableSQLAborted`. The loser
+keeps no intent and leaves the open-request index, so the recovery driver has
+nothing to do for it; the intent holder is untouched.
+
 ### Abandoned requests
 
 A request whose client never retries would hold its ledger reservation, and

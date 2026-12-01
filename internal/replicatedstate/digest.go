@@ -45,7 +45,10 @@ const deterministicBundleApplySemantics = "ordered-dense-relation-batches;" +
 	"global-delete-raw-length-and-sha256-equal;" +
 	"json-put-absent-or-canonical-equal;json-put-raw-length-and-sha256-equal;" +
 	"json-delete-raw-length-and-sha256-equal;" +
-	"global-duplicate-key-conflict;byte-native-global-locator-array"
+	"global-duplicate-key-conflict;byte-native-global-locator-array;" +
+	"read-only-check-raw-length-and-sha256-equal-or-absent-after-ownership-fence;" +
+	"check-shares-key-invalid;check-holds-prepare-intent;" +
+	"fused-prepare-foreign-intent-rejected-vote"
 
 var (
 	canonicalImageDigestDomain = []byte("vibedb/replicated-state/logical-image\x00")
@@ -80,6 +83,11 @@ const (
 	mutationPutIfAbsent
 	mutationPutConflict
 	mutationJSONInt64Delta
+	// The two check conditions are read-only assertions. They never reach the
+	// planned change list, so no descriptor, data-chain, or capture path sees
+	// them.
+	mutationCheckDigestEqual
+	mutationCheckAbsent
 )
 
 // mutationValueDescriptor is transient batch workspace, never per-Machine
@@ -375,7 +383,7 @@ func bundleApplyContractDigest(
 	_, _ = h.Write(manifest[:])
 	_, _ = h.Write(applySemanticsDigest[:])
 	_, _ = h.Write(bundleApplySemanticsDigest[:])
-	var grammar [4 + 38*4]byte
+	var grammar [4 + 40*4]byte
 	binary.LittleEndian.PutUint16(grammar[0:2], ResultFormatMutation)
 	binary.LittleEndian.PutUint16(grammar[2:4], ResultFormatRouteGate)
 	for index, code := range [...]uint32{
@@ -402,6 +410,8 @@ func bundleApplyContractDigest(
 		uint32(replication.MutationPutIfAbsent),
 		uint32(replication.MutationPutConflict),
 		uint32(replication.MutationJSONInt64Delta),
+		uint32(replication.MutationCheckDigestEqual),
+		uint32(replication.MutationCheckAbsent),
 		replication.MutationDigestCompareBytes,
 		ResultRouteGate,
 		uint32(replication.CommandRouteGate),

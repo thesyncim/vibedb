@@ -782,6 +782,29 @@ func TestTransactionGrammarLeavesOrdinaryFramingByteIdentical(t *testing.T) {
 
 func FuzzOpenTransactionCommand(f *testing.F) {
 	f.Add(encodeCommand(f, testTargetStageCommand(f)))
+	checks := testTargetStageCommand(f)
+	checks.Batches = []RelationMutationBatch{{Relation: 1, Mutations: []Mutation{
+		{Kind: MutationCheckDigestEqual, Key: []byte("read"), ExpectedValueLength: 5,
+			ExpectedValueDigest: sha256.Sum256([]byte("value"))},
+		{Kind: MutationCheckAbsent, Key: []byte("missing")},
+		{Kind: MutationPut, Key: []byte("write"), Value: []byte("value")},
+	}}}
+	checksDigest, err := TransactionMutationDigest(checks.Batches)
+	if err != nil {
+		f.Fatal(err)
+	}
+	checksControl, err := distributedtxn.OpenReplicatedCommand(checks.Transaction)
+	if err != nil {
+		f.Fatal(err)
+	}
+	checksStage := checksControl.Command()
+	checksStage.Target.MutationDigest = checksDigest
+	checks.Transaction = encodeTransactionControl(f, checksStage)
+	checksRaw := encodeCommand(f, checks)
+	if view, err := OpenCommand(checksRaw); err != nil || view.Kind() != CommandTransaction {
+		f.Fatalf("check-kind target stage seed kind=%v err=%v", view.Kind(), err)
+	}
+	f.Add(checksRaw)
 	f.Add(encodeCommand(f, testTransactionTransitionCommand(f, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleTarget,
 		Operation: distributedtxn.ReplicatedPrepareTarget,

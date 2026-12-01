@@ -2007,11 +2007,13 @@ func (m *Machine) planMutations(
 			mutation.Kind != replication.MutationJSONInt64Delta &&
 			mutation.Kind != replication.MutationPutDigestEqual &&
 			mutation.Kind != replication.MutationDelete &&
-			mutation.Kind != replication.MutationDeleteDigestEqual ||
+			mutation.Kind != replication.MutationDeleteDigestEqual &&
+			!mutation.Kind.Check() ||
 			relation.kind == RelationGlobalIndex &&
 				mutation.Kind != replication.MutationPutAbsentOrEqual &&
 				mutation.Kind != replication.MutationPutDigestEqual &&
-				mutation.Kind != replication.MutationDeleteDigestEqual {
+				mutation.Kind != replication.MutationDeleteDigestEqual &&
+				!mutation.Kind.Check() {
 			return nil, 0, ResultInvalidDocument, nil
 		}
 		at := -1
@@ -2022,6 +2024,12 @@ func (m *Machine) planMutations(
 			}
 		}
 		if at >= 0 {
+			if mutation.Kind.Check() || ordered[at].condition.check() {
+				// A check asserts the key's state before this command. Folding
+				// it into another mutation of the same key would change what
+				// it asserts, so the pair is invalid caller data.
+				return nil, 0, ResultInvalidDocument, nil
+			}
 			if mutation.Kind == replication.MutationPutConflict || ordered[at].condition == mutationPutConflict {
 				// SQL cannot update one conflicting row twice in one INSERT.
 				// Reject before deduplication could erase an earlier program.
@@ -2046,8 +2054,10 @@ func (m *Machine) planMutations(
 		}
 		ordered = append(ordered, finalMutation{
 			key: mutation.Key, value: value,
+			// A check carries no document, so it is validated like a delete:
+			// by key grammar and current ownership only.
 			delete: mutation.Kind == replication.MutationDelete ||
-				mutation.Kind == replication.MutationDeleteDigestEqual,
+				mutation.Kind == replication.MutationDeleteDigestEqual || mutation.Kind.Check(),
 			before:    mutation.Compare,
 			condition: finalMutationCondition(mutation.Kind),
 		})
@@ -2091,6 +2101,15 @@ func (m *Machine) planMutations(
 			return nil, 0, 0, err
 		}
 		mutation.beforeFound = found
+		if mutation.condition.check() {
+			code, checkErr := planMutationCheck(
+				relation, mutation, compare, current, found, m.state.Binding.OwnedRange,
+			)
+			if checkErr != nil || code != ResultApplied {
+				return nil, 0, code, checkErr
+			}
+			continue
+		}
 		conflictMatched := true
 		if mutation.condition == mutationPutConflict {
 			candidate, program, ok := replication.OpenConflictValue(mutation.value)
@@ -2336,6 +2355,58 @@ func validateRelationMutationOwnership(
 	return MutationValidationWrongShard
 }
 
+func (condition mutationCondition) check() bool {
+	return condition == mutationCheckDigestEqual || condition == mutationCheckAbsent
+}
+
+// planMutationCheck evaluates one read-only assertion against the planning
+// snapshot. The current ownership fence runs first, from the key alone when
+// the row is absent, so an absence check never passes on a shard that no
+// longer owns the key. A failed assertion is the deterministic conflict.
+func planMutationCheck(
+	relation *relationCollection,
+	mutation finalMutation,
+	compare, current []byte,
+	found bool,
+	owned distribution.KeyRange,
+) (uint32, error) {
+	target := relation.target
+	if target.Validation == ValidationDeterministicMutation {
+		validation := target.Validator.ValidateDelete(mutation.key, current, found)
+		if validation == MutationValidationAccept {
+			validation = validateRelationMutationOwnership(
+				target.Validator, mutation, current, found, owned,
+			)
+		}
+		switch validation {
+		case MutationValidationAccept:
+		case MutationValidationInvalid:
+			return ResultInvalidDocument, nil
+		case MutationValidationTargetBound:
+			return ResultTargetBound, nil
+		case MutationValidationWrongShard:
+			return ResultWrongShard, nil
+		default:
+			return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidCollection, validation)
+		}
+	}
+	if mutation.condition == mutationCheckAbsent {
+		if found {
+			return ResultIndexConflict, nil
+		}
+		return ResultApplied, nil
+	}
+	if !found || len(compare) != replication.MutationDigestCompareBytes {
+		return ResultIndexConflict, nil
+	}
+	currentDigest := sha256.Sum256(current)
+	if uint64(len(current)) != binary.LittleEndian.Uint64(compare[:8]) ||
+		!bytes.Equal(currentDigest[:], compare[8:]) {
+		return ResultIndexConflict, nil
+	}
+	return ResultApplied, nil
+}
+
 func finalMutationCondition(kind replication.MutationKind) mutationCondition {
 	switch kind {
 	case replication.MutationPutAbsentOrEqual:
@@ -2354,6 +2425,10 @@ func finalMutationCondition(kind replication.MutationKind) mutationCondition {
 		return mutationPutConflict
 	case replication.MutationJSONInt64Delta:
 		return mutationJSONInt64Delta
+	case replication.MutationCheckDigestEqual:
+		return mutationCheckDigestEqual
+	case replication.MutationCheckAbsent:
+		return mutationCheckAbsent
 	default:
 		return mutationUnconditional
 	}

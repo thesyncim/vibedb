@@ -44,6 +44,14 @@ func FuzzOpenCommand(f *testing.F) {
 		{Kind: MutationPutIfAbsent, Key: []byte("ignore"), Value: []byte("candidate")},
 	}
 	f.Add(encodeCommand(f, conditionalWrites))
+	checks := testCommand()
+	checks.Batches[0].Mutations = []Mutation{
+		{Kind: MutationCheckDigestEqual, Key: []byte("read"), ExpectedValueLength: 5,
+			ExpectedValueDigest: sha256.Sum256([]byte("value"))},
+		{Kind: MutationCheckAbsent, Key: []byte("missing")},
+		{Kind: MutationPut, Key: []byte("write"), Value: []byte("value")},
+	}
+	f.Add(encodeCommand(f, checks))
 	conflict := testCommand()
 	conflictValue, err := AppendConflictValue(nil, []byte(`{"n":1}`), []byte{1, 0})
 	if err != nil {
@@ -273,11 +281,11 @@ func assertFuzzCommandView(t *testing.T, data []byte, view CommandView) {
 				if len(mutation.Value) == 0 || len(mutation.Value) > MaxMutationValueBytes {
 					t.Fatal("accepted invalid put")
 				}
-			case MutationDelete:
+			case MutationDelete, MutationCheckAbsent:
 				if len(mutation.Value) != 0 || len(mutation.Compare) != 0 {
 					t.Fatal("accepted invalid delete")
 				}
-			case MutationDeleteDigestEqual:
+			case MutationDeleteDigestEqual, MutationCheckDigestEqual:
 				if len(mutation.Value) != 0 || len(mutation.Compare) != MutationDigestCompareBytes ||
 					mutation.ExpectedValueLength == 0 ||
 					mutation.ExpectedValueLength > MaxMutationValueBytes ||

@@ -303,7 +303,33 @@ const (
 	// apply index and is never treated as a stored document or as a
 	// gateway-computed preimage replacement.
 	MutationJSONInt64Delta MutationKind = 10
+	// MutationCheckDigestEqual asserts that the key is present and its current
+	// raw value has ExpectedValueLength bytes with ExpectedValueDigest. It
+	// changes no row and counts no affected row; a failed assertion is a
+	// deterministic conflict. In a replicated transaction it holds an intent
+	// on the key until the decision, exactly like a writing mutation.
+	MutationCheckDigestEqual MutationKind = 11
+	// MutationCheckAbsent asserts that the key is absent, with the same
+	// read-only, intent-holding semantics as MutationCheckDigestEqual.
+	MutationCheckAbsent MutationKind = 12
 )
+
+// Check reports whether kind is a read-only assertion that changes no row.
+func (kind MutationKind) Check() bool {
+	return kind == MutationCheckDigestEqual || kind == MutationCheckAbsent
+}
+
+// compareOnly reports a kind whose wire value is exactly the fixed
+// length+digest comparison and which carries no document bytes.
+func (kind MutationKind) compareOnly() bool {
+	return kind == MutationDeleteDigestEqual || kind == MutationCheckDigestEqual
+}
+
+// carriesCompare reports a kind whose wire value starts with the fixed
+// length+digest comparison.
+func (kind MutationKind) carriesCompare() bool {
+	return kind.compareOnly() || kind == MutationPutDigestEqual
+}
 
 // Mutation is one caller-owned command mutation. Key and Value are borrowed
 // only for AppendCommand. Its ordinal is part of the command's identity:
@@ -314,7 +340,7 @@ type Mutation struct {
 	Value []byte
 
 	// ExpectedValueLength and ExpectedValueDigest are populated only by the
-	// digest-equal mutations. The closed compare operation makes stale deletes
+	// digest-equal mutations, including MutationCheckDigestEqual. The closed compare operation makes stale deletes
 	// and replacements deterministic without carrying or decoding the prior
 	// JSON value. Ordinary Put/Delete wire bytes remain unchanged.
 	ExpectedValueLength uint64

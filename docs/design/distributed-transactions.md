@@ -63,7 +63,18 @@ lane).
   transaction state is capped at 128 MiB (paged manifests, no participant-count
   cap).
 - **Intents:** Active intents bind `(relation, key)` from prepare until
-  release. Conflicting prepares abort; exact-key point reads return
+  release. A fused prepare (participant `StagePrepareTarget` or the
+  coordinator's begin) that meets another transaction's intent on any of its
+  keys votes no at apply: it keeps only the compact released control witness
+  (`PrepareResultCode` = `ResultIndexConflict`, revision 3), takes no intent,
+  and never waits. Its coordinator then aborts like any failed condition. Two
+  requests that collide on one key commit one and abort the other; requests
+  whose coordinators each meet the other's intent can both abort. The unfused
+  `StageTarget` is not a vote and still loses the control CAS without
+  persisting anything. The read-only `MutationCheckDigestEqual` (key present
+  with the expected length and SHA-256) and `MutationCheckAbsent` (key absent)
+  run the ownership fence, change no row, count no affected row, and hold an
+  intent until the decision; a failed check is the same rejected vote. Exact-key point reads return
   `ErrTransactionIntentActive`; general SQL reads on a group with *any* active
   intent fail closed (`ErrReplicatedReadIntentActive`) rather than blocking.
 - **Deterministic recovery:** Any authorized frontend holding

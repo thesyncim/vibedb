@@ -218,11 +218,11 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDigestHex(t, "apply contract", contract,
-		"3891251cccb59edec7979f0bff239957b96ea6fcec151d2ec6ffce6a66e28216")
+		"167b4e18bd8e84cdeb9417f1d2cf38d72b79598845aea161886ee178870668a7")
 	assertDigestHex(t, "data-chain seed", seed,
-		"d4d8495554f81d31cff74e7344f547db0c22d91d89da561fad2cea7a4a141a11")
+		"f11b41ab38f9e01cceb1e5329adb737353bca5f631016457a12ca46d603ab0e7")
 	assertDigestHex(t, "data-chain transition", transition,
-		"50aa298fc5bb247b47ea1d73945f559180f158566e3baf5bbaabbb2ca8301f71")
+		"63a1f1dd236c363916b7c6656a07b57baa50bbc758bab331fbab2d6b0a19822d")
 }
 
 func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
@@ -234,7 +234,7 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 	bundle := sha256.Sum256([]byte(deterministicBundleApplySemantics))
 	_, _ = h.Write(base[:])
 	_, _ = h.Write(bundle[:])
-	var grammar [4 + 38*4]byte
+	var grammar [4 + 40*4]byte
 	binary.LittleEndian.PutUint16(grammar[:2], ResultFormatMutation)
 	binary.LittleEndian.PutUint16(grammar[2:4], ResultFormatRouteGate)
 	for index, code := range [...]uint32{
@@ -246,7 +246,7 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 		uint32(replication.MutationPutAbsentOrEqual),
 		uint32(replication.MutationDeleteDigestEqual),
 		uint32(replication.MutationPutDigestEqual), uint32(replication.MutationPutAbsent),
-		uint32(replication.MutationPutPresent), uint32(replication.MutationPutIfAbsent), uint32(replication.MutationPutConflict), uint32(replication.MutationJSONInt64Delta), replication.MutationDigestCompareBytes,
+		uint32(replication.MutationPutPresent), uint32(replication.MutationPutIfAbsent), uint32(replication.MutationPutConflict), uint32(replication.MutationJSONInt64Delta), uint32(replication.MutationCheckDigestEqual), uint32(replication.MutationCheckAbsent), replication.MutationDigestCompareBytes,
 		ResultRouteGate, uint32(replication.CommandRouteGate),
 		routegate.CommandBytes, routegate.OutcomeBytes,
 		routegate.HeadBytes, routegate.StoredPinBytes,

@@ -122,7 +122,8 @@ func LogicalCommandDigest(command replication.CommandView) [32]byte {
 			_, _ = h.Write(length[:])
 			_, _ = h.Write(mutation.Value)
 			if mutation.Kind == replication.MutationDeleteDigestEqual ||
-				mutation.Kind == replication.MutationPutDigestEqual {
+				mutation.Kind == replication.MutationPutDigestEqual ||
+				mutation.Kind == replication.MutationCheckDigestEqual {
 				binary.LittleEndian.PutUint64(length[:], mutation.ExpectedValueLength)
 				_, _ = h.Write(length[:])
 				_, _ = h.Write(mutation.ExpectedValueDigest[:])

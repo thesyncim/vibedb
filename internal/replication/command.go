@@ -543,11 +543,11 @@ func (i *MutationIterator) Next() bool {
 		Key:   i.b[keyStart:valueStart:valueStart],
 		Value: i.b[valueStart:end:end],
 	}
-	if kind == MutationDeleteDigestEqual || kind == MutationPutDigestEqual {
+	if kind.carriesCompare() {
 		i.current.Compare = i.b[valueStart:end:end]
 		i.current.ExpectedValueLength = binary.LittleEndian.Uint64(i.b[valueStart : valueStart+8])
 		copy(i.current.ExpectedValueDigest[:], i.b[valueStart+8:valueStart+mutationDigestCompareBytes])
-		if kind == MutationDeleteDigestEqual {
+		if kind.compareOnly() {
 			i.current.Value = nil
 		} else {
 			i.current.Compare = i.b[valueStart : valueStart+mutationDigestCompareBytes : valueStart+mutationDigestCompareBytes]
@@ -670,12 +670,12 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 			appendU32(frame, cursor+4, uint32(valueBytes))
 			cursor += mutationHeaderBytes
 			cursor += copy(frame[cursor:], mutation.Key)
-			if mutation.Kind == MutationDeleteDigestEqual || mutation.Kind == MutationPutDigestEqual {
+			if mutation.Kind.carriesCompare() {
 				appendU64(frame, cursor, mutation.ExpectedValueLength)
 				copy(frame[cursor+8:cursor+mutationDigestCompareBytes], mutation.ExpectedValueDigest[:])
 				cursor += mutationDigestCompareBytes
 			}
-			if mutation.Kind != MutationDeleteDigestEqual {
+			if !mutation.Kind.compareOnly() {
 				cursor += copy(frame[cursor:], mutation.Value)
 			}
 		}
@@ -1220,13 +1220,13 @@ func TransactionMutationDigest(
 			binary.LittleEndian.PutUint32(header[4:8], uint32(mutationWireValueBytes(mutation)))
 			_, _ = h.Write(header[:])
 			_, _ = h.Write(mutation.Key)
-			if mutation.Kind == MutationDeleteDigestEqual || mutation.Kind == MutationPutDigestEqual {
+			if mutation.Kind.carriesCompare() {
 				var compare [mutationDigestCompareBytes]byte
 				binary.LittleEndian.PutUint64(compare[:8], mutation.ExpectedValueLength)
 				copy(compare[8:], mutation.ExpectedValueDigest[:])
 				_, _ = h.Write(compare[:])
 			}
-			if mutation.Kind != MutationDeleteDigestEqual {
+			if !mutation.Kind.compareOnly() {
 				_, _ = h.Write(mutation.Value)
 			}
 		}
@@ -1320,12 +1320,12 @@ func (digester *TransactionMutationDigester) Digest(
 			binary.LittleEndian.PutUint32(digester.mutationHeader[4:8], uint32(mutationWireValueBytes(mutation)))
 			_, _ = h.Write(digester.mutationHeader[:])
 			_, _ = h.Write(mutation.Key)
-			if mutation.Kind == MutationDeleteDigestEqual || mutation.Kind == MutationPutDigestEqual {
+			if mutation.Kind.carriesCompare() {
 				binary.LittleEndian.PutUint64(digester.compare[:8], mutation.ExpectedValueLength)
 				copy(digester.compare[8:], mutation.ExpectedValueDigest[:])
 				_, _ = h.Write(digester.compare[:])
 			}
-			if mutation.Kind != MutationDeleteDigestEqual {
+			if !mutation.Kind.compareOnly() {
 				_, _ = h.Write(mutation.Value)
 			}
 		}
@@ -1520,11 +1520,15 @@ func validateMutation(mutation Mutation) error {
 		if len(mutation.Value) != 0 || !zeroExpected {
 			return semantic("delete carries value bytes")
 		}
-	case MutationDeleteDigestEqual:
+	case MutationDeleteDigestEqual, MutationCheckDigestEqual:
 		if len(mutation.Value) != 0 || mutation.ExpectedValueLength == 0 ||
 			mutation.ExpectedValueLength > MaxMutationValueBytes ||
 			mutation.ExpectedValueDigest == (Digest{}) {
 			return semantic("delete compare value identity")
+		}
+	case MutationCheckAbsent:
+		if len(mutation.Value) != 0 || !zeroExpected {
+			return semantic("delete carries value bytes")
 		}
 	case MutationPutDigestEqual:
 		if len(mutation.Value) == 0 || len(mutation.Value) > MaxMutationValueBytes ||
@@ -1540,7 +1544,7 @@ func validateMutation(mutation Mutation) error {
 }
 
 func mutationWireValueBytes(mutation Mutation) int {
-	if mutation.Kind == MutationDeleteDigestEqual {
+	if mutation.Kind.compareOnly() {
 		return mutationDigestCompareBytes
 	}
 	if mutation.Kind == MutationPutDigestEqual {
@@ -1954,9 +1958,9 @@ func validateMutationBytes(src []byte, count uint32) error {
 		valueLen64 := uint64(binary.LittleEndian.Uint32(header[4:8]))
 		maxValueLen64 := uint64(MaxMutationValueBytes)
 		switch kind {
-		case MutationDelete:
+		case MutationDelete, MutationCheckAbsent:
 			maxValueLen64 = 0
-		case MutationDeleteDigestEqual:
+		case MutationDeleteDigestEqual, MutationCheckDigestEqual:
 			maxValueLen64 = mutationDigestCompareBytes
 		case MutationPutDigestEqual:
 			maxValueLen64 += mutationDigestCompareBytes
@@ -1985,11 +1989,11 @@ func validateMutationBytes(src []byte, count uint32) error {
 			if len(value) == 0 || len(value) > MaxMutationValueBytes {
 				return semantic("put value length")
 			}
-		case MutationDelete:
+		case MutationDelete, MutationCheckAbsent:
 			if len(value) != 0 {
 				return semantic("delete carries value bytes")
 			}
-		case MutationDeleteDigestEqual:
+		case MutationDeleteDigestEqual, MutationCheckDigestEqual:
 			if len(value) != mutationDigestCompareBytes ||
 				binary.LittleEndian.Uint64(value[:8]) == 0 ||
 				binary.LittleEndian.Uint64(value[:8]) > MaxMutationValueBytes ||

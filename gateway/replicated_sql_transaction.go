@@ -1445,7 +1445,8 @@ func admitReplicatedSQLMutation(
 	}
 	itemBytes := uint64(len(mutation.Key)) + uint64(len(mutation.Value))
 	if mutation.Kind == replication.MutationDeleteDigestEqual ||
-		mutation.Kind == replication.MutationPutDigestEqual {
+		mutation.Kind == replication.MutationPutDigestEqual ||
+		mutation.Kind == replication.MutationCheckDigestEqual {
 		itemBytes += replication.MutationDigestCompareBytes
 	}
 	if *bytesUsed > profile.MaxTransactionBytes ||

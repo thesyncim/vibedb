@@ -405,6 +405,12 @@ func TestConditionalRelationMutationsHaveOneCanonicalFraming(t *testing.T) {
 			Kind: MutationDeleteDigestEqual, Key: []byte("stale-safe-key"),
 			ExpectedValueLength: uint64(len(deletedValue)),
 			ExpectedValueDigest: deletedDigest,
+		}, {
+			Kind: MutationCheckDigestEqual, Key: []byte("read-key"),
+			ExpectedValueLength: uint64(len(deletedValue)),
+			ExpectedValueDigest: deletedDigest,
+		}, {
+			Kind: MutationCheckAbsent, Key: []byte("absent-key"),
 		}}},
 	}
 	encoded := encodeCommand(t, command)
@@ -441,7 +447,12 @@ func TestConditionalRelationMutationsHaveOneCanonicalFraming(t *testing.T) {
 					mutation.ExpectedValueLength != 0 || mutation.ExpectedValueDigest != (Digest{}) {
 					t.Fatalf("strict conditional put fields = %+v", mutation)
 				}
-			case MutationDeleteDigestEqual:
+			case MutationCheckAbsent:
+				if len(mutation.Value) != 0 || len(mutation.Compare) != 0 ||
+					mutation.ExpectedValueLength != 0 || mutation.ExpectedValueDigest != (Digest{}) {
+					t.Fatalf("absence check fields = %+v", mutation)
+				}
+			case MutationDeleteDigestEqual, MutationCheckDigestEqual:
 				if len(mutation.Value) != 0 || len(mutation.Compare) != MutationDigestCompareBytes ||
 					mutation.ExpectedValueLength != uint64(len(deletedValue)) ||
 					mutation.ExpectedValueDigest != deletedDigest ||
