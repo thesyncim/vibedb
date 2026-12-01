@@ -4,14 +4,17 @@
 
 Tracks PostgreSQL-style application SQL capabilities against VibeDB's bounded
 dialect. The [gap corpus](../../internal/conformance/sql_workload.go) defines
-the remaining reduced statements (currently 2: `composite_conflict_target` and
-file-path/SQL `copy`) that `sql/driver` verifies remain explicitly refused until
-implemented with full semantics, metadata, and atomicity tests.
+the remaining reduced statements (currently 2: `non_primary_key_conflict_target`
+and `database_sql_copy`) that `sql/driver` verifies remain explicitly refused
+until implemented with full semantics, metadata, and atomicity tests. The
+capabilities below are the embedded `sql/driver` engine's; the cluster
+endpoint's narrower surface is in [PostgreSQL wire](../api/pgwire.md).
 
 ## Implemented capabilities
 
 - **DDL, types & constraints:** Composite primary keys (up to 4 columns),
-  `TIMESTAMP`/`INTERVAL`, `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`,
+  `TIMESTAMP`/`INTERVAL` type names (string-valued; see
+  [types](../reference/sql.md)), `SMALLSERIAL`/`SERIAL`/`BIGSERIAL`,
   `GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY`, `GENERATED ALWAYS AS (...)
   STORED`, `DEFAULT`, `CHECK` (`23514`), `FOREIGN KEY ... REFERENCES` (all 5
   `ON DELETE`/`ON UPDATE` actions, `SAVEPOINT` atomicity, `DROP TABLE
@@ -29,9 +32,11 @@ implemented with full semantics, metadata, and atomicity tests.
   (`FILTER`, `STRING_AGG`, `ARRAY_AGG`, `JSON_AGG`/`JSONB_AGG`), `UPDATE ...
   FROM`, `DELETE ... USING`, modifying CTEs, `INSERT ... SELECT`, and
   `MERGE INTO`.
-- **Upserts (`ON CONFLICT`):** Primary-key `DO NOTHING` and `DO UPDATE`
-  (including `WHERE` predicates and branch-aware global-index maintenance in
-  embedded and RF3 SQL).
+- **Upserts (`ON CONFLICT`):** `DO NOTHING` and `DO UPDATE` on the declared
+  primary key, single or composite (including `WHERE` predicates and
+  branch-aware global-index maintenance in embedded and RF3 SQL).
+- **Row locking:** `SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY SHARE`
+  with `NOWAIT` and `SKIP LOCKED` in the embedded engine.
 - **Distributed reads, DML & `pgwire` parity:** Coordinator-side evaluation
   over bounded shard source relations for non-colocated joins, CTEs, windows,
   `UNION`, `HAVING`, and global aggregates, plus RF3 distributed DML (non-PK
@@ -43,9 +48,9 @@ implemented with full semantics, metadata, and atomicity tests.
 
 | Gap ID / Area | Missing capability | Scope required |
 | --- | --- | --- |
-| `composite_conflict_target` | Multi-column `ON CONFLICT (a, b)` targets | Composite conflict-target resolution in embedded & RF3 upsert paths |
-| `copy` | Embedded SQL `COPY` (`database/sql`) | Wire `COPY ... FROM STDIN / TO STDOUT` is supported in `pgwire`; file-path and embedded SQL `COPY` remain refused |
-| Row locking | `FOR UPDATE`, `SKIP LOCKED` | Row-level locking with real concurrency semantics |
+| `non_primary_key_conflict_target` | `ON CONFLICT` on columns other than the declared primary key (a secondary unique key) | Unique-index conflict arbitration in embedded and RF3 upsert paths |
+| `database_sql_copy` | `COPY` through `database/sql` | `database/sql` has no copy channel; `pgwire` implements `COPY ... FROM STDIN / TO STDOUT`, and file-path `COPY` is refused everywhere |
+| Cluster row locking | `FOR UPDATE` takes no lock on the cluster endpoint | Admitted only in a SERIALIZABLE block, whose commit validates the rows read; `NOWAIT` and `SKIP LOCKED` are refused there |
 | Procedural & collations | Stored procedures, triggers, collations | Procedural runtime, trigger execution, locale collations |
 | Excluded | PostgreSQL FTS (`tsvector`/`tsquery`) | VibeDB uses its own `USING tin` / `==>` / `SCORE()` surface ([search](../api/search.md)) |
 

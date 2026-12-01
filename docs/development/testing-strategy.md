@@ -17,7 +17,7 @@ satisfy the [evidence table](../../CONTRIBUTING.md#match-evidence-to-the-change)
 | `testing/synctest` bubbles | Virtual-time retries, backoffs, leases without `time.Sleep` | `raftservice`, `gatewayruntime`, `gateway`, `cmd/vibedb-shard` |
 | Allocation & race / `checkptr` | Zero/bounded allocs (`testing.AllocsPerRun`, `bench/gate`); race-free & safe `unsafe` | Storage, distributed, LATERAL race lanes; `packed-simd` |
 | External-process qualifications | Shipped binaries under `SIGKILL`/`SIGSTOP`/TCP proxies (`rf3PeerProxy`) with resource bounds | `internal/gatewayruntime`, `cmd/vibedb-shard` (Linux CI gates reject skips) |
-| Kubernetes & PG clients | Kind rolling restarts; `pgx`/`lib/pq`/`psql` & PG 18.6 corpus | `deploy/kubernetes`, `integration/pgclient`, `integration/pgcompat` |
+| Kubernetes & PG clients | Kind rolling restarts; `pgx`/`lib/pq`/`psql` against the embedded server, `pgx` against the cluster endpoint (`vibedb cluster dev --pg-listen`); PG 18.6 corpus (0 approved tests, so it gates no result) | `deploy/kubernetes`, `integration/pgclient`, `integration/pgcompat` |
 
 ## Core testing rules
 

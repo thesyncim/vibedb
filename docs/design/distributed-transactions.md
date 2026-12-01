@@ -97,9 +97,13 @@ lane).
 
 ## Limitations
 
-- The SQL/`pgwire` RF3 path exposes autocommit atomic write programs only;
-  interactive multi-shard `BEGIN`/`COMMIT` with HLC global MVCC is currently
-  exposed via the `internal/distributedtxn` Go coordinator.
+- A standalone SQL/`pgwire` write on the RF3 path is one autocommit atomic
+  write program. `BEGIN`…`COMMIT` on the cluster's PostgreSQL endpoint runs
+  through the interactive coordinator (`internal/distributedtxn`) with HLC
+  global MVCC; a statement it cannot stage is refused inside the block, never
+  committed on its own ([PostgreSQL wire](../api/pgwire.md)). One block
+  commits at most 64 written rows per table per shard group
+  (`replicatedstate.MaxDistinctMutations`).
 - Targets prepare sequentially in the fused write-program lane (latency scales
   linearly with participant count).
 - Group-granular SQL read refusal while any intent is active on a group.

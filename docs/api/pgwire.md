@@ -47,10 +47,11 @@ psql 'postgresql://app@127.0.0.1:PORT/app?sslmode=disable' -c 'SELECT 1'
 | --- | --- |
 | Simple & extended query | Bounded multi-statement simple batches; `Parse`/`Bind`/`Describe`/`Execute`/`Close`/`Flush`/`Sync`; named/unnamed statements & portals; `$1`..`$32767` params (do not mix `$n` and `?`) |
 | Embedded transactions | `BEGIN`/`COMMIT`/`ROLLBACK`, `SAVEPOINT`/`RELEASE`/`ROLLBACK TO`; Read Committed, Repeatable Read, Serializable; `READ ONLY`/`WRITE` |
+| Transaction modes | `BEGIN`, `SET TRANSACTION` (before the block's first statement; `25001` after it, `25P01` outside a block), and `SET SESSION CHARACTERISTICS AS TRANSACTION` (sets `default_transaction_*`) take the same modes: `ISOLATION LEVEL READ COMMITTED / REPEATABLE READ / SERIALIZABLE`, `READ ONLY / READ WRITE`. `READ UNCOMMITTED`, `DEFERRABLE`, and `SET TRANSACTION SNAPSHOT` are `0A000`; the backend may refuse a level it does not run |
 | Timeouts & cancellation | `statement_timeout`, `idle_in_transaction_session_timeout`, out-of-band `CancelRequest`, `pg_cancel_backend(pid)`, `pg_terminate_backend(pid)` |
 | Virtual catalog tables | `pg_stat_activity`, `pg_stat_statements` (+ `pg_stat_statements_reset()`), `pg_tables`, `pg_views`, `pg_indexes`, `pg_sequences`, `information_schema.{tables,columns,views,sequences,table_constraints,key_column_usage,referential_constraints}` |
 | Pub/sub notifications | `LISTEN`, `UNLISTEN`, `NOTIFY`, and `pg_notify(channel, payload)` (`pgwire`-only) |
-| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | `search_path` (`public`), `application_name`, `client_encoding` (`UTF8`), `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `standard_conforming_strings` (`on`), `bytea_output`, `statement_timeout`, `idle_in_transaction_session_timeout`, `vibedb.read_policy`, `vibedb.read_staleness` |
+| Session settings (`SET`/`SHOW`/`RESET`/`DISCARD ALL`) | Enforced: `search_path` (`public`), `client_encoding` and `server_encoding` (`UTF8`), `standard_conforming_strings` and `integer_datetimes` (`on`), `statement_timeout`, `idle_in_transaction_session_timeout`, `default_transaction_isolation`, `default_transaction_read_only`, `vibedb.read_policy`, `vibedb.read_staleness`. Accepted and reported with no effect on results: `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `lock_timeout`, `client_min_messages`, `synchronous_commit`, `work_mem`. Any other name is `0A000` |
 | Discovery shims | Exact captured queries for `psql` 18.4 (`\l`, `\dn`, `\dt`, `\di`, `\d`, `\df`, `\du`, `\dv`), GoLand, and JDBC |
 
 Live inspection examples:
@@ -68,14 +69,40 @@ SELECT pg_terminate_backend(12345);
 SELECT pg_stat_statements_reset();
 ```
 
-- **RF3 gateway backend:** Autocommit-only for SQL writes (`INSERT VALUES`,
-  branch-aware `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and
-  exact-PK or non-PK `UPDATE`/`DELETE` with CAS fencing, without `RETURNING`).
+- **Cluster endpoint (RF3 gateway backend):** A standalone write is one
+  durable statement: `INSERT VALUES`, branch-aware primary-key
+  `ON CONFLICT DO NOTHING/UPDATE`, `INSERT ... SELECT`, and exact-PK or
+  non-PK `UPDATE`/`DELETE` with CAS fencing. A standalone write with
+  `RETURNING` (not with `ON CONFLICT`) runs in its own interactive
+  transaction and returns every written row.
   With the replicated catalog, `BEGIN`…`COMMIT` (with `SAVEPOINT`,
   `ROLLBACK TO`, `RELEASE`) runs as an interactive multi-shard transaction
-  (`internal/distributedtxn`); no process-level fault test covers it. A
-  gateway without the replicated catalog rejects explicit multi-statement
-  write transactions.
+  (`internal/distributedtxn`). Inside it, the block stages `INSERT VALUES`
+  (optionally `ON CONFLICT DO NOTHING`) and `UPDATE`/`DELETE` whose condition
+  reads only the target row; `INSERT ... SELECT`, `ON CONFLICT DO UPDATE`,
+  `UPDATE ... FROM`, `DELETE ... USING`, a subquery in the condition,
+  `ORDER BY`/`LIMIT` on a mutation, and `EXPLAIN ANALYZE` are refused with
+  `0A000` and the block is failed (`25P02`) until `ROLLBACK`; nothing in a
+  block ever commits on its own. A block commits at most 64 written rows per
+  table per shard group (`replicatedstate.MaxDistinctMutations`); past that,
+  `COMMIT` fails with `40001`. `SELECT ... FOR UPDATE/NO KEY UPDATE/SHARE/KEY
+  SHARE` takes no lock: it is admitted only in a SERIALIZABLE block (the
+  default, and what `READ COMMITTED` runs as), whose writing `COMMIT` fails
+  with `40001` if another transaction committed a write to any row the block
+  read after its read cut. Standalone, under `REPEATABLE READ`, or with
+  `NOWAIT`/`SKIP LOCKED` it is `0A000`. `COPY ... FROM STDIN` is one atomic
+  transaction of at most 64 rows; a larger load is `54000` with nothing
+  written. A gateway without the replicated catalog rejects explicit
+  multi-statement write transactions and `COPY FROM`.
+- **Cluster DDL:** `CREATE TABLE` with exactly one single-column
+  `PRIMARY KEY` and column types with optional `NOT NULL`; `ALTER TABLE ...
+  ADD COLUMN` of a nullable, unconstrained column; `CREATE INDEX` (not
+  `UNIQUE`); `DROP INDEX`; `DROP TABLE`; `TRUNCATE`; `CREATE TABLE ... AS
+  SELECT`; views. Refused with `0A000`: `DEFAULT`, `CHECK`, `UNIQUE`,
+  `REFERENCES`/`FOREIGN KEY`, `SERIAL`, `GENERATED ... AS IDENTITY`,
+  `GENERATED ALWAYS AS (...) STORED`, composite or missing primary keys,
+  `USING`, every `ALTER TABLE` action except `ADD COLUMN`, sequences, and DDL
+  inside a block. The embedded engine implements all of these.
 - **Read policy:** `SET vibedb.read_policy = 'strong' | 'follower' | 'stale'`
   (case-insensitive, default `strong`; also `SHOW`, `RESET`, `RESET ALL`,
   `DISCARD ALL`, and the startup packet). `follower` serves the session's
@@ -109,7 +136,12 @@ SELECT pg_stat_statements_reset();
   key violation, `23505` unique, `23514` check constraint, `40001`
   serialization, `54000` resource cap, `57014` cancellation/timeout, `08P01`
   protocol violation, `40003` unknown outcome (reconnect and reconcile; never
-  blind-retry).
+  blind-retry). On the cluster endpoint a standalone write the shard refuses
+  for its data (duplicate primary key, `NOT NULL`, column type) is reported as
+  `40001`, as is a block whose `COMMIT` the shard refuses for `NOT NULL` or
+  type (a duplicate key inside a block is `23505` at the statement):
+  the shard's refusal code does not yet separate them from a conflict, so a
+  client must not retry such a `40001` without bound.
 
 ## Parameters, results, and default bounds
 
@@ -117,10 +149,12 @@ SELECT pg_stat_statements_reset();
   text `numeric` (no binary `numeric`), `text`/`varchar`/`bpchar`/`name`/`unknown`,
   `bytea` (document slot only), `json`/`jsonb` (binary v1). Text numbers bind
   as exact JSON decimals; strings must be valid UTF-8 without NUL.
-- **Result OIDs:** Schemaless values, exact numbers, and `SUM`/`AVG`/`MIN`/`MAX`
-  return JSON OID 114; `COUNT` and integer windows return `int8`; typed
-  bool/text columns return native OIDs. Complete results are preflighted before
-  sending the first `DataRow`.
+- **Result OIDs:** A plain projection of a column, declared or not, returns
+  JSON OID 114, so a text value arrives as its JSON string literal (`"ada"`);
+  so do exact numbers and `SUM`/`AVG`/`MIN`/`MAX`. `COUNT` and integer windows
+  return `int8`; expressions with a SQL scalar type, such as `CAST(x AS TEXT)`
+  or a comparison, return native `text`/`bool`. Complete results are
+  preflighted before sending the first `DataRow`.
 - **Bounds:** 128 connections (`-1` disables); 10 s startup / 30 s write / 5 min
   idle timeouts; 100,000 rows & 64 MiB result / 64 MiB intermediates; 16 MiB
   message/DataRow/RowDescription; 1,024 statements/portals/columns; 32,767 Bind
@@ -130,12 +164,18 @@ SELECT pg_stat_statements_reset();
 ## Limitations
 
 - Not PostgreSQL: no file-path `COPY`, logical replication, large objects,
-  extensions, holdable cursors, or arbitrary `pg_catalog` joins (`LISTEN`/
-  `UNLISTEN`/`NOTIFY`/`pg_notify`, materialized views, sequences, foreign keys,
-  generated columns, `MERGE INTO`, and RBAC are supported).
+  extensions, holdable cursors, or arbitrary `pg_catalog` joins. The embedded
+  server also supports `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, materialized
+  views, sequences, foreign keys, generated columns, `MERGE INTO`, and RBAC.
+- `pg_catalog`: the embedded engine has SQL-queryable `pg_catalog` tables. The
+  cluster endpoint answers only the virtual tables above and the captured
+  discovery shims; another `pg_catalog` relation (such as `pg_class`) fails
+  with `XX000`.
 - `RowDescription` reports zero table OID and attribute number.
-- CI runs `pgx` v5, `lib/pq`, and `psql` 18.4 against it (`integration/pgclient`).
-  The JDBC 42.7.3 probe in `integration/jdbc` is run by hand.
+- CI runs `pgx` v5, `lib/pq`, and `psql` 18.4 against the embedded server, and
+  `pgx` v5 against the cluster endpoint started by `vibedb cluster dev
+  --pg-listen` (`integration/pgclient`). The JDBC 42.7.3 probe in
+  `integration/jdbc` is run by hand.
 
 ## Source map
 
