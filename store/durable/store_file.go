@@ -440,7 +440,10 @@ type Collection struct {
 	// Structural-transaction accounting for split and empty-leaf reclaim. The
 	// *MaxNS fields are the observed high-water bounded-transaction latency so a
 	// harness can gate p-max without a full histogram allocation.
+	// primaryBalancedTopologyCuts counts batch topologies that replaced the
+	// canonical cuts with equal-weight cuts.
 	primaryLeafSplits               atomic.Uint64
+	primaryBalancedTopologyCuts     atomic.Uint64
 	primaryEmptyReclaims            atomic.Uint64
 	primaryLeafMerges               atomic.Uint64
 	primaryUnderfilledKeys          [primaryLeafMergeBudgetPerFold][]byte
@@ -609,6 +612,10 @@ type Collection struct {
 	topologyCuts      [][]byte
 	topologyAdditions [][]byte
 	topologyStarts    []int
+	// topologyWeights and topologyBalancedCuts are the same kind of scratch for
+	// balancePrimaryBatchTopologyCuts.
+	topologyWeights      []uint64
+	topologyBalancedCuts [][]byte
 	// schemaIndexScratch is the writer-only IndexEntry arena reused to build the
 	// per-document index that schema enforcement validates. It is only touched
 	// when the collection carries a declared schema, so the common (schemaless)

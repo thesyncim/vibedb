@@ -87,9 +87,9 @@ type randomIngestVariant struct {
 }
 
 // randomIngestOrder is the order of the ledger shape's fresh keys. Every key
-// is 40 bytes; the ordered forms lead with an 8-byte big-endian sequence whose
+// is 40 bytes; the ordered forms lead with an 8-byte big-endian sequence. Its
 // top bit is set, so ordered keys sort after the fixed "state" row and an
-// ascending batch is append-shaped.
+// ascending batch is append-shaped, except for randomIngestAscendingBelow.
 type randomIngestOrder uint8
 
 const (
@@ -101,6 +101,10 @@ const (
 	// randomIngestMostlyAscending is ascending except every eighth key,
 	// which is random.
 	randomIngestMostlyAscending
+	// randomIngestAscendingBelow is ascending but sorts before the fixed
+	// "state" row, like a time-ordered key family that is not last in its
+	// leaf: no batch is append-shaped.
+	randomIngestAscendingBelow
 )
 
 func (o randomIngestOrder) String() string {
@@ -111,6 +115,8 @@ func (o randomIngestOrder) String() string {
 		return "desc"
 	case randomIngestMostlyAscending:
 		return "mostly-asc"
+	case randomIngestAscendingBelow:
+		return "asc-below"
 	default:
 		return "random"
 	}
@@ -248,6 +254,8 @@ func (h *randomIngestHarness) nextRows() {
 				if h.sequence%8 != 0 {
 					lead = 1<<63 | h.sequence<<8
 				}
+			case randomIngestAscendingBelow:
+				lead = h.sequence
 			}
 			for at := range 8 {
 				key = append(key, byte(lead>>(56-8*at)))
@@ -497,6 +505,7 @@ func TestRandomKeyBatchIngestReport(t *testing.T) {
 	}
 	for _, order := range []randomIngestOrder{
 		randomIngestAscending, randomIngestDescending, randomIngestMostlyAscending,
+		randomIngestAscendingBelow,
 	} {
 		variants = append(variants, randomIngestVariant{
 			shape: randomIngestLedger, lane: randomIngestGroup,

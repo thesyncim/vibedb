@@ -128,6 +128,15 @@ See [durability](durability.md) for per-platform sync barriers.
   `gateway.Profile` does for the Go API. No process test runs a follower or
   stale read through a shipped binary. No follower read is a snapshot at a
   chosen timestamp (`AS OF` is not supported).
+- **Random-key batches into 256-slot leaves:** Batch splits leave both
+  halves room to grow only for compact primary leaves
+  ([format](format.md#page-envelope-and-collection-graph)). Collections with
+  an exact or full-text index, and non-opaque members of a checkpoint group
+  with `OverlaySlotGeometry`, keep maximal-prefix cuts on their 256-slot
+  leaves, so random-key batches into a full leaf split it again on most later
+  batches, each split paying its checkpoints and syncs. Batches whose new keys
+  sort before a leaf's last row are never treated as appends: time-ordered
+  keys followed by a fixed higher key fill compact leaves to about half.
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
   RF3 native data requests above memory and free-disk watermarks in the
   gateway, `serve-node`, and `serve-rf3`. On Linux it samples resident

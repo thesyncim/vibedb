@@ -48,6 +48,26 @@ Size the budget for the concurrency of your largest writes. Refusals surface as 
 `vibedb_durable_request_stalls_total{reason="ledger_capacity"}`
 ([exactly-once writes](../design/exactly-once-writes.md#ledger-byte-accounting)).
 
+## Primary leaf fill
+
+Leaf fill sets how many leaves, file bytes, and split checkpoints a
+collection's rows cost. Time-ordered keys fill each compact leaf to its cap: a
+batch whose new keys all sort after a full leaf's last row splits it at the
+largest prefix that fits. Other batches split a full leaf into equal-weight
+ranges that then refill, so a random-key collection's leaves run between
+about half full and full ([format](../format.md#page-envelope-and-collection-graph)).
+
+`TestRandomKeyBatchIngestReport` in `store/durable` measures this. With 1,000
+operations that each write three fresh 40-byte keys and one fixed key (3,001
+rows of 96-byte constant values or overflow references; one leaf caps at
+about 1,230 rows), random keys end in 4 leaves of 736 to 770 rows, about 60%
+of that cap, after 3 splits. Ascending keys that sort after every existing
+row fill leaves to 1,385 rows; ascending keys that sort below one fixed higher
+row end in leaves of about 695 rows. The 256-slot leaves of indexed
+collections and of non-opaque `OverlaySlotGeometry` group members keep
+maximal-prefix cuts: 1,000 random four-row batches of 200-byte JSON rows into
+such a group member split 449 times and leave a median of 3 rows per leaf.
+
 ## Listener connection limits
 
 | Listener | Max connections | Concurrent TLS handshakes |

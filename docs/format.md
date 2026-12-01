@@ -41,6 +41,20 @@ arithmetic scalar sequences for ≥64 values), inline + raw linked overflow page
 (uncompressed), exact-index catalogs/term leaves/postings, and free/retired
 extent metadata.
 
+A compact primary leaf holds at most 4,096 rows in one extent of at most
+64 KiB. A collection with an exact or full-text index, and a non-opaque member
+of a checkpoint group with `OverlaySlotGeometry`, keeps 256-slot leaves of at
+most 256 rows. A single-row write into a full leaf splits it at the
+median row. A batch that overflows a leaf first publishes a
+content-equivalent split into K ranges (K from the canonical span planner),
+then the batch itself. If every new key sorts after the leaf's last row
+(time-ordered ingest), the cuts are the planner's maximal prefixes, so full
+leaves stay full. Otherwise the K−1 cuts sit at equal-weight quantiles of the
+leaf and batch keys, provided each range is still one canonical span for both
+the published and the post-batch rows, so both halves keep room to grow; the
+256-slot geometry keeps maximal-prefix cuts. The cut choice changes no
+on-disk grammar.
+
 Root commit order: `data writes → data barrier → alternate root write → final sync`.
 A root-write or final-sync failure is outcome-unknown; close and reopen.
 
