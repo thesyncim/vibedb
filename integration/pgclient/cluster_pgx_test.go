@@ -47,6 +47,21 @@ func TestPGXClusterEndpoint(t *testing.T) {
 		}
 	}
 
+	// DDL the cluster cannot enforce is refused by name before provisioning,
+	// so it neither half-creates a table nor blocks the DDL that follows.
+	for _, refused := range []string{
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, email TEXT UNIQUE)`,
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, account TEXT REFERENCES accounts (id))`,
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, note TEXT DEFAULT 'x')`,
+		`CREATE TABLE bad (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0))`,
+		`ALTER TABLE accounts DROP COLUMN owner`,
+		`ALTER TABLE accounts ADD COLUMN region TEXT NOT NULL`,
+	} {
+		_, err := conn.Exec(ctx, refused)
+		expectCode(t, refused, "0A000", err)
+	}
+	mustExec(t, ctx, conn, `ALTER TABLE accounts ADD COLUMN region TEXT`)
+
 	// Extended protocol, prepared statements, typed parameters.
 	if _, err := conn.Prepare(ctx, "insert_account", `INSERT INTO accounts (id, owner, balance) VALUES ($1, $2, $3)`); err != nil {
 		t.Fatalf("prepare insert: %v", err)
