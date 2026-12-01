@@ -167,6 +167,12 @@ func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint
 		if owned, err = storeio.NormalizeGenerationMigrationRetirements(owned, uint32(c.options.PageSize)); err != nil {
 			return 0, 0, err
 		}
+		if room, err := c.drainForOnlineRetirementLocked(func() bool {
+			return c.onlineRetirementFits(len(owned))
+		}); err != nil || !room {
+			return onlineRetirementDrain, c.reclaimer.Stats().Pending, err
+		}
+		state = c.state.Load()
 		if err := c.publishOnlineMigrationRetirementLocked(state, owned, true, nil); err != nil {
 			return 0, 0, err
 		}
@@ -176,20 +182,13 @@ func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint
 	// floor passes them. When that leaves no room, roots that retire nothing
 	// advance the floor so the table drains, under this same writer hold so
 	// no write can refill it before the batch.
-	limit := c.onlineRetirementBatchLimit()
-	for drains := 0; limit <= 0; drains++ {
-		if drains == onlineRetirementDrainLimit {
-			return onlineRetirementDrain, c.reclaimer.Stats().Pending, nil
-		}
-		if err := c.publishOnlineMigrationRetirementLocked(state, nil, false, nil); err != nil {
-			return 0, 0, err
-		}
-		state = c.state.Load()
-		if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
-			return 0, 0, err
-		}
-		limit = c.onlineRetirementBatchLimit()
+	if room, err := c.drainForOnlineRetirementLocked(func() bool {
+		return c.onlineRetirementBatchLimit() > 0
+	}); err != nil || !room {
+		return onlineRetirementDrain, c.reclaimer.Stats().Pending, err
 	}
+	state = c.state.Load()
+	limit := c.onlineRetirementBatchLimit()
 	batch, next, err := storeio.AppendGenerationMigrationRetirementBatch(
 		make([]storeio.FreeExtent, 0, limit), c.file, manifest, manifest.RetirementCursor, limit, scratch,
 	)
@@ -221,6 +220,35 @@ func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint
 		}
 	}
 	return onlineRetirementBatch, c.reclaimer.Stats().Pending, nil
+}
+
+// drainForOnlineRetirementLocked publishes roots that retire nothing, at most
+// onlineRetirementDrainLimit of them, until fits reports room in the pending
+// retired-extent table. Each root advances the recovery floor, so extents
+// ordinary writes retired move on into the free set. The caller holds the
+// writer, so nothing refills the table before the caller's own root.
+func (c *Collection) drainForOnlineRetirementLocked(fits func() bool) (bool, error) {
+	for drains := 0; !fits(); drains++ {
+		if drains == onlineRetirementDrainLimit {
+			return false, nil
+		}
+		if err := c.publishOnlineMigrationRetirementLocked(c.state.Load(), nil, false, nil); err != nil {
+			return false, err
+		}
+		if err := c.refreshReusableFor(c.state.Load(), c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// onlineRetirementFits reports whether one root retiring n extents fits the
+// pending table and the retirement scratch beside its own free-log fold.
+func (c *Collection) onlineRetirementFits(n int) bool {
+	foldReserve := storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages + c.options.freeFoldLimit
+	stats := c.reclaimer.Stats()
+	return n+foldReserve <= cap(c.retireScratch) &&
+		stats.Pending+uint64(n+foldReserve) <= stats.Capacity
 }
 
 func onlineMigrationManifestExtent(state *fileStoreState) storeio.FreeExtent {
@@ -288,7 +316,15 @@ func (c *Collection) abandonOnlineMigration() error {
 	if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
 		return err
 	}
-	return c.publishOnlineMigrationRetirementLocked(state, owned, true, nil)
+	if room, err := c.drainForOnlineRetirementLocked(func() bool {
+		return c.onlineRetirementFits(len(owned))
+	}); err != nil {
+		return err
+	} else if !room {
+		return fmt.Errorf("%w: abandoning an online compaction needs %d retired-extent slots",
+			storeio.ErrRetiredExtentCapacity, len(owned))
+	}
+	return c.publishOnlineMigrationRetirementLocked(c.state.Load(), owned, true, nil)
 }
 
 // publishOnlineMigrationRetirementLocked publishes one root that retires

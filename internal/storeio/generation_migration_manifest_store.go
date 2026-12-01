@@ -141,16 +141,6 @@ func (s *GenerationMigrationManifestStore) AdoptRetirementIntent() error {
 	return s.Advance(m)
 }
 
-// ClearRetirementIntent drops an intent whose root was never published.
-func (s *GenerationMigrationManifestStore) ClearRetirementIntent() error {
-	m, err := s.Load()
-	if err != nil || m.RetirementIntentGeneration == 0 {
-		return err
-	}
-	clearRetirementIntent(&m)
-	return s.Advance(m)
-}
-
 func clearRetirementIntent(m *GenerationMigrationManifest) {
 	m.RetirementIntentGeneration = 0
 	m.RetirementIntentCursor = GenerationMigrationRetirementCursor{}

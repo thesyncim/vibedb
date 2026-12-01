@@ -752,10 +752,11 @@ serving commands do not select whole-file compaction as an automatic maintenance
 
 **Qualification — Partial**
 
-Crash/reopen, opaque and overflow values, exact-index rebuild, multi-batch retirement with
-writes between batches, a crash at every device commit of compaction and retirement,
-retirement-intent failures and torn manifest slots, stores of up to 9,000 rows against
-1,024-entry retired-extent tables, offline space accounting, hard
+Crash/reopen, opaque and overflow values, exact-index rebuild, multi-batch retirement (batches
+capped small by a test-only knob) with writes between batches, a crash at every device commit of
+compaction and retirement, retirement-intent failures and torn manifest slots, retirement that
+waits out a pinning snapshot and resumes, stores of up to 9,000 rows compacted with 1,024- and
+2,048-entry retired-extent tables, offline space accounting, hard
 apparent/allocated/accounted-payload amplification, and foreground-write p99 gates exist. The
 accounted device payload omits direct 4 KiB manifest-slot rewrites and is not exact physical
 device write amplification. There is no checked-in RF3 compaction-under-load gate.

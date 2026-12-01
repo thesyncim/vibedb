@@ -644,3 +644,45 @@ func onlineMigrationManifestForTest(t testing.TB, c *Collection) storeio.Generat
 	}
 	return manifest
 }
+
+// TestCompactOnlineRetirementWaitsForPinnedReaders holds a snapshot that pins
+// enough retired extents to leave retirement no room. CompactOnline returns
+// ErrRetiredExtentCapacity with the migration intact, and a later call
+// finishes once the snapshot is closed.
+func TestCompactOnlineRetirementWaitsForPinnedReaders(t *testing.T) {
+	fixture := retireFixture{rows: 1200, churnRounds: 1, durability: DurabilitySync, maxRetired: 1024}
+	path := filepath.Join(t.TempDir(), "pinned.vibe")
+	want := fixture.write(t, path)
+	file, collection := openRetireFixture(t, path, fixture.options())
+	snapshot, err := collection.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rowRange(fixture.rows) {
+		if collection.reclaimer.Stats().Pending >= 300 {
+			break
+		}
+		if err := rewriteRetireFixtureRows(collection, want, []int{row}, 7); err != nil {
+			t.Fatalf("write while pinned: %v", err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pending := collection.reclaimer.Stats().Pending; pending < 256 {
+		t.Fatalf("the snapshot pins only %d retired extents", pending)
+	}
+	if _, err := collection.CompactOnline(); !errors.Is(err, storeio.ErrRetiredExtentCapacity) {
+		t.Fatalf("compaction with a pinned table = %v", err)
+	}
+	if collection.state.Load().root.MigrationManifestOffset == 0 {
+		t.Fatal("the migration was dropped")
+	}
+	if err := snapshot.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collection.CompactOnline(); err != nil {
+		t.Fatalf("resumed compaction: %v", err)
+	}
+	checkCompactedCollection(t, "pinned", collection, file, want)
+}
