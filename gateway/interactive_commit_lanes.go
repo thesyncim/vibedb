@@ -15,7 +15,7 @@ import (
 
 // DefaultInteractiveCommitLanes is the number of request-ledger issuer lanes
 // one gateway process commits interactive transactions on. A lane is held
-// only across one ledger Create (and, every interactiveLaneReclaimEvery
+// only across one ledger Create (and, every DefaultInteractiveLaneReclaimEvery
 // admissions, one reclamation pass), so this bounds concurrent admissions,
 // not concurrent transactions.
 const DefaultInteractiveCommitLanes = 8
@@ -31,12 +31,13 @@ const (
 	// the lane's next sequence after the ledger definitely refused its Create
 	// because that sequence was no longer the lane's next one.
 	interactiveCommitSequenceAttempts = 3
-	// interactiveLaneReclaimEvery is how many admissions a lane accumulates
-	// before it returns their ledger residue to its high-water row.
-	interactiveLaneReclaimEvery = 16
+	// DefaultInteractiveLaneReclaimEvery is how many admissions a lane
+	// accumulates before it returns their ledger residue to its high-water
+	// row.
+	DefaultInteractiveLaneReclaimEvery = 16
 	// interactiveLaneReclaimBudget bounds one reclamation pass, in ledger
 	// steps, and interactiveLaneReclaimTimeout its duration.
-	interactiveLaneReclaimBudget  = 4 * interactiveLaneReclaimEvery
+	interactiveLaneReclaimBudget  = 4 * DefaultInteractiveLaneReclaimEvery
 	interactiveLaneReclaimTimeout = 10 * time.Second
 	// interactiveCommitAckTimeout bounds the ACK after a COMMIT's terminal.
 	interactiveCommitAckTimeout = 2 * time.Second
@@ -98,13 +99,19 @@ func (lane *interactiveCommitLane) keyFor(sequence uint64) requestledger.Request
 // interactiveCommitLanes is the fixed pool of lane slots. A slot is idle or
 // held by exactly one COMMIT or reclamation pass.
 type interactiveCommitLanes struct {
-	open       InteractiveCommitLaneOpener
-	idle       chan *interactiveCommitLane
-	background sync.WaitGroup
+	open         InteractiveCommitLaneOpener
+	idle         chan *interactiveCommitLane
+	reclaimEvery uint64
+	background   sync.WaitGroup
 }
 
-func newInteractiveCommitLanes(count int, open InteractiveCommitLaneOpener) *interactiveCommitLanes {
-	lanes := &interactiveCommitLanes{open: open, idle: make(chan *interactiveCommitLane, count)}
+func newInteractiveCommitLanes(count int, open InteractiveCommitLaneOpener, reclaimEvery int) *interactiveCommitLanes {
+	if reclaimEvery <= 0 || reclaimEvery > DefaultInteractiveLaneReclaimEvery {
+		reclaimEvery = DefaultInteractiveLaneReclaimEvery
+	}
+	lanes := &interactiveCommitLanes{
+		open: open, idle: make(chan *interactiveCommitLane, count), reclaimEvery: uint64(reclaimEvery),
+	}
 	for slot := range count {
 		lanes.idle <- &interactiveCommitLane{slot: slot}
 	}
@@ -163,7 +170,7 @@ func (c *InteractiveCommitter) prepareLane(ctx context.Context, lane *interactiv
 // lane so no Create on it races the high-water advance.
 func (c *InteractiveCommitter) releaseLane(lane *interactiveCommitLane, reclaim bool) {
 	if !lane.opened || !lane.known || lane.sinceReclaim == 0 ||
-		lane.sinceReclaim < interactiveLaneReclaimEvery && !reclaim {
+		lane.sinceReclaim < c.lanes.reclaimEvery && !reclaim {
 		c.lanes.release(lane)
 		return
 	}
@@ -183,12 +190,18 @@ func (c *InteractiveCommitter) reclaimLane(ctx context.Context, lane *interactiv
 	if !lane.opened {
 		return nil
 	}
-	result, err := c.executor.requests.ReclaimIssuerLane(ctx, lane.keyFor, interactiveLaneReclaimBudget)
+	result, err := c.executor.requests.ReclaimIssuerLane(ctx, lane.keyFor, c.isLive, interactiveLaneReclaimBudget)
 	lane.sinceReclaim = 0
 	if result.Status.Found && lane.known && result.Status.AdmittedSequence+1 != lane.next {
 		lane.known = false
 	}
 	return err
+}
+
+// isLive reports whether key's COMMIT is past admission and still running.
+func (c *InteractiveCommitter) isLive(key requestledger.RequestKey) bool {
+	_, ok := c.live.Load(key)
+	return ok
 }
 
 // ReclaimLanes runs one reclamation pass over every lane this committer has

@@ -554,7 +554,10 @@ func (service *DurableRequestService) create(
 		return requestledger.HeadRecord{}, 0, false, errors.Join(applyErr, readErr, ErrDurableRequestUnresolved)
 	}
 	if head.RequestDigest != requestledger.Digest(key.Digest) {
-		return requestledger.HeadRecord{}, 0, false, fmt.Errorf("gateway: retained Create request digest mismatch: %w", ErrDurableRequestConflict)
+		// The key belongs to another request: this proposal admitted
+		// nothing under it.
+		return requestledger.HeadRecord{}, 0, false, fmt.Errorf("gateway: retained Create request digest mismatch: %w: %w",
+			ErrDurableRequestConflict, errDurableRequestCreateRefused)
 	}
 	return head, applied, false, nil
 }

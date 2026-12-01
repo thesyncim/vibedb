@@ -214,6 +214,31 @@ func TestInteractiveTxnSavepointRestoresWritesAndKeepsReads(t *testing.T) {
 	}
 }
 
+// A failed statement's reads were never returned to the client, so its
+// rollback discards their tokens.
+func TestInteractiveTxnFailedStatementRollbackDiscardsReads(t *testing.T) {
+	ctx := context.Background()
+	txn, _ := newTestTxn(t, IsolationSerializable, map[string]string{"a": "1", "b": "2"})
+	if _, _, err := txn.Read(ctx, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := txn.Savepoint("stmt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := txn.Read(ctx, []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := txn.RollbackFailedStatement("stmt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := entryFor(t, txn, "b"); ok {
+		t.Fatal("a failed statement's read survived its rollback")
+	}
+	if a, ok := entryFor(t, txn, "a"); !ok || !a.Validated {
+		t.Fatalf("a read before the statement was lost: %+v", a)
+	}
+}
+
 func TestInteractiveTxnReadCommittedRollbackRestoresPreimage(t *testing.T) {
 	ctx := context.Background()
 	txn, _ := newTestTxn(t, IsolationReadCommitted, map[string]string{"a": "1"})

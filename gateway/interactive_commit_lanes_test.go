@@ -140,7 +140,7 @@ func TestInteractiveCommitLanePoolAcquireRelease(t *testing.T) {
 		func(context.Context, int) (InteractiveCommitLaneIdentity, error) {
 			opens++
 			return testLaneIdentity(1), nil
-		})}
+		}, 0)}
 	first, err := committer.lanes.acquire(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +154,7 @@ func TestInteractiveCommitLanePoolAcquireRelease(t *testing.T) {
 	if _, err := committer.lanes.acquire(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("acquire from an empty pool err=%v", err)
 	}
-	first.opened, first.known, first.sinceReclaim = true, true, interactiveLaneReclaimEvery-1
+	first.opened, first.known, first.sinceReclaim = true, true, DefaultInteractiveLaneReclaimEvery-1
 	committer.releaseLane(first, false)
 	committer.releaseLane(second, false)
 	committer.Close()
@@ -166,7 +166,7 @@ func TestInteractiveCommitLanePoolAcquireRelease(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if lane.slot == first.slot && (lane.sinceReclaim != interactiveLaneReclaimEvery-1 || !lane.known) {
+		if lane.slot == first.slot && (lane.sinceReclaim != DefaultInteractiveLaneReclaimEvery-1 || !lane.known) {
 			t.Fatalf("released lane lost its state: %+v", lane)
 		}
 	}
@@ -184,7 +184,7 @@ func TestInteractiveCommitLaneOpenFailureReusesTheSlot(t *testing.T) {
 				return InteractiveCommitLaneIdentity{}, ErrDurableRequestUnavailable
 			}
 			return InteractiveCommitLaneIdentity{}, nil
-		})}
+		}, 0)}
 	lane, err := committer.lanes.acquire(t.Context())
 	if err != nil {
 		t.Fatal(err)

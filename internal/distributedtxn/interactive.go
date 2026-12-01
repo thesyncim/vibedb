@@ -472,6 +472,17 @@ func (t *InteractiveTxn) Savepoint(name string) error {
 // kept and still validated at COMMIT. That savepoint stays active; nested
 // savepoints created after it are discarded.
 func (t *InteractiveTxn) RollbackTo(name string) error {
+	return t.rollbackTo(name, true)
+}
+
+// RollbackFailedStatement rolls back to savepoint name like RollbackTo but
+// also discards the read tokens taken after it: it undoes a statement that
+// failed, whose rows the client never received.
+func (t *InteractiveTxn) RollbackFailedStatement(name string) error {
+	return t.rollbackTo(name, false)
+}
+
+func (t *InteractiveTxn) rollbackTo(name string, keepReads bool) error {
 	if name == "" {
 		return ErrInvalidSavepoint
 	}
@@ -499,13 +510,13 @@ func (t *InteractiveTxn) RollbackTo(name string) error {
 	// its token stays validated at COMMIT. Collect the validated reads taken
 	// after the savepoint before the write state is rolled back.
 	var kept []keptRead
-	for i := sp.undoLen; i < len(ws.undo); i++ {
+	for i := sp.undoLen; keepReads && i < len(ws.undo); i++ {
 		index := ws.undo[i].index
 		if index < sp.entriesLen && ws.entries[index].validated && !ws.undo[i].prev.validated {
 			kept = append(kept, keptRead{index: index, token: ws.entries[index].token})
 		}
 	}
-	for i := sp.entriesLen; i < len(ws.entries); i++ {
+	for i := sp.entriesLen; keepReads && i < len(ws.entries); i++ {
 		if entry := ws.entries[i]; entry.validated {
 			kept = append(kept, keptRead{
 				index: -1, key: bytes.Clone(ws.slice(entry.key)), token: entry.token,

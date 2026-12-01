@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -33,6 +34,9 @@ type InteractiveCommitterOptions struct {
 	Tenant   []byte
 	OpenLane InteractiveCommitLaneOpener
 	Lanes    int
+	// ReclaimEvery is how many admissions a lane accumulates before its
+	// reclamation pass; zero selects DefaultInteractiveLaneReclaimEvery.
+	ReclaimEvery int
 }
 
 // InteractiveCommitter lowers an interactive transaction's buffered writes and
@@ -46,6 +50,7 @@ type InteractiveCommitter struct {
 	reader   InteractiveReader
 	tenant   []byte
 	lanes    *interactiveCommitLanes
+	live     sync.Map // requestledger.RequestKey of COMMITs past admission
 
 	// apply replaces the ledger path in package tests that run on an
 	// in-memory store. It is nil in every shipped composition.
@@ -75,7 +80,7 @@ func NewInteractiveCommitter(options InteractiveCommitterOptions) (*InteractiveC
 	return &InteractiveCommitter{
 		planner: options.Requests.planner, executor: options.Requests, reader: options.Reader,
 		tenant: append([]byte(nil), options.Tenant...),
-		lanes:  newInteractiveCommitLanes(count, options.OpenLane),
+		lanes:  newInteractiveCommitLanes(count, options.OpenLane, options.ReclaimEvery),
 	}, nil
 }
 
@@ -295,6 +300,10 @@ func (c *InteractiveCommitter) commitOnce(
 		}
 		break
 	}
+	// The request is live until its COMMIT returns: a reclamation pass on
+	// this lane must not acknowledge its terminal first.
+	c.live.Store(key.RequestKey, struct{}{})
+	defer c.live.Delete(key.RequestKey)
 	c.releaseLane(lane, false)
 	if begin.Created {
 		executor.observeMutationPressure(lease.snapshot, targets)

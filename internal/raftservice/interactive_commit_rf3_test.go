@@ -34,6 +34,7 @@ type interactiveRF3Gateway struct {
 	recovery       *gateway.DurableRequestRecovery
 	lanesOpened    atomic.Int64
 	laneIdentities [2]gateway.InteractiveCommitLaneIdentity
+	reclaimEvery   int
 }
 
 // newCommitter builds a committer over the gateway's lanes, as a gateway
@@ -42,6 +43,7 @@ func (g *interactiveRF3Gateway) newCommitter(t *testing.T, reader gateway.Intera
 	t.Helper()
 	committer, err := gateway.NewInteractiveCommitter(gateway.InteractiveCommitterOptions{
 		Requests: g.sql, Reader: reader, Tenant: interactiveRF3Tenant, Lanes: len(g.laneIdentities),
+		ReclaimEvery: g.reclaimEvery,
 		OpenLane: func(_ context.Context, slot int) (gateway.InteractiveCommitLaneIdentity, error) {
 			g.lanesOpened.Add(1)
 			return g.laneIdentities[slot], nil
@@ -580,5 +582,62 @@ func TestInteractiveCommitRF3LaneReclaimLeavesNoResidue(t *testing.T) {
 	}
 	if residue := ledgerResidentBytes(t, cluster); residue != baseline {
 		t.Fatalf("after restart and reclamation: %d resident bytes, baseline %d", residue, baseline)
+	}
+}
+
+// TestInteractiveCommitRF3LanesReclaimAutomatically runs COMMITs with no
+// explicit reclamation pass: the lanes' own passes keep the ledger within
+// one window per lane.
+func TestInteractiveCommitRF3LanesReclaimAutomatically(t *testing.T) {
+	ctx, a, _, cluster := newInteractiveRF3Pair(t)
+	// A short window keeps the run inside the cluster's deadline; the
+	// production window is 16.
+	const window = 4
+	reader, err := gateway.NewReplicatedKeyReader(gateway.ReplicatedKeyReaderOptions{
+		Catalog: a.catalog, Executor: a.native,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.reclaimEvery = window
+	a.committer = a.newCommitter(t, reader)
+	commit := func(id string, n int) error {
+		t.Helper()
+		tx := a.begin(t, ctx, driver.TxOptions{})
+		interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_a (id, n) VALUES ('%s', %d)`, id, n)
+		interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_b (id, n) VALUES ('%s', %d)`, id, n)
+		commitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		return tx.Commit(commitCtx)
+	}
+	for index := range 2 {
+		if err := commit(fmt.Sprintf("warm-%d", index), index); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.committer.ReclaimLanes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	baseline := ledgerResidentBytes(t, cluster)
+
+	// Without any explicit pass, a lane reclaims by itself every window
+	// admissions, so residue stays within one window per lane: at most
+	// window acknowledged requests' sequence row and ACK tombstone (393 +
+	// 706 bytes) and the one request in flight when the pass ran.
+	const automatic = 5 * window
+	for index := range automatic {
+		if err := commit(fmt.Sprintf("auto-%d", index), index); err != nil {
+			t.Fatalf("COMMIT %d: %v", index, err)
+		}
+	}
+	a.committer.Close()
+	const perAcknowledged = 393 + 706
+	residue := ledgerResidentBytes(t, cluster)
+	if bound := baseline + 2*(window+1)*perAcknowledged; residue > bound {
+		t.Fatalf("%d COMMITs without an explicit pass left %d resident bytes, more than one window per lane (%d)",
+			automatic, residue, bound)
+	}
+	if unreclaimed := baseline + automatic*perAcknowledged; residue >= unreclaimed {
+		t.Fatalf("no automatic reclamation: %d resident bytes after %d COMMITs", residue, automatic)
 	}
 }

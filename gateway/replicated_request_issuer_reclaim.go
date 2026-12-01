@@ -79,11 +79,17 @@ type DurableIssuerLaneReclaim struct {
 // reconstructs the issuer's exact request key of a sequence. A sequence
 // whose request is not terminal stops the pass.
 //
+// A request whose COMMIT is still running in this process (live reports it,
+// or this service is driving it) also stops the pass: its client is owed the
+// terminal's outcome, and acknowledging it first would retire the terminal
+// the client is about to read.
+//
 // The caller must hold the lane exclusively: a concurrent Create on the same
 // lane changes the high-water revision the advance compares against.
 func (service *DurableRequestService) ReclaimIssuerLane(
 	ctx context.Context,
 	keyFor func(sequence uint64) requestledger.RequestKey,
+	live func(requestledger.RequestKey) bool,
 	maxSteps uint32,
 ) (DurableIssuerLaneReclaim, error) {
 	var out DurableIssuerLaneReclaim
@@ -113,6 +119,10 @@ func (service *DurableRequestService) ReclaimIssuerLane(
 		key := keyFor(next)
 		if key.IssuerSequence != next || !key.Valid() {
 			return out, ErrDurableRequestConflict
+		}
+		if (live != nil && live(key)) || service.inflight.contains(key) {
+			out.Waiting = true
+			return out, nil
 		}
 		head, ack, applied, err := service.openHead(ctx, home, key, status.Applied)
 		if err != nil {

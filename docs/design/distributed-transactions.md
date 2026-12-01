@@ -186,14 +186,15 @@ a shard before `COMMIT`.
   for each sequence past its high-water it acknowledges a terminal nobody
   acknowledged (the terminal row carries the raw ACK capability), finishes
   a collection an interrupted ACK left, and advances the high-water, which
-  deletes the sequence row and the ACK tombstone. Once a lane has advanced,
-  an interactive `COMMIT` leaves no ledger rows, including after a lost ACK
-  or an unknown outcome that recovery finished
-  (`TestInteractiveCommitRF3LaneReclaimLeavesNoResidue`). A request that
-  never reaches its terminal holds its lane's high-water until recovery
-  finishes it. The direct autocommit pool writes no per-request ledger rows; the
-  coordinated autocommit lane leaves an issuer-sequence row and an ACK
-  tombstone per request, which nothing advances.
+  deletes the sequence row and the ACK tombstone. The pass stops at a
+  request whose `COMMIT` is still running in this gateway, so it never
+  acknowledges a terminal before its client reads it. A lane therefore
+  stays at most one window (sixteen requests and the one in flight) behind
+  its admissions, and a pass over a quiet lane returns the ledger to exactly
+  its lane rows, including after a lost ACK or an unknown outcome that
+  recovery finished (`TestInteractiveCommitRF3LaneReclaimLeavesNoResidue`).
+  A request that never reaches its terminal holds its lane's high-water
+  until recovery finishes it.
 - **Outcome:** `COMMIT` succeeds only when the ledger terminal says
   committed. A gateway that stops after the Create leaves an ordinary open
   request, which any gateway's recovery driver finishes. An ambiguous Create

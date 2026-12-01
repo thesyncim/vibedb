@@ -114,8 +114,8 @@ func (s *DistributedTxSession) Savepoint(name string) error {
 	return nil
 }
 
-// RollbackTo restores the write buffer and read tokens to the most recent
-// savepoint with name, keeping that savepoint active.
+// RollbackTo restores the write buffer to the most recent savepoint with name,
+// keeping that savepoint active and the read tokens taken since.
 func (s *DistributedTxSession) RollbackTo(name string) error {
 	if s == nil || s.txn == nil {
 		return driver.ErrNoTransaction
@@ -307,7 +307,7 @@ func (s *DistributedTxSession) execParsedWithReturning(
 		execErr = s.checkLimits()
 	}
 	if execErr != nil {
-		_ = s.txn.RollbackTo(distributedStmtSavepointName)
+		_ = s.txn.RollbackFailedStatement(distributedStmtSavepointName)
 		_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
 		return driver.Result{}, nil, wrapDistributedTxError(execErr)
 	}
@@ -744,7 +744,7 @@ func (s *DistributedTxSession) QueryPrepared(
 	}
 	cursor, release, err := s.queryPrepared(ctx, snap, compiled, tree, args, execOpts)
 	if err != nil {
-		_ = s.txn.RollbackTo(distributedStmtSavepointName)
+		_ = s.txn.RollbackFailedStatement(distributedStmtSavepointName)
 	}
 	_ = s.txn.ReleaseSavepoint(distributedStmtSavepointName)
 	return cursor, release, err
