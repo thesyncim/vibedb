@@ -32,6 +32,9 @@ type replicatedDurableRequestService struct {
 	// requests is the typed request service whose stall counters /metrics
 	// exports. It is nil only in adapter tests.
 	requests *gateway.DurableRequestService
+	// recovery drives requests whose client stopped retrying. It is nil only
+	// in adapter tests.
+	recovery *gateway.DurableRequestRecovery
 }
 
 func (service *replicatedDurableRequestService) stallSnapshot() gateway.DurableRequestStallSnapshot {
@@ -39,6 +42,13 @@ func (service *replicatedDurableRequestService) stallSnapshot() gateway.DurableR
 		return gateway.DurableRequestStallSnapshot{}
 	}
 	return service.requests.StallSnapshot()
+}
+
+func (service *replicatedDurableRequestService) recoverySnapshot() gateway.DurableRequestRecoverySnapshot {
+	if service == nil {
+		return gateway.DurableRequestRecoverySnapshot{}
+	}
+	return service.recovery.Snapshot()
 }
 
 func newReplicatedDurableRequestService(

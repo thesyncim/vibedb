@@ -217,7 +217,9 @@ func (phase Phase) CanTransitionTo(next Phase) bool {
 	case PhasePlanning:
 		return next == PhasePlanning || next == PhaseExpired || next == PhaseSealed
 	case PhaseExpired:
-		return next == PhaseExpired || next == PhasePlanning
+		// Expired -> Acked is OperationRetireExpiredPlanning: the not-executed
+		// tombstone replaces the terminal a Planning head never reached.
+		return next == PhaseExpired || next == PhasePlanning || next == PhaseAcked
 	case PhaseSealed:
 		return next == PhaseSealed || next == PhasePrepared
 	case PhasePrepared:

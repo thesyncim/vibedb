@@ -16,6 +16,7 @@ identity and canonical bytes until settled.
 | Ledger capacity refusal (`ErrDurableSQLAdmissionBackpressure`, SQLSTATE `53000`) | Create was refused by the ledger byte budget; no request head exists | Retry later; nothing was admitted |
 | Outcome unknown (disconnect, timeout, leader change) | May have committed | Re-drive the **exact same** identity and bytes |
 | Deterministic abort (guard/intent conflict) | Durably rejected by state machine | Start a new attempt with a new identity if retrying |
+| Expired before execution (`ErrDurableRequestExpired`; SQL lane `ErrDurableSQLExpired`, SQLSTATE `40001`) | The planning lease passed before the plan was sealed and recovery settled the identity as not executed; nothing was applied | Retry the statement under the next issuer sequence; the PostgreSQL outbox does this itself |
 
 ## Direct vs coordinated lanes
 
@@ -50,6 +51,8 @@ stateDiagram-v2
     direction LR
     [*] --> Planning: Create + issuer seq
     Planning --> Sealed: immutable recipe pages (≤1 GiB)
+    Planning --> Expired: planning lease passed (applied index)
+    Expired --> Acked: retired as not executed
     Sealed --> Prepared: result + ACK capability durable
     Prepared --> Terminal: execution pin released w/ cert
     Terminal --> Acked: caller proves ACK capability
@@ -69,22 +72,23 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   request's head. The ledger-home group keeps an index of active pins; a
   leader-only, ReadIndex-fenced scan under the transaction-recovery capability
   pages it by PinID (at most 256 records per call, resumable from the last
-  PinID). No gateway component consumes the scan yet.
+  PinID). No gateway component consumes the scan yet; the recovery driver
+  point-reads the pin of each request it considers.
 - **Open-request index:** Active pins do not find every unfinished request:
   Create precedes pin acquisition, and a Planning or Expired head has no pin.
   The ledger group therefore indexes every head that is not yet Terminal
   (Planning, Expired, Sealed, Prepared), since each still holds ledger
   reservation; an Expired head keeps its wave, terminal and payload
-  reservation until RestartPlanning. Create inserts the row and Complete, the
-  only transition into Terminal, deletes it, each in the same apply batch as
-  the head. Each row is 123 resident bytes charged to the ledger's ordinary
+  reservation until it is retired. Create inserts the row; Complete, the
+  only transition into Terminal, and RetireExpiredPlanning delete it, each in
+  the same apply batch as the head. Each row is 123 resident bytes charged to the ledger's ordinary
   capacity; reopen and snapshot admission prove the rows equal the open
   heads. A leader-only, ReadIndex-fenced scan under the
   transaction-recovery capability pages it in (ledger home, request key)
   order, at most 256 entries per call, each carrying the request key, request
   digest, phase, revision, next step ordinal and planning-lease expiry index,
-  enough to call `Replay` directly. No gateway component consumes the scan
-  yet.
+  enough to call `Replay` directly. The gateway's recovery driver consumes
+  it ([abandoned requests](#abandoned-requests)).
 
 ### Ledger byte accounting
 
@@ -129,6 +133,75 @@ them makes the drive re-read the head and resume only proven progress. The
 reasons are counted in `vibedb_durable_request_stalls_total`
 ([observability](../operations/observability.md#durable-request-stall-reasons)).
 
+### Abandoned requests
+
+A request whose client never retries would hold its ledger reservation, and
+a sealed request its prepared intents, forever. Each gateway runs a recovery
+driver that pages every ledger range's open-request index, one bounded page
+per range per pass, and acts on a request only when two consecutive reads of
+the same page show its head revision and next step unchanged and, if it holds
+an active execution pin, the pin's controller epoch and lease revision
+unchanged with the lease fence behind the ledger's applied index
+(`durableRequestPinRecoverableAtNextApply`, the takeover predicate). The
+observation map is bounded by the page and is not authority; losing it
+delays one pass.
+
+- **Sealed or Prepared:** `DurableRequestService.Replay`, the recovery a
+  client retry runs. Every step is a revision CAS that resumes, so the driver
+  racing a live client or another driver converges on the one terminal the
+  sealed program dictates. The driver never acknowledges a request. The pin
+  identity comes from the pin digest the scan entry carries, so finding the
+  pin reads no head.
+- **Planning, lease expired by applied index:** `ExpirePlanning`, then
+  `CleanupPlanning` chunks (at most 16 plan pages each) until no appended
+  page remains, then `RetireExpiredPlanning`. A Planning head has dispatched
+  nothing: the execution pin and every participant command come only after
+  `Sealed`, and `Expired` has no edge to `Sealed`. The retire requires a
+  cleaned Expired head and, in one apply batch, deletes the head row and the
+  open-request row, releases every reserved byte, marks a sequenced
+  request's issuer sequence GC-complete, and installs the request's prepaid
+  ACK tombstone already collected, marked not executed (its result,
+  ACK-token and release digests are a domain-separated witness of the key
+  that no executed request can carry). Nothing is left to reclaim afterwards,
+  and until the retire the head stays Expired and indexed, so a driver that
+  fails at any step finds it again on a later pass. From the retire on,
+  every command for the identity meets the tombstone: `Create`,
+  `RestartPlanning`, `ExpirePlanning`, a client ACK and collection are
+  conflicts, and `Begin`, `Replay`, `Execute` and `Acknowledge` of the
+  identity, with the same or different bytes, return the definite
+  `ErrDurableRequestExpired` (nothing was applied). The tombstone's issuer
+  sequence lets the lane's high-water advance over it, and the next sequence
+  of the lane is admitted.
+- **Expired:** the cleanup chunks and the retire, as above.
+
+Reopen and snapshot admission enforce the tombstone's invariant: a
+not-executed tombstone is collected at its terminal revision plus two, and
+its request has no other row and no open-request row.
+
+Each attempt is classified once as resolved (committed, aborted, expired),
+advanced, live (including a pin held by a live controller), waiting, or
+stuck. A stuck request carries a stall reason, is logged once, and is not
+attempted again until its head revision or the catalog generation changes.
+A Create refused for capacity signals its ledger range without blocking, and
+the driver runs a pass on that range at once, on its own goroutine, under
+the same two-read rule; two demanded passes back to back can supply both
+reads, so for a sealed request only the pin fence protects a live client.
+One pass works on one range at a time and spends at most a bounded attempt
+budget there. Background passes run on the controller interval while the
+gateway holds the controller lease; the lease only avoids duplicate work.
+
+The production planning lease is `requestledger.MaxPlanningLeaseSpan`
+(2^20 applied indexes on the ledger group), and appending plan pages does
+not renew it. So an abandoned Planning request on a quiet ledger group is not
+reclaimed, by a background or a capacity-demanded pass, until about a
+million other commands have applied there; and a live, slow upload of a large
+plan on a very busy ledger group can be expired before it seals (safe:
+nothing was executed, and its client gets `ErrDurableRequestExpired`).
+A capacity refusal therefore frees capacity only through abandoned Sealed or
+Prepared requests and Planning requests whose lease has already passed.
+Metrics are listed under
+[observability](../operations/observability.md#transaction-recovery).
+
 ## PostgreSQL autocommit writes
 
 Because the PostgreSQL wire protocol has no client idempotency key, the
@@ -141,6 +214,11 @@ client idempotency.
 ## Limitations
 
 - Direct-lane retries cannot recover across a split of their target group.
+- A coordinated request naming a target that a completed split superseded
+  cannot advance and the recovery driver leaves it stuck with its stall
+  reason exported; nothing aborts it. Interactive `BEGIN` transactions are
+  not ledger-bound and the driver does not recover them. The planning lease
+  limits above apply.
 - Coordinated waves run sequentially per target; ledger-home ranges do not
   split online.
 - RF3 writes support `INSERT VALUES`, branch-aware `ON CONFLICT DO NOTHING/UPDATE`
@@ -151,6 +229,7 @@ client idempotency.
 
 - Ledger & apply: [internal/requestledger/types.go](../../internal/requestledger/types.go), [internal/requestledger/accounting.go](../../internal/requestledger/accounting.go), [internal/replicatedstate/request_ledger_apply.go](../../internal/replicatedstate/request_ledger_apply.go)
 - Live-payload bound: [gateway/replicated_request_payload_bound.go](../../gateway/replicated_request_payload_bound.go)
+- Recovery driver: [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/replicated_request_recovery_service.go](../../gateway/replicated_request_recovery_service.go), [internal/requestledger/not_executed.go](../../internal/requestledger/not_executed.go)
 - Service, gates & pins: [gateway/replicated_request_service.go](../../gateway/replicated_request_service.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [internal/routegate/machine.go](../../internal/routegate/machine.go), [internal/executionpin/transition.go](../../internal/executionpin/transition.go)
 - Active-pin scan: [internal/replicatedstate/execution_pin_read.go](../../internal/replicatedstate/execution_pin_read.go), [shardservice/replicated_execution_pin_scan.go](../../shardservice/replicated_execution_pin_scan.go), [gateway/replicated_native.go](../../gateway/replicated_native.go)
 - Open-request scan: [internal/requestledger/open_request_index.go](../../internal/requestledger/open_request_index.go), [internal/replicatedstate/request_ledger_open_scan.go](../../internal/replicatedstate/request_ledger_open_scan.go), [shardservice/replicated_open_request_scan.go](../../shardservice/replicated_open_request_scan.go)

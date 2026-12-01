@@ -13,7 +13,7 @@ func openRequestFixture() OpenRequest {
 			TenantDigest: Digest{0x33}, IssuerEpoch: 4, IssuerSequence: 5, IssuerLane: IssuerLane{0x66},
 		},
 		RequestDigest: Digest{0x77}, Phase: PhaseSealed,
-		Revision: 8, NextStepOrdinal: 9, PlanningLeaseExpiryIndex: 10,
+		Revision: 8, NextStepOrdinal: 9, PlanningLeaseExpiryIndex: 10, PinDigest: Digest{0x88},
 	}
 }
 
@@ -39,7 +39,8 @@ func TestOpenRequestEntryGoldenTruncationAndCorruption(t *testing.T) {
 		"0000000000000004" + "0000000000000005" + "6600000000000000" + // issuer
 		"7700000000000000000000000000000000000000000000000000000000000000" + // request digest
 		"03" + // phase
-		"0000000000000008" + "0000000000000009" + "000000000000000a"
+		"0000000000000008" + "0000000000000009" + "000000000000000a" + // revision, ordinal, expiry
+		"8800000000000000000000000000000000000000000000000000000000000000" // pin digest
 	if got := hex.EncodeToString(raw); got != golden || len(raw) != OpenRequestBytes {
 		t.Fatalf("entry encoding=%s (%d bytes), want %s", got, len(raw), golden)
 	}
@@ -58,6 +59,7 @@ func TestOpenRequestEntryGoldenTruncationAndCorruption(t *testing.T) {
 	for name, mutate := range map[string]func([]byte){
 		"zero scope":          func(b []byte) { b[0] = 0 },
 		"zero request digest": func(b []byte) { clear(b[RequestKeyBytes : RequestKeyBytes+32]) },
+		"zero pin digest":     func(b []byte) { clear(b[OpenRequestBytes-32:]) },
 		"terminal phase":      func(b []byte) { b[RequestKeyBytes+32] = byte(PhaseTerminal) },
 		"acked phase":         func(b []byte) { b[RequestKeyBytes+32] = byte(PhaseAcked) },
 		"invalid phase":       func(b []byte) { b[RequestKeyBytes+32] = byte(PhaseInvalid) },

@@ -43,6 +43,7 @@ type ObservabilitySource struct {
 	ResourceGuard   func() resourceguard.Snapshot
 	PGWire          func() pgwire.MetricsSnapshot
 	DurableRequests func() gateway.DurableRequestStallSnapshot
+	TxnRecovery     func() gateway.DurableRequestRecoverySnapshot
 	// TLS lists the process's live renewable profiles. Scrapes read each
 	// published credential's expiry lock-free, so reloads need no update.
 	TLS []ObservedTLSProfile
@@ -122,6 +123,9 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 		}
 		if src.ControllerLease != nil {
 			writePrometheusControllerLeaseMetrics(&buf, src.ControllerLease())
+		}
+		if src.TxnRecovery != nil {
+			writePrometheusTxnRecoveryMetrics(&buf, src.TxnRecovery())
 		}
 		if src.DurableRequests != nil {
 			writePrometheusDurableRequestMetrics(&buf, src.DurableRequests())

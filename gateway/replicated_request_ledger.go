@@ -26,6 +26,10 @@ var (
 	ErrDurableRequestUnresolved   = errors.New("gateway: durable request has no terminal proof")
 	ErrDurableRequestAcknowledged = errors.New("gateway: durable request result was acknowledged")
 	ErrDurableRequestCapacity     = errors.New("gateway: durable request admission capacity rejected")
+	// ErrDurableRequestExpired is the definite outcome of a request whose
+	// planning lease expired before its plan was sealed: nothing was executed,
+	// and no later call of the same identity can execute it.
+	ErrDurableRequestExpired = errors.New("gateway: durable request expired before execution; nothing was applied")
 )
 
 const (

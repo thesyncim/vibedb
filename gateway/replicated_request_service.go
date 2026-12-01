@@ -51,6 +51,27 @@ type DurableRequestService struct {
 	// stalls counts Begin, ExecuteBegun and Replay calls that returned a
 	// classified stall, by reason.
 	stalls durableRequestStallCounters
+	// recovery carries capacity refusals to the recovery driver.
+	recovery DurableRequestRecoveryDemand
+}
+
+// RecoveryDemand is the non-blocking channel a capacity refusal at Create
+// signals with the refused ledger home's identity.
+func (service *DurableRequestService) RecoveryDemand() *DurableRequestRecoveryDemand {
+	if service == nil {
+		return nil
+	}
+	return &service.recovery
+}
+
+// durableRequestAckOutcome is what a call observes once the request's ACK
+// tombstone exists: a not-executed tombstone is the definite expired outcome,
+// any other tombstone means the client already acknowledged a terminal.
+func durableRequestAckOutcome(ack requestledger.AckRecord) (DurableRequestOutcome, error) {
+	if ack.NotExecuted() {
+		return DurableRequestOutcome{}, ErrDurableRequestExpired
+	}
+	return DurableRequestOutcome{Acknowledged: true}, ErrDurableRequestAcknowledged
 }
 
 // StallSnapshot returns the per-reason count of calls that stopped without a
@@ -104,6 +125,7 @@ func newDurableRequestService(
 	}
 	return &DurableRequestService{
 		topology: topology, ledger: ledger, runner: runner, pins: pins, acks: acks,
+		recovery: newDurableRequestRecoveryDemand(),
 	}, nil
 }
 
@@ -237,7 +259,8 @@ func (service *DurableRequestService) Replay(
 		return DurableRequestOutcome{}, false, err
 	}
 	if ack.Revision != 0 {
-		return DurableRequestOutcome{Acknowledged: true}, true, ErrDurableRequestAcknowledged
+		outcome, ackErr := durableRequestAckOutcome(ack)
+		return outcome, true, ackErr
 	}
 	if head.Revision == 0 {
 		return DurableRequestOutcome{}, false, nil
@@ -273,6 +296,9 @@ func (service *DurableRequestService) Acknowledge(
 	head, ack, applied, err := service.openHead(ctx, home, key.RequestKey, 1)
 	if err != nil {
 		return DurableRequestAckResult{}, err
+	}
+	if ack.NotExecuted() {
+		return DurableRequestAckResult{}, ErrDurableRequestExpired
 	}
 	if ack.Revision != 0 {
 		plan := DurableRequestAckPlan{
@@ -436,7 +462,10 @@ func (service *DurableRequestService) create(
 		} else if result.Ledger.ResultCode == replicatedstate.ResultRequestLedgerCapacity {
 			// The ledger checks an existing head before its byte budget, so a
 			// capacity refusal proves no head exists and nothing was written.
-			// It is a definite admission refusal, not an unknown outcome.
+			// It is a definite admission refusal, not an unknown outcome. It
+			// also asks the recovery driver for a pass on this ledger home, so
+			// abandoned requests holding the budget are settled sooner.
+			service.recovery.demand(home.Identity)
 			return requestledger.HeadRecord{}, 0, false, fmt.Errorf("%w: Create settlement code=%d phase=%d revision=%d",
 				ErrDurableRequestCapacity, result.Ledger.ResultCode, result.Ledger.Phase, result.Ledger.Revision)
 		} else {
@@ -446,7 +475,8 @@ func (service *DurableRequestService) create(
 	}
 	head, ack, applied, readErr := service.openHead(ctx, home, key.RequestKey, minimum)
 	if readErr == nil && ack.Revision != 0 {
-		return requestledger.HeadRecord{}, 0, false, ErrDurableRequestAcknowledged
+		_, ackErr := durableRequestAckOutcome(ack)
+		return requestledger.HeadRecord{}, 0, false, ackErr
 	}
 	if readErr != nil || head.Revision == 0 {
 		return requestledger.HeadRecord{}, 0, false, errors.Join(applyErr, readErr, ErrDurableRequestUnresolved)
@@ -516,7 +546,13 @@ func (service *DurableRequestService) appendPlan(
 				}
 			}
 			next, ack, nextApplied, readErr := service.openHead(ctx, home, key.RequestKey, minimum)
-			if readErr != nil || ack.Revision != 0 || next.Revision <= head.Revision ||
+			if readErr == nil && ack.Revision != 0 {
+				// Recovery expired and retired the request while its plan was
+				// streaming: the definite outcome is not executed.
+				_, ackErr := durableRequestAckOutcome(ack)
+				return ackErr
+			}
+			if readErr != nil || next.Revision <= head.Revision ||
 				next.AppendedPageCount <= head.AppendedPageCount ||
 				!durableRequestHeadMatchesMeasurement(next, key, measurement) {
 				return errors.Join(applyErr, readErr, ErrDurableRequestUnresolved)
@@ -558,7 +594,7 @@ func (service *DurableRequestService) drive(
 		}
 		next, ack, nextApplied, readErr := service.openHead(ctx, home, key.RequestKey, minimumApplied)
 		if readErr == nil && ack.Revision != 0 {
-			return DurableRequestOutcome{Acknowledged: true}, ErrDurableRequestAcknowledged
+			return durableRequestAckOutcome(ack)
 		}
 		if readErr != nil || next.Key != head.Key || next.KeyDigest != head.KeyDigest ||
 			next.RequestDigest != head.RequestDigest || next.PlanRoot != head.PlanRoot ||
@@ -682,7 +718,7 @@ func (service *DurableRequestService) driveOnce(
 	}
 	after, ack, nextApplied, readErr := service.openHead(ctx, home, key.RequestKey, applied)
 	if readErr == nil && ack.Revision != 0 {
-		return DurableRequestOutcome{Acknowledged: true}, ErrDurableRequestAcknowledged
+		return durableRequestAckOutcome(ack)
 	}
 	if readErr == nil && after.Phase == requestledger.PhaseTerminal {
 		return service.drive(ctx, home, key, after, nextApplied)

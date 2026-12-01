@@ -62,6 +62,11 @@ measure and supply real capacity numbers for realistic workloads.
   pass names what is missing, typically a down source replica or a
   distributed transaction that no request is resolving
   ([split operation cursor](../design/topology-changes.md#split-operation-cursor)).
+  The gateway's recovery driver drives an abandoned request's transaction to
+  its terminal on its background passes, which clears
+  `source_transactions_active`; the seal does not yet demand a pass. A
+  request that names a target a completed split superseded stays stuck and
+  keeps its intents (`vibedb_txn_recovery_stuck`).
 - **Success check:** `split_completed` advances while existing keys remain
   readable.
 

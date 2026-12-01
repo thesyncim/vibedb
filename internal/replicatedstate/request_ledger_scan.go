@@ -281,6 +281,13 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 		return nil
 	}
 	if scan.ackFound {
+		// A not-executed tombstone is written collected by the retire that
+		// deleted its head: its request has no other row, and (checked against
+		// the heads) no open-request row.
+		if scan.ack.NotExecuted() && (!requestledger.ValidNotExecutedTombstone(scan.ack) ||
+			scan.requestBytes != scan.ackRowBytes || scan.headFound) {
+			return fmt.Errorf("%w: request ledger not-executed tombstone", ErrStateCorrupt)
+		}
 		if scan.requestBytes < scan.ackRowBytes ||
 			scan.ack.PriorEncodedBytes < scan.ack.ReclaimedBytes ||
 			scan.requestBytes-scan.ackRowBytes != scan.ack.PriorEncodedBytes-scan.ack.ReclaimedBytes ||
@@ -312,17 +319,28 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 		}
 		return scan.expectIssuerSequence(scan.ack.Key, scan.ack.RequestDigest, &scan.ack)
 	}
-	if !scan.headFound || scan.head.KeyDigest != scan.key || scan.pageFirstOrdinal != 0 ||
-		scan.pageCount != scan.head.AppendedPageCount || scan.pageBytes != scan.head.AppendedPlanBytes ||
-		scan.pageChain != scan.head.PageChain {
+	// An Expired head mid-cleanup has deleted pages [0, ExpiredCleanupNextPage);
+	// every earlier page is full-size, so the resident pages are the suffix.
+	var cleanedPages, cleanedBytes uint64
+	if scan.headFound {
+		cleanedPages = scan.head.ExpiredCleanupNextPage
+		if cleanedPages > scan.head.AppendedPageCount || cleanedPages > math.MaxUint64/requestledger.MaxPlanPageBytes ||
+			cleanedPages*requestledger.MaxPlanPageBytes > scan.head.AppendedPlanBytes {
+			return fmt.Errorf("%w: request ledger plan cleanup cursor", ErrStateCorrupt)
+		}
+		cleanedBytes = cleanedPages * requestledger.MaxPlanPageBytes
+	}
+	residentPagesMatch := scan.pageCount == scan.head.AppendedPageCount-cleanedPages &&
+		scan.pageBytes == scan.head.AppendedPlanBytes-cleanedBytes && scan.pageChain == scan.head.PageChain &&
+		(scan.pageCount == 0 || scan.pageFirstOrdinal == cleanedPages)
+	if !scan.headFound || scan.head.KeyDigest != scan.key || !residentPagesMatch {
 		// Inline plan bytes live in Head rather than page rows.
 		if !scan.headFound || scan.head.PlanPageCount != 0 || scan.pageCount != 0 || scan.pageBytes != 0 ||
 			scan.pageChain != (requestledger.Digest{}) {
 			return fmt.Errorf("%w: request ledger plan image", ErrStateCorrupt)
 		}
 	}
-	if scan.head.PlanPageCount != 0 && (scan.pageFirstOrdinal != 0 || scan.pageCount != scan.head.AppendedPageCount ||
-		scan.pageBytes != scan.head.AppendedPlanBytes || scan.pageChain != scan.head.PageChain) {
+	if scan.head.PlanPageCount != 0 && !residentPagesMatch {
 		return fmt.Errorf("%w: request ledger page chain", ErrStateCorrupt)
 	}
 	if scan.pendingFound && (scan.pending.KeyDigest != scan.head.KeyDigest ||

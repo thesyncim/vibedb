@@ -43,11 +43,12 @@ const (
 	OperationOpenIssuerLane
 	OperationRecordRoutePinAcquiredPutPending
 	OperationAdvanceBeginRoutePinRelease
+	OperationRetireExpiredPlanning
 
 	// LastOperation is the sole inclusive admission bound for the current
 	// request-ledger command grammar. Integrations must not duplicate a numeric
 	// operation ceiling in completion or apply validation.
-	LastOperation = OperationAdvanceBeginRoutePinRelease
+	LastOperation = OperationRetireExpiredPlanning
 )
 
 type Command struct {
@@ -430,6 +431,10 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 				}
 			}
 		}
+	case OperationRetireExpiredPlanning:
+		if len(payload) != RetireExpiredRequestBytes {
+			err = ErrCorrupt
+		}
 	case OperationAdvanceBeginRoutePinRelease:
 		view.advanceRelease, err = OpenAdvanceRelease(payload)
 		if err == nil {
@@ -471,7 +476,8 @@ func validateCommandShape(command Command) error {
 			return ErrRevision
 		}
 	} else if command.Operation == OperationRecordRoutePinAcquiredPutPending ||
-		command.Operation == OperationAdvanceBeginRoutePinRelease {
+		command.Operation == OperationAdvanceBeginRoutePinRelease ||
+		command.Operation == OperationRetireExpiredPlanning {
 		if command.ExpectedRevision >= ^uint64(0)-1 || command.Revision != command.ExpectedRevision+2 {
 			return ErrRevision
 		}
@@ -502,6 +508,8 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 	_, _ = hash.Write([]byte("schema-release-atomic-local-pin-and-certificate-current-gateway;"))
 	_, _ = hash.Write([]byte("open-request-index-every-non-terminal-head-create-inserts-complete-deletes;"))
 	_, _ = hash.Write([]byte("restart-admits-planning-expiry-row;resident-inline-plan-once;"))
+	_, _ = hash.Write([]byte("retire-cleaned-expired-planning-deletes-head-installs-collected-not-executed-ack-releases-reservation;"))
+	_, _ = hash.Write(notExecutedDomain)
 	for _, magic := range [...][4]byte{
 		commandMagic, headMagic, pageMagic, planMagic, pageBatchMagic,
 		pendingWaveMagic, continuationMagic, terminalMagic, ackMagic,
@@ -570,6 +578,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		uint64(OperationOpenIssuerLane),
 		uint64(OperationRecordRoutePinAcquiredPutPending),
 		uint64(OperationAdvanceBeginRoutePinRelease),
+		uint64(OperationRetireExpiredPlanning), RetireExpiredRequestBytes,
 		uint64(RoutePinAcquiring), uint64(RoutePinAcquired),
 		uint64(RoutePinReleasing), uint64(RoutePinReleased),
 		uint64(SchemaPinReleaseProposal), uint64(SchemaPinReleased),

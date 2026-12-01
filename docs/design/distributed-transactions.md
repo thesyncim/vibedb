@@ -69,6 +69,23 @@ lane).
 - **Deterministic recovery:** Any authorized frontend holding
   `transaction_recovery` resumes from the ledger continuation cursor,
   re-proposing sealed bytes without re-evaluating SQL.
+- **Abandoned requests:** A gateway background driver settles requests whose
+  client stopped retrying, so their prepared intents and ledger reservation
+  do not outlive the client. Each pass reads one bounded page of every
+  ledger range's open-request index and acts only on a request whose head
+  revision and next step, and the epoch and lease revision of any active
+  execution pin, did not change between two consecutive reads of that page,
+  and whose active pin's lease fence is behind the ledger's applied index
+  (the predicate execution-pin takeover uses). A Sealed or Prepared request
+  is replayed exactly as a client retry replays it, reaching the commit or
+  abort its sealed program dictates; a Planning request whose planning lease
+  expired by applied index (2^20 applies in production, not renewed by page
+  appends) is expired, its pages cleaned up, and settled as not executed
+  ([abandoned requests](exactly-once-writes.md#abandoned-requests)). A
+  request that cannot advance is classified once by its stall reason,
+  exported, and not retried until its head or the catalog generation
+  changes. No wall clock decides anything; the controller lease only avoids
+  duplicate passes.
 - **Static lane:** Legacy `vibedb-shard serve` uses a journaled coordinator
   with logical recovery pulses (note: static journal compaction omits pulse
   records and is not qualified recovery authority for in-flight coordinators).
@@ -81,10 +98,15 @@ lane).
 - Targets prepare sequentially in the fused write-program lane (latency scales
   linearly with participant count).
 - Group-granular SQL read refusal while any intent is active on a group.
+- Abandoned-request recovery covers ledger-bound requests only. A request
+  naming a target that a completed split superseded stays stuck
+  (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"payload_mismatch"|"route_mismatch"}`)
+  with its intents held; no abort path exists for it. Interactive `BEGIN`
+  transactions are not ledger-bound and are not recovered by the driver.
 
 ## Source map
 
 - Codecs & apply: [internal/distributedtxn/replicated_codec.go](../../internal/distributedtxn/replicated_codec.go), [internal/replicatedstate/transaction_apply.go](../../internal/replicatedstate/transaction_apply.go)
 - Interactive 2PC & HLC MVCC: [internal/distributedtxn/interactive.go](../../internal/distributedtxn/interactive.go), [internal/distributedtxn/interactive_mvcc.go](../../internal/distributedtxn/interactive_mvcc.go), [internal/hlc/clock.go](../../internal/hlc/clock.go)
-- Runner & recovery: [gateway/replicated_request_transaction_runner.go](../../gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](../../gateway/replicated_transaction_recovery.go)
+- Runner & recovery: [gateway/replicated_request_transaction_runner.go](../../gateway/replicated_request_transaction_runner.go), [replicated_transaction_recovery.go](../../gateway/replicated_transaction_recovery.go), [replicated_request_recovery.go](../../gateway/replicated_request_recovery.go)
 - Process tests: [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml), [`owner_rf3_multigroup_transaction_test.go`](../../internal/raftservice/owner_rf3_multigroup_transaction_test.go)

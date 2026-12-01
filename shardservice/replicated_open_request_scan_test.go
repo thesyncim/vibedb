@@ -32,7 +32,7 @@ func testOpenRequests(t testing.TB, count int) []requestledger.OpenRequest {
 		entries = append(entries, requestledger.OpenRequest{
 			Key: testOpenRequestKey(uint16(index)), RequestDigest: requestledger.Digest{2, byte(index)},
 			Phase: requestledger.PhaseSealed, Revision: uint64(index + 1), NextStepOrdinal: 1,
-			PlanningLeaseExpiryIndex: 40,
+			PlanningLeaseExpiryIndex: 40, PinDigest: requestledger.Digest{3, byte(index)},
 		})
 	}
 	slices.SortFunc(entries, func(left, right requestledger.OpenRequest) int {

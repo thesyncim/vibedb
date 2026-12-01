@@ -1,0 +1,774 @@
+package gateway
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
+)
+
+// The durable request recovery driver settles requests whose client stopped
+// retrying. A request's ledger head keeps its byte reservation, and a sealed
+// request's prepared targets keep their intents, until the head is settled, so
+// an abandoned request must be driven by someone other than its client.
+//
+// Each pass reads one bounded page of a ledger range's open-request index and
+// acts only on entries that did not move between two consecutive reads of the
+// same page by this driver. Acting means one of:
+//
+//   - a Sealed or Prepared head: DurableRequestService.Replay, the same
+//     recovery a client retry runs. Every step is a revision CAS that resumes,
+//     so the driver racing a live client or another driver converges on the one
+//     outcome the sealed program dictates.
+//   - a Planning head whose planning lease has expired by the ledger's
+//     applied-index rule: ExpirePlanning, bounded CleanupPlanning chunks for
+//     its appended pages, then RetireExpiredPlanning, which in one apply
+//     deletes the head, settles the request as not executed and releases its
+//     reservation. A Planning head has dispatched nothing, so this never
+//     cancels work, and the head stays indexed until the retire, so a failed
+//     step is found again by the next pass.
+//   - an Expired head: the cleanup chunks and the retire.
+//
+// Nothing here reads a wall clock to decide anything. The pass interval and
+// per-attempt deadline are pacing only; the observation map is not authority
+// and losing it delays one pass.
+
+const (
+	// DefaultDurableRequestRecoveryPageSize bounds the entries one pass reads
+	// from one ledger range, and so the head, pin and Replay work it can start.
+	DefaultDurableRequestRecoveryPageSize = 64
+	// DefaultDurableRequestRecoveryAttemptTimeout paces one attempt. Every
+	// step it covers is a CAS that a later attempt resumes.
+	DefaultDurableRequestRecoveryAttemptTimeout = 30 * time.Second
+	durableRequestRecoveryDemandBuffer          = 16
+)
+
+// DurableRequestRecoveryTrigger names why a pass ran.
+type DurableRequestRecoveryTrigger uint8
+
+const (
+	DurableRequestRecoveryBackground DurableRequestRecoveryTrigger = iota
+	DurableRequestRecoveryCapacityDemand
+	DurableRequestRecoveryTriggerCount
+)
+
+var durableRequestRecoveryTriggerLabels = [DurableRequestRecoveryTriggerCount]string{
+	"background", "capacity_demand",
+}
+
+func (trigger DurableRequestRecoveryTrigger) String() string {
+	if trigger >= DurableRequestRecoveryTriggerCount {
+		return "invalid"
+	}
+	return durableRequestRecoveryTriggerLabels[trigger]
+}
+
+// DurableRequestRecoveryOutcome is the terminal an attempt reached.
+type DurableRequestRecoveryOutcome uint8
+
+const (
+	DurableRequestRecoveryCommitted DurableRequestRecoveryOutcome = iota
+	DurableRequestRecoveryAborted
+	DurableRequestRecoveryExpired
+	DurableRequestRecoveryOutcomeCount
+)
+
+var durableRequestRecoveryOutcomeLabels = [DurableRequestRecoveryOutcomeCount]string{
+	"committed", "aborted", "expired",
+}
+
+func (outcome DurableRequestRecoveryOutcome) String() string {
+	if outcome >= DurableRequestRecoveryOutcomeCount {
+		return "invalid"
+	}
+	return durableRequestRecoveryOutcomeLabels[outcome]
+}
+
+// DurableRequestRecoveryWait is why an attempt stopped short of a terminal
+// for a reason expected to clear by itself.
+type DurableRequestRecoveryWait uint8
+
+const (
+	DurableRequestRecoveryWaitNone DurableRequestRecoveryWait = iota
+	DurableRequestRecoveryWaitPinSession
+	DurableRequestRecoveryWaitLedgerCapacity
+	DurableRequestRecoveryWaitDeadline
+	DurableRequestRecoveryWaitUnavailable
+	DurableRequestRecoveryWaitUnresolved
+	DurableRequestRecoveryWaitCount
+)
+
+var durableRequestRecoveryWaitLabels = [DurableRequestRecoveryWaitCount]string{
+	"none", "pin_session_unavailable", "ledger_capacity", "deadline", "unavailable", "unresolved",
+}
+
+func (wait DurableRequestRecoveryWait) String() string {
+	if wait >= DurableRequestRecoveryWaitCount {
+		return "invalid"
+	}
+	return durableRequestRecoveryWaitLabels[wait]
+}
+
+// DurableRequestRecoveryClass is the one class of an attempt.
+type DurableRequestRecoveryClass uint8
+
+const (
+	DurableRequestRecoveryResolved DurableRequestRecoveryClass = iota + 1
+	DurableRequestRecoveryAdvanced
+	DurableRequestRecoveryLive
+	DurableRequestRecoveryWaiting
+	DurableRequestRecoveryStuck
+)
+
+// DurableRequestRecoveryAttempt is one classified attempt. Exactly one of
+// Outcome, Wait or Stall is meaningful, selected by Class.
+type DurableRequestRecoveryAttempt struct {
+	Class   DurableRequestRecoveryClass
+	Outcome DurableRequestRecoveryOutcome
+	Wait    DurableRequestRecoveryWait
+	Stall   DurableRequestStallReason
+}
+
+// DurableRequestRecoveryHead is the part of a request's ledger state the driver
+// needs. Phase is PhaseAcked once the request's tombstone exists.
+type DurableRequestRecoveryHead struct {
+	Found           bool
+	Phase           requestledger.Phase
+	Revision        uint64
+	NextStepOrdinal uint64
+	Applied         uint64
+	PinDigest       requestledger.Digest
+	NotExecuted     bool
+}
+
+// DurableRequestRecoveryRequests is the request authority the driver calls.
+// DurableRequestService implements it.
+type DurableRequestRecoveryRequests interface {
+	Replay(context.Context, DurableRequestLedgerKey) (DurableRequestOutcome, bool, error)
+	RecoveryHead(context.Context, DurableRequestLedgerKey) (DurableRequestRecoveryHead, error)
+	SettleUnplanned(context.Context, DurableRequestLedgerKey, uint64) (DurableRequestRecoveryHead, error)
+}
+
+// DurableRequestOpenRequestScanner pages a ledger range's open-request index.
+// ReplicatedExecutor implements it.
+type DurableRequestOpenRequestScanner interface {
+	ScanOpenRequests(context.Context, ReplicatedRoute, ReplicatedOpenRequestScan) (ReplicatedOpenRequestScanResult, error)
+}
+
+// DurableRequestRecoveryPinReader point-reads one execution pin.
+// ReplicatedExecutor implements it.
+type DurableRequestRecoveryPinReader interface {
+	ReadExecutionPin(context.Context, ReplicatedRoute, ReplicatedExecutionPinRead) (ReplicatedExecutionPinReadResult, error)
+}
+
+// DurableRequestRecoveryDemand carries a capacity refusal's ledger home to the
+// recovery driver. Signalling never blocks and never allocates; a full buffer
+// drops the signal, and the next background pass covers the home anyway.
+type DurableRequestRecoveryDemand struct {
+	ch chan replication.Digest
+}
+
+func newDurableRequestRecoveryDemand() DurableRequestRecoveryDemand {
+	return DurableRequestRecoveryDemand{ch: make(chan replication.Digest, durableRequestRecoveryDemandBuffer)}
+}
+
+func (demand *DurableRequestRecoveryDemand) demand(identity replication.Digest) {
+	if demand == nil || demand.ch == nil {
+		return
+	}
+	select {
+	case demand.ch <- identity:
+	default:
+	}
+}
+
+// Demands is the stream of ledger range identities whose Create was refused
+// for capacity.
+func (demand *DurableRequestRecoveryDemand) Demands() <-chan replication.Digest {
+	if demand == nil {
+		return nil
+	}
+	return demand.ch
+}
+
+type DurableRequestRecoveryOptions struct {
+	Topology *DurableRequestLedgerTopologyHolder
+	Requests DurableRequestRecoveryRequests
+	Scanner  DurableRequestOpenRequestScanner
+	// Pins may be nil only where no request can hold an execution pin.
+	Pins     DurableRequestRecoveryPinReader
+	PageSize uint16
+	// AttemptTimeout paces one attempt. RangeAttemptBudget bounds all the
+	// attempts one pass makes on one ledger range, so one slow range cannot
+	// starve the others; requests it leaves are attempted on a later pass.
+	AttemptTimeout     time.Duration
+	RangeAttemptBudget time.Duration
+	// RoutingVersion names the routing and catalog state a stuck request is
+	// judged against; a change makes every stuck request eligible again.
+	RoutingVersion func() uint64
+	Logf           func(string, ...any)
+}
+
+// DurableRequestRecoverySnapshot is a copy of the driver's counters. Stuck is
+// indexed by DurableRequestStallReason.
+type DurableRequestRecoverySnapshot struct {
+	Passes       uint64
+	Scanned      uint64
+	Attempts     [DurableRequestRecoveryTriggerCount]uint64
+	Resolved     [DurableRequestRecoveryOutcomeCount]uint64
+	Advanced     uint64
+	Live         uint64
+	Waiting      [DurableRequestRecoveryWaitCount]uint64
+	Stuck        [DurableRequestStallReasonCount]uint64
+	OpenRequests uint64
+}
+
+type durableRequestRecoveryPin struct {
+	known, active   bool
+	controllerEpoch uint64
+	leaseRevision   uint64
+	recoverable     bool
+}
+
+type durableRequestRecoveryObservation struct {
+	revision, ordinal uint64
+	phase             requestledger.Phase
+	pin               durableRequestRecoveryPin
+}
+
+type durableRequestRecoveryStuck struct {
+	revision, routing uint64
+	reason            DurableRequestStallReason
+	sweep             uint64
+}
+
+// durableRequestRecoveryRange is one ledger range's driver state. busy
+// serializes passes over the range: a pass that finds it busy skips it, since
+// the running pass is already acting on it.
+type durableRequestRecoveryRange struct {
+	busy     bool
+	cursor   requestledger.RequestKey
+	looked   bool
+	observed map[requestledger.RequestKey]durableRequestRecoveryObservation
+	// stuck holds this range's stuck requests; a completed sweep drops the
+	// ones it did not see, so it never outgrows the open requests.
+	stuck            map[requestledger.RequestKey]durableRequestRecoveryStuck
+	sweeps           uint64
+	swept, lastSwept uint64
+}
+
+// DurableRequestRecovery is the background driver. Pass and Demand may run
+// concurrently; mu guards only driver state and is never held across a
+// network call. Snapshot is safe concurrently with both.
+type DurableRequestRecovery struct {
+	options DurableRequestRecoveryOptions
+
+	mu     sync.Mutex
+	ranges map[replication.Digest]*durableRequestRecoveryRange
+
+	passes, scanned, advanced, live, openRequests atomic.Uint64
+	attempts                                      [DurableRequestRecoveryTriggerCount]atomic.Uint64
+	resolved                                      [DurableRequestRecoveryOutcomeCount]atomic.Uint64
+	waiting                                       [DurableRequestRecoveryWaitCount]atomic.Uint64
+	stuckCount                                    [DurableRequestStallReasonCount]atomic.Uint64
+}
+
+func NewDurableRequestRecovery(options DurableRequestRecoveryOptions) (*DurableRequestRecovery, error) {
+	if options.Topology == nil || options.Requests == nil || options.Scanner == nil {
+		return nil, ErrDurableRequest
+	}
+	if options.PageSize == 0 {
+		options.PageSize = DefaultDurableRequestRecoveryPageSize
+	}
+	if options.AttemptTimeout <= 0 {
+		options.AttemptTimeout = DefaultDurableRequestRecoveryAttemptTimeout
+	}
+	if options.RangeAttemptBudget <= 0 {
+		options.RangeAttemptBudget = 2 * options.AttemptTimeout
+	}
+	if options.RoutingVersion == nil {
+		topology := options.Topology
+		options.RoutingVersion = func() uint64 {
+			if current := topology.Current(); current != nil {
+				return current.Generation
+			}
+			return 0
+		}
+	}
+	if options.Logf == nil {
+		options.Logf = func(string, ...any) {}
+	}
+	return &DurableRequestRecovery{
+		options: options,
+		ranges:  make(map[replication.Digest]*durableRequestRecoveryRange),
+	}, nil
+}
+
+// Pass runs one bounded pass over every ledger range. It returns the joined
+// scan errors; a range whose scan failed keeps its cursor and observations.
+func (recovery *DurableRequestRecovery) Pass(ctx context.Context) error {
+	return recovery.run(ctx, DurableRequestRecoveryBackground, nil)
+}
+
+// Demand runs one pass over the ledger range a capacity refusal named, under
+// the same stall rule as a background pass.
+func (recovery *DurableRequestRecovery) Demand(ctx context.Context, identity replication.Digest) error {
+	return recovery.run(ctx, DurableRequestRecoveryCapacityDemand, &identity)
+}
+
+func (recovery *DurableRequestRecovery) run(
+	ctx context.Context,
+	trigger DurableRequestRecoveryTrigger,
+	only *replication.Digest,
+) error {
+	if recovery == nil || ctx == nil {
+		return ErrDurableRequest
+	}
+	topology := recovery.options.Topology.Current()
+	if topology == nil {
+		return ErrDurableRequestUnavailable
+	}
+	recovery.passes.Add(1)
+	if only == nil {
+		recovery.forgetRemovedRanges(topology)
+	}
+	var joined error
+	for index := range topology.Ranges {
+		ledgerRange := &topology.Ranges[index]
+		if only != nil && ledgerRange.Identity != *only {
+			continue
+		}
+		if err := recovery.passRange(ctx, trigger, ledgerRange); err != nil {
+			joined = errors.Join(joined, err)
+		}
+		if ctx.Err() != nil {
+			return errors.Join(joined, ctx.Err())
+		}
+	}
+	return joined
+}
+
+func (recovery *DurableRequestRecovery) forgetRemovedRanges(topology *DurableRequestLedgerTopology) {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	for identity, state := range recovery.ranges {
+		present := false
+		for index := range topology.Ranges {
+			if topology.Ranges[index].Identity == identity {
+				present = true
+				break
+			}
+		}
+		if !present && !state.busy {
+			for key, stuck := range state.stuck {
+				recovery.unstick(state, key, stuck)
+			}
+			delete(recovery.ranges, identity)
+			recovery.publishOpenRequestsLocked()
+		}
+	}
+}
+
+// claimRange marks the range busy and returns its cursor, or false when
+// another pass is on it.
+func (recovery *DurableRequestRecovery) claimRange(identity replication.Digest) (*durableRequestRecoveryRange, bool) {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	state := recovery.ranges[identity]
+	if state == nil {
+		state = &durableRequestRecoveryRange{
+			stuck: make(map[requestledger.RequestKey]durableRequestRecoveryStuck),
+		}
+		recovery.ranges[identity] = state
+	}
+	if state.busy {
+		return nil, false
+	}
+	state.busy = true
+	return state, true
+}
+
+func (recovery *DurableRequestRecovery) releaseRange(state *durableRequestRecoveryRange) {
+	recovery.mu.Lock()
+	state.busy = false
+	recovery.mu.Unlock()
+}
+
+type durableRequestRecoveryCandidate struct {
+	entry       requestledger.OpenRequest
+	observation durableRequestRecoveryObservation
+}
+
+func (recovery *DurableRequestRecovery) passRange(
+	ctx context.Context,
+	trigger DurableRequestRecoveryTrigger,
+	ledgerRange *DurableRequestLedgerRange,
+) error {
+	state, ok := recovery.claimRange(ledgerRange.Identity)
+	if !ok {
+		return nil
+	}
+	defer recovery.releaseRange(state)
+	// Only this pass touches the range's cursor and observations while it is
+	// busy, so they are read without the lock between the network calls below.
+	page, err := recovery.options.Scanner.ScanOpenRequests(ctx, ledgerRange.Route, ReplicatedOpenRequestScan{
+		RangeIdentity: requestledger.Digest(ledgerRange.Identity), After: state.cursor,
+		Limit: recovery.options.PageSize, MinimumApplied: 1,
+	})
+	if err != nil {
+		return err
+	}
+	recovery.scanned.Add(uint64(len(page.Requests)))
+	routing := recovery.options.RoutingVersion()
+	next := make(map[requestledger.RequestKey]durableRequestRecoveryObservation, len(page.Requests))
+	candidates := make([]durableRequestRecoveryCandidate, 0, len(page.Requests))
+	for _, entry := range page.Requests {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		prior, seen := state.observed[entry.Key]
+		observation := durableRequestRecoveryObservation{
+			revision: entry.Revision, ordinal: entry.NextStepOrdinal, phase: entry.Phase,
+		}
+		if recovery.skipStuck(state, entry, routing) {
+			next[entry.Key] = observation
+			continue
+		}
+		if entry.Phase == requestledger.PhaseSealed || entry.Phase == requestledger.PhasePrepared {
+			observation.pin = recovery.observePin(ctx, ledgerRange, entry)
+		}
+		next[entry.Key] = observation
+		if !state.looked || !seen {
+			continue
+		}
+		if prior.revision != observation.revision || prior.ordinal != observation.ordinal ||
+			prior.phase != observation.phase || prior.pin.active != observation.pin.active ||
+			prior.pin.controllerEpoch != observation.pin.controllerEpoch ||
+			prior.pin.leaseRevision != observation.pin.leaseRevision {
+			// Someone moved it between the two reads.
+			recovery.live.Add(1)
+			continue
+		}
+		candidates = append(candidates, durableRequestRecoveryCandidate{entry: entry, observation: observation})
+	}
+	if !state.looked && len(page.Requests) != 0 {
+		recovery.mu.Lock()
+		state.looked, state.observed = true, next
+		recovery.mu.Unlock()
+		return nil
+	}
+	// Second read of this page (or an empty page): act, then move on.
+	budget, cancel := context.WithTimeout(ctx, recovery.options.RangeAttemptBudget)
+	defer cancel()
+	for _, candidate := range candidates {
+		if budget.Err() != nil {
+			break
+		}
+		recovery.attempt(budget, trigger, state, candidate.entry, candidate.observation, routing, page.Applied)
+	}
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	state.swept += uint64(len(page.Requests))
+	state.looked, state.observed = false, nil
+	state.cursor = page.Next
+	if page.Next == (requestledger.RequestKey{}) {
+		recovery.finishSweepLocked(state)
+	}
+	return nil
+}
+
+// skipStuck reports whether entry is a stuck request not yet eligible again,
+// and forgets it when its head or the routing state has changed.
+func (recovery *DurableRequestRecovery) skipStuck(
+	state *durableRequestRecoveryRange,
+	entry requestledger.OpenRequest,
+	routing uint64,
+) bool {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	stuck, ok := state.stuck[entry.Key]
+	if !ok {
+		return false
+	}
+	if stuck.revision == entry.Revision && stuck.routing == routing {
+		// Classified once; not retried until the head or the routing state
+		// it was judged against changes.
+		stuck.sweep = state.sweeps
+		state.stuck[entry.Key] = stuck
+		return true
+	}
+	recovery.unstick(state, entry.Key, stuck)
+	return false
+}
+
+// observePin reads the request's execution pin, identified by the pin digest
+// the scan entry carries. A read failure leaves the pin unknown, which never
+// permits an attempt.
+func (recovery *DurableRequestRecovery) observePin(
+	ctx context.Context,
+	ledgerRange *DurableRequestLedgerRange,
+	entry requestledger.OpenRequest,
+) durableRequestRecoveryPin {
+	if recovery.options.Pins == nil {
+		return durableRequestRecoveryPin{known: true, recoverable: true}
+	}
+	pinID, err := executionpin.DerivePinIDFromBindingDigest(executionpin.Digest(entry.PinDigest))
+	if err != nil {
+		return durableRequestRecoveryPin{}
+	}
+	read, err := recovery.options.Pins.ReadExecutionPin(ctx, ledgerRange.Route, ReplicatedExecutionPinRead{
+		Pin: pinID, MinimumApplied: 1,
+	})
+	if err != nil {
+		return durableRequestRecoveryPin{}
+	}
+	if !read.Found || read.Record.Status != executionpin.StatusActive {
+		return durableRequestRecoveryPin{known: true, recoverable: true}
+	}
+	// The same predicate AcquireOrRecover uses before it proposes Recover: a
+	// lease that is still live belongs to a controller that may be running.
+	return durableRequestRecoveryPin{
+		known: true, active: true,
+		controllerEpoch: read.Record.ControllerEpoch, leaseRevision: read.Record.LeaseRevision,
+		recoverable: durableRequestPinRecoverableAtNextApply(read.Record, read.Applied),
+	}
+}
+
+func (recovery *DurableRequestRecovery) attempt(
+	ctx context.Context,
+	trigger DurableRequestRecoveryTrigger,
+	state *durableRequestRecoveryRange,
+	entry requestledger.OpenRequest,
+	observation durableRequestRecoveryObservation,
+	routing, applied uint64,
+) {
+	key, err := DurableRequestLedgerKeyFromOpenRequest(entry)
+	if err != nil {
+		return
+	}
+	var class DurableRequestRecoveryAttempt
+	switch entry.Phase {
+	case requestledger.PhasePlanning, requestledger.PhaseExpired:
+		if entry.Phase == requestledger.PhasePlanning && applied < entry.PlanningLeaseExpiryIndex {
+			// The planning lease is live; its owner may still append pages.
+			return
+		}
+		recovery.attempts[trigger].Add(1)
+		attemptCtx, cancel := context.WithTimeout(ctx, recovery.options.AttemptTimeout)
+		after, settleErr := recovery.options.Requests.SettleUnplanned(attemptCtx, key, entry.Revision)
+		cancel()
+		class = classifyDurableRequestUnplannedAttempt(observation, after, settleErr)
+	case requestledger.PhaseSealed, requestledger.PhasePrepared:
+		if !observation.pin.known || !observation.pin.recoverable {
+			return
+		}
+		recovery.attempts[trigger].Add(1)
+		attemptCtx, cancel := context.WithTimeout(ctx, recovery.options.AttemptTimeout)
+		outcome, found, replayErr := recovery.options.Requests.Replay(attemptCtx, key)
+		cancel()
+		var after DurableRequestRecoveryHead
+		var afterErr error
+		if replayErr != nil && !errors.Is(replayErr, ErrDurableRequestExpired) &&
+			!errors.Is(replayErr, ErrDurableRequestAcknowledged) {
+			readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), recovery.options.AttemptTimeout)
+			after, afterErr = recovery.options.Requests.RecoveryHead(readCtx, key)
+			cancelRead()
+		}
+		class = classifyDurableRequestReplayAttempt(observation, outcome, found, replayErr, after, afterErr)
+	default:
+		return
+	}
+	recovery.record(state, entry, class, routing)
+}
+
+func (recovery *DurableRequestRecovery) record(
+	state *durableRequestRecoveryRange,
+	entry requestledger.OpenRequest,
+	class DurableRequestRecoveryAttempt,
+	routing uint64,
+) {
+	switch class.Class {
+	case DurableRequestRecoveryResolved:
+		recovery.resolved[class.Outcome].Add(1)
+	case DurableRequestRecoveryAdvanced:
+		recovery.advanced.Add(1)
+	case DurableRequestRecoveryLive:
+		recovery.live.Add(1)
+	case DurableRequestRecoveryWaiting:
+		recovery.waiting[class.Wait].Add(1)
+	case DurableRequestRecoveryStuck:
+		recovery.mu.Lock()
+		if prior, ok := state.stuck[entry.Key]; ok {
+			recovery.unstick(state, entry.Key, prior)
+		}
+		state.stuck[entry.Key] = durableRequestRecoveryStuck{
+			revision: entry.Revision, routing: routing, reason: class.Stall, sweep: state.sweeps,
+		}
+		recovery.stuckCount[class.Stall].Add(1)
+		recovery.mu.Unlock()
+		keyDigest, _ := requestledger.KeyDigest(entry.Key)
+		recovery.options.Logf(
+			"gateway: durable request recovery: request %s stuck (phase=%d wave=%d revision=%d reason=%s)",
+			hex.EncodeToString(keyDigest[:8]), entry.Phase, entry.NextStepOrdinal, entry.Revision, class.Stall,
+		)
+	}
+}
+
+// unstick runs with mu held.
+func (recovery *DurableRequestRecovery) unstick(
+	state *durableRequestRecoveryRange,
+	key requestledger.RequestKey,
+	stuck durableRequestRecoveryStuck,
+) {
+	delete(state.stuck, key)
+	recovery.stuckCount[stuck.reason].Add(^uint64(0))
+}
+
+// finishSweepLocked records the range's swept open-request count and forgets
+// stuck requests the completed sweep did not see, keeping the set bounded by
+// the open requests that exist.
+func (recovery *DurableRequestRecovery) finishSweepLocked(state *durableRequestRecoveryRange) {
+	state.lastSwept, state.swept = state.swept, 0
+	for key, stuck := range state.stuck {
+		if stuck.sweep < state.sweeps {
+			recovery.unstick(state, key, stuck)
+		}
+	}
+	state.sweeps++
+	recovery.publishOpenRequestsLocked()
+}
+
+// publishOpenRequestsLocked sums every range's last completed sweep.
+func (recovery *DurableRequestRecovery) publishOpenRequestsLocked() {
+	var open uint64
+	for _, state := range recovery.ranges {
+		open += state.lastSwept
+	}
+	recovery.openRequests.Store(open)
+}
+
+// observedEntries reports the largest observation map any range holds; it is
+// bounded by the page size.
+func (recovery *DurableRequestRecovery) observedEntries() int {
+	recovery.mu.Lock()
+	defer recovery.mu.Unlock()
+	largest := 0
+	for _, state := range recovery.ranges {
+		largest = max(largest, len(state.observed))
+	}
+	return largest
+}
+
+// Snapshot copies the counters.
+func (recovery *DurableRequestRecovery) Snapshot() DurableRequestRecoverySnapshot {
+	var snapshot DurableRequestRecoverySnapshot
+	if recovery == nil {
+		return snapshot
+	}
+	snapshot.Passes = recovery.passes.Load()
+	snapshot.Scanned = recovery.scanned.Load()
+	snapshot.Advanced = recovery.advanced.Load()
+	snapshot.Live = recovery.live.Load()
+	snapshot.OpenRequests = recovery.openRequests.Load()
+	for index := range snapshot.Attempts {
+		snapshot.Attempts[index] = recovery.attempts[index].Load()
+	}
+	for index := range snapshot.Resolved {
+		snapshot.Resolved[index] = recovery.resolved[index].Load()
+	}
+	for index := range snapshot.Waiting {
+		snapshot.Waiting[index] = recovery.waiting[index].Load()
+	}
+	for index := range snapshot.Stuck {
+		snapshot.Stuck[index] = recovery.stuckCount[index].Load()
+	}
+	return snapshot
+}
+
+// classifyDurableRequestReplayAttempt names one Replay attempt from the
+// observation it acted on, Replay's own result, and one head read taken after
+// a non-terminal return.
+func classifyDurableRequestReplayAttempt(
+	observed durableRequestRecoveryObservation,
+	outcome DurableRequestOutcome,
+	found bool,
+	replayErr error,
+	after DurableRequestRecoveryHead,
+	afterErr error,
+) DurableRequestRecoveryAttempt {
+	switch {
+	case replayErr == nil && found:
+		if outcome.Committed {
+			return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryResolved, Outcome: DurableRequestRecoveryCommitted}
+		}
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryResolved, Outcome: DurableRequestRecoveryAborted}
+	case errors.Is(replayErr, ErrDurableRequestExpired):
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryResolved, Outcome: DurableRequestRecoveryExpired}
+	case replayErr == nil || errors.Is(replayErr, ErrDurableRequestAcknowledged) ||
+		ClassifyDurableRequestStall(replayErr) == DurableRequestStallPinHeld:
+		// The head is gone, its client already acknowledged a terminal, or a
+		// live controller holds its execution pin: someone else has it.
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
+	}
+	if afterErr == nil && (!after.Found || after.Revision > observed.revision) {
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryAdvanced}
+	}
+	return classifyDurableRequestRecoveryError(replayErr)
+}
+
+// classifyDurableRequestUnplannedAttempt names one expiry, cleanup or retire
+// attempt.
+func classifyDurableRequestUnplannedAttempt(
+	observed durableRequestRecoveryObservation,
+	after DurableRequestRecoveryHead,
+	settleErr error,
+) DurableRequestRecoveryAttempt {
+	if after.NotExecuted {
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryResolved, Outcome: DurableRequestRecoveryExpired}
+	}
+	if after.Found && after.Revision > observed.revision {
+		if after.Phase == requestledger.PhaseExpired {
+			// Our expiry or cleanup chunks landed; the retire did not yet.
+			return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryAdvanced}
+		}
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
+	}
+	if settleErr == nil {
+		if !after.Found || after.Phase == requestledger.PhaseAcked {
+			return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
+		}
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryWaiting, Wait: DurableRequestRecoveryWaitUnresolved}
+	}
+	return classifyDurableRequestRecoveryError(settleErr)
+}
+
+func classifyDurableRequestRecoveryError(err error) DurableRequestRecoveryAttempt {
+	switch reason := ClassifyDurableRequestStall(err); reason {
+	case DurableRequestStallPinHeld:
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
+	case DurableRequestStallPinSession:
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryWaiting, Wait: DurableRequestRecoveryWaitPinSession}
+	case DurableRequestStallLedgerCapacity:
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryWaiting, Wait: DurableRequestRecoveryWaitLedgerCapacity}
+	case DurableRequestStallNone:
+	default:
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+			return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryStuck, Stall: reason}
+		}
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryWaiting, Wait: DurableRequestRecoveryWaitDeadline}
+	case errors.Is(err, ErrDurableRequestUnavailable) || errors.Is(err, ErrReplicatedLeader) ||
+		errors.Is(err, ErrReplicatedRoute):
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryWaiting, Wait: DurableRequestRecoveryWaitUnavailable}
+	default:
+		return DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryWaiting, Wait: DurableRequestRecoveryWaitUnresolved}
+	}
+}
