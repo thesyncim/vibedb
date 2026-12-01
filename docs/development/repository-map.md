@@ -67,7 +67,9 @@ flowchart TD
   `serviceerrors`, `processprofile`, `conformance`, `featurestate`, `rf3bench`,
   `rf3testfixture`.
 - **Test-only harnesses** (no production importer; their tests run in the CI
-  `unit (core)` shard): `sqloracle`, `sqllogictest`, `tpch`, `unsafeaudit`.
+  `unit (core)` shard): `sqloracle`, `sqllogictest`, `tpch`, `unsafeaudit`,
+  `histcheck` (snapshot-read history checker), `snapshotmodel` (its executable
+  reference model).
 
 ## Nested modules and directories
 

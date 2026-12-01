@@ -14,6 +14,7 @@ satisfy the [evidence table](../../CONTRIBUTING.md#match-evidence-to-the-change)
 | Fuzz targets | Malformed-input rejection & valid round-trips (124 `Fuzz*` targets across 82 files) | `query`, `replicatedstate`, `storeio`, `sql` (run locally; seed corpora run in CI) |
 | Crash-point & fault devices | Atomic recovery across every write/barrier/sync + reopen | `storeio` (`FaultDevice`, `FaultJournal`), `store/durable`, `clusterrestore` |
 | Deterministic Raft & Chaos DST | Replayable Raft faults and Multi-Raft chaos fuzzing without wall time | `internal/raftsim` (`chaos.go`), `raftmodel`, `raftstore` |
+| History checking | Client histories judged for fractured reads, snapshot consistency at `T`, timestamp order, per-key linearizability, session and staleness bounds; a seeded reference model with one mutation per check ([design](../design/snapshot-history-checker.md)) | `internal/histcheck`, `internal/snapshotmodel` |
 | `testing/synctest` bubbles | Virtual-time retries, backoffs, leases without `time.Sleep` | `raftservice`, `gatewayruntime`, `gateway`, `cmd/vibedb-shard` |
 | Allocation & race / `checkptr` | Zero/bounded allocs (`testing.AllocsPerRun`, `bench/gate`); race-free & safe `unsafe` | Storage, distributed, LATERAL race lanes; `packed-simd` |
 | External-process qualifications | Shipped binaries under `SIGKILL`/`SIGSTOP`/TCP proxies (`rf3PeerProxy`) with resource bounds | `internal/gatewayruntime`, `cmd/vibedb-shard` (Linux CI gates reject skips) |

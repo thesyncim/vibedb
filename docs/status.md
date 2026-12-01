@@ -250,8 +250,11 @@ See [durability](durability.md) for per-platform sync barriers.
   (`internal/tpch`). Also: the live PostgreSQL 18.6 grammar-guided differential
   oracle (`integration/pgcompat` `vibedb-pgdiff`, tracking semantic
   differences rather than certifying upstream PG parity; see
-  [`integration/pgcompat`](../integration/pgcompat/README.md)) and the
-  Multi-Raft Chaos DST fuzzer (`internal/raftsim`).
+  [`integration/pgcompat`](../integration/pgcompat/README.md)), the
+  Multi-Raft Chaos DST fuzzer (`internal/raftsim`), and a history checker with
+  a reference model for timestamped snapshot reads (`internal/histcheck`,
+  `internal/snapshotmodel`; no snapshot-read feature exists yet, see
+  [the design page](design/snapshot-history-checker.md)).
 - **Benchmarks:** See [performance](performance.md) and
   [benchmark methods](benchmarks/README.md). The
   [competitive registry](../bench/competitive/RESULTS.md) has no endorsed
