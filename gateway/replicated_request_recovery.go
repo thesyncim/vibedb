@@ -155,6 +155,14 @@ type DurableRequestRecoveryRequests interface {
 	SettleUnplanned(context.Context, DurableRequestLedgerKey, uint64) (DurableRequestRecoveryHead, error)
 }
 
+// durableRequestLocalDriver reports the requests this process is driving
+// itself; DurableRequestService implements it.
+type durableRequestLocalDriver interface {
+	DrivingLocally(DurableRequestLedgerKey) bool
+}
+
+var _ durableRequestLocalDriver = (*DurableRequestService)(nil)
+
 // DurableRequestOpenRequestScanner pages a ledger range's open-request index.
 // ReplicatedExecutor implements it.
 type DurableRequestOpenRequestScanner interface {
@@ -227,6 +235,9 @@ type DurableRequestRecoverySnapshot struct {
 	Waiting      [DurableRequestRecoveryWaitCount]uint64
 	Stuck        [DurableRequestStallReasonCount]uint64
 	OpenRequests uint64
+	// SkippedLocal counts candidates not attempted because a call in this
+	// process was driving them.
+	SkippedLocal uint64
 }
 
 type durableRequestRecoveryPin struct {
@@ -281,11 +292,11 @@ type DurableRequestRecovery struct {
 	mu     sync.Mutex
 	ranges map[replication.Digest]*durableRequestRecoveryRange
 
-	passes, scanned, advanced, live, openRequests atomic.Uint64
-	attempts                                      [DurableRequestRecoveryTriggerCount]atomic.Uint64
-	resolved                                      [DurableRequestRecoveryOutcomeCount]atomic.Uint64
-	waiting                                       [DurableRequestRecoveryWaitCount]atomic.Uint64
-	stuckCount                                    [DurableRequestStallReasonCount]atomic.Uint64
+	passes, scanned, advanced, live, openRequests, skippedLocal atomic.Uint64
+	attempts                                                    [DurableRequestRecoveryTriggerCount]atomic.Uint64
+	resolved                                                    [DurableRequestRecoveryOutcomeCount]atomic.Uint64
+	waiting                                                     [DurableRequestRecoveryWaitCount]atomic.Uint64
+	stuckCount                                                  [DurableRequestStallReasonCount]atomic.Uint64
 }
 
 func NewDurableRequestRecovery(options DurableRequestRecoveryOptions) (*DurableRequestRecovery, error) {
@@ -636,6 +647,12 @@ func (recovery *DurableRequestRecovery) attempt(
 	if err != nil {
 		return 0
 	}
+	if local, ok := recovery.options.Requests.(durableRequestLocalDriver); ok && local.DrivingLocally(key) {
+		// A call in this process is driving the request: it is live, and
+		// attempting it here would only race its own client.
+		recovery.skippedLocal.Add(1)
+		return 0
+	}
 	var class DurableRequestRecoveryAttempt
 	switch entry.Phase {
 	case requestledger.PhasePlanning, requestledger.PhaseExpired:
@@ -653,7 +670,7 @@ func (recovery *DurableRequestRecovery) attempt(
 			return 0
 		}
 		recovery.attempts[trigger].Add(1)
-		attemptCtx, cancel := context.WithTimeout(ctx, recovery.options.AttemptTimeout)
+		attemptCtx, cancel := context.WithTimeout(withDurableRequestRecoveryAttempt(ctx), recovery.options.AttemptTimeout)
 		outcome, found, replayErr := recovery.options.Requests.Replay(attemptCtx, key)
 		cancel()
 		var after DurableRequestRecoveryHead
@@ -766,6 +783,7 @@ func (recovery *DurableRequestRecovery) Snapshot() DurableRequestRecoverySnapsho
 	snapshot.Advanced = recovery.advanced.Load()
 	snapshot.Live = recovery.live.Load()
 	snapshot.OpenRequests = recovery.openRequests.Load()
+	snapshot.SkippedLocal = recovery.skippedLocal.Load()
 	for index := range snapshot.Attempts {
 		snapshot.Attempts[index] = recovery.attempts[index].Load()
 	}

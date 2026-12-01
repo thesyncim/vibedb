@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -53,6 +55,50 @@ type DurableRequestService struct {
 	stalls durableRequestStallCounters
 	// recovery carries capacity refusals to the recovery driver.
 	recovery DurableRequestRecoveryDemand
+	// inflight holds the request keys this process is itself driving right
+	// now (Begin, ExecuteBegun and Replay calls). The recovery driver in the
+	// same process never attempts one of them: the request is live.
+	inflight durableRequestInFlight
+}
+
+// durableRequestInFlight is a bounded in-process multiset of request keys:
+// one entry per concurrent coordinated-lane call, removed when the call
+// returns. The direct single-shard lane does not use it.
+type durableRequestInFlight struct {
+	mu   sync.Mutex
+	keys map[requestledger.RequestKey]uint32
+}
+
+func (inflight *durableRequestInFlight) enter(key requestledger.RequestKey) {
+	inflight.mu.Lock()
+	if inflight.keys == nil {
+		inflight.keys = make(map[requestledger.RequestKey]uint32)
+	}
+	inflight.keys[key]++
+	inflight.mu.Unlock()
+}
+
+func (inflight *durableRequestInFlight) leave(key requestledger.RequestKey) {
+	inflight.mu.Lock()
+	if count := inflight.keys[key]; count <= 1 {
+		delete(inflight.keys, key)
+	} else {
+		inflight.keys[key] = count - 1
+	}
+	inflight.mu.Unlock()
+}
+
+func (inflight *durableRequestInFlight) contains(key requestledger.RequestKey) bool {
+	inflight.mu.Lock()
+	_, found := inflight.keys[key]
+	inflight.mu.Unlock()
+	return found
+}
+
+// DrivingLocally reports whether a call in this process is driving the
+// request right now.
+func (service *DurableRequestService) DrivingLocally(key DurableRequestLedgerKey) bool {
+	return service != nil && service.inflight.contains(key.RequestKey)
 }
 
 // RecoveryDemand is the non-blocking channel a capacity refusal at Create
@@ -158,6 +204,8 @@ func (service *DurableRequestService) Begin(
 		!validDurableRequestLogicalProgram(request.Program) {
 		return DurableRequestBeginResult{}, ErrDurableRequest
 	}
+	service.inflight.enter(request.Key.RequestKey)
+	defer service.inflight.leave(request.Key.RequestKey)
 	defer func() {
 		if err != nil {
 			service.stalls.observe(err)
@@ -204,6 +252,8 @@ func (service *DurableRequestService) ExecuteBegun(
 		!matchesDurableRequestProgramKey(request.Key, request.Program) {
 		return DurableRequestOutcome{}, ErrDurableRequest
 	}
+	service.inflight.enter(request.Key.RequestKey)
+	defer service.inflight.leave(request.Key.RequestKey)
 	defer func() {
 		if err != nil {
 			service.stalls.observe(err)
@@ -245,6 +295,8 @@ func (service *DurableRequestService) Replay(
 	if service == nil || ctx == nil || !validDurableRequestLedgerKey(key) {
 		return DurableRequestOutcome{}, false, ErrDurableRequest
 	}
+	service.inflight.enter(key.RequestKey)
+	defer service.inflight.leave(key.RequestKey)
 	defer func() {
 		if err != nil {
 			service.stalls.observe(err)
@@ -577,6 +629,7 @@ func (service *DurableRequestService) drive(
 	head requestledger.HeadRecord,
 	applied uint64,
 ) (DurableRequestOutcome, error) {
+	var waits int
 	for {
 		outcome, err := service.driveOnce(ctx, home, key, head, applied)
 		var advanced *durableRequestAdvancedError
@@ -597,14 +650,75 @@ func (service *DurableRequestService) drive(
 			return durableRequestAckOutcome(ack)
 		}
 		if readErr != nil || next.Key != head.Key || next.KeyDigest != head.KeyDigest ||
-			next.RequestDigest != head.RequestDigest || next.PlanRoot != head.PlanRoot ||
-			next.Revision < minimumRevision || next.Revision <= head.Revision {
+			next.RequestDigest != head.RequestDigest || next.PlanRoot != head.PlanRoot {
 			return DurableRequestOutcome{}, errors.Join(err, readErr, ErrDurableRequestUnresolved)
 		}
-		// Strict durable revision progress and the caller's deadline bound this
-		// loop. Rebuild all execution state from the retained recipe, never from
-		// the losing invocation's route pin or partially staged payload.
-		head, applied = next, nextApplied
+		if next.Revision >= minimumRevision && next.Revision > head.Revision {
+			// Strict durable revision progress and the caller's deadline bound
+			// this loop. Rebuild all execution state from the retained recipe,
+			// never from the losing invocation's route pin or partially staged
+			// payload.
+			head, applied, waits = next, nextApplied, 0
+			continue
+		}
+		// No progress is visible yet. When another controller holds the
+		// request (its execution pin, or the wave or terminal CAS this call
+		// lost), the request is being advanced by someone else: follow it to
+		// its terminal within the caller's deadline instead of reporting an
+		// unknown outcome. Every re-drive re-reads the replicated head and is
+		// a CAS, so following can neither skip nor repeat a step; the wait
+		// between reads is pacing only.
+		if !durableRequestAdvancedElsewhere(err) {
+			return DurableRequestOutcome{}, errors.Join(err, ErrDurableRequestUnresolved)
+		}
+		if ctx.Done() == nil || durableRequestRecoveryAttempt(ctx) {
+			// A context that can never end cannot bound following; a recovery
+			// attempt reports what it saw and moves on to the next request.
+			return DurableRequestOutcome{}, errors.Join(err, ErrDurableRequestUnresolved)
+		}
+		if waitErr := durableRequestFollowPause(ctx, waits); waitErr != nil {
+			return DurableRequestOutcome{}, errors.Join(err, waitErr, ErrDurableRequestUnresolved)
+		}
+		waits++
+		applied = max(applied, nextApplied)
+	}
+}
+
+// durableRequestAdvancedElsewhere reports an error that means another
+// controller holds the request: its execution pin is held under a live lease,
+// or the lease this call held was taken over. A lifecycle CAS lost to a newer
+// revision is not here: the head read after it shows that revision, and a
+// head that does not is an anomaly, not progress to wait for.
+func durableRequestAdvancedElsewhere(err error) bool {
+	var leaseAdvanced *durableExecutionPinAdvancedError
+	return errors.Is(err, ErrDurableRequestPinHeld) || errors.As(err, &leaseAdvanced)
+}
+
+type durableRequestRecoveryAttemptKey struct{}
+
+// withDurableRequestRecoveryAttempt marks ctx as a recovery driver's attempt.
+// Such an attempt never follows another controller: it is not a client
+// waiting for an outcome, and following would hold its range's pass.
+func withDurableRequestRecoveryAttempt(ctx context.Context) context.Context {
+	return context.WithValue(ctx, durableRequestRecoveryAttemptKey{}, true)
+}
+
+func durableRequestRecoveryAttempt(ctx context.Context) bool {
+	marked, _ := ctx.Value(durableRequestRecoveryAttemptKey{}).(bool)
+	return marked
+}
+
+// durableRequestFollowPause paces re-reads while another controller advances
+// the request: 5 ms doubling to 250 ms, ending early with the caller's
+// context. The decision to continue is always the head read that follows.
+func durableRequestFollowPause(ctx context.Context, waits int) error {
+	timer := time.NewTimer(min(5*time.Millisecond<<min(waits, 6), 250*time.Millisecond))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 

@@ -129,7 +129,9 @@ and `ErrDurableRequestStaleHome`, and a mismatched manifest descriptor, staged
 payload, or target route, a participant refusal, an unavailable pin session, a
 pin held by another controller, or a wave payload above its sealed reservation
 each have their own sentinel. Every one of
-them makes the drive re-read the head and resume only proven progress. The
+them makes the drive re-read the head and resume only proven progress; a loss
+to another controller is followed to the terminal
+([abandoned requests](#abandoned-requests)). The
 reasons are counted in `vibedb_durable_request_stalls_total`
 ([observability](../operations/observability.md#durable-request-stall-reasons)).
 
@@ -173,6 +175,39 @@ delays one pass.
   sequence lets the lane's high-water advance over it, and the next sequence
   of the lane is admitted.
 - **Expired:** the cleanup chunks and the retire, as above.
+
+A recoverer never turns a live request's definite outcome into an unknown
+one. Two rules hold this without a wall clock:
+
+- **Local exclusion.** `DurableRequestService` records the request keys its
+  own `Begin`, `ExecuteBegun` and `Replay` calls are driving (an in-process
+  set, entered after validation and left on return; one entry per call in
+  flight). The driver in that gateway skips every candidate in the set and
+  counts it in `vibedb_txn_recovery_skipped_local_total`. The direct
+  single-shard SQL lane never builds a ledger request and does not touch the
+  set. The check and the call are not atomic, so a client that starts just
+  after the check races the driver; the next rule covers that race and every
+  race with another gateway.
+- **Follow, don't fail.** A lifecycle CAS lost to another controller already
+  continues from the newer head the re-read shows. When a client's drive
+  instead finds the execution pin held under another controller's live lease,
+  or the lease it held taken over, and a re-read of the head shows no
+  progress yet, the drive keeps re-driving from the replicated head
+  until it reaches the request's terminal or ACK, and returns that outcome:
+  the same terminal revision, result digest and ACK token the other
+  controller produced. Every re-drive starts from a head read and every step
+  is a revision CAS, so following neither skips nor repeats a step; the pause
+  between reads (5 ms doubling to 250 ms) is pacing only. Only the caller's
+  context ends it, with `ErrDurableRequestUnresolved`; a call whose context
+  can never end, and the driver's own attempts, report the loss at once
+  instead of following.
+
+A Sealed request with no execution pin is attempted after two unchanged
+reads, which a client that was slow between its Create and its pin
+acquisition can also produce. Under the two rules that takeover costs
+duplicate work, not an outcome: the client either is excluded locally or
+follows the driver to the terminal. A longer quiet window would be a clock
+in disguise and is not used.
 
 Reopen and snapshot admission enforce the tombstone's invariant: a
 not-executed tombstone is collected at its terminal revision plus two, and

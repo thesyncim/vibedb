@@ -205,7 +205,8 @@ func (pins *stallPins) AcquireOrRecover(context.Context, DurableRequestTypedExec
 
 // Every in-drive stall keeps the identity-conflict control flow: the drive
 // re-reads the head, resumes only proven progress, and otherwise returns the
-// named reason joined with ErrDurableRequestUnresolved, counted once.
+// named reason joined with ErrDurableRequestUnresolved, counted once. A pin
+// held by another controller is the exception: the drive follows it.
 func TestDurableRequestDriveStallsKeepReReadAndCountOnce(t *testing.T) {
 	for reason := DurableRequestStallNone + 1; reason < DurableRequestStallReasonCount; reason++ {
 		for _, advance := range []bool{false, true} {
@@ -222,6 +223,16 @@ func TestDurableRequestDriveStallsKeepReReadAndCountOnce(t *testing.T) {
 				if advance {
 					if !errors.Is(err, errTypedServicePin) || pins.calls != 2 {
 						t.Fatalf("proven progress after %s did not resume: calls=%d err=%v", reason, pins.calls, err)
+					}
+					requireOnlyStallCount(t, service, DurableRequestStallNone)
+					return
+				}
+				if reason == DurableRequestStallPinHeld {
+					// Another controller holds the request: the client follows
+					// it, re-driving from the head instead of reporting the
+					// outcome unknown; this fixture's next acquisition stops.
+					if !errors.Is(err, errTypedServicePin) || pins.calls != 2 {
+						t.Fatalf("held pin was not followed: calls=%d err=%v", pins.calls, err)
 					}
 					requireOnlyStallCount(t, service, DurableRequestStallNone)
 					return

@@ -5,8 +5,10 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
 
@@ -73,6 +75,7 @@ type recoveryTypedLedger struct {
 	mu       sync.Mutex
 	heads    map[requestledger.Digest]requestledger.HeadRecord
 	acks     map[requestledger.Digest]requestledger.AckRecord
+	terminal map[requestledger.Digest]requestledger.TerminalRecord
 	homes    map[requestledger.Digest]DurableRequestLedgerHome
 	applied  uint64
 	capacity int
@@ -82,10 +85,11 @@ type recoveryTypedLedger struct {
 
 func newRecoveryTypedLedger(capacity int) *recoveryTypedLedger {
 	return &recoveryTypedLedger{
-		heads:   make(map[requestledger.Digest]requestledger.HeadRecord),
-		acks:    make(map[requestledger.Digest]requestledger.AckRecord),
-		homes:   make(map[requestledger.Digest]DurableRequestLedgerHome),
-		applied: 1, capacity: capacity,
+		heads:    make(map[requestledger.Digest]requestledger.HeadRecord),
+		acks:     make(map[requestledger.Digest]requestledger.AckRecord),
+		terminal: make(map[requestledger.Digest]requestledger.TerminalRecord),
+		homes:    make(map[requestledger.Digest]DurableRequestLedgerHome),
+		applied:  1, capacity: capacity,
 		failOnce: make(map[requestledger.Operation]int),
 		applies:  make(map[requestledger.Operation]int),
 	}
@@ -275,12 +279,17 @@ func (ledger *recoveryTypedLedger) ReadRow(
 ) (DurableRequestLifecycleRow, error) {
 	ledger.mu.Lock()
 	defer ledger.mu.Unlock()
-	if read.Kind != replicatedstate.RequestLedgerReadHead {
-		return DurableRequestLifecycleRow{}, ErrDurableRequestUnresolved
-	}
 	digest, err := requestledger.KeyDigest(read.Key)
 	if err != nil {
 		return DurableRequestLifecycleRow{}, err
+	}
+	if read.Kind == replicatedstate.RequestLedgerReadTerminal {
+		terminal, ok := ledger.terminal[digest]
+		return DurableRequestLifecycleRow{Applied: ledger.applied, Found: ok,
+			Kind: replicatedstate.RequestLedgerReadTerminal, Terminal: terminal}, nil
+	}
+	if read.Kind != replicatedstate.RequestLedgerReadHead {
+		return DurableRequestLifecycleRow{}, ErrDurableRequestUnresolved
 	}
 	if ack, ok := ledger.acks[digest]; ok {
 		return DurableRequestLifecycleRow{Applied: ledger.applied, Found: true,
@@ -291,4 +300,51 @@ func (ledger *recoveryTypedLedger) ReadRow(
 			Kind: replicatedstate.RequestLedgerReadHead, Head: head}, nil
 	}
 	return DurableRequestLifecycleRow{Applied: ledger.applied}, nil
+}
+
+// complete settles a Sealed request as committed, as whichever controller
+// holds its execution pin would: the head turns Terminal and the terminal
+// record carries the one result, result digest and ACK token every reader of
+// the request gets.
+func (ledger *recoveryTypedLedger) complete(t testing.TB, key requestledger.RequestKey) requestledger.TerminalRecord {
+	t.Helper()
+	ledger.mu.Lock()
+	defer ledger.mu.Unlock()
+	digest, err := requestledger.KeyDigest(key)
+	if err != nil {
+		t.Error(err)
+		return requestledger.TerminalRecord{}
+	}
+	head, ok := ledger.heads[digest]
+	if !ok || head.Phase != requestledger.PhaseSealed {
+		t.Errorf("complete on head %+v", head)
+		return requestledger.TerminalRecord{}
+	}
+	contract := head.TerminalContractDigest
+	if contract == (requestledger.Digest{}) {
+		contract = requestledger.Digest{0x7d}
+	}
+	generation := max(head.CatalogGeneration, 1)
+	result, err := AppendDurableRequestResult(nil, DurableRequestResult{
+		Committed: true, AffectedRows: 2, Transaction: [16]byte{0x7a}, CatalogGeneration: generation,
+		ShardsFanned: 2, TransitionTag: 1, TerminalStateDigest: replication.Digest{0x7e},
+		TerminalContractDigest: replication.Digest(contract), RetirementWitnessDigest: replication.Digest{0x7f},
+		Payload: []byte("committed"),
+	})
+	if err != nil {
+		t.Error(err)
+		return requestledger.TerminalRecord{}
+	}
+	ledger.applied++
+	head.Phase, head.Revision = requestledger.PhaseTerminal, head.Revision+1
+	head.SchemaPinReleaseCertificateDigest = requestledger.Digest{0x7b}
+	terminal := requestledger.TerminalRecord{
+		KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
+		TerminalContractDigest: contract, CatalogGeneration: generation,
+		Revision: head.Revision, Result: result, ResultDigest: requestledger.ResultDigest(result),
+		AckToken: requestledger.AckToken{0x7c},
+	}
+	ledger.heads[digest] = head
+	ledger.terminal[digest] = terminal
+	return terminal
 }

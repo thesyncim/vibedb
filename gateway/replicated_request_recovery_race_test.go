@@ -67,7 +67,9 @@ func (requests *racingServiceRequests) Replay(ctx context.Context, key DurableRe
 // reaches execution. The client never gets a definite failure (identity
 // conflict, expired, acknowledged) for a request that may have executed: it
 // gets either its own outcome or a retryable unresolved error, and the driver
-// counts a lost pin race as live, never as resolved.
+// counts a lost pin race as live, never as resolved. The winner here stops and
+// never lets its lease lapse, so a client that lost follows it until its own
+// deadline ends and only then reports the outcome unknown.
 func TestDurableRequestRecoveryRacesClientBeforePinOnShippedService(t *testing.T) {
 	targets := durableFaultTargets(t)
 	for iteration := 0; iteration < 30; iteration++ {
@@ -95,7 +97,9 @@ func TestDurableRequestRecoveryRacesClientBeforePinOnShippedService(t *testing.T
 		go func() {
 			defer wg.Done()
 			<-requests.entered
-			_, clientErr = service.ExecuteBegun(context.WithValue(t.Context(), recoveryRoleKey{}, "client"), request, begin)
+			ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), recoveryRoleKey{}, "client"), 50*time.Millisecond)
+			defer cancel()
+			_, clientErr = service.ExecuteBegun(ctx, request, begin)
 		}()
 		go func() {
 			defer wg.Done()
@@ -122,8 +126,10 @@ func TestDurableRequestRecoveryRacesClientBeforePinOnShippedService(t *testing.T
 		}
 		// A later retry of the same identity re-reads the same head and
 		// executes nothing new: the pin is held by whoever won.
-		if _, _, err := service.Replay(context.WithValue(t.Context(), recoveryRoleKey{}, "retry"), request.Key); err == nil ||
-			errors.Is(err, ErrDurableRequestConflict) {
+		retryCtx, cancelRetry := context.WithTimeout(context.WithValue(t.Context(), recoveryRoleKey{}, "retry"), 50*time.Millisecond)
+		_, _, err = service.Replay(retryCtx, request.Key)
+		cancelRetry()
+		if err == nil || errors.Is(err, ErrDurableRequestConflict) {
 			t.Fatalf("iteration %d: retry err=%v", iteration, err)
 		}
 		pins.mu.Lock()

@@ -138,6 +138,10 @@ func writePrometheusTxnRecoveryMetrics(buf *bytes.Buffer, snapshot gateway.Durab
 		fmt.Fprintf(buf, "vibedb_txn_recovery_stuck{reason=%q} %d\n", reason.String(), snapshot.Stuck[reason])
 	}
 
+	buf.WriteString("# HELP vibedb_txn_recovery_skipped_local_total Candidates not attempted because a call in this gateway was driving them.\n")
+	buf.WriteString("# TYPE vibedb_txn_recovery_skipped_local_total counter\n")
+	fmt.Fprintf(buf, "vibedb_txn_recovery_skipped_local_total %d\n", snapshot.SkippedLocal)
+
 	buf.WriteString("# HELP vibedb_txn_recovery_open_requests Open durable requests counted by the last completed sweep of every ledger range.\n")
 	buf.WriteString("# TYPE vibedb_txn_recovery_open_requests gauge\n")
 	fmt.Fprintf(buf, "vibedb_txn_recovery_open_requests %d\n", snapshot.OpenRequests)
