@@ -445,27 +445,58 @@ func appendPrimaryTopologyKeyBounded(
 	return append(dst, key), true
 }
 
-// planPrimaryBatchTopologyCuts refines a shared cut set until every resulting
-// key range is one canonical VCS1 span for both the currently published rows
-// and the prospective post-batch rows. Planning only the latter is insufficient:
-// a delete or a size-changing replacement can remove the compression context
-// that made the content-equivalent intermediate fit. Planning only the former
-// fails symmetrically for inserts and growth.
+// planPrimaryBatchTopologyCuts returns the cut set for a batch topology: the
+// canonical cuts, rebalanced by balancePrimaryBatchTopologyCuts when that is
+// legal. Every resulting key range is one canonical VCS1 span for both the
+// currently published rows and the prospective post-batch rows.
 func (c *Collection) planPrimaryBatchTopologyCuts(
+	current, prospective []storeio.CommonPrimaryLeafRecord,
+	maintainSlots bool,
+) (cuts, unionKeys [][]byte, err error) {
+	cuts, unionKeys, err = c.planPrimaryBatchTopologyCanonicalCuts(
+		current, prospective, maintainSlots,
+	)
+	if err != nil || len(cuts) == 0 {
+		return cuts, unionKeys, err
+	}
+	if balanced, ok := c.balancePrimaryBatchTopologyCuts(
+		current, prospective, cuts, unionKeys, maintainSlots,
+	); ok {
+		c.primaryBalancedTopologyCuts.Add(1)
+		return balanced, unionKeys, nil
+	}
+	return cuts, unionKeys, nil
+}
+
+// primaryBatchTopologyStarts is the canonical span planner for the selected
+// leaf geometry.
+func (c *Collection) primaryBatchTopologyStarts(
+	dst []int, rows []storeio.CommonPrimaryLeafRecord, maintainSlots bool,
+) ([]int, error) {
+	if maintainSlots {
+		return storeio.AppendCommonPrimaryUnifiedLeafStarts(
+			dst, c.primaryUnifiedBuilder, c.storeID, rows,
+		)
+	}
+	return storeio.AppendCommonPrimaryCompactLeafStarts(
+		dst, c.primaryUnifiedBuilder, c.storeID, rows,
+	)
+}
+
+// planPrimaryBatchTopologyCanonicalCuts refines a shared cut set until every
+// resulting key range is one canonical VCS1 span for both the currently
+// published rows and the prospective post-batch rows. Planning only the latter
+// is insufficient: a delete or a size-changing replacement can remove the
+// compression context that made the content-equivalent intermediate fit.
+// Planning only the former fails symmetrically for inserts and growth.
+func (c *Collection) planPrimaryBatchTopologyCanonicalCuts(
 	current, prospective []storeio.CommonPrimaryLeafRecord,
 	maintainSlots bool,
 ) (cuts, unionKeys [][]byte, err error) {
 	planStarts := func(
 		dst []int, rows []storeio.CommonPrimaryLeafRecord,
 	) ([]int, error) {
-		if maintainSlots {
-			return storeio.AppendCommonPrimaryUnifiedLeafStarts(
-				dst, c.primaryUnifiedBuilder, c.storeID, rows,
-			)
-		}
-		return storeio.AppendCommonPrimaryCompactLeafStarts(
-			dst, c.primaryUnifiedBuilder, c.storeID, rows,
-		)
+		return c.primaryBatchTopologyStarts(dst, rows, maintainSlots)
 	}
 	// The sparse-empty case is important enough to keep direct: the prospective
 	// image is already strictly sorted and its canonical spans are self-validating.
@@ -621,6 +652,140 @@ func (c *Collection) planPrimaryBatchTopologyCuts(
 		}
 	}
 	return cuts, unionKeys, nil
+}
+
+// primaryBatchTopologyRowWeight approximates one row's share of an encoded
+// leaf: its key, its inline value or overflow descriptor, and a fixed
+// per-row directory charge. It only positions candidate cuts; the canonical
+// planner remains the sole judge of whether a range fits.
+func primaryBatchTopologyRowWeight(row *storeio.CommonPrimaryLeafRecord) uint64 {
+	const rowOverhead = 8
+	value := len(row.Value.Inline)
+	if row.Value.IsOverflow() {
+		value = storeio.PageRefSize
+	}
+	return uint64(len(row.Key)+value) + rowOverhead
+}
+
+// balancePrimaryBatchTopologyCuts replaces the canonical cut set with the same
+// number of cuts placed at equal-weight quantiles of the union keys.
+//
+// The canonical fixed point cuts each range at the largest prefix that still
+// fits. That is the right density for append-shaped batches, whose later rows
+// keep arriving beyond the last leaf. For any other batch it leaves the left
+// range at its hard cap, so the next key routed into it splits again: one
+// structural split, with its checkpoints and syncs, per insert. Equal-weight
+// ranges leave every output leaf room to absorb later inserts.
+//
+// canonical supplies the range count and stays the fallback. Append-shaped
+// batches (at least one new key, and every new key beyond the current leaf's
+// last row) keep it unchanged, as does the 256-slot geometry. Every balanced range must be exactly one canonical span for both
+// the current and the prospective rows under the same planner, which is the
+// invariant the canonical cuts satisfy; otherwise ok is false and the caller
+// keeps the canonical cuts. The result reuses writer-owned scratch.
+func (c *Collection) balancePrimaryBatchTopologyCuts(
+	current, prospective []storeio.CommonPrimaryLeafRecord,
+	canonical, unionKeys [][]byte, maintainSlots bool,
+) (cuts [][]byte, ok bool) {
+	// The 256-slot unified planner packs each span into the extent with the
+	// best bytes per row rather than the largest prefix that fits, so a
+	// half-full range of a capped slot leaf plans as several canonical spans
+	// and could never pass the verification below. Keep its canonical cuts.
+	if maintainSlots || len(canonical) == 0 || len(current) == 0 ||
+		len(unionKeys) < 2 {
+		return nil, false
+	}
+	// Merge once: weigh every union key by the larger of its current and
+	// prospective row, and note whether any new key precedes the current
+	// leaf's last row. A batch with no new key at all (replacements that grow
+	// rows in place) is not append-shaped: its growth lands inside the leaf.
+	weights := slices.Grow(c.topologyWeights[:0], len(unionKeys))[:0]
+	last := current[len(current)-1].Key
+	appendShaped := true
+	newKeys := 0
+	var total uint64
+	for i, j := 0, 0; i < len(current) || j < len(prospective); {
+		var weight uint64
+		switch {
+		case j == len(prospective):
+			weight = primaryBatchTopologyRowWeight(&current[i])
+			i++
+		case i == len(current):
+			weight = primaryBatchTopologyRowWeight(&prospective[j])
+			j++
+			newKeys++
+		default:
+			switch cmp := bytes.Compare(current[i].Key, prospective[j].Key); {
+			case cmp < 0:
+				weight = primaryBatchTopologyRowWeight(&current[i])
+				i++
+			case cmp > 0:
+				if bytes.Compare(prospective[j].Key, last) < 0 {
+					appendShaped = false
+				}
+				newKeys++
+				weight = primaryBatchTopologyRowWeight(&prospective[j])
+				j++
+			default:
+				weight = max(
+					primaryBatchTopologyRowWeight(&current[i]),
+					primaryBatchTopologyRowWeight(&prospective[j]),
+				)
+				i++
+				j++
+			}
+		}
+		weights = append(weights, weight)
+		total += weight
+	}
+	c.topologyWeights = weights
+	if appendShaped && newKeys != 0 || len(weights) != len(unionKeys) {
+		return nil, false
+	}
+
+	// Cut rank r starts at the first union key whose preceding weight reaches
+	// r/K of the total, keeping at least one union key in every range.
+	ranges := len(canonical) + 1
+	cuts = slices.Grow(c.topologyBalancedCuts[:0], len(canonical))[:0]
+	var prefix uint64
+	at, previous := 0, 0
+	for rank := 1; rank < ranges; rank++ {
+		target := total / uint64(ranges) * uint64(rank)
+		for at < len(unionKeys) && (at <= previous || prefix < target) {
+			prefix += weights[at]
+			at++
+		}
+		previous = at
+		if at > len(unionKeys)-(ranges-rank) {
+			c.topologyBalancedCuts = cuts
+			return nil, false
+		}
+		cuts = append(cuts, unionKeys[at])
+	}
+	c.topologyBalancedCuts = cuts
+	if slices.EqualFunc(cuts, canonical, bytes.Equal) {
+		return nil, false
+	}
+	for _, rows := range [...][]storeio.CommonPrimaryLeafRecord{current, prospective} {
+		first := 0
+		for rangeIndex := 0; rangeIndex <= len(cuts); rangeIndex++ {
+			end := len(rows)
+			if rangeIndex < len(cuts) {
+				end = primaryBatchTopologyLowerBound(rows, first, cuts[rangeIndex])
+			}
+			if end > first {
+				starts, err := c.primaryBatchTopologyStarts(
+					c.topologyStarts[:0], rows[first:end], maintainSlots,
+				)
+				c.topologyStarts = starts
+				if err != nil || len(starts) != 1 {
+					return nil, false
+				}
+			}
+			first = end
+		}
+	}
+	return cuts, true
 }
 
 func primaryBatchTopologyLowerBound(

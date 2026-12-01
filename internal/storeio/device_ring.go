@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -26,6 +27,7 @@ type ringDevice struct {
 	powerSafe  bool
 	dsyncOff   bool
 	closed     bool
+	syncs      *SyncCounters
 }
 
 func openRingDevice(file *os.File, options DeviceOptions) (*ringDevice, error) {
@@ -47,14 +49,25 @@ func openRingDevice(file *os.File, options DeviceOptions) (*ringDevice, error) {
 		buffers:    options.BufferCount,
 		seen:       make([]uint64, (options.BufferCount+63)/64),
 		powerSafe:  options.CheckpointSync == CheckpointSyncPowerSafe,
+		syncs:      options.SyncCounters,
 	}, nil
 }
 
-func (d *ringDevice) prepareSync(userData uint64, linked bool) error {
+// prepareSync queues one fsync operation and counts it under counter once
+// it is queued.
+func (d *ringDevice) prepareSync(
+	userData uint64, linked bool, counter *atomic.Uint64,
+) error {
+	var err error
 	if d.powerSafe {
-		return d.ring.PrepareSync(0, userData, linked)
+		err = d.ring.PrepareSync(0, userData, linked)
+	} else {
+		err = d.ring.PrepareDataSync(0, userData, linked)
 	}
-	return d.ring.PrepareDataSync(0, userData, linked)
+	if err == nil {
+		countSync(counter)
+	}
+	return err
 }
 
 func classifyRingSetupError(operation string, err error) error {
@@ -130,7 +143,9 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 	}
 
 	if len(pages) != 0 {
-		if err := d.prepareSync(ringDataSyncTag, true); err != nil {
+		if err := d.prepareSync(
+			ringDataSyncTag, true, d.syncs.dataBarriers(),
+		); err != nil {
 			return err
 		}
 	}
@@ -139,6 +154,7 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 	); err != nil {
 		return err
 	}
+	countSync(d.syncs.rootSyncs())
 	want := uint32(1)
 	if len(pages) != 0 {
 		want++
@@ -179,7 +195,9 @@ func (d *ringDevice) Commit(pages []Write, root Write) error {
 // linked root write, and final whole-file data sync sequence.
 func (d *ringDevice) commitRootWithSync(root Write, dataBarrier bool) error {
 	if dataBarrier {
-		if err := d.prepareSync(ringDataSyncTag, true); err != nil {
+		if err := d.prepareSync(
+			ringDataSyncTag, true, d.syncs.dataBarriers(),
+		); err != nil {
 			return err
 		}
 	}
@@ -188,7 +206,9 @@ func (d *ringDevice) commitRootWithSync(root Write, dataBarrier bool) error {
 	); err != nil {
 		return err
 	}
-	if err := d.prepareSync(ringRootSyncTag, false); err != nil {
+	if err := d.prepareSync(
+		ringRootSyncTag, false, d.syncs.rootSyncs(),
+	); err != nil {
 		return err
 	}
 	want := uint32(2)
@@ -266,11 +286,13 @@ func (d *ringDevice) commitVector(pages []Write, root Write) error {
 	if err != nil {
 		return err
 	}
+	countSync(d.syncs.dataBarriers())
 	if err := d.ring.prepareWriteFixedDataSync(
 		0, int(root.Buffer), int(root.Length), root.Offset, ringRootTag, false, d.powerSafe,
 	); err != nil {
 		return err
 	}
+	countSync(d.syncs.rootSyncs())
 	if err := d.ring.SubmitAndWait(2); err != nil {
 		return commitOutcomeUnknown(err)
 	}
@@ -397,7 +419,9 @@ func (d *ringDevice) CommitMaterialized(
 		return materializationCommitResult{}, err
 	}
 	journalPhase := [1]Write{journal}
-	if err := d.materializationPhase(journalPhase[:]); err != nil {
+	if err := d.materializationPhase(
+		journalPhase[:], d.syncs.materializationBarriers(),
+	); err != nil {
 		return materializationCommitResult{}, err
 	}
 	result := materializationCommitResult{
@@ -416,14 +440,18 @@ func (d *ringDevice) CommitMaterialized(
 		}
 		return result, err
 	}
-	if err := d.materializationPhase(targets); err != nil {
+	if err := d.materializationPhase(
+		targets, d.syncs.materializationBarriers(),
+	); err != nil {
 		return result, err
 	}
 	result.CompletedPhases = 2
 	result.CompletedBarriers = 2
 	rootPhase := [1]Write{root}
 	result.RootAttempted = true
-	if err := d.materializationPhase(rootPhase[:]); err != nil {
+	if err := d.materializationPhase(
+		rootPhase[:], d.syncs.materializationRootSyncs(),
+	); err != nil {
 		return result, err
 	}
 	result.CompletedPhases = 3
@@ -481,7 +509,9 @@ func (d *ringDevice) materializationCombinedRootPhase(
 	if first != nil {
 		return true, false, first
 	}
-	if err := d.prepareSync(ringDataSyncTag, false); err != nil {
+	if err := d.prepareSync(
+		ringDataSyncTag, false, d.syncs.materializationRootSyncs(),
+	); err != nil {
 		return true, false, err
 	}
 	if err := d.ring.SubmitAndWait(1); err != nil {
@@ -500,7 +530,9 @@ func (d *ringDevice) materializationCombinedRootPhase(
 	return true, true, nil
 }
 
-func (d *ringDevice) materializationPhase(writes []Write) error {
+func (d *ringDevice) materializationPhase(
+	writes []Write, barrier *atomic.Uint64,
+) error {
 	if len(writes) == 0 {
 		return ErrInvalidWrite
 	}
@@ -534,7 +566,7 @@ func (d *ringDevice) materializationPhase(writes []Write) error {
 	if first != nil {
 		return first
 	}
-	if err := d.prepareSync(ringDataSyncTag, false); err != nil {
+	if err := d.prepareSync(ringDataSyncTag, false, barrier); err != nil {
 		return err
 	}
 	if err := d.ring.SubmitAndWait(1); err != nil {

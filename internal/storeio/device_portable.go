@@ -19,6 +19,7 @@ type portableDevice struct {
 	checkpointFinalSync      func(*os.File) error
 	materializationBarrier   func(*os.File) error
 	materializationFinalSync func(*os.File) error
+	syncs                    *SyncCounters
 	closed                   bool
 }
 
@@ -51,6 +52,7 @@ func openPortableDevice(file *os.File, options DeviceOptions) (*portableDevice, 
 		checkpointFinalSync:      checkpointFinalSync,
 		materializationBarrier:   materializationPhaseBarrier,
 		materializationFinalSync: materializationSync,
+		syncs:                    options.SyncCounters,
 	}, nil
 }
 
@@ -98,6 +100,7 @@ func (d *portableDevice) Commit(pages []Write, root Write) error {
 		if barrier == nil {
 			barrier = dataBarrier
 		}
+		countSync(d.syncs.dataBarriers())
 		if err := barrier(d.file); err != nil {
 			return err
 		}
@@ -109,6 +112,7 @@ func (d *portableDevice) Commit(pages []Write, root Write) error {
 	if finalSync == nil {
 		finalSync = dataSync
 	}
+	countSync(d.syncs.rootSyncs())
 	return commitOutcomeUnknown(finalSync(d.file))
 }
 
@@ -151,6 +155,7 @@ func (d *portableDevice) CommitMaterialized(
 	if barrier == nil {
 		barrier = materializationPhaseBarrier
 	}
+	countSync(d.syncs.materializationBarriers())
 	if err := barrier(d.file); err != nil {
 		return materializationCommitResult{}, err
 	}
@@ -166,6 +171,7 @@ func (d *portableDevice) CommitMaterialized(
 		CompletedPhases: 1, CompletedBarriers: 1,
 	}
 	if mode == materializationHybrid {
+		countSync(d.syncs.materializationBarriers())
 		if err := barrier(d.file); err != nil {
 			return result, err
 		}
@@ -183,6 +189,7 @@ func (d *portableDevice) CommitMaterialized(
 	if finalSync == nil {
 		finalSync = materializationSync
 	}
+	countSync(d.syncs.materializationRootSyncs())
 	if err := finalSync(d.file); err != nil {
 		return result, err
 	}

@@ -1323,6 +1323,8 @@ type RecoveryJournal struct {
 	// real barriers; production wires the platform sync helpers.
 	journalSync     func(*os.File) error
 	journalDataSync func(*os.File) error
+	// syncs, when set, counts record and header fences; see SyncCounters.
+	syncs *SyncCounters
 	// writeAt is injected so a fault seam can intercept the append write.
 	writeAt func(p []byte, off int64) (int, error)
 	// bufferedWrites coalesces sequential record appends in user space until
@@ -1974,6 +1976,9 @@ func (rj *RecoveryJournal) GrowCapacity(
 	if powerSafe {
 		sync = rj.journalDataSync
 	}
+	if rj.syncs != nil {
+		rj.syncs.JournalHeaderSyncs.Add(1)
+	}
 	if err := sync(rj.file); err != nil {
 		return err
 	}
@@ -2164,9 +2169,21 @@ func (rj *RecoveryJournal) HasPendingBytes() bool {
 	return rj != nil && rj.cursor != 0
 }
 
+// SetSyncCounters directs this journal's later record and header fences to
+// counters. The owning Store passes the counters it shares with its Device.
+// It must be called by the journal owner before concurrent use.
+func (rj *RecoveryJournal) SetSyncCounters(counters *SyncCounters) {
+	if rj != nil {
+		rj.syncs = counters
+	}
+}
+
 func (rj *RecoveryJournal) Sync(powerSafe bool) error {
 	if err := rj.Flush(); err != nil {
 		return err
+	}
+	if rj.syncs != nil {
+		rj.syncs.JournalSyncs.Add(1)
 	}
 	if powerSafe {
 		return rj.journalDataSync(rj.file)
@@ -2376,6 +2393,9 @@ func (rj *RecoveryJournal) recycleHeader(
 	sync := rj.journalSync
 	if powerSafe {
 		sync = rj.journalDataSync
+	}
+	if rj.syncs != nil {
+		rj.syncs.JournalHeaderSyncs.Add(1)
 	}
 	if err := sync(rj.file); err != nil {
 		return err

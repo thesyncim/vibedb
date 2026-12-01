@@ -880,6 +880,7 @@ func (c *Collection) Stats() Stats {
 		concurrentPrimaryScratch += uint64(unsafe.Sizeof(*c.primaryConcurrentStripes))
 		concurrentPrimaryScratch += uint64(unsafe.Sizeof(c.primaryOverlayPublish))
 	}
+	syncs := c.syncCounters.Snapshot()
 	stats := Stats{
 		CapacityBytes:                      cache.CapacityBytes + overlay.capacityBytes,
 		PhysicalCapacityBytes:              c.options.PhysicalCapacityBytes,
@@ -968,6 +969,12 @@ func (c *Collection) Stats() Stats {
 		JournalDeltaBatchRecords:              c.journalDeltaBatchRecords.snapshot(),
 		JournalDeltaBatchBytes:                c.journalDeltaBatchBytes.snapshot(),
 		JournalDeltaSyncNS:                    c.journalDeltaSyncNS.snapshot(),
+		DeviceDataBarrierSyncs:                syncs.DataBarriers,
+		DeviceRootSyncs:                       syncs.RootSyncs,
+		MaterializationBarrierSyncs:           syncs.MaterializationBarriers,
+		MaterializationRootSyncs:              syncs.MaterializationRootSyncs,
+		JournalRecordSyncs:                    syncs.JournalSyncs,
+		JournalHeaderSyncs:                    syncs.JournalHeaderSyncs,
 		JournalDeltaFullFallbacks:             c.journalDeltaFullFallbacks.Load(),
 		PrimaryLeafSplitRequired:              c.primaryLeafSplitRequired.Load(),
 		PrimaryEmptyLeaves:                    c.primaryEmptyLeaves.Load(),

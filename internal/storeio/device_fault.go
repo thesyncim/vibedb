@@ -236,6 +236,7 @@ func (d *FaultDevice) Commit(pages []Write, root Write) error {
 		if barrier == nil {
 			barrier = dataBarrier
 		}
+		countSync(d.real.syncs.dataBarriers())
 		if berr := barrier(d.real.file); berr != nil {
 			return berr
 		}
@@ -281,6 +282,7 @@ func (d *FaultDevice) Commit(pages []Write, root Write) error {
 	if finalSync == nil {
 		finalSync = dataSync
 	}
+	countSync(d.real.syncs.rootSyncs())
 	if serr := finalSync(d.real.file); serr != nil {
 		return d.fault(serr, true)
 	}

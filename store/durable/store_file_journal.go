@@ -589,6 +589,7 @@ func (c *Collection) openRecoveryJournalLocked(
 	}
 	c.journalID = journalID
 	c.journalPowerSafe = c.options.CheckpointStrength != CheckpointFilesystem
+	journal.SetSyncCounters(c.syncCounters)
 	c.journal = journal
 	c.journalReady.Store(true)
 	c.journalDeltaGeneration.Store(rootGeneration)

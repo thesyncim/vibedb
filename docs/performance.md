@@ -19,6 +19,7 @@ has no endorsed entries.
 | Snapshot pressure / SQL overhead | `cmd/snapshotpressure`, `cmd/sqlsurface` | Pinned-snapshot cost; embedded SQL / pgwire overhead |
 | Cold open / out-of-RAM streaming | `cmd/lifecycle`, `cmd/outofram` | Isolated lifecycle timers; streaming bounds |
 | RF3 fault survival | `go run ./bench/rf3chaos` | External-process fault evidence for one exact build |
+| Random-key batch ingest | `TestRandomKeyBatchIngestReport`, `BenchmarkRandomKeyBatchIngest` (`store/durable`) | Leaf splits, durable syncs by kind, and leaf fill per window of operations |
 
 `bench/competitive/COVERAGE.md` is generated from a 38-cell harness manifest;
 "Implemented" means an executable harness exists, not a published result.
