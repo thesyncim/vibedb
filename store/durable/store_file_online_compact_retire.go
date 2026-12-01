@@ -1,0 +1,479 @@
+package durable
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+// errOnlineMigrationRetirementUnresolved reports a retirement intent this
+// process could not settle. Only a reopen, which reads the durable root, can
+// tell whether its batch landed.
+var errOnlineMigrationRetirementUnresolved = errors.New(
+	"vibedb: online compaction retirement batch outcome unknown; reopen to resolve it",
+)
+
+// onlineRetirementDrainLimit bounds how many consecutive publications that
+// retire nothing may fail to shrink the pending retired-extent table before
+// retirement stops and reports what pins it.
+const onlineRetirementDrainLimit = 4
+
+// onlineRetirementFaultHook lets tests fail a retirement publication at
+// "record" (after the intent is durable), "publish" (instead of the root), or
+// "adopt" (after the root is durable, before the manifest adopts the batch).
+var onlineRetirementFaultHook func(point string) error
+
+func onlineRetirementFault(point string) error {
+	if hook := onlineRetirementFaultHook; hook != nil {
+		return hook(point)
+	}
+	return nil
+}
+
+type onlineRetirementStep uint8
+
+const (
+	onlineRetirementBatch onlineRetirementStep = iota + 1
+	onlineRetirementDrain
+	onlineRetirementCleared
+)
+
+// retirePublishedOnlineMigration retires an installed migration's list in
+// batches the pending retired-extent table can take, then frees the list's
+// own staging extents and the manifest in the publication that clears the
+// manifest locator. When the table has no room for another batch, a
+// publication that retires nothing advances the recovery floor so the
+// pending set drains into the free set; if that stops shrinking it, readers
+// pin it and retirement returns an error that a later CompactOnline resumes
+// from.
+func (c *Collection) retirePublishedOnlineMigration() error {
+	stalled := 0
+	lastPending := uint64(math.MaxUint64)
+	for {
+		step, pending, err := c.stepOnlineMigrationRetirement()
+		if err != nil {
+			return err
+		}
+		switch step {
+		case onlineRetirementCleared:
+			return nil
+		case onlineRetirementBatch:
+			stalled, lastPending = 0, math.MaxUint64
+		case onlineRetirementDrain:
+			if pending < lastPending {
+				stalled = 0
+			} else if stalled++; stalled >= onlineRetirementDrainLimit {
+				stats := c.reclaimer.Stats()
+				return fmt.Errorf(
+					"%w: online compaction retirement cannot drain the retired-extent table "+
+						"(%d of %d pending); close snapshots or raise Options.MaxRetiredExtents, "+
+						"then call CompactOnline again to resume the retirement",
+					storeio.ErrRetiredExtentCapacity, stats.Pending, stats.Capacity,
+				)
+			}
+			lastPending = pending
+		}
+	}
+}
+
+// onlineRetirementBatchLimit is how many list entries the next retirement
+// publication may retire. Retirement lets the pending retired-extent table
+// reach a quarter of its capacity, counting what is already pending, so the
+// rest stays free for ordinary transactions and for the free-log fold of the
+// retirement root itself, including after a crash restores the pending set
+// before anything has drained it. The retirement scratch bounds it too.
+func (c *Collection) onlineRetirementBatchLimit() int {
+	foldReserve := storeio.FreeLogMaxChainPages + storeio.FreeLogMaxIndexPages +
+		c.options.freeFoldLimit
+	stats := c.reclaimer.Stats()
+	share := max(stats.Capacity/4, 1)
+	if stats.Pending >= share {
+		return 0
+	}
+	limit := min(int(share-stats.Pending), cap(c.retireScratch)-foldReserve)
+	if onlineRetirementBatchCap > 0 {
+		limit = min(limit, onlineRetirementBatchCap)
+	}
+	return limit
+}
+
+// onlineRetirementBatchCap, when positive, lets tests force small batches so
+// a modest store needs many of them.
+var onlineRetirementBatchCap int
+
+// stepOnlineMigrationRetirement makes one retirement publication and reports
+// what it did and how many retired extents are pending afterwards.
+func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint64, error) {
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return 0, 0, ErrClosed
+	}
+	if failure := c.PersistenceError(); failure != nil {
+		return 0, 0, failure
+	}
+	if err := c.rejectCheckpointGroupOwner(); err != nil {
+		return 0, 0, err
+	}
+	if err := c.flushPendingForStructural(); err != nil {
+		return 0, 0, err
+	}
+	state := c.state.Load()
+	if state == nil {
+		return 0, 0, ErrClosed
+	}
+	if state.root.MigrationManifestOffset == 0 {
+		return onlineRetirementCleared, 0, nil
+	}
+	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
+		c.file, int64(state.root.MigrationManifestOffset),
+	)
+	if err != nil {
+		return 0, 0, err
+	}
+	manifest, err := manifestStore.Load()
+	if err != nil {
+		return 0, 0, err
+	}
+	if manifest.Phase != storeio.GenerationMigrationPublished ||
+		!onlineMigrationTargetRootInstalled(state.root, manifest) {
+		return 0, 0, storeio.ErrPublicationConflict
+	}
+	if manifest.RetirementIntentGeneration != 0 {
+		return 0, 0, errOnlineMigrationRetirementUnresolved
+	}
+	if !manifest.RetirementListWritten() {
+		return 0, 0, fmt.Errorf("%w: published migration has no retirement list",
+			storeio.ErrGenerationMigrationManifestCorrupt)
+	}
+	if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
+		return 0, 0, err
+	}
+	scratch := make([]byte, c.options.PageSize)
+	if manifest.RetirementDone() {
+		// The list's staging extents and the manifest are the last things the
+		// migration owns. They are freed by the publication that clears the
+		// manifest locator, so that root is the commit point: before it the
+		// migration is still there to finish, after it nothing remains.
+		owned, err := storeio.AppendGenerationMigrationListExtents(nil, c.file, manifest, scratch)
+		if err != nil {
+			return 0, 0, err
+		}
+		owned = append(owned, onlineMigrationManifestExtent(state))
+		if owned, err = storeio.NormalizeGenerationMigrationRetirements(owned, uint32(c.options.PageSize)); err != nil {
+			return 0, 0, err
+		}
+		if err := c.publishOnlineMigrationRetirementLocked(state, owned, true, nil); err != nil {
+			return 0, 0, err
+		}
+		return onlineRetirementCleared, c.reclaimer.Stats().Pending, nil
+	}
+	// Ordinary writes keep their own retirements pending until the recovery
+	// floor passes them. When that leaves no room, roots that retire nothing
+	// advance the floor so the table drains, under this same writer hold so
+	// no write can refill it before the batch.
+	limit := c.onlineRetirementBatchLimit()
+	for drains := 0; limit <= 0; drains++ {
+		if drains == onlineRetirementDrainLimit {
+			return onlineRetirementDrain, c.reclaimer.Stats().Pending, nil
+		}
+		if err := c.publishOnlineMigrationRetirementLocked(state, nil, false, nil); err != nil {
+			return 0, 0, err
+		}
+		state = c.state.Load()
+		if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
+			return 0, 0, err
+		}
+		limit = c.onlineRetirementBatchLimit()
+	}
+	batch, next, err := storeio.AppendGenerationMigrationRetirementBatch(
+		make([]storeio.FreeExtent, 0, limit), c.file, manifest, manifest.RetirementCursor, limit, scratch,
+	)
+	if err != nil {
+		return 0, 0, err
+	}
+	intent := &onlineRetirementIntent{
+		store: manifestStore, cursor: next,
+		ordinal: manifest.RetirementOrdinal + uint64(len(batch)),
+	}
+	before := c.reclaimer.Stats().Pending
+	if err := c.publishOnlineMigrationRetirementLocked(state, batch, false, intent); err != nil {
+		return 0, 0, err
+	}
+	// Hand the table back before releasing the writer: the batch's extents
+	// stay pending until the recovery floor passes its root, so a few roots
+	// that retire nothing move them into the free set. Ordinary writes
+	// between steps then find the table as retirement found it.
+	for range onlineRetirementDrainLimit {
+		if c.reclaimer.Stats().Pending <= before {
+			break
+		}
+		state = c.state.Load()
+		if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
+			return 0, 0, err
+		}
+		if err := c.publishOnlineMigrationRetirementLocked(state, nil, false, nil); err != nil {
+			return 0, 0, err
+		}
+	}
+	return onlineRetirementBatch, c.reclaimer.Stats().Pending, nil
+}
+
+func onlineMigrationManifestExtent(state *fileStoreState) storeio.FreeExtent {
+	return storeio.FreeExtent{
+		Offset: state.root.MigrationManifestOffset,
+		Length: uint64(2 * storeio.GenerationMigrationManifestBytes),
+	}
+}
+
+// onlineRetirementIntent is the manifest progress one retirement batch
+// reaches once its root is durable.
+type onlineRetirementIntent struct {
+	store   *storeio.GenerationMigrationManifestStore
+	cursor  storeio.GenerationMigrationRetirementCursor
+	ordinal uint64
+}
+
+// abandonOnlineMigration frees every staging extent of a migration whose
+// target was never installed, with its manifest, in the publication that
+// clears the manifest locator. Nothing in those extents is reachable.
+func (c *Collection) abandonOnlineMigration() error {
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return ErrClosed
+	}
+	if failure := c.PersistenceError(); failure != nil {
+		return failure
+	}
+	if err := c.rejectCheckpointGroupOwner(); err != nil {
+		return err
+	}
+	if err := c.flushPendingForStructural(); err != nil {
+		return err
+	}
+	state := c.state.Load()
+	if state == nil || state.root.MigrationManifestOffset == 0 {
+		return nil
+	}
+	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
+		c.file, int64(state.root.MigrationManifestOffset),
+	)
+	if err != nil {
+		return err
+	}
+	manifest, err := manifestStore.Load()
+	if err != nil {
+		return err
+	}
+	if onlineMigrationTargetRootInstalled(state.root, manifest) {
+		return storeio.ErrPublicationConflict
+	}
+	owned, err := storeio.AppendGenerationMigrationStagingRetirements(
+		nil, c.file, manifest, make([]byte, c.options.PageSize), state.root.Generation,
+	)
+	if err != nil {
+		return err
+	}
+	owned = append(owned, onlineMigrationManifestExtent(state))
+	// Staging extents are reserved back to back at the file end, so they
+	// usually coalesce into a few extents here.
+	if owned, err = storeio.NormalizeGenerationMigrationRetirements(owned, uint32(c.options.PageSize)); err != nil {
+		return err
+	}
+	if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
+		return err
+	}
+	return c.publishOnlineMigrationRetirementLocked(state, owned, true, nil)
+}
+
+// publishOnlineMigrationRetirementLocked publishes one root that retires
+// extents through the ordinary free-log grammar, and clears the manifest
+// locator when clearManifest is set. extents may be empty: such a root only
+// advances the recovery floor so earlier retirements can drain.
+//
+// With an intent, the intent is recorded in the manifest before the root and
+// adopted after the root is durable, both under the writer hold, so nothing
+// else publishes in between. If recording, publishing, or adopting fails the
+// outcome is unknown in this process: the collection takes a sticky failure,
+// so no root can reach the intent's generation before a reopen resolves the
+// intent against the root it selects.
+func (c *Collection) publishOnlineMigrationRetirementLocked(
+	state *fileStoreState, extents []storeio.FreeExtent, clearManifest bool,
+	intent *onlineRetirementIntent,
+) (err error) {
+	if len(extents) > cap(c.retireScratch) || clearManifest && state.root.MigrationManifestOffset == 0 {
+		return storeio.ErrRetiredExtentCapacity
+	}
+	c.retireScratch = c.retireScratch[:0]
+	for _, extent := range extents {
+		extent.RetiredGeneration = state.root.Generation
+		c.retireScratch = append(c.retireScratch, extent)
+	}
+	generation := state.root.Generation + 1
+	tx, err := c.beginWriteTransaction(c.options.singleDocumentTransactionPages, storeio.WriteTransactionOptions{
+		StoreID: c.storeID, Generation: generation,
+		PageSize: uint32(c.options.PageSize), FileEnd: state.fileEnd,
+		NextLogicalID: state.root.NextLogicalID, Reusable: c.reusable,
+		ReuseJournal: c.reuseJournal, ReusableIndex: &c.freeExtentIndex,
+		ReusablePromoter: c.reusableExtentPromoter(),
+	})
+	if err != nil {
+		return err
+	}
+	reserved := false
+	defer func() {
+		if err != nil {
+			if reserved {
+				_ = c.reclaimer.CancelRetiredGeneration(state.root.Generation)
+			}
+			err = errors.Join(err, tx.Abort())
+		}
+	}()
+	freeLog, err := c.syncFreeLogFor(tx, state, c.options.freeFoldLimit)
+	if err != nil {
+		return err
+	}
+	descriptor, err := emptyMigrationPublicationDescriptor()
+	if err != nil {
+		return err
+	}
+	if err = tx.SetPublicationDescriptor(descriptor); err != nil {
+		return err
+	}
+	next := &fileStoreState{root: state.root, fileEnd: tx.FileEnd(), freeHead: freeLog.head}
+	next.root.Generation = generation
+	next.root.NextLogicalID = tx.NextLogicalID()
+	if clearManifest {
+		next.root.MigrationManifestOffset = 0
+	}
+	nextInline := *freeLog.inline
+	if err = c.reserveFileRetirements(); err != nil {
+		return err
+	}
+	reserved = true
+	if intent != nil {
+		err = intent.store.RecordRetirementIntent(generation, intent.cursor, intent.ordinal)
+		if err == nil {
+			err = onlineRetirementFault("record")
+		}
+		if err != nil {
+			// The intent may be durable despite the error.
+			return c.poisonJournal(fmt.Errorf(
+				"vibedb: record online compaction retirement intent: %w", err,
+			))
+		}
+	}
+	if intent != nil {
+		err = onlineRetirementFault("publish")
+	}
+	c.snapshotGate.Lock()
+	c.beginReaderFence()
+	if err == nil {
+		err = tx.PublishInline(next.root, nextInline)
+	}
+	if err == nil {
+		c.primaryRouter.Load().AdvanceGeneration(generation)
+		c.pageValidator.update(next)
+		c.publishFileState(next)
+	}
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	if err != nil {
+		if intent != nil {
+			// The root may have reached the disk before the error.
+			err = c.poisonJournal(fmt.Errorf(
+				"vibedb: publish online compaction retirement: %w", err,
+			))
+		}
+		return err
+	}
+	reserved = false
+	c.finalizeReusable()
+	c.commitFreeLog(freeLog)
+	c.inlineFree = nextInline
+	if c.deferredCanonicalLane() {
+		err = c.flushPublishedPhysicalLocked()
+	} else {
+		err = c.waitPublished(generation)
+	}
+	if err != nil {
+		if intent != nil {
+			return c.poisonJournal(fmt.Errorf(
+				"vibedb: make online compaction retirement durable: %w", err,
+			))
+		}
+		return err
+	}
+	if intent != nil {
+		err := onlineRetirementFault("adopt")
+		if err == nil {
+			err = intent.store.AdoptRetirementIntent()
+		}
+		if err != nil {
+			return c.poisonJournal(fmt.Errorf(
+				"vibedb: adopt online compaction retirement intent: %w", err,
+			))
+		}
+	}
+	return nil
+}
+
+// resolveOnlineMigrationRetirementIntentLocked settles a retirement intent at
+// open, before journal replay or any allocation, against the selected root
+// and its durable free set.
+func (c *Collection) resolveOnlineMigrationRetirementIntentLocked(
+	state *fileStoreState, manifestStore *storeio.GenerationMigrationManifestStore,
+	manifest storeio.GenerationMigrationManifest,
+) error {
+	if manifest.RetirementIntentGeneration == 0 {
+		return nil
+	}
+	free, err := c.replayDurableFreeSet(state)
+	if err != nil {
+		return err
+	}
+	return manifestStore.ResolveRetirementIntent(
+		state.root.Generation, make([]byte, c.options.PageSize),
+		func(extent storeio.FreeExtent) bool { return freeExtentsCover(free, extent) },
+	)
+}
+
+// replayDurableFreeSet reads the whole durable free set of state, fenced
+// extents included, sorted by offset.
+func (c *Collection) replayDurableFreeSet(state *fileStoreState) ([]storeio.FreeExtent, error) {
+	limit := int(state.fileEnd/uint64(c.options.PageSize)) + 1
+	inline := c.inlineFree
+	extents, _, err := storeio.ReplayInlineFreeLog(
+		c.cache, &inline, fileStoreFreeLogBounds(state),
+		make([]storeio.FreeExtent, 0, limit), limit, math.MaxInt32,
+	)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(extents, func(a, b storeio.FreeExtent) int {
+		return cmp.Compare(a.Offset, b.Offset)
+	})
+	return extents, nil
+}
+
+// freeExtentsCover reports whether extent lies inside one extent of the
+// offset-sorted set. The free set coalesces neighbours, so containment, not
+// equality, is the test.
+func freeExtentsCover(sorted []storeio.FreeExtent, extent storeio.FreeExtent) bool {
+	low, high := 0, len(sorted)
+	for low < high {
+		middle := int(uint(low+high) >> 1)
+		if sorted[middle].Offset+sorted[middle].Length <= extent.Offset {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	return low < len(sorted) && sorted[low].Offset <= extent.Offset &&
+		extent.Offset+extent.Length <= sorted[low].Offset+sorted[low].Length
+}

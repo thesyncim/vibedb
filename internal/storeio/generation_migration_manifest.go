@@ -9,7 +9,7 @@ import (
 
 const (
 	GenerationMigrationManifestBytes = 4096
-	generationMigrationHeaderBytes   = 472
+	generationMigrationHeaderBytes   = 608
 	generationMigrationTrailerAt     = GenerationMigrationManifestBytes - 8
 	generationMigrationMagic         = "SGMIGR00"
 )
@@ -23,17 +23,6 @@ const (
 	GenerationMigrationCatchingUp
 	GenerationMigrationReady
 	GenerationMigrationPublished
-)
-
-type GenerationMigrationRetirementPhase uint8
-
-const (
-	GenerationMigrationRetireNone GenerationMigrationRetirementPhase = iota
-	GenerationMigrationRetirePrimary
-	GenerationMigrationRetireExact
-	GenerationMigrationRetireCatalog
-	GenerationMigrationRetireScratch
-	GenerationMigrationRetireDone
 )
 
 // GenerationMigrationManifest is one bounded, restartable migration cut.
@@ -56,16 +45,86 @@ type GenerationMigrationManifest struct {
 	SourcePrimaryRoot, SourceExactIndexRoot, SourceCatalogHead  PageRef
 	TargetPrimaryRoot, TargetExactIndexRoot, TargetCatalogHead  PageRef
 	SourceCatalogBytes, SourceIndexCount                        uint32
-	ManifestSequence, RetirementOrdinal                         uint64
-	TargetScratchOffset, TargetScratchBytes                     uint64
+	ManifestSequence                                            uint64
 	StagingChainTail                                            PageRef
 	StagingExtentCount, StagingAllocatedBytes, StagingUsedBytes uint64
 	PendingExtentOffset, PendingExtentBytes                     uint64
 	PendingFirstLogicalID, PendingLogicalIDCount                uint64
 	StagingChainSequence                                        uint64
 	SourceNextLogicalID                                         uint64
-	RetirementPhase                                             GenerationMigrationRetirementPhase
-	Cursor                                                      []byte
+	// RetirementList is written before the Ready advance and never changes
+	// afterwards. RetirementCursor is the next entry to retire and
+	// RetirementOrdinal counts the entries retired so far; the list is
+	// exhausted when the cursor's page is zero.
+	RetirementList    GenerationMigrationRetirementListHead
+	RetirementCursor  GenerationMigrationRetirementCursor
+	RetirementOrdinal uint64
+	// RetirementIntent* record where one retirement batch leaves the cursor
+	// once its root, published at RetirementIntentGeneration, is durable. It
+	// is written before that root under the writer, and the advance that
+	// adopts it follows the root under the same writer hold. An open that
+	// finds it set resolves it before journal replay or any allocation: a
+	// selected root at or past the generation whose free set holds every
+	// extent of the batch adopts it; a root older than the generation that
+	// holds none of them discards it; anything else is corruption.
+	RetirementIntentGeneration uint64
+	RetirementIntentCursor     GenerationMigrationRetirementCursor
+	RetirementIntentOrdinal    uint64
+	Cursor                     []byte
+}
+
+// RetirementListWritten reports whether the migration carries a retirement
+// list.
+func (m GenerationMigrationManifest) RetirementListWritten() bool {
+	return m.RetirementList.Tail != (PageRef{})
+}
+
+// RetirementDone reports whether every list entry has been retired.
+func (m GenerationMigrationManifest) RetirementDone() bool {
+	return m.RetirementListWritten() && m.RetirementCursor.Page == (PageRef{})
+}
+
+func validGenerationMigrationRetirementState(m GenerationMigrationManifest) bool {
+	list := m.RetirementList
+	if list.Tail == (PageRef{}) {
+		return list == (GenerationMigrationRetirementListHead{}) &&
+			m.RetirementCursor == (GenerationMigrationRetirementCursor{}) &&
+			m.RetirementOrdinal == 0 && m.RetirementIntentGeneration == 0 &&
+			m.RetirementIntentCursor == (GenerationMigrationRetirementCursor{}) &&
+			m.RetirementIntentOrdinal == 0 &&
+			m.Phase < GenerationMigrationReady
+	}
+	if !validGenerationMigrationRoot(list.Tail, PageMigrationRetirementList, true) ||
+		list.Tail.Generation != m.TargetGeneration || list.Pages == 0 ||
+		list.Entries < list.Pages || list.Start == 0 || list.Start > list.Tail.Offset ||
+		m.Phase < GenerationMigrationReady ||
+		!validGenerationMigrationCursor(m, m.RetirementCursor, m.RetirementOrdinal) ||
+		(m.RetirementOrdinal != 0 && m.Phase != GenerationMigrationPublished) {
+		return false
+	}
+	if m.RetirementIntentGeneration == 0 {
+		return m.RetirementIntentCursor == (GenerationMigrationRetirementCursor{}) &&
+			m.RetirementIntentOrdinal == 0
+	}
+	return m.Phase == GenerationMigrationPublished &&
+		m.RetirementIntentOrdinal > m.RetirementOrdinal &&
+		validGenerationMigrationCursor(m, m.RetirementIntentCursor, m.RetirementIntentOrdinal)
+}
+
+func validGenerationMigrationCursor(
+	m GenerationMigrationManifest, cursor GenerationMigrationRetirementCursor, ordinal uint64,
+) bool {
+	if ordinal > m.RetirementList.Entries {
+		return false
+	}
+	if cursor.Page == (PageRef{}) {
+		return cursor.Entry == 0 && ordinal == m.RetirementList.Entries
+	}
+	return ordinal < m.RetirementList.Entries &&
+		validGenerationMigrationRoot(cursor.Page, PageMigrationRetirementList, true) &&
+		cursor.Page.Generation == m.TargetGeneration &&
+		cursor.Page.Offset >= m.RetirementList.Start &&
+		cursor.Entry < uint64(GenerationMigrationRetirementListCapacity(cursor.Page.Length))
 }
 
 func validGenerationMigrationRoot(ref PageRef, kind PageKind, required bool) bool {
@@ -114,11 +173,7 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
 		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
 		(m.SourceIndexCount == 0) != (m.SourceExactIndexRoot == (PageRef{})) ||
-		m.RetirementPhase > GenerationMigrationRetireDone ||
-		(m.RetirementPhase != GenerationMigrationRetireNone && m.Phase != GenerationMigrationPublished) ||
-		(m.TargetScratchOffset == 0) != (m.TargetScratchBytes == 0) ||
-		m.TargetScratchOffset&4095 != 0 || m.TargetScratchBytes&4095 != 0 ||
-		m.TargetScratchOffset > ^uint64(0)-m.TargetScratchBytes ||
+		!validGenerationMigrationRetirementState(m) ||
 		!validGenerationMigrationStagingState(m) ||
 		m.SourcePrimaryRoot.Generation > m.SourceGeneration ||
 		m.TargetPrimaryRoot.Generation > m.TargetGeneration {
@@ -150,11 +205,10 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 	binary.LittleEndian.PutUint32(image[320:324], uint32(len(m.Cursor)))
 	binary.LittleEndian.PutUint32(image[324:328], m.SourceCatalogBytes)
 	binary.LittleEndian.PutUint32(image[328:332], m.SourceIndexCount)
-	image[332] = byte(m.RetirementPhase)
 	binary.LittleEndian.PutUint64(image[336:344], m.ManifestSequence)
 	binary.LittleEndian.PutUint64(image[344:352], m.RetirementOrdinal)
-	binary.LittleEndian.PutUint64(image[352:360], m.TargetScratchOffset)
-	binary.LittleEndian.PutUint64(image[360:368], m.TargetScratchBytes)
+	binary.LittleEndian.PutUint64(image[352:360], m.RetirementList.Entries)
+	binary.LittleEndian.PutUint64(image[360:368], m.RetirementList.Start)
 	encodePageRef(image[368:400], m.StagingChainTail)
 	binary.LittleEndian.PutUint64(image[400:408], m.StagingExtentCount)
 	binary.LittleEndian.PutUint64(image[408:416], m.StagingAllocatedBytes)
@@ -165,6 +219,14 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 	binary.LittleEndian.PutUint64(image[448:456], m.PendingLogicalIDCount)
 	binary.LittleEndian.PutUint64(image[456:464], m.StagingChainSequence)
 	binary.LittleEndian.PutUint64(image[464:472], m.SourceNextLogicalID)
+	encodePageRef(image[472:504], m.RetirementList.Tail)
+	binary.LittleEndian.PutUint64(image[504:512], m.RetirementList.Pages)
+	encodePageRef(image[512:544], m.RetirementCursor.Page)
+	binary.LittleEndian.PutUint64(image[544:552], m.RetirementCursor.Entry)
+	binary.LittleEndian.PutUint64(image[552:560], m.RetirementIntentGeneration)
+	binary.LittleEndian.PutUint64(image[560:568], m.RetirementIntentOrdinal)
+	encodePageRef(image[568:600], m.RetirementIntentCursor.Page)
+	binary.LittleEndian.PutUint64(image[600:608], m.RetirementIntentCursor.Entry)
 	copy(image[generationMigrationHeaderBytes:], m.Cursor)
 	checksum := PageChecksum(image[:generationMigrationTrailerAt])
 	binary.LittleEndian.PutUint32(image[generationMigrationTrailerAt:], checksum)
@@ -205,11 +267,10 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 	m.TargetCatalogHead = decodePageRef(src[288:320])
 	m.SourceCatalogBytes = binary.LittleEndian.Uint32(src[324:328])
 	m.SourceIndexCount = binary.LittleEndian.Uint32(src[328:332])
-	m.RetirementPhase = GenerationMigrationRetirementPhase(src[332])
 	m.ManifestSequence = binary.LittleEndian.Uint64(src[336:344])
 	m.RetirementOrdinal = binary.LittleEndian.Uint64(src[344:352])
-	m.TargetScratchOffset = binary.LittleEndian.Uint64(src[352:360])
-	m.TargetScratchBytes = binary.LittleEndian.Uint64(src[360:368])
+	m.RetirementList.Entries = binary.LittleEndian.Uint64(src[352:360])
+	m.RetirementList.Start = binary.LittleEndian.Uint64(src[360:368])
 	m.StagingChainTail = decodePageRef(src[368:400])
 	m.StagingExtentCount = binary.LittleEndian.Uint64(src[400:408])
 	m.StagingAllocatedBytes = binary.LittleEndian.Uint64(src[408:416])
@@ -220,6 +281,14 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 	m.PendingLogicalIDCount = binary.LittleEndian.Uint64(src[448:456])
 	m.StagingChainSequence = binary.LittleEndian.Uint64(src[456:464])
 	m.SourceNextLogicalID = binary.LittleEndian.Uint64(src[464:472])
+	m.RetirementList.Tail = decodePageRef(src[472:504])
+	m.RetirementList.Pages = binary.LittleEndian.Uint64(src[504:512])
+	m.RetirementCursor.Page = decodePageRef(src[512:544])
+	m.RetirementCursor.Entry = binary.LittleEndian.Uint64(src[544:552])
+	m.RetirementIntentGeneration = binary.LittleEndian.Uint64(src[552:560])
+	m.RetirementIntentOrdinal = binary.LittleEndian.Uint64(src[560:568])
+	m.RetirementIntentCursor.Page = decodePageRef(src[568:600])
+	m.RetirementIntentCursor.Entry = binary.LittleEndian.Uint64(src[600:608])
 	cursorBytes := int(binary.LittleEndian.Uint32(src[320:324]))
 	if m.StoreID == ([16]byte{}) || m.MigrationID == ([16]byte{}) ||
 		m.Phase < GenerationMigrationCopying || m.Phase > GenerationMigrationPublished ||
@@ -236,15 +305,11 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
 		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
 		(m.SourceIndexCount == 0) != (m.SourceExactIndexRoot == (PageRef{})) ||
-		m.RetirementPhase > GenerationMigrationRetireDone ||
-		(m.RetirementPhase != GenerationMigrationRetireNone && m.Phase != GenerationMigrationPublished) ||
-		(m.TargetScratchOffset == 0) != (m.TargetScratchBytes == 0) ||
-		m.TargetScratchOffset&4095 != 0 || m.TargetScratchBytes&4095 != 0 ||
-		m.TargetScratchOffset > ^uint64(0)-m.TargetScratchBytes ||
+		!validGenerationMigrationRetirementState(m) ||
 		!validGenerationMigrationStagingState(m) ||
 		m.SourcePrimaryRoot.Generation > m.SourceGeneration ||
 		m.TargetPrimaryRoot.Generation > m.TargetGeneration ||
-		!allZero(src[333:336]) ||
+		!allZero(src[332:336]) ||
 		cursorBytes > generationMigrationTrailerAt-generationMigrationHeaderBytes ||
 		!allZero(src[generationMigrationHeaderBytes+cursorBytes:generationMigrationTrailerAt]) {
 		return GenerationMigrationManifest{}, ErrGenerationMigrationManifestCorrupt
@@ -304,9 +369,12 @@ func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManife
 		next.SourceCatalogBytes != previous.SourceCatalogBytes ||
 		next.SourceIndexCount != previous.SourceIndexCount ||
 		(previous.ManifestSequence != 0 && next.ManifestSequence <= previous.ManifestSequence) ||
-		next.RetirementPhase < previous.RetirementPhase ||
-		(next.RetirementPhase == previous.RetirementPhase && next.RetirementOrdinal < previous.RetirementOrdinal) ||
-		(previous.TargetScratchBytes != 0 && (next.TargetScratchOffset != previous.TargetScratchOffset || next.TargetScratchBytes != previous.TargetScratchBytes)) ||
+		next.RetirementOrdinal < previous.RetirementOrdinal ||
+		(previous.RetirementListWritten() && next.RetirementList != previous.RetirementList) ||
+		(previous.RetirementListWritten() &&
+			next.RetirementOrdinal == previous.RetirementOrdinal &&
+			next.RetirementCursor != previous.RetirementCursor) ||
+		!validGenerationMigrationRetirementState(next) ||
 		previous.TargetPrimaryRoot != (PageRef{}) && next.TargetPrimaryRoot != previous.TargetPrimaryRoot ||
 		previous.TargetExactIndexRoot != (PageRef{}) && next.TargetExactIndexRoot != previous.TargetExactIndexRoot ||
 		previous.TargetCatalogHead != (PageRef{}) && next.TargetCatalogHead != previous.TargetCatalogHead ||

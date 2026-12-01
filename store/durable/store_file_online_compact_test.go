@@ -286,6 +286,7 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 			Generation: manifest.TargetGeneration,
 			Kind:       storeio.PagePrimaryCatalog,
 		}
+		setReadyRetirementListForTest(&ready, storeio.GenerationMigrationRetirementListHead{}, collection.options.PageSize)
 		if err := manifestStore.Advance(ready); err != nil {
 			t.Fatal(err)
 		}
@@ -368,6 +369,7 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 			Generation: linked.TargetGeneration,
 			Kind:       storeio.PagePrimaryCatalog,
 		}
+		setReadyRetirementListForTest(&ready, storeio.GenerationMigrationRetirementListHead{}, collection.options.PageSize)
 		if err := manifestStore.Advance(ready); err != nil {
 			t.Fatal(err)
 		}
@@ -474,6 +476,7 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 		ready.TargetPrimaryRoot = build.primary
 		ready.TargetExactIndexRoot = build.exact
 		ready.TargetCatalogHead = build.catalog.Head
+		setReadyRetirementListForTest(&ready, build.retirement, collection.options.PageSize)
 		if err := manifestStore.Advance(ready); err != nil {
 			_ = tx.Abort()
 			collection.writer.Unlock()
@@ -565,6 +568,7 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 			Generation: linked.TargetGeneration,
 			Kind:       storeio.PagePrimaryCatalog,
 		}
+		setReadyRetirementListForTest(&ready, storeio.GenerationMigrationRetirementListHead{}, collection.options.PageSize)
 		if err := manifestStore.Advance(ready); err != nil {
 			t.Fatal(err)
 		}
@@ -671,6 +675,7 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 		ready.TargetPrimaryRoot = build.primary
 		ready.TargetExactIndexRoot = build.exact
 		ready.TargetCatalogHead = build.catalog.Head
+		setReadyRetirementListForTest(&ready, build.retirement, collection.options.PageSize)
 		if err := manifestStore.Advance(ready); err != nil {
 			_ = tx.Abort()
 			collection.writer.Unlock()
@@ -735,4 +740,26 @@ func TestOnlineCompactionRecoveryAbandonsPublishedManifestWhenSourceRootActive(t
 		defer reopened2.Close()
 		verifyAllRows(t, reopened2, want)
 	})
+}
+
+// setReadyRetirementListForTest gives a hand-made Ready manifest the
+// retirement list a real build writes. A zero head fabricates a one-page list
+// past the target root, for manifests whose target is never installed and
+// whose list is therefore never read.
+func setReadyRetirementListForTest(
+	m *storeio.GenerationMigrationManifest, head storeio.GenerationMigrationRetirementListHead, pageSize int,
+) {
+	if head == (storeio.GenerationMigrationRetirementListHead{}) {
+		offset := m.TargetPrimaryRoot.Offset + uint64(pageSize)
+		head = storeio.GenerationMigrationRetirementListHead{
+			Tail: storeio.PageRef{
+				Offset: offset, LogicalID: m.TargetPrimaryRoot.LogicalID + 1,
+				Generation: m.TargetGeneration, Length: uint32(pageSize),
+				Kind: storeio.PageMigrationRetirementList,
+			},
+			Pages: 1, Entries: 1, Start: offset,
+		}
+	}
+	m.RetirementList = head
+	m.RetirementCursor = storeio.GenerationMigrationRetirementCursor{Page: head.Tail}
 }

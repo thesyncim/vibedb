@@ -1,0 +1,646 @@
+package durable
+
+import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+	"github.com/thesyncim/vibedb/store"
+)
+
+// retireFixtureDoc is the reproducer row: its JSON keys are in sorted order so
+// the stored value equals the written one.
+func retireFixtureDoc(round, i int) string {
+	return fmt.Sprintf(`{"n":%d,"pad":%q,"round":%d}`, i, strings.Repeat("r", 3000+i%7), round)
+}
+
+// retireFixture describes one store the retirement tests compact.
+type retireFixture struct {
+	rows        int
+	churnRounds int
+	indexed     bool
+	durability  DurabilityMode
+	maxRetired  int
+	opaque      bool
+}
+
+func (f retireFixture) options() Options {
+	options := testBatchOptions(16)
+	options.GroupLimit = 1
+	options.CommitCoalesce = 0
+	options.Durability = f.durability
+	if f.maxRetired != 0 {
+		options.MaxRetiredExtents = f.maxRetired
+	}
+	options.OpaqueValues = f.opaque
+	if f.indexed {
+		options.Indexes = []store.IndexDefinition{{Name: "n", Paths: []string{"/n"}}}
+	}
+	return options
+}
+
+func (f retireFixture) String() string {
+	lane := map[DurabilityMode]string{
+		DurabilitySync: "sync", DurabilityAsyncVisible: "async", DurabilityBufferedVisible: "buffered",
+	}[f.durability]
+	return fmt.Sprintf("rows%d-churn%d-indexed%v-%s-retired%d", f.rows, f.churnRounds, f.indexed, lane, f.maxRetired)
+}
+
+// write creates the store at path: rows written by Update in batches of 16,
+// then churnRounds passes that rewrite a random half of them in random order,
+// which scatters live pages across the file. It returns the rows.
+func (f retireFixture) write(t testing.TB, path string) map[string]string {
+	t.Helper()
+	// The fixture is written with the default retired-extent table; maxRetired
+	// applies to the compaction that opens it.
+	options := f.options()
+	options.MaxRetiredExtents = testBatchOptions(16).MaxRetiredExtents
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	collection, err := Create(file, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[string]string, f.rows)
+	if err := rewriteRetireFixtureRows(collection, want, rowRange(f.rows), 0); err != nil {
+		t.Fatal(err)
+	}
+	random := rand.New(rand.NewPCG(uint64(f.rows), uint64(f.churnRounds)))
+	for round := 1; round <= f.churnRounds; round++ {
+		order := random.Perm(f.rows)
+		if err := rewriteRetireFixtureRows(collection, want, order[:f.rows/2], round); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := collection.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return want
+}
+
+func rowRange(rows int) []int {
+	out := make([]int, rows)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+// rewriteRetireFixtureRows writes rows in Update batches of 16.
+func rewriteRetireFixtureRows(collection *Collection, want map[string]string, rows []int, round int) error {
+	step := 16
+	if collection.options.MaxRetiredExtents < 1024 {
+		// A smaller table bounds the pages one batch may retire.
+		step = 4
+	}
+	if collection.options.OpaqueValues {
+		// An opaque value is one page image, so a batch of them is a batch of
+		// that many maximum-size pages.
+		step = 1
+	}
+	for start := 0; start < len(rows); start += step {
+		if err := collection.Update(func(batch *WriteBatch) error {
+			for _, i := range rows[start:min(start+step, len(rows))] {
+				key, value := fmt.Sprintf("k%05d", i), retireFixtureDoc(round, i)
+				if err := batch.Put([]byte(key), []byte(value)); err != nil {
+					return err
+				}
+				want[key] = value
+			}
+			return nil
+		}); err != nil {
+			return fmt.Errorf("update rows from %d: %w", start, err)
+		}
+	}
+	return nil
+}
+
+func openRetireFixture(t testing.TB, path string, options Options) (*os.File, *Collection) {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	collection, err := Open(file, options)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	return file, collection
+}
+
+func cloneRows(rows map[string]string) map[string]string {
+	out := make(map[string]string, len(rows))
+	for key, value := range rows {
+		out[key] = value
+	}
+	return out
+}
+
+// checkCompactedCollection checks that the migration is gone, rows equal
+// want, a second compaction succeeds, and the closed file verifies clean: no
+// reachable overlap, no free extent over a live page, every byte accounted
+// for, and on an indexed store the exact-index cross-check ran.
+func checkCompactedCollection(
+	t *testing.T, label string, collection *Collection, file *os.File, want map[string]string,
+) {
+	t.Helper()
+	if state := collection.state.Load(); state.root.MigrationManifestOffset != 0 {
+		t.Fatalf("%s: migration manifest still installed", label)
+	}
+	if got := snapshotCollectionContent(t, collection); !mapsEqual(got, want) {
+		t.Fatalf("%s: rows differ (got %d want %d)", label, len(got), len(want))
+	}
+	if _, err := collection.CompactOnline(); err != nil {
+		t.Fatalf("%s: second compaction: %v", label, err)
+	}
+	if got := snapshotCollectionContent(t, collection); !mapsEqual(got, want) {
+		t.Fatalf("%s: rows differ after second compaction", label)
+	}
+	indexed := len(collection.options.indexes) != 0
+	if err := collection.Close(); err != nil {
+		t.Fatalf("%s: close: %v", label, err)
+	}
+	report, err := Verify(file)
+	if err != nil || !report.OK() {
+		t.Fatalf("%s: verify: err=%v findings=%+v", label, err, report.Findings)
+	}
+	if indexed && report.IndexCheck != "checked" {
+		t.Fatalf("%s: exact-index cross-check %q", label, report.IndexCheck)
+	}
+}
+
+// installThenRetire installs a compaction and drives its retirement one
+// publication at a time, calling between after each batch. It returns the
+// number of batches.
+func installThenRetire(t *testing.T, collection *Collection, between func(step int) error) int {
+	t.Helper()
+	useSmallRetirementBatches(t)
+	if _, err := collection.compactOnlineAttempt(); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	batches := 0
+	for step := 1; ; step++ {
+		kind, _, err := collection.stepOnlineMigrationRetirement()
+		if err != nil {
+			t.Fatalf("retirement step %d: %v", step, err)
+		}
+		if kind == onlineRetirementCleared {
+			return batches
+		}
+		if kind == onlineRetirementBatch {
+			batches++
+		}
+		if between != nil {
+			if err := between(step); err != nil {
+				t.Fatalf("between steps: %v", err)
+			}
+		}
+		if step > 10000 {
+			t.Fatalf("retirement does not terminate: step %v, pending %+v, reusable %d of %d",
+				kind, collection.reclaimer.Stats(), len(collection.reusable), collection.freeSetLimit)
+		}
+	}
+}
+
+// TestCompactOnlineRetiresLargeSourceAcrossManyBatches is reproducer R1: a
+// 9000-row source whose retirement needs many batches. Retirement used to
+// re-walk the source graph from its root after the first batch had freed and
+// hole-punched the root and interior pages.
+func TestCompactOnlineRetiresLargeSourceAcrossManyBatches(t *testing.T) {
+	if testing.Short() {
+		t.Skip("9000-row fixture")
+	}
+	fixture := retireFixture{rows: 9000, durability: DurabilitySync}
+	path := filepath.Join(t.TempDir(), "r1.vibe")
+	want := fixture.write(t, path)
+	file, collection := openRetireFixture(t, path, fixture.options())
+	if _, err := collection.CompactOnline(); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	checkCompactedCollection(t, "r1", collection, file, want)
+}
+
+// TestCompactOnlineRetirementSurvivesWritesBetweenSteps is reproducer R2:
+// ordinary writes between retirement steps reuse extents the retirement has
+// already freed; a later step must not read them as source pages.
+func TestCompactOnlineRetirementSurvivesWritesBetweenSteps(t *testing.T) {
+	fixture := retireFixture{rows: 1200, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024}
+	path := filepath.Join(t.TempDir(), "r2.vibe")
+	want := fixture.write(t, path)
+	file, collection := openRetireFixture(t, path, fixture.options())
+	random := rand.New(rand.NewPCG(2, 2))
+	batches := installThenRetire(t, collection, func(step int) error {
+		return rewriteRetireFixtureRows(collection, want, random.Perm(fixture.rows)[:400], 10+step)
+	})
+	if batches < 3 {
+		t.Fatalf("retirement took %d batches; the fixture must need at least three", batches)
+	}
+	checkCompactedCollection(t, "r2", collection, file, want)
+}
+
+// TestCompactOnlineRetirementCrashThenRewriteResumes is reproducer R3: a
+// crash right after a retirement root, before the manifest records that
+// batch, then ordinary writes that reuse free space, then a resumed
+// compaction.
+func TestCompactOnlineRetirementCrashThenRewriteResumes(t *testing.T) {
+	useSmallRetirementBatches(t)
+	fixture := retireFixture{rows: 1200, churnRounds: 2, durability: DurabilitySync}
+	path := filepath.Join(t.TempDir(), "r3.vibe")
+	want := fixture.write(t, path)
+	image := captureJournalImage(t, path)
+	_, commits, faulted := onlineRetireCrashPass(t, image, fixture.options(), storeio.FaultPlan{Phase: storeio.FaultNone})
+	if faulted || commits == 0 {
+		t.Fatalf("probe: commits=%d faulted=%v", commits, faulted)
+	}
+	// The last commits of the probe are retirement roots.
+	for commit := max(0, commits-6); commit < commits; commit++ {
+		label := fmt.Sprintf("commit%d/after-root", commit)
+		crashed, _, fired := onlineRetireCrashPass(t, image, fixture.options(), storeio.FaultPlan{
+			Commit: commit, Phase: storeio.FaultAfterRootWrite,
+		})
+		if !fired {
+			t.Fatalf("%s: crash never fired", label)
+		}
+		resumeAfterRetirementCrash(t, label, crashed, fixture, want, rowRange(fixture.rows))
+	}
+}
+
+// onlineRetireCrashPass compacts a copy of image with plan installed on its
+// committer device and returns the store and journal the crash left.
+func onlineRetireCrashPass(
+	t *testing.T, image journalCrashImage, options Options, plan storeio.FaultPlan,
+) (journalCrashImage, int, bool) {
+	t.Helper()
+	fc := &faultController{plan: plan}
+	prev := storeCommitterFactory
+	storeCommitterFactory = fc.factory()
+	defer func() { storeCommitterFactory = prev }()
+	path := writeStoreJournal(t, t.TempDir(), image.store, image.journal)
+	file, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	collection, err := Open(file, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = collection.CompactOnline()
+	_ = collection.Close()
+	if fc.device == nil {
+		t.Fatal("fault device was not installed by the committer factory")
+	}
+	return captureJournalImage(t, path), fc.device.Commits(), fc.device.Faulted()
+}
+
+// resumeAfterRetirementCrash reopens one crash image, rewrites rows so
+// checkpoints draw on the free list the crash left, resumes the compaction,
+// and checks the result.
+func resumeAfterRetirementCrash(
+	t *testing.T, label string, crashed journalCrashImage, fixture retireFixture,
+	want map[string]string, rewrite []int,
+) {
+	t.Helper()
+	path := writeStoreJournal(t, t.TempDir(), crashed.store, crashed.journal)
+	file, reopened := openRetireFixture(t, path, fixture.options())
+	expected := cloneRows(want)
+	if err := rewriteRetireFixtureRows(reopened, expected, rewrite, 1000); err != nil {
+		t.Fatalf("%s: %v", label, err)
+	}
+	if _, err := reopened.CompactOnline(); err != nil {
+		t.Fatalf("%s: resumed compaction: %v", label, err)
+	}
+	checkCompactedCollection(t, label, reopened, file, expected)
+}
+
+// TestCompactOnlineRetiresPrimaryAcrossBatches retires a churned store whose
+// list needs at least three batches, on both durability lanes, with and
+// without exact indexes and hole punching, and with ordinary writes between
+// the steps.
+func TestCompactOnlineRetiresPrimaryAcrossBatches(t *testing.T) {
+	for _, fixture := range []retireFixture{
+		{rows: 1200, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024},
+		{rows: 1200, churnRounds: 2, durability: DurabilityBufferedVisible, maxRetired: 1024, indexed: true},
+	} {
+		for _, punch := range []bool{true, false} {
+			for _, interleave := range []bool{false, true} {
+				label := fmt.Sprintf("%v/punch%v/interleave%v", fixture, punch, interleave)
+				t.Run(label, func(t *testing.T) {
+					if testing.Short() && (punch == interleave) {
+						t.Skip("short: the mixed cases cover the matrix")
+					}
+					path := filepath.Join(t.TempDir(), "batches.vibe")
+					want := fixture.write(t, path)
+					file, collection := openRetireFixture(t, path, fixture.options())
+					collection.holePunchDisabled = !punch
+					random := rand.New(rand.NewPCG(3, uint64(fixture.rows)))
+					var between func(int) error
+					if interleave {
+						between = func(step int) error {
+							return rewriteRetireFixtureRows(collection, want, random.Perm(fixture.rows)[:200], 100+step)
+						}
+					}
+					if batches := installThenRetire(t, collection, between); batches < 3 {
+						t.Fatalf("retirement took %d batches; want at least three", batches)
+					}
+					checkCompactedCollection(t, label, collection, file, want)
+				})
+			}
+		}
+	}
+}
+
+// TestCompactOnlineRetirementCrashAtEveryCommit crashes a multi-batch
+// compaction at every device commit of the build, install, and retirement,
+// reopens, writes, and resumes.
+func TestCompactOnlineRetirementCrashAtEveryCommit(t *testing.T) {
+	useSmallRetirementBatches(t)
+	type lane struct {
+		fixture retireFixture
+		phases  []storeio.FaultPhase
+	}
+	lanes := []lane{{
+		fixture: retireFixture{rows: 1200, churnRounds: 2, durability: DurabilitySync},
+		phases:  []storeio.FaultPhase{storeio.FaultAfterRootWrite},
+	}}
+	if !testing.Short() {
+		lanes[0].phases = []storeio.FaultPhase{
+			storeio.FaultAfterBarrier, storeio.FaultTornRoot,
+			storeio.FaultAfterRootWrite, storeio.FaultENOSPCRoot,
+		}
+		lanes = append(lanes, lane{
+			fixture: retireFixture{rows: 1200, churnRounds: 2, durability: DurabilityBufferedVisible, indexed: true},
+			phases:  []storeio.FaultPhase{storeio.FaultAfterRootWrite, storeio.FaultTornRoot},
+		})
+	}
+	for _, lane := range lanes {
+		t.Run(lane.fixture.String(), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "crash.vibe")
+			want := lane.fixture.write(t, path)
+			image := captureJournalImage(t, path)
+			_, commits, faulted := onlineRetireCrashPass(t, image, lane.fixture.options(), storeio.FaultPlan{Phase: storeio.FaultNone})
+			if faulted || commits == 0 {
+				t.Fatalf("probe: commits=%d faulted=%v", commits, faulted)
+			}
+			rewrite := rowRange(lane.fixture.rows)[:300]
+			for _, phase := range lane.phases {
+				for commit := range commits {
+					label := fmt.Sprintf("commit%d/phase%d", commit, phase)
+					crashed, _, fired := onlineRetireCrashPass(t, image, lane.fixture.options(), storeio.FaultPlan{
+						Commit: commit, Phase: phase,
+					})
+					if !fired {
+						t.Fatalf("%s: fault never fired", label)
+					}
+					resumeAfterRetirementCrash(t, label, crashed, lane.fixture, want, rewrite)
+				}
+			}
+		})
+	}
+}
+
+// TestCompactOnlineRetirementFitsSmallRetiredExtentTables completes on
+// stores far larger than the pending retired-extent table.
+func TestCompactOnlineRetirementFitsSmallRetiredExtentTables(t *testing.T) {
+	for _, rows := range []int{2600, 6000, 9000} {
+		for _, maxRetired := range []int{1024, 2048} {
+			fixture := retireFixture{rows: rows, durability: DurabilitySync, maxRetired: maxRetired}
+			t.Run(fixture.String(), func(t *testing.T) {
+				if testing.Short() && rows > 2600 {
+					t.Skip("large fixture")
+				}
+				path := filepath.Join(t.TempDir(), "capacity.vibe")
+				want := fixture.write(t, path)
+				file, collection := openRetireFixture(t, path, fixture.options())
+				if _, err := collection.CompactOnline(); err != nil {
+					t.Fatalf("compact: %v", err)
+				}
+				checkCompactedCollection(t, fixture.String(), collection, file, want)
+			})
+		}
+	}
+}
+
+// useSmallRetirementBatches caps retirement batches at 64 list entries for
+// the rest of the test, so the churned fixtures need several batches.
+func useSmallRetirementBatches(t *testing.T) {
+	t.Helper()
+	onlineRetirementBatchCap = 64
+	t.Cleanup(func() { onlineRetirementBatchCap = 0 })
+}
+
+// retireIntentFixture installs a multi-batch compaction and returns the open
+// collection, its file path, and the rows.
+func retireIntentFixture(t *testing.T) (retireFixture, string, *os.File, *Collection, map[string]string) {
+	t.Helper()
+	useSmallRetirementBatches(t)
+	fixture := retireFixture{rows: 1200, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024}
+	path := filepath.Join(t.TempDir(), "intent.vibe")
+	want := fixture.write(t, path)
+	file, collection := openRetireFixture(t, path, fixture.options())
+	if _, err := collection.compactOnlineAttempt(); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if _, _, err := collection.stepOnlineMigrationRetirement(); err != nil {
+		t.Fatalf("first batch: %v", err)
+	}
+	return fixture, path, file, collection, want
+}
+
+// reopenAndFinish reopens path, which must resolve any retirement intent at
+// open, finishes the compaction, and checks the store.
+func reopenAndFinish(t *testing.T, label, path string, fixture retireFixture, want map[string]string) {
+	t.Helper()
+	file, reopened := openRetireFixture(t, path, fixture.options())
+	if state := reopened.state.Load(); state.root.MigrationManifestOffset != 0 {
+		if m := onlineMigrationManifestForTest(t, reopened); m.RetirementIntentGeneration != 0 {
+			t.Fatalf("%s: open left the retirement intent unresolved", label)
+		}
+	}
+	if _, err := reopened.CompactOnline(); err != nil {
+		t.Fatalf("%s: resumed compaction: %v", label, err)
+	}
+	checkCompactedCollection(t, label, reopened, file, want)
+}
+
+// TestCompactOnlineRetirementIntentFailures fails a retirement publication
+// after its intent is durable, instead of its root, and after its root before
+// the manifest adopts it. Each leaves the collection refusing every further
+// publication until a reopen resolves the intent against the root it selects.
+func TestCompactOnlineRetirementIntentFailures(t *testing.T) {
+	for _, point := range []string{"record", "publish", "adopt"} {
+		t.Run(point, func(t *testing.T) {
+			fixture, path, _, collection, want := retireIntentFixture(t)
+			injected := errors.New("injected retirement fault")
+			onlineRetirementFaultHook = func(at string) error {
+				if at == point {
+					return injected
+				}
+				return nil
+			}
+			_, _, err := collection.stepOnlineMigrationRetirement()
+			onlineRetirementFaultHook = nil
+			if !errors.Is(err, injected) {
+				t.Fatalf("step error = %v", err)
+			}
+			if collection.PersistenceError() == nil {
+				t.Fatal("a failed retirement publication must leave a sticky failure")
+			}
+			generation := collection.state.Load().root.Generation
+			if _, err := collection.CompactOnline(); err == nil {
+				t.Fatal("CompactOnline published after a sticky failure")
+			}
+			if _, err := collection.Put([]byte("k00001"), []byte(retireFixtureDoc(9, 1))); err == nil {
+				t.Fatal("a write published after a sticky failure")
+			}
+			_ = collection.Close()
+			if after := collection.state.Load().root.Generation; after != generation {
+				t.Fatalf("root advanced from %d to %d after the failure", generation, after)
+			}
+			reopenAndFinish(t, point, path, fixture, want)
+		})
+	}
+}
+
+// TestCompactOnlineRetirementTornManifestSlot tears the newest manifest slot:
+// once while it holds a just-recorded intent whose root never published, and
+// once while it holds the advance that adopted a durable batch. Reopen falls
+// back to the older slot and resolves it either way.
+func TestCompactOnlineRetirementTornManifestSlot(t *testing.T) {
+	for _, point := range []string{"publish", "adopted"} {
+		t.Run(point, func(t *testing.T) {
+			fixture, path, _, collection, want := retireIntentFixture(t)
+			if point == "publish" {
+				onlineRetirementFaultHook = func(at string) error {
+					if at == "publish" {
+						return errors.New("crash before the root")
+					}
+					return nil
+				}
+			}
+			_, _, _ = collection.stepOnlineMigrationRetirement()
+			onlineRetirementFaultHook = nil
+			// Crash here: capture the image before anything else can publish,
+			// then tear the newest manifest slot in it.
+			offset := collection.state.Load().root.MigrationManifestOffset
+			manifest := onlineMigrationManifestForTest(t, collection)
+			image := captureJournalImage(t, path)
+			_ = collection.Close()
+			slot := int(offset) + int(manifest.ManifestSequence&1)*storeio.GenerationMigrationManifestBytes
+			clear(image.store[slot+1024 : slot+1536])
+			crashed := writeStoreJournal(t, t.TempDir(), image.store, image.journal)
+			reopenAndFinish(t, point, crashed, fixture, want)
+		})
+	}
+}
+
+// TestCompactOnlineRetirementListNeverNamesTargetPages fills the source with
+// values that carry valid-looking staging page headers and checks, at the
+// install, that no list entry overlaps a page the installed root reaches.
+// Retirement frees only list entries, so a page of the target is never freed
+// however its bytes look.
+func TestCompactOnlineRetirementListNeverNamesTargetPages(t *testing.T) {
+	fixture := retireFixture{rows: 120, durability: DurabilitySync, opaque: true}
+	path := filepath.Join(t.TempDir(), "fabricated.vibe")
+	want := fixture.write(t, path)
+	file, collection := openRetireFixture(t, path, fixture.options())
+	// Opaque values made of sealed padding pages, one per quantum, for the
+	// generations the coming migration can target.
+	generation := collection.state.Load().root.Generation
+	value := make([]byte, 0, 8*4096)
+	for target := generation; target < generation+8; target++ {
+		page := make([]byte, 4096)
+		if _, err := storeio.InitPage(page, storeio.PageHeader{
+			StoreID: collection.storeID, Generation: target, LogicalID: 1,
+			PageSize: 4096, Kind: storeio.PageMigrationPadding,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := storeio.SealPage(page); err != nil {
+			t.Fatal(err)
+		}
+		value = append(value, page...)
+	}
+	if len(value) > collection.options.MaxDocumentBytes {
+		t.Fatalf("fabricated value of %d bytes exceeds MaxDocumentBytes %d", len(value), collection.options.MaxDocumentBytes)
+	}
+	for i := range 8 {
+		key := fmt.Sprintf("fabricated%02d", i)
+		if _, err := collection.Put([]byte(key), value); err != nil {
+			t.Fatal(err)
+		}
+		want[key] = string(value)
+	}
+	if _, err := collection.compactOnlineAttempt(); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	manifest := onlineMigrationManifestForTest(t, collection)
+	var listed []storeio.FreeExtent
+	if err := storeio.VisitGenerationMigrationRetirementList(
+		file, manifest, manifest.RetirementCursor, make([]byte, collection.options.PageSize),
+		func(extent storeio.FreeExtent) error { listed = append(listed, extent); return nil },
+	); err != nil {
+		t.Fatal(err)
+	}
+	if uint64(len(listed)) != manifest.RetirementList.Entries {
+		t.Fatalf("list holds %d entries, manifest says %d", len(listed), manifest.RetirementList.Entries)
+	}
+	reachable := reachableExtentsForTest(t, collection)
+	for _, extent := range listed {
+		for _, page := range reachable {
+			if extent.Offset < page.Offset+page.Length && page.Offset < extent.Offset+extent.Length {
+				t.Fatalf("list entry [%d,+%d) overlaps a reachable target page at %d",
+					extent.Offset, extent.Length, page.Offset)
+			}
+		}
+	}
+	if err := collection.retirePublishedOnlineMigration(); err != nil {
+		t.Fatal(err)
+	}
+	checkCompactedCollection(t, "fabricated", collection, file, want)
+}
+
+// reachableExtentsForTest walks the collection's current primary graph and
+// exact index.
+func reachableExtentsForTest(t *testing.T, collection *Collection) []storeio.FreeExtent {
+	t.Helper()
+	state := collection.state.Load()
+	var out []storeio.FreeExtent
+	visit := func(ref storeio.PageRef) error {
+		out = append(out, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+		return nil
+	}
+	if err := storeio.VisitPrimaryGraphRefs(collection.cache, state.root.PrimaryRoot, storeio.GlobalTabletCatalogBounds{
+		StoreID: collection.storeID, SelectedRootGeneration: state.root.Generation,
+		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
+	}, visit); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func onlineMigrationManifestForTest(t testing.TB, c *Collection) storeio.GenerationMigrationManifest {
+	t.Helper()
+	state := c.state.Load()
+	if state.root.MigrationManifestOffset == 0 {
+		t.Fatal("no migration manifest installed")
+	}
+	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(c.file, int64(state.root.MigrationManifestOffset))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := manifestStore.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manifest
+}
