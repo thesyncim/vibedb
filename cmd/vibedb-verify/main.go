@@ -118,6 +118,12 @@ func runVerifyStore(path string) int {
 	for _, kind := range kinds {
 		fmt.Printf("pages kind=%s count=%d\n", kind, report.PageCounts[kind])
 	}
+	if report.IndexCheck != "" {
+		fmt.Printf(
+			"index check=%q row_terms=%d postings=%d\n",
+			report.IndexCheck, report.IndexRowTerms, report.IndexPostings,
+		)
+	}
 	fmt.Printf(
 		"summary root_slot=%d generation=%d file_end=%d documents=%d free_extents=%d findings=%d\n",
 		report.RootSlot, report.Generation, report.FileEnd,

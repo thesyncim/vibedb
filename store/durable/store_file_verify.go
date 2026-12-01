@@ -50,7 +50,15 @@ type VerifyReport struct {
 	FreeExtents int
 	// PageCounts records how many pages of each kind the walk validated.
 	PageCounts map[string]int
-	Findings   []VerifyFinding
+	// IndexCheck states whether the exact-index posting cross-check ran:
+	// "checked", "skipped: <reason>", or empty for a store with no exact index.
+	IndexCheck string
+	// IndexRowTerms counts the (row, index) terms the primary rows imply, and
+	// IndexPostings the live posting bits the exact indexes hold. On a clean
+	// checked store the two are equal.
+	IndexRowTerms int64
+	IndexPostings int64
+	Findings      []VerifyFinding
 }
 
 // OK reports whether the walk found no violations.
@@ -66,6 +74,12 @@ func (r VerifyReport) OK() bool { return len(r.Findings) == 0 }
 // traversal (which is exactly the fences-ordered / keys-within-fences invariant
 // for an ordered graph); that no two reachable pages alias one extent; and that
 // no durable free extent overlaps a reachable page.
+//
+// For an indexed store it also proves that every physical exact index holds
+// exactly the postings its primary rows imply (store_file_verify_index.go):
+// term leaves are admitted against the live slot map derived from the rows, as
+// Open admits them, and a per-bucket posting digest names every missing, stale,
+// or dead-slot posting and, for a unique index, every duplicated term.
 //
 // A structural error walking the file (an unreadable superblock, an
 // unselectable root) is reported as a finding, not returned as err; err is
@@ -136,13 +150,41 @@ func Verify(file *os.File) (VerifyReport, error) {
 	}
 
 	w.walkStateRefs()
+	if root.ExactIndexRoot != (storeio.PageRef{}) {
+		w.idx = newVerifyIndexCheck(w)
+	} else if root.IndexCount != 0 {
+		w.fail("index-root", 0, 0,
+			"root records %d physical exact indexes but no exact-index root",
+			root.IndexCount)
+	}
 	if root.PrimaryRoot == (storeio.PageRef{}) {
 		w.fail("root", 0, 0, "collection has no ordered-primary root")
 	} else {
+		before, emitted := len(report.Findings), 0
+		if w.idx != nil {
+			emitted = w.idx.emitted
+		}
 		w.walkPrimary()
+		if w.idx != nil && !w.idx.disabled &&
+			len(report.Findings)-before != w.idx.emitted-emitted {
+			// A primary page that failed to open leaves its rows out of the live
+			// map; every posting into it would read as dead.
+			w.idx.disabled = true
+			w.idx.skipped = "primary graph findings"
+		}
 	}
 	if root.ExactIndexRoot != (storeio.PageRef{}) {
 		w.walkExactIndexes()
+	}
+	if w.idx != nil {
+		w.idx.finish(w)
+		if w.idx.disabled {
+			report.IndexCheck = "skipped: " + w.idx.skipped
+		} else {
+			report.IndexCheck = "checked"
+		}
+	} else if root.ExactIndexRoot != (storeio.PageRef{}) {
+		report.IndexCheck = "skipped: no exact-index catalog"
 	}
 	w.checkReachableOverlap()
 	w.walkFreeSet(&inline.FreeDelta)
@@ -166,6 +208,13 @@ type verifyWalker struct {
 
 	exactSeen        map[storeio.PageRef]struct{}
 	exactPackDecoder storeio.PrimaryExactPackDecoder
+	exactBounds      storeio.PrimaryExactIndexBounds
+
+	// idx is the exact-index posting cross-check, nil for an unindexed store.
+	idx *verifyIndexCheck
+	// quiet suppresses findings, extent records, and page counts while the
+	// cross-check re-walks an already validated index to name postings.
+	quiet bool
 }
 
 type reachExtent struct {
@@ -178,21 +227,29 @@ type reachExtent struct {
 func (w *verifyWalker) fail(
 	kind string, offset, logical uint64, format string, args ...any,
 ) {
+	if w.quiet {
+		return
+	}
 	w.report.Findings = append(w.report.Findings, VerifyFinding{
 		Kind: kind, Offset: offset, LogicalID: logical,
 		Detail: fmt.Sprintf(format, args...),
 	})
 }
 
-func (w *verifyWalker) count(kind string) { w.report.PageCounts[kind]++ }
+func (w *verifyWalker) count(kind string) {
+	if !w.quiet {
+		w.report.PageCounts[kind]++
+	}
+}
 
 // walkExactIndexes proves the ordered-primary exact-index subtree: the
 // PagePrimaryExactRoot reference catalog opens and admits (which validates that
 // its leaf references are in-bounds, strictly ordered, and distinct from the
 // root), and every non-empty PagePrimaryExactLeaf envelope opens with a matching
 // identity. Each extent is recorded so the overlap check proves the posting
-// tiles never alias a live routing page. The term-codec's semantic admission
-// against the graph's live slot masks is proven by the online Open path.
+// tiles never alias a live routing page. When the cross-check runs, every term
+// leaf is admitted against the live slot masks derived from the walked rows, as
+// Open admits it, and its postings feed the cross-check.
 func (w *verifyWalker) walkExactIndexes() {
 	rootRef := w.root.ExactIndexRoot
 	bounds := storeio.PrimaryExactIndexBounds{
@@ -201,6 +258,7 @@ func (w *verifyWalker) walkExactIndexes() {
 		AllocationQuantum: w.pageSize, MaxPageSize: w.maxPageSize,
 		IndexCount: w.root.IndexCount,
 	}
+	w.exactBounds = bounds
 	w.record(rootRef, "primary-exact-root")
 	page, ok := w.openAndCheckIdentity(rootRef, "primary-exact-root")
 	if !ok {
@@ -231,6 +289,13 @@ func (w *verifyWalker) walkExactIndexes() {
 		if entry.LeafCount == 0 {
 			continue
 		}
+		var idxState *verifyIndexState
+		findingsBefore, emittedBefore := len(w.report.Findings), 0
+		if w.idx != nil && indexID < len(w.idx.state) {
+			idxState = &w.idx.state[indexID]
+			idxState.catalog, idxState.leafCount = entry.Catalog, entry.LeafCount
+			emittedBefore = w.idx.emitted
+		}
 		state := verifyExactCatalogState{indexID: uint32(indexID)}
 		w.walkExactCatalogPage(entry.Catalog, bounds, true, &state)
 		if state.leaves != entry.LeafCount {
@@ -238,6 +303,21 @@ func (w *verifyWalker) walkExactIndexes() {
 				"index %d catalog leaves=%d want=%d",
 				indexID, state.leaves, entry.LeafCount)
 		}
+		if idxState != nil {
+			w.idx.finishUniqueTerm(w, indexID)
+			structural := len(w.report.Findings) - findingsBefore -
+				(w.idx.emitted - emittedBefore)
+			if structural != 0 {
+				idxState.broken = true
+			}
+		}
+	}
+	if w.idx != nil && uint32(view.Len()) != uint32(len(w.idx.state)) {
+		w.fail("primary-exact-root", rootRef.Offset, rootRef.LogicalID,
+			"exact root names %d indexes, catalog defines %d",
+			view.Len(), len(w.idx.state))
+		w.idx.disabled = true
+		w.idx.skipped = "exact root and catalog disagree"
 	}
 }
 
@@ -291,7 +371,7 @@ func (w *verifyWalker) walkExactCatalogPage(
 		if entry.Leaf.Kind == storeio.PagePrimaryExactPack {
 			kind = "primary-exact-pack"
 		}
-		if _, seen := w.exactSeen[entry.Leaf]; !seen {
+		if _, seen := w.exactSeen[entry.Leaf]; !seen && !w.quiet {
 			if w.exactSeen == nil {
 				w.exactSeen = make(map[storeio.PageRef]struct{})
 			}
@@ -342,16 +422,22 @@ func (w *verifyWalker) walkExactCatalogPage(
 			}
 			payload = opened
 		}
-		var allLive [storeio.TermPostingTileChunks]uint64
-		for i := range allLive {
-			allLive[i] = ^uint64(0)
+		var view storeio.IndexTermLeafView
+		var liveErr error
+		if w.idx != nil && !w.idx.disabled {
+			view, liveErr, err = w.idx.openLeaf(payload, w.storeID)
+		} else {
+			var allLive [storeio.TermPostingTileChunks]uint64
+			for i := range allLive {
+				allLive[i] = ^uint64(0)
+			}
+			view, err = storeio.OpenIndexTermLeaf(
+				payload, w.storeID,
+				func(uint32) *[storeio.TermPostingTileChunks]uint64 {
+					return &allLive
+				},
+			)
 		}
-		view, err := storeio.OpenIndexTermLeaf(
-			payload, w.storeID,
-			func(uint32) *[storeio.TermPostingTileChunks]uint64 {
-				return &allLive
-			},
-		)
 		if err != nil {
 			w.fail("primary-exact-leaf", entry.Leaf.Offset,
 				entry.Leaf.LogicalID, "term codec: %v", err)
@@ -406,6 +492,12 @@ func (w *verifyWalker) walkExactCatalogPage(
 		state.previousTile = firstTile
 		state.leaves++
 		w.count("primary-exact-leaf")
+		if w.idx != nil && !w.idx.disabled &&
+			int(state.indexID) < len(w.idx.state) {
+			w.idx.visitLeafPostings(
+				w, int(state.indexID), entry.Leaf, view, liveErr,
+			)
+		}
 		return nil
 	}); err != nil {
 		w.fail("primary-exact-catalog", ref.Offset, ref.LogicalID,
@@ -417,7 +509,7 @@ func (w *verifyWalker) record(ref storeio.PageRef, kind string) {
 	// Record the extent claimed by the routing reference regardless of whether
 	// the page itself later opens, so a corrupt page that is nonetheless referenced
 	// still participates in aliasing and free-overlap detection.
-	if uint64(ref.Length) == 0 ||
+	if w.quiet || uint64(ref.Length) == 0 ||
 		ref.Offset+uint64(ref.Length) < ref.Offset ||
 		ref.Offset+uint64(ref.Length) > w.fileEnd {
 		return
@@ -771,6 +863,9 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 			}
 			w.checkLeafOrder(route, key)
 		}
+		if w.idx != nil {
+			w.idx.observeLeaf(w, route, &stripe)
+		}
 	case storeio.CommonPrimaryLeafColumnar:
 		colLeaf, err := storeio.OpenColumnarPrimaryLeaf(
 			page, w.storeID, route.Bucket, route.Ref,
@@ -782,6 +877,15 @@ func (w *verifyWalker) walkLeaf(route storeio.SegmentedTabletRouterRoute) {
 			return
 		}
 		w.count("primary-leaf")
+		if w.idx != nil && !w.idx.disabled {
+			// derivePrimaryLiveFromRouter refuses a columnar leaf, so an
+			// indexed store holding one does not open.
+			w.fail("index-rows", route.Ref.Offset, route.Ref.LogicalID,
+				"columnar leaf of bucket %d in an exact-indexed store", route.Bucket)
+			w.idx.emitted++
+			w.idx.disabled = true
+			w.idx.skipped = "columnar leaf"
+		}
 		var keyScratch [storeio.CommonPrimaryLeafMaxKeyBytes]byte
 		for rank := 0; rank < colLeaf.Len(); rank++ {
 			key, ok := colLeaf.AppendKey(keyScratch[:0], rank)

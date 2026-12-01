@@ -1261,33 +1261,13 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 		compiledSkipIndexes[i] = pointer
 	}
 	o.SkipIndexes = slices.Clone(canonical.SkipPaths)
-	physicalDefinitions := pageCatalog.PhysicalIndexes()
-	if len(physicalDefinitions) > fileStoreMaxPhysicalIndexes {
-		return normalizedFileStoreOptions{}, fmt.Errorf(
-			"%w: collection supports at most %d distinct physical index definitions",
-			store.ErrIndexDefinition, fileStoreMaxPhysicalIndexes,
-		)
-	}
-	compiled := make([]*store.ExactIndex, len(physicalDefinitions))
-	for physicalID, paths := range physicalDefinitions {
-		name := ""
-		for _, alias := range canonical.Indexes {
-			if slices.Equal(alias.Paths, paths) {
-				name = alias.Name
-				break
-			}
-		}
-		exact, compileErr := store.CompileExactIndex(store.IndexDefinition{
-			Name: name, Paths: paths,
-		})
-		if compileErr != nil {
-			return normalizedFileStoreOptions{}, compileErr
-		}
-		compiled[physicalID] = exact
+	compiled, aliasIDs, compileErr := compilePageCatalogExactIndexes(pageCatalog)
+	if compileErr != nil {
+		return normalizedFileStoreOptions{}, compileErr
 	}
 	definitions := make([]store.IndexDefinition, len(canonical.Indexes))
 	indexNameIDs := make(map[string]uint32, len(canonical.Indexes))
-	uniqueIndexIDs := make([]uint32, 0, len(physicalDefinitions))
+	uniqueIndexIDs := make([]uint32, 0, len(compiled))
 	var uniqueIndexSeen [fileStoreMaxPhysicalIndexes]bool
 	catalogHash := uint64(14695981039346656037)
 	for i, alias := range canonical.Indexes {
@@ -1295,19 +1275,7 @@ func (o Options) normalized() (normalizedFileStoreOptions, error) {
 			Name: alias.Name, Paths: slices.Clone(alias.Paths),
 			Unique: alias.Unique,
 		}
-		physicalID := -1
-		for candidateID, paths := range physicalDefinitions {
-			if slices.Equal(paths, alias.Paths) {
-				physicalID = candidateID
-				break
-			}
-		}
-		if physicalID < 0 {
-			return normalizedFileStoreOptions{}, fmt.Errorf(
-				"%w: missing canonical physical definition",
-				store.ErrIndexDefinition,
-			)
-		}
+		physicalID := aliasIDs[i]
 		indexNameIDs[alias.Name] = uint32(physicalID)
 		if alias.Unique && !uniqueIndexSeen[physicalID] {
 			uniqueIndexSeen[physicalID] = true
@@ -1749,6 +1717,59 @@ func initialCollectionPhysicalFileEnd(
 		result += uint64(o.PageSize) // empty exact-index root
 	}
 	return result, nil
+}
+
+// compilePageCatalogExactIndexes compiles a canonical catalog's physical exact
+// indexes in durable-ID order and maps each logical alias (in the catalog's
+// Definition().Indexes order) to its physical ID. Runtime index IDs come from
+// this order, never from caller alias order, so a zero-option reopen and the
+// offline verifier read postings under the IDs that wrote them.
+func compilePageCatalogExactIndexes(
+	pageCatalog *storeio.CanonicalPageCatalog,
+) ([]*store.ExactIndex, []int, error) {
+	canonical := pageCatalog.Definition()
+	physicalDefinitions := pageCatalog.PhysicalIndexes()
+	if len(physicalDefinitions) > fileStoreMaxPhysicalIndexes {
+		return nil, nil, fmt.Errorf(
+			"%w: collection supports at most %d distinct physical index definitions",
+			store.ErrIndexDefinition, fileStoreMaxPhysicalIndexes,
+		)
+	}
+	compiled := make([]*store.ExactIndex, len(physicalDefinitions))
+	for physicalID, paths := range physicalDefinitions {
+		name := ""
+		for _, alias := range canonical.Indexes {
+			if slices.Equal(alias.Paths, paths) {
+				name = alias.Name
+				break
+			}
+		}
+		exact, err := store.CompileExactIndex(store.IndexDefinition{
+			Name: name, Paths: paths,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		compiled[physicalID] = exact
+	}
+	aliasIDs := make([]int, len(canonical.Indexes))
+	for i, alias := range canonical.Indexes {
+		physicalID := -1
+		for candidateID, paths := range physicalDefinitions {
+			if slices.Equal(paths, alias.Paths) {
+				physicalID = candidateID
+				break
+			}
+		}
+		if physicalID < 0 {
+			return nil, nil, fmt.Errorf(
+				"%w: missing canonical physical definition",
+				store.ErrIndexDefinition,
+			)
+		}
+		aliasIDs[i] = physicalID
+	}
+	return compiled, aliasIDs, nil
 }
 
 // validateFilePageCatalogSchema preserves the public error category at the

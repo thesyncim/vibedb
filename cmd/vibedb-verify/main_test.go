@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -154,6 +155,43 @@ func TestVerifyHappyPath(t *testing.T) {
 	}
 	if want := fmt.Sprintf("documents=%d", documents); !strings.Contains(stdout, want) {
 		t.Fatalf("verify(clean) stdout = %q, want it to contain %q", stdout, want)
+	}
+}
+
+// TestVerifyIndexedStoreReportsIndexCheck proves verify cross-checks an
+// exact-indexed store's postings against its rows and prints the counters.
+func TestVerifyIndexedStoreReportsIndexCheck(t *testing.T) {
+	const documents = 300
+	path := filepath.Join(t.TempDir(), "indexed.vibe")
+	records := make([]durable.PrimaryBulkRecord, documents)
+	for i := range records {
+		records[i] = durable.PrimaryBulkRecord{
+			Key:   fmt.Sprintf("%08d", i),
+			Value: []byte(fmt.Sprintf(`{"tag":"t%d"}`, i%7)),
+		}
+	}
+	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := durable.CreateFromRecords(records, file, durable.Options{
+		Backend: durable.BackendPortable,
+		Indexes: []store.IndexDefinition{{Name: "tag", Paths: []string{"/tag"}}},
+	}); err != nil {
+		_ = file.Close()
+		t.Fatalf("CreateFromRecords: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := captureRun(t, "vibedb-verify", "verify", path)
+	if code != 0 {
+		t.Fatalf("verify(indexed) = %d, want 0; stderr=%q stdout=%q", code, stderr, stdout)
+	}
+	want := fmt.Sprintf(`index check="checked" row_terms=%d postings=%d`,
+		documents, documents)
+	if !strings.Contains(stdout, want) {
+		t.Fatalf("verify(indexed) stdout = %q, want it to contain %q", stdout, want)
 	}
 }
 

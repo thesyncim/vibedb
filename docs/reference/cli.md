@@ -163,7 +163,7 @@ the old CA and `SIGHUP`.
 ## `vibedb-verify` and Kubernetes helpers
 
 ```sh
-vibedb-verify verify  <store-file|database-dir>   # read-only structural / txn check
+vibedb-verify verify  <store-file|database-dir>   # read-only structural, exact-index posting, or txn check
 vibedb-verify salvage <store-file> <output-file>  # read-only partial inline salvage
 vibedb-verify repack  <store-file> <output-file>  # opens source read/write; use a copy!
 ```
