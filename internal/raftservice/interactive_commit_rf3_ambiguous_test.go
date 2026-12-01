@@ -177,3 +177,40 @@ func TestInteractiveCommitRF3AmbiguousCreateThenNextCommitOnTheLane(t *testing.T
 		})
 	}
 }
+
+// TestInteractiveCommitRF3SessionCleanupUnknownKeepsTheOutcome reports the
+// session Retire that cleans up after a wave as outcome unknown on every
+// attempt of one proposal, as a leader that steps down after committing it
+// does. The cleanup replays exactly; it must not turn a COMMIT whose waves
+// all settled into an unknown outcome.
+func TestInteractiveCommitRF3SessionCleanupUnknownKeepsTheOutcome(t *testing.T) {
+	ctx, a, b, _ := newInteractiveRF3Pair(t)
+	commit := func(id string, n int) error {
+		t.Helper()
+		tx := a.begin(t, ctx, driver.TxOptions{})
+		interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_a (id, n) VALUES ('%s', %d)`, id, n)
+		interactiveRF3Exec(t, ctx, tx, `INSERT INTO orders_b (id, n) VALUES ('%s', %d)`, id, n)
+		commitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return tx.Commit(commitCtx)
+	}
+	if err := commit("warm", 0); err != nil {
+		t.Fatal(err)
+	}
+	a.client.armUnknownSessionRetires(9)
+	if err := commit("cleanup", 1); err != nil {
+		t.Fatalf("COMMIT whose session cleanup met an unknown outcome: %v", err)
+	}
+	a.client.mu.Lock()
+	left := a.client.unknownSessionRetires
+	a.client.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d armed unknown session Retires were never met: the fault exercised nothing", left)
+	}
+	for _, table := range []string{"orders_a", "orders_b"} {
+		if value, found := a.committedValue(t, ctx, table, "cleanup"); !found || value != 1 {
+			t.Fatalf("%s/cleanup: found=%t n=%d", table, found, value)
+		}
+	}
+	b.requireNoOpenRequests(t, ctx)
+}

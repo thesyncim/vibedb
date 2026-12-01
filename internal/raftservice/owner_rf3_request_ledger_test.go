@@ -135,6 +135,10 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// releaseDeferredOnCreate sends a held Create just before the next,
 	// different Create proposal reaches the cluster.
 	releaseDeferredOnCreate bool
+	// unknownSessionRetires turns the settlement of that many session
+	// Retire proposals into an outcome-unknown reply after they apply, as
+	// a leader that steps down after committing the entry reports it.
+	unknownSessionRetires int
 	trace                   []multiGroupRequestLedgerRF3Trace
 	nativeTrace             [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
 	nativeNext              int
@@ -282,6 +286,24 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) holdCreate(
 	return client.releaseDeferredOnCreate, false
 }
 
+// armUnknownSessionRetires reports the next count applied session Retire
+// proposals as outcome unknown.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armUnknownSessionRetires(count int) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.unknownSessionRetires = count
+}
+
+func (client *multiGroupRequestLedgerRF3RoundTripper) takeUnknownSessionRetire() bool {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if client.unknownSessionRetires == 0 {
+		return false
+	}
+	client.unknownSessionRetires--
+	return true
+}
+
 func (client *multiGroupRequestLedgerRF3RoundTripper) armLostResponse(
 	operation requestledger.Operation,
 ) {
@@ -379,12 +401,13 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	}
 
 	var trace multiGroupRequestLedgerRF3Trace
-	ledgerProposal := false
+	ledgerProposal, sessionRetire := false, false
 	if request.Operation == shardservice.ReplicatedPropose {
 		outer, err := replication.OpenCommand(request.Command)
 		if err != nil {
 			return nil, err
 		}
+		sessionRetire = outer.Kind() == replication.CommandSessionRetire
 		if outer.Kind() == replication.CommandRequestLedger {
 			inner, openErr := outer.OpenRequestLedgerInto(nil)
 			if openErr != nil {
@@ -425,6 +448,12 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 		return nil, errors.Join(err, serverErr)
 	}
 
+	if sessionRetire && response != nil && response.Kind == shardservice.ReplicatedCompletion &&
+		client.takeUnknownSessionRetire() {
+		return &shardservice.ReplicatedResponse{
+			Kind: shardservice.ReplicatedOutcomeUnknown, HasState: response.HasState, State: response.State,
+		}, nil
+	}
 	hide := false
 	if ledgerProposal {
 		if response != nil && response.Kind == shardservice.ReplicatedCompletion {
