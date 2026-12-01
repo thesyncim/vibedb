@@ -103,9 +103,12 @@ func (action Action) ConfChange() pb.ConfChangeI {
 // the exact generation whose older holders have drained; it cannot be reused
 // across the pre-remove and post-remove catalog publications.
 type Observation struct {
-	Catalog        *gateway.Snapshot
-	Publication    raftmodel.Publication
-	LeaderStatus   raftmember.RuntimeStatus
+	Catalog      *gateway.Snapshot
+	Publication  raftmodel.Publication
+	LeaderStatus raftmember.RuntimeStatus
+	// LeaderState is the serving leader's applied state, where the ownership
+	// step is admitted. Its ActiveTransactionCount gates that step.
+	LeaderState    replicatedstate.State
 	TargetStatus   raftmember.RuntimeStatus
 	TargetState    replicatedstate.State
 	TargetProgress raftmodel.MemberProgress

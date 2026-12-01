@@ -221,6 +221,19 @@ type ControllerPass struct {
 	AbandonmentWitnessed uint32
 	AbandonmentDeleted   uint32
 	AbandonmentBytes     uint64
+	// Barriers counts, by reason, the moves this pass left waiting instead
+	// of acting; Waiting names each one.
+	Barriers [rebalance.BarrierReasonCount]uint32
+	Waiting  []MoveBarrier
+}
+
+// MoveBarrier is one move a pass left waiting: the action it would have
+// taken and why it did not.
+type MoveBarrier struct {
+	Operation [32]byte
+	Action    rebalance.ActionKind
+	Reason    rebalance.BarrierReason
+	Cause     error
 }
 
 // MoveControllerAttemptDiagnostic is the most recent durable move action
@@ -509,7 +522,22 @@ func (controller *Controller) RunPass(ctx context.Context) (result ControllerPas
 			continue
 		}
 		record := work[idx].record
-		if out.stepErr != nil {
+		if barrier, waiting := rebalance.MoveBarrier(out.stepErr); waiting {
+			// A barrier is a decision to wait, not a fault: it is counted
+			// by reason and named in the diagnostics, never joined into
+			// the pass error.
+			if barrier.Reason < rebalance.BarrierReasonCount {
+				pass.Barriers[barrier.Reason]++
+			}
+			pass.Waiting = append(pass.Waiting, MoveBarrier{
+				Operation: record.ID, Action: out.action.Kind, Reason: barrier.Reason, Cause: barrier.Cause,
+			})
+			if reported == nil {
+				reported = make(map[[32]byte]string)
+			}
+			reported[record.ID] = fmt.Sprintf("move operation=%x revision=%d waits at %s: %v",
+				record.ID, record.Revision, out.action.Kind, out.stepErr)
+		} else if out.stepErr != nil {
 			failures = errors.Join(failures, out.stepErr)
 			if reported == nil {
 				reported = make(map[[32]byte]string)

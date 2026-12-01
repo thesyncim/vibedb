@@ -90,7 +90,7 @@ func runReplicaMoveController(
 	for {
 		started := time.Now()
 		pass, err := controller.RunPass(ctx)
-		gatewayControllerMetricsFromContext(ctx).observeMove(pass, err, time.Since(started))
+		observeMovePass(ctx, pass, err, time.Since(started), logf)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			logf("gateway: replica move controller: %v", err)
 		} else if pass.Advanced != 0 || pass.Completed != 0 || pass.AbandonmentDeleted != 0 {

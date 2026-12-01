@@ -184,6 +184,15 @@ func ExecuteReplicatedMoveStep(
 			action.ReplicaSetVersion != cut.Publication.ReplicaSetVersion {
 		return Action{}, ErrReplicatedMove
 	}
+	if action.Kind == ActionAdvanceOwnership && cut.LeaderState.ActiveTransactionCount != 0 {
+		// The ownership transition is refused while any transaction is open
+		// on the group, at admission and again at apply. Wait, journaling
+		// nothing, until the transactions settle; the controller's caller
+		// demands a recovery pass for the requests that hold them.
+		return action, &BarrierError{Reason: BarrierSourceTransactionsActive, Cause: fmt.Errorf(
+			"source holds %d active transaction(s) at applied %d",
+			cut.LeaderState.ActiveTransactionCount, cut.LeaderState.Applied)}
+	}
 	if record.CatalogGeneration < plan.CatalogGeneration() || record.CatalogGeneration > cut.Catalog.Generation() {
 		return Action{}, fmt.Errorf("%w: journal catalog head %d is outside source %d and current %d", ErrReplicatedMove, record.CatalogGeneration, plan.CatalogGeneration(), cut.Catalog.Generation())
 	}

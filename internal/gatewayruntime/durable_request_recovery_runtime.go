@@ -23,12 +23,17 @@ import (
 // that knows the range is full. Demanded passes run on their own goroutine, so
 // a background pass waiting on attempt deadlines never delays them. The
 // driver never runs two passes over one ledger range at once: a demand that
-// finds its range busy is run by the owning pass when it releases the range. A control-participant frontend runs
-// demanded passes only (background is false).
+// finds its range busy is run by the owning pass when it releases the range.
+// A topology controller waiting on an open transaction
+// (source_transactions_active) demands a pass over every range the same way;
+// topology demands run on a third goroutine so a capacity burst cannot queue
+// them. A control-participant frontend runs demanded passes only (background
+// is false).
 func runDurableRequestRecovery(
 	ctx context.Context,
 	recovery *gateway.DurableRequestRecovery,
 	demands <-chan replication.Digest,
+	topology <-chan struct{},
 	interval time.Duration,
 	background bool,
 	elector *controllerlease.Elector,
@@ -40,6 +45,11 @@ func runDurableRequestRecovery(
 	go func() {
 		defer wg.Done()
 		runDurableRequestRecoveryDemands(ctx, recovery, demands, logf)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runDurableRequestRecoveryTopologyDemands(ctx, recovery, topology, logf)
 	}()
 	if !background {
 		<-ctx.Done()
@@ -92,6 +102,24 @@ func runDurableRequestRecoveryDemands(
 				if err := recovery.Demand(ctx, demanded); err != nil && !errors.Is(err, context.Canceled) {
 					logf("gateway: durable request recovery (capacity demand): %v", err)
 				}
+			}
+		}
+	}
+}
+
+func runDurableRequestRecoveryTopologyDemands(
+	ctx context.Context,
+	recovery *gateway.DurableRequestRecovery,
+	demands <-chan struct{},
+	logf func(string, ...any),
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-demands:
+			if err := recovery.DemandTopology(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				logf("gateway: durable request recovery (topology barrier): %v", err)
 			}
 		}
 	}

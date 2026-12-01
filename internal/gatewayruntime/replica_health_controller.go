@@ -443,7 +443,7 @@ func startGatewayReplicaControllers(
 			}
 			moveStarted := time.Now()
 			movePass, moveErr := moves.RunPass(ctx)
-			gatewayControllerMetricsFromContext(ctx).observeMove(movePass, moveErr, time.Since(moveStarted))
+			observeMovePass(ctx, movePass, moveErr, time.Since(moveStarted), logf)
 			if moveErr != nil && !errors.Is(moveErr, context.Canceled) {
 				logf("gateway: replica move controller: %v", moveErr)
 			} else if movePass.Advanced != 0 || movePass.Completed != 0 || movePass.AbandonmentDeleted != 0 {
