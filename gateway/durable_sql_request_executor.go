@@ -368,8 +368,22 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		return DurableSQLRequestResult{}, contextErr
 	}
 	request := DurableRequest{Key: key, Program: program}
+	// The stream slot is taken before Create, so overload that outlasts the
+	// deadline refuses the request before admission instead of leaving an
+	// admitted request unknown.
+	held, releaseStream, holdErr := holdDurableRequestStream(opctx)
+	if holdErr != nil {
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
+			errors.Join(ErrDurableSQLNotAdmitted, holdErr))
+	}
+	streamHeld := true
+	defer func() {
+		if streamHeld {
+			releaseStream()
+		}
+	}()
 	admitted = true // Even an unsuccessful Begin can have an unknown outcome.
-	begin, err := executor.requests.Begin(opctx, request)
+	begin, err := executor.requests.Begin(held, request)
 	if errors.Is(err, ErrDurableRequestCapacity) {
 		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
 			errors.Join(ErrDurableSQLAdmissionBackpressure, err))
@@ -386,8 +400,11 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		if begin.Created {
 			executor.observeMutationPressure(lease.snapshot, targets)
 		}
-		outcome, err = executor.requests.ExecuteBegun(opctx, request, begin)
+		outcome, err = executor.requests.ExecuteBegun(held, request, begin)
 	} else {
+		// Replay takes its own slot.
+		releaseStream()
+		streamHeld = false
 		var found bool
 		outcome, found, err = executor.requests.Replay(opctx, key)
 		if err == nil && !found {

@@ -387,14 +387,16 @@ request and no held intent, and the outcome is all-or-nothing. Lane reclamation 
 and recovered unknown outcomes returns the ledger's resident bytes exactly to their prior value,
 also across a committer restart, and without an unfinished request the lanes' own passes keep it
 within one window per lane, and behind one a lane stops admitting at its tail bound. Thirty-two
-concurrent COMMITs on one, two or eight lanes, with voters isolated in turn during COMMIT, are
-checked on every replica after recovery by point reads and relation scans (success: both rows;
-definite failure: neither; unknown: both or neither; every lane reclaimed to its admission
-frontier). A Create held ambiguous and delivered before or after the next COMMIT on its lane
-leaves each request one outcome under its own key, and a session cleanup that meets an unknown
-outcome does not change a settled COMMIT. Global-index lowering is tested against an in-memory
-store with the state machine's compare semantics, not real index groups. No process-level fault
-test.
+concurrent COMMITs, by default on two lanes and on eight lanes with voters isolated in turn
+during COMMIT (one, two and eight lanes, with and without faults, behind an environment
+variable), are checked on every replica after recovery by point reads and relation scans
+(success: both rows; definite failure: neither; unknown: both or neither; every lane reclaimed
+to its admission frontier); in-process, few COMMITs succeed under load and almost none while a
+voter is isolated, so the success case is exercised mainly without faults. A Create held
+ambiguous and delivered before or after the next COMMIT on its lane leaves each request one
+outcome under its own key, and a session cleanup that meets an unknown outcome does not change a
+settled COMMIT. Global-index lowering is tested against an in-memory store with the state
+machine's compare semantics, not real index groups. No process-level fault test.
 
 _Evidence:_ [E97](#evidence-97), [E98](#evidence-98), [E99](#evidence-99), [E100](#evidence-100), [E101](#evidence-101), [E102](#evidence-102), [E103](#evidence-103), [E104](#evidence-104), [E105](#evidence-105), [E106](#evidence-106), [E107](#evidence-107), [E108](#evidence-108), [E109](#evidence-109)
 

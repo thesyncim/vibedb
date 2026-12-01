@@ -289,7 +289,10 @@ func (runner *DurableRequestLifecycleRunner) cleanupRouteGateSession(ctx context
 	// unresolved; it is replayed until it settles or ctx ends.
 	for attempt := 0; ; attempt++ {
 		err = runner.gateSessions.cleanup(ctx, route, wave, pin)
-		if err == nil || !errors.Is(err, raftservice.ErrOutcomeUnknown) || ctx.Err() != nil {
+		// A structural route change (the route error without a serving-fence
+		// change) can never settle on this route; it is reported as is.
+		if err == nil || !errors.Is(err, raftservice.ErrOutcomeUnknown) || ctx.Err() != nil ||
+			errors.Is(err, ErrReplicatedRoute) && !errors.Is(err, raftservice.ErrServingFence) {
 			return err
 		}
 		if waitErr := waitReplicatedFailoverRetry(ctx, attempt); waitErr != nil {
