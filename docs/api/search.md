@@ -165,9 +165,13 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   rank by the generation they hold, so a save finishing after a
   compaction of a newer generation does not displace it
   (`TestTinBaseOrderFollowsGenerationNotInstallOrder`). Past 4x the
-  trigger a derivation falls back to a full scan. After a failed
-  compaction, the next attempt waits until a build holds twice the failed
-  attempt's rows (`TestTinCompactionFailureBacksOff`);
+  trigger a derivation falls back to a full scan, and later generations
+  derive from that scan's build instead of retrying the same base
+  (`TestTinLayeredDeclineNotRetriedOverSameBase`). After k consecutive
+  failed compactions, the next attempt waits until a build holds 2^k times
+  the last failed attempt's rows; a success or a save install resets the
+  count (`TestTinCompactionFailureBacksOff`,
+  `TestTinCompactRetryRowsDoublesPerFailure`).
   `Stats.TinCompactions` and `Stats.TinCompactionErrors` count outcomes.
 - **Reopen behind an unsaved write:** The older sidecar becomes the base and
   only changed leaves are re-read into the delta; nothing is hydrated
@@ -188,14 +192,18 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   `==>`/`SCORE()`, before and after writes; a corrupt block fails the query
   closed. Each durable save rewrites the whole sidecar (a streaming merge of
   base minus dead plus delta, not a delta file), compaction rewrites the whole
-  base, and every cached generation copies the key, slot, and key-to-ordinal
-  tables (O(documents) each). Each derivation also copies its parent's delta
-  index (documents, posting directory, dictionary; sealed posting lists are
-  shared): 98 KB for a 953-document delta and 243 KB for a 3,293-document
-  delta (`BenchmarkLayeredDerive`, Apple M4 Max). A full scan (first build
+  base, and every derived generation copies the key, slot, and
+  key-to-ordinal tables (O(documents) each) and the per-bucket key map
+  (O(leaves)) (`TestTinDerivationCopiesOrdinalTables`). Each derivation also copies its parent's delta index
+  (documents, document lengths, posting directory, dictionary; sealed
+  posting lists are shared) and its df memo (one entry per term a query
+  over the parent resolved) (`TestLayeredDeriveCopiesDeltaAndMemo`): 98 KB
+  for a 953-document delta and 243 KB for a 3,293-document delta
+  (`BenchmarkLayeredDerive`, Apple M4 Max). A full scan (first build
   without a sidecar, a leaf diff past 50%, or a query on a snapshot older
   than a later write) is heap-resident until compaction or a save folds it;
-  an older snapshot's build stays cached while it is queried
+  a snapshot keeps the build it first resolved until it closes, so an
+  older snapshot scans once however many generations follow
   (`TestDurableTinStaleSnapshotBuildSurvivesNewerGenerations`). The
   explicit `TinIndex`/`TinIndexForPath` APIs still materialize a heap
   `*tin.Index`.
@@ -209,8 +217,22 @@ documents before any heap push (`TestLayeredDeadSkippedBeforePush`).
   the delta.
 - **Superseded base files:** A sidecar or scratch base that a newer base
   replaced stays open, and an unlinked scratch base keeps its disk space,
-  until the Go garbage collector frees the last cached or caller-held
-  build reading it, or the collection closes.
+  while any build reading it is held: by the collection's cache (up to four
+  generations), by a snapshot that resolved it (until `Snapshot.Close`), or
+  by a pending save or compaction. The release of the last holder closes
+  the file (`TestTinReplacedBaseClosesAtLastRelease`,
+  `TestTinPendingSlotsHoldTheirBase`).
+- **Handle lifetime:** A durable `TinBuild` (`Snapshot.TinBuildForPath`)
+  is valid until its snapshot closes; after that `Ready` reports false,
+  `AppendCandidateMasks` declines to the full scan, and every other call
+  (and `TinBuildForPath` itself) returns `ErrClosed`
+  (`TestTinReplacedBaseClosesAtLastRelease`). A `Close` that races a
+  running call closes nothing under it: each call holds the snapshot's pin
+  with one atomic increment and decrement, without a lock or an allocation
+  (`TestTinConcurrentSearchCompactionAndSnapshotClose`,
+  `TestTinBuildHandleWarmZeroAlloc`).
+  A `*tin.Index` from `TinIndex`/`TinIndexForPath` lives in the Go heap
+  and reads no base file, so it stays usable after the snapshot closes.
 - **Single path:** One string path per index; no string arrays or multi-field
   weighting.
 - **Fixed analyzer:** No stemming, stop words, or custom analyzers; Latin-1

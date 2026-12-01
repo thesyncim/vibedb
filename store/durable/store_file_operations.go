@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -149,6 +150,10 @@ type Snapshot struct {
 	epoch *primaryExactEpoch
 	lease storeio.GenerationLease
 	once  sync.Once
+	// tinPin holds the one full-text build this snapshot exposed, from its
+	// first resolution until Close; tinClosed refuses a pin after Close.
+	tinPin    atomic.Pointer[tinSnapshotPin]
+	tinClosed atomic.Bool
 	// overflowScanValue reassembles each out-of-line value a range or mask scan
 	// encounters into one reused buffer. A Snapshot is single-consumer, so the
 	// buffer needs no synchronization; keeping it on the Snapshot rather than a
@@ -317,6 +322,9 @@ func (c *Collection) SnapshotInto(dst *Snapshot) error {
 	// Close's sync.Once is per binding. Reset it only after the prior binding is
 	// completely released and before this single consumer publishes a new one.
 	dst.once = sync.Once{}
+	// The prior binding's full-text pin was released by the Close above;
+	// handles it gave out stay refused, and this binding pins afresh.
+	dst.tinClosed.Store(false)
 	// Any deferred canonical lane's primary router may be newer than its
 	// sealed parent graph — buffered and journal-backed synchronous alike.
 	// A snapshot's point reads and ordered scans must agree, so the pending
@@ -426,6 +434,7 @@ func (s *Snapshot) Close() error {
 		return nil
 	}
 	s.once.Do(func() {
+		s.releaseTinPin()
 		s.lease.Release()
 		s.collection = nil
 		s.state = nil

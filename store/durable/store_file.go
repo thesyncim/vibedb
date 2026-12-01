@@ -5,7 +5,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"weak"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
@@ -140,29 +139,23 @@ type Collection struct {
 	// exposed through different catalogs.
 	snapshotOrder atomic.Uint64
 	// tinMu serializes generation-pinned full-text builds; tinBuilds caches
-	// them bounded by generation. A build materializes its keys and postings,
-	// so an executing snapshot's Close never invalidates a live reader, and
-	// eviction never touches a generation a caller could still resolve
-	// through its own build reference.
+	// them bounded by generation, each entry holding one build reference.
+	// A snapshot that exposed a build holds its own reference until it
+	// closes, so eviction never invalidates a live reader; tinBases owns the
+	// base files the builds read, each closed by its last reference.
 	tinMu                sync.Mutex
 	tinBuilds            map[uint64]*tinSnapshotBuild
+	tinBases             tinBaseFiles
 	tinSidecarPath       string
-	tinSidecarFile       *os.File
-	// tinSidecarRetired tracks sidecar files a save superseded while
-	// older cached builds may still read them; Close closes any still
-	// open.
-	tinSidecarRetired    []weak.Pointer[os.File]
 	tinSidecarLoaded     bool
 	tinFullBuilds        uint64
 	tinIncrementalBuilds uint64
 	tinPersistedLoads    uint64
 	tinInstalls          uint64
 	tinCompactions       uint64
-	// tinCompactLeftovers names scratch bases the platform would not
-	// unlink while open, retried at every install and removed at Close.
-	tinUseClock         uint64 // orders tinBuilds by recency of use
-	tinCompactLeftovers []string
-	tinCompactor        tinCompactor // layered builds onto scratch bases, off the query path
+	tinLayeredDeclines   uint64          // layered derivations declined for size
+	tinUseClock          uint64          // orders tinBuilds by recency of use
+	tinCompactor         tinCompactor    // layered builds onto scratch bases, off the query path
 	tinSaver             tinSidecarSaver // durable builds to tinSidecarPath, off the query path
 	closed               bool
 	closeDone            bool

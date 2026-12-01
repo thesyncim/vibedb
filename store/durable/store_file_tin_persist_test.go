@@ -296,8 +296,8 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 	if build.indexes["body_tin"] != nil {
 		t.Fatal("expected zero heap hydration (build.indexes[body_tin] == nil) after streaming queries")
 	}
-	if docs2.tinSidecarFile == nil {
-		t.Fatal("expected open sidecar file handle while collection is open")
+	if open, _, _, _ := tinBaseFileStats(docs2); open != 1 {
+		t.Fatalf("%d open base files while the collection is open, want the sidecar", open)
 	}
 
 	// The SQL ==> / SCORE() handle serves Match and statistics from the
@@ -359,8 +359,8 @@ func TestDurableTinStreamingSidecarZeroHeapHydrationAndParity(t *testing.T) {
 	if err := db2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if docs2.tinSidecarFile != nil {
-		t.Fatal("expected Collection.Close() to close and clear tinSidecarFile")
+	if open, _, _, forced := tinBaseFileStats(docs2); open != 0 || forced != 0 {
+		t.Fatalf("after Close: %d base files open, %d force-closed; want every one released by its holders", open, forced)
 	}
 
 	// Single-bit corruption inside the embedded "tinF" stream must fail closed to a full rebuild.
@@ -449,7 +449,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseBuild, _, err := docs2.tinBuildForPath(snap2, "/body")
+	baseBuild, err := docs2.tinBuild(snap2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,6 +475,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+	derived.release()
 	if err := snap2.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -501,10 +502,7 @@ func TestDurableTinZeroLeafRaceStaleSidecarCloseAndBadLiveRows(t *testing.T) {
 	if err != nil || len(hits) != 1 || hits[0].Key != "doc-000" {
 		t.Fatalf("stale sidecar incremental TinSearch: hits=%+v err=%v", hits, err)
 	}
-	docs3.tinMu.Lock()
-	sidecarOpen := docs3.tinSidecarFile != nil
-	docs3.tinMu.Unlock()
-	if !sidecarOpen {
+	if open, _, _, _ := tinBaseFileStats(docs3); open != 1 {
 		t.Fatal("the layered build's on-disk base was closed under it")
 	}
 	if streaming, hydrated, cached := TinBuildStateForTest(docs3, snap3, "body_tin"); !cached || !streaming || hydrated {

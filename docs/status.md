@@ -65,9 +65,10 @@ See [durability](durability.md) for per-platform sync barriers.
   (44–58 MB of peak heap per compaction at 100,000 documents). Every
   durable save still rewrites the whole sidecar; each derived generation
   copies the key, slot, and key-to-ordinal tables and its parent's delta
-  index; a query on a snapshot older than a later write builds by full
-  scan; and superseded base files close when the garbage collector frees
-  the last build reading them ([search](api/search.md#limitations)).
+  index and df memo; a query on a snapshot older than a later write builds
+  by full scan; and a superseded base file stays open until the last
+  cache entry, snapshot, or pending save or compaction holding a build
+  over it releases it ([search](api/search.md#limitations)).
 - **Online splits:** Linux launcher-qualified (`dev-hot-split.yml`): one
   split of a PK-only base relation; on the default table, a split, a split
   of the non-retained child, a restart, a second split of the retained root,

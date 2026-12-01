@@ -57,9 +57,12 @@ func benchTinResidentHeap(b *testing.B, corpus, writes int) {
 	var with, without runtime.MemStats
 	runtime.ReadMemStats(&with)
 	c.tinMu.Lock()
-	c.tinBuilds = nil
+	c.releaseTinCacheLocked()
 	c.tinMu.Unlock()
 	c.tinSaver.mu.Lock()
+	if c.tinSaver.pending != nil {
+		c.tinSaver.pending.build.release()
+	}
 	c.tinSaver.pending = nil
 	c.tinSaver.mu.Unlock()
 	c.tinCompactor.mu.Lock()

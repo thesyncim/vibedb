@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -8,34 +9,39 @@ import (
 	"testing"
 )
 
-// Given a scratch base the platform refused to unlink while open, when a
-// later compaction installs, then the name is removed then, not at Close.
-func TestTinCompactLeftoverRetriedAtNextInstall(t *testing.T) {
-	setTinCompactRows(t, 300)
-	_, c := openReopenedLayeredFixture(t, t.TempDir(), 2000)
-	leftover := c.tinSidecarPath + tinCompactInfix + "refused"
-	if err := os.WriteFile(leftover, []byte("closed scratch base"), 0o600); err != nil {
+// Given a scratch base the platform refused to unlink while open, when its
+// holders release it, then the name stays while any holder remains and goes
+// with the last release, along with the handle.
+func TestTinLinkedScratchBaseRemovedAtLastRelease(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "docs.tin"+tinCompactInfix+"refused")
+	if err := os.WriteFile(name, []byte("scratch base"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c.tinMu.Lock()
-	c.tinCompactLeftovers = append(c.tinCompactLeftovers, leftover)
-	c.tinMu.Unlock()
-	rng, n := uint64(0xfeed), 2000
-	for step := 0; step < 6 && c.tinCompactionsLocked() == 0; step++ {
-		layeredMutation(t, c, &rng, &n, step)
-		_ = tinSearchKeys(t, c, "apple")
-		waitTinCompactorIdle(c)
+	f, err := os.Open(name)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if c.tinCompactionsLocked() == 0 {
-		t.Fatal("setup: no compaction installed")
+	var set tinBaseFiles
+	base := set.adopt(f, name)
+	if !base.acquire() {
+		t.Fatal("acquire on a live base refused")
 	}
-	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
-		t.Fatalf("leftover survived the install: %v", err)
+	base.release()
+	if _, err := os.Stat(name); err != nil {
+		t.Fatalf("name removed while a holder remains: %v", err)
 	}
-	c.tinMu.Lock()
-	defer c.tinMu.Unlock()
-	if len(c.tinCompactLeftovers) != 0 {
-		t.Fatalf("leftovers still tracked: %v", c.tinCompactLeftovers)
+	if _, err := f.Stat(); err != nil {
+		t.Fatalf("handle closed while a holder remains: %v", err)
+	}
+	base.release()
+	if _, err := os.Stat(name); !os.IsNotExist(err) {
+		t.Fatalf("name survived the last release: %v", err)
+	}
+	if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("handle survived the last release: %v", err)
+	}
+	if open, _, closes, forced := set.stats(); open != 0 || closes != 1 || forced != 0 {
+		t.Fatalf("open=%d closes=%d forced=%d, want 0/1/0", open, closes, forced)
 	}
 }
 
@@ -54,10 +60,7 @@ func TestTinBaseOrderFollowsGenerationNotInstallOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer snap.Close()
-		build, err := c.tinBuild(snap)
-		if err != nil {
-			t.Fatal(err)
-		}
+		build := retainTinBuild(t, c, snap)
 		waitTinSidecarSaverIdle(c)
 		return build, snap.state.root.StoreID
 	}
@@ -99,10 +102,20 @@ func TestTinCompactionFailureBacksOff(t *testing.T) {
 	c.tinSidecarPath = filepath.Join(dir, "missing", "docs.tin")
 	c.tinMu.Unlock()
 	const steps = 12
+	prevFailures, prevRows := 0, 0
 	for step := 0; step < steps; step++ {
 		mustPut(t, c, fmt.Sprintf("doc-%05d", (step*263)%3000), layeredDoc(step, 23))
 		_ = tinSearchKeys(t, c, "apple")
 		waitTinCompactorIdle(c)
+		c.tinCompactor.mu.Lock()
+		failures, rows := c.tinCompactor.failures, c.tinCompactor.failedRows
+		c.tinCompactor.mu.Unlock()
+		// The kth consecutive attempt ran only once the build held
+		// 2^(k-1) times the previous failed attempt's rows.
+		if failures > prevFailures && prevFailures > 0 && rows < prevRows<<prevFailures {
+			t.Fatalf("attempt %d ran at %d rows, want at least %d (%d << %d)", failures, rows, prevRows<<prevFailures, prevRows, prevFailures)
+		}
+		prevFailures, prevRows = failures, rows
 	}
 	runs, errs, err := c.tinCompactStats()
 	if errs == 0 || errs != runs || err == nil {
@@ -110,6 +123,9 @@ func TestTinCompactionFailureBacksOff(t *testing.T) {
 	}
 	if runs > 4 {
 		t.Fatalf("%d failing compactions over %d writes, want at most 4", runs, steps)
+	}
+	if runs < 2 {
+		t.Fatalf("setup: %d failing compactions, want consecutive ones to check the doubling", runs)
 	}
 	if st := c.Stats(); st.TinCompactionErrors != errs || st.TinCompactions != 0 {
 		t.Fatalf("Stats compactions=%d errors=%d, want 0/%d", st.TinCompactions, st.TinCompactionErrors, errs)
@@ -159,17 +175,22 @@ func TestTinPendingSaveAdoptsCompactedBase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The test's own reference, dropped before Close below.
 	layered, err := c.tinBuild(snap)
+	if err != nil || !layered.acquire() {
+		t.Fatalf("setup: retain the layered build: %v", err)
+	}
 	storeID := snap.state.root.StoreID
 	_ = snap.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	if len(layered.layers) == 0 {
 		t.Fatal("setup: the build is not layered")
 	}
 	waitTinSidecarSaverIdle(c)
 	c.tinSaver.mu.Lock()
+	if c.tinSaver.pending != nil {
+		c.tinSaver.pending.build.release()
+	}
+	layered.acquire()
 	c.tinSaver.pending = &tinSidecarSave{path: c.tinSidecarPath, storeID: storeID, build: layered}
 	c.tinSaver.mu.Unlock()
 	if err := c.compactTinBuild(c.tinSidecarPath, layered); err != nil {
@@ -181,6 +202,7 @@ func TestTinPendingSaveAdoptsCompactedBase(t *testing.T) {
 	if pending == layered || len(pending.layers) != 0 || len(pending.readers) == 0 {
 		t.Fatalf("pending save still holds the layered build (layers=%d readers=%d)", len(pending.layers), len(pending.readers))
 	}
+	layered.release()
 	savesBefore, _, _ := c.tinSidecarSaveStats()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

@@ -787,6 +787,7 @@ func (c *Collection) snapshotGateHeldInto(snapshot *Snapshot) error {
 		return err
 	}
 	snapshot.once = sync.Once{}
+	snapshot.tinClosed.Store(false)
 	return c.snapshotGateHeldFreshInto(snapshot)
 }
 

@@ -96,7 +96,14 @@ func openReopenedLayeredFixture(t *testing.T, dir string, n int) (*Database, *Co
 		t.Fatal(err)
 	}
 	db, c = openLayeredTinDatabase(t, dir)
-	t.Cleanup(func() { _ = db.Close() })
+	t.Cleanup(func() {
+		_ = db.Close()
+		// Every base file closes by its holders' releases; one Close had
+		// to force shut is a leaked reference.
+		if open, _, _, forced := tinBaseFileStats(c); open != 0 || forced != 0 {
+			t.Errorf("after Close: %d base files open, %d force-closed", open, forced)
+		}
+	})
 	return db, c
 }
 
@@ -193,7 +200,7 @@ func assertLayeredDurableParity(t *testing.T, c *Collection, snap *Snapshot, lab
 	var ts tin.TextScratch
 	for _, p := range paths {
 		freshIx := fresh.indexes[p.name]
-		handle, err := build.handle(p.name)
+		handle, err := snap.TinBuildForPath(p.path)
 		if err != nil {
 			t.Fatal(err)
 		}

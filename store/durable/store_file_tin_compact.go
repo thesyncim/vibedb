@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,18 +26,22 @@ import (
 // reader build over it for that generation: the same documents, keys, and
 // leaf PageRefs, with the ordinal metadata rebuilt under the remap. Later
 // derivations prefer the newest base (baseEpoch), so the folded delta,
-// tombstones, and heap index retire with the builds that held them.
+// tombstones, and heap index retire with the builds that held them, and the
+// scratch base itself closes, returning its unlinked space, when the last
+// build reading it is released (store_file_tin_ref.go).
 //
 // The scratch base is never trusted across a restart: it is not the sidecar
 // (only the durability-gated saver writes `<primary>.tin`), it is unlinked as
-// soon as it is written where the platform allows, and any `<primary>.tin.compact-*`
-// a crash leaves behind is removed when the collection opens or drops. A crash
+// soon as it is written where the platform allows (elsewhere its name goes
+// when its last reader releases it), and any `<primary>.tin.compact-*` a
+// crash leaves behind is removed when the collection opens or drops. A crash
 // at any compaction step therefore reopens from the durable sidecar exactly as
 // if compaction never ran. Readers never block on it: the merge reads immutable
 // views, and the install is one cache update under tinMu.
 //
 // The compactor owns at most one pending build — the newest generation
-// offered — and at most one goroutine, which exits when nothing is pending.
+// offered, held by one build reference — and at most one goroutine, which
+// exits when nothing is pending.
 // Queries hand builds over under tinMu and never wait; Close drains it before
 // closing base files.
 type tinCompactor struct {
@@ -53,12 +58,30 @@ type tinCompactor struct {
 	err  error
 	// written totals the scratch-base bytes compactions wrote.
 	written uint64
-	// failedRows is the compactionRows of the newest failed attempt, 0
-	// after a success or a save install (a new base). Until a build holds
-	// twice as many rows, offers are refused: a persistent failure (a full
-	// disk, say) costs a number of whole-base rewrites logarithmic in the
-	// delta's growth, not one per write.
+	// failures counts consecutive failed attempts and failedRows is the
+	// compactionRows of the newest one; both reset after a success or a
+	// save install (a new base, just written to the same directory).
+	// Offers are refused until a build holds tinCompactRetryRows rows: each
+	// consecutive failure doubles the growth the next attempt waits for,
+	// so a persistent failure (a full disk, say) costs a number of
+	// whole-base rewrites logarithmic in the delta's growth, never one per
+	// generation.
+	failures   int
 	failedRows int
+}
+
+// tinCompactRetryRows is the row count a build must reach before the
+// compactor retries after failures consecutive failures, the newest at
+// failedRows rows: failedRows << failures.
+func tinCompactRetryRows(failures, failedRows int) int {
+	if failures <= 0 {
+		return 0
+	}
+	shift := min(failures, 16)
+	if failedRows > math.MaxInt>>shift {
+		return math.MaxInt
+	}
+	return failedRows << shift
 }
 
 // tinCompactInfix names scratch bases: `<primary>.tin.compact-<random>`.
@@ -90,10 +113,16 @@ func (c *Collection) offerTinCompaction(build *tinSnapshotBuild) {
 	if s.closed {
 		return
 	}
-	if s.failedRows > 0 && build.compactionRows() < 2*s.failedRows {
+	if build.compactionRows() < tinCompactRetryRows(s.failures, s.failedRows) {
 		return
 	}
 	if s.pending == nil || build.generation >= s.pending.generation {
+		if !build.acquire() {
+			return
+		}
+		if s.pending != nil {
+			s.pending.release()
+		}
 		s.pending = build
 	}
 	if s.running {
@@ -114,15 +143,21 @@ func (c *Collection) runTinCompactor(sidecar string) {
 		s.pending = nil
 		s.mu.Unlock()
 		err := c.compactTinBuild(sidecar, build)
+		rows := build.compactionRows()
+		build.release()
 		s.mu.Lock()
 		s.runs++
 		if err != nil {
 			s.errs++
 			s.err = err
-			s.failedRows = max(1, build.compactionRows())
+			s.failures++
+			s.failedRows = max(1, rows)
 		} else {
-			s.failedRows = 0
+			s.failures, s.failedRows = 0, 0
 		}
+	}
+	if s.pending != nil {
+		s.pending.release()
 	}
 	s.pending = nil
 	s.running = false
@@ -138,6 +173,9 @@ func (c *Collection) drainTinCompactor() {
 	s.closed = true
 	for s.running {
 		s.idle.Wait()
+	}
+	if s.pending != nil {
+		s.pending.release()
 	}
 	s.pending = nil
 	s.mu.Unlock()
@@ -162,15 +200,12 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	name := f.Name()
 	// The name stays while the base is written, so a crash mid-write leaves
 	// a scratch file the reopen removes; once written it is unlinked while
-	// open, so the data lives until the last reader closes the file. A
-	// platform that refuses keeps the name until the next install, Close,
-	// drop, or reopen.
-	unlinked := false
+	// open, so the data lives until the last reader releases the file. A
+	// platform that refuses keeps the name until that release, a drop, or
+	// the next open.
 	fail := func(err error) error {
 		_ = f.Close()
-		if !unlinked {
-			_ = os.Remove(name)
-		}
+		_ = os.Remove(name)
 		return err
 	}
 	if tinCompactHook != nil {
@@ -245,8 +280,11 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 	if tinCompactHook != nil {
 		tinCompactHook(tinCompactWritten, build.generation)
 	}
-	unlinked = os.Remove(name) == nil
-	compacted := &tinSnapshotBuild{
+	linked := ""
+	if os.Remove(name) != nil {
+		linked = name
+	}
+	compacted := sealTinBuild(&tinSnapshotBuild{
 		generation:   build.generation,
 		readers:      readers,
 		keys:         ord.keys,
@@ -256,22 +294,22 @@ func (c *Collection) compactTinBuild(sidecar string, build *tinSnapshotBuild) er
 		leafRefs:     build.leafRefs,
 		bucketKeys:   ord.bucketKeys,
 		liveRows:     ord.liveRows,
-	}
+	}, c.tinBases.adopt(f, linked))
+	// The creator's reference: a redundant base closes with it (and loses
+	// any name it kept); an installed one stays open while the cache, a
+	// pending save, or a snapshot holds it.
+	defer compacted.release()
 	c.tinMu.Lock()
 	compacted.baseEpoch = tinBaseEpoch(build.generation)
 	// A base at least this new already serving this generation (a save
 	// installed it meanwhile) makes the scratch base redundant.
 	if cur := c.tinBuilds[build.generation]; cur != nil && cur != build && cur.baseEpoch >= compacted.baseEpoch {
 		c.tinMu.Unlock()
-		return fail(nil)
+		return nil
 	}
 	c.tinCompactions++
 	c.cacheTinBuildLocked(compacted)
 	c.adoptTinCompactedSave(compacted)
-	c.retireTinFileLocked(f)
-	if !unlinked {
-		c.tinCompactLeftovers = append(c.tinCompactLeftovers, name)
-	}
 	c.tinMu.Unlock()
 	if tinCompactHook != nil {
 		tinCompactHook(tinCompactInstalled, build.generation)

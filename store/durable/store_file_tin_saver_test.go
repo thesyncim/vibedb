@@ -420,10 +420,7 @@ func TestDurableTinSidecarOlderBuildNeverOverwritesNewer(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer snap.Close()
-		build, _, err := c.tinBuildForPath(snap, "/body")
-		if err != nil {
-			t.Fatal(err)
-		}
+		build := retainTinBuild(t, c, snap)
 		return &tinSidecarSave{path: c.tinSidecarPath, storeID: snap.state.root.StoreID, build: build}
 	}
 
@@ -471,6 +468,9 @@ func TestDurableTinSidecarOlderBuildNeverOverwritesNewer(t *testing.T) {
 		newer := buildAt(t, c)
 		// A fresh slot so both offers race on an unclaimed saver.
 		c.tinSaver.mu.Lock()
+		if c.tinSaver.pending != nil {
+			c.tinSaver.pending.build.release()
+		}
 		c.tinSaver.claimed, c.tinSaver.pending = 0, nil
 		c.tinSaver.mu.Unlock()
 		if err := c.Flush(); err != nil {
@@ -567,10 +567,7 @@ func TestDurableTinSidecarCloseDrainsSaver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	build, _, err := c.tinBuildForPath(snap, "/body")
-	if err != nil {
-		t.Fatal(err)
-	}
+	build := retainTinBuild(t, c, snap)
 	storeID := snap.state.root.StoreID
 	if err := snap.Close(); err != nil {
 		t.Fatal(err)
