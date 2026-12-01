@@ -1314,7 +1314,7 @@ func testReplicatedExecutionPinCommand(t testing.TB, fence ReplicatedFence, clas
 		return value
 	}
 	binding := executionpin.Binding{
-		RequestKeyDigest: digest(1), RequestDigest: digest(2),
+		RequestKey: testExecutionPinRequestKey(1), RequestDigest: digest(2),
 		CatalogGeneration:    3,
 		SchemaManifestDigest: digest(5), TransactionManifestDigest: digest(6),
 		TargetAuthorityRoot: digest(7), TargetCount: 8,

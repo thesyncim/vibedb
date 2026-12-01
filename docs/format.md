@@ -67,6 +67,11 @@ builds fail closed.
   activated as a new WAL base, never Raft `MsgSnap`.
 - **Hidden state:** Reserved key ranges store transaction control, route gates,
   request ledgers, backup, and execution pins; unknown hidden rows fail reopen.
+  An execution-pin binding is 281 bytes: the 89-byte canonical request key
+  (scope, principal, request ID, tenant digest, big-endian issuer epoch and
+  sequence, issuer lane) followed by the request digest, catalog generation,
+  manifest and authority digests, target count, contract digest, and
+  ledger-home group. The pin command is 493 bytes and the pin record 649.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).

@@ -194,8 +194,12 @@ func BuildDurableRequestLogicalProgram(
 		contract.ProtocolProgramDigest = durableRequestMembershipStableProgramDigest(*contract)
 	}
 
+	requestKey, err := replication.EncodeExecutionPinRequestKey(build.Key.RequestKey)
+	if err != nil {
+		return DurableRequestLogicalProgram{}, errors.Join(err, ErrDurableRequestConflict)
+	}
 	binding := executionpin.Binding{
-		RequestKeyDigest:          executionpin.Digest(program.KeyDigest),
+		RequestKey:                requestKey,
 		RequestDigest:             executionpin.Digest(program.RequestDigest),
 		CatalogGeneration:         program.Identity.CatalogGeneration,
 		SchemaManifestDigest:      executionpin.Digest(contract.SchemaManifestDigest),

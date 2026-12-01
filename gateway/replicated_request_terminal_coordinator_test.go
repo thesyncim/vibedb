@@ -154,9 +154,8 @@ func terminalCoordinatorFixture(t testing.TB) (
 	t.Helper()
 	_, _, route := lifecycleRunnerFixture(t)
 	key := lifecycleKey()
-	keyDigest, _ := requestledger.KeyDigest(key)
 	binding := executionpin.Binding{
-		RequestKeyDigest:          executionpin.Digest(keyDigest),
+		RequestKey:                mustExecutionPinRequestKey(t, key),
 		RequestDigest:             executionpin.Digest(lifecycleDigest("terminal-request")),
 		CatalogGeneration:         7,
 		SchemaManifestDigest:      executionpin.Digest(lifecycleDigest("schema-certificate")),

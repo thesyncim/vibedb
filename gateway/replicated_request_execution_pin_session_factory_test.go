@@ -160,7 +160,7 @@ func TestAcknowledgedExecutionPinJournalCleanupUsesExactFullPinIdentity(t *testi
 	directory := t.TempDir()
 	principal := serviceauthz.Authority{Node: rafttransport.NodeID{4}, Generation: 5}
 	binding := executionpin.Binding{
-		RequestKeyDigest: executionpin.Digest{1}, RequestDigest: executionpin.Digest{2},
+		RequestKey: testExecutionPinRequestKey(1), RequestDigest: executionpin.Digest{2},
 		CatalogGeneration: 3, SchemaManifestDigest: executionpin.Digest{4},
 		TransactionManifestDigest: executionpin.Digest{5},
 		TargetAuthorityRoot:       executionpin.Digest{6}, TargetCount: 1,

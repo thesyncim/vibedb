@@ -27,10 +27,20 @@ type ID [16]byte
 type Digest [32]byte
 type PinID [32]byte
 
+// RequestKeyBytes is the width of the canonical request-ledger RequestKey
+// encoding (requestledger.RequestKeyBytes). This package carries those bytes
+// opaquely and does not import requestledger; a compile-time assertion in a
+// package that imports both keeps the two widths equal.
+const RequestKeyBytes = 89
+
+// RequestKey is one canonical encoded request-ledger key. A pin record that
+// carries it is sufficient to read its request's durable ledger head.
+type RequestKey [RequestKeyBytes]byte
+
 // Binding is the immutable logical program authority. It intentionally omits
 // physical placement: short-lived route gates bind those attempts separately.
 type Binding struct {
-	RequestKeyDigest          Digest
+	RequestKey                RequestKey
 	RequestDigest             Digest
 	CatalogGeneration         uint64
 	SchemaManifestDigest      Digest
@@ -42,7 +52,7 @@ type Binding struct {
 }
 
 func (binding Binding) Valid() bool {
-	return binding.RequestKeyDigest != (Digest{}) && binding.RequestDigest != (Digest{}) &&
+	return binding.RequestKey != (RequestKey{}) && binding.RequestDigest != (Digest{}) &&
 		binding.CatalogGeneration != 0 &&
 		binding.SchemaManifestDigest != (Digest{}) &&
 		binding.TransactionManifestDigest != (Digest{}) &&
@@ -86,10 +96,10 @@ func BindingDigest(binding Binding) (Digest, error) {
 	return Digest(sha256.Sum256(material[:])), nil
 }
 
-const bindingBytes = 224
+const bindingBytes = RequestKeyBytes + 192
 
 func appendBinding(dst []byte, binding Binding) []byte {
-	dst = append(dst, binding.RequestKeyDigest[:]...)
+	dst = append(dst, binding.RequestKey[:]...)
 	dst = append(dst, binding.RequestDigest[:]...)
 	dst = binary.LittleEndian.AppendUint64(dst, binding.CatalogGeneration)
 	dst = append(dst, binding.SchemaManifestDigest[:]...)
@@ -105,15 +115,17 @@ func openBinding(raw []byte) (Binding, bool) {
 		return Binding{}, false
 	}
 	var binding Binding
-	copy(binding.RequestKeyDigest[:], raw[0:32])
-	copy(binding.RequestDigest[:], raw[32:64])
-	binding.CatalogGeneration = binary.LittleEndian.Uint64(raw[64:72])
-	copy(binding.SchemaManifestDigest[:], raw[72:104])
-	copy(binding.TransactionManifestDigest[:], raw[104:136])
-	copy(binding.TargetAuthorityRoot[:], raw[136:168])
-	binding.TargetCount = binary.LittleEndian.Uint64(raw[168:176])
-	copy(binding.ExecutionContractDigest[:], raw[176:208])
-	copy(binding.LedgerHomeGroup[:], raw[208:224])
+	at := copy(binding.RequestKey[:], raw)
+	at += copy(binding.RequestDigest[:], raw[at:])
+	binding.CatalogGeneration = binary.LittleEndian.Uint64(raw[at : at+8])
+	at += 8
+	at += copy(binding.SchemaManifestDigest[:], raw[at:])
+	at += copy(binding.TransactionManifestDigest[:], raw[at:])
+	at += copy(binding.TargetAuthorityRoot[:], raw[at:])
+	binding.TargetCount = binary.LittleEndian.Uint64(raw[at : at+8])
+	at += 8
+	at += copy(binding.ExecutionContractDigest[:], raw[at:])
+	copy(binding.LedgerHomeGroup[:], raw[at:])
 	return binding, binding.Valid()
 }
 

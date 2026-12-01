@@ -164,8 +164,9 @@ func requestLedgerSchemaReleaseCommandMatches(
 	command executionpin.Command,
 ) bool {
 	bindingDigest, err := executionpin.BindingDigest(command.Binding)
-	return err == nil && command.Operation == executionpin.OperationRelease &&
-		command.Binding.RequestKeyDigest == executionpin.Digest(record.KeyDigest) &&
+	_, keyDigest, keyErr := replication.ExecutionPinRequestKey(command.Binding)
+	return err == nil && keyErr == nil && command.Operation == executionpin.OperationRelease &&
+		keyDigest == record.KeyDigest &&
 		command.Binding.RequestDigest == executionpin.Digest(record.RequestDigest) &&
 		command.Binding.CatalogGeneration == record.CatalogGeneration &&
 		// SchemaManifestDigest and RouteSchemaCertificateDigest are distinct
