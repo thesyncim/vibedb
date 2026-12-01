@@ -1,9 +1,12 @@
 package replicatedstate
 
 import (
+	"crypto/sha256"
 	"errors"
+	"reflect"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -117,81 +120,394 @@ func transactionControlFound(
 	return view, true
 }
 
-// TestTransactionFusedPrepareMeetingForeignIntentLeavesNoVote pins the
-// pre-vote behaviour: a fused prepare that meets another transaction's
-// intent plans ResultTransactionConflict but persists nothing, so the loser
-// has no durable vote and its proposer finds no completion at all.
-// Re-proposing the same bytes after the holder releases prepares normally,
-// so the outcome depends on retry timing.
-func TestTransactionFusedPrepareMeetingForeignIntentLeavesNoVote(t *testing.T) {
+// assertRejectedVote checks the compact released witness a rejected fused
+// vote retains: no intent, no payload, and the normalized conflict result.
+func assertRejectedVote(t testing.TB, fixture relationBundleFixture, id distributedtxn.ID) {
+	t.Helper()
+	vote, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleTarget, id)
+	if !found || vote.State != uint8(distributedtxn.TargetReleased) || vote.Revision != 3 ||
+		vote.PrepareResultCode != ResultIndexConflict || !vote.FusedPath ||
+		vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
+		t.Fatalf("rejected vote found=%v control=%+v", found, vote.TransactionControl)
+	}
+}
+
+func fusedPrepareCommand(
+	t testing.TB,
+	fixture relationBundleFixture,
+	id distributedtxn.ID,
+	batches []replication.RelationMutationBatch,
+) []byte {
+	t.Helper()
+	return transactionCompletionCommand(t, fixture.binding, fusedTargetControl(
+		t, fixture, id, distributedtxn.ReplicatedStagePrepareTarget, 0, batches,
+	), batches)
+}
+
+func fusedFinishCommand(
+	t testing.TB,
+	fixture relationBundleFixture,
+	id distributedtxn.ID,
+	operation distributedtxn.ReplicatedOperation,
+) []byte {
+	t.Helper()
+	return transactionCompletionCommand(t, fixture.binding, fusedTargetControl(
+		t, fixture, id, operation, 2, nil,
+	), nil)
+}
+
+func assertKeyIntentHeld(t testing.TB, machine *Machine, key []byte, want bool) {
+	t.Helper()
+	_, err := machine.PointReadInto(1, key, 1, machine.relations[0].target.Limits.MaxDocumentBytes, nil)
+	if held := errors.Is(err, ErrTransactionIntentActive); held != want {
+		t.Fatalf("intent on %q held=%v want %v (err=%v)", key, held, want, err)
+	}
+}
+
+// TestTransactionFusedPrepareMeetingForeignIntentVotesNo shows that a fused
+// prepare meeting another transaction's intent is a durable rejected vote,
+// exactly like a failed condition: the loser retains only its compact
+// witness, the holder's intent is untouched, and the vote stays definite
+// after the holder releases.
+func TestTransactionFusedPrepareMeetingForeignIntentVotesNo(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	key := []byte("intent-collision")
 	holder := transactionCodecID(201)
 	loser := transactionCodecID(202)
-	holderBatches := intentConflictPutBatches(key, `{"email":"holder@example.com"}`)
-	loserBatches := intentConflictPutBatches(key, `{"email":"loser@example.com"}`)
-	holderPrepare := transactionCompletionCommand(t, fixture.binding, fusedTargetControl(
-		t, fixture, holder, distributedtxn.ReplicatedStagePrepareTarget, 0, holderBatches,
-	), holderBatches)
-	applyTransactionCommand(t, fixture.machine, 3, holderPrepare)
+	applyTransactionCommand(t, fixture.machine, 3, fusedPrepareCommand(
+		t, fixture, holder, intentConflictPutBatches(key, `{"email":"holder@example.com"}`),
+	))
 	before := fixture.machine.state
 
-	loserPrepare := transactionCompletionCommand(t, fixture.binding, fusedTargetControl(
-		t, fixture, loser, distributedtxn.ReplicatedStagePrepareTarget, 0, loserBatches,
-	), loserBatches)
-	if code, _, err := applyTransactionCommandCode(t, fixture.machine, 4, loserPrepare); !errors.Is(err, ErrCompletionNotFound) {
-		t.Fatalf("foreign-intent prepare completion=%d err=%v, want not found", code, err)
+	loserPrepare := fusedPrepareCommand(
+		t, fixture, loser, intentConflictPutBatches(key, `{"email":"loser@example.com"}`),
+	)
+	code, result, err := applyTransactionCommandCode(t, fixture.machine, 4, loserPrepare)
+	if err != nil || code != ResultIndexConflict || result.Revision != 3 || result.AffectedRowsValid {
+		t.Fatalf("foreign-intent prepare completion=%d %+v err=%v", code, result, err)
 	}
-	if _, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleTarget, loser); found {
-		t.Fatal("foreign-intent prepare persisted a control record")
-	}
+	assertRejectedVote(t, fixture, loser)
 	after := fixture.machine.state
-	if after.TransactionControlCount != before.TransactionControlCount ||
+	if after.TransactionControlCount != before.TransactionControlCount+1 ||
 		after.ActiveTransactionCount != before.ActiveTransactionCount ||
-		after.TransactionIntentRows != before.TransactionIntentRows {
-		t.Fatalf("foreign-intent prepare changed accounting: before=%+v after=%+v", before, after)
+		after.TransactionIntentRows != before.TransactionIntentRows ||
+		after.TransactionPayloadRows != before.TransactionPayloadRows {
+		t.Fatalf("foreign-intent vote accounting: before=%+v after=%+v", before, after)
 	}
+	assertKeyIntentHeld(t, fixture.machine, key, true)
 
-	abort := transactionCompletionCommand(t, fixture.binding, fusedTargetControl(
-		t, fixture, holder, distributedtxn.ReplicatedAbortReleaseTarget, 2, nil,
-	), nil)
-	applyTransactionCommand(t, fixture.machine, 5, abort)
-	code, result, err := applyTransactionCommandCode(t, fixture.machine, 6, loserPrepare)
-	if err != nil || code != ResultApplied || result.Revision != 2 {
-		t.Fatalf("re-proposed prepare after release result=%d %+v err=%v", code, result, err)
+	applyTransactionCommand(t, fixture.machine, 5,
+		fusedFinishCommand(t, fixture, holder, distributedtxn.ReplicatedAbortReleaseTarget))
+	code, result, err = applyTransactionCommandCode(t, fixture.machine, 6, loserPrepare)
+	if err != nil || code != ResultIndexConflict || result.Revision != 3 {
+		t.Fatalf("re-proposed vote after release=%d %+v err=%v", code, result, err)
+	}
+	assertRejectedVote(t, fixture, loser)
+	if fixture.machine.state.TransactionIntentRows != 0 || fixture.machine.state.ActiveTransactionCount != 0 {
+		t.Fatalf("held intents after both settled: %+v", fixture.machine.state)
+	}
+	// The ledger runner's abort branch fences and releases the rejected target;
+	// both settle as the control-CAS loss it already accepts on that branch.
+	fence := transactionTargetAbortFenceCommand(t, fixture, loser, fusedTargetControl(
+		t, fixture, loser, distributedtxn.ReplicatedStagePrepareTarget, 0,
+		intentConflictPutBatches(key, `{"email":"loser@example.com"}`),
+	).Target.MutationDigest, 0)
+	if code, _, err := applyTransactionCommandCode(t, fixture.machine, 7, fence); err != nil ||
+		code != ResultTransactionConflict {
+		t.Fatalf("abort fence over rejected vote=%d err=%v", code, err)
+	}
+	release := fusedFinishCommand(t, fixture, loser, distributedtxn.ReplicatedAbortReleaseTarget)
+	if code, _, err := applyTransactionCommandCode(t, fixture.machine, 8, release); err != nil ||
+		code != ResultTransactionConflict {
+		t.Fatalf("abort release over rejected vote=%d err=%v", code, err)
 	}
 }
 
-// TestTransactionFusedBeginMeetingForeignIntentLeavesNoVote pins the same
-// behaviour for the coordinator's fused begin: neither the coordinator nor
-// its local target is created.
-func TestTransactionFusedBeginMeetingForeignIntentLeavesNoVote(t *testing.T) {
+// TestTransactionFusedBeginMeetingForeignIntentVotesNo shows the same vote
+// for the coordinator's fused begin: the coordinator is staged with the
+// rejected local vote, so its owner aborts deterministically.
+func TestTransactionFusedBeginMeetingForeignIntentVotesNo(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	key := []byte("intent-collision-begin")
 	holder := transactionCodecID(203)
 	loser := transactionCodecID(204)
-	holderBatches := intentConflictPutBatches(key, `{"email":"holder@example.com"}`)
+	applyTransactionCommand(t, fixture.machine, 3, fusedPrepareCommand(
+		t, fixture, holder, intentConflictPutBatches(key, `{"email":"holder@example.com"}`),
+	))
 	loserBatches := intentConflictPutBatches(key, `{"email":"loser@example.com"}`)
-	holderPrepare := transactionCompletionCommand(t, fixture.binding, fusedTargetControl(
-		t, fixture, holder, distributedtxn.ReplicatedStagePrepareTarget, 0, holderBatches,
-	), holderBatches)
-	applyTransactionCommand(t, fixture.machine, 3, holderPrepare)
-
 	begin := transactionCompletionCommand(
 		t, fixture.binding, fusedBeginControl(t, fixture, loser, loserBatches), loserBatches,
 	)
-	if code, _, err := applyTransactionCommandCode(t, fixture.machine, 4, begin); !errors.Is(err, ErrCompletionNotFound) {
-		t.Fatalf("foreign-intent begin completion=%d err=%v, want not found", code, err)
+	code, result, err := applyTransactionCommandCode(t, fixture.machine, 4, begin)
+	if err != nil || code != ResultIndexConflict || result.Role != distributedtxn.ReplicatedRoleCoordinator {
+		t.Fatalf("foreign-intent begin completion=%d %+v err=%v", code, result, err)
 	}
-	for _, role := range []distributedtxn.ReplicatedRole{
-		distributedtxn.ReplicatedRoleCoordinator, distributedtxn.ReplicatedRoleTarget,
-	} {
-		if _, found := transactionControlFound(t, fixture, role, loser); found {
-			t.Fatalf("foreign-intent begin persisted role %d", role)
-		}
+	coordinator, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleCoordinator, loser)
+	if !found || coordinator.State != uint8(distributedtxn.CoordinatorStaging) ||
+		coordinator.PrepareResultCode != ResultIndexConflict {
+		t.Fatalf("coordinator found=%v control=%+v", found, coordinator.TransactionControl)
 	}
-	if fixture.machine.state.TransactionControlCount != 1 ||
+	assertRejectedVote(t, fixture, loser)
+	if fixture.machine.state.TransactionControlCount != 3 ||
+		fixture.machine.state.ActiveTransactionCount != 2 ||
 		fixture.machine.state.TransactionIntentRows != 1 {
 		t.Fatalf("foreign-intent begin accounting=%+v", fixture.machine.state)
+	}
+	applyTransactionCommand(t, fixture.machine, 5, transactionCompletionCommand(
+		t, fixture.binding, distributedtxn.ReplicatedCommand{
+			Role:      distributedtxn.ReplicatedRoleCoordinator,
+			Operation: distributedtxn.ReplicatedAbortCoordinator, ID: loser,
+			ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		}, nil))
+}
+
+// TestTransactionUnfusedStageMeetingForeignIntentStillConflicts keeps the
+// unfused stage unchanged: staging is not a vote, so it has nothing to reject
+// and still loses the control CAS without persisting anything.
+func TestTransactionUnfusedStageMeetingForeignIntentStillConflicts(t *testing.T) {
+	fixture := newRelationBundleFixture(t, true)
+	key := []byte("intent-collision-stage")
+	applyTransactionCommand(t, fixture.machine, 3, fusedPrepareCommand(
+		t, fixture, transactionCodecID(205), intentConflictPutBatches(key, `{"email":"holder@example.com"}`),
+	))
+	stage := transactionTargetStageCommand(t, fixture, transactionCodecID(206),
+		intentConflictPutBatches(key, `{"email":"loser@example.com"}`))
+	if code, _, err := applyTransactionCommandCode(t, fixture.machine, 4, stage); !errors.Is(err, ErrCompletionNotFound) {
+		t.Fatalf("unfused foreign-intent stage completion=%d err=%v", code, err)
+	}
+	if _, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleTarget, transactionCodecID(206)); found {
+		t.Fatal("unfused foreign-intent stage persisted a control")
+	}
+}
+
+func seedRelationDocument(t testing.TB, fixture relationBundleFixture, index, sequence uint64, key []byte, document string) []byte {
+	t.Helper()
+	seed := fixture.command(t, sequence, replication.RelationMutationBatch{
+		Relation: 1, Mutations: []replication.Mutation{{Kind: replication.MutationPut, Key: key, Value: []byte(document)}},
+	})
+	if _, err := fixture.machine.ApplyNormal(normalMeta(index), seed); err != nil {
+		t.Fatal(err)
+	}
+	raw, found, err := fixture.base.Collection.AppendRaw(nil, key)
+	if err != nil || !found {
+		t.Fatalf("seeded %q found=%v err=%v", key, found, err)
+	}
+	return raw
+}
+
+func checkDigestEqual(key, current []byte) replication.Mutation {
+	return replication.Mutation{
+		Kind: replication.MutationCheckDigestEqual, Key: key,
+		ExpectedValueLength: uint64(len(current)), ExpectedValueDigest: sha256.Sum256(current),
+	}
+}
+
+func checkAbsent(key []byte) replication.Mutation {
+	return replication.Mutation{Kind: replication.MutationCheckAbsent, Key: key}
+}
+
+type checkKindFixture struct {
+	relationBundleFixture
+	present, presentRaw, absent, written []byte
+}
+
+func newCheckKindFixture(t testing.TB) checkKindFixture {
+	t.Helper()
+	fixture := checkKindFixture{relationBundleFixture: newRelationBundleFixture(t, true),
+		present: []byte("check-present"), absent: []byte("check-absent"), written: []byte("check-written")}
+	fixture.presentRaw = seedRelationDocument(t, fixture.relationBundleFixture, 3, 1,
+		fixture.present, `{"email":"present@example.com"}`)
+	return fixture
+}
+
+func (fixture checkKindFixture) passingBatches() []replication.RelationMutationBatch {
+	return []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{
+		checkDigestEqual(fixture.present, fixture.presentRaw),
+		checkAbsent(fixture.absent),
+		{Kind: replication.MutationPut, Key: fixture.written, Value: []byte(`{"email":"written@example.com"}`)},
+	}}}
+}
+
+// TestTransactionCheckKindsHoldIntentsAndChangeNoRow drives passing checks
+// through prepare and both finishes: each check takes an intent until the
+// decision, contributes no row and no affected-row count, and releases with
+// the rest of the transaction.
+func TestTransactionCheckKindsHoldIntentsAndChangeNoRow(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		name := "abort"
+		if commit {
+			name = "commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			fixture := newCheckKindFixture(t)
+			id := transactionCodecID(210)
+			result := applyTransactionCommand(t, fixture.machine, 4,
+				fusedPrepareCommand(t, fixture.relationBundleFixture, id, fixture.passingBatches()))
+			if result.Revision != 2 || fixture.machine.state.TransactionIntentRows != 3 {
+				t.Fatalf("check prepare result=%+v state=%+v", result, fixture.machine.state)
+			}
+			for _, key := range [][]byte{fixture.present, fixture.absent, fixture.written} {
+				assertKeyIntentHeld(t, fixture.machine, key, true)
+			}
+			// A plain write to a key held only by a check is refused while the
+			// intent stands, as is a competing fused prepare.
+			blocked := fixture.command(t, 2, replication.RelationMutationBatch{Relation: 1,
+				Mutations: []replication.Mutation{{Kind: replication.MutationPut, Key: fixture.absent,
+					Value: []byte(`{"email":"sneak@example.com"}`)}}})
+			if _, err := fixture.machine.ApplyNormal(normalMeta(5), blocked); err != nil {
+				t.Fatal(err)
+			}
+			if completion, _, _ := openMutationCompletion(t, fixture.machine, blocked); completion.ResultCode != ResultIntentBusy {
+				t.Fatalf("plain write under a check intent result=%d", completion.ResultCode)
+			}
+			competitor := transactionCodecID(211)
+			code, _, err := applyTransactionCommandCode(t, fixture.machine, 6, fusedPrepareCommand(
+				t, fixture.relationBundleFixture, competitor,
+				intentConflictPutBatches(fixture.present, `{"email":"changed@example.com"}`)))
+			if err != nil || code != ResultIndexConflict {
+				t.Fatalf("competing prepare over a check intent=%d err=%v", code, err)
+			}
+			operation := distributedtxn.ReplicatedAbortReleaseTarget
+			if commit {
+				operation = distributedtxn.ReplicatedApplyReleaseTarget
+			}
+			finish := applyTransactionCommand(t, fixture.machine, 7,
+				fusedFinishCommand(t, fixture.relationBundleFixture, id, operation))
+			if commit != finish.AffectedRowsValid || commit && finish.AffectedRows != 1 {
+				t.Fatalf("finish result=%+v", finish)
+			}
+			if fixture.machine.state.TransactionIntentRows != 0 || fixture.machine.state.ActiveTransactionCount != 0 {
+				t.Fatalf("intents after finish: %+v", fixture.machine.state)
+			}
+			for _, key := range [][]byte{fixture.present, fixture.absent, fixture.written} {
+				assertKeyIntentHeld(t, fixture.machine, key, false)
+			}
+			raw, found, err := fixture.base.Collection.AppendRaw(nil, fixture.present)
+			if err != nil || !found || string(raw) != string(fixture.presentRaw) {
+				t.Fatalf("checked row changed: %q found=%v err=%v", raw, found, err)
+			}
+			if _, found, err = fixture.base.Collection.AppendRaw(nil, fixture.absent); err != nil || found {
+				t.Fatalf("absence-checked row found=%v err=%v", found, err)
+			}
+			if _, found, err = fixture.base.Collection.AppendRaw(nil, fixture.written); err != nil || found != commit {
+				t.Fatalf("written row found=%v err=%v", found, err)
+			}
+		})
+	}
+}
+
+// TestTransactionCheckOnlyBatchAppliesZeroRows takes a transaction made only
+// of checks through prepare and apply-release.
+func TestTransactionCheckOnlyBatchAppliesZeroRows(t *testing.T) {
+	fixture := newCheckKindFixture(t)
+	id := transactionCodecID(212)
+	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{
+		checkDigestEqual(fixture.present, fixture.presentRaw), checkAbsent(fixture.absent),
+	}}}
+	applyTransactionCommand(t, fixture.machine, 4, fusedPrepareCommand(t, fixture.relationBundleFixture, id, batches))
+	chain := fixture.machine.state.DataChainDigest
+	finish := applyTransactionCommand(t, fixture.machine, 5,
+		fusedFinishCommand(t, fixture.relationBundleFixture, id, distributedtxn.ReplicatedApplyReleaseTarget))
+	if !finish.AffectedRowsValid || finish.AffectedRows != 0 || finish.Revision != 4 {
+		t.Fatalf("check-only finish=%+v", finish)
+	}
+	if fixture.machine.state.DataChainDigest != chain || fixture.machine.state.TransactionIntentRows != 0 {
+		t.Fatalf("check-only finish changed data or kept intents: %+v", fixture.machine.state)
+	}
+}
+
+// TestTransactionFailedCheckIsRejectedVote covers each failing assertion,
+// and a check folded with another mutation of the same key.
+func TestTransactionFailedCheckIsRejectedVote(t *testing.T) {
+	for name, mutations := range map[string]func(checkKindFixture) []replication.Mutation{
+		"absent check over present row": func(f checkKindFixture) []replication.Mutation {
+			return []replication.Mutation{checkAbsent(f.present)}
+		},
+		"digest check over absent row": func(f checkKindFixture) []replication.Mutation {
+			return []replication.Mutation{checkDigestEqual(f.absent, f.presentRaw)}
+		},
+		"digest check over changed row": func(f checkKindFixture) []replication.Mutation {
+			return []replication.Mutation{checkDigestEqual(f.present, append([]byte(nil), `{"email":"stale@example.com"}`...))}
+		},
+		"check folded with a write": func(f checkKindFixture) []replication.Mutation {
+			return []replication.Mutation{checkAbsent(f.written),
+				{Kind: replication.MutationPut, Key: f.written, Value: []byte(`{"email":"w@example.com"}`)}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newCheckKindFixture(t)
+			id := transactionCodecID(213)
+			batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: mutations(fixture)}}
+			code, result, err := applyTransactionCommandCode(t, fixture.machine, 4,
+				fusedPrepareCommand(t, fixture.relationBundleFixture, id, batches))
+			if err != nil || code != ResultIndexConflict || result.Revision != 3 {
+				t.Fatalf("failed check completion=%d %+v err=%v", code, result, err)
+			}
+			assertRejectedVote(t, fixture.relationBundleFixture, id)
+			if fixture.machine.state.TransactionIntentRows != 0 {
+				t.Fatalf("rejected check kept intents: %+v", fixture.machine.state)
+			}
+		})
+	}
+}
+
+// TestTransactionCheckReplayIsDeterministicAcrossReopen applies the same
+// check-carrying history to two replicas, checkpointing and reopening one
+// while its check intents are held, and requires identical state and
+// completions at every step.
+func TestTransactionCheckReplayIsDeterministicAcrossReopen(t *testing.T) {
+	left, right := newCheckKindFixture(t), newCheckKindFixture(t)
+	id, rejected := transactionCodecID(214), transactionCodecID(215)
+	steps := func(fixture checkKindFixture) [][]byte {
+		return [][]byte{
+			fusedPrepareCommand(t, fixture.relationBundleFixture, id, fixture.passingBatches()),
+			fusedPrepareCommand(t, fixture.relationBundleFixture, rejected, []replication.RelationMutationBatch{{
+				Relation: 1, Mutations: []replication.Mutation{checkAbsent(fixture.absent)}}}),
+			fusedFinishCommand(t, fixture.relationBundleFixture, id, distributedtxn.ReplicatedApplyReleaseTarget),
+		}
+	}
+	leftSteps, rightSteps := steps(left), steps(right)
+	leftMachine, rightMachine := left.machine, right.machine
+	for index := range leftSteps {
+		if index == 1 {
+			rightMachine = reopenRelationBundleFixture(t, right.relationBundleFixture)
+		}
+		leftCode, leftResult, leftErr := applyTransactionCommandCode(t, leftMachine, uint64(4+index), leftSteps[index])
+		rightCode, rightResult, rightErr := applyTransactionCommandCode(t, rightMachine, uint64(4+index), rightSteps[index])
+		if leftErr != nil || rightErr != nil || leftCode != rightCode || leftResult != rightResult {
+			t.Fatalf("step %d left=%d %+v %v right=%d %+v %v", index,
+				leftCode, leftResult, leftErr, rightCode, rightResult, rightErr)
+		}
+		if !reflect.DeepEqual(leftMachine.state, rightMachine.state) {
+			t.Fatalf("step %d state diverged:\nleft=%+v\nright=%+v", index, leftMachine.state, rightMachine.state)
+		}
+	}
+}
+
+// TestCheckAbsentRunsOwnershipFenceFromKeyAlone proves an absence check on a
+// key the shard no longer owns is a wrong-shard refusal, not a trivial pass
+// over a row that is merely absent here.
+func TestCheckAbsentRunsOwnershipFenceFromKeyAlone(t *testing.T) {
+	fixture := newRelationBundleFixture(t, true)
+	fixture.machine.state.Binding.OwnedRange = distribution.KeyRange{
+		End: distribution.KeyspaceEnd{Point: distribution.KeyspacePoint{0x80}},
+	}
+	fixture.machine.binding.OwnedRange = fixture.machine.state.Binding.OwnedRange
+	fixture.machine.relations[0].target.Validator = mutationOwnershipValidator{
+		MutationValidator: fixture.machine.relations[0].target.Validator,
+	}
+	for index, test := range []struct {
+		key  []byte
+		want uint32
+	}{{[]byte{0x20}, ResultApplied}, {[]byte{0x90}, ResultWrongShard}} {
+		command := fixture.command(t, uint64(index+1), replication.RelationMutationBatch{
+			Relation: 1, Mutations: []replication.Mutation{checkAbsent(test.key)},
+		})
+		if _, err := fixture.machine.ApplyNormal(normalMeta(uint64(3+index)), command); err != nil {
+			t.Fatal(err)
+		}
+		if code := bundleCompletionResult(t, fixture.machine, command); code != test.want {
+			t.Fatalf("absence check on %x result=%d, want %d", test.key, code, test.want)
+		}
 	}
 }

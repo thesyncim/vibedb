@@ -1144,7 +1144,12 @@ func (m *Machine) planTargetStageWithVote(
 		payloads = payloadArena[:0]
 	}
 	seenIntents := make(map[[transactionIntentKeyBytes]byte][]byte, command.MutationCount())
+	// A fused prepare that meets another transaction's intent votes no, as a
+	// failed condition does. It never waits: the vote is decided here, at
+	// apply, from the replicated intent rows alone.
+	foreignIntent := false
 	relations := command.RelationBatches()
+relationLoop:
 	for relations.Next() {
 		batch := relations.Batch()
 		relationRow, err := AppendTransactionRelationPayload(nil, control.ID, batch)
@@ -1186,6 +1191,10 @@ func (m *Machine) planTargetStageWithVote(
 					return transactionCommandPlan{}, openErr
 				}
 				if intent.ID != control.ID {
+					if prepare {
+						foreignIntent = true
+						break relationLoop
+					}
 					plan.rows = plan.rows[:0]
 					return transactionConflict(plan), nil
 				}
@@ -1214,11 +1223,18 @@ func (m *Machine) planTargetStageWithVote(
 	state, revision := distributedtxn.TargetStaged, uint64(1)
 	var finishPlan commandPlan
 	if prepare {
-		changes, spans, digest, _, code, err := m.planStoredTransactionMutations(
-			command, payloads, plan.command.dataChainDigest, relationSnapshots, nil,
-		)
-		if err != nil {
-			return transactionCommandPlan{}, err
+		var changes []finalMutation
+		var spans []plannedRelationChanges
+		var digest [sha256.Size]byte
+		code := uint32(ResultIndexConflict)
+		if !foreignIntent {
+			var err error
+			changes, spans, digest, _, code, err = m.planStoredTransactionMutations(
+				command, payloads, plan.command.dataChainDigest, relationSnapshots, nil,
+			)
+			if err != nil {
+				return transactionCommandPlan{}, err
+			}
 		}
 		if code != ResultApplied && code != ResultIndexConflict && code != ResultWrongShard {
 			return transactionCommandPlan{}, fmt.Errorf(
@@ -1230,8 +1246,9 @@ func (m *Machine) planTargetStageWithVote(
 			state, revision = distributedtxn.TargetPrepared, 2
 			finishPlan = commandPlan{changes: changes, relations: spans, dataChainDigest: digest}
 		} else {
-			// A rejected vote retains only the compact control witness. No intent
-			// or mutation row becomes durable, so cleanup needs no proposal.
+			// A rejected vote, whether from a failed condition or a foreign
+			// intent, retains only the compact control witness. No intent or
+			// mutation row becomes durable, so cleanup needs no proposal.
 			state, revision = distributedtxn.TargetReleased, 3
 			plan.rows = plan.rows[:0]
 			residentMutation, residentIntent = 0, 0

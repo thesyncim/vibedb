@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,14 +236,13 @@ func (fixture intentConflictRF3) release(t testing.TB, ctx context.Context, grou
 	}
 }
 
-// TestDurableSQLRF3ForeignIntentAtPrepareStrandsRequest pins the pre-vote
-// behaviour over real RF3 owners and the full durable SQL runner. A request
-// whose remote participant meets another transaction's intent stops with an
-// unresolved shard refusal (the shard persisted no completion): it reaches no
-// terminal, stays in the open-request index, and keeps the intent its
-// coordinator begin installed. Releasing the other intent does not move it;
-// only a later retry can.
-func TestDurableSQLRF3ForeignIntentAtPrepareStrandsRequest(t *testing.T) {
+// TestDurableSQLRF3ForeignIntentAtPrepareAbortsDefinitely runs over real RF3
+// owners and the full durable SQL runner. A request whose remote participant
+// meets another transaction's intent receives a durable rejected vote: the
+// request reaches the aborted terminal in the same call, leaves the
+// open-request index, and releases the intent its coordinator begin took.
+// Nothing remains for the recovery driver. The other holder is untouched.
+func TestDurableSQLRF3ForeignIntentAtPrepareAbortsDefinitely(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	fixture := newIntentConflictRF3(t, ctx)
@@ -251,37 +251,113 @@ func TestDurableSQLRF3ForeignIntentAtPrepareStrandsRequest(t *testing.T) {
 	if open := fixture.openRequests(t, ctx); len(open) != 0 {
 		t.Fatalf("open requests before execution=%d", len(open))
 	}
-	planted := fixture.plantIntent(t, ctx, 1, "stranded-b", distributedtxn.ID{0x5a, 1})
+	planted := fixture.plantIntent(t, ctx, 1, "voted-b", distributedtxn.ID{0x5a, 1})
 
-	_, err := fixture.insertBoth(t, ctx, key, "stranded-a", "stranded-b")
-	if err == nil || errors.Is(err, gateway.ErrDurableSQLAborted) {
-		t.Fatalf("request meeting a foreign intent err=%v, want an undecided failure", err)
+	result, err := fixture.insertBoth(t, ctx, key, "voted-a", "voted-b")
+	if !errors.Is(err, gateway.ErrDurableSQLAborted) || result.TerminalRevision == 0 {
+		t.Fatalf("request meeting a foreign intent result=%+v err=%v, want the aborted terminal", result, err)
 	}
-	// The shard persisted nothing, so the proposer finds no completion: the
-	// error carries no participant-refused stall class, only an unresolved
-	// shard refusal that a later retry re-proposes.
-	if gateway.ClassifyDurableRequestStall(err) != gateway.DurableRequestStallNone {
-		t.Fatalf("request meeting a foreign intent stall class=%v err=%v", gateway.ClassifyDurableRequestStall(err), err)
+	if open := fixture.openRequests(t, ctx); len(open) != 0 {
+		t.Fatalf("open requests after the rejected vote=%+v", open)
 	}
-	t.Logf("request meeting a foreign intent: %v", err)
-	open := fixture.openRequests(t, ctx)
-	if len(open) != 1 || open[0].Key != key {
-		t.Fatalf("open requests after refusal=%+v, want the refused request", open)
+	if intent, found := fixture.pointIntent(t, ctx, 0, "voted-a"); intent || found {
+		t.Fatalf("aborted request left coordinator intent=%v row=%v", intent, found)
 	}
-	if intent, _ := fixture.pointIntent(t, ctx, 0, "stranded-a"); !intent {
-		t.Fatal("refused request released its coordinator intent")
+	if intent, _ := fixture.pointIntent(t, ctx, 1, "voted-b"); !intent {
+		t.Fatal("the rejected vote disturbed the other holder's intent")
 	}
-
-	strandedRevision := open[0].Revision
 	fixture.release(t, ctx, 1, planted)
-	if intent, _ := fixture.pointIntent(t, ctx, 1, "stranded-b"); intent {
-		t.Fatal("planted intent survived its release")
+	if intent, found := fixture.pointIntent(t, ctx, 1, "voted-b"); intent || found {
+		t.Fatalf("planted intent after release intent=%v row=%v", intent, found)
 	}
-	open = fixture.openRequests(t, ctx)
-	if len(open) != 1 || open[0].Key != key || open[0].Revision != strandedRevision {
-		t.Fatalf("open requests after the holder released=%+v", open)
+}
+
+// TestDurableSQLRF3CollidingRequestsCommitOneAbortOther races two durable SQL
+// requests that span two RF3 groups and insert the same primary key on one of
+// them. In every round exactly one commits; the other reaches a definite
+// abort (or, if it read the winner's intent before admission, is never
+// admitted). No request stays open and no intent survives. Requests that
+// collide on keys of both groups may also both abort: a vote never waits, so
+// crossing coordinators each meet the other's intent.
+func TestDurableSQLRF3CollidingRequestsCommitOneAbortOther(t *testing.T) {
+	rounds := 16
+	if testing.Short() {
+		rounds = 4
 	}
-	if intent, _ := fixture.pointIntent(t, ctx, 0, "stranded-a"); !intent {
-		t.Fatal("stranded request lost its coordinator intent without a decision")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(rounds)*30*time.Second+60*time.Second)
+	defer cancel()
+	fixture := newIntentConflictRF3(t, ctx)
+	var aborted, notAdmitted int
+	for round := 0; round < rounds; round++ {
+		a := "collide-a-" + string(rune('a'+round))
+		b := [2]string{"own-b-" + string(rune('a'+round)), "own-b-" + string(rune('A'+round))}
+		keys := [2]requestledger.RequestKey{
+			fixture.requestKey(byte(2*round+1), 1), fixture.requestKey(byte(2*round+2), 1),
+		}
+		for _, key := range keys {
+			fixture.openLane(t, ctx, key)
+		}
+		var errs [2]error
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for index := range keys {
+			wg.Add(1)
+			go func(index int) {
+				defer wg.Done()
+				<-start
+				// An unknown proposal outcome or a leaderless moment under load
+				// is resumed by the caller's retry of the same request
+				// identity, as a client does.
+				for attempt := 0; attempt < 8; attempt++ {
+					_, errs[index] = fixture.insertBoth(t, ctx, keys[index], a, b[index])
+					if !errors.Is(errs[index], raftservice.ErrOutcomeUnknown) &&
+						!errors.Is(errs[index], gateway.ErrReplicatedLeader) {
+						return
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}(index)
+		}
+		close(start)
+		wg.Wait()
+		// The durable outcome, not the caller's view of one invocation, is the
+		// oracle: a retried identity can report that this invocation did not
+		// admit it although an earlier invocation did.
+		for index, err := range errs {
+			switch {
+			case err == nil:
+			case errors.Is(err, gateway.ErrDurableSQLAborted):
+				aborted++
+			case errors.Is(err, gateway.ErrDurableSQLNotAdmitted):
+				notAdmitted++
+			default:
+				t.Fatalf("round %d request %d err=%v", round, index, err)
+			}
+		}
+		if open := fixture.openRequests(t, ctx); len(open) != 0 {
+			t.Fatalf("round %d open requests=%+v errs=%v", round, open, errs)
+		}
+		if intent, found := fixture.pointIntent(t, ctx, 0, a); intent || !found {
+			t.Fatalf("round %d shared key intent=%v row=%v", round, intent, found)
+		}
+		committed := 0
+		for index, identifier := range b {
+			intent, found := fixture.pointIntent(t, ctx, 1, identifier)
+			if intent {
+				t.Fatalf("round %d request %d own key kept an intent", round, index)
+			}
+			if found {
+				committed++
+				if errs[index] != nil && !errors.Is(errs[index], gateway.ErrDurableSQLNotAdmitted) {
+					t.Fatalf("round %d request %d committed but reported %v", round, index, errs[index])
+				}
+			} else if errs[index] == nil {
+				t.Fatalf("round %d request %d reported success without its row", round, index)
+			}
+		}
+		if committed != 1 {
+			t.Fatalf("round %d committed=%d errs=%v", round, committed, errs)
+		}
 	}
+	t.Logf("rounds=%d aborted=%d not-admitted=%d", rounds, aborted, notAdmitted)
 }

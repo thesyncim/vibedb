@@ -73,7 +73,8 @@ func (m *Machine) reserveCanonicalMutations() bool {
 		iterator := batch.Mutations()
 		for iterator.Next() {
 			mutation := iterator.Mutation()
-			if mutation.Kind == replication.MutationDelete || mutation.Kind == replication.MutationDeleteDigestEqual {
+			if mutation.Kind == replication.MutationDelete || mutation.Kind == replication.MutationDeleteDigestEqual ||
+				mutation.Kind.Check() {
 				continue
 			}
 			bound := canonicalMutationUpperBytes(mutation.Value)

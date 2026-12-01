@@ -1386,9 +1386,9 @@ func transactionMutationValid(mutation replication.Mutation) bool {
 		replication.MutationPutAbsent, replication.MutationPutPresent, replication.MutationPutIfAbsent:
 		return len(mutation.Value) > 0 && len(mutation.Value) <= replication.MaxMutationValueBytes &&
 			zeroExpected
-	case replication.MutationDelete:
+	case replication.MutationDelete, replication.MutationCheckAbsent:
 		return len(mutation.Value) == 0 && zeroExpected
-	case replication.MutationDeleteDigestEqual:
+	case replication.MutationDeleteDigestEqual, replication.MutationCheckDigestEqual:
 		return len(mutation.Value) == 0 && mutation.ExpectedValueLength > 0 &&
 			mutation.ExpectedValueLength <= replication.MaxMutationValueBytes &&
 			mutation.ExpectedValueDigest != (replication.Digest{})
