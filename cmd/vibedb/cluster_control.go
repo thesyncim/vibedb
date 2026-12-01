@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"time"
 
@@ -143,36 +144,55 @@ func runClusterControl(operation string, arguments []string) int {
 }
 
 func printClusterResponse(response clustercontrol.Response, asJSON bool) error {
+	return writeClusterResponse(os.Stdout, response, asJSON)
+}
+
+func writeClusterResponse(out io.Writer, response clustercontrol.Response, asJSON bool) error {
 	if asJSON {
 		raw, err := clustercontrol.EncodeResponse(response)
 		if err != nil {
 			return err
 		}
-		_, err = os.Stdout.Write(raw)
+		_, err = out.Write(raw)
 		return err
 	}
-	fmt.Fprintf(os.Stdout, "op=%s ok=%t request_id=%s", response.Op, response.OK, response.RequestID)
+	fmt.Fprintf(out, "op=%s ok=%t request_id=%s", response.Op, response.OK, response.RequestID)
 	if response.OperationID != "" {
-		fmt.Fprintf(os.Stdout, " operation_id=%s", response.OperationID)
+		fmt.Fprintf(out, " operation_id=%s", response.OperationID)
 	}
 	if response.State != "" {
-		fmt.Fprintf(os.Stdout, " state=%s", response.State)
+		fmt.Fprintf(out, " state=%s", response.State)
 	}
-	fmt.Fprintf(os.Stdout, " catalog_generation=%d directory_revision=%d safe_to_stop=%t\n",
+	fmt.Fprintf(out, " catalog_generation=%d directory_revision=%d safe_to_stop=%t\n",
 		response.CatalogGeneration, response.DirectoryRevision, response.SafeToStop)
 	for _, node := range response.Nodes {
-		fmt.Fprintf(os.Stdout, "node=%s incarnation=%d lifecycle=%s revision=%d catalog_generation=%d safe_to_stop=%t\n",
+		fmt.Fprintf(out, "node=%s incarnation=%d lifecycle=%s revision=%d catalog_generation=%d safe_to_stop=%t\n",
 			node.NodeID, node.Incarnation, node.Lifecycle, node.Revision, node.CatalogGeneration, node.SafeToStop)
 	}
 	for _, blocker := range response.Blockers {
-		fmt.Fprintf(os.Stdout, "blocker=%s detail=%s", blocker.Code, blocker.Detail)
+		fmt.Fprintf(out, "blocker=%s detail=%s", blocker.Code, blocker.Detail)
 		if blocker.NodeID != "" {
-			fmt.Fprintf(os.Stdout, " node=%s incarnation=%d revision=%d", blocker.NodeID, blocker.NodeIncarnation, blocker.Revision)
+			fmt.Fprintf(out, " node=%s incarnation=%d revision=%d", blocker.NodeID, blocker.NodeIncarnation, blocker.Revision)
 		}
-		fmt.Fprintln(os.Stdout)
+		fmt.Fprintln(out)
+	}
+	for _, advisory := range response.Advisories {
+		fmt.Fprintf(out, "advisory=%s", advisory.Code)
+		if advisory.Replicas != 0 {
+			fmt.Fprintf(out, " replicas=%d", advisory.Replicas)
+		}
+		fmt.Fprintf(out, " detail=%s\n", advisory.Detail)
+	}
+	for _, enrollment := range response.Enrollments {
+		fmt.Fprintf(out, "enrollment group=%s ordinal=%d state=%s target=%s",
+			enrollment.Group, enrollment.ReplicaOrdinal, enrollment.State, enrollment.TargetNodeID)
+		if enrollment.MoveOperationID != "" {
+			fmt.Fprintf(out, " move_operation_id=%s", enrollment.MoveOperationID)
+		}
+		fmt.Fprintln(out)
 	}
 	if response.Error != "" {
-		fmt.Fprintf(os.Stdout, "error=%s\n", response.Error)
+		fmt.Fprintf(out, "error=%s\n", response.Error)
 	}
 	return nil
 }

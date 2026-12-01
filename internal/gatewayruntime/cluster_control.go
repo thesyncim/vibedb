@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/scaling"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	vibejson "github.com/thesyncim/vibejson"
 )
@@ -78,6 +79,7 @@ func (backend *ScalingOperatorBackend) ExecuteClusterControl(ctx context.Context
 	}
 	var operation [32]byte
 	var err error
+	var notices []clustercontrol.Advisory
 	switch request.Op {
 	case clustercontrol.OpNodes:
 		return backend.nodesResponse(ctx, response)
@@ -86,7 +88,7 @@ func (backend *ScalingOperatorBackend) ExecuteClusterControl(ctx context.Context
 			return backend.observeResponse(ctx, response, operation, request.WaitMillis)
 		}
 	case clustercontrol.OpJoin:
-		operation, err = backend.submitJoin(context.WithoutCancel(ctx), request)
+		operation, notices, err = backend.submitJoin(context.WithoutCancel(ctx), request)
 	case clustercontrol.OpRebalance:
 		operation, err = backend.submitRebalance(context.WithoutCancel(ctx), request)
 	case clustercontrol.OpDecommission:
@@ -100,6 +102,7 @@ func (backend *ScalingOperatorBackend) ExecuteClusterControl(ctx context.Context
 	}
 	response.OK = true
 	response.OperationID = hex.EncodeToString(operation[:])
+	response.Advisories = notices
 	if request.WaitMillis != 0 {
 		return backend.observeResponse(ctx, response, operation, request.WaitMillis)
 	}
@@ -107,31 +110,42 @@ func (backend *ScalingOperatorBackend) ExecuteClusterControl(ctx context.Context
 	return response
 }
 
-func (backend *ScalingOperatorBackend) submitJoin(ctx context.Context, request clustercontrol.Request) ([32]byte, error) {
+func (backend *ScalingOperatorBackend) submitJoin(ctx context.Context, request clustercontrol.Request) ([32]byte, []clustercontrol.Advisory, error) {
 	if request.NodeDescriptor == nil {
-		return [32]byte{}, clustercontrol.ErrInvalidNodeDescriptor
+		return [32]byte{}, nil, clustercontrol.ErrInvalidNodeDescriptor
 	}
 	descriptor := *request.NodeDescriptor
 	node, err := scalingNodeRecordFromDescriptor(descriptor, currentCatalogGeneration(ctx, backend.catalog))
 	if err != nil {
-		return [32]byte{}, err
+		return [32]byte{}, nil, err
 	}
 	if existing, readErr := backend.directory.ReadNode(ctx, node.NodeID, node.Incarnation); readErr == nil {
 		if !samePublicNodeRecord(existing, node) {
-			return [32]byte{}, fmt.Errorf("node %s incarnation %d is already registered with a different public identity", nodeIDHex(node.NodeID), node.Incarnation)
+			return [32]byte{}, nil, fmt.Errorf("node %s incarnation %d is already registered with a different public identity", nodeIDHex(node.NodeID), node.Incarnation)
 		}
 	} else if !errors.Is(readErr, gateway.ErrScalingNodeMissing) {
-		return [32]byte{}, readErr
+		return [32]byte{}, nil, readErr
 	} else if err = backend.writer.PutNode(ctx, node, 0); err != nil {
-		return [32]byte{}, err
+		return [32]byte{}, nil, err
 	}
 	target := gateway.NodeReference{NodeID: node.NodeID, Incarnation: node.Incarnation}
 	intent, err := backend.newIntent(ctx, gateway.ScalingScaleOut, request.RequestID, gateway.NodeReference{}, []gateway.NodeReference{target}, 0, 4096, 1<<62, 0)
 	if err != nil {
-		return [32]byte{}, err
+		return [32]byte{}, nil, err
 	}
 	operation, err := backend.submitOrReuseIntent(ctx, intent)
-	return operation, err
+	if err != nil {
+		return [32]byte{}, nil, err
+	}
+	// The notice is advisory: a directory read failure must not turn an
+	// admitted join into a reported failure.
+	var notices []clustercontrol.Advisory
+	if nodes, listErr := backend.directory.ListNodes(ctx); listErr == nil {
+		if notice, shared := sharedFailureDomainAdvisory(nodes, node); shared {
+			notices = append(notices, notice)
+		}
+	}
+	return operation, notices, nil
 }
 
 func (backend *ScalingOperatorBackend) submitRebalance(ctx context.Context, request clustercontrol.Request) ([32]byte, error) {
@@ -226,6 +240,9 @@ func (backend *ScalingOperatorBackend) nodesResponse(ctx context.Context, respon
 		return bytesCompareNodeRecords(left, right)
 	})
 	response.OK = true
+	// The node-wide pacing totals let an operator (or a qualification) take
+	// a baseline before submitting an operation.
+	response.Budget = backend.budgetStatus()
 	response.CatalogGeneration = generation
 	response.DirectoryRevision = revision
 	response.GroupInventoryDigest = progress.inventoryDigest
@@ -306,6 +323,8 @@ func (backend *ScalingOperatorBackend) observeOnce(ctx context.Context, response
 	response.ApplicationGroupsMoved = progress.applicationGroupsMoved
 	response.InternalGroupsMoved = progress.internalGroupsMoved
 	response.GroupInventoryDigest = progress.inventoryDigest
+	response.Enrollments = progress.enrollments
+	response.Advisories = append(slices.Clip(response.Advisories), clusterUnplacedAdvisories(intent)...)
 	response.Nodes, response.CatalogGeneration, response.DirectoryRevision = backend.nodeStatuses(ctx)
 	if intent.Request.Kind == gateway.ScalingScaleIn || intent.Request.Kind == gateway.ScalingDecommission {
 		node, nodeErr := backend.directory.ReadNode(ctx, intent.Request.Drain.NodeID, intent.Request.Drain.Incarnation)
@@ -371,6 +390,61 @@ func (backend *ScalingOperatorBackend) observeOnce(ctx context.Context, response
 	return response
 }
 
+// clusterUnplacedAdvisories renders the terminal advisory outcome of a
+// completed scale-out or rebalance: replicas that stayed in place because
+// every target that could receive them violated a placement constraint.
+func clusterUnplacedAdvisories(intent gateway.ScalingIntent) []clustercontrol.Advisory {
+	if len(intent.Unplaced) == 0 {
+		return nil
+	}
+	target := "any other storage node"
+	if intent.Request.Kind == gateway.ScalingScaleOut {
+		target = "the requested target"
+	}
+	result := make([]clustercontrol.Advisory, 0, len(intent.Unplaced))
+	for _, unplaced := range intent.Unplaced {
+		var reason string
+		switch unplaced.Code {
+		case scaling.BlockerFailureDomain:
+			reason = "its failure domain is already used by another replica of the group"
+		case scaling.BlockerExistingMember:
+			reason = "it already hosts a replica of the group"
+		default:
+			reason = "it violates a placement constraint"
+		}
+		result = append(result, clustercontrol.Advisory{
+			Code: "unplaced_" + strings.ReplaceAll(unplaced.Code, "-", "_"), Replicas: unplaced.Replicas,
+			Detail: fmt.Sprintf("completed with %d replicas not movable to %s: %s (%s); they remain on their current nodes",
+				unplaced.Replicas, target, unplaced.Code, reason),
+		})
+	}
+	return result
+}
+
+// sharedFailureDomainAdvisory warns, without rejecting, that a joining node
+// shares its operator-assigned failure domain with existing storage nodes.
+// Placement never puts two replicas of one group in one failure domain, so
+// such a node cannot receive a replica of a group already served there.
+func sharedFailureDomainAdvisory(nodes []gateway.NodeRecord, joining gateway.NodeRecord) (clustercontrol.Advisory, bool) {
+	if joining.Roles&gateway.NodeRoleStorage == 0 {
+		return clustercontrol.Advisory{}, false
+	}
+	shared := 0
+	for _, node := range nodes {
+		if node.NodeID == joining.NodeID || node.Roles&gateway.NodeRoleStorage == 0 ||
+			node.Lifecycle == gateway.NodeDecommissioned || node.FailureDomain != joining.FailureDomain {
+			continue
+		}
+		shared++
+	}
+	if shared == 0 {
+		return clustercontrol.Advisory{}, false
+	}
+	return clustercontrol.Advisory{Code: "shared_failure_domain",
+		Detail: fmt.Sprintf("failure domain %q is shared with %d existing storage node(s); groups already served in that domain keep their replica there and are not moved to this node",
+			joining.FailureDomain, shared)}, true
+}
+
 func (backend *ScalingOperatorBackend) budgetStatus() *clustercontrol.BudgetStatus {
 	if backend == nil || backend.distributedMetrics == nil {
 		return nil
@@ -390,6 +464,7 @@ type clusterControlProgress struct {
 	internalGroupsMoved    uint32
 	inventoryDigest        string
 	moveFailure            string
+	enrollments            []clustercontrol.EnrollmentStatus
 }
 
 // progress derives operator-visible movement facts from the current catalog
@@ -444,6 +519,16 @@ func (backend *ScalingOperatorBackend) progress(ctx context.Context, parent gate
 				}
 				if row.State > enrollmentStateForPhase(result.phase) {
 					result.phase = enrollmentPhaseName(row.State)
+				}
+				if len(result.enrollments) < clustercontrol.MaxEnrollments {
+					enrollment := clustercontrol.EnrollmentStatus{
+						Group: hex.EncodeToString(row.Group.GroupID[:]), ReplicaOrdinal: row.ReplicaOrdinal,
+						State: enrollmentPhaseName(row.State), TargetNodeID: nodeIDHex(row.Target.Node),
+					}
+					if row.MoveOperationID != ([32]byte{}) {
+						enrollment.MoveOperationID = hex.EncodeToString(row.MoveOperationID[:])
+					}
+					result.enrollments = append(result.enrollments, enrollment)
 				}
 				if result.moveFailure == "" && row.MoveOperationID != ([32]byte{}) && backend.moveFailure != nil {
 					if detail := backend.moveFailure(row.MoveOperationID); detail != "" {

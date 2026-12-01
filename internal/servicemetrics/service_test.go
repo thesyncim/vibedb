@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,8 +136,8 @@ func TestAuthenticatedMetricsServiceReturnsOnlyExactLocalGroup(t *testing.T) {
 	}}).ReadGroup(t.Context(), unknown); err == nil {
 		t.Fatal("unknown group accepted")
 	}
-	if err = <-done; err == nil {
-		t.Fatal("server accepted unknown group")
+	if err = <-done; !errors.Is(err, ErrMetrics) || !strings.Contains(err.Error(), "group is not served by a local member") {
+		t.Fatalf("server unknown-group error = %v", err)
 	}
 }
 
@@ -158,8 +159,8 @@ func TestMetricsServiceRejectsGroupRequestWhenProviderHasNoGroupSupport(t *testi
 	}}).ReadGroup(t.Context(), group); err == nil {
 		t.Fatal("group request succeeded without a GroupProvider")
 	}
-	if err = <-done; !errors.Is(err, ErrMetrics) {
-		t.Fatalf("server error = %v, want ErrMetrics", err)
+	if err = <-done; !errors.Is(err, ErrMetrics) || !strings.Contains(err.Error(), "provider does not serve group metrics") {
+		t.Fatalf("server error = %v, want ErrMetrics naming the missing group provider", err)
 	}
 }
 

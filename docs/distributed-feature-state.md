@@ -1281,9 +1281,12 @@ _Evidence:_ [E379](#evidence-379), [E380](#evidence-380), [E381](#evidence-381)
 
 The designated controller frontend enrolls empty nodes, plans replica moves over the complete
 route inventory including catalog, request-ledger, internal, and application groups, drains
-retiring nodes, and records safe-to-stop only after a fresh, complete reference scan.
+retiring nodes, and records safe-to-stop only after a fresh, complete reference scan. A join or
+rebalance completes when the only remaining moves would put two replicas of a group on one node
+or in one failure domain, and its status counts the replicas left in place; a decommission in
+that topology stays blocked.
 
-_Evidence:_ [E382](#evidence-382), [E383](#evidence-383)
+_Evidence:_ [E382](#evidence-382), [E383](#evidence-383), [E384](#evidence-384), [E385](#evidence-385)
 
 **Development command — Partial**
 
@@ -1291,7 +1294,7 @@ vibedb cluster nodes, join, rebalance, decommission, and status drive durable op
 an authenticated frontend. No shipped command creates the operator credential, the empty-node
 preparation manifest, or the public node descriptor.
 
-_Evidence:_ [E384](#evidence-384)
+_Evidence:_ [E386](#evidence-386)
 
 **Qualification — Partial**
 
@@ -1301,7 +1304,7 @@ pacing, and a cold restart of every catalog voter. It uses a named shared-runner
 profile. It covers one fixture topology; larger clusters and other device classes are not
 qualified.
 
-_Evidence:_ [E385](#evidence-385)
+_Evidence:_ [E387](#evidence-387)
 
 
 </details>
@@ -1315,7 +1318,7 @@ Frontend drain records move through prepared, enforcing, and retired states boun
 record, service fence, and session revision. Prepared acknowledgement cuts bind the receiver
 roster, source identity, and digest.
 
-_Evidence:_ [E386](#evidence-386), [E387](#evidence-387)
+_Evidence:_ [E388](#evidence-388), [E389](#evidence-389)
 
 **Integrated — Yes**
 
@@ -1324,14 +1327,14 @@ sessions keep running. The catalog publishes a continuation grant for sockets ac
 the fence, and each receiver installs it only after the complete committed service cut. The
 drain record and node directory advance together.
 
-_Evidence:_ [E388](#evidence-388), [E389](#evidence-389), [E390](#evidence-390)
+_Evidence:_ [E390](#evidence-390), [E391](#evidence-391), [E392](#evidence-392)
 
 **Development command — Yes**
 
 vibedb cluster decommission drains the retiring node's embedded frontend. There is no timeout or
 forced close: safe_to_stop stays false while a client connection to that frontend remains open.
 
-_Evidence:_ [E384](#evidence-384), [E391](#evidence-391)
+_Evidence:_ [E386](#evidence-386), [E393](#evidence-393)
 
 **Qualification — Partial**
 
@@ -1341,7 +1344,7 @@ gate keeps a retiring-frontend session open, requires safe_to_stop to stay false
 disconnects, and verifies surviving sessions. No external gate covers a client that never
 disconnects.
 
-_Evidence:_ [E392](#evidence-392), [E393](#evidence-393), [E385](#evidence-385)
+_Evidence:_ [E394](#evidence-394), [E395](#evidence-395), [E387](#evidence-387)
 
 
 </details>
@@ -1356,7 +1359,7 @@ disk, and network rates. A pressure controller halves rates on backpressure, pau
 heavyweight phases under sustained severe pressure, and restores rates additively. Go scheduler
 latency is a separate CPU-contention signal that downshifts but never pauses.
 
-_Evidence:_ [E394](#evidence-394), [E395](#evidence-395), [E396](#evidence-396)
+_Evidence:_ [E396](#evidence-396), [E397](#evidence-397), [E398](#evidence-398)
 
 **Integrated — Yes**
 
@@ -1364,14 +1367,14 @@ Every snapshot source and target transfer on a physical node draws from the same
 node-log lane, a sampler reads submission backpressure, queue depth, and ready-queue wait every
 250 ms.
 
-_Evidence:_ [E397](#evidence-397)
+_Evidence:_ [E399](#evidence-399)
 
 **Development command — Partial**
 
 Physical nodes that use the shared node log apply pressure feedback. Per-group WAL processes use
 static budget rates.
 
-_Evidence:_ [E397](#evidence-397)
+_Evidence:_ [E399](#evidence-399)
 
 **Qualification — Partial**
 
@@ -1380,7 +1383,7 @@ hysteresis, pause and recovery, and scheduler-latency downshift. The seamless sc
 requires observed pacing during migration. The default rates are not tuned for a particular
 device class.
 
-_Evidence:_ [E398](#evidence-398), [E399](#evidence-399), [E385](#evidence-385)
+_Evidence:_ [E400](#evidence-400), [E401](#evidence-401), [E387](#evidence-387)
 
 
 </details>
@@ -1391,7 +1394,7 @@ Evidence is deduplicated across features. Links point to source or executable te
 repository.
 
 <details>
-<summary>399 unique source and test references</summary>
+<summary>401 unique source and test references</summary>
 
 1. <a id="evidence-1"></a>[gateway/catalog.go](../gateway/catalog.go) — `Snapshot`
 2. <a id="evidence-2"></a>[gateway/executor.go](../gateway/executor.go) — `Executor`
@@ -1776,22 +1779,24 @@ repository.
 381. <a id="evidence-381"></a>[internal/nodecontrol/control.go](../internal/nodecontrol/control.go) — `Record`
 382. <a id="evidence-382"></a>[internal/gatewayruntime/scaling_controller.go](../internal/gatewayruntime/scaling_controller.go) — `ScalingController`
 383. <a id="evidence-383"></a>[gateway/replicated_scaling_test.go](../gateway/replicated_scaling_test.go) — `TestReplicatedScalingReferenceScanBlocksRetirement`
-384. <a id="evidence-384"></a>[cmd/vibedb/cluster_control.go](../cmd/vibedb/cluster_control.go) — `runClusterControl`
-385. <a id="evidence-385"></a>[internal/gatewayruntime/seamless_scale_process_test.go](../internal/gatewayruntime/seamless_scale_process_test.go) — `TestSeamlessScaleInOutProcessQualification`
-386. <a id="evidence-386"></a>[gateway/frontend_drain.go](../gateway/frontend_drain.go) — `FrontendDrainRecord`
-387. <a id="evidence-387"></a>[internal/frontenddrain/prepared_ack.go](../internal/frontenddrain/prepared_ack.go) — `PreparedAckCut`
-388. <a id="evidence-388"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `BeginFrontendDrain`
-389. <a id="evidence-389"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `InstallFrontendContinuationGrant`
-390. <a id="evidence-390"></a>[gateway/frontend_drain_storage_test.go](../gateway/frontend_drain_storage_test.go) — `TestReplicatedFrontendDrainAtomicEnforceAndRetire`
-391. <a id="evidence-391"></a>[internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go](../internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go) — `TestScalingRetirementRequiresTerminalFrontendAckBeforeSafeToStop`
-392. <a id="evidence-392"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestFrontendDrainKeepsAcceptedNativeConnection`
-393. <a id="evidence-393"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestPreparedFrontendDrainRestartClosesAdmissionBeforeListenerAccept`
-394. <a id="evidence-394"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `Budget`
-395. <a id="evidence-395"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `DefaultConfig`
-396. <a id="evidence-396"></a>[internal/migrationbudget/scheduling.go](../internal/migrationbudget/scheduling.go) — `SchedulingLatencyProbe`
-397. <a id="evidence-397"></a>[cmd/vibedb-shard/rf3_migration_pressure.go](../cmd/vibedb-shard/rf3_migration_pressure.go) — `startMigrationPressureSampler`
-398. <a id="evidence-398"></a>[internal/migrationbudget/pressure_test.go](../internal/migrationbudget/pressure_test.go) — `TestPressureDownshiftsPausesAndRecoversWithHysteresis`
-399. <a id="evidence-399"></a>[internal/migrationbudget/scheduling_test.go](../internal/migrationbudget/scheduling_test.go) — `TestSchedulingPressureDownshiftsWithoutPausing`
+384. <a id="evidence-384"></a>[internal/gatewayruntime/scaling_constraint_completion_test.go](../internal/gatewayruntime/scaling_constraint_completion_test.go) — `TestScalingRunPassCompletesScaleOutIntoSharedFailureDomain`
+385. <a id="evidence-385"></a>[internal/gatewayruntime/scaling_constraint_completion_test.go](../internal/gatewayruntime/scaling_constraint_completion_test.go) — `TestScalingRunPassDecommissionWithoutAdmissibleTargetStaysBlocked`
+386. <a id="evidence-386"></a>[cmd/vibedb/cluster_control.go](../cmd/vibedb/cluster_control.go) — `runClusterControl`
+387. <a id="evidence-387"></a>[internal/gatewayruntime/seamless_scale_process_test.go](../internal/gatewayruntime/seamless_scale_process_test.go) — `TestSeamlessScaleInOutProcessQualification`
+388. <a id="evidence-388"></a>[gateway/frontend_drain.go](../gateway/frontend_drain.go) — `FrontendDrainRecord`
+389. <a id="evidence-389"></a>[internal/frontenddrain/prepared_ack.go](../internal/frontenddrain/prepared_ack.go) — `PreparedAckCut`
+390. <a id="evidence-390"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `BeginFrontendDrain`
+391. <a id="evidence-391"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `InstallFrontendContinuationGrant`
+392. <a id="evidence-392"></a>[gateway/frontend_drain_storage_test.go](../gateway/frontend_drain_storage_test.go) — `TestReplicatedFrontendDrainAtomicEnforceAndRetire`
+393. <a id="evidence-393"></a>[internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go](../internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go) — `TestScalingRetirementRequiresTerminalFrontendAckBeforeSafeToStop`
+394. <a id="evidence-394"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestFrontendDrainKeepsAcceptedNativeConnection`
+395. <a id="evidence-395"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestPreparedFrontendDrainRestartClosesAdmissionBeforeListenerAccept`
+396. <a id="evidence-396"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `Budget`
+397. <a id="evidence-397"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `DefaultConfig`
+398. <a id="evidence-398"></a>[internal/migrationbudget/scheduling.go](../internal/migrationbudget/scheduling.go) — `SchedulingLatencyProbe`
+399. <a id="evidence-399"></a>[cmd/vibedb-shard/rf3_migration_pressure.go](../cmd/vibedb-shard/rf3_migration_pressure.go) — `startMigrationPressureSampler`
+400. <a id="evidence-400"></a>[internal/migrationbudget/pressure_test.go](../internal/migrationbudget/pressure_test.go) — `TestPressureDownshiftsPausesAndRecoversWithHysteresis`
+401. <a id="evidence-401"></a>[internal/migrationbudget/scheduling_test.go](../internal/migrationbudget/scheduling_test.go) — `TestSchedulingPressureDownshiftsWithoutPausing`
 
 </details>
 

@@ -848,3 +848,234 @@ func TestPlanInFlightGroupFenceSurvivesUnrelatedCatalogHeads(t *testing.T) {
 		})
 	}
 }
+
+// placementScaleOutSecondWave models a second scale-out planning wave: every
+// group is served by nodes 1, 2 and 3, node 4 is the requested target, and
+// the first wave's single bootstrap copy has been published. When shareDomain
+// is true the target shares node 3's operator-assigned failure domain.
+func placementScaleOutSecondWave(t *testing.T, shareDomain bool) (first, second PlacementPlan) {
+	t.Helper()
+	fixture := newPlacementFixture(t, 2)
+	fixture.nodes = fixture.nodes[:4]
+	if shareDomain {
+		fixture.nodes[3].FailureDomain = fixture.nodes[2].FailureDomain
+	}
+	request := placementRequest(gateway.ScalingScaleOut, 4)
+	request.MaxMoves = 32
+	first, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.State != PlacementMoves || len(first.Moves) != 1 {
+		t.Fatalf("shareDomain=%v first wave = state %v moves %d blockers %+v", shareDomain, first.State, len(first.Moves), first.Blockers)
+	}
+	move := first.Moves[0]
+	shardIndex := -1
+	for index := range fixture.descriptors {
+		if fixture.descriptors[index].Group == move.Group {
+			shardIndex = index
+		}
+	}
+	if shardIndex < 0 {
+		t.Fatalf("move group not found: %+v", move)
+	}
+	target := fixture.nodes[3]
+	replicas := append([]gateway.ReplicatedReplicaDescriptor(nil), fixture.descriptors[shardIndex].Replicas...)
+	replicas[move.ReplicaOrdinal] = gateway.ReplicatedReplicaDescriptor{
+		Member: 4, Node: target.NodeID, StoreID: [16]byte{0xf4}, NodeIncarnation: target.Incarnation,
+		Endpoint: target.DataEndpoint, NativeEndpoint: target.NativeEndpoint, ControlEndpoint: target.ControlEndpoint,
+	}
+	fixture.descriptors[shardIndex].Replicas = replicas
+	fixture.endpoints[target.DataEndpoint] = target.DataAddress
+	fixture.endpoints[target.NativeEndpoint] = target.NativeAddress
+	fixture.endpoints[target.ControlEndpoint] = target.ControlAddress
+	manifest, err := fixture.config.Manifests[0].ReplaceShardLeader(
+		shardIndex, fixture.config.Manifests[0].Version()+1, int(move.ReplicaOrdinal), target.DataEndpoint, 1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.config.Manifests[0] = manifest
+	fixture.snapshot, err = gateway.NewSnapshotWithReplicatedMetadata(
+		fixture.config, fixture.endpoints, placementGeneration+1, nil, nil, fixture.descriptors,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for index := range fixture.nodes {
+		fixture.nodes[index].CatalogGeneration = placementGeneration + 1
+	}
+	for index := range fixture.demands {
+		fixture.demands[index].CatalogGeneration = placementGeneration + 1
+	}
+	fixture.nodes[3].Used[autosplit.ResourceLiveBytes] = 100
+	second, err = Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return first, second
+}
+
+func placementBlockerCodes(plan PlacementPlan) map[string]int {
+	codes := make(map[string]int, len(plan.Blockers))
+	for _, blocker := range plan.Blockers {
+		codes[blocker.Code]++
+	}
+	return codes
+}
+
+func placementAllBlockersAdvisory(plan PlacementPlan) bool {
+	for _, blocker := range plan.Blockers {
+		if !blocker.Advisory {
+			return false
+		}
+	}
+	return true
+}
+
+// A target that shares a failure domain with an existing replica is a normal
+// topology. Once the only remaining (source, target) pairs violate the
+// failure-domain constraint, the scale-out is settled, not blocked.
+func TestPlanScaleOutIntoSharedFailureDomainSettles(t *testing.T) {
+	_, distinct := placementScaleOutSecondWave(t, false)
+	if distinct.State != PlacementNoWork || distinct.HasMoves() || len(distinct.Unplaced) != 0 {
+		t.Fatalf("distinct-domain second wave = %+v", distinct)
+	}
+	_, shared := placementScaleOutSecondWave(t, true)
+	if shared.State != PlacementNoWork || shared.HasMoves() || shared.RemainingReplicas != 0 ||
+		!placementBlocker(shared, BlockerFailureDomain) || !placementAllBlockersAdvisory(shared) {
+		t.Fatalf("shared-domain second wave did not settle: %+v", shared)
+	}
+	if want := []PlacementAdvisory{{Code: BlockerFailureDomain, Replicas: 2}}; !reflect.DeepEqual(shared.Unplaced, want) {
+		t.Fatalf("shared-domain unplaced=%+v want %+v (blockers %v)", shared.Unplaced, want, placementBlockerCodes(shared))
+	}
+}
+
+// When every pair is constraint-excluded the empty target receives nothing at
+// all. The plan is still terminal, and Unplaced counts every replica.
+func TestPlanScaleOutFullyConstrainedTargetSettlesWithNoMoves(t *testing.T) {
+	fixture := newPlacementFixture(t, 2)
+	fixture.nodes = fixture.nodes[:4]
+	fixture.nodes[1].FailureDomain = fixture.nodes[0].FailureDomain
+	fixture.nodes[3].FailureDomain = fixture.nodes[0].FailureDomain
+	request := placementRequest(gateway.ScalingScaleOut, 4)
+	request.MaxMoves = 32
+	plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []PlacementAdvisory{{Code: BlockerFailureDomain, Replicas: 2 * gateway.ServingReplicaCount}}
+	if plan.State != PlacementNoWork || plan.HasMoves() || !placementAllBlockersAdvisory(plan) || !reflect.DeepEqual(plan.Unplaced, want) {
+		t.Fatalf("fully constrained scale-out = state %v moves %d unplaced %+v blockers %v",
+			plan.State, len(plan.Moves), plan.Unplaced, placementBlockerCodes(plan))
+	}
+}
+
+func TestPlanRebalanceWithNoAdmissibleHostIsNoWork(t *testing.T) {
+	t.Run("exactly_three_nodes", func(t *testing.T) {
+		fixture := newPlacementFixture(t, 2)
+		fixture.nodes = fixture.nodes[:3]
+		request := placementRequest(gateway.ScalingRebalance, 0)
+		request.MaxMoves = 32
+		plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []PlacementAdvisory{{Code: BlockerExistingMember, Replicas: 2 * gateway.ServingReplicaCount}}
+		if plan.State != PlacementNoWork || plan.HasMoves() || !placementAllBlockersAdvisory(plan) || !reflect.DeepEqual(plan.Unplaced, want) {
+			t.Fatalf("three-node rebalance = state %v moves %d unplaced %+v blockers %v",
+				plan.State, len(plan.Moves), plan.Unplaced, placementBlockerCodes(plan))
+		}
+	})
+	t.Run("busy_existing_member", func(t *testing.T) {
+		// A member node can never receive another replica of its group, so
+		// its momentary receive load does not keep the operation open.
+		fixture := newPlacementFixture(t, 2)
+		fixture.nodes = fixture.nodes[:3]
+		fixture.nodes[1].ActiveReceives = fixture.nodes[1].MaxReceives
+		request := placementRequest(gateway.ScalingRebalance, 0)
+		request.MaxMoves = 32
+		plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.State != PlacementNoWork || plan.HasMoves() || !placementAllBlockersAdvisory(plan) {
+			t.Fatalf("busy-member rebalance = state %v unplaced %+v blockers %v",
+				plan.State, plan.Unplaced, placementBlockerCodes(plan))
+		}
+	})
+	t.Run("shared_failure_domain", func(t *testing.T) {
+		fixture := newPlacementFixture(t, 2)
+		fixture.nodes = fixture.nodes[:4]
+		fixture.nodes[3].Used[autosplit.ResourceLiveBytes] = 100
+		fixture.nodes[3].FailureDomain = fixture.nodes[2].FailureDomain
+		request := placementRequest(gateway.ScalingRebalance, 0)
+		request.MaxMoves = 32
+		plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.State != PlacementNoWork || plan.HasMoves() || !placementAllBlockersAdvisory(plan) {
+			t.Fatalf("shared-domain rebalance = state %v moves %d blockers %v",
+				plan.State, len(plan.Moves), placementBlockerCodes(plan))
+		}
+	})
+}
+
+// A constraint refusal is advisory only when every target was refused by a
+// constraint. A target that is merely busy right now keeps the plan blocked,
+// even when the first refusal reported is a constraint.
+func TestPlanTransientTargetRefusalIsNotMaskedByConstraint(t *testing.T) {
+	fixture := newPlacementFixture(t, 1)
+	fixture.nodes = fixture.nodes[:4]
+	fixture.nodes[3].ActiveReceives = fixture.nodes[3].MaxReceives
+	request := placementRequest(gateway.ScalingRebalance, 0)
+	request.MaxMoves = 32
+	plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.State != PlacementBlocked || plan.HasMoves() || len(plan.Unplaced) != 0 ||
+		!placementBlocker(plan, BlockerExistingMember) {
+		t.Fatalf("busy target was treated as settled: state %v unplaced %+v blockers %v",
+			plan.State, plan.Unplaced, placementBlockerCodes(plan))
+	}
+}
+
+// Scale-in and decommission must evacuate the source, so the same constraint
+// refusals stay hard.
+func TestPlanEvacuationConstraintRefusalStaysBlocked(t *testing.T) {
+	for _, kind := range []gateway.ScalingKind{gateway.ScalingScaleIn, gateway.ScalingDecommission} {
+		t.Run(fmt.Sprintf("kind_%d_failure_domain", kind), func(t *testing.T) {
+			fixture := newPlacementFixture(t, 1)
+			fixture.nodes = fixture.nodes[:4]
+			fixture.nodes[3].FailureDomain = fixture.nodes[2].FailureDomain
+			fixture.nodes[1].Lifecycle = gateway.NodeDraining
+			request := placementRequest(kind, 4)
+			request.Drain = gateway.NodeReference{NodeID: fixture.nodes[1].NodeID, Incarnation: 1}
+			plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.State != PlacementBlocked || plan.HasMoves() || !placementBlocker(plan, BlockerFailureDomain) || len(plan.Unplaced) != 0 {
+				t.Fatalf("evacuation constraint did not block: state %v unplaced %+v blockers %v",
+					plan.State, plan.Unplaced, placementBlockerCodes(plan))
+			}
+		})
+		t.Run(fmt.Sprintf("kind_%d_existing_member", kind), func(t *testing.T) {
+			fixture := newPlacementFixture(t, 1)
+			fixture.nodes = fixture.nodes[:3]
+			fixture.nodes[1].Lifecycle = gateway.NodeDraining
+			request := placementRequest(kind, 0)
+			request.Drain = gateway.NodeReference{NodeID: fixture.nodes[1].NodeID, Incarnation: 1}
+			plan, err := Plan(PlacementInput{Snapshot: fixture.snapshot, Nodes: fixture.nodes, Request: request, Demands: fixture.demands})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.State != PlacementBlocked || plan.HasMoves() || len(plan.Unplaced) != 0 {
+				t.Fatalf("three-node evacuation did not block: state %v unplaced %+v blockers %v",
+					plan.State, plan.Unplaced, placementBlockerCodes(plan))
+			}
+		})
+	}
+}

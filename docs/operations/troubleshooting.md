@@ -17,6 +17,7 @@ build, original directories, operation/request IDs, and logs.
 | `cluster control authorization denied` | Principal lacks `topology` (or `membership` for mutations) | Update `authorization-policy.vibejson` via `vibedb cluster policy grant` |
 | `cluster control is unavailable` | Frontend has no scaling backend or lost catalog quorum | Target active controller frontend; check catalog quorum |
 | Scaling response has blockers | In-flight moves, sessions, or readiness pending | Check [blocker table](scaling.md#read-blockers) |
+| `join` completes with `advisory=unplaced_failure_domain` (target got few or no replicas) | The new node's `--failure-domain` label is shared with nodes that already serve those groups | Expected; give the node a distinct label if it should take those replicas ([failure domains](scaling.md#failure-domains)) |
 | Reads/writes stall after node loss | Group dropped below 2 reachable voters | Restore quorum ([node failure](node-failure.md)); never force membership |
 | Stale fence refusal | Catalog/route changed under request | Re-observe catalog and rebuild from original request |
 | `durable SQL request refused by request-ledger capacity` (SQLSTATE `53000`) | Request-ledger byte budget full; non-terminal requests hold their reservation | Retry later; check `vibedb_durable_request_stalls_total{reason="ledger_capacity"}` |

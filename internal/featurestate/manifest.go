@@ -439,8 +439,9 @@ var Distributed = []Feature{
 		Primitive: Stage{StatusYes, "Catalog node records carry a joining, active, draining, and decommissioned lifecycle. Scaling intents, group enrollment intents, and node directory cuts advance by compare-and-swap with deterministic operation IDs and durable blockers.", []Reference{
 			ref("gateway/scaling_metadata.go", "NodeRecord"), ref("gateway/scaling_metadata.go", "NodeLifecycle"), ref("internal/nodecontrol/control.go", "Record"),
 		}},
-		Integrated: Stage{StatusYes, "The designated controller frontend enrolls empty nodes, plans replica moves over the complete route inventory including catalog, request-ledger, internal, and application groups, drains retiring nodes, and records safe-to-stop only after a fresh, complete reference scan.", []Reference{
+		Integrated: Stage{StatusYes, "The designated controller frontend enrolls empty nodes, plans replica moves over the complete route inventory including catalog, request-ledger, internal, and application groups, drains retiring nodes, and records safe-to-stop only after a fresh, complete reference scan. A join or rebalance completes when the only remaining moves would put two replicas of a group on one node or in one failure domain, and its status counts the replicas left in place; a decommission in that topology stays blocked.", []Reference{
 			ref("internal/gatewayruntime/scaling_controller.go", "ScalingController"), ref("gateway/replicated_scaling_test.go", "TestReplicatedScalingReferenceScanBlocksRetirement"),
+			ref("internal/gatewayruntime/scaling_constraint_completion_test.go", "TestScalingRunPassCompletesScaleOutIntoSharedFailureDomain"), ref("internal/gatewayruntime/scaling_constraint_completion_test.go", "TestScalingRunPassDecommissionWithoutAdmissibleTargetStaysBlocked"),
 		}},
 		Shipped: Stage{StatusPartial, "vibedb cluster nodes, join, rebalance, decommission, and status drive durable operations through an authenticated frontend. No shipped command creates the operator credential, the empty-node preparation manifest, or the public node descriptor.", []Reference{
 			ref("cmd/vibedb/cluster_control.go", "runClusterControl"),

@@ -43,6 +43,8 @@ const (
 	MaxNodeFileBytes = 1 << 20
 	MaxNodes         = 4096
 	MaxBlockers      = 256
+	MaxAdvisories    = 16
+	MaxEnrollments   = 64
 	MaxStringBytes   = 4096
 	MaxErrorBytes    = 4096
 	MaxWaitMillis    = uint64(24 * 60 * 60 * 1000)
@@ -141,6 +143,27 @@ type Blocker struct {
 	Revision        uint64 `json:"revision,omitempty"`
 }
 
+// Advisory is a non-blocking outcome the operator should know about: a
+// completed scale-out or rebalance that left replicas in place because every
+// target that could receive them violated a placement constraint, or a join
+// whose node shares a failure domain with existing storage nodes. It never
+// means the operation is still running.
+type Advisory struct {
+	Code     string `json:"code"`
+	Detail   string `json:"detail"`
+	Replicas uint32 `json:"replicas,omitempty"`
+}
+
+// EnrollmentStatus is one active group enrollment of the observed operation:
+// the durable row state and, once a move is admitted, its operation ID.
+type EnrollmentStatus struct {
+	Group           string `json:"group"`
+	ReplicaOrdinal  uint8  `json:"replica_ordinal"`
+	State           string `json:"state"`
+	TargetNodeID    string `json:"target_node_id"`
+	MoveOperationID string `json:"move_operation_id,omitempty"`
+}
+
 // SafeToStopEvidence is the server's proof summary for a retiring physical
 // node.  Counts are not interpreted as success unless the response also has
 // safe_to_stop=true and no blockers.
@@ -187,6 +210,7 @@ type Response struct {
 	DirectoryRevision uint64              `json:"directory_revision,omitempty"`
 	Nodes             []NodeStatus        `json:"nodes,omitempty"`
 	Blockers          []Blocker           `json:"blockers,omitempty"`
+	Advisories        []Advisory          `json:"advisories,omitempty"`
 	SafeToStop        bool                `json:"safe_to_stop"`
 	Evidence          *SafeToStopEvidence `json:"evidence,omitempty"`
 	Budget            *BudgetStatus       `json:"budget,omitempty"`
@@ -199,6 +223,9 @@ type Response struct {
 	InternalGroupsMoved    uint32 `json:"internal_groups_moved,omitempty"`
 	RetiringReferences     uint32 `json:"retiring_references,omitempty"`
 	GroupInventoryDigest   string `json:"group_inventory_digest,omitempty"`
+	// Enrollments lists the operation's active group enrollments, bounded
+	// to MaxEnrollments, so a stalled move names its row state and move.
+	Enrollments []EnrollmentStatus `json:"enrollments,omitempty"`
 }
 
 // Profile is the canonical on-disk auth-client configuration consumed by
@@ -353,6 +380,16 @@ func (blocker Blocker) valid() bool {
 		(blocker.NodeID == "" || blocker.Revision != 0)
 }
 
+func (advisory Advisory) valid() bool {
+	return validText(advisory.Code, 128, true) && validText(advisory.Detail, MaxStringBytes, false)
+}
+
+func (enrollment EnrollmentStatus) valid() bool {
+	return validHexID(enrollment.Group, 16) && validText(enrollment.State, 64, true) &&
+		validNodeID(enrollment.TargetNodeID) &&
+		(enrollment.MoveOperationID == "" || validOperationID(enrollment.MoveOperationID))
+}
+
 func (evidence *SafeToStopEvidence) valid() bool {
 	if evidence == nil {
 		return true
@@ -382,6 +419,19 @@ func (response Response) Valid() bool {
 	}
 	for _, blocker := range response.Blockers {
 		if !blocker.valid() {
+			return false
+		}
+	}
+	if len(response.Advisories) > MaxAdvisories || len(response.Enrollments) > MaxEnrollments {
+		return false
+	}
+	for _, advisory := range response.Advisories {
+		if !advisory.valid() {
+			return false
+		}
+	}
+	for _, enrollment := range response.Enrollments {
+		if !enrollment.valid() {
 			return false
 		}
 	}

@@ -58,6 +58,31 @@ vibedb cluster status --profile /abs/operator/operator-profile.vibejson \
 
 **Success:** `state=complete`, no blockers, node `active` in `cluster nodes`.
 
+### Failure domains
+
+`--failure-domain` is a free-form operator label (a rack, host, or zone name).
+Labels need not be unique: two nodes in one rack share a label. Placement never
+puts two replicas of one group in one failure domain, so a replica stays on its
+current node when every node that could receive it already serves that group
+(`existing-member`) or shares a failure domain with another replica of the group
+(`failure-domain`).
+
+A `join` or `rebalance` is not stuck in that case. When nothing else can move,
+it completes and reports the replicas it left in place as advisories, not
+blockers:
+
+```text
+op=status ok=true ... state=complete ...
+advisory=unplaced_failure_domain replicas=2 detail=completed with 2 replicas not movable to the requested target: failure-domain (...)
+```
+
+`--json` carries the same data in `advisories` (`code`, `replicas`, `detail`).
+If every replica is constrained, the joined node is `active` and receives no
+replica. A `join` whose node shares its label with existing storage nodes also
+returns `advisory=shared_failure_domain` when it is submitted; the join is still
+admitted. Decommission has no such exception: the retiring node's replicas must
+leave, so a decommission with no admissible target stays blocked.
+
 ## Rebalance
 
 ```sh
@@ -95,7 +120,14 @@ them). Do not retire a sole designated controller
 | `move_execution` | Transient move error | Check node health/logs |
 | `sole_designated_controller` | Node runs the only controller | Fail over / retire another node |
 | `target_not_ready`, `target_not_verified` | Joining node failed readiness probe | Check node process, listeners, TLS |
-| `placement_blocked` | No admissible target | Add capacity or lower `--hysteresis-ppm` |
+| `placement_blocked`, `target-capacity`, `target-pressure`, `no-safe-target` | No admissible target | Add capacity or lower `--hysteresis-ppm` |
+| `failure-domain`, `existing-member` on a decommission | Every remaining node already serves the group or shares a failure domain with another of its replicas | Join a node in another failure domain |
+
+Advisories (`advisory=` lines, `advisories` in JSON) never hold an operation
+open. `unplaced_failure_domain` and `unplaced_existing_member` on a completed
+`join` or `rebalance` count replicas left in place (see
+[failure domains](#failure-domains)); `shared_failure_domain` on a `join`
+response warns that the new node's label is already in use.
 
 ## Retry and exit rules
 
@@ -103,6 +135,11 @@ them). Do not retire a sole designated controller
 - Exit `0` means `ok=true` (still inspect blockers); exit `1` is `ok=false` or
   transport error; exit `2` is usage error. Use `--json` for full phase,
   budget, and moved-group counts.
+- `status` lists each active group enrollment of the operation
+  (`enrollment group=... ordinal=... state=... target=... move_operation_id=...`;
+  `enrollments` in JSON), so a stalled move names its row state and move.
+- `nodes` includes the node-wide `budget` throttle totals when the frontend reports pacing. They are
+  process-lifetime counters: compare against a value read before the operation.
 
 ## Limitations
 
