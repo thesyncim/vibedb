@@ -32,11 +32,11 @@ curl -s http://127.0.0.1:9090/metrics
 | --- | --- | --- | --- |
 | Gateway routing | `vibedb_gateway_route_total`, `vibedb_gateway_scatter_reason_total` | counter | Routed operations by class; scatters by reason |
 | Gateway volume | `vibedb_gateway_shards_fanned_total`, `vibedb_gateway_rows_returned_total`, `vibedb_gateway_bytes_returned_total`, `vibedb_gateway_retries_total` | counter | Shards fanned, rows/bytes returned, stale-generation retries |
-| Replica reads | `vibedb_gateway_stale_reads_total{served="follower_closed"\|"leader_closed"\|"leader_fallback"}`, `vibedb_gateway_follower_reads_total{served="follower"\|"leader"}`, `vibedb_gateway_replica_probe_hedges_total{policy}`, `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | counter | Successful [replica reads](#replica-read-serving), one per target group, and replica-selection hedges |
+| Replica reads | `vibedb_gateway_stale_reads_total{served="follower_closed"\|"leader_closed"\|"leader_fallback"}`, `vibedb_gateway_follower_reads_total{served="follower"\|"leader"}`, `vibedb_gateway_replica_probe_hedges_total{policy}`, `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | counter | Successful [replica reads](#replica-read-serving), one per target group, and replica-selection and leader-request hedges |
 | Gateway latency | `vibedb_gateway_read_duration_seconds`, `vibedb_gateway_write_duration_seconds` | histogram | Lock-free per-P read/write latency distributions |
 | RF3 Raft | `vibedb_rf3_samples`, `vibedb_rf3_collection_reads_total`, `vibedb_rf3_collection_faults_total` | gauge / counter | Cached shard-control samples and refresh outcomes |
 | RF3 progress | `vibedb_rf3_committed_entries_total`, `vibedb_rf3_applied_entries_total`, `vibedb_rf3_raft_faults_total` | counter | Summed Raft progress and faults across sampled groups |
-| Controller & HA | `vibedb_controller_passes_total`, `vibedb_controller_faults_total`, `vibedb_controller_lease_leader`, `vibedb_controller_lease_epoch`, `vibedb_controller_lease_candidate` | counter / gauge | Reconcile loops and CAS-fenced active-standby lease state (`1`=leader; candidate `0` once frontend drain retired the frontend from the election) |
+| Controller & HA | `vibedb_controller_passes_total`, `vibedb_controller_faults_total`, `vibedb_split_barriers_total{reason}`, `vibedb_move_barriers_total{reason}`, `vibedb_controller_lease_leader`, `vibedb_controller_lease_epoch`, `vibedb_controller_lease_candidate` | counter / gauge | Reconcile loops and CAS-fenced active-standby lease state (`1`=leader; candidate `0` once frontend drain retired the frontend from the election) |
 | Durable requests | `vibedb_durable_request_stalls_total{reason}` | counter | Coordinated-lane `Begin`, `ExecuteBegun`, and `Replay` calls that returned without a terminal outcome, by [reason](#durable-request-stall-reasons) |
 | Transaction recovery | `vibedb_txn_recovery_passes_total`, `vibedb_txn_recovery_requests_scanned_total`, `vibedb_txn_recovery_attempts_total{trigger}`, `vibedb_txn_recovery_resolved_total{outcome}`, `vibedb_txn_recovery_advanced_total`, `vibedb_txn_recovery_live_total`, `vibedb_txn_recovery_waiting_total{reason}`, `vibedb_txn_recovery_stuck{reason}`, `vibedb_txn_recovery_skipped_local_total`, `vibedb_txn_recovery_open_requests` | counter / gauge | Abandoned-request [recovery driver](#transaction-recovery) |
 | Hot keys | `vibedb_hot_shard_unsplittable_sources`, `vibedb_hot_shard_unsplittable_windows_total` | gauge / counter | Sources whose load is one unsplittable bucket, and pressure windows spent in that state |
@@ -76,7 +76,7 @@ classifies each attempt exactly once. Label sets are fixed.
 | --- | --- | --- |
 | `vibedb_txn_recovery_passes_total` | none | Passes run (background and demanded) |
 | `vibedb_txn_recovery_requests_scanned_total` | none | Open-request entries read |
-| `vibedb_txn_recovery_attempts_total` | `trigger`: `background`, `capacity_demand` | Attempts on requests that held still for two reads; `capacity_demand` passes follow a Create refused for ledger capacity |
+| `vibedb_txn_recovery_attempts_total` | `trigger`: `background`, `capacity_demand`, `topology_barrier` | Attempts on requests that held still for two reads; `capacity_demand` passes follow a Create refused for ledger capacity; `topology_barrier` passes cover every ledger range and follow a split or move pass that waited on `source_transactions_active` |
 | `vibedb_txn_recovery_resolved_total` | `outcome`: `committed`, `aborted`, `expired` | Attempts that reached a terminal; `expired` is a Planning request settled as not executed |
 | `vibedb_txn_recovery_advanced_total` | none | Attempts that moved a request without reaching its terminal; the next pass continues |
 | `vibedb_txn_recovery_live_total` | none | Requests left alone because another party moved them between reads, acknowledged them, or holds their execution pin under a live lease |
@@ -114,11 +114,23 @@ follower leg, or `follower`):
 
 | Metric | Meaning |
 | --- | --- |
-| `vibedb_gateway_replica_probe_hedges_total{policy}` | Hedge probes sent because the first candidate had not answered within its hedge delay |
+| `vibedb_gateway_replica_probe_hedges_total{policy}` | Hedges sent because the first candidate had not answered within its hedge delay |
 | `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | Hedge probes that answered first and selected the replica |
 
 Hedges that rarely win mean the hedge delay is too tight for the network;
 wins that keep rising name a member that is slow or unreachable.
+
+Leader requests are watched per class (`class` is `barrier`, `read` or
+`proposal`; [reads](../design/reads-and-time.md#replica-selection)):
+
+| Metric | Meaning |
+| --- | --- |
+| `vibedb_gateway_leader_request_hedges_total{class}` | Requests whose hinted leader had not answered within the class's hedge delay, so the other members were probed |
+| `vibedb_gateway_leader_request_hedge_wins_total{class}` | Hedges that found a member leading a newer term and moved the leader hint to it |
+| `vibedb_gateway_leader_request_aborts_total{class}` | Requests the watch aborted to retry on the new leader; `proposal` is never aborted and stays zero |
+
+Wins without a frozen or partitioned leader are expected during planned
+leadership moves; a nonzero `proposal` abort count is a defect.
 
 ## Live SQL introspection (`pgwire`)
 

@@ -124,6 +124,9 @@ func BuildRestoreStagingRoot(ctx context.Context, path string, limits Repository
 		permit.CatalogDigest != certificate.CatalogDigest || permit.Groups != uint32(len(certificate.Groups)) {
 		return nil, ErrRestoreStagingRoot
 	}
+	if err := CheckBuildIdentity(certificate); err != nil {
+		return nil, err
+	}
 	if len(certificate.Groups) == 0 ||
 		permit.TargetClusterID == certificate.Groups[0].Group.ClusterID &&
 			permit.TargetClusterIncarnation == certificate.Groups[0].Group.ClusterIncarnation {
@@ -212,6 +215,10 @@ func OpenRestoreStagingRoot(path string, limits RepositoryLimits) (*RestoreStagi
 		certificate.CatalogDigest != permit.CatalogDigest || len(certificate.Groups) != int(permit.Groups) {
 		_ = repository.Close()
 		return nil, errors.Join(ErrRestoreStagingRoot, err)
+	}
+	if err = CheckBuildIdentity(certificate); err != nil {
+		_ = repository.Close()
+		return nil, err
 	}
 	return &RestoreStagingRoot{Permit: permit, Repository: repository, path: path}, nil
 }

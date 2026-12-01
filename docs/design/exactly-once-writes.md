@@ -63,8 +63,13 @@ stateDiagram-v2
 Once **Sealed**, recovery replays immutable plan pages without re-planning SQL.
 Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Route-gate sessions (`AcquireShared`/`ReleaseShared` vs `BeginExclusive`/
-  `ReleaseExclusive`):** Order request waves against splits, moves, and schema
-  drains; route-pin rows in the ledger make every step resumable.
+  `ReleaseExclusive`):** Request waves take the shared gate; only schema DDL
+  takes the exclusive gate, so waves are ordered against schema drains.
+  Splits and replica moves take no route gate: a split waits at its seal
+  while the source holds exactly-once sessions (`sessions_held`), and both a
+  split's seal and a move's ownership step wait while the group holds an open
+  transaction (`source_transactions_active`). Route-pin rows in the ledger
+  make every step resumable.
 - **Execution pins:** Logical leases measured in catalog applied indexes (no
   wall-clock dependency); takeover requires catalog progress strictly past the
   prior lease fence. A pin's binding carries its request's full 89-byte

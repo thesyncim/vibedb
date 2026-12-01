@@ -40,14 +40,20 @@ func (writer *boundedArtifactWriter) Write(raw []byte) (int, error) {
 	return n, err
 }
 
+// CertifyCuts decides, after every group is exported and before anything is
+// published, whether the exported vector may be certified. An error discards
+// every draft and publishes nothing.
+type CertifyCuts func(context.Context, []GroupCut) error
+
 // CollectLive streams a complete catalog inventory directly into repository
 // drafts, avoiding a second staging copy. Certificate publication remains the
 // only commit point. A crash before it leaves drafts that recover removes; a
 // crash after it is handled by the ordinary exact artifact-set recovery.
+// certify runs once over the complete exported vector before certification.
 func (r *BackupRepository) CollectLive(ctx context.Context, operation [sha256.Size]byte,
-	authority CatalogCut, sources []LiveArtifactSource,
+	authority CatalogCut, sources []LiveArtifactSource, certify CertifyCuts,
 ) (Certificate, error) {
-	if r == nil || ctx == nil || operation == ([sha256.Size]byte{}) || len(sources) == 0 ||
+	if r == nil || ctx == nil || certify == nil || operation == ([sha256.Size]byte{}) || len(sources) == 0 ||
 		len(sources) != len(authority.Groups) || len(sources) > AbsoluteMaxGroupCuts {
 		return Certificate{}, ErrCatalogCut
 	}
@@ -120,6 +126,9 @@ func (r *BackupRepository) CollectLive(ctx context.Context, operation [sha256.Si
 		cuts[index] = cut
 		artifactBytes += writer.written
 		remainingDisk -= writer.written
+	}
+	if err := certify(ctx, cuts); err != nil {
+		return Certificate{}, err
 	}
 	certificate, err := Certify(operation, authority, cuts)
 	if err != nil {

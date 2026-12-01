@@ -73,6 +73,10 @@ func VerifyRestoreArtifacts(ctx context.Context, certificate Certificate,
 		options.MaxTotalBytes > AbsoluteMaxRestoreArtifactBytes || len(certificate.Groups) == 0 {
 		return RestoreStagingPermit{}, ErrRestoreVerify
 	}
+	// The build identity is compared before any artifact byte is read.
+	if err := CheckBuildIdentity(certificate); err != nil {
+		return RestoreStagingPermit{}, err
+	}
 	evidence := make([]ArtifactEvidence, len(certificate.Groups))
 	var total uint64
 	for index, expected := range certificate.Groups {

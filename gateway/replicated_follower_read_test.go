@@ -57,6 +57,8 @@ type followerReadTestTransport struct {
 	// staleNotClosed makes every replica refuse a ReadStale leg as not
 	// closed, so the read takes the stale fallback's barrier and follower leg.
 	staleNotClosed bool
+	// barrierDelay delays every leader barrier answer.
+	barrierDelay time.Duration
 }
 
 func (c *followerReadTestTransport) state(member uint64, applied uint64) shardservice.ReplicatedMemberState {
@@ -99,6 +101,15 @@ func (c *followerReadTestTransport) DoReplicated(ctx context.Context, endpoint R
 		c.mu.Unlock()
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: state}, nil
 	case shardservice.ReplicatedReadBarrier, shardservice.ReplicatedReadBarrierStaleDemand:
+		if delay := c.barrierDelay; delay > 0 {
+			c.mu.Unlock()
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			c.mu.Lock()
+		}
 		c.barriers = append(c.barriers, member)
 		c.barrierGroups = append(c.barrierGroups, req.Fence.Group)
 		if c.leader == 0 || member != c.leader || req.Capability != serviceauthz.CapabilityDataRead {

@@ -180,7 +180,7 @@ func newDurableRequestService(
 	}
 	return &DurableRequestService{
 		topology: topology, ledger: ledger, runner: runner, pins: pins, acks: acks,
-		recovery: newDurableRequestRecoveryDemand(),
+		recovery: NewDurableRequestRecoveryDemand(),
 	}, nil
 }
 

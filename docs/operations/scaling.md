@@ -117,7 +117,7 @@ them). Do not retire a sole designated controller
 | `serving_replicas`, `learner_replicas`, `outstanding_moves`, `enrolled_targets`, `catalog_voters`, `control_voters` | Replicas or moves still reference the node | Wait; inspect migration pacing |
 | `gateway_sessions` | Active client sessions on retiring frontend | Disconnect clients (or wait for drain grace period) |
 | `retirement_fence`, `frontend_drain_terminal_ack_pending` | Final scan or drain ACK not yet durable | Keep polling; do not stop node |
-| `move_execution` | Transient move error | Check node health/logs |
+| `move_execution` | Transient move error | Check node health/logs; `gateway: replica move controller: operation <id> waits at advance-ownership: source_transactions_active` with `vibedb_move_barriers_total{reason="source_transactions_active"}` rising means the group holds an open transaction ([transaction barriers](../design/topology-changes.md#transaction-barriers)) |
 | `sole_designated_controller` | Node runs the only controller | Fail over / retire another node |
 | `target_not_ready`, `target_not_verified` | Joining node failed readiness probe | Check node process, listeners, TLS |
 | `placement_blocked`, `target-capacity`, `target-pressure`, `no-safe-target` | No admissible target | Add capacity or lower `--hysteresis-ppm` |

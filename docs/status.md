@@ -27,8 +27,9 @@ evidence levels.
 ## Build and data compatibility
 
 - Reopen data only with the exact commit that wrote it. Rolling mixed-build
-  upgrades, downgrades, and cross-build restore are not qualified
-  end-to-end. `vibedb cluster version --check-peers` validates version
+  upgrades and downgrades are not qualified end-to-end, and RF3 restore
+  refuses a backup whose recorded wire or disk grammar differs from the
+  running build. `vibedb cluster version --check-peers` validates version
   strings you supply against this binary's window; it does not query running
   nodes.
 - Build identities require matching wire/disk grammar and symmetric capability
@@ -131,7 +132,10 @@ See [durability](durability.md) for per-platform sync barriers.
   before admission. A split waits at its seal step while the source holds an
   exactly-once session other than its own. The controller admits one split or move per pressure
   cut, and a refused split of the selected hot source blocks other admissions
-  for that catalog generation. A split cannot relieve a single hot key; it is
+  for that catalog generation. Any other catalog publication (including
+  `CREATE TABLE`) between a split's admission and its own publication leaves
+  that split unable to finish
+  ([limitations](design/topology-changes.md#limitations)). A split cannot relieve a single hot key; it is
   reported by `vibedb_hot_shard_unsplittable_sources` and no action is
   admitted ([topology changes](design/topology-changes.md#limitations)).
 - **Abandoned durable requests:** A gateway recovery driver drives a
@@ -144,9 +148,14 @@ See [durability](durability.md) for per-platform sync barriers.
   slow live upload on a very busy ledger can be expired before it seals
   (nothing executes; the client gets a retryable expired error). A request
   naming a target that a completed split superseded stays stuck with its
-  intents held (exported as `vibedb_txn_recovery_stuck`); a split's seal does not demand a
-  recovery pass and benefits only from background passes
+  intents held (exported as `vibedb_txn_recovery_stuck`)
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
+  A split's seal and a replica move's ownership step wait on barrier
+  `source_transactions_active` while the group holds an open transaction and
+  demand a recovery pass; a stuck request, or an interactive `COMMIT` still
+  in flight on the group, holds the split before its seal, or the move at four voters,
+  until it settles
+  ([transaction barriers](design/topology-changes.md#transaction-barriers)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`
@@ -183,9 +192,12 @@ See [durability](durability.md) for per-platform sync barriers.
   slow probe ([replica selection](design/reads-and-time.md#replica-selection)),
   so while that node is frozen reads that need no leader stay under 2 s. A
   `stale` read whose cut no remaining replica has closed takes the
-  leader-barrier fallback; the first such barrier uses the frozen leader's
-  cached hint and waits one attempt timeout (default 5 s), even when a new
-  leader is elected sooner.
+  leader-barrier fallback and waits for the election; leader reads whose
+  cached hint still names the frozen leader hedge to the new leader once it
+  is elected ([replica selection](design/reads-and-time.md#replica-selection)),
+  so no read runs more than 3 s past the election, well under the 5 s attempt
+  timeout a read waiting on the frozen member would cost. Proposals are never
+  aborted by that watch; the next write starts from the new leader.
   No follower read is a snapshot at a chosen timestamp (`AS OF` is not
   supported).
 - **Random-key batches into 256-slot leaves:** Batch splits leave both

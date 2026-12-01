@@ -17,7 +17,7 @@ scenario. See [build and test](../development/build-and-test.md) and
 | [`durable-rf3-external.yml`](../../.github/workflows/durable-rf3-external.yml) | Gateway replacement, shard `SIGSTOP`/`SIGKILL`, lost terminal/ACK replay; multi-table read batches under partition (`count=3`) | PR, `main`, manual | `VIBEDB_DURABLE_RF3_PROCESS_E2E=1`, `VIBEDB_READ_BATCH_RF3_PROCESS_E2E=1` |
 | [`stale-read-rf3.yml`](../../.github/workflows/stale-read-rf3.yml) | `stale` and `follower` reads through `cluster dev` over PostgreSQL wire: freshness oracle, metric-proven follower serving, group-leader node `SIGSTOP`/`SIGCONT` under concurrent writes (reads that need no leader under 2 s, leader-barrier fallback exercised), exact final state (`count=3`) | PR, `main`, manual | `VIBEDB_STALE_READ_RF3_PROCESS_E2E=1` |
 | [`durable-rf3-multirelation.yml`](../../.github/workflows/durable-rf3-multirelation.yml) | Multi-table + global-index churn under leader kill and partition (`count=3`) | PR, `main`, manual | `VIBEDB_DURABLE_RF3_MULTIRELATION_E2E=1`, `VIBEDB_DURABLE_SQL_RF3_E2E=1` |
-| [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml) | Fresh-identity restore, global index serving, leader `SIGKILL` failover (`count=3`) | PR, `main`, manual | `VIBEDB_RESTORE_RF3_PROCESS_E2E=1` |
+| [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml) | Fresh-identity restore, global index serving, inconsistent global-index and foreign-build refusal, leader `SIGKILL` failover (`count=3`) | PR, `main`, manual | `VIBEDB_RESTORE_RF3_PROCESS_E2E=1` |
 | [`wal-retention.yml`](../../.github/workflows/wal-retention.yml) | Crash loop with bounded WAL growth (≤1 MiB), RSS, FD, and latency bounds (`count=3`) | PR, `main` | `VIBEDB_WAL_RETENTION_E2E=1` |
 | [`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) | UTC step TLS rejection, logical-pulse stall recovery, leader isolation retries, process suspend (`live_process_utc_step` not injected) | PR, manual | `scripts/ci/clock-fault-matrix.sh` |
 | [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml) | Zero-config and custom-table pressure-driven hot-shard splits + restart; repeated splits of the default table across a restart; an indexed table's split, child split, and restart (`count=3` each) | PR, manual | `VIBEDB_DEV_HOT_SPLIT_COUNT=3`, `VIBEDB_DEV_HOT_SPLIT_CUSTOM_TABLE_E2E=1`, `VIBEDB_DEV_HOT_SPLIT_REPEATED=1`, `VIBEDB_DEV_HOT_SPLIT_INDEXED=1` |
@@ -51,6 +51,29 @@ scenario. See [build and test](../development/build-and-test.md) and
   CI job that runs on macOS.
 - **Kubernetes RF3 (Kind):** Three-worker Kind cluster render, bootstrap,
   rolling restart, and readiness check.
+
+## Client load during topology gates
+
+What each topology gate runs while its split or move executes:
+
+- **`dev-hot-split.yml`:** the pressure that admits each split is serial
+  point reads on one connection; once the split is seen the test only polls
+  the catalog and operation row, so the split runs without client traffic.
+  Writes (seed inserts, per-shard updates, the indexed table's
+  insert/update/delete checks) run only before admission or after the split
+  completes.
+- **`ci.yml` `hot-shard-mutation`:** the replica move runs after its writes
+  finish, with no traffic. The explicitly admitted split runs under four
+  serial single-row `UPDATE`s on one key, two before and two after a source
+  leader kill and follower pause.
+- **`seamless-scale-in-out.yml`:** node join, rebalance and decommission
+  (replica moves, no splits) under open-loop load: about one in five jobs is
+  an autocommit single-row `INSERT` on a PK-only table, the rest are point
+  reads; no statement or transaction spans groups.
+
+None of these gates runs multi-group transactions or concurrent writes
+against a group while it splits, and none publishes a second topology
+operation on a distribution while a split on it is open.
 
 ## Seamless-scale profiles
 
