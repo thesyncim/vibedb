@@ -62,7 +62,9 @@ type Options struct {
 
 	// Optional test hooks overriding the OS/runtime samplers.
 	sampleMemory func() uint64
-	sampleDisk   func(path string) (uint64, error)
+	// now overrides the sample clock (nanoseconds); nil uses the wall clock.
+	now        func() int64
+	sampleDisk func(path string) (uint64, error)
 	// statusReader replaces the retained /proc/self/status descriptor; a
 	// non-nil value is used on every platform.
 	statusReader io.ReaderAt
@@ -91,9 +93,11 @@ type Guard struct {
 	sampleIntervalNS int64
 
 	sampleMemory func() uint64
-	sampleDisk   func(path string) (uint64, error)
-	status       io.ReaderAt
-	ledger       *nodemem.Ledger
+	// now is the sample clock in nanoseconds; tests replace it.
+	now        func() int64
+	sampleDisk func(path string) (uint64, error)
+	status     io.ReaderAt
+	ledger     *nodemem.Ledger
 
 	refreshMu sync.Mutex
 	// statusBuf is the fixed pread target for status; guarded by refreshMu.
@@ -130,9 +134,13 @@ func New(opts Options) *Guard {
 		minFreeDiskBytes: opts.MinFreeDiskBytes,
 		sampleIntervalNS: interval.Nanoseconds(),
 		sampleMemory:     opts.sampleMemory,
+		now:              opts.now,
 		sampleDisk:       diskFn,
 		status:           status,
 		ledger:           opts.Ledger,
+	}
+	if g.now == nil {
+		g.now = func() int64 { return time.Now().UnixNano() }
 	}
 	g.Refresh()
 	return g
@@ -177,7 +185,7 @@ func (g *Guard) Refresh() {
 	}
 	g.refreshMu.Lock()
 	defer g.refreshMu.Unlock()
-	g.refreshLocked(time.Now().UnixNano())
+	g.refreshLocked(g.now())
 }
 
 // Snapshot returns the most recently sampled values and rejection counts.
@@ -208,7 +216,7 @@ func (g *Guard) MaybeRefresh() {
 }
 
 func (g *Guard) maybeRefresh() {
-	now := time.Now().UnixNano()
+	now := g.now()
 	last := g.lastSample.Load()
 	if now-last < g.sampleIntervalNS {
 		return

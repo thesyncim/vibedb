@@ -17,10 +17,12 @@ func TestGuardSampleShedsThroughLedger(t *testing.T) {
 	ledger := nodemem.NewLedger(nodemem.PlanFor(bound))
 	var memory atomic.Uint64
 	var samples atomic.Uint64
+	var clock atomic.Int64
 	memory.Store(bound / 2)
 	guard := New(Options{
 		MaxMemoryBytes: bound,
-		SampleInterval: time.Nanosecond,
+		SampleInterval: time.Second,
+		now:            clock.Load,
 		Ledger:         ledger,
 		sampleMemory: func() uint64 {
 			samples.Add(1)
@@ -36,6 +38,7 @@ func TestGuardSampleShedsThroughLedger(t *testing.T) {
 	var largeMark, smallMark atomic.Int64
 	large.Begin(ledger)
 	small.Begin(ledger)
+	clock.Add(int64(time.Second))
 	before := samples.Load()
 	if err := large.Raise(&largeMark, 20<<20); err != nil {
 		t.Fatal(err)
@@ -52,7 +55,7 @@ func TestGuardSampleShedsThroughLedger(t *testing.T) {
 	// The next growth samples memory above the watermark and sheds the
 	// largest statement; the growing small statement survives.
 	memory.Store(bound + 1)
-	time.Sleep(time.Microsecond) // let the 1ns sample interval elapse
+	clock.Add(int64(time.Second))
 	if err := small.Raise(&smallMark, 128<<10); err != nil {
 		t.Fatal(err)
 	}
