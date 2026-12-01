@@ -317,8 +317,12 @@ func TestLegacySQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 3824 before flat grouped-aggregation slabs: stringHash/stringSlot
 		// (24 + 24 bytes) move alongside flat group scalars/accs into one lazy
 		// *groupedScratch pointer (8 bytes), shrinking joinBinding by 40 bytes.
-		if got := unsafe.Sizeof(joinBinding{}); got != 3784 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3784", got)
+		// 3784 before node memory accounting: the heap-work, aggregate, and
+		// join-pair budgets inside the binding's Workspace each gain a node
+		// account (reservation pointer, statement epoch, charged mark: 3 x 24
+		// bytes) so their growth charges the node query share.
+		if got := unsafe.Sizeof(joinBinding{}); got != 3856 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3856", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)

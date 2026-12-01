@@ -28,10 +28,11 @@ func registerRF3ResourceFlags(fs *flag.FlagSet) *rf3ResourceFlags {
 }
 
 // configure is the command-entry memory and admission setup: it resolves the
-// memory watermark and Go soft memory limit once through
+// memory watermark, node memory plan, and Go soft memory limit once through
 // resourceguard.ConfigureProcessMemory (process-global, so never called from
-// library paths) and returns the guard to bind, or nil when neither a memory
-// nor a disk watermark is in force.
+// library paths), installs the node memory ledger through
+// resourceguard.StartNode, and returns the guard to bind, or nil when neither
+// a memory nor a disk watermark is in force.
 func (flags *rf3ResourceFlags) configure(manifestPath string) (*resourceguard.Guard, resourceguard.MemoryPlan, string) {
 	set := false
 	flags.fs.Visit(func(f *flag.Flag) { set = set || f.Name == "max-memory-bytes" })
@@ -39,15 +40,14 @@ func (flags *rf3ResourceFlags) configure(manifestPath string) (*resourceguard.Gu
 	if line := plan.Describe(); line != "" {
 		fmt.Fprintf(os.Stderr, "RF3 %s\n", line)
 	}
+	if !plan.Node.Finite() {
+		fmt.Fprintf(os.Stderr, "RF3 %s\n", plan.Node.Describe())
+	}
 	diskPath := *flags.diskWatermarkPath
 	if diskPath == "" && *flags.minFreeDiskBytes > 0 {
 		diskPath = filepath.Dir(manifestPath)
 	}
-	if plan.MaxMemoryBytes == 0 && *flags.minFreeDiskBytes == 0 {
-		return nil, plan, diskPath
-	}
-	return resourceguard.New(resourceguard.Options{
-		MaxMemoryBytes:   plan.MaxMemoryBytes,
+	return resourceguard.StartNode(plan, resourceguard.Options{
 		DiskPath:         diskPath,
 		MinFreeDiskBytes: *flags.minFreeDiskBytes,
 	}), plan, diskPath

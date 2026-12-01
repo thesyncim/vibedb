@@ -299,6 +299,8 @@ func materializeSQLReadCursorDirect(
 	target.Populated = false
 	target.RowCount = 0
 	target.WireBytes = 0
+	target.PayloadBytes = 0
+	var payload uint64
 	if len(names) > maxColumns {
 		return nil, errFieldTooLarge
 	}
@@ -386,6 +388,7 @@ func materializeSQLReadCursorDirect(
 			if !take(4) || !take(wireLen) {
 				return nil, errSQLReadFrameBound
 			}
+			payload += uint64(wireLen)
 		}
 		next, err = cursor.NextWithCancel(cancel)
 		if err != nil {
@@ -402,5 +405,6 @@ func materializeSQLReadCursorDirect(
 	target.Populated = true
 	target.RowCount = rows
 	target.WireBytes = uint64(size)
+	target.PayloadBytes = payload
 	return directSQLRowsResponse, nil
 }

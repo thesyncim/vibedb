@@ -74,7 +74,7 @@ func (executor *ReplicatedExecutor) ReadTransactionRecovery(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return ReplicatedTransactionRecoveryResult{},
 				&ReplicatedRefusalError{Code: response.Refusal}
 		}

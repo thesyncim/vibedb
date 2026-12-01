@@ -1095,6 +1095,7 @@ func (s *Statement) RunInto(e *Exec, src Source, args []any) (Cursor, error) {
 	if e == nil {
 		return Cursor{}, fmt.Errorf("query: RunInto requires a non-nil Exec")
 	}
+	e.bindNodeMemory()
 	// An invalid statement-wide option is still an execution attempt. Match
 	// Query.RunInto's destination contract by invalidating the prior result and
 	// stats before validating anything that can fail.
@@ -1158,6 +1159,7 @@ func (s *Statement) RunIntermediateInto(
 			"query: RunIntermediateInto requires a non-nil Exec",
 		)
 	}
+	e.bindNodeMemory()
 	// Match RunInto's failed-attempt contract before validating either budget.
 	clearExecBorrowedViews(e)
 	e.Stats = ExecStats{}
@@ -1274,6 +1276,7 @@ func (s *Statement) runIntoFrameMode(
 	// subquery error happens before that call and must not leave a prior success
 	// looking like the failed execution's output.
 	clearExecBorrowedViews(e)
+	e.bindNodeMemory()
 	// Nested relation materialization runs before the final Query scan. Publish
 	// the tuple now so a nested LATERAL can borrow its containing child's slots;
 	// Query.runIntoCorrelations will re-publish the same tuple after its own entry

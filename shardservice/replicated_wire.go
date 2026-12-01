@@ -339,7 +339,20 @@ const (
 	// ReplicatedRefusalRetryRetired is a durable session-window refusal before
 	// proposal admission. It binds the exact request but claims no new apply.
 	ReplicatedRefusalRetryRetired
+	// ReplicatedRefusalMemoryPressure and ReplicatedRefusalDiskPressure are the
+	// state-free, pre-admission refusals of a server whose process memory or
+	// free-disk watermark is tripped. Nothing was admitted. They are resource
+	// conditions of that node, not routing or leadership signals: a gateway
+	// reports them to the client and neither rediscovers a leader nor
+	// invalidates its hints.
+	ReplicatedRefusalMemoryPressure
+	ReplicatedRefusalDiskPressure
 )
+
+// ResourcePressure reports whether code is a resource-watermark refusal.
+func (code ReplicatedRefusalCode) ResourcePressure() bool {
+	return code == ReplicatedRefusalMemoryPressure || code == ReplicatedRefusalDiskPressure
+}
 
 // ReplicatedMemberState is the fixed-width handshake and leader hint returned
 // on every valid native request. It contains no formatted identifiers.
@@ -2039,6 +2052,11 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 		if response.Refusal == ReplicatedRefusalRetryRetired {
 			return response.HasState && response.RequestDigest != ([sha256.Size]byte{}) &&
 				response.Outcome == (raftserve.Outcome{Code: raftserve.OutcomeRetryRetired})
+		}
+		if response.Refusal.ResourcePressure() {
+			return !response.HasState && response.State == (ReplicatedMemberState{}) &&
+				response.RequestDigest == ([sha256.Size]byte{}) &&
+				response.Outcome == (raftserve.Outcome{})
 		}
 		return response.RequestDigest == ([sha256.Size]byte{}) &&
 			response.Outcome == (raftserve.Outcome{}) &&

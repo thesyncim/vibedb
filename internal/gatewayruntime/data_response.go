@@ -27,6 +27,8 @@ const (
 	nativeDataResponseUnavailable
 	nativeDataResponseOutcomeUnknown
 	nativeDataResponseInternal
+	nativeDataResponseOutOfMemory
+	nativeDataResponseDiskFull
 )
 
 type nativeDataWireResponse struct {
@@ -79,6 +81,10 @@ func nativeDataResponseCodeBytes(code nativeDataResponseCode) []byte {
 		return []byte("outcome_unknown")
 	case nativeDataResponseInternal:
 		return []byte("internal")
+	case nativeDataResponseOutOfMemory:
+		return []byte("out_of_memory")
+	case nativeDataResponseDiskFull:
+		return []byte("disk_full")
 	default:
 		return nil
 	}

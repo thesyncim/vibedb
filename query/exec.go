@@ -560,6 +560,7 @@ func (q *Query) runInto(e *Exec, src Source, correlations []scalar) (err error) 
 		e.file.workers[i].clearBorrowedViews()
 	}
 	e.Workspace.cancel = e.Options.Cancel
+	e.bindNodeMemory()
 	if err := e.Workspace.checkCanceled(); err != nil {
 		return err
 	}

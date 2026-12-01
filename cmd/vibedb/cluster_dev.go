@@ -582,6 +582,7 @@ func runClusterDev(args []string) int {
 	diagnosticsOnExit := fs.Bool("diagnostics-on-exit", false, "print bounded shard and gateway log tails when the development cluster stops")
 	pgListen := fs.String("pg-listen", "", "optional loopback PostgreSQL endpoint (RF3 only)")
 	pgListens := fs.String("pg-listens", "", "comma-separated PostgreSQL loopback endpoints, one per physical node (RF3 only)")
+	nodeMaxMemoryBytes := fs.Uint64("node-max-memory-bytes", 0, "-max-memory-bytes for every physical node (RF3 only; 0 lets each node derive its memory bound from a cgroup limit; not retained)")
 	metricsHTTPListens := fs.String("metrics-http-listens", "", "comma-separated loopback HTTP observability endpoints (/healthz, /readyz, /metrics), one per physical node (RF3 only; not retained)")
 	tlsCACertificate := fs.String("tls-ca-certificate", "", "optional PEM CA certificate used to sign this local cluster's leaf identities")
 	tlsCAKey := fs.String("tls-ca-key", "", "optional PEM CA private key paired with --tls-ca-certificate (never transmitted)")
@@ -717,7 +718,11 @@ func runClusterDev(args []string) int {
 	if *diagnosticsOnExit {
 		diagnostics = os.Stderr
 	}
-	if err := serveDevCluster(ctx, manifest, shard, gw, diagnostics, metricsListeners, *pgListen); err != nil {
+	var nodeArgs []string
+	if *nodeMaxMemoryBytes != 0 {
+		nodeArgs = append(nodeArgs, "-max-memory-bytes", strconv.FormatUint(*nodeMaxMemoryBytes, 10))
+	}
+	if err := serveDevCluster(ctx, manifest, shard, gw, diagnostics, metricsListeners, nodeArgs, *pgListen); err != nil {
 		fmt.Fprintf(os.Stderr, "cluster dev: %v\n", err)
 		return 1
 	}
@@ -1731,9 +1736,9 @@ type devChildExit struct {
 	err  error
 }
 
-func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gatewayBinary string, diagnostics io.Writer, metricsListens []string, pgListen ...string) error {
+func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gatewayBinary string, diagnostics io.Writer, metricsListens, nodeArgs []string, pgListen ...string) error {
 	if m.PhysicalNodes != 0 {
-		return serveDevPhysicalCluster(ctx, m, shardBinary, diagnostics, metricsListens)
+		return serveDevPhysicalCluster(ctx, m, shardBinary, diagnostics, metricsListens, nodeArgs)
 	}
 	if len(metricsListens) != 0 {
 		return fmt.Errorf("%w: metrics endpoints require RF3 physical nodes", errDevCluster)
@@ -1831,7 +1836,7 @@ func serveDevCluster(ctx context.Context, m devClusterManifest, shardBinary, gat
 	}
 }
 
-func serveDevPhysicalCluster(ctx context.Context, manifest devClusterManifest, shardBinary string, diagnostics io.Writer, metricsListens []string) error {
+func serveDevPhysicalCluster(ctx context.Context, manifest devClusterManifest, shardBinary string, diagnostics io.Writer, metricsListens, nodeArgs []string) error {
 	if len(metricsListens) != 0 && len(metricsListens) != len(manifest.NodeManifests) {
 		return fmt.Errorf("%w: --metrics-http-listens needs exactly %d endpoints", errDevCluster, len(manifest.NodeManifests))
 	}
@@ -1848,6 +1853,7 @@ func serveDevPhysicalCluster(ctx context.Context, manifest devClusterManifest, s
 	}()
 	for index, node := range manifest.NodeManifests {
 		args := []string{"serve-node", "-manifest", node.ServeManifest, "-reload-prepared-groups"}
+		args = append(args, nodeArgs...)
 		if len(metricsListens) != 0 {
 			args = append(args, "-metrics-http-listen", metricsListens[index])
 		}

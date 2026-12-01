@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 	vibejson "github.com/thesyncim/vibejson"
@@ -195,6 +196,10 @@ type Collection struct {
 	// pressure, epoch, and hole-punch path.
 	exactRootRecoveryFloor atomic.Uint64
 	cache                  *storeio.PageCache
+	// residentShare/residentGrant are the node page-cache share grant backing
+	// ResidentBytes, released after the cache closes.
+	residentShare *nodemem.Share
+	residentGrant int64
 	// primaryUnifiedOverlay is the bounded, generation-stamped mutable row
 	// window for compact VCS1 inline puts and tombstones. Its byte arena is carved out of
 	// Options.ResidentBytes; PageCache owns the remainder.

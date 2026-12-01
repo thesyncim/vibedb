@@ -12,11 +12,30 @@ your target workload and set OS-level RSS, disk, and file-descriptor limits.
 refuse new requests above a memory watermark (`-max-memory-bytes`, by default
 90% of a finite cgroup limit) or below a free-disk watermark
 (`-min-free-disk-bytes`, `-disk-watermark-path`), and fail startup when
-listener caps do not fit `RLIMIT_NOFILE`. This is admission control, not a
-hard cap; defaults, the memory sample, and the Go soft memory limit are in
+listener caps do not fit `RLIMIT_NOFILE`. The free-disk watermark is
+admission control only. With a finite memory bound the node also divides it
+into one memory plan (logged at startup): SQL reads reserve from the query
+share (35%) and fail with SQLSTATE `53200` when it is full, and running
+statements are cancelled, largest first, when sampled memory crosses the
+bound. Collection page caches are measured against the page-cache share (30%)
+but not held to it for SQL tables: every collection opens with its minimum,
+which is about 17 MiB for RF3 system and capture collections and the full
+64 MiB for collections with a primary overlay (every default SQL table), so
+only the system and capture caches shrink when the share is short. Capacity
+granted past the share shows as
+`vibedb_memory_page_cache_grants_over_share_bytes` and in one log line naming
+the bound that covers it; arenas are resident only as pages are cached, so
+this is granted capacity, not memory in use. Size the node for 64 MiB per SQL
+table collection that will be read hot. Collections opened first keep their
+full budget; later ones get what is left, so restart order decides which
+system caches are small. Raft
+(15%) and connection (10%) shares are reported, not enforced. Defaults, the
+memory sample, the Go soft memory limit, and what the plan does not account
+are in
 [defaults and limits](../reference/limits.md#process-memory-and-file-descriptors).
-The gateway and `serve-node` export the samples and refusal counts on
-Prometheus `/metrics` ([observability](observability.md)).
+The gateway and `serve-node` export the samples, refusal counts, plan shares,
+their charges, and shed counts on Prometheus `/metrics`
+([observability](observability.md)).
 
 ## Key per-node bounds
 
@@ -27,7 +46,7 @@ Prometheus `/metrics` ([observability](observability.md)).
 | Per-group WAL (standalone) | 256 MiB file, 80 MiB record, 128 MiB live (max 4 GiB / 96 MiB / 2 GiB) | Group replica |
 | RF3 native in-flight frames | 112 MiB (40 MiB worst-case SQL reservation) | Shard process |
 | Native read in-flight bytes | 256 MiB | Frontend |
-| Durable collection page cache | 64 MiB | Collection |
+| Durable collection page cache | 64 MiB, less when the node's page-cache share is short | Collection |
 | Query result / intermediate / join / heap | 64 MiB each | Statement |
 | Migration workspace & rates | 16 MiB workspace; 64 MiB/s CPU/disk, 32 MiB/s net, 2 active phases | Physical node |
 | Schema artifact retention | 1 GiB | Shard process until drain |

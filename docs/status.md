@@ -208,15 +208,31 @@ See [durability](durability.md) for per-platform sync barriers.
   sort before a leaf's last row are never treated as appends: time-ordered
   keys followed by a fixed higher key fill compact leaves to about half.
 - **Resource bounds:** `internal/resourceguard` refuses new gateway SQL and
-  RF3 native data requests above memory and free-disk watermarks in the
-  gateway, `serve-node`, and `serve-rf3`. On Linux it samples resident
-  anonymous memory, derives its watermark and the Go soft memory limit from
-  the cgroup limit, and fails startup when listener caps cannot fit in
-  `RLIMIT_NOFILE`. It is admission control only: running work is not shed,
-  outbound connection pools are not budgeted, and the Linux paths (cgroup,
-  `/proc`) are covered by unit tests only, not by a process qualification
-  gate. The kernel OOM
-  killer and `EMFILE` remain the hard ceilings. See
+  RF3 native data requests (socket or in-process) above memory and free-disk
+  watermarks in the gateway, `serve-node`, and `serve-rf3`. On Linux it
+  samples resident anonymous memory, derives its watermark and the Go soft
+  memory limit from the cgroup limit, and fails startup when listener caps
+  cannot fit in `RLIMIT_NOFILE`. With a finite memory bound the node also
+  enforces one memory plan on admitted work: SQL reads reserve their result
+  and workspace growth from a query share and fail with SQLSTATE
+  `53200` when it is full, and a sample above the watermark cancels the
+  largest running statements that hold at least 1 MiB; watermark refusals
+  reach PostgreSQL clients as `53200` (memory) or `53100` (free disk) whether
+  the gateway or an RF3 shard refused. The page-cache share is a reporting
+  upper bound, not a reservation, for SQL tables: a collection with a primary
+  overlay always takes its full 64 MiB arena (resident only as pages are
+  cached), only RF3 system and capture collections shrink to fit the share,
+  and grants are not rebalanced while collections stay open. Raft and connection buffers are only reported against
+  the plan; Go runtime overhead, full-text index builds, and the other items
+  listed in the limits reference are not accounted. Free-disk limits remain
+  admission control only and outbound connection pools are not budgeted. The
+  [node memory qualification](../.github/workflows/node-memory.yml) boots
+  `cluster dev` with 50 tables under a container memory limit and, under a
+  bound calibrated on the runner from its own idle and loaded memory, writes
+  data until a node trips and sheds the reads running across the trip;
+  query-share refusals are
+  covered by unit tests only. The kernel OOM killer and `EMFILE`
+  remain the hard ceilings. See
   [defaults and limits](reference/limits.md#process-memory-and-file-descriptors).
 
 ## Verification and compatibility

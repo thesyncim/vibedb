@@ -269,7 +269,7 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 			return nil, nil, ErrReplicatedRoute
 		}
 		response := &reply.Response
-		if validReplicatedUnauthorizedWithoutState(response) {
+		if validReplicatedTerminalWithoutState(response) {
 			return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
 		}
 		if validReplicatedUnavailableWithoutState(response) {
@@ -432,7 +432,7 @@ func (executor *ReplicatedExecutor) discoverFollowerOrReplica(
 			joined = errors.Join(joined, err)
 			continue
 		}
-		if validReplicatedUnauthorizedWithoutState(resp) {
+		if validReplicatedTerminalWithoutState(resp) {
 			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, &ReplicatedRefusalError{Code: resp.Refusal}
 		}
 		if resp == nil || !validReplicatedResponseState(resp) {

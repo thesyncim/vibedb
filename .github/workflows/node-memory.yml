@@ -1,0 +1,74 @@
+name: node memory plan process qualification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-memory-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualify:
+    name: Ubuntu cluster dev under a container memory limit (plan, shares, 53200, shedding)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run node memory qualification in a memory-limited container
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="${RUNNER_TEMP}/node-memory"
+          mkdir -p "${evidence}"
+          git rev-parse HEAD > "${evidence}/revision.txt"
+          # The plan is derived from the container's cgroup v2 memory.max, so
+          # the test runs inside a container with an explicit memory limit.
+          docker run --rm --memory=8g --tmpfs /work/tmp:exec,size=12g \
+            -v "${GITHUB_WORKSPACE}":/src -w /src \
+            -e TMPDIR=/work/tmp -e GOEXPERIMENT=simd -e GOFLAGS=-buildvcs=false \
+            -e VIBEDB_NODE_MEMORY_PROCESS_E2E=1 \
+            golang:1.27-bookworm \
+            go test -json -count=1 -timeout=40m \
+              -run '^TestNodeMemoryPlan(DevClusterUnderCgroup|EnforcesAndSheds)$' \
+              ./internal/gatewayruntime \
+            | tee "${evidence}/go-test.jsonl"
+      - name: Validate exact no-skip evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="${RUNNER_TEMP}/node-memory/go-test.jsonl"
+          test -s "${result}"
+          if jq -e 'select(.Action == "fail")' "${result}" >/dev/null; then
+            echo "node memory qualification reported a failure" >&2
+            exit 1
+          fi
+          if jq -e 'select(.Action == "skip")' "${result}" >/dev/null; then
+            echo "node memory qualification emitted a skip" >&2
+            exit 1
+          fi
+          for test_name in TestNodeMemoryPlanDevClusterUnderCgroup TestNodeMemoryPlanEnforcesAndSheds; do
+            test "$(jq -r --arg test_name "${test_name}" \
+              'select(.Action == "pass" and .Test == $test_name) | .Test' "${result}" | wc -l)" -eq 1
+          done
+          test "$(jq -r 'select(.Action == "output" and .Test == "TestNodeMemoryPlanDevClusterUnderCgroup" and
+            (.Output | contains("node memory cgroup qualification:") and contains("open_failures=0") and
+              contains("served=true"))) | .Test' "${result}" | wc -l)" -eq 1
+          test "$(jq -r 'select(.Action == "output" and .Test == "TestNodeMemoryPlanEnforcesAndSheds" and
+            (.Output | contains("node memory process:") and contains("shed_small=0"))) | .Test' "${result}" | wc -l)" -eq 1
+          test "$(jq -r 'select(.Action == "output" and .Test == "TestNodeMemoryPlanEnforcesAndSheds" and
+            (.Output | contains("SQLSTATE histogram:") and (contains("XX000=") | not))) | .Test' "${result}" | wc -l)" -eq 1
+      - name: Upload node memory evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-memory-${{ github.sha }}
+          path: ${{ runner.temp }}/node-memory
+          if-no-files-found: error
+          retention-days: 30
