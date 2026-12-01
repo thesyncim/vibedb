@@ -27,14 +27,15 @@ type interactiveLimitItem struct {
 	index   bool
 	install bool
 	// route and bits are what the exact lowering requires every mutation
-	// of one group to agree on.
-	route ReplicatedRoute
+	// of one group to agree on. route is the tracker's one interned copy:
+	// every item of a group shares it.
+	route *ReplicatedRoute
 	bits  uint8
 }
 
 // interactiveGroupRoute is the route every mutation of one group carries.
 type interactiveGroupRoute struct {
-	route ReplicatedRoute
+	route *ReplicatedRoute
 	bits  uint8
 	refs  int
 }
@@ -62,13 +63,16 @@ type interactiveLimitTracker struct {
 	// items reference-counts each distinct (group, relation, name).
 	items map[string]int
 	// distinct counts distinct names per group and relation.
-	distinct  map[interactiveGroupRelation]int
-	groups    map[raftmember.GroupKey]int
-	scopes    map[interactiveGroupBucket]int
-	buckets   map[raftmember.GroupKey]int
-	installs  map[string]int
-	removes   map[string]int
-	routes    map[raftmember.GroupKey]*interactiveGroupRoute
+	distinct map[interactiveGroupRelation]int
+	groups   map[raftmember.GroupKey]int
+	scopes   map[interactiveGroupBucket]int
+	buckets  map[raftmember.GroupKey]int
+	installs map[string]int
+	removes  map[string]int
+	routes   map[raftmember.GroupKey]*interactiveGroupRoute
+	// interned holds one copy of each distinct route met per group, so
+	// tracked items reference a route instead of each carrying one.
+	interned  map[raftmember.GroupKey][]*ReplicatedRoute
 	mutations uint64
 	bytes     uint64
 }
@@ -81,7 +85,8 @@ func (tracker *interactiveLimitTracker) reset(snapshot *Snapshot) {
 		groups:   make(map[raftmember.GroupKey]int),
 		scopes:   make(map[interactiveGroupBucket]int), buckets: make(map[raftmember.GroupKey]int),
 		installs: make(map[string]int), removes: make(map[string]int),
-		routes: make(map[raftmember.GroupKey]*interactiveGroupRoute),
+		routes:   make(map[raftmember.GroupKey]*interactiveGroupRoute),
+		interned: make(map[raftmember.GroupKey][]*ReplicatedRoute),
 	}
 }
 
@@ -165,7 +170,7 @@ func (tracker *interactiveLimitTracker) update(key []byte, entry distributedtxn.
 	for index := range items {
 		item := &items[index]
 		if route := tracker.routes[item.group]; route != nil &&
-			(route.bits != item.bits || !sameReplicatedSQLRoute(route.route, item.route)) {
+			(route.bits != item.bits || !sameReplicatedSQLRoute(*route.route, *item.route)) {
 			return ErrReplicatedSQLTransactionUnsupported
 		}
 	}
@@ -188,7 +193,7 @@ func (tracker *interactiveLimitTracker) itemsFor(entry *distributedtxn.CommitEnt
 	items := make([]interactiveLimitItem, 0, 1+len(sides))
 	items = append(items, interactiveLimitItem{
 		group: base.route.Group, relation: base.relation, bucket: base.scope.Start,
-		name: string(entry.Key), bytes: bytes, route: base.route, bits: base.bits,
+		name: string(entry.Key), bytes: bytes, route: tracker.internRoute(base.route), bits: base.bits,
 	})
 	for index := range sides {
 		side := &sides[index]
@@ -206,7 +211,7 @@ func (tracker *interactiveLimitTracker) itemsFor(entry *distributedtxn.CommitEnt
 		}
 		items = append(items, interactiveLimitItem{
 			group: indexRoute.Group, relation: indexProfile.Relation, bucket: side.route.IndexScope.Start,
-			route: indexRoute, bits: side.route.IndexBucketBits,
+			route: tracker.internRoute(indexRoute), bits: side.route.IndexBucketBits,
 			name: name, index: true, install: side.install,
 			bytes: uint64(len(side.route.EntryKey)) + uint64(len(side.route.LocatorValue)) +
 				replication.MutationDigestCompareBytes,
@@ -300,4 +305,17 @@ func (c *InteractiveCommitter) checkInteractiveLimits(
 		return err
 	}
 	return c.CheckLimits(entries)
+}
+
+// internRoute returns the tracker's copy of route, adding one the first time
+// a group's route is met.
+func (tracker *interactiveLimitTracker) internRoute(route ReplicatedRoute) *ReplicatedRoute {
+	for _, interned := range tracker.interned[route.Group] {
+		if sameReplicatedSQLRoute(*interned, route) {
+			return interned
+		}
+	}
+	interned := cloneDurableRequestRoute(route)
+	tracker.interned[route.Group] = append(tracker.interned[route.Group], &interned)
+	return &interned
 }
