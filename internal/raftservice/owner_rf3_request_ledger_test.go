@@ -127,10 +127,18 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	hidden        bool
 	hiddenMember  int
 	disconnected  bool
-	trace         []multiGroupRequestLedgerRF3Trace
-	nativeTrace   [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
-	nativeNext    int
-	nativeCount   int
+	// deferCreate holds back the next ledger Create proposal: its caller
+	// sees an ambiguous transport failure while the proposal is still
+	// unsent, and retries of the same bytes are dropped until it is sent.
+	deferCreate bool
+	deferred    *multiGroupRF3DeferredProposal
+	// releaseDeferredOnCreate sends a held Create just before the next,
+	// different Create proposal reaches the cluster.
+	releaseDeferredOnCreate bool
+	trace                   []multiGroupRequestLedgerRF3Trace
+	nativeTrace             [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
+	nativeNext              int
+	nativeCount             int
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) recordNativeResult(
@@ -168,6 +176,110 @@ func newMultiGroupRequestLedgerRF3RoundTripper(
 		client.servers[member] = server
 	}
 	return client
+}
+
+// multiGroupRF3DeferredProposal is a ledger proposal the fixture holds unsent.
+type multiGroupRF3DeferredProposal struct {
+	endpoint gateway.ReplicatedEndpoint
+	request  shardservice.ReplicatedRequest
+	// inner is the held Create's ledger command. A new attempt of the same
+	// Create wraps it in a new outer envelope; it is held too.
+	inner []byte
+	// authority is the caller's service authority, kept for a late send.
+	authority serviceauthz.Authority
+	sent      bool
+	response  *shardservice.ReplicatedResponse
+	err       error
+}
+
+// armDeferredCreate holds back the next ledger Create proposal; when
+// releaseOnNextCreate is set, the held proposal is sent right before the next
+// different Create reaches the cluster, otherwise only releaseDeferred sends
+// it.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armDeferredCreate(releaseOnNextCreate bool) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.deferCreate, client.deferred = true, nil
+	client.releaseDeferredOnCreate = releaseOnNextCreate
+}
+
+// releaseDeferred sends the held Create, if it is still unsent, and returns
+// the held proposal with its settlement.
+func (client *multiGroupRequestLedgerRF3RoundTripper) releaseDeferred(ctx context.Context) *multiGroupRF3DeferredProposal {
+	client.mu.Lock()
+	held := client.deferred
+	send := held != nil && !held.sent
+	if send {
+		held.sent = true
+	}
+	client.mu.Unlock()
+	if !send {
+		return held
+	}
+	if held.authority.Valid() {
+		authorized, err := serviceauthz.WithAuthority(context.WithoutCancel(ctx), held.authority)
+		if err != nil {
+			held.err = err
+			return held
+		}
+		ctx = authorized
+	}
+	held.response, held.err = client.DoReplicated(ctx, held.endpoint, &held.request)
+	// Leadership may have moved while the proposal was held: deliver it to
+	// the current leader under that leader's fence, as a late retransmission
+	// of the same bytes would arrive.
+	for attempt := 0; attempt < 20 && held.err == nil && held.response != nil &&
+		held.response.Kind == shardservice.ReplicatedNotLeader; attempt++ {
+		for member := uint64(1); member <= multiGroupRF3Voters; member++ {
+			endpoint := held.endpoint
+			endpoint.Member = member
+			probe, err := client.DoReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+				Operation: shardservice.ReplicatedProbe, Capability: held.request.Capability,
+				Fence: shardservice.ReplicatedFence{
+					Group: held.request.Fence.Group, AllocationGeneration: held.request.Fence.AllocationGeneration,
+					Command: held.request.Fence.Command,
+				},
+			})
+			if err != nil || probe == nil || probe.State.LeaderID != member {
+				continue
+			}
+			held.endpoint = endpoint
+			held.request.Fence = probe.State.Fence
+			held.response, held.err = client.DoReplicated(ctx, held.endpoint, &held.request)
+			break
+		}
+		if held.response != nil && held.response.Kind == shardservice.ReplicatedNotLeader {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	return held
+}
+
+// holdCreate decides what happens to a Create proposal before it is sent:
+// it may first release a held Create, and it reports whether this proposal
+// is itself held or dropped as a retry of a held one.
+func (client *multiGroupRequestLedgerRF3RoundTripper) holdCreate(
+	ctx context.Context, endpoint gateway.ReplicatedEndpoint, request *shardservice.ReplicatedRequest, inner []byte,
+) (releaseFirst bool, hold bool) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if client.deferCreate {
+		client.deferCreate = false
+		held := &multiGroupRF3DeferredProposal{endpoint: endpoint, request: *request}
+		held.authority, _ = serviceauthz.FromContext(ctx)
+		held.request.Command = bytes.Clone(request.Command)
+		held.inner = bytes.Clone(inner)
+		client.deferred = held
+		return false, true
+	}
+	held := client.deferred
+	if held == nil || held.sent {
+		return false, false
+	}
+	if bytes.Equal(held.inner, inner) {
+		return false, true
+	}
+	return client.releaseDeferredOnCreate, false
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) armLostResponse(
@@ -279,6 +391,15 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 				return nil, openErr
 			}
 			ledgerProposal = true
+			if inner.Operation == requestledger.OperationCreate {
+				releaseFirst, hold := client.holdCreate(ctx, endpoint, request, outer.RequestLedgerBytes())
+				if hold {
+					return nil, io.ErrUnexpectedEOF
+				}
+				if releaseFirst {
+					client.releaseDeferred(ctx)
+				}
+			}
 			trace = multiGroupRequestLedgerRF3Trace{
 				group: group, member: member, service: outer.ClientID,
 				operation: inner.Operation, outer: bytes.Clone(request.Command),
