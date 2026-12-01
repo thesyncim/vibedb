@@ -53,7 +53,7 @@ func TestPrimaryBatchOverlayAbsorbKeepsOverlayRows(t *testing.T) {
 				rng.Read(raw)
 				payloads[id] = fmt.Sprintf("%x", raw)
 			}
-			doc := func(id, n int, grow int) []byte {
+			doc := func(id int, n int64, grow int) []byte {
 				return fmt.Appendf(nil, `{"n":%d,"payload":"%s%s","tag":"%s"}`,
 					n, payloads[id], strings.Repeat("a", grow), indexedSplitTag(id))
 			}
