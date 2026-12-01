@@ -133,10 +133,40 @@ consecutive probes that did not answer, in a fixed 4,096-slot lock-free table
   at a closed timestamp at or past the cut, or at the barrier's applied floor;
   a hedge never relaxes either.
 
-Leader discovery for barriers and writes is separate: it starts from the
-cached leader hint, so while the hinted leader is frozen the first request
-that uses the hint waits one attempt timeout before the hint is dropped, even
-when the remaining replicas have already elected a new leader.
+Leader requests go to the leader named by the cached hint and are watched in
+three classes: read barriers, leader reads (SQL, scans, ledger and
+transaction-record reads), and proposals.
+
+- **Hedge.** The executor keeps an EWMA of each member's round trips per
+  class, so a barrier's delay never comes from proposals (which include an
+  fsync) or from probes. A request that has not answered within 4 × its
+  class's EWMA for that member (at least 50 ms; 250 ms before the member has
+  answered any request of the class) probes the route's other members, and
+  probes again, backing off to 16 hedge delays, while it keeps waiting.
+- **New leader only.** A probe counts only when a member claims leadership
+  itself in a term above the hinted leader's. That member replaces the hint
+  (the hint never moves to a lower term) and the hinted member is not
+  started from again until it answers as leader, so the next request goes to
+  the new leader or to fresh discovery. A higher term without a leader, or a
+  member naming some other leader, changes nothing.
+- **Reads move; proposals finish.** A barrier or leader read whose hinted
+  leader was replaced is aborted and retried through its ordinary failure
+  path; it is idempotent. A proposal is never aborted by the watch: a planned
+  leadership transfer completes while the old leader's proposal may still
+  commit, and aborting it would turn the write into an unknown outcome. It
+  ends as it would without the watch: answered, refused as not leader by the
+  hinted member, a transport failure, or the attempt timeout.
+  `vibedb_gateway_leader_request_aborts_total{class="proposal"}` therefore
+  stays zero, and the hot-shard, scale and stale-read process gates assert it.
+- **Discovery.** A fresh discovery sweep does not wait out the attempt
+  timeout of a member that already missed only when every member was probed,
+  a majority answered that it follows no leader, and no answer named one; it
+  then reports the retryable no-leader result and sweeps again. A member
+  never seen to miss, or one a follower names as leader, is still waited for.
+- **Elections are unchanged.** While no leader exists a request waits for
+  the election or fails with `ErrReplicatedLeader` as before; once a leader
+  is elected, a request still waiting on the old hint moves to it within one
+  sweep interval instead of at the attempt timeout.
 
 ## Read authority
 

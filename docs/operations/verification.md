@@ -10,7 +10,7 @@ embedded store files only, not RF3 node logs or Raft state.
 
 | Command / API | Input | Purpose |
 | --- | --- | --- |
-| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph and exact-index posting check (file) or primary/journal/`txn.vtm` pairing check (dir) |
+| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph and exact-index posting check (file); for a dir, that check on every collection primary plus primary/journal/`txn.vtm` pairing and missing-collection detection |
 | `vibedb-verify salvage <src> <dst>` | Damaged store file (read-only) | Rebuilds a fresh file from surviving self-describing primary leaves |
 | `vibedb-verify repack <src> <dst>` | Cleanly closed store copy | Reclaims churn space and restores lexical locality (preserves schema, exact indexes, opaque & overflow values) |
 | `(*durable.Collection).CompactOnline` | Open collection | Single-flight live compaction into same-file staging while reads continue |
@@ -90,9 +90,17 @@ Limits:
 
 ## Important caveats
 
-- **Directory vs file `verify`:** Directory verification checks transaction
-  metadata (`txn.vtm` and journal pairing) only—verify individual `.vjc` files
-  as well for full graph checks.
+- **Directory `verify`:** Runs the full file check on every collection primary
+  and prints one `member collection=... result=ok|fail` line per primary, with
+  member findings as `finding member="<name>" kind=...`. It also checks
+  `txn.vtm`/journal pairing and reports `missing_collection` when a journal
+  names a collection whose primary is absent (a clean close leaves no orphan
+  journal) and `missing_participant` when a decision names an absent store.
+  Entries that are not primaries, journals, or `txn.vtm` are listed as
+  `unknown entry=... type=...` without failing. The summary adds `members=`
+  and `unknown=`. The embedded database keeps no separate collection list, so
+  a collection whose primary and journal were both left out and that no
+  decision names cannot be detected.
 - **Partial `salvage`:** `salvage` skips overflow values (`overflow_skipped`),
   older duplicate leaves, indexes, and schemas. Require `overflow_skipped=0`
   for complete inline recovery.

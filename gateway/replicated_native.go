@@ -157,6 +157,8 @@ type ReplicatedExecutor struct {
 	leaderHints    replicatedLeaderHintCache
 	readServing    replicatedReadServingCounters
 	replicaHealth  replicaHealthTable
+	// Pooled hedge state with its timers; see getHedger.
+	hedgers, leaderWatches sync.Pool
 }
 
 // ReplicatedExecutorOptions bounds retry resources and the in-memory leader
@@ -301,13 +303,15 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 			preferred = 0
 			continue
 		}
-		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityExecutionPin, leaderCallRead)
+		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedExecutionPinRead,
 			Capability: serviceauthz.CapabilityExecutionPin, Fence: state.Fence,
 			ExecutionPinRead: shardservice.ReplicatedExecutionPinReadRequest{
 				Pin: read.Pin, MinimumApplied: read.MinimumApplied,
 			},
 		})
+		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, err)
@@ -414,13 +418,15 @@ func (executor *ReplicatedExecutor) ScanExecutionPins(
 			preferred = 0
 			continue
 		}
-		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
+		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedExecutionPinScan,
 			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
 			ExecutionPinScan: shardservice.ReplicatedExecutionPinScanRequest{
 				After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
 			},
 		})
+		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, err)
@@ -543,13 +549,15 @@ func (executor *ReplicatedExecutor) ScanOpenRequests(
 			preferred = 0
 			continue
 		}
-		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
+		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedOpenRequestScan,
 			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
 			OpenRequestScan: shardservice.ReplicatedOpenRequestScanRequest{
 				RangeIdentity: scan.RangeIdentity, After: scan.After, MinimumApplied: scan.MinimumApplied, Limit: scan.Limit,
 			},
 		})
+		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, err)
@@ -693,11 +701,13 @@ func (executor *ReplicatedExecutor) ReadRequestLedger(
 			Kind: read.Kind, Ordinal: read.Ordinal, ContentRoot: read.ContentRoot,
 			MinimumApplied: read.MinimumApplied, MaxBytes: read.MaxBytes,
 		}
-		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityRequestLedger, leaderCallRead)
+		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedRequestLedgerRead,
 			Capability: serviceauthz.CapabilityRequestLedger,
 			Fence:      state.Fence, RequestLedgerRead: wireRead,
 		})
+		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, err)
@@ -851,7 +861,9 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			BatchRead: packed, MinimumApplied: read.MinimumApplied,
 			MaxValueBytes: read.MaxResultBytes,
 		}
-		response, callErr := executor.doReplicated(ctx, endpoint, req)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead, leaderCallRead)
+		response, callErr := executor.doReplicated(callCtx, endpoint, req)
+		watch.finish(callErr == nil)
 		if callErr != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, callErr)
@@ -1758,7 +1770,13 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 			Command: original,
 		}
 		*respBuf = shardservice.ReplicatedResponse{}
-		response, err := executor.doReplicatedInto(ctx, endpoint, req, respBuf, completionBuf)
+		// The proposal is watched, but never aborted by the watch: a newer
+		// leader seen elsewhere only prepares the hint for the next request.
+		// The proposal ends with its member's answer, a transport failure or
+		// the attempt timeout, exactly as without the watch.
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, capability, leaderCallProposal)
+		response, err := executor.doReplicatedInto(callCtx, endpoint, req, respBuf, completionBuf)
+		watch.finish(err == nil)
 		*req = shardservice.ReplicatedRequest{}
 		replicatedRequestPool.Put(req)
 		roundTripRegion.End()
@@ -2150,7 +2168,12 @@ func (executor *ReplicatedExecutor) discoverLeader(
 	capability serviceauthz.Capability,
 ) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, error) {
 	if endpoint, state, ok := executor.leaderHints.lookup(route); ok {
-		return endpoint, state, nil
+		// A hinted leader whose term another member proved over is not
+		// started from again until it answers as leader.
+		if !executor.leaderHintMissed(route, endpoint.Member) {
+			return endpoint, state, nil
+		}
+		preferred = 0
 	}
 	return executor.discoverLeaderFresh(ctx, route, preferred, capability)
 }
@@ -2165,6 +2188,9 @@ func (executor *ReplicatedExecutor) discoverLeaderFresh(
 	capability serviceauthz.Capability,
 ) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, error) {
 	endpoint, state, err := executor.discoverLeaderOnce(ctx, route, preferred, capability)
+	if err == nil {
+		executor.leaderObserved(route, endpoint.Member)
+	}
 	if err == nil || !errors.Is(err, errReplicatedLeaderUnobserved) {
 		return endpoint, state, err
 	}
@@ -2180,6 +2206,9 @@ func (executor *ReplicatedExecutor) discoverLeaderFresh(
 			return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(err, waitErr)
 		}
 		endpoint, state, err = executor.discoverLeaderOnce(recoveryCtx, route, preferred, capability)
+		if err == nil {
+			executor.leaderObserved(route, endpoint.Member)
+		}
 		if err == nil || !errors.Is(err, errReplicatedLeaderUnobserved) {
 			return endpoint, state, err
 		}

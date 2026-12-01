@@ -253,6 +253,20 @@ func writePrometheusReadServingMetrics(buf *bytes.Buffer, m gateway.ReplicatedRe
 	buf.WriteString("# TYPE vibedb_gateway_replica_probe_hedge_wins_total counter\n")
 	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"stale\"} %d\n", m.StaleProbeHedgeWins)
 	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"follower\"} %d\n", m.FollowerProbeHedgeWins)
+
+	writePrometheusLeaderCallCounters(buf, "vibedb_gateway_leader_request_hedges_total",
+		"Leader requests whose hinted leader had not answered within the class's hedge delay, so the other members were probed.", m.LeaderHedges)
+	writePrometheusLeaderCallCounters(buf, "vibedb_gateway_leader_request_hedge_wins_total",
+		"Leader request hedges that found a member leading a newer term and moved the leader hint to it.", m.LeaderHedgeWins)
+	writePrometheusLeaderCallCounters(buf, "vibedb_gateway_leader_request_aborts_total",
+		"Leader requests the watch aborted and retried on the new leader; proposals are never aborted.", m.LeaderAborts)
+}
+
+func writePrometheusLeaderCallCounters(buf *bytes.Buffer, name, help string, c gateway.LeaderCallCounters) {
+	fmt.Fprintf(buf, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
+	fmt.Fprintf(buf, "%s{class=\"barrier\"} %d\n", name, c.Barrier)
+	fmt.Fprintf(buf, "%s{class=\"read\"} %d\n", name, c.Read)
+	fmt.Fprintf(buf, "%s{class=\"proposal\"} %d\n", name, c.Proposal)
 }
 
 func writePrometheusDistributedMetrics(buf *bytes.Buffer, agg gateway.DistributedMetricsAggregate) {

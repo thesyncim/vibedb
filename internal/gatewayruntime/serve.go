@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -126,6 +127,9 @@ type serveResponse struct {
 	BackupID           [32]byte                        `json:"-"`
 	BackupStage        uint64                          `json:"backup_stage,omitempty"`
 	BackupProof        [32]byte                        `json:"-"`
+	BackupReleased     bool                            `json:"-"`
+	BackupList         []clusterbackup.BackupSummary   `json:"-"`
+	BackupListed       bool                            `json:"-"`
 	Error              string                          `json:"error,omitempty"`
 }
 
@@ -1459,7 +1463,7 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 			}
 			continue
 		}
-		if req.Op == "backup" || req.Op == "backup_status" {
+		if gatewayBackupOperation(req.Op) {
 			if !backupCandidate || !backupValid {
 				if writeServeResponse(writer, &serveResponse{Error: errInvalidGatewayBackupRequest.Error()}) != nil {
 					return
@@ -1581,7 +1585,7 @@ func serveRequestCapability(request *serveRequest) serviceauthz.Capability {
 	if request.Op == "metrics" {
 		return serviceauthz.CapabilityTopology
 	}
-	if request.Op == "backup" || request.Op == "backup_status" {
+	if gatewayBackupOperation(request.Op) {
 		return serviceauthz.CapabilityBackup
 	}
 	var required serviceauthz.Capability
@@ -1791,6 +1795,19 @@ func writeServeResponse(w *vibejson.Writer, resp *serveResponse) error {
 			return err
 		}
 		if err := writeNativeHex(w, resp.BackupProof[:]); err != nil {
+			return err
+		}
+	}
+	if resp.BackupReleased {
+		if err := w.Key("backup_released"); err != nil {
+			return err
+		}
+		if err := w.Bool(true); err != nil {
+			return err
+		}
+	}
+	if resp.BackupListed {
+		if err := writeGatewayBackupList(w, resp.BackupList); err != nil {
 			return err
 		}
 	}

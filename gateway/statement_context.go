@@ -489,6 +489,19 @@ func (a *statementAttemptContext) cancelLocked(err error) {
 	}
 }
 
+// abort cancels a still-pushed attempt, and every attempt inside it, with
+// err from any goroutine. A popped or already canceled attempt is left
+// alone, so an abort can never reach a later reuse of the slot as long as
+// the caller pops only after the aborting side has stopped.
+func (a *statementAttemptContext) abort(err error) {
+	c := a.stmt
+	c.mu.Lock()
+	if a.pushed && !a.canceled {
+		c.cancelAttemptsLocked(a.level, err)
+	}
+	c.mu.Unlock()
+}
+
 // onTimeout runs from the attempt's timer. A stale fire after the attempt
 // was popped, or re-pushed with a later deadline, is a no-op.
 func (a *statementAttemptContext) onTimeout() {

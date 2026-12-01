@@ -258,6 +258,19 @@ bytes. Child roots follow the shard's rule,
   child's schema generation and donor services at adoption, so the child is a
   split source, a schema-install target, and a replica-move source without a
   restart.
+- A split binds its catalog publication to generation `current + 1`, where
+  `current` is the catalog generation it was admitted at: plan reopening,
+  and the catalog stage the reconciler derives accept
+  only `current` or `current + 1`, and the drain certificate only `current + 1`. Any other catalog publication before the
+  split publishes (`CREATE TABLE`, `DROP TABLE`, a replica move or
+  replacement on any group, a scaling step, a schema rollout, or another
+  split) leaves the split unable to take its next step: it fails on every
+  controller pass, and after its seal the moved range stays unwritable and
+  its capture is never retired. Nothing excludes those publications while a
+  split is open.
+- The split controller records a step failure on its operation (logged with
+  the operation id) and continues with the next row, so one failing row does
+  not stop the other splits from advancing.
 - A split the gateway cannot plan is refused before the next pressure cut is
   published, so while that shard stays the selected source the controller
   re-selects it on every tick and admits no other split or move for that

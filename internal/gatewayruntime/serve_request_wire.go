@@ -397,6 +397,10 @@ func setServeOperation(request *serveRequest, value []byte) bool {
 		request.Op = "backup"
 	case "backup_status":
 		request.Op = "backup_status"
+	case "backup_list":
+		request.Op = "backup_list"
+	case "backup_release":
+		request.Op = "backup_release"
 	case "get":
 		request.Op = "get"
 	case "put":

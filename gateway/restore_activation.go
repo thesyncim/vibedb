@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterrestore"
@@ -33,12 +34,16 @@ type RestoreActivationOptions struct {
 	Serving   RestoreServingInstaller
 	Gate      *serviceauthz.Gate
 	Operator  serviceauthz.Authority
-	Fault     func(clusterrestore.FaultPoint) error
+	// IndexAudit must come from AuditRestoreGlobalIndexes for Operation.
+	IndexAudit RestoreIndexAudit
+	Fault      func(clusterrestore.FaultPoint) error
 }
 
 // ActivateRestore drives verified staging through authority-free RF3 root
 // construction, replicated catalog publication, and a separate linearizable
-// catalog observation. Only the returned authority can open shard serving.
+// catalog observation. Only the returned authority can open shard serving. It
+// refuses before any effect unless IndexAudit proves Operation's artifacts
+// passed the global-index audit.
 func ActivateRestore(ctx context.Context, options RestoreActivationOptions) (
 	*clusterrestore.ServingAuthority, clusterrestore.ServingPermit, error,
 ) {
@@ -46,6 +51,9 @@ func ActivateRestore(ctx context.Context, options RestoreActivationOptions) (
 		options.Gate.CheckAuthority(options.Operator,
 			serviceauthz.CapabilityRestoreActivate) != serviceauthz.DecisionAllow {
 		return nil, clusterrestore.ServingPermit{}, ErrRestoreActivation
+	}
+	if !options.IndexAudit.covers(options.Operation) {
+		return nil, clusterrestore.ServingPermit{}, fmt.Errorf("%w: operation lacks a global-index audit", ErrRestoreActivation)
 	}
 	bound, err := serviceauthz.WithAuthority(ctx, options.Operator)
 	if err != nil {
