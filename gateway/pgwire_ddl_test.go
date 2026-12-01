@@ -127,3 +127,86 @@ func TestPostgreSQLDDLUsesCoordinatorOnlyAtExecution(t *testing.T) {
 		t.Fatal("DDL statement leaked")
 	}
 }
+
+// Every constraint a cluster write would not enforce, and every ALTER action
+// the declaration rewrite would misread as ADD COLUMN, is refused at Prepare
+// with 0A000 before the DDL coordinator sees it. The accepted forms are the
+// ones the cluster enforces: column types, NOT NULL, and one placement key.
+func TestPostgreSQLClusterDDLAcceptsOnlyEnforcedDeclarations(t *testing.T) {
+	executor, _ := newSQLRF3TestExecutor(t)
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	var dispatched []string
+	backend := &PostgreSQLBackend{
+		Executor:  executor,
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
+		DDL: func(_ context.Context, _ serviceauthz.Authority, text string) error {
+			dispatched = append(dispatched, text)
+			return nil
+		},
+	}
+	session, err := backend.NewSession(context.Background(), pgwire.SessionIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	accepted := []string{
+		`CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER NOT NULL, s TEXT, amount NUMERIC)`,
+		`CREATE TABLE t (id TEXT, n INTEGER, PRIMARY KEY (id))`,
+		`ALTER TABLE t ADD COLUMN c TEXT`,
+		`ALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER`,
+	}
+	refused := []string{
+		`CREATE TABLE t (id TEXT PRIMARY KEY, s TEXT DEFAULT 'x')`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, c INTEGER CHECK (c > 0))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, c INTEGER, CHECK (c > 0))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, p TEXT REFERENCES parent (id))`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, p TEXT, FOREIGN KEY (p) REFERENCES parent (id))`,
+		`CREATE TABLE t (id SERIAL PRIMARY KEY, v TEXT)`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, n SERIAL)`,
+		`CREATE TABLE t (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY)`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, g INTEGER GENERATED ALWAYS AS (n * 2) STORED)`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, e TEXT UNIQUE)`,
+		`CREATE TABLE t (id TEXT PRIMARY KEY, e TEXT, UNIQUE (e))`,
+		`CREATE TABLE t (a TEXT, b INTEGER, PRIMARY KEY (a, b))`,
+		`CREATE TABLE t (id TEXT)`,
+		`ALTER TABLE t DROP COLUMN c`,
+		`ALTER TABLE t RENAME COLUMN c TO d`,
+		`ALTER TABLE t RENAME TO u`,
+		`ALTER TABLE t ALTER COLUMN c TYPE TEXT`,
+		`ALTER TABLE t ALTER COLUMN c SET NOT NULL`,
+		`ALTER TABLE t ALTER COLUMN c DROP NOT NULL`,
+		`ALTER TABLE t ALTER COLUMN c SET DEFAULT 'x'`,
+		`ALTER TABLE t ALTER COLUMN c DROP DEFAULT`,
+		`ALTER TABLE t ADD CONSTRAINT k CHECK (c > 0)`,
+		`ALTER TABLE t DROP CONSTRAINT k`,
+		`ALTER TABLE t ADD COLUMN c INTEGER NOT NULL`,
+		`ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'x'`,
+		`ALTER TABLE t ADD COLUMN c INTEGER CHECK (c > 0)`,
+		`ALTER TABLE t ADD COLUMN c TEXT UNIQUE`,
+		`ALTER TABLE t ADD COLUMN c SERIAL`,
+	}
+	for _, text := range accepted {
+		statement, err := session.Prepare(context.Background(), text)
+		if err != nil {
+			t.Fatalf("%s: Prepare = %v, want accepted", text, err)
+		}
+		if _, err := statement.Exec(context.Background(), nil); err != nil {
+			t.Fatalf("%s: Exec = %v", text, err)
+		}
+		_ = statement.Close()
+	}
+	for _, text := range refused {
+		statement, err := session.Prepare(context.Background(), text)
+		var unsupported *sqlast.FeatureNotSupportedError
+		if !errors.As(err, &unsupported) {
+			if statement != nil {
+				_ = statement.Close()
+			}
+			t.Errorf("%s: Prepare error = %T %v, want a named 0A000 refusal", text, err, err)
+		}
+	}
+	if len(dispatched) != len(accepted) {
+		t.Fatalf("dispatched %d statements, want only the %d accepted: %q", len(dispatched), len(accepted), dispatched)
+	}
+}
