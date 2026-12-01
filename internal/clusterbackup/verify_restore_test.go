@@ -37,7 +37,8 @@ func TestVerifyRestoreArtifactsStreamsExactCompleteVector(t *testing.T) {
 		State: replicatedstate.State{Binding: replicatedstate.Binding{
 			ClusterID: replication.ID128(cut.Group.ClusterID), ClusterIncarnation: replication.ID128(cut.Group.ClusterIncarnation),
 			TopologyRecoveryEpoch: cut.Group.TopologyRecoveryEpoch, ShardIncarnation: replication.ID128(cut.Group.ShardIncarnation),
-			GroupID: replication.ID128(cut.Group.GroupID), SchemaGeneration: cut.SchemaGeneration},
+			GroupID: replication.ID128(cut.Group.GroupID), SchemaGeneration: cut.SchemaGeneration,
+			OwnershipEpoch: cut.OwnershipEpoch, OwnedRange: cut.OwnedRange},
 			Applied: cut.SnapshotIndex, LastTerm: cut.SnapshotTerm, LastEntryDigest: cut.Lineage,
 			ReplicaSetVersion: cut.ReplicaSetVersion}}
 	certificate, err := Certify(filled32(8), CatalogCut{Generation: 7, Digest: filled32(9), PolicyGeneration: 8,

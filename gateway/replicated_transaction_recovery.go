@@ -55,12 +55,14 @@ func (executor *ReplicatedExecutor) ReadTransactionRecovery(
 			preferred = 0
 			continue
 		}
-		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
+		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:       shardservice.ReplicatedTransactionRead,
 			Capability:      serviceauthz.CapabilityTransactionRecovery,
 			Fence:           state.Fence,
 			TransactionRead: wireRead,
 		})
+		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, err)

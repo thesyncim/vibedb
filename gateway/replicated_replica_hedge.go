@@ -123,6 +123,21 @@ func (table *replicaHealthTable) missed(key uint64) {
 	}
 }
 
+// clearMiss clears the member's miss count and keeps its EWMA: it answered
+// through a path that measured no comparable round trip.
+func (table *replicaHealthTable) clearMiss(key uint64) {
+	slot := table.slot(key)
+	if slot.tag.Load() != key {
+		return
+	}
+	for {
+		old := slot.state.Load()
+		if old&replicaHealthMissMask == 0 || slot.state.CompareAndSwap(old, old&^replicaHealthMissMask) {
+			return
+		}
+	}
+}
+
 func replicaHedgeDelay(ewma time.Duration) time.Duration {
 	return max(ewma*replicaHedgeMultiple, replicaHedgeFloor)
 }
@@ -230,12 +245,19 @@ type replicaHedger struct {
 	callerCancelled bool
 }
 
-var replicaHedgerPool = sync.Pool{New: func() any {
+// getHedger takes a pooled hedger from the executor. The pools are per
+// executor, not global: a timer belongs to the goroutine group (a
+// testing/synctest bubble, for one) that created it, and an executor never
+// crosses such a boundary.
+func (executor *ReplicatedExecutor) getHedger() *replicaHedger {
+	if hedger, ok := executor.hedgers.Get().(*replicaHedger); ok {
+		return hedger
+	}
 	hedger := &replicaHedger{result: make(chan replicaProbeResult, 1)}
 	hedger.timer = time.AfterFunc(time.Hour, hedger.fire)
 	hedger.timer.Stop()
 	return hedger
-}}
+}
 
 func (hedger *replicaHedger) fire() {
 	if !hedger.state.CompareAndSwap(hedgeArmed, hedgeFired) {
@@ -287,7 +309,7 @@ func (executor *ReplicatedExecutor) probeHedged(ctx context.Context, route Repli
 	var hedger *replicaHedger
 	if hedge != nil {
 		ewma, _ := executor.replicaHealth.health(primaryKey)
-		hedger = replicaHedgerPool.Get().(*replicaHedger)
+		hedger = executor.getHedger()
 		hedger.executor, hedger.parent, hedger.route = executor, ctx, route
 		hedger.endpoint, hedger.key, hedger.capability, hedger.class = *hedge, hedgeKey, capability, class
 		hedger.cancelPrimary = cancelPrimary
@@ -300,7 +322,7 @@ func (executor *ReplicatedExecutor) probeHedged(ctx context.Context, route Repli
 	if hedger != nil && hedger.state.CompareAndSwap(hedgeArmed, hedgeIdle) {
 		if hedger.timer.Stop() {
 			*hedger = replicaHedger{timer: hedger.timer, result: hedger.result}
-			replicaHedgerPool.Put(hedger)
+			executor.hedgers.Put(hedger)
 		}
 		hedger = nil
 	}

@@ -37,6 +37,8 @@ func run(args []string) int {
 		return runServe(append(args[2:], "-schema-rollout-once"))
 	case "restore-activate":
 		return runRestoreActivate(args[2:])
+	case "backup-repository":
+		return runBackupRepository(args[2:], os.Stdout, os.Stderr)
 	default:
 		usage()
 		return 2
@@ -50,6 +52,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vibedb-gateway serve    -catalog <path> [-listen <addr>]")
 	fmt.Fprintln(os.Stderr, "  vibedb-gateway schema-rollout <authenticated serve flags> -schema-rollout-plan <path>")
 	fmt.Fprintln(os.Stderr, "  vibedb-gateway restore-activate -manifest <path>")
+	fmt.Fprintln(os.Stderr, "  vibedb-gateway backup-repository list|release -repository <abs> [-backup-id <hex>]")
 }
 
 // runValidate loads and re-validates a persisted catalog, reporting the outcome.

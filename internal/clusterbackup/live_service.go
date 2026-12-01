@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	LiveRequestBytes  = 160
-	LiveResponseBytes = 320
+	LiveRequestBytes   = 160
+	LiveResponseBytes  = liveResponseCutEnd + sha256.Size
+	liveResponseCutEnd = 40 + GroupCutBytes
 )
 
 var (
@@ -70,19 +71,19 @@ func openLiveGroup(raw []byte) (group raftmember.GroupKey) {
 func AppendLiveResponse(operation [sha256.Size]byte, cut GroupCut) (raw [LiveResponseBytes]byte) {
 	copy(raw[:8], liveResponse[:])
 	copy(raw[8:40], operation[:])
-	appendGroupCut(raw[40:288], cut)
-	digest := sha256.Sum256(raw[:288])
-	copy(raw[288:], digest[:])
+	appendGroupCut(raw[40:liveResponseCutEnd], cut)
+	digest := sha256.Sum256(raw[:liveResponseCutEnd])
+	copy(raw[liveResponseCutEnd:], digest[:])
 	return raw
 }
 
 func OpenLiveResponse(raw []byte, operation [sha256.Size]byte) (GroupCut, error) {
 	if len(raw) != LiveResponseBytes || [8]byte(raw[:8]) != liveResponse ||
 		[sha256.Size]byte(raw[8:40]) != operation ||
-		sha256.Sum256(raw[:288]) != [sha256.Size]byte(raw[288:]) {
+		sha256.Sum256(raw[:liveResponseCutEnd]) != [sha256.Size]byte(raw[liveResponseCutEnd:]) {
 		return GroupCut{}, ErrLiveBackup
 	}
-	cut := openGroupCut(raw[40:288])
+	cut := openGroupCut(raw[40:liveResponseCutEnd])
 	if !cut.Valid() {
 		return GroupCut{}, ErrLiveBackup
 	}

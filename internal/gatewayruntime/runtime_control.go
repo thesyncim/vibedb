@@ -308,6 +308,9 @@ func (runtime *Runtime) startOptionalServices() error {
 		runtime.controllerMetrics = new(gatewayControllerMetrics)
 	}
 	controllerCtx = withGatewayControllerMetrics(controllerCtx, runtime.controllerMetrics)
+	if service, ok := runtime.durable.(*replicatedDurableRequestService); ok && service.requests != nil {
+		controllerCtx = withTopologyRecoveryDemand(controllerCtx, service.requests.RecoveryDemand())
+	}
 	runtime.controllerContext = controllerCtx
 	if runtime.schemaDDL != nil {
 		recoveryCtx, cancel := context.WithTimeout(controllerCtx, 2*time.Minute)
@@ -441,9 +444,10 @@ func (runtime *Runtime) startOptionalServices() error {
 		done := make(chan struct{})
 		runtime.txnRecoveryDone = done
 		demands := service.requests.RecoveryDemand().Demands()
+		topology := service.requests.RecoveryDemand().TopologyDemands()
 		go func() {
 			defer close(done)
-			runDurableRequestRecovery(controllerCtx, service.recovery, demands,
+			runDurableRequestRecovery(controllerCtx, service.recovery, demands, topology,
 				runtime.config.ControllerInterval, !runtime.config.ControlParticipantOnly,
 				runtime.config.ControllerLease, runtime.config.Logf)
 		}()

@@ -3,8 +3,9 @@
 [Documentation](../README.md) / [Operations](README.md) / Upgrades
 
 VibeDB currently requires **one exact build per cluster**. Rolling mixed-build
-upgrades, downgrades, cross-build restore, and in-place format migration are
-not yet qualified end-to-end.
+upgrades, downgrades, and in-place format migration are not yet qualified
+end-to-end. An RF3 backup restores only on a build with the same wire and disk
+grammar identities; restore refuses any other backup before reading it.
 
 ## Build checks and pre-flight verification
 
@@ -27,8 +28,9 @@ not yet qualified end-to-end.
 
 ## Moving data to a new build
 
-1. Back up the existing state with the old build ([embedded](embedded-backup.md)
-   or stopped full cluster copy).
+1. Back up the existing state with the old build ([embedded](embedded-backup.md),
+   [RF3](backup-restore.md), or stopped full cluster copy). The backup is a
+   rollback point for the old build only.
 2. Export logical data via your application (e.g. SQL `SELECT`), stand up a
    fresh cluster/root on the new build, and reload.
 3. Build all binaries (`vibedb`, `vibedb-shard`, `vibedb-gateway`,

@@ -34,6 +34,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, ErrReplicatedRoute
 	}
 	type observation struct {
+		index    int
 		endpoint ReplicatedEndpoint
 		response *shardservice.ReplicatedResponse
 		err      error
@@ -53,6 +54,7 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			defer workers.Done()
 			attempt, stop := context.WithTimeout(ctx, executor.attemptTimeout)
 			defer stop()
+			started := time.Now()
 			var response *shardservice.ReplicatedResponse
 			var err error
 			if catalog {
@@ -70,7 +72,16 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			} else {
 				response, endpoint, err = executor.probeReplicated(attempt, route, endpoint, capability)
 			}
-			results <- observation{endpoint, response, err}
+			// Discovery feeds the same per-member health as replica
+			// selection: a member that stops answering is known as such to
+			// the next sweep.
+			key := replicaHealthKey(route.Group, candidates[index].Member)
+			if err == nil {
+				executor.replicaHealth.answered(key, time.Since(started))
+			} else if ctx.Err() == nil {
+				executor.replicaHealth.missed(key)
+			}
+			results <- observation{index, endpoint, response, err}
 		}()
 	}
 	startNext := func(member uint64) {
@@ -91,6 +102,32 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	hedge := time.NewTimer(min(25*time.Millisecond, executor.attemptTimeout))
 	defer hedge.Stop()
 	var joined error
+	// Once every candidate has been probed, a majority of the candidates
+	// answered that they follow no leader, and no answer named one, no leader
+	// can be serving: a sweep then does not wait out the attempt timeout of a
+	// member that has already missed (a probe it did not answer, or a newer
+	// leader seen in its place). It reports the retryable
+	// errReplicatedLeaderUnobserved and the caller sweeps again. Probe errors
+	// are not evidence, and a member never seen to miss is still waited for,
+	// so a slow but live leader is not cut off.
+	var answered uint8
+	leaderless, namedLeader := 0, false
+	armSettle := func() bool {
+		if visited != uint8(1<<len(candidates))-1 || namedLeader || 2*leaderless <= len(candidates) {
+			return false
+		}
+		for index := range candidates {
+			if answered&(1<<index) != 0 {
+				continue
+			}
+			member := candidates[index].Member
+			_, probeMisses := executor.replicaHealth.health(replicaHealthKey(route.Group, member))
+			if probeMisses == 0 && !executor.leaderHintMissed(route, member) {
+				return false
+			}
+		}
+		return true
+	}
 	for pending > 0 {
 		select {
 		case <-ctx.Done():
@@ -101,8 +138,12 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 					start(index)
 				}
 			}
+			if pending > 0 && answered != 0 && armSettle() {
+				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+			}
 		case result := <-results:
 			pending--
+			answered |= 1 << result.index
 			if result.err != nil {
 				if catalog {
 					joined = errors.Join(joined, catalogProbeResultError(result.endpoint, result.response, result.err))
@@ -110,6 +151,9 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 					joined = errors.Join(joined, result.err)
 				}
 				startNext(0)
+				if pending > 0 && armSettle() {
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+				}
 				continue
 			}
 			if validReplicatedUnavailableWithoutState(result.response) {
@@ -120,6 +164,9 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 					joined = errors.Join(joined, &ReplicatedRefusalError{Code: result.response.Refusal})
 				}
 				startNext(0)
+				if pending > 0 && armSettle() {
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+				}
 				continue
 			}
 			if validReplicatedTerminalWithoutState(result.response) {
@@ -140,6 +187,9 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 					joined = errors.Join(joined, err)
 				}
 				startNext(0)
+				if pending > 0 && armSettle() {
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+				}
 				continue
 			}
 			if result.response.State.LeaderID == endpoint.Member {
@@ -153,7 +203,15 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			} else {
 				joined = errors.Join(joined, errReplicatedLeaderUnobserved)
 			}
+			if result.response.State.LeaderID == 0 {
+				leaderless++
+			} else {
+				namedLeader = true
+			}
 			startNext(result.response.State.LeaderID)
+			if pending > 0 && armSettle() {
+				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, errors.Join(ErrReplicatedLeader, joined, errReplicatedLeaderUnobserved)
+			}
 		}
 	}
 	if joined == nil {

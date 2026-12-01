@@ -26,7 +26,7 @@ func TestPlanFreshTargetsPrecedesExactCatalogProjectionSeal(t *testing.T) {
 	var digest [32]byte
 	copy(digest[:], projection.Sum(nil))
 	operation, err := NewOperation(fixture.Permit, fixture.Certificate, 0, 1,
-		filled32(1), filled32(2), digest, targets)
+		filled32(2), digest, targets)
 	if err != nil || operation.TargetCatalogDigest != digest || operation.Digest == ([32]byte{}) {
 		t.Fatalf("sealed projection err=%v", err)
 	}
@@ -44,7 +44,7 @@ func TestSealFreshOperationMintsCanonicalDistinctRF3Identity(t *testing.T) {
 	fixture := restoreOperationFixture(t, 3)
 	entropy := identityEntropy(3)
 	spec := TargetSpec{CatalogOrdinal: 0, PolicyGeneration: fixture.PolicyGeneration,
-		TopologyEpoch: 9, BuildGrammarDigest: fixture.BuildGrammarDigest,
+		TopologyEpoch:      9,
 		TargetPolicyDigest: fixture.TargetPolicyDigest, TargetCatalogDigest: fixture.TargetCatalogDigest}
 	operation, err := sealFreshOperation(bytes.NewReader(entropy), fixture.Permit, fixture.Certificate, spec)
 	if err != nil {
@@ -71,7 +71,7 @@ func TestSealFreshOperationPropagatesEntropyFailureWithoutPartialOperation(t *te
 	cause := errors.New("entropy unavailable")
 	operation, err := sealFreshOperation(failingIdentityReader{cause: cause}, fixture.Permit,
 		fixture.Certificate, TargetSpec{CatalogOrdinal: 0, PolicyGeneration: 1, TopologyEpoch: 1,
-			BuildGrammarDigest: filled32(1), TargetPolicyDigest: filled32(2),
+			TargetPolicyDigest:  filled32(2),
 			TargetCatalogDigest: filled32(3)})
 	if !errors.Is(err, cause) || operation.Digest != ([32]byte{}) || len(operation.Targets) != 0 {
 		t.Fatalf("operation=%+v err=%v", operation, err)

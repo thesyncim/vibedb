@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 )
@@ -101,13 +103,13 @@ func (coordinator *BackupRepositoryCoordinator) Publish(ctx context.Context,
 // artifact copy is created.
 func (coordinator *BackupRepositoryCoordinator) CollectLive(ctx context.Context,
 	record ReplicatedOperationRecord, cut clusterbackup.CatalogCut,
-	sources []clusterbackup.LiveArtifactSource,
+	sources []clusterbackup.LiveArtifactSource, certify clusterbackup.CertifyCuts,
 ) (ReplicatedOperationRecord, clusterbackup.Certificate, error) {
-	if coordinator == nil || ctx == nil || !validBackupRecord(record, backupStageCollecting) ||
+	if coordinator == nil || ctx == nil || certify == nil || !validBackupRecord(record, backupStageCollecting) ||
 		len(sources) != int(record.Cursor[1]) {
 		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, ErrBackupOperation
 	}
-	certificate, err := coordinator.repository.CollectLive(ctx, record.ID, cut, sources)
+	certificate, err := coordinator.repository.CollectLive(ctx, record.ID, cut, sources, certify)
 	if err != nil {
 		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, err
 	}
@@ -121,12 +123,47 @@ func (coordinator *BackupRepositoryCoordinator) CollectLive(ctx context.Context,
 	return exported, certificate, nil
 }
 
+// ErrBackupCatalogDrift reports a backup collection whose exported group cuts
+// no longer match the catalog inventory they were read from: a split, merge,
+// move, ownership transfer, or schema change committed during collection.
+var ErrBackupCatalogDrift = errors.New("gateway: catalog changed during backup collection")
+
+// CheckBackupCutFences proves every exported cut carries exactly the ownership
+// epoch, owned key range, and schema generation of the catalog route it
+// certifies. routes and cuts are in the same inventory order.
+func CheckBackupCutFences(snapshot *Snapshot, routes []ReplicatedRoute, cuts []clusterbackup.GroupCut) error {
+	if snapshot == nil || len(routes) != len(cuts) {
+		return ErrBackupOperation
+	}
+	for index, route := range routes {
+		cut := cuts[index]
+		manifest, ok := snapshot.Manifest(route.Distribution)
+		var owned distribution.KeyRange
+		found := false
+		for shard := 0; ok && shard < manifest.ShardCount(); shard++ {
+			if metadata, exists := manifest.ShardMetadataAt(shard); exists && metadata.ID == route.Shard {
+				owned, found = metadata.Range, true
+				break
+			}
+		}
+		if cut.Group != route.Group || !found || cut.OwnershipEpoch != route.Command.OwnershipEpoch ||
+			cut.SchemaGeneration != route.Command.SchemaGeneration || cut.OwnedRange != owned {
+			return fmt.Errorf("%w: group %x (%s/%s) cut ownership epoch %d schema generation %d range %v, catalog route ownership epoch %d schema generation %d range %v",
+				ErrBackupCatalogDrift, route.Group.GroupID[:], route.Distribution, route.Shard,
+				cut.OwnershipEpoch, cut.SchemaGeneration, cut.OwnedRange,
+				route.Command.OwnershipEpoch, route.Command.SchemaGeneration, owned)
+		}
+	}
+	return nil
+}
+
 // CollectFromLeaders resolves every group in the immutable catalog inventory
 // before starting publication. Resolution may perform bounded NotLeader
 // retries, but the returned source member is authenticated again by the shard
 // service and by repository evidence.
 func (coordinator *BackupRepositoryCoordinator) CollectFromLeaders(ctx context.Context,
 	record ReplicatedOperationRecord, cut clusterbackup.CatalogCut, resolver BackupLeaderResolver,
+	certify clusterbackup.CertifyCuts,
 ) (ReplicatedOperationRecord, clusterbackup.Certificate, error) {
 	if ctx == nil || resolver == nil || len(cut.Groups) == 0 || len(cut.Groups) != int(record.Cursor[1]) {
 		return ReplicatedOperationRecord{}, clusterbackup.Certificate{}, ErrBackupOperation
@@ -142,7 +179,7 @@ func (coordinator *BackupRepositoryCoordinator) CollectFromLeaders(ctx context.C
 		}
 		sources[index] = clusterbackup.LiveArtifactSource{Group: group, SourceMember: member, Exporter: exporter}
 	}
-	return coordinator.CollectLive(ctx, record, cut, sources)
+	return coordinator.CollectLive(ctx, record, cut, sources, certify)
 }
 
 // ResumeExport settles a certificate-last repository publication after a

@@ -142,6 +142,12 @@ func executeGatewayRestore(ctx context.Context, manifest gatewayRestoreManifest)
 	if staging.Permit != operation.Permit {
 		return clusterrestore.ServingPermit{}, fmt.Errorf("verified staging permit: %w", gateway.ErrRestoreActivation)
 	}
+	// Audit derived global-index state before any remote effect: restore
+	// copies index rows verbatim and nothing after activation repairs them.
+	audit, err := gateway.AuditRestoreGlobalIndexes(ctx, snapshot, staging, operation)
+	if err != nil {
+		return clusterrestore.ServingPermit{}, fmt.Errorf("global index audit: %w", err)
+	}
 	catalog, pool, err := newGatewayRestoreCatalog(ctx, manifest, operation, snapshot, profile, gate, operator)
 	if err != nil {
 		return clusterrestore.ServingPermit{}, fmt.Errorf("target catalog connection: %w", err)
@@ -168,7 +174,7 @@ func executeGatewayRestore(ctx context.Context, manifest gatewayRestoreManifest)
 	_, permit, err := gateway.ActivateRestore(ctx, gateway.RestoreActivationOptions{
 		Root: manifest.ActivationRoot, Staging: staging, Operation: operation,
 		Installer: gatewayRestoreGroupInstaller{schemas: schemas, groups: manifest.Groups},
-		Catalog:   catalog, Serving: serving, Gate: gate, Operator: operator,
+		Catalog:   catalog, Serving: serving, Gate: gate, Operator: operator, IndexAudit: audit,
 	})
 	if err != nil {
 		return permit, fmt.Errorf("complete activation: %w", err)
