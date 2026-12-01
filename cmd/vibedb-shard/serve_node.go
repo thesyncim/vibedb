@@ -503,6 +503,7 @@ func prepareRF3EmbeddedGateway(
 		MetricsHTTPListenAddress: encoded.RuntimeOps.MetricsHTTPListenAddress,
 		FrontendDrainGracePeriod: encoded.RuntimeOps.FrontendDrainGracePeriod,
 		ResourceGuard:            admissionGuard,
+		NodeMetrics:              manifest.PITR.prometheusWriter(),
 		SlowQueryThreshold:       encoded.RuntimeOps.SlowQueryThreshold,
 		Clock:                    server.HLCClock(),
 		ControllerLease:          leaseElector,
