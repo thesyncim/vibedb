@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/autosplit"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -1299,6 +1300,7 @@ func runFullControllerSplit(
 	}
 
 	var rightChild *e2eShard
+	var cutClock hlc.Timestamp
 	var childObs *ChildObservation
 	olderDrained := false
 	midBackfillRan := false
@@ -1508,6 +1510,14 @@ func runFullControllerSplit(
 			if err != nil {
 				t.Fatalf("InitializeReplicatedChild: %v", err)
 			}
+			// The child continues the parent's commit clock from the cut, so
+			// no key's timestamp regresses across the split.
+			cutClock = cert.CommitClock()
+			if cutClock.IsEmpty() || childMachine.CommitClock() != cutClock ||
+				source.machine.CommitClock().Less(cutClock) {
+				t.Fatalf("child clock = %v, certificate = %v, parent = %v",
+					childMachine.CommitClock(), cutClock, source.machine.CommitClock())
+			}
 			childShard.machine = childMachine
 			childShard.nextIndex = childShard.currentState(t).Applied + 1
 			rightChild = childShard
@@ -1681,7 +1691,12 @@ func runFullControllerSplit(
 			if rightChild == nil {
 				t.Fatal("right child was never initialized")
 			}
+			beforeRestart := rightChild.machine.CommitClock()
 			rightChild.crashAndReopen(t)
+			if rightChild.machine.CommitClock() != beforeRestart || beforeRestart.Less(cutClock) {
+				t.Fatalf("reopened child clock = %v, before restart %v, cut %v",
+					rightChild.machine.CommitClock(), beforeRestart, cutClock)
+			}
 			return rightChild
 		default:
 			t.Fatalf("unexpected action %+v", action)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -62,7 +63,10 @@ type CapturedTransition struct {
 	EntryDigest            [32]byte
 	BeforeDataChainDigest  [32]byte
 	AfterDataChainDigest   [32]byte
-	mutations              []capturedMutation
+	// AfterCommitClock is the replicated commit clock after the entry. A
+	// split child anchored at this entry continues from it.
+	AfterCommitClock hlc.Timestamp
+	mutations        []capturedMutation
 }
 
 // Only active capture workspace carries a relation tag. The ordinary apply
@@ -494,6 +498,7 @@ func (m *Machine) capturedTransition(next State, changes []finalMutation, spans 
 		EntryDigest:            next.LastEntryDigest,
 		BeforeDataChainDigest:  m.state.DataChainDigest,
 		AfterDataChainDigest:   next.DataChainDigest,
+		AfterCommitClock:       next.CommitClock,
 		mutations:              m.captureChanges,
 	}
 }
@@ -515,7 +520,8 @@ func validCapturedTransition(t CapturedTransition) bool {
 		t.AfterRoutingVersion == 0 || t.BeforeRouteGeneration == 0 ||
 		t.AfterRouteGeneration == 0 || t.PreviousEntryDigest == ([32]byte{}) ||
 		t.EntryDigest == ([32]byte{}) || t.BeforeDataChainDigest == ([32]byte{}) ||
-		t.AfterDataChainDigest == ([32]byte{}) || len(t.mutations) > replication.MaxMutations {
+		t.AfterDataChainDigest == ([32]byte{}) || t.AfterCommitClock.IsEmpty() ||
+		t.AfterCommitClock.Logical < 0 || len(t.mutations) > replication.MaxMutations {
 		return false
 	}
 	var previous []byte
