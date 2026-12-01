@@ -169,9 +169,8 @@ run `vibedb cluster status --json`.
 - Pair VibeDB metrics with host CPU, disk, and network telemetry; memory and
   descriptor headroom are exported above. Shard-only `serve-rf3` has no
   Prometheus endpoint.
-- There is no distributed tracing. `internal/tracing` (an OTLP/HTTP span
-  exporter and W3C `traceparent` codec) has tests but no importer: no
-  command or library package creates a span or exports one.
+- There is no distributed tracing: no command or library package creates or
+  exports a span.
 
 ## Source map
 
@@ -179,4 +178,3 @@ run `vibedb cluster status --json`.
 - Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_read_serving_metrics.go](../../gateway/replicated_read_serving_metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
 - Raft log archive metrics: [cmd/vibedb-shard/pitr_archiver.go](../../cmd/vibedb-shard/pitr_archiver.go)
-- Unwired tracing library: [internal/tracing/tracer.go](../../internal/tracing/tracer.go)

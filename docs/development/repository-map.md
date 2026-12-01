@@ -54,8 +54,8 @@ flowchart TD
   `rafttransport`, `replication`, `replicatedstate`, `requestledger`,
   `resultformat`, `systemkey`, `snapshottransfer`.
 - **Gateway, transactions & HA:** `gatewayruntime`, `distributedtxn`, `hlc`,
-  `distributedagg`, `exchange`, `executionpin`, `routegate`, `routeforward`,
-  `frontenddrain`, `controllerlease`, `clusterversion`, `resourceguard`.
+  `distributedagg`, `exchange`, `executionpin`, `routegate`, `frontenddrain`,
+  `controllerlease`, `clusterversion`, `resourceguard`.
 - **Topology & movement:** `rangesplit`, `splitcapture`, `splitartifact`,
   `splitcontroller`, `hotshard`, `topologyscheduler`, `scaling`, `rebalance`,
   `rebalanceexec`, `replicaaction`, `replicacontrol`, `membershipgrant`,
@@ -63,10 +63,11 @@ flowchart TD
 - **Schema, backup, observability, security & contracts:** `schemachange`,
   `schemainstall`, `clustercontrol`, `shardcontrol`, `clusterbackup`,
   `clusterbackupservice`, `clusterrestore`, `restoreservice`, `pitr`,
-  `tracing`, `kubeoperator`, `k8soperator`, `servicetls`, `serviceauthz`,
-  `servicemetrics`, `serviceerrors`, `processprofile`, `conformance`,
-  `featurestate`, `sqloracle`, `sqllogictest`, `tpch`, `unsafeaudit`,
-  `rf3bench`, `rf3testfixture`.
+  `kubeoperator`, `servicetls`, `serviceauthz`, `servicemetrics`,
+  `serviceerrors`, `processprofile`, `conformance`, `featurestate`, `rf3bench`,
+  `rf3testfixture`.
+- **Test-only harnesses** (no production importer; their tests run in the CI
+  `unit (core)` shard): `sqloracle`, `sqllogictest`, `tpch`, `unsafeaudit`.
 
 ## Nested modules and directories
 
