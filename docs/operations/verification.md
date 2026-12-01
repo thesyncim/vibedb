@@ -40,16 +40,21 @@ the writer lock).
 
 File `verify` walks every page the selected root reaches, overflow chains
 included, and replays the durable free set (fenced extents included). It then
-checks that every byte between the fixed layout prefix and the root's file
-end is reachable, free, a page of the free log, or owned by an online
-compaction the root still names: its manifest slots and either all of its
-staging extents (target not installed) or its retirement list's extents and
-the entries not yet retired (target installed). Allocation never rounds past
-what a page reference or free extent records, so the check is exact.
+checks that every byte below the root's file end has exactly one owner: the
+fixed layout prefix, a reachable page, the free set, a page of the free log,
+or an online compaction the root still names. The compaction owns its manifest
+slots and either all of its staging extents (target not installed) or its
+retirement list's extents and the entries not yet retired (target installed,
+or abandoned through a list). It reads the manifest the way open settles it: a
+staging growth whose reservation root published, and a retirement batch whose
+root the selected root has reached, count as open would count them. Every page
+reference and free extent records its whole allocation, so a byte with no
+owner is lost space and a byte with two is double ownership.
 
 | Finding kind | Meaning |
 | --- | --- |
 | `leak` | A byte range nothing accounts for: space the store can neither reach nor reuse. The detail names the page header found at its start, if any. |
+| `overlap` | A byte range with owners of two classes, for example a free extent or an unretired list entry over a reachable page. A later allocation or retirement would overwrite live data. |
 | `migration` | The compaction manifest, its staging chain, or its retirement list named by the root does not authenticate. |
 | `overflow` | An overflow page fails to open or does not match the reference that reached it. |
 
@@ -109,16 +114,21 @@ Limits:
 - **`CompactOnline`:** Explicit, single-flight Go API; continuous writes can
   cause retryable conflicts or starvation. After the install it retires the
   old generation from a list written before the install, in batches the
-  pending retired-extent table (`MaxRetiredExtents`) can take. A crash at any
-  point leaves a store that opens; the next `CompactOnline` finishes the
-  retirement, and ordinary writes in between are safe, because retirement
-  never reads the space it has already freed. If readers pin retired extents
-  so long that the table cannot drain, `CompactOnline` returns
-  `ErrRetiredExtentCapacity` and a later call resumes. A failed retirement
-  publication leaves the collection refusing writes until it is reopened.
-  A compaction whose new generation was never installed is abandoned the same
-  way: in one root when its staging space fits the table, otherwise through a
-  list of that space freed in batches.
+  pending retired-extent table (`MaxRetiredExtents`) can take. Every step
+  records in the manifest only against a durable root, on every durability
+  lane, and every outcome a failed step cannot know is sticky: the collection
+  refuses writes until it is reopened, and open settles the manifest against
+  the root it selects before anything allocates. A crash or failure covered by
+  the crash matrices (each device commit, each manifest write lost, torn, or
+  landed despite its error) therefore leaves a store that opens; the next
+  `CompactOnline` finishes the retirement, and ordinary writes in between are
+  safe, because retirement never reads the space it has already freed. If
+  readers pin retired extents so long that the table cannot drain,
+  `CompactOnline` returns `ErrRetiredExtentCapacity` and a later call resumes.
+  Once the install root is durable it marks every later root, so the
+  migration can only finish; one whose install never became durable is
+  abandoned: in one root when its staging space fits the table, otherwise
+  through a list of that space freed in batches.
 
 ## Source map
 

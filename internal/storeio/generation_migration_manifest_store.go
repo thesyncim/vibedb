@@ -67,15 +67,17 @@ func (s *GenerationMigrationManifestStore) Load() (GenerationMigrationManifest, 
 	return best, nil
 }
 
+// Create writes a fresh manifest into a newly reserved locator. Nothing
+// names the reservation yet, so whatever bytes it held are overwritten: the
+// other slot is cleared in the same write, which is synced before the root
+// that publishes the locator.
 func (s *GenerationMigrationManifestStore) Create(manifest GenerationMigrationManifest) error {
-	if _, err := s.Load(); !errors.Is(err, ErrGenerationMigrationManifestNotFound) {
-		if err == nil {
-			return fmt.Errorf("%w: migration manifest already exists", ErrInvalidWrite)
-		}
+	manifest.ManifestSequence = 1
+	var image [2 * GenerationMigrationManifestBytes]byte
+	if _, err := EncodeGenerationMigrationManifest(image[GenerationMigrationManifestBytes:], manifest); err != nil {
 		return err
 	}
-	manifest.ManifestSequence = 1
-	return s.write(manifest)
+	return s.writeAt(image[:], s.offset)
 }
 
 // Advance validates identity and monotonic progress before writing the other
@@ -92,17 +94,22 @@ func (s *GenerationMigrationManifestStore) Advance(next GenerationMigrationManif
 	if err := ValidateGenerationMigrationAdvance(previous, next); err != nil {
 		return err
 	}
-	return s.write(next)
-}
-
-func (s *GenerationMigrationManifestStore) write(manifest GenerationMigrationManifest) error {
 	var image [GenerationMigrationManifestBytes]byte
-	encoded, err := EncodeGenerationMigrationManifest(image[:], manifest)
+	encoded, err := EncodeGenerationMigrationManifest(image[:], next)
 	if err != nil {
 		return err
 	}
-	slot := manifest.ManifestSequence & 1
-	if _, err := s.file.WriteAt(encoded, s.offset+int64(slot)*GenerationMigrationManifestBytes); err != nil {
+	slot := next.ManifestSequence & 1
+	return s.writeAt(encoded, s.offset+int64(slot)*GenerationMigrationManifestBytes)
+}
+
+// writeAt writes and syncs one manifest image. Every manifest write goes
+// through it, so the test fault plan sees each one.
+func (s *GenerationMigrationManifestStore) writeAt(image []byte, at int64) error {
+	if mode := generationMigrationManifestFaultAt(s.file); mode != GenerationMigrationManifestFaultNone {
+		return s.fault(mode, image, at)
+	}
+	if _, err := s.file.WriteAt(image, at); err != nil {
 		return err
 	}
 	return s.file.Sync()

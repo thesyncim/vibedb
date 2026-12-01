@@ -28,6 +28,10 @@ type retireFixture struct {
 	durability  DurabilityMode
 	maxRetired  int
 	opaque      bool
+	// created, when set, is the durability the store is created with;
+	// async-visible created and reopened DurabilitySync is the chain-fence
+	// sync lane.
+	created DurabilityMode
 }
 
 func (f retireFixture) options() Options {
@@ -49,6 +53,9 @@ func (f retireFixture) String() string {
 	lane := map[DurabilityMode]string{
 		DurabilitySync: "sync", DurabilityAsyncVisible: "async", DurabilityBufferedVisible: "buffered",
 	}[f.durability]
+	if f.created == DurabilityAsyncVisible && f.durability == DurabilitySync {
+		lane = "chainfence"
+	}
 	return fmt.Sprintf("rows%d-churn%d-indexed%v-%s-retired%d", f.rows, f.churnRounds, f.indexed, lane, f.maxRetired)
 }
 
@@ -61,6 +68,9 @@ func (f retireFixture) write(t testing.TB, path string) map[string]string {
 	// applies to the compaction that opens it.
 	options := f.options()
 	options.MaxRetiredExtents = testBatchOptions(16).MaxRetiredExtents
+	if f.created != 0 {
+		options.Durability = f.created
+	}
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +116,17 @@ func rewriteRetireFixtureRows(collection *Collection, want map[string]string, ro
 		// An opaque value is one page image, so a batch of them is a batch of
 		// that many maximum-size pages.
 		step = 1
+	}
+	if !collection.deferredCanonicalLane() {
+		// Async-visible and the chain-fence sync lane have no ordered Update.
+		for _, i := range rows {
+			key, value := fmt.Sprintf("k%05d", i), retireFixtureDoc(round, i)
+			if _, err := collection.Put([]byte(key), []byte(value)); err != nil {
+				return fmt.Errorf("put row %d: %w", i, err)
+			}
+			want[key] = value
+		}
+		return nil
 	}
 	for start := 0; start < len(rows); start += step {
 		if err := collection.Update(func(batch *WriteBatch) error {

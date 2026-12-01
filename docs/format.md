@@ -69,10 +69,20 @@ slots (`SGMIGR00`, 608-byte header, CRC32C trailer); the slot with the higher
 sequence wins, so a torn slot falls back to the other. Each staging extent
 starts with a `PageMigrationStagingChain` page (kind 18) that links back to
 the previous one; unused tails are `PageMigrationPadding` pages (kind 19).
-A growth records its reservation in the manifest before the allocator root
-that publishes it; if a crash lands between that root and the chain link,
-`Open` writes the link before anything can allocate, or, if that root never
-published, marks the migration Abandoned (phase 5).
+Every migration step makes the current root durable before it records
+anything in the manifest, on every durability lane, and a manifest write is
+synced before the root that depends on it; `Create` writes the manifest before
+the root that publishes its locator. A growth records its reservation in the
+manifest before the allocator root that publishes it; `Open` then finds the
+selected root either at the reservation's base, and marks the migration
+Abandoned (phase 5), or at its end, and writes the chain link, before anything
+can allocate.
+
+The install root sets the state root's `MigrationInstalledGeneration` to its
+own generation; every later root carries it and the root that clears
+`MigrationManifestOffset` clears it. `Open` turns a Ready manifest into
+Published when the root carries the marker and into Abandoned when it does
+not, so a migration whose target was installed can never be abandoned.
 
 A migration whose target was never installed is abandoned: its staging
 extents and manifest are freed by one root when they fit the pending
@@ -88,7 +98,9 @@ the source primary graph with its overflow chains, the source exact index,
 the source catalog when the target replaces it, the build's sort runs and
 padding, and the chain pages of the target's staging extents. The manifest
 records the list tail, page and entry counts, where the list's own extents
-start, and a cursor `(list page, entry, ordinal)`.
+start, and a cursor `(list page, entry, ordinal)`. Each list page also
+carries its sequence and the cumulative entry and byte counts through it; a
+backward walk checks every link against them.
 
 Retirement frees list entries only, in batches, newest page first. Before
 each batch's root the manifest records an intent (root generation, cursor,
