@@ -131,6 +131,19 @@ func readPolicyCommand(t *testing.T, session sqlDiagnosticWireSession, sql strin
 	return messages
 }
 
+// expectLockingReadRefused checks that a standalone locking SELECT is refused
+// by name and issues no read at all, so no read policy can apply to it.
+func expectLockingReadRefused(t *testing.T, session sqlDiagnosticWireSession, client *followerReadTestTransport, sql string) {
+	t.Helper()
+	messages := session.query(t, sql)
+	if fields := sqlDiagnosticErrorFields(t, messages); fields['C'] != "0A000" {
+		t.Fatalf("%s: %v, want 0A000", sql, fields)
+	}
+	if legs := takeReadPolicyLegs(client); legs.barriers != 0 || len(legs.queries) != 0 {
+		t.Fatalf("%s: refused locking read issued barriers=%d queries=%+v", sql, legs.barriers, legs.queries)
+	}
+}
+
 func readPolicyRows(t *testing.T, session sqlDiagnosticWireSession, sql string) []string {
 	t.Helper()
 	return diagnosticWireRows(t, readPolicyCommand(t, session, sql))
@@ -207,9 +220,9 @@ func TestPostgreSQLReadPolicyFollowerServesSelectsThroughBarrier(t *testing.T) {
 	client.mode = followerServes
 	client.mu.Unlock()
 
-	// A locking SELECT is not provably read-only, so it stays on the leader.
-	readPolicyRows(t, session, readPolicyScatterSQL+` FOR UPDATE`)
-	expectStrongLegs(t, client, "SELECT ... FOR UPDATE", 2)
+	// A standalone locking SELECT has no transaction whose commit could
+	// validate its rows, so it is refused rather than run under any policy.
+	expectLockingReadRefused(t, session, client, readPolicyScatterSQL+` FOR UPDATE`)
 
 	// An explicit block reads strong, and the policy returns when it ends.
 	for _, end := range []string{"COMMIT", "ROLLBACK"} {
@@ -474,9 +487,9 @@ func TestPostgreSQLReadPolicyStaleMintsTheSessionCut(t *testing.T) {
 	client.staleNotClosed = false
 	client.mu.Unlock()
 
-	// A locking SELECT is not provably read-only, so it stays on the leader.
-	readPolicyRows(t, session, readPolicyScatterSQL+` FOR UPDATE`)
-	expectStrongLegs(t, client, "SELECT ... FOR UPDATE", 2)
+	// A standalone locking SELECT has no transaction whose commit could
+	// validate its rows, so it is refused rather than run under any policy.
+	expectLockingReadRefused(t, session, client, readPolicyScatterSQL+` FOR UPDATE`)
 
 	// An explicit block reads strong, and the policy returns when it ends.
 	readPolicyCommand(t, session, `SET vibedb.read_staleness = '10s'`)

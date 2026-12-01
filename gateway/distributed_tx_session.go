@@ -364,6 +364,9 @@ func wrapDistributedTxError(err error) error {
 	if errors.Is(err, distributedtxn.ErrTxnClosed) {
 		return errors.Join(driver.ErrNoTransaction, err)
 	}
+	if errors.Is(err, distributedtxn.ErrTxnLimitExceeded) {
+		return errors.Join(driver.ErrTransactionTooLarge, err)
+	}
 	return err
 }
 
@@ -416,6 +419,9 @@ func (s *DistributedTxSession) execParsedWithReturning(
 	snap := s.executor.catalog.Current()
 	if snap == nil {
 		return driver.Result{}, nil, ErrNoCatalog
+	}
+	if err := distributedTxDMLShape(parsed, text); err != nil {
+		return driver.Result{}, nil, err
 	}
 	if err := s.txn.Savepoint(distributedStmtSavepointName); err != nil {
 		return driver.Result{}, nil, wrapDistributedTxError(err)
@@ -556,11 +562,8 @@ func (s *DistributedTxSession) execInsert(
 	args []any,
 ) (driver.Result, [][]byte, error) {
 	insert := parsed.Insert
-	if insert == nil || insert.Source != nil {
-		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(text, 0, "distributed interactive INSERT supports VALUES rows")
-	}
-	if insert.OnConflictUpdate != nil {
-		return driver.Result{}, nil, sqlast.NewFeatureNotSupportedError(text, 0, "distributed interactive INSERT does not support ON CONFLICT DO UPDATE")
+	if insert == nil {
+		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
 	pkPointer, _, maxDocBytes := s.tableMeta(snap, table)
@@ -1011,6 +1014,95 @@ func collectSelectPhysicalTables(tree *sqlast.SelectStmt) []string {
 	}
 	walk(tree, nil)
 	return tables
+}
+
+// distributedTxDMLShape refuses, by name, every write the interactive
+// transaction cannot stage exactly. It stages INSERT ... VALUES (optionally ON
+// CONFLICT DO NOTHING) and UPDATE/DELETE whose condition reads only the target
+// table's own row. A subquery, a second relation, or a bounded selection would
+// be evaluated against nothing or ignored, so such a statement would silently
+// write the wrong rows; it fails instead and leaves the block failed.
+func distributedTxDMLShape(parsed *sqlast.Statement, text string) error {
+	refuse := func(what string) error {
+		return sqlast.NewFeatureNotSupportedError(text, 0,
+			what+" is not supported inside a transaction block on the cluster endpoint; run it as a standalone statement")
+	}
+	var (
+		filter  *sqlast.SelectStmt
+		ordered bool
+		limited bool
+	)
+	switch parsed.Kind {
+	case sqlast.KindInsert:
+		if parsed.Insert == nil {
+			return ErrPlanParameters
+		}
+		if parsed.Insert.Source != nil {
+			return refuse("INSERT ... SELECT")
+		}
+		if parsed.Insert.OnConflictUpdate != nil {
+			return refuse("INSERT ... ON CONFLICT DO UPDATE")
+		}
+		return nil
+	case sqlast.KindUpdate:
+		if parsed.Update == nil {
+			return ErrPlanParameters
+		}
+		filter = parsed.Update.Filter
+		ordered, limited = len(parsed.Update.OrderBy) != 0, parsed.Update.Limit != nil
+	case sqlast.KindDelete:
+		if parsed.Delete == nil {
+			return ErrPlanParameters
+		}
+		filter = parsed.Delete.Filter
+		ordered, limited = len(parsed.Delete.OrderBy) != 0, parsed.Delete.Limit != nil
+	default:
+		return nil
+	}
+	if ordered || limited {
+		return refuse("UPDATE or DELETE with ORDER BY or LIMIT")
+	}
+	if filter == nil {
+		return nil
+	}
+	if len(filter.From) != 1 || filter.From[0].Kind != sqlast.RelationCollection || filter.With != nil {
+		return refuse("UPDATE ... FROM or DELETE ... USING")
+	}
+	if dmlExprHasSubquery(filter.Where) {
+		return refuse("a subquery in an UPDATE or DELETE condition")
+	}
+	return nil
+}
+
+func dmlExprHasSubquery(expr *sqlast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Subquery != nil || dmlScalarHasSubquery(expr.ScalarLeft) || dmlScalarHasSubquery(expr.ScalarRight) {
+		return true
+	}
+	for _, kid := range expr.Kids {
+		if dmlExprHasSubquery(kid) {
+			return true
+		}
+	}
+	return false
+}
+
+func dmlScalarHasSubquery(expr *sqlast.ScalarExpr) bool {
+	if expr == nil {
+		return false
+	}
+	if dmlScalarHasSubquery(expr.Left) || dmlScalarHasSubquery(expr.Right) || dmlScalarHasSubquery(expr.Else) {
+		return true
+	}
+	for i := range expr.Whens {
+		when := &expr.Whens[i]
+		if dmlExprHasSubquery(when.Predicate) || dmlScalarHasSubquery(when.Match) || dmlScalarHasSubquery(when.Result) {
+			return true
+		}
+	}
+	return false
 }
 
 func exprHasSubquery(expr *sqlast.Expr) bool {

@@ -547,12 +547,11 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any) (*Re
 	if s.state == driver.SessionFailedTransaction {
 		return nil, driver.ErrTransactionFailed
 	}
+	// Inside an explicit transaction every write is staged in the interactive
+	// transaction or refused there. Nothing falls back to the autocommit path:
+	// a statement committed by itself would survive the block's ROLLBACK.
 	if s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil) {
-		res, fallback, err := p.execDistributedWrite(ctx, args)
-		if !fallback {
-			return res, err
-		}
-		return p.execAutoCommitWrite(ctx, args)
+		return p.execDistributedWrite(ctx, args)
 	}
 	if s.state == driver.SessionInTransaction {
 		if s.backend == nil || s.backend.WriteBatch == nil || p.returning != nil || p.insertSelectSQL != "" {
@@ -630,11 +629,7 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		return nil, ErrDurableSQLRequest
 	}
 	if s.backend != nil && s.backend.DistributedTxn != nil && p.table != "" {
-		maxSelf := 0
-		if s.distTx != nil && s.distTx.IsClean() {
-			maxSelf = 1
-		}
-		if s.backend.DistributedTxn.ActiveTxnCount() <= maxSelf {
+		if s.backend.DistributedTxn.ActiveTxnCount() == 0 {
 			if inv, ok := s.backend.DistributedTxn.Participants().(interface{ InvalidateTable(string) }); ok {
 				inv.InvalidateTable(p.table)
 			}
@@ -643,60 +638,51 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 	return result, nil
 }
 
-func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (*Result, bool, error) {
+func (p *postgresWriteStatement) execDistributedWrite(ctx context.Context, args []any) (*Result, error) {
 	s := p.session
 	if len(args) != p.params {
-		return nil, false, ErrPlanParameters
+		return nil, ErrPlanParameters
 	}
 	if s.flag.Canceled() {
-		return nil, false, query.ErrCanceled
+		return nil, query.ErrCanceled
 	}
 	var err error
 	ctx, err = s.beginStatement(ctx)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	defer s.endStatement()
 	if s.state == driver.SessionInTransaction && s.distTx != nil {
-		wasClean := s.distTx.IsClean()
 		res, returningDocs, err := s.distTx.ExecSQLWithReturning(ctx, p.text, args)
 		if err != nil {
-			var unsupported *sqlast.FeatureNotSupportedError
-			if wasClean && s.backend.Write != nil && errors.As(err, &unsupported) {
-				return nil, true, nil
-			}
-			return nil, false, err
+			return nil, err
 		}
 		return &Result{
 			Kind:          shardservice.ResponseCompletion,
 			RowsAffected:  res.RowsAffected,
 			ReturningDocs: returningDocs,
-		}, false, nil
+		}, nil
 	}
 	if s.state != driver.SessionIdle {
-		return nil, false, driver.ErrNoTransaction
+		return nil, driver.ErrNoTransaction
 	}
 	dtx, err := s.backend.Executor.BeginDistributedTx(ctx, s.backend.DistributedTxn, driver.TxOptions{})
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	res, returningDocs, err := dtx.ExecSQLWithReturning(ctx, p.text, args)
 	if err != nil {
 		_ = dtx.Rollback(ctx)
-		var unsupported *sqlast.FeatureNotSupportedError
-		if s.backend.Write != nil && errors.As(err, &unsupported) {
-			return nil, true, nil
-		}
-		return nil, false, err
+		return nil, err
 	}
 	if _, err := dtx.Commit(ctx); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	return &Result{
 		Kind:          shardservice.ResponseCompletion,
 		RowsAffected:  res.RowsAffected,
 		ReturningDocs: returningDocs,
-	}, false, nil
+	}, nil
 }
 
 func postgresDMLParameterTypes(

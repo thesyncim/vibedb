@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/query"
@@ -182,6 +183,18 @@ func (s *postgresSession) AutocommitWrites() bool {
 }
 func (s *postgresSession) DirectAutocommit() bool {
 	return s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write != nil
+}
+
+// CopyRowLimit implements pgwire.BackendCopyRowLimit. An interactive
+// transaction commits at most replicatedstate.MaxDistinctMutations writes per
+// table per shard group; past that its COMMIT fails. Bounding a COPY by the
+// per-group cap keeps every load committable however its rows spread, so a
+// larger load is refused up front instead of failing at COMMIT.
+func (s *postgresSession) CopyRowLimit() int {
+	if s.backend != nil && s.backend.DistributedTxn != nil {
+		return replicatedstate.MaxDistinctMutations
+	}
+	return 0
 }
 // SetReadPolicy implements pgwire.BackendSessionReadPolicySetter. Follower
 // and stale reads both need RF3 replicas (the barrier, and the stale
@@ -830,6 +843,40 @@ func (p *postgresStatement) Close() error {
 	delete(p.session.statements, p)
 	return nil
 }
+// lockingReadError admits SELECT ... FOR UPDATE / NO KEY UPDATE / SHARE / KEY
+// SHARE only where the cluster gives the guarantee the clause asks for. No row
+// lock is taken. Inside a SERIALIZABLE interactive transaction (the default,
+// and what READ COMMITTED runs as) every row the SELECT reads enters the
+// transaction's read set, and a COMMIT that writes succeeds only if no other
+// transaction committed a write to any of those rows after this transaction's
+// read cut; otherwise COMMIT fails with 40001. A transaction that writes
+// nothing commits at its read cut, where the rows it read were current. That is the outcome a held row lock
+// protects, reached optimistically: a concurrent writer is never blocked, and
+// this transaction aborts instead. REPEATABLE READ (snapshot isolation) does
+// not validate reads, a standalone SELECT has no transaction to validate, and
+// SKIP LOCKED and NOWAIT describe lock waits that do not exist, so all of
+// those are refused by name.
+func (p *postgresStatement) lockingReadError() error {
+	if p.tree == nil || p.tree.LockMode == sqlast.RowLockNone {
+		return nil
+	}
+	text := p.compiled.SQL()
+	if p.tree.SkipLocked || p.tree.NoWait {
+		return sqlast.NewFeatureNotSupportedError(text, 0,
+			"SKIP LOCKED and NOWAIT are not supported on the cluster endpoint: it takes no row locks, so there is no lock wait to skip or refuse")
+	}
+	dtx := p.session.distTx
+	if dtx == nil {
+		return sqlast.NewFeatureNotSupportedError(text, 0,
+			"SELECT ... FOR UPDATE/SHARE on the cluster endpoint requires an explicit SERIALIZABLE or READ COMMITTED transaction block, whose commit validates the rows read")
+	}
+	if dtx.txn.Isolation() != distributedtxn.IsolationSerializable {
+		return sqlast.NewFeatureNotSupportedError(text, 0,
+			"SELECT ... FOR UPDATE/SHARE is not supported in a REPEATABLE READ transaction on the cluster endpoint: snapshot isolation does not validate the rows read; use SERIALIZABLE or READ COMMITTED")
+	}
+	return nil
+}
+
 func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgwire.BackendRows) error {
 	s := p.session
 	if s.state == driver.SessionClosed {
@@ -840,6 +887,9 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 	}
 	if s.flag.Canceled() {
 		return query.ErrCanceled
+	}
+	if err := p.lockingReadError(); err != nil {
+		return err
 	}
 	ctx, err := s.beginStatement(ctx)
 	if err != nil {
@@ -884,6 +934,13 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 			return err
 		}
 		return nil
+	}
+	if p.explain && p.analyze && s.distTx != nil {
+		// EXPLAIN ANALYZE executes through the standalone distributed path, not
+		// at the transaction's read cut; inside a block it would measure a read
+		// of a different snapshot than the block's own statements see.
+		return sqlast.NewFeatureNotSupportedError(p.compiled.SQL(), 0,
+			"EXPLAIN ANALYZE is not supported inside a transaction block on the cluster endpoint; run it as a standalone statement")
 	}
 	if !p.explain && (s.distTx != nil || (s.backend != nil && s.backend.DistributedTxn != nil && s.backend.Write == nil)) {
 		dtx := s.distTx
@@ -985,11 +1042,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		}
 	}
 	profile := s.backend.Executor.profileFor(ClassBatch)
-	if s.readPolicy != shardservice.ReadStrong && p.tree != nil && p.tree.LockMode == sqlast.RowLockNone {
+	if s.readPolicy != shardservice.ReadStrong {
 		// profileFor returned this execution's copy; the shared profile and
 		// every other session on the Executor are untouched. A locking SELECT
-		// is not read-only in PostgreSQL's sense, so it stays on the leader.
-		// The cut is minted from Staleness when this execution routes.
+		// never reaches this path (see lockingReadError). The cut is minted
+		// from Staleness when this execution routes.
 		profile.ReadPolicy, profile.Staleness = s.readPolicy, s.staleness
 	}
 	profile.MaxConcurrency = min(profile.MaxConcurrency, 4)

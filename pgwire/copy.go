@@ -652,6 +652,13 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		colInfos[i] = colMap[strings.ToLower(colName)]
 	}
 	ctx := s.operationContext()
+	if autocommitWrites(s.sql) {
+		// Each row would be its own durable request, so a failure part way
+		// through would leave a committed prefix. COPY is atomic or refused.
+		return newError(sqlstateFeatureNotSupported,
+			"COPY FROM is not supported on this endpoint: its writes are individually committed, so a failed load would leave a partial prefix")
+	}
+	rowLimit := copyRowLimit(s.sql)
 
 	// Build prepared INSERT INTO table (c1, c2, ...) VALUES (?, ?, ...),
 	// or whole-document INSERT INTO table VALUES (?) for COPY tbl ("$doc").
@@ -684,20 +691,27 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 	}
 	defer stmt.Close()
 
+	// COPY FROM is one statement and commits atomically: outside a block it
+	// runs in its own transaction, inside one it joins the block. A backend
+	// that cannot begin that transaction refuses the load rather than
+	// committing it row by row.
+	startedTx := false
+	if s.sql.State() == sqldriver.SessionIdle {
+		if beginErr := s.sql.Begin(ctx, sqldriver.TxOptions{}); beginErr != nil {
+			return asPGError(beginErr)
+		}
+		startedTx = true
+	}
+
 	// Send CopyInResponse and flush so the client begins streaming CopyData.
 	s.w.copyInResponse(formatText, len(cols))
 	if err := s.w.flush(); err != nil {
+		if startedTx {
+			_ = s.sql.Rollback(ctx)
+		}
 		return err
 	}
 
-	// Wrap multi-row COPY in an implicit transaction when idle and backend supports tx
-	// without direct autocommit execution.
-	startedTx := false
-	if s.sql.State() == sqldriver.SessionIdle && !autocommitWrites(s.sql) && !directAutocommit(s.sql) {
-		if beginErr := s.sql.Begin(ctx, sqldriver.TxOptions{}); beginErr == nil {
-			startedTx = true
-		}
-	}
 	rollbackIfNeeded := func() {
 		if startedTx {
 			_ = s.sql.Rollback(ctx)
@@ -731,6 +745,12 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) error {
 		}
 		if parseErr := parser.parseLine(line, cmd, forceNull, forceNotNull); parseErr != nil {
 			return parseErr
+		}
+		if rowLimit > 0 && rowCount >= int64(rowLimit) {
+			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
+				"COPY FROM on this endpoint is atomic and carries at most %d rows in one transaction; "+
+					"the load was rolled back with nothing written: split it into loads of at most %d rows",
+				rowLimit, rowLimit))
 		}
 		if len(parser.fields) != len(cols) {
 			return newError(sqlstateCopyDataException,
