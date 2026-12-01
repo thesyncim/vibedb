@@ -195,6 +195,7 @@ func TestClassifyErrorCarriesKnownSQLDiagnosticsOnly(t *testing.T) {
 		{"range", &query.ScalarNumericRangeError{Pos: 8, Operation: "power", Requested: 2, Limit: 1}, "22003", 8},
 		{"invalid_text", &query.ScalarInvalidTextError{Pos: 7, Target: "BOOLEAN"}, "22P02", 7},
 		{"schema", &store.SchemaViolationError{Path: "/n", Expected: store.SchemaNumber}, "23514", 0},
+		{"not_null", &store.SchemaViolationError{Path: "/n", Expected: store.SchemaNumber, Missing: true}, "23502", 0},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -203,7 +204,7 @@ func TestClassifyErrorCarriesKnownSQLDiagnosticsOnly(t *testing.T) {
 			if !ok || diagnostic.Code != test.code || diagnostic.Message != test.err.Error() {
 				t.Fatalf("classifyError = %+v / %+v, want %s / %q", response, diagnostic, test.code, test.err)
 			}
-			if test.name != "schema" && (!diagnostic.HasPosition || diagnostic.Position != test.position) {
+			if test.name != "schema" && test.name != "not_null" && (!diagnostic.HasPosition || diagnostic.Position != test.position) {
 				t.Fatalf("position = (%d, %v), want (%d, true)", diagnostic.Position, diagnostic.HasPosition, test.position)
 			}
 		})

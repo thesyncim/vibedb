@@ -169,8 +169,8 @@ func testPGX(t *testing.T, ctx context.Context, dsn string) {
 		t.Fatalf("pgx duplicate INSERT = %v (code %q), want 23505", err, pgxCode(err))
 	}
 	if _, err := conn.Exec(ctx, insertUser,
-		`{"id":"missing-name","tier":"free","big":1}`); pgxCode(err) != "23514" {
-		t.Fatalf("pgx schema violation = %v (code %q), want 23514", err, pgxCode(err))
+		`{"id":"missing-name","tier":"free","big":1}`); pgxCode(err) != "23502" {
+		t.Fatalf("pgx schema violation = %v (code %q), want 23502 (NOT NULL)", err, pgxCode(err))
 	}
 	var indexedUser []byte
 	if err := conn.QueryRow(ctx,
