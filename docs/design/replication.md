@@ -45,7 +45,13 @@ durability.
 - **Per-group WAL:** Preallocated, AES-256-GCM encrypted, digest-chained WAL
   with alternating current slots (`fdatasync` / `F_BARRIERFSYNC` + final
   `File.Sync`). Torn slots quarantine the root rather than guessing. Replaced
-  by compacted generations on a 10-minute logical cadence.
+  by compacted generations on a 10-minute logical cadence. The pipelined
+  runtime captures a Ready only while one maximal Ready fits beside the
+  reservations (record, bytes, live bytes, entries) that appends still in
+  flight computed from their own contents. Durable usage plus in-flight reservations therefore never exceed the
+  preallocated bounds, and an admitted append cannot fail for lack of
+  headroom. When the bound is reached, the owner waits for completions or, at
+  a settled cut, compacts into a new generation.
 - **Retention:** Log truncation follows local checkpoints and does **not** hold
   entries for lagging followers; fallen-behind peers recover via out-of-band
   snapshots.

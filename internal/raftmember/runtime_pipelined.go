@@ -15,10 +15,9 @@ import (
 )
 
 const (
-	pipelinedReadyAdmissionWindow = 8
-	pipelinedMessageCapacity      = 512
-	pipelinedAppendCapacity       = 128
-	pipelinedResultCapacity       = 8
+	pipelinedMessageCapacity = 512
+	pipelinedAppendCapacity  = 128
+	pipelinedResultCapacity  = 8
 )
 
 // pipelinedMessageQueue is an owner-thread-only fixed ring. Pipelined Ready
@@ -64,6 +63,7 @@ func (q *pipelinedMessageQueue) remaining() int { return len(q.items) - int(q.co
 type pipelinedAppendWork struct {
 	message        *pb.Message
 	batch          raftmodel.PersistBatch
+	reservation    raftstore.ReadyReservation
 	earlyResponses uint16
 }
 
@@ -295,29 +295,34 @@ type pipelinedRuntime struct {
 	stopOnce     sync.Once
 	retryRequest atomic.Bool
 	wake         atomic.Pointer[pipelinedWake]
+	// beforePersist is a test seam the append worker runs immediately before
+	// each PersistGroup. It is nil outside tests.
+	beforePersist atomic.Pointer[func()]
 
-	applyQueue         pipelinedApplyQueue
-	directQueue        pipelinedMessageQueue
-	appendCompleted    pipelinedAppendCompletionQueue
-	appendOutstanding  int
-	appendRetry        bool
-	appendRetryReadyID uint64
+	applyQueue               pipelinedApplyQueue
+	directQueue              pipelinedMessageQueue
+	appendCompleted          pipelinedAppendCompletionQueue
+	appendOutstanding        int
+	appendRetry              bool
+	appendRetryReadyID       uint64
 	appendReadyID            uint64
 	lastDurableAppendReadyID uint64
 	appendProcessedID        uint64
-	applyCurrent       pipelinedApplyTask
-	applyResponseIndex int
-	applyFinished      bool
-	applyReadyID       uint64
-	admission          int
-	appendTerm         uint64
-	appendVote         uint64
-	appendCommit       uint64
-	durableTerm        uint64
-	durableVote        uint64
-	nodeSubmission     bool
-	nodeWorks          [raftstore.MaxPersistGroupBatches]pipelinedAppendWork
-	nodeWorkCount      uint8
+	applyCurrent             pipelinedApplyTask
+	applyResponseIndex       int
+	applyFinished            bool
+	applyReadyID             uint64
+	// reserved is the sum of WAL reservations held by captured appends whose
+	// completion the owner has not consumed yet.
+	reserved       raftstore.ReadyReservation
+	appendTerm     uint64
+	appendVote     uint64
+	appendCommit   uint64
+	durableTerm    uint64
+	durableVote    uint64
+	nodeSubmission bool
+	nodeWorks      [raftstore.MaxPersistGroupBatches]pipelinedAppendWork
+	nodeWorkCount  uint8
 }
 
 func newPipelinedRuntime(runtime *Runtime) (*pipelinedRuntime, error) {
@@ -418,6 +423,9 @@ func (p *pipelinedRuntime) runAppendWorker() {
 		for index := 0; index < int(active.count); index++ {
 			batches[index] = active.works[index].batch
 		}
+		if hook := p.beforePersist.Load(); hook != nil {
+			(*hook)()
+		}
 		active.err = p.runtime.wal.PersistGroup(batches[:active.count])
 		clear(batches[:active.count])
 		if !p.publishAppendResult(active) {
@@ -442,6 +450,17 @@ func (p *pipelinedRuntime) stopAppendWorker() {
 	}
 	p.stopOnce.Do(func() { close(p.stop) })
 	<-p.done
+	// No append can reach the store after the worker stops; return whatever
+	// the owner had not consumed.
+	p.releaseReservation(p.reserved)
+}
+
+// releaseReservation returns one completed (or abandoned) append's WAL
+// reservation. The store has already published the durable usage of a
+// completed append, so releasing afterwards never undercounts.
+func (p *pipelinedRuntime) releaseReservation(reservation raftstore.ReadyReservation) {
+	p.runtime.wal.ReleaseReadyReservation(reservation)
+	p.reserved = p.reserved.Sub(reservation)
 }
 
 // SetPipelinedWake installs the nonblocking scheduler notification used by the
@@ -487,27 +506,19 @@ func (runtime *Runtime) reservePipelinedReady() error {
 	if runtime.nodePersistence != nil {
 		return nil
 	}
-	if p.admission != 0 {
-		p.admission--
-		return nil
-	}
-	count, err := runtime.wal.ReserveReadyCount(pipelinedReadyAdmissionWindow)
-	if err != nil {
-		if errors.Is(err, raftstore.ErrFull) && p.appendOutstanding == 0 {
-			if maintainErr := runtime.maintainWALAdmission(err); maintainErr != nil {
-				return maintainErr
-			}
-			count, err = runtime.wal.ReserveReadyCount(pipelinedReadyAdmissionWindow)
+	// The store admits a capture only while one maximal Ready still fits
+	// beside the reservations of every append already in flight; the captured
+	// Ready then reserves its own size in enqueueAppend. WAL
+	// maintenance needs a settled cut, so with appends in flight ErrFull waits
+	// for their completions instead.
+	err := runtime.wal.AdmitPipelinedReady()
+	if errors.Is(err, raftstore.ErrFull) && p.appendOutstanding == 0 {
+		if maintainErr := runtime.maintainWALAdmission(err); maintainErr != nil {
+			return maintainErr
 		}
-		if err != nil {
-			return err
-		}
+		err = runtime.wal.AdmitPipelinedReady()
 	}
-	if count <= 0 {
-		return raftstore.ErrFull
-	}
-	p.admission = count - 1
-	return nil
+	return err
 }
 
 func (p *pipelinedRuntime) enqueueAppend(message *pb.Message) error {
@@ -544,6 +555,14 @@ func (p *pipelinedRuntime) enqueueAppend(message *pb.Message) error {
 		ReadyID:         p.appendReadyID, HardState: hard, Entries: message.GetEntries(),
 		Snapshot: message.GetSnapshot(), MustSync: mustSync, TransferOwnership: true,
 	}, earlyResponses: uint16(earlyResponses)}
+	if p.runtime.nodePersistence == nil {
+		reservation, err := p.runtime.wal.ReserveCapturedReady(work.batch)
+		if err != nil {
+			return p.runtime.fail(err)
+		}
+		work.reservation = reservation
+		p.reserved = p.reserved.Add(reservation)
+	}
 	if !p.appendWork.push(work) {
 		return p.runtime.fail(errors.New("raftmember: pipelined append ring overflow"))
 	}
@@ -695,6 +714,7 @@ func (p *pipelinedRuntime) consumeAppendResult() (DriveResult, bool, error) {
 		}
 	}
 	for index := 0; index < int(result.count); index++ {
+		p.releaseReservation(result.works[index].reservation)
 		p.runtime.traceAppendStage("complete", result.works[index].batch)
 		if !p.appendCompleted.push(pipelinedAppendCompletion{
 			message: result.works[index].message, responseIndex: result.works[index].earlyResponses,
@@ -913,9 +933,6 @@ driveDirect:
 		return DriveResult{}, runtime.fail(err)
 	}
 	if !captured {
-		if runtime.nodePersistence == nil {
-			p.admission++
-		}
 		return DriveResult{}, nil
 	}
 	appendCount := 0
@@ -962,9 +979,6 @@ driveDirect:
 				return DriveResult{}, runtime.fail(errors.New("raftmember: pipelined direct ring overflow"))
 			}
 		}
-	}
-	if appendCount == 0 && runtime.nodePersistence == nil {
-		p.admission++
 	}
 	runtime.proposalBatchEntries = 0
 	runtime.proposalBatchBytes = 0

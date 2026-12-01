@@ -529,6 +529,7 @@ func (builder *GenerationBuilder) reclaimStaleCandidate() (resultErr error) {
 	store := builder.owner
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if err := store.checkLocked(); err != nil || store.family == nil ||
 		(store.family.state.phase != familyPhaseSource &&
 			store.family.state.phase != familyPhaseActive) ||

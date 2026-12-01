@@ -64,6 +64,7 @@ type Store struct {
 	recordEncode         recordEncodeWorkspace
 	recordArena          []byte
 	payloadArena         []byte
+	admission            readyAdmission
 }
 
 // Metrics is a detached fixed-width view of live WAL retention and durable
@@ -361,6 +362,7 @@ func openCreatedSource(
 	if exact {
 		err = store.settleCreatedSourceLocked()
 	}
+	store.publishAdmissionLocked()
 	store.mu.Unlock()
 	if !exact {
 		return nil, errors.Join(ErrInvalid, store.Close())
@@ -1093,6 +1095,7 @@ func (store *Store) checkLocked() error {
 func (store *Store) BeginIncarnation() (uint64, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return 0, err
 	}
@@ -1154,6 +1157,7 @@ func (store *Store) CurrentIncarnation() uint64 {
 func (store *Store) ResumePristineIncarnation(expected uint64) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return err
 	}
@@ -1261,6 +1265,7 @@ func (store *Store) RemainingBytes() int64 {
 func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return err
 	}
@@ -1449,6 +1454,7 @@ func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 func (store *Store) Persist(batch raftmodel.PersistBatch) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
 		return err
 	}
@@ -1982,6 +1988,7 @@ func (store *Store) Close() error {
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if store.closed {
 		return nil
 	}

@@ -97,6 +97,7 @@ func (store *Store) PublishGenerationSelection(
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if err := store.checkLocked(); err != nil {
 		return GenerationActivationIdentity{}, err
 	}
@@ -323,6 +324,7 @@ func (store *Store) CommitGenerationSelection(
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	defer store.publishAdmissionLocked()
 	if store.closed || store.file == nil || store.family == nil ||
 		store.family.recoveredTorn ||
 		!store.activationPending ||

@@ -215,7 +215,6 @@ func TestPipelinedWALPressureDrainsUncapturedReady(t *testing.T) {
 	if err != nil || !ready || !fixture.runtime.pipelined.quiescent() {
 		t.Fatalf("expected uncaptured Ready at settled full WAL: ready=%t err=%v", ready, err)
 	}
-	fixture.runtime.pipelined.admission = 0
 	drain(false)
 	for i := 0; i < 50; i++ {
 		if err := fixture.runtime.Propose(command); err != nil {
@@ -226,6 +225,14 @@ func TestPipelinedWALPressureDrainsUncapturedReady(t *testing.T) {
 	info, err := fixture.wal.GenerationInfo()
 	if err != nil || info.Generation < 2 {
 		t.Fatalf("generation=%+v err=%v", info, err)
+	}
+	// After rollover, with nothing in flight, lock-free admission sees the
+	// adopted generation exactly as ReserveReady does.
+	if inFlight := fixture.wal.InFlightReadyReservations(); inFlight != (raftstore.ReadyReservation{}) {
+		t.Fatalf("settled pipeline kept reservations: %+v", inFlight)
+	}
+	if admit, reserve := fixture.wal.AdmitPipelinedReady(), fixture.wal.ReserveReady(); (admit == nil) != (reserve == nil) {
+		t.Fatalf("admission %v disagrees with ReserveReady %v after rollover", admit, reserve)
 	}
 }
 func TestPipelinedRuntimeWALPressureCompactsBeforePeriodicMaintenance(t *testing.T) {
@@ -273,7 +280,7 @@ func TestPipelinedRuntimeWALPressureCompactsBeforePeriodicMaintenance(t *testing
 			}
 			if err != nil {
 				ready, _ := owner.node.HasReady()
-				t.Fatalf("pipelined drain: %v ready=%v quiescent=%v admission=%d outstanding=%d applied=%d", err, ready, owner.pipelined.quiescent(), owner.pipelined.admission, owner.pipelined.appendOutstanding, owner.apply.Applied())
+				t.Fatalf("pipelined drain: %v ready=%v quiescent=%v outstanding=%d applied=%d", err, ready, owner.pipelined.quiescent(), owner.pipelined.appendOutstanding, owner.apply.Applied())
 			}
 			if !result.Progressed() {
 				if owner.pipelined.quiescent() {
