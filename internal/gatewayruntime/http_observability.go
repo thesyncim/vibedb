@@ -247,11 +247,13 @@ func writePrometheusReadServingMetrics(buf *bytes.Buffer, m gateway.ReplicatedRe
 	buf.WriteString("# TYPE vibedb_gateway_replica_probe_hedges_total counter\n")
 	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedges_total{policy=\"stale\"} %d\n", m.StaleProbeHedges)
 	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedges_total{policy=\"follower\"} %d\n", m.FollowerProbeHedges)
+	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedges_total{policy=\"leader\"} %d\n", m.LeaderProbeHedges)
 
 	buf.WriteString("# HELP vibedb_gateway_replica_probe_hedge_wins_total Hedged replica-selection probes that answered first.\n")
 	buf.WriteString("# TYPE vibedb_gateway_replica_probe_hedge_wins_total counter\n")
 	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"stale\"} %d\n", m.StaleProbeHedgeWins)
 	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"follower\"} %d\n", m.FollowerProbeHedgeWins)
+	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"leader\"} %d\n", m.LeaderProbeHedgeWins)
 }
 
 func writePrometheusDistributedMetrics(buf *bytes.Buffer, agg gateway.DistributedMetricsAggregate) {

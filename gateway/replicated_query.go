@@ -6,8 +6,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
-	"time"
 	"sync"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -246,7 +246,17 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 			directTarget.Populated = false
 		}
 		call.Request.Fence = state.Fence
-		reply, err := executor.doReplicatedCall(ctx, endpoint, call)
+		// A leader read is watched: if its hinted leader's term is proven
+		// over, it is aborted and retried below through the failure path.
+		callCtx := ctx
+		var watch *leaderWatch
+		if !targetedFollower {
+			callCtx, watch = executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead)
+		}
+		reply, err := executor.doReplicatedCall(callCtx, endpoint, call)
+		if watch != nil {
+			watch.finish(err == nil)
+		}
 		if err != nil {
 			if !targetedFollower {
 				executor.leaderHints.invalidate(route, endpoint, state)

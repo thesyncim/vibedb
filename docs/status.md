@@ -160,9 +160,11 @@ See [durability](durability.md) for per-platform sync barriers.
   slow probe ([replica selection](design/reads-and-time.md#replica-selection)),
   so while that node is frozen reads that need no leader stay under 2 s. A
   `stale` read whose cut no remaining replica has closed takes the
-  leader-barrier fallback; the first such barrier uses the frozen leader's
-  cached hint and waits one attempt timeout (default 5 s), even when a new
-  leader is elected sooner.
+  leader-barrier fallback and waits for the election; leader requests whose
+  cached hint still names the frozen leader hedge to the new leader once it
+  is elected ([replica selection](design/reads-and-time.md#replica-selection)),
+  so no read runs more than 2 s past the election (in six Linux runs, reads
+  resumed within 1.9 s of it and writes within 1.2 s).
   No follower read is a snapshot at a chosen timestamp (`AS OF` is not
   supported).
 - **Random-key batches into 256-slot leaves:** Batch splits leave both

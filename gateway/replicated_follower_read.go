@@ -131,10 +131,12 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			preferred = 0
 			continue
 		}
-		response, err := executor.doReplicated(ctx, endpoint, &shardservice.ReplicatedRequest{
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead)
+		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation: operation, Capability: serviceauthz.CapabilityDataRead,
 			Fence: state.Fence,
 		})
+		watch.finish(err == nil)
 		if err != nil {
 			executor.leaderHints.invalidate(route, endpoint, state)
 			joined = errors.Join(joined, err)

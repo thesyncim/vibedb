@@ -42,7 +42,8 @@ func TestObservabilityExportsReplicaReadServingMetrics(t *testing.T) {
 		ReadServing: func() gateway.ReplicatedReadServingSnapshot {
 			return gateway.ReplicatedReadServingSnapshot{StaleFollowerClosed: 7, StaleLeaderClosed: 2,
 				StaleLeaderFallback: 3, FollowerServedFollower: 5, FollowerServedLeader: 1,
-				StaleProbeHedges: 9, StaleProbeHedgeWins: 4, FollowerProbeHedges: 8, FollowerProbeHedgeWins: 6}
+				StaleProbeHedges: 9, StaleProbeHedgeWins: 4, FollowerProbeHedges: 8, FollowerProbeHedgeWins: 6,
+				LeaderProbeHedges: 3, LeaderProbeHedgeWins: 2}
 		},
 	}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	body := rec.Body.String()
@@ -60,6 +61,8 @@ func TestObservabilityExportsReplicaReadServingMetrics(t *testing.T) {
 		"# TYPE vibedb_gateway_replica_probe_hedge_wins_total counter\n",
 		"vibedb_gateway_replica_probe_hedge_wins_total{policy=\"stale\"} 4\n",
 		"vibedb_gateway_replica_probe_hedge_wins_total{policy=\"follower\"} 6\n",
+		"vibedb_gateway_replica_probe_hedges_total{policy=\"leader\"} 3\n",
+		"vibedb_gateway_replica_probe_hedge_wins_total{policy=\"leader\"} 2\n",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, body)

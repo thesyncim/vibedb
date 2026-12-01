@@ -133,10 +133,29 @@ consecutive probes that did not answer, in a fixed 4,096-slot lock-free table
   at a closed timestamp at or past the cut, or at the barrier's applied floor;
   a hedge never relaxes either.
 
-Leader discovery for barriers and writes is separate: it starts from the
-cached leader hint, so while the hinted leader is frozen the first request
-that uses the hint waits one attempt timeout before the hint is dropped, even
-when the remaining replicas have already elected a new leader.
+Leader requests (read barriers, leader SQL reads, proposals) go to the leader
+named by the cached hint and are watched the same way:
+
+- **Hedge.** The executor keeps an EWMA of each member's leader round trips.
+  A request that has not answered within 3 × that EWMA (at least 20 ms)
+  probes the route's other members, and probes again, backing off to 16
+  hedge delays, while it keeps waiting.
+- **Higher term only.** A member reporting a term above the hinted leader's
+  (with PreVote, a majority judged the leader gone) makes the request abort
+  and retry through its ordinary failure path, which is safe either way: a
+  proposal takes the unknown-outcome retry that resubmits the retained
+  command. The hinted member is not started from again until it answers as
+  leader, and a member that claims leadership in the new term replaces the
+  hint. Probes that repeat the hinted term leave a slow leader's request
+  running, and the hint never moves to a lower term.
+- **Discovery.** A fresh discovery sweep in which every member that answered
+  names no leader does not wait out the attempt timeout of a member that
+  already missed; it reports the retryable no-leader result and sweeps again.
+  A member never seen to miss is still waited for.
+- **Elections are unchanged.** While no leader exists a request waits for
+  the election or fails with `ErrReplicatedLeader` as before; once a leader
+  is elected, a request still waiting on the old hint moves to it within one
+  sweep interval instead of at the attempt timeout.
 
 ## Read authority
 

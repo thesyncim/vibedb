@@ -30,6 +30,11 @@ type ReplicatedReadServingSnapshot struct {
 	// first and selected the replica.
 	StaleProbeHedges, StaleProbeHedgeWins       uint64
 	FollowerProbeHedges, FollowerProbeHedgeWins uint64
+	// LeaderProbeHedges counts leader requests whose hinted leader had not
+	// answered within its hedge delay, so the other members were probed;
+	// LeaderProbeHedgeWins counts those where a member proved a higher term
+	// and the request moved off the hinted leader.
+	LeaderProbeHedges, LeaderProbeHedgeWins uint64
 }
 
 // replicaReadClass names the policy a replica selection serves, for the
@@ -39,6 +44,9 @@ type replicaReadClass uint8
 const (
 	replicaReadStale replicaReadClass = iota
 	replicaReadFollower
+	// replicaLeaderCall labels hedges of leader requests (barriers, leader
+	// reads, proposals) whose hinted leader did not answer in time.
+	replicaLeaderCall
 	replicaReadClassCount
 )
 
@@ -54,7 +62,7 @@ type replicatedReadServingCounters struct {
 	followerServedLeader   atomic.Uint64
 	probeHedges            [replicaReadClassCount]atomic.Uint64
 	probeHedgeWins         [replicaReadClassCount]atomic.Uint64
-	_                      [56]byte
+	_                      [40]byte
 }
 
 // ReadServingSnapshot returns the executor's cumulative replica-read serving
@@ -74,5 +82,7 @@ func (executor *ReplicatedExecutor) ReadServingSnapshot() ReplicatedReadServingS
 		StaleProbeHedgeWins:    counters.probeHedgeWins[replicaReadStale].Load(),
 		FollowerProbeHedges:    counters.probeHedges[replicaReadFollower].Load(),
 		FollowerProbeHedgeWins: counters.probeHedgeWins[replicaReadFollower].Load(),
+		LeaderProbeHedges:      counters.probeHedges[replicaLeaderCall].Load(),
+		LeaderProbeHedgeWins:   counters.probeHedgeWins[replicaLeaderCall].Load(),
 	}
 }
