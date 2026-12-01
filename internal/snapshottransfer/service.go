@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync/atomic"
@@ -18,11 +20,38 @@ const (
 	responseBytes         = 72
 	responseChunk    byte = 1
 	responseComplete byte = 2
+	// responseBusy and responseRefused are header-only refusals: every byte
+	// after the status is zero and no chunk follows.
+	responseBusy    byte = 3
+	responseRefused byte = 4
 )
 
 var (
 	requestMagic  = [8]byte{'V', 'B', 'S', 'R', 'E', 'Q', 0, 0}
 	responseMagic = [8]byte{'V', 'B', 'S', 'R', 'E', 'S', 0, 0}
+)
+
+var (
+	// ErrSourceBusy reports that the source answered a chunk request with its
+	// connection or inflight-byte admission ceiling reached. No chunk was
+	// transferred; the same descriptor and offset are retryable.
+	ErrSourceBusy = errors.New("snapshottransfer: source is at its snapshot admission bound")
+	// ErrSourceRefused reports that the source rejected the descriptor: it is
+	// malformed, or its fence, membership, or chunk size is not one the source
+	// serves. The same descriptor is refused again until the source changes.
+	ErrSourceRefused = errors.New("snapshottransfer: source refused the snapshot descriptor")
+	// ErrSourceStream reports that a source stream failed without a classified
+	// refusal. The wrapped text names the phase and artifact offset; the
+	// transport cause stays reachable through errors.Is.
+	ErrSourceStream = errors.New("snapshottransfer: source stream failed")
+
+	// errAdmission marks the transient admission ceilings among the ErrBound
+	// causes, so only those are reported to the peer as responseBusy.
+	errAdmission = fmt.Errorf("%w: snapshot admission", ErrBound)
+	// errChunkLimit marks a descriptor whose chunk size this source never
+	// serves. Every other ErrBound cause is local to the source and is not
+	// reported to the peer as a property of its request.
+	errChunkLimit = fmt.Errorf("%w: chunk size exceeds the source limit", ErrBound)
 )
 
 // RequestDiscriminator identifies replica snapshot data streams on the shared
@@ -110,6 +139,9 @@ func (s *Service) ServeTLS(ctx context.Context, raw net.Conn, peerTLS *rafttrans
 }
 
 // Serve handles exactly one bounded chunk request on one authenticated stream.
+// It ends the stream only after releasing every admission resource the request
+// held here, so a peer that has observed the stream end can open its next
+// stream without competing against its own finished request for this service.
 func (s *Service) Serve(ctx context.Context, conn rafttransport.PeerConnection) error {
 	if s == nil || ctx == nil || conn == nil {
 		if conn != nil {
@@ -129,7 +161,7 @@ func (s *Service) Serve(ctx context.Context, conn rafttransport.PeerConnection) 
 	}
 	if _, err := io.ReadFull(conn, request[:]); err != nil {
 		_ = conn.Close()
-		return err
+		return fmt.Errorf("snapshottransfer: read chunk request: %w", err)
 	}
 	return s.serveRequest(ctx, conn, request)
 }
@@ -143,21 +175,80 @@ func (s *Service) serveRequest(
 		}
 		return ErrRepository
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	responded, err := s.answer(ctx, conn, request)
+	return endStream(conn, s.writeDeadline, responded, err)
+}
+
+// endStream finishes one served stream. Callers invoke it only after every
+// data-service admission resource the request held has been released: the
+// stream end is the peer's signal that those resources are free again. A request that failed
+// before any response byte is answered with a classified refusal when its
+// cause has one.
+func endStream(
+	conn rafttransport.PeerConnection, writeDeadline rafttransport.DeadlineFunc, responded bool, err error,
+) error {
+	if err != nil && !responded {
+		refuseStream(conn, writeDeadline, err)
+	}
+	_ = conn.Close()
+	return err
+}
+
+// refuseStream is a best-effort, deadline-bounded refusal header. The serving
+// error is authoritative locally whether or not the peer receives it.
+func refuseStream(conn rafttransport.PeerConnection, writeDeadline rafttransport.DeadlineFunc, cause error) {
+	var status byte
+	switch {
+	case errors.Is(cause, errAdmission):
+		status = responseBusy
+	case errors.Is(cause, ErrStaleFence), errors.Is(cause, ErrDescriptor), errors.Is(cause, errChunkLimit):
+		status = responseRefused
+	default:
+		return
+	}
+	if writeDeadline == nil {
+		return
+	}
+	if deadline := writeDeadline(); deadline.IsZero() || conn.SetWriteDeadline(deadline) != nil {
+		return
+	}
+	response := refusalResponse(status)
+	_ = writeFull(conn, response[:])
+}
+
+func refusalResponse(status byte) (response [responseBytes]byte) {
+	copy(response[:8], responseMagic[:])
+	response[8] = status
+	return response
+}
+
+// answer serves one chunk request and returns with this service's connection
+// slot and inflight charge released. It never closes the stream. responded
+// reports whether a response write was attempted.
+func (s *Service) answer(
+	ctx context.Context, conn rafttransport.PeerConnection, request [requestBytes]byte,
+) (responded bool, err error) {
 	var slot *serviceSlot
 	select {
 	case slot = <-s.slots:
 		defer func() { s.slots <- slot }()
 	default:
-		_ = conn.Close()
-		return ErrBound
+		return false, errAdmission
 	}
-	defer conn.Close()
+	err = s.answerAdmitted(ctx, conn, request, slot, &responded)
+	return responded, err
+}
+
+func (s *Service) answerAdmitted(
+	ctx context.Context, conn rafttransport.PeerConnection, request [requestBytes]byte,
+	slot *serviceSlot, responded *bool,
+) error {
 	identity := conn.PeerIdentity()
 	if conn.TrafficClass() != rafttransport.TrafficSnapshot || identity.TrustDomain != s.registry.TrustDomain() {
 		return ErrStaleFence
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
 	if !bytes.Equal(request[:8], requestMagic[:]) {
 		return ErrDescriptor
 	}
@@ -167,7 +258,7 @@ func (s *Service) serveRequest(
 	}
 	offset := binary.BigEndian.Uint64(request[8+DescriptorBytes:])
 	if d.ChunkBytes > s.maxChunk {
-		return ErrBound
+		return errChunkLimit
 	}
 	member, err := s.registry.Member(d.Group, identity.Node)
 	if err != nil || member != d.TargetMember {
@@ -181,7 +272,7 @@ func (s *Service) serveRequest(
 	for {
 		current := s.inflight.Load()
 		if current > s.maxInflight-charge {
-			return ErrBound
+			return errAdmission
 		}
 		if s.inflight.CompareAndSwap(current, current+charge) {
 			break
@@ -325,6 +416,7 @@ func (s *Service) serveRequest(
 	} else if err := conn.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
+	*responded = true
 	if err = writeFull(conn, response[:]); err == nil {
 		err = writeFull(conn, chunk)
 	}
@@ -380,6 +472,11 @@ type Receiver struct {
 }
 
 // Receive resumes until the exact descriptor is atomically published locally.
+// It uses one stream per chunk and opens the next only after the source has
+// ended the previous one, which the data service does after releasing that
+// request's admission: a sequential transfer does not compete with its own
+// finished requests for the data service's connection or inflight-byte
+// ceilings.
 func (r *Receiver) Receive(ctx context.Context, source rafttransport.NodeID, d Descriptor) error {
 	if r == nil || ctx == nil || r.Repository == nil || r.Opener == nil || r.ReadDeadline == nil || r.WriteDeadline == nil ||
 		(r.Budget == nil && cap(r.Workspace) < int(d.ChunkBytes)) || !d.Valid() {
@@ -414,6 +511,56 @@ func (r *Receiver) receiveOne(ctx context.Context, conn rafttransport.PeerConnec
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
+	if err := r.receiveResponse(ctx, conn, d, offset); err != nil {
+		return err
+	}
+	return r.awaitStreamEnd(ctx, conn, offset)
+}
+
+// awaitStreamEnd is the receiver half of the stream completion barrier. The
+// response is already verified and durable; this only orders the next stream
+// after the source's release. Any transport end counts, since a dead stream
+// cannot hold the source's attention; a source that neither ends the stream
+// nor fails it within the read deadline is reported.
+func (r *Receiver) awaitStreamEnd(ctx context.Context, conn rafttransport.PeerConnection, offset uint64) error {
+	if deadline := r.ReadDeadline(); deadline.IsZero() {
+		return ErrBound
+	} else if err := conn.SetReadDeadline(deadline); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return nil
+	}
+	var trailing [1]byte
+	for {
+		n, err := conn.Read(trailing[:])
+		if n != 0 {
+			return fmt.Errorf("%w: bytes after the response at offset %d", ErrChunk, offset)
+		}
+		if err == nil {
+			continue
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			return streamFailure(ctx, "stream end", offset, err)
+		}
+		return nil
+	}
+}
+
+// streamFailure classifies a transport failure of one source stream. Local
+// cancellation closes the stream too, and is reported as itself.
+func streamFailure(ctx context.Context, phase string, offset uint64, cause error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return fmt.Errorf("%w: %s at offset %d: %w", ErrSourceStream, phase, offset, cause)
+}
+
+func (r *Receiver) receiveResponse(ctx context.Context, conn rafttransport.PeerConnection, d Descriptor, offset uint64) error {
 	var request [requestBytes]byte
 	copy(request[:8], requestMagic[:])
 	if _, err := AppendDescriptor(request[8:8:8+DescriptorBytes], d); err != nil {
@@ -423,29 +570,34 @@ func (r *Receiver) receiveOne(ctx context.Context, conn rafttransport.PeerConnec
 	if deadline := r.WriteDeadline(); deadline.IsZero() {
 		return ErrBound
 	} else if err := conn.SetWriteDeadline(deadline); err != nil {
-		return err
+		return streamFailure(ctx, "request", offset, err)
 	}
 	if err := writeFull(conn, request[:]); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return err
+		return streamFailure(ctx, "request", offset, err)
 	}
 	if deadline := r.ReadDeadline(); deadline.IsZero() {
 		return ErrBound
 	} else if err := conn.SetReadDeadline(deadline); err != nil {
-		return err
+		return streamFailure(ctx, "response header", offset, err)
 	}
 	var response [responseBytes]byte
 	if _, err := io.ReadFull(conn, response[:]); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		return err
+		return streamFailure(ctx, "response header", offset, err)
 	}
 	if !bytes.Equal(response[:8], responseMagic[:]) || response[9] != 0 || response[10] != 0 || response[11] != 0 ||
-		response[12] != 0 || response[13] != 0 || response[14] != 0 || response[15] != 0 ||
-		binary.BigEndian.Uint32(response[36:40]) != 0 || binary.BigEndian.Uint64(response[16:24]) != offset ||
+		response[12] != 0 || response[13] != 0 || response[14] != 0 || response[15] != 0 {
+		return ErrChunk
+	}
+	if response[8] == responseBusy || response[8] == responseRefused {
+		if response != refusalResponse(response[8]) {
+			return ErrChunk
+		}
+		if response[8] == responseBusy {
+			return fmt.Errorf("%w: offset %d", ErrSourceBusy, offset)
+		}
+		return fmt.Errorf("%w: offset %d", ErrSourceRefused, offset)
+	}
+	if binary.BigEndian.Uint32(response[36:40]) != 0 || binary.BigEndian.Uint64(response[16:24]) != offset ||
 		binary.BigEndian.Uint64(response[24:32]) != d.ArtifactBytes {
 		return ErrChunk
 	}
@@ -482,18 +634,15 @@ func (r *Receiver) receiveOne(ctx context.Context, conn rafttransport.PeerConnec
 	}
 	if r.Budget == nil {
 		if _, err := io.ReadFull(conn, chunk); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return err
+			return streamFailure(ctx, "chunk body", offset, err)
 		}
 	} else {
 		// The length is authenticated by the fixed response header, so pace
 		// each wire read before it starts. The receiver never holds an active
 		// permit while this wait or while waiting on the source connection.
-		for offset := 0; offset < len(chunk); {
+		for position := 0; position < len(chunk); {
 			count, budgetErr := consumeBudgetBytes(ctx, r.Budget, nil,
-				uint64(len(chunk)-offset), func(bytes uint64) migrationbudget.Cost {
+				uint64(len(chunk)-position), func(bytes uint64) migrationbudget.Cost {
 					return migrationbudget.Cost{NetworkReceive: bytes}
 				})
 			if budgetErr != nil {
@@ -506,15 +655,12 @@ func (r *Receiver) receiveOne(ctx context.Context, conn rafttransport.PeerConnec
 			if deadline := r.ReadDeadline(); deadline.IsZero() {
 				return ErrBound
 			} else if err := conn.SetReadDeadline(deadline); err != nil {
-				return err
+				return streamFailure(ctx, "chunk body", offset, err)
 			}
-			if _, err := io.ReadFull(conn, chunk[offset:offset+countInt]); err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return ctxErr
-				}
-				return err
+			if _, err := io.ReadFull(conn, chunk[position:position+countInt]); err != nil {
+				return streamFailure(ctx, "chunk body", offset, err)
 			}
-			offset += countInt
+			position += countInt
 		}
 	}
 	var digest [sha256.Size]byte

@@ -16,7 +16,16 @@ controller memory. For commands, see [scaling](../operations/scaling.md),
 - **Snapshot transfer (`internal/snapshottransfer`):** Streams authenticated,
   resumable chunks of a certified artifact (never Raft `MsgSnap`) into a
   non-serving target repository; abandonment requires a catalog cancellation
-  witness.
+  witness. Each chunk is one stream. The data service ends a stream only
+  after releasing that request's connection slots and inflight bytes, and the
+  target opens the next stream only after it has seen that end, so a
+  sequential transfer does not compete with its own finished requests for
+  those ceilings. The snapshot listener's own connection slot is still
+  released after the stream ends. A source that declines a request after
+  reading it answers with a refusal header instead of a bare close: busy at
+  an admission ceiling (retryable) or refused for a descriptor it does not
+  serve. The target reports any other stream failure with its phase and
+  artifact offset.
 - **Replica moves:** Admit move → grant membership → add learner + install
   snapshot → promote to RF4 → transfer leader if source leads → publish catalog
   + drain old route → remove and retire source.
