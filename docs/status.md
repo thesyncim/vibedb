@@ -227,9 +227,10 @@ See [durability](durability.md) for per-platform sync barriers.
   listed in the limits reference are not accounted. Free-disk limits remain
   admission control only and outbound connection pools are not budgeted. The
   [node memory qualification](../.github/workflows/node-memory.yml) boots
-  `cluster dev` with 50 tables under a container memory limit and, under an
-  explicit bound, writes data until a node trips and sheds the reads running
-  across the trip; query-share refusals are
+  `cluster dev` with 50 tables under a container memory limit and, under a
+  bound calibrated on the runner from its own idle and loaded memory, writes
+  data until a node trips and sheds the reads running across the trip;
+  query-share refusals are
   covered by unit tests only. The kernel OOM killer and `EMFILE`
   remain the hard ceilings. See
   [defaults and limits](reference/limits.md#process-memory-and-file-descriptors).
