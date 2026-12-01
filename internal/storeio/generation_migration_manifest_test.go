@@ -61,6 +61,15 @@ func TestGenerationMigrationManifestCanonicalAndCrashRejecting(t *testing.T) {
 		Generation: 42, Length: GlobalTabletCatalogRootBytes,
 		Kind: PagePrimaryCatalog,
 	}
+	if err := ValidateGenerationMigrationAdvance(m, next); err == nil {
+		t.Fatal("Ready advance without a retirement list accepted")
+	}
+	listAt := m.ReservedOffset + 64<<10
+	next.RetirementList = GenerationMigrationRetirementListHead{
+		Tail:  PageRef{Offset: listAt, LogicalID: 500, Generation: 42, Length: 4096, Kind: PageMigrationRetirementList},
+		Pages: 1, Entries: 3, Start: listAt,
+	}
+	next.RetirementCursor = GenerationMigrationRetirementCursor{Page: next.RetirementList.Tail}
 	if err := ValidateGenerationMigrationAdvance(m, next); err != nil {
 		t.Fatalf("valid advance: %v", err)
 	}

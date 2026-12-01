@@ -107,3 +107,92 @@ func (s *GenerationMigrationManifestStore) write(manifest GenerationMigrationMan
 	}
 	return s.file.Sync()
 }
+
+// RecordRetirementIntent records, before a retirement root publishes at
+// generation, the cursor and ordinal that root's batch reaches.
+func (s *GenerationMigrationManifestStore) RecordRetirementIntent(
+	generation uint64, cursor GenerationMigrationRetirementCursor, ordinal uint64,
+) error {
+	m, err := s.Load()
+	if err != nil {
+		return err
+	}
+	if generation == 0 || m.RetirementIntentGeneration != 0 {
+		return fmt.Errorf("%w: retirement intent", ErrInvalidWrite)
+	}
+	m.RetirementIntentGeneration = generation
+	m.RetirementIntentCursor = cursor
+	m.RetirementIntentOrdinal = ordinal
+	return s.Advance(m)
+}
+
+// AdoptRetirementIntent moves the cursor to the recorded intent once its root
+// is durable.
+func (s *GenerationMigrationManifestStore) AdoptRetirementIntent() error {
+	m, err := s.Load()
+	if err != nil {
+		return err
+	}
+	if m.RetirementIntentGeneration == 0 {
+		return fmt.Errorf("%w: no retirement intent", ErrInvalidWrite)
+	}
+	m.RetirementCursor, m.RetirementOrdinal = m.RetirementIntentCursor, m.RetirementIntentOrdinal
+	clearRetirementIntent(&m)
+	return s.Advance(m)
+}
+
+func clearRetirementIntent(m *GenerationMigrationManifest) {
+	m.RetirementIntentGeneration = 0
+	m.RetirementIntentCursor = GenerationMigrationRetirementCursor{}
+	m.RetirementIntentOrdinal = 0
+}
+
+// ResolveRetirementIntent settles an intent left by a crash or by a failed
+// publication against the selected root, before anything can allocate. freed
+// reports whether an extent lies inside the selected root's free or fenced
+// set. The batch landed when the root is at or past the intent's generation
+// and its free set holds every extent of the batch: the intent is adopted. It
+// never landed when the root is older and holds none of them: the intent is
+// discarded and the batch is retired again. Any other combination means the
+// root and the manifest disagree, and resolution fails instead of guessing.
+func (s *GenerationMigrationManifestStore) ResolveRetirementIntent(
+	rootGeneration uint64, scratch []byte, freed func(FreeExtent) bool,
+) error {
+	m, err := s.Load()
+	if err != nil || m.RetirementIntentGeneration == 0 {
+		return err
+	}
+	if freed == nil {
+		return fmt.Errorf("%w: retirement intent resolver", ErrInvalidWrite)
+	}
+	want := m.RetirementIntentOrdinal - m.RetirementOrdinal
+	batch, cursor, err := AppendGenerationMigrationRetirementBatch(
+		make([]FreeExtent, 0, min(want, 1<<16)), s.file, m, m.RetirementCursor, int(want), scratch,
+	)
+	if err != nil {
+		return err
+	}
+	if uint64(len(batch)) != want || cursor != m.RetirementIntentCursor {
+		return fmt.Errorf("%w: retirement intent does not match the list", ErrGenerationMigrationManifestCorrupt)
+	}
+	contained := 0
+	for _, extent := range batch {
+		if freed(extent) {
+			contained++
+		}
+	}
+	landed := rootGeneration >= m.RetirementIntentGeneration
+	switch {
+	case landed && contained == len(batch):
+		m.RetirementCursor, m.RetirementOrdinal = m.RetirementIntentCursor, m.RetirementIntentOrdinal
+	case !landed && contained == 0:
+	default:
+		return fmt.Errorf(
+			"%w: retirement intent at generation %d against root %d with %d of %d extents free",
+			ErrGenerationMigrationManifestCorrupt, m.RetirementIntentGeneration,
+			rootGeneration, contained, len(batch),
+		)
+	}
+	clearRetirementIntent(&m)
+	return s.Advance(m)
+}

@@ -36,6 +36,23 @@ Every CLI command ends with `result ok` (exit 0) or `result fail findings=<n>`
 (exit 1). Always close writers before copying inputs (`Verify` does not take
 the writer lock).
 
+## Space accounting
+
+File `verify` walks every page the selected root reaches, overflow chains
+included, and replays the durable free set (fenced extents included). It then
+checks that every byte between the fixed layout prefix and the root's file
+end is reachable, free, a page of the free log, or owned by an online
+compaction the root still names: its manifest slots and either all of its
+staging extents (target not installed) or its retirement list's extents and
+the entries not yet retired (target installed). Allocation never rounds past
+what a page reference or free extent records, so the check is exact.
+
+| Finding kind | Meaning |
+| --- | --- |
+| `leak` | A byte range nothing accounts for: space the store can neither reach nor reuse. The detail names the page header found at its start, if any. |
+| `migration` | The compaction manifest, its staging chain, or its retirement list named by the root does not authenticate. |
+| `overflow` | An overflow page fails to open or does not match the reference that reached it. |
+
 ## Exact-index check
 
 For a store with exact indexes, file `verify` also compares every physical
@@ -90,7 +107,18 @@ Limits:
 - **Cutover:** Always verify `<dst>`, test-open with the exact build, and keep
   the original until application checks pass.
 - **`CompactOnline`:** Explicit, single-flight Go API; continuous writes can
-  cause retryable conflicts or starvation.
+  cause retryable conflicts or starvation. After the install it retires the
+  old generation from a list written before the install, in batches the
+  pending retired-extent table (`MaxRetiredExtents`) can take. A crash at any
+  point leaves a store that opens; the next `CompactOnline` finishes the
+  retirement, and ordinary writes in between are safe, because retirement
+  never reads the space it has already freed. If readers pin retired extents
+  so long that the table cannot drain, `CompactOnline` returns
+  `ErrRetiredExtentCapacity` and a later call resumes. A failed retirement
+  publication leaves the collection refusing writes until it is reopened.
+  A compaction whose new generation was never installed is abandoned the same
+  way: in one root when its staging space fits the table, otherwise through a
+  list of that space freed in batches.
 
 ## Source map
 

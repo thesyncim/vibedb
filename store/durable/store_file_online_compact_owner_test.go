@@ -58,7 +58,10 @@ func TestOnlineCompactionPublicationHelpersRejectCheckpointGroupOwner(t *testing
 	if _, _, err := collection.growOnlineMigrationStaging(nil, 4096, 1); !errors.Is(err, ErrCheckpointGroupOwned) {
 		t.Fatalf("growth owner fence = %v", err)
 	}
-	if err := collection.retireOnlineMigrationMetadata(nil); !errors.Is(err, ErrCheckpointGroupOwned) {
+	if _, _, err := collection.stepOnlineMigrationRetirement(); !errors.Is(err, ErrCheckpointGroupOwned) {
 		t.Fatalf("retirement owner fence = %v", err)
+	}
+	if err := collection.abandonOnlineMigration(); !errors.Is(err, ErrCheckpointGroupOwned) {
+		t.Fatalf("abandon owner fence = %v", err)
 	}
 }
