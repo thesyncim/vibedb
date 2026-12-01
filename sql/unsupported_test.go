@@ -12,7 +12,7 @@ func TestLeadingFeatureRefusalsAreTypedAndPositioned(t *testing.T) {
 		src  string
 		want string
 	}{
-		{"copy", "COPY docs TO STDOUT", "COPY is not supported"},
+		{"copy", "COPY docs TO STDOUT", "database/sql has no copy channel"},
 		{"lock", "LOCK TABLE docs IN ACCESS EXCLUSIVE MODE", "there is no SQL lock manager"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

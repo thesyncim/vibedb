@@ -1117,26 +1117,6 @@ func TestUnsupportedSQLTaxonomyMatchesDatabaseSQL(t *testing.T) {
 		t.Run(tc.ID, func(t *testing.T) {
 			text := tc.Statement
 			reason := tc.ReasonContains
-			if tc.ID == "copy" {
-				// COPY ... FROM STDIN and COPY ... TO STDOUT are supported in pgwire;
-				// file-path COPY remains refused with 0A000.
-				expectError(t, c.query(`COPY docs TO '/tmp/out'`), sqlstateFeatureNotSupported)
-				return
-			}
-			if tc.ID == "listen" {
-				// LISTEN / UNLISTEN / NOTIFY are supported at the pgwire protocol layer.
-				execSimpleExpectTag(t, c, text, "LISTEN")
-				return
-			}
-			if tc.ID == "cte" {
-				// Ordinary and bounded recursive CTE execution are supported.
-				// Keep this cross-adapter taxonomy case on a valid standard
-				// recursive SEARCH clause that has no physical lowering yet.
-				text = `WITH RECURSIVE x(id) AS (` +
-					`SELECT id FROM docs UNION ALL SELECT id FROM x` +
-					`) SEARCH DEPTH FIRST BY id SET ord SELECT id FROM x`
-				reason = "SEARCH"
-			}
 			statement, prepareErr := db.Prepare(text)
 			if statement != nil {
 				_ = statement.Close()

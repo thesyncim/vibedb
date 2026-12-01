@@ -41,7 +41,7 @@ func NewFeatureNotSupportedError(
 // opinion about the feature boundary.
 var unsupportedStatements = map[string]string{
 	"REPLACE": "REPLACE is not supported; INSERT into an existing key is refused, and deliberate overwrites use UPDATE",
-	"COPY":    "COPY is not supported: the wire endpoint does not implement the copy subprotocol",
+	"COPY":    "COPY is not a SQL statement here: database/sql has no copy channel; the PostgreSQL wire endpoint implements COPY FROM STDIN and COPY TO STDOUT",
 
 	"COMMENT": "catalog comments are not stored by the bounded SQL catalog",
 	"VACUUM":  "storage maintenance is the owning application's, not a client's",
@@ -56,9 +56,9 @@ var unsupportedStatements = map[string]string{
 	"FETCH":   "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals",
 	"MOVE":    "SQL cursors are not supported: use the adapter's streaming rows or pgwire portals",
 
-	"LISTEN":   "asynchronous notification is not supported",
-	"NOTIFY":   "asynchronous notification is not supported",
-	"UNLISTEN": "asynchronous notification is not supported",
+	"LISTEN":   "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel",
+	"NOTIFY":   "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel",
+	"UNLISTEN": "asynchronous notification is a PostgreSQL wire-protocol feature: database/sql has no notification channel",
 
 	"LOCK": "there is no SQL lock manager: immutable readers never block writers",
 	"CALL": "there are no stored procedures",
