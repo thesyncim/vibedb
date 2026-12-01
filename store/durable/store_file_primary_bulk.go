@@ -245,6 +245,18 @@ func CreateFromPrimary(
 	)
 }
 
+// Test seams for offline-verification tests that need an exact index which
+// disagrees with its rows. Both are nil/false in production.
+var (
+	// primaryBulkTestExactInput replaces the rows and placements the exact
+	// index build sees; the primary graph is still built from the real rows.
+	primaryBulkTestExactInput func(
+		[]storeio.PrimaryGraphRecord, []storeio.PrimaryGraphPlacement,
+	) ([]storeio.PrimaryGraphRecord, []storeio.PrimaryGraphPlacement)
+	// primaryBulkTestSkipUnique admits duplicate unique terms.
+	primaryBulkTestSkipUnique bool
+)
+
 func createFromPrimaryGraphRecords(
 	records []storeio.PrimaryGraphRecord,
 	source any,
@@ -260,8 +272,10 @@ func createFromPrimaryGraphRecords(
 	); err != nil {
 		return 0, err
 	}
-	if err := validatePrimaryBulkUnique(records, normalized); err != nil {
-		return 0, err
+	if !primaryBulkTestSkipUnique {
+		if err := validatePrimaryBulkUnique(records, normalized); err != nil {
+			return 0, err
+		}
 	}
 	storeID := primaryBulkStoreID(records, normalized)
 	placed := len(normalized.indexes) != 0
@@ -375,8 +389,14 @@ func createFromPrimaryGraphRecords(
 		_ = committer.Close()
 		return 0, err
 	}
+	exactRecords, exactPlacements := records, placements
+	if primaryBulkTestExactInput != nil {
+		exactRecords, exactPlacements = primaryBulkTestExactInput(
+			records, placements,
+		)
+	}
 	exactIndexRoot, err := buildPrimaryExactIndexes(
-		tx, records, placements, normalized.indexes,
+		tx, exactRecords, exactPlacements, normalized.indexes,
 		uint32(normalized.PageSize), uint32(normalized.MaxPageSize),
 	)
 	runtime.KeepAlive(source)

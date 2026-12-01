@@ -154,6 +154,12 @@ func TestVerifyIndexedPrimaryStoreVerifiesClean(t *testing.T) {
 		t.Fatalf("indexed primary store reported %d findings: %+v",
 			len(report.Findings), report.Findings)
 	}
+	// Two aliases of one path vector are one physical index.
+	if report.IndexCheck != "checked" ||
+		report.IndexRowTerms != 4000 || report.IndexPostings != 4000 {
+		t.Fatalf("index cross-check: %q row terms=%d postings=%d",
+			report.IndexCheck, report.IndexRowTerms, report.IndexPostings)
+	}
 	if report.PageCounts["primary-exact-root"] != 1 ||
 		report.PageCounts["primary-exact-leaf"] == 0 {
 		t.Fatalf("verify did not walk the exact-index subtree: %+v",

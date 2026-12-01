@@ -190,6 +190,14 @@ func verifyIndexedSplitCrashImage(
 		t.Fatal(err)
 	}
 	defer file.Close()
+	// The image as written, before Open replays or folds anything: its
+	// selected root must already pair an index with exactly its rows.
+	if report, verifyErr := Verify(file); verifyErr != nil {
+		t.Fatalf("%s: verify crash image: %v", label, verifyErr)
+	} else if !report.OK() || report.IndexCheck != "checked" {
+		t.Fatalf("%s: crash image index check %q findings: %+v",
+			label, report.IndexCheck, report.Findings)
+	}
 	collection, err := Open(file, options)
 	if err != nil {
 		return "fail-closed"

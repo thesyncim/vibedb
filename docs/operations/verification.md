@@ -10,7 +10,7 @@ embedded store files only, not RF3 node logs or Raft state.
 
 | Command / API | Input | Purpose |
 | --- | --- | --- |
-| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph check (file) or primary/journal/`txn.vtm` pairing check (dir) |
+| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph and exact-index posting check (file) or primary/journal/`txn.vtm` pairing check (dir) |
 | `vibedb-verify salvage <src> <dst>` | Damaged store file (read-only) | Rebuilds a fresh file from surviving self-describing primary leaves |
 | `vibedb-verify repack <src> <dst>` | Cleanly closed store copy | Reclaims churn space and restores lexical locality (preserves schema, exact indexes, opaque & overflow values) |
 | `(*durable.Collection).CompactOnline` | Open collection | Single-flight live compaction into same-file staging while reads continue |
@@ -35,6 +35,41 @@ GOEXPERIMENT=simd go build -o ./bin/vibedb-verify ./cmd/vibedb-verify
 Every CLI command ends with `result ok` (exit 0) or `result fail findings=<n>`
 (exit 1). Always close writers before copying inputs (`Verify` does not take
 the writer lock).
+
+## Exact-index check
+
+For a store with exact indexes, file `verify` also compares every physical
+index with the primary rows at the selected root. For each row it computes
+the term with the same code the writer uses (reading overflow values in
+full). It then checks that the index has a posting for exactly that term at
+the row's posting slot, and no other postings. The comparison uses logical
+postings (term, bucket, slot), not encoded leaf bytes. Two files with
+different leaf cuts but the same postings verify the same.
+
+| Finding kind | Meaning |
+| --- | --- |
+| `index-posting-missing` | A row has a term but no posting. Lookups by that term miss the row. |
+| `index-posting-stale` | A posting names a live row whose document has a different term, or no term. |
+| `index-posting-dead-slot` | A posting names a slot that holds no row. Open refuses such a file. |
+| `index-unique-duplicate` | Two live rows have the same non-NULL term in a `UNIQUE` index. |
+| `index-findings-truncated`, `index-buckets-divergent`, `index-digest-mismatch` | Summaries when one index has more per-posting findings than the report lists. |
+
+The summary line `index check=... row_terms=<n> postings=<n>` reports whether
+the check ran and how many it compared. On a clean file the two counts are
+equal. The check is skipped, with the reason printed, when the primary graph
+itself has findings.
+
+Limits:
+
+- It proves the index matches the rows that are present. A row lost from the
+  primary graph together with its posting cannot be detected.
+- Full-text (tin) indexes and skip indexes are not checked.
+- Each index lists at most 32 per-posting findings. Postings are named for at
+  most 64 mismatched primary buckets per index.
+- Cost: one extra decode of every row (including its overflow chain) per
+  index, plus one pass over every index leaf. Memory grows with the number of
+  primary leaves, not postings. Only mismatched buckets are read a second
+  time.
 
 ## Important caveats
 

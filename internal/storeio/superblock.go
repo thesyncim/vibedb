@@ -101,6 +101,19 @@ func validateRecoveredPageCatalog(
 	return err == nil, err
 }
 
+// OpenStatePageCatalog reads, authenticates, and parses the canonical page
+// catalog a selected state root names, under that root's own bounds. It is
+// read-only; offline verification uses it to recover the persisted index
+// definitions without opening the collection.
+func OpenStatePageCatalog(
+	file *os.File,
+	root StateRoot,
+	fileEnd uint64,
+	scratch []byte,
+) (*CanonicalPageCatalog, error) {
+	return openRecoveredPageCatalog(file, root, fileEnd, scratch)
+}
+
 func openRecoveredPageCatalog(
 	file *os.File,
 	root StateRoot,
