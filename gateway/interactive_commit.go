@@ -244,6 +244,15 @@ func (c *InteractiveCommitter) commitOnce(
 		return false, err
 	}
 	digest := interactiveCommitRequestDigest(targets)
+	// The request's stream slot is taken before its Create, so a COMMIT that
+	// waits out its deadline for one was never admitted (40001), instead of
+	// being admitted and then left unknown (40003).
+	held, releaseStream, err := holdDurableRequestStream(ctx)
+	if err != nil {
+		return false, interactiveNotAdmitted(err)
+	}
+	defer releaseStream()
+	ctx = held
 	lane, err := c.acquireUnpinned(ctx)
 	if err != nil {
 		return false, err

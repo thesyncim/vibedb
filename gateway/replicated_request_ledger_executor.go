@@ -25,7 +25,29 @@ var durableRequestStreamSlots = make(
 	chan struct{}, durableRequestStreamBudgetBytes/durableRequestStreamSlotBytes,
 )
 
+// durableRequestStreamHeld marks a context whose caller already holds one
+// stream slot for the request it drives; acquiring under it takes nothing.
+type durableRequestStreamHeld struct{}
+
+// holdDurableRequestStream takes a stream slot before a request is admitted
+// and returns a context under which the request's execution uses that slot.
+// Waiting for a slot before Create keeps overload a definite non-admission;
+// waiting after it turned an admitted request into an unknown outcome.
+func holdDurableRequestStream(ctx context.Context) (context.Context, func(), error) {
+	if ctx.Value(durableRequestStreamHeld{}) != nil {
+		return ctx, func() {}, nil
+	}
+	release, err := acquireDurableRequestStream(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return context.WithValue(ctx, durableRequestStreamHeld{}, struct{}{}), release, nil
+}
+
 func acquireDurableRequestStream(ctx context.Context) (func(), error) {
+	if ctx.Value(durableRequestStreamHeld{}) != nil {
+		return func() {}, nil
+	}
 	select {
 	case durableRequestStreamSlots <- struct{}{}:
 		return func() { <-durableRequestStreamSlots }, nil

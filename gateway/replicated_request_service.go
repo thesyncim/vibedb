@@ -188,18 +188,30 @@ func (service *DurableRequestService) Execute(
 	ctx context.Context,
 	request DurableRequest,
 ) (DurableRequestOutcome, error) {
-	begin, err := service.Begin(ctx, request)
+	if service == nil || ctx == nil {
+		return DurableRequestOutcome{}, ErrDurableRequest
+	}
+	// The stream slot is taken before Create: a request admitted and then
+	// left waiting for a slot past its deadline would be an unknown outcome.
+	held, release, err := holdDurableRequestStream(ctx)
 	if err != nil {
+		return DurableRequestOutcome{}, errors.Join(err, errDurableRequestNotProposed)
+	}
+	begin, err := service.Begin(held, request)
+	if err != nil {
+		release()
 		return DurableRequestOutcome{}, err
 	}
 	if !begin.ProgramMatches {
+		release()
 		outcome, found, replayErr := service.Replay(ctx, request.Key)
 		if !found && replayErr == nil {
 			replayErr = ErrDurableRequestConflict
 		}
 		return outcome, replayErr
 	}
-	return service.ExecuteBegun(ctx, request, begin)
+	defer release()
+	return service.ExecuteBegun(held, request, begin)
 }
 
 // Begin performs the sole issuer-sequence linearization and Create admission.
