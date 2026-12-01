@@ -242,6 +242,16 @@ func writePrometheusReadServingMetrics(buf *bytes.Buffer, m gateway.ReplicatedRe
 	buf.WriteString("# TYPE vibedb_gateway_follower_reads_total counter\n")
 	fmt.Fprintf(buf, "vibedb_gateway_follower_reads_total{served=\"follower\"} %d\n", m.FollowerServedFollower)
 	fmt.Fprintf(buf, "vibedb_gateway_follower_reads_total{served=\"leader\"} %d\n", m.FollowerServedLeader)
+
+	buf.WriteString("# HELP vibedb_gateway_replica_probe_hedges_total Replica-selection probes hedged because the first candidate had not answered within its hedge delay.\n")
+	buf.WriteString("# TYPE vibedb_gateway_replica_probe_hedges_total counter\n")
+	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedges_total{policy=\"stale\"} %d\n", m.StaleProbeHedges)
+	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedges_total{policy=\"follower\"} %d\n", m.FollowerProbeHedges)
+
+	buf.WriteString("# HELP vibedb_gateway_replica_probe_hedge_wins_total Hedged replica-selection probes that answered first.\n")
+	buf.WriteString("# TYPE vibedb_gateway_replica_probe_hedge_wins_total counter\n")
+	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"stale\"} %d\n", m.StaleProbeHedgeWins)
+	fmt.Fprintf(buf, "vibedb_gateway_replica_probe_hedge_wins_total{policy=\"follower\"} %d\n", m.FollowerProbeHedgeWins)
 }
 
 func writePrometheusDistributedMetrics(buf *bytes.Buffer, agg gateway.DistributedMetricsAggregate) {

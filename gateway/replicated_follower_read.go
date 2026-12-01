@@ -70,7 +70,11 @@ func (executor *ReplicatedExecutor) queryTwoLegSQLDirect(
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, cells, served, legErr := executor.queryFollowerLeg(ctx, route, req, floor, deadline, directTarget)
+	class := replicaReadFollower
+	if staleDemand {
+		class = replicaReadStale
+	}
+	resp, cells, served, legErr := executor.queryFollowerLeg(ctx, route, req, floor, deadline, directTarget, class)
 	if served {
 		if legErr == nil {
 			executor.observeTwoLegServed(staleDemand, true)
@@ -194,7 +198,7 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 // floor, which a term change cannot invalidate.
 func (executor *ReplicatedExecutor) queryFollowerLeg(
 	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
-	floor uint64, deadline time.Duration, directTarget *shardservice.DirectSQLTarget,
+	floor uint64, deadline time.Duration, directTarget *shardservice.DirectSQLTarget, class replicaReadClass,
 ) (_ *shardservice.ShardResponse, _ []query.Cell, served bool, _ error) {
 	budget := executor.attemptTimeout
 	if parent, ok := ctx.Deadline(); ok {
@@ -224,7 +228,7 @@ func (executor *ReplicatedExecutor) queryFollowerLeg(
 	if size > shardservice.MaxReplicatedSQLRequestBytes {
 		return nil, nil, true, ErrResultLimit
 	}
-	endpoint, state, err := executor.discoverFollowerOrReplica(legCtx, route, 0, serviceauthz.CapabilityDataRead, nil)
+	endpoint, state, err := executor.discoverFollowerOrReplica(legCtx, route, 0, serviceauthz.CapabilityDataRead, nil, class)
 	if err != nil || state.LeaderID == state.Fence.MemberID {
 		return nil, nil, false, err
 	}

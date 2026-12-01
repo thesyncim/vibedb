@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
+	"time"
 	"sync"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -228,7 +229,7 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 		)
 		targetedFollower := false
 		if req.ReadPolicy == shardservice.ReadStale && !fallbackToLeader {
-			endpoint, state, err = executor.discoverFollowerOrReplica(ctx, route, attempt, serviceauthz.CapabilityDataRead, skippedFollowers[:skippedCount])
+			endpoint, state, err = executor.discoverFollowerOrReplica(ctx, route, attempt, serviceauthz.CapabilityDataRead, skippedFollowers[:skippedCount], replicaReadStale)
 			targetedFollower = err == nil && state.LeaderID != state.Fence.MemberID
 		} else {
 			endpoint, state, err = executor.discoverLeader(ctx, route, preferred, serviceauthz.CapabilityDataRead)
@@ -363,33 +364,60 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 	return nil, nil, errors.Join(ErrReplicatedLeader, joined)
 }
 
-// discoverFollowerOrReplica probes replicas in route for a closed-timestamp
-// ReadStale query, preferring a follower replica to offload the leader while
-// falling back to any live replica (including the leader) if no follower answers.
+// discoverFollowerOrReplica probes replicas in route for a replica read,
+// preferring a follower replica to offload the leader while falling back to
+// any live replica (including the leader) if no follower answers. Candidates
+// are probed in health order and a slow probe is hedged by the next
+// candidate (see replicated_replica_hedge.go); class only labels the hedge
+// counters.
 func (executor *ReplicatedExecutor) discoverFollowerOrReplica(
 	ctx context.Context,
 	route ReplicatedRoute,
 	attempt int,
 	capability serviceauthz.Capability,
 	skipFollowers []uint64,
+	class replicaReadClass,
 ) (ReplicatedEndpoint, shardservice.ReplicatedMemberState, error) {
-	if len(route.Replicas) == 0 {
+	if len(route.Replicas) == 0 || len(route.Replicas) > AbsoluteMaxReplicatedRouteMembers {
 		return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, ErrReplicatedRoute
 	}
 	var (
 		leaderEndpoint ReplicatedEndpoint
 		leaderState    shardservice.ReplicatedMemberState
+		leaderKey      uint64
 		haveLeader     bool
 		joined         error
+		order          [AbsoluteMaxReplicatedRouteMembers]uint8
+		keys           [AbsoluteMaxReplicatedRouteMembers]uint64
 	)
-	n := len(route.Replicas)
-	start := attempt % n
-	for i := 0; i < n; i++ {
-		candidate := route.Replicas[(start+i)%n]
-		if slices.Contains(skipFollowers, candidate.Member) {
-			continue
+	count := executor.replicaProbeOrder(route, attempt, skipFollowers, &order, &keys)
+	for next := 0; next < count; {
+		primary, primaryKey := order[next], keys[next]
+		next++
+		var hedge *ReplicatedEndpoint
+		var hedgeKey uint64
+		if next < count {
+			hedge, hedgeKey = &route.Replicas[order[next]], keys[next]
 		}
-		resp, observed, err := executor.probeReplicated(ctx, route, candidate, capability)
+		// Once the leader has answered, a follower probed alone is waited
+		// for no longer than a hedge delay of the slower of the two: the
+		// leader's answer is the hedge already in hand.
+		var settle time.Duration
+		if haveLeader {
+			primaryEWMA, _ := executor.replicaHealth.health(primaryKey)
+			leaderEWMA, _ := executor.replicaHealth.health(leaderKey)
+			settle = replicaHedgeDelay(max(primaryEWMA, leaderEWMA))
+		}
+		result, hedged := executor.probeHedged(ctx, route, capability, class,
+			route.Replicas[primary], primaryKey, hedge, hedgeKey, settle)
+		answeredKey := primaryKey
+		if hedged && result.err == nil && result.observed.Member == hedge.Member {
+			answeredKey = hedgeKey
+		}
+		if hedged {
+			next++
+		}
+		resp, observed, err := result.response, result.observed, result.err
 		if err != nil {
 			joined = errors.Join(joined, err)
 			continue
@@ -409,7 +437,7 @@ func (executor *ReplicatedExecutor) discoverFollowerOrReplica(
 			return observed, resp.State, nil
 		}
 		if !haveLeader {
-			leaderEndpoint, leaderState, haveLeader = observed, resp.State, true
+			leaderEndpoint, leaderState, leaderKey, haveLeader = observed, resp.State, answeredKey, true
 		}
 	}
 	if haveLeader {

@@ -36,8 +36,11 @@ import (
 const staleReadProcessEnvironment = "VIBEDB_STALE_READ_RF3_PROCESS_E2E"
 
 const (
-	staleReadTable     = "stale_probe"
-	staleReadStaleness = 2 * time.Second
+	staleReadTable = "stale_probe"
+	// The minimum servable bound: right after the leader's node freezes,
+	// the remaining replicas' closed timestamp falls behind the cut within
+	// it, so stale reads must also take the leader-barrier fallback.
+	staleReadStaleness = gateway.MinReadStaleness
 	// staleReadFreshness is the documented ReadStale bound: a read is at
 	// least as fresh as its cut, within staleness plus the maximum offset.
 	staleReadFreshness = staleReadStaleness + hlc.DefaultMaxOffset
@@ -45,6 +48,15 @@ const (
 	staleReadWriters   = 3
 	staleReadRYWWriter = 3
 	staleReadIDBase    = 1_000_000
+	// staleReadLongStaleness is the frozen-phase reader's bound: far above
+	// any freeze, so its cut stays closed on the remaining replicas.
+	staleReadLongStaleness = 30 * time.Second
+	// staleReadReplicaCeiling bounds a read that needs no leader while one
+	// node is frozen. In eleven hedged runs on a loaded Linux VM such reads
+	// took at most 473 ms during a freeze, except one 1.26 s outlier. The
+	// probe attempt timeout a frozen member used to cost every read is 5 s,
+	// so the bound still fails any read that waits on the frozen member.
+	staleReadReplicaCeiling = 2 * time.Second
 )
 
 // TestStaleReadRF3ProcessQualification drives bounded-staleness and
@@ -154,8 +166,11 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 	// no outcome stays unknown; a failing test cancels both.
 	ackCtx, cancelAck := context.WithCancel(ctx)
 	defer cancelAck()
-	h := &staleReadHarness{t: t, address: pgListens[frontend], metrics: metricsListens[frontend], ackCtx: ackCtx}
+	h := &staleReadHarness{t: t, ackCtx: ackCtx}
+	h.frontend.Store(&staleReadFrontend{index: frontend, address: pgListens[frontend], metrics: metricsListens[frontend]})
 	baseline := h.scrape(ctx)
+	// carried holds the serving counters of a frontend the sessions left.
+	var carried gateway.ReplicatedReadServingSnapshot
 
 	runCtx, stopRun := context.WithCancel(ctx)
 	var workers sync.WaitGroup
@@ -176,7 +191,7 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		h.staleRead(runCtx)
+		h.staleRead(runCtx, staleReadStaleness, false)
 	}()
 
 	// Phase 1: concurrent writers. Follower-policy reads observe their own
@@ -188,6 +203,7 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 		return ryw >= 20 && stale >= 20 && served > 0, fmt.Sprintf("ryw=%d stale=%d follower_served=%d", ryw, stale, served)
 	})
 	warm := h.scrape(ctx)
+	warmFollowerServed := warm.FollowerServedFollower - baseline.FollowerServedFollower
 
 	// Phase 2: writes quiesce. Stale reads are eventually served by a
 	// follower at its closed timestamp, and soon return every acknowledged
@@ -211,7 +227,36 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 		return acks >= 10, fmt.Sprintf("acks=%d", acks)
 	})
 	if current := staleReadGroupLeader(t, ctx, cluster, staleReadTable, -1); current != leader {
-		t.Fatalf("group leader moved from node %d to node %d before the freeze", leader+1, current+1)
+		// Leadership can move under load (observed once in seven runs, in
+		// a fault-free phase). Freeze wherever it is now.
+		t.Logf("stale read RF3: group leader moved from node %d to node %d before the freeze", leader+1, current+1)
+		leader = current
+	}
+	sessionsMoved := false
+	if leader == frontend {
+		// The sessions' node now leads: move every session to another node
+		// first. The old node's counters are carried once every session has
+		// reopened elsewhere, so no read on it is lost.
+		old := h.frontend.Load()
+		frontend = (leader + 1) % len(pgListens)
+		next := &staleReadFrontend{index: frontend, address: pgListens[frontend], metrics: metricsListens[frontend]}
+		h.frontend.Store(next)
+		const sessions = staleReadWriters + 1
+		h.await(ctx, 60*time.Second, "sessions reopened on the new node", func(gateway.ReplicatedReadServingSnapshot) (bool, string) {
+			joined := next.joined.Load()
+			return joined >= sessions, fmt.Sprintf("joined=%d of %d", joined, sessions)
+		})
+		oldServed, err := staleReadScrape(ctx, old.metrics)
+		if err != nil {
+			t.Fatalf("scrape the node the sessions left: %v", err)
+		}
+		carried = staleReadAddServed(carried, staleReadSubServed(oldServed, baseline))
+		baseline = h.scrape(ctx)
+		sessionsMoved = true
+		t.Logf("stale read RF3: sessions moved to node %d", frontend+1)
+		if again := staleReadGroupLeader(t, ctx, cluster, staleReadTable, -1); again != leader {
+			t.Fatalf("group leader moved again, from node %d to node %d", leader+1, again+1)
+		}
 	}
 	victim := children[leader]
 	if err := fusedSignalExact(victim, syscall.SIGSTOP); err != nil {
@@ -233,18 +278,65 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 	frozenAt := time.Now()
 	beforeFreeze := h.scrape(ctx)
 	h.setPhase(staleReadPhaseFrozen)
+	// Time the remaining replicas take to agree on a new leader, to tell a
+	// read that waited for the election from one that waited on a probe.
+	var newLeaderAfter atomic.Int64
+	electionCtx, stopElection := context.WithCancel(ctx)
+	electionDone := make(chan struct{})
+	go func() {
+		defer close(electionDone)
+		if _, err := staleReadGroupLeaderWithin(electionCtx, cluster, staleReadTable, leader, 2*time.Minute); err == nil {
+			newLeaderAfter.Store(int64(time.Since(frozenAt)))
+		}
+	}()
+	defer func() {
+		stopElection()
+		<-electionDone
+	}()
+	longCtx, stopLong := context.WithCancel(runCtx)
+	longDone := make(chan struct{})
+	go func() {
+		defer close(longDone)
+		h.staleRead(longCtx, staleReadLongStaleness, true)
+	}()
+	stopLongReader := func() {
+		stopLong()
+		<-longDone
+	}
+	defer stopLongReader()
 	h.await(ctx, 120*time.Second, "stale reads while the leader's node is frozen", func(m gateway.ReplicatedReadServingSnapshot) (bool, string) {
 		closed := m.StaleFollowerClosed - beforeFreeze.StaleFollowerClosed
 		postWindow := h.lastStaleSend.Load() > frozenAt.Add(staleReadFreshness+time.Second).UnixNano() &&
 			h.postWindowOK.Load()
 		acks := h.stats[staleReadPhaseFrozen].writeAcks.Load()
-		return closed > 0 && postWindow && acks > 0,
-			fmt.Sprintf("follower_closed=%d post_window_read=%t write_acks=%d", closed, postWindow, acks)
+		// At the minimum staleness the cut passes the frozen leader's last
+		// closed timestamp before a new leader emits, so some stale read
+		// must take the leader-barrier fallback.
+		fallback := m.StaleLeaderFallback - beforeFreeze.StaleLeaderFallback
+		long := h.stats[staleReadPhaseFrozen].longOK.Load()
+		return closed > 0 && postWindow && acks > 0 && fallback > 0 && long >= 50,
+			fmt.Sprintf("follower_closed=%d post_window_read=%t write_acks=%d leader_fallback=%d long_reads=%d",
+				closed, postWindow, acks, fallback, long)
 	})
 	if err := staleReadRequireState(victim, 'T'); err != nil {
 		t.Fatalf("frozen node: %v", err)
 	}
+	stopLongReader()
 	frozen := h.scrape(ctx)
+	// The long reader's cut stays closed on the remaining replicas, so its
+	// reads need no leader: replica selection alone decides their latency,
+	// and it must never wait on the frozen member. Reads that need the
+	// leader (the 700 ms reader's fallback, follower-policy barriers) may
+	// wait out the election and are reported, not bounded.
+	frozenStats := &h.stats[staleReadPhaseFrozen]
+	if frozenStats.longSlow.Load() != 0 || frozenStats.longOK.Load() < 50 {
+		h.mu.Lock()
+		trace := strings.Join(h.trace, "\n")
+		h.mu.Unlock()
+		t.Fatalf("frozen-node replica reads: long-staleness ok=%d slower than %s=%d (max %s); frozen at %s, new leader %s later; reads of 50 ms or more:\n%s",
+			frozenStats.longOK.Load(), staleReadReplicaCeiling, frozenStats.longSlow.Load(), frozenStats.maxLong(),
+			frozenAt.Format("15:04:05.000"), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond), trace)
+	}
 
 	// Phase 4: thaw. Follower-policy reads again read their own writes,
 	// served by a follower, and stale reads are again served at a closed
@@ -288,9 +380,9 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 		staleOK += h.stats[phase].staleOK.Load()
 		rywOK += h.stats[phase].rywOK.Load()
 	}
-	staleServed := end.StaleFollowerClosed + end.StaleLeaderClosed + end.StaleLeaderFallback -
-		baseline.StaleFollowerClosed - baseline.StaleLeaderClosed - baseline.StaleLeaderFallback
-	followerServed := end.FollowerServedFollower + end.FollowerServedLeader - baseline.FollowerServedFollower - baseline.FollowerServedLeader
+	served := staleReadAddServed(carried, staleReadSubServed(end, baseline))
+	staleServed := served.StaleFollowerClosed + served.StaleLeaderClosed + served.StaleLeaderFallback
+	followerServed := served.FollowerServedFollower + served.FollowerServedLeader
 	if staleServed < staleOK || followerServed < rywOK {
 		t.Fatalf("serving counters stale=%d follower=%d below successful stale reads %d and follower reads %d",
 			staleServed, followerServed, staleOK, rywOK)
@@ -303,17 +395,22 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 	t.Logf("stale read RF3 process: shipped_binary=true physical_nodes=3 frozen_node_led_group=true staleness=%s "+
 		"oracle_violations=0 not_closed_surfaced=false "+
 		"warm_follower_served=%d warm_stale_ok=%d quiesce_follower_closed=%d quiesce_complete=true "+
-		"freeze_follower_closed=%d freeze_leader_closed=%d freeze_fallback=%d freeze_stale_ok=%d freeze_stale_errors=%d freeze_post_window_read=true freeze_write_acks=%d "+
+		"freeze_follower_closed=%d freeze_leader_closed=%d freeze_fallback=%d freeze_stale_ok=%d freeze_stale_errors=%d freeze_post_window_read=true freeze_fallback_exercised=true freeze_write_acks=%d "+
+		"freeze_long_reads=%d freeze_long_max=%s new_leader_after=%s sessions_moved=%t freeze_slow_reads=%d freeze_stale_hedges=%d freeze_stale_hedge_wins=%d freeze_follower_hedges=%d freeze_follower_hedge_wins=%d freeze_ryw_ok=%d "+
 		"thaw_follower_served=%d thaw_follower_closed=%d ryw_before=%d ryw_frozen=%d ryw_after=%d "+
 		"frozen_for=%s stale_max_warm=%s stale_max_frozen=%s stale_max_thawed=%s ryw_max_warm=%s ryw_max_frozen=%s ryw_max_thawed=%s "+
 		"error_codes=%s acked_rows=%d final_exact=true",
 		staleReadStaleness,
-		warm.FollowerServedFollower-baseline.FollowerServedFollower, h.stats[staleReadPhaseWarm].staleOK.Load(),
+		warmFollowerServed, h.stats[staleReadPhaseWarm].staleOK.Load(),
 		quiesceEnd.StaleFollowerClosed-quiesced.StaleFollowerClosed,
 		frozen.StaleFollowerClosed-beforeFreeze.StaleFollowerClosed, frozen.StaleLeaderClosed-beforeFreeze.StaleLeaderClosed,
 		frozen.StaleLeaderFallback-beforeFreeze.StaleLeaderFallback,
 		h.stats[staleReadPhaseFrozen].staleOK.Load(), h.stats[staleReadPhaseFrozen].staleErr.Load(),
 		h.stats[staleReadPhaseFrozen].writeAcks.Load(),
+		frozenStats.longOK.Load(), frozenStats.maxLong(), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond), sessionsMoved,
+		frozenStats.staleSlow.Load(), frozen.StaleProbeHedges-beforeFreeze.StaleProbeHedges, frozen.StaleProbeHedgeWins-beforeFreeze.StaleProbeHedgeWins,
+		frozen.FollowerProbeHedges-beforeFreeze.FollowerProbeHedges, frozen.FollowerProbeHedgeWins-beforeFreeze.FollowerProbeHedgeWins,
+		h.stats[staleReadPhaseFrozen].rywOK.Load(),
 		end.FollowerServedFollower-afterThaw.FollowerServedFollower, end.StaleFollowerClosed-afterThaw.StaleFollowerClosed,
 		h.stats[staleReadPhaseWarm].rywOK.Load(), h.stats[staleReadPhaseFrozen].rywOK.Load(), h.stats[staleReadPhaseThawed].rywOK.Load(),
 		frozenFor.Round(time.Millisecond),
@@ -321,7 +418,9 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 		h.stats[staleReadPhaseWarm].maxRYW(), h.stats[staleReadPhaseFrozen].maxRYW(), h.stats[staleReadPhaseThawed].maxRYW(),
 		h.errorCodes(), acked)
 	h.mu.Lock()
-	t.Logf("stale read RF3 frozen/thawed read trace:\n%s", strings.Join(h.trace, "\n"))
+	t.Logf("stale read RF3 reads of 50 ms or more, frozen at %s, new leader %s later, thawed %s later:\n%s",
+		frozenAt.Format("15:04:05.000"), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond),
+		frozenFor.Round(time.Millisecond), strings.Join(h.trace, "\n"))
 	h.mu.Unlock()
 }
 
@@ -339,10 +438,18 @@ type staleReadPhaseStats struct {
 	staleOK, staleErr, rywOK, rywErr, writeAcks, writeErr atomic.Uint64
 	// Worst observed latencies, in microseconds.
 	staleMaxMicros, rywMaxMicros atomic.Uint64
+	// Reads slower than staleReadReplicaCeiling.
+	staleSlow, rywSlow atomic.Uint64
+	// The long-staleness reader's successes, worst latency and slow reads.
+	longOK, longMaxMicros, longSlow atomic.Uint64
 }
 
 func (stats *staleReadPhaseStats) maxStale() time.Duration {
 	return time.Duration(stats.staleMaxMicros.Load()) * time.Microsecond
+}
+
+func (stats *staleReadPhaseStats) maxLong() time.Duration {
+	return time.Duration(stats.longMaxMicros.Load()) * time.Microsecond
 }
 
 func (stats *staleReadPhaseStats) maxRYW() time.Duration {
@@ -360,7 +467,8 @@ func staleReadObserveMax(target *atomic.Uint64, elapsed time.Duration) {
 }
 
 func (h *staleReadHarness) traceRead(kind string, phase int32, sent time.Time, elapsed time.Duration, outcome string) {
-	if phase != staleReadPhaseFrozen && phase != staleReadPhaseThawed {
+	// Only reads slow enough to explain a latency bound are kept.
+	if phase != staleReadPhaseFrozen && phase != staleReadPhaseThawed || elapsed < 50*time.Millisecond {
 		return
 	}
 	h.mu.Lock()
@@ -401,11 +509,19 @@ func (log *staleReadWriterLog) bounds(required, allowed time.Time) (int, int) {
 		sort.Search(len(log.invoked), func(i int) bool { return !log.invoked[i].Before(allowed) })
 }
 
+// staleReadFrontend is the node the test's sessions and scrapes use. It is
+// replaced as a whole when the group leader moves onto it before the freeze.
+type staleReadFrontend struct {
+	index            int
+	address, metrics string
+	// joined counts sessions opened on this frontend.
+	joined atomic.Int32
+}
+
 type staleReadHarness struct {
-	t       *testing.T
-	address string
-	metrics string
-	ackCtx  context.Context
+	t        *testing.T
+	frontend atomic.Pointer[staleReadFrontend]
+	ackCtx   context.Context
 
 	phase  atomic.Int32
 	stats  [staleReadPhaseCount]staleReadPhaseStats
@@ -480,7 +596,7 @@ func (h *staleReadHarness) await(ctx context.Context, timeout time.Duration, wha
 	last := ""
 	for {
 		h.failOnViolation()
-		metrics, err := staleReadScrape(ctx, h.metrics)
+		metrics, err := staleReadScrape(ctx, h.frontend.Load().metrics)
 		if err == nil {
 			var done bool
 			done, last = cond(metrics)
@@ -505,15 +621,15 @@ func (h *staleReadHarness) scrape(ctx context.Context) gateway.ReplicatedReadSer
 	h.t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		metrics, err := staleReadScrape(ctx, h.metrics)
+		metrics, err := staleReadScrape(ctx, h.frontend.Load().metrics)
 		if err == nil {
 			return metrics
 		}
 		if time.Now().After(deadline) {
-			h.t.Fatalf("scrape %s: %v", h.metrics, err)
+			h.t.Fatalf("scrape %s: %v", h.frontend.Load().metrics, err)
 		}
 		if err := fusedWaitRetry(ctx, 50*time.Millisecond); err != nil {
-			h.t.Fatalf("scrape %s: %v", h.metrics, err)
+			h.t.Fatalf("scrape %s: %v", h.frontend.Load().metrics, err)
 		}
 	}
 }
@@ -556,6 +672,7 @@ func (h *staleReadHarness) write(ctx context.Context, writer int) {
 		policy = "follower"
 	}
 	var connection net.Conn
+	var connected *staleReadFrontend
 	defer func() {
 		if connection != nil {
 			_ = connection.Close()
@@ -579,15 +696,21 @@ func (h *staleReadHarness) write(ctx context.Context, writer int) {
 		// The row is retried to an acknowledgement even past cancellation,
 		// bounded by the parent test context, so no outcome stays unknown.
 		for {
+			if front := h.frontend.Load(); connection != nil && front != connected {
+				_ = connection.Close()
+				connection = nil
+			}
 			if connection == nil {
 				var err error
-				if connection, err = staleReadOpenSession(h.ackCtx, h.address, policy); err != nil {
+				connected = h.frontend.Load()
+				if connection, err = staleReadOpenSession(h.ackCtx, connected.address, policy, 0); err != nil {
 					if fusedWaitRetry(h.ackCtx, 50*time.Millisecond) != nil {
 						h.busy.Add(-1)
 						return
 					}
 					continue
 				}
+				connected.joined.Add(1)
 			}
 			result, err := fusedDDLWireQuery(h.ackCtx, connection, insert, false)
 			if err == nil && result.code == "" && (result.tag == "INSERT 0 1" || result.tag == "INSERT 0 0") {
@@ -629,6 +752,9 @@ func (h *staleReadHarness) readOwnWrite(connection net.Conn, id int) {
 		fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE id = %d", staleReadTable, id), false)
 	elapsed := time.Since(sent)
 	staleReadObserveMax(&h.stats[phase].rywMaxMicros, elapsed)
+	if elapsed > staleReadReplicaCeiling {
+		h.stats[phase].rywSlow.Add(1)
+	}
 	h.traceRead("follower", phase, sent, elapsed, result.code+result.message)
 	switch {
 	case err != nil:
@@ -650,29 +776,52 @@ func (h *staleReadHarness) readOwnWrite(connection net.Conn, id int) {
 // the writer logs: per writer the rows form a prefix 1..n with
 //
 //	acked before (send − staleness − max offset) ≤ n ≤ invoked before receive.
-func (h *staleReadHarness) staleRead(ctx context.Context) {
+//
+// The long reader runs only while a node is frozen, with a staleness far
+// above the freeze, so its cut stays closed on the remaining replicas and it
+// never needs a leader: its latency is the replica-selection path alone.
+func (h *staleReadHarness) staleRead(ctx context.Context, staleness time.Duration, long bool) {
 	var connection net.Conn
+	var connected *staleReadFrontend
 	defer func() {
 		if connection != nil {
 			_ = connection.Close()
 		}
 	}()
 	for ctx.Err() == nil {
+		if front := h.frontend.Load(); connection != nil && front != connected {
+			_ = connection.Close()
+			connection = nil
+		}
 		if connection == nil {
 			var err error
-			if connection, err = staleReadOpenSession(ctx, h.address, "stale"); err != nil {
+			connected = h.frontend.Load()
+			if connection, err = staleReadOpenSession(ctx, connected.address, "stale", staleness); err != nil {
 				if ctx.Err() == nil {
 					h.violation("open stale session: %v", err)
 				}
 				return
 			}
+			connected.joined.Add(1)
 		}
 		phase := h.phase.Load()
 		sent := time.Now()
 		counts, result, err := staleReadQueryCounts(ctx, connection)
 		received := time.Now()
-		staleReadObserveMax(&h.stats[phase].staleMaxMicros, received.Sub(sent))
-		h.traceRead("stale", phase, sent, received.Sub(sent), result.code+result.message)
+		stats := &h.stats[phase]
+		if long {
+			staleReadObserveMax(&stats.longMaxMicros, received.Sub(sent))
+			if received.Sub(sent) > staleReadReplicaCeiling {
+				stats.longSlow.Add(1)
+			}
+			h.traceRead("stale-long", phase, sent, received.Sub(sent), result.code+result.message)
+		} else {
+			staleReadObserveMax(&stats.staleMaxMicros, received.Sub(sent))
+			if received.Sub(sent) > staleReadReplicaCeiling {
+				stats.staleSlow.Add(1)
+			}
+			h.traceRead("stale", phase, sent, received.Sub(sent), result.code+result.message)
+		}
 		if err != nil {
 			if ctx.Err() == nil {
 				h.violation("stale read transport error: %v", err)
@@ -688,7 +837,7 @@ func (h *staleReadHarness) staleRead(ctx context.Context) {
 		} else {
 			complete := true
 			for writer := 1; writer <= staleReadWriters; writer++ {
-				required, allowed := h.logs[writer].bounds(sent.Add(-staleReadFreshness), received)
+				required, allowed := h.logs[writer].bounds(sent.Add(-staleness-hlc.DefaultMaxOffset), received)
 				got := counts[writer]
 				if got.count < required || got.count > allowed {
 					h.violation("stale read sent %s writer %d rows=%d outside [%d,%d]",
@@ -702,13 +851,17 @@ func (h *staleReadHarness) staleRead(ctx context.Context) {
 				complete = complete && len(log.acked) == len(log.invoked) && got.count == len(log.acked)
 				log.mu.Unlock()
 			}
-			h.stats[phase].staleOK.Add(1)
-			h.lastStaleSend.Store(sent.UnixNano())
-			if phase == staleReadPhaseFrozen {
-				h.postWindowOK.Store(true)
-			}
-			if complete && h.paused.Load() && h.busy.Load() == 0 {
-				h.completeAfter.Store(sent.UnixNano())
+			if long {
+				stats.longOK.Add(1)
+			} else {
+				stats.staleOK.Add(1)
+				h.lastStaleSend.Store(sent.UnixNano())
+				if phase == staleReadPhaseFrozen {
+					h.postWindowOK.Store(true)
+				}
+				if complete && h.paused.Load() && h.busy.Load() == 0 {
+					h.completeAfter.Store(sent.UnixNano())
+				}
 			}
 		}
 		if fusedWaitRetry(ctx, 5*time.Millisecond) != nil {
@@ -757,14 +910,14 @@ func staleReadQueryCounts(ctx context.Context, connection net.Conn) ([staleReadW
 
 // staleReadOpenSession opens a PostgreSQL session and proves its read policy
 // with SHOW, so a reconnect can never silently read strong.
-func staleReadOpenSession(ctx context.Context, address, policy string) (net.Conn, error) {
+func staleReadOpenSession(ctx context.Context, address, policy string, staleness time.Duration) (net.Conn, error) {
 	connection, err := fusedOpenDDLWire(ctx, address)
 	if err != nil {
 		return nil, err
 	}
 	statements := []string{"SET vibedb.read_policy = '" + policy + "'"}
 	if policy == "stale" {
-		statements = append(statements, "SET vibedb.read_staleness = '"+staleReadStaleness.String()+"'")
+		statements = append(statements, "SET vibedb.read_staleness = '"+staleness.String()+"'")
 	}
 	for _, statement := range statements {
 		result, err := fusedDDLWireQuery(ctx, connection, statement, false)
@@ -788,7 +941,7 @@ func staleReadAwaitExact(t *testing.T, ctx context.Context, address, policy stri
 	deadline := time.Now().Add(60 * time.Second)
 	last := ""
 	for time.Now().Before(deadline) {
-		connection, err := staleReadOpenSession(ctx, address, policy)
+		connection, err := staleReadOpenSession(ctx, address, policy, staleReadStaleness)
 		if err == nil {
 			counts, result, queryErr := staleReadQueryCounts(ctx, connection)
 			_ = connection.Close()
@@ -812,6 +965,22 @@ func staleReadAwaitExact(t *testing.T, ctx context.Context, address, policy stri
 	t.Fatalf("%s %s reads did not converge to %v: %s", address, policy, want, last)
 }
 
+func staleReadSubServed(a, b gateway.ReplicatedReadServingSnapshot) gateway.ReplicatedReadServingSnapshot {
+	return gateway.ReplicatedReadServingSnapshot{
+		StaleFollowerClosed: a.StaleFollowerClosed - b.StaleFollowerClosed, StaleLeaderClosed: a.StaleLeaderClosed - b.StaleLeaderClosed,
+		StaleLeaderFallback:    a.StaleLeaderFallback - b.StaleLeaderFallback,
+		FollowerServedFollower: a.FollowerServedFollower - b.FollowerServedFollower, FollowerServedLeader: a.FollowerServedLeader - b.FollowerServedLeader,
+	}
+}
+
+func staleReadAddServed(a, b gateway.ReplicatedReadServingSnapshot) gateway.ReplicatedReadServingSnapshot {
+	return gateway.ReplicatedReadServingSnapshot{
+		StaleFollowerClosed: a.StaleFollowerClosed + b.StaleFollowerClosed, StaleLeaderClosed: a.StaleLeaderClosed + b.StaleLeaderClosed,
+		StaleLeaderFallback:    a.StaleLeaderFallback + b.StaleLeaderFallback,
+		FollowerServedFollower: a.FollowerServedFollower + b.FollowerServedFollower, FollowerServedLeader: a.FollowerServedLeader + b.FollowerServedLeader,
+	}
+}
+
 // staleReadScrape reads the replica-read serving counters from one node's
 // Prometheus /metrics endpoint.
 func staleReadScrape(ctx context.Context, address string) (gateway.ReplicatedReadServingSnapshot, error) {
@@ -831,11 +1000,15 @@ func staleReadScrape(ctx context.Context, address string) (gateway.ReplicatedRea
 		return snapshot, fmt.Errorf("GET /metrics status %d", response.StatusCode)
 	}
 	targets := map[string]*uint64{
-		`vibedb_gateway_stale_reads_total{served="follower_closed"}`: &snapshot.StaleFollowerClosed,
-		`vibedb_gateway_stale_reads_total{served="leader_closed"}`:   &snapshot.StaleLeaderClosed,
-		`vibedb_gateway_stale_reads_total{served="leader_fallback"}`: &snapshot.StaleLeaderFallback,
-		`vibedb_gateway_follower_reads_total{served="follower"}`:     &snapshot.FollowerServedFollower,
-		`vibedb_gateway_follower_reads_total{served="leader"}`:       &snapshot.FollowerServedLeader,
+		`vibedb_gateway_stale_reads_total{served="follower_closed"}`:       &snapshot.StaleFollowerClosed,
+		`vibedb_gateway_stale_reads_total{served="leader_closed"}`:         &snapshot.StaleLeaderClosed,
+		`vibedb_gateway_stale_reads_total{served="leader_fallback"}`:       &snapshot.StaleLeaderFallback,
+		`vibedb_gateway_follower_reads_total{served="follower"}`:           &snapshot.FollowerServedFollower,
+		`vibedb_gateway_follower_reads_total{served="leader"}`:             &snapshot.FollowerServedLeader,
+		`vibedb_gateway_replica_probe_hedges_total{policy="stale"}`:        &snapshot.StaleProbeHedges,
+		`vibedb_gateway_replica_probe_hedges_total{policy="follower"}`:     &snapshot.FollowerProbeHedges,
+		`vibedb_gateway_replica_probe_hedge_wins_total{policy="stale"}`:    &snapshot.StaleProbeHedgeWins,
+		`vibedb_gateway_replica_probe_hedge_wins_total{policy="follower"}`: &snapshot.FollowerProbeHedgeWins,
 	}
 	found := 0
 	scanner := bufio.NewScanner(response.Body)
@@ -918,9 +1091,19 @@ func staleReadRequireState(process fusedLinuxProcess, want byte) error {
 // observation. At least two members must agree on one leader.
 func staleReadGroupLeader(t *testing.T, ctx context.Context, cluster fusedProcessClusterManifest, table string, excluded int) int {
 	t.Helper()
+	node, err := staleReadGroupLeaderWithin(ctx, cluster, table, excluded, 30*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return node
+}
+
+// staleReadGroupLeaderWithin is staleReadGroupLeader without a testing.T:
+// observations skip node excluded and the agreed leader is never on it.
+func staleReadGroupLeaderWithin(ctx context.Context, cluster fusedProcessClusterManifest, table string, excluded int, timeout time.Duration) (int, error) {
 	profile, err := servicetls.LoadProfile(cluster.GatewayCertificate, cluster.GatewayKey, cluster.Roots, fusedNodeProcessOID, time.Now)
 	if err != nil {
-		t.Fatalf("load shard-control profile: %v", err)
+		return -1, fmt.Errorf("load shard-control profile: %w", err)
 	}
 	addresses := make(map[rafttransport.NodeID]string, len(cluster.NodeManifests))
 	nodes := make([]rafttransport.NodeID, len(cluster.NodeManifests))
@@ -929,26 +1112,26 @@ func staleReadGroupLeader(t *testing.T, ctx context.Context, cluster fusedProces
 	for index, node := range cluster.NodeManifests {
 		nodeID, err := fusedProcessNodeID(node.Node)
 		if err != nil {
-			t.Fatal(err)
+			return -1, err
 		}
 		nodes[index] = nodeID
 		raw, err := os.ReadFile(node.ServeManifest)
 		if err != nil {
-			t.Fatal(err)
+			return -1, err
 		}
 		var manifest fusedProcessNodeManifest
 		if err := vibejson.Unmarshal(raw, &manifest); err != nil {
-			t.Fatal(err)
+			return -1, err
 		}
 		addresses[nodeID] = manifest.Listeners["control"]
 		for _, group := range manifest.Groups {
 			identityRaw, err := os.ReadFile(group.SQL.IdentityPath)
 			if err != nil {
-				t.Fatal(err)
+				return -1, err
 			}
 			var identity sqldriver.ReplicatedShardStoreIdentity
 			if err := identity.UnmarshalJSON(identityRaw); err != nil {
-				t.Fatal(err)
+				return -1, err
 			}
 			if identity.UserTable != table {
 				continue
@@ -966,7 +1149,7 @@ func staleReadGroupLeader(t *testing.T, ctx context.Context, cluster fusedProces
 		}
 	}
 	if key == (raftmember.GroupKey{}) || len(members) != 3 {
-		t.Fatalf("table %s group key=%+v members=%v", table, key, members)
+		return -1, fmt.Errorf("table %s group key=%+v members=%v", table, key, members)
 	}
 	client, err := replicacontrol.NewClient(replicacontrol.ClientOptions{
 		Opener:        staleReadControlOpener{profile: profile, addresses: addresses},
@@ -974,7 +1157,7 @@ func staleReadGroupLeader(t *testing.T, ctx context.Context, cluster fusedProces
 		WriteDeadline: func() time.Time { return time.Now().Add(2 * time.Second) },
 	})
 	if err != nil {
-		t.Fatal(err)
+		return -1, err
 	}
 	var target uint64
 	for member := range members {
@@ -982,7 +1165,7 @@ func staleReadGroupLeader(t *testing.T, ctx context.Context, cluster fusedProces
 	}
 	request := replicacontrol.Request{Operation: sha256.Sum256([]byte("vibedb/stale-read-process/operation")),
 		Step: sha256.Sum256([]byte("vibedb/stale-read-process/step")), Group: key, TargetMember: target}
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(timeout)
 	last := ""
 	for time.Now().Before(deadline) {
 		votes := make(map[uint64]int)
@@ -1002,8 +1185,8 @@ func staleReadGroupLeader(t *testing.T, ctx context.Context, cluster fusedProces
 			}
 		}
 		for leader, count := range votes {
-			if node, ok := members[leader]; ok && count >= 2 {
-				return node
+			if node, ok := members[leader]; ok && count >= 2 && node != excluded {
+				return node, nil
 			}
 		}
 		last = fmt.Sprintf("%s votes=%v", last, votes)
@@ -1011,8 +1194,7 @@ func staleReadGroupLeader(t *testing.T, ctx context.Context, cluster fusedProces
 			break
 		}
 	}
-	t.Fatalf("table %s group has no agreed leader: %s", table, last)
-	return -1
+	return -1, fmt.Errorf("table %s group has no agreed leader: %s", table, last)
 }
 
 type staleReadControlOpener struct {

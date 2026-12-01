@@ -96,6 +96,13 @@ jobs:
                 contains("not_closed_surfaced=false") and
                 contains("quiesce_complete=true") and
                 contains("freeze_post_window_read=true") and
+                contains("freeze_fallback_exercised=true") and
+                contains("freeze_long_reads=") and
+                contains("freeze_long_max=") and
+                contains("new_leader_after=") and
+                contains("freeze_slow_reads=") and
+                contains("freeze_stale_hedges=") and
+                contains("freeze_stale_hedge_wins=") and
                 contains("final_exact=true") and
                 contains("warm_follower_served=") and
                 contains("quiesce_follower_closed=") and

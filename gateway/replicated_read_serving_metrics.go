@@ -3,8 +3,8 @@ package gateway
 import "sync/atomic"
 
 // ReplicatedReadServingSnapshot counts how replica-read target groups were
-// served. Every field counts one successful target-group read, not one
-// statement: a statement that reads two groups adds two. Failed reads and
+// served. Every serving field counts one successful target-group read, not
+// one statement: a statement that reads two groups adds two. Failed reads and
 // ReadStrong reads are not counted.
 type ReplicatedReadServingSnapshot struct {
 	// StaleFollowerClosed counts ReadStale reads a follower served at its
@@ -23,7 +23,24 @@ type ReplicatedReadServingSnapshot struct {
 	// FollowerServedLeader counts ReadFollower reads the leader served
 	// because no follower could within its sub-deadline.
 	FollowerServedLeader uint64
+	// StaleProbeHedges and FollowerProbeHedges count hedge probes sent while
+	// selecting a replica for a ReadStale read (including its leader-barrier
+	// fallback) or a ReadFollower read: the first candidate had not answered
+	// within its hedge delay. The *Wins fields count hedges that answered
+	// first and selected the replica.
+	StaleProbeHedges, StaleProbeHedgeWins       uint64
+	FollowerProbeHedges, FollowerProbeHedgeWins uint64
 }
+
+// replicaReadClass names the policy a replica selection serves, for the
+// hedge counters.
+type replicaReadClass uint8
+
+const (
+	replicaReadStale replicaReadClass = iota
+	replicaReadFollower
+	replicaReadClassCount
+)
 
 // replicatedReadServingCounters is padded so the counters, written only by
 // opt-in replica reads, never share a cache line with the executor's
@@ -35,7 +52,9 @@ type replicatedReadServingCounters struct {
 	staleLeaderFallback    atomic.Uint64
 	followerServedFollower atomic.Uint64
 	followerServedLeader   atomic.Uint64
-	_                      [24]byte
+	probeHedges            [replicaReadClassCount]atomic.Uint64
+	probeHedgeWins         [replicaReadClassCount]atomic.Uint64
+	_                      [56]byte
 }
 
 // ReadServingSnapshot returns the executor's cumulative replica-read serving
@@ -51,5 +70,9 @@ func (executor *ReplicatedExecutor) ReadServingSnapshot() ReplicatedReadServingS
 		StaleLeaderFallback:    counters.staleLeaderFallback.Load(),
 		FollowerServedFollower: counters.followerServedFollower.Load(),
 		FollowerServedLeader:   counters.followerServedLeader.Load(),
+		StaleProbeHedges:       counters.probeHedges[replicaReadStale].Load(),
+		StaleProbeHedgeWins:    counters.probeHedgeWins[replicaReadStale].Load(),
+		FollowerProbeHedges:    counters.probeHedges[replicaReadFollower].Load(),
+		FollowerProbeHedgeWins: counters.probeHedgeWins[replicaReadFollower].Load(),
 	}
 }

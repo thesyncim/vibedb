@@ -104,7 +104,7 @@ Operations
 - Data is only guaranteed to reopen with the exact build that wrote it. Back it up before you change builds.
 - PostgreSQL compatibility covers selected client flows. It does not cover full SQL, catalogs, or extensions.
 - Interactive multi-shard transactions over the cluster's PostgreSQL wire (`BEGIN` ... `COMMIT`) have no process-level fault test.
-- Follower reads are per-group cuts, not a snapshot at a timestamp. While one replica is frozen, each replica read on a frontend can wait one attempt timeout (default 5 s) probing it.
+- Follower reads are per-group cuts, not a snapshot at a timestamp.
 - Memory and free-disk limits are admission control for new requests, not hard caps; the kernel OOM killer and `RLIMIT_NOFILE` remain the ceilings.
 
 The full list is in [known limitations](docs/status.md#known-limitations) and
