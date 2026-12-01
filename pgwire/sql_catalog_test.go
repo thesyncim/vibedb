@@ -461,7 +461,7 @@ func TestSQLCatalogDocumentValidationAndParameterRoleConflict(t *testing.T) {
 
 	schema := extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"missing-name"}`)})
-	expectError(t, schema, sqlstateCheckViolation)
+	expectError(t, schema, sqlstateNotNullViolation)
 
 	c.send(msgParse, parseMsg("conflict",
 		`UPDATE docs SET "$doc" = $1 WHERE id = $1`))

@@ -174,7 +174,7 @@ func TestStrictInsertAndConditionalUpdateNormalApplyAndExactRetry(t *testing.T) 
 		t.Fatal(err)
 	}
 	completion, rows, _ = openMutationCompletion(t, fixture.machine, conflict)
-	if completion.ResultCode != ResultIndexConflict || rows != 0 ||
+	if completion.ResultCode != ResultKeyExists || rows != 0 ||
 		completion.ResultLength != 0 || len(completion.InlineResult) != 0 {
 		t.Fatalf("strict insert conflict completion=%+v rows=%d", completion, rows)
 	}
@@ -278,7 +278,7 @@ func TestConditionalUpdateBundleCountsOnlyBaseRelation(t *testing.T) {
 		t.Fatal(err)
 	}
 	completion, rows, _ = openMutationCompletion(t, fixture.machine, conflict)
-	if completion.ResultCode != ResultIndexConflict || rows != 0 ||
+	if completion.ResultCode != ResultUniqueIndexViolation || rows != 0 ||
 		completion.ResultLength != 0 || len(completion.InlineResult) != 0 {
 		t.Fatalf("late conflict completion=%+v rows=%d", completion, rows)
 	}
@@ -377,7 +377,7 @@ func TestConditionalPutTransactionAffectedRowsAndConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	completion, prepareResult := openTransactionCompletion(t, fixture.machine, prepare)
-	if completion.ResultCode != ResultIndexConflict || prepareResult.AffectedRowsValid {
+	if completion.ResultCode != ResultKeyExists || prepareResult.AffectedRowsValid {
 		t.Fatalf("strict insert prepare completion=%+v result=%+v", completion, prepareResult)
 	}
 }

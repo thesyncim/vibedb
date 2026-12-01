@@ -1205,6 +1205,10 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				Key:        bytes.Clone(intents[0].Key),
 				ConflictTS: commitTS,
 			}
+		case replicatedstate.ResultKeyExists, replicatedstate.ResultUniqueIndexViolation,
+			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
+			abortLocalStage()
+			return replicatedParticipantDataRefusal(code)
 		default:
 			abortLocalStage()
 			return fmt.Errorf("%w: unexpected stage result code %d", ErrReplicatedTransaction, code)
@@ -1588,6 +1592,9 @@ func (s *ReplicatedShardParticipantStore) CommitSingleGroup(
 				Key:        bytes.Clone(intents[0].Key),
 				ConflictTS: commitTS,
 			}
+		case replicatedstate.ResultKeyExists, replicatedstate.ResultUniqueIndexViolation,
+			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
+			return replicatedParticipantDataRefusal(code)
 		default:
 			return fmt.Errorf("%w: unexpected single-group commit result code %d", ErrReplicatedTransaction, code)
 		}

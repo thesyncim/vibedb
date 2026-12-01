@@ -142,9 +142,6 @@ func validateGatewayForwardDDL(text string) error {
 	if err != nil {
 		return err
 	}
-	if tree.CreateIndex != nil && tree.CreateIndex.Unique {
-		return sqlast.NewFeatureNotSupportedError(text, 0, "distributed CREATE UNIQUE INDEX requires a coordinated uniqueness build and is not supported")
-	}
 	if err := gateway.ValidateClusterDDL(text, tree); err != nil {
 		return err
 	}

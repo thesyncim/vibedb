@@ -25,86 +25,11 @@ func postgresDDLKind(kind sqlast.Kind) bool {
 }
 
 // ValidateClusterDDL refuses, by name, every schema statement the cluster
-// cannot carry out and then enforce. A replicated table is a placement keyed
-// by one primary-key column whose rows the shard validates only against column
-// types and NOT NULL; a constraint accepted in the declaration but never
-// checked on a write would silently admit violating rows. ALTER TABLE accepts
-// only ADD COLUMN of a nullable column with no constraints: every other action
-// would need a coordinated rewrite of existing rows that does not exist, and a
-// NOT NULL column cannot be added to rows that lack it.
+// cannot carry out and then enforce when issued through a gateway's
+// PostgreSQL endpoint. Provisioning paths use the same validator with
+// driver.ClusterSchemaProvisioning.
 func ValidateClusterDDL(text string, statement *sqlast.Statement) error {
-	if statement == nil {
-		return nil
-	}
-	refuse := func(pos int, reason string) error {
-		return sqlast.NewFeatureNotSupportedError(text, pos, reason)
-	}
-	switch statement.Kind {
-	case sqlast.KindCreateTable:
-		create := statement.CreateTable
-		if create == nil || create.AsQuery != nil {
-			return nil
-		}
-		if create.AccessMethod != "" {
-			return refuse(create.Pos, "CREATE TABLE ... USING is not supported on the cluster endpoint")
-		}
-		if len(create.PrimaryKey) != 1 {
-			return refuse(create.Pos, "a cluster table requires exactly one single-column PRIMARY KEY, which is its placement key")
-		}
-		if len(create.UniqueConstraints) != 0 {
-			return refuse(create.Pos, "UNIQUE constraints are not supported on the cluster endpoint: uniqueness across shards is not enforced")
-		}
-		if len(create.CheckConstraints) != 0 {
-			return refuse(create.Pos, "CHECK constraints are not supported on the cluster endpoint: cluster writes do not evaluate them")
-		}
-		if len(create.ForeignKeys) != 0 {
-			return refuse(create.Pos, "FOREIGN KEY constraints are not supported on the cluster endpoint: references across tables are not enforced")
-		}
-		for i := range create.Columns {
-			if err := clusterColumnRefusal(text, &create.Columns[i], false); err != nil {
-				return err
-			}
-		}
-	case sqlast.KindAlterTable:
-		alter := statement.AlterTable
-		if alter == nil {
-			return nil
-		}
-		if alter.Action != sqlast.AlterAddColumn {
-			return refuse(alter.Pos, "ALTER TABLE on the cluster endpoint supports only ADD COLUMN; "+
-				"DROP COLUMN, RENAME, ALTER COLUMN (TYPE, SET/DROP NOT NULL, SET/DROP DEFAULT), and ADD/DROP CONSTRAINT are not supported")
-		}
-		return clusterColumnRefusal(text, &alter.Column, true)
-	}
-	return nil
-}
-
-func clusterColumnRefusal(text string, column *sqlast.ColumnDef, added bool) error {
-	refuse := func(what string) error {
-		return sqlast.NewFeatureNotSupportedError(text, column.Pos,
-			what+" is not supported on the cluster endpoint: cluster writes do not apply or enforce it")
-	}
-	switch {
-	case column.Serial != sqlast.SerialNone:
-		return refuse("SERIAL (a sequence-backed default)")
-	case column.Identity != sqlast.IdentityNone:
-		return refuse("GENERATED AS IDENTITY")
-	case column.HasGenerated:
-		return refuse("a GENERATED ALWAYS AS (...) STORED column")
-	case column.HasDefault:
-		return refuse("a column DEFAULT")
-	case column.CheckExpr != nil:
-		return refuse("a column CHECK constraint")
-	case column.ForeignKey != nil || column.References != "":
-		return refuse("REFERENCES (a foreign key)")
-	case column.Unique:
-		return refuse("a column UNIQUE constraint")
-	}
-	if added && (column.PrimaryKey || column.Required) {
-		return sqlast.NewFeatureNotSupportedError(text, column.Pos,
-			"ALTER TABLE ... ADD COLUMN on the cluster endpoint adds a nullable column only: existing rows have no value for a NOT NULL or PRIMARY KEY column")
-	}
-	return nil
+	return driver.ValidateClusterSchemaStatement(text, statement, driver.ClusterSchemaOnline)
 }
 
 // rejectExistingColumn answers ADD COLUMN of a declared column with 42701

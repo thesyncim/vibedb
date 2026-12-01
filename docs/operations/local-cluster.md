@@ -76,7 +76,15 @@ A standalone RF3 SQL write is one durable statement; `RETURNING` and
 [PostgreSQL wire](../api/pgwire.md) (`TestPGXClusterEndpoint` in
 `integration/pgclient` drives both through `cluster dev`). To pre-create a table, pass
 `--table-schema <file>`; the root's `tables.vibejson` inventory retains it, so
-a restart does not need the flag again.
+a restart does not need the flag again. The file holds one `CREATE TABLE`,
+optionally followed by named `CREATE INDEX` statements, and passes the same
+validator as cluster DDL: `DEFAULT`, `CHECK`, `UNIQUE` columns or constraints,
+foreign keys, `SERIAL`/identity/generated columns and composite primary keys
+are refused by name before anything is provisioned. Beyond online DDL it
+accepts a single-column `CREATE UNIQUE INDEX` without `USING`, `WHERE` or
+`INCLUDE`, which is stored as a unique global index that every write checks
+(`23505` on a duplicate). A root whose retained declaration the validator now
+refuses does not start; recreate it.
 
 ## 4. Stop and verify restart
 
