@@ -1120,6 +1120,11 @@ type ownershipProposal struct {
 	// bytes above it settles this proposal as refused.
 	applied uint64
 	data    []byte
+	// probed is the highest published apply index whose durable refusal
+	// record the data path already checked. A refusal can only appear when
+	// the applied index advances, so a latched member re-reads state at most
+	// once per applied index rather than once per refused data proposal.
+	probed uint64
 }
 
 // ReplicaRetirementRequest is the exact final local-source fence for one
@@ -3580,8 +3585,16 @@ func (owner *Owner) ownershipQuiesceSuperseded(group raftmember.GroupKey, member
 	if status.Term != member.quiescedTerm {
 		return true
 	}
-	if pending := member.ownershipProposal; pending != nil && pending.term == status.Term &&
-		owner.ownershipProposalRefused(group, pending) {
+	pending := member.ownershipProposal
+	if pending == nil || pending.term != status.Term {
+		return false
+	}
+	applied := max(status.Applied, pending.applied)
+	if applied <= pending.probed {
+		return false
+	}
+	pending.probed = applied
+	if owner.ownershipProposalRefused(group, pending) {
 		member.ownershipProposal = nil
 		return true
 	}

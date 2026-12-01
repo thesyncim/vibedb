@@ -129,8 +129,19 @@ func TestOwnershipQuiesceLatchReleasedWhenNoProposalBacksIt(t *testing.T) {
 		if err := owner.applyOwnershipTransition(fence, command, true); err != nil {
 			t.Fatal(err)
 		}
-		refuse(host, command, 3)
 		member := owner.members[fence.Group]
+		host.status.Applied = 2
+		before := host.snapshotCalls
+		for range 8 {
+			if owner.ownershipQuiesceSuperseded(fence.Group, &member) {
+				t.Fatal("in-flight proposal reported superseded")
+			}
+		}
+		if got := host.snapshotCalls - before; got != 1 {
+			t.Fatalf("latched data path read state %d times at one applied index, want 1", got)
+		}
+		refuse(host, command, 3)
+		host.status.Applied = 3
 		if !owner.ownershipQuiesceSuperseded(fence.Group, &member) || member.ownershipProposal != nil {
 			t.Fatal("refused proposal did not supersede the latch")
 		}
