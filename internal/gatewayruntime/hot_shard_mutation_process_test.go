@@ -408,6 +408,8 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 	if err = gatewayProcess.WaitReady(ctx, "vibedb-gateway serving catalog generation"); err != nil {
 		t.Fatalf("gateway readiness: %v\n%s", err, gatewayProcess.Diagnostics())
 	}
+	// The gateway exports the leader-watch series from the start.
+	requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "after gateway start")
 	baselineRSS := replicaProcessRSS(gatewayProcess.PID())
 	baselineStorage := replicaProcessAllocatedBytes(root, "")
 	baselineSnapshotNetwork := replicaProcessSnapshotPayloadBytes(root)
@@ -578,7 +580,8 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 	_ = client.connection.Close()
 	// The gateway's counters end with its process: account for its leader
 	// watch before the reopen.
-	leaderAborts := requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "before gateway reopen")
+	var leaderWatch leaderWatchTotals
+	leaderWatch.add(requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "before gateway reopen"))
 	restartCtx, restartCancel := context.WithTimeout(ctx, 15*time.Second)
 	if err = gatewayProcess.Stop(restartCtx); err != nil {
 		restartCancel()
@@ -743,12 +746,10 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 			client.requests, client.bytes, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth)
 	}
 	hotMutationVerifyFinalStores(t, root, splitCatalog, splitPlan, client, processes, coldProcess, gatewayProcess)
-	leaderAborts = addLeaderCallCounters(leaderAborts,
-		requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "after the split phase"))
-	t.Logf("write-driven hot move: split=true atomic_relation_index_visibility=true leader_kill=true source_partition=true response_partition=true reopen=true p99=%s split_p99=%s operations=%d pressure_bytes=%d foreground_requests=%d foreground_bytes=%d rss_growth=%d storage_growth=%d planned_storage_growth=%d snapshot_network_growth=%d leader_watch_aborts=barrier:%d,read:%d,proposal:%d",
+	leaderWatch.add(requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "after the split phase"))
+	t.Logf("write-driven hot move: split=true atomic_relation_index_visibility=true leader_kill=true source_partition=true response_partition=true reopen=true p99=%s split_p99=%s operations=%d pressure_bytes=%d foreground_requests=%d foreground_bytes=%d rss_growth=%d storage_growth=%d planned_storage_growth=%d snapshot_network_growth=%d %s",
 		p99, splitP99, maximumOperations, len(record.Payload), client.requests, client.bytes,
-		max(finalRSS, baselineRSS)-baselineRSS, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth,
-		leaderAborts.Barrier, leaderAborts.Read, leaderAborts.Proposal)
+		max(finalRSS, baselineRSS)-baselineRSS, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth, leaderWatch)
 }
 
 // Capture the leader's learner progress together with the target's durable

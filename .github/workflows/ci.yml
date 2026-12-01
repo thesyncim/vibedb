@@ -668,7 +668,9 @@ jobs:
                 contains("p99=") and
                 contains("rss_growth=") and
                 contains("storage_growth=") and
-                contains("snapshot_network_growth=")))' \
+                contains("snapshot_network_growth=") and
+                contains("leader_watch_hedges=") and
+                contains("proposal_aborts=0\n")))' \
             "${result}" >/dev/null
       - name: Upload write-driven hot-shard evidence
         if: always()

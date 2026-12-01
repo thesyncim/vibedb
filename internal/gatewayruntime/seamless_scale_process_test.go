@@ -2071,7 +2071,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 			// Restarting this process exercises durable operation recovery while
 			// the two survivor frontends and their sessions remain connected.
 			workload.MarkFault(time.Now())
-			physical.requireNoLeaderProposalAborts(t, ctx, "before the controller owner restart")
+			physical.requireNoLeaderProposalAborts(t, ctx, "before the controller owner restart", seamlessScaleControllerIndex)
 			if err := physical.Restart(ctx, seamlessScaleControllerIndex); err != nil {
 				t.Fatalf("cycle %d restart controller owner during enrollment migration: %v", cycle+1, err)
 			}
@@ -2307,7 +2307,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		}
 
 		if cycle == 0 {
-			physical.requireNoLeaderProposalAborts(t, ctx, "before the first retiring node stops")
+			physical.requireNoLeaderProposalAborts(t, ctx, "before the first retiring node stops", firstRetiringIndex)
 			if err := physical.StopAt(ctx, firstRetiringIndex); err != nil {
 				t.Fatalf("cycle %d stop original node after safe_to_stop: %v", cycle+1, err)
 			}
@@ -2390,9 +2390,8 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 	// Stop every surviving catalog voter before
 	// starting any of them: sequential restarts would hide a bootstrap cycle.
 	live := []*seamlessScaleNodeProcess{physical.nodes[0], physical.nodes[survivorIndex], targetProcesses[len(targetProcesses)-1]}
-	physical.requireNoLeaderProposalAborts(t, ctx, "before the cold catalog restart")
-	t.Logf("scale leader watch aborts: barrier=%d read=%d proposal=%d",
-		physical.leaderAborts.Barrier, physical.leaderAborts.Read, physical.leaderAborts.Proposal)
+	physical.requireNoLeaderProposalAborts(t, ctx, "before the cold catalog restart", -1)
+	t.Logf("scale leader watch: %s", physical.leaderWatchTotals())
 	for _, process := range live {
 		if err := process.StopContext(ctx); err != nil {
 			t.Fatalf("stop all catalog voters for cold recovery: %v", err)
@@ -3901,14 +3900,26 @@ func seamlessScaleProcessDirectOutcomes(processes []*seamlessScaleNodeProcess) [
 type seamlessScalePhysicalCluster struct {
 	nodes   []*seamlessScaleNodeProcess
 	metrics []string
-	// leaderAborts sums the leader-watch aborts each original node reported
-	// before it stopped or restarted.
-	leaderAborts gateway.LeaderCallCounters
+	// latest holds each original node's last leader-watch scrape; banked
+	// keeps the scrapes of process lifetimes that ended in a stop or restart.
+	latest []gateway.ReplicatedReadServingSnapshot
+	banked leaderWatchTotals
+}
+
+// leaderWatchTotals sums the leader-watch counters of every original-node
+// process lifetime scraped so far.
+func (physical *seamlessScalePhysicalCluster) leaderWatchTotals() leaderWatchTotals {
+	totals := physical.banked
+	for _, snapshot := range physical.latest {
+		totals.add(snapshot)
+	}
+	return totals
 }
 
 func startSeamlessScalePhysicalCluster(t *testing.T, ctx context.Context, binary string, cluster seamlessScaleClusterManifest, metrics []string) *seamlessScalePhysicalCluster {
 	t.Helper()
-	physical := &seamlessScalePhysicalCluster{nodes: make([]*seamlessScaleNodeProcess, 0, len(cluster.NodeManifests)), metrics: metrics}
+	physical := &seamlessScalePhysicalCluster{nodes: make([]*seamlessScaleNodeProcess, 0, len(cluster.NodeManifests)), metrics: metrics,
+		latest: make([]gateway.ReplicatedReadServingSnapshot, len(cluster.NodeManifests))}
 	for index, node := range cluster.NodeManifests {
 		if node.ServeManifest == "" {
 			t.Fatalf("physical node %d has no serve manifest", index+1)
@@ -3933,8 +3944,9 @@ func startSeamlessScalePhysicalCluster(t *testing.T, ctx context.Context, binary
 
 // requireNoLeaderProposalAborts checks every running original node's
 // gateway: no proposal may have been aborted by its leader watch. It runs
-// before any of them stops, since a node's counters end with its process.
-func (physical *seamlessScalePhysicalCluster) requireNoLeaderProposalAborts(t *testing.T, ctx context.Context, where string) {
+// before a node stops or restarts, since a node's counters end with its
+// process; stopping names that node (or -1), whose scrape is banked.
+func (physical *seamlessScalePhysicalCluster) requireNoLeaderProposalAborts(t *testing.T, ctx context.Context, where string, stopping int) {
 	t.Helper()
 	for index, process := range physical.nodes {
 		_, exited, _ := process.runtimeSnapshot()
@@ -3943,8 +3955,11 @@ func (physical *seamlessScalePhysicalCluster) requireNoLeaderProposalAborts(t *t
 			continue
 		default:
 		}
-		physical.leaderAborts = addLeaderCallCounters(physical.leaderAborts,
-			requireNoLeaderProposalAborts(t, ctx, physical.metrics[index], fmt.Sprintf("%s, node %d", where, index+1)))
+		physical.latest[index] = requireNoLeaderProposalAborts(t, ctx, physical.metrics[index], fmt.Sprintf("%s, node %d", where, index+1))
+	}
+	if stopping >= 0 {
+		physical.banked.add(physical.latest[stopping])
+		physical.latest[stopping] = gateway.ReplicatedReadServingSnapshot{}
 	}
 }
 
