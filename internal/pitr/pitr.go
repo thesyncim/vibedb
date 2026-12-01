@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Archiver manages continuous archiving of base backups and chained WAL segments
@@ -382,13 +383,20 @@ type BaseArtifactHandler func(artifact BackupArtifact, data []byte) error
 // Key and Value slices are valid only for the duration of the callback.
 type WALRecordHandler func(rec WALRecord) error
 
-// RecoveryResult summarizes a completed PITR recovery.
+// RecoveryResult summarizes a completed PITR recovery. RecoveredTimestampUnixNano
+// is the archive timestamp of the last replayed record (or of the base backup
+// when no record was replayed).
 type RecoveryResult struct {
-	BackupID         string
-	BaseLSN          uint64
-	RecoveredLSN     uint64
-	SegmentsReplayed int
-	RecordsReplayed  int64
+	BackupID                   string
+	BaseLSN                    uint64
+	RecoveredLSN               uint64
+	RecoveredTimestampUnixNano int64
+	SegmentsReplayed           int
+	RecordsReplayed            int64
+}
+
+func formatRecoveryTime(ns int64) string {
+	return time.Unix(0, ns).UTC().Format(time.RFC3339Nano)
 }
 
 // Replayer performs cryptographically verified point-in-time recovery from an ObjectStore.
@@ -457,6 +465,25 @@ func (r *Replayer) Recover(
 				return RecoveryResult{}, fmt.Errorf("%w: target LSN %d exceeds archive LSN %d", ErrTargetOutOfRange, target.LSN, lastLSN)
 			}
 		}
+		if target.Kind == TargetKindTime {
+			latest := selected.manifest.TimestampUnixNano
+			if len(walObjs) > 0 {
+				lastKey := walObjs[len(walObjs)-1].Key
+				lastRaw, err := r.store.Get(ctx, lastKey)
+				if err != nil {
+					return RecoveryResult{}, fmt.Errorf("pitr: read latest wal segment %q: %w", lastKey, err)
+				}
+				lastHdr, _, err := decodeSegmentHeader(lastRaw)
+				if err != nil {
+					return RecoveryResult{}, fmt.Errorf("pitr: segment %q: %w", lastKey, err)
+				}
+				latest = max(latest, lastHdr.MaxTimestamp)
+			}
+			if target.TimestampUnixNano > latest {
+				return RecoveryResult{}, fmt.Errorf("%w: target time %s is after the latest archived record; the latest recoverable time is %s",
+					ErrTargetOutOfRange, formatRecoveryTime(target.TimestampUnixNano), formatRecoveryTime(latest))
+			}
+		}
 	}
 
 	// Verify and replay base backup artifacts fail-closed.
@@ -487,10 +514,13 @@ func (r *Replayer) Recover(
 	}
 
 	res := RecoveryResult{
-		BackupID:     selected.manifest.BackupID,
-		BaseLSN:      selected.manifest.BaseLSN,
-		RecoveredLSN: selected.manifest.BaseLSN,
+		BackupID:                   selected.manifest.BackupID,
+		BaseLSN:                    selected.manifest.BaseLSN,
+		RecoveredLSN:               selected.manifest.BaseLSN,
+		RecoveredTimestampUnixNano: selected.manifest.TimestampUnixNano,
 	}
+	tracker := newContinuityTracker()
+	var lastTimestamp int64
 
 	// If recovering to exact BaseLSN, no WAL replay beyond BaseLSN is needed.
 	if target.Kind == TargetKindLSN && target.LSN == selected.manifest.BaseLSN {
@@ -581,12 +611,21 @@ func (r *Replayer) Recover(
 					return nil
 				}
 			}
+			gap, gapErr := tracker.observe(rec)
+			if gapErr != nil {
+				return gapErr
+			}
+			if gap != nil {
+				return gapError(gap, selected.manifest.BaseLSN)
+			}
+			lastTimestamp = rec.TimestampUnixNano
 			if recordHandler != nil {
 				if err := recordHandler(rec); err != nil {
 					return err
 				}
 			}
 			res.RecoveredLSN = rec.LSN
+			res.RecoveredTimestampUnixNano = lastTimestamp
 			res.RecordsReplayed++
 			segmentContributed = true
 			return nil

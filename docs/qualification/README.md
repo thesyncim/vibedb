@@ -40,8 +40,15 @@ scenario. See [build and test](../development/build-and-test.md) and
 - **Repository contracts:** Six restore-activation publication cuts (`count=3`),
   stale generated contract checks, and deterministic Kubernetes manifest render.
 - **Portable RF3 (`ubuntu-latest` + `macos-latest`):** Create a table, write,
-  restart, and read back; three `serve-rf3` processes elect a leader and answer
-  authenticated probes; learner-promotion and membership unit tests.
+  restart, and read back (`TestPostgreSQLDevOnlineCreateTableAndRestart`);
+  portable/sealed store tests in `internal/storeio`, `store/durable`, and
+  `sql/driver`; `TestServeRF3ShippedCompositionThreeProcesses`
+  (`-count=3`): three `serve-rf3` processes elect a leader and answer
+  authenticated probes, then a fourth process is added as a learner,
+  restarted, promoted, and a voter is removed; five named ownership,
+  admission, and promotion tests in `internal/multiraft`,
+  `internal/raftservice`, and `internal/rafttransport`. This job is the only
+  CI job that runs on macOS.
 - **Kubernetes RF3 (Kind):** Three-worker Kind cluster render, bootstrap,
   rolling restart, and readiness check.
 

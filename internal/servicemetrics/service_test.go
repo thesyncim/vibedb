@@ -175,6 +175,21 @@ func BenchmarkMetricsResponseCodec(b *testing.B) {
 	}
 }
 
+// TestMetricsResponseCodecDoesNotAllocate asserts the fixed-width response
+// codec's zero-allocation contract; the benchmark above only reports it.
+func TestMetricsResponseCodecDoesNotAllocate(t *testing.T) {
+	metrics := raftservice.ProgressMetricsSnapshot{ProposalCommands: 1, AppliedEntries: 2}
+	allocs := testing.AllocsPerRun(1000, func() {
+		response := appendResponse(Snapshot{Metrics: metrics})
+		if _, err := OpenResponse(response[:]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("response codec allocs=%v, want 0", allocs)
+	}
+}
+
 func TestMetricsNodeStageSnapshotIsAuthenticatedAndCanonical(t *testing.T) {
 	stages := StageMetricsSnapshot{CheckpointApplied: 1, Checkpoints: 2, PhysicalCheckpoints: 3,
 		CheckpointBarrierSyncs: 4, WALLiveBytes: 5, WALEntries: 6, WALSyncs: 7,

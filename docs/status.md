@@ -15,8 +15,8 @@ keep binaries, documentation, and data directories on the same build.
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
 | PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
-| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (up to 4,096 groups/shards, quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), continuous PITR WAL archiving (`internal/pitr` `"VPIT"`), OTLP/HTTP tracing (`internal/tracing`), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, active-standby controller lease | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
-| Kubernetes | Disposable Kind qualification helper (`cmd/vibedb-operator`) and reconciling operator for `VibeDBCluster` (`internal/k8soperator`) | Kind lane validates static topology; reconciling operator lacks multi-zone production qualification |
+| RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), quorum-proven closed-timestamp propagation with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), per-node Raft log archiving with gap records and WAL export (`internal/pitr` `"VPIT"`; no point-in-time restore), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, opt-in active-standby controller lease (`-controller-lease-dir`, in-process tests only) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
+| Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator binary; `internal/k8soperator` is a reconcile-function library tested only against fakes and imported by nothing |
 
 Generated ledgers link features directly to code and tests:
 [embedded capabilities](capabilities.md) and
@@ -29,8 +29,9 @@ evidence levels.
 - Reopen data only with the exact commit that wrote it. Rolling mixed-build
   upgrades and downgrades are not qualified end-to-end, and RF3 restore
   refuses a backup whose recorded wire or disk grammar differs from the
-  running build (`internal/clusterversion` and `vibedb cluster version --check-peers`
-  provide pre-flight version-window checks).
+  running build. `vibedb cluster version --check-peers` validates version
+  strings you supply against this binary's window; it does not query running
+  nodes.
 - Build identities require matching wire/disk grammar and symmetric capability
   agreement.
 - Always take a restorable backup ([embedded](operations/embedded-backup.md) or
@@ -39,16 +40,31 @@ evidence levels.
 
 ## Platform support
 
-| Capability | Linux | macOS |
-| --- | --- | --- |
-| Embedded engine (all profiles) | Yes | Yes |
-| RF3 create, serve, restart | Yes | Yes (`ci.yml` `portable-rf3`) |
-| Quorum read-authority fast path | Default-on when clock qualifies | Unavailable (falls back to `ReadIndex`) |
-| Process fault, scaling, split, restore, and replica-replacement qualifications | Yes | Not run (process gates skip on Darwin) |
+| What CI runs | Linux amd64 (`ubuntu-latest`) | Linux arm64 (`ubuntu-24.04-arm`) | macOS (`macos-latest`) |
+| --- | --- | --- | --- |
+| Unit, SQL, and SIMD suites (`scripts/ci/test-shard.sh`, `simd-tests`) | Yes | Yes | No |
+| Storage race suites (`storage-race`) | Yes | Yes | No |
+| Unit `process` shard (`cmd/vibedb-shard`, `cmd/vibedb-gateway`, `internal/gatewayruntime`; tests without an opt-in environment gate) | Yes | Yes | No |
+| Distributed race suites and env-gated process qualifications (fault, scaling, split, restore, replica replacement, stale read) | Yes | No | No |
+| `portable-rf3`: portable/sealed store tests in `internal/storeio`, `store/durable`, `sql/driver`; five named `multiraft`/`raftservice`/`rafttransport` tests; `TestPostgreSQLDevOnlineCreateTableAndRestart`; `TestServeRF3ShippedCompositionThreeProcesses` (learner add, restart, promotion, voter removal; `-count=3`) | Yes | No | Yes |
+
+No CI job builds or tests macOS amd64. `cross-compile` compiles packages and
+tests, without running them, for `linux/386`, `windows/386`,
+`windows/amd64`, and `windows/arm64`. The quorum read-authority fast path is
+default-on on Linux when the clock qualifies and unavailable on macOS (reads
+fall back to `ReadIndex`).
 
 See [durability](durability.md) for per-platform sync barriers.
 
 ## Known limitations
+
+- **No point-in-time restore:** The Raft log archive (`-pitr-archive-dir`,
+  `-pitr-s3-bucket`) stores raw committed entries per node and
+  `vibedb cluster pitr export` writes them to a directory; nothing rebuilds a
+  database from them, and data written before archiving began is absent.
+  Restoring a database to a point in time would need base snapshots taken at
+  known archive positions and replay of archived entries into a store
+  ([Raft log archiving](operations/backup-restore.md#raft-log-archiving-and-wal-export)).
 
 - **Cluster PostgreSQL endpoint:** DDL is `CREATE TABLE` with one
   single-column primary key, types, and `NOT NULL`, plus `ADD COLUMN`,
@@ -75,7 +91,9 @@ See [durability](durability.md) for per-platform sync barriers.
   resident). Mutations do not hydrate: a derived generation keeps the
   on-disk postings and holds only a delta of the rewritten leaves' rows and
   a tombstone bitset, and background compaction folds them back to disk
-  (44–58 MB of peak heap per compaction at 100,000 documents). Every
+  (sampled peak heap per compaction at 100,000 documents: 44.4 MB for a
+  3,356-row delta, 57.8 MB for 50,188 rows; `BenchmarkTinCompactionPeakHeap`,
+  Apple M4 Max, see [search](api/search.md)). Every
   durable save still rewrites the whole sidecar; each derived generation
   copies the key, slot, and key-to-ordinal tables and its parent's delta
   index and df memo; a query on a snapshot older than a later write builds

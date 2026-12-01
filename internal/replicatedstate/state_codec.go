@@ -23,6 +23,7 @@ const (
 	stateExecutionPinHeaderBytes      = 504
 	stateRelationPlacementHeaderBytes = 536
 	stateFenceHeaderBytes             = 600
+	stateRefusalHeaderBytes           = 648
 	recordChecksumLen                 = sha256.Size
 )
 
@@ -46,6 +47,10 @@ const (
 	// RecordSchema retires one live relation bundle after durably binding the
 	// exact prepared replacement and catalog authorization.
 	RecordSchema RecordKind = 6
+	// RecordTransitionRefused is an ownership or schema transition whose
+	// replicated preconditions no longer held when it applied. The binding is
+	// unchanged; State.TransitionRefusal names the refused command.
+	RecordTransitionRefused RecordKind = 7
 )
 
 // State is the exact durable publication stored at the fixed state key.
@@ -112,6 +117,9 @@ type State struct {
 	HistoricalFenceCount uint64
 	HistoricalFenceSlots uint64
 	UnfencedSessionSlots uint64
+	// TransitionRefusal is the most recent ownership or schema transition
+	// refused at apply. Zero means none has been refused.
+	TransitionRefusal TransitionRefusal
 }
 
 // AppendState appends one strict binary State envelope. On error dst is
@@ -256,12 +264,17 @@ func appendStateWithConf(dst []byte, state State, conf []byte) ([]byte, error) {
 	if headerBytes >= stateRelationPlacementHeaderBytes {
 		copy(frame[504:536], state.RelationPlacementDigest[:])
 	}
-	if headerBytes == stateFenceHeaderBytes {
+	if headerBytes >= stateFenceHeaderBytes {
 		copy(frame[536:568], state.FenceOriginDigest[:])
 		binary.LittleEndian.PutUint64(frame[568:576], state.FenceApplied)
 		binary.LittleEndian.PutUint64(frame[576:584], state.HistoricalFenceCount)
 		binary.LittleEndian.PutUint64(frame[584:592], state.HistoricalFenceSlots)
 		binary.LittleEndian.PutUint64(frame[592:600], state.UnfencedSessionSlots)
+	}
+	if headerBytes == stateRefusalHeaderBytes {
+		binary.LittleEndian.PutUint64(frame[600:608], state.TransitionRefusal.Applied)
+		binary.LittleEndian.PutUint64(frame[608:616], uint64(state.TransitionRefusal.Reason))
+		copy(frame[616:648], state.TransitionRefusal.Digest[:])
 	}
 	cursor := headerBytes
 	cursor += copy(frame[cursor:], state.Binding.Distribution)
@@ -283,7 +296,8 @@ func OpenState(src []byte) (State, error) {
 			headerBytes != stateRequestLedgerHeaderBytes &&
 			headerBytes != stateExecutionPinHeaderBytes &&
 			headerBytes != stateRelationPlacementHeaderBytes &&
-			headerBytes != stateFenceHeaderBytes) ||
+			headerBytes != stateFenceHeaderBytes &&
+			headerBytes != stateRefusalHeaderBytes) ||
 		binary.LittleEndian.Uint16(src[14:16]) != 0 {
 		return State{}, fmt.Errorf("%w: state header", ErrStateCorrupt)
 	}
@@ -370,14 +384,26 @@ func OpenState(src []byte) (State, error) {
 			return State{}, fmt.Errorf("%w: empty relation placement extension", ErrStateCorrupt)
 		}
 	}
-	if headerBytes == stateFenceHeaderBytes {
+	if headerBytes >= stateFenceHeaderBytes {
 		copy(state.FenceOriginDigest[:], src[536:568])
 		state.FenceApplied = binary.LittleEndian.Uint64(src[568:576])
 		state.HistoricalFenceCount = binary.LittleEndian.Uint64(src[576:584])
 		state.HistoricalFenceSlots = binary.LittleEndian.Uint64(src[584:592])
 		state.UnfencedSessionSlots = binary.LittleEndian.Uint64(src[592:600])
-		if !stateHasFence(state) {
+		if headerBytes == stateFenceHeaderBytes && !stateHasFence(state) {
 			return State{}, fmt.Errorf("%w: noncanonical empty fence extension", ErrStateCorrupt)
+		}
+	}
+	if headerBytes == stateRefusalHeaderBytes {
+		state.TransitionRefusal.Applied = binary.LittleEndian.Uint64(src[600:608])
+		reason := binary.LittleEndian.Uint64(src[608:616])
+		if reason > uint64(maxTransitionRefusalReason) {
+			return State{}, fmt.Errorf("%w: transition refusal reason", ErrStateCorrupt)
+		}
+		state.TransitionRefusal.Reason = TransitionRefusalReason(reason)
+		copy(state.TransitionRefusal.Digest[:], src[616:648])
+		if !stateHasTransitionRefusal(state) {
+			return State{}, fmt.Errorf("%w: noncanonical empty refusal extension", ErrStateCorrupt)
 		}
 	}
 	cursor := headerBytes
@@ -450,6 +476,9 @@ func validateStateStructure(state State) error {
 	if !validStateFenceCounters(state) {
 		return fmt.Errorf("%w: invalid fence counters", ErrStateCorrupt)
 	}
+	if !validStateTransitionRefusal(state) {
+		return fmt.Errorf("%w: invalid transition refusal", ErrStateCorrupt)
+	}
 	return nil
 }
 
@@ -491,6 +520,12 @@ func validateStateRecord(state State) error {
 		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
 			state.ReplicaSetVersion >= state.Applied {
 			return fmt.Errorf("%w: schema entry type", ErrStateCorrupt)
+		}
+	case RecordTransitionRefused:
+		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
+			state.ReplicaSetVersion >= state.Applied ||
+			state.TransitionRefusal.Applied != state.Applied {
+			return fmt.Errorf("%w: refused transition entry", ErrStateCorrupt)
 		}
 	case RecordImportedSnapshot:
 		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
@@ -581,7 +616,22 @@ func equalState(left, right State) bool {
 		left.HistoricalFenceCount == right.HistoricalFenceCount &&
 		left.HistoricalFenceSlots == right.HistoricalFenceSlots &&
 		left.UnfencedSessionSlots == right.UnfencedSessionSlots &&
+		left.TransitionRefusal == right.TransitionRefusal &&
 		raftmodel.EqualConfState(left.ConfState, right.ConfState)
+}
+
+func stateHasTransitionRefusal(state State) bool {
+	return state.TransitionRefusal != (TransitionRefusal{})
+}
+
+func validStateTransitionRefusal(state State) bool {
+	refusal := state.TransitionRefusal
+	if !stateHasTransitionRefusal(state) {
+		return true
+	}
+	return refusal.Applied > 1 && refusal.Applied <= state.Applied &&
+		refusal.Reason != TransitionRefusedNone && refusal.Reason <= maxTransitionRefusalReason &&
+		refusal.Digest != ([32]byte{})
 }
 
 func stateHasFence(state State) bool {

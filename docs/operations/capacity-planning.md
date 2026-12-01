@@ -43,7 +43,9 @@ Per-request admission therefore grows with the bytes a request writes, and
 the number of concurrent requests a budget admits is the ordinary budget
 divided by that admission. For the two-target write in the gateway tests one
 request admits 14,177 bytes (1,670 plan, 880 live payload, 11,627 head,
-open-request and fixed rows), and the local dev budget admits 4,141 of them.
+open-request and fixed rows), and the local dev budget admits 4,141 of them;
+`TestDurableRequestLedgerBudgetAdmitsExactlyItsArithmetic` (`gateway`) asserts
+both figures.
 Size the budget for the concurrency of your largest writes. Refusals surface as SQLSTATE `53000` and
 `vibedb_durable_request_stalls_total{reason="ledger_capacity"}`
 ([exactly-once writes](../design/exactly-once-writes.md#ledger-byte-accounting)).

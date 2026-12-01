@@ -73,12 +73,15 @@ measure and supply real capacity numbers for realistic workloads.
 ## Limitations
 
 - Automatic only (no manual split, pause, cancel, or cold-shard merge).
-- Each child consumes a group slot on 3 nodes (4,096-group manifest ceiling).
+- Each child consumes a group slot on 3 nodes. The manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven.
 - The request-ledger group is never split. A single hot key cannot be split:
   it is counted by `vibedb_hot_shard_unsplittable_sources` and
   `vibedb_hot_shard_unsplittable_windows_total` and no action is admitted.
-- Repeated descendant splits and global-index splits are covered by
-  in-process tests only ([topology changes](../design/topology-changes.md#limitations)).
+- A base relation with a local index and a remote unique global index is
+  process-qualified for one split (`ci.yml` `hot-shard-mutation`); the
+  repeated and indexed-table splits above run in `dev-hot-split.yml`, which
+  runs on pull requests only
+  ([topology changes](../design/topology-changes.md#limitations)).
 
 ## Source map
 

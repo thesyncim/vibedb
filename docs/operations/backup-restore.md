@@ -149,14 +149,65 @@ confirms it via a separate `ReadIndex` read, and installs process-local serving
 grants (a restarted replica re-observes before serving). On interruption, rerun
 the byte-identical manifest and journals.
 
-## Continuous PITR WAL archiving
+## Raft log archiving and WAL export
 
-`internal/pitr` archives SHA-256-chained WAL segments to a local filesystem
-(`store_file.go`) or an S3-compatible bucket signed with SigV4
-(`store_s3.go`), and replays them to a point in time. `serve-node` and
-`serve-rf3` archive when `-pitr-archive-dir` or `-pitr-s3-bucket` is set;
-`vibedb cluster pitr status|prune|restore` inspects and replays an archive
+`serve-node` and `serve-rf3` archive every committed Raft log entry of every
+group the node hosts when `-pitr-archive-dir` or `-pitr-s3-bucket` is set.
+`internal/pitr` writes SHA-256-chained `VPIT` segments to a local filesystem
+(`store_file.go`) or an S3-compatible bucket signed with SigV4 (`store_s3.go`).
+Legacy `vibedb-shard serve` has no Raft log and refuses these flags.
+
+The archive holds raw Raft entry bytes keyed by group and index. It is **not**
+a database backup. Its only base is a metadata-only genesis manifest, so data
+written before archiving began is absent, and no code replays entries into a
+store. `vibedb cluster pitr export` writes verified records to a directory
+(`wal_export.vpit`, `export_manifest.vibejson`, `base/`); it cannot rebuild a
+database. Use the live backup above to recover data
 ([CLI](../reference/cli.md#pki-policy-and-version)).
+
+- **One prefix per node.** An archiver claims its directory or S3 prefix for
+  the identity `cluster-<id>/node-<id>` from its peer certificate. A second
+  identity is refused at startup (`ErrArchiveOwnedByOther`), so give every
+  node its own directory or `-pitr-s3-prefix`.
+- **Group set.** Each flush reconciles the archived groups with the node log's
+  group catalog, so placements, split children, and reloaded groups are
+  archived without a restart and retired groups are dropped. Per-group WAL
+  groups (manifests without `node_log`) are registered at startup and on
+  `SIGHUP` reload.
+- **Gaps are recorded.** Every committed index is archived, including entries
+  without data. When entries left the log before they were archived, the
+  archiver writes a gap record for the missing range, logs it, and counts it.
+  `status` then prints `continuous=false` with one `gap` line per range, and
+  `export` to a target after a gap fails with `ErrArchiveGap` unless a base
+  backup newer than the gap exists; the archiver writes no base after the
+  genesis manifest, so a gap blocks every later target. The first archived index of a group is
+  its range start: a group that joins from a snapshot starts there, without a
+  gap.
+- **Checkpoint hold.** Once the archiver has started, the node checkpoint
+  that truncates a node-log group's log waits until the archiver's durable
+  cursor has passed the checkpoint index; a held checkpoint wakes the
+  archiver. While flushes succeed the hold always resolves this way. After a
+  failed flush (each background flush is bounded by `max(10 × -pitr-interval,
+  1m)`), held checkpoints proceed once the retained log bytes of all archived
+  node-log groups on the node exceed `-pitr-retention-ceiling-bytes` (default
+  1 GiB), and the truncated entries become gaps. The ceiling is per node
+  because the node log is shared: a held group also delays reclaim of
+  segments other groups use. Keep it below the node log's free disk margin.
+  Per-group WAL groups are not held. A follower that installs a leader
+  snapshot skips entries it never received; that gap cannot be prevented,
+  only recorded.
+- **Timestamps are archived-by times.** A record's timestamp is the node's
+  wall clock when the archiver read the entry as committed, never earlier
+  than the previous record's. The entry committed at or before that time.
+  While archiving is healthy the difference is at most one `-pitr-interval`
+  plus the flush duration; after a failed flush or an archiver outage the
+  entries are re-read and the difference grows by the outage length.
+  `--to-timestamp` selects records archived by that time, a time after the
+  last record fails with `ErrTargetOutOfRange` naming the latest recoverable
+  time, and `export` prints the LSN and time it exported through.
+- **Metrics.** `serve-node` exports archive lag, flush failures, gaps, and
+  ceiling state on `/metrics` ([observability](observability.md)); flush
+  errors and gaps are also logged to stderr.
 
 ## Rules and limitations
 
@@ -167,10 +218,13 @@ the byte-identical manifest and journals.
   global index.
 - Copying live RF3 backups off-host, scheduling, and target plan assembly remain
   operator-provided. No RPO/RTO or cross-build restore is provided.
+- Point-in-time database restore does not exist. It would need base snapshots
+  taken at known archive positions and a replay of archived entries into a
+  store; the Raft log archive provides neither.
 
 ## Source map
 
 - Backup: [internal/clusterbackup/repository.go](../../internal/clusterbackup/repository.go), [gateway/backup_operation.go](../../gateway/backup_operation.go), [internal/gatewayruntime/serve_backup.go](../../internal/gatewayruntime/serve_backup.go)
-- Continuous PITR: [internal/pitr/pitr.go](../../internal/pitr/pitr.go), [internal/pitr/archive.go](../../internal/pitr/archive.go), [internal/pitr/store_s3.go](../../internal/pitr/store_s3.go)
+- Raft log archive: [cmd/vibedb-shard/pitr_archiver.go](../../cmd/vibedb-shard/pitr_archiver.go), [internal/pitr/continuity.go](../../internal/pitr/continuity.go), [internal/pitr/pitr.go](../../internal/pitr/pitr.go), [internal/pitr/ops.go](../../internal/pitr/ops.go), [internal/pitr/store_s3.go](../../internal/pitr/store_s3.go), checkpoint hold [internal/raftmember/node_checkpoint.go](../../internal/raftmember/node_checkpoint.go)
 - Restore: [internal/clusterrestore/controller.go](../../internal/clusterrestore/controller.go), [cmd/vibedb-shard/adopt_restored_rf3.go](../../cmd/vibedb-shard/adopt_restored_rf3.go)
 - CI gate: [`restore-rf3-external.yml`](../../.github/workflows/restore-rf3-external.yml)

@@ -11,13 +11,13 @@ has no endorsed entries.
 
 | Question | Tool | Establishes |
 | --- | --- | --- |
-| Did a hot path allocate more? | `go run ./bench/gate` | Same-machine `allocs/op` (0 increase) and `B/op` (≤5% increase) vs Git base; never gates time |
+| Did a hot path allocate more? | `go run ./bench/gate` | Same-machine `allocs/op` (0 increase) and `B/op` (≤5% increase) vs Git base for seven curated benchmarks (`BenchmarkFileStoreCreateFromFloor` gates `B/op` only); never gates time |
 | Single embedded workload | `bench/competitive/cmd/mixed` | Isolated latency, throughput, memory, and disk |
-| Comparable repeated runs | `cmd/mixedsuite` | Latin-square execution order + raw per-run TSV |
-| File & RSS footprint | `cmd/footprint` | Apparent bytes, allocated blocks, Go memory, RSS |
-| Churn disk growth / saturation | `cmd/churndisk`, `cmd/saturation` | Bounded disk growth and host-specific plateau |
-| Snapshot pressure / SQL overhead | `cmd/snapshotpressure`, `cmd/sqlsurface` | Pinned-snapshot cost; embedded SQL / pgwire overhead |
-| Cold open / out-of-RAM streaming | `cmd/lifecycle`, `cmd/outofram` | Isolated lifecycle timers; streaming bounds |
+| Comparable repeated runs | `bench/competitive/cmd/mixedsuite` | Latin-square execution order + raw per-run TSV |
+| File & RSS footprint | `bench/competitive/cmd/footprint` | Apparent bytes, allocated blocks, Go memory, RSS |
+| Churn disk growth / saturation | `bench/competitive/cmd/churndisk`, `bench/competitive/cmd/saturation` | Bounded disk growth and host-specific plateau |
+| Snapshot pressure / SQL overhead | `bench/competitive/cmd/snapshotpressure`, `bench/competitive/cmd/sqlsurface` | Pinned-snapshot cost; embedded SQL / pgwire overhead |
+| Cold open / out-of-RAM streaming | `bench/competitive/cmd/lifecycle`, `bench/competitive/cmd/outofram` | Isolated lifecycle timers; streaming bounds |
 | RF3 fault survival | `go run ./bench/rf3chaos` | External-process fault evidence for one exact build |
 | Random-key batch ingest | `TestRandomKeyBatchIngestReport`, `BenchmarkRandomKeyBatchIngest` (`store/durable`) | Leaf splits, durable syncs by kind, and leaf fill per window of operations |
 
@@ -31,8 +31,9 @@ go run ./bench/gate
 go run ./bench/gate -base <commit>
 ```
 
-Local default compares against the merge base of `main`; CI (`bench-gate.yml`)
-passes the exact PR base.
+Local default compares against the merge base of `main`. CI runs the gate
+only on pull requests (`bench-gate.yml`), passing the exact PR base; pushes to
+`main` are not gated.
 
 ## Comparison and publication rules
 

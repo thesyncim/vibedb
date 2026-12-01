@@ -79,9 +79,11 @@ count, and replication factor are independent.
   (`internal/distributedtxn`) coordinate HLC global MVCC `ReadCut` snapshots
   (`internal/hlc`).
 - **Topology changes:** Replica moves, online 3↔4 scaling, and hot-shard
-  splits are durable, catalog-fenced operations driven by CAS-fenced
-  active-standby controller leases (`internal/controllerlease`), moving state
-  via certified snapshots rather than Raft `MsgSnap`.
+  splits are durable, catalog-fenced operations that move state via certified
+  snapshots rather than Raft `MsgSnap`. An active-standby controller lease
+  (`internal/controllerlease`) gates the controllers only when
+  `-controller-lease-dir` is set; it defaults to empty, `vibedb cluster dev`
+  never sets it, and it has in-process tests only.
 
 ## Key tradeoffs and boundaries
 
