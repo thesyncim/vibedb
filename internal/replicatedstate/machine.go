@@ -1995,6 +1995,12 @@ func (m *Machine) ObserveSchemaTransition(command []byte) (uint64, bool, error) 
 		return 0, false, fmt.Errorf("%w: %v", ErrApplyPoisoned, poison)
 	}
 	state := m.state
+	if !m.schemaTransitioned && state.TransitionRefusal.Digest == TransitionCommandDigest(command) {
+		// The exact command reached the log and was refused at apply: the
+		// source bundle is unchanged and this command can never commit.
+		return state.Applied, false, fmt.Errorf("%w: schema transition at %d",
+			ErrTransitionRefused, state.TransitionRefusal.Applied)
+	}
 	if !m.schemaTransitioned || state.LastKind != RecordSchema ||
 		state.LastEntryType != pb.EntryNormal || state.LastTerm == 0 ||
 		state.Binding != schemaTransitionBinding(transition) ||

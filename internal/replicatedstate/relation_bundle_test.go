@@ -686,7 +686,7 @@ func TestRelationBundleBatchPublishesOnePhysicalUpdateAndUsesLogicalIndexOverlay
 	if got := bundleCompletionResult(t, fixture.machine, commands[0]); got != ResultApplied {
 		t.Fatalf("first bundle result = %d", got)
 	}
-	if got := bundleCompletionResult(t, fixture.machine, commands[1]); got != ResultIndexConflict {
+	if got := bundleCompletionResult(t, fixture.machine, commands[1]); got != ResultUniqueIndexViolation {
 		t.Fatalf("overlay uniqueness result = %d", got)
 	}
 	if value, found, readErr := fixture.base.Collection.AppendRaw(nil, []byte("doc-1")); readErr != nil || !found || !bytes.Equal(value, []byte(`{"email":"a","n":1}`)) {
@@ -951,7 +951,7 @@ func TestRelationBundleAtomicBaseLocalAndGlobalIndexApply(t *testing.T) {
 	if _, err := fixture.machine.ApplyNormal(normalMeta(4), conflict); err != nil {
 		t.Fatal(err)
 	}
-	if bundleCompletionResult(t, fixture.machine, conflict) != ResultIndexConflict {
+	if bundleCompletionResult(t, fixture.machine, conflict) != ResultUniqueIndexViolation {
 		t.Fatal("global uniqueness conflict did not settle deterministically")
 	}
 	if _, found, err := fixture.base.Collection.AppendRaw(nil, []byte("doc-2")); err != nil || found {

@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
 	"github.com/thesyncim/vibedb/internal/storeio"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -101,7 +102,7 @@ func TestDevTableSchemaGrammarRefusesPreciseShapes(t *testing.T) {
 		{base + "CREATE INDEX i ON other (a)", nil, `names table "other"`},
 		{base + "CREATE INDEX i ON t (a); CREATE INDEX i ON t (b)", nil, "declared twice"},
 		{base + "CREATE INDEX i ON t USING tin (a)", nil, `access method "tin"`},
-		{base + "CREATE UNIQUE INDEX i ON t (a, b)", nil, "has 2 columns"},
+		{base + "CREATE UNIQUE INDEX i ON t (a, b)", nil, "keyed by exactly one column"},
 		{base + "CREATE INDEX i ON t (a, b)", []string{"i"}, "has 2 columns"},
 		{base + "CREATE UNIQUE INDEX i ON t (id)", nil, "repeats the primary key"},
 		{base + "CREATE INDEX i ON t (a)", []string{"j"}, `--global-index "j" names no index`},
@@ -124,6 +125,58 @@ func TestDevTableSchemaGrammarRefusesPreciseShapes(t *testing.T) {
 		if _, _, err := parseDevTableDDL(source); err == nil {
 			t.Fatalf("live DDL accepted %q", source)
 		}
+	}
+}
+
+// Every declaration provisioned through --table-schema or the live
+// /create-table grammar passes the cluster DDL validator's provisioning
+// profile: what online DDL refuses because no cluster write enforces it is
+// refused here by the same name, and only the provisioning-only UNIQUE index
+// (a unique global relation every write checks) is accepted beyond it.
+func TestDevTableSchemaRefusesWhatTheClusterDoesNotEnforce(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		reason string
+	}{
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x')", "a column DEFAULT"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER CHECK (n > 0))", "a column CHECK constraint"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER, CHECK (n > 0))", "CHECK constraints"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT REFERENCES other (id))", "FOREIGN KEY"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT UNIQUE)", "a column UNIQUE constraint"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT, UNIQUE (a))", "UNIQUE constraints"},
+		{"CREATE TABLE t (id SERIAL PRIMARY KEY)", "SERIAL"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, n INTEGER GENERATED ALWAYS AS IDENTITY)", "GENERATED AS IDENTITY"},
+		{"CREATE TABLE t (a TEXT, b TEXT, PRIMARY KEY (a, b))", "exactly one single-column PRIMARY KEY"},
+		{"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT); CREATE UNIQUE INDEX i ON t (a) WHERE a IS NOT NULL", "no access method, WHERE, or INCLUDE"},
+	} {
+		_, err := declareDevTableSchema(tc.source, nil)
+		var unsupported *sqlast.FeatureNotSupportedError
+		if err == nil || !errors.Is(err, errDevCluster) || !errors.As(err, &unsupported) || !strings.Contains(err.Error(), tc.reason) {
+			t.Fatalf("%q err=%v want a named refusal %q", tc.source, err, tc.reason)
+		}
+		if !strings.Contains(tc.source, "INDEX") {
+			if _, _, err := parseDevTableDDL(tc.source); err == nil || !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("live /create-table %q err=%v want %q", tc.source, err, tc.reason)
+			}
+		}
+	}
+	// The shard preparer, which every provisioning path (dev, serve manifests,
+	// the operator) reaches, applies the same profile to its CREATE TABLE.
+	err := sqldriver.ValidateReplicatedChildSchemaDefinition("t", "/id",
+		"CREATE TABLE t (id TEXT PRIMARY KEY, a TEXT DEFAULT 'x')", nil, nil)
+	if err == nil || !errors.Is(err, sqldriver.ErrReplicatedShardStoreProfile) || !strings.Contains(err.Error(), "a column DEFAULT") {
+		t.Fatalf("preparer accepted an unenforced DEFAULT: %v", err)
+	}
+	// Online DDL refuses CREATE UNIQUE INDEX; provisioning accepts it.
+	unique, err := sqlast.ParseStatement("CREATE UNIQUE INDEX i ON t (a)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.ValidateClusterDDL("CREATE UNIQUE INDEX i ON t (a)", unique); err == nil {
+		t.Fatal("online DDL accepted CREATE UNIQUE INDEX")
+	}
+	if err := sqldriver.ValidateClusterSchemaStatement("CREATE UNIQUE INDEX i ON t (a)", unique, sqldriver.ClusterSchemaProvisioning); err != nil {
+		t.Fatalf("provisioning refused a single-column UNIQUE index: %v", err)
 	}
 }
 

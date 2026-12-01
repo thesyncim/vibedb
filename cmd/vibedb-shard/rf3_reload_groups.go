@@ -399,6 +399,15 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 			wal: item.recoveryLog(), base: item.base.Clone(), applyID: item.applyIdentity, apply: item.apply}
 		schemas.mu.Unlock()
 		current.Groups = append(current.groupBundles(), bundle)
+		// Node-log groups are discovered by the archiver; a per-group WAL
+		// appended here must be registered explicitly.
+		if current.PITR != nil && current.PITR.runtime != nil {
+			if src, ok := legacyPITRGroupSource(*item); ok {
+				if err := current.PITR.runtime.archiver.Load().RegisterGroup(src); err != nil {
+					fmt.Fprintf(os.Stderr, "RF3 PITR archive registration of reloaded group %q failed: %v\n", src.Name, err)
+				}
+			}
+		}
 		if current.Gateway != nil && current.Gateway.PGListenAddress != "" && identity.MemberID == 1 {
 			// Prefer electing the replica co-located with the primary PG frontend
 			// on initial table load once startup read-authority quarantine clears,

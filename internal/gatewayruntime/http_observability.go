@@ -40,11 +40,13 @@ type ObservabilitySource struct {
 	Dist            func() *gateway.DistributedMetrics
 	Controller      func() *gatewayControllerMetrics
 	ControllerLease func() controllerlease.Status
-	ClusterVersion  func() (local clusterversion.NodeVersion, active clusterversion.Version)
 	ResourceGuard   func() resourceguard.Snapshot
 	PGWire          func() pgwire.MetricsSnapshot
 	DurableRequests func() gateway.DurableRequestStallSnapshot
 	TxnRecovery     func() gateway.DurableRequestRecoverySnapshot
+	// NodeMetrics appends node-owned metric families (for example the Raft
+	// log archive of an embedding serve-node) in Prometheus text format.
+	NodeMetrics func(*bytes.Buffer)
 	// TLS lists the process's live renewable profiles. Scrapes read each
 	// published credential's expiry lock-free, so reloads need no update.
 	TLS []ObservedTLSProfile
@@ -138,15 +140,13 @@ func NewObservabilityHandler(src ObservabilitySource) http.Handler {
 			writePrometheusResourceGuardMetrics(&buf, src.ResourceGuard())
 		}
 		writePrometheusProcessResourceMetrics(&buf)
+		if src.NodeMetrics != nil {
+			src.NodeMetrics(&buf)
+		}
 		if src.PGWire != nil {
 			writePrometheusPGWireMetrics(&buf, src.PGWire())
 		}
-		localVer := clusterversion.LocalNodeVersion()
-		activeVer := clusterversion.Version{}
-		if src.ClusterVersion != nil {
-			localVer, activeVer = src.ClusterVersion()
-		}
-		writePrometheusClusterVersionMetrics(&buf, localVer, activeVer)
+		writePrometheusClusterVersionMetrics(&buf, clusterversion.LocalNodeVersion())
 		writePrometheusTLSMetrics(&buf, src.TLS)
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -350,10 +350,10 @@ func writePrometheusControllerLeaseMetrics(buf *bytes.Buffer, st controllerlease
 	fmt.Fprintf(buf, "vibedb_controller_lease_candidate{holder=%q} %d\n", st.Holder, candidateVal)
 }
 
-func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversion.NodeVersion, active clusterversion.Version) {
-	if !local.Valid() {
-		local = clusterversion.LocalNodeVersion()
-	}
+// writePrometheusClusterVersionMetrics exports the running binary's version
+// window. No runtime component negotiates a cluster-wide active version, so
+// none is exported.
+func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversion.NodeVersion) {
 	buf.WriteString("# HELP vibedb_cluster_binary_version_info Running VibeDB binary cluster protocol version window.\n")
 	buf.WriteString("# TYPE vibedb_cluster_binary_version_info gauge\n")
 	fmt.Fprintf(
@@ -363,11 +363,6 @@ func writePrometheusClusterVersionMetrics(buf *bytes.Buffer, local clusterversio
 		local.MinSupported.String(),
 		local.MaxSupported.String(),
 	)
-	if active.Valid() {
-		buf.WriteString("# HELP vibedb_cluster_active_version_info Negotiated cluster-wide active feature version.\n")
-		buf.WriteString("# TYPE vibedb_cluster_active_version_info gauge\n")
-		fmt.Fprintf(buf, "vibedb_cluster_active_version_info{active=%q} 1\n", active.String())
-	}
 }
 
 func writePrometheusTLSMetrics(buf *bytes.Buffer, profiles []ObservedTLSProfile) {

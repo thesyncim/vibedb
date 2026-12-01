@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/clusterversion"
 	"github.com/thesyncim/vibedb/internal/controllerlease"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -199,9 +198,6 @@ func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 		ControllerLease: func() controllerlease.Status {
 			return controllerlease.Status{Holder: "frontend-1", Epoch: 4, Leader: true}
 		},
-		ClusterVersion: func() (clusterversion.NodeVersion, clusterversion.Version) {
-			return clusterversion.LocalNodeVersion(), clusterversion.V1_1
-		},
 	})
 	rec = httptest.NewRecorder()
 	h2.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -214,11 +210,13 @@ func TestObservabilityHandlerHealthzReadyzAndMethodEnforcement(t *testing.T) {
 		`vibedb_controller_lease_epoch{holder="frontend-1"} 4`,
 		`vibedb_controller_lease_candidate{holder="frontend-1"} 1`,
 		`vibedb_cluster_binary_version_info{current="1.1",min_supported="1.0",max_supported="1.1"} 1`,
-		`vibedb_cluster_active_version_info{active="1.1"} 1`,
 	} {
 		if !strings.Contains(body2, want) {
 			t.Fatalf("/metrics missing %q\nfull body:\n%s", want, body2)
 		}
+	}
+	if strings.Contains(body2, "vibedb_cluster_active_version_info") {
+		t.Fatalf("/metrics exports an active cluster version no runtime component negotiates:\n%s", body2)
 	}
 
 	// 8. ResourceGuard watermarks and rejection counters are exported on /metrics.

@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Observability
 
-VibeDB exposes five observation surfaces. All counters are process-local and
+VibeDB exposes four observation surfaces. All counters are process-local and
 reset on restart; derive rates and alerting externally.
 
 ## Observation surfaces
@@ -10,7 +10,6 @@ reset on restart; derive rates and alerting externally.
 | Surface | Endpoint / trigger | What it exposes |
 | --- | --- | --- |
 | **Prometheus & probes** | `-metrics-http-listen` (`/metrics`, `/healthz`, `/readyz`) on `vibedb-gateway serve` and `vibedb-shard serve-node` | Prometheus v0.0.4 metrics, cumulative read/write histograms, and drain-aware readiness |
-| **OpenTelemetry tracing** | `internal/tracing` (OTLP/HTTP exporter + W3C `traceparent`) | Distributed tracing with no third-party dependency; zero allocations when disabled or unsampled (`TestDisabledAndUnsampledZeroAllocs`) |
 | **SQL live introspection** | `pg_stat_activity`, `pg_stat_statements`, `pg_stat_statements_reset()` over `pgwire` | Active sessions, backend PIDs, and lock-free normalized SQL latency/call/row stats |
 | **Slow-query observer** | `-slow-query-threshold <duration>` | Structured stderr log entries for reads/writes exceeding the latency threshold |
 | **Native `metrics` RPC & `SIGUSR1`** | `{"op":"metrics"}` (mTLS, `topology` capability) / `kill -USR1 <serve-node-pid>` | JSON gateway/RF3/controller snapshot; detached `<node-dir>/rf3-diagnostics.json` |
@@ -45,6 +44,7 @@ curl -s http://127.0.0.1:9090/metrics
 | TLS expiry | `vibedb_tls_cert_not_after_seconds{profile="gateway"\|"node",certificate="leaf"\|"chain"}` | gauge | Unix time the loaded leaf (`leaf`) or the earliest certificate in the presented chain (`chain`) expires; current after every `SIGHUP` reload |
 | `ResourceGuard` | `vibedb_resource_memory_bytes`, `vibedb_resource_memory_limit_bytes`, `vibedb_resource_disk_free_bytes`, `vibedb_resource_disk_min_free_bytes`, `vibedb_resource_watermark_tripped`, `vibedb_resource_admission_rejections_total` | gauge / counter | Hard process memory & free-disk admission watermarks and rejections |
 | Host limits | `vibedb_resource_memory_sample_source{source="rss_anon"\|"runtime_mapped"}`, `vibedb_resource_offheap_mapped_bytes`, `vibedb_resource_cgroup_memory_limit_bytes`, `vibedb_process_fd_limit`, `vibedb_process_open_fds` | gauge | What `vibedb_resource_memory_bytes` measures, mapped off-heap arena bytes, the cgroup limit read at startup (if finite), and soft `RLIMIT_NOFILE` against open descriptors |
+| Raft log archive (`serve-node` with `-pitr-*`) | `vibedb_pitr_archive_lag_entries`, `vibedb_pitr_archive_lag_seconds`, `vibedb_pitr_archived_records_total`, `vibedb_pitr_flush_failures_total`, `vibedb_pitr_gaps_total`, `vibedb_pitr_gap_entries_total`, `vibedb_pitr_retained_log_bytes`, `vibedb_pitr_retention_ceiling_bytes`, `vibedb_pitr_retention_ceiling_exceeded`, `vibedb_pitr_retention_ceiling_releases_total`, `vibedb_pitr_held_checkpoint_attempts_total` | gauge / counter | Committed entries not yet archived (behind each group's commit index, measured at each flush) and seconds since the archiver was last caught up; failed flush rounds; gap records and the entries they cover; retained node-log bytes (measured after a failed flush) against `-pitr-retention-ceiling-bytes` and whether checkpoints currently bypass the [hold](backup-restore.md#raft-log-archiving-and-wal-export) |
 | `pgwire` & SQL | `vibedb_pgwire_sessions`, `vibedb_pgwire_statements_tracked`, `vibedb_pgwire_statement_calls_total`, `vibedb_pgwire_statement_rows_total`, `vibedb_pgwire_statement_exec_seconds_total` | gauge / counter | Active sessions by state and cumulative `pg_stat_statements` totals |
 
 ### Durable request stall reasons
@@ -169,10 +169,14 @@ run `vibedb cluster status --json`.
 - Pair VibeDB metrics with host CPU, disk, and network telemetry; memory and
   descriptor headroom are exported above. Shard-only `serve-rf3` has no
   Prometheus endpoint.
+- There is no distributed tracing. `internal/tracing` (an OTLP/HTTP span
+  exporter and W3C `traceparent` codec) has tests but no importer: no
+  command or library package creates a span or exports one.
 
 ## Source map
 
 - HTTP `/metrics`, `/healthz`, `/readyz`: [internal/gatewayruntime/http_observability.go](../../internal/gatewayruntime/http_observability.go), [serve_metrics.go](../../internal/gatewayruntime/serve_metrics.go)
 - Gateway & distributed counters: [gateway/metrics.go](../../gateway/metrics.go), [gateway/replicated_read_serving_metrics.go](../../gateway/replicated_read_serving_metrics.go), [gateway/replicated_request_stall.go](../../gateway/replicated_request_stall.go), [gateway/replicated_request_recovery.go](../../gateway/replicated_request_recovery.go), [gateway/distributed_metrics.go](../../gateway/distributed_metrics.go), [internal/servicemetrics/service.go](../../internal/servicemetrics/service.go)
 - Node diagnostics & `pg_stat_*`: [cmd/vibedb-shard/rf3_diagnostics.go](../../cmd/vibedb-shard/rf3_diagnostics.go), [pgwire/catalog_virtual_tables.go](../../pgwire/catalog_virtual_tables.go)
-- OpenTelemetry tracing: [internal/tracing/tracer.go](../../internal/tracing/tracer.go), [internal/tracing/otlp_exporter.go](../../internal/tracing/otlp_exporter.go), [internal/tracing/traceparent.go](../../internal/tracing/traceparent.go)
+- Raft log archive metrics: [cmd/vibedb-shard/pitr_archiver.go](../../cmd/vibedb-shard/pitr_archiver.go)
+- Unwired tracing library: [internal/tracing/tracer.go](../../internal/tracing/tracer.go)

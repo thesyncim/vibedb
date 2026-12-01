@@ -150,3 +150,28 @@ func BenchmarkWriteGatewayDistributedMetrics(b *testing.B) {
 		}
 	}
 }
+
+// TestWriteGatewayMetricsDoesNotAllocate asserts the gateway metrics
+// encoding's zero-allocation contract for the process and distributed
+// responses; the benchmarks above only report it.
+func TestWriteGatewayMetricsDoesNotAllocate(t *testing.T) {
+	process := gateway.MetricsSnapshot{RouteSingle: 1, ShardsFanned: 2, BytesReturned: 3}
+	distributed := testGatewayDistributedMetrics(t)
+	var output bytes.Buffer
+	output.Grow(8192)
+	writer := vibejson.NewWriter(&output)
+	for _, test := range []struct {
+		name     string
+		response *serveResponse
+	}{{"process", &serveResponse{Metrics: &process}}, {"distributed", &serveResponse{DistributedMetrics: distributed}}} {
+		allocs := testing.AllocsPerRun(1000, func() {
+			output.Reset()
+			if err := writeServeResponse(writer, test.response); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("%s metrics encoding allocs=%v, want 0", test.name, allocs)
+		}
+	}
+}

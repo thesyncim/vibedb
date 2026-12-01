@@ -20,8 +20,10 @@ const (
 	// PhaseArtifacts builds the child artifacts from the capture.
 	PhaseArtifacts
 	// PhaseStage stages children, translates the unsealed tail, and proposes
-	// the seal. A proposed seal that does not apply (a write raced it) leaves
-	// the split here: the tail must catch up before the next attempt.
+	// the seal. A seal that a write or transaction raced into the log ahead of
+	// it applies as a recorded refusal (binding unchanged on every replica)
+	// and leaves the split here: the tail must catch up before the next
+	// attempt.
 	PhaseStage
 	// PhaseSeal is reached once the sealed source binding is observed: the
 	// tail translates up to the seal entry.

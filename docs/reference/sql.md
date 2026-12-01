@@ -121,10 +121,12 @@ RETURNING t.id, t.balance;
   PostgreSQL 15+ `MERGE INTO` (`WHEN [NOT] MATCHED [AND ...] THEN UPDATE |
   DELETE | INSERT | DO NOTHING`), data-modifying CTEs, `ORDER BY ... LIMIT`,
   and `RETURNING`. Primary keys cannot be modified in place.
-- **RF3 gateway boundary:** Autocommit SQL writes support `INSERT VALUES`
+- **RF3 gateway boundary:** Standalone SQL writes support `INSERT VALUES`
   (including branch-aware `ON CONFLICT`), `INSERT ... SELECT`, and exact-PK or
   non-PK `UPDATE`/`DELETE` guarded by old-length + SHA-256 CAS fencing;
   `ORDER BY`/`LIMIT` and nested targets remain fenced on RF3 mutations.
+  `RETURNING` and `BEGIN`…`COMMIT` blocks follow
+  [PostgreSQL wire](../api/pgwire.md).
   Interactive multi-shard transactions with HLC global MVCC live in
   `internal/distributedtxn`.
 

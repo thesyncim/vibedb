@@ -35,6 +35,10 @@ type DurableRequestTerminalResult struct {
 	Terminal requestledger.TerminalRecord
 	Revision uint64
 	Applied  uint64
+	// AbortRefusal is the data refusal a participant voted when the request
+	// aborted for its data, or zero. It is reported to the invocation that
+	// drove the request and is not part of the durable terminal record.
+	AbortRefusal uint32
 }
 
 type durableExecutionPinClient interface {

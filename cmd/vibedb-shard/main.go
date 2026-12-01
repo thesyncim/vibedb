@@ -186,9 +186,8 @@ func runServe(args []string) int {
 		usage()
 		return 2
 	}
-	pitrCfg, err := pitrFlags.config()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error PITR configuration: %v\n", err)
+	if pitrFlags.set() {
+		fmt.Fprintf(os.Stderr, "error PITR configuration: %v: it has no Raft log to archive; use serve-rf3 or serve-node\n", errPITRLegacyServe)
 		return 2
 	}
 	var authenticated *servicetls.Server
@@ -278,23 +277,6 @@ func runServe(args []string) int {
 	// Close the server when the process is signaled, which unblocks Serve.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	var pitrArchiver *pitrShardArchiver
-	if pitrCfg != nil && pitrCfg.Enabled() {
-		pitrCfg.NodeID = fmt.Sprintf("%s/%s", *distName, *shard)
-		pitrArchiver, err = newPITRShardArchiver(ctx, *pitrCfg, nil)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error start PITR archiver: %v\n", err)
-			return 1
-		}
-		pitrArchiver.Start(ctx)
-		defer func() {
-			flushCtx, cancelFlush := context.WithTimeout(context.Background(), rf3PITRShutdownFlushTimeout)
-			defer cancelFlush()
-			if closeErr := pitrArchiver.Close(flushCtx); closeErr != nil {
-				fmt.Fprintf(os.Stderr, "error flush PITR archiver on shutdown: %v\n", closeErr)
-			}
-		}()
-	}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()

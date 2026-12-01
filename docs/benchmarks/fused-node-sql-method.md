@@ -7,6 +7,14 @@
 (`--candidate-ref`, physical-node RF3 with 3 or 6 nodes) and CockroachDB
 v26.3.1 (pinned by digest, RF3, inter-node TLS, 512 MiB cache + 512 MiB SQL
 memory/node) in isolated Docker containers (12 CPUs, 24 GiB RAM, swap off).
+Both VibeDB revisions run `vibedb cluster dev --replicas 3 --node-log` (the
+candidate also with `--physical-nodes`); the script passes no cache, memory,
+or sync flag and no `GOMEMLIMIT`, so each process runs with its default
+memory admission and Go soft limit, which derive from the container's cgroup
+limit ([limits](../reference/limits.md#process-memory-and-file-descriptors));
+`--parent-arg`/`--candidate-arg` append extra flags, and each report's
+`server_argv` records the exact command. The script changes one CockroachDB cluster setting (host-based
+authentication) and no storage or sync setting.
 
 ## Run
 

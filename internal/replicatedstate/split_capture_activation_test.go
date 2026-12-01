@@ -486,9 +486,15 @@ func TestSplitCaptureActivationRetiredEpochReplayIdempotentAndFailClosed(t *test
 		t.Fatalf("crafted old-binding activation outcome=%+v captures=%d, want ResultStaleFence/1", completion, captures)
 	}
 
-	// 4) Re-applying the already-retired RecordOwnership (N -> N+1) at a new index fails closed.
-	if _, err := f.machine.ApplyNormal(normalMeta(9), encoded1); !errors.Is(err, ErrOwnershipTransition) {
-		t.Fatalf("re-applying retired RecordOwnership at new index err=%v, want ErrOwnershipTransition", err)
+	// 4) Re-applying the already-retired RecordOwnership (N -> N+1) at a new
+	// index is a recorded refusal: the binding stays at N+1.
+	before := f.machine.state.Binding
+	if _, err := f.machine.ApplyNormal(normalMeta(9), encoded1); err != nil {
+		t.Fatalf("re-applying retired RecordOwnership at new index err=%v", err)
+	}
+	if f.machine.state.Binding != before || f.machine.state.LastKind != RecordTransitionRefused ||
+		f.machine.state.TransitionRefusal.Reason != TransitionRefusedCoordinates {
+		t.Fatalf("re-applied RecordOwnership state = %+v", f.machine.state)
 	}
 }
 

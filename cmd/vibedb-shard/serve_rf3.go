@@ -701,6 +701,8 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, nodeOwner.Close()) }()
+	// The checkpoint hold must be installed before any group Runtime ticks.
+	preparePITRRuntime(manifest.PITR, profile, nodeOwner)
 	enrollmentPeerStore, err := openRF3EnrollmentPeerStore(manifest.ReplicaControl.SourceDataRoot)
 	if err != nil {
 		return err
@@ -1605,7 +1607,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	var pitrArchiver *pitrShardArchiver
 	if manifest.PITR != nil && manifest.PITR.Enabled() && primary == nil && !frontendStartupCanceled {
 		var pitrErr error
-		pitrArchiver, pitrErr = startRF3PITRArchiver(parent, *manifest.PITR, preparedSet.groups)
+		pitrArchiver, pitrErr = startRF3PITRArchiver(parent, manifest.PITR, preparedSet.groups, nodeOwner)
 		if pitrErr != nil {
 			primary = fmt.Errorf("RF3 PITR archiver startup: %w", pitrErr)
 		}
