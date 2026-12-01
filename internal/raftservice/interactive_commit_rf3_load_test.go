@@ -21,8 +21,8 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// interactiveLoadIterationsEnvironment repeats every configuration of
-// TestInteractiveCommitRF3ConcurrentLoad; the default is one pass.
+// interactiveLoadIterationsEnvironment runs every configuration of
+// TestInteractiveCommitRF3ConcurrentLoad that many times each.
 const interactiveLoadIterationsEnvironment = "VIBEDB_INTERACTIVE_LOAD_ITERATIONS"
 
 // interactiveLoadCommits is the number of concurrent two-group COMMITs one
@@ -60,16 +60,21 @@ func TestInteractiveCommitRF3ConcurrentLoad(t *testing.T) {
 	if testing.Short() {
 		t.Skip("RF3 concurrent COMMIT load")
 	}
-	iterations := 1
+	// By default one fault-free and one faulted configuration run once; the
+	// environment variable runs all six that many times each.
+	iterations, full := 1, false
 	if raw := os.Getenv(interactiveLoadIterationsEnvironment); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed <= 0 {
 			t.Fatalf("%s=%q: want a positive count", interactiveLoadIterationsEnvironment, raw)
 		}
-		iterations = parsed
+		iterations, full = parsed, true
 	}
 	for _, lanes := range []int{1, 2, 8} {
 		for _, faults := range []bool{false, true} {
+			if !full && !(lanes == 2 && !faults || lanes == 8 && faults) {
+				continue
+			}
 			t.Run(fmt.Sprintf("lanes=%d/faults=%t", lanes, faults), func(t *testing.T) {
 				for iteration := range iterations {
 					t.Run(strconv.Itoa(iteration), func(t *testing.T) {

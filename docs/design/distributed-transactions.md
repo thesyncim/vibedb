@@ -173,9 +173,9 @@ a shard before `COMMIT`.
   bytes pass 8 MiB does it run the exact lowering. A block is thus refused
   for size at the statement that crosses a limit
   (`TestInteractiveLimitTrackerAgreesWithGlobalIndexes`). `COMMIT` lowers
-  exactly again at the `COMMIT`-time catalog, so a catalog change between
-  the statement and `COMMIT` (a new index, a moved shard) can still refuse
-  the block with `54000` at `COMMIT`. The workspace (64 MiB) counts its undo log.
+  exactly again at the `COMMIT`-time catalog and refuses the block with
+  `54000` if that lowering exceeds a limit, so a catalog that changed after
+  the statements can still refuse at `COMMIT`. The workspace (64 MiB) counts its undo log.
 - **Issuer lanes:** A gateway commits on eight request-ledger issuer lanes
   under its internal authority. Their installation identities and request
   secrets are written to the gateway's local state

@@ -266,10 +266,22 @@ func (c *InteractiveCommitter) acquireUnpinned(ctx context.Context) (*interactiv
 		if c.laneAdmits(lane) {
 			return lane, nil
 		}
-		if !pinned[lane.slot] {
-			pinned[lane.slot] = true
-			seen++
+		if pinned[lane.slot] {
+			// Already passed over, with its one reclamation pass started:
+			// give it back and wait for a held lane rather than spinning
+			// passes over it.
+			c.lanes.release(lane)
+			timer := time.NewTimer(interactiveCommitBeginBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, context.Cause(ctx)
+			case <-timer.C:
+			}
+			continue
 		}
+		pinned[lane.slot] = true
+		seen++
 		c.reclaimInBackground(lane)
 	}
 	return nil, ErrInteractiveLanesPinned
