@@ -131,7 +131,7 @@ func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, r
 			preferred = 0
 			continue
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead, leaderCallBarrier)
 		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation: operation, Capability: serviceauthz.CapabilityDataRead,
 			Fence: state.Fence,

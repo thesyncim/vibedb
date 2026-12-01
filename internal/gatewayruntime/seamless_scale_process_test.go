@@ -42,6 +42,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clustercontrol"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -1531,6 +1532,17 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		t.Fatalf("reserve survivor PostgreSQL endpoints: %v", err)
 	}
 	pgListens := append([]string(nil), pgReservation.Addresses...)
+	// The original nodes' /metrics endpoints, reserved with the PostgreSQL
+	// endpoints and passed to cluster dev, so no peer port is allocated on
+	// them; the direct process set below serves them again.
+	metricsReservation, err := rf3testfixture.ReserveLoopbackAddresses(3)
+	if err != nil {
+		t.Fatalf("reserve metrics endpoints: %v", err)
+	}
+	metricsListens := append([]string(nil), metricsReservation.Addresses...)
+	if err := metricsReservation.Close(); err != nil {
+		t.Fatalf("release metrics endpoint reservations: %v", err)
+	}
 	if err := pgReservation.Close(); err != nil {
 		t.Fatalf("release PostgreSQL endpoint reservations: %v", err)
 	}
@@ -1544,6 +1556,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 
 	args := []string{"cluster", "dev", "--replicas", "3", "--physical-nodes", "3", "--root", state,
 		"--diagnostics-on-exit", "--shard-binary", shardBinary, "--pg-listens", strings.Join(pgListens, ","),
+		"--metrics-http-listens", strings.Join(metricsListens, ","),
 		"--tls-ca-certificate", caCertificate, "--tls-ca-key", caKey}
 	for _, table := range seamlessScaleTables {
 		args = append(args, "--table-schema", filepath.Join(root, table+".sql"))
@@ -1584,7 +1597,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 	// Bind the saved original endpoints before allocating any empty-node
 	// addresses. The bootstrap supervisor released those fixed ports above;
 	// reserving targets first could otherwise steal an original peer port.
-	physical := startSeamlessScalePhysicalCluster(t, ctx, shardBinary, cluster)
+	physical := startSeamlessScalePhysicalCluster(t, ctx, shardBinary, cluster, metricsListens)
 	listenerReservation, err := rf3testfixture.ReserveLoopbackAddresses(12)
 	if err != nil {
 		t.Fatalf("reserve empty-node listeners: %v", err)
@@ -2058,6 +2071,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 			// Restarting this process exercises durable operation recovery while
 			// the two survivor frontends and their sessions remain connected.
 			workload.MarkFault(time.Now())
+			physical.requireNoLeaderProposalAborts(t, ctx, "before the controller owner restart")
 			if err := physical.Restart(ctx, seamlessScaleControllerIndex); err != nil {
 				t.Fatalf("cycle %d restart controller owner during enrollment migration: %v", cycle+1, err)
 			}
@@ -2293,6 +2307,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		}
 
 		if cycle == 0 {
+			physical.requireNoLeaderProposalAborts(t, ctx, "before the first retiring node stops")
 			if err := physical.StopAt(ctx, firstRetiringIndex); err != nil {
 				t.Fatalf("cycle %d stop original node after safe_to_stop: %v", cycle+1, err)
 			}
@@ -2375,6 +2390,9 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 	// Stop every surviving catalog voter before
 	// starting any of them: sequential restarts would hide a bootstrap cycle.
 	live := []*seamlessScaleNodeProcess{physical.nodes[0], physical.nodes[survivorIndex], targetProcesses[len(targetProcesses)-1]}
+	physical.requireNoLeaderProposalAborts(t, ctx, "before the cold catalog restart")
+	t.Logf("scale leader watch aborts: barrier=%d read=%d proposal=%d",
+		physical.leaderAborts.Barrier, physical.leaderAborts.Read, physical.leaderAborts.Proposal)
 	for _, process := range live {
 		if err := process.StopContext(ctx); err != nil {
 			t.Fatalf("stop all catalog voters for cold recovery: %v", err)
@@ -3881,17 +3899,22 @@ func seamlessScaleProcessDirectOutcomes(processes []*seamlessScaleNodeProcess) [
 }
 
 type seamlessScalePhysicalCluster struct {
-	nodes []*seamlessScaleNodeProcess
+	nodes   []*seamlessScaleNodeProcess
+	metrics []string
+	// leaderAborts sums the leader-watch aborts each original node reported
+	// before it stopped or restarted.
+	leaderAborts gateway.LeaderCallCounters
 }
 
-func startSeamlessScalePhysicalCluster(t *testing.T, ctx context.Context, binary string, cluster seamlessScaleClusterManifest) *seamlessScalePhysicalCluster {
+func startSeamlessScalePhysicalCluster(t *testing.T, ctx context.Context, binary string, cluster seamlessScaleClusterManifest, metrics []string) *seamlessScalePhysicalCluster {
 	t.Helper()
-	physical := &seamlessScalePhysicalCluster{nodes: make([]*seamlessScaleNodeProcess, 0, len(cluster.NodeManifests))}
+	physical := &seamlessScalePhysicalCluster{nodes: make([]*seamlessScaleNodeProcess, 0, len(cluster.NodeManifests)), metrics: metrics}
 	for index, node := range cluster.NodeManifests {
 		if node.ServeManifest == "" {
 			t.Fatalf("physical node %d has no serve manifest", index+1)
 		}
-		physical.nodes = append(physical.nodes, launchSeamlessScaleNode(t, binary, node.ServeManifest, waitSeamlessScaleManifestGateway))
+		physical.nodes = append(physical.nodes, launchSeamlessScaleNode(t, binary, node.ServeManifest, waitSeamlessScaleManifestGateway,
+			"-metrics-http-listen", metrics[index]))
 	}
 	// Start every voter before waiting for a gateway: opening the replicated
 	// catalog requires a quorum of those same processes.
@@ -3906,6 +3929,23 @@ func startSeamlessScalePhysicalCluster(t *testing.T, ctx context.Context, binary
 		}
 	})
 	return physical
+}
+
+// requireNoLeaderProposalAborts checks every running original node's
+// gateway: no proposal may have been aborted by its leader watch. It runs
+// before any of them stops, since a node's counters end with its process.
+func (physical *seamlessScalePhysicalCluster) requireNoLeaderProposalAborts(t *testing.T, ctx context.Context, where string) {
+	t.Helper()
+	for index, process := range physical.nodes {
+		_, exited, _ := process.runtimeSnapshot()
+		select {
+		case <-exited:
+			continue
+		default:
+		}
+		physical.leaderAborts = addLeaderCallCounters(physical.leaderAborts,
+			requireNoLeaderProposalAborts(t, ctx, physical.metrics[index], fmt.Sprintf("%s, node %d", where, index+1)))
+	}
 }
 
 func (physical *seamlessScalePhysicalCluster) Restart(ctx context.Context, index int) error {
@@ -3939,9 +3979,10 @@ func startSeamlessScaleNodeReady(t *testing.T, ctx context.Context, binary, mani
 	return process
 }
 
-func launchSeamlessScaleNode(t *testing.T, binary, manifest string, ready func(context.Context, string) error) *seamlessScaleNodeProcess {
+func launchSeamlessScaleNode(t *testing.T, binary, manifest string, ready func(context.Context, string) error, extra ...string) *seamlessScaleNodeProcess {
 	t.Helper()
-	process := &seamlessScaleNodeProcess{command: exec.Command(binary, "serve-node", "-manifest", manifest, "-reload-prepared-groups"), diagnostic: new(rf3testfixture.ProcessDiagnostic), exited: make(chan struct{}), manifest: manifest, ready: ready}
+	args := append([]string{"serve-node", "-manifest", manifest, "-reload-prepared-groups"}, extra...)
+	process := &seamlessScaleNodeProcess{command: exec.Command(binary, args...), diagnostic: new(rf3testfixture.ProcessDiagnostic), exited: make(chan struct{}), manifest: manifest, ready: ready}
 	process.command.Env = seamlessScaleDiagnosticEnvironment()
 	for _, entry := range process.command.Env {
 		if table, ok := strings.CutPrefix(entry, seamlessScaleDiagnosticAbortTableEnv+"="); ok {

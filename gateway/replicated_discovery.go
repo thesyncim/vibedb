@@ -102,15 +102,18 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 	hedge := time.NewTimer(min(25*time.Millisecond, executor.attemptTimeout))
 	defer hedge.Stop()
 	var joined error
-	// Once every candidate has been probed and every one that answered named
-	// no leader, a sweep does not wait out the attempt timeout of a member
-	// that has already missed (a probe or a leader request it did not
-	// answer): it reports the retryable errReplicatedLeaderUnobserved and the
-	// caller sweeps again. A member never seen to miss is still waited for,
+	// Once every candidate has been probed, a majority of the candidates
+	// answered that they follow no leader, and no answer named one, no leader
+	// can be serving: a sweep then does not wait out the attempt timeout of a
+	// member that has already missed (a probe it did not answer, or a newer
+	// leader seen in its place). It reports the retryable
+	// errReplicatedLeaderUnobserved and the caller sweeps again. Probe errors
+	// are not evidence, and a member never seen to miss is still waited for,
 	// so a slow but live leader is not cut off.
 	var answered uint8
+	leaderless, namedLeader := 0, false
 	armSettle := func() bool {
-		if visited != uint8(1<<len(candidates))-1 {
+		if visited != uint8(1<<len(candidates))-1 || namedLeader || 2*leaderless <= len(candidates) {
 			return false
 		}
 		for index := range candidates {
@@ -199,6 +202,11 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 				joined = errors.Join(joined, catalogProbeResultError(result.endpoint, result.response, errReplicatedLeaderUnobserved))
 			} else {
 				joined = errors.Join(joined, errReplicatedLeaderUnobserved)
+			}
+			if result.response.State.LeaderID == 0 {
+				leaderless++
+			} else {
+				namedLeader = true
 			}
 			startNext(result.response.State.LeaderID)
 			if pending > 0 && armSettle() {

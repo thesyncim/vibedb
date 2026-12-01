@@ -92,7 +92,8 @@ func TestLeaderRequestHedgesPastAFrozenHintedLeader(t *testing.T) {
 	if endpoint, state, _ := executor.leaderHints.lookup(client.route); endpoint.Member != 1 || state.Fence.Term != 4 {
 		t.Fatalf("late term-3 answer regressed the hint to member %d term %d", endpoint.Member, state.Fence.Term)
 	}
-	if got := executor.ReadServingSnapshot(); got.LeaderProbeHedges != 1 || got.LeaderProbeHedgeWins != 1 {
+	if got := executor.ReadServingSnapshot(); got.LeaderHedges.Barrier != 1 || got.LeaderHedgeWins.Barrier != 1 ||
+		got.LeaderAborts.Barrier != 1 || got.LeaderAborts.Proposal != 0 {
 		t.Fatalf("leader hedge counters %+v", got)
 	}
 	// Later leader requests start from the new leader and never wait.
@@ -102,7 +103,7 @@ func TestLeaderRequestHedgesPastAFrozenHintedLeader(t *testing.T) {
 			t.Fatalf("later follower read err=%v elapsed=%s", err, time.Since(started))
 		}
 	}
-	if got := executor.ReadServingSnapshot(); got.LeaderProbeHedges != 1 {
+	if got := executor.ReadServingSnapshot(); got.LeaderHedges.Barrier != 1 {
 		t.Fatalf("later requests hedged again: %+v", got)
 	}
 }
@@ -166,7 +167,7 @@ func TestLeaderRequestHedgeNeverRegressesTheHint(t *testing.T) {
 	if !ok || endpoint.Member != client.leader || state.Fence.Term != 3 {
 		t.Fatalf("hint=%d term=%d ok=%t, want the slow leader kept", endpoint.Member, state.Fence.Term, ok)
 	}
-	if got := executor.ReadServingSnapshot(); got.LeaderProbeHedges == 0 || got.LeaderProbeHedgeWins != 0 {
+	if got := executor.ReadServingSnapshot(); got.LeaderHedges.Barrier == 0 || got.LeaderHedgeWins.Barrier != 0 || got.LeaderAborts.Barrier != 0 {
 		t.Fatalf("same-term probes superseded a live leader: %+v", got)
 	}
 	if executor.leaderHintMissed(client.route, client.leader) {
@@ -204,7 +205,7 @@ func TestLeaderWatchAddsNoAllocation(t *testing.T) {
 		_ = callCtx
 	})
 	after := testing.AllocsPerRun(200, func() {
-		callCtx, watch := executor.watchLeaderCall(ctx, client.route, state, 0)
+		callCtx, watch := executor.watchLeaderCall(ctx, client.route, state, 0, leaderCallProposal)
 		inner, cancel := tightenTimeout(callCtx, executor.attemptTimeout)
 		cancel()
 		_ = inner
@@ -212,5 +213,86 @@ func TestLeaderWatchAddsNoAllocation(t *testing.T) {
 	})
 	if after > before {
 		t.Fatalf("watched request allocs=%.1f, unwatched=%.1f", after, before)
+	}
+}
+
+// TestLeaderProposalIsNeverAbortedByTheWatch: while a proposal is in flight
+// to the hinted leader, another member is seen leading a newer term, as in a
+// planned leadership transfer. The watch prepares the next request (the hint
+// moves, the old leader is marked missed) but leaves the proposal running: only
+// the hinted member's own answer, a transport failure or the attempt timeout
+// may end it. An idempotent read in the same position is aborted and retried.
+func TestLeaderProposalIsNeverAbortedByTheWatch(t *testing.T) {
+	for _, class := range []leaderCallClass{leaderCallProposal, leaderCallRead, leaderCallBarrier} {
+		t.Run(class.String(), func(t *testing.T) {
+			executor, client := newLeaderHedgeTestExecutor(t, 3*time.Second)
+			_, hinted, _ := executor.leaderHints.lookup(client.route)
+			old := hinted.Fence.MemberID
+			client.elect(1, 4)
+			callCtx, watch := executor.watchLeaderCall(followerReadContext(t), client.route, hinted, 0, class)
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				if endpoint, _, ok := executor.leaderHints.lookup(client.route); ok && endpoint.Member == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the watch never moved the hint to the newer leader")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			// The abort, when there is one, follows the hint move in the same
+			// sweep; give it the time a sweep takes.
+			time.Sleep(20 * time.Millisecond)
+			aborted := callCtx.Err() != nil
+			superseded := watch.finish(!aborted)
+			got := executor.ReadServingSnapshot()
+			if !executor.leaderHintMissed(client.route, old) {
+				t.Fatal("the superseded leader is not marked missed")
+			}
+			if class == leaderCallProposal {
+				if aborted || superseded || got.LeaderAborts.Proposal != 0 || got.LeaderHedgeWins.Proposal != 1 {
+					t.Fatalf("proposal aborted=%t superseded=%t counters=%+v", aborted, superseded, got)
+				}
+				return
+			}
+			aborts := got.LeaderAborts.Read + got.LeaderAborts.Barrier
+			if !aborted || !superseded || aborts != 1 {
+				t.Fatalf("%s aborted=%t superseded=%t counters=%+v", class, aborted, superseded, got)
+			}
+		})
+	}
+}
+
+// TestLeaderDiscoverySweepSkipsOnlyAMissedMemberOfALeaderlessMajority: a
+// fresh discovery sweep stops waiting for a member that already missed only
+// when a majority answered that it follows no leader. A follower naming the
+// silent member as its leader keeps the sweep waiting for it.
+func TestLeaderDiscoverySweepSkipsOnlyAMissedMemberOfALeaderlessMajority(t *testing.T) {
+	const attempt = 400 * time.Millisecond
+	for _, tc := range []struct {
+		name       string
+		leaderless bool
+	}{{"leaderless-majority", true}, {"followers-name-the-silent-member", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			executor, client := newLeaderHedgeTestExecutor(t, attempt)
+			silent := client.leader
+			client.freeze(silent)
+			executor.replicaHealth.missed(replicaHealthKey(client.route.Group, silent))
+			if tc.leaderless {
+				client.elect(0, 4)
+			}
+			started := time.Now()
+			_, _, err := executor.discoverLeaderOnce(followerReadContext(t), client.route, 0, 0)
+			elapsed := time.Since(started)
+			if !errors.Is(err, errReplicatedLeaderUnobserved) {
+				t.Fatalf("err=%v, want the retryable unobserved result", err)
+			}
+			if tc.leaderless && elapsed > attempt/2 {
+				t.Fatalf("leaderless sweep waited %s for a missed member", elapsed)
+			}
+			if !tc.leaderless && elapsed < attempt*3/4 {
+				t.Fatalf("sweep returned after %s although followers name the silent member", elapsed)
+			}
+		})
 	}
 }

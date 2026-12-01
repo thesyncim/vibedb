@@ -57,6 +57,20 @@ const (
 	// probe attempt timeout a frozen member used to cost every read is 5 s,
 	// so the bound still fails any read that waits on the frozen member.
 	staleReadReplicaCeiling = 2 * time.Second
+	// staleReadPastAgreementCeiling bounds how long a stale or follower read
+	// may run past the moment the remaining replicas agree on a new leader.
+	// What the system promises there is that no request waits out the 5 s
+	// attempt timeout on the frozen member; it does not promise a latency
+	// after an election, which includes discovery and the new leader's first
+	// barrier on a loaded host. The bound sits well under the attempt
+	// timeout: in nine Linux container runs the worst read was 1.89 s past
+	// agreement, while the defect this guards against cost 4.6 s.
+	staleReadPastAgreementCeiling = 3 * time.Second
+	// staleReadLogLineLimit keeps every evidence log line, with its file and
+	// line prefix, under the 1024 bytes test2json emits as one output event;
+	// a longer line is split across events and the workflow's token check
+	// cannot match it.
+	staleReadLogLineLimit = 1000
 )
 
 // TestStaleReadRF3ProcessQualification drives bounded-staleness and
@@ -344,13 +358,19 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 	// member hedges to the new leader.
 	postAgreement := h.frozenMaxSentAfter(agreement)
 	pastAgreement := h.frozenMaxPast(agreement)
-	if slow := pastAgreement["stale"] > staleReadReplicaCeiling || pastAgreement["follower"] > staleReadReplicaCeiling; slow {
+	if slow := pastAgreement["stale"] > staleReadPastAgreementCeiling || pastAgreement["follower"] > staleReadPastAgreementCeiling; slow {
 		h.mu.Lock()
 		trace := strings.Join(h.trace, "\n")
 		h.mu.Unlock()
 		t.Fatalf("reads ran past new-leader agreement (%s after the freeze) by more than %s: stale %s, follower %s; reads of 50 ms or more:\n%s",
-			time.Duration(newLeaderAfter.Load()).Round(time.Millisecond), staleReadReplicaCeiling,
+			time.Duration(newLeaderAfter.Load()).Round(time.Millisecond), staleReadPastAgreementCeiling,
 			pastAgreement["stale"], pastAgreement["follower"], trace)
+	}
+	// The leader watch never aborts a proposal: a write that may still
+	// commit must not become an unknown outcome because another member was
+	// seen leading a newer term.
+	if frozen.LeaderAborts.Proposal != 0 {
+		t.Fatalf("leader watch aborted %d proposals during the freeze", frozen.LeaderAborts.Proposal)
 	}
 	firstWrite := h.frozenFirst("write", frozenAt)
 	if frozenStats.longSlow.Load() != 0 || frozenStats.longOK.Load() < 50 {
@@ -412,17 +432,20 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 			staleServed, followerServed, staleOK, rywOK)
 	}
 
+	if end.LeaderAborts.Proposal != 0 {
+		t.Fatalf("leader watch aborted %d proposals", end.LeaderAborts.Proposal)
+	}
+
 	acked := 0
 	for writer := 1; writer <= staleReadWriters; writer++ {
 		acked += final[writer]
 	}
-	t.Logf("stale read RF3 process: shipped_binary=true physical_nodes=3 frozen_node_led_group=true staleness=%s "+
+	// Two evidence lines, each kept under one test2json output event.
+	staleReadLogLine(t, fmt.Sprintf("stale read RF3 process: shipped_binary=true physical_nodes=3 frozen_node_led_group=true staleness=%s "+
 		"oracle_violations=0 not_closed_surfaced=false "+
 		"warm_follower_served=%d warm_stale_ok=%d quiesce_follower_closed=%d quiesce_complete=true "+
-		"freeze_follower_closed=%d freeze_leader_closed=%d freeze_fallback=%d freeze_stale_ok=%d freeze_stale_errors=%d freeze_post_window_read=true freeze_fallback_exercised=true freeze_write_acks=%d "+
-		"freeze_long_reads=%d freeze_long_max=%s new_leader_after=%s post_agreement_stale_max=%s post_agreement_follower_max=%s post_agreement_write_max=%s past_agreement_stale_max=%s past_agreement_follower_max=%s past_agreement_write_max=%s first_write_after_freeze=%s first_write_sent_after=%s sessions_moved=%t freeze_slow_reads=%d freeze_leader_hedges=%d freeze_leader_hedge_wins=%d freeze_stale_hedges=%d freeze_stale_hedge_wins=%d freeze_follower_hedges=%d freeze_follower_hedge_wins=%d freeze_ryw_ok=%d "+
+		"freeze_follower_closed=%d freeze_leader_closed=%d freeze_fallback=%d freeze_stale_ok=%d freeze_stale_errors=%d freeze_post_window_read=true freeze_fallback_exercised=true freeze_write_acks=%d freeze_ryw_ok=%d "+
 		"thaw_follower_served=%d thaw_follower_closed=%d ryw_before=%d ryw_frozen=%d ryw_after=%d "+
-		"frozen_for=%s stale_max_warm=%s stale_max_frozen=%s stale_max_thawed=%s ryw_max_warm=%s ryw_max_frozen=%s ryw_max_thawed=%s "+
 		"error_codes=%s acked_rows=%d final_exact=true",
 		staleReadStaleness,
 		warmFollowerServed, h.stats[staleReadPhaseWarm].staleOK.Load(),
@@ -430,21 +453,32 @@ func TestStaleReadRF3ProcessQualification(t *testing.T) {
 		frozen.StaleFollowerClosed-beforeFreeze.StaleFollowerClosed, frozen.StaleLeaderClosed-beforeFreeze.StaleLeaderClosed,
 		frozen.StaleLeaderFallback-beforeFreeze.StaleLeaderFallback,
 		h.stats[staleReadPhaseFrozen].staleOK.Load(), h.stats[staleReadPhaseFrozen].staleErr.Load(),
-		h.stats[staleReadPhaseFrozen].writeAcks.Load(),
+		h.stats[staleReadPhaseFrozen].writeAcks.Load(), h.stats[staleReadPhaseFrozen].rywOK.Load(),
+		end.FollowerServedFollower-afterThaw.FollowerServedFollower, end.StaleFollowerClosed-afterThaw.StaleFollowerClosed,
+		h.stats[staleReadPhaseWarm].rywOK.Load(), h.stats[staleReadPhaseFrozen].rywOK.Load(), h.stats[staleReadPhaseThawed].rywOK.Load(),
+		h.errorCodes(), acked))
+	staleReadLogLine(t, fmt.Sprintf("stale read RF3 freeze: "+
+		"freeze_long_reads=%d freeze_long_max=%s new_leader_after=%s post_agreement_stale_max=%s post_agreement_follower_max=%s post_agreement_write_max=%s "+
+		"past_agreement_stale_max=%s past_agreement_follower_max=%s past_agreement_write_max=%s first_write_after_freeze=%s first_write_sent_after=%s sessions_moved=%t "+
+		"freeze_slow_reads=%d freeze_leader_hedges=%d/%d/%d freeze_leader_hedge_wins=%d/%d/%d freeze_leader_aborts=%d/%d/%d proposal_aborts=%d "+
+		"freeze_stale_hedges=%d freeze_stale_hedge_wins=%d freeze_follower_hedges=%d freeze_follower_hedge_wins=%d "+
+		"frozen_for=%s stale_max=%s/%s/%s ryw_max=%s/%s/%s",
 		frozenStats.longOK.Load(), frozenStats.maxLong(), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond),
 		postAgreement["stale"].Round(time.Millisecond), postAgreement["follower"].Round(time.Millisecond), postAgreement["write"].Round(time.Millisecond),
 		pastAgreement["stale"].Round(time.Millisecond), pastAgreement["follower"].Round(time.Millisecond), pastAgreement["write"].Round(time.Millisecond),
 		firstWrite.elapsed.Round(time.Millisecond), firstWrite.sent.Sub(frozenAt).Round(time.Millisecond), sessionsMoved,
-		frozenStats.staleSlow.Load(), frozen.LeaderProbeHedges-beforeFreeze.LeaderProbeHedges, frozen.LeaderProbeHedgeWins-beforeFreeze.LeaderProbeHedgeWins,
+		frozenStats.staleSlow.Load(),
+		frozen.LeaderHedges.Barrier-beforeFreeze.LeaderHedges.Barrier, frozen.LeaderHedges.Read-beforeFreeze.LeaderHedges.Read,
+		frozen.LeaderHedges.Proposal-beforeFreeze.LeaderHedges.Proposal,
+		frozen.LeaderHedgeWins.Barrier-beforeFreeze.LeaderHedgeWins.Barrier, frozen.LeaderHedgeWins.Read-beforeFreeze.LeaderHedgeWins.Read,
+		frozen.LeaderHedgeWins.Proposal-beforeFreeze.LeaderHedgeWins.Proposal,
+		frozen.LeaderAborts.Barrier-beforeFreeze.LeaderAborts.Barrier, frozen.LeaderAborts.Read-beforeFreeze.LeaderAborts.Read,
+		frozen.LeaderAborts.Proposal-beforeFreeze.LeaderAborts.Proposal, end.LeaderAborts.Proposal,
 		frozen.StaleProbeHedges-beforeFreeze.StaleProbeHedges, frozen.StaleProbeHedgeWins-beforeFreeze.StaleProbeHedgeWins,
 		frozen.FollowerProbeHedges-beforeFreeze.FollowerProbeHedges, frozen.FollowerProbeHedgeWins-beforeFreeze.FollowerProbeHedgeWins,
-		h.stats[staleReadPhaseFrozen].rywOK.Load(),
-		end.FollowerServedFollower-afterThaw.FollowerServedFollower, end.StaleFollowerClosed-afterThaw.StaleFollowerClosed,
-		h.stats[staleReadPhaseWarm].rywOK.Load(), h.stats[staleReadPhaseFrozen].rywOK.Load(), h.stats[staleReadPhaseThawed].rywOK.Load(),
 		frozenFor.Round(time.Millisecond),
 		h.stats[staleReadPhaseWarm].maxStale(), h.stats[staleReadPhaseFrozen].maxStale(), h.stats[staleReadPhaseThawed].maxStale(),
-		h.stats[staleReadPhaseWarm].maxRYW(), h.stats[staleReadPhaseFrozen].maxRYW(), h.stats[staleReadPhaseThawed].maxRYW(),
-		h.errorCodes(), acked)
+		h.stats[staleReadPhaseWarm].maxRYW(), h.stats[staleReadPhaseFrozen].maxRYW(), h.stats[staleReadPhaseThawed].maxRYW()))
 	h.mu.Lock()
 	t.Logf("stale read RF3 reads of 50 ms or more, frozen at %s, new leader %s later, thawed %s later:\n%s",
 		frozenAt.Format("15:04:05.000"), time.Duration(newLeaderAfter.Load()).Round(time.Millisecond),
@@ -1088,6 +1122,16 @@ func staleReadAddServed(a, b gateway.ReplicatedReadServingSnapshot) gateway.Repl
 	}
 }
 
+// staleReadLogLine logs one evidence line, failing if it could not reach
+// the workflow's token check as one test2json output event.
+func staleReadLogLine(t *testing.T, line string) {
+	t.Helper()
+	if len(line) > staleReadLogLineLimit-64 {
+		t.Fatalf("evidence line of %d bytes would be split by test2json: %s", len(line), line)
+	}
+	t.Log(line)
+}
+
 // staleReadScrape reads the replica-read serving counters from one node's
 // Prometheus /metrics endpoint.
 func staleReadScrape(ctx context.Context, address string) (gateway.ReplicatedReadServingSnapshot, error) {
@@ -1116,8 +1160,15 @@ func staleReadScrape(ctx context.Context, address string) (gateway.ReplicatedRea
 		`vibedb_gateway_replica_probe_hedges_total{policy="follower"}`:     &snapshot.FollowerProbeHedges,
 		`vibedb_gateway_replica_probe_hedge_wins_total{policy="stale"}`:    &snapshot.StaleProbeHedgeWins,
 		`vibedb_gateway_replica_probe_hedge_wins_total{policy="follower"}`: &snapshot.FollowerProbeHedgeWins,
-		`vibedb_gateway_replica_probe_hedges_total{policy="leader"}`:       &snapshot.LeaderProbeHedges,
-		`vibedb_gateway_replica_probe_hedge_wins_total{policy="leader"}`:   &snapshot.LeaderProbeHedgeWins,
+		`vibedb_gateway_leader_request_hedges_total{class="barrier"}`:      &snapshot.LeaderHedges.Barrier,
+		`vibedb_gateway_leader_request_hedges_total{class="read"}`:         &snapshot.LeaderHedges.Read,
+		`vibedb_gateway_leader_request_hedges_total{class="proposal"}`:     &snapshot.LeaderHedges.Proposal,
+		`vibedb_gateway_leader_request_hedge_wins_total{class="barrier"}`:  &snapshot.LeaderHedgeWins.Barrier,
+		`vibedb_gateway_leader_request_hedge_wins_total{class="read"}`:     &snapshot.LeaderHedgeWins.Read,
+		`vibedb_gateway_leader_request_hedge_wins_total{class="proposal"}`: &snapshot.LeaderHedgeWins.Proposal,
+		`vibedb_gateway_leader_request_aborts_total{class="barrier"}`:      &snapshot.LeaderAborts.Barrier,
+		`vibedb_gateway_leader_request_aborts_total{class="read"}`:         &snapshot.LeaderAborts.Read,
+		`vibedb_gateway_leader_request_aborts_total{class="proposal"}`:     &snapshot.LeaderAborts.Proposal,
 	}
 	found := 0
 	scanner := bufio.NewScanner(response.Body)

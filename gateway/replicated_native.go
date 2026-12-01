@@ -303,7 +303,7 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 			preferred = 0
 			continue
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityExecutionPin)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityExecutionPin, leaderCallRead)
 		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedExecutionPinRead,
 			Capability: serviceauthz.CapabilityExecutionPin, Fence: state.Fence,
@@ -418,7 +418,7 @@ func (executor *ReplicatedExecutor) ScanExecutionPins(
 			preferred = 0
 			continue
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
 		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedExecutionPinScan,
 			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
@@ -549,7 +549,7 @@ func (executor *ReplicatedExecutor) ScanOpenRequests(
 			preferred = 0
 			continue
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
 		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedOpenRequestScan,
 			Capability: serviceauthz.CapabilityTransactionRecovery, Fence: state.Fence,
@@ -701,7 +701,7 @@ func (executor *ReplicatedExecutor) ReadRequestLedger(
 			Kind: read.Kind, Ordinal: read.Ordinal, ContentRoot: read.ContentRoot,
 			MinimumApplied: read.MinimumApplied, MaxBytes: read.MaxBytes,
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityRequestLedger)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityRequestLedger, leaderCallRead)
 		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:  shardservice.ReplicatedRequestLedgerRead,
 			Capability: serviceauthz.CapabilityRequestLedger,
@@ -861,7 +861,7 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			BatchRead: packed, MinimumApplied: read.MinimumApplied,
 			MaxValueBytes: read.MaxResultBytes,
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead, leaderCallRead)
 		response, callErr := executor.doReplicated(callCtx, endpoint, req)
 		watch.finish(callErr == nil)
 		if callErr != nil {
@@ -1774,7 +1774,7 @@ func (executor *ReplicatedExecutor) proposeAttempts(
 		// a higher term is proven takes the same unknown-outcome retry as a
 		// timed-out proposal: the retained command is resubmitted under a
 		// fresh leader discovery, never assumed lost.
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, capability)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, capability, leaderCallProposal)
 		response, err := executor.doReplicatedInto(callCtx, endpoint, req, respBuf, completionBuf)
 		watch.finish(err == nil)
 		*req = shardservice.ReplicatedRequest{}

@@ -110,16 +110,27 @@ is the expected first read after the closed timestamp froze.
 Replica selection for these reads hedges a slow probe
 ([reads](../design/reads-and-time.md#replica-selection)); its counters are
 per policy (`policy` is `stale`, which includes the leader-barrier fallback's
-follower leg, `follower`, or `leader` for leader requests whose hinted leader
-did not answer in time):
+follower leg, or `follower`):
 
 | Metric | Meaning |
 | --- | --- |
-| `vibedb_gateway_replica_probe_hedges_total{policy}` | Hedges sent because the first candidate (for `leader`, the hinted leader) had not answered within its hedge delay |
-| `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | Hedge probes that answered first and selected the replica; for `leader`, sweeps that proved a higher term and moved the request off the hinted leader |
+| `vibedb_gateway_replica_probe_hedges_total{policy}` | Hedges sent because the first candidate had not answered within its hedge delay |
+| `vibedb_gateway_replica_probe_hedge_wins_total{policy}` | Hedge probes that answered first and selected the replica |
 
 Hedges that rarely win mean the hedge delay is too tight for the network;
 wins that keep rising name a member that is slow or unreachable.
+
+Leader requests are watched per class (`class` is `barrier`, `read` or
+`proposal`; [reads](../design/reads-and-time.md#replica-selection)):
+
+| Metric | Meaning |
+| --- | --- |
+| `vibedb_gateway_leader_request_hedges_total{class}` | Requests whose hinted leader had not answered within the class's hedge delay, so the other members were probed |
+| `vibedb_gateway_leader_request_hedge_wins_total{class}` | Hedges that found a member leading a newer term and moved the leader hint to it |
+| `vibedb_gateway_leader_request_aborts_total{class}` | Requests the watch aborted to retry on the new leader; `proposal` is never aborted and stays zero |
+
+Wins without a frozen or partitioned leader are expected during planned
+leadership moves; a nonzero `proposal` abort count is a defect.
 
 ## Live SQL introspection (`pgwire`)
 

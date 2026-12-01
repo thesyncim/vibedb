@@ -55,7 +55,7 @@ func (executor *ReplicatedExecutor) ReadTransactionRecovery(
 			preferred = 0
 			continue
 		}
-		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery)
+		callCtx, watch := executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityTransactionRecovery, leaderCallRead)
 		response, err := executor.doReplicated(callCtx, endpoint, &shardservice.ReplicatedRequest{
 			Operation:       shardservice.ReplicatedTransactionRead,
 			Capability:      serviceauthz.CapabilityTransactionRecovery,

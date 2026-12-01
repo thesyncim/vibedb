@@ -76,7 +76,7 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 		}
 		defer clusters[index].Close()
 	}
-	gatewayAddresses, err := rf3testfixture.ReserveLoopbackAddresses(2)
+	gatewayAddresses, err := rf3testfixture.ReserveLoopbackAddresses(3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 	}
 	gatewayProcess := hotMutationGatewayProcess(gatewayBinary, catalogPath,
 		gatewayAddresses.Addresses[0], controlPath, capacityPath, credentials[4], roots,
-		policyPath, ackPath, filepath.Join(root, "gateway-session"), listeners, groupNodes)
+		policyPath, ackPath, filepath.Join(root, "gateway-session"), gatewayAddresses.Addresses[2], listeners, groupNodes)
 	if err = gatewayProcess.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -576,6 +576,9 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 		t.Fatalf("reopened global-index voter: %v\n%s", err, faultProcess.Diagnostics())
 	}
 	_ = client.connection.Close()
+	// The gateway's counters end with its process: account for its leader
+	// watch before the reopen.
+	leaderAborts := requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "before gateway reopen")
 	restartCtx, restartCancel := context.WithTimeout(ctx, 15*time.Second)
 	if err = gatewayProcess.Stop(restartCtx); err != nil {
 		restartCancel()
@@ -740,9 +743,12 @@ func TestGatewayHotShardMutationProcesses(t *testing.T) {
 			client.requests, client.bytes, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth)
 	}
 	hotMutationVerifyFinalStores(t, root, splitCatalog, splitPlan, client, processes, coldProcess, gatewayProcess)
-	t.Logf("write-driven hot move: split=true atomic_relation_index_visibility=true leader_kill=true source_partition=true response_partition=true reopen=true p99=%s split_p99=%s operations=%d pressure_bytes=%d foreground_requests=%d foreground_bytes=%d rss_growth=%d storage_growth=%d planned_storage_growth=%d snapshot_network_growth=%d",
+	leaderAborts = addLeaderCallCounters(leaderAborts,
+		requireNoLeaderProposalAborts(t, ctx, gatewayAddresses.Addresses[2], "after the split phase"))
+	t.Logf("write-driven hot move: split=true atomic_relation_index_visibility=true leader_kill=true source_partition=true response_partition=true reopen=true p99=%s split_p99=%s operations=%d pressure_bytes=%d foreground_requests=%d foreground_bytes=%d rss_growth=%d storage_growth=%d planned_storage_growth=%d snapshot_network_growth=%d leader_watch_aborts=barrier:%d,read:%d,proposal:%d",
 		p99, splitP99, maximumOperations, len(record.Payload), client.requests, client.bytes,
-		max(finalRSS, baselineRSS)-baselineRSS, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth)
+		max(finalRSS, baselineRSS)-baselineRSS, storageGrowth, plannedStorageGrowth, snapshotNetworkGrowth,
+		leaderAborts.Barrier, leaderAborts.Read, leaderAborts.Proposal)
 }
 
 // Capture the leader's learner progress together with the target's durable
@@ -1353,7 +1359,7 @@ func hotMutationControlManifest(t *testing.T, root string, groupNodes [3][5]raft
 }
 
 func hotMutationGatewayProcess(binary, catalog, listen, control, capacity string,
-	credential rf3testfixture.Credential, roots, policy, ack, journal string,
+	credential rf3testfixture.Credential, roots, policy, ack, journal, metrics string,
 	listeners [3][4]rf3testfixture.ProcessListeners, nodes [3][5]rafttransport.NodeID,
 ) *rf3testfixture.ExternalProcess {
 	args := []string{"serve", "-catalog", catalog,
@@ -1366,7 +1372,8 @@ func hotMutationGatewayProcess(binary, catalog, listen, control, capacity string
 		"-controller-interval", "20ms", "-hot-shard-capacity", capacity, "-hot-shard-interval", "30s",
 		"-listen", listen, "-tls-certificate", credential.Certificate, "-tls-key", credential.Key,
 		"-tls-roots", roots, "-tls-identity-oid", rf3testfixture.ProcessIdentityOID,
-		"-authorization-policy", policy, "-replica-control-manifest", control}
+		"-authorization-policy", policy, "-replica-control-manifest", control,
+		"-metrics-http-listen", metrics}
 	for group := range listeners {
 		for member := 0; member < 3; member++ {
 			args = append(args, "-shard-peer", listeners[group][member].Native+"="+fmt.Sprintf("%x", nodes[group][member]))

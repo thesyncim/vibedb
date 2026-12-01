@@ -251,7 +251,7 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 		callCtx := ctx
 		var watch *leaderWatch
 		if !targetedFollower {
-			callCtx, watch = executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead)
+			callCtx, watch = executor.watchLeaderCall(ctx, route, state, serviceauthz.CapabilityDataRead, leaderCallRead)
 		}
 		reply, err := executor.doReplicatedCall(callCtx, endpoint, call)
 		if watch != nil {
