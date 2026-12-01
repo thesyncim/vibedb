@@ -17,6 +17,7 @@ func TestTxnRecoveryMetricsUseFixedLabelSets(t *testing.T) {
 	snapshot.Resolved[gateway.DurableRequestRecoveryExpired] = 1
 	snapshot.Waiting[gateway.DurableRequestRecoveryWaitPinSession] = 5
 	snapshot.Stuck[gateway.DurableRequestStallRouteMismatch] = 1
+	snapshot.SkippedLocal = 6
 	var buf bytes.Buffer
 	writePrometheusTxnRecoveryMetrics(&buf, snapshot)
 	out := buf.String()
@@ -34,6 +35,7 @@ func TestTxnRecoveryMetricsUseFixedLabelSets(t *testing.T) {
 		`vibedb_txn_recovery_waiting_total{reason="unresolved"} 0` + "\n",
 		`vibedb_txn_recovery_stuck{reason="route_mismatch"} 1` + "\n",
 		`vibedb_txn_recovery_stuck{reason="identity_conflict"} 0` + "\n",
+		"vibedb_txn_recovery_skipped_local_total 6\n",
 		"vibedb_txn_recovery_open_requests 2\n",
 	} {
 		if !strings.Contains(out, line) {

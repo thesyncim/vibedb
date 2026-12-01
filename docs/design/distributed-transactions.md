@@ -85,7 +85,12 @@ lane).
   request that cannot advance is classified once by its stall reason,
   exported, and not retried until its head or the catalog generation
   changes. No wall clock decides anything; the controller lease only avoids
-  duplicate passes.
+  duplicate passes. A recoverer never takes a live request's outcome from
+  its client: the driver skips requests its own gateway is driving, and a
+  client that loses a race to another controller follows the request to its
+  terminal within its own deadline and returns that terminal, not an
+  unknown outcome
+  ([live requests](exactly-once-writes.md#abandoned-requests)).
 - **Static lane:** Legacy `vibedb-shard serve` uses a journaled coordinator
   with logical recovery pulses (note: static journal compaction omits pulse
   records and is not qualified recovery authority for in-flight coordinators).

@@ -3,8 +3,10 @@ package gateway
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -65,7 +67,9 @@ func (requests *racingServiceRequests) Replay(ctx context.Context, key DurableRe
 // reaches execution. The client never gets a definite failure (identity
 // conflict, expired, acknowledged) for a request that may have executed: it
 // gets either its own outcome or a retryable unresolved error, and the driver
-// counts a lost pin race as live, never as resolved.
+// counts a lost pin race as live, never as resolved. The winner here stops and
+// never lets its lease lapse, so a client that lost follows it until its own
+// deadline ends and only then reports the outcome unknown.
 func TestDurableRequestRecoveryRacesClientBeforePinOnShippedService(t *testing.T) {
 	targets := durableFaultTargets(t)
 	for iteration := 0; iteration < 30; iteration++ {
@@ -93,7 +97,9 @@ func TestDurableRequestRecoveryRacesClientBeforePinOnShippedService(t *testing.T
 		go func() {
 			defer wg.Done()
 			<-requests.entered
-			_, clientErr = service.ExecuteBegun(context.WithValue(t.Context(), recoveryRoleKey{}, "client"), request, begin)
+			ctx, cancel := context.WithTimeout(context.WithValue(t.Context(), recoveryRoleKey{}, "client"), 50*time.Millisecond)
+			defer cancel()
+			_, clientErr = service.ExecuteBegun(ctx, request, begin)
 		}()
 		go func() {
 			defer wg.Done()
@@ -120,8 +126,10 @@ func TestDurableRequestRecoveryRacesClientBeforePinOnShippedService(t *testing.T
 		}
 		// A later retry of the same identity re-reads the same head and
 		// executes nothing new: the pin is held by whoever won.
-		if _, _, err := service.Replay(context.WithValue(t.Context(), recoveryRoleKey{}, "retry"), request.Key); err == nil ||
-			errors.Is(err, ErrDurableRequestConflict) {
+		retryCtx, cancelRetry := context.WithTimeout(context.WithValue(t.Context(), recoveryRoleKey{}, "retry"), 50*time.Millisecond)
+		_, _, err = service.Replay(retryCtx, request.Key)
+		cancelRetry()
+		if err == nil || errors.Is(err, ErrDurableRequestConflict) {
 			t.Fatalf("iteration %d: retry err=%v", iteration, err)
 		}
 		pins.mu.Lock()
@@ -184,5 +192,177 @@ func TestDurableRequestRecoveryBackToBackDemandsActOnlyOnSettledHeads(t *testing
 	if snapshot.Attempts[DurableRequestRecoveryCapacityDemand] != 1 ||
 		snapshot.Resolved[DurableRequestRecoveryExpired] != 1 || ledger.openCount() != 1 {
 		t.Fatalf("snapshot=%+v open=%d", snapshot, ledger.openCount())
+	}
+}
+
+// TestDurableRequestRecoveryAttemptsEveryCandidateDespiteSlowEntries: the two
+// first requests of a page block on every attempt until the range's attempt
+// budget runs out. The third request is still attempted within a bounded
+// number of passes, because the cursor never passes a candidate that was not
+// attempted and requests left waiting are attempted after the others.
+func TestDurableRequestRecoveryAttemptsEveryCandidateDespiteSlowEntries(t *testing.T) {
+	targets := durableFaultTargets(t)
+	topology := durableFaultTopology(t, targets)
+	all := recoveryTestEntries(t, targets, 24, requestledger.PhaseSealed)
+	// Three requests that share one ledger range, in index order.
+	var entries []requestledger.OpenRequest
+	for _, identity := range topology.Current().Ranges {
+		if selected := recoveryEntriesIn(topology, requestledger.Digest(identity.Identity), all); len(selected) >= 3 {
+			slices.SortFunc(selected, func(left, right requestledger.OpenRequest) int {
+				order, _ := requestledger.CompareOpenRequestKeys(left.Key, right.Key)
+				return order
+			})
+			entries = selected[:3]
+			break
+		}
+	}
+	if len(entries) != 3 {
+		t.Fatal("no ledger range holds three test requests")
+	}
+	slow := map[requestledger.RequestKey]bool{entries[0].Key: true, entries[1].Key: true}
+	var mu sync.Mutex
+	attempted := make(map[requestledger.RequestKey]int)
+	requests := &staticRecoveryRequests{
+		replay: func(key DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
+			mu.Lock()
+			attempted[key.RequestKey]++
+			mu.Unlock()
+			return DurableRequestOutcome{}, true, ErrDurableRequestUnresolved
+		},
+		head: func(DurableRequestLedgerKey) DurableRequestRecoveryHead {
+			return DurableRequestRecoveryHead{Found: true, Phase: requestledger.PhaseSealed, Revision: 5}
+		},
+	}
+	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
+		return recoveryEntriesIn(topology, identity, entries)
+	}}
+	blocking := &blockingSlowRequests{staticRecoveryRequests: requests, slow: slow}
+	recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
+		Topology: topology, Requests: blocking, Scanner: scanner, PageSize: 8,
+		AttemptTimeout: time.Minute, RangeAttemptBudget: 20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 12; pass++ {
+		if err := recovery.Pass(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		done := attempted[entries[2].Key] != 0
+		mu.Unlock()
+		if done {
+			return
+		}
+	}
+	t.Fatalf("the third request was never attempted: %v", attempted)
+}
+
+// blockingSlowRequests makes every attempt on a slow request run until its
+// deadline, as a request whose participants never answer does.
+type blockingSlowRequests struct {
+	*staticRecoveryRequests
+	slow map[requestledger.RequestKey]bool
+}
+
+func (requests *blockingSlowRequests) Replay(ctx context.Context, key DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
+	if requests.slow[key.RequestKey] {
+		requests.staticRecoveryRequests.mu.Lock()
+		requests.staticRecoveryRequests.replays++
+		requests.staticRecoveryRequests.mu.Unlock()
+		<-ctx.Done()
+		return DurableRequestOutcome{}, true, ctx.Err()
+	}
+	return requests.staticRecoveryRequests.Replay(ctx, key)
+}
+
+// gatedScanner blocks the first scan of target after arm until release is
+// closed.
+type gatedScanner struct {
+	*recoveryListScanner
+	mu      sync.Mutex
+	armed   bool
+	target  requestledger.Digest
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (scanner *gatedScanner) ScanOpenRequests(ctx context.Context, route ReplicatedRoute, scan ReplicatedOpenRequestScan) (ReplicatedOpenRequestScanResult, error) {
+	scanner.mu.Lock()
+	armed := scanner.armed && scan.RangeIdentity == scanner.target
+	if armed {
+		scanner.armed = false
+	}
+	scanner.mu.Unlock()
+	if armed {
+		close(scanner.entered)
+		<-scanner.release
+	}
+	return scanner.recoveryListScanner.ScanOpenRequests(ctx, route, scan)
+}
+
+// TestDurableRequestRecoveryHonoursDemandOnBusyRange: a demand that arrives
+// while a background pass holds its ledger range returns at once, and the
+// owning pass runs the demanded pass when it releases the range, without
+// waiting for another background tick. The request is attempted exactly
+// once.
+func TestDurableRequestRecoveryHonoursDemandOnBusyRange(t *testing.T) {
+	targets := durableFaultTargets(t)
+	topology := durableFaultTopology(t, targets)
+	entries := recoveryTestEntries(t, targets, 1, requestledger.PhaseSealed)
+	point, _ := requestledger.Home(entries[0].Key)
+	home, ok := topology.Current().Home(point)
+	if !ok {
+		t.Fatal("no home")
+	}
+	requests := &staticRecoveryRequests{
+		replay: func(DurableRequestLedgerKey) (DurableRequestOutcome, bool, error) {
+			return DurableRequestOutcome{}, true, ErrDurableRequestUnresolved
+		},
+		head: func(DurableRequestLedgerKey) DurableRequestRecoveryHead {
+			return DurableRequestRecoveryHead{Found: true, Phase: requestledger.PhaseSealed, Revision: 5}
+		},
+	}
+	scanner := &gatedScanner{
+		recoveryListScanner: &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
+			return recoveryEntriesIn(topology, identity, entries)
+		}},
+		entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	recovery := newTestDurableRequestRecovery(t, topology, requests, scanner, nil, 8)
+	if err := recovery.Demand(t.Context(), home.Identity); err != nil { // first read
+		t.Fatal(err)
+	}
+	before := scanner.scanCount()
+	scanner.mu.Lock()
+	scanner.armed, scanner.target = true, requestledger.Digest(home.Identity)
+	scanner.mu.Unlock()
+	passed := make(chan error, 1)
+	go func() { passed <- recovery.Pass(t.Context()) }()
+	<-scanner.entered
+	// The range is busy: the demand is recorded and returns immediately.
+	if err := recovery.Demand(t.Context(), home.Identity); err != nil {
+		t.Fatal(err)
+	}
+	close(scanner.release)
+	if err := <-passed; err != nil {
+		t.Fatal(err)
+	}
+	snapshot := recovery.Snapshot()
+	// Background pass: one scan per range, the busy range acted (one
+	// attempt). Then the pending demand: one more scan of that range.
+	if scans := scanner.scanCount() - before; scans != len(topology.Current().Ranges)+1 {
+		t.Fatalf("scans after the demand=%d, want %d", scans, len(topology.Current().Ranges)+1)
+	}
+	if requests.replays != 1 || snapshot.Attempts[DurableRequestRecoveryBackground] != 1 {
+		t.Fatalf("replays=%d snapshot=%+v", requests.replays, snapshot)
+	}
+	// A later demand needs no background tick to act on the pair of reads the
+	// pending demand started.
+	if err := recovery.Demand(t.Context(), home.Identity); err != nil {
+		t.Fatal(err)
+	}
+	if got := recovery.Snapshot().Attempts[DurableRequestRecoveryCapacityDemand]; got != 1 || requests.replays != 2 {
+		t.Fatalf("demand attempts=%d replays=%d", got, requests.replays)
 	}
 }

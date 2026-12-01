@@ -21,8 +21,9 @@ import (
 // A capacity refusal at Create demands an immediate pass on its ledger range
 // whether or not this gateway holds the lease: the refusing gateway is the one
 // that knows the range is full. Demanded passes run on their own goroutine, so
-// a background pass waiting on attempt deadlines never delays them; the driver
-// serializes the two per ledger range. A control-participant frontend runs
+// a background pass waiting on attempt deadlines never delays them. The
+// driver never runs two passes over one ledger range at once: a demand that
+// finds its range busy is run by the owning pass when it releases the range. A control-participant frontend runs
 // demanded passes only (background is false).
 func runDurableRequestRecovery(
 	ctx context.Context,
@@ -136,6 +137,10 @@ func writePrometheusTxnRecoveryMetrics(buf *bytes.Buffer, snapshot gateway.Durab
 	for reason := gateway.DurableRequestStallNone + 1; reason < gateway.DurableRequestStallReasonCount; reason++ {
 		fmt.Fprintf(buf, "vibedb_txn_recovery_stuck{reason=%q} %d\n", reason.String(), snapshot.Stuck[reason])
 	}
+
+	buf.WriteString("# HELP vibedb_txn_recovery_skipped_local_total Candidates not attempted because a call in this gateway was driving them.\n")
+	buf.WriteString("# TYPE vibedb_txn_recovery_skipped_local_total counter\n")
+	fmt.Fprintf(buf, "vibedb_txn_recovery_skipped_local_total %d\n", snapshot.SkippedLocal)
 
 	buf.WriteString("# HELP vibedb_txn_recovery_open_requests Open durable requests counted by the last completed sweep of every ledger range.\n")
 	buf.WriteString("# TYPE vibedb_txn_recovery_open_requests gauge\n")
