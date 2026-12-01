@@ -1243,10 +1243,12 @@ func (c *Collection) resetStructuralExactLocked() {
 // captureStructuralOldLocked records one affected bucket's pre-transaction
 // exact-index contribution from its published leaf image, so the structural
 // commit can diff old against new instead of re-resolving the index. The
-// image must be the bucket's last published leaf: stagers capture from the
-// routing or enumeration lease they already hold, and absorbed overlay rows
-// are safe — unpublished rows carry no exact records, so every old posting
-// the diff must retract is present in the image.
+// image must be the bucket's whole published state: stagers capture from the
+// routing or enumeration lease they already hold, after the row overlay has
+// been folded into it. A pending overlay row has published exact records at
+// its overlay slot that the image does not contain, so a diff taken across an
+// unfolded overlay would leave those records in place; batch topology
+// therefore never absorbs the overlay of an exact-indexed collection.
 func (c *Collection) captureStructuralOldLocked(
 	bucket storeio.BucketID, leafPage []byte,
 	bounds storeio.CommonPrimaryLeafBounds,

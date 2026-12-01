@@ -2384,7 +2384,12 @@ func (c *Collection) buildPrimaryBatchLeaf(
 	}
 	leaf.frameGen = baseGen + 1
 	var image []byte
-	if leaf.stableSlots {
+	// The column patcher rewrites the published base stripe in place of a full
+	// encode, so it sees only this batch's replacements. A leaf that absorbed
+	// overlay rows must take the complete planner over final instead: the
+	// overlay is marked folded when this image publishes, and a patched base
+	// stripe would drop every absorbed row.
+	if leaf.stableSlots && !overlayApplied {
 		c.batchPrimaryReplacements = c.batchPrimaryReplacements[:0]
 		for mutationAt := leaf.mutationAt; mutationAt < leaf.mutationEnd; mutationAt++ {
 			mutation := &c.batchPrimaryMutations[mutationAt]
