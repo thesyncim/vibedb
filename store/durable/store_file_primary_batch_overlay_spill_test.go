@@ -19,9 +19,14 @@ import (
 //
 // A collection with a tin index and no exact index keeps the 256-slot leaf
 // geometry and still absorbs, so it reaches the spill from that state.
+//
+// Saturating a tablet takes some 150,000 rows, so this end-to-end form runs
+// only in the ordinary durable unit shard. Short mode and the race detector
+// run TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay, which drives the
+// same two steps on a three-leaf tablet.
 func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
-	if testing.Short() {
-		t.Skip("saturating a tablet's routing space is omitted from short tests")
+	if indexedSplitSampled() {
+		t.Skip("saturating a tablet's routing space is omitted from short and race runs")
 	}
 	kind := indexedSplitKinds[1]
 	options := indexedSplitOptions(kind)
@@ -195,4 +200,130 @@ func TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill(t *testing.T) {
 	if got := snapshotCollectionContent(t, reopened); !mapsEqual(got, ref) {
 		t.Fatalf("reopen: content holds %d keys, reference has %d", len(got), len(ref))
 	}
+}
+
+// TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay drives, on a three-leaf
+// tablet, the two steps batch topology takes when an absorbing split meets a
+// tablet it cannot route: the spill requested while the batch means to absorb
+// the tail leaf's pending overlay, then the spill the re-planned attempt
+// requests with nothing left to absorb. The first must fold the overlay and
+// publish no spill; the second moves the tail leaf into a sibling tablet.
+// Every acknowledged row must be readable after each step.
+//
+// TestPrimaryBatchTopologyFoldsOverlayBeforeMacroSpill reaches the same state
+// through Update alone by saturating a tablet; this form is cheap enough for
+// short and race runs.
+func TestPrimaryBatchTopologySpillFoldsAbsorbedOverlay(t *testing.T) {
+	kind := indexedSplitKinds[1]
+	options := indexedSplitOptions(kind)
+	collection, file := createIndexedSplitCollection(t, options)
+	closed := false
+	defer func() {
+		if !closed {
+			_ = collection.Close()
+		}
+	}()
+
+	const (
+		seeded  = 704
+		overlay = 8
+		total   = 800
+	)
+	ids := indexedSplitIDs("ascending", total, total, 0)
+	ref := make(map[string]string, total)
+	put := func(first, count int) {
+		t.Helper()
+		if err := putIndexedSplitBatch(collection, ids[first:first+count], ref); err != nil {
+			t.Fatalf("Update at row %d: %v", first, err)
+		}
+	}
+	assertRows := func(when string) {
+		t.Helper()
+		for key, want := range ref {
+			got, found, err := collection.AppendRaw(nil, []byte(key))
+			if err != nil || !found || string(got) != want {
+				t.Fatalf("%s: acknowledged row %s is lost (found=%v, err=%v)",
+					when, key, found, err)
+			}
+		}
+	}
+
+	// Batches above the insert-overlay bound build several 256-slot leaves; the
+	// physical flush leaves nothing pending.
+	for first := 0; first < seeded; first += 64 {
+		put(first, 64)
+	}
+	if err := flushPhysicalForTest(collection); err != nil {
+		t.Fatal(err)
+	}
+	if leaves := collection.primaryRouter.Load().Len(); leaves < 3 {
+		t.Fatalf("seed built %d leaves, want at least three", leaves)
+	}
+	// Two-row batches reach the tail leaf through the row overlay.
+	for first := seeded; first < seeded+overlay; first += 2 {
+		put(first, 2)
+	}
+	pending := collection.primaryUnifiedOverlay
+	if !pending.hasPending() || pending.bucketCount.Load() != 1 ||
+		len(collection.primaryPendingParents) != 0 {
+		t.Fatalf("tail leaf is not in the absorbing state: overlay buckets %d, pending parents %d",
+			pending.bucketCount.Load(), len(collection.primaryPendingParents))
+	}
+
+	tail := indexedSplitKey(ids[seeded+overlay-1])
+	spill := func(absorb bool) error {
+		collection.writer.Lock()
+		defer collection.writer.Unlock()
+		state := collection.state.Load()
+		route, err := collection.currentPrimaryResidentRoute(state, tail)
+		if err != nil {
+			return err
+		}
+		if absorb && !collection.canAbsorbOverlayIntoBatchTopology(route.Bucket) {
+			return fmt.Errorf("batch topology would not absorb the tail leaf's overlay")
+		}
+		var path filePrimaryMutationPath
+		if err := collection.acquirePrimaryRoutingPath(
+			&path, state, tail, route,
+		); err != nil {
+			return err
+		}
+		defer path.Release()
+		leaves, err := collection.enumeratePathTabletLeaves(&path)
+		if err != nil {
+			return err
+		}
+		if at := structuralIndexOfBucket(leaves, route.Bucket); at < len(leaves)-2 {
+			return fmt.Errorf("tail leaf is rank %d of %d, not one of the two spilled", at, len(leaves))
+		}
+		return collection.spillPrimaryBatchTopologyTablet(state, &path, leaves, absorb)
+	}
+
+	before := collection.Stats().PrimaryMacroSplits
+	if err := spill(true); err != nil {
+		t.Fatalf("spill while absorbing: %v", err)
+	}
+	if got := collection.Stats().PrimaryMacroSplits; got != before {
+		t.Fatalf("spill while absorbing published %d macro spills, want the overlay folded first",
+			got-before)
+	}
+	if pending.hasPending() {
+		t.Fatal("spill while absorbing left the row overlay pending")
+	}
+	assertRows("after the fold")
+
+	if err := spill(false); err != nil {
+		t.Fatalf("spill after the fold: %v", err)
+	}
+	if got := collection.Stats().PrimaryMacroSplits; got != before+1 {
+		t.Fatalf("spill after the fold published %d macro spills, want 1", got-before)
+	}
+	assertRows("after the macro spill")
+
+	// The sibling tablet keeps accepting the batch path.
+	for first := seeded + overlay; first < total; first += 2 {
+		put(first, 2)
+	}
+	closed = true
+	assertIndexedSplitDurable(t, collection, file, options, kind, ref)
 }

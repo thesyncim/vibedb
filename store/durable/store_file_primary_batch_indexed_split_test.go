@@ -327,6 +327,28 @@ func TestPrimaryBatchIndexedLeafSplit(t *testing.T) {
 	}
 }
 
+// indexedSplitSampled reports whether the indexed-split matrices run their
+// sampled form: under the race detector, whose storage lane runs every test
+// named Primary inside one fixed budget, and in short mode. The full matrices
+// run in the ordinary durable unit shard.
+func indexedSplitSampled() bool {
+	return raceDetectorEnabled || testing.Short()
+}
+
+// indexedSplitBoundaryBatches are the batch sizes at which the batch path
+// changes behaviour, one representative per class:
+//
+//   - 1: one row per publication, the longest overlay window a leaf can
+//     accumulate before the batch that splits it.
+//   - 2: the smallest batch whose rows can straddle the leaf's last free slot,
+//     and the shape of a multi-row SQL INSERT.
+//   - 31 and 32: the largest batches that still insert through the row overlay
+//     (a batch above 32 entries skips it), one below the bound and on it.
+//   - 33: the first batch that skips the insert overlay, so its split finds no
+//     pending overlay and takes the copy-on-write path throughout.
+//   - 64: the default batch bound, which gives the widest K-way cut.
+var indexedSplitBoundaryBatches = []int{1, 2, 31, 32, 33, 64}
+
 // TestPrimaryBatchIndexedSplitProperty grows indexed collections well past
 // several leaves for every batch size up to the default batch bound, in each
 // key order and for each index family, and requires the reference content,
@@ -334,16 +356,22 @@ func TestPrimaryBatchIndexedLeafSplit(t *testing.T) {
 // from-scratch rebuild, a clean offline verify, and the same state on reopen.
 // The buffered lane carries the whole sweep; the two journaled lanes, which
 // sync every acknowledgement, sample batch sizes on both sides of the
-// insert-overlay bound. Short mode samples the buffered lane the same way.
+// insert-overlay bound.
+//
+// The sampled form keeps every equivalence class: the buffered lane runs the
+// boundary batch sizes in all three key orders for all three index families,
+// and each journaled lane runs one batch size on each side of the overlay
+// bound in all three key orders.
 func TestPrimaryBatchIndexedSplitProperty(t *testing.T) {
 	every := make([]int, 0, 64)
 	for batch := 1; batch <= 64; batch++ {
 		every = append(every, batch)
 	}
-	if testing.Short() {
-		every = []int{1, 2, 3, 7, 16, 31, 32, 33, 64}
+	journaled := []int{1, 3, 32, 33}
+	if indexedSplitSampled() {
+		every = indexedSplitBoundaryBatches
+		journaled = []int{2, 33}
 	}
-	sampled := []int{1, 3, 32, 33}
 	for _, lane := range []struct {
 		name      string
 		configure func(*Options)
@@ -359,7 +387,7 @@ func TestPrimaryBatchIndexedSplitProperty(t *testing.T) {
 		{
 			name:      "buffered-journal",
 			configure: func(options *Options) { options.RecoveryJournal = true },
-			kinds:     indexedSplitKinds[:1], batches: sampled, rows: 384, splits: 1,
+			kinds:     indexedSplitKinds[:1], batches: journaled, rows: 384, splits: 1,
 		},
 		{
 			name: "sync-journal",
@@ -367,7 +395,7 @@ func TestPrimaryBatchIndexedSplitProperty(t *testing.T) {
 				options.Durability = DurabilitySync
 				options.CheckpointStrength = CheckpointPowerSafe
 			},
-			kinds: indexedSplitKinds[:1], batches: sampled, rows: 384, splits: 1,
+			kinds: indexedSplitKinds[:1], batches: journaled, rows: 384, splits: 1,
 		},
 	} {
 		for _, kind := range lane.kinds {

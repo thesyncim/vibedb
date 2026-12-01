@@ -235,6 +235,9 @@ func verifyIndexedSplitCrashImage(
 // publication of the split and its exact-index pages. Each induced image must
 // reopen to the state before or after that batch with an index consistent with
 // its rows.
+//
+// The sampled form runs every lane, both commits and every phase, and crashes
+// after the first and the last data page of each commit instead of after each.
 func TestPrimaryBatchIndexedSplitCrashSweep(t *testing.T) {
 	phases := []storeio.FaultPhase{
 		storeio.FaultAfterDataWrite,
@@ -292,6 +295,13 @@ func TestPrimaryBatchIndexedSplitCrashSweep(t *testing.T) {
 						dataPages = max(1, len(probe.records[commit].DataPages))
 					}
 					for dataIndex := 0; dataIndex < dataPages; dataIndex++ {
+						if indexedSplitSampled() && dataIndex != 0 && dataIndex != dataPages-1 {
+							// A crash after any data page but before the barrier
+							// leaves the same class of image: the old root, with
+							// some unreferenced new pages. The sampled sweep keeps
+							// the first and the last page of each commit.
+							continue
+						}
 						plan := storeio.FaultPlan{
 							Commit: commit, Phase: phase, DataIndex: dataIndex,
 						}
