@@ -1489,7 +1489,11 @@ func nativeCompletionResultMatches(kind replication.CommandKind, result uint32) 
 			replicatedstate.ResultTargetBound,
 			replicatedstate.ResultWrongShard,
 			replicatedstate.ResultIndexConflict,
-			replicatedstate.ResultIntentBusy:
+			replicatedstate.ResultIntentBusy,
+			replicatedstate.ResultKeyExists,
+			replicatedstate.ResultUniqueIndexViolation,
+			replicatedstate.ResultNotNullViolation,
+			replicatedstate.ResultTypeViolation:
 			return true
 		}
 	case replication.CommandSessionRetire:

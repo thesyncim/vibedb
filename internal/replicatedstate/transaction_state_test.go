@@ -178,8 +178,8 @@ func TestTransactionStateScaffoldTargetApplyIsAtomicAndIdempotent(t *testing.T) 
 			Key:  conflictIndexKey, Value: []byte(`["doc-1"]`),
 		}}},
 	)
-	if result := scaffold.apply(t, failed); result != ResultIndexConflict {
-		t.Fatalf("conflicting participant apply result=%d, want %d", result, ResultIndexConflict)
+	if result := scaffold.apply(t, failed); result != ResultUniqueIndexViolation {
+		t.Fatalf("conflicting participant apply result=%d, want %d", result, ResultUniqueIndexViolation)
 	}
 	for _, key := range [][]byte{documentKey, markerKey} {
 		if value, found := scaffold.read(t, 1, key); found {

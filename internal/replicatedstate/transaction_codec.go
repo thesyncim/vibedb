@@ -311,7 +311,7 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	dst = append(dst, make([]byte, total)...)
 	frame := dst[start:]
 	copy(frame[0:8], transactionControlMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)
+	frame[8] = byte(transactionCodecSentinel)
 	frame[10] = byte(control.Role)
 	frame[11] = control.State
 	frame[12] = byte(control.PayloadKind)
@@ -337,6 +337,11 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 		frame[15] |= 1 << 4
 	case ResultIndexConflict:
 		frame[15] |= 2 << 4
+	case ResultKeyExists, ResultUniqueIndexViolation, ResultNotNullViolation, ResultTypeViolation:
+		// A data refusal is a rejected vote whose reason rides in byte 9,
+		// which is zero for every other control.
+		frame[15] |= 2 << 4
+		frame[9] = byte(control.PrepareResultCode-ResultKeyExists) + 1
 	case ResultWrongShard:
 		frame[15] |= 3 << 4
 	case ResultIntentBusy:
@@ -419,7 +424,9 @@ func OpenTransactionControlInto(
 	if len(src) < transactionControlHeaderBytes+recordChecksumLen ||
 		len(src) > MaxTransactionControlRecordBytes ||
 		!bytes.Equal(src[0:8], transactionControlMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != transactionCodecSentinel ||
+		src[8] != byte(transactionCodecSentinel) ||
+		src[9] > byte(ResultTypeViolation-ResultKeyExists)+1 ||
+		src[9] != 0 && (src[15]>>4)&3 != 2 ||
 		binary.LittleEndian.Uint16(src[16:18]) != transactionControlHeaderBytes ||
 		binary.LittleEndian.Uint32(src[20:24]) != uint32(len(src)) ||
 		!verifyRecord(src, transactionControlChecksumDomain) {
@@ -453,6 +460,9 @@ func OpenTransactionControlInto(
 		view.PrepareResultCode = ResultApplied
 	case 2:
 		view.PrepareResultCode = ResultIndexConflict
+		if src[9] != 0 {
+			view.PrepareResultCode = ResultKeyExists + uint32(src[9]) - 1
+		}
 	case 3:
 		view.PrepareResultCode = ResultWrongShard
 	}
@@ -974,7 +984,7 @@ func transactionControlValid(control TransactionControl) bool {
 		}
 		if control.PrepareResultCode != 0 &&
 			control.PrepareResultCode != ResultApplied &&
-			control.PrepareResultCode != ResultIndexConflict &&
+			!transactionRejectedVote(control.PrepareResultCode) &&
 			control.PrepareResultCode != ResultWrongShard {
 			return false
 		}
@@ -1019,7 +1029,7 @@ func transactionControlValid(control TransactionControl) bool {
 		control.CoordinatorDecision != distributedtxn.CoordinatorInvalid ||
 		control.CoordinatorTargetOrdinal != 0 ||
 		(control.PrepareResultCode != 0 && control.PrepareResultCode != ResultApplied &&
-			control.PrepareResultCode != ResultIndexConflict &&
+			!transactionRejectedVote(control.PrepareResultCode) &&
 			control.PrepareResultCode != ResultWrongShard &&
 			!transactionDirectIntentBusyResult(control)) {
 		return false
@@ -1131,7 +1141,7 @@ func transactionFailedPrepareWitness(control TransactionControl) bool {
 		distributedtxn.TargetState(control.State) == distributedtxn.TargetStaged &&
 		control.LastOperation == distributedtxn.ReplicatedPrepareTarget &&
 		control.LastExpectedRevision == control.Revision &&
-		(control.LastResultCode == ResultIndexConflict ||
+		(transactionRejectedVote(control.LastResultCode) ||
 			control.LastResultCode == ResultWrongShard)
 }
 
@@ -1140,7 +1150,7 @@ func transactionFailedFusedPrepareWitness(control TransactionControl) bool {
 		distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 		control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget &&
 		control.LastExpectedRevision == 0 &&
-		(control.LastResultCode == ResultIndexConflict ||
+		(transactionRejectedVote(control.LastResultCode) ||
 			control.LastResultCode == ResultWrongShard) &&
 		control.PrepareResultCode == control.LastResultCode &&
 		!control.AffectedRowsValid && control.AffectedRows == 0 &&

@@ -577,7 +577,7 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(4), conflict); err != nil {
 		t.Fatal(err)
 	}
-	if got := completionResultCode(t, claim, conflict); got != replicatedstate.ResultIndexConflict {
+	if got := completionResultCode(t, claim, conflict); got != replicatedstate.ResultUniqueIndexViolation {
 		t.Fatalf("conflict result = %d", got)
 	}
 	conflictCut, err := claim.machine.Snapshot()
