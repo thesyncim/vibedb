@@ -106,6 +106,24 @@ owner, hands leadership to the owner (`TransferSplitSourceLeadership`, which
 needs the leader's fence and a caught-up owner). A refused or lost restore is
 offered again on the next pass. A seal is not decided while the source holds
 an open distributed transaction, which the ownership transition refuses.
+
+Admission of an ownership transition (a split seal or a replica-move step)
+or a schema transition reads only applied state, so an entry already in the
+log can move its preconditions before it applies: a transaction stage or
+coordinator begin, a configuration change, an earlier copy of the same
+transition, or a capture retire. Such a transition applies as a recorded
+refusal: every replica keeps its binding, advances its applied index, and
+stores the refused command's digest and reason in `State.TransitionRefusal`.
+The proposing owner sees the refusal on the next retry, releases its
+user-data latch, and re-proposes the exact bytes; the split decides again
+from a fresh observation, the replica move retries the same step, and a
+schema rollout's settlement probe reports the command as refused. A
+transition whose immutable identity (cluster, shard, allocation, group) or
+envelope does not match still stops the replica: admission on the same group
+already proved those, so a mismatch at apply is divergence. The owner also
+releases the latch when the transition is cancelled before admission or its
+term ends.
+
 Barrier reasons:
 
 | Reason | Meaning |

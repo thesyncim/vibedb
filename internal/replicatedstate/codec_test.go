@@ -196,6 +196,12 @@ func TestStateEnvelopeBoundCoversMaximumConfiguration(t *testing.T) {
 	for index := range state.ConfState.Learners {
 		state.ConfState.Learners[index] = firstMember + uint64(index) + 1
 	}
+	// Every optional extension is present, so the header is at its widest.
+	state.Applied, state.LastKind = 2, RecordNormal
+	state.FenceOriginDigest[0] = 1
+	state.TransitionRefusal = TransitionRefusal{
+		Applied: state.Applied, Reason: maxTransitionRefusalReason, Digest: [32]byte{1},
+	}
 	encoded, err := AppendState(nil, state)
 	if err != nil {
 		t.Fatalf("maximum configuration state: %v", err)
