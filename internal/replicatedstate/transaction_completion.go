@@ -88,7 +88,7 @@ func OpenTransactionCompletionResult(
 		if result.AffectedRowsValid {
 			return TransactionCompletionResult{}, ErrCompletionCorrupt
 		}
-	} else if (resultCode != ResultApplied && resultCode != ResultIndexConflict &&
+	} else if (resultCode != ResultApplied && !transactionRejectedVote(resultCode) &&
 		resultCode != ResultWrongShard && resultCode != ResultIntentBusy &&
 		resultCode != ResultTransactionConflict) ||
 		!result.RevisionValid {
@@ -99,7 +99,7 @@ func OpenTransactionCompletionResult(
 			result.Operation != distributedtxn.ReplicatedApplySingleTarget) {
 		return TransactionCompletionResult{}, ErrCompletionCorrupt
 	}
-	if (resultCode == ResultIndexConflict || resultCode == ResultWrongShard) &&
+	if (transactionRejectedVote(resultCode) || resultCode == ResultWrongShard) &&
 		!transactionOperationCanRejectPrepare(
 			result.Role, result.Operation,
 		) {
@@ -112,7 +112,7 @@ func OpenTransactionCompletionResult(
 		(apply && !result.AffectedRowsValid ||
 			!apply && result.Operation != distributedtxn.ReplicatedRetireCoordinator &&
 				result.AffectedRowsValid) ||
-		(resultCode == ResultIndexConflict || resultCode == ResultWrongShard ||
+		(transactionRejectedVote(resultCode) || resultCode == ResultWrongShard ||
 			resultCode == ResultIntentBusy ||
 			resultCode == ResultTransactionConflict) &&
 			result.AffectedRowsValid {
@@ -227,11 +227,12 @@ func transactionCompletionDisposition(
 		switch control.LastResultCode {
 		case ResultApplied:
 			return transactionRetryExact, ResultApplied, nil
-		case ResultIndexConflict:
+		case ResultIndexConflict, ResultKeyExists, ResultUniqueIndexViolation,
+			ResultNotNullViolation, ResultTypeViolation:
 			if !transactionOperationCanRejectPrepare(command.Role, command.Operation) {
 				return transactionRetryUnknown, 0, ErrTransactionStateCorrupt
 			}
-			return transactionRetryExact, ResultIndexConflict, nil
+			return transactionRetryExact, control.LastResultCode, nil
 		case ResultWrongShard:
 			if !transactionOperationCanRejectPrepare(command.Role, command.Operation) {
 				return transactionRetryUnknown, 0, ErrTransactionStateCorrupt
@@ -321,7 +322,7 @@ func transactionHistoricalRetryExact(
 		return control.FusedPath && transactionTargetStageRetryExact(command, control) &&
 			control.PrepareCommandDigest == commandDigest &&
 			(control.PrepareResultCode == ResultApplied ||
-				control.PrepareResultCode == ResultIndexConflict ||
+				transactionRejectedVote(control.PrepareResultCode) ||
 				control.PrepareResultCode == ResultWrongShard), control.PrepareResultCode, nil
 	case distributedtxn.ReplicatedApplySingleTarget:
 		return control.FusedPath && transactionTargetStageRetryExact(command, control) &&
@@ -329,7 +330,7 @@ func transactionHistoricalRetryExact(
 			distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 			control.Revision == command.ExpectedRevision &&
 			(control.PrepareResultCode == ResultApplied ||
-				control.PrepareResultCode == ResultIndexConflict ||
+				transactionRejectedVote(control.PrepareResultCode) ||
 				control.PrepareResultCode == ResultWrongShard ||
 				control.PrepareResultCode == ResultIntentBusy), control.PrepareResultCode, nil
 	case distributedtxn.ReplicatedCommitCoordinator:
@@ -485,7 +486,7 @@ func transactionCoordinatorBeginRetryExact(
 		distributedtxn.CoordinatorState(control.State) != distributedtxn.CoordinatorRetired &&
 			control.CoordinatorTargetOrdinal != uint64(command.Target.TargetOrdinal) ||
 		(control.PrepareResultCode != ResultApplied &&
-			control.PrepareResultCode != ResultIndexConflict &&
+			!transactionRejectedVote(control.PrepareResultCode) &&
 			control.PrepareResultCode != ResultWrongShard) {
 		return false, 0, nil
 	}
@@ -591,7 +592,7 @@ func (m *Machine) appendTransactionCompletion(
 	resultCode uint32,
 	exact bool,
 ) ([]byte, error) {
-	if resultCode != ResultApplied && resultCode != ResultIndexConflict &&
+	if resultCode != ResultApplied && !transactionRejectedVote(resultCode) &&
 		resultCode != ResultWrongShard && resultCode != ResultIntentBusy &&
 		resultCode != ResultTransactionConflict &&
 		resultCode != ResultStaleFence {

@@ -153,7 +153,8 @@ func (executor *ReplicatedExecutor) directMutate(
 		return result, nil
 	}
 	if code != replicatedstate.ResultIndexConflict && code != replicatedstate.ResultWrongShard &&
-		code != replicatedstate.ResultIntentBusy && code != replicatedstate.ResultTransactionConflict {
+		code != replicatedstate.ResultIntentBusy && code != replicatedstate.ResultTransactionConflict &&
+		!replicatedstate.ResultDataRefusal(code) {
 		return ReplicatedDirectMutationResult{}, ErrReplicatedTransaction
 	}
 	return result, ErrReplicatedTransactionConflict

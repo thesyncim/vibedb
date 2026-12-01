@@ -63,6 +63,28 @@ const (
 	// ResultRouteGate identifies the fixed route-gate outcome grammar.
 	ResultRouteGate uint32 = 13
 
+	// Data refusals are deterministic user-data failures that a retry of the
+	// same mutation refuses identically. They are distinct from
+	// ResultIndexConflict, which remains the concurrency conflict (a failed
+	// digest or absence check, a foreign intent, a CAS mismatch on control
+	// rows) that a fresh attempt may pass. A data refusal aborts exactly like
+	// a conflict: a prepare that meets one votes abort, retains the same
+	// compact witness, and installs no intent.
+	//
+	// ResultKeyExists refuses an insert-only put (MutationPutAbsent) of a key
+	// that is already present, whether the row predates the statement or a
+	// concurrent insert won the race.
+	ResultKeyExists uint32 = 17
+	// ResultUniqueIndexViolation refuses a unique global-index entry already
+	// owned by a different row.
+	ResultUniqueIndexViolation uint32 = 18
+	// ResultNotNullViolation refuses a document that lacks, or holds null
+	// for, a path the relation declares NOT NULL.
+	ResultNotNullViolation uint32 = 19
+	// ResultTypeViolation refuses a document whose value at a declared path
+	// has a type the relation's declaration does not admit.
+	ResultTypeViolation uint32 = 20
+
 	MaxRouteGateCompletionEnvelopeBytes = replication.MaxEmptyResultCompletionEnvelopeBytes + routegate.OutcomeBytes
 
 	// MaxStateEnvelopeBytes bounds the fixed publication record. Its compact
@@ -196,7 +218,42 @@ const (
 	MutationValidationInvalid
 	MutationValidationTargetBound
 	MutationValidationWrongShard
+	// MutationValidationNotNull and MutationValidationType are invalid
+	// documents whose failure is the relation's declared NOT NULL or column
+	// type. A validator that cannot tell returns MutationValidationInvalid.
+	MutationValidationNotNull
+	MutationValidationType
 )
+
+// ResultDataRefusal reports a deterministic user-data refusal: one that the
+// same mutation meets again on every retry. ResultIndexConflict and the
+// transaction conflicts are not data refusals.
+func ResultDataRefusal(code uint32) bool {
+	return code >= ResultKeyExists && code <= ResultTypeViolation
+}
+
+// transactionRejectedVote reports a prepare outcome that votes abort on a
+// condition of the target's data: a concurrency conflict or a data refusal.
+func transactionRejectedVote(code uint32) bool {
+	return code == ResultIndexConflict || ResultDataRefusal(code)
+}
+
+// mutationValidationResult maps a refused validation to its result code.
+func mutationValidationResult(validation MutationValidation) (uint32, bool) {
+	switch validation {
+	case MutationValidationInvalid:
+		return ResultInvalidDocument, true
+	case MutationValidationTargetBound:
+		return ResultTargetBound, true
+	case MutationValidationWrongShard:
+		return ResultWrongShard, true
+	case MutationValidationNotNull:
+		return ResultNotNullViolation, true
+	case MutationValidationType:
+		return ResultTypeViolation, true
+	}
+	return 0, false
+}
 
 // MutationValidator supplies the deterministic application-specific portion
 // of ValidationDeterministicMutation. Implementations must be pure for a fixed
@@ -533,9 +590,9 @@ func isSessionTerminalResult(code uint32) bool {
 }
 
 func isSessionResultCode(code uint32) bool {
-	return code >= ResultApplied && code <= ResultRouteGate
+	return code >= ResultApplied && code <= ResultRouteGate || ResultDataRefusal(code)
 }
 
 func isMutationResultCode(code uint32) bool {
-	return code >= ResultApplied && code <= ResultIntentBusy
+	return code >= ResultApplied && code <= ResultIntentBusy || ResultDataRefusal(code)
 }

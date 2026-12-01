@@ -164,16 +164,20 @@ SELECT pg_stat_statements_reset();
   replica reads, accepts only the default and refuses any other bound with
   `0A000`.
   No other dotted name is accepted.
-- **Errors & SQLSTATEs:** `42601` syntax, `0A000` unsupported, `23503` foreign
-  key violation, `23505` unique, `23514` check constraint, `40001`
+- **Errors & SQLSTATEs:** `42601` syntax, `0A000` unsupported, `23502`
+  `NOT NULL` violation, `23503` foreign key violation, `23505` unique, `23514`
+  check constraint or a value of the wrong column type, `40001`
   serialization, `54000` resource cap, `57014` cancellation/timeout, `08P01`
   protocol violation, `40003` unknown outcome (reconnect and reconcile; never
-  blind-retry). On the cluster endpoint a standalone write the shard refuses
-  for its data (duplicate primary key, `NOT NULL`, column type) is reported as
-  `40001`, as is a block whose `COMMIT` the shard refuses for `NOT NULL` or
-  type (a duplicate key inside a block is `23505` at the statement):
-  the shard's refusal code does not yet separate them from a conflict, so a
-  client must not retry such a `40001` without bound.
+  blind-retry). On the cluster endpoint the shard reports a write it refuses
+  for its data with the same codes, whether the write is a standalone
+  statement or a block's `COMMIT`: a duplicate primary key or a value a
+  provisioned unique index already holds is `23505` (the message names the
+  index when the table has one), a missing or null `NOT NULL` column `23502`,
+  and a value of the wrong type `23514`. Such a write fails identically on
+  every retry and is never retried by the gateway. `40001` stays the code for
+  concurrency: a block that lost a write-write race, a row held by another
+  transaction's intent, or a failed compare-and-set.
 
 ## Parameters, results, and default bounds
 

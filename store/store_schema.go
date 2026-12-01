@@ -124,6 +124,19 @@ func (e *SchemaViolationError) Unwrap() error {
 	return ErrSchemaViolation
 }
 
+// NotNull reports a required declared path that is absent or holds null: the
+// NOT NULL constraint, as opposed to a value of an undeclared type.
+func (e *SchemaViolationError) NotNull() bool {
+	return e != nil && e.Path != "" && (e.Missing || e.Actual == document.Null)
+}
+
+// IsNotNullViolation reports whether err is a schema violation of a NOT NULL
+// declared path.
+func IsNotNullViolation(err error) bool {
+	var violation *SchemaViolationError
+	return errors.As(err, &violation) && violation.NotNull()
+}
+
 // CompileSchema validates and canonically compiles definition. Field
 // order does not affect the resulting schema identity.
 func CompileSchema(

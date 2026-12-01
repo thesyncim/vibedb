@@ -1,6 +1,7 @@
 package gatewayruntime
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -135,6 +136,8 @@ type Config struct {
 	// When set, Executor enforces watermarks on reads/writes and /metrics
 	// exports live resource gauges and rejection counters.
 	ResourceGuard *resourceguard.Guard
+	// Optional node-owned metric families appended to /metrics.
+	NodeMetrics func(*bytes.Buffer)
 	// Optional slow-query threshold. When > 0, reads and writes taking at least
 	// this duration emit a structured slow_query log line via Logf.
 	SlowQueryThreshold time.Duration

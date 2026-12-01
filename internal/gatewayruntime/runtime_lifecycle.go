@@ -133,6 +133,7 @@ func (runtime *Runtime) runServe() {
 		if runtime.config.ResourceGuard != nil {
 			obsSrc.ResourceGuard = runtime.config.ResourceGuard.Snapshot
 		}
+		obsSrc.NodeMetrics = runtime.config.NodeMetrics
 		if pgMetrics, ok := runtime.pg.(interface{ MetricsSnapshot() pgwire.MetricsSnapshot }); ok {
 			obsSrc.PGWire = pgMetrics.MetricsSnapshot
 		}

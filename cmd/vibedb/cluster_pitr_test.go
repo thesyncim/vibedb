@@ -20,7 +20,7 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
-func TestClusterPITRCLIStatusRestorePruneAndTamperDetection(t *testing.T) {
+func TestClusterPITRCLIStatusExportPruneAndTamperDetection(t *testing.T) {
 	ctx := context.Background()
 	archiveDir := t.TempDir()
 	store, err := pitr.NewFileStore(archiveDir)
@@ -110,46 +110,53 @@ func TestClusterPITRCLIStatusRestorePruneAndTamperDetection(t *testing.T) {
 	if code := runClusterPITRWithWriters([]string{"status", "--archive", archiveDir}, &stdout, &stderr); code != 0 {
 		t.Fatalf("pitr status text exit=%d stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "chain_verified=true") {
+	if !strings.Contains(stdout.String(), "chain_verified=true continuous=true gaps=0") {
 		t.Fatalf("expected chain_verified=true in output, got: %s", stdout.String())
 	}
 
-	// 2. vibedb cluster pitr restore --archive <dir> --to-timestamp <T1+2s> --out <outDir> --json
-	// Proves bad writes at T2 are excluded and all T1 data is intact!
-	outDir := filepath.Join(t.TempDir(), "restore-t1")
+	// 2. vibedb cluster pitr export --archive <dir> --to-timestamp <T1+2s> --out <outDir> --json
+	// Exports exactly the T1 records; the T2 records are excluded.
+	outDir := filepath.Join(t.TempDir(), "export-t1")
 	stdout.Reset()
 	stderr.Reset()
 	code = runClusterPITRWithWriters([]string{
-		"restore",
+		"export",
 		"--archive", archiveDir,
 		"--to-timestamp", t1.Add(2 * time.Second).Format(time.RFC3339Nano),
 		"--out", outDir,
 		"--json",
 	}, &stdout, &stderr)
 	if code != 0 {
-		t.Fatalf("pitr restore exit=%d stderr=%s", code, stderr.String())
+		t.Fatalf("pitr export exit=%d stderr=%s", code, stderr.String())
 	}
-	var restoreOut pitrRestoreCLIOutput
-	if err := vibejson.Unmarshal(stdout.Bytes(), &restoreOut); err != nil {
-		t.Fatalf("unmarshal restore json: %v", err)
+	var exportOut pitrExportCLIOutput
+	if err := vibejson.Unmarshal(stdout.Bytes(), &exportOut); err != nil {
+		t.Fatalf("unmarshal export json: %v", err)
 	}
-	if restoreOut.RecoveredLSN != 2 || restoreOut.RecordsReplayed != 2 || restoreOut.StateEntryCount != 2 {
-		t.Fatalf("unexpected restore output: %+v", restoreOut)
+	if exportOut.ExportedThroughLSN != 2 || exportOut.Records != 2 || exportOut.ExportedThroughTimestampUnixNano == 0 {
+		t.Fatalf("unexpected export output: %+v", exportOut)
 	}
-	rawState, err := os.ReadFile(restoreOut.StatePath)
-	if err != nil {
-		t.Fatalf("read restored state: %v", err)
-	}
-	var stateDoc pitr.RestoredState
-	if err := vibejson.Unmarshal(rawState, &stateDoc); err != nil {
-		t.Fatalf("unmarshal restored state: %v", err)
-	}
-	got := make(map[string]string, len(stateDoc.Entries))
-	for _, e := range stateDoc.Entries {
-		got[e.Key] = e.Value
-	}
+	got := exportedRecords(t, exportOut.RecordsPath)
 	if got["orders/1001"] != "paid:250" || got["orders/1002"] != "paid:400" || len(got) != 2 {
-		t.Fatalf("T1 restore mismatch (bad T2 write leaked or T1 data missing): %+v", got)
+		t.Fatalf("T1 export mismatch (T2 record leaked or T1 record missing): %+v", got)
+	}
+
+	// The text form names the exported point and says it is not a database.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runClusterPITRWithWriters([]string{"export", "--archive", archiveDir, "--to-lsn", "1", "--out", filepath.Join(t.TempDir(), "export-lsn1")}, &stdout, &stderr); code != 0 {
+		t.Fatalf("pitr export text exit=%d stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "exported_through_lsn=1 ") || !strings.Contains(stdout.String(), "not a database") {
+		t.Fatalf("export text output: %s", stdout.String())
+	}
+
+	// A time target after the last archived record is refused, naming the latest time.
+	stdout.Reset()
+	stderr.Reset()
+	if code := runClusterPITRWithWriters([]string{"export", "--archive", archiveDir, "--to-timestamp", t2.Add(time.Hour).Format(time.RFC3339Nano), "--out", filepath.Join(t.TempDir(), "export-late")}, &stdout, &stderr); code == 0 ||
+		!strings.Contains(stderr.String(), "latest recoverable time") {
+		t.Fatalf("late time target: code=%d stderr=%s", code, stderr.String())
 	}
 
 	// 3. Add base backup at LSN 2 and segment 3 (LSN 5 at T3), then prune --before <RFC3339>.
@@ -229,9 +236,9 @@ func TestClusterPITRCLIStatusRestorePruneAndTamperDetection(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	tamperedOut := filepath.Join(t.TempDir(), "restore-tampered")
-	if code := runClusterPITRWithWriters([]string{"restore", "--archive", archiveDir, "--latest", "--out", tamperedOut}, &stdout, &stderr); code == 0 {
-		t.Fatalf("expected non-zero exit for tampered archive restore, stdout=%s", stdout.String())
+	tamperedOut := filepath.Join(t.TempDir(), "export-tampered")
+	if code := runClusterPITRWithWriters([]string{"export", "--archive", archiveDir, "--latest", "--out", tamperedOut}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected non-zero exit for tampered archive export, stdout=%s", stdout.String())
 	}
 }
 
@@ -242,8 +249,9 @@ func TestClusterPITRCLIUsageErrors(t *testing.T) {
 		{"status"},
 		{"prune", "--archive", "/tmp/x"},
 		{"prune", "--archive", "/tmp/x", "--before", "not-a-date"},
-		{"restore", "--archive", "/tmp/x", "--out", "/tmp/out"},
-		{"restore", "--archive", "/tmp/x", "--latest", "--to-lsn", "5", "--out", "/tmp/out"},
+		{"export", "--archive", "/tmp/x", "--out", "/tmp/out"},
+		{"export", "--archive", "/tmp/x", "--latest", "--to-lsn", "5", "--out", "/tmp/out"},
+		{"restore", "--archive", "/tmp/x", "--latest", "--out", "/tmp/out"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -419,11 +427,11 @@ func TestClusterPITRCLIS3EndToEnd(t *testing.T) {
 		t.Fatalf("unexpected s3 status: %+v", status)
 	}
 
-	outDir := filepath.Join(t.TempDir(), "s3-restore-t1")
+	outDir := filepath.Join(t.TempDir(), "s3-export-t1")
 	stdout.Reset()
 	stderr.Reset()
 	code = runClusterPITRWithWriters([]string{
-		"restore",
+		"export",
 		"--archive", archiveURI,
 		"--s3-endpoint", srv.URL,
 		"--s3-path-style",
@@ -432,24 +440,41 @@ func TestClusterPITRCLIS3EndToEnd(t *testing.T) {
 		"--json",
 	}, &stdout, &stderr)
 	if code != 0 {
-		t.Fatalf("s3 restore exit=%d stderr=%s", code, stderr.String())
+		t.Fatalf("s3 export exit=%d stderr=%s", code, stderr.String())
 	}
-	var restoreOut pitrRestoreCLIOutput
-	if err := vibejson.Unmarshal(stdout.Bytes(), &restoreOut); err != nil {
-		t.Fatalf("unmarshal s3 restore: %v", err)
+	var exportOut pitrExportCLIOutput
+	if err := vibejson.Unmarshal(stdout.Bytes(), &exportOut); err != nil {
+		t.Fatalf("unmarshal s3 export: %v", err)
 	}
-	if restoreOut.RecoveredLSN != 1 || restoreOut.StateEntryCount != 1 {
-		t.Fatalf("unexpected s3 restore output: %+v", restoreOut)
+	if exportOut.ExportedThroughLSN != 1 || exportOut.Records != 1 {
+		t.Fatalf("unexpected s3 export output: %+v", exportOut)
 	}
-	rawState, err := os.ReadFile(restoreOut.StatePath)
+	if got := exportedRecords(t, exportOut.RecordsPath); len(got) != 1 || !containsValue(got, "good-t1") {
+		t.Fatalf("expected good-t1 only in S3 export, got %+v", got)
+	}
+}
+
+func exportedRecords(t *testing.T, path string) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read s3 restored state: %v", err)
+		t.Fatalf("read exported records: %v", err)
 	}
-	var stateDoc pitr.RestoredState
-	if err := vibejson.Unmarshal(rawState, &stateDoc); err != nil {
-		t.Fatalf("unmarshal s3 restored state: %v", err)
+	got := make(map[string]string)
+	if _, _, err := pitr.NewSegmentDecoder().Decode(raw, func(rec pitr.WALRecord) error {
+		got[string(rec.Key)] = string(rec.Value)
+		return nil
+	}); err != nil {
+		t.Fatalf("decode exported records: %v", err)
 	}
-	if len(stateDoc.Entries) != 1 || stateDoc.Entries[0].Value != "good-t1" {
-		t.Fatalf("expected good-t1 only in S3 restore, got %+v", stateDoc.Entries)
+	return got
+}
+
+func containsValue(m map[string]string, want string) bool {
+	for _, v := range m {
+		if v == want {
+			return true
+		}
 	}
+	return false
 }

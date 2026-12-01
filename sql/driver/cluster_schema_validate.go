@@ -1,0 +1,132 @@
+package driver
+
+import (
+	vibesql "github.com/thesyncim/vibedb/sql"
+)
+
+// ClusterSchemaPath names the entry through which a schema statement reaches
+// a replicated cluster table. Each path enforces a different set of
+// declarations, and ValidateClusterSchemaStatement accepts exactly that set.
+type ClusterSchemaPath uint8
+
+const (
+	// ClusterSchemaOnline is DDL issued through a gateway's PostgreSQL
+	// endpoint (CREATE TABLE, ALTER TABLE, CREATE INDEX) and executed by the
+	// online provisioning and schema-rollout paths.
+	ClusterSchemaOnline ClusterSchemaPath = iota + 1
+	// ClusterSchemaProvisioning is a declaration provisioned with its table
+	// before the group serves writes: `vibedb cluster dev --table-schema`, a
+	// shard preparation manifest, or an operator bootstrap input. It accepts
+	// what online DDL accepts plus a single-column CREATE UNIQUE INDEX, which
+	// provisioning stores as a unique global-index relation that every write
+	// checks; the relation starts empty, so no coordinated build is needed.
+	ClusterSchemaProvisioning
+)
+
+// ValidateClusterSchemaStatement refuses, by name, every schema statement the
+// cluster cannot carry out and then enforce on the given path. A replicated
+// table is a placement keyed by one primary-key column whose rows the shard
+// validates only against column types and NOT NULL; a constraint accepted in
+// the declaration but never checked on a write would silently admit violating
+// rows. ALTER TABLE accepts only ADD COLUMN of a nullable column with no
+// constraints: every other action would need a coordinated rewrite of
+// existing rows that does not exist, and a NOT NULL column cannot be added to
+// rows that lack it.
+func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, path ClusterSchemaPath) error {
+	if statement == nil {
+		return nil
+	}
+	refuse := func(pos int, reason string) error {
+		return vibesql.NewFeatureNotSupportedError(text, pos, reason)
+	}
+	switch statement.Kind {
+	case vibesql.KindCreateTable:
+		create := statement.CreateTable
+		if create == nil {
+			return nil
+		}
+		if create.AsQuery != nil {
+			if path == ClusterSchemaProvisioning {
+				return refuse(create.Pos, "CREATE TABLE ... AS cannot provision a cluster table: provisioning runs no query")
+			}
+			return nil
+		}
+		if create.AccessMethod != "" {
+			return refuse(create.Pos, "CREATE TABLE ... USING is not supported on the cluster endpoint")
+		}
+		if len(create.PrimaryKey) != 1 {
+			return refuse(create.Pos, "a cluster table requires exactly one single-column PRIMARY KEY, which is its placement key")
+		}
+		if len(create.UniqueConstraints) != 0 {
+			return refuse(create.Pos, "UNIQUE constraints are not supported on the cluster endpoint: uniqueness across shards is not enforced")
+		}
+		if len(create.CheckConstraints) != 0 {
+			return refuse(create.Pos, "CHECK constraints are not supported on the cluster endpoint: cluster writes do not evaluate them")
+		}
+		if len(create.ForeignKeys) != 0 {
+			return refuse(create.Pos, "FOREIGN KEY constraints are not supported on the cluster endpoint: references across tables are not enforced")
+		}
+		for i := range create.Columns {
+			if err := clusterColumnRefusal(text, &create.Columns[i], false); err != nil {
+				return err
+			}
+		}
+	case vibesql.KindAlterTable:
+		alter := statement.AlterTable
+		if alter == nil {
+			return nil
+		}
+		if path == ClusterSchemaProvisioning {
+			return refuse(alter.Pos, "ALTER TABLE cannot be part of a provisioned table declaration")
+		}
+		if alter.Action != vibesql.AlterAddColumn {
+			return refuse(alter.Pos, "ALTER TABLE on the cluster endpoint supports only ADD COLUMN; "+
+				"DROP COLUMN, RENAME, ALTER COLUMN (TYPE, SET/DROP NOT NULL, SET/DROP DEFAULT), and ADD/DROP CONSTRAINT are not supported")
+		}
+		return clusterColumnRefusal(text, &alter.Column, true)
+	case vibesql.KindCreateIndex:
+		index := statement.CreateIndex
+		if index == nil || !index.Unique {
+			return nil
+		}
+		if path != ClusterSchemaProvisioning {
+			return refuse(0, "CREATE UNIQUE INDEX on an existing cluster table requires a coordinated uniqueness build and is not supported; "+
+				"declare it with the table at provisioning")
+		}
+		if len(index.Paths) != 1 {
+			return refuse(0, "a provisioned UNIQUE index is a global index keyed by exactly one column")
+		}
+		if index.Method != "" || index.Where != nil || len(index.Include) != 0 {
+			return refuse(0, "a provisioned UNIQUE index is an exact scalar index over all rows: no access method, WHERE, or INCLUDE")
+		}
+	}
+	return nil
+}
+
+func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) error {
+	refuse := func(what string) error {
+		return vibesql.NewFeatureNotSupportedError(text, column.Pos,
+			what+" is not supported on the cluster endpoint: cluster writes do not apply or enforce it")
+	}
+	switch {
+	case column.Serial != vibesql.SerialNone:
+		return refuse("SERIAL (a sequence-backed default)")
+	case column.Identity != vibesql.IdentityNone:
+		return refuse("GENERATED AS IDENTITY")
+	case column.HasGenerated:
+		return refuse("a GENERATED ALWAYS AS (...) STORED column")
+	case column.HasDefault:
+		return refuse("a column DEFAULT")
+	case column.CheckExpr != nil:
+		return refuse("a column CHECK constraint")
+	case column.ForeignKey != nil || column.References != "":
+		return refuse("REFERENCES (a foreign key)")
+	case column.Unique:
+		return refuse("a column UNIQUE constraint")
+	}
+	if added && (column.PrimaryKey || column.Required) {
+		return vibesql.NewFeatureNotSupportedError(text, column.Pos,
+			"ALTER TABLE ... ADD COLUMN on the cluster endpoint adds a nullable column only: existing rows have no value for a NOT NULL or PRIMARY KEY column")
+	}
+	return nil
+}

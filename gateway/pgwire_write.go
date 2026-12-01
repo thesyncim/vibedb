@@ -657,6 +657,13 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 		return nil, err
 	}
 	if errors.Is(err, ErrDurableSQLAborted) {
+		var snapshot *Snapshot
+		if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
+			snapshot = s.backend.Executor.catalog.Current()
+		}
+		if refusal := replicatedDataRefusal(err, snapshot, p.table); refusal != nil {
+			return nil, refusal
+		}
 		return nil, errors.Join(driver.ErrTransactionConflict, err)
 	}
 	if errors.Is(err, ErrReplicatedSQLTransactionUnsupported) {

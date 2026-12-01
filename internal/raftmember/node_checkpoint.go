@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -39,6 +40,36 @@ type NodeCheckpointCoordinator struct {
 	closing        bool
 	release        sync.Once
 	maintenanceErr error
+	hold           atomic.Pointer[NodeCheckpointHold]
+}
+
+// NodeCheckpointHold reports whether a captured application checkpoint of
+// node-log group logKey at checkpointIndex must wait before it is published.
+// Publishing a checkpoint truncates the group's log through checkpointIndex,
+// so a hold keeps those entries readable. It runs on the Raft tick and Ready
+// lanes for every attempt while held: it must not block, allocate, or take
+// locks shared with persistence. The holder owns the bound that releases it.
+type NodeCheckpointHold func(logKey, checkpointIndex uint64) bool
+
+// SetCheckpointHold installs or (with nil) removes the node-wide checkpoint
+// hold. A captured checkpoint stays pending while the hold returns true.
+func (c *NodeCheckpointCoordinator) SetCheckpointHold(hold NodeCheckpointHold) {
+	if c == nil {
+		return
+	}
+	if hold == nil {
+		c.hold.Store(nil)
+		return
+	}
+	c.hold.Store(&hold)
+}
+
+func (c *NodeCheckpointCoordinator) checkpointHeld(logKey, checkpointIndex uint64) bool {
+	if c == nil {
+		return false
+	}
+	hold := c.hold.Load()
+	return hold != nil && (*hold)(logKey, checkpointIndex)
 }
 
 type nodeCheckpointTask struct {
@@ -334,6 +365,11 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 			runtime.reportNodeCheckpointError(sqldriver.ErrWALBasePreparation)
 			driver.phase = nodeCheckpointIdle
 			driver.result = nodeCheckpointBuildResult{}
+			return nil
+		}
+		// A held capture stays pending at its fixed index; it is revalidated
+		// below once released, so a stale preparation is never published.
+		if driver.coordinator.checkpointHeld(runtime.nodePersistence.group, result.snapshot.GetMetadata().GetIndex()) {
 			return nil
 		}
 		if err := runtime.apply.ValidateWALBasePreparation(result.preparation); err != nil {

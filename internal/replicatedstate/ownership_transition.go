@@ -233,65 +233,6 @@ func validateOwnershipTransitionView(view OwnershipTransitionView) error {
 	return nil
 }
 
-func (m *Machine) ownershipTransitionBinding(
-	transition OwnershipTransitionView,
-) (Binding, error) {
-	current := m.binding
-	if m.state.ActiveTransactionCount != 0 {
-		return Binding{}, fmt.Errorf(
-			"%w: %d active transaction(s)", ErrOwnershipTransition, m.state.ActiveTransactionCount,
-		)
-	}
-	if transition.ClusterID != current.ClusterID ||
-		transition.ClusterIncarnation != current.ClusterIncarnation ||
-		transition.TopologyRecoveryEpoch != current.TopologyRecoveryEpoch ||
-		!bytes.Equal(transition.Distribution, []byte(current.Distribution)) ||
-		!bytes.Equal(transition.Shard, []byte(current.Shard)) ||
-		transition.AllocationGeneration != current.AllocationGeneration ||
-		transition.ShardIncarnation != current.ShardIncarnation ||
-		transition.GroupID != current.GroupID ||
-		transition.ActivePolicyGeneration != current.ActivePolicyGeneration ||
-		transition.ProtectionEpoch != current.ProtectionEpoch ||
-		transition.OwnershipEpoch != current.OwnershipEpoch ||
-		transition.SchemaGeneration != current.SchemaGeneration ||
-		transition.RoutingVersion != current.RoutingVersion ||
-		transition.RouteGeneration != current.RouteGeneration ||
-		transition.FromOwnedRange != current.OwnedRange ||
-		transition.ExpectedReplicaSetVersion != m.state.ReplicaSetVersion {
-		return Binding{}, fmt.Errorf("%w: source coordinates", ErrOwnershipTransition)
-	}
-	if len(m.state.ConfState.GetVotersOutgoing()) != 0 ||
-		len(m.state.ConfState.GetLearnersNext()) != 0 || m.state.ConfState.GetAutoLeave() ||
-		!memberInSorted(m.state.ConfState.GetVoters(), transition.SourceMember) ||
-		!memberInSorted(m.state.ConfState.GetVoters(), transition.TargetMember) {
-		return Binding{}, fmt.Errorf("%w: voter membership", ErrOwnershipTransition)
-	}
-	if transition.ToRoutingVersion != current.RoutingVersion+1 ||
-		transition.ToRouteGeneration != current.RouteGeneration+1 {
-		// Catalog generations can advance without applying an ownership entry
-		// to this shard. A jump is legal only for the exact target of its
-		// committed capture recipe, never from monotonicity alone.
-		authorizer, ok := m.capture.(interface {
-			PartitionerDigest() [32]byte
-			AuthorizesOwnershipTransition(OwnershipTransitionView) bool
-		})
-		activation := m.splitCaptureActivation
-		if !ok || activation == nil ||
-			activation.Command.BindingDigest != SplitCaptureBindingDigest(current) ||
-			authorizer.PartitionerDigest() != activation.Command.PartitionerDigest ||
-			!authorizer.AuthorizesOwnershipTransition(transition) {
-			return Binding{}, fmt.Errorf(
-				"%w: coordinate jump lacks split-capture authority", ErrOwnershipTransition,
-			)
-		}
-	}
-	current.OwnershipEpoch = transition.ToOwnershipEpoch
-	current.RoutingVersion = transition.ToRoutingVersion
-	current.RouteGeneration = transition.ToRouteGeneration
-	current.OwnedRange = transition.ToOwnedRange
-	return current, nil
-}
-
 func appendOwnershipRange(dst []byte, owned distribution.KeyRange) {
 	copy(dst[0:8], owned.Start[:])
 	copy(dst[8:16], owned.End.Point[:])
