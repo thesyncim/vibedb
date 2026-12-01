@@ -59,11 +59,11 @@ func TestReplicatedConflictPreservesCurrentColumnsAndCandidateBranch(t *testing.
 		t.Fatal("unused NULL assignment affected the insert")
 	}
 	value, _, code = validator.MaterializeConflict(key, row, program, current, true)
-	if code != replicatedstate.MutationValidationAccept || validator.ValidatePut(key, value) != replicatedstate.MutationValidationInvalid {
+	if code != replicatedstate.MutationValidationAccept || validator.ValidatePut(key, value) != replicatedstate.MutationValidationNotNull {
 		t.Fatalf("postimage bypassed schema: %s %v", value, code)
 	}
-	if _, _, code = validator.MaterializeConflict(key, []byte(`{"id":"employee-0001"}`), program, current, true); code != replicatedstate.MutationValidationInvalid {
-		t.Fatal("invalid candidate skipped on conflict")
+	if _, _, code = validator.MaterializeConflict(key, []byte(`{"id":"employee-0001"}`), program, current, true); code != replicatedstate.MutationValidationNotNull {
+		t.Fatalf("invalid candidate skipped on conflict: %v", code)
 	}
 	for _, set := range []string{`missing=1`, `score=EXCLUDED.missing`} {
 		statement, _ := sqlast.ParseStatement(`INSERT INTO employees (id) VALUES ('unused') ON CONFLICT DO UPDATE SET ` + set)
