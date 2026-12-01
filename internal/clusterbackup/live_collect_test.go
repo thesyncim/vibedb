@@ -46,7 +46,7 @@ func TestCollectLivePublishesCompleteVectorWithoutSecondDiskCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer repository.Close()
-	certificate, err := repository.CollectLive(t.Context(), filled32(10), authority, sources)
+	certificate, err := repository.CollectLive(t.Context(), filled32(10), authority, sources, acceptCuts)
 	if err != nil || len(certificate.Groups) != 2 || repository.Stats().Artifacts != 2 {
 		t.Fatalf("certificate=%+v stats=%+v err=%v", certificate, repository.Stats(), err)
 	}
@@ -74,7 +74,7 @@ func TestCollectLiveFailureAndCrashDraftRecoveryRemainUnpublished(t *testing.T) 
 	source := LiveArtifactSource{Group: group, SourceMember: 1,
 		Exporter: liveCollectExporter{payload: bytes.Repeat([]byte{1}, 8192), cut: backupCut(1), err: io.ErrUnexpectedEOF}}
 	if _, err = repository.CollectLive(t.Context(), filled32(10), authority,
-		[]LiveArtifactSource{source}); !errors.Is(err, ErrArtifactEvidence) {
+		[]LiveArtifactSource{source}, acceptCuts); !errors.Is(err, ErrArtifactEvidence) {
 		t.Fatalf("partial export err=%v", err)
 	}
 	if repository.Stats().Backups != 0 || repository.Stats().DiskBytes != 0 {
@@ -116,7 +116,7 @@ func TestCollectLiveExternalExitBeforeCertificateRecoversNoBackup(t *testing.T) 
 		source := LiveArtifactSource{Group: group, SourceMember: 1,
 			Exporter: liveCollectExporter{payload: bytes.Repeat([]byte{1}, 8192), cut: backupCut(1)}}
 		_, _ = repository.CollectLive(context.Background(), filled32(10), authority,
-			[]LiveArtifactSource{source})
+			[]LiveArtifactSource{source}, acceptCuts)
 		os.Exit(95)
 	}
 	root := t.TempDir()

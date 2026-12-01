@@ -39,7 +39,17 @@ reuse the **same** ID on retry):
 ```
 
 Each group leader takes a `ReadIndex` cut and streams a two-pass artifact
-(`backup_scan_bytes = 2 × backup_logical_bytes`). The repository publishes the
+(`backup_scan_bytes = 2 × backup_logical_bytes`). Before certifying, the
+gateway requires every group's cut to carry exactly the ownership epoch, owned
+key range, and schema generation of the catalog route it certifies, and
+re-reads the catalog to confirm its generation and digest are unchanged. A
+split, merge, move, or schema change committed during collection discards that
+collection (nothing is published or recorded) and starts again from a fresh
+inventory; after 3 attempts the request fails with
+`gateway: catalog changed during backup collection`. Retry later with the
+same `backup_id`. A `backup_id` whose collection was already recorded against
+an inventory the catalog has since replaced fails with the same error; use a
+new ID. The repository publishes the
 **certificate last**; orphan drafts before certificate publication have no
 authority, and replay after certificate publication is idempotent. Never delete
 repository files by hand.

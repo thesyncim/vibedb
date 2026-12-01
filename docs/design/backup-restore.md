@@ -21,7 +21,15 @@ flowchart LR
 2. For each group, contact the leader over `vibedb-shard-control`, take a
    `ReadIndex` cut, and stream a two-pass (size/hash + data) artifact straight
    into a repository draft file.
-3. After every draft is verified and fsynced, publish the **certificate last**
+3. Before certifying, compare every group cut's ownership epoch, owned range,
+   and schema generation with its catalog route, and re-read the catalog: an
+   unchanged generation and digest prove no split, move, or schema change
+   committed during collection. A mismatch discards the drafts and retries
+   from a fresh inventory (at most 3 attempts, then
+   `gateway.ErrBackupCatalogDrift`). The catalog operation record is submitted
+   only after this check, because its intent binds the inventory and cannot
+   change.
+4. After every draft is verified and fsynced, publish the **certificate last**
    and advance the catalog operation.
 
 The certificate also records the writing build's `buildgate` wire and disk

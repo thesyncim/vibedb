@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/frontenddrain"
 	"github.com/thesyncim/vibedb/internal/nodecontrol"
@@ -454,6 +455,8 @@ func TestServeRF3ControlStreamClosesAfterLiveBackupExport(t *testing.T) {
 	cut := clusterbackup.GroupCut{
 		Group:                  group,
 		SourceMember:           1,
+		OwnershipEpoch:         1,
+		OwnedRange:             distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}},
 		SchemaGeneration:       1,
 		ReplicaSetVersion:      2,
 		SnapshotIndex:          10,

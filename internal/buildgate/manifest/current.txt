@@ -1,4 +1,4 @@
-disk backup-certificate=format=1;header=128;build-identity=wire-grammar+disk-grammar
+disk backup-certificate=format=1;header=128;build-identity=wire-grammar+disk-grammar;group-cut=280+ownership-epoch+owned-range
 disk checkpoint-group=format=0;certificate=current;recovery=current
 disk enrollment-descriptor=intent=authenticated-install-input;recovery=durable-registration-before-catalog
 disk primary-stripe=class=6;format=VCS1;rank-affine=physical-leaf;shape-ordinal=ordinary
@@ -8,6 +8,7 @@ disk restore-operation=format=1;header=96+staging-permit;certificate=same-build-
 disk scaling-intent=completed-total+internal-subset;parent-atomic-with-child;history-independent;unplaced=complete-only+scale-out-or-rebalance
 disk sealed-sidecars=format=0;capacity=strict-bit0+portable-bit1;portable-requires-sealed
 disk sql-catalog=format=0;codec=vibejson;unknown-fields=reject
+wire backup-export=request=160;response=352;group-cut=280+ownership-epoch+owned-range
 wire build-preface=bytes=104;endian=big;grammar=exact
 wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;snapshot-state=2
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS

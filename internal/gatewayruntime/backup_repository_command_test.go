@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -34,7 +35,7 @@ func publishTestBackup(t *testing.T, repository *clusterbackup.BackupRepository,
 		id[i] = seed
 	}
 	group := raftmember.GroupKey{ClusterID: id, ClusterIncarnation: id, TopologyRecoveryEpoch: 1, ShardIncarnation: id, GroupID: id}
-	cut := clusterbackup.GroupCut{Group: group, SourceMember: 1, SchemaGeneration: 1, ReplicaSetVersion: 1,
+	cut := clusterbackup.GroupCut{Group: group, SourceMember: 1, OwnershipEpoch: 1, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, SchemaGeneration: 1, ReplicaSetVersion: 1,
 		SnapshotIndex: 9, SnapshotTerm: 2, Lineage: sha256.Sum256([]byte{seed, 1}),
 		RelationManifestDigest: sha256.Sum256([]byte{seed, 2}), ArtifactHash: sha256.Sum256(artifact),
 		ArtifactBytes: uint64(len(artifact)), ArtifactManifestDigest: sha256.Sum256([]byte{seed, 3})}

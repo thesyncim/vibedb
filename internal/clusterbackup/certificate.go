@@ -12,6 +12,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/buildgate"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -19,7 +20,7 @@ import (
 
 const (
 	HeaderBytes                 = 128
-	GroupCutBytes               = 248
+	GroupCutBytes               = 280
 	TrailerBytes                = sha256.Size
 	AbsoluteMaxCertificateBytes = 16 << 20
 	AbsoluteMaxGroupCuts        = (AbsoluteMaxCertificateBytes - HeaderBytes - TrailerBytes) / GroupCutBytes
@@ -46,9 +47,14 @@ type CatalogCut struct {
 
 // GroupCut binds one coherent artifact to its source Raft publication without
 // carrying a target member/store identity from the learner-move protocol.
+// OwnershipEpoch, OwnedRange, and SchemaGeneration are the group's ownership
+// fence at the cut; certification requires them to equal the catalog route
+// the certificate names.
 type GroupCut struct {
 	Group                  raftmember.GroupKey
 	SourceMember           uint64
+	OwnershipEpoch         uint64
+	OwnedRange             distribution.KeyRange
 	SchemaGeneration       uint64
 	ReplicaSetVersion      uint64
 	SnapshotIndex          uint64
@@ -86,7 +92,8 @@ func GroupCutFromVerifiedArtifact(sourceMember uint64,
 		ClusterIncarnation:    [16]byte(binding.ClusterIncarnation),
 		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 		ShardIncarnation:      [16]byte(binding.ShardIncarnation), GroupID: [16]byte(binding.GroupID)},
-		SourceMember: sourceMember, SchemaGeneration: binding.SchemaGeneration,
+		SourceMember: sourceMember, OwnershipEpoch: binding.OwnershipEpoch,
+		OwnedRange: binding.OwnedRange, SchemaGeneration: binding.SchemaGeneration,
 		ReplicaSetVersion: manifest.State.ReplicaSetVersion,
 		SnapshotIndex:     manifest.State.Applied, SnapshotTerm: manifest.State.LastTerm,
 		Lineage: manifest.State.LastEntryDigest, RelationManifestDigest: manifest.RelationManifestDigest,
@@ -106,6 +113,7 @@ func validGroup(group raftmember.GroupKey) bool {
 
 func (cut GroupCut) Valid() bool {
 	return validGroup(cut.Group) && cut.SourceMember != 0 && cut.SchemaGeneration != 0 &&
+		cut.OwnershipEpoch != 0 && cut.OwnedRange.Valid() &&
 		cut.ReplicaSetVersion != 0 && cut.SnapshotIndex != 0 && cut.SnapshotTerm != 0 &&
 		cut.Lineage != ([sha256.Size]byte{}) &&
 		cut.ArtifactHash != ([sha256.Size]byte{}) && cut.ArtifactBytes != 0 &&
@@ -255,6 +263,13 @@ func appendGroupCut(dst []byte, cut GroupCut) {
 	copy(dst[176:208], cut.ArtifactHash[:])
 	binary.BigEndian.PutUint64(dst[208:216], cut.ArtifactBytes)
 	copy(dst[216:248], cut.ArtifactManifestDigest[:])
+	binary.BigEndian.PutUint64(dst[248:256], cut.OwnershipEpoch)
+	copy(dst[256:264], cut.OwnedRange.Start[:])
+	copy(dst[264:272], cut.OwnedRange.End.Point[:])
+	if cut.OwnedRange.End.Max {
+		dst[272] = 1
+	}
+	clear(dst[273:280])
 }
 
 func openGroupCut(src []byte) (cut GroupCut) {
@@ -273,5 +288,17 @@ func openGroupCut(src []byte) (cut GroupCut) {
 	copy(cut.ArtifactHash[:], src[176:208])
 	cut.ArtifactBytes = binary.BigEndian.Uint64(src[208:216])
 	copy(cut.ArtifactManifestDigest[:], src[216:248])
+	cut.OwnershipEpoch = binary.BigEndian.Uint64(src[248:256])
+	copy(cut.OwnedRange.Start[:], src[256:264])
+	copy(cut.OwnedRange.End.Point[:], src[264:272])
+	cut.OwnedRange.End.Max = src[272] == 1
+	for _, reserved := range src[273:280] {
+		if reserved != 0 {
+			cut.OwnershipEpoch = 0
+		}
+	}
+	if src[272] > 1 || cut.OwnedRange.End.Max && cut.OwnedRange.End.Point != (distribution.KeyspacePoint{}) {
+		cut.OwnershipEpoch = 0
+	}
 	return cut
 }

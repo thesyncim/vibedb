@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"testing"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -32,7 +33,7 @@ func restoreOperationFixture(t *testing.T, groups int) Operation {
 		value := byte(index + 1)
 		group := raftmember.GroupKey{ClusterID: filled16(1), ClusterIncarnation: filled16(2),
 			TopologyRecoveryEpoch: 1, ShardIncarnation: filled16(10 + value), GroupID: filled16(20 + value)}
-		cut := clusterbackup.GroupCut{Group: group, SourceMember: 1, SchemaGeneration: 3,
+		cut := clusterbackup.GroupCut{Group: group, SourceMember: 1, OwnershipEpoch: 1, OwnedRange: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, SchemaGeneration: 3,
 			ReplicaSetVersion: 4, SnapshotIndex: uint64(100 + index), SnapshotTerm: 7,
 			Lineage: filled32(30 + value), RelationManifestDigest: filled32(40 + value),
 			ArtifactHash: filled32(50 + value), ArtifactBytes: uint64(4096 + index),
