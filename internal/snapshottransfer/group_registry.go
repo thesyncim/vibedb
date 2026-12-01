@@ -3,6 +3,7 @@ package snapshottransfer
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"sync/atomic"
 
@@ -70,6 +71,8 @@ func NewGroupDataRegistry(options GroupDataRegistryOptions) (*GroupDataRegistry,
 		maxInflight: options.MaxInflightBytes}, nil
 }
 
+// Serve routes exactly one chunk request. Like Service.Serve it ends the stream
+// only after the node-wide and the group's admission resources are released.
 func (registry *GroupDataRegistry) Serve(
 	ctx context.Context, connection rafttransport.PeerConnection,
 ) error {
@@ -81,39 +84,43 @@ func (registry *GroupDataRegistry) Serve(
 		}
 		return ErrStaleFence
 	}
+	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stop()
+	writeDeadline, responded, err := registry.answer(ctx, connection)
+	return endStream(connection, writeDeadline, responded, err)
+}
+
+// answer holds the node-wide connection slot and inflight charge only for its
+// own duration and never closes the stream. writeDeadline is the routed
+// group's, and is nil while no group has been resolved: such a request is
+// ended without a refusal header.
+func (registry *GroupDataRegistry) answer(
+	ctx context.Context, connection rafttransport.PeerConnection,
+) (writeDeadline rafttransport.DeadlineFunc, responded bool, err error) {
 	select {
 	case registry.slots <- struct{}{}:
 		defer func() { <-registry.slots }()
 	default:
-		_ = connection.Close()
-		return ErrBound
+		return nil, false, errAdmission
 	}
-	stop := context.AfterFunc(ctx, func() { _ = connection.Close() })
-	defer stop()
 	if deadline := registry.readDeadline(); deadline.IsZero() {
-		_ = connection.Close()
-		return ErrBound
+		return nil, false, ErrBound
 	} else if err := connection.SetReadDeadline(deadline); err != nil {
-		_ = connection.Close()
-		return err
+		return nil, false, err
 	}
 	var request [requestBytes]byte
 	if _, err := io.ReadFull(connection, request[:]); err != nil {
-		_ = connection.Close()
-		return err
+		return nil, false, fmt.Errorf("snapshottransfer: read chunk request: %w", err)
 	}
 	if !bytes.Equal(request[:8], requestMagic[:]) {
-		_ = connection.Close()
-		return ErrDescriptor
+		return nil, false, ErrDescriptor
 	}
 	descriptor, err := OpenDescriptor(request[8 : 8+DescriptorBytes])
 	if err != nil {
-		_ = connection.Close()
-		return err
+		return nil, false, err
 	}
 	if member, err := registry.registry.LocalMember(descriptor.Group); err != nil || member != descriptor.SourceMember {
-		_ = connection.Close()
-		return ErrStaleFence
+		return nil, false, ErrStaleFence
 	}
 	service := registry.services[descriptor.Group]
 	if registry.resolve != nil {
@@ -121,22 +128,21 @@ func (registry *GroupDataRegistry) Serve(
 	}
 	if service == nil || service.registry == nil ||
 		service.registry.TrustDomain() != registry.registry.TrustDomain() {
-		_ = connection.Close()
-		return ErrStaleFence
+		return nil, false, ErrStaleFence
 	}
 	charge := int64(descriptor.ChunkBytes)
 	for {
 		current := registry.inflight.Load()
 		if charge <= 0 || current > registry.maxInflight-charge {
-			_ = connection.Close()
-			return ErrBound
+			return service.writeDeadline, false, errAdmission
 		}
 		if registry.inflight.CompareAndSwap(current, current+charge) {
 			break
 		}
 	}
 	defer registry.inflight.Add(-charge)
-	return service.serveRequest(ctx, connection, request)
+	responded, err = service.answer(ctx, connection, request)
+	return service.writeDeadline, responded, err
 }
 
 type GroupSourceControlService struct {

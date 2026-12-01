@@ -142,11 +142,13 @@ func TestRF3SnapshotDataAuthorizationUsesCurrentDurableFenceBeforeArtifactRead(t
 		t.Fatal(err)
 	}
 	// Truncating this test artifact makes an attempted payload read return EOF.
-	// Rejected requests must return the authorization error before that read.
+	// Rejected requests must return the authorization error before that read,
+	// and answer with a refusal header alone: no artifact byte follows it.
+	headerBytes := len(response) - min(len(payload), int(descriptor.ChunkBytes))
 	assertRejected := func(d snapshottransfer.Descriptor) {
 		t.Helper()
 		response, err := request(d)
-		if len(response) != 0 || !errors.Is(err, snapshottransfer.ErrStaleFence) {
+		if len(response) != headerBytes || !errors.Is(err, snapshottransfer.ErrStaleFence) {
 			t.Fatalf("rejected request reached artifact storage: bytes=%d err=%v", len(response), err)
 		}
 	}
