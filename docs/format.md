@@ -71,7 +71,14 @@ starts with a `PageMigrationStagingChain` page (kind 18) that links back to
 the previous one; unused tails are `PageMigrationPadding` pages (kind 19).
 A growth records its reservation in the manifest before the allocator root
 that publishes it; if a crash lands between that root and the chain link,
-`Open` writes the link before anything can allocate.
+`Open` writes the link before anything can allocate, or, if that root never
+published, marks the migration Abandoned (phase 5).
+
+A migration whose target was never installed is abandoned: its staging
+extents and manifest are freed by one root when they fit the pending
+retired-extent table, and otherwise the manifest moves to Abandoned, the
+extents are written as a retirement list of their own, and the batches below
+free them.
 
 Before the install, the build writes a retirement list into staging extents
 of its own: `PageMigrationRetirementList` pages (kind 20), each holding up to

@@ -108,6 +108,9 @@ Limits:
   so long that the table cannot drain, `CompactOnline` returns
   `ErrRetiredExtentCapacity` and a later call resumes. A failed retirement
   publication leaves the collection refusing writes until it is reopened.
+  A compaction whose new generation was never installed is abandoned the same
+  way: in one root when its staging space fits the table, otherwise through a
+  list of that space freed in batches.
 
 ## Source map
 

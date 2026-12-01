@@ -1,6 +1,7 @@
 package durable
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -543,47 +544,77 @@ func TestCompactOnlineRetirementTornManifestSlot(t *testing.T) {
 	}
 }
 
-// TestCompactOnlineRetirementListNeverNamesTargetPages fills the source with
-// values that carry valid-looking staging page headers and checks, at the
-// install, that no list entry overlaps a page the installed root reaches.
-// Retirement frees only list entries, so a page of the target is never freed
-// however its bytes look.
-func TestCompactOnlineRetirementListNeverNamesTargetPages(t *testing.T) {
+// TestCompactOnlineRetirementNeverFreesAFabricatedPageInsideALivePage
+// stores an opaque value whose bytes put a sealed PageMigrationPadding page
+// for the migration's own target generation exactly on a quantum boundary
+// inside a live overflow page, which is what the old staging scan would have
+// freed. The list names the source overflow page whole and nothing inside
+// the target's copy, and the store verifies clean after retirement.
+func TestCompactOnlineRetirementNeverFreesAFabricatedPageInsideALivePage(t *testing.T) {
 	fixture := retireFixture{rows: 120, durability: DurabilitySync, opaque: true}
 	path := filepath.Join(t.TempDir(), "fabricated.vibe")
 	want := fixture.write(t, path)
 	file, collection := openRetireFixture(t, path, fixture.options())
-	// Opaque values made of sealed padding pages, one per quantum, for the
-	// generations the coming migration can target.
-	generation := collection.state.Load().root.Generation
-	value := make([]byte, 0, 8*4096)
-	for target := generation; target < generation+8; target++ {
-		page := make([]byte, 4096)
-		if _, err := storeio.InitPage(page, storeio.PageHeader{
+	const valueBytes = 12 << 10
+	key := []byte("fabricated")
+	put := func(value []byte) {
+		t.Helper()
+		if _, err := collection.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
+		if err := collection.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		want[string(key)] = string(value)
+	}
+	plain := bytes.Repeat([]byte{0xab}, valueBytes)
+	before := collection.state.Load().root.Generation
+	put(plain)
+	step := collection.state.Load().root.Generation - before
+	page, _ := fabricatedOverflowPage(t, collection, plain)
+	// The value byte that lands on the page's second quantum.
+	at := 4096 - page.dataOffset
+	if at < 0 || at+4096 > valueBytes {
+		t.Fatalf("overflow data starts at %d; no quantum boundary inside the value", page.dataOffset)
+	}
+	var target uint64
+	for range 8 {
+		// Begin publishes one generation and targets the next, so the
+		// migration's target is the root generation after this write plus two.
+		target = collection.state.Load().root.Generation + step + 2
+		header := make([]byte, 4096)
+		if _, err := storeio.InitPage(header, storeio.PageHeader{
 			StoreID: collection.storeID, Generation: target, LogicalID: 1,
 			PageSize: 4096, Kind: storeio.PageMigrationPadding,
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := storeio.SealPage(page); err != nil {
+		if _, err := storeio.SealPage(header); err != nil {
 			t.Fatal(err)
 		}
-		value = append(value, page...)
-	}
-	if len(value) > collection.options.MaxDocumentBytes {
-		t.Fatalf("fabricated value of %d bytes exceeds MaxDocumentBytes %d", len(value), collection.options.MaxDocumentBytes)
-	}
-	for i := range 8 {
-		key := fmt.Sprintf("fabricated%02d", i)
-		if _, err := collection.Put([]byte(key), value); err != nil {
-			t.Fatal(err)
+		value := bytes.Clone(plain)
+		copy(value[at:], header)
+		put(value)
+		if collection.state.Load().root.Generation+2 == target {
+			break
 		}
-		want[key] = string(value)
 	}
+	if collection.state.Load().root.Generation+2 != target {
+		t.Fatalf("could not predict the target generation (root %d, header %d)",
+			collection.state.Load().root.Generation, target)
+	}
+	value := []byte(want[string(key)])
+	source, image := fabricatedOverflowPage(t, collection, value)
+	requireFabricatedHeader(t, collection, image, target)
 	if _, err := collection.compactOnlineAttempt(); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 	manifest := onlineMigrationManifestForTest(t, collection)
+	if manifest.TargetGeneration != target {
+		t.Fatalf("target generation %d, fabricated header claims %d", manifest.TargetGeneration, target)
+	}
+	installed, installedImage := fabricatedOverflowPage(t, collection, value)
+	requireFabricatedHeader(t, collection, installedImage, target)
 	var listed []storeio.FreeExtent
 	if err := storeio.VisitGenerationMigrationRetirementList(
 		file, manifest, manifest.RetirementCursor, make([]byte, collection.options.PageSize),
@@ -591,32 +622,57 @@ func TestCompactOnlineRetirementListNeverNamesTargetPages(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	if uint64(len(listed)) != manifest.RetirementList.Entries {
-		t.Fatalf("list holds %d entries, manifest says %d", len(listed), manifest.RetirementList.Entries)
-	}
-	reachable := reachableExtentsForTest(t, collection)
+	sourceCovered := false
 	for _, extent := range listed {
-		for _, page := range reachable {
-			if extent.Offset < page.Offset+page.Length && page.Offset < extent.Offset+extent.Length {
-				t.Fatalf("list entry [%d,+%d) overlaps a reachable target page at %d",
-					extent.Offset, extent.Length, page.Offset)
-			}
+		end := extent.Offset + extent.Length
+		if extent.Offset <= source.ref.Offset && source.ref.Offset+uint64(source.ref.Length) <= end {
+			sourceCovered = true
 		}
+		if extent.Offset < installed.ref.Offset+uint64(installed.ref.Length) && installed.ref.Offset < end {
+			t.Fatalf("list entry [%d,%d) overlaps the installed overflow page at %d", extent.Offset, end, installed.ref.Offset)
+		}
+	}
+	if !sourceCovered {
+		t.Fatalf("no list entry names the source overflow page [%d,+%d) whole", source.ref.Offset, source.ref.Length)
 	}
 	if err := collection.retirePublishedOnlineMigration(); err != nil {
 		t.Fatal(err)
 	}
+	if got := snapshotCollectionContent(t, collection); got[string(key)] != string(value) {
+		t.Fatal("the value holding the fabricated header changed")
+	}
 	checkCompactedCollection(t, "fabricated", collection, file, want)
 }
 
-// reachableExtentsForTest walks the collection's current primary graph and
-// exact index.
-func reachableExtentsForTest(t *testing.T, collection *Collection) []storeio.FreeExtent {
+type fabricatedOverflow struct {
+	ref        storeio.PageRef
+	dataOffset int
+}
+
+// fabricatedOverflowPage finds the one overflow page holding value in the
+// current graph and returns it with where its data starts, and its image.
+func fabricatedOverflowPage(t *testing.T, collection *Collection, value []byte) (fabricatedOverflow, []byte) {
 	t.Helper()
 	state := collection.state.Load()
-	var out []storeio.FreeExtent
+	var found fabricatedOverflow
+	var image []byte
 	visit := func(ref storeio.PageRef) error {
-		out = append(out, storeio.FreeExtent{Offset: ref.Offset, Length: uint64(ref.Length)})
+		if ref.Kind != storeio.PageOverflow {
+			return nil
+		}
+		page := make([]byte, ref.Length)
+		if _, err := collection.file.ReadAt(page, int64(ref.Offset)); err != nil {
+			return err
+		}
+		view, err := storeio.OpenOverflowPage(page, state.fileEnd, state.root.NextLogicalID, uint32(collection.options.PageSize))
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(view.Data(), value) {
+			return nil
+		}
+		found = fabricatedOverflow{ref: ref, dataOffset: bytes.Index(page, view.Data()[:256])}
+		image = page
 		return nil
 	}
 	if err := storeio.VisitPrimaryGraphRefs(collection.cache, state.root.PrimaryRoot, storeio.GlobalTabletCatalogBounds{
@@ -625,7 +681,24 @@ func reachableExtentsForTest(t *testing.T, collection *Collection) []storeio.Fre
 	}, visit); err != nil {
 		t.Fatal(err)
 	}
-	return out
+	if image == nil {
+		t.Fatal("the value is not held in one overflow page")
+	}
+	return found, image
+}
+
+// requireFabricatedHeader asserts that the page's second quantum opens as a
+// valid padding page of this store at generation.
+func requireFabricatedHeader(t *testing.T, collection *Collection, image []byte, generation uint64) {
+	t.Helper()
+	if len(image) < 8192 {
+		t.Fatalf("overflow page of %d bytes has no second quantum", len(image))
+	}
+	header, _, err := storeio.OpenPage(image[4096:8192])
+	if err != nil || header.Kind != storeio.PageMigrationPadding ||
+		header.StoreID != collection.storeID || header.Generation != generation {
+		t.Fatalf("fabricated header did not land on the quantum boundary: %+v err=%v", header, err)
+	}
 }
 
 func onlineMigrationManifestForTest(t testing.TB, c *Collection) storeio.GenerationMigrationManifest {

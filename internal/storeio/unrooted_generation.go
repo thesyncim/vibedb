@@ -82,7 +82,7 @@ func RetireAbandonedUnrootedGeneration(
 func AbandonedUnrootedGenerationReservation(
 	manifest GenerationMigrationManifest,
 ) (UnrootedGenerationReservation, bool) {
-	if manifest.Phase == GenerationMigrationPublished ||
+	if manifest.Phase.retiring() ||
 		manifest.ReservedOffset == 0 || manifest.ReservedBytes == 0 ||
 		manifest.FirstLogicalID == 0 || manifest.LogicalIDCount == 0 {
 		return UnrootedGenerationReservation{}, false

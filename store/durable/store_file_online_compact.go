@@ -31,6 +31,7 @@ func onlineMigrationTargetRootExactMatch(
 	root storeio.StateRoot, manifest storeio.GenerationMigrationManifest,
 ) bool {
 	return manifest.Phase >= storeio.GenerationMigrationReady &&
+		manifest.Phase != storeio.GenerationMigrationAbandoned &&
 		manifest.TargetPrimaryRoot != (storeio.PageRef{}) &&
 		root.Generation >= manifest.TargetGeneration &&
 		(manifest.CapturedSequence == 0 || root.Generation > manifest.CapturedSequence) &&
@@ -42,7 +43,8 @@ func onlineMigrationTargetRootExactMatch(
 func onlineMigrationTargetRootInstalled(
 	root storeio.StateRoot, manifest storeio.GenerationMigrationManifest,
 ) bool {
-	if manifest.Phase < storeio.GenerationMigrationReady {
+	if manifest.Phase < storeio.GenerationMigrationReady ||
+		manifest.Phase == storeio.GenerationMigrationAbandoned {
 		return false
 	}
 	// While the manifest is still Ready (not yet Published), only an exact
@@ -80,10 +82,10 @@ func (c *Collection) reconcileOnlineMigrationOnOpenLocked(state *fileStoreState)
 	if err != nil {
 		return err
 	}
-	// A staging growth whose allocator root became durable before its chain
-	// link would otherwise own space no chain names. The selected root's high
-	// waters decide it exactly only before anything allocates.
-	if err := storeio.LinkPublishedGenerationMigrationPendingExtent(
+	// A staging growth cut after its manifest intent either owns space no
+	// chain names yet or allocated nothing. The selected root's high waters
+	// decide which exactly only before anything allocates.
+	if err := storeio.ResolveGenerationMigrationPendingExtent(
 		c.file, manifestStore, uint32(c.options.PageSize),
 		state.fileEnd, state.root.NextLogicalID,
 	); err != nil {
@@ -332,11 +334,18 @@ func (c *Collection) growOnlineMigrationStaging(
 	pageSize := uint64(c.options.PageSize)
 	dataBytes := max(minimumDataBytes, uint64(c.options.MaxPageSize))
 	dataBytes = (dataBytes + pageSize - 1) &^ (pageSize - 1)
-	return storeio.AppendGenerationMigrationStagingExtent(
+	reservation, manifest, err := storeio.AppendGenerationMigrationStagingExtent(
 		c.file, manifestStore, state.fileEnd, state.root.NextLogicalID,
 		uint32(c.options.PageSize), dataBytes, minimumLogicalIDs,
 		c.publishOnlineMigrationReservationLocked,
 	)
+	if err != nil && manifest.PendingExtentBytes != 0 {
+		// The growth's intent is durable and its allocator root may be too.
+		// Only the high waters at the next open decide which, so nothing may
+		// allocate before then.
+		err = c.poisonJournal(fmt.Errorf("vibedb: online compaction staging growth: %w", err))
+	}
+	return reservation, manifest, err
 }
 
 // CompactOnline rewrites the live primary graph into bounded same-file staging

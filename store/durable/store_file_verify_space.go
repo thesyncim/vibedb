@@ -103,7 +103,8 @@ func (w *verifyWalker) migrationOwnedExtents() ([]storeio.FreeExtent, bool) {
 		return nil, false
 	}
 	scratch := make([]byte, w.maxPageSize)
-	if !onlineMigrationTargetRootInstalled(w.root, manifest) {
+	retiringList := manifest.Phase == storeio.GenerationMigrationAbandoned && manifest.RetirementListWritten()
+	if !retiringList && !onlineMigrationTargetRootInstalled(w.root, manifest) {
 		owned, err = storeio.AppendGenerationMigrationStagingRetirements(
 			owned, w.file, manifest, scratch, max(w.root.Generation, 1),
 		)

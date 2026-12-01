@@ -139,8 +139,8 @@ func (c *Collection) stepOnlineMigrationRetirement() (onlineRetirementStep, uint
 	if err != nil {
 		return 0, 0, err
 	}
-	if manifest.Phase != storeio.GenerationMigrationPublished ||
-		!onlineMigrationTargetRootInstalled(state.root, manifest) {
+	if !(manifest.Phase == storeio.GenerationMigrationPublished && onlineMigrationTargetRootInstalled(state.root, manifest)) &&
+		!(manifest.Phase == storeio.GenerationMigrationAbandoned && manifest.RetirementListWritten()) {
 		return 0, 0, storeio.ErrPublicationConflict
 	}
 	if manifest.RetirementIntentGeneration != 0 {
@@ -266,27 +266,122 @@ type onlineRetirementIntent struct {
 	ordinal uint64
 }
 
+// onlineAbandonForceList makes abandonment always go through an abandon
+// list, so tests reach that path on small stores.
+var onlineAbandonForceList bool
+
 // abandonOnlineMigration frees every staging extent of a migration whose
-// target was never installed, with its manifest, in the publication that
-// clears the manifest locator. Nothing in those extents is reachable.
+// target was never installed, with its manifest. Nothing in those extents is
+// reachable. When they fit one root, that root frees them and clears the
+// manifest locator. Otherwise the manifest moves to Abandoned, the extents
+// are written as a retirement list of their own, and the ordinary retirement
+// batches free them, so abandonment never needs more of the pending
+// retired-extent table than a batch does.
 func (c *Collection) abandonOnlineMigration() error {
+	list, owned, done, err := c.abandonOnlineMigrationDirectly()
+	if err != nil || done {
+		return err
+	}
+	if !list {
+		if err := c.writeOnlineAbandonList(owned); err != nil {
+			return err
+		}
+	}
+	return c.retirePublishedOnlineMigration()
+}
+
+// abandonOnlineMigrationDirectly frees the migration in one root when it
+// can. Otherwise it leaves the manifest Abandoned and reports whether the
+// abandon list is already written, and if not, what it must name.
+func (c *Collection) abandonOnlineMigrationDirectly() (listWritten bool, owned []storeio.FreeExtent, done bool, err error) {
 	c.writer.Lock()
 	defer c.writer.Unlock()
 	if c.closed {
-		return ErrClosed
+		return false, nil, false, ErrClosed
 	}
 	if failure := c.PersistenceError(); failure != nil {
-		return failure
+		return false, nil, false, failure
 	}
 	if err := c.rejectCheckpointGroupOwner(); err != nil {
-		return err
+		return false, nil, false, err
 	}
 	if err := c.flushPendingForStructural(); err != nil {
-		return err
+		return false, nil, false, err
 	}
 	state := c.state.Load()
 	if state == nil || state.root.MigrationManifestOffset == 0 {
-		return nil
+		return false, nil, true, nil
+	}
+	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
+		c.file, int64(state.root.MigrationManifestOffset),
+	)
+	if err != nil {
+		return false, nil, false, err
+	}
+	manifest, err := manifestStore.Load()
+	if err != nil {
+		return false, nil, false, err
+	}
+	if onlineMigrationTargetRootInstalled(state.root, manifest) {
+		return false, nil, false, storeio.ErrPublicationConflict
+	}
+	if manifest.Phase == storeio.GenerationMigrationAbandoned && manifest.RetirementListWritten() {
+		return true, nil, false, nil
+	}
+	// Every staging extent the chain names; a growth whose root never
+	// published allocated nothing (open links one whose root did).
+	owned, err = storeio.AppendGenerationMigrationStagingRetirements(
+		nil, c.file, manifest, make([]byte, c.options.PageSize), state.root.Generation,
+	)
+	if err != nil {
+		return false, nil, false, err
+	}
+	// Staging extents are reserved back to back at the file end, so they
+	// usually coalesce into a few extents here.
+	if owned, err = storeio.NormalizeGenerationMigrationRetirements(owned, uint32(c.options.PageSize)); err != nil {
+		return false, nil, false, err
+	}
+	if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
+		return false, nil, false, err
+	}
+	if !onlineAbandonForceList || len(owned) == 0 {
+		direct := append(slices.Clone(owned), onlineMigrationManifestExtent(state))
+		room, err := c.drainForOnlineRetirementLocked(func() bool {
+			return c.onlineRetirementFits(len(direct))
+		})
+		if err != nil {
+			return false, nil, false, err
+		}
+		if room {
+			return false, nil, true, c.publishOnlineMigrationRetirementLocked(c.state.Load(), direct, true, nil)
+		}
+		if len(owned) == 0 {
+			return false, nil, false, fmt.Errorf("%w: abandoning an online compaction needs one retired-extent slot",
+				storeio.ErrRetiredExtentCapacity)
+		}
+	}
+	if manifest.Phase != storeio.GenerationMigrationAbandoned {
+		abandoned := manifest
+		abandoned.Phase = storeio.GenerationMigrationAbandoned
+		abandoned.PendingExtentOffset, abandoned.PendingExtentBytes = 0, 0
+		abandoned.PendingFirstLogicalID, abandoned.PendingLogicalIDCount = 0, 0
+		abandoned.RetirementList = storeio.GenerationMigrationRetirementListHead{}
+		abandoned.RetirementCursor = storeio.GenerationMigrationRetirementCursor{}
+		if err := manifestStore.Advance(abandoned); err != nil {
+			return false, nil, false, err
+		}
+	}
+	return false, owned, false, nil
+}
+
+// writeOnlineAbandonList writes the abandon list into staging extents of
+// its own and records it. A crash before the record leaves the manifest
+// Abandoned without a list; the next attempt names the partial list's
+// extents too and starts over.
+func (c *Collection) writeOnlineAbandonList(owned []storeio.FreeExtent) error {
+	state := c.state.Load()
+	if state == nil || state.root.MigrationManifestOffset == 0 {
+		return storeio.ErrPublicationConflict
 	}
 	manifestStore, err := storeio.OpenGenerationMigrationManifestStore(
 		c.file, int64(state.root.MigrationManifestOffset),
@@ -298,33 +393,33 @@ func (c *Collection) abandonOnlineMigration() error {
 	if err != nil {
 		return err
 	}
-	if onlineMigrationTargetRootInstalled(state.root, manifest) {
-		return storeio.ErrPublicationConflict
-	}
-	owned, err := storeio.AppendGenerationMigrationStagingRetirements(
-		nil, c.file, manifest, make([]byte, c.options.PageSize), state.root.Generation,
+	pageSize := uint32(c.options.PageSize)
+	listSink, err := storeio.NewGenerationMigrationChainedSink(
+		c.file, c.storeID, manifest.TargetGeneration, pageSize, 4<<20, 1,
+		make([]byte, pageSize),
+		func(bytes, logicalIDs uint64) (storeio.UnrootedGenerationReservation, storeio.GenerationMigrationManifest, error) {
+			return c.growOnlineMigrationStaging(manifestStore, bytes, logicalIDs)
+		},
 	)
 	if err != nil {
 		return err
 	}
-	owned = append(owned, onlineMigrationManifestExtent(state))
-	// Staging extents are reserved back to back at the file end, so they
-	// usually coalesce into a few extents here.
-	if owned, err = storeio.NormalizeGenerationMigrationRetirements(owned, uint32(c.options.PageSize)); err != nil {
+	head, err := storeio.WriteGenerationMigrationRetirementList(
+		listSink, manifest.MigrationID, pageSize, manifest.TargetFileEnd, owned,
+	)
+	if err != nil {
 		return err
 	}
-	if err := c.refreshReusableFor(state, c.options.singleDocumentTransactionPages, c.options.freeFoldLimit); err != nil {
+	if err := listSink.Sync(); err != nil {
 		return err
 	}
-	if room, err := c.drainForOnlineRetirementLocked(func() bool {
-		return c.onlineRetirementFits(len(owned))
-	}); err != nil {
+	listed, err := manifestStore.Load()
+	if err != nil {
 		return err
-	} else if !room {
-		return fmt.Errorf("%w: abandoning an online compaction needs %d retired-extent slots",
-			storeio.ErrRetiredExtentCapacity, len(owned))
 	}
-	return c.publishOnlineMigrationRetirementLocked(c.state.Load(), owned, true, nil)
+	listed.RetirementList = head
+	listed.RetirementCursor = storeio.GenerationMigrationRetirementCursor{Page: head.Tail}
+	return manifestStore.Advance(listed)
 }
 
 // publishOnlineMigrationRetirementLocked publishes one root that retires

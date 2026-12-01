@@ -23,7 +23,22 @@ const (
 	GenerationMigrationCatchingUp
 	GenerationMigrationReady
 	GenerationMigrationPublished
+	// GenerationMigrationAbandoned marks a migration whose target was never
+	// installed and whose staging extents are being freed through a
+	// retirement list of their own, because they are too many for one root.
+	GenerationMigrationAbandoned
 )
+
+// retiring reports whether the manifest's phase may carry retirement
+// progress: an installed target, or an abandoned migration.
+func (p GenerationMigrationPhase) retiring() bool {
+	return p == GenerationMigrationPublished || p == GenerationMigrationAbandoned
+}
+
+// targetRequired reports whether the phase must name a staged target root.
+func (p GenerationMigrationPhase) targetRequired() bool {
+	return p == GenerationMigrationReady || p == GenerationMigrationPublished
+}
 
 // GenerationMigrationManifest is one bounded, restartable migration cut.
 // Cursor is the last fully copied bytewise key; capture sequences delimit the
@@ -92,21 +107,21 @@ func validGenerationMigrationRetirementState(m GenerationMigrationManifest) bool
 			m.RetirementOrdinal == 0 && m.RetirementIntentGeneration == 0 &&
 			m.RetirementIntentCursor == (GenerationMigrationRetirementCursor{}) &&
 			m.RetirementIntentOrdinal == 0 &&
-			m.Phase < GenerationMigrationReady
+			(m.Phase < GenerationMigrationReady || m.Phase == GenerationMigrationAbandoned)
 	}
 	if !validGenerationMigrationRoot(list.Tail, PageMigrationRetirementList, true) ||
 		list.Tail.Generation != m.TargetGeneration || list.Pages == 0 ||
 		list.Entries < list.Pages || list.Start == 0 || list.Start > list.Tail.Offset ||
 		m.Phase < GenerationMigrationReady ||
 		!validGenerationMigrationCursor(m, m.RetirementCursor, m.RetirementOrdinal) ||
-		(m.RetirementOrdinal != 0 && m.Phase != GenerationMigrationPublished) {
+		(m.RetirementOrdinal != 0 && !m.Phase.retiring()) {
 		return false
 	}
 	if m.RetirementIntentGeneration == 0 {
 		return m.RetirementIntentCursor == (GenerationMigrationRetirementCursor{}) &&
 			m.RetirementIntentOrdinal == 0
 	}
-	return m.Phase == GenerationMigrationPublished &&
+	return m.Phase.retiring() &&
 		m.RetirementIntentOrdinal > m.RetirementOrdinal &&
 		validGenerationMigrationCursor(m, m.RetirementIntentCursor, m.RetirementIntentOrdinal)
 }
@@ -158,7 +173,7 @@ func validGenerationMigrationPrimaryRoot(ref PageRef, required bool) bool {
 func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest) ([]byte, error) {
 	if len(dst) < GenerationMigrationManifestBytes || m.StoreID == ([16]byte{}) ||
 		m.MigrationID == ([16]byte{}) || m.Phase < GenerationMigrationCopying ||
-		m.Phase > GenerationMigrationPublished || m.SourceGeneration == 0 ||
+		m.Phase > GenerationMigrationAbandoned || m.SourceGeneration == 0 ||
 		m.TargetGeneration <= m.SourceGeneration ||
 		m.AppliedSequence > m.CapturedSequence || len(m.Cursor) >
 		generationMigrationTrailerAt-generationMigrationHeaderBytes ||
@@ -168,7 +183,7 @@ func EncodeGenerationMigrationManifest(dst []byte, m GenerationMigrationManifest
 		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
 		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
-		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase >= GenerationMigrationReady) ||
+		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase.targetRequired()) ||
 		!validGenerationMigrationRoot(m.TargetExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
 		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
@@ -291,7 +306,7 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 	m.RetirementIntentCursor.Entry = binary.LittleEndian.Uint64(src[600:608])
 	cursorBytes := int(binary.LittleEndian.Uint32(src[320:324]))
 	if m.StoreID == ([16]byte{}) || m.MigrationID == ([16]byte{}) ||
-		m.Phase < GenerationMigrationCopying || m.Phase > GenerationMigrationPublished ||
+		m.Phase < GenerationMigrationCopying || m.Phase > GenerationMigrationAbandoned ||
 		m.SourceGeneration == 0 || m.TargetGeneration <= m.SourceGeneration ||
 		m.AppliedSequence > m.CapturedSequence || cursorBytes < 0 ||
 		!validGenerationMigrationLegacyReservation(m) ||
@@ -300,7 +315,7 @@ func OpenGenerationMigrationManifest(src []byte) (GenerationMigrationManifest, e
 		!validGenerationMigrationPrimaryRoot(m.SourcePrimaryRoot, true) ||
 		!validGenerationMigrationRoot(m.SourceExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.SourceCatalogHead, PageCatalogSegment, false) ||
-		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase >= GenerationMigrationReady) ||
+		!validGenerationMigrationPrimaryRoot(m.TargetPrimaryRoot, m.Phase.targetRequired()) ||
 		!validGenerationMigrationRoot(m.TargetExactIndexRoot, PagePrimaryExactRoot, false) ||
 		!validGenerationMigrationRoot(m.TargetCatalogHead, PageCatalogSegment, false) ||
 		(m.SourceCatalogBytes == 0) != (m.SourceCatalogHead == (PageRef{})) ||
@@ -351,6 +366,10 @@ func validGenerationMigrationStagingState(m GenerationMigrationManifest) bool {
 // ValidateGenerationMigrationAdvance rejects rollback or identity substitution
 // before a newer manifest record is made durable.
 func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManifest) error {
+	// The advance into Abandoned drops a list written for a target that was
+	// never installed and a growth intent whose root never published; the
+	// abandon list that follows replaces them.
+	abandoning := next.Phase == GenerationMigrationAbandoned && previous.Phase != GenerationMigrationAbandoned
 	if previous.StoreID != next.StoreID || previous.MigrationID != next.MigrationID ||
 		previous.SourceGeneration != next.SourceGeneration ||
 		previous.TargetGeneration != next.TargetGeneration || next.Phase < previous.Phase ||
@@ -370,8 +389,8 @@ func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManife
 		next.SourceIndexCount != previous.SourceIndexCount ||
 		(previous.ManifestSequence != 0 && next.ManifestSequence <= previous.ManifestSequence) ||
 		next.RetirementOrdinal < previous.RetirementOrdinal ||
-		(previous.RetirementListWritten() && next.RetirementList != previous.RetirementList) ||
-		(previous.RetirementListWritten() &&
+		(previous.RetirementListWritten() && !abandoning && next.RetirementList != previous.RetirementList) ||
+		(previous.RetirementListWritten() && !abandoning &&
 			next.RetirementOrdinal == previous.RetirementOrdinal &&
 			next.RetirementCursor != previous.RetirementCursor) ||
 		!validGenerationMigrationRetirementState(next) ||
@@ -379,7 +398,7 @@ func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManife
 		previous.TargetExactIndexRoot != (PageRef{}) && next.TargetExactIndexRoot != previous.TargetExactIndexRoot ||
 		previous.TargetCatalogHead != (PageRef{}) && next.TargetCatalogHead != previous.TargetCatalogHead ||
 		!validGenerationMigrationPrimaryRoot(next.SourcePrimaryRoot, true) ||
-		!validGenerationMigrationPrimaryRoot(next.TargetPrimaryRoot, next.Phase >= GenerationMigrationReady) ||
+		!validGenerationMigrationPrimaryRoot(next.TargetPrimaryRoot, next.Phase.targetRequired()) ||
 		next.SourcePrimaryRoot.Generation > next.SourceGeneration ||
 		next.TargetPrimaryRoot.Generation > next.TargetGeneration ||
 		next.TargetFileEnd < previous.TargetFileEnd ||
@@ -398,12 +417,12 @@ func ValidateGenerationMigrationAdvance(previous, next GenerationMigrationManife
 				next.PendingExtentBytes != previous.PendingExtentBytes ||
 				next.PendingFirstLogicalID != previous.PendingFirstLogicalID ||
 				next.PendingLogicalIDCount != previous.PendingLogicalIDCount)) ||
-		(previous.PendingExtentBytes != 0 && next.PendingExtentBytes == 0 &&
+		(previous.PendingExtentBytes != 0 && next.PendingExtentBytes == 0 && !abandoning &&
 			next.StagingExtentCount == previous.StagingExtentCount) ||
 		!validGenerationMigrationStagingState(next) ||
 		(next.Phase == GenerationMigrationCopying &&
 			bytes.Compare(next.Cursor, previous.Cursor) < 0) ||
-		(next.Phase >= GenerationMigrationReady &&
+		(next.Phase.targetRequired() &&
 			next.AppliedSequence != next.CapturedSequence) {
 		return fmt.Errorf("%w: non-monotonic advance", ErrInvalidWrite)
 	}
