@@ -34,6 +34,7 @@ const (
 	MaxScalingTargetsPerIntent = 256
 	MaxScalingMovesPerIntent   = 4096
 	MaxScalingBlockers         = 256
+	MaxScalingUnplaced         = 8
 	MaxScalingStringBytes      = 4096
 )
 
@@ -903,7 +904,24 @@ type ScalingIntent struct {
 	CompletedInternalReplicas uint32
 	OutstandingMoves          [][32]byte
 	Blockers                  []ScalingBlocker
-	Evidence                  SafeToStopEvidence
+	// Unplaced is the terminal advisory outcome of a scale-out or rebalance:
+	// replicas, per placement-constraint code, that stayed where they are
+	// because every target that could receive them would violate that
+	// constraint. It never holds the operation open and is written only with
+	// the Complete transition.
+	Unplaced []ScalingUnplaced
+	Evidence SafeToStopEvidence
+}
+
+// ScalingUnplaced counts replicas a completed scale-out or rebalance left in
+// place for one placement-constraint code (for example failure-domain).
+type ScalingUnplaced struct {
+	Code     string
+	Replicas uint32
+}
+
+func (unplaced ScalingUnplaced) Valid() bool {
+	return len(unplaced.Code) > 0 && len(unplaced.Code) <= 128 && unplaced.Replicas != 0
 }
 
 type ScalingIntentState uint8
@@ -1073,6 +1091,17 @@ func (intent ScalingIntent) Valid() bool {
 	for _, blocker := range intent.Blockers {
 		if !blocker.Valid() {
 			return false
+		}
+	}
+	if len(intent.Unplaced) != 0 {
+		if len(intent.Unplaced) > MaxScalingUnplaced || intent.State != ScalingComplete ||
+			intent.Request.Kind != ScalingScaleOut && intent.Request.Kind != ScalingRebalance {
+			return false
+		}
+		for index, unplaced := range intent.Unplaced {
+			if !unplaced.Valid() || index > 0 && intent.Unplaced[index-1].Code >= unplaced.Code {
+				return false
+			}
 		}
 	}
 	return true

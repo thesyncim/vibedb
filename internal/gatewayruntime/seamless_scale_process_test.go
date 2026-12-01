@@ -127,14 +127,18 @@ type seamlessScalePhysicalNode struct {
 }
 
 type seamlessScaleTarget struct {
-	NodeID       rafttransport.NodeID
-	Incarnation  uint64
-	Certificate  string
-	Key          string
-	Manifest     string
-	Descriptor   string
-	Public       clustercontrol.NodeDescriptor
-	PreparedRoot string
+	NodeID      rafttransport.NodeID
+	Incarnation uint64
+	// FailureDomain is derived from the target index, so targets are in
+	// distinct domains by construction. The shared-domain topology is covered
+	// process-free by TestScalingRunPassCompletesScaleOutIntoSharedFailureDomain.
+	FailureDomain string
+	Certificate   string
+	Key           string
+	Manifest      string
+	Descriptor    string
+	Public        clustercontrol.NodeDescriptor
+	PreparedRoot  string
 }
 
 const seamlessScaleIdentityOID = "1.3.6.1.4.1.32473.1.1"
@@ -1596,6 +1600,8 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		if err := writeSeamlessScaleTargetDescriptor(emptyTargets[index]); err != nil {
 			t.Fatalf("write target %d public descriptor: %v", index+1, err)
 		}
+		t.Logf("target %d descriptor written: node=%x failure_domain=%s", index+1,
+			emptyTargets[index].NodeID[:], emptyTargets[index].FailureDomain)
 		if err := assertSeamlessScaleEmptyManifest(emptyTargets[index].Manifest, hex.EncodeToString(emptyTargets[index].NodeID[:])); err != nil {
 			t.Fatalf("target %d empty manifest: %v", index+1, err)
 		}
@@ -1947,6 +1953,13 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 			t.Fatalf("cycle %d expected initial three physical nodes: %+v", cycle+1, currentNodes)
 		}
 		physicalPeak = maxInt(physicalPeak, countSeamlessScaleServingNodes(currentNodes))
+		// This cycle's pacing proof is throttling that happened during this
+		// cycle, accumulated per node incarnation from the per-node counters.
+		// The cluster-wide budget is a sum of process-lifetime counters over
+		// the live processes, so it drops when the previous cycle's retired
+		// node stops or a process restarts and cannot serve as a baseline.
+		pacing := newSeamlessScalePacingTracker(currentNodes, hex.EncodeToString(target.NodeID[:]))
+		t.Logf("scale cycle %d pacing baseline: %s", cycle+1, pacing)
 
 		joinRequestID := mustSeamlessScaleRequestID(t)
 		join := runSeamlessScaleCLI(t, ctx, vibedbBinary, "join", profilePath,
@@ -1964,7 +1977,8 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		joinPacingObserved := false
 		for _, initial := range []clustercontrol.Response{join, joinDuplicate} {
 			joinFinal = initial
-			if seamlessScalePacingObserved(initial) {
+			pacing.Observe(initial)
+			if seamlessScalePacingObserved(initial, pacing) {
 				joinPacingResponse = initial
 				joinPacingObserved = true
 				break
@@ -1973,7 +1987,8 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 		if !joinPacingObserved && !seamlessScaleTerminalSuccess(joinFinal) {
 			if err := waitSeamlessScaleOperationWithWait(ctx, vibedbBinary, profilePath, join.OperationID, 0, func(response clustercontrol.Response) bool {
 				joinFinal = response
-				if seamlessScalePacingObserved(response) {
+				pacing.Observe(response)
+				if seamlessScalePacingObserved(response, pacing) {
 					joinPacingResponse = response
 					joinPacingObserved = true
 					return true
@@ -2013,8 +2028,7 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 			}
 		}
 		if !joinPacingObserved {
-			if seamlessScaleTerminalSuccess(joinFinal) && joinFinal.Budget != nil &&
-				joinFinal.Budget.ThrottledCalls > 0 && joinFinal.Budget.ThrottledBytes > 0 &&
+			if seamlessScaleTerminalSuccess(joinFinal) && pacing.Throttled() &&
 				(joinFinal.ApplicationGroupsMoved > 0 || joinFinal.InternalGroupsMoved > 0) {
 				joinPacingResponse = joinFinal
 				joinPacingObserved = true
@@ -2058,39 +2072,39 @@ func TestSeamlessScaleInOutProcessQualification(t *testing.T) {
 			t.Fatalf("cycle %d post-restart enrollment status is not an operation proof: %+v", cycle+1, postRestartStatus)
 		}
 		postRestartProof = true
+		// Every cycle captures its own first-stall artifact: a stall in an
+		// early cycle is as diagnostic as one in the last.
 		var stallObservers []func(clustercontrol.Response)
-		if cycle == len(emptyTargets)-1 {
-			stallObservers = append(stallObservers, func(response clustercontrol.Response) {
-				processes := append([]*seamlessScaleNodeProcess(nil), physical.nodes...)
-				processes = append(processes, targetProcesses...)
-				captures, captureErr := captureSeamlessScaleRaftDiagnostics(processes)
-				artifact := struct {
-					Cycle      int                            `json:"cycle"`
-					Operation  string                         `json:"operation_id"`
-					Status     clustercontrol.Response        `json:"status"`
-					CapturedAt time.Time                      `json:"captured_at"`
-					Details    seamlessScaleFirstStallDetails `json:"first_stall_details"`
-					Processes  []json.RawMessage              `json:"process_snapshots,omitempty"`
-					Error      string                         `json:"snapshot_error,omitempty"`
-				}{Cycle: cycle + 1, Operation: join.OperationID, Status: response,
-					CapturedAt: time.Now().UTC(), Details: captureSeamlessScaleFirstStallDetails(response, cluster, target), Processes: captures}
-				if captureErr != nil {
-					artifact.Error = captureErr.Error()
+		stallObservers = append(stallObservers, func(response clustercontrol.Response) {
+			processes := append([]*seamlessScaleNodeProcess(nil), physical.nodes...)
+			processes = append(processes, targetProcesses...)
+			captures, captureErr := captureSeamlessScaleRaftDiagnostics(processes)
+			artifact := struct {
+				Cycle      int                            `json:"cycle"`
+				Operation  string                         `json:"operation_id"`
+				Status     clustercontrol.Response        `json:"status"`
+				CapturedAt time.Time                      `json:"captured_at"`
+				Details    seamlessScaleFirstStallDetails `json:"first_stall_details"`
+				Processes  []json.RawMessage              `json:"process_snapshots,omitempty"`
+				Error      string                         `json:"snapshot_error,omitempty"`
+			}{Cycle: cycle + 1, Operation: join.OperationID, Status: response,
+				CapturedAt: time.Now().UTC(), Details: captureSeamlessScaleFirstStallDetails(response, cluster, target), Processes: captures}
+			if captureErr != nil {
+				artifact.Error = captureErr.Error()
+			}
+			if raw, marshalErr := json.MarshalIndent(artifact, "", "  "); marshalErr == nil {
+				if evidencePath := os.Getenv(seamlessScaleEvidenceEnvironment); evidencePath != "" {
+					marshalErr = os.WriteFile(fmt.Sprintf("%s.cycle-%d-join-first-stall.json", evidencePath, cycle+1), append(raw, '\n'), 0o600)
 				}
-				if raw, marshalErr := json.MarshalIndent(artifact, "", "  "); marshalErr == nil {
-					if evidencePath := os.Getenv(seamlessScaleEvidenceEnvironment); evidencePath != "" {
-						marshalErr = os.WriteFile(fmt.Sprintf("%s.cycle-%d-join-first-stall.json", evidencePath, cycle+1), append(raw, '\n'), 0o600)
-					}
-					if marshalErr != nil {
-						t.Errorf("persist first-stalled join diagnostics: %v", marshalErr)
-					}
-				} else {
-					t.Errorf("marshal first-stalled join diagnostics: %v", marshalErr)
+				if marshalErr != nil {
+					t.Errorf("persist first-stalled join diagnostics: %v", marshalErr)
 				}
-				t.Logf("cycle %d first stalled join diagnostics captured: process_count=%d error=%v",
-					cycle+1, len(captures), captureErr)
-			})
-		}
+			} else {
+				t.Errorf("marshal first-stalled join diagnostics: %v", marshalErr)
+			}
+			t.Logf("cycle %d first stalled join diagnostics captured: process_count=%d error=%v",
+				cycle+1, len(captures), captureErr)
+		})
 		if err := waitSeamlessScaleOperation(ctx, vibedbBinary, profilePath, join.OperationID, func(response clustercontrol.Response) bool {
 			joinFinal = response
 			return seamlessScaleTerminalSuccess(response)
@@ -2823,7 +2837,7 @@ func writeSeamlessScaleTargetPreparation(t *testing.T, root string, cluster seam
 	if err := os.WriteFile(inputPath, input, 0o600); err != nil {
 		t.Fatalf("target %d preparation input: %v", index, err)
 	}
-	return seamlessScaleTarget{NodeID: nodeID, Incarnation: 1, Certificate: targetCertificate, Key: targetKey, PreparedRoot: targetRoot, Manifest: filepath.Join(targetRoot, "serve-rf3.vibejson"), Descriptor: filepath.Join(targetRoot, "node-descriptor.vibejson")}
+	return seamlessScaleTarget{NodeID: nodeID, Incarnation: 1, FailureDomain: fmt.Sprintf("seamless-scale-target-%d", index+1), Certificate: targetCertificate, Key: targetKey, PreparedRoot: targetRoot, Manifest: filepath.Join(targetRoot, "serve-rf3.vibejson"), Descriptor: filepath.Join(targetRoot, "node-descriptor.vibejson")}
 }
 
 // writeSeamlessScaleTargetDescriptor derives the public enrollment document
@@ -2875,7 +2889,7 @@ func writeSeamlessScaleTargetDescriptor(target seamlessScaleTarget) error {
 	capacity := [7]uint64{1, 1, 1, 1, 1, 1, 1}
 	descriptor := clustercontrol.NodeDescriptor{
 		Format: clustercontrol.Format, NodeID: hex.EncodeToString(target.NodeID[:]), Incarnation: manifest.NodeIncarnation,
-		ServiceKeyDigest: hex.EncodeToString(digest[:]), FailureDomain: fmt.Sprintf("seamless-scale-%d", target.NodeID[0]),
+		ServiceKeyDigest: hex.EncodeToString(digest[:]), FailureDomain: target.FailureDomain,
 		Roles: []string{"control", "storage"}, DataEndpoint: manifest.Listeners.Peer, NativeEndpoint: manifest.Listeners.Native,
 		ControlEndpoint: manifest.Listeners.Control, DataAddress: manifest.Listeners.Peer, NativeAddress: manifest.Listeners.Native,
 		ControlAddress: manifest.Listeners.Control, Capacity: capacity, MigrationCapacity: 1, MaxReceives: 1,
@@ -3208,43 +3222,6 @@ func seamlessScaleNodeIncarnation(response clustercontrol.Response, nodeID strin
 	return 0
 }
 
-func seamlessScaleTerminalSuccess(response clustercontrol.Response) bool {
-	return response.OK && response.OperationID != "" &&
-		(response.State == "complete" || response.State == "completed" || response.State == "succeeded")
-}
-
-func seamlessScalePacingObserved(response clustercontrol.Response) bool {
-	if response.Budget == nil || response.Budget.ThrottledCalls == 0 || response.Budget.ThrottledBytes == 0 ||
-		seamlessScaleTerminalSuccess(response) {
-		return false
-	}
-	switch strings.ToLower(response.Phase) {
-	case "moving", "copying":
-		return true
-	default:
-		return false
-	}
-}
-
-func TestSeamlessScalePacingObservedRequiresActiveCanonicalPhase(t *testing.T) {
-	positive := clustercontrol.Response{OK: true, OperationID: "operation", State: "running", Phase: "moving",
-		Budget: &clustercontrol.BudgetStatus{ThrottledCalls: 1, ThrottledBytes: 1}}
-	if !seamlessScalePacingObserved(positive) {
-		t.Fatal("active moving response with positive budget was rejected")
-	}
-	for name, response := range map[string]clustercontrol.Response{
-		"completed": {OK: true, OperationID: "operation", State: "complete", Phase: "moving",
-			Budget: &clustercontrol.BudgetStatus{ThrottledCalls: 1, ThrottledBytes: 1}},
-		"noncanonical phase": {OK: true, OperationID: "operation", State: "running", Phase: "move",
-			Budget: &clustercontrol.BudgetStatus{ThrottledCalls: 1, ThrottledBytes: 1}},
-		"zero budget": {OK: true, OperationID: "operation", State: "running", Phase: "moving"},
-	} {
-		if seamlessScalePacingObserved(response) {
-			t.Fatalf("%s response incorrectly proved active pacing", name)
-		}
-	}
-}
-
 func runSeamlessScaleCommand(ctx context.Context, binary string, args ...string) int {
 	command := exec.CommandContext(ctx, binary, args...)
 	command.Stdout = os.Stdout
@@ -3363,7 +3340,17 @@ func pollSeamlessScaleStatusWithWait(
 				budget = fmt.Sprintf("calls=%d bytes=%d peak=%d max=%d", response.Budget.ThrottledCalls,
 					response.Budget.ThrottledBytes, response.Budget.PeakActive, response.Budget.MaxActive)
 			}
-			state := fmt.Sprintf("state=%s phase=%s budget={%s} blockers=%+v", response.State, response.Phase, budget, response.Blockers)
+			enrollments := make([]string, 0, len(response.Enrollments))
+			for _, enrollment := range response.Enrollments {
+				move := enrollment.MoveOperationID
+				if move == "" {
+					move = "-"
+				}
+				enrollments = append(enrollments, fmt.Sprintf("%s/%d:%s->%s move=%s", enrollment.Group, enrollment.ReplicaOrdinal,
+					enrollment.State, enrollment.TargetNodeID, move))
+			}
+			state := fmt.Sprintf("state=%s phase=%s budget={%s} blockers=%+v advisories=%+v enrollments=%v",
+				response.State, response.Phase, budget, response.Blockers, response.Advisories, enrollments)
 			if state != prior {
 				fmt.Printf("scale operation %s: %s\n", operationID, state)
 				prior = state

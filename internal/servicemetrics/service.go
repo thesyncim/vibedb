@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -98,11 +99,11 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		if connection != nil {
 			_ = connection.Close()
 		}
-		return ErrMetrics
+		return fmt.Errorf("%w: connection is not a shard-control exchange", ErrMetrics)
 	}
 	defer connection.Close()
 	if !service.options.Authorize(connection.PeerIdentity()) {
-		return ErrMetrics
+		return fmt.Errorf("%w: peer identity is not authorized", ErrMetrics)
 	}
 	if err := connection.SetReadDeadline(service.options.ReadDeadline()); err != nil {
 		return err
@@ -112,7 +113,7 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 		return errors.Join(ErrMetrics, err)
 	}
 	if requestMagic != [8]byte(request[:8]) {
-		return ErrMetrics
+		return fmt.Errorf("%w: request discriminator mismatch", ErrMetrics)
 	}
 	group := openGroup(request[8:])
 	snapshot := Snapshot{Group: group}
@@ -127,11 +128,11 @@ func (service *Service) Serve(ctx context.Context, connection rafttransport.Peer
 	} else {
 		provider, ok := service.options.Provider.(GroupProvider)
 		if !ok {
-			return ErrMetrics
+			return fmt.Errorf("%w: provider does not serve group metrics", ErrMetrics)
 		}
 		identity, metrics, found := provider.GroupProgressMetrics(group)
 		if !found || identity.Group != group || identity.MemberID == 0 {
-			return ErrMetrics
+			return fmt.Errorf("%w: group is not served by a local member (found=%t member=%d)", ErrMetrics, found, identity.MemberID)
 		}
 		snapshot.Member, snapshot.Metrics = identity.MemberID, metrics
 	}
