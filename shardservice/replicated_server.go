@@ -774,6 +774,13 @@ func (server *ReplicatedServer) serveReplicatedRequestAuthorizedReader(
 		scratch = *readBuf
 	}
 	request, body, _, charged, err := decodeReplicatedRequestInto(reader, &server.frames, scratch, readBuf != nil)
+	if errors.Is(err, errFrameBudget) {
+		// The refused body was discarded unparsed; answer it and keep serving.
+		server.frameRejected.Add(1)
+		return enc.EncodeReplicatedResponse(conn, &ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalFrameBudget,
+		})
+	}
 	if err != nil {
 		if readBuf != nil && len(body) > 0 {
 			clear(body)

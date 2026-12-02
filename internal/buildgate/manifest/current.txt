@@ -17,5 +17,5 @@ wire build-preface=bytes=104;endian=big;grammar=exact
 wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;snapshot-state=2;entry-stamp=hlc-prefix-uvarint+delta-on-commit-clock
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS
 wire shard-control=identity=mtls;frames=current
-wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16;transaction-recovery-summary=146+prepare-ts-122+commit-ts-134
+wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16;transaction-recovery-summary=146+prepare-ts-122+commit-ts-134;frame-budget-refusal=refusal-20+state-free+body-discarded
 wire shard-sql=identity=mtls;frames=current;mutation-images=marker-e4;read-follower=policy-3+marker-ea+u64-floor;sql-param-types=marker-e3+u32-count+u8-vector

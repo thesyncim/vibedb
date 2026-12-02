@@ -163,9 +163,12 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 	charge := int64(frameBytes - 5)
 	if !server.frames.reserve(charge) {
 		server.frameRejected.Add(1)
-		// Match failure to admit a socket's request frame: no owner work or
-		// serving-state witness exists yet, so this is a transport error.
-		return nil, errFrameBudget
+		// Match a socket's refused request frame: nothing was admitted and no
+		// serving-state witness exists, so the answer is the state-free
+		// typed refusal the caller can retry later.
+		return &replicatedReplyLease{reply: &ReplicatedReply{Response: ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalFrameBudget,
+		}}}, nil
 	}
 	retained := false
 	defer func() {

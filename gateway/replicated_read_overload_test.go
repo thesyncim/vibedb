@@ -130,3 +130,47 @@ func TestReplicatedPointReadAdmissionBoundIsAResourceRefusalNotALostLeader(t *te
 		}
 	})
 }
+
+// frameBudgetClient answers every read with the shard's state-free
+// FrameBudget refusal, as a shard whose frame budget is full does.
+type frameBudgetClient struct {
+	pointReadClient
+	reads int
+}
+
+func (client *frameBudgetClient) DoReplicated(
+	ctx context.Context,
+	endpoint ReplicatedEndpoint,
+	request *shardservice.ReplicatedRequest,
+) (*shardservice.ReplicatedResponse, error) {
+	if request.Operation == shardservice.ReplicatedProbe {
+		return client.pointReadClient.DoReplicated(ctx, endpoint, request)
+	}
+	client.reads++
+	return &shardservice.ReplicatedResponse{
+		Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalFrameBudget,
+	}, nil
+}
+
+func TestReplicatedFrameBudgetRefusalIsTypedEndToEnd(t *testing.T) {
+	route, _, states := testReplicatedRouteCommand(t)
+	client := &frameBudgetClient{pointReadClient: pointReadClient{states: states}}
+	executor, err := NewReplicatedExecutor(client, 3, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = executor.ReadPoint(context.Background(), route, ReplicatedPointRead{
+		Relation: 1, Key: []byte{0, 1}, MinimumApplied: 1, MaxValueBytes: 1024, Linearizable: true,
+	})
+	var refusal *ReplicatedRefusalError
+	var diagnostic interface{ SQLState() string }
+	if !errors.As(err, &refusal) || refusal.Code != shardservice.ReplicatedRefusalFrameBudget ||
+		!errors.Is(err, ErrReplicatedFrameBudget) || errors.Is(err, ErrReplicatedLeader) ||
+		!errors.As(err, &diagnostic) || diagnostic.SQLState() != "53200" ||
+		!IsReplicatedReadRetryable(err) {
+		t.Fatalf("frame budget refusal error=%T %v", err, err)
+	}
+	if client.reads != 1 {
+		t.Fatalf("reads=%d: a resource refusal is reported, not rediscovered", client.reads)
+	}
+}
