@@ -295,6 +295,46 @@ func (d *asOfDriver) put(key string) {
 	d.record(op)
 }
 
+// directBatch applies one ApplyNormalBatch of single-target direct
+// transactions, one per key, each at its own entry's commit clock. Their
+// keys live in planning scratch that the next transaction of the batch
+// reuses.
+func (d *asOfDriver) directBatch(keys ...string) {
+	d.t.Helper()
+	entries := make([]raftmodel.NormalApply, 0, len(keys))
+	ops := make([]histcheck.Op, 0, len(keys))
+	clock := d.fixture.machine.CommitClock()
+	for _, key := range keys {
+		if _, held := d.intents[key]; held {
+			d.t.Fatalf("direct write of %s under an intent", key)
+		}
+		d.txnSeed++
+		var id distributedtxn.ID
+		binary.BigEndian.PutUint64(id[:8], d.txnSeed)
+		id[15] = 0xd1
+		batches, writes := d.mutations([]string{key})
+		control := fusedTargetControl(d.t, d.fixture, id, distributedtxn.ReplicatedApplySingleTarget, 9, batches)
+		meta := d.meta()
+		clock = entryCommitClock(clock, meta)
+		entries = append(entries, raftmodel.NormalApply{
+			Meta: meta, Data: transactionCompletionCommand(d.t, d.fixture.binding, control, batches),
+		})
+		ops = append(ops, histcheck.Op{
+			Kind: histcheck.KindWrite, Invoke: d.now(), Writes: writes, Groups: []string{"g"},
+			TS: clock, HasTS: true,
+		})
+	}
+	applied, _, err := d.fixture.machine.ApplyNormalBatch(entries, make([][32]byte, len(entries)))
+	if err != nil || applied != len(entries) || d.fixture.machine.CommitClock() != clock {
+		d.t.Fatalf("direct batch = %d of %d, %v; clock %s, want %s",
+			applied, len(entries), err, d.fixture.machine.CommitClock(), clock)
+	}
+	for _, op := range ops {
+		op.Complete, op.Outcome = d.now(), histcheck.OK
+		d.record(op)
+	}
+}
+
 // prepare stages and prepares a fused transaction over keys and reports
 // whether the participant voted yes.
 func (d *asOfDriver) prepare(keys ...string) (distributedtxn.ID, bool) {
@@ -551,6 +591,8 @@ func runAsOfInterleaving(t *testing.T, seed int64, pool *beforeImagePool, batch 
 		d.put(hot)
 		reads()
 	}
+	d.directBatch(other, hot, y)
+	reads()
 	sX := d.pending[X].prepare.Next()
 	if !sX.Less(sY) {
 		t.Fatalf("s_X %s is not below s_Y %s", sX, sY)
@@ -574,7 +616,8 @@ func runAsOfInterleaving(t *testing.T, seed int64, pool *beforeImagePool, batch 
 // TestAsOfRandomSchedulesPassTheHistoryChecker drives seeded random
 // schedules with the operation mix of internal/snapshotmodel's workload,
 // reduced to one replica of one group: plain writes on the single-entry
-// and batch paths, prepares, commits at a carried timestamp anywhere at or
+// and batch paths, batches of direct single-target transactions, prepares,
+// commits at a carried timestamp anywhere at or
 // above the prepare (below or above the group's clock), aborts, idle ticks,
 // reopens (the window is lost and the floor restarts at the commit clock),
 // and as-of reads at the closure and at random T. Every history must pass
@@ -634,6 +677,9 @@ func TestAsOfRandomSchedulesPassTheHistoryChecker(t *testing.T) {
 				}
 			case choice < 14:
 				d.tick(int64(1 + rng.Intn(200_000)))
+			case choice < 16 && len(free) > 1:
+				rng.Shuffle(len(free), func(i, j int) { free[i], free[j] = free[j], free[i] })
+				d.directBatch(free[:2+rng.Intn(len(free)-1)]...)
 			case choice < 15 && reopens < 2 && step > 20:
 				reopens++
 				reopened := reopenRelationBundleFixture(t, d.fixture)

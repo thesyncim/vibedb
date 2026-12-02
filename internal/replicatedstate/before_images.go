@@ -513,14 +513,18 @@ type beforeImageSlot struct {
 	start, length uint32
 }
 
+// beforeImagePending addresses its key and before-image in the staging
+// bytes: a batched transaction's keys live in planning scratch that the next
+// command of the batch reuses.
 type beforeImagePending struct {
-	relation replication.RelationID
-	found    bool
-	key      []byte
-	start    uint32
-	length   uint32
-	ts       hlc.Timestamp
-	applied  uint64
+	relation  replication.RelationID
+	found     bool
+	keyStart  uint32
+	keyLength uint32
+	start     uint32
+	length    uint32
+	ts        hlc.Timestamp
+	applied   uint64
 }
 
 func (s *beforeImageStaging) begin() {
@@ -559,8 +563,11 @@ func (s *beforeImageStaging) accept(
 				return ErrInvalidCollection
 			}
 			slot := s.slots[change.descriptorIndex]
+			keyStart := uint32(len(s.bytes))
+			s.bytes = append(s.bytes, change.key...)
 			s.pending = append(s.pending, beforeImagePending{
-				relation: relation, found: change.beforeFound, key: change.key,
+				relation: relation, found: change.beforeFound,
+				keyStart: keyStart, keyLength: uint32(len(change.key)),
 				start: slot.start, length: slot.length, ts: ts, applied: applied,
 			})
 		}
@@ -580,8 +587,9 @@ func (w *beforeImageWindow) commitStaged(after hlc.Timestamp) {
 	staging := &w.staging
 	for i := range staging.pending {
 		record := &staging.pending[i]
+		key := staging.bytes[record.keyStart : record.keyStart+record.keyLength]
 		before := staging.bytes[record.start : record.start+record.length]
-		if !w.append(record.ts, record.applied, record.relation, record.key, before, record.found) {
+		if !w.append(record.ts, record.applied, record.relation, key, before, record.found) {
 			w.reset(after)
 			break
 		}
