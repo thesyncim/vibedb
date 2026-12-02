@@ -123,13 +123,21 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 
 	mu            sync.Mutex
 	hideOperation requestledger.Operation
-	hidden        bool
-	hiddenMember  int
-	disconnected  bool
-	trace         []multiGroupRequestLedgerRF3Trace
-	nativeTrace   [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
-	nativeNext    int
-	nativeCount   int
+	// dropAfterDecision loses this gateway for good once one commit decision
+	// it proposed has committed: the decision is durable, no apply-release
+	// follows from this gateway.
+	dropAfterDecision bool
+	// dropBeforeDecision loses this gateway for good when it is about to send
+	// its first commit decision: the decision wave is staged in the ledger and
+	// never reaches the coordinator group.
+	dropBeforeDecision bool
+	hidden             bool
+	hiddenMember       int
+	disconnected       bool
+	trace              []multiGroupRequestLedgerRF3Trace
+	nativeTrace        [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
+	nativeNext         int
+	nativeCount        int
 	// roundTrips counts, by operation, the round trips this caller made that
 	// a member answered for itself: a NotLeader redirect, an outcome-unknown
 	// reply or a transport failure is not counted.
@@ -197,6 +205,43 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) armLostResponse(
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	client.hideOperation = operation
+}
+
+func (client *multiGroupRequestLedgerRF3RoundTripper) armLostAfterDecision() {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.dropAfterDecision = true
+}
+
+func (client *multiGroupRequestLedgerRF3RoundTripper) armLostBeforeDecision() {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.dropBeforeDecision = true
+}
+
+// takeLostDecision reports whether command is the commit decision an armed
+// fault loses (before sending when before is true, after it committed
+// otherwise), and disconnects this gateway when it is.
+func (client *multiGroupRequestLedgerRF3RoundTripper) takeLostDecision(command []byte, before bool) bool {
+	outer, err := replication.OpenCommand(command)
+	if err != nil || outer.Kind() != replication.CommandTransaction {
+		return false
+	}
+	control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes())
+	if err != nil || control.Operation != distributedtxn.ReplicatedCommitCoordinator {
+		return false
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	armed := &client.dropAfterDecision
+	if before {
+		armed = &client.dropBeforeDecision
+	}
+	if !*armed {
+		return false
+	}
+	*armed, client.disconnected = false, true
+	return true
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) proposalTrace() []multiGroupRequestLedgerRF3Trace {
@@ -271,6 +316,9 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 		return nil, errMultiGroupRF3Isolated
 	}
 
+	if request.Operation == shardservice.ReplicatedPropose && client.takeLostDecision(request.Command, true) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	var trace multiGroupRequestLedgerRF3Trace
 	ledgerProposal := false
 	if request.Operation == shardservice.ReplicatedPropose {
@@ -307,6 +355,10 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	}
 	if err != nil {
 		return nil, errors.Join(err, serverErr)
+	}
+	if request.Operation == shardservice.ReplicatedPropose && response != nil &&
+		response.Kind == shardservice.ReplicatedCompletion && client.takeLostDecision(request.Command, false) {
+		return nil, io.ErrUnexpectedEOF
 	}
 
 	hide := false

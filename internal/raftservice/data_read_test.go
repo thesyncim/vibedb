@@ -83,9 +83,9 @@ type linearizablePointCutTestSource struct {
 	dst           []byte
 }
 
-func (source *linearizablePointCutTestSource) PointReadInto(
+func (source *linearizablePointCutTestSource) PointReadAdmittedInto(
 	relation replication.RelationID, key []byte, minimumApplied uint64,
-	maxValueBytes int, dst []byte,
+	maxValueBytes int, dst []byte, _ replicatedstate.PointReadAdmission,
 ) (replicatedstate.PointReadResult, error) {
 	source.calls++
 	source.relation = relation

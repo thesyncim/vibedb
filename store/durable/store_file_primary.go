@@ -42,7 +42,7 @@ func (c *Collection) resolvePrimaryGraph(
 		return c.resolvePrimaryGraphPageWalk(dst, state, key)
 	}
 	dst, found, superseded, err := c.resolvePrimaryGraphRouted(
-		dst, state, state.root.Generation, keyBytes, router,
+		dst, state, state.root.Generation, keyBytes, router, nil,
 	)
 	if superseded {
 		// The serialized writer advanced the router after the generation check
@@ -89,6 +89,7 @@ func (c *Collection) resolvePrimaryGraphRouted(
 	generation uint64,
 	keyBytes []byte,
 	router *storeio.ResidentPrimaryRouter,
+	admission ReadAdmission,
 ) (out []byte, found bool, superseded bool, err error) {
 	route, ok := router.Route(keyBytes)
 	if !ok {
@@ -105,6 +106,9 @@ func (c *Collection) resolvePrimaryGraphRouted(
 	if value, disposition, _ := c.primaryUnifiedOverlay.lookup(
 		route.Bucket, route.Hash, keyBytes, generation,
 	); disposition == primaryUnifiedOverlayValue {
+		if admission != nil && !admission.AdmitRead(len(value)) {
+			return dst, false, false, ErrReadNotAdmitted
+		}
 		return append(dst, value...), true, false, nil
 	} else if disposition == primaryUnifiedOverlayDeleted {
 		return dst, false, false, nil
@@ -121,6 +125,7 @@ func (c *Collection) resolvePrimaryGraphRouted(
 			NextLogicalID:     state.root.NextLogicalID,
 			AllocationQuantum: state.root.PageSize,
 		},
+		admission,
 	)
 	leafLease.Release()
 	return dst, found, false, err
@@ -190,6 +195,7 @@ func (c *Collection) resolvePrimaryGraphLive(
 	state *fileStoreState,
 	generation uint64,
 	key []byte,
+	admission ReadAdmission,
 ) (out []byte, found bool, superseded bool, err error) {
 	if c == nil || state == nil ||
 		state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -202,13 +208,13 @@ func (c *Collection) resolvePrimaryGraphLive(
 	router := c.primaryRouter.Load()
 	if router == nil ||
 		router.Generation() < generation {
-		out, found, err = c.resolvePrimaryGraphPageWalk(dst, state, key)
+		out, found, err = c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, admission)
 		return out, found, false, err
 	}
 	if router.Generation() != generation {
 		return dst, false, true, nil
 	}
-	return c.resolvePrimaryGraphRouted(dst, state, generation, key, router)
+	return c.resolvePrimaryGraphRouted(dst, state, generation, key, router, admission)
 }
 
 func (c *Collection) containsPrimaryGraphLive(
@@ -244,6 +250,7 @@ func (c *Collection) appendPrimaryLeafValue(
 	hash uint64,
 	keyBytes []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
+	admission ReadAdmission,
 ) ([]byte, bool, error) {
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		lease.Header(), lease.Payload(), storeID, bucket,
@@ -259,11 +266,69 @@ func (c *Collection) appendPrimaryLeafValue(
 		return dst, false, nil
 	}
 	if ref, overflow := stripe.OverflowRef(rank); overflow {
-		out, overflowErr := c.appendPrimaryOverflowValue(dst, ref, bounds)
+		out, _, overflowErr := c.appendPrimaryOverflowValueWithReserve(
+			dst, ref, bounds, nil, admission,
+		)
 		return out, overflowErr == nil, overflowErr
+	}
+	if admission != nil {
+		return c.appendAdmittedInlineValue(dst, &stripe, rank, admission)
 	}
 	out, decoded := stripe.AppendValue(dst, rank)
 	if !decoded {
+		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	return out, true, nil
+}
+
+// appendAdmittedInlineValue admits one inline row before any of it reaches
+// dst. Every inline value is at most InlineValueBytes (the write path moves
+// larger values out of line). The row is decoded once: into dst's spare
+// capacity when that holds any inline row, otherwise, when the inline bound
+// fits ReadAdmissionScratchBytes, into fixed stack scratch the caller charged
+// at admission, then admitted by its exact length and copied. Larger inline
+// bounds size the row with the copy-free length pass first. No new memory
+// holds row bytes before the admission.
+func (c *Collection) appendAdmittedInlineValue(
+	dst []byte,
+	stripe *storeio.CompactPrimaryStripeView,
+	rank int,
+	admission ReadAdmission,
+) ([]byte, bool, error) {
+	if spare := cap(dst) - len(dst); spare >= c.options.InlineValueBytes {
+		// The caller's own capacity holds any inline row: decoding there uses
+		// no memory the caller does not already hold. A refusal returns dst
+		// with its length unchanged.
+		out, decoded := stripe.AppendValue(dst, rank)
+		if !decoded || len(out)-len(dst) > spare {
+			return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if !admission.AdmitRead(len(out) - len(dst)) {
+			return dst, false, ErrReadNotAdmitted
+		}
+		return out, true, nil
+	}
+	if c.options.InlineValueBytes <= ReadAdmissionScratchBytes {
+		var scratch [ReadAdmissionScratchBytes]byte
+		value, decoded := stripe.AppendValue(scratch[:0], rank)
+		if !decoded || len(value) > len(scratch) {
+			// An inline row longer than the inline bound is a corrupt leaf.
+			return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if !admission.AdmitRead(len(value)) {
+			return dst, false, ErrReadNotAdmitted
+		}
+		return append(dst, value...), true, nil
+	}
+	length, measured := stripe.ValueLength(rank)
+	if !measured {
+		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if !admission.AdmitRead(length) {
+		return dst, false, ErrReadNotAdmitted
+	}
+	out, decoded := stripe.AppendValue(dst, rank)
+	if !decoded || len(out)-len(dst) != length {
 		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	return out, true, nil
@@ -298,13 +363,22 @@ func (c *Collection) resolvePrimaryGraphPageWalk(
 	state *fileStoreState,
 	key []byte,
 ) ([]byte, bool, error) {
+	return c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, nil)
+}
+
+func (c *Collection) resolvePrimaryGraphPageWalkAdmitted(
+	dst []byte,
+	state *fileStoreState,
+	key []byte,
+	admission ReadAdmission,
+) ([]byte, bool, error) {
 	lookup, ok, err := c.acquirePrimaryLeafPageWalk(state, key)
 	if err != nil || !ok {
 		return dst, false, err
 	}
 	dst, found, err := c.appendPrimaryLeafValue(
 		dst, &lookup.lease, lookup.storeID, lookup.bucket,
-		lookup.hash, key, lookup.bounds,
+		lookup.hash, key, lookup.bounds, admission,
 	)
 	lookup.lease.Release()
 	return dst, found, err

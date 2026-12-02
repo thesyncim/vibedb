@@ -69,7 +69,7 @@ func (client *directSQLProposalClient) DoReplicated(
 	if len(client.exact) == 0 {
 		client.exact = bytes.Clone(request.Command)
 		client.originalApply = client.applied
-		var result [24]byte
+		var result [36]byte
 		result[0] = byte(distributedtxn.ReplicatedRoleTarget)
 		result[1] = byte(distributedtxn.ReplicatedApplySingleTarget)
 		result[2] = 3 // control revision and affected rows are present.

@@ -10,7 +10,7 @@ embedded store files only, not RF3 node logs or Raft state.
 
 | Command / API | Input | Purpose |
 | --- | --- | --- |
-| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph and exact-index posting check (file); for a dir, that check on every collection primary plus primary/journal/`txn.vtm` pairing and missing-collection detection |
+| `vibedb-verify verify <file\|dir>` | Quiescent store file or DB dir | Structural graph, row count and exact-index posting check (file); for a dir, that check on every collection primary plus primary/journal/`txn.vtm` pairing and missing-collection detection |
 | `vibedb-verify salvage <src> <dst>` | Damaged store file (read-only) | Rebuilds a fresh file from surviving self-describing primary leaves |
 | `vibedb-verify repack <src> <dst>` | Cleanly closed store copy | Reclaims churn space and restores lexical locality (preserves schema, exact indexes, opaque & overflow values) |
 | `(*durable.Collection).CompactOnline` | Open collection | Single-flight live compaction into same-file staging while reads continue |
@@ -33,8 +33,25 @@ GOEXPERIMENT=simd go build -o ./bin/vibedb-verify ./cmd/vibedb-verify
 ```
 
 Every CLI command ends with `result ok` (exit 0) or `result fail findings=<n>`
-(exit 1). Always close writers before copying inputs (`Verify` does not take
-the writer lock).
+(exit 1). `findings=` counts the findings listed; the file `summary` line and
+each directory `member` line also print `unlisted=<n>`, the per-posting index
+findings past the listing cap (see [Exact-index check](#exact-index-check)).
+Always close writers before copying inputs (`Verify` does not take the writer
+lock).
+
+## Row count
+
+When every primary page opens, file `verify` compares the rows it walked with
+the document count the root records. `Len` and full scans read that count.
+
+| Finding kind | Meaning |
+| --- | --- |
+| `document-count` | The primary graph holds a different number of rows than the root counts. Every page can be sound and the count still wrong, for example after a write that point lookup did not match to its existing row was counted as a new one. `RangeRawCurrent` on such a store also fails, because it checks the rows it visits against the same count. |
+
+Stores written before point lookup found variable-width prefix-integer keys
+(`@k-13` sorting before `@k-2` in one leaf) can carry this damage and, in an
+indexed store, `index-posting-stale` findings. There is no repair or migration
+path for such files; `verify` reports them.
 
 ## Space accounting
 
@@ -74,7 +91,8 @@ different leaf cuts but the same postings verify the same.
 | `index-posting-stale` | A posting names a live row whose document has a different term, or no term. |
 | `index-posting-dead-slot` | A posting names a slot that holds no row. Open refuses such a file. |
 | `index-unique-duplicate` | Two live rows have the same non-NULL term in a `UNIQUE` index. |
-| `index-findings-truncated`, `index-buckets-divergent`, `index-digest-mismatch` | Summaries when one index has more per-posting findings than the report lists. |
+| `index-findings-truncated` | One index has more per-posting findings than the 32 listed; the detail gives how many more, and `unlisted=` sums them over all indexes. |
+| `index-digest-mismatch` | A bucket's postings disagree with its rows, but no single posting could be named. |
 
 The summary line `index check=... row_terms=<n> postings=<n>` reports whether
 the check ran and how many it compared. On a clean file the two counts are
@@ -86,8 +104,12 @@ Limits:
 - It proves the index matches the rows that are present. A row lost from the
   primary graph together with its posting cannot be detected.
 - Full-text (tin) indexes and skip indexes are not checked.
-- Each index lists at most 32 per-posting findings. Postings are named for at
-  most 64 mismatched primary buckets per index.
+- Each index lists at most 32 per-posting findings and counts the rest in
+  `unlisted=`, so listed plus unlisted is every per-posting finding the walk
+  names. Postings are named for every mismatched primary bucket, 64 buckets
+  per extra pass over the index. Two rows of a `UNIQUE` index that share a
+  term and both lack postings are named only when their buckets fall in the
+  same pass.
 - Cost: one extra decode of every row (including its overflow chain) per
   index, plus one pass over every index leaf. Memory grows with the number of
   primary leaves, not postings. Only mismatched buckets are read a second

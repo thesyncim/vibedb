@@ -59,8 +59,10 @@ file descriptors, page geometry, `OpaqueValues`, or I/O backends.
   docs, 67,174,400 B). `ErrCommitOutcomeUnknown` poisons writes until full
   reopen.
 - **Offline tools:** Run `Verify` and `Salvage` only on a quiescent file or
-  copy. `Verify` also checks that every exact index's postings match the
-  primary rows; it does not check tin or skip indexes
+  copy. `Verify` also checks that the root's document count equals the rows
+  the primary graph holds ([row count](operations/verification.md#row-count))
+  and that every exact index's postings match the primary rows; it does not
+  check tin or skip indexes
   ([verification](operations/verification.md#exact-index-check)). `Salvage`
   rebuilds from surviving primary leaves and skips overflow values (partial
   recovery, not a backup).

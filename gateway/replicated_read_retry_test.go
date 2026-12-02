@@ -17,6 +17,7 @@ func TestReplicatedReadRetryRequiresEveryCauseToBeTransient(t *testing.T) {
 		fmt.Errorf("discover: %w", errors.Join(ErrReplicatedLeader, errReplicatedLeaderUnobserved)),
 		errors.Join(ErrReplicatedLeader, &ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalUnavailable},
 			&ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalReadBehind}),
+		newReplicatedReadOverloadError(), fmt.Errorf("read: %w", newReplicatedReadOverloadError()),
 	} {
 		if !IsReplicatedReadRetryable(err) {
 			t.Fatalf("read transient rejected: %v", err)

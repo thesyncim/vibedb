@@ -135,6 +135,8 @@ killer and `EMFILE` remain the hard ceilings.
 | Node-log segment / max wave | 24 MiB / 16 MiB | default |
 | RF3 native conns / handshakes / frame pool / timeout | 512 / 64 / 112 MiB (max 1 GiB) / 15 s (max 5 min) | default / hard |
 | RF3 SQL req / result / work / rows / reservation | 1 MiB / 4 MiB / 8 MiB / 100,000 / 40 MiB | hard |
+| RF3 pending reads per lane: items / bytes | 64 / 64 MiB | hard |
+| RF3 native point-read charge | 826 B at admission (the 314 B response frame and 512 B of fixed inline decode scratch); once the row is located and before it is copied, 2 × its value bytes + 16,382 B of allocator rounding (a missing row or empty value adds nothing) | invariant |
 | Replicated command / result / user relations / mutations | 16 MiB / 16 MiB / 59 / 65,536 | hard |
 | Frontend client conns / shard pool conns / RF3 control / retired-source control | 1,024 (64 hs) / 4,096 (64 hs) / 256 (32 hs) / 32 (8 hs) | default |
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |

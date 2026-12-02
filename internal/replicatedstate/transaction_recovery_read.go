@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -24,8 +25,8 @@ const (
 const (
 	MaxTransactionRecoveryScanRows = 256
 	// TransactionRecoverySummaryBytes is the exact encoded fixed-record charge:
-	// 16+1+1+8+1+8+16+16+8+32+8+1+1+4+1.
-	TransactionRecoverySummaryBytes = 122
+	// 16+1+1+8+1+8+16+16+8+32+8+1+1+4+1+12+12.
+	TransactionRecoverySummaryBytes = 146
 	MaxTransactionRecoveryScanBytes = MaxTransactionRecoveryScanRows * TransactionRecoverySummaryBytes
 	// MaxTransactionRecoveryReadBytes is the exact largest legal material
 	// response: one fixed record followed by one maximum VTM1 page.
@@ -84,7 +85,12 @@ type TransactionRecoveryRecord struct {
 	CoordinatorDecision distributedtxn.CoordinatorState
 	ManifestPage        uint32
 	RecoveryPulse       uint8
-	Payload             []byte
+	// PrepareTimestamp is a target's prepare timestamp, empty for a
+	// coordinator. CommitTimestamp is a coordinator's decided commit
+	// timestamp, or the one a target's rows were published at.
+	PrepareTimestamp hlc.Timestamp
+	CommitTimestamp  hlc.Timestamp
+	Payload          []byte
 }
 
 // TransactionRecoveryReadResult aliases only the caller-owned record and
@@ -559,5 +565,7 @@ func transactionRecoveryRecord(control TransactionControl) TransactionRecoveryRe
 		TargetOrdinal:       control.TargetOrdinal,
 		CoordinatorDecision: control.CoordinatorDecision,
 		RecoveryPulse:       control.RecoveryPulse,
+		PrepareTimestamp:    control.PrepareTimestamp,
+		CommitTimestamp:     control.CommitTimestamp,
 	}
 }

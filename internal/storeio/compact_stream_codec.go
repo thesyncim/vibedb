@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/maphash"
+	"math"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -1680,16 +1681,27 @@ func (v compactStreamView) validate() error {
 			v.data[0]&1 != 0 && v.data[1] == 0 {
 			return corrupt("prefix-integer data")
 		}
+		if !v.prefixIntAffixesValid() {
+			return corrupt("prefix-integer affix")
+		}
 		if v.data[0]&2 != 0 {
 			if len(v.data) != 18 {
 				return corrupt("linear prefix-integer data")
 			}
-		} else if v.data[0]&4 != 0 {
-			if !validateCompactPackedDeltas(v.data, v.count, 2) {
-				return corrupt("packed prefix-integer data")
+			if !v.prefixIntLinearValuesValid() {
+				return corrupt("linear prefix-integer value")
 			}
-		} else if !validateCompactRestartVarints(v.data, v.count, 2) {
-			return corrupt("prefix-integer restart data")
+		} else {
+			if v.data[0]&4 != 0 {
+				if !validateCompactPackedDeltas(v.data, v.count, 2) {
+					return corrupt("packed prefix-integer data")
+				}
+			} else if !validateCompactRestartVarints(v.data, v.count, 2) {
+				return corrupt("prefix-integer restart data")
+			}
+			if !v.prefixIntValuesValid() {
+				return corrupt("prefix-integer value")
+			}
 		}
 	case compactStreamAlphabet:
 		alphabet, _, _, ok := v.alphabetParts()
@@ -2007,37 +2019,245 @@ func (v compactStreamView) findPrefixInteger(needle []byte) (int, bool) {
 		row := difference / delta
 		return int(row), row >= 0 && row < int64(v.count)
 	}
-	// Rows are in byte order. Equal-width digit runs sort numerically, but a
-	// variable-width canonical stream does not ("k-13" < "k-2"), so it is
-	// searched by spelling: digits then the shared suffix, against the
-	// needle past the shared prefix.
-	spelled := v.data[0]&1 == 0
-	rest := needle[len(prefix):]
-	var scratch [24 + CommonPrimaryLeafMaxKeyBytes]byte
-	lo, hi := 0, v.count
-	want := int64(parsed.value)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		value, ok := v.prefixInteger(mid)
+	// Rows are in byte order. Binary-search the absolute restart heads, then
+	// decode one block in row order, as findRestartKey does for the other
+	// restart codecs. Admission guarantees the affixes hold no digit and every
+	// value is nonnegative and fits its width, so a fixed-width stream orders
+	// numerically and a variable-width one by canonical spelling.
+	order := compactPrefixIntOrder{
+		want: parsed.value, digits: parsed.width,
+		spelled:     v.data[0]&1 == 0,
+		suffixBelow: len(suffix) == 0 || suffix[0] < '0',
+	}
+	blocks := (v.count + compactStreamRestart - 1) / compactStreamRestart
+	if len(v.data) < 2+4*blocks {
+		return 0, false
+	}
+	loBlock, hiBlock := 0, blocks
+	for loBlock < hiBlock {
+		mid := int(uint(loBlock+hiBlock) >> 1)
+		cursor := int(binary.LittleEndian.Uint32(v.data[2+mid*4:]))
+		if cursor < 0 || len(v.data)-cursor < 8 {
+			return 0, false
+		}
+		cmp := order.compare(binary.LittleEndian.Uint64(v.data[cursor:]))
+		if cmp == 0 {
+			return mid * compactStreamRestart, true
+		}
+		if cmp < 0 {
+			loBlock = mid + 1
+		} else {
+			hiBlock = mid
+		}
+	}
+	if loBlock == 0 {
+		return 0, false
+	}
+	block := loBlock - 1
+	rowStart := block * compactStreamRestart
+	rowEnd := min(rowStart+compactStreamRestart, v.count)
+	cursor := int(binary.LittleEndian.Uint32(v.data[2+block*4:]))
+	value := binary.LittleEndian.Uint64(v.data[cursor:])
+	cursor += 8
+	if v.data[0]&4 != 0 {
+		if cursor >= len(v.data) {
+			return 0, false
+		}
+		width := int(v.data[cursor])
+		deltas := v.data[cursor+1:]
+		if width > 64 || len(deltas)*8 < (rowEnd-rowStart-1)*width {
+			return 0, false
+		}
+		for row := rowStart + 1; row < rowEnd; row++ {
+			u := compactReadBits(deltas, (row-rowStart-1)*width, width)
+			value += uint64(int64(u>>1) ^ -int64(u&1))
+			cmp := order.compare(value)
+			if cmp == 0 {
+				return row, true
+			}
+			if cmp > 0 {
+				return 0, false
+			}
+		}
+		return 0, false
+	}
+	for row := rowStart + 1; row < rowEnd; row++ {
+		u, n, ok := readCompactUvarint(v.data[cursor:])
 		if !ok {
 			return 0, false
 		}
-		less := value < want
-		if spelled {
-			candidate := append(strconv.AppendUint(scratch[:0], uint64(value), 10), suffix...)
-			less = bytes.Compare(candidate, rest) < 0
+		cursor += n
+		value += uint64(int64(u>>1) ^ -int64(u&1))
+		cmp := order.compare(value)
+		if cmp == 0 {
+			return row, true
 		}
-		if less {
-			lo = mid + 1
-		} else {
-			hi = mid
+		if cmp > 0 {
+			return 0, false
 		}
 	}
-	if lo == v.count {
-		return 0, false
+	return 0, false
+}
+
+// compactPow10 holds every power of ten a uint64 can represent.
+var compactPow10 = [20]uint64{
+	1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
+}
+
+// compactDecimalDigits is the length of value's canonical decimal spelling.
+func compactDecimalDigits(value uint64) int {
+	// bits*1233>>12 is floor(log10(2^bits)): the answer or one below it.
+	// value|1 spells zero with one digit like one; it changes no other
+	// answer because every power of ten from 10 up is even.
+	guess := bits.Len64(value|1) * 1233 >> 12
+	if value|1 < compactPow10[guess] {
+		return guess
 	}
-	value, ok := v.prefixInteger(lo)
-	return lo, ok && value == want
+	return guess + 1
+}
+
+// compactPrefixIntOrder compares stored values of one prefix-integer stream
+// with a needle's value, as the byte order of the spelled keys would. All
+// keys share the prefix and the suffix, and neither holds a digit.
+type compactPrefixIntOrder struct {
+	want   uint64
+	digits int
+	// spelled selects canonical-spelling order (a variable-width stream);
+	// otherwise every row has one zero-padded width and orders numerically.
+	spelled bool
+	// suffixBelow reports that the byte after a shorter digit run sorts
+	// below any digit: the suffix is empty or starts below '0'.
+	suffixBelow bool
+}
+
+// compare returns -1, 0 or +1 as the key spelling value sorts before, equal
+// to or after the needle. Equal digit counts compare numerically. Otherwise
+// the shorter run compares with the longer one's leading digits; on a tie the
+// shorter key's next byte is the suffix's first byte (or its end) against a
+// digit of the longer key, so "13" sorts before "2" and "1" before "10".
+func (o compactPrefixIntOrder) compare(value uint64) int {
+	if !o.spelled {
+		return compactCompareUint(value, o.want)
+	}
+	digits := compactDecimalDigits(value)
+	switch {
+	case digits == o.digits:
+		return compactCompareUint(value, o.want)
+	case digits < o.digits:
+		if cmp := compactCompareUint(value, o.want/compactPow10[o.digits-digits]); cmp != 0 {
+			return cmp
+		}
+		if o.suffixBelow {
+			return -1
+		}
+		return 1
+	default:
+		if cmp := compactCompareUint(value/compactPow10[digits-o.digits], o.want); cmp != 0 {
+			return cmp
+		}
+		if o.suffixBelow {
+			return 1
+		}
+		return -1
+	}
+}
+
+func compactCompareUint(a, b uint64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+// prefixIntAffixesValid enforces the writer's grammar for the shared prefix
+// and suffix: the integer is the key's only digit run, so neither affix holds
+// a digit. Point lookup parses a needle the same way and relies on it.
+func (v compactStreamView) prefixIntAffixesValid() bool {
+	if len(v.dictDir) != 4 {
+		return false
+	}
+	for id := range 2 {
+		affix, ok := v.dictionaryEntry(id)
+		if !ok {
+			return false
+		}
+		for _, b := range affix {
+			if b >= '0' && b <= '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// prefixIntValueValid reports whether a decoded value has a key spelling the
+// writer could have produced: nonnegative, and at most the declared digits of
+// a fixed-width stream. A variable-width value is spelled canonically, so
+// nonnegative is its whole condition.
+func (v compactStreamView) prefixIntValueValid(value int64) bool {
+	return value >= 0 &&
+		(v.data[0]&1 == 0 || compactDecimalDigits(uint64(value)) <= int(v.data[1]))
+}
+
+// prefixIntLinearValuesValid admits a linear descriptor whose every row is a
+// valid value. The rows are monotone, so the endpoints bound them all.
+func (v compactStreamView) prefixIntLinearValuesValid() bool {
+	if v.count == 0 {
+		return true
+	}
+	first := int64(binary.LittleEndian.Uint64(v.data[2:]))
+	if !v.prefixIntValueValid(first) {
+		return false
+	}
+	if v.count == 1 {
+		return true
+	}
+	step := int64(binary.LittleEndian.Uint64(v.data[10:]))
+	steps := int64(v.count - 1)
+	if step > 0 && step > (math.MaxInt64-first)/steps ||
+		step < 0 && (step == math.MinInt64 || -step > first/steps) {
+		return false
+	}
+	return v.prefixIntValueValid(first + step*steps)
+}
+
+// prefixIntValuesValid decodes every row of an already bounds-checked
+// restart stream, packed or varint, and admits each value.
+func (v compactStreamView) prefixIntValuesValid() bool {
+	packed := v.data[0]&4 != 0
+	for blockFirst := 0; blockFirst < v.count; blockFirst += compactStreamRestart {
+		last := min(blockFirst+compactStreamRestart, v.count)
+		cursor := int(binary.LittleEndian.Uint32(v.data[2+blockFirst/compactStreamRestart*4:]))
+		value := int64(binary.LittleEndian.Uint64(v.data[cursor:]))
+		cursor += 8
+		if !v.prefixIntValueValid(value) {
+			return false
+		}
+		width := 0
+		if packed {
+			width = int(v.data[cursor])
+			cursor++
+		}
+		for row := blockFirst + 1; row < last; row++ {
+			var u uint64
+			if packed {
+				u = compactReadBits(v.data[cursor:], (row-blockFirst-1)*width, width)
+			} else {
+				var n int
+				u, n, _ = readCompactUvarint(v.data[cursor:])
+				cursor += n
+			}
+			value += int64(u>>1) ^ -int64(u&1)
+			if !v.prefixIntValueValid(value) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (v compactStreamView) restartInteger(row, prefix int) (int64, bool) {
@@ -2086,9 +2306,9 @@ func (v compactStreamView) packedDeltaIntegerAt(row, prefix int) (int64, bool) {
 // whose rows can be evaluated as nonnegative signed integers. It deliberately
 // does not inspect dictionary affixes or fixed-width padding: spelling
 // equality has already checked those, while numeric equality applies stricter
-// bare/no-padding admission below. PrefixInt admission validates the binary
-// layout but leaves these signed-domain checks to the operation using values
-// as numbers.
+// bare/no-padding admission below. PrefixInt admission already refuses a
+// descriptor with a row outside this domain; the check is repeated here so the
+// arithmetic lanes stay safe on a view that skipped admission.
 func (v compactStreamView) prefixIntegerArithmeticDomain() (first, step int64, supported bool) {
 	if v.kind != compactStreamPrefixInt || v.count < 0 || len(v.data) != 18 ||
 		(v.data[0] != 2 && v.data[0] != 3) ||

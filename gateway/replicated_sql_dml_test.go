@@ -1208,6 +1208,7 @@ func TestRF3DistributedDMLZeroRowReplayPreservesCommittedOutcome(t *testing.T) {
 	termContract := replication.Digest{0x11}
 	resultRaw, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed:               true,
+		CommitTimestamp:         testTransactionTimestamp,
 		AffectedRows:            5,
 		Transaction:             distributedtxn.ID{0x15},
 		CatalogGeneration:       7,

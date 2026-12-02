@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -223,6 +224,10 @@ func appendReplicatedTransactionRecoveryRecord(
 	dst[116] = byte(record.CoordinatorDecision)
 	binary.BigEndian.PutUint32(dst[117:121], record.ManifestPage)
 	dst[121] = record.RecoveryPulse
+	binary.BigEndian.PutUint64(dst[122:130], uint64(record.PrepareTimestamp.WallTime))
+	binary.BigEndian.PutUint32(dst[130:134], uint32(record.PrepareTimestamp.Logical))
+	binary.BigEndian.PutUint64(dst[134:142], uint64(record.CommitTimestamp.WallTime))
+	binary.BigEndian.PutUint32(dst[142:146], uint32(record.CommitTimestamp.Logical))
 }
 
 func openReplicatedTransactionRecoveryRecord(
@@ -249,6 +254,14 @@ func openReplicatedTransactionRecoveryRecord(
 	record.CoordinatorDecision = distributedtxn.CoordinatorState(src[116])
 	record.ManifestPage = binary.BigEndian.Uint32(src[117:121])
 	record.RecoveryPulse = src[121]
+	record.PrepareTimestamp = hlc.Timestamp{
+		WallTime: int64(binary.BigEndian.Uint64(src[122:130])),
+		Logical:  int32(binary.BigEndian.Uint32(src[130:134])),
+	}
+	record.CommitTimestamp = hlc.Timestamp{
+		WallTime: int64(binary.BigEndian.Uint64(src[134:142])),
+		Logical:  int32(binary.BigEndian.Uint32(src[142:146])),
+	}
 	return record
 }
 
@@ -301,6 +314,12 @@ func validReplicatedTransactionRecoveryRecord(
 	record replicatedstate.TransactionRecoveryRecord,
 	payload []byte,
 ) bool {
+	if record.PrepareTimestamp.WallTime < 0 || record.PrepareTimestamp.Logical < 0 ||
+		record.CommitTimestamp.WallTime < 0 || record.CommitTimestamp.Logical < 0 ||
+		record.Role == distributedtxn.ReplicatedRoleCoordinator && !record.PrepareTimestamp.IsEmpty() ||
+		!record.CommitTimestamp.IsEmpty() && record.CommitTimestamp.Less(record.PrepareTimestamp) {
+		return false
+	}
 	if record.ID.IsZero() || record.Revision == 0 ||
 		record.CoordinatorGroup == (replication.ID128{}) ||
 		record.CoordinatorShardIncarnation == (replication.ID128{}) ||

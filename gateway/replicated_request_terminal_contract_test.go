@@ -41,6 +41,7 @@ func TestDurableRequestBuiltProgramCompletesExactTerminalContract(t *testing.T) 
 			waves, tag := head.AbortFinalWaveCount, head.AbortTerminalTransitionTag
 			if committed {
 				state.branch, state.affected = durableDistributedCommitted, 12
+				state.commitTS = testTransactionTimestamp
 				waves, tag = head.FinalWaveCount, head.TerminalTransitionTag
 			}
 			cursor := appendDurableDistributedState(nil, durableDistributedState{branch: state.branch})

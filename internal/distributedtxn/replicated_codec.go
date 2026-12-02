@@ -6,6 +6,8 @@ import (
 	"hash/crc32"
 	"unicode/utf8"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
 const (
@@ -151,6 +153,13 @@ type ReplicatedCommand struct {
 	// pin digest so target apply can reject a stale controller locally.
 	ControllerEpoch    uint64
 	ExecutionPinDigest Digest
+	// CommitTimestamp is the transaction's single commit timestamp. Only a
+	// commit decision and a commit apply-release carry it, in the header bytes
+	// a target stage uses for its coordinator group (wall i64 at 48:56,
+	// logical i32 at 56:60), so no command grows. A decision carries the
+	// maximum prepare timestamp of the participants outside the coordinator
+	// group; an apply-release from the ledger runner carries the decision's.
+	CommitTimestamp hlc.Timestamp
 }
 
 // ReplicatedCommandView is checksum- and semantics-validated. Payload aliases
@@ -470,6 +479,10 @@ func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, err
 	binary.LittleEndian.PutUint32(out[124:128], command.Target.TargetOrdinal)
 	binary.LittleEndian.PutUint64(out[128:136], command.ControllerEpoch)
 	copy(out[136:168], command.ExecutionPinDigest[:])
+	if replicatedCommandCarriesCommitTimestamp(command.Operation) {
+		binary.LittleEndian.PutUint64(out[48:56], uint64(command.CommitTimestamp.WallTime))
+		binary.LittleEndian.PutUint32(out[56:60], uint32(command.CommitTimestamp.Logical))
+	}
 	cursor := replicatedCommandHeaderBytes
 	for i := range command.Target.IntentScopes {
 		binary.LittleEndian.PutUint32(out[cursor:cursor+4], command.Target.IntentScopes[i].Start)
@@ -606,7 +619,17 @@ func ValidateReplicatedCommand(src []byte) error {
 			binary.LittleEndian.Uint32(src[124:128]), mutationDigest,
 		)
 	}
-	if !allZero(src[48:121]) || scopeCount != 0 ||
+	zeroFrom := 48
+	if replicatedCommandCarriesCommitTimestamp(operation) {
+		zeroFrom = 60
+		if !validCommitTimestamp(operation, hlc.Timestamp{
+			WallTime: int64(binary.LittleEndian.Uint64(src[48:56])),
+			Logical:  int32(binary.LittleEndian.Uint32(src[56:60])),
+		}) {
+			return ErrCorrupt
+		}
+	}
+	if !allZero(src[zeroFrom:121]) || scopeCount != 0 ||
 		binary.LittleEndian.Uint32(src[124:128]) != 0 {
 		return ErrCorrupt
 	}
@@ -650,6 +673,16 @@ func OpenReplicatedCommandInto(src []byte, scopes []IntentScope) (ReplicatedComm
 	view.Target.TargetOrdinal = binary.LittleEndian.Uint32(src[124:128])
 	view.ControllerEpoch = binary.LittleEndian.Uint64(src[128:136])
 	copy(view.ExecutionPinDigest[:], src[136:168])
+	if replicatedCommandCarriesCommitTimestamp(view.Operation) {
+		if !allZero(src[60:64]) {
+			return ReplicatedCommandView{}, ErrCorrupt
+		}
+		view.CommitTimestamp = hlc.Timestamp{
+			WallTime: int64(binary.LittleEndian.Uint64(src[48:56])),
+			Logical:  int32(binary.LittleEndian.Uint32(src[56:60])),
+		}
+		view.Target.CoordinatorGroup = ID{}
+	}
 	cursor := replicatedCommandHeaderBytes
 	if scopeCount != 0 {
 		view.Target.IntentScopes = scopes[:scopeCount]
@@ -689,6 +722,13 @@ func validateReplicatedCommand(command ReplicatedCommand) error {
 	}
 	if (command.Operation == ReplicatedPulseCoordinator) != (command.RecoveryPulse != 0) ||
 		command.RecoveryPulse > MaxRecoveryPulses {
+		return ErrCorrupt
+	}
+	if replicatedCommandCarriesCommitTimestamp(command.Operation) {
+		if !validCommitTimestamp(command.Operation, command.CommitTimestamp) {
+			return ErrCorrupt
+		}
+	} else if command.CommitTimestamp != (hlc.Timestamp{}) {
 		return ErrCorrupt
 	}
 	carriesTarget := replicatedCommandCarriesTarget(
@@ -960,6 +1000,36 @@ func replicatedCommandCarriesTarget(
 	default:
 		return false
 	}
+}
+
+// ReplicatedCommitTimestampFloor returns the commit timestamp an admitted
+// control body carries, or an empty timestamp. It reads fixed offsets only
+// and validates nothing: a leader calls it on a command it already admitted,
+// to absorb the timestamp into its entry clock before stamping the entry.
+func ReplicatedCommitTimestampFloor(control []byte) hlc.Timestamp {
+	if len(control) < replicatedCommandHeaderBytes ||
+		!replicatedCommandCarriesCommitTimestamp(ReplicatedOperation(control[6])) {
+		return hlc.Timestamp{}
+	}
+	return hlc.Timestamp{
+		WallTime: int64(binary.LittleEndian.Uint64(control[48:56])),
+		Logical:  int32(binary.LittleEndian.Uint32(control[56:60])),
+	}
+}
+
+// replicatedCommandCarriesCommitTimestamp reports the operations whose header
+// carries the transaction commit timestamp.
+func replicatedCommandCarriesCommitTimestamp(operation ReplicatedOperation) bool {
+	return operation == ReplicatedCommitCoordinator || operation == ReplicatedApplyReleaseTarget
+}
+
+// validCommitTimestamp bounds a carried commit timestamp. A decision may
+// carry an empty one only when the coordinator group is the sole participant:
+// the group raises it to its own prepare timestamp when it records the
+// decision. An apply-release without one comes from the interactive
+// participant store, which has no cross-group decision timestamp yet.
+func validCommitTimestamp(_ ReplicatedOperation, ts hlc.Timestamp) bool {
+	return ts.WallTime >= 0 && ts.Logical >= 0
 }
 
 func targetStageZero(stage TransactionTargetStage) bool {

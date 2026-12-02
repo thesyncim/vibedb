@@ -487,13 +487,15 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 	if command.Kind() == replication.CommandTransaction {
 		transactionPlan, planErr := m.planTransactionCommand(
 			command, meta.Index, m.state,
-			systemSnapshot, relationSnapshots, nil,
+			systemSnapshot, relationSnapshots,
+			entryCommitClock(m.state.CommitClock, meta), nil,
 		)
 		err = planErr
 		if err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
 		next := m.nextState(meta, RecordNormal, digest)
+		raiseCommitClock(&next, transactionPlan.commitTimestamp)
 		if err := applyCommandPlanToState(&next, transactionPlan.command); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
@@ -900,7 +902,7 @@ func (m *Machine) AdmitCommand(data []byte) error {
 	if command.Kind() == replication.CommandTransaction {
 		transactionPlan, planErr := m.planTransactionCommand(
 			command, m.state.Applied+1, m.state,
-			systemBase, relationSnapshots, &m.commandPlanScratch,
+			systemBase, relationSnapshots, m.state.CommitClock.Next(), &m.commandPlanScratch,
 		)
 		if planErr != nil {
 			if errors.Is(planErr, ErrAdmissionBound) {
@@ -1109,6 +1111,15 @@ func entryCommitClock(prev hlc.Timestamp, meta raftmodel.ApplyMeta) hlc.Timestam
 		return prev
 	}
 	return next
+}
+
+// raiseCommitClock lifts next's commit clock to a transaction commit
+// timestamp the entry publishes at. The timestamp comes from the command
+// bytes, so every replica computes the same clock.
+func raiseCommitClock(next *State, commitTimestamp hlc.Timestamp) {
+	if next.CommitClock.Less(commitTimestamp) {
+		next.CommitClock = commitTimestamp
+	}
 }
 
 func normalEntryDigest(meta raftmodel.ApplyMeta, data []byte) [32]byte {

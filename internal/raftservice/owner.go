@@ -508,9 +508,13 @@ const (
 )
 
 // ReadSource exposes the replicated machine's coherent dense-relation point
-// cut without table names or SQL interpretation.
+// cut without table names or SQL interpretation. A non-nil admission receives
+// the located value's exact length before the source copies it; a refusal
+// returns replicatedstate.ErrPointReadNotAdmitted with nothing copied.
 type ReadSource interface {
-	PointReadInto(replication.RelationID, []byte, uint64, int, []byte) (replicatedstate.PointReadResult, error)
+	PointReadAdmittedInto(
+		replication.RelationID, []byte, uint64, int, []byte, replicatedstate.PointReadAdmission,
+	) (replicatedstate.PointReadResult, error)
 }
 
 // BatchReadSource is the optional packed multi-relation extension. Keeping it
@@ -731,6 +735,11 @@ const (
 	pointReadAllocatorSlopBytes     int64 = 2 * ((8 << 10) - 1)
 )
 
+// pointReadAdmissionBytes is the phase-one charge of a native point read: the
+// fixed response frame plus the fixed scratch the source may decode one
+// inline row into before it charges the row's exact length.
+const pointReadAdmissionBytes = pointReadEncodedFrameFixedBytes + replicatedstate.PointReadAdmissionScratchBytes
+
 func pointReadResponseCharge(maximum int) (int64, bool) {
 	if maximum <= 0 {
 		return 0, false
@@ -797,15 +806,62 @@ func transactionReadResponseCharge(
 	return encoded + retained, records, scratch, true
 }
 
+// pointReadValueCharge is the phase-two reservation for one located value of
+// valueBytes: the detached store copy and the encoded response frame that
+// holds a second copy while the first is still live, each with worst-case
+// allocator rounding. An empty value allocates neither and costs nothing.
+func pointReadValueCharge(valueBytes int) (int64, bool) {
+	if valueBytes < 0 || valueBytes > replication.MaxMutationValueBytes {
+		return 0, false
+	}
+	if valueBytes == 0 {
+		return 0, true
+	}
+	return 2*int64(valueBytes) + pointReadAllocatorSlopBytes, true
+}
+
+// pointReadLease owns one read's pending-read item and every byte reserved for
+// it. bytes is the reservation taken at admission; value is the exact
+// value-sized reservation a ReadPoint source adds once the row is located.
+// value is written only by the reading goroutine before the lease is handed
+// to the caller, so Release observes it through that hand-off.
 type pointReadLease struct {
 	owner    *Owner
 	bytes    int64
+	value    int64
 	released atomic.Bool
 }
 
 func (lease *pointReadLease) Release() {
 	if lease != nil && lease.owner != nil && lease.released.CompareAndSwap(false, true) {
-		lease.owner.releasePendingRead(lease.bytes)
+		lease.owner.releasePendingRead(lease.bytes + lease.value)
+	}
+}
+
+// AdmitRead implements replicatedstate.PointReadAdmission: it reserves the
+// exact value charge before the source copies the value. It never blocks.
+func (lease *pointReadLease) AdmitRead(valueBytes int) bool {
+	charge, ok := pointReadValueCharge(valueBytes)
+	if !ok {
+		return false
+	}
+	lease.releaseValue()
+	if charge == 0 {
+		return true
+	}
+	if !lease.owner.reservePendingReadBytes(charge) {
+		return false
+	}
+	lease.value = charge
+	return true
+}
+
+// releaseValue returns a discarded attempt's value reservation while keeping
+// the item and admission bytes.
+func (lease *pointReadLease) releaseValue() {
+	if lease.value != 0 {
+		lease.owner.pendingReadBytes.Add(-lease.value)
+		lease.value = 0
 	}
 }
 
@@ -4435,8 +4491,13 @@ func (owner *Owner) stop(cause error) error {
 }
 
 // ReadPoint authorizes through the serialized owner and reads an exact
-// coherent replicated cut outside the Raft lane. The conservative response
-// reservation is held across authorization, snapshot IO, and result copy.
+// coherent replicated cut outside the Raft lane. Admission is two-phase:
+// the item and the fixed frame overhead are reserved before authorization,
+// and the value-sized bytes are reserved by the source once the row is
+// located and its exact length is known, before the value is copied. A value
+// that does not fit is refused with ErrPendingReadsFull having copied
+// nothing. Every byte reserved is released exactly once: by the returned
+// lease, or on any failure before return.
 func (owner *Owner) ReadPoint(
 	ctx context.Context,
 	request PointReadRequest,
@@ -4447,20 +4508,14 @@ func (owner *Owner) ReadPoint(
 		request.MaxValueBytes > replication.MaxMutationValueBytes {
 		return PointReadResult{}, nil, ErrInvalidOwner
 	}
-	// The server briefly owns the detached store result and its encoded frame.
-	// Charge both rounded allocations and exact wire overhead before either can
-	// exist.
-	responseCharge, ok := pointReadResponseCharge(request.MaxValueBytes)
-	if !ok {
-		return PointReadResult{}, nil, ErrInvalidOwner
-	}
-	if err := owner.reservePendingRead(responseCharge); err != nil {
+	lease := &pointReadLease{owner: owner, bytes: pointReadAdmissionBytes}
+	if err := owner.reservePendingRead(lease.bytes); err != nil {
 		return PointReadResult{}, nil, err
 	}
-	releaseReservation := true
+	handedOff := false
 	defer func() {
-		if releaseReservation {
-			owner.releasePendingRead(responseCharge)
+		if !handedOff {
+			lease.Release()
 		}
 	}()
 	key := make([]byte, len(request.Key))
@@ -4477,20 +4532,19 @@ func (owner *Owner) ReadPoint(
 			return PointReadResult{}, nil, err
 		}
 		defer reply.read.generation.release()
-		value, readErr := reply.read.source.PointReadInto(
-			request.Relation, key, reply.read.minimumApplied, request.MaxValueBytes, nil,
+		value, readErr := reply.read.source.PointReadAdmittedInto(
+			request.Relation, key, reply.read.minimumApplied, request.MaxValueBytes, nil, lease,
 		)
 		if readErr != nil {
-			return PointReadResult{}, nil, readErr
+			return PointReadResult{}, nil, pointReadAdmissionError(readErr)
 		}
 		if !pointReadFenceMatches(value.Fence, request.Fence) ||
 			value.Fence.Applied < reply.read.minimumApplied || len(value.Value) > request.MaxValueBytes {
 			return PointReadResult{}, nil, ErrServingFence
 		}
-		releaseReservation = false
+		handedOff = true
 		return PointReadResult{Applied: value.Fence.Applied, Found: value.Found,
-				Value: value.Value, State: reply.read.state},
-			&pointReadLease{owner: owner, bytes: responseCharge}, nil
+			Value: value.Value, State: reply.read.state}, lease, nil
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		reply, err := owner.enqueuePointRead(ctx, request, key, attempt != 0)
@@ -4498,14 +4552,18 @@ func (owner *Owner) ReadPoint(
 			return PointReadResult{}, nil, err
 		}
 		generation := reply.read.generation
-		value, readErr := reply.read.source.PointReadInto(
-			request.Relation, key, reply.read.minimumApplied, request.MaxValueBytes, nil,
+		value, readErr := reply.read.source.PointReadAdmittedInto(
+			request.Relation, key, reply.read.minimumApplied, request.MaxValueBytes, nil, lease,
 		)
+		readErr = pointReadAdmissionError(readErr)
 		fenceOK := readErr == nil && pointReadFenceMatches(value.Fence, request.Fence) &&
 			value.Fence.Applied >= reply.read.minimumApplied && len(value.Value) <= request.MaxValueBytes
 		if !fenceOK {
 			generation.release()
 			if attempt == 0 && reply.read.authorityFast && readAuthoritySourceFallback(readErr, fenceOK) {
+				// The discarded attempt's value is unreachable; the retry
+				// charges only what it copies.
+				lease.releaseValue()
 				continue
 			}
 			if readErr != nil {
@@ -4525,6 +4583,7 @@ func (owner *Owner) ReadPoint(
 				owner.recordAuthorityValidation(request.Fence.Group, validationErr, retry)
 				generation.release()
 				if retry {
+					lease.releaseValue()
 					continue
 				}
 				return PointReadResult{}, nil, validationErr
@@ -4532,12 +4591,20 @@ func (owner *Owner) ReadPoint(
 			owner.recordAuthorityHit(request.Fence.Group)
 		}
 		generation.release()
-		releaseReservation = false
+		handedOff = true
 		return PointReadResult{Applied: value.Fence.Applied, Found: value.Found,
-				Value: value.Value, State: reply.read.state},
-			&pointReadLease{owner: owner, bytes: responseCharge}, nil
+			Value: value.Value, State: reply.read.state}, lease, nil
 	}
 	return PointReadResult{}, nil, ErrServingFence
+}
+
+// pointReadAdmissionError maps a source's value-admission refusal to the
+// owner's typed pending-read bound. Any other error is returned unchanged.
+func pointReadAdmissionError(err error) error {
+	if err != nil && errors.Is(err, replicatedstate.ErrPointReadNotAdmitted) {
+		return ErrPendingReadsFull
+	}
+	return err
 }
 
 // ReadPointBatch authorizes exactly one leader ReadIndex and then reads one
@@ -4923,10 +4990,14 @@ func (owner *Owner) reservePendingRead(bytes int64) error {
 	}
 	if bytes > 0 {
 		maxBytes := owner.limits.MaxPendingReadBytes
-		if owner.pendingReadBytes.Add(bytes) > maxBytes {
+		total := owner.pendingReadBytes.Add(bytes)
+		if total > maxBytes {
 			owner.pendingReadBytes.Add(-bytes)
 			owner.pendingReadItems.Add(-1)
 			return ErrPendingReadsFull
+		}
+		if hook := pendingReadBytesReservedHook.Load(); hook != nil {
+			(*hook)(owner, total)
 		}
 	}
 	if !checkedSlow && owner.stateAtomic.Load() != uint32(ownerRunning) {
@@ -4941,6 +5012,26 @@ func (owner *Owner) reservePendingRead(bytes int64) error {
 	}
 	return nil
 }
+
+// reservePendingReadBytes adds bytes to a read that already holds its
+// pending-read item. It never blocks and never touches the item count.
+func (owner *Owner) reservePendingReadBytes(bytes int64) bool {
+	total := owner.pendingReadBytes.Add(bytes)
+	if total > owner.limits.MaxPendingReadBytes {
+		owner.pendingReadBytes.Add(-bytes)
+		return false
+	}
+	if hook := pendingReadBytesReservedHook.Load(); hook != nil {
+		(*hook)(owner, total)
+	}
+	return true
+}
+
+// pendingReadBytesReservedHook is a package-test seam that observes the
+// pending-read byte total after every successful reservation. Every increase
+// of the admitted total passes through it, so its maximum is the high-water
+// mark. Production leaves it nil.
+var pendingReadBytesReservedHook atomic.Pointer[func(*Owner, int64)]
 
 func (owner *Owner) releasePendingRead(bytes int64) {
 	if bytes > 0 {

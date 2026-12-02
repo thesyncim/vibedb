@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -177,15 +179,26 @@ func (distributedRunnerPayloads) Cleanup(context.Context, DurableRequestLedgerHo
 }
 
 type distributedRunnerWaves struct {
-	ledger               *distributedRunnerLedger
-	fault                distributedtxn.ReplicatedOperation
-	retireBeforeAdvance  bool
-	retiredRecord        *replicatedstate.TransactionRecoveryRecord
-	retirementCommand    []byte
-	prepareConflict      bool
-	prepareRefusal       uint32
-	manifestPayload      []byte
-	decisionSettled      bool
+	ledger              *distributedRunnerLedger
+	fault               distributedtxn.ReplicatedOperation
+	retireBeforeAdvance bool
+	retiredRecord       *replicatedstate.TransactionRecoveryRecord
+	retirementCommand   []byte
+	prepareConflict     bool
+	prepareRefusal      uint32
+	manifestPayload     []byte
+	decisionSettled     bool
+	committed           bool
+	// prepareStamps, when set, gives each prepare ordinal its own prepare
+	// timestamp; the fake then decides, applies and retires at
+	// max(carried, coordinatorPrepare) the way the coordinator group does.
+	prepareStamps      map[uint64]hlc.Timestamp
+	coordinatorPrepare hlc.Timestamp
+	decided            hlc.Timestamp
+	controls           []distributedtxn.ReplicatedCommand
+	// holdRelease withholds the apply-release of that participant ordinal
+	// once: the wave fails before the participant applies it.
+	holdRelease          int
 	admissionFailures    int
 	admissionError       error
 	admissionCommands    [][]byte
@@ -204,7 +217,7 @@ func (waves *distributedRunnerWaves) ReadTransactionRecovery(_ context.Context, 
 		}
 		return ReplicatedTransactionRecoveryResult{Complete: true, Records: []replicatedstate.TransactionRecoveryRecord{{
 			ID: read.ID, Role: distributedtxn.ReplicatedRoleTarget,
-			State: uint8(distributedtxn.TargetPrepared),
+			State: uint8(distributedtxn.TargetPrepared), PrepareTimestamp: testTransactionTimestamp,
 		}}}, nil
 	}
 	if waves.retiredRecord != nil {
@@ -217,11 +230,19 @@ func (waves *distributedRunnerWaves) ReadTransactionRecovery(_ context.Context, 
 	if err != nil {
 		return ReplicatedTransactionRecoveryResult{}, err
 	}
-	return ReplicatedTransactionRecoveryResult{Complete: true, Records: []replicatedstate.TransactionRecoveryRecord{{
+	record := replicatedstate.TransactionRecoveryRecord{
 		ID: control.ID, Role: distributedtxn.ReplicatedRoleCoordinator,
 		PayloadKind: distributedtxn.ReplicatedPayloadManifestCoordinator,
 		Payload:     bytes.Clone(waves.manifestPayload),
-	}}}, nil
+	}
+	if waves.committed {
+		record.CoordinatorDecision = distributedtxn.CoordinatorCommitted
+		record.CommitTimestamp = testTransactionTimestamp
+		if !waves.decided.IsEmpty() {
+			record.CommitTimestamp = waves.decided
+		}
+	}
+	return ReplicatedTransactionRecoveryResult{Complete: true, Records: []replicatedstate.TransactionRecoveryRecord{record}}, nil
 }
 
 func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave DurableRequestWave) (DurableRequestWaveResult, error) {
@@ -278,6 +299,36 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 		code = waves.prepareRefusal
 	}
 	result := transactionOrchestratorResult(control.Role, control.Operation, max(uint64(1), control.ExpectedRevision+1), affected)
+	if waves.prepareStamps != nil {
+		waves.controls = append(waves.controls, control)
+	}
+	if control.Operation == distributedtxn.ReplicatedApplyReleaseTarget && waves.holdRelease > 0 {
+		waves.holdRelease--
+		if waves.holdRelease == 0 {
+			return DurableRequestWaveResult{}, errLifecycleRunnerFault
+		}
+	}
+	if waves.prepareStamps != nil {
+		var ts hlc.Timestamp
+		switch control.Operation {
+		case distributedtxn.ReplicatedStagePrepareTarget:
+			ts = waves.prepareStamps[wave.Ordinal]
+		case distributedtxn.ReplicatedCommitCoordinator:
+			ts = control.CommitTimestamp
+			if ts.Less(waves.coordinatorPrepare) {
+				ts = waves.coordinatorPrepare
+			}
+			waves.decided = ts
+		case distributedtxn.ReplicatedApplyReleaseTarget:
+			ts = control.CommitTimestamp
+		case distributedtxn.ReplicatedRetireCoordinator:
+			if affected >= 0 {
+				ts = waves.decided
+			}
+		}
+		binary.LittleEndian.PutUint64(result[24:32], uint64(ts.WallTime))
+		binary.LittleEndian.PutUint32(result[32:36], uint32(ts.Logical))
+	}
 	observation := appendTransactionOrchestratorCompletion(command, code, result[:], wave.Ordinal+1)
 	transition, cursor, err := wave.Settle(observation)
 	if err != nil {
@@ -291,6 +342,10 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 				State: uint8(distributedtxn.CoordinatorRetired), Revision: control.ExpectedRevision + 1,
 				PayloadKind: distributedtxn.ReplicatedPayloadManifestCoordinator, PayloadCount: 3,
 				AffectedRows: max(int64(0), affected), AffectedRowsValid: affected >= 0}
+			if affected >= 0 {
+				waves.retiredRecord.CoordinatorDecision = distributedtxn.CoordinatorCommitted
+				waves.retiredRecord.CommitTimestamp = testTransactionTimestamp
+			}
 			return DurableRequestWaveResult{}, errLifecycleRunnerFault
 		}
 		if !bytes.Equal(waves.retirementCommand, wave.Command) {
@@ -305,6 +360,7 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 	}
 	if control.Operation == distributedtxn.ReplicatedCommitCoordinator || control.Operation == distributedtxn.ReplicatedAbortCoordinator {
 		waves.decisionSettled = true
+		waves.committed = control.Operation == distributedtxn.ReplicatedCommitCoordinator
 	}
 	if waves.fault == control.Operation {
 		waves.fault = distributedtxn.ReplicatedOperationInvalid
@@ -596,7 +652,8 @@ func TestDurableTerminalAdmissionRetryIsBounded(t *testing.T) {
 		execution, _ = bindTypedExecutionPin(t, execution, route)
 		terminal := &distributedRunnerTerminal{admissionFailures: failures}
 		runner := &DurableRequestDistributedRunner{terminal: terminal}
-		_, err := runner.completeTerminal(t.Context(), execution, DurableRequestTerminalAuthority{}, durableDistributedState{branch: durableDistributedCommitted})
+		_, err := runner.completeTerminal(t.Context(), execution, DurableRequestTerminalAuthority{},
+			durableDistributedState{branch: durableDistributedCommitted, commitTS: testTransactionTimestamp})
 		if terminal.calls != min(failures+1, 4) || (err != nil) != (failures == 4) {
 			t.Fatalf("failures=%d calls=%d err=%v", failures, terminal.calls, err)
 		}
@@ -738,12 +795,12 @@ func TestDurableRequestDistributedRunnerStreamsMoreThan64Targets(t *testing.T) {
 
 type conflictWitnessRunnerWaves struct {
 	*distributedRunnerWaves
-	targetStates    map[string]distributedtxn.TargetState
-	targetRevisions map[string]uint64
-	conflictOnCall  int
-	prepareCalls    int
-	faultAfterPrep  int
-	unlockedShards  map[string]bool
+	targetStates     map[string]distributedtxn.TargetState
+	targetRevisions  map[string]uint64
+	conflictOnCall   int
+	prepareCalls     int
+	faultAfterPrep   int
+	unlockedShards   map[string]bool
 	coordinatorShard string
 }
 
@@ -761,14 +818,18 @@ func (w *conflictWitnessRunnerWaves) ReadTransactionRecovery(
 		if !ok {
 			return ReplicatedTransactionRecoveryResult{Complete: true}, nil
 		}
+		record := replicatedstate.TransactionRecoveryRecord{
+			ID:       read.ID,
+			Role:     distributedtxn.ReplicatedRoleTarget,
+			State:    uint8(state),
+			Revision: w.targetRevisions[shard],
+		}
+		if state == distributedtxn.TargetPrepared {
+			record.PrepareTimestamp = testTransactionTimestamp
+		}
 		return ReplicatedTransactionRecoveryResult{
 			Complete: true,
-			Records: []replicatedstate.TransactionRecoveryRecord{{
-				ID:       read.ID,
-				Role:     distributedtxn.ReplicatedRoleTarget,
-				State:    uint8(state),
-				Revision: w.targetRevisions[shard],
-			}},
+			Records:  []replicatedstate.TransactionRecoveryRecord{record},
 		}, nil
 	}
 	return w.distributedRunnerWaves.ReadTransactionRecovery(ctx, route, read)
@@ -826,10 +887,10 @@ func (w *conflictWitnessRunnerWaves) RunStagedWave(
 
 func TestDurableRequestDistributedRunnerRecoversPrepareConflictWitnessBeforeDecision(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		overrideState  distributedtxn.TargetState
-		overrideRev    uint64
-		wantConflict   bool
+		name          string
+		overrideState distributedtxn.TargetState
+		overrideRev   uint64
+		wantConflict  bool
 	}{
 		{name: "target_released_conflict_witness"},
 		{name: "target_aborted_partial_abort", overrideState: distributedtxn.TargetAborted, overrideRev: 3},
@@ -986,7 +1047,7 @@ func TestDurableRequestRecoverPreparedPrefixParallelAndDeterministic(t *testing.
 					Records: []replicatedstate.TransactionRecoveryRecord{{
 						ID:    read.ID,
 						Role:  distributedtxn.ReplicatedRoleTarget,
-						State: uint8(distributedtxn.TargetPrepared),
+						State: uint8(distributedtxn.TargetPrepared), PrepareTimestamp: testTransactionTimestamp,
 					}},
 				}, nil
 			},
@@ -1029,7 +1090,7 @@ func TestDurableRequestRecoverPreparedPrefixParallelAndDeterministic(t *testing.
 						Records: []replicatedstate.TransactionRecoveryRecord{{
 							ID:    read.ID,
 							Role:  distributedtxn.ReplicatedRoleTarget,
-							State: uint8(distributedtxn.TargetPrepared),
+							State: uint8(distributedtxn.TargetPrepared), PrepareTimestamp: testTransactionTimestamp,
 						}},
 					}, nil
 				}
@@ -1055,17 +1116,16 @@ func TestDurableRequestRecoverPreparedPrefixParallelAndDeterministic(t *testing.
 		var conflictShard string
 		reader := parallelRecoveryReader{
 			fn: func(_ context.Context, route ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
-				state := distributedtxn.TargetPrepared
+				record := replicatedstate.TransactionRecoveryRecord{
+					ID: read.ID, Role: distributedtxn.ReplicatedRoleTarget,
+					State: uint8(distributedtxn.TargetPrepared), PrepareTimestamp: testTransactionTimestamp,
+				}
 				if string(route.Shard) == conflictShard {
-					state = distributedtxn.TargetReleased
+					record.State, record.PrepareTimestamp = uint8(distributedtxn.TargetReleased), hlc.Timestamp{}
 				}
 				return ReplicatedTransactionRecoveryResult{
 					Complete: true,
-					Records: []replicatedstate.TransactionRecoveryRecord{{
-						ID:    read.ID,
-						Role:  distributedtxn.ReplicatedRoleTarget,
-						State: uint8(state),
-					}},
+					Records:  []replicatedstate.TransactionRecoveryRecord{record},
 				}, nil
 			},
 		}
@@ -1092,7 +1152,7 @@ func BenchmarkDurableRequestRecoverPreparedPrefixParallel(b *testing.B) {
 				Records: []replicatedstate.TransactionRecoveryRecord{{
 					ID:    read.ID,
 					Role:  distributedtxn.ReplicatedRoleTarget,
-					State: uint8(distributedtxn.TargetPrepared),
+					State: uint8(distributedtxn.TargetPrepared), PrepareTimestamp: testTransactionTimestamp,
 				}},
 			}, nil
 		},
@@ -1105,5 +1165,81 @@ func BenchmarkDurableRequestRecoverPreparedPrefixParallel(b *testing.B) {
 		if err := progress.recoverPreparedPrefix(ctx, 1); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// TestDurableRequestDistributedRunnerCommitsAtOneRecordedTimestamp runs a
+// three-participant commit whose participants prepare at different
+// timestamps. The decision carries the largest prepare timestamp outside the
+// coordinator group, the coordinator group raises it to its own, every
+// apply-release carries exactly the recorded decision and never an empty
+// timestamp, and the terminal result reports it. The client is acknowledged
+// only after the last apply-release: with one participant's apply-release
+// held back, the terminal is never reached, and a retry completes with the
+// same timestamp.
+func TestDurableRequestDistributedRunnerCommitsAtOneRecordedTimestamp(t *testing.T) {
+	execution := typedExecutionFixture(t)
+	execution.Recipe.Contract.CommitFinalWaveCount = 8
+	execution.Recipe.Contract.AbortFinalWaveCount = 11
+	commitCursor := appendDurableDistributedState(nil, durableDistributedState{branch: durableDistributedCommitted})
+	abortCursor := appendDurableDistributedState(nil, durableDistributedState{branch: durableDistributedAborted})
+	execution.Recipe.Contract.CommitTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.CommitTransitionTag, commitCursor))
+	execution.Recipe.Contract.AbortTerminalStateDigest = replication.Digest(requestledger.NextStateDigest(execution.Recipe.Contract.AbortTransitionTag, abortCursor))
+	_, head, route := lifecycleRunnerFixture(t)
+	execution, release := bindTypedExecutionPin(t, execution, route)
+	head.NextStepOrdinal, head.Revision = 0, 1
+	ledger := &distributedRunnerLedger{head: head}
+	// Ordinal 0 begins and prepares the coordinator group; 1 and 2 prepare
+	// the other two participants, the later one an hour ahead.
+	early := hlc.Timestamp{WallTime: 5_000_000_000, Logical: 1}
+	late := hlc.Timestamp{WallTime: 5_000_000_000 + 3_600_000_000_000, Logical: 7}
+	coordinatorPrepare := hlc.Timestamp{WallTime: 5_000_000_000 + 7_200_000_000_000}
+	waves := &distributedRunnerWaves{
+		ledger: ledger, holdRelease: 2,
+		prepareStamps:      map[uint64]hlc.Timestamp{1: early, 2: late},
+		coordinatorPrepare: coordinatorPrepare,
+	}
+	terminal := &distributedRunnerTerminal{}
+	authority := DurableRequestTerminalAuthority{CommitCursor: commitCursor, AbortCursor: abortCursor, AckToken: requestledger.AckToken{1}, Release: release}
+	runner, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves, distributedRunnerPayloads{}, terminal, distributedRunnerAuthority{value: authority})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runner.RunTyped(context.Background(), execution); !errors.Is(err, errLifecycleRunnerFault) {
+		t.Fatalf("held apply-release run err=%v", err)
+	}
+	if terminal.calls != 0 {
+		t.Fatalf("terminal reached with an apply-release outstanding: %+v", terminal.plan)
+	}
+	if err = execution.Targets.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runner.RunTyped(context.Background(), execution); err != nil {
+		t.Fatal(err)
+	}
+	if terminal.calls != 1 {
+		t.Fatalf("terminal calls=%d, want 1", terminal.calls)
+	}
+	var decisions, releases int
+	for _, control := range waves.controls {
+		switch control.Operation {
+		case distributedtxn.ReplicatedCommitCoordinator:
+			decisions++
+			if control.CommitTimestamp != late {
+				t.Fatalf("decision carried %s, want the largest outside prepare %s", control.CommitTimestamp, late)
+			}
+		case distributedtxn.ReplicatedApplyReleaseTarget:
+			releases++
+			if control.CommitTimestamp.IsEmpty() || control.CommitTimestamp != coordinatorPrepare {
+				t.Fatalf("apply-release carried %s, want the recorded decision %s", control.CommitTimestamp, coordinatorPrepare)
+			}
+		}
+	}
+	if decisions != 1 || releases != 4 {
+		t.Fatalf("decisions=%d releases=%d, want 1 and 3 plus the held retry", decisions, releases)
+	}
+	result, err := OpenDurableRequestResult(terminal.plan.Result)
+	if err != nil || !result.Committed || result.CommitTimestamp != coordinatorPrepare {
+		t.Fatalf("terminal result %+v err=%v, want commit timestamp %s", result, err, coordinatorPrepare)
 	}
 }

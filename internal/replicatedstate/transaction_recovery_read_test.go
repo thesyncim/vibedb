@@ -45,8 +45,8 @@ func TestTransactionRecoveryReadRequestGrammarAndBounds(t *testing.T) {
 	}); allocations != 0 {
 		t.Fatalf("request validation allocations=%v", allocations)
 	}
-	if TransactionRecoverySummaryBytes != 122 || MaxTransactionRecoveryScanBytes != 31232 ||
-		MaxTransactionRecoveryReadBytes != 65658 {
+	if TransactionRecoverySummaryBytes != 146 || MaxTransactionRecoveryScanBytes != 37376 ||
+		MaxTransactionRecoveryReadBytes != 65682 {
 		t.Fatalf("recovery byte bounds summary=%d scan=%d read=%d",
 			TransactionRecoverySummaryBytes, MaxTransactionRecoveryScanBytes,
 			MaxTransactionRecoveryReadBytes)

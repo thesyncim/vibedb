@@ -319,6 +319,7 @@ func newCollectionResources(
 		freeDeltaPages:  make([]storeio.PageRef, 0, storeio.FreeLogMaxChainPages),
 		freeNewDelta:    make([]storeio.PageRef, 0, storeio.FreeLogMaxDeltaPages),
 		freeDirty:       make([]bool, 0, maxFreeSegments),
+		freeNamed:       make([]bool, 0, maxFreeSegments),
 		freeResident:    make([]bool, 0, maxFreeSegments),
 		freeReadBack:    make([]bool, 0, maxFreeSegments),
 		freeNewResident: make([]bool, 0, maxFreeSegments),

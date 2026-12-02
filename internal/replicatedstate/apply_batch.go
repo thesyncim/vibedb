@@ -421,7 +421,7 @@ func (m *Machine) applyNormalBatch(
 				transactionPlan, planErr := m.planTransactionCommand(
 					command, meta.Index, working,
 					pointSnapshot{overlay: &batch.system},
-					planningSnapshots, &batch.plan,
+					planningSnapshots, entryCommitClock(working.CommitClock, meta), &batch.plan,
 				)
 				plan, transactionRows, transactionDelta =
 					transactionPlan.command, transactionPlan.rows, transactionPlan.delta

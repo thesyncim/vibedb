@@ -195,9 +195,10 @@ sequenceDiagram
 ## Entry timestamps and the commit clock
 
 Every Raft entry a leader appends with a command carries that leader's HLC
-stamp, and every group keeps a replicated commit clock. Nothing reads at a
-timestamp yet: reads, transactions, and closed timestamps are unchanged, and a
-multi-group read still takes one cut per group.
+stamp, every group keeps a replicated commit clock, and a multi-group
+transaction run by the request ledger commits at one timestamp on every
+participant. Nothing reads at a timestamp yet: reads and closed timestamps are
+unchanged, and a multi-group read still takes one cut per group.
 
 - **Stamp:** before each append the leader's HLC absorbs the group's commit
   clock without any maximum-offset refusal, so a stamp exceeds the commit clock
@@ -250,6 +251,69 @@ that every controller-driven split, including descendant splits and bundle
 children with a global index, activates the child at the certificate's clock
 and that the child's clock survives a crash and reopen.
 
+### Transaction commit timestamp
+
+A multi-group transaction that the request-ledger runner drives commits at one
+timestamp `ts_c` on every participant. No extra message or log entry carries
+it.
+
+- **Prepare:** a participant's yes vote records its prepare timestamp, the
+  group's commit clock after the prepare entry, in its transaction control.
+  The vote's completion reports it.
+- **Decision:** the commit decision carries the largest prepare timestamp of
+  the participants outside the coordinator group. The coordinator group raises
+  it to its own participant's prepare timestamp and records the result with
+  the decision, so `ts_c` is the maximum of every prepare timestamp. The
+  runner gathers its input only from replicated prepare timestamps, on the
+  first attempt and on recovery alike, so a rebuilt decision has the same
+  bytes as a staged one. No caller-side causal floor enters `ts_c`.
+- **Commit:** every apply-release carries the recorded `ts_c`, never a
+  recomputed one; after a crash the runner reads it back from the coordinator
+  record. A participant refuses a `ts_c` below its prepare timestamp
+  (admission rejects it, and a copy that reaches the log leaves the participant
+unchanged). On
+  apply it records `ts_c` in its control as the timestamp its rows became
+  visible at, and its commit clock becomes `max(stamp, clock.Next(), ts_c)`.
+  Before stamping the apply-release, the participant's leader absorbs `ts_c`
+  into its entry clock, so the stamp already exceeds `ts_c` and the delta
+  projection stays exact; the apply-side maximum is the deterministic guard.
+- **Acknowledgement:** the client is answered only after the decision and
+  every participant's apply-release have committed and the coordinator retired.
+  The terminal result reports `ts_c`, and
+  `ReplicatedTransactionResult.CommitTimestamp` exposes it; nothing consumes it
+  yet.
+
+Single-group writes keep the entry's commit clock. Interactive transactions
+are a gap: `ReplicatedShardParticipantStore` sends apply-release without a
+commit timestamp, and such a participant keeps the per-group rule. The gap
+closes when interactive commits run on the ledger runner.
+
+Each transaction adds 12 bytes to every participant's control and to the
+coordinator's. They live as long as the control, and controls are not
+reclaimed today: a group retains at most `MaxRetainedTransactions` (2^20) of
+them before admission refuses new transactions. Commands do not grow
+(the timestamp rides header bytes the decision and apply-release leave zero),
+stored rows do not grow, a completion result grows from 24 to 36 bytes, a
+recovery summary from 122 to 146, and the terminal result from 160 to 172.
+
+`TestTwoRealRF3GroupsCommitTransactionsAtOneTimestamp` (`internal/raftservice`)
+commits SQL writes over two real RF3 groups, one stamping an hour behind:
+both participants and the decision hold one `ts_c` equal to the largest
+prepare timestamp, every replica's clock reaches it, the lagging group's
+included, and a new leader of the lagging group serves the same record. A
+gateway lost after its decision committed, and one lost with its decision
+staged but unsent, are both finished by another gateway at the decided
+timestamp; the history of the three writes passes `internal/histcheck`.
+`TestTransactionCommitsAtOneTimestampAboveEveryPrepare`
+(`internal/replicatedstate`) covers the prepare record, the decision's
+raise, a refused commit below the prepare, an apply-release stamped an hour
+behind, and reopen. `TestDurableRequestDistributedRunnerCommitsAtOneRecordedTimestamp`
+(`gateway`) holds one participant's apply-release back and checks the client
+is not answered until it applies, and that every apply-release carries the
+recorded, non-empty `ts_c`. `TestAbsorbedCommitFloorKeepsLaterStampsExact`
+(`internal/raftmodel`) checks a write appended behind an unapplied commit an
+hour ahead still decodes to its assigned stamp.
+
 ## Time domains
 
 | Domain | Source | Used for |
@@ -257,7 +321,7 @@ and that the child's clock survives a crash and reopen.
 | Raft & logical ticks | Term/index + 50 ms owner ticker | Commit order, elections, WAL cadence, checkpoints |
 | Catalog / execution pins | Monotone generations & applied-index intervals | Routing, route gates, cooldowns, request takeover |
 | Read authority | `CLOCK_BOOTTIME` elapsed clock | Leader read leases only |
-| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Raft entry stamps and per-group commit clocks, interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
+| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Raft entry stamps, per-group commit clocks and transaction commit timestamps, interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
 | Wall clock (UTC) | System clock | TLS cert validity, RPC deadlines, retry backoff |
 
 Raft commit order, elections, routing, and catalog fences do not derive from
@@ -275,6 +339,8 @@ and process `SIGSTOP`/resume.
   `internal/distributedtxn` for interactive multi-shard transactions).
 - Read authority is Linux-only and adds up to `D` to crash failover latency.
 - Live process UTC stepping is not injected by the clock-fault matrix.
+- Interactive multi-group commits do not yet commit at one timestamp (see
+  [Transaction commit timestamp](#transaction-commit-timestamp)).
 
 ## Source map
 

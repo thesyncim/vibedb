@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/resultformat"
 )
@@ -22,7 +23,7 @@ const (
 	// rejected vote cast on meeting another transaction's intent.
 	ResultTransactionConflict uint32 = 13
 
-	transactionCompletionResultBytes      = 24
+	transactionCompletionResultBytes      = 36
 	MaxTransactionCompletionEnvelopeBytes = replication.MaxEmptyResultCompletionEnvelopeBytes +
 		transactionCompletionResultBytes
 	// MaxCompletionEnvelopeBytes is the largest fixed result across every frozen
@@ -43,6 +44,9 @@ const (
 // TransactionCompletionResult is the strict fixed-width result carried by a
 // transaction completion. Revision is the durable control cut which settled
 // the retry. AffectedRows is meaningful only when AffectedRowsValid is true.
+// Timestamp is the participant's prepare timestamp for a yes prepare vote,
+// and the transaction commit timestamp for a commit decision, a committed
+// retirement, and a commit apply-release; it is empty otherwise.
 type TransactionCompletionResult struct {
 	Role              distributedtxn.ReplicatedRole
 	Operation         distributedtxn.ReplicatedOperation
@@ -50,6 +54,7 @@ type TransactionCompletionResult struct {
 	RevisionValid     bool
 	AffectedRows      int64
 	AffectedRowsValid bool
+	Timestamp         hlc.Timestamp
 }
 
 // OpenTransactionCompletionResult opens the sole fixed transaction-result
@@ -72,6 +77,10 @@ func OpenTransactionCompletionResult(
 		RevisionValid:     raw[2]&transactionCompletionControlRevision != 0,
 		Revision:          binary.LittleEndian.Uint64(raw[8:16]),
 		AffectedRows:      int64(binary.LittleEndian.Uint64(raw[16:24])),
+		Timestamp:         transactionTimestampAt(raw[24:36]),
+	}
+	if !transactionCompletionTimestampValid(resultCode, result) {
+		return TransactionCompletionResult{}, ErrCompletionCorrupt
 	}
 	if !transactionOperationRole(result.Operation, result.Role) ||
 		result.AffectedRows < 0 ||
@@ -119,6 +128,33 @@ func OpenTransactionCompletionResult(
 		return TransactionCompletionResult{}, ErrCompletionCorrupt
 	}
 	return result, nil
+}
+
+// transactionCompletionTimestampOperation reports which control timestamp an
+// applied operation's completion carries.
+func transactionCompletionTimestampOperation(operation distributedtxn.ReplicatedOperation) (prepare, commit bool) {
+	switch operation {
+	case distributedtxn.ReplicatedPrepareTarget, distributedtxn.ReplicatedStagePrepareTarget:
+		return true, false
+	case distributedtxn.ReplicatedCommitCoordinator, distributedtxn.ReplicatedRetireCoordinator,
+		distributedtxn.ReplicatedApplyReleaseTarget:
+		return false, true
+	}
+	return false, false
+}
+
+func transactionCompletionTimestampValid(resultCode uint32, result TransactionCompletionResult) bool {
+	if result.Timestamp.IsEmpty() {
+		// A yes vote and a commit decision always carry their timestamp.
+		return resultCode != ResultApplied ||
+			result.Operation != distributedtxn.ReplicatedStagePrepareTarget &&
+				result.Operation != distributedtxn.ReplicatedCommitCoordinator &&
+				!(result.Operation == distributedtxn.ReplicatedRetireCoordinator && result.AffectedRowsValid)
+	}
+	prepare, commit := transactionCompletionTimestampOperation(result.Operation)
+	return resultCode == ResultApplied && (prepare || commit) &&
+		transactionTimestampValid(result.Timestamp) &&
+		(result.Operation != distributedtxn.ReplicatedRetireCoordinator || result.AffectedRowsValid)
 }
 
 func transactionOperationCanRejectPrepare(
@@ -617,6 +653,14 @@ func (m *Machine) appendTransactionCompletion(
 		if control.AffectedRowsValid {
 			result[2] |= transactionCompletionAffectedRows
 			binary.LittleEndian.PutUint64(result[16:24], uint64(control.AffectedRows))
+		}
+	}
+	if exact && resultCode == ResultApplied {
+		prepare, commit := transactionCompletionTimestampOperation(transaction.Operation)
+		if prepare {
+			putTransactionTimestamp(result[24:36], control.PrepareTimestamp)
+		} else if commit {
+			putTransactionTimestamp(result[24:36], control.CommitTimestamp)
 		}
 	}
 	resultDigest := replication.CompletionResultDigest(

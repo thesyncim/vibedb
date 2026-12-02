@@ -67,7 +67,7 @@ func buildPrimaryOpenTestFile(
 		MaxPageSize:   storeio.GlobalTabletCatalogRootBytes,
 		NextLogicalID: tx.NextLogicalID(),
 		MaxKeyBytes:   256, InlineValueBytes: 512, MaxDocumentBytes: 4 << 20,
-		PrimaryRoot: primaryRoot,
+		PrimaryRoot: primaryRoot, DocumentCount: uint64(len(records)),
 	}
 	if err := tx.PublishInline(root, storeio.InlineFreeDelta{}); err != nil {
 		t.Fatal(err)
