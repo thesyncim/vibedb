@@ -112,6 +112,12 @@ idle leader is never deposed by a follower whose election timer kept running.
   - A changed boot incarnation wakes every group with a voter or learner on that
     node. The leader then heartbeats the restarted member and the group
     re-agrees.
+  - A follower woken by any of these node events probes before it can
+    campaign: it sends its leader one plain heartbeat response at once. A live
+    leader that is still quiesced wakes on it and heartbeats before any
+    follower's election timeout, so a false lapse (a sender stalled past the
+    bound) deposes nobody. If the leader is really gone, the probe goes
+    unanswered and the election proceeds within the normal bound.
 - **Lease rule:** a quiesced leader keeps its read-authority round and serves
   lease reads from it while it is valid, without waking. It cannot renew while
   asleep: renewal is read-driven and its request wakes the group
@@ -134,10 +140,6 @@ heartbeat header extension and node-pair ping frames (kind 4).
 ## Limitations
 
 - Torn-slot quarantine requires replica replacement (no automatic local repair).
-- A false liveness lapse can depose a live idle leader. If a leader's node
-  sends nothing for longer than the election bound (a stalled sender) and then
-  recovers, its followers wake while it stays quiesced. They elect a new leader
-  once their check-quorum leases expire.
 - Several process fault and replica-replacement gates are Linux-only (skip on
   Darwin).
 - No mixed-build rolling upgrades yet.

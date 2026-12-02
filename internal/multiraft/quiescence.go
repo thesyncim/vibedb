@@ -161,14 +161,38 @@ func (host *Host) WakeQuiescentGroups(match QuiescentMatch) int {
 		if pub, err := group.runtime.Publication(); err == nil {
 			conf = pub.ConfState
 		}
-		if !match(group.key, group.quiesced.Leader, conf) {
+		agreed := group.quiesced
+		if !match(group.key, agreed.Leader, conf) {
 			continue
 		}
 		host.recordActivity(group)
 		host.wake(group)
+		if agreed.Leader != group.memberID {
+			host.probeLeader(group, agreed)
+		}
 		woken++
 	}
 	return woken
+}
+
+// probeLeader sends the leader a woken follower agreed with one plain
+// empty-context MsgHeartbeatResp. A woken follower probes before it can
+// campaign: if the leader is alive and still quiesced, the unmarked response
+// wakes it and its heartbeats reach every follower before an election
+// timeout, so a false liveness lapse cannot depose it. A leader that is
+// really gone never answers, and the follower's election proceeds within the
+// normal bound. etcd raft steps a heartbeat response idempotently (it marks
+// the peer active and at most resends an append). The probe is best effort:
+// a full outbox drops it, and the follower's pre-vote still wakes the leader.
+func (host *Host) probeLeader(group *groupState, agreed raftmember.QuiescenceMarker) {
+	if !agreed.Valid() {
+		return
+	}
+	term, from, to := agreed.Term, group.memberID, agreed.Leader
+	_ = host.enqueueOutbound(group, raftmember.OutboundMessage{
+		Group: group.key, From: from, To: to,
+		Message: &pb.Message{Type: pb.MsgHeartbeatResp.Enum(), From: &from, To: &to, Term: &term},
+	})
 }
 
 // RequestTickActive offers one logical tick to every active (non-quiescent)

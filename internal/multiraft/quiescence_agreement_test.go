@@ -340,6 +340,26 @@ func TestThreeRealHostsLeaderScopedWakeSelectsOnlyItsGroups(t *testing.T) {
 	if !h.allQuiescent() {
 		t.Fatal("an unrelated node's lapse woke the group")
 	}
+	// A false lapse: the leader is alive and reachable but both followers
+	// wake. Each probes its leader before it can campaign, the leader wakes
+	// and heartbeats, and nobody is deposed.
+	for i := 1; i < 3; i++ {
+		if woken := h.hosts[i].WakeQuiescentGroups(ledBy(status.LeaderID)); woken != 1 {
+			t.Fatalf("host %d woke %d groups for a falsely lapsed leader, want 1", i, woken)
+		}
+	}
+	campaigns := h.campaigns
+	for range 4 * raftmodel.ElectionTick {
+		h.tickAll()
+		h.requireLed(status.Term, status.LeaderID)
+	}
+	if h.campaigns != campaigns {
+		t.Fatalf("false lapse caused %d election messages, want 0", h.campaigns-campaigns)
+	}
+	h.settleQuiescent()
+
+	// The leader really is gone: the woken survivors' probes go unanswered
+	// and they elect within the normal bound.
 	h.isolated[0] = true
 	for i := 1; i < 3; i++ {
 		if woken := h.hosts[i].WakeQuiescentGroups(ledBy(status.LeaderID)); woken != 1 {
