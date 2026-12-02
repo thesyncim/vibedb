@@ -270,9 +270,10 @@ _Evidence:_ [E64](#evidence-64), [E65](#evidence-65), [E66](#evidence-66)
 
 Static and RF3 transaction recovery require an ordered pulse sequence before abort. The durable
 request lifecycle binds one controller epoch and a commit-clock lease to the complete program:
-unrelated writes never end the lease, the holder renews it at half its term, a takeover applies
-only once the commit clock reaches the expiry and bumps the epoch, and every pin-guarded command
-carries the epoch. Pressure evidence uses catalog generations and authority revisions.
+unrelated writes never end the lease, a per-gateway driver renews the lease at half its term for
+as long as the request holds it, whichever wave is in flight, a takeover applies only once the
+commit clock reaches the expiry and bumps the epoch, and every pin-guarded command carries the
+epoch. Pressure evidence uses catalog generations and authority revisions.
 
 _Evidence:_ [E67](#evidence-67), [E68](#evidence-68), [E69](#evidence-69)
 
