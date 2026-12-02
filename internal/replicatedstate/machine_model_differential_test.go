@@ -2,6 +2,7 @@ package replicatedstate
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand"
@@ -12,7 +13,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store"
@@ -26,23 +29,36 @@ import (
 // source. A failure names the seed, the first step whose reads diverged, and
 // the recent step log.
 //
+// Odd seeds run two JSON relations; even seeds run a JSON relation and a
+// unique single-locator global index. Every entry carries a deterministic
+// wall stamp, so commit and closed timestamps are functions of the log.
+//
 // Steps: data commands from several sessions (blind puts and deletes, and the
-// conditional kinds) over overlapping key windows, exact retries, empty
-// entries, session opens, execution-pin acquire and release, all applied
-// through randomly sized ApplyNormalBatch runs and single applies; explicit
-// group checkpoints; close and reopen; a crash image (copy the files, recover
-// the copy, compare at its recovered cut, replay the log suffix, compare);
-// and a crash inside a checkpoint or an apply phase after which the run
-// continues on the recovered copy. Read lanes: point reads, one batch point
-// read, a current data cut, a snapshot, the base relation's local index,
-// execution-pin lookups and the active-pin scan, and the point reads again.
+// conditional kinds; claims, digest replaces and deletes on the global
+// index) over overlapping key windows, exact retries, empty entries, session
+// opens, execution-pin acquire and release, fused single-group transactions
+// (begin-prepare, commit decision at a carried timestamp below or above the
+// prepare, apply-release, abort-release), all applied through randomly sized
+// ApplyNormalBatch runs and single applies; explicit group checkpoints;
+// snapshots and data cuts held open across later steps and compared with the
+// model at their cut; close and reopen; a crash image (copy the files,
+// recover the copy, compare at its recovered cut, replay the log suffix,
+// compare); and a crash inside a checkpoint or an apply phase after which
+// the run continues on the recovered copy.
+//
+// Read lanes: point reads (refused with ErrTransactionIntentActive on a key
+// under a prepared intent), one batch point read and a current data cut
+// (both refused while any intent is live), a snapshot, the base relation's
+// local index, execution-pin lookups and the active-pin scan, and the point
+// reads again. The closed timestamp never passes the commit clock, never
+// regresses along the log, is the same whenever an index is reached again,
+// stays below every live prepare, and lies below the commit timestamp of
+// every transaction that applies later.
 //
 // VIBEDB_MACHINE_MODEL_SEEDS=<n> runs seeds 1..n (default 4; 2 with -short
 // or -race), VIBEDB_MACHINE_MODEL_STEPS=<n> sets the steps per seed (default
-// 120; 60 with -short or -race),
-// VIBEDB_MACHINE_MODEL_SEED=<s> runs only seed s, and
-// VIBEDB_MACHINE_MODEL_HELD_CUTS=1 adds steps that hold snapshots and data
-// cuts open across later steps and compare them with the model at their cut.
+// 120; 60 with -short or -race), and VIBEDB_MACHINE_MODEL_SEED=<s> runs only
+// seed s.
 
 const (
 	machineModelKeys      = 48
@@ -62,6 +78,9 @@ const (
 type machineModelState struct {
 	rows [machineModelRelations]map[string]string
 	pins map[executionpin.PinID]machineModelPinStatus
+	// intents are the base-relation keys a prepared, not yet released
+	// transaction holds.
+	intents map[string]bool
 }
 
 func newMachineModelState() machineModelState {
@@ -70,6 +89,7 @@ func newMachineModelState() machineModelState {
 		state.rows[relation] = make(map[string]string)
 	}
 	state.pins = make(map[executionpin.PinID]machineModelPinStatus)
+	state.intents = make(map[string]bool)
 	return state
 }
 
@@ -79,6 +99,7 @@ func (s machineModelState) clone() machineModelState {
 		out.rows[relation] = maps.Clone(s.rows[relation])
 	}
 	out.pins = maps.Clone(s.pins)
+	out.intents = maps.Clone(s.intents)
 	return out
 }
 
@@ -87,9 +108,18 @@ func (s machineModelState) clone() machineModelState {
 // pre-command row is the row it compares against under any evaluation
 // order. A failed condition rejects the whole command; codes lists the result
 // codes of the failed conditions, one of which the rejection must report.
-func (s machineModelState) apply(batches []replication.RelationMutationBatch) (
+// global says relation 2 is a unique single-locator global index.
+func (s machineModelState) apply(batches []replication.RelationMutationBatch, global bool) (
 	next machineModelState, applied bool, codes []uint32,
 ) {
+	for _, batch := range batches {
+		for _, mutation := range batch.Mutations {
+			if batch.Relation == 1 && s.intents[string(mutation.Key)] {
+				// A prepared transaction's intent refuses the whole command.
+				return s, false, []uint32{ResultIntentBusy}
+			}
+		}
+	}
 	next = s.clone()
 	failed := false
 	for _, batch := range batches {
@@ -121,7 +151,12 @@ func (s machineModelState) apply(batches []replication.RelationMutationBatch) (
 				}
 			case replication.MutationPutAbsentOrEqual:
 				if present && current != value {
-					failed, codes = true, append(codes, ResultIndexConflict)
+					// On a unique global index another row owns the entry.
+					code := ResultIndexConflict
+					if global && batch.Relation == 2 {
+						code = ResultUniqueIndexViolation
+					}
+					failed, codes = true, append(codes, code)
 				} else {
 					rows[key] = value
 				}
@@ -173,6 +208,34 @@ type machineModelExpect struct {
 	applied bool
 	codes   []uint32
 	label   string
+	// supersededAt is a later entry of the same transaction role, after
+	// which the completion lookup answers for that entry instead.
+	supersededAt uint64
+}
+
+type machineModelTxnState uint8
+
+const (
+	machineModelTxnPrepared machineModelTxnState = iota + 1
+	machineModelTxnDecided
+	machineModelTxnReleased
+	machineModelTxnAborted
+)
+
+// machineModelTxn is one fused single-group transaction: this group is its
+// coordinator and its only target.
+type machineModelTxn struct {
+	id    distributedtxn.ID
+	key   string
+	value string
+	state machineModelTxnState
+	// beginIndex is the entry that prepared it; prepare is learned from the
+	// replicated target control once that entry applied.
+	beginIndex uint64
+	prepare    hlc.Timestamp
+	carried    hlc.Timestamp
+	// release is the entry that apply- or abort-released it.
+	release uint64
 }
 
 type machineModelHeld struct {
@@ -187,6 +250,8 @@ type machineModelDriver struct {
 	random  *rand.Rand
 	fixture relationBundleFixture
 	closers []func()
+	// global says relation 2 is a unique global index.
+	global bool
 
 	model    machineModelState
 	history  map[uint64]machineModelState
@@ -197,7 +262,10 @@ type machineModelDriver struct {
 	pins     []*machineModelPin
 	expects  map[uint64]machineModelExpect
 	held     []machineModelHeld
-	heldCuts bool
+	txns     []*machineModelTxn
+	// closures is the closed timestamp the machine published at each
+	// applied index, the first time it was observed there.
+	closures map[uint64]hlc.Timestamp
 
 	step     int
 	trace    []string
@@ -223,7 +291,6 @@ func TestMachineBundleMatchesModelAcrossReadLanesAndRecovery(t *testing.T) {
 		defaultSeeds, defaultSteps = 2, 60
 	}
 	steps := machineModelEnvInt(t, "VIBEDB_MACHINE_MODEL_STEPS", defaultSteps)
-	heldCuts := os.Getenv("VIBEDB_MACHINE_MODEL_HELD_CUTS") != ""
 	var seeds []int64
 	if raw := os.Getenv("VIBEDB_MACHINE_MODEL_SEED"); raw != "" {
 		seed, err := strconv.ParseInt(raw, 10, 64)
@@ -239,7 +306,6 @@ func TestMachineBundleMatchesModelAcrossReadLanesAndRecovery(t *testing.T) {
 	for _, seed := range seeds {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
 			driver := newMachineModelDriver(t, seed)
-			driver.heldCuts = heldCuts
 			defer driver.closeHeld()
 			for driver.step = 0; driver.step < steps; driver.step++ {
 				driver.runStep()
@@ -251,13 +317,38 @@ func TestMachineBundleMatchesModelAcrossReadLanesAndRecovery(t *testing.T) {
 	}
 }
 
+// machineModelBaseWall and machineModelTick stamp every generated entry with
+// a deterministic wall time, so the commit clock, prepare and commit
+// timestamps and the closed timestamp are functions of the log.
+const (
+	machineModelBaseWall = int64(1_900_000_000_000_000_000)
+	machineModelTick     = int64(1_000_000)
+)
+
+// meta is the apply metadata of log entry index. The fixture applied the
+// bootstrap and the first session open, at 1 and 2, unstamped.
+func (d *machineModelDriver) meta(index uint64) raftmodel.ApplyMeta {
+	if index <= 2 {
+		return normalMeta(index)
+	}
+	return wallStampedMeta(index, machineModelBaseWall+int64(index)*machineModelTick)
+}
+
+// newMachineModelDriver runs odd seeds on two JSON relations and even seeds
+// on a JSON relation plus a unique single-locator global index, the shape of
+// newRelationBundleFixture.
 func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
+	global := seed%2 == 0
 	fixture := newMultiJSONRelationBundleFixture(t, true)
+	if global {
+		fixture = newRelationBundleFixture(t, true)
+	}
 	driver := &machineModelDriver{
-		t: t, seed: seed, random: rand.New(rand.NewSource(seed)), fixture: fixture,
+		t: t, seed: seed, random: rand.New(rand.NewSource(seed)), fixture: fixture, global: global,
 		model: newMachineModelState(), history: make(map[uint64]machineModelState),
 		entries: make(map[uint64][]byte), next: 3,
 		expects: make(map[uint64]machineModelExpect), counters: make(map[string]int),
+		closures: make(map[uint64]hlc.Timestamp),
 	}
 	driver.closers = append(driver.closers, driver.closeFixtureFunc(fixture))
 	// The fixture installed the bootstrap at index 1 and opened the stable
@@ -401,6 +492,44 @@ func (d *machineModelDriver) mutations(relation int, rows map[string]string) []r
 	return out
 }
 
+// globalMutations draws one batch for a unique single-locator global index:
+// claims, digest-compared replaces and deletes, each key at most once, with
+// locators from a small set so equal and conflicting claims both occur.
+func (d *machineModelDriver) globalMutations(rows map[string]string) []replication.Mutation {
+	count := 1 + d.random.Intn(4)
+	base := d.random.Intn(machineModelKeys)
+	seen := make(map[string]bool)
+	var out []replication.Mutation
+	for i := 0; i < count; i++ {
+		key := d.key(base + i*5)
+		if seen[string(key)] {
+			continue
+		}
+		seen[string(key)] = true
+		current, present := rows[string(key)]
+		locator := []byte(fmt.Sprintf(`["doc-%d"]`, d.random.Intn(3)))
+		mutation := replication.Mutation{Key: key}
+		switch d.random.Intn(3) {
+		case 0:
+			mutation.Kind, mutation.Value = replication.MutationPutAbsentOrEqual, locator
+		case 1:
+			mutation.Kind, mutation.Value = replication.MutationPutDigestEqual, locator
+		default:
+			mutation.Kind = replication.MutationDeleteDigestEqual
+		}
+		if mutation.Kind != replication.MutationPutAbsentOrEqual {
+			expected := current
+			if !present || d.random.Intn(4) == 0 {
+				expected = `["stale"]`
+			}
+			mutation.ExpectedValueLength = uint64(len(expected))
+			mutation.ExpectedValueDigest = sha256.Sum256([]byte(expected))
+		}
+		out = append(out, mutation)
+	}
+	return out
+}
+
 func (d *machineModelDriver) generateWrites() {
 	count := 1 + d.random.Intn(6)
 	for i := 0; i < count; i++ {
@@ -423,7 +552,12 @@ func (d *machineModelDriver) generateWrites() {
 			if len(batches) != 0 && d.random.Intn(2) == 0 {
 				continue
 			}
-			mutations := d.mutations(relation, d.model.rows[relation-1])
+			var mutations []replication.Mutation
+			if relation == 2 && d.global {
+				mutations = d.globalMutations(d.model.rows[1])
+			} else {
+				mutations = d.mutations(relation, d.model.rows[relation-1])
+			}
 			if len(mutations) == 0 {
 				continue
 			}
@@ -434,7 +568,7 @@ func (d *machineModelDriver) generateWrites() {
 		if len(batches) == 0 {
 			continue
 		}
-		next, applied, codes := d.model.apply(batches)
+		next, applied, codes := d.model.apply(batches, d.global)
 		d.model = next
 		command := d.dataCommand(session, batches)
 		d.append(command, machineModelExpect{command: command, applied: applied, codes: codes,
@@ -519,6 +653,178 @@ func (d *machineModelDriver) generatePin() {
 	d.counters["pin-acquire"]++
 }
 
+// generateTxn advances one fused transaction a step: begin (prepare an
+// intent on a base-relation key), commit decision at a carried timestamp,
+// apply-release, or abort-release of a prepared one.
+func (d *machineModelDriver) generateTxn() {
+	fixture := d.fixture
+	var prepared, decided []*machineModelTxn
+	for _, txn := range d.txns {
+		switch txn.state {
+		case machineModelTxnPrepared:
+			prepared = append(prepared, txn)
+		case machineModelTxnDecided:
+			decided = append(decided, txn)
+		}
+	}
+	roll := d.random.Intn(4)
+	switch {
+	case roll == 0 && len(decided) != 0:
+		txn := decided[d.random.Intn(len(decided))]
+		command := applyReleaseCommand(d.t, fixture, txn.id, d.txnCommit(txn))
+		txn.state = machineModelTxnReleased
+		d.model.rows[0][txn.key] = txn.value
+		delete(d.model.intents, txn.key)
+		txn.release = d.append(command, machineModelExpect{command: command, applied: true,
+			label: fmt.Sprintf("txn %x apply-release %s", txn.id[:2], txn.key)})
+		d.counters["txn-release"]++
+	case roll == 1 && len(prepared) != 0:
+		txn := prepared[d.random.Intn(len(prepared))]
+		command := transactionCompletionCommand(d.t, fixture.binding,
+			fusedTargetControl(d.t, fixture, txn.id, distributedtxn.ReplicatedAbortReleaseTarget, 2, nil), nil)
+		txn.state = machineModelTxnAborted
+		delete(d.model.intents, txn.key)
+		txn.release = d.append(command, machineModelExpect{command: command, applied: true,
+			label: fmt.Sprintf("txn %x abort-release %s", txn.id[:2], txn.key)})
+		d.counters["txn-abort"]++
+	case roll == 2 && len(prepared) != 0:
+		txn := prepared[d.random.Intn(len(prepared))]
+		// The carried timestamp is another participant's prepare: below or
+		// above this group's own.
+		txn.carried = hlc.Timestamp{WallTime: txn.prepare.WallTime - machineModelTick +
+			d.random.Int63n(4*machineModelTick)}
+		command := commitDecisionCommand(d.t, fixture, txn.id, txn.carried)
+		txn.state = machineModelTxnDecided
+		decided := d.append(command, machineModelExpect{command: command, applied: true,
+			label: fmt.Sprintf("txn %x commit %s", txn.id[:2], txn.key)})
+		// The decision is the coordinator role's next command: the begin's
+		// completion is no longer the one a lookup returns.
+		begin := d.expects[txn.beginIndex]
+		begin.supersededAt = decided
+		d.expects[txn.beginIndex] = begin
+		d.counters["txn-decide"]++
+	default:
+		if len(prepared)+len(decided) >= 3 {
+			return
+		}
+		var free []string
+		for index := 0; index < machineModelKeys; index++ {
+			if key := string(d.key(index)); !d.model.intents[key] {
+				free = append(free, key)
+			}
+		}
+		txn := &machineModelTxn{
+			id:    distributedtxn.ID{0x7a, byte(len(d.txns) >> 8), byte(len(d.txns)), byte(d.seed)},
+			key:   free[d.random.Intn(len(free))],
+			value: string(d.document(1)),
+			state: machineModelTxnPrepared,
+		}
+		command := machineModelTxnBegin(d.t, fixture, txn.id, txn.key, txn.value)
+		d.model.intents[txn.key] = true
+		txn.beginIndex = d.append(command, machineModelExpect{command: command, applied: true,
+			label: fmt.Sprintf("txn %x begin %s", txn.id[:2], txn.key)})
+		d.txns = append(d.txns, txn)
+		d.counters["txn-begin"]++
+	}
+}
+
+// txnCommit is the timestamp the decision records: the carried timestamp
+// raised to this group's own prepare.
+func (d *machineModelDriver) txnCommit(txn *machineModelTxn) hlc.Timestamp {
+	if txn.carried.Less(txn.prepare) {
+		return txn.prepare
+	}
+	return txn.carried
+}
+
+// learnTxns records each newly prepared transaction's prepare timestamp
+// and checks each decided one's recorded commit timestamp.
+func (d *machineModelDriver) learnTxns() {
+	for _, txn := range d.txns {
+		if txn.prepare.IsEmpty() && txn.beginIndex <= d.fixture.machine.Applied() {
+			txn.prepare = readTransactionControl(d.t, d.fixture, distributedtxn.ReplicatedRoleTarget, txn.id).PrepareTimestamp
+			if txn.prepare.IsEmpty() {
+				d.fatalf("txn %x prepared without a prepare timestamp", txn.id[:2])
+			}
+		}
+	}
+}
+
+// machineModelTxnBegin is a fused begin-prepare that puts value at key in
+// the base relation.
+func machineModelTxnBegin(t *testing.T, fixture relationBundleFixture, id distributedtxn.ID, key, value string) []byte {
+	t.Helper()
+	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
+		Kind: replication.MutationPut, Key: []byte(key), Value: []byte(value),
+	}}}}
+	digest, err := replication.TransactionMutationDigest(batches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
+		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
+		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+		Targets: []distributedtxn.TransactionTargetRef{{
+			Distribution:         []byte(fixture.binding.Distribution),
+			Shard:                []byte(fixture.binding.Shard),
+			RoutingVersion:       fixture.binding.RoutingVersion,
+			AllocationGeneration: fixture.binding.AllocationGeneration,
+			OwnershipEpoch:       fixture.binding.OwnershipEpoch,
+			AuthorityWitness:     transactionRouteAuthorityWitness(fixture.binding, fixture.machine.manifestDigest),
+			MutationDigest:       digest, State: distributedtxn.TargetStaged,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedBeginPrepareCoordinator,
+		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: payload,
+		Target: distributedtxn.TransactionTargetStage{
+			CoordinatorGroup:            distributedtxn.ID(fixture.binding.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(fixture.binding.ShardIncarnation),
+			CoordinatorAllocation:       fixture.binding.AllocationGeneration,
+			BucketBits:                  8,
+			IntentScopes:                []distributedtxn.IntentScope{{Start: 0, End: 256}},
+			MutationDigest:              digest,
+		},
+	}, batches)
+}
+
+// checkClosure checks the closed timestamp published at applied: it never
+// passes the commit clock, never moves backwards along the log, is the same
+// whenever the same index is reached again, stays below every prepared
+// transaction's prepare timestamp, and lies below the commit timestamp of
+// every transaction that applies later.
+func (d *machineModelDriver) checkClosure(check *machineModelCheck, machine *Machine, applied uint64) {
+	closed, clock := machine.ClosedTimestamp(), machine.CommitClock()
+	if clock.Less(closed) {
+		check.fail("closed timestamp", "%s above the commit clock %s", closed, clock)
+	}
+	if recorded, ok := d.closures[applied]; ok && recorded != closed {
+		check.fail("closed timestamp", "%s at %d, published %s there before", closed, applied, recorded)
+	}
+	d.closures[applied] = closed
+	for index := applied - 1; index > 2; index-- {
+		if earlier, ok := d.closures[index]; ok {
+			if closed.Less(earlier) {
+				check.fail("closed timestamp", "%s at %d regressed below %s at %d", closed, applied, earlier, index)
+			}
+			break
+		}
+	}
+	for _, txn := range d.txns {
+		live := txn.beginIndex <= applied && (txn.release == 0 || txn.release > applied)
+		if live && !txn.prepare.IsEmpty() && !closed.Less(txn.prepare) {
+			check.fail("closed timestamp", "%s at %d not below txn %x prepared at %s", closed, applied, txn.id[:2], txn.prepare)
+		}
+		if txn.release > applied && txn.state == machineModelTxnReleased && !closed.Less(d.txnCommit(txn)) {
+			check.fail("closed timestamp", "%s at %d not below txn %x committing later at %s",
+				closed, applied, txn.id[:2], d.txnCommit(txn))
+		}
+	}
+}
+
 // pendingRange returns the indices appended but not yet applied.
 func (d *machineModelDriver) pendingRange() (uint64, uint64) {
 	return d.fixture.machine.Applied() + 1, d.next
@@ -534,7 +840,7 @@ func (d *machineModelDriver) applyRange(machine *Machine, from, to uint64, mayBa
 		}
 		end := min(to, from+size)
 		if end-from == 1 && (!mayBatch || d.random.Intn(2) == 0) {
-			if _, err := machine.ApplyNormal(normalMeta(from), d.entries[from]); err != nil {
+			if _, err := machine.ApplyNormal(d.meta(from), d.entries[from]); err != nil {
 				return fmt.Errorf("apply %d: %w", from, err)
 			}
 			from++
@@ -542,14 +848,14 @@ func (d *machineModelDriver) applyRange(machine *Machine, from, to uint64, mayBa
 		}
 		var entries []raftmodel.NormalApply
 		for index := from; index < end; index++ {
-			entries = append(entries, raftmodel.NormalApply{Meta: normalMeta(index), Data: d.entries[index]})
+			entries = append(entries, raftmodel.NormalApply{Meta: d.meta(index), Data: d.entries[index]})
 		}
 		applied, _, err := machine.ApplyNormalBatch(entries, normalBatchWitnesses(entries))
 		if err != nil {
 			return fmt.Errorf("batch [%d,%d): %w", from, end, err)
 		}
 		if applied == 0 {
-			if _, err := machine.ApplyNormal(normalMeta(from), d.entries[from]); err != nil {
+			if _, err := machine.ApplyNormal(d.meta(from), d.entries[from]); err != nil {
 				return fmt.Errorf("apply %d after empty batch: %w", from, err)
 			}
 			applied = 1
@@ -570,6 +876,7 @@ func (d *machineModelDriver) applyPending(mayBatch bool) {
 	}
 	d.checkCompletions(d.fixture.machine, from, to)
 	d.learnPins()
+	d.learnTxns()
 }
 
 // checkCompletions proves each newly applied command reports the modelled
@@ -577,7 +884,7 @@ func (d *machineModelDriver) applyPending(mayBatch bool) {
 func (d *machineModelDriver) checkCompletions(machine *Machine, from, to uint64) {
 	for index := from; index < to; index++ {
 		expect, ok := d.expects[index]
-		if !ok {
+		if !ok || expect.supersededAt != 0 && expect.supersededAt < to {
 			continue
 		}
 		lookup, err := machine.LookupCompletion(expect.command)
@@ -623,19 +930,15 @@ func (d *machineModelDriver) learnPins() {
 }
 
 func (d *machineModelDriver) runStep() {
-	roll := d.random.Intn(100)
-	if roll >= 72 && roll < 80 && !d.heldCuts {
-		// Held cuts are opt-in: with an older cut held open, opening and
-		// closing a fresh cut makes the live point read of a rewritten and
-		// deleted row return it again. The draw becomes a write step, so the
-		// rest of the seed's schedule is unchanged.
-		roll = 0
-	}
-	switch {
-	case roll < 55:
+	switch roll := d.random.Intn(100); {
+	case roll < 45:
 		d.generateWrites()
 		from, to := d.pendingRange()
 		d.note("writes [%d,%d)", from, to)
+		d.applyPending(true)
+	case roll < 55:
+		d.generateTxn()
+		d.note("transaction step at %d", d.next-1)
 		d.applyPending(true)
 	case roll < 58:
 		d.openSession(commandValue(d.fixture.binding, 1), byte(102+len(d.sessions)))
@@ -678,7 +981,8 @@ func (d *machineModelDriver) toggleHeld() {
 	}
 	applied := d.fixture.machine.Applied()
 	held := machineModelHeld{applied: applied}
-	if d.random.Intn(2) == 0 {
+	// A data cut is refused while an intent is live; hold a snapshot then.
+	if d.random.Intn(2) == 0 || len(d.model.intents) != 0 {
 		snapshot, err := d.fixture.machine.Snapshot()
 		if err != nil {
 			d.fatalf("hold snapshot: %v", err)
@@ -823,6 +1127,7 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 	d.t.Helper()
 	var check machineModelCheck
 	machine := fixture.machine
+	d.checkClosure(&check, machine, applied)
 	targets := [machineModelRelations]CollectionTarget{fixture.base, fixture.global}
 	// Lane: single point reads of every key, present or not.
 	var reads []PointRead
@@ -833,12 +1138,20 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 			key := d.key(index)
 			result, err := machine.PointReadInto(replication.RelationID(relation), key, applied, maximum, nil)
 			wantValue, present := want.rows[relation-1][string(key)]
+			reads = append(reads, PointRead{Relation: replication.RelationID(relation), Key: key})
+			if relation == 1 && want.intents[string(key)] {
+				// A prepared intent refuses the read rather than answer it.
+				if !errors.Is(err, ErrTransactionIntentActive) {
+					check.fail(lane, "%s under an intent = %.24q,%v err=%v; want ErrTransactionIntentActive",
+						key, result.Value, result.Found, err)
+				}
+				continue
+			}
 			if err != nil || result.Found != present || string(result.Value) != wantValue ||
 				result.Fence.Applied != applied {
 				check.fail(lane, "%s = %.24q,%v fence=%d err=%v; model %.24q,%v",
 					key, result.Value, result.Found, result.Fence.Applied, err, wantValue, present)
 			}
-			reads = append(reads, PointRead{Relation: replication.RelationID(relation), Key: key})
 		}
 	}
 	// Lane: one batch point read of every key of both relations.
@@ -849,6 +1162,11 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 	batch, err := machine.PointReadBatchInto(packed, applied, 1<<20, nil)
 	value, openErr := OpenPointReadBatchValue(batch.Data)
 	switch {
+	case len(want.intents) != 0:
+		// Every key is in the batch, so an intent on any refuses it.
+		if !errors.Is(err, ErrTransactionIntentActive) {
+			check.fail("batch point read", "with %d intents err=%v; want ErrTransactionIntentActive", len(want.intents), err)
+		}
 	case err != nil || batch.Fence.Applied != applied:
 		check.fail("batch point read", "fence=%d err=%v", batch.Fence.Applied, err)
 	case openErr != nil || value.Count() != len(reads):
@@ -865,7 +1183,15 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 	}
 	// Lane: a current data cut scan.
 	var cut DataReadCut
-	if err := machine.DataReadCutInto(nil, applied, &cut); err != nil {
+	if err := machine.DataReadCutInto(nil, applied, &cut); len(want.intents) != 0 {
+		// A data cut is refused at group granularity while any intent is live.
+		if !errors.Is(err, ErrTransactionIntentActive) {
+			check.fail("current data cut", "with %d intents err=%v; want ErrTransactionIntentActive", len(want.intents), err)
+		}
+		if err == nil {
+			_ = cut.Close()
+		}
+	} else if err != nil {
 		check.fail("current data cut", "open: %v", err)
 	} else {
 		for relation := 1; relation <= machineModelRelations; relation++ {
@@ -1181,5 +1507,6 @@ func (d *machineModelDriver) crashAndContinue(floor uint64, label string) {
 	}
 	d.adopt(recovered, floor, label)
 	d.learnPins()
+	d.learnTxns()
 	d.counters["crash-continue"]++
 }
