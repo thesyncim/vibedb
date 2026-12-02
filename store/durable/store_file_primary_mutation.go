@@ -2046,8 +2046,18 @@ const (
 func (c *Collection) materializePrimaryParentsLocked(
 	reason primaryMaterializationReason,
 ) (err error) {
-	if err := c.checkpointGroupPhysicalFence(); err != nil {
-		return err
+	// A snapshot materialization is device-silent: the manual-checkpoint
+	// committer performs no device operation at publication, the fold keeps the
+	// visible generation, and extent reuse stays behind effectiveRecoveryFloor.
+	// It therefore cannot persist a checkpoint group's uncertified suffix and
+	// needs no group fence. Every transition that can reach the device
+	// (committer flush, member checkpoint, dirty or retirement pressure, the
+	// buffered-journal carry) keeps checkpointGroupPhysicalFence, so a fold that
+	// escalates still surfaces ErrCheckpointGroupPressure to the group owner.
+	if reason != primaryMaterializationSnapshot {
+		if err := c.checkpointGroupPhysicalFence(); err != nil {
+			return err
+		}
 	}
 	c.primaryUnderfilledCount = 0
 	overlayPending := c.primaryUnifiedOverlay.hasPending()

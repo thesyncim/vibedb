@@ -2,7 +2,6 @@ package durable
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -55,27 +54,15 @@ func (c *Collection) RangeRawCurrentBuffer(
 	}
 	if !rooted {
 		// A structural deferred lane has a router newer than its sealed root.
-		// Preserve the mature Snapshot materialization path for this rare case;
-		// the common inline overlay lane never reaches it.
-		snapshot, snapshotErr := c.Snapshot()
-		if errors.Is(snapshotErr, ErrCheckpointGroupPressure) {
-			if group := c.checkpointGroup.Load(); group != nil {
-				// A structural scan needs a rooted graph. Only the common
-				// group owner may certify its deferred multi-collection cut,
-				// exactly as for SnapshotCollections.
-				if err := group.Checkpoint(); err != nil {
-					return scratch, errors.Join(snapshotErr, err)
-				}
-				snapshot, snapshotErr = c.Snapshot()
-			}
+		// Fold it device-silently under the exclusive writer and pin the rooted
+		// cut in the same critical section. The fold performs no device
+		// operation and needs no checkpoint group certification; only bounded
+		// committer, dirty, or retirement pressure can escalate it into a
+		// physical checkpoint, which the inner fence still routes to the group.
+		view, pin, err = c.capturePrimaryCurrentScanMaterialized(&captured)
+		if err != nil {
+			return scratch, err
 		}
-		if snapshotErr != nil {
-			return scratch, snapshotErr
-		}
-		defer snapshot.Close()
-		// The current-scan entry above owns the one observable scan count. Calling
-		// the public Snapshot wrapper here would double-count this rare fallback.
-		return snapshot.rangeRawBuffer(scratch, fn)
 	}
 	defer pin.release()
 	return c.rangeRawCurrentAt(view, &captured, scratch, fn)
@@ -162,6 +149,45 @@ func (c *Collection) capturePrimaryCurrentScan(
 	if len(c.primaryPendingParents) != 0 {
 		return fileLogicalView{}, primaryCurrentScanPin{}, false, nil
 	}
+	return c.capturePrimaryCurrentScanWriterHeld(captured)
+}
+
+// capturePrimaryCurrentScanMaterialized is the unrooted current-scan entry.
+// It takes the writer exclusively, folds any pending parents into a rooted
+// in-memory generation, and pins that generation before releasing the writer,
+// so no publication can interleave between the fold and the captured cut.
+func (c *Collection) capturePrimaryCurrentScanMaterialized(
+	captured *primaryCurrentScanOverlayCapture,
+) (fileLogicalView, primaryCurrentScanPin, error) {
+	if concurrentPrimaryExclusiveWaitHook != nil {
+		concurrentPrimaryExclusiveWaitHook("current-scan")
+	}
+	c.writer.Lock()
+	defer c.writer.Unlock()
+	if c.closed {
+		return fileLogicalView{}, primaryCurrentScanPin{}, ErrClosed
+	}
+	if len(c.primaryPendingParents) != 0 ||
+		c.primaryUnifiedOverlay.hasPending() {
+		if err := c.materializePrimaryParentsLocked(
+			primaryMaterializationSnapshot,
+		); err != nil {
+			return fileLogicalView{}, primaryCurrentScanPin{}, err
+		}
+	}
+	if len(c.primaryPendingParents) != 0 {
+		return fileLogicalView{}, primaryCurrentScanPin{}, storeio.ErrGenerationOrder
+	}
+	view, pin, _, err := c.capturePrimaryCurrentScanWriterHeld(captured)
+	return view, pin, err
+}
+
+// capturePrimaryCurrentScanWriterHeld pins the current rooted generation and
+// copies the overlay directory. The caller holds writer (shared or exclusive)
+// and has proved the lane has no pending parents.
+func (c *Collection) capturePrimaryCurrentScanWriterHeld(
+	captured *primaryCurrentScanOverlayCapture,
+) (fileLogicalView, primaryCurrentScanPin, bool, error) {
 	if view, epoch, ok := c.enterReadEpoch(); ok {
 		state := view.state
 		if state.root.PrimaryRoot == (storeio.PageRef{}) {
