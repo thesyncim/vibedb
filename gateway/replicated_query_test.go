@@ -17,18 +17,20 @@ import (
 )
 
 type sqlRF3TestTransport struct {
-	mu              sync.Mutex
-	routes          map[raftmember.GroupKey]ReplicatedRoute
-	queries         int
-	probes          int
-	noStateOnce     bool
-	fail            bool
-	sqlError        bool
-	sqlErrorMessage string
-	nullResult      bool
-	started         chan struct{}
-	lastParams      []shardservice.Param
-	lastTypes       []sqldriver.ParamType
+	mu          sync.Mutex
+	routes      map[raftmember.GroupKey]ReplicatedRoute
+	queries     int
+	probes      int
+	noStateOnce bool
+	// admissionRefusals answers that many reads with a full read admission.
+	admissionRefusals int
+	fail              bool
+	sqlError          bool
+	sqlErrorMessage   string
+	nullResult        bool
+	started           chan struct{}
+	lastParams        []shardservice.Param
+	lastTypes         []sqldriver.ParamType
 }
 
 func (c *sqlRF3TestTransport) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint, req *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
@@ -60,6 +62,10 @@ func (c *sqlRF3TestTransport) DoReplicated(ctx context.Context, endpoint Replica
 	if c.noStateOnce {
 		c.noStateOnce = false
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalUnavailable}, nil
+	}
+	if c.admissionRefusals > 0 {
+		c.admissionRefusals--
+		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, Refusal: shardservice.ReplicatedRefusalAdmissionBound, HasState: true, State: state}, nil
 	}
 	c.lastParams = append(c.lastParams[:0], inner.Params...)
 	c.lastTypes = append(c.lastTypes[:0], inner.ParamTypes...)

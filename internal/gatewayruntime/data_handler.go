@@ -107,7 +107,7 @@ func nativeDataResponseForError(err error) nativeDataWireResponse {
 			return nativeDataError(nativeDataResponseConflict, true)
 		case shardservice.ReplicatedRefusalStaleFence:
 			return nativeDataError(nativeDataResponseStaleCatalog, true)
-		case shardservice.ReplicatedRefusalAdmissionBound:
+		case shardservice.ReplicatedRefusalAdmissionBound, shardservice.ReplicatedRefusalFrameBudget:
 			return nativeDataError(nativeDataResponseOverloaded, true)
 		case shardservice.ReplicatedRefusalReadBufferBound:
 			return nativeDataError(nativeDataResponseUnavailable, false)

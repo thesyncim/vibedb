@@ -520,8 +520,12 @@ type ReadSource interface {
 // BatchReadSource is the optional packed multi-relation extension. Keeping it
 // separate preserves narrow test and recovery sources while shipped replicated
 // machines expose one coherent all-relation cut.
+// The admission is offered every value's exact length before it is copied
+// and sees the result buffer before each point.
 type BatchReadSource interface {
-	PointReadBatchInto([]byte, uint64, int, []byte) (replicatedstate.PointReadBatchResult, error)
+	PointReadBatchAdmittedInto(
+		[]byte, uint64, int, []byte, replicatedstate.PointReadBatchAdmission,
+	) (replicatedstate.PointReadBatchResult, error)
 }
 
 // SnapshotCutSource is the narrow target-free source used by live backup.
@@ -4620,17 +4624,24 @@ func (owner *Owner) ReadPointBatch(
 		request.MaxResultBytes > replicatedstate.MaxPointReadBatchBytes {
 		return PointReadBatchResult{}, nil, ErrInvalidOwner
 	}
-	responseCharge, ok := pointReadResponseCharge(request.MaxResultBytes)
-	if !ok {
+	header, ok := pointReadBatchHeaderBytes(packed.Count())
+	if !ok || header > request.MaxResultBytes {
 		return PointReadBatchResult{}, nil, ErrInvalidOwner
 	}
-	if err := owner.reservePendingRead(responseCharge); err != nil {
+	// Phase one: the fixed frame and inline decode scratch, the fixed result
+	// header in the result buffer and its frame copy, and allocator rounding.
+	// Values are charged by their exact length once each is located.
+	lease := &pointReadBatchLease{owner: owner, header: header}
+	lease.base = pointReadAdmissionBytes + 2*int64(header) + pointReadAllocatorSlopBytes
+	if err := owner.reservePendingRead(lease.base); err != nil {
 		return PointReadBatchResult{}, nil, err
 	}
-	releaseReservation := true
+	lease.bytes = lease.base
+	lease.reset()
+	handedOff := false
 	defer func() {
-		if releaseReservation {
-			owner.releasePendingRead(responseCharge)
+		if !handedOff {
+			lease.Release()
 		}
 	}()
 	owned := append([]byte(nil), request.Packed...)
@@ -4645,9 +4656,11 @@ func (owner *Owner) ReadPointBatch(
 			generation.release()
 			return PointReadBatchResult{}, nil, ErrInvalidOwner
 		}
-		value, readErr := source.PointReadBatchInto(
-			owned, reply.read.minimumApplied, request.MaxResultBytes, nil,
+		lease.reset()
+		value, readErr := source.PointReadBatchAdmittedInto(
+			owned, reply.read.minimumApplied, request.MaxResultBytes, nil, lease,
 		)
+		readErr = pointReadAdmissionError(readErr)
 		fenceOK := readErr == nil && pointReadFenceMatches(value.Fence, request.Fence) &&
 			value.Fence.Applied >= reply.read.minimumApplied && len(value.Data) <= request.MaxResultBytes
 		if fenceOK {
@@ -4686,11 +4699,85 @@ func (owner *Owner) ReadPointBatch(
 			owner.recordAuthorityHit(request.Fence.Group)
 		}
 		generation.release()
-		releaseReservation = false
+		handedOff = true
 		return PointReadBatchResult{Applied: value.Fence.Applied, Data: value.Data,
-			State: reply.read.state}, &pointReadLease{owner: owner, bytes: responseCharge}, nil
+			State: reply.read.state}, lease, nil
 	}
 	return PointReadBatchResult{}, nil, ErrServingFence
+}
+
+// pointReadBatchHeaderBytes is the fixed result header of a batch of count
+// points: the count, the found bitmap, and one length per point.
+func pointReadBatchHeaderBytes(count int) (int, bool) {
+	if count <= 0 || uint64(count) > uint64(^uint32(0)) {
+		return 0, false
+	}
+	header := uint64(4) + (uint64(count)+7)/8 + uint64(count)*4
+	return int(header), header <= replicatedstate.MaxPointReadBatchBytes
+}
+
+// pointReadBatchLease owns a batch read's pending-read item and every byte
+// reserved for it. The source announces the result buffer before each point
+// and offers each value's exact length before copying it. A value is charged
+// once for its frame copy, and the buffer is charged for any growth that
+// value can force: at most twice the larger of the old capacity and the new
+// length, plus allocator rounding. Charged capacity only rises, so the
+// charge stays at the largest buffer the batch can have held.
+type pointReadBatchLease struct {
+	owner           *Owner
+	header          int
+	base            int64
+	bytes           int64
+	length          int
+	capacity        int
+	chargedCapacity int64
+	released        atomic.Bool
+}
+
+func (lease *pointReadBatchLease) Release() {
+	if lease != nil && lease.owner != nil && lease.released.CompareAndSwap(false, true) {
+		lease.owner.releasePendingRead(lease.bytes)
+	}
+}
+
+// reset returns every value charge of a discarded attempt, keeping phase one.
+func (lease *pointReadBatchLease) reset() {
+	if extra := lease.bytes - lease.base; extra != 0 {
+		lease.owner.pendingReadBytes.Add(-extra)
+		lease.bytes = lease.base
+	}
+	lease.length, lease.capacity = 0, 0
+	lease.chargedCapacity = int64(lease.header)
+}
+
+// BatchBuffer implements replicatedstate.PointReadBatchAdmission.
+func (lease *pointReadBatchLease) BatchBuffer(length, capacity int) {
+	lease.length, lease.capacity = length, capacity
+}
+
+// AdmitRead implements replicatedstate.PointReadAdmission for one point.
+func (lease *pointReadBatchLease) AdmitRead(valueBytes int) bool {
+	if valueBytes < 0 || valueBytes > replication.MaxMutationValueBytes {
+		return false
+	}
+	charge := int64(valueBytes)
+	capacity := lease.chargedCapacity
+	if need := int64(lease.length) + int64(valueBytes); need > int64(lease.capacity) {
+		grown := 2*max(int64(lease.capacity), need) + pointReadAllocatorSlopBytes/2
+		if grown > capacity {
+			charge += grown - capacity
+			capacity = grown
+		}
+	}
+	if charge == 0 {
+		return true
+	}
+	if !lease.owner.reservePendingReadBytes(charge) {
+		return false
+	}
+	lease.bytes += charge
+	lease.chargedCapacity = capacity
+	return true
 }
 
 // ReadTransaction serves one bounded transaction-control recovery read after

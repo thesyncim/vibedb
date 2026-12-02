@@ -605,7 +605,10 @@ type decodedMuxRequest struct {
 	routeHandle    uint32 // nonzero for compact request
 	registerHandle uint32 // nonzero for full request asking to register
 	unknownHandle  bool   // true when compact request referenced unknown handle
-	request        *ReplicatedRequest
+	// frameBudget is true when the frame budget could not hold the body: it
+	// was discarded unparsed and streamID must get ReplicatedRefusalFrameBudget.
+	frameBudget bool
+	request     *ReplicatedRequest
 }
 
 // decodeReplicatedMuxRequestInto reads and decodes one multiplexed request
@@ -656,7 +659,23 @@ func decodeReplicatedMuxRequestIntoReuse(
 	}
 	charged = int64(size)
 	if budget != nil && !budget.reserve(charged) {
-		return decodedMuxRequest{}, nil, false, 0, errFrameBudget
+		// Read only the version and stream ID, discard the rest unparsed, and
+		// let the caller answer that stream with a typed refusal: the
+		// connection stays in sync and usable.
+		if _, err := io.ReadFull(r, header[:]); err != nil {
+			return decodedMuxRequest{}, nil, false, 0, err
+		}
+		if _, err := io.CopyN(io.Discard, r, int64(size-len(header))); err != nil {
+			return decodedMuxRequest{}, nil, false, 0, err
+		}
+		if header[0] != replicatedWireVersion {
+			return decodedMuxRequest{}, nil, false, 0, errBadVersion
+		}
+		streamID := binary.BigEndian.Uint32(header[1:])
+		if streamID == 0 {
+			return decodedMuxRequest{}, nil, false, 0, ErrReplicatedWire
+		}
+		return decodedMuxRequest{streamID: streamID, frameBudget: true}, nil, false, 0, nil
 	}
 	body, fromScratch = allocReplicatedReadBody(scratch, size, reuseReadBuf)
 	if _, err := io.ReadFull(r, body); err != nil {

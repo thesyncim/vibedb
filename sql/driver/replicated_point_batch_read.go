@@ -8,6 +8,15 @@ import "github.com/thesyncim/vibedb/internal/replicatedstate"
 func (a *ReplicatedApply) PointReadBatchInto(
 	packed []byte, minimumApplied uint64, maxResultBytes int, dst []byte,
 ) (replicatedstate.PointReadBatchResult, error) {
+	return a.PointReadBatchAdmittedInto(packed, minimumApplied, maxResultBytes, dst, nil)
+}
+
+// PointReadBatchAdmittedInto is PointReadBatchInto with the machine's exact
+// response admission; see replicatedstate.Machine.PointReadBatchAdmittedInto.
+func (a *ReplicatedApply) PointReadBatchAdmittedInto(
+	packed []byte, minimumApplied uint64, maxResultBytes int, dst []byte,
+	admission replicatedstate.PointReadBatchAdmission,
+) (replicatedstate.PointReadBatchResult, error) {
 	if a == nil || a.database == nil {
 		return replicatedstate.PointReadBatchResult{}, ErrReplicatedApplyClosed
 	}
@@ -19,5 +28,5 @@ func (a *ReplicatedApply) PointReadBatchInto(
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return replicatedstate.PointReadBatchResult{}, err
 	}
-	return a.machine.PointReadBatchInto(packed, minimumApplied, maxResultBytes, dst)
+	return a.machine.PointReadBatchAdmittedInto(packed, minimumApplied, maxResultBytes, dst, admission)
 }

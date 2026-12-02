@@ -98,6 +98,18 @@ var errFrameTooLarge = errors.New("shardservice: frame body is larger than this 
 // length header was validated but before a body allocation was made.
 var errFrameBudget = errors.New("shardservice: in-flight frame byte budget is full")
 
+// discardRefusedFrameBody reads and drops the n remaining bytes of a request
+// body the frame budget refused, so the connection stays in sync for the
+// typed ReplicatedRefusalFrameBudget answer. io.Discard reads through a
+// pooled buffer: nothing of the body is retained. It returns errFrameBudget,
+// or the read error that broke the connection.
+func discardRefusedFrameBody(r io.Reader, n int64) error {
+	if _, err := io.CopyN(io.Discard, r, n); err != nil {
+		return err
+	}
+	return errFrameBudget
+}
+
 // errBadTag reports a frame whose tag is not the one expected for its direction.
 var errBadTag = errors.New("shardservice: frame has an unexpected tag byte")
 

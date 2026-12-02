@@ -1248,6 +1248,20 @@ func (*ReplicatedReadOverloadError) SQLState() string { return "53200" }
 
 func (e *ReplicatedReadOverloadError) Unwrap() error { return &e.refusal }
 
+// ErrReplicatedFrameBudget is what a ReplicatedRefusalFrameBudget refusal
+// unwraps to: the shard's in-flight frame budget could not hold the request,
+// which it discarded unparsed. Nothing was admitted, so the request can be
+// sent again; it carries SQLSTATE 53200 like the other node-resource refusals.
+var ErrReplicatedFrameBudget error = replicatedFrameBudgetError{}
+
+type replicatedFrameBudgetError struct{}
+
+func (replicatedFrameBudgetError) Error() string {
+	return "shard in-flight frame budget is full; retry the request"
+}
+
+func (replicatedFrameBudgetError) SQLState() string { return "53200" }
+
 func isReplicatedReadOverload(err error) bool {
 	var overload *ReplicatedReadOverloadError
 	return errors.As(err, &overload)
@@ -1323,6 +1337,9 @@ func (e *ReplicatedRefusalError) Unwrap() error {
 	}
 	if e.Code == shardservice.ReplicatedRefusalDiskPressure {
 		return resourceguard.ErrDiskWatermarkExceeded
+	}
+	if e.Code == shardservice.ReplicatedRefusalFrameBudget {
+		return ErrReplicatedFrameBudget
 	}
 	return ErrReplicatedLeader
 }
