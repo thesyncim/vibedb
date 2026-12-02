@@ -563,11 +563,11 @@ const (
 // One worker and one persistent authenticated stream belong to each peer, so a
 // stalled peer cannot block another peer's queue or writer.
 type OrdinaryTransport struct {
-	registry      *StaticRegistry
-	dialer        OrdinaryDialer
-	queueLimits   QueueLimits
-	coalesce      CoalesceLimits
-	wait          DelayWaitFunc
+	registry         *StaticRegistry
+	dialer           OrdinaryDialer
+	queueLimits      QueueLimits
+	coalesce         CoalesceLimits
+	wait             DelayWaitFunc
 	backoff          ReconnectBackoff
 	maxBackoff       time.Duration
 	writeDeadline    DeadlineFunc

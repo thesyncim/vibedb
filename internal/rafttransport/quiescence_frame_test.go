@@ -20,7 +20,7 @@ func quiescenceTestHeartbeat(messageType pb.MessageType, from, to uint64) *pb.Me
 func markerPtr(marker raftmember.QuiescenceMarker) *raftmember.QuiescenceMarker { return &marker }
 
 func quiescenceTestMarker(leader uint64) raftmember.QuiescenceMarker {
-	return raftmember.QuiescenceMarker{Term: 5, Commit: 7, Leader: leader, Incarnation: 0x1122334455667788}
+	return raftmember.QuiescenceMarker{Term: 5, Commit: 7, Leader: leader, Incarnation: 0x1122334455667788, Epoch: 3}
 }
 
 func TestQuiescenceMarkerFrameRoundTrip(t *testing.T) {
@@ -72,6 +72,8 @@ func TestQuiescenceMarkerFrameRejectsMismatches(t *testing.T) {
 	wrongTerm.Term = 6
 	zeroIncarnation := quiescenceTestMarker(from)
 	zeroIncarnation.Incarnation = 0
+	zeroEpoch := quiescenceTestMarker(from)
+	zeroEpoch.Epoch = 0
 	for _, test := range []struct {
 		name    string
 		message *pb.Message
@@ -83,6 +85,7 @@ func TestQuiescenceMarkerFrameRejectsMismatches(t *testing.T) {
 		{"echo to non-leader", quiescenceTestHeartbeat(pb.MsgHeartbeatResp, from, to), quiescenceTestMarker(from)},
 		{"term differs", quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), wrongTerm},
 		{"zero incarnation", quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), zeroIncarnation},
+		{"zero epoch", quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), zeroEpoch},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
@@ -111,6 +114,7 @@ func TestQuiescenceMarkerFrameRejectsMismatches(t *testing.T) {
 		})
 	}
 	damage("zero leader", func(frame []byte) { binary.BigEndian.PutUint64(frame[116:124], 0) })
+	damage("zero epoch", func(frame []byte) { binary.BigEndian.PutUint64(frame[132:140], 0) })
 	damage("leader differs from sender", func(frame []byte) { binary.BigEndian.PutUint64(frame[116:124], to) })
 	damage("term differs", func(frame []byte) { binary.BigEndian.PutUint64(frame[100:108], 6) })
 	damage("unknown flag", func(frame []byte) { frame[7] = 2 })

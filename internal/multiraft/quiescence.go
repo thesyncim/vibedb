@@ -311,10 +311,12 @@ func (host *Host) quiescenceKeepalive(
 		return marker.Present() && marker == group.agreement.agreed && message.GetTerm() == marker.Term
 	}
 	if message.GetType() == pb.MsgHeartbeatResp && !marker.Present() {
-		// A voter that answers without the echo no longer holds the offer;
-		// an earlier echo from it does not count.
-		if index := slices.Index(group.agreement.acked, message.GetFrom()); index >= 0 {
-			group.agreement.acked = slices.Delete(group.agreement.acked, index, index+1)
+		// A voter that answers without the echo no longer holds the offer.
+		// The offer is withdrawn, so the next one takes a new epoch and a
+		// duplicate of the voter's earlier echo cannot count again.
+		if slices.Contains(group.agreement.acked, message.GetFrom()) {
+			group.agreement.offer = raftmember.QuiescenceMarker{}
+			group.agreement.acked = group.agreement.acked[:0]
 		}
 	}
 	if message.GetType() == pb.MsgHeartbeatResp && marker.Present() {
@@ -479,7 +481,8 @@ func (host *Host) noteIdleTick(group *groupState) {
 // maybeEnterIdleQuiescence runs when a group has no runnable input. Only a
 // leader starts an agreement: once it has been idle for the threshold with
 // every peer caught up, it offers the exact marker (term, commit, itself, its
-// boot incarnation) beside its heartbeats and keeps ticking. It stops ticking
+// boot incarnation, a new offer epoch) beside its heartbeats and keeps
+// ticking. It stops ticking
 // only after every other voter has echoed that same marker; any change of the
 // tuple or any activity withdraws the offer and discards the echoes. A
 // follower never quiesces on its own; it agrees in agreeQuiescence.
@@ -537,9 +540,13 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 	}
 	offer := raftmember.QuiescenceMarker{
 		Term: status.Term, Commit: status.Commit, Leader: status.MemberID,
-		Incarnation: host.incarnation,
+		Incarnation: host.incarnation, Epoch: group.agreement.offer.Epoch,
 	}
-	if group.agreement.offer != offer {
+	if group.agreement.offer != offer || !offer.Valid() {
+		// A new offer, including one repeating an earlier tuple after a wake,
+		// takes a new epoch, so an echo from an earlier round never counts.
+		group.agreement.epoch++
+		offer.Epoch = group.agreement.epoch
 		group.agreement.offer = offer
 		group.agreement.acked = group.agreement.acked[:0]
 	}

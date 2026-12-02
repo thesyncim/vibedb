@@ -36,7 +36,7 @@ const (
 	FrameHeaderBytes          = 100
 	AuthorityFrameHeaderBytes = FrameHeaderBytes + 40
 	// QuiescenceFrameHeaderBytes is an ordinary frame header extended by one
-	// quiescence marker (term, commit, leader, boot incarnation). The
+	// quiescence marker (term, commit, leader, boot incarnation, offer epoch). The
 	// extension is present exactly when frameFlagQuiescence is set.
 	QuiescenceFrameHeaderBytes = FrameHeaderBytes + raftmember.QuiescenceMarkerBytes
 	// PingPayloadBytes is the node-pair ping payload: the sender's boot
@@ -354,6 +354,7 @@ func putQuiescenceMarker(dst []byte, marker raftmember.QuiescenceMarker) {
 	binary.BigEndian.PutUint64(dst[8:16], marker.Commit)
 	binary.BigEndian.PutUint64(dst[16:24], marker.Leader)
 	binary.BigEndian.PutUint64(dst[24:32], marker.Incarnation)
+	binary.BigEndian.PutUint64(dst[32:40], marker.Epoch)
 }
 
 func openQuiescenceMarker(src []byte) raftmember.QuiescenceMarker {
@@ -362,6 +363,7 @@ func openQuiescenceMarker(src []byte) raftmember.QuiescenceMarker {
 		Commit:      binary.BigEndian.Uint64(src[8:16]),
 		Leader:      binary.BigEndian.Uint64(src[16:24]),
 		Incarnation: binary.BigEndian.Uint64(src[24:32]),
+		Epoch:       binary.BigEndian.Uint64(src[32:40]),
 	}
 }
 

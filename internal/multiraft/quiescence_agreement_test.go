@@ -107,7 +107,7 @@ func (h *realQuiescenceHarness) requireLed(term, leader uint64) {
 
 // TestThreeRealHostsAgreementBindsExactTuple checks that every member of a
 // quiesced group holds the same marker, naming the leader's term, commit,
-// member and boot incarnation.
+// member, boot incarnation and the epoch of the offer every voter echoed.
 func TestThreeRealHostsAgreementBindsExactTuple(t *testing.T) {
 	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
 	h.settleQuiescent()
@@ -115,9 +115,16 @@ func TestThreeRealHostsAgreementBindsExactTuple(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	leader, err := h.hosts[0].lookup(h.group)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := raftmember.QuiescenceMarker{
 		Term: st.Term, Commit: st.Commit, Leader: st.MemberID,
-		Incarnation: h.hosts[0].BootIncarnation(),
+		Incarnation: h.hosts[0].BootIncarnation(), Epoch: leader.agreement.epoch,
+	}
+	if want.Epoch == 0 {
+		t.Fatal("agreed offer has no epoch")
 	}
 	for i := range h.hosts {
 		if got := h.agreedMarker(i); got != want {

@@ -524,6 +524,9 @@ type groupState struct {
 // offered is the latest marker a follower received beside a heartbeat, in
 // queue order: an unmarked heartbeat queued after it clears it.
 type quiescenceAgreement struct {
+	// epoch is the last offer epoch this leader issued for the group. It only
+	// grows, so every new offer is distinct from every earlier one.
+	epoch   uint64
 	offer   raftmember.QuiescenceMarker
 	acked   []uint64
 	agreed  raftmember.QuiescenceMarker

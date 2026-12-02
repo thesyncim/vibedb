@@ -84,8 +84,12 @@ An idle group stops ticking and sends nothing, but only by agreement, so an
 idle leader is never deposed by a follower whose election timer kept running.
 
 - **Agreement:** once a leader has been idle for 20 ticks with every peer caught
-  up, it offers a marker (term, commit, leader member, leader boot incarnation)
-  beside its empty-context heartbeats. It keeps ticking. A follower whose term,
+  up, it offers a marker (term, commit, leader member, leader boot incarnation,
+  offer epoch) beside its empty-context heartbeats. It keeps ticking. Every new
+  offer takes a new epoch, including one that repeats an earlier tuple after a
+  wake, and so does the next offer after a voter that had echoed answers
+  without the echo. An echo from an earlier round therefore never completes a
+  later one. A follower whose term,
   leader, commit and applied index match the marker exactly, with nothing
   pending, stops ticking and echoes the marker beside its heartbeat response.
   The leader stops only after every other voter has echoed the marker it

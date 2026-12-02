@@ -51,7 +51,7 @@ func TestHostWokenNonMemberDoesNotProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agreed := raftmember.QuiescenceMarker{Term: 2, Commit: 7, Leader: 1, Incarnation: 5}
+	agreed := raftmember.QuiescenceMarker{Term: 2, Commit: 7, Leader: 1, Incarnation: 5, Epoch: 1}
 	host.probeLeader(group, agreed)
 	if _, ok := host.PopOutbound(); ok {
 		t.Fatal("a member outside the applied configuration probed its old leader")
