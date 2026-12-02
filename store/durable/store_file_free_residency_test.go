@@ -224,25 +224,33 @@ func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
 // them. Set VIBEDB_FREE_RESIDENCY_LONG=1 to run 20 seeds of 200 steps.
 func TestFreeLogResidencyDifferential(t *testing.T) {
 	image, fixture := residencyFixtureImage(t)
-	seeds := []uint64{1, 2, 3}
-	steps := 24
+	type run struct {
+		seed  uint64
+		steps int
+	}
+	// Seed 9 at 200 steps drives a delta chain across enough segments that
+	// replaying it would overflow the free set unless the writer folds first;
+	// before that bound a store reached a state it could not reopen.
+	runs := []run{{1, 24}, {2, 24}, {3, 24}, {9, 200}}
 	switch {
 	case os.Getenv("VIBEDB_FREE_RESIDENCY_LONG") != "":
 		// Nightly-style: 20 seeds of 200 steps each.
-		seeds, steps = make([]uint64, 20), 200
-		for i := range seeds {
-			seeds[i] = uint64(i + 1)
+		runs = runs[:0]
+		for seed := uint64(1); seed <= 20; seed++ {
+			runs = append(runs, run{seed, 200})
 		}
 	case testing.Short():
-		seeds, steps = seeds[:1], 10
+		runs = []run{{1, 10}}
 	}
-	for _, seed := range seeds {
+	for _, r := range runs {
+		seed, steps := r.seed, r.steps
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
 			random := rand.New(rand.NewPCG(seed, 99))
 			path := writeStoreImage(t, image)
 			file, fs := openWithResidency(t, path, fixture, 1)
 			want := map[string]string{}
 			nonResident, promotions, evictions, reopens := 0, 0, 0, 0
+			replayFolds := uint64(0)
 			for step := range steps {
 				label := fmt.Sprintf("seed %d step %d", seed, step)
 				// Every kind of step comes up in each cycle of six; what it
@@ -288,6 +296,7 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 						t.Fatalf("%s: residency change: %v", label, err)
 					}
 				default:
+					replayFolds += fs.freeReplayFolds
 					if err := fs.Close(); err != nil {
 						t.Fatalf("%s: close: %v", label, err)
 					}
@@ -303,8 +312,12 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 			if nonResident == 0 {
 				t.Fatal("no segment was ever nonresident; the test exercises nothing")
 			}
-			t.Logf("max nonresident segments %d, promotions %d, evictions %d, reopens %d",
-				nonResident, promotions, evictions, reopens)
+			replayFolds += fs.freeReplayFolds
+			if seed == 9 && steps == 200 && replayFolds == 0 {
+				t.Fatal("the chain never reached the replay bound; this case no longer exercises it")
+			}
+			t.Logf("max nonresident segments %d, promotions %d, evictions %d, reopens %d, replay-bound folds %d",
+				nonResident, promotions, evictions, reopens, replayFolds)
 			if err := fs.Close(); err != nil {
 				t.Fatal(err)
 			}

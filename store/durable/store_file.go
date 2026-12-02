@@ -648,6 +648,12 @@ type Collection struct {
 	freeRetired     []bool
 	freeDirtyCount  int
 	freeDirtyAll    bool
+	// freeNamed marks the segments the unfolded delta chain names, which an
+	// open must read to replay it. It is tracked even while freeDirtyAll is
+	// set, and bounds the chain by what an open may load (freeReplayDemand).
+	freeNamed []bool
+	// freeReplayFolds counts folds taken only to keep the chain replayable.
+	freeReplayFolds uint64
 	freeFoldRanges  [][2]int
 	freeFoldOrder   []freeFoldSlot
 	freeFoldPages   []storeio.TransactionPage
