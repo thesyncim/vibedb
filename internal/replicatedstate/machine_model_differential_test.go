@@ -20,6 +20,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 // The differential harness drives one two-relation checkpoint bundle through
@@ -38,7 +39,10 @@ import (
 // index) over overlapping key windows, exact retries, empty entries, session
 // opens, execution-pin acquire and release, fused single-group transactions
 // (begin-prepare, commit decision at a carried timestamp below or above the
-// prepare, apply-release, abort-release), all applied through randomly sized
+// prepare, apply-release, abort-release), ownership transitions from voter 1
+// to voter 2 (after a membership change at the start) and schema transitions
+// activated by reopening at the target generation, each after every
+// transaction is retired, all applied through randomly sized
 // ApplyNormalBatch runs and single applies; explicit group checkpoints;
 // snapshots and data cuts held open across later steps and compared with the
 // model at their cut; close and reopen; a crash image (copy the files,
@@ -49,11 +53,12 @@ import (
 // Read lanes: point reads (refused with ErrTransactionIntentActive on a key
 // under a prepared intent), one batch point read and a current data cut
 // (both refused while any intent is live), a snapshot, the base relation's
-// local index, execution-pin lookups and the active-pin scan, and the point
-// reads again. The closed timestamp never passes the commit clock, never
-// regresses along the log, is the same whenever an index is reached again,
-// stays below every live prepare, and lies below the commit timestamp of
-// every transaction that applies later.
+// local index, execution-pin lookups and the active-pin scan, the serving
+// binding and replica-set version, and the point reads again. The closed
+// timestamp never passes the commit clock, never regresses along the log, is
+// the same whenever an index is reached again, stays below every live
+// prepare, and lies below the commit timestamp of every transaction that
+// applies later.
 //
 // VIBEDB_MACHINE_MODEL_SEEDS=<n> runs seeds 1..n (default 4; 2 with -short
 // or -race), VIBEDB_MACHINE_MODEL_STEPS=<n> sets the steps per seed (default
@@ -81,6 +86,9 @@ type machineModelState struct {
 	// intents are the base-relation keys a prepared, not yet released
 	// transaction holds.
 	intents map[string]bool
+	// binding and replicaSetVersion are the serving fence commands carry.
+	binding           Binding
+	replicaSetVersion uint64
 }
 
 func newMachineModelState() machineModelState {
@@ -100,6 +108,7 @@ func (s machineModelState) clone() machineModelState {
 	}
 	out.pins = maps.Clone(s.pins)
 	out.intents = maps.Clone(s.intents)
+	out.binding, out.replicaSetVersion = s.binding, s.replicaSetVersion
 	return out
 }
 
@@ -236,6 +245,10 @@ type machineModelTxn struct {
 	carried    hlc.Timestamp
 	// release is the entry that apply- or abort-released it.
 	release uint64
+	// coordinator is its latest coordinator-role entry; retired says the
+	// coordinator retired.
+	coordinator uint64
+	retired     bool
 }
 
 type machineModelHeld struct {
@@ -266,6 +279,11 @@ type machineModelDriver struct {
 	// closures is the closed timestamp the machine published at each
 	// applied index, the first time it was observed there.
 	closures map[uint64]hlc.Timestamp
+	// confs are the membership-change entries of the log, by index.
+	confs map[uint64]*pb.ConfState
+	// schemas are the schema generations the bundle has been at, oldest
+	// first.
+	schemas []machineModelSchema
 
 	step     int
 	trace    []string
@@ -348,15 +366,20 @@ func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
 		model: newMachineModelState(), history: make(map[uint64]machineModelState),
 		entries: make(map[uint64][]byte), next: 3,
 		expects: make(map[uint64]machineModelExpect), counters: make(map[string]int),
-		closures: make(map[uint64]hlc.Timestamp),
+		closures: make(map[uint64]hlc.Timestamp), confs: make(map[uint64]*pb.ConfState),
 	}
 	driver.closers = append(driver.closers, driver.closeFixtureFunc(fixture))
 	// The fixture installed the bootstrap at index 1 and opened the stable
 	// session at index 2; both are part of the replayable log.
+	driver.model.binding, driver.model.replicaSetVersion = fixture.binding, 1
+	driver.schemas = []machineModelSchema{{binding: fixture.binding, options: fixture.options}}
 	initial := commandValue(fixture.binding, 1)
 	driver.entries[2] = encodeCommand(t, sessionOpenFor(initial))
 	driver.history[1] = driver.model.clone()
 	driver.history[2] = driver.model.clone()
+	// A second voter, so ownership transitions have a source and a target.
+	driver.appendConf(&pb.ConfState{Voters: []uint64{1, 2}})
+	initial.ReplicaSetVersion = driver.model.replicaSetVersion
 	driver.sessions = append(driver.sessions, &machineModelSession{prototype: initial, next: 2})
 	// One more data session and the execution-pin controller session.
 	driver.openSession(commandValue(fixture.binding, 1), 101)
@@ -364,6 +387,244 @@ func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
 	driver.pinOwner = driver.openSession(executionPinSessionPrototype(fixture.binding, pinClient), 0)
 	driver.applyPending(false)
 	return driver
+}
+
+// pinCommand is executionPinCommand at the current fence.
+func (d *machineModelDriver) pinCommand(nested executionpin.Command) []byte {
+	raw, err := executionpin.AppendCommand(nil, nested)
+	if err != nil {
+		d.fatalf("pin command: %v", err)
+	}
+	owner := d.pinOwner
+	command := d.fence(owner.prototype)
+	command.Kind = replication.CommandExecutionPin
+	command.ClientSequence = owner.next
+	command.Fingerprint = sha256.Sum256(append([]byte("execution-pin-test"), raw...))
+	command.ExecutionPin = raw
+	owner.next++
+	return encodeCommand(d.t, command)
+}
+
+// txnCommand is transactionCompletionCommand at the current fence.
+func (d *machineModelDriver) txnCommand(
+	control distributedtxn.ReplicatedCommand, batches []replication.RelationMutationBatch,
+) []byte {
+	if control.ControllerEpoch == 0 {
+		control.ControllerEpoch = 7
+	}
+	if control.ExecutionPinDigest == (distributedtxn.Digest{}) {
+		control.ExecutionPinDigest = transactionCodecDigest(19)
+	}
+	transaction, err := distributedtxn.AppendReplicatedCommand(nil, control)
+	if err != nil {
+		d.fatalf("transaction command: %v", err)
+	}
+	sequence, err := replication.TransactionClientSequence(transaction)
+	if err != nil {
+		d.fatalf("transaction sequence: %v", err)
+	}
+	command := d.fence(commandValue(d.model.binding, 1))
+	command.Kind = replication.CommandTransaction
+	command.ClientID, command.ClientEpoch = replication.ID128(control.ID), uint64(control.Role)
+	command.ClientSequence, command.Fingerprint = sequence, sha256.Sum256(transaction)
+	command.Transaction, command.Batches = transaction, batches
+	return encodeCommand(d.t, command)
+}
+
+// routeWitness is transactionRouteAuthorityWitness at the current fence.
+func (d *machineModelDriver) routeWitness() distributedtxn.AuthorityWitness {
+	binding := d.model.binding
+	digest := replication.RouteAuthorityDigest(replication.RouteAuthority{
+		ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
+		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
+		ShardIncarnation:      binding.ShardIncarnation, GroupID: binding.GroupID,
+		AllocationGeneration: binding.AllocationGeneration, ReplicaSetVersion: d.model.replicaSetVersion,
+		ActivePolicyGeneration: binding.ActivePolicyGeneration,
+		ProtectionEpoch:        binding.ProtectionEpoch, OwnershipEpoch: binding.OwnershipEpoch,
+		SchemaGeneration:       binding.SchemaGeneration,
+		RelationManifestDigest: replication.Digest(d.fixture.machine.manifestDigest),
+		RoutingVersion:         binding.RoutingVersion, RouteGeneration: binding.RouteGeneration,
+	})
+	var witness distributedtxn.AuthorityWitness
+	copy(witness[:], digest[:len(witness)])
+	return witness
+}
+
+// generateOwnership appends an ownership transition from member 1 to member
+// 2 over the whole range: the ownership epoch, routing version and route
+// generation move on, and every later command carries them. Live
+// transactions are first released (decided) or aborted (prepared) in the
+// same range: transactions across a transition are not modelled.
+func (d *machineModelDriver) generateOwnership() bool {
+	if !d.retireTxns() {
+		return false
+	}
+	from := d.model.binding
+	transition := OwnershipTransition{
+		From: from, ExpectedReplicaSetVersion: d.model.replicaSetVersion,
+		SourceMember: 1, TargetMember: 2,
+		ToOwnershipEpoch: from.OwnershipEpoch + 1, ToRoutingVersion: from.RoutingVersion + 1,
+		ToRouteGeneration: from.RouteGeneration + 1, ToOwnedRange: from.OwnedRange,
+	}
+	encoded, err := AppendOwnershipTransition(nil, transition)
+	if err != nil {
+		d.fatalf("ownership transition: %v", err)
+	}
+	next := from
+	next.OwnershipEpoch, next.RoutingVersion, next.RouteGeneration =
+		transition.ToOwnershipEpoch, transition.ToRoutingVersion, transition.ToRouteGeneration
+	d.model.binding = next
+	d.append(encoded, machineModelExpect{})
+	d.counters["ownership"]++
+	return true
+}
+
+// machineModelSchema is one schema generation the bundle can be opened at:
+// the binding and options, and the transition entry that introduced it.
+type machineModelSchema struct {
+	binding Binding
+	options Options
+	from    uint64
+}
+
+// generateSchema commits a schema transition to the next schema generation
+// over the same relations, then activates it by reopening the bundle at the
+// target, as a shard does. The data, sessions and pins carry over; every
+// later command carries the new schema generation.
+func (d *machineModelDriver) generateSchema() bool {
+	if !d.retireTxns() {
+		return false
+	}
+	d.applyPending(true)
+	machine := d.fixture.machine
+	// The image audit reads the relation images: make them current.
+	if err := d.fixture.group.Checkpoint(); err != nil {
+		d.fatalf("checkpoint before schema audit: %v", err)
+	}
+	from := d.model.binding
+	to := from
+	to.SchemaGeneration++
+	specs := relationBundleCollections(d.fixture.base, d.fixture.global, d.fixture.index, d.fixture.second)
+	audit, err := AuditSchemaImages(to, specs)
+	if err != nil {
+		d.fatalf("schema image audit: %v", err)
+	}
+	proof := audit.Certificate()
+	contract, err := RelationBundleApplyContractDigest(to, specs, BundleApplyContractOptions{
+		MaxSessions: d.fixture.options.MaxSessions, RetryWindow: d.fixture.options.RetryWindow,
+	})
+	if err != nil {
+		d.fatalf("schema apply contract: %v", err)
+	}
+	transition := testSchemaTransition(from, machine.manifestDigest, machine.applyContract,
+		proof.ManifestDigest, contract, d.model.replicaSetVersion)
+	transition.FromPlacementDigest = machine.state.RelationPlacementDigest
+	transition.ToPlacementDigest = proof.PlacementDigest
+	encoded, err := AppendSchemaTransition(nil, transition)
+	if err != nil {
+		d.fatalf("schema transition: %v", err)
+	}
+	d.model.binding = to
+	index := d.append(encoded, machineModelExpect{})
+	d.note("schema transition at %d", index)
+	d.applyPending(false)
+	options := d.fixture.options
+	options.SchemaTransition = encoded
+	options.SchemaMembershipWitness = durable.CheckpointMembershipWitness{
+		Sequence: transition.MembershipSequence,
+		Source:   transition.MembershipSource, Target: transition.MembershipTarget,
+	}
+	options.SchemaAuthorizationDigest = transition.AuthorizationDigest
+	options.SchemaCatalogCASDigest = transition.CatalogCASDigest
+	d.schemas = append(d.schemas, machineModelSchema{binding: to, options: options, from: index})
+	d.closeLive()
+	activated, err := d.openAt(d.t, d.fixture.dir)
+	if err != nil {
+		d.fatalf("activate schema generation %d: %v", to.SchemaGeneration, err)
+	}
+	d.adopt(activated, index, "schema activation")
+	d.counters["schema"]++
+	return true
+}
+
+// openAt opens the bundle files in dir at the newest schema generation
+// whose activation the files accept; a crash image can predate the newest
+// transition.
+func (d *machineModelDriver) openAt(t testing.TB, dir string) (relationBundleFixture, error) {
+	var errs []error
+	for index := len(d.schemas) - 1; index >= 0; index-- {
+		template := d.fixture
+		template.binding, template.options = d.schemas[index].binding, d.schemas[index].options
+		opened, err := openMachineModelBundle(t, template, dir)
+		if err == nil {
+			return opened, nil
+		}
+		errs = append(errs, err)
+	}
+	return relationBundleFixture{}, errors.Join(errs...)
+}
+
+// retireTxns brings every transaction to its decision and retires its
+// coordinator: transitions are refused while any coordinator is active, and
+// transactions across a transition are not modelled. It reports false, and
+// does nothing, while a begin has not applied yet.
+func (d *machineModelDriver) retireTxns() bool {
+	for _, txn := range d.txns {
+		if txn.state == machineModelTxnPrepared && txn.prepare.IsEmpty() {
+			return false
+		}
+	}
+	for _, txn := range d.txns {
+		if txn.retired {
+			continue
+		}
+		switch txn.state {
+		case machineModelTxnDecided:
+			d.txnRelease(txn)
+		case machineModelTxnPrepared:
+			d.txnAbort(txn)
+		}
+		if txn.state == machineModelTxnAborted {
+			d.txnCoordinator(txn, distributedtxn.ReplicatedCommand{
+				Operation: distributedtxn.ReplicatedAbortCoordinator, ExpectedRevision: 1,
+				PayloadKind: distributedtxn.ReplicatedPayloadNone,
+			}, "abort")
+		}
+		var summary distributedtxn.ReplicatedRetirementSummary
+		if txn.state == machineModelTxnReleased {
+			summary.AffectedRows, summary.AffectedRowsValid = 1, true
+		}
+		payload, err := distributedtxn.AppendReplicatedRetirementSummary(nil, summary)
+		if err != nil {
+			d.fatalf("retirement summary: %v", err)
+		}
+		d.txnCoordinator(txn, distributedtxn.ReplicatedCommand{
+			Operation: distributedtxn.ReplicatedRetireCoordinator, ExpectedRevision: 2,
+			PayloadKind: distributedtxn.ReplicatedPayloadRetirement, Payload: payload,
+		}, "retire")
+		txn.retired = true
+	}
+	return true
+}
+
+// appendConf appends one membership change. The replica-set version every
+// later command must carry becomes the change's log index.
+func (d *machineModelDriver) appendConf(conf *pb.ConfState) uint64 {
+	d.model.replicaSetVersion = d.next
+	index := d.append(nil, machineModelExpect{})
+	d.confs[index] = conf
+	d.counters["conf-change"]++
+	return index
+}
+
+// fence stamps a command prototype with the current binding and replica-set
+// version, keeping its session identity.
+func (d *machineModelDriver) fence(command replication.Command) replication.Command {
+	binding := d.model.binding
+	command.OwnershipEpoch, command.RoutingVersion = binding.OwnershipEpoch, binding.RoutingVersion
+	command.RouteGeneration, command.SchemaGeneration = binding.RouteGeneration, binding.SchemaGeneration
+	command.ReplicaSetVersion = d.model.replicaSetVersion
+	return command
 }
 
 func (d *machineModelDriver) fatalf(format string, args ...any) {
@@ -382,6 +643,7 @@ func (d *machineModelDriver) openSession(prototype replication.Command, client b
 	if client != 0 {
 		prototype.ClientID = id128(client)
 	}
+	prototype = d.fence(prototype)
 	index := d.append(encodeCommand(d.t, sessionOpenFor(prototype)), machineModelExpect{})
 	prototype.ClientEpoch = index
 	session := &machineModelSession{prototype: prototype, next: 2}
@@ -407,7 +669,7 @@ func (d *machineModelDriver) append(data []byte, expect machineModelExpect) uint
 }
 
 func (d *machineModelDriver) dataCommand(session *machineModelSession, batches []replication.RelationMutationBatch) []byte {
-	command := session.prototype
+	command := d.fence(session.prototype)
 	command.ClientSequence = session.next
 	command.Fingerprint = sha256.Sum256([]byte(fmt.Sprintf("model-%d-%d-%x", d.seed, d.next, session.prototype.ClientID)))
 	command.Batches = batches
@@ -621,8 +883,7 @@ func (d *machineModelDriver) generatePin() {
 			PrepareTerminalDigest:    executionpin.Digest(sha256.Sum256([]byte(fmt.Sprintf("terminal-%x", pin.id)))),
 			AcquireCertificateDigest: pin.certificate,
 		}
-		command := executionPinCommand(d.fixture.binding, client, d.pinOwner.prototype.ClientEpoch, d.pinOwner.next, release)
-		d.pinOwner.next++
+		command := d.pinCommand(release)
 		pin.released = true
 		d.model.pins[pin.id] = machineModelPinReleased
 		d.append(command, machineModelExpect{command: command, applied: true, label: "pin release"})
@@ -645,8 +906,7 @@ func (d *machineModelDriver) generatePin() {
 		// command is generated: the run stays a function of the seed.
 		NextLeaseExpiry: uint64(d.fixture.machine.CommitClock().WallTime) + machineModelPinTerm,
 	}
-	command := executionPinCommand(d.fixture.binding, client, d.pinOwner.prototype.ClientEpoch, d.pinOwner.next, acquire)
-	d.pinOwner.next++
+	command := d.pinCommand(acquire)
 	d.pins = append(d.pins, &machineModelPin{binding: binding, id: id, acquire: command})
 	d.model.pins[id] = machineModelPinActive
 	d.append(command, machineModelExpect{command: command, applied: true, label: "pin acquire"})
@@ -657,12 +917,13 @@ func (d *machineModelDriver) generatePin() {
 // intent on a base-relation key), commit decision at a carried timestamp,
 // apply-release, or abort-release of a prepared one.
 func (d *machineModelDriver) generateTxn() {
-	fixture := d.fixture
 	var prepared, decided []*machineModelTxn
 	for _, txn := range d.txns {
 		switch txn.state {
 		case machineModelTxnPrepared:
-			prepared = append(prepared, txn)
+			if !txn.prepare.IsEmpty() {
+				prepared = append(prepared, txn)
+			}
 		case machineModelTxnDecided:
 			decided = append(decided, txn)
 		}
@@ -670,38 +931,27 @@ func (d *machineModelDriver) generateTxn() {
 	roll := d.random.Intn(4)
 	switch {
 	case roll == 0 && len(decided) != 0:
-		txn := decided[d.random.Intn(len(decided))]
-		command := applyReleaseCommand(d.t, fixture, txn.id, d.txnCommit(txn))
-		txn.state = machineModelTxnReleased
-		d.model.rows[0][txn.key] = txn.value
-		delete(d.model.intents, txn.key)
-		txn.release = d.append(command, machineModelExpect{command: command, applied: true,
-			label: fmt.Sprintf("txn %x apply-release %s", txn.id[:2], txn.key)})
-		d.counters["txn-release"]++
+		d.txnRelease(decided[d.random.Intn(len(decided))])
 	case roll == 1 && len(prepared) != 0:
-		txn := prepared[d.random.Intn(len(prepared))]
-		command := transactionCompletionCommand(d.t, fixture.binding,
-			fusedTargetControl(d.t, fixture, txn.id, distributedtxn.ReplicatedAbortReleaseTarget, 2, nil), nil)
-		txn.state = machineModelTxnAborted
-		delete(d.model.intents, txn.key)
-		txn.release = d.append(command, machineModelExpect{command: command, applied: true,
-			label: fmt.Sprintf("txn %x abort-release %s", txn.id[:2], txn.key)})
-		d.counters["txn-abort"]++
+		d.txnAbort(prepared[d.random.Intn(len(prepared))])
 	case roll == 2 && len(prepared) != 0:
 		txn := prepared[d.random.Intn(len(prepared))]
 		// The carried timestamp is another participant's prepare: below or
 		// above this group's own.
 		txn.carried = hlc.Timestamp{WallTime: txn.prepare.WallTime - machineModelTick +
 			d.random.Int63n(4*machineModelTick)}
-		command := commitDecisionCommand(d.t, fixture, txn.id, txn.carried)
+		command := d.txnCommand(distributedtxn.ReplicatedCommand{
+			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedCommitCoordinator,
+			ID: txn.id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+			CommitTimestamp: txn.carried,
+		}, nil)
 		txn.state = machineModelTxnDecided
 		decided := d.append(command, machineModelExpect{command: command, applied: true,
 			label: fmt.Sprintf("txn %x commit %s", txn.id[:2], txn.key)})
 		// The decision is the coordinator role's next command: the begin's
 		// completion is no longer the one a lookup returns.
-		begin := d.expects[txn.beginIndex]
-		begin.supersededAt = decided
-		d.expects[txn.beginIndex] = begin
+		d.supersede(txn.coordinator, decided)
+		txn.coordinator = decided
 		d.counters["txn-decide"]++
 	default:
 		if len(prepared)+len(decided) >= 3 {
@@ -719,13 +969,59 @@ func (d *machineModelDriver) generateTxn() {
 			value: string(d.document(1)),
 			state: machineModelTxnPrepared,
 		}
-		command := machineModelTxnBegin(d.t, fixture, txn.id, txn.key, txn.value)
+		command := d.txnBegin(txn.id, txn.key, txn.value)
 		d.model.intents[txn.key] = true
 		txn.beginIndex = d.append(command, machineModelExpect{command: command, applied: true,
 			label: fmt.Sprintf("txn %x begin %s", txn.id[:2], txn.key)})
+		txn.coordinator = txn.beginIndex
 		d.txns = append(d.txns, txn)
 		d.counters["txn-begin"]++
 	}
+}
+
+// txnCoordinator appends one coordinator-role command. Its completion
+// replaces the previous coordinator-role command's in a lookup.
+func (d *machineModelDriver) txnCoordinator(txn *machineModelTxn, control distributedtxn.ReplicatedCommand, label string) {
+	control.Role, control.ID = distributedtxn.ReplicatedRoleCoordinator, txn.id
+	command := d.txnCommand(control, nil)
+	index := d.append(command, machineModelExpect{command: command, applied: true,
+		label: fmt.Sprintf("txn %x coordinator %s", txn.id[:2], label)})
+	d.supersede(txn.coordinator, index)
+	txn.coordinator = index
+	d.counters["txn-"+label]++
+}
+
+// supersede marks the completion at index as answered for by a later entry.
+func (d *machineModelDriver) supersede(index, by uint64) {
+	if expect, ok := d.expects[index]; ok {
+		expect.supersededAt = by
+		d.expects[index] = expect
+	}
+}
+
+// txnRelease appends the apply-release of a decided transaction; its row
+// becomes visible.
+func (d *machineModelDriver) txnRelease(txn *machineModelTxn) {
+	control := fusedTargetControl(d.t, d.fixture, txn.id, distributedtxn.ReplicatedApplyReleaseTarget, 2, nil)
+	control.CommitTimestamp = d.txnCommit(txn)
+	command := d.txnCommand(control, nil)
+	txn.state = machineModelTxnReleased
+	d.model.rows[0][txn.key] = txn.value
+	delete(d.model.intents, txn.key)
+	txn.release = d.append(command, machineModelExpect{command: command, applied: true,
+		label: fmt.Sprintf("txn %x apply-release %s", txn.id[:2], txn.key)})
+	d.counters["txn-release"]++
+}
+
+// txnAbort appends the abort-release of a prepared, undecided transaction.
+func (d *machineModelDriver) txnAbort(txn *machineModelTxn) {
+	command := d.txnCommand(
+		fusedTargetControl(d.t, d.fixture, txn.id, distributedtxn.ReplicatedAbortReleaseTarget, 2, nil), nil)
+	txn.state = machineModelTxnAborted
+	delete(d.model.intents, txn.key)
+	txn.release = d.append(command, machineModelExpect{command: command, applied: true,
+		label: fmt.Sprintf("txn %x abort-release %s", txn.id[:2], txn.key)})
+	d.counters["txn-abort"]++
 }
 
 // txnCommit is the timestamp the decision records: the carried timestamp
@@ -750,40 +1046,40 @@ func (d *machineModelDriver) learnTxns() {
 	}
 }
 
-// machineModelTxnBegin is a fused begin-prepare that puts value at key in
-// the base relation.
-func machineModelTxnBegin(t *testing.T, fixture relationBundleFixture, id distributedtxn.ID, key, value string) []byte {
-	t.Helper()
+// txnBegin is a fused begin-prepare, at the current fence, that puts value
+// at key in the base relation.
+func (d *machineModelDriver) txnBegin(id distributedtxn.ID, key, value string) []byte {
+	binding := d.model.binding
 	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
 		Kind: replication.MutationPut, Key: []byte(key), Value: []byte(value),
 	}}}}
 	digest, err := replication.TransactionMutationDigest(batches)
 	if err != nil {
-		t.Fatal(err)
+		d.fatalf("transaction digest: %v", err)
 	}
 	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-		CatalogGeneration: fixture.binding.SchemaGeneration, RecoveryDeadline: 1,
+		CatalogGeneration: binding.SchemaGeneration, RecoveryDeadline: 1,
 		Targets: []distributedtxn.TransactionTargetRef{{
-			Distribution:         []byte(fixture.binding.Distribution),
-			Shard:                []byte(fixture.binding.Shard),
-			RoutingVersion:       fixture.binding.RoutingVersion,
-			AllocationGeneration: fixture.binding.AllocationGeneration,
-			OwnershipEpoch:       fixture.binding.OwnershipEpoch,
-			AuthorityWitness:     transactionRouteAuthorityWitness(fixture.binding, fixture.machine.manifestDigest),
+			Distribution:         []byte(binding.Distribution),
+			Shard:                []byte(binding.Shard),
+			RoutingVersion:       binding.RoutingVersion,
+			AllocationGeneration: binding.AllocationGeneration,
+			OwnershipEpoch:       binding.OwnershipEpoch,
+			AuthorityWitness:     d.routeWitness(),
 			MutationDigest:       digest, State: distributedtxn.TargetStaged,
 		}},
 	})
 	if err != nil {
-		t.Fatal(err)
+		d.fatalf("transaction coordinator: %v", err)
 	}
-	return transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+	return d.txnCommand(distributedtxn.ReplicatedCommand{
 		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedBeginPrepareCoordinator,
 		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: payload,
 		Target: distributedtxn.TransactionTargetStage{
-			CoordinatorGroup:            distributedtxn.ID(fixture.binding.GroupID),
-			CoordinatorShardIncarnation: distributedtxn.ID(fixture.binding.ShardIncarnation),
-			CoordinatorAllocation:       fixture.binding.AllocationGeneration,
+			CoordinatorGroup:            distributedtxn.ID(binding.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(binding.ShardIncarnation),
+			CoordinatorAllocation:       binding.AllocationGeneration,
 			BucketBits:                  8,
 			IntentScopes:                []distributedtxn.IntentScope{{Start: 0, End: 256}},
 			MutationDigest:              digest,
@@ -839,6 +1135,22 @@ func (d *machineModelDriver) applyRange(machine *Machine, from, to uint64, mayBa
 			size = uint64(1 + d.random.Intn(8))
 		}
 		end := min(to, from+size)
+		if conf := d.confs[from]; conf != nil {
+			// A membership change is its own entry type and never batched.
+			if _, err := machine.ApplyConfiguration(raftmodel.ApplyMeta{
+				Index: from, Term: 2, Type: pb.EntryConfChange,
+			}, conf); err != nil {
+				return fmt.Errorf("configuration %d: %w", from, err)
+			}
+			from++
+			continue
+		}
+		for index := from + 1; index < end; index++ {
+			if d.confs[index] != nil {
+				end = index
+				break
+			}
+		}
 		if end-from == 1 && (!mayBatch || d.random.Intn(2) == 0) {
 			if _, err := machine.ApplyNormal(d.meta(from), d.entries[from]); err != nil {
 				return fmt.Errorf("apply %d: %w", from, err)
@@ -931,16 +1243,33 @@ func (d *machineModelDriver) learnPins() {
 
 func (d *machineModelDriver) runStep() {
 	switch roll := d.random.Intn(100); {
-	case roll < 45:
+	case roll < 40:
 		d.generateWrites()
 		from, to := d.pendingRange()
 		d.note("writes [%d,%d)", from, to)
 		d.applyPending(true)
 	case roll < 55:
-		d.generateTxn()
-		d.note("transaction step at %d", d.next-1)
+		// Several transaction steps, mixed with writes in one apply range.
+		for count := 1 + d.random.Intn(3); count > 0; count-- {
+			d.generateTxn()
+		}
+		if d.random.Intn(2) == 0 {
+			d.generateWrites()
+		}
+		from, to := d.pendingRange()
+		d.note("transaction steps and writes [%d,%d)", from, to)
 		d.applyPending(true)
-	case roll < 58:
+	case roll == 56 || roll == 57:
+		if d.random.Intn(2) == 0 {
+			d.generateSchema()
+		} else if d.generateOwnership() {
+			d.note("ownership transition at %d", d.next-1)
+			d.applyPending(true)
+		}
+		if refusal := d.fixture.machine.LastTransitionRefusal(); d.fixture.machine.state.Binding != d.model.binding {
+			d.fatalf("transition did not apply: refusal %+v", refusal)
+		}
+	case roll < 56:
 		d.openSession(commandValue(d.fixture.binding, 1), byte(102+len(d.sessions)))
 		d.note("session open at %d", d.next-1)
 		d.applyPending(false)
@@ -1128,6 +1457,14 @@ func (d *machineModelDriver) checkMachine(fixture relationBundleFixture, want ma
 	var check machineModelCheck
 	machine := fixture.machine
 	d.checkClosure(&check, machine, applied)
+	// Lane: the serving fence.
+	if machine.state.Binding != want.binding || machine.Published().ReplicaSetVersion != want.replicaSetVersion {
+		check.fail("serving fence", "binding ownership %d routing %d route %d, replica set %d; model %d %d %d, %d",
+			machine.state.Binding.OwnershipEpoch, machine.state.Binding.RoutingVersion,
+			machine.state.Binding.RouteGeneration, machine.Published().ReplicaSetVersion,
+			want.binding.OwnershipEpoch, want.binding.RoutingVersion, want.binding.RouteGeneration,
+			want.replicaSetVersion)
+	}
 	targets := [machineModelRelations]CollectionTarget{fixture.base, fixture.global}
 	// Lane: single point reads of every key, present or not.
 	var reads []PointRead
@@ -1361,7 +1698,7 @@ func (d *machineModelDriver) closeLive() {
 func (d *machineModelDriver) reopenClean() {
 	applied := d.fixture.machine.Applied()
 	d.closeLive()
-	reopened, err := openMachineModelBundle(d.t, d.fixture, d.fixture.dir)
+	reopened, err := d.openAt(d.t, d.fixture.dir)
 	if err != nil {
 		d.fatalf("reopen: %v", err)
 	}
@@ -1423,7 +1760,7 @@ func (d *machineModelDriver) crashImage() {
 		d.t = t
 		defer func() { d.t = outer }()
 		dir := copyRelationBundleCrashDirectory(t, d.fixture.dir)
-		recovered, err := openMachineModelBundle(t, d.fixture, dir)
+		recovered, err := d.openAt(t, dir)
 		if err != nil {
 			d.fatalf("open crash image: %v", err)
 		}
@@ -1501,7 +1838,7 @@ func (d *machineModelDriver) crashDuringApply() {
 func (d *machineModelDriver) crashAndContinue(floor uint64, label string) {
 	dir := copyRelationBundleCrashDirectory(d.t, d.fixture.dir)
 	d.closeLive()
-	recovered, err := openMachineModelBundle(d.t, d.fixture, dir)
+	recovered, err := d.openAt(d.t, dir)
 	if err != nil {
 		d.fatalf("%s: open crash image: %v", label, err)
 	}
