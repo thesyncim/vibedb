@@ -1926,6 +1926,14 @@ func (a *ReplicatedApply) SnapshotArtifactCut() (*replicatedstate.ReadSnapshot, 
 	if base == nil || base.RelationCount == 0 {
 		return nil, ErrReplicatedApplyMismatch
 	}
+	// An artifact cut is exported, backed up, or split from: it must name the
+	// group's durable cut. A snapshot cut alone is device-silent and may sit
+	// above the certificate, so certify first.
+	if group := a.database.checkpointGroup; group != nil {
+		if err := group.Checkpoint(); err != nil {
+			return nil, err
+		}
+	}
 	return a.machine.Snapshot()
 }
 

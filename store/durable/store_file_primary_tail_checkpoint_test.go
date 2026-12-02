@@ -555,22 +555,43 @@ func TestCheckpointGroupTailSplitKeepsHeldSnapshotAndCurrentRange(t *testing.T) 
 	if user.primaryTailSplit == nil {
 		t.Fatal("tail lineage missing before checkpoint")
 	}
-	lineage := user.primaryTailSplit
 	beforeGroup := group.Stats()
 	beforeGeneration := user.Generation()
-	beforeRoutes := user.primaryRouter.Load().Len()
 	beforeBytes := checkpointGroupDirectoryBytes(t, dir)
-	if snapshot, snapshotErr := user.Snapshot(); snapshotErr == nil {
-		_ = snapshot.Close()
-		t.Fatal("uncertified tail snapshot unexpectedly materialized")
-	} else if !errors.Is(snapshotErr, ErrCheckpointGroupPressure) {
-		t.Fatalf("uncertified tail snapshot = %v, want checkpoint pressure", snapshotErr)
+	controlImage := copyCheckpointGroupDirectory(t, dir)
+	// A snapshot of the uncertified suffix folds the tail topology in memory.
+	// It sees every row and keeps the visible generation, it does not certify
+	// the group, and it leaves every byte the certified cut can reach
+	// untouched: the fold may only append unreferenced pages to its member.
+	uncertified, snapshotErr := user.Snapshot()
+	if snapshotErr != nil {
+		t.Fatalf("uncertified tail snapshot: %v", snapshotErr)
 	}
-	if group.Stats() != beforeGroup || user.Generation() != beforeGeneration ||
-		user.primaryTailSplit != lineage || user.primaryRouter.Load().Len() != beforeRoutes {
-		t.Fatalf("uncertified snapshot changed tail state: group=%+v/%+v generation=%d/%d lineage=%p/%p routes=%d/%d",
-			beforeGroup, group.Stats(), user.Generation(), beforeGeneration,
-			user.primaryTailSplit, lineage, user.primaryRouter.Load().Len(), beforeRoutes)
+	uncertifiedRows := 0
+	if err := uncertified.RangeRaw(func(key, value []byte) error {
+		row, parseErr := parseTailSplitRowKey(key)
+		if parseErr != nil || row >= 256 || string(value) != string(tailSplitQualificationValue(row)) {
+			return fmt.Errorf("uncertified snapshot row %q=%q parse=%v", key, value, parseErr)
+		}
+		uncertifiedRows++
+		return nil
+	}); err != nil {
+		_ = uncertified.Close()
+		t.Fatalf("uncertified snapshot range: %v", err)
+	}
+	if err := uncertified.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if uncertifiedRows != 256 {
+		t.Fatalf("uncertified snapshot rows = %d, want 256", uncertifiedRows)
+	}
+	if after := group.Stats(); after != beforeGroup || user.Generation() != beforeGeneration {
+		t.Fatalf("uncertified snapshot changed the cut: group=%+v/%+v generation=%d/%d",
+			beforeGroup, after, beforeGeneration, user.Generation())
+	}
+	if user.primaryTailSplit != nil || len(user.primaryPendingParents) != 0 {
+		t.Fatalf("uncertified snapshot left tail topology pending: lineage=%v parents=%d",
+			user.primaryTailSplit != nil, len(user.primaryPendingParents))
 	}
 	afterBytes := checkpointGroupDirectoryBytes(t, dir)
 	if len(beforeBytes) != len(afterBytes) {
@@ -578,9 +599,23 @@ func TestCheckpointGroupTailSplitKeepsHeldSnapshotAndCurrentRange(t *testing.T) 
 			len(beforeBytes), len(afterBytes))
 	}
 	for name, before := range beforeBytes {
-		if after, ok := afterBytes[name]; !ok || !bytes.Equal(before, after) {
-			t.Fatalf("uncertified snapshot changed file %q", name)
+		after, ok := afterBytes[name]
+		if !ok || len(after) < len(before) || !bytes.Equal(before, after[:len(before)]) {
+			t.Fatalf("uncertified snapshot rewrote existing bytes of %q", name)
 		}
+		if name != "user.vjc" && len(after) != len(before) {
+			t.Fatalf("uncertified snapshot grew %q: %d -> %d", name, len(before), len(after))
+		}
+	}
+	// A crash here recovers exactly the certified seed, and the pages the fold
+	// appended cost nothing afterwards: replaying the same suffix and
+	// checkpointing leaves the member no larger than an image that never took
+	// the uncertified snapshot.
+	crashSize := recoverTailSplitImage(t, copyCheckpointGroupDirectory(t, dir), beforeGroup.CheckpointAppliedIndex)
+	controlSize := recoverTailSplitImage(t, controlImage, beforeGroup.CheckpointAppliedIndex)
+	if crashSize > controlSize {
+		t.Fatalf("pages appended by the uncertified fold survived recovery: member is %d bytes, control %d",
+			crashSize, controlSize)
 	}
 	group.mu.Lock()
 	err = group.certifyLocked()
@@ -1103,6 +1138,56 @@ func newTailSplitFixture(
 		_ = log.Close()
 	})
 	return dir, members, group
+}
+
+// recoverTailSplitImage reopens a crash image of the tail-split fixture taken
+// while only the 64 seed rows were certified, checks that exactly that cut
+// came back, replays the three uncertified batches, checkpoints, and returns
+// the resulting size of the user member.
+func recoverTailSplitImage(t *testing.T, image string, certified uint64) int64 {
+	t.Helper()
+	options := txnTestOptions()
+	options.MaxBatchDocuments = structuralCertificationBatchRows
+	options.MaxBatchBytes = 1 << 20
+	options.InlineValueBytes = 2048
+	options.MaxDocumentBytes = 2048
+	options.ResidentBytes = 64 << 20
+	collections, log, group, files := openTailCheckpointGroupCopy(t, image, options)
+	if group.AppliedIndex() != certified {
+		t.Fatalf("crash image applied = %d, want certified %d", group.AppliedIndex(), certified)
+	}
+	for row := 0; row < 64; row++ {
+		requireTailSplitRow(t, collections[1], row)
+	}
+	if got := collections[1].Len(); got != 64 {
+		t.Fatalf("crash image rows = %d, want the 64 certified rows", got)
+	}
+	assertTailSplitPersistedVerify(t, collections[1], 64)
+	members := []NamedCollection{
+		{Name: "system", Collection: collections[0]},
+		{Name: "user", Collection: collections[1]},
+	}
+	for _, start := range []int{64, 128, 192} {
+		if err := writeTailSplitRows(group, members[1:], "user", start); err != nil {
+			t.Fatalf("replay rows from %d: %v", start, err)
+		}
+	}
+	if err := group.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint replayed image: %v", err)
+	}
+	assertTailSplitPersistedVerify(t, collections[1], 256)
+	if assertFreeSetMirror(t, collections[1], "recovered tail-split image") < 0 {
+		t.Fatal("recovered image never loaded its free set")
+	}
+	info, err := collections[1].file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeCheckpointGroupTestHandles(t, collections, log, group)
+	for _, file := range files {
+		_ = file.Close()
+	}
+	return info.Size()
 }
 
 func writeTailSplitRows(

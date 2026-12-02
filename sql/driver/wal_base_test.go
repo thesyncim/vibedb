@@ -190,7 +190,6 @@ func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) 
 	if group == nil || !group.Owns(members) {
 		t.Fatal("WAL-base capture checkpoint membership mismatch")
 	}
-	targets := uint64(len(members))
 	beforeStats := group.Stats()
 	beforeFiles := walBaseDataFiles(t, database)
 	beforeCut, err := claim.SnapshotArtifactCut()
@@ -251,12 +250,16 @@ func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) 
 		t.Fatalf("capture activated snapshot base: before=%+v after=%+v", beforeState, afterState)
 	}
 
+	// The bootstrap state was certified when the machine initialized, so the
+	// capture finds the group at its visible cut: it checkpoints and folds
+	// nothing and only writes the retention seal into both certificate slots.
 	afterStats := group.Stats()
-	if afterStats.CheckpointAppliedIndex != 1 ||
-		afterStats.CertificateSyncs-beforeStats.CertificateSyncs != targets ||
-		afterStats.Checkpoints-beforeStats.Checkpoints != 1 ||
-		afterStats.BarrierSyncs-beforeStats.BarrierSyncs != targets+1 ||
-		afterStats.PhysicalCheckpoints-beforeStats.PhysicalCheckpoints != targets {
+	if beforeStats.CheckpointAppliedIndex != 1 ||
+		afterStats.CheckpointAppliedIndex != 1 ||
+		afterStats.CertificateSyncs-beforeStats.CertificateSyncs != 2 ||
+		afterStats.Checkpoints != beforeStats.Checkpoints ||
+		afterStats.BarrierSyncs != beforeStats.BarrierSyncs ||
+		afterStats.PhysicalCheckpoints != beforeStats.PhysicalCheckpoints {
 		t.Fatalf("capture seal stats: before=%+v after=%+v", beforeStats, afterStats)
 	}
 	if afterFiles := walBaseDataFiles(t, database); !slices.Equal(afterFiles, beforeFiles) {

@@ -2373,6 +2373,10 @@ func (g *CheckpointGroup) Checkpoint() error {
 	if err := g.checkUsableLocked(); err != nil {
 		return err
 	}
+	return g.explicitCheckpointLocked()
+}
+
+func (g *CheckpointGroup) explicitCheckpointLocked() error {
 	beforeCertificate := g.checkpoints.Load()
 	beforePhysical := g.physicalCheckpoints.Load()
 	err := g.checkpointLocked()
@@ -2381,6 +2385,27 @@ func (g *CheckpointGroup) Checkpoint() error {
 		g.explicitCheckpoints.Add(1)
 	}
 	return err
+}
+
+// CertifyVisible checkpoints the group when its visible cut is ahead of its
+// certificate and does nothing otherwise. Reads never certify, so a caller
+// that needs the certificate to name the cut it is about to read (opening a
+// state machine over the group, publishing its first state) asks for it here.
+// It proves the certificate only: a caller that copies member files from disk
+// needs them folded as well and calls Checkpoint.
+func (g *CheckpointGroup) CertifyVisible() error {
+	if g == nil {
+		return ErrCheckpointGroupOwned
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.checkUsableLocked(); err != nil {
+		return err
+	}
+	if g.visibleTxn.Load() == g.certTxn.Load() {
+		return nil
+	}
+	return g.explicitCheckpointLocked()
 }
 
 // SealRetentionFloor installs one explicit retained floor in both authenticated

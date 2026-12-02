@@ -227,7 +227,9 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 	if _, err := claim.InstallSnapshot(bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	if claim.Applied() != 1 || claim.CheckpointAppliedIndex() != 0 {
+	// The machine certifies its first state: a restart qualifies the log
+	// against an initialized durable cut, and no read does that for it.
+	if claim.Applied() != 1 || claim.CheckpointAppliedIndex() != 1 {
 		t.Fatalf("bootstrap cuts = applied %d checkpoint %d",
 			claim.Applied(), claim.CheckpointAppliedIndex())
 	}
@@ -249,27 +251,40 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 	if !group.Owns(members) {
 		t.Fatal("replicated apply checkpoint group has unexpected membership")
 	}
-	stats := group.Stats()
-	if stats.Updates != 1 || stats.BarrierSyncs != 0 ||
-		stats.JournalSyncs != 0 || stats.MarkerSyncs != 0 ||
-		stats.CertificateSyncs != 0 {
-		t.Fatalf("bootstrap apply sync stats = %+v", stats)
+	bootstrapStats := group.Stats()
+	if bootstrapStats.Updates != 1 ||
+		bootstrapStats.BarrierSyncs != uint64(len(members)+1) ||
+		bootstrapStats.JournalSyncs != uint64(len(members)) ||
+		bootstrapStats.PhysicalCheckpoints != uint64(len(members)) ||
+		bootstrapStats.CertificateSyncs != 1 || bootstrapStats.MarkerSyncs != 0 {
+		t.Fatalf("bootstrap certification sync stats = %+v", bootstrapStats)
 	}
 	if _, err := user.Put([]byte("direct"), []byte(`{"id":"direct"}`)); !errors.Is(err, durable.ErrCheckpointGroupOwned) {
 		t.Fatalf("direct replicated user Put = %v", err)
 	}
+	// Every apply after the first state is device-silent until a checkpoint.
+	applyReplicatedApplySessionOpen(t, claim, base, 2)
+	stats := group.Stats()
+	if claim.Applied() != 2 || claim.CheckpointAppliedIndex() != 1 ||
+		stats.Updates != 2 ||
+		stats.BarrierSyncs != bootstrapStats.BarrierSyncs ||
+		stats.JournalSyncs != bootstrapStats.JournalSyncs ||
+		stats.PhysicalCheckpoints != bootstrapStats.PhysicalCheckpoints ||
+		stats.CertificateSyncs != bootstrapStats.CertificateSyncs ||
+		stats.MarkerSyncs != 0 {
+		t.Fatalf("apply sync stats = %+v after bootstrap %+v", stats, bootstrapStats)
+	}
 	if err := group.Checkpoint(); err != nil {
 		t.Fatal(err)
 	}
-	if claim.CheckpointAppliedIndex() != 1 {
+	if claim.CheckpointAppliedIndex() != 2 {
 		t.Fatalf("checkpoint cut = %d", claim.CheckpointAppliedIndex())
 	}
 	stats = group.Stats()
-	if stats.BarrierSyncs != uint64(len(members)+1) ||
-		stats.JournalSyncs != uint64(len(members)) ||
-		stats.PhysicalCheckpoints != uint64(len(members)) ||
-		stats.CertificateSyncs != 1 || stats.MarkerSyncs != 0 {
-		t.Fatalf("checkpoint sync stats = %+v", stats)
+	if stats.CertificateSyncs != bootstrapStats.CertificateSyncs+1 ||
+		stats.BarrierSyncs <= bootstrapStats.BarrierSyncs ||
+		stats.MarkerSyncs != 0 {
+		t.Fatalf("checkpoint sync stats = %+v after bootstrap %+v", stats, bootstrapStats)
 	}
 	if err := claim.Close(); err != nil {
 		t.Fatal(err)
@@ -280,7 +295,7 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reacquire checkpoint-owned apply: %v", err)
 	}
-	if reacquired.Applied() != 1 || reacquired.CheckpointAppliedIndex() != 1 {
+	if reacquired.Applied() != 2 || reacquired.CheckpointAppliedIndex() != 2 {
 		t.Fatalf("reacquired cuts = applied %d checkpoint %d",
 			reacquired.Applied(), reacquired.CheckpointAppliedIndex())
 	}
@@ -1018,7 +1033,8 @@ func TestReplicatedApplyCapacityQualificationProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	want.Initialized, want.Applied = true, 1
-	assertProfile("bootstrap", want, 0)
+	// The first state is certified as it is published.
+	assertProfile("bootstrap", want, 1)
 
 	document := []byte(`{"id":"capacity"}`)
 	key := testReplicatedApplyKey(t, database, document)

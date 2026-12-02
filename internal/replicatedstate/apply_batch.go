@@ -684,8 +684,14 @@ func (m *Machine) applyNormalBatch(
 			m.relations[ordinal].target.Collection.Generation()
 	}
 	m.state = working
+	firstState := !m.initialized
 	m.initialized = true
 	m.publication = publicationFromState(working)
+	if firstState {
+		if err := m.certifyFirstStateLocked(); err != nil {
+			return 0, raftmodel.Publication{}, err
+		}
+	}
 	if err := m.drainRetiredCaptureStepLocked(); err != nil {
 		return 0, raftmodel.Publication{}, err
 	}

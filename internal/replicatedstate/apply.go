@@ -3116,8 +3116,14 @@ func (m *Machine) persistTransitionRows(
 	}
 	m.binding = next.Binding
 	m.publishLogicalEpochs(next.Binding)
+	firstState := !m.initialized
 	m.initialized = true
 	m.publication = publicationFromState(next)
+	if firstState {
+		if err := m.certifyFirstStateLocked(); err != nil {
+			return err
+		}
+	}
 	if len(captureRecord) != 0 {
 		if err := m.capture.Published(transition); err != nil {
 			return errors.Join(ErrTransitionCapture, err)
@@ -3391,4 +3397,18 @@ func (m *Machine) catalogMutationCanSettleStale(command replication.CommandView)
 		command.ActivePolicyGeneration == b.ActivePolicyGeneration && command.ProtectionEpoch == b.ProtectionEpoch &&
 		command.SchemaGeneration == b.SchemaGeneration && command.ReplicaSetVersion <= m.state.ReplicaSetVersion &&
 		command.OwnershipEpoch <= b.OwnershipEpoch && command.RoutingVersion <= b.RoutingVersion && command.RouteGeneration <= b.RouteGeneration
+}
+
+// certifyFirstStateLocked makes the machine's first state durable in its
+// checkpoint group. A restart qualifies its log against an initialized apply
+// cut, so initialization cannot be left to whichever later operation happens
+// to checkpoint the group.
+func (m *Machine) certifyFirstStateLocked() error {
+	if m.checkpointGroup == nil {
+		return nil
+	}
+	if err := m.checkpointGroup.CertifyVisible(); err != nil {
+		return m.fail(err)
+	}
+	return nil
 }
