@@ -327,6 +327,10 @@ type checkpointGroupCertificate struct {
 type CheckpointGroup struct {
 	mu sync.Mutex
 
+	// certificateSync replaces the certificate file's durability barrier in
+	// tests. It is nil in production; see SetCertificateSyncForTesting.
+	certificateSync atomic.Pointer[func(*os.File) error]
+
 	log          *TxnLog
 	members      []checkpointGroupMember
 	namedMembers []NamedCollection
@@ -1239,8 +1243,8 @@ func checkpointGroupFromCertificateLocked(
 		maxSpanLast:      certificate.maxSpanLast,
 		certMaxApplySpan: certificate.maxApplySpan,
 		certMaxSpanTxn:   certificate.maxSpanTxn, certMaxSpanFirst: certificate.maxSpanFirst,
-		certMaxSpanLast:  certificate.maxSpanLast,
-		seedApplied: certificate.seedApplied, seedState: certificate.seedState,
+		certMaxSpanLast: certificate.maxSpanLast,
+		seedApplied:     certificate.seedApplied, seedState: certificate.seedState,
 		seedMember:          certificate.seedMember,
 		retentionApplied:    certificate.retentionApplied,
 		retentionCommitment: certificate.retentionCommitment,
@@ -3070,8 +3074,14 @@ func (g *CheckpointGroup) writeCertificateLocked(c checkpointGroupCertificate) e
 			return err
 		}
 	}
-	if err := g.file.Sync(); err != nil {
-		return journalCommitOutcomeUnknown(err)
+	syncErr := error(nil)
+	if hook := g.certificateSync.Load(); hook != nil {
+		syncErr = (*hook)(g.file)
+	} else {
+		syncErr = g.file.Sync()
+	}
+	if syncErr != nil {
+		return journalCommitOutcomeUnknown(syncErr)
 	}
 	g.certificateSyncs.Add(1)
 	if checkpointGroupFaultHook != nil {
@@ -3080,6 +3090,22 @@ func (g *CheckpointGroup) writeCertificateLocked(c checkpointGroupCertificate) e
 		}
 	}
 	return nil
+}
+
+// SetCertificateSyncForTesting installs a deterministic fault and latency seam
+// for the authenticated certificate's durability barrier. The hook runs exactly
+// where the real Sync runs, under the group lock and every lock its caller
+// holds, and must perform the Sync itself (or fail). Nil restores the real
+// barrier.
+func (g *CheckpointGroup) SetCertificateSyncForTesting(sync func(*os.File) error) {
+	if g == nil {
+		return
+	}
+	if sync == nil {
+		g.certificateSync.Store(nil)
+		return
+	}
+	g.certificateSync.Store(&sync)
 }
 
 func (g *CheckpointGroup) checkUsableLocked() error {
