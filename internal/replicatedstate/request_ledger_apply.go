@@ -215,6 +215,9 @@ func (m *Machine) planRequestLedgerCommand(
 		return planRequestLedgerCleanupPlanning(plan, command, rows, snapshot)
 	case requestledger.OperationRetireExpiredPlanning:
 		return planRequestLedgerRetireExpiredPlanning(plan, command, rows, snapshot)
+	case requestledger.OperationStageSinglePayload,
+		requestledger.OperationReleaseRoutePinCleanupPayload:
+		return planRequestLedgerFused(plan, command, rows, snapshot)
 	default:
 		// The inner decoder has already accepted the canonical operation. A
 		// newer-but-not-yet-integrated lifecycle operation must fail closed as

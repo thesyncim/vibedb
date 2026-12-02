@@ -61,6 +61,9 @@ type DurableRequestWaveResult struct {
 	// Head is the post-wave head, verified against the release CAS's state
 	// digest; Found is false when the wave recovered it by a read instead.
 	Head DurableRequestLifecycleRow
+	// PayloadBuildDeleted reports that the release CAS also ran the final
+	// payload-cleanup chunk, deleting the wave's build row.
+	PayloadBuildDeleted bool
 }
 
 type durableRequestWaveProposer interface {
@@ -277,8 +280,10 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 			failure = fmt.Errorf("gateway: wave %d %s: %w", wave.Ordinal, stage, failure)
 		}
 	}()
-	// releasedHead is the post-release head the release CAS's reply proved.
+	// releasedHead is the post-release head the release CAS's reply proved;
+	// payloadBuildDeleted reports that the same CAS removed the build row.
 	var releasedHead DurableRequestLifecycleRow
+	var payloadBuildDeleted bool
 	head, routePin, pending, readApplied, err := runner.openWaveRows(ctx, wave, keyDigest)
 	if err != nil {
 		return DurableRequestWaveResult{}, err
@@ -629,8 +634,7 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 			if recordErr != nil {
 				return DurableRequestWaveResult{}, errors.Join(recordErr, ErrDurableRequestConflict)
 			}
-			head, releasedHead, err = runner.applyRoutePin(ctx, wave, head, routePin, next,
-				requestledger.OperationRecordRoutePinReleased)
+			head, releasedHead, payloadBuildDeleted, err = runner.releaseRoutePin(ctx, wave, head, routePin, next)
 			if err != nil {
 				return DurableRequestWaveResult{}, err
 			}
@@ -648,7 +652,57 @@ func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context
 	}
 	return DurableRequestWaveResult{
 		Observation: observation, Revision: head.Revision, Head: releasedHead,
+		PayloadBuildDeleted: payloadBuildDeleted,
 	}, nil
+}
+
+// releaseRoutePin records the released route pin. When the wave staged a
+// payload, the same proposal also runs the first payload-cleanup chunk, as
+// one fused command that leaves exactly the records the two separate CASes
+// would.
+func (runner *DurableRequestLifecycleRunner) releaseRoutePin(
+	ctx context.Context,
+	wave DurableRequestWave,
+	head requestledger.HeadRecord,
+	prior requestledger.RoutePinRecord,
+	next requestledger.RoutePinRecord,
+) (requestledger.HeadRecord, DurableRequestLifecycleRow, bool, error) {
+	released, err := requestledger.MarkRoutePinReleased(head, next, head.Revision+1)
+	if err != nil {
+		return requestledger.HeadRecord{}, DurableRequestLifecycleRow{}, false, errors.Join(err, ErrDurableRequestConflict)
+	}
+	if released.CleanupBuildDigest == (requestledger.Digest{}) {
+		derived, verified, applyErr := runner.applyRoutePin(ctx, wave, head, prior, next,
+			requestledger.OperationRecordRoutePinReleased)
+		return derived, verified, false, applyErr
+	}
+	request, err := requestledger.NewPayloadCleanupRequest(
+		released, requestledger.MaxAckGCDeleteRows, math.MaxUint32,
+	)
+	if err != nil {
+		return requestledger.HeadRecord{}, DurableRequestLifecycleRow{}, false, errors.Join(err, ErrDurableRequestConflict)
+	}
+	chunk, err := requestledger.PlanPayloadCleanup(released, request)
+	if err != nil {
+		return requestledger.HeadRecord{}, DurableRequestLifecycleRow{}, false, errors.Join(err, ErrDurableRequestConflict)
+	}
+	cleaned, err := requestledger.AdvancePayloadCleanup(released, request, chunk, released.Revision+1)
+	if err != nil {
+		return requestledger.HeadRecord{}, DurableRequestLifecycleRow{}, false, errors.Join(err, ErrDurableRequestConflict)
+	}
+	result, err := runner.ledger.ApplyCAS(ctx, wave.Home, wave.Key, DurableRequestLifecycleCAS{
+		Operation:        requestledger.OperationReleaseRoutePinCleanupPayload,
+		ExpectedRevision: head.Revision, Revision: cleaned.Revision,
+		RoutePin: next, PayloadCleanup: request,
+	})
+	if err != nil {
+		return requestledger.HeadRecord{}, DurableRequestLifecycleRow{}, false, err
+	}
+	if result.Ledger.ResultCode != replicatedstate.ResultApplied {
+		return requestledger.HeadRecord{}, DurableRequestLifecycleRow{}, false, fmt.Errorf("gateway: ledger route release and cleanup result %d (expected revision %d, observed %d, phase %d): %w", result.Ledger.ResultCode, head.Revision, result.Ledger.Revision, result.Ledger.Phase, durableRequestLedgerRefusal(result.Ledger.ResultCode))
+	}
+	verified, _ := durableRequestVerifiedHead(result, cleaned)
+	return cleaned, verified, chunk.Final, nil
 }
 
 func (runner *DurableRequestLifecycleRunner) openWaveRows(

@@ -352,6 +352,16 @@ func durableRequestLifecycleCommand(
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = cas.PayloadCleanup.BuildDigest
 		command.Payload, err = requestledger.AppendPayloadCleanupRequest(nil, cas.PayloadCleanup)
+	case requestledger.OperationStageSinglePayload:
+		command.RequestDigest, command.PlanRoot = cas.PayloadBuild.RequestDigest, cas.PayloadBuild.PlanRoot
+		command.SubjectDigest = cas.PayloadBuild.BuildDigest
+		command.Payload, err = requestledger.AppendSinglePayload(nil, cas.PayloadBuild, cas.PayloadChunk)
+	case requestledger.OperationReleaseRoutePinCleanupPayload:
+		command.RequestDigest, command.PlanRoot = cas.RoutePin.RequestDigest, cas.RoutePin.PlanRoot
+		command.SubjectDigest, err = requestledger.ReleaseCleanupDigest(cas.RoutePin, cas.PayloadCleanup)
+		if err == nil {
+			command.Payload, err = requestledger.AppendReleaseCleanup(nil, cas.RoutePin, cas.PayloadCleanup)
+		}
 	case requestledger.OperationPrepareTerminal:
 		command.RequestDigest, command.PlanRoot = cas.Prepared.RequestDigest, cas.Prepared.PlanRoot
 		command.SubjectDigest = cas.Prepared.PreparedDigest

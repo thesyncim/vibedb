@@ -118,6 +118,16 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   digest, phase, revision, next step ordinal and planning-lease expiry index,
   enough to call `Replay` directly. The gateway's recovery driver consumes
   it ([abandoned requests](#abandoned-requests)).
+- **Fused ledger steps:** two sequences a fault-free wave always proposes
+  back to back are one command each. A payload of one chunk is begun,
+  staged and sealed by StageSinglePayload; a payload of more chunks keeps
+  the three-step path. The route-pin release and the first payload-cleanup
+  chunk are one ReleaseRoutePinCleanupPayload. Apply runs each replaced
+  command's own transition, in order, against the rows the previous one
+  left, so the durable records and byte accounting equal the sequence's; a
+  step that does not apply leaves nothing. An exact replay after a lost
+  reply returns the applied result, and a stale or different command is a
+  conflict that writes nothing.
 - **Replies that name the next head:** every ledger completion already
   carries a state digest of the record its operation wrote. After a route
   release or a payload-cleanup chunk the gateway derives the next head with

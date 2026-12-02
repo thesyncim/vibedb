@@ -119,6 +119,51 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 	return store.StageObserved(ctx, home, key, ordinal, target, command, commandEpoch, nil)
 }
 
+// stageSinglePayload begins, stages and seals a fresh one-chunk payload in
+// one fused proposal that leaves exactly the records the three separate
+// proposals would. fused is false, and nothing was proposed, when the payload
+// needs more than one chunk or does not fit one command.
+func (store *DurableRequestDynamicPayloadStore) stageSinglePayload(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+	build requestledger.PayloadBuildRecord,
+	exact []byte,
+) (requestledger.PayloadBuildRecord, bool, error) {
+	if build.ChunkCount != 1 {
+		return requestledger.PayloadBuildRecord{}, false, nil
+	}
+	chunk, err := requestledger.NewPayloadChunk(build, exact)
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	if _, err = requestledger.AppendSinglePayload(nil, build, chunk); errors.Is(err, requestledger.ErrTooLarge) {
+		return requestledger.PayloadBuildRecord{}, false, nil
+	} else if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	staged, err := requestledger.AdvancePayloadBuild(build, chunk, build.Revision+1)
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	sealed, err := requestledger.SealPayloadBuild(staged, staged.Revision+1)
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	result, err := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
+		Operation:        requestledger.OperationStageSinglePayload,
+		ExpectedRevision: 0, Revision: sealed.Revision,
+		PayloadBuild: build, PayloadChunk: chunk,
+	})
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, err
+	}
+	if result.Ledger.ResultCode != replicatedstate.ResultApplied {
+		return requestledger.PayloadBuildRecord{}, true, durableRequestLedgerRefusal(result.Ledger.ResultCode)
+	}
+	return sealed, true, nil
+}
+
 // StageObserved is Stage that starts from the head and build rows the same
 // wave's admission already read, when observation names this wave.
 func (store *DurableRequestDynamicPayloadStore) StageObserved(
@@ -187,6 +232,12 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 		)
 		if err != nil {
 			return DurableRequestDynamicPayload{}, errors.Join(err, ErrDurableRequestConflict)
+		}
+		if sealed, fused, fusedErr := store.stageSinglePayload(ctx, home, key, build, exact); fused || fusedErr != nil {
+			if fusedErr != nil {
+				return DurableRequestDynamicPayload{}, fusedErr
+			}
+			return durableRequestDynamicPayload(sealed, exact, uint64(len(target)))
 		}
 		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
 			Operation: requestledger.OperationBeginPayloadBuild,

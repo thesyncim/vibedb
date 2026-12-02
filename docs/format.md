@@ -156,6 +156,18 @@ builds fail closed.
   terminal-result length zero, and result, ACK-token and release certificate
   digests all equal to SHA-256 over the domain
   `vibedb/request-ledger/not-executed\x00` and the SHA-256 of the key digest.
+  StageSinglePayload (ledger operation 27, payload-build revision CAS from
+  absent to 3) carries the 392-byte Staging build record at revision 1
+  followed by its only chunk record; ReleaseRoutePinCleanupPayload (ledger
+  operation 28, head revision CAS to revision plus two) carries the Released
+  route-pin record followed by the 80-byte cleanup request, and its subject
+  is SHA-256 over the domain
+  `vibedb/request-ledger/release-route-pin-cleanup-payload\x00`, the route
+  pin's record digest, the build digest, and the little-endian row and byte
+  budgets. Each applies as the commands it replaces (BeginPayloadBuild,
+  StagePayloadChunk and SealPayload; RecordRoutePinReleased and the first
+  CleanupPayload chunk), in order and in one entry, and leaves the same
+  records.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).

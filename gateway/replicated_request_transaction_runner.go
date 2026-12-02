@@ -1171,7 +1171,7 @@ func (progress *durableDistributedProgress) command(
 		}
 		// The next wave starts from the verified head and the build row this
 		// cleanup deleted, instead of reading both again.
-		if final.Found && buildDeleted && final.Head.NextStepOrdinal == ordinal+1 {
+		if final.Found && (buildDeleted || waveResult.PayloadBuildDeleted) && final.Head.NextStepOrdinal == ordinal+1 {
 			progress.nextObservation = &DurableRequestPayloadObservation{Ordinal: ordinal + 1, Head: final}
 		}
 	} else if _, err = progress.runner.payloads.Cleanup(ctx, progress.execution.Home, progress.execution.Key.RequestKey); err != nil {
