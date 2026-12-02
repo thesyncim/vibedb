@@ -335,10 +335,16 @@ func TestFreeLogResidencyCrashAtEveryCommit(t *testing.T) {
 
 func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture) {
 	t.Helper()
+	// Every Put on the async-visible lanes is its own device commit, so they
+	// rewrite fewer rows to keep the matrix at a few dozen commits.
+	perRound := 200
+	if fixture.durability == DurabilityAsyncVisible || fixture.created == DurabilityAsyncVisible {
+		perRound = 20
+	}
 	workload := func(fs *Collection, nonResident *int) error {
 		want := map[string]string{}
 		for round := 0; round < 2; round++ {
-			rows := rowRange(fixture.rows)[round*100 : round*100+200]
+			rows := rowRange(fixture.rows)[round*100 : round*100+perRound]
 			for at := 0; at < len(rows); at += 20 {
 				if err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 70+round); err != nil {
 					return err
