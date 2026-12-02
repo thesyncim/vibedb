@@ -97,33 +97,57 @@ func assertFreeOwnershipExclusive(t *testing.T, fs *Collection, context string) 
 	}
 }
 
-// residencyFixture is a churned store whose free set spans more free-log
-// segments than the replay keeps resident: two churn rounds over 6000 rows
-// leave about a thousand scattered free extents, more than the segment budget
-// of a 1024-entry retired-extent table. It is built once per test binary.
-var residencyFixture struct {
-	sync.Once
+// residencyFixtures are churned stores, one per durability lane, whose free
+// sets span more free-log segments than the replay keeps resident: two churn
+// rounds over 6000 rows leave about a thousand scattered free extents, more
+// than the segment budget of a 1024-entry retired-extent table. Each is built
+// once per test binary.
+var residencyFixtures sync.Map // lane name -> *residencyFixtureEntry
+
+type residencyFixtureEntry struct {
+	once    sync.Once
 	image   storeImage
 	fixture retireFixture
+	err     error
+}
+
+// residencyLanes are the lanes the residency tests run on: the journaled
+// sync lane, buffered-visible, async-visible, and the chain-fence sync lane
+// (a store created async-visible and reopened DurabilitySync). The buffered
+// lane retires a whole deferred batch at Flush, which overflows a 1024-extent
+// table on a 6000-row store, so it gets a larger one.
+var residencyLanes = []retireFixture{
+	{rows: 6000, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024},
+	{rows: 6000, churnRounds: 2, durability: DurabilityBufferedVisible, maxRetired: 4096},
+	{rows: 6000, churnRounds: 2, durability: DurabilityAsyncVisible, maxRetired: 1024},
+	{rows: 6000, churnRounds: 2, durability: DurabilitySync, created: DurabilityAsyncVisible, maxRetired: 1024},
 }
 
 func residencyFixtureImage(t *testing.T) (storeImage, retireFixture) {
 	t.Helper()
-	residencyFixture.Do(func() {
-		residencyFixture.fixture = retireFixture{rows: 6000, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024}
+	return residencyLaneImage(t, residencyLanes[0])
+}
+
+func residencyLaneImage(t *testing.T, fixture retireFixture) (storeImage, retireFixture) {
+	t.Helper()
+	value, _ := residencyFixtures.LoadOrStore(fixture.String(), &residencyFixtureEntry{})
+	entry := value.(*residencyFixtureEntry)
+	entry.once.Do(func() {
+		entry.fixture = fixture
 		dir, err := os.MkdirTemp("", "free-residency-*")
 		if err != nil {
-			t.Fatal(err)
+			entry.err = err
+			return
 		}
 		defer os.RemoveAll(dir)
 		path := filepath.Join(dir, "store.vibe")
-		residencyFixture.fixture.write(t, path)
-		residencyFixture.image = captureStoreImage(t, path)
+		fixture.write(t, path)
+		entry.image = captureStoreImage(t, path)
 	})
-	if residencyFixture.image.store == nil {
-		t.Fatal("residency fixture was not built")
+	if entry.err != nil || entry.image.store == nil {
+		t.Fatalf("residency fixture %v was not built: %v", fixture, entry.err)
 	}
-	return residencyFixture.image, residencyFixture.fixture
+	return entry.image, entry.fixture
 }
 
 // openWithResidency opens path with the replay keeping at most budget
@@ -137,6 +161,24 @@ func openWithResidency(t *testing.T, path string, fixture retireFixture, budget 
 		fs.freeResidentBudget = budget
 	}
 	return file, fs
+}
+
+// evictFreeSegments makes clean resident segments nonresident, the way a
+// full allocator arena evicts them, on a store whose free set fits in memory
+// whole (a lane with a recovery journal, whose open replays every segment, or
+// a larger retired-extent table), so the residency paths run there too.
+func evictFreeSegments(t *testing.T, fs *Collection) {
+	t.Helper()
+	if !fs.freeLoaded || fs.freeNonResident > 0 {
+		return
+	}
+	fs.writer.Lock()
+	defer fs.writer.Unlock()
+	fs.freeResidentBudget = 1
+	err := fs.makeReusableRoom(cap(fs.reusable)-len(fs.reusable)+1, nil)
+	if err != nil && !errors.Is(err, storeio.ErrRetiredExtentCapacity) {
+		t.Fatalf("evict free segments: %v", err)
+	}
 }
 
 // TestFreeLogNonResidentSegmentHoldsNothingInMemory reopens a fragmented
@@ -179,12 +221,19 @@ func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
 // cycle the closed file must verify clean, which checks the free set against
 // an independent model of the file: every byte below the file end is
 // reachable, free, free-log, or the layout prefix, and nothing is two of
-// them.
+// them. Set VIBEDB_FREE_RESIDENCY_LONG=1 to run 20 seeds of 200 steps.
 func TestFreeLogResidencyDifferential(t *testing.T) {
 	image, fixture := residencyFixtureImage(t)
 	seeds := []uint64{1, 2, 3}
 	steps := 24
-	if testing.Short() {
+	switch {
+	case os.Getenv("VIBEDB_FREE_RESIDENCY_LONG") != "":
+		// Nightly-style: 20 seeds of 200 steps each.
+		seeds, steps = make([]uint64, 20), 200
+		for i := range seeds {
+			seeds[i] = uint64(i + 1)
+		}
+	case testing.Short():
 		seeds, steps = seeds[:1], 10
 	}
 	for _, seed := range seeds {
@@ -268,18 +317,34 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 
 // TestFreeLogResidencyCrashAtEveryCommit crashes a reopen-and-write workload,
 // whose folds read nonresident segments back and publish pages that become
-// their extents' only holder, at every device commit. Every image must open,
-// keep the single-holder and mirror invariants through further writes, and
-// verify clean.
+// their extents' only holder, at every device commit on the journaled sync,
+// buffered-visible, async-visible, and chain-fence sync lanes. Every image
+// must open, keep the single-holder and mirror invariants through further
+// writes, and verify clean.
 func TestFreeLogResidencyCrashAtEveryCommit(t *testing.T) {
 	if testing.Short() {
-		t.Skip("crash matrix over a 6000-row store")
+		t.Skip("crash matrix over 6000-row stores")
 	}
-	image, fixture := residencyFixtureImage(t)
-	workload := func(fs *Collection) error {
+	for _, lane := range residencyLanes {
+		t.Run(lane.String(), func(t *testing.T) {
+			image, fixture := residencyLaneImage(t, lane)
+			residencyCrashMatrix(t, image, fixture)
+		})
+	}
+}
+
+func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture) {
+	t.Helper()
+	// Every Put on the async-visible lanes is its own device commit, so they
+	// rewrite fewer rows to keep the matrix at a few dozen commits.
+	perRound := 200
+	if fixture.durability == DurabilityAsyncVisible || fixture.created == DurabilityAsyncVisible {
+		perRound = 20
+	}
+	workload := func(fs *Collection, nonResident *int) error {
 		want := map[string]string{}
 		for round := 0; round < 2; round++ {
-			rows := rowRange(fixture.rows)[round*100 : round*100+200]
+			rows := rowRange(fixture.rows)[round*100 : round*100+perRound]
 			for at := 0; at < len(rows); at += 20 {
 				if err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 70+round); err != nil {
 					return err
@@ -287,36 +352,50 @@ func TestFreeLogResidencyCrashAtEveryCommit(t *testing.T) {
 				if err := fs.Flush(); err != nil {
 					return err
 				}
+				evictFreeSegments(t, fs)
+				*nonResident = max(*nonResident, fs.freeNonResident)
 			}
 		}
 		return nil
 	}
-	pass := func(plan storeio.FaultPlan) (storeImage, int, bool) {
+	pass := func(plan storeio.FaultPlan) (storeImage, int, bool, int) {
 		fc := &faultController{plan: plan}
 		prev := storeCommitterFactory
 		storeCommitterFactory = fc.factory()
 		defer func() { storeCommitterFactory = prev }()
 		path := writeStoreImage(t, image)
 		_, fs := openWithResidency(t, path, fixture, 1)
-		err := workload(fs)
+		evictFreeSegments(t, fs)
+		nonResident := 0
+		err := workload(fs, &nonResident)
 		crashed := captureStoreImage(t, path)
 		_ = fs.Close()
 		if err != nil && !fc.device.Faulted() {
 			t.Fatalf("workload failed with no fault: %v", err)
 		}
-		return crashed, fc.device.Commits(), fc.device.Faulted()
+		return crashed, fc.device.Commits(), fc.device.Faulted(), nonResident
 	}
-	_, commits, faulted := pass(storeio.FaultPlan{})
+	_, commits, faulted, nonResident := pass(storeio.FaultPlan{})
 	if faulted || commits == 0 {
 		t.Fatalf("probe: commits=%d faulted=%v", commits, faulted)
 	}
-	t.Logf("probe: %d device commits", commits)
+	if nonResident == 0 {
+		// The async-visible lanes reclaim and coalesce eagerly: this fixture's
+		// whole free set is one 16-extent segment, which a budget of one keeps
+		// resident, so the lane has no nonresident state to crash in.
+		t.Skipf("probe: no segment was ever nonresident over %d commits; the lane's free set fits one segment", commits)
+	}
+	t.Logf("probe: %d device commits, at most %d nonresident segments", commits, nonResident)
 	for _, phase := range []storeio.FaultPhase{storeio.FaultAfterRootWrite, storeio.FaultTornRoot, storeio.FaultAfterBarrier} {
+		fired := 0
 		for commit := range commits {
 			label := fmt.Sprintf("commit%d/phase%d", commit, phase)
-			crashed, _, fired := pass(storeio.FaultPlan{Commit: commit, Phase: phase})
-			if !fired {
-				t.Fatalf("%s: fault never fired", label)
+			crashed, _, ok, _ := pass(storeio.FaultPlan{Commit: commit, Phase: phase})
+			// The async lanes coalesce unwaited roots into a varying number
+			// of commits, so a late ordinal may not be reached; that pass is
+			// a clean run and is still checked.
+			if ok {
+				fired++
 			}
 			path := writeStoreImage(t, crashed)
 			file, fs := openWithResidency(t, path, fixture, 1)
@@ -330,6 +409,9 @@ func TestFreeLogResidencyCrashAtEveryCommit(t *testing.T) {
 			if report, err := Verify(file); err != nil || !report.OK() {
 				t.Fatalf("%s: verify: %v %+v", label, err, report.Findings)
 			}
+		}
+		if fired < commits*9/10 {
+			t.Fatalf("phase %d fired at %d of %d commits", phase, fired, commits)
 		}
 	}
 }
@@ -369,5 +451,108 @@ func TestFreeLogResidencyBookkeepingAllocatesNothing(t *testing.T) {
 	})
 	if allocations != 0 {
 		t.Fatalf("residency bookkeeping allocations = %g, want 0", allocations)
+	}
+}
+
+// restorePreFixHolders puts back into memory every allocatable extent the
+// nonresident segment pages list, recreating the state the store reached
+// before nonresident pages became their extents' only holder.
+func restorePreFixHolders(t *testing.T, fs *Collection) int {
+	t.Helper()
+	floor := fs.effectiveRecoveryFloor(fs.state.Load().root.Generation)
+	restored := 0
+	for _, extent := range nonResidentFreeExtents(t, fs) {
+		if extent.RetiredGeneration >= floor {
+			continue
+		}
+		at := freeLowerBound(fs.reusable, extent.Offset)
+		if at < len(fs.reusable) && fs.reusable[at].Offset == extent.Offset {
+			continue
+		}
+		if len(fs.reusable) == min(cap(fs.reusable), fs.freeSetLimit) {
+			break
+		}
+		fs.reusable = fs.reusable[:len(fs.reusable)+1]
+		copy(fs.reusable[at+1:], fs.reusable[at:])
+		fs.reusable[at] = extent
+		restored++
+	}
+	if err := fs.rebuildReusableIndex(); err != nil {
+		t.Fatal(err)
+	}
+	return restored
+}
+
+// verifyLiveCopy verifies a copy of the store file as it stands, so the
+// open collection can go on writing.
+func verifyLiveCopy(t *testing.T, fs *Collection) VerifyReport {
+	t.Helper()
+	if err := flushPhysicalForTest(fs); err != nil {
+		t.Fatal(err)
+	}
+	path := writeStoreImage(t, captureStoreImage(t, fs.file.Name()))
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	report, err := Verify(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return report
+}
+
+// TestFreeLogStaleNonResidentPageNeverAdvertisesALivePage is the worse case
+// of the residency defect. When memory also holds the extents a nonresident
+// page lists, an allocation takes one from memory while the page still lists
+// it as free; the next fold that reads the page back writes that extent into
+// the free set although a live page now occupies it. The test recreates that
+// state after every write (pre-fix) and shows Verify then finds a live page
+// in the free set, and shows the store as it is never reaches it.
+func TestFreeLogStaleNonResidentPageNeverAdvertisesALivePage(t *testing.T) {
+	image, fixture := residencyFixtureImage(t)
+	for _, preFix := range []bool{true, false} {
+		t.Run(fmt.Sprintf("prefix%v", preFix), func(t *testing.T) {
+			path := writeStoreImage(t, image)
+			_, fs := openWithResidency(t, path, fixture, 1)
+			want := map[string]string{}
+			restored := 0
+			for round := 0; round < 6; round++ {
+				rows := rowRange(fixture.rows)[round*100 : round*100+200]
+				for at := 0; at < len(rows); at += 20 {
+					err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 80+round)
+					if err == nil {
+						err = flushPhysicalForTest(fs)
+					}
+					if err != nil {
+						if preFix {
+							t.Fatalf("round %d: the store failed closed before publishing a live page: %v", round, err)
+						}
+						t.Fatalf("round %d: %v", round, err)
+					}
+					report := verifyLiveCopy(t, fs)
+					for _, finding := range report.Findings {
+						if finding.Kind == "free-overlap" || finding.Kind == "overlap" {
+							if preFix {
+								t.Logf("pre-fix state published a live page as free after %d restored holders: %+v", restored, finding)
+								return
+							}
+							t.Fatalf("a live page is in the free set: %+v", finding)
+						}
+					}
+					if !report.OK() {
+						t.Fatalf("verify: %+v", report.Findings)
+					}
+					if preFix && fs.freeLoaded {
+						restored += restorePreFixHolders(t, fs)
+					}
+				}
+			}
+			if preFix {
+				t.Fatalf("the pre-fix state never published a live page (%d holders restored)", restored)
+			}
+			assertFreeOwnershipExclusive(t, fs, "end")
+		})
 	}
 }
