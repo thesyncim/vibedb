@@ -651,6 +651,15 @@ type Collection struct {
 	freeFoldRanges  [][2]int
 	freeFoldOrder   []freeFoldSlot
 	freeFoldPages   []storeio.TransactionPage
+	// freeFoldEdits are the allocations the last fold made from the free set
+	// after it had cut its segment pages, so they postdate those pages. A
+	// page read back from disk is combined with them before anything trusts
+	// it. freeFoldEditsNext collects the edits of a fold being staged.
+	freeFoldEdits     []storeio.FreeDelta
+	freeFoldEditsNext []storeio.FreeDelta
+	// freeNonResidentRanges is commit-time scratch naming the offset ranges
+	// the last fold left on disk only.
+	freeNonResidentRanges [][2]uint64
 
 	freePending        []storeio.FreeDelta
 	freeDeltas         []storeio.FreeDelta

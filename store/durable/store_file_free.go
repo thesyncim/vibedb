@@ -571,6 +571,7 @@ func (c *Collection) foldFreeLog(
 	state *fileStoreState,
 	liveCount, foldLimit int,
 ) (freeLogCommit, error) {
+	c.freeFoldEditsNext = c.freeFoldEditsNext[:0]
 	if liveCount == 0 && len(c.retireScratch) == 0 && c.reclaimer.PendingCount() == 0 &&
 		len(c.freeIndexPages) == 0 && len(c.freeDeltaPages) == 0 && len(c.freeSegments) == 0 {
 		// An empty free set with no on-disk free-log pages to retire is fully
@@ -763,6 +764,7 @@ func (c *Collection) loadDirtySegments(
 			lease.Release()
 			return nil, err
 		}
+		start := len(dst)
 		for rank := range view.Len() {
 			extent, ok := view.ExtentAt(rank)
 			if !ok {
@@ -772,21 +774,14 @@ func (c *Collection) loadDirtySegments(
 			dst = append(dst, extent)
 		}
 		lease.Release()
+		loaded, err := c.overlayFreeFoldEdits(dst[start:], i)
+		if err != nil {
+			return nil, err
+		}
+		dst = dst[:start+len(loaded)]
 		c.freeReadBack[i] = true
 	}
 	return dst, nil
-}
-
-// anyFreeSegmentLoaded reports whether this fold had to read a segment it did
-// not already hold, which decides whether a whole-set rebuild may claim to be
-// resident afterwards.
-func (c *Collection) anyFreeSegmentLoaded() bool {
-	for _, loaded := range c.freeReadBack {
-		if loaded {
-			return true
-		}
-	}
-	return false
 }
 
 func compareFreeExtentOffset(a, b storeio.FreeExtent) int {
@@ -842,7 +837,20 @@ func (c *Collection) planFreeFoldFor(
 	live []storeio.FreeExtent, foldLimit int,
 ) (freeFoldPlan, error) {
 	plan := freeFoldPlan{rebuilt: c.freeFoldRanges[:0], order: c.freeFoldOrder[:0]}
-	appendRebuilt := func(lo, hi int, fromDisk bool) error {
+	// readBack reports whether a page built from live[start:end] holds an
+	// extent this fold read from a nonresident segment. Only such a page is
+	// published nonresident: memory holds none of its disk-loaded extents, and
+	// commitFreeLog then hands the page the memory-held ones too, so the page
+	// is their single holder.
+	readBack := func(start, end int) bool {
+		for _, extent := range live[start:end] {
+			if i := c.segmentOfFreeOffset(extent.Offset); i >= 0 && i < len(c.freeReadBack) && c.freeReadBack[i] {
+				return true
+			}
+		}
+		return false
+	}
+	appendRebuilt := func(lo, hi int) error {
 		// An empty range emits nothing: a dirty segment whose extents have all
 		// been consumed simply stops existing, and allocating a page for it
 		// would leave an unstaged page that fails publication.
@@ -853,18 +861,19 @@ func (c *Collection) planFreeFoldFor(
 			}
 			plan.order = append(plan.order, freeFoldSlot{
 				rebuilt: len(plan.rebuilt), fresh: true,
-				// A segment rebuilt out of pages this fold had to read is not
-				// resident afterwards: the extents went into the fold's scratch,
-				// not into the allocator's array, so the next fold must read it
-				// again rather than trust a span that does not describe it.
-				resident: !fromDisk,
+				// A page holding extents this fold had to read is not resident
+				// afterwards: those extents went into the fold's scratch, not into
+				// the allocator's array, so the next reader must take the page as
+				// the truth about its range rather than trust a span that does not
+				// describe it.
+				resident: !readBack(start, end),
 			})
 			plan.rebuilt = append(plan.rebuilt, [2]int{start, end})
 		}
 		return nil
 	}
 	if c.freeDirtyAll || len(c.freeSegments) == 0 {
-		if err := appendRebuilt(0, len(live), c.anyFreeSegmentLoaded()); err != nil {
+		if err := appendRebuilt(0, len(live)); err != nil {
 			return freeFoldPlan{}, err
 		}
 		c.freeFoldRanges, c.freeFoldOrder = plan.rebuilt, plan.order
@@ -901,7 +910,7 @@ func (c *Collection) planFreeFoldFor(
 		// also owns everything below its own first offset, and the last owns
 		// everything above, so the partition covers the whole file however far
 		// the free set has moved since the index was written.
-		if err := appendRebuilt(lo, hi, i < len(c.freeReadBack) && c.freeReadBack[i]); err != nil {
+		if err := appendRebuilt(lo, hi); err != nil {
 			return freeFoldPlan{}, err
 		}
 	}
@@ -1139,6 +1148,9 @@ func (c *Collection) promoteFreeSegment(
 		previousEnd = end
 	}
 	lease.Release()
+	if loaded, err = c.overlayFreeFoldEdits(loaded, segmentRank); err != nil {
+		return err
+	}
 	c.freeImageScratch = loaded
 	defer func() {
 		clear(c.freeImageScratch)
@@ -1417,6 +1429,15 @@ func (c *Collection) writeFreeDeltaChain(
 		}
 		c.freeNewDelta = append(c.freeNewDelta, pages[i].Ref())
 	}
+	if folded {
+		// A fold's chain is exactly the allocations it made after cutting its
+		// segment pages. Keep them: until the next fold they are the only
+		// record of how those pages differ from the free set.
+		if len(c.freeDeltas) > cap(c.freeFoldEditsNext) {
+			return freeLogCommit{}, storeio.ErrRetiredExtentCapacity
+		}
+		c.freeFoldEditsNext = append(c.freeFoldEditsNext[:0], c.freeDeltas...)
+	}
 	head := pages[allocated-1]
 	c.nextInlineFree = storeio.NewInlineFreeDelta(head.Ref(), indexHead)
 	return freeLogCommit{
@@ -1597,13 +1618,122 @@ func (c *Collection) commitFreeLog(commit freeLogCommit) {
 		c.freeResident = append(c.freeResident[:0], c.freeNewResident...)
 		c.freeIndexPages = append(c.freeIndexPages[:0], c.freeNewIndex...)
 		c.freeDeltaPages = append(c.freeDeltaPages[:0], c.freeNewDelta...)
+		c.freeFoldEdits, c.freeFoldEditsNext = c.freeFoldEditsNext, c.freeFoldEdits[:0]
 		c.resetFreeNonResident()
+		c.releaseNonResidentHolders()
 		c.resetFreeDirty()
+		// The fold cut its pages before allocating its own pages from the free
+		// set, so the segments it allocated from differ from their pages by
+		// exactly those edits. They stay dirty until the next fold rewrites
+		// them; carrying one forward clean would drop the edits with the chain
+		// that recorded them.
+		for _, edit := range c.freeFoldEdits {
+			c.markFreeDirty(edit.Extent.Offset)
+		}
 		c.freeFoldRequired = false
 	} else {
 		c.freeDeltaPages = append(c.freeDeltaPages, c.freeNewDelta...)
 	}
 	c.freePending = c.freePending[:0]
+}
+
+// releaseNonResidentHolders makes each nonresident segment page the only
+// holder of the extents in its range. A fold writes into a page every free
+// extent in that page's range, including ones memory still holds: allocatable
+// extents in c.reusable and fenced ones in the reclaimer. If memory kept them,
+// the next read of the page would count each twice, or count as free an
+// extent memory has since handed out. So memory lets them go here, after the
+// fold is published. Reading the page back restores them exactly as a replay
+// at open does: allocatable ones into c.reusable, and ones still fenced by
+// their retired generation into the reclaimer.
+func (c *Collection) releaseNonResidentHolders() {
+	ranges := c.freeNonResidentRanges[:0]
+	for i, segment := range c.freeSegments {
+		if i < len(c.freeResident) && c.freeResident[i] {
+			continue
+		}
+		low, high := segment.FirstOffset, ^uint64(0)
+		if i == 0 {
+			low = 0
+		}
+		if i+1 < len(c.freeSegments) {
+			high = c.freeSegments[i+1].FirstOffset
+		}
+		if n := len(ranges); n != 0 && ranges[n-1][1] == low {
+			ranges[n-1][1] = high
+			continue
+		}
+		ranges = append(ranges, [2]uint64{low, high})
+	}
+	c.freeNonResidentRanges = ranges
+	if len(ranges) == 0 {
+		return
+	}
+	kept, at := c.reusable[:0], 0
+	for _, extent := range c.reusable {
+		for at < len(ranges) && ranges[at][1] <= extent.Offset {
+			at++
+		}
+		if at < len(ranges) && ranges[at][0] <= extent.Offset {
+			continue
+		}
+		kept = append(kept, extent)
+	}
+	if len(kept) != len(c.reusable) {
+		clear(c.reusable[len(kept):])
+		c.reusable = kept
+		if !c.freeExtentIndex.Rebuild(c.reusable, c.freeExtentMaxima) {
+			// As in finalizeReusable: publication has succeeded, so leave an
+			// index that makes the next writer fail closed.
+			c.freeExtentIndex = storeio.FreeExtentIndex{}
+		}
+	}
+	c.reclaimer.ForgetPendingRanges(ranges)
+}
+
+// overlayFreeFoldEdits brings extents read from segment rank's page up to
+// date with the last fold's own allocations in that segment's range, in place.
+// Those allocations postdate the page and are recorded nowhere else in
+// memory; a page read without them would advertise as free the pages that
+// fold wrote.
+func (c *Collection) overlayFreeFoldEdits(
+	extents []storeio.FreeExtent, rank int,
+) ([]storeio.FreeExtent, error) {
+	for _, edit := range c.freeFoldEdits {
+		if c.segmentOfFreeOffset(edit.Extent.Offset) != rank {
+			continue
+		}
+		at := freeLowerBound(extents, edit.Extent.Offset)
+		found := at < len(extents) && extents[at].Offset == edit.Extent.Offset
+		if edit.Op == storeio.FreeOpDelete {
+			if !found {
+				return extents, fmt.Errorf(
+					"%w: fold edit deletes an extent its segment page does not hold",
+					storeio.ErrFreeLogCorrupt,
+				)
+			}
+			copy(extents[at:], extents[at+1:])
+			extents[len(extents)-1] = storeio.FreeExtent{}
+			extents = extents[:len(extents)-1]
+			continue
+		}
+		if found {
+			extents[at] = edit.Extent
+			continue
+		}
+		if len(extents) == cap(extents) {
+			return extents, storeio.ErrRetiredExtentCapacity
+		}
+		extents = extents[:len(extents)+1]
+		copy(extents[at+1:], extents[at:])
+		extents[at] = edit.Extent
+	}
+	for i := 1; i < len(extents); i++ {
+		if extents[i-1].Offset+extents[i-1].Length > extents[i].Offset {
+			return extents, fmt.Errorf("%w: segment page and fold edits overlap", storeio.ErrFreeLogCorrupt)
+		}
+	}
+	return extents, nil
 }
 
 // resetFreeDirty declares every published segment to match the in-memory set,
@@ -1724,6 +1854,14 @@ func (c *Collection) liveReusable() int {
 func (c *Collection) freeFoldThreshold() int {
 	return min(storeio.FreeLogMaxChainPages,
 		max(freeLogMinFoldChain, c.freeDirtySegments()+len(c.freeIndexPages)))
+}
+
+// freeFoldEditCapacity bounds the edits one fold makes to the free set by
+// allocating its own pages: at most its reserve of segment, index, and delta
+// pages, each stated as at most a delete and a set.
+func freeFoldEditCapacity(foldLimit int) int {
+	return 2 * (max(foldLimit, storeio.FreeLogMaxFoldSegments) +
+		storeio.FreeLogMaxIndexPages + storeio.FreeLogMaxDeltaPages)
 }
 
 func freeLogPageCount(records, perPage int) int {
