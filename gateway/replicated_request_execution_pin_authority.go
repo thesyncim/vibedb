@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -319,10 +320,42 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 				transition.NextControllerEpoch = read.Record.ControllerEpoch
 			}
 		}
-		if _, proposeErr := session.ExecutionPin(authorizedCtx, transition); proposeErr != nil {
+		result, proposeErr := session.ExecutionPin(authorizedCtx, transition)
+		if proposeErr != nil {
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, proposeErr
 		}
+		// An applied transition's own proof is the lease it installed: no
+		// read is needed to learn it. A refused one is re-read.
+		if acquire, lease, ok := durableRequestPinProofLease(result, transition); ok {
+			return route, acquire, lease, nil
+		}
 	}
+}
+
+// durableRequestPinProofLease returns the acquisition and lease certificates
+// an applied Acquire, Renew or Recover installed, read from its completion
+// proof. The session already bound the completion to the exact command; the
+// proof must also name exactly the controller, epoch and expiry the command
+// requested. Every later side effect still passes the fence's fresh read.
+func durableRequestPinProofLease(
+	result NativeResult,
+	transition executionpin.Command,
+) (executionpin.AcquireCertificate, executionpin.LeaseCertificate, bool) {
+	completion := result.Completion
+	if completion.ResultCode != replicatedstate.ResultApplied ||
+		completion.ResultFormat != replicatedstate.ResultFormatExecutionPin {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	proof, err := executionpin.OpenCompletion(completion.InlineResult)
+	if err != nil || proof.Operation != transition.Operation || !proof.Found ||
+		proof.Status != executionpin.StatusActive || proof.Acquire.PinID != transition.PinID ||
+		proof.Acquire.Binding != transition.Binding || proof.Lease.PinID != transition.PinID ||
+		proof.Lease.Controller != transition.NextController ||
+		proof.Lease.ControllerEpoch != transition.NextControllerEpoch ||
+		proof.Lease.LeaseExpiry != transition.NextLeaseExpiry {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	return proof.Acquire, proof.Lease, true
 }
 
 // durableRequestPinRetryWaitCap bounds the pause between Recover rounds.

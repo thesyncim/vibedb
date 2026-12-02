@@ -27,6 +27,7 @@ type kernelPinClient struct {
 	applied    uint64
 	clock      int64
 	operations [8]int
+	reads      int
 }
 
 func (c *kernelPinClient) setClock(wall int64) {
@@ -55,6 +56,7 @@ func (c *kernelPinClient) DoReplicated(_ context.Context, endpoint ReplicatedEnd
 	case shardservice.ReplicatedProbe:
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedHandshake, HasState: true, State: state}, nil
 	case shardservice.ReplicatedExecutionPinRead:
+		c.reads++
 		value, err := shardservice.AppendReplicatedExecutionPinReadValue(nil, shardservice.ReplicatedExecutionPinReadValue{
 			Found: c.found, Record: c.record, CommitClock: hlc.Timestamp{WallTime: c.clock},
 		})
@@ -244,6 +246,38 @@ func TestDurableRequestPinRenewerKeepsALongWaveLeaseUntilReleased(t *testing.T) 
 	if recovered.ExecutionPinLease.ControllerEpoch != 2 || f.client.counts()[executionpin.OperationRecover] != 1 {
 		t.Fatalf("recovered lease = %+v proposals = %v", recovered.ExecutionPinLease, f.client.counts())
 	}
+}
+
+// An applied Acquire or Renew returns the lease from its own completion
+// proof: the gateway reads the pin once before proposing and not again.
+func TestDurableRequestPinTransitionReturnsItsProofLease(t *testing.T) {
+	f := newRenewerFixture(t)
+	execution := f.acquire(t)
+	f.client.mu.Lock()
+	reads := f.client.reads
+	record := f.client.record
+	f.client.mu.Unlock()
+	if reads != 1 || execution.ExecutionPinLease != mustLease(t, record) {
+		t.Fatalf("acquire read the pin %d times; lease %+v", reads, execution.ExecutionPinLease)
+	}
+	f.advance(21 * time.Second)
+	lease, err := f.authority.RenewIfDue(t.Context(), execution)
+	f.client.mu.Lock()
+	reads = f.client.reads
+	record = f.client.record
+	f.client.mu.Unlock()
+	if err != nil || reads != 2 || lease != mustLease(t, record) || lease.Revision != 2 {
+		t.Fatalf("renewal read the pin %d times in all; lease %+v err %v", reads, lease, err)
+	}
+}
+
+func mustLease(t *testing.T, record executionpin.Record) executionpin.LeaseCertificate {
+	t.Helper()
+	lease, ok := record.LeaseCertificate()
+	if !ok {
+		t.Fatal("record has no lease")
+	}
+	return lease
 }
 
 // A renewal that finds the lease already lapsed does not resurrect it: the

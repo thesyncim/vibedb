@@ -870,7 +870,8 @@ func TestIssuerHighwaterCanonicalAntiResurrection(t *testing.T) {
 		OperationRecordRoutePinAcquiredPutPending != 24 ||
 		OperationAdvanceBeginRoutePinRelease != 25 ||
 		OperationRetireExpiredPlanning != 26 ||
-		LastOperation != OperationRetireExpiredPlanning {
+		OperationStageSinglePayload != 27 || OperationReleaseRoutePinCleanupPayload != 28 ||
+		LastOperation != OperationReleaseRoutePinCleanupPayload {
 		t.Fatal("issuer highwater operation code changed")
 	}
 	wrongSubject := command
@@ -1094,8 +1095,11 @@ func TestRevisionMatrixAndSemanticsSentinels(t *testing.T) {
 		c.Operation = op
 		if op == OperationCreate || op == OperationBeginPayloadBuild || op == OperationOpenIssuerLane {
 			c.ExpectedRevision, c.Revision = 0, 1
+		} else if op == OperationStageSinglePayload {
+			c.ExpectedRevision, c.Revision = 0, 3
 		} else if op == OperationRecordRoutePinAcquiredPutPending ||
-			op == OperationAdvanceBeginRoutePinRelease || op == OperationRetireExpiredPlanning {
+			op == OperationAdvanceBeginRoutePinRelease || op == OperationRetireExpiredPlanning ||
+			op == OperationReleaseRoutePinCleanupPayload {
 			c.ExpectedRevision, c.Revision = 8, 10
 		} else {
 			c.ExpectedRevision, c.Revision = 8, 9
@@ -1105,8 +1109,12 @@ func TestRevisionMatrixAndSemanticsSentinels(t *testing.T) {
 		}
 		invalid := [][2]uint64{{9, 9}, {9, 11}, {10, 9}, {math.MaxUint64, 0}}
 		if op == OperationRecordRoutePinAcquiredPutPending ||
-			op == OperationAdvanceBeginRoutePinRelease || op == OperationRetireExpiredPlanning {
+			op == OperationAdvanceBeginRoutePinRelease || op == OperationRetireExpiredPlanning ||
+			op == OperationReleaseRoutePinCleanupPayload {
 			invalid = [][2]uint64{{9, 9}, {9, 10}, {10, 9}, {math.MaxUint64 - 1, 0}}
+		}
+		if op == OperationStageSinglePayload {
+			invalid = [][2]uint64{{0, 1}, {0, 2}, {1, 3}, {0, 4}}
 		}
 		for _, pair := range invalid {
 			c.ExpectedRevision, c.Revision = pair[0], pair[1]

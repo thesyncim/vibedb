@@ -82,8 +82,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   proposes no renewal. The request stops its renewals at its terminal stage,
   waiting out a renewal in flight so its Release matches the current lease,
   and on return or cancellation; a renewal that finds the lease lapsed or
-  taken over stops, and the request's next acquisition recovers it. A
-  different
+  taken over stops, and the request's next acquisition recovers it. An
+  applied Acquire, Renew or Recover returns its lease from its own
+  completion proof, with no read after it, and a wave whose held lease is
+  not yet due skips the pin re-read before admission; the side-effect fence
+  still reads the pin before every side effect. A different
   controller takes over only with a Recover that applies once the commit
   clock has reached the expiry; the Recover bumps the epoch, and every
   pin-guarded command carries the epoch and is refused on a mismatch. The
@@ -115,6 +118,26 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   digest, phase, revision, next step ordinal and planning-lease expiry index,
   enough to call `Replay` directly. The gateway's recovery driver consumes
   it ([abandoned requests](#abandoned-requests)).
+- **Fused ledger steps:** two sequences a fault-free wave always proposes
+  back to back are one command each. A payload of one chunk is begun,
+  staged and sealed by StageSinglePayload; a payload of more chunks keeps
+  the three-step path. The route-pin release and the first payload-cleanup
+  chunk are one ReleaseRoutePinCleanupPayload. Apply runs each replaced
+  command's own transition, in order, against the rows the previous one
+  left, so the durable records and byte accounting equal the sequence's; a
+  step that does not apply leaves nothing. An exact replay after a lost
+  reply returns the applied result, and a stale or different command is a
+  conflict that writes nothing.
+- **Replies that name the next head:** every ledger completion already
+  carries a state digest of the record its operation wrote. After a route
+  release or a payload-cleanup chunk the gateway derives the next head with
+  the same transition the replicas ran and accepts it only when its bytes
+  hash to that digest; the next wave then starts from that head and from the
+  build row the final cleanup chunk deleted, without reading either. A head
+  that does not match is read, as before. This adds no bytes to any reply:
+  carrying the head itself would have added its full encoding, kilobytes
+  with an inline plan, to every completion or Propose reply, while the
+  32-byte digest is already there.
 
 ### Ledger byte accounting
 

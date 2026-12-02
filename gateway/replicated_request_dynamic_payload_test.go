@@ -82,6 +82,25 @@ func (ledger *dynamicPayloadLedger) ApplyCAS(
 		if err == nil {
 			ledger.build = next
 		}
+	case requestledger.OperationStageSinglePayload:
+		// The fused begin, stage and seal of a one-chunk payload.
+		if ledger.build != (requestledger.PayloadBuildRecord{}) {
+			if ledger.build.BuildDigest != cas.PayloadBuild.BuildDigest {
+				return DurableRequestLifecycleCASResult{}, ErrDurableRequestConflict
+			}
+			break
+		}
+		var staged, sealed requestledger.PayloadBuildRecord
+		staged, err = requestledger.AdvancePayloadBuild(cas.PayloadBuild, cas.PayloadChunk, 2)
+		if err == nil {
+			sealed, err = requestledger.SealPayloadBuild(staged, 3)
+		}
+		if err == nil {
+			chunk := cas.PayloadChunk
+			chunk.Data = bytes.Clone(chunk.Data)
+			ledger.chunks[chunk.Ordinal] = chunk
+			ledger.build = sealed
+		}
 	case requestledger.OperationCleanupPayload:
 		if cas.ExpectedRevision != ledger.head.Revision {
 			return DurableRequestLifecycleCASResult{}, ErrDurableRequestConflict

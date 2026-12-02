@@ -24,7 +24,29 @@ type advancedWaveLedger struct {
 
 func (l *advancedWaveLedger) ApplyCAS(ctx context.Context, home DurableRequestLedgerHome, key requestledger.RequestKey, cas DurableRequestLifecycleCAS) (DurableRequestLifecycleCASResult, error) {
 	switch cas.Operation {
-	case requestledger.OperationBeginPayloadBuild, requestledger.OperationStagePayloadChunk, requestledger.OperationSealPayload, requestledger.OperationCleanupPayload:
+	case requestledger.OperationReleaseRoutePinCleanupPayload:
+		// The fused release and first cleanup chunk apply as one entry: an
+		// injected fault at either step loses the reply after both applied.
+		fault := l.fault
+		l.fault = requestledger.OperationInvalid
+		release := cas
+		release.Operation, release.Revision = requestledger.OperationRecordRoutePinReleased, cas.ExpectedRevision+1
+		result, err := l.lifecycleRunnerLedger.ApplyCAS(ctx, home, key, release)
+		if err == nil {
+			cleanup := cas
+			cleanup.Operation, cleanup.ExpectedRevision = requestledger.OperationCleanupPayload, cas.ExpectedRevision+1
+			cleanup.Head = l.head
+			l.payload.head = l.head
+			result, err = l.payload.ApplyCAS(ctx, home, key, cleanup)
+			l.head, l.build = l.payload.head, l.payload.build
+		}
+		if err == nil && (fault == requestledger.OperationRecordRoutePinReleased ||
+			fault == requestledger.OperationCleanupPayload || fault == cas.Operation) {
+			return DurableRequestLifecycleCASResult{}, errLifecycleRunnerFault
+		}
+		l.fault = fault
+		return result, err
+	case requestledger.OperationBeginPayloadBuild, requestledger.OperationStagePayloadChunk, requestledger.OperationSealPayload, requestledger.OperationCleanupPayload, requestledger.OperationStageSinglePayload:
 		if cas.Operation != requestledger.OperationCleanupPayload {
 			l.stageWrites++
 		}
@@ -208,8 +230,25 @@ func TestDurableRequestStagedWaveResumesAdvancedReleaseWithoutRestaging(t *testi
 				if _, err = runner.RunStagedWave(t.Context(), wave); !errors.Is(err, errLifecycleRunnerFault) {
 					t.Fatalf("first: %v", err)
 				}
-				if ledger.head.NextStepOrdinal != wave.Ordinal+1 || ledger.head.CleanupBuildDigest == (requestledger.Digest{}) || settles != 1 {
+				// A lost release proof lost the fused release-and-cleanup reply:
+				// the release and the first cleanup chunk both applied.
+				cleaned := cut.operation == requestledger.OperationRecordRoutePinReleased
+				if ledger.head.NextStepOrdinal != wave.Ordinal+1 ||
+					(ledger.head.CleanupBuildDigest == (requestledger.Digest{})) != cleaned || settles != 1 {
 					t.Fatal("did not reach retained advanced state")
+				}
+				if cleaned {
+					// Nothing is left for advanced recovery: the route is
+					// released, the payload reclaimed, and the settled result
+					// is durable in the continuation. A re-drive reads the head
+					// and moves to the next ordinal instead of resuming this one.
+					if ledger.head.OutstandingRoutePinDigest != (requestledger.Digest{}) ||
+						ledger.route.Phase != requestledger.RoutePinReleased ||
+						len(ledger.payload.chunks) != 0 || ledger.payload.build != (requestledger.PayloadBuildRecord{}) ||
+						ledger.continuation.SettledOrdinal != wave.Ordinal || len(ledger.continuation.Observation) == 0 {
+						t.Fatal("fused release left work for advanced recovery")
+					}
+					return
 				}
 				writes, work := ledger.stageWrites, len(proposer.attempts[replication.CommandMutationBatch])
 				observation := bytes.Clone(ledger.continuation.Observation)
