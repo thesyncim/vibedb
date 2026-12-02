@@ -555,7 +555,7 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 		return ReplicatedTableScatterReadResult{}, generation, ErrReplicatedDataRead
 	}
 	// Only the final caller-owned result remains live after merge.
-	if !reader.shrinkRead(reservationSlot, reservationEpoch, workingBytes, finalReservation) {
+	if !reader.resizeRead(reservationSlot, reservationEpoch, workingBytes, finalReservation) {
 		return ReplicatedTableScatterReadResult{}, generation, ErrReplicatedReadAdmission
 	}
 	releaseReservation = false

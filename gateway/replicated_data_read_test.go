@@ -733,14 +733,18 @@ func TestReplicatedDataReaderBoundsConcurrentResponseBytes(t *testing.T) {
 }
 
 func TestReplicatedDataReaderHoldsResponseReservationUntilRelease(t *testing.T) {
+	value := []byte(`{"id":"customer-17"}`)
 	client := &publicPointReadClient{
-		value: []byte(`{"id":"customer-17"}`), wantRelation: 1,
+		value: value, wantRelation: 1,
 		wantMaxValue: 4 << 20, wantMinimum: 1,
 	}
 	base, _, key, _ := testReplicatedDataReader(t, client)
+	held := uint64(replicatedReadFixedBytes + len(value))
+	// One response fits, two do not; the relation's 4 MiB document bound is
+	// far above the whole budget and is never charged.
 	reader, err := NewReplicatedDataReaderWithOptions(ReplicatedDataReaderOptions{
 		Catalog: base.catalog, Executor: base.executor,
-		MaxConcurrentReads: 2, MaxInFlightReadBytes: 4 << 20,
+		MaxConcurrentReads: 2, MaxInFlightReadBytes: 2*held - 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -752,14 +756,19 @@ func TestReplicatedDataReaderHoldsResponseReservationUntilRelease(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reader.readBytes.Load() != 4<<20 || len(reader.readSlots) != 1 {
+	if got, slots := reader.readBytes.Load(), len(reader.readSlots); got != held || slots != 1 {
 		result.Release()
-		t.Fatalf("live response reserved bytes=%d slots=%d", reader.readBytes.Load(), len(reader.readSlots))
+		t.Fatalf("live response reserved bytes=%d slots=%d, want %d/1", got, slots, held)
 	}
 	copyOfResult := result
-	if _, err := reader.Read(context.Background(), request); !errors.Is(err, ErrReplicatedReadAdmission) {
+	if second, err := reader.Read(context.Background(), request); !errors.Is(err, ErrReplicatedReadAdmission) ||
+		second.Value != nil {
 		result.Release()
-		t.Fatalf("read while response retained = %v", err)
+		t.Fatalf("read while response retained = %q %v", second.Value, err)
+	}
+	if got := reader.readBytes.Load(); got != held {
+		result.Release()
+		t.Fatalf("refused read left %d bytes reserved, want %d", got, held)
 	}
 	result.Release()
 	copyOfResult.Release()
