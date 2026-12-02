@@ -84,7 +84,7 @@ index lookup does not see current postings.
 - **Armed:** one copy of each changed row's before-image into the window, and
   on the batch path one more into the staging buffer, with no allocation once
   the pool's segments exist. Measured on an M4 Max under load:
-  about 35 ns per 256-byte row and 75 ns per 4 KiB row appended
+  about 15 ns per 256-byte row and 75 ns per 4 KiB row appended
   (`BenchmarkBeforeImageWindowAppend`), against 25-125 µs for a single-row
   apply. An as-of point read over a window of 4,000 records costs about
   0.3 µs with no allocation (`BenchmarkAsOfPointRead`).
