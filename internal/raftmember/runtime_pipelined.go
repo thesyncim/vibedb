@@ -294,7 +294,12 @@ type pipelinedRuntime struct {
 	done         chan struct{}
 	stopOnce     sync.Once
 	retryRequest atomic.Bool
-	wake         atomic.Pointer[pipelinedWake]
+	// persistHold keeps the append worker from reaching the WAL store while a
+	// WAL settlement worker owns it. The lane sets it before the settlement
+	// starts (with no append in flight) and clears it, then signals
+	// workerWake, when the settlement completes.
+	persistHold atomic.Bool
+	wake        atomic.Pointer[pipelinedWake]
 	// beforePersist is a test seam the append worker runs immediately before
 	// each PersistGroup. It is nil outside tests.
 	beforePersist atomic.Pointer[func()]
@@ -420,6 +425,15 @@ func (p *pipelinedRuntime) runAppendWorker() {
 			}
 		}
 
+		for p.persistHold.Load() {
+			// Clearing the hold always signals workerWake afterwards, so a
+			// release between the load and the select is never lost.
+			select {
+			case <-p.stop:
+				return
+			case <-p.workerWake:
+			}
+		}
 		for index := 0; index < int(active.count); index++ {
 			batches[index] = active.works[index].batch
 		}
@@ -814,6 +828,14 @@ func (runtime *Runtime) drivePipelinedReady(
 	settle ResultSettlementSink,
 ) (DriveResult, error) {
 	p := runtime.pipelined
+	// One atomic load on the hot path. While a WAL maintenance worker holds
+	// the SQL apply owner, no apply task starts; committed entries stay queued
+	// while append, message, tick and heartbeat work continue.
+	gated := runtime.applyGate.Load()
+	if gated {
+		runtime.pollWALGenerationCompletion()
+		gated = runtime.applyGate.Load()
+	}
 	if _, pending := runtime.pendingAppliedResults(); pending {
 		return runtime.settleAppliedResults(settle)
 	}
@@ -845,7 +867,7 @@ func (runtime *Runtime) drivePipelinedReady(
 	if p.applyCurrent.message != nil || p.applyQueue.len() != 0 {
 		if p.applyCurrent.message == nil {
 			next, _ := p.applyQueue.front()
-			if next.requiredAppendReadyID > p.appendProcessedID {
+			if gated || next.requiredAppendReadyID > p.appendProcessedID {
 				goto driveDirect
 			}
 			if p.applyReadyID == math.MaxUint64 {

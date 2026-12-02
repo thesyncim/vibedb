@@ -737,29 +737,40 @@ _Evidence:_ [E201](#evidence-201), [E202](#evidence-202)
 
 **Integrated — Yes**
 
-Each RF3 runtime captures and prepares generation authority on its owner lane, builds one
-immutable candidate on a bounded background worker, revalidates the checkpoint before
-publication, and retries post-selection settlement without blocking Raft progress.
+Each RF3 runtime only schedules maintenance and takes its state transitions on its owner lane. A
+worker runs the capture (the retention seal and the artifact scan), the candidate build, and the
+publish, adopt, and settle sequence. While the seal or the settlement holds the SQL apply owner,
+the lane does not enter apply: committed entries wait, proposals stay queued, and ticks, message
+steps, and heartbeats continue. While the settlement owns the WAL store, Raft reads a frozen
+view of the stable log and new persistence waits. A completion is accepted only if the lane's
+term, leader, and applied cut still match the capture; otherwise the candidate is discarded and
+the next cadence retries.
 
-_Evidence:_ [E203](#evidence-203), [E204](#evidence-204)
+_Evidence:_ [E203](#evidence-203), [E204](#evidence-204), [E205](#evidence-205), [E206](#evidence-206)
 
 **Development command — Yes**
 
 serve-rf3 enables checkpoint-driven WAL generation maintenance on a fixed logical cadence and
 settles an authenticated selecting generation before runtime adoption after restart.
 
-_Evidence:_ [E205](#evidence-205), [E203](#evidence-203)
+_Evidence:_ [E207](#evidence-207), [E203](#evidence-203)
 
 **Qualification — Partial**
 
 Repeated generation, idle, restart, selected-generation recovery, and blocked-build progress
-tests exist. A mandatory external RF3 crash loop restarts every replica across three cycles and
-enforces retained-WAL growth, retained/live ratio, waiter, RSS, descriptor, p99, and
-maximum-latency bounds. Qualification remains Partial because the external gate covers one fixed
+tests exist. In-process three-member tests hold the seal in its durability barrier and the
+settlement inside the WAL store's activation fence for ten election timeouts and require no term
+change; another transfers leadership during a held seal and requires the stale candidate to be
+discarded and exactly one generation committed. Crash tests cover a settlement made durable but
+not yet observed by the lane and a durable selection whose settlement failed; a worker panic is
+a sticky Runtime failure. A mandatory external RF3 crash loop restarts every replica across
+three cycles and enforces retained-WAL growth, retained/live ratio, waiter, RSS, descriptor,
+p99, and maximum-latency bounds, and requires that the Raft term never advances outside the
+injected kills. Qualification remains Partial because the external gate covers one fixed
 three-voter crash-loop profile rather than exhaustive WAL or device fault cuts or mixed-build
 upgrades.
 
-_Evidence:_ [E206](#evidence-206), [E207](#evidence-207)
+_Evidence:_ [E208](#evidence-208), [E209](#evidence-209), [E210](#evidence-210), [E211](#evidence-211)
 
 
 </details>
@@ -777,7 +788,7 @@ catalog, sort runs, padding, chain links); retirement reads only that list, in b
 pending retired-extent table can take, and frees the list and manifest in the root that clears
 the manifest locator.
 
-_Evidence:_ [E208](#evidence-208), [E209](#evidence-209)
+_Evidence:_ [E212](#evidence-212), [E213](#evidence-213)
 
 **Integrated — Yes**
 
@@ -788,7 +799,7 @@ a batch leaves a sticky failure until that reopen. Compaction is single-flight a
 checkpoint-group ownership. Checkpoint-group seeding cannot attach during an active compaction,
 and reservation, growth, and retirement recheck ownership.
 
-_Evidence:_ [E208](#evidence-208)
+_Evidence:_ [E212](#evidence-212)
 
 **Development command — No**
 
@@ -806,7 +817,7 @@ apparent/allocated/accounted-payload amplification, and foreground-write p99 gat
 accounted device payload omits direct 4 KiB manifest-slot rewrites and is not exact physical
 device write amplification. There is no checked-in RF3 compaction-under-load gate.
 
-_Evidence:_ [E210](#evidence-210), [E211](#evidence-211), [E212](#evidence-212), [E213](#evidence-213), [E214](#evidence-214), [E215](#evidence-215), [E216](#evidence-216), [E217](#evidence-217), [E218](#evidence-218), [E219](#evidence-219)
+_Evidence:_ [E214](#evidence-214), [E215](#evidence-215), [E216](#evidence-216), [E217](#evidence-217), [E218](#evidence-218), [E219](#evidence-219), [E220](#evidence-220), [E221](#evidence-221), [E222](#evidence-222), [E223](#evidence-223)
 
 
 </details>
@@ -820,7 +831,7 @@ A canonical certificate binds the complete catalog inventory to exact per-group 
 verified snapshot artifacts. The bounded repository streams operation-scoped drafts and
 publishes the certificate last without a second artifact copy.
 
-_Evidence:_ [E220](#evidence-220), [E221](#evidence-221), [E222](#evidence-222)
+_Evidence:_ [E224](#evidence-224), [E225](#evidence-225), [E226](#evidence-226)
 
 **Integrated — Yes**
 
@@ -832,7 +843,7 @@ fresh inventory up to three times), persists the complete vector, and conditiona
 catalog-RF3 operation. Backup capability is independent of data, topology, membership, and
 serving authority.
 
-_Evidence:_ [E223](#evidence-223), [E224](#evidence-224), [E225](#evidence-225), [E226](#evidence-226)
+_Evidence:_ [E227](#evidence-227), [E228](#evidence-228), [E229](#evidence-229), [E230](#evidence-230)
 
 **Development command — Yes**
 
@@ -844,7 +855,7 @@ the certificate to a deletion marker before unlinking artifacts, and recovery co
 interrupted release. It rejects static catalog, plaintext, relative paths, incomplete replica
 control, and missing backup authority.
 
-_Evidence:_ [E50](#evidence-50), [E5](#evidence-5), [E227](#evidence-227), [E228](#evidence-228), [E229](#evidence-229)
+_Evidence:_ [E50](#evidence-50), [E5](#evidence-5), [E231](#evidence-231), [E232](#evidence-232), [E233](#evidence-233)
 
 **Qualification — Partial**
 
@@ -864,7 +875,7 @@ only when it breaks a global index. There is no mandatory checked-in multi-proce
 foreground-load, leader-loss, retention-release, or restore-readback gate, so qualification
 remains Partial.
 
-_Evidence:_ [E230](#evidence-230), [E231](#evidence-231), [E232](#evidence-232), [E233](#evidence-233), [E234](#evidence-234), [E235](#evidence-235), [E236](#evidence-236), [E237](#evidence-237), [E238](#evidence-238), [E239](#evidence-239)
+_Evidence:_ [E234](#evidence-234), [E235](#evidence-235), [E236](#evidence-236), [E237](#evidence-237), [E238](#evidence-238), [E239](#evidence-239), [E240](#evidence-240), [E241](#evidence-241), [E242](#evidence-242), [E243](#evidence-243)
 
 
 </details>
@@ -881,7 +892,7 @@ fresh generation-one catalog, and exact policy. Catalog import discards all sour
 installs only fresh head, witness, genesis, and restore-policy rows. Root witnesses and
 activation permits bind the complete target set without copying source serving authority.
 
-_Evidence:_ [E240](#evidence-240), [E241](#evidence-241), [E242](#evidence-242), [E243](#evidence-243), [E244](#evidence-244)
+_Evidence:_ [E244](#evidence-244), [E245](#evidence-245), [E246](#evidence-246), [E247](#evidence-247), [E248](#evidence-248)
 
 **Integrated — Yes**
 
@@ -898,7 +909,7 @@ observes it with ReadIndex, and installs the complete transient per-replica gran
 Dedicated restore_activate authority, authenticated current-incarnation binding, and immutable
 restored-root fencing remain required after restart.
 
-_Evidence:_ [E245](#evidence-245), [E246](#evidence-246), [E247](#evidence-247), [E248](#evidence-248), [E249](#evidence-249), [E250](#evidence-250), [E251](#evidence-251), [E252](#evidence-252), [E253](#evidence-253)
+_Evidence:_ [E249](#evidence-249), [E250](#evidence-250), [E251](#evidence-251), [E252](#evidence-252), [E253](#evidence-253), [E254](#evidence-254), [E255](#evidence-255), [E256](#evidence-256), [E257](#evidence-257)
 
 **Development command — Yes**
 
@@ -911,7 +922,7 @@ complete root set, uses real target-catalog RF3 sessions, and installs every ser
 Operation assembly still uses explicit builder APIs, and production PKI provisioning is not
 included.
 
-_Evidence:_ [E254](#evidence-254), [E255](#evidence-255), [E50](#evidence-50), [E256](#evidence-256), [E257](#evidence-257)
+_Evidence:_ [E258](#evidence-258), [E259](#evidence-259), [E50](#evidence-50), [E260](#evidence-260), [E261](#evidence-261)
 
 **Qualification — Partial**
 
@@ -931,7 +942,7 @@ before reading any artifact; the process gate covers that refusal through the sh
 Qualification remains Partial because cross-build schema migration and production certificate
 provisioning remain unsupported.
 
-_Evidence:_ [E258](#evidence-258), [E259](#evidence-259), [E260](#evidence-260), [E261](#evidence-261), [E262](#evidence-262), [E263](#evidence-263), [E264](#evidence-264), [E265](#evidence-265), [E266](#evidence-266), [E267](#evidence-267), [E268](#evidence-268), [E269](#evidence-269)
+_Evidence:_ [E262](#evidence-262), [E263](#evidence-263), [E264](#evidence-264), [E265](#evidence-265), [E266](#evidence-266), [E267](#evidence-267), [E268](#evidence-268), [E269](#evidence-269), [E270](#evidence-270), [E271](#evidence-271), [E272](#evidence-272), [E273](#evidence-273)
 
 
 </details>
@@ -946,7 +957,7 @@ Serving probes read a fixed-width durable authorization fence without acquiring 
 snapshots or scanning hidden rows. Successful reads preserve the admitted request fence at the
 returned applied cut instead of taking a post-read probe.
 
-_Evidence:_ [E270](#evidence-270), [E271](#evidence-271), [E272](#evidence-272), [E273](#evidence-273)
+_Evidence:_ [E274](#evidence-274), [E275](#evidence-275), [E276](#evidence-276), [E277](#evidence-277)
 
 **Integrated — Yes**
 
@@ -955,7 +966,7 @@ to exact routes. The gateway follows leaders, refreshes a definitely stale catal
 and can select a sufficiently applied follower for the explicit follower contract. Composite and
 tenant-path placement keys remain absent.
 
-_Evidence:_ [E274](#evidence-274), [E275](#evidence-275)
+_Evidence:_ [E278](#evidence-278), [E279](#evidence-279)
 
 **Development command — Yes**
 
@@ -964,7 +975,7 @@ when it consumes the replicated catalog. Linearizable reads use ReadIndex. Monot
 reads require the exact RouteID and applied index. The point API never falls back to SQL;
 replicated-catalog query uses a separate RF3 SELECT transport.
 
-_Evidence:_ [E276](#evidence-276), [E277](#evidence-277)
+_Evidence:_ [E280](#evidence-280), [E281](#evidence-281)
 
 **Qualification — Partial**
 
@@ -978,7 +989,7 @@ verifies post-commit readback, and includes the reads in bounded failover and fo
 evidence. Qualification remains Partial because external follower-staleness latency and
 exhaustive partition cuts remain absent.
 
-_Evidence:_ [E278](#evidence-278), [E279](#evidence-279), [E280](#evidence-280), [E281](#evidence-281), [E24](#evidence-24)
+_Evidence:_ [E282](#evidence-282), [E283](#evidence-283), [E284](#evidence-284), [E285](#evidence-285), [E24](#evidence-24)
 
 
 </details>
@@ -995,7 +1006,7 @@ carries it on raft peer-stream frame kind 3 (never a log entry), and a replica a
 for its own term once it has applied the barrier index. An idle group emits nothing unless a
 stale read demands one.
 
-_Evidence:_ [E282](#evidence-282), [E283](#evidence-283), [E284](#evidence-284), [E285](#evidence-285), [E286](#evidence-286)
+_Evidence:_ [E286](#evidence-286), [E287](#evidence-287), [E288](#evidence-288), [E289](#evidence-289), [E290](#evidence-290)
 
 **Integrated — Yes**
 
@@ -1009,7 +1020,7 @@ ordered by observed health (EWMA round trip, consecutive misses) and hedged afte
 the member's EWMA; the selected replica still enforces the cut or applied floor. A read is not a
 snapshot at a timestamp, and a multi-group read takes an independent cut per group.
 
-_Evidence:_ [E287](#evidence-287), [E288](#evidence-288), [E289](#evidence-289), [E290](#evidence-290), [E291](#evidence-291), [E292](#evidence-292)
+_Evidence:_ [E291](#evidence-291), [E292](#evidence-292), [E293](#evidence-293), [E294](#evidence-294), [E295](#evidence-295), [E296](#evidence-296)
 
 **Development command — Yes**
 
@@ -1019,7 +1030,7 @@ the owners close. PostgreSQL sessions select vibedb.read_policy = 'strong', 'fol
 'stale' and vibedb.read_staleness for read-only statements outside transaction blocks; backends
 without RF3 replicas refuse 'follower' and 'stale'.
 
-_Evidence:_ [E293](#evidence-293), [E294](#evidence-294), [E295](#evidence-295), [E296](#evidence-296)
+_Evidence:_ [E297](#evidence-297), [E298](#evidence-298), [E299](#evidence-299), [E300](#evidence-300)
 
 **Qualification — Partial**
 
@@ -1042,7 +1053,7 @@ watch, which the stale-read, hot-shard and scale gates assert from each gateway'
 Qualification remains Partial because no gate measures staleness, follower offload, or
 clock-offset faults.
 
-_Evidence:_ [E297](#evidence-297), [E298](#evidence-298), [E299](#evidence-299), [E300](#evidence-300), [E301](#evidence-301), [E302](#evidence-302), [E303](#evidence-303), [E304](#evidence-304), [E305](#evidence-305), [E306](#evidence-306), [E307](#evidence-307), [E308](#evidence-308), [E309](#evidence-309), [E310](#evidence-310)
+_Evidence:_ [E301](#evidence-301), [E302](#evidence-302), [E303](#evidence-303), [E304](#evidence-304), [E305](#evidence-305), [E306](#evidence-306), [E307](#evidence-307), [E308](#evidence-308), [E309](#evidence-309), [E310](#evidence-310), [E311](#evidence-311), [E312](#evidence-312), [E313](#evidence-313), [E314](#evidence-314)
 
 
 </details>
@@ -1055,7 +1066,7 @@ _Evidence:_ [E297](#evidence-297), [E298](#evidence-298), [E299](#evidence-299),
 ConfChange, learner roles, durable promotion evidence, removal, and leader transfer exist in the
 Raft runtime.
 
-_Evidence:_ [E311](#evidence-311), [E312](#evidence-312)
+_Evidence:_ [E315](#evidence-315), [E316](#evidence-316)
 
 **Integrated — Yes**
 
@@ -1064,7 +1075,7 @@ leader transfer, ownership publication, two catalog-drain fences, source removal
 grant finalization, and restart resume. Certified failures across independent groups are
 admitted as one atomic catalog operation set before any learner action begins.
 
-_Evidence:_ [E313](#evidence-313), [E314](#evidence-314), [E315](#evidence-315)
+_Evidence:_ [E317](#evidence-317), [E318](#evidence-318), [E319](#evidence-319)
 
 **Development command — Yes**
 
@@ -1072,7 +1083,7 @@ serve-rf3 exposes authenticated membership, observation, snapshot-source, owners
 retirement control. vibedb-gateway starts the resumable move controller when a strict
 replica-control manifest is present.
 
-_Evidence:_ [E50](#evidence-50), [E316](#evidence-316), [E5](#evidence-5)
+_Evidence:_ [E50](#evidence-50), [E320](#evidence-320), [E5](#evidence-5)
 
 **Qualification — Partial**
 
@@ -1086,7 +1097,7 @@ claim remains Partial until that new gate passes CI; failure replacement correct
 already-elected live leader, while planned live-source moves exercise conditional leader
 transfer separately.
 
-_Evidence:_ [E317](#evidence-317), [E318](#evidence-318), [E319](#evidence-319)
+_Evidence:_ [E321](#evidence-321), [E322](#evidence-322), [E323](#evidence-323)
 
 
 </details>
@@ -1099,7 +1110,7 @@ _Evidence:_ [E317](#evidence-317), [E318](#evidence-318), [E319](#evidence-319)
 A bounded authenticated repository, resumable chunk protocol, descriptor identity, and artifact
 verification exist.
 
-_Evidence:_ [E320](#evidence-320), [E321](#evidence-321)
+_Evidence:_ [E324](#evidence-324), [E325](#evidence-325)
 
 **Integrated — Yes**
 
@@ -1107,7 +1118,7 @@ Artifact production, authenticated transport, crash-safe empty-learner activatio
 exact-incarnation adoption, Multi-Raft host addition, catch-up observation, and later promotion
 are composed by the durable move controller.
 
-_Evidence:_ [E322](#evidence-322), [E313](#evidence-313)
+_Evidence:_ [E326](#evidence-326), [E317](#evidence-317)
 
 **Development command — Yes**
 
@@ -1116,7 +1127,7 @@ listeners. bootstrap-rf3 receives, verifies, installs, and resumes one or more c
 through one physical NodeID/control listener before reopening every installed group through the
 ordinary serving command.
 
-_Evidence:_ [E50](#evidence-50), [E323](#evidence-323), [E324](#evidence-324)
+_Evidence:_ [E50](#evidence-50), [E327](#evidence-327), [E328](#evidence-328)
 
 **Qualification — Partial**
 
@@ -1135,7 +1146,7 @@ rename and unlink crash cuts, target/source/gateway restart, exact cleanup conve
 latency, RSS, network, WAL, and storage bounds. CI requires three unskipped passes;
 qualification remains Partial until that gate passes there.
 
-_Evidence:_ [E325](#evidence-325), [E326](#evidence-326), [E327](#evidence-327), [E328](#evidence-328), [E319](#evidence-319), [E329](#evidence-329), [E330](#evidence-330)
+_Evidence:_ [E329](#evidence-329), [E330](#evidence-330), [E331](#evidence-331), [E332](#evidence-332), [E323](#evidence-323), [E333](#evidence-333), [E334](#evidence-334)
 
 
 </details>
@@ -1150,7 +1161,7 @@ ownership seal, child staging, RF3 readiness, catalog publication, retained prun
 failure authorization, and replica-move execution exist. Child image and global-index placement
 accumulators provide constant-size cut proofs without rescanning relations at cutover.
 
-_Evidence:_ [E331](#evidence-331), [E332](#evidence-332), [E333](#evidence-333), [E334](#evidence-334), [E335](#evidence-335), [E313](#evidence-313)
+_Evidence:_ [E335](#evidence-335), [E336](#evidence-336), [E337](#evidence-337), [E338](#evidence-338), [E339](#evidence-339), [E317](#evidence-317)
 
 **Integrated — Yes**
 
@@ -1168,7 +1179,7 @@ relations than the shard store owns is refused before any state moves. The repli
 composes failure evidence, candidate selection, membership grants, snapshot bootstrap, catch-up,
 promotion, catalog drains, removal, and cleanup.
 
-_Evidence:_ [E336](#evidence-336), [E337](#evidence-337), [E338](#evidence-338), [E339](#evidence-339), [E340](#evidence-340), [E341](#evidence-341), [E342](#evidence-342), [E343](#evidence-343), [E344](#evidence-344)
+_Evidence:_ [E340](#evidence-340), [E341](#evidence-341), [E342](#evidence-342), [E343](#evidence-343), [E344](#evidence-344), [E345](#evidence-345), [E346](#evidence-346), [E347](#evidence-347), [E348](#evidence-348)
 
 **Development command — Partial**
 
@@ -1195,7 +1206,7 @@ to hand leadership back to it. A split waits while its owner is down and cannot 
 owner is lost. Retained-source ownership fencing remains enforced. There is no general operator
 split CLI.
 
-_Evidence:_ [E345](#evidence-345), [E346](#evidence-346), [E347](#evidence-347), [E5](#evidence-5), [E348](#evidence-348), [E349](#evidence-349), [E350](#evidence-350), [E50](#evidence-50), [E351](#evidence-351), [E316](#evidence-316), [E352](#evidence-352)
+_Evidence:_ [E349](#evidence-349), [E350](#evidence-350), [E351](#evidence-351), [E5](#evidence-5), [E352](#evidence-352), [E353](#evidence-353), [E354](#evidence-354), [E50](#evidence-50), [E355](#evidence-355), [E320](#evidence-320), [E356](#evidence-356)
 
 **Qualification — Partial**
 
@@ -1214,7 +1225,7 @@ initial partition is one bounded scan, and crash recovery may audit the sealed i
 Qualification remains Partial until required unskipped Ubuntu runs pass. Range-scan routing
 proof remains absent.
 
-_Evidence:_ [E353](#evidence-353), [E354](#evidence-354), [E355](#evidence-355), [E356](#evidence-356), [E357](#evidence-357), [E358](#evidence-358), [E359](#evidence-359), [E360](#evidence-360), [E361](#evidence-361), [E362](#evidence-362), [E363](#evidence-363), [E364](#evidence-364), [E365](#evidence-365), [E366](#evidence-366), [E367](#evidence-367), [E368](#evidence-368), [E369](#evidence-369), [E370](#evidence-370), [E371](#evidence-371), [E372](#evidence-372), [E194](#evidence-194)
+_Evidence:_ [E357](#evidence-357), [E358](#evidence-358), [E359](#evidence-359), [E360](#evidence-360), [E361](#evidence-361), [E362](#evidence-362), [E363](#evidence-363), [E364](#evidence-364), [E365](#evidence-365), [E366](#evidence-366), [E367](#evidence-367), [E368](#evidence-368), [E369](#evidence-369), [E370](#evidence-370), [E371](#evidence-371), [E372](#evidence-372), [E373](#evidence-373), [E374](#evidence-374), [E375](#evidence-375), [E376](#evidence-376), [E194](#evidence-194)
 
 
 </details>
@@ -1230,7 +1241,7 @@ and promotion, and bounded resumable operation records. Exact schema rollout pri
 immutable shard bundles, bind per-group receipts, authorize one catalog cut, activate it, drain
 the prior generation, and support pre-activation abort.
 
-_Evidence:_ [E373](#evidence-373), [E374](#evidence-374), [E375](#evidence-375), [E376](#evidence-376), [E377](#evidence-377)
+_Evidence:_ [E377](#evidence-377), [E378](#evidence-378), [E379](#evidence-379), [E380](#evidence-380), [E381](#evidence-381)
 
 **Integrated — Yes**
 
@@ -1245,7 +1256,7 @@ Release, journal destruction, and candidate promotion before restart. Catalog pu
 topology journals, schema rollout records, shard installers, and authenticated control services
 retain exact catalog, group, relation-manifest, and contract digests.
 
-_Evidence:_ [E378](#evidence-378), [E379](#evidence-379), [E30](#evidence-30), [E380](#evidence-380), [E381](#evidence-381), [E50](#evidence-50), [E382](#evidence-382)
+_Evidence:_ [E382](#evidence-382), [E383](#evidence-383), [E30](#evidence-30), [E384](#evidence-384), [E385](#evidence-385), [E50](#evidence-50), [E386](#evidence-386)
 
 **Development command — Yes**
 
@@ -1262,7 +1273,7 @@ closes the source, and opens the target before runtime adoption. The experimenta
 command conditionally publishes one exact catalog successor; it is not a general SQL DDL
 endpoint or a completed repeated-rollout lifecycle.
 
-_Evidence:_ [E383](#evidence-383), [E384](#evidence-384), [E5](#evidence-5), [E385](#evidence-385), [E138](#evidence-138), [E50](#evidence-50), [E386](#evidence-386), [E382](#evidence-382)
+_Evidence:_ [E387](#evidence-387), [E388](#evidence-388), [E5](#evidence-5), [E389](#evidence-389), [E138](#evidence-138), [E50](#evidence-50), [E390](#evidence-390), [E386](#evidence-386)
 
 **Qualification — Partial**
 
@@ -1281,7 +1292,7 @@ seamless scale-in/out process gate moves catalog voters onto newly joined nodes 
 frontends keep serving, then cold-restarts every catalog voter. No rolling mixed-build or SQL
 DDL rollback gate exists.
 
-_Evidence:_ [E387](#evidence-387), [E388](#evidence-388), [E389](#evidence-389), [E390](#evidence-390), [E391](#evidence-391), [E392](#evidence-392), [E393](#evidence-393), [E394](#evidence-394), [E395](#evidence-395), [E396](#evidence-396), [E397](#evidence-397), [E24](#evidence-24), [E398](#evidence-398), [E399](#evidence-399), [E400](#evidence-400), [E401](#evidence-401), [E402](#evidence-402)
+_Evidence:_ [E391](#evidence-391), [E392](#evidence-392), [E393](#evidence-393), [E394](#evidence-394), [E395](#evidence-395), [E396](#evidence-396), [E397](#evidence-397), [E398](#evidence-398), [E399](#evidence-399), [E400](#evidence-400), [E401](#evidence-401), [E24](#evidence-24), [E402](#evidence-402), [E403](#evidence-403), [E404](#evidence-404), [E405](#evidence-405), [E406](#evidence-406)
 
 
 </details>
@@ -1294,7 +1305,7 @@ _Evidence:_ [E387](#evidence-387), [E388](#evidence-388), [E389](#evidence-389),
 Bounded pressure selection, failure-domain placement, split planning, and replica-move selection
 exist.
 
-_Evidence:_ [E403](#evidence-403), [E404](#evidence-404)
+_Evidence:_ [E407](#evidence-407), [E408](#evidence-408)
 
 **Integrated — Yes**
 
@@ -1305,7 +1316,7 @@ not selected keeps its evidence for a later cut. A source whose load sits in one
 reported unsplittable, no action is admitted for it, and its move nomination backs off to
 power-of-two streak lengths.
 
-_Evidence:_ [E405](#evidence-405), [E69](#evidence-69), [E406](#evidence-406)
+_Evidence:_ [E409](#evidence-409), [E69](#evidence-69), [E410](#evidence-410)
 
 **Development command — Partial**
 
@@ -1320,7 +1331,7 @@ gate. The gateway /metrics exports vibedb_hot_shard_unsplittable_sources and
 vibedb_hot_shard_unsplittable_windows_total. External split and restart qualification is still
 required.
 
-_Evidence:_ [E407](#evidence-407), [E408](#evidence-408), [E409](#evidence-409), [E5](#evidence-5), [E138](#evidence-138)
+_Evidence:_ [E411](#evidence-411), [E412](#evidence-412), [E413](#evidence-413), [E5](#evidence-5), [E138](#evidence-138)
 
 **Qualification — Partial**
 
@@ -1334,7 +1345,7 @@ allocated-storage, WAL-allocation, request-count, exact public client request/re
 wire-byte, and snapshot-payload-byte ceilings; they do not measure total network traffic.
 Qualification remains Partial until the mandatory unskipped Ubuntu evidence is recorded.
 
-_Evidence:_ [E410](#evidence-410), [E411](#evidence-411), [E412](#evidence-412), [E413](#evidence-413), [E414](#evidence-414), [E415](#evidence-415), [E372](#evidence-372), [E194](#evidence-194)
+_Evidence:_ [E414](#evidence-414), [E415](#evidence-415), [E416](#evidence-416), [E417](#evidence-417), [E418](#evidence-418), [E419](#evidence-419), [E376](#evidence-376), [E194](#evidence-194)
 
 
 </details>
@@ -1349,7 +1360,7 @@ submission sequencer admits immutable per-group Ready submissions and persists t
 authenticated waves with one data sync per wave; each group keeps its own log identity,
 incarnation, commit position, and applied state.
 
-_Evidence:_ [E416](#evidence-416), [E417](#evidence-417), [E418](#evidence-418)
+_Evidence:_ [E420](#evidence-420), [E421](#evidence-421), [E422](#evidence-422)
 
 **Integrated — Yes**
 
@@ -1357,14 +1368,14 @@ The pipelined Raft runtime persists through a node-log group view. A sync error 
 handle and reopen recovers it; an exact wave retry is a no-op. One node-wide checkpoint
 coordinator captures application checkpoints and reclaims retired segments.
 
-_Evidence:_ [E419](#evidence-419), [E420](#evidence-420)
+_Evidence:_ [E423](#evidence-423), [E424](#evidence-424)
 
 **Development command — Yes**
 
 serve-node and serve-rf3 open the shared node log when the manifest has a node_log section; the
 physical-node development topology always uses it.
 
-_Evidence:_ [E421](#evidence-421), [E138](#evidence-138)
+_Evidence:_ [E425](#evidence-425), [E138](#evidence-138)
 
 **Qualification — Partial**
 
@@ -1373,7 +1384,7 @@ descriptor-catalog checkpoints, crash cuts, and snapshot registration. The fused
 process gate runs three and six physical nodes with SIGKILL and reopen. Physical WAL tears,
 exhaustive device fault cuts, and mixed-build upgrades are not qualified.
 
-_Evidence:_ [E422](#evidence-422), [E423](#evidence-423), [E424](#evidence-424)
+_Evidence:_ [E426](#evidence-426), [E427](#evidence-427), [E428](#evidence-428)
 
 
 </details>
@@ -1387,7 +1398,7 @@ Catalog node records carry a joining, active, draining, and decommissioned lifec
 intents, group enrollment intents, and node directory cuts advance by compare-and-swap with
 deterministic operation IDs and durable blockers.
 
-_Evidence:_ [E425](#evidence-425), [E426](#evidence-426), [E427](#evidence-427)
+_Evidence:_ [E429](#evidence-429), [E430](#evidence-430), [E431](#evidence-431)
 
 **Integrated — Yes**
 
@@ -1398,7 +1409,7 @@ rebalance completes when the only remaining moves would put two replicas of a gr
 or in one failure domain, and its status counts the replicas left in place; a decommission in
 that topology stays blocked.
 
-_Evidence:_ [E428](#evidence-428), [E429](#evidence-429), [E430](#evidence-430), [E431](#evidence-431)
+_Evidence:_ [E432](#evidence-432), [E433](#evidence-433), [E434](#evidence-434), [E435](#evidence-435)
 
 **Development command — Partial**
 
@@ -1406,7 +1417,7 @@ vibedb cluster nodes, join, rebalance, decommission, and status drive durable op
 an authenticated frontend. No shipped command creates the operator credential, the empty-node
 preparation manifest, or the public node descriptor.
 
-_Evidence:_ [E432](#evidence-432)
+_Evidence:_ [E436](#evidence-436)
 
 **Qualification — Partial**
 
@@ -1416,7 +1427,7 @@ pacing, and a cold restart of every catalog voter. It uses a named shared-runner
 profile. It covers one fixture topology; larger clusters and other device classes are not
 qualified.
 
-_Evidence:_ [E433](#evidence-433)
+_Evidence:_ [E437](#evidence-437)
 
 
 </details>
@@ -1430,7 +1441,7 @@ Frontend drain records move through prepared, enforcing, and retired states boun
 record, service fence, and session revision. Prepared acknowledgement cuts bind the receiver
 roster, source identity, and digest.
 
-_Evidence:_ [E434](#evidence-434), [E435](#evidence-435)
+_Evidence:_ [E438](#evidence-438), [E439](#evidence-439)
 
 **Integrated — Yes**
 
@@ -1439,14 +1450,14 @@ sessions keep running. The catalog publishes a continuation grant for sockets ac
 the fence, and each receiver installs it only after the complete committed service cut. The
 drain record and node directory advance together.
 
-_Evidence:_ [E436](#evidence-436), [E437](#evidence-437), [E438](#evidence-438)
+_Evidence:_ [E440](#evidence-440), [E441](#evidence-441), [E442](#evidence-442)
 
 **Development command — Yes**
 
 vibedb cluster decommission drains the retiring node's embedded frontend. There is no timeout or
 forced close: safe_to_stop stays false while a client connection to that frontend remains open.
 
-_Evidence:_ [E432](#evidence-432), [E439](#evidence-439)
+_Evidence:_ [E436](#evidence-436), [E443](#evidence-443)
 
 **Qualification — Partial**
 
@@ -1456,7 +1467,7 @@ gate keeps a retiring-frontend session open, requires safe_to_stop to stay false
 disconnects, and verifies surviving sessions. No external gate covers a client that never
 disconnects.
 
-_Evidence:_ [E440](#evidence-440), [E441](#evidence-441), [E433](#evidence-433)
+_Evidence:_ [E444](#evidence-444), [E445](#evidence-445), [E437](#evidence-437)
 
 
 </details>
@@ -1471,7 +1482,7 @@ disk, and network rates. A pressure controller halves rates on backpressure, pau
 heavyweight phases under sustained severe pressure, and restores rates additively. Go scheduler
 latency is a separate CPU-contention signal that downshifts but never pauses.
 
-_Evidence:_ [E442](#evidence-442), [E443](#evidence-443), [E444](#evidence-444)
+_Evidence:_ [E446](#evidence-446), [E447](#evidence-447), [E448](#evidence-448)
 
 **Integrated — Yes**
 
@@ -1479,14 +1490,14 @@ Every snapshot source and target transfer on a physical node draws from the same
 node-log lane, a sampler reads submission backpressure, queue depth, and ready-queue wait every
 250 ms.
 
-_Evidence:_ [E445](#evidence-445)
+_Evidence:_ [E449](#evidence-449)
 
 **Development command — Partial**
 
 Physical nodes that use the shared node log apply pressure feedback. Per-group WAL processes use
 static budget rates.
 
-_Evidence:_ [E445](#evidence-445)
+_Evidence:_ [E449](#evidence-449)
 
 **Qualification — Partial**
 
@@ -1495,7 +1506,7 @@ hysteresis, pause and recovery, and scheduler-latency downshift. The seamless sc
 requires observed pacing during migration. The default rates are not tuned for a particular
 device class.
 
-_Evidence:_ [E446](#evidence-446), [E447](#evidence-447), [E433](#evidence-433)
+_Evidence:_ [E450](#evidence-450), [E451](#evidence-451), [E437](#evidence-437)
 
 
 </details>
@@ -1506,7 +1517,7 @@ Evidence is deduplicated across features. Links point to source or executable te
 repository.
 
 <details>
-<summary>447 unique source and test references</summary>
+<summary>451 unique source and test references</summary>
 
 1. <a id="evidence-1"></a>[gateway/catalog.go](../gateway/catalog.go) — `Snapshot`
 2. <a id="evidence-2"></a>[gateway/executor.go](../gateway/executor.go) — `Executor`
@@ -1712,249 +1723,253 @@ repository.
 202. <a id="evidence-202"></a>[internal/raftmember/generation_driver.go](../internal/raftmember/generation_driver.go) — `WALGenerationDriverOptions`
 203. <a id="evidence-203"></a>[internal/raftmember/generation_driver.go](../internal/raftmember/generation_driver.go) — `ConfigureWALGeneration`
 204. <a id="evidence-204"></a>[internal/raftmember/generation_driver_test.go](../internal/raftmember/generation_driver_test.go) — `TestRuntimeWALGenerationBuildDoesNotBlockRaftProgress`
-205. <a id="evidence-205"></a>[cmd/vibedb-shard/serve_rf3.go](../cmd/vibedb-shard/serve_rf3.go) — `rf3WALGenerationIntervalTicks`
-206. <a id="evidence-206"></a>[internal/raftmember/generation_driver_test.go](../internal/raftmember/generation_driver_test.go) — `TestRuntimeWALGenerationDriverRepeatedCompactionAndRestart`
-207. <a id="evidence-207"></a>[cmd/vibedb-shard/wal_retention_process_qualification_test.go](../cmd/vibedb-shard/wal_retention_process_qualification_test.go) — `TestServeRF3WALRetentionCrashQualification`
-208. <a id="evidence-208"></a>[store/durable/store_file_online_compact.go](../store/durable/store_file_online_compact.go) — `CompactOnline`
-209. <a id="evidence-209"></a>[internal/storeio/generation_migration_manifest.go](../internal/storeio/generation_migration_manifest.go) — `GenerationMigrationManifest`
-210. <a id="evidence-210"></a>[store/durable/store_file_online_compact_test.go](../store/durable/store_file_online_compact_test.go) — `TestOnlineCompactionManifestAndChainedExtentSurviveReopen`
-211. <a id="evidence-211"></a>[store/durable/store_file_online_compact_owner_test.go](../store/durable/store_file_online_compact_owner_test.go) — `TestCompactOnlineSingleFlight`
-212. <a id="evidence-212"></a>[store/durable/store_file_online_compact_owner_test.go](../store/durable/store_file_online_compact_owner_test.go) — `TestCheckpointGroupSeedRejectsActiveOnlineCompaction`
-213. <a id="evidence-213"></a>[store/durable/store_file_online_compact_owner_test.go](../store/durable/store_file_online_compact_owner_test.go) — `TestOnlineCompactionPublicationHelpersRejectCheckpointGroupOwner`
-214. <a id="evidence-214"></a>[store/durable/store_file_online_compact_amplification_unix_test.go](../store/durable/store_file_online_compact_amplification_unix_test.go) — `TestCompactOnlineHardAmplificationGates`
-215. <a id="evidence-215"></a>[store/durable/store_file_online_compact_amplification_unix_test.go](../store/durable/store_file_online_compact_amplification_unix_test.go) — `TestCompactOnlineForegroundWriteP99Bound`
-216. <a id="evidence-216"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetiresPrimaryAcrossBatches`
-217. <a id="evidence-217"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetirementCrashAtEveryCommit`
-218. <a id="evidence-218"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetirementIntentFailures`
-219. <a id="evidence-219"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetirementFitsSmallRetiredExtentTables`
-220. <a id="evidence-220"></a>[internal/clusterbackup/certificate.go](../internal/clusterbackup/certificate.go) — `Certificate`
-221. <a id="evidence-221"></a>[internal/clusterbackup/repository.go](../internal/clusterbackup/repository.go) — `BackupRepository`
-222. <a id="evidence-222"></a>[internal/clusterbackup/live_collect.go](../internal/clusterbackup/live_collect.go) — `CollectLive`
-223. <a id="evidence-223"></a>[gateway/backup_operation.go](../gateway/backup_operation.go) — `BackupCatalogCut`
-224. <a id="evidence-224"></a>[internal/clusterbackup/source_export.go](../internal/clusterbackup/source_export.go) — `ExportLinearizableGroupCut`
-225. <a id="evidence-225"></a>[internal/gatewayruntime/backup_operator.go](../internal/gatewayruntime/backup_operator.go) — `gatewayBackupOperatorRuntime`
-226. <a id="evidence-226"></a>[gateway/backup_repository_coordinator.go](../gateway/backup_repository_coordinator.go) — `CheckBackupCutFences`
-227. <a id="evidence-227"></a>[internal/gatewayruntime/serve_backup.go](../internal/gatewayruntime/serve_backup.go) — `gatewayBackupWireRequest`
-228. <a id="evidence-228"></a>[internal/gatewayruntime/backup_repository_command.go](../internal/gatewayruntime/backup_repository_command.go) — `runBackupRepository`
-229. <a id="evidence-229"></a>[internal/clusterbackup/repository.go](../internal/clusterbackup/repository.go) — `ReleaseOperation`
-230. <a id="evidence-230"></a>[internal/gatewayruntime/serve_backup_test.go](../internal/gatewayruntime/serve_backup_test.go) — `TestGatewayBackupRequestUsesDedicatedAuthorityAndCanonicalResponse`
-231. <a id="evidence-231"></a>[internal/clusterbackup/certificate_test.go](../internal/clusterbackup/certificate_test.go) — `TestCertificateCanonicalRoundTripAndCompleteCatalogInventory`
-232. <a id="evidence-232"></a>[internal/clusterbackup/repository_test.go](../internal/clusterbackup/repository_test.go) — `TestRepositoryCrashBoundariesNeverExposePartialPublicationOrReleasedBackup`
-233. <a id="evidence-233"></a>[internal/clusterbackup/live_service_test.go](../internal/clusterbackup/live_service_test.go) — `TestLiveClientPartitionFailsWithinConfiguredDeadline`
-234. <a id="evidence-234"></a>[internal/clusterbackup/live_collect_test.go](../internal/clusterbackup/live_collect_test.go) — `TestCollectLiveExternalExitBeforeCertificateRecoversNoBackup`
-235. <a id="evidence-235"></a>[internal/gatewayruntime/backup_repository_command_test.go](../internal/gatewayruntime/backup_repository_command_test.go) — `TestGatewayBackupListAndReleaseAreGatedCrashSafeAndRestoreSafe`
-236. <a id="evidence-236"></a>[internal/gatewayruntime/backup_repository_command_test.go](../internal/gatewayruntime/backup_repository_command_test.go) — `TestBackupRepositoryCommandListsAndReleasesOffline`
-237. <a id="evidence-237"></a>[internal/gatewayruntime/backup_drift_test.go](../internal/gatewayruntime/backup_drift_test.go) — `TestBackupCatalogDriftRetriesFromFreshInventoryBeforeCertifying`
-238. <a id="evidence-238"></a>[internal/gatewayruntime/backup_drift_test.go](../internal/gatewayruntime/backup_drift_test.go) — `TestBackupCatalogDriftExhaustsBudgetWithNamedError`
-239. <a id="evidence-239"></a>[gateway/backup_cut_fence_live_test.go](../gateway/backup_cut_fence_live_test.go) — `TestBackupCutFencesMatchLiveCatalogRoutes`
-240. <a id="evidence-240"></a>[internal/clusterrestore/operation.go](../internal/clusterrestore/operation.go) — `Operation`
-241. <a id="evidence-241"></a>[internal/clusterrestore/seal.go](../internal/clusterrestore/seal.go) — `SealFreshOperation`
-242. <a id="evidence-242"></a>[internal/restoreservice/installer.go](../internal/restoreservice/installer.go) — `GroupInstaller`
-243. <a id="evidence-243"></a>[internal/kubeoperator/restore.go](../internal/kubeoperator/restore.go) — `RestoreGroup`
-244. <a id="evidence-244"></a>[gateway/restore_catalog_projection.go](../gateway/restore_catalog_projection.go) — `RestoreCatalogProjection`
-245. <a id="evidence-245"></a>[gateway/restore_activation.go](../gateway/restore_activation.go) — `ActivateRestore`
-246. <a id="evidence-246"></a>[gateway/restore_index_audit.go](../gateway/restore_index_audit.go) — `AuditRestoreGlobalIndexes`
-247. <a id="evidence-247"></a>[gateway/replicated_restore_catalog.go](../gateway/replicated_restore_catalog.go) — `ReplicatedRestoreCatalog`
-248. <a id="evidence-248"></a>[internal/clusterrestore/serving_grant.go](../internal/clusterrestore/serving_grant.go) — `ServingGrant`
-249. <a id="evidence-249"></a>[shardservice/restore_serving_control.go](../shardservice/restore_serving_control.go) — `RestoreServingGate`
-250. <a id="evidence-250"></a>[internal/kubeoperator/restore_bootstrap.go](../internal/kubeoperator/restore_bootstrap.go) — `RestoreBootstrapOperation`
-251. <a id="evidence-251"></a>[cmd/vibedb-shard/restore_serving_rf3.go](../cmd/vibedb-shard/restore_serving_rf3.go) — `rf3RestoreCatalogPreparingAuthority`
-252. <a id="evidence-252"></a>[sql/driver/replicated_restore_manifest.go](../sql/driver/replicated_restore_manifest.go) — `ReplicatedRelationManifestForBinding`
-253. <a id="evidence-253"></a>[internal/replicatedstate/restore_manifest.go](../internal/replicatedstate/restore_manifest.go) — `RehashSnapshotArtifact`
-254. <a id="evidence-254"></a>[cmd/vibedb-operator/restore.go](../cmd/vibedb-operator/restore.go) — `restoreGroup`
-255. <a id="evidence-255"></a>[cmd/vibedb-shard/adopt_restored_rf3.go](../cmd/vibedb-shard/adopt_restored_rf3.go) — `adoptRestoredRF3Member`
-256. <a id="evidence-256"></a>[internal/gatewayruntime/restore_activate.go](../internal/gatewayruntime/restore_activate.go) — `runRestoreActivate`
-257. <a id="evidence-257"></a>[internal/gatewayruntime/restore_activate_manifest.go](../internal/gatewayruntime/restore_activate_manifest.go) — `parseGatewayRestoreManifest`
-258. <a id="evidence-258"></a>[internal/clusterrestore/controller_process_linux_test.go](../internal/clusterrestore/controller_process_linux_test.go) — `TestActivationExternalProcessRecoversEveryPublicationCutWithinBounds`
-259. <a id="evidence-259"></a>[internal/restoreservice/installer_linux_test.go](../internal/restoreservice/installer_linux_test.go) — `TestGroupInstallerBuildsAndRecoversThreeAuthorityFreeRoots`
-260. <a id="evidence-260"></a>[internal/kubeoperator/restore_bundle_linux_test.go](../internal/kubeoperator/restore_bundle_linux_test.go) — `TestRestoreReplicaFactoryBindsExactBundle`
-261. <a id="evidence-261"></a>[internal/kubeoperator/restore_catalog_projection_test.go](../internal/kubeoperator/restore_catalog_projection_test.go) — `TestRestoreCatalogProjectionIsOperationBoundAndExcludesSourceAuthority`
-262. <a id="evidence-262"></a>[sql/driver/replicated_restore_projection_test.go](../sql/driver/replicated_restore_projection_test.go) — `TestReplicatedRestoreProjectionDropsSourceRowsAndResumes`
-263. <a id="evidence-263"></a>[cmd/vibedb-shard/adopt_restored_rf3_test.go](../cmd/vibedb-shard/adopt_restored_rf3_test.go) — `TestRestoredRosterMatchesOnlyAuthenticatedTargets`
-264. <a id="evidence-264"></a>[gateway/replicated_restore_catalog_test.go](../gateway/replicated_restore_catalog_test.go) — `TestReplicatedRestoreCatalogSettlesResponseLossByLinearizableRead`
-265. <a id="evidence-265"></a>[cmd/vibedb-shard/restore_rf3_process_test.go](../cmd/vibedb-shard/restore_rf3_process_test.go) — `TestRestoredRF3ExternalProcessServingAndFailover`
-266. <a id="evidence-266"></a>[gateway/restore_index_audit_test.go](../gateway/restore_index_audit_test.go) — `TestRestoreIndexAuditProvesGlobalIndexesAcrossGroups`
-267. <a id="evidence-267"></a>[sql/driver/replicated_restore_local_index_test.go](../sql/driver/replicated_restore_local_index_test.go) — `TestReplicatedRestoreRebuildsLocalExactIndexes`
-268. <a id="evidence-268"></a>[internal/clusterbackup/build_identity_test.go](../internal/clusterbackup/build_identity_test.go) — `TestRestoreRefusesBackupFromAnotherBuildBeforeReadingArtifacts`
-269. <a id="evidence-269"></a>[internal/clusterrestore/operation_build_test.go](../internal/clusterrestore/operation_build_test.go) — `TestOperationRefusesCertificateFromAnotherBuild`
-270. <a id="evidence-270"></a>[internal/raftservice/owner.go](../internal/raftservice/owner.go) — `ReadPoint`
-271. <a id="evidence-271"></a>[internal/raftservice/owner.go](../internal/raftservice/owner.go) — `syncCommandFenceFromSnapshot`
-272. <a id="evidence-272"></a>[internal/multiraft/host.go](../internal/multiraft/host.go) — `ReadIndex`
-273. <a id="evidence-273"></a>[shardservice/replicated_server.go](../shardservice/replicated_server.go) — `replicatedReadState`
-274. <a id="evidence-274"></a>[gateway/replicated_data_read.go](../gateway/replicated_data_read.go) — `ReplicatedDataReader`
-275. <a id="evidence-275"></a>[gateway/replicated_table.go](../gateway/replicated_table.go) — `ResolveReplicatedTableKey`
-276. <a id="evidence-276"></a>[internal/gatewayruntime/serve.go](../internal/gatewayruntime/serve.go) — `handleConnPolicy`
-277. <a id="evidence-277"></a>[gateway/replicated_data_read.go](../gateway/replicated_data_read.go) — `Read`
-278. <a id="evidence-278"></a>[internal/gatewayruntime/data_handler_test.go](../internal/gatewayruntime/data_handler_test.go) — `TestHandleConnDataDispatchesRF3ReadWithoutSQLFallback`
-279. <a id="evidence-279"></a>[gateway/replicated_data_read_test.go](../gateway/replicated_data_read_test.go) — `TestReplicatedDataReaderLinearizableRefreshesNotLeader`
-280. <a id="evidence-280"></a>[internal/raftservice/owner_rf3_query_probe_test.go](../internal/raftservice/owner_rf3_query_probe_test.go) — `TestRF3SQLReadUsesAcceptedFenceWithoutPostProbe`
-281. <a id="evidence-281"></a>[internal/gatewayruntime/data_response_test.go](../internal/gatewayruntime/data_response_test.go) — `TestWriteNativeDataResponseWarmAllocationFree`
-282. <a id="evidence-282"></a>[internal/raftservice/read_barrier.go](../internal/raftservice/read_barrier.go) — `ReadLinearizableBarrier`
-283. <a id="evidence-283"></a>[shardservice/replicated_read_barrier_server.go](../shardservice/replicated_read_barrier_server.go) — `readLinearizableBarrier`
-284. <a id="evidence-284"></a>[internal/raftservice/closed_timestamp.go](../internal/raftservice/closed_timestamp.go) — `maybeEmitClosedTimestamp`
-285. <a id="evidence-285"></a>[internal/rafttransport/frame.go](../internal/rafttransport/frame.go) — `frameKindClosedTimestamp`
-286. <a id="evidence-286"></a>[internal/hlc/mvcc_cut.go](../internal/hlc/mvcc_cut.go) — `NewClosedTimestampTracker`
-287. <a id="evidence-287"></a>[gateway/replicated_follower_read.go](../gateway/replicated_follower_read.go) — `queryFollowerSQLDirect`
-288. <a id="evidence-288"></a>[gateway/replicated_follower_read.go](../gateway/replicated_follower_read.go) — `queryStaleThroughLeader`
-289. <a id="evidence-289"></a>[gateway/profile.go](../gateway/profile.go) — `staleReadCut`
-290. <a id="evidence-290"></a>[gateway/profile.go](../gateway/profile.go) — `MinReadStaleness`
-291. <a id="evidence-291"></a>[gateway/replicated_replica_hedge.go](../gateway/replicated_replica_hedge.go) — `probeHedged`
-292. <a id="evidence-292"></a>[gateway/replicated_leader_hedge.go](../gateway/replicated_leader_hedge.go) — `watchLeaderCall`
-293. <a id="evidence-293"></a>[cmd/vibedb-shard/closed_timestamp.go](../cmd/vibedb-shard/closed_timestamp.go) — `bindRF3ClosedTimestamps`
-294. <a id="evidence-294"></a>[cmd/vibedb-shard/serve_node.go](../cmd/vibedb-shard/serve_node.go) — `prepareRF3EmbeddedGateway`
-295. <a id="evidence-295"></a>[gateway/pgwire.go](../gateway/pgwire.go) — `SetReadPolicy`
-296. <a id="evidence-296"></a>[pgwire/command.go](../pgwire/command.go) — `parseReadPolicy`
-297. <a id="evidence-297"></a>[gateway/replicated_replica_hedge_test.go](../gateway/replicated_replica_hedge_test.go) — `TestReplicaReadHedgesAHangingFirstMemberAndThenAvoidsIt`
-298. <a id="evidence-298"></a>[gateway/replicated_replica_hedge_test.go](../gateway/replicated_replica_hedge_test.go) — `TestReplicaReadHedgeKeepsAdmission`
-299. <a id="evidence-299"></a>[gateway/replicated_leader_hedge_test.go](../gateway/replicated_leader_hedge_test.go) — `TestLeaderProposalIsNeverAbortedByTheWatch`
-300. <a id="evidence-300"></a>[internal/gatewayruntime/stale_read_rf3_process_test.go](../internal/gatewayruntime/stale_read_rf3_process_test.go) — `TestStaleReadRF3ProcessQualification`
-301. <a id="evidence-301"></a>[gateway/replicated_follower_read_test.go](../gateway/replicated_follower_read_test.go) — `TestReplicatedReadServingCounters`
-302. <a id="evidence-302"></a>[shardservice/rf3_follower_read_test.go](../shardservice/rf3_follower_read_test.go) — `TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor`
-303. <a id="evidence-303"></a>[gateway/replicated_follower_read_test.go](../gateway/replicated_follower_read_test.go) — `TestReplicatedFollowerReadFallsBackToLeader`
-304. <a id="evidence-304"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampEmissionRequiresBarrierProof`
-305. <a id="evidence-305"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampBarrierFailureAndLeadershipLossNeverEmit`
-306. <a id="evidence-306"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampPropagationQuiescentZeroChurn`
-307. <a id="evidence-307"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampOwnerPathsAllocateNothing`
-308. <a id="evidence-308"></a>[cmd/vibedb-shard/closed_timestamp_test.go](../cmd/vibedb-shard/closed_timestamp_test.go) — `TestServeRF3ConstructionBindsClosedTimestampsOnce`
-309. <a id="evidence-309"></a>[gateway/pgwire_read_policy_test.go](../gateway/pgwire_read_policy_test.go) — `TestPostgreSQLReadPolicyStaleMintsTheSessionCut`
-310. <a id="evidence-310"></a>[pgwire/read_policy_test.go](../pgwire/read_policy_test.go) — `TestReadStalenessParameterRefusals`
-311. <a id="evidence-311"></a>[internal/multiraft/host.go](../internal/multiraft/host.go) — `ProposeConfChange`
-312. <a id="evidence-312"></a>[internal/multiraft/host.go](../internal/multiraft/host.go) — `TransferLeader`
-313. <a id="evidence-313"></a>[internal/rebalanceexec/executor.go](../internal/rebalanceexec/executor.go) — `ExecuteReplicaMove`
-314. <a id="evidence-314"></a>[internal/rebalanceexec/controller.go](../internal/rebalanceexec/controller.go) — `SubmitSet`
-315. <a id="evidence-315"></a>[internal/rebalanceexec/controller.go](../internal/rebalanceexec/controller.go) — `RunPass`
-316. <a id="evidence-316"></a>[internal/gatewayruntime/replica_health_controller.go](../internal/gatewayruntime/replica_health_controller.go) — `startGatewayReplicaControllers`
-317. <a id="evidence-317"></a>[internal/rebalanceexec/executor_test.go](../internal/rebalanceexec/executor_test.go) — `TestExecutorMapsExactMembershipSnapshotWaitAndDrainActions`
-318. <a id="evidence-318"></a>[internal/multiraft/host_leader_transfer_real_test.go](../internal/multiraft/host_leader_transfer_real_test.go) — `TestThreeRealHostsTransferLeaderThroughAuthenticatedTransportAndContinueApply`
-319. <a id="evidence-319"></a>[internal/gatewayruntime/replica_replacement_process_test.go](../internal/gatewayruntime/replica_replacement_process_test.go) — `TestGatewayAutomaticReplicaReplacementProcesses`
-320. <a id="evidence-320"></a>[internal/snapshottransfer/repository.go](../internal/snapshottransfer/repository.go) — `Repository`
-321. <a id="evidence-321"></a>[internal/snapshottransfer/service.go](../internal/snapshottransfer/service.go) — `Receiver`
-322. <a id="evidence-322"></a>[internal/snapshottransfer/learner_install.go](../internal/snapshottransfer/learner_install.go) — `InstallPublishedLearner`
-323. <a id="evidence-323"></a>[cmd/vibedb-shard/bootstrap_rf3.go](../cmd/vibedb-shard/bootstrap_rf3.go) — `bootstrapPreparedRF3`
-324. <a id="evidence-324"></a>[cmd/vibedb-shard/bootstrap_rf3_groups.go](../cmd/vibedb-shard/bootstrap_rf3_groups.go) — `bootstrapPreparedRF3Groups`
-325. <a id="evidence-325"></a>[internal/snapshottransfer/source_provider_test.go](../internal/snapshottransfer/source_provider_test.go) — `TestRetainedSourceProviderExportsAndObservesAfterReopen`
-326. <a id="evidence-326"></a>[internal/snapshottransfer/source_control_test.go](../internal/snapshottransfer/source_control_test.go) — `TestSourceControlClientRoutesExactReplicatedAbandonment`
-327. <a id="evidence-327"></a>[internal/snapshottransfer/abandonment_test.go](../internal/snapshottransfer/abandonment_test.go) — `TestRepositoryRecoversEveryAbandonmentNamespacePhase`
-328. <a id="evidence-328"></a>[internal/rebalanceexec/abandonment_test.go](../internal/rebalanceexec/abandonment_test.go) — `TestAbandonmentSchedulerCrashRestartAndByteGateDoNotSkipWitness`
-329. <a id="evidence-329"></a>[internal/snapshottransfer/learner_install_test.go](../internal/snapshottransfer/learner_install_test.go) — `TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary`
-330. <a id="evidence-330"></a>[internal/snapshottransfer/transfer_test.go](../internal/snapshottransfer/transfer_test.go) — `BenchmarkSnapshotServiceChunk`
-331. <a id="evidence-331"></a>[internal/splitcontroller/replicated_executor.go](../internal/splitcontroller/replicated_executor.go) — `AdmitReplicatedPlan`
-332. <a id="evidence-332"></a>[internal/splitcontroller/local_source_actions.go](../internal/splitcontroller/local_source_actions.go) — `LocalSourceActions`
-333. <a id="evidence-333"></a>[internal/splitcontroller/local_child_actions.go](../internal/splitcontroller/local_child_actions.go) — `LocalChildActions`
-334. <a id="evidence-334"></a>[internal/rangesplit/stage_image.go](../internal/rangesplit/stage_image.go) — `childStageImageAccumulator`
-335. <a id="evidence-335"></a>[internal/replicatedstate/relation_placement_accumulator.go](../internal/replicatedstate/relation_placement_accumulator.go) — `GlobalIndexPlacementProof`
-336. <a id="evidence-336"></a>[internal/splitcontroller/committed_preparation.go](../internal/splitcontroller/committed_preparation.go) — `CommittedPlanPreparer`
-337. <a id="evidence-337"></a>[internal/splitcontroller/committed_preparation_test.go](../internal/splitcontroller/committed_preparation_test.go) — `TestServingPreparationRequiresCommittedIntentAndResumesLostReceipt`
-338. <a id="evidence-338"></a>[internal/splitcontroller/relation_bundle.go](../internal/splitcontroller/relation_bundle.go) — `bindRelationBundle`
-339. <a id="evidence-339"></a>[sql/driver/replicated_child_stage.go](../sql/driver/replicated_child_stage.go) — `OpenReplicatedChildStage`
-340. <a id="evidence-340"></a>[sql/driver/replicated_child_stage_bundle_test.go](../sql/driver/replicated_child_stage_bundle_test.go) — `TestReplicatedChildStageBundleMovesIndexRelationRows`
-341. <a id="evidence-341"></a>[internal/splitcontroller/local_observation_provider.go](../internal/splitcontroller/local_observation_provider.go) — `LocalPlanObservationProvider`
-342. <a id="evidence-342"></a>[internal/splitcontroller/composite_shard_executor.go](../internal/splitcontroller/composite_shard_executor.go) — `CompositeShardActionExecutor`
-343. <a id="evidence-343"></a>[internal/splitcontroller/controller_service.go](../internal/splitcontroller/controller_service.go) — `NewServingControllerService`
-344. <a id="evidence-344"></a>[internal/rebalanceexec/controller.go](../internal/rebalanceexec/controller.go) — `Controller`
-345. <a id="evidence-345"></a>[internal/rangesplit/artifact.go](../internal/rangesplit/artifact.go) — `WriteChildArtifacts`
-346. <a id="evidence-346"></a>[internal/rangesplit/tail.go](../internal/rangesplit/tail.go) — `TranslateTailEntry`
-347. <a id="evidence-347"></a>[internal/splitcontroller/retained_prune_proposer.go](../internal/splitcontroller/retained_prune_proposer.go) — `NewRF3RetainedPruneProposerForPlan`
-348. <a id="evidence-348"></a>[internal/gatewayruntime/split_controller_runtime.go](../internal/gatewayruntime/split_controller_runtime.go) — `gatewayServingSplitRuntime`
-349. <a id="evidence-349"></a>[internal/gatewayruntime/hot_split_factory.go](../internal/gatewayruntime/hot_split_factory.go) — `gatewayHotSplitFactory`
-350. <a id="evidence-350"></a>[internal/gatewayruntime/hot_split_descendants.go](../internal/gatewayruntime/hot_split_descendants.go) — `deriveGatewayHotSplitChildSource`
-351. <a id="evidence-351"></a>[cmd/vibedb-shard/rf3_split_serving.go](../cmd/vibedb-shard/rf3_split_serving.go) — `rf3SplitServingRuntime`
-352. <a id="evidence-352"></a>[internal/replicatedstate/relation_bundle.go](../internal/replicatedstate/relation_bundle.go) — `GlobalIndexProfile`
-353. <a id="evidence-353"></a>[internal/splitcontroller/committed_preparation_test.go](../internal/splitcontroller/committed_preparation_test.go) — `TestCommittedPreparationRejectsForgedReservedCursorBeforeEffects`
-354. <a id="evidence-354"></a>[internal/splitcontroller/controller_successor_test.go](../internal/splitcontroller/controller_successor_test.go) — `TestSuccessorResumesAtEveryStepBoundary`
-355. <a id="evidence-355"></a>[internal/splitcontroller/controller_successor_test.go](../internal/splitcontroller/controller_successor_test.go) — `TestUnroutableWaveIsNotJournaled`
-356. <a id="evidence-356"></a>[internal/splitcontroller/controller_owner_test.go](../internal/splitcontroller/controller_owner_test.go) — `TestOwnerNotLeaderRestoresLeadership`
-357. <a id="evidence-357"></a>[internal/splitcontroller/controller_owner_test.go](../internal/splitcontroller/controller_owner_test.go) — `TestOwnerUnreachableWaitsAndResumes`
-358. <a id="evidence-358"></a>[gateway/replicated_split_cursor_test.go](../gateway/replicated_split_cursor_test.go) — `TestPublishOperationRejectsSplitPhaseRegression`
-359. <a id="evidence-359"></a>[internal/splitcontroller/committed_preparation_test.go](../internal/splitcontroller/committed_preparation_test.go) — `TestCommittedPreparationCrashAfterReceiptsBeforeCompletionRecord`
-360. <a id="evidence-360"></a>[cmd/vibedb-shard/rf3_group_child_preparer_test.go](../cmd/vibedb-shard/rf3_group_child_preparer_test.go) — `TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths`
-361. <a id="evidence-361"></a>[cmd/vibedb-shard/rf3_group_child_preparer_test.go](../cmd/vibedb-shard/rf3_group_child_preparer_test.go) — `TestRF3GroupChildPreparationHasOneGlobalOperationBound`
-362. <a id="evidence-362"></a>[internal/splitcontroller/local_source_actions_test.go](../internal/splitcontroller/local_source_actions_test.go) — `TestLocalSourceActionsRecoverCaptureAndPublishImmutableArtifacts`
-363. <a id="evidence-363"></a>[internal/splitcontroller/local_source_seal_test.go](../internal/splitcontroller/local_source_seal_test.go) — `TestLocalSourceSealAndCutoverCertificateSurviveRestart`
-364. <a id="evidence-364"></a>[internal/splitcontroller/reconcile_test.go](../internal/splitcontroller/reconcile_test.go) — `TestChildActionsRequireMonotonicExactEvidence`
-365. <a id="evidence-365"></a>[internal/rangesplit/stage_image_incremental_test.go](../internal/rangesplit/stage_image_incremental_test.go) — `TestChildStageSealDoesNotScanRows`
-366. <a id="evidence-366"></a>[internal/splitcontroller/global_index_cut_test.go](../internal/splitcontroller/global_index_cut_test.go) — `TestGlobalIndexCutUsesCanonicalUniqueAndNonUniquePlacementAtBoundary`
-367. <a id="evidence-367"></a>[internal/splitcontroller/execute_test.go](../internal/splitcontroller/execute_test.go) — `TestPublishBeforePruneCrashMatrixNeverLosesOrDoubleRoutesRows`
-368. <a id="evidence-368"></a>[internal/splitcontroller/descendant_global_index_e2e_test.go](../internal/splitcontroller/descendant_global_index_e2e_test.go) — `TestControllerRepeatedDescendantSplitsEndToEnd`
-369. <a id="evidence-369"></a>[internal/splitcontroller/descendant_global_index_e2e_test.go](../internal/splitcontroller/descendant_global_index_e2e_test.go) — `TestControllerUniqueGlobalIndexSplitAndConcurrentRetire`
-370. <a id="evidence-370"></a>[internal/gatewayruntime/hot_split_descendants_test.go](../internal/gatewayruntime/hot_split_descendants_test.go) — `TestGatewayHotSplitDerivesAcrossRepeatedSplits`
-371. <a id="evidence-371"></a>[internal/gatewayruntime/hot_split_descendants_test.go](../internal/gatewayruntime/hot_split_descendants_test.go) — `TestGatewayHotSplitRefusesUnprovableDescendantSources`
-372. <a id="evidence-372"></a>[internal/gatewayruntime/hot_shard_mutation_process_test.go](../internal/gatewayruntime/hot_shard_mutation_process_test.go) — `TestGatewayHotShardMutationProcesses`
-373. <a id="evidence-373"></a>[gateway/replicated_catalog_authority.go](../gateway/replicated_catalog_authority.go) — `ReplicatedCatalogAuthority`
-374. <a id="evidence-374"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `ReplicatedCatalogRouteSeedState`
-375. <a id="evidence-375"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `StageReplicatedCatalogRouteSeedAfter`
-376. <a id="evidence-376"></a>[gateway/schema_rollout.go](../gateway/schema_rollout.go) — `PrepareSchemaRollout`
-377. <a id="evidence-377"></a>[internal/schemainstall/installer.go](../internal/schemainstall/installer.go) — `Installer`
-378. <a id="evidence-378"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `InstallReplicatedCatalogRouteSeed`
-379. <a id="evidence-379"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `CompleteQuiescedHandoff`
-380. <a id="evidence-380"></a>[gateway/schema_rollout_controller.go](../gateway/schema_rollout_controller.go) — `NewSchemaRolloutController`
-381. <a id="evidence-381"></a>[internal/schemainstall/control.go](../internal/schemainstall/control.go) — `NewControlService`
-382. <a id="evidence-382"></a>[internal/gatewayruntime/schema_rollout_admin.go](../internal/gatewayruntime/schema_rollout_admin.go) — `executeGatewaySchemaRollout`
-383. <a id="evidence-383"></a>[cmd/vibedb-shard/schema_startup_recovery.go](../cmd/vibedb-shard/schema_startup_recovery.go) — `openRF3RetainedApply`
-384. <a id="evidence-384"></a>[sql/driver/schema_catalog_source_recovery.go](../sql/driver/schema_catalog_source_recovery.go) — `OpenReplicatedShardStoreWithSchemaSourceTransition`
-385. <a id="evidence-385"></a>[internal/gatewayruntime/serve.go](../internal/gatewayruntime/serve.go) — `recoverReplicatedCatalogRouteSeedStartup`
-386. <a id="evidence-386"></a>[internal/gatewayruntime/command.go](../internal/gatewayruntime/command.go) — `run`
-387. <a id="evidence-387"></a>[internal/replicatedstate/schema_source_recovery_test.go](../internal/replicatedstate/schema_source_recovery_test.go) — `TestSchemaSourceRecoveryAuthenticatesCommittedCheckpoint`
-388. <a id="evidence-388"></a>[internal/replicatedstate/schema_source_recovery_test.go](../internal/replicatedstate/schema_source_recovery_test.go) — `TestSchemaRetiredSourceRejectsServingOperations`
-389. <a id="evidence-389"></a>[cmd/vibedb-shard/schema_startup_recovery_test.go](../cmd/vibedb-shard/schema_startup_recovery_test.go) — `TestRF3SchemaStartupSettlementFailsClosedAtEveryBoundary`
-390. <a id="evidence-390"></a>[cmd/vibedb-shard/schema_startup_recovery_linux_test.go](../cmd/vibedb-shard/schema_startup_recovery_linux_test.go) — `TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption`
-391. <a id="evidence-391"></a>[sql/driver/replicated_manifest_test.go](../sql/driver/replicated_manifest_test.go) — `TestInitialReplicatedRelationManifestMatchesServingIdentity`
-392. <a id="evidence-392"></a>[internal/replicatedstate/initial_manifest_test.go](../internal/replicatedstate/initial_manifest_test.go) — `TestInitialJSONRelationManifestMatchesPreparedCollection`
-393. <a id="evidence-393"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedTrackerPersistsSameRouteBeforeHolderPublish`
-394. <a id="evidence-394"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff`
-395. <a id="evidence-395"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedAddressOnlyAdvancePrecedesLiveHandoff`
-396. <a id="evidence-396"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedLockedCheckRejectsPreauthorizedWaiter`
-397. <a id="evidence-397"></a>[internal/gatewayruntime/catalog_route_seed_test.go](../internal/gatewayruntime/catalog_route_seed_test.go) — `TestRecoverReplicatedCatalogRouteSeedStartupSettlesExactOldBinding`
-398. <a id="evidence-398"></a>[gateway/schema_rollout_test.go](../gateway/schema_rollout_test.go) — `TestSchemaRolloutPrepareActivateExactCatalog`
-399. <a id="evidence-399"></a>[gateway/schema_rollout_process_test.go](../gateway/schema_rollout_process_test.go) — `TestSchemaRolloutExternalProcessLeaderLossAndMixedGenerationRecovery`
-400. <a id="evidence-400"></a>[internal/schemainstall/installer_test.go](../internal/schemainstall/installer_test.go) — `TestInstallerCrashReopenAuthorizationActivationAndDrain`
-401. <a id="evidence-401"></a>[internal/gatewayruntime/schema_rollout_admin_test.go](../internal/gatewayruntime/schema_rollout_admin_test.go) — `TestGatewaySchemaRolloutManifestRequiresCanonicalVibeJSON`
-402. <a id="evidence-402"></a>[internal/raftservice/controlplane_catalog_rf3_test.go](../internal/raftservice/controlplane_catalog_rf3_test.go) — `TestReplicatedCatalogAuthorityRF3QuorumReplayAndControllerRestart`
-403. <a id="evidence-403"></a>[internal/topologyscheduler/admission.go](../internal/topologyscheduler/admission.go) — `SelectSplits`
-404. <a id="evidence-404"></a>[internal/topologyscheduler/replica_move.go](../internal/topologyscheduler/replica_move.go) — `SelectReplicaMoves`
-405. <a id="evidence-405"></a>[internal/hotshard/collector.go](../internal/hotshard/collector.go) — `Collector`
-406. <a id="evidence-406"></a>[internal/hotshard/operation_sink.go](../internal/hotshard/operation_sink.go) — `OperationSink`
-407. <a id="evidence-407"></a>[internal/gatewayruntime/hot_shard_runtime.go](../internal/gatewayruntime/hot_shard_runtime.go) — `gatewayHotShardRuntime`
-408. <a id="evidence-408"></a>[internal/gatewayruntime/hot_shard_runtime.go](../internal/gatewayruntime/hot_shard_runtime.go) — `runPressurePass`
-409. <a id="evidence-409"></a>[internal/gatewayruntime/controller_metrics.go](../internal/gatewayruntime/controller_metrics.go) — `observeHotShardUnsplittable`
-410. <a id="evidence-410"></a>[internal/hotshard/controller_test.go](../internal/hotshard/controller_test.go) — `TestControllerQualifiesHotShardAndRetriesByteIdenticalAdmission`
-411. <a id="evidence-411"></a>[internal/hotshard/controller_test.go](../internal/hotshard/controller_test.go) — `TestControllerClockSkewCannotAdvanceReplicatedEvidence`
-412. <a id="evidence-412"></a>[internal/hotshard/serial_admission_test.go](../internal/hotshard/serial_admission_test.go) — `TestOperationSinkPolicyAdmitsOneOfTwoHotSourcesPerCut`
-413. <a id="evidence-413"></a>[internal/hotshard/serial_admission_test.go](../internal/hotshard/serial_admission_test.go) — `TestControllerBacksOffUnsplittableMoveNominations`
-414. <a id="evidence-414"></a>[internal/gatewayruntime/hot_shard_runtime_test.go](../internal/gatewayruntime/hot_shard_runtime_test.go) — `TestGatewayHotShardPressurePassCreatesExactEnrolledReplicaMove`
-415. <a id="evidence-415"></a>[internal/gatewayruntime/hot_shard_shipped_e2e_test.go](../internal/gatewayruntime/hot_shard_shipped_e2e_test.go) — `TestGatewayHotShardForegroundP99Overhead`
-416. <a id="evidence-416"></a>[internal/raftstore/node_store.go](../internal/raftstore/node_store.go) — `NodeStore`
-417. <a id="evidence-417"></a>[internal/raftstore/node_sequencer.go](../internal/raftstore/node_sequencer.go) — `NodeSubmissionSequencer`
-418. <a id="evidence-418"></a>[internal/raftstore/seglog/engine.go](../internal/raftstore/seglog/engine.go) — `PersistWave`
-419. <a id="evidence-419"></a>[internal/raftstore/node_store.go](../internal/raftstore/node_store.go) — `GroupView`
-420. <a id="evidence-420"></a>[internal/raftstore/node_sequencer_test.go](../internal/raftstore/node_sequencer_test.go) — `TestNodeSubmissionSequencerFusesFIFOAndCompletesInTicketOrder`
-421. <a id="evidence-421"></a>[internal/raftstore/node_store.go](../internal/raftstore/node_store.go) — `OpenNodeStore`
-422. <a id="evidence-422"></a>[internal/raftstore/node_group_bootstrap_test.go](../internal/raftstore/node_group_bootstrap_test.go) — `TestNodeStoreSnapshotRegistrationCrashCutsLeaveNoPartialGroup`
-423. <a id="evidence-423"></a>[internal/raftstore/node_commit_hint_test.go](../internal/raftstore/node_commit_hint_test.go) — `TestNodeCommitHintDoesNotPublishMixedWaveOnSyncFailure`
-424. <a id="evidence-424"></a>[internal/gatewayruntime/fused_node_process_test.go](../internal/gatewayruntime/fused_node_process_test.go) — `TestFusedRF3NodeProcessQualification`
-425. <a id="evidence-425"></a>[gateway/scaling_metadata.go](../gateway/scaling_metadata.go) — `NodeRecord`
-426. <a id="evidence-426"></a>[gateway/scaling_metadata.go](../gateway/scaling_metadata.go) — `NodeLifecycle`
-427. <a id="evidence-427"></a>[internal/nodecontrol/control.go](../internal/nodecontrol/control.go) — `Record`
-428. <a id="evidence-428"></a>[internal/gatewayruntime/scaling_controller.go](../internal/gatewayruntime/scaling_controller.go) — `ScalingController`
-429. <a id="evidence-429"></a>[gateway/replicated_scaling_test.go](../gateway/replicated_scaling_test.go) — `TestReplicatedScalingReferenceScanBlocksRetirement`
-430. <a id="evidence-430"></a>[internal/gatewayruntime/scaling_constraint_completion_test.go](../internal/gatewayruntime/scaling_constraint_completion_test.go) — `TestScalingRunPassCompletesScaleOutIntoSharedFailureDomain`
-431. <a id="evidence-431"></a>[internal/gatewayruntime/scaling_constraint_completion_test.go](../internal/gatewayruntime/scaling_constraint_completion_test.go) — `TestScalingRunPassDecommissionWithoutAdmissibleTargetStaysBlocked`
-432. <a id="evidence-432"></a>[cmd/vibedb/cluster_control.go](../cmd/vibedb/cluster_control.go) — `runClusterControl`
-433. <a id="evidence-433"></a>[internal/gatewayruntime/seamless_scale_process_test.go](../internal/gatewayruntime/seamless_scale_process_test.go) — `TestSeamlessScaleInOutProcessQualification`
-434. <a id="evidence-434"></a>[gateway/frontend_drain.go](../gateway/frontend_drain.go) — `FrontendDrainRecord`
-435. <a id="evidence-435"></a>[internal/frontenddrain/prepared_ack.go](../internal/frontenddrain/prepared_ack.go) — `PreparedAckCut`
-436. <a id="evidence-436"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `BeginFrontendDrain`
-437. <a id="evidence-437"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `InstallFrontendContinuationGrant`
-438. <a id="evidence-438"></a>[gateway/frontend_drain_storage_test.go](../gateway/frontend_drain_storage_test.go) — `TestReplicatedFrontendDrainAtomicEnforceAndRetire`
-439. <a id="evidence-439"></a>[internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go](../internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go) — `TestScalingRetirementRequiresTerminalFrontendAckBeforeSafeToStop`
-440. <a id="evidence-440"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestFrontendDrainKeepsAcceptedNativeConnection`
-441. <a id="evidence-441"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestPreparedFrontendDrainRestartClosesAdmissionBeforeListenerAccept`
-442. <a id="evidence-442"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `Budget`
-443. <a id="evidence-443"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `DefaultConfig`
-444. <a id="evidence-444"></a>[internal/migrationbudget/scheduling.go](../internal/migrationbudget/scheduling.go) — `SchedulingLatencyProbe`
-445. <a id="evidence-445"></a>[cmd/vibedb-shard/rf3_migration_pressure.go](../cmd/vibedb-shard/rf3_migration_pressure.go) — `startMigrationPressureSampler`
-446. <a id="evidence-446"></a>[internal/migrationbudget/pressure_test.go](../internal/migrationbudget/pressure_test.go) — `TestPressureDownshiftsPausesAndRecoversWithHysteresis`
-447. <a id="evidence-447"></a>[internal/migrationbudget/scheduling_test.go](../internal/migrationbudget/scheduling_test.go) — `TestSchedulingPressureDownshiftsWithoutPausing`
+205. <a id="evidence-205"></a>[internal/raftmember/generation_liveness_test.go](../internal/raftmember/generation_liveness_test.go) — `TestWALMaintenanceSealOffLaneKeepsLeadership`
+206. <a id="evidence-206"></a>[internal/raftmember/generation_liveness_test.go](../internal/raftmember/generation_liveness_test.go) — `TestWALMaintenanceSettleOffLaneKeepsLeadership`
+207. <a id="evidence-207"></a>[cmd/vibedb-shard/serve_rf3.go](../cmd/vibedb-shard/serve_rf3.go) — `rf3WALGenerationIntervalTicks`
+208. <a id="evidence-208"></a>[internal/raftmember/generation_driver_test.go](../internal/raftmember/generation_driver_test.go) — `TestRuntimeWALGenerationDriverRepeatedCompactionAndRestart`
+209. <a id="evidence-209"></a>[cmd/vibedb-shard/wal_retention_process_qualification_test.go](../cmd/vibedb-shard/wal_retention_process_qualification_test.go) — `TestServeRF3WALRetentionCrashQualification`
+210. <a id="evidence-210"></a>[internal/raftmember/generation_liveness_test.go](../internal/raftmember/generation_liveness_test.go) — `TestWALMaintenanceDiscardsCandidateWhenAuthorityMoves`
+211. <a id="evidence-211"></a>[internal/raftmember/generation_liveness_test.go](../internal/raftmember/generation_liveness_test.go) — `TestWALMaintenanceCrashWithDurableUnsettledSelection`
+212. <a id="evidence-212"></a>[store/durable/store_file_online_compact.go](../store/durable/store_file_online_compact.go) — `CompactOnline`
+213. <a id="evidence-213"></a>[internal/storeio/generation_migration_manifest.go](../internal/storeio/generation_migration_manifest.go) — `GenerationMigrationManifest`
+214. <a id="evidence-214"></a>[store/durable/store_file_online_compact_test.go](../store/durable/store_file_online_compact_test.go) — `TestOnlineCompactionManifestAndChainedExtentSurviveReopen`
+215. <a id="evidence-215"></a>[store/durable/store_file_online_compact_owner_test.go](../store/durable/store_file_online_compact_owner_test.go) — `TestCompactOnlineSingleFlight`
+216. <a id="evidence-216"></a>[store/durable/store_file_online_compact_owner_test.go](../store/durable/store_file_online_compact_owner_test.go) — `TestCheckpointGroupSeedRejectsActiveOnlineCompaction`
+217. <a id="evidence-217"></a>[store/durable/store_file_online_compact_owner_test.go](../store/durable/store_file_online_compact_owner_test.go) — `TestOnlineCompactionPublicationHelpersRejectCheckpointGroupOwner`
+218. <a id="evidence-218"></a>[store/durable/store_file_online_compact_amplification_unix_test.go](../store/durable/store_file_online_compact_amplification_unix_test.go) — `TestCompactOnlineHardAmplificationGates`
+219. <a id="evidence-219"></a>[store/durable/store_file_online_compact_amplification_unix_test.go](../store/durable/store_file_online_compact_amplification_unix_test.go) — `TestCompactOnlineForegroundWriteP99Bound`
+220. <a id="evidence-220"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetiresPrimaryAcrossBatches`
+221. <a id="evidence-221"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetirementCrashAtEveryCommit`
+222. <a id="evidence-222"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetirementIntentFailures`
+223. <a id="evidence-223"></a>[store/durable/store_file_online_compact_retire_test.go](../store/durable/store_file_online_compact_retire_test.go) — `TestCompactOnlineRetirementFitsSmallRetiredExtentTables`
+224. <a id="evidence-224"></a>[internal/clusterbackup/certificate.go](../internal/clusterbackup/certificate.go) — `Certificate`
+225. <a id="evidence-225"></a>[internal/clusterbackup/repository.go](../internal/clusterbackup/repository.go) — `BackupRepository`
+226. <a id="evidence-226"></a>[internal/clusterbackup/live_collect.go](../internal/clusterbackup/live_collect.go) — `CollectLive`
+227. <a id="evidence-227"></a>[gateway/backup_operation.go](../gateway/backup_operation.go) — `BackupCatalogCut`
+228. <a id="evidence-228"></a>[internal/clusterbackup/source_export.go](../internal/clusterbackup/source_export.go) — `ExportLinearizableGroupCut`
+229. <a id="evidence-229"></a>[internal/gatewayruntime/backup_operator.go](../internal/gatewayruntime/backup_operator.go) — `gatewayBackupOperatorRuntime`
+230. <a id="evidence-230"></a>[gateway/backup_repository_coordinator.go](../gateway/backup_repository_coordinator.go) — `CheckBackupCutFences`
+231. <a id="evidence-231"></a>[internal/gatewayruntime/serve_backup.go](../internal/gatewayruntime/serve_backup.go) — `gatewayBackupWireRequest`
+232. <a id="evidence-232"></a>[internal/gatewayruntime/backup_repository_command.go](../internal/gatewayruntime/backup_repository_command.go) — `runBackupRepository`
+233. <a id="evidence-233"></a>[internal/clusterbackup/repository.go](../internal/clusterbackup/repository.go) — `ReleaseOperation`
+234. <a id="evidence-234"></a>[internal/gatewayruntime/serve_backup_test.go](../internal/gatewayruntime/serve_backup_test.go) — `TestGatewayBackupRequestUsesDedicatedAuthorityAndCanonicalResponse`
+235. <a id="evidence-235"></a>[internal/clusterbackup/certificate_test.go](../internal/clusterbackup/certificate_test.go) — `TestCertificateCanonicalRoundTripAndCompleteCatalogInventory`
+236. <a id="evidence-236"></a>[internal/clusterbackup/repository_test.go](../internal/clusterbackup/repository_test.go) — `TestRepositoryCrashBoundariesNeverExposePartialPublicationOrReleasedBackup`
+237. <a id="evidence-237"></a>[internal/clusterbackup/live_service_test.go](../internal/clusterbackup/live_service_test.go) — `TestLiveClientPartitionFailsWithinConfiguredDeadline`
+238. <a id="evidence-238"></a>[internal/clusterbackup/live_collect_test.go](../internal/clusterbackup/live_collect_test.go) — `TestCollectLiveExternalExitBeforeCertificateRecoversNoBackup`
+239. <a id="evidence-239"></a>[internal/gatewayruntime/backup_repository_command_test.go](../internal/gatewayruntime/backup_repository_command_test.go) — `TestGatewayBackupListAndReleaseAreGatedCrashSafeAndRestoreSafe`
+240. <a id="evidence-240"></a>[internal/gatewayruntime/backup_repository_command_test.go](../internal/gatewayruntime/backup_repository_command_test.go) — `TestBackupRepositoryCommandListsAndReleasesOffline`
+241. <a id="evidence-241"></a>[internal/gatewayruntime/backup_drift_test.go](../internal/gatewayruntime/backup_drift_test.go) — `TestBackupCatalogDriftRetriesFromFreshInventoryBeforeCertifying`
+242. <a id="evidence-242"></a>[internal/gatewayruntime/backup_drift_test.go](../internal/gatewayruntime/backup_drift_test.go) — `TestBackupCatalogDriftExhaustsBudgetWithNamedError`
+243. <a id="evidence-243"></a>[gateway/backup_cut_fence_live_test.go](../gateway/backup_cut_fence_live_test.go) — `TestBackupCutFencesMatchLiveCatalogRoutes`
+244. <a id="evidence-244"></a>[internal/clusterrestore/operation.go](../internal/clusterrestore/operation.go) — `Operation`
+245. <a id="evidence-245"></a>[internal/clusterrestore/seal.go](../internal/clusterrestore/seal.go) — `SealFreshOperation`
+246. <a id="evidence-246"></a>[internal/restoreservice/installer.go](../internal/restoreservice/installer.go) — `GroupInstaller`
+247. <a id="evidence-247"></a>[internal/kubeoperator/restore.go](../internal/kubeoperator/restore.go) — `RestoreGroup`
+248. <a id="evidence-248"></a>[gateway/restore_catalog_projection.go](../gateway/restore_catalog_projection.go) — `RestoreCatalogProjection`
+249. <a id="evidence-249"></a>[gateway/restore_activation.go](../gateway/restore_activation.go) — `ActivateRestore`
+250. <a id="evidence-250"></a>[gateway/restore_index_audit.go](../gateway/restore_index_audit.go) — `AuditRestoreGlobalIndexes`
+251. <a id="evidence-251"></a>[gateway/replicated_restore_catalog.go](../gateway/replicated_restore_catalog.go) — `ReplicatedRestoreCatalog`
+252. <a id="evidence-252"></a>[internal/clusterrestore/serving_grant.go](../internal/clusterrestore/serving_grant.go) — `ServingGrant`
+253. <a id="evidence-253"></a>[shardservice/restore_serving_control.go](../shardservice/restore_serving_control.go) — `RestoreServingGate`
+254. <a id="evidence-254"></a>[internal/kubeoperator/restore_bootstrap.go](../internal/kubeoperator/restore_bootstrap.go) — `RestoreBootstrapOperation`
+255. <a id="evidence-255"></a>[cmd/vibedb-shard/restore_serving_rf3.go](../cmd/vibedb-shard/restore_serving_rf3.go) — `rf3RestoreCatalogPreparingAuthority`
+256. <a id="evidence-256"></a>[sql/driver/replicated_restore_manifest.go](../sql/driver/replicated_restore_manifest.go) — `ReplicatedRelationManifestForBinding`
+257. <a id="evidence-257"></a>[internal/replicatedstate/restore_manifest.go](../internal/replicatedstate/restore_manifest.go) — `RehashSnapshotArtifact`
+258. <a id="evidence-258"></a>[cmd/vibedb-operator/restore.go](../cmd/vibedb-operator/restore.go) — `restoreGroup`
+259. <a id="evidence-259"></a>[cmd/vibedb-shard/adopt_restored_rf3.go](../cmd/vibedb-shard/adopt_restored_rf3.go) — `adoptRestoredRF3Member`
+260. <a id="evidence-260"></a>[internal/gatewayruntime/restore_activate.go](../internal/gatewayruntime/restore_activate.go) — `runRestoreActivate`
+261. <a id="evidence-261"></a>[internal/gatewayruntime/restore_activate_manifest.go](../internal/gatewayruntime/restore_activate_manifest.go) — `parseGatewayRestoreManifest`
+262. <a id="evidence-262"></a>[internal/clusterrestore/controller_process_linux_test.go](../internal/clusterrestore/controller_process_linux_test.go) — `TestActivationExternalProcessRecoversEveryPublicationCutWithinBounds`
+263. <a id="evidence-263"></a>[internal/restoreservice/installer_linux_test.go](../internal/restoreservice/installer_linux_test.go) — `TestGroupInstallerBuildsAndRecoversThreeAuthorityFreeRoots`
+264. <a id="evidence-264"></a>[internal/kubeoperator/restore_bundle_linux_test.go](../internal/kubeoperator/restore_bundle_linux_test.go) — `TestRestoreReplicaFactoryBindsExactBundle`
+265. <a id="evidence-265"></a>[internal/kubeoperator/restore_catalog_projection_test.go](../internal/kubeoperator/restore_catalog_projection_test.go) — `TestRestoreCatalogProjectionIsOperationBoundAndExcludesSourceAuthority`
+266. <a id="evidence-266"></a>[sql/driver/replicated_restore_projection_test.go](../sql/driver/replicated_restore_projection_test.go) — `TestReplicatedRestoreProjectionDropsSourceRowsAndResumes`
+267. <a id="evidence-267"></a>[cmd/vibedb-shard/adopt_restored_rf3_test.go](../cmd/vibedb-shard/adopt_restored_rf3_test.go) — `TestRestoredRosterMatchesOnlyAuthenticatedTargets`
+268. <a id="evidence-268"></a>[gateway/replicated_restore_catalog_test.go](../gateway/replicated_restore_catalog_test.go) — `TestReplicatedRestoreCatalogSettlesResponseLossByLinearizableRead`
+269. <a id="evidence-269"></a>[cmd/vibedb-shard/restore_rf3_process_test.go](../cmd/vibedb-shard/restore_rf3_process_test.go) — `TestRestoredRF3ExternalProcessServingAndFailover`
+270. <a id="evidence-270"></a>[gateway/restore_index_audit_test.go](../gateway/restore_index_audit_test.go) — `TestRestoreIndexAuditProvesGlobalIndexesAcrossGroups`
+271. <a id="evidence-271"></a>[sql/driver/replicated_restore_local_index_test.go](../sql/driver/replicated_restore_local_index_test.go) — `TestReplicatedRestoreRebuildsLocalExactIndexes`
+272. <a id="evidence-272"></a>[internal/clusterbackup/build_identity_test.go](../internal/clusterbackup/build_identity_test.go) — `TestRestoreRefusesBackupFromAnotherBuildBeforeReadingArtifacts`
+273. <a id="evidence-273"></a>[internal/clusterrestore/operation_build_test.go](../internal/clusterrestore/operation_build_test.go) — `TestOperationRefusesCertificateFromAnotherBuild`
+274. <a id="evidence-274"></a>[internal/raftservice/owner.go](../internal/raftservice/owner.go) — `ReadPoint`
+275. <a id="evidence-275"></a>[internal/raftservice/owner.go](../internal/raftservice/owner.go) — `syncCommandFenceFromSnapshot`
+276. <a id="evidence-276"></a>[internal/multiraft/host.go](../internal/multiraft/host.go) — `ReadIndex`
+277. <a id="evidence-277"></a>[shardservice/replicated_server.go](../shardservice/replicated_server.go) — `replicatedReadState`
+278. <a id="evidence-278"></a>[gateway/replicated_data_read.go](../gateway/replicated_data_read.go) — `ReplicatedDataReader`
+279. <a id="evidence-279"></a>[gateway/replicated_table.go](../gateway/replicated_table.go) — `ResolveReplicatedTableKey`
+280. <a id="evidence-280"></a>[internal/gatewayruntime/serve.go](../internal/gatewayruntime/serve.go) — `handleConnPolicy`
+281. <a id="evidence-281"></a>[gateway/replicated_data_read.go](../gateway/replicated_data_read.go) — `Read`
+282. <a id="evidence-282"></a>[internal/gatewayruntime/data_handler_test.go](../internal/gatewayruntime/data_handler_test.go) — `TestHandleConnDataDispatchesRF3ReadWithoutSQLFallback`
+283. <a id="evidence-283"></a>[gateway/replicated_data_read_test.go](../gateway/replicated_data_read_test.go) — `TestReplicatedDataReaderLinearizableRefreshesNotLeader`
+284. <a id="evidence-284"></a>[internal/raftservice/owner_rf3_query_probe_test.go](../internal/raftservice/owner_rf3_query_probe_test.go) — `TestRF3SQLReadUsesAcceptedFenceWithoutPostProbe`
+285. <a id="evidence-285"></a>[internal/gatewayruntime/data_response_test.go](../internal/gatewayruntime/data_response_test.go) — `TestWriteNativeDataResponseWarmAllocationFree`
+286. <a id="evidence-286"></a>[internal/raftservice/read_barrier.go](../internal/raftservice/read_barrier.go) — `ReadLinearizableBarrier`
+287. <a id="evidence-287"></a>[shardservice/replicated_read_barrier_server.go](../shardservice/replicated_read_barrier_server.go) — `readLinearizableBarrier`
+288. <a id="evidence-288"></a>[internal/raftservice/closed_timestamp.go](../internal/raftservice/closed_timestamp.go) — `maybeEmitClosedTimestamp`
+289. <a id="evidence-289"></a>[internal/rafttransport/frame.go](../internal/rafttransport/frame.go) — `frameKindClosedTimestamp`
+290. <a id="evidence-290"></a>[internal/hlc/mvcc_cut.go](../internal/hlc/mvcc_cut.go) — `NewClosedTimestampTracker`
+291. <a id="evidence-291"></a>[gateway/replicated_follower_read.go](../gateway/replicated_follower_read.go) — `queryFollowerSQLDirect`
+292. <a id="evidence-292"></a>[gateway/replicated_follower_read.go](../gateway/replicated_follower_read.go) — `queryStaleThroughLeader`
+293. <a id="evidence-293"></a>[gateway/profile.go](../gateway/profile.go) — `staleReadCut`
+294. <a id="evidence-294"></a>[gateway/profile.go](../gateway/profile.go) — `MinReadStaleness`
+295. <a id="evidence-295"></a>[gateway/replicated_replica_hedge.go](../gateway/replicated_replica_hedge.go) — `probeHedged`
+296. <a id="evidence-296"></a>[gateway/replicated_leader_hedge.go](../gateway/replicated_leader_hedge.go) — `watchLeaderCall`
+297. <a id="evidence-297"></a>[cmd/vibedb-shard/closed_timestamp.go](../cmd/vibedb-shard/closed_timestamp.go) — `bindRF3ClosedTimestamps`
+298. <a id="evidence-298"></a>[cmd/vibedb-shard/serve_node.go](../cmd/vibedb-shard/serve_node.go) — `prepareRF3EmbeddedGateway`
+299. <a id="evidence-299"></a>[gateway/pgwire.go](../gateway/pgwire.go) — `SetReadPolicy`
+300. <a id="evidence-300"></a>[pgwire/command.go](../pgwire/command.go) — `parseReadPolicy`
+301. <a id="evidence-301"></a>[gateway/replicated_replica_hedge_test.go](../gateway/replicated_replica_hedge_test.go) — `TestReplicaReadHedgesAHangingFirstMemberAndThenAvoidsIt`
+302. <a id="evidence-302"></a>[gateway/replicated_replica_hedge_test.go](../gateway/replicated_replica_hedge_test.go) — `TestReplicaReadHedgeKeepsAdmission`
+303. <a id="evidence-303"></a>[gateway/replicated_leader_hedge_test.go](../gateway/replicated_leader_hedge_test.go) — `TestLeaderProposalIsNeverAbortedByTheWatch`
+304. <a id="evidence-304"></a>[internal/gatewayruntime/stale_read_rf3_process_test.go](../internal/gatewayruntime/stale_read_rf3_process_test.go) — `TestStaleReadRF3ProcessQualification`
+305. <a id="evidence-305"></a>[gateway/replicated_follower_read_test.go](../gateway/replicated_follower_read_test.go) — `TestReplicatedReadServingCounters`
+306. <a id="evidence-306"></a>[shardservice/rf3_follower_read_test.go](../shardservice/rf3_follower_read_test.go) — `TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor`
+307. <a id="evidence-307"></a>[gateway/replicated_follower_read_test.go](../gateway/replicated_follower_read_test.go) — `TestReplicatedFollowerReadFallsBackToLeader`
+308. <a id="evidence-308"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampEmissionRequiresBarrierProof`
+309. <a id="evidence-309"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampBarrierFailureAndLeadershipLossNeverEmit`
+310. <a id="evidence-310"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampPropagationQuiescentZeroChurn`
+311. <a id="evidence-311"></a>[internal/raftservice/closed_timestamp_owner_test.go](../internal/raftservice/closed_timestamp_owner_test.go) — `TestClosedTimestampOwnerPathsAllocateNothing`
+312. <a id="evidence-312"></a>[cmd/vibedb-shard/closed_timestamp_test.go](../cmd/vibedb-shard/closed_timestamp_test.go) — `TestServeRF3ConstructionBindsClosedTimestampsOnce`
+313. <a id="evidence-313"></a>[gateway/pgwire_read_policy_test.go](../gateway/pgwire_read_policy_test.go) — `TestPostgreSQLReadPolicyStaleMintsTheSessionCut`
+314. <a id="evidence-314"></a>[pgwire/read_policy_test.go](../pgwire/read_policy_test.go) — `TestReadStalenessParameterRefusals`
+315. <a id="evidence-315"></a>[internal/multiraft/host.go](../internal/multiraft/host.go) — `ProposeConfChange`
+316. <a id="evidence-316"></a>[internal/multiraft/host.go](../internal/multiraft/host.go) — `TransferLeader`
+317. <a id="evidence-317"></a>[internal/rebalanceexec/executor.go](../internal/rebalanceexec/executor.go) — `ExecuteReplicaMove`
+318. <a id="evidence-318"></a>[internal/rebalanceexec/controller.go](../internal/rebalanceexec/controller.go) — `SubmitSet`
+319. <a id="evidence-319"></a>[internal/rebalanceexec/controller.go](../internal/rebalanceexec/controller.go) — `RunPass`
+320. <a id="evidence-320"></a>[internal/gatewayruntime/replica_health_controller.go](../internal/gatewayruntime/replica_health_controller.go) — `startGatewayReplicaControllers`
+321. <a id="evidence-321"></a>[internal/rebalanceexec/executor_test.go](../internal/rebalanceexec/executor_test.go) — `TestExecutorMapsExactMembershipSnapshotWaitAndDrainActions`
+322. <a id="evidence-322"></a>[internal/multiraft/host_leader_transfer_real_test.go](../internal/multiraft/host_leader_transfer_real_test.go) — `TestThreeRealHostsTransferLeaderThroughAuthenticatedTransportAndContinueApply`
+323. <a id="evidence-323"></a>[internal/gatewayruntime/replica_replacement_process_test.go](../internal/gatewayruntime/replica_replacement_process_test.go) — `TestGatewayAutomaticReplicaReplacementProcesses`
+324. <a id="evidence-324"></a>[internal/snapshottransfer/repository.go](../internal/snapshottransfer/repository.go) — `Repository`
+325. <a id="evidence-325"></a>[internal/snapshottransfer/service.go](../internal/snapshottransfer/service.go) — `Receiver`
+326. <a id="evidence-326"></a>[internal/snapshottransfer/learner_install.go](../internal/snapshottransfer/learner_install.go) — `InstallPublishedLearner`
+327. <a id="evidence-327"></a>[cmd/vibedb-shard/bootstrap_rf3.go](../cmd/vibedb-shard/bootstrap_rf3.go) — `bootstrapPreparedRF3`
+328. <a id="evidence-328"></a>[cmd/vibedb-shard/bootstrap_rf3_groups.go](../cmd/vibedb-shard/bootstrap_rf3_groups.go) — `bootstrapPreparedRF3Groups`
+329. <a id="evidence-329"></a>[internal/snapshottransfer/source_provider_test.go](../internal/snapshottransfer/source_provider_test.go) — `TestRetainedSourceProviderExportsAndObservesAfterReopen`
+330. <a id="evidence-330"></a>[internal/snapshottransfer/source_control_test.go](../internal/snapshottransfer/source_control_test.go) — `TestSourceControlClientRoutesExactReplicatedAbandonment`
+331. <a id="evidence-331"></a>[internal/snapshottransfer/abandonment_test.go](../internal/snapshottransfer/abandonment_test.go) — `TestRepositoryRecoversEveryAbandonmentNamespacePhase`
+332. <a id="evidence-332"></a>[internal/rebalanceexec/abandonment_test.go](../internal/rebalanceexec/abandonment_test.go) — `TestAbandonmentSchedulerCrashRestartAndByteGateDoNotSkipWitness`
+333. <a id="evidence-333"></a>[internal/snapshottransfer/learner_install_test.go](../internal/snapshottransfer/learner_install_test.go) — `TestInstallPublishedLearnerRetriesExactIncarnationAfterHostBoundary`
+334. <a id="evidence-334"></a>[internal/snapshottransfer/transfer_test.go](../internal/snapshottransfer/transfer_test.go) — `BenchmarkSnapshotServiceChunk`
+335. <a id="evidence-335"></a>[internal/splitcontroller/replicated_executor.go](../internal/splitcontroller/replicated_executor.go) — `AdmitReplicatedPlan`
+336. <a id="evidence-336"></a>[internal/splitcontroller/local_source_actions.go](../internal/splitcontroller/local_source_actions.go) — `LocalSourceActions`
+337. <a id="evidence-337"></a>[internal/splitcontroller/local_child_actions.go](../internal/splitcontroller/local_child_actions.go) — `LocalChildActions`
+338. <a id="evidence-338"></a>[internal/rangesplit/stage_image.go](../internal/rangesplit/stage_image.go) — `childStageImageAccumulator`
+339. <a id="evidence-339"></a>[internal/replicatedstate/relation_placement_accumulator.go](../internal/replicatedstate/relation_placement_accumulator.go) — `GlobalIndexPlacementProof`
+340. <a id="evidence-340"></a>[internal/splitcontroller/committed_preparation.go](../internal/splitcontroller/committed_preparation.go) — `CommittedPlanPreparer`
+341. <a id="evidence-341"></a>[internal/splitcontroller/committed_preparation_test.go](../internal/splitcontroller/committed_preparation_test.go) — `TestServingPreparationRequiresCommittedIntentAndResumesLostReceipt`
+342. <a id="evidence-342"></a>[internal/splitcontroller/relation_bundle.go](../internal/splitcontroller/relation_bundle.go) — `bindRelationBundle`
+343. <a id="evidence-343"></a>[sql/driver/replicated_child_stage.go](../sql/driver/replicated_child_stage.go) — `OpenReplicatedChildStage`
+344. <a id="evidence-344"></a>[sql/driver/replicated_child_stage_bundle_test.go](../sql/driver/replicated_child_stage_bundle_test.go) — `TestReplicatedChildStageBundleMovesIndexRelationRows`
+345. <a id="evidence-345"></a>[internal/splitcontroller/local_observation_provider.go](../internal/splitcontroller/local_observation_provider.go) — `LocalPlanObservationProvider`
+346. <a id="evidence-346"></a>[internal/splitcontroller/composite_shard_executor.go](../internal/splitcontroller/composite_shard_executor.go) — `CompositeShardActionExecutor`
+347. <a id="evidence-347"></a>[internal/splitcontroller/controller_service.go](../internal/splitcontroller/controller_service.go) — `NewServingControllerService`
+348. <a id="evidence-348"></a>[internal/rebalanceexec/controller.go](../internal/rebalanceexec/controller.go) — `Controller`
+349. <a id="evidence-349"></a>[internal/rangesplit/artifact.go](../internal/rangesplit/artifact.go) — `WriteChildArtifacts`
+350. <a id="evidence-350"></a>[internal/rangesplit/tail.go](../internal/rangesplit/tail.go) — `TranslateTailEntry`
+351. <a id="evidence-351"></a>[internal/splitcontroller/retained_prune_proposer.go](../internal/splitcontroller/retained_prune_proposer.go) — `NewRF3RetainedPruneProposerForPlan`
+352. <a id="evidence-352"></a>[internal/gatewayruntime/split_controller_runtime.go](../internal/gatewayruntime/split_controller_runtime.go) — `gatewayServingSplitRuntime`
+353. <a id="evidence-353"></a>[internal/gatewayruntime/hot_split_factory.go](../internal/gatewayruntime/hot_split_factory.go) — `gatewayHotSplitFactory`
+354. <a id="evidence-354"></a>[internal/gatewayruntime/hot_split_descendants.go](../internal/gatewayruntime/hot_split_descendants.go) — `deriveGatewayHotSplitChildSource`
+355. <a id="evidence-355"></a>[cmd/vibedb-shard/rf3_split_serving.go](../cmd/vibedb-shard/rf3_split_serving.go) — `rf3SplitServingRuntime`
+356. <a id="evidence-356"></a>[internal/replicatedstate/relation_bundle.go](../internal/replicatedstate/relation_bundle.go) — `GlobalIndexProfile`
+357. <a id="evidence-357"></a>[internal/splitcontroller/committed_preparation_test.go](../internal/splitcontroller/committed_preparation_test.go) — `TestCommittedPreparationRejectsForgedReservedCursorBeforeEffects`
+358. <a id="evidence-358"></a>[internal/splitcontroller/controller_successor_test.go](../internal/splitcontroller/controller_successor_test.go) — `TestSuccessorResumesAtEveryStepBoundary`
+359. <a id="evidence-359"></a>[internal/splitcontroller/controller_successor_test.go](../internal/splitcontroller/controller_successor_test.go) — `TestUnroutableWaveIsNotJournaled`
+360. <a id="evidence-360"></a>[internal/splitcontroller/controller_owner_test.go](../internal/splitcontroller/controller_owner_test.go) — `TestOwnerNotLeaderRestoresLeadership`
+361. <a id="evidence-361"></a>[internal/splitcontroller/controller_owner_test.go](../internal/splitcontroller/controller_owner_test.go) — `TestOwnerUnreachableWaitsAndResumes`
+362. <a id="evidence-362"></a>[gateway/replicated_split_cursor_test.go](../gateway/replicated_split_cursor_test.go) — `TestPublishOperationRejectsSplitPhaseRegression`
+363. <a id="evidence-363"></a>[internal/splitcontroller/committed_preparation_test.go](../internal/splitcontroller/committed_preparation_test.go) — `TestCommittedPreparationCrashAfterReceiptsBeforeCompletionRecord`
+364. <a id="evidence-364"></a>[cmd/vibedb-shard/rf3_group_child_preparer_test.go](../cmd/vibedb-shard/rf3_group_child_preparer_test.go) — `TestRF3GroupChildRegistrySelectionBindsExactGroupProfileAndPaths`
+365. <a id="evidence-365"></a>[cmd/vibedb-shard/rf3_group_child_preparer_test.go](../cmd/vibedb-shard/rf3_group_child_preparer_test.go) — `TestRF3GroupChildPreparationHasOneGlobalOperationBound`
+366. <a id="evidence-366"></a>[internal/splitcontroller/local_source_actions_test.go](../internal/splitcontroller/local_source_actions_test.go) — `TestLocalSourceActionsRecoverCaptureAndPublishImmutableArtifacts`
+367. <a id="evidence-367"></a>[internal/splitcontroller/local_source_seal_test.go](../internal/splitcontroller/local_source_seal_test.go) — `TestLocalSourceSealAndCutoverCertificateSurviveRestart`
+368. <a id="evidence-368"></a>[internal/splitcontroller/reconcile_test.go](../internal/splitcontroller/reconcile_test.go) — `TestChildActionsRequireMonotonicExactEvidence`
+369. <a id="evidence-369"></a>[internal/rangesplit/stage_image_incremental_test.go](../internal/rangesplit/stage_image_incremental_test.go) — `TestChildStageSealDoesNotScanRows`
+370. <a id="evidence-370"></a>[internal/splitcontroller/global_index_cut_test.go](../internal/splitcontroller/global_index_cut_test.go) — `TestGlobalIndexCutUsesCanonicalUniqueAndNonUniquePlacementAtBoundary`
+371. <a id="evidence-371"></a>[internal/splitcontroller/execute_test.go](../internal/splitcontroller/execute_test.go) — `TestPublishBeforePruneCrashMatrixNeverLosesOrDoubleRoutesRows`
+372. <a id="evidence-372"></a>[internal/splitcontroller/descendant_global_index_e2e_test.go](../internal/splitcontroller/descendant_global_index_e2e_test.go) — `TestControllerRepeatedDescendantSplitsEndToEnd`
+373. <a id="evidence-373"></a>[internal/splitcontroller/descendant_global_index_e2e_test.go](../internal/splitcontroller/descendant_global_index_e2e_test.go) — `TestControllerUniqueGlobalIndexSplitAndConcurrentRetire`
+374. <a id="evidence-374"></a>[internal/gatewayruntime/hot_split_descendants_test.go](../internal/gatewayruntime/hot_split_descendants_test.go) — `TestGatewayHotSplitDerivesAcrossRepeatedSplits`
+375. <a id="evidence-375"></a>[internal/gatewayruntime/hot_split_descendants_test.go](../internal/gatewayruntime/hot_split_descendants_test.go) — `TestGatewayHotSplitRefusesUnprovableDescendantSources`
+376. <a id="evidence-376"></a>[internal/gatewayruntime/hot_shard_mutation_process_test.go](../internal/gatewayruntime/hot_shard_mutation_process_test.go) — `TestGatewayHotShardMutationProcesses`
+377. <a id="evidence-377"></a>[gateway/replicated_catalog_authority.go](../gateway/replicated_catalog_authority.go) — `ReplicatedCatalogAuthority`
+378. <a id="evidence-378"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `ReplicatedCatalogRouteSeedState`
+379. <a id="evidence-379"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `StageReplicatedCatalogRouteSeedAfter`
+380. <a id="evidence-380"></a>[gateway/schema_rollout.go](../gateway/schema_rollout.go) — `PrepareSchemaRollout`
+381. <a id="evidence-381"></a>[internal/schemainstall/installer.go](../internal/schemainstall/installer.go) — `Installer`
+382. <a id="evidence-382"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `InstallReplicatedCatalogRouteSeed`
+383. <a id="evidence-383"></a>[gateway/replicated_catalog_route_seed.go](../gateway/replicated_catalog_route_seed.go) — `CompleteQuiescedHandoff`
+384. <a id="evidence-384"></a>[gateway/schema_rollout_controller.go](../gateway/schema_rollout_controller.go) — `NewSchemaRolloutController`
+385. <a id="evidence-385"></a>[internal/schemainstall/control.go](../internal/schemainstall/control.go) — `NewControlService`
+386. <a id="evidence-386"></a>[internal/gatewayruntime/schema_rollout_admin.go](../internal/gatewayruntime/schema_rollout_admin.go) — `executeGatewaySchemaRollout`
+387. <a id="evidence-387"></a>[cmd/vibedb-shard/schema_startup_recovery.go](../cmd/vibedb-shard/schema_startup_recovery.go) — `openRF3RetainedApply`
+388. <a id="evidence-388"></a>[sql/driver/schema_catalog_source_recovery.go](../sql/driver/schema_catalog_source_recovery.go) — `OpenReplicatedShardStoreWithSchemaSourceTransition`
+389. <a id="evidence-389"></a>[internal/gatewayruntime/serve.go](../internal/gatewayruntime/serve.go) — `recoverReplicatedCatalogRouteSeedStartup`
+390. <a id="evidence-390"></a>[internal/gatewayruntime/command.go](../internal/gatewayruntime/command.go) — `run`
+391. <a id="evidence-391"></a>[internal/replicatedstate/schema_source_recovery_test.go](../internal/replicatedstate/schema_source_recovery_test.go) — `TestSchemaSourceRecoveryAuthenticatesCommittedCheckpoint`
+392. <a id="evidence-392"></a>[internal/replicatedstate/schema_source_recovery_test.go](../internal/replicatedstate/schema_source_recovery_test.go) — `TestSchemaRetiredSourceRejectsServingOperations`
+393. <a id="evidence-393"></a>[cmd/vibedb-shard/schema_startup_recovery_test.go](../cmd/vibedb-shard/schema_startup_recovery_test.go) — `TestRF3SchemaStartupSettlementFailsClosedAtEveryBoundary`
+394. <a id="evidence-394"></a>[cmd/vibedb-shard/schema_startup_recovery_linux_test.go](../cmd/vibedb-shard/schema_startup_recovery_linux_test.go) — `TestRF3SchemaStartupSettlesCommittedSourceBeforeRuntimeAdoption`
+395. <a id="evidence-395"></a>[sql/driver/replicated_manifest_test.go](../sql/driver/replicated_manifest_test.go) — `TestInitialReplicatedRelationManifestMatchesServingIdentity`
+396. <a id="evidence-396"></a>[internal/replicatedstate/initial_manifest_test.go](../internal/replicatedstate/initial_manifest_test.go) — `TestInitialJSONRelationManifestMatchesPreparedCollection`
+397. <a id="evidence-397"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedTrackerPersistsSameRouteBeforeHolderPublish`
+398. <a id="evidence-398"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff`
+399. <a id="evidence-399"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedAddressOnlyAdvancePrecedesLiveHandoff`
+400. <a id="evidence-400"></a>[gateway/replicated_catalog_authority_test.go](../gateway/replicated_catalog_authority_test.go) — `TestReplicatedCatalogRouteSeedLockedCheckRejectsPreauthorizedWaiter`
+401. <a id="evidence-401"></a>[internal/gatewayruntime/catalog_route_seed_test.go](../internal/gatewayruntime/catalog_route_seed_test.go) — `TestRecoverReplicatedCatalogRouteSeedStartupSettlesExactOldBinding`
+402. <a id="evidence-402"></a>[gateway/schema_rollout_test.go](../gateway/schema_rollout_test.go) — `TestSchemaRolloutPrepareActivateExactCatalog`
+403. <a id="evidence-403"></a>[gateway/schema_rollout_process_test.go](../gateway/schema_rollout_process_test.go) — `TestSchemaRolloutExternalProcessLeaderLossAndMixedGenerationRecovery`
+404. <a id="evidence-404"></a>[internal/schemainstall/installer_test.go](../internal/schemainstall/installer_test.go) — `TestInstallerCrashReopenAuthorizationActivationAndDrain`
+405. <a id="evidence-405"></a>[internal/gatewayruntime/schema_rollout_admin_test.go](../internal/gatewayruntime/schema_rollout_admin_test.go) — `TestGatewaySchemaRolloutManifestRequiresCanonicalVibeJSON`
+406. <a id="evidence-406"></a>[internal/raftservice/controlplane_catalog_rf3_test.go](../internal/raftservice/controlplane_catalog_rf3_test.go) — `TestReplicatedCatalogAuthorityRF3QuorumReplayAndControllerRestart`
+407. <a id="evidence-407"></a>[internal/topologyscheduler/admission.go](../internal/topologyscheduler/admission.go) — `SelectSplits`
+408. <a id="evidence-408"></a>[internal/topologyscheduler/replica_move.go](../internal/topologyscheduler/replica_move.go) — `SelectReplicaMoves`
+409. <a id="evidence-409"></a>[internal/hotshard/collector.go](../internal/hotshard/collector.go) — `Collector`
+410. <a id="evidence-410"></a>[internal/hotshard/operation_sink.go](../internal/hotshard/operation_sink.go) — `OperationSink`
+411. <a id="evidence-411"></a>[internal/gatewayruntime/hot_shard_runtime.go](../internal/gatewayruntime/hot_shard_runtime.go) — `gatewayHotShardRuntime`
+412. <a id="evidence-412"></a>[internal/gatewayruntime/hot_shard_runtime.go](../internal/gatewayruntime/hot_shard_runtime.go) — `runPressurePass`
+413. <a id="evidence-413"></a>[internal/gatewayruntime/controller_metrics.go](../internal/gatewayruntime/controller_metrics.go) — `observeHotShardUnsplittable`
+414. <a id="evidence-414"></a>[internal/hotshard/controller_test.go](../internal/hotshard/controller_test.go) — `TestControllerQualifiesHotShardAndRetriesByteIdenticalAdmission`
+415. <a id="evidence-415"></a>[internal/hotshard/controller_test.go](../internal/hotshard/controller_test.go) — `TestControllerClockSkewCannotAdvanceReplicatedEvidence`
+416. <a id="evidence-416"></a>[internal/hotshard/serial_admission_test.go](../internal/hotshard/serial_admission_test.go) — `TestOperationSinkPolicyAdmitsOneOfTwoHotSourcesPerCut`
+417. <a id="evidence-417"></a>[internal/hotshard/serial_admission_test.go](../internal/hotshard/serial_admission_test.go) — `TestControllerBacksOffUnsplittableMoveNominations`
+418. <a id="evidence-418"></a>[internal/gatewayruntime/hot_shard_runtime_test.go](../internal/gatewayruntime/hot_shard_runtime_test.go) — `TestGatewayHotShardPressurePassCreatesExactEnrolledReplicaMove`
+419. <a id="evidence-419"></a>[internal/gatewayruntime/hot_shard_shipped_e2e_test.go](../internal/gatewayruntime/hot_shard_shipped_e2e_test.go) — `TestGatewayHotShardForegroundP99Overhead`
+420. <a id="evidence-420"></a>[internal/raftstore/node_store.go](../internal/raftstore/node_store.go) — `NodeStore`
+421. <a id="evidence-421"></a>[internal/raftstore/node_sequencer.go](../internal/raftstore/node_sequencer.go) — `NodeSubmissionSequencer`
+422. <a id="evidence-422"></a>[internal/raftstore/seglog/engine.go](../internal/raftstore/seglog/engine.go) — `PersistWave`
+423. <a id="evidence-423"></a>[internal/raftstore/node_store.go](../internal/raftstore/node_store.go) — `GroupView`
+424. <a id="evidence-424"></a>[internal/raftstore/node_sequencer_test.go](../internal/raftstore/node_sequencer_test.go) — `TestNodeSubmissionSequencerFusesFIFOAndCompletesInTicketOrder`
+425. <a id="evidence-425"></a>[internal/raftstore/node_store.go](../internal/raftstore/node_store.go) — `OpenNodeStore`
+426. <a id="evidence-426"></a>[internal/raftstore/node_group_bootstrap_test.go](../internal/raftstore/node_group_bootstrap_test.go) — `TestNodeStoreSnapshotRegistrationCrashCutsLeaveNoPartialGroup`
+427. <a id="evidence-427"></a>[internal/raftstore/node_commit_hint_test.go](../internal/raftstore/node_commit_hint_test.go) — `TestNodeCommitHintDoesNotPublishMixedWaveOnSyncFailure`
+428. <a id="evidence-428"></a>[internal/gatewayruntime/fused_node_process_test.go](../internal/gatewayruntime/fused_node_process_test.go) — `TestFusedRF3NodeProcessQualification`
+429. <a id="evidence-429"></a>[gateway/scaling_metadata.go](../gateway/scaling_metadata.go) — `NodeRecord`
+430. <a id="evidence-430"></a>[gateway/scaling_metadata.go](../gateway/scaling_metadata.go) — `NodeLifecycle`
+431. <a id="evidence-431"></a>[internal/nodecontrol/control.go](../internal/nodecontrol/control.go) — `Record`
+432. <a id="evidence-432"></a>[internal/gatewayruntime/scaling_controller.go](../internal/gatewayruntime/scaling_controller.go) — `ScalingController`
+433. <a id="evidence-433"></a>[gateway/replicated_scaling_test.go](../gateway/replicated_scaling_test.go) — `TestReplicatedScalingReferenceScanBlocksRetirement`
+434. <a id="evidence-434"></a>[internal/gatewayruntime/scaling_constraint_completion_test.go](../internal/gatewayruntime/scaling_constraint_completion_test.go) — `TestScalingRunPassCompletesScaleOutIntoSharedFailureDomain`
+435. <a id="evidence-435"></a>[internal/gatewayruntime/scaling_constraint_completion_test.go](../internal/gatewayruntime/scaling_constraint_completion_test.go) — `TestScalingRunPassDecommissionWithoutAdmissibleTargetStaysBlocked`
+436. <a id="evidence-436"></a>[cmd/vibedb/cluster_control.go](../cmd/vibedb/cluster_control.go) — `runClusterControl`
+437. <a id="evidence-437"></a>[internal/gatewayruntime/seamless_scale_process_test.go](../internal/gatewayruntime/seamless_scale_process_test.go) — `TestSeamlessScaleInOutProcessQualification`
+438. <a id="evidence-438"></a>[gateway/frontend_drain.go](../gateway/frontend_drain.go) — `FrontendDrainRecord`
+439. <a id="evidence-439"></a>[internal/frontenddrain/prepared_ack.go](../internal/frontenddrain/prepared_ack.go) — `PreparedAckCut`
+440. <a id="evidence-440"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `BeginFrontendDrain`
+441. <a id="evidence-441"></a>[internal/gatewayruntime/frontend_drain.go](../internal/gatewayruntime/frontend_drain.go) — `InstallFrontendContinuationGrant`
+442. <a id="evidence-442"></a>[gateway/frontend_drain_storage_test.go](../gateway/frontend_drain_storage_test.go) — `TestReplicatedFrontendDrainAtomicEnforceAndRetire`
+443. <a id="evidence-443"></a>[internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go](../internal/gatewayruntime/scaling_frontend_drain_lifecycle_test.go) — `TestScalingRetirementRequiresTerminalFrontendAckBeforeSafeToStop`
+444. <a id="evidence-444"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestFrontendDrainKeepsAcceptedNativeConnection`
+445. <a id="evidence-445"></a>[internal/gatewayruntime/frontend_drain_test.go](../internal/gatewayruntime/frontend_drain_test.go) — `TestPreparedFrontendDrainRestartClosesAdmissionBeforeListenerAccept`
+446. <a id="evidence-446"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `Budget`
+447. <a id="evidence-447"></a>[internal/migrationbudget/budget.go](../internal/migrationbudget/budget.go) — `DefaultConfig`
+448. <a id="evidence-448"></a>[internal/migrationbudget/scheduling.go](../internal/migrationbudget/scheduling.go) — `SchedulingLatencyProbe`
+449. <a id="evidence-449"></a>[cmd/vibedb-shard/rf3_migration_pressure.go](../cmd/vibedb-shard/rf3_migration_pressure.go) — `startMigrationPressureSampler`
+450. <a id="evidence-450"></a>[internal/migrationbudget/pressure_test.go](../internal/migrationbudget/pressure_test.go) — `TestPressureDownshiftsPausesAndRecoversWithHysteresis`
+451. <a id="evidence-451"></a>[internal/migrationbudget/scheduling_test.go](../internal/migrationbudget/scheduling_test.go) — `TestSchedulingPressureDownshiftsWithoutPausing`
 
 </details>
 

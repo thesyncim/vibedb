@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -26,8 +27,16 @@ var walBasePreparationDomain = []byte("vibedb/sql/wal-base-preparation/fixed\x00
 // Exceptional rows stream directly from borrowed engine bytes.
 // Storage checkpointing and raw overflow-row traversal use separate bounded
 // engine scratch.
+//
+// Sealed, when set, is called exactly once on the capturing goroutine as soon
+// as CaptureWALBase no longer holds the database lock for the seal: after the
+// sealed cut is pinned and the lock released (before the artifact scan), or
+// before an earlier error return. A caller that excluded its own apply lane
+// for the seal reopens it there; apply is legal again from that point on
+// because the scan reads only the pinned cut.
 type WALBaseCaptureOptions struct {
 	Workspace []byte
+	Sealed    func()
 }
 
 // WALBasePreparation is a non-activating, bounded preparation. It owns no WAL
@@ -97,6 +106,14 @@ func (a *ReplicatedApply) CaptureWALBase(
 	if a == nil || a.database == nil {
 		return nil, ErrReplicatedApplyClosed
 	}
+	sealed := options.Sealed
+	endSeal := func() {
+		if sealed != nil {
+			sealed()
+			sealed = nil
+		}
+	}
+	defer endSeal()
 	artifactOptions := replicatedstate.SnapshotArtifactOptions{
 		TargetChunkBytes: replicatedstate.DefaultSnapshotArtifactChunkBytes,
 		PayloadBuffer:    options.Workspace,
@@ -165,6 +182,7 @@ func (a *ReplicatedApply) CaptureWALBase(
 	}
 	a.walBaseState = walBaseCaptureActive
 	core.mu.Unlock()
+	endSeal()
 
 	defer func() {
 		closeErr := cut.Close()
@@ -239,6 +257,20 @@ func (a *ReplicatedApply) CaptureWALBase(
 	}
 	result.binding = bindWALBasePreparation(result.snapshotBaseDigest, result.retention)
 	return result, nil
+}
+
+// SetCheckpointCertificateSyncForTesting installs a durability-barrier seam on
+// the bound checkpoint group's certificate file. It lets a test hold a seal or
+// settlement inside its real lock nest. Nil restores the real barrier.
+func (a *ReplicatedApply) SetCheckpointCertificateSyncForTesting(sync func(*os.File) error) {
+	if a == nil || a.database == nil {
+		return
+	}
+	core := a.database
+	core.mu.RLock()
+	group := core.checkpointGroup
+	core.mu.RUnlock()
+	group.SetCertificateSyncForTesting(sync)
 }
 
 // ValidateWALBasePreparation reopens the compact certificate and re-reads both

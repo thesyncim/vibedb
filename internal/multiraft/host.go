@@ -253,6 +253,13 @@ type inFlightNodeSubmissionRuntime interface {
 	HasInFlightNodeSubmission() bool
 }
 
+// applyGatedRuntime reports a WAL maintenance step that holds the SQL apply
+// owner. Proposals stay queued (never refused) until the step's completion
+// reopens the gate and wakes the group.
+type applyGatedRuntime interface {
+	ApplyGated() bool
+}
+
 type readAuthoritySnapshotRuntime interface {
 	ReadAuthoritySnapshot() (raftmember.ReadAuthoritySnapshot, bool)
 }
@@ -2428,6 +2435,9 @@ func (host *Host) runInputBounded(
 		case inputProposal:
 			item, ok := group.proposals.peek()
 			if !ok {
+				continue
+			}
+			if gated, ok := group.runtime.(applyGatedRuntime); ok && gated.ApplyGated() {
 				continue
 			}
 			// Adaptive write coalescing: while this group already has an
