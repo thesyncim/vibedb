@@ -103,7 +103,12 @@ idle leader is never deposed by a follower whose election timer kept running.
   fresh echo from every voter.
 - **Boot incarnation:** a nonzero random value drawn once per process and never
   persisted. An offer or echo from before a restart never matches. The
-  directory node incarnation survives restarts, so it cannot serve here.
+  directory node incarnation survives restarts, so it cannot serve here. Every
+  outbound stream opens with a hello, one ping frame carrying the sender's boot
+  incarnation, and a receiver refuses a stream that does not. A receiver
+  therefore learns a peer's incarnation at first contact on every
+  (re)connection, even on a stream too busy ever to ping, and keeps the last
+  known value across a disconnect.
 - **Node liveness:** a quiesced group sends no per-group traffic. Instead each
   node pings a peer whose stream has carried nothing for a third of the
   election bound (10 ticks). The ping carries only the boot incarnation.
@@ -156,7 +161,8 @@ ALPNs ([security](security.md)). Delivery is lossy/duplicating by design;
 under backpressure an owner may drop one ordinary packet for Raft to retransmit.
 Crash-fault model only (not Byzantine). Besides ordinary and authority
 frames, a stream carries quiescence markers as a flagged heartbeat header
-extension and node-pair ping frames (kind 3).
+extension and node-pair ping frames (kind 3). Every stream's first frame is a
+ping, its hello.
 
 ## Limitations
 

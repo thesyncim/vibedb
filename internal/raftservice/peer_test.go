@@ -73,7 +73,9 @@ func TestPeerServerAuthenticatesDeliversAndRejectsAboveExactStreamBound(t *testi
 			return time.Now().Add(5 * time.Second)
 		},
 		Handle: func(_ context.Context, inbound rafttransport.Inbound) error {
-			delivered <- inbound
+			if inbound.Ping == 0 {
+				delivered <- inbound
+			}
 			return nil
 		},
 	})
@@ -134,10 +136,17 @@ func TestPeerServerAuthenticatesDeliversAndRejectsAboveExactStreamBound(t *testi
 	if destination != serverNode {
 		t.Fatalf("destination = %x", destination)
 	}
-	record := make([]byte, rafttransport.StreamRecordHeaderBytes+len(frame))
-	binary.BigEndian.PutUint32(record, uint32(len(frame)))
-	copy(record[rafttransport.StreamRecordHeaderBytes:], frame)
-	if _, err := io.Copy(first, bytes.NewReader(record)); err != nil {
+	// Every stream opens with a hello carrying the sender's boot incarnation.
+	hello, err := rafttransport.AppendPing(nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream []byte
+	for _, next := range [][]byte{hello, frame} {
+		stream = binary.BigEndian.AppendUint32(stream, uint32(len(next)))
+		stream = append(stream, next...)
+	}
+	if _, err := io.Copy(first, bytes.NewReader(stream)); err != nil {
 		t.Fatal(err)
 	}
 	_ = first.Close()

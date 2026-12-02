@@ -292,6 +292,9 @@ func (receiver *OrdinaryReceiver) Serve(
 	}()
 
 	var header [StreamRecordHeaderBytes]byte
+	// The first frame of every stream is the sender's hello: a ping carrying
+	// its boot incarnation.
+	hello := true
 	for {
 		if err := context.Cause(ctx); err != nil {
 			return err
@@ -361,6 +364,12 @@ func (receiver *OrdinaryReceiver) Serve(
 		}
 		if decodeErr != nil {
 			return decodeErr
+		}
+		if hello {
+			if inbound.Ping == 0 {
+				return fmt.Errorf("%w: stream does not open with a hello", ErrInvalidFrame)
+			}
+			hello = false
 		}
 		if err := receiver.handle(ctx, inbound); err != nil {
 			return err

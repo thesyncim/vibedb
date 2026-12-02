@@ -87,7 +87,8 @@ func TestEnrollmentControlRoundTripAndRestartReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	targetTransport, err := NewOrdinaryTransport(OrdinaryTransportOptions{
-		Registry: target, Dialer: ordinaryDialFunc(func(context.Context, NodeID) (PeerConnection, error) {
+		BootIncarnation: testBootIncarnation,
+		Registry:        target, Dialer: ordinaryDialFunc(func(context.Context, NodeID) (PeerConnection, error) {
 			return nil, ErrTransportClosed
 		}),
 		Queue: QueueLimits{
@@ -258,7 +259,8 @@ func TestEnrollmentControlRetriesStaleDirectoryRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	targetTransport, err := NewOrdinaryTransport(OrdinaryTransportOptions{
-		Registry: target, Dialer: ordinaryDialFunc(func(context.Context, NodeID) (PeerConnection, error) {
+		BootIncarnation: testBootIncarnation,
+		Registry:        target, Dialer: ordinaryDialFunc(func(context.Context, NodeID) (PeerConnection, error) {
 			return nil, ErrTransportClosed
 		}),
 		Queue: QueueLimits{

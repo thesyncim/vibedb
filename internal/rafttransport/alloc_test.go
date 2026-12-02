@@ -442,9 +442,10 @@ func BenchmarkOrdinaryTransportMultiPeerFanout(b *testing.B) {
 		return nil, io.ErrClosedPipe
 	})
 	options := OrdinaryTransportOptions{
-		Registry: registry,
-		Peers:    remoteNodes,
-		Dialer:   dialer,
+		BootIncarnation: testBootIncarnation,
+		Registry:        registry,
+		Peers:           remoteNodes,
+		Dialer:          dialer,
 		Queue: QueueLimits{
 			PerPeerFrames: 64,
 			PerPeerBytes:  4 << 20,

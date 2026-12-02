@@ -50,14 +50,18 @@ func NewAuthenticatedExecutionPeerRuntime(options AuthenticatedExecutionPeerOpti
 	if options.Registry == nil || options.Dial == nil || options.Listener == nil ||
 		options.HandshakeDeadline == nil || options.Execution.Outbound != nil ||
 		options.Execution.MembershipAuthority != nil || options.Transport.Registry != nil ||
-		options.Transport.Dialer != nil || options.Receiver.Registry != nil ||
+		options.Transport.Dialer != nil || options.Transport.BootIncarnation != 0 ||
+		options.Receiver.Registry != nil ||
 		options.Receiver.Handle != nil || identity.Node != options.Registry.LocalNode() ||
-		identity.TrustDomain != options.Registry.TrustDomain() {
+		identity.TrustDomain != options.Registry.TrustDomain() || options.Execution.Lanes == nil {
 		return nil, ErrInvalidPeerServer
 	}
 	var peerOwners atomic.Pointer[ExecutionOwners]
 	transportOptions := options.Transport
 	transportOptions.Registry = options.Registry
+	// The stream hello carries the same boot incarnation every lane binds
+	// into its quiescence markers and the pings carry.
+	transportOptions.BootIncarnation = options.Execution.Lanes.BootIncarnation()
 	transportOptions.Dialer = rafttransport.TLSOrdinaryDialer{TLS: options.TLS, Dial: options.Dial, HandshakeDeadline: options.HandshakeDeadline}
 	userTransportDisconnect := transportOptions.OnPeerDisconnect
 	transportOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {

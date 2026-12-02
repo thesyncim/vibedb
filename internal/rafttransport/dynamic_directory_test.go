@@ -545,7 +545,8 @@ func TestEmptyTransportEnrollsAndRetiresBoundedPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := OrdinaryTransportOptions{
-		Registry: registry,
+		BootIncarnation: testBootIncarnation,
+		Registry:        registry,
 		Dialer: ordinaryDialFunc(func(ctx context.Context, _ NodeID) (PeerConnection, error) {
 			select {
 			case <-ctx.Done():

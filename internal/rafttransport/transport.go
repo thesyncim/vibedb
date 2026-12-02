@@ -64,6 +64,11 @@ type OrdinaryTransportOptions struct {
 	MaxReconnectDelay  time.Duration
 	WriteDeadline      DeadlineFunc
 	RetainedFrameBytes int
+	// BootIncarnation is this process's nonzero boot incarnation. Every new
+	// outbound stream opens with a hello: one ping frame carrying it, so the
+	// receiver knows the sender's incarnation from first contact on every
+	// (re)connection, however busy the stream is afterwards.
+	BootIncarnation uint64
 	// OnPeerDisconnect is an optional nonblocking callback invoked when an
 	// active peer stream drops or an outbound dial/write fails while the peer
 	// worker is still live.
@@ -572,6 +577,7 @@ type OrdinaryTransport struct {
 	maxBackoff       time.Duration
 	writeDeadline    DeadlineFunc
 	onPeerDisconnect func(NodeID)
+	boot             uint64
 	frames           boundedFrameBufferCache
 
 	// peers and byNode are mutated only under mu. Hot-path lookups read the
@@ -621,7 +627,7 @@ func NewOrdinaryTransport(options OrdinaryTransportOptions) (*OrdinaryTransport,
 		queueLimits: options.Queue, coalesce: options.Coalesce,
 		wait: options.Wait, backoff: options.Backoff,
 		maxBackoff: options.MaxReconnectDelay, writeDeadline: options.WriteDeadline,
-		onPeerDisconnect: options.OnPeerDisconnect,
+		onPeerDisconnect: options.OnPeerDisconnect, boot: options.BootIncarnation,
 		frames: newBoundedFrameBufferCache(
 			options.Queue.GlobalFrames, options.Queue.GlobalBytes, retain,
 		),
@@ -685,7 +691,7 @@ func validateOrdinaryTransportOptions(options OrdinaryTransportOptions, retain i
 	coalesce := options.Coalesce
 	minimumOwnedBytes, _, _ := framedFrameCapacity(FrameHeaderBytes, retain)
 	if options.Registry == nil || options.Dialer == nil || options.Wait == nil ||
-		options.Backoff == nil || options.WriteDeadline == nil ||
+		options.Backoff == nil || options.WriteDeadline == nil || options.BootIncarnation == 0 ||
 		peers > AbsoluteMaxTransportPeers ||
 		queue.PerPeerFrames <= 0 || queue.PerPeerFrames > AbsoluteMaxQueuedFrames ||
 		queue.GlobalFrames < queue.PerPeerFrames || queue.GlobalFrames > AbsoluteMaxQueuedFrames ||
@@ -1538,6 +1544,16 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 				failures = saturatingIncrement(failures)
 				continue
 			}
+			if helloErr := transport.writeHello(candidate); helloErr != nil {
+				transport.recordPeerFailure(peer, peerFailurePhaseWrite, nil, helloErr)
+				_ = candidate.Close()
+				peer.writeFailures.Add(1)
+				if context.Cause(peer.ctx) == nil {
+					transport.notifyPeerDisconnect(peer)
+				}
+				failures = saturatingIncrement(failures)
+				continue
+			}
 			connection = candidate
 			transport.setConnection(peer, connection)
 			peer.connections.Add(1)
@@ -1626,6 +1642,25 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 		transport.commitPeerBatch(peer, frames)
 		failures = 0
 	}
+}
+
+// writeHello opens a new stream with one ping frame carrying this process's
+// boot incarnation. The receiver requires it as the stream's first frame.
+func (transport *OrdinaryTransport) writeHello(connection PeerConnection) error {
+	var record [StreamRecordHeaderBytes + FrameHeaderBytes + PingPayloadBytes]byte
+	binary.BigEndian.PutUint32(record[:StreamRecordHeaderBytes], FrameHeaderBytes+PingPayloadBytes)
+	frame, err := AppendPing(record[StreamRecordHeaderBytes:StreamRecordHeaderBytes], transport.boot)
+	if err != nil || len(frame) != FrameHeaderBytes+PingPayloadBytes {
+		return ErrInvalidTransport
+	}
+	deadline := transport.writeDeadline()
+	if deadline.IsZero() {
+		return ErrInvalidTransport
+	}
+	if err := connection.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	return writeFull(connection, record[:])
 }
 
 func (transport *OrdinaryTransport) notifyPeerDisconnect(peer *ordinaryPeer) {

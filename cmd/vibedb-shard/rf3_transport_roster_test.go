@@ -63,6 +63,7 @@ func TestRF3TransportBoundsCoverEnrolledAndMaximumGroupRosters(t *testing.T) {
 			}
 			options := rf3TransportOptions(peers, func() time.Time { return time.Now().Add(time.Second) })
 			options.Registry, options.Dialer = registry, rf3RosterTestDialer{}
+			options.BootIncarnation = 0x5eed
 			transport, err := rafttransport.NewOrdinaryTransport(options)
 			if err != nil {
 				t.Fatalf("valid %d-node roster rejected: %v", count, err)
@@ -109,6 +110,7 @@ func TestRF3DynamicScaleOutBeyondLegacyPeerAndStreamCeilings(t *testing.T) {
 	deadline := func() time.Time { return time.Now().Add(time.Second) }
 	options := rf3TransportOptions(initialPeers, deadline)
 	options.Registry, options.Dialer = registry, rf3RosterTestDialer{}
+	options.BootIncarnation = 0x5eed
 	transport, err := rafttransport.NewOrdinaryTransport(options)
 	if err != nil {
 		t.Fatalf("NewOrdinaryTransport: %v", err)
