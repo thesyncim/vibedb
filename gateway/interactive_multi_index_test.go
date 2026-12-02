@@ -189,7 +189,7 @@ func TestInteractiveLoweringWithSeveralGlobalIndexes(t *testing.T) {
 
 			// The tracker agrees: it accepts the same block.
 			var tracker interactiveLimitTracker
-			tracker.reset(snapshot)
+			tracker.reset(snapshot, new(interactiveRouteCache))
 			for _, entry := range putEntries(t, moved, docs) {
 				if err := tracker.update(entry.Key, entry, true); err != nil {
 					t.Fatal(err)
@@ -220,7 +220,7 @@ func TestInteractiveTrackerRefusesAnOversizedIndexEntry(t *testing.T) {
 	doc := fmt.Sprintf(`{"id":"row-1","tier":"t","email":%q,"n":1}`, strings.Repeat("e", 300)+"@x")
 	entry := putEntries(t, []string{doc}, nil)[0]
 	var tracker interactiveLimitTracker
-	tracker.reset(snapshot)
+	tracker.reset(snapshot, new(interactiveRouteCache))
 	trackerErr := tracker.update(entry.Key, entry, true)
 	_, exactErr := lowerInteractiveCommit(snapshot, []distributedtxn.CommitEntry{entry}, DefaultProfiles()[ClassBatch])
 	if !interactiveSizeError(trackerErr) || !interactiveSizeError(exactErr) {

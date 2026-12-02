@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -159,6 +161,58 @@ func TestDurableRequestServiceResumesOnlyProvenExactRetryProgress(t *testing.T) 
 				}
 			} else if !errors.Is(err, ErrDurableRequestUnresolved) || pins.calls != 1 {
 				t.Fatalf("unproven retry progress accepted: calls=%d err=%v", pins.calls, err)
+			}
+		})
+	}
+}
+
+// typedServiceLeaderlessPins finds no leader for its first leaderless calls.
+type typedServiceLeaderlessPins struct {
+	calls, leaderless int
+}
+
+func (pins *typedServiceLeaderlessPins) AcquireOrRecover(_ context.Context, _ DurableRequestTypedExecutionContext) (ReplicatedRoute, executionpin.AcquireCertificate, executionpin.LeaseCertificate, error) {
+	pins.calls++
+	err := errTypedServicePin
+	if pins.calls <= pins.leaderless {
+		err = errors.Join(ErrReplicatedLeader, errReplicatedLeaderUnobserved)
+	}
+	return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
+}
+
+// A drive that finds no leader resumes from a fresh head read until the
+// caller's deadline, instead of returning the leaderless gap as its outcome.
+// A call without a deadline reports it at once, and one whose deadline ends
+// while no leader answers is unresolved.
+func TestDurableRequestServiceWaitsOutALeaderlessGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deadline   time.Duration
+		leaderless int
+		calls      int
+		want       error
+	}{
+		{name: "resumes", deadline: 10 * time.Second, leaderless: 3, calls: 4, want: errTypedServicePin},
+		{name: "no-deadline", leaderless: 3, calls: 1, want: ErrReplicatedLeader},
+		{name: "deadline", deadline: 50 * time.Millisecond, leaderless: math.MaxInt, want: ErrDurableRequestUnresolved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets := durableFaultTargets(t)
+			request := durableFaultRequest(t, targets)
+			pins := &typedServiceLeaderlessPins{leaderless: tc.leaderless}
+			service, err := newDurableRequestService(durableFaultTopology(t, targets), new(typedServiceLedger), typedServiceRunnerStop{}, pins)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.WithoutCancel(t.Context())
+			if tc.deadline != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			_, err = service.Execute(ctx, request)
+			if !errors.Is(err, tc.want) || tc.calls != 0 && pins.calls != tc.calls {
+				t.Fatalf("calls=%d err=%v", pins.calls, err)
 			}
 		})
 	}

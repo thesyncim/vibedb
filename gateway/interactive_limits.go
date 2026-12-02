@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/binary"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -33,11 +34,14 @@ type interactiveLimitItem struct {
 	bits  uint8
 }
 
-// interactiveGroupRoute is the route every mutation of one group carries.
-type interactiveGroupRoute struct {
-	route *ReplicatedRoute
-	bits  uint8
-	refs  int
+// interactiveGroupState is one group's share of the bounds: its relations
+// with a mutation, and the route every mutation of the group carries with
+// the items that reference it.
+type interactiveGroupState struct {
+	relations int
+	route     *ReplicatedRoute
+	bits      uint8
+	refs      int
 }
 
 type interactiveGroupRelation struct {
@@ -64,30 +68,63 @@ type interactiveLimitTracker struct {
 	items map[string]int
 	// distinct counts distinct names per group and relation.
 	distinct map[interactiveGroupRelation]int
-	groups   map[raftmember.GroupKey]int
+	groups   map[raftmember.GroupKey]interactiveGroupState
 	scopes   map[interactiveGroupBucket]int
 	buckets  map[raftmember.GroupKey]int
 	installs map[string]int
 	removes  map[string]int
-	routes   map[raftmember.GroupKey]*interactiveGroupRoute
-	// interned holds one copy of each distinct route met per group, so
-	// tracked items reference a route instead of each carrying one.
-	interned  map[raftmember.GroupKey][]*ReplicatedRoute
+	// interned supplies the one shared copy of each route the generation's
+	// items reference.
+	interned  *interactiveRouteCache
 	mutations uint64
 	bytes     uint64
 }
 
-func (tracker *interactiveLimitTracker) reset(snapshot *Snapshot) {
+func (tracker *interactiveLimitTracker) reset(snapshot *Snapshot, interned *interactiveRouteCache) {
 	*tracker = interactiveLimitTracker{
 		generation: snapshot.Generation(), lowerer: newInteractiveLowerer(snapshot),
 		keys: make(map[string][]interactiveLimitItem), items: make(map[string]int),
 		distinct: make(map[interactiveGroupRelation]int),
-		groups:   make(map[raftmember.GroupKey]int),
+		groups:   make(map[raftmember.GroupKey]interactiveGroupState),
 		scopes:   make(map[interactiveGroupBucket]int), buckets: make(map[raftmember.GroupKey]int),
 		installs: make(map[string]int), removes: make(map[string]int),
-		routes:   make(map[raftmember.GroupKey]*interactiveGroupRoute),
-		interned: make(map[raftmember.GroupKey][]*ReplicatedRoute),
+		interned: interned,
 	}
+}
+
+// interactiveRouteCacheRoutesPerGroup bounds the routes one generation
+// interns per group; a route past it is copied for its block alone.
+const interactiveRouteCacheRoutesPerGroup = 4
+
+// interactiveRouteCache interns, for one catalog generation, the routes the
+// limit trackers of every block a committer checks reference. A route is
+// immutable once interned, so blocks share one copy and a block that meets
+// only interned routes copies none. A newer generation replaces the cache.
+type interactiveRouteCache struct {
+	mu         sync.Mutex
+	generation uint64
+	routes     map[raftmember.GroupKey][]*ReplicatedRoute
+}
+
+func (cache *interactiveRouteCache) intern(generation uint64, route ReplicatedRoute) *ReplicatedRoute {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if generation > cache.generation || cache.routes == nil {
+		cache.generation, cache.routes = generation, make(map[raftmember.GroupKey][]*ReplicatedRoute)
+	}
+	current := generation == cache.generation
+	if current {
+		for _, interned := range cache.routes[route.Group] {
+			if sameReplicatedSQLRoute(*interned, route) {
+				return interned
+			}
+		}
+	}
+	interned := cloneDurableRequestRoute(route)
+	if current && len(cache.routes[route.Group]) < interactiveRouteCacheRoutesPerGroup {
+		cache.routes[route.Group] = append(cache.routes[route.Group], &interned)
+	}
+	return &interned
 }
 
 func interactiveItemID(item *interactiveLimitItem) string {
@@ -100,14 +137,11 @@ func interactiveItemID(item *interactiveLimitItem) string {
 func (tracker *interactiveLimitTracker) apply(items []interactiveLimitItem, delta int) {
 	for index := range items {
 		item := &items[index]
-		if route := tracker.routes[item.group]; route != nil {
-			route.refs += delta
-			if route.refs == 0 {
-				delete(tracker.routes, item.group)
-			}
-		} else if delta > 0 {
-			tracker.routes[item.group] = &interactiveGroupRoute{route: item.route, bits: item.bits, refs: 1}
+		group := tracker.groups[item.group]
+		if group.refs == 0 {
+			group.route, group.bits = item.route, item.bits
 		}
+		group.refs += delta
 		id := interactiveItemID(item)
 		tracker.items[id] += delta
 		if count := tracker.items[id]; count == 0 || count == 1 && delta > 0 {
@@ -122,12 +156,17 @@ func (tracker *interactiveLimitTracker) apply(items []interactiveLimitItem, delt
 			switch tracker.distinct[gr] {
 			case 0:
 				delete(tracker.distinct, gr)
-				tracker.groups[item.group]--
+				group.relations--
 			case 1:
 				if delta > 0 {
-					tracker.groups[item.group]++
+					group.relations++
 				}
 			}
+		}
+		if group.refs == 0 {
+			delete(tracker.groups, item.group)
+		} else {
+			tracker.groups[item.group] = group
 		}
 		scope := interactiveGroupBucket{group: item.group, bucket: item.bucket}
 		tracker.scopes[scope] += delta
@@ -169,8 +208,8 @@ func (tracker *interactiveLimitTracker) update(key []byte, entry distributedtxn.
 	// whose route or bucket bits differ from that target's.
 	for index := range items {
 		item := &items[index]
-		if route := tracker.routes[item.group]; route != nil &&
-			(route.bits != item.bits || !sameReplicatedSQLRoute(*route.route, *item.route)) {
+		if group, ok := tracker.groups[item.group]; ok &&
+			(group.bits != item.bits || !sameReplicatedSQLRoute(*group.route, *item.route)) {
 			return ErrReplicatedSQLTransactionUnsupported
 		}
 	}
@@ -232,8 +271,8 @@ func (tracker *interactiveLimitTracker) fits(profile Profile) bool {
 			return false
 		}
 	}
-	for _, count := range tracker.groups {
-		if count > replication.MaxRelationBatches {
+	for _, group := range tracker.groups {
+		if group.relations > replication.MaxRelationBatches {
 			return false
 		}
 	}
@@ -269,7 +308,7 @@ func (c *InteractiveCommitter) checkInteractiveLimits(
 	}
 	rebuild := tracker.lowerer == nil || tracker.generation != snapshot.Generation()
 	if rebuild {
-		tracker.reset(snapshot)
+		tracker.reset(snapshot, &c.routes)
 	}
 	err := txn.TakeDirty(func(key []byte, entry distributedtxn.CommitEntry, present bool) error {
 		if rebuild {
@@ -307,15 +346,7 @@ func (c *InteractiveCommitter) checkInteractiveLimits(
 	return c.CheckLimits(entries)
 }
 
-// internRoute returns the tracker's copy of route, adding one the first time
-// a group's route is met.
+// internRoute returns the shared copy of route for the tracker's generation.
 func (tracker *interactiveLimitTracker) internRoute(route ReplicatedRoute) *ReplicatedRoute {
-	for _, interned := range tracker.interned[route.Group] {
-		if sameReplicatedSQLRoute(*interned, route) {
-			return interned
-		}
-	}
-	interned := cloneDurableRequestRoute(route)
-	tracker.interned[route.Group] = append(tracker.interned[route.Group], &interned)
-	return &interned
+	return tracker.interned.intern(tracker.generation, route)
 }

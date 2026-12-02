@@ -117,7 +117,9 @@ SELECT pg_stat_statements_reset();
     finished reports `40001` instead. `40001` when a guarded or validated row
     changed or the request expired before executing (nothing applied; retry
     the block). `53000` when the request ledger is full or every issuer lane of
-    the gateway is pinned behind an unfinished request, `XX000` when the
+    the gateway is pinned behind an unfinished request, `53200` when the
+    gateway could not reserve the request's execution memory before the
+    deadline (nothing was written; retry later), `XX000` when the
     gateway's issuer lane can never admit a request (its stored identity is
     invalid or its sequence space is spent), and `40001` when the ledger did
     not admit the request for another reason (unavailable, or it refused the

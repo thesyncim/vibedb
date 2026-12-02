@@ -192,3 +192,26 @@ func TestDurableRequestWaveRefreshCannotBorrowAnotherLiveController(t *testing.T
 		t.Fatal("invalid lease accepted")
 	}
 }
+
+// Recover rounds lost to another controller are retried until the request's
+// context ends, not for a fixed count: the pause between rounds is capped and
+// only the context stops the loop.
+func TestDurableRequestPinRetryIsBoundedByTheContextOnly(t *testing.T) {
+	const rounds = 20
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started := time.Now()
+	for attempt := 1; attempt <= rounds; attempt++ {
+		if err := durableRequestPinRetryWait(ctx, attempt); err != nil {
+			t.Fatalf("round %d refused with time left: %v", attempt, err)
+		}
+	}
+	if elapsed := time.Since(started); elapsed > rounds*durableRequestPinRetryWaitCap+time.Second {
+		t.Fatalf("%d rounds paused %v, above the cap", rounds, elapsed)
+	}
+	expired, stop := context.WithTimeout(t.Context(), 5*time.Millisecond)
+	defer stop()
+	if err := durableRequestPinRetryWait(expired, 1000); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired context: %v", err)
+	}
+}

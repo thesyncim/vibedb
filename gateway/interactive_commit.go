@@ -56,6 +56,8 @@ type InteractiveCommitter struct {
 	tenant   []byte
 	lanes    *interactiveCommitLanes
 	live     sync.Map // requestledger.RequestKey of COMMITs past admission
+	// routes interns the routes every block's limit tracker references.
+	routes interactiveRouteCache
 
 	// apply replaces the ledger path in package tests that run on an
 	// in-memory store. It is nil in every shipped composition.
@@ -127,7 +129,7 @@ func (c *InteractiveCommitter) CheckLimits(entries []distributedtxn.CommitEntry)
 	}
 	targets, err := lowerInteractiveCommit(snapshot, entries, c.profile())
 	if err == nil {
-		err = interactiveCommitPayloadBound(c.tenant, targets)
+		_, err = interactiveCommitPayloadBound(c.tenant, targets)
 	}
 	if err != nil && interactiveSizeError(err) {
 		return interactiveLimitError(err)
@@ -177,7 +179,7 @@ func (c *InteractiveCommitter) applyInMemory(
 	}
 	targets, err := lowerInteractiveCommit(snapshot, entries, profile)
 	if err == nil {
-		err = interactiveCommitPayloadBound(c.tenant, targets)
+		_, err = interactiveCommitPayloadBound(c.tenant, targets)
 	}
 	if err != nil {
 		if interactiveSizeError(err) {
@@ -234,8 +236,9 @@ func (c *InteractiveCommitter) commitOnce(
 		return false, ErrNoCatalog
 	}
 	targets, err := lowerInteractiveCommit(lease.snapshot, entries, profile)
+	var activeBytes uint64
 	if err == nil {
-		err = interactiveCommitPayloadBound(c.tenant, targets)
+		activeBytes, err = interactiveCommitPayloadBound(c.tenant, targets)
 	}
 	if err != nil {
 		if interactiveSizeError(err) {
@@ -244,15 +247,14 @@ func (c *InteractiveCommitter) commitOnce(
 		return false, err
 	}
 	digest := interactiveCommitRequestDigest(targets)
-	// The request's stream slot is taken before its Create, so a COMMIT that
-	// waits out its deadline for one was never admitted (40001), instead of
-	// being admitted and then left unknown (40003).
-	held, releaseStream, err := holdDurableRequestStream(ctx)
+	// The request's execution memory is reserved before its Create, so a
+	// COMMIT that waits out its deadline for it was never admitted (53200),
+	// instead of being admitted and then left unknown (40003).
+	grant, err := acquireDurableRequestStreamBytes(ctx, durableRequestStreamDemand(activeBytes))
 	if err != nil {
-		return false, interactiveNotAdmitted(err)
+		return false, interactiveBudgetRefusal(err)
 	}
-	defer releaseStream()
-	ctx = held
+	defer grant.Release()
 	lane, err := c.acquireUnpinned(ctx)
 	if err != nil {
 		return false, err
@@ -379,6 +381,13 @@ var ErrInteractiveCommitNotAdmitted error = &durableSQLStateError{
 	state:   "40001",
 }
 
+// interactiveBudgetRefusal reports a COMMIT that could not reserve its
+// execution memory before its Create: nothing was admitted, and its SQLSTATE
+// is the refusal's (53200), not a serialization failure.
+func interactiveBudgetRefusal(err error) error {
+	return errors.Join(err, ErrDurableSQLNotAdmitted)
+}
+
 func interactiveNotAdmitted(err error) error {
 	return errors.Join(ErrInteractiveCommitNotAdmitted, ErrDurableSQLNotAdmitted, err)
 }
@@ -417,9 +426,9 @@ func interactiveCommitRequestDigest(targets []ReplicatedTransactionTarget) repli
 
 // interactiveCommitPayloadBound applies the durable request's per-wave byte
 // bound to lowered targets, in the canonical order the program builder uses.
-func interactiveCommitPayloadBound(tenant []byte, targets []ReplicatedTransactionTarget) error {
+func interactiveCommitPayloadBound(tenant []byte, targets []ReplicatedTransactionTarget) (uint64, error) {
 	if len(targets) == 0 {
-		return nil
+		return 0, nil
 	}
 	logical := make([]DurableRequestLogicalTarget, len(targets))
 	for index := range targets {
@@ -437,8 +446,8 @@ func interactiveCommitPayloadBound(tenant []byte, targets []ReplicatedTransactio
 		}
 	}
 	slices.SortFunc(logical, compareDurableRequestLogicalTarget)
-	_, _, err := durableRequestProgramActivePayload(tenant, 0, logical)
-	return err
+	activeBytes, _, err := durableRequestProgramActivePayload(tenant, 0, logical)
+	return activeBytes, err
 }
 
 // interactiveIndexOp is the net effect of one transaction on one global-index

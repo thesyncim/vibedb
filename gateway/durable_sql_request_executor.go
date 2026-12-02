@@ -368,22 +368,22 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		return DurableSQLRequestResult{}, contextErr
 	}
 	request := DurableRequest{Key: key, Program: program}
-	// The stream slot is taken before Create, so overload that outlasts the
-	// deadline refuses the request before admission instead of leaving an
-	// admitted request unknown.
-	held, releaseStream, holdErr := holdDurableRequestStream(opctx)
-	if holdErr != nil {
+	// Execution memory is reserved before Create, so overload that outlasts
+	// the deadline refuses the request before admission instead of leaving
+	// an admitted request unknown.
+	grant, grantErr := acquireDurableRequestStreamBytes(opctx, durableRequestProgramDemand(program))
+	if grantErr != nil {
 		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
-			errors.Join(ErrDurableSQLNotAdmitted, holdErr))
+			errors.Join(grantErr, ErrDurableSQLNotAdmitted))
 	}
-	streamHeld := true
+	reserved := true
 	defer func() {
-		if streamHeld {
-			releaseStream()
+		if reserved {
+			grant.Release()
 		}
 	}()
 	admitted = true // Even an unsuccessful Begin can have an unknown outcome.
-	begin, err := executor.requests.Begin(held, request)
+	begin, err := executor.requests.Begin(opctx, request)
 	if errors.Is(err, ErrDurableRequestCapacity) {
 		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
 			errors.Join(ErrDurableSQLAdmissionBackpressure, err))
@@ -400,11 +400,11 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		if begin.Created {
 			executor.observeMutationPressure(lease.snapshot, targets)
 		}
-		outcome, err = executor.requests.ExecuteBegun(held, request, begin)
+		outcome, err = executor.requests.executeBegun(opctx, request, begin, true)
 	} else {
-		// Replay takes its own slot.
-		releaseStream()
-		streamHeld = false
+		// Replay reserves its own execution memory.
+		grant.Release()
+		reserved = false
 		var found bool
 		outcome, found, err = executor.requests.Replay(opctx, key)
 		if err == nil && !found {
@@ -551,7 +551,7 @@ func beginDurableTargets(
 func (executor *DurableSQLRequestExecutor) finishTargets(
 	ctx context.Context, request DurableRequest, begin DurableRequestBeginResult,
 ) (DurableSQLRequestResult, error) {
-	outcome, err := executor.requests.ExecuteBegun(ctx, request, begin)
+	outcome, err := executor.requests.executeBegun(ctx, request, begin, true)
 	if err != nil {
 		return DurableSQLRequestResult{}, durableSQLDefinite(err)
 	}

@@ -229,7 +229,23 @@ a shard before `COMMIT`.
   admitted head or a terminal is definite, so a later capacity or refusal
   answer reports `40003`. A Create refused before any proposal, or refused
   by the ledger with no head written and no earlier ambiguity, reports
-  `40001` (nothing was written; retry the block), or `53000` for capacity. The ACK after the terminal runs detached
+  `40001` (nothing was written; retry the block), or `53000` for capacity.
+  Before its Create a `COMMIT` reserves its execution memory from the
+  gateway's 256 MiB request budget and the node memory plan's query share:
+  plan page, continuation and three times its largest wave's payload, about
+  1 MiB for a block of small rows, and at most the 74 MB worst case. A
+  request that does not fit waits in arrival order (at most 1024 waiters);
+  one still waiting at its deadline, or finding the queue full, is refused
+  with `53200` and nothing was written
+  ([`acquireDurableRequestStreamBytes`](../../gateway/replicated_request_stream_budget.go)).
+  After the Create, a wave that finds no reachable leader, or a proposal
+  whose outcome the gateway could not learn, does not end the `COMMIT`: the
+  drive resumes from a fresh read of the request head once a leader answers,
+  within the statement deadline, exactly as recovery would; only a deadline
+  that ends first reports `40003`. A lost execution-pin recovery round is
+  retried the same way, bounded by the deadline rather than a round count
+  (`TestDurableRequestServiceWaitsOutALeaderlessGroup`).
+  The ACK after the terminal runs detached
   from the statement under its own 2-second bound and its failure is
   harmless: the next reclamation pass acknowledges the terminal.
 
