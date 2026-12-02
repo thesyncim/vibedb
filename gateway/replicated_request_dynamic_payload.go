@@ -47,7 +47,7 @@ func NewDurableRequestDynamicPayloadStore(
 func (store *DurableRequestDynamicPayloadStore) ExistingCommandEpoch(
 	ctx context.Context, home DurableRequestLedgerHome, key requestledger.RequestKey, ordinal uint64,
 ) (uint64, error) {
-	epoch, _, err := store.ObserveCommandEpoch(ctx, home, key, ordinal)
+	epoch, _, err := store.ObserveCommandEpoch(ctx, home, key, ordinal, nil)
 	return epoch, err
 }
 
@@ -62,12 +62,19 @@ type DurableRequestPayloadObservation struct {
 }
 
 // ObserveCommandEpoch is ExistingCommandEpoch that also returns the rows it
-// read, for the same wave's staging.
+// read, for the same wave's staging. A prior observation of this ordinal,
+// carried from the previous wave's verified cleanup, stands in for both
+// reads: that cleanup deleted the build row and its CAS reply named the head.
 func (store *DurableRequestDynamicPayloadStore) ObserveCommandEpoch(
 	ctx context.Context, home DurableRequestLedgerHome, key requestledger.RequestKey, ordinal uint64,
+	prior *DurableRequestPayloadObservation,
 ) (uint64, *DurableRequestPayloadObservation, error) {
 	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() {
 		return 0, nil, ErrDurableRequest
+	}
+	if prior != nil && prior.Ordinal == ordinal && prior.Head.Found &&
+		prior.Head.Head.NextStepOrdinal == ordinal && !prior.Build.Found {
+		return 0, prior, nil
 	}
 	head, err := store.readHead(ctx, home, key)
 	if err != nil {
@@ -383,26 +390,46 @@ func (store *DurableRequestDynamicPayloadStore) Cleanup(
 	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() {
 		return 0, ErrDurableRequest
 	}
-	var revision uint64
+	final, _, err := store.CleanupFrom(ctx, home, key, DurableRequestLifecycleRow{})
+	return final.Head.Revision, err
+}
+
+// CleanupFrom is Cleanup starting from a head row the caller already holds
+// verified (Found false reads it). It returns the final head and whether this
+// call deleted the payload build row. Each applied chunk's head is derived by
+// the same transition the replicas ran and checked against the CAS reply's
+// state digest, so the loop reads the head only when that check fails.
+func (store *DurableRequestDynamicPayloadStore) CleanupFrom(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+	start DurableRequestLifecycleRow,
+) (DurableRequestLifecycleRow, bool, error) {
+	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() {
+		return DurableRequestLifecycleRow{}, false, ErrDurableRequest
+	}
+	headRow, buildDeleted := start, false
 	for {
-		headRow, err := store.readHead(ctx, home, key)
-		if err != nil {
-			return 0, err
+		if !headRow.Found {
+			var err error
+			headRow, err = store.readHead(ctx, home, key)
+			if err != nil {
+				return DurableRequestLifecycleRow{}, false, err
+			}
 		}
 		head := headRow.Head
-		revision = head.Revision
 		if head.CleanupBuildDigest == (requestledger.Digest{}) {
-			return revision, nil
+			return headRow, buildDeleted, nil
 		}
 		request, requestErr := requestledger.NewPayloadCleanupRequest(
 			head, requestledger.MaxAckGCDeleteRows, math.MaxUint32,
 		)
 		if requestErr != nil {
-			return 0, errors.Join(requestErr, ErrDurableRequestConflict)
+			return DurableRequestLifecycleRow{}, false, errors.Join(requestErr, ErrDurableRequestConflict)
 		}
 		chunk, planErr := requestledger.PlanPayloadCleanup(head, request)
 		if planErr != nil {
-			return 0, errors.Join(planErr, ErrDurableRequestConflict)
+			return DurableRequestLifecycleRow{}, false, errors.Join(planErr, ErrDurableRequestConflict)
 		}
 		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
 			Operation:        requestledger.OperationCleanupPayload,
@@ -410,17 +437,22 @@ func (store *DurableRequestDynamicPayloadStore) Cleanup(
 			Head: head, PayloadCleanup: request,
 		})
 		if applyErr != nil {
-			return 0, applyErr
+			return DurableRequestLifecycleRow{}, false, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return 0, durableRequestLedgerRefusal(result.Ledger.ResultCode)
+			return DurableRequestLifecycleRow{}, false, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
-		// AdvancePayloadCleanup re-derives the post-batch head and validates
-		// it; the loop re-reads the canonical head, so only the error matters.
-		if _, advanceErr := requestledger.AdvancePayloadCleanup(
+		next, advanceErr := requestledger.AdvancePayloadCleanup(
 			head, request, chunk, head.Revision+1,
-		); advanceErr != nil {
-			return 0, errors.Join(advanceErr, ErrDurableRequestConflict)
+		)
+		if advanceErr != nil {
+			return DurableRequestLifecycleRow{}, false, errors.Join(advanceErr, ErrDurableRequestConflict)
+		}
+		buildDeleted = buildDeleted || chunk.Final
+		var verified bool
+		headRow, verified = durableRequestVerifiedHead(result, next)
+		if !verified {
+			headRow = DurableRequestLifecycleRow{}
 		}
 	}
 }

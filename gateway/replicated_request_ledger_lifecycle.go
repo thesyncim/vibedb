@@ -242,6 +242,29 @@ func (ledger *DurableRequestLedgerRF3) ApplyCAS(
 	}, nil
 }
 
+// durableRequestVerifiedHead returns next as the durable head row an applied
+// CAS installed, when the completion's state digest names exactly next's
+// canonical bytes. The digest commits to the whole record, so a head the
+// gateway derived with the same transition the replicas ran is the durable
+// head, and the follow-up read adds nothing.
+func durableRequestVerifiedHead(
+	result DurableRequestLifecycleCASResult,
+	next requestledger.HeadRecord,
+) (DurableRequestLifecycleRow, bool) {
+	if result.Ledger.ResultCode != replicatedstate.ResultApplied || result.Applied == 0 ||
+		result.Ledger.Revision != next.Revision || result.Ledger.Phase != next.Phase {
+		return DurableRequestLifecycleRow{}, false
+	}
+	raw, err := requestledger.AppendHead(nil, next)
+	if err != nil || replicatedstate.RequestLedgerStateDigest(raw) != result.Ledger.StateDigest {
+		return DurableRequestLifecycleRow{}, false
+	}
+	return DurableRequestLifecycleRow{
+		Applied: result.Applied, Found: true, Kind: replicatedstate.RequestLedgerReadHead,
+		Raw: raw, Head: next,
+	}, true
+}
+
 type durableRequestAdvancedError struct{ revision, applied uint64 }
 
 func (err *durableRequestAdvancedError) Error() string {

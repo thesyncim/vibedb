@@ -118,6 +118,16 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   digest, phase, revision, next step ordinal and planning-lease expiry index,
   enough to call `Replay` directly. The gateway's recovery driver consumes
   it ([abandoned requests](#abandoned-requests)).
+- **Replies that name the next head:** every ledger completion already
+  carries a state digest of the record its operation wrote. After a route
+  release or a payload-cleanup chunk the gateway derives the next head with
+  the same transition the replicas ran and accepts it only when its bytes
+  hash to that digest; the next wave then starts from that head and from the
+  build row the final cleanup chunk deleted, without reading either. A head
+  that does not match is read, as before. This adds no bytes to any reply:
+  carrying the head itself would have added its full encoding, kilobytes
+  with an inline plan, to every completion or Propose reply, while the
+  32-byte digest is already there.
 
 ### Ledger byte accounting
 

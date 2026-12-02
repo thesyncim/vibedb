@@ -860,6 +860,9 @@ type durableDistributedProgress struct {
 	encoder   replicatedTransactionCommandEncoder
 	// pinHold keeps the request's lease renewed while waves run.
 	pinHold *DurableRequestPinHold
+	// nextObservation is the head and build state the previous wave's
+	// verified cleanup left for the next ordinal.
+	nextObservation *DurableRequestPayloadObservation
 }
 
 func (progress *durableDistributedProgress) measureManifest(
@@ -1069,10 +1072,11 @@ func (progress *durableDistributedProgress) command(
 	commandEpoch := lease.ControllerEpoch
 	var observation *DurableRequestPayloadObservation
 	if store, ok := progress.runner.payloads.(interface {
-		ObserveCommandEpoch(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, uint64) (uint64, *DurableRequestPayloadObservation, error)
+		ObserveCommandEpoch(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, uint64, *DurableRequestPayloadObservation) (uint64, *DurableRequestPayloadObservation, error)
 	}); ok {
 		stage = "existing-command-epoch read"
-		retained, observed, readErr := store.ObserveCommandEpoch(ctx, progress.execution.Home, progress.execution.Key.RequestKey, ordinal)
+		retained, observed, readErr := store.ObserveCommandEpoch(ctx, progress.execution.Home, progress.execution.Key.RequestKey, ordinal, progress.nextObservation)
+		progress.nextObservation = nil
 		if readErr != nil || retained > commandEpoch {
 			return false, errors.Join(readErr, ErrDurableRequestConflict)
 		}
@@ -1134,9 +1138,10 @@ func (progress *durableDistributedProgress) command(
 		cursor := appendDurableDistributedState(nil, progress.state)
 		return progress.execution.Recipe.Contract.CommitTransitionTag, cursor, nil
 	}
+	var waveResult DurableRequestWaveResult
 	for attempt := 0; ; attempt++ {
 		stage = "staged wave"
-		_, err = progress.runner.waves.RunStagedWave(ctx, wave)
+		waveResult, err = progress.runner.waves.RunStagedWave(ctx, wave)
 		var advanced *durableExecutionPinAdvancedError
 		if !errors.As(err, &advanced) || attempt == 3 || ctx.Err() != nil {
 			if err != nil {
@@ -1157,7 +1162,19 @@ func (progress *durableDistributedProgress) command(
 		wave.GateEpoch = wave.ExecutionPinLease.ControllerEpoch
 	}
 	stage = "payload cleanup"
-	if _, err = progress.runner.payloads.Cleanup(ctx, progress.execution.Home, progress.execution.Key.RequestKey); err != nil {
+	if store, ok := progress.runner.payloads.(interface {
+		CleanupFrom(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, DurableRequestLifecycleRow) (DurableRequestLifecycleRow, bool, error)
+	}); ok {
+		final, buildDeleted, cleanupErr := store.CleanupFrom(ctx, progress.execution.Home, progress.execution.Key.RequestKey, waveResult.Head)
+		if cleanupErr != nil {
+			return false, cleanupErr
+		}
+		// The next wave starts from the verified head and the build row this
+		// cleanup deleted, instead of reading both again.
+		if final.Found && buildDeleted && final.Head.NextStepOrdinal == ordinal+1 {
+			progress.nextObservation = &DurableRequestPayloadObservation{Ordinal: ordinal + 1, Head: final}
+		}
+	} else if _, err = progress.runner.payloads.Cleanup(ctx, progress.execution.Home, progress.execution.Key.RequestKey); err != nil {
 		return false, err
 	}
 	progress.next++

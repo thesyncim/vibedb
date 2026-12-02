@@ -1513,7 +1513,7 @@ func witnessedRequestLedgerApplied(plan requestLedgerCommandPlan, revision uint6
 	plan.completion.ResultCode = ResultApplied
 	plan.completion.Revision = revision
 	plan.completion.Phase = phase
-	plan.completion.StateDigest = requestLedgerStateDigest(raw)
+	plan.completion.StateDigest = RequestLedgerStateDigest(raw)
 	plan.completion.ExactDuplicate = duplicate
 	return plan
 }
@@ -1522,11 +1522,14 @@ func witnessedRequestLedgerConflict(plan requestLedgerCommandPlan, revision uint
 	plan.completion.ResultCode = ResultRequestLedgerConflict
 	plan.completion.Revision = revision
 	plan.completion.Phase = phase
-	plan.completion.StateDigest = requestLedgerStateDigest(raw)
+	plan.completion.StateDigest = RequestLedgerStateDigest(raw)
 	return plan
 }
 
-func requestLedgerStateDigest(raw []byte) requestledger.Digest {
+// RequestLedgerStateDigest is the digest a ledger completion carries for the
+// durable record its operation selected. A gateway that derived the same
+// post-apply record recomputes it to learn that record without a read.
+func RequestLedgerStateDigest(raw []byte) requestledger.Digest {
 	hash := sha256.New()
 	_, _ = hash.Write(requestLedgerStateDigestDomain)
 	_, _ = hash.Write(raw)
