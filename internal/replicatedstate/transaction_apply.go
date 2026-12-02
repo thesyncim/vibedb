@@ -42,6 +42,11 @@ type transactionCommandPlan struct {
 	// commitTimestamp is the transaction commit timestamp a commit
 	// apply-release publishes at; the entry's commit clock is raised to it.
 	commitTimestamp hlc.Timestamp
+	// holdAdd is the prepare timestamp of a target this plan moves into the
+	// prepared state, and holdRelease that of a target it moves out of it.
+	// Only a published plan applies them to the machine's prepared holds.
+	holdAdd     hlc.Timestamp
+	holdRelease hlc.Timestamp
 }
 
 func (m *Machine) planTransactionCommand(
@@ -426,6 +431,7 @@ func (m *Machine) planCoordinatorBeginPrepare(
 		return transactionCommandPlan{}, err
 	}
 	coordinatorPlan.rows = append(coordinatorPlan.rows, targetPlan.rows...)
+	coordinatorPlan.holdAdd = targetPlan.holdAdd
 	coordinatorPlan.delta.controls += targetPlan.delta.controls
 	coordinatorPlan.delta.active += targetPlan.delta.active
 	coordinatorPlan.delta.payloadRows += targetPlan.delta.payloadRows
@@ -1342,6 +1348,7 @@ relationLoop:
 	}
 	if prepare && resultCode == ResultApplied {
 		durableControl.PrepareTimestamp = plan.entryClock
+		plan.holdAdd = plan.entryClock
 	}
 	encoded, err := AppendTransactionControl(nil, durableControl)
 	if err != nil {
@@ -1409,6 +1416,13 @@ func (m *Machine) planTargetTransition(
 	case distributedtxn.ReplicatedApplyReleaseTarget,
 		distributedtxn.ReplicatedAbortReleaseTarget:
 		next = distributedtxn.TargetReleased
+	}
+	// A transition out of the prepared state releases its hold, but only
+	// once the transition is planned to publish: a refused or conflicting
+	// plan keeps it.
+	var releaseHold hlc.Timestamp
+	if targetHoldsClosure(existing) && next != distributedtxn.TargetPrepared {
+		releaseHold = existing.PrepareTimestamp
 	}
 	validFusedFinish := (applyRelease || abortRelease) &&
 		state == distributedtxn.TargetPrepared && existing.PrepareResultCode == ResultApplied
@@ -1484,6 +1498,7 @@ func (m *Machine) planTargetTransition(
 		existing.PrepareResultCode = ResultApplied
 		existing.PrepareCommandDigest = commandDigest
 		existing.PrepareTimestamp = plan.entryClock
+		plan.holdAdd = plan.entryClock
 	}
 	existing.State = uint8(next)
 	if applyRelease || abortRelease {
@@ -1533,6 +1548,7 @@ func (m *Machine) planTargetTransition(
 		plan.rows, newTransactionPut(controlKey[:], encoded),
 	)
 	plan.command.resultCode = ResultApplied
+	plan.holdRelease = releaseHold
 	return plan, nil
 }
 

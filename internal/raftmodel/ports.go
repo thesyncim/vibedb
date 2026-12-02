@@ -264,6 +264,12 @@ type Publication struct {
 	// CommitClock is the replicated commit clock after Applied: the timestamp
 	// of the last applied entry. It is zero only before the first apply.
 	CommitClock hlc.Timestamp
+	// ClosedTimestamp is the group's closed timestamp at Applied, a pure
+	// function of the replicated state: every write the group will ever
+	// publish at or below it is already applied at Applied. Every replica
+	// publishes the same value at the same index, and it never regresses.
+	// Zero means nothing is closed.
+	ClosedTimestamp hlc.Timestamp
 }
 
 // StateMachine is the ordered apply and reader-publication boundary. Each

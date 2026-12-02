@@ -271,10 +271,15 @@ func (o *followerTestOwner) ReadLinearizableDataInto(context.Context, raftservic
 	o.readIndexCalls.Add(1)
 	return raftmodel.ErrNotLeader
 }
-func (o *followerTestOwner) ReadFollowerData(context.Context, raftservice.ServingFence) (*ReplicatedFollowerDataCut, error) {
+// ReadFollowerData admits readCut against the closed timestamp the replica
+// published, as the raftservice owner does.
+func (o *followerTestOwner) ReadFollowerData(_ context.Context, _ raftservice.ServingFence, readCut hlc.Timestamp) (*ReplicatedFollowerDataCut, error) {
 	o.followerCutCalls.Add(1)
 	if o.followerErr != nil {
 		return nil, o.followerErr
+	}
+	if closed := o.state.Status.ClosedTimestamp; closed.IsEmpty() || !readCut.LessEq(closed) {
+		return nil, raftservice.ErrReadCutNotClosed
 	}
 	return &ReplicatedFollowerDataCut{
 		State: o.state,
@@ -305,8 +310,6 @@ func TestReplicatedServerFollowerReadStaleWithoutReadIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tracker := hlc.NewClosedTimestampTracker()
-	server.BindClosedTimestampTracker(tracker)
 
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 1
@@ -334,26 +337,25 @@ func TestReplicatedServerFollowerReadStaleWithoutReadIndex(t *testing.T) {
 		return req, inner
 	}
 
-	groupID := ClosedTimestampGroupID(state.Identity.Group)
 	t1 := hlc.Timestamp{WallTime: 5_000, Logical: 1}
 	t2 := hlc.Timestamp{WallTime: 5_000, Logical: 2}
 
-	// 1) Before closed timestamp is advanced: ReadStale fails closed with ErrorReadCutNotClosed,
-	//    and neither ReadIndex nor ReadFollowerData is invoked.
+	// 1) With nothing closed, ReadStale fails closed with ErrorReadCutNotClosed
+	//    from the follower read, and ReadIndex is never invoked.
 	req, inner := makeReq(ReadStale, t1)
 	resp := server.executeReplicatedAuthenticatedCallValidated(t.Context(), req, true, inner, true)
 	if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil ||
 		resp.sqlResult.Kind != ResponseError || resp.sqlResult.ErrorKind != ErrorReadCutNotClosed {
 		t.Fatalf("unclosed follower ReadStale = %+v (sql=%+v), want ErrorReadCutNotClosed", resp, resp.sqlResult)
 	}
-	if owner.readIndexCalls.Load() != 0 || owner.followerCutCalls.Load() != 0 {
-		t.Fatalf("unclosed ReadStale calls: readIndex=%d follower=%d, want 0/0",
+	if owner.readIndexCalls.Load() != 0 || owner.followerCutCalls.Load() != 1 {
+		t.Fatalf("unclosed ReadStale calls: readIndex=%d follower=%d, want 0/1",
 			owner.readIndexCalls.Load(), owner.followerCutCalls.Load())
 	}
 
-	// 2) Advance follower's closed timestamp to t1: ReadStale at t1 <= t1 bypasses ReadIndex
-	//    and enters ReadFollowerData directly on the follower!
-	tracker.Advance(groupID, t1)
+	// 2) The replica publishes t1 as closed: ReadStale at t1 bypasses ReadIndex
+	//    and is served by ReadFollowerData on the follower.
+	owner.state.Status.ClosedTimestamp = t1
 	req, inner = makeReq(ReadStale, t1)
 	resp = server.executeReplicatedAuthenticatedCallValidated(t.Context(), req, true, inner, true)
 	if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil {
@@ -362,19 +364,19 @@ func TestReplicatedServerFollowerReadStaleWithoutReadIndex(t *testing.T) {
 	if owner.readIndexCalls.Load() != 0 {
 		t.Fatalf("admitted follower ReadStale called ReadIndex %d times, want 0", owner.readIndexCalls.Load())
 	}
-	if owner.followerCutCalls.Load() != 1 {
-		t.Fatalf("admitted follower ReadStale called ReadFollowerData %d times, want 1", owner.followerCutCalls.Load())
+	if owner.followerCutCalls.Load() != 2 {
+		t.Fatalf("admitted follower ReadStale called ReadFollowerData %d times, want 2", owner.followerCutCalls.Load())
 	}
 
-	// 3) ReadStale at t2 > t1 fails closed with ErrorReadCutNotClosed and does NOT call ReadFollowerData.
+	// 3) ReadStale at t2 > t1 fails closed with ErrorReadCutNotClosed.
 	req, inner = makeReq(ReadStale, t2)
 	resp = server.executeReplicatedAuthenticatedCallValidated(t.Context(), req, true, inner, true)
 	if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil ||
 		resp.sqlResult.Kind != ResponseError || resp.sqlResult.ErrorKind != ErrorReadCutNotClosed {
 		t.Fatalf("future follower ReadStale = %+v (sql=%+v), want ErrorReadCutNotClosed", resp, resp.sqlResult)
 	}
-	if owner.readIndexCalls.Load() != 0 || owner.followerCutCalls.Load() != 1 {
-		t.Fatalf("future ReadStale calls: readIndex=%d follower=%d, want 0/1",
+	if owner.readIndexCalls.Load() != 0 || owner.followerCutCalls.Load() != 3 {
+		t.Fatalf("future ReadStale calls: readIndex=%d follower=%d, want 0/3",
 			owner.readIndexCalls.Load(), owner.followerCutCalls.Load())
 	}
 

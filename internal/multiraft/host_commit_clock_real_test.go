@@ -16,22 +16,28 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-// commitClockObserver samples every live replica's applied cut and commit
-// clock after each scheduler step. It fails on any replica whose clock does
-// not strictly advance with its applied index, and on any two replicas (or a
-// replica before and after restart) that disagree on the clock at one index.
+// commitClockObserver samples every live replica's applied cut, commit clock
+// and closed timestamp after each scheduler step. It fails on any replica
+// whose clock does not strictly advance with its applied index or whose
+// closed timestamp regresses or passes its clock, and on any two replicas (or
+// a replica before and after restart) that disagree on the clock or the
+// closed timestamp at one index.
 type commitClockObserver struct {
-	t       *testing.T
-	cluster *realTransferCluster
-	atIndex map[uint64]hlc.Timestamp
-	applied []uint64
-	clock   []hlc.Timestamp
+	t        *testing.T
+	cluster  *realTransferCluster
+	atIndex  map[uint64]hlc.Timestamp
+	closedAt map[uint64]hlc.Timestamp
+	applied  []uint64
+	clock    []hlc.Timestamp
+	closed   []hlc.Timestamp
 }
 
 func newCommitClockObserver(t *testing.T, cluster *realTransferCluster) *commitClockObserver {
 	return &commitClockObserver{
 		t: t, cluster: cluster, atIndex: make(map[uint64]hlc.Timestamp),
-		applied: make([]uint64, len(cluster.hosts)), clock: make([]hlc.Timestamp, len(cluster.hosts)),
+		closedAt: make(map[uint64]hlc.Timestamp),
+		applied:  make([]uint64, len(cluster.hosts)), clock: make([]hlc.Timestamp, len(cluster.hosts)),
+		closed: make([]hlc.Timestamp, len(cluster.hosts)),
 	}
 }
 
@@ -50,6 +56,16 @@ func (observer *commitClockObserver) sample() {
 				index, status.Applied, status.CommitClock, want)
 		}
 		observer.atIndex[status.Applied] = status.CommitClock
+		if want, seen := observer.closedAt[status.Applied]; seen && want != status.ClosedTimestamp {
+			observer.t.Fatalf("host %d closed timestamp at index %d = %s, another replica published %s",
+				index, status.Applied, status.ClosedTimestamp, want)
+		}
+		observer.closedAt[status.Applied] = status.ClosedTimestamp
+		if status.CommitClock.Less(status.ClosedTimestamp) || status.ClosedTimestamp.Less(observer.closed[index]) {
+			observer.t.Fatalf("host %d closed timestamp %s at index %d: clock %s, previously %s",
+				index, status.ClosedTimestamp, status.Applied, status.CommitClock, observer.closed[index])
+		}
+		observer.closed[index] = status.ClosedTimestamp
 		switch {
 		case status.Applied > observer.applied[index]:
 			if status.Applied > 1 && !observer.clock[index].Less(status.CommitClock) {
@@ -270,7 +286,8 @@ func TestThreeRealHostsCommitClockAcrossLeaderChangeSkewTruncationAndRestart(t *
 	}
 	hosts[0], cluster.hosts[0] = restartedHost, restartedHost
 	restarted, err := restartedHost.Status(group)
-	if err != nil || restarted.Applied != observer.applied[0] || restarted.CommitClock != observer.clock[0] {
+	if err != nil || restarted.Applied != observer.applied[0] || restarted.CommitClock != observer.clock[0] ||
+		restarted.ClosedTimestamp != observer.closed[0] {
 		t.Fatalf("restarted status = %+v, %v; before restart applied %d clock %s",
 			restarted, err, observer.applied[0], observer.clock[0])
 	}
@@ -295,6 +312,22 @@ func TestThreeRealHostsCommitClockAcrossLeaderChangeSkewTruncationAndRestart(t *
 	}
 	if final[0] != final[1] || final[1] != final[2] || !behindStamped.CommitClock.Less(final[0]) {
 		t.Fatalf("final commit clocks = %v after %s", final, behindStamped.CommitClock)
+	}
+
+	// The group is idle now. A clock tick moves every replica's closed
+	// timestamp to the tick's stamp with no command.
+	tick, err := hosts[leader].ProposeClockTick(group)
+	if err != nil || !final[0].Less(tick) {
+		t.Fatalf("clock tick = %s, %v after clock %s", tick, err, final[0])
+	}
+	cluster.driveUntilWithLeaderTicks(observer.until(func() bool {
+		return cluster.allAppliedWithLeader(group, replacement, behindStamped.Applied+3)
+	}))
+	for index, host := range hosts {
+		status, err := host.Status(group)
+		if err != nil || status.CommitClock != tick || status.ClosedTimestamp != tick {
+			t.Fatalf("host %d after the tick = %+v, %v, want clock and closure %s", index, status, err, tick)
+		}
 	}
 }
 

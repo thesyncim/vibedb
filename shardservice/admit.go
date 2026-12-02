@@ -7,7 +7,6 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/raftmember"
 )
 
 // ErrUnsupportedReadPolicy reports a consistency policy the shard cannot honor
@@ -215,30 +214,6 @@ func (o Ownership) Admit(req *ShardRequest) error {
 		}
 	}
 	return nil
-}
-
-// ClosedTimestampGroupID derives a deterministic, zero-allocation uint64 key
-// for a Raft group in an hlc.ClosedTimestampTracker.
-func ClosedTimestampGroupID(group raftmember.GroupKey) uint64 {
-	const (
-		offset64 = uint64(14695981039346656037)
-		prime64  = uint64(1099511628211)
-	)
-	h := offset64
-	mix := func(b []byte) {
-		for _, c := range b {
-			h ^= uint64(c)
-			h *= prime64
-		}
-	}
-	mix(group.ClusterID[:])
-	mix(group.ClusterIncarnation[:])
-	var epoch [8]byte
-	binary.BigEndian.PutUint64(epoch[:], group.TopologyRecoveryEpoch)
-	mix(epoch[:])
-	mix(group.ShardIncarnation[:])
-	mix(group.GroupID[:])
-	return h
 }
 
 // ShardClosedTimestampGroupID derives a deterministic, zero-allocation uint64

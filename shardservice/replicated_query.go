@@ -380,10 +380,11 @@ type ReplicatedFollowerDataCut struct {
 }
 
 // ReplicatedSQLFollowerReadOwner is an optional owner interface that serves
-// local follower (or leader) data snapshots without a Raft ReadIndex round-trip
-// once the requested ReadCut has been validated against ClosedTimestampTracker.
+// local follower (or leader) data snapshots without a Raft ReadIndex round-trip.
+// It must refuse readCut with raftservice.ErrReadCutNotClosed unless the
+// closed timestamp the replica published at its applied index covers it.
 type ReplicatedSQLFollowerReadOwner interface {
-	ReadFollowerData(context.Context, raftservice.ServingFence) (*ReplicatedFollowerDataCut, error)
+	ReadFollowerData(ctx context.Context, fence raftservice.ServingFence, readCut hlc.Timestamp) (*ReplicatedFollowerDataCut, error)
 }
 
 type replicatedSQLFollowerReadIntoOwner interface {
@@ -520,23 +521,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		if inner.ReadCut.IsEmpty() {
 			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: replicated ReadStale requires an explicit read cut"))
 		}
-		tracker := server.closedTimestamps.Load()
-		if tracker == nil {
-			if provider, ok := owner.(interface {
-				ClosedTimestampTracker() *hlc.ClosedTimestampTracker
-			}); ok {
-				tracker = provider.ClosedTimestampTracker()
-			}
-		}
-		closedCut, cutErr := admitFollowerReadCut(tracker, ClosedTimestampGroupID(request.Fence.Group), inner.ReadCut)
-		if cutErr != nil {
-			var ae *AdmissionError
-			if errors.As(cutErr, &ae) {
-				return sqlErrorResponse(ae.Response())
-			}
-			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
-		}
-		observedTS = closedCut.ReadTS
+		// The owner admits the cut against the closed timestamp its
+		// replica published at its applied index; nothing is cached here.
+		observedTS = inner.ReadCut
 	case ReadFollower:
 		if inner.ExecutionMode != ExecutionReadOnly {
 			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower is only valid for read-only requests"))
@@ -656,7 +643,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		}
 	} else if inner.ReadPolicy == ReadStale {
 		if followerOwner, ok := owner.(ReplicatedSQLFollowerReadOwner); ok {
-			followerCut, err = followerOwner.ReadFollowerData(ctx, dataFence)
+			followerCut, err = followerOwner.ReadFollowerData(ctx, dataFence, observedTS)
 		} else if followerIntoOwner, ok := owner.(replicatedSQLFollowerReadIntoOwner); ok {
 			err = followerIntoOwner.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
 				Fence:      dataFence,
@@ -664,18 +651,11 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				ReadCut:    observedTS,
 				Authorize:  authorize,
 			}, cut)
-		} else if dataOwner, ok := owner.(replicatedSQLReadOwner); ok {
-			dataAuthorize := authorize
-			if directAuthorize != nil {
-				dataAuthorize = nil
-			}
-			err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
-				Fence: dataFence, Capability: request.Capability,
-				Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
-			}, cut)
 		} else {
+			// Only a follower read checks the cut against the replica's
+			// closed timestamp; a plain data read cannot.
 			quorum.End()
-			return refuse(ReplicatedRefusalUnavailable)
+			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, raftservice.ErrReadCutNotClosed.Error()))
 		}
 	} else {
 		dataOwner, ok := owner.(replicatedSQLReadOwner)

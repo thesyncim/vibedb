@@ -36,12 +36,12 @@ func (executor *ReplicatedExecutor) queryFollowerSQLDirect(
 }
 
 // queryStaleThroughLeader serves a ReadStale read whose cut no replica has
-// closed (an idle group's watermark is frozen, or every follower lags)
+// closed (an idle group's commit clock does not move, or every follower lags)
 // through the same two-leg path. A linearizable read is at least as fresh as
-// any stale cut. Its barrier carries the stale-read demand, which arms one
-// closed-timestamp emission on the leader, so the next stale read of this
-// group can again be served with zero leader contact while a group nobody
-// reads stale stays silent. ErrorReadCutNotClosed is never surfaced while a
+// any stale cut. Its barrier carries the stale-read demand, which has the
+// leader append one clock tick, so the next stale read of this group can
+// again be served with zero leader contact while a group nobody reads stale
+// appends nothing. ErrorReadCutNotClosed is never surfaced while a
 // leader answers.
 func (executor *ReplicatedExecutor) queryStaleThroughLeader(
 	ctx context.Context, route ReplicatedRoute, req *shardservice.ShardRequest,
@@ -110,7 +110,7 @@ func (executor *ReplicatedExecutor) observeTwoLegServed(staleDemand, byFollower 
 // replicatedReadBarrier obtains one leader floor for route. A leader change
 // during the barrier surfaces as NotLeader and is retried against the hinted
 // leader; no leader at all is the retryable ErrReplicatedLeader. staleDemand
-// selects the barrier variant that also arms one closed-timestamp emission.
+// selects the barrier variant that also has the leader append a clock tick.
 func (executor *ReplicatedExecutor) replicatedReadBarrier(ctx context.Context, route ReplicatedRoute, staleDemand bool) (uint64, error) {
 	operation := shardservice.ReplicatedReadBarrier
 	if staleDemand {

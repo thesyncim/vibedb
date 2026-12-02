@@ -9,7 +9,6 @@ import (
 	"slices"
 	"unsafe"
 
-	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -40,30 +39,20 @@ const (
 	// before allocating a frame buffer.
 	MaxFrameBytes = AuthorityFrameHeaderBytes + raftmodel.MaxInboundMessageBytes
 
-	frameCodecFormat         uint16 = 2
-	frameKindOrdinary        byte   = 1
-	frameKindAuthority       byte   = 2
-	frameKindClosedTimestamp byte   = 3
-
-	// ClosedTimestampPayloadBytes is the exact fixed-width closed-timestamp
-	// payload: magic, full group identity, term, wall time, logical, minimum
-	// applied, and four reserved zero bytes.
-	ClosedTimestampPayloadBytes = 4 + 72 + 8 + 8 + 4 + 8 + 4
+	frameCodecFormat   uint16 = 2
+	frameKindOrdinary  byte   = 1
+	frameKindAuthority byte   = 2
 )
 
-var (
-	frameMagic           = [4]byte{'V', 'D', 'R', 'F'}
-	closedTimestampMagic = [4]byte{'V', 'D', 'C', 'T'}
-)
+var frameMagic = [4]byte{'V', 'D', 'R', 'F'}
 
 // Inbound owns Message and detaches it from the caller's frame buffer. Exactly
-// one of Message, Authority, and a present ClosedTimestamp is set.
+// one of Message and Authority is set.
 type Inbound struct {
-	Group           raftmember.GroupKey
-	From            uint64
-	Message         *pb.Message
-	Authority       *raftauthority.Message
-	ClosedTimestamp raftmember.ClosedTimestampMessage
+	Group     raftmember.GroupKey
+	From      uint64
+	Message   *pb.Message
+	Authority *raftauthority.Message
 }
 
 type frameHeader struct {
@@ -136,9 +125,6 @@ func (registry *StaticRegistry) preflightOutbound(
 	view, ok := registry.currentAuthority(outbound.Group)
 	if !ok {
 		return outboundFramePlan{}, fmt.Errorf("%w: missing committed authority", ErrUnauthorized)
-	}
-	if outbound.ClosedTimestamp.Present() {
-		return preflightClosedTimestampOutbound(outbound, view, destination)
 	}
 	if outbound.Authority != nil {
 		roster, ok := registry.rosterDigest(outbound.Group)
@@ -219,83 +205,7 @@ func outboundPayloadCount(outbound raftmember.OutboundMessage) int {
 	if outbound.Authority != nil {
 		count++
 	}
-	if outbound.ClosedTimestamp.Present() {
-		count++
-	}
 	return count
-}
-
-// preflightClosedTimestampOutbound admits one leader closed-timestamp
-// watermark. Only a current voter can have been elected and proved quorum
-// acknowledgement; any current voter or learner may serve reads from it. The
-// receiving owner still checks that the sender is its known leader for Term.
-func preflightClosedTimestampOutbound(
-	outbound raftmember.OutboundMessage,
-	view *authorityView,
-	destination NodeID,
-) (outboundFramePlan, error) {
-	if !outbound.ClosedTimestamp.Valid() {
-		return outboundFramePlan{}, fmt.Errorf("%w: noncanonical closed timestamp", ErrInvalidFrame)
-	}
-	if err := closedTimestampEndpoints(view, outbound.From, outbound.To); err != nil {
-		return outboundFramePlan{}, err
-	}
-	return outboundFramePlan{
-		kind: frameKindClosedTimestamp, destination: destination,
-		payloadSize: ClosedTimestampPayloadBytes,
-		frameSize:   FrameHeaderBytes + ClosedTimestampPayloadBytes,
-	}, nil
-}
-
-func closedTimestampEndpoints(view *authorityView, from, to uint64) error {
-	if view == nil || view.roles[from] != MemberVoter ||
-		(view.roles[to] != MemberVoter && view.roles[to] != MemberLearner) {
-		return fmt.Errorf("%w: closed-timestamp endpoints are not current members", ErrUnauthorized)
-	}
-	return nil
-}
-
-// appendClosedTimestampPayload writes the fixed-width payload into dst, whose
-// length is exactly ClosedTimestampPayloadBytes. The group is repeated so the
-// payload is self-describing and a header/payload splice cannot retarget it.
-func appendClosedTimestampPayload(dst []byte, group raftmember.GroupKey, message raftmember.ClosedTimestampMessage) {
-	copy(dst[0:4], closedTimestampMagic[:])
-	appendGroupKey(dst[4:76], group)
-	binary.BigEndian.PutUint64(dst[76:84], message.Term)
-	binary.BigEndian.PutUint64(dst[84:92], uint64(message.ClosedTS.WallTime))
-	binary.BigEndian.PutUint32(dst[92:96], uint32(message.ClosedTS.Logical))
-	binary.BigEndian.PutUint64(dst[96:104], message.MinimumApplied)
-	clear(dst[104:ClosedTimestampPayloadBytes])
-}
-
-// openClosedTimestampPayload is the strict inverse of
-// appendClosedTimestampPayload: every reserved byte must be zero and every
-// field must be in its canonical nonzero domain.
-func openClosedTimestampPayload(payload []byte, group raftmember.GroupKey) (raftmember.ClosedTimestampMessage, error) {
-	if len(payload) != ClosedTimestampPayloadBytes {
-		return raftmember.ClosedTimestampMessage{}, fmt.Errorf("%w: closed-timestamp payload bytes %d", ErrInvalidFrame, len(payload))
-	}
-	if !bytes.Equal(payload[0:4], closedTimestampMagic[:]) {
-		return raftmember.ClosedTimestampMessage{}, fmt.Errorf("%w: closed-timestamp magic", ErrInvalidFrame)
-	}
-	if openGroupKey(payload[4:76]) != group {
-		return raftmember.ClosedTimestampMessage{}, fmt.Errorf("%w: closed-timestamp group differs from frame group", ErrInvalidFrame)
-	}
-	if binary.BigEndian.Uint32(payload[104:108]) != 0 {
-		return raftmember.ClosedTimestampMessage{}, fmt.Errorf("%w: closed-timestamp reserved bytes", ErrInvalidFrame)
-	}
-	message := raftmember.ClosedTimestampMessage{
-		Term: binary.BigEndian.Uint64(payload[76:84]),
-		ClosedTS: hlc.Timestamp{
-			WallTime: int64(binary.BigEndian.Uint64(payload[84:92])),
-			Logical:  int32(binary.BigEndian.Uint32(payload[92:96])),
-		},
-		MinimumApplied: binary.BigEndian.Uint64(payload[96:104]),
-	}
-	if !message.Valid() {
-		return raftmember.ClosedTimestampMessage{}, fmt.Errorf("%w: noncanonical closed timestamp", ErrInvalidFrame)
-	}
-	return message, nil
 }
 
 func authorityGroup(group raftmember.GroupKey) raftauthority.GroupIdentity {
@@ -328,8 +238,7 @@ func (registry *StaticRegistry) appendOutbound(
 		len(dst) > math.MaxInt-plan.frameSize {
 		return dst, ErrFrameTooLarge
 	}
-	if plan.kind != frameKindOrdinary && plan.kind != frameKindAuthority &&
-		plan.kind != frameKindClosedTimestamp {
+	if plan.kind != frameKindOrdinary && plan.kind != frameKindAuthority {
 		return dst, ErrUnsupportedFrame
 	}
 	if plan.kind == frameKindOrdinary && messageOverlapsAppendRegion(dst, plan.frameSize, outbound.Message) {
@@ -346,10 +255,7 @@ func (registry *StaticRegistry) appendOutbound(
 	// capacity avoids a variable-sized temporary allocation under race builds.
 	dst = dst[:start+headerBytes]
 	var err error
-	if plan.kind == frameKindClosedTimestamp {
-		dst = dst[:start+headerBytes+ClosedTimestampPayloadBytes]
-		appendClosedTimestampPayload(dst[start+headerBytes:], outbound.Group, outbound.ClosedTimestamp)
-	} else if plan.kind == frameKindAuthority {
+	if plan.kind == frameKindAuthority {
 		dst, err = raftauthority.AppendCanonical(dst, *outbound.Authority)
 		if err != nil {
 			return dst[:start], fmt.Errorf("%w: marshal authority message: %w", ErrInvalidFrame, err)
@@ -409,9 +315,6 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 			return Inbound{}, fmt.Errorf("%w: read-authority enrollment digest differs", ErrUnauthorized)
 		}
 		return registry.decodeAuthorityInbound(header, payload)
-	}
-	if header.kind == frameKindClosedTimestamp {
-		return registry.decodeClosedTimestampInbound(header, payload)
 	}
 	if err := preflightOrdinaryPayload(payload); err != nil {
 		return Inbound{}, err
@@ -494,26 +397,6 @@ func (registry *StaticRegistry) decodeAuthorityInbound(
 	return Inbound{Group: header.group, From: header.from, Authority: &message}, nil
 }
 
-// decodeClosedTimestampInbound admits one structurally exact closed-timestamp
-// frame. DecodeInbound has already bound the trust domain, the authenticated
-// source node and the local destination. Committed roles are deliberately not
-// checked here: a just-enrolled learner, or a follower that missed the
-// sender's promotion, legitimately sees the endpoints differently for a while,
-// and a decode error closes the whole peer stream carrying that member's
-// catch-up traffic. Whether the sender is the receiver's known leader for
-// Term, and whether MinimumApplied is applied, are serving-state questions
-// the owner answers by silently dropping the frame.
-func (registry *StaticRegistry) decodeClosedTimestampInbound(
-	header frameHeader,
-	payload []byte,
-) (Inbound, error) {
-	message, err := openClosedTimestampPayload(payload, header.group)
-	if err != nil {
-		return Inbound{}, err
-	}
-	return Inbound{Group: header.group, From: header.from, ClosedTimestamp: message}, nil
-}
-
 func parseFrame(frame []byte) (frameHeader, []byte, error) {
 	if len(frame) < FrameHeaderBytes {
 		return frameHeader{}, nil, fmt.Errorf("%w: truncated header", ErrInvalidFrame)
@@ -523,8 +406,7 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 	}
 	if !bytes.Equal(frame[0:4], frameMagic[:]) ||
 		binary.BigEndian.Uint16(frame[4:6]) != frameCodecFormat ||
-		(frame[6] != frameKindOrdinary && frame[6] != frameKindAuthority &&
-			frame[6] != frameKindClosedTimestamp) || frame[7] != 0 {
+		(frame[6] != frameKindOrdinary && frame[6] != frameKindAuthority) || frame[7] != 0 {
 		return frameHeader{}, nil, fmt.Errorf("%w: magic, format, kind, or flags", ErrUnsupportedFrame)
 	}
 	header := frameHeader{
@@ -557,9 +439,6 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 	}
 	if len(frame)-headerBytes != int(header.payloadSize) {
 		return frameHeader{}, nil, fmt.Errorf("%w: payload length mismatch", ErrInvalidFrame)
-	}
-	if header.kind == frameKindClosedTimestamp && header.payloadSize != ClosedTimestampPayloadBytes {
-		return frameHeader{}, nil, fmt.Errorf("%w: closed-timestamp payload bytes %d", ErrInvalidFrame, header.payloadSize)
 	}
 	return header, frame[headerBytes:], nil
 }

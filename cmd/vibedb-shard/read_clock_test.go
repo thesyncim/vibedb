@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -10,25 +9,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
-// TestBindRF3ClosedTimestampsCoversEveryLaneAndTheNativeServer builds the
-// same lane owners and native server the shipped serve path builds, binds them
-// as it does, and proves one clock and one tracker reach every lane and the
-// server. A group installed later (manifest reload, split child) is routed by
-// the lane hash to one of these fixed lane owners, so it is covered too.
-func TestBindRF3ClosedTimestampsCoversEveryLaneAndTheNativeServer(t *testing.T) {
+func TestBindRF3ReadClockBindsTheNativeServer(t *testing.T) {
 	registry, err := raftserve.NewRegistry(rf3RegistryLimitsForGroups(1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = registry.Close() })
-	const laneCount = 4
-	lanes, err := registry.NewExecutionLanes(laneCount, rf3HostLimitsForGroups(maxRF3ManifestGroups))
+	lanes, err := registry.NewExecutionLanes(4, rf3HostLimitsForGroups(maxRF3ManifestGroups))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,40 +36,19 @@ func TestBindRF3ClosedTimestampsCoversEveryLaneAndTheNativeServer(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if owners.ClosedTimestampEmissionBound() || owners.ClosedTimestampTracker() != nil {
-		t.Fatal("unbound lanes already emit")
+	bindRF3ReadClock(server)
+	if server.HLCClock() == nil || server.HLCClock().MaxOffset() != hlc.DefaultMaxOffset {
+		t.Fatalf("server clock = %p", server.HLCClock())
 	}
-	if err := bindRF3ClosedTimestamps(owners, server); err != nil {
-		t.Fatal(err)
-	}
-	tracker := owners.ClosedTimestampTracker()
-	if !owners.ClosedTimestampEmissionBound() || tracker == nil {
-		t.Fatalf("lanes after binding: emitting=%t tracker=%p", owners.ClosedTimestampEmissionBound(), tracker)
-	}
-	if server.ClosedTimestampTracker() != tracker || server.HLCClock() == nil {
-		t.Fatalf("server binding: tracker=%p (lanes %p) clock=%p", server.ClosedTimestampTracker(), tracker, server.HLCClock())
-	}
-	for seed := byte(1); seed <= 32; seed++ {
-		group := raftmember.GroupKey{ClusterID: [16]byte{seed}, ClusterIncarnation: [16]byte{seed, 1},
-			TopologyRecoveryEpoch: uint64(seed), ShardIncarnation: [16]byte{seed, 2}, GroupID: [16]byte{seed, 3}}
-		if lane, err := lanes.Lane(group); err != nil || lane < 0 || lane >= laneCount {
-			t.Fatalf("group %d routes to lane %d (%v) outside the bound fixed lanes", seed, lane, err)
-		}
-	}
-	// No native listener: the lanes are still bound.
-	if err := bindRF3ClosedTimestamps(owners, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := bindRF3ClosedTimestamps(nil, server); !errors.Is(err, errRF3Serving) {
-		t.Fatalf("nil owners err=%v", err)
-	}
+	// No native listener: nothing to bind.
+	bindRF3ReadClock(nil)
 }
 
-// TestServeRF3ConstructionBindsClosedTimestampsOnce pins the shipped wiring:
+// TestServeRF3ConstructionBindsReadClockOnce pins the shipped wiring:
 // the shared serve-rf3/serve-node construction calls the binding exactly once,
 // after the native server exists and before the embedded gateway is prepared,
 // and the embedded gateway mints cuts from that server's clock.
-func TestServeRF3ConstructionBindsClosedTimestampsOnce(t *testing.T) {
+func TestServeRF3ConstructionBindsReadClockOnce(t *testing.T) {
 	fileSet := token.NewFileSet()
 	paths, err := filepath.Glob("*.go")
 	if err != nil {
@@ -100,7 +72,7 @@ func TestServeRF3ConstructionBindsClosedTimestampsOnce(t *testing.T) {
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch node := node.(type) {
 			case *ast.CallExpr:
-				if ident, ok := node.Fun.(*ast.Ident); ok && ident.Name == "bindRF3ClosedTimestamps" {
+				if ident, ok := node.Fun.(*ast.Ident); ok && ident.Name == "bindRF3ReadClock" {
 					bindCalls++
 				}
 			case *ast.FuncDecl:
@@ -124,7 +96,7 @@ func TestServeRF3ConstructionBindsClosedTimestampsOnce(t *testing.T) {
 		})
 	}
 	if bindCalls != 1 || construction == nil {
-		t.Fatalf("bindRF3ClosedTimestamps calls=%d construction found=%t, want exactly one in the shared path", bindCalls, construction != nil)
+		t.Fatalf("bindRF3ReadClock calls=%d construction found=%t, want exactly one in the shared path", bindCalls, construction != nil)
 	}
 	position := map[string]token.Pos{}
 	ast.Inspect(construction, func(node ast.Node) bool {
@@ -144,12 +116,12 @@ func TestServeRF3ConstructionBindsClosedTimestampsOnce(t *testing.T) {
 		}
 		return true
 	})
-	server, bind, embedded := position["NewReplicatedServer"], position["bindRF3ClosedTimestamps"], position["prepareRF3EmbeddedGateway"]
+	server, bind, embedded := position["NewReplicatedServer"], position["bindRF3ReadClock"], position["prepareRF3EmbeddedGateway"]
 	if !server.IsValid() || !bind.IsValid() || !embedded.IsValid() || !(server < bind && bind < embedded) {
 		t.Fatalf("construction order server=%v bind=%v embedded=%v, want server < bind < embedded gateway", server, bind, embedded)
 	}
 	if !gatewayClock {
-		t.Fatal("embedded gateway does not mint ReadStale cuts from the server's closed-timestamp clock")
+		t.Fatal("embedded gateway does not mint ReadStale cuts from the server's read clock")
 	}
 }
 
