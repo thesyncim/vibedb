@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -506,6 +507,41 @@ func TestPostgreSQLWriteJournalRefusalDoesNotConsumeSequence(t *testing.T) {
 	}
 	if s.identity.RequestID == first.RequestID || s.identity.IssuerSequence != first.IssuerSequence {
 		t.Fatal("wrong refusal retry identity")
+	}
+}
+
+// postgresBudgetRefusalStub refuses every write as the durable SQL executor
+// does when it cannot reserve the request's execution memory before its
+// deadline: before the ledger Create, so nothing was admitted.
+type postgresBudgetRefusalStub struct{ postgresWriteServiceStub }
+
+func (s *postgresBudgetRefusalStub) ExecBatch(_ context.Context, _ serviceauthz.Authority, id durableExecBatchIdentity, q []gateway.Query) (durableExecBatchExecuteResult, error) {
+	s.writes++
+	s.identity, s.queries = id, q
+	return durableExecBatchExecuteResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
+		errors.Join(gateway.ErrDurableRequestBudget, gateway.ErrDurableSQLNotAdmitted))
+}
+
+// A write refused for execution memory is a definite refusal with SQLSTATE
+// 53200: the outbox drops it and keeps its sequence, and the client is not
+// told the outcome is unknown.
+func TestPostgreSQLWriteBudgetRefusalIsDefinite(t *testing.T) {
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 5
+	s := &postgresBudgetRefusalStub{}
+	w, err := openPostgresDurableWriter(filepath.Join(t.TempDir(), "writes"), authority, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	_, err = w.Write(t.Context(), authority, gateway.Query{SQL: "INSERT INTO docs VALUES ('a')"})
+	var diagnostic interface{ SQLState() string }
+	if !errors.As(err, &diagnostic) || diagnostic.SQLState() != nodemem.SQLStateOutOfMemory ||
+		errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		t.Fatalf("budget refusal: %v", err)
+	}
+	if s.writes != 1 || w.record.Sequence != 1 || w.record.Query != nil {
+		t.Fatalf("budget refusal kept the recipe: writes=%d record=%+v", s.writes, w.record)
 	}
 }
 

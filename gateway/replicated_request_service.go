@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -179,18 +180,30 @@ func (service *DurableRequestService) Execute(
 	ctx context.Context,
 	request DurableRequest,
 ) (DurableRequestOutcome, error) {
-	begin, err := service.Begin(ctx, request)
+	if service == nil || ctx == nil {
+		return DurableRequestOutcome{}, ErrDurableRequest
+	}
+	// Execution memory is reserved before Create: a request admitted and then
+	// left waiting for memory past its deadline would be an unknown outcome.
+	grant, err := acquireDurableRequestStreamBytes(ctx, durableRequestProgramDemand(request.Program))
 	if err != nil {
 		return DurableRequestOutcome{}, err
 	}
+	begin, err := service.Begin(ctx, request)
+	if err != nil {
+		grant.Release()
+		return DurableRequestOutcome{}, err
+	}
 	if !begin.ProgramMatches {
+		grant.Release()
 		outcome, found, replayErr := service.Replay(ctx, request.Key)
 		if !found && replayErr == nil {
 			replayErr = ErrDurableRequestConflict
 		}
 		return outcome, replayErr
 	}
-	return service.ExecuteBegun(ctx, request, begin)
+	defer grant.Release()
+	return service.executeBegun(ctx, request, begin, true)
 }
 
 // Begin performs the sole issuer-sequence linearization and Create admission.
@@ -242,6 +255,17 @@ func (service *DurableRequestService) ExecuteBegun(
 	ctx context.Context,
 	request DurableRequest,
 	begin DurableRequestBeginResult,
+) (DurableRequestOutcome, error) {
+	return service.executeBegun(ctx, request, begin, false)
+}
+
+// executeBegun drives a begun request. reserved is set when the caller
+// already holds the request's execution memory, taken before its Create.
+func (service *DurableRequestService) executeBegun(
+	ctx context.Context,
+	request DurableRequest,
+	begin DurableRequestBeginResult,
+	reserved bool,
 ) (_ DurableRequestOutcome, err error) {
 	if service == nil || ctx == nil || begin.Applied == 0 ||
 		begin.PlanningLeaseExpiryIndex == 0 ||
@@ -259,14 +283,16 @@ func (service *DurableRequestService) ExecuteBegun(
 			service.stalls.observe(err)
 		}
 	}()
-	release, err := acquireDurableRequestStream(ctx)
-	if err != nil {
-		return DurableRequestOutcome{}, err
-	}
-	defer release()
 	measurement, err := measureDurableRequestPlan(request.Key, request.Program)
 	if err != nil {
 		return DurableRequestOutcome{}, err
+	}
+	if !reserved {
+		grant, grantErr := acquireDurableRequestStreamBytes(ctx, durableRequestProgramDemand(request.Program))
+		if grantErr != nil {
+			return DurableRequestOutcome{}, errors.Join(grantErr, ErrDurableRequestUnavailable)
+		}
+		defer grant.Release()
 	}
 	home, err := service.home(request.Key)
 	if err != nil || home.Identity != begin.Home.Identity || home.Point != begin.Home.Point ||
@@ -323,6 +349,13 @@ func (service *DurableRequestService) Replay(
 	if head.Phase == requestledger.PhasePlanning || head.Phase == requestledger.PhaseExpired {
 		return DurableRequestOutcome{}, true, ErrDurableRequestUnresolved
 	}
+	// Recovery drives the request with the execution memory its sealed head
+	// declares, from the same budget as a first execution.
+	grant, err := acquireDurableRequestStreamBytes(ctx, durableRequestStreamDemand(head.MaxActivePayloadBytes))
+	if err != nil {
+		return DurableRequestOutcome{}, true, errors.Join(err, ErrDurableRequestUnavailable)
+	}
+	defer grant.Release()
 	outcome, err := service.drive(ctx, home, key, head, applied)
 	return outcome, true, err
 }
@@ -632,6 +665,19 @@ func (service *DurableRequestService) drive(
 	var waits int
 	for {
 		outcome, err := service.driveOnce(ctx, home, key, head, applied)
+		if err != nil && durableRequestTransient(err) && service.canWaitOut(ctx) {
+			// A group without a reachable leader, or a proposal whose outcome
+			// this call could not learn, stops this drive but not the
+			// request: every step is a CAS from the replicated head, so the
+			// drive resumes from a fresh head read once a leader answers,
+			// within the caller's deadline, exactly as recovery would.
+			next, nextApplied, ackOutcome, done, waitErr := service.awaitHead(ctx, home, key, head, applied, waits, err)
+			if done {
+				return ackOutcome, waitErr
+			}
+			head, applied, waits = next, nextApplied, waits+1
+			continue
+		}
 		var advanced *durableRequestAdvancedError
 		// An identity conflict and every classified stall re-read the head;
 		// only proven revision progress continues the drive.
@@ -681,6 +727,63 @@ func (service *DurableRequestService) drive(
 		}
 		waits++
 		applied = max(applied, nextApplied)
+	}
+}
+
+// durableRequestTransient reports an error after which the request can be
+// driven again from its replicated head: no leader was reachable, or a
+// proposal's outcome is unknown to this call. A refusal, a conflict and a
+// stall are not transient.
+func durableRequestTransient(err error) bool {
+	return (errors.Is(err, ErrReplicatedLeader) || errors.Is(err, raftservice.ErrOutcomeUnknown)) &&
+		!durableRequestStalled(err) && !errors.Is(err, ErrDurableRequestAcknowledged)
+}
+
+// canWaitOut reports whether this drive may wait for an unavailable group: a
+// client call with a deadline. A recovery attempt reports and moves on, and a
+// context that can never end cannot bound the wait.
+func (service *DurableRequestService) canWaitOut(ctx context.Context) bool {
+	_, bounded := ctx.Deadline()
+	return bounded && !durableRequestRecoveryAttempt(ctx)
+}
+
+// awaitHead pauses, then re-reads the request head until it reads or ctx
+// ends, starting from cause, the transient error that stopped the drive. done
+// is set with the outcome to return: an acknowledged request's outcome, or an
+// unresolved error when ctx ended, the read failed for another reason, or the
+// head no longer names this request.
+func (service *DurableRequestService) awaitHead(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key DurableRequestLedgerKey,
+	head requestledger.HeadRecord,
+	applied uint64,
+	waits int,
+	cause error,
+) (requestledger.HeadRecord, uint64, DurableRequestOutcome, bool, error) {
+	for {
+		if waitErr := durableRequestFollowPause(ctx, waits); waitErr != nil {
+			return head, applied, DurableRequestOutcome{}, true, errors.Join(cause, waitErr, ErrDurableRequestUnresolved)
+		}
+		waits++
+		next, ack, nextApplied, readErr := service.openHead(ctx, home, key.RequestKey, applied)
+		if readErr != nil {
+			if durableRequestTransient(readErr) {
+				cause = readErr
+				continue
+			}
+			return head, applied, DurableRequestOutcome{}, true, errors.Join(cause, readErr, ErrDurableRequestUnresolved)
+		}
+		if ack.Revision != 0 {
+			outcome, ackErr := durableRequestAckOutcome(ack)
+			return head, applied, outcome, true, ackErr
+		}
+		if next.Key != head.Key || next.KeyDigest != head.KeyDigest ||
+			next.RequestDigest != head.RequestDigest || next.PlanRoot != head.PlanRoot ||
+			next.Revision < head.Revision {
+			return head, applied, DurableRequestOutcome{}, true, errors.Join(cause, ErrDurableRequestUnresolved)
+		}
+		return next, max(applied, nextApplied), DurableRequestOutcome{}, false, nil
 	}
 }
 
