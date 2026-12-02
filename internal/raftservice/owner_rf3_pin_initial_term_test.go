@@ -105,6 +105,7 @@ func TestDurableSQLRF3InitialLeaseFirstRenewalReachesFullTerm(t *testing.T) {
 	fixture.openLane(t, ctx, key)
 	client := fixture.gateway.client
 	client.countedPinOperations()
+	client.countedRoundTrips()
 	client.mu.Lock()
 	client.pinCommands = nil
 	client.mu.Unlock()
@@ -114,12 +115,27 @@ func TestDurableSQLRF3InitialLeaseFirstRenewalReachesFullTerm(t *testing.T) {
 		t.Fatalf("write with a short-lived initial lease=%+v err=%v", result, err)
 	}
 	pins := client.countedPinOperations()
+	counted := client.countedRoundTrips()
 	client.mu.Lock()
 	commands := append([]executionpin.Command(nil), client.pinCommands...)
 	client.mu.Unlock()
 	if pins[executionpin.OperationAcquire] != 0 || pins[executionpin.OperationRecover] != 0 ||
 		pins[executionpin.OperationRenew] == 0 || len(commands) == 0 {
 		t.Fatalf("pin-session operations %v, want renewals of the Create's lease only", pins)
+	}
+	// The renewals cost what the round-trip count test charges for them.
+	renewals := pins[executionpin.OperationRenew]
+	total := 0
+	for operation, count := range counted {
+		if operation != int(shardservice.ReplicatedProbe) {
+			total += count
+		}
+	}
+	if !durableSQLRenewalRoundTripsWithin(total, renewals) ||
+		counted[shardservice.ReplicatedPropose] != durableSQLTwoGroupWriteProposals+renewals+durableSQLPinSessionProposals {
+		t.Fatalf("write with %d renewals made %d round trips (%d proposals), want %d plus the renewals' cost (%d)",
+			renewals, total, counted[shardservice.ReplicatedPropose], durableSQLTwoGroupWriteRoundTrips,
+			durableSQLTwoGroupWriteProposals+renewals+durableSQLPinSessionProposals)
 	}
 	first := commands[0]
 	term := first.NextLeaseExpiry - first.ExpectedLeaseExpiry

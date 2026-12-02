@@ -26,9 +26,13 @@ import (
 // renewed 20 s lease once 10 s or less remains, and each renewal
 // costs a pin read and the Renew proposal, whose proof carries the renewed
 // lease. The first renewal also opens the request's pin session, which the
-// terminal then retires and releases. A write in this in-process harness
-// takes about a second, so it rarely renews; the counts below exclude those
-// renewal round trips, and the test checks each renewal's cost.
+// terminal then retires and releases. A renewal the driver lands while a
+// wave is in flight advances the lease that wave carries, so the wave's next
+// side-effect fence finds the revision moved and re-reads the pin once: a
+// renewal costs two or three round trips. A write in this in-process harness
+// usually finishes within the 2.5 s before its first renewal; the counts
+// below exclude renewal round trips, and the test checks each renewal's
+// cost.
 const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
 	// lifecycle CASes (the execution-pin acquisition and release among
@@ -46,6 +50,19 @@ const (
 	// renewal opens and its terminal retires and releases.
 	durableSQLPinSessionProposals = 3
 )
+
+// durableSQLRenewalRoundTripsWithin reports whether total, the round trips of
+// a write that renewed its pin renewals times, is the fault-free count plus
+// each renewal's read and Renew, the pin session its first renewal opens, and
+// at most one fence re-read per renewal by a wave that carried the
+// pre-renewal lease.
+func durableSQLRenewalRoundTripsWithin(total, renewals int) bool {
+	base := durableSQLTwoGroupWriteRoundTrips
+	if renewals != 0 {
+		base += renewals*durableSQLPinRenewalRoundTrips + durableSQLPinSessionProposals
+	}
+	return total >= base && total <= base+renewals
+}
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of
 // a fault-free coordinated autocommit write of two rows in two groups on real
@@ -117,9 +134,9 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 			t.Errorf("round %d: a two-group write made %d proposals besides %d renewals, want %d",
 				round, proposals, renewals, durableSQLTwoGroupWriteProposals)
 		}
-		if total -= renewals*durableSQLPinRenewalRoundTrips + session; total != durableSQLTwoGroupWriteRoundTrips {
-			t.Errorf("round %d: a two-group write made %d round trips besides %d renewals, want %d",
-				round, total, renewals, durableSQLTwoGroupWriteRoundTrips)
+		if !durableSQLRenewalRoundTripsWithin(total, renewals) {
+			t.Errorf("round %d: a two-group write with %d renewals made %d round trips, want %d plus the renewals' cost",
+				round, renewals, total, durableSQLTwoGroupWriteRoundTrips)
 		}
 	}
 }
