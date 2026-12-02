@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -55,13 +56,16 @@ const (
 //     admitted sequence ended in a terminal, and the number admitted lies
 //     between the successes and the COMMITs that may have been admitted.
 //
-// Faults isolate one voter at a time while the COMMITs run.
+// A fault isolates one voter from its peers while the COMMITs run (the
+// gateway still reaches it): either a voter that leads no group, repeatedly,
+// or the leader of both groups, once.
 func TestInteractiveCommitRF3ConcurrentLoad(t *testing.T) {
 	if testing.Short() {
 		t.Skip("RF3 concurrent COMMIT load")
 	}
-	// By default one fault-free and one faulted configuration run once; the
-	// environment variable runs all six that many times each.
+	// By default each fault runs once with eight lanes, and the fault-free
+	// run uses two; the environment variable runs all nine configurations that
+	// many times each.
 	iterations, full := 1, false
 	if raw := os.Getenv(interactiveLoadIterationsEnvironment); raw != "" {
 		parsed, err := strconv.Atoi(raw)
@@ -71,18 +75,62 @@ func TestInteractiveCommitRF3ConcurrentLoad(t *testing.T) {
 		iterations, full = parsed, true
 	}
 	for _, lanes := range []int{1, 2, 8} {
-		for _, faults := range []bool{false, true} {
-			if !full && !(lanes == 2 && !faults || lanes == 8 && faults) {
+		for _, fault := range []interactiveLoadFault{
+			interactiveLoadNoFault, interactiveLoadFollowerIsolated, interactiveLoadLeaderIsolated,
+		} {
+			if !full && !(lanes == 2 && fault == interactiveLoadNoFault ||
+				lanes == 8 && fault != interactiveLoadNoFault) {
 				continue
 			}
-			t.Run(fmt.Sprintf("lanes=%d/faults=%t", lanes, faults), func(t *testing.T) {
+			t.Run(fmt.Sprintf("lanes=%d/fault=%s", lanes, fault), func(t *testing.T) {
 				for iteration := range iterations {
 					t.Run(strconv.Itoa(iteration), func(t *testing.T) {
-						runInteractiveCommitRF3Load(t, lanes, faults)
+						runInteractiveCommitRF3Load(t, lanes, fault)
 					})
 				}
 			})
 		}
+	}
+}
+
+type interactiveLoadFault uint8
+
+const (
+	interactiveLoadNoFault interactiveLoadFault = iota
+	// interactiveLoadFollowerIsolated isolates a voter that leads neither
+	// group for 1.5s in every 2.5s while the COMMITs run.
+	interactiveLoadFollowerIsolated
+	// interactiveLoadLeaderIsolated isolates the voter leading both groups
+	// once, for interactiveLoadLeaderIsolation, as the COMMITs start.
+	interactiveLoadLeaderIsolated
+)
+
+// interactiveLoadCommitDeadline is each COMMIT's deadline.
+const interactiveLoadCommitDeadline = 30 * time.Second
+
+// interactiveLoadLeaderIsolation is how long the leader stays isolated: longer
+// than an election, shorter than a COMMIT's deadline.
+const interactiveLoadLeaderIsolation = 3 * time.Second
+
+// interactiveLoadCommitFloor is the number of COMMITs of one iteration that
+// must succeed under fault.
+func interactiveLoadCommitFloor(fault interactiveLoadFault) int {
+	switch fault {
+	case interactiveLoadLeaderIsolated:
+		return interactiveLoadCommits
+	default:
+		return interactiveLoadCommits
+	}
+}
+
+func (fault interactiveLoadFault) String() string {
+	switch fault {
+	case interactiveLoadFollowerIsolated:
+		return "follower"
+	case interactiveLoadLeaderIsolated:
+		return "leader"
+	default:
+		return "none"
 	}
 }
 
@@ -107,7 +155,7 @@ func interactiveLoadID(index int) string { return fmt.Sprintf("mix-%d", index*13
 // interactiveLoadKey is the primary-key encoding of id in the fixture tables.
 func interactiveLoadKey(id string) string { return "@" + id + "\x00\x00" }
 
-func runInteractiveCommitRF3Load(t *testing.T, lanes int, faults bool) {
+func runInteractiveCommitRF3Load(t *testing.T, lanes int, fault interactiveLoadFault) {
 	ctx, a, b, cluster := newInteractiveRF3Pair(t)
 	quiesce, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Minute)
 	defer cancel()
@@ -137,20 +185,32 @@ func runInteractiveCommitRF3Load(t *testing.T, lanes int, faults bool) {
 	// them, so every fault lands on the commit path.
 	stopFaults, startCommits := make(chan struct{}), make(chan struct{})
 	var faultsDone, statementsDone sync.WaitGroup
-	if faults {
+	// isolated and healed bound the leader's isolation; they are read after
+	// faultsDone.
+	var isolated, healed time.Time
+	var leaders [2]int
+	for group := range leaders {
+		leaders[group] = waitRF3Leader(t, ctx, cluster.owners[:], nil, cluster.groups[group].key)
+	}
+	if leaders[0] != leaders[1] {
+		t.Fatalf("groups are led by members %d and %d; the faults assume one leader", leaders[0], leaders[1])
+	}
+	switch fault {
+	case interactiveLoadFollowerIsolated:
+		follower := (leaders[0] + 1) % multiGroupRF3Voters
 		faultsDone.Add(1)
 		go func() {
 			defer faultsDone.Done()
 			<-startCommits
-			for member := 1; ; member = (member + 1) % multiGroupRF3Voters {
-				cluster.network.isolate(member)
+			for {
+				cluster.network.isolate(follower)
 				select {
 				case <-stopFaults:
-					cluster.network.heal(member)
+					cluster.network.heal(follower)
 					return
 				case <-time.After(1500 * time.Millisecond):
 				}
-				cluster.network.heal(member)
+				cluster.network.heal(follower)
 				select {
 				case <-stopFaults:
 					return
@@ -158,10 +218,25 @@ func runInteractiveCommitRF3Load(t *testing.T, lanes int, faults bool) {
 				}
 			}
 		}()
+	case interactiveLoadLeaderIsolated:
+		faultsDone.Add(1)
+		go func() {
+			defer faultsDone.Done()
+			<-startCommits
+			isolated = time.Now()
+			cluster.network.isolate(leaders[0])
+			select {
+			case <-stopFaults:
+			case <-time.After(interactiveLoadLeaderIsolation):
+			}
+			cluster.network.heal(leaders[0])
+			healed = time.Now()
+		}()
 	}
 
 	outcomes := make([]interactiveLoadOutcome, interactiveLoadCommits)
 	errs := make([]error, interactiveLoadCommits)
+	started, finished := make([]time.Time, interactiveLoadCommits), make([]time.Time, interactiveLoadCommits)
 	var commits sync.WaitGroup
 	for index := range interactiveLoadCommits {
 		commits.Add(1)
@@ -186,9 +261,11 @@ func runInteractiveCommitRF3Load(t *testing.T, lanes int, faults bool) {
 			}
 			statementsDone.Done()
 			<-startCommits
-			commitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			commitCtx, cancel := context.WithTimeout(ctx, interactiveLoadCommitDeadline)
 			defer cancel()
+			started[index] = time.Now()
 			err = dtx.Commit(commitCtx)
+			finished[index] = time.Now()
 			errs[index] = err
 			switch {
 			case err == nil:
@@ -213,11 +290,35 @@ func runInteractiveCommitRF3Load(t *testing.T, lanes int, faults bool) {
 			t.Logf("%s: outcome %d: %.160v", interactiveLoadID(index), outcome, errs[index])
 		}
 	}
-	t.Logf("lanes=%d faults=%t: committed=%d unknown=%d failed=%d before-commit=%d",
-		lanes, faults, counts[interactiveLoadCommitted], counts[interactiveLoadUnknown],
+	t.Logf("lanes=%d fault=%s: committed=%d unknown=%d failed=%d before-commit=%d",
+		lanes, fault, counts[interactiveLoadCommitted], counts[interactiveLoadUnknown],
 		counts[interactiveLoadFailed], counts[interactiveLoadNotAttempted])
-	if counts[interactiveLoadCommitted] == 0 && !faults {
-		t.Fatal("no COMMIT succeeded: the iteration checks nothing")
+	latencies := make([]time.Duration, 0, interactiveLoadCommits)
+	for index := range started {
+		if !started[index].IsZero() {
+			latencies = append(latencies, finished[index].Sub(started[index]))
+		}
+	}
+	slices.Sort(latencies)
+	if len(latencies) != 0 {
+		t.Logf("COMMIT latency min=%v p50=%v max=%v", latencies[0], latencies[len(latencies)/2], latencies[len(latencies)-1])
+	}
+	if fault == interactiveLoadLeaderIsolated {
+		t.Logf("leader isolated for %v", healed.Sub(isolated))
+		for index, outcome := range outcomes {
+			// An unknown outcome is allowed only for a COMMIT that was in
+			// flight while the leader was isolated.
+			if outcome == interactiveLoadUnknown && (started[index].After(healed) || finished[index].Before(isolated)) {
+				t.Errorf("COMMIT %d is unknown but ran outside the isolation (%v..%v, isolated %v..%v)",
+					index, started[index], finished[index], isolated, healed)
+			}
+		}
+	} else if counts[interactiveLoadUnknown] != 0 {
+		t.Errorf("lanes=%d fault=%s: %d unknown outcomes", lanes, fault, counts[interactiveLoadUnknown])
+	}
+	if counts[interactiveLoadCommitted] < interactiveLoadCommitFloor(fault) {
+		t.Errorf("lanes=%d fault=%s: %d of %d COMMITs succeeded, floor %d",
+			lanes, fault, counts[interactiveLoadCommitted], interactiveLoadCommits, interactiveLoadCommitFloor(fault))
 	}
 
 	interactiveLoadQuiesce(t, quiesce, b)
