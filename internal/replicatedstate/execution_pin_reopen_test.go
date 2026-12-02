@@ -18,7 +18,7 @@ func acquireActivePinForReopen(t *testing.T, machine *Machine, binding Binding, 
 	command := executionPinCommand(binding, client, 2, sequence, executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: pinBinding, PinID: pin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
-		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseSpan: 97,
+		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseExpiry: 97,
 	})
 	if _, err = machine.ApplyNormal(normalMeta(sequence+1), command); err != nil {
 		t.Fatal(err)

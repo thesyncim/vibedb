@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
@@ -1321,7 +1322,9 @@ func planRequestLedgerReleaseSchemaPin(
 	if err != nil {
 		return plan, err
 	}
-	transition := executionpin.Apply(pin, true, nested, applied, authority, executionpin.Digest(sha256.Sum256(intent.Command)))
+	// Release never consults the lease clock: it matches the exact current
+	// lease certificate, live or expired.
+	transition := executionpin.Apply(pin, true, nested, applied, hlc.Timestamp{}, authority, executionpin.Digest(sha256.Sum256(intent.Command)))
 	if transition.Reason != executionpin.ReasonApplied || !transition.Mutated || transition.Record.Status != executionpin.StatusReleased {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}

@@ -20,7 +20,7 @@ func TestExecutionPinLookupUsesBoundedCallerStorage(t *testing.T) {
 	command := executionPinCommand(fixture.binding, client, 2, 2, executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
-		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseSpan: 97,
+		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseExpiry: 97,
 	})
 	// The grammar bound is checked before any durable state lookup, even when
 	// the buffer could fit a shorter identity's particular result by accident.

@@ -63,8 +63,8 @@ func TestDurableRequestBuiltProgramCompletesExactTerminalContract(t *testing.T) 
 			}
 			acquire := executionpin.Command{Operation: executionpin.OperationAcquire, Binding: binding, PinID: pinID,
 				AuthorityNode: executionpin.ID{4}, AuthorityGeneration: 5,
-				NextController: executionpin.ID{6}, NextControllerEpoch: 7, NextLeaseSpan: 1000}
-			acquired := executionpin.Apply(executionpin.Record{}, false, acquire, 10, executionpin.Digest{11}, executionpin.Digest{12})
+				NextController: executionpin.ID{6}, NextControllerEpoch: 7, NextLeaseExpiry: 1000}
+			acquired := executionpin.Apply(executionpin.Record{}, false, acquire, 10, testPinClock(10), executionpin.Digest{11}, executionpin.Digest{12})
 			certificate, ok := acquired.Record.AcquireCertificate()
 			if acquired.Reason != executionpin.ReasonApplied || !ok {
 				t.Fatal("actual pin acquire failed")
@@ -79,9 +79,9 @@ func TestDurableRequestBuiltProgramCompletesExactTerminalContract(t *testing.T) 
 			}
 			release := acquire
 			release.Operation = executionpin.OperationRelease
-			release.NextController, release.NextControllerEpoch, release.NextLeaseSpan = executionpin.ID{}, 0, 0
+			release.NextController, release.NextControllerEpoch, release.NextLeaseExpiry = executionpin.ID{}, 0, 0
 			release.ExpectedController, release.ExpectedControllerEpoch = lease.Controller, lease.ControllerEpoch
-			release.ExpectedLeaseAppliedThrough, release.ExpectedLeaseRevision = lease.LeaseAppliedThrough, lease.Revision
+			release.ExpectedLeaseExpiry, release.ExpectedLeaseRevision = lease.LeaseExpiry, lease.Revision
 			release.AcquireCertificateDigest = lease.AcquireCertificateDigest
 			authority, err := NewDurableRequestTerminalAuthority(execution, DurableRequestAckDerivationKey{1},
 				appendDurableDistributedState(nil, durableDistributedState{branch: durableDistributedCommitted}),

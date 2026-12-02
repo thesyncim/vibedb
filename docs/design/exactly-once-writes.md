@@ -70,9 +70,21 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   split's seal and a move's ownership step wait while the group holds an open
   transaction (`source_transactions_active`). Route-pin rows in the ledger
   make every step resumable.
-- **Execution pins:** Logical leases measured in catalog applied indexes (no
-  wall-clock dependency); takeover requires catalog progress strictly past the
-  prior lease fence. A pin's binding carries its request's full 89-byte
+- **Execution pins:** A lease is a controller epoch and an expiry on the
+  ledger-home group's replicated commit clock
+  ([commit clock](reads-and-time.md#entry-timestamps-and-the-commit-clock)).
+  Unrelated writes never end it. The holder asks for a 5 s term and renews,
+  keeping its epoch, before a side effect once half the term or less remains,
+  so a request that finishes within 2.5 s proposes no renewal. A different
+  controller takes over only with a Recover that applies once the commit
+  clock has reached the expiry; the Recover bumps the epoch, and every
+  pin-guarded command carries the epoch and is refused on a mismatch. The
+  proposer names the expiry in the command, so every proof stays a function
+  of the command; apply admits it only strictly after the applying entry's
+  commit clock and at most 60 s past it. A local clock only picks the
+  requested expiry and decides when a takeover on a quiet group, whose commit
+  clock advances only when an entry applies, is worth proposing; it never
+  decides liveness. A pin's binding carries its request's full 89-byte
   canonical `RequestKey` (replication admission rejects a key that does not
   decode), so an active pin is enough to rebuild the ledger key and read the
   request's head. The ledger-home group keeps an index of active pins; a
@@ -163,8 +175,9 @@ driver that pages every ledger range's open-request index, one bounded page
 per range per pass, and acts on a request only when two consecutive reads of
 the same page show its head revision and next step unchanged and, if it holds
 an active execution pin, the pin's controller epoch and lease revision
-unchanged with the lease fence behind the ledger's applied index
-(`durableRequestPinRecoverableAtNextApply`, the takeover predicate). The
+unchanged with the lease expired on the pin read's commit clock, or by the
+gateway's clock hint on a quiet group (`durableRequestPinRecoverable`, the
+takeover predicate; the Recover's apply decides on the replicated clock). The
 observation map is bounded by the page and is not authority; losing it
 delays one pass.
 

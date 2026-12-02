@@ -719,7 +719,10 @@ type ExecutionPinReadResult struct {
 	Applied uint64
 	Found   bool
 	Record  executionpin.Record
-	State   ServingState
+	// CommitClock is the group's replicated commit clock at the read cut;
+	// executionpin.ValidateSideEffectFence measures lease expiry on it.
+	CommitClock hlc.Timestamp
+	State       ServingState
 }
 
 type ExecutionPinReadLease interface {
@@ -4824,8 +4827,8 @@ func (owner *Owner) ReadRequestLedger(
 }
 
 // ReadExecutionPin serves one exact hidden pin row after a leader-only quorum
-// ReadIndex barrier. The returned applied position is the logical clock used
-// by executionpin.ValidateSideEffectFence.
+// ReadIndex barrier. The returned applied position and commit clock are the
+// cut executionpin.ValidateSideEffectFence checks the lease against.
 func (owner *Owner) ReadExecutionPin(
 	ctx context.Context,
 	request ExecutionPinReadRequest,
@@ -4873,7 +4876,8 @@ func (owner *Owner) ReadExecutionPin(
 	}
 	releaseReservation = false
 	return ExecutionPinReadResult{
-		Applied: value.Fence.Applied, Found: value.Found, Record: value.Record, State: reply.read.state,
+		Applied: value.Fence.Applied, Found: value.Found, Record: value.Record,
+		CommitClock: value.CommitClock, State: reply.read.state,
 	}, &pointReadLease{owner: owner, bytes: responseCharge}, nil
 }
 

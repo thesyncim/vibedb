@@ -12,6 +12,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -274,8 +275,11 @@ type ReplicatedExecutionPinReadResult struct {
 	Applied uint64
 	Found   bool
 	Record  executionpin.Record
-	State   shardservice.ReplicatedMemberState
-	Retries int
+	// CommitClock is the ledger-home group's replicated commit clock at the
+	// read cut; lease expiry is measured on it.
+	CommitClock hlc.Timestamp
+	State       shardservice.ReplicatedMemberState
+	Retries     int
 }
 
 // ReadExecutionPin performs one leader ReadIndex-fenced hidden-row lookup.
@@ -343,7 +347,7 @@ func (executor *ReplicatedExecutor) ReadExecutionPin(
 			executor.leaderHints.publish(route, endpoint, response.State)
 			return ReplicatedExecutionPinReadResult{
 				Applied: response.ReadApplied, Found: value.Found, Record: value.Record,
-				State: response.State, Retries: attempt,
+				CommitClock: value.CommitClock, State: response.State, Retries: attempt,
 			}, nil
 		case shardservice.ReplicatedNotLeader:
 			executor.leaderHints.invalidate(route, endpoint, state)
@@ -620,8 +624,9 @@ func (executor *ReplicatedExecutor) ScanOpenRequests(
 }
 
 // ValidateExecutionPinFence obtains a fresh leader ReadIndex cut and verifies
-// that lease remains the exact current controller certificate at that cut.
-// Callers invoke it immediately before each externally visible side effect.
+// that lease remains the exact current controller certificate at that cut and
+// is live on the cut's replicated commit clock. Callers invoke it immediately
+// before each externally visible side effect.
 func (executor *ReplicatedExecutor) ValidateExecutionPinFence(
 	ctx context.Context,
 	route ReplicatedRoute,
@@ -638,9 +643,9 @@ func (executor *ReplicatedExecutor) ValidateExecutionPinFence(
 		return ReplicatedExecutionPinReadResult{}, err
 	}
 	if !result.Found || executionpin.ValidateSideEffectFence(
-		lease, result.Record, result.Applied,
+		lease, result.Record, result.Applied, result.CommitClock,
 	) != nil {
-		if result.Found && executionPinLeaseAdvanced(lease, result.Record, result.Applied) {
+		if result.Found && executionPinLeaseAdvanced(lease, result.Record, result.Applied, result.CommitClock) {
 			return ReplicatedExecutionPinReadResult{}, &durableExecutionPinAdvancedError{}
 		}
 		return ReplicatedExecutionPinReadResult{}, ErrDurableRequestConflict
@@ -648,8 +653,10 @@ func (executor *ReplicatedExecutor) ValidateExecutionPinFence(
 	return result, nil
 }
 
-// This marker is emitted only for the same authenticated acquisition. It
-// permits a fresh admission check, never continuing with the stale lease.
+// This marker is emitted only for the same authenticated acquisition: its
+// lease was renewed or recovered, lapsed on the replicated clock, or is due
+// for renewal. It permits a fresh admission check, never continuing with the
+// stale lease.
 type durableExecutionPinAdvancedError struct{}
 
 func (*durableExecutionPinAdvancedError) Error() string {
@@ -657,13 +664,18 @@ func (*durableExecutionPinAdvancedError) Error() string {
 }
 func (*durableExecutionPinAdvancedError) Unwrap() error { return ErrDurableRequestConflict }
 
-func executionPinLeaseAdvanced(expected executionpin.LeaseCertificate, current executionpin.Record, applied uint64) bool {
+func executionPinLeaseAdvanced(
+	expected executionpin.LeaseCertificate,
+	current executionpin.Record,
+	applied uint64,
+	clock hlc.Timestamp,
+) bool {
 	actual, ok := current.LeaseCertificate()
 	return expected.Valid() && current.Valid() && ok && current.Status == executionpin.StatusActive &&
 		current.PrepareTerminalDigest == (executionpin.Digest{}) && actual.PinID == expected.PinID &&
 		actual.AcquireCertificateDigest == expected.AcquireCertificateDigest &&
 		applied >= actual.Applied && (actual.Revision > expected.Revision ||
-		actual == expected && applied > expected.LeaseAppliedThrough)
+		actual == expected && !executionpin.LeaseLive(clock, expected.LeaseExpiry))
 }
 
 // ReadRequestLedger performs one leader ReadIndex-fenced, full-key hidden

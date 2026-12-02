@@ -48,7 +48,7 @@ func TestBindingCarriesRequestKeyGoldenAndGeometry(t *testing.T) {
 		{"binding", sha256Bytes(encoded), "fe269f24a71eac82a61fb2ae0e8d6e037e1e6a4c6786a8221c309b56c1a86b87"},
 		{"binding_digest", bindingDigest[:], "84c4cca865b48aef30a0cba91f29bcc1b029926d3ac43392338e6beb6c723ba4"},
 		{"pin", pin[:], "57c715e026bd97178b85bf84b9107dd6df53d5d57c0fcdd7b29cc62f8f93bb4f"},
-		{"command", commandDigest[:], "7fa323b2335c2d987b803938ef3fba24d7d580062848ddf28a5d5da1abe44bbc"},
+		{"command", commandDigest[:], "f97b3182f99cf0fdac9686e4d592cb81ff1125b2b80114acad66ecfc1b1c5cd2"},
 	} {
 		if got := hex.EncodeToString(golden.got); got != golden.want {
 			t.Errorf("%s=%s want=%s", golden.name, got, golden.want)
@@ -56,7 +56,7 @@ func TestBindingCarriesRequestKeyGoldenAndGeometry(t *testing.T) {
 	}
 
 	// Truncation and semantic corruption of the record that carries the key.
-	record := Apply(Record{}, false, testAcquire(), 10, testDigest(30), testDigest(31)).Record
+	record := Apply(Record{}, false, testAcquire(), 10, testClock(10), testDigest(30), testDigest(31)).Record
 	raw, err := AppendRecord(nil, record)
 	if err != nil {
 		t.Fatal(err)

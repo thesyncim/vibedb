@@ -1454,7 +1454,9 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			wireState = replicatedWireState(result.State)
 			wireState = replicatedReadState(wireState, request.Fence, result.Applied)
 			value, encodeErr := AppendReplicatedExecutionPinReadValue(nil,
-				ReplicatedExecutionPinReadValue{Found: result.Found, Record: result.Record})
+				ReplicatedExecutionPinReadValue{
+					Found: result.Found, Record: result.Record, CommitClock: result.CommitClock,
+				})
 			response := &ReplicatedResponse{
 				Kind: ReplicatedExecutionPinReadResult, HasState: true, State: wireState,
 				ReadApplied: result.Applied, Value: value, readLease: readLease,

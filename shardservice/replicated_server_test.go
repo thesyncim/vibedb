@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -358,7 +359,7 @@ func TestReplicatedServerSuccessfulBatchReadUsesAcceptedFenceWithoutRefresh(t *t
 func TestReplicatedServerSuccessfulExecutionPinReadUsesAcceptedFenceWithoutRefresh(t *testing.T) {
 	state := testReplicatedServingState()
 	owner := &fakeReplicatedOwner{state: state,
-		executionPinResult: raftservice.ExecutionPinReadResult{Applied: 12}}
+		executionPinResult: raftservice.ExecutionPinReadResult{Applied: 12, CommitClock: hlc.Timestamp{WallTime: 12}}}
 	request := &ReplicatedRequest{
 		Operation: ReplicatedExecutionPinRead, Fence: replicatedWireState(state).Fence,
 		Authority:  serviceauthz.Authority{Node: rafttransport.NodeID{1}, Generation: 1},

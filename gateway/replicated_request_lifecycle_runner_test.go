@@ -417,7 +417,7 @@ func lifecycleRunnerFixture(t testing.TB) (
 	lease := executionpin.LeaseCertificate{
 		PinID: executionpin.PinID{1}, AcquireCertificateDigest: executionpin.Digest{2},
 		AuthorityDigest: executionpin.Digest{3}, Controller: executionpin.ID{4},
-		ControllerEpoch: 1, LeaseAppliedThrough: 100, Revision: 1, Applied: 10,
+		ControllerEpoch: 1, LeaseExpiry: testPinLeaseExpiry, Revision: 1, Applied: 10,
 	}
 	return DurableRequestWave{
 		Home: DurableRequestLedgerHome{

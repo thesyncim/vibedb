@@ -441,7 +441,7 @@ func (m *Machine) applyNormalBatch(
 				}
 			} else {
 				plan, deferredErr = m.planBundleCommand(
-					command, meta.Index, working,
+					command, meta.Index, entryCommitClock(working.CommitClock, meta), working,
 					pointSnapshot{overlay: &batch.system},
 					planningSnapshots,
 					&batch.plan,

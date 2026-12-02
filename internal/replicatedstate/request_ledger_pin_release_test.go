@@ -27,7 +27,7 @@ func seedPreparedPinLedger(t *testing.T, f machineFixture) (requestledger.HeadRe
 	pinID, _ := executionpin.DerivePinID(binding)
 	acquire := executionpin.Command{Operation: executionpin.OperationAcquire, Binding: binding, PinID: pinID,
 		AuthorityNode: executionpin.ID(id128(0xd0)), AuthorityGeneration: 7,
-		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseSpan: 1}
+		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseExpiry: 1}
 	if _, err := f.machine.ApplyNormal(normalMeta(3), executionPinCommand(f.binding, id128(0xd0), 2, 2, acquire)); err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			release := executionpin.Command{Operation: executionpin.OperationRelease, Binding: pin.Binding, PinID: pin.PinID,
 				AuthorityNode: executionpin.ID(id128(0xd0)), AuthorityGeneration: 7,
 				ExpectedController: pin.Controller, ExpectedControllerEpoch: pin.ControllerEpoch,
-				ExpectedLeaseAppliedThrough: pin.LeaseAppliedThrough, ExpectedLeaseRevision: pin.LeaseRevision,
+				ExpectedLeaseExpiry: pin.LeaseExpiry, ExpectedLeaseRevision: pin.LeaseRevision,
 				PrepareTerminalDigest: executionpin.Digest(prepared.PreparedDigest), AcquireCertificateDigest: acquireDigest}
 			releaseBytes, err := executionpin.AppendCommand(nil, release)
 			if err != nil {
@@ -109,7 +109,10 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			atomicReleaseBytes := encodeCommand(t, outer)
 			recover := release
 			recover.Operation, recover.PrepareTerminalDigest = executionpin.OperationRecover, executionpin.Digest{}
-			recover.NextController, recover.NextControllerEpoch, recover.NextLeaseSpan = executionpin.ID(id128(0xe1)), 2, 1
+			// The acquisition's expiry is wall 1 on the commit clock; both
+			// contenders apply at stamps past it, so the takeover is admitted
+			// and only the order decides which one wins.
+			recover.NextController, recover.NextControllerEpoch, recover.NextLeaseExpiry = executionpin.ID(id128(0xe1)), 2, 100
 			recoverBytes := executionPinCommand(f.binding, id128(0xd0), 2, 3, recover)
 			first, second := atomicReleaseBytes, recoverBytes
 			if recoverFirst {
@@ -126,7 +129,7 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 				t.Fatal("another gateway released a pin using the original gateway's authority", err)
 			}
 			for i, command := range [][]byte{first, second} {
-				if _, err = f.machine.ApplyNormal(normalMeta(uint64(6+i)), command); err != nil {
+				if _, err = f.machine.ApplyNormal(stampedMeta(uint64(6+i), absoluteStamp(int64(10+i), 0)), command); err != nil {
 					t.Fatal(err)
 				}
 			}

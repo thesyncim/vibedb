@@ -260,29 +260,35 @@ _Evidence:_ [E54](#evidence-54), [E55](#evidence-55), [E56](#evidence-56), [E57]
 **Primitive — Yes**
 
 RF3 order and reads use Raft term, index, applied index, and ReadOnlySafe. Transaction recovery
-advances bounded replicated pulses. Execution-pin leases and hot-shard cooldown use replicated
-progress fences instead of elapsed time.
+advances bounded replicated pulses. Hot-shard cooldown uses replicated progress fences instead
+of elapsed time. Execution-pin leases expire on the ledger-home group's replicated commit clock,
+which apply computes identically on every replica; no local clock decides a lease.
 
 _Evidence:_ [E64](#evidence-64), [E65](#evidence-65), [E66](#evidence-66)
 
 **Integrated — Yes**
 
 Static and RF3 transaction recovery require an ordered pulse sequence before abort. The durable
-request lifecycle binds one clockless controller epoch and applied-index lease to the complete
-program. Pressure evidence uses catalog generations and authority revisions.
+request lifecycle binds one controller epoch and a commit-clock lease to the complete program:
+unrelated writes never end the lease, the holder renews it at half its term, a takeover applies
+only once the commit clock reaches the expiry and bumps the epoch, and every pin-guarded command
+carries the epoch. Pressure evidence uses catalog generations and authority revisions.
 
 _Evidence:_ [E67](#evidence-67), [E68](#evidence-68), [E69](#evidence-69)
 
 **Development command — Yes**
 
 The RF3 command path uses quorum order, applied-index reads, vector cuts, logical recovery
-pulses, and the checked-in durable request service's applied-index execution pins. Local time
+pulses, and the checked-in durable request service's commit-clock execution pins. Local time
 controls only TLS validity, network/context deadlines, retry scheduling, catalog-session
 deadline construction, the separate static read-fence lane, the opt-in controller lease (a
 standby takes over once its wall clock passes the holder's recorded wall-clock expiry), and the
 Hybrid Logical Clock behind Raft entry stamps, interactive-transaction commit timestamps, closed
 timestamps, and ReadStale cuts. Each group folds its entry stamps into a replicated commit clock
-that strictly increases per applied entry; nothing reads at that timestamp yet.
+that strictly increases per applied entry; execution-pin lease expiry is measured on it, and no
+data read uses it yet. A gateway's local clock picks a requested pin expiry and decides when
+proposing a takeover of a quiet group's pin is worth a round trip; apply decides both on the
+commit clock.
 
 _Evidence:_ [E70](#evidence-70), [E50](#evidence-50), [E71](#evidence-71), [E72](#evidence-72), [E73](#evidence-73), [E74](#evidence-74)
 

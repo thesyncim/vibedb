@@ -324,6 +324,10 @@ type durableRequestRecoveryRange struct {
 // network call. Snapshot is safe concurrently with both.
 type DurableRequestRecovery struct {
 	options DurableRequestRecoveryOptions
+	// now is the local wall clock in nanoseconds, a liveness hint only: on
+	// an idle group whose replicated clock has not reached a pin's expiry it
+	// decides when an attempt is worth proposing. Apply judges the takeover.
+	now func() int64
 
 	mu     sync.Mutex
 	ranges map[replication.Digest]*durableRequestRecoveryRange
@@ -361,8 +365,8 @@ func NewDurableRequestRecovery(options DurableRequestRecoveryOptions) (*DurableR
 		options.Logf = func(string, ...any) {}
 	}
 	return &DurableRequestRecovery{
-		options: options,
-		ranges:  make(map[replication.Digest]*durableRequestRecoveryRange),
+		options: options, now: durableRequestPinWallNow,
+		ranges: make(map[replication.Digest]*durableRequestRecoveryRange),
 	}, nil
 }
 
@@ -678,7 +682,7 @@ func (recovery *DurableRequestRecovery) observePin(
 	return durableRequestRecoveryPin{
 		known: true, active: true,
 		controllerEpoch: read.Record.ControllerEpoch, leaseRevision: read.Record.LeaseRevision,
-		recoverable: durableRequestPinRecoverableAtNextApply(read.Record, read.Applied),
+		recoverable: durableRequestPinRecoverable(read.Record, read.CommitClock, recovery.now()),
 	}
 }
 

@@ -137,6 +137,9 @@ func newTestDurableRequestRecovery(
 	if err != nil {
 		t.Fatal(err)
 	}
+	// No local clock hint: pin liveness follows the fixture's replicated
+	// clock alone.
+	recovery.now = func() int64 { return 0 }
 	return recovery
 }
 
@@ -618,7 +621,9 @@ func (pins *recoveryPinReader) ReadExecutionPin(context.Context, ReplicatedRoute
 	pins.mu.Lock()
 	defer pins.mu.Unlock()
 	pins.reads++
-	return ReplicatedExecutionPinReadResult{Applied: pins.apply, Found: pins.found, Record: pins.record}, nil
+	return ReplicatedExecutionPinReadResult{
+		Applied: pins.apply, Found: pins.found, Record: pins.record, CommitClock: testPinClock(pins.apply),
+	}, nil
 }
 
 func (pins *recoveryPinReader) set(update func(*recoveryPinReader)) {
@@ -657,14 +662,14 @@ func TestDurableRequestRecoveryWaitsForTheExecutionPinFence(t *testing.T) {
 		PinID: acquire.PinID, Binding: acquire.Binding, AcquireAuthorityDigest: acquire.AuthorityDigest,
 		CurrentAuthorityDigest: lease.AuthorityDigest, AcquireApplied: acquire.Applied,
 		AcquireController: acquire.Controller, AcquireControllerEpoch: acquire.ControllerEpoch,
-		AcquireLeaseAppliedThrough: acquire.LeaseAppliedThrough, Controller: lease.Controller,
-		ControllerEpoch: lease.ControllerEpoch, LeaseAppliedThrough: lease.LeaseAppliedThrough,
+		AcquireLeaseExpiry: acquire.LeaseExpiry, Controller: lease.Controller,
+		ControllerEpoch: lease.ControllerEpoch, LeaseExpiry: lease.LeaseExpiry,
 		LeaseRevision: lease.Revision, LeaseApplied: lease.Applied,
 		LastApplied: acquire.Applied, LastCommandDigest: executionpin.Digest{1}}
 	if !record.Valid() {
 		t.Fatalf("pin fixture is not a valid record: %+v", record)
 	}
-	through := record.LeaseAppliedThrough
+	through := record.LeaseExpiry
 	pins := &recoveryPinReader{found: true, apply: through - 1, record: record}
 	recovery := newTestDurableRequestRecovery(t, topology, requests, scanner, pins, 8)
 	run := func(passes int) {

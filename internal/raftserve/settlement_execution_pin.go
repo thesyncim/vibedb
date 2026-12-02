@@ -48,8 +48,7 @@ func validateExecutionPinSettlement(identity commandIdentity, outer replication.
 			proof.Lease.Controller != command.NextController || proof.Lease.ControllerEpoch != command.NextControllerEpoch ||
 			proof.Lease.Applied != outer.AppliedSequence || command.ExpectedLeaseRevision == ^uint64(0) ||
 			proof.Lease.Revision != command.ExpectedLeaseRevision+1 ||
-			command.NextLeaseSpan > ^uint64(0)-outer.AppliedSequence ||
-			proof.Lease.LeaseAppliedThrough != outer.AppliedSequence+command.NextLeaseSpan {
+			proof.Lease.LeaseExpiry != command.NextLeaseExpiry {
 			return ErrSettlementResult
 		}
 	case executionpin.OperationRelease:
@@ -63,10 +62,10 @@ func validateExecutionPinSettlement(identity commandIdentity, outer replication.
 			terminal.BindingDigest != bindingDigest || terminal.AuthorityDigest != authority ||
 			terminal.Applied != outer.AppliedSequence || terminal.Controller != command.ExpectedController ||
 			terminal.ControllerEpoch != command.ExpectedControllerEpoch ||
-			terminal.ExpectedLeaseAppliedThrough != command.ExpectedLeaseAppliedThrough ||
+			terminal.ExpectedLeaseExpiry != command.ExpectedLeaseExpiry ||
 			(proof.Lease != (executionpin.LeaseCertificate{}) &&
 				(proof.Lease.Controller != command.ExpectedController || proof.Lease.ControllerEpoch != command.ExpectedControllerEpoch ||
-					proof.Lease.LeaseAppliedThrough != command.ExpectedLeaseAppliedThrough || proof.Lease.Revision != command.ExpectedLeaseRevision)) {
+					proof.Lease.LeaseExpiry != command.ExpectedLeaseExpiry || proof.Lease.Revision != command.ExpectedLeaseRevision)) {
 			return ErrSettlementResult
 		}
 	default:

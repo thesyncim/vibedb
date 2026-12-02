@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -16,16 +17,27 @@ import (
 // redirect, an outcome-unknown reply or a transport failure is a retry of
 // the same step, not a step). A change that removes round trips lowers
 // these; one that adds round trips must say why.
+//
+// The execution-pin lease lives on the ledger-home group's commit clock, so
+// a fault-free write acquires its pin once and never recovers it. The only
+// pin traffic that depends on elapsed time is renewal: the holder renews
+// once half the 5 s term or less remains, and each renewal costs one Renew
+// proposal and one pin read. A write in this in-process harness takes
+// several seconds, so it renews once or twice; the counts below exclude
+// those renewal round trips, and the test checks each renewal's cost.
 const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
-	// lifecycle CASes, payload staging and cleanup, execution-pin and
-	// session commands, route-gate commands, and the six participant
-	// commands.
-	durableSQLTwoGroupWriteProposals = 108
+	// lifecycle CASes, payload staging and cleanup, the execution-pin
+	// acquisition and session commands, route-gate commands, and the six
+	// participant commands.
+	durableSQLTwoGroupWriteProposals = 102
 	// durableSQLTwoGroupWriteRoundTrips counts every answered round trip
 	// except probes: the proposals plus ledger, execution-pin and route-gate
 	// reads.
-	durableSQLTwoGroupWriteRoundTrips = 188
+	durableSQLTwoGroupWriteRoundTrips = 176
+	// durableSQLPinRenewalRoundTrips is the cost of one lease renewal: the
+	// Renew proposal and the pin read that returns the renewed lease.
+	durableSQLPinRenewalRoundTrips = 2
 )
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of
@@ -43,22 +55,28 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 	defer cancel()
 	fixture := newIntentConflictRF3(t, ctx)
 	lane := byte(0xd0)
-	write := func() [multiGroupRF3RoundTripOperations]int {
+	write := func() ([multiGroupRF3RoundTripOperations]int, [8]int, time.Duration) {
 		t.Helper()
 		key := fixture.requestKey(lane, 1)
 		id := fmt.Sprintf("count-%d", lane)
 		lane++
 		fixture.openLane(t, ctx, key)
 		fixture.gateway.client.countedRoundTrips()
+		fixture.gateway.client.countedPinOperations()
+		started := time.Now()
 		if _, err := fixture.insertBoth(t, ctx, key, id+"-a", id+"-b"); err != nil {
 			t.Fatalf("write %s: %v", id, err)
 		}
-		return fixture.gateway.client.countedRoundTrips()
+		elapsed := time.Since(started)
+		return fixture.gateway.client.countedRoundTrips(), fixture.gateway.client.countedPinOperations(), elapsed
 	}
 	write()
 	redrives := 0
 	for round := 0; round < 3; round++ {
-		counted := write()
+		counted, pins, elapsed := write()
+		t.Logf("round %d: %v, pin acquire=%d renew=%d recover=%d release=%d", round, elapsed,
+			pins[executionpin.OperationAcquire], pins[executionpin.OperationRenew],
+			pins[executionpin.OperationRecover], pins[executionpin.OperationRelease])
 		total := 0
 		var shape strings.Builder
 		for operation, count := range counted {
@@ -80,13 +98,17 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 			round--
 			continue
 		}
-		if proposals := counted[shardservice.ReplicatedPropose]; proposals != durableSQLTwoGroupWriteProposals {
-			t.Errorf("round %d: a two-group write made %d proposals, want %d",
-				round, proposals, durableSQLTwoGroupWriteProposals)
+		renewals := pins[executionpin.OperationRenew]
+		if pins[executionpin.OperationAcquire] != 1 || pins[executionpin.OperationRecover] != 0 {
+			t.Errorf("round %d: fault-free write took its pin over: %v", round, pins)
 		}
-		if total != durableSQLTwoGroupWriteRoundTrips {
-			t.Errorf("round %d: a two-group write made %d round trips, want %d",
-				round, total, durableSQLTwoGroupWriteRoundTrips)
+		if proposals := counted[shardservice.ReplicatedPropose] - renewals; proposals != durableSQLTwoGroupWriteProposals {
+			t.Errorf("round %d: a two-group write made %d proposals besides %d renewals, want %d",
+				round, proposals, renewals, durableSQLTwoGroupWriteProposals)
+		}
+		if total -= renewals * durableSQLPinRenewalRoundTrips; total != durableSQLTwoGroupWriteRoundTrips {
+			t.Errorf("round %d: a two-group write made %d round trips besides %d renewals, want %d",
+				round, total, renewals, durableSQLTwoGroupWriteRoundTrips)
 		}
 	}
 }

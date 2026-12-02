@@ -47,8 +47,8 @@ func runBuiltTerminalRecoveryCases(t *testing.T, execution DurableRequestTypedEx
 				// lease. That must not regenerate its already-owned ACK capability.
 				renew := authority.Release
 				renew.Operation, renew.NextController, renew.NextControllerEpoch = executionpin.OperationRenew, record.Controller, record.ControllerEpoch
-				renew.NextLeaseSpan = 1000
-				changed := executionpin.Apply(pin.record, true, renew, 11, executionpin.Digest{13}, executionpin.Digest{14})
+				renew.NextLeaseExpiry = 1000
+				changed := executionpin.Apply(pin.record, true, renew, 11, testPinClock(11), executionpin.Digest{13}, executionpin.Digest{14})
 				if changed.Reason != executionpin.ReasonApplied {
 					t.Fatal("lease renewal fixture failed")
 				}
@@ -88,7 +88,7 @@ func runBuiltTerminalRecoveryCases(t *testing.T, execution DurableRequestTypedEx
 				if _, err := provider.TerminalAuthority(t.Context(), altered); !errors.Is(err, ErrDurableRequestConflict) {
 					t.Fatalf("changed retained release accepted: %v", err)
 				}
-				if executionpin.ValidateSideEffectFence(resumed.ExecutionPinLease, pin.record, pin.record.LastApplied) == nil {
+				if executionpin.ValidateSideEffectFence(resumed.ExecutionPinLease, pin.record, pin.record.LastApplied, testPinClock(pin.record.LastApplied)) == nil {
 					t.Fatal("terminal recovery lease became fresh side-effect authority")
 				}
 			}
