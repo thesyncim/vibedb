@@ -77,6 +77,9 @@ func TestMembershipStableTransactionFinishesAcrossLostResponsesAndReopen(t *test
 					t.Fatal(err)
 				}
 				// The next command is already encoded when membership changes.
+				// A leader-hedge probe from the previous proposal may still be
+				// reading the member state through the client.
+				machine.mu.Lock()
 				applied := machine.state.Applied + 1
 				publication, err := machine.machine.ApplyConfiguration(raftmodel.ApplyMeta{Index: applied, Term: machine.state.Fence.Term, Type: pb.EntryConfChange},
 					&pb.ConfState{Voters: []uint64{1, 2, 3}, Learners: []uint64{uint64(4 + index)}})
@@ -85,6 +88,7 @@ func TestMembershipStableTransactionFinishesAcrossLostResponsesAndReopen(t *test
 				}
 				machine.state.Applied, machine.state.Commit = applied, applied
 				machine.state.Fence.Command.ReplicaSetVersion = publication.ReplicaSetVersion
+				machine.mu.Unlock()
 				reopen()
 				client.drop = replication.CommandTransaction
 				if _, err = executor.Propose(ctx, route, exact); err == nil {
@@ -117,7 +121,9 @@ func TestMembershipStableTransactionFinishesAcrossLostResponsesAndReopen(t *test
 			if err != nil || !row.Found || !bytes.Equal(row.Value, document) {
 				t.Fatalf("committed document=%+v err=%v", row, err)
 			}
+			machine.mu.Lock()
 			applied := machine.state.Applied
+			machine.mu.Unlock()
 			result, err := executor.RetryUnknown(ctx, route, firstCommand)
 			if err != nil {
 				t.Fatal(err)
