@@ -250,9 +250,8 @@ func OpenBundle(
 	// must be the state recovery would reopen. A snapshot cut is device-silent
 	// and may sit above the certificate, so certify an uncertified visible
 	// suffix first instead of relying on the read to do it.
-	if m.checkpointGroup != nil &&
-		m.checkpointGroup.AppliedIndex() != m.checkpointGroup.CheckpointAppliedIndex() {
-		if err := m.checkpointGroup.Checkpoint(); err != nil {
+	if m.checkpointGroup != nil {
+		if err := m.checkpointGroup.CertifyVisible(); err != nil {
 			return nil, err
 		}
 	}

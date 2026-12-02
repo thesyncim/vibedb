@@ -64,16 +64,22 @@ reconstructs it), and **physically rooted** (primary root points to it).
   transaction in memory. The group certificate (`checkpoint.vgc`) or
   exact-root vector (`checkpoint.roots`) records the cut that recovery
   reopens, and the Raft log replays everything after it. A read never
-  advances that cut. Snapshot cuts and
-  current scans fold a member's deferred lanes in memory without a device
-  operation, so a read after a write issues no sync. A fold that runs out of
-  bounded staging (committer slots, dirty pages, or retired extents) still
-  surfaces `ErrCheckpointGroupPressure`, and the read checkpoints the whole
-  group once before it retries. A snapshot cut takes every member writer, so
-  it waits for a member checkpoint already holding that writer; point reads
-  do not. Consumers that ship member files under a manifest (the bundle
-  snapshot base) checkpoint the group first so the manifest names the durable
-  cut.
+  advances that cut. Snapshot cuts and current scans fold a member's deferred
+  lanes in memory: the fold syncs nothing and publishes no root, so a read
+  after a write issues no sync. The fold may append pages to the member file;
+  no durable root references them, and recovery from the certified cut
+  returns them to the free set. Each fold occupies one entry of a fixed
+  committer. When uncertified folds fill it, or dirty pages or retired
+  extents run out, the fold surfaces `ErrCheckpointGroupPressure` and the
+  group-aware read checkpoints the whole group once before it retries. A
+  snapshot cut takes every member writer, so it waits for a member checkpoint
+  already holding that writer; point reads do not. Because no read certifies,
+  the callers that need the durable cut to equal the visible cut ask for it.
+  The replicated state machine certifies when it opens over a group and when
+  it publishes its first state; both do nothing when the certificate already
+  names the visible cut. Every consumer that exports member files under a
+  manifest (artifact cuts and the bundle snapshot base) checkpoints the group
+  first, which also folds the member files to that cut.
 - **Page-cache pressure:** A written page stays pinned in the collection page
   cache (`ResidentBytes`) until its generation is durable. A transaction that
   finds no room for its next page first waits for every generation the
@@ -103,4 +109,4 @@ reconstructs it), and **physically rooted** (primary root points to it).
 - Profiles & modes: [vibedb.go](../vibedb.go), [store/durable/store_file_options.go](../store/durable/store_file_options.go), [store_file_durability.go](../store/durable/store_file_durability.go)
 - Page-cache admission: [internal/storeio/write_transaction.go](../internal/storeio/write_transaction.go), [page_cache.go](../internal/storeio/page_cache.go), [write_transaction_dirty_fence_test.go](../internal/storeio/write_transaction_dirty_fence_test.go)
 - Journal, lifecycle & crash tests: [store/durable/store_file_journal.go](../store/durable/store_file_journal.go), [store_file_lifecycle.go](../store/durable/store_file_lifecycle.go), [store_file_journal_crash_test.go](../store/durable/store_file_journal_crash_test.go)
-- Checkpoint-group reads: [store/durable/checkpoint_group.go](../store/durable/checkpoint_group.go) (`checkpointGroupPhysicalFence`), [store_file_scan.go](../store/durable/store_file_scan.go), [checkpoint_group_read_fence_test.go](../store/durable/checkpoint_group_read_fence_test.go), [checkpoint_group_read_fence_crash_test.go](../store/durable/checkpoint_group_read_fence_crash_test.go)
+- Checkpoint-group reads: [store/durable/checkpoint_group.go](../store/durable/checkpoint_group.go) (`checkpointGroupPhysicalFence`), [store_file_scan.go](../store/durable/store_file_scan.go), [checkpoint_group_read_fence_test.go](../store/durable/checkpoint_group_read_fence_test.go), [checkpoint_group_read_fence_crash_test.go](../store/durable/checkpoint_group_read_fence_crash_test.go), [checkpoint_group_uncertified_read_test.go](../store/durable/checkpoint_group_uncertified_read_test.go)

@@ -3407,7 +3407,7 @@ func (m *Machine) certifyFirstStateLocked() error {
 	if m.checkpointGroup == nil {
 		return nil
 	}
-	if err := m.checkpointGroup.Checkpoint(); err != nil {
+	if err := m.checkpointGroup.CertifyVisible(); err != nil {
 		return m.fail(err)
 	}
 	return nil
