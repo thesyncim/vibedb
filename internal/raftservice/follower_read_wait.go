@@ -37,6 +37,19 @@ func (owner *Owner) ParkedFollowerReads() int {
 	return int(owner.parkedReadItems.Load())
 }
 
+// ParkedFollowerReads reports the applied-floor follower reads every lane
+// owner currently retains. It is a diagnostic gauge and grants nothing.
+func (owners *ExecutionOwners) ParkedFollowerReads() int {
+	if owners == nil {
+		return 0
+	}
+	parked := 0
+	for _, owner := range owners.owners {
+		parked += owner.ParkedFollowerReads()
+	}
+	return parked
+}
+
 // pendingReadOccupancy is every owner-retained read waiting for a quorum
 // barrier or for local apply.
 func (owner *Owner) pendingReadOccupancy() int {

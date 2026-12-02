@@ -313,7 +313,12 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	gatewayConn, serverConn := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- client.servers[member].ServeReplicatedConn(ctx, serverConn)
+		// The server closes its end when it stops serving, as a refused
+		// frame closes a TCP connection, so the client fails at once
+		// instead of waiting on a pipe nobody reads.
+		err := client.servers[member].ServeReplicatedConn(ctx, serverConn)
+		_ = serverConn.Close()
+		done <- err
 	}()
 	response, err := shardservice.RoundTripReplicated(ctx, gatewayConn, request)
 	_ = gatewayConn.Close()

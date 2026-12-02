@@ -45,7 +45,26 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-type Owner = raftservice.Owner
+// Owner is one RF3 harness member's serving surface: every group the member
+// hosts, on execution lanes as in production. It adds the few single-loop
+// Owner methods the harness tests use.
+type Owner = rf3MemberOwners
+
+type rf3MemberOwners struct {
+	*raftservice.ExecutionOwners
+}
+
+// Submit proposes a copy of command; the caller keeps its bytes.
+func (owners *rf3MemberOwners) Submit(
+	ctx context.Context, fence raftservice.ServingFence, command []byte,
+) (Result, error) {
+	return owners.SubmitOwned(ctx, fence, bytes.Clone(command))
+}
+
+// multiGroupRF3ExecutionLanes is the production default lane count
+// (cmd/vibedb-shard rf3DefaultExecutionLanes).
+const multiGroupRF3ExecutionLanes = 8
+
 type AuthenticatedPeerRuntime = raftservice.AuthenticatedPeerRuntime
 type CommandFence = raftservice.CommandFence
 type ReadSource = raftservice.ReadSource
@@ -276,7 +295,7 @@ type multiGroupTransactionRF3Cluster struct {
 	groupCount int
 	owners     [multiGroupRF3Voters]*Owner
 	progress   [multiGroupRF3Voters]*ProgressMetrics
-	peers      [multiGroupRF3Voters]*AuthenticatedPeerRuntime
+	peers      [multiGroupRF3Voters]*raftservice.AuthenticatedExecutionPeerRuntime
 	contexts   [multiGroupRF3Voters]context.Context
 	cancels    [multiGroupRF3Voters]context.CancelFunc
 	runErrors  [multiGroupRF3Voters]chan error
@@ -430,7 +449,12 @@ func (client *multiGroupRF3RoundTripper) DoReplicated(
 	gatewayConn, serverConn := net.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		done <- client.servers[member].ServeReplicatedConn(ctx, serverConn)
+		// The server closes its end when it stops serving, as a refused
+		// frame closes a TCP connection, so the client fails at once
+		// instead of waiting on a pipe nobody reads.
+		err := client.servers[member].ServeReplicatedConn(ctx, serverConn)
+		_ = serverConn.Close()
+		done <- err
 	}()
 	response, err := shardservice.RoundTripReplicated(ctx, gatewayConn, request)
 	_ = gatewayConn.Close()
@@ -569,7 +593,9 @@ func newMultiGroupRF3ClusterWithWALOptions(
 		if err != nil {
 			t.Fatal(err)
 		}
-		host, err := serving.NewHost(multiGroupRF3HostLimits())
+		// Groups are hosted on execution lanes as a production node hosts
+		// them: each lane is its own serialized owner loop.
+		lanes, err := serving.NewExecutionLanes(multiGroupRF3ExecutionLanes, multiGroupRF3HostLimits())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -579,7 +605,7 @@ func newMultiGroupRF3ClusterWithWALOptions(
 		recovery := make([]TransactionRecoverySource, 0, cluster.groupCount)
 		for group := 0; group < cluster.groupCount; group++ {
 			runtime := cluster.groups[group].runtimes[member]
-			if err := host.Add(runtime); err != nil {
+			if err := lanes.Add(runtime); err != nil {
 				t.Fatal(err)
 			}
 			identities = append(identities, runtime.Identity())
@@ -599,7 +625,7 @@ func newMultiGroupRF3ClusterWithWALOptions(
 		if err := metrics.ConfigureGroups(identities); err != nil {
 			t.Fatal(err)
 		}
-		peer, err := NewAuthenticatedPeerRuntime(AuthenticatedPeerOptions{
+		peer, err := raftservice.NewAuthenticatedExecutionPeerRuntime(raftservice.AuthenticatedExecutionPeerOptions{
 			Registry: registries[nodes[member]], TLS: peerTLS[member],
 			Dial: func(ctx context.Context, node rafttransport.NodeID) (net.Conn, error) {
 				for remote := range nodes {
@@ -610,8 +636,8 @@ func newMultiGroupRF3ClusterWithWALOptions(
 				return nil, rafttransport.ErrNodeNotFound
 			},
 			Listener: cluster.listeners[member], HandshakeDeadline: deadline, MaxInboundStreams: 8,
-			Owner: Options{
-				Registry: serving, Host: host, Members: identities, CommandFences: fences,
+			Execution: raftservice.ExecutionOptions{
+				Registry: serving, Lanes: lanes, Members: identities, CommandFences: fences,
 				ReadSources: reads, TransactionRecoverySources: recovery,
 				Pulse: cluster.pulses[member], ProgressMetrics: metrics,
 				Limits: Limits{MaxIngressItems: 256, MaxIngressBytes: 128 << 20,
@@ -640,7 +666,7 @@ func newMultiGroupRF3ClusterWithWALOptions(
 			t.Fatal(err)
 		}
 		cluster.peers[member] = peer
-		cluster.owners[member] = peer.Owner()
+		cluster.owners[member] = &Owner{ExecutionOwners: peer.Owners()}
 		cluster.progress[member] = metrics
 		cluster.contexts[member], cluster.cancels[member] = context.WithCancel(context.Background())
 		cluster.runErrors[member] = make(chan error, 1)
