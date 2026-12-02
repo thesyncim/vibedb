@@ -185,7 +185,13 @@ func (m *Machine) dataReadCutInto(
 	dst.selected, dst.open = selected, true
 	dst.owner = m
 	if asOf != nil {
-		asOf.pinLocked(m.beforeImages)
+		if err := asOf.pinLocked(m.beforeImages); err != nil {
+			m.mu.RUnlock()
+			if closeErr := dst.Close(); closeErr != nil {
+				return errors.Join(err, closeErr)
+			}
+			return err
+		}
 	}
 	m.mu.RUnlock()
 	return nil

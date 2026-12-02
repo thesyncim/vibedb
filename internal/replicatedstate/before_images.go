@@ -37,10 +37,12 @@ import (
 // The window is armed by the first as-of read of a group and disarmed after
 // MaxAsOfAge without one, so a group nobody reads as of pays one branch per
 // apply. Its records live in fixed-size segments drawn from one process-wide
-// pool. A group that cannot get a segment raises its floor instead of
-// growing. Apply never waits for a reader: a reader pins the segments it
-// reads, an evicted pinned segment leaves the window at once, and its memory
-// returns to the pool when the last reader unpins it.
+// pool. A group that finds the pool empty reclaims the segment written least
+// recently in the whole process, its own or another group's, and the owner's
+// floor rises; so the budget never depends on whether other groups apply.
+// Apply never waits for a reader: a reader pins the segments it reads, an
+// evicted pinned segment leaves the window at once, and its memory returns
+// to the pool when the last reader unpins it.
 //
 // Nothing here is durable. A reopen, a staged snapshot or a split child
 // starts a new Machine, which starts disarmed; an ownership or schema
@@ -102,13 +104,20 @@ func (e *AsOfUndoBoundError) Error() string {
 func (e *AsOfUndoBoundError) Is(target error) bool { return target == ErrAsOfUndoBound }
 
 // beforeImagePool is a fixed byte budget of equal segments. Segments are
-// created on demand up to the budget and then only recycled.
+// created on demand up to the budget and then only recycled. The pool knows
+// every armed window, so a group that finds it empty reclaims the segment
+// written least recently anywhere in the process, its own or another
+// group's: no group can hold the budget by going idle.
 type beforeImagePool struct {
 	segmentBytes int
 	maxSegments  int
-	mu           sync.Mutex
-	created      int
-	free         []*beforeImageSegment
+	// stamp orders appends across the process: each armed apply takes one
+	// value and stamps the segments it writes.
+	stamp   atomic.Uint64
+	mu      sync.Mutex
+	created int
+	free    []*beforeImageSegment
+	holders []*beforeImageSegments
 }
 
 var processBeforeImagePool = newBeforeImagePool(beforeImageBudgetBytes, beforeImageSegmentBytes)
@@ -152,6 +161,7 @@ func (p *beforeImagePool) put(segment *beforeImageSegment) {
 	segment.index = segment.index[:0]
 	segment.records = 0
 	segment.maxTS = hlc.Timestamp{}
+	segment.lastAppend = 0
 	segment.sealed = false
 	segment.indexed.Store(false)
 	segment.state.Store(0)
@@ -174,6 +184,8 @@ type beforeImageSegment struct {
 	records int
 	maxTS   hlc.Timestamp
 	sealed  bool
+	// lastAppend is the pool stamp of the apply that last wrote here.
+	lastAppend uint64
 
 	indexMu sync.Mutex
 	indexed atomic.Bool
@@ -201,7 +213,7 @@ func (s *beforeImageSegment) fits(record int) bool {
 }
 
 func (s *beforeImageSegment) append(
-	ts hlc.Timestamp, applied uint64, relation replication.RelationID,
+	stamp uint64, ts hlc.Timestamp, applied uint64, relation replication.RelationID,
 	key, before []byte, found bool,
 ) {
 	at := len(s.data)
@@ -220,6 +232,7 @@ func (s *beforeImageSegment) append(
 	s.data = append(s.data, key...)
 	s.data = append(s.data, before...)
 	s.records++
+	s.lastAppend = stamp
 	if s.maxTS.Less(ts) {
 		s.maxTS = ts
 	}
@@ -364,25 +377,131 @@ const (
 
 var beforeImageFaultInjected beforeImageFault
 
-// beforeImageSegments is the part of a window its GC cleanup releases.
+// beforeImageSegments is a window's segment list and floor. Another group's
+// apply can evict from it when the pool is empty, so it has its own lock,
+// taken once per armed apply, by a reader while it admits and pins, and by
+// a reclaiming group. The pool registers it; its GC cleanup releases it.
 type beforeImageSegments struct {
+	pool *beforeImagePool
+	mu   sync.Mutex
 	list []*beforeImageSegment
+	// floor is the largest version timestamp no longer held.
+	floor hlc.Timestamp
+	// headStamp is the lastAppend of list[0], zero when empty. The pool
+	// reads it without the lock to choose a reclaim victim.
+	headStamp  atomic.Uint64
+	registered int // index in pool.holders, -1 when not registered
 }
 
-func (s *beforeImageSegments) release() {
+func (s *beforeImageSegments) noteHeadLocked() {
+	if len(s.list) == 0 {
+		s.headStamp.Store(0)
+		return
+	}
+	s.headStamp.Store(s.list[0].lastAppend)
+}
+
+func (s *beforeImageSegments) releaseLocked() {
 	for i, segment := range s.list {
 		segment.unlink()
 		s.list[i] = nil
 	}
 	s.list = s.list[:0]
+	s.noteHeadLocked()
 }
 
-// beforeImageWindow is one group's window. Every field except lastRead is
-// changed only under the machine's write lock.
+// close releases every segment and leaves the pool's registry.
+func (s *beforeImageSegments) close() {
+	s.mu.Lock()
+	s.releaseLocked()
+	s.mu.Unlock()
+	s.pool.deregister(s)
+}
+
+func (s *beforeImageSegments) raiseFloorLocked(floor hlc.Timestamp) {
+	if s.floor.Less(floor) {
+		s.floor = floor
+	}
+}
+
+// evictOldestLocked gives up the oldest segment. The floor rises to the
+// largest version timestamp it held, not its last record's: a release with
+// a low commit timestamp can follow writes with higher ones.
+func (s *beforeImageSegments) evictOldestLocked() {
+	list := s.list
+	oldest := list[0]
+	s.raiseFloorLocked(oldest.maxTS)
+	copy(list, list[1:])
+	list[len(list)-1] = nil
+	s.list = list[:len(list)-1]
+	s.noteHeadLocked()
+	oldest.unlink()
+}
+
+func (p *beforeImagePool) register(s *beforeImageSegments) {
+	p.mu.Lock()
+	s.registered = len(p.holders)
+	p.holders = append(p.holders, s)
+	p.mu.Unlock()
+}
+
+func (p *beforeImagePool) deregister(s *beforeImageSegments) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	at := s.registered
+	if at < 0 || at >= len(p.holders) || p.holders[at] != s {
+		return
+	}
+	last := len(p.holders) - 1
+	p.holders[at] = p.holders[last]
+	p.holders[at].registered = at
+	p.holders[last] = nil
+	p.holders = p.holders[:last]
+	s.registered = -1
+}
+
+// reclaim evicts the segment written least recently in the process, the
+// head of whichever window holds it, so a segment returns to the pool or at
+// least leaves its window. self is the caller's window, whose lock the
+// caller holds. A victim busy applying (its lock taken) is passed over for
+// the caller's own oldest segment, which is never younger than what an idle
+// group holds. It reports false when no window holds a segment.
+func (p *beforeImagePool) reclaim(self *beforeImageSegments) bool {
+	p.mu.Lock()
+	var victim *beforeImageSegments
+	oldest := uint64(math.MaxUint64)
+	for _, holder := range p.holders {
+		if stamp := holder.headStamp.Load(); stamp != 0 && stamp < oldest {
+			oldest, victim = stamp, holder
+		}
+	}
+	p.mu.Unlock()
+	switch {
+	case victim == nil:
+		return false
+	case victim == self:
+		self.evictOldestLocked()
+		return true
+	case victim.mu.TryLock():
+		if len(victim.list) != 0 {
+			victim.evictOldestLocked()
+		}
+		victim.mu.Unlock()
+		return true
+	case len(self.list) != 0:
+		self.evictOldestLocked()
+		return true
+	default:
+		return false
+	}
+}
+
+// beforeImageWindow is one group's window. Its segments are guarded by their
+// own lock; staging, lastRead and the window's existence by the machine's
+// write lock.
 type beforeImageWindow struct {
 	pool     *beforeImagePool
 	segments *beforeImageSegments
-	floor    hlc.Timestamp
 	maxAge   int64
 	// readSince is set by every as-of read. The next armed apply clears it
 	// and moves lastRead to its own commit clock, so idleness is measured
@@ -393,73 +512,80 @@ type beforeImageWindow struct {
 }
 
 func newBeforeImageWindow(pool *beforeImagePool, floor hlc.Timestamp) *beforeImageWindow {
-	segments := &beforeImageSegments{list: make([]*beforeImageSegment, 0, pool.maxSegments)}
-	window := &beforeImageWindow{
-		pool: pool, segments: segments, floor: floor, maxAge: int64(MaxAsOfAge),
+	segments := &beforeImageSegments{
+		pool: pool, list: make([]*beforeImageSegment, 0, pool.maxSegments), floor: floor,
 	}
+	pool.register(segments)
+	window := &beforeImageWindow{pool: pool, segments: segments, maxAge: int64(MaxAsOfAge)}
 	window.readSince.Store(true)
 	// A Machine is dropped without a close call. Its segments return to the
 	// shared budget when the window becomes unreachable.
-	runtime.AddCleanup(window, (*beforeImageSegments).release, segments)
+	runtime.AddCleanup(window, (*beforeImageSegments).close, segments)
 	return window
+}
+
+// floor returns the window floor.
+func (w *beforeImageWindow) floor() hlc.Timestamp {
+	w.segments.mu.Lock()
+	defer w.segments.mu.Unlock()
+	return w.segments.floor
 }
 
 // reset drops every record and raises the floor to at least floor.
 func (w *beforeImageWindow) reset(floor hlc.Timestamp) {
-	w.segments.release()
-	if w.floor.Less(floor) {
-		w.floor = floor
-	}
+	w.segments.mu.Lock()
+	w.resetLocked(floor)
+	w.segments.mu.Unlock()
 }
 
-func (w *beforeImageWindow) evictOldest() {
-	list := w.segments.list
-	oldest := list[0]
-	if w.floor.Less(oldest.maxTS) {
-		w.floor = oldest.maxTS
-	}
-	copy(list, list[1:])
-	list[len(list)-1] = nil
-	w.segments.list = list[:len(list)-1]
-	oldest.unlink()
+func (w *beforeImageWindow) resetLocked(floor hlc.Timestamp) {
+	w.segments.releaseLocked()
+	w.segments.raiseFloorLocked(floor)
 }
 
-// append adds one record. It reports false when the record cannot be held:
-// larger than a segment, or no segment left in the pool and none of the
-// group's own to give up.
-func (w *beforeImageWindow) append(
-	ts hlc.Timestamp, applied uint64, relation replication.RelationID,
+// appendLocked adds one record under the segments lock. It reports false
+// when the record cannot be held: larger than a segment, or no segment
+// anywhere in the process to reclaim.
+func (w *beforeImageWindow) appendLocked(
+	stamp uint64, ts hlc.Timestamp, applied uint64, relation replication.RelationID,
 	key, before []byte, found bool,
 ) bool {
+	held := w.segments
 	size := beforeImageRecordHeader + len(key) + len(before)
 	if size > w.pool.segmentBytes {
 		return false
 	}
 	var tail *beforeImageSegment
-	if n := len(w.segments.list); n != 0 {
-		tail = w.segments.list[n-1]
+	if n := len(held.list); n != 0 {
+		tail = held.list[n-1]
 	}
 	if tail == nil || !tail.fits(size) {
 		if tail != nil {
 			tail.sealed = true
 		}
 		tail = w.pool.get()
-		for tail == nil && len(w.segments.list) != 0 {
-			w.evictOldest()
+		// Every reclaim takes a segment out of some window; pinned ones reach
+		// the pool later, so the loop is bounded by the segments that exist.
+		for attempts := 0; tail == nil && attempts <= 2*w.pool.maxSegments; attempts++ {
+			if !w.pool.reclaim(held) {
+				break
+			}
 			tail = w.pool.get()
 		}
 		if tail == nil {
 			return false
 		}
-		w.segments.list = append(w.segments.list, tail)
+		held.list = append(held.list, tail)
 	}
-	tail.append(ts, applied, relation, key, before, found)
+	tail.append(stamp, ts, applied, relation, key, before, found)
 	return true
 }
 
 // expire runs after an armed apply at clock. It evicts segments whose newest
 // version is older than the age bound, and reports whether the group applied
-// a whole age of entries without an as-of read.
+// a whole age of entries without an as-of read. A group that stops applying
+// is not expired here; its segments are reclaimed by any group that needs
+// them, oldest first, so idleness never holds the budget.
 func (w *beforeImageWindow) expire(clock hlc.Timestamp) (idle bool) {
 	if w.readSince.Load() {
 		// A read landing between these two lines is covered by this clock.
@@ -470,9 +596,12 @@ func (w *beforeImageWindow) expire(clock hlc.Timestamp) (idle bool) {
 		return false
 	}
 	cutoff := clock.WallTime - w.maxAge
-	for len(w.segments.list) != 0 && w.segments.list[0].maxTS.WallTime < cutoff {
-		w.evictOldest()
+	held := w.segments
+	held.mu.Lock()
+	for len(held.list) != 0 && held.list[0].maxTS.WallTime < cutoff {
+		held.evictOldestLocked()
 	}
+	held.mu.Unlock()
 	return w.lastRead < cutoff
 }
 
@@ -484,6 +613,11 @@ func (w *beforeImageWindow) recordChanges(
 	relations []relationCollection, changes []finalMutation, spans []plannedRelationChanges,
 	ts, after hlc.Timestamp, applied uint64,
 ) {
+	stamp := w.pool.stamp.Add(1)
+	held := w.segments
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	defer held.noteHeadLocked()
 	for _, span := range spans {
 		if beforeImageFaultInjected == beforeImageFaultSkipIndexRelations && span.ordinal != 0 {
 			continue
@@ -491,8 +625,8 @@ func (w *beforeImageWindow) recordChanges(
 		relation := relations[span.ordinal].id
 		for i := span.start; i < span.end; i++ {
 			change := &changes[i]
-			if !w.append(ts, applied, relation, change.key, change.before, change.beforeFound) {
-				w.reset(after)
+			if !w.appendLocked(stamp, ts, applied, relation, change.key, change.before, change.beforeFound) {
+				w.resetLocked(after)
 				return
 			}
 		}
@@ -585,14 +719,21 @@ func (s *beforeImageStaging) truncate(mark int) {
 // commit clock.
 func (w *beforeImageWindow) commitStaged(after hlc.Timestamp) {
 	staging := &w.staging
-	for i := range staging.pending {
-		record := &staging.pending[i]
-		key := staging.bytes[record.keyStart : record.keyStart+record.keyLength]
-		before := staging.bytes[record.start : record.start+record.length]
-		if !w.append(record.ts, record.applied, record.relation, key, before, record.found) {
-			w.reset(after)
-			break
+	if len(staging.pending) != 0 {
+		stamp := w.pool.stamp.Add(1)
+		held := w.segments
+		held.mu.Lock()
+		for i := range staging.pending {
+			record := &staging.pending[i]
+			key := staging.bytes[record.keyStart : record.keyStart+record.keyLength]
+			before := staging.bytes[record.start : record.start+record.length]
+			if !w.appendLocked(stamp, record.ts, record.applied, record.relation, key, before, record.found) {
+				w.resetLocked(after)
+				break
+			}
 		}
+		held.noteHeadLocked()
+		held.mu.Unlock()
 	}
 	staging.begin()
 }
@@ -612,7 +753,7 @@ func (m *Machine) recordBeforeImages(
 // whole MaxAsOfAge.
 func (m *Machine) ageBeforeImages(window *beforeImageWindow, clock hlc.Timestamp) {
 	if window.expire(clock) {
-		window.segments.release()
+		window.segments.close()
 		m.beforeImages = nil
 	}
 }
@@ -636,6 +777,8 @@ func (m *Machine) recordFailedPersistFault(plan commandPlan, next State, applied
 
 // recordCount is the number of records the window holds.
 func (w *beforeImageWindow) recordCount() int {
+	w.segments.mu.Lock()
+	defer w.segments.mu.Unlock()
 	count := 0
 	for _, segment := range w.segments.list {
 		count += segment.records

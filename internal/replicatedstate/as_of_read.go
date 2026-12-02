@@ -38,7 +38,7 @@ func (m *Machine) ArmAsOf() (hlc.Timestamp, error) {
 		}
 		m.beforeImages = newBeforeImageWindow(pool, m.publication.CommitClock)
 	}
-	return m.beforeImages.floor, nil
+	return m.beforeImages.floor(), nil
 }
 
 // AsOfFloor returns the window floor and whether the window is armed.
@@ -48,7 +48,7 @@ func (m *Machine) AsOfFloor() (hlc.Timestamp, bool) {
 	if m.beforeImages == nil {
 		return hlc.Timestamp{}, false
 	}
-	return m.beforeImages.floor, true
+	return m.beforeImages.floor(), true
 }
 
 // DataReadCutAsOfInto pins every admitted relation and the window as of at.
@@ -90,23 +90,33 @@ func (cut *AsOfReadCut) admitLocked(m *Machine) error {
 	if m.publication.ClosedTimestamp.Less(cut.at) {
 		return ErrAsOfNotClosed
 	}
-	if cut.at.Less(window.floor) && beforeImageFaultInjected != beforeImageFaultIgnoreFloor {
-		return &AsOfHistoryUnavailableError{Requested: cut.at, Floor: window.floor}
+	if floor := window.floor(); cut.at.Less(floor) && beforeImageFaultInjected != beforeImageFaultIgnoreFloor {
+		return &AsOfHistoryUnavailableError{Requested: cut.at, Floor: floor}
 	}
 	return nil
 }
 
 // pinLocked runs under the machine's read lock, after the data cut is open.
-func (cut *AsOfReadCut) pinLocked(window *beforeImageWindow) {
+// Another group's apply can reclaim this window's oldest segment without the
+// machine lock, so the floor is checked again under the segments lock, in
+// the same critical section that pins what the read will use.
+func (cut *AsOfReadCut) pinLocked(window *beforeImageWindow) error {
 	cut.views = cut.views[:0]
 	cut.undoBytes = 0
-	for _, segment := range window.segments.list {
+	held := window.segments
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	if cut.at.Less(held.floor) && beforeImageFaultInjected != beforeImageFaultIgnoreFloor {
+		return &AsOfHistoryUnavailableError{Requested: cut.at, Floor: held.floor}
+	}
+	for _, segment := range held.list {
 		segment.state.Add(1)
 		cut.views = append(cut.views, beforeImageView{
 			segment: segment, data: segment.data[:len(segment.data):len(segment.data)],
 			sealed: segment.sealed,
 		})
 	}
+	return nil
 }
 
 // Timestamp is the timestamp the cut answers at.

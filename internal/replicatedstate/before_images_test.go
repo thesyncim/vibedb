@@ -18,6 +18,89 @@ import (
 
 func beforeImageTS(wall int64) hlc.Timestamp { return hlc.Timestamp{WallTime: wall} }
 
+// appendForTest appends one record as one armed apply.
+func (w *beforeImageWindow) appendForTest(
+	ts hlc.Timestamp, applied uint64, relation replication.RelationID, key, before []byte, found bool,
+) bool {
+	stamp := w.pool.stamp.Add(1)
+	w.segments.mu.Lock()
+	defer w.segments.mu.Unlock()
+	defer w.segments.noteHeadLocked()
+	return w.appendLocked(stamp, ts, applied, relation, key, before, found)
+}
+
+func (w *beforeImageWindow) segmentCount() int {
+	w.segments.mu.Lock()
+	defer w.segments.mu.Unlock()
+	return len(w.segments.list)
+}
+
+// TestBeforeImagePoolReclaimsTheOldestSegmentAnywhere has a hot window and
+// another window share a full pool:
+//   - while the other window's segment is younger than the hot window's
+//     oldest, the hot window evicts its own segments (fairness);
+//   - once the other window has gone idle long enough that its segment is
+//     the least recently written in the pool, the hot window reclaims it,
+//     and the other window's floor rises to that segment's largest version;
+//   - a reader pinning the reclaimed segment keeps reading it until unpin,
+//     and the segment then returns to the pool.
+func TestBeforeImagePoolReclaimsTheOldestSegmentAnywhere(t *testing.T) {
+	// A 42-byte record: three fill a 128-byte segment; the pool has four.
+	pool := newBeforeImagePool(4*(128+4*beforeImageIndexCapacity(128)), 128)
+	hot := newBeforeImageWindow(pool, beforeImageTS(1))
+	other := newBeforeImageWindow(pool, beforeImageTS(1))
+	wall := int64(10)
+	appendTo := func(window *beforeImageWindow, key byte) {
+		t.Helper()
+		wall++
+		if !window.appendForTest(beforeImageTS(wall), uint64(wall), 1, []byte{key}, []byte("0123456789"), true) {
+			t.Fatal("append refused")
+		}
+	}
+	for range 9 {
+		appendTo(hot, 'h')
+	}
+	for range 3 {
+		appendTo(other, 'o')
+	}
+	otherMax := wall
+	if hot.segmentCount() != 3 || other.segmentCount() != 1 || pool.created != 4 {
+		t.Fatalf("hot %d, other %d segments, pool created %d", hot.segmentCount(), other.segmentCount(), pool.created)
+	}
+	pinned := other.segments.list[0]
+	pinned.state.Add(1)
+	view := beforeImageView{segment: pinned, data: pinned.data[:len(pinned.data):len(pinned.data)]}
+	// Fairness: the hot window's own three segments are all older than the
+	// other window's, so it recycles them first.
+	for range 9 {
+		appendTo(hot, 'h')
+		if other.segmentCount() != 1 || other.floor() != beforeImageTS(1) {
+			t.Fatalf("a hot window evicted a younger segment of another window: floor %s", other.floor())
+		}
+	}
+	// Every hot segment is now younger than the idle window's.
+	appendTo(hot, 'h')
+	appendTo(hot, 'h')
+	appendTo(hot, 'h')
+	if other.segmentCount() != 0 || other.floor() != beforeImageTS(otherMax) {
+		t.Fatalf("idle window kept %d segments, floor %s; want 0 and %d",
+			other.segmentCount(), other.floor(), otherMax)
+	}
+	if record, found := view.firstAbove(1, []byte{'o'}, beforeImageTS(5)); !found || string(record.before) != "0123456789" {
+		t.Fatalf("pinned reader lost the reclaimed segment: %v %q", found, record.before)
+	}
+	free := len(pool.free)
+	pinned.unpin()
+	if len(pool.free) != free+1 {
+		t.Fatalf("unpinned reclaimed segment did not return: free %d -> %d", free, len(pool.free))
+	}
+	other.segments.close()
+	hot.segments.close()
+	if len(pool.holders) != 0 || len(pool.free) != pool.created {
+		t.Fatalf("closed windows left %d holders, %d of %d segments free", len(pool.holders), len(pool.free), pool.created)
+	}
+}
+
 func windowLookup(t *testing.T, window *beforeImageWindow, relation replication.RelationID, key string, at hlc.Timestamp) (string, bool, bool) {
 	t.Helper()
 	for _, segment := range window.segments.list {
@@ -38,7 +121,7 @@ func TestBeforeImageWindowUndoesInApplyOrderAcrossSegments(t *testing.T) {
 	window := newBeforeImageWindow(pool, beforeImageTS(1))
 	appendOK := func(ts int64, relation replication.RelationID, key, before string, found bool) {
 		t.Helper()
-		if !window.append(beforeImageTS(ts), uint64(ts), relation, []byte(key), []byte(before), found) {
+		if !window.appendForTest(beforeImageTS(ts), uint64(ts), relation, []byte(key), []byte(before), found) {
 			t.Fatalf("append %s@%d refused", key, ts)
 		}
 	}
@@ -89,18 +172,18 @@ func TestBeforeImageWindowFloorIsTheLargestEvictedTimestamp(t *testing.T) {
 	pool := newBeforeImagePool(2*(128+4*beforeImageIndexCapacity(128)), 128)
 	window := newBeforeImageWindow(pool, beforeImageTS(1))
 	for i, ts := range []int64{90, 40, 50, 100, 101, 102} {
-		if !window.append(beforeImageTS(ts), uint64(i+1), 1, []byte{'a' + byte(i)}, []byte("0123456789"), true) {
+		if !window.appendForTest(beforeImageTS(ts), uint64(i+1), 1, []byte{'a' + byte(i)}, []byte("0123456789"), true) {
 			t.Fatal("append refused")
 		}
 	}
-	if len(window.segments.list) != 2 || window.floor != beforeImageTS(1) {
-		t.Fatalf("segments = %d floor = %s before eviction", len(window.segments.list), window.floor)
+	if len(window.segments.list) != 2 || window.floor() != beforeImageTS(1) {
+		t.Fatalf("segments = %d floor = %s before eviction", len(window.segments.list), window.floor())
 	}
-	if !window.append(beforeImageTS(103), 7, 1, []byte("g"), []byte("0123456789"), true) {
+	if !window.appendForTest(beforeImageTS(103), 7, 1, []byte("g"), []byte("0123456789"), true) {
 		t.Fatal("append refused")
 	}
-	if len(window.segments.list) != 2 || window.floor != beforeImageTS(90) {
-		t.Fatalf("floor = %s, want 90, the evicted segment's largest timestamp", window.floor)
+	if len(window.segments.list) != 2 || window.floor() != beforeImageTS(90) {
+		t.Fatalf("floor = %s, want 90, the evicted segment's largest timestamp", window.floor())
 	}
 	if pool.created != 2 {
 		t.Fatalf("pool created %d segments, budget is 2", pool.created)
@@ -113,14 +196,14 @@ func TestBeforeImageWindowFloorIsTheLargestEvictedTimestamp(t *testing.T) {
 func TestBeforeImageWindowPinnedSegmentReturnsOnUnpin(t *testing.T) {
 	pool := newBeforeImagePool(1*(128+4*beforeImageIndexCapacity(128)), 128)
 	window := newBeforeImageWindow(pool, beforeImageTS(1))
-	if !window.append(beforeImageTS(10), 1, 1, []byte("a"), []byte("0123456789"), true) {
+	if !window.appendForTest(beforeImageTS(10), 1, 1, []byte("a"), []byte("0123456789"), true) {
 		t.Fatal("append refused")
 	}
 	pinned := window.segments.list[0]
 	pinned.state.Add(1)
 	view := beforeImageView{segment: pinned, data: pinned.data[:len(pinned.data):len(pinned.data)]}
 	for i := 0; ; i++ {
-		ok := window.append(beforeImageTS(20+int64(i)), uint64(2+i), 1, []byte("b"), []byte("0123456789"), true)
+		ok := window.appendForTest(beforeImageTS(20+int64(i)), uint64(2+i), 1, []byte("b"), []byte("0123456789"), true)
 		if !ok {
 			break
 		}
@@ -131,9 +214,9 @@ func TestBeforeImageWindowPinnedSegmentReturnsOnUnpin(t *testing.T) {
 	// The pool is empty because the only segment is pinned: recording
 	// failed, which the apply path turns into a reset at its commit clock.
 	window.reset(beforeImageTS(1000))
-	if len(window.segments.list) != 0 || window.floor != beforeImageTS(1000) || len(pool.free) != 0 {
+	if len(window.segments.list) != 0 || window.floor() != beforeImageTS(1000) || len(pool.free) != 0 {
 		t.Fatalf("reset with a pinned segment: segments=%d floor=%s free=%d",
-			len(window.segments.list), window.floor, len(pool.free))
+			len(window.segments.list), window.floor(), len(pool.free))
 	}
 	if before, found, hit := (func() (string, bool, bool) {
 		record, hit := view.firstAbove(1, []byte("a"), beforeImageTS(5))
@@ -157,14 +240,17 @@ func TestBeforeImageWindowOversizedRecordResetsTheFloor(t *testing.T) {
 	relations := []relationCollection{{id: 1}}
 	window.recordChanges(relations, changes, []plannedRelationChanges{{ordinal: 0, start: 0, end: 2}},
 		beforeImageTS(30), beforeImageTS(31), 7)
-	if window.floor != beforeImageTS(31) || window.recordCount() != 0 {
-		t.Fatalf("oversized row: floor=%s records=%d", window.floor, window.recordCount())
+	if window.floor() != beforeImageTS(31) || window.recordCount() != 0 {
+		t.Fatalf("oversized row: floor=%s records=%d", window.floor(), window.recordCount())
 	}
 }
 
 // TestBeforeImageWindowWarmAppendDoesNotAllocate is the zero-allocation
 // gate of the armed apply path's recording step.
 func TestBeforeImageWindowWarmAppendDoesNotAllocate(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("the race detector instruments allocations")
+	}
 	pool := newBeforeImagePool(4*(4096+4*beforeImageIndexCapacity(4096)), 4096)
 	window := newBeforeImageWindow(pool, beforeImageTS(1))
 	before := bytes.Repeat([]byte("v"), 256)
@@ -172,7 +258,7 @@ func TestBeforeImageWindowWarmAppendDoesNotAllocate(t *testing.T) {
 	wall := int64(10)
 	appendOne := func() {
 		wall++
-		if !window.append(beforeImageTS(wall), uint64(wall), 1, key, before, true) {
+		if !window.appendForTest(beforeImageTS(wall), uint64(wall), 1, key, before, true) {
 			t.Fatal("append refused")
 		}
 	}
@@ -456,6 +542,9 @@ func TestAsOfRecordsOnlyAfterPersist(t *testing.T) {
 // TestAsOfArmedApplyAddsNoAllocation compares the allocations of the same
 // single-entry and batch applies disarmed and armed.
 func TestAsOfArmedApplyAddsNoAllocation(t *testing.T) {
+	if raceDetectorEnabled {
+		t.Skip("the race detector randomizes sync.Pool reuse, so allocation counts vary")
+	}
 	for _, batch := range []bool{false, true} {
 		d := newAsOfDriver(t, 4)
 		machine := d.fixture.machine
@@ -537,7 +626,7 @@ func BenchmarkBeforeImageWindowAppend(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if !window.append(beforeImageTS(int64(i)+2), uint64(i), 1, key, before, true) {
+				if !window.appendForTest(beforeImageTS(int64(i)+2), uint64(i), 1, key, before, true) {
 					b.Fatal("append refused")
 				}
 			}
@@ -578,20 +667,94 @@ func BenchmarkAsOfPointRead(b *testing.B) {
 	}
 }
 
-// TestAsOfReadsRaceWithApply runs as-of readers against an applying group;
-// under the race detector it proves readers and apply share no unguarded
-// memory, and that a reader's pinned segments survive eviction.
-func TestAsOfReadsRaceWithApply(t *testing.T) {
-	d := newAsOfDriver(t, 4)
-	d.fixture.machine.options.beforeImagePool = testBeforeImagePool()
-	machine := d.fixture.machine
-	if _, err := machine.ArmAsOf(); err != nil {
+// TestAsOfIdleGroupCannotStarveAnotherGroup has two groups share a small
+// pool. Group A arms, fills the pool and goes idle; group B arms and keeps
+// applying. B reclaims A's segments, so B's as-of reads at recent T are
+// served; A's floor rises, and A refuses below it; a reader that pinned A's
+// history before the reclaim still reads it correctly until it closes.
+func TestAsOfIdleGroupCannotStarveAnotherGroup(t *testing.T) {
+	pool := newBeforeImagePool(4*(512+4*beforeImageIndexCapacity(512)), 512)
+	a, b := newAsOfDriver(t, 2), newAsOfDriver(t, 2)
+	a.fixture.machine.options.beforeImagePool = pool
+	b.fixture.machine.options.beforeImagePool = pool
+	if _, err := a.fixture.machine.ArmAsOf(); err != nil {
 		t.Fatal(err)
 	}
-	d.put("asof-0")
+	a.put("asof-0")
+	floorA := a.fixture.machine.CommitClock()
+	a.put("asof-0")
+	want, found, err := asOfReadValue(t, a.fixture.machine, floorA, "asof-0")
+	if err != nil || !found || a.fixture.machine.beforeImages.segmentCount() != 1 {
+		t.Fatalf("A at %s = %q %v %v", floorA, want, found, err)
+	}
+	// The reader pins A's first segment, which a reclaim takes later.
+	var pinned AsOfReadCut
+	if err := a.fixture.machine.DataReadCutAsOfInto(nil, floorA, a.fixture.machine.Applied(), &pinned); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; pool.created != pool.maxSegments || len(pool.free) != 0; i++ {
+		a.put(a.keys[i%2])
+	}
+	if got := a.fixture.machine.beforeImages.segmentCount(); got != pool.maxSegments {
+		t.Fatalf("group A holds %d of %d segments", got, pool.maxSegments)
+	}
+	// Group A is idle from here on.
+	if _, err := b.fixture.machine.ArmAsOf(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		b.put(b.keys[i%2])
+	}
+	recent := b.fixture.machine.CommitClock()
+	before, _, err := asOfReadValue(t, b.fixture.machine, recent, "asof-0")
+	if err != nil {
+		t.Fatalf("B's read at a recent T = %v", err)
+	}
+	b.put("asof-0")
+	b.put("asof-0")
+	if value, _, err := asOfReadValue(t, b.fixture.machine, recent, "asof-0"); err != nil || value != before {
+		t.Fatalf("B at %s after two more writes = %q %v, want %q", recent, value, err, before)
+	}
+	if b.fixture.machine.beforeImages.recordCount() == 0 {
+		t.Fatal("B recorded nothing: the pool stayed starved")
+	}
+	newFloorA, armed := a.fixture.machine.AsOfFloor()
+	if !armed || !floorA.Less(newFloorA) {
+		t.Fatalf("A's floor %s did not rise above %s", newFloorA, floorA)
+	}
+	_, _, err = asOfReadValue(t, a.fixture.machine, floorA, "asof-0")
+	wantAsOfRefusal(t, err, newFloorA)
+	if value, found, err := pinned.AppendRaw(1, []byte("asof-0"), nil); err != nil || !found || string(value) != want {
+		t.Fatalf("pinned reader of A after the reclaim = %q %v %v, want %q", value, found, err, want)
+	}
+	free := len(pool.free)
+	if err := pinned.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(pool.free) <= free {
+		t.Fatalf("closing the pinned reader returned nothing to the pool: free %d -> %d", free, len(pool.free))
+	}
+}
+
+// TestAsOfReadsRaceWithApply runs as-of readers against two groups applying
+// concurrently on one small pool, so each group's apply reclaims the other's
+// segments while readers pin them. Under the race detector it proves
+// readers, apply and cross-group reclaim share no unguarded memory, and
+// that a reader's pinned segments survive eviction.
+func TestAsOfReadsRaceWithApply(t *testing.T) {
+	pool := testBeforeImagePool()
+	drivers := []*asOfDriver{newAsOfDriver(t, 4), newAsOfDriver(t, 4)}
+	for _, d := range drivers {
+		d.fixture.machine.options.beforeImagePool = pool
+		if _, err := d.fixture.machine.ArmAsOf(); err != nil {
+			t.Fatal(err)
+		}
+		d.put("asof-0")
+	}
 	stop := make(chan struct{})
 	var readers sync.WaitGroup
-	for range 4 {
+	for i := range 4 {
+		machine := drivers[i%2].fixture.machine
 		readers.Add(1)
 		go func() {
 			defer readers.Done()
@@ -630,9 +793,17 @@ func TestAsOfReadsRaceWithApply(t *testing.T) {
 			}
 		}()
 	}
-	for i := range 300 {
-		d.put(d.keys[i%4])
+	var appliers sync.WaitGroup
+	for _, d := range drivers {
+		appliers.Add(1)
+		go func() {
+			defer appliers.Done()
+			for i := range 200 {
+				d.put(d.keys[i%4])
+			}
+		}()
 	}
+	appliers.Wait()
 	close(stop)
 	readers.Wait()
 }

@@ -56,15 +56,25 @@ index lookup does not see current postings.
   rises to the largest timestamp of the segment that left, not its last
   record's: a release with a low `s` can follow writes with higher timestamps.
   For `T` at or above the floor every version above `T` is still held.
-- **Bounds.** A group that cannot get a segment from the pool gives up its own
-  oldest segment and raises its floor; it never grows past the pool. A segment
+- **Bounds.** No group can hold the pool by going quiet. A group that finds the
+  pool empty reclaims the segment written least recently anywhere in the
+  process (each armed apply takes a process-wide stamp and marks the segments
+  it writes), whether that is its own oldest or another group's; the owner's
+  floor rises exactly as for its own eviction. A hot group therefore recycles
+  its own segments while another group's are younger, and takes an idle
+  group's once they are the oldest. The reclaim takes the victim's segment
+  lock with a try-lock, never its machine lock; a victim that is applying at
+  that moment is passed over for the caller's own oldest segment. A segment
   whose newest version is older than the commit clock minus `MaxAsOfAge`
-  (6 s, twice the default read staleness) is evicted. A row larger than a
-  segment, or an apply that finds no segment at all, resets the window with the
-  floor at that entry's commit clock.
+  (6 s, twice the default read staleness) is also evicted after each of its
+  own group's applies. A row larger than a segment, or an apply that finds no
+  segment to reclaim anywhere (every one pinned by readers), resets the window
+  with the floor at that entry's commit clock.
 - **Readers.** `Machine.DataReadCutAsOfInto` admits `T` when
   floor <= `T` <= closure, then pins the data cut and the segments under the
-  same read lock as the publication. It does not refuse on prepared intents:
+  same read lock as the publication, checking the floor again under the
+  segment lock it pins with, because another group can raise it without this
+  group's machine lock. It does not refuse on prepared intents:
   they publish above the closure. Below the floor it refuses with
   `AsOfHistoryUnavailableError`, which carries the floor; above the closure
   with `ErrAsOfNotClosed`. A cut applies at most `MaxAsOfUndoBytes` (4 MiB) of
@@ -74,6 +84,9 @@ index lookup does not see current postings.
 - **Arming.** A group's first as-of read arms its window with the floor at the
   commit clock, so that read is refused below it. A group with no as-of read
   for `MaxAsOfAge` of commit-clock progress disarms and returns its segments.
+  Disarming runs on the group's own applies; a group that stops applying stays
+  armed, but its segments are the first any other group reclaims, so idle
+  disarm is not needed to keep the bound.
 
 ## What it costs
 
@@ -82,10 +95,12 @@ index lookup does not see current postings.
   check per described mutation and per accepted entry. No allocation, no byte
   in the primary store, nothing in the WAL.
 - **Armed:** one copy of each changed row's before-image into the window, and
-  on the batch path one more into the staging buffer, with no allocation once
-  the pool's segments exist. Measured on an M4 Max under load:
-  about 15 ns per 256-byte row and 75 ns per 4 KiB row appended
-  (`BenchmarkBeforeImageWindowAppend`), against 25-125 µs for a single-row
+  on the batch path one more into the staging buffer, one atomic stamp and one
+  uncontended segment-lock acquisition per apply, with no allocation once the
+  pool's segments exist. Measured on an M4 Max under load:
+  about 20 ns per 256-byte row and 85 ns per 4 KiB row appended, each as
+  its own apply with its stamp and lock (`BenchmarkBeforeImageWindowAppend`),
+  against 25-125 µs for a single-row
   apply. An as-of point read over a window of 4,000 records costs about
   0.3 µs with no allocation (`BenchmarkAsOfPointRead`).
 - **Space:** at most the pool, and per group about write rate x 6 s x
@@ -107,8 +122,7 @@ generation" store capability that does not exist).
 2. **Reach older than the window:** 6 s at most, less when write bursts fill
    the pool.
 3. **Serve the first read of a cold group** below the commit clock at the time
-   it arms. A group that stops applying keeps its segments until its next
-   apply or reset, because idleness is measured on its own commit clock.
+   it arms.
 4. **Scan.** This step serves point reads; range and scan undo, the wire and
    gateway path (`ReadStale` answered as of `T`, the refusal carrying the
    floor, one `T` across legs), and index lookups through SQL come next.
