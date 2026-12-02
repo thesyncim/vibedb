@@ -64,6 +64,11 @@ type OrdinaryTransportOptions struct {
 	MaxReconnectDelay  time.Duration
 	WriteDeadline      DeadlineFunc
 	RetainedFrameBytes int
+	// BootIncarnation is this process's nonzero boot incarnation. Every new
+	// outbound stream opens with a hello: one ping frame carrying it, so the
+	// receiver knows the sender's incarnation from first contact on every
+	// (re)connection, however busy the stream is afterwards.
+	BootIncarnation uint64
 	// OnPeerDisconnect is an optional nonblocking callback invoked when an
 	// active peer stream drops or an outbound dial/write fails while the peer
 	// worker is still live.
@@ -535,9 +540,16 @@ type ordinaryPeer struct {
 	connections   atomic.Uint64
 	sentFrames    atomic.Uint64
 	sentBytes     atomic.Uint64
-	failureMu     sync.Mutex
-	lastFailure   PeerFailure
-	_             [64]byte
+	// pingFrames and pingActive belong to the single PingIdlePeers caller:
+	// the sentFrames count it last saw and the epoch time, in nanoseconds,
+	// at which it last saw that count change or sent a ping. Zero means
+	// never. The send path touches neither; idleness is read from the
+	// sentFrames counter it already maintains.
+	pingFrames  uint64
+	pingActive  int64
+	failureMu   sync.Mutex
+	lastFailure PeerFailure
+	_           [64]byte
 }
 
 const (
@@ -556,15 +568,16 @@ const (
 // One worker and one persistent authenticated stream belong to each peer, so a
 // stalled peer cannot block another peer's queue or writer.
 type OrdinaryTransport struct {
-	registry      *StaticRegistry
-	dialer        OrdinaryDialer
-	queueLimits   QueueLimits
-	coalesce      CoalesceLimits
-	wait          DelayWaitFunc
+	registry         *StaticRegistry
+	dialer           OrdinaryDialer
+	queueLimits      QueueLimits
+	coalesce         CoalesceLimits
+	wait             DelayWaitFunc
 	backoff          ReconnectBackoff
 	maxBackoff       time.Duration
 	writeDeadline    DeadlineFunc
 	onPeerDisconnect func(NodeID)
+	boot             uint64
 	frames           boundedFrameBufferCache
 
 	// peers and byNode are mutated only under mu. Hot-path lookups read the
@@ -576,6 +589,10 @@ type OrdinaryTransport struct {
 
 	// mu serializes cold control-plane peer membership changes.
 	mu sync.Mutex
+	// epoch anchors PingIdlePeers' times on the monotonic clock of the pulse
+	// that calls it. pingScratch is reused under mu by PingIdlePeers.
+	epoch       time.Time
+	pingScratch []*ordinaryPeer
 	// enforceGlobalBytes is a monotonic latch enabled only when the sum of
 	// configured per-peer byte limits exceeds queueLimits.GlobalBytes. While
 	// false, per-peer limits mathematically bound global frames and bytes, so
@@ -610,13 +627,14 @@ func NewOrdinaryTransport(options OrdinaryTransportOptions) (*OrdinaryTransport,
 		queueLimits: options.Queue, coalesce: options.Coalesce,
 		wait: options.Wait, backoff: options.Backoff,
 		maxBackoff: options.MaxReconnectDelay, writeDeadline: options.WriteDeadline,
-		onPeerDisconnect: options.OnPeerDisconnect,
+		onPeerDisconnect: options.OnPeerDisconnect, boot: options.BootIncarnation,
 		frames: newBoundedFrameBufferCache(
 			options.Queue.GlobalFrames, options.Queue.GlobalBytes, retain,
 		),
 		peers:   make([]*ordinaryPeer, 0, len(options.Peers)),
 		byNode:  make(map[NodeID]*ordinaryPeer, len(options.Peers)),
 		started: make(chan struct{}), ctx: ctx, cancel: cancel,
+		epoch: time.Now(),
 	}
 	for _, node := range options.Peers {
 		peer := transport.newPeer(node)
@@ -673,7 +691,7 @@ func validateOrdinaryTransportOptions(options OrdinaryTransportOptions, retain i
 	coalesce := options.Coalesce
 	minimumOwnedBytes, _, _ := framedFrameCapacity(FrameHeaderBytes, retain)
 	if options.Registry == nil || options.Dialer == nil || options.Wait == nil ||
-		options.Backoff == nil || options.WriteDeadline == nil ||
+		options.Backoff == nil || options.WriteDeadline == nil || options.BootIncarnation == 0 ||
 		peers > AbsoluteMaxTransportPeers ||
 		queue.PerPeerFrames <= 0 || queue.PerPeerFrames > AbsoluteMaxQueuedFrames ||
 		queue.GlobalFrames < queue.PerPeerFrames || queue.GlobalFrames > AbsoluteMaxQueuedFrames ||
@@ -1300,6 +1318,86 @@ func (transport *OrdinaryTransport) publishReservation(
 	return nil
 }
 
+// sinceEpoch returns now on the transport's monotonic epoch, never zero.
+func (transport *OrdinaryTransport) sinceEpoch(now time.Time) int64 {
+	return max(int64(now.Sub(transport.epoch)), 1)
+}
+
+// PingIdlePeers queues one node-pair ping, carrying bootIncarnation, to every
+// running peer that has written no frame, and been sent no ping, for at least
+// idle by now. Idleness is read from the peer's written-frame counter between
+// calls, so it is exact to one call (one pulse) and the send path does no
+// extra work. It returns how many pings were queued. A peer whose queue is
+// full is skipped: it is already carrying traffic. Only one goroutine calls it. A ping proves to the receiver only that
+// this process and its transport are alive, never that a group makes
+// progress.
+func (transport *OrdinaryTransport) PingIdlePeers(now time.Time, bootIncarnation uint64, idle time.Duration) int {
+	if transport == nil || transport.state.Load() != transportRunning ||
+		context.Cause(transport.ctx) != nil || bootIncarnation == 0 || idle <= 0 {
+		return 0
+	}
+	transport.mu.Lock()
+	peers := transport.pingScratch[:0]
+	for _, peer := range transport.peers {
+		if peer != nil {
+			peers = append(peers, peer)
+		}
+	}
+	transport.pingScratch = peers
+	transport.mu.Unlock()
+	at := transport.sinceEpoch(now)
+	sent := 0
+	for _, peer := range peers {
+		if frames := peer.sentFrames.Load(); frames != peer.pingFrames {
+			peer.pingFrames, peer.pingActive = frames, at
+		}
+		if peer.pingActive != 0 && at-peer.pingActive < int64(idle) {
+			continue
+		}
+		if transport.sendPing(peer.node, bootIncarnation) == nil {
+			peer.pingActive = at
+			sent++
+		}
+	}
+	return sent
+}
+
+func (transport *OrdinaryTransport) sendPing(node NodeID, bootIncarnation uint64) error {
+	plan := outboundFramePlan{
+		kind: frameKindPing, destination: node,
+		payloadSize: PingPayloadBytes, frameSize: FrameHeaderBytes + PingPayloadBytes,
+	}
+	if transport.lookupPeer(node) == nil {
+		// Never re-add a peer that was removed while this ping was pending.
+		return ErrBackpressure
+	}
+	ownedSize, _, _ := framedFrameCapacity(plan.frameSize, transport.frames.retain)
+	peer, err := transport.reserveOutbound(plan, ownedSize)
+	if err != nil {
+		return err
+	}
+	storage, err := transport.frames.getFramedShard(plan.frameSize, int(peer.cacheShard))
+	if err != nil {
+		transport.unwindReservation(peer, ownedSize)
+		return err
+	}
+	frame, err := AppendPing(storage.bytes[:0], bootIncarnation)
+	if err != nil || len(frame) != plan.frameSize ||
+		len(storage.record) < StreamRecordHeaderBytes+plan.frameSize {
+		transport.unwindReservation(peer, ownedSize)
+		transport.frames.put(storage)
+		return ErrInvalidTransport
+	}
+	storage.bytes = frame
+	binary.BigEndian.PutUint32(storage.record[:StreamRecordHeaderBytes], uint32(plan.frameSize))
+	if err := transport.publishReservation(peer, storage, plan.frameSize, ownedSize); err != nil {
+		transport.frames.put(storage)
+		return err
+	}
+	peer.notify()
+	return nil
+}
+
 func (transport *OrdinaryTransport) unwindReservation(peer *ordinaryPeer, ownedSize int) {
 	frameBytes := int64(ownedSize)
 	peer.mu.Lock()
@@ -1446,6 +1544,16 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 				failures = saturatingIncrement(failures)
 				continue
 			}
+			if helloErr := transport.writeHello(candidate); helloErr != nil {
+				transport.recordPeerFailure(peer, peerFailurePhaseWrite, nil, helloErr)
+				_ = candidate.Close()
+				peer.writeFailures.Add(1)
+				if context.Cause(peer.ctx) == nil {
+					transport.notifyPeerDisconnect(peer)
+				}
+				failures = saturatingIncrement(failures)
+				continue
+			}
 			connection = candidate
 			transport.setConnection(peer, connection)
 			peer.connections.Add(1)
@@ -1534,6 +1642,25 @@ func (transport *OrdinaryTransport) runPeer(peer *ordinaryPeer) {
 		transport.commitPeerBatch(peer, frames)
 		failures = 0
 	}
+}
+
+// writeHello opens a new stream with one ping frame carrying this process's
+// boot incarnation. The receiver requires it as the stream's first frame.
+func (transport *OrdinaryTransport) writeHello(connection PeerConnection) error {
+	var record [StreamRecordHeaderBytes + FrameHeaderBytes + PingPayloadBytes]byte
+	binary.BigEndian.PutUint32(record[:StreamRecordHeaderBytes], FrameHeaderBytes+PingPayloadBytes)
+	frame, err := AppendPing(record[StreamRecordHeaderBytes:StreamRecordHeaderBytes], transport.boot)
+	if err != nil || len(frame) != FrameHeaderBytes+PingPayloadBytes {
+		return ErrInvalidTransport
+	}
+	deadline := transport.writeDeadline()
+	if deadline.IsZero() {
+		return ErrInvalidTransport
+	}
+	if err := connection.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	return writeFull(connection, record[:])
 }
 
 func (transport *OrdinaryTransport) notifyPeerDisconnect(peer *ordinaryPeer) {

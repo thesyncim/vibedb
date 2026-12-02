@@ -343,6 +343,7 @@ func TestThreeNodeRF3QuiescentAutomaticFailoverOnLeaderDisconnect(t *testing.T) 
 		peer, err := NewAuthenticatedExecutionPeerRuntime(AuthenticatedExecutionPeerOptions{
 			Registry: registries[index], TLS: peerTLS[index], Dial: dial,
 			Listener: listeners[index], HandshakeDeadline: deadline, MaxInboundStreams: 8,
+			TickInterval: 20 * time.Millisecond,
 			Execution: ExecutionOptions{
 				Registry: serving, Lanes: laneSet,
 				Members:       []raftmember.RuntimeIdentity{runtimes[index].Identity()},
@@ -614,8 +615,9 @@ func (l *silentBlackholeListener) Accept() (net.Conn, error) {
 
 // TestThreeNodeRF3QuiescentAutomaticFailoverOnSilentBlackhole verifies that
 // even on a silent blackhole partition (no TCP FIN/RST sent) while all 3 nodes
-// are in idle quiescence, ReadDeadline expiry fires OnPeerDisconnect -> WakeAll
-// and the surviving quorum automatically elects a new leader.
+// are in idle quiescence, the survivors stop hearing the leader's node, its
+// liveness lapses on their own monotonic clocks, the groups it leads wake, and
+// the surviving quorum automatically elects a new leader.
 func TestThreeNodeRF3QuiescentAutomaticFailoverOnSilentBlackhole(t *testing.T) {
 	const voters = 3
 	runtimes := make([]*raftmember.Runtime, voters)
@@ -743,6 +745,7 @@ func TestThreeNodeRF3QuiescentAutomaticFailoverOnSilentBlackhole(t *testing.T) {
 		peer, err := NewAuthenticatedExecutionPeerRuntime(AuthenticatedExecutionPeerOptions{
 			Registry: registries[index], TLS: peerTLS[index], Dial: dial,
 			Listener: listeners[index], HandshakeDeadline: writeDeadline, MaxInboundStreams: 8,
+			TickInterval: 20 * time.Millisecond,
 			Execution: ExecutionOptions{
 				Registry: serving, Lanes: laneSet,
 				Members:       []raftmember.RuntimeIdentity{runtimes[index].Identity()},

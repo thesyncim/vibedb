@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
 
@@ -237,7 +238,8 @@ func NewAuthenticatedPeerRuntime(options AuthenticatedPeerOptions) (*Authenticat
 		options.Listener == nil || options.HandshakeDeadline == nil ||
 		options.Owner.Outbound != nil || options.Transport.Registry != nil ||
 		options.Owner.MembershipAuthority != nil ||
-		options.Transport.Dialer != nil || options.Receiver.Registry != nil ||
+		options.Transport.Dialer != nil || options.Transport.BootIncarnation != 0 ||
+		options.Receiver.Registry != nil ||
 		options.Receiver.Handle != nil || identity.Node != options.Registry.LocalNode() ||
 		identity.TrustDomain != options.Registry.TrustDomain() {
 		return nil, ErrInvalidPeerServer
@@ -245,6 +247,10 @@ func NewAuthenticatedPeerRuntime(options AuthenticatedPeerOptions) (*Authenticat
 	var peerOwner atomic.Pointer[Owner]
 	transportOptions := options.Transport
 	transportOptions.Registry = options.Registry
+	transportOptions.BootIncarnation = multiraft.NewBootIncarnation()
+	if options.Owner.Host != nil {
+		transportOptions.BootIncarnation = options.Owner.Host.BootIncarnation()
+	}
 	transportOptions.Dialer = rafttransport.TLSOrdinaryDialer{
 		TLS: options.TLS, Dial: options.Dial,
 		HandshakeDeadline: options.HandshakeDeadline,

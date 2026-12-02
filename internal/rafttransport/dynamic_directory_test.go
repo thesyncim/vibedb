@@ -545,7 +545,8 @@ func TestEmptyTransportEnrollsAndRetiresBoundedPeer(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := OrdinaryTransportOptions{
-		Registry: registry,
+		BootIncarnation: testBootIncarnation,
+		Registry:        registry,
 		Dialer: ordinaryDialFunc(func(ctx context.Context, _ NodeID) (PeerConnection, error) {
 			select {
 			case <-ctx.Done():
@@ -580,8 +581,13 @@ func TestEmptyTransportEnrollsAndRetiresBoundedPeer(t *testing.T) {
 	if _, err := transport.Stats(remote); !errors.Is(err, ErrNodeNotFound) {
 		t.Fatalf("enrollment allocated an idle queue: %v", err)
 	}
+	var retired []NodeID
+	registry.OnPeerRetired(func(node NodeID) { retired = append(retired, node) })
 	if err := transport.RetirePeer(remote); err != nil {
 		t.Fatalf("RetirePeer: %v", err)
+	}
+	if len(retired) != 1 || retired[0] != remote {
+		t.Fatalf("retirement hook saw %v, want exactly %v", retired, remote)
 	}
 	if _, err := transport.Stats(remote); !errors.Is(err, ErrNodeNotFound) {
 		t.Fatalf("Stats after retirement = %v, want ErrNodeNotFound", err)

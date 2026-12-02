@@ -130,13 +130,63 @@ func (identity RuntimeIdentity) AppliedSourceOwner() AppliedSourceOwner {
 
 // OutboundMessage is borrowed only for the duration of the DriveReady callback.
 // A caller retaining it must clone Message before returning. Exactly one of
-// Message and Authority is set.
+// Message and Authority is set. Quiescence is present only beside an
+// empty-context MsgHeartbeat or MsgHeartbeatResp.
 type OutboundMessage struct {
 	Group     GroupKey
 	From      uint64
 	To        uint64
 	Message   *pb.Message
 	Authority *raftauthority.Message
+	// Quiescence is nil unless a marker rides beside the heartbeat; it is a
+	// pointer so the common unmarked message carries one word, not the tuple.
+	Quiescence *QuiescenceMarker
+}
+
+// QuiescenceMarker is the exact tuple an idle group agrees to quiesce under.
+// The leader offers it beside its heartbeats; a follower that matches every
+// field echoes it beside its heartbeat response, and the leader stops ticking
+// only after every voter has echoed the tuple it currently offers. Incarnation
+// is the leader process's boot incarnation, drawn once per process and never
+// persisted, so an echo or offer from before a restart never matches. Epoch
+// numbers the leader's offers for the group within that process: every new
+// offer, including one that repeats an earlier tuple after a wake, takes a
+// new epoch, so an echo from an earlier round never completes a later one. It
+// is carried beside the Raft message because the heartbeat context belongs to
+// etcd's read-only path. The zero value (Term == 0) means absent.
+type QuiescenceMarker struct {
+	Term        uint64
+	Commit      uint64
+	Leader      uint64
+	Incarnation uint64
+	Epoch       uint64
+}
+
+// QuiescenceMarkerBytes is the fixed wire width of a present marker.
+const QuiescenceMarkerBytes = 40
+
+// Present reports whether a marker is carried.
+func (marker QuiescenceMarker) Present() bool { return marker.Term != 0 }
+
+// Valid reports whether every field is in its canonical nonzero domain.
+func (marker QuiescenceMarker) Valid() bool {
+	return marker.Term != 0 && marker.Commit != 0 && marker.Leader != 0 && marker.Incarnation != 0 &&
+		marker.Epoch != 0
+}
+
+// CarriesQuiescence reports whether message may carry a quiescence marker: an
+// empty-context heartbeat or heartbeat response. A ReadIndex heartbeat (with a
+// context) never carries one.
+func CarriesQuiescence(message *pb.Message) bool {
+	if message == nil || len(message.GetContext()) != 0 {
+		return false
+	}
+	switch message.GetType() {
+	case pb.MsgHeartbeat, pb.MsgHeartbeatResp:
+		return true
+	default:
+		return false
+	}
 }
 
 // ReadyWorkspace is zero-value scratch for one serialized DriveReady lane. A

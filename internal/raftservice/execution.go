@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -47,6 +48,13 @@ type ExecutionOwners struct {
 	byGroup atomic.Pointer[executionOwnerGroups]
 	pulse   <-chan struct{}
 	ticks   []chan struct{}
+
+	// liveness and pinger are installed once by the authenticated peer
+	// composition before Run; both are nil without one.
+	liveness *peerLiveness
+	pinger   livenessPinger
+	boot     uint64
+	now      func() time.Time
 
 	state   atomic.Uint32
 	started chan struct{}
@@ -327,6 +335,9 @@ func (owners *ExecutionOwners) fanoutTicks(ctx context.Context) {
 				owners.pulse = nil
 				continue
 			}
+			// Node liveness runs on every pulse, independent of whether any
+			// lane has an active group: it is what wakes quiesced groups.
+			owners.pulseLiveness()
 			for lane, tick := range owners.ticks {
 				if !owners.owners[lane].hasActiveGroups() {
 					continue
@@ -341,6 +352,13 @@ func (owners *ExecutionOwners) fanoutTicks(ctx context.Context) {
 }
 
 func (owners *ExecutionOwners) HandleInbound(ctx context.Context, inbound rafttransport.Inbound) error {
+	if owners != nil && owners.liveness != nil {
+		owners.liveness.observe(inbound.Node, inbound.Ping)
+	}
+	if inbound.Ping != 0 {
+		// A ping is node-level liveness only; it belongs to no group.
+		return nil
+	}
 	owner, err := owners.owner(inbound.Group)
 	if err != nil {
 		return err
@@ -367,6 +385,70 @@ func (owners *ExecutionOwners) WakeGroup(ctx context.Context, group raftmember.G
 		return err
 	}
 	return owner.WakeGroup(ctx, group)
+}
+
+// peerRetirementSource reports physical peer retirements; node liveness drops
+// a retired peer instead of reporting it lapsed forever.
+type peerRetirementSource interface {
+	OnPeerRetired(func(rafttransport.NodeID))
+}
+
+// livenessPinger queues node-pair pings to peers whose streams are idle.
+type livenessPinger interface {
+	PingIdlePeers(now time.Time, bootIncarnation uint64, idle time.Duration) int
+}
+
+// installLiveness wires node-pair liveness before Run. Without it a peer
+// disconnect falls back to waking every group.
+func (owners *ExecutionOwners) installLiveness(
+	local rafttransport.NodeID,
+	tickInterval time.Duration,
+	peers []rafttransport.NodeID,
+	resolver memberNodeResolver,
+	pinger livenessPinger,
+) {
+	if owners == nil || tickInterval <= 0 {
+		return
+	}
+	sinks := make([]nodeWakeSink, 0, len(owners.owners))
+	for _, owner := range owners.owners {
+		owner.nodeWakes.resolver = resolver
+		sinks = append(sinks, owner)
+	}
+	owners.liveness = newPeerLiveness(local, tickInterval, peers, sinks)
+	if source, ok := resolver.(peerRetirementSource); ok {
+		source.OnPeerRetired(owners.liveness.forget)
+	}
+	owners.pinger = pinger
+	owners.boot = owners.lanes.BootIncarnation()
+	if owners.now == nil {
+		owners.now = time.Now
+	}
+}
+
+func (owners *ExecutionOwners) pulseLiveness() {
+	if owners.liveness == nil {
+		return
+	}
+	now := owners.now()
+	owners.liveness.check(now)
+	if owners.pinger != nil {
+		owners.pinger.PingIdlePeers(now, owners.boot, owners.liveness.pingAfter)
+	}
+}
+
+// peerDisconnected handles one peer stream failure. With node liveness the
+// peer lapses and only the groups it leads wake; without it every group
+// wakes, as before liveness existed.
+func (owners *ExecutionOwners) peerDisconnected(node rafttransport.NodeID) {
+	if owners == nil {
+		return
+	}
+	if owners.liveness != nil {
+		owners.liveness.disconnect(node)
+		return
+	}
+	owners.NotifyPeerDisconnect()
 }
 
 // NotifyPeerDisconnect signals every execution lane without blocking to wake

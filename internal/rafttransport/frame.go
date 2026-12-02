@@ -35,6 +35,13 @@ const (
 	// generation protocol. Raft reconciles term, log and configuration position.
 	FrameHeaderBytes          = 100
 	AuthorityFrameHeaderBytes = FrameHeaderBytes + 40
+	// QuiescenceFrameHeaderBytes is an ordinary frame header extended by one
+	// quiescence marker (term, commit, leader, boot incarnation, offer epoch). The
+	// extension is present exactly when frameFlagQuiescence is set.
+	QuiescenceFrameHeaderBytes = FrameHeaderBytes + raftmember.QuiescenceMarkerBytes
+	// PingPayloadBytes is the node-pair ping payload: the sender's boot
+	// incarnation. A ping frame carries no group and no members.
+	PingPayloadBytes = 8
 	// MaxFrameBytes lets an authenticated stream reader reject a declared length
 	// before allocating a frame buffer.
 	MaxFrameBytes = AuthorityFrameHeaderBytes + raftmodel.MaxInboundMessageBytes
@@ -42,21 +49,34 @@ const (
 	frameCodecFormat   uint16 = 2
 	frameKindOrdinary  byte   = 1
 	frameKindAuthority byte   = 2
+	frameKindPing      byte   = 3
+
+	// frameFlagQuiescence marks an ordinary heartbeat or heartbeat-response
+	// frame whose header carries a quiescence marker.
+	frameFlagQuiescence byte = 1
 )
 
 var frameMagic = [4]byte{'V', 'D', 'R', 'F'}
 
 // Inbound owns Message and detaches it from the caller's frame buffer. Exactly
-// one of Message and Authority is set.
+// one of Message, Authority and a nonzero Ping is set. Node is always the
+// authenticated sending node. Quiescence is a value, present (nonzero) only
+// beside an// empty-context heartbeat or heartbeat response. A ping has no Group and no
+// From: it proves only that Node's process and transport are alive, and Ping
+// is that process's boot incarnation.
 type Inbound struct {
-	Group     raftmember.GroupKey
-	From      uint64
-	Message   *pb.Message
-	Authority *raftauthority.Message
+	Group      raftmember.GroupKey
+	From       uint64
+	Node       NodeID
+	Message    *pb.Message
+	Authority  *raftauthority.Message
+	Quiescence raftmember.QuiescenceMarker
+	Ping       uint64
 }
 
 type frameHeader struct {
 	kind        byte
+	flags       byte
 	group       raftmember.GroupKey
 	roster      [32]byte
 	version     uint64
@@ -67,6 +87,7 @@ type frameHeader struct {
 
 type outboundFramePlan struct {
 	kind        byte
+	flags       byte
 	destination NodeID
 	roster      [32]byte
 	version     uint64
@@ -126,6 +147,9 @@ func (registry *StaticRegistry) preflightOutbound(
 	if !ok {
 		return outboundFramePlan{}, fmt.Errorf("%w: missing committed authority", ErrUnauthorized)
 	}
+	if outbound.Quiescence != nil && outbound.Message == nil {
+		return outboundFramePlan{}, fmt.Errorf("%w: quiescence marker without a heartbeat", ErrInvalidFrame)
+	}
 	if outbound.Authority != nil {
 		roster, ok := registry.rosterDigest(outbound.Group)
 		if !ok {
@@ -148,6 +172,15 @@ func (registry *StaticRegistry) preflightOutbound(
 	}
 	if size > raftmodel.MaxInboundMessageBytes {
 		return outboundFramePlan{}, fmt.Errorf("%w: payload bytes %d", ErrFrameTooLarge, size)
+	}
+	if outbound.Quiescence != nil {
+		if err := validateQuiescenceMarker(*outbound.Quiescence, outbound.Message); err != nil {
+			return outboundFramePlan{}, err
+		}
+		return outboundFramePlan{
+			kind: frameKindOrdinary, flags: frameFlagQuiescence, destination: destination,
+			payloadSize: size, frameSize: QuiescenceFrameHeaderBytes + size,
+		}, nil
 	}
 	return outboundFramePlan{
 		kind:        frameKindOrdinary,
@@ -234,6 +267,14 @@ func (registry *StaticRegistry) appendOutbound(
 	if plan.kind == frameKindAuthority {
 		headerBytes = AuthorityFrameHeaderBytes
 	}
+	if plan.flags == frameFlagQuiescence {
+		if plan.kind != frameKindOrdinary || outbound.Quiescence == nil {
+			return dst, ErrUnsupportedFrame
+		}
+		headerBytes = QuiescenceFrameHeaderBytes
+	} else if plan.flags != 0 || outbound.Quiescence != nil {
+		return dst, ErrUnsupportedFrame
+	}
 	if plan.frameSize < headerBytes || plan.payloadSize != plan.frameSize-headerBytes ||
 		len(dst) > math.MaxInt-plan.frameSize {
 		return dst, ErrFrameTooLarge
@@ -273,7 +314,7 @@ func (registry *StaticRegistry) appendOutbound(
 	copy(header[0:4], frameMagic[:])
 	binary.BigEndian.PutUint16(header[4:6], frameCodecFormat)
 	header[6] = plan.kind
-	header[7] = 0
+	header[7] = plan.flags
 	appendGroupKey(header[8:80], outbound.Group)
 	binary.BigEndian.PutUint64(header[80:88], outbound.From)
 	binary.BigEndian.PutUint64(header[88:96], outbound.To)
@@ -282,7 +323,68 @@ func (registry *StaticRegistry) appendOutbound(
 		copy(header[100:132], plan.roster[:])
 		binary.BigEndian.PutUint64(header[132:140], plan.version)
 	}
+	if plan.flags == frameFlagQuiescence {
+		putQuiescenceMarker(header[100:132], *outbound.Quiescence)
+	}
 	return dst, nil
+}
+
+// AppendPing appends one node-pair ping frame carrying the sender's boot
+// incarnation. The frame has no group or members; the authenticated stream
+// names the sender.
+func AppendPing(dst []byte, bootIncarnation uint64) ([]byte, error) {
+	if bootIncarnation == 0 {
+		return dst, fmt.Errorf("%w: zero boot incarnation", ErrInvalidFrame)
+	}
+	start := len(dst)
+	dst = slices.Grow(dst, FrameHeaderBytes+PingPayloadBytes)
+	dst = dst[:start+FrameHeaderBytes+PingPayloadBytes]
+	frame := dst[start:]
+	clear(frame)
+	copy(frame[0:4], frameMagic[:])
+	binary.BigEndian.PutUint16(frame[4:6], frameCodecFormat)
+	frame[6] = frameKindPing
+	binary.BigEndian.PutUint32(frame[96:100], PingPayloadBytes)
+	binary.BigEndian.PutUint64(frame[FrameHeaderBytes:], bootIncarnation)
+	return dst, nil
+}
+
+func putQuiescenceMarker(dst []byte, marker raftmember.QuiescenceMarker) {
+	binary.BigEndian.PutUint64(dst[0:8], marker.Term)
+	binary.BigEndian.PutUint64(dst[8:16], marker.Commit)
+	binary.BigEndian.PutUint64(dst[16:24], marker.Leader)
+	binary.BigEndian.PutUint64(dst[24:32], marker.Incarnation)
+	binary.BigEndian.PutUint64(dst[32:40], marker.Epoch)
+}
+
+func openQuiescenceMarker(src []byte) raftmember.QuiescenceMarker {
+	return raftmember.QuiescenceMarker{
+		Term:        binary.BigEndian.Uint64(src[0:8]),
+		Commit:      binary.BigEndian.Uint64(src[8:16]),
+		Leader:      binary.BigEndian.Uint64(src[16:24]),
+		Incarnation: binary.BigEndian.Uint64(src[24:32]),
+		Epoch:       binary.BigEndian.Uint64(src[32:40]),
+	}
+}
+
+// validateQuiescenceMarker binds a marker to the exact heartbeat it rides
+// on: the leader's heartbeat names itself as Leader, a follower's response
+// names its destination, and both carry the message's term.
+func validateQuiescenceMarker(marker raftmember.QuiescenceMarker, message *pb.Message) error {
+	if !marker.Valid() || !raftmember.CarriesQuiescence(message) || marker.Term != message.GetTerm() {
+		return fmt.Errorf("%w: quiescence marker does not match its heartbeat", ErrInvalidFrame)
+	}
+	switch message.GetType() {
+	case pb.MsgHeartbeat:
+		if marker.Leader != message.GetFrom() {
+			return fmt.Errorf("%w: quiescence offer from a non-leader", ErrInvalidFrame)
+		}
+	case pb.MsgHeartbeatResp:
+		if marker.Leader != message.GetTo() {
+			return fmt.Errorf("%w: quiescence echo to a non-leader", ErrInvalidFrame)
+		}
+	}
+	return nil
 }
 
 // DecodeInbound admits and decodes one complete canonical frame. The
@@ -296,6 +398,9 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	header, payload, err := parseFrame(frame)
 	if err != nil {
 		return Inbound{}, err
+	}
+	if header.kind == frameKindPing {
+		return Inbound{Node: authenticated.Node, Ping: binary.BigEndian.Uint64(payload)}, nil
 	}
 	if header.group.ClusterID != registry.trustDomain.ClusterID ||
 		header.group.ClusterIncarnation != registry.trustDomain.ClusterIncarnation {
@@ -314,7 +419,9 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 		if !ok || header.roster != roster {
 			return Inbound{}, fmt.Errorf("%w: read-authority enrollment digest differs", ErrUnauthorized)
 		}
-		return registry.decodeAuthorityInbound(header, payload)
+		inbound, err := registry.decodeAuthorityInbound(header, payload)
+		inbound.Node = authenticated.Node
+		return inbound, err
 	}
 	if err := preflightOrdinaryPayload(payload); err != nil {
 		return Inbound{}, err
@@ -326,6 +433,13 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	}
 	if message.GetFrom() != header.from || message.GetTo() != header.to {
 		return Inbound{}, fmt.Errorf("%w: outer and protobuf member IDs differ", ErrInvalidFrame)
+	}
+	var marker raftmember.QuiescenceMarker
+	if header.flags == frameFlagQuiescence {
+		marker = openQuiescenceMarker(frame[FrameHeaderBytes:QuiescenceFrameHeaderBytes])
+		if err := validateQuiescenceMarker(marker, message); err != nil {
+			return Inbound{}, err
+		}
 	}
 	if _, err := raftmember.MeasureOrdinaryMessage(message); err != nil {
 		return Inbound{}, classifyOrdinaryError(err)
@@ -349,6 +463,12 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	authorityErr := validateAuthorizedMessage(view, message, false)
 	message.Entries = entries
 	if authorityErr != nil {
+		if message.GetType() == pb.MsgHeartbeatResp && retiredOutboundSource(view, message) {
+			// A just-removed member that has not yet applied its removal
+			// may still answer or probe with a heartbeat response. It is
+			// dropped, not treated as a stream fault.
+			return Inbound{}, fmt.Errorf("%w: %w", authorityErr, ErrRetiredSourceResponse)
+		}
 		return Inbound{}, authorityErr
 	}
 	// Canonical wire encoding (minimal tags/varints/lengths, strictly ascending
@@ -358,7 +478,11 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	if discardCommittedPrefix {
 		message.Entries = nil
 	}
-	return Inbound{Group: header.group, From: header.from, Message: message}, nil
+	inbound := Inbound{Group: header.group, From: header.from, Node: authenticated.Node, Message: message}
+	if header.flags == frameFlagQuiescence {
+		inbound.Quiescence = marker
+	}
+	return inbound, nil
 }
 
 func (registry *StaticRegistry) decodeAuthorityInbound(
@@ -406,11 +530,16 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 	}
 	if !bytes.Equal(frame[0:4], frameMagic[:]) ||
 		binary.BigEndian.Uint16(frame[4:6]) != frameCodecFormat ||
-		(frame[6] != frameKindOrdinary && frame[6] != frameKindAuthority) || frame[7] != 0 {
+		(frame[6] != frameKindOrdinary && frame[6] != frameKindAuthority && frame[6] != frameKindPing) ||
+		(frame[7] != 0 && !(frame[6] == frameKindOrdinary && frame[7] == frameFlagQuiescence)) {
 		return frameHeader{}, nil, fmt.Errorf("%w: magic, format, kind, or flags", ErrUnsupportedFrame)
+	}
+	if frame[6] == frameKindPing {
+		return parsePingFrame(frame)
 	}
 	header := frameHeader{
 		kind:        frame[6],
+		flags:       frame[7],
 		group:       openGroupKey(frame[8:80]),
 		from:        binary.BigEndian.Uint64(frame[80:88]),
 		to:          binary.BigEndian.Uint64(frame[88:96]),
@@ -428,6 +557,15 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 			return frameHeader{}, nil, fmt.Errorf("%w: missing authority fence", ErrInvalidFrame)
 		}
 	}
+	if header.flags == frameFlagQuiescence {
+		headerBytes = QuiescenceFrameHeaderBytes
+		if len(frame) < headerBytes {
+			return frameHeader{}, nil, fmt.Errorf("%w: truncated quiescence header", ErrInvalidFrame)
+		}
+		if !openQuiescenceMarker(frame[FrameHeaderBytes:QuiescenceFrameHeaderBytes]).Valid() {
+			return frameHeader{}, nil, fmt.Errorf("%w: noncanonical quiescence marker", ErrInvalidFrame)
+		}
+	}
 	if err := validateFrameGroup(header.group); err != nil {
 		return frameHeader{}, nil, err
 	}
@@ -441,6 +579,25 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 		return frameHeader{}, nil, fmt.Errorf("%w: payload length mismatch", ErrInvalidFrame)
 	}
 	return header, frame[headerBytes:], nil
+}
+
+// parsePingFrame admits one exact node-pair ping: a zero group, zero members
+// and an eight-byte nonzero boot incarnation.
+func parsePingFrame(frame []byte) (frameHeader, []byte, error) {
+	if len(frame) != FrameHeaderBytes+PingPayloadBytes ||
+		binary.BigEndian.Uint32(frame[96:100]) != PingPayloadBytes {
+		return frameHeader{}, nil, fmt.Errorf("%w: ping frame length", ErrInvalidFrame)
+	}
+	for _, b := range frame[8:96] {
+		if b != 0 {
+			return frameHeader{}, nil, fmt.Errorf("%w: ping frame carries routing", ErrInvalidFrame)
+		}
+	}
+	payload := frame[FrameHeaderBytes:]
+	if binary.BigEndian.Uint64(payload) == 0 {
+		return frameHeader{}, nil, fmt.Errorf("%w: zero boot incarnation", ErrInvalidFrame)
+	}
+	return frameHeader{kind: frameKindPing, payloadSize: PingPayloadBytes}, payload, nil
 }
 
 func appendGroupKey(dst []byte, group raftmember.GroupKey) {

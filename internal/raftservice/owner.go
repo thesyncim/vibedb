@@ -973,6 +973,17 @@ type Owner struct {
 	transferNotify chan struct{}
 	wakeAllNotify  chan struct{}
 	wakeAllPending atomic.Bool
+	// nodeWakes holds node-scoped liveness wakes. They share wakeAllNotify as
+	// their signal; nodeWakePending is the level that survives a coalesced
+	// signal.
+	nodeWakes       nodeWakeSet
+	nodeWakePending atomic.Bool
+	// scannedLed is owner-goroutine state: the Host's quiescence entry count
+	// at the last scan for each lapsed node.
+	scannedLed map[rafttransport.NodeID]uint64
+	// uncountedEntries stands in for a Host that does not count quiescence
+	// entries: it changes on every read.
+	uncountedEntries atomic.Uint64
 
 	mu                   sync.Mutex
 	publishMu            sync.RWMutex
@@ -1100,6 +1111,50 @@ type wakeGroupHost interface {
 
 type wakeAllHost interface {
 	WakeAll() int
+}
+
+type wakeQuiescentHost interface {
+	WakeIfQuiescent(raftmember.GroupKey) (bool, error)
+}
+
+// wakeRefusingFollower wakes group when this replica refuses a client request
+// or read for it as a follower while holding it quiesced. A ping proves only
+// that the leader's node is alive, not that the group's lane on it makes
+// progress; a woken follower probes its agreed leader and, if that lane never
+// answers, campaigns after the normal election bound. The wake fires only on
+// a quiesced group, so it happens at most once per quiescence entry.
+func (owner *Owner) wakeRefusingFollower(group raftmember.GroupKey, status raftmember.RuntimeStatus) {
+	if status.LeaderID == status.MemberID {
+		return
+	}
+	if host, ok := owner.host.(wakeQuiescentHost); ok {
+		_, _ = host.WakeIfQuiescent(group)
+	}
+}
+
+// notLeader refuses a client request or read with NotLeaderError, waking the
+// group first when this replica is a follower holding it quiesced.
+func (owner *Owner) notLeader(group raftmember.GroupKey, status raftmember.RuntimeStatus) error {
+	owner.wakeRefusingFollower(group, status)
+	return &NotLeaderError{Status: status}
+}
+
+// markedMessageHost adopts an ordinary message with the quiescence marker the
+// transport delivered beside it.
+type markedMessageHost interface {
+	AdoptMarkedMessage(raftmember.GroupKey, *pb.Message, raftmember.QuiescenceMarker) error
+}
+
+// quiescentWakeHost wakes the quiesced groups a node-scoped liveness event
+// selects.
+type quiescentWakeHost interface {
+	WakeQuiescentGroups(multiraft.QuiescentMatch) int
+}
+
+// quiescenceEntriesHost reports entries into quiescence, so a repeated
+// level-triggered node wake can skip a scan that cannot select anything new.
+type quiescenceEntriesHost interface {
+	QuiescenceEntries() uint64
 }
 
 type MembershipAuthority interface {
@@ -1936,6 +1991,10 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			}
 			readyBlocked = false
 		}
+		if owner.nodeWakePending.Swap(false) {
+			owner.applyNodeWakes()
+			readyBlocked = false
+		}
 		if err := owner.advancePendingLeaderTransfers(); err != nil {
 			return owner.stop(err)
 		}
@@ -2171,6 +2230,9 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		case <-owner.wakeAllNotify:
 			if owner.wakeAllPending.Swap(false) && hasWakeAll {
 				wakeAllHost.WakeAll()
+			}
+			if owner.nodeWakePending.Swap(false) {
+				owner.applyNodeWakes()
 			}
 			readyBlocked = false
 			continue
@@ -2519,7 +2581,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 		}
 		if status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
 			status.Term != request.fence.Term {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		reply.waiter, reply.err = owner.registry.Enqueue(owner.host, request.group, request.data)
@@ -2538,7 +2600,11 @@ func (owner *Owner) handle(request ownerRequest) error {
 			// peer heartbeats keep quiescence permanently busy.
 			reply.err = nil
 		} else if request.inbound.Message != nil {
-			reply.err = owner.host.AdoptMessage(request.group, request.inbound.Message)
+			if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence.Present() {
+				reply.err = marked.AdoptMarkedMessage(request.group, request.inbound.Message, request.inbound.Quiescence)
+			} else {
+				reply.err = owner.host.AdoptMessage(request.group, request.inbound.Message)
+			}
 		} else if authorityHost, ok := owner.host.(authenticatedAuthorityInboundHost); ok &&
 			request.inbound.From != 0 {
 			reply.err = authorityHost.AdoptAuthenticatedAuthorityMessage(
@@ -2738,7 +2804,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 		}
 		if status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
 			status.Term != request.fence.Term {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		if authorityHost, ok := owner.host.(readAuthorityOwnerHost); ok {
@@ -2799,7 +2865,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			break
 		}
 		if status.Term != request.read.fence.Term {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		serving := ServingState{Identity: member.identity, Command: member.command, Status: status}
@@ -2822,6 +2888,9 @@ func (owner *Owner) handle(request ownerRequest) error {
 				}
 			}
 			if status.Applied < minApplied {
+				// A follower that cannot serve the cut yet, whether it parks
+				// or refuses the read, must not hold the group asleep.
+				owner.wakeRefusingFollower(request.group, status)
 				if request.read.waitApplied && request.read.delivery != nil {
 					// A fenced generation can never grant the pin a settle
 					// needs; refuse now exactly as the non-waiting path does.
@@ -2850,7 +2919,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			break
 		}
 		if status.LeaderID != member.identity.MemberID {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		if request.read.staleReadDemand {
@@ -5427,6 +5496,10 @@ func inboundFixedPayloadBytes(inbound rafttransport.Inbound) int {
 // HandleInbound is the authenticated rafttransport receiver callback. Inbound
 // already owns its protobuf message, so ingress transfers it without a clone.
 func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inbound) error {
+	if inbound.Ping != 0 {
+		// A node-pair ping carries no group; only node liveness reads it.
+		return nil
+	}
 	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
@@ -5450,6 +5523,10 @@ func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inb
 // acceptance means bounded local ownership, not Raft processing. A later Host
 // refusal is a lane invariant failure and stops the Owner.
 func (owner *Owner) TryInbound(inbound rafttransport.Inbound) error {
+	if inbound.Ping != 0 {
+		// A node-pair ping carries no group; only node liveness reads it.
+		return nil
+	}
 	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
@@ -5498,6 +5575,72 @@ func (owner *Owner) NotifyPeerDisconnect() {
 		default:
 		}
 	}
+}
+
+// notifyNodeWake records one node-scoped liveness wake and signals the owner
+// without blocking. The pending set is level-triggered: a coalesced signal
+// never loses a node.
+func (owner *Owner) notifyNodeWake(node rafttransport.NodeID, kind nodeWakeKind) {
+	if owner == nil {
+		return
+	}
+	owner.nodeWakes.add(node, kind)
+	owner.nodeWakePending.Store(true)
+	if owner.wakeAllNotify != nil {
+		select {
+		case owner.wakeAllNotify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// quiescenceEntries reports how many times any group on this owner's Host
+// entered quiescence. Without a counting Host it returns a value that differs
+// on every call, so liveness keeps re-reporting a standing lapse.
+func (owner *Owner) quiescenceEntries() uint64 {
+	if counter, ok := owner.host.(quiescenceEntriesHost); ok {
+		return counter.QuiescenceEntries()
+	}
+	return owner.uncountedEntries.Add(1)
+}
+
+// applyNodeWakes runs on the owner goroutine and wakes the quiesced groups
+// the pending node events select.
+//
+// Liveness reports a standing lapse again only after the Host's entry count
+// moved (peerLiveness.check). A lapse reported again with the count unchanged
+// since this owner's last scan for that node, as on a renewed lapse edge, is
+// skipped too: after one scan woke every group that peer leads, none of them
+// can be quiesced again without a new entry into quiescence.
+func (owner *Owner) applyNodeWakes() {
+	led, member, resolver := owner.nodeWakes.take()
+	entries, counted := uint64(0), false
+	if counter, ok := owner.host.(quiescenceEntriesHost); ok {
+		entries, counted = counter.QuiescenceEntries(), true
+	}
+	if counted {
+		for node := range led {
+			if scanned, ok := owner.scannedLed[node]; ok && scanned == entries {
+				delete(led, node)
+			}
+		}
+	}
+	if len(led) != 0 || len(member) != 0 {
+		if host, ok := owner.host.(quiescentWakeHost); ok {
+			host.WakeQuiescentGroups(nodeWakeMatch(resolver, led, member))
+		} else if all, ok := owner.host.(wakeAllHost); ok {
+			all.WakeAll()
+		}
+		if counted {
+			if owner.scannedLed == nil {
+				owner.scannedLed = make(map[rafttransport.NodeID]uint64, len(led))
+			}
+			for node := range led {
+				owner.scannedLed[node] = entries
+			}
+		}
+	}
+	owner.nodeWakes.release(led, member)
 }
 
 // hasActiveGroups reports whether this lane has at least one non-quiescent
