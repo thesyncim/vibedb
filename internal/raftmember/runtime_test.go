@@ -49,7 +49,11 @@ func newRuntimeFixtureWithOptions(
 
 func newRuntimeFixtureWithPipeline(t testing.TB, seed byte, voters []uint64, options raftstore.Options, pipelined bool) runtimeFixture {
 	t.Helper()
-	identity := testWALIdentity(seed)
+	return newRuntimeFixtureForIdentity(t, testWALIdentity(seed), voters, options, pipelined)
+}
+
+func newRuntimeFixtureForIdentity(t testing.TB, identity raftstore.Identity, voters []uint64, options raftstore.Options, pipelined bool) runtimeFixture {
+	t.Helper()
 	if len(voters) == 0 {
 		voters = []uint64{identity.MemberID}
 	}

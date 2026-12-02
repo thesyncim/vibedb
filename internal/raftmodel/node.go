@@ -23,6 +23,10 @@ type Node struct {
 	raw         *raft.RawNode
 	stable      StableStore
 	machine     StateMachine
+	// frozen is shared with the RawNode's recoveryStorage. While it holds a
+	// view, every Raft storage read is served from that view instead of the
+	// StableStore (see FreezeStorage).
+	frozen *frozenStorage
 
 	phase      Phase
 	ready      raft.Ready
@@ -312,9 +316,10 @@ func newNode(
 	// It therefore belongs to the durable state-machine publication. Overlay it
 	// on the log store's HardState for RawNode recovery; an older snapshot's
 	// InitialState ConfState is not authoritative after later config entries.
+	frozen := &frozenStorage{}
 	recovery := recoveryStorage{
 		StableStore: stable, confState: cloneConfState(pub.ConfState),
-		commitFloor: pub.Applied, async: async,
+		commitFloor: pub.Applied, async: async, frozen: frozen,
 	}
 	cfg := NewConfig(id, recovery, pub.Applied)
 	if async {
@@ -331,6 +336,7 @@ func newNode(
 		raw:                  raw,
 		stable:               stable,
 		machine:              machine,
+		frozen:               frozen,
 		phase:                PhaseIdle,
 		electionGate:         options.ElectionGate,
 		clock:                options.Clock,
@@ -1511,7 +1517,7 @@ func (n *Node) ProposeConfChange(change pb.ConfChangeI) error {
 	if n.raw.HasReady() {
 		return errors.Join(ErrReadyPending, ErrConfChangePending)
 	}
-	lastIndex, err := n.stable.LastIndex()
+	lastIndex, err := n.storageLastIndex()
 	if err != nil {
 		return fmt.Errorf("raftmodel: read last index before configuration proposal: %w", err)
 	}
@@ -1997,6 +2003,7 @@ type recoveryStorage struct {
 	confState   *pb.ConfState
 	commitFloor uint64
 	async       bool
+	frozen      *frozenStorage
 }
 
 // Snapshot is unavailable through the RawNode recovery view on a synchronous
@@ -2018,7 +2025,7 @@ func (s recoveryStorage) Snapshot() (*pb.Snapshot, error) {
 	if !s.async {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
-	first, err := s.StableStore.FirstIndex()
+	first, err := s.FirstIndex()
 	if err != nil || first == 0 {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
@@ -2026,7 +2033,7 @@ func (s recoveryStorage) Snapshot() (*pb.Snapshot, error) {
 	if base == 0 {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
-	term, err := s.StableStore.Term(base)
+	term, err := s.Term(base)
 	if err != nil || term == 0 || term == math.MaxUint64 {
 		return nil, raft.ErrSnapshotTemporarilyUnavailable
 	}
