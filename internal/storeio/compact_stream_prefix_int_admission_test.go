@@ -36,7 +36,7 @@ func requireCompactStreamRefused(t *testing.T, raw []byte, what string) {
 	}
 }
 
-func compactPrefixIntTestKeys(format string, ids ...int) [][]byte {
+func compactPrefixIntTestKeys(format string, ids ...int64) [][]byte {
 	keys := make([][]byte, len(ids))
 	for at, id := range ids {
 		keys[at] = fmt.Appendf(nil, format, id)
@@ -89,8 +89,8 @@ func TestCompactPrefixIntAdmissionRefusesUnspellableValue(t *testing.T) {
 	variable := func(huge bool) [][]byte {
 		// Byte order puts "@k-2" after "@k-19": the smallest value is not
 		// the block head, so lowering the head drives a later row negative.
-		ids := make([]int, 0, 80)
-		for id := 2; id < 82; id++ {
+		ids := make([]int64, 0, 80)
+		for id := int64(2); id < 82; id++ {
 			if huge && id%8 == 3 {
 				ids = append(ids, 1_000_000_000_000+id)
 				continue

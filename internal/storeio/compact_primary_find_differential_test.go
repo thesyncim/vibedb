@@ -62,7 +62,7 @@ func compactFindSortedKeys(keys [][]byte) [][]byte {
 }
 
 // compactFindPrefixIntKeys spells ids as prefix + decimal + suffix.
-func compactFindPrefixIntKeys(prefix, suffix string, ids []int) [][]byte {
+func compactFindPrefixIntKeys(prefix, suffix string, ids []int64) [][]byte {
 	keys := make([][]byte, 0, len(ids))
 	for _, id := range ids {
 		keys = append(keys, fmt.Appendf(nil, "%s%d%s", prefix, id, suffix))
@@ -72,14 +72,14 @@ func compactFindPrefixIntKeys(prefix, suffix string, ids []int) [][]byte {
 
 // compactFindRandomIDs draws rows distinct ids below limit, spanning several
 // decimal widths whenever limit allows.
-func compactFindRandomIDs(rng *rand.Rand, rows, limit int) []int {
+func compactFindRandomIDs(rng *rand.Rand, rows, limit int) []int64 {
 	taken := make(map[int]bool, rows)
-	ids := make([]int, 0, rows)
+	ids := make([]int64, 0, rows)
 	for len(ids) < rows {
 		id := rng.Intn(limit)
 		if !taken[id] {
 			taken[id] = true
-			ids = append(ids, id)
+			ids = append(ids, int64(id))
 		}
 	}
 	return ids
@@ -180,8 +180,8 @@ func compactFindGenerators() []compactFindGenerator {
 		{
 			name: "prefix-int-linear-1-to-91", want: "prefixint/variable/linear",
 			keys: func(*rand.Rand) [][]byte {
-				ids := make([]int, 0, 11)
-				for id := 1; id <= 91; id += 9 {
+				ids := make([]int64, 0, 11)
+				for id := int64(1); id <= 91; id += 9 {
 					ids = append(ids, id)
 				}
 				return compactFindPrefixIntKeys(
@@ -193,7 +193,7 @@ func compactFindGenerators() []compactFindGenerator {
 			name: "prefix-int-linear-10-9", want: "prefixint/variable/linear", codec: true,
 			keys: func(*rand.Rand) [][]byte {
 				return compactFindPrefixIntKeys(
-					"order-line/warehouse-north/bin-", "/z", []int{10, 9})
+					"order-line/warehouse-north/bin-", "/z", []int64{10, 9})
 			},
 		},
 		{
@@ -209,7 +209,7 @@ func compactFindGenerators() []compactFindGenerator {
 	// restart block, in the packed (consecutive ids: every byte-order step
 	// fits a few bits) and varint (one huge id per eight rows widens every
 	// packed delta) layouts.
-	for _, rows := range []int{1, 63, 64, 65, 300} {
+	for _, rows := range []int64{1, 63, 64, 65, 300} {
 		packedWant, varintWant := "prefixint/variable/packed", "prefixint/variable/varint"
 		if rows == 1 {
 			// One row has one width and is trivially linear; the planner
@@ -221,10 +221,10 @@ func compactFindGenerators() []compactFindGenerator {
 				name: fmt.Sprintf("prefix-int-variable-packed-%d", rows), want: packedWant,
 				codec: rows == 1,
 				keys: func(rng *rand.Rand) [][]byte {
-					ids := make([]int, rows)
+					ids := make([]int64, rows)
 					start := 1 + rng.Intn(9)
 					for at := range ids {
-						ids[at] = start + at
+						ids[at] = int64(start + at)
 					}
 					return compactFindPrefixIntKeys("@k-", "\x00\x00", ids)
 				},
@@ -233,11 +233,11 @@ func compactFindGenerators() []compactFindGenerator {
 				name: fmt.Sprintf("prefix-int-variable-varint-%d", rows), want: varintWant,
 				codec: rows == 1,
 				keys: func(rng *rand.Rand) [][]byte {
-					ids := make([]int, 0, rows)
+					ids := make([]int64, 0, rows)
 					for at := range rows {
-						id := at
+						id := int64(at)
 						if at%8 == 3 {
-							id = 1_000_000_000_000 + rng.Intn(1_000_000_000)
+							id = 1_000_000_000_000 + int64(rng.Intn(1_000_000_000))
 						}
 						ids = append(ids, id)
 					}
@@ -430,9 +430,9 @@ func FuzzCompactPrimaryFindKey(f *testing.F) {
 			len(prefix)+len(suffix)+6 > CommonPrimaryLeafMaxKeyBytes {
 			return
 		}
-		ids := make([]int, 0, len(raw)/2)
+		ids := make([]int64, 0, len(raw)/2)
 		for at := 0; at+1 < len(raw); at += 2 {
-			ids = append(ids, int(raw[at])|int(raw[at+1])<<8)
+			ids = append(ids, int64(raw[at])|int64(raw[at+1])<<8)
 		}
 		keys := compactFindPrefixIntKeys(prefix, suffix, ids)
 		if len(keys) == 0 || len(keys[0]) == 0 {
