@@ -1,0 +1,373 @@
+package durable
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storeio"
+)
+
+// nonResidentFreeExtents reads every extent the segments the store does not
+// hold in memory describe: each page combined with the last fold's edits.
+func nonResidentFreeExtents(t *testing.T, fs *Collection) []storeio.FreeExtent {
+	t.Helper()
+	state := fs.state.Load()
+	var out []storeio.FreeExtent
+	for i, segment := range fs.freeSegments {
+		if i < len(fs.freeResident) && fs.freeResident[i] {
+			continue
+		}
+		page := make([]byte, segment.Ref.Length)
+		if _, err := fs.file.ReadAt(page, int64(segment.Ref.Offset)); err != nil {
+			t.Fatal(err)
+		}
+		view, err := storeio.OpenFreeImagePage(page, state.fileEnd, state.root.NextLogicalID)
+		if err != nil {
+			t.Fatalf("nonresident segment %d: %v", i, err)
+		}
+		extents := make([]storeio.FreeExtent, 0, view.Len()+len(fs.freeFoldEdits))
+		for rank := range view.Len() {
+			extent, _ := view.ExtentAt(rank)
+			extents = append(extents, extent)
+		}
+		if extents, err = fs.overlayFreeFoldEdits(extents, i); err != nil {
+			t.Fatalf("nonresident segment %d: %v", i, err)
+		}
+		out = append(out, extents...)
+	}
+	return out
+}
+
+// assertFreeOwnershipExclusive checks the residency invariant: every free
+// extent has exactly one holder. An extent held in memory (allocatable,
+// fenced, or absorbed) must not also be described by a nonresident segment,
+// because that segment's page is reread as the whole truth about its range.
+// It also checks that the durable free set equals the union of the holders,
+// which is the mirror invariant with nonresident segments included.
+func assertFreeOwnershipExclusive(t *testing.T, fs *Collection, context string) {
+	t.Helper()
+	if !fs.freeLoaded {
+		return
+	}
+	if err := flushPhysicalForTest(fs); err != nil {
+		t.Fatalf("%s: physical flush: %v", context, err)
+	}
+	type held struct {
+		extent storeio.FreeExtent
+		holder string
+	}
+	var all []held
+	for _, extent := range fs.reusable {
+		if extent.Length != 0 {
+			all = append(all, held{extent, "allocatable"})
+		}
+	}
+	for _, extent := range fs.reclaimer.AppendPending(nil) {
+		all = append(all, held{extent, "fenced"})
+	}
+	for _, extent := range fs.retirementAbsorbed {
+		all = append(all, held{extent, "absorbed"})
+	}
+	for _, extent := range nonResidentFreeExtents(t, fs) {
+		all = append(all, held{extent, "nonresident segment"})
+	}
+	slices.SortFunc(all, func(a, b held) int { return cmp.Compare(a.extent.Offset, b.extent.Offset) })
+	for i := 1; i < len(all); i++ {
+		previous := all[i-1]
+		if previous.extent.Offset+previous.extent.Length > all[i].extent.Offset {
+			t.Fatalf("%s: %s %+v and %s %+v overlap", context,
+				previous.holder, previous.extent, all[i].holder, all[i].extent)
+		}
+	}
+	durable := freeSetFromFile(t, fs.file.Name(), fs.options.PageSize)
+	if len(durable) != len(all) {
+		t.Fatalf("%s: durable free set has %d extents, holders have %d", context, len(durable), len(all))
+	}
+	for i := range all {
+		if durable[i] != all[i].extent {
+			t.Fatalf("%s: free extent %d durable %+v, %s %+v", context, i, durable[i], all[i].holder, all[i].extent)
+		}
+	}
+}
+
+// residencyFixture is a churned store whose free set spans more free-log
+// segments than the replay keeps resident: two churn rounds over 6000 rows
+// leave about a thousand scattered free extents, more than the segment budget
+// of a 1024-entry retired-extent table. It is built once per test binary.
+var residencyFixture struct {
+	sync.Once
+	image   storeImage
+	fixture retireFixture
+}
+
+func residencyFixtureImage(t *testing.T) (storeImage, retireFixture) {
+	t.Helper()
+	residencyFixture.Do(func() {
+		residencyFixture.fixture = retireFixture{rows: 6000, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024}
+		dir, err := os.MkdirTemp("", "free-residency-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(dir)
+		path := filepath.Join(dir, "store.vibe")
+		residencyFixture.fixture.write(t, path)
+		residencyFixture.image = captureStoreImage(t, path)
+	})
+	if residencyFixture.image.store == nil {
+		t.Fatal("residency fixture was not built")
+	}
+	return residencyFixture.image, residencyFixture.fixture
+}
+
+// openWithResidency opens path with the replay keeping at most budget
+// segments resident, set before anything replays the free log. Open itself
+// replays the free log when it has a recovery journal to apply; the budget
+// then no longer matters, and the store keeps what that replay chose.
+func openWithResidency(t *testing.T, path string, fixture retireFixture, budget int) (*os.File, *Collection) {
+	t.Helper()
+	file, fs := openRetireFixture(t, path, fixture.options())
+	if !fs.freeLoaded {
+		fs.freeResidentBudget = budget
+	}
+	return file, fs
+}
+
+// TestFreeLogNonResidentSegmentHoldsNothingInMemory reopens a fragmented
+// store and writes. A fold that read nonresident segments back used to
+// publish every segment it rebuilt as nonresident while the allocator still
+// held their extents; the next read of such a page counted an extent twice
+// ("promoted reusable overlap", "overlapping free and retired extents"), or
+// counted as free a page the allocator had since handed out.
+func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
+	image, fixture := residencyFixtureImage(t)
+	path := writeStoreImage(t, image)
+	file, fs := openRetireFixture(t, path, fixture.options())
+	want := map[string]string{}
+	nonResident := 0
+	for round := 0; round < 4; round++ {
+		rows := rowRange(fixture.rows)[round*100 : round*100+300]
+		for at := 0; at < len(rows); at += 20 {
+			if err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 60+round); err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+			assertFreeOwnershipExclusive(t, fs, "after write")
+			nonResident = max(nonResident, fs.freeNonResident)
+		}
+	}
+	if nonResident == 0 {
+		t.Fatal("no segment was ever nonresident; the test exercises nothing")
+	}
+	if err := fs.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if report, err := Verify(file); err != nil || !report.OK() {
+		t.Fatalf("verify: %v %+v", err, report.Findings)
+	}
+}
+
+// TestFreeLogResidencyDifferential drives random rewrites, deletes, segment
+// reloads, evictions, and reopens with one- to three-segment residency budgets.
+// After every step each free extent must have exactly one holder and the
+// holders must equal the free set replayed from disk. After every reopen
+// cycle the closed file must verify clean, which checks the free set against
+// an independent model of the file: every byte below the file end is
+// reachable, free, free-log, or the layout prefix, and nothing is two of
+// them.
+func TestFreeLogResidencyDifferential(t *testing.T) {
+	image, fixture := residencyFixtureImage(t)
+	seeds := []uint64{1, 2, 3}
+	steps := 24
+	if testing.Short() {
+		seeds, steps = seeds[:1], 10
+	}
+	for _, seed := range seeds {
+		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
+			random := rand.New(rand.NewPCG(seed, 99))
+			path := writeStoreImage(t, image)
+			file, fs := openWithResidency(t, path, fixture, 1)
+			want := map[string]string{}
+			nonResident, promotions, evictions, reopens := 0, 0, 0, 0
+			for step := range steps {
+				label := fmt.Sprintf("seed %d step %d", seed, step)
+				// Every kind of step comes up in each cycle of six; what it
+				// touches is random.
+				switch op := (step + int(seed)) % 6; {
+				case op <= 2:
+					rows := random.Perm(fixture.rows)[:16+random.IntN(48)]
+					if err := rewriteRetireFixtureRows(fs, want, rows, 100+step); err != nil {
+						t.Fatalf("%s: rewrite: %v", label, err)
+					}
+				case op == 3:
+					for _, i := range random.Perm(fixture.rows)[:8] {
+						key := fmt.Sprintf("k%05d", i)
+						if _, err := fs.Delete([]byte(key)); err != nil {
+							t.Fatalf("%s: delete: %v", label, err)
+						}
+						delete(want, key)
+					}
+				case op == 4:
+					if !fs.freeLoaded {
+						break
+					}
+					// Reload a nonresident segment, or evict a clean resident one
+					// to make room, the two ways residency changes between folds.
+					fs.writer.Lock()
+					var err error
+					if target := slices.Index(fs.freeResident, false); target >= 0 && step%12 < 6 {
+						if err = fs.promoteFreeSegment(target, nil); err == nil {
+							promotions++
+						}
+					} else {
+						before := fs.freeNonResident
+						err = fs.makeReusableRoom(cap(fs.reusable)-len(fs.reusable)+1, nil)
+						if errors.Is(err, storeio.ErrRetiredExtentCapacity) {
+							err = nil
+						}
+						if fs.freeNonResident > before {
+							evictions++
+						}
+					}
+					fs.writer.Unlock()
+					if err != nil {
+						t.Fatalf("%s: residency change: %v", label, err)
+					}
+				default:
+					if err := fs.Close(); err != nil {
+						t.Fatalf("%s: close: %v", label, err)
+					}
+					if report, err := Verify(file); err != nil || !report.OK() {
+						t.Fatalf("%s: verify: %v %+v", label, err, report.Findings)
+					}
+					file, fs = openWithResidency(t, path, fixture, 1+random.IntN(3))
+					reopens++
+				}
+				assertFreeOwnershipExclusive(t, fs, label)
+				nonResident = max(nonResident, fs.freeNonResident)
+			}
+			if nonResident == 0 {
+				t.Fatal("no segment was ever nonresident; the test exercises nothing")
+			}
+			t.Logf("max nonresident segments %d, promotions %d, evictions %d, reopens %d",
+				nonResident, promotions, evictions, reopens)
+			if err := fs.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if report, err := Verify(file); err != nil || !report.OK() {
+				t.Fatalf("final verify: %v %+v", err, report.Findings)
+			}
+		})
+	}
+}
+
+// TestFreeLogResidencyCrashAtEveryCommit crashes a reopen-and-write workload,
+// whose folds read nonresident segments back and publish pages that become
+// their extents' only holder, at every device commit. Every image must open,
+// keep the single-holder and mirror invariants through further writes, and
+// verify clean.
+func TestFreeLogResidencyCrashAtEveryCommit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("crash matrix over a 6000-row store")
+	}
+	image, fixture := residencyFixtureImage(t)
+	workload := func(fs *Collection) error {
+		want := map[string]string{}
+		for round := 0; round < 2; round++ {
+			rows := rowRange(fixture.rows)[round*100 : round*100+200]
+			for at := 0; at < len(rows); at += 20 {
+				if err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 70+round); err != nil {
+					return err
+				}
+				if err := fs.Flush(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	pass := func(plan storeio.FaultPlan) (storeImage, int, bool) {
+		fc := &faultController{plan: plan}
+		prev := storeCommitterFactory
+		storeCommitterFactory = fc.factory()
+		defer func() { storeCommitterFactory = prev }()
+		path := writeStoreImage(t, image)
+		_, fs := openWithResidency(t, path, fixture, 1)
+		err := workload(fs)
+		crashed := captureStoreImage(t, path)
+		_ = fs.Close()
+		if err != nil && !fc.device.Faulted() {
+			t.Fatalf("workload failed with no fault: %v", err)
+		}
+		return crashed, fc.device.Commits(), fc.device.Faulted()
+	}
+	_, commits, faulted := pass(storeio.FaultPlan{})
+	if faulted || commits == 0 {
+		t.Fatalf("probe: commits=%d faulted=%v", commits, faulted)
+	}
+	t.Logf("probe: %d device commits", commits)
+	for _, phase := range []storeio.FaultPhase{storeio.FaultAfterRootWrite, storeio.FaultTornRoot, storeio.FaultAfterBarrier} {
+		for commit := range commits {
+			label := fmt.Sprintf("commit%d/phase%d", commit, phase)
+			crashed, _, fired := pass(storeio.FaultPlan{Commit: commit, Phase: phase})
+			if !fired {
+				t.Fatalf("%s: fault never fired", label)
+			}
+			path := writeStoreImage(t, crashed)
+			file, fs := openWithResidency(t, path, fixture, 1)
+			if err := rewriteRetireFixtureRows(fs, map[string]string{}, rowRange(fixture.rows)[1000:1040], 90); err != nil {
+				t.Fatalf("%s: write after reopen: %v", label, err)
+			}
+			assertFreeOwnershipExclusive(t, fs, label)
+			if err := fs.Close(); err != nil {
+				t.Fatalf("%s: close: %v", label, err)
+			}
+			if report, err := Verify(file); err != nil || !report.OK() {
+				t.Fatalf("%s: verify: %v %+v", label, err, report.Findings)
+			}
+		}
+	}
+}
+
+// TestFreeLogResidencyBookkeepingAllocatesNothing pins the new fold-publish
+// and reload paths to zero heap allocations: releasing a nonresident
+// segment's extents from memory, and combining a page with the last fold's
+// edits.
+func TestFreeLogResidencyBookkeepingAllocatesNothing(t *testing.T) {
+	const page = 4 << 10
+	segments := []storeio.FreeSegment{{FirstOffset: 16 * page}, {FirstOffset: 64 * page}}
+	reusable := make([]storeio.FreeExtent, 0, 8)
+	c := &Collection{
+		freeSegments: segments, freeResident: []bool{true, false},
+		freeExtentMaxima:      make([]uint64, storeio.FreeExtentIndexCapacity(cap(reusable))),
+		freeNonResidentRanges: make([][2]uint64, 0, len(segments)),
+		freeFoldEdits: []storeio.FreeDelta{
+			{Op: storeio.FreeOpDelete, Extent: storeio.FreeExtent{Offset: 64 * page}},
+			{Op: storeio.FreeOpSet, Extent: storeio.FreeExtent{Offset: 65 * page, Length: page, RetiredGeneration: 1}},
+		},
+	}
+	loaded := make([]storeio.FreeExtent, 0, 4)
+	allocations := testing.AllocsPerRun(1_000, func() {
+		c.reusable = append(reusable[:0],
+			storeio.FreeExtent{Offset: 16 * page, Length: page, RetiredGeneration: 1},
+			storeio.FreeExtent{Offset: 64 * page, Length: 2 * page, RetiredGeneration: 1},
+		)
+		c.releaseNonResidentHolders()
+		if len(c.reusable) != 1 {
+			panic("a nonresident segment's extent stayed in memory")
+		}
+		extents := append(loaded[:0], storeio.FreeExtent{Offset: 64 * page, Length: 2 * page, RetiredGeneration: 1})
+		extents, err := c.overlayFreeFoldEdits(extents, 1)
+		if err != nil || len(extents) != 1 || extents[0].Offset != 65*page {
+			panic("the fold's edits were not applied")
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("residency bookkeeping allocations = %g, want 0", allocations)
+	}
+}

@@ -928,6 +928,54 @@ func (r *ExtentReclaimer) Restore(extents []FreeExtent) error {
 	return nil
 }
 
+// ForgetPendingRanges removes every pending extent whose offset lies in one of
+// ranges, which are sorted, disjoint, half-open [low, high) pairs, and reports
+// how many it removed. The caller has written those extents to a durable page
+// that becomes their only holder: reading the page back fences each extent
+// again by its own retired generation, exactly as a replay at open does.
+// Generation order is preserved; it allocates nothing.
+func (r *ExtentReclaimer) ForgetPendingRanges(ranges [][2]uint64) int {
+	if r == nil || len(ranges) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := r.activePendingLocked()
+	kept := pending[:0]
+	removed := 0
+	for _, extent := range pending {
+		at, _ := slices.BinarySearchFunc(ranges, extent.Offset, func(span [2]uint64, offset uint64) int {
+			switch {
+			case span[1] <= offset:
+				return -1
+			case span[0] > offset:
+				return 1
+			default:
+				return 0
+			}
+		})
+		if at < len(ranges) && ranges[at][0] <= extent.Offset && extent.Offset < ranges[at][1] {
+			r.pendingBytes -= extent.Length
+			removed++
+			continue
+		}
+		kept = append(kept, extent)
+	}
+	if removed == 0 {
+		return 0
+	}
+	clear(pending[len(kept):])
+	r.pending = r.pending[:r.pendingHead+len(kept)]
+	if len(kept) == 0 {
+		r.resetPendingLocked()
+		return removed
+	}
+	if r.indexed {
+		r.rebuildRetiredIntervalsLocked()
+	}
+	return removed
+}
+
 // PendingCount reports how many extents are still fenced.
 func (r *ExtentReclaimer) PendingCount() int {
 	if r == nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/nodemem"
@@ -534,6 +535,22 @@ type Runtime struct {
 	leaderTransferSequence uint64
 	failure                error
 	state                  runtimeLifecycleState
+
+	// applyGate excludes the lane from the SQL apply owner while a WAL
+	// maintenance worker holds (or is about to take) its lock. Only the lane
+	// closes it; the capture worker reopens it when its seal releases the
+	// lock, and the lane reopens it when a settlement completes. Every lane
+	// path into apply checks it with one atomic load.
+	applyGate atomic.Bool
+	// walFrozen marks the settlement window: Raft reads a frozen view, the
+	// append lane holds persistence, and the lane does not touch the store.
+	walFrozen bool
+	// gated caches the published values reported while applyGate is closed.
+	gated struct {
+		checkpointApplied uint64
+		epochs            [6]uint64
+		epochsOK          bool
+	}
 }
 
 type runtimeLifecycleState uint8
@@ -924,7 +941,10 @@ func (runtime *Runtime) QuiesceSQLGeneration() error {
 			return errors.Join(ErrSchemaGenerationSwap, err)
 		}
 		if driver := runtime.walGeneration; driver != nil {
-			driver.stopAndWait()
+			if driver.settling() {
+				return ErrSchemaGenerationSwap
+			}
+			runtime.stopWALGeneration()
 			resume := &WALGenerationDriverOptions{
 				IntervalTicks: driver.interval, Key: driver.key, OnError: driver.onError,
 			}
@@ -956,6 +976,9 @@ func (runtime *Runtime) QuiesceSQLGeneration() error {
 func (runtime *Runtime) ObserveSchemaTransition(command []byte) (uint64, bool, error) {
 	if err := runtime.checkUsable(); err != nil {
 		return 0, false, err
+	}
+	if runtime.applyGate.Load() {
+		return 0, false, ErrWALMaintenanceInProgress
 	}
 	return runtime.apply.ObserveReplicatedSchemaTransition(command)
 }
@@ -1035,7 +1058,7 @@ func (runtime *Runtime) requireEmptyInputWindow() error {
 	if err := runtime.checkNoPendingSettlement(); err != nil {
 		return err
 	}
-	if runtime.node.Phase() != raftmodel.PhaseIdle {
+	if runtime.node.Phase() != raftmodel.PhaseIdle || runtime.pipelined.applyBetweenTasks() {
 		return fmt.Errorf("raftmember: drain captured Ready before protocol input: %w", raftmodel.ErrReadyPending)
 	}
 	hasReady, err := runtime.node.HasReady()
@@ -1083,10 +1106,13 @@ func (runtime *Runtime) Propose(data []byte) error {
 	if err := runtime.checkUsable(); err != nil {
 		return err
 	}
+	if runtime.applyGate.Load() {
+		return ErrWALMaintenanceInProgress
+	}
 	dataBytes := int64(len(data))
 	continuing := runtime.proposalBatchEntries != 0
 	if continuing {
-		if runtime.node.Phase() != raftmodel.PhaseIdle ||
+		if runtime.node.Phase() != raftmodel.PhaseIdle || runtime.pipelined.applyBetweenTasks() ||
 			runtime.proposalBatchEntries >= raftmodel.MaxProposalBatchEntries ||
 			runtime.proposalBatchBytes >= raftmodel.MaxProposalBatchBytes ||
 			dataBytes > raftmodel.MaxProposalBatchBytes-runtime.proposalBatchBytes {
@@ -1125,6 +1151,9 @@ func (runtime *Runtime) Propose(data []byte) error {
 func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 	if err := runtime.checkUsable(); err != nil {
 		return err
+	}
+	if runtime.applyGate.Load() {
+		return ErrWALMaintenanceInProgress
 	}
 	if len(commands) < 2 || len(commands) > raftmodel.MaxProposalBatchEntries {
 		return raftmodel.ErrAdmissionBound
@@ -1218,6 +1247,10 @@ func (runtime *Runtime) DurablePromotion(
 	if target == 0 {
 		return DurablePromotionProof{}, false, errors.New("raftmember: invalid promotion target")
 	}
+	if runtime.walFrozen {
+		// The store is mid-activation on a maintenance worker.
+		return DurablePromotionProof{}, false, raftstore.ErrGenerationActivationPending
+	}
 	applied := runtime.node.PublishedApplied()
 	stable := runtime.stableStore()
 	last, commit, err := stable.LogBounds()
@@ -1309,7 +1342,7 @@ func durablePromotion(entry *pb.Entry) (uint64, [MembershipTransitionDigestBytes
 // learner installation; callers do not receive collection handles or serving
 // authority.
 func (runtime *Runtime) SnapshotState() (replicatedstate.State, error) {
-	if err := runtime.checkNoPendingSettlement(); err != nil {
+	if err := runtime.checkApplyReadable(); err != nil {
 		return replicatedstate.State{}, err
 	}
 	cut, err := runtime.apply.SnapshotArtifactCut()
@@ -1329,7 +1362,7 @@ func (runtime *Runtime) SnapshotState() (replicatedstate.State, error) {
 // a hard fence: a published apply cannot authorize a new serving generation
 // until its original result has been settled.
 func (runtime *Runtime) SnapshotAuthorizationFence() (replicatedstate.SnapshotFence, error) {
-	if err := runtime.checkNoPendingSettlement(); err != nil {
+	if err := runtime.checkApplyReadable(); err != nil {
 		return replicatedstate.SnapshotFence{}, err
 	}
 	return runtime.apply.SnapshotAuthorizationFence()
@@ -1341,6 +1374,12 @@ func (runtime *Runtime) PublishedLogicalEpochs() (policy, protection, ownership,
 	if runtime == nil || runtime.apply == nil {
 		return 0, 0, 0, 0, 0, 0, false
 	}
+	if runtime.applyGate.Load() {
+		// Apply is excluded, so the values cached when the gate closed are
+		// exactly the published ones.
+		e := runtime.gated.epochs
+		return e[0], e[1], e[2], e[3], e[4], e[5], runtime.gated.epochsOK
+	}
 	return runtime.apply.PublishedLogicalEpochs()
 }
 
@@ -1351,6 +1390,10 @@ func (runtime *Runtime) PublishedLogicalEpochs() (policy, protection, ownership,
 func (runtime *Runtime) SnapshotBaseCertificate() (replicatedstate.SnapshotBaseCertificate, error) {
 	if err := runtime.checkNoPendingSettlement(); err != nil {
 		return replicatedstate.SnapshotBaseCertificate{}, err
+	}
+	if runtime.walFrozen {
+		// The store is mid-activation on a maintenance worker.
+		return replicatedstate.SnapshotBaseCertificate{}, raftstore.ErrGenerationActivationPending
 	}
 	snapshot, err := runtime.stableStore().Snapshot()
 	if err != nil {
@@ -1378,7 +1421,7 @@ func (runtime *Runtime) Status() (RuntimeStatus, error) {
 	runtime.refreshLeaderTransfer()
 	status := runtime.node.Status()
 	publishedApplied := runtime.node.PublishedApplied()
-	checkpointApplied := runtime.apply.CheckpointAppliedIndex()
+	checkpointApplied := runtime.checkpointAppliedForStatus()
 	if status.Applied > publishedApplied || publishedApplied > status.GetCommit() ||
 		checkpointApplied > publishedApplied {
 		return RuntimeStatus{}, runtime.fail(fmt.Errorf(
@@ -1407,7 +1450,7 @@ func (runtime *Runtime) StatusReadOnly() (RuntimeStatus, bool, error) {
 	}
 	status := runtime.node.Status()
 	publishedApplied := runtime.node.PublishedApplied()
-	checkpointApplied := runtime.apply.CheckpointAppliedIndex()
+	checkpointApplied := runtime.checkpointAppliedForStatus()
 	if status.Applied > publishedApplied || publishedApplied > status.GetCommit() ||
 		checkpointApplied > publishedApplied {
 		return RuntimeStatus{}, false, nil
@@ -1436,7 +1479,7 @@ func (runtime *Runtime) CommitMetrics() raftmodel.CommitMetrics {
 // compactor must additionally prove the exact term, configuration, member
 // lineage, certificate witness, and retained suffix before deleting anything.
 func (runtime *Runtime) WALRetentionInput() (uint64, error) {
-	if err := runtime.checkNoPendingSettlement(); err != nil {
+	if err := runtime.checkApplyReadable(); err != nil {
 		return 0, err
 	}
 	checkpoint := runtime.apply.CheckpointAppliedIndex()
@@ -1448,6 +1491,28 @@ func (runtime *Runtime) WALRetentionInput() (uint64, error) {
 		))
 	}
 	return checkpoint, nil
+}
+
+// checkApplyReadable fences control-plane reads of the SQL apply owner: a
+// pending result settlement, or a WAL maintenance worker holding the owner.
+func (runtime *Runtime) checkApplyReadable() error {
+	if err := runtime.checkNoPendingSettlement(); err != nil {
+		return err
+	}
+	if runtime.applyGate.Load() {
+		return ErrWALMaintenanceInProgress
+	}
+	return nil
+}
+
+// checkpointAppliedForStatus never enters the SQL apply owner while a
+// maintenance worker holds it; the cached cut trails the live one by at most
+// the seal in flight.
+func (runtime *Runtime) checkpointAppliedForStatus() uint64 {
+	if runtime.applyGate.Load() {
+		return runtime.gated.checkpointApplied
+	}
+	return runtime.apply.CheckpointAppliedIndex()
 }
 
 // Progress returns one allocation-free detached follower progress record from
@@ -2088,7 +2153,7 @@ func (runtime *Runtime) Close() error {
 		runtime.nodeCheckpoint = nil
 	}
 	if runtime.walGeneration != nil {
-		runtime.walGeneration.stopAndWait()
+		runtime.stopWALGeneration()
 		clear(runtime.walGeneration.key.Material[:])
 		clear(runtime.walGeneration.key.Wrapped)
 		runtime.walGeneration = nil

@@ -48,12 +48,15 @@ func retireWithProductionBatches(t *testing.T, collection *Collection) productio
 }
 
 // TestCompactOnlineRetirementTakesManyProductionBatches retires churned
-// a churned store whose list is more than twice what one batch may retire
+// churned stores whose lists take at least three and at least five batches
 // under a 1024-entry retired-extent table, with no test cap on the batch
 // size, and checks that batches fill to the production limit.
 func TestCompactOnlineRetirementTakesManyProductionBatches(t *testing.T) {
 	for _, fixture := range []retireFixture{
 		{rows: 3000, churnRounds: 3, durability: DurabilitySync, maxRetired: 1024},
+		// The free set outgrows the replay's resident budget here, so the
+		// batches run against nonresident free-log segments.
+		{rows: 6000, churnRounds: 2, durability: DurabilitySync, maxRetired: 1024},
 	} {
 		t.Run(fixture.String(), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "batches.vibe")
@@ -62,9 +65,13 @@ func TestCompactOnlineRetirementTakesManyProductionBatches(t *testing.T) {
 			got := retireWithProductionBatches(t, collection)
 			t.Logf("%d list entries in %d batches, largest %d, limit %d",
 				got.entries, got.batches, got.largest, got.limit)
-			if got.batches < 3 || got.batches*got.limit < got.entries {
-				t.Fatalf("%d entries retired in %d batches of at most %d; the fixture must need at least three",
-					got.entries, got.batches, got.limit)
+			least := uint64(3)
+			if fixture.rows >= 6000 {
+				least = 5
+			}
+			if got.batches < least || got.batches*got.limit < got.entries {
+				t.Fatalf("%d entries retired in %d batches of at most %d; the fixture must need at least %d",
+					got.entries, got.batches, got.limit, least)
 			}
 			if got.largest != got.limit {
 				t.Fatalf("largest batch %d never reached the limit %d", got.largest, got.limit)

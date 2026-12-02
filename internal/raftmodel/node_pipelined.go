@@ -91,8 +91,12 @@ func (n *Node) validatePipelinedMessage(message *pb.Message) error {
 			return errors.New("raftmodel: invalid local append bounds")
 		}
 	case pb.MsgStorageApply:
+		// Raft bounds one Ready's committed entries by bytes
+		// (MaxCommittedSizePerReady), not by count. The owner applies an
+		// oversized message as consecutive tasks of at most MaxMessageEntries
+		// (BeginPipelinedApply), so no count bound applies here.
 		if message.GetTo() != raft.LocalApplyThread || message.GetFrom() != n.id ||
-			len(message.GetEntries()) == 0 || len(message.GetEntries()) > MaxMessageEntries ||
+			len(message.GetEntries()) == 0 ||
 			len(message.GetResponses()) > MaxPipelinedReadyMessages {
 			return errors.New("raftmodel: invalid local apply target")
 		}
