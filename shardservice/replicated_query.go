@@ -48,12 +48,12 @@ type replicatedSQLLease struct {
 	cursor    sqldriver.Cursor
 	cancel    query.CancelFlag
 	// memory is the attempt's reservation against the node query share.
-	memory   nodemem.Reservation
+	memory nodemem.Reservation
 	// pointValue is the part of bytes charged for the located point value.
 	pointValue int64
 	pointBuf   []byte
-	pointCut raftservice.LinearizablePointReadCut
-	dataCut  raftservice.LinearizableDataReadCut
+	pointCut   raftservice.LinearizablePointReadCut
+	dataCut    raftservice.LinearizableDataReadCut
 }
 
 var replicatedSQLRequestPool = sync.Pool{
