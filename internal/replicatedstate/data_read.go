@@ -87,6 +87,16 @@ func (cut *DataReadCut) Close() error {
 func (m *Machine) DataReadCutInto(
 	ids []replication.RelationID, minimumApplied uint64, dst *DataReadCut,
 ) error {
+	return m.dataReadCutInto(ids, minimumApplied, dst, nil)
+}
+
+// dataReadCutInto pins the cut. With asOf it admits asOf's timestamp and
+// pins the window segments under the same lock, and does not refuse on
+// intents: a prepared transaction publishes above the closed timestamp, so
+// it is invisible at every admitted timestamp.
+func (m *Machine) dataReadCutInto(
+	ids []replication.RelationID, minimumApplied uint64, dst *DataReadCut, asOf *AsOfReadCut,
+) error {
 	if m == nil || dst == nil || ids != nil && len(ids) == 0 || len(ids) > replication.MaxRelationsPerBundle {
 		return ErrInvalidCollection
 	}
@@ -130,9 +140,15 @@ func (m *Machine) DataReadCutInto(
 		}
 		selected |= bit
 	}
-	if m.state.TransactionIntentRows != 0 {
+	if asOf == nil && m.state.TransactionIntentRows != 0 {
 		m.mu.RUnlock()
 		return ErrTransactionIntentActive
+	}
+	if asOf != nil {
+		if err := asOf.admitLocked(m); err != nil {
+			m.mu.RUnlock()
+			return err
+		}
 	}
 	// SnapshotInto retains its workspace; no row copy, system scan, or backup
 	// certificate is needed. Apply already maintains the publication invariant.
@@ -168,6 +184,9 @@ func (m *Machine) DataReadCutInto(
 	}
 	dst.selected, dst.open = selected, true
 	dst.owner = m
+	if asOf != nil {
+		asOf.pinLocked(m.beforeImages)
+	}
 	m.mu.RUnlock()
 	return nil
 }

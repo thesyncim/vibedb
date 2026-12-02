@@ -1680,14 +1680,21 @@ func TestApplyNormalBatchCheckpointRecoveryPublishesCompleteBatch(t *testing.T) 
 }
 
 func BenchmarkApplyNormalBatchCommittedRun(b *testing.B) {
-	benchmarkApplyNormalBatchCommittedRun(b, 8)
+	benchmarkApplyNormalBatchCommittedRun(b, 8, false)
 }
 
 func BenchmarkApplyNormalBatchCommittedRun128(b *testing.B) {
-	benchmarkApplyNormalBatchCommittedRun(b, raftmodel.MaxNormalApplyBatchEntries)
+	benchmarkApplyNormalBatchCommittedRun(b, raftmodel.MaxNormalApplyBatchEntries, false)
 }
 
-func benchmarkApplyNormalBatchCommittedRun(b *testing.B, entriesPerBatch int) {
+// BenchmarkApplyNormalBatchCommittedRunArmed is the same run with the
+// group's as-of window armed, on a small pool so the window reaches its
+// steady state of evicting its own oldest segment.
+func BenchmarkApplyNormalBatchCommittedRunArmed(b *testing.B) {
+	benchmarkApplyNormalBatchCommittedRun(b, 8, true)
+}
+
+func benchmarkApplyNormalBatchCommittedRun(b *testing.B, entriesPerBatch int, armed bool) {
 	fixture := newNormalBatchFixtureWithSystemDocuments(
 		b, MaxDistinctMutations, 8, 2*entriesPerBatch+1,
 	)
@@ -1710,6 +1717,9 @@ func benchmarkApplyNormalBatchCommittedRun(b *testing.B, entriesPerBatch int) {
 		openEntries, normalBatchWitnesses(openEntries),
 	); err != nil || applied != entriesPerBatch {
 		b.Fatalf("open session batch = %d, %v", applied, err)
+	}
+	if armed {
+		armBenchmarkWindow(b, fixture.machine)
 	}
 	entries := make([]raftmodel.NormalApply, entriesPerBatch)
 	witnesses := make([][32]byte, entriesPerBatch)

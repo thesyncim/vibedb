@@ -1,0 +1,183 @@
+package replicatedstate
+
+import (
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/replication"
+)
+
+// AsOfReadCut is a data cut answered as of one timestamp: the pinned applied
+// state with every row change above the timestamp undone from the
+// before-image window. Like DataReadCut it is caller-owned, reusable,
+// single-consumer, and must be closed. It serves point lookups; it exposes
+// no physical relation, whose rows are the applied state, not the state at
+// the timestamp.
+type AsOfReadCut struct {
+	data      DataReadCut
+	at        hlc.Timestamp
+	views     []beforeImageView
+	undoBytes uint64
+	// undoLimit overrides MaxAsOfUndoBytes when nonzero.
+	undoLimit uint64
+}
+
+// ArmAsOf arms the group's before-image window and returns its floor. A
+// window armed now holds no history, so its floor is the commit clock.
+func (m *Machine) ArmAsOf() (hlc.Timestamp, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkUsable(); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	if !m.initialized {
+		return hlc.Timestamp{}, ErrReadBehind
+	}
+	if m.beforeImages == nil {
+		pool := m.options.beforeImagePool
+		if pool == nil {
+			pool = processBeforeImagePool
+		}
+		m.beforeImages = newBeforeImageWindow(pool, m.publication.CommitClock)
+	}
+	return m.beforeImages.floor, nil
+}
+
+// AsOfFloor returns the window floor and whether the window is armed.
+func (m *Machine) AsOfFloor() (hlc.Timestamp, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.beforeImages == nil {
+		return hlc.Timestamp{}, false
+	}
+	return m.beforeImages.floor, true
+}
+
+// DataReadCutAsOfInto pins every admitted relation and the window as of at.
+// It admits at when the window floor <= at <= the published closed
+// timestamp; below the floor it refuses with an
+// *AsOfHistoryUnavailableError carrying the floor. The first as-of read of a
+// group arms its window. minimumApplied and ids mean what they mean for
+// DataReadCutInto. Reusing a closed destination is allocation-free after
+// warmup.
+func (m *Machine) DataReadCutAsOfInto(
+	ids []replication.RelationID, at hlc.Timestamp, minimumApplied uint64, dst *AsOfReadCut,
+) error {
+	if m == nil || dst == nil {
+		return ErrInvalidCollection
+	}
+	if dst.data.open {
+		return ErrDataReadOpen
+	}
+	m.mu.RLock()
+	armed := m.beforeImages != nil
+	m.mu.RUnlock()
+	if !armed {
+		if _, err := m.ArmAsOf(); err != nil {
+			return err
+		}
+	}
+	dst.at = at
+	return m.dataReadCutInto(ids, minimumApplied, &dst.data, dst)
+}
+
+// admitLocked runs under the machine's read lock.
+func (cut *AsOfReadCut) admitLocked(m *Machine) error {
+	window := m.beforeImages
+	if window == nil {
+		// Disarmed between arming and this read: the next read re-arms.
+		return &AsOfHistoryUnavailableError{Requested: cut.at, Floor: m.publication.CommitClock}
+	}
+	window.readSince.Store(true)
+	if m.publication.ClosedTimestamp.Less(cut.at) {
+		return ErrAsOfNotClosed
+	}
+	if cut.at.Less(window.floor) && beforeImageFaultInjected != beforeImageFaultIgnoreFloor {
+		return &AsOfHistoryUnavailableError{Requested: cut.at, Floor: window.floor}
+	}
+	return nil
+}
+
+// pinLocked runs under the machine's read lock, after the data cut is open.
+func (cut *AsOfReadCut) pinLocked(window *beforeImageWindow) {
+	cut.views = cut.views[:0]
+	cut.undoBytes = 0
+	for _, segment := range window.segments.list {
+		segment.state.Add(1)
+		cut.views = append(cut.views, beforeImageView{
+			segment: segment, data: segment.data[:len(segment.data):len(segment.data)],
+			sealed: segment.sealed,
+		})
+	}
+}
+
+// Timestamp is the timestamp the cut answers at.
+func (cut *AsOfReadCut) Timestamp() hlc.Timestamp {
+	if cut == nil || !cut.data.open {
+		return hlc.Timestamp{}
+	}
+	return cut.at
+}
+
+// Fence is the serving fence of the pinned applied state.
+func (cut *AsOfReadCut) Fence() SnapshotFence {
+	if cut == nil {
+		return SnapshotFence{}
+	}
+	return cut.data.Fence()
+}
+
+// FullOwnership and OwnsKey mean what they mean for DataReadCut.
+func (cut *AsOfReadCut) FullOwnership() bool {
+	return cut != nil && cut.data.FullOwnership()
+}
+
+func (cut *AsOfReadCut) OwnsKey(id replication.RelationID, key []byte) bool {
+	return cut != nil && cut.data.OwnsKey(id, key)
+}
+
+// AppendRaw appends the value key had in relation id at the cut's timestamp.
+func (cut *AsOfReadCut) AppendRaw(
+	id replication.RelationID, key []byte, dst []byte,
+) ([]byte, bool, error) {
+	if cut == nil {
+		return dst, false, ErrInvalidCollection
+	}
+	snapshot, ok := cut.data.Relation(id)
+	if !ok || len(key) == 0 {
+		return dst, false, ErrInvalidCollection
+	}
+	if beforeImageFaultInjected != beforeImageFaultNoUndo {
+		for i := range cut.views {
+			record, found := cut.views[i].firstAbove(id, key, cut.at)
+			if !found {
+				continue
+			}
+			limit := cut.undoLimit
+			if limit == 0 {
+				limit = MaxAsOfUndoBytes
+			}
+			if cut.undoBytes+uint64(record.size) > limit {
+				return dst, false, &AsOfUndoBoundError{Limit: limit}
+			}
+			cut.undoBytes += uint64(record.size)
+			if !record.found {
+				return dst, false, nil
+			}
+			return append(dst, record.before...), true, nil
+		}
+	}
+	return snapshot.AppendRaw(dst, key)
+}
+
+// Close releases the pinned segments and the data cut.
+func (cut *AsOfReadCut) Close() error {
+	if cut == nil || !cut.data.open {
+		return nil
+	}
+	for i := range cut.views {
+		cut.views[i].segment.unpin()
+		cut.views[i] = beforeImageView{}
+	}
+	cut.views = cut.views[:0]
+	cut.at = hlc.Timestamp{}
+	return cut.data.Close()
+}
