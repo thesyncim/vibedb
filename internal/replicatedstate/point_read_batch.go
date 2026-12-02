@@ -212,6 +212,17 @@ func (value PointReadBatchValue) Lookup(index int) (raw []byte, found bool, ok b
 	return value.payload[offset : offset+length : offset+length], found, true
 }
 
+// PointReadBatchAdmission charges a batch read for the result it builds. The
+// machine announces the result buffer's length and capacity with
+// BatchBuffer before each point is located; the store then calls AdmitRead
+// with that point's exact value length before copying it, so the admission
+// can charge the value and any buffer growth it forces. A refusal fails the
+// whole batch with ErrPointReadNotAdmitted.
+type PointReadBatchAdmission interface {
+	PointReadAdmission
+	BatchBuffer(length, capacity int)
+}
+
 // PointReadBatchInto holds the machine publication lock across intent checks
 // and value copies. The machine exclusively owns every relation's mutations,
 // so live point reads share one applied cut without retaining a store snapshot
@@ -221,6 +232,22 @@ func (m *Machine) PointReadBatchInto(
 	minimumApplied uint64,
 	maxResultBytes int,
 	dst []byte,
+) (PointReadBatchResult, error) {
+	return m.PointReadBatchAdmittedInto(packed, minimumApplied, maxResultBytes, dst, nil)
+}
+
+// PointReadBatchAdmittedInto is PointReadBatchInto with exact response
+// admission. Without an admission the result buffer is sized to
+// maxResultBytes up front; with one it starts at the fixed header and grows
+// only by admitted values, so a batch of small rows never holds the request
+// ceiling. A refusal returns ErrPointReadNotAdmitted and no partial batch,
+// without poisoning the machine.
+func (m *Machine) PointReadBatchAdmittedInto(
+	packed []byte,
+	minimumApplied uint64,
+	maxResultBytes int,
+	dst []byte,
+	admission PointReadBatchAdmission,
 ) (PointReadBatchResult, error) {
 	request, err := OpenPointReadBatch(packed)
 	if err != nil || m == nil || minimumApplied == 0 || maxResultBytes <= 0 ||
@@ -275,6 +302,9 @@ func (m *Machine) PointReadBatchInto(
 		}
 		return PointReadBatchResult{}, m.fail(err)
 	}
+	if admission != nil {
+		return m.pointReadBatchAdmitted(request, maxResultBytes, fixed, dst, admission)
+	}
 	dst = slices.Grow(dst[:0], maxResultBytes)
 	dst = binary.LittleEndian.AppendUint32(dst, request.count)
 	bitmapStart := len(dst)
@@ -323,12 +353,60 @@ func (m *Machine) PointReadBatchInto(
 		}
 		return PointReadBatchResult{}, m.fail(err)
 	}
-	result := PointReadBatchResult{Fence: SnapshotFence{
+	return PointReadBatchResult{Fence: m.pointReadBatchFence(), Data: dst}, nil
+}
+
+func (m *Machine) pointReadBatchFence() SnapshotFence {
+	return SnapshotFence{
 		Binding: m.state.Binding, RelationManifestDigest: m.manifestDigest,
 		ReplicaSetVersion: m.publication.ReplicaSetVersion,
 		Applied:           m.state.Applied, LastTerm: m.state.LastTerm,
 		LastEntryDigest: m.state.LastEntryDigest, DataChainDigest: m.state.DataChainDigest,
 		SnapshotBaseDigest: m.state.SnapshotBaseDigest,
-	}, Data: dst}
-	return result, nil
+	}
+}
+
+// pointReadBatchAdmitted builds the result under m.mu after the intent pass.
+// The buffer starts at the fixed header, which the caller charged before the
+// read, and every value is decoded once, straight into it, after the store
+// has offered its exact length to admission.
+func (m *Machine) pointReadBatchAdmitted(
+	request PointReadBatchRequest,
+	maxResultBytes int,
+	fixed int,
+	dst []byte,
+	admission PointReadBatchAdmission,
+) (PointReadBatchResult, error) {
+	dst = slices.Grow(dst[:0], fixed)
+	dst = binary.LittleEndian.AppendUint32(dst, request.count)
+	bitmapStart := len(dst)
+	bitmapBytes := (int(request.count) + 7) / 8
+	dst = dst[:fixed]
+	clear(dst[bitmapStart:])
+	lengthStart := bitmapStart + bitmapBytes
+	err := request.each(func(ordinal uint32, relation replication.RelationID, key []byte) error {
+		selected := m.relations[int(relation)-1]
+		start := len(dst)
+		admission.BatchBuffer(len(dst), cap(dst))
+		value, found, readErr := selected.target.Collection.AppendRawAdmitted(dst, key, admission)
+		if readErr != nil {
+			return readErr
+		}
+		dst = value
+		if len(dst) > maxResultBytes || len(dst)-start > replication.MaxMutationValueBytes {
+			return ErrReadBufferBound
+		}
+		if found {
+			dst[bitmapStart+int(ordinal)/8] |= 1 << uint(ordinal&7)
+		}
+		binary.LittleEndian.PutUint32(dst[lengthStart+int(ordinal)*4:], uint32(len(dst)-start))
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrReadBufferBound) || errors.Is(err, ErrPointReadNotAdmitted) {
+			return PointReadBatchResult{}, err
+		}
+		return PointReadBatchResult{}, m.fail(err)
+	}
+	return PointReadBatchResult{Fence: m.pointReadBatchFence(), Data: dst}, nil
 }

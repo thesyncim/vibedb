@@ -446,7 +446,7 @@ func (m *Machine) applyNormalBatch(
 				}
 			} else {
 				plan, deferredErr = m.planBundleCommand(
-					command, meta.Index, working,
+					command, meta.Index, entryCommitClock(working.CommitClock, meta), working,
 					pointSnapshot{overlay: &batch.system},
 					planningSnapshots,
 					&batch.plan,
@@ -689,8 +689,14 @@ func (m *Machine) applyNormalBatch(
 			m.relations[ordinal].target.Collection.Generation()
 	}
 	m.state = working
+	firstState := !m.initialized
 	m.initialized = true
 	m.publication = m.publicationFromState(working)
+	if firstState {
+		if err := m.certifyFirstStateLocked(); err != nil {
+			return 0, raftmodel.Publication{}, err
+		}
+	}
 	if err := m.drainRetiredCaptureStepLocked(); err != nil {
 		return 0, raftmodel.Publication{}, err
 	}

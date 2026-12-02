@@ -949,11 +949,16 @@ func (runner *DurableRequestLifecycleRunner) fenceWaveSideEffect(
 			return err
 		}
 	}
-	_, err := runner.pinFencer.ValidateExecutionPinFence(
+	read, err := runner.pinFencer.ValidateExecutionPinFence(
 		ctx, wave.ExecutionPinRoute, wave.ExecutionPinLease, wave.ExecutionPinLease.Applied,
 	)
 	if err != nil {
 		return errors.Join(err, ErrDurableRequestConflict)
+	}
+	// Renew once half the term or less remains, before this side effect,
+	// rather than let the lease lapse mid-request and force an epoch bump.
+	if durableRequestPinNeedsRenewal(wave.ExecutionPinLease, read.CommitClock) {
+		return errors.Join(&durableExecutionPinAdvancedError{}, ErrDurableRequestConflict)
 	}
 	return nil
 }

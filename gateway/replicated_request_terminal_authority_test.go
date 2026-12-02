@@ -60,11 +60,11 @@ func TestNativeDurableRequestTerminalAuthorityProviderIsRestartDeterministic(t *
 		Operation: executionpin.OperationRelease, Binding: binding,
 		PinID:         execution.ExecutionPinLease.PinID,
 		AuthorityNode: executionpin.ID(principal.Node), AuthorityGeneration: principal.Generation,
-		ExpectedController:          execution.ExecutionPinLease.Controller,
-		ExpectedControllerEpoch:     execution.ExecutionPinLease.ControllerEpoch,
-		ExpectedLeaseAppliedThrough: execution.ExecutionPinLease.LeaseAppliedThrough,
-		ExpectedLeaseRevision:       execution.ExecutionPinLease.Revision,
-		AcquireCertificateDigest:    acquireDigest,
+		ExpectedController:       execution.ExecutionPinLease.Controller,
+		ExpectedControllerEpoch:  execution.ExecutionPinLease.ControllerEpoch,
+		ExpectedLeaseExpiry:      execution.ExecutionPinLease.LeaseExpiry,
+		ExpectedLeaseRevision:    execution.ExecutionPinLease.Revision,
+		AcquireCertificateDigest: acquireDigest,
 	}
 	if first.Release != want || first.Release.PrepareTerminalDigest != (executionpin.Digest{}) {
 		t.Fatalf("release template did not preserve exact lease authority: got=%+v want=%+v", first.Release, want)

@@ -756,6 +756,13 @@ func (server *ReplicatedServer) serveReplicatedRequestAuthorizedReader(
 		scratch = *readBuf
 	}
 	request, body, _, charged, err := decodeReplicatedRequestInto(reader, &server.frames, scratch, readBuf != nil)
+	if errors.Is(err, errFrameBudget) {
+		// The refused body was discarded unparsed; answer it and keep serving.
+		server.frameRejected.Add(1)
+		return enc.EncodeReplicatedResponse(conn, &ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalFrameBudget,
+		})
+	}
 	if err != nil {
 		if readBuf != nil && len(body) > 0 {
 			clear(body)
@@ -1436,7 +1443,9 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			wireState = replicatedWireState(result.State)
 			wireState = replicatedReadState(wireState, request.Fence, result.Applied)
 			value, encodeErr := AppendReplicatedExecutionPinReadValue(nil,
-				ReplicatedExecutionPinReadValue{Found: result.Found, Record: result.Record})
+				ReplicatedExecutionPinReadValue{
+					Found: result.Found, Record: result.Record, CommitClock: result.CommitClock,
+				})
 			response := &ReplicatedResponse{
 				Kind: ReplicatedExecutionPinReadResult, HasState: true, State: wireState,
 				ReadApplied: result.Applied, Value: value, readLease: readLease,

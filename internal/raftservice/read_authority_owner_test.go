@@ -159,8 +159,8 @@ func (source *readAuthorityPointSource) PointReadAdmittedInto(
 	return result, nil
 }
 
-func (source *readAuthorityPointSource) PointReadBatchInto(
-	_ []byte, minimumApplied uint64, _ int, _ []byte,
+func (source *readAuthorityPointSource) PointReadBatchAdmittedInto(
+	_ []byte, minimumApplied uint64, _ int, _ []byte, _ replicatedstate.PointReadBatchAdmission,
 ) (replicatedstate.PointReadBatchResult, error) {
 	source.mu.Lock()
 	source.batchCalls++

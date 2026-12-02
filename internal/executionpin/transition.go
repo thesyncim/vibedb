@@ -1,6 +1,10 @@
 package executionpin
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/internal/hlc"
+)
 
 // Reason is the closed semantic result mapped by the replicated-state adapter
 // to stable result codes. Rejections are deterministic outcomes, not errors.
@@ -13,6 +17,10 @@ const (
 	ReasonLeaseMismatch
 	ReasonTooEarly
 	ReasonTerminal
+	// ReasonLeaseBound refuses a requested expiry that is not strictly after
+	// the applying entry's commit clock or lies more than MaxLeaseTermNanos
+	// past it.
+	ReasonLeaseBound
 )
 
 type Transition struct {
@@ -22,18 +30,23 @@ type Transition struct {
 	Found   bool
 }
 
-// Apply derives one transition from the current row. applied, authority, and
-// commandDigest are ordered outer-Raft witnesses supplied by the adapter.
+// Apply derives one transition from the current row. applied, clock,
+// authority, and commandDigest are ordered outer-Raft witnesses supplied by
+// the adapter: clock is the ledger-home group's replicated commit clock after
+// the applying entry. Release does not consult the clock; every other
+// operation requires it.
 func Apply(
 	current Record,
 	found bool,
 	command Command,
 	applied uint64,
+	clock hlc.Timestamp,
 	authority Digest,
 	commandDigest Digest,
 ) Transition {
 	if !command.Valid() || applied == 0 || authority == (Digest{}) ||
-		commandDigest == (Digest{}) || found && !current.Valid() {
+		commandDigest == (Digest{}) || found && !current.Valid() ||
+		command.Operation != OperationRelease && (clock.IsEmpty() || clock.WallTime < 0) {
 		return Transition{Reason: ReasonInvalid}
 	}
 	if found && current.LastOperation == command.Operation &&
@@ -45,27 +58,27 @@ func Apply(
 	}
 	switch command.Operation {
 	case OperationAcquire:
-		leaseThrough, ok := leaseAppliedThrough(applied, command.NextLeaseSpan)
-		if !ok {
-			return Transition{Reason: ReasonConflict, Record: current, Found: found}
-		}
 		if found {
 			if current.Status != StatusActive || current.Controller != command.NextController ||
 				current.ControllerEpoch != command.NextControllerEpoch ||
-				current.LeaseAppliedThrough != leaseThrough {
+				current.LeaseExpiry != command.NextLeaseExpiry {
 				return Transition{Reason: ReasonConflict, Record: current, Found: true}
 			}
 			return Transition{Reason: ReasonApplied, Record: current, Found: true}
 		}
+		if !admitLeaseExpiry(clock, command.NextLeaseExpiry) {
+			return Transition{Reason: ReasonLeaseBound}
+		}
+		leaseThrough := command.NextLeaseExpiry
 		record := Record{
 			Status: StatusActive, LastOperation: OperationAcquire,
 			PinID: command.PinID, Binding: command.Binding,
 			AcquireAuthorityDigest: authority, CurrentAuthorityDigest: authority,
 			AcquireApplied: applied, AcquireController: command.NextController,
-			AcquireControllerEpoch:     command.NextControllerEpoch,
-			AcquireLeaseAppliedThrough: leaseThrough,
-			Controller:                 command.NextController, ControllerEpoch: command.NextControllerEpoch,
-			LeaseAppliedThrough: leaseThrough, LeaseRevision: 1, LeaseApplied: applied,
+			AcquireControllerEpoch: command.NextControllerEpoch,
+			AcquireLeaseExpiry:     leaseThrough,
+			Controller:             command.NextController, ControllerEpoch: command.NextControllerEpoch,
+			LeaseExpiry: leaseThrough, LeaseRevision: 1, LeaseApplied: applied,
 			LastCommandDigest: commandDigest, LastApplied: applied,
 		}
 		return Transition{Reason: ReasonApplied, Mutated: true, Record: record, Found: true}
@@ -84,20 +97,21 @@ func Apply(
 			return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}
 		}
 		// Renewal is itself an ordered side effect and must land while the
-		// current certificate is still live. A delayed controller cannot
-		// resurrect its authority after the logical fence has passed.
-		if applied > current.LeaseAppliedThrough {
+		// current certificate is still live on the replicated commit clock. A
+		// delayed controller cannot resurrect its authority after expiry; it
+		// must Recover, which bumps the epoch.
+		if !LeaseLive(clock, current.LeaseExpiry) {
 			return Transition{Reason: ReasonTooEarly, Record: current, Found: true}
 		}
 		if current.LeaseRevision == math.MaxUint64 {
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
 		}
-		leaseThrough, ok := leaseAppliedThrough(applied, command.NextLeaseSpan)
-		if !ok {
-			return Transition{Reason: ReasonConflict, Record: current, Found: true}
+		if !admitLeaseExpiry(clock, command.NextLeaseExpiry) {
+			return Transition{Reason: ReasonLeaseBound, Record: current, Found: true}
 		}
+		leaseThrough := command.NextLeaseExpiry
 		current.CurrentAuthorityDigest = authority
-		current.LeaseAppliedThrough = leaseThrough
+		current.LeaseExpiry = leaseThrough
 		current.LeaseRevision++
 		current.LeaseApplied = applied
 		current.LastOperation = OperationRenew
@@ -117,20 +131,22 @@ func Apply(
 		if !matchesExpectedLease(current, command) {
 			return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}
 		}
-		if applied <= current.LeaseAppliedThrough {
+		// A new holder waits out the certified expiry on the same replicated
+		// clock; the epoch bump then fences every command of the old holder.
+		if LeaseLive(clock, current.LeaseExpiry) {
 			return Transition{Reason: ReasonTooEarly, Record: current, Found: true}
 		}
 		if current.LeaseRevision == math.MaxUint64 {
 			return Transition{Reason: ReasonConflict, Record: current, Found: true}
 		}
-		leaseThrough, ok := leaseAppliedThrough(applied, command.NextLeaseSpan)
-		if !ok {
-			return Transition{Reason: ReasonConflict, Record: current, Found: true}
+		if !admitLeaseExpiry(clock, command.NextLeaseExpiry) {
+			return Transition{Reason: ReasonLeaseBound, Record: current, Found: true}
 		}
+		leaseThrough := command.NextLeaseExpiry
 		current.CurrentAuthorityDigest = authority
 		current.Controller = command.NextController
 		current.ControllerEpoch = command.NextControllerEpoch
-		current.LeaseAppliedThrough = leaseThrough
+		current.LeaseExpiry = leaseThrough
 		current.LeaseRevision++
 		current.LeaseApplied = applied
 		current.LastOperation = OperationRecover
@@ -174,7 +190,7 @@ func Apply(
 				TerminalAuthorityDigest: authority,
 				Controller:              command.ExpectedController,
 				ControllerEpoch:         command.ExpectedControllerEpoch,
-				LeaseAppliedThrough:     command.ExpectedLeaseAppliedThrough,
+				LeaseExpiry:             command.ExpectedLeaseExpiry,
 				TerminalApplied:         applied,
 				LastCommandDigest:       commandDigest, LastApplied: applied,
 			}
@@ -183,7 +199,7 @@ func Apply(
 		if current.Status == StatusExpired {
 			if current.Controller == command.ExpectedController &&
 				current.ControllerEpoch == command.ExpectedControllerEpoch &&
-				current.LeaseAppliedThrough == command.ExpectedLeaseAppliedThrough &&
+				current.LeaseExpiry == command.ExpectedLeaseExpiry &&
 				current.TerminalApplied == applied {
 				return Transition{Reason: ReasonApplied, Record: current, Found: true}
 			}
@@ -195,7 +211,7 @@ func Apply(
 		if !matchesExpectedLease(current, command) {
 			return Transition{Reason: ReasonLeaseMismatch, Record: current, Found: true}
 		}
-		if applied <= current.LeaseAppliedThrough {
+		if LeaseLive(clock, current.LeaseExpiry) {
 			return Transition{Reason: ReasonTooEarly, Record: current, Found: true}
 		}
 		current.Status = StatusExpired
@@ -212,15 +228,8 @@ func Apply(
 func matchesExpectedLease(record Record, command Command) bool {
 	return record.Controller == command.ExpectedController &&
 		record.ControllerEpoch == command.ExpectedControllerEpoch &&
-		record.LeaseAppliedThrough == command.ExpectedLeaseAppliedThrough &&
+		record.LeaseExpiry == command.ExpectedLeaseExpiry &&
 		record.LeaseRevision == command.ExpectedLeaseRevision
-}
-
-func leaseAppliedThrough(applied, span uint64) (uint64, bool) {
-	if applied == 0 || span == 0 || span > math.MaxUint64-applied {
-		return 0, false
-	}
-	return applied + span, true
 }
 
 func matchesAcquireCertificate(record Record, expected Digest) bool {

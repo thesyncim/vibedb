@@ -610,7 +610,7 @@ func TestReplicatedSQLFusedPointRefusalEnvelopeUsesWitness(t *testing.T) {
 	}
 }
 
-func TestReplicatedSQLPointAdmissionIncludesCatalogFrozenDocumentBound(t *testing.T) {
+func TestReplicatedSQLPointAdmissionChargesTheTierNotTheDocumentBound(t *testing.T) {
 	state := testReplicatedServingState()
 	state.Identity.Distribution, state.Identity.Shard = "data", "all"
 	request, inner := testReplicatedSQLPointCall(state, PrimaryKeyReadRequest{
@@ -623,32 +623,59 @@ func TestReplicatedSQLPointAdmissionIncludesCatalogFrozenDocumentBound(t *testin
 	}
 	server := testReplicatedServer(owner)
 	budget := replicatedSQLTiers[0]
-	charge, ok := budget.reservationBytesForPoint(inner.PrimaryKeyRead.MaxDocumentBytes)
-	if !ok || charge <= budget.reservationBytes() {
-		t.Fatalf("point reservation = %d ok=%v, base reservation = %d", charge, ok, budget.reservationBytes())
-	}
+	charge := budget.reservationBytes()
+
+	// A budget below the tier reservation can never run the read: that is a
+	// deterministic bound, not a retry-later admission refusal.
 	server.frames.limit = charge - 1
 	response, grow := server.executeReplicatedQueryTierCall(
 		t.Context(), request, state, inner, owner, budget, MaxReplicatedSQLResultBytes, nil, false, false, nil,
 	)
-	if grow || response.Kind != ReplicatedRefusal || response.Refusal != ReplicatedRefusalAdmissionBound {
+	if grow || response.Kind != ReplicatedRefusal || response.Refusal != ReplicatedRefusalReadBufferBound {
 		t.Fatalf("under-reserved point response=%+v grow=%v", response, grow)
 	}
 	if owner.pointCall != 0 || server.frames.used.Load() != 0 {
 		t.Fatalf("point call/accounting = %d/%d, want 0/0", owner.pointCall, server.frames.used.Load())
 	}
 
-	// The exact charged amount reaches the point read, and the normal refusal
-	// classification still releases the complete tier lease.
+	// The tier reservation alone reaches the point read: the 3 MiB document
+	// bound is not charged up front, and the refusal classification still
+	// releases the complete tier lease.
 	server.frames.limit = charge
 	response, grow = server.executeReplicatedQueryTierCall(
 		t.Context(), request, state, inner, owner, budget, MaxReplicatedSQLResultBytes, nil, false, false, nil,
 	)
 	if grow || response.Kind != ReplicatedNotLeader {
-		t.Fatalf("exactly reserved point response=%+v grow=%v", response, grow)
+		t.Fatalf("tier-reserved point response=%+v grow=%v", response, grow)
 	}
 	if owner.pointCall != 1 || server.frames.used.Load() != 0 {
-		t.Fatalf("exact point call/accounting = %d/%d, want 1/0", owner.pointCall, server.frames.used.Load())
+		t.Fatalf("point call/accounting = %d/%d, want 1/0", owner.pointCall, server.frames.used.Load())
+	}
+}
+
+func TestReplicatedSQLLeaseAdmitsTheLocatedValueByItsLength(t *testing.T) {
+	server := testReplicatedServer(&fakeReplicatedOwner{})
+	charge := replicatedSQLTiers[0].reservationBytes()
+	const value = 300
+	server.frames.limit = charge + value
+	if !server.frames.tryReserveSQL(charge) {
+		t.Fatal("tier reservation refused")
+	}
+	lease := acquireReplicatedSQLLease(&server.frames, charge)
+	if !lease.AdmitRead(value) || server.frames.used.Load() != charge+value {
+		t.Fatalf("value admission used=%d", server.frames.used.Load())
+	}
+	// A retried attempt replaces, not adds to, the value charge.
+	if !lease.AdmitRead(value) || server.frames.used.Load() != charge+value {
+		t.Fatalf("replaced value admission used=%d", server.frames.used.Load())
+	}
+	// A value that does not fit is refused without holding anything for it.
+	if lease.AdmitRead(value+1) || server.frames.used.Load() != charge {
+		t.Fatalf("refused value used=%d, want only the tier %d", server.frames.used.Load(), charge)
+	}
+	lease.Release()
+	if server.frames.used.Load() != 0 || server.frames.sqlUsed.Load() != 0 {
+		t.Fatalf("after release used=%d sql=%d", server.frames.used.Load(), server.frames.sqlUsed.Load())
 	}
 }
 

@@ -339,8 +339,8 @@ type ownerTestReadSource struct {
 	err         error
 }
 
-func (source *ownerTestReadSource) PointReadBatchInto(
-	_ []byte, _ uint64, _ int, _ []byte,
+func (source *ownerTestReadSource) PointReadBatchAdmittedInto(
+	_ []byte, _ uint64, _ int, _ []byte, _ replicatedstate.PointReadBatchAdmission,
 ) (replicatedstate.PointReadBatchResult, error) {
 	source.batchCalls++
 	return source.batchResult, source.err

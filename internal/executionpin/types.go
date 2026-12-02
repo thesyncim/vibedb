@@ -1,10 +1,14 @@
 // Package executionpin defines the string-free logical catalog/schema pin
-// contract used by durable requests. It owns no transport, clock, or storage;
-// replicas apply its fixed commands in their existing catalog Raft group.
+// contract used by durable requests. It owns no transport or storage;
+// replicas apply its fixed commands in their existing ledger-home Raft group.
 //
-// This format is unreleased. The clockless grammar intentionally has distinct
-// domains and magic from the superseded wall-clock prototype; there is no
-// legacy decoder that could reinterpret a timestamp as replicated authority.
+// A lease is (ControllerEpoch, LeaseExpiry). The expiry is measured on the
+// ledger-home group's replicated commit clock, which every replica computes
+// identically from the leader's entry stamps; no local clock is consulted at
+// apply. An unrelated write never ends a lease. A new controller can take
+// over only by a Recover that applies once that clock has reached the
+// certified expiry, and the Recover bumps the epoch that every pin-guarded
+// command carries.
 package executionpin
 
 import (

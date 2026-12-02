@@ -120,6 +120,7 @@ killer and `EMFILE` remain the hard ceilings.
 | Catalog file / NDJSON request line | 16 MiB / 1 MiB | hard |
 | `ReadStale` staleness (`Profile.Staleness`, `vibedb.read_staleness`) | 3 s default; 700 ms minimum (200 ms closed-timestamp apply allowance + 500 ms maximum clock offset) | default / hard |
 | Native RF3 reads: concurrency / bytes / scatter | 256 (max 65,536) / 256 MiB (max 64 GiB) / 16 (max 1,024) | default / hard |
+| Native RF3 point and batch read charge | 64 B while the read is in flight (plus the batch's pressure points), then the response's actual length until it is released; a response that does not fit is refused as read admission (retryable) | invariant |
 
 | Operation class | Scatter | Concurrency | Aggregate rows / bytes | Per-shard rows / bytes | Whole / shard deadline |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -137,6 +138,9 @@ killer and `EMFILE` remain the hard ceilings.
 | RF3 SQL req / result / work / rows / reservation | 1 MiB / 4 MiB / 8 MiB / 100,000 / 40 MiB | hard |
 | RF3 pending reads per lane: items / bytes | 64 / 64 MiB | hard |
 | RF3 native point-read charge | 826 B at admission (the 314 B response frame and 512 B of fixed inline decode scratch); once the row is located and before it is copied, 2 × its value bytes + 16,382 B of allocator rounding (a missing row or empty value adds nothing) | invariant |
+| RF3 batch point-read charge | 826 B + 2 × the fixed result header (4 B count, the found bitmap, 4 B per point) + 16,382 B at admission; before each value is copied, its bytes once for the response frame plus any result-buffer growth it forces (at most twice the larger of the old capacity and the new length, + 8,191 B). The request's result ceiling is a bound, never a charge | invariant |
+| RF3 SQL point-read charge | the tier reservation (first tier 1 MiB); the located row's value bytes are added before it is copied, never the relation's document bound. A reservation larger than the SQL budget is refused as a buffer bound; a full budget as an admission bound | invariant |
+| RF3 frame-budget refusal | a request frame the in-flight frame budget cannot hold is read and discarded unparsed and answered with a state-free `FrameBudget` refusal; the connection stays open | invariant |
 | Replicated command / result / user relations / mutations | 16 MiB / 16 MiB / 59 / 65,536 | hard |
 | Frontend client conns / shard pool conns / RF3 control / retired-source control | 1,024 (64 hs) / 4,096 (64 hs) / 256 (32 hs) / 32 (8 hs) | default |
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |

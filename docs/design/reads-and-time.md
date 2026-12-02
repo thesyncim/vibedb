@@ -233,7 +233,11 @@ sequenceDiagram
 Every Raft entry a leader appends with a command carries that leader's HLC
 stamp, every group keeps a replicated commit clock, and a multi-group
 transaction run by the request ledger commits at one timestamp on every
-participant. Each group closes timestamps from its commit clock (see
+participant. Execution-pin leases expire on it
+([execution pins](exactly-once-writes.md)): a pin read returns the commit
+clock at its cut, and pin apply admits a takeover only once the applying
+entry's clock reaches the expiry. Each group closes timestamps from its commit
+clock (see
 [bounded-staleness follower reads](#bounded-staleness-follower-reads)). No read
 is a snapshot at a timestamp yet, and a multi-group read still takes one cut
 per group.
@@ -359,9 +363,9 @@ hour ahead still decodes to its assigned stamp.
 | Domain | Source | Used for |
 | --- | --- | --- |
 | Raft & logical ticks | Term/index + 50 ms owner ticker | Commit order, elections, WAL cadence, checkpoints |
-| Catalog / execution pins | Monotone generations & applied-index intervals | Routing, route gates, cooldowns, request takeover |
+| Catalog | Monotone generations & applied-index intervals | Routing, route gates, cooldowns |
 | Read authority | `CLOCK_BOOTTIME` elapsed clock | Leader read leases only |
-| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Raft entry stamps, per-group commit clocks and transaction commit timestamps, interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
+| Hybrid Logical Clock | System clock + logical counter; 500 ms maximum offset (`hlc.DefaultMaxOffset`) | Raft entry stamps, per-group commit clocks and transaction commit timestamps, execution-pin lease expiry and request takeover, interactive-transaction MVCC timestamps, closed timestamps, `ReadStale` cuts |
 | Wall clock (UTC) | System clock | TLS cert validity, RPC deadlines, retry backoff |
 
 Raft commit order, elections, routing, and catalog fences do not derive from

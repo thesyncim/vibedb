@@ -223,6 +223,15 @@ func (m *Machine) BuildBundleSnapshotBase() (
 	if !m.initialized || len(m.relations) == 0 {
 		return nil, SnapshotArtifactManifest{}, ErrSnapshotBase
 	}
+	// The bundle base names member images that snapshot transport copies from
+	// disk, so its cut must be the group's durable cut. A snapshot cut alone is
+	// device-silent and may sit above the certificate; certify first so the
+	// transported images and this manifest describe the same applied index.
+	if m.checkpointGroup != nil {
+		if err := m.checkpointGroup.Checkpoint(); err != nil {
+			return nil, SnapshotArtifactManifest{}, m.fail(err)
+		}
+	}
 	cut, err := durable.SnapshotCollections(m.members)
 	if err != nil {
 		return nil, SnapshotArtifactManifest{}, m.fail(err)

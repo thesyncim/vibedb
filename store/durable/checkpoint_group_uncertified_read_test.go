@@ -1,0 +1,218 @@
+package durable
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"testing"
+)
+
+// TestCheckpointGroupUncertifiedReadsMatchModel interleaves group updates with
+// snapshots of the uncertified suffix, current scans, explicit checkpoints and
+// crash images, and checks every read lane against a model after each step.
+func TestCheckpointGroupUncertifiedReadsMatchModel(t *testing.T) {
+	for seed := int64(1); seed <= 8; seed++ {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			dir, members, _, group := newCheckpointGroupTestStore(t, 1<<20)
+			random := rand.New(rand.NewSource(seed))
+			model := make(map[string]string)
+			certified := make(map[string]string)
+			applied, certifiedApplied := uint64(0), uint64(0)
+			check := func(label string, model map[string]string, collections []*Collection) {
+				t.Helper()
+				for _, collection := range collections {
+					for key := 0; key < 48; key++ {
+						name := fmt.Sprintf("k-%03d", key)
+						got, found := collectionDoc(t, collection, name)
+						want, present := model[name]
+						if found != present || got != want {
+							t.Fatalf("%s: point %s = %.16q,%t want %.16q,%t",
+								label, name, got, found, want, present)
+						}
+					}
+					rows := 0
+					if _, err := collection.RangeRawCurrentBuffer(nil, func(key, value []byte) error {
+						if want, present := model[string(key)]; !present || want != string(value) {
+							return fmt.Errorf("current scan %s=%s", key, value)
+						}
+						rows++
+						return nil
+					}); err != nil || rows != len(model) {
+						t.Fatalf("%s: current scan rows=%d want=%d err=%v",
+							label, rows, len(model), err)
+					}
+				}
+			}
+			for step := 0; step < 400; step++ {
+				switch choice := random.Intn(20); {
+				case choice < 12:
+					applied++
+					count := 1 + random.Intn(6)
+					keys := make([]string, count)
+					deletes := make([]bool, count)
+					values := make([]string, count)
+					base := random.Intn(48)
+					for index := range keys {
+						keys[index] = fmt.Sprintf("k-%03d", (base+index*7)%48)
+						_, present := model[keys[index]]
+						deletes[index] = index > 0 && present && random.Intn(3) == 0
+						values[index] = fmt.Sprintf(`{"n":%d,"p":"%0*d"}`,
+							step, 1+random.Intn(300), index)
+					}
+					err := group.Update(applied, members, defaultTxnLimits(), func(batch *DatabaseBatch) error {
+						for _, member := range members {
+							write, err := batch.Collection(member.Name)
+							if err != nil {
+								return err
+							}
+							for index, key := range keys {
+								if deletes[index] {
+									if err := write.Delete([]byte(key)); err != nil {
+										return err
+									}
+									continue
+								}
+								if err := write.Put([]byte(key), []byte(values[index])); err != nil {
+									return err
+								}
+							}
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatalf("step %d update: %v", step, err)
+					}
+					for index, key := range keys {
+						if deletes[index] {
+							delete(model, key)
+						} else {
+							model[key] = values[index]
+						}
+					}
+				case choice < 17:
+					member := members[random.Intn(len(members))].Collection
+					snapshot, err := member.Snapshot()
+					if err != nil {
+						t.Fatalf("step %d snapshot: %v", step, err)
+					}
+					rows := 0
+					if err := snapshot.RangeRaw(func(key, value []byte) error {
+						if want, present := model[string(key)]; !present || want != string(value) {
+							return fmt.Errorf("snapshot %s=%s", key, value)
+						}
+						rows++
+						return nil
+					}); err != nil || rows != len(model) {
+						t.Fatalf("step %d snapshot rows=%d want=%d err=%v",
+							step, rows, len(model), err)
+					}
+					if err := snapshot.Close(); err != nil {
+						t.Fatal(err)
+					}
+				case choice < 18:
+					if err := group.Checkpoint(); err != nil {
+						t.Fatalf("step %d checkpoint: %v", step, err)
+					}
+					certifiedApplied = applied
+					clear(certified)
+					for key, value := range model {
+						certified[key] = value
+					}
+				default:
+					image := copyCheckpointGroupDirectory(t, dir)
+					collections, log, reopened := openCheckpointGroupTestCopy(t, image)
+					// The group's own durability is its certified cut: an image
+					// taken at any point reopens to exactly that cut, whatever
+					// uncertified reads folded in memory since.
+					if reopened.AppliedIndex() != certifiedApplied {
+						t.Fatalf("step %d crash image applied=%d want=%d",
+							step, reopened.AppliedIndex(), certifiedApplied)
+					}
+					check(fmt.Sprintf("step %d crash image", step), certified, collections)
+					for _, collection := range collections {
+						report, err := Verify(collection.file)
+						if err != nil || !report.OK() {
+							t.Fatalf("step %d crash image verify: %+v %v", step, report, err)
+						}
+					}
+					closeCheckpointGroupTestHandles(t, collections, log, reopened)
+				}
+				live := make([]*Collection, len(members))
+				for index := range members {
+					live[index] = members[index].Collection
+				}
+				check(fmt.Sprintf("step %d live", step), model, live)
+			}
+		})
+	}
+}
+
+// TestCheckpointGroupReadFoldPressureIsBounded pins the one way a read still
+// reaches a checkpoint. Every in-memory fold occupies one entry of the fixed
+// committer; when uncertified folds exhaust it, a single-member snapshot
+// reports ErrCheckpointGroupPressure, and the group-aware read lanes absorb
+// that with exactly one group checkpoint.
+func TestCheckpointGroupReadFoldPressureIsBounded(t *testing.T) {
+	for _, lane := range []string{"coordinated-snapshot", "current-scan"} {
+		t.Run(lane, func(t *testing.T) {
+			_, members, _, group := newCheckpointGroupTestStore(t, 1<<20)
+			user := members[1].Collection
+			applied := uint64(0)
+			for {
+				applied++
+				if applied > 4096 {
+					t.Fatal("uncertified folds never exhausted the committer")
+				}
+				checkpointGroupPut(t, group, applied, members, fmt.Sprintf("k-%04d", applied%128))
+				snapshot, err := user.Snapshot()
+				if errors.Is(err, ErrCheckpointGroupPressure) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("fold %d: %v", applied, err)
+				}
+				if err := snapshot.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if stats := group.Stats(); stats.Checkpoints != 0 || stats.PhysicalCheckpoints != 0 {
+					t.Fatalf("fold %d certified the group: %+v", applied, stats)
+				}
+			}
+			if applied < 16 {
+				t.Fatalf("reads reached a checkpoint after only %d folds", applied)
+			}
+			rows := 0
+			switch lane {
+			case "coordinated-snapshot":
+				cut, err := SnapshotCollections(members)
+				if err != nil {
+					t.Fatalf("coordinated snapshot under fold pressure: %v", err)
+				}
+				handle, ok := cut.CollectionHandle(user)
+				if !ok {
+					t.Fatal("coordinated snapshot lost the member")
+				}
+				if err := handle.RangeRaw(func(_, _ []byte) error { rows++; return nil }); err != nil {
+					t.Fatal(err)
+				}
+				if err := cut.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "current-scan":
+				if _, err := user.RangeRawCurrentBuffer(nil, func(_, _ []byte) error { rows++; return nil }); err != nil {
+					t.Fatalf("current scan under fold pressure: %v", err)
+				}
+			}
+			want := int(min(applied, 128))
+			stats := group.Stats()
+			if rows != want || stats.Checkpoints != 1 ||
+				stats.CheckpointAppliedIndex != applied {
+				t.Fatalf("rows=%d want=%d after absorbed pressure: %+v", rows, want, stats)
+			}
+			checkpointGroupPut(t, group, applied+1, members, "after-pressure")
+			if _, ok := collectionDoc(t, user, "after-pressure"); !ok {
+				t.Fatal("write after absorbed pressure is not visible")
+			}
+		})
+	}
+}

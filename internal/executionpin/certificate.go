@@ -25,13 +25,13 @@ var (
 )
 
 type AcquireCertificate struct {
-	PinID               PinID
-	Binding             Binding
-	AuthorityDigest     Digest
-	Applied             uint64
-	Controller          ID
-	ControllerEpoch     uint64
-	LeaseAppliedThrough uint64
+	PinID           PinID
+	Binding         Binding
+	AuthorityDigest Digest
+	Applied         uint64
+	Controller      ID
+	ControllerEpoch uint64
+	LeaseExpiry     uint64
 }
 
 func (certificate AcquireCertificate) Valid() bool {
@@ -39,7 +39,7 @@ func (certificate AcquireCertificate) Valid() bool {
 	return err == nil && certificate.PinID == derived &&
 		certificate.AuthorityDigest != (Digest{}) && certificate.Applied != 0 &&
 		certificate.Controller != (ID{}) && certificate.ControllerEpoch != 0 &&
-		certificate.LeaseAppliedThrough > certificate.Applied
+		certificate.LeaseExpiry != 0
 }
 
 type LeaseCertificate struct {
@@ -48,7 +48,7 @@ type LeaseCertificate struct {
 	AuthorityDigest          Digest
 	Controller               ID
 	ControllerEpoch          uint64
-	LeaseAppliedThrough      uint64
+	LeaseExpiry              uint64
 	Revision                 uint64
 	Applied                  uint64
 }
@@ -57,7 +57,7 @@ func (certificate LeaseCertificate) Valid() bool {
 	return certificate.PinID != (PinID{}) &&
 		certificate.AcquireCertificateDigest != (Digest{}) &&
 		certificate.AuthorityDigest != (Digest{}) && certificate.Controller != (ID{}) &&
-		certificate.ControllerEpoch != 0 && certificate.LeaseAppliedThrough > certificate.Applied &&
+		certificate.ControllerEpoch != 0 && certificate.LeaseExpiry != 0 &&
 		certificate.Revision != 0 && certificate.Applied != 0
 }
 
@@ -66,21 +66,21 @@ type TerminalCertificate struct {
 	PinID  PinID
 	// BindingDigest is BindingDigest of the terminated pin's binding, which
 	// includes its request key; it ties the terminal proof to that request.
-	BindingDigest               Digest
-	AcquireCertificateDigest    Digest
-	LeaseCertificateDigest      Digest
-	AuthorityDigest             Digest
-	PrepareTerminalDigest       Digest
-	Controller                  ID
-	ControllerEpoch             uint64
-	ExpectedLeaseAppliedThrough uint64
-	Applied                     uint64
+	BindingDigest            Digest
+	AcquireCertificateDigest Digest
+	LeaseCertificateDigest   Digest
+	AuthorityDigest          Digest
+	PrepareTerminalDigest    Digest
+	Controller               ID
+	ControllerEpoch          uint64
+	ExpectedLeaseExpiry      uint64
+	Applied                  uint64
 }
 
 func (certificate TerminalCertificate) Valid() bool {
 	if certificate.PinID == (PinID{}) || certificate.BindingDigest == (Digest{}) ||
 		certificate.AuthorityDigest == (Digest{}) || certificate.Controller == (ID{}) ||
-		certificate.ControllerEpoch == 0 || certificate.ExpectedLeaseAppliedThrough == 0 ||
+		certificate.ControllerEpoch == 0 || certificate.ExpectedLeaseExpiry == 0 ||
 		certificate.Applied == 0 {
 		return false
 	}
@@ -91,7 +91,6 @@ func (certificate TerminalCertificate) Valid() bool {
 			certificate.PrepareTerminalDigest != (Digest{})
 	case StatusExpired:
 		return certificate.PrepareTerminalDigest == (Digest{}) &&
-			certificate.Applied > certificate.ExpectedLeaseAppliedThrough &&
 			((certificate.AcquireCertificateDigest == (Digest{}) &&
 				certificate.LeaseCertificateDigest == (Digest{})) ||
 				(certificate.AcquireCertificateDigest != (Digest{}) &&
@@ -119,7 +118,7 @@ func AppendAcquireCertificate(dst []byte, certificate AcquireCertificate) ([]byt
 	binary.LittleEndian.PutUint64(tail[32:40], certificate.Applied)
 	copy(tail[40:56], certificate.Controller[:])
 	binary.LittleEndian.PutUint64(tail[56:64], certificate.ControllerEpoch)
-	binary.LittleEndian.PutUint64(tail[64:72], certificate.LeaseAppliedThrough)
+	binary.LittleEndian.PutUint64(tail[64:72], certificate.LeaseExpiry)
 	sealSHA(frame, acquireCertificateDomain)
 	return dst, nil
 }
@@ -140,7 +139,7 @@ func OpenAcquireCertificate(raw []byte) (AcquireCertificate, error) {
 	certificate.Applied = binary.LittleEndian.Uint64(tail[32:40])
 	copy(certificate.Controller[:], tail[40:56])
 	certificate.ControllerEpoch = binary.LittleEndian.Uint64(tail[56:64])
-	certificate.LeaseAppliedThrough = binary.LittleEndian.Uint64(tail[64:72])
+	certificate.LeaseExpiry = binary.LittleEndian.Uint64(tail[64:72])
 	if !certificate.Valid() {
 		return AcquireCertificate{}, ErrCorrupt
 	}
@@ -160,7 +159,7 @@ func AppendLeaseCertificate(dst []byte, certificate LeaseCertificate) ([]byte, e
 	copy(frame[72:104], certificate.AuthorityDigest[:])
 	copy(frame[104:120], certificate.Controller[:])
 	binary.LittleEndian.PutUint64(frame[120:128], certificate.ControllerEpoch)
-	binary.LittleEndian.PutUint64(frame[128:136], certificate.LeaseAppliedThrough)
+	binary.LittleEndian.PutUint64(frame[128:136], certificate.LeaseExpiry)
 	binary.LittleEndian.PutUint64(frame[136:144], certificate.Revision)
 	binary.LittleEndian.PutUint64(frame[144:152], certificate.Applied)
 	sealSHA(frame, leaseCertificateDomain)
@@ -178,7 +177,7 @@ func OpenLeaseCertificate(raw []byte) (LeaseCertificate, error) {
 	copy(certificate.AuthorityDigest[:], raw[72:104])
 	copy(certificate.Controller[:], raw[104:120])
 	certificate.ControllerEpoch = binary.LittleEndian.Uint64(raw[120:128])
-	certificate.LeaseAppliedThrough = binary.LittleEndian.Uint64(raw[128:136])
+	certificate.LeaseExpiry = binary.LittleEndian.Uint64(raw[128:136])
 	certificate.Revision = binary.LittleEndian.Uint64(raw[136:144])
 	certificate.Applied = binary.LittleEndian.Uint64(raw[144:152])
 	if !certificate.Valid() {
@@ -204,7 +203,7 @@ func AppendTerminalCertificate(dst []byte, certificate TerminalCertificate) ([]b
 	copy(frame[176:208], certificate.PrepareTerminalDigest[:])
 	copy(frame[208:224], certificate.Controller[:])
 	binary.LittleEndian.PutUint64(frame[224:232], certificate.ControllerEpoch)
-	binary.LittleEndian.PutUint64(frame[232:240], certificate.ExpectedLeaseAppliedThrough)
+	binary.LittleEndian.PutUint64(frame[232:240], certificate.ExpectedLeaseExpiry)
 	binary.LittleEndian.PutUint64(frame[248:256], certificate.Applied)
 	sealSHA(frame, terminalCertificateDomain)
 	return dst, nil
@@ -225,7 +224,7 @@ func OpenTerminalCertificate(raw []byte) (TerminalCertificate, error) {
 	copy(certificate.PrepareTerminalDigest[:], raw[176:208])
 	copy(certificate.Controller[:], raw[208:224])
 	certificate.ControllerEpoch = binary.LittleEndian.Uint64(raw[224:232])
-	certificate.ExpectedLeaseAppliedThrough = binary.LittleEndian.Uint64(raw[232:240])
+	certificate.ExpectedLeaseExpiry = binary.LittleEndian.Uint64(raw[232:240])
 	if !allZero(raw[240:248]) {
 		return TerminalCertificate{}, ErrCorrupt
 	}
@@ -262,8 +261,8 @@ func (record Record) AcquireCertificate() (AcquireCertificate, bool) {
 		PinID: record.PinID, Binding: record.Binding,
 		AuthorityDigest: record.AcquireAuthorityDigest,
 		Applied:         record.AcquireApplied, Controller: record.AcquireController,
-		ControllerEpoch:     record.AcquireControllerEpoch,
-		LeaseAppliedThrough: record.AcquireLeaseAppliedThrough,
+		ControllerEpoch: record.AcquireControllerEpoch,
+		LeaseExpiry:     record.AcquireLeaseExpiry,
 	}, true
 }
 
@@ -279,7 +278,7 @@ func (record Record) LeaseCertificate() (LeaseCertificate, bool) {
 	return LeaseCertificate{
 		PinID: record.PinID, AcquireCertificateDigest: digest,
 		AuthorityDigest: record.CurrentAuthorityDigest, Controller: record.Controller,
-		ControllerEpoch: record.ControllerEpoch, LeaseAppliedThrough: record.LeaseAppliedThrough,
+		ControllerEpoch: record.ControllerEpoch, LeaseExpiry: record.LeaseExpiry,
 		Revision: record.LeaseRevision, Applied: record.LeaseApplied,
 	}, true
 }
@@ -315,7 +314,7 @@ func (record Record) TerminalCertificate() (TerminalCertificate, bool) {
 		AuthorityDigest:       record.TerminalAuthorityDigest,
 		PrepareTerminalDigest: record.PrepareTerminalDigest,
 		Controller:            record.Controller, ControllerEpoch: record.ControllerEpoch,
-		ExpectedLeaseAppliedThrough: record.LeaseAppliedThrough,
-		Applied:                     record.TerminalApplied,
+		ExpectedLeaseExpiry: record.LeaseExpiry,
+		Applied:             record.TerminalApplied,
 	}, true
 }

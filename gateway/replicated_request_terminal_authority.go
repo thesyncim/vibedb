@@ -94,16 +94,16 @@ func (provider *NativeDurableRequestTerminalAuthorityProvider) TerminalAuthority
 	}
 
 	release := executionpin.Command{
-		Operation:                   executionpin.OperationRelease,
-		Binding:                     binding,
-		PinID:                       lease.PinID,
-		AuthorityNode:               executionpin.ID(provider.principal.Node),
-		AuthorityGeneration:         provider.principal.Generation,
-		ExpectedController:          lease.Controller,
-		ExpectedControllerEpoch:     lease.ControllerEpoch,
-		ExpectedLeaseAppliedThrough: lease.LeaseAppliedThrough,
-		ExpectedLeaseRevision:       lease.Revision,
-		AcquireCertificateDigest:    acquireDigest,
+		Operation:                executionpin.OperationRelease,
+		Binding:                  binding,
+		PinID:                    lease.PinID,
+		AuthorityNode:            executionpin.ID(provider.principal.Node),
+		AuthorityGeneration:      provider.principal.Generation,
+		ExpectedController:       lease.Controller,
+		ExpectedControllerEpoch:  lease.ControllerEpoch,
+		ExpectedLeaseExpiry:      lease.LeaseExpiry,
+		ExpectedLeaseRevision:    lease.Revision,
+		AcquireCertificateDigest: acquireDigest,
 	}
 	check := release
 	check.PrepareTerminalDigest = executionpin.Digest{1}

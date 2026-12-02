@@ -451,7 +451,7 @@ func TestDurableRequestPinSessionOpenFailureIsNamed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authority, err := NewNativeDurableRequestExecutionPinAuthority(executor, failingPinSessionFactory{}, 100)
+	authority, err := NewNativeDurableRequestExecutionPinAuthority(executor, failingPinSessionFactory{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,9 +478,9 @@ func TestDurableRequestPinHeldByAnotherControllerIsNamed(t *testing.T) {
 	acquired := executionpin.Apply(executionpin.Record{}, false, executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
 		AuthorityNode: executionpin.ID(owner.Node), AuthorityGeneration: 1,
-		NextController: executionpin.ID(owner.Node), NextControllerEpoch: 1, NextLeaseSpan: 100,
-	}, 10, executionpin.Digest{1}, executionpin.Digest{2})
-	if acquired.Reason != executionpin.ReasonApplied || acquired.Record.LeaseAppliedThrough <= 10 {
+		NextController: executionpin.ID(owner.Node), NextControllerEpoch: 1, NextLeaseExpiry: testPinLeaseExpiry,
+	}, 10, testPinClock(10), executionpin.Digest{1}, executionpin.Digest{2})
+	if acquired.Reason != executionpin.ReasonApplied || acquired.Record.LeaseExpiry <= 10 {
 		t.Fatalf("invalid live pin fixture: %+v", acquired)
 	}
 	executor, err := NewReplicatedExecutor(&pendingPinReadClient{route: route, record: acquired.Record}, 1, time.Second)
@@ -496,10 +496,12 @@ func TestDurableRequestPinHeldByAnotherControllerIsNamed(t *testing.T) {
 	}
 	session.phase, session.epoch, session.nextSequence = nativeSessionActive, 1, 2
 	other := serviceauthz.Authority{Node: [16]byte{8}, Generation: 1}
-	authority, err := NewNativeDurableRequestExecutionPinAuthority(executor, pendingPinSessionFactory{session: session, principal: other}, 100)
+	authority, err := NewNativeDurableRequestExecutionPinAuthority(executor, pendingPinSessionFactory{session: session, principal: other})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Neither the replicated clock nor the local hint has reached the expiry.
+	authority.now = func() int64 { return 10 }
 	_, _, _, err = authority.AcquireOrRecover(t.Context(), execution)
 	requireDurableRequestStall(t, err, DurableRequestStallPinHeld)
 }

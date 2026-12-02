@@ -328,6 +328,16 @@ func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
 	defer mc.server.frames.release(slot.charged)
 
 	decoded := slot.decoded
+	if decoded.frameBudget {
+		mc.server.frameRejected.Add(1)
+		slot.resp = ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalFrameBudget}
+		if wErr := mc.writeMuxResponse(
+			decoded.streamID, muxStatusOK, 0, false, ReplicatedFence{}, &slot.resp,
+		); wErr != nil {
+			mc.recordWriteErr(wErr)
+		}
+		return
+	}
 	if decoded.unknownHandle {
 		if wErr := mc.writeMuxResponse(
 			decoded.streamID, muxStatusUnknownRouteHandle, 0, false, ReplicatedFence{}, nil,

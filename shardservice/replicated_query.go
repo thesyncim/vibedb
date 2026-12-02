@@ -48,10 +48,12 @@ type replicatedSQLLease struct {
 	cursor    sqldriver.Cursor
 	cancel    query.CancelFlag
 	// memory is the attempt's reservation against the node query share.
-	memory   nodemem.Reservation
-	pointBuf []byte
-	pointCut raftservice.LinearizablePointReadCut
-	dataCut  raftservice.LinearizableDataReadCut
+	memory nodemem.Reservation
+	// pointValue is the part of bytes charged for the located point value.
+	pointValue int64
+	pointBuf   []byte
+	pointCut   raftservice.LinearizablePointReadCut
+	dataCut    raftservice.LinearizableDataReadCut
 }
 
 var replicatedSQLRequestPool = sync.Pool{
@@ -73,11 +75,37 @@ func acquireReplicatedSQLLease(budget *replicatedFrameByteBudget, bytes int64) *
 	return lease
 }
 
+// AdmitRead implements replicatedstate.PointReadAdmission for the point
+// source: once the row is located it charges the value's exact length against
+// the SQL frame budget before the value is copied, replacing the charge of a
+// discarded earlier attempt. It never waits; a full budget refuses the read.
+func (l *replicatedSQLLease) AdmitRead(valueBytes int) bool {
+	if l.budget == nil || valueBytes < 0 {
+		return false
+	}
+	if l.pointValue != 0 {
+		l.budget.releaseSQL(l.pointValue)
+		l.bytes -= l.pointValue
+		l.pointValue = 0
+	}
+	if valueBytes == 0 {
+		return true
+	}
+	charge := int64(valueBytes)
+	if !l.budget.tryReserveSQL(charge) {
+		return false
+	}
+	l.bytes += charge
+	l.pointValue = charge
+	return true
+}
+
 func (l *replicatedSQLLease) Release() {
 	if l.budget != nil {
 		l.budget.releaseSQL(l.bytes)
 		l.budget = nil
 		l.bytes = 0
+		l.pointValue = 0
 		l.directSQL = nil
 		l.pointCut = raftservice.LinearizablePointReadCut{}
 		_ = l.dataCut.Close()
@@ -301,16 +329,6 @@ func (budget replicatedSQLBudget) reservationBytes() int64 {
 		return 0
 	}
 	return bytes
-}
-
-// reservationBytesForPoint includes the full catalog-frozen point document
-// bound in the admission charge. The point cut returns a detached value before
-// the SQL session can copy it, so this charge must be secured before either
-// operation starts. Keep the ordinary query reservation unchanged: its result,
-// work, intermediate, and aggregate budgets still control SQL execution and
-// tier growth independently of this source-side bound.
-func (budget replicatedSQLBudget) reservationBytesForPoint(maxDocumentBytes uint32) (int64, bool) {
-	return budget.reservationBytesChecked(maxDocumentBytes)
 }
 
 func (budget replicatedSQLBudget) reservationBytesChecked(extra uint32) (int64, bool) {
@@ -551,15 +569,15 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			observedTS = obs
 		}
 	}
+	// A point read's located value is charged by its exact length when the
+	// source finds it (replicatedSQLLease.AdmitRead), never by the relation's
+	// document bound. A reservation that can never fit this server's SQL
+	// budget is a deterministic bound; a full budget is a retry-later
+	// admission refusal.
 	charge, chargeOK := budget.reservationBytesChecked(0)
 	pointRead := replicatedSQLPointReadEligible(inner)
-	if pointRead {
-		if _, pointOwner := owner.(replicatedSQLPointReadOwner); pointOwner {
-			charge, chargeOK = budget.reservationBytesForPoint(inner.PrimaryKeyRead.MaxDocumentBytes)
-		}
-	}
-	if !chargeOK {
-		return refuse(ReplicatedRefusalAdmissionBound)
+	if !chargeOK || charge > server.frames.sqlLimit() {
+		return refuse(ReplicatedRefusalReadBufferBound)
 	}
 	admission := trace.StartRegion(ctx, "sql.read.admission")
 	admitted := server.frames.reserveSQL(ctx, charge)
@@ -829,7 +847,8 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 			return refuse(ReplicatedRefusalReadBufferBound)
 		case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
 			return refuse(ReplicatedRefusalReadIntentActive)
-		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
+		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull),
+			errors.Is(err, replicatedstate.ErrPointReadNotAdmitted):
 			return refuse(ReplicatedRefusalAdmissionBound)
 		default:
 			return refuse(ReplicatedRefusalUnavailable)
@@ -866,8 +885,8 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 		cutState.Status.LeaderID != cutState.Identity.MemberID {
 		return refuse(ReplicatedRefusalStaleFence)
 	}
-	point, err := cut.PointReadInto(
-		ctx, primary.Relation, primary.Keys[0], int(primary.MaxDocumentBytes), lease.pointBuf[:0],
+	point, err := cut.PointReadAdmittedInto(
+		ctx, primary.Relation, primary.Keys[0], int(primary.MaxDocumentBytes), lease.pointBuf[:0], lease,
 	)
 	if cap(point.Value) <= maxPooledPointReadScratchBytes && cap(point.Value) > cap(lease.pointBuf) {
 		lease.pointBuf = point.Value[:0]
