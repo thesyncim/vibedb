@@ -3826,16 +3826,21 @@ func TestCheckpointGroupPersistentFenceRejectsOpenDatabase(t *testing.T) {
 	}
 }
 
-func TestCheckpointGroupSnapshotPressureCoordinatesCertificate(t *testing.T) {
+func TestCheckpointGroupSnapshotsDoNotCertify(t *testing.T) {
 	_, members, _, group := newCheckpointGroupTestStore(t, 8)
 	checkpointGroupPut(t, group, 1, members, "pending")
 	before := members[0].Collection.committer.DurableGeneration()
-	if snapshot, err := members[0].Collection.Snapshot(); snapshot != nil ||
-		!errors.Is(err, ErrCheckpointGroupPressure) {
-		if snapshot != nil {
-			_ = snapshot.Close()
-		}
-		t.Fatalf("single-member Snapshot = %v, %v", snapshot, err)
+	// A single-member snapshot of the uncertified suffix reads in memory: it
+	// neither certifies the group nor advances the member's durable generation.
+	snapshot, err := members[0].Collection.Snapshot()
+	if err != nil {
+		t.Fatalf("single-member Snapshot: %v", err)
+	}
+	if err := snapshot.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if group.CheckpointAppliedIndex() != 0 {
+		t.Fatalf("single-member snapshot certified the group at %d", group.CheckpointAppliedIndex())
 	}
 	if after := members[0].Collection.committer.DurableGeneration(); after != before {
 		t.Fatalf("single-member snapshot advanced durable generation %d -> %d", before, after)
@@ -3847,8 +3852,14 @@ func TestCheckpointGroupSnapshotPressureCoordinatesCertificate(t *testing.T) {
 	if err := cut.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if group.CheckpointAppliedIndex() != 0 {
+		t.Fatalf("coordinated snapshot certified the group at %d", group.CheckpointAppliedIndex())
+	}
+	if err := group.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
 	if group.CheckpointAppliedIndex() != 1 {
-		t.Fatalf("coordinated checkpoint cut = %d", group.CheckpointAppliedIndex())
+		t.Fatalf("explicit checkpoint cut = %d", group.CheckpointAppliedIndex())
 	}
 }
 

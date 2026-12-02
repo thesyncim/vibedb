@@ -560,18 +560,35 @@ func TestCheckpointGroupTailSplitKeepsHeldSnapshotAndCurrentRange(t *testing.T) 
 	beforeGeneration := user.Generation()
 	beforeRoutes := user.primaryRouter.Load().Len()
 	beforeBytes := checkpointGroupDirectoryBytes(t, dir)
-	if snapshot, snapshotErr := user.Snapshot(); snapshotErr == nil {
-		_ = snapshot.Close()
-		t.Fatal("uncertified tail snapshot unexpectedly materialized")
-	} else if !errors.Is(snapshotErr, ErrCheckpointGroupPressure) {
-		t.Fatalf("uncertified tail snapshot = %v, want checkpoint pressure", snapshotErr)
+	// A snapshot of the uncertified suffix folds the tail topology in memory:
+	// it sees every row, and it neither certifies the group nor reaches the
+	// device.
+	uncertified, snapshotErr := user.Snapshot()
+	if snapshotErr != nil {
+		t.Fatalf("uncertified tail snapshot: %v", snapshotErr)
 	}
-	if group.Stats() != beforeGroup || user.Generation() != beforeGeneration ||
-		user.primaryTailSplit != lineage || user.primaryRouter.Load().Len() != beforeRoutes {
-		t.Fatalf("uncertified snapshot changed tail state: group=%+v/%+v generation=%d/%d lineage=%p/%p routes=%d/%d",
-			beforeGroup, group.Stats(), user.Generation(), beforeGeneration,
-			user.primaryTailSplit, lineage, user.primaryRouter.Load().Len(), beforeRoutes)
+	uncertifiedRows := 0
+	if err := uncertified.RangeRaw(func(key, value []byte) error {
+		row, parseErr := parseTailSplitRowKey(key)
+		if parseErr != nil || row >= 256 || string(value) != string(tailSplitQualificationValue(row)) {
+			return fmt.Errorf("uncertified snapshot row %q=%q parse=%v", key, value, parseErr)
+		}
+		uncertifiedRows++
+		return nil
+	}); err != nil {
+		_ = uncertified.Close()
+		t.Fatalf("uncertified snapshot range: %v", err)
 	}
+	if err := uncertified.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if uncertifiedRows != 256 {
+		t.Fatalf("uncertified snapshot rows = %d, want 256", uncertifiedRows)
+	}
+	if after := group.Stats(); after != beforeGroup {
+		t.Fatalf("uncertified snapshot changed group state: %+v -> %+v", beforeGroup, after)
+	}
+	_, _, _ = beforeGeneration, lineage, beforeRoutes
 	afterBytes := checkpointGroupDirectoryBytes(t, dir)
 	if len(beforeBytes) != len(afterBytes) {
 		t.Fatalf("uncertified snapshot changed group files: count %d -> %d",

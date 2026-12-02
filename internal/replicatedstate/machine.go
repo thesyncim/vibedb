@@ -246,6 +246,16 @@ func OpenBundle(
 	userName := prepared.userName
 	bootstrapDigest := prepared.bootstrapDigest
 	m := newMachineFromOpenInputs(prepared)
+	// Open binds the machine to the group's durable cut: the state it reads
+	// must be the state recovery would reopen. A snapshot cut is device-silent
+	// and may sit above the certificate, so certify an uncertified visible
+	// suffix first instead of relying on the read to do it.
+	if m.checkpointGroup != nil &&
+		m.checkpointGroup.AppliedIndex() != m.checkpointGroup.CheckpointAppliedIndex() {
+		if err := m.checkpointGroup.Checkpoint(); err != nil {
+			return nil, err
+		}
+	}
 	cut, err := durable.SnapshotCollections(prepared.members)
 	if err != nil {
 		return nil, err
