@@ -113,7 +113,9 @@ them per profile. See [PostgreSQL wire adapter](../api/pgwire.md).
   It is not a snapshot at the cut: it can include writes above the cut, and a
   multi-group read takes an independent cut per group. A snapshot at the cut
   needs the before-image window of the
-  [snapshot-read model](snapshot-history-checker.md).
+  [snapshot-read model](snapshot-history-checker.md); the replicated state
+  machine has it for point reads ([as-of reads](as-of-reads.md)), but no read
+  path uses it yet.
 - **Clock skew.** The closure needs no clock assumption to be safe, but it
   rides the commit clock, which absorbs leader stamps without a maximum-offset
   refusal. A leader whose clock runs ahead raises the closure ahead of real
