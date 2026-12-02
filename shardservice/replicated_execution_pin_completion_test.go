@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -33,7 +34,9 @@ func executionPinWireSamples(t *testing.T) []executionPinWireSample {
 	var samples []executionPinWireSample
 	apply := func(current executionpin.Record, found bool, command executionpin.Command, index uint64) executionpin.Record {
 		t.Helper()
-		transition := executionpin.Apply(current, found, command, index, authority, executionpin.Digest{byte(index)})
+		// The fixture's commit clock reads the applied index as wall nanoseconds.
+		transition := executionpin.Apply(current, found, command, index, hlc.Timestamp{WallTime: int64(index)},
+			authority, executionpin.Digest{byte(index)})
 		if transition.Reason != executionpin.ReasonApplied || !transition.Mutated {
 			t.Fatalf("operation=%d transition=%+v", command.Operation, transition)
 		}
@@ -53,19 +56,19 @@ func executionPinWireSamples(t *testing.T) []executionPinWireSample {
 	renew := acquire
 	renew.Operation = executionpin.OperationRenew
 	renew.ExpectedController, renew.ExpectedControllerEpoch = record.Controller, record.ControllerEpoch
-	renew.ExpectedLeaseRevision, renew.ExpectedLeaseAppliedThrough = record.LeaseRevision, record.LeaseAppliedThrough
-	renew.NextLeaseSpan, renew.AcquireCertificateDigest = 104, acquireDigest
+	renew.ExpectedLeaseRevision, renew.ExpectedLeaseExpiry = record.LeaseRevision, record.LeaseExpiry
+	renew.NextLeaseExpiry, renew.AcquireCertificateDigest = 104, acquireDigest
 	record = apply(record, true, renew, 11)
 	recover := renew
 	recover.Operation = executionpin.OperationRecover
-	recover.ExpectedLeaseRevision, recover.ExpectedLeaseAppliedThrough = record.LeaseRevision, record.LeaseAppliedThrough
-	recover.NextController, recover.NextControllerEpoch, recover.NextLeaseSpan = executionpin.ID{22}, record.ControllerEpoch+1, 4
+	recover.ExpectedLeaseRevision, recover.ExpectedLeaseExpiry = record.LeaseRevision, record.LeaseExpiry
+	recover.NextController, recover.NextControllerEpoch, recover.NextLeaseExpiry = executionpin.ID{22}, record.ControllerEpoch+1, 120
 	record = apply(record, true, recover, 116)
 	release := recover
 	release.Operation = executionpin.OperationRelease
 	release.ExpectedController, release.ExpectedControllerEpoch = record.Controller, record.ControllerEpoch
-	release.ExpectedLeaseRevision, release.ExpectedLeaseAppliedThrough = record.LeaseRevision, record.LeaseAppliedThrough
-	release.NextController, release.NextControllerEpoch, release.NextLeaseSpan = executionpin.ID{}, 0, 0
+	release.ExpectedLeaseRevision, release.ExpectedLeaseExpiry = record.LeaseRevision, record.LeaseExpiry
+	release.NextController, release.NextControllerEpoch, release.NextLeaseExpiry = executionpin.ID{}, 0, 0
 	release.PrepareTerminalDigest = executionpin.Digest{23}
 	apply(record, true, release, 117)
 	expire := release

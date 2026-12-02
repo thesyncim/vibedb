@@ -361,7 +361,7 @@ func TestOpenRequestIndexDropsTheHeadThatCompletes(t *testing.T) {
 	release := executionpin.Command{Operation: executionpin.OperationRelease, Binding: pin.Binding, PinID: pin.PinID,
 		AuthorityNode: executionpin.ID(id128(0xd0)), AuthorityGeneration: 7,
 		ExpectedController: pin.Controller, ExpectedControllerEpoch: pin.ControllerEpoch,
-		ExpectedLeaseAppliedThrough: pin.LeaseAppliedThrough, ExpectedLeaseRevision: pin.LeaseRevision,
+		ExpectedLeaseExpiry: pin.LeaseExpiry, ExpectedLeaseRevision: pin.LeaseRevision,
 		PrepareTerminalDigest: executionpin.Digest(prepared.PreparedDigest), AcquireCertificateDigest: acquireDigest}
 	releaseBytes, err := executionpin.AppendCommand(nil, release)
 	if err != nil {

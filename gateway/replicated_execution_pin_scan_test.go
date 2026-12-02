@@ -69,8 +69,8 @@ func TestScannedExecutionPinRebuildsTheLedgerKeyOfItsRequest(t *testing.T) {
 	acquired := executionpin.Apply(executionpin.Record{}, false, executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
 		AuthorityNode: executionpin.ID{7}, AuthorityGeneration: 1,
-		NextController: executionpin.ID{7}, NextControllerEpoch: 1, NextLeaseSpan: 100,
-	}, 5, executionpin.Digest{1}, executionpin.Digest{2})
+		NextController: executionpin.ID{7}, NextControllerEpoch: 1, NextLeaseExpiry: 100,
+	}, 5, testPinClock(5), executionpin.Digest{1}, executionpin.Digest{2})
 	if acquired.Reason != executionpin.ReasonApplied {
 		t.Fatalf("acquire=%+v", acquired)
 	}

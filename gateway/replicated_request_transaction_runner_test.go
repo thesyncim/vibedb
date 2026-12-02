@@ -385,17 +385,17 @@ func (p *refreshingRunnerPins) AcquireOrRecover(_ context.Context, e DurableRequ
 		a, l := e.ExecutionPinAcquire, e.ExecutionPinLease
 		p.record = executionpin.Record{Status: executionpin.StatusActive, LastOperation: executionpin.OperationAcquire,
 			PinID: a.PinID, Binding: a.Binding, AcquireAuthorityDigest: a.AuthorityDigest, CurrentAuthorityDigest: l.AuthorityDigest,
-			AcquireApplied: a.Applied, AcquireController: a.Controller, AcquireControllerEpoch: a.ControllerEpoch, AcquireLeaseAppliedThrough: a.LeaseAppliedThrough,
-			Controller: l.Controller, ControllerEpoch: l.ControllerEpoch, LeaseAppliedThrough: l.LeaseAppliedThrough, LeaseRevision: l.Revision, LeaseApplied: l.Applied,
+			AcquireApplied: a.Applied, AcquireController: a.Controller, AcquireControllerEpoch: a.ControllerEpoch, AcquireLeaseExpiry: a.LeaseExpiry,
+			Controller: l.Controller, ControllerEpoch: l.ControllerEpoch, LeaseExpiry: l.LeaseExpiry, LeaseRevision: l.Revision, LeaseApplied: l.Applied,
 			LastApplied: a.Applied, LastCommandDigest: executionpin.Digest{1}}
 	}
 	a, _ := p.record.AcquireCertificate()
 	digest, _ := executionpin.AcquireCertificateDigest(a)
 	c := executionpin.Command{Operation: executionpin.OperationRecover, Binding: p.record.Binding, PinID: p.record.PinID,
 		AuthorityNode: p.record.Controller, AuthorityGeneration: 1, ExpectedController: p.record.Controller, ExpectedControllerEpoch: p.record.ControllerEpoch,
-		ExpectedLeaseAppliedThrough: p.record.LeaseAppliedThrough, ExpectedLeaseRevision: p.record.LeaseRevision,
-		NextController: p.record.Controller, NextControllerEpoch: p.record.ControllerEpoch + 1, NextLeaseSpan: 1, AcquireCertificateDigest: digest}
-	transition := executionpin.Apply(p.record, true, c, p.record.LeaseAppliedThrough+1, executionpin.Digest{3}, executionpin.Digest{byte(p.calls + 2)})
+		ExpectedLeaseExpiry: p.record.LeaseExpiry, ExpectedLeaseRevision: p.record.LeaseRevision,
+		NextController: p.record.Controller, NextControllerEpoch: p.record.ControllerEpoch + 1, NextLeaseExpiry: p.record.LeaseExpiry + 1 + testPinLeaseExpiry, AcquireCertificateDigest: digest}
+	transition := executionpin.Apply(p.record, true, c, p.record.LeaseExpiry+1, testPinClock(p.record.LeaseExpiry+1), executionpin.Digest{3}, executionpin.Digest{byte(p.calls + 2)})
 	if transition.Reason != executionpin.ReasonApplied || !transition.Mutated {
 		return ReplicatedRoute{}, a, executionpin.LeaseCertificate{}, ErrDurableRequestConflict
 	}
@@ -425,7 +425,7 @@ func (a *refreshingRunnerAuthority) TerminalAuthority(_ context.Context, e Durab
 	value.AckToken[0] = byte(a.lastEpoch)
 	value.Release.ExpectedController = e.ExecutionPinLease.Controller
 	value.Release.ExpectedControllerEpoch = a.lastEpoch
-	value.Release.ExpectedLeaseAppliedThrough = e.ExecutionPinLease.LeaseAppliedThrough
+	value.Release.ExpectedLeaseExpiry = e.ExecutionPinLease.LeaseExpiry
 	value.Release.ExpectedLeaseRevision = e.ExecutionPinLease.Revision
 	return value, nil
 }
@@ -466,7 +466,7 @@ func TestDurableRequestDistributedRunnerRefreshesOnlyUnfinishedWavesAndTerminal(
 		t.Fatalf("refreshes=%d terminalepoch=%d authority=%d ack=%d release=%d", pins.calls, terminal.plan.Lease.ControllerEpoch, authority.lastEpoch, terminal.plan.AckToken[0], terminal.plan.Release.ExpectedControllerEpoch)
 	}
 	old := execution.ExecutionPinLease
-	if executionpin.ValidateSideEffectFence(old, pins.record, pins.record.LeaseApplied) == nil {
+	if executionpin.ValidateSideEffectFence(old, pins.record, pins.record.LeaseApplied, testPinClock(pins.record.LeaseApplied)) == nil {
 		t.Fatal("old controller retained side-effect authority")
 	}
 }

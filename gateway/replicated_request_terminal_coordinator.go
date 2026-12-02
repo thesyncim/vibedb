@@ -236,7 +236,7 @@ func validDurableRequestTerminalPlan(plan DurableRequestTerminalPlan) bool {
 		plan.Lease.AcquireCertificateDigest == plan.Release.AcquireCertificateDigest &&
 		plan.Lease.Controller == plan.Release.ExpectedController &&
 		plan.Lease.ControllerEpoch == plan.Release.ExpectedControllerEpoch &&
-		plan.Lease.LeaseAppliedThrough == plan.Release.ExpectedLeaseAppliedThrough &&
+		plan.Lease.LeaseExpiry == plan.Release.ExpectedLeaseExpiry &&
 		plan.Lease.Revision == plan.Release.ExpectedLeaseRevision
 }
 

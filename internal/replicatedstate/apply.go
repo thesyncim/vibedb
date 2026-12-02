@@ -510,7 +510,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		return clonePublication(m.publication), nil
 	}
 	plan, planErr := m.planBundleCommand(
-		command, meta.Index, m.state,
+		command, meta.Index, entryCommitClock(m.state.CommitClock, meta), m.state,
 		systemSnapshot, relationSnapshots,
 		nil,
 	)
@@ -932,7 +932,7 @@ func (m *Machine) AdmitCommand(data []byte) error {
 		)
 	}
 	plan, planErr := m.planBundleCommand(
-		command, m.state.Applied+1, m.state,
+		command, m.state.Applied+1, m.state.CommitClock.Next(), m.state,
 		systemBase, relationSnapshots,
 		&m.commandPlanScratch,
 	)
@@ -1231,19 +1231,22 @@ func (m *Machine) planCommand(
 	relations.count = 1
 	relations.values[0] = userSnapshot
 	return m.planBundleCommand(
-		command, applied, state, systemSnapshot, relations, scratch,
+		command, applied, state.CommitClock.Next(), state, systemSnapshot, relations, scratch,
 	)
 }
 
+// clock is the commit clock after the applying entry; only execution-pin
+// commands consult it.
 func (m *Machine) planBundleCommand(
 	command replication.CommandView,
 	applied uint64,
+	clock hlc.Timestamp,
 	state State,
 	systemSnapshot pointSnapshot,
 	relationSnapshots relationPointSnapshots,
 	scratch *commandPlanScratch,
 ) (commandPlan, error) {
-	plan, err := m.planBundleCommandUnaccounted(command, applied, state, systemSnapshot, relationSnapshots, scratch)
+	plan, err := m.planBundleCommandUnaccounted(command, applied, clock, state, systemSnapshot, relationSnapshots, scratch)
 	if err != nil {
 		return plan, err
 	}
@@ -1253,6 +1256,7 @@ func (m *Machine) planBundleCommand(
 func (m *Machine) planBundleCommandUnaccounted(
 	command replication.CommandView,
 	applied uint64,
+	clock hlc.Timestamp,
 	state State,
 	systemSnapshot pointSnapshot,
 	relationSnapshots relationPointSnapshots,
@@ -1554,7 +1558,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 		if command.Kind() == replication.CommandExecutionPin {
 			var executionErr error
 			plan, executionErr = m.planExecutionPinCommand(
-				plan, command, applied, state, systemSnapshot,
+				plan, command, applied, clock, state, systemSnapshot,
 			)
 			if executionErr != nil {
 				return commandPlan{}, executionErr

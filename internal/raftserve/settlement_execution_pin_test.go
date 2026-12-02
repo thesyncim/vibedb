@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -22,7 +23,7 @@ func settlementPinAcquire(t testing.TB) executionpin.Command {
 		t.Fatal(err)
 	}
 	return executionpin.Command{Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
-		AuthorityNode: executionpin.ID{9}, AuthorityGeneration: 1, NextController: executionpin.ID{10}, NextControllerEpoch: 1, NextLeaseSpan: 50}
+		AuthorityNode: executionpin.ID{9}, AuthorityGeneration: 1, NextController: executionpin.ID{10}, NextControllerEpoch: 1, NextLeaseExpiry: 150}
 }
 
 func settlementPinCommand(t testing.TB, outer replication.Command, pin executionpin.Command) []byte {
@@ -51,7 +52,9 @@ func settlementPinProof(t testing.TB, data []byte, current executionpin.Record, 
 	if !ok {
 		t.Fatal("invalid authority")
 	}
-	transition := executionpin.Apply(current, found, command, applied, executionpin.Digest(authority), executionpin.Digest(replicatedstate.LogicalCommandDigest(outer)))
+	// The fixture's commit clock reads the applied index as wall nanoseconds.
+	clock := hlc.Timestamp{WallTime: int64(applied)}
+	transition := executionpin.Apply(current, found, command, applied, clock, executionpin.Digest(authority), executionpin.Digest(replicatedstate.LogicalCommandDigest(outer)))
 	if transition.Reason != executionpin.ReasonApplied {
 		t.Fatalf("pin transition: %+v", transition)
 	}
@@ -83,7 +86,7 @@ func TestExecutionPinSettlementAllOperationsAndRefusals(t *testing.T) {
 			applied := uint64(120)
 			if operation != executionpin.OperationAcquire {
 				command.ExpectedController, command.ExpectedControllerEpoch = record.Controller, record.ControllerEpoch
-				command.ExpectedLeaseAppliedThrough, command.ExpectedLeaseRevision = record.LeaseAppliedThrough, record.LeaseRevision
+				command.ExpectedLeaseExpiry, command.ExpectedLeaseRevision = record.LeaseExpiry, record.LeaseRevision
 				command.AcquireCertificateDigest, _ = executionpin.AcquireCertificateDigest(acquireProof.Acquire)
 			}
 			switch operation {
@@ -91,11 +94,12 @@ func TestExecutionPinSettlementAllOperationsAndRefusals(t *testing.T) {
 				applied = 100
 			case executionpin.OperationRecover:
 				command.NextController, command.NextControllerEpoch, applied = executionpin.ID{11}, 2, 200
+				command.NextLeaseExpiry = 250
 			case executionpin.OperationRelease:
-				command.NextController, command.NextControllerEpoch, command.NextLeaseSpan = executionpin.ID{}, 0, 0
+				command.NextController, command.NextControllerEpoch, command.NextLeaseExpiry = executionpin.ID{}, 0, 0
 				command.PrepareTerminalDigest = executionpin.Digest{12}
 			case executionpin.OperationExpire:
-				command.NextController, command.NextControllerEpoch, command.NextLeaseSpan = executionpin.ID{}, 0, 0
+				command.NextController, command.NextControllerEpoch, command.NextLeaseExpiry = executionpin.ID{}, 0, 0
 				command.AcquireCertificateDigest, applied = executionpin.Digest{}, 200
 			}
 			data := settlementPinCommand(t, testCommand(group, 9, 2), command)
@@ -183,7 +187,7 @@ func TestExecutionPinSettlementRejectsCanonicalForeignProofs(t *testing.T) {
 		"lease authority": func(p *executionpin.Completion) { p.Lease.AuthorityDigest[0]++ },
 		"controller":      func(p *executionpin.Completion) { p.Lease.Controller[0]++ },
 		"epoch":           func(p *executionpin.Completion) { p.Lease.ControllerEpoch++ },
-		"lease span":      func(p *executionpin.Completion) { p.Lease.LeaseAppliedThrough++ },
+		"lease span":      func(p *executionpin.Completion) { p.Lease.LeaseExpiry++ },
 		"revision":        func(p *executionpin.Completion) { p.Lease.Revision++ },
 		"applied":         func(p *executionpin.Completion) { p.Lease.Applied++ },
 	} {

@@ -71,9 +71,7 @@ func newReplicatedDurableRuntime(
 	if err != nil {
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}
-	pins, err := gateway.NewNativeDurableRequestExecutionPinAuthority(
-		options.Replicated, sessions, gateway.DefaultDurableRequestExecutionPinSpan,
-	)
+	pins, err := gateway.NewNativeDurableRequestExecutionPinAuthority(options.Replicated, sessions)
 	if err != nil {
 		return nil, errors.Join(err, errInvalidDurableRequestAdapter)
 	}

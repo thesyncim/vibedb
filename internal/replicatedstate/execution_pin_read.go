@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -14,11 +15,14 @@ import (
 const MaxExecutionPinActiveScanRows = 256
 
 // ExecutionPinReadResult is one exact hidden-row point read at a coherent
-// replicated publication. Record is detached fixed-width state.
+// replicated publication. Record is detached fixed-width state. CommitClock is
+// the group's replicated commit clock at the same cut, the clock a lease
+// expiry is measured on.
 type ExecutionPinReadResult struct {
-	Fence  SnapshotFence
-	Found  bool
-	Record executionpin.Record
+	Fence       SnapshotFence
+	Found       bool
+	Record      executionpin.Record
+	CommitClock hlc.Timestamp
 }
 
 // ExecutionPinRead performs the serving read used to fence gateway side
@@ -53,6 +57,7 @@ func (m *Machine) ExecutionPinRead(
 	}
 	return ExecutionPinReadResult{
 		Fence: m.transactionRecoveryFenceLocked(), Found: found, Record: record,
+		CommitClock: m.publication.CommitClock,
 	}, nil
 }
 

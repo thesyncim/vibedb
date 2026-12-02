@@ -176,11 +176,11 @@ func TestDurableRequestRecoveryBackToBackDemandsActOnlyOnSettledHeads(t *testing
 		PinID: acquire.PinID, Binding: acquire.Binding, AcquireAuthorityDigest: acquire.AuthorityDigest,
 		CurrentAuthorityDigest: lease.AuthorityDigest, AcquireApplied: acquire.Applied,
 		AcquireController: acquire.Controller, AcquireControllerEpoch: acquire.ControllerEpoch,
-		AcquireLeaseAppliedThrough: acquire.LeaseAppliedThrough, Controller: lease.Controller,
-		ControllerEpoch: lease.ControllerEpoch, LeaseAppliedThrough: lease.LeaseAppliedThrough,
+		AcquireLeaseExpiry: acquire.LeaseExpiry, Controller: lease.Controller,
+		ControllerEpoch: lease.ControllerEpoch, LeaseExpiry: lease.LeaseExpiry,
 		LeaseRevision: lease.Revision, LeaseApplied: lease.Applied,
 		LastApplied: acquire.Applied, LastCommandDigest: executionpin.Digest{1}}
-	pins := &recoveryPinReader{found: true, apply: record.LeaseAppliedThrough - 1, record: record}
+	pins := &recoveryPinReader{found: true, apply: record.LeaseExpiry - 1, record: record}
 	scanner := &recoveryListScanner{list: ledger.list, applied: ledger.appliedIndex}
 	recovery := newTestDurableRequestRecovery(t, topology, service, scanner, pins, 8)
 	for demand := 0; demand < 2; demand++ {

@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/systemkey"
 )
@@ -59,6 +60,7 @@ func (m *Machine) planExecutionPinCommand(
 	plan commandPlan,
 	command replication.CommandView,
 	applied uint64,
+	clock hlc.Timestamp,
 	state State,
 	systemSnapshot pointSnapshot,
 ) (commandPlan, error) {
@@ -81,7 +83,7 @@ func (m *Machine) planExecutionPinCommand(
 	}
 	authority := executionPinAuthorityDigest(command)
 	transition := executionpin.Apply(
-		current, found, nested, applied, authority,
+		current, found, nested, applied, clock, authority,
 		executionpin.Digest(LogicalCommandDigest(command)),
 	)
 	switch transition.Reason {
@@ -91,7 +93,7 @@ func (m *Machine) planExecutionPinCommand(
 		plan.resultCode = ResultIndexConflict
 		return plan, nil
 	case executionpin.ReasonLeaseMismatch, executionpin.ReasonTooEarly,
-		executionpin.ReasonTerminal:
+		executionpin.ReasonTerminal, executionpin.ReasonLeaseBound:
 		plan.resultCode = ResultIntentBusy
 		return plan, nil
 	default:

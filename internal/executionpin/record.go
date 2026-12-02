@@ -37,16 +37,18 @@ type Record struct {
 	AcquireAuthorityDigest Digest
 	CurrentAuthorityDigest Digest
 
-	AcquireApplied             uint64
-	AcquireController          ID
-	AcquireControllerEpoch     uint64
-	AcquireLeaseAppliedThrough uint64
+	AcquireApplied         uint64
+	AcquireController      ID
+	AcquireControllerEpoch uint64
+	// AcquireLeaseExpiry and LeaseExpiry are wall-time nanoseconds on the
+	// ledger-home group's replicated commit clock (see LeaseLive).
+	AcquireLeaseExpiry uint64
 
-	Controller          ID
-	ControllerEpoch     uint64
-	LeaseAppliedThrough uint64
-	LeaseRevision       uint64
-	LeaseApplied        uint64
+	Controller      ID
+	ControllerEpoch uint64
+	LeaseExpiry     uint64
+	LeaseRevision   uint64
+	LeaseApplied    uint64
 
 	TerminalApplied         uint64
 	TerminalAuthorityDigest Digest
@@ -62,19 +64,19 @@ func (record Record) Valid() bool {
 		record.CurrentAuthorityDigest == (Digest{}) ||
 		record.Status < StatusActive || record.Status > StatusExpired ||
 		record.LastOperation < OperationAcquire || record.LastOperation > OperationExpire ||
-		record.Controller == (ID{}) || record.ControllerEpoch == 0 || record.LeaseAppliedThrough == 0 ||
+		record.Controller == (ID{}) || record.ControllerEpoch == 0 || record.LeaseExpiry == 0 ||
 		record.LastCommandDigest == (Digest{}) || record.LastApplied == 0 {
 		return false
 	}
 	acquired := record.AcquireApplied != 0
 	if acquired {
 		if record.AcquireController == (ID{}) || record.AcquireControllerEpoch == 0 ||
-			record.AcquireLeaseAppliedThrough <= record.AcquireApplied || record.LeaseRevision == 0 ||
+			record.AcquireLeaseExpiry == 0 || record.LeaseRevision == 0 ||
 			record.LeaseApplied < record.AcquireApplied {
 			return false
 		}
 	} else if record.AcquireController != (ID{}) || record.AcquireControllerEpoch != 0 ||
-		record.AcquireLeaseAppliedThrough != 0 || record.LeaseRevision != 0 || record.LeaseApplied != 0 {
+		record.AcquireLeaseExpiry != 0 || record.LeaseRevision != 0 || record.LeaseApplied != 0 {
 		return false
 	}
 	switch record.Status {
@@ -96,7 +98,7 @@ func (record Record) Valid() bool {
 	case StatusExpired:
 		return record.TerminalApplied != 0 && record.PrepareTerminalDigest == (Digest{}) &&
 			record.TerminalAuthorityDigest != (Digest{}) &&
-			record.TerminalApplied > record.LeaseAppliedThrough &&
+			record.TerminalApplied > record.LeaseApplied &&
 			record.LastOperation == OperationExpire && record.LastApplied == record.TerminalApplied
 	default:
 		return false
@@ -123,10 +125,10 @@ func AppendRecord(dst []byte, record Record) ([]byte, error) {
 	binary.LittleEndian.PutUint64(tail[64:72], record.AcquireApplied)
 	copy(tail[72:88], record.AcquireController[:])
 	binary.LittleEndian.PutUint64(tail[88:96], record.AcquireControllerEpoch)
-	binary.LittleEndian.PutUint64(tail[96:104], record.AcquireLeaseAppliedThrough)
+	binary.LittleEndian.PutUint64(tail[96:104], record.AcquireLeaseExpiry)
 	copy(tail[104:120], record.Controller[:])
 	binary.LittleEndian.PutUint64(tail[120:128], record.ControllerEpoch)
-	binary.LittleEndian.PutUint64(tail[128:136], record.LeaseAppliedThrough)
+	binary.LittleEndian.PutUint64(tail[128:136], record.LeaseExpiry)
 	binary.LittleEndian.PutUint64(tail[136:144], record.LeaseRevision)
 	binary.LittleEndian.PutUint64(tail[144:152], record.LeaseApplied)
 	binary.LittleEndian.PutUint64(tail[152:160], record.TerminalApplied)
@@ -156,10 +158,10 @@ func OpenRecord(raw []byte) (Record, error) {
 	record.AcquireApplied = binary.LittleEndian.Uint64(tail[64:72])
 	copy(record.AcquireController[:], tail[72:88])
 	record.AcquireControllerEpoch = binary.LittleEndian.Uint64(tail[88:96])
-	record.AcquireLeaseAppliedThrough = binary.LittleEndian.Uint64(tail[96:104])
+	record.AcquireLeaseExpiry = binary.LittleEndian.Uint64(tail[96:104])
 	copy(record.Controller[:], tail[104:120])
 	record.ControllerEpoch = binary.LittleEndian.Uint64(tail[120:128])
-	record.LeaseAppliedThrough = binary.LittleEndian.Uint64(tail[128:136])
+	record.LeaseExpiry = binary.LittleEndian.Uint64(tail[128:136])
 	record.LeaseRevision = binary.LittleEndian.Uint64(tail[136:144])
 	record.LeaseApplied = binary.LittleEndian.Uint64(tail[144:152])
 	record.TerminalApplied = binary.LittleEndian.Uint64(tail[152:160])

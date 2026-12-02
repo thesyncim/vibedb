@@ -31,7 +31,7 @@ func (client *admissionReadClient) DoReplicated(_ context.Context, endpoint Repl
 	var err error
 	if request.Operation == shardservice.ReplicatedExecutionPinRead {
 		response.Kind = shardservice.ReplicatedExecutionPinReadResult
-		response.Value, err = shardservice.AppendReplicatedExecutionPinReadValue(nil, shardservice.ReplicatedExecutionPinReadValue{})
+		response.Value, err = shardservice.AppendReplicatedExecutionPinReadValue(nil, shardservice.ReplicatedExecutionPinReadValue{CommitClock: testPinClock(1)})
 	} else {
 		response.Kind = shardservice.ReplicatedRequestLedgerReadResult
 		response.Value, err = shardservice.AppendReplicatedRequestLedgerReadValue(nil, shardservice.ReplicatedRequestLedgerReadValue{})
