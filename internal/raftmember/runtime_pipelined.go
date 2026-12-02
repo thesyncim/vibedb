@@ -314,9 +314,15 @@ type pipelinedRuntime struct {
 	lastDurableAppendReadyID uint64
 	appendProcessedID        uint64
 	applyCurrent             pipelinedApplyTask
-	applyResponseIndex       int
-	applyFinished            bool
-	applyReadyID             uint64
+	// applyBegun counts applyCurrent's committed entries already handed to
+	// the Node. Raft bounds one Ready's committed entries by bytes, not count,
+	// so a message may carry more than raftmodel.MaxMessageEntries; it is
+	// applied as consecutive tasks of at most that many entries, and its
+	// responses are delivered only after the last one.
+	applyBegun         int
+	applyResponseIndex int
+	applyFinished      bool
+	applyReadyID       uint64
 	// reserved is the sum of WAL reservations held by captured appends whose
 	// completion the owner has not consumed yet.
 	reserved       raftstore.ReadyReservation
@@ -873,19 +879,20 @@ func (runtime *Runtime) drivePipelinedReady(
 			if p.applyReadyID == math.MaxUint64 {
 				return DriveResult{}, runtime.fail(errors.New("raftmember: pipelined apply Ready ID exhausted"))
 			}
-			p.applyReadyID++
 			p.applyCurrent = p.applyQueue.pop()
-			if err := runtime.node.BeginPipelinedApply(p.applyReadyID, p.applyCurrent.message.GetEntries()); err != nil {
-				return DriveResult{}, runtime.fail(err)
+			p.applyBegun = 0
+			if err := p.beginApplyTask(); err != nil {
+				return DriveResult{}, err
+			}
+		} else if runtime.node.Phase() == raftmodel.PhaseIdle && !p.applyFinished {
+			// The previous task of an oversized message finished; continue
+			// with its next run of entries before anything else.
+			if err := p.beginApplyTask(); err != nil {
+				return DriveResult{}, err
 			}
 		}
 		if runtime.node.Phase() == raftmodel.PhaseEntriesApplied {
-			readyID := p.applyReadyID
-			if err := runtime.node.FinishPipelinedApply(); err != nil {
-				return DriveResult{}, runtime.fail(err)
-			}
-			p.applyFinished = true
-			return DriveResult{Kind: DriveEntriesFinished, ReadyID: readyID}, nil
+			return p.finishApplyTask()
 		}
 		requiresSettlement, err := runtime.node.NextApplyRequiresResultSettlement()
 		if err != nil {
@@ -911,12 +918,7 @@ func (runtime *Runtime) drivePipelinedReady(
 			return runtime.settleAppliedResults(settle)
 		}
 		if runtime.node.Phase() == raftmodel.PhaseEntriesApplied {
-			readyID := p.applyReadyID
-			if err := runtime.node.FinishPipelinedApply(); err != nil {
-				return DriveResult{}, runtime.fail(err)
-			}
-			p.applyFinished = true
-			return DriveResult{Kind: DriveEntriesFinished, ReadyID: readyID}, nil
+			return p.finishApplyTask()
 		}
 		return DriveResult{Kind: DriveEntry, ReadyID: p.applyReadyID}, nil
 	}
@@ -1010,6 +1012,44 @@ driveDirect:
 		result.Kind = DriveReadStatesFinished
 	}
 	return result, nil
+}
+
+// beginApplyTask hands the Node applyCurrent's next run of at most
+// raftmodel.MaxMessageEntries committed entries.
+func (p *pipelinedRuntime) beginApplyTask() error {
+	runtime := p.runtime
+	entries := p.applyCurrent.message.GetEntries()
+	if p.applyBegun >= len(entries) {
+		return runtime.fail(errors.New("raftmember: pipelined apply message has no remaining entries"))
+	}
+	if p.applyReadyID == math.MaxUint64 {
+		return runtime.fail(errors.New("raftmember: pipelined apply Ready ID exhausted"))
+	}
+	end := min(p.applyBegun+raftmodel.MaxMessageEntries, len(entries))
+	p.applyReadyID++
+	if err := runtime.node.BeginPipelinedApply(p.applyReadyID, entries[p.applyBegun:end:end]); err != nil {
+		return runtime.fail(err)
+	}
+	p.applyBegun = end
+	return nil
+}
+
+// finishApplyTask releases the Node's completed task. The message counts as
+// applied, and its responses become deliverable, only after its last task.
+func (p *pipelinedRuntime) finishApplyTask() (DriveResult, error) {
+	readyID := p.applyReadyID
+	if err := p.runtime.node.FinishPipelinedApply(); err != nil {
+		return DriveResult{}, p.runtime.fail(err)
+	}
+	p.applyFinished = p.applyBegun == len(p.applyCurrent.message.GetEntries())
+	return DriveResult{Kind: DriveEntriesFinished, ReadyID: readyID}, nil
+}
+
+// applyBetweenTasks reports an oversized apply message whose next task has
+// not begun. Protocol input stays closed exactly as during one task, so no
+// caller can observe a message half applied.
+func (p *pipelinedRuntime) applyBetweenTasks() bool {
+	return p != nil && p.applyCurrent.message != nil && !p.applyFinished
 }
 
 func (p *pipelinedRuntime) quiescent() bool {

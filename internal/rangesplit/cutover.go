@@ -9,14 +9,15 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/autosplit"
+	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
 var ErrCutoverCertificate = errors.New("rangesplit: invalid cutover certificate")
 
 const (
 	cutoverCertificateFormat = uint16(1)
-	cutoverCertificateBytes  = 544
-	cutoverCertificateBody   = 512
+	cutoverCertificateBytes  = 560
+	cutoverCertificateBody   = 528
 )
 
 var (
@@ -38,6 +39,10 @@ type CutoverCertificate struct {
 	childBases  [autosplit.MaxSplitChildren][sha256.Size]byte
 	sealBatches [autosplit.MaxSplitChildren][sha256.Size]byte
 	childImages [autosplit.MaxSplitChildren][sha256.Size]byte
+	// commitClock is the source's replicated commit clock after the cut
+	// entry. Every child is anchored at it, so timestamps of a key never
+	// regress across the split.
+	commitClock hlc.Timestamp
 	digest      [sha256.Size]byte
 }
 
@@ -62,6 +67,10 @@ type CutoverVerifyWorkspace struct {
 
 // SourceCut returns the terminal source publication bound to the certificate.
 func (c CutoverCertificate) SourceCut() ChildArtifactSourceCut { return c.cut }
+
+// CommitClock returns the source's commit clock after the cut entry, the
+// clock every child starts from.
+func (c CutoverCertificate) CommitClock() hlc.Timestamp { return c.commitClock }
 
 // SourceCoordinates returns the terminal ownership and routing fences.
 func (c CutoverCertificate) SourceCoordinates() TailSourceCoordinates {
@@ -204,7 +213,7 @@ func (p *Partitioner) CertifyCutover(
 		childCount: p.childCount, retained: p.retained,
 		plan: p.digest, placement: p.program.Digest(), cut: cursor.SourceCut(),
 		coordinates: cursor.coordinates(), childBases: cursor.childBaseDigests,
-		sealBatches: workspace.batches,
+		sealBatches: workspace.batches, commitClock: record.AfterCommitClock,
 	}
 	for child := 0; child < int(p.childCount); child++ {
 		if child != int(p.retained) {
@@ -304,6 +313,13 @@ func OpenCutoverCertificate(raw []byte) (*CutoverCertificate, error) {
 		copy(certificate.sealBatches[child][:], raw[320+child*32:352+child*32])
 		copy(certificate.childImages[child][:], raw[416+child*32:448+child*32])
 	}
+	certificate.commitClock = hlc.Timestamp{
+		WallTime: int64(binary.LittleEndian.Uint64(raw[512:520])),
+		Logical:  int32(binary.LittleEndian.Uint32(raw[520:524])),
+	}
+	if !allChildArtifactZero(raw[524:528]) {
+		return nil, ErrCutoverCertificate
+	}
 	copy(certificate.digest[:], raw[cutoverCertificateBody:cutoverCertificateBytes])
 	var workspace CutoverVerifyWorkspace
 	if !validCutoverCertificate(certificate) ||
@@ -337,6 +353,8 @@ func appendCutoverBody(dst []byte, certificate *CutoverCertificate) []byte {
 		copy(frame[320+child*32:352+child*32], certificate.sealBatches[child][:])
 		copy(frame[416+child*32:448+child*32], certificate.childImages[child][:])
 	}
+	binary.LittleEndian.PutUint64(frame[512:520], uint64(certificate.commitClock.WallTime))
+	binary.LittleEndian.PutUint32(frame[520:524], uint32(certificate.commitClock.Logical))
 	return dst
 }
 
@@ -371,6 +389,7 @@ func validCutoverCertificate(certificate *CutoverCertificate) bool {
 		certificate.coordinates.OwnershipEpoch == 0 ||
 		certificate.coordinates.RoutingVersion == 0 ||
 		certificate.coordinates.RouteGeneration != certificate.cut.RouteGeneration ||
+		certificate.commitClock.IsEmpty() || certificate.commitClock.Logical < 0 ||
 		certificate.digest == ([sha256.Size]byte{}) {
 		return false
 	}

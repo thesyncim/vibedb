@@ -354,7 +354,7 @@ func TestMaximumSourceCaptureRecordBytesMatchesArtifactHostileBound(t *testing.T
 		replication.MaxMutationValueBytes,
 		replication.MaxCommandBytes,
 	)
-	legacyBound := replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*56 + 248
+	legacyBound := replication.MaxCommandBytes + replicatedstate.MaxDistinctMutations*56 + 264
 	if err != nil || got != legacyBound || got > replicatedstate.MaxTransitionCaptureRecordBytes {
 		t.Fatalf("legacy capture bound = %d, %v; want %d within artifact bound %d", got, err,
 			legacyBound, replicatedstate.MaxTransitionCaptureRecordBytes)

@@ -1058,7 +1058,7 @@ func (runtime *Runtime) requireEmptyInputWindow() error {
 	if err := runtime.checkNoPendingSettlement(); err != nil {
 		return err
 	}
-	if runtime.node.Phase() != raftmodel.PhaseIdle {
+	if runtime.node.Phase() != raftmodel.PhaseIdle || runtime.pipelined.applyBetweenTasks() {
 		return fmt.Errorf("raftmember: drain captured Ready before protocol input: %w", raftmodel.ErrReadyPending)
 	}
 	hasReady, err := runtime.node.HasReady()
@@ -1112,7 +1112,7 @@ func (runtime *Runtime) Propose(data []byte) error {
 	dataBytes := int64(len(data))
 	continuing := runtime.proposalBatchEntries != 0
 	if continuing {
-		if runtime.node.Phase() != raftmodel.PhaseIdle ||
+		if runtime.node.Phase() != raftmodel.PhaseIdle || runtime.pipelined.applyBetweenTasks() ||
 			runtime.proposalBatchEntries >= raftmodel.MaxProposalBatchEntries ||
 			runtime.proposalBatchBytes >= raftmodel.MaxProposalBatchBytes ||
 			dataBytes > raftmodel.MaxProposalBatchBytes-runtime.proposalBatchBytes {
