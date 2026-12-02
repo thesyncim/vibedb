@@ -32,7 +32,7 @@ func applyStampedTransaction(
 }
 
 func readTransactionControl(
-	t *testing.T, fixture relationBundleFixture, role distributedtxn.ReplicatedRole, id distributedtxn.ID,
+	t testing.TB, fixture relationBundleFixture, role distributedtxn.ReplicatedRole, id distributedtxn.ID,
 ) TransactionControl {
 	t.Helper()
 	key, _ := TransactionControlStorageKey(role, id)

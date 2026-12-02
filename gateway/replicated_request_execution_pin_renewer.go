@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
 // durableRequestPinRenewWorkers bounds the renewals in flight at once across
@@ -115,6 +116,34 @@ func (hold *DurableRequestPinHold) Release() {
 	}
 	renewer.mu.Unlock()
 	renewer.signal()
+}
+
+// Fresh returns the newest lease this hold knows for the request's pin, when
+// it is the same acquisition and epoch as current and, by the local clock
+// hint, is not yet due for renewal. A wave may then skip its pin re-read: the
+// side-effect fence still reads the pin before every side effect, and a lease
+// that moved or lapsed sends the wave back through a full acquisition.
+func (hold *DurableRequestPinHold) Fresh(current executionpin.LeaseCertificate) (executionpin.LeaseCertificate, bool) {
+	if hold == nil || !current.Valid() {
+		return executionpin.LeaseCertificate{}, false
+	}
+	renewer := hold.renewer
+	renewer.mu.Lock()
+	known := hold.execution.ExecutionPinLease
+	released := hold.released
+	renewer.mu.Unlock()
+	lease := current
+	if !released && known.Valid() && known.PinID == current.PinID &&
+		known.AcquireCertificateDigest == current.AcquireCertificateDigest &&
+		known.Controller == current.Controller && known.ControllerEpoch == current.ControllerEpoch &&
+		known.Revision > current.Revision {
+		lease = known
+	}
+	now := renewer.now()
+	if released || now <= 0 || durableRequestPinNeedsRenewal(lease, hlc.Timestamp{WallTime: now}) {
+		return executionpin.LeaseCertificate{}, false
+	}
+	return lease, true
 }
 
 func durableRequestPinRenewDue(lease executionpin.LeaseCertificate) int64 {

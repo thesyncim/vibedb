@@ -152,6 +152,12 @@ type primaryUnifiedOverlay struct {
 	// base. Records remain readable until a reader-free publication can recycle
 	// the arena; generations above folded are the next checkpoint's dirty set.
 	folded atomic.Uint64
+	// foldedBelow is the fold boundary that preceded folded. Records at or
+	// below it were folded by an earlier fold, so later publications may have
+	// superseded them in the leaves; a reader at exactly the folded generation
+	// needs only the records the latest fold consumed, those in
+	// (foldedBelow, folded].
+	foldedBelow atomic.Uint64
 
 	// Writer-owned prepareBatch scratch. One unpublished batch is live at a
 	// time; abortBatch/publishBatch drop the prepared view, and the backing
@@ -570,17 +576,25 @@ func (o *primaryUnifiedOverlay) lookup(
 	if o == nil || o.count.Load() == 0 {
 		return nil, primaryUnifiedOverlayMissing, 0
 	}
-	folded := o.folded.Load()
+	// A fold that keeps the visible generation leaves the pre-fold and the
+	// post-fold route indistinguishable to a reader at that generation, so such
+	// a reader keeps the records that fold consumed: applied over either route
+	// they give the same rows. It must not see records an earlier fold
+	// consumed, which later publications may have replaced or deleted in the
+	// leaves. Later generations resolve against the new base and ignore every
+	// folded record; this also lets a writer fall back structurally when an
+	// in-flight old reader temporarily prevents arena recycling.
+	stale := o.folded.Load()
+	if generation <= stale {
+		stale = o.foldedBelow.Load()
+		if generation <= stale {
+			stale = 0
+		}
+	}
 	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
 	for head != 0 {
 		record := &o.records[head-1]
-		// A reader at the fold generation may still hold the pre-fold route and
-		// needs the overlay that completed that generation. Later generations
-		// resolve against the new durable base and must ignore those stale
-		// records; this also lets a writer fall back structurally when an
-		// in-flight old reader temporarily prevents arena recycling.
-		if folded != 0 && generation > folded &&
-			record.generation <= folded {
+		if record.generation <= stale {
 			head = record.previous
 			continue
 		}
@@ -1917,6 +1931,12 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	if o == nil {
 		return
 	}
+	if previous := o.folded.Load(); generation > previous {
+		// Publish the lower boundary first: a reader that pairs the old folded
+		// with the new foldedBelow still skips exactly the records older folds
+		// consumed.
+		o.foldedBelow.Store(previous)
+	}
 	o.folded.Store(generation)
 	// The directory describes only records newer than folded. Clear it even
 	// when an old epoch reader pins the global record/hash chains; those chains
@@ -1967,6 +1987,7 @@ func (o *primaryUnifiedOverlay) markFolded(generation uint64, recycle bool) {
 	o.count.Store(0)
 	o.used.Store(0)
 	o.folded.Store(0)
+	o.foldedBelow.Store(0)
 }
 
 func (c *Collection) recyclePrimaryUnifiedOverlayIfSafe() {

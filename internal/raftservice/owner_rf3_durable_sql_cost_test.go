@@ -22,8 +22,8 @@ import (
 // a fault-free write acquires its pin once and never recovers it. The only
 // pin traffic that depends on elapsed time is renewal: the gateway's renewal
 // driver renews once half the 20 s term or less remains, and each renewal
-// costs a pin read, the Renew proposal and the pin read that returns the
-// renewed lease. A write in this in-process harness takes seconds, so it
+// costs a pin read and the Renew proposal, whose proof carries the renewed
+// lease. A write in this in-process harness takes seconds, so it
 // rarely renews; the counts below exclude those renewal round
 // trips, and the test checks each renewal's cost.
 const (
@@ -31,15 +31,14 @@ const (
 	// lifecycle CASes, payload staging and cleanup, the execution-pin
 	// acquisition and session commands, route-gate commands, and the six
 	// participant commands.
-	durableSQLTwoGroupWriteProposals = 102
+	durableSQLTwoGroupWriteProposals = 84
 	// durableSQLTwoGroupWriteRoundTrips counts every answered round trip
 	// except probes: the proposals plus ledger, execution-pin and route-gate
 	// reads.
-	durableSQLTwoGroupWriteRoundTrips = 176
+	durableSQLTwoGroupWriteRoundTrips = 112
 	// durableSQLPinRenewalRoundTrips is the cost of one lease renewal: the
-	// driver's pin read, the Renew proposal, and the pin read that returns
-	// the renewed lease.
-	durableSQLPinRenewalRoundTrips = 3
+	// driver's pin read and the Renew proposal.
+	durableSQLPinRenewalRoundTrips = 2
 )
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of

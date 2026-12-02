@@ -15,6 +15,17 @@ var sessionLifecyclePlanSink commandPlan
 // is saturated before timing so window 256 cannot look cheap by measuring only
 // its growth phase. Command encoding is intentionally outside the timer.
 func BenchmarkSessionLifecycleApplyMutation(b *testing.B) {
+	benchmarkSessionLifecycleApplyMutation(b, false)
+}
+
+// BenchmarkSessionLifecycleApplyMutationArmed is the same apply with the
+// group's as-of window armed. Its delete of an absent row changes nothing,
+// so it measures the armed apply's fixed cost without a record.
+func BenchmarkSessionLifecycleApplyMutationArmed(b *testing.B) {
+	benchmarkSessionLifecycleApplyMutation(b, true)
+}
+
+func benchmarkSessionLifecycleApplyMutation(b *testing.B, armed bool) {
 	for _, window := range []uint16{8, MaxSessionRetryWindow} {
 		b.Run(fmt.Sprintf("RetryWindow-%d", window), func(b *testing.B) {
 			fixture := newSessionReleaseFixture(b, 1, window)
@@ -22,6 +33,9 @@ func BenchmarkSessionLifecycleApplyMutation(b *testing.B) {
 				b.Fatal(err)
 			}
 			applySessionOpen(b, fixture.machine, 2, commandValue(fixture.binding, 1))
+			if armed {
+				armBenchmarkWindow(b, fixture.machine)
+			}
 			nextIndex := uint64(3)
 			for sequence := uint64(2); sequence <= uint64(window); sequence++ {
 				command := lifecycleDeleteCommand(fixture.binding, 2, sequence)
