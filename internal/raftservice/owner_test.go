@@ -407,9 +407,14 @@ func TestOwnerPointReadBatchUsesOneLinearAuthorization(t *testing.T) {
 	lease.Release()
 }
 
-func (source *ownerTestReadSource) PointReadInto(
-	replication.RelationID, []byte, uint64, int, []byte,
+func (source *ownerTestReadSource) PointReadAdmittedInto(
+	_ replication.RelationID, _ []byte, _ uint64, _ int, _ []byte,
+	admission replicatedstate.PointReadAdmission,
 ) (replicatedstate.PointReadResult, error) {
+	if source.err == nil && source.result.Found && admission != nil &&
+		!admission.AdmitRead(len(source.result.Value)) {
+		return replicatedstate.PointReadResult{}, replicatedstate.ErrPointReadNotAdmitted
+	}
 	return source.result, source.err
 }
 

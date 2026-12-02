@@ -42,7 +42,7 @@ func (c *Collection) resolvePrimaryGraph(
 		return c.resolvePrimaryGraphPageWalk(dst, state, key)
 	}
 	dst, found, superseded, err := c.resolvePrimaryGraphRouted(
-		dst, state, state.root.Generation, keyBytes, router,
+		dst, state, state.root.Generation, keyBytes, router, nil,
 	)
 	if superseded {
 		// The serialized writer advanced the router after the generation check
@@ -89,6 +89,7 @@ func (c *Collection) resolvePrimaryGraphRouted(
 	generation uint64,
 	keyBytes []byte,
 	router *storeio.ResidentPrimaryRouter,
+	admission ReadAdmission,
 ) (out []byte, found bool, superseded bool, err error) {
 	route, ok := router.Route(keyBytes)
 	if !ok {
@@ -105,6 +106,9 @@ func (c *Collection) resolvePrimaryGraphRouted(
 	if value, disposition, _ := c.primaryUnifiedOverlay.lookup(
 		route.Bucket, route.Hash, keyBytes, generation,
 	); disposition == primaryUnifiedOverlayValue {
+		if admission != nil && !admission.AdmitRead(len(value)) {
+			return dst, false, false, ErrReadNotAdmitted
+		}
 		return append(dst, value...), true, false, nil
 	} else if disposition == primaryUnifiedOverlayDeleted {
 		return dst, false, false, nil
@@ -121,6 +125,7 @@ func (c *Collection) resolvePrimaryGraphRouted(
 			NextLogicalID:     state.root.NextLogicalID,
 			AllocationQuantum: state.root.PageSize,
 		},
+		admission,
 	)
 	leafLease.Release()
 	return dst, found, false, err
@@ -190,6 +195,7 @@ func (c *Collection) resolvePrimaryGraphLive(
 	state *fileStoreState,
 	generation uint64,
 	key []byte,
+	admission ReadAdmission,
 ) (out []byte, found bool, superseded bool, err error) {
 	if c == nil || state == nil ||
 		state.root.PrimaryRoot == (storeio.PageRef{}) {
@@ -202,13 +208,13 @@ func (c *Collection) resolvePrimaryGraphLive(
 	router := c.primaryRouter.Load()
 	if router == nil ||
 		router.Generation() < generation {
-		out, found, err = c.resolvePrimaryGraphPageWalk(dst, state, key)
+		out, found, err = c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, admission)
 		return out, found, false, err
 	}
 	if router.Generation() != generation {
 		return dst, false, true, nil
 	}
-	return c.resolvePrimaryGraphRouted(dst, state, generation, key, router)
+	return c.resolvePrimaryGraphRouted(dst, state, generation, key, router, admission)
 }
 
 func (c *Collection) containsPrimaryGraphLive(
@@ -244,6 +250,7 @@ func (c *Collection) appendPrimaryLeafValue(
 	hash uint64,
 	keyBytes []byte,
 	bounds storeio.CommonPrimaryLeafBounds,
+	admission ReadAdmission,
 ) ([]byte, bool, error) {
 	stripe, ok := storeio.AdmittedCachedCompactPrimaryStripe(
 		lease.Header(), lease.Payload(), storeID, bucket,
@@ -259,8 +266,19 @@ func (c *Collection) appendPrimaryLeafValue(
 		return dst, false, nil
 	}
 	if ref, overflow := stripe.OverflowRef(rank); overflow {
-		out, overflowErr := c.appendPrimaryOverflowValue(dst, ref, bounds)
+		out, _, overflowErr := c.appendPrimaryOverflowValueWithReserve(
+			dst, ref, bounds, nil, admission,
+		)
 		return out, overflowErr == nil, overflowErr
+	}
+	if admission != nil {
+		length, measured := stripe.ValueLength(rank)
+		if !measured {
+			return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if !admission.AdmitRead(length) {
+			return dst, false, ErrReadNotAdmitted
+		}
 	}
 	out, decoded := stripe.AppendValue(dst, rank)
 	if !decoded {
@@ -298,13 +316,22 @@ func (c *Collection) resolvePrimaryGraphPageWalk(
 	state *fileStoreState,
 	key []byte,
 ) ([]byte, bool, error) {
+	return c.resolvePrimaryGraphPageWalkAdmitted(dst, state, key, nil)
+}
+
+func (c *Collection) resolvePrimaryGraphPageWalkAdmitted(
+	dst []byte,
+	state *fileStoreState,
+	key []byte,
+	admission ReadAdmission,
+) ([]byte, bool, error) {
 	lookup, ok, err := c.acquirePrimaryLeafPageWalk(state, key)
 	if err != nil || !ok {
 		return dst, false, err
 	}
 	dst, found, err := c.appendPrimaryLeafValue(
 		dst, &lookup.lease, lookup.storeID, lookup.bucket,
-		lookup.hash, key, lookup.bounds,
+		lookup.hash, key, lookup.bounds, admission,
 	)
 	lookup.lease.Release()
 	return dst, found, err

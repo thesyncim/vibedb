@@ -573,9 +573,9 @@ func readRF3PointAtFreshFence(
 				return PointReadResult{}, nil, ServingState{}, probeErr
 			}
 			if refreshed.Fence() == request.Fence {
-				direct, directErr := source.PointReadInto(
+				direct, directErr := source.PointReadAdmittedInto(
 					request.Relation, request.Key, request.MinimumApplied,
-					request.MaxValueBytes, nil,
+					request.MaxValueBytes, nil, nil,
 				)
 				t.Fatalf("unchanged serving fence rejected: request=%+v snapshot=%+v direct=%v",
 					request.Fence, direct.Fence, directErr)

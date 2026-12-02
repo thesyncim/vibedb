@@ -1814,6 +1814,13 @@ func (v *CompactPrimaryStripeView) appendValueSingleShape(
 	return append(dst, entry.template.static[previous:]...), true
 }
 
+// ValueLength is the exact number of bytes AppendValue appends for an inline
+// row, computed without copying. Point-read admission charges it before the
+// copy. Overflow rows report false; their length is in the overflow header.
+func (v *CompactPrimaryStripeView) ValueLength(row int) (int, bool) {
+	return v.valueLength(row)
+}
+
 // valueLength computes one inline row's exact JSON length without appending to
 // a destination. Projection fallback uses it to reject an undersized bounded
 // scratch before AppendValue can grow that scratch behind the work budget.

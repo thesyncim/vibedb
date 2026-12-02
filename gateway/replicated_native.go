@@ -844,7 +844,9 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 	}()
 	preferred := route.Replicas[0].Member
 	var joined error
+	overloaded := false
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
+		overloaded = false
 		endpoint, state, discoverErr := executor.discoverLeader(
 			ctx, route, preferred, serviceauthz.CapabilityDataRead,
 		)
@@ -949,12 +951,27 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 				response.Refusal == shardservice.ReplicatedRefusalReadIntentActive {
 				return ReplicatedBatchPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 			}
+			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
+				// A reachable leader with full read admission; see readPoint.
+				overloaded = true
+				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				preferred = endpoint.Member
+				if attempt+1 < executor.maxAttempts {
+					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+						return ReplicatedBatchPointResult{}, errors.Join(joined, err)
+					}
+				}
+				continue
+			}
 			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
 			preferred = 0
 		}
+	}
+	if overloaded {
+		return ReplicatedBatchPointResult{}, newReplicatedReadOverloadError()
 	}
 	return ReplicatedBatchPointResult{}, errors.Join(ErrReplicatedLeader, joined)
 }
@@ -1025,7 +1042,9 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 	}
 	preferred := route.Replicas[0].Member
 	var joined error
+	overloaded := false
 	for attempt := 0; attempt < executor.maxAttempts; attempt++ {
+		overloaded = false
 		var endpoint ReplicatedEndpoint
 		var state shardservice.ReplicatedMemberState
 		var err error
@@ -1142,12 +1161,30 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 				response.Refusal == shardservice.ReplicatedRefusalReadIntentActive {
 				return ReplicatedPointResult{}, &ReplicatedRefusalError{Code: response.Refusal}
 			}
+			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
+				// The member answered with its current fence: it is reachable
+				// and its bounded read admission is full. Retry the same
+				// member after a bounded backoff instead of rediscovering a
+				// leader that was never lost.
+				overloaded = true
+				joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
+				preferred = endpoint.Member
+				if attempt+1 < executor.maxAttempts {
+					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+						return ReplicatedPointResult{}, errors.Join(joined, err)
+					}
+				}
+				continue
+			}
 			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
 			preferred = 0
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
 			preferred = 0
 		}
+	}
+	if overloaded {
+		return ReplicatedPointResult{}, newReplicatedReadOverloadError()
 	}
 	return ReplicatedPointResult{}, errors.Join(ErrReplicatedLeader, joined)
 }
@@ -1185,6 +1222,31 @@ func (executor *ReplicatedExecutor) readEndpoint(
 	// A leader is also a valid index-bounded replica.
 	return executor.discoverLeader(ctx, route, preferred, capability)
 }
+
+// ReplicatedReadOverloadError reports a read that a reachable replica refused
+// because its bounded read admission stayed full through every bounded
+// retry. Nothing was admitted, so the statement can be retried as is. It
+// carries SQLSTATE 53200, the class the node-memory shed refusal uses, and
+// unwraps to the AdmissionBound ReplicatedRefusalError.
+type ReplicatedReadOverloadError struct {
+	refusal ReplicatedRefusalError
+}
+
+func newReplicatedReadOverloadError() *ReplicatedReadOverloadError {
+	return &ReplicatedReadOverloadError{
+		refusal: ReplicatedRefusalError{Code: shardservice.ReplicatedRefusalAdmissionBound},
+	}
+}
+
+func (e *ReplicatedReadOverloadError) Error() string {
+	return "gateway: replicated shard read admission is full; retry the statement"
+}
+
+// SQLState is out_of_memory: the refusal is a full memory budget, and the
+// same class as nodemem's shed refusal that clients already retry.
+func (*ReplicatedReadOverloadError) SQLState() string { return "53200" }
+
+func (e *ReplicatedReadOverloadError) Unwrap() error { return &e.refusal }
 
 // ReplicatedRefusalError preserves one typed shard refusal.
 type ReplicatedRefusalError struct {

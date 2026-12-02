@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 var (
@@ -14,7 +15,15 @@ var (
 	// ErrReadBufferBound reports that the caller-provided response ceiling is
 	// smaller than the frozen maximum value size of the selected relation.
 	ErrReadBufferBound = errors.New("replicatedstate: point-read response bound is too small")
+	// ErrPointReadNotAdmitted reports that the caller's PointReadAdmission
+	// refused the located value before any of it was copied. The machine is
+	// not poisoned; the caller maps it to its own resource refusal.
+	ErrPointReadNotAdmitted = durable.ErrReadNotAdmitted
 )
+
+// PointReadAdmission charges a point read for the exact value it is about to
+// copy; see durable.ReadAdmission.
+type PointReadAdmission = durable.ReadAdmission
 
 // PointReadResult is one detached byte-native lookup from a coherent bundle
 // cut. Empty is meaningful when Found is true; missing is represented only by
@@ -37,6 +46,21 @@ func (m *Machine) PointReadInto(
 	minimumApplied uint64,
 	maxValueBytes int,
 	dst []byte,
+) (PointReadResult, error) {
+	return m.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, nil)
+}
+
+// PointReadAdmittedInto is PointReadInto with an exact response admission:
+// once the row is located, admission receives its value length before the
+// value is copied. A refusal returns ErrPointReadNotAdmitted without copying
+// and without poisoning the machine. A nil admission makes this PointReadInto.
+func (m *Machine) PointReadAdmittedInto(
+	relation replication.RelationID,
+	key []byte,
+	minimumApplied uint64,
+	maxValueBytes int,
+	dst []byte,
+	admission PointReadAdmission,
 ) (PointReadResult, error) {
 	if m == nil || relation == 0 || int(relation) > len(m.relations) ||
 		len(key) == 0 || minimumApplied == 0 || maxValueBytes < 0 {
@@ -77,8 +101,11 @@ func (m *Machine) PointReadInto(
 			return PointReadResult{}, ErrTransactionIntentActive
 		}
 	}
-	value, found, err := selected.target.Collection.AppendRaw(dst[:0], key)
+	value, found, err := selected.target.Collection.AppendRawAdmitted(dst[:0], key, admission)
 	if err != nil {
+		if errors.Is(err, ErrPointReadNotAdmitted) {
+			return PointReadResult{}, err
+		}
 		return PointReadResult{}, m.fail(err)
 	}
 	if len(value) > maxValueBytes {

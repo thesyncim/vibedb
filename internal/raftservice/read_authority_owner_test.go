@@ -136,8 +136,9 @@ type readAuthorityPointSource struct {
 	batchCalls int
 }
 
-func (source *readAuthorityPointSource) PointReadInto(
+func (source *readAuthorityPointSource) PointReadAdmittedInto(
 	_ replication.RelationID, _ []byte, minimumApplied uint64, _ int, dst []byte,
+	admission replicatedstate.PointReadAdmission,
 ) (replicatedstate.PointReadResult, error) {
 	source.mu.Lock()
 	source.pointCalls++
@@ -151,6 +152,9 @@ func (source *readAuthorityPointSource) PointReadInto(
 	// Match the production point source: copy into the caller's buffer and
 	// return a result that borrows that storage. Authority reads pass a nil
 	// destination until their serialized final validation succeeds.
+	if result.Found && admission != nil && !admission.AdmitRead(len(result.Value)) {
+		return replicatedstate.PointReadResult{}, replicatedstate.ErrPointReadNotAdmitted
+	}
 	result.Value = append(dst[:0], result.Value...)
 	return result, nil
 }
