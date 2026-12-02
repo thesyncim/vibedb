@@ -63,8 +63,15 @@ func (ledger *lifecycleRunnerLedger) ApplyCAS(
 	case requestledger.OperationBeginRoutePinAcquire,
 		requestledger.OperationRecordRoutePinAcquired,
 		requestledger.OperationBeginRoutePinRelease:
+		prior := ledger.route
+		if cas.Operation == requestledger.OperationBeginRoutePinAcquire &&
+			prior.Phase == requestledger.RoutePinReleased {
+			// A new wave's acquire intent replaces the previous wave's
+			// released row, as the replicated ledger does.
+			prior = requestledger.RoutePinRecord{}
+		}
 		ledger.head, err = requestledger.AdvanceHeadRoutePin(
-			ledger.head, ledger.route, cas.RoutePin, cas.Revision,
+			ledger.head, prior, cas.RoutePin, cas.Revision,
 		)
 		ledger.route = cas.RoutePin
 	case requestledger.OperationRecordRoutePinReleased:
@@ -215,6 +222,10 @@ type lifecycleRunnerProposer struct {
 	fenceFaultAt        int
 	fenceAuthorities    []serviceauthz.Authority
 	proposalAuthorities []serviceauthz.Authority
+	// cleanups records every route-session cleanup in call order;
+	// cleanupFault fails the next one after recording it.
+	cleanups     []requestledger.RoutePinRecord
+	cleanupFault bool
 }
 
 func (proposer *lifecycleRunnerProposer) ValidateExecutionPinFence(

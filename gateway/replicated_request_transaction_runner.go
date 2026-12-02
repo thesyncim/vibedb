@@ -863,6 +863,10 @@ type durableDistributedProgress struct {
 	// nextObservation is the head and build state the previous wave's
 	// verified cleanup left for the next ordinal.
 	nextObservation *DurableRequestPayloadObservation
+	// settledRoutePin names the released route pin whose session the previous
+	// wave of this drive retired and released, so the next wave does not
+	// clean it again.
+	settledRoutePin requestledger.Digest
 }
 
 func (progress *durableDistributedProgress) measureManifest(
@@ -1117,8 +1121,10 @@ func (progress *durableDistributedProgress) command(
 		ExecutionPinLease: progress.execution.ExecutionPinLease,
 		CommandEpoch:      commandEpoch,
 		Observation:       observation,
+		SettledRoutePin:   progress.settledRoutePin,
 		Ordinal:           ordinal, Target: target, Command: exact,
 	}
+	progress.settledRoutePin = requestledger.Digest{}
 	wave.Settle = func(observation []byte) (uint32, []byte, error) {
 		code, value, decodeErr := durableDistributedCompletion(exact, control, observation)
 		if decodeErr != nil {
@@ -1161,6 +1167,7 @@ func (progress *durableDistributedProgress) command(
 		wave.ExecutionPinRoute, wave.ExecutionPinLease = progress.execution.ExecutionPinRoute, progress.execution.ExecutionPinLease
 		wave.GateEpoch = wave.ExecutionPinLease.ControllerEpoch
 	}
+	progress.settledRoutePin = waveResult.SettledRoutePin
 	stage = "payload cleanup"
 	if store, ok := progress.runner.payloads.(interface {
 		CleanupFrom(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, DurableRequestLifecycleRow) (DurableRequestLifecycleRow, bool, error)

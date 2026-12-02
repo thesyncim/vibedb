@@ -31,11 +31,11 @@ const (
 	// lifecycle CASes, payload staging and cleanup, the execution-pin
 	// acquisition and session commands, route-gate commands, and the six
 	// participant commands.
-	durableSQLTwoGroupWriteProposals = 84
+	durableSQLTwoGroupWriteProposals = 74
 	// durableSQLTwoGroupWriteRoundTrips counts every answered round trip
 	// except probes: the proposals plus ledger, execution-pin and route-gate
 	// reads.
-	durableSQLTwoGroupWriteRoundTrips = 112
+	durableSQLTwoGroupWriteRoundTrips = 102
 	// durableSQLPinRenewalRoundTrips is the cost of one lease renewal: the
 	// driver's pin read and the Renew proposal.
 	durableSQLPinRenewalRoundTrips = 2

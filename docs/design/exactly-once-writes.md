@@ -128,6 +128,13 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   step that does not apply leaves nothing. An exact replay after a lost
   reply returns the applied result, and a stale or different command is a
   conflict that writes nothing.
+- **Route-session cleanup once per drive:** a wave ends by retiring and
+  releasing its route session, and its released route-pin row stays the
+  cleanup witness until the next wave replaces it. The next wave of the same
+  drive carries the digest of the record it cleaned and skips the cleanup for
+  exactly that record; a drive without it (a replay, or another gateway that
+  took over after the release proof) retires and releases the session
+  before replacing the row.
 - **Replies that name the next head:** every ledger completion already
   carries a state digest of the record its operation wrote. After a route
   release or a payload-cleanup chunk the gateway derives the next head with
