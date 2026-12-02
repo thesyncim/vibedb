@@ -71,12 +71,18 @@ func TestOrdinaryReceiverAcceptsCurrentKeyReconnectAfterRotation(t *testing.T) {
 	connection := newLifecyclePeerConnection(local, fixture.registry, fixture.remote, fixture.newKey)
 	delivered := make(chan Inbound, 1)
 	receiver := newStreamTestReceiver(t, fixture.registry, func(_ context.Context, inbound Inbound) error {
+		if inbound.Ping != 0 {
+			return nil
+		}
 		delivered <- inbound
 		return errLifecycleFrameHandled
 	})
 	done := make(chan error, 1)
 	go func() { done <- receiver.Serve(context.Background(), connection) }()
 
+	if err := writeFull(remote, helloStreamRecord(t)); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
 	if err := writeFull(remote, framedStreamRecord(t, fixture.frame)); err != nil {
 		t.Fatalf("write current-key record: %v", err)
 	}
@@ -106,14 +112,22 @@ func TestOrdinaryReceiverAcceptsSameKeyRevisionRefreshDuringFrameRead(t *testing
 	defer remote.Close()
 	setLifecycleWriteDeadline(t, remote)
 	connection := newLifecyclePeerConnection(local, fixture.registry, fixture.remote, fixture.oldKey)
+	hello := helloStreamRecord(t)
+	connection.signalAfter = len(hello)
 	delivered := make(chan Inbound, 1)
-	receiver := newStreamTestReceiver(t, fixture.registry, func(context.Context, Inbound) error {
+	receiver := newStreamTestReceiver(t, fixture.registry, func(_ context.Context, inbound Inbound) error {
+		if inbound.Ping != 0 {
+			return nil
+		}
 		delivered <- Inbound{}
 		return errLifecycleFrameHandled
 	})
 	done := make(chan error, 1)
 	go func() { done <- receiver.Serve(context.Background(), connection) }()
 
+	if err := writeFull(remote, hello); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
 	if err := writeFull(remote, streamRecordHeader(len(fixture.frame))); err != nil {
 		t.Fatalf("write stream header: %v", err)
 	}
@@ -305,10 +319,14 @@ type lifecyclePeerConnection struct {
 	keyDigest       [sha256.Size]byte
 	class           TrafficClass
 	bodyReadStarted chan struct{}
-	closed          chan struct{}
-	bodyReadOnce    sync.Once
-	closeOnce       sync.Once
-	closeErr        error
+	// signalAfter delays bodyReadStarted until this many bytes (a hello)
+	// have been read.
+	signalAfter  int
+	readBytes    int
+	closed       chan struct{}
+	bodyReadOnce sync.Once
+	closeOnce    sync.Once
+	closeErr     error
 }
 
 func (connection *lifecyclePeerConnection) PeerIdentity() PeerIdentity { return connection.identity }
@@ -317,10 +335,12 @@ func (connection *lifecyclePeerConnection) PeerKeyDigest() [sha256.Size]byte {
 }
 func (connection *lifecyclePeerConnection) TrafficClass() TrafficClass { return connection.class }
 func (connection *lifecyclePeerConnection) Read(buffer []byte) (int, error) {
-	if len(buffer) > StreamRecordHeaderBytes {
+	if len(buffer) > StreamRecordHeaderBytes && connection.readBytes >= connection.signalAfter {
 		connection.bodyReadOnce.Do(func() { close(connection.bodyReadStarted) })
 	}
-	return connection.Conn.Read(buffer)
+	n, err := connection.Conn.Read(buffer)
+	connection.readBytes += n
+	return n, err
 }
 func (connection *lifecyclePeerConnection) Close() error {
 	connection.closeOnce.Do(func() {
@@ -363,3 +383,18 @@ func setLifecycleWriteDeadline(t *testing.T, connection net.Conn) {
 
 var _ PeerConnection = (*lifecyclePeerConnection)(nil)
 var _ net.Conn = (*lifecyclePeerConnection)(nil)
+
+// helloStreamRecord is the record every outbound stream opens with: one ping
+// carrying the sender's boot incarnation.
+func helloStreamRecord(t testing.TB) []byte {
+	t.Helper()
+	frame, err := AppendPing(nil, testBootIncarnation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := appendStreamRecord(nil, frame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return record
+}

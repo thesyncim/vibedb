@@ -19,7 +19,7 @@ import (
 func TestOrdinaryReceiverReadsShortIOAndAdmitsBeforeOwnedDelivery(t *testing.T) {
 	group := testGroup(111)
 	sender, registry, from, to := frameTestRegistries(t, 2, group)
-	stream := make([]byte, 0, 1024)
+	stream := append(make([]byte, 0, 1024), helloStreamRecord(t)...)
 	for index := uint64(1); index <= 3; index++ {
 		message := frameTestMessage(pb.MsgHeartbeat, from, to)
 		message.Index = frameU64(index)
@@ -41,6 +41,12 @@ func TestOrdinaryReceiverReadsShortIOAndAdmitsBeforeOwnedDelivery(t *testing.T) 
 			return time.Now().Add(time.Minute)
 		},
 		Handle: func(_ context.Context, inbound Inbound) error {
+			if inbound.Ping != 0 {
+				if inbound.Ping != testBootIncarnation || len(delivered) != 0 {
+					t.Errorf("hello = %+v after %d deliveries", inbound, len(delivered))
+				}
+				return nil
+			}
 			delivered = append(delivered, inbound)
 			return nil
 		},
@@ -60,8 +66,8 @@ func TestOrdinaryReceiverReadsShortIOAndAdmitsBeforeOwnedDelivery(t *testing.T) 
 			t.Fatalf("delivery %d = %+v", index, inbound)
 		}
 	}
-	if deadlineCalls.Load() != 4 {
-		t.Fatalf("read deadline calls = %d, want 4", deadlineCalls.Load())
+	if deadlineCalls.Load() != 5 {
+		t.Fatalf("read deadline calls = %d, want 5", deadlineCalls.Load())
 	}
 }
 
@@ -86,13 +92,15 @@ func TestOrdinaryReceiverServeTLSAuthenticatesBeforeDelivery(t *testing.T) {
 	registry.peerDigest = physicalPeerDigest(registry.physical)
 	message := frameTestMessage(pb.MsgHeartbeat, from, to)
 	frame := frameTestEncode(t, sender, group, message)
-	stream, err := appendStreamRecord(nil, frame)
+	stream, err := appendStreamRecord(helloStreamRecord(t), frame)
 	if err != nil {
 		t.Fatal(err)
 	}
 	delivered := make(chan Inbound, 1)
 	receiver := newStreamTestReceiver(t, registry, func(_ context.Context, inbound Inbound) error {
-		delivered <- inbound
+		if inbound.Ping == 0 {
+			delivered <- inbound
+		}
 		return nil
 	})
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -203,7 +211,7 @@ func TestOrdinaryReceiverRechecksPeerKeyOnEveryPooledFrame(t *testing.T) {
 	registry.peerDigest = physicalPeerDigest(registry.physical)
 	message := frameTestMessage(pb.MsgHeartbeat, from, to)
 	frame := frameTestEncode(t, sender, group, message)
-	stream, err := appendStreamRecord(nil, frame)
+	stream, err := appendStreamRecord(helloStreamRecord(t), frame)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +220,10 @@ func TestOrdinaryReceiverRechecksPeerKeyOnEveryPooledFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	var delivered atomic.Uint32
-	receiver := newStreamTestReceiver(t, registry, func(context.Context, Inbound) error {
+	receiver := newStreamTestReceiver(t, registry, func(_ context.Context, inbound Inbound) error {
+		if inbound.Ping != 0 {
+			return nil
+		}
 		if delivered.Add(1) == 1 {
 			peer := registry.physical[remote]
 			peer.ServiceKeyDigest = rotated

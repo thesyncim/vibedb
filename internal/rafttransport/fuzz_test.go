@@ -31,25 +31,57 @@ func FuzzDecodeInbound(f *testing.F) {
 	f.Add([]byte(nil))
 	f.Add([]byte("VDRF"))
 	f.Add(wireBytes(nil, 14, []byte{0x80}))
-	// A retired frame kind must stay unsupported.
-	retired := bytes.Clone(frameTestEncode(f, sender, group, frameTestMessage(pb.MsgApp, from, to)))
-	retired[6] = 3
-	f.Add(retired)
+	marked, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
+		Group: group, From: from, To: to,
+		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: markerPtr(quiescenceTestMarker(from)),
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(marked)
+	for _, offset := range []int{7, FrameHeaderBytes, FrameHeaderBytes + 16, FrameHeaderBytes + 31} {
+		damaged := bytes.Clone(marked)
+		damaged[offset] ^= 0xff
+		f.Add(damaged)
+	}
+	ping, err := AppendPing(nil, 0x55)
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(ping)
+	f.Add(ping[:len(ping)-1])
+	// A ping kind byte on an ordinary payload must not decode as either.
+	mislabeled := bytes.Clone(frameTestEncode(f, sender, group, frameTestMessage(pb.MsgApp, from, to)))
+	mislabeled[6] = frameKindPing
+	f.Add(mislabeled)
 
 	f.Fuzz(func(t *testing.T, frame []byte) {
 		inbound, err := receiver.DecodeInbound(testPeerIdentity(receiver, sender.LocalNode()), frame)
 		if err != nil {
 			return
 		}
+		if inbound.Ping != 0 {
+			canonical, err := AppendPing(nil, inbound.Ping)
+			if err != nil || inbound.Message != nil || inbound.Group != (raftmember.GroupKey{}) ||
+				!bytes.Equal(canonical, frame) {
+				t.Fatalf("accepted ping is not the unique canonical encoding: %+v %v", inbound, err)
+			}
+			return
+		}
 		if inbound.Group != group || inbound.Message == nil ||
 			inbound.Message.GetFrom() != from || inbound.Message.GetTo() != to {
 			t.Fatalf("decoder admitted unexpected route: group=%+v message=%v", inbound.Group, inbound.Message)
 		}
+		var marker *raftmember.QuiescenceMarker
+		if inbound.Quiescence.Present() {
+			marker = &inbound.Quiescence
+		}
 		reencoded, destination, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-			Group:   inbound.Group,
-			From:    inbound.Message.GetFrom(),
-			To:      inbound.Message.GetTo(),
-			Message: inbound.Message,
+			Group:      inbound.Group,
+			From:       inbound.Message.GetFrom(),
+			To:         inbound.Message.GetTo(),
+			Message:    inbound.Message,
+			Quiescence: marker,
 		})
 		if err != nil {
 			t.Fatalf("accepted frame cannot be re-encoded: %v", err)

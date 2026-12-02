@@ -70,14 +70,19 @@ func (fixture transportTestFixture) outbound(
 	}
 }
 
+// testBootIncarnation is the boot incarnation test transports open every
+// stream with.
+const testBootIncarnation uint64 = 0x5eed
+
 func transportTestOptions(
 	fixture transportTestFixture,
 	dialer OrdinaryDialer,
 ) OrdinaryTransportOptions {
 	return OrdinaryTransportOptions{
-		Registry: fixture.registry,
-		Peers:    []NodeID{fixture.remote[0].Node, fixture.remote[1].Node},
-		Dialer:   dialer,
+		BootIncarnation: testBootIncarnation,
+		Registry:        fixture.registry,
+		Peers:           []NodeID{fixture.remote[0].Node, fixture.remote[1].Node},
+		Dialer:          dialer,
 		Queue: QueueLimits{
 			PerPeerFrames: 8, PerPeerBytes: 1 << 20,
 			GlobalFrames: 16, GlobalBytes: 2 << 20,
@@ -1151,7 +1156,10 @@ type transportTestConnection struct {
 	identity PeerIdentity
 	class    TrafficClass
 
-	mu         sync.Mutex
+	mu sync.Mutex
+	// hello receives the stream's opening hello record, which every new
+	// stream writes in its own call; written holds everything after it.
+	hello      bytes.Buffer
 	written    bytes.Buffer
 	writeCalls int
 	maxWrite   int
@@ -1194,6 +1202,10 @@ func (connection *transportTestConnection) Write(buffer []byte) (int, error) {
 	}
 	connection.mu.Lock()
 	defer connection.mu.Unlock()
+	if connection.hello.Len() < transportTestHelloBytes {
+		connection.hello.Write(buffer)
+		return len(buffer), nil
+	}
 	connection.writeCalls++
 	remaining := len(buffer)
 	if connection.maxWrite > 0 && remaining > connection.maxWrite {
@@ -1223,6 +1235,15 @@ func (connection *transportTestConnection) RemoteAddr() net.Addr             { r
 func (connection *transportTestConnection) SetDeadline(time.Time) error      { return nil }
 func (connection *transportTestConnection) SetReadDeadline(time.Time) error  { return nil }
 func (connection *transportTestConnection) SetWriteDeadline(time.Time) error { return nil }
+
+// transportTestHelloBytes is the size of the hello record a stream opens with.
+const transportTestHelloBytes = StreamRecordHeaderBytes + FrameHeaderBytes + PingPayloadBytes
+
+func (connection *transportTestConnection) helloBytes() []byte {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	return bytes.Clone(connection.hello.Bytes())
+}
 
 func (connection *transportTestConnection) writtenBytes() []byte {
 	connection.mu.Lock()
@@ -1313,8 +1334,9 @@ func TestOrdinaryTransportDynamicGlobalBytesLatchUnderConcurrency(t *testing.T) 
 	// Start with 2 peers where 2*PerPeerBytes == GlobalBytes (enforceGlobalBytes == false).
 	// Dynamically adding peers 4 and 5 crosses len(peers)*PerPeerBytes > GlobalBytes.
 	opts := OrdinaryTransportOptions{
-		Registry: registry,
-		Peers:    []NodeID{testNode(2), testNode(3)},
+		BootIncarnation: testBootIncarnation,
+		Registry:        registry,
+		Peers:           []NodeID{testNode(2), testNode(3)},
 		Dialer: ordinaryDialFunc(func(_ context.Context, node NodeID) (PeerConnection, error) {
 			return &transportTestConnection{
 				identity: PeerIdentity{TrustDomain: registry.TrustDomain(), Node: node},

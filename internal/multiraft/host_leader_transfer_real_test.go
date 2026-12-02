@@ -472,7 +472,7 @@ func (cluster *realTransferCluster) route(senderIndex int, outbound raftmember.O
 		if err != nil {
 			cluster.t.Fatalf("decode %s %d->%d: %v", outbound.Message.GetType(), outbound.From, outbound.To, err)
 		}
-		if err := cluster.hosts[receiverIndex].AdoptMessage(inbound.Group, inbound.Message); err != nil {
+		if err := cluster.hosts[receiverIndex].AdoptMarkedMessage(inbound.Group, inbound.Message, inbound.Quiescence); err != nil {
 			cluster.t.Fatalf("adopt %s %d->%d: %v", outbound.Message.GetType(), outbound.From, outbound.To, err)
 		}
 		if !cluster.promotionVoteSeen && outbound.To == cluster.promotionTarget &&
