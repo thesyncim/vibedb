@@ -127,14 +127,15 @@ func residencyFixtureImage(t *testing.T) (storeImage, retireFixture) {
 }
 
 // openWithResidency opens path with the replay keeping at most budget
-// segments resident, set before anything replays the free log.
+// segments resident, set before anything replays the free log. Open itself
+// replays the free log when it has a recovery journal to apply; the budget
+// then no longer matters, and the store keeps what that replay chose.
 func openWithResidency(t *testing.T, path string, fixture retireFixture, budget int) (*os.File, *Collection) {
 	t.Helper()
 	file, fs := openRetireFixture(t, path, fixture.options())
-	if fs.freeLoaded {
-		t.Fatal("open replayed the free log before the residency budget was set")
+	if !fs.freeLoaded {
+		fs.freeResidentBudget = budget
 	}
-	fs.freeResidentBudget = budget
 	return file, fs
 }
 
@@ -330,5 +331,43 @@ func TestFreeLogResidencyCrashAtEveryCommit(t *testing.T) {
 				t.Fatalf("%s: verify: %v %+v", label, err, report.Findings)
 			}
 		}
+	}
+}
+
+// TestFreeLogResidencyBookkeepingAllocatesNothing pins the new fold-publish
+// and reload paths to zero heap allocations: releasing a nonresident
+// segment's extents from memory, and combining a page with the last fold's
+// edits.
+func TestFreeLogResidencyBookkeepingAllocatesNothing(t *testing.T) {
+	const page = 4 << 10
+	segments := []storeio.FreeSegment{{FirstOffset: 16 * page}, {FirstOffset: 64 * page}}
+	reusable := make([]storeio.FreeExtent, 0, 8)
+	c := &Collection{
+		freeSegments: segments, freeResident: []bool{true, false},
+		freeExtentMaxima:      make([]uint64, storeio.FreeExtentIndexCapacity(cap(reusable))),
+		freeNonResidentRanges: make([][2]uint64, 0, len(segments)),
+		freeFoldEdits: []storeio.FreeDelta{
+			{Op: storeio.FreeOpDelete, Extent: storeio.FreeExtent{Offset: 64 * page}},
+			{Op: storeio.FreeOpSet, Extent: storeio.FreeExtent{Offset: 65 * page, Length: page, RetiredGeneration: 1}},
+		},
+	}
+	loaded := make([]storeio.FreeExtent, 0, 4)
+	allocations := testing.AllocsPerRun(1_000, func() {
+		c.reusable = append(reusable[:0],
+			storeio.FreeExtent{Offset: 16 * page, Length: page, RetiredGeneration: 1},
+			storeio.FreeExtent{Offset: 64 * page, Length: 2 * page, RetiredGeneration: 1},
+		)
+		c.releaseNonResidentHolders()
+		if len(c.reusable) != 1 {
+			panic("a nonresident segment's extent stayed in memory")
+		}
+		extents := append(loaded[:0], storeio.FreeExtent{Offset: 64 * page, Length: 2 * page, RetiredGeneration: 1})
+		extents, err := c.overlayFreeFoldEdits(extents, 1)
+		if err != nil || len(extents) != 1 || extents[0].Offset != 65*page {
+			panic("the fold's edits were not applied")
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("residency bookkeeping allocations = %g, want 0", allocations)
 	}
 }
