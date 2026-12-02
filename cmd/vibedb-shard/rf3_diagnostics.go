@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -216,65 +215,95 @@ type rf3DiagnosticRaftGroup struct {
 	Progress             []rf3DiagnosticMemberProgress         `json:"progress,omitempty"`
 }
 
-func rf3DiagnosticRaftGroups(runtimes []*raftmember.Runtime) []rf3DiagnosticRaftGroup {
-	groups := make([]rf3DiagnosticRaftGroup, 0, len(runtimes))
-	for _, runtime := range runtimes {
-		if runtime == nil {
-			continue
-		}
-		identity := runtime.Identity()
-		group := rf3DiagnosticRaftGroup{Identity: rf3DiagnosticAuthorityRuntimeIdentityJSON(identity)}
-		if status, err := runtime.Status(); err == nil {
-			group.StatusAvailable = true
-			group.MemberID = status.MemberID
-			group.LeaderID = status.LeaderID
-			group.Term = status.Term
-			group.Commit = status.Commit
-			group.Applied = status.Applied
-			group.CheckpointApplied = status.CheckpointApplied
-			group.RaftState = uint64(status.RaftState)
-		}
-		if publication, err := runtime.Publication(); err == nil {
-			group.PublicationAvailable = true
-			group.ReplicaSetVersion = publication.ReplicaSetVersion
-			if conf := publication.ConfState; conf != nil {
-				group.Voters = append([]uint64(nil), conf.GetVoters()...)
-				group.VotersOutgoing = append([]uint64(nil), conf.GetVotersOutgoing()...)
-				group.Learners = append([]uint64(nil), conf.GetLearners()...)
-				group.LearnersNext = append([]uint64(nil), conf.GetLearnersNext()...)
-				group.AutoLeave = conf.GetAutoLeave()
-				members := make([]uint64, 0, len(group.Voters)+len(group.VotersOutgoing)+len(group.Learners)+len(group.LearnersNext))
-				members = append(members, group.Voters...)
-				members = append(members, group.VotersOutgoing...)
-				members = append(members, group.Learners...)
-				members = append(members, group.LearnersNext...)
-				slices.Sort(members)
-				progress := make([]rf3DiagnosticMemberProgress, 0, len(members))
-				for index, member := range members {
-					if member == 0 || index > 0 && member == members[index-1] {
-						continue
-					}
-					observed, found, progressErr := runtime.Progress(member)
-					entry := rf3DiagnosticMemberProgress{MemberID: member, Found: found && progressErr == nil}
-					if entry.Found {
-						entry.Match = observed.Match
-						entry.Next = observed.Next
-						entry.PendingSnapshot = observed.PendingSnapshot
-						entry.State = observed.State
-						entry.InflightCount = observed.InflightCount
-						entry.InflightFull = observed.InflightFull
-						entry.Learner = observed.Learner
-						entry.RecentActive = observed.RecentActive
-						entry.FlowPaused = observed.FlowPaused
-					}
-					progress = append(progress, entry)
-				}
-				group.Progress = progress
+// rf3RaftDiagnosticObserver reads one group's Raft state through the
+// group's serialized owner, never by touching a Runtime the Host is stepping.
+type rf3RaftDiagnosticObserver interface {
+	ObserveRaftDiagnostics(context.Context, raftmember.GroupKey) (raftservice.RaftGroupDiagnostics, error)
+}
+
+// rf3RaftDiagnosticSource names the groups one execution peer owns and the
+// observer that serves them.
+type rf3RaftDiagnosticSource struct {
+	observer rf3RaftDiagnosticObserver
+	runtimes []*raftmember.Runtime
+}
+
+// rf3RaftDiagnosticTimeout bounds the whole Raft section of one diagnostic
+// snapshot; a busy or stopped owner leaves its groups marked unavailable.
+const rf3RaftDiagnosticTimeout = 2 * time.Second
+
+func rf3DiagnosticRaftGroups(sources ...rf3RaftDiagnosticSource) []rf3DiagnosticRaftGroup {
+	count := 0
+	for _, source := range sources {
+		count += len(source.runtimes)
+	}
+	groups := make([]rf3DiagnosticRaftGroup, 0, count)
+	ctx, cancel := context.WithTimeout(context.Background(), rf3RaftDiagnosticTimeout)
+	defer cancel()
+	for _, source := range sources {
+		for _, runtime := range source.runtimes {
+			if runtime == nil {
+				continue
 			}
+			// Identity is fixed when the Runtime is built; the rest is read by
+			// the group's owner.
+			identity := runtime.Identity()
+			group := rf3DiagnosticRaftGroup{Identity: rf3DiagnosticAuthorityRuntimeIdentityJSON(identity)}
+			if source.observer != nil {
+				if observed, err := source.observer.ObserveRaftDiagnostics(ctx, identity.Group); err == nil {
+					applyRF3DiagnosticRaftGroup(&group, observed)
+				}
+			}
+			groups = append(groups, group)
 		}
-		groups = append(groups, group)
 	}
 	return groups
+}
+
+func applyRF3DiagnosticRaftGroup(group *rf3DiagnosticRaftGroup, observed raftservice.RaftGroupDiagnostics) {
+	if observed.StatusAvailable {
+		status := observed.Status
+		group.StatusAvailable = true
+		group.MemberID = status.MemberID
+		group.LeaderID = status.LeaderID
+		group.Term = status.Term
+		group.Commit = status.Commit
+		group.Applied = status.Applied
+		group.CheckpointApplied = status.CheckpointApplied
+		group.RaftState = uint64(status.RaftState)
+	}
+	if !observed.PublicationAvailable {
+		return
+	}
+	group.PublicationAvailable = true
+	group.ReplicaSetVersion = observed.Publication.ReplicaSetVersion
+	conf := observed.Publication.ConfState
+	if conf == nil {
+		return
+	}
+	group.Voters = append([]uint64(nil), conf.GetVoters()...)
+	group.VotersOutgoing = append([]uint64(nil), conf.GetVotersOutgoing()...)
+	group.Learners = append([]uint64(nil), conf.GetLearners()...)
+	group.LearnersNext = append([]uint64(nil), conf.GetLearnersNext()...)
+	group.AutoLeave = conf.GetAutoLeave()
+	progress := make([]rf3DiagnosticMemberProgress, 0, len(observed.Progress))
+	for _, member := range observed.Progress {
+		entry := rf3DiagnosticMemberProgress{MemberID: member.MemberID, Found: member.Found}
+		if member.Found {
+			observed := member.Progress
+			entry.Match = observed.Match
+			entry.Next = observed.Next
+			entry.PendingSnapshot = observed.PendingSnapshot
+			entry.State = observed.State
+			entry.InflightCount = observed.InflightCount
+			entry.InflightFull = observed.InflightFull
+			entry.Learner = observed.Learner
+			entry.RecentActive = observed.RecentActive
+			entry.FlowPaused = observed.FlowPaused
+		}
+		progress = append(progress, entry)
+	}
+	group.Progress = progress
 }
 
 func bindRF3TransportFailureDiagnostics(
@@ -999,7 +1028,7 @@ func emitRF3DiagnosticSnapshot(
 	serial *atomic.Uint64,
 	inventory *rf3AdoptedGroupInventory,
 ) {
-	emitRF3DiagnosticSnapshotWithResources(manifest, profile, nodeOwner, server, embedded, serial, inventory, nil, nil, nil, nil, rf3AuthorityDiagnostics{})
+	emitRF3DiagnosticSnapshotWithResources(manifest, profile, nodeOwner, server, embedded, serial, inventory, nil, nil, nil, nil, nil, rf3AuthorityDiagnostics{})
 }
 
 func emitRF3DiagnosticSnapshotWithResources(
@@ -1014,6 +1043,7 @@ func emitRF3DiagnosticSnapshotWithResources(
 	schemas *rf3SchemaActivator,
 	progressMetrics *raftservice.ProgressMetrics,
 	runtimes []*raftmember.Runtime,
+	raftObserver rf3RaftDiagnosticObserver,
 	authorityDiagnostics rf3AuthorityDiagnostics,
 ) {
 	snapshot := rf3DiagnosticSnapshot{
@@ -1104,14 +1134,13 @@ func emitRF3DiagnosticSnapshotWithResources(
 	// node. Snapshot the node-control runtime's shared dynamic inventory at
 	// diagnostic time so an adopted target's leader, term, ConfState, and peer
 	// progress are visible with the original groups in the same signal cut.
-	diagnosticRuntimes := make([]*raftmember.Runtime, 0, len(runtimes)+1)
-	diagnosticRuntimes = append(diagnosticRuntimes, runtimes...)
+	sources := []rf3RaftDiagnosticSource{{observer: raftObserver, runtimes: runtimes}}
 	if nodeOwner != nil {
 		if empty := nodeOwner.emptyRuntimeHandle(); empty != nil {
-			diagnosticRuntimes = append(diagnosticRuntimes, empty.diagnosticRuntimes()...)
+			sources = append(sources, empty.diagnosticSource())
 		}
 	}
-	snapshot.RaftGroups = rf3DiagnosticRaftGroups(diagnosticRuntimes)
+	snapshot.RaftGroups = rf3DiagnosticRaftGroups(sources...)
 	if authorityDiagnostics.RoundMetrics != nil {
 		metrics := authorityDiagnostics.RoundMetrics()
 		snapshot.ReadAuthorityRoundsStarted = metrics.RoundsStarted
