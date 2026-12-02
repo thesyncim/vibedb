@@ -2750,7 +2750,11 @@ func (c *Collection) publishPrimaryBatchGateHeld(staged stagedPrimaryBatch) {
 	c.pageValidator.update(nextState)
 	c.publishFileState(nextState)
 	if c.absorbOverlayOnCOW {
-		c.primaryUnifiedOverlay.markFolded(generation, false)
+		// The absorbed records end at the generation this batch built on, and
+		// this batch's own rows supersede them in the leaves it just routed. A
+		// reader at this generation must resolve against those leaves alone;
+		// only a reader still at the prior generation keeps the overlay.
+		c.primaryUnifiedOverlay.markFolded(generation-1, false)
 		c.absorbOverlayOnCOW = false
 	}
 	for _, prev := range c.batchPrimaryPrevVolatile {
