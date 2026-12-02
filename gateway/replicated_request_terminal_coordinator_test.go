@@ -22,11 +22,6 @@ type terminalCoordinatorLedger struct {
 	terminal     requestledger.TerminalRecord
 	fault        requestledger.Operation
 	operations   []requestledger.Operation
-	// withholdFused fails the next fused terminal before it applies and
-	// keeps its exact records in withheld, so a test can apply the unfused
-	// steps it replaces and resume from the cut they leave.
-	withholdFused bool
-	withheld      DurableRequestLifecycleCAS
 }
 
 func (ledger *terminalCoordinatorLedger) ApplyCAS(
@@ -36,15 +31,7 @@ func (ledger *terminalCoordinatorLedger) ApplyCAS(
 	cas DurableRequestLifecycleCAS,
 ) (DurableRequestLifecycleCASResult, error) {
 	ledger.operations = append(ledger.operations, cas.Operation)
-	if ledger.withholdFused && cas.Operation == requestledger.OperationPrepareReleaseComplete {
-		ledger.withholdFused, ledger.withheld = false, cas
-		return DurableRequestLifecycleCASResult{}, errLifecycleRunnerFault
-	}
-	step := uint64(1)
-	if cas.Operation == requestledger.OperationPrepareReleaseComplete {
-		step = 3
-	}
-	if cas.ExpectedRevision != ledger.head.Revision || cas.Revision != ledger.head.Revision+step {
+	if cas.ExpectedRevision != ledger.head.Revision || cas.Revision != ledger.head.Revision+3 {
 		return DurableRequestLifecycleCASResult{}, ErrDurableRequestConflict
 	}
 	var err error
@@ -70,24 +57,9 @@ func (ledger *terminalCoordinatorLedger) ApplyCAS(
 			head, err = requestledger.MarkTerminal(head, prepared, release, terminal)
 		}
 		if err == nil {
-			ledger.head, ledger.prepared, ledger.release, ledger.terminal = head, prepared, release, terminal
+			// Complete deletes the prepared and schema-pin rows.
+			ledger.head, ledger.terminal = head, terminal
 		}
-	case requestledger.OperationPrepareTerminal:
-		ledger.head, err = requestledger.MarkTerminalPrepared(
-			ledger.head, ledger.continuation, cas.Prepared,
-		)
-		ledger.prepared = cas.Prepared
-	case requestledger.OperationReleaseSchemaPin:
-		var proof []byte
-		proof, err = ledger.pin.release(cas.SchemaPin.Command)
-		if err == nil {
-			ledger.head, ledger.release, err = requestledger.CompleteSchemaPinRelease(ledger.head, ledger.prepared, cas.SchemaPin, proof)
-		}
-	case requestledger.OperationComplete:
-		ledger.head, err = requestledger.MarkTerminal(
-			ledger.head, ledger.prepared, ledger.release, cas.Terminal,
-		)
-		ledger.terminal = cas.Terminal
 	default:
 		err = ErrDurableRequestConflict
 	}
@@ -339,73 +311,30 @@ func terminalCoordinatorFixture(t testing.TB) (
 	}, head, continuation, pin
 }
 
-// preparedTerminalCut makes the plan's result durable as an unfused
-// PrepareTerminal would have, so the coordinator resumes from a prepared cut.
-func preparedTerminalCut(t *testing.T, ledger *terminalCoordinatorLedger, plan DurableRequestTerminalPlan) {
-	t.Helper()
-	prepared, err := requestledger.NewPreparedTerminal(ledger.head, ledger.continuation, ledger.head.Revision+1,
-		plan.Outcome, plan.AffectedRows, plan.AffectedRowsValid, plan.Result, plan.RetirementWitness, plan.AckToken)
+// The terminal is one entry. Its reply lost, the retry reads the terminal
+// that entry published instead of releasing the pin again.
+func TestDurableRequestTerminalCoordinatorLostTerminalReplyReleasesOnce(t *testing.T) {
+	plan, head, continuation, pin := terminalCoordinatorFixture(t)
+	ledger := &terminalCoordinatorLedger{
+		pin:  pin,
+		head: head, continuation: continuation, fault: requestledger.OperationPrepareReleaseComplete,
+	}
+	coordinator, err := newDurableRequestTerminalCoordinator(ledger, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = ledger.ApplyCAS(t.Context(), plan.Home, plan.Key, DurableRequestLifecycleCAS{
-		Operation: requestledger.OperationPrepareTerminal, ExpectedRevision: ledger.head.Revision,
-		Revision: prepared.Revision, Prepared: prepared,
-	}); err != nil {
-		t.Fatal(err)
+	if _, err = coordinator.Complete(t.Context(), plan); !errors.Is(err, errLifecycleRunnerFault) {
+		t.Fatalf("lost terminal reply = %v", err)
 	}
-	ledger.operations = nil
-}
-
-// A fresh terminal is one fused entry; a cut the unfused steps left part way
-// resumes with the remaining steps. A lost reply at any of them converges on
-// one release and one terminal.
-func TestDurableRequestTerminalCoordinatorResumesEveryBoundary(t *testing.T) {
-	faults := []struct {
-		name      string
-		operation requestledger.Operation
-		prepared  bool
-	}{
-		{"fused", requestledger.OperationPrepareReleaseComplete, false},
-		{"atomic_release", requestledger.OperationReleaseSchemaPin, true},
-		{"complete", requestledger.OperationComplete, true},
+	result, err := coordinator.Complete(t.Context(), plan)
+	if err != nil || result.Terminal.Revision == 0 ||
+		ledger.head.Phase != requestledger.PhaseTerminal ||
+		!bytes.Equal(result.Terminal.Result, plan.Result) {
+		t.Fatalf("result=%+v head=%+v err=%v", result, ledger.head, err)
 	}
-	for _, testCase := range faults {
-		t.Run(testCase.name, func(t *testing.T) {
-			plan, head, continuation, pin := terminalCoordinatorFixture(t)
-			ledger := &terminalCoordinatorLedger{
-				pin:  pin,
-				head: head, continuation: continuation, fault: testCase.operation,
-			}
-			if testCase.prepared {
-				preparedTerminalCut(t, ledger, plan)
-			}
-			coordinator, err := newDurableRequestTerminalCoordinator(ledger, pin)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var result DurableRequestTerminalResult
-			for attempt := 0; attempt < 3; attempt++ {
-				result, err = coordinator.Complete(t.Context(), plan)
-				if err == nil {
-					break
-				}
-				if !errors.Is(err, errLifecycleRunnerFault) {
-					t.Fatalf("attempt %d: %v", attempt, err)
-				}
-			}
-			if err != nil || result.Terminal.Revision == 0 ||
-				ledger.head.Phase != requestledger.PhaseTerminal ||
-				!bytes.Equal(result.Terminal.Result, plan.Result) {
-				t.Fatalf("result=%+v head=%+v err=%v", result, ledger.head, err)
-			}
-			if len(pin.attempts) != 1 || pin.record.Status != executionpin.StatusReleased {
-				t.Fatal("lost reply replayed the atomic release")
-			}
-			if ledger.fault != requestledger.OperationInvalid {
-				t.Fatalf("the %s fault never fired: operations %v", testCase.name, ledger.operations)
-			}
-		})
+	if len(pin.attempts) != 1 || pin.record.Status != executionpin.StatusReleased ||
+		len(ledger.operations) != 1 {
+		t.Fatalf("release attempts=%d ledger operations=%v, want one of each", len(pin.attempts), ledger.operations)
 	}
 }
 
@@ -425,20 +354,22 @@ func TestDurableRequestTerminalCoordinatorFencesPreparedAndReleaseSideEffects(t 
 	}
 }
 
-func TestDurableRequestTerminalCoordinatorRejectsChangedResultAfterPrepare(t *testing.T) {
+func TestDurableRequestTerminalCoordinatorRejectsChangedResultAfterTerminal(t *testing.T) {
 	plan, head, continuation, pin := terminalCoordinatorFixture(t)
 	ledger := &terminalCoordinatorLedger{pin: pin, head: head, continuation: continuation}
 	coordinator, err := newDurableRequestTerminalCoordinator(ledger, pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	preparedTerminalCut(t, ledger, plan)
+	if _, err = coordinator.Complete(t.Context(), plan); err != nil {
+		t.Fatal(err)
+	}
 	plan.Result = []byte("changed-result")
 	if _, err = coordinator.Complete(t.Context(), plan); !errors.Is(err, ErrDurableRequestConflict) {
 		t.Fatalf("changed result error = %v", err)
 	}
-	if len(pin.attempts) != 0 {
-		t.Fatal("changed prepared result reached execution pin")
+	if len(pin.attempts) != 1 {
+		t.Fatal("changed result reached the execution pin again")
 	}
 }
 

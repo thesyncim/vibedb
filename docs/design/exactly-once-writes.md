@@ -54,8 +54,7 @@ stateDiagram-v2
     Planning --> Sealed: immutable recipe pages (≤1 GiB)
     Planning --> Expired: planning lease passed (applied index)
     Expired --> Acked: retired as not executed
-    Sealed --> Prepared: result + ACK capability durable
-    Prepared --> Terminal: execution pin released w/ cert
+    Sealed --> Terminal: result, ACK capability and pin release w/ cert, one entry
     Terminal --> Acked: caller proves ACK capability
     Acked --> [*]: bounded GC (256 rows/step)
 ```
@@ -106,7 +105,7 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Open-request index:** Active pins do not find every unfinished request:
   Create can precede pin acquisition, and a Planning or Expired head has no pin.
   The ledger group therefore indexes every head that is not yet Terminal
-  (Planning, Expired, Sealed, Prepared), since each still holds ledger
+  (Planning, Expired, Sealed), since each still holds ledger
   reservation; an Expired head keeps its wave, terminal and payload
   reservation until it is retired. Create inserts the row; Complete, the
   only transition into Terminal (alone or as the last step of
@@ -153,7 +152,10 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   ReleaseSchemaPin and Complete as P1's fused steps do, with Complete's
   terminal record derived at apply from the release proof the same entry
   installs; it leaves the same records, pin record included, as the three
-  commands when it applies at the release's index.
+  commands when it applies at the release's index. No gateway proposes the
+  three separately, so a head never rests in Prepared and there is no
+  partial terminal to resume: the terminal is prepared, released and
+  published by that one entry or not at all.
 - **Route-session cleanup once per drive:** a wave ends by retiring and
   releasing its route session, and its released route-pin row stays the
   cleanup witness until the next wave replaces it. The next wave of the same
@@ -245,7 +247,7 @@ takeover predicate; the Recover's apply decides on the replicated clock). The
 observation map is bounded by the page and is not authority; losing it
 delays one pass.
 
-- **Sealed or Prepared:** `DurableRequestService.Replay`, the recovery a
+- **Sealed:** `DurableRequestService.Replay`, the recovery a
   client retry runs. Every step is a revision CAS that resumes, so the driver
   racing a live client or another driver converges on the one terminal the
   sealed program dictates. The driver never acknowledges a request. The pin
@@ -334,8 +336,8 @@ reclaimed, by a background or a capacity-demanded pass, until about a
 million other commands have applied there; and a live, slow upload of a large
 plan on a very busy ledger group can be expired before it seals (safe:
 nothing was executed, and its client gets `ErrDurableRequestExpired`).
-A capacity refusal therefore frees capacity only through abandoned Sealed or
-Prepared requests and Planning requests whose lease has already passed.
+A capacity refusal therefore frees capacity only through abandoned Sealed
+requests and Planning requests whose lease has already passed.
 Metrics are listed under
 [observability](../operations/observability.md#transaction-recovery).
 

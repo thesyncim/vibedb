@@ -378,24 +378,10 @@ func (runner *DurableRequestDistributedRunner) completeTerminalAttempt(
 	authority DurableRequestTerminalAuthority,
 	state durableDistributedState,
 ) (DurableRequestTerminalResult, error) {
-	// Terminal recovery owns an immutable prepared ACK and, when present, an
-	// committed release certificate. Read that cut before any lease takeover.
+	// The terminal is one ledger entry that releases the pin, so it needs a
+	// live lease; nothing of it is durable before that entry applies.
 	if runner.pins != nil {
-		reader, ok := runner.ledger.(durableRequestTerminalCutReader)
-		if !ok {
-			return DurableRequestTerminalResult{}, ErrDurableRequestUnresolved
-		}
-		cut, err := reader.ReadTerminalCut(ctx, execution.Home, execution.Key.RequestKey)
-		if err != nil {
-			return DurableRequestTerminalResult{}, err
-		}
-		execution.terminalCut = nil
-		if cut.Head.Phase == requestledger.PhasePrepared {
-			if err = validateDurableRequestPreparedCut(execution, cut); err != nil {
-				return DurableRequestTerminalResult{}, err
-			}
-			execution.terminalCut = &cut
-		}
+		var err error
 		execution, err = runner.refreshExecutionPin(ctx, execution)
 		if err != nil {
 			return DurableRequestTerminalResult{}, err
@@ -1045,9 +1031,6 @@ func (progress *durableDistributedProgress) command(
 		return false, nil
 	}
 	if ordinal != progress.next {
-		return false, ErrDurableRequestConflict
-	}
-	if progress.execution.terminalCut != nil {
 		return false, ErrDurableRequestConflict
 	}
 	var err error

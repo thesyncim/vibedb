@@ -176,26 +176,6 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
 			errors.Join(err, pinErr, ErrDurableRequestConflict)
 	}
-	if execution.terminalCut != nil {
-		if err = validateDurableRequestPreparedCut(execution, *execution.terminalCut); err != nil {
-			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
-		}
-		if execution.terminalCut.SchemaPin.Revision != 0 {
-			if renewOnly {
-				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
-			}
-			if _, err := durableRequestTerminalReleaseCommand(execution, *execution.terminalCut); err != nil {
-				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
-			}
-			proof, err := executionpin.OpenCompletion(execution.terminalCut.SchemaPin.Completion)
-			if err != nil {
-				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
-			}
-			// The same ledger commit owns the released pin and this proof.
-			// Recovery needs no gateway session or fresh side-effect authority.
-			return route, proof.Acquire, proof.Lease, nil
-		}
-	}
 	if !renewOnly {
 		// A request this gateway acquired through its ledger Create has no
 		// pin session: its live lease is used as read, with no session to

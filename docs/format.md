@@ -140,7 +140,8 @@ builds fail closed.
   manifest and authority digests, target count, contract digest, and
   ledger-home group. The pin command is 493 bytes and the pin record 649.
   The request ledger's open-request index (prefix `0x46`) holds one row per
-  head that is not yet Terminal (Planning, Expired, Sealed or Prepared): a
+  head that is not yet Terminal (Planning, Expired or Sealed; a head passes
+  through Prepared only inside the one PrepareReleaseComplete entry): a
   122-byte key (prefix, 32-byte
   ledger home, 89-byte canonical request key) and a 1-byte constant value. It
   is written in the Create batch and deleted in the Complete or

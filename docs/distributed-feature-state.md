@@ -413,8 +413,8 @@ A closed hidden-state reader provides exact coordinator and participant lookup, 
 access, and bounded resumable active-coordinator scans without a participant-count contract. A
 separate bounded resumable scan pages a ledger-home group's active execution pins; each pin
 binding carries its request's full canonical key. A third pages a ledger group's request heads
-that are not yet Terminal (Planning, Expired, Sealed, Prepared) from an index written by Create
-and deleted by Complete or RetireExpiredPlanning in the same apply batch as the head. Each entry
+that are not yet Terminal (Planning, Expired, Sealed) from an index written by Create and
+deleted by Complete or RetireExpiredPlanning in the same apply batch as the head. Each entry
 also carries the request's execution-pin binding digest. RetireExpiredPlanning settles a cleaned
 Expired head as not executed: in one apply it deletes the head and its index row, installs the
 request's ACK tombstone already collected with a not-executed witness, and releases its

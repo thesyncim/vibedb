@@ -540,7 +540,7 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 			next[entry.Key] = observation
 			continue
 		}
-		if entry.Phase == requestledger.PhaseSealed || entry.Phase == requestledger.PhasePrepared {
+		if entry.Phase == requestledger.PhaseSealed {
 			observation.pin = recovery.observePin(ctx, ledgerRange, entry)
 		}
 		next[entry.Key] = observation
@@ -716,7 +716,7 @@ func (recovery *DurableRequestRecovery) attempt(
 		after, settleErr := recovery.options.Requests.SettleUnplanned(attemptCtx, key, entry.Revision)
 		cancel()
 		class = classifyDurableRequestUnplannedAttempt(observation, after, settleErr)
-	case requestledger.PhaseSealed, requestledger.PhasePrepared:
+	case requestledger.PhaseSealed:
 		if !observation.pin.known || !observation.pin.recoverable {
 			return 0
 		}
