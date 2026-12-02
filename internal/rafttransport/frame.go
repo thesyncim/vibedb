@@ -60,8 +60,8 @@ var frameMagic = [4]byte{'V', 'D', 'R', 'F'}
 
 // Inbound owns Message and detaches it from the caller's frame buffer. Exactly
 // one of Message, Authority and a nonzero Ping is set. Node is always the
-// authenticated sending node. Quiescence is present only beside an
-// empty-context heartbeat or heartbeat response. A ping has no Group and no
+// authenticated sending node. Quiescence is a value, present (nonzero) only
+// beside an// empty-context heartbeat or heartbeat response. A ping has no Group and no
 // From: it proves only that Node's process and transport are alive, and Ping
 // is that process's boot incarnation.
 type Inbound struct {
@@ -70,7 +70,7 @@ type Inbound struct {
 	Node       NodeID
 	Message    *pb.Message
 	Authority  *raftauthority.Message
-	Quiescence *raftmember.QuiescenceMarker
+	Quiescence raftmember.QuiescenceMarker
 	Ping       uint64
 }
 
@@ -480,9 +480,7 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	}
 	inbound := Inbound{Group: header.group, From: header.from, Node: authenticated.Node, Message: message}
 	if header.flags == frameFlagQuiescence {
-		quiescence := new(raftmember.QuiescenceMarker)
-		*quiescence = marker
-		inbound.Quiescence = quiescence
+		inbound.Quiescence = marker
 	}
 	return inbound, nil
 }

@@ -50,12 +50,12 @@ func TestQuiescenceMarkerFrameRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if inbound.Quiescence == nil || *inbound.Quiescence != test.marker || inbound.Message.GetType() != test.message.GetType() ||
+			if inbound.Quiescence != test.marker || inbound.Message.GetType() != test.message.GetType() ||
 				inbound.Node != sender.LocalNode() {
 				t.Fatalf("inbound = %+v, want marker %+v", inbound, test.marker)
 			}
 			plainInbound, err := receiver.DecodeInbound(identity, plain)
-			if err != nil || plainInbound.Quiescence != nil {
+			if err != nil || plainInbound.Quiescence.Present() {
 				t.Fatalf("plain frame decoded marker %+v err=%v", plainInbound.Quiescence, err)
 			}
 		})
@@ -185,6 +185,25 @@ func TestQuiescenceAndPingFramesAllocateNothing(t *testing.T) {
 		}
 	}); got != 0 {
 		t.Fatalf("marked heartbeat encode allocations = %v, want 0", got)
+	}
+	// Decoding a heartbeat allocates the detached protobuf message the Host
+	// takes ownership of; the marker beside it must add nothing to that.
+	marked, _, err := sender.EncodeOutbound(nil, outbound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := frameTestEncode(t, sender, group, outbound.Message)
+	decodeAllocs := func(frame []byte) float64 {
+		return testing.AllocsPerRun(1000, func() {
+			var err error
+			allocationInboundSink, err = receiver.DecodeInbound(identity, frame)
+			if err != nil {
+				panic(err)
+			}
+		})
+	}
+	if markedAllocs, plainAllocs := decodeAllocs(marked), decodeAllocs(plain); markedAllocs != plainAllocs {
+		t.Fatalf("marked heartbeat decode allocations = %v, plain = %v; the marker must add 0", markedAllocs, plainAllocs)
 	}
 	ping, err := AppendPing(nil, 9)
 	if err != nil {

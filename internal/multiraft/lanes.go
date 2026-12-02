@@ -316,7 +316,7 @@ func (lane *ExecutionLane) AdoptMessage(key raftmember.GroupKey, message *pb.Mes
 }
 
 func (lane *ExecutionLane) AdoptMarkedMessage(
-	key raftmember.GroupKey, message *pb.Message, marker *raftmember.QuiescenceMarker,
+	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
 ) error {
 	if err := lane.accepts(key); err != nil {
 		return err
@@ -1109,7 +1109,7 @@ func (set *ExecutionLanes) AdoptMessage(key raftmember.GroupKey, message *pb.Mes
 }
 
 func (set *ExecutionLanes) AdoptMarkedMessage(
-	key raftmember.GroupKey, message *pb.Message, marker *raftmember.QuiescenceMarker,
+	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
 ) error {
 	return set.withGroup(key, func(host *Host) error { return host.AdoptMarkedMessage(key, message, marker) })
 }

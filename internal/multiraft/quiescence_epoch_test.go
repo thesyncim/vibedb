@@ -61,8 +61,7 @@ func TestThreeRealHostsStaleEchoCannotCompleteNewOffer(t *testing.T) {
 		// follower 2's plain responses to this round's heartbeats.
 		if leader.agreement.offer.Present() {
 			echo := proto.Clone(staleEcho).(*pb.Message)
-			marker := staleMarker
-			if err := h.hosts[0].AdoptMarkedMessage(h.group, echo, &marker); err != nil {
+			if err := h.hosts[0].AdoptMarkedMessage(h.group, echo, staleMarker); err != nil {
 				t.Fatal(err)
 			}
 			replays++

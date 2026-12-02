@@ -988,16 +988,17 @@ func (host *Host) EnqueueMessage(key raftmember.GroupKey, message *pb.Message) e
 // Host ingress owner. The caller must not retain or mutate message after a
 // successful call.
 func (host *Host) AdoptMessage(key raftmember.GroupKey, message *pb.Message) error {
-	return host.AdoptMarkedMessage(key, message, nil)
+	return host.AdoptMarkedMessage(key, message, raftmember.QuiescenceMarker{})
 }
 
 // AdoptMarkedMessage is AdoptMessage for a message the transport delivered
-// with a quiescence marker beside it. A present marker must be valid and may
-// accompany only an empty-context heartbeat or heartbeat response.
+// with a quiescence marker beside it; the zero marker means none. A present
+// marker must be valid and may accompany only an empty-context heartbeat or
+// heartbeat response.
 func (host *Host) AdoptMarkedMessage(
 	key raftmember.GroupKey,
 	message *pb.Message,
-	quiescence *raftmember.QuiescenceMarker,
+	marker raftmember.QuiescenceMarker,
 ) error {
 	group, err := host.lookup(key)
 	if err != nil {
@@ -1007,11 +1008,7 @@ func (host *Host) AdoptMarkedMessage(
 	if err != nil {
 		return err
 	}
-	var marker raftmember.QuiescenceMarker
-	if quiescence != nil {
-		marker = *quiescence
-	}
-	if quiescence != nil && (!marker.Valid() || !raftmember.CarriesQuiescence(message)) {
+	if marker.Present() && (!marker.Valid() || !raftmember.CarriesQuiescence(message)) {
 		return errors.New("multiraft: quiescence marker on a message that cannot carry one")
 	}
 	if err := host.admitInput(group, int64(size)); err != nil {

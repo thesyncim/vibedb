@@ -244,7 +244,7 @@ func TestThreeRealHostsReagreementNeedsFreshEchoUnderCurrentIncarnation(t *testi
 		Type: pb.MsgHeartbeatResp.Enum(), From: hostUint64Ptr(h.voters[1]),
 		To: hostUint64Ptr(h.voters[0]), Term: &term,
 	}
-	if err := h.hosts[0].AdoptMarkedMessage(h.group, staleEcho, &old); err != nil {
+	if err := h.hosts[0].AdoptMarkedMessage(h.group, staleEcho, old); err != nil {
 		t.Fatal(err)
 	}
 	for _, voter := range leader.agreement.acked {

@@ -1139,7 +1139,7 @@ func (owner *Owner) notLeader(group raftmember.GroupKey, status raftmember.Runti
 // markedMessageHost adopts an ordinary message with the quiescence marker the
 // transport delivered beside it.
 type markedMessageHost interface {
-	AdoptMarkedMessage(raftmember.GroupKey, *pb.Message, *raftmember.QuiescenceMarker) error
+	AdoptMarkedMessage(raftmember.GroupKey, *pb.Message, raftmember.QuiescenceMarker) error
 }
 
 // quiescentWakeHost wakes the quiesced groups a node-scoped liveness event
@@ -2597,7 +2597,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			// peer heartbeats keep quiescence permanently busy.
 			reply.err = nil
 		} else if request.inbound.Message != nil {
-			if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence != nil {
+			if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence.Present() {
 				reply.err = marked.AdoptMarkedMessage(request.group, request.inbound.Message, request.inbound.Quiescence)
 			} else {
 				reply.err = owner.host.AdoptMessage(request.group, request.inbound.Message)

@@ -428,7 +428,7 @@ func (h *realQuiescenceHarness) drainAll() (steps int, outbounds int) {
 					continue
 				}
 				if outbound.Message != nil {
-					if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, outbound.Quiescence); err != nil {
+					if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, markerValue(outbound.Quiescence)); err != nil {
 						h.t.Fatalf("deliver %d->%d: %v", i, dst, err)
 					}
 				}
@@ -588,7 +588,7 @@ func TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately(t *testing.T) {
 				}
 				dst := h.memberIndex[outbound.To]
 				if outbound.Message != nil {
-					if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, outbound.Quiescence); err != nil {
+					if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, markerValue(outbound.Quiescence)); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -980,7 +980,7 @@ func TestThreeRealHostsAsymmetricClockSkewConvergesWithoutPreVoteChurn(t *testin
 									preVotes++
 								}
 								dst := h.memberIndex[outbound.To]
-								if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, outbound.Quiescence); err != nil {
+								if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, markerValue(outbound.Quiescence)); err != nil {
 									t.Fatalf("deliver %d->%d: %v", i, dst, err)
 								}
 							}
@@ -1211,3 +1211,12 @@ func BenchmarkExecutionLanesTickFanout1024IdleGroups(b *testing.B) {
 }
 
 var _ = rafttransport.NodeID{}
+
+// markerValue relays an outbound marker as the transport delivers it: the
+// zero marker when none rides beside the message.
+func markerValue(marker *raftmember.QuiescenceMarker) raftmember.QuiescenceMarker {
+	if marker == nil {
+		return raftmember.QuiescenceMarker{}
+	}
+	return *marker
+}
