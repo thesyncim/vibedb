@@ -361,6 +361,20 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		return DurableSQLRequestResult{}, contextErr
 	}
 	request := DurableRequest{Key: key, Program: program}
+	// Execution memory is reserved before Create, so overload that outlasts
+	// the deadline refuses the request before admission instead of leaving
+	// an admitted request unknown.
+	grant, grantErr := acquireDurableRequestStreamBytes(opctx, durableRequestProgramDemand(program))
+	if grantErr != nil {
+		return DurableSQLRequestResult{}, fmt.Errorf("gateway: durable SQL admission: %w",
+			errors.Join(grantErr, ErrDurableSQLNotAdmitted))
+	}
+	reserved := true
+	defer func() {
+		if reserved {
+			grant.Release()
+		}
+	}()
 	admitted = true // Even an unsuccessful Begin can have an unknown outcome.
 	begin, err := executor.requests.Begin(opctx, request)
 	if errors.Is(err, ErrDurableRequestCapacity) {
@@ -379,8 +393,11 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		if begin.Created {
 			executor.observeMutationPressure(lease.snapshot, targets)
 		}
-		outcome, err = executor.requests.ExecuteBegun(opctx, request, begin)
+		outcome, err = executor.requests.executeBegun(opctx, request, begin, true)
 	} else {
+		// Replay reserves its own execution memory.
+		grant.Release()
+		reserved = false
 		var found bool
 		outcome, found, err = executor.requests.Replay(opctx, key)
 		if err == nil && !found {

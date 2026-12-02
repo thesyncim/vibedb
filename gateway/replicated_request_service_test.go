@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -159,6 +161,97 @@ func TestDurableRequestServiceResumesOnlyProvenExactRetryProgress(t *testing.T) 
 				}
 			} else if !errors.Is(err, ErrDurableRequestUnresolved) || pins.calls != 1 {
 				t.Fatalf("unproven retry progress accepted: calls=%d err=%v", pins.calls, err)
+			}
+		})
+	}
+}
+
+// Replay reserves the execution memory the sealed head declares before it
+// drives: with the budget exhausted it is refused with 53200 before any pin
+// or participant work, and with memory free it drives and releases it.
+func TestDurableRequestServiceReplayReservesExecutionMemory(t *testing.T) {
+	targets := durableFaultTargets(t)
+	request := durableFaultRequest(t, targets)
+	ledger := new(typedServiceLedger)
+	pins := new(typedServicePinStop)
+	service, err := newDurableRequestService(durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.Execute(t.Context(), request); !errors.Is(err, errTypedServicePin) || pins.called != 1 {
+		t.Fatalf("execute pins=%d err=%v", pins.called, err)
+	}
+	if ledger.head.MaxActivePayloadBytes == 0 {
+		t.Fatal("sealed head declares no active payload")
+	}
+
+	restore := takeDurableRequestStreamBudget(t, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	_, found, err := service.Replay(ctx, request.Key)
+	cancel()
+	restore()
+	if !found || !errors.Is(err, ErrDurableRequestBudget) || pins.called != 1 {
+		t.Fatalf("replay without memory found=%v pins=%d err=%v", found, pins.called, err)
+	}
+
+	if _, found, err = service.Replay(t.Context(), request.Key); !found || !errors.Is(err, errTypedServicePin) || pins.called != 2 {
+		t.Fatalf("replay found=%v pins=%d err=%v", found, pins.called, err)
+	}
+	durableRequestStreams.mu.Lock()
+	free := durableRequestStreams.free
+	durableRequestStreams.mu.Unlock()
+	if free != durableRequestStreamBudgetBytes {
+		t.Fatalf("replay kept %d bytes of execution memory", durableRequestStreamBudgetBytes-free)
+	}
+}
+
+// typedServiceLeaderlessPins finds no leader for its first leaderless calls.
+type typedServiceLeaderlessPins struct {
+	calls, leaderless int
+}
+
+func (pins *typedServiceLeaderlessPins) AcquireOrRecover(_ context.Context, _ DurableRequestTypedExecutionContext) (ReplicatedRoute, executionpin.AcquireCertificate, executionpin.LeaseCertificate, error) {
+	pins.calls++
+	err := errTypedServicePin
+	if pins.calls <= pins.leaderless {
+		err = errors.Join(ErrReplicatedLeader, errReplicatedLeaderUnobserved)
+	}
+	return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
+}
+
+// A drive that finds no leader resumes from a fresh head read until the
+// caller's deadline, instead of returning the leaderless gap as its outcome.
+// A call without a deadline reports it at once, and one whose deadline ends
+// while no leader answers is unresolved.
+func TestDurableRequestServiceWaitsOutALeaderlessGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deadline   time.Duration
+		leaderless int
+		calls      int
+		want       error
+	}{
+		{name: "resumes", deadline: 10 * time.Second, leaderless: 3, calls: 4, want: errTypedServicePin},
+		{name: "no-deadline", leaderless: 3, calls: 1, want: ErrReplicatedLeader},
+		{name: "deadline", deadline: 50 * time.Millisecond, leaderless: math.MaxInt, want: ErrDurableRequestUnresolved},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targets := durableFaultTargets(t)
+			request := durableFaultRequest(t, targets)
+			pins := &typedServiceLeaderlessPins{leaderless: tc.leaderless}
+			service, err := newDurableRequestService(durableFaultTopology(t, targets), new(typedServiceLedger), typedServiceRunnerStop{}, pins)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.WithoutCancel(t.Context())
+			if tc.deadline != 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			_, err = service.Execute(ctx, request)
+			if !errors.Is(err, tc.want) || tc.calls != 0 && pins.calls != tc.calls {
+				t.Fatalf("calls=%d err=%v", pins.calls, err)
 			}
 		})
 	}

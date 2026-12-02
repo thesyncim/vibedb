@@ -21,17 +21,15 @@ const (
 	durableRequestStreamBudgetBytes = 256 << 20
 )
 
-var durableRequestStreamSlots = make(
-	chan struct{}, durableRequestStreamBudgetBytes/durableRequestStreamSlotBytes,
-)
-
-func acquireDurableRequestStream(ctx context.Context) (func(), error) {
-	select {
-	case durableRequestStreamSlots <- struct{}{}:
-		return func() { <-durableRequestStreamSlots }, nil
-	case <-ctx.Done():
-		return nil, errors.Join(ctx.Err(), ErrDurableRequestUnavailable)
+// acquireDurableRequestStream reserves need bytes of execution memory: a
+// request's own demand when its program is known, the worst case when it is
+// not known before its ledger rows are read.
+func acquireDurableRequestStream(ctx context.Context, need int64) (durableRequestStreamGrant, error) {
+	grant, err := acquireDurableRequestStreamBytes(ctx, need)
+	if err != nil {
+		return durableRequestStreamGrant{}, errors.Join(err, ErrDurableRequestUnavailable)
 	}
+	return grant, nil
 }
 
 func matchesDurableRequestProgramKey(
@@ -64,11 +62,11 @@ func (executor *DurableRequestExecutor) Execute(
 	if !matchesDurableRequestProgramKey(key, program) {
 		return DurableRequestOutcome{}, ErrDurableRequestConflict
 	}
-	releaseStream, acquireErr := acquireDurableRequestStream(ctx)
+	grant, acquireErr := acquireDurableRequestStream(ctx, durableRequestProgramDemand(program))
 	if acquireErr != nil {
 		return DurableRequestOutcome{}, acquireErr
 	}
-	defer releaseStream()
+	defer grant.Release()
 	measurement, measureErr := measureDurableRequestPlan(key, program)
 	if measureErr != nil {
 		return DurableRequestOutcome{}, measureErr
@@ -104,11 +102,11 @@ func (executor *DurableRequestExecutor) Replay(
 	if !validDurableRequestLedgerKey(key) {
 		return outcome, false, ErrDurableRequest
 	}
-	releaseStream, acquireErr := acquireDurableRequestStream(ctx)
+	grant, acquireErr := acquireDurableRequestStream(ctx, int64(durableRequestStreamSlotBytes))
 	if acquireErr != nil {
 		return outcome, false, acquireErr
 	}
-	defer releaseStream()
+	defer grant.Release()
 	home, _, entry, err := executor.lookupRefreshable(ctx, key)
 	if err != nil {
 		return outcome, false, err
@@ -404,10 +402,10 @@ func (executor *DurableRequestExecutor) drive(
 		return DurableRequestOutcome{}, ErrDurableRequestUnresolved
 	}
 	for {
-		release := func() {}
+		var grant durableRequestStreamGrant
 		if !streamSlotHeld {
 			var acquireErr error
-			release, acquireErr = acquireDurableRequestStream(ctx)
+			grant, acquireErr = acquireDurableRequestStream(ctx, int64(durableRequestStreamSlotBytes))
 			if acquireErr != nil {
 				return DurableRequestOutcome{}, acquireErr
 			}
@@ -417,13 +415,13 @@ func (executor *DurableRequestExecutor) drive(
 		})
 		reader, openErr := openDurableRequestRecipeStream(key, entry.Plan, source)
 		if openErr != nil {
-			release()
+			grant.Release()
 			return DurableRequestOutcome{}, openErr
 		}
 		if reader.RequestID != replication.ID128(key.RequestKey.Request) ||
 			reader.RequestDigest != key.Digest || reader.KeyDigest != recipeKeyDigest(key) ||
 			requestledger.Digest(sha256.Sum256(reader.Tenant)) != key.RequestKey.TenantDigest {
-			release()
+			grant.Release()
 			return DurableRequestOutcome{}, ErrDurableRequestConflict
 		}
 		replay := DurableRequestRecipe{
@@ -448,7 +446,7 @@ func (executor *DurableRequestExecutor) drive(
 		terminal, runErr := executor.runner.Run(ctx, replay, journal)
 		streamErr := reader.Err()
 		streamComplete := reader.Complete()
-		release()
+		grant.Release()
 		home = journal.home
 		if streamErr != nil {
 			return DurableRequestOutcome{}, streamErr

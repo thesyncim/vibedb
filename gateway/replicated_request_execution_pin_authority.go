@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -161,7 +162,17 @@ func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 		return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, authErr
 	}
 
-	for attempt := 0; attempt < 4; attempt++ {
+	// A Recover CAS lost to another controller's transition is retried from a
+	// fresh read until the request's deadline: with a one-position lease the
+	// pin is recoverable again at the next apply, so contention converges
+	// without a fixed attempt count deciding the outcome.
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			if err := durableRequestPinRetryWait(authorizedCtx, attempt); err != nil {
+				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
+					errors.Join(err, ErrDurableRequestUnresolved)
+			}
+		}
 		// A live ReadIndex observation proves the pin, not completion of this
 		// session's exact pending command. Settle the journal before deriving
 		// authority for more work.
@@ -234,7 +245,33 @@ func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, proposeErr
 		}
 	}
-	return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, ErrDurableRequestUnresolved
+}
+
+// durableRequestPinRetryWaitCap bounds the pause between Recover rounds.
+const durableRequestPinRetryWaitCap = 64 * time.Millisecond
+
+// durableRequestPinRetryWait pauses before Recover round attempt: none after
+// the first lost round, then doubling from 1ms to the cap, with the request's
+// context as the only bound.
+func durableRequestPinRetryWait(ctx context.Context, attempt int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if attempt < 2 {
+		return nil
+	}
+	wait := durableRequestPinRetryWaitCap
+	if shift := attempt - 2; shift < 6 {
+		wait = time.Millisecond << shift
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func durableRequestPinControllerMatches(lease executionpin.LeaseCertificate, principal serviceauthz.Authority) bool {
