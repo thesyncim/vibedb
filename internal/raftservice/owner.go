@@ -981,6 +981,9 @@ type Owner struct {
 	// scannedLed is owner-goroutine state: the Host's quiescence entry count
 	// at the last scan for each lapsed node.
 	scannedLed map[rafttransport.NodeID]uint64
+	// uncountedEntries stands in for a Host that does not count quiescence
+	// entries: it changes on every read.
+	uncountedEntries atomic.Uint64
 
 	mu                   sync.Mutex
 	publishMu            sync.RWMutex
@@ -5591,13 +5594,24 @@ func (owner *Owner) notifyNodeWake(node rafttransport.NodeID, kind nodeWakeKind)
 	}
 }
 
+// quiescenceEntries reports how many times any group on this owner's Host
+// entered quiescence. Without a counting Host it returns a value that differs
+// on every call, so liveness keeps re-reporting a standing lapse.
+func (owner *Owner) quiescenceEntries() uint64 {
+	if counter, ok := owner.host.(quiescenceEntriesHost); ok {
+		return counter.QuiescenceEntries()
+	}
+	return owner.uncountedEntries.Add(1)
+}
+
 // applyNodeWakes runs on the owner goroutine and wakes the quiesced groups
 // the pending node events select.
 //
-// A lapse is reported on every pulse while the peer stays silent. After one
-// scan woke every group that peer leads, no group it leads can be quiesced
-// again without a new entry into quiescence, so the repeat is skipped until
-// the Host's entry count moves: no per-pulse scan of every group.
+// Liveness reports a standing lapse again only after the Host's entry count
+// moved (peerLiveness.check). A lapse reported again with the count unchanged
+// since this owner's last scan for that node, as on a renewed lapse edge, is
+// skipped too: after one scan woke every group that peer leads, none of them
+// can be quiesced again without a new entry into quiescence.
 func (owner *Owner) applyNodeWakes() {
 	led, member, resolver := owner.nodeWakes.take()
 	entries, counted := uint64(0), false

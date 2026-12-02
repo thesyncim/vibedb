@@ -43,9 +43,13 @@ const (
 
 // nodeWakeSink receives node-scoped wakes. Delivery is level-triggered: the
 // sink records the node in a pending set that its owner drains, so a burst of
-// events can coalesce but never be lost.
+// events can coalesce but never be lost. quiescenceEntries reports how many
+// times any group on the sink entered quiescence; it only grows. A sink that
+// cannot count returns a value that differs on every call, which makes every
+// pulse re-report a standing lapse to it.
 type nodeWakeSink interface {
 	notifyNodeWake(node rafttransport.NodeID, kind nodeWakeKind)
+	quiescenceEntries() uint64
 }
 
 // memberNodeResolver maps a group member to the node that hosts it.
@@ -55,11 +59,17 @@ type memberNodeResolver interface {
 
 // peerSeen is one peer's liveness. heard is the coarse pulse time of the last
 // frame received from the peer (zero means never, or disconnected since);
-// boot is the last boot incarnation its pings carried. Both are atomics so the
-// receive path takes no lock and reads no clock.
+// boot is the last boot incarnation its hello or pings carried. Both are
+// atomics so the receive path takes no lock and reads no clock.
+//
+// lapsed and reported belong to check, the single pulse caller: whether the
+// peer was lapsed at the previous check, and each sink's quiescence entry
+// count when the lapse was last reported to it.
 type peerSeen struct {
-	heard atomic.Int64
-	boot  atomic.Uint64
+	heard    atomic.Int64
+	boot     atomic.Uint64
+	lapsed   bool
+	reported []uint64
 }
 
 // peerLiveness is one node's view of its peers' liveness. Every inbound frame
@@ -110,7 +120,7 @@ func newPeerLiveness(
 	initial := make(map[rafttransport.NodeID]*peerSeen, len(peers))
 	for _, node := range peers {
 		if node != local {
-			initial[node] = &peerSeen{}
+			initial[node] = liveness.newPeerSeen()
 		}
 	}
 	liveness.peers.Store(&initial)
@@ -131,10 +141,35 @@ func (liveness *peerLiveness) seen(node rafttransport.NodeID) *peerSeen {
 	for key, value := range current {
 		next[key] = value
 	}
-	peer := &peerSeen{}
+	peer := liveness.newPeerSeen()
 	next[node] = peer
 	liveness.peers.Store(&next)
 	return peer
+}
+
+func (liveness *peerLiveness) newPeerSeen() *peerSeen {
+	return &peerSeen{reported: make([]uint64, len(liveness.sinks))}
+}
+
+// forget drops a peer the registry retired. A retired node never sends again,
+// so keeping it would report it as lapsed forever.
+func (liveness *peerLiveness) forget(node rafttransport.NodeID) {
+	if liveness == nil {
+		return
+	}
+	liveness.addMu.Lock()
+	defer liveness.addMu.Unlock()
+	current := *liveness.peers.Load()
+	if _, ok := current[node]; !ok {
+		return
+	}
+	next := make(map[rafttransport.NodeID]*peerSeen, len(current))
+	for key, value := range current {
+		if key != node {
+			next[key] = value
+		}
+	}
+	liveness.peers.Store(&next)
 }
 
 // observe records one authenticated frame from node at the current coarse
@@ -173,11 +208,14 @@ func (liveness *peerLiveness) pulse(now time.Time) int64 {
 }
 
 // check runs once per pulse. It lapses every peer not heard from for longer
-// than the lapse bound and wakes the groups each one leads. The wake is
-// level-triggered: it is reported on every check while the peer stays lapsed,
-// so a group that agreed to quiesce under that leader after an earlier wake (a
-// heartbeat stepped late) is woken again. The next frame from the peer clears
-// the lapse.
+// than the lapse bound and wakes the groups each one leads. A lapse is
+// reported to every sink on its edge, and again to a sink only once that
+// sink's quiescence entry count has moved since it was last told: after one
+// scan woke every group the peer leads there, no such group can be quiesced
+// again without a new entry. So a standing lapse costs a counter load per
+// sink and pulse, and a group that agreed to quiesce under the lapsed leader
+// after the earlier wake (a heartbeat stepped late) is still woken. The next
+// frame from the peer clears the lapse.
 func (liveness *peerLiveness) check(now time.Time) {
 	if liveness == nil {
 		return
@@ -185,9 +223,19 @@ func (liveness *peerLiveness) check(now time.Time) {
 	at := liveness.pulse(now)
 	for node, peer := range *liveness.peers.Load() {
 		heard := peer.heard.Load()
-		if heard == 0 || at-heard > int64(liveness.lapse) {
-			liveness.notify(node, nodeWakeLed)
+		if heard != 0 && at-heard <= int64(liveness.lapse) {
+			peer.lapsed = false
+			continue
 		}
+		for index, sink := range liveness.sinks {
+			entries := sink.quiescenceEntries()
+			if peer.lapsed && peer.reported[index] == entries {
+				continue
+			}
+			peer.reported[index] = entries
+			sink.notifyNodeWake(node, nodeWakeLed)
+		}
+		peer.lapsed = true
 	}
 }
 

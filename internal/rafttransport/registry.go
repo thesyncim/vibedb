@@ -316,6 +316,20 @@ type StaticRegistry struct {
 	_                 [64]byte
 	dynamicMu         sync.Mutex
 	dynamic           atomic.Pointer[dynamicEnrollment]
+	// retiredHooks run, under dynamicMu, after a physical peer is retired.
+	retiredHooks []func(NodeID)
+}
+
+// OnPeerRetired registers hook to run once each time a physical peer is
+// retired, after the retirement is published. hook must not block and must
+// not call back into the registry.
+func (registry *StaticRegistry) OnPeerRetired(hook func(NodeID)) {
+	if registry == nil || hook == nil {
+		return
+	}
+	registry.dynamicMu.Lock()
+	defer registry.dynamicMu.Unlock()
+	registry.retiredHooks = append(registry.retiredHooks, hook)
 }
 
 // registryReadSnapshot is a pre-merged, immutable copy-on-write read view of
@@ -2644,6 +2658,9 @@ func (registry *StaticRegistry) RetirePhysicalPeer(
 		}
 	}
 	registry.publishDynamic(next)
+	for _, hook := range registry.retiredHooks {
+		hook(proof.NodeID)
+	}
 	return nil
 }
 

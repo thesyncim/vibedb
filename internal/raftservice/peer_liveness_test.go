@@ -3,6 +3,7 @@ package raftservice
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,7 +22,11 @@ type recordedNodeWake struct {
 type recordingNodeWakeSink struct {
 	mu     sync.Mutex
 	events []recordedNodeWake
+	// entries stands in for the sink Host's quiescence entry count.
+	entries atomic.Uint64
 }
+
+func (sink *recordingNodeWakeSink) quiescenceEntries() uint64 { return sink.entries.Load() }
 
 func (sink *recordingNodeWakeSink) notifyNodeWake(node rafttransport.NodeID, kind nodeWakeKind) {
 	sink.mu.Lock()
@@ -90,13 +95,12 @@ func TestPeerLivenessLapseBoundary(t *testing.T) {
 	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{b, nodeWakeLed}) {
 		t.Fatalf("check just past b's bound = %+v, want exactly b's led groups", events)
 	}
-	// A lapse is level-triggered: it is reported on every check while the
-	// peer stays silent.
+	// b's standing lapse is not reported again while the sink's quiescence
+	// entry count stays put; a and never, newly silent past their bounds, are.
 	liveness.check(t0.Add(lapse + lapse/2 + time.Nanosecond))
-	if events := sink.take(); len(events) != 3 || !containsWake(events, recordedNodeWake{a, nodeWakeLed}) ||
-		!containsWake(events, recordedNodeWake{b, nodeWakeLed}) ||
+	if events := sink.take(); len(events) != 2 || !containsWake(events, recordedNodeWake{a, nodeWakeLed}) ||
 		!containsWake(events, recordedNodeWake{never, nodeWakeLed}) {
-		t.Fatalf("later check = %+v, want b again and a and never, now silent past their bounds", events)
+		t.Fatalf("later check = %+v, want a and never, now silent past their bounds", events)
 	}
 	// Hearing from every peer clears their lapses.
 	liveness.observe(a, 7)

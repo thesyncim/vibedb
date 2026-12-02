@@ -121,9 +121,11 @@ idle leader is never deposed by a follower whose election timer kept running.
     pulse: a received frame is stamped with that pulse's reading by an atomic
     store, and the sender judges idleness from its written-frame counter, so
     neither path reads a clock or takes a lock per frame and the lapse is exact
-    to one pulse. While a peer stays lapsed the wake repeats every pulse, but a
-    lane rescans its groups only after some group entered quiescence since its
-    last scan.
+    to one pulse. A lapse is reported to each lane on its edge, and again to a
+    lane only after some group there entered quiescence since it was last
+    told, so a group that quiesced under the lapsed leader after the first
+    wake is still woken, while a standing lapse costs one counter read per
+    lane and pulse. A peer the registry retires is dropped from liveness.
   - A changed boot incarnation wakes every group with a voter or learner on that
     node. The leader then heartbeats the restarted member and the group
     re-agrees.

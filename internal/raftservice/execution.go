@@ -387,6 +387,12 @@ func (owners *ExecutionOwners) WakeGroup(ctx context.Context, group raftmember.G
 	return owner.WakeGroup(ctx, group)
 }
 
+// peerRetirementSource reports physical peer retirements; node liveness drops
+// a retired peer instead of reporting it lapsed forever.
+type peerRetirementSource interface {
+	OnPeerRetired(func(rafttransport.NodeID))
+}
+
 // livenessPinger queues node-pair pings to peers whose streams are idle.
 type livenessPinger interface {
 	PingIdlePeers(now time.Time, bootIncarnation uint64, idle time.Duration) int
@@ -410,6 +416,9 @@ func (owners *ExecutionOwners) installLiveness(
 		sinks = append(sinks, owner)
 	}
 	owners.liveness = newPeerLiveness(local, tickInterval, peers, sinks)
+	if source, ok := resolver.(peerRetirementSource); ok {
+		source.OnPeerRetired(owners.liveness.forget)
+	}
 	owners.pinger = pinger
 	owners.boot = owners.lanes.BootIncarnation()
 	if owners.now == nil {
