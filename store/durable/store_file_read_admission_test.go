@@ -3,8 +3,99 @@ package durable
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 )
+
+// TestAppendRawAdmittedSizesEveryInlineStreamKind writes corpora whose
+// compact stripes select each value stream codec (dictionary, front-coded,
+// FOR, delta, date, prefix integer, rank-affine, alphabet, mixed shapes) and
+// checks that every admitted read offers exactly the bytes it then returns.
+// The default inline bound decodes through the charged fixed scratch; a
+// larger bound uses the copy-free length pass. Neither copies before the
+// admission: a refusal leaves dst unchanged.
+func TestAppendRawAdmittedSizesEveryInlineStreamKind(t *testing.T) {
+	corpora := map[string]func(row int) string{
+		"dictionary": func(row int) string {
+			return fmt.Sprintf(`{"color":%q,"size":%q}`, []string{"red", "green", "blue"}[row%3], []string{"s", "m"}[row%2])
+		},
+		"front-coded": func(row int) string {
+			return fmt.Sprintf(`{"path":"/srv/data/tenant-%06d/object-%06d"}`, row/4, row)
+		},
+		"for":   func(row int) string { return fmt.Sprintf(`{"n":%d}`, 1_000_000+(row*7919)%977) },
+		"delta": func(row int) string { return fmt.Sprintf(`{"seq":%d}`, 5_000_000+row*row) },
+		"date": func(row int) string {
+			return fmt.Sprintf(`{"day":"2026-%02d-%02d"}`, 1+row%12, 1+row%28)
+		},
+		"prefix-integer": func(row int) string { return fmt.Sprintf(`{"code":"ORD-%07d"}`, row*13) },
+		"rank-affine":    func(row int) string { return fmt.Sprintf(`{"id":%d}`, 1000+3*row) },
+		"alphabet": func(row int) string {
+			const letters = "ACGT"
+			var b strings.Builder
+			for i := 0; i < 24; i++ {
+				b.WriteByte(letters[(row*31+i*7)%4])
+			}
+			return fmt.Sprintf(`{"dna":%q}`, b.String())
+		},
+		"mixed-shapes": func(row int) string {
+			raw := fmt.Sprintf(`{"id":%d,"name":"item-%d"`, row, row)
+			if row%3 == 0 {
+				raw += `,"flag":true`
+			}
+			if row%7 == 0 {
+				raw += fmt.Sprintf(`,"nested":{"a":[%d,%d],"b":"é"}`, row, row+1)
+			}
+			return raw + "}"
+		},
+	}
+	for _, inline := range []int{ReadAdmissionScratchBytes, 4 * ReadAdmissionScratchBytes} {
+		for name, value := range corpora {
+			t.Run(fmt.Sprintf("inline-%d/%s", inline, name), func(t *testing.T) {
+				options := testFileStoreOptions()
+				options.InlineValueBytes = inline
+				file, err := os.CreateTemp(t.TempDir(), "admission-*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+				collection, err := Create(file, options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer collection.Close()
+				const rows = 256
+				for row := 0; row < rows; row++ {
+					doc := canonicalContainsKeyDocument([]byte(value(row)))
+					if _, err := collection.Put(fmt.Appendf(nil, "row-%04d", row), doc); err != nil {
+						t.Fatal(err)
+					}
+				}
+				prefix := []byte("p:")
+				for row := 0; row < rows; row++ {
+					key := fmt.Appendf(nil, "row-%04d", row)
+					want, ok, err := collection.AppendRaw(nil, key)
+					if err != nil || !ok {
+						t.Fatalf("row %d raw=%v,%v", row, ok, err)
+					}
+					admit := &recordingReadAdmission{limit: len(want)}
+					got, ok, err := collection.AppendRawAdmitted(prefix, key, admit)
+					if err != nil || !ok || !bytes.Equal(got[len(prefix):], want) ||
+						len(admit.offered) != 1 || admit.offered[0] != len(want) {
+						t.Fatalf("row %d admitted=%q,%v,%v offered=%v want %d",
+							row, got, ok, err, admit.offered, len(want))
+					}
+					refuse := &recordingReadAdmission{limit: len(want) - 1}
+					got, _, err = collection.AppendRawAdmitted(prefix, key, refuse)
+					if !errors.Is(err, ErrReadNotAdmitted) || !bytes.Equal(got, prefix) {
+						t.Fatalf("row %d refused=%q,%v", row, got, err)
+					}
+				}
+			})
+		}
+	}
+}
 
 // recordingReadAdmission records every length it is offered and refuses
 // lengths above limit.
@@ -132,6 +223,24 @@ func BenchmarkAppendRawAdmission(b *testing.B) {
 		name string
 		key  []byte
 	}{{"inline", fixture.inlineKey}, {"overflow", fixture.overflowKey}} {
+		// A ReadPoint source passes no destination: the response is a fresh
+		// detached allocation.
+		b.Run(value.name+"/nil-dst/raw", func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if _, _, err := fixture.collection.AppendRaw(nil, value.key); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(value.name+"/nil-dst/admitted", func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if _, _, err := fixture.collection.AppendRawAdmitted(nil, value.key, admit); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 		b.Run(value.name+"/raw", func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {

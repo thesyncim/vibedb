@@ -149,7 +149,7 @@ func TestReadPointChargesTheLocatedValueNotTheRequestBound(t *testing.T) {
 			t.Fatalf("linearizable=%t result=%+v lease=%T err=%v", linearizable, result, lease, err)
 		}
 		valueCharge, _ := pointReadValueCharge(valueBytes)
-		want := pointReadEncodedFrameFixedBytes + valueCharge
+		want := pointReadAdmissionBytes + valueCharge
 		if got := fixture.owner.pendingReadBytes.Load(); got != want || fixture.owner.pendingReadItems.Load() != 1 {
 			t.Fatalf("linearizable=%t charged bytes=%d items=%d want bytes=%d items=1",
 				linearizable, got, fixture.owner.pendingReadItems.Load(), want)
@@ -166,7 +166,7 @@ func TestReadPointChargesTheLocatedValueNotTheRequestBound(t *testing.T) {
 }
 
 func TestReadPointMissingRowChargesOnlyAdmission(t *testing.T) {
-	fixture := newAdmissionTestFixture(t, 0, 1, pointReadEncodedFrameFixedBytes)
+	fixture := newAdmissionTestFixture(t, 0, 1, pointReadAdmissionBytes)
 	fixture.source.result.Found = false
 	fixture.source.result.Value = nil
 	fixture.serve(fixture.authorized)
@@ -175,8 +175,8 @@ func TestReadPointMissingRowChargesOnlyAdmission(t *testing.T) {
 	if err != nil || result.Found || lease == nil {
 		t.Fatalf("result=%+v lease=%T err=%v", result, lease, err)
 	}
-	if got := fixture.owner.pendingReadBytes.Load(); got != pointReadEncodedFrameFixedBytes {
-		t.Fatalf("missing row charged %d bytes, want %d", got, pointReadEncodedFrameFixedBytes)
+	if got := fixture.owner.pendingReadBytes.Load(); got != pointReadAdmissionBytes {
+		t.Fatalf("missing row charged %d bytes, want %d", got, pointReadAdmissionBytes)
 	}
 	lease.Release()
 	fixture.assertDrained(t)
@@ -186,7 +186,7 @@ func TestReadPointRefusesAValueLargerThanTheRemainingBudgetWithoutCopying(t *tes
 	const valueBytes = 1 << 20
 	valueCharge, _ := pointReadValueCharge(valueBytes)
 	// Phase one fits, phase two does not by one byte.
-	budget := pointReadEncodedFrameFixedBytes + valueCharge - 1
+	budget := pointReadAdmissionBytes + valueCharge - 1
 	for _, linearizable := range []bool{false, true} {
 		fixture := newAdmissionTestFixture(t, valueBytes, 2, budget)
 		fixture.serve(fixture.authorized)
@@ -287,7 +287,7 @@ func TestReadPointReleasesADiscardedAuthorityAttemptBeforeRetrying(t *testing.T)
 		t.Fatalf("result=%d lease=%T calls=%d err=%v", len(result.Value), lease, calls.Load(), err)
 	}
 	valueCharge, _ := pointReadValueCharge(valueBytes)
-	want := pointReadEncodedFrameFixedBytes + valueCharge
+	want := pointReadAdmissionBytes + valueCharge
 	if got := fixture.owner.pendingReadBytes.Load(); got != want {
 		t.Fatalf("after retry charged=%d want one value charge %d", got, want)
 	}
@@ -352,7 +352,7 @@ func TestReadPointLargeValuesNeverExceedTheByteBudget(t *testing.T) {
 		rounds     = 20
 	)
 	valueCharge, _ := pointReadValueCharge(valueBytes)
-	perRead := pointReadEncodedFrameFixedBytes + valueCharge
+	perRead := pointReadAdmissionBytes + valueCharge
 	budget := 3*perRead + perRead/2
 	fixture := newAdmissionTestFixture(t, valueBytes, readers, budget)
 	fixture.serve(fixture.authorized)

@@ -451,7 +451,10 @@ func TestPointReadResponseBudgetSaturatesAcrossLiveGrowthBoundaryLeases(t *testi
 	}}
 	owner := &Owner{state: ownerRunning, ingress: make(chan ownerRequest, 1), limits: Limits{
 		MaxIngressItems: 1, MaxIngressBytes: 16,
-		MaxPendingReadItems: 2, MaxPendingReadBytes: charge,
+		MaxPendingReadItems: 2,
+		// The response charge plus the fixed inline decode scratch charged at
+		// admission.
+		MaxPendingReadBytes: charge + replicatedstate.PointReadAdmissionScratchBytes,
 	}}
 	authorized := make(chan struct{})
 	authorize := func() {

@@ -25,6 +25,10 @@ var (
 // copy; see durable.ReadAdmission.
 type PointReadAdmission = durable.ReadAdmission
 
+// PointReadAdmissionScratchBytes is the fixed decode scratch an admitted
+// point read uses before the exact charge; see durable.ReadAdmissionScratchBytes.
+const PointReadAdmissionScratchBytes = durable.ReadAdmissionScratchBytes
+
 // PointReadResult is one detached byte-native lookup from a coherent bundle
 // cut. Empty is meaningful when Found is true; missing is represented only by
 // Found=false. Value is owned by the caller through dst.

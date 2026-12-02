@@ -735,6 +735,11 @@ const (
 	pointReadAllocatorSlopBytes     int64 = 2 * ((8 << 10) - 1)
 )
 
+// pointReadAdmissionBytes is the phase-one charge of a native point read: the
+// fixed response frame plus the fixed scratch the source may decode one
+// inline row into before it charges the row's exact length.
+const pointReadAdmissionBytes = pointReadEncodedFrameFixedBytes + replicatedstate.PointReadAdmissionScratchBytes
+
 func pointReadResponseCharge(maximum int) (int64, bool) {
 	if maximum <= 0 {
 		return 0, false
@@ -4503,7 +4508,7 @@ func (owner *Owner) ReadPoint(
 		request.MaxValueBytes > replication.MaxMutationValueBytes {
 		return PointReadResult{}, nil, ErrInvalidOwner
 	}
-	lease := &pointReadLease{owner: owner, bytes: pointReadEncodedFrameFixedBytes}
+	lease := &pointReadLease{owner: owner, bytes: pointReadAdmissionBytes}
 	if err := owner.reservePendingRead(lease.bytes); err != nil {
 		return PointReadResult{}, nil, err
 	}

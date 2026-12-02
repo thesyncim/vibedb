@@ -271,25 +271,65 @@ func (c *Collection) appendPrimaryLeafValue(
 		)
 		return out, overflowErr == nil, overflowErr
 	}
-	measured := false
 	if admission != nil {
-		var length int
-		length, measured = stripe.ValueLength(rank)
-		if measured && !admission.AdmitRead(length) {
-			return dst, false, ErrReadNotAdmitted
-		}
+		return c.appendAdmittedInlineValue(dst, &stripe, rank, admission)
 	}
 	out, decoded := stripe.AppendValue(dst, rank)
 	if !decoded {
 		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	if admission != nil && !measured {
-		// The length pass declined a stream shape it does not size. That is
-		// not corruption: admit the decoded length instead. An inline value
-		// is bounded by its leaf, so the unadmitted copy is too.
+	return out, true, nil
+}
+
+// appendAdmittedInlineValue admits one inline row before any of it reaches
+// dst. Every inline value is at most InlineValueBytes (the write path moves
+// larger values out of line). The row is decoded once: into dst's spare
+// capacity when that holds any inline row, otherwise, when the inline bound
+// fits ReadAdmissionScratchBytes, into fixed stack scratch the caller charged
+// at admission, then admitted by its exact length and copied. Larger inline
+// bounds size the row with the copy-free length pass first. No new memory
+// holds row bytes before the admission.
+func (c *Collection) appendAdmittedInlineValue(
+	dst []byte,
+	stripe *storeio.CompactPrimaryStripeView,
+	rank int,
+	admission ReadAdmission,
+) ([]byte, bool, error) {
+	if spare := cap(dst) - len(dst); spare >= c.options.InlineValueBytes {
+		// The caller's own capacity holds any inline row: decoding there uses
+		// no memory the caller does not already hold. A refusal returns dst
+		// with its length unchanged.
+		out, decoded := stripe.AppendValue(dst, rank)
+		if !decoded || len(out)-len(dst) > spare {
+			return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
 		if !admission.AdmitRead(len(out) - len(dst)) {
 			return dst, false, ErrReadNotAdmitted
 		}
+		return out, true, nil
+	}
+	if c.options.InlineValueBytes <= ReadAdmissionScratchBytes {
+		var scratch [ReadAdmissionScratchBytes]byte
+		value, decoded := stripe.AppendValue(scratch[:0], rank)
+		if !decoded || len(value) > len(scratch) {
+			// An inline row longer than the inline bound is a corrupt leaf.
+			return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+		}
+		if !admission.AdmitRead(len(value)) {
+			return dst, false, ErrReadNotAdmitted
+		}
+		return append(dst, value...), true, nil
+	}
+	length, measured := stripe.ValueLength(rank)
+	if !measured {
+		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if !admission.AdmitRead(length) {
+		return dst, false, ErrReadNotAdmitted
+	}
+	out, decoded := stripe.AppendValue(dst, rank)
+	if !decoded || len(out)-len(dst) != length {
+		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	return out, true, nil
 }
