@@ -1110,6 +1110,32 @@ type wakeAllHost interface {
 	WakeAll() int
 }
 
+type wakeQuiescentHost interface {
+	WakeIfQuiescent(raftmember.GroupKey) (bool, error)
+}
+
+// wakeRefusingFollower wakes group when this replica refuses a client request
+// or read for it as a follower while holding it quiesced. A ping proves only
+// that the leader's node is alive, not that the group's lane on it makes
+// progress; a woken follower probes its agreed leader and, if that lane never
+// answers, campaigns after the normal election bound. The wake fires only on
+// a quiesced group, so it happens at most once per quiescence entry.
+func (owner *Owner) wakeRefusingFollower(group raftmember.GroupKey, status raftmember.RuntimeStatus) {
+	if status.LeaderID == status.MemberID {
+		return
+	}
+	if host, ok := owner.host.(wakeQuiescentHost); ok {
+		_, _ = host.WakeIfQuiescent(group)
+	}
+}
+
+// notLeader refuses a client request or read with NotLeaderError, waking the
+// group first when this replica is a follower holding it quiesced.
+func (owner *Owner) notLeader(group raftmember.GroupKey, status raftmember.RuntimeStatus) error {
+	owner.wakeRefusingFollower(group, status)
+	return &NotLeaderError{Status: status}
+}
+
 // markedMessageHost adopts an ordinary message with the quiescence marker the
 // transport delivered beside it.
 type markedMessageHost interface {
@@ -2552,7 +2578,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 		}
 		if status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
 			status.Term != request.fence.Term {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		reply.waiter, reply.err = owner.registry.Enqueue(owner.host, request.group, request.data)
@@ -2775,7 +2801,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 		}
 		if status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
 			status.Term != request.fence.Term {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		if authorityHost, ok := owner.host.(readAuthorityOwnerHost); ok {
@@ -2836,7 +2862,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			break
 		}
 		if status.Term != request.read.fence.Term {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		serving := ServingState{Identity: member.identity, Command: member.command, Status: status}
@@ -2859,6 +2885,9 @@ func (owner *Owner) handle(request ownerRequest) error {
 				}
 			}
 			if status.Applied < minApplied {
+				// A follower that cannot serve the cut yet, whether it parks
+				// or refuses the read, must not hold the group asleep.
+				owner.wakeRefusingFollower(request.group, status)
 				if request.read.waitApplied && request.read.delivery != nil {
 					// A fenced generation can never grant the pin a settle
 					// needs; refuse now exactly as the non-waiting path does.
@@ -2887,7 +2916,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			break
 		}
 		if status.LeaderID != member.identity.MemberID {
-			reply.err = &NotLeaderError{Status: status}
+			reply.err = owner.notLeader(request.group, status)
 			break
 		}
 		if request.read.staleReadDemand {

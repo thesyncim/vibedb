@@ -636,6 +636,12 @@ func (lane *ExecutionLane) WakeGroup(key raftmember.GroupKey) error {
 	}
 	return lane.set.WakeGroup(key)
 }
+func (lane *ExecutionLane) WakeIfQuiescent(key raftmember.GroupKey) (bool, error) {
+	if err := lane.accepts(key); err != nil {
+		return false, err
+	}
+	return lane.set.WakeIfQuiescent(key)
+}
 func (lane *ExecutionLane) WakeAll() int {
 	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
 		return 0
@@ -1368,6 +1374,26 @@ func (set *ExecutionLanes) requestTickActiveLane(laneIndex int) (int, int, error
 
 func (set *ExecutionLanes) WakeGroup(key raftmember.GroupKey) error {
 	return set.withGroup(key, func(host *Host) error { return host.WakeGroup(key) })
+}
+
+// WakeIfQuiescent wakes key only when it is quiesced and reports whether it
+// did. An awake group costs one lane lock and nothing else.
+func (set *ExecutionLanes) WakeIfQuiescent(key raftmember.GroupKey) (bool, error) {
+	lane, err := set.laneFor(key)
+	if err != nil {
+		return false, err
+	}
+	lane.mu.Lock()
+	defer lane.mu.Unlock()
+	if set.state.Load() != executionLanesOpen {
+		return false, ErrHostClosed
+	}
+	woke, err := lane.host.WakeIfQuiescent(key)
+	if woke {
+		lane.invalidateReadAuthorityLocked()
+		lane.syncSnapshotLocked()
+	}
+	return woke, err
 }
 
 func (set *ExecutionLanes) WakeAll() int {

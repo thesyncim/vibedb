@@ -145,7 +145,7 @@ func (owner *Owner) parkedReadOutcome(
 	// The floor remains valid across terms, but the caller's fence names one
 	// term; it re-admits with the same floor under the new one.
 	if status.Term != admitted.Status.Term {
-		return ownerReply{err: &NotLeaderError{Status: status}}, true
+		return ownerReply{err: owner.notLeader(admitted.Identity.Group, status)}, true
 	}
 	if status.Applied < delivery.minimumApplied {
 		return ownerReply{}, false

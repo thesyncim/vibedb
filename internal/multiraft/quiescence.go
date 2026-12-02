@@ -89,6 +89,23 @@ func (host *Host) WakeGroup(key raftmember.GroupKey) error {
 	return nil
 }
 
+// WakeIfQuiescent wakes key only when it is quiesced, and reports whether it
+// did. On an awake group it does nothing and records no activity, so a stream
+// of refused requests wakes a group at most once per quiescence entry: the
+// first wake ends the entry. A woken follower probes its agreed leader first.
+func (host *Host) WakeIfQuiescent(key raftmember.GroupKey) (bool, error) {
+	group, err := host.lookup(key)
+	if err != nil {
+		return false, err
+	}
+	if !group.idleQuiescent || group.schemaQuiescing || group.schemaQuiesced {
+		return false, nil
+	}
+	host.recordActivity(group)
+	host.wake(group)
+	return true, nil
+}
+
 // WakeAll immediately un-quiesces every live group on this Host and resets
 // idle tick counters so followers cannot falsely quiesce while detecting a
 // peer disconnect or leader crash.

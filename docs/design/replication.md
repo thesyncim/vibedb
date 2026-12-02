@@ -140,9 +140,14 @@ idle leader is never deposed by a follower whose election timer kept running.
   ([read authority](reads-and-time.md#read-authority)).
 - **Named limit:** a ping, like any frame, proves only that the peer's process
   and transport are alive, not that a given group's lane makes progress. A live
-  node with one stuck lane keeps the groups it leads asleep. A client request
-  to such a group wakes it on the replica that receives it. So do a membership,
-  transfer or schema operation and a peer's pre-vote.
+  node with one stuck lane keeps the groups it leads asleep on every other
+  replica. The one mitigation: when a follower refuses a client request or a
+  read for a group it holds quiesced (`NotLeaderError`, or a follower read
+  whose cut it has not applied), it wakes that group, at most once per
+  quiescence entry. The woken follower probes, gets no answer from the stuck
+  lane, and campaigns after the normal election bound. A stuck lane whose
+  groups see no requests at their followers stays asleep, and so does one
+  whose requests reach only the stuck leader. Status probes do not wake.
 
 ## Peer transport
 

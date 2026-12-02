@@ -73,12 +73,12 @@ type peerSeen struct {
 //
 // Named limit: a ping, and any frame, proves only that the peer's process and
 // transport are alive, not that a given group's lane on it makes progress. A
-// live node with one stuck lane keeps its quiesced groups asleep. What still
-// catches it: a client request to such a group wakes it locally on whichever
-// replica receives it (a proposal or read on a follower is forwarded to the
-// leader, waking both); a membership, transfer or schema operation wakes it;
-// and the stuck lane's own node stops answering that group, which the
-// awakened group's Raft election then handles.
+// live node with one stuck lane keeps its quiesced groups asleep. The one
+// mitigation: a follower that refuses a client request or read for such a
+// group wakes it (Owner.wakeRefusingFollower), at most once per quiescence
+// entry; the woken follower's probe goes unanswered and it campaigns after the
+// normal election bound. A stuck lane whose groups see no requests at their
+// followers stays asleep.
 type peerLiveness struct {
 	local     rafttransport.NodeID
 	pingAfter time.Duration

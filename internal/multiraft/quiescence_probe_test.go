@@ -92,3 +92,45 @@ func TestThreeRealHostsLostProbeDeadLeaderStillElects(t *testing.T) {
 	}
 	h.awaitSurvivorLeader(status.Term, false, 1, 2)
 }
+
+// TestThreeRealHostsStuckLeaderLaneRecoversOnFollowerRefusalWake covers a
+// leader whose node stays alive (its pings keep every node event quiet) while
+// the group's lane on it makes no progress. Ticks alone never wake the
+// quiesced followers. A follower that refuses a client request for the group
+// wakes it once per quiescence entry; its probe goes unanswered, and the
+// followers elect a new leader within the normal bound.
+func TestThreeRealHostsStuckLeaderLaneRecoversOnFollowerRefusalWake(t *testing.T) {
+	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
+	h.settleQuiescent()
+	status, err := h.hosts[0].Status(h.group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probes := 0
+	h.drop = func(from, to int, outbound raftmember.OutboundMessage) bool {
+		if from == 1 && to == 0 && outbound.Message.GetType() == pb.MsgHeartbeatResp {
+			probes++
+		}
+		return from == 0 || to == 0
+	}
+	for range 12 * raftmodel.ElectionTick {
+		h.tickAll()
+	}
+	h.requireTermAndLeader(status.Term, status.LeaderID, 1, 2)
+	if !h.allQuiescent() {
+		t.Fatal("a follower woke without any event")
+	}
+
+	woke, err := h.hosts[1].WakeIfQuiescent(h.group)
+	if err != nil || !woke {
+		t.Fatalf("first refusal wake = %v, %v; want a wake", woke, err)
+	}
+	if woke, err := h.hosts[1].WakeIfQuiescent(h.group); err != nil || woke {
+		t.Fatalf("second refusal wake = %v, %v; want none in the same entry", woke, err)
+	}
+	h.drainAll()
+	if probes != 1 {
+		t.Fatalf("woken follower sent %d probes, want 1", probes)
+	}
+	h.awaitSurvivorLeader(status.Term, false, 1, 2)
+}
