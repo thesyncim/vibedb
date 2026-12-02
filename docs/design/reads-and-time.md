@@ -223,9 +223,11 @@ multi-group read still takes one cut per group.
   refuses a transition that would not advance it, so it strictly increases per
   entry across leader changes, snapshot install, and reopen, and is identical
   on every replica at an index. A restore seeds the restored group's clock
-  from the source artifact's state. A split child still starts a fresh clock,
-  so a key's timestamps can regress across a split until children inherit
-  the parent's clock at the cut.
+  from the source artifact's state. A split child starts from the parent's
+  commit clock after the cut entry: the source capture record of each entry
+  carries the clock after it, the cutover certificate carries the one at the
+  cut, and child activation anchors the child's base there, so a key's
+  timestamps keep increasing across a split.
   `RuntimeStatus.CommitClock` exposes it.
 
 `TestThreeRealHostsCommitClockAcrossLeaderChangeSkewTruncationAndRestart`
@@ -237,7 +239,16 @@ and the sizes above; `TestMachineCommitClockRuleForEveryEntryKind` and
 `TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries`
 (`internal/replicatedstate`) cover each entry kind, reopen, and snapshot
 install; `TestStagedSnapshotStartsFreshDirectMutationHistory` covers a seeded
-anchor clock.
+anchor clock. `TestInitializeReplicatedChildBuildsNoCopyRaftBase`
+(`internal/rangesplit`) splits a parent whose leader stamped a key far ahead,
+checks the certificate, the child base, the installed child, and a reopened
+child all hold the parent's clock at the cut, then writes the key in the child
+under a stamp far behind and checks the write's clock exceeds the pre-split
+write's and survives another reopen. `TestControllerRepeatedDescendantSplitsEndToEnd`
+and `TestControllerGlobalIndexSplitEndToEnd` (`internal/splitcontroller`) check
+that every controller-driven split, including descendant splits and bundle
+children with a global index, activates the child at the certificate's clock
+and that the child's clock survives a crash and reopen.
 
 ## Time domains
 
