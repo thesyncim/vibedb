@@ -43,6 +43,11 @@ func (f retireFixture) options() Options {
 		options.MaxRetiredExtents = f.maxRetired
 	}
 	options.OpaqueValues = f.opaque
+	if f.rows > 3000 {
+		// Churn over this many rows dirties more leaves per checkpoint than
+		// the default test cache holds.
+		options.ResidentBytes = int64(f.rows) * (16 << 10)
+	}
 	if f.indexed {
 		options.Indexes = []store.IndexDefinition{{Name: "n", Paths: []string{"/n"}}}
 	}
