@@ -70,13 +70,12 @@ func (m *Machine) planRequestLedgerCreateAcquire(
 		return plan, nil
 	}
 	if plan.completion.ExactDuplicate {
-		// An exact replay of this fused command finds both its head and the
-		// pin this exact Acquire installed; anything else is a CAS loss.
-		if found && current.LastOperation == executionpin.OperationAcquire &&
-			current.LastCommandDigest == commandDigest {
-			return createResult, nil
-		}
-		return witnessedRequestLedgerConflict(start, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		// The head this Create would write already exists: a retry of the
+		// request, whose Acquire names a later expiry, or an exact replay.
+		// Both answer as Create's exact duplicate and write nothing; the pin
+		// is whatever the request's first acquisition left, which the
+		// gateway reads before any side effect.
+		return createResult, nil
 	}
 	if found || state.ExecutionPinRecordCount >= MaxRetainedExecutionPins {
 		return refused, nil

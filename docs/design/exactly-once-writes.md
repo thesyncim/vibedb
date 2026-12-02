@@ -145,10 +145,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   last command digest over the pin command instead of the session
   envelope). An Acquire apply refuses, such as an expiry the commit clock
   does not admit, writes nothing and returns no head, and the gateway then
-  proposes Create alone and acquires through the session. A lost reply is
-  retried with a newer expiry, which is not the committed command: the
-  gateway then proposes Create alone, its exact duplicate, and finds the
-  pin it already holds. The terminal command applies PrepareTerminal,
+  proposes Create alone and acquires through the session. A retry of the
+  same request (a lost reply, or any later Begin) carries a newer expiry and
+  finds the head it would create: apply answers it as Create's exact
+  duplicate and writes nothing, so the retry costs one entry, and the gateway
+  finds the pin the first acquisition left. The terminal command applies PrepareTerminal,
   ReleaseSchemaPin and Complete as P1's fused steps do, with Complete's
   terminal record derived at apply from the release proof the same entry
   installs; it leaves the same records, pin record included, as the three

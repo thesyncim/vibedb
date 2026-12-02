@@ -286,11 +286,11 @@ func TestRequestLedgerRF3SequenceFixtureFitsOrdinaryCapacity(t *testing.T) {
 }
 
 // The reply of a fused Create-and-Acquire is lost after it committed. The same
-// gateway's retry builds the fused command again with a later lease expiry, so
-// the ledger answers it as not this exact command; the gateway then proposes
-// Create alone, which is the exact duplicate of the committed head, and uses
-// the pin the lost entry acquired as its own live lease. It opens no pin
-// session and takes nothing over, and the request commits once.
+// gateway's retry builds the fused command again with a later lease expiry;
+// the ledger answers it as Create's exact duplicate, so the retry's Begin
+// costs one entry, and the gateway uses the pin the lost entry acquired as its
+// own live lease. It opens no pin session and takes nothing over, and the
+// request commits once.
 func TestDurableSQLRF3LostCreateAcquireReplyRetriesOnItsOwnPin(t *testing.T) {
 	cluster := newMultiGroupRF3Cluster(t, multiGroupRF3MaxGroups)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
@@ -360,6 +360,9 @@ func TestDurableSQLRF3LostCreateAcquireReplyRetriesOnItsOwnPin(t *testing.T) {
 	waitRequestLedgerRF3GroupsReady(t, ctx, cluster, removed)
 	gatewayA.client.reconnectCaller()
 	gatewayA.client.countedPinOperations()
+	gatewayA.client.mu.Lock()
+	traced := len(gatewayA.client.trace)
+	gatewayA.client.mu.Unlock()
 	recovered, err := execute(removed)
 	if err != nil || recovered.Result == nil || recovered.TerminalRevision == 0 || recovered.Result.RowsAffected != 2 {
 		gatewayA.client.logRecentSettlements(t)
@@ -367,6 +370,19 @@ func TestDurableSQLRF3LostCreateAcquireReplyRetriesOnItsOwnPin(t *testing.T) {
 	}
 	if pins := gatewayA.client.countedPinOperations(); pins != ([8]int{}) {
 		t.Fatalf("retry proposed pin-session commands %v instead of using the acquired pin", pins)
+	}
+	gatewayA.client.mu.Lock()
+	var creates []multiGroupRequestLedgerRF3Trace
+	for _, trace := range gatewayA.client.trace[traced:] {
+		if trace.operation == requestledger.OperationCreate ||
+			trace.operation == requestledger.OperationCreateAcquireExecutionPin {
+			creates = append(creates, trace)
+		}
+	}
+	gatewayA.client.mu.Unlock()
+	if len(creates) != 1 || creates[0].operation != requestledger.OperationCreateAcquireExecutionPin ||
+		creates[0].result.ResultCode != replicatedstate.ResultApplied || !creates[0].result.ExactDuplicate {
+		t.Fatalf("the retry's Begin made %d Create entries (%+v), want one exact duplicate", len(creates), creates)
 	}
 	replayed, found, err := gatewayA.sql.Replay(ctx, recovered.Key)
 	if err != nil || !found || replayed.ResultDigest != recovered.ResultDigest || replayed.AckToken != recovered.AckToken {

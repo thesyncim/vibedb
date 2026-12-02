@@ -335,7 +335,8 @@ func TestRequestLedgerCreateAcquireMatchesItsSequence(t *testing.T) {
 		!replay.ExactDuplicate || fused.counters() != before {
 		t.Fatalf("replay %+v", replay)
 	}
-	// A retry that recomputed its expiry is not this command: nothing changes.
+	// A retry that recomputed its expiry finds the head it would create: it is
+	// Create's exact duplicate, and nothing changes.
 	_, laterRaw := homeLedgerAcquire(t, binding, expiry+1)
 	laterPayload, _ := requestledger.AppendCreateAcquire(nil, head, laterRaw)
 	later := homeLedgerInner(t, fused.fixture, head, requestledger.Command{
@@ -343,8 +344,8 @@ func TestRequestLedgerCreateAcquireMatchesItsSequence(t *testing.T) {
 		SubjectDigest: requestledger.CreateAcquireDigest(head, laterRaw), Payload: laterPayload,
 	})
 	fused.applyAt(fused.next, stamp, homeLedgerOuter(t, fused.fixture, 3, homeLedgerPinNode, later))
-	if retry := fused.completion(homeLedgerOuter(t, fused.fixture, 3, homeLedgerPinNode, later)); retry.ResultCode == ResultApplied ||
-		fused.counters() != before {
+	if retry := fused.completion(homeLedgerOuter(t, fused.fixture, 3, homeLedgerPinNode, later)); retry.ResultCode != ResultApplied ||
+		!retry.ExactDuplicate || retry.StateDigest != result.StateDigest || fused.counters() != before {
 		t.Fatalf("different retry %+v", retry)
 	}
 	after, _, _ := fused.fixture.machine.LookupExecutionPin(acquire.PinID)

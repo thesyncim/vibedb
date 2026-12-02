@@ -176,7 +176,14 @@ builds fail closed.
   authority and controller and the ledger-home group; the pin record's
   authority digest is SHA-256 over `vibedb/execution-pin/ledger-acquire\x00`
   and the pin command, and its last command digest is the SHA-256 of the pin
-  command. An Acquire it refuses writes nothing. PrepareReleaseComplete
+  command. That pin record therefore differs from the one Create followed by
+  a pin-session Acquire would leave in exactly six fields, by design: its
+  acquire, lease and last applied indexes are the one entry's index (the
+  sequence has two entries), and its acquire authority, current authority and
+  last command digests are taken over the pin command (there is no session
+  envelope to take them over). Its ledger records equal the sequence's. An
+  Acquire it refuses writes nothing; over a head that already matches the
+  Create, it answers as Create's exact duplicate and writes nothing. PrepareReleaseComplete
   (ledger operation 30, head revision CAS to revision plus three) carries a
   little-endian 4-byte length, the prepared terminal record and the
   schema-pin release proposal; its subject is SHA-256 over the domain
