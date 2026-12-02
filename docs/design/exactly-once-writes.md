@@ -82,8 +82,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   proposes no renewal. The request stops its renewals at its terminal stage,
   waiting out a renewal in flight so its Release matches the current lease,
   and on return or cancellation; a renewal that finds the lease lapsed or
-  taken over stops, and the request's next acquisition recovers it. A
-  different
+  taken over stops, and the request's next acquisition recovers it. An
+  applied Acquire, Renew or Recover returns its lease from its own
+  completion proof, with no read after it, and a wave whose held lease is
+  not yet due skips the pin re-read before admission; the side-effect fence
+  still reads the pin before every side effect. A different
   controller takes over only with a Recover that applies once the commit
   clock has reached the expiry; the Recover bumps the epoch, and every
   pin-guarded command carries the epoch and is refused on a mismatch. The

@@ -1045,11 +1045,18 @@ func (progress *durableDistributedProgress) command(
 	}
 	var err error
 	stage = "execution-pin refresh"
-	progress.execution, err = progress.runner.refreshExecutionPin(ctx, progress.execution)
-	if err != nil {
-		return false, err
+	if lease, fresh := progress.pinHold.Fresh(progress.execution.ExecutionPinLease); fresh {
+		// The held lease is live and not due: the wave's side-effect fence
+		// reads the pin, so a separate refresh read adds nothing.
+		progress.execution.ExecutionPinLease = lease
+		progress.pinHold.Update(progress.execution)
+	} else {
+		progress.execution, err = progress.runner.refreshExecutionPin(ctx, progress.execution)
+		if err != nil {
+			return false, err
+		}
+		progress.pinHold.Update(progress.execution)
 	}
-	progress.pinHold.Update(progress.execution)
 	// Every participant and coordinator transition carries the same aggregate
 	// execution authority and the controller epoch proven at wave admission.
 	// Replicas persist this pair and reject stale or mismatched controllers
@@ -1060,7 +1067,20 @@ func (progress *durableDistributedProgress) command(
 		return false, ErrDurableRequestConflict
 	}
 	commandEpoch := lease.ControllerEpoch
+	var observation *DurableRequestPayloadObservation
 	if store, ok := progress.runner.payloads.(interface {
+		ObserveCommandEpoch(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, uint64) (uint64, *DurableRequestPayloadObservation, error)
+	}); ok {
+		stage = "existing-command-epoch read"
+		retained, observed, readErr := store.ObserveCommandEpoch(ctx, progress.execution.Home, progress.execution.Key.RequestKey, ordinal)
+		if readErr != nil || retained > commandEpoch {
+			return false, errors.Join(readErr, ErrDurableRequestConflict)
+		}
+		if retained != 0 {
+			commandEpoch = retained
+		}
+		observation = observed
+	} else if store, ok := progress.runner.payloads.(interface {
 		ExistingCommandEpoch(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, uint64) (uint64, error)
 	}); ok {
 		stage = "existing-command-epoch read"
@@ -1092,6 +1112,7 @@ func (progress *durableDistributedProgress) command(
 		ExecutionPinRoute: progress.execution.ExecutionPinRoute,
 		ExecutionPinLease: progress.execution.ExecutionPinLease,
 		CommandEpoch:      commandEpoch,
+		Observation:       observation,
 		Ordinal:           ordinal, Target: target, Command: exact,
 	}
 	wave.Settle = func(observation []byte) (uint32, []byte, error) {

@@ -35,13 +35,16 @@ type DurableRequestWave struct {
 	// CommandEpoch is immutable once payload-build admission wins; a retry
 	// may carry a newer ExecutionPinLease without rewriting this command.
 	CommandEpoch uint64
-	Build        requestledger.PayloadBuildRecord
-	Step         requestledger.StepRef
-	Ordinal      uint64
-	Target       []byte
-	Command      []byte
-	Transition   uint32
-	Cursor       []byte
+	// Observation is the head and payload-build rows this wave's admission
+	// read; staging reuses them instead of reading them again.
+	Observation *DurableRequestPayloadObservation
+	Build       requestledger.PayloadBuildRecord
+	Step        requestledger.StepRef
+	Ordinal     uint64
+	Target      []byte
+	Command     []byte
+	Transition  uint32
+	Cursor      []byte
 	// Settle derives result-dependent protocol state only after Command has an
 	// authenticated completion. Exactly one of Settle or the fixed
 	// Transition/Cursor pair is accepted.
@@ -80,6 +83,10 @@ type durableRequestExecutionPinFencer interface {
 		executionpin.LeaseCertificate,
 		uint64,
 	) (ReplicatedExecutionPinReadResult, error)
+}
+
+type durableRequestObservedWaveStager interface {
+	StageObserved(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, uint64, []byte, []byte, uint64, *DurableRequestPayloadObservation) (DurableRequestDynamicPayload, error)
 }
 
 type durableRequestWaveStager interface {
@@ -212,11 +219,17 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 		return DurableRequestWaveResult{}, err
 	}
 	stage = "head"
-	headRow, err := runner.ledger.ReadRow(ctx, wave.Home, DurableRequestLifecycleRead{
-		Key: wave.Key, Kind: replicatedstate.RequestLedgerReadHead, MinimumApplied: 1,
-	})
-	if err != nil || !headRow.Found || headRow.Kind != replicatedstate.RequestLedgerReadHead {
-		return DurableRequestWaveResult{}, errors.Join(err, ErrDurableRequestConflict)
+	var headRow DurableRequestLifecycleRow
+	if observed := wave.Observation; observed != nil && observed.Ordinal == wave.Ordinal &&
+		observed.Head.Head.NextStepOrdinal == wave.Ordinal {
+		headRow = observed.Head
+	} else {
+		headRow, err = runner.ledger.ReadRow(ctx, wave.Home, DurableRequestLifecycleRead{
+			Key: wave.Key, Kind: replicatedstate.RequestLedgerReadHead, MinimumApplied: 1,
+		})
+		if err != nil || !headRow.Found || headRow.Kind != replicatedstate.RequestLedgerReadHead {
+			return DurableRequestWaveResult{}, errors.Join(err, ErrDurableRequestConflict)
+		}
 	}
 	if headRow.Head.NextStepOrdinal != wave.Ordinal {
 		stage = "advanced recovery"
@@ -234,7 +247,12 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 		return runner.runAdmittedWave(ctx, retained, keyDigest)
 	}
 	stage = "payload"
-	payload, err := runner.payloads.Stage(ctx, wave.Home, wave.Key, wave.Ordinal, wave.Target, wave.Command, wave.CommandEpoch)
+	var payload DurableRequestDynamicPayload
+	if observed, ok := runner.payloads.(durableRequestObservedWaveStager); ok && wave.Observation != nil {
+		payload, err = observed.StageObserved(ctx, wave.Home, wave.Key, wave.Ordinal, wave.Target, wave.Command, wave.CommandEpoch, wave.Observation)
+	} else {
+		payload, err = runner.payloads.Stage(ctx, wave.Home, wave.Key, wave.Ordinal, wave.Target, wave.Command, wave.CommandEpoch)
+	}
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}
