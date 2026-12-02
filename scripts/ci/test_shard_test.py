@@ -57,19 +57,25 @@ sys.exit(99)
         regular = json.loads(self.run_shard("durable").stdout.splitlines()[-1])
         churn = json.loads(self.run_shard("durable-churn").stdout.splitlines()[-1])
         large = json.loads(self.run_shard("durable-large-cache").stdout.splitlines()[-1])
+        compact = json.loads(self.run_shard("durable-compact").stdout.splitlines()[-1])
         self.assertEqual(regular[-1], PREFIX + "/store/durable")
         self.assertEqual(churn[-1], regular[-1])
         self.assertEqual(large[-1], regular[-1])
+        self.assertEqual(compact[-1], regular[-1])
         skip = regular[regular.index("-skip") + 1]
-        runs = [churn[churn.index("-run") + 1], large[large.index("-run") + 1]]
+        runs = [churn[churn.index("-run") + 1], large[large.index("-run") + 1],
+                compact[compact.index("-run") + 1]]
         self.assertEqual(
             runs,
             ["^TestFilePrimaryChurnQualification$",
-             "^TestFilePrimaryLargerThanCacheQualification$"],
+             "^TestFilePrimaryLargerThanCacheQualification$",
+             "^TestCompact"],
         )
         for test in ("TestFilePrimaryChurnQualification",
                      "TestFilePrimaryLargerThanCacheQualification",
                      "TestNewDurableBehavior", "ExampleStore", "FuzzRecovery",
+                     "TestCompactOnlineAbandonCrashAtEveryCommit", "TestCompact",
+                     "TestFileCompactRoundTrip",
                      "TestFilePrimaryChurnQualificationExtra"):
             selected = [re.search(skip, test) is None]
             selected.extend(re.search(run, test) is not None for run in runs)

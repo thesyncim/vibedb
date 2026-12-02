@@ -27,7 +27,7 @@ directories ([Contributing](../../CONTRIBUTING.md#nested-modules)).
 ## CI shards and race lanes
 
 `scripts/ci/test-shard.sh <shard>` partitions `go list ./...` into `durable`,
-`durable-churn`, `durable-large-cache`, `sql`, `process`, and `core` (plus
+`durable-compact`, `durable-churn`, `durable-large-cache`, `sql`, `process`, and `core` (plus
 `go vet ./...`):
 
 ```sh

@@ -5,13 +5,13 @@ export GOEXPERIMENT=${GOEXPERIMENT:-simd}
 
 # Keep mmap-heavy durable package binaries serial. Process has two packages;
 # SQL and core use all four package workers available on hosted runners.
-shard=${1:?usage: test-shard.sh durable|durable-churn|durable-large-cache|sql|process|core [--list]}
+shard=${1:?usage: test-shard.sh durable|durable-compact|durable-churn|durable-large-cache|sql|process|core [--list]}
 case "$shard" in
-  durable|durable-churn|durable-large-cache|sql|process|core) ;;
+  durable|durable-compact|durable-churn|durable-large-cache|sql|process|core) ;;
   *) echo "unknown test shard: $shard" >&2; exit 2 ;;
 esac
 if [[ $# -gt 2 || ( $# -eq 2 && $2 != --list ) ]]; then
-  echo 'usage: test-shard.sh durable|durable-churn|durable-large-cache|sql|process|core [--list]' >&2
+  echo 'usage: test-shard.sh durable|durable-compact|durable-churn|durable-large-cache|sql|process|core [--list]' >&2
   exit 2
 fi
 
@@ -20,7 +20,7 @@ fi
 packages=$(go list ./...)
 selected=()
 package_shard=$shard
-if [[ "$shard" == durable-churn || "$shard" == durable-large-cache ]]; then
+if [[ "$shard" == durable-compact || "$shard" == durable-churn || "$shard" == durable-large-cache ]]; then
   package_shard=durable
 fi
 while IFS= read -r package; do
@@ -46,6 +46,11 @@ printf 'Test shard %s: %s packages\n' "$shard" "${#selected[@]}"
 # The two pressure qualifications consumed 167s of 287s in the measured
 # package. Complementary anchored filters retain every test and subtest.
 pressure_tests='^(TestFilePrimaryChurnQualification|TestFilePrimaryLargerThanCacheQualification)$'
+# The compaction tests are 716s of the remaining 1200s on a hosted x86
+# runner, which left the single durable shard a few minutes inside its
+# package timeout. They run in their own shard; the anchored prefix keeps the
+# two halves complementary.
+compact_tests='^TestCompact'
 package_parallelism=1
 case "$shard" in
   process) package_parallelism=2 ;;
@@ -53,7 +58,8 @@ case "$shard" in
 esac
 test_args=(-json "-p=${package_parallelism}" -timeout=25m)
 case "$shard" in
-  durable) test_args+=(-skip "$pressure_tests") ;;
+  durable) test_args+=(-skip "${pressure_tests}|${compact_tests}") ;;
+  durable-compact) test_args+=(-run "$compact_tests") ;;
   durable-churn) test_args+=(-run '^TestFilePrimaryChurnQualification$') ;;
   durable-large-cache) test_args+=(-run '^TestFilePrimaryLargerThanCacheQualification$') ;;
 esac
