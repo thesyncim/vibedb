@@ -224,19 +224,26 @@ func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
 // them. Set VIBEDB_FREE_RESIDENCY_LONG=1 to run 20 seeds of 200 steps.
 func TestFreeLogResidencyDifferential(t *testing.T) {
 	image, fixture := residencyFixtureImage(t)
-	seeds := []uint64{1, 2, 3}
-	steps := 24
+	type run struct {
+		seed  uint64
+		steps int
+	}
+	// Seed 9 at 200 steps drives a delta chain across enough segments that
+	// replaying it would overflow the free set unless the writer folds first;
+	// before that bound a store reached a state it could not reopen.
+	runs := []run{{1, 24}, {2, 24}, {3, 24}, {9, 200}}
 	switch {
 	case os.Getenv("VIBEDB_FREE_RESIDENCY_LONG") != "":
 		// Nightly-style: 20 seeds of 200 steps each.
-		seeds, steps = make([]uint64, 20), 200
-		for i := range seeds {
-			seeds[i] = uint64(i + 1)
+		runs = runs[:0]
+		for seed := uint64(1); seed <= 20; seed++ {
+			runs = append(runs, run{seed, 200})
 		}
 	case testing.Short():
-		seeds, steps = seeds[:1], 10
+		runs = []run{{1, 10}}
 	}
-	for _, seed := range seeds {
+	for _, r := range runs {
+		seed, steps := r.seed, r.steps
 		t.Run(fmt.Sprintf("seed%d", seed), func(t *testing.T) {
 			random := rand.New(rand.NewPCG(seed, 99))
 			path := writeStoreImage(t, image)

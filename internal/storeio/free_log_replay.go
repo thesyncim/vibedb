@@ -212,7 +212,7 @@ func replayCollectedFreeLog(
 	if err := collectFreeLogIndex(cache, indexHead, bounds, &pages); err != nil {
 		return dst, pages, err
 	}
-	pages.Resident = chooseFreeLogResidency(pages.Segments, records, segmentBudget)
+	pages.Resident = chooseFreeLogResidency(pages.Segments, records, segmentBudget, limit-len(dst))
 	image, err := collectFreeLogSegments(cache, bounds, pages.Segments, pages.Resident)
 	if err != nil {
 		return dst, pages, err
@@ -385,17 +385,27 @@ func collectFreeLogIndex(
 // extent is one page can serve strictly less than one whose biggest is eight.
 //
 // The index publishes LargestFree for exactly this: choosing without reading.
-func chooseFreeLogResidency(segments []FreeSegment, records []freeLogRecord, budget int) []bool {
+//
+// limit is the number of extents the replayed set may hold. The mandatory
+// segments' extents plus one possible insertion per record are charged first;
+// an optional segment is read only while its published count still fits, so a
+// choice made for allocation quality can never push the replay past the limit.
+// The writer keeps the mandatory charge inside the limit by folding before a
+// delta chain names more than fits (FreeLogReplayDemand); a chain that
+// violates that fails closed in applyFreeLogRecords.
+func chooseFreeLogResidency(segments []FreeSegment, records []freeLogRecord, budget, limit int) []bool {
 	resident := make([]bool, len(segments))
 	if len(segments) == 0 {
 		return resident
 	}
 	budget = max(budget, 1)
 	loaded := 0
+	extents := len(records)
 	admit := func(i int) {
 		if !resident[i] {
 			resident[i] = true
 			loaded++
+			extents += int(segments[i].Count)
 		}
 	}
 	for _, record := range records {
@@ -410,7 +420,7 @@ func chooseFreeLogResidency(segments []FreeSegment, records []freeLogRecord, bud
 	for loaded < budget && loaded < len(segments) {
 		best, bestFree := -1, uint64(0)
 		for i, segment := range segments {
-			if resident[i] {
+			if resident[i] || extents+int(segment.Count) > limit {
 				continue
 			}
 			if best == -1 || segment.LargestFree > bestFree {
@@ -423,6 +433,15 @@ func chooseFreeLogResidency(segments []FreeSegment, records []freeLogRecord, bud
 		admit(best)
 	}
 	return resident
+}
+
+// FreeLogReplayDemand is the largest free set a replay of a delta chain can
+// build from its mandatory segments: every extent of every segment the chain
+// names, plus one inserted extent per record. A writer folds before this
+// exceeds the store's free-set limit, because a chain past it describes a
+// store that can no longer be opened.
+func FreeLogReplayDemand(namedSegmentExtents, records int) int {
+	return namedSegmentExtents + records
 }
 
 // freeSegmentOwning returns the segment that owns offset. The first segment owns

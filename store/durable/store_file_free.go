@@ -171,6 +171,10 @@ func (c *Collection) refreshReusableFor(
 		// what the store now holds. Marking them here is what lets the first fold
 		// after an open rewrite exactly those and carry the rest by reference.
 		c.resetFreeDirty()
+		// The replay just read every segment the published chain names, and
+		// nothing else beyond its residency budget: the resident set bounds the
+		// named set from above.
+		copy(c.freeNamed, c.freeResident)
 		for _, record := range c.freePending {
 			c.markFreeDirty(record.Extent.Offset)
 		}
@@ -504,8 +508,12 @@ func (c *Collection) syncFreeLogFor(
 	// chain it truncates is what described those segments' changes. So the
 	// number of dirty segments is also a fold trigger: letting it drift past the
 	// fold reserve would leave a commit that must fold and cannot.
+	// The chain also has to stay replayable: an open reads every segment the
+	// chain names, so the chain must be folded before those segments' extents
+	// and its records outgrow the free set an open may build.
 	if c.freeFoldRequired || forceFold ||
-		c.freeDirtySegments() >= c.freeFoldPageLimitFor(foldLimit)/2 {
+		c.freeDirtySegments() >= c.freeFoldPageLimitFor(foldLimit)/2 ||
+		c.freeReplayDemand() > c.freeSetLimit {
 		return c.foldFreeLog(tx, state, live, foldLimit)
 	}
 	if err := c.nextInlineFree.Append(
@@ -1740,6 +1748,7 @@ func (c *Collection) overlayFreeFoldEdits(
 // which is true exactly after a fold has written the ones that did not.
 func (c *Collection) resetFreeDirty() {
 	c.freeDirty = append(c.freeDirty[:0], make([]bool, len(c.freeSegments))...)
+	c.freeNamed = append(c.freeNamed[:0], make([]bool, len(c.freeSegments))...)
 	c.freeDirtyCount = 0
 	c.freeDirtyAll = len(c.freeSegments) == 0
 	if len(c.freeResident) != len(c.freeSegments) {
@@ -1784,10 +1793,13 @@ func (c *Collection) segmentOfFreeOffset(offset uint64) int {
 // changed without being marked is published stale, and a stale segment
 // advertises space a live page occupies.
 func (c *Collection) markFreeDirty(offset uint64) {
+	index := c.segmentOfFreeOffset(offset)
+	if index >= 0 && index < len(c.freeNamed) {
+		c.freeNamed[index] = true
+	}
 	if c.freeDirtyAll {
 		return
 	}
-	index := c.segmentOfFreeOffset(offset)
 	if index < 0 {
 		c.freeDirtyAll = true
 		return
@@ -1796,6 +1808,22 @@ func (c *Collection) markFreeDirty(offset uint64) {
 		c.freeDirty[index] = true
 		c.freeDirtyCount++
 	}
+}
+
+// freeReplayDemand bounds the free set a replay of the published chain plus
+// this commit's deltas would build: the published extents of every segment
+// the chain names, and one possible insertion per chain record. Spilled delta
+// pages are counted full.
+func (c *Collection) freeReplayDemand() int {
+	extents := 0
+	for i, segment := range c.freeSegments {
+		if i < len(c.freeNamed) && c.freeNamed[i] {
+			extents += int(segment.Count)
+		}
+	}
+	records := c.inlineFree.Len() + len(c.freeDeltaPages)*c.freeDeltaPerPage +
+		len(c.freeDeltas)
+	return storeio.FreeLogReplayDemand(extents, records)
 }
 
 // freeDirtySegments reports how many segments the next fold would rewrite.
