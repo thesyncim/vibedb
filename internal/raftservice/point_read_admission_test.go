@@ -404,3 +404,38 @@ func TestReadPointLargeValuesNeverExceedTheByteBudget(t *testing.T) {
 	t.Logf("admitted=%d refused=%d high-water=%d budget=%d", admitted.Load(), refused.Load(), highWater.Load(), budget)
 	fixture.assertDrained(t)
 }
+
+// TestReadPointAdmissionAddsNoAllocations measures the follower point read
+// end to end, including the fake owner lane. The two-phase lease is the same
+// single response-lease allocation the read made before, now taken at
+// admission, and AdmitRead passes it as an interface without boxing.
+func TestReadPointAdmissionAddsNoAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector changes allocation counts")
+	}
+	for _, found := range []bool{true, false} {
+		fixture := newAdmissionTestFixture(t, 128, 1, productionPendingReadBytes)
+		fixture.source.result.Found = found
+		fixture.serve(fixture.authorized)
+		read := func() {
+			_, lease, err := fixture.owner.ReadPoint(context.Background(), fixture.request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease.Release()
+		}
+		read()
+		// Key copy and lease, plus the source's value copy when found.
+		want := 2.0
+		if found {
+			want = 3
+		}
+		allocs := testing.AllocsPerRun(500, read)
+		if allocs > want {
+			t.Fatalf("found=%t ReadPoint allocs=%.1f want <= %.0f", found, allocs, want)
+		}
+		t.Logf("found=%t allocs/read=%.1f", found, allocs)
+		fixture.close()
+		fixture.assertDrained(t)
+	}
+}
