@@ -360,6 +360,21 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				// leader can answer.
 				return executor.queryStaleThroughLeader(ctx, route, req, directTarget)
 			}
+			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
+				// A reachable member whose SQL read admission is full: the
+				// shard reports a request that can never fit as a buffer
+				// bound, so this one is retried on the same member after the
+				// bounded backoff and, once retries run out, is a retryable
+				// overload rather than a lost leader.
+				if attempt+1 >= executor.maxAttempts {
+					return nil, nil, newReplicatedReadOverloadError()
+				}
+				preferred = endpoint.Member
+				if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+					return nil, nil, errors.Join(&ReplicatedRefusalError{Code: response.Refusal}, err)
+				}
+				continue
+			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
 				return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
 			}
