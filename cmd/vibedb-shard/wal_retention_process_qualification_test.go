@@ -55,7 +55,11 @@ func init() {
 // new checkpoint, observes all three immutable WAL identities replaced by
 // compacted generations, SIGKILLs one process, catches it up, and verifies an
 // acknowledged value through a linearizable read. Physical allocation, live
-// data, RSS, file descriptors, waiter reuse, and latency are hard gates.
+// data, RSS, file descriptors, waiter reuse, and latency are hard gates, and
+// so is the property latency only approximates: outside the injected kills
+// (the write/maintenance phase and the post-recovery phase of every cycle) the
+// Raft term never changes, so WAL maintenance never costs a healthy leader its
+// leadership.
 func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 	if os.Getenv(rf3CommandHelperEnvironment) != "" {
 		return
@@ -82,11 +86,23 @@ func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 	logWALRetentionMemory(t, fixture.children, "baseline")
 	baselineFDs := walRetentionProcessFDs(t, fixture.children)
 	peakRSS, peakFDs := baselineRSS, baselineFDs
+	// maintenanceTermChanges counts term increases observed while no fault is
+	// injected. The kill-to-recovery window of each cycle is excluded.
+	maintenanceTermChanges := uint64(0)
+	phaseTerm := walRetentionTerm(states)
+	observeTerm := func(states map[int]shardservice.ReplicatedMemberState) {
+		if term := walRetentionTerm(states); term > phaseTerm {
+			t.Logf("maintenance_term_change from=%d to=%d", phaseTerm, term)
+			maintenanceTermChanges += term - phaseTerm
+			phaseTerm = term
+		}
+	}
 
 	var finalValue []byte
 	for cycle := 0; cycle < walRetentionCycles; cycle++ {
 		for key := 0; key < walRetentionKeysPerCycle; key++ {
 			leader, states = fixture.waitLeader(t, []int{0, 1, 2}, 30*time.Second)
+			observeTerm(states)
 			id := fmt.Sprintf("retained-%02d", key)
 			value := walRetentionDocument(id, cycle, walRetentionDocumentBytes)
 			command := walRetentionMutationCommand(t, fixture, states[leader], epoch, sequence, id, value)
@@ -113,6 +129,8 @@ func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 
 		fixture.waitAllApplied(t, lastApplied, 30*time.Second)
 		previousGenerations = walRetentionWaitGenerationReplacement(t, fixture.walPaths, previousGenerations, 45*time.Second)
+		_, states = fixture.waitLeader(t, []int{0, 1, 2}, 30*time.Second)
+		observeTerm(states)
 
 		victim := cycle % rf3CommandMembers
 		fixture.kill(t, victim)
@@ -121,6 +139,8 @@ func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 		fixture.restart(t, victim)
 		fixture.waitCaughtUp(t, victim, lastApplied, 30*time.Second)
 		leader, states = fixture.waitLeader(t, []int{0, 1, 2}, 30*time.Second)
+		// The kill window ends here: rebase on the recovered term.
+		phaseTerm = walRetentionTerm(states)
 		walRetentionWaitValue(t, fixture, leader, states[leader],
 			fmt.Sprintf("retained-%02d", walRetentionKeysPerCycle-1), finalValue, 30*time.Second)
 
@@ -130,11 +150,10 @@ func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 			walRetentionMutationCommand(t, fixture, states[leader], epoch, sequence,
 				fmt.Sprintf("reuse-%d", cycle+1), walRetentionDocument(fmt.Sprintf("reuse-%d", cycle+1), cycle, 4096)))
 		sequence++
-		states[leader] = fixture.probe(t, leader)
 		freshStarted := time.Now()
 		freshID := fmt.Sprintf("capacity-%d", cycle+1)
-		fresh := fixture.propose(t, leader, states[leader], walRetentionMutationCommand(
-			t, fixture, states[leader], epoch, sequence, freshID, walRetentionDocument(freshID, cycle, 4096)))
+		fresh := walRetentionProposeOnLeader(t, fixture, epoch, sequence, freshID,
+			walRetentionDocument(freshID, cycle, 4096))
 		if fresh.Kind != shardservice.ReplicatedCompletion {
 			fixture.captureRF3FaultFailureDiagnostic(t, fmt.Sprintf("cycle=%d fresh-capacity", cycle+1), time.Since(freshStarted), fresh)
 			t.Fatalf("cycle %d did not return waiter capacity: %s", cycle+1, rf3FaultResponseSummary(fresh))
@@ -142,6 +161,8 @@ func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 		lastApplied = fresh.Outcome.AppliedIndex
 		sequence++
 		fixture.waitAllApplied(t, lastApplied, 30*time.Second)
+		_, states = fixture.waitLeader(t, []int{0, 1, 2}, 30*time.Second)
+		observeTerm(states)
 		if rss := rf3FaultProcessRSSBytes(t, fixture.children); rss > peakRSS {
 			peakRSS = rss
 		}
@@ -206,8 +227,14 @@ func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 		t.Fatalf("file descriptors grew from %d to %d, bound +%d", baselineFDs, peakFDs, walRetentionMaximumFDGrowth)
 	}
 	slices.Sort(latencies)
-	p99 := latencies[(99*len(latencies)+99)/100-1]
+	p99 := walRetentionPercentile(latencies, 99)
 	maximum := latencies[len(latencies)-1]
+	t.Logf("foreground latency p99=%s max=%s maintenance_term_changes=%d",
+		p99, maximum, maintenanceTermChanges)
+	if maintenanceTermChanges != 0 {
+		t.Fatalf("Raft term advanced %d times with no injected fault; WAL maintenance deposed a healthy leader",
+			maintenanceTermChanges)
+	}
 	if p99 > walRetentionP99Bound || maximum > walRetentionMaxBound {
 		t.Fatalf("foreground latency p99=%s max=%s bounds=%s/%s", p99, maximum, walRetentionP99Bound, walRetentionMaxBound)
 	}
@@ -218,7 +245,58 @@ func TestServeRF3WALRetentionCrashQualification(t *testing.T) {
 		WALGrowthBytes: growth, WALRatioPermille: ratioPermille,
 		RSSGrowthBytes: peakRSS - baselineRSS, FDGrowth: peakFDs - baselineFDs,
 		P99NS: uint64(p99), MaxNS: uint64(maximum), RetiredOutcome: uint64(retired.Outcome.Code),
+		MaintenanceTermChanges: maintenanceTermChanges,
 	})
+}
+
+// walRetentionTerm is the highest term any probed member reports.
+func walRetentionTerm(states map[int]shardservice.ReplicatedMemberState) uint64 {
+	term := uint64(0)
+	for _, state := range states {
+		term = max(term, state.Fence.Term)
+	}
+	return term
+}
+
+// walRetentionPercentile returns the linearly interpolated percentile of
+// sorted (the R-7 / NumPy default definition). A nearest-rank p99 over fewer
+// than 100 samples is always the maximum, which would make the p99 gate a
+// second maximum gate.
+func walRetentionPercentile(sorted []time.Duration, percentile int) time.Duration {
+	if len(sorted) == 0 {
+		return 0
+	}
+	position := float64(percentile) / 100 * float64(len(sorted)-1)
+	lower := int(position)
+	if lower >= len(sorted)-1 {
+		return sorted[len(sorted)-1]
+	}
+	fraction := position - float64(lower)
+	return sorted[lower] + time.Duration(fraction*float64(sorted[lower+1]-sorted[lower]))
+}
+
+// walRetentionProposeOnLeader proposes one command to the current leader. A
+// NotLeader or OutcomeUnknown answer is the ordinary result of a proposal that
+// raced a leader change: rediscover the leader and resubmit the identical
+// bytes, which the session sequence makes exactly-once.
+func walRetentionProposeOnLeader(t testing.TB, fixture *rf3FaultFixture,
+	epoch, sequence uint64, id string, value []byte) *shardservice.ReplicatedResponse {
+	t.Helper()
+	const attempts = 4
+	var response *shardservice.ReplicatedResponse
+	command := []byte(nil)
+	for attempt := 0; attempt < attempts; attempt++ {
+		leader, states := fixture.waitLeader(t, []int{0, 1, 2}, 30*time.Second)
+		if command == nil {
+			command = walRetentionMutationCommand(t, fixture, states[leader], epoch, sequence, id, value)
+		}
+		response = fixture.propose(t, leader, states[leader], command)
+		if response.Kind != shardservice.ReplicatedNotLeader && response.Kind != shardservice.ReplicatedOutcomeUnknown {
+			return response
+		}
+		t.Logf("fresh proposal %s attempt %d: %s; rediscovering leader", id, attempt+1, rf3FaultResponseSummary(response))
+	}
+	return response
 }
 
 func walRetentionMutationCommand(t testing.TB, fixture *rf3FaultFixture, state shardservice.ReplicatedMemberState,
@@ -360,6 +438,7 @@ type walRetentionEvidence struct {
 	Cycles, Writes, Restarts, GenerationChanges                                  int
 	LiveBytes, WALBaselineBytes, WALFinalBytes, WALGrowthBytes, WALRatioPermille uint64
 	RSSGrowthBytes, FDGrowth, P99NS, MaxNS, RetiredOutcome                       uint64
+	MaintenanceTermChanges                                                       uint64
 }
 
 func (e walRetentionEvidence) validate() error {
@@ -374,7 +453,8 @@ func (e walRetentionEvidence) validate() error {
 		e.WALGrowthBytes > walRetentionMaximumGrowthBytes || e.WALRatioPermille > walRetentionMaximumRatioPermille ||
 		e.RSSGrowthBytes > walRetentionMaximumRSSGrowthBytes || e.FDGrowth > walRetentionMaximumFDGrowth ||
 		e.P99NS == 0 || e.P99NS > uint64(walRetentionP99Bound) || e.MaxNS < e.P99NS ||
-		e.MaxNS > uint64(walRetentionMaxBound) || e.RetiredOutcome != uint64(raftserve.OutcomeRetryRetired) {
+		e.MaxNS > uint64(walRetentionMaxBound) || e.RetiredOutcome != uint64(raftserve.OutcomeRetryRetired) ||
+		e.MaintenanceTermChanges != 0 {
 		return errors.New("invalid WAL-retention evidence")
 	}
 	return nil
@@ -411,6 +491,7 @@ func walRetentionWriteEvidence(t testing.TB, evidence walRetentionEvidence) {
 		{"wal_live_ratio_permille", evidence.WALRatioPermille}, {"rss_growth_bytes", evidence.RSSGrowthBytes},
 		{"fd_growth", evidence.FDGrowth}, {"p99_ns", evidence.P99NS}, {"max_ns", evidence.MaxNS},
 		{"retired_outcome", evidence.RetiredOutcome},
+		{"maintenance_term_changes", evidence.MaintenanceTermChanges},
 	}
 	write := func(parts ...string) {
 		line := []byte(nil)
@@ -483,5 +564,24 @@ func TestWALRetentionEvidenceRejectsInvalidBounds(t *testing.T) {
 	invalid.Restarts--
 	if err := invalid.validate(); err == nil {
 		t.Fatal("accepted missing crash loop")
+	}
+	invalid = valid
+	invalid.MaintenanceTermChanges = 1
+	if err := invalid.validate(); err == nil {
+		t.Fatal("accepted a term change with no injected fault")
+	}
+}
+
+func TestWALRetentionPercentileInterpolates(t *testing.T) {
+	samples := make([]time.Duration, 72)
+	for index := range samples {
+		samples[index] = time.Duration(index+1) * time.Millisecond
+	}
+	p99 := walRetentionPercentile(samples, 99)
+	if p99 >= samples[len(samples)-1] || p99 <= samples[len(samples)-2] {
+		t.Fatalf("p99 of 72 samples = %s, want strictly between the two largest", p99)
+	}
+	if got := walRetentionPercentile(samples[:1], 99); got != samples[0] {
+		t.Fatalf("single-sample p99 = %s", got)
 	}
 }

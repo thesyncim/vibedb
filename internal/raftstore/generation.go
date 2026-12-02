@@ -522,36 +522,20 @@ func (builder *GenerationBuilder) sameGenerationLineage(seal generationSeal) boo
 		seal.sourceHeaderDigest == builder.header.headerDigest
 }
 
+// reclaimStaleCandidate removes a candidate sibling left by an earlier build
+// of a different source cut. The serving store's lock covers only the
+// in-memory lineage proof and the final namespace proof: the candidate's
+// removal and the parent directory barrier run under the candidate lock and
+// the build lease alone, so Raft storage reads on the owner lane never queue
+// behind this directory Sync. Only the owner's single maintenance worker
+// publishes generations, and it is the caller, so no selection can name the
+// candidate while the store lock is released.
 func (builder *GenerationBuilder) reclaimStaleCandidate() (resultErr error) {
 	if builder == nil || builder.owner == nil {
 		return ErrGenerationConflict
 	}
 	store := builder.owner
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	defer store.publishAdmissionLocked()
-	if err := store.checkLocked(); err != nil || store.family == nil ||
-		(store.family.state.phase != familyPhaseSource &&
-			store.family.state.phase != familyPhaseActive) ||
-		store.logicalPath != builder.logicalPath || store.base != builder.base ||
-		store.fileInfo == nil || builder.sourceInfo == nil ||
-		!os.SameFile(store.fileInfo, builder.sourceInfo) ||
-		store.header.fileID != builder.header.fileID ||
-		store.header.headerDigest != builder.header.headerDigest ||
-		!sameGenerationCurrent(store.current, builder.current) {
-		return errors.Join(ErrGenerationConflict, err)
-	}
-	if store.family.state.phase == familyPhaseSource {
-		if store.generation.present || builder.generation != FirstWALGeneration ||
-			builder.parentBinding != ([sha256.Size]byte{}) {
-			return ErrGenerationConflict
-		}
-	} else if !store.generation.present ||
-		builder.generation != store.generation.seal.generation+1 ||
-		builder.parentBinding != store.generation.seal.bindingDigest {
-		return ErrGenerationConflict
-	}
-	if err := store.proveCurrentNamespace(); err != nil {
+	if err := builder.reclaimableStaleCandidateLineage(); err != nil {
 		return err
 	}
 	locked, seal, snapshot, err := builder.lockGenerationCandidate()
@@ -576,6 +560,42 @@ func (builder *GenerationBuilder) reclaimStaleCandidate() (resultErr error) {
 	}
 	if _, err := store.root.Lstat(builder.candidateBase); !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(ErrNamespaceChanged, err)
+	}
+	store.lockMutation()
+	defer store.mu.Unlock()
+	if err := store.checkLocked(); err != nil {
+		return err
+	}
+	return store.proveCurrentNamespace()
+}
+
+// reclaimableStaleCandidateLineage proves, under the store lock, that the
+// serving source is still exactly the cut this builder captured and that its
+// family expects this builder's generation next.
+func (builder *GenerationBuilder) reclaimableStaleCandidateLineage() error {
+	store := builder.owner
+	store.lockMutation()
+	defer store.mu.Unlock()
+	if err := store.checkLocked(); err != nil || store.family == nil ||
+		(store.family.state.phase != familyPhaseSource &&
+			store.family.state.phase != familyPhaseActive) ||
+		store.logicalPath != builder.logicalPath || store.base != builder.base ||
+		store.fileInfo == nil || builder.sourceInfo == nil ||
+		!os.SameFile(store.fileInfo, builder.sourceInfo) ||
+		store.header.fileID != builder.header.fileID ||
+		store.header.headerDigest != builder.header.headerDigest ||
+		!sameGenerationCurrent(store.current, builder.current) {
+		return errors.Join(ErrGenerationConflict, err)
+	}
+	if store.family.state.phase == familyPhaseSource {
+		if store.generation.present || builder.generation != FirstWALGeneration ||
+			builder.parentBinding != ([sha256.Size]byte{}) {
+			return ErrGenerationConflict
+		}
+	} else if !store.generation.present ||
+		builder.generation != store.generation.seal.generation+1 ||
+		builder.parentBinding != store.generation.seal.bindingDigest {
+		return ErrGenerationConflict
 	}
 	return store.proveCurrentNamespace()
 }

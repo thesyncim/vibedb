@@ -336,8 +336,13 @@ func newCollectionResources(
 			freePendingCapacity+options.maxTransactionPages+retireScratchCapacity),
 		freeSpill: make([]storeio.FreeDelta, 0,
 			storeio.InlineFreeDeltaCapacity),
-		freeReclaimed:      make([]storeio.FreeExtent, 0, freeReclaimBatch),
-		retirementAbsorbed: make([]storeio.FreeExtent, 0, freeReclaimBatch),
+		// A fold allocates at most its reserve of segment, index, and delta
+		// pages, and each allocation states at most a delete and a set.
+		freeFoldEdits:         make([]storeio.FreeDelta, 0, freeFoldEditCapacity(options.freeFoldLimit)),
+		freeFoldEditsNext:     make([]storeio.FreeDelta, 0, freeFoldEditCapacity(options.freeFoldLimit)),
+		freeNonResidentRanges: make([][2]uint64, 0, storeio.FreeLogMaxIndexPages*indexPerPage),
+		freeReclaimed:         make([]storeio.FreeExtent, 0, freeReclaimBatch),
+		retirementAbsorbed:    make([]storeio.FreeExtent, 0, freeReclaimBatch),
 		// The fold image is the reusable set plus everything still fenced plus
 		// what this commit just retired, so its scratch has to hold all three.
 		freeFenced:         freeScratch.fenced[:0],

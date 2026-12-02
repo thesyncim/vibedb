@@ -183,7 +183,7 @@ func TestRuntimeWALGenerationBuildDoesNotBlockRaftProgress(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(release) })
-		fixture.runtime.walGeneration.stopAndWait()
+		fixture.runtime.stopWALGeneration()
 		walGenerationBuild = previousBuild
 	})
 	fixture.runtime.tickWALGeneration()
