@@ -44,11 +44,13 @@ const (
 	OperationRecordRoutePinAcquiredPutPending
 	OperationAdvanceBeginRoutePinRelease
 	OperationRetireExpiredPlanning
+	OperationStageSinglePayload
+	OperationReleaseRoutePinCleanupPayload
 
 	// LastOperation is the sole inclusive admission bound for the current
 	// request-ledger command grammar. Integrations must not duplicate a numeric
 	// operation ceiling in completion or apply validation.
-	LastOperation = OperationRetireExpiredPlanning
+	LastOperation = OperationReleaseRoutePinCleanupPayload
 )
 
 type Command struct {
@@ -132,6 +134,8 @@ type CommandView struct {
 	issuerOpen      IssuerHighwaterRecord
 	acquiredPending AcquiredPendingView
 	advanceRelease  AdvanceReleaseView
+	singlePayload   SinglePayloadView
+	releaseCleanup  ReleaseCleanupView
 }
 
 func (view CommandView) Bytes() []byte { return view.raw[:len(view.raw):len(view.raw)] }
@@ -435,6 +439,26 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 		if len(payload) != RetireExpiredRequestBytes {
 			err = ErrCorrupt
 		}
+	case OperationStageSinglePayload:
+		view.singlePayload, err = openSinglePayload(payload)
+		if err == nil {
+			begin := view.singlePayload.Begin
+			if begin.KeyDigest != command.KeyDigest || begin.RequestDigest != command.RequestDigest ||
+				begin.PlanRoot != command.PlanRoot || begin.BuildDigest != command.SubjectDigest {
+				err = ErrCorrupt
+			}
+		}
+	case OperationReleaseRoutePinCleanupPayload:
+		view.releaseCleanup, err = openReleaseCleanup(payload)
+		if err == nil {
+			route := view.releaseCleanup.Route
+			subject, digestErr := ReleaseCleanupDigest(route, view.releaseCleanup.Cleanup)
+			if digestErr != nil || route.KeyDigest != command.KeyDigest ||
+				route.RequestDigest != command.RequestDigest || route.PlanRoot != command.PlanRoot ||
+				subject != command.SubjectDigest {
+				err = ErrCorrupt
+			}
+		}
 	case OperationAdvanceBeginRoutePinRelease:
 		view.advanceRelease, err = OpenAdvanceRelease(payload)
 		if err == nil {
@@ -475,9 +499,14 @@ func validateCommandShape(command Command) error {
 		if command.ExpectedRevision != 0 || command.Revision != 1 {
 			return ErrRevision
 		}
+	} else if command.Operation == OperationStageSinglePayload {
+		if command.ExpectedRevision != 0 || command.Revision != 3 {
+			return ErrRevision
+		}
 	} else if command.Operation == OperationRecordRoutePinAcquiredPutPending ||
 		command.Operation == OperationAdvanceBeginRoutePinRelease ||
-		command.Operation == OperationRetireExpiredPlanning {
+		command.Operation == OperationRetireExpiredPlanning ||
+		command.Operation == OperationReleaseRoutePinCleanupPayload {
 		if command.ExpectedRevision >= ^uint64(0)-1 || command.Revision != command.ExpectedRevision+2 {
 			return ErrRevision
 		}
@@ -509,6 +538,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 	_, _ = hash.Write([]byte("open-request-index-every-non-terminal-head-create-inserts-complete-deletes;"))
 	_, _ = hash.Write([]byte("restart-admits-planning-expiry-row;resident-inline-plan-once;"))
 	_, _ = hash.Write([]byte("retire-cleaned-expired-planning-deletes-head-installs-collected-not-executed-ack-releases-reservation;"))
+	_, _ = hash.Write([]byte("fused-single-chunk-payload-build-stage-seal;fused-route-release-first-payload-cleanup;"))
 	_, _ = hash.Write(notExecutedDomain)
 	for _, magic := range [...][4]byte{
 		commandMagic, headMagic, pageMagic, planMagic, pageBatchMagic,
@@ -579,6 +609,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		uint64(OperationRecordRoutePinAcquiredPutPending),
 		uint64(OperationAdvanceBeginRoutePinRelease),
 		uint64(OperationRetireExpiredPlanning), RetireExpiredRequestBytes,
+		uint64(OperationStageSinglePayload), uint64(OperationReleaseRoutePinCleanupPayload),
 		uint64(RoutePinAcquiring), uint64(RoutePinAcquired),
 		uint64(RoutePinReleasing), uint64(RoutePinReleased),
 		uint64(SchemaPinReleaseProposal), uint64(SchemaPinReleased),

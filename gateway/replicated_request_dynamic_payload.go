@@ -47,35 +47,62 @@ func NewDurableRequestDynamicPayloadStore(
 func (store *DurableRequestDynamicPayloadStore) ExistingCommandEpoch(
 	ctx context.Context, home DurableRequestLedgerHome, key requestledger.RequestKey, ordinal uint64,
 ) (uint64, error) {
+	epoch, _, err := store.ObserveCommandEpoch(ctx, home, key, ordinal, nil)
+	return epoch, err
+}
+
+// DurableRequestPayloadObservation is the head and payload-build rows one
+// wave admission read. Staging the same wave reuses them instead of reading
+// them again: every staging CAS still names its expected revision, so a row
+// that moved in between refuses the CAS rather than being overwritten.
+type DurableRequestPayloadObservation struct {
+	Ordinal uint64
+	Head    DurableRequestLifecycleRow
+	Build   DurableRequestLifecycleRow
+}
+
+// ObserveCommandEpoch is ExistingCommandEpoch that also returns the rows it
+// read, for the same wave's staging. A prior observation of this ordinal,
+// carried from the previous wave's verified cleanup, stands in for both
+// reads: that cleanup deleted the build row and its CAS reply named the head.
+func (store *DurableRequestDynamicPayloadStore) ObserveCommandEpoch(
+	ctx context.Context, home DurableRequestLedgerHome, key requestledger.RequestKey, ordinal uint64,
+	prior *DurableRequestPayloadObservation,
+) (uint64, *DurableRequestPayloadObservation, error) {
 	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() {
-		return 0, ErrDurableRequest
+		return 0, nil, ErrDurableRequest
+	}
+	if prior != nil && prior.Ordinal == ordinal && prior.Head.Found &&
+		prior.Head.Head.NextStepOrdinal == ordinal && !prior.Build.Found {
+		return 0, prior, nil
 	}
 	head, err := store.readHead(ctx, home, key)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if head.Head.NextStepOrdinal != ordinal {
-		return 0, ErrDurableRequestConflict
+		return 0, nil, ErrDurableRequestConflict
 	}
 	row, err := store.ledger.ReadRow(ctx, home, DurableRequestLifecycleRead{
 		Key: key, Kind: replicatedstate.RequestLedgerReadPayloadBuild, MinimumApplied: head.Applied,
 	})
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	observation := &DurableRequestPayloadObservation{Ordinal: ordinal, Head: head, Build: row}
 	if !row.Found {
-		return 0, nil
+		return 0, observation, nil
 	}
 	build := row.PayloadBuild
 	if row.Kind != replicatedstate.RequestLedgerReadPayloadBuild || build.CommandEpoch == 0 ||
 		!durableRequestDynamicBuildMatches(build, head.Head, build.ContentRoot, build.TotalBytes) {
-		return 0, ErrDurableRequestConflict
+		return 0, nil, ErrDurableRequestConflict
 	}
 	var storage [requestledger.PayloadBuildRecordBytes]byte
 	if _, err := requestledger.AppendPayloadBuild(storage[:0], build); err != nil {
-		return 0, errors.Join(err, ErrDurableRequestConflict)
+		return 0, nil, errors.Join(err, ErrDurableRequestConflict)
 	}
-	return build.CommandEpoch, nil
+	return build.CommandEpoch, observation, nil
 }
 
 // Stage seals target||command under the expected head wave. Repeated calls with
@@ -88,6 +115,66 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 	target []byte,
 	command []byte,
 	commandEpoch uint64,
+) (DurableRequestDynamicPayload, error) {
+	return store.StageObserved(ctx, home, key, ordinal, target, command, commandEpoch, nil)
+}
+
+// stageSinglePayload begins, stages and seals a fresh one-chunk payload in
+// one fused proposal that leaves exactly the records the three separate
+// proposals would. fused is false, and nothing was proposed, when the payload
+// needs more than one chunk or does not fit one command.
+func (store *DurableRequestDynamicPayloadStore) stageSinglePayload(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+	build requestledger.PayloadBuildRecord,
+	exact []byte,
+) (requestledger.PayloadBuildRecord, bool, error) {
+	if build.ChunkCount != 1 {
+		return requestledger.PayloadBuildRecord{}, false, nil
+	}
+	chunk, err := requestledger.NewPayloadChunk(build, exact)
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	if _, err = requestledger.AppendSinglePayload(nil, build, chunk); errors.Is(err, requestledger.ErrTooLarge) {
+		return requestledger.PayloadBuildRecord{}, false, nil
+	} else if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	staged, err := requestledger.AdvancePayloadBuild(build, chunk, build.Revision+1)
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	sealed, err := requestledger.SealPayloadBuild(staged, staged.Revision+1)
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, errors.Join(err, ErrDurableRequestConflict)
+	}
+	result, err := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
+		Operation:        requestledger.OperationStageSinglePayload,
+		ExpectedRevision: 0, Revision: sealed.Revision,
+		PayloadBuild: build, PayloadChunk: chunk,
+	})
+	if err != nil {
+		return requestledger.PayloadBuildRecord{}, true, err
+	}
+	if result.Ledger.ResultCode != replicatedstate.ResultApplied {
+		return requestledger.PayloadBuildRecord{}, true, durableRequestLedgerRefusal(result.Ledger.ResultCode)
+	}
+	return sealed, true, nil
+}
+
+// StageObserved is Stage that starts from the head and build rows the same
+// wave's admission already read, when observation names this wave.
+func (store *DurableRequestDynamicPayloadStore) StageObserved(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+	ordinal uint64,
+	target []byte,
+	command []byte,
+	commandEpoch uint64,
+	observation *DurableRequestPayloadObservation,
 ) (DurableRequestDynamicPayload, error) {
 	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() ||
 		len(target) == 0 || len(target) > requestledger.MaxTargetBytes ||
@@ -103,21 +190,26 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 		return DurableRequestDynamicPayload{}, err
 	}
 
-	headRow, err := store.readHead(ctx, home, key)
-	if err != nil {
-		return DurableRequestDynamicPayload{}, err
+	var headRow, buildRow DurableRequestLifecycleRow
+	if observation != nil && observation.Ordinal == ordinal && observation.Head.Head.NextStepOrdinal == ordinal {
+		headRow, buildRow = observation.Head, observation.Build
+	} else {
+		headRow, err = store.readHead(ctx, home, key)
+		if err != nil {
+			return DurableRequestDynamicPayload{}, err
+		}
+		if headRow.Head.NextStepOrdinal != ordinal {
+			return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
+		}
+		buildRow, err = store.ledger.ReadRow(ctx, home, DurableRequestLifecycleRead{
+			Key: key, Kind: replicatedstate.RequestLedgerReadPayloadBuild,
+			MinimumApplied: headRow.Applied,
+		})
+		if err != nil {
+			return DurableRequestDynamicPayload{}, err
+		}
 	}
 	head := headRow.Head
-	if head.NextStepOrdinal != ordinal {
-		return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
-	}
-	buildRow, err := store.ledger.ReadRow(ctx, home, DurableRequestLifecycleRead{
-		Key: key, Kind: replicatedstate.RequestLedgerReadPayloadBuild,
-		MinimumApplied: headRow.Applied,
-	})
-	if err != nil {
-		return DurableRequestDynamicPayload{}, err
-	}
 	var build requestledger.PayloadBuildRecord
 	if buildRow.Found {
 		if buildRow.Kind != replicatedstate.RequestLedgerReadPayloadBuild {
@@ -140,6 +232,12 @@ func (store *DurableRequestDynamicPayloadStore) Stage(
 		)
 		if err != nil {
 			return DurableRequestDynamicPayload{}, errors.Join(err, ErrDurableRequestConflict)
+		}
+		if sealed, fused, fusedErr := store.stageSinglePayload(ctx, home, key, build, exact); fused || fusedErr != nil {
+			if fusedErr != nil {
+				return DurableRequestDynamicPayload{}, fusedErr
+			}
+			return durableRequestDynamicPayload(sealed, exact, uint64(len(target)))
 		}
 		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
 			Operation: requestledger.OperationBeginPayloadBuild,
@@ -343,26 +441,46 @@ func (store *DurableRequestDynamicPayloadStore) Cleanup(
 	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() {
 		return 0, ErrDurableRequest
 	}
-	var revision uint64
+	final, _, err := store.CleanupFrom(ctx, home, key, DurableRequestLifecycleRow{})
+	return final.Head.Revision, err
+}
+
+// CleanupFrom is Cleanup starting from a head row the caller already holds
+// verified (Found false reads it). It returns the final head and whether this
+// call deleted the payload build row. Each applied chunk's head is derived by
+// the same transition the replicas ran and checked against the CAS reply's
+// state digest, so the loop reads the head only when that check fails.
+func (store *DurableRequestDynamicPayloadStore) CleanupFrom(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+	start DurableRequestLifecycleRow,
+) (DurableRequestLifecycleRow, bool, error) {
+	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() {
+		return DurableRequestLifecycleRow{}, false, ErrDurableRequest
+	}
+	headRow, buildDeleted := start, false
 	for {
-		headRow, err := store.readHead(ctx, home, key)
-		if err != nil {
-			return 0, err
+		if !headRow.Found {
+			var err error
+			headRow, err = store.readHead(ctx, home, key)
+			if err != nil {
+				return DurableRequestLifecycleRow{}, false, err
+			}
 		}
 		head := headRow.Head
-		revision = head.Revision
 		if head.CleanupBuildDigest == (requestledger.Digest{}) {
-			return revision, nil
+			return headRow, buildDeleted, nil
 		}
 		request, requestErr := requestledger.NewPayloadCleanupRequest(
 			head, requestledger.MaxAckGCDeleteRows, math.MaxUint32,
 		)
 		if requestErr != nil {
-			return 0, errors.Join(requestErr, ErrDurableRequestConflict)
+			return DurableRequestLifecycleRow{}, false, errors.Join(requestErr, ErrDurableRequestConflict)
 		}
 		chunk, planErr := requestledger.PlanPayloadCleanup(head, request)
 		if planErr != nil {
-			return 0, errors.Join(planErr, ErrDurableRequestConflict)
+			return DurableRequestLifecycleRow{}, false, errors.Join(planErr, ErrDurableRequestConflict)
 		}
 		result, applyErr := store.ledger.ApplyCAS(ctx, home, key, DurableRequestLifecycleCAS{
 			Operation:        requestledger.OperationCleanupPayload,
@@ -370,17 +488,22 @@ func (store *DurableRequestDynamicPayloadStore) Cleanup(
 			Head: head, PayloadCleanup: request,
 		})
 		if applyErr != nil {
-			return 0, applyErr
+			return DurableRequestLifecycleRow{}, false, applyErr
 		}
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
-			return 0, durableRequestLedgerRefusal(result.Ledger.ResultCode)
+			return DurableRequestLifecycleRow{}, false, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
-		// AdvancePayloadCleanup re-derives the post-batch head and validates
-		// it; the loop re-reads the canonical head, so only the error matters.
-		if _, advanceErr := requestledger.AdvancePayloadCleanup(
+		next, advanceErr := requestledger.AdvancePayloadCleanup(
 			head, request, chunk, head.Revision+1,
-		); advanceErr != nil {
-			return 0, errors.Join(advanceErr, ErrDurableRequestConflict)
+		)
+		if advanceErr != nil {
+			return DurableRequestLifecycleRow{}, false, errors.Join(advanceErr, ErrDurableRequestConflict)
+		}
+		buildDeleted = buildDeleted || chunk.Final
+		var verified bool
+		headRow, verified = durableRequestVerifiedHead(result, next)
+		if !verified {
+			headRow = DurableRequestLifecycleRow{}
 		}
 	}
 }
