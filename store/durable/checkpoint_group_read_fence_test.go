@@ -401,6 +401,49 @@ func TestCheckpointGroupWriteThenReadLoopSyncsOnlyAtCheckpoints(t *testing.T) {
 	}
 }
 
+// BenchmarkCurrentScanPrefixProbe measures the apply-time prefix probe as it
+// runs today: a full RangeRawCurrent scan filtered by prefix, with no match.
+// Its cost grows with the member's row count, not with the matches.
+func BenchmarkCurrentScanPrefixProbe(b *testing.B) {
+	for _, rows := range []int{1_000, 100_000} {
+		b.Run(fmt.Sprintf("rows=%d", rows), func(b *testing.B) {
+			f := newReadFenceGroup(b, true, 1<<20)
+			for start := 0; start < rows; start += 500 {
+				lo := start
+				f.apply(b, func(ub *WriteBatch) error {
+					for i := lo; i < lo+500 && i < rows; i++ {
+						if err := ub.Put(readFenceKey(i), readFenceDoc(i, 0)); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+			if err := f.group.Checkpoint(); err != nil {
+				b.Fatal(err)
+			}
+			prefix := []byte("absent-prefix")
+			var scratch []byte
+			var err error
+			visit := func(key, _ []byte) error {
+				if len(key) >= len(prefix) && string(key[:len(prefix)]) == string(prefix) {
+					return errReadFenceStop
+				}
+				return nil
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if scratch, err = f.user.RangeRawCurrentBuffer(scratch, visit); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+var errReadFenceStop = fmt.Errorf("read fence: stop")
+
 // BenchmarkCheckpointGroupWriteThenRead measures one group write followed by
 // one snapshot-cut read, reporting device syncs per iteration.
 func BenchmarkCheckpointGroupWriteThenRead(b *testing.B) {
