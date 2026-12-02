@@ -52,16 +52,20 @@ affected:
 Never hand-edit generated blocks (`docs/capabilities.md`,
 `docs/distributed-feature-state.md`, `bench/competitive/COVERAGE.md`,
 `UNSAFE.md`). Regenerate from source. CI `repository contracts` rejects a stale
-build-gate manifest, `docs/distributed-feature-state.md`, or `COVERAGE.md`;
-the `internal/conformance` and `internal/unsafeaudit` package tests reject a
-stale `docs/capabilities.md` or `UNSAFE.md`:
+`docs/distributed-feature-state.md` or `COVERAGE.md`; the
+`internal/conformance` and `internal/unsafeaudit` package tests reject a stale
+`docs/capabilities.md` or `UNSAFE.md`:
 
 ```sh
-go generate ./internal/buildgate ./internal/featurestate ./internal/conformance
+go generate ./internal/featurestate ./internal/conformance
 (cd bench/competitive && go generate .)
 go test ./internal/buildgate ./internal/featurestate ./internal/conformance
 go test ./internal/unsafeaudit -run TestUnsafeFileListMatchesSource -update
 ```
+
+`internal/buildgate` derives its grammar identities at package initialization
+from `internal/buildgate/manifest/current.txt` and the request-ledger semantics
+digest; edit the manifest and nothing else.
 
 ## Allocation gate and documentation checks
 

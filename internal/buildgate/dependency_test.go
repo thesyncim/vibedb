@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,6 +61,90 @@ func TestServingHotPathsDoNotImportStandardJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBuildgateModuleDependenciesStayMinimal keeps the compatibility boundary
+// out of serving codecs and heavy packages. Production buildgate sources may
+// import exactly manifestgen (identity derivation) and requestledger (its
+// semantics digest) from this module, and the in-module closure of those
+// imports is exactly those two plus systemkey.
+func TestBuildgateModuleDependenciesStayMinimal(t *testing.T) {
+	const module = "github.com/thesyncim/vibedb/"
+	repository := repositoryRoot(t)
+	direct := moduleImports(t, repository, module, "internal/buildgate")
+	wantDirect := []string{"internal/buildgate/manifestgen", "internal/requestledger"}
+	if !equalSets(direct, wantDirect) {
+		t.Fatalf("buildgate module imports = %v, want exactly %v", sortedKeys(direct), wantDirect)
+	}
+
+	closure := map[string]bool{}
+	pending := sortedKeys(direct)
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if closure[next] {
+			continue
+		}
+		closure[next] = true
+		pending = append(pending, sortedKeys(moduleImports(t, repository, module, next))...)
+	}
+	wantClosure := []string{"internal/buildgate/manifestgen", "internal/requestledger", "internal/systemkey"}
+	if !equalSets(closure, wantClosure) {
+		t.Fatalf("buildgate in-module dependency closure = %v, want exactly %v", sortedKeys(closure), wantClosure)
+	}
+}
+
+// moduleImports returns the module-relative packages imported by the
+// production (non-test) sources directly inside the package directory.
+func moduleImports(t *testing.T, repository, module, pkg string) map[string]bool {
+	t.Helper()
+	directory := filepath.Join(repository, filepath.FromSlash(pkg))
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imports := map[string]bool{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") ||
+			strings.HasSuffix(entry.Name(), "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(directory, entry.Name()), nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, imported := range file.Imports {
+			name, err := strconv.Unquote(imported.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(name, module) {
+				imports[strings.TrimPrefix(name, module)] = true
+			}
+		}
+	}
+	return imports
+}
+
+func equalSets(got map[string]bool, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for _, name := range want {
+		if !got[name] {
+			return false
+		}
+	}
+	return true
+}
+
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func repositoryRoot(t *testing.T) string {
