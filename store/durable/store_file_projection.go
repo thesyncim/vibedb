@@ -216,7 +216,7 @@ func (s *Snapshot) FilterProjectedRangeWithMatchScratch(
 					}
 				}
 				resolved, bounded, overflowErr := s.collection.appendPrimaryOverflowValueWithReserve(
-					buffer[:0], overflow, leafBounds, overflowReserve,
+					buffer[:0], overflow, leafBounds, overflowReserve, nil,
 				)
 				if overflowErr != nil {
 					return false, overflowErr

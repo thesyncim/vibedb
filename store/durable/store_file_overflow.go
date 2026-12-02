@@ -412,7 +412,7 @@ func (c *Collection) appendPrimaryOverflowValue(
 	dst []byte, first storeio.PageRef, bounds storeio.CommonPrimaryLeafBounds,
 ) ([]byte, error) {
 	resolved, _, err := c.appendPrimaryOverflowValueWithReserve(
-		dst, first, bounds, nil,
+		dst, first, bounds, nil, nil,
 	)
 	return resolved, err
 }
@@ -423,10 +423,13 @@ func (c *Collection) appendPrimaryOverflowValue(
 // total and before any extent bytes are appended; it returns an admitted buffer
 // or an error. A false bounded result means the caller declined this row
 // without changing its destination, allowing the cursor to report an
-// unsupported projected attempt rather than a storage corruption error.
+// unsupported projected attempt rather than a storage corruption error. A
+// non-nil admission receives the declared total at the same point; a refusal
+// returns ErrReadNotAdmitted before any extent byte is appended.
 func (c *Collection) appendPrimaryOverflowValueWithReserve(
 	dst []byte, first storeio.PageRef, bounds storeio.CommonPrimaryLeafBounds,
 	reserve func(required int) ([]byte, error),
+	admission ReadAdmission,
 ) ([]byte, bool, error) {
 	ref := first
 	var total, have uint64
@@ -454,6 +457,10 @@ func (c *Collection) appendPrimaryOverflowValueWithReserve(
 				return dst, false, ErrOverflowChainCorrupt
 			}
 			total = header.Total
+			if admission != nil && !admission.AdmitRead(int(total)) {
+				lease.Release()
+				return dst, false, ErrReadNotAdmitted
+			}
 			// The authenticated first extent declares the complete value size before
 			// any extent bytes are appended. Ordinary readers grow exactly here;
 			// projection callers route growth through their admission callback.

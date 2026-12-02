@@ -576,6 +576,23 @@ var liveReadLeasedPinnedHook func(int)
 // to it would un-see acknowledged mutations that are visible only through the
 // router (see resolvePrimaryGraphLive).
 func (c *Collection) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
+	return c.appendRaw(dst, key, nil)
+}
+
+// AppendRawAdmitted is AppendRaw with a response-memory admission step. Once
+// the key is located and the exact length of its value is known, and before
+// any value byte is appended, admission.AdmitRead receives that length. A
+// refusal returns ErrReadNotAdmitted with nothing appended to dst. A missing
+// key never consults admission. A nil admission makes this AppendRaw.
+func (c *Collection) AppendRawAdmitted(
+	dst []byte, key []byte, admission ReadAdmission,
+) ([]byte, bool, error) {
+	return c.appendRaw(dst, key, admission)
+}
+
+func (c *Collection) appendRaw(
+	dst []byte, key []byte, admission ReadAdmission,
+) ([]byte, bool, error) {
 	if c == nil {
 		return dst, false, ErrClosed
 	}
@@ -586,14 +603,14 @@ func (c *Collection) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 				break
 			}
 			out, found, superseded, err := c.resolvePrimaryGraphLive(
-				dst, state, state.root.Generation, key,
+				dst, state, state.root.Generation, key, admission,
 			)
 			epoch.Exit()
 			if !superseded {
 				return out, found, err
 			}
 		}
-		return c.appendRawLeased(dst, key)
+		return c.appendRawLeased(dst, key, admission)
 	}
 	for range liveReadSupersededRetries {
 		view, epoch, ok := c.enterPackedReadEpoch()
@@ -601,14 +618,14 @@ func (c *Collection) AppendRaw(dst []byte, key []byte) ([]byte, bool, error) {
 			break
 		}
 		out, found, superseded, err := c.resolvePrimaryGraphLive(
-			dst, view.state, view.generation, key,
+			dst, view.state, view.generation, key, admission,
 		)
 		epoch.Exit()
 		if !superseded {
 			return out, found, err
 		}
 	}
-	return c.appendRawLeased(dst, key)
+	return c.appendRawLeased(dst, key, admission)
 }
 
 // ContainsKey reports whether key exists at the current reader-visible cut
@@ -654,7 +671,9 @@ func (c *Collection) ContainsKey(key []byte) (bool, error) {
 // declined or diverted epoch entry falls back to. A writer fence points new
 // readers here exactly because this path blocks on the snapshot gate until the
 // writer's decision window closes.
-func (c *Collection) appendRawLeased(dst []byte, key []byte) ([]byte, bool, error) {
+func (c *Collection) appendRawLeased(
+	dst []byte, key []byte, admission ReadAdmission,
+) ([]byte, bool, error) {
 	for attempt := range liveReadSupersededRetries {
 		c.snapshotGate.RLock()
 		view, stateErr := c.visibleLogicalView()
@@ -674,7 +693,7 @@ func (c *Collection) appendRawLeased(dst []byte, key []byte) ([]byte, bool, erro
 			liveReadLeasedPinnedHook(attempt)
 		}
 		out, ok, superseded, err := c.resolvePrimaryGraphLive(
-			dst, view.state, view.generation, key,
+			dst, view.state, view.generation, key, admission,
 		)
 		lease.Release()
 		if !superseded {
@@ -707,7 +726,7 @@ func (c *Collection) appendRawLeased(dst []byte, key []byte) ([]byte, bool, erro
 		return dst, false, publicReaderLeaseError(err)
 	}
 	out, ok, superseded, err := c.resolvePrimaryGraphLive(
-		dst, view.state, view.generation, key,
+		dst, view.state, view.generation, key, admission,
 	)
 	c.snapshotGate.RUnlock()
 	lease.Release()

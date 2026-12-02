@@ -1816,6 +1816,19 @@ func (a *ReplicatedApply) PointReadInto(
 	maxValueBytes int,
 	dst []byte,
 ) (replicatedstate.PointReadResult, error) {
+	return a.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, nil)
+}
+
+// PointReadAdmittedInto is PointReadInto with the machine's exact response
+// admission; see replicatedstate.Machine.PointReadAdmittedInto.
+func (a *ReplicatedApply) PointReadAdmittedInto(
+	relation replication.RelationID,
+	key []byte,
+	minimumApplied uint64,
+	maxValueBytes int,
+	dst []byte,
+	admission replicatedstate.PointReadAdmission,
+) (replicatedstate.PointReadResult, error) {
 	if a == nil || a.database == nil {
 		return replicatedstate.PointReadResult{}, ErrReplicatedApplyClosed
 	}
@@ -1827,7 +1840,7 @@ func (a *ReplicatedApply) PointReadInto(
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return replicatedstate.PointReadResult{}, err
 	}
-	return a.machine.PointReadInto(relation, key, minimumApplied, maxValueBytes, dst)
+	return a.machine.PointReadAdmittedInto(relation, key, minimumApplied, maxValueBytes, dst, admission)
 }
 
 // TransactionRecoveryReadInto forwards the closed hidden-state recovery read

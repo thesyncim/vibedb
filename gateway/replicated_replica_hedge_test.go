@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -264,8 +265,10 @@ func TestReplicaReadUnhedgedDiscoveryAllocatesOnlyItsProbes(t *testing.T) {
 	}
 	// AllocsPerRun runs each function once more than its count; the single
 	// probe loop above probed too.
+	// The average is over 201 discoveries that do not all probe the same
+	// number of replicas, so compare against the per-discovery maximum.
 	probes := float64(after-before-201) / 201
-	if probes < 1 || discovery > single*probes {
+	if probes < 1 || discovery > single*math.Ceil(probes) {
 		t.Fatalf("unhedged discovery allocs=%.1f over %.2f probes, one bounded probe allocs=%.1f", discovery, probes, single)
 	}
 }

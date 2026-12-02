@@ -137,8 +137,8 @@ func (cut *LinearizablePointReadCut) PointReadInto(
 			// result and retries via ReadIndex without mutating dst.
 			readDst = nil
 		}
-		value, err := cut.source.PointReadInto(
-			relation, key, cut.minimumApplied, maxValueBytes, readDst,
+		value, err := cut.source.PointReadAdmittedInto(
+			relation, key, cut.minimumApplied, maxValueBytes, readDst, nil,
 		)
 		if err != nil {
 			if attempt == 0 && cut.authorityFast && readAuthoritySourceFallback(err, false) {

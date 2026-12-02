@@ -6,7 +6,8 @@ import (
 )
 
 // IsReplicatedReadRetryable accepts only a complete error tree consisting of
-// known read/discovery availability or applied-floor failures. An outer
+// known read/discovery availability, read-admission overload, or applied-floor
+// failures. A read-admission overload admitted nothing, so it is retryable. An outer
 // ErrReplicatedLeader never hides an independent malformed route, stale fence,
 // authorization failure, pending catalog command, or unknown outcome.
 //
@@ -34,6 +35,12 @@ func IsReplicatedReadRetryable(err error) bool {
 				(refusal.Code != shardservice.ReplicatedRefusalUnavailable && refusal.Code != shardservice.ReplicatedRefusalReadBehind) {
 				return false
 			}
+			continue
+		}
+		// A bare AdmissionBound refusal may come from a malformed or oversized
+		// command and is terminal; only a read's exhausted admission retries
+		// are classified as overload.
+		if overload, ok := current.(*ReplicatedReadOverloadError); ok && overload != nil {
 			continue
 		}
 		if current == ErrReplicatedLeader || current == ErrReplicatedReadBehind || current == errReplicatedLeaderUnobserved {
