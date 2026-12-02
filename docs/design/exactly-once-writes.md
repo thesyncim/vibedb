@@ -72,13 +72,18 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Execution pins:** A lease is a controller epoch and an expiry on the
   ledger-home group's replicated commit clock
   ([commit clock](reads-and-time.md#entry-timestamps-and-the-commit-clock)).
-  Unrelated writes never end it. The holder asks for a 20 s term and renews
-  it, keeping its epoch, once half the term or less remains: a per-gateway
-  renewal driver (one scheduler and sixteen workers, running only while some
-  pin is held, one entry per request in flight) renews each lease on the
-  request's own schedule, whichever wave is in flight, and a wave fence that
-  finds the lease due renews it too. A request that finishes within 10 s
-  proposes no renewal. The request stops its renewals at its terminal stage,
+  Unrelated writes never end it. The pin a request acquires at Begin, inside
+  its Create or through its pin session, has a 5 s initial term, so a request
+  abandoned right after Begin is taken over 5 s later on the commit clock.
+  The holder renews that initial lease, keeping its epoch, once 2.5 s or less
+  remains, and the renewal asks for the full 20 s term; a renewed or
+  recovered lease asks for 20 s and is renewed once 10 s or less remains,
+  which leaves a renewal under load time to land. A per-gateway renewal
+  driver (one scheduler and sixteen workers, running only while some pin is
+  held, one entry per request in flight) renews each lease on the request's
+  own schedule, whichever wave is in flight, and a wave fence that finds the
+  lease due renews it too. A request that finishes within 2.5 s proposes no
+  renewal; a longer one renews once at 2.5 s and then every 10 s. The request stops its renewals at its terminal stage,
   waiting out a renewal in flight so its Release matches the current lease,
   and on return or cancellation; a renewal that finds the lease lapsed or
   taken over stops, and the request's next acquisition recovers it. An

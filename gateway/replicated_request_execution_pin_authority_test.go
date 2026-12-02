@@ -139,9 +139,18 @@ func TestDurableRequestPinTakeoverWaitsForReplicatedClockExpiry(t *testing.T) {
 		!executionPinLeaseAdvanced(lease, record, 11, testPinClock(expiry)) {
 		t.Fatal("stale-pin retry did not require replicated lease expiry")
 	}
-	// Renewal is due once half the term or less remains.
-	if durableRequestPinNeedsRenewal(lease, testPinClock(expiry-durableRequestPinRenewWithin-1)) ||
-		!durableRequestPinNeedsRenewal(lease, testPinClock(expiry-durableRequestPinRenewWithin)) {
+	// The initial lease, at revision 1, is due for renewal once half the
+	// initial term or less remains; a renewed lease once half the full term
+	// or less remains.
+	if lease.Revision != 1 ||
+		durableRequestPinNeedsRenewal(lease, testPinClock(expiry-durableRequestPinInitialRenewWithin-1)) ||
+		!durableRequestPinNeedsRenewal(lease, testPinClock(expiry-durableRequestPinInitialRenewWithin)) {
+		t.Fatal("wrong initial renewal boundary")
+	}
+	renewed := lease
+	renewed.Revision = 2
+	if durableRequestPinNeedsRenewal(renewed, testPinClock(expiry-durableRequestPinRenewWithin-1)) ||
+		!durableRequestPinNeedsRenewal(renewed, testPinClock(expiry-durableRequestPinRenewWithin)) {
 		t.Fatal("wrong renewal boundary")
 	}
 	foreignLease := lease

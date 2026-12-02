@@ -22,7 +22,8 @@ import (
 // a fault-free write acquires its pin once, in the same ledger entry as its
 // Create, and never recovers it; it opens no pin session. The only pin
 // traffic that depends on elapsed time is renewal: the gateway's renewal
-// driver renews once half the 20 s term or less remains, and each renewal
+// driver renews the 5 s initial lease once 2.5 s or less remains, and a
+// renewed 20 s lease once 10 s or less remains, and each renewal
 // costs a pin read and the Renew proposal, whose proof carries the renewed
 // lease. The first renewal also opens the request's pin session, which the
 // terminal then retires and releases. A write in this in-process harness

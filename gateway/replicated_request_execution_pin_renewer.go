@@ -78,7 +78,7 @@ func (authority *NativeDurableRequestExecutionPinAuthority) HoldExecutionPin() *
 }
 
 // Update records the lease the request currently holds. The next renewal is
-// tried once half the term or less remains, by the local clock; the renewal
+// tried once the lease is within its renewal threshold, by the local clock; the renewal
 // itself is judged on the replicated clock.
 func (hold *DurableRequestPinHold) Update(execution DurableRequestTypedExecutionContext) {
 	if hold == nil || !execution.ExecutionPinLease.Valid() {
@@ -147,10 +147,11 @@ func (hold *DurableRequestPinHold) Fresh(current executionpin.LeaseCertificate) 
 }
 
 func durableRequestPinRenewDue(lease executionpin.LeaseCertificate) int64 {
-	if lease.LeaseExpiry <= durableRequestPinRenewWithin {
+	within := durableRequestPinRenewThreshold(lease)
+	if lease.LeaseExpiry <= within {
 		return 0
 	}
-	due := lease.LeaseExpiry - durableRequestPinRenewWithin
+	due := lease.LeaseExpiry - within
 	if due > uint64(1<<63-1) {
 		return 1<<63 - 1
 	}

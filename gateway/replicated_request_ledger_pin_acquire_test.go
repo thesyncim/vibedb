@@ -68,7 +68,7 @@ func TestDurableRequestPinHeldWithoutSessionOpensNone(t *testing.T) {
 	}{
 		{"held lease, no session", false, 10, principal, false},
 		{"session journal present", true, 10, principal, true},
-		{"lease due for renewal", false, int64(testPinLeaseExpiry - uint64(5*time.Second)), principal, true},
+		{"lease due for renewal", false, int64(testPinLeaseExpiry - durableRequestPinInitialRenewWithin), principal, true},
 		{"another controller's lease", false, 10, serviceauthz.Authority{Node: [16]byte{8}, Generation: 1}, true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {

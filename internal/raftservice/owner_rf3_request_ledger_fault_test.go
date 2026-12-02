@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -368,7 +369,10 @@ func TestDurableSQLRF3LostCreateAcquireReplyRetriesOnItsOwnPin(t *testing.T) {
 		gatewayA.client.logRecentSettlements(t)
 		t.Fatalf("retry after the lost reply=%+v err=%v", recovered, err)
 	}
-	if pins := gatewayA.client.countedPinOperations(); pins != ([8]int{}) {
+	// The leader failover can outlast half the short initial term, so the
+	// retry may renew its own lease; it never acquires or takes a pin over.
+	if pins := gatewayA.client.countedPinOperations(); pins[executionpin.OperationAcquire] != 0 ||
+		pins[executionpin.OperationRecover] != 0 {
 		t.Fatalf("retry proposed pin-session commands %v instead of using the acquired pin", pins)
 	}
 	gatewayA.client.mu.Lock()
