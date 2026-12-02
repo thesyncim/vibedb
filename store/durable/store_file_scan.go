@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -58,8 +59,18 @@ func (c *Collection) RangeRawCurrentBuffer(
 		// cut in the same critical section. The fold performs no device
 		// operation and needs no checkpoint group certification; only bounded
 		// committer, dirty, or retirement pressure can escalate it into a
-		// physical checkpoint, which the inner fence still routes to the group.
+		// physical checkpoint. That escalation surfaces the inner fence's
+		// ErrCheckpointGroupPressure, and only the common group owner may
+		// checkpoint the member set before the one retry.
 		view, pin, err = c.capturePrimaryCurrentScanMaterialized(&captured)
+		if errors.Is(err, ErrCheckpointGroupPressure) {
+			if group := c.checkpointGroup.Load(); group != nil {
+				if checkpointErr := group.Checkpoint(); checkpointErr != nil {
+					return scratch, errors.Join(err, checkpointErr)
+				}
+				view, pin, err = c.capturePrimaryCurrentScanMaterialized(&captured)
+			}
+		}
 		if err != nil {
 			return scratch, err
 		}
