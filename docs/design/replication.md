@@ -78,12 +78,57 @@ stateDiagram-v2
 Quorum behavior: 3 or 2 reachable voters commit; 1 or 0 fail closed
 (`TestRF3AllThreeVoterQuorumCutsFailClosedOrCommit`).
 
+## Idle quiescence
+
+An idle group stops ticking and sends nothing, but only by agreement, so an
+idle leader is never deposed by a follower whose election timer kept running.
+
+- **Agreement:** once a leader has been idle for 20 ticks with every peer caught
+  up, it offers a marker (term, commit, leader member, leader boot incarnation)
+  beside its empty-context heartbeats. It keeps ticking. A follower whose term,
+  leader, commit and applied index match the marker exactly, with nothing
+  pending, stops ticking and echoes the marker beside its heartbeat response.
+  The leader stops only after every other voter has echoed the marker it
+  currently offers. A lost offer or echo leaves the leader awake and
+  heartbeating. A quiesced follower treats a same-marker heartbeat as a
+  keepalive and does not wake.
+- **Wake edges:** any other message wakes a quiesced group. This includes a
+  plain or ReadIndex heartbeat, a marker differing in any field, a proposal, a
+  campaign, a membership, transfer or schema operation, an authority round, a
+  ReadIndex, and an applied or committed entry. Re-agreement always needs a
+  fresh echo from every voter.
+- **Boot incarnation:** a nonzero random value drawn once per process and never
+  persisted. An offer or echo from before a restart never matches. The
+  directory node incarnation survives restarts, so it cannot serve here.
+- **Node liveness:** a quiesced group sends no per-group traffic. Instead each
+  node pings a peer whose stream has carried nothing for a third of the
+  election bound (10 ticks). The ping carries only the boot incarnation.
+  `raftservice.LivenessBounds` derives both values from the tick interval.
+  - A receiver that has heard no frame from a peer for longer than the election
+    bound, measured on its own monotonic clock, treats the peer as lapsed. So
+    does a receiver whose stream to the peer disconnects. It then wakes only the
+    quiesced groups that peer leads, plus any group whose leader does not map to
+    a node. A peer never heard from counts as lapsed.
+  - A changed boot incarnation wakes every group with a voter or learner on that
+    node. The leader then heartbeats the restarted member and the group
+    re-agrees.
+- **Lease rule:** a leader drops its read-authority holder round when it
+  quiesces, so lease reads use ReadIndex until a fresh round reaches quorum
+  after it wakes ([read authority](reads-and-time.md#read-authority)).
+- **Named limit:** a ping, like any frame, proves only that the peer's process
+  and transport are alive, not that a given group's lane makes progress. A live
+  node with one stuck lane keeps the groups it leads asleep. A client request
+  to such a group wakes it on the replica that receives it. So do a membership,
+  transfer or schema operation and a peer's pre-vote.
+
 ## Peer transport
 
 Mutual TLS 1.3 with binary NodeIDs in a critical cert extension and per-class
 ALPNs ([security](security.md)). Delivery is lossy/duplicating by design;
 under backpressure an owner may drop one ordinary packet for Raft to retransmit.
-Crash-fault model only (not Byzantine).
+Crash-fault model only (not Byzantine). Besides ordinary, authority and
+closed-timestamp frames, a stream carries quiescence markers as a flagged
+heartbeat header extension and node-pair ping frames (kind 4).
 
 ## Limitations
 
@@ -98,3 +143,4 @@ Crash-fault model only (not Byzantine).
 - Lanes & service: [internal/multiraft/lanes.go](../../internal/multiraft/lanes.go), [internal/raftservice/owner.go](../../internal/raftservice/owner.go)
 - Persistence: [internal/raftstore/node_store.go](../../internal/raftstore/node_store.go), [internal/raftstore/seglog/engine.go](../../internal/raftstore/seglog/engine.go), [internal/raftstore/store.go](../../internal/raftstore/store.go)
 - Transport & membership: [internal/rafttransport/transport.go](../../internal/rafttransport/transport.go), [internal/membershipgrant/grant.go](../../internal/membershipgrant/grant.go)
+- Idle quiescence & node liveness: [internal/multiraft/quiescence.go](../../internal/multiraft/quiescence.go), [internal/raftservice/peer_liveness.go](../../internal/raftservice/peer_liveness.go), [internal/rafttransport/frame.go](../../internal/rafttransport/frame.go)

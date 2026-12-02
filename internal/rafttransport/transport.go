@@ -535,9 +535,13 @@ type ordinaryPeer struct {
 	connections   atomic.Uint64
 	sentFrames    atomic.Uint64
 	sentBytes     atomic.Uint64
-	failureMu     sync.Mutex
-	lastFailure   PeerFailure
-	_             [64]byte
+	// lastQueued is the transport-epoch monotonic time, in nanoseconds, at
+	// which the last frame of any kind was queued for this peer. Zero means
+	// never. PingIdlePeers reads it to send a ping only after silence.
+	lastQueued  atomic.Int64
+	failureMu   sync.Mutex
+	lastFailure PeerFailure
+	_           [64]byte
 }
 
 const (
@@ -576,6 +580,10 @@ type OrdinaryTransport struct {
 
 	// mu serializes cold control-plane peer membership changes.
 	mu sync.Mutex
+	// epoch anchors lastQueued on the monotonic clock. pingScratch is reused
+	// under mu by PingIdlePeers.
+	epoch       time.Time
+	pingScratch []*ordinaryPeer
 	// enforceGlobalBytes is a monotonic latch enabled only when the sum of
 	// configured per-peer byte limits exceeds queueLimits.GlobalBytes. While
 	// false, per-peer limits mathematically bound global frames and bytes, so
@@ -617,6 +625,7 @@ func NewOrdinaryTransport(options OrdinaryTransportOptions) (*OrdinaryTransport,
 		peers:   make([]*ordinaryPeer, 0, len(options.Peers)),
 		byNode:  make(map[NodeID]*ordinaryPeer, len(options.Peers)),
 		started: make(chan struct{}), ctx: ctx, cancel: cancel,
+		epoch: time.Now(),
 	}
 	for _, node := range options.Peers {
 		peer := transport.newPeer(node)
@@ -1296,7 +1305,79 @@ func (transport *OrdinaryTransport) publishReservation(
 	peer.bytes += frameBytes
 	peer.queuedCount.Store(int32(peer.count))
 	peer.queuedBytes.Store(peer.bytes)
+	peer.lastQueued.Store(transport.sinceEpoch(time.Now()))
 	peer.mu.Unlock()
+	return nil
+}
+
+// sinceEpoch returns now on the transport's monotonic epoch, never zero.
+func (transport *OrdinaryTransport) sinceEpoch(now time.Time) int64 {
+	return max(int64(now.Sub(transport.epoch)), 1)
+}
+
+// PingIdlePeers queues one node-pair ping, carrying bootIncarnation, to every
+// running peer whose queue has carried no frame for at least idle by now. It
+// returns how many pings were queued. A peer whose queue is full is skipped:
+// it is already carrying traffic. A ping proves to the receiver only that
+// this process and its transport are alive, never that a group makes
+// progress.
+func (transport *OrdinaryTransport) PingIdlePeers(now time.Time, bootIncarnation uint64, idle time.Duration) int {
+	if transport == nil || transport.state.Load() != transportRunning ||
+		context.Cause(transport.ctx) != nil || bootIncarnation == 0 || idle <= 0 {
+		return 0
+	}
+	transport.mu.Lock()
+	peers := transport.pingScratch[:0]
+	for _, peer := range transport.peers {
+		if peer != nil {
+			peers = append(peers, peer)
+		}
+	}
+	transport.pingScratch = peers
+	transport.mu.Unlock()
+	at := transport.sinceEpoch(now)
+	sent := 0
+	for _, peer := range peers {
+		last := peer.lastQueued.Load()
+		if last != 0 && at-last < int64(idle) {
+			continue
+		}
+		if transport.sendPing(peer.node, bootIncarnation) == nil {
+			sent++
+		}
+	}
+	return sent
+}
+
+func (transport *OrdinaryTransport) sendPing(node NodeID, bootIncarnation uint64) error {
+	plan := outboundFramePlan{
+		kind: frameKindPing, destination: node,
+		payloadSize: PingPayloadBytes, frameSize: FrameHeaderBytes + PingPayloadBytes,
+	}
+	ownedSize, _, _ := framedFrameCapacity(plan.frameSize, transport.frames.retain)
+	peer, err := transport.reserveOutbound(plan, ownedSize)
+	if err != nil {
+		return err
+	}
+	storage, err := transport.frames.getFramedShard(plan.frameSize, int(peer.cacheShard))
+	if err != nil {
+		transport.unwindReservation(peer, ownedSize)
+		return err
+	}
+	frame, err := AppendPing(storage.bytes[:0], bootIncarnation)
+	if err != nil || len(frame) != plan.frameSize ||
+		len(storage.record) < StreamRecordHeaderBytes+plan.frameSize {
+		transport.unwindReservation(peer, ownedSize)
+		transport.frames.put(storage)
+		return ErrInvalidTransport
+	}
+	storage.bytes = frame
+	binary.BigEndian.PutUint32(storage.record[:StreamRecordHeaderBytes], uint32(plan.frameSize))
+	if err := transport.publishReservation(peer, storage, plan.frameSize, ownedSize); err != nil {
+		transport.frames.put(storage)
+		return err
+	}
+	peer.notify()
 	return nil
 }
 

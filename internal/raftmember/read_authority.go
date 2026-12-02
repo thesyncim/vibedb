@@ -345,6 +345,15 @@ func (runtime *Runtime) ReadAuthorityEnabled() bool {
 	return runtime != nil && runtime.authority != nil && !runtime.authority.disabled
 }
 
+// DropReadAuthorityHolder discards this member's holder round and renewal. A
+// leader calls it on entering idle quiescence: a quiesced leader never extends
+// its lease, so it also stops serving lease reads until a fresh round, started
+// after the group wakes, reaches quorum. Voter promises are untouched and keep
+// fencing elections until they expire.
+func (runtime *Runtime) DropReadAuthorityHolder() {
+	runtime.invalidateAuthority()
+}
+
 // ReadAuthorityRoundMetrics returns the actual protocol-round counters for
 // this Runtime. It has no side effects and never enters the Owner or transport.
 func (runtime *Runtime) ReadAuthorityRoundMetrics() ReadAuthorityRoundMetrics {

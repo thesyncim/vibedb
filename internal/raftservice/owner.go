@@ -969,6 +969,11 @@ type Owner struct {
 	transferNotify chan struct{}
 	wakeAllNotify  chan struct{}
 	wakeAllPending atomic.Bool
+	// nodeWakes holds node-scoped liveness wakes. They share wakeAllNotify as
+	// their signal; nodeWakePending is the level that survives a coalesced
+	// signal.
+	nodeWakes       nodeWakeSet
+	nodeWakePending atomic.Bool
 
 	mu                   sync.Mutex
 	publishMu            sync.RWMutex
@@ -1102,6 +1107,18 @@ type wakeGroupHost interface {
 
 type wakeAllHost interface {
 	WakeAll() int
+}
+
+// markedMessageHost adopts an ordinary message with the quiescence marker the
+// transport delivered beside it.
+type markedMessageHost interface {
+	AdoptMarkedMessage(raftmember.GroupKey, *pb.Message, raftmember.QuiescenceMarker) error
+}
+
+// quiescentWakeHost wakes the quiesced groups a node-scoped liveness event
+// selects.
+type quiescentWakeHost interface {
+	WakeQuiescentGroups(multiraft.QuiescentMatch) int
 }
 
 type MembershipAuthority interface {
@@ -1953,6 +1970,10 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			}
 			readyBlocked = false
 		}
+		if owner.nodeWakePending.Swap(false) {
+			owner.applyNodeWakes()
+			readyBlocked = false
+		}
 		if err := owner.advancePendingLeaderTransfers(); err != nil {
 			return owner.stop(err)
 		}
@@ -2194,6 +2215,9 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 		case <-owner.wakeAllNotify:
 			if owner.wakeAllPending.Swap(false) && hasWakeAll {
 				wakeAllHost.WakeAll()
+			}
+			if owner.nodeWakePending.Swap(false) {
+				owner.applyNodeWakes()
 			}
 			readyBlocked = false
 			continue
@@ -2584,7 +2608,11 @@ func (owner *Owner) handle(request ownerRequest) error {
 			// peer heartbeats keep quiescence permanently busy.
 			reply.err = nil
 		} else if request.inbound.Message != nil {
-			reply.err = owner.host.AdoptMessage(request.group, request.inbound.Message)
+			if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence.Present() {
+				reply.err = marked.AdoptMarkedMessage(request.group, request.inbound.Message, request.inbound.Quiescence)
+			} else {
+				reply.err = owner.host.AdoptMessage(request.group, request.inbound.Message)
+			}
 		} else if authorityHost, ok := owner.host.(authenticatedAuthorityInboundHost); ok &&
 			request.inbound.From != 0 {
 			reply.err = authorityHost.AdoptAuthenticatedAuthorityMessage(
@@ -5429,6 +5457,10 @@ func inboundFixedPayloadBytes(inbound rafttransport.Inbound) int {
 // HandleInbound is the authenticated rafttransport receiver callback. Inbound
 // already owns its protobuf message, so ingress transfers it without a clone.
 func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inbound) error {
+	if inbound.Ping != 0 {
+		// A node-pair ping carries no group; only node liveness reads it.
+		return nil
+	}
 	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
@@ -5452,6 +5484,10 @@ func (owner *Owner) HandleInbound(ctx context.Context, inbound rafttransport.Inb
 // acceptance means bounded local ownership, not Raft processing. A later Host
 // refusal is a lane invariant failure and stops the Owner.
 func (owner *Owner) TryInbound(inbound rafttransport.Inbound) error {
+	if inbound.Ping != 0 {
+		// A node-pair ping carries no group; only node liveness reads it.
+		return nil
+	}
 	if inboundPayloadCount(inbound) != 1 {
 		return ErrInvalidOwner
 	}
@@ -5500,6 +5536,37 @@ func (owner *Owner) NotifyPeerDisconnect() {
 		default:
 		}
 	}
+}
+
+// notifyNodeWake records one node-scoped liveness wake and signals the owner
+// without blocking. The pending set is level-triggered: a coalesced signal
+// never loses a node.
+func (owner *Owner) notifyNodeWake(node rafttransport.NodeID, kind nodeWakeKind) {
+	if owner == nil {
+		return
+	}
+	owner.nodeWakes.add(node, kind)
+	owner.nodeWakePending.Store(true)
+	if owner.wakeAllNotify != nil {
+		select {
+		case owner.wakeAllNotify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// applyNodeWakes runs on the owner goroutine and wakes the quiesced groups
+// the pending node events select.
+func (owner *Owner) applyNodeWakes() {
+	led, member, resolver := owner.nodeWakes.take()
+	if len(led) != 0 || len(member) != 0 {
+		if host, ok := owner.host.(quiescentWakeHost); ok {
+			host.WakeQuiescentGroups(nodeWakeMatch(resolver, led, member))
+		} else if all, ok := owner.host.(wakeAllHost); ok {
+			all.WakeAll()
+		}
+	}
+	owner.nodeWakes.release(led, member)
 }
 
 // hasActiveGroups reports whether this lane has at least one non-quiescent

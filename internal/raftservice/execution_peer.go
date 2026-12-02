@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -24,6 +25,11 @@ type AuthenticatedExecutionPeerOptions struct {
 	Receiver          rafttransport.OrdinaryReceiverOptions
 	HandshakeDeadline rafttransport.DeadlineFunc
 	MaxInboundStreams int
+	// TickInterval is the wall time of one Pulse. When nonzero it enables
+	// node-pair liveness: pings after LivenessBounds' idle interval, and a
+	// lapse or disconnect wakes only the quiesced groups the peer leads.
+	// Zero keeps the fallback of waking every group on a disconnect.
+	TickInterval time.Duration
 }
 
 type AuthenticatedExecutionPeerRuntime struct {
@@ -56,7 +62,7 @@ func NewAuthenticatedExecutionPeerRuntime(options AuthenticatedExecutionPeerOpti
 	userTransportDisconnect := transportOptions.OnPeerDisconnect
 	transportOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
 		if active := peerOwners.Load(); active != nil {
-			active.NotifyPeerDisconnect()
+			active.peerDisconnected(node)
 		}
 		if userTransportDisconnect != nil {
 			userTransportDisconnect(node)
@@ -74,13 +80,17 @@ func NewAuthenticatedExecutionPeerRuntime(options AuthenticatedExecutionPeerOpti
 		_ = transport.Close()
 		return nil, err
 	}
+	owners.installLiveness(
+		options.Registry.LocalNode(), options.TickInterval, options.Transport.Peers,
+		options.Registry, transport,
+	)
 	peerOwners.Store(owners)
 	receiverOptions := options.Receiver
 	receiverOptions.Registry = options.Registry
 	receiverOptions.Handle = owners.HandleInbound
 	userReceiverDisconnect := receiverOptions.OnPeerDisconnect
 	receiverOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
-		owners.NotifyPeerDisconnect()
+		owners.peerDisconnected(node)
 		if userReceiverDisconnect != nil {
 			userReceiverDisconnect(node)
 		}

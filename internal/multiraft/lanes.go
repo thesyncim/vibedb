@@ -315,6 +315,15 @@ func (lane *ExecutionLane) AdoptMessage(key raftmember.GroupKey, message *pb.Mes
 	return lane.set.AdoptMessage(key, message)
 }
 
+func (lane *ExecutionLane) AdoptMarkedMessage(
+	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
+) error {
+	if err := lane.accepts(key); err != nil {
+		return err
+	}
+	return lane.set.AdoptMarkedMessage(key, message, marker)
+}
+
 func (lane *ExecutionLane) AdoptAuthorityMessage(
 	key raftmember.GroupKey,
 	message *raftauthority.Message,
@@ -633,6 +642,18 @@ func (lane *ExecutionLane) WakeAll() int {
 	}
 	return entry.host.WakeAll()
 }
+func (lane *ExecutionLane) WakeQuiescentGroups(match QuiescentMatch) int {
+	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
+		return 0
+	}
+	entry := &lane.set.lanes[lane.index]
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if lane.set.state.Load() != executionLanesOpen {
+		return 0
+	}
+	return entry.host.WakeQuiescentGroups(match)
+}
 func (lane *ExecutionLane) IsIdleQuiescent(key raftmember.GroupKey) (bool, error) {
 	if err := lane.accepts(key); err != nil {
 		return false, err
@@ -836,7 +857,17 @@ type ExecutionLaneStats struct {
 // per-lane limits. Count must be a power of two so routing is one stable mask.
 // Every lane independently enforces MaxGroupBytes and aggregate MaxQueueBytes.
 func NewExecutionLanes(count int, limits Limits) (*ExecutionLanes, error) {
+	limits = sharedBootIncarnation(limits)
 	return newExecutionLanes(count, func() (*Host, error) { return NewHost(limits) })
+}
+
+// sharedBootIncarnation makes every lane of one node bind the same boot
+// incarnation into its quiescence markers.
+func sharedBootIncarnation(limits Limits) Limits {
+	if limits.BootIncarnation == 0 {
+		limits.BootIncarnation = NewBootIncarnation()
+	}
+	return limits
 }
 
 // NewExecutionLanesWithResultSettlementSink constructs lanes sharing one
@@ -851,6 +882,7 @@ func NewExecutionLanesWithServingSinks(
 	limits Limits,
 	sinks ServingSinks,
 ) (*ExecutionLanes, error) {
+	limits = sharedBootIncarnation(limits)
 	return newExecutionLanes(count, func() (*Host, error) {
 		return NewHostWithServingSinks(limits, sinks)
 	})
@@ -1052,6 +1084,21 @@ func (set *ExecutionLanes) EnqueueMessage(key raftmember.GroupKey, message *pb.M
 
 func (set *ExecutionLanes) AdoptMessage(key raftmember.GroupKey, message *pb.Message) error {
 	return set.withGroup(key, func(host *Host) error { return host.AdoptMessage(key, message) })
+}
+
+func (set *ExecutionLanes) AdoptMarkedMessage(
+	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
+) error {
+	return set.withGroup(key, func(host *Host) error { return host.AdoptMarkedMessage(key, message, marker) })
+}
+
+// BootIncarnation reports the boot incarnation every lane binds into its
+// quiescence markers.
+func (set *ExecutionLanes) BootIncarnation() uint64 {
+	if set == nil || len(set.lanes) == 0 || set.lanes[0].host == nil {
+		return 0
+	}
+	return set.lanes[0].host.BootIncarnation()
 }
 
 func (set *ExecutionLanes) AdoptAuthorityMessage(
@@ -1321,6 +1368,23 @@ func (set *ExecutionLanes) WakeAll() int {
 		lane.mu.Lock()
 		if set.state.Load() == executionLanesOpen {
 			total += lane.host.WakeAll()
+		}
+		lane.mu.Unlock()
+	}
+	return total
+}
+
+// WakeQuiescentGroups applies Host.WakeQuiescentGroups to every lane.
+func (set *ExecutionLanes) WakeQuiescentGroups(match QuiescentMatch) int {
+	if set == nil || set.state.Load() != executionLanesOpen {
+		return 0
+	}
+	total := 0
+	for index := range set.lanes {
+		lane := &set.lanes[index]
+		lane.mu.Lock()
+		if set.state.Load() == executionLanesOpen {
+			total += lane.host.WakeQuiescentGroups(match)
 		}
 		lane.mu.Unlock()
 	}

@@ -14,7 +14,7 @@ disk sql-catalog=format=0;codec=vibejson;unknown-fields=reject
 disk transaction-commit-timestamp=decision+apply-release-command-48+wall-i64+logical-i32;control=372+commit-ts-360;target-prepare-ts=268;completion-result=36+ts-24;request-result=172+commit-ts-160;commit-clock=max-entry-clock-commit-ts;below-prepare=refused
 wire backup-export=request=160;response=352;group-cut=280+ownership-epoch+owned-range
 wire build-preface=bytes=104;endian=big;grammar=exact
-wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;snapshot-state=2;entry-stamp=hlc-prefix-uvarint+delta-on-commit-clock
+wire raft=ordinary+snapshot;identity=mtls;frames=4;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;quiescence-marker=ordinary-flag-1+header-132+heartbeat-exact-tuple-term-commit-leader-boot-incarnation;ping=kind-4+payload-8+boot-incarnation+node-pair;snapshot-state=2;entry-stamp=hlc-prefix-uvarint+delta-on-commit-clock
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS
 wire shard-control=identity=mtls;frames=current
 wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16;transaction-recovery-summary=146+prepare-ts-122+commit-ts-134

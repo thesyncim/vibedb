@@ -359,7 +359,18 @@ type realQuiescenceHarness struct {
 	// each one is a survivor starting (or restarting) an election attempt.
 	campaigns   int
 	cmdIdentity sqldriver.ReplicatedShardStoreIdentity
+	// drop, when set, discards the message from host index from to host
+	// index to: an asymmetric partition.
+	drop func(from, to int, outbound raftmember.OutboundMessage) bool
+	// reopen restarts one member's Runtime from its durable state.
+	reopen []func() *raftmember.Runtime
+	limits Limits
 }
+
+// quiescenceAgreementTicks is the number of ticks after the idle threshold a
+// group needs to agree: one for the leader's marked heartbeat and one for the
+// echoes to complete the leader's acknowledgements.
+const quiescenceAgreementTicks = 2
 
 func newRealQuiescenceHarness(t *testing.T, quiescenceTicks int) *realQuiescenceHarness {
 	t.Helper()
@@ -369,9 +380,13 @@ func newRealQuiescenceHarness(t *testing.T, quiescenceTicks int) *realQuiescence
 	hosts := make([]*Host, replicas)
 	var cmdIdentity sqldriver.ReplicatedShardStoreIdentity
 	var groupKey raftmember.GroupKey
+	reopen := make([]func() *raftmember.Runtime, replicas)
+	limits := testHostLimits()
+	limits.IdleQuiescenceTicks = quiescenceTicks
 
 	for index := range replicas {
-		runtime, base, _ := newRealTransferRuntime(t, identities[index], voters)
+		runtime, base, restart := newRealTransferRuntime(t, identities[index], voters)
+		reopen[index] = restart
 		limits := testHostLimits()
 		limits.IdleQuiescenceTicks = quiescenceTicks
 		host, err := NewHost(limits)
@@ -397,6 +412,8 @@ func newRealQuiescenceHarness(t *testing.T, quiescenceTicks int) *realQuiescence
 		memberIndex: map[uint64]int{voters[0]: 0, voters[1]: 1, voters[2]: 2},
 		isolated:    make(map[int]bool),
 		cmdIdentity: cmdIdentity,
+		reopen:      reopen,
+		limits:      limits,
 	}
 	if err := hosts[0].RequestCampaign(h.group); err != nil {
 		t.Fatal(err)
@@ -450,11 +467,11 @@ func (h *realQuiescenceHarness) drainAll() (steps int, outbounds int) {
 					}
 				}
 				dst, found := h.memberIndex[outbound.To]
-				if !found || h.isolated[dst] {
+				if !found || h.isolated[dst] || (h.drop != nil && h.drop(i, dst, outbound)) {
 					continue
 				}
 				if outbound.Message != nil {
-					if err := h.hosts[dst].AdoptMessage(h.group, outbound.Message); err != nil {
+					if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, outbound.Quiescence); err != nil {
 						h.t.Fatalf("deliver %d->%d: %v", i, dst, err)
 					}
 				}
@@ -529,7 +546,7 @@ func TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately(t *testing.T) {
 	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
 
 	// Drive ticks until leader + followers reach idle quiescence.
-	for range DefaultIdleQuiescenceTicks + followerQuiescenceMargin + 2 {
+	for range DefaultIdleQuiescenceTicks + quiescenceAgreementTicks + 2 {
 		h.tickAll()
 	}
 	for i, host := range h.hosts {
@@ -578,7 +595,7 @@ func TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately(t *testing.T) {
 	}
 
 	// Re-quiesce, then verify ReadIndex wakes immediately and completes across quorum.
-	for range DefaultIdleQuiescenceTicks + followerQuiescenceMargin + 2 {
+	for range DefaultIdleQuiescenceTicks + quiescenceAgreementTicks + 2 {
 		h.tickAll()
 	}
 	for i, host := range h.hosts {
@@ -614,7 +631,7 @@ func TestThreeRealHostsQuiesceStopHeartbeatsAndWakeImmediately(t *testing.T) {
 				}
 				dst := h.memberIndex[outbound.To]
 				if outbound.Message != nil {
-					if err := h.hosts[dst].AdoptMessage(h.group, outbound.Message); err != nil {
+					if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, outbound.Quiescence); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -630,7 +647,7 @@ func TestThreeRealHostsFailoverAndPartitionRecoveryFromQuiescentState(t *testing
 	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
 
 	// Reach full 3-node quiescence.
-	for range DefaultIdleQuiescenceTicks + followerQuiescenceMargin + 2 {
+	for range DefaultIdleQuiescenceTicks + quiescenceAgreementTicks + 2 {
 		h.tickAll()
 	}
 	for i, host := range h.hosts {
@@ -692,7 +709,7 @@ func TestThreeRealHostsFailoverAndPartitionRecoveryFromQuiescentState(t *testing
 // after WakeGroup bounds failover.
 func TestThreeRealHostsQuiescentFollowerWokenByPreVoteElectsAfterItsLease(t *testing.T) {
 	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
-	for range DefaultIdleQuiescenceTicks + followerQuiescenceMargin + 2 {
+	for range DefaultIdleQuiescenceTicks + quiescenceAgreementTicks + 2 {
 		h.tickAll()
 	}
 	for i, host := range h.hosts {
@@ -751,11 +768,10 @@ func TestThreeRealHostsQuiescentFollowerWokenByPreVoteElectsAfterItsLease(t *tes
 }
 
 // TestThreeRealHostsWokenFollowerDoesNotRequiesceWithoutLeaderHeartbeat covers
-// a quiescence threshold shorter than the follower heartbeat-age window. The
-// woken follower keeps the heartbeat age it quiesced with, so its idle ticks
-// can refill while that age is still inside the window. Without a fresh leader
-// keepalive it must stay awake until its election timer fires; re-quiescing
-// would leave a leaderless group with nothing left to wake it.
+// a short quiescence threshold. A woken follower agrees to quiesce again only
+// on a leader heartbeat carrying a marker. With its leader gone it must stay
+// awake until its election timer fires; re-quiescing would leave a leaderless
+// group with nothing left to wake it.
 func TestThreeRealHostsWokenFollowerDoesNotRequiesceWithoutLeaderHeartbeat(t *testing.T) {
 	const quiescenceTicks = 4
 	settle := func(h *realQuiescenceHarness) {
@@ -777,17 +793,6 @@ func TestThreeRealHostsWokenFollowerDoesNotRequiesceWithoutLeaderHeartbeat(t *te
 
 	h := newRealQuiescenceHarness(t, quiescenceTicks)
 	settle(h)
-	// Precondition for the hazard: refilling idleTicks after the wake keeps
-	// the follower's carried heartbeat age inside the quiescence window.
-	group, err := h.hosts[1].lookup(h.group)
-	if err != nil {
-		t.Fatal(err)
-	}
-	maxHeartbeatAge := max(raftmodel.HeartbeatTick+followerQuiescenceMargin, raftmodel.ElectionTick-2)
-	if group.idleHeartbeatAge+quiescenceTicks > maxHeartbeatAge {
-		t.Fatalf("quiescent follower heartbeat age %d leaves no re-quiescence window for threshold %d",
-			group.idleHeartbeatAge, quiescenceTicks)
-	}
 	oldStatus, err := h.hosts[0].Status(h.group)
 	if err != nil {
 		t.Fatal(err)
@@ -844,7 +849,7 @@ func TestHostWakeAllUnquiescesAndResetsPreQuiescenceIdleTicks(t *testing.T) {
 	// Part 1: WakeAll immediately wakes all quiescent groups on surviving followers
 	// so they elect a new leader after the old leader is isolated.
 	h := newRealQuiescenceHarness(t, DefaultIdleQuiescenceTicks)
-	for range DefaultIdleQuiescenceTicks + followerQuiescenceMargin + 2 {
+	for range DefaultIdleQuiescenceTicks + quiescenceAgreementTicks + 2 {
 		h.tickAll()
 	}
 	for i, host := range h.hosts {
@@ -1018,7 +1023,7 @@ func TestThreeRealHostsAsymmetricClockSkewConvergesWithoutPreVoteChurn(t *testin
 									preVotes++
 								}
 								dst := h.memberIndex[outbound.To]
-								if err := h.hosts[dst].AdoptMessage(h.group, outbound.Message); err != nil {
+								if err := h.hosts[dst].AdoptMarkedMessage(h.group, outbound.Message, outbound.Quiescence); err != nil {
 									t.Fatalf("deliver %d->%d: %v", i, dst, err)
 								}
 							}
