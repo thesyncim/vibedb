@@ -543,9 +543,14 @@ func TestSemanticDispatchRetainsSharedAdmissionUntilRelease(t *testing.T) {
 	if !fixture.server.frames.reserve(rest) {
 		t.Fatal("reserve remainder")
 	}
-	if _, err := fixture.server.DispatchReplicated(t.Context(), call); !errors.Is(err, errFrameBudget) {
-		t.Fatalf("full shared frame budget error=%v", err)
+	used := fixture.server.frames.used.Load()
+	refused, err := fixture.server.DispatchReplicated(t.Context(), call)
+	if err != nil || refused == nil || refused.Reply().Response.Kind != ReplicatedRefusal ||
+		refused.Reply().Response.Refusal != ReplicatedRefusalFrameBudget ||
+		refused.Reply().Response.HasState || fixture.server.frames.used.Load() != used {
+		t.Fatalf("full shared frame budget reply=%+v err=%v used=%d", refused, err, fixture.server.frames.used.Load())
 	}
+	refused.Release()
 	fixture.server.frames.release(rest)
 	lease.Release()
 	if got := fixture.server.frames.used.Load(); got != 0 {

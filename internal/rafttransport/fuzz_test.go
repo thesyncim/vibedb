@@ -31,15 +31,6 @@ func FuzzDecodeInbound(f *testing.F) {
 	f.Add([]byte(nil))
 	f.Add([]byte("VDRF"))
 	f.Add(wireBytes(nil, 14, []byte{0x80}))
-	closed := closedTimestampTestFrame(f, sender, group, from, to)
-	f.Add(closed)
-	for _, offset := range []int{6, FrameHeaderBytes, FrameHeaderBytes + 4, FrameHeaderBytes + 76,
-		FrameHeaderBytes + 84, FrameHeaderBytes + 96, FrameHeaderBytes + 104} {
-		damaged := bytes.Clone(closed)
-		damaged[offset] ^= 0xff
-		f.Add(damaged)
-	}
-	f.Add(closed[:len(closed)-1])
 	marked, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
 		Group: group, From: from, To: to,
 		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: markerPtr(quiescenceTestMarker(from)),
@@ -59,6 +50,10 @@ func FuzzDecodeInbound(f *testing.F) {
 	}
 	f.Add(ping)
 	f.Add(ping[:len(ping)-1])
+	// A ping kind byte on an ordinary payload must not decode as either.
+	mislabeled := bytes.Clone(frameTestEncode(f, sender, group, frameTestMessage(pb.MsgApp, from, to)))
+	mislabeled[6] = frameKindPing
+	f.Add(mislabeled)
 
 	f.Fuzz(func(t *testing.T, frame []byte) {
 		inbound, err := receiver.DecodeInbound(testPeerIdentity(receiver, sender.LocalNode()), frame)
@@ -70,19 +65,6 @@ func FuzzDecodeInbound(f *testing.F) {
 			if err != nil || inbound.Message != nil || inbound.Group != (raftmember.GroupKey{}) ||
 				!bytes.Equal(canonical, frame) {
 				t.Fatalf("accepted ping is not the unique canonical encoding: %+v %v", inbound, err)
-			}
-			return
-		}
-		if inbound.ClosedTimestamp.Present() {
-			if inbound.Group != group || inbound.From != from || inbound.Message != nil ||
-				inbound.Authority != nil || !inbound.ClosedTimestamp.Valid() {
-				t.Fatalf("decoder admitted unexpected closed timestamp: %+v", inbound)
-			}
-			reencoded, destination, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-				Group: inbound.Group, From: inbound.From, To: to, ClosedTimestamp: inbound.ClosedTimestamp,
-			})
-			if err != nil || destination != receiver.LocalNode() || !bytes.Equal(reencoded, frame) {
-				t.Fatalf("accepted closed-timestamp frame is not the unique canonical encoding: %v", err)
 			}
 			return
 		}

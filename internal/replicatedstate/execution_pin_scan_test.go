@@ -124,10 +124,10 @@ func TestActiveExecutionPinScanIsBoundedResumableExactAndDurable(t *testing.T) {
 		Operation: executionpin.OperationRelease, Binding: released.Binding, PinID: released.PinID,
 		AuthorityNode: executionpin.ID(id128(0xd0)), AuthorityGeneration: 7,
 		ExpectedController: released.Controller, ExpectedControllerEpoch: released.ControllerEpoch,
-		ExpectedLeaseAppliedThrough: released.LeaseAppliedThrough,
-		ExpectedLeaseRevision:       released.LeaseRevision,
-		PrepareTerminalDigest:       executionpin.Digest{0x77},
-		AcquireCertificateDigest:    acquireDigest,
+		ExpectedLeaseExpiry:      released.LeaseExpiry,
+		ExpectedLeaseRevision:    released.LeaseRevision,
+		PrepareTerminalDigest:    executionpin.Digest{0x77},
+		AcquireCertificateDigest: acquireDigest,
 	})
 	if _, err = store.machine.ApplyNormal(normalMeta(sequence+1), release); err != nil {
 		t.Fatal(err)

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/routegate"
@@ -338,7 +339,7 @@ func TestRequestLedgerSchemaReleaseEvidenceBindsFullExecutionPinProof(t *testing
 	acquire := executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: pinBinding, PinID: fullPin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
-		NextController: controller, NextControllerEpoch: 1, NextLeaseSpan: 97,
+		NextController: controller, NextControllerEpoch: 1, NextLeaseExpiry: 97,
 	}
 	acquireBytes := executionPinCommand(fixture.binding, client, 2, 2, acquire)
 	if _, err = fixture.machine.ApplyNormal(normalMeta(3), acquireBytes); err != nil {
@@ -353,7 +354,7 @@ func TestRequestLedgerSchemaReleaseEvidenceBindsFullExecutionPinProof(t *testing
 		Operation: executionpin.OperationRelease, Binding: pinBinding, PinID: fullPin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
 		ExpectedController: controller, ExpectedControllerEpoch: 1,
-		ExpectedLeaseAppliedThrough: 100, ExpectedLeaseRevision: 1,
+		ExpectedLeaseExpiry: 97, ExpectedLeaseRevision: 1,
 		PrepareTerminalDigest:    executionpin.Digest(prepared.PreparedDigest),
 		AcquireCertificateDigest: acquireDigest,
 	}
@@ -403,7 +404,7 @@ func TestRequestLedgerSchemaReleaseEvidenceBindsFullExecutionPinProof(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	transition := executionpin.Apply(record, true, release, 4, authority, executionpin.Digest{9})
+	transition := executionpin.Apply(record, true, release, 4, hlc.Timestamp{}, authority, executionpin.Digest{9})
 	proof, err := executionpin.CompletionFromRecord(executionpin.OperationRelease, transition.Record)
 	if err != nil {
 		t.Fatal(err)

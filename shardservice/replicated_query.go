@@ -48,10 +48,12 @@ type replicatedSQLLease struct {
 	cursor    sqldriver.Cursor
 	cancel    query.CancelFlag
 	// memory is the attempt's reservation against the node query share.
-	memory   nodemem.Reservation
-	pointBuf []byte
-	pointCut raftservice.LinearizablePointReadCut
-	dataCut  raftservice.LinearizableDataReadCut
+	memory nodemem.Reservation
+	// pointValue is the part of bytes charged for the located point value.
+	pointValue int64
+	pointBuf   []byte
+	pointCut   raftservice.LinearizablePointReadCut
+	dataCut    raftservice.LinearizableDataReadCut
 }
 
 var replicatedSQLRequestPool = sync.Pool{
@@ -73,11 +75,37 @@ func acquireReplicatedSQLLease(budget *replicatedFrameByteBudget, bytes int64) *
 	return lease
 }
 
+// AdmitRead implements replicatedstate.PointReadAdmission for the point
+// source: once the row is located it charges the value's exact length against
+// the SQL frame budget before the value is copied, replacing the charge of a
+// discarded earlier attempt. It never waits; a full budget refuses the read.
+func (l *replicatedSQLLease) AdmitRead(valueBytes int) bool {
+	if l.budget == nil || valueBytes < 0 {
+		return false
+	}
+	if l.pointValue != 0 {
+		l.budget.releaseSQL(l.pointValue)
+		l.bytes -= l.pointValue
+		l.pointValue = 0
+	}
+	if valueBytes == 0 {
+		return true
+	}
+	charge := int64(valueBytes)
+	if !l.budget.tryReserveSQL(charge) {
+		return false
+	}
+	l.bytes += charge
+	l.pointValue = charge
+	return true
+}
+
 func (l *replicatedSQLLease) Release() {
 	if l.budget != nil {
 		l.budget.releaseSQL(l.bytes)
 		l.budget = nil
 		l.bytes = 0
+		l.pointValue = 0
 		l.directSQL = nil
 		l.pointCut = raftservice.LinearizablePointReadCut{}
 		_ = l.dataCut.Close()
@@ -303,16 +331,6 @@ func (budget replicatedSQLBudget) reservationBytes() int64 {
 	return bytes
 }
 
-// reservationBytesForPoint includes the full catalog-frozen point document
-// bound in the admission charge. The point cut returns a detached value before
-// the SQL session can copy it, so this charge must be secured before either
-// operation starts. Keep the ordinary query reservation unchanged: its result,
-// work, intermediate, and aggregate budgets still control SQL execution and
-// tier growth independently of this source-side bound.
-func (budget replicatedSQLBudget) reservationBytesForPoint(maxDocumentBytes uint32) (int64, bool) {
-	return budget.reservationBytesChecked(maxDocumentBytes)
-}
-
 func (budget replicatedSQLBudget) reservationBytesChecked(extra uint32) (int64, bool) {
 	if budget.resultBytes < 0 || budget.workingBytes < 0 {
 		return 0, false
@@ -362,10 +380,11 @@ type ReplicatedFollowerDataCut struct {
 }
 
 // ReplicatedSQLFollowerReadOwner is an optional owner interface that serves
-// local follower (or leader) data snapshots without a Raft ReadIndex round-trip
-// once the requested ReadCut has been validated against ClosedTimestampTracker.
+// local follower (or leader) data snapshots without a Raft ReadIndex round-trip.
+// It must refuse readCut with raftservice.ErrReadCutNotClosed unless the
+// closed timestamp the replica published at its applied index covers it.
 type ReplicatedSQLFollowerReadOwner interface {
-	ReadFollowerData(context.Context, raftservice.ServingFence) (*ReplicatedFollowerDataCut, error)
+	ReadFollowerData(ctx context.Context, fence raftservice.ServingFence, readCut hlc.Timestamp) (*ReplicatedFollowerDataCut, error)
 }
 
 type replicatedSQLFollowerReadIntoOwner interface {
@@ -502,23 +521,9 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		if inner.ReadCut.IsEmpty() {
 			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: replicated ReadStale requires an explicit read cut"))
 		}
-		tracker := server.closedTimestamps.Load()
-		if tracker == nil {
-			if provider, ok := owner.(interface {
-				ClosedTimestampTracker() *hlc.ClosedTimestampTracker
-			}); ok {
-				tracker = provider.ClosedTimestampTracker()
-			}
-		}
-		closedCut, cutErr := admitFollowerReadCut(tracker, ClosedTimestampGroupID(request.Fence.Group), inner.ReadCut)
-		if cutErr != nil {
-			var ae *AdmissionError
-			if errors.As(cutErr, &ae) {
-				return sqlErrorResponse(ae.Response())
-			}
-			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()))
-		}
-		observedTS = closedCut.ReadTS
+		// The owner admits the cut against the closed timestamp its
+		// replica published at its applied index; nothing is cached here.
+		observedTS = inner.ReadCut
 	case ReadFollower:
 		if inner.ExecutionMode != ExecutionReadOnly {
 			return sqlErrorResponse(NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower is only valid for read-only requests"))
@@ -564,15 +569,15 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 			observedTS = obs
 		}
 	}
+	// A point read's located value is charged by its exact length when the
+	// source finds it (replicatedSQLLease.AdmitRead), never by the relation's
+	// document bound. A reservation that can never fit this server's SQL
+	// budget is a deterministic bound; a full budget is a retry-later
+	// admission refusal.
 	charge, chargeOK := budget.reservationBytesChecked(0)
 	pointRead := replicatedSQLPointReadEligible(inner)
-	if pointRead {
-		if _, pointOwner := owner.(replicatedSQLPointReadOwner); pointOwner {
-			charge, chargeOK = budget.reservationBytesForPoint(inner.PrimaryKeyRead.MaxDocumentBytes)
-		}
-	}
-	if !chargeOK {
-		return refuse(ReplicatedRefusalAdmissionBound)
+	if !chargeOK || charge > server.frames.sqlLimit() {
+		return refuse(ReplicatedRefusalReadBufferBound)
 	}
 	admission := trace.StartRegion(ctx, "sql.read.admission")
 	admitted := server.frames.reserveSQL(ctx, charge)
@@ -638,7 +643,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 		}
 	} else if inner.ReadPolicy == ReadStale {
 		if followerOwner, ok := owner.(ReplicatedSQLFollowerReadOwner); ok {
-			followerCut, err = followerOwner.ReadFollowerData(ctx, dataFence)
+			followerCut, err = followerOwner.ReadFollowerData(ctx, dataFence, observedTS)
 		} else if followerIntoOwner, ok := owner.(replicatedSQLFollowerReadIntoOwner); ok {
 			err = followerIntoOwner.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
 				Fence:      dataFence,
@@ -646,18 +651,11 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Conte
 				ReadCut:    observedTS,
 				Authorize:  authorize,
 			}, cut)
-		} else if dataOwner, ok := owner.(replicatedSQLReadOwner); ok {
-			dataAuthorize := authorize
-			if directAuthorize != nil {
-				dataAuthorize = nil
-			}
-			err = dataOwner.ReadLinearizableDataInto(ctx, raftservice.LinearizableDataReadRequest{
-				Fence: dataFence, Capability: request.Capability,
-				Authorize: dataAuthorize, ConcurrentAuthorize: directAuthorize,
-			}, cut)
 		} else {
+			// Only a follower read checks the cut against the replica's
+			// closed timestamp; a plain data read cannot.
 			quorum.End()
-			return refuse(ReplicatedRefusalUnavailable)
+			return sqlErrorResponse(NewErrorResponse(ErrorReadCutNotClosed, raftservice.ErrReadCutNotClosed.Error()))
 		}
 	} else {
 		dataOwner, ok := owner.(replicatedSQLReadOwner)
@@ -849,7 +847,8 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 			return refuse(ReplicatedRefusalReadBufferBound)
 		case errors.Is(err, replicatedstate.ErrTransactionIntentActive):
 			return refuse(ReplicatedRefusalReadIntentActive)
-		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull):
+		case errors.Is(err, raftservice.ErrIngressFull), errors.Is(err, raftservice.ErrPendingReadsFull),
+			errors.Is(err, replicatedstate.ErrPointReadNotAdmitted):
 			return refuse(ReplicatedRefusalAdmissionBound)
 		default:
 			return refuse(ReplicatedRefusalUnavailable)
@@ -886,8 +885,8 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 		cutState.Status.LeaderID != cutState.Identity.MemberID {
 		return refuse(ReplicatedRefusalStaleFence)
 	}
-	point, err := cut.PointReadInto(
-		ctx, primary.Relation, primary.Keys[0], int(primary.MaxDocumentBytes), lease.pointBuf[:0],
+	point, err := cut.PointReadAdmittedInto(
+		ctx, primary.Relation, primary.Keys[0], int(primary.MaxDocumentBytes), lease.pointBuf[:0], lease,
 	)
 	if cap(point.Value) <= maxPooledPointReadScratchBytes && cap(point.Value) > cap(lease.pointBuf) {
 		lease.pointBuf = point.Value[:0]

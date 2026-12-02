@@ -26,10 +26,14 @@ const (
 	OperationExpire
 )
 
-// Command is one fixed logical pin transition. A lease is measured only in
-// committed catalog-group log positions. No wall-clock value is admitted to
-// this grammar: recovery/expiry is authorized by the apply index of the
-// transition itself crossing the previously certified lease fence.
+// Command is one fixed logical pin transition. A lease is (ControllerEpoch,
+// LeaseExpiry): the expiry is a wall-time value, in nanoseconds, on the
+// ledger-home group's replicated commit clock. The proposer names the next
+// expiry in NextLeaseExpiry so every proof stays a pure function of the
+// command; apply admits it only when it lies within MaxLeaseTermNanos past the
+// applying entry's commit clock. Recovery and expiry are authorized only by
+// that same replicated clock reaching the certified expiry, never by a local
+// clock.
 type Command struct {
 	Operation Operation
 	Binding   Binding
@@ -41,13 +45,13 @@ type Command struct {
 	AuthorityNode       ID
 	AuthorityGeneration uint64
 
-	ExpectedController          ID
-	ExpectedControllerEpoch     uint64
-	NextController              ID
-	NextControllerEpoch         uint64
-	ExpectedLeaseAppliedThrough uint64
-	ExpectedLeaseRevision       uint64
-	NextLeaseSpan               uint64
+	ExpectedController      ID
+	ExpectedControllerEpoch uint64
+	NextController          ID
+	NextControllerEpoch     uint64
+	ExpectedLeaseExpiry     uint64
+	ExpectedLeaseRevision   uint64
+	NextLeaseExpiry         uint64
 
 	PrepareTerminalDigest    Digest
 	AcquireCertificateDigest Digest
@@ -60,9 +64,9 @@ func (command Command) Valid() bool {
 		return false
 	}
 	expected := command.ExpectedController != (ID{}) &&
-		command.ExpectedControllerEpoch != 0 && command.ExpectedLeaseAppliedThrough != 0
+		command.ExpectedControllerEpoch != 0 && command.ExpectedLeaseExpiry != 0
 	next := command.NextController != (ID{}) &&
-		command.NextControllerEpoch != 0 && command.NextLeaseSpan != 0
+		command.NextControllerEpoch != 0 && command.NextLeaseExpiry != 0
 	switch command.Operation {
 	case OperationAcquire:
 		return !expected && command.ExpectedLeaseRevision == 0 && next &&
@@ -108,8 +112,8 @@ func AppendCommand(dst []byte, command Command) ([]byte, error) {
 	binary.LittleEndian.PutUint64(tail[72:80], command.ExpectedControllerEpoch)
 	copy(tail[80:96], command.NextController[:])
 	binary.LittleEndian.PutUint64(tail[96:104], command.NextControllerEpoch)
-	binary.LittleEndian.PutUint64(tail[104:112], command.ExpectedLeaseAppliedThrough)
-	binary.LittleEndian.PutUint64(tail[112:120], command.NextLeaseSpan)
+	binary.LittleEndian.PutUint64(tail[104:112], command.ExpectedLeaseExpiry)
+	binary.LittleEndian.PutUint64(tail[112:120], command.NextLeaseExpiry)
 	copy(tail[128:160], command.PrepareTerminalDigest[:])
 	copy(tail[160:192], command.AcquireCertificateDigest[:])
 	binary.LittleEndian.PutUint64(tail[192:200], command.ExpectedLeaseRevision)
@@ -140,8 +144,8 @@ func OpenCommand(raw []byte) (Command, error) {
 	command.ExpectedControllerEpoch = binary.LittleEndian.Uint64(tail[72:80])
 	copy(command.NextController[:], tail[80:96])
 	command.NextControllerEpoch = binary.LittleEndian.Uint64(tail[96:104])
-	command.ExpectedLeaseAppliedThrough = binary.LittleEndian.Uint64(tail[104:112])
-	command.NextLeaseSpan = binary.LittleEndian.Uint64(tail[112:120])
+	command.ExpectedLeaseExpiry = binary.LittleEndian.Uint64(tail[104:112])
+	command.NextLeaseExpiry = binary.LittleEndian.Uint64(tail[112:120])
 	if !allZero(tail[120:128]) {
 		return Command{}, ErrCorrupt
 	}

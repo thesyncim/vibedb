@@ -4,13 +4,13 @@ import "testing"
 
 func TestLedgerReleaseAuthorityIsBoundAndAllocationFree(t *testing.T) {
 	acquire := testAcquire()
-	record := Apply(Record{}, false, acquire, 10, testDigest(20), testDigest(21)).Record
+	record := Apply(Record{}, false, acquire, 10, testClock(10), testDigest(20), testDigest(21)).Record
 	certificate, _ := record.AcquireCertificate()
 	digest, _ := AcquireCertificateDigest(certificate)
 	release := Command{Operation: OperationRelease, Binding: record.Binding, PinID: record.PinID,
 		AuthorityNode: acquire.AuthorityNode, AuthorityGeneration: acquire.AuthorityGeneration,
 		ExpectedController: record.Controller, ExpectedControllerEpoch: record.ControllerEpoch,
-		ExpectedLeaseAppliedThrough: record.LeaseAppliedThrough, ExpectedLeaseRevision: record.LeaseRevision,
+		ExpectedLeaseExpiry: record.LeaseExpiry, ExpectedLeaseRevision: record.LeaseRevision,
 		PrepareTerminalDigest: testDigest(31), AcquireCertificateDigest: digest}
 	encoded, err := AppendCommand(nil, release)
 	if err != nil {

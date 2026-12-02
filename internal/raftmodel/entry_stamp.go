@@ -18,7 +18,9 @@ import (
 //
 // The command bytes, their digest and every identity derived from them are
 // unchanged; Raft's own empty entries and configuration entries carry no
-// stamp. The stamp is encoded relative to the commit clock of the replicated
+// stamp. A clock tick is a stamp with no command: it applies as a no-op that
+// advances the commit clock to its stamp, so an idle group's closed timestamp
+// can move without any write. The stamp is encoded relative to the commit clock of the replicated
 // state the entry applies on top of (the "base"), which every replica holds
 // identically at index-1 after snapshot install, truncation, leader change
 // and restart, so decoding is a pure function of (base, bytes).
@@ -187,14 +189,14 @@ func AppendEntryData(dst []byte, s EntryStamp, command []byte) []byte {
 
 // SplitEntryData separates a normal entry's stamp prefix from its command.
 // Empty data is an unstamped no-op. Non-empty data must begin with exactly one
-// canonical stamp followed by a non-empty command, so an entry has empty data
-// exactly when its command is empty. The returned command borrows data.
+// canonical stamp; the command after it is empty only for a clock tick. The
+// returned command borrows data.
 func SplitEntryData(data []byte) (EntryStamp, []byte, error) {
 	if len(data) == 0 {
 		return EntryStamp{}, data, nil
 	}
 	stamp, command, err := splitEntryStamp(data)
-	if err != nil || len(command) == 0 {
+	if err != nil {
 		return EntryStamp{}, nil, ErrEntryStamp
 	}
 	return stamp, command, nil
@@ -397,3 +399,29 @@ func (n *Node) BindEntryClock(clock *hlc.Clock) {
 
 // CommitClock returns the published commit clock.
 func (n *Node) CommitClock() hlc.Timestamp { return n.published.CommitClock }
+
+// ClosedTimestamp returns the published closed timestamp.
+func (n *Node) ClosedTimestamp() hlc.Timestamp { return n.published.ClosedTimestamp }
+
+// ProposeClockTick appends one clock tick: an entry carrying only the
+// leader's stamp. It returns the stamp, which exceeds every stamp this Node's
+// clock issued before and the commit clock it absorbed. Applying the tick
+// raises the commit clock to the stamp and nothing else, so a group with no
+// writes can close a timestamp a stale read asked for.
+func (n *Node) ProposeClockTick() (hlc.Timestamp, error) {
+	if err := n.admitProtocolInput("ProposeClockTick", 1, MaxEntryStampBytes); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	stamp, encoded := n.stampNext()
+	var buf [MaxEntryStampBytes]byte
+	framed := AppendEntryStamp(buf[:0], encoded)
+	// The core retains proposed data, so it must own its copy.
+	err := n.raw.Propose(append([]byte(nil), framed...))
+	n.observeCommitAdvancement()
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+	n.stamps.appended(stamp, true)
+	n.recordProtocolInput(1, int64(len(framed)))
+	return stamp, nil
+}

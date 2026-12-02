@@ -164,8 +164,8 @@ const (
 	ReplicatedReadBarrier
 	// ReplicatedReadBarrierStaleDemand is ReplicatedReadBarrier issued for a
 	// ReadStale read whose cut the group's closed timestamp had not reached.
-	// It returns the same floor and additionally arms one closed-timestamp
-	// emission on the leader, so an idle group stays silent until a stale read
+	// It returns the same floor and additionally has the leader append one
+	// clock tick, so an idle group appends nothing until a stale read
 	// actually needs it. The body is the same bare prefix.
 	ReplicatedReadBarrierStaleDemand
 	// ReplicatedExecutionPinScan pages the active execution-pin index of the
@@ -347,11 +347,19 @@ const (
 	// invalidates its hints.
 	ReplicatedRefusalMemoryPressure
 	ReplicatedRefusalDiskPressure
+	// ReplicatedRefusalFrameBudget is the state-free refusal of a request
+	// frame the server's aggregate in-flight frame budget could not hold. The
+	// body was read and discarded unparsed, so nothing was admitted and the
+	// connection stays usable; the request can be sent again later.
+	ReplicatedRefusalFrameBudget
 )
 
-// ResourcePressure reports whether code is a resource-watermark refusal.
+// ResourcePressure reports whether code is a state-free resource refusal:
+// a tripped memory or free-disk watermark, or a full frame budget. Nothing
+// was admitted, and the code is neither a routing nor a leadership signal.
 func (code ReplicatedRefusalCode) ResourcePressure() bool {
-	return code == ReplicatedRefusalMemoryPressure || code == ReplicatedRefusalDiskPressure
+	return code == ReplicatedRefusalMemoryPressure || code == ReplicatedRefusalDiskPressure ||
+		code == ReplicatedRefusalFrameBudget
 }
 
 // ReplicatedMemberState is the fixed-width handshake and leader hint returned
@@ -1038,7 +1046,7 @@ func readReplicatedRequestFrameInto(
 	}
 	charged = int64(size)
 	if budget != nil && !budget.reserve(charged) {
-		return nil, false, 0, tag, errFrameBudget
+		return nil, false, 0, tag, discardRefusedFrameBody(r, int64(size))
 	}
 	body, fromScratch = allocReplicatedReadBody(scratch, size, grow)
 	if _, err := io.ReadFull(r, body); err != nil {
@@ -1088,7 +1096,7 @@ func readPrefixedReplicatedRequestBody(
 		if usedScratchPrefix {
 			clear(prefix)
 		}
-		return nil, false, 0, tag, errFrameBudget
+		return nil, false, 0, tag, discardRefusedFrameBody(r, int64(size-len(prefix)))
 	}
 	body, fromScratch = allocReplicatedReadBody(scratch, size, grow)
 	body[0], body[1] = p0, p1

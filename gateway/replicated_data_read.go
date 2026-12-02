@@ -26,9 +26,15 @@ var (
 	// Raft group incarnation and must never be compared across RouteIDs.
 	ErrReplicatedReadPositionMismatch = errors.New("gateway: replicated read position does not match route")
 	// ErrReplicatedReadAdmission reports that the configured native-read byte
-	// budget cannot reserve the relation's complete response bound.
+	// budget cannot hold a read: its fixed bookkeeping when it starts, or its
+	// actual response once that arrives. Nothing is returned; the read can be
+	// retried later.
 	ErrReplicatedReadAdmission = errors.New("gateway: replicated read admission bound exceeded")
 )
+
+// replicatedReadFixedBytes is the per-read bookkeeping a native read holds
+// before its response arrives; the response is then charged by its length.
+const replicatedReadFixedBytes = 64
 
 const (
 	DefaultReplicatedReadConcurrency        = 256
@@ -397,7 +403,9 @@ func (reader *ReplicatedDataReader) readBatchPinned(
 	if maximum > reader.maxReadBytes {
 		return ReplicatedTableBatchReadResult{}, lease.generation, ErrReplicatedReadAdmission
 	}
-	working := maximum
+	// The read is admitted with its fixed bookkeeping and pressure points;
+	// the packed result is charged by its actual length once it arrives.
+	working := uint64(replicatedReadFixedBytes)
 	var pressurePoints []distribution.KeyspacePoint
 	if reader.pressure != nil {
 		pressureBytes := uint64(len(request.Points)) * distribution.KeyspaceWidth
@@ -506,14 +514,16 @@ func (reader *ReplicatedDataReader) readBatchPinned(
 		reader.releaseRead(reservationSlot, reservationEpoch, working)
 		return ReplicatedTableBatchReadResult{}, lease.generation, ErrReplicatedDataRead
 	}
-	if working != maximum && !reader.shrinkRead(reservationSlot, reservationEpoch, working, maximum) {
+	// The pressure points are done; the caller keeps the packed result.
+	retained := uint64(replicatedReadFixedBytes) + uint64(len(result.Packed))
+	if !reader.resizeRead(reservationSlot, reservationEpoch, working, retained) {
 		reader.releaseRead(reservationSlot, reservationEpoch, working)
 		return ReplicatedTableBatchReadResult{}, lease.generation, ErrReplicatedReadAdmission
 	}
 	return ReplicatedTableBatchReadResult{
 		Position: ReplicatedReadPosition{RouteID: routeID, Applied: result.Applied},
 		Packed:   result.Packed, Retries: result.Retries, view: view,
-		reservationOwner: reader, reservationBytes: maximum,
+		reservationOwner: reader, reservationBytes: retained,
 		reservationSlot: reservationSlot, reservationEpoch: reservationEpoch,
 	}, lease.generation, nil
 }
@@ -543,7 +553,9 @@ func (reader *ReplicatedDataReader) readPinned(
 	if !linearizable && request.Position.RouteID != resolved.RouteID {
 		return ReplicatedTableReadResult{}, lease.generation, ErrReplicatedReadPositionMismatch
 	}
-	readBytes := uint64(resolved.Profile.MaxDocumentBytes)
+	// The read is admitted with its fixed bookkeeping; the value is charged
+	// by its actual length once it arrives, never by the document bound.
+	readBytes := uint64(replicatedReadFixedBytes)
 	reservationSlot, reservationEpoch, err := reader.admitRead(ctx, readBytes)
 	if err != nil {
 		return ReplicatedTableReadResult{}, lease.generation, err
@@ -561,6 +573,12 @@ func (reader *ReplicatedDataReader) readPinned(
 		reader.releaseRead(reservationSlot, reservationEpoch, readBytes)
 		return ReplicatedTableReadResult{}, lease.generation, err
 	}
+	retained := readBytes + uint64(len(result.Value))
+	if !reader.resizeRead(reservationSlot, reservationEpoch, readBytes, retained) {
+		reader.releaseRead(reservationSlot, reservationEpoch, readBytes)
+		return ReplicatedTableReadResult{}, lease.generation, ErrReplicatedReadAdmission
+	}
+	readBytes = retained
 	return ReplicatedTableReadResult{
 		Position: ReplicatedReadPosition{RouteID: resolved.RouteID, Applied: result.Applied},
 		Found:    result.Found, Value: result.Value, Retries: result.Retries,
@@ -662,16 +680,31 @@ func (reader *ReplicatedDataReader) releaseRead(slot uint32, epoch, bytes uint64
 	reader.readSlots <- slot
 }
 
-func (reader *ReplicatedDataReader) shrinkRead(slot uint32, epoch, from, to uint64) bool {
-	if reader == nil || epoch == 0 || from < to || to == 0 ||
+// resizeRead moves a held reservation from one byte count to another without
+// waiting. Growth that the read budget cannot hold reports false and changes
+// nothing; the caller still holds from.
+func (reader *ReplicatedDataReader) resizeRead(slot uint32, epoch, from, to uint64) bool {
+	if reader == nil || epoch == 0 || to == 0 ||
 		uint64(slot) >= uint64(len(reader.reservations)) ||
 		reader.reservations[slot].epoch.Load() != epoch {
 		return false
 	}
-	if from != to {
-		reader.readBytes.Add(^(from - to - 1))
+	if to <= from {
+		if from != to {
+			reader.readBytes.Add(^(from - to - 1))
+		}
+		return true
 	}
-	return true
+	grow := to - from
+	for {
+		used := reader.readBytes.Load()
+		if used > reader.maxReadBytes || grow > reader.maxReadBytes-used {
+			return false
+		}
+		if reader.readBytes.CompareAndSwap(used, used+grow) {
+			return true
+		}
+	}
 }
 
 func (reader *ReplicatedDataReader) refreshAfterFence(

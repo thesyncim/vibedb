@@ -225,6 +225,7 @@ type memberRuntime interface {
 	Identity() raftmember.RuntimeIdentity
 	Failure() error
 	Propose([]byte) error
+	ProposeClockTick() (hlc.Timestamp, error)
 	ProposeConfChange(pb.ConfChangeI) error
 	ReadIndex([]byte) error
 	Publication() (raftmodel.Publication, error)
@@ -1574,6 +1575,23 @@ func (host *Host) ProposeControl(key raftmember.GroupKey, data []byte) error {
 	return err
 }
 
+// ProposeClockTick appends one clock tick to the group and returns its stamp.
+// A tick carries no command; applying it only raises the commit clock, which
+// lets an idle group close a timestamp a stale read is waiting for.
+func (host *Host) ProposeClockTick(key raftmember.GroupKey) (hlc.Timestamp, error) {
+	group, err := host.lookup(key)
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+	if group.schemaTransitionFenced || group.schemaQuiescing || group.schemaQuiesced {
+		return hlc.Timestamp{}, ErrGroupBusy
+	}
+	host.recordActivity(group)
+	stamp, err := group.runtime.ProposeClockTick()
+	host.finishDirectControl(group, err)
+	return stamp, err
+}
+
 // ProposeConfChange synchronously admits one caller-authorized membership
 // operation. Control input is intentionally not queued: the caller must drive
 // and retry after ErrReadyPending, preventing stale topology intent from
@@ -2690,11 +2708,9 @@ func (host *Host) enqueueOutbound(group *groupState, outbound raftmember.Outboun
 	if outbound.Group != group.key || outbound.From != group.memberID ||
 		outbound.To == 0 || outbound.To == group.memberID ||
 		(outbound.Message == nil && outbound.Authority == nil) ||
-		(outbound.Message != nil && outbound.Authority != nil) ||
-		outbound.ClosedTimestamp.Present() || outbound.Quiescence != nil {
-		// Closed timestamps are emitted by the serving owner after its own
-		// quorum barrier, never by a Runtime Ready. Quiescence markers are
-		// stamped below by the Host, which owns the agreement.
+		(outbound.Message != nil && outbound.Authority != nil) || outbound.Quiescence != nil {
+		// Quiescence markers are stamped below by the Host, which owns the
+		// agreement, never by a Runtime Ready.
 		return errors.New("multiraft: runtime returned a mismatched outbound message")
 	}
 	var (

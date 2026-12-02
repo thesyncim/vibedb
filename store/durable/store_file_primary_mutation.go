@@ -2046,8 +2046,22 @@ const (
 func (c *Collection) materializePrimaryParentsLocked(
 	reason primaryMaterializationReason,
 ) (err error) {
-	if err := c.checkpointGroupPhysicalFence(); err != nil {
-		return err
+	// A snapshot materialization publishes no root: the manual-checkpoint
+	// committer syncs nothing and writes no header at publication, the fold
+	// keeps the visible generation, and extent reuse stays behind
+	// effectiveRecoveryFloor. Its new pages land in extents the durable root
+	// does not reference, so recovery from the certified cut never reads them
+	// and returns them to the free set. It therefore cannot persist a
+	// checkpoint group's uncertified suffix and needs no group fence. Every
+	// transition that can make a root durable (committer flush, member
+	// checkpoint, dirty or retirement pressure, the buffered-journal carry)
+	// keeps checkpointGroupPhysicalFence, so a fold that escalates, as it does
+	// once uncertified folds fill the fixed committer, still surfaces
+	// ErrCheckpointGroupPressure to the group owner.
+	if reason != primaryMaterializationSnapshot {
+		if err := c.checkpointGroupPhysicalFence(); err != nil {
+			return err
+		}
 	}
 	c.primaryUnderfilledCount = 0
 	overlayPending := c.primaryUnifiedOverlay.hasPending()

@@ -117,7 +117,7 @@ func TestQuiescenceMarkerFrameRejectsMismatches(t *testing.T) {
 	damage("flag without marker", func(frame []byte) {
 		frame[7] = 0
 	})
-	damage("flag on closed timestamp kind", func(frame []byte) { frame[6] = frameKindClosedTimestamp })
+	damage("flag on authority kind", func(frame []byte) { frame[6] = frameKindAuthority })
 	damage("truncated marker", func(frame []byte) {
 		copy(frame[FrameHeaderBytes:], frame[FrameHeaderBytes+8:])
 	})

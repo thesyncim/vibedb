@@ -139,9 +139,9 @@ idle leader is never deposed by a follower whose election timer kept running.
 Mutual TLS 1.3 with binary NodeIDs in a critical cert extension and per-class
 ALPNs ([security](security.md)). Delivery is lossy/duplicating by design;
 under backpressure an owner may drop one ordinary packet for Raft to retransmit.
-Crash-fault model only (not Byzantine). Besides ordinary, authority and
-closed-timestamp frames, a stream carries quiescence markers as a flagged
-heartbeat header extension and node-pair ping frames (kind 4).
+Crash-fault model only (not Byzantine). Besides ordinary and authority
+frames, a stream carries quiescence markers as a flagged heartbeat header
+extension and node-pair ping frames (kind 3).
 
 ## Limitations
 

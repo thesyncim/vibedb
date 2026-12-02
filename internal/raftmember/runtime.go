@@ -130,15 +130,14 @@ func (identity RuntimeIdentity) AppliedSourceOwner() AppliedSourceOwner {
 
 // OutboundMessage is borrowed only for the duration of the DriveReady callback.
 // A caller retaining it must clone Message before returning. Exactly one of
-// Message, Authority, and a present ClosedTimestamp is set. Quiescence is
-// present only beside an empty-context MsgHeartbeat or MsgHeartbeatResp.
+// Message and Authority is set. Quiescence is present only beside an
+// empty-context MsgHeartbeat or MsgHeartbeatResp.
 type OutboundMessage struct {
-	Group           GroupKey
-	From            uint64
-	To              uint64
-	Message         *pb.Message
-	Authority       *raftauthority.Message
-	ClosedTimestamp ClosedTimestampMessage
+	Group     GroupKey
+	From      uint64
+	To        uint64
+	Message   *pb.Message
+	Authority *raftauthority.Message
 	// Quiescence is nil unless a marker rides beside the heartbeat; it is a
 	// pointer so the common unmarked message carries one word, not the tuple.
 	Quiescence *QuiescenceMarker
@@ -150,8 +149,8 @@ type OutboundMessage struct {
 // only after every voter has echoed the tuple it currently offers. Incarnation
 // is the leader process's boot incarnation, drawn once per process and never
 // persisted, so an echo or offer from before a restart never matches. It is
-// carried by value beside the Raft message because the heartbeat context
-// belongs to etcd's read-only path. The zero value (Term == 0) means absent.
+// carried beside the Raft message because the heartbeat context belongs to
+// etcd's read-only path. The zero value (Term == 0) means absent.
 type QuiescenceMarker struct {
 	Term        uint64
 	Commit      uint64
@@ -183,32 +182,6 @@ func CarriesQuiescence(message *pb.Message) bool {
 	default:
 		return false
 	}
-}
-
-// ClosedTimestampMessage is one leader-proved closed-timestamp watermark for
-// its frame's group. It is carried by value so a send or a decode never
-// allocates, and it is never a replicated entry or part of the heartbeat
-// context: a periodic log entry would defeat idle quiescence, and the
-// heartbeat context belongs to etcd's read-only path. The emitting leader read
-// its clock at some t0 >= ClosedTS before a quorum acknowledged it in Term,
-// and the barrier that proved that acknowledgement returned MinimumApplied. A
-// replica that has applied MinimumApplied therefore holds every write
-// acknowledged before ClosedTS. The zero value (Term == 0) means absent.
-type ClosedTimestampMessage struct {
-	Term           uint64
-	ClosedTS       hlc.Timestamp
-	MinimumApplied uint64
-}
-
-// Present reports whether message is carried. A present message always has a
-// nonzero Term; Valid additionally checks every other field.
-func (message ClosedTimestampMessage) Present() bool { return message.Term != 0 }
-
-// Valid reports whether every field is in its canonical nonzero domain. A
-// negative wall time or logical counter is never produced by an hlc.Clock.
-func (message ClosedTimestampMessage) Valid() bool {
-	return message.Term != 0 && message.MinimumApplied != 0 &&
-		message.ClosedTS.WallTime > 0 && message.ClosedTS.Logical >= 0
 }
 
 // ReadyWorkspace is zero-value scratch for one serialized DriveReady lane. A
@@ -513,6 +486,8 @@ type RuntimeStatus struct {
 	RaftState         raft.StateType
 	// CommitClock is the replicated commit clock at Applied.
 	CommitClock hlc.Timestamp
+	// ClosedTimestamp is the replicated closed timestamp at Applied.
+	ClosedTimestamp hlc.Timestamp
 }
 
 // LeaderTransferGuard is an opaque, single-use preparation capability for a
@@ -1190,6 +1165,36 @@ func (runtime *Runtime) Propose(data []byte) error {
 	return nil
 }
 
+// ProposeClockTick appends one clock tick, an entry that carries only the
+// leader's stamp, and returns the stamp. It admits no command, so the apply
+// path sees a no-op whose only effect is to raise the commit clock.
+func (runtime *Runtime) ProposeClockTick() (hlc.Timestamp, error) {
+	if err := runtime.checkUsable(); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	if runtime.applyGate.Load() {
+		return hlc.Timestamp{}, ErrWALMaintenanceInProgress
+	}
+	if runtime.proposalBatchEntries != 0 {
+		return hlc.Timestamp{}, raftmodel.ErrReadyPending
+	}
+	if err := runtime.requireEmptyInputWindow(); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	if err := runtime.reserveProtocolInput(); err != nil {
+		if deterministicPersistFailure(err) {
+			return hlc.Timestamp{}, runtime.fail(err)
+		}
+		return hlc.Timestamp{}, err
+	}
+	stamp, err := runtime.node.ProposeClockTick()
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+	runtime.proposalBatchEntries++
+	return stamp, nil
+}
+
 // ProposeBatch admits independent canonical commands and submits them as one
 // multi-entry Raft proposal message. Admission is all-or-none, so callers may
 // safely fall back to individual proposal handling on any error.
@@ -1479,7 +1484,7 @@ func (runtime *Runtime) Status() (RuntimeStatus, error) {
 		Commit: status.GetCommit(), Applied: publishedApplied,
 		CheckpointApplied: checkpointApplied,
 		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
-		CommitClock: runtime.node.CommitClock(),
+		CommitClock: runtime.node.CommitClock(), ClosedTimestamp: runtime.node.ClosedTimestamp(),
 	}, nil
 }
 
@@ -1505,7 +1510,7 @@ func (runtime *Runtime) StatusReadOnly() (RuntimeStatus, bool, error) {
 		Commit: status.GetCommit(), Applied: publishedApplied,
 		CheckpointApplied: checkpointApplied,
 		LeadTransferee:    status.LeadTransferee, RaftState: status.RaftState,
-		CommitClock: runtime.node.CommitClock(),
+		CommitClock: runtime.node.CommitClock(), ClosedTimestamp: runtime.node.ClosedTimestamp(),
 	}, true, nil
 }
 

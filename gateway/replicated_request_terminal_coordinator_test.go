@@ -120,7 +120,7 @@ func (pin *terminalCoordinatorPin) ValidateFence(
 	if pin.fenceFaultAt == pin.fenceCalls {
 		return ErrDurableRequestConflict
 	}
-	return executionpin.ValidateSideEffectFence(lease, pin.record, pin.record.LastApplied)
+	return executionpin.ValidateSideEffectFence(lease, pin.record, pin.record.LastApplied, testPinClock(pin.record.LastApplied))
 }
 
 func (pin *terminalCoordinatorPin) release(exact []byte) ([]byte, error) {
@@ -133,7 +133,7 @@ func (pin *terminalCoordinatorPin) release(exact []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	transition := executionpin.Apply(pin.record, true, command, 77, executionpin.Digest(authority), executionpin.Digest{9})
+	transition := executionpin.Apply(pin.record, true, command, 77, testPinClock(77), executionpin.Digest(authority), executionpin.Digest{9})
 	if transition.Reason != executionpin.ReasonApplied || !transition.Mutated {
 		return nil, ErrDurableRequestConflict
 	}
@@ -176,10 +176,10 @@ func terminalCoordinatorFixture(t testing.TB) (
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: executionPinID,
 		AuthorityNode: executionpin.ID{4}, AuthorityGeneration: 5,
 		NextController: executionpin.ID{6}, NextControllerEpoch: 7,
-		NextLeaseSpan: 1_000,
+		NextLeaseExpiry: 1_000,
 	}
 	acquired := executionpin.Apply(
-		executionpin.Record{}, false, acquire, 10, executionpin.Digest{11}, executionpin.Digest{12},
+		executionpin.Record{}, false, acquire, 10, testPinClock(10), executionpin.Digest{11}, executionpin.Digest{12},
 	)
 	if acquired.Reason != executionpin.ReasonApplied {
 		t.Fatal("execution pin acquire fixture failed")
@@ -196,10 +196,10 @@ func terminalCoordinatorFixture(t testing.TB) (
 	release.Operation = executionpin.OperationRelease
 	release.ExpectedController = acquired.Record.Controller
 	release.ExpectedControllerEpoch = acquired.Record.ControllerEpoch
-	release.ExpectedLeaseAppliedThrough = acquired.Record.LeaseAppliedThrough
+	release.ExpectedLeaseExpiry = acquired.Record.LeaseExpiry
 	release.ExpectedLeaseRevision = acquired.Record.LeaseRevision
 	release.NextController = executionpin.ID{}
-	release.NextControllerEpoch, release.NextLeaseSpan = 0, 0
+	release.NextControllerEpoch, release.NextLeaseExpiry = 0, 0
 	release.AcquireCertificateDigest = certificateDigest
 
 	planBytes, err := requestledger.AppendPlan(nil, bytes.Repeat([]byte{0x44}, 4096))

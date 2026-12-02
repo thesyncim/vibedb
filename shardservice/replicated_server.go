@@ -58,7 +58,6 @@ type ReplicatedServer struct {
 	frames                             replicatedFrameByteBudget
 	sqlHints                           replicatedSQLBudgetHints
 	hlcClock                           atomic.Pointer[hlc.Clock]
-	closedTimestamps                   atomic.Pointer[hlc.ClosedTimestampTracker]
 	authorization                      *serviceauthz.Gate
 	directory                          atomic.Pointer[serviceauthz.ServiceDirectoryGate]
 	serviceDirectoryRequired           atomic.Bool
@@ -185,23 +184,6 @@ func (server *ReplicatedServer) ensureHLCClock() *hlc.Clock {
 		return fresh
 	}
 	return server.hlcClock.Load()
-}
-
-// BindClosedTimestampTracker installs the closed-timestamp watermark tracker
-// used to admit ReadStale follower (and leader) SQL reads without ReadIndex.
-func (server *ReplicatedServer) BindClosedTimestampTracker(tracker *hlc.ClosedTimestampTracker) {
-	if server == nil {
-		return
-	}
-	server.closedTimestamps.Store(tracker)
-}
-
-// ClosedTimestampTracker returns the currently bound closed-timestamp tracker.
-func (server *ReplicatedServer) ClosedTimestampTracker() *hlc.ClosedTimestampTracker {
-	if server == nil {
-		return nil
-	}
-	return server.closedTimestamps.Load()
 }
 
 // BindAuthorization installs the sole production authorization gate before
@@ -774,6 +756,13 @@ func (server *ReplicatedServer) serveReplicatedRequestAuthorizedReader(
 		scratch = *readBuf
 	}
 	request, body, _, charged, err := decodeReplicatedRequestInto(reader, &server.frames, scratch, readBuf != nil)
+	if errors.Is(err, errFrameBudget) {
+		// The refused body was discarded unparsed; answer it and keep serving.
+		server.frameRejected.Add(1)
+		return enc.EncodeReplicatedResponse(conn, &ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalFrameBudget,
+		})
+	}
 	if err != nil {
 		if readBuf != nil && len(body) > 0 {
 			clear(body)
@@ -1454,7 +1443,9 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			wireState = replicatedWireState(result.State)
 			wireState = replicatedReadState(wireState, request.Fence, result.Applied)
 			value, encodeErr := AppendReplicatedExecutionPinReadValue(nil,
-				ReplicatedExecutionPinReadValue{Found: result.Found, Record: result.Record})
+				ReplicatedExecutionPinReadValue{
+					Found: result.Found, Record: result.Record, CommitClock: result.CommitClock,
+				})
 			response := &ReplicatedResponse{
 				Kind: ReplicatedExecutionPinReadResult, HasState: true, State: wireState,
 				ReadApplied: result.Applied, Value: value, readLease: readLease,

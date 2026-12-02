@@ -113,8 +113,10 @@ lane).
   ledger range's open-request index and acts only on a request whose head
   revision and next step, and the epoch and lease revision of any active
   execution pin, did not change between two consecutive reads of that page,
-  and whose active pin's lease fence is behind the ledger's applied index
-  (the predicate execution-pin takeover uses). A Sealed or Prepared request
+  and whose active pin's lease has expired (the predicate execution-pin
+  takeover uses: the ledger-home group's replicated commit clock, or on a
+  quiet group the gateway's clock hint, has reached the expiry; apply decides
+  on the replicated clock). A Sealed or Prepared request
   is replayed exactly as a client retry replays it, reaching the commit or
   abort its sealed program dictates; a Planning request whose planning lease
   expired by applied index (2^20 applies in production, not renewed by page

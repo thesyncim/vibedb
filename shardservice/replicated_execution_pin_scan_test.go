@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -35,8 +36,8 @@ func testScanPinRecords(t testing.TB, group executionpin.ID, count int) []execut
 		transition := executionpin.Apply(executionpin.Record{}, false, executionpin.Command{
 			Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
 			AuthorityNode: executionpin.ID{9}, AuthorityGeneration: 1,
-			NextController: executionpin.ID{10}, NextControllerEpoch: 1, NextLeaseSpan: 50,
-		}, 10, executionpin.Digest{11}, executionpin.Digest{12})
+			NextController: executionpin.ID{10}, NextControllerEpoch: 1, NextLeaseExpiry: 50,
+		}, 10, hlc.Timestamp{WallTime: 10}, executionpin.Digest{11}, executionpin.Digest{12})
 		if transition.Reason != executionpin.ReasonApplied || !transition.Record.Valid() {
 			t.Fatalf("acquire fixture: %+v", transition)
 		}

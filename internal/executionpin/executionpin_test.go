@@ -3,7 +3,18 @@ package executionpin
 import (
 	"bytes"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/hlc"
 )
+
+// testSecond is one second on the replicated commit clock.
+const testSecond = int64(1_000_000_000)
+
+// testClock is a commit clock at wall second s.
+func testClock(s int64) hlc.Timestamp { return hlc.Timestamp{WallTime: s * testSecond} }
+
+// testExpiry is a lease expiry at wall second s.
+func testExpiry(s int64) uint64 { return uint64(s * testSecond) }
 
 var (
 	testBytesSink  []byte
@@ -46,7 +57,7 @@ func testAcquire() Command {
 	return Command{
 		Operation: OperationAcquire, Binding: binding, PinID: pin,
 		AuthorityNode: testID(41), AuthorityGeneration: 42,
-		NextController: testID(10), NextControllerEpoch: 11, NextLeaseSpan: 4,
+		NextController: testID(10), NextControllerEpoch: 11, NextLeaseExpiry: testExpiry(14),
 	}
 }
 
@@ -133,7 +144,7 @@ func TestPinIDBindsEveryLogicalFieldButNotControllerLease(t *testing.T) {
 	command := testAcquire()
 	command.NextController = testID(42)
 	command.NextControllerEpoch = 43
-	command.NextLeaseSpan = 1000
+	command.NextLeaseExpiry = testExpiry(1000)
 	if derived, deriveErr := DerivePinID(command.Binding); deriveErr != nil || derived != want {
 		t.Fatalf("controller/lease changed PinID: %x,%v", derived, deriveErr)
 	}
@@ -142,7 +153,7 @@ func TestPinIDBindsEveryLogicalFieldButNotControllerLease(t *testing.T) {
 func TestAcquireRenewRecoverPrepareTerminalReleaseCertificatePair(t *testing.T) {
 	authority, acquireDigest := testDigest(20), testDigest(21)
 	acquire := testAcquire()
-	transition := Apply(Record{}, false, acquire, 10, authority, acquireDigest)
+	transition := Apply(Record{}, false, acquire, 10, testClock(10), authority, acquireDigest)
 	if transition.Reason != ReasonApplied || !transition.Mutated || !transition.Record.Valid() {
 		t.Fatalf("acquire = %+v", transition)
 	}
@@ -171,11 +182,11 @@ func TestAcquireRenewRecoverPrepareTerminalReleaseCertificatePair(t *testing.T) 
 	renew.ExpectedController, renew.ExpectedControllerEpoch = record.Controller, record.ControllerEpoch
 	renew.ExpectedLeaseRevision = record.LeaseRevision
 	renew.NextController, renew.NextControllerEpoch = record.Controller, record.ControllerEpoch
-	renew.ExpectedLeaseAppliedThrough, renew.NextLeaseSpan = record.LeaseAppliedThrough, 4
+	renew.ExpectedLeaseExpiry, renew.NextLeaseExpiry = record.LeaseExpiry, testExpiry(15)
 	renew.AcquireCertificateDigest = acquireCertificateDigest
-	transition = Apply(record, true, renew, 11, testDigest(22), testDigest(23))
+	transition = Apply(record, true, renew, 11, testClock(11), testDigest(22), testDigest(23))
 	if transition.Reason != ReasonApplied || !transition.Mutated ||
-		transition.Record.LeaseRevision != 2 || transition.Record.LeaseAppliedThrough != 15 {
+		transition.Record.LeaseRevision != 2 || transition.Record.LeaseExpiry != testExpiry(15) {
 		t.Fatalf("renew = %+v", transition)
 	}
 	renewRecord := transition.Record
@@ -186,10 +197,10 @@ func TestAcquireRenewRecoverPrepareTerminalReleaseCertificatePair(t *testing.T) 
 	recover.ExpectedController, recover.ExpectedControllerEpoch = record.Controller, record.ControllerEpoch
 	recover.ExpectedLeaseRevision = record.LeaseRevision
 	recover.NextController, recover.NextControllerEpoch = testID(30), record.ControllerEpoch+1
-	recover.ExpectedLeaseAppliedThrough = record.LeaseAppliedThrough
-	recover.NextLeaseSpan = 4
+	recover.ExpectedLeaseExpiry = record.LeaseExpiry
+	recover.NextLeaseExpiry = testExpiry(20)
 	recover.AcquireCertificateDigest = acquireCertificateDigest
-	transition = Apply(record, true, recover, 16, testDigest(24), testDigest(25))
+	transition = Apply(record, true, recover, 16, testClock(16), testDigest(24), testDigest(25))
 	if transition.Reason != ReasonApplied || !transition.Mutated ||
 		transition.Record.Controller != recover.NextController || transition.Record.LeaseRevision != 3 {
 		t.Fatalf("recover = %+v", transition)
@@ -201,11 +212,11 @@ func TestAcquireRenewRecoverPrepareTerminalReleaseCertificatePair(t *testing.T) 
 	release.Operation = OperationRelease
 	release.ExpectedController, release.ExpectedControllerEpoch = record.Controller, record.ControllerEpoch
 	release.ExpectedLeaseRevision = record.LeaseRevision
-	release.ExpectedLeaseAppliedThrough = record.LeaseAppliedThrough
-	release.NextController, release.NextControllerEpoch, release.NextLeaseSpan = ID{}, 0, 0
+	release.ExpectedLeaseExpiry = record.LeaseExpiry
+	release.NextController, release.NextControllerEpoch, release.NextLeaseExpiry = ID{}, 0, 0
 	release.PrepareTerminalDigest = testDigest(31)
 	release.AcquireCertificateDigest = acquireCertificateDigest
-	transition = Apply(record, true, release, 17, testDigest(26), testDigest(27))
+	transition = Apply(record, true, release, 17, testClock(17), testDigest(26), testDigest(27))
 	if transition.Reason != ReasonApplied || !transition.Mutated ||
 		transition.Record.Status != StatusReleased {
 		t.Fatalf("release = %+v", transition)
@@ -256,13 +267,13 @@ func TestAcquireRenewRecoverPrepareTerminalReleaseCertificatePair(t *testing.T) 
 	}
 	// A new controller/session can repeat the logical release without changing
 	// either applied index or transferable certificate bytes.
-	retry := Apply(record, true, release, 99, testDigest(40), testDigest(27))
+	retry := Apply(record, true, release, 99, testClock(99), testDigest(40), testDigest(27))
 	retryCompletion, retryErr := CompletionFromRecord(OperationRelease, retry.Record)
 	if retry.Reason != ReasonApplied || retry.Mutated || retryErr != nil ||
 		retryCompletion != completion {
 		t.Fatalf("release retry = %+v completion=%+v err=%v", retry, retryCompletion, retryErr)
 	}
-	lateAcquire := Apply(record, true, acquire, 100, authority, acquireDigest)
+	lateAcquire := Apply(record, true, acquire, 100, testClock(100), authority, acquireDigest)
 	if lateAcquire.Reason != ReasonConflict || lateAcquire.Mutated {
 		t.Fatalf("terminal pin resurrected: %+v", lateAcquire)
 	}
@@ -275,9 +286,9 @@ func TestExpiryBeforeAcquireCreatesAntiResurrectionTombstone(t *testing.T) {
 	expire.ExpectedController, expire.ExpectedControllerEpoch =
 		acquire.NextController, acquire.NextControllerEpoch
 	expire.ExpectedLeaseRevision = 1
-	expire.ExpectedLeaseAppliedThrough = 14
-	expire.NextController, expire.NextControllerEpoch, expire.NextLeaseSpan = ID{}, 0, 0
-	transition := Apply(Record{}, false, expire, 15, testDigest(50), testDigest(51))
+	expire.ExpectedLeaseExpiry = testExpiry(14)
+	expire.NextController, expire.NextControllerEpoch, expire.NextLeaseExpiry = ID{}, 0, 0
+	transition := Apply(Record{}, false, expire, 15, testClock(15), testDigest(50), testDigest(51))
 	if transition.Reason != ReasonApplied || !transition.Mutated ||
 		transition.Record.Status != StatusExpired || transition.Record.AcquireApplied != 0 {
 		t.Fatalf("planned expiry = %+v", transition)
@@ -287,14 +298,14 @@ func TestExpiryBeforeAcquireCreatesAntiResurrectionTombstone(t *testing.T) {
 		completion.Lease != (LeaseCertificate{}) || completion.Terminal.Status != StatusExpired {
 		t.Fatalf("expiry completion = %+v,%v", completion, err)
 	}
-	late := Apply(transition.Record, true, acquire, 11, testDigest(52), testDigest(53))
+	late := Apply(transition.Record, true, acquire, 11, testClock(11), testDigest(52), testDigest(53))
 	if late.Reason != ReasonConflict || late.Mutated {
 		t.Fatalf("delayed acquire resurrected tombstone: %+v", late)
 	}
 }
 
 func TestRecordCanonicalRoundTripAndCertificatesAllocationFree(t *testing.T) {
-	transition := Apply(Record{}, false, testAcquire(), 10, testDigest(60), testDigest(61))
+	transition := Apply(Record{}, false, testAcquire(), 10, testClock(10), testDigest(60), testDigest(61))
 	record := transition.Record
 	storage := make([]byte, 0, RecordBytes)
 	encoded, err := AppendRecord(storage, record)
@@ -327,7 +338,7 @@ func FuzzOpenCommand(f *testing.F) {
 }
 
 func FuzzOpenRecord(f *testing.F) {
-	record := Apply(Record{}, false, testAcquire(), 10, testDigest(70), testDigest(71)).Record
+	record := Apply(Record{}, false, testAcquire(), 10, testClock(10), testDigest(70), testDigest(71)).Record
 	encoded, _ := AppendRecord(nil, record)
 	f.Add(encoded)
 	f.Fuzz(func(t *testing.T, raw []byte) { _, _ = OpenRecord(raw) })

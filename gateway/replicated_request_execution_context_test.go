@@ -3,8 +3,10 @@ package gateway
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
@@ -152,7 +154,7 @@ func terminalAuthorityRelease(
 	acquire := executionpin.AcquireCertificate{
 		PinID: pin, Binding: binding, AuthorityDigest: executionpin.Digest{4},
 		Applied: 1, Controller: executionpin.ID{2}, ControllerEpoch: 1,
-		LeaseAppliedThrough: 2,
+		LeaseExpiry: testPinLeaseExpiry,
 	}
 	acquireDigest, err := executionpin.AcquireCertificateDigest(acquire)
 	if err != nil {
@@ -162,10 +164,18 @@ func terminalAuthorityRelease(
 		Operation: executionpin.OperationRelease, Binding: binding, PinID: pin,
 		AuthorityNode: executionpin.ID{1}, AuthorityGeneration: 1,
 		ExpectedController: executionpin.ID{2}, ExpectedControllerEpoch: 1,
-		ExpectedLeaseAppliedThrough: 2, ExpectedLeaseRevision: 1,
+		ExpectedLeaseExpiry: testPinLeaseExpiry, ExpectedLeaseRevision: 1,
 		AcquireCertificateDigest: acquireDigest,
 	}
 }
+
+// Gateway pin fixtures read a fake commit clock as the applied index in wall
+// nanoseconds, so a fixture lease expiring at testPinLeaseExpiry is live and
+// not yet due for renewal at every applied index the fixtures use.
+const testPinLeaseExpiry = uint64(30 * time.Second)
+
+// testPinClock is the fixture commit clock at applied index applied.
+func testPinClock(applied uint64) hlc.Timestamp { return hlc.Timestamp{WallTime: int64(applied)} }
 
 func bindTypedExecutionPin(
 	t testing.TB,
@@ -193,15 +203,15 @@ func bindTypedExecutionPin(
 	acquire := executionpin.AcquireCertificate{
 		PinID: release.PinID, Binding: release.Binding, AuthorityDigest: executionpin.Digest{4},
 		Applied: 1, Controller: release.ExpectedController,
-		ControllerEpoch:     release.ExpectedControllerEpoch,
-		LeaseAppliedThrough: release.ExpectedLeaseAppliedThrough,
+		ControllerEpoch: release.ExpectedControllerEpoch,
+		LeaseExpiry:     release.ExpectedLeaseExpiry,
 	}
 	lease := executionpin.LeaseCertificate{
 		PinID: release.PinID, AcquireCertificateDigest: release.AcquireCertificateDigest,
 		AuthorityDigest: executionpin.Digest{4}, Controller: release.ExpectedController,
-		ControllerEpoch:     release.ExpectedControllerEpoch,
-		LeaseAppliedThrough: release.ExpectedLeaseAppliedThrough,
-		Revision:            release.ExpectedLeaseRevision, Applied: 1,
+		ControllerEpoch: release.ExpectedControllerEpoch,
+		LeaseExpiry:     release.ExpectedLeaseExpiry,
+		Revision:        release.ExpectedLeaseRevision, Applied: 1,
 	}
 	bound, err := BindDurableRequestExecutionPin(execution, route, acquire, lease)
 	if err != nil {

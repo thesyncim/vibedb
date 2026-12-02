@@ -120,6 +120,21 @@ func (cut *LinearizablePointReadCut) PointReadInto(
 	maxValueBytes int,
 	dst []byte,
 ) (replicatedstate.PointReadResult, error) {
+	return cut.PointReadAdmittedInto(ctx, relation, key, maxValueBytes, dst, nil)
+}
+
+// PointReadAdmittedInto is PointReadInto with the source's exact value
+// admission: the located value's length is offered to admission before it is
+// copied, on every attempt. A refusal returns
+// replicatedstate.ErrPointReadNotAdmitted with nothing copied.
+func (cut *LinearizablePointReadCut) PointReadAdmittedInto(
+	ctx context.Context,
+	relation replication.RelationID,
+	key []byte,
+	maxValueBytes int,
+	dst []byte,
+	admission replicatedstate.PointReadAdmission,
+) (replicatedstate.PointReadResult, error) {
 	if cut == nil || cut.owner == nil || cut.source == nil || cut.released.Load() || ctx == nil ||
 		relation == 0 || len(key) == 0 || len(key) > replication.MaxMutationKeyBytes ||
 		maxValueBytes <= 0 || maxValueBytes > replication.MaxMutationValueBytes ||
@@ -138,7 +153,7 @@ func (cut *LinearizablePointReadCut) PointReadInto(
 			readDst = nil
 		}
 		value, err := cut.source.PointReadAdmittedInto(
-			relation, key, cut.minimumApplied, maxValueBytes, readDst, nil,
+			relation, key, cut.minimumApplied, maxValueBytes, readDst, admission,
 		)
 		if err != nil {
 			if attempt == 0 && cut.authorityFast && readAuthoritySourceFallback(err, false) {

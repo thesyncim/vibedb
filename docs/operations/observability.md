@@ -104,9 +104,10 @@ are not counted. See [reads](../design/reads-and-time.md).
 | `vibedb_gateway_follower_reads_total` | `follower` | `follower` read served by a follower at the leader barrier's floor |
 | | `leader` | `follower` read served by the leader because no follower could within its sub-deadline |
 
-A `leader_fallback` share that stays high while writes run means the
-pending-write clamp is holding the closed timestamp back; on an idle group it
-is the expected first read after the closed timestamp froze.
+A `leader_fallback` share that stays high while writes run means prepared
+transactions are holding the closed timestamp back or followers lag; on an
+idle group it is the expected first read after its last clock tick, which
+that fallback renews.
 
 Replica selection for these reads hedges a slow probe
 ([reads](../design/reads-and-time.md#replica-selection)); its counters are

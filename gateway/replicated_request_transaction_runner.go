@@ -173,6 +173,10 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 	if !validDurableRequestProtocolProgram(execution.Recipe.Contract) {
 		return DurableRequestTerminalResult{}, ErrDurableRequestConflict
 	}
+	// The pin's lease is renewed for this call's lifetime, whichever wave is
+	// in flight, until the terminal stage, which needs no renewed authority.
+	pinHold := runner.holdExecutionPin()
+	defer pinHold.Release()
 	stage = "terminal authority"
 	authority, err := runner.authority.TerminalAuthority(ctx, execution)
 	if err != nil {
@@ -196,6 +200,7 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		if err != nil {
 			return DurableRequestTerminalResult{}, err
 		}
+		pinHold.Update(execution)
 		recovery, ok := runner.waves.(interface {
 			ResumeAdvancedWave(context.Context, DurableRequestTypedExecutionContext) error
 		})
@@ -255,10 +260,11 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 	}
 	if state.branch != durableDistributedUndecided && head.NextStepOrdinal == finalWaves {
 		stage = "terminal completion"
+		pinHold.Release()
 		return runner.completeTerminal(ctx, execution, authority, state)
 	}
 	progress := &durableDistributedProgress{
-		runner: runner, execution: execution, authority: authority,
+		runner: runner, execution: execution, authority: authority, pinHold: pinHold,
 		next: head.NextStepOrdinal, state: state,
 		encoder: replicatedTransactionCommandEncoder{tenant: bytes.Clone(execution.Recipe.Tenant),
 			membershipStable: durableRequestMembershipStableProgram(execution.Recipe.Contract)},
@@ -300,6 +306,7 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 			if err = progress.retire(ctx, coordinator, coordinatorRoute, recovered.Revision-2); err != nil {
 				return DurableRequestTerminalResult{}, err
 			}
+			pinHold.Release()
 			return runner.completeTerminal(ctx, progress.execution, authority, progress.state)
 		}
 	}
@@ -344,6 +351,7 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		return DurableRequestTerminalResult{}, err
 	}
 	stage = "terminal completion"
+	pinHold.Release()
 	return runner.completeTerminal(ctx, progress.execution, authority, progress.state)
 }
 
@@ -420,6 +428,16 @@ func (runner *DurableRequestDistributedRunner) completeTerminalAttempt(
 		terminal.AbortRefusal = state.refusal
 	}
 	return terminal, err
+}
+
+// holdExecutionPin returns a renewal hold when the pin authority renews
+// leases on its own schedule; nil otherwise, which every hold method accepts.
+func (runner *DurableRequestDistributedRunner) holdExecutionPin() *DurableRequestPinHold {
+	holder, ok := runner.pins.(interface{ HoldExecutionPin() *DurableRequestPinHold })
+	if !ok {
+		return nil
+	}
+	return holder.HoldExecutionPin()
 }
 
 func (runner *DurableRequestDistributedRunner) refreshExecutionPin(ctx context.Context, execution DurableRequestTypedExecutionContext) (DurableRequestTypedExecutionContext, error) {
@@ -840,6 +858,8 @@ type durableDistributedProgress struct {
 	ordinal   uint64
 	state     durableDistributedState
 	encoder   replicatedTransactionCommandEncoder
+	// pinHold keeps the request's lease renewed while waves run.
+	pinHold *DurableRequestPinHold
 }
 
 func (progress *durableDistributedProgress) measureManifest(
@@ -1029,6 +1049,7 @@ func (progress *durableDistributedProgress) command(
 	if err != nil {
 		return false, err
 	}
+	progress.pinHold.Update(progress.execution)
 	// Every participant and coordinator transition carries the same aggregate
 	// execution authority and the controller epoch proven at wave admission.
 	// Replicas persist this pair and reject stale or mismatched controllers
@@ -1110,6 +1131,7 @@ func (progress *durableDistributedProgress) command(
 		if err != nil {
 			return false, err
 		}
+		progress.pinHold.Update(progress.execution)
 		wave.ExecutionPinRoute, wave.ExecutionPinLease = progress.execution.ExecutionPinRoute, progress.execution.ExecutionPinLease
 		wave.GateEpoch = wave.ExecutionPinLease.ControllerEpoch
 	}

@@ -565,6 +565,12 @@ func (lane *ExecutionLane) ProposeControl(key raftmember.GroupKey, data []byte) 
 	}
 	return lane.set.ProposeControl(key, data)
 }
+func (lane *ExecutionLane) ProposeClockTick(key raftmember.GroupKey) (hlc.Timestamp, error) {
+	if err := lane.accepts(key); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	return lane.set.ProposeClockTick(key)
+}
 func (lane *ExecutionLane) ReadIndex(key raftmember.GroupKey, context []byte) error {
 	if err := lane.accepts(key); err != nil {
 		return err
@@ -1273,6 +1279,16 @@ func (set *ExecutionLanes) ProposeConfChange(key raftmember.GroupKey, change pb.
 
 func (set *ExecutionLanes) ProposeControl(key raftmember.GroupKey, data []byte) error {
 	return set.withGroup(key, func(host *Host) error { return host.ProposeControl(key, data) })
+}
+
+func (set *ExecutionLanes) ProposeClockTick(key raftmember.GroupKey) (hlc.Timestamp, error) {
+	var stamp hlc.Timestamp
+	err := set.withGroup(key, func(host *Host) error {
+		var tickErr error
+		stamp, tickErr = host.ProposeClockTick(key)
+		return tickErr
+	})
+	return stamp, err
 }
 
 func (set *ExecutionLanes) ReadIndex(key raftmember.GroupKey, context []byte) error {

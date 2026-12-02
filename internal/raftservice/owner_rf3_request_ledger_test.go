@@ -142,6 +142,10 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// a member answered for itself: a NotLeader redirect, an outcome-unknown
 	// reply or a transport failure is not counted.
 	roundTrips [multiGroupRF3RoundTripOperations]int
+	// pinOperations counts the answered execution-pin proposals by their
+	// nested operation, so a test can tell lease renewals and takeovers
+	// apart from the acquisition.
+	pinOperations [8]int
 }
 
 // multiGroupRF3RoundTripOperations bounds the replicated operations counted
@@ -156,6 +160,36 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) countedRoundTrips() [multi
 	counted := client.roundTrips
 	client.roundTrips = [multiGroupRF3RoundTripOperations]int{}
 	return counted
+}
+
+// countedPinOperations returns the answered execution-pin proposals since the
+// last reset, by executionpin.Operation, and resets the count.
+func (client *multiGroupRequestLedgerRF3RoundTripper) countedPinOperations() [8]int {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	counted := client.pinOperations
+	client.pinOperations = [8]int{}
+	return counted
+}
+
+func (client *multiGroupRequestLedgerRF3RoundTripper) countPinOperation(
+	request *shardservice.ReplicatedRequest, response *shardservice.ReplicatedResponse, err error,
+) {
+	if err != nil || response == nil || request.Operation != shardservice.ReplicatedPropose ||
+		response.Kind == shardservice.ReplicatedNotLeader || response.Kind == shardservice.ReplicatedOutcomeUnknown {
+		return
+	}
+	outer, openErr := replication.OpenCommand(request.Command)
+	if openErr != nil || outer.Kind() != replication.CommandExecutionPin {
+		return
+	}
+	nested, nestedErr := outer.OpenExecutionPin()
+	if nestedErr != nil {
+		return
+	}
+	client.mu.Lock()
+	client.pinOperations[int(nested.Operation)%len(client.pinOperations)]++
+	client.mu.Unlock()
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) recordNativeResult(
@@ -311,7 +345,10 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	if group < 0 {
 		return nil, errors.New("RF3 request-ledger request names an unknown group")
 	}
-	defer func() { client.recordNativeResult(group, member, request.Operation, response, resultErr) }()
+	defer func() {
+		client.recordNativeResult(group, member, request.Operation, response, resultErr)
+		client.countPinOperation(request, response, resultErr)
+	}()
 	if client.cluster.network.nodeIsolated(member) {
 		return nil, errMultiGroupRF3Isolated
 	}
@@ -584,7 +621,7 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 	if err != nil {
 		t.Fatal(err)
 	}
-	pins, err := gateway.NewNativeDurableRequestExecutionPinAuthority(native, sessions, 0)
+	pins, err := gateway.NewNativeDurableRequestExecutionPinAuthority(native, sessions)
 	if err != nil {
 		t.Fatal(err)
 	}

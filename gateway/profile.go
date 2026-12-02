@@ -14,11 +14,12 @@ const (
 	// DefaultReadStaleness is the staleness bound a ReadStale profile carries
 	// when it names none.
 	DefaultReadStaleness = 3 * time.Second
-	// MinReadStaleness is the smallest servable ReadStale bound: an active
-	// group closes at most one emission interval behind its leader's clock,
-	// and the leader's clock may run up to the maximum offset ahead of this
-	// gateway's. A smaller bound could never be served without the leader.
-	MinReadStaleness = raftservice.DefaultClosedTimestampEmitInterval + hlc.DefaultMaxOffset
+	// MinReadStaleness is the smallest ReadStale bound a follower is expected
+	// to serve: an active group's replicated closure runs about one
+	// replication round and apply behind its leader's clock, and the leader's
+	// clock may run up to the maximum offset ahead of this gateway's. A
+	// smaller bound would almost always fall back to the leader.
+	MinReadStaleness = raftservice.ClosedTimestampApplyAllowance + hlc.DefaultMaxOffset
 )
 
 // ErrReadStaleness reports a ReadStale profile whose staleness bound is below

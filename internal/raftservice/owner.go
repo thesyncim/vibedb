@@ -158,7 +158,6 @@ const (
 	requestFenceCommittedSchemaGeneration
 	requestReadAuthorityValidate
 	requestWakeGroup
-	requestAdvanceClosedTimestamp
 )
 
 const (
@@ -290,8 +289,6 @@ type ownerRequest struct {
 	apply                 *sqldriver.ReplicatedApply
 	schemaSQL             sqldriver.ReplicatedShardStoreIdentity
 	schemaApply           sqldriver.ReplicatedApplyIdentity
-	closedTimestamp       hlc.Timestamp
-	closedApplied         uint64
 }
 
 type ownerReply struct {
@@ -520,8 +517,12 @@ type ReadSource interface {
 // BatchReadSource is the optional packed multi-relation extension. Keeping it
 // separate preserves narrow test and recovery sources while shipped replicated
 // machines expose one coherent all-relation cut.
+// The admission is offered every value's exact length before it is copied
+// and sees the result buffer before each point.
 type BatchReadSource interface {
-	PointReadBatchInto([]byte, uint64, int, []byte) (replicatedstate.PointReadBatchResult, error)
+	PointReadBatchAdmittedInto(
+		[]byte, uint64, int, []byte, replicatedstate.PointReadBatchAdmission,
+	) (replicatedstate.PointReadBatchResult, error)
 }
 
 // SnapshotCutSource is the narrow target-free source used by live backup.
@@ -719,7 +720,10 @@ type ExecutionPinReadResult struct {
 	Applied uint64
 	Found   bool
 	Record  executionpin.Record
-	State   ServingState
+	// CommitClock is the group's replicated commit clock at the read cut;
+	// executionpin.ValidateSideEffectFence measures lease expiry on it.
+	CommitClock hlc.Timestamp
+	State       ServingState
 }
 
 type ExecutionPinReadLease interface {
@@ -1023,16 +1027,10 @@ type Owner struct {
 	failure              error
 	replySlotPool        sync.Pool
 	readDeliveryPool     sync.Pool
-	closedTimestamps     atomic.Pointer[hlc.ClosedTimestampTracker]
-	closedTSPropagator   atomic.Pointer[closedTimestampPropagator]
-	// closedTimestampWork counts members with an in-flight closed-timestamp
-	// barrier, a stale-read demand, or a parked received update. It is owned
-	// by the serialized lane and lets a completed Host turn skip all
+	// closedTimestampWork counts members with a clock tick in flight. It is
+	// owned by the serialized lane and lets a completed Host turn skip all
 	// closed-timestamp bookkeeping when it is zero.
 	closedTimestampWork int
-	// closedTimestampContext is lane-owned scratch for the ReadIndex context
-	// of the barrier being issued; the Host copies it before returning.
-	closedTimestampContext [16]byte
 }
 
 type ownerLifecycleState uint8
@@ -1170,17 +1168,9 @@ type ownerMember struct {
 	// quiescedTerm is the leadership term in which memberProposalQuiesced was
 	// latched. A latch from an older term belongs to a superseded transition.
 	quiescedTerm uint64
-	// Closed-timestamp state, cleared as one unit by resetClosedTimestamp.
-	// closedTimestamp/closedApplied is this replica's own servable watermark;
-	// pendingWrite* clamps a leader's emission below its earliest uncommitted
-	// admission; closedEmit is leader emission state and closedSlot the
-	// receiver's one parked update.
-	closedTimestamp  hlc.Timestamp
-	closedApplied    uint64
-	pendingWriteTS   hlc.Timestamp
-	pendingWriteTerm uint64
-	closedEmit       closedTimestampEmission
-	closedSlot       closedTimestampSlot
+	// closedTick is the leader's clock tick in flight for a stale-read
+	// demand, cleared by resetClosedTimestamp.
+	closedTick closedTimestampTick
 }
 
 type pendingLeaderTransfer struct {
@@ -1879,14 +1869,8 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			owner.sweepParkedReads()
 		}
 		if hasActiveTick {
-			ticked, _, err := activeHost.RequestTickActive()
-			if err != nil {
-				return err
-			}
-			if ticked > 0 {
-				owner.maybeEmitActiveClosedTimestamps()
-			}
-			return nil
+			_, _, err := activeHost.RequestTickActive()
+			return err
 		}
 		for _, group := range owner.groups {
 			switch err := owner.host.RequestTick(group); err {
@@ -1898,7 +1882,6 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				return err
 			}
 		}
-		owner.maybeEmitActiveClosedTimestamps()
 		return nil
 	}
 	flushReadWave := func() error {
@@ -2109,15 +2092,9 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				if owner.parkedReadItems.Load() != 0 {
 					owner.settleParkedReads(progress.Group)
 				}
-				// The same turn boundary completes a closed-timestamp barrier,
-				// retries a parked received update, and re-arms emission.
-				if owner.closedTimestampWork != 0 || progress.CommitAdvancements > 0 || progress.AppliedCount > 0 {
-					if err := owner.observeClosedTimestampTurn(progress.Group, progress.ReadOutcomes); err != nil {
-						if cause := context.Cause(ctx); cause != nil {
-							return owner.stop(cause)
-						}
-						return owner.stop(err)
-					}
+				// The same turn boundary retires an applied clock tick.
+				if owner.closedTimestampWork != 0 {
+					owner.observeClosedTimestampTurn(progress.Group)
 				}
 				if progress.AppliedCount > 0 {
 					state := waveStateFor(progress.Group)
@@ -2578,36 +2555,13 @@ func (owner *Owner) handle(request ownerRequest) error {
 			reply.err = &NotLeaderError{Status: status}
 			break
 		}
-		prop := owner.closedTSPropagator.Load()
-		hadPendingBeforeEnqueue := false
-		var admitTS hlc.Timestamp
-		if prop != nil {
-			if owner.registry != nil {
-				hadPendingBeforeEnqueue = owner.registry.GroupHasPendingProposals(request.group)
-			}
-			admitTS = prop.clock.Now()
-		}
 		reply.waiter, reply.err = owner.registry.Enqueue(owner.host, request.group, request.data)
 		if reply.err == nil {
-			if prop != nil {
-				if !hadPendingBeforeEnqueue {
-					member.pendingWriteTS = admitTS
-					member.pendingWriteTerm = status.Term
-					owner.storeOwnerMember(request.group, member)
-				} else if member.pendingWriteTerm == status.Term && !member.pendingWriteTS.IsEmpty() && admitTS.Less(member.pendingWriteTS) {
-					member.pendingWriteTS = admitTS
-					owner.storeOwnerMember(request.group, member)
-				}
-			}
 			reply.waiter, reply.err = handoffProposalWaiter(request.delivery, reply.waiter)
 		}
 	case requestInbound:
 		if request.inbound.Group != request.group || inboundPayloadCount(request.inbound) != 1 {
 			reply.err = ErrInvalidOwner
-		} else if request.inbound.ClosedTimestamp.Present() {
-			// Never an error: a refused watermark is dropped and the peer
-			// stream, whose loss would wake every group, stays up.
-			owner.receiveClosedTimestamp(request.group, request.inbound.From, request.inbound.ClosedTimestamp)
 		} else if member, found := owner.members[request.group]; found &&
 			member.generation.isQuiescing() {
 			// The authenticated transport has already transferred ownership.
@@ -2893,16 +2847,15 @@ func (owner *Owner) handle(request ownerRequest) error {
 		if request.kind == requestReadFollower {
 			minApplied := request.read.minimumApplied
 			if request.read.checkClosedTimestamp {
-				if member.closedTimestamp.IsEmpty() || member.closedApplied == 0 {
+				// The replicated closure and Applied come from one published
+				// cut: every write at or below the closure is applied there.
+				if status.ClosedTimestamp.IsEmpty() ||
+					!request.read.readCut.IsEmpty() && !request.read.readCut.LessEq(status.ClosedTimestamp) {
 					reply.err = ErrReadCutNotClosed
 					break
 				}
-				if !request.read.readCut.IsEmpty() && !request.read.readCut.LessEq(member.closedTimestamp) {
-					reply.err = ErrReadCutNotClosed
-					break
-				}
-				if member.closedApplied > minApplied {
-					minApplied = member.closedApplied
+				if status.Applied > minApplied {
+					minApplied = status.Applied
 				}
 			}
 			if status.Applied < minApplied {
@@ -2938,9 +2891,9 @@ func (owner *Owner) handle(request ownerRequest) error {
 			break
 		}
 		if request.read.staleReadDemand {
-			owner.noteStaleReadDemand(request.group, status.Term)
+			owner.noteStaleReadDemand(request.group, status)
 			// The demand path republished the member; continue from that cut
-			// so no later store here can revert its emission state.
+			// so no later store here can revert its clock-tick state.
 			member = owner.members[request.group]
 		}
 		authorityTried := false
@@ -3022,38 +2975,6 @@ func (owner *Owner) handle(request ownerRequest) error {
 		}
 		// The reply is settled only by the matching quorum barrier.
 		return nil
-	case requestAdvanceClosedTimestamp:
-		member, found := owner.members[request.group]
-		if !found || member.state == memberRetiring || !member.generation.active() {
-			reply.err = ErrServingFence
-			break
-		}
-		status, err := owner.host.Status(request.group)
-		if err != nil {
-			reply.err = err
-			break
-		}
-		if status.MemberID != member.identity.MemberID {
-			reply.err = ErrServingFence
-			break
-		}
-		if status.Applied < request.closedApplied {
-			reply.err = replicatedstate.ErrReadBehind
-			break
-		}
-		if request.closedTimestamp.LessEq(member.closedTimestamp) {
-			reply.committed = false
-			break
-		}
-		// The caller vouches for this watermark; a clock that cannot follow
-		// it is advisory here, unlike a received leader frame.
-		if prop := owner.closedTSPropagator.Load(); prop != nil && prop.clock != nil &&
-			prop.clock.Peek().Less(request.closedTimestamp) {
-			_, _ = prop.clock.Update(request.closedTimestamp)
-		}
-		owner.advanceLocalClosedTimestamp(request.group, &member, request.closedTimestamp, request.closedApplied)
-		owner.storeOwnerMember(request.group, member)
-		reply.committed = true
 	default:
 		reply.err = ErrInvalidOwner
 	}
@@ -3462,9 +3383,9 @@ func (owner *Owner) nextReadContext(incarnation uint64) ([16]byte, error) {
 	return context, nil
 }
 
-// putReadContext encodes one ReadIndex context. Every owner barrier, user
-// reads and closed-timestamp emissions alike, draws its sequence from the one
-// readSequence, so contexts never collide within a node incarnation.
+// putReadContext encodes one ReadIndex context. Every owner barrier draws its
+// sequence from the one readSequence, so contexts never collide within a node
+// incarnation.
 func putReadContext(context *[16]byte, incarnation, sequence uint64) {
 	binary.LittleEndian.PutUint64(context[:8], incarnation)
 	binary.LittleEndian.PutUint64(context[8:], sequence)
@@ -4480,7 +4401,6 @@ func (owner *Owner) stop(cause error) error {
 	// those paths may release lower-level Runtime state but must never leave a
 	// caller with a usable permit during shutdown.
 	owner.revokeAllServingFencePermits()
-	owner.clearAllClosedTimestamps()
 	// Resolve retained pre-admission transfers while the Host is still live so
 	// their exact guards can be canceled. A dispatched transfer is already
 	// synchronous and therefore cannot remain in this collection.
@@ -4657,17 +4577,24 @@ func (owner *Owner) ReadPointBatch(
 		request.MaxResultBytes > replicatedstate.MaxPointReadBatchBytes {
 		return PointReadBatchResult{}, nil, ErrInvalidOwner
 	}
-	responseCharge, ok := pointReadResponseCharge(request.MaxResultBytes)
-	if !ok {
+	header, ok := pointReadBatchHeaderBytes(packed.Count())
+	if !ok || header > request.MaxResultBytes {
 		return PointReadBatchResult{}, nil, ErrInvalidOwner
 	}
-	if err := owner.reservePendingRead(responseCharge); err != nil {
+	// Phase one: the fixed frame and inline decode scratch, the fixed result
+	// header in the result buffer and its frame copy, and allocator rounding.
+	// Values are charged by their exact length once each is located.
+	lease := &pointReadBatchLease{owner: owner, header: header}
+	lease.base = pointReadAdmissionBytes + 2*int64(header) + pointReadAllocatorSlopBytes
+	if err := owner.reservePendingRead(lease.base); err != nil {
 		return PointReadBatchResult{}, nil, err
 	}
-	releaseReservation := true
+	lease.bytes = lease.base
+	lease.reset()
+	handedOff := false
 	defer func() {
-		if releaseReservation {
-			owner.releasePendingRead(responseCharge)
+		if !handedOff {
+			lease.Release()
 		}
 	}()
 	owned := append([]byte(nil), request.Packed...)
@@ -4682,9 +4609,11 @@ func (owner *Owner) ReadPointBatch(
 			generation.release()
 			return PointReadBatchResult{}, nil, ErrInvalidOwner
 		}
-		value, readErr := source.PointReadBatchInto(
-			owned, reply.read.minimumApplied, request.MaxResultBytes, nil,
+		lease.reset()
+		value, readErr := source.PointReadBatchAdmittedInto(
+			owned, reply.read.minimumApplied, request.MaxResultBytes, nil, lease,
 		)
+		readErr = pointReadAdmissionError(readErr)
 		fenceOK := readErr == nil && pointReadFenceMatches(value.Fence, request.Fence) &&
 			value.Fence.Applied >= reply.read.minimumApplied && len(value.Data) <= request.MaxResultBytes
 		if fenceOK {
@@ -4723,11 +4652,85 @@ func (owner *Owner) ReadPointBatch(
 			owner.recordAuthorityHit(request.Fence.Group)
 		}
 		generation.release()
-		releaseReservation = false
+		handedOff = true
 		return PointReadBatchResult{Applied: value.Fence.Applied, Data: value.Data,
-			State: reply.read.state}, &pointReadLease{owner: owner, bytes: responseCharge}, nil
+			State: reply.read.state}, lease, nil
 	}
 	return PointReadBatchResult{}, nil, ErrServingFence
+}
+
+// pointReadBatchHeaderBytes is the fixed result header of a batch of count
+// points: the count, the found bitmap, and one length per point.
+func pointReadBatchHeaderBytes(count int) (int, bool) {
+	if count <= 0 || uint64(count) > uint64(^uint32(0)) {
+		return 0, false
+	}
+	header := uint64(4) + (uint64(count)+7)/8 + uint64(count)*4
+	return int(header), header <= replicatedstate.MaxPointReadBatchBytes
+}
+
+// pointReadBatchLease owns a batch read's pending-read item and every byte
+// reserved for it. The source announces the result buffer before each point
+// and offers each value's exact length before copying it. A value is charged
+// once for its frame copy, and the buffer is charged for any growth that
+// value can force: at most twice the larger of the old capacity and the new
+// length, plus allocator rounding. Charged capacity only rises, so the
+// charge stays at the largest buffer the batch can have held.
+type pointReadBatchLease struct {
+	owner           *Owner
+	header          int
+	base            int64
+	bytes           int64
+	length          int
+	capacity        int
+	chargedCapacity int64
+	released        atomic.Bool
+}
+
+func (lease *pointReadBatchLease) Release() {
+	if lease != nil && lease.owner != nil && lease.released.CompareAndSwap(false, true) {
+		lease.owner.releasePendingRead(lease.bytes)
+	}
+}
+
+// reset returns every value charge of a discarded attempt, keeping phase one.
+func (lease *pointReadBatchLease) reset() {
+	if extra := lease.bytes - lease.base; extra != 0 {
+		lease.owner.pendingReadBytes.Add(-extra)
+		lease.bytes = lease.base
+	}
+	lease.length, lease.capacity = 0, 0
+	lease.chargedCapacity = int64(lease.header)
+}
+
+// BatchBuffer implements replicatedstate.PointReadBatchAdmission.
+func (lease *pointReadBatchLease) BatchBuffer(length, capacity int) {
+	lease.length, lease.capacity = length, capacity
+}
+
+// AdmitRead implements replicatedstate.PointReadAdmission for one point.
+func (lease *pointReadBatchLease) AdmitRead(valueBytes int) bool {
+	if valueBytes < 0 || valueBytes > replication.MaxMutationValueBytes {
+		return false
+	}
+	charge := int64(valueBytes)
+	capacity := lease.chargedCapacity
+	if need := int64(lease.length) + int64(valueBytes); need > int64(lease.capacity) {
+		grown := 2*max(int64(lease.capacity), need) + pointReadAllocatorSlopBytes/2
+		if grown > capacity {
+			charge += grown - capacity
+			capacity = grown
+		}
+	}
+	if charge == 0 {
+		return true
+	}
+	if !lease.owner.reservePendingReadBytes(charge) {
+		return false
+	}
+	lease.bytes += charge
+	lease.chargedCapacity = capacity
+	return true
 }
 
 // ReadTransaction serves one bounded transaction-control recovery read after
@@ -4861,8 +4864,8 @@ func (owner *Owner) ReadRequestLedger(
 }
 
 // ReadExecutionPin serves one exact hidden pin row after a leader-only quorum
-// ReadIndex barrier. The returned applied position is the logical clock used
-// by executionpin.ValidateSideEffectFence.
+// ReadIndex barrier. The returned applied position and commit clock are the
+// cut executionpin.ValidateSideEffectFence checks the lease against.
 func (owner *Owner) ReadExecutionPin(
 	ctx context.Context,
 	request ExecutionPinReadRequest,
@@ -4910,7 +4913,8 @@ func (owner *Owner) ReadExecutionPin(
 	}
 	releaseReservation = false
 	return ExecutionPinReadResult{
-		Applied: value.Fence.Applied, Found: value.Found, Record: value.Record, State: reply.read.state,
+		Applied: value.Fence.Applied, Found: value.Found, Record: value.Record,
+		CommitClock: value.CommitClock, State: reply.read.state,
 	}, &pointReadLease{owner: owner, bytes: responseCharge}, nil
 }
 
@@ -5448,18 +5452,12 @@ func inboundPayloadCount(inbound rafttransport.Inbound) int {
 	if inbound.Authority != nil {
 		count++
 	}
-	if inbound.ClosedTimestamp.Present() {
-		count++
-	}
 	return count
 }
 
 // inboundFixedPayloadBytes is the ingress charge of a fixed-width payload; an
 // ordinary message is measured instead.
 func inboundFixedPayloadBytes(inbound rafttransport.Inbound) int {
-	if inbound.ClosedTimestamp.Present() {
-		return rafttransport.ClosedTimestampPayloadBytes
-	}
 	return raftauthority.CanonicalMessageBytes
 }
 
