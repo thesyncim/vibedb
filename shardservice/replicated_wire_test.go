@@ -863,7 +863,7 @@ func TestReplicatedProposalResponseBoundCarriesTransactionCompletion(t *testing.
 		t.Fatalf("proposal response bound = %d, want %d", maximum, want)
 	}
 
-	var result [24]byte
+	var result [36]byte
 	result[0] = byte(distributedtxn.ReplicatedRoleTarget)
 	result[1] = byte(distributedtxn.ReplicatedPrepareTarget)
 	result[2] = 2

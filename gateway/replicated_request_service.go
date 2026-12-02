@@ -923,6 +923,7 @@ func durableRequestTypedOutcome(terminal requestledger.TerminalRecord) (DurableR
 	return DurableRequestOutcome{
 		ReplicatedTransactionResult: ReplicatedTransactionResult{
 			ID: result.Transaction, Committed: result.Committed, AffectedRows: result.AffectedRows,
+			CommitTimestamp: result.CommitTimestamp,
 		},
 		CatalogGeneration: result.CatalogGeneration, ShardsFanned: int(result.ShardsFanned),
 		Result: bytes.Clone(result.Payload), TerminalRevision: terminal.Revision,

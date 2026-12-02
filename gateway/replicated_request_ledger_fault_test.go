@@ -1035,6 +1035,7 @@ func (runner *durableFaultRunner) Run(
 	}
 	result, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed: true, AffectedRows: int64(targets),
+		CommitTimestamp:   testTransactionTimestamp,
 		Transaction:       [16]byte(recipe.Identity.ID),
 		CatalogGeneration: recipe.Identity.CatalogGeneration,
 		ShardsFanned:      targets, TransitionTag: recipe.Contract.CommitTransitionTag,
@@ -1121,6 +1122,7 @@ func (runner *durableTargetProofRunner) Run(
 	}
 	result, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed: true, AffectedRows: int64(ordinal),
+		CommitTimestamp:   testTransactionTimestamp,
 		Transaction:       [16]byte(recipe.Identity.ID),
 		CatalogGeneration: recipe.Identity.CatalogGeneration, ShardsFanned: ordinal,
 		TransitionTag:           recipe.Contract.CommitTransitionTag,
@@ -1676,6 +1678,7 @@ func TestDurableRequestTerminalServesAbortAndRejectsForgedSemantics(t *testing.T
 	)
 	validCommit, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed:               true,
+		CommitTimestamp:         testTransactionTimestamp,
 		AffectedRows:            2,
 		Transaction:             [16]byte(forgedRequest.Program.Identity.ID),
 		CatalogGeneration:       forgedRequest.Program.Identity.CatalogGeneration,
@@ -1713,6 +1716,7 @@ func TestDurableRequestTerminalServesAbortAndRejectsForgedSemantics(t *testing.T
 	binary.LittleEndian.PutUint64(abortAffected[16:24], 1)
 	mismatchedCatalog, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed:               true,
+		CommitTimestamp:         testTransactionTimestamp,
 		AffectedRows:            2,
 		Transaction:             [16]byte(forgedRequest.Program.Identity.ID),
 		CatalogGeneration:       forgedRequest.Program.Identity.CatalogGeneration + 1,
@@ -1727,6 +1731,7 @@ func TestDurableRequestTerminalServesAbortAndRejectsForgedSemantics(t *testing.T
 	}
 	mismatchedShards, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed:               true,
+		CommitTimestamp:         testTransactionTimestamp,
 		AffectedRows:            2,
 		Transaction:             [16]byte(forgedRequest.Program.Identity.ID),
 		CatalogGeneration:       forgedRequest.Program.Identity.CatalogGeneration,

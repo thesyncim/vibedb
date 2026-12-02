@@ -376,6 +376,16 @@ func (n *Node) stampNext() (hlc.Timestamp, EntryStamp) {
 	return stamp, EncodeEntryStamp(stamp, n.stamps.clock, n.stamps.valid)
 }
 
+// AbsorbStampFloor raises the entry clock to floor, so the next stamp
+// exceeds it. A leader calls it before proposing a transaction commit that
+// publishes at floor: the commit entry's stamp is then at least floor, apply
+// leaves the commit clock at the stamp, and the delta projection stays exact.
+func (n *Node) AbsorbStampFloor(floor hlc.Timestamp) {
+	if n != nil && !floor.IsEmpty() {
+		n.clock.Absorb(floor)
+	}
+}
+
 // BindEntryClock replaces the clock that stamps this Node's appends. Every
 // stamp still absorbs the commit clock first, so changing clocks cannot make
 // a stamp regress. A nil clock is ignored.

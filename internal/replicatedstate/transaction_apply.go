@@ -8,10 +8,15 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 var ErrTransactionIntentActive = errors.New("replicatedstate: transaction intent is active")
+
+// ErrCommitBelowPrepare refuses an apply-release whose commit timestamp is
+// below the participant's prepare timestamp.
+var ErrCommitBelowPrepare = errors.New("replicatedstate: commit timestamp below prepare timestamp")
 
 type transactionRowMutation struct {
 	key    []byte
@@ -31,6 +36,12 @@ type transactionCommandPlan struct {
 	command commandPlan
 	delta   transactionStateDelta
 	rows    []transactionRowMutation
+	// entryClock is the commit clock the entry applies at; a yes prepare vote
+	// records it as the participant's prepare timestamp.
+	entryClock hlc.Timestamp
+	// commitTimestamp is the transaction commit timestamp a commit
+	// apply-release publishes at; the entry's commit clock is raised to it.
+	commitTimestamp hlc.Timestamp
 }
 
 func (m *Machine) planTransactionCommand(
@@ -39,11 +50,12 @@ func (m *Machine) planTransactionCommand(
 	state State,
 	systemSnapshot pointSnapshot,
 	relationSnapshots relationPointSnapshots,
+	entryClock hlc.Timestamp,
 	scratch *commandPlanScratch,
 ) (transactionCommandPlan, error) {
 	plan := transactionCommandPlan{command: commandPlan{
 		command: command, dataChainDigest: state.DataChainDigest,
-	}}
+	}, entryClock: entryClock}
 	if scratch != nil {
 		clear(scratch.transactionRows)
 		scratch.transactionRows = scratch.transactionRows[:0]
@@ -378,7 +390,7 @@ func (m *Machine) planCoordinatorBeginPrepare(
 	}
 	targetControl.Target.TargetOrdinal = 0
 	targetPlan, err := m.planTargetStagePrepared(
-		transactionCommandPlan{command: plan.command}, command,
+		transactionCommandPlan{command: plan.command, entryClock: plan.entryClock}, command,
 		targetControl, applied, commandDigest, targetKey,
 		systemSnapshot, relationSnapshots,
 	)
@@ -920,6 +932,18 @@ func (m *Machine) planCoordinatorTransition(
 			return transactionConflict(plan), nil
 		}
 	}
+	if next == distributedtxn.CoordinatorCommitted {
+		commitTimestamp, err := coordinatorCommitTimestamp(snapshot, control)
+		if err != nil {
+			return transactionCommandPlan{}, err
+		}
+		if commitTimestamp.IsEmpty() {
+			// No participant reported a prepare timestamp: refuse rather than
+			// record a commit without one.
+			return transactionConflict(plan), nil
+		}
+		existing.CommitTimestamp = commitTimestamp
+	}
 	existing.State = uint8(next)
 	existing.Revision++
 	if next == distributedtxn.CoordinatorCommitted || next == distributedtxn.CoordinatorAborted {
@@ -965,6 +989,36 @@ func (m *Machine) planCoordinatorTransition(
 	)
 	plan.command.resultCode = ResultApplied
 	return plan, nil
+}
+
+// coordinatorCommitTimestamp is the commit timestamp a decision records: the
+// one the command carries, raised to the prepare timestamp of the coordinator
+// group's own participant. The runner's maximum covers every other
+// participant; folding this one in here keeps the runner's input the same
+// set whether it observed the coordinator's prepare or recovered after it.
+func coordinatorCommitTimestamp(
+	snapshot pointSnapshot,
+	control distributedtxn.ReplicatedCommand,
+) (hlc.Timestamp, error) {
+	commitTimestamp := control.CommitTimestamp
+	targetKey, err := TransactionControlStorageKey(distributedtxn.ReplicatedRoleTarget, control.ID)
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+	var scopes [distributedtxn.MaxIntentScopes]distributedtxn.IntentScope
+	var read [MaxTransactionControlRecordBytes]byte
+	raw, found, err := snapshot.appendRaw(read[:0], targetKey[:])
+	if err != nil || !found {
+		return commitTimestamp, err
+	}
+	target, err := OpenTransactionControlInto(raw, scopes[:])
+	if err != nil {
+		return hlc.Timestamp{}, err
+	}
+	if commitTimestamp.Less(target.PrepareTimestamp) {
+		commitTimestamp = target.PrepareTimestamp
+	}
+	return commitTimestamp, nil
 }
 
 func (m *Machine) planTargetStage(
@@ -1286,6 +1340,9 @@ relationLoop:
 		LastCommandDigest: commandDigest, LastResultCode: resultCode,
 		LastAppliedIndex: applied,
 	}
+	if prepare && resultCode == ResultApplied {
+		durableControl.PrepareTimestamp = plan.entryClock
+	}
 	encoded, err := AppendTransactionControl(nil, durableControl)
 	if err != nil {
 		return transactionCommandPlan{}, err
@@ -1358,6 +1415,20 @@ func (m *Machine) planTargetTransition(
 	if (!validFusedFinish && !state.CanTransitionTo(next)) || state == next {
 		return transactionConflict(plan), nil
 	}
+	if applyRelease && !control.CommitTimestamp.IsEmpty() {
+		// A participant never publishes below its own prepare timestamp: that
+		// commit would be visible at a time its prepare kept open.
+		if existing.PrepareTimestamp.IsEmpty() ||
+			control.CommitTimestamp.Less(existing.PrepareTimestamp) {
+			// Admission refuses the proposal outright; a copy that reaches
+			// the log through another leader settles as a conflict.
+			plan = transactionConflict(plan)
+			plan.command.refusal = ErrCommitBelowPrepare
+			return plan, nil
+		}
+		existing.CommitTimestamp = control.CommitTimestamp
+		plan.commitTimestamp = control.CommitTimestamp
+	}
 	var finishBatches []TransactionRelationPayloadView
 	if next == distributedtxn.TargetApplied || applyRelease {
 		batches, err := loadTransactionRelationPayloads(
@@ -1412,6 +1483,7 @@ func (m *Machine) planTargetTransition(
 		}
 		existing.PrepareResultCode = ResultApplied
 		existing.PrepareCommandDigest = commandDigest
+		existing.PrepareTimestamp = plan.entryClock
 	}
 	existing.State = uint8(next)
 	if applyRelease || abortRelease {

@@ -166,6 +166,7 @@ func TestCatalogRefreshReviewFailureReplaysExactRetainedRequest(t *testing.T) {
 			}
 			resultRaw, err := AppendDurableRequestResult(nil, DurableRequestResult{
 				Committed: true, AffectedRows: 2, Transaction: base.Program.Identity.ID,
+				CommitTimestamp:         testTransactionTimestamp,
 				CatalogGeneration:       base.Program.Identity.CatalogGeneration,
 				ShardsFanned:            uint64(len(base.Program.Targets)),
 				TransitionTag:           base.Program.Contract.CommitTransitionTag,

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -379,6 +380,7 @@ func TestTransactionCompletionCoordinatorDecisionAndStageSurviveRetire(t *testin
 			}
 			if decision == distributedtxn.CoordinatorCommitted {
 				control.AffectedRows, control.AffectedRowsValid = 17, true
+				control.CommitTimestamp = hlc.Timestamp{WallTime: 1_000_000_007}
 			}
 			putTransactionCompletionControl(t, fixture, control)
 			completion, _ := openTransactionCompletion(t, fixture.machine, stage)

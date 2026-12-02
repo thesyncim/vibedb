@@ -1110,6 +1110,7 @@ func (runtime *Runtime) Propose(data []byte) error {
 			return err
 		}
 	}
+	runtime.node.AbsorbStampFloor(replication.CommandCommitTimestampFloor(data))
 	if err := runtime.node.Propose(data); err != nil {
 		return err
 	}
@@ -1145,6 +1146,11 @@ func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 			}
 			return err
 		}
+	}
+	// Absorbing every commit timestamp before the first stamp keeps each
+	// entry's stamp at or above the timestamp it publishes at.
+	for _, data := range commands {
+		runtime.node.AbsorbStampFloor(replication.CommandCommitTimestampFloor(data))
 	}
 	if err := runtime.reserveProtocolInput(); err != nil {
 		if deterministicPersistFailure(err) {

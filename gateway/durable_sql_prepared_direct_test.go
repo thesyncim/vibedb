@@ -544,7 +544,7 @@ func (c *observedCommandDiffersDirectClient) DoReplicated(
 	if err != nil {
 		return nil, err
 	}
-	var result [24]byte
+	var result [36]byte
 	result[0] = byte(distributedtxn.ReplicatedRoleTarget)
 	result[1] = byte(distributedtxn.ReplicatedApplySingleTarget)
 	result[2] = 3

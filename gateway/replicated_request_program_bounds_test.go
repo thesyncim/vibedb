@@ -49,6 +49,9 @@ func TestDurableRequestProgramExactContinuationAndTerminalBounds(t *testing.T) {
 				Recipe: DurableRequestRecipe{Identity: program.Identity, CatalogGeneration: build.CatalogGeneration,
 					TargetCount: program.Contract.TargetCount, Contract: program.Contract},
 			}, state: durableDistributedState{branch: branch}}
+			if committed {
+				progress.state.commitTS = testTransactionTimestamp
+			}
 			result, err := progress.result()
 			if err != nil || len(result) != durableRequestResultHeaderBytes {
 				t.Fatalf("fixed terminal result: bytes=%d err=%v", len(result), err)

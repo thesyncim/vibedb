@@ -6,12 +6,13 @@ import (
 	"encoding/binary"
 	"math"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-const durableRequestResultHeaderBytes = 160
+const durableRequestResultHeaderBytes = 172
 
 var durableRequestResultMagic = [8]byte{'V', 'D', 'R', 'R', 'E', 'S', 0, 0}
 var durableRequestResultGrammarDomain = []byte("vibedb/durable-request/result-grammar/format-1\x00")
@@ -30,7 +31,11 @@ type DurableRequestResult struct {
 	TerminalStateDigest     replication.Digest
 	TerminalContractDigest  replication.Digest
 	RetirementWitnessDigest replication.Digest
-	Payload                 []byte
+	// CommitTimestamp is the transaction's single commit timestamp, the one
+	// every participant published its rows at. It is set exactly when the
+	// request committed.
+	CommitTimestamp hlc.Timestamp
+	Payload         []byte
 }
 
 // AppendDurableRequestResult appends one canonical terminal result. The
@@ -59,6 +64,8 @@ func AppendDurableRequestResult(dst []byte, result DurableRequestResult) ([]byte
 	copy(out[64:96], result.TerminalStateDigest[:])
 	copy(out[96:128], result.TerminalContractDigest[:])
 	copy(out[128:160], result.RetirementWitnessDigest[:])
+	binary.LittleEndian.PutUint64(out[160:168], uint64(result.CommitTimestamp.WallTime))
+	binary.LittleEndian.PutUint32(out[168:172], uint32(result.CommitTimestamp.Logical))
 	return append(dst, result.Payload...), nil
 }
 
@@ -86,6 +93,10 @@ func OpenDurableRequestResult(raw []byte) (DurableRequestResult, error) {
 	copy(result.TerminalStateDigest[:], raw[64:96])
 	copy(result.TerminalContractDigest[:], raw[96:128])
 	copy(result.RetirementWitnessDigest[:], raw[128:160])
+	result.CommitTimestamp = hlc.Timestamp{
+		WallTime: int64(binary.LittleEndian.Uint64(raw[160:168])),
+		Logical:  int32(binary.LittleEndian.Uint32(raw[168:172])),
+	}
 	if !validDurableRequestResult(result) {
 		return DurableRequestResult{}, ErrDurableRequestConflict
 	}
@@ -97,7 +108,9 @@ func validDurableRequestResult(result DurableRequestResult) bool {
 		result.ShardsFanned == 0 || result.TransitionTag == 0 ||
 		result.TerminalStateDigest == (replication.Digest{}) ||
 		result.TerminalContractDigest == (replication.Digest{}) ||
-		result.RetirementWitnessDigest == (replication.Digest{}) {
+		result.RetirementWitnessDigest == (replication.Digest{}) ||
+		result.CommitTimestamp.WallTime < 0 || result.CommitTimestamp.Logical < 0 ||
+		result.Committed == result.CommitTimestamp.IsEmpty() {
 		return false
 	}
 	if result.Committed {
@@ -114,7 +127,7 @@ func durableRequestResultGrammarDigest() replication.Digest {
 	binary.LittleEndian.PutUint64(fixed[:8], durableRequestResultHeaderBytes)
 	binary.LittleEndian.PutUint64(fixed[8:], requestledger.MaxTerminalResultBytes)
 	_, _ = hash.Write(fixed[:])
-	_, _ = hash.Write(byteview.Bytes("txn/outcome/tag/rows/catalog/shards/state/contract/retirement/payload"))
+	_, _ = hash.Write(byteview.Bytes("txn/outcome/tag/rows/catalog/shards/state/contract/retirement/commit-ts/payload"))
 	var result replication.Digest
 	_ = hash.Sum(result[:0])
 	return result
