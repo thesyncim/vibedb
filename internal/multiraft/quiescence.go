@@ -285,6 +285,13 @@ func (host *Host) quiescenceKeepalive(
 	if group.idleQuiescent {
 		return marker.Present() && marker == group.quiesced && message.GetTerm() == marker.Term
 	}
+	if message.GetType() == pb.MsgHeartbeatResp && !marker.Present() {
+		// A voter that answers without the echo no longer holds the offer;
+		// an earlier echo from it does not count.
+		if index := slices.Index(group.quiesceAcked, message.GetFrom()); index >= 0 {
+			group.quiesceAcked = slices.Delete(group.quiesceAcked, index, index+1)
+		}
+	}
 	if message.GetType() == pb.MsgHeartbeatResp && marker.Present() {
 		offer := group.quiesceOffer
 		if !offer.Present() || marker != offer || message.GetTerm() != offer.Term {

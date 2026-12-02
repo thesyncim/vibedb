@@ -78,6 +78,7 @@ func TestPeerLivenessLapseBoundary(t *testing.T) {
 
 	// A ping from a arrives just inside the bound; b stays silent.
 	liveness.observe(a, 7, t0.Add(lapse-time.Nanosecond))
+	liveness.observe(never, 5, t0.Add(lapse))
 	liveness.check(t0.Add(lapse))
 	if events := sink.take(); len(events) != 0 {
 		t.Fatalf("check at exactly one lapse bound woke %+v, want nothing", events)
@@ -86,17 +87,30 @@ func TestPeerLivenessLapseBoundary(t *testing.T) {
 	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{b, nodeWakeLed}) {
 		t.Fatalf("check just past the bound = %+v, want exactly b's led groups", events)
 	}
-	// A lapse is reported once per silence.
+	// A lapse is level-triggered: it is reported on every check while the
+	// peer stays silent.
 	liveness.check(t0.Add(2 * lapse))
-	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{a, nodeWakeLed}) {
-		t.Fatalf("later check = %+v, want only a, now silent past its bound", events)
+	if events := sink.take(); len(events) != 2 || !containsWake(events, recordedNodeWake{a, nodeWakeLed}) ||
+		!containsWake(events, recordedNodeWake{b, nodeWakeLed}) {
+		t.Fatalf("later check = %+v, want b again and a, now silent past its bound", events)
 	}
-	// Hearing from b again clears its lapse; the next silence lapses again.
+	// Hearing from a and b again clears their lapses.
+	liveness.observe(a, 7, t0.Add(3*lapse))
 	liveness.observe(b, 9, t0.Add(3*lapse))
-	liveness.check(t0.Add(4*lapse + time.Nanosecond))
-	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{b, nodeWakeLed}) {
-		t.Fatalf("second silence = %+v, want b lapsed again", events)
+	liveness.observe(never, 5, t0.Add(3*lapse))
+	liveness.check(t0.Add(4 * lapse))
+	if events := sink.take(); len(events) != 0 {
+		t.Fatalf("check after hearing every peer = %+v, want nothing", events)
 	}
+}
+
+func containsWake(events []recordedNodeWake, want recordedNodeWake) bool {
+	for _, event := range events {
+		if event == want {
+			return true
+		}
+	}
+	return false
 }
 
 func TestPeerLivenessRestartAndDisconnect(t *testing.T) {

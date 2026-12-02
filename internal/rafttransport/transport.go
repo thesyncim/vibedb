@@ -1354,6 +1354,10 @@ func (transport *OrdinaryTransport) sendPing(node NodeID, bootIncarnation uint64
 		kind: frameKindPing, destination: node,
 		payloadSize: PingPayloadBytes, frameSize: FrameHeaderBytes + PingPayloadBytes,
 	}
+	if transport.lookupPeer(node) == nil {
+		// Never re-add a peer that was removed while this ping was pending.
+		return ErrBackpressure
+	}
 	ownedSize, _, _ := framedFrameCapacity(plan.frameSize, transport.frames.retain)
 	peer, err := transport.reserveOutbound(plan, ownedSize)
 	if err != nil {

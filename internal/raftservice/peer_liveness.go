@@ -147,8 +147,11 @@ func (liveness *peerLiveness) disconnect(node rafttransport.NodeID) {
 }
 
 // check lapses every peer not heard from for longer than the lapse bound, by
-// now on this node's monotonic clock, and wakes the groups each one leads. A
-// lapse is reported once per silence; the next frame from the peer clears it.
+// now on this node's monotonic clock, and wakes the groups each one leads. The
+// wake is level-triggered: it is reported on every check while the peer stays
+// lapsed, so a group that agreed to quiesce under that leader after an earlier
+// wake (a heartbeat stepped late) is woken again. The next frame from the peer
+// clears the lapse.
 func (liveness *peerLiveness) check(now time.Time) {
 	if liveness == nil {
 		return
@@ -157,10 +160,7 @@ func (liveness *peerLiveness) check(now time.Time) {
 	pending := lapsed[:0]
 	liveness.mu.Lock()
 	for node, peer := range liveness.peers {
-		if peer.lapsed {
-			continue
-		}
-		if peer.last.IsZero() || now.Sub(peer.last) > liveness.lapse {
+		if peer.lapsed || peer.last.IsZero() || now.Sub(peer.last) > liveness.lapse {
 			peer.lapsed = true
 			pending = append(pending, node)
 		}
