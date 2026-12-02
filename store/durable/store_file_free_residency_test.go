@@ -250,6 +250,7 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 			file, fs := openWithResidency(t, path, fixture, 1)
 			want := map[string]string{}
 			nonResident, promotions, evictions, reopens := 0, 0, 0, 0
+			replayFolds := uint64(0)
 			for step := range steps {
 				label := fmt.Sprintf("seed %d step %d", seed, step)
 				// Every kind of step comes up in each cycle of six; what it
@@ -295,6 +296,7 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 						t.Fatalf("%s: residency change: %v", label, err)
 					}
 				default:
+					replayFolds += fs.freeReplayFolds
 					if err := fs.Close(); err != nil {
 						t.Fatalf("%s: close: %v", label, err)
 					}
@@ -310,8 +312,12 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 			if nonResident == 0 {
 				t.Fatal("no segment was ever nonresident; the test exercises nothing")
 			}
-			t.Logf("max nonresident segments %d, promotions %d, evictions %d, reopens %d",
-				nonResident, promotions, evictions, reopens)
+			replayFolds += fs.freeReplayFolds
+			if seed == 9 && steps == 200 && replayFolds == 0 {
+				t.Fatal("the chain never reached the replay bound; this case no longer exercises it")
+			}
+			t.Logf("max nonresident segments %d, promotions %d, evictions %d, reopens %d, replay-bound folds %d",
+				nonResident, promotions, evictions, reopens, replayFolds)
 			if err := fs.Close(); err != nil {
 				t.Fatal(err)
 			}

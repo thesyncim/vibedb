@@ -512,8 +512,11 @@ func (c *Collection) syncFreeLogFor(
 	// chain names, so the chain must be folded before those segments' extents
 	// and its records outgrow the free set an open may build.
 	if c.freeFoldRequired || forceFold ||
-		c.freeDirtySegments() >= c.freeFoldPageLimitFor(foldLimit)/2 ||
-		c.freeReplayDemand() > c.freeSetLimit {
+		c.freeDirtySegments() >= c.freeFoldPageLimitFor(foldLimit)/2 {
+		return c.foldFreeLog(tx, state, live, foldLimit)
+	}
+	if c.freeReplayDemand() > c.freeSetLimit {
+		c.freeReplayFolds++
 		return c.foldFreeLog(tx, state, live, foldLimit)
 	}
 	if err := c.nextInlineFree.Append(
@@ -1815,6 +1818,13 @@ func (c *Collection) markFreeDirty(offset uint64) {
 // the chain names, and one possible insertion per chain record. Spilled delta
 // pages are counted full.
 func (c *Collection) freeReplayDemand() int {
+	// Name segments from the records themselves, so the bound cannot depend
+	// on every producer of a delta having marked its segment.
+	for _, delta := range c.freeDeltas {
+		if index := c.segmentOfFreeOffset(delta.Extent.Offset); index >= 0 && index < len(c.freeNamed) {
+			c.freeNamed[index] = true
+		}
+	}
 	extents := 0
 	for i, segment := range c.freeSegments {
 		if i < len(c.freeNamed) && c.freeNamed[i] {

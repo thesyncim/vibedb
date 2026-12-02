@@ -651,10 +651,12 @@ type Collection struct {
 	// freeNamed marks the segments the unfolded delta chain names, which an
 	// open must read to replay it. It is tracked even while freeDirtyAll is
 	// set, and bounds the chain by what an open may load (freeReplayDemand).
-	freeNamed      []bool
-	freeFoldRanges [][2]int
-	freeFoldOrder  []freeFoldSlot
-	freeFoldPages  []storeio.TransactionPage
+	freeNamed []bool
+	// freeReplayFolds counts folds taken only to keep the chain replayable.
+	freeReplayFolds uint64
+	freeFoldRanges  [][2]int
+	freeFoldOrder   []freeFoldSlot
+	freeFoldPages   []storeio.TransactionPage
 	// freeFoldEdits are the allocations the last fold made from the free set
 	// after it had cut its segment pages, so they postdate those pages. A
 	// page read back from disk is combined with them before anything trusts
