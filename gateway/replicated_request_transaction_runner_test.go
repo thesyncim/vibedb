@@ -299,7 +299,9 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 		code = waves.prepareRefusal
 	}
 	result := transactionOrchestratorResult(control.Role, control.Operation, max(uint64(1), control.ExpectedRevision+1), affected)
-	waves.controls = append(waves.controls, control)
+	if waves.prepareStamps != nil {
+		waves.controls = append(waves.controls, control)
+	}
 	if control.Operation == distributedtxn.ReplicatedApplyReleaseTarget && waves.holdRelease > 0 {
 		waves.holdRelease--
 		if waves.holdRelease == 0 {
