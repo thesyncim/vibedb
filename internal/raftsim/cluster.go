@@ -57,21 +57,6 @@ type issuedReference struct {
 	reference uint64
 }
 
-// closedTimestampIssue is one leader barrier issued for a closed-timestamp
-// emission. acknowledged counts the responses recorded before its t0.
-type closedTimestampIssue struct {
-	node, reference, term uint64
-	acknowledged          int
-}
-
-// ClosedTimestampEmission is one detached proof-gated emission: the barrier
-// issued by Node in Term succeeded at Index, and Acknowledged responses were
-// recorded before its t0.
-type ClosedTimestampEmission struct {
-	Node, Reference, Term, Index uint64
-	Acknowledged                 int
-}
-
 type termLeader struct{ term, id uint64 }
 
 // MemberState is a detached observation of one simulated member.
@@ -114,9 +99,6 @@ type Cluster struct {
 	reads     []readResult
 	leaders   []termLeader
 	now       uint64
-
-	closedIssues    []closedTimestampIssue
-	closedEmissions []ClosedTimestampEmission
 }
 
 // NewCluster creates an independently crash-persistent store and state
@@ -184,8 +166,6 @@ func (c *Cluster) Execute(event Event) error {
 		err = c.propose(member, event.Ref)
 	case EventRequestRead:
 		err = c.requestRead(member, event.Ref)
-	case EventRequestClosedTimestamp:
-		err = c.requestClosedTimestamp(member, event.Ref)
 	case EventCaptureReady:
 		err = c.captureReady(member, event.Ref)
 	case EventPersistReady:
@@ -304,48 +284,6 @@ func (c *Cluster) requestRead(member *clusterMember, reference uint64) error {
 	}
 	c.readIssue = append(c.readIssue, issuedReference{reference: reference})
 	return nil
-}
-
-// requestClosedTimestamp issues the barrier of one closed-timestamp emission
-// on a node that believes it leads. The event itself is t0; the emission
-// exists only if FinishReadStates later certifies this barrier in its term.
-func (c *Cluster) requestClosedTimestamp(member *clusterMember, reference uint64) error {
-	request, ok := c.scenario.read(reference)
-	if !ok || hasIssued(c.readIssue, reference) {
-		return ErrInvalidEvent
-	}
-	if member.node == nil {
-		return ErrClusterStopped
-	}
-	status := member.node.Status()
-	if status.RaftState != raft.StateLeader || status.Lead != member.id {
-		return fmt.Errorf("%w: member is not leader", ErrInvalidEvent)
-	}
-	if err := member.node.ReadIndex(request.Context); err != nil {
-		return err
-	}
-	c.readIssue = append(c.readIssue, issuedReference{reference: reference})
-	c.closedIssues = append(c.closedIssues, closedTimestampIssue{
-		node: member.id, reference: reference, term: status.GetTerm(), acknowledged: len(c.responses),
-	})
-	return nil
-}
-
-func (c *Cluster) closedIssue(node, reference uint64) (closedTimestampIssue, bool) {
-	for _, issue := range c.closedIssues {
-		if issue.node == node && issue.reference == reference {
-			return issue, true
-		}
-	}
-	return closedTimestampIssue{}, false
-}
-
-// ClosedTimestampEmissions returns every proof-gated emission in order.
-func (c *Cluster) ClosedTimestampEmissions() []ClosedTimestampEmission {
-	if c == nil {
-		return nil
-	}
-	return slices.Clone(c.closedEmissions)
 }
 
 func hasIssued(items []issuedReference, reference uint64) bool {
@@ -485,15 +423,6 @@ func (c *Cluster) finishReadStates(member *clusterMember, readyID uint64) error 
 		}
 		outcome.Barrier.Context = slices.Clone(outcome.Barrier.Context)
 		c.reads = append(c.reads, readResult{node: member.id, reference: reference, outcome: outcome})
-		// Exactly the owner's gate: only a successful barrier of the issuing
-		// term emits; a lost leadership or a stale term emits nothing.
-		if issue, closed := c.closedIssue(member.id, reference); closed && outcome.Err == nil &&
-			outcome.Barrier.Term == issue.term && outcome.Barrier.Incarnation == member.incarnation {
-			c.closedEmissions = append(c.closedEmissions, ClosedTimestampEmission{
-				Node: member.id, Reference: reference, Term: issue.term,
-				Index: outcome.Barrier.Index, Acknowledged: issue.acknowledged,
-			})
-		}
 	}
 	return nil
 }

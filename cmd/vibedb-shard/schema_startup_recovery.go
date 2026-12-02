@@ -201,7 +201,8 @@ func rf3SchemaCommittedTransitionAlias(wal rf3SchemaWALReader, committedApplied 
 		return nil, errors.Join(err, schemainstall.ErrConflict)
 	}
 	_, command, err := raftmodel.SplitEntryData(entries[0].GetData())
-	if err != nil {
+	if err != nil || len(command) == 0 {
+		// A clock tick carries no command, exactly like an empty entry.
 		return nil, errors.Join(err, schemainstall.ErrConflict)
 	}
 	return append([]byte(nil), command...), nil
@@ -233,6 +234,10 @@ func rf3SchemaLiveTransitionAlias(wal rf3SchemaWALReader, applied uint64) ([]byt
 	_, command, err := raftmodel.SplitEntryData(entries[0].GetData())
 	if err != nil {
 		return nil, errors.Join(err, schemainstall.ErrConflict)
+	}
+	if len(command) == 0 {
+		// A clock tick: not committed here yet, like an empty entry.
+		return nil, nil
 	}
 	return append([]byte(nil), command...), nil
 }

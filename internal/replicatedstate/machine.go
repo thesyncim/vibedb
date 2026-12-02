@@ -69,7 +69,13 @@ type Machine struct {
 	options                Options
 	transactionIntents     map[transactionIntentIdentity]reopenedTransactionIntentOwner
 	transactionIntentKeys  []byte
-	routeGate              *routegate.Machine
+	// preparedHolds holds the prepare timestamps that keep the closed
+	// timestamp below them; see closed_timestamp.go.
+	preparedHolds preparedHolds
+	// beforeImages is the as-of window, nil while disarmed; see
+	// before_images.go.
+	beforeImages           *beforeImageWindow
+	routeGate             *routegate.Machine
 	routeGateMaxRecords    uint64
 	applyCut               durable.DatabaseSnapshot
 	capture                TransitionCapture
@@ -463,7 +469,8 @@ func OpenBundle(
 	m.distribution = []byte(state.Binding.Distribution)
 	m.shard = []byte(state.Binding.Shard)
 	m.initialized = true
-	m.publication = publicationFromState(state)
+	m.preparedHolds.reset(openedTransactions.prepared)
+	m.publication = m.publicationFromState(state)
 	m.transactionIntents = openedTransactions.intents
 	m.transactionIntentKeys = openedTransactions.intentKeys
 	activeActivation := openedTransactions.activation
@@ -899,6 +906,8 @@ type scannedTransactions struct {
 	intents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
 	intentKeys []byte
 	activation *SplitCaptureActivation
+	// prepared lists the prepare timestamp of every prepared target.
+	prepared []hlc.Timestamp
 }
 
 type scannedExecutionPin struct {
@@ -1750,6 +1759,13 @@ func scanSessionSystemSnapshot(
 		transactionResult[0].intents = activeTransactionIntents
 		transactionResult[0].intentKeys = transactionIntentKeys
 		transactionResult[0].activation = splitActivation
+		prepared := make([]hlc.Timestamp, 0, max(len(transactionControls), 16))
+		for _, summary := range transactionControls {
+			if targetHoldsClosure(summary.control) {
+				prepared = append(prepared, summary.control.PrepareTimestamp)
+			}
+		}
+		transactionResult[0].prepared = prepared
 	}
 	return state, true, sessionCount, slotCount, authorityCount, openedRouteGate, nil
 }
@@ -1901,14 +1917,6 @@ func (m *Machine) validateCompletionResult(completion replication.CompletionView
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported completion result grammar", ErrCompletionCorrupt)
-	}
-}
-
-func publicationFromState(state State) raftmodel.Publication {
-	return raftmodel.Publication{
-		Applied: state.Applied, DataChainDigest: state.DataChainDigest,
-		ConfState: state.ConfState, ReplicaSetVersion: state.ReplicaSetVersion,
-		CommitClock: state.CommitClock,
 	}
 }
 

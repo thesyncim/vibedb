@@ -81,8 +81,6 @@ func peerFailureFromFrame(node NodeID, phase string, frame []byte, err error) Pe
 	switch header.kind {
 	case frameKindAuthority:
 		failure.Kind = "authority"
-	case frameKindClosedTimestamp:
-		failure.Kind = "closed-timestamp"
 	default:
 		failure.Kind = "ordinary"
 	}
@@ -155,8 +153,6 @@ func outboundFailure(outbound raftmember.OutboundMessage, err error) error {
 		index, term = outbound.Message.GetIndex(), outbound.Message.GetTerm()
 	} else if outbound.Authority != nil {
 		kind = "authority"
-	} else if outbound.ClosedTimestamp.Present() {
-		kind, term = "closed-timestamp", outbound.ClosedTimestamp.Term
 	}
 	return fmt.Errorf("rafttransport: outbound send failed group=%x from=%d to=%d kind=%s message_type=%d index=%d term=%d: %w",
 		outbound.Group.GroupID, outbound.From, outbound.To, kind, messageType, index, term, err)

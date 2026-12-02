@@ -52,15 +52,16 @@ func rf3SchemaReplayNeutralSuffix(wal rf3SchemaWALReader, sourceApplied, current
 				return schemainstall.ErrConflict
 			}
 			next++
-			if len(entry.GetData()) == 0 {
+			_, data, err := raftmodel.SplitEntryData(entry.GetData())
+			if err != nil {
+				return errors.Join(err, schemainstall.ErrConflict)
+			}
+			// A leader's empty entry and a clock tick carry no command.
+			if len(data) == 0 {
 				if phase != 0 {
 					return schemainstall.ErrConflict
 				}
 				continue
-			}
-			_, data, err := raftmodel.SplitEntryData(entry.GetData())
-			if err != nil {
-				return errors.Join(err, schemainstall.ErrConflict)
 			}
 			command, err := replication.OpenCommand(data)
 			if err != nil || command.AuthorityClass != replication.CommandAuthorityTopology ||

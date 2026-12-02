@@ -177,6 +177,9 @@ type commandPlanScratch struct {
 	logicalAfterValueHashes    uint32
 	hybridClassificationPasses uint32
 	hybridDescriptorRereads    uint32
+	// beforeImages stages each described before-image while the normal
+	// batch's machine has an armed as-of window; nil otherwise.
+	beforeImages *beforeImageStaging
 }
 
 func (s *commandPlanScratch) begin() {
@@ -220,6 +223,7 @@ func (s *commandPlanScratch) release() {
 	s.descriptors = s.descriptors[:0]
 	s.transactionControlRecord = s.transactionControlRecord[:0]
 	s.transactionRows = s.transactionRows[:0]
+	s.beforeImages = nil
 	if cap(s.sessionRead) > maxNormalBatchRetainedBufferBytes {
 		s.sessionRead = nil
 	}
@@ -414,6 +418,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if err := m.persistTransitionRows(next, nil, commandPlan{}, rows); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		m.resetBeforeImages()
 		m.retireSplitCaptureOnOwnershipEpochLocked()
 		return clonePublication(m.publication), nil
 	}
@@ -435,6 +440,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if err := m.persistTransition(next, nil, commandPlan{}); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		m.resetBeforeImages()
 		m.applyContract = transition.ToApplyContract
 		m.schemaTransitioned = true
 		return clonePublication(m.publication), nil
@@ -502,10 +508,26 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if err := applyTransactionStateDelta(&next, transactionPlan.delta); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		// The holds change before the publication below reads them. A failed
+		// persist poisons the machine, and every open rebuilds them.
+		if err := m.preparedHolds.apply(transactionPlan.holdRelease, transactionPlan.holdAdd); err != nil {
+			return raftmodel.Publication{}, m.fail(err)
+		}
 		if err := m.persistTransitionRows(
 			next, transactionPlan.command.changes, transactionPlan.command, transactionPlan.rows,
 		); err != nil {
+			m.recordFailedPersistFault(transactionPlan.command, next, meta.Index)
 			return raftmodel.Publication{}, m.fail(err)
+		}
+		if window := m.beforeImages; window != nil {
+			// A release publishes at its commit timestamp, which may be below
+			// the entry's commit clock; every other entry at that clock.
+			version := next.CommitClock
+			if !transactionPlan.commitTimestamp.IsEmpty() &&
+				beforeImageFaultInjected != beforeImageFaultAfterCommitClock {
+				version = transactionPlan.commitTimestamp
+			}
+			m.recordBeforeImages(window, transactionPlan.command, version, next.CommitClock, meta.Index)
 		}
 		return clonePublication(m.publication), nil
 	}
@@ -540,7 +562,11 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		}
 	}
 	if err := m.persistTransitionRows(next, plan.changes, plan, plan.systemRows); err != nil {
+		m.recordFailedPersistFault(plan, next, meta.Index)
 		return raftmodel.Publication{}, m.fail(err)
+	}
+	if window := m.beforeImages; window != nil {
+		m.recordBeforeImages(window, plan, next.CommitClock, next.CommitClock, meta.Index)
 	}
 	if activate {
 		if err := m.activateAppliedSplitCapture(command, meta.Index, adopted); err != nil {
@@ -668,6 +694,7 @@ func (m *Machine) InstallSnapshot(snapshot *pb.Snapshot) (raftmodel.Publication,
 		if err := m.persistTransition(next, nil, commandPlan{}); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		m.resetBeforeImages()
 		return clonePublication(m.publication), nil
 	default:
 		return raftmodel.Publication{}, m.fail(ErrSnapshotBase)
@@ -2577,6 +2604,9 @@ func describeFinalMutation(
 	mutation.descriptorIndex = uint16(len(scratch.descriptors))
 	mutation.described = true
 	scratch.descriptors = append(scratch.descriptors, descriptor)
+	if staging := scratch.beforeImages; staging != nil {
+		staging.stage(mutation.descriptorIndex, current)
+	}
 	return nil
 }
 
@@ -3122,7 +3152,7 @@ func (m *Machine) persistTransitionRows(
 	m.publishLogicalEpochs(next.Binding)
 	firstState := !m.initialized
 	m.initialized = true
-	m.publication = publicationFromState(next)
+	m.publication = m.publicationFromState(next)
 	if firstState {
 		if err := m.certifyFirstStateLocked(); err != nil {
 			return err

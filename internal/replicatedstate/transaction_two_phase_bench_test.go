@@ -15,7 +15,20 @@ import (
 // entry that publishes its row. Every iteration is a fresh transaction on a
 // fresh key, so no iteration takes a duplicate fast path.
 func BenchmarkTransactionFusedPrepareApplyRelease(b *testing.B) {
+	benchmarkTransactionFusedPrepareApplyRelease(b, false)
+}
+
+// BenchmarkTransactionFusedPrepareApplyReleaseArmed is the same pair with
+// the group's as-of window armed.
+func BenchmarkTransactionFusedPrepareApplyReleaseArmed(b *testing.B) {
+	benchmarkTransactionFusedPrepareApplyRelease(b, true)
+}
+
+func benchmarkTransactionFusedPrepareApplyRelease(b *testing.B, armed bool) {
 	fixture := newRelationBundleFixture(b, true)
+	if armed {
+		armBenchmarkWindow(b, fixture.machine)
+	}
 	type pair struct{ prepare, finish []byte }
 	pairs := make([]pair, b.N)
 	for i := range pairs {

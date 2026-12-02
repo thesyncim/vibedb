@@ -18,7 +18,7 @@ type replicatedReadBarrierOwner interface {
 // when the barrier was invoked, so any replica of this group that has applied
 // it holds every write acknowledged before the caller's read began. It is
 // valid only for that read; callers must not reuse it for a later one. The
-// StaleDemand variant additionally arms one closed-timestamp emission.
+// StaleDemand variant additionally has the leader append one clock tick.
 func (server *ReplicatedServer) readLinearizableBarrier(
 	ctx context.Context, request *ReplicatedRequest, wireState ReplicatedMemberState,
 	authorize raftservice.ProposalAuthorization, dst *ReplicatedResponse,

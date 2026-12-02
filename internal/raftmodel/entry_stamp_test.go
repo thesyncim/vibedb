@@ -77,7 +77,6 @@ func TestSplitEntryDataRejectsNonCanonicalAndMalformedStamps(t *testing.T) {
 		"delta explicit next":       {2, 1, 'c'},
 		"delta zero logical":        {2 | 4, 0, 'c'},
 		"delta missing logical":     {2 | 4},
-		"stamp without command":     {0},
 		"ten-byte varint overflow":  {0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02, 'c'},
 	} {
 		if _, _, err := SplitEntryData(data); !errors.Is(err, ErrEntryStamp) {
@@ -86,6 +85,11 @@ func TestSplitEntryDataRejectsNonCanonicalAndMalformedStamps(t *testing.T) {
 	}
 	if stamp, rest, err := SplitEntryData(nil); err != nil || stamp.Form != EntryStampNone || len(rest) != 0 {
 		t.Fatalf("empty entry = %+v %q %v", stamp, rest, err)
+	}
+	// A stamp with no command is a clock tick.
+	if stamp, rest, err := SplitEntryData([]byte{0}); err != nil || stamp.Form != EntryStampDelta ||
+		stamp.Logical != 1 || len(rest) != 0 {
+		t.Fatalf("clock tick = %+v %q %v", stamp, rest, err)
 	}
 	if rest, err := SplitEntryCommand(pb.EntryConfChange, command); err != nil || !bytes.Equal(rest, command) {
 		t.Fatalf("configuration entry = %q %v", rest, err)
@@ -448,5 +452,45 @@ func TestAbsorbedCommitFloorKeepsLaterStampsExact(t *testing.T) {
 	}
 	if node.CommitClock() != machine.pub.CommitClock || machine.pub.CommitClock != assigned[2] {
 		t.Fatalf("node clock %s, machine %s, last stamp %s", node.CommitClock(), machine.pub.CommitClock, assigned[2])
+	}
+}
+
+// TestClockTickAdvancesTheCommitClockToItsStamp proposes clock ticks between
+// commands on a leader whose physical clock jumps ahead. Each tick applies as
+// a command-free entry that carries the leader's stamp, so the commit clock
+// lands exactly on it and later stamps stay exact.
+func TestClockTickAdvancesTheCommitClockToItsStamp(t *testing.T) {
+	node, _, machine := newTestNode(t, 1, []uint64{1})
+	var readings []int64
+	node.BindEntryClock(hlc.NewClock(steppedPhysical(1_798_000_000_000_000_000, 1_000_000_000, &readings), 0))
+	driveCampaign(t, node)
+	driveAllReady(t, node)
+	readings = readings[:0]
+	firstTick, err := node.ProposeClockTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := node.Propose([]byte("between")); err != nil {
+		t.Fatal(err)
+	}
+	secondTick, err := node.ProposeClockTick()
+	if err != nil {
+		t.Fatal(err)
+	}
+	driveAllReady(t, node)
+	if len(machine.stamps) != 3 || len(readings) != 3 {
+		t.Fatalf("applied %d stamps for %d leader readings", len(machine.stamps), len(readings))
+	}
+	if machine.stamps[0].stamp != firstTick || machine.stamps[2].stamp != secondTick ||
+		firstTick != (hlc.Timestamp{WallTime: readings[0]}) || secondTick != (hlc.Timestamp{WallTime: readings[2]}) {
+		t.Fatalf("ticks %s %s applied as %+v", firstTick, secondTick, machine.stamps)
+	}
+	last := machine.calls[len(machine.calls)-1]
+	if len(last.data) != 0 || last.meta.Stamp.Form == EntryStampNone {
+		t.Fatalf("tick applied with command %q stamp %+v", last.data, last.meta.Stamp)
+	}
+	if node.CommitClock() != secondTick || machine.pub.CommitClock != secondTick {
+		t.Fatalf("commit clock node=%s machine=%s, want the second tick %s",
+			node.CommitClock(), machine.pub.CommitClock, secondTick)
 	}
 }

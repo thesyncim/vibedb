@@ -456,6 +456,11 @@ func (p *StagedSnapshotPreparation) Finish(
 		)
 	}
 
+	// A seeded state starts with no transaction, so the machine below holds
+	// no prepared target and its closure is its commit clock.
+	if p.state.ActiveTransactionCount != 0 || p.state.TransactionControlCount != 0 {
+		return nil, nil, SnapshotArtifactManifest{}, ErrStagedSnapshot
+	}
 	prepared := p.prepared
 	prepared.checkpointGroup = group
 	prepared.options.CheckpointGroup = group
@@ -482,7 +487,7 @@ func (p *StagedSnapshotPreparation) Finish(
 	machine.distribution = []byte(p.state.Binding.Distribution)
 	machine.shard = []byte(p.state.Binding.Shard)
 	machine.initialized = true
-	machine.publication = publicationFromState(p.state)
+	machine.publication = machine.publicationFromState(p.state)
 
 	manifest := cloneSnapshotArtifactManifest(p.manifest)
 	base, err := BuildSnapshotBase(manifest, p.staticBootstrap)

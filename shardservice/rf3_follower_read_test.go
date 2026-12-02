@@ -551,23 +551,20 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 
 	// Wire ReplicatedServer DIRECTLY to *raftservice.Owner (no adapter).
 	var servers [3]*ReplicatedServer
-	var trackers [3]*hlc.ClosedTimestampTracker
 	for m := 0; m < 3; m++ {
-		tracker := hlc.NewClosedTimestampTracker()
-		trackers[m] = tracker
-		cluster.owners[m].BindClosedTimestampTracker(tracker)
-
 		srv, err := NewReplicatedServer(cluster.owners[m], DefaultReplicatedInFlightFrameBytes, 3*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Deliberately leave follower1's ReplicatedServer tracker unbound so
-		// ReplicatedServer proves it resolves owner.ClosedTimestampTracker() directly;
-		// bind explicitly on follower2 and leader.
-		if m != follower1 {
-			srv.BindClosedTimestampTracker(tracker)
-		}
 		servers[m] = srv
+	}
+	closedAt := func(member int) hlc.Timestamp {
+		t.Helper()
+		st, err := cluster.owners[member].Probe(ctx, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Status.ClosedTimestamp
 	}
 
 	// Open a replicated write session on the leader and commit ("a", "b").
@@ -655,25 +652,22 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 		return req, inner
 	}
 
-	t1 := hlc.Timestamp{WallTime: 10_000, Logical: 1}
-	t2 := hlc.Timestamp{WallTime: 20_000, Logical: 1}
+	// t1 is the closure the followers published at applied1.
+	t1 := closedAt(follower1)
+	if t1.IsEmpty() || closedAt(follower2) != t1 {
+		t.Fatalf("followers closed %s and %s at index %d", t1, closedAt(follower2), applied1)
+	}
+	future := hlc.Timestamp{WallTime: t1.WallTime + int64(time.Hour)}
 
-	// 1) Before any closed timestamp is advanced: ReadStale on follower1 fails closed.
-	req, inner := makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, t1)
+	// 1) A cut above the closure fails closed on follower1.
+	req, inner := makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, future)
 	resp := servers[follower1].executeReplicatedAuthenticatedCallValidated(ctx, req, true, inner, true)
 	if resp.Kind != ReplicatedQueryResult || resp.sqlResult == nil ||
 		resp.sqlResult.Kind != ResponseError || resp.sqlResult.ErrorKind != ErrorReadCutNotClosed {
 		t.Fatalf("unclosed follower1 ReadStale = (%+v, sql=%+v), want ErrorReadCutNotClosed", resp, resp.sqlResult)
 	}
 
-	// 2) Advance closed timestamp on both followers to (t1, applied1).
-	if adv, err := cluster.owners[follower1].AdvanceClosedTimestamp(ctx, group, t1, applied1); err != nil || !adv {
-		t.Fatalf("follower1 AdvanceClosedTimestamp(t1) = (%v, %v)", adv, err)
-	}
-	if adv, err := cluster.owners[follower2].AdvanceClosedTimestamp(ctx, group, t1, applied1); err != nil || !adv {
-		t.Fatalf("follower2 AdvanceClosedTimestamp(t1) = (%v, %v)", adv, err)
-	}
-
+	// 2) Reads at the closure.
 	// An empty ReadCut would be an unbounded staleness: the replicated path
 	// refuses it instead of serving whatever this replica last closed.
 	req, inner = makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, hlc.Timestamp{})
@@ -745,9 +739,11 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 	applied2 := commitDoc("d")
 	waitRF3SQLClusterApplied(t, ctx, []*raftservice.Owner{cluster.owners[leader], cluster.owners[follower1]}, group, applied2)
 
-	// Lagging follower2 cannot advance closed timestamp to (t2, applied2).
-	if adv, err := cluster.owners[follower2].AdvanceClosedTimestamp(ctx, group, t2, applied2); !errors.Is(err, replicatedstate.ErrReadBehind) || adv {
-		t.Fatalf("lagging follower2 AdvanceClosedTimestamp(t2) = (%v, %v), want (false, ErrReadBehind)", adv, err)
+	// t2 is follower1's closure at applied2; the isolated follower2 applied
+	// neither write, so its closure stays below t2.
+	t2 := closedAt(follower1)
+	if !closedAt(follower2).Less(t2) {
+		t.Fatalf("isolated follower2 closed %s, not below %s", closedAt(follower2), t2)
 	}
 	// Lagging follower2 MUST fail closed on ReadStale(t2).
 	lagReq, lagInner := makeReq(follower2, `SELECT id FROM docs ORDER BY id`, ReadStale, t2)
@@ -768,10 +764,7 @@ func TestReplicatedServerRF3DirectOwnerFollowerReadSQL(t *testing.T) {
 		oldResp.readLease.Release()
 	}
 
-	// Healthy follower1 advances to (t2, applied2) and serves all 4 rows locally.
-	if adv, err := cluster.owners[follower1].AdvanceClosedTimestamp(ctx, group, t2, applied2); err != nil || !adv {
-		t.Fatalf("follower1 AdvanceClosedTimestamp(t2) = (%v, %v)", adv, err)
-	}
+	// Healthy follower1 serves all 4 rows locally at its closure t2.
 	f1Req, f1Inner := makeReq(follower1, `SELECT id FROM docs ORDER BY id`, ReadStale, t2)
 	f1Resp := servers[follower1].executeReplicatedAuthenticatedCallValidated(ctx, f1Req, true, f1Inner, true)
 	if f1Resp.Kind != ReplicatedQueryResult || f1Resp.sqlResult == nil ||
@@ -940,19 +933,14 @@ func TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor(t *testing.T) {
 	if got := barrier(follower1); got.Kind != ReplicatedNotLeader {
 		t.Fatalf("follower barrier=%+v, want ReplicatedNotLeader", got)
 	}
-	// The stale-read demand variant returns the same kind of floor and arms
-	// one proof-gated closed-timestamp emission on the now idle leader.
-	leaderTracker := hlc.NewClosedTimestampTracker()
-	cluster.owners[leader].BindClosedTimestampTracker(leaderTracker)
-	if err := cluster.owners[leader].BindClosedTimestampPropagation(raftservice.ClosedTimestampPropagationConfig{
-		Clock: hlc.NewClock(nil, hlc.DefaultMaxOffset),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// The stale-read demand variant returns the same kind of floor and has
+	// the now idle leader append one clock tick, which closes past the
+	// closure the group had.
 	leaderState, err = cluster.owners[leader].Probe(ctx, group)
 	if err != nil {
 		t.Fatal(err)
 	}
+	idleClosed := leaderState.Status.ClosedTimestamp
 	demanded := servers[leader].executeReplicatedAuthenticated(ctx, &ReplicatedRequest{
 		Operation: ReplicatedReadBarrierStaleDemand, Authority: authority,
 		Capability: serviceauthz.CapabilityDataRead, Fence: replicatedWireState(leaderState).Fence,
@@ -960,11 +948,18 @@ func TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor(t *testing.T) {
 	if demanded.Kind != ReplicatedReadBarrierResult || demanded.ReadApplied < applied1 || !validReplicatedResponse(demanded) {
 		t.Fatalf("demand barrier=%+v, want floor >= %d", demanded, applied1)
 	}
-	for ctx.Err() == nil && leaderTracker.SafeFollowerReadTS(ClosedTimestampGroupID(group)).IsEmpty() {
+	closedAfterDemand := func() hlc.Timestamp {
+		st, err := cluster.owners[leader].Probe(ctx, group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st.Status.ClosedTimestamp
+	}
+	for ctx.Err() == nil && !idleClosed.Less(closedAfterDemand()) {
 		time.Sleep(time.Millisecond)
 	}
-	if leaderTracker.SafeFollowerReadTS(ClosedTimestampGroupID(group)).IsEmpty() {
-		t.Fatal("stale-read demand did not arm a closed-timestamp emission on the leader")
+	if !idleClosed.Less(closedAfterDemand()) {
+		t.Fatal("stale-read demand did not tick the idle leader's closure forward")
 	}
 	floor := leaderBarrier.ReadApplied
 	for _, member := range []int{follower1, leader} {
@@ -1071,7 +1066,6 @@ func TestReplicatedServerFollowerReadIntoErrorMappings(t *testing.T) {
 	authority := serviceauthz.Authority{Generation: 1}
 	authority.Node[0] = 1
 	t1 := hlc.Timestamp{WallTime: 5_000, Logical: 1}
-	groupID := ClosedTimestampGroupID(state.Identity.Group)
 
 	cases := []struct {
 		name        string
@@ -1097,10 +1091,6 @@ func TestReplicatedServerFollowerReadIntoErrorMappings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			tracker := hlc.NewClosedTimestampTracker()
-			tracker.Advance(groupID, t1)
-			server.BindClosedTimestampTracker(tracker)
-
 			inner := &ShardRequest{
 				Authority:            authority,
 				SQL:                  `SELECT 1`,
@@ -1241,35 +1231,23 @@ func BenchmarkReplicatedServerFollowerReadCutInto(b *testing.B) {
 
 	follower := (leader + 1) % 3
 	followerOwner := cluster.owners[follower]
-	tracker := hlc.NewClosedTimestampTracker()
-	followerOwner.BindClosedTimestampTracker(tracker)
-
 	server, err := NewReplicatedServer(followerOwner, DefaultReplicatedInFlightFrameBytes, 3*time.Second)
 	if err != nil {
 		b.Fatal(err)
 	}
-	server.BindClosedTimestampTracker(tracker)
 
 	st, err := followerOwner.Probe(ctx, group)
 	if err != nil {
 		b.Fatal(err)
 	}
-	t1 := hlc.Timestamp{WallTime: 50_000, Logical: 1}
-	if adv, err := followerOwner.AdvanceClosedTimestamp(ctx, group, t1, st.Status.Applied); err != nil || !adv {
-		b.Fatalf("AdvanceClosedTimestamp = (%v, %v)", adv, err)
-	}
-
-	groupID := ClosedTimestampGroupID(group)
+	// The owner admits the cut against the replica's published closure.
+	t1 := st.Status.ClosedTimestamp
 	dataFence := st.Fence()
 	charge := replicatedSQLTiers[0].reservationBytes()
 	followerInto := any(server.owner).(replicatedSQLFollowerReadIntoOwner)
 
 	// Warm up sync.Pool lease and owner read delivery/cut workspace.
 	for range 4 {
-		cut, err := admitFollowerReadCut(server.closedTimestamps.Load(), groupID, t1)
-		if err != nil {
-			b.Fatal(err)
-		}
 		if !server.frames.reserveSQL(ctx, charge) {
 			b.Fatal("reserveSQL failed")
 		}
@@ -1277,7 +1255,7 @@ func BenchmarkReplicatedServerFollowerReadCutInto(b *testing.B) {
 		if err := followerInto.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
 			Fence:      dataFence,
 			Capability: serviceauthz.CapabilityDataRead,
-			ReadCut:    cut.ReadTS,
+			ReadCut:    t1,
 		}, &lease.dataCut); err != nil {
 			lease.Release()
 			b.Fatal(err)
@@ -1292,10 +1270,6 @@ func BenchmarkReplicatedServerFollowerReadCutInto(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		cut, err := admitFollowerReadCut(server.closedTimestamps.Load(), groupID, t1)
-		if err != nil {
-			b.Fatal(err)
-		}
 		if !server.frames.reserveSQL(ctx, charge) {
 			b.Fatal("reserveSQL failed")
 		}
@@ -1303,7 +1277,7 @@ func BenchmarkReplicatedServerFollowerReadCutInto(b *testing.B) {
 		if err := followerInto.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
 			Fence:      dataFence,
 			Capability: serviceauthz.CapabilityDataRead,
-			ReadCut:    cut.ReadTS,
+			ReadCut:    t1,
 		}, &lease.dataCut); err != nil {
 			lease.Release()
 			b.Fatal(err)

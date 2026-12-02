@@ -285,7 +285,7 @@ func TestExecutorReadStaleMintsOneCutForEveryTarget(t *testing.T) {
 }
 
 func TestProfileReadStalenessValidation(t *testing.T) {
-	if MinReadStaleness != raftservice.DefaultClosedTimestampEmitInterval+hlc.DefaultMaxOffset {
+	if MinReadStaleness != raftservice.ClosedTimestampApplyAllowance+hlc.DefaultMaxOffset {
 		t.Fatalf("MinReadStaleness = %v", MinReadStaleness)
 	}
 	stale := Profile{ReadPolicy: shardservice.ReadStale}

@@ -118,7 +118,7 @@ killer and `EMFILE` remain the hard ceilings.
 | Virtual buckets | 20 bits (1,048,576; range 8–24) | default / hard |
 | Route candidates / targeted shards / manifest delta | 256 / 4,096 / 64 shards | default / hard |
 | Catalog file / NDJSON request line | 16 MiB / 1 MiB | hard |
-| `ReadStale` staleness (`Profile.Staleness`, `vibedb.read_staleness`) | 3 s default; 700 ms minimum (200 ms closed-timestamp emit interval + 500 ms maximum clock offset) | default / hard |
+| `ReadStale` staleness (`Profile.Staleness`, `vibedb.read_staleness`) | 3 s default; 700 ms minimum (200 ms closed-timestamp apply allowance + 500 ms maximum clock offset) | default / hard |
 | Native RF3 reads: concurrency / bytes / scatter | 256 (max 65,536) / 256 MiB (max 64 GiB) / 16 (max 1,024) | default / hard |
 | Native RF3 point and batch read charge | 64 B while the read is in flight (plus the batch's pressure points), then the response's actual length until it is released; a response that does not fit is refused as read admission (retryable) | invariant |
 
