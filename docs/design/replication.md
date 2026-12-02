@@ -133,6 +133,10 @@ heartbeat header extension and node-pair ping frames (kind 4).
 ## Limitations
 
 - Torn-slot quarantine requires replica replacement (no automatic local repair).
+- A false liveness lapse can depose a live idle leader. If a leader's node
+  sends nothing for longer than the election bound (a stalled sender) and then
+  recovers, its followers wake while it stays quiesced. They elect a new leader
+  once their check-quorum leases expire.
 - Several process fault and replica-replacement gates are Linux-only (skip on
   Darwin).
 - No mixed-build rolling upgrades yet.
