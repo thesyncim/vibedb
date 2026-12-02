@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -30,6 +31,9 @@ type ReplicatedTransactionResult struct {
 	ID           distributedtxn.ID
 	Committed    bool
 	AffectedRows int64
+	// CommitTimestamp is the single timestamp every participant of a
+	// committed multi-group transaction published its rows at.
+	CommitTimestamp hlc.Timestamp
 }
 
 type replicatedTransactionCommandEncoder struct {

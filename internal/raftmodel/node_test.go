@@ -1877,6 +1877,9 @@ type fakeStateMachine struct {
 	snapshotConfState              *pb.ConfState
 	stamps                         []appliedStamp
 	clocks                         []hlc.Timestamp
+	// commitFloors raises the commit clock after applying the named command,
+	// as a transaction commit apply-release does with its commit timestamp.
+	commitFloors map[string]hlc.Timestamp
 }
 
 func (m *fakeStateMachine) Applied() uint64 { return m.pub.Applied }
@@ -1918,6 +1921,10 @@ func (m *fakeStateMachine) ApplyNormal(meta ApplyMeta, data []byte) (Publication
 	m.calls = append(m.calls, applyCall{meta: meta, data: slices.Clone(data)})
 	if err := m.advanceClock(meta); err != nil {
 		return Publication{}, err
+	}
+	if floor, ok := m.commitFloors[string(data)]; ok && m.pub.CommitClock.Less(floor) {
+		m.pub.CommitClock = floor
+		m.clocks[len(m.clocks)-1] = floor
 	}
 	m.pub.Applied = meta.Index
 	if len(data) != 0 {

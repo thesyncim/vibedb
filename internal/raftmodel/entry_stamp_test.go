@@ -411,3 +411,42 @@ func TestEntryStampingAndDecodingAllocateNothing(t *testing.T) {
 		t.Fatalf("decoding allocated %.1f times", allocs)
 	}
 }
+
+// TestAbsorbedCommitFloorKeepsLaterStampsExact covers a transaction commit
+// whose commit timestamp is an hour ahead of the leader's clock. The leader
+// absorbs it before stamping the commit entry, so the entry's stamp is at
+// least the timestamp, apply's raise to it changes nothing, and a write
+// appended right behind the still-unapplied commit decodes to its assigned
+// stamp.
+func TestAbsorbedCommitFloorKeepsLaterStampsExact(t *testing.T) {
+	node, _, machine := newTestNode(t, 1, []uint64{1})
+	clock := hlc.NewClock(func() int64 { return 1_000_000_000 }, 0)
+	node.BindEntryClock(clock)
+	driveCampaign(t, node)
+	driveAllReady(t, node)
+	floor := hlc.Timestamp{WallTime: 1_000_000_000 + 3_600_000_000_000, Logical: 4}
+	machine.commitFloors = map[string]hlc.Timestamp{"commit": floor}
+	node.AbsorbStampFloor(floor)
+	var assigned []hlc.Timestamp
+	for _, command := range []string{"commit", "after-commit-1", "after-commit-2"} {
+		if err := node.Propose([]byte(command)); err != nil {
+			t.Fatal(err)
+		}
+		assigned = append(assigned, clock.Peek())
+	}
+	driveAllReady(t, node)
+	if len(machine.stamps) != len(assigned) {
+		t.Fatalf("applied %d stamps for %d proposals", len(machine.stamps), len(assigned))
+	}
+	if !floor.Less(assigned[0]) {
+		t.Fatalf("commit stamp %s not above its commit timestamp %s", assigned[0], floor)
+	}
+	for index, applied := range machine.stamps {
+		if applied.stamp != assigned[index] || applied.form != EntryStampDelta && index > 0 {
+			t.Fatalf("entry %d resolved %s form %d, want %s", applied.index, applied.stamp, applied.form, assigned[index])
+		}
+	}
+	if node.CommitClock() != machine.pub.CommitClock || machine.pub.CommitClock != assigned[2] {
+		t.Fatalf("node clock %s, machine %s, last stamp %s", node.CommitClock(), machine.pub.CommitClock, assigned[2])
+	}
+}

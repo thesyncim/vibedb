@@ -10,13 +10,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 const (
 	transactionCodecSentinel = uint16(0)
 
-	transactionControlHeaderBytes     = 360
+	transactionControlHeaderBytes     = 372
 	transactionPayloadHeaderBytes     = 96
 	transactionManifestHeaderBytes    = 112
 	transactionMutationHeaderBytes    = 160
@@ -170,6 +171,15 @@ type TransactionControl struct {
 	// prepare command digest makes response-lost vote lookup exact even after a
 	// finish operation overwrites LastCommandDigest.
 	PrepareCommandDigest replication.Digest
+	// PrepareTimestamp is a target's commit clock after the entry that
+	// prepared it; empty unless the prepare voted yes. It role-overlays
+	// ManifestNextPage and ManifestNextTarget, which targets never own.
+	PrepareTimestamp hlc.Timestamp
+	// CommitTimestamp is the transaction's single commit timestamp. A
+	// coordinator records it with a commit decision; a target records the one
+	// its commit apply-release carried, which is the timestamp its rows became
+	// visible at. Both survive release and retirement with the control.
+	CommitTimestamp hlc.Timestamp
 }
 
 // TransactionControlView borrows the encoded row and uses caller-owned scope
@@ -386,8 +396,12 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	binary.LittleEndian.PutUint64(frame[224:232], control.LastAppliedIndex)
 	copy(frame[232:264], control.LastCommandDigest[:])
 	binary.LittleEndian.PutUint32(frame[264:268], control.LastResultCode)
-	binary.LittleEndian.PutUint32(frame[268:272], control.ManifestNextPage)
-	binary.LittleEndian.PutUint64(frame[272:280], control.ManifestNextTarget)
+	if control.Role == distributedtxn.ReplicatedRoleCoordinator {
+		binary.LittleEndian.PutUint32(frame[268:272], control.ManifestNextPage)
+		binary.LittleEndian.PutUint64(frame[272:280], control.ManifestNextTarget)
+	} else {
+		putTransactionTimestamp(frame[268:280], control.PrepareTimestamp)
+	}
 	binary.LittleEndian.PutUint64(frame[280:288], control.ManifestEncodedBytes)
 	if control.Role == distributedtxn.ReplicatedRoleCoordinator {
 		copy(frame[288:320], control.ManifestChainDigest[:])
@@ -396,6 +410,7 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	}
 	binary.LittleEndian.PutUint64(frame[320:328], control.ControllerEpoch)
 	copy(frame[328:360], control.ExecutionPinDigest[:])
+	putTransactionTimestamp(frame[360:372], control.CommitTimestamp)
 	cursor := transactionControlHeaderBytes
 	for _, scope := range control.IntentScopes {
 		binary.LittleEndian.PutUint32(frame[cursor:cursor+4], scope.Start)
@@ -498,9 +513,14 @@ func OpenTransactionControlInto(
 	view.LastAppliedIndex = binary.LittleEndian.Uint64(src[224:232])
 	copy(view.LastCommandDigest[:], src[232:264])
 	view.LastResultCode = binary.LittleEndian.Uint32(src[264:268])
-	view.ManifestNextPage = binary.LittleEndian.Uint32(src[268:272])
-	view.ManifestNextTarget = binary.LittleEndian.Uint64(src[272:280])
+	if view.Role == distributedtxn.ReplicatedRoleCoordinator {
+		view.ManifestNextPage = binary.LittleEndian.Uint32(src[268:272])
+		view.ManifestNextTarget = binary.LittleEndian.Uint64(src[272:280])
+	} else {
+		view.PrepareTimestamp = transactionTimestampAt(src[268:280])
+	}
 	view.ManifestEncodedBytes = binary.LittleEndian.Uint64(src[280:288])
+	view.CommitTimestamp = transactionTimestampAt(src[360:372])
 	view.ControllerEpoch = binary.LittleEndian.Uint64(src[320:328])
 	copy(view.ExecutionPinDigest[:], src[328:360])
 	if view.Role == distributedtxn.ReplicatedRoleCoordinator {
@@ -921,7 +941,51 @@ func OpenTransactionIntentForKey(
 	return view, nil
 }
 
+// putTransactionTimestamp writes ts as wall i64 then logical i32.
+func putTransactionTimestamp(dst []byte, ts hlc.Timestamp) {
+	binary.LittleEndian.PutUint64(dst[0:8], uint64(ts.WallTime))
+	binary.LittleEndian.PutUint32(dst[8:12], uint32(ts.Logical))
+}
+
+func transactionTimestampAt(src []byte) hlc.Timestamp {
+	return hlc.Timestamp{
+		WallTime: int64(binary.LittleEndian.Uint64(src[0:8])),
+		Logical:  int32(binary.LittleEndian.Uint32(src[8:12])),
+	}
+}
+
+func transactionTimestampValid(ts hlc.Timestamp) bool {
+	return ts.WallTime >= 0 && ts.Logical >= 0
+}
+
+// transactionControlTimestampsValid binds the timestamps to the role and
+// state that own them: a coordinator holds a commit timestamp exactly when it
+// decided commit; a target holds a prepare timestamp only after a yes vote,
+// and a commit timestamp only once released by a commit at or above it.
+func transactionControlTimestampsValid(control TransactionControl) bool {
+	if !transactionTimestampValid(control.PrepareTimestamp) ||
+		!transactionTimestampValid(control.CommitTimestamp) {
+		return false
+	}
+	if control.Role == distributedtxn.ReplicatedRoleCoordinator {
+		return control.PrepareTimestamp.IsEmpty() &&
+			(control.CoordinatorDecision == distributedtxn.CoordinatorCommitted) ==
+				!control.CommitTimestamp.IsEmpty()
+	}
+	if !control.PrepareTimestamp.IsEmpty() && control.PrepareResultCode != ResultApplied {
+		return false
+	}
+	return control.CommitTimestamp.IsEmpty() ||
+		!control.PrepareTimestamp.IsEmpty() &&
+			!control.CommitTimestamp.Less(control.PrepareTimestamp) &&
+			distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
+			control.AffectedRowsValid
+}
+
 func transactionControlValid(control TransactionControl) bool {
+	if !transactionControlTimestampsValid(control) {
+		return false
+	}
 	cancellation := transactionCancellationWitnessValid(control)
 	if control.ID.IsZero() || !transactionRoleValid(control.Role) || control.Revision == 0 ||
 		control.ControllerEpoch == 0 || control.ExecutionPinDigest == (distributedtxn.Digest{}) ||

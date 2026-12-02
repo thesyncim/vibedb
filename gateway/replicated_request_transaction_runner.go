@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -117,6 +118,34 @@ type durableDistributedState struct {
 	// aborted outcome; the fixed terminal cursor does not carry it.
 	refusal  uint32
 	affected int64
+	// prepareMax is the largest prepare timestamp of the participants outside
+	// the coordinator group; the commit decision carries it. commitTS is the
+	// commit timestamp the coordinator group recorded with the decision, which
+	// every apply-release carries. Neither is part of the cursor: both are
+	// recovered from replicated participant and coordinator state.
+	prepareMax hlc.Timestamp
+	commitTS   hlc.Timestamp
+}
+
+// notePrepare folds one yes vote's prepare timestamp into the decision input.
+func (state *durableDistributedState) notePrepare(prepare hlc.Timestamp) error {
+	if prepare.IsEmpty() {
+		return ErrReplicatedTransaction
+	}
+	if state.prepareMax.Less(prepare) {
+		state.prepareMax = prepare
+	}
+	return nil
+}
+
+// noteCommit adopts the recorded commit timestamp, which never changes once
+// decided.
+func (state *durableDistributedState) noteCommit(commit hlc.Timestamp) error {
+	if commit.IsEmpty() || !state.commitTS.IsEmpty() && state.commitTS != commit {
+		return ErrReplicatedTransaction
+	}
+	state.commitTS = commit
+	return nil
 }
 
 const (
@@ -218,6 +247,11 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 			return DurableRequestTerminalResult{}, errors.Join(openErr, valueErr, ErrDurableRequestConflict)
 		}
 		state.affected = value.AffectedRows
+		if state.branch == durableDistributedCommitted {
+			if err = state.noteCommit(value.Timestamp); err != nil {
+				return DurableRequestTerminalResult{}, err
+			}
+		}
 	}
 	if state.branch != durableDistributedUndecided && head.NextStepOrdinal == finalWaves {
 		stage = "terminal completion"
@@ -240,6 +274,13 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		descriptor, recovered, err = runner.recoverManifestDescriptor(ctx, execution, coordinatorRoute)
 		if err != nil {
 			return DurableRequestTerminalResult{}, err
+		}
+		if recovered.CoordinatorDecision == distributedtxn.CoordinatorCommitted {
+			// The decision is durable: every later wave carries the commit
+			// timestamp the coordinator group recorded, never a recomputed one.
+			if err = progress.state.noteCommit(recovered.CommitTimestamp); err != nil {
+				return DurableRequestTerminalResult{}, err
+			}
 		}
 		if distributedtxn.CoordinatorState(recovered.State) == distributedtxn.CoordinatorRetired {
 			// Retirement deletes the manifest before the ledger can record its
@@ -460,10 +501,10 @@ func (progress *durableDistributedProgress) prepare(
 			Target:      progress.targetStage(logical, coordinatorRoute, uint32(ordinal)),
 		}
 		_, err = progress.command(ctx, logical, route, control, logical.Batches,
-			func(code uint32, _ replicatedstate.TransactionCompletionResult) error {
+			func(code uint32, value replicatedstate.TransactionCompletionResult) error {
 				switch code {
 				case replicatedstate.ResultApplied:
-					return nil
+					return progress.state.notePrepare(value.Timestamp)
 				case replicatedstate.ResultIndexConflict:
 					progress.state.conflict = true
 					return nil
@@ -546,6 +587,9 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 			} else {
 				switch distributedtxn.TargetState(result.Records[0].State) {
 				case distributedtxn.TargetPrepared:
+					if err := progress.state.notePrepare(result.Records[0].PrepareTimestamp); err != nil {
+						return err
+					}
 				case distributedtxn.TargetReleased, distributedtxn.TargetAborted:
 					// A fused prepare conflict (ResultIndexConflict) persists a
 					// compact TargetReleased witness (rev=3), and a partial abort
@@ -612,10 +656,21 @@ func (progress *durableDistributedProgress) decide(
 		ID: progress.execution.Recipe.Identity.ID, ExpectedRevision: decisionRevision,
 		PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}
+	if branch == durableDistributedCommitted {
+		// Only replicated prepare timestamps feed the decision, the same set
+		// on the first attempt and on any recovery, so a rebuilt decision has
+		// identical bytes. The coordinator group adds its own participant's.
+		control.CommitTimestamp = progress.state.prepareMax
+	}
 	_, err := progress.command(ctx, coordinator, route, control, nil,
-		func(code uint32, _ replicatedstate.TransactionCompletionResult) error {
+		func(code uint32, value replicatedstate.TransactionCompletionResult) error {
 			if code != replicatedstate.ResultApplied {
 				return durableRequestParticipantRefusal(code)
+			}
+			if branch == durableDistributedCommitted {
+				if err := progress.state.noteCommit(value.Timestamp); err != nil {
+					return err
+				}
 			}
 			progress.state.branch = branch
 			return nil
@@ -682,6 +737,14 @@ func (progress *durableDistributedProgress) finish(
 			ID: progress.execution.Recipe.Identity.ID, ExpectedRevision: 2,
 			PayloadKind: distributedtxn.ReplicatedPayloadNone,
 		}
+		if progress.state.branch == durableDistributedCommitted {
+			// A multi-group commit never publishes without the decision's
+			// timestamp.
+			if progress.state.commitTS.IsEmpty() {
+				return ErrDurableRequestConflict
+			}
+			release.CommitTimestamp = progress.state.commitTS
+		}
 		if _, err = progress.command(ctx, logical, route, release, nil,
 			func(code uint32, value replicatedstate.TransactionCompletionResult) error {
 				accepted := code == replicatedstate.ResultApplied ||
@@ -690,7 +753,8 @@ func (progress *durableDistributedProgress) finish(
 					return durableRequestParticipantRefusal(code)
 				}
 				if progress.state.branch == durableDistributedCommitted {
-					if !value.AffectedRowsValid || value.AffectedRows > math.MaxInt64-progress.state.affected {
+					if !value.AffectedRowsValid || value.AffectedRows > math.MaxInt64-progress.state.affected ||
+						value.Timestamp != progress.state.commitTS {
 						return ErrReplicatedTransaction
 					}
 					progress.state.affected += value.AffectedRows
@@ -733,6 +797,9 @@ func (progress *durableDistributedProgress) retire(
 			if value.AffectedRowsValid != summary.AffectedRowsValid || value.AffectedRows != summary.AffectedRows {
 				return ErrReplicatedTransaction
 			}
+			if summary.AffectedRowsValid {
+				return progress.state.noteCommit(value.Timestamp)
+			}
 			return nil
 		}, true)
 	return err
@@ -740,6 +807,13 @@ func (progress *durableDistributedProgress) retire(
 
 func (progress *durableDistributedProgress) result() ([]byte, error) {
 	committed := progress.state.branch == durableDistributedCommitted
+	var commitTS hlc.Timestamp
+	if committed {
+		if progress.state.commitTS.IsEmpty() {
+			return nil, ErrDurableRequestConflict
+		}
+		commitTS = progress.state.commitTS
+	}
 	transition := progress.execution.Recipe.Contract.AbortTransitionTag
 	stateDigest := progress.execution.Recipe.Contract.AbortTerminalStateDigest
 	if committed {
@@ -754,6 +828,7 @@ func (progress *durableDistributedProgress) result() ([]byte, error) {
 		TransitionTag:     transition, TerminalStateDigest: stateDigest,
 		TerminalContractDigest:  progress.execution.Recipe.Contract.TerminalContractDigest,
 		RetirementWitnessDigest: progress.execution.Recipe.Contract.RetirementWitnessDigest,
+		CommitTimestamp:         commitTS,
 	})
 }
 

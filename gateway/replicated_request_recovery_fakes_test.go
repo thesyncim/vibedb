@@ -327,7 +327,8 @@ func (ledger *recoveryTypedLedger) complete(t testing.TB, key requestledger.Requ
 	generation := max(head.CatalogGeneration, 1)
 	result, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed: true, AffectedRows: 2, Transaction: [16]byte{0x7a}, CatalogGeneration: generation,
-		ShardsFanned: 2, TransitionTag: 1, TerminalStateDigest: replication.Digest{0x7e},
+		CommitTimestamp: testTransactionTimestamp,
+		ShardsFanned:    2, TransitionTag: 1, TerminalStateDigest: replication.Digest{0x7e},
 		TerminalContractDigest: replication.Digest(contract), RetirementWitnessDigest: replication.Digest{0x7f},
 		Payload: []byte("committed"),
 	})

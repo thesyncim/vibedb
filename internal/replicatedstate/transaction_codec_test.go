@@ -9,6 +9,7 @@ import (
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -481,6 +482,7 @@ func TestTransactionCoordinatorDecisionSurvivesRetiredTombstone(t *testing.T) {
 		CoordinatorAllocation:       67,
 		MutationDigest:              transactionCodecDigest(68),
 		CoordinatorDecision:         distributedtxn.CoordinatorCommitted,
+		CommitTimestamp:             hlc.Timestamp{WallTime: 1_000_000_007, Logical: 3},
 		AffectedRows:                17,
 		AffectedRowsValid:           true,
 		ResidentControlBytes:        controlBytes,
@@ -503,6 +505,7 @@ func TestTransactionCoordinatorDecisionSurvivesRetiredTombstone(t *testing.T) {
 	}
 	opened, err := OpenTransactionControlInto(encoded, nil)
 	if err != nil || opened.CoordinatorDecision != distributedtxn.CoordinatorCommitted ||
+		opened.CommitTimestamp != control.CommitTimestamp ||
 		!opened.AffectedRowsValid || opened.AffectedRows != 17 {
 		t.Fatalf("retired control=%+v err=%v", opened.TransactionControl, err)
 	}
@@ -542,8 +545,17 @@ func TestTransactionCoordinatorDecisionSurvivesRetiredTombstone(t *testing.T) {
 	aborted := control
 	aborted.CoordinatorDecision = distributedtxn.CoordinatorAborted
 	aborted.AffectedRows, aborted.AffectedRowsValid = 0, false
+	if _, err := AppendTransactionControl(nil, aborted); err == nil {
+		t.Fatal("aborted control kept a commit timestamp")
+	}
+	aborted.CommitTimestamp = hlc.Timestamp{}
 	if _, err := AppendTransactionControl(nil, aborted); err != nil {
 		t.Fatalf("canonical aborted retired control: %v", err)
+	}
+	committedWithout := control
+	committedWithout.CommitTimestamp = hlc.Timestamp{}
+	if _, err := AppendTransactionControl(nil, committedWithout); err == nil {
+		t.Fatal("committed control without a commit timestamp accepted")
 	}
 }
 

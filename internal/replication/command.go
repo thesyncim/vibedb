@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/splitcapture"
@@ -1910,6 +1911,27 @@ func validateCommandClientTuple(kind CommandKind, epoch, sequence, ackThrough ui
 		return semantic("command acknowledgement does not precede client sequence")
 	}
 	return nil
+}
+
+// CommandCommitTimestampFloor returns the transaction commit timestamp an
+// admitted command carries, or an empty timestamp. Any other command costs
+// one byte comparison. It reads fixed offsets and validates nothing, so it is
+// only for commands that already passed admission.
+func CommandCommitTimestampFloor(data []byte) hlc.Timestamp {
+	if len(data) < commandHeaderBytes || data[10] != commandWireTransaction {
+		return hlc.Timestamp{}
+	}
+	cursor := commandHeaderBytes + int(binary.LittleEndian.Uint16(data[240:242])) +
+		int(binary.LittleEndian.Uint16(data[242:244])) + int(binary.LittleEndian.Uint16(data[244:246]))
+	if cursor+transactionLengthBytes > len(data) {
+		return hlc.Timestamp{}
+	}
+	length := int(binary.LittleEndian.Uint32(data[cursor : cursor+transactionLengthBytes]))
+	cursor += transactionLengthBytes
+	if length > len(data)-cursor {
+		return hlc.Timestamp{}
+	}
+	return distributedtxn.ReplicatedCommitTimestampFloor(data[cursor : cursor+length])
 }
 
 func commandCarriesLeaseBody(kind CommandKind) bool {

@@ -304,6 +304,7 @@ func TestDurableRequestServiceReplaysTerminalFromReplicatedStateOnly(t *testing.
 	request := durableFaultRequest(t, targets)
 	resultRaw, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed: true, AffectedRows: 2, Transaction: request.Program.Identity.ID,
+		CommitTimestamp:         testTransactionTimestamp,
 		CatalogGeneration:       request.Program.Identity.CatalogGeneration,
 		ShardsFanned:            uint64(len(request.Program.Targets)),
 		TransitionTag:           request.Program.Contract.CommitTransitionTag,

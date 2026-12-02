@@ -58,7 +58,7 @@ func (client *refusingDirectClient) DoReplicated(
 	client.proposals++
 	client.applied++
 	state.Commit, state.Applied, state.CheckpointApplied = client.applied, client.applied, client.applied
-	var result [24]byte
+	var result [36]byte
 	result[0] = byte(distributedtxn.ReplicatedRoleTarget)
 	result[1] = byte(distributedtxn.ReplicatedApplySingleTarget)
 	result[2] = 2 // control revision present; a rejected vote has no affected rows.

@@ -19,6 +19,7 @@ func TestDurableSQLGatewaySharedTypedLedgerRecoversLostTerminalAndAck(t *testing
 	plan, head, continuation, pin := terminalCoordinatorFixture(t)
 	result, err := AppendDurableRequestResult(nil, DurableRequestResult{
 		Committed: true, AffectedRows: plan.AffectedRows,
+		CommitTimestamp:         testTransactionTimestamp,
 		Transaction:             replication.ID128(plan.Key.Request),
 		CatalogGeneration:       head.CatalogGeneration,
 		ShardsFanned:            1,

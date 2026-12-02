@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -42,10 +43,16 @@ func TestTransactionRetirementAffectedRowsReopenRecoveryAndExactRetry(t *testing
 			if committed {
 				decision = distributedtxn.ReplicatedCommitCoordinator
 			}
-			decide := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+			decideControl := distributedtxn.ReplicatedCommand{
 				Role: distributedtxn.ReplicatedRoleCoordinator, Operation: decision, ID: id,
 				ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-			}, nil)
+			}
+			if committed {
+				// This split coordinator has no participant in its own group,
+				// so the carried timestamp is the whole decision input.
+				decideControl.CommitTimestamp = hlc.Timestamp{WallTime: 1_000_000_007}
+			}
+			decide := transactionCompletionCommand(t, fixture.binding, decideControl, nil)
 			applyTransactionCommand(t, fixture.machine, 3, decide)
 
 			summary := distributedtxn.ReplicatedRetirementSummary{}

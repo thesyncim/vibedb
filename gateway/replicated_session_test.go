@@ -868,11 +868,12 @@ func TestNativeTransactionCompletionBindsValidatedRoleOperationAndFixedResult(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	var result [24]byte
+	var result [36]byte
 	result[0] = byte(distributedtxn.ReplicatedRoleCoordinator)
 	result[1] = byte(distributedtxn.ReplicatedCommitCoordinator)
 	result[2] = 2 // control revision is present
 	binary.LittleEndian.PutUint64(result[8:16], 2)
+	binary.LittleEndian.PutUint64(result[24:32], uint64(testTransactionTimestamp.WallTime))
 
 	completion := appendNativeTransactionCompletion(t, view, replicatedstate.ResultApplied, result[:])
 	if !nativeCompletionMatches(view, completion) {

@@ -7,19 +7,25 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
+// testTransactionTimestamp is the one prepare and commit timestamp the
+// orchestrator fakes report, so every fake participant prepares at it and the
+// decision, apply-releases and retirement all carry it.
+var testTransactionTimestamp = hlc.Timestamp{WallTime: 7_000_000, Logical: 2}
+
 func transactionOrchestratorResult(
 	role distributedtxn.ReplicatedRole,
 	operation distributedtxn.ReplicatedOperation,
 	revision uint64,
 	affected int64,
-) [24]byte {
-	var result [24]byte
+) [36]byte {
+	var result [36]byte
 	result[0], result[1], result[2] = byte(role), byte(operation), 2
 	binary.LittleEndian.PutUint64(result[8:16], revision)
 	if (operation == distributedtxn.ReplicatedApplyReleaseTarget ||
@@ -27,7 +33,21 @@ func transactionOrchestratorResult(
 		result[2] |= 1
 		binary.LittleEndian.PutUint64(result[16:24], uint64(affected))
 	}
+	switch operation {
+	case distributedtxn.ReplicatedStagePrepareTarget, distributedtxn.ReplicatedCommitCoordinator,
+		distributedtxn.ReplicatedApplyReleaseTarget:
+		putTestTransactionTimestamp(result[24:36])
+	case distributedtxn.ReplicatedRetireCoordinator:
+		if affected >= 0 {
+			putTestTransactionTimestamp(result[24:36])
+		}
+	}
 	return result
+}
+
+func putTestTransactionTimestamp(dst []byte) {
+	binary.LittleEndian.PutUint64(dst[0:8], uint64(testTransactionTimestamp.WallTime))
+	binary.LittleEndian.PutUint32(dst[8:12], uint32(testTransactionTimestamp.Logical))
 }
 
 func appendTransactionOrchestratorCompletion(
@@ -36,6 +56,11 @@ func appendTransactionOrchestratorCompletion(
 	result []byte,
 	applied uint64,
 ) []byte {
+	if resultCode != replicatedstate.ResultApplied && len(result) == 36 {
+		// Only an applied vote or decision reports a timestamp.
+		result = append([]byte(nil), result...)
+		clear(result[24:36])
+	}
 	digest := replication.CompletionResultDigest(
 		resultCode, replicatedstate.ResultFormatTransaction, result,
 	)
