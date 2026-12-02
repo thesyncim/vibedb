@@ -359,6 +359,13 @@ func (service *DurableRequestService) Replay(
 	if head.Phase == requestledger.PhasePlanning || head.Phase == requestledger.PhaseExpired {
 		return DurableRequestOutcome{}, true, ErrDurableRequestUnresolved
 	}
+	// Recovery drives the request with the execution memory its sealed head
+	// declares, from the same budget as a first execution.
+	grant, err := acquireDurableRequestStreamBytes(ctx, durableRequestStreamDemand(head.MaxActivePayloadBytes))
+	if err != nil {
+		return DurableRequestOutcome{}, true, errors.Join(err, ErrDurableRequestUnavailable)
+	}
+	defer grant.Release()
 	outcome, err := service.drive(ctx, home, key, head, applied)
 	return outcome, true, err
 }

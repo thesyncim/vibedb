@@ -166,6 +166,45 @@ func TestDurableRequestServiceResumesOnlyProvenExactRetryProgress(t *testing.T) 
 	}
 }
 
+// Replay reserves the execution memory the sealed head declares before it
+// drives: with the budget exhausted it is refused with 53200 before any pin
+// or participant work, and with memory free it drives and releases it.
+func TestDurableRequestServiceReplayReservesExecutionMemory(t *testing.T) {
+	targets := durableFaultTargets(t)
+	request := durableFaultRequest(t, targets)
+	ledger := new(typedServiceLedger)
+	pins := new(typedServicePinStop)
+	service, err := newDurableRequestService(durableFaultTopology(t, targets), ledger, typedServiceRunnerStop{}, pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.Execute(t.Context(), request); !errors.Is(err, errTypedServicePin) || pins.called != 1 {
+		t.Fatalf("execute pins=%d err=%v", pins.called, err)
+	}
+	if ledger.head.MaxActivePayloadBytes == 0 {
+		t.Fatal("sealed head declares no active payload")
+	}
+
+	restore := takeDurableRequestStreamBudget(t, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	_, found, err := service.Replay(ctx, request.Key)
+	cancel()
+	restore()
+	if !found || !errors.Is(err, ErrDurableRequestBudget) || pins.called != 1 {
+		t.Fatalf("replay without memory found=%v pins=%d err=%v", found, pins.called, err)
+	}
+
+	if _, found, err = service.Replay(t.Context(), request.Key); !found || !errors.Is(err, errTypedServicePin) || pins.called != 2 {
+		t.Fatalf("replay found=%v pins=%d err=%v", found, pins.called, err)
+	}
+	durableRequestStreams.mu.Lock()
+	free := durableRequestStreams.free
+	durableRequestStreams.mu.Unlock()
+	if free != durableRequestStreamBudgetBytes {
+		t.Fatalf("replay kept %d bytes of execution memory", durableRequestStreamBudgetBytes-free)
+	}
+}
+
 // typedServiceLeaderlessPins finds no leader for its first leaderless calls.
 type typedServiceLeaderlessPins struct {
 	calls, leaderless int

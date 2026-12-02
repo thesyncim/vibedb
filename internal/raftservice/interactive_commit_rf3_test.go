@@ -591,9 +591,11 @@ func TestInteractiveCommitRF3LaneReclaimLeavesNoResidue(t *testing.T) {
 // one window per lane.
 func TestInteractiveCommitRF3LanesReclaimAutomatically(t *testing.T) {
 	ctx, a, _, cluster := newInteractiveRF3Pair(t)
-	// A short window keeps the run inside the cluster's deadline; the
-	// production window is 16.
-	const window = 4
+	// A two-COMMIT window makes every lane cross several windows in eight
+	// COMMITs; each COMMIT is a full two-group request (seconds in-process),
+	// so the workload, not reclamation, sets the run time. The production
+	// window is 16.
+	const window = 2
 	reader, err := gateway.NewReplicatedKeyReader(gateway.ReplicatedKeyReaderOptions{
 		Catalog: a.catalog, Executor: a.native,
 	})
@@ -625,7 +627,7 @@ func TestInteractiveCommitRF3LanesReclaimAutomatically(t *testing.T) {
 	// admissions, so residue stays within one window per lane: at most
 	// window acknowledged requests' sequence row and ACK tombstone (393 +
 	// 706 bytes) and the one request in flight when the pass ran.
-	const automatic = 5 * window
+	const automatic = 4 * window
 	for index := range automatic {
 		if err := commit(fmt.Sprintf("auto-%d", index), index); err != nil {
 			t.Fatalf("COMMIT %d: %v", index, err)
