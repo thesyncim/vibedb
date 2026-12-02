@@ -95,7 +95,7 @@ func (store *Store) PublishGenerationSelection(
 	if store == nil || builder == nil {
 		return GenerationActivationIdentity{}, ErrInvalid
 	}
-	store.mu.Lock()
+	store.lockMutation()
 	defer store.mu.Unlock()
 	defer store.publishAdmissionLocked()
 	if err := store.checkLocked(); err != nil {
@@ -322,7 +322,7 @@ func (store *Store) CommitGenerationSelection(
 	if settler == nil {
 		return ErrInvalid
 	}
-	store.mu.Lock()
+	store.lockMutation()
 	defer store.mu.Unlock()
 	defer store.publishAdmissionLocked()
 	if store.closed || store.file == nil || store.family == nil ||

@@ -65,6 +65,24 @@ type Store struct {
 	recordArena          []byte
 	payloadArena         []byte
 	admission            readyAdmission
+	// writing marks a Ready-group durable write in flight with mu released
+	// (see settlePendingLocked). Readers keep serving the committed image;
+	// every mutator waits in lockMutation until writeIdle closes.
+	writing   bool
+	writeIdle chan struct{}
+}
+
+// lockMutation acquires the store for a state transition. It waits out a
+// Ready-group durable write that runs with the lock released, so the write's
+// file, arenas, and pending mutation are never touched concurrently.
+func (store *Store) lockMutation() {
+	store.mu.Lock()
+	for store.writing {
+		idle := store.writeIdle
+		store.mu.Unlock()
+		<-idle
+		store.mu.Lock()
+	}
 }
 
 // Metrics is a detached fixed-width view of live WAL retention and durable
@@ -357,7 +375,7 @@ func openCreatedSource(
 	if err != nil {
 		return nil, err
 	}
-	store.mu.Lock()
+	store.lockMutation()
 	exact := store.pristineCreatedSourceLocked(bootstrap)
 	if exact {
 		err = store.settleCreatedSourceLocked()
@@ -1084,7 +1102,9 @@ func (store *Store) checkLocked() error {
 	if err := store.checkBaseLocked(); err != nil {
 		return err
 	}
-	if store.pending != nil {
+	// An in-flight Ready-group write is not outcome-unknown yet: until it
+	// returns, readers observe the last committed image and cut.
+	if store.pending != nil && !store.writing {
 		return ErrPersistenceUnknown
 	}
 	return nil
@@ -1093,7 +1113,7 @@ func (store *Store) checkLocked() error {
 // BeginIncarnation durably mints the never-reused process-lifetime identity to
 // pass to raftmodel.NewNode. A caller must not invent incarnation values.
 func (store *Store) BeginIncarnation() (uint64, error) {
-	store.mu.Lock()
+	store.lockMutation()
 	defer store.mu.Unlock()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
@@ -1155,7 +1175,7 @@ func (store *Store) CurrentIncarnation() uint64 {
 // is safe because no Raft output can be emitted before its Ready is persisted.
 // Ordinary process restart must use BeginIncarnation and may never call this.
 func (store *Store) ResumePristineIncarnation(expected uint64) error {
-	store.mu.Lock()
+	store.lockMutation()
 	defer store.mu.Unlock()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
@@ -1263,7 +1283,7 @@ func (store *Store) RemainingBytes() int64 {
 // released only after the whole submitted group reaches the barrier. An
 // outcome-unknown error pins the exact group for byte-identical retry.
 func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
-	store.mu.Lock()
+	store.lockMutation()
 	defer store.mu.Unlock()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
@@ -1452,7 +1472,7 @@ func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 // selectors; removing their second sync is safe because an incomplete final
 // record was never acknowledged and is ignored as a torn tail.
 func (store *Store) Persist(batch raftmodel.PersistBatch) error {
-	store.mu.Lock()
+	store.lockMutation()
 	defer store.mu.Unlock()
 	defer store.publishAdmissionLocked()
 	if err := store.checkBaseLocked(); err != nil {
@@ -1570,30 +1590,19 @@ func (store *Store) settlePendingLocked() error {
 	if pending.kind == pendingPersistGroup {
 		fused := pending.mustSync && !store.unsynced &&
 			store.options.ops.recordBarrier == nil && store.options.ops.durableWriteAt != nil
-		if fused {
-			if err := writeDurableExactAt(
-				store.options.ops, store.file,
-				pending.groupRecordBytes, pending.groupRecordStart,
-			); err != nil {
-				return persistenceError("write durable Ready group", true, err)
-			}
+		// The append and its durability barrier run with the store lock
+		// released: Raft storage reads on the owner lane (FirstIndex, Term,
+		// Entries) must never queue behind disk latency. They keep reading the
+		// committed image; mutators wait in lockMutation. The image, cut, and
+		// counters change only after the lock is reacquired.
+		synced, ioErr := store.writeReadyGroupUnlocked(pending, fused)
+		if synced {
 			store.syncCount++
-			store.unsynced = false
-		} else {
-			if err := writeExactAt(
-				store.options.ops, store.file,
-				pending.groupRecordBytes, pending.groupRecordStart,
-			); err != nil {
-				return persistenceError("write Ready group", true, err)
-			}
+		}
+		if ioErr != nil {
+			return ioErr
 		}
 		if pending.mustSync {
-			if !fused {
-				if err := recordDurabilityBarrier(store.options.ops, store.file); err != nil {
-					return persistenceError("sync Ready group", true, err)
-				}
-				store.syncCount++
-			}
 			store.unsynced = false
 		} else {
 			store.unsynced = true
@@ -1688,6 +1697,40 @@ func (store *Store) settlePendingLocked() error {
 	}
 	store.pending = nil
 	return nil
+}
+
+// writeReadyGroupUnlocked performs one Ready group's record write and, when
+// required, its durability barrier with store.mu released. It is called with
+// the write lock held and returns with it held. synced reports a completed
+// barrier.
+func (store *Store) writeReadyGroupUnlocked(pending *pendingMutation, fused bool) (synced bool, err error) {
+	ops, file := store.options.ops, store.file
+	records, start := pending.groupRecordBytes, pending.groupRecordStart
+	store.writing = true
+	store.writeIdle = make(chan struct{})
+	store.mu.Unlock()
+	defer func() {
+		store.mu.Lock()
+		store.writing = false
+		close(store.writeIdle)
+		store.writeIdle = nil
+	}()
+	if fused {
+		if err := writeDurableExactAt(ops, file, records, start); err != nil {
+			return false, persistenceError("write durable Ready group", true, err)
+		}
+		return true, nil
+	}
+	if err := writeExactAt(ops, file, records, start); err != nil {
+		return false, persistenceError("write Ready group", true, err)
+	}
+	if pending.mustSync {
+		if err := recordDurabilityBarrier(ops, file); err != nil {
+			return false, persistenceError("sync Ready group", true, err)
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func (store *Store) prepareBatchLocked(batch raftmodel.PersistBatch) (bool, []byte, [32]byte, imageDelta, error) {
@@ -1888,6 +1931,23 @@ func (store *Store) LastIndex() (uint64, error) {
 	return store.image.last, nil
 }
 
+// FrozenLogView returns the current Raft-visible stable log as an immutable
+// view for raftmodel.Node.FreezeStorage. The entry vector is the store's
+// published copy-on-write vector capped at its length, so later appends and
+// generation adoption never mutate what the view holds.
+func (store *Store) FrozenLogView() (raftmodel.FrozenLog, error) {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if err := store.checkLocked(); err != nil {
+		return raftmodel.FrozenLog{}, err
+	}
+	entries := store.image.entries
+	return raftmodel.FrozenLog{
+		First: store.image.first, Last: store.image.last, BaseTerm: store.image.baseTerm,
+		Entries: entries[:len(entries):len(entries)],
+	}, nil
+}
+
 // FirstIndex implements raft.Storage.
 func (store *Store) FirstIndex() (uint64, error) {
 	store.mu.RLock()
@@ -1986,7 +2046,7 @@ func (store *Store) Close() error {
 	if store == nil {
 		return nil
 	}
-	store.mu.Lock()
+	store.lockMutation()
 	defer store.mu.Unlock()
 	defer store.publishAdmissionLocked()
 	if store.closed {

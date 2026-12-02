@@ -88,7 +88,7 @@ jobs:
           for result in "${runs[@]}"; do
             test -s "${result}"
             test "$(stat -c %s "${result}")" -le 65536
-            test "$(wc -l < "${result}")" -eq 16
+            test "$(wc -l < "${result}")" -eq 17
             grep -Fqx $'schema\tvibedb.wal-retention-process\t1' "${result}"
             grep -Fqx $'result\tpass' "${result}"
             test "$(awk -F $'\t' '$1 == "metric" && $2 == "cycles" {print $3}' "${result}")" -eq 3
@@ -112,6 +112,7 @@ jobs:
             test "$(awk -F $'\t' '$1 == "metric" && $2 == "p99_ns" {print $3}' "${result}")" -le 5000000000
             test "$(awk -F $'\t' '$1 == "metric" && $2 == "max_ns" {print $3}' "${result}")" -le 15000000000
             test "$(awk -F $'\t' '$1 == "metric" && $2 == "retired_outcome" {print $3}' "${result}")" -eq 4
+            test "$(awk -F $'\t' '$1 == "metric" && $2 == "maintenance_term_changes" {print $3}' "${result}")" -eq 0
           done
       - name: Upload immutable raw evidence
         if: always()
