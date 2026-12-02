@@ -432,6 +432,11 @@ func (h *realQuiescenceHarness) drainAll() (steps int, outbounds int) {
 						h.t.Fatalf("deliver %d->%d: %v", i, dst, err)
 					}
 				}
+				if outbound.Authority != nil {
+					if err := h.hosts[dst].AdoptAuthenticatedAuthorityMessage(h.group, outbound.From, outbound.Authority); err != nil {
+						h.t.Fatalf("deliver authority %d->%d: %v", i, dst, err)
+					}
+				}
 			}
 		}
 		if !progressed {
