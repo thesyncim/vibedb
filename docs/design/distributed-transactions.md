@@ -87,6 +87,27 @@ lane).
 - **Deterministic recovery:** Any authorized frontend holding
   `transaction_recovery` resumes from the ledger continuation cursor,
   re-proposing sealed bytes without re-evaluating SQL.
+- **Execution memory:** Before its ledger Create a durable request reserves
+  its own execution memory from the gateway's 256 MiB request budget and the
+  node memory plan's query share: one plan page, the continuation, framing
+  and three times its sealed contract's largest wave payload, about 1 MiB for
+  a write of small rows and at most the 74 MB worst case. A request that does
+  not fit waits in arrival order (at most 1024 waiters); one still waiting at
+  its deadline, or finding the queue full, is refused with `53200` and
+  nothing was written; a caller's cancellation stays a cancellation. A replay
+  reserves what its sealed head declares
+  ([`acquireDurableRequestStreamBytes`](../../gateway/replicated_request_stream_budget.go)).
+- **Transient gaps after admission:** Once a request is admitted, a wave that
+  finds no reachable leader, or a proposal whose outcome the gateway could
+  not learn, does not end the call: the drive resumes from a fresh read of
+  the request head once a leader answers, within the caller's deadline,
+  exactly as recovery would; only a deadline that ends first reports an
+  unknown outcome (`TestDurableRequestServiceWaitsOutALeaderlessGroup`). A
+  recovery attempt and a call without a deadline still report the gap at
+  once. A lost execution-pin Recover round is retried until the context ends,
+  not for a fixed round count, and the session Retire and Release that clean
+  up after a settled wave are replayed byte for byte until they settle, so an
+  unknown Retire cannot fail a request whose decision settled.
 - **Abandoned requests:** A gateway background driver settles requests whose
   client stopped retrying, so their prepared intents and ledger reservation
   do not outlive the client. Each pass reads one bounded page of every

@@ -126,10 +126,30 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	hidden        bool
 	hiddenMember  int
 	disconnected  bool
-	trace         []multiGroupRequestLedgerRF3Trace
-	nativeTrace   [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
-	nativeNext    int
-	nativeCount   int
+	// unknownSessionRetires turns the settlement of that many session
+	// Retire proposals into an outcome-unknown reply after they apply, as
+	// a leader that steps down after committing the entry reports it.
+	unknownSessionRetires int
+	trace                 []multiGroupRequestLedgerRF3Trace
+	nativeTrace           [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
+	nativeNext            int
+	nativeCount           int
+	// roundTrips counts every round trip this caller made, by operation.
+	roundTrips [multiGroupRF3RoundTripOperations]int
+}
+
+// multiGroupRF3RoundTripOperations bounds the replicated operations counted
+// per round tripper; it exceeds every shardservice.ReplicatedOperation.
+const multiGroupRF3RoundTripOperations = 64
+
+// countedRoundTrips returns the round trips since the last reset, by
+// operation, and resets the count.
+func (client *multiGroupRequestLedgerRF3RoundTripper) countedRoundTrips() [multiGroupRF3RoundTripOperations]int {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	counted := client.roundTrips
+	client.roundTrips = [multiGroupRF3RoundTripOperations]int{}
+	return counted
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) recordNativeResult(
@@ -147,6 +167,7 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) recordNativeResult(
 	client.nativeTrace[client.nativeNext] = trace
 	client.nativeNext = (client.nativeNext + 1) % len(client.nativeTrace)
 	client.nativeCount = min(client.nativeCount+1, len(client.nativeTrace))
+	client.roundTrips[int(operation)%len(client.roundTrips)]++
 }
 
 func newMultiGroupRequestLedgerRF3RoundTripper(
@@ -167,6 +188,24 @@ func newMultiGroupRequestLedgerRF3RoundTripper(
 		client.servers[member] = server
 	}
 	return client
+}
+
+// armUnknownSessionRetires reports the next count applied session Retire
+// proposals as outcome unknown.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armUnknownSessionRetires(count int) {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.unknownSessionRetires = count
+}
+
+func (client *multiGroupRequestLedgerRF3RoundTripper) takeUnknownSessionRetire() bool {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	if client.unknownSessionRetires == 0 {
+		return false
+	}
+	client.unknownSessionRetires--
+	return true
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) armLostResponse(
@@ -250,12 +289,13 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	}
 
 	var trace multiGroupRequestLedgerRF3Trace
-	ledgerProposal := false
+	ledgerProposal, sessionRetire := false, false
 	if request.Operation == shardservice.ReplicatedPropose {
 		outer, err := replication.OpenCommand(request.Command)
 		if err != nil {
 			return nil, err
 		}
+		sessionRetire = outer.Kind() == replication.CommandSessionRetire
 		if outer.Kind() == replication.CommandRequestLedger {
 			inner, openErr := outer.OpenRequestLedgerInto(nil)
 			if openErr != nil {
@@ -287,6 +327,12 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 		return nil, errors.Join(err, serverErr)
 	}
 
+	if sessionRetire && response != nil && response.Kind == shardservice.ReplicatedCompletion &&
+		client.takeUnknownSessionRetire() {
+		return &shardservice.ReplicatedResponse{
+			Kind: shardservice.ReplicatedOutcomeUnknown, HasState: response.HasState, State: response.State,
+		}, nil
+	}
 	hide := false
 	if ledgerProposal {
 		if response != nil && response.Kind == shardservice.ReplicatedCompletion {

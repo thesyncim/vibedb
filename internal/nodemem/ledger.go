@@ -153,7 +153,12 @@ func (s *Share) noteOverShare(over, charged int64) {
 	}
 }
 
-// Release returns bytes previously granted by ReserveAtLeast.
+// TryReserve charges n bytes when the charge stays within the share and
+// reports whether it did; a refusal is counted in Refused. Release returns the
+// bytes.
+func (s *Share) TryReserve(n int64) bool { return s.tryCharge(n) }
+
+// Release returns bytes previously granted by ReserveAtLeast or TryReserve.
 func (s *Share) Release(n int64) {
 	if s != nil {
 		s.release(n)

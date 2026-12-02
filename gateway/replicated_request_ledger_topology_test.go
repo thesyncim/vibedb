@@ -1,58 +1,12 @@
 package gateway
 
 import (
-	"context"
 	"encoding/binary"
-	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
-
-func TestDurableRequestStreamBudgetIsHardAndContextBound(t *testing.T) {
-	worstOwned := requestledger.MaxPlanPageBytes + durableRequestMaxTargetFrameBytes +
-		replication.MaxCommandBytes + requestledger.MaxContinuationRecordBytes + (8 << 20)
-	if durableRequestStreamSlotBytes < worstOwned {
-		t.Fatalf("slot=%d cannot hold conservative owned bytes=%d",
-			durableRequestStreamSlotBytes, worstOwned)
-	}
-	if cap(durableRequestStreamSlots) == 0 ||
-		cap(durableRequestStreamSlots)*durableRequestStreamSlotBytes >
-			durableRequestStreamBudgetBytes {
-		t.Fatalf("invalid process budget slots=%d slot=%d budget=%d",
-			cap(durableRequestStreamSlots), durableRequestStreamSlotBytes,
-			durableRequestStreamBudgetBytes)
-	}
-	releases := make([]func(), 0, cap(durableRequestStreamSlots))
-	for range cap(durableRequestStreamSlots) {
-		release, err := acquireDurableRequestStream(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		releases = append(releases, release)
-	}
-	defer func() {
-		for _, release := range releases {
-			if release != nil {
-				release()
-			}
-		}
-	}()
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	if release, err := acquireDurableRequestStream(cancelled); release != nil ||
-		!errors.Is(err, context.Canceled) {
-		t.Fatalf("exhausted acquire release=%v err=%v", release != nil, err)
-	}
-	releases[0]()
-	releases[0] = nil
-	release, err := acquireDurableRequestStream(t.Context())
-	if err != nil {
-		t.Fatalf("acquire after release: %v", err)
-	}
-	release()
-}
 
 var durableRequestLookupSink DurableRequestLedgerHome
 
