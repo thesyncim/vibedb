@@ -53,6 +53,17 @@ func (c *Collection) RangeRawCurrentBuffer(
 	if err != nil {
 		return scratch, err
 	}
+	if !rooted && (!c.deferredCanonicalLane() || c.primaryRouter.Load() == nil) {
+		// Without a deferred canonical lane and router, Snapshot does not
+		// materialize and needs no group cut; keep its leased scan.
+		snapshot, snapshotErr := c.Snapshot()
+		if snapshotErr != nil {
+			return scratch, snapshotErr
+		}
+		defer snapshot.Close()
+		// The current-scan entry above owns the one observable scan count.
+		return snapshot.rangeRawBuffer(scratch, fn)
+	}
 	if !rooted {
 		// A structural deferred lane has a router newer than its sealed root.
 		// Fold it device-silently under the exclusive writer and pin the rooted
