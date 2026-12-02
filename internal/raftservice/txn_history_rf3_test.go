@@ -30,11 +30,16 @@ import (
 // The multi-group transaction history harness runs concurrent clients against
 // real RF3 owners through the full durable SQL runner. Each client issues
 // single-group and two-group updates and reads over a few keys, so conflicts
-// are common, while a seeded schedule loses a gateway before or after its
-// commit decision and moves leadership between rounds. Every operation is
-// recorded with its logical invocation and completion order; an operation
-// whose outcome is unknown is resolved by re-executing the same request
-// identity through a recovery gateway. At the end of each round every member
+// are common, while a seeded schedule loses a gateway before its commit
+// decision, after it, or between the decision and the terminal (the reply
+// to the terminal prepare is lost and the member that sent it is cut off),
+// and each round either moves leadership or cuts a leader off with no
+// election while every write of the round carries a deadline shorter than
+// the outage. Every operation is recorded with its logical invocation and
+// completion order. After the round every fault is healed, every group has a
+// leader, and each write whose outcome is unknown is resolved by
+// re-executing the same request identity through a recovery gateway; one
+// still unknown after that stays unknown in the history. Then every member
 // of every group is read, and the history and those quiescent states are
 // checked by txnHistoryCheck.
 //
@@ -42,9 +47,14 @@ import (
 // interleaving or the Raft timing. Assertions use only the recorded logical
 // order, never wall time.
 //
-// VIBEDB_TXN_HISTORY_SEEDS=<n> runs seeds 1..n (default 1),
+// VIBEDB_TXN_HISTORY_SEEDS=<n> runs seeds 1..n (default 2),
 // VIBEDB_TXN_HISTORY_SEED=<s> runs only seed s, and
 // VIBEDB_TXN_HISTORY_ROUNDS=<n> sets the rounds per seed (default 1).
+
+// txnHistoryStallDeadline bounds each write of a round whose leader is cut
+// off with no election: shorter than the outage, so the write's outcome is
+// unknown when its deadline passes.
+const txnHistoryStallDeadline = 2 * time.Second
 
 const (
 	txnHistoryClients      = 3
@@ -345,6 +355,10 @@ type txnHistoryRun struct {
 	ops       []txnHistoryOp
 	quiescent []txnHistoryQuiescent
 	problems  []string
+	// unresolved are the round's unknown writes; isolated are members a
+	// lost-reply fault cut off during the round.
+	unresolved []txnHistoryUnresolved
+	isolated   []int
 }
 
 func TestRF3MultiGroupTransactionHistory(t *testing.T) {
@@ -357,7 +371,7 @@ func TestRF3MultiGroupTransactionHistory(t *testing.T) {
 		}
 		seeds = []int64{seed}
 	} else {
-		for seed := 1; seed <= txnHistoryEnvInt(t, "VIBEDB_TXN_HISTORY_SEEDS", 1); seed++ {
+		for seed := 1; seed <= txnHistoryEnvInt(t, "VIBEDB_TXN_HISTORY_SEEDS", 2); seed++ {
 			seeds = append(seeds, int64(seed))
 		}
 	}
@@ -488,11 +502,12 @@ func (run *txnHistoryRun) problem(format string, args ...any) {
 	run.problems = append(run.problems, fmt.Sprintf(format, args...))
 }
 
-func (run *txnHistoryRun) record(op txnHistoryOp) {
+func (run *txnHistoryRun) record(op txnHistoryOp) int {
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	op.ID = len(run.ops)
 	run.ops = append(run.ops, op)
+	return op.ID
 }
 
 // txnHistoryPlan is one client operation drawn from the seed.
@@ -500,6 +515,24 @@ type txnHistoryPlan struct {
 	write bool
 	cells []txnHistoryCell
 	fault string
+	// A write's issuer lane is opened before the round's fault.
+	ctx context.Context
+	key requestledger.RequestKey
+}
+
+func (plan txnHistoryPlan) String() string {
+	var cells []string
+	for _, cell := range plan.cells {
+		cells = append(cells, cell.String())
+	}
+	kind := "read"
+	if plan.write {
+		kind = "write"
+	}
+	if plan.fault != "" {
+		kind += "/" + plan.fault
+	}
+	return kind + " " + strings.Join(cells, ",")
 }
 
 func (run *txnHistoryRun) plan(random *rand.Rand) txnHistoryPlan {
@@ -511,11 +544,13 @@ func (run *txnHistoryRun) plan(random *rand.Rand) txnHistoryPlan {
 		return txnHistoryPlan{write: true, cells: []txnHistoryCell{cell(random.Intn(multiGroupRF3Groups))}}
 	case roll < 7:
 		plan := txnHistoryPlan{write: true, cells: []txnHistoryCell{cell(0), cell(1)}}
-		switch random.Intn(4) {
+		switch random.Intn(5) {
 		case 0:
 			plan.fault = "lost-before-decision"
 		case 1:
 			plan.fault = "lost-after-decision"
+		case 2:
+			plan.fault = "lost-before-terminal"
 		}
 		return plan
 	case roll < 9:
@@ -535,11 +570,32 @@ func (run *txnHistoryRun) round(round int, random *rand.Rand) {
 			plans[client] = append(plans[client], run.plan(random))
 		}
 	}
-	isolated := -1
-	if random.Intn(2) == 0 {
-		isolated = run.moveLeadership(random.Intn(multiGroupRF3Groups))
+	for client := range plans {
+		for index := range plans[client] {
+			if plans[client][index].write {
+				ctx, key, err := run.openLane(run.recovery)
+				if err != nil {
+					t.Fatalf("seed %d round %d: %v", run.seed, round, err)
+				}
+				plans[client][index].ctx, plans[client][index].key = ctx, key
+			}
+		}
 	}
-	t.Logf("seed %d round %d: plans %+v isolated=%d", run.seed, round, plans, isolated)
+	// The round's leadership fault: none; the leader of a group is isolated
+	// and another member elected; or the leader is isolated with no election
+	// and every write of the round has a deadline shorter than the outage,
+	// so writes end unknown and are resolved after the heal.
+	isolated, deadline, mode := -1, time.Duration(0), "none"
+	switch random.Intn(3) {
+	case 0:
+		isolated, mode = run.moveLeadership(random.Intn(multiGroupRF3Groups)), "move-leader"
+	case 1:
+		group := random.Intn(multiGroupRF3Groups)
+		isolated = waitRF3Leader(t, run.ctx, run.cluster.owners[:], nil, run.cluster.groups[group].key)
+		run.cluster.network.isolate(isolated)
+		deadline, mode = txnHistoryStallDeadline, "stall"
+	}
+	t.Logf("seed %d round %d: %s isolated=%d plans %v", run.seed, round, mode, isolated, plans)
 	// Gateways are built here, on the test goroutine: one per client, and a
 	// replacement for each gateway a planned fault may lose.
 	gateways := make([][]multiGroupRF3DurableGateway, len(plans))
@@ -562,7 +618,7 @@ func (run *txnHistoryRun) round(round int, random *rand.Rand) {
 			for index, plan := range plans[client] {
 				value := fmt.Sprintf("s%dr%dc%do%d", run.seed, round, client, index)
 				if plan.write {
-					if run.write(round, client, &current, plan, value) {
+					if run.write(round, client, &current, plan, value, deadline) {
 						current, pool = pool[0], pool[1:]
 					}
 				} else {
@@ -572,9 +628,27 @@ func (run *txnHistoryRun) round(round int, random *rand.Rand) {
 		}(client)
 	}
 	wait.Wait()
-	if isolated >= 0 {
-		run.cluster.network.heal(isolated)
+	run.mu.Lock()
+	cut := append(run.isolated, isolated)
+	run.isolated = nil
+	run.mu.Unlock()
+	for _, member := range cut {
+		if member >= 0 {
+			run.cluster.network.heal(member)
+		}
 	}
+	// Every group gets a leader again before unknown writes are resolved.
+	for group := 0; group < run.cluster.groupCount; group++ {
+		key := run.cluster.groups[group].key
+		if len(cut) > 1 || isolated >= 0 {
+			candidate := (isolated + 1 + multiGroupRF3Voters) % multiGroupRF3Voters
+			if err := run.cluster.owners[candidate].Campaign(run.ctx, key); err != nil {
+				t.Fatalf("seed %d round %d: campaign group %d: %v", run.seed, round, group, err)
+			}
+		}
+		waitRF3Leader(t, run.ctx, run.cluster.owners[:], nil, key)
+	}
+	run.resolve()
 	run.recordQuiescent(round)
 }
 
@@ -633,22 +707,31 @@ func txnHistoryClassify(err error, mayBeAdmitted bool) txnHistoryOutcome {
 
 // write runs one update request; it reports whether the client's gateway
 // was lost and must be replaced.
-func (run *txnHistoryRun) write(round, client int, current *multiGroupRF3DurableGateway, plan txnHistoryPlan, value string) bool {
+func (run *txnHistoryRun) write(
+	round, client int, current *multiGroupRF3DurableGateway, plan txnHistoryPlan, value string, deadline time.Duration,
+) bool {
 	queries := run.queries(plan, value)
-	callerCtx, key, err := run.openLane(*current)
-	if err != nil {
-		run.problem("seed %d round %d client %d: %v", run.seed, round, client, err)
-		return false
-	}
+	callerCtx, key := plan.ctx, plan.key
 	switch plan.fault {
 	case "lost-before-decision":
 		current.client.armLostBeforeDecision()
 	case "lost-after-decision":
 		current.client.armLostAfterDecision()
+	case "lost-before-terminal":
+		// The decision is durable; the reply to the terminal prepare is lost
+		// and the member that answered it is cut off.
+		current.client.armLostResponse(requestledger.OperationPrepareTerminal)
 	}
 	op := txnHistoryOp{Client: client, Round: round, Write: true, Writes: plan.cells, Value: value, Fault: plan.fault}
+	invokeCtx := callerCtx
+	if deadline > 0 {
+		var cancel context.CancelFunc
+		invokeCtx, cancel = context.WithTimeout(callerCtx, deadline)
+		defer cancel()
+		op.Fault = strings.TrimPrefix(op.Fault+",deadline", ",")
+	}
 	op.Invoke = run.clock.Add(1)
-	result, err := current.sql.Execute(callerCtx, key, run.tenant, queries)
+	result, err := current.sql.Execute(invokeCtx, key, run.tenant, queries)
 	op.Complete = run.clock.Add(1)
 	// A loss fault fires only on a commit decision: a plan whose transaction
 	// never reached one leaves the gateway connected, and the flag is cleared.
@@ -663,26 +746,66 @@ func (run *txnHistoryRun) write(round, client int, current *multiGroupRF3Durable
 	if op.Outcome == txnHistoryOK && (result.Result == nil || result.Result.RowsAffected != int64(len(plan.cells))) {
 		run.problem("seed %d round %d client %d: write %s acknowledged with result %+v", run.seed, round, client, value, result.Result)
 	}
+	current.client.mu.Lock()
+	current.client.hideOperation = requestledger.OperationInvalid
+	if current.client.hidden && current.client.hiddenMember >= 0 {
+		run.mu.Lock()
+		run.isolated = append(run.isolated, current.client.hiddenMember)
+		run.mu.Unlock()
+	}
+	current.client.mu.Unlock()
 	if op.Outcome == txnHistoryUnknown {
-		// Resolve the same identity through the recovery gateway until the
-		// ledger gives a definite outcome.
-		for attempt := 0; attempt < 12 && run.ctx.Err() == nil; attempt++ {
-			result, err = run.recovery.sql.Execute(callerCtx, key, run.tenant, queries)
-			outcome := txnHistoryClassify(err, true)
-			if outcome != txnHistoryUnknown {
-				op.Outcome, op.Resolved, op.Complete = outcome, true, run.clock.Add(1)
-				op.Err = fmt.Sprint(err)
+		// Resolved after the round, once every fault is healed.
+		op.Complete = txnHistoryNever
+	}
+	id := run.record(op)
+	if op.Outcome == txnHistoryUnknown {
+		run.mu.Lock()
+		run.unresolved = append(run.unresolved, txnHistoryUnresolved{
+			op: id, ctx: callerCtx, key: key, queries: queries,
+		})
+		run.mu.Unlock()
+	}
+	return lost
+}
+
+// txnHistoryUnresolved is a write whose outcome its invocation did not
+// learn, with the identity that re-executes it.
+type txnHistoryUnresolved struct {
+	op      int
+	ctx     context.Context
+	key     requestledger.RequestKey
+	queries []gateway.Query
+}
+
+// resolve re-executes every unknown write by its own request identity
+// through the recovery gateway until the ledger gives a definite outcome.
+func (run *txnHistoryRun) resolve() {
+	run.mu.Lock()
+	pending := run.unresolved
+	run.unresolved = nil
+	run.mu.Unlock()
+	for _, unknown := range pending {
+		var outcome txnHistoryOutcome
+		var err error
+		for attempt := 0; attempt < 20 && run.ctx.Err() == nil; attempt++ {
+			_, err = run.recovery.sql.Execute(unknown.ctx, unknown.key, run.tenant, unknown.queries)
+			if outcome = txnHistoryClassify(err, true); outcome != txnHistoryUnknown {
 				break
 			}
-			op.Err = err.Error()
-			time.Sleep(200 * time.Millisecond)
+			time.Sleep(250 * time.Millisecond)
 		}
-		if op.Outcome == txnHistoryUnknown {
-			op.Complete = txnHistoryNever
+		run.mu.Lock()
+		op := &run.ops[unknown.op]
+		op.Err = fmt.Sprint(err)
+		if outcome != txnHistoryUnknown {
+			op.Outcome, op.Resolved, op.Complete = outcome, true, run.clock.Add(1)
+		}
+		run.mu.Unlock()
+		if outcome == txnHistoryUnknown {
+			run.t.Logf("seed %d: op %d stays unknown after re-execution: %q", run.seed, unknown.op, fmt.Sprint(err))
 		}
 	}
-	run.record(op)
-	return lost
 }
 
 // read reads one or two cells through the gateway reader. A two-group read
