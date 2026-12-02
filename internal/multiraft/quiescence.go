@@ -545,8 +545,8 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 	if group.agreement.offer != offer || !offer.Valid() {
 		// A new offer, including one repeating an earlier tuple after a wake,
 		// takes a new epoch, so an echo from an earlier round never counts.
-		group.agreement.epoch++
-		offer.Epoch = group.agreement.epoch
+		host.offerEpoch++
+		offer.Epoch = host.offerEpoch
 		group.agreement.offer = offer
 		group.agreement.acked = group.agreement.acked[:0]
 	}

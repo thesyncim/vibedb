@@ -115,13 +115,9 @@ func TestThreeRealHostsAgreementBindsExactTuple(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	leader, err := h.hosts[0].lookup(h.group)
-	if err != nil {
-		t.Fatal(err)
-	}
 	want := raftmember.QuiescenceMarker{
 		Term: st.Term, Commit: st.Commit, Leader: st.MemberID,
-		Incarnation: h.hosts[0].BootIncarnation(), Epoch: leader.agreement.epoch,
+		Incarnation: h.hosts[0].BootIncarnation(), Epoch: h.hosts[0].offerEpoch,
 	}
 	if want.Epoch == 0 {
 		t.Fatal("agreed offer has no epoch")

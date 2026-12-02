@@ -82,3 +82,46 @@ func TestThreeRealHostsStaleEchoCannotCompleteNewOffer(t *testing.T) {
 		t.Fatalf("leader after the replay = %+v, want term %d", st, term)
 	}
 }
+
+// TestHostOfferEpochNeverRepeatsForReaddedGroup removes a quiesced group and
+// adds it back in the same process. The re-added instance's first offer must
+// not reuse an epoch an echo for the removed instance could still carry.
+func TestHostOfferEpochNeverRepeatsForReaddedGroup(t *testing.T) {
+	limits := testHostLimits()
+	limits.IdleQuiescenceTicks = 5
+	host, err := NewHost(limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	quiesce := func() raftmember.QuiescenceMarker {
+		t.Helper()
+		member := newCaughtUpFakeLeader(1, 7)
+		if err := host.addRuntime(member); err != nil {
+			t.Fatal(err)
+		}
+		drainHostRunOne(t, host)
+		for range 5 {
+			if _, _, err := host.RequestTickActive(); err != nil {
+				t.Fatal(err)
+			}
+			drainHostRunOne(t, host)
+		}
+		group, err := host.lookup(member.identity.Group)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !group.idleQuiescent {
+			t.Fatal("single-voter group did not quiesce")
+		}
+		agreed := group.agreement.agreed
+		if err := host.Remove(member.identity.Group); err != nil {
+			t.Fatal(err)
+		}
+		return agreed
+	}
+	first, second := quiesce(), quiesce()
+	if !first.Valid() || !second.Valid() || first.Epoch == second.Epoch {
+		t.Fatalf("re-added group reused offer epoch: first %+v second %+v", first, second)
+	}
+}
