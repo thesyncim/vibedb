@@ -61,6 +61,9 @@ type DurableRequestLifecycleCAS struct {
 	PlanningCleanup requestledger.PlanningCleanupRequest
 	IssuerAdvance   requestledger.IssuerAdvanceRequest
 	IssuerOpen      requestledger.IssuerHighwaterRecord
+	// ExecutionPin is the exact execution-pin Acquire command a fused
+	// Create-and-Acquire carries.
+	ExecutionPin []byte
 }
 
 // DurableRequestLifecycleCASResult is the authenticated replicated result of
@@ -361,6 +364,16 @@ func durableRequestLifecycleCommand(
 		command.SubjectDigest, err = requestledger.ReleaseCleanupDigest(cas.RoutePin, cas.PayloadCleanup)
 		if err == nil {
 			command.Payload, err = requestledger.AppendReleaseCleanup(nil, cas.RoutePin, cas.PayloadCleanup)
+		}
+	case requestledger.OperationCreateAcquireExecutionPin:
+		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
+		command.SubjectDigest = requestledger.CreateAcquireDigest(cas.Head, cas.ExecutionPin)
+		command.Payload, err = requestledger.AppendCreateAcquire(nil, cas.Head, cas.ExecutionPin)
+	case requestledger.OperationPrepareReleaseComplete:
+		command.RequestDigest, command.PlanRoot = cas.Prepared.RequestDigest, cas.Prepared.PlanRoot
+		command.SubjectDigest, err = requestledger.PrepareReleaseCompleteDigest(cas.Prepared, cas.SchemaPin)
+		if err == nil {
+			command.Payload, err = requestledger.AppendPrepareReleaseComplete(nil, cas.Prepared, cas.SchemaPin)
 		}
 	case requestledger.OperationPrepareTerminal:
 		command.RequestDigest, command.PlanRoot = cas.Prepared.RequestDigest, cas.Prepared.PlanRoot

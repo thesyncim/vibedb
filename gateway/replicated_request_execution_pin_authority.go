@@ -196,6 +196,14 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 			return route, proof.Acquire, proof.Lease, nil
 		}
 	}
+	if !renewOnly {
+		// A request this gateway acquired through its ledger Create has no
+		// pin session: its live lease is used as read, with no session to
+		// open, and any later transition opens one.
+		if acquire, lease, held := authority.heldWithoutSession(ctx, execution, route, binding, pin); held {
+			return route, acquire, lease, nil
+		}
+	}
 	session, principal, releaseSession, openErr := authority.sessions.OpenExecutionPinSession(ctx, execution, route)
 	if releaseSession != nil {
 		defer releaseSession()
@@ -330,6 +338,93 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 			return route, acquire, lease, nil
 		}
 	}
+}
+
+// durableRequestPinSessionlessFactory is the part of a session factory that
+// lets a gateway use a lease it holds without opening a pin session.
+type durableRequestPinSessionlessFactory interface {
+	ExecutionPinPrincipal() serviceauthz.Authority
+	ExecutionPinSessionPresent(DurableRequestTypedExecutionContext) (bool, error)
+}
+
+// heldWithoutSession returns this controller's live, not yet due lease when
+// the gateway has no pin session for the request, so there is no pending pin
+// command whose later apply could change the lease. Every other case opens
+// the session and decides there.
+func (authority *NativeDurableRequestExecutionPinAuthority) heldWithoutSession(
+	ctx context.Context,
+	execution DurableRequestTypedExecutionContext,
+	route ReplicatedRoute,
+	binding executionpin.Binding,
+	pin executionpin.PinID,
+) (executionpin.AcquireCertificate, executionpin.LeaseCertificate, bool) {
+	factory, ok := authority.sessions.(durableRequestPinSessionlessFactory)
+	if !ok {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	principal := factory.ExecutionPinPrincipal()
+	present, err := factory.ExecutionPinSessionPresent(execution)
+	if err != nil || present || !principal.Valid() {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	authorizedCtx, err := serviceauthz.WithAuthority(ctx, principal)
+	if err != nil {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	read, err := authority.executor.ReadExecutionPin(authorizedCtx, route, ReplicatedExecutionPinRead{
+		Pin: pin, MinimumApplied: 1,
+	})
+	if err != nil || !read.Found || read.Record.Binding != binding {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	acquire, acquireOK := read.Record.AcquireCertificate()
+	lease, leaseOK := read.Record.LeaseCertificate()
+	renewClock := read.CommitClock
+	if now := authority.now(); now > renewClock.WallTime {
+		renewClock = hlc.Timestamp{WallTime: now}
+	}
+	if !acquireOK || !leaseOK ||
+		executionpin.ValidateSideEffectFence(lease, read.Record, read.Applied, read.CommitClock) != nil ||
+		!durableRequestPinControllerMatches(lease, principal) || durableRequestPinNeedsRenewal(lease, renewClock) {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	return acquire, lease, true
+}
+
+// ledgerAcquireCommand is the exact pin Acquire a fused Create-and-Acquire
+// carries for execution: this gateway as controller at epoch 1, with an
+// expiry one term past the local clock hint. Apply admits the expiry on the
+// ledger-home group's commit clock; one it refuses leaves Create unapplied
+// too, and the gateway then proposes the two steps separately.
+func (authority *NativeDurableRequestExecutionPinAuthority) ledgerAcquireCommand(
+	execution DurableRequestTypedExecutionContext,
+) ([]byte, error) {
+	if authority == nil {
+		return nil, ErrDurableRequest
+	}
+	factory, ok := authority.sessions.(durableRequestPinSessionlessFactory)
+	if !ok {
+		return nil, ErrDurableRequest
+	}
+	principal := factory.ExecutionPinPrincipal()
+	binding, err := BuildDurableRequestExecutionPinBinding(execution)
+	if err != nil {
+		return nil, err
+	}
+	pin, err := executionpin.DerivePinID(binding)
+	if err != nil || !principal.Valid() {
+		return nil, errors.Join(err, ErrDurableRequest)
+	}
+	expiry, ok := durableRequestPinNextExpiry(hlc.Timestamp{}, authority.now())
+	if !ok {
+		return nil, ErrDurableRequestBound
+	}
+	return executionpin.AppendCommand(nil, executionpin.Command{
+		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
+		AuthorityNode: executionpin.ID(principal.Node), AuthorityGeneration: principal.Generation,
+		NextController: executionpin.ID(principal.Node), NextControllerEpoch: 1,
+		NextLeaseExpiry: expiry,
+	})
 }
 
 // durableRequestPinProofLease returns the acquisition and lease certificates

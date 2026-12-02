@@ -167,7 +167,23 @@ builds fail closed.
   budgets. Each applies as the commands it replaces (BeginPayloadBuild,
   StagePayloadChunk and SealPayload; RecordRoutePinReleased and the first
   CleanupPayload chunk), in order and in one entry, and leaves the same
-  records.
+  records. CreateAcquireExecutionPin (ledger operation 29, head revision
+  from absent to 1, as Create) carries a Sealed Create head followed by the
+  493-byte execution-pin Acquire command; its subject is SHA-256 over the
+  domain `vibedb/request-ledger/create-acquire-execution-pin\x00`, the
+  terminal contract digest and the SHA-256 of the pin command. It applies
+  Create and then the Acquire, which must name the proposing gateway as
+  authority and controller and the ledger-home group; the pin record's
+  authority digest is SHA-256 over `vibedb/execution-pin/ledger-acquire\x00`
+  and the pin command, and its last command digest is the SHA-256 of the pin
+  command. An Acquire it refuses writes nothing. PrepareReleaseComplete
+  (ledger operation 30, head revision CAS to revision plus three) carries a
+  little-endian 4-byte length, the prepared terminal record and the
+  schema-pin release proposal; its subject is SHA-256 over the domain
+  `vibedb/request-ledger/prepare-release-complete\x00`, the prepared digest
+  and the release record digest. It applies PrepareTerminal,
+  ReleaseSchemaPin and Complete in order, Complete with the terminal record
+  derived from the release proof the same entry installs.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).

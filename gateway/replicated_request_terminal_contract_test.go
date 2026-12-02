@@ -123,7 +123,8 @@ func TestDurableRequestBuiltProgramCompletesExactTerminalContract(t *testing.T) 
 				t.Fatal(err)
 			}
 			again, err := requestledger.AppendTerminal(nil, retry.Terminal)
-			if err != nil || !bytes.Equal(encoded, again) || len(pin.attempts) != 1 || len(ledger.operations) != 3 {
+			// One fused terminal entry; the retry reads it and proposes nothing.
+			if err != nil || !bytes.Equal(encoded, again) || len(pin.attempts) != 1 || len(ledger.operations) != 1 {
 				t.Fatalf("exact terminal retry changed proof or repeated side effects: %v", err)
 			}
 			runBuiltTerminalRecoveryCases(t, execution, authority, state, head, continuation, acquired.Record)

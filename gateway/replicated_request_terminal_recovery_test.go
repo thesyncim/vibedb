@@ -24,7 +24,7 @@ func runBuiltTerminalRecoveryCases(t *testing.T, execution DurableRequestTypedEx
 			pin := &terminalCoordinatorPin{record: record}
 			ledger := &terminalCoordinatorLedger{
 				pin:  pin,
-				head: head, continuation: continuation, fault: test.op}
+				head: head, continuation: continuation, withholdFused: true}
 			coordinator, err := newDurableRequestTerminalCoordinator(ledger, pin)
 			if err != nil {
 				t.Fatal(err)
@@ -32,6 +32,20 @@ func runBuiltTerminalRecoveryCases(t *testing.T, execution DurableRequestTypedEx
 			runner := &DurableRequestDistributedRunner{terminal: coordinator}
 			if _, err := runner.completeTerminal(t.Context(), execution, authority, state); !errors.Is(err, errLifecycleRunnerFault) {
 				t.Fatalf("missing authentic transition cut: %v", err)
+			}
+			// The cut the unfused steps leave part way: the prepared result,
+			// and for the second case the committed release too.
+			fused := ledger.withheld
+			steps := []DurableRequestLifecycleCAS{{Operation: requestledger.OperationPrepareTerminal,
+				ExpectedRevision: fused.ExpectedRevision, Revision: fused.ExpectedRevision + 1, Prepared: fused.Prepared}}
+			if test.op == requestledger.OperationReleaseSchemaPin {
+				steps = append(steps, DurableRequestLifecycleCAS{Operation: requestledger.OperationReleaseSchemaPin,
+					ExpectedRevision: fused.ExpectedRevision + 1, Revision: fused.ExpectedRevision + 2, SchemaPin: fused.SchemaPin})
+			}
+			for _, step := range steps {
+				if _, err := ledger.ApplyCAS(t.Context(), execution.Home, execution.Key.RequestKey, step); err != nil {
+					t.Fatal(err)
+				}
 			}
 			cut := durableRequestTerminalReadCut{Head: ledger.head, Continuation: ledger.continuation,
 				Prepared: ledger.prepared, SchemaPin: ledger.release, Applied: ledger.head.Revision + 100}

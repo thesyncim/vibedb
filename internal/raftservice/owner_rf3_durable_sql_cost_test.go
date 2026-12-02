@@ -19,26 +19,31 @@ import (
 // these; one that adds round trips must say why.
 //
 // The execution-pin lease lives on the ledger-home group's commit clock, so
-// a fault-free write acquires its pin once and never recovers it. The only
-// pin traffic that depends on elapsed time is renewal: the gateway's renewal
+// a fault-free write acquires its pin once, in the same ledger entry as its
+// Create, and never recovers it; it opens no pin session. The only pin
+// traffic that depends on elapsed time is renewal: the gateway's renewal
 // driver renews once half the 20 s term or less remains, and each renewal
 // costs a pin read and the Renew proposal, whose proof carries the renewed
-// lease. A write in this in-process harness takes seconds, so it
-// rarely renews; the counts below exclude those renewal round
-// trips, and the test checks each renewal's cost.
+// lease. The first renewal also opens the request's pin session, which the
+// terminal then retires and releases. A write in this in-process harness
+// takes about a second, so it rarely renews; the counts below exclude those
+// renewal round trips, and the test checks each renewal's cost.
 const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
-	// lifecycle CASes, payload staging and cleanup, the execution-pin
-	// acquisition and session commands, route-gate commands, and the six
-	// participant commands.
-	durableSQLTwoGroupWriteProposals = 74
+	// lifecycle CASes (the execution-pin acquisition and release among
+	// them), payload staging and cleanup, route-gate session and gate
+	// commands, and the six participant commands.
+	durableSQLTwoGroupWriteProposals = 68
 	// durableSQLTwoGroupWriteRoundTrips counts every answered round trip
 	// except probes: the proposals plus ledger, execution-pin and route-gate
 	// reads.
-	durableSQLTwoGroupWriteRoundTrips = 102
+	durableSQLTwoGroupWriteRoundTrips = 96
 	// durableSQLPinRenewalRoundTrips is the cost of one lease renewal: the
 	// driver's pin read and the Renew proposal.
 	durableSQLPinRenewalRoundTrips = 2
+	// durableSQLPinSessionProposals is the pin session a write's first
+	// renewal opens and its terminal retires and releases.
+	durableSQLPinSessionProposals = 3
 )
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of
@@ -100,14 +105,18 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 			continue
 		}
 		renewals := pins[executionpin.OperationRenew]
-		if pins[executionpin.OperationAcquire] != 1 || pins[executionpin.OperationRecover] != 0 {
-			t.Errorf("round %d: fault-free write took its pin over: %v", round, pins)
+		if pins[executionpin.OperationAcquire] != 0 || pins[executionpin.OperationRecover] != 0 {
+			t.Errorf("round %d: fault-free write proposed a pin-session acquisition or took its pin over: %v", round, pins)
 		}
-		if proposals := counted[shardservice.ReplicatedPropose] - renewals; proposals != durableSQLTwoGroupWriteProposals {
+		session := 0
+		if renewals != 0 {
+			session = durableSQLPinSessionProposals
+		}
+		if proposals := counted[shardservice.ReplicatedPropose] - renewals - session; proposals != durableSQLTwoGroupWriteProposals {
 			t.Errorf("round %d: a two-group write made %d proposals besides %d renewals, want %d",
 				round, proposals, renewals, durableSQLTwoGroupWriteProposals)
 		}
-		if total -= renewals * durableSQLPinRenewalRoundTrips; total != durableSQLTwoGroupWriteRoundTrips {
+		if total -= renewals*durableSQLPinRenewalRoundTrips + session; total != durableSQLTwoGroupWriteRoundTrips {
 			t.Errorf("round %d: a two-group write made %d round trips besides %d renewals, want %d",
 				round, total, renewals, durableSQLTwoGroupWriteRoundTrips)
 		}

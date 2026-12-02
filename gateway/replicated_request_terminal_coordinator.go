@@ -119,6 +119,12 @@ func (coordinator *DurableRequestTerminalCoordinator) Complete(
 		}
 	}
 
+	if prepared.Revision == 0 && release.Phase == requestledger.SchemaPinReleaseInvalid {
+		// Nothing of the terminal is durable yet: prepare the result, release
+		// the pin and publish the terminal in one ledger entry.
+		stage = "fused terminal"
+		return coordinator.completeFused(ctx, plan, head, continuation)
+	}
 	if prepared.Revision == 0 {
 		stage = "prepare result"
 		prepared, err = requestledger.NewPreparedTerminal(
@@ -220,6 +226,64 @@ func (coordinator *DurableRequestTerminalCoordinator) Complete(
 	return DurableRequestTerminalResult{
 		Terminal: terminal, Revision: terminal.Revision, Applied: cas.Applied,
 	}, nil
+}
+
+// completeFused proposes PrepareTerminal, ReleaseSchemaPin and Complete as
+// one PrepareReleaseComplete. The terminal record names the release proof
+// apply installs, so it is read back from the committed cut, as the unfused
+// path reads the release.
+func (coordinator *DurableRequestTerminalCoordinator) completeFused(
+	ctx context.Context,
+	plan DurableRequestTerminalPlan,
+	head requestledger.HeadRecord,
+	continuation requestledger.ContinuationRecord,
+) (DurableRequestTerminalResult, error) {
+	prepared, err := requestledger.NewPreparedTerminal(
+		head, continuation, head.Revision+1, plan.Outcome,
+		plan.AffectedRows, plan.AffectedRowsValid, plan.Result,
+		plan.RetirementWitness, plan.AckToken,
+	)
+	if err != nil {
+		return DurableRequestTerminalResult{}, errors.Join(err, ErrDurableRequestConflict)
+	}
+	preparedHead, err := requestledger.MarkTerminalPrepared(head, continuation, prepared)
+	if err != nil {
+		return DurableRequestTerminalResult{}, errors.Join(err, ErrDurableRequestConflict)
+	}
+	transition := plan.Release
+	transition.PrepareTerminalDigest = executionpin.Digest(prepared.PreparedDigest)
+	exact, err := executionpin.AppendCommand(nil, transition)
+	if err != nil {
+		return DurableRequestTerminalResult{}, err
+	}
+	intent, err := requestledger.NewSchemaPinRelease(preparedHead, prepared, preparedHead.Revision+1, exact)
+	if err != nil {
+		return DurableRequestTerminalResult{}, err
+	}
+	cas, err := coordinator.ledger.ApplyCAS(ctx, plan.Home, plan.Key, DurableRequestLifecycleCAS{
+		Operation:        requestledger.OperationPrepareReleaseComplete,
+		ExpectedRevision: head.Revision, Revision: head.Revision + 3,
+		Prepared: prepared, SchemaPin: intent,
+	})
+	if err != nil {
+		return DurableRequestTerminalResult{}, err
+	}
+	if cas.Ledger.ResultCode != replicatedstate.ResultApplied {
+		return DurableRequestTerminalResult{}, durableRequestLedgerRefusal(cas.Ledger.ResultCode)
+	}
+	refreshPlan := plan
+	refreshPlan.Execution.terminalCut = nil
+	head, _, _, _, terminal, applied, err := coordinator.openTerminalRows(ctx, refreshPlan)
+	if err != nil {
+		return DurableRequestTerminalResult{}, err
+	}
+	if terminal.Revision == 0 || terminal.Outcome != plan.Outcome || terminal.AffectedRows != plan.AffectedRows ||
+		terminal.AffectedRowsValid != plan.AffectedRowsValid ||
+		terminal.RetirementWitnessDigest != plan.RetirementWitness ||
+		terminal.PreparedTerminalDigest != prepared.PreparedDigest || !bytes.Equal(terminal.Result, plan.Result) {
+		return DurableRequestTerminalResult{}, ErrDurableRequestConflict
+	}
+	return DurableRequestTerminalResult{Terminal: terminal, Revision: head.Revision, Applied: applied}, nil
 }
 
 func validDurableRequestTerminalPlan(plan DurableRequestTerminalPlan) bool {

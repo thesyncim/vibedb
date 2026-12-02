@@ -104,12 +104,13 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   PinID). No gateway component consumes the scan yet; the recovery driver
   point-reads the pin of each request it considers.
 - **Open-request index:** Active pins do not find every unfinished request:
-  Create precedes pin acquisition, and a Planning or Expired head has no pin.
+  Create can precede pin acquisition, and a Planning or Expired head has no pin.
   The ledger group therefore indexes every head that is not yet Terminal
   (Planning, Expired, Sealed, Prepared), since each still holds ledger
   reservation; an Expired head keeps its wave, terminal and payload
   reservation until it is retired. Create inserts the row; Complete, the
-  only transition into Terminal, and RetireExpiredPlanning delete it, each in
+  only transition into Terminal (alone or as the last step of
+  PrepareReleaseComplete), and RetireExpiredPlanning delete it, each in
   the same apply batch as the head. Each row is 123 resident bytes charged to the ledger's ordinary
   capacity; reopen and snapshot admission prove the rows equal the open
   heads. A leader-only, ReadIndex-fenced scan under the
@@ -128,6 +129,30 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   step that does not apply leaves nothing. An exact replay after a lost
   reply returns the applied result, and a stale or different command is a
   conflict that writes nothing.
+- **Ledger-home steps in the ledger's own entries:** the execution pin lives
+  in the ledger-home group, so a request whose plan is inline (Sealed at
+  Create) acquires its pin in its Create entry
+  (CreateAcquireExecutionPin), and every request prepares its result,
+  releases its pin and publishes its terminal in one entry
+  (PrepareReleaseComplete). Ledger commands need no session: each is a
+  revision CAS with its own replay witness. A request whose pin was acquired
+  this way therefore has no pin session; while it holds a live lease that is
+  not due, its gateway reads the pin and uses that lease, and only a renewal
+  or a takeover opens the session, which the terminal then retires. The
+  Create-and-Acquire's ledger records equal those of Create followed by the
+  pin Acquire; its pin record differs from the session Acquire's only in
+  naming one ledger entry (its applied index, and an authority digest and
+  last command digest over the pin command instead of the session
+  envelope). An Acquire apply refuses, such as an expiry the commit clock
+  does not admit, writes nothing and returns no head, and the gateway then
+  proposes Create alone and acquires through the session. A lost reply is
+  retried with a newer expiry, which is not the committed command: the
+  gateway then proposes Create alone, its exact duplicate, and finds the
+  pin it already holds. The terminal command applies PrepareTerminal,
+  ReleaseSchemaPin and Complete as P1's fused steps do, with Complete's
+  terminal record derived at apply from the release proof the same entry
+  installs; it leaves the same records, pin record included, as the three
+  commands when it applies at the release's index.
 - **Route-session cleanup once per drive:** a wave ends by retiring and
   releasing its route session, and its released route-pin row stays the
   cleanup witness until the next wave replaces it. The next wave of the same
