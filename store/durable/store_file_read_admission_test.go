@@ -120,3 +120,33 @@ func (admission *countingReadAdmission) AdmitRead(int) bool {
 	admission.calls++
 	return true
 }
+
+// BenchmarkAppendRawAdmission compares the unadmitted read with the admitted
+// one a ReadPoint source performs: the admitted inline read adds the
+// copy-free length pass over the row's streams.
+func BenchmarkAppendRawAdmission(b *testing.B) {
+	fixture := newContainsKeyFixture(b, testFileStoreOptions())
+	admit := &countingReadAdmission{}
+	dst := make([]byte, 0, len(fixture.overflow))
+	for _, value := range []struct {
+		name string
+		key  []byte
+	}{{"inline", fixture.inlineKey}, {"overflow", fixture.overflowKey}} {
+		b.Run(value.name+"/raw", func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if _, _, err := fixture.collection.AppendRaw(dst, value.key); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(value.name+"/admitted", func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if _, _, err := fixture.collection.AppendRawAdmitted(dst, value.key, admit); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

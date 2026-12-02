@@ -273,12 +273,13 @@ func TestReadPointReleasesADiscardedAuthorityAttemptBeforeRetrying(t *testing.T)
 	// returned before the retry, so the two never overlap.
 	fixture.source.staleOnce.Store(true)
 	var maxCharged atomic.Int64
-	pendingReadBytesReservedHook = func(owner *Owner, total int64) {
+	observe := func(owner *Owner, total int64) {
 		if owner == fixture.owner && total > maxCharged.Load() {
 			maxCharged.Store(total)
 		}
 	}
-	defer func() { pendingReadBytesReservedHook = nil }()
+	pendingReadBytesReservedHook.Store(&observe)
+	defer pendingReadBytesReservedHook.Store(nil)
 	request := fixture.request
 	request.Linearizable = true
 	result, lease, err := fixture.owner.ReadPoint(context.Background(), request)
@@ -357,7 +358,7 @@ func TestReadPointLargeValuesNeverExceedTheByteBudget(t *testing.T) {
 	fixture.serve(fixture.authorized)
 	defer fixture.close()
 	var highWater atomic.Int64
-	pendingReadBytesReservedHook = func(owner *Owner, total int64) {
+	observe := func(owner *Owner, total int64) {
 		if owner != fixture.owner {
 			return
 		}
@@ -368,7 +369,8 @@ func TestReadPointLargeValuesNeverExceedTheByteBudget(t *testing.T) {
 			}
 		}
 	}
-	defer func() { pendingReadBytesReservedHook = nil }()
+	pendingReadBytesReservedHook.Store(&observe)
+	defer pendingReadBytesReservedHook.Store(nil)
 	var admitted, refused atomic.Int64
 	var wait sync.WaitGroup
 	for reader := 0; reader < readers; reader++ {

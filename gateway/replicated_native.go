@@ -1248,6 +1248,11 @@ func (*ReplicatedReadOverloadError) SQLState() string { return "53200" }
 
 func (e *ReplicatedReadOverloadError) Unwrap() error { return &e.refusal }
 
+func isReplicatedReadOverload(err error) bool {
+	var overload *ReplicatedReadOverloadError
+	return errors.As(err, &overload)
+}
+
 // ReplicatedRefusalError preserves one typed shard refusal.
 type ReplicatedRefusalError struct {
 	Code    shardservice.ReplicatedRefusalCode

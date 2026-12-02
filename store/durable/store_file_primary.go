@@ -271,18 +271,25 @@ func (c *Collection) appendPrimaryLeafValue(
 		)
 		return out, overflowErr == nil, overflowErr
 	}
+	measured := false
 	if admission != nil {
-		length, measured := stripe.ValueLength(rank)
-		if !measured {
-			return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
-		}
-		if !admission.AdmitRead(length) {
+		var length int
+		length, measured = stripe.ValueLength(rank)
+		if measured && !admission.AdmitRead(length) {
 			return dst, false, ErrReadNotAdmitted
 		}
 	}
 	out, decoded := stripe.AppendValue(dst, rank)
 	if !decoded {
 		return dst, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	if admission != nil && !measured {
+		// The length pass declined a stream shape it does not size. That is
+		// not corruption: admit the decoded length instead. An inline value
+		// is bounded by its leaf, so the unadmitted copy is too.
+		if !admission.AdmitRead(len(out) - len(dst)) {
+			return dst, false, ErrReadNotAdmitted
+		}
 	}
 	return out, true, nil
 }

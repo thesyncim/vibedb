@@ -4991,8 +4991,8 @@ func (owner *Owner) reservePendingRead(bytes int64) error {
 			owner.pendingReadItems.Add(-1)
 			return ErrPendingReadsFull
 		}
-		if pendingReadBytesReservedHook != nil {
-			pendingReadBytesReservedHook(owner, total)
+		if hook := pendingReadBytesReservedHook.Load(); hook != nil {
+			(*hook)(owner, total)
 		}
 	}
 	if !checkedSlow && owner.stateAtomic.Load() != uint32(ownerRunning) {
@@ -5016,8 +5016,8 @@ func (owner *Owner) reservePendingReadBytes(bytes int64) bool {
 		owner.pendingReadBytes.Add(-bytes)
 		return false
 	}
-	if pendingReadBytesReservedHook != nil {
-		pendingReadBytesReservedHook(owner, total)
+	if hook := pendingReadBytesReservedHook.Load(); hook != nil {
+		(*hook)(owner, total)
 	}
 	return true
 }
@@ -5026,7 +5026,7 @@ func (owner *Owner) reservePendingReadBytes(bytes int64) bool {
 // pending-read byte total after every successful reservation. Every increase
 // of the admitted total passes through it, so its maximum is the high-water
 // mark. Production leaves it nil.
-var pendingReadBytesReservedHook func(*Owner, int64)
+var pendingReadBytesReservedHook atomic.Pointer[func(*Owner, int64)]
 
 func (owner *Owner) releasePendingRead(bytes int64) {
 	if bytes > 0 {

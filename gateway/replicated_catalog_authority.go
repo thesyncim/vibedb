@@ -295,7 +295,8 @@ func (authority *ReplicatedCatalogAuthority) readRaw(
 			MaxValueBytes: uint32(maxReplicatedCatalogBytes), Linearizable: true,
 		})
 		if err == nil || attempt+1 >= authority.executor.maxAttempts || errors.Is(err, ErrReplicatedUnauthorized) ||
-			!errors.Is(err, raftservice.ErrServingFence) && !errors.Is(err, ErrReplicatedLeader) {
+			!errors.Is(err, raftservice.ErrServingFence) && !errors.Is(err, ErrReplicatedLeader) &&
+				!isReplicatedReadOverload(err) {
 			break
 		}
 		if waitErr := waitReplicatedFailoverRetry(ctx, attempt); waitErr != nil {

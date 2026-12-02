@@ -360,9 +360,6 @@ func (executor *ReplicatedExecutor) QuerySQLDirect(ctx context.Context, route Re
 				// leader can answer.
 				return executor.queryStaleThroughLeader(ctx, route, req, directTarget)
 			}
-			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
-				return nil, nil, newReplicatedReadOverloadError()
-			}
 			if response.Refusal != shardservice.ReplicatedRefusalStaleFence {
 				return nil, nil, &ReplicatedRefusalError{Code: response.Refusal}
 			}
