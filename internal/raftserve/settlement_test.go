@@ -350,11 +350,16 @@ func testTransactionCompletion(
 	if err != nil {
 		t.Fatal(err)
 	}
-	var result [24]byte
+	var result [36]byte
 	result[0] = byte(role)
 	result[1] = byte(operation)
 	result[2] = 2 // The control-revision-valid bit.
 	binary.LittleEndian.PutUint64(result[8:16], 2)
+	if operation == distributedtxn.ReplicatedStagePrepareTarget ||
+		operation == distributedtxn.ReplicatedCommitCoordinator {
+		// A yes vote and a commit decision always report their timestamp.
+		binary.LittleEndian.PutUint64(result[24:32], 1_000_000_007)
+	}
 	if _, err = replicatedstate.OpenTransactionCompletionResult(
 		replicatedstate.ResultApplied, result[:],
 	); err != nil {
