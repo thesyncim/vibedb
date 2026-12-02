@@ -105,6 +105,14 @@ func (n *Node) validateObservedPublication(index uint64, returned Publication) e
 	if returned.CommitClock.Less(n.published.CommitClock) {
 		return fmt.Errorf("returned commit clock %s regresses %s", returned.CommitClock, n.published.CommitClock)
 	}
+	if returned.ClosedTimestamp.Less(n.published.ClosedTimestamp) {
+		return fmt.Errorf("returned closed timestamp %s regresses %s",
+			returned.ClosedTimestamp, n.published.ClosedTimestamp)
+	}
+	if returned.CommitClock.Less(returned.ClosedTimestamp) {
+		return fmt.Errorf("returned closed timestamp %s exceeds commit clock %s",
+			returned.ClosedTimestamp, returned.CommitClock)
+	}
 	if returned.Applied != index {
 		return fmt.Errorf("returned publication index %d, want %d", returned.Applied, index)
 	}
@@ -137,5 +145,6 @@ func equalPublication(left, right Publication) bool {
 		left.DataChainDigest == right.DataChainDigest &&
 		left.ReplicaSetVersion == right.ReplicaSetVersion &&
 		left.CommitClock == right.CommitClock &&
+		left.ClosedTimestamp == right.ClosedTimestamp &&
 		EqualConfState(left.ConfState, right.ConfState)
 }

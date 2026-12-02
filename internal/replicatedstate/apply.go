@@ -502,6 +502,11 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if err := applyTransactionStateDelta(&next, transactionPlan.delta); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
+		// The holds change before the publication below reads them. A failed
+		// persist poisons the machine, and every open rebuilds them.
+		if err := m.preparedHolds.apply(transactionPlan.holdRelease, transactionPlan.holdAdd); err != nil {
+			return raftmodel.Publication{}, m.fail(err)
+		}
 		if err := m.persistTransitionRows(
 			next, transactionPlan.command.changes, transactionPlan.command, transactionPlan.rows,
 		); err != nil {
@@ -3117,7 +3122,7 @@ func (m *Machine) persistTransitionRows(
 	m.binding = next.Binding
 	m.publishLogicalEpochs(next.Binding)
 	m.initialized = true
-	m.publication = publicationFromState(next)
+	m.publication = m.publicationFromState(next)
 	if len(captureRecord) != 0 {
 		if err := m.capture.Published(transition); err != nil {
 			return errors.Join(ErrTransitionCapture, err)

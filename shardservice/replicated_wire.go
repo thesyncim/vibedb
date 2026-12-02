@@ -164,8 +164,8 @@ const (
 	ReplicatedReadBarrier
 	// ReplicatedReadBarrierStaleDemand is ReplicatedReadBarrier issued for a
 	// ReadStale read whose cut the group's closed timestamp had not reached.
-	// It returns the same floor and additionally arms one closed-timestamp
-	// emission on the leader, so an idle group stays silent until a stale read
+	// It returns the same floor and additionally has the leader append one
+	// clock tick, so an idle group appends nothing until a stale read
 	// actually needs it. The body is the same bare prefix.
 	ReplicatedReadBarrierStaleDemand
 	// ReplicatedExecutionPinScan pages the active execution-pin index of the

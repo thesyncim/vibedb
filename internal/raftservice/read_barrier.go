@@ -15,10 +15,10 @@ type LinearizableBarrierRequest struct {
 	// barrier is admitted, exactly as for a leader data read.
 	Authorize ProposalAuthorization
 	// StaleReadDemand reports that this barrier serves a ReadStale read whose
-	// cut the group's closed timestamp had not reached. The leader arms one
-	// closed-timestamp emission for the group so the next stale read can be
-	// served without leader contact; an idle group without such demand never
-	// emits. It does not change the returned floor.
+	// cut the group's closed timestamp had not reached. The leader appends
+	// one clock tick for the group, so once replicas apply it the next stale
+	// read can be served without leader contact; an idle group without such
+	// demand appends nothing. It does not change the returned floor.
 	StaleReadDemand bool
 }
 

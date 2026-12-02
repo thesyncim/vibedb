@@ -58,7 +58,6 @@ type ReplicatedServer struct {
 	frames                             replicatedFrameByteBudget
 	sqlHints                           replicatedSQLBudgetHints
 	hlcClock                           atomic.Pointer[hlc.Clock]
-	closedTimestamps                   atomic.Pointer[hlc.ClosedTimestampTracker]
 	authorization                      *serviceauthz.Gate
 	directory                          atomic.Pointer[serviceauthz.ServiceDirectoryGate]
 	serviceDirectoryRequired           atomic.Bool
@@ -185,23 +184,6 @@ func (server *ReplicatedServer) ensureHLCClock() *hlc.Clock {
 		return fresh
 	}
 	return server.hlcClock.Load()
-}
-
-// BindClosedTimestampTracker installs the closed-timestamp watermark tracker
-// used to admit ReadStale follower (and leader) SQL reads without ReadIndex.
-func (server *ReplicatedServer) BindClosedTimestampTracker(tracker *hlc.ClosedTimestampTracker) {
-	if server == nil {
-		return
-	}
-	server.closedTimestamps.Store(tracker)
-}
-
-// ClosedTimestampTracker returns the currently bound closed-timestamp tracker.
-func (server *ReplicatedServer) ClosedTimestampTracker() *hlc.ClosedTimestampTracker {
-	if server == nil {
-		return nil
-	}
-	return server.closedTimestamps.Load()
 }
 
 // BindAuthorization installs the sole production authorization gate before

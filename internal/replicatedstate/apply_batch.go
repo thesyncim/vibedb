@@ -426,6 +426,11 @@ func (m *Machine) applyNormalBatch(
 				plan, transactionRows, transactionDelta =
 					transactionPlan.command, transactionPlan.rows, transactionPlan.delta
 				deferredErr = planErr
+				if deferredErr == nil && (!transactionPlan.holdAdd.IsEmpty() || !transactionPlan.holdRelease.IsEmpty()) {
+					// A direct single-target apply never enters or leaves the
+					// prepared state; the batch path has no hold publication.
+					deferredErr = ErrTransactionStateCorrupt
+				}
 				if deferredErr == nil && completions != nil && len(transactionRows) == 1 &&
 					!transactionRows[0].delete && len(transactionRows[0].value) != 0 {
 					controlView, controlErr := OpenTransactionControl(transactionRows[0].value)
@@ -685,7 +690,7 @@ func (m *Machine) applyNormalBatch(
 	}
 	m.state = working
 	m.initialized = true
-	m.publication = publicationFromState(working)
+	m.publication = m.publicationFromState(working)
 	if err := m.drainRetiredCaptureStepLocked(); err != nil {
 		return 0, raftmodel.Publication{}, err
 	}

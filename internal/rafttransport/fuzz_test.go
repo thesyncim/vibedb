@@ -31,32 +31,14 @@ func FuzzDecodeInbound(f *testing.F) {
 	f.Add([]byte(nil))
 	f.Add([]byte("VDRF"))
 	f.Add(wireBytes(nil, 14, []byte{0x80}))
-	closed := closedTimestampTestFrame(f, sender, group, from, to)
-	f.Add(closed)
-	for _, offset := range []int{6, FrameHeaderBytes, FrameHeaderBytes + 4, FrameHeaderBytes + 76,
-		FrameHeaderBytes + 84, FrameHeaderBytes + 96, FrameHeaderBytes + 104} {
-		damaged := bytes.Clone(closed)
-		damaged[offset] ^= 0xff
-		f.Add(damaged)
-	}
-	f.Add(closed[:len(closed)-1])
+	// A retired frame kind must stay unsupported.
+	retired := bytes.Clone(frameTestEncode(f, sender, group, frameTestMessage(pb.MsgApp, from, to)))
+	retired[6] = 3
+	f.Add(retired)
 
 	f.Fuzz(func(t *testing.T, frame []byte) {
 		inbound, err := receiver.DecodeInbound(testPeerIdentity(receiver, sender.LocalNode()), frame)
 		if err != nil {
-			return
-		}
-		if inbound.ClosedTimestamp.Present() {
-			if inbound.Group != group || inbound.From != from || inbound.Message != nil ||
-				inbound.Authority != nil || !inbound.ClosedTimestamp.Valid() {
-				t.Fatalf("decoder admitted unexpected closed timestamp: %+v", inbound)
-			}
-			reencoded, destination, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-				Group: inbound.Group, From: inbound.From, To: to, ClosedTimestamp: inbound.ClosedTimestamp,
-			})
-			if err != nil || destination != receiver.LocalNode() || !bytes.Equal(reencoded, frame) {
-				t.Fatalf("accepted closed-timestamp frame is not the unique canonical encoding: %v", err)
-			}
 			return
 		}
 		if inbound.Group != group || inbound.Message == nil ||

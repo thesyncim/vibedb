@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -189,6 +190,13 @@ func (runtime *fakeRuntime) InstallSQLGeneration(
 	driver.ReplicatedApplyIdentity,
 ) error {
 	return nil
+}
+
+func (runtime *fakeRuntime) ProposeClockTick() (hlc.Timestamp, error) {
+	if err := runtime.Propose(nil); err != nil {
+		return hlc.Timestamp{}, err
+	}
+	return hlc.Timestamp{WallTime: 1}, nil
 }
 
 func (runtime *fakeRuntime) Propose(data []byte) error {

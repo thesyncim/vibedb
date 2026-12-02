@@ -5,8 +5,7 @@
 Every single-group RF3 read observes a cut of one Raft group. Default
 non-transactional multi-group reads return independent per-group cuts, while
 interactive multi-shard transactions (`internal/distributedtxn`) coordinate a
-global MVCC `ReadCut` using a lock-free Hybrid Logical Clock and closed-timestamp
-tracker (`internal/hlc`).
+global MVCC `ReadCut` using a lock-free Hybrid Logical Clock (`internal/hlc`).
 
 ## Read modes
 
@@ -16,7 +15,7 @@ tracker (`internal/hlc`).
 | Leader read authority | Serving fence + valid quorum-granted elapsed-clock token | Linearizable per group (under clock-rate bound) |
 | Catalog / ledger / recovery reads | Leader quorum `ReadIndex` only (never lease or follower) | Linearizable authority observation |
 | Follower read | Serving fence + local applied index ≥ caller floor | Caller floor only (**not linearizable**, no staleness bound) |
-| Bounded-staleness follower read (`ReadStale`) | Replica's closed timestamp ≥ the gateway's cut (now − staleness); no leader contact | At least as fresh as the cut, within staleness + max clock offset; **not a snapshot** at the cut |
+| Bounded-staleness follower read (`ReadStale`) | Closed timestamp the replica published at its applied index ≥ the gateway's cut (now − staleness); no leader contact | No write at or below the cut is missing; within staleness + max clock offset; **not a snapshot** at the cut |
 | Follower read with leader barrier (`ReadFollower`) | Leader `ReplicatedReadBarrier` returns an applied floor ≥ the commit index at invocation; any replica serves once its applied index reaches it | Linearizable per group, no clock assumption |
 | `read_batch` / SQL `SELECT` | Per-group leader cuts (`read_batch` returns explicit sorted cut vector) | Independent per-group cuts |
 
@@ -74,37 +73,74 @@ sets its bound with `SET vibedb.read_staleness` (default `3s`, minimum
 read-only statements outside explicit transaction blocks; the Go API sets
 them per profile. See [PostgreSQL wire adapter](../api/pgwire.md).
 
-- **Emission is proof-gated.** A leader records `t0` from its HLC and the
-  pending-write cap, issues an ordinary quorum `ReadIndex` barrier, and only
-  on success at index `I` emits `{term, min(t0, cap), I}`. A quorum
-  acknowledged the leader in that term after `t0`, so any other leader was
-  elected later and had acknowledged nothing before it; every write
-  acknowledged before the closed timestamp is at an index ≤ `I`. No tick,
-  step-down, or lease assumption is involved: a partitioned leader never
-  completes the barrier and never emits.
-- **Carrier.** Raft frame kind 3 on the existing peer stream (108-byte
-  payload), never a log entry and never the heartbeat context. A replica
-  applies it only for its own term, from its known leader, once it has applied
-  `I`; an update that arrives early waits in one latest-wins slot. Sends drop
-  under backpressure and are repaired by the next emission.
-- **Idle groups stay idle.** A barrier is issued only when the commit index
-  advanced since the last proven one (at most one per 200 ms) or a stale read
-  demanded one. An idle group issues nothing and its closed timestamp freezes.
+- **Closure is replicated state.** Each applied index publishes the group's
+  closed timestamp with its commit clock:
+  `closed = min(CommitClock, MinPrepareTS.Prev())`, where `MinPrepareTS` is
+  the smallest prepare timestamp of a target in the prepared state after a
+  yes vote, and `closed = CommitClock` when there is none. Every later entry
+  publishes above the commit clock, and a prepared target's rows publish at a
+  commit timestamp at or above its prepare timestamp, so every write the group
+  will ever publish at or below `closed` is already applied. Every replica
+  computes the same value at the same index; it never regresses, because a
+  prepare timestamp is the commit clock after its own entry. The machine keeps
+  the prepare timestamps of prepared targets in an ascending in-memory list
+  that a reopen rebuilds from the replicated transaction controls; nothing new
+  is stored per row or written to the log.
+- **Admission.** The serving replica admits a cut at or below the closure it
+  published at its applied index `I` and serves its applied state at `I` or
+  later. No leader contact, no frame and no per-process watermark is
+  involved: there is no closed-timestamp clock, emission or tracker.
+- **Idle groups.** A group with no writes keeps its commit clock, so its
+  closure stops moving. A stale read whose cut is past it falls back to the
+  leader with a stale-read demand; the leader then appends one *clock tick*,
+  an entry carrying only its stamp, and each replica closes at that stamp once
+  it applies the tick. Demands coalesce: a leader keeps at most one tick of
+  its term in flight. A group nobody reads stale appends nothing.
 - **Cut.** The gateway mints one cut per execution, now − `Profile.Staleness`
   (default 3 s; a session's `vibedb.read_staleness`), shared by every target
   of the statement; a fresher caller cut is kept.
-  Staleness below 700 ms (emit interval + maximum clock offset) is rejected.
+  Staleness below 700 ms is rejected: an active group's closure runs about one
+  replication round and apply behind its leader's clock
+  (`raftservice.ClosedTimestampApplyAllowance`, 200 ms), and that clock may run
+  up to the 500 ms maximum offset ahead of the gateway's.
 - **Fallback.** A replica that has not closed the cut, or lags, makes the
   gateway run that target as a linearizable follower read whose barrier also
-  requests one emission, so the next stale read of an idle group is served
-  locally. A not-closed error is never returned while a leader exists.
-- **Guarantee.** The replica serves its applied state once its closed
-  timestamp has reached the cut: at least as fresh as the cut, within
-  staleness plus the maximum clock offset. It is not a snapshot at the cut,
-  and a multi-group read takes an independent cut per group.
+  carries the stale-read demand, so the next stale read of an idle group is
+  served locally. A not-closed error is never returned while a leader exists.
+- **Guarantee.** The replica serves its applied state once its closure has
+  reached the cut: no write at or below the cut is missing, and the result is
+  at least as fresh as the cut, within staleness plus the maximum clock offset.
+  It is not a snapshot at the cut: it can include writes above the cut, and a
+  multi-group read takes an independent cut per group. A snapshot at the cut
+  needs the before-image window of the
+  [snapshot-read model](snapshot-history-checker.md).
+- **Clock skew.** The closure needs no clock assumption to be safe, but it
+  rides the commit clock, which absorbs leader stamps without a maximum-offset
+  refusal. A leader whose clock runs ahead raises the closure ahead of real
+  time, and replicas then admit cuts up to it; writes stamped by that leader
+  can sit above a cut minted before they were acknowledged. The freshness
+  bound therefore still assumes every clock stays within the maximum offset;
+  no replica refuses a closure for being ahead of its own clock.
 
-Under continuously overlapping writes the pending-write clamp can stop the
-closed timestamp from advancing; stale reads then all take the fallback.
+A prepared transaction holds its participants' closure below its prepare
+timestamp until it applies or aborts; stale reads whose cut is past that hold
+take the fallback meanwhile.
+
+`TestClosedTimestampIsHeldBelowEveryPreparedTarget` (`internal/replicatedstate`)
+holds the closure below two prepared targets across a tick, a decision and a
+reopen, and lifts it on apply-release and abort-release.
+`TestClosedTimestampReadsPassTheHistoryChecker` records reads of a
+participant's applied state at its closure, across a transaction committed at
+another participant's later prepare timestamp, and `internal/histcheck` finds
+them consistent; the same reads at the commit clock, which ignores the
+prepared hold, are reported `snapshot-inconsistent`. That schedule publishes
+nothing above a held closure; a replica that applied a later transaction while
+an earlier one stayed prepared serves rows above its closure, and those reads
+are not snapshots at it.
+`TestRF3ReplicatedClosedTimestampAcrossTickAndLeaderChange`
+(`internal/raftservice`) checks over real RF3 transport that replicas close
+identically at one index, an idle group closes a demanded cut after one tick,
+and a partitioned old leader closes nothing newer than its applied state.
 
 Each frontend counts how its `stale` and `follower` reads were served
 ([replica-read counters](../operations/observability.md#replica-read-serving)).
@@ -197,22 +233,23 @@ sequenceDiagram
 Every Raft entry a leader appends with a command carries that leader's HLC
 stamp, every group keeps a replicated commit clock, and a multi-group
 transaction run by the request ledger commits at one timestamp on every
-participant. Nothing reads at a timestamp yet: reads and closed timestamps are
-unchanged, and a multi-group read still takes one cut per group.
+participant. Each group closes timestamps from its commit clock (see
+[bounded-staleness follower reads](#bounded-staleness-follower-reads)). No read
+is a snapshot at a timestamp yet, and a multi-group read still takes one cut
+per group.
 
 - **Stamp:** before each append the leader's HLC absorbs the group's commit
   clock without any maximum-offset refusal, so a stamp exceeds the commit clock
   and every earlier stamp from that clock, even when the leader's wall clock is
   behind. Entries are stamped from a dedicated entry clock, not the process
-  HLC that closes timestamps and mints `ReadStale` cuts: absorbing a commit
-  clock that a skewed leader pushed an hour ahead would otherwise close
-  timestamps an hour past physical time, which followers refuse
-  (`TestClosedTimestampClockMustNotStampEntries`, `internal/raftservice`).
-  The two time bases stay separate until a clock-offset guard refuses such
-  commit clocks.
+  HLC that admits read cuts and mints `ReadStale` cuts: absorbing a commit
+  clock that a skewed leader pushed an hour ahead would otherwise mint cuts
+  an hour past physical time. The two time bases stay separate until a
+  clock-offset guard refuses such commit clocks.
 - **Carrier:** the stamp is a canonical varint prefix ahead of the sealed
   command bytes; command digests and identities are computed on the command
-  alone. Raft's empty leader entries and configuration entries carry no stamp.
+  alone. Raft's empty leader entries and configuration entries carry no stamp;
+  a clock tick is a stamp with no command.
   The stamp is a delta against the commit clock the entry applies on top of
   while the leader can prove that value (every entry of its term applied, every
   later append its own); otherwise it is absolute. A delta is 1 byte for the
@@ -229,12 +266,15 @@ unchanged, and a multi-group read still takes one cut per group.
   carries the clock after it, the cutover certificate carries the one at the
   cut, and child activation anchors the child's base there, so a key's
   timestamps keep increasing across a split.
-  `RuntimeStatus.CommitClock` exposes it.
+  `RuntimeStatus.CommitClock` exposes it, and `RuntimeStatus.ClosedTimestamp`
+  the closure published with it.
 
 `TestThreeRealHostsCommitClockAcrossLeaderChangeSkewTruncationAndRestart`
 (`internal/multiraft`) drives replicated old-term proposals that commit in a
-new leader's term, a truncated tail, replacement leaders an hour behind, and a
-restarted replica. `TestLeaderStampsDecodeExactlyToAssignedStamps` and
+new leader's term, a truncated tail, replacement leaders an hour behind, a
+restarted replica, and a final clock tick; at every step each replica's
+closed timestamp never regresses and every replica publishes the same commit
+clock and closure at the same index. `TestLeaderStampsDecodeExactlyToAssignedStamps` and
 `TestEntryStampRoundTripAndSize` (`internal/raftmodel`) prove exact decoding
 and the sizes above; `TestMachineCommitClockRuleForEveryEntryKind` and
 `TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries`
@@ -325,9 +365,9 @@ hour ahead still decodes to its assigned stamp.
 | Wall clock (UTC) | System clock | TLS cert validity, RPC deadlines, retry backoff |
 
 Raft commit order, elections, routing, and catalog fences do not derive from
-UTC. A closed timestamp is emitted only after a quorum barrier, but the
-freshness bound of a `ReadStale` read assumes clock offsets stay within the
-HLC maximum offset. CI runs
+UTC. A closed timestamp is a function of replicated state and needs no clock
+assumption to be safe, but the freshness bound of a `ReadStale` read assumes
+clock offsets stay within the HLC maximum offset. CI runs
 [`clock-fault-matrix.yml`](../../.github/workflows/clock-fault-matrix.yml) on
 Linux to qualify UTC steps (TLS fail-closed), logical pulses, leader isolation,
 and process `SIGSTOP`/resume.

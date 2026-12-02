@@ -29,9 +29,11 @@ compared below. Everything here describes the model, not production.
   as the documented current limitation.
 
 The model's *closed timestamp* is `min(CommitClock, MinPreparedTS.Prev())`,
-derived from replicated state. It is not the proof-gated kind-3 frame behind
-`ReadStale` ([reads and time](reads-and-time.md#bounded-staleness-follower-reads)),
-and not the interactive-transaction `ReadCut`.
+derived from replicated state. Production computes the same closure and admits
+`ReadStale` against it
+([reads and time](reads-and-time.md#bounded-staleness-follower-reads)), but
+serves current state, not a snapshot at `T`: the before-image window below is
+not built. It is not the interactive-transaction `ReadCut`.
 
 ## What the model guarantees
 
