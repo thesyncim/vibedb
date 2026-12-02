@@ -108,7 +108,7 @@ func TestVerifyDatabaseCopyCloseCopyVerifyReopen(t *testing.T) {
 	}
 	for _, want := range []string{
 		`member collection="plain"`, `member collection="tagged"`,
-		fmt.Sprintf(`documents=%d index_check="checked" row_terms=%d postings=%d findings=0 result=ok`, copyDocuments, copyDocuments, copyDocuments),
+		fmt.Sprintf(`documents=%d index_check="checked" row_terms=%d postings=%d findings=0 unlisted=0 result=ok`, copyDocuments, copyDocuments, copyDocuments),
 		"members=3 unknown=0 findings=0",
 	} {
 		if !strings.Contains(stdout, want) {

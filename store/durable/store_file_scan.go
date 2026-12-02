@@ -243,6 +243,16 @@ func (c *Collection) rangeRawCurrentAt(
 				return scratch, fmt.Errorf("current rooted scan: %w", err)
 			}
 			if ref == (storeio.PageRef{}) {
+				// The same count check as the overlay walk below: a row the
+				// graph holds but the root does not count, or the reverse,
+				// is corruption, not a short or long scan.
+				if drained := cursor.DrainedRows(); drained != view.documentCount {
+					return scratch, fmt.Errorf(
+						"%w: current scan visited %d rows, want %d",
+						storeio.ErrCommonPrimaryLeafCorrupt,
+						drained, view.documentCount,
+					)
+				}
 				return scratch, nil
 			}
 			// The cursor's reconstructed key can alias the returned splice

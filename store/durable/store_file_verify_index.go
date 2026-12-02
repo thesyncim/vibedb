@@ -24,7 +24,7 @@ import (
 // order-independent multiset digest: the element count and the 128-bit sum of a
 // process-keyed 128-bit hash of (term, tile, chunk, bit). Equal digests prove
 // equal multisets except with negligible probability. Only buckets whose
-// digests differ are revisited, and only up to verifyIndexDivergentBuckets per
+// digests differ are revisited, verifyIndexDivergentBuckets per pass over the
 // index, to name each offending posting.
 
 const (
@@ -32,10 +32,12 @@ const (
 	// missing, stale, unique duplicate) reported for one physical index. Further
 	// ones are counted in a single truncation finding.
 	verifyIndexPostingFindings = 32
-	// verifyIndexDivergentBuckets caps how many digest-divergent buckets of one
-	// index the naming pass loads (at most 256 rows each).
-	verifyIndexDivergentBuckets = 64
 )
+
+// verifyIndexDivergentBuckets caps how many digest-divergent buckets of one
+// index one naming pass loads (at most 256 rows each); more take more passes
+// over the index. A variable so a test can force several passes.
+var verifyIndexDivergentBuckets = 64
 
 type verifyIndexDigest struct {
 	n      uint64
@@ -578,11 +580,16 @@ func (x *verifyIndexCheck) finish(w *verifyWalker) {
 				divergent = append(divergent, bucket)
 			}
 		}
-		if len(divergent) != 0 {
-			slices.Sort(divergent)
-			x.nameDivergent(w, id, divergent)
+		slices.Sort(divergent)
+		// Name every divergent bucket, a bounded batch per pass over the
+		// index, so the per-posting count is exact however many diverge.
+		for len(divergent) != 0 {
+			batch := divergent[:min(len(divergent), verifyIndexDivergentBuckets)]
+			divergent = divergent[len(batch):]
+			x.nameDivergent(w, id, batch)
 		}
 		if state.truncated != 0 {
+			w.report.UnlistedFindings += state.truncated
 			w.fail("index-findings-truncated", 0, 0,
 				"index %s: %d further per-posting findings not listed (cap %d per index)",
 				state.name, state.truncated, verifyIndexPostingFindings)
@@ -594,13 +601,6 @@ func (x *verifyIndexCheck) nameDivergent(
 	w *verifyWalker, id int, divergent []storeio.BucketID,
 ) {
 	state := &x.state[id]
-	if len(divergent) > verifyIndexDivergentBuckets {
-		w.fail("index-buckets-divergent", 0, 0,
-			"index %s: %d primary buckets disagree with their postings; naming postings for the first %d (first unnamed bucket %d)",
-			state.name, len(divergent), verifyIndexDivergentBuckets,
-			divergent[verifyIndexDivergentBuckets])
-		divergent = divergent[:verifyIndexDivergentBuckets]
-	}
 	pass := &verifyIndexNamingPass{
 		selected: make(map[storeio.BucketID]struct{}, len(divergent)),
 		expected: make(map[uint64]*verifyIndexExpectedRow),

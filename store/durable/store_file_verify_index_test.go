@@ -253,7 +253,10 @@ func TestVerifyIndexPostingDeadSlot(t *testing.T) {
 }
 
 // TestVerifyIndexPostingFindingsCapped destroys the index (every row a
-// different term) and expects a bounded report.
+// different term) and expects a bounded report whose listed and unlisted
+// per-posting findings add up to the exact damage: each row's posting is
+// stale and each row's own term is missing. One bucket per naming pass
+// proves the total does not depend on how many buckets one pass names.
 func TestVerifyIndexPostingFindingsCapped(t *testing.T) {
 	file := createVerifyIndexFile(t, func(row int) string {
 		return verifyIndexDoc(row, verifyIndexTag(row))
@@ -267,12 +270,23 @@ func TestVerifyIndexPostingFindingsCapped(t *testing.T) {
 		}
 		return perturbed, placements
 	}, false)
-	report := runVerify(t, file)
-	if len(report.Findings) > verifyIndexPostingFindings+2 {
-		t.Fatalf("unbounded report: %d findings", len(report.Findings))
-	}
-	if len(verifyIndexFindings(report, "index-findings-truncated")) != 1 {
-		t.Fatalf("no truncation finding: %+v", report.Findings)
+	defer func(buckets int) { verifyIndexDivergentBuckets = buckets }(verifyIndexDivergentBuckets)
+	for _, buckets := range []int{verifyIndexDivergentBuckets, 1} {
+		verifyIndexDivergentBuckets = buckets
+		report := runVerify(t, file)
+		if len(report.Findings) > verifyIndexPostingFindings+1 {
+			t.Fatalf("buckets per pass %d: unbounded report: %d findings", buckets, len(report.Findings))
+		}
+		if len(verifyIndexFindings(report, "index-findings-truncated")) != 1 {
+			t.Fatalf("buckets per pass %d: no truncation finding: %+v", buckets, report.Findings)
+		}
+		stale := len(verifyIndexFindings(report, "index-posting-stale"))
+		missing := len(verifyIndexFindings(report, "index-posting-missing"))
+		if stale+missing != verifyIndexPostingFindings ||
+			stale+missing+report.UnlistedFindings != 2*verifyIndexRows {
+			t.Fatalf("buckets per pass %d: listed stale=%d missing=%d unlisted=%d, want %d in all",
+				buckets, stale, missing, report.UnlistedFindings, 2*verifyIndexRows)
+		}
 	}
 }
 
