@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -81,6 +82,54 @@ func TestDurableSQLRF3RequestAbandonedAfterBeginIsTakenOverWithinInitialTerm(t *
 	// the row reads below find one leader per group.
 	fixture.cluster.network.heal(abandoned.hiddenMember)
 	for group, identifier := range []string{"abandoned-a", "abandoned-b"} {
+		if intent, found := fixture.pointIntent(t, ctx, group, identifier); intent || !found {
+			t.Fatalf("group %d row %q intent=%v found=%v", group, identifier, intent, found)
+		}
+	}
+}
+
+// The ledger-home group's commit clock runs three seconds ahead of the
+// gateway's, so the initial lease the Create installs has two seconds left on
+// the replicated clock as soon as it applies. The write renews that lease, at
+// revision 1, to the full term at the same epoch and commits without a
+// takeover.
+func TestDurableSQLRF3InitialLeaseFirstRenewalReachesFullTerm(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	fixture := newIntentConflictRF3(t, ctx)
+	ahead := func() int64 { return time.Now().UnixNano() + int64(3*time.Second) }
+	for member := range fixture.cluster.groups[multiGroupRF3LedgerGroup].runtimes {
+		fixture.cluster.groups[multiGroupRF3LedgerGroup].runtimes[member].BindEntryClock(hlc.NewClock(ahead, 0))
+	}
+	key := fixture.requestKey(0xf3, 1)
+	fixture.openLane(t, ctx, key)
+	client := fixture.gateway.client
+	client.countedPinOperations()
+	client.mu.Lock()
+	client.pinCommands = nil
+	client.mu.Unlock()
+	result, err := fixture.insertBoth(t, ctx, key, "renewed-a", "renewed-b")
+	if err != nil || result.Result == nil || result.Result.RowsAffected != 2 || result.TerminalRevision == 0 {
+		client.logRecentSettlements(t)
+		t.Fatalf("write with a short-lived initial lease=%+v err=%v", result, err)
+	}
+	pins := client.countedPinOperations()
+	client.mu.Lock()
+	commands := append([]executionpin.Command(nil), client.pinCommands...)
+	client.mu.Unlock()
+	if pins[executionpin.OperationAcquire] != 0 || pins[executionpin.OperationRecover] != 0 ||
+		pins[executionpin.OperationRenew] == 0 || len(commands) == 0 {
+		t.Fatalf("pin-session operations %v, want renewals of the Create's lease only", pins)
+	}
+	first := commands[0]
+	term := first.NextLeaseExpiry - first.ExpectedLeaseExpiry
+	if first.Operation != executionpin.OperationRenew || first.ExpectedLeaseRevision != 1 ||
+		first.ExpectedControllerEpoch != 1 || first.NextControllerEpoch != 1 ||
+		term < uint64(gateway.DurableRequestExecutionPinTerm-gateway.DurableRequestExecutionPinInitialTerm) {
+		t.Fatalf("first pin command %+v (extends by %v), want a renewal of the initial lease to the full term",
+			first, time.Duration(term))
+	}
+	for group, identifier := range []string{"renewed-a", "renewed-b"} {
 		if intent, found := fixture.pointIntent(t, ctx, group, identifier); intent || !found {
 			t.Fatalf("group %d row %q intent=%v found=%v", group, identifier, intent, found)
 		}

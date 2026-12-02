@@ -19,10 +19,6 @@ const durableRequestPinRenewWorkers = 16
 // the replicated clock decides whether the lease is still live.
 const durableRequestPinRenewRetry = 50 * time.Millisecond
 
-// durableRequestPinRenewTimeout bounds one renewal round, so a stuck round
-// cannot outlive the half term it is racing.
-const durableRequestPinRenewTimeout = DurableRequestExecutionPinTerm / 2
-
 // durableRequestPinRenewer renews the execution-pin leases of the requests
 // this gateway is driving, independent of which wave each request has in
 // flight. It is one per gateway authority. Its state is one entry per held
@@ -247,7 +243,11 @@ func (renewer *durableRequestPinRenewer) renewOne(hold *DurableRequestPinHold) {
 	var lease executionpin.LeaseCertificate
 	var err error
 	if !released {
-		ctx, cancel := context.WithTimeout(context.Background(), durableRequestPinRenewTimeout)
+		// One round is bounded by the renewal threshold of the lease it
+		// renews, so a stuck round cannot outlive the remainder it is racing:
+		// 2.5 s for the initial lease, 10 s for a renewed one.
+		timeout := time.Duration(durableRequestPinRenewThreshold(execution.ExecutionPinLease))
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		lease, err = renewer.renew(ctx, execution)
 		cancel()
 	}
