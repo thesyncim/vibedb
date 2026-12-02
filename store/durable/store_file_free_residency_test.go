@@ -163,6 +163,24 @@ func openWithResidency(t *testing.T, path string, fixture retireFixture, budget 
 	return file, fs
 }
 
+// evictFreeSegments makes clean resident segments nonresident, the way a
+// full allocator arena evicts them, on a store whose free set fits in memory
+// whole (a lane with a recovery journal, whose open replays every segment, or
+// a larger retired-extent table), so the residency paths run there too.
+func evictFreeSegments(t *testing.T, fs *Collection) {
+	t.Helper()
+	if !fs.freeLoaded || fs.freeNonResident > 0 {
+		return
+	}
+	fs.writer.Lock()
+	defer fs.writer.Unlock()
+	fs.freeResidentBudget = 1
+	err := fs.makeReusableRoom(cap(fs.reusable)-len(fs.reusable)+1, nil)
+	if err != nil && !errors.Is(err, storeio.ErrRetiredExtentCapacity) {
+		t.Fatalf("evict free segments: %v", err)
+	}
+}
+
 // TestFreeLogNonResidentSegmentHoldsNothingInMemory reopens a fragmented
 // store and writes. A fold that read nonresident segments back used to
 // publish every segment it rebuilt as nonresident while the allocator still
@@ -328,6 +346,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 				if err := fs.Flush(); err != nil {
 					return err
 				}
+				evictFreeSegments(t, fs)
 				*nonResident = max(*nonResident, fs.freeNonResident)
 			}
 		}
@@ -340,6 +359,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 		defer func() { storeCommitterFactory = prev }()
 		path := writeStoreImage(t, image)
 		_, fs := openWithResidency(t, path, fixture, 1)
+		evictFreeSegments(t, fs)
 		nonResident := 0
 		err := workload(fs, &nonResident)
 		crashed := captureStoreImage(t, path)
