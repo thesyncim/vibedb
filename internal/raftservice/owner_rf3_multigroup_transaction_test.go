@@ -54,11 +54,14 @@ type rf3MemberOwners struct {
 	*raftservice.ExecutionOwners
 }
 
-// Submit proposes a copy of command; the caller keeps its bytes.
+// Submit proposes an exact-capacity copy of command, as SubmitOwned
+// requires; the caller keeps its bytes.
 func (owners *rf3MemberOwners) Submit(
 	ctx context.Context, fence raftservice.ServingFence, command []byte,
 ) (Result, error) {
-	return owners.SubmitOwned(ctx, fence, bytes.Clone(command))
+	owned := make([]byte, len(command))
+	copy(owned, command)
+	return owners.SubmitOwned(ctx, fence, owned)
 }
 
 // multiGroupRF3ExecutionLanes is the production default lane count
