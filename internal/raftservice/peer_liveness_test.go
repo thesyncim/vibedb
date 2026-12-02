@@ -67,38 +67,42 @@ func TestPeerLivenessLapseBoundary(t *testing.T) {
 	local, a, b, never := livenessNode(1), livenessNode(2), livenessNode(3), livenessNode(4)
 	sink := &recordingNodeWakeSink{}
 	liveness := newPeerLiveness(local, tick, []rafttransport.NodeID{a, b, never}, []nodeWakeSink{sink})
-	t0 := time.Now()
-	liveness.observe(a, 7, t0)
-	liveness.observe(b, 9, t0)
-
+	// Frames are stamped with the latest pulse's coarse time, so the
+	// boundary is exact at pulse granularity.
+	t0 := liveness.epoch.Add(time.Second)
 	liveness.check(t0)
-	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{never, nodeWakeLed}) {
-		t.Fatalf("first check events = %+v, want only the never-heard peer lapsed", events)
+	if events := sink.take(); len(events) != 3 {
+		t.Fatalf("first check events = %+v, want every never-heard peer lapsed", events)
 	}
+	liveness.observe(a, 7)
+	liveness.observe(b, 9)
+	liveness.observe(never, 5)
 
-	// A ping from a arrives just inside the bound; b stays silent.
-	liveness.observe(a, 7, t0.Add(lapse-time.Nanosecond))
-	liveness.observe(never, 5, t0.Add(lapse))
+	// A ping from a arrives after a pulse half a bound later; b stays silent.
+	liveness.check(t0.Add(lapse / 2))
+	liveness.observe(a, 7)
+	liveness.observe(never, 5)
 	liveness.check(t0.Add(lapse))
 	if events := sink.take(); len(events) != 0 {
-		t.Fatalf("check at exactly one lapse bound woke %+v, want nothing", events)
+		t.Fatalf("check at exactly one bound after b's last frame = %+v, want nothing", events)
 	}
 	liveness.check(t0.Add(lapse + time.Nanosecond))
 	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{b, nodeWakeLed}) {
-		t.Fatalf("check just past the bound = %+v, want exactly b's led groups", events)
+		t.Fatalf("check just past b's bound = %+v, want exactly b's led groups", events)
 	}
 	// A lapse is level-triggered: it is reported on every check while the
 	// peer stays silent.
-	liveness.check(t0.Add(2 * lapse))
-	if events := sink.take(); len(events) != 2 || !containsWake(events, recordedNodeWake{a, nodeWakeLed}) ||
-		!containsWake(events, recordedNodeWake{b, nodeWakeLed}) {
-		t.Fatalf("later check = %+v, want b again and a, now silent past its bound", events)
+	liveness.check(t0.Add(lapse + lapse/2 + time.Nanosecond))
+	if events := sink.take(); len(events) != 3 || !containsWake(events, recordedNodeWake{a, nodeWakeLed}) ||
+		!containsWake(events, recordedNodeWake{b, nodeWakeLed}) ||
+		!containsWake(events, recordedNodeWake{never, nodeWakeLed}) {
+		t.Fatalf("later check = %+v, want b again and a and never, now silent past their bounds", events)
 	}
-	// Hearing from a and b again clears their lapses.
-	liveness.observe(a, 7, t0.Add(3*lapse))
-	liveness.observe(b, 9, t0.Add(3*lapse))
-	liveness.observe(never, 5, t0.Add(3*lapse))
-	liveness.check(t0.Add(4 * lapse))
+	// Hearing from every peer clears their lapses.
+	liveness.observe(a, 7)
+	liveness.observe(b, 9)
+	liveness.observe(never, 5)
+	liveness.check(t0.Add(2*lapse + lapse/2))
 	if events := sink.take(); len(events) != 0 {
 		t.Fatalf("check after hearing every peer = %+v, want nothing", events)
 	}
@@ -117,14 +121,13 @@ func TestPeerLivenessRestartAndDisconnect(t *testing.T) {
 	local, a := livenessNode(1), livenessNode(2)
 	sink := &recordingNodeWakeSink{}
 	liveness := newPeerLiveness(local, 20*time.Millisecond, nil, []nodeWakeSink{sink})
-	now := time.Now()
-	liveness.observe(a, 0, now)
-	liveness.observe(a, 11, now)
-	liveness.observe(a, 11, now)
+	liveness.observe(a, 0)
+	liveness.observe(a, 11)
+	liveness.observe(a, 11)
 	if events := sink.take(); len(events) != 0 {
 		t.Fatalf("first boot incarnation woke %+v, want nothing", events)
 	}
-	liveness.observe(a, 12, now)
+	liveness.observe(a, 12)
 	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{a, nodeWakeMember}) {
 		t.Fatalf("changed boot incarnation = %+v, want a member-scoped wake of a", events)
 	}
@@ -132,7 +135,7 @@ func TestPeerLivenessRestartAndDisconnect(t *testing.T) {
 	if events := sink.take(); len(events) != 1 || events[0] != (recordedNodeWake{a, nodeWakeLed}) {
 		t.Fatalf("disconnect = %+v, want a led-scoped wake of a", events)
 	}
-	liveness.observe(local, 99, now)
+	liveness.observe(local, 99)
 	liveness.disconnect(local)
 	if events := sink.take(); len(events) != 0 {
 		t.Fatalf("local node events = %+v, want none", events)

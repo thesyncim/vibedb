@@ -139,7 +139,9 @@ type OutboundMessage struct {
 	Message         *pb.Message
 	Authority       *raftauthority.Message
 	ClosedTimestamp ClosedTimestampMessage
-	Quiescence      QuiescenceMarker
+	// Quiescence is nil unless a marker rides beside the heartbeat; it is a
+	// pointer so the common unmarked message carries one word, not the tuple.
+	Quiescence *QuiescenceMarker
 }
 
 // QuiescenceMarker is the exact tuple an idle group agrees to quiesce under.

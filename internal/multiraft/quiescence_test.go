@@ -304,49 +304,6 @@ func TestHostIdleQuiescenceBlockedByUnsafeConditions(t *testing.T) {
 	}
 }
 
-func TestHostIdleQuiescenceDisabledOptionAndDynamicToggle(t *testing.T) {
-	limits := testHostLimits()
-	limits.IdleQuiescenceTicks = IdleQuiescenceDisabled
-	host, err := NewHost(limits)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer host.Close()
-
-	rt := newCaughtUpFakeLeader(77, 5)
-	if err := host.addRuntime(rt); err != nil {
-		t.Fatal(err)
-	}
-	drainHostRunOne(t, host)
-
-	for range DefaultIdleQuiescenceTicks + 10 {
-		ticked, skipped, err := host.RequestTickActive()
-		if err != nil || ticked != 1 || skipped != 0 {
-			t.Fatalf("disabled quiescence: ticked=%d skipped=%d err=%v", ticked, skipped, err)
-		}
-		drainHostRunOne(t, host)
-	}
-	if q, _ := host.IsIdleQuiescent(rt.identity.Group); q {
-		t.Fatal("group quiesced while IdleQuiescenceDisabled was configured")
-	}
-
-	// Enable dynamically -> enters quiescence -> disable dynamically -> immediately wakes.
-	host.SetIdleQuiescenceTicks(3)
-	for range 3 {
-		if _, _, err := host.RequestTickActive(); err != nil {
-			t.Fatal(err)
-		}
-		drainHostRunOne(t, host)
-	}
-	if q, _ := host.IsIdleQuiescent(rt.identity.Group); !q {
-		t.Fatal("group did not enter quiescence after dynamic enable")
-	}
-	host.SetIdleQuiescenceTicks(IdleQuiescenceDisabled)
-	if q, _ := host.IsIdleQuiescent(rt.identity.Group); q || !host.HasActiveGroups() {
-		t.Fatal("disabling quiescence dynamically did not immediately wake quiescent group")
-	}
-}
-
 type realQuiescenceHarness struct {
 	t           *testing.T
 	hosts       []*Host
@@ -1098,8 +1055,8 @@ func benchmarkHostTickFanout(b *testing.B, groupCount int, quiescenceTicks int) 
 			break
 		}
 	}
-	// Warm up past quiescence threshold when enabled.
-	if quiescenceTicks > 0 {
+	// Warm up past quiescence threshold unless every group stays active.
+	if quiescenceTicks < activeGroupsThreshold {
 		for range quiescenceTicks + 1 {
 			if _, _, err := host.RequestTickActive(); err != nil {
 				b.Fatal(err)
@@ -1122,16 +1079,8 @@ func benchmarkHostTickFanout(b *testing.B, groupCount int, quiescenceTicks int) 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if quiescenceTicks > 0 {
-			if _, _, err := host.RequestTickActive(); err != nil {
-				b.Fatal(err)
-			}
-		} else {
-			for _, key := range keys {
-				if err := host.RequestTick(key); err != nil {
-					b.Fatal(err)
-				}
-			}
+		if _, _, err := host.RequestTickActive(); err != nil {
+			b.Fatal(err)
 		}
 		for {
 			_, done, err := host.RunOne()
@@ -1145,9 +1094,13 @@ func benchmarkHostTickFanout(b *testing.B, groupCount int, quiescenceTicks int) 
 	}
 }
 
+// activeGroupsThreshold is an idle threshold no benchmark reaches, so every
+// group stays active and ticks: the cost of the ordinary, non-idle path.
+const activeGroupsThreshold = 1 << 30
+
 func BenchmarkHostTickFanout256IdleGroups(b *testing.B) {
-	b.Run("QuiescenceDisabled", func(b *testing.B) {
-		benchmarkHostTickFanout(b, 256, IdleQuiescenceDisabled)
+	b.Run("ActiveGroups", func(b *testing.B) {
+		benchmarkHostTickFanout(b, 256, activeGroupsThreshold)
 	})
 	b.Run("QuiescenceEnabled", func(b *testing.B) {
 		benchmarkHostTickFanout(b, 256, 4)
@@ -1155,8 +1108,8 @@ func BenchmarkHostTickFanout256IdleGroups(b *testing.B) {
 }
 
 func BenchmarkHostTickFanout1024IdleGroups(b *testing.B) {
-	b.Run("QuiescenceDisabled", func(b *testing.B) {
-		benchmarkHostTickFanout(b, 1024, IdleQuiescenceDisabled)
+	b.Run("ActiveGroups", func(b *testing.B) {
+		benchmarkHostTickFanout(b, 1024, activeGroupsThreshold)
 	})
 	b.Run("QuiescenceEnabled", func(b *testing.B) {
 		benchmarkHostTickFanout(b, 1024, 4)
@@ -1204,7 +1157,7 @@ func BenchmarkExecutionLanesTickFanout1024IdleGroups(b *testing.B) {
 				}
 			}
 		}
-		if quiescenceTicks > 0 {
+		if quiescenceTicks < activeGroupsThreshold {
 			for range quiescenceTicks + 1 {
 				for _, view := range views {
 					if _, _, err := view.RequestTickActive(); err != nil {
@@ -1229,47 +1182,28 @@ func BenchmarkExecutionLanesTickFanout1024IdleGroups(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if quiescenceTicks > 0 {
-				for _, view := range views {
-					if !view.HasActiveGroups() {
-						continue
-					}
-					if _, _, err := view.RequestTickActive(); err != nil {
+			for _, view := range views {
+				if !view.HasActiveGroups() {
+					continue
+				}
+				if _, _, err := view.RequestTickActive(); err != nil {
+					b.Fatal(err)
+				}
+				for {
+					_, done, err := view.RunOne()
+					if err != nil {
 						b.Fatal(err)
 					}
-					for {
-						_, done, err := view.RunOne()
-						if err != nil {
-							b.Fatal(err)
-						}
-						if !done {
-							break
-						}
-					}
-				}
-			} else {
-				for _, key := range keys {
-					if err := lanes.RequestTick(key); err != nil {
-						b.Fatal(err)
-					}
-				}
-				for _, view := range views {
-					for {
-						_, done, err := view.RunOne()
-						if err != nil {
-							b.Fatal(err)
-						}
-						if !done {
-							break
-						}
+					if !done {
+						break
 					}
 				}
 			}
 		}
 	}
 
-	b.Run("QuiescenceDisabled", func(b *testing.B) {
-		runBench(b, IdleQuiescenceDisabled)
+	b.Run("ActiveGroups", func(b *testing.B) {
+		runBench(b, activeGroupsThreshold)
 	})
 	b.Run("QuiescenceEnabled", func(b *testing.B) {
 		runBench(b, 4)

@@ -89,7 +89,7 @@ func (h *realQuiescenceHarness) agreedMarker(index int) raftmember.QuiescenceMar
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	return group.quiesced
+	return group.agreement.agreed
 }
 
 func (h *realQuiescenceHarness) requireLed(term, leader uint64) {
@@ -145,7 +145,7 @@ func TestThreeRealHostsAsymmetricPartitionCannotKeepStaleQuiescence(t *testing.T
 	// Lost echoes: follower 2 agrees, but every response carrying its echo
 	// is dropped on the way back.
 	h.drop = func(from, to int, outbound raftmember.OutboundMessage) bool {
-		return from == 2 && to == 0 && outbound.Quiescence.Present()
+		return from == 2 && to == 0 && outbound.Quiescence != nil
 	}
 	for tick := range 10 * raftmodel.ElectionTick {
 		h.tickAll()
@@ -227,13 +227,13 @@ func TestThreeRealHostsReagreementNeedsFreshEchoUnderCurrentIncarnation(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	for tick := 0; !leader.quiesceOffer.Present(); tick++ {
+	for tick := 0; !leader.agreement.offer.Present(); tick++ {
 		if tick > 4*DefaultIdleQuiescenceTicks {
 			t.Fatal("woken leader never offered a new marker")
 		}
 		h.tickAll()
 	}
-	if leader.quiesceOffer.Incarnation == old.Incarnation {
+	if leader.agreement.offer.Incarnation == old.Incarnation {
 		t.Fatal("new offer still carries the pre-restart incarnation")
 	}
 	term := status.Term
@@ -241,10 +241,10 @@ func TestThreeRealHostsReagreementNeedsFreshEchoUnderCurrentIncarnation(t *testi
 		Type: pb.MsgHeartbeatResp.Enum(), From: hostUint64Ptr(h.voters[1]),
 		To: hostUint64Ptr(h.voters[0]), Term: &term,
 	}
-	if err := h.hosts[0].AdoptMarkedMessage(h.group, staleEcho, old); err != nil {
+	if err := h.hosts[0].AdoptMarkedMessage(h.group, staleEcho, &old); err != nil {
 		t.Fatal(err)
 	}
-	for _, voter := range leader.quiesceAcked {
+	for _, voter := range leader.agreement.acked {
 		if voter == h.voters[1] {
 			t.Fatal("leader counted an echo carrying the pre-restart incarnation")
 		}

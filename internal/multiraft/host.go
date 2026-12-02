@@ -153,8 +153,8 @@ type Limits struct {
 	MaxPendingTicks int
 	// IdleQuiescenceTicks controls how many consecutive idle logical ticks a
 	// fully caught-up group must observe before entering idle quiescence and
-	// skipping periodic tick fanout. Zero selects DefaultIdleQuiescenceTicks;
-	// negative values (IdleQuiescenceDisabled) disable idle quiescence.
+	// skipping periodic tick fanout. Zero or negative selects
+	// DefaultIdleQuiescenceTicks; quiescence cannot be disabled.
 	IdleQuiescenceTicks int
 	// BootIncarnation is this process's boot incarnation, bound into every
 	// quiescence marker this Host offers. Every Host of one node must share
@@ -350,7 +350,6 @@ type queuedMessage struct {
 	message         *pb.Message
 	authority       *raftauthority.Message
 	authoritySource uint64
-	quiescence      raftmember.QuiescenceMarker
 	size            int64
 }
 
@@ -512,12 +511,22 @@ type groupState struct {
 	idleReadIndexPending   int
 	idleReadIndexTerm      uint64
 	idleReadIndexLeader    uint64
-	// quiesceOffer is the marker a leader currently offers beside its
-	// heartbeats, and quiesceAcked the voters that echoed exactly that marker.
-	quiesceOffer raftmember.QuiescenceMarker
-	quiesceAcked []uint64
-	// quiesced is the marker the group agreed to while idleQuiescent.
-	quiesced raftmember.QuiescenceMarker
+	// agreement is the group's quiescence agreement state. It lives behind
+	// one pointer, allocated with the group, so the ordinary tick and message
+	// paths do not carry it in groupState's footprint.
+	agreement *quiescenceAgreement
+}
+
+// quiescenceAgreement is one group's agreement state. offer is the marker a
+// leader currently offers beside its heartbeats and acked the voters that
+// echoed exactly that marker; agreed is the marker the group quiesced under;
+// offered is the latest marker a follower received beside a heartbeat, in
+// queue order: an unmarked heartbeat queued after it clears it.
+type quiescenceAgreement struct {
+	offer   raftmember.QuiescenceMarker
+	acked   []uint64
+	agreed  raftmember.QuiescenceMarker
+	offered raftmember.QuiescenceMarker
 }
 
 type outboundItem struct {
@@ -579,9 +588,13 @@ type Host struct {
 	runnable     []*groupState
 	runnableHead int
 
-	quiescenceTicks  int
-	quiescentGroups  int
-	incarnation      uint64
+	quiescenceTicks int
+	quiescentGroups int
+	incarnation     uint64
+	// quiesceEntries counts every entry into quiescence. It only grows, so a
+	// caller that woke every group a node event selects can skip repeating
+	// that scan until it changes.
+	quiesceEntries   atomic.Uint64
 	activeGroupCount atomic.Int32
 
 	queueItems  int
@@ -761,7 +774,7 @@ func (host *Host) addRuntime(runtime memberRuntime) error {
 				host.groups[key] = &groupState{
 					key: key, memberID: identity.MemberID, sourceOwner: owner,
 					sourceToken: sourceToken, sourceClaimed: true, retiring: true,
-					activeIdx: -1,
+					activeIdx: -1, agreement: &quiescenceAgreement{},
 				}
 				host.order = append(host.order, host.groups[key])
 			}
@@ -773,6 +786,7 @@ func (host *Host) addRuntime(runtime memberRuntime) error {
 		sourceOwner: owner, sourceToken: sourceToken,
 		sourceClaimed: host.serving.ClaimSource != nil,
 		activeIdx:     -1,
+		agreement:     &quiescenceAgreement{},
 	}
 	if provider, ok := runtime.(commitMetricsRuntime); ok {
 		group.commitMetrics = provider.CommitMetrics()
@@ -969,7 +983,7 @@ func (host *Host) EnqueueMessage(key raftmember.GroupKey, message *pb.Message) e
 // Host ingress owner. The caller must not retain or mutate message after a
 // successful call.
 func (host *Host) AdoptMessage(key raftmember.GroupKey, message *pb.Message) error {
-	return host.AdoptMarkedMessage(key, message, raftmember.QuiescenceMarker{})
+	return host.AdoptMarkedMessage(key, message, nil)
 }
 
 // AdoptMarkedMessage is AdoptMessage for a message the transport delivered
@@ -978,7 +992,7 @@ func (host *Host) AdoptMessage(key raftmember.GroupKey, message *pb.Message) err
 func (host *Host) AdoptMarkedMessage(
 	key raftmember.GroupKey,
 	message *pb.Message,
-	marker raftmember.QuiescenceMarker,
+	quiescence *raftmember.QuiescenceMarker,
 ) error {
 	group, err := host.lookup(key)
 	if err != nil {
@@ -988,7 +1002,11 @@ func (host *Host) AdoptMarkedMessage(
 	if err != nil {
 		return err
 	}
-	if marker.Present() && (!marker.Valid() || !raftmember.CarriesQuiescence(message)) {
+	var marker raftmember.QuiescenceMarker
+	if quiescence != nil {
+		marker = *quiescence
+	}
+	if quiescence != nil && (!marker.Valid() || !raftmember.CarriesQuiescence(message)) {
 		return errors.New("multiraft: quiescence marker on a message that cannot carry one")
 	}
 	if err := host.admitInput(group, int64(size)); err != nil {
@@ -1015,7 +1033,11 @@ func (host *Host) enqueueOwnedMessage(
 	if !host.quiescenceKeepalive(group, message, marker) {
 		host.recordActivity(group)
 	}
-	group.messages.push(queuedMessage{message: message, quiescence: marker, size: int64(size)})
+	if message.GetType() == pb.MsgHeartbeat {
+		// Queue order: the marker belongs to the latest heartbeat queued.
+		group.agreement.offered = marker
+	}
+	group.messages.push(queuedMessage{message: message, size: int64(size)})
 	host.chargeInput(group, int64(size))
 	host.wake(group)
 }
@@ -2436,11 +2458,10 @@ func (host *Host) runInputBounded(
 			}
 			var stepErr error
 			markedFrom := uint64(0)
-			if item.quiescence.Present() {
-				markedFrom = item.message.GetFrom()
-				if item.message.GetType() != pb.MsgHeartbeat {
-					markedFrom = 0
-				}
+			var marker raftmember.QuiescenceMarker
+			if item.message != nil && item.message.GetType() == pb.MsgHeartbeat &&
+				group.agreement.offered.Present() {
+				marker, markedFrom = group.agreement.offered, item.message.GetFrom()
 			}
 			if ownedStepper, ok := group.runtime.(interface{ StepOwnedMessage(*pb.Message) error }); ok {
 				stepErr = ownedStepper.StepOwnedMessage(item.message)
@@ -2454,7 +2475,7 @@ func (host *Host) runInputBounded(
 				stepErr = nil
 			}
 			if stepErr == nil && markedFrom != 0 {
-				host.agreeQuiescence(group, item.quiescence, markedFrom)
+				host.agreeQuiescence(group, marker, markedFrom)
 			}
 			return progress, true, stepErr
 		case inputProposal:
@@ -2670,7 +2691,7 @@ func (host *Host) enqueueOutbound(group *groupState, outbound raftmember.Outboun
 		outbound.To == 0 || outbound.To == group.memberID ||
 		(outbound.Message == nil && outbound.Authority == nil) ||
 		(outbound.Message != nil && outbound.Authority != nil) ||
-		outbound.ClosedTimestamp.Present() || outbound.Quiescence.Present() {
+		outbound.ClosedTimestamp.Present() || outbound.Quiescence != nil {
 		// Closed timestamps are emitted by the serving owner after its own
 		// quorum barrier, never by a Runtime Ready. Quiescence markers are
 		// stamped below by the Host, which owns the agreement.

@@ -974,6 +974,9 @@ type Owner struct {
 	// signal.
 	nodeWakes       nodeWakeSet
 	nodeWakePending atomic.Bool
+	// scannedLed is owner-goroutine state: the Host's quiescence entry count
+	// at the last scan for each lapsed node.
+	scannedLed map[rafttransport.NodeID]uint64
 
 	mu                   sync.Mutex
 	publishMu            sync.RWMutex
@@ -1112,13 +1115,19 @@ type wakeAllHost interface {
 // markedMessageHost adopts an ordinary message with the quiescence marker the
 // transport delivered beside it.
 type markedMessageHost interface {
-	AdoptMarkedMessage(raftmember.GroupKey, *pb.Message, raftmember.QuiescenceMarker) error
+	AdoptMarkedMessage(raftmember.GroupKey, *pb.Message, *raftmember.QuiescenceMarker) error
 }
 
 // quiescentWakeHost wakes the quiesced groups a node-scoped liveness event
 // selects.
 type quiescentWakeHost interface {
 	WakeQuiescentGroups(multiraft.QuiescentMatch) int
+}
+
+// quiescenceEntriesHost reports entries into quiescence, so a repeated
+// level-triggered node wake can skip a scan that cannot select anything new.
+type quiescenceEntriesHost interface {
+	QuiescenceEntries() uint64
 }
 
 type MembershipAuthority interface {
@@ -2608,7 +2617,7 @@ func (owner *Owner) handle(request ownerRequest) error {
 			// peer heartbeats keep quiescence permanently busy.
 			reply.err = nil
 		} else if request.inbound.Message != nil {
-			if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence.Present() {
+			if marked, ok := owner.host.(markedMessageHost); ok && request.inbound.Quiescence != nil {
 				reply.err = marked.AdoptMarkedMessage(request.group, request.inbound.Message, request.inbound.Quiescence)
 			} else {
 				reply.err = owner.host.AdoptMessage(request.group, request.inbound.Message)
@@ -5557,13 +5566,37 @@ func (owner *Owner) notifyNodeWake(node rafttransport.NodeID, kind nodeWakeKind)
 
 // applyNodeWakes runs on the owner goroutine and wakes the quiesced groups
 // the pending node events select.
+//
+// A lapse is reported on every pulse while the peer stays silent. After one
+// scan woke every group that peer leads, no group it leads can be quiesced
+// again without a new entry into quiescence, so the repeat is skipped until
+// the Host's entry count moves: no per-pulse scan of every group.
 func (owner *Owner) applyNodeWakes() {
 	led, member, resolver := owner.nodeWakes.take()
+	entries, counted := uint64(0), false
+	if counter, ok := owner.host.(quiescenceEntriesHost); ok {
+		entries, counted = counter.QuiescenceEntries(), true
+	}
+	if counted {
+		for node := range led {
+			if scanned, ok := owner.scannedLed[node]; ok && scanned == entries {
+				delete(led, node)
+			}
+		}
+	}
 	if len(led) != 0 || len(member) != 0 {
 		if host, ok := owner.host.(quiescentWakeHost); ok {
 			host.WakeQuiescentGroups(nodeWakeMatch(resolver, led, member))
 		} else if all, ok := owner.host.(wakeAllHost); ok {
 			all.WakeAll()
+		}
+		if counted {
+			if owner.scannedLed == nil {
+				owner.scannedLed = make(map[rafttransport.NodeID]uint64, len(led))
+			}
+			for node := range led {
+				owner.scannedLed[node] = entries
+			}
 		}
 	}
 	owner.nodeWakes.release(led, member)

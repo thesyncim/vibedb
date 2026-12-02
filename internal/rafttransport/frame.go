@@ -81,14 +81,13 @@ type Inbound struct {
 	Message         *pb.Message
 	Authority       *raftauthority.Message
 	ClosedTimestamp raftmember.ClosedTimestampMessage
-	Quiescence      raftmember.QuiescenceMarker
+	Quiescence      *raftmember.QuiescenceMarker
 	Ping            uint64
 }
 
 type frameHeader struct {
 	kind        byte
 	flags       byte
-	quiescence  raftmember.QuiescenceMarker
 	group       raftmember.GroupKey
 	roster      [32]byte
 	version     uint64
@@ -159,7 +158,7 @@ func (registry *StaticRegistry) preflightOutbound(
 	if !ok {
 		return outboundFramePlan{}, fmt.Errorf("%w: missing committed authority", ErrUnauthorized)
 	}
-	if outbound.Quiescence.Present() && outbound.Message == nil {
+	if outbound.Quiescence != nil && outbound.Message == nil {
 		return outboundFramePlan{}, fmt.Errorf("%w: quiescence marker without a heartbeat", ErrInvalidFrame)
 	}
 	if outbound.ClosedTimestamp.Present() {
@@ -188,8 +187,8 @@ func (registry *StaticRegistry) preflightOutbound(
 	if size > raftmodel.MaxInboundMessageBytes {
 		return outboundFramePlan{}, fmt.Errorf("%w: payload bytes %d", ErrFrameTooLarge, size)
 	}
-	if outbound.Quiescence.Present() {
-		if err := validateQuiescenceMarker(outbound.Quiescence, outbound.Message); err != nil {
+	if outbound.Quiescence != nil {
+		if err := validateQuiescenceMarker(*outbound.Quiescence, outbound.Message); err != nil {
 			return outboundFramePlan{}, err
 		}
 		return outboundFramePlan{
@@ -359,11 +358,11 @@ func (registry *StaticRegistry) appendOutbound(
 		headerBytes = AuthorityFrameHeaderBytes
 	}
 	if plan.flags == frameFlagQuiescence {
-		if plan.kind != frameKindOrdinary || !outbound.Quiescence.Present() {
+		if plan.kind != frameKindOrdinary || outbound.Quiescence == nil {
 			return dst, ErrUnsupportedFrame
 		}
 		headerBytes = QuiescenceFrameHeaderBytes
-	} else if plan.flags != 0 || outbound.Quiescence.Present() {
+	} else if plan.flags != 0 || outbound.Quiescence != nil {
 		return dst, ErrUnsupportedFrame
 	}
 	if plan.frameSize < headerBytes || plan.payloadSize != plan.frameSize-headerBytes ||
@@ -419,7 +418,7 @@ func (registry *StaticRegistry) appendOutbound(
 		binary.BigEndian.PutUint64(header[132:140], plan.version)
 	}
 	if plan.flags == frameFlagQuiescence {
-		putQuiescenceMarker(header[100:132], outbound.Quiescence)
+		putQuiescenceMarker(header[100:132], *outbound.Quiescence)
 	}
 	return dst, nil
 }
@@ -532,8 +531,10 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	if message.GetFrom() != header.from || message.GetTo() != header.to {
 		return Inbound{}, fmt.Errorf("%w: outer and protobuf member IDs differ", ErrInvalidFrame)
 	}
+	var marker raftmember.QuiescenceMarker
 	if header.flags == frameFlagQuiescence {
-		if err := validateQuiescenceMarker(header.quiescence, message); err != nil {
+		marker = openQuiescenceMarker(frame[FrameHeaderBytes:QuiescenceFrameHeaderBytes])
+		if err := validateQuiescenceMarker(marker, message); err != nil {
 			return Inbound{}, err
 		}
 	}
@@ -568,10 +569,13 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	if discardCommittedPrefix {
 		message.Entries = nil
 	}
-	return Inbound{
-		Group: header.group, From: header.from, Node: authenticated.Node,
-		Message: message, Quiescence: header.quiescence,
-	}, nil
+	inbound := Inbound{Group: header.group, From: header.from, Node: authenticated.Node, Message: message}
+	if header.flags == frameFlagQuiescence {
+		quiescence := new(raftmember.QuiescenceMarker)
+		*quiescence = marker
+		inbound.Quiescence = quiescence
+	}
+	return inbound, nil
 }
 
 func (registry *StaticRegistry) decodeAuthorityInbound(
@@ -672,8 +676,7 @@ func parseFrame(frame []byte) (frameHeader, []byte, error) {
 		if len(frame) < headerBytes {
 			return frameHeader{}, nil, fmt.Errorf("%w: truncated quiescence header", ErrInvalidFrame)
 		}
-		header.quiescence = openQuiescenceMarker(frame[100:132])
-		if !header.quiescence.Valid() {
+		if !openQuiescenceMarker(frame[FrameHeaderBytes:QuiescenceFrameHeaderBytes]).Valid() {
 			return frameHeader{}, nil, fmt.Errorf("%w: noncanonical quiescence marker", ErrInvalidFrame)
 		}
 	}

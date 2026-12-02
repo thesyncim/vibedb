@@ -42,7 +42,7 @@ func FuzzDecodeInbound(f *testing.F) {
 	f.Add(closed[:len(closed)-1])
 	marked, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
 		Group: group, From: from, To: to,
-		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: quiescenceTestMarker(from),
+		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: markerPtr(quiescenceTestMarker(from)),
 	})
 	if err != nil {
 		f.Fatal(err)

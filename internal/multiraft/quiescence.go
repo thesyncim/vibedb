@@ -17,10 +17,6 @@ const (
 	// logical ticks before a fully caught-up group enters idle quiescence and
 	// stops receiving periodic tick fanout.
 	DefaultIdleQuiescenceTicks = 2 * raftmodel.ElectionTick
-
-	// IdleQuiescenceDisabled disables idle-group quiescence when configured via
-	// Limits.IdleQuiescenceTicks or SetIdleQuiescenceTicks.
-	IdleQuiescenceDisabled = -1
 )
 
 // NewBootIncarnation draws one nonzero random boot incarnation. A node draws
@@ -48,30 +44,10 @@ func (host *Host) BootIncarnation() uint64 {
 }
 
 func resolveIdleQuiescenceTicks(configured int) int {
-	if configured < 0 {
-		return 0
-	}
-	if configured == 0 {
+	if configured <= 0 {
 		return DefaultIdleQuiescenceTicks
 	}
 	return configured
-}
-
-// SetIdleQuiescenceTicks updates the Host's idle quiescence threshold. Zero
-// selects DefaultIdleQuiescenceTicks; negative values disable idle quiescence
-// and immediately wake any currently idle-quiescent groups.
-func (host *Host) SetIdleQuiescenceTicks(ticks int) {
-	if host == nil {
-		return
-	}
-	host.quiescenceTicks = resolveIdleQuiescenceTicks(ticks)
-	if host.quiescenceTicks <= 0 {
-		for _, group := range host.order {
-			if group != nil && group.idleQuiescent {
-				host.recordActivity(group)
-			}
-		}
-	}
 }
 
 // HasActiveGroups reports whether at least one live group on this Host is not
@@ -161,7 +137,7 @@ func (host *Host) WakeQuiescentGroups(match QuiescentMatch) int {
 		if pub, err := group.runtime.Publication(); err == nil {
 			conf = pub.ConfState
 		}
-		agreed := group.quiesced
+		agreed := group.agreement.agreed
 		if !match(group.key, agreed.Leader, conf) {
 			continue
 		}
@@ -278,9 +254,13 @@ func (host *Host) recordActivity(group *groupState) {
 }
 
 func clearQuiescenceAgreement(group *groupState) {
-	group.quiesceOffer = raftmember.QuiescenceMarker{}
-	group.quiesceAcked = group.quiesceAcked[:0]
-	group.quiesced = raftmember.QuiescenceMarker{}
+	if group.agreement == nil {
+		return
+	}
+	group.agreement.offer = raftmember.QuiescenceMarker{}
+	group.agreement.acked = group.agreement.acked[:0]
+	group.agreement.agreed = raftmember.QuiescenceMarker{}
+	group.agreement.offered = raftmember.QuiescenceMarker{}
 }
 
 // quiescenceKeepalive classifies one inbound message before it is queued. It
@@ -307,22 +287,22 @@ func (host *Host) quiescenceKeepalive(
 		return false
 	}
 	if group.idleQuiescent {
-		return marker.Present() && marker == group.quiesced && message.GetTerm() == marker.Term
+		return marker.Present() && marker == group.agreement.agreed && message.GetTerm() == marker.Term
 	}
 	if message.GetType() == pb.MsgHeartbeatResp && !marker.Present() {
 		// A voter that answers without the echo no longer holds the offer;
 		// an earlier echo from it does not count.
-		if index := slices.Index(group.quiesceAcked, message.GetFrom()); index >= 0 {
-			group.quiesceAcked = slices.Delete(group.quiesceAcked, index, index+1)
+		if index := slices.Index(group.agreement.acked, message.GetFrom()); index >= 0 {
+			group.agreement.acked = slices.Delete(group.agreement.acked, index, index+1)
 		}
 	}
 	if message.GetType() == pb.MsgHeartbeatResp && marker.Present() {
-		offer := group.quiesceOffer
+		offer := group.agreement.offer
 		if !offer.Present() || marker != offer || message.GetTerm() != offer.Term {
 			return false
 		}
-		if !slices.Contains(group.quiesceAcked, message.GetFrom()) {
-			group.quiesceAcked = append(group.quiesceAcked, message.GetFrom())
+		if !slices.Contains(group.agreement.acked, message.GetFrom()) {
+			group.agreement.acked = append(group.agreement.acked, message.GetFrom())
 		}
 		return true
 	}
@@ -339,33 +319,34 @@ func (host *Host) quiescenceKeepalive(
 	}
 }
 
-// outboundQuiescence returns the marker the Host stamps beside one outbound
-// message: the leader's current offer on its empty-context heartbeats, and the
+// outboundQuiescence returns a copy of the marker the Host stamps beside one
+// outbound message, or nil. Only agreement-phase heartbeats carry one, so the
+// copy is never on the ordinary path: the leader's current offer on its empty-context heartbeats, and the
 // agreed marker on a quiesced follower's response to that leader.
-func (host *Host) outboundQuiescence(group *groupState, message *pb.Message) raftmember.QuiescenceMarker {
+func (host *Host) outboundQuiescence(group *groupState, message *pb.Message) *raftmember.QuiescenceMarker {
 	if group == nil || !raftmember.CarriesQuiescence(message) {
-		return raftmember.QuiescenceMarker{}
+		return nil
 	}
 	switch message.GetType() {
 	case pb.MsgHeartbeat:
-		offer := group.quiesceOffer
+		offer := group.agreement.offer
 		if offer.Present() && message.GetTerm() == offer.Term && message.GetFrom() == offer.Leader {
-			return offer
+			return &offer
 		}
 	case pb.MsgHeartbeatResp:
-		agreed := group.quiesced
+		agreed := group.agreement.agreed
 		if group.idleQuiescent && agreed.Present() && message.GetTerm() == agreed.Term &&
 			message.GetTo() == agreed.Leader {
-			return agreed
+			return &agreed
 		}
 	}
-	return raftmember.QuiescenceMarker{}
+	return nil
 }
 
 // quiescenceBlocked reports host-side work or Runtime state that forbids any
 // agreement, on either side.
 func (host *Host) quiescenceBlocked(group *groupState) bool {
-	if host == nil || host.quiescenceTicks <= 0 || group == nil ||
+	if host == nil || group == nil ||
 		group.runtime == nil || group.failure != nil || group.retiring ||
 		group.schemaQuiescing || group.schemaQuiesced || group.schemaTransitionFenced {
 		return true
@@ -431,20 +412,30 @@ func (host *Host) agreeQuiescence(group *groupState, marker raftmember.Quiescenc
 	if _, ok := stablePublication(group.runtime, marker.Commit); !ok {
 		return
 	}
-	group.quiesceOffer = raftmember.QuiescenceMarker{}
-	group.quiesceAcked = group.quiesceAcked[:0]
+	group.agreement.offer = raftmember.QuiescenceMarker{}
+	group.agreement.acked = group.agreement.acked[:0]
 	host.enterQuiescence(group, marker)
 }
 
 func (host *Host) enterQuiescence(group *groupState, marker raftmember.QuiescenceMarker) {
-	group.quiesced = marker
+	group.agreement.agreed = marker
 	group.idleQuiescent = true
 	host.quiescentGroups++
+	host.quiesceEntries.Add(1)
 	host.removeFromActive(group)
 }
 
+// QuiescenceEntries reports how many times any group on this Host entered
+// quiescence. It is safe to call concurrently with the Host owner.
+func (host *Host) QuiescenceEntries() uint64 {
+	if host == nil {
+		return 0
+	}
+	return host.quiesceEntries.Load()
+}
+
 func (host *Host) noteIdleTick(group *groupState) {
-	if host == nil || group == nil || host.quiescenceTicks <= 0 {
+	if host == nil || group == nil {
 		return
 	}
 	group.idleTicks++
@@ -472,7 +463,7 @@ func (host *Host) noteIdleTick(group *groupState) {
 // tuple or any activity withdraws the offer and discards the echoes. A
 // follower never quiesces on its own; it agrees in agreeQuiescence.
 func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
-	if host == nil || host.quiescenceTicks <= 0 || group == nil || group.idleQuiescent {
+	if host == nil || group == nil || group.idleQuiescent {
 		return
 	}
 	if group.idleTicks < host.quiescenceTicks {
@@ -498,8 +489,8 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 		status.Term != group.idleLastTerm || status.LeaderID != group.idleLastLeader ||
 		status.Commit != group.idleLastCommit || status.Applied != group.idleLastApplied {
 		group.idleTicks = 0
-		group.quiesceOffer = raftmember.QuiescenceMarker{}
-		group.quiesceAcked = group.quiesceAcked[:0]
+		group.agreement.offer = raftmember.QuiescenceMarker{}
+		group.agreement.acked = group.agreement.acked[:0]
 		group.idleLastTerm = status.Term
 		group.idleLastLeader = status.LeaderID
 		group.idleLastCommit = status.Commit
@@ -527,17 +518,17 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 		Term: status.Term, Commit: status.Commit, Leader: status.MemberID,
 		Incarnation: host.incarnation,
 	}
-	if group.quiesceOffer != offer {
-		group.quiesceOffer = offer
-		group.quiesceAcked = group.quiesceAcked[:0]
+	if group.agreement.offer != offer {
+		group.agreement.offer = offer
+		group.agreement.acked = group.agreement.acked[:0]
 	}
 	for _, voter := range confState.Voters {
-		if voter != status.MemberID && !slices.Contains(group.quiesceAcked, voter) {
+		if voter != status.MemberID && !slices.Contains(group.agreement.acked, voter) {
 			return
 		}
 	}
-	group.quiesceOffer = raftmember.QuiescenceMarker{}
-	group.quiesceAcked = group.quiesceAcked[:0]
+	group.agreement.offer = raftmember.QuiescenceMarker{}
+	group.agreement.acked = group.agreement.acked[:0]
 	// A read-authority round is left as it is. A quiesced leader serves lease
 	// reads while that round is valid; renewal is read-driven and its request
 	// wakes the group (EnsureReadAuthorityRound), so a lease is never extended

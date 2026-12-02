@@ -2,6 +2,7 @@ package raftservice
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -52,16 +53,23 @@ type memberNodeResolver interface {
 	Node(group raftmember.GroupKey, member uint64) (rafttransport.NodeID, error)
 }
 
+// peerSeen is one peer's liveness. heard is the coarse pulse time of the last
+// frame received from the peer (zero means never, or disconnected since);
+// boot is the last boot incarnation its pings carried. Both are atomics so the
+// receive path takes no lock and reads no clock.
 type peerSeen struct {
-	last   time.Time
-	boot   uint64
-	lapsed bool
+	heard atomic.Int64
+	boot  atomic.Uint64
 }
 
 // peerLiveness is one node's view of its peers' liveness. Every inbound frame
 // from a peer refreshes it; a peer that has sent nothing for longer than the
 // lapse bound, or whose stream disconnects, has lapsed, and the groups it
 // leads are woken on every lane. A peer never heard from counts as lapsed.
+//
+// Time is coarse: the pulse stores its monotonic reading once, and a received
+// frame is stamped with that value. A lapse is therefore detected to within
+// one pulse, never per frame, and the receive path reads no clock.
 //
 // Named limit: a ping, and any frame, proves only that the peer's process and
 // transport are alive, not that a given group's lane on it makes progress. A
@@ -72,12 +80,18 @@ type peerSeen struct {
 // and the stuck lane's own node stops answering that group, which the
 // awakened group's Raft election then handles.
 type peerLiveness struct {
-	mu        sync.Mutex
 	local     rafttransport.NodeID
 	pingAfter time.Duration
 	lapse     time.Duration
-	peers     map[rafttransport.NodeID]*peerSeen
-	sinks     []nodeWakeSink
+	epoch     time.Time
+	// now is the coarse monotonic time of the latest pulse, in nanoseconds
+	// since epoch, never zero once a pulse ran.
+	now atomic.Int64
+	// peers is copy-on-write: readers load it without a lock, and the rare
+	// first frame from an unknown node replaces it under addMu.
+	peers atomic.Pointer[map[rafttransport.NodeID]*peerSeen]
+	addMu sync.Mutex
+	sinks []nodeWakeSink
 }
 
 func newPeerLiveness(
@@ -91,83 +105,89 @@ func newPeerLiveness(
 		return nil
 	}
 	liveness := &peerLiveness{
-		local: local, pingAfter: pingAfter, lapse: lapse,
-		peers: make(map[rafttransport.NodeID]*peerSeen, len(peers)),
-		sinks: sinks,
+		local: local, pingAfter: pingAfter, lapse: lapse, epoch: time.Now(), sinks: sinks,
 	}
+	initial := make(map[rafttransport.NodeID]*peerSeen, len(peers))
 	for _, node := range peers {
 		if node != local {
-			liveness.peers[node] = &peerSeen{}
+			initial[node] = &peerSeen{}
 		}
 	}
+	liveness.peers.Store(&initial)
 	return liveness
 }
 
 func (liveness *peerLiveness) seen(node rafttransport.NodeID) *peerSeen {
-	peer := liveness.peers[node]
-	if peer == nil {
-		peer = &peerSeen{}
-		liveness.peers[node] = peer
+	if peer := (*liveness.peers.Load())[node]; peer != nil {
+		return peer
 	}
+	liveness.addMu.Lock()
+	defer liveness.addMu.Unlock()
+	current := *liveness.peers.Load()
+	if peer := current[node]; peer != nil {
+		return peer
+	}
+	next := make(map[rafttransport.NodeID]*peerSeen, len(current)+1)
+	for key, value := range current {
+		next[key] = value
+	}
+	peer := &peerSeen{}
+	next[node] = peer
+	liveness.peers.Store(&next)
 	return peer
 }
 
-// observe records one authenticated frame from node at now. A ping also
-// carries the sender's boot incarnation; a changed incarnation means the peer
-// restarted, so every group it is a member of is woken.
-func (liveness *peerLiveness) observe(node rafttransport.NodeID, boot uint64, now time.Time) {
+// observe records one authenticated frame from node at the current coarse
+// pulse time. A ping also carries the sender's boot incarnation; a changed
+// incarnation means the peer restarted, so every group it is a member of is
+// woken.
+func (liveness *peerLiveness) observe(node rafttransport.NodeID, boot uint64) {
 	if liveness == nil || node == liveness.local || node == (rafttransport.NodeID{}) {
 		return
 	}
-	restarted := false
-	liveness.mu.Lock()
 	peer := liveness.seen(node)
-	peer.last = now
-	peer.lapsed = false
+	peer.heard.Store(max(liveness.now.Load(), 1))
 	if boot != 0 {
-		restarted = peer.boot != 0 && peer.boot != boot
-		peer.boot = boot
-	}
-	liveness.mu.Unlock()
-	if restarted {
-		liveness.notify(node, nodeWakeMember)
+		if previous := peer.boot.Swap(boot); previous != 0 && previous != boot {
+			liveness.notify(node, nodeWakeMember)
+		}
 	}
 }
 
-// disconnect records that node's stream failed. It lapses immediately.
+// disconnect records that node's stream failed. It lapses immediately and
+// stays lapsed until a frame from it arrives.
 func (liveness *peerLiveness) disconnect(node rafttransport.NodeID) {
 	if liveness == nil || node == liveness.local || node == (rafttransport.NodeID{}) {
 		return
 	}
-	liveness.mu.Lock()
-	peer := liveness.seen(node)
-	peer.lapsed = true
-	liveness.mu.Unlock()
+	liveness.seen(node).heard.Store(0)
 	liveness.notify(node, nodeWakeLed)
 }
 
-// check lapses every peer not heard from for longer than the lapse bound, by
-// now on this node's monotonic clock, and wakes the groups each one leads. The
-// wake is level-triggered: it is reported on every check while the peer stays
-// lapsed, so a group that agreed to quiesce under that leader after an earlier
-// wake (a heartbeat stepped late) is woken again. The next frame from the peer
-// clears the lapse.
+// pulse records now, the monotonic reading the pulse already took, as the
+// coarse time later frames are stamped with, and returns it on the epoch.
+func (liveness *peerLiveness) pulse(now time.Time) int64 {
+	at := max(int64(now.Sub(liveness.epoch)), 1)
+	liveness.now.Store(at)
+	return at
+}
+
+// check runs once per pulse. It lapses every peer not heard from for longer
+// than the lapse bound and wakes the groups each one leads. The wake is
+// level-triggered: it is reported on every check while the peer stays lapsed,
+// so a group that agreed to quiesce under that leader after an earlier wake (a
+// heartbeat stepped late) is woken again. The next frame from the peer clears
+// the lapse.
 func (liveness *peerLiveness) check(now time.Time) {
 	if liveness == nil {
 		return
 	}
-	var lapsed [8]rafttransport.NodeID
-	pending := lapsed[:0]
-	liveness.mu.Lock()
-	for node, peer := range liveness.peers {
-		if peer.lapsed || peer.last.IsZero() || now.Sub(peer.last) > liveness.lapse {
-			peer.lapsed = true
-			pending = append(pending, node)
+	at := liveness.pulse(now)
+	for node, peer := range *liveness.peers.Load() {
+		heard := peer.heard.Load()
+		if heard == 0 || at-heard > int64(liveness.lapse) {
+			liveness.notify(node, nodeWakeLed)
 		}
-	}
-	liveness.mu.Unlock()
-	for _, node := range pending {
-		liveness.notify(node, nodeWakeLed)
 	}
 }
 

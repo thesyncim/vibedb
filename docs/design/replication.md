@@ -108,7 +108,13 @@ idle leader is never deposed by a follower whose election timer kept running.
     bound, measured on its own monotonic clock, treats the peer as lapsed. So
     does a receiver whose stream to the peer disconnects. It then wakes only the
     quiesced groups that peer leads, plus any group whose leader does not map to
-    a node. A peer never heard from counts as lapsed.
+    a node. A peer never heard from counts as lapsed. Time is read once per tick
+    pulse: a received frame is stamped with that pulse's reading by an atomic
+    store, and the sender judges idleness from its written-frame counter, so
+    neither path reads a clock or takes a lock per frame and the lapse is exact
+    to one pulse. While a peer stays lapsed the wake repeats every pulse, but a
+    lane rescans its groups only after some group entered quiescence since its
+    last scan.
   - A changed boot incarnation wakes every group with a voter or learner on that
     node. The leader then heartbeats the restarted member and the group
     re-agrees.

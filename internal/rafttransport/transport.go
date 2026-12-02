@@ -535,10 +535,13 @@ type ordinaryPeer struct {
 	connections   atomic.Uint64
 	sentFrames    atomic.Uint64
 	sentBytes     atomic.Uint64
-	// lastQueued is the transport-epoch monotonic time, in nanoseconds, at
-	// which the last frame of any kind was queued for this peer. Zero means
-	// never. PingIdlePeers reads it to send a ping only after silence.
-	lastQueued  atomic.Int64
+	// pingFrames and pingActive belong to the single PingIdlePeers caller:
+	// the sentFrames count it last saw and the epoch time, in nanoseconds,
+	// at which it last saw that count change or sent a ping. Zero means
+	// never. The send path touches neither; idleness is read from the
+	// sentFrames counter it already maintains.
+	pingFrames  uint64
+	pingActive  int64
 	failureMu   sync.Mutex
 	lastFailure PeerFailure
 	_           [64]byte
@@ -580,8 +583,8 @@ type OrdinaryTransport struct {
 
 	// mu serializes cold control-plane peer membership changes.
 	mu sync.Mutex
-	// epoch anchors lastQueued on the monotonic clock. pingScratch is reused
-	// under mu by PingIdlePeers.
+	// epoch anchors PingIdlePeers' times on the monotonic clock of the pulse
+	// that calls it. pingScratch is reused under mu by PingIdlePeers.
 	epoch       time.Time
 	pingScratch []*ordinaryPeer
 	// enforceGlobalBytes is a monotonic latch enabled only when the sum of
@@ -1305,7 +1308,6 @@ func (transport *OrdinaryTransport) publishReservation(
 	peer.bytes += frameBytes
 	peer.queuedCount.Store(int32(peer.count))
 	peer.queuedBytes.Store(peer.bytes)
-	peer.lastQueued.Store(transport.sinceEpoch(time.Now()))
 	peer.mu.Unlock()
 	return nil
 }
@@ -1316,9 +1318,11 @@ func (transport *OrdinaryTransport) sinceEpoch(now time.Time) int64 {
 }
 
 // PingIdlePeers queues one node-pair ping, carrying bootIncarnation, to every
-// running peer whose queue has carried no frame for at least idle by now. It
-// returns how many pings were queued. A peer whose queue is full is skipped:
-// it is already carrying traffic. A ping proves to the receiver only that
+// running peer that has written no frame, and been sent no ping, for at least
+// idle by now. Idleness is read from the peer's written-frame counter between
+// calls, so it is exact to one call (one pulse) and the send path does no
+// extra work. It returns how many pings were queued. A peer whose queue is
+// full is skipped: it is already carrying traffic. Only one goroutine calls it. A ping proves to the receiver only that
 // this process and its transport are alive, never that a group makes
 // progress.
 func (transport *OrdinaryTransport) PingIdlePeers(now time.Time, bootIncarnation uint64, idle time.Duration) int {
@@ -1338,11 +1342,14 @@ func (transport *OrdinaryTransport) PingIdlePeers(now time.Time, bootIncarnation
 	at := transport.sinceEpoch(now)
 	sent := 0
 	for _, peer := range peers {
-		last := peer.lastQueued.Load()
-		if last != 0 && at-last < int64(idle) {
+		if frames := peer.sentFrames.Load(); frames != peer.pingFrames {
+			peer.pingFrames, peer.pingActive = frames, at
+		}
+		if peer.pingActive != 0 && at-peer.pingActive < int64(idle) {
 			continue
 		}
 		if transport.sendPing(peer.node, bootIncarnation) == nil {
+			peer.pingActive = at
 			sent++
 		}
 	}

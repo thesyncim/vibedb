@@ -316,7 +316,7 @@ func (lane *ExecutionLane) AdoptMessage(key raftmember.GroupKey, message *pb.Mes
 }
 
 func (lane *ExecutionLane) AdoptMarkedMessage(
-	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
+	key raftmember.GroupKey, message *pb.Message, marker *raftmember.QuiescenceMarker,
 ) error {
 	if err := lane.accepts(key); err != nil {
 		return err
@@ -642,6 +642,16 @@ func (lane *ExecutionLane) WakeAll() int {
 	}
 	return entry.host.WakeAll()
 }
+
+// QuiescenceEntries reports this lane Host's entries into quiescence without
+// taking the lane lock.
+func (lane *ExecutionLane) QuiescenceEntries() uint64 {
+	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
+		return 0
+	}
+	return lane.set.lanes[lane.index].host.QuiescenceEntries()
+}
+
 func (lane *ExecutionLane) WakeQuiescentGroups(match QuiescentMatch) int {
 	if lane == nil || lane.set == nil || lane.index < 0 || lane.index >= len(lane.set.lanes) {
 		return 0
@@ -1087,7 +1097,7 @@ func (set *ExecutionLanes) AdoptMessage(key raftmember.GroupKey, message *pb.Mes
 }
 
 func (set *ExecutionLanes) AdoptMarkedMessage(
-	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
+	key raftmember.GroupKey, message *pb.Message, marker *raftmember.QuiescenceMarker,
 ) error {
 	return set.withGroup(key, func(host *Host) error { return host.AdoptMarkedMessage(key, message, marker) })
 }
@@ -1300,20 +1310,6 @@ func (set *ExecutionLanes) CancelLeaderTransfer(
 
 func (set *ExecutionLanes) RequestTick(key raftmember.GroupKey) error {
 	return set.withGroup(key, func(host *Host) error { return host.RequestTick(key) })
-}
-
-func (set *ExecutionLanes) SetIdleQuiescenceTicks(ticks int) {
-	if set == nil {
-		return
-	}
-	for index := range set.lanes {
-		lane := &set.lanes[index]
-		lane.mu.Lock()
-		if set.state.Load() == executionLanesOpen {
-			lane.host.SetIdleQuiescenceTicks(ticks)
-		}
-		lane.mu.Unlock()
-	}
 }
 
 func (set *ExecutionLanes) HasActiveGroups() bool {

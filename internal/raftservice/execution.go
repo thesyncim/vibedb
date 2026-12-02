@@ -353,7 +353,7 @@ func (owners *ExecutionOwners) fanoutTicks(ctx context.Context) {
 
 func (owners *ExecutionOwners) HandleInbound(ctx context.Context, inbound rafttransport.Inbound) error {
 	if owners != nil && owners.liveness != nil {
-		owners.liveness.observe(inbound.Node, inbound.Ping, owners.now())
+		owners.liveness.observe(inbound.Node, inbound.Ping)
 	}
 	if inbound.Ping != 0 {
 		// A ping is node-level liveness only; it belongs to no group.
