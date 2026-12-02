@@ -73,9 +73,17 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Execution pins:** A lease is a controller epoch and an expiry on the
   ledger-home group's replicated commit clock
   ([commit clock](reads-and-time.md#entry-timestamps-and-the-commit-clock)).
-  Unrelated writes never end it. The holder asks for a 5 s term and renews,
-  keeping its epoch, before a side effect once half the term or less remains,
-  so a request that finishes within 2.5 s proposes no renewal. A different
+  Unrelated writes never end it. The holder asks for a 20 s term and renews
+  it, keeping its epoch, once half the term or less remains: a per-gateway
+  renewal driver (one scheduler and sixteen workers, running only while some
+  pin is held, one entry per request in flight) renews each lease on the
+  request's own schedule, whichever wave is in flight, and a wave fence that
+  finds the lease due renews it too. A request that finishes within 10 s
+  proposes no renewal. The request stops its renewals at its terminal stage,
+  waiting out a renewal in flight so its Release matches the current lease,
+  and on return or cancellation; a renewal that finds the lease lapsed or
+  taken over stops, and the request's next acquisition recovers it. A
+  different
   controller takes over only with a Recover that applies once the commit
   clock has reached the expiry; the Recover bumps the epoch, and every
   pin-guarded command carries the epoch and is refused on a mismatch. The

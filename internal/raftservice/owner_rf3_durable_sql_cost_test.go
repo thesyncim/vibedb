@@ -20,11 +20,12 @@ import (
 //
 // The execution-pin lease lives on the ledger-home group's commit clock, so
 // a fault-free write acquires its pin once and never recovers it. The only
-// pin traffic that depends on elapsed time is renewal: the holder renews
-// once half the 5 s term or less remains, and each renewal costs one Renew
-// proposal and one pin read. A write in this in-process harness takes
-// several seconds, so it renews once or twice; the counts below exclude
-// those renewal round trips, and the test checks each renewal's cost.
+// pin traffic that depends on elapsed time is renewal: the gateway's renewal
+// driver renews once half the 20 s term or less remains, and each renewal
+// costs a pin read, the Renew proposal and the pin read that returns the
+// renewed lease. A write in this in-process harness takes seconds, so it
+// rarely renews; the counts below exclude those renewal round
+// trips, and the test checks each renewal's cost.
 const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
 	// lifecycle CASes, payload staging and cleanup, the execution-pin
@@ -36,8 +37,9 @@ const (
 	// reads.
 	durableSQLTwoGroupWriteRoundTrips = 176
 	// durableSQLPinRenewalRoundTrips is the cost of one lease renewal: the
-	// Renew proposal and the pin read that returns the renewed lease.
-	durableSQLPinRenewalRoundTrips = 2
+	// driver's pin read, the Renew proposal, and the pin read that returns
+	// the renewed lease.
+	durableSQLPinRenewalRoundTrips = 3
 )
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of

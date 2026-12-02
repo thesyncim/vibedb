@@ -22,7 +22,11 @@ import (
 // the expiry. The term decides only how soon an abandoned request is
 // recovered: safety rests on the replicated expiry check and the controller
 // epoch, never on this value or a local clock.
-const DurableRequestExecutionPinTerm = 5 * time.Second
+//
+// Twenty seconds leaves a renewal ten seconds to land, which a single
+// proposal on a loaded group needs: with a five-second term, renewals under
+// 32 concurrent two-group writes lapsed and fell back to Recover.
+const DurableRequestExecutionPinTerm = 20 * time.Second
 
 // durableRequestPinRenewWithin is the remaining lease at or below which the
 // holder renews before its next side effect.
@@ -101,6 +105,9 @@ type NativeDurableRequestExecutionPinAuthority struct {
 	// and decides when proposing a takeover is worth a round trip. Apply
 	// judges both on the replicated commit clock.
 	now func() int64
+	// renewer renews the leases of the requests this gateway drives,
+	// independent of the wave each has in flight.
+	renewer *durableRequestPinRenewer
 }
 
 var _ DurableRequestExecutionPinRetirer = (*NativeDurableRequestExecutionPinAuthority)(nil)
@@ -113,9 +120,11 @@ func NewNativeDurableRequestExecutionPinAuthority(
 	if executor == nil || sessions == nil {
 		return nil, ErrDurableRequest
 	}
-	return &NativeDurableRequestExecutionPinAuthority{
+	authority := &NativeDurableRequestExecutionPinAuthority{
 		executor: executor, sessions: sessions, now: durableRequestPinWallNow,
-	}, nil
+	}
+	authority.renewer = newDurableRequestPinRenewer(authority.RenewIfDue, func() int64 { return authority.now() })
+	return authority, nil
 }
 
 func durableRequestPinWallNow() int64 { return time.Now().UnixNano() }
@@ -123,6 +132,33 @@ func durableRequestPinWallNow() int64 { return time.Now().UnixNano() }
 func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 	ctx context.Context,
 	execution DurableRequestTypedExecutionContext,
+) (ReplicatedRoute, executionpin.AcquireCertificate, executionpin.LeaseCertificate, error) {
+	return authority.drive(ctx, execution, false)
+}
+
+// errDurableRequestPinNotHeld reports, to the renewal driver only, that the
+// pin is not a live lease of this controller: it was released, taken over,
+// bound to a prepared terminal, or has lapsed. The driver stops renewing it;
+// the request's own next acquisition decides what follows, a lapsed lease
+// falling back to Recover.
+var errDurableRequestPinNotHeld = errors.New("gateway: execution pin is not a live lease of this controller")
+
+// RenewIfDue renews this controller's live lease once half its term or less
+// remains, and otherwise proposes nothing. It never acquires or recovers.
+func (authority *NativeDurableRequestExecutionPinAuthority) RenewIfDue(
+	ctx context.Context,
+	execution DurableRequestTypedExecutionContext,
+) (executionpin.LeaseCertificate, error) {
+	_, _, lease, err := authority.drive(ctx, execution, true)
+	return lease, err
+}
+
+// drive runs the acquire/renew/recover loop. renewOnly limits it to renewing
+// a live lease this controller already holds.
+func (authority *NativeDurableRequestExecutionPinAuthority) drive(
+	ctx context.Context,
+	execution DurableRequestTypedExecutionContext,
+	renewOnly bool,
 ) (ReplicatedRoute, executionpin.AcquireCertificate, executionpin.LeaseCertificate, error) {
 	if authority == nil || authority.executor == nil || authority.sessions == nil || ctx == nil {
 		return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, ErrDurableRequest
@@ -144,6 +180,9 @@ func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
 		}
 		if execution.terminalCut.SchemaPin.Revision != 0 {
+			if renewOnly {
+				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
+			}
 			if _, err := durableRequestTerminalReleaseCommand(execution, *execution.terminalCut); err != nil {
 				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
 			}
@@ -210,6 +249,16 @@ func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 		if !expiryOK {
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, ErrDurableRequestBound
 		}
+		// Renewal is judged on the later of the replicated clock and the
+		// local clock hint: renewing early is always safe, and on a quiet
+		// group the replicated clock jumps forward at the next entry.
+		renewClock := read.CommitClock
+		if now > renewClock.WallTime {
+			renewClock = hlc.Timestamp{WallTime: now}
+		}
+		if renewOnly && !read.Found {
+			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
+		}
 		renew := false
 		if read.Found {
 			acquire, acquireOK := read.Record.AcquireCertificate()
@@ -219,15 +268,20 @@ func (authority *NativeDurableRequestExecutionPinAuthority) AcquireOrRecover(
 			}
 			if executionpin.ValidateSideEffectFence(lease, read.Record, read.Applied, read.CommitClock) == nil {
 				if durableRequestPinControllerMatches(lease, principal) {
-					if !durableRequestPinNeedsRenewal(lease, read.CommitClock) {
+					if !durableRequestPinNeedsRenewal(lease, renewClock) {
 						return route, acquire, lease, nil
 					}
 					renew = true
+				} else if renewOnly {
+					return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
 				} else if !durableRequestPinRecoverable(read.Record, read.CommitClock, now) {
 					return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
 						fmt.Errorf("%w: live execution pin belongs to another controller (clock=%s expiry=%d epoch=%d)",
 							ErrDurableRequestPinHeld, read.CommitClock, lease.LeaseExpiry, lease.ControllerEpoch)
 				}
+			}
+			if renewOnly && !renew {
+				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
 			}
 			if !renew && !durableRequestPinRecoverable(read.Record, read.CommitClock, now) {
 				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, ErrDurableRequestConflict
