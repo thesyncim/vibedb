@@ -118,12 +118,18 @@ idle leader is never deposed by a follower whose election timer kept running.
   - A changed boot incarnation wakes every group with a voter or learner on that
     node. The leader then heartbeats the restarted member and the group
     re-agrees.
-  - A follower woken by any of these node events probes before it can
-    campaign: it sends its leader one plain heartbeat response at once. A live
-    leader that is still quiesced wakes on it and heartbeats before any
-    follower's election timeout, so a false lapse (a sender stalled past the
-    bound) deposes nobody. If the leader is really gone, the probe goes
-    unanswered and the election proceeds within the normal bound.
+- **Probe on wake:** a quiesced follower woken by anything (a node event, a
+  pre-vote or vote, any other inbound message, local input) first sends its
+  agreed leader one plain heartbeat response, before it can grant a vote or
+  campaign. A member no longer in the group's applied configuration does not
+  probe, and a leader drops a heartbeat response from a member it no longer
+  tracks without failing the lane or the stream. What this guarantees: when
+  the leader is alive and reachable from at least one woken follower, every
+  follower that can reach it is heartbeated inside its check-quorum lease, so
+  a woken follower's pre-vote is refused exactly as on a group that never
+  quiesced. A follower cut off from the leader stays a pre-candidate. If the
+  leader is really gone, the probes go unanswered and the election proceeds
+  within the normal bound.
 - **Lease rule:** a quiesced leader keeps its read-authority round and serves
   lease reads from it while it is valid, without waking. It cannot renew while
   asleep: renewal is read-driven and its request wakes the group

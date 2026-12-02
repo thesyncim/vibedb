@@ -137,15 +137,12 @@ func (host *Host) WakeQuiescentGroups(match QuiescentMatch) int {
 		if pub, err := group.runtime.Publication(); err == nil {
 			conf = pub.ConfState
 		}
-		agreed := group.agreement.agreed
-		if !match(group.key, agreed.Leader, conf) {
+		if !match(group.key, group.agreement.agreed.Leader, conf) {
 			continue
 		}
+		// recordActivity probes the leader of a woken follower.
 		host.recordActivity(group)
 		host.wake(group)
-		if agreed.Leader != group.memberID {
-			host.probeLeader(group, agreed)
-		}
 		woken++
 	}
 	return woken
@@ -161,7 +158,7 @@ func (host *Host) WakeQuiescentGroups(match QuiescentMatch) int {
 // the peer active and at most resends an append). The probe is best effort:
 // a full outbox drops it, and the follower's pre-vote still wakes the leader.
 func (host *Host) probeLeader(group *groupState, agreed raftmember.QuiescenceMarker) {
-	if !agreed.Valid() {
+	if !agreed.Valid() || group.runtime == nil || !host.memberOfCurrentConfig(group) {
 		return
 	}
 	term, from, to := agreed.Term, group.memberID, agreed.Leader
@@ -169,6 +166,18 @@ func (host *Host) probeLeader(group *groupState, agreed raftmember.QuiescenceMar
 		Group: group.key, From: from, To: to,
 		Message: &pb.Message{Type: pb.MsgHeartbeatResp.Enum(), From: &from, To: &to, Term: &term},
 	})
+}
+
+// memberOfCurrentConfig reports whether this member is a voter or learner in
+// the group's applied configuration. A member that has been removed must not
+// probe: the leader no longer tracks it.
+func (host *Host) memberOfCurrentConfig(group *groupState) bool {
+	pub, err := group.runtime.Publication()
+	if err != nil || pub.ConfState == nil {
+		return false
+	}
+	return slices.Contains(pub.ConfState.GetVoters(), group.memberID) ||
+		slices.Contains(pub.ConfState.GetLearners(), group.memberID)
 }
 
 // RequestTickActive offers one logical tick to every active (non-quiescent)
@@ -241,8 +250,20 @@ func (host *Host) recordActivity(group *groupState) {
 		return
 	}
 	group.idleTicks = 0
+	var agreed raftmember.QuiescenceMarker
+	if group.agreement != nil {
+		agreed = group.agreement.agreed
+	}
 	clearQuiescenceAgreement(group)
 	if group.idleQuiescent {
+		// A woken follower probes its agreed leader before it can grant a
+		// vote or campaign, whatever woke it: a node event, a pre-vote or
+		// vote, any other inbound message or local input. A live quiesced
+		// leader wakes on the probe and heartbeats the follower inside its
+		// lease, so one lost probe or one flaky link cannot depose it.
+		if agreed.Leader != group.memberID {
+			host.probeLeader(group, agreed)
+		}
 		group.idleQuiescent = false
 		if host.quiescentGroups > 0 {
 			host.quiescentGroups--

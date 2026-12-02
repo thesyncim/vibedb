@@ -2475,6 +2475,7 @@ func (host *Host) runInputBounded(
 				return progress, true, nil
 			}
 			var stepErr error
+			heartbeatResp := item.message != nil && item.message.GetType() == pb.MsgHeartbeatResp
 			markedFrom := uint64(0)
 			var marker raftmember.QuiescenceMarker
 			if item.message != nil && item.message.GetType() == pb.MsgHeartbeat &&
@@ -2490,6 +2491,12 @@ func (host *Host) runInputBounded(
 				// A voter promise intentionally refuses election-bearing
 				// messages. The refusal is a benign protocol drop; returning it
 				// would put the whole Host into a Ready retry state.
+				stepErr = nil
+			}
+			if heartbeatResp && errors.Is(stepErr, raft.ErrStepPeerNotFound) {
+				// A heartbeat response, or a woken follower's probe, from a
+				// member the leader no longer tracks is dropped; it must not
+				// put the lane into a Ready retry state.
 				stepErr = nil
 			}
 			if stepErr == nil && markedFrom != 0 {

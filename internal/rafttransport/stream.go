@@ -356,6 +356,9 @@ func (receiver *OrdinaryReceiver) Serve(
 		}
 		inbound, decodeErr := receiver.registry.DecodeInbound(identity, frame)
 		receiver.frames.put(ownedFrame)
+		if errors.Is(decodeErr, ErrRetiredSourceResponse) {
+			continue
+		}
 		if decodeErr != nil {
 			return decodeErr
 		}

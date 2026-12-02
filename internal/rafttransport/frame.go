@@ -461,6 +461,12 @@ func (registry *StaticRegistry) DecodeInbound(authenticated PeerIdentity, frame 
 	authorityErr := validateAuthorizedMessage(view, message, false)
 	message.Entries = entries
 	if authorityErr != nil {
+		if message.GetType() == pb.MsgHeartbeatResp && retiredOutboundSource(view, message) {
+			// A just-removed member that has not yet applied its removal
+			// may still answer or probe with a heartbeat response. It is
+			// dropped, not treated as a stream fault.
+			return Inbound{}, fmt.Errorf("%w: %w", authorityErr, ErrRetiredSourceResponse)
+		}
 		return Inbound{}, authorityErr
 	}
 	// Canonical wire encoding (minimal tags/varints/lengths, strictly ascending
