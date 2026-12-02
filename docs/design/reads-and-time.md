@@ -192,11 +192,12 @@ sequenceDiagram
 - **Tradeoff:** Leader crash failover waits up to `D` for voter promises to
   expire before electing a replacement.
 - **Idle quiescence:** a leader never extends its lease while
-  [quiesced](replication.md#idle-quiescence). It drops its holder round on
-  entering quiescence, so lease reads take `ReadIndex`, which wakes the group,
-  until a new round reaches quorum. That round can start only after the
-  leader's own promise from the dropped round expires. Voter promises are
-  untouched, so the election fence does not change.
+  [quiesced](replication.md#idle-quiescence). Quiescing leaves the current
+  round alone, so lease reads are served from it with the group still asleep
+  and no message sent. Renewal is driven by reads, and its request wakes the
+  group. After the round expires, the next read takes `ReadIndex`, which also
+  wakes the group, and starts a fresh round at once; lease reads resume when
+  that round reaches quorum. Voter promises are unchanged.
 
 ## Entry timestamps and the commit clock
 

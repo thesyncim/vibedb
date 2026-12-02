@@ -514,21 +514,12 @@ func (host *Host) maybeEnterIdleQuiescence(group *groupState) {
 	}
 	group.quiesceOffer = raftmember.QuiescenceMarker{}
 	group.quiesceAcked = group.quiesceAcked[:0]
-	if holder, ok := group.runtime.(readAuthorityHolderRuntime); ok {
-		holder.DropReadAuthorityHolder()
-	}
+	// A read-authority round is left as it is. A quiesced leader serves lease
+	// reads while that round is valid; renewal is read-driven and its request
+	// wakes the group (EnsureReadAuthorityRound), so a lease is never extended
+	// while the group is asleep.
 	host.enterQuiescence(group, offer)
 }
-
-// readAuthorityHolderRuntime is implemented by a Runtime that can serve lease
-// reads. A quiesced leader never extends its lease, so it drops its holder
-// round on entering quiescence and reads use ReadIndex until a fresh round
-// completes after the group wakes.
-type readAuthorityHolderRuntime interface {
-	DropReadAuthorityHolder()
-}
-
-var _ readAuthorityHolderRuntime = (*raftmember.Runtime)(nil)
 
 func leaderPeerQuiescent(runtime memberRuntime, selfID, peerID, commit uint64) bool {
 	prog, found, err := runtime.Progress(peerID)

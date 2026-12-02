@@ -112,9 +112,10 @@ idle leader is never deposed by a follower whose election timer kept running.
   - A changed boot incarnation wakes every group with a voter or learner on that
     node. The leader then heartbeats the restarted member and the group
     re-agrees.
-- **Lease rule:** a leader drops its read-authority holder round when it
-  quiesces, so lease reads use ReadIndex until a fresh round reaches quorum
-  after it wakes ([read authority](reads-and-time.md#read-authority)).
+- **Lease rule:** a quiesced leader keeps its read-authority round and serves
+  lease reads from it while it is valid, without waking. It cannot renew while
+  asleep: renewal is read-driven and its request wakes the group
+  ([read authority](reads-and-time.md#read-authority)).
 - **Named limit:** a ping, like any frame, proves only that the peer's process
   and transport are alive, not that a given group's lane makes progress. A live
   node with one stuck lane keeps the groups it leads asleep. A client request
