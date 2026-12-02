@@ -54,6 +54,10 @@ type DurableRequestWave struct {
 	// authenticated completion. Exactly one of Settle or the fixed
 	// Transition/Cursor pair is accepted.
 	Settle DurableRequestWaveSettlement
+	// Renewed returns the newer lease the request's renewal driver installed
+	// for the same acquisition, controller and epoch as the given lease, read
+	// from that renewal's own completion proof; nil when nothing renews.
+	Renewed func(executionpin.LeaseCertificate) (executionpin.LeaseCertificate, bool)
 }
 
 type DurableRequestWaveSettlement func(observation []byte) (transition uint32, cursor []byte, err error)
@@ -194,7 +198,7 @@ func (runner *DurableRequestLifecycleRunner) RunWave(
 	// One leader ReadIndex proof admits the complete persisted wave. Every
 	// physical command additionally carries the pin digest/controller epoch and
 	// is rejected locally by participant state if a takeover superseded it.
-	if err = runner.fenceWaveSideEffect(ctx, wave); err != nil {
+	if err = runner.fenceWaveSideEffect(ctx, &wave); err != nil {
 		return DurableRequestWaveResult{}, err
 	}
 	return runner.runAdmittedWave(ctx, wave, keyDigest)
@@ -230,7 +234,7 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 		return DurableRequestWaveResult{}, err
 	}
 	stage = "execution fence"
-	if err = runner.fenceWaveSideEffect(ctx, wave); err != nil {
+	if err = runner.fenceWaveSideEffect(ctx, &wave); err != nil {
 		return DurableRequestWaveResult{}, err
 	}
 	stage = "head"
@@ -1047,7 +1051,7 @@ func durableRequestRouteMatchesTarget(
 
 func (runner *DurableRequestLifecycleRunner) fenceWaveSideEffect(
 	ctx context.Context,
-	wave DurableRequestWave,
+	wave *DurableRequestWave,
 ) error {
 	// The hidden pin belongs to the gateway service, not the data principal.
 	// Scope delegation to this read: participant proposals retain the original
@@ -1062,6 +1066,20 @@ func (runner *DurableRequestLifecycleRunner) fenceWaveSideEffect(
 	read, err := runner.pinFencer.ValidateExecutionPinFence(
 		ctx, wave.ExecutionPinRoute, wave.ExecutionPinLease, wave.ExecutionPinLease.Applied,
 	)
+	var advanced *durableExecutionPinAdvancedError
+	if errors.As(err, &advanced) && read.Found && wave.Renewed != nil {
+		// The request's renewal driver moved the lease while this wave was
+		// being built. When the pin now holds exactly the lease that renewal's
+		// completion proof installed, for the same acquisition, controller and
+		// epoch, the wave adopts it and this same read admits it: the commands
+		// already carry that epoch, so nothing about them changes.
+		if renewed, ok := wave.Renewed(wave.ExecutionPinLease); ok &&
+			durableRequestPinRenewalOf(wave.ExecutionPinLease, renewed) &&
+			executionpin.ValidateSideEffectFence(renewed, read.Record, read.Applied, read.CommitClock) == nil {
+			wave.ExecutionPinLease = renewed
+			err = nil
+		}
+	}
 	if err != nil {
 		return errors.Join(err, ErrDurableRequestConflict)
 	}
@@ -1071,6 +1089,16 @@ func (runner *DurableRequestLifecycleRunner) fenceWaveSideEffect(
 		return errors.Join(&durableExecutionPinAdvancedError{}, ErrDurableRequestConflict)
 	}
 	return nil
+}
+
+// durableRequestPinRenewalOf reports whether renewed is a later lease of the
+// same acquisition held by the same controller at the same epoch as current:
+// a renewal, never a takeover.
+func durableRequestPinRenewalOf(current, renewed executionpin.LeaseCertificate) bool {
+	return current.Valid() && renewed.Valid() && renewed.PinID == current.PinID &&
+		renewed.AcquireCertificateDigest == current.AcquireCertificateDigest &&
+		renewed.Controller == current.Controller && renewed.ControllerEpoch == current.ControllerEpoch &&
+		renewed.Revision > current.Revision
 }
 
 func validateDurableRequestWave(wave DurableRequestWave) (requestledger.Digest, error) {

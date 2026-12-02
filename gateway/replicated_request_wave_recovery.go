@@ -140,7 +140,7 @@ func (runner *DurableRequestLifecycleRunner) ResumeAdvancedWave(
 	if err != nil {
 		return err
 	}
-	if err = runner.fenceWaveSideEffect(ctx, wave); err != nil {
+	if err = runner.fenceWaveSideEffect(ctx, &wave); err != nil {
 		return err
 	}
 	_, err = runner.runAdmittedWave(ctx, wave, keyDigest)

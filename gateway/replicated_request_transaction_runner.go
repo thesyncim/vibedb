@@ -1107,6 +1107,9 @@ func (progress *durableDistributedProgress) command(
 		SettledRoutePin:   progress.settledRoutePin,
 		Ordinal:           ordinal, Target: target, Command: exact,
 	}
+	if progress.pinHold != nil {
+		wave.Renewed = progress.pinHold.Renewed
+	}
 	progress.settledRoutePin = requestledger.Digest{}
 	wave.Settle = func(observation []byte) (uint32, []byte, error) {
 		code, value, decodeErr := durableDistributedCompletion(exact, control, observation)
