@@ -139,8 +139,10 @@ SELECT pg_stat_statements_reset();
   check constraint or a value of the wrong column type, `40001`
   serialization, `54000` resource cap, `53200` node memory (a share
   refusal, a shed statement, a tripped memory watermark at the gateway or
-  an RF3 shard, or a shard read whose bounded read admission stayed full
-  through the gateway's retries; retry later), `53100` free-disk watermark (retry later),
+  an RF3 shard, a shard read whose bounded read admission stayed full
+  through the gateway's retries, or a cluster write that could not reserve
+  its request execution memory before its deadline, in which case nothing
+  was written; retry later), `53100` free-disk watermark (retry later),
   `57014` cancellation/timeout, `08P01`
   protocol violation, `40003` unknown outcome (reconnect and reconcile; never
   blind-retry). On the cluster endpoint the shard reports a write it refuses

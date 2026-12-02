@@ -130,6 +130,24 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	nativeTrace   [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
 	nativeNext    int
 	nativeCount   int
+	// roundTrips counts, by operation, the round trips this caller made that
+	// a member answered for itself: a NotLeader redirect, an outcome-unknown
+	// reply or a transport failure is not counted.
+	roundTrips [multiGroupRF3RoundTripOperations]int
+}
+
+// multiGroupRF3RoundTripOperations bounds the replicated operations counted
+// per round tripper; it exceeds every shardservice.ReplicatedOperation.
+const multiGroupRF3RoundTripOperations = 64
+
+// countedRoundTrips returns the round trips since the last reset, by
+// operation, and resets the count.
+func (client *multiGroupRequestLedgerRF3RoundTripper) countedRoundTrips() [multiGroupRF3RoundTripOperations]int {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	counted := client.roundTrips
+	client.roundTrips = [multiGroupRF3RoundTripOperations]int{}
+	return counted
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) recordNativeResult(
@@ -147,6 +165,10 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) recordNativeResult(
 	client.nativeTrace[client.nativeNext] = trace
 	client.nativeNext = (client.nativeNext + 1) % len(client.nativeTrace)
 	client.nativeCount = min(client.nativeCount+1, len(client.nativeTrace))
+	if err == nil && response != nil && response.Kind != shardservice.ReplicatedNotLeader &&
+		response.Kind != shardservice.ReplicatedOutcomeUnknown {
+		client.roundTrips[int(operation)%len(client.roundTrips)]++
+	}
 }
 
 func newMultiGroupRequestLedgerRF3RoundTripper(
