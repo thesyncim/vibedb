@@ -297,6 +297,11 @@ func (m *Machine) applyNormalBatch(
 		m.batchTelemetry = telemetry
 		normalBatchWorkspacePool.Put(batch)
 	}()
+	window := m.beforeImages
+	if window != nil {
+		window.staging.begin()
+		batch.plan.beforeImages = &window.staging
+	}
 	batch.system.resetPoint(systemBase)
 	if !batch.prepareRelationOverlays(relationSnapshots) {
 		return 0, raftmodel.Publication{}, m.fail(ErrInconsistentSnapshot)
@@ -515,8 +520,26 @@ func (m *Machine) applyNormalBatch(
 			deferredErr = ErrAdmissionBound
 			break
 		}
+		pendingMark := -1
+		if staging := batch.plan.beforeImages; staging != nil && len(plan.changes) != 0 {
+			// The entry's before-images become pending at its own commit
+			// clock; they reach the window only after the batch is durable.
+			pendingMark = len(staging.pending)
+			if deferredErr = staging.accept(m.relations, &plan, next.CommitClock, meta.Index); deferredErr != nil {
+				staging.truncate(pendingMark)
+				batch.system.rollback(systemMark)
+				for ordinal := range m.relations {
+					batch.relationOverlay(ordinal).rollback(batch.relationMarks[ordinal])
+					batch.attemptedOverlay(ordinal).rollback(batch.attemptedMarks[ordinal])
+				}
+				break
+			}
+		}
 		if len(originalCompletion) != 0 {
 			if deferredErr = completions.Store(planned, originalCompletion); deferredErr != nil {
+				if pendingMark >= 0 {
+					batch.plan.beforeImages.truncate(pendingMark)
+				}
 				batch.system.rollback(systemMark)
 				for ordinal := range m.relations {
 					batch.relationOverlay(ordinal).rollback(batch.relationMarks[ordinal])
@@ -655,6 +678,9 @@ func (m *Machine) applyNormalBatch(
 		observer(AttemptedMutationKeys{changes: batch.keys}, updateErr)
 	}
 	if updateErr != nil {
+		if window != nil && beforeImageFaultInjected == beforeImageFaultCommitBeforePersist {
+			window.commitStaged(working.CommitClock)
+		}
 		if completions != nil {
 			completions.Reset()
 		}
@@ -692,6 +718,10 @@ func (m *Machine) applyNormalBatch(
 	firstState := !m.initialized
 	m.initialized = true
 	m.publication = m.publicationFromState(working)
+	if window != nil {
+		window.commitStaged(working.CommitClock)
+		m.ageBeforeImages(window, working.CommitClock)
+	}
 	if firstState {
 		if err := m.certifyFirstStateLocked(); err != nil {
 			return 0, raftmodel.Publication{}, err

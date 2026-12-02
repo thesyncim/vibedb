@@ -442,6 +442,9 @@ type Options struct {
 	// stays exactly as certified; a machine that deferred a capture this way
 	// is fenced from apply.
 	candidateProof bool
+	// beforeImagePool replaces the process-wide before-image pool; only
+	// tests set it.
+	beforeImagePool *beforeImagePool
 	// TransitionCaptureTarget reserves an authenticated target in the
 	// fixed checkpoint membership before capture begins. A non-nil capture must
 	// name this exact target. It may be installed later under the Machine lock.

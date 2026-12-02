@@ -72,7 +72,10 @@ type Machine struct {
 	// preparedHolds holds the prepare timestamps that keep the closed
 	// timestamp below them; see closed_timestamp.go.
 	preparedHolds preparedHolds
-	routeGate              *routegate.Machine
+	// beforeImages is the as-of window, nil while disarmed; see
+	// before_images.go.
+	beforeImages           *beforeImageWindow
+	routeGate             *routegate.Machine
 	routeGateMaxRecords    uint64
 	applyCut               durable.DatabaseSnapshot
 	capture                TransitionCapture
