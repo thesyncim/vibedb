@@ -253,6 +253,56 @@ func TestCheckpointGroupReadAfterWriteSyncCounts(t *testing.T) {
 	}
 }
 
+// TestCheckpointGroupCurrentReadsAllocationFree keeps the warmed point read
+// and current scan of a group member allocation-free while the group carries
+// an uncertified suffix.
+func TestCheckpointGroupCurrentReadsAllocationFree(t *testing.T) {
+	for _, mode := range readFenceModes() {
+		t.Run(mode.name, func(t *testing.T) {
+			f := newReadFenceGroup(t, mode.walBacked, 1<<20)
+			f.apply(t, func(ub *WriteBatch) error {
+				for i := range 200 {
+					if err := ub.Put(readFenceKey(i), readFenceDoc(i, 0)); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err := f.group.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+			f.apply(t, func(ub *WriteBatch) error { return ub.Put(readFenceKey(3), readFenceDoc(3, 1)) })
+			key := readFenceKey(3)
+			point := make([]byte, 0, 256)
+			var scratch []byte
+			visit := func(_, _ []byte) error { return nil }
+			var err error
+			// Warm: the first scan may fold a deferred lane and size scratch.
+			if scratch, err = f.user.RangeRawCurrentBuffer(scratch, visit); err != nil {
+				t.Fatal(err)
+			}
+			syncs := f.syncs()
+			if allocs := testing.AllocsPerRun(100, func() {
+				if _, _, err := f.user.AppendRaw(point[:0], key); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("point read allocated %.1f times per run", allocs)
+			}
+			if allocs := testing.AllocsPerRun(20, func() {
+				if scratch, err = f.user.RangeRawCurrentBuffer(scratch, visit); err != nil {
+					t.Fatal(err)
+				}
+			}); allocs != 0 {
+				t.Fatalf("current scan allocated %.1f times per run", allocs)
+			}
+			if got := f.syncs() - syncs; got != 0 {
+				t.Fatalf("warmed reads issued %d syncs", got)
+			}
+		})
+	}
+}
+
 // checkpointCount is the number of group checkpoints that advanced the
 // certificate or root vector: cadence, pressure, marker, explicit, and the
 // certification-only structural path each count once.

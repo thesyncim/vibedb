@@ -517,4 +517,3 @@ func TestCheckpointGroupReadFoldsUncertifiedSuffixCrashRecovery(t *testing.T) {
 		})
 	}
 }
-
