@@ -105,9 +105,8 @@ lane).
   unknown outcome (`TestDurableRequestServiceWaitsOutALeaderlessGroup`). A
   recovery attempt and a call without a deadline still report the gap at
   once. A lost execution-pin Recover round is retried until the context ends,
-  not for a fixed round count, and the session Retire and Release that clean
-  up after a settled wave are replayed byte for byte until they settle, so an
-  unknown Retire cannot fail a request whose decision settled.
+  not for a fixed round count
+  (`TestDurableRequestPinRecoverOutlastsLostRounds`).
 - **Abandoned requests:** A gateway background driver settles requests whose
   client stopped retrying, so their prepared intents and ledger reservation
   do not outlive the client. Each pass reads one bounded page of every

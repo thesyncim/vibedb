@@ -9,7 +9,6 @@ import (
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/raftserve"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -282,21 +281,5 @@ func (runner *DurableRequestLifecycleRunner) cleanupRouteGateSession(ctx context
 	if err != nil {
 		return err
 	}
-	// Cleanup settles a wave that already completed: its Retire and Release
-	// are derived from the released pin byte for byte, so a replay after an
-	// unknown outcome either applies or finds its own retained result. An
-	// unknown outcome is a leader change, not a reason to report the request
-	// unresolved; it is replayed until it settles or ctx ends.
-	for attempt := 0; ; attempt++ {
-		err = runner.gateSessions.cleanup(ctx, route, wave, pin)
-		// A structural route change (the route error without a serving-fence
-		// change) can never settle on this route; it is reported as is.
-		if err == nil || !errors.Is(err, raftservice.ErrOutcomeUnknown) || ctx.Err() != nil ||
-			errors.Is(err, ErrReplicatedRoute) && !errors.Is(err, raftservice.ErrServingFence) {
-			return err
-		}
-		if waitErr := waitReplicatedFailoverRetry(ctx, attempt); waitErr != nil {
-			return errors.Join(err, waitErr)
-		}
-	}
+	return runner.gateSessions.cleanup(ctx, route, wave, pin)
 }
