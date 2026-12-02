@@ -1421,7 +1421,7 @@ func (m *Machine) planTargetTransition(
 		if existing.PrepareTimestamp.IsEmpty() ||
 			control.CommitTimestamp.Less(existing.PrepareTimestamp) {
 			// Admission refuses the proposal outright; a copy that reaches
-			// the log through another leader settles as a conflict.
+			// the log through another leader leaves the participant unchanged.
 			plan = transactionConflict(plan)
 			plan.command.refusal = ErrCommitBelowPrepare
 			return plan, nil

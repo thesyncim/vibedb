@@ -11,10 +11,11 @@ disk restore-operation=format=1;header=96+staging-permit;certificate=same-build-
 disk scaling-intent=completed-total+internal-subset;parent-atomic-with-child;history-independent;unplaced=complete-only+scale-out-or-rebalance
 disk sealed-sidecars=format=0;capacity=strict-bit0+portable-bit1;portable-requires-sealed
 disk sql-catalog=format=0;codec=vibejson;unknown-fields=reject
+disk transaction-commit-timestamp=decision+apply-release-command-48+wall-i64+logical-i32;control=372+commit-ts-360;target-prepare-ts=268;completion-result=36+ts-24;request-result=172+commit-ts-160;commit-clock=max-entry-clock-commit-ts;below-prepare=refused
 wire backup-export=request=160;response=352;group-cut=280+ownership-epoch+owned-range
 wire build-preface=bytes=104;endian=big;grammar=exact
 wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;closed-timestamp=kind-3+payload-108+voter-to-member+quorum-barrier-proof;snapshot-state=2;entry-stamp=hlc-prefix-uvarint+delta-on-commit-clock
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS
 wire shard-control=identity=mtls;frames=current
-wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16
+wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16;transaction-recovery-summary=146+prepare-ts-122+commit-ts-134
 wire shard-sql=identity=mtls;frames=current;mutation-images=marker-e4;read-follower=policy-3+marker-ea+u64-floor;sql-param-types=marker-e3+u32-count+u8-vector
