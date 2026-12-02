@@ -18,13 +18,13 @@ const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
 	// lifecycle CASes, payload staging and cleanup, execution-pin and
 	// session commands, route-gate commands, and the six participant
-	// commands. It does not vary between runs.
+	// commands.
 	durableSQLTwoGroupWriteProposals = 108
 	// durableSQLTwoGroupWriteRoundTrips counts every round trip except
 	// probes: the proposals plus ledger, execution-pin and route-gate reads.
-	// A read retried behind a slow apply can add one or two, so the fewest
-	// of three writes is compared.
 	durableSQLTwoGroupWriteRoundTrips = 188
+	// A proposal or read retried behind a slow apply (seen under -race) adds
+	// one or two, so both counts are compared as the fewest of three writes.
 )
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of
@@ -47,7 +47,7 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 		return fixture.gateway.client.countedRoundTrips()
 	}
 	write(0xd0, "warm")
-	fewest := -1
+	fewest, fewestProposals := -1, -1
 	for round := range 3 {
 		counted := write(byte(0xd1+round), fmt.Sprintf("count-%d", round))
 		total := 0
@@ -63,13 +63,16 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 		}
 		t.Logf("round %d: %d round trips and %d probes:%s", round, total,
 			counted[shardservice.ReplicatedProbe], shape.String())
-		if proposals := counted[shardservice.ReplicatedPropose]; proposals != durableSQLTwoGroupWriteProposals {
-			t.Errorf("round %d: a two-group write made %d proposals, want %d",
-				round, proposals, durableSQLTwoGroupWriteProposals)
+		if proposals := counted[shardservice.ReplicatedPropose]; fewestProposals < 0 || proposals < fewestProposals {
+			fewestProposals = proposals
 		}
 		if fewest < 0 || total < fewest {
 			fewest = total
 		}
+	}
+	if fewestProposals != durableSQLTwoGroupWriteProposals {
+		t.Errorf("a two-group write made at fewest %d proposals, want %d",
+			fewestProposals, durableSQLTwoGroupWriteProposals)
 	}
 	if fewest != durableSQLTwoGroupWriteRoundTrips {
 		t.Errorf("a two-group write made at fewest %d round trips, want %d",
