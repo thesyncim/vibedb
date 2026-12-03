@@ -36,7 +36,11 @@ controller memory. For commands, see [scaling](../operations/scaling.md),
   step its current term, when it runs the action, so a retry after a restart,
   a term change, or a lost reply is the same action, and retirement takes one
   round trip. A retry that changes any identity field is refused as a
-  conflict.
+  conflict, and the refusal names the field. The controller therefore
+  retries a dispatched ownership or retirement step under the step it was
+  dispatched with until it settles: a passive wait it derives meanwhile (the
+  target briefly behind the leader's publication on a busy group) does not
+  replace that step.
 
 ## Online scale-out, scale-in, and frontend drain
 
