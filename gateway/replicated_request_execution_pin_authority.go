@@ -15,23 +15,37 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
-// DurableRequestExecutionPinTerm is the lease term a holder requests, on the
-// ledger-home group's replicated commit clock. Unrelated writes never end a
-// lease. The holder renews once half the term or less remains, so a request
-// that finishes within half a term proposes no renewal at all; a replacement
-// controller can take an abandoned pin over once the replicated clock reaches
-// the expiry. The term decides only how soon an abandoned request is
-// recovered: safety rests on the replicated expiry check and the controller
-// epoch, never on this value or a local clock.
+// DurableRequestExecutionPinTerm is the lease term a holder requests when it
+// renews or takes a pin over, on the ledger-home group's replicated commit
+// clock. Unrelated writes never end a lease. A renewed or recovered lease is
+// renewed once half this term or less remains; a replacement controller can
+// take an abandoned pin over once the replicated clock reaches the expiry.
+// The terms decide only how soon an abandoned request is recovered: safety
+// rests on the replicated expiry check and the controller epoch, never on
+// these values or a local clock.
 //
 // Twenty seconds leaves a renewal ten seconds to land, which a single
 // proposal on a loaded group needs: with a five-second term, renewals under
 // 32 concurrent two-group writes lapsed and fell back to Recover.
 const DurableRequestExecutionPinTerm = 20 * time.Second
 
+// DurableRequestExecutionPinInitialTerm is the lease term of the pin a
+// request acquires at Begin, inside its Create or through its pin session. A
+// request abandoned right after Begin is taken over once this term passes on
+// the replicated clock, not a full term later. The holder renews an initial
+// lease, which is the only lease at revision 1, once half of this term or less
+// remains, and that renewal asks for the full DurableRequestExecutionPinTerm,
+// so a request that outlives its initial lease reaches the long term without
+// a takeover.
+const DurableRequestExecutionPinInitialTerm = 5 * time.Second
+
 // durableRequestPinRenewWithin is the remaining lease at or below which the
-// holder renews before its next side effect.
+// holder renews a renewed or recovered lease before its next side effect.
 const durableRequestPinRenewWithin = uint64(DurableRequestExecutionPinTerm / 2)
+
+// durableRequestPinInitialRenewWithin is the remaining lease at or below which
+// the holder renews its initial lease.
+const durableRequestPinInitialRenewWithin = uint64(DurableRequestExecutionPinInitialTerm / 2)
 
 // DurableRequestExecutionPinSessionFactory opens the journal-backed,
 // serialized session for one ledger-home group. Reopening after an
@@ -176,24 +190,12 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
 			errors.Join(err, pinErr, ErrDurableRequestConflict)
 	}
-	if execution.terminalCut != nil {
-		if err = validateDurableRequestPreparedCut(execution, *execution.terminalCut); err != nil {
-			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
-		}
-		if execution.terminalCut.SchemaPin.Revision != 0 {
-			if renewOnly {
-				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
-			}
-			if _, err := durableRequestTerminalReleaseCommand(execution, *execution.terminalCut); err != nil {
-				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
-			}
-			proof, err := executionpin.OpenCompletion(execution.terminalCut.SchemaPin.Completion)
-			if err != nil {
-				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, err
-			}
-			// The same ledger commit owns the released pin and this proof.
-			// Recovery needs no gateway session or fresh side-effect authority.
-			return route, proof.Acquire, proof.Lease, nil
+	if !renewOnly {
+		// A request this gateway acquired through its ledger Create has no
+		// pin session: its live lease is used as read, with no session to
+		// open, and any later transition opens one.
+		if acquire, lease, held := authority.heldWithoutSession(ctx, execution, route, binding, pin); held {
+			return route, acquire, lease, nil
 		}
 	}
 	session, principal, releaseSession, openErr := authority.sessions.OpenExecutionPinSession(ctx, execution, route)
@@ -246,7 +248,13 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, readErr
 		}
 		now := authority.now()
-		nextExpiry, expiryOK := durableRequestPinNextExpiry(read.CommitClock, now)
+		// The first Acquire asks for the initial term; a renewal or a takeover
+		// asks for the full term.
+		term := DurableRequestExecutionPinInitialTerm
+		if read.Found {
+			term = DurableRequestExecutionPinTerm
+		}
+		nextExpiry, expiryOK := durableRequestPinNextExpiry(read.CommitClock, now, term)
 		if !expiryOK {
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, ErrDurableRequestBound
 		}
@@ -332,6 +340,93 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 	}
 }
 
+// durableRequestPinSessionlessFactory is the part of a session factory that
+// lets a gateway use a lease it holds without opening a pin session.
+type durableRequestPinSessionlessFactory interface {
+	ExecutionPinPrincipal() serviceauthz.Authority
+	ExecutionPinSessionPresent(DurableRequestTypedExecutionContext) (bool, error)
+}
+
+// heldWithoutSession returns this controller's live, not yet due lease when
+// the gateway has no pin session for the request, so there is no pending pin
+// command whose later apply could change the lease. Every other case opens
+// the session and decides there.
+func (authority *NativeDurableRequestExecutionPinAuthority) heldWithoutSession(
+	ctx context.Context,
+	execution DurableRequestTypedExecutionContext,
+	route ReplicatedRoute,
+	binding executionpin.Binding,
+	pin executionpin.PinID,
+) (executionpin.AcquireCertificate, executionpin.LeaseCertificate, bool) {
+	factory, ok := authority.sessions.(durableRequestPinSessionlessFactory)
+	if !ok {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	principal := factory.ExecutionPinPrincipal()
+	present, err := factory.ExecutionPinSessionPresent(execution)
+	if err != nil || present || !principal.Valid() {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	authorizedCtx, err := serviceauthz.WithAuthority(ctx, principal)
+	if err != nil {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	read, err := authority.executor.ReadExecutionPin(authorizedCtx, route, ReplicatedExecutionPinRead{
+		Pin: pin, MinimumApplied: 1,
+	})
+	if err != nil || !read.Found || read.Record.Binding != binding {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	acquire, acquireOK := read.Record.AcquireCertificate()
+	lease, leaseOK := read.Record.LeaseCertificate()
+	renewClock := read.CommitClock
+	if now := authority.now(); now > renewClock.WallTime {
+		renewClock = hlc.Timestamp{WallTime: now}
+	}
+	if !acquireOK || !leaseOK ||
+		executionpin.ValidateSideEffectFence(lease, read.Record, read.Applied, read.CommitClock) != nil ||
+		!durableRequestPinControllerMatches(lease, principal) || durableRequestPinNeedsRenewal(lease, renewClock) {
+		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
+	}
+	return acquire, lease, true
+}
+
+// ledgerAcquireCommand is the exact pin Acquire a fused Create-and-Acquire
+// carries for execution: this gateway as controller at epoch 1, with an
+// expiry one initial term past the local clock hint. Apply admits the expiry on the
+// ledger-home group's commit clock; one it refuses leaves Create unapplied
+// too, and the gateway then proposes the two steps separately.
+func (authority *NativeDurableRequestExecutionPinAuthority) ledgerAcquireCommand(
+	execution DurableRequestTypedExecutionContext,
+) ([]byte, error) {
+	if authority == nil {
+		return nil, ErrDurableRequest
+	}
+	factory, ok := authority.sessions.(durableRequestPinSessionlessFactory)
+	if !ok {
+		return nil, ErrDurableRequest
+	}
+	principal := factory.ExecutionPinPrincipal()
+	binding, err := BuildDurableRequestExecutionPinBinding(execution)
+	if err != nil {
+		return nil, err
+	}
+	pin, err := executionpin.DerivePinID(binding)
+	if err != nil || !principal.Valid() {
+		return nil, errors.Join(err, ErrDurableRequest)
+	}
+	expiry, ok := durableRequestPinNextExpiry(hlc.Timestamp{}, authority.now(), DurableRequestExecutionPinInitialTerm)
+	if !ok {
+		return nil, ErrDurableRequestBound
+	}
+	return executionpin.AppendCommand(nil, executionpin.Command{
+		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
+		AuthorityNode: executionpin.ID(principal.Node), AuthorityGeneration: principal.Generation,
+		NextController: executionpin.ID(principal.Node), NextControllerEpoch: 1,
+		NextLeaseExpiry: expiry,
+	})
+}
+
 // durableRequestPinProofLease returns the acquisition and lease certificates
 // an applied Acquire, Renew or Recover installed, read from its completion
 // proof. The session already bound the completion to the exact command; the
@@ -404,29 +499,39 @@ func durableRequestPinRecoverable(record executionpin.Record, clock hlc.Timestam
 		now >= 0 && uint64(now) >= record.LeaseExpiry
 }
 
-// durableRequestPinNeedsRenewal reports whether a live lease has at most
-// durableRequestPinRenewWithin left on the observed replicated clock.
+// durableRequestPinNeedsRenewal reports whether a live lease has at most its
+// renewal threshold left on the observed replicated clock.
 func durableRequestPinNeedsRenewal(lease executionpin.LeaseCertificate, clock hlc.Timestamp) bool {
 	if clock.WallTime < 0 || uint64(clock.WallTime) >= lease.LeaseExpiry {
 		return true
 	}
-	return lease.LeaseExpiry-uint64(clock.WallTime) <= durableRequestPinRenewWithin
+	return lease.LeaseExpiry-uint64(clock.WallTime) <= durableRequestPinRenewThreshold(lease)
 }
 
-// durableRequestPinNextExpiry is the expiry a holder requests: one term past
-// the later of the observed replicated clock and the local clock hint, so a
+// durableRequestPinRenewThreshold is the remaining lease at or below which the
+// holder renews: half the initial term for the initial lease, which Acquire
+// installs at revision 1, and half the full term for a renewed or recovered
+// lease.
+func durableRequestPinRenewThreshold(lease executionpin.LeaseCertificate) uint64 {
+	if lease.Revision == 1 {
+		return durableRequestPinInitialRenewWithin
+	}
+	return durableRequestPinRenewWithin
+}
+
+// durableRequestPinNextExpiry is the expiry a holder requests: term past the
+// later of the observed replicated clock and the local clock hint, so a
 // request on an idle group, whose replicated clock may be far behind, is not
 // already expired when it applies.
-func durableRequestPinNextExpiry(clock hlc.Timestamp, now int64) (uint64, bool) {
+func durableRequestPinNextExpiry(clock hlc.Timestamp, now int64, term time.Duration) (uint64, bool) {
 	base := clock.WallTime
 	if now > base {
 		base = now
 	}
-	term := int64(DurableRequestExecutionPinTerm)
-	if base <= 0 || base > math.MaxInt64-term {
+	if term <= 0 || base <= 0 || base > math.MaxInt64-int64(term) {
 		return 0, false
 	}
-	return uint64(base + term), true
+	return uint64(base + int64(term)), true
 }
 
 var _ DurableRequestExecutionPinAuthority = (*NativeDurableRequestExecutionPinAuthority)(nil)

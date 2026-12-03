@@ -184,15 +184,17 @@ func (f *renewerFixture) pass() int {
 
 // A request whose one wave is held longer than the whole lease term keeps
 // its lease and its epoch: the gateway's renewal driver renews it on the
-// request's own schedule, not at wave fence points. Releasing the hold, as a
-// finished or cancelled request does, stops renewals; the lease then lapses
-// and the next acquisition recovers it with a new epoch.
+// request's own schedule, not at wave fence points. The pin starts on the
+// short initial term and the first renewal extends it to the full term, with
+// no takeover. Releasing the hold, as a finished or cancelled request does,
+// stops renewals; the lease then lapses and the next acquisition recovers it
+// with a new epoch.
 func TestDurableRequestPinRenewerKeepsALongWaveLeaseUntilReleased(t *testing.T) {
 	f := newRenewerFixture(t)
 	execution := f.acquire(t)
 	first := execution.ExecutionPinLease
-	if first.ControllerEpoch != 1 || first.LeaseExpiry != uint64(30*time.Second) {
-		t.Fatalf("acquired lease = %+v", first)
+	if first.ControllerEpoch != 1 || first.Revision != 1 || first.LeaseExpiry != uint64(15*time.Second) {
+		t.Fatalf("acquired lease = %+v, want the 5 s initial term", first)
 	}
 	hold := f.authority.HoldExecutionPin()
 	// Drive the scheduler by hand: mark it running so Update starts no
@@ -200,14 +202,28 @@ func TestDurableRequestPinRenewerKeepsALongWaveLeaseUntilReleased(t *testing.T) 
 	f.authority.renewer.running = true
 	hold.Update(execution)
 
-	// Nothing is due before half the 20 s term remains.
-	f.advance(19 * time.Second)
+	// Nothing is due before half the 5 s initial term remains.
+	f.advance(12 * time.Second)
 	if renewed := f.pass(); renewed != 0 {
-		t.Fatalf("renewed %d holds with more than half the term left", renewed)
+		t.Fatalf("renewed %d holds with more than half the initial term left", renewed)
 	}
-	// The wave stays in flight from 10 s to 55 s, well past the original
-	// 30 s expiry and the full 20 s term.
-	for _, at := range []time.Duration{20500 * time.Millisecond, 30600 * time.Millisecond, 40700 * time.Millisecond, 50800 * time.Millisecond, 55 * time.Second} {
+	// The first renewal asks for the full 20 s term.
+	f.advance(12600 * time.Millisecond)
+	if renewed := f.pass(); renewed != 1 {
+		t.Fatalf("renewed %d holds once the initial lease was due", renewed)
+	}
+	if record := f.client.pin(); record.ControllerEpoch != 1 || record.LeaseRevision != 2 ||
+		record.LeaseExpiry != uint64(12600*time.Millisecond+DurableRequestExecutionPinTerm) {
+		t.Fatalf("first renewal = %+v, want the full term at the same epoch", record)
+	}
+	// Nothing is due before half the full term remains.
+	f.advance(22 * time.Second)
+	if renewed := f.pass(); renewed != 0 {
+		t.Fatalf("renewed %d holds with more than half the full term left", renewed)
+	}
+	// The wave stays in flight from 10 s to 50 s, well past the initial 15 s
+	// expiry and the full 20 s term.
+	for _, at := range []time.Duration{22700 * time.Millisecond, 32800 * time.Millisecond, 42900 * time.Millisecond, 50 * time.Second} {
 		f.advance(at)
 		f.pass()
 		record := f.client.pin()
@@ -260,7 +276,7 @@ func TestDurableRequestPinTransitionReturnsItsProofLease(t *testing.T) {
 	if reads != 1 || execution.ExecutionPinLease != mustLease(t, record) {
 		t.Fatalf("acquire read the pin %d times; lease %+v", reads, execution.ExecutionPinLease)
 	}
-	f.advance(21 * time.Second)
+	f.advance(13 * time.Second)
 	lease, err := f.authority.RenewIfDue(t.Context(), execution)
 	f.client.mu.Lock()
 	reads = f.client.reads

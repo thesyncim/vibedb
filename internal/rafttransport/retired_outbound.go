@@ -16,6 +16,11 @@ var errRetiredOutboundDestination = errors.New("rafttransport: outbound destinat
 // without stopping the control service that certifies its final retirement.
 var errRetiredOutboundSource = errors.New("rafttransport: outbound source was removed")
 
+// ErrRetiredSourceResponse marks an inbound heartbeat response from a member
+// the committed configuration has removed. A receiver drops that frame and
+// keeps the stream: the sender may not have applied its removal yet.
+var ErrRetiredSourceResponse = errors.New("rafttransport: heartbeat response from a removed member")
+
 func retiredOutboundSource(view *authorityView, message *pb.Message) bool {
 	if view == nil || message == nil || !exactCompletedGrantCut(view.roles, view.grant) ||
 		view.grant.SourceMember == 0 || message.GetFrom() != view.grant.SourceMember {

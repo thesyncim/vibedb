@@ -229,6 +229,13 @@ sequenceDiagram
   macOS/non-Linux platforms stay on `ReadIndex`.
 - **Tradeoff:** Leader crash failover waits up to `D` for voter promises to
   expire before electing a replacement.
+- **Idle quiescence:** a leader never extends its lease while
+  [quiesced](replication.md#idle-quiescence). Quiescing leaves the current
+  round alone, so lease reads are served from it with the group still asleep
+  and no message sent. Renewal is driven by reads, and its request wakes the
+  group. After the round expires, the next read takes `ReadIndex`, which also
+  wakes the group, and starts a fresh round at once; lease reads resume when
+  that round reaches quorum. Voter promises are unchanged.
 
 ## Entry timestamps and the commit clock
 

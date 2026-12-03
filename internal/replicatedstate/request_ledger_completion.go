@@ -102,7 +102,9 @@ func validRequestLedgerCompletionResult(result RequestLedgerCompletionResult) bo
 		result.RangeIdentity == (requestledger.Digest{}) {
 		return false
 	}
-	if result.Operation != requestledger.OperationCreate && result.PlanningLeaseExpiryIndex != 0 {
+	creates := result.Operation == requestledger.OperationCreate ||
+		result.Operation == requestledger.OperationCreateAcquireExecutionPin
+	if !creates && result.PlanningLeaseExpiryIndex != 0 {
 		return false
 	}
 	switch result.ResultCode {
@@ -111,7 +113,7 @@ func validRequestLedgerCompletionResult(result RequestLedgerCompletionResult) bo
 		// not dispatch data and therefore must not masquerade as a durable
 		// ledger-state witness. A later retry may be admitted after space is
 		// reclaimed.
-		return result.Operation == requestledger.OperationCreate &&
+		return creates &&
 			result.Phase == requestledger.PhaseInvalid && result.Revision == 0 &&
 			result.StateDigest == (requestledger.Digest{}) &&
 			result.PlanningLeaseExpiryIndex == 0 && !result.ExactDuplicate
@@ -127,8 +129,7 @@ func validRequestLedgerCompletionResult(result RequestLedgerCompletionResult) bo
 		if !result.Phase.Valid() || result.Revision == 0 || result.StateDigest == (requestledger.Digest{}) {
 			return false
 		}
-		return result.Operation != requestledger.OperationCreate ||
-			result.ResultCode != ResultApplied || result.PlanningLeaseExpiryIndex != 0
+		return !creates || result.ResultCode != ResultApplied || result.PlanningLeaseExpiryIndex != 0
 	default:
 		return false
 	}

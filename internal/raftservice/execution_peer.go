@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -24,6 +25,11 @@ type AuthenticatedExecutionPeerOptions struct {
 	Receiver          rafttransport.OrdinaryReceiverOptions
 	HandshakeDeadline rafttransport.DeadlineFunc
 	MaxInboundStreams int
+	// TickInterval is the wall time of one Pulse. When nonzero it enables
+	// node-pair liveness: pings after LivenessBounds' idle interval, and a
+	// lapse or disconnect wakes only the quiesced groups the peer leads.
+	// Zero keeps the fallback of waking every group on a disconnect.
+	TickInterval time.Duration
 }
 
 type AuthenticatedExecutionPeerRuntime struct {
@@ -44,19 +50,23 @@ func NewAuthenticatedExecutionPeerRuntime(options AuthenticatedExecutionPeerOpti
 	if options.Registry == nil || options.Dial == nil || options.Listener == nil ||
 		options.HandshakeDeadline == nil || options.Execution.Outbound != nil ||
 		options.Execution.MembershipAuthority != nil || options.Transport.Registry != nil ||
-		options.Transport.Dialer != nil || options.Receiver.Registry != nil ||
+		options.Transport.Dialer != nil || options.Transport.BootIncarnation != 0 ||
+		options.Receiver.Registry != nil ||
 		options.Receiver.Handle != nil || identity.Node != options.Registry.LocalNode() ||
-		identity.TrustDomain != options.Registry.TrustDomain() {
+		identity.TrustDomain != options.Registry.TrustDomain() || options.Execution.Lanes == nil {
 		return nil, ErrInvalidPeerServer
 	}
 	var peerOwners atomic.Pointer[ExecutionOwners]
 	transportOptions := options.Transport
 	transportOptions.Registry = options.Registry
+	// The stream hello carries the same boot incarnation every lane binds
+	// into its quiescence markers and the pings carry.
+	transportOptions.BootIncarnation = options.Execution.Lanes.BootIncarnation()
 	transportOptions.Dialer = rafttransport.TLSOrdinaryDialer{TLS: options.TLS, Dial: options.Dial, HandshakeDeadline: options.HandshakeDeadline}
 	userTransportDisconnect := transportOptions.OnPeerDisconnect
 	transportOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
 		if active := peerOwners.Load(); active != nil {
-			active.NotifyPeerDisconnect()
+			active.peerDisconnected(node)
 		}
 		if userTransportDisconnect != nil {
 			userTransportDisconnect(node)
@@ -74,13 +84,17 @@ func NewAuthenticatedExecutionPeerRuntime(options AuthenticatedExecutionPeerOpti
 		_ = transport.Close()
 		return nil, err
 	}
+	owners.installLiveness(
+		options.Registry.LocalNode(), options.TickInterval, options.Transport.Peers,
+		options.Registry, transport,
+	)
 	peerOwners.Store(owners)
 	receiverOptions := options.Receiver
 	receiverOptions.Registry = options.Registry
 	receiverOptions.Handle = owners.HandleInbound
 	userReceiverDisconnect := receiverOptions.OnPeerDisconnect
 	receiverOptions.OnPeerDisconnect = func(node rafttransport.NodeID) {
-		owners.NotifyPeerDisconnect()
+		owners.peerDisconnected(node)
 		if userReceiverDisconnect != nil {
 			userReceiverDisconnect(node)
 		}

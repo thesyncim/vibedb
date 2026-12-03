@@ -47,7 +47,6 @@ type DurableRequestLifecycleCAS struct {
 	PlanPages       []requestledger.PlanPageRecord
 	Pending         requestledger.PendingWaveRecord
 	Continuation    requestledger.ContinuationRecord
-	Terminal        requestledger.TerminalRecord
 	Ack             requestledger.AckRequest
 	GC              requestledger.GCRequest
 	PayloadChunk    requestledger.PayloadChunkRecord
@@ -61,6 +60,9 @@ type DurableRequestLifecycleCAS struct {
 	PlanningCleanup requestledger.PlanningCleanupRequest
 	IssuerAdvance   requestledger.IssuerAdvanceRequest
 	IssuerOpen      requestledger.IssuerHighwaterRecord
+	// ExecutionPin is the exact execution-pin Acquire command a fused
+	// Create-and-Acquire carries.
+	ExecutionPin []byte
 }
 
 // DurableRequestLifecycleCASResult is the authenticated replicated result of
@@ -305,10 +307,6 @@ func durableRequestLifecycleCommand(
 		command.RequestDigest, command.PlanRoot = cas.Continuation.RequestDigest, cas.Continuation.PlanRoot
 		command.SubjectDigest = cas.Continuation.ContinuationDigest
 		command.Payload, err = requestledger.AppendContinuation(nil, cas.Continuation)
-	case requestledger.OperationComplete:
-		command.RequestDigest, command.PlanRoot = cas.Terminal.RequestDigest, cas.Terminal.PlanRoot
-		command.SubjectDigest = cas.Terminal.ResultDigest
-		command.Payload, err = requestledger.AppendTerminal(nil, cas.Terminal)
 	case requestledger.OperationAck:
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = requestledger.AckRequestDigest(cas.Ack)
@@ -362,14 +360,16 @@ func durableRequestLifecycleCommand(
 		if err == nil {
 			command.Payload, err = requestledger.AppendReleaseCleanup(nil, cas.RoutePin, cas.PayloadCleanup)
 		}
-	case requestledger.OperationPrepareTerminal:
+	case requestledger.OperationCreateAcquireExecutionPin:
+		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
+		command.SubjectDigest = requestledger.CreateAcquireDigest(cas.Head, cas.ExecutionPin)
+		command.Payload, err = requestledger.AppendCreateAcquire(nil, cas.Head, cas.ExecutionPin)
+	case requestledger.OperationPrepareReleaseComplete:
 		command.RequestDigest, command.PlanRoot = cas.Prepared.RequestDigest, cas.Prepared.PlanRoot
-		command.SubjectDigest = cas.Prepared.PreparedDigest
-		command.Payload, err = requestledger.AppendPreparedTerminal(nil, cas.Prepared)
-	case requestledger.OperationReleaseSchemaPin:
-		command.RequestDigest, command.PlanRoot = cas.SchemaPin.RequestDigest, cas.SchemaPin.PlanRoot
-		command.SubjectDigest = cas.SchemaPin.RecordDigest
-		command.Payload, err = requestledger.AppendSchemaPinRelease(nil, cas.SchemaPin)
+		command.SubjectDigest, err = requestledger.PrepareReleaseCompleteDigest(cas.Prepared, cas.SchemaPin)
+		if err == nil {
+			command.Payload, err = requestledger.AppendPrepareReleaseComplete(nil, cas.Prepared, cas.SchemaPin)
+		}
 	case requestledger.OperationRestartPlanning:
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = cas.PlanningRestart.NextPlanBuildID

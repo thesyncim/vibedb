@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -146,6 +147,8 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// nested operation, so a test can tell lease renewals and takeovers
 	// apart from the acquisition.
 	pinOperations [8]int
+	// pinCommands holds the answered execution-pin proposals, in order.
+	pinCommands []executionpin.Command
 }
 
 // multiGroupRF3RoundTripOperations bounds the replicated operations counted
@@ -189,6 +192,7 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) countPinOperation(
 	}
 	client.mu.Lock()
 	client.pinOperations[int(nested.Operation)%len(client.pinOperations)]++
+	client.pinCommands = append(client.pinCommands, nested)
 	client.mu.Unlock()
 }
 

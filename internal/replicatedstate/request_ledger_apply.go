@@ -61,9 +61,12 @@ type requestLedgerRows struct {
 	schemaPinFound    bool
 }
 
+// clock is the commit clock after the applying entry; only the fused
+// Create-and-Acquire reads it, for its pin lease.
 func (m *Machine) planRequestLedgerCommand(
 	outer replication.CommandView,
 	applied uint64,
+	clock hlc.Timestamp,
 	state State,
 	snapshot pointSnapshot,
 ) (requestLedgerCommandPlan, error) {
@@ -114,6 +117,9 @@ func (m *Machine) planRequestLedgerCommand(
 			return plan, ErrStateCorrupt
 		}
 		key = head.Key
+	} else if command.Operation == requestledger.OperationCreateAcquireExecutionPin {
+		fused, _ := command.CreateAcquire()
+		key = fused.Head.Key
 	} else if rows.ackFound {
 		key = rows.ack.Key
 	} else if rows.headFound {
@@ -162,6 +168,9 @@ func (m *Machine) planRequestLedgerCommand(
 	}
 	if command.Operation == requestledger.OperationCreate {
 		return m.planRequestLedgerCreate(plan, command, state, rows, snapshot)
+	}
+	if command.Operation == requestledger.OperationCreateAcquireExecutionPin {
+		return m.planRequestLedgerCreateAcquire(plan, outer, command, state, rows, snapshot, applied, clock)
 	}
 	if !rows.headFound || rows.head.KeyDigest != command.KeyDigest ||
 		rows.head.RequestDigest != command.RequestDigest || rows.head.PlanRoot != command.PlanRoot {
@@ -218,6 +227,8 @@ func (m *Machine) planRequestLedgerCommand(
 	case requestledger.OperationStageSinglePayload,
 		requestledger.OperationReleaseRoutePinCleanupPayload:
 		return planRequestLedgerFused(plan, command, rows, snapshot)
+	case requestledger.OperationPrepareReleaseComplete:
+		return planRequestLedgerPrepareReleaseComplete(plan, outer, command, rows, snapshot, applied)
 	default:
 		// The inner decoder has already accepted the canonical operation. A
 		// newer-but-not-yet-integrated lifecycle operation must fail closed as

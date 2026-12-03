@@ -136,7 +136,7 @@ See [durability](durability.md) for per-platform sync barriers.
   reported by `vibedb_hot_shard_unsplittable_sources` and no action is
   admitted ([topology changes](design/topology-changes.md#limitations)).
 - **Abandoned durable requests:** A gateway recovery driver drives a
-  coordinated Sealed or Prepared request whose client stopped retrying to
+  coordinated Sealed request whose client stopped retrying to
   its terminal outcome, and settles a Planning request whose planning lease
   expired as not executed, releasing its ledger reservation. The production
   planning lease is 2^20 applied indexes on the ledger group and page

@@ -229,6 +229,35 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) openExecutionP
 	return session, factory.principal, release, nil
 }
 
+// ExecutionPinPrincipal is the controller every session of this factory
+// proposes as, and the gateway a ledger-borne Acquire names.
+func (factory *JournaledDurableRequestExecutionPinSessionFactory) ExecutionPinPrincipal() serviceauthz.Authority {
+	if factory == nil {
+		return serviceauthz.Authority{}
+	}
+	return factory.principal
+}
+
+// ExecutionPinSessionPresent reports whether this gateway holds an exact-retry
+// journal for the request's pin. Without one there is no pending pin command
+// to settle, so a live lease of this controller is used without opening a
+// session.
+func (factory *JournaledDurableRequestExecutionPinSessionFactory) ExecutionPinSessionPresent(
+	execution DurableRequestTypedExecutionContext,
+) (bool, error) {
+	if factory == nil || !factory.principal.Valid() {
+		return false, ErrDurableRequest
+	}
+	binding, err := BuildDurableRequestExecutionPinBinding(execution)
+	pin, pinErr := executionpin.DerivePinID(binding)
+	if err != nil || pinErr != nil {
+		return false, errors.Join(err, pinErr, ErrDurableRequestConflict)
+	}
+	identity := durableExecutionPinSessionIdentity(pin, factory.principal)
+	_, _, present, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
+	return present, err
+}
+
 func (factory *JournaledDurableRequestExecutionPinSessionFactory) RetireTerminalExecutionPinSession(
 	ctx context.Context,
 	execution DurableRequestTypedExecutionContext,
