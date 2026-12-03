@@ -98,13 +98,19 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   retry or the recovery driver, sends the staged wave with its envelope
   carrying the fences of the gateway's current route
   (`durableRequestWaveProposal`). It does so only when those fences cover
-  the staged ones and the group, shard and allocation are the staged ones.
+  the staged ones and the group, shard and allocation are the staged ones
+  (`TestDurableRequestWaveProposalRefencesOnlyACoveredRouteOfTheSameGroup`).
   The transaction body, controller epoch and mutations stay the staged
   ones. A rebuilt wave that differs from the staged one only in what the
   route contributed loses to the staged bytes. Those differences are the
-  fences, or for a coordinator begin the participants' route references.
+  fences, or for a coordinator begin the manifest's route references; a
+  rebuild that differs in a mutation, the participant stage or the
+  transaction step is a payload mismatch (`sameDurableRequestWaveIdentity`).
   A wave's fingerprint leaves the fences out
-  (`durableRequestWaveFingerprint`). The group's transaction control
+  (`durableRequestWaveFingerprint`); two waves that differ in a key, value,
+  transaction, operation, revision or retry home never share it or the
+  group's command digest
+  (`TestDurableRequestWaveFingerprintSeparatesEveryLogicalWave`). The group's transaction control
   records the logical digest of the command that wrote it, and that digest
   includes the fingerprint. A delivery under newer fences is therefore the
   same command:
@@ -126,8 +132,12 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   reference. A settled wave read back from the ledger accepts a completion
   of the staged wave under fences that cover the sealed ones
   (`durableRequestWaveCompletionMatches`). A coordinator checks its own
-  target's entry in the manifest against the begin's envelope; an entry whose ownership and
-  routing generations the envelope covers is the same target. When the
+  target's entry in the manifest against the begin's envelope; an entry
+  whose ownership and routing generations the envelope covers is the same
+  target, and one with a newer generation, another shard, allocation,
+  mutation digest or state, or another authority witness under unchanged
+  generations is not
+  (`TestTargetRefCoveredByAcceptsOnlyTheSameTargetMovedForward`). When the
   step also moved the wave's keys out of the group (a split's cutover hands
   them to the child while the retained group keeps the shard), the
   re-fenced first wave is admitted and applies as a `ResultWrongShard`
@@ -135,8 +145,9 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   before Raft as an admission bound, which left the wave with no answer
   (`TestTransactionWrongShardFirstWaveIsAdmittedAsAVote`). The vote takes
   the abort branch like a rejected vote
-  (`TestDurableRequestPrepareWrongShardAbortsTheRequest`), and the client
-  sees `40001` (`TestRF3OvertakenWaveWhoseKeysMovedAborts`). The fault-free
+  (`TestDurableRequestPrepareWrongShardAbortsTheRequest`), and the request
+  reaches the aborted terminal, `ErrDurableSQLAborted`, the bare `40001`
+  abort (`TestRF3OvertakenWaveWhoseKeysMovedAborts`). The fault-free
   write is unchanged in proposals and round trips. The end-to-end tests are
   `TestRF3OvertakenFirstWaveCompletesOnRetry`,
   `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep`,
@@ -617,18 +628,41 @@ writer's single statement exit (`statementError` in
 
 - Direct-lane retries cannot recover across a split of their target group.
 - A split or replica move that overtakes a coordinated request's wave no
-  longer stalls it ([overtaken waves](#request-identity-and-ledger-lifecycle)). Some
-  requests still cannot advance, and the recovery driver leaves each stuck
-  with its stall reason exported (`route_mismatch` or
-  `descriptor_mismatch`); nothing aborts them:
-  - a request whose sealed target no longer resolves: a schema change
-    applied on the group before the request's first wave there, the table
-    was dropped, or the group's allocation changed;
-  - a request whose coordinator manifest spans more than one command
-    (more than 15 segments) and whose participant's group stepped between
-    those commands;
-  - a wave whose multi-chunk payload staging was cut off and is rebuilt
-    with different bytes.
+  longer stalls it ([overtaken waves](#request-identity-and-ledger-lifecycle)),
+  and one that also moved the wave's keys away aborts it. No operation
+  changes a live shard's group or allocation: a split's retained group keeps
+  its group, shard, allocation, range identity, lineage and forwarding rule
+  ([catalog_replicated_projection.go](../../internal/splitcontroller/catalog_replicated_projection.go)),
+  and a replica move steps only the fences. A route that names another
+  group or allocation is never re-fenced
+  (`TestDurableRequestWaveProposalRefencesOnlyACoveredRouteOfTheSameGroup`).
+  Some requests still cannot advance. The recovery driver leaves each one
+  stuck and exports its stall reason in `vibedb_txn_recovery_stuck{reason}`,
+  logging its key digest, phase and wave once. Nothing aborts them:
+  - `route_mismatch`: the sealed target no longer resolves. Either a schema
+    change applied on the group before the request's first wave there, or
+    the table was dropped. The logical target pins the schema generation
+    and relation manifest, so no catalog resolves it again.
+  - `descriptor_mismatch`: the coordinator manifest spans more than one
+    command (more than 15 manifest segments of up to 64 KiB each), and a
+    participant's group stepped between those commands. The later segment
+    commands are rebuilt with that participant's new route reference and no
+    longer seal to the descriptor the begin recorded. The coordinator would
+    accept an abort with an incomplete manifest, but the request's wave
+    sequence has no path that skips the remaining manifest commands.
+  - `payload_mismatch`: a wave's multi-chunk payload staging was cut off
+    before it sealed, and the retry rebuilt the wave with different bytes
+    under newer fences. A pending wave requires a sealed build, so the
+    partial build was never proposed. The ledger has no operation that
+    replaces an unsealed build, though.
+
+  A stuck request holds its ledger reservation and stays in the open-request
+  index. Each group where it holds an active transaction control keeps that
+  control: its coordinator from the begin on, and each participant that
+  prepared. That group's schema DDL and table retirement then wait on the
+  held drain, and its split's seal or replica move's ownership step waits on
+  `source_transactions_active`. The driver tries the request again only when
+  its head or the catalog generation changes, and neither makes it resolve.
 
   Interactive `BEGIN` transactions are not ledger-bound and the driver does
   not recover them. The planning lease limits above apply.

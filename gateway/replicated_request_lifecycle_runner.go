@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
@@ -312,9 +313,63 @@ func sameDurableRequestWaveIdentity(staged, rebuilt []byte) bool {
 		return false
 	}
 	l, r := leftControl.Command(), rightControl.Command()
-	return l.ID == r.ID && l.Role == r.Role && l.Operation == r.Operation &&
-		l.ExpectedRevision == r.ExpectedRevision && l.ControllerEpoch == r.ControllerEpoch &&
-		l.ExecutionPinDigest == r.ExecutionPinDigest
+	if l.ID != r.ID || l.Role != r.Role || l.Operation != r.Operation ||
+		l.ExpectedRevision != r.ExpectedRevision || l.ControllerEpoch != r.ControllerEpoch ||
+		l.ExecutionPinDigest != r.ExecutionPinDigest {
+		return false
+	}
+	if left.Fingerprint == right.Fingerprint {
+		// The fingerprint leaves only the envelope fences out
+		// (durableRequestWaveFingerprint): the waves differ in nothing else.
+		return true
+	}
+	// Only a coordinator begin carries route-derived content in its body:
+	// the manifest's route references. Everything else it carries, the
+	// participant stage and every mutation, must be the same.
+	return (l.Operation == distributedtxn.ReplicatedBeginPrepareCoordinator ||
+		l.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator) &&
+		l.PayloadKind == r.PayloadKind &&
+		l.Target.CoordinatorGroup == r.Target.CoordinatorGroup &&
+		l.Target.CoordinatorShardIncarnation == r.Target.CoordinatorShardIncarnation &&
+		l.Target.CoordinatorAllocation == r.Target.CoordinatorAllocation &&
+		l.Target.BucketBits == r.Target.BucketBits &&
+		slices.Equal(l.Target.IntentScopes, r.Target.IntentScopes) &&
+		l.Target.MutationDigest == r.Target.MutationDigest &&
+		l.Target.TargetOrdinal == r.Target.TargetOrdinal &&
+		sameRelationBatches(left, right)
+}
+
+// sameRelationBatches reports that two commands carry the same relation
+// mutation batches, mutation for mutation.
+func sameRelationBatches(left, right replication.CommandView) bool {
+	if left.RelationCount() != right.RelationCount() || left.MutationCount() != right.MutationCount() {
+		return false
+	}
+	leftBatches, rightBatches := left.RelationBatches(), right.RelationBatches()
+	for leftBatches.Next() {
+		if !rightBatches.Next() {
+			return false
+		}
+		l, r := leftBatches.Batch(), rightBatches.Batch()
+		if l.Relation != r.Relation || l.MutationCount() != r.MutationCount() {
+			return false
+		}
+		leftMutations, rightMutations := l.Mutations(), r.Mutations()
+		for leftMutations.Next() {
+			if !rightMutations.Next() {
+				return false
+			}
+			a, b := leftMutations.Mutation(), rightMutations.Mutation()
+			if a.Kind != b.Kind || !bytes.Equal(a.Key, b.Key) || !bytes.Equal(a.Value, b.Value) ||
+				a.ExpectedValueLength != b.ExpectedValueLength || a.ExpectedValueDigest != b.ExpectedValueDigest {
+				return false
+			}
+		}
+		if rightMutations.Next() {
+			return false
+		}
+	}
+	return !rightBatches.Next()
 }
 
 // resolvePersistedRoute resolves the live route of a wave whose bytes the

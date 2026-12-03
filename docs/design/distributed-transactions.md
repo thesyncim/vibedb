@@ -150,10 +150,13 @@ lane).
 - Group-granular SQL read refusal while any intent is active on a group.
 - Abandoned-request recovery covers ledger-bound requests only. A wave a
   split or replica move overtook is sent again under the group's new fences
-  and answered as the same wave
+  and answered as the same wave; one whose keys the step moved away is a
+  wrong-shard vote and the request aborts
   ([overtaken waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
-  A request whose sealed target no longer resolves stays stuck
-  (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"route_mismatch"}`)
+  A request whose sealed target no longer resolves, whose large manifest a
+  participant's step split, or whose unsealed staging was rebuilt
+  differently stays stuck
+  (`vibedb_txn_recovery_stuck{reason="route_mismatch"|"descriptor_mismatch"|"payload_mismatch"}`)
   with its intents held; no abort path exists for it
   ([limitations](exactly-once-writes.md#limitations)). Interactive `BEGIN`
   transactions are not ledger-bound and are not recovered by the driver.

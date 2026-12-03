@@ -146,10 +146,13 @@ See [durability](durability.md) for per-platform sync barriers.
   (nothing executes; the client gets a retryable expired error). A request
   whose wave a split or replica move overtook completes on its next attempt
   (the wave is sent under the group's new fences and the group answers it
-  as the same wave); one whose sealed target no longer resolves (a schema
-  change before its first wave, a dropped table) stays stuck with its
-  intents held (exported as `vibedb_txn_recovery_stuck`); interactive
-  `BEGIN` transactions are not recovered
+  as the same wave, or aborts when the step moved the wave's keys away);
+  one whose sealed target no longer resolves (a schema change before its
+  first wave, a dropped table) stays stuck with its intents held, as do the
+  two rarer cases in the
+  [limitations](design/exactly-once-writes.md#limitations) (exported as
+  `vibedb_txn_recovery_stuck`); interactive `BEGIN` transactions are not
+  recovered
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
   The ledger-home group deletes a lost gateway's pin session in the entry
   that takes its pin over or releases it, and a pin session that never held
