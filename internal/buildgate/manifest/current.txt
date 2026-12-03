@@ -16,7 +16,7 @@ disk transaction-commit-timestamp=decision+apply-release-command-48+wall-i64+log
 wire backup-export=request=160;response=352;group-cut=280+ownership-epoch+owned-range
 wire build-preface=bytes=104;endian=big;grammar=exact
 wire closed-timestamp=replicated-publication;closure=commit-clock-capped-below-min-target-prepare-ts;stale-read=cut-at-or-below-applied-closure;idle=stale-demand-leader-clock-tick
-wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;quiescence-marker=ordinary-flag-1+header-140+heartbeat-exact-tuple-term-commit-leader-boot-incarnation-offer-epoch;ping=kind-3+payload-8+boot-incarnation+node-pair;stream-hello=first-frame-ping+boot-incarnation;snapshot-state=2;entry-stamp=hlc-prefix-uvarint+delta-on-commit-clock
+wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-exact-active-target+raft-term-log;authority=current-roster+membership-version;quiescence-marker=ordinary-flag-1+header-140+heartbeat-exact-tuple-term-commit-leader-boot-incarnation-offer-epoch;ping=kind-3+payload-8+boot-incarnation+node-pair;stream-hello=first-frame-ping+boot-incarnation;snapshot-state=2;entry-stamp=hlc-prefix-uvarint+delta-on-commit-clock;entry-command-authority=execution-pin-in-execution-session-only+class-3-retired-refused-at-decode
 wire replica-action=request=320+locators;identity-only;runtime-fence=bound-by-executing-node;retirement=one-round-trip
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS
 wire shard-control=identity=mtls;frames=current
