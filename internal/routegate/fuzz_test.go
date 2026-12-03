@@ -7,8 +7,6 @@ import (
 
 func FuzzCommandCanonical(f *testing.F) {
 	for _, command := range []Command{
-		testCommand(OperationAcquireShared, 1, 1),
-		testCommand(OperationReleaseShared, 2, 2),
 		testCommand(OperationBeginExclusive, 3, 3),
 		testCommand(OperationReleaseExclusive, 4, 4),
 		{Operation: OperationCompactReleased, Epoch: 5},
@@ -36,8 +34,7 @@ func FuzzCommandCanonical(f *testing.F) {
 
 func FuzzSnapshotRestore(f *testing.F) {
 	machine, _ := NewMachine(1, 4)
-	machine.Apply(testCommand(OperationAcquireShared, 1, 1))
-	machine.Apply(testCommand(OperationReleaseShared, 1, 2))
+	seedPins(f, machine, testPin(1, 1, PinHeld), testPin(1, 2, PinReleased))
 	raw, err := AppendSnapshot(nil, machine, make([]PinRecord, 2))
 	if err != nil {
 		f.Fatal(err)
@@ -60,15 +57,16 @@ func FuzzSnapshotRestore(f *testing.F) {
 }
 
 func FuzzMachineTransitions(f *testing.F) {
-	f.Add([]byte{1, 0, 1, 1, 2, 0, 1, 1, 3, 0, 2, 2, 4, 0, 2, 2})
-	f.Add([]byte{2, 0, 1, 1, 1, 0, 1, 1, 5, 0, 0, 0})
+	f.Add([]byte{0, 0, 1, 1, 1, 0, 1, 1, 2, 0, 0, 0, 0, 0, 2, 2})
+	f.Add([]byte{1, 0, 1, 1, 0, 0, 1, 1, 2, 0, 0, 0})
 	f.Fuzz(func(t *testing.T, program []byte) {
 		machine, ok := NewMachine(1, 64)
 		if !ok {
 			t.Fatal("machine")
 		}
+		seedPins(t, machine, testPin(1, 1, PinReleased), testPin(1, 2, PinReleased))
 		for cursor := 0; cursor+4 <= len(program); cursor += 4 {
-			operation := Operation(program[cursor]%5 + 1)
+			operation := Operation(program[cursor]%3 + 1)
 			epoch := machine.epoch
 			switch program[cursor+1] % 4 {
 			case 1:
@@ -139,11 +137,13 @@ func TestReplicatedReplayIsByteDeterministic(t *testing.T) {
 	left := mustMachine(t, 10, 32)
 	right := mustMachine(t, 10, 32)
 	commands := []Command{
-		testCommand(OperationAcquireShared, 10, 3),
-		testCommand(OperationAcquireShared, 10, 1),
-		testCommand(OperationReleaseShared, 10, 2),
-		testCommand(OperationBeginExclusive, 10, 50),
-		testCommand(OperationReleaseShared, 10, 3),
+		{Operation: OperationCompactReleased, Epoch: 10},
+		testCommand(OperationBeginExclusive, 11, 50),
+		testCommand(OperationReleaseExclusive, 11, 50),
+		{Operation: OperationCompactReleased, Epoch: 12},
+	}
+	for _, machine := range []*Machine{left, right} {
+		seedPins(t, machine, testPin(10, 3, PinReleased), testPin(10, 1, PinReleased), testPin(10, 2, PinHeld))
 	}
 	for _, command := range commands {
 		raw, err := AppendCommand(nil, command)

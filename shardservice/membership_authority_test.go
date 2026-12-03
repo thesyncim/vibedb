@@ -10,7 +10,6 @@ import (
 func TestMembershipStableAuthorityDoesNotExpandTransportCapabilities(t *testing.T) {
 	for _, pair := range [][2]replication.CommandAuthorityClass{
 		{replication.CommandAuthorityData, replication.CommandAuthorityMembershipStableData},
-		{replication.CommandAuthorityRouteSession, replication.CommandAuthorityMembershipStableRouteSession},
 	} {
 		for _, capability := range []serviceauthz.Capability{0, serviceauthz.CapabilityDataRead,
 			serviceauthz.CapabilityDataWrite, serviceauthz.CapabilityTopology, serviceauthz.CapabilityMembership,

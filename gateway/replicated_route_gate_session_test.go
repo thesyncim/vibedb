@@ -258,7 +258,7 @@ func TestNativeRouteGateSessionDurableExactRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	journalPath := filepath.Join(t.TempDir(), "route-session")
-	journalBinding, err := NativeSessionJournalBinding(route, string(route.Distribution), string(route.Shard), []byte("tenant"), 1, serviceauthz.CapabilityDataWrite)
+	journalBinding, err := NativeSessionJournalBinding(route, string(route.Distribution), string(route.Shard), []byte("tenant"), 1, serviceauthz.CapabilityTopology)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestNativeRouteGateSessionDurableExactRetry(t *testing.T) {
 		}
 		session, err := NewNativeSession(NativeSessionOptions{Executor: executor, Route: route, Distribution: string(route.Distribution), Shard: string(route.Shard),
 			Tenant: []byte("tenant"), ClientID: replication.ID128{7}, Resolver: BaseRelationResolver{Relation: 1}, Journal: journal,
-			ProposalCapability: serviceauthz.CapabilityDataWrite, MaxRelationBatches: 1, MaxMutations: 1, MaxCommandBytes: 1 << 20})
+			ProposalCapability: serviceauthz.CapabilityTopology, MaxRelationBatches: 1, MaxMutations: 1, MaxCommandBytes: 1 << 20})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -279,13 +279,13 @@ func TestNativeRouteGateSessionDurableExactRetry(t *testing.T) {
 	if _, err := session.Open(ctx, 1<<60); err != nil {
 		t.Fatal(err)
 	}
-	gate := routegate.Command{Operation: routegate.OperationAcquireShared, Epoch: 1, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
+	gate := routegate.Command{Operation: routegate.OperationBeginExclusive, Epoch: 1, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
 	applied := client.state.Applied
 	if err := session.prepareRouteGate(gate); err != nil {
 		t.Fatal(err)
 	}
 	if client.state.Applied != applied {
-		t.Fatal("prepare admitted a proposal before ledger intent")
+		t.Fatal("prepare admitted a proposal")
 	}
 	exact := session.PendingCommand()
 	changed := gate
@@ -325,7 +325,7 @@ func TestNativeRouteGateSessionDurableExactRetry(t *testing.T) {
 		t.Fatal("outcome-unknown lost exact pending bytes")
 	}
 	beforeRetry, err := client.machine.RouteGateStatus()
-	if err != nil || beforeRetry.ActivePins != 1 || beforeRetry.ReleasedPins != 0 {
+	if err != nil || beforeRetry.Drain.State != routegate.DrainActive || beforeRetry.Drain.Identity != gate.Identity {
 		t.Fatalf("unknown result not committed: %+v %v", beforeRetry, err)
 	}
 	reopenMachine()
@@ -340,12 +340,12 @@ func TestNativeRouteGateSessionDurableExactRetry(t *testing.T) {
 	if err != nil || afterRetry != beforeRetry {
 		t.Fatalf("retry mutated gate: %+v %v", afterRetry, err)
 	}
-	gate.Operation = routegate.OperationReleaseShared
+	gate.Operation = routegate.OperationReleaseExclusive
 	if _, err := session.RouteGate(ctx, gate); err != nil {
 		t.Fatal(err)
 	}
 	status, err := client.machine.RouteGateStatus()
-	if err != nil || status.ActivePins != 0 || status.ReleasedPins != 1 {
+	if err != nil || status.Drain.State != routegate.DrainReleased || status.Epoch != 2 {
 		t.Fatalf("gate not released: %+v %v", status, err)
 	}
 	if err := session.RetireReleaseAndDestroy(ctx); err != nil {
@@ -356,11 +356,7 @@ func TestNativeRouteGateSessionDurableExactRetry(t *testing.T) {
 func routeGateSessionCommand(t *testing.T, gate routegate.Command) replication.Command {
 	t.Helper()
 	route, _, _ := testReplicatedRouteCommand(t)
-	capability := serviceauthz.CapabilityDataWrite
-	if gate.Operation >= routegate.OperationBeginExclusive {
-		capability = serviceauthz.CapabilityTopology
-	}
-	session := &NativeSession{route: route, distribution: string(route.Distribution), shard: string(route.Shard), tenant: []byte("tenant"), clientID: replication.ID128{7}, proposalCapability: capability}
+	session := &NativeSession{route: route, distribution: string(route.Distribution), shard: string(route.Shard), tenant: []byte("tenant"), clientID: replication.ID128{7}, proposalCapability: serviceauthz.CapabilityTopology}
 	command := session.commandHeader(replication.CommandRouteGate, 2, 3, 2)
 	var err error
 	command.RouteGate, err = routegate.AppendCommand(nil, gate)
@@ -398,7 +394,7 @@ func routeGateSessionCompletion(t *testing.T, command replication.CommandView, o
 	return opened
 }
 func TestNativeRouteGateCompletionBindsOutcomeAndSession(t *testing.T) {
-	gate := routegate.Command{Operation: routegate.OperationAcquireShared, Epoch: 7, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
+	gate := routegate.Command{Operation: routegate.OperationBeginExclusive, Epoch: 7, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
 	command := routeGateSessionCommand(t, gate)
 	raw, err := replication.AppendCommand(nil, command)
 	if err != nil {
@@ -408,7 +404,8 @@ func TestNativeRouteGateCompletionBindsOutcomeAndSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outcome := routegate.Outcome{Reason: routegate.ReasonAcquired, Mutated: true, Status: routegate.Status{Epoch: 7, Revision: 1, ActivePins: 1, RetainedRecords: 1}}
+	drain := routegate.DrainRecord{Identity: gate.Identity, Binding: gate.Binding, Epoch: 7, State: routegate.DrainActive}
+	outcome := routegate.Outcome{Reason: routegate.ReasonDrainAcquired, Mutated: true, Status: routegate.Status{Epoch: 7, Revision: 1, Drain: drain}}
 	good := routeGateSessionCompletion(t, view, outcome, nil)
 	if !nativeCompletionMatches(view, good) {
 		t.Fatal("exact gate completion rejected")
@@ -429,10 +426,15 @@ func TestNativeRouteGateCompletionBindsOutcomeAndSession(t *testing.T) {
 			t.Fatal("foreign canonical session/result accepted")
 		}
 	}
+	otherDrain := drain
+	otherDrain.Identity[0]++
+	nextEpochDrain := drain
+	nextEpochDrain.Epoch = 8
 	for _, foreign := range []routegate.Outcome{
-		{Reason: routegate.ReasonReleased, Mutated: true, Status: routegate.Status{Epoch: 7, Revision: 1, ReleasedPins: 1, RetainedRecords: 1}},
-		{Reason: routegate.ReasonAcquired, Mutated: true, Status: routegate.Status{Epoch: 8, Revision: 1, ActivePins: 1, RetainedRecords: 1}},
-		{Reason: routegate.ReasonAcquired, Mutated: true, Status: routegate.Status{Epoch: 7, Revision: 1}},
+		{Reason: routegate.ReasonDrainReleased, Mutated: true, Status: routegate.Status{Epoch: 8, Revision: 1, Drain: routegate.DrainRecord{
+			Identity: gate.Identity, Binding: gate.Binding, Epoch: 7, State: routegate.DrainReleased}}},
+		{Reason: routegate.ReasonDrainAcquired, Mutated: true, Status: routegate.Status{Epoch: 8, Revision: 1, Drain: nextEpochDrain}},
+		{Reason: routegate.ReasonDrainAcquired, Mutated: true, Status: routegate.Status{Epoch: 7, Revision: 1, Drain: otherDrain}},
 	} {
 		if nativeCompletionMatches(view, routeGateSessionCompletion(t, view, foreign, nil)) {
 			t.Fatal("canonical impossible gate outcome accepted")
@@ -447,7 +449,7 @@ func TestNativeRouteGateCompletionBindsOutcomeAndSession(t *testing.T) {
 	}
 }
 func TestNativeRouteGateFingerprintBindsExactTransitionZeroAlloc(t *testing.T) {
-	gate := routegate.Command{Operation: routegate.OperationAcquireShared, Epoch: 7, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
+	gate := routegate.Command{Operation: routegate.OperationBeginExclusive, Epoch: 7, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
 	command := routeGateSessionCommand(t, gate)
 	var wire [2048]byte
 	raw, err := replication.AppendCommand(wire[:0], command)
@@ -459,7 +461,7 @@ func TestNativeRouteGateFingerprintBindsExactTransitionZeroAlloc(t *testing.T) {
 		t.Fatalf("view fingerprint %v", err)
 	}
 	for _, mutate := range []func(*routegate.Command){
-		func(c *routegate.Command) { c.Operation = routegate.OperationReleaseShared },
+		func(c *routegate.Command) { c.Operation = routegate.OperationReleaseExclusive },
 		func(c *routegate.Command) { c.Epoch++ },
 		func(c *routegate.Command) { c.Identity[0]++ },
 		func(c *routegate.Command) { c.Binding[0]++ },
@@ -525,7 +527,7 @@ func TestNativeRouteGateOutcomeMatchesActualKernelTraces(t *testing.T) {
 	for i := 0; i < 10000; i++ {
 		random = random*6364136223846793005 + 1442695040888963407
 		status := machine.Status()
-		command := routegate.Command{Operation: routegate.Operation(1 + random%5), Epoch: status.Epoch, Identity: routegate.Identity{byte(1 + (random>>8)%12)}, Binding: routegate.Binding{byte(1 + (random>>16)%2)}}
+		command := routegate.Command{Operation: routegate.Operation(1 + random%3), Epoch: status.Epoch, Identity: routegate.Identity{byte(1 + (random>>8)%12)}, Binding: routegate.Binding{byte(1 + (random>>16)%2)}}
 		if command.Operation == routegate.OperationCompactReleased {
 			command.Identity = routegate.Identity{}
 			command.Binding = routegate.Binding{}
@@ -541,22 +543,11 @@ func TestNativeRouteGateOutcomeMatchesActualKernelTraces(t *testing.T) {
 			t.Fatalf("trace%d command%+v outcome%+v %v", i, command, outcome, err)
 		}
 	}
-	// A held pin survives admission-epoch compaction; releasing the old
-	// acquisition epoch must remain valid and is not a stale new acquire.
-	machine, _ = routegate.NewMachine(1, 8)
-	acquire := routegate.Command{Operation: routegate.OperationAcquireShared, Epoch: 1, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
-	machine.Apply(acquire)
-	machine.Apply(routegate.Command{Operation: routegate.OperationCompactReleased, Epoch: 1})
-	acquire.Operation = routegate.OperationReleaseShared
-	outcome := machine.Apply(acquire)
-	if outcome.Reason != routegate.ReasonReleased || outcome.Status.Epoch != 2 || !nativeRouteGateOutcomeMatches(acquire, outcome) {
-		t.Fatal("old acquisition epoch release refused")
-	}
 }
 
 func TestNativeRouteGatePreparationAuthorityAndBounds(t *testing.T) {
 	route, _, _ := testReplicatedRouteCommand(t)
-	for _, operation := range []routegate.Operation{routegate.OperationAcquireShared, routegate.OperationReleaseShared, routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive, routegate.OperationCompactReleased} {
+	for _, operation := range []routegate.Operation{routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive, routegate.OperationCompactReleased} {
 		transition := routegate.Command{Operation: operation, Epoch: 7, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
 		if operation == routegate.OperationCompactReleased {
 			transition.Identity = routegate.Identity{}
@@ -565,7 +556,7 @@ func TestNativeRouteGatePreparationAuthorityAndBounds(t *testing.T) {
 		for _, capability := range []serviceauthz.Capability{serviceauthz.CapabilityDataWrite, serviceauthz.CapabilityTopology, serviceauthz.CapabilityExecutionPin} {
 			session := &NativeSession{route: route, distribution: string(route.Distribution), shard: string(route.Shard), tenant: []byte("tenant"), clientID: replication.ID128{7}, proposalCapability: capability, phase: nativeSessionActive, epoch: 2, nextSequence: 3, ackThrough: 2, maxCommand: 2048}
 			err := session.prepareRouteGate(transition)
-			allowed := capability == serviceauthz.CapabilityDataWrite && operation <= routegate.OperationReleaseShared || capability == serviceauthz.CapabilityTopology && operation >= routegate.OperationBeginExclusive
+			allowed := capability == serviceauthz.CapabilityTopology
 			if !allowed {
 				if !errors.Is(err, ErrNativeSession) || session.pending {
 					t.Fatalf("authority %d op%d err%v", capability, operation, err)
@@ -579,13 +570,13 @@ func TestNativeRouteGatePreparationAuthorityAndBounds(t *testing.T) {
 			if err != nil || view.Fingerprint != nativeCommandViewFingerprint(view) {
 				t.Fatalf("prepared %v", err)
 			}
-			if operation >= routegate.OperationBeginExclusive && view.AuthorityClass != replication.CommandAuthorityTopology {
+			if view.AuthorityClass != replication.CommandAuthorityTopology {
 				t.Fatal("lost topology authority")
 			}
 		}
 	}
-	session := &NativeSession{route: route, distribution: string(route.Distribution), shard: string(route.Shard), tenant: []byte("tenant"), clientID: replication.ID128{7}, proposalCapability: serviceauthz.CapabilityDataWrite, phase: nativeSessionActive, epoch: 2, nextSequence: 3, ackThrough: 2, maxCommand: 1}
-	transition := routegate.Command{Operation: routegate.OperationAcquireShared, Epoch: 1, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
+	session := &NativeSession{route: route, distribution: string(route.Distribution), shard: string(route.Shard), tenant: []byte("tenant"), clientID: replication.ID128{7}, proposalCapability: serviceauthz.CapabilityTopology, phase: nativeSessionActive, epoch: 2, nextSequence: 3, ackThrough: 2, maxCommand: 1}
+	transition := routegate.Command{Operation: routegate.OperationBeginExclusive, Epoch: 1, Identity: routegate.Identity{1}, Binding: routegate.Binding{2}}
 	if err := session.prepareRouteGate(transition); !errors.Is(err, ErrNativeBundleBound) || session.pending {
 		t.Fatalf("oversized preparation %v", err)
 	}

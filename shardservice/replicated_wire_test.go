@@ -959,7 +959,7 @@ func TestReplicatedCompletionWireValidatesFixedResultGrammar(t *testing.T) {
 		t.Fatal("construct route gate")
 	}
 	gateCommand := routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
+		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: routegate.Identity{1}, Binding: routegate.Binding{2},
 	}
 	var gateResult [routegate.OutcomeBytes]byte

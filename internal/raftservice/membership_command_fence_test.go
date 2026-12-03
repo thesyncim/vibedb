@@ -20,8 +20,7 @@ func TestMembershipStableCommandRequiresExactLogicalFence(t *testing.T) {
 		t.Fatal("stable command rejected membership-only advancement")
 	}
 	for name, change := range map[string]func(*replication.CommandView){
-		"legacy-data":         func(c *replication.CommandView) { c.AuthorityClass = replication.CommandAuthorityData },
-		"legacy-route":        func(c *replication.CommandView) { c.AuthorityClass = replication.CommandAuthorityRouteSession },
+		"exact-data":          func(c *replication.CommandView) { c.AuthorityClass = replication.CommandAuthorityData },
 		"cluster":             func(c *replication.CommandView) { c.ClusterID[0]++ },
 		"cluster-incarnation": func(c *replication.CommandView) { c.ClusterIncarnation[0]++ },
 		"recovery":            func(c *replication.CommandView) { c.TopologyRecoveryEpoch++ },

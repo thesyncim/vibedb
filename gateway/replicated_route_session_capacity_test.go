@@ -12,14 +12,14 @@ import (
 )
 
 // scopedCoordinationSession opens nothing: it builds one class-scoped
-// coordination session for the client identity named by seed.
+// execution-pin coordination session for the client identity named by seed.
 func scopedCoordinationSession(t testing.TB, executor *ReplicatedExecutor, route ReplicatedRoute, seed byte) *NativeSession {
 	t.Helper()
 	session, err := NewNativeSession(NativeSessionOptions{
 		Executor: executor, Route: route, Distribution: string(route.Distribution), Shard: string(route.Shard),
 		Tenant: []byte("tenant"), ClientID: replication.ID128{0x5c, seed}, RetryHome: replication.RetryHome{9},
 		ScopedCoordination: true,
-		Resolver:           BaseRelationResolver{Relation: 1}, ProposalCapability: serviceauthz.CapabilityDataWrite,
+		Resolver:           BaseRelationResolver{Relation: 1}, ProposalCapability: serviceauthz.CapabilityExecutionPin,
 		MaxRelationBatches: 1, MaxMutations: 1,
 		InitialCommandBytes: replication.MaxExecutionPinCommandBytes,
 		MaxCommandBytes:     replication.MaxCommandBytes,
@@ -27,7 +27,6 @@ func scopedCoordinationSession(t testing.TB, executor *ReplicatedExecutor, route
 	if err != nil {
 		t.Fatal(err)
 	}
-	session.membershipStableCoordination = true
 	return session
 }
 
@@ -119,5 +118,29 @@ func TestScopedCoordinationSessionsRecoverFullCapacityWithoutChangingClientFence
 	capacity, err := client.machine.SessionCapacityState()
 	if err != nil || capacity.AuthorityBindingCount != 8 || capacity.SessionCount != 0 || capacity.SessionSlotCount != 0 {
 		t.Fatalf("client fences or bounded cleanup changed: %+v %v", capacity, err)
+	}
+}
+
+// A scoped coordination session is an execution-pin session: every other
+// proposal capability is refused at construction.
+func TestScopedCoordinationRequiresExecutionPinCapability(t *testing.T) {
+	route, client, _ := newRouteSessionMachine(t)
+	executor, err := NewReplicatedExecutor(client, 1, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, capability := range []serviceauthz.Capability{serviceauthz.CapabilityDataWrite, serviceauthz.CapabilityTopology} {
+		if _, err := NewNativeSession(NativeSessionOptions{
+			Executor: executor, Route: route, Distribution: string(route.Distribution), Shard: string(route.Shard),
+			Tenant: []byte("tenant"), ClientID: replication.ID128{0x5d}, RetryHome: replication.RetryHome{9},
+			ScopedCoordination: true, Resolver: BaseRelationResolver{Relation: 1}, ProposalCapability: capability,
+		}); !errors.Is(err, ErrNativeSession) {
+			t.Fatalf("scoped session with capability %d: %v", capability, err)
+		}
+	}
+	if session := scopedCoordinationSession(t, executor, route, 1); session.commandHeader(
+		replication.CommandSessionOpen, 0, 1, 0,
+	).AuthorityClass != replication.CommandAuthorityExecutionSession {
+		t.Fatal("scoped execution-pin session lost its class-separated authority")
 	}
 }

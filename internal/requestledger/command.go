@@ -301,8 +301,7 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 		}
 	case OperationGC:
 		view.gc, err = OpenGCRequest(payload)
-		if err == nil && (view.gc.ExpectedAckDigest != command.SubjectDigest ||
-			view.gc.Action != GCActionCollect) {
+		if err == nil && view.gc.ExpectedAckDigest != command.SubjectDigest {
 			err = ErrCorrupt
 		}
 	case OperationStagePayloadChunk:
@@ -511,8 +510,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		MaxContinuationObservationBytes, MaxContinuationRecordBytes,
 		MaxTerminalResultBytes, AckRequestBytes, AckRecordBytes,
 		MaxDynamicWavePayloadBytes, MaxDynamicWavePayloadChunks,
-		MaxRouteGateReleaseCommandBytes, MaxRouteGateReleaseCompletionBytes,
-		MaxGCRequestBytes, MaxAckGCDeleteRows,
+		GCRequestBytes, MaxAckGCDeleteRows,
 		PayloadCleanupRequestBytes,
 		MaxPreparedTerminalResultBytes, MaxPreparedTerminalRecordBytes,
 		MaxSchemaPinReleaseRecordBytes,
@@ -528,7 +526,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		commandHeaderBytes, headHeaderBytes, pageHeaderBytes, planHeaderBytes,
 		pageBatchHeaderBytes, pendingWaveHeaderBytes, stepRefBytes,
 		continuationHeaderBytes, terminalHeaderBytes, payloadBuildBytes,
-		payloadChunkHeaderBytes, gcRequestHeaderBytes,
+		payloadChunkHeaderBytes,
 		preparedTerminalHeaderBytes, schemaPinReleaseHeaderBytes,
 		uint64(StoragePrefix), uint64(StorageHead), uint64(StoragePlanPage), uint64(StoragePending), uint64(StorageTerminal),
 		uint64(StorageAck), uint64(StorageContinuation), uint64(StoragePayloadChunk), uint64(StoragePayloadBuild),
@@ -541,7 +539,6 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		uint64(PayloadSourcePlan), uint64(PayloadSourceDynamic),
 		uint64(PayloadBuildStaging), uint64(PayloadBuildSealed),
 		uint64(AckGCCollecting), uint64(AckGCComplete),
-		uint64(GCActionReleasePin), uint64(GCActionCollect),
 		uint64(OperationCreate), uint64(OperationAppendPages), uint64(OperationSeal),
 		uint64(OperationPutPending), uint64(OperationAdvance), uint64(OperationComplete),
 		uint64(OperationAck), uint64(OperationGC), uint64(OperationStagePayloadChunk),

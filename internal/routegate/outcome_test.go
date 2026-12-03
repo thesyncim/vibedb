@@ -9,14 +9,13 @@ import (
 
 func TestOutcomeRoundTripCanonicalFixedAndAllocationFree(t *testing.T) {
 	machine := mustMachine(t, 1, 4)
+	seedPins(t, machine, testPin(1, 1, PinReleased), testPin(1, 2, PinHeld))
 	outcomes := []Outcome{
-		machine.Apply(testCommand(OperationAcquireShared, 1, 1)),
-		machine.Apply(testCommand(OperationAcquireShared, 1, 1)),
-		machine.Apply(testCommand(OperationReleaseShared, 1, 1)),
-		machine.Apply(testCommand(OperationAcquireShared, 1, 1)),
 		machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 1}),
 		machine.Apply(testCommand(OperationBeginExclusive, 2, 2)),
+		machine.Apply(testCommand(OperationBeginExclusive, 2, 2)),
 		machine.Apply(testCommand(OperationReleaseExclusive, 2, 2)),
+		machine.Apply(testCommand(OperationBeginExclusive, 2, 3)),
 	}
 	for _, outcome := range outcomes {
 		raw, err := AppendOutcome(nil, outcome)
@@ -52,7 +51,8 @@ func TestOutcomeRoundTripCanonicalFixedAndAllocationFree(t *testing.T) {
 
 func TestOutcomeRejectsNoncanonicalState(t *testing.T) {
 	machine := mustMachine(t, 1, 2)
-	outcome := machine.Apply(testCommand(OperationAcquireShared, 1, 1))
+	seedPins(t, machine, testPin(1, 1, PinReleased))
+	outcome := machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 1})
 	raw, err := AppendOutcome(nil, outcome)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +67,7 @@ func TestOutcomeRejectsNoncanonicalState(t *testing.T) {
 		func(encoded []byte) { encoded[5] = 2 },
 		func(encoded []byte) { encoded[7] = 1 },
 		func(encoded []byte) { binary.LittleEndian.PutUint64(encoded[16:24], 0) },
-		func(encoded []byte) { binary.LittleEndian.PutUint64(encoded[40:48], 0) },
+		func(encoded []byte) { binary.LittleEndian.PutUint64(encoded[40:48], 1) },
 	} {
 		bad := bytes.Clone(raw)
 		mutate(bad)
@@ -80,7 +80,7 @@ func TestOutcomeRejectsNoncanonicalState(t *testing.T) {
 
 func BenchmarkOutcomeAppendOpen(b *testing.B) {
 	machine, _ := NewMachine(1, 1)
-	outcome := machine.Apply(testCommand(OperationAcquireShared, 1, 1))
+	outcome := machine.Apply(testCommand(OperationBeginExclusive, 1, 1))
 	raw := make([]byte, 0, OutcomeBytes)
 	b.ReportAllocs()
 	b.SetBytes(OutcomeBytes)

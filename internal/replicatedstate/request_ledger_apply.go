@@ -1158,7 +1158,7 @@ func planRequestLedgerGC(plan requestLedgerCommandPlan, command requestledger.Co
 	if request.ExpectedAckDigest != rows.ack.AckDigest {
 		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
 	}
-	if request.Action != requestledger.GCActionCollect || rows.ack.GCPhase != requestledger.AckGCCollecting ||
+	if rows.ack.GCPhase != requestledger.AckGCCollecting ||
 		command.ExpectedRevision != rows.ack.Revision || snapshot.overlay != nil || snapshot.value == nil && snapshot.live == nil {
 		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
 	}

@@ -138,11 +138,6 @@ func FrontendContinuationScopeForReplicatedRequestWithProtocol(
 			return serviceauthz.FrontendContinuationScopeRecord{}, false
 		}
 		scope.Action, scope.Operation = serviceauthz.FrontendActionGatewayRequestLedger, serviceauthz.ServiceOperationRequestLedger
-	case ReplicatedRouteSettlement:
-		if request.Capability != serviceauthz.CapabilityRequestLedger {
-			return serviceauthz.FrontendContinuationScopeRecord{}, false
-		}
-		scope.Action, scope.Operation = serviceauthz.FrontendActionGatewayRouteSettlement, serviceauthz.ServiceOperationRouteSettlement
 	case ReplicatedReadLeader, ReplicatedReadFollower, ReplicatedReadBatchLeader, ReplicatedQueryLeader,
 		ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
 		if request.Capability == serviceauthz.CapabilityDataRead {
@@ -157,7 +152,7 @@ func FrontendContinuationScopeForReplicatedRequestWithProtocol(
 		return serviceauthz.FrontendContinuationScopeRecord{}, false
 	}
 	if scope.Action != serviceauthz.FrontendActionForwardedData {
-		if (scope.Action != serviceauthz.FrontendActionGatewayCatalog && scope.Action != serviceauthz.FrontendActionGatewayRequestLedger && scope.Action != serviceauthz.FrontendActionGatewayExecutionPin && scope.Action != serviceauthz.FrontendActionGatewayTransactionRecovery && scope.Action != serviceauthz.FrontendActionGatewayRouteSettlement) ||
+		if (scope.Action != serviceauthz.FrontendActionGatewayCatalog && scope.Action != serviceauthz.FrontendActionGatewayRequestLedger && scope.Action != serviceauthz.FrontendActionGatewayExecutionPin && scope.Action != serviceauthz.FrontendActionGatewayTransactionRecovery) ||
 			request.Fence.Command.RelationManifestDigest == ([32]byte{}) {
 			return serviceauthz.FrontendContinuationScopeRecord{}, false
 		}
@@ -178,7 +173,7 @@ func replicatedRequestRequiresServiceScope(request *ReplicatedRequest) bool {
 		return false
 	}
 	switch request.Operation {
-	case ReplicatedRequestLedgerRead, ReplicatedExecutionPinRead, ReplicatedTransactionRead, ReplicatedRouteSettlement,
+	case ReplicatedRequestLedgerRead, ReplicatedExecutionPinRead, ReplicatedTransactionRead,
 		ReplicatedExecutionPinScan, ReplicatedOpenRequestScan:
 		return true
 	case ReplicatedMembership:

@@ -314,11 +314,10 @@ const (
 	ServiceActionGatewayExecutionPin
 	ServiceActionGatewayTransactionRecovery
 	ServiceActionControllerMembership
-	ServiceActionGatewayRouteSettlement
 )
 
 func (action ServiceAction) Valid() bool {
-	return action >= ServiceActionStorageBootstrapRead && action <= ServiceActionGatewayRouteSettlement
+	return action >= ServiceActionStorageBootstrapRead && action <= ServiceActionControllerMembership
 }
 
 // ServiceOperation identifies the typed operation inside an internal action.
@@ -339,12 +338,10 @@ const (
 	// still checks the forwarded authority and capability.
 	ServiceOperationForwardedRead
 	ServiceOperationForwardedWrite
-	ServiceOperationRouteSettlement
 )
 
 func (operation ServiceOperation) Valid() bool {
-	return operation >= ServiceOperationBootstrapMetadata &&
-		(operation <= ServiceOperationMembership || operation == ServiceOperationRouteSettlement)
+	return operation >= ServiceOperationBootstrapMetadata && operation <= ServiceOperationMembership
 }
 
 // ServiceFence carries the exact continuation coordinates for a request that
@@ -1029,7 +1026,7 @@ func roleAllowsAction(binding ServiceBinding, action ServiceAction) bool {
 		return binding.Roles&ServiceRoleController != 0
 	case ServiceActionGatewayCatalogRead, ServiceActionGatewayCatalogWrite,
 		ServiceActionGatewayRequestLedger, ServiceActionGatewayExecutionPin,
-		ServiceActionGatewayTransactionRecovery, ServiceActionGatewayRouteSettlement:
+		ServiceActionGatewayTransactionRecovery:
 		return binding.Roles&ServiceRoleGateway != 0
 	default:
 		return false
@@ -1056,8 +1053,6 @@ func validInternalRequest(request ServiceRequest) bool {
 		wantOperation, wantCapability = ServiceOperationExecutionPin, CapabilityExecutionPin
 	case ServiceActionGatewayTransactionRecovery:
 		wantOperation, wantCapability = ServiceOperationTransactionRecovery, CapabilityTransactionRecovery
-	case ServiceActionGatewayRouteSettlement:
-		wantOperation, wantCapability = ServiceOperationRouteSettlement, CapabilityRequestLedger
 	case ServiceActionControllerMembership:
 		wantOperation, wantCapability = ServiceOperationMembership, CapabilityMembership
 	default:

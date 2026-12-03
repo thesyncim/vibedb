@@ -91,28 +91,6 @@ func planRouteGateRows(
 	rows := make([]routeGateRowMutation, 0, 2)
 	rows = append(rows, routeGateRowMutation{key: routeGateHeadKey, value: head})
 	switch command.Operation {
-	case routegate.OperationAcquireShared, routegate.OperationReleaseShared:
-		state := routegate.PinHeld
-		if command.Operation == routegate.OperationReleaseShared {
-			state = routegate.PinReleased
-		}
-		record := routegate.PinRecord{
-			Identity: command.Identity, Binding: command.Binding,
-			Epoch: command.Epoch, State: state,
-		}
-		key, keyErr := routeGatePinStorageKey(command.Identity)
-		if keyErr != nil {
-			return nil, keyErr
-		}
-		value, valueErr := routegate.AppendStoredPin(
-			make([]byte, 0, routegate.StoredPinBytes), record,
-		)
-		if valueErr != nil {
-			return nil, valueErr
-		}
-		rows = append(rows, routeGateRowMutation{
-			key: append([]byte(nil), key[:]...), value: value,
-		})
 	case routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive:
 	case routegate.OperationCompactReleased:
 		identity, found := current.CompactCandidate()
@@ -1465,31 +1443,15 @@ func (m *Machine) planBundleCommandUnaccounted(
 			return plan, nil
 		}
 		if !m.mutableBindingMatchesState(command, state) {
-			// A released route-session pin is a narrow exception: its exact seq3
-			// route-gate outcome is retained beside the session ring, so seq4 can
-			// finish cleanup after a schema or placement fence advances. The
-			// predicate is derived entirely from replicated rows and the encoded
-			// seq4/ACK3 command; it is replay-stable and cannot be requested by an
-			// ordinary stale session.
-			settle, settleErr := m.routeSessionRetireCanSettleStale(
-				command, state, systemSnapshot, session, scratch,
-			)
-			if settleErr != nil {
-				return commandPlan{}, settleErr
+			// The terminal sequence cannot retain a stale completion because that
+			// would strand an active epoch at MaxUint64. Leave the session
+			// unchanged so the same sequence can be proposed with refreshed
+			// mutable fences. The Raft apply position still advances.
+			if command.ClientSequence == math.MaxUint64 {
+				plan.refusal = ErrStaleCommand
+				return plan, nil
 			}
-			if !settle {
-				// The terminal sequence cannot retain a stale completion because that
-				// would strand an active epoch at MaxUint64. Leave the session
-				// unchanged so the same sequence can be proposed with refreshed
-				// mutable fences. The Raft apply position still advances.
-				if command.ClientSequence == math.MaxUint64 {
-					plan.refusal = ErrStaleCommand
-					return plan, nil
-				}
-				plan.resultCode = ResultStaleFence
-			} else {
-				plan.resultCode = ResultSessionRetired
-			}
+			plan.resultCode = ResultStaleFence
 		} else {
 			plan.resultCode = ResultSessionRetired
 		}
@@ -2005,29 +1967,6 @@ func (m *Machine) planSessionRelease(
 	plan.deleteSession = true
 	plan.deleteAuthority = replication.IsScopedSessionAuthority(command.AuthorityClass)
 	plan.deleteSlots = session.PhysicalSlotCount
-	if replication.IsRouteSessionAuthority(command.AuthorityClass) {
-		// Route outcomes live beside the retry ring. They are no longer
-		// reachable after exact release and must not outlive its scoped binding.
-		for slot := uint16(0); slot < session.RetryWindow; slot++ {
-			key, err := routeGateResultStorageKey(plan.sessionDigest, slot)
-			if err != nil {
-				return commandPlan{}, err
-			}
-			var buffer [routeGateResultBytes]byte
-			raw, found, err := systemSnapshot.appendRaw(buffer[:0], key[:])
-			if err != nil {
-				return commandPlan{}, err
-			}
-			if !found {
-				continue
-			}
-			record, err := openRouteGateResult(raw)
-			if err != nil || record.SessionDigest != plan.sessionDigest || record.Slot != slot || record.ClientEpoch > session.ClientEpoch || record.ClientSequence > session.HighSequence {
-				return commandPlan{}, errors.Join(err, ErrSessionCorrupt)
-			}
-			plan.routeGateRows = append(plan.routeGateRows, routeGateRowMutation{key: bytes.Clone(key[:]), delete: true})
-		}
-	}
 	return plan, nil
 }
 

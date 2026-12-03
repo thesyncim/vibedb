@@ -86,8 +86,7 @@ func validOutcome(outcome Outcome) bool {
 		) {
 		return false
 	}
-	mutating := outcome.Reason == ReasonAcquired || outcome.Reason == ReasonReleased ||
-		outcome.Reason == ReasonDrainPending || outcome.Reason == ReasonDrainAcquired ||
+	mutating := outcome.Reason == ReasonDrainPending || outcome.Reason == ReasonDrainAcquired ||
 		outcome.Reason == ReasonDrainReleased || outcome.Reason == ReasonCompacted
 	return outcome.Mutated == mutating
 }

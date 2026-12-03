@@ -52,7 +52,10 @@ sequenceDiagram
     R->>R: publish terminal result in ledger
 ```
 
-Each arrow runs inside a [route-gate session](exactly-once-writes.md#request-identity-and-ledger-lifecycle).
+Each arrow is one replicated transaction command under membership-stable data
+authority; its client identity is the transaction ID and its sequence derives
+from the operation. A coordinated request runs the arrows as
+[ledger waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle).
 Single-group mutations skip coordination (`ApplySingleTarget` or the direct
 lane).
 

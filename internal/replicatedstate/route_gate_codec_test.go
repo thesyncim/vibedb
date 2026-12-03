@@ -62,11 +62,13 @@ func TestRouteGateResultRowCanonicalAndAllocationFree(t *testing.T) {
 
 func TestMaxRouteGateCompletionBytesMatchesActualCodec(t *testing.T) {
 	binding := testBinding()
-	identity := routegate.Identity(sha256.Sum256([]byte("completion-pin")))
-	recipe := routegate.Binding(sha256.Sum256([]byte("completion-recipe")))
+	identity := routegate.Identity(sha256.Sum256([]byte("completion-drain")))
+	recipe := routegate.Binding(sha256.Sum256([]byte("completion-plan")))
 	outcome := routegate.Outcome{
-		Reason: routegate.ReasonAcquired, Mutated: true,
-		Status: routegate.Status{Revision: 1, Epoch: 1, ActivePins: 1, RetainedRecords: 1},
+		Reason: routegate.ReasonDrainAcquired, Mutated: true,
+		Status: routegate.Status{Revision: 1, Epoch: 1, Drain: routegate.DrainRecord{
+			Identity: identity, Binding: recipe, Epoch: 1, State: routegate.DrainActive,
+		}},
 	}
 	var result [routegate.OutcomeBytes]byte
 	resultBytes, err := routegate.AppendOutcome(result[:0], outcome)

@@ -170,7 +170,7 @@ func TestReplicatedReadBarrierWireRoundTripAndRejection(t *testing.T) {
 		t.Fatalf("barrier frame bytes=%d err=%v encoded=%d, want the bare 242-byte prefix", size, err, canonical.Len())
 	}
 	if canonical.Bytes()[0] != tagReplicatedRequest || canonical.Bytes()[6] != byte(ReplicatedReadBarrier) ||
-		byte(ReplicatedReadBarrier) != 14 || byte(ReplicatedReadBarrierResult) != 16 {
+		byte(ReplicatedReadBarrier) != 13 || byte(ReplicatedReadBarrierResult) != 15 {
 		t.Fatalf("barrier tag/op=%q/%d", canonical.Bytes()[0], canonical.Bytes()[6])
 	}
 	recorder := &replicatedBorrowedWriteRecorder{maxWrite: -1}
@@ -276,8 +276,8 @@ func TestReplicatedReadBarrierStaleDemandWire(t *testing.T) {
 	if err := EncodeReplicatedRequest(&canonical, request); err != nil {
 		t.Fatal(err)
 	}
-	if canonical.Bytes()[0] != tagReplicatedRequest || canonical.Bytes()[6] != 15 ||
-		byte(ReplicatedReadBarrierStaleDemand) != 15 || canonical.Len() != 5+242 {
+	if canonical.Bytes()[0] != tagReplicatedRequest || canonical.Bytes()[6] != 14 ||
+		byte(ReplicatedReadBarrierStaleDemand) != 14 || canonical.Len() != 5+242 {
 		t.Fatalf("demand tag/op/bytes=%q/%d/%d", canonical.Bytes()[0], canonical.Bytes()[6], canonical.Len())
 	}
 	decoded, err := DecodeReplicatedRequest(bytes.NewReader(canonical.Bytes()))

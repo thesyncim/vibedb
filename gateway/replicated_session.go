@@ -171,8 +171,10 @@ type NativeSessionOptions struct {
 	// ProposalCapability is the exact authorization class placed on every
 	// probe and proposal. DataWrite, Topology, and ExecutionPin are admitted.
 	ProposalCapability serviceauthz.Capability
-	// ScopedCoordination admits only route-pin or execution-pin operations and
-	// their session lifecycle, never data mutations or topology changes.
+	// ScopedCoordination makes an ExecutionPin session an execution-pin
+	// coordination session: it admits only execution-pin operations and its
+	// session lifecycle, under a class-separated authority and journal binding.
+	// It requires CapabilityExecutionPin.
 	ScopedCoordination bool
 
 	MaxRelationBatches  int
@@ -249,34 +251,33 @@ const (
 // use: serialization is part of its request-identity and acknowledgement
 // contract, not an incidental implementation restriction.
 type NativeSession struct {
-	executor                     *ReplicatedExecutor
-	route                        ReplicatedRoute
-	distribution                 string
-	shard                        string
-	tenant                       []byte
-	clientID                     replication.ID128
-	retryHome                    replication.RetryHome
-	resolver                     BundleResolver
-	bundle                       RelationBundleBuilder
-	command                      []byte
-	gateCommand                  [routegate.CommandBytes]byte
-	maxCommand                   int
-	pending                      bool
-	phase                        nativeSessionPhase
-	epoch                        uint64
-	nextSequence                 uint64
-	ackThrough                   uint64
-	leaseDeadline                int64
-	terminalSequence             uint64
-	terminalFingerprint          replication.Digest
-	leader                       shardservice.ReplicatedMemberState
-	journal                      *NativeSessionJournal
-	proposalCapability           serviceauthz.Capability
-	scopedCoordination           bool
-	membershipStableCoordination bool
-	catalogControl               bool
-	catalogBootstrap             *Snapshot
-	catalogHolder                *CatalogHolder
+	executor            *ReplicatedExecutor
+	route               ReplicatedRoute
+	distribution        string
+	shard               string
+	tenant              []byte
+	clientID            replication.ID128
+	retryHome           replication.RetryHome
+	resolver            BundleResolver
+	bundle              RelationBundleBuilder
+	command             []byte
+	gateCommand         [routegate.CommandBytes]byte
+	maxCommand          int
+	pending             bool
+	phase               nativeSessionPhase
+	epoch               uint64
+	nextSequence        uint64
+	ackThrough          uint64
+	leaseDeadline       int64
+	terminalSequence    uint64
+	terminalFingerprint replication.Digest
+	leader              shardservice.ReplicatedMemberState
+	journal             *NativeSessionJournal
+	proposalCapability  serviceauthz.Capability
+	scopedCoordination  bool
+	catalogControl      bool
+	catalogBootstrap    *Snapshot
+	catalogHolder       *CatalogHolder
 }
 
 // NativeSessionStatus is a detached fixed-width view. Pending means callers
@@ -442,7 +443,7 @@ type NativeResult struct {
 }
 
 func NewNativeSession(options NativeSessionOptions) (*NativeSession, error) {
-	if options.ScopedCoordination && options.ProposalCapability != serviceauthz.CapabilityDataWrite && options.ProposalCapability != serviceauthz.CapabilityExecutionPin {
+	if options.ScopedCoordination && options.ProposalCapability != serviceauthz.CapabilityExecutionPin {
 		return nil, ErrNativeSession
 	}
 	if options.MaxRelationBatches == 0 {
@@ -724,7 +725,7 @@ func (session *NativeSession) ExecutionPin(
 	return session.prepareAndExecute(ctx, command, false)
 }
 
-// RouteGate orders one typed shared pin or topology drain through the opened
+// RouteGate orders one typed topology drain transition through the opened
 // session's exact-retry journal. Gate epochs are target gate epochs, not
 // session epochs or execution-controller epochs.
 func (session *NativeSession) RouteGate(ctx context.Context, transition routegate.Command) (NativeResult, error) {
@@ -737,19 +738,15 @@ func (session *NativeSession) RouteGate(ctx context.Context, transition routegat
 	return session.executePending(ctx, false)
 }
 
-// prepareRouteGate persists intent without admitting a proposal. The durable
-// request coordinator must install these exact bytes in its ledger before it
-// calls RetryPending; a local journal cannot substitute for that witness.
+// prepareRouteGate journals the exact route-gate command as the session's
+// pending proposal without admitting it, so an outcome-unknown retry proposes
+// the same bytes.
 func (session *NativeSession) prepareRouteGate(transition routegate.Command) error {
 	if session == nil || session.phase != nativeSessionActive || session.pending ||
 		session.nextSequence == 0 || session.nextSequence == math.MaxUint64 {
 		return sessionStateError(session)
 	}
 	switch transition.Operation {
-	case routegate.OperationAcquireShared, routegate.OperationReleaseShared:
-		if session.proposalCapability != serviceauthz.CapabilityDataWrite {
-			return ErrNativeSession
-		}
 	case routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive, routegate.OperationCompactReleased:
 		if session.proposalCapability != serviceauthz.CapabilityTopology {
 			return ErrNativeSession
@@ -1052,18 +1049,10 @@ func (session *NativeSession) commandHeader(
 	authorityClass := replication.CommandAuthorityData
 	if session.proposalCapability == serviceauthz.CapabilityTopology {
 		authorityClass = replication.CommandAuthorityTopology
+	} else if session.scopedCoordination {
+		authorityClass = replication.CommandAuthorityExecutionSession
 	} else if session.proposalCapability == serviceauthz.CapabilityExecutionPin {
 		authorityClass = replication.CommandAuthorityExecutionPin
-	}
-	if session.scopedCoordination {
-		if session.proposalCapability == serviceauthz.CapabilityExecutionPin {
-			authorityClass = replication.CommandAuthorityExecutionSession
-		} else {
-			authorityClass = replication.CommandAuthorityRouteSession
-			if session.membershipStableCoordination {
-				authorityClass = replication.CommandAuthorityMembershipStableRouteSession
-			}
-		}
 	}
 	return replication.Command{
 		Kind:                  kind,
@@ -1404,9 +1393,7 @@ func nativeCompletionMatches(
 }
 
 // The envelope binds the whole command/session fingerprint; these checks also
-// reject canonical but semantically impossible outcomes. A shared release can
-// legitimately name an older acquisition epoch after compaction, so it must
-// not be compared to the current gate epoch as if it were a fresh acquire.
+// reject canonical but semantically impossible outcomes.
 func nativeRouteGateOutcomeMatches(command routegate.Command, outcome routegate.Outcome) bool {
 	status := outcome.Status
 	if outcome.Mutated && status.Revision == 0 {
@@ -1422,29 +1409,6 @@ func nativeRouteGateOutcomeMatches(command routegate.Command, outcome routegate.
 	sameDrain := status.Drain.Identity == command.Identity &&
 		status.Drain.Binding == command.Binding && status.Drain.Epoch == command.Epoch
 	switch command.Operation {
-	case routegate.OperationAcquireShared:
-		if status.Epoch != command.Epoch {
-			return false
-		}
-		switch outcome.Reason {
-		case routegate.ReasonAcquired, routegate.ReasonIdempotent:
-			return status.ActivePins != 0
-		case routegate.ReasonAlreadyReleased:
-			return status.ReleasedPins != 0
-		case routegate.ReasonBlockedByDrain:
-			return status.Drain.State == routegate.DrainPending || status.Drain.State == routegate.DrainActive
-		case routegate.ReasonIdentityConflict, routegate.ReasonCapacity:
-			return true
-		}
-	case routegate.OperationReleaseShared:
-		switch outcome.Reason {
-		case routegate.ReasonReleased, routegate.ReasonAlreadyReleased:
-			return status.Epoch >= command.Epoch && status.ReleasedPins != 0
-		case routegate.ReasonIdentityConflict:
-			return true
-		case routegate.ReasonCapacity:
-			return status.Epoch == command.Epoch
-		}
 	case routegate.OperationBeginExclusive:
 		if status.Epoch != command.Epoch {
 			return false

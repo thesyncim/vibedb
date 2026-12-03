@@ -1,6 +1,7 @@
-// Package routegate implements the compact replicated gate that orders durable
-// request pins against topology drains on one shard. Commands are fixed-size,
-// canonical byte records so callers can place them directly in a Raft entry.
+// Package routegate implements the compact replicated gate that orders one
+// exclusive topology drain on one shard against the transactions the shard
+// holds prepared as a participant. Commands are fixed-size, canonical byte
+// records so callers can place them directly in a Raft entry.
 package routegate
 
 import (
@@ -11,9 +12,7 @@ import (
 
 const (
 	// CommandBytes is the exact size of every replicated route-gate command.
-	// A command always names at most one request or topology operation. Large
-	// distributed requests therefore stream one command to each target;
-	// the grammar has no aggregate target-count field or ceiling.
+	// A command names at most one topology operation.
 	CommandBytes = 84
 
 	commandBodyBytes = CommandBytes - 4
@@ -28,16 +27,13 @@ var (
 	castagnoli   = crc32.MakeTable(crc32.Castagnoli)
 )
 
-// Identity is the stable digest of one physical target wave/attempt or
-// topology operation. A long-lived logical request contract does not hold a
-// route pin: it may refresh physical placement between waves. Zero is never a
+// Identity is the stable digest of one topology operation. Zero is never a
 // valid identity.
 type Identity [32]byte
 
-// Binding authenticates the exact physical group, member/endpoint fence, and
-// command fingerprint for a target wave, or the topology plan bound to
-// an exclusive identity. Reusing an identity with another binding fails
-// closed, so outcome-unknown retries cannot silently change their route.
+// Binding authenticates the topology plan bound to an exclusive identity.
+// Reusing an identity with another binding fails closed, so outcome-unknown
+// retries cannot silently change their plan.
 type Binding [32]byte
 
 // Operation identifies one deterministic state transition.
@@ -45,8 +41,6 @@ type Operation uint8
 
 const (
 	OperationInvalid Operation = iota
-	OperationAcquireShared
-	OperationReleaseShared
 	OperationBeginExclusive
 	OperationReleaseExclusive
 	OperationCompactReleased
@@ -115,8 +109,7 @@ func validCommand(command Command) bool {
 		return false
 	}
 	switch command.Operation {
-	case OperationAcquireShared, OperationReleaseShared,
-		OperationBeginExclusive, OperationReleaseExclusive:
+	case OperationBeginExclusive, OperationReleaseExclusive:
 		return command.Identity != (Identity{}) && command.Binding != (Binding{})
 	case OperationCompactReleased:
 		return command.Identity == (Identity{}) && command.Binding == (Binding{})

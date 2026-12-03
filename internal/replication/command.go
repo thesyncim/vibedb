@@ -228,41 +228,6 @@ func (v CommandView) OpenRouteGate() (routegate.Command, error) {
 	return routegate.OpenCommand(v.routeGateBytes)
 }
 
-var routeGatePhysicalWitnessDomain = []byte(
-	"vibedb/replication/route-gate-physical-witness\x00",
-)
-
-// RouteGatePhysicalWitness returns the canonical physical shard authority
-// addressed by one route-gate command. It deliberately excludes request and
-// operation identity, so acquire and release of the same pin produce one
-// stable witness; those logical fields are bound by the nested gate command.
-func RouteGatePhysicalWitness(command CommandView) (Digest, bool) {
-	if command.Kind() != CommandRouteGate ||
-		(!IsDataAuthority(command.AuthorityClass) && !IsRouteSessionAuthority(command.AuthorityClass)) {
-		return Digest{}, false
-	}
-	var storage [2*MaxIdentityBytes + 256]byte
-	framed := append(storage[:0], routeGatePhysicalWitnessDomain...)
-	framed = append(framed, command.ClusterID[:]...)
-	framed = append(framed, command.ClusterIncarnation[:]...)
-	framed = binary.LittleEndian.AppendUint64(framed, command.TopologyRecoveryEpoch)
-	framed = binary.LittleEndian.AppendUint16(framed, uint16(len(command.Distribution)))
-	framed = append(framed, command.Distribution...)
-	framed = binary.LittleEndian.AppendUint16(framed, uint16(len(command.Shard)))
-	framed = append(framed, command.Shard...)
-	framed = append(framed, command.ShardIncarnation[:]...)
-	framed = append(framed, command.GroupID[:]...)
-	for _, value := range [...]uint64{
-		command.AllocationGeneration, command.ReplicaSetVersion,
-		command.ActivePolicyGeneration, command.ProtectionEpoch,
-		command.OwnershipEpoch, command.SchemaGeneration,
-		command.RoutingVersion, command.RouteGeneration,
-	} {
-		framed = binary.LittleEndian.AppendUint64(framed, value)
-	}
-	return Digest(sha256.Sum256(framed)), true
-}
-
 // TransactionIdentity reports the role and operation from the already
 // validated transaction control. It does not reopen the nested control or
 // materialize intent scopes. Non-transaction commands return ok=false.
@@ -954,9 +919,6 @@ func validateCommandHeader(command Command) error {
 			!commandKindIsSessionLifecycle(command.Kind)) {
 		return semantic("execution-pin authority class")
 	}
-	if IsRouteSessionAuthority(command.AuthorityClass) && command.Kind != CommandRouteGate && !commandKindIsSessionLifecycle(command.Kind) {
-		return semantic("route-session authority class")
-	}
 	switch command.Kind {
 	case CommandMutationBatch, CommandRetainedPrune:
 		if len(command.Transaction) != 0 || len(command.RequestLedger) != 0 ||
@@ -1585,9 +1547,6 @@ func OpenCommand(src []byte) (CommandView, error) {
 			!commandKindIsSessionLifecycle(kind)) {
 		return CommandView{}, semantic("execution-pin authority class")
 	}
-	if IsRouteSessionAuthority(authorityClass) && kind != CommandRouteGate && !commandKindIsSessionLifecycle(kind) {
-		return CommandView{}, semantic("route-session authority class")
-	}
 	count := binary.LittleEndian.Uint32(src[24:28])
 	relationCount := binary.LittleEndian.Uint16(src[28:30])
 	inlineRelationID := RelationID(binary.LittleEndian.Uint16(src[30:32]))
@@ -1823,8 +1782,6 @@ func OpenCommand(src []byte) (CommandView, error) {
 
 func routeGateAuthorityMatches(class CommandAuthorityClass, operation routegate.Operation) bool {
 	switch operation {
-	case routegate.OperationAcquireShared, routegate.OperationReleaseShared:
-		return IsDataAuthority(class) || IsRouteSessionAuthority(class)
 	case routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive,
 		routegate.OperationCompactReleased:
 		return class == CommandAuthorityTopology

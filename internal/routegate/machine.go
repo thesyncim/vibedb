@@ -4,8 +4,7 @@ import "math"
 
 const (
 	// MaxSnapshotBytes is the hard encoded-state admission ceiling used to
-	// derive the maximum retained record count. It bounds one shard's control
-	// state, not the targets in one distributed request.
+	// derive the maximum retained record count of one shard's gate image.
 	MaxSnapshotBytes = uint64(64 << 20)
 
 	// SnapshotHeaderBytes, SnapshotRecordBytes, and SnapshotChecksumBytes are
@@ -14,13 +13,15 @@ const (
 	SnapshotRecordBytes   = 80
 	SnapshotChecksumBytes = 4
 
-	// MaxRetainedRecords is the derived per-shard state bound. Distributed
-	// requests are streamed and do not encode or consume an aggregate ceiling.
+	// MaxRetainedRecords is the derived per-shard state bound.
 	MaxRetainedRecords = (MaxSnapshotBytes - SnapshotHeaderBytes -
 		SnapshotChecksumBytes) / SnapshotRecordBytes
 )
 
-// PinState is the durable state of one shared request pin.
+// PinState is the state of one retained pin record. No route-gate command
+// creates a pin: the pin counters, the pin rows, and the snapshot's record
+// section are part of the stored gate image and are always empty, so the
+// stored image and every status read report zero pins.
 type PinState uint8
 
 const (
@@ -45,25 +46,19 @@ type Reason uint8
 
 const (
 	ReasonInvalid Reason = iota
-	ReasonAcquired
-	ReasonReleased
 	ReasonDrainPending
 	ReasonDrainAcquired
 	ReasonDrainReleased
 	ReasonCompacted
 	ReasonIdempotent
-	ReasonAlreadyReleased
-	ReasonBlockedByDrain
 	ReasonIdentityConflict
 	ReasonStaleEpoch
-	ReasonCapacity
 	ReasonNotFound
 	ReasonDrainBusy
 	ReasonExhausted
 )
 
-// PinRecord is a fixed semantic record. Epoch remains the acquisition epoch;
-// active pins survive admission-epoch compaction and may release afterward.
+// PinRecord is a fixed semantic record of the stored gate image.
 type PinRecord struct {
 	Identity Identity
 	Binding  Binding
@@ -91,6 +86,9 @@ type DrainRecord struct {
 // HeldTransactions is the owning group's count of transactions prepared as a
 // participant; Drain.State reports a stored active drain as pending while it
 // is nonzero, so a drain is active only once pins and holds are both zero.
+// ActivePins, ReleasedPins, and RetainedRecords are fixed fields of the
+// status, outcome, and head formats; no command creates a pin, so they are
+// zero.
 type Status struct {
 	Revision         uint64
 	Epoch            uint64
@@ -111,10 +109,11 @@ type Outcome struct {
 
 // Machine is one shard-local gate. It is intentionally not synchronized:
 // callers apply commands on the owning Raft state-machine lane. maxRecords is
-// a total retained-state admission bound, never a per-request target cap.
+// the total retained-record bound of the stored image.
 //
 // The stored drain record tracks pins alone: it is pending while a pin is
-// held and active once none is. held is the owner's count of prepared
+// held and active once none is, and since no command creates a pin a stored
+// drain is active from BeginExclusive on. held is the owner's count of prepared
 // participant transactions, which the owner derives from its own replicated
 // state and keeps current with SetHeldTransactions; it is never stored here.
 // A stored active drain is reported, and behaves, as pending while held is
@@ -180,27 +179,13 @@ func (machine *Machine) Draining() bool {
 		(machine.drain.State == DrainPending || machine.drain.State == DrainActive)
 }
 
-// Pin returns one retained shared record.
-func (machine *Machine) Pin(identity Identity) (PinRecord, bool) {
-	if machine == nil {
-		return PinRecord{}, false
-	}
-	record, ok := machine.pins[identity]
-	if !ok {
-		return PinRecord{}, false
-	}
-	return PinRecord{
-		Identity: identity, Binding: record.Binding, Epoch: record.Epoch, State: record.State,
-	}, true
-}
-
 // Apply performs one deterministic replicated transition.
 func (machine *Machine) Apply(command Command) Outcome {
 	return machine.apply(command, true)
 }
 
 // Preview returns the exact next outcome without mutating the gate. It reads
-// at most the addressed pin plus the fixed head and allocates no memory. A
+// the fixed head and allocates no memory. A
 // state-machine adapter can therefore persist the derived rows atomically and
 // invoke Apply only after durable commit, without cloning the retained map.
 func (machine *Machine) Preview(command Command) Outcome {
@@ -218,10 +203,6 @@ func (machine *Machine) apply(command Command, writePins bool) Outcome {
 	var reason Reason
 	var mutated bool
 	switch command.Operation {
-	case OperationAcquireShared:
-		reason, mutated = machine.acquire(command, writePins)
-	case OperationReleaseShared:
-		reason, mutated = machine.release(command, writePins)
 	case OperationBeginExclusive:
 		reason, mutated = machine.beginDrain(command)
 	case OperationReleaseExclusive:
@@ -232,84 +213,6 @@ func (machine *Machine) apply(command Command, writePins bool) Outcome {
 		reason = ReasonInvalid
 	}
 	return Outcome{Reason: reason, Mutated: mutated, Status: machine.Status()}
-}
-
-func (machine *Machine) acquire(command Command, writePin bool) (Reason, bool) {
-	if command.Epoch != machine.epoch {
-		return ReasonStaleEpoch, false
-	}
-	if record, ok := machine.pins[command.Identity]; ok {
-		if record.Binding != command.Binding || record.Epoch != command.Epoch {
-			return ReasonIdentityConflict, false
-		}
-		if record.State == PinReleased {
-			return ReasonAlreadyReleased, false
-		}
-		return ReasonIdempotent, false
-	}
-	if machine.drain.State == DrainPending || machine.drain.State == DrainActive {
-		return ReasonBlockedByDrain, false
-	}
-	if machine.retainedPins == machine.maxRecords {
-		return ReasonCapacity, false
-	}
-	if !machine.canMutate() {
-		return ReasonExhausted, false
-	}
-	if writePin {
-		machine.pins[command.Identity] = storedPin{
-			Binding: command.Binding, Epoch: command.Epoch, State: PinHeld,
-		}
-	}
-	machine.activePins++
-	machine.retainedPins++
-	machine.revision++
-	return ReasonAcquired, true
-}
-
-func (machine *Machine) release(command Command, writePin bool) (Reason, bool) {
-	if record, ok := machine.pins[command.Identity]; ok {
-		if record.Binding != command.Binding || record.Epoch != command.Epoch {
-			return ReasonIdentityConflict, false
-		}
-		if record.State == PinReleased {
-			return ReasonAlreadyReleased, false
-		}
-		if !machine.canMutate() {
-			return ReasonExhausted, false
-		}
-		if writePin {
-			record.State = PinReleased
-			machine.pins[command.Identity] = record
-		}
-		machine.activePins--
-		machine.releasedPins++
-		machine.revision++
-		if machine.activePins == 0 && machine.drain.State == DrainPending {
-			machine.drain.State = DrainActive
-		}
-		return ReasonReleased, true
-	}
-	if command.Epoch != machine.epoch {
-		return ReasonStaleEpoch, false
-	}
-	if machine.retainedPins == machine.maxRecords {
-		return ReasonCapacity, false
-	}
-	if !machine.canMutate() {
-		return ReasonExhausted, false
-	}
-	// Release-before-acquire is a valid terminal ordering: retain a tombstone
-	// so a delayed acquire cannot recreate the shared pin.
-	if writePin {
-		machine.pins[command.Identity] = storedPin{
-			Binding: command.Binding, Epoch: command.Epoch, State: PinReleased,
-		}
-	}
-	machine.releasedPins++
-	machine.retainedPins++
-	machine.revision++
-	return ReasonReleased, true
 }
 
 func (machine *Machine) beginDrain(command Command) (Reason, bool) {
@@ -365,9 +268,6 @@ func (machine *Machine) releaseDrain(command Command) (Reason, bool) {
 	machine.drain.State = DrainReleased
 	machine.epoch++
 	machine.revision++
-	// An active drain proves every old shared pin is released. Keep tombstones
-	// until bounded incremental compaction: releasing a topology drain must stay
-	// constant-write regardless of shard concurrency.
 	return ReasonDrainReleased, true
 }
 
@@ -399,7 +299,7 @@ func (machine *Machine) compact(command Command, writePin bool) (Reason, bool) {
 
 // CompactCandidate returns the deterministic single tombstone reclaimed by
 // the next successful compaction. One-record compaction keeps every replicated
-// transition constant-write without imposing a target-count ceiling.
+// transition constant-write.
 func (machine *Machine) CompactCandidate() (Identity, bool) {
 	if machine == nil {
 		return Identity{}, false

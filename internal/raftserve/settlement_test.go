@@ -260,7 +260,7 @@ func TestRegistrySettlementValidatesRouteGateResultWithoutAllocations(t *testing
 		t.Fatal("construct route gate")
 	}
 	gateCommand := routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
+		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: routegate.Identity{1}, Binding: routegate.Binding{2},
 	}
 	gateBytes, err := routegate.AppendCommand(nil, gateCommand)
@@ -269,6 +269,7 @@ func TestRegistrySettlementValidatesRouteGateResultWithoutAllocations(t *testing
 	}
 	commandValue := testCommand(group, 1, 2)
 	commandValue.Kind = replication.CommandRouteGate
+	commandValue.AuthorityClass = replication.CommandAuthorityTopology
 	commandValue.Batches = nil
 	commandValue.RouteGate = gateBytes
 	commandValue.Fingerprint = sha256.Sum256(gateBytes)

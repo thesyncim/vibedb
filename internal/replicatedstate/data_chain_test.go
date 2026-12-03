@@ -218,11 +218,11 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDigestHex(t, "apply contract", contract,
-		"698b576e1c7384dd74ca1ab57f9de6841698420c507221d821833777b363a30e")
+		"ad319719673fd37c901a75c4ee8bb470e596e0d6d1957138e7334b85481f99b0")
 	assertDigestHex(t, "data-chain seed", seed,
-		"c42e1ca9df40940f9111ca2e0124a4970c4d2d7c4d6ab891aab9f1d8112391c4")
+		"dad2770bc5fe99f3436986dc45b8ed30cc7d27fdec6e9c2fcd35984894edb077")
 	assertDigestHex(t, "data-chain transition", transition,
-		"68232ba511a80af52c385a5e1f5ce5cb6ea1ae24cfee0dc8a7c50dceb5553dda")
+		"c0db5b3effee985c6df05f8e06d08927287eee5543b88e45f931229dccaf46a0")
 }
 
 func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
@@ -234,7 +234,7 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 	bundle := sha256.Sum256([]byte(deterministicBundleApplySemantics))
 	_, _ = h.Write(base[:])
 	_, _ = h.Write(bundle[:])
-	var grammar [4 + 44*4]byte
+	var grammar [4 + 42*4]byte
 	binary.LittleEndian.PutUint16(grammar[:2], ResultFormatMutation)
 	binary.LittleEndian.PutUint16(grammar[2:4], ResultFormatRouteGate)
 	for index, code := range [...]uint32{
@@ -250,7 +250,6 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 		ResultRouteGate, uint32(replication.CommandRouteGate),
 		routegate.CommandBytes, routegate.OutcomeBytes,
 		routegate.HeadBytes, routegate.StoredPinBytes,
-		uint32(routegate.OperationAcquireShared), uint32(routegate.OperationReleaseShared),
 		uint32(routegate.OperationBeginExclusive), uint32(routegate.OperationReleaseExclusive),
 		uint32(routegate.OperationCompactReleased), uint32(routegate.ReasonExhausted),
 		uint32(routegate.PinReleased), uint32(routegate.DrainReleased),

@@ -72,7 +72,7 @@ count, and replication factor are independent.
 - **Distributed writes:** Single-group writes commit in one proposal keyed by
   durable request identity. Multi-group writes run a sealed request-ledger
   program through fused prepare/decide/apply waves; the participant state
-  machine, not a route-gate pin, refuses a wave while its group drains.
+  machine refuses a new transaction on a group while the group drains.
 - **Distributed reads:** Leader reads provide per-group linearizability via
   `ReadIndex` or quorum read authority; follower reads enforce an applied-index
   floor. Default non-transactional multi-group reads combine independent

@@ -3,16 +3,15 @@ package routegate
 import "testing"
 
 // A drain stays pending while the owner reports held transactions, whatever
-// the pins, and activates in the same step that clears the last hold. The
+// the retained pin records, and activates in the same step that clears the last hold. The
 // stored head never carries the count, so a gate restored from its head and
 // given the same count reports the same status.
 func TestHeldTransactionsKeepDrainPendingUntilReleased(t *testing.T) {
 	machine := mustMachine(t, 3, 8)
 	machine.SetHeldTransactions(2)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 3, 1)), ReasonAcquired, true)
+	seedPins(t, machine, testPin(3, 1, PinReleased))
 	drain := testCommand(OperationBeginExclusive, 3, 90)
 	requireReason(t, machine.Apply(drain), ReasonDrainPending, true)
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 3, 1)), ReasonReleased, true)
 	status := machine.Status()
 	if status.Drain.State != DrainPending || status.ActivePins != 0 || status.HeldTransactions != 2 {
 		t.Fatalf("status with held transactions = %+v, want a pending drain", status)

@@ -16,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
@@ -223,23 +222,6 @@ func lifecycleRunnerCompletion(t testing.TB, command replication.CommandView) []
 	var result []byte
 	var err error
 	switch command.Kind() {
-	case replication.CommandRouteGate:
-		gate, err := command.OpenRouteGate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		status := routegate.Status{Revision: 1, Epoch: gate.Epoch, RetainedRecords: 1}
-		outcome := routegate.Outcome{Mutated: true, Status: status}
-		if gate.Operation == routegate.OperationAcquireShared {
-			outcome.Reason, outcome.Status.ActivePins = routegate.ReasonAcquired, 1
-		} else {
-			outcome.Reason, outcome.Status.ReleasedPins = routegate.ReasonReleased, 1
-		}
-		result, err = routegate.AppendOutcome(nil, outcome)
-		if err != nil {
-			t.Fatal(err)
-		}
-		code, format = replicatedstate.ResultRouteGate, replicatedstate.ResultFormatRouteGate
 	case replication.CommandMutationBatch:
 		result, err = replicatedstate.AppendMutationCompletionResult(
 			nil, replicatedstate.ResultApplied, 1,

@@ -24,21 +24,21 @@ func TestRouteGateStaleMembershipSettlesWithoutCorruptingSession(t *testing.T) {
 			if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 				t.Fatal(err)
 			}
-			prototype := commandValue(fixture.binding, 1)
+			prototype := topologyCommandValue(fixture.binding, 1)
 			_, _, epoch := applySessionOpen(t, fixture.machine, 2, prototype)
 			gate := routegate.Command{
-				Operation: routegate.OperationAcquireShared, Epoch: 1,
+				Operation: routegate.OperationBeginExclusive, Epoch: 1,
 				Identity: routegate.Identity(sha256.Sum256([]byte("stale-gate"))),
 				Binding:  routegate.Binding(sha256.Sum256([]byte("stale-binding"))),
 			}
 			sequence, applied := uint64(1), uint64(3)
 			if wrap {
-				// Reuse one pin while filling the ring. The stale command then
+				// Reuse one drain while filling the ring. The stale command then
 				// replaces a slot that has an auxiliary RouteGate outcome.
 				for i := uint16(0); i < fixture.machine.options.RetryWindow; i++ {
-					request := commandValue(fixture.binding, sequence)
+					request := topologyCommandValue(fixture.binding, sequence)
 					request.ClientEpoch = epoch
-					reason := routegate.ReasonAcquired
+					reason := routegate.ReasonDrainAcquired
 					if i > 0 {
 						reason = routegate.ReasonIdempotent
 					}
@@ -51,7 +51,7 @@ func TestRouteGateStaleMembershipSettlesWithoutCorruptingSession(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			request := commandValue(fixture.binding, sequence)
+			request := topologyCommandValue(fixture.binding, sequence)
 			request.Kind, request.Batches, request.ClientEpoch = replication.CommandRouteGate, nil, epoch
 			request.RouteGate, err = routegate.AppendCommand(nil, gate)
 			if err != nil {
@@ -108,24 +108,24 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	prototype := commandValue(fixture.binding, 1)
+	prototype := topologyCommandValue(fixture.binding, 1)
 	_, _, epoch := applySessionOpen(t, fixture.machine, 2, prototype)
 
-	identity := routegate.Identity(sha256.Sum256([]byte("request/participant/wave-1")))
-	binding := routegate.Binding(sha256.Sum256([]byte("physical-route-and-command-fence")))
+	identity := routegate.Identity(sha256.Sum256([]byte("move/shard-7/to-member-9")))
+	binding := routegate.Binding(sha256.Sum256([]byte("catalog-op=71;fence=42")))
 	gateBytes, err := routegate.AppendCommand(nil, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
+		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: identity, Binding: binding,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := commandValue(fixture.binding, 1)
+	request := topologyCommandValue(fixture.binding, 1)
 	request.Kind = replication.CommandRouteGate
 	request.ClientEpoch = epoch
 	request.Batches = nil
 	request.RouteGate = gateBytes
-	request.Fingerprint = sha256.Sum256([]byte("route-gate/acquire/participant-wave-1"))
+	request.Fingerprint = sha256.Sum256([]byte("route-gate/begin-exclusive/move-shard-7"))
 	encoded := encodeCommand(t, request)
 	if err := fixture.machine.AdmitCommand(encoded); err != nil {
 		t.Fatalf("AdmitCommand: %v", err)
@@ -145,17 +145,14 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 		t.Fatalf("completion = %+v, %v", completion, err)
 	}
 	outcome, err := routegate.OpenOutcome(completion.InlineResult)
-	if err != nil || outcome.Reason != routegate.ReasonAcquired || !outcome.Mutated ||
-		outcome.Status.ActivePins != 1 || outcome.Status.Epoch != 1 {
+	if err != nil || outcome.Reason != routegate.ReasonDrainAcquired || !outcome.Mutated ||
+		outcome.Status.Drain.State != routegate.DrainActive || outcome.Status.Drain.Identity != identity ||
+		outcome.Status.Drain.Binding != binding || outcome.Status.Epoch != 1 {
 		t.Fatalf("outcome = %+v, %v", outcome, err)
 	}
 	status, err := fixture.machine.RouteGateStatus()
 	if err != nil || status != outcome.Status {
 		t.Fatalf("status = %+v, %v", status, err)
-	}
-	pin, found, err := fixture.machine.RouteGatePin(identity)
-	if err != nil || !found || pin.Binding != binding || pin.State != routegate.PinHeld {
-		t.Fatalf("pin = %+v, %v, %v", pin, found, err)
 	}
 	readSnapshot, err := fixture.machine.Snapshot("docs")
 	if err != nil {
@@ -198,9 +195,6 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 	if status, err := staged.RouteGateStatus(); err != nil || status != outcome.Status {
 		t.Fatalf("staged gate status=%+v err=%v", status, err)
 	}
-	if pin, found, err := staged.RouteGatePin(identity); err != nil || !found || pin.Binding != binding {
-		t.Fatalf("staged gate pin=%+v found=%t err=%v", pin, found, err)
-	}
 	var headRows, pinRows, resultRows int
 	if _, err = VerifySnapshotArtifact(bytes.NewReader(artifact.Bytes()), SnapshotArtifactCallbacks{
 		Row: func(collection SnapshotArtifactCollection, key, _ []byte) error {
@@ -217,7 +211,7 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 			}
 			return nil
 		},
-	}); err != nil || headRows != 1 || pinRows != 1 || resultRows != 1 {
+	}); err != nil || headRows != 1 || pinRows != 0 || resultRows != 1 {
 		t.Fatalf("route-gate artifact rows = %d/%d/%d, %v", headRows, pinRows, resultRows, err)
 	}
 
@@ -246,26 +240,10 @@ func TestRouteGateApplySettlementReopenAndExactRetry(t *testing.T) {
 	}
 }
 
-func TestRouteGateSharedAndExclusiveAuthorityAreSeparated(t *testing.T) {
-	binding := testBinding()
-	shared := commandValue(binding, 1)
-	shared.Kind = replication.CommandRouteGate
-	shared.Batches = nil
-	shared.RouteGate, _ = routegate.AppendCommand(nil, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
-		Identity: routegate.Identity(sha256.Sum256([]byte("shared"))),
-		Binding:  routegate.Binding(sha256.Sum256([]byte("shared-binding"))),
-	})
-	if _, err := replication.AppendCommand(nil, shared); err != nil {
-		t.Fatalf("data-authority shared acquire: %v", err)
-	}
-	shared.AuthorityClass = replication.CommandAuthorityTopology
-	if _, err := replication.AppendCommand(nil, shared); err == nil {
-		t.Fatal("topology authority acquired a shared request pin")
-	}
-
-	drain := shared
-	drain.AuthorityClass = replication.CommandAuthorityTopology
+func TestRouteGateRequiresTopologyAuthority(t *testing.T) {
+	drain := topologyCommandValue(testBinding(), 1)
+	drain.Kind = replication.CommandRouteGate
+	drain.Batches = nil
 	drain.RouteGate, _ = routegate.AppendCommand(nil, routegate.Command{
 		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: routegate.Identity(sha256.Sum256([]byte("drain"))),
@@ -274,9 +252,13 @@ func TestRouteGateSharedAndExclusiveAuthorityAreSeparated(t *testing.T) {
 	if _, err := replication.AppendCommand(nil, drain); err != nil {
 		t.Fatalf("topology-authority exclusive drain: %v", err)
 	}
-	drain.AuthorityClass = replication.CommandAuthorityData
-	if _, err := replication.AppendCommand(nil, drain); err == nil {
-		t.Fatal("data authority acquired an exclusive topology drain")
+	for _, class := range []replication.CommandAuthorityClass{
+		replication.CommandAuthorityData, replication.CommandAuthorityMembershipStableData,
+	} {
+		drain.AuthorityClass = class
+		if _, err := replication.AppendCommand(nil, drain); err == nil {
+			t.Fatalf("authority class %d acquired an exclusive topology drain", class)
+		}
 	}
 }
 
@@ -285,14 +267,14 @@ func TestRouteGateIsASingletonPhysicalApplyBoundary(t *testing.T) {
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	prototype := commandValue(fixture.binding, 1)
+	prototype := topologyCommandValue(fixture.binding, 1)
 	_, _, epoch := applySessionOpen(t, fixture.machine, 2, prototype)
 	gateBytes, _ := routegate.AppendCommand(nil, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
+		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: routegate.Identity(sha256.Sum256([]byte("batch-boundary"))),
 		Binding:  routegate.Binding(sha256.Sum256([]byte("batch-binding"))),
 	})
-	command := commandValue(fixture.binding, 1)
+	command := topologyCommandValue(fixture.binding, 1)
 	command.Kind, command.Batches, command.RouteGate = replication.CommandRouteGate, nil, gateBytes
 	command.ClientEpoch = epoch
 	encoded := encodeCommand(t, command)
@@ -308,82 +290,54 @@ func TestRouteGateIsASingletonPhysicalApplyBoundary(t *testing.T) {
 	}
 }
 
-func TestRouteGatePinsOnlyOnePhysicalWaveAcrossRetryAndDrain(t *testing.T) {
+// topologyCommandValue is commandValue under topology authority, the only
+// authority that may carry a route-gate command.
+func topologyCommandValue(binding Binding, sequence uint64) replication.Command {
+	command := commandValue(binding, sequence)
+	command.AuthorityClass = replication.CommandAuthorityTopology
+	return command
+}
+
+func TestRouteGateExclusiveDrainConflictReleaseAndCompaction(t *testing.T) {
 	fixture := newMachineFixture(t)
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	dataPrototype := commandValue(fixture.binding, 1)
-	_, _, dataEpoch := applySessionOpen(t, fixture.machine, 2, dataPrototype)
-	identity := routegate.Identity(sha256.Sum256([]byte("request-44/participant-7/wave-3")))
-	oldRoute := routegate.Binding(sha256.Sum256([]byte(
-		"group=7;route-generation=12;member=7;endpoint=old;fence=41;command=abc",
-	)))
-	changedRouteInSameWave := routegate.Binding(sha256.Sum256([]byte(
-		"group=7;route-generation=13;member=9;endpoint=new;fence=42;command=abc",
-	)))
-	acquire := commandValue(fixture.binding, 1)
-	acquire.ClientEpoch = dataEpoch
-	applyRouteGateAndReason(t, fixture.machine, 3, acquire, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
-		Identity: identity, Binding: oldRoute,
-	}, routegate.ReasonAcquired)
-
-	refresh := commandValue(fixture.binding, 2)
-	refresh.ClientEpoch = dataEpoch
-	applyRouteGateAndReason(t, fixture.machine, 4, refresh, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
-		Identity: identity, Binding: changedRouteInSameWave,
-	}, routegate.ReasonIdentityConflict)
-
-	topology := commandValue(fixture.binding, 1)
-	topology.AuthorityClass = replication.CommandAuthorityTopology
-	topology.ClientID = id128(99)
-	_, _, topologyEpoch := applySessionOpen(t, fixture.machine, 5, topology)
-	topology.ClientEpoch = topologyEpoch
+	topology := topologyCommandValue(fixture.binding, 1)
+	_, _, epoch := applySessionOpen(t, fixture.machine, 2, topology)
 	drainIdentity := routegate.Identity(sha256.Sum256([]byte("move/shard-7/to-member-9")))
 	drainBinding := routegate.Binding(sha256.Sum256([]byte("catalog-op=71;fence=42")))
-	applyRouteGateAndReason(t, fixture.machine, 6, topology, routegate.Command{
+	changedPlan := routegate.Binding(sha256.Sum256([]byte("catalog-op=72;fence=43")))
+	step := func(index, sequence uint64, gate routegate.Command, want routegate.Reason) {
+		t.Helper()
+		command := topologyCommandValue(fixture.binding, sequence)
+		command.ClientEpoch = epoch
+		applyRouteGateAndReason(t, fixture.machine, index, command, gate, want)
+	}
+	step(3, 1, routegate.Command{
 		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: drainIdentity, Binding: drainBinding,
-	}, routegate.ReasonDrainPending)
-
-	release := commandValue(fixture.binding, 3)
-	release.ClientEpoch = dataEpoch
-	applyRouteGateAndReason(t, fixture.machine, 7, release, routegate.Command{
-		Operation: routegate.OperationReleaseShared, Epoch: 1,
-		Identity: identity, Binding: oldRoute,
-	}, routegate.ReasonReleased)
-	status, err := fixture.machine.RouteGateStatus()
-	if err != nil || status.Drain.State != routegate.DrainActive || status.ActivePins != 0 {
-		t.Fatalf("physical wave release did not activate drain: %+v, %v", status, err)
-	}
-
-	finishDrain := topology
-	finishDrain.ClientSequence = 3
-	applyRouteGateAndReason(t, fixture.machine, 8, finishDrain, routegate.Command{
+	}, routegate.ReasonDrainAcquired)
+	step(4, 2, routegate.Command{
+		Operation: routegate.OperationBeginExclusive, Epoch: 1,
+		Identity: drainIdentity, Binding: changedPlan,
+	}, routegate.ReasonIdentityConflict)
+	step(5, 3, routegate.Command{Operation: routegate.OperationCompactReleased, Epoch: 1},
+		routegate.ReasonDrainBusy)
+	step(6, 4, routegate.Command{
 		Operation: routegate.OperationReleaseExclusive, Epoch: 1,
 		Identity: drainIdentity, Binding: drainBinding,
 	}, routegate.ReasonDrainReleased)
-
-	// The durable logical request remains outside this gate. After its prior
-	// Pending wave is durably advanced and released, a later wave may resolve
-	// fresh physical placement and acquire under the next admission epoch.
-	newWaveIdentity := routegate.Identity(sha256.Sum256(
-		[]byte("request-44/participant-7/wave-4"),
-	))
-	newRoute := routegate.Binding(sha256.Sum256([]byte(
-		"group=7;route-generation=13;member=9;endpoint=new;fence=42;command=def",
-	)))
-	newWave := commandValue(fixture.binding, 4)
-	newWave.ClientEpoch = dataEpoch
-	applyRouteGateAndReason(t, fixture.machine, 9, newWave, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 2,
-		Identity: newWaveIdentity, Binding: newRoute,
-	}, routegate.ReasonAcquired)
-	if pin, found, pinErr := fixture.machine.RouteGatePin(newWaveIdentity); pinErr != nil ||
-		!found || pin.Binding != newRoute || pin.State != routegate.PinHeld {
-		t.Fatalf("refreshed physical wave pin = %+v, %v, %v", pin, found, pinErr)
+	status, err := fixture.machine.RouteGateStatus()
+	if err != nil || status.Epoch != 2 || status.Drain.State != routegate.DrainReleased {
+		t.Fatalf("released drain status = %+v, %v", status, err)
+	}
+	step(7, 5, routegate.Command{Operation: routegate.OperationCompactReleased, Epoch: 2},
+		routegate.ReasonCompacted)
+	status, err = fixture.machine.RouteGateStatus()
+	if err != nil || status.Epoch != 3 || status.Drain != (routegate.DrainRecord{}) ||
+		status.RetainedRecords != 0 {
+		t.Fatalf("compacted status = %+v, %v", status, err)
 	}
 }
 
