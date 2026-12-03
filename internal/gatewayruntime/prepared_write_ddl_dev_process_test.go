@@ -28,29 +28,36 @@ import (
 	vibejson "github.com/thesyncim/vibejson"
 )
 
-// preparedWriteDDLBlock is one background two-table transaction block and
-// what its client saw.
-type preparedWriteDDLBlock struct {
-	id        string
-	committed bool
-	code      string
-	message   string
+// preparedWriteDDLFixture is a development cluster with ddl_left and
+// ddl_right in two replica groups, and the qualification fault armed that
+// parks one two-group durable write at its coordinator decision.
+type preparedWriteDDLFixture struct {
+	ctx      context.Context
+	pgListen string
+	metrics  []string
+	fault    string
+	parked   string
+	sql      net.Conn
+	left     gateway.ReplicatedRoute
+	right    gateway.ReplicatedRoute
+	gates    *gateway.ReplicatedExecutor
+	gateCtx  context.Context
+	wire     *hotMutationWireClient
+	issuer   gateway.ReplicatedIssuerReference
 }
 
-// TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite runs a real online
-// ALTER TABLE ... ADD COLUMN of ddl_right on the development cluster while a
-// two-group durable write is prepared on ddl_left and ddl_right, and two-table
-// transaction blocks on ddl_left and ddl_other commit throughout. The write is
-// then abandoned before its decision (VIBEDB_QUALIFICATION_ABANDON_DECISION).
-// The ALTER does not complete while the write is prepared: its online shadow
-// copy, which runs before the schema route gate is taken, is refused while
-// the group holds a transaction intent, so the gate stays undrained. It
-// completes once the recovery driver has settled the abandoned write, and
-// every row reads consistently with the schema it was written under.
-//
-// The blocks do not write ddl_right: a write that reaches the altered group
-// after its drain activates fails the ALTER's schema build.
-func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
+type preparedWriteDDLWireOutcome struct {
+	response []byte
+	err      error
+}
+
+type preparedWriteDDLOutcome struct {
+	result ddlWireResult
+	err    error
+}
+
+func newPreparedWriteDDLFixture(t *testing.T) *preparedWriteDDLFixture {
+	t.Helper()
 	root, err := os.MkdirTemp("/tmp", "vdb-ptd-")
 	if err != nil {
 		t.Fatal(err)
@@ -64,29 +71,27 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 		replicaProcessBuild(t, t.Context(), filepath.Join(bin, command), "./cmd/"+command)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
-	defer cancel()
-	fault := filepath.Join(root, "fault")
-	if err := os.Mkdir(fault, 0o700); err != nil {
+	t.Cleanup(cancel)
+	f := &preparedWriteDDLFixture{ctx: ctx, fault: filepath.Join(root, "fault"), metrics: make([]string, 3)}
+	f.parked = filepath.Join(f.fault, "parked")
+	if err := os.Mkdir(f.fault, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	parked := filepath.Join(fault, "parked")
-	pgListen, err := loopbackport.Reserve()
-	if err != nil {
+	if f.pgListen, err = loopbackport.Reserve(); err != nil {
 		t.Fatal(err)
 	}
-	metrics := make([]string, 3)
-	for index := range metrics {
-		if metrics[index], err = loopbackport.Reserve(); err != nil {
+	for index := range f.metrics {
+		if f.metrics[index], err = loopbackport.Reserve(); err != nil {
 			t.Fatal(err)
 		}
 	}
 	state := filepath.Join(root, "state")
 	process := &rf3testfixture.ExternalProcess{Binary: filepath.Join(bin, "vibedb"),
-		Args: []string{"cluster", "dev", "--root", state, "--pg-listen", pgListen,
-			"--metrics-http-listens", strings.Join(metrics, ","), "--diagnostics-on-exit",
+		Args: []string{"cluster", "dev", "--root", state, "--pg-listen", f.pgListen,
+			"--metrics-http-listens", strings.Join(f.metrics, ","), "--diagnostics-on-exit",
 			"--shard-binary", filepath.Join(bin, "vibedb-shard"),
 			"--gateway-binary", filepath.Join(bin, "vibedb-gateway")},
-		Env: append(os.Environ(), "VIBEDB_QUALIFICATION_ABANDON_DECISION="+fault)}
+		Env: append(os.Environ(), "VIBEDB_QUALIFICATION_ABANDON_DECISION="+f.fault)}
 	if err := process.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -99,31 +104,18 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	// A parked request waits for its release whatever its deadline; release
 	// it before the cluster is stopped so every node can exit.
 	t.Cleanup(func() {
-		_ = os.Remove(filepath.Join(fault, "arm"))
-		_ = os.Remove(parked)
+		_ = os.Remove(filepath.Join(f.fault, "arm"))
+		_ = os.Remove(f.parked)
 	})
 	if err := process.WaitReady(ctx, "VibeDB development RF3 physical cluster ready:"); err != nil {
 		t.Fatalf("cluster readiness: %v\n%s", err, process.Diagnostics())
 	}
-
-	sql := openDDLWire(t, ctx, pgListen)
-	defer sql.Close()
-	expect := func(connection net.Conn, statement, tag string) {
-		t.Helper()
-		if result := ddlWireQuery(t, connection, statement, false); result.code != "" || result.tag != tag {
-			t.Fatalf("%s: %+v", statement, result)
-		}
-	}
-	expect(sql, "CREATE TABLE ddl_left (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
-	expect(sql, "CREATE TABLE ddl_right (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
-	expect(sql, "INSERT INTO ddl_left (id,v) VALUES ('pre-1',1),('pre-2',2)", "INSERT 0 2")
-	expect(sql, "INSERT INTO ddl_right (id,v) VALUES ('pre-1',1),('pre-2',2)", "INSERT 0 2")
-	expect(sql, "CREATE TABLE ddl_other (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
-	// An unobstructed ALTER of a quiet table bounds how long the ALTER below
-	// must be seen waiting before its wait is attributed to the prepared write.
-	baselineStarted := time.Now()
-	expect(sql, "ALTER TABLE ddl_other ADD COLUMN tag TEXT", "ALTER TABLE")
-	baseline := time.Since(baselineStarted)
+	f.sql = openDDLWire(t, ctx, f.pgListen)
+	t.Cleanup(func() { _ = f.sql.Close() })
+	f.expect(t, f.sql, "CREATE TABLE ddl_left (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
+	f.expect(t, f.sql, "CREATE TABLE ddl_right (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
+	f.expect(t, f.sql, "INSERT INTO ddl_left (id,v) VALUES ('pre-1',1),('pre-2',2)", "INSERT 0 2")
+	f.expect(t, f.sql, "INSERT INTO ddl_right (id,v) VALUES ('pre-1',1),('pre-2',2)", "INSERT 0 2")
 
 	raw, err := os.ReadFile(filepath.Join(state, "cluster.vibejson"))
 	if err != nil {
@@ -155,7 +147,7 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	}
 	authority, closeAuthority := hotMutationCatalogAuthority(t, profile, genesis,
 		filepath.Join(root, "catalog-observer-session"), 1)
-	defer closeAuthority()
+	t.Cleanup(closeAuthority)
 	catalog, err := authority.Read(ctx)
 	if err != nil {
 		t.Fatalf("read live catalog: %v", err)
@@ -173,40 +165,145 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 		}
 		return route
 	}
-	left, right := routeOf("ddl_left"), routeOf("ddl_right")
-	if left.Group == right.Group {
+	f.left, f.right = routeOf("ddl_left"), routeOf("ddl_right")
+	if f.left.Group == f.right.Group {
 		t.Fatal("the two tables share one replica group")
 	}
 	gateClient := durableRF3ExternalReplicatedClient(t, profile)
-	defer gateClient.Close()
-	gates, err := gateway.NewReplicatedExecutor(gateClient, 8, 2*time.Second)
-	if err != nil {
+	t.Cleanup(func() { _ = gateClient.Close() })
+	if f.gates, err = gateway.NewReplicatedExecutor(gateClient, 8, 2*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	gateCtx, err := serviceauthz.WithAuthority(ctx, serviceauthz.Authority{
-		Node: profile.LocalIdentity().Node, Generation: right.Command.ActivePolicyGeneration})
-	if err != nil {
+	if f.gateCtx, err = serviceauthz.WithAuthority(ctx, serviceauthz.Authority{
+		Node: profile.LocalIdentity().Node, Generation: f.right.Command.ActivePolicyGeneration}); err != nil {
 		t.Fatal(err)
 	}
-	readGate := func(route gateway.ReplicatedRoute) routegate.Status {
-		t.Helper()
-		observed, err := gates.ReadRouteGate(gateCtx, route, 1)
-		if err != nil {
-			t.Fatalf("read route gate %x: %v", route.Group.GroupID[:4], err)
-		}
-		return observed.Status
+	connection := hotMutationDialGateway(t, clientProfile, gatewayNode, manifest.ClientEndpoint)
+	f.wire = &hotMutationWireClient{connection: connection, reader: bufio.NewReader(connection)}
+	f.issuer = f.wire.openIssuer(t)
+	return f
+}
+
+func (f *preparedWriteDDLFixture) expect(t *testing.T, connection net.Conn, statement, tag string) {
+	t.Helper()
+	if result := ddlWireQuery(t, connection, statement, false); result.code != "" || result.tag != tag {
+		t.Fatalf("%s: %+v", statement, result)
 	}
-	// waitFor polls an observable condition; the deadline only bounds failure.
-	waitFor := func(what string, limit time.Duration, done func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(limit)
-		for !done() {
-			if time.Now().After(deadline) || ctx.Err() != nil {
-				t.Fatalf("%s: not observed within %s", what, limit)
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+}
+
+func (f *preparedWriteDDLFixture) count(t *testing.T, statement string) int {
+	t.Helper()
+	result := ddlWireQuery(t, f.sql, statement, false)
+	if result.code != "" || len(result.rows) != 1 || len(result.rows[0]) != 1 {
+		t.Fatalf("%s: %+v", statement, result)
 	}
+	value, err := strconv.Atoi(result.rows[0][0])
+	if err != nil {
+		t.Fatalf("%s: %+v", statement, result)
+	}
+	return value
+}
+
+func (f *preparedWriteDDLFixture) gate(t *testing.T, route gateway.ReplicatedRoute) routegate.Status {
+	t.Helper()
+	observed, err := f.gates.ReadRouteGate(f.gateCtx, route, 1)
+	if err != nil {
+		t.Fatalf("read route gate %x: %v", route.Group.GroupID[:4], err)
+	}
+	return observed.Status
+}
+
+// waitFor polls an observable condition; the deadline only bounds failure.
+func (f *preparedWriteDDLFixture) waitFor(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for !done() {
+		if time.Now().After(deadline) || f.ctx.Err() != nil {
+			t.Fatalf("%s: not observed", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// park writes ('abandoned',41) to ddl_left and ('abandoned',42) to ddl_right
+// as one durable request and returns once every target has prepared and the
+// request is held at its coordinator decision.
+func (f *preparedWriteDDLFixture) park(t *testing.T) <-chan preparedWriteDDLWireOutcome {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.fault, "arm"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	request := hotMutationRequest(t, f.issuer, 1, []serveStatement{
+		{SQL: "INSERT INTO ddl_left (id,v) VALUES ('abandoned',41)"},
+		{SQL: "INSERT INTO ddl_right (id,v) VALUES ('abandoned',42)"},
+	})
+	done := make(chan preparedWriteDDLWireOutcome, 1)
+	go func() {
+		response, _, err := f.wire.roundTripUntilObserved(t, request, time.Now().Add(3*time.Minute))
+		done <- preparedWriteDDLWireOutcome{response, err}
+	}()
+	f.waitFor(t, "the two-group write parked at its decision", func() bool {
+		select {
+		case outcome := <-done:
+			t.Fatalf("the two-group write returned before its decision: %s %v", outcome.response, outcome.err)
+		default:
+		}
+		_, err := os.Stat(f.parked)
+		return err == nil
+	})
+	return done
+}
+
+// release abandons the parked write before its decision; only recovery can
+// settle it afterwards. Its client never sees an outcome.
+func (f *preparedWriteDDLFixture) release(t *testing.T, done <-chan preparedWriteDDLWireOutcome) {
+	t.Helper()
+	if err := os.Remove(f.parked); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case outcome := <-done:
+		if outcome.err != nil {
+			t.Fatalf("abandoned write transport: %v", outcome.err)
+		}
+		if response := durableRF3ExternalExecResponse(t, outcome.response); response.Committed || response.OK {
+			t.Fatalf("abandoned write reported an outcome: %s", outcome.response)
+		}
+	case <-f.ctx.Done():
+		t.Fatal("abandoned write did not return")
+	}
+}
+
+// ddl issues statement on its own connection and returns its outcome
+// channel.
+func (f *preparedWriteDDLFixture) ddl(t *testing.T, statement string) <-chan preparedWriteDDLOutcome {
+	t.Helper()
+	connection := openDDLWire(t, f.ctx, f.pgListen)
+	t.Cleanup(func() { _ = connection.Close() })
+	done := make(chan preparedWriteDDLOutcome, 1)
+	go func() {
+		result, err := ddlWireQueryResult(connection, statement, true)
+		done <- preparedWriteDDLOutcome{result, err}
+	}()
+	return done
+}
+
+// TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite runs a real online
+// ALTER TABLE ... ADD COLUMN of ddl_right on the development cluster while a
+// two-group durable write is prepared on ddl_left and ddl_right, and two-table
+// transaction blocks on ddl_left and ddl_other commit throughout. The write is
+// then abandoned before its decision (VIBEDB_QUALIFICATION_ABANDON_DECISION).
+// The ALTER does not complete while the write is prepared: its online shadow
+// copy, which runs before the schema route gate is taken, is refused while
+// the group holds a transaction intent, so the gate stays undrained. It
+// completes once the recovery driver has settled the abandoned write, and
+// every row reads consistently with the schema it was written under.
+//
+// The blocks do not write ddl_right: a write that reaches the altered group
+// after its drain activates fails the ALTER's schema build.
+func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
+	f := newPreparedWriteDDLFixture(t)
+	f.expect(t, f.sql, "CREATE TABLE ddl_other (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
 
 	// Two-table blocks run on their own connection before, during and after
 	// the schema change.
@@ -225,7 +322,7 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	}
 	stopBlocks := make(chan struct{})
 	blocksDone := make(chan error, 1)
-	blockConnection := openDDLWire(t, ctx, pgListen)
+	blockConnection := openDDLWire(t, f.ctx, f.pgListen)
 	defer blockConnection.Close()
 	go func() {
 		blocksDone <- func() error {
@@ -274,174 +371,101 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 		}
 	}
 	defer stop()
-	waitFor("a committed two-table block", 30*time.Second, func() bool { return committedBlocks() != 0 })
+	f.waitFor(t, "a committed two-table block", func() bool { return committedBlocks() != 0 })
 
-	// Prepare the two-group durable write and hold it at its decision.
-	connection := hotMutationDialGateway(t, clientProfile, gatewayNode, manifest.ClientEndpoint)
-	wire := &hotMutationWireClient{connection: connection, reader: bufio.NewReader(connection)}
-	reference := wire.openIssuer(t)
-	if err := os.WriteFile(filepath.Join(fault, "arm"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	abandoned := hotMutationRequest(t, reference, 1, []serveStatement{
-		{SQL: "INSERT INTO ddl_left (id,v) VALUES ('abandoned',41)"},
-		{SQL: "INSERT INTO ddl_right (id,v) VALUES ('abandoned',42)"},
-	})
-	type wireOutcome struct {
-		response []byte
-		err      error
-	}
-	abandonedDone := make(chan wireOutcome, 1)
-	go func() {
-		response, _, err := wire.roundTripUntilObserved(t, abandoned, time.Now().Add(3*time.Minute))
-		abandonedDone <- wireOutcome{response, err}
-	}()
-	waitFor("the two-group write parked at its decision", time.Minute, func() bool {
-		select {
-		case outcome := <-abandonedDone:
-			t.Fatalf("the two-group write returned before its decision: %s %v", outcome.response, outcome.err)
-		default:
-		}
-		_, err := os.Stat(parked)
-		return err == nil
-	})
-
-	ddlConnection := openDDLWire(t, ctx, pgListen)
-	defer ddlConnection.Close()
-	type ddlOutcome struct {
-		result ddlWireResult
-		err    error
-		at     time.Time
-	}
-	ddlDone := make(chan ddlOutcome, 1)
-	ddlStarted := time.Now()
-	go func() {
-		result, err := ddlWireQueryResult(ddlConnection, "ALTER TABLE ddl_right ADD COLUMN note TEXT", true)
-		ddlDone <- ddlOutcome{result, err, time.Now()}
-	}()
+	abandonedDone := f.park(t)
+	ddlDone := f.ddl(t, "ALTER TABLE ddl_right ADD COLUMN note TEXT")
 	stillPrepared := func() {
 		t.Helper()
 		select {
 		case outcome := <-abandonedDone:
 			t.Fatalf("the parked write returned before it was released: %s %v", outcome.response, outcome.err)
 		case outcome := <-ddlDone:
-			t.Fatalf("ALTER returned %s after it was issued, while the write was prepared: %+v err=%v",
-				outcome.at.Sub(ddlStarted), outcome.result, outcome.err)
+			t.Fatalf("ALTER returned while the write was prepared: %+v err=%v", outcome.result, outcome.err)
 		default:
 		}
 	}
 
 	// An autocommit write to the altered table lands under the old schema.
-	expect(sql, "INSERT INTO ddl_right (id,v) VALUES ('during-1',7)", "INSERT 0 1")
-	// The parked write is the only transaction on ddl_right: hold it while
-	// blocks keep committing on the other two groups, for several times as
-	// long as the unobstructed ALTER took, and see the ALTER still waiting
-	// with the gate undrained.
+	f.expect(t, f.sql, "INSERT INTO ddl_right (id,v) VALUES ('during-1',7)", "INSERT 0 1")
+	// The parked write is the only transaction on ddl_right. Hold it while
+	// 200 blocks commit on the other two groups, and see the ALTER still
+	// waiting with the gate undrained. Nothing outside the shard records the
+	// refused shadow copies, so the hold is counted in committed blocks.
 	alterBlocks := committedBlocks()
-	waitFor("two-table blocks committing alongside the waiting ALTER", 2*time.Minute, func() bool {
+	f.waitFor(t, "two-table blocks committing alongside the waiting ALTER", func() bool {
 		stillPrepared()
-		return committedBlocks() >= alterBlocks+100 && time.Since(ddlStarted) > 5*baseline
+		return committedBlocks() >= alterBlocks+200
 	})
-	if status := readGate(right); status.HeldTransactions != 1 || status.Drain.State != routegate.DrainNone {
+	if status := f.gate(t, f.right); status.HeldTransactions != 1 || status.Drain.State != routegate.DrainNone {
 		t.Fatalf("ddl_right gate while the write is prepared: %+v", status)
 	}
-	if status := readGate(left); status.HeldTransactions == 0 {
+	if status := f.gate(t, f.left); status.HeldTransactions == 0 {
 		t.Fatalf("ddl_left gate while the write is prepared: %+v", status)
 	}
 	stillPrepared()
-	t.Logf("ALTER still waiting %s after it was issued (unobstructed ALTER: %s); %d blocks committed alongside it",
-		time.Since(ddlStarted).Round(time.Millisecond), baseline.Round(time.Millisecond), committedBlocks()-alterBlocks)
 
-	// Abandon the write before its decision: only recovery settles it now.
-	resolvedBefore := preparedWriteDDLResolved(t, metrics)
-	released := time.Now()
-	if err := os.Remove(parked); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case outcome := <-abandonedDone:
-		if outcome.err != nil {
-			t.Fatalf("abandoned write transport: %v", outcome.err)
-		}
-		if response := durableRF3ExternalExecResponse(t, outcome.response); response.Committed || response.OK {
-			t.Fatalf("abandoned write reported an outcome: %s", outcome.response)
-		}
-	case <-ctx.Done():
-		t.Fatal("abandoned write did not return")
-	}
-	var ddl ddlOutcome
+	resolvedBefore := preparedWriteDDLResolved(t, f.metrics)
+	f.release(t, abandonedDone)
+	var ddl preparedWriteDDLOutcome
 	select {
 	case ddl = <-ddlDone:
-	case <-ctx.Done():
-		t.Fatalf("ALTER did not complete after the write was abandoned; gate=%+v", readGate(right))
+	case <-f.ctx.Done():
+		t.Fatalf("ALTER did not complete after the write was abandoned; gate=%+v", f.gate(t, f.right))
 	}
 	if ddl.err != nil || ddl.result.code != "" || ddl.result.tag != "ALTER TABLE" {
 		t.Fatalf("ALTER: %+v err=%v", ddl.result, ddl.err)
 	}
-	t.Logf("ALTER completed %s after the write was abandoned (%s after it was issued)",
-		ddl.at.Sub(released).Round(time.Millisecond), ddl.at.Sub(ddlStarted).Round(time.Millisecond))
-	waitFor("the recovery driver to report the settled write", time.Minute, func() bool {
-		return preparedWriteDDLResolved(t, metrics) > resolvedBefore
+	f.waitFor(t, "the recovery driver to report the settled write", func() bool {
+		return preparedWriteDDLResolved(t, f.metrics) > resolvedBefore
 	})
 	// The blocks ran through the schema change.
 	afterBlocks := committedBlocks()
-	waitFor("two-table blocks committing after the ALTER", time.Minute, func() bool {
+	f.waitFor(t, "two-table blocks committing after the ALTER", func() bool {
 		return committedBlocks() > afterBlocks
 	})
 	stop()
 
-	expect(sql, "INSERT INTO ddl_right (id,v,note) VALUES ('post-1',5,'after')", "INSERT 0 1")
-	expect(sql, "INSERT INTO ddl_right (id,v) VALUES ('post-2',6)", "INSERT 0 1")
-	count := func(statement string) int {
-		t.Helper()
-		result := ddlWireQuery(t, sql, statement, false)
-		if result.code != "" || len(result.rows) != 1 || len(result.rows[0]) != 1 {
-			t.Fatalf("%s: %+v", statement, result)
-		}
-		value, err := strconv.Atoi(result.rows[0][0])
-		if err != nil {
-			t.Fatalf("%s: %+v", statement, result)
-		}
-		return value
-	}
+	f.expect(t, f.sql, "INSERT INTO ddl_right (id,v,note) VALUES ('post-1',5,'after')", "INSERT 0 1")
+	f.expect(t, f.sql, "INSERT INTO ddl_right (id,v) VALUES ('post-2',6)", "INSERT 0 1")
 	// Recovery committed the abandoned write in both groups, with its values.
-	if got := count("SELECT COUNT(*) FROM ddl_left WHERE id='abandoned' AND v=41"); got != 1 {
+	if got := f.count(t, "SELECT COUNT(*) FROM ddl_left WHERE id='abandoned' AND v=41"); got != 1 {
 		t.Fatalf("abandoned write in ddl_left: %d", got)
 	}
-	if got := count("SELECT COUNT(*) FROM ddl_right WHERE id='abandoned' AND v=42"); got != 1 {
+	if got := f.count(t, "SELECT COUNT(*) FROM ddl_right WHERE id='abandoned' AND v=42"); got != 1 {
 		t.Fatalf("abandoned write in ddl_right: %d", got)
 	}
 	// Rows written before activation, the recovered write among them, read
 	// the new column as NULL; rows written after it read what they wrote.
 	for _, id := range []string{"pre-1", "pre-2", "during-1", "abandoned", "post-2"} {
-		if got := count(fmt.Sprintf("SELECT COUNT(*) FROM ddl_right WHERE id='%s' AND note IS NULL", id)); got != 1 {
+		if got := f.count(t, fmt.Sprintf("SELECT COUNT(*) FROM ddl_right WHERE id='%s' AND note IS NULL", id)); got != 1 {
 			t.Fatalf("ddl_right %s with a NULL note: %d", id, got)
 		}
 	}
-	if got := count("SELECT COUNT(*) FROM ddl_right WHERE id='post-1' AND note='after' AND v=5"); got != 1 {
+	if got := f.count(t, "SELECT COUNT(*) FROM ddl_right WHERE id='post-1' AND note='after' AND v=5"); got != 1 {
 		t.Fatalf("post-activation row with its note: %d", got)
 	}
 	// Every block is atomic across both groups: a committed block is in both,
 	// a 40001 block in neither, any other outcome in both or neither.
 	committed, refused, other := 0, 0, 0
 	for _, block := range blocks {
-		inLeft := count(fmt.Sprintf("SELECT COUNT(*) FROM ddl_left WHERE id='%s'", block.id))
-		inRight := count(fmt.Sprintf("SELECT COUNT(*) FROM ddl_other WHERE id='%s'", block.id))
+		inLeft := f.count(t, fmt.Sprintf("SELECT COUNT(*) FROM ddl_left WHERE id='%s'", block.id))
+		inOther := f.count(t, fmt.Sprintf("SELECT COUNT(*) FROM ddl_other WHERE id='%s'", block.id))
 		switch {
 		case block.committed:
 			committed++
-			if inLeft != 1 || inRight != 1 {
-				t.Fatalf("committed block %s ddl_left=%d ddl_other=%d", block.id, inLeft, inRight)
+			if inLeft != 1 || inOther != 1 {
+				t.Fatalf("committed block %s ddl_left=%d ddl_other=%d", block.id, inLeft, inOther)
 			}
 		case block.code == "40001":
 			refused++
-			if inLeft != 0 || inRight != 0 {
-				t.Fatalf("refused block %s ddl_left=%d ddl_other=%d", block.id, inLeft, inRight)
+			if inLeft != 0 || inOther != 0 {
+				t.Fatalf("refused block %s ddl_left=%d ddl_other=%d", block.id, inLeft, inOther)
 			}
 		default:
 			other++
-			if inLeft != inRight {
-				t.Fatalf("block %s (%s %s) is torn: ddl_left=%d ddl_other=%d", block.id, block.code, block.message, inLeft, inRight)
+			if inLeft != inOther {
+				t.Fatalf("block %s (%s %s) is torn: ddl_left=%d ddl_other=%d", block.id, block.code, block.message, inLeft, inOther)
 			}
 			if block.code != "40003" {
 				t.Errorf("block %s failed with %s: %s", block.id, block.code, block.message)
@@ -449,6 +473,101 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 		}
 	}
 	t.Logf("two-table blocks: committed=%d refused_40001=%d other=%d", committed, refused, other)
+}
+
+// TestPostgreSQLDevDropTableDrainWaitsForAbandonedPreparedWrite runs DROP
+// TABLE ddl_right while a two-group durable write is prepared on ddl_left and
+// ddl_right and then abandoned before its decision. DROP TABLE takes the
+// schema route gate with no shadow copy before it, so the prepared write
+// holds the drain itself: the gate reads Pending with a held transaction,
+// writes to ddl_right are refused with 40001 while ddl_left still admits
+// them, and the DROP returns only once the recovery driver has settled the
+// write and released the hold.
+func TestPostgreSQLDevDropTableDrainWaitsForAbandonedPreparedWrite(t *testing.T) {
+	f := newPreparedWriteDDLFixture(t)
+	abandonedDone := f.park(t)
+	if status := f.gate(t, f.right); status.HeldTransactions != 1 || status.Drain.State != routegate.DrainNone {
+		t.Fatalf("ddl_right gate with the write prepared: %+v", status)
+	}
+	ddlDone := f.ddl(t, "DROP TABLE ddl_right")
+	stillPrepared := func() {
+		t.Helper()
+		select {
+		case outcome := <-abandonedDone:
+			t.Fatalf("the parked write returned before it was released: %s %v", outcome.response, outcome.err)
+		case outcome := <-ddlDone:
+			t.Fatalf("DROP returned while the write was prepared: %+v err=%v", outcome.result, outcome.err)
+		default:
+		}
+	}
+	var pending routegate.Status
+	f.waitFor(t, "the drain pending behind the prepared write", func() bool {
+		stillPrepared()
+		pending = f.gate(t, f.right)
+		return pending.Drain.State == routegate.DrainPending
+	})
+	if pending.HeldTransactions != 1 {
+		t.Fatalf("pending drain without the prepared write: %+v", pending)
+	}
+
+	// The drained group refuses new writes with 40001; the other group
+	// admits them.
+	if result := ddlWireQuery(t, f.sql, "INSERT INTO ddl_right (id,v) VALUES ('during-1',7)", false); result.code != "40001" {
+		t.Fatalf("autocommit write to the drained group: %+v", result)
+	}
+	f.expect(t, f.sql, "INSERT INTO ddl_left (id,v) VALUES ('during-left',8)", "INSERT 0 1")
+	blockCode := ""
+	for _, statement := range []string{"BEGIN",
+		"INSERT INTO ddl_left (id,v) VALUES ('during-blk',9)",
+		"INSERT INTO ddl_right (id,v) VALUES ('during-blk',9)", "COMMIT"} {
+		result := ddlWireQuery(t, f.sql, statement, false)
+		if result.code != "" {
+			blockCode = result.code
+			if statement != "COMMIT" {
+				ddlWireQuery(t, f.sql, "ROLLBACK", false)
+			}
+			if result.code != "40001" {
+				t.Fatalf("two-table block %q during the drain: %+v", statement, result)
+			}
+			break
+		}
+	}
+	if blockCode != "40001" {
+		t.Fatal("two-table block committed through a pending drain")
+	}
+	if status := f.gate(t, f.right); status.Drain.State != routegate.DrainPending || status.HeldTransactions != 1 {
+		t.Fatalf("drain no longer held by the prepared write: %+v", status)
+	}
+	stillPrepared()
+
+	resolvedBefore := preparedWriteDDLResolved(t, f.metrics)
+	f.release(t, abandonedDone)
+	var ddl preparedWriteDDLOutcome
+	select {
+	case ddl = <-ddlDone:
+	case <-f.ctx.Done():
+		t.Fatalf("DROP did not complete after the write was abandoned; gate=%+v", f.gate(t, f.right))
+	}
+	if ddl.err != nil || ddl.result.code != "" || ddl.result.tag != "DROP TABLE" {
+		t.Fatalf("DROP: %+v err=%v", ddl.result, ddl.err)
+	}
+	f.waitFor(t, "the recovery driver to report the settled write", func() bool {
+		return preparedWriteDDLResolved(t, f.metrics) > resolvedBefore
+	})
+
+	// Recovery committed the write: its ddl_left row is present. The refused
+	// writes are absent, and retried now, the ddl_left block commits while a
+	// write to the dropped table names no table.
+	if got := f.count(t, "SELECT COUNT(*) FROM ddl_left WHERE id='abandoned' AND v=41"); got != 1 {
+		t.Fatalf("abandoned write in ddl_left: %d", got)
+	}
+	if got := f.count(t, "SELECT COUNT(*) FROM ddl_left WHERE id='during-blk'"); got != 0 {
+		t.Fatalf("refused block in ddl_left: %d", got)
+	}
+	if result := ddlWireQuery(t, f.sql, "INSERT INTO ddl_right (id,v) VALUES ('during-1',7)", false); result.code != "42P01" {
+		t.Fatalf("write to the dropped table: %+v", result)
+	}
+	f.expect(t, f.sql, "INSERT INTO ddl_left (id,v) VALUES ('during-blk',9)", "INSERT 0 1")
 }
 
 // preparedWriteDDLResolved sums every gateway's count of requests the
@@ -478,4 +597,13 @@ func preparedWriteDDLResolved(t *testing.T, endpoints []string) uint64 {
 		}
 	}
 	return total
+}
+
+// preparedWriteDDLBlock is one background two-table transaction block and
+// what its client saw.
+type preparedWriteDDLBlock struct {
+	id        string
+	committed bool
+	code      string
+	message   string
 }
