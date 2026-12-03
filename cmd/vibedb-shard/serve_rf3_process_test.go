@@ -656,7 +656,7 @@ func TestServeRF3ShippedCompositionThreeProcesses(t *testing.T) {
 	)
 	rf3CommandExecuteAction(t, actionClient, rf4Nodes[leader], replicaaction.Request{
 		Operation: [32]byte{0x63}, Step: [32]byte{0x64}, Kind: replicaaction.OwnershipTransition,
-		Fence: rf3CommandServingFence(leaderState.Fence), SourceMember: 1, TargetMember: 4,
+		Fence: rf3CommandOwnershipFence(leaderState.Fence), SourceMember: 1, TargetMember: 4,
 		Command: ownership,
 	})
 	_, leaderState = rf3CommandFindLeaderWithProbeCommand(
@@ -669,13 +669,12 @@ func TestServeRF3ShippedCompositionThreeProcesses(t *testing.T) {
 		leaderState.Fence.Command.RouteGeneration != binding.RouteGeneration+1 {
 		t.Fatalf("ownership transition did not settle: %+v", leaderState.Fence.Command)
 	}
-	sourceState, err := probeRF3CommandMemberWithCommand(
+	if _, err = probeRF3CommandMemberWithCommand(
 		t.Context(), nativeAddresses[0], nodes[0], clientProfile, authorityIdentity.Node,
 		group, rf3CommandStoreIdentity(1).AllocationGeneration, authorityIdentity.Generation,
 		leaderState.Fence.Command,
-	)
-	if err != nil {
-		t.Fatalf("capture retiring source fence: %v", err)
+	); err != nil {
+		t.Fatalf("probe retiring source fence: %v", err)
 	}
 	removeRequest := shardservice.ReplicatedMembershipRequest{
 		Kind: raftservice.MembershipRemoveVoter, TransitionID: grant.TransitionID,
@@ -851,8 +850,7 @@ func TestServeRF3ShippedCompositionThreeProcesses(t *testing.T) {
 		Fence: raftservice.ServingFence{Group: group,
 			AllocationGeneration: rf3CommandStoreIdentity(1).AllocationGeneration,
 			Command:              finalState.Fence.Command, MemberID: 1,
-			StoreID:         rf3CommandStoreIdentity(1).StoreID,
-			NodeIncarnation: sourceState.Fence.NodeIncarnation, Term: finalState.Fence.Term},
+			StoreID: rf3CommandStoreIdentity(1).StoreID, Term: finalState.Fence.Term},
 		SourceMember: 1, TargetMember: 4, Command: retirementLocators,
 	})
 	if _, err = probeRF3CommandMemberWithCommand(
@@ -1198,11 +1196,12 @@ func rf3CommandUnusedAddresses(t testing.TB, count int) []string {
 	return addresses
 }
 
-func rf3CommandServingFence(fence shardservice.ReplicatedFence) raftservice.ServingFence {
+// rf3CommandOwnershipFence names the observed leader replica by durable
+// identity; the leader binds its own incarnation and term.
+func rf3CommandOwnershipFence(fence shardservice.ReplicatedFence) raftservice.ServingFence {
 	return raftservice.ServingFence{
 		Group: fence.Group, AllocationGeneration: fence.AllocationGeneration,
 		Command: fence.Command, MemberID: fence.MemberID, StoreID: fence.StoreID,
-		NodeIncarnation: fence.NodeIncarnation, Term: fence.Term,
 	}
 }
 

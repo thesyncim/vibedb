@@ -34,9 +34,15 @@ func rf3ReplicaRetirementCleanup(schemas *rf3SchemaActivator, donors rf3RetiredD
 		state.mu.Lock()
 		identity := state.identity
 		state.mu.Unlock()
+		// The action service binds the incarnation of the runtime it just
+		// closed. When the Owner had already closed the source (a retry after
+		// an interrupted cleanup), the durably authorized retirement names the
+		// replica by store and member only, and the registered runtime of that
+		// replica is the one to withdraw.
 		fence := request.Fence
 		if identity.Group != fence.Group || identity.MemberID != fence.MemberID || identity.StoreID != fence.StoreID ||
-			identity.NodeIncarnation != fence.NodeIncarnation || identity.AllocationGeneration != fence.AllocationGeneration {
+			fence.NodeIncarnation != 0 && identity.NodeIncarnation != fence.NodeIncarnation ||
+			identity.AllocationGeneration != fence.AllocationGeneration {
 			return raftservice.ErrServingFence
 		}
 		for _, authority := range native {

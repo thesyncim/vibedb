@@ -68,7 +68,7 @@ func TestRF3RetiredFirstGroupPreservesSurvivorLogIdentity(t *testing.T) {
 	record := replicaaction.Record{Revision: 1, State: replicaaction.Running,
 		Request: replicaaction.Request{Operation: [32]byte{41}, Step: [32]byte{42}, Kind: replicaaction.SourceRetirement,
 			Fence: raftservice.ServingFence{Group: identities[0].Group, AllocationGeneration: identities[0].AllocationGeneration,
-				MemberID: identities[0].MemberID, StoreID: identities[0].StoreID, NodeIncarnation: identities[0].NodeIncarnation,
+				MemberID: identities[0].MemberID, StoreID: identities[0].StoreID,
 				Command: command, Term: 3}, SourceMember: identities[0].MemberID, TargetMember: 4}}
 	journalPath := t.TempDir()
 	journal, err := replicaaction.OpenFileJournal(journalPath, 8)

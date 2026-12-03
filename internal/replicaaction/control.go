@@ -32,7 +32,7 @@ var (
 )
 
 const (
-	requestHeaderBytes    = 328
+	requestHeaderBytes    = 320
 	ResponseBytes         = 96
 	MaxRequestBytes       = requestHeaderBytes + max(replicatedstate.MaxOwnershipTransitionBytes, MaxRetirementLocatorBytes)
 	AbsoluteMaxConcurrent = 256
@@ -62,6 +62,16 @@ const (
 	RetirementAuthorized
 )
 
+// Request names one action by its durable operation identity only. Fence
+// carries the group, allocation, command fence, member, and store the action
+// is bound to. Fence.NodeIncarnation is always zero, and Fence.Term is zero
+// for an ownership transition: the replica's runtime incarnation and the
+// leader's term are observations of the local runtime, which the service binds
+// fresh from its Owner at execution and the Owner validates in its serialized
+// lane. A retirement's Fence.Term is the controller-journaled removal term and
+// is identity. Retirement discovery locators in Command are refreshed routing
+// hints, not identity. A retry of one operation therefore matches its journal
+// record exactly however the local runtime changed in between.
 type Request struct {
 	Operation    [32]byte
 	Step         [32]byte
@@ -205,16 +215,24 @@ func (service *Service) Execute(ctx context.Context, request Request) (Record, e
 	}
 	switch request.Kind {
 	case OwnershipTransition:
-		settled, settleErr := service.ownershipSettled(ctx, request)
+		cut, settled, settleErr := service.ownershipSettled(ctx, request)
 		if settleErr != nil {
 			return Record{}, settleErr
 		}
 		if !settled {
-			if err = service.owner.ProposeOwnershipTransition(ctx, request.Fence, request.Command); err != nil &&
+			// Propose under the local runtime's live incarnation and term. The
+			// Owner refuses unless this runtime still leads in that term, and
+			// the command applies only from its exact From binding and
+			// replica-set version.
+			fence, fenceErr := bindRuntimeFence(request.Fence, cut, true)
+			if fenceErr != nil {
+				return Record{}, fenceErr
+			}
+			if err = service.owner.ProposeOwnershipTransition(ctx, fence, request.Command); err != nil &&
 				!errors.Is(err, raftservice.ErrOutcomeUnknown) {
 				return Record{}, err
 			}
-			settled, settleErr = service.ownershipSettled(ctx, request)
+			_, settled, settleErr = service.ownershipSettled(ctx, request)
 			if settleErr != nil {
 				return Record{}, settleErr
 			}
@@ -223,10 +241,24 @@ func (service *Service) Execute(ctx context.Context, request Request) (Record, e
 			}
 		}
 	case SourceRetirement:
-		// The journaled fence is the authority: a tombstone can answer a retry
-		// naming an older runtime incarnation, which must never reach the owner.
-		// Discovery locators stay the caller's refreshed routing hints.
-		request.Fence = record.Request.Fence
+		// Bind the source's live runtime incarnation before the proof is
+		// fetched: the Owner requires the proof's fence to equal the fence it
+		// validates. A durably authorized source that is no longer hosted (it
+		// was closed, or its process restarted without adopting it again)
+		// keeps the identity-only fence; the Owner then reports the group
+		// absent, which only that tombstone settles below.
+		fence := request.Fence
+		cut, observeErr := service.owner.ObserveReplica(ctx, fence.Group, request.TargetMember)
+		switch {
+		case observeErr == nil:
+			if fence, err = bindRuntimeFence(fence, cut, false); err != nil {
+				return Record{}, err
+			}
+		case record.State == RetirementAuthorized && errors.Is(observeErr, multiraft.ErrGroupNotFound):
+		default:
+			return Record{}, observeErr
+		}
+		request.Fence = fence
 		retirement := raftservice.ReplicaRetirementRequest{
 			Operation: request.Operation, Step: request.Step, Fence: request.Fence,
 			SourceMember: request.SourceMember, TargetMember: request.TargetMember,
@@ -290,27 +322,7 @@ func (service *Service) loadOrCreate(ctx context.Context, request Request) (Reco
 			return Record{}, ErrConflict
 		}
 		if !equalRequest(record.Request, request) {
-			// The source group can be adopted again with a higher runtime
-			// incarnation while its operation journal survives the process
-			// restart. Rebind only source-retirement records for the same
-			// persistent store and immutable operation identity; the owner still
-			// validates the fresh fence before any close.
-			if record.Request.Kind == SourceRetirement && restartRetirementRequest(record.Request, request) {
-				if record.State == Complete {
-					return record, nil
-				}
-				record.Request = cloneRequest(request)
-				return record, nil
-			}
-			// A durable tombstone already names this storage identity. A retry
-			// carrying an older runtime incarnation (the catalog endpoint's,
-			// after the controller lost the refreshed attempt's reply) is the
-			// same retirement: settle it with the journaled fence, never the
-			// caller's. Without a tombstone, older, foreign, or otherwise changed
-			// requests remain conflicts.
-			if !RetirementTombstoneAnswers(record, request) {
-				return Record{}, ErrConflict
-			}
+			return Record{}, ErrConflict
 		}
 		return record, nil
 	}
@@ -336,31 +348,53 @@ func (service *Service) publishExact(ctx context.Context, expected uint64, next 
 	return errors.Join(err, readErr, ErrOutcomeUnknown)
 }
 
-func (service *Service) ownershipSettled(ctx context.Context, request Request) (bool, error) {
+func (service *Service) ownershipSettled(
+	ctx context.Context, request Request,
+) (raftservice.ReplicaObservation, bool, error) {
 	transition, err := replicatedstate.OpenOwnershipTransition(request.Command)
 	if err != nil {
-		return false, err
+		return raftservice.ReplicaObservation{}, false, err
 	}
 	cut, err := service.owner.ObserveReplica(ctx, request.Fence.Group, request.TargetMember)
 	if err != nil {
-		return false, err
+		return raftservice.ReplicaObservation{}, false, err
 	}
 	b := cut.State.Binding
 	if !bindingIdentityMatchesTransition(b, transition) {
-		return false, ErrConflict
+		return cut, false, ErrConflict
 	}
 	if b.OwnershipEpoch == transition.ToOwnershipEpoch &&
 		b.RoutingVersion == transition.ToRoutingVersion &&
 		b.RouteGeneration == transition.ToRouteGeneration &&
 		cut.State.ReplicaSetVersion == transition.ExpectedReplicaSetVersion {
-		return true, nil
+		return cut, true, nil
 	}
 	if b.OwnershipEpoch != transition.OwnershipEpoch || b.RoutingVersion != transition.RoutingVersion ||
 		b.RouteGeneration != transition.RouteGeneration ||
 		cut.State.ReplicaSetVersion != transition.ExpectedReplicaSetVersion {
-		return false, ErrConflict
+		return cut, false, ErrConflict
 	}
-	return false, nil
+	return cut, false, nil
+}
+
+// bindRuntimeFence completes an identity-only fence with the local runtime's
+// live incarnation and, for a leader-proposed command, its live Raft term. The
+// observed runtime must be the exact replica the request names; any other
+// local runtime is a definite stale-fence refusal, never a rebinding.
+func bindRuntimeFence(
+	fence raftservice.ServingFence, cut raftservice.ReplicaObservation, leaderTerm bool,
+) (raftservice.ServingFence, error) {
+	identity := cut.Identity
+	if identity.Group != fence.Group || identity.AllocationGeneration != fence.AllocationGeneration ||
+		identity.MemberID != fence.MemberID || identity.StoreID != fence.StoreID ||
+		identity.NodeIncarnation == 0 || leaderTerm && cut.Status.Term == 0 {
+		return raftservice.ServingFence{}, raftservice.ErrServingFence
+	}
+	fence.NodeIncarnation = identity.NodeIncarnation
+	if leaderTerm {
+		fence.Term = cut.Status.Term
+	}
+	return fence, nil
 }
 
 func bindingIdentityMatchesTransition(
@@ -384,18 +418,19 @@ func validRequest(request Request) bool {
 		request.SourceMember == request.TargetMember || !request.Fence.Command.Valid() ||
 		!validGroup(request.Fence.Group) || request.Fence.AllocationGeneration == 0 ||
 		request.Fence.MemberID == 0 || request.Fence.StoreID == ([16]byte{}) ||
-		request.Fence.NodeIncarnation == 0 || request.Fence.Term == 0 {
+		request.Fence.NodeIncarnation != 0 {
 		return false
 	}
 	switch request.Kind {
 	case OwnershipTransition:
 		transition, err := replicatedstate.OpenOwnershipTransition(request.Command)
-		return err == nil && transition.SourceMember == request.SourceMember &&
+		return err == nil && request.Fence.Term == 0 && transition.SourceMember == request.SourceMember &&
 			transition.TargetMember == request.TargetMember &&
 			transitionMatchesFence(transition, request.Fence)
 	case SourceRetirement:
 		_, err := OpenRetirementLocators(request.Command)
-		return (len(request.Command) == 0 || err == nil) && request.Fence.MemberID == request.SourceMember
+		return (len(request.Command) == 0 || err == nil) && request.Fence.Term != 0 &&
+			request.Fence.MemberID == request.SourceMember
 	default:
 		return false
 	}
@@ -434,27 +469,13 @@ func cloneRequest(request Request) Request {
 	request.Command = append([]byte(nil), request.Command...)
 	return request
 }
+
+// equalRequest compares durable operation identity: every request field except
+// retirement locators, which are refreshed routing hints.
 func equalRequest(a, b Request) bool {
 	return a.Operation == b.Operation && a.Step == b.Step && a.Kind == b.Kind &&
 		a.Fence == b.Fence && a.SourceMember == b.SourceMember &&
 		a.TargetMember == b.TargetMember && (a.Kind == SourceRetirement || bytes.Equal(a.Command, b.Command))
-}
-
-// restartRetirementRequest permits one monotonic source-runtime incarnation
-// refresh for a still-running or authorized retirement. The fence's store,
-// group, command, term, and operation participants stay fixed; only the
-// source NodeIncarnation may advance. This makes a retry after a source
-// restart idempotent without accepting an ABA identity or changing action
-// authority.
-func restartRetirementRequest(a, b Request) bool {
-	if a.Kind != SourceRetirement || b.Kind != SourceRetirement ||
-		a.Fence.NodeIncarnation >= b.Fence.NodeIncarnation {
-		return false
-	}
-	left, right := a, b
-	left.Fence.NodeIncarnation = 0
-	right.Fence.NodeIncarnation = 0
-	return equalRequest(left, right)
 }
 func equalRecord(a, b Record) bool {
 	return a.Revision == b.Revision && a.State == b.State && equalRequest(a.Request, b.Request)
@@ -483,18 +504,17 @@ func AppendRequest(dst []byte, request Request) ([]byte, error) {
 	copy(out[232:264], request.Fence.Command.RelationManifestDigest[:])
 	binary.LittleEndian.PutUint64(out[264:272], request.Fence.MemberID)
 	copy(out[272:288], request.Fence.StoreID[:])
-	binary.LittleEndian.PutUint64(out[288:296], request.Fence.NodeIncarnation)
-	binary.LittleEndian.PutUint64(out[296:304], request.Fence.Term)
-	binary.LittleEndian.PutUint64(out[304:312], request.SourceMember)
-	binary.LittleEndian.PutUint64(out[312:320], request.TargetMember)
-	binary.LittleEndian.PutUint32(out[320:324], uint32(len(request.Command)))
+	binary.LittleEndian.PutUint64(out[288:296], request.Fence.Term)
+	binary.LittleEndian.PutUint64(out[296:304], request.SourceMember)
+	binary.LittleEndian.PutUint64(out[304:312], request.TargetMember)
+	binary.LittleEndian.PutUint32(out[312:316], uint32(len(request.Command)))
 	copy(out[requestHeaderBytes:], request.Command)
 	return dst, nil
 }
 
 func OpenRequest(raw []byte) (Request, error) {
 	if len(raw) < requestHeaderBytes || len(raw) > MaxRequestBytes || !bytes.Equal(raw[:8], requestMagic[:]) ||
-		!zero(raw[9:16]) || !zero(raw[152:168]) || !zero(raw[324:328]) || int(binary.LittleEndian.Uint32(raw[320:324])) != len(raw)-requestHeaderBytes {
+		!zero(raw[9:16]) || !zero(raw[152:168]) || !zero(raw[316:320]) || int(binary.LittleEndian.Uint32(raw[312:316])) != len(raw)-requestHeaderBytes {
 		return Request{}, ErrControl
 	}
 	var request Request
@@ -513,10 +533,9 @@ func OpenRequest(raw []byte) (Request, error) {
 	copy(request.Fence.Command.RelationManifestDigest[:], raw[232:264])
 	request.Fence.MemberID = binary.LittleEndian.Uint64(raw[264:272])
 	copy(request.Fence.StoreID[:], raw[272:288])
-	request.Fence.NodeIncarnation = binary.LittleEndian.Uint64(raw[288:296])
-	request.Fence.Term = binary.LittleEndian.Uint64(raw[296:304])
-	request.SourceMember = binary.LittleEndian.Uint64(raw[304:312])
-	request.TargetMember = binary.LittleEndian.Uint64(raw[312:320])
+	request.Fence.Term = binary.LittleEndian.Uint64(raw[288:296])
+	request.SourceMember = binary.LittleEndian.Uint64(raw[296:304])
+	request.TargetMember = binary.LittleEndian.Uint64(raw[304:312])
 	request.Command = raw[requestHeaderBytes:len(raw):len(raw)]
 	if !validRequest(request) {
 		return Request{}, ErrControl
@@ -529,7 +548,7 @@ func ReadRequest(reader io.Reader) (Request, error) {
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return Request{}, err
 	}
-	size := int(binary.LittleEndian.Uint32(header[320:324]))
+	size := int(binary.LittleEndian.Uint32(header[312:316]))
 	if size < 0 || size > MaxRequestBytes-requestHeaderBytes {
 		return Request{}, ErrBound
 	}
@@ -642,21 +661,11 @@ func replicaActionJournalKey(operation [32]byte, kind Kind) [32]byte {
 }
 
 // RetirementTombstoneAnswers reports whether a durably authorized or completed
-// source retirement is the authority for request. Retirement discovery
-// addresses are refreshed routing hints, and the source runtime incarnation is
-// not storage identity: a controller retries with the catalog endpoint's
-// incarnation, which can trail the refreshed incarnation the tombstone holds,
-// and an unhosted source can no longer be observed to refresh it. The request
-// may name the stored incarnation or an older one; every other field,
-// including the store, command fence, term, and operation step, must match
-// exactly.
+// source retirement is the authority for request: the record must be that
+// tombstone and name the same durable identity. Only such a record may answer
+// for a source that is no longer hosted.
 func RetirementTombstoneAnswers(record Record, request Request) bool {
-	if !validRecord(record) || !validRequest(request) || record.Request.Kind != SourceRetirement ||
-		(record.State != RetirementAuthorized && record.State != Complete) ||
-		request.Fence.NodeIncarnation > record.Request.Fence.NodeIncarnation {
-		return false
-	}
-	stored := record.Request
-	stored.Fence.NodeIncarnation, request.Fence.NodeIncarnation = 0, 0
-	return equalRequest(stored, request)
+	return validRecord(record) && validRequest(request) && record.Request.Kind == SourceRetirement &&
+		(record.State == RetirementAuthorized || record.State == Complete) &&
+		equalRequest(record.Request, request)
 }
