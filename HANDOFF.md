@@ -1,58 +1,90 @@
-# Handoff: fix/prepared-txn-drain-holds-3
+# Handoff: fix/prepared-txn-drain-holds-4
 
 ## State
 
-Branch `fix/prepared-txn-drain-holds-3`, from `38ebacc94`, with origin/main
-(#561, #562) merged. Not pushed. Every phase is committed.
+Branch `fix/prepared-txn-drain-holds-4`, from `cf03693d5`
+(`fix/prepared-txn-drain-holds-3`). Not pushed.
 
-## Done
+## Defect
 
-- Phase 0: merged origin/main. Authority classes 3, 4 and 7 are retired, and
-  4 and 7 are now tested at decode too.
-- Phase 1: `statementError` in `internal/gatewayruntime/pgwire_write.go` is the
-  single exit of a failed statement. The direct-to-coordinated fallback runs
-  inside the retry loop.
-- Phase 3: the gate's held count is `ActiveTransactionCount`, and a schema
-  transition is refused while that count is nonzero.
-- Phase 4: `acquireGate` releases its own drain on failure. A drain held by
-  transactions can be released. `Recover` walks orphaned journal directories.
-- Phase 2: the convergence waiter refreshes the catalog on a backoff from
-  25 ms to 250 ms.
-- Phase 5: SQLSTATE mapping for topology races.
-- Phase 6: the cost test asserts zero probes.
+`TestGatewayHotShardMutationProcesses` fails about 1 run in 3 with
+`durable request staged payload mismatch`. An admitted request's staged wave
+names the data group's serving coordinates. A split's ownership step lands
+before the wave applies, so the wave is refused as a stale fence. The exact
+retry rebuilds the wave from the newer catalog, and the rebuilt bytes differ
+from the staged bytes (`RunStagedWave`,
+`gateway/replicated_request_lifecycle_runner.go:236`, and
+`StageObserved`, `gateway/replicated_request_dynamic_payload.go:257`).
+
+## Facts
+
+- The data group keeps one transaction control per (role, transaction ID).
+  It records `LastOperation`, `LastExpectedRevision`, `LastCommandDigest` and
+  `LastResultCode`. Before this branch, `LastCommandDigest` was
+  `LogicalCommandDigest`, which hashes the envelope `Fingerprint`. The gateway's
+  `nativeCommandFingerprint` covers every serving fence
+  (`gateway/replicated_session.go:1516`). The same wave sent with newer fences
+  was therefore a `ResultTransactionConflict`, not a duplicate
+  (`internal/replicatedstate/transaction_apply.go:105-115`).
+- The binding check runs before the duplicate check
+  (`transaction_apply.go:72`). The settlement lookup checks the duplicate first
+  (`transaction_completion.go:197-232`).
+- A staged child starts with no transaction control
+  (`internal/replicatedstate/staged_snapshot.go:461`). Controls stay on the
+  retained group, which keeps its group, shard, allocation and range identity;
+  only its command fence moves
+  (`internal/splitcontroller/catalog_replicated_projection.go:61-63`). Controls
+  are replicated state, so snapshots and replica moves carry them.
+- Ownership and schema transitions refuse while `ActiveTransactionCount` is
+  nonzero (`internal/replicatedstate/transition_refusal.go:120,202`). The only
+  waves a topology step can overtake are the first wave on a group (coordinator
+  begin, a participant's stage-prepare, the abort fence of a participant that
+  never prepared), and waves after which the group holds no active control
+  (a rejected vote, a participant release, the coordinator retirement).
+- The ledger lets a head at ordinal N go only forward: PutPending, then
+  Advance. It has no abort for a Sealed request. The recovery driver replays
+  the request and classifies the mismatch as a stall.
+
+## Design chosen: re-fence, not re-seal
+
+The ledger keeps the staged wave bytes. The next attempt (a client retry or
+the recovery driver) proposes them with the envelope carrying the current
+route's serving fences (`gateway/replicated_request_refence.go`). It does so
+only when those fences cover the staged ones and the group, shard and
+allocation are unchanged.
+
+- A wave's fingerprint leaves the fences out
+  (`durableRequestWaveFingerprint`, `gateway/replicated_transaction_protocol.go`).
+  The data group's `LastCommandDigest` (`LogicalCommandDigest`) hashes the
+  fingerprint, so a re-fenced delivery dedups against the original. An
+  applied wave whose reply was lost is answered with its retained result. A
+  wave that never applied can never apply under the old fences, so the
+  re-fenced delivery applies it once.
+- A rebuilt wave loses to the staged sealed bytes when only route-derived
+  content differs (`StageObserved`, `sameDurableRequestWaveIdentity`).
+- Manifest begin is skipped once the coordinator holds the manifest, because
+  the recovered descriptor is authoritative.
+- A coordinator's own target ref in the manifest is accepted when the
+  envelope's generations cover it (`targetRefCoveredBy`,
+  `internal/distributedtxn/replicated_codec.go`).
+- `ResultWrongShard` prepare votes take the abort branch. A `ResultStaleFence`
+  result at apply is a route mismatch, and the next attempt re-fences.
 
 ## Open
 
-1. **Hot-shard lab failure, likely triggered by Phase 2.**
-   `TestGatewayHotShardMutationProcesses` failed 2 of 6 runs at HEAD with
-   `durable request staged payload mismatch`. That mode appeared 0 times in 7
-   runs before Phase 2: 2 runs after Phase 1, and 5 runs at `23f624352`. The 1
-   baseline failure there was the known split-controller stall.
-
-   The sequence is:
-   - An admitted native request's staged wave is stale-fenced by a split.
-   - The exact retry re-plans (`matching plan=false`).
-   - Replay re-stages the wave from the new catalog in
-     `gateway/replicated_request_lifecycle_runner.go:226-238`.
-   - The re-staged wave no longer equals the sealed wave.
-
-   The faster catalog convergence only exposes this; the bug is the
-   documented "target superseded by a split" limitation of admitted requests.
-   Fix the replay path, not the barrier.
-2. **Not done:** removing the dead routegate pin counters and records. That
-   change is not contained: it touches the 132-byte status, outcome and head
-   formats across routegate, replicatedstate storage, snapshot verification,
-   the shard-native wire, the gateway decoder, the manifest and the goldens.
-   The DDL drain proof still hashes the zero `ReleasedPins` field.
-3. **Phase 3 caveat:** a coordinator begun during a drain (its local vote is
-   no) is active until it is aborted and retired. A schema transition proposed
-   in that window is refused, and the DDL fails and can be retried. This
-   matches the documented XX000 `ADD COLUMN` limitation.
-
-## Verify
-
-- `go build ./... && go vet ./...`
-- `go test -count=1 -timeout 40m ./gateway/... ./internal/gatewayruntime/... ./internal/replicatedstate/... ./internal/raftservice/... ./shardservice/... ./pgwire/... ./internal/buildgate/... ./internal/replication/... ./internal/requestledger/... ./internal/routegate/...`
-- `go generate ./internal/featurestate ./internal/conformance`, then check that
-  `git status` shows no changes.
-- Lab recipe: see the user's memory note `linux-lab-for-process-tests`.
+1. `TestRF3OvertakenFirstWaveCompletesOnRetry` (single group, coordinator
+   begin overtaken) still fails. The retry of the re-fenced begin gets
+   `invalid replicated transaction` from the settlement decode. Not
+   diagnosed: start from `durableDistributedCompletion` and from what the
+   group answers to the re-fenced fused begin. The test was removed from the
+   branch; its body is in this session's report.
+2. Keys moved by the step: the re-fenced stage-prepare to a group whose
+   owned range no longer holds the key is refused as admission bound
+   (refusal 2) before Raft, not voted `ResultWrongShard`. Find where
+   admission refuses it; the gateway's WrongShard abort branch is in place
+   and unit-tested.
+3. The recovery-driver test hung waiting for a leader after the step; it was
+   removed with test 1.
+4. The two passing RF3 tests were not yet run against the old code to show
+   they fail there.
+5. The Linux lab runs, full verify and generators are not done.

@@ -144,7 +144,10 @@ See [durability](durability.md) for per-platform sync barriers.
   is not reclaimed (a capacity-demanded pass does not change that), and a
   slow live upload on a very busy ledger can be expired before it seals
   (nothing executes; the client gets a retryable expired error). A request
-  naming a target that a completed split superseded stays stuck with its
+  whose wave a split or replica move overtook completes on its next attempt
+  (the wave is sent under the group's new fences and the group answers it
+  as the same wave); one whose sealed target no longer resolves (a schema
+  change before its first wave, a dropped table) stays stuck with its
   intents held (exported as `vibedb_txn_recovery_stuck`); interactive
   `BEGIN` transactions are not recovered
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).

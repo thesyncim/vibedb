@@ -84,6 +84,50 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   deadline passes first, the statement fails `40001`
   (`ErrReplicatedRouteNotConverged`, never admitted). After admission a
   stale route is the request's own recovery and is never re-planned.
+- **Overtaken waves:** a topology step can apply on a group after a wave
+  for it was staged and before the wave applies. A split's seal or cutover
+  moves the retained group's fences, and a replica move's ownership step
+  does the same. Ownership and schema steps are refused while the group
+  holds an active transaction control, so only some waves can be
+  overtaken: a group's first wave (the coordinator begin, a participant's
+  stage-prepare, or the abort fence of a participant that never prepared),
+  and a wave sent after the group's control stopped being active (a
+  rejected vote, a participant release, or the coordinator retirement).
+  Every fence only moves forward, so the group refuses the staged bytes
+  forever. The request does not change them. The next attempt, a client
+  retry or the recovery driver, sends the staged wave with its envelope
+  carrying the fences of the gateway's current route
+  (`durableRequestWaveProposal`). It does so only when those fences cover
+  the staged ones and the group, shard and allocation are the staged ones.
+  The transaction body, controller epoch and mutations stay the staged
+  ones. A rebuilt wave that differs from the staged one only in what the
+  route contributed loses to the staged bytes. Those differences are the
+  fences, or for a coordinator begin the participants' route references.
+  A wave's fingerprint leaves the fences out
+  (`durableRequestWaveFingerprint`). The group's transaction control
+  records the logical digest of the command that wrote it, and that digest
+  includes the fingerprint. A delivery under newer fences is therefore the
+  same command:
+  - If the staged bytes had applied before the step and the reply was lost,
+    the group answers the new delivery with the result it retained, and the
+    wave does not apply twice.
+  - If they had not applied, they never can, and the new delivery applies
+    the wave once.
+
+  Any number of gateways can race this way with any fences. Whichever
+  delivery applies first writes the control, and each of the others is
+  either refused as stale or answered as that control's duplicate. A
+  stale-fence result at apply (the step applied between the wave's
+  admission and its entry) is a route mismatch, and the next attempt
+  re-fences the wave. A coordinator checks its own target's entry in the
+  manifest against the begin's envelope; an entry whose ownership and
+  routing generations the envelope covers is the same target. A prepare
+  vote of `ResultWrongShard` (the group no longer owns a key) takes the
+  abort branch like a rejected vote
+  (`TestDurableRequestPrepareWrongShardAbortsTheRequest`). The fault-free
+  write is unchanged in proposals and round trips. The end-to-end tests are
+  `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep` and
+  `TestRF3RacingDriversSettleAnOvertakenWaveOnce`.
   Schema DDL and table retirement drain each group with the exclusive gate
   (`BeginExclusive`/`ReleaseExclusive`). Every active transaction control
   on the group holds that drain pending (`HeldTransactions` is the group's
@@ -558,11 +602,22 @@ writer's single statement exit (`statementError` in
 ## Limitations
 
 - Direct-lane retries cannot recover across a split of their target group.
-- A coordinated request naming a target that a completed split superseded
-  cannot advance and the recovery driver leaves it stuck with its stall
-  reason exported; nothing aborts it. Interactive `BEGIN` transactions are
-  not ledger-bound and the driver does not recover them. The planning lease
-  limits above apply.
+- A split or replica move that overtakes a coordinated request's wave no
+  longer stalls it ([overtaken waves](#request-identity-and-ledger-lifecycle)). Some
+  requests still cannot advance, and the recovery driver leaves each stuck
+  with its stall reason exported (`route_mismatch` or
+  `descriptor_mismatch`); nothing aborts them:
+  - a request whose sealed target no longer resolves: a schema change
+    applied on the group before the request's first wave there, the table
+    was dropped, or the group's allocation changed;
+  - a request whose coordinator manifest spans more than one command
+    (more than 15 segments) and whose participant's group stepped between
+    those commands;
+  - a wave whose multi-chunk payload staging was cut off and is rebuilt
+    with different bytes.
+
+  Interactive `BEGIN` transactions are not ledger-bound and the driver does
+  not recover them. The planning lease limits above apply.
 - Coordinated waves run sequentially per target; ledger-home ranges do not
   split online.
 - RF3 writes support `INSERT VALUES`, branch-aware `ON CONFLICT DO NOTHING/UPDATE`

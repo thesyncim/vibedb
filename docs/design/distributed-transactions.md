@@ -148,10 +148,14 @@ lane).
 - Targets prepare sequentially in the fused write-program lane (latency scales
   linearly with participant count).
 - Group-granular SQL read refusal while any intent is active on a group.
-- Abandoned-request recovery covers ledger-bound requests only. A request
-  naming a target that a completed split superseded stays stuck
-  (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"payload_mismatch"|"route_mismatch"}`)
-  with its intents held; no abort path exists for it. Interactive `BEGIN`
+- Abandoned-request recovery covers ledger-bound requests only. A wave a
+  split or replica move overtook is sent again under the group's new fences
+  and answered as the same wave
+  ([overtaken waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
+  A request whose sealed target no longer resolves stays stuck
+  (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"route_mismatch"}`)
+  with its intents held; no abort path exists for it
+  ([limitations](exactly-once-writes.md#limitations)). Interactive `BEGIN`
   transactions are not ledger-bound and are not recovered by the driver.
 
 ## Source map

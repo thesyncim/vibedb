@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -233,7 +234,8 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}
-	if !bytes.Equal(payload.Target, wave.Target) || !bytes.Equal(payload.Command, wave.Command) {
+	if !bytes.Equal(payload.Target, wave.Target) ||
+		!bytes.Equal(payload.Command, wave.Command) && !sameDurableRequestWaveIdentity(payload.Command, wave.Command) {
 		return DurableRequestWaveResult{}, ErrDurableRequestPayloadMismatch
 	}
 	wave.Build, wave.Step, wave.Target, wave.Command = payload.Build, payload.Step, payload.Target, payload.Command
@@ -285,20 +287,52 @@ func (runner *DurableRequestLifecycleRunner) resolveWave(
 	return route, nil
 }
 
+// sameDurableRequestWaveIdentity reports that a wave staged earlier and the
+// same wave rebuilt now are one transaction step: the same command kind,
+// transaction, role, operation and expected revision, and the same client
+// identity. They may differ only in what the route contributed when each was
+// built; the staged bytes then win.
+func sameDurableRequestWaveIdentity(staged, rebuilt []byte) bool {
+	left, leftErr := replication.OpenCommand(staged)
+	right, rightErr := replication.OpenCommand(rebuilt)
+	if leftErr != nil || rightErr != nil || left.Kind() != replication.CommandTransaction ||
+		right.Kind() != replication.CommandTransaction ||
+		left.ClientID != right.ClientID || left.ClientEpoch != right.ClientEpoch ||
+		left.ClientSequence != right.ClientSequence || left.RetryHome != right.RetryHome ||
+		!bytes.Equal(left.Tenant, right.Tenant) {
+		return false
+	}
+	leftControl, leftErr := distributedtxn.OpenReplicatedCommand(left.TransactionBytes())
+	rightControl, rightErr := distributedtxn.OpenReplicatedCommand(right.TransactionBytes())
+	if leftErr != nil || rightErr != nil {
+		return false
+	}
+	l, r := leftControl.Command(), rightControl.Command()
+	return l.ID == r.ID && l.Role == r.Role && l.Operation == r.Operation &&
+		l.ExpectedRevision == r.ExpectedRevision && l.ControllerEpoch == r.ControllerEpoch &&
+		l.ExecutionPinDigest == r.ExecutionPinDigest
+}
+
+// resolvePersistedRoute resolves the live route of a wave whose bytes the
+// ledger already holds and returns the bytes to propose on it: the sealed
+// command itself, or the sealed command under the route's newer fences.
 func (runner *DurableRequestLifecycleRunner) resolvePersistedRoute(
 	ctx context.Context,
 	wave DurableRequestWave,
 	exact []byte,
-) (ReplicatedRoute, error) {
+) (ReplicatedRoute, []byte, error) {
 	route, err := runner.resolver.ResolveDurableRequestTarget(ctx, wave.LogicalTarget)
 	if err != nil {
-		return ReplicatedRoute{}, err
+		return ReplicatedRoute{}, nil, err
 	}
-	if !durableRequestRouteMatchesTarget(route, wave.LogicalTarget) ||
-		!commandMatchesRoute(exact, route) {
-		return ReplicatedRoute{}, ErrDurableRequestRouteMismatch
+	if !durableRequestRouteMatchesTarget(route, wave.LogicalTarget) {
+		return ReplicatedRoute{}, nil, ErrDurableRequestRouteMismatch
 	}
-	return route, nil
+	proposal, err := durableRequestWaveProposal(exact, route)
+	if err != nil {
+		return ReplicatedRoute{}, nil, err
+	}
+	return route, proposal, nil
 }
 
 func durableRequestRouteMatchesTarget(

@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -303,7 +304,13 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		}
 	}
 	stage = "manifest begin"
-	if err = progress.beginManifest(ctx, descriptor, coordinator, coordinatorRoute); err != nil {
+	if head.NextStepOrdinal >= manifestCommands {
+		// The coordinator holds the manifest; its recorded descriptor is the
+		// one recovered above. A rebuild from the current routes could
+		// differ from it in a participant's route reference once that
+		// participant's group took a topology step, and nothing of it is sent.
+		progress.ordinal = manifestCommands
+	} else if err = progress.beginManifest(ctx, descriptor, coordinator, coordinatorRoute); err != nil {
 		return DurableRequestTerminalResult{}, err
 	}
 	stage = "participant prepare"
@@ -485,7 +492,11 @@ func (progress *durableDistributedProgress) prepare(
 				switch code {
 				case replicatedstate.ResultApplied:
 					return progress.state.notePrepare(value.Timestamp)
-				case replicatedstate.ResultIndexConflict:
+				case replicatedstate.ResultIndexConflict, replicatedstate.ResultWrongShard:
+					// A wrong-shard vote is a group that no longer owns the
+					// wave's keys: a split moved them to a child after the wave
+					// was sealed. The group kept only a vote witness and wrote
+					// nothing, so the request takes the abort branch.
 					progress.state.conflict = true
 					return nil
 				default:
@@ -901,7 +912,7 @@ func (progress *durableDistributedProgress) beginManifest(
 		}
 		_, err = progress.command(ctx, coordinator, coordinatorRoute, control, coordinator.Batches,
 			func(code uint32, value replicatedstate.TransactionCompletionResult) error {
-				if code == replicatedstate.ResultIndexConflict {
+				if code == replicatedstate.ResultIndexConflict || code == replicatedstate.ResultWrongShard {
 					progress.state.conflict = true
 					return nil
 				}
@@ -1083,6 +1094,13 @@ func (progress *durableDistributedProgress) command(
 		code, value, decodeErr := durableDistributedCompletion(exact, control, observation)
 		if decodeErr != nil {
 			return 0, nil, decodeErr
+		}
+		if code == replicatedstate.ResultStaleFence {
+			// A topology step applied between the wave's admission and its
+			// apply. The group recorded nothing for the wave; the next
+			// attempt proposes it under the group's newer fences.
+			return 0, nil, fmt.Errorf("%w: %w: wave %d refused as a stale fence at apply",
+				ErrDurableRequestRouteMismatch, raftservice.ErrServingFence, ordinal)
 		}
 		if settleErr := settle(code, value); settleErr != nil {
 			return 0, nil, settleErr

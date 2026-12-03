@@ -136,6 +136,10 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// this caller sends, with the target group and the operation; a test
 	// blocks in it to order other work between two waves.
 	beforeTransaction func(group int, operation distributedtxn.ReplicatedOperation)
+	// afterTransaction, when set, runs after a transaction proposal this
+	// caller sent was answered with a completion; returning true loses that
+	// answer, as a reply lost after the entry applied.
+	afterTransaction func(group int, operation distributedtxn.ReplicatedOperation) bool
 	// applies are the transaction entries this caller saw a group apply
 	// that prepared or published a participant.
 	applies []txnHistoryApply
@@ -584,6 +588,21 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 		response.Kind == shardservice.ReplicatedCompletion && client.takeLostDecision(request.Command, false) {
 		return nil, io.ErrUnexpectedEOF
 	}
+	if request.Operation == shardservice.ReplicatedPropose && response != nil &&
+		response.Kind == shardservice.ReplicatedCompletion {
+		client.mu.Lock()
+		hook := client.afterTransaction
+		client.mu.Unlock()
+		if hook != nil {
+			if outer, err := replication.OpenCommand(request.Command); err == nil &&
+				outer.Kind() == replication.CommandTransaction {
+				if control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes()); err == nil &&
+					hook(group, control.Operation) {
+					return nil, io.ErrUnexpectedEOF
+				}
+			}
+		}
+	}
 
 	hide := false
 	if ledgerProposal {
@@ -707,6 +726,7 @@ type multiGroupRF3DurableGateway struct {
 	native   *gateway.ReplicatedExecutor
 	ledger   *gateway.DurableRequestLedgerRF3
 	topology *gateway.DurableRequestLedgerTopologyHolder
+	catalog  *gateway.CatalogHolder
 	client   *multiGroupRequestLedgerRF3RoundTripper
 	// pinSessions is the directory of the gateway's execution-pin session
 	// journals.
@@ -867,8 +887,8 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 		t.Fatal(err)
 	}
 	return multiGroupRF3DurableGateway{
-		sql: sql, requests: requests, native: native, ledger: ledger, topology: topology, client: client,
-		pinSessions: pinSessions,
+		sql: sql, requests: requests, native: native, ledger: ledger, topology: topology, catalog: catalog,
+		client: client, pinSessions: pinSessions,
 	}
 }
 

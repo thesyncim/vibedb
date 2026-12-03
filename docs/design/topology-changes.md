@@ -186,7 +186,7 @@ to a terminal; the next controller pass then proposes the step.
 
 A demand does not clear the barrier when the transaction belongs to a
 request recovery classifies as stuck (`vibedb_txn_recovery_stuck`, for
-example a request naming a target a completed split superseded), to a
+example a request whose sealed target a schema change made unresolvable), to a
 request whose execution pin is held under a live lease (recovery waits for
 the lease to expire on the group's commit clock), or to an interactive `BEGIN` transaction, which recovery does
 not drive. Until it settles, the split waits before its seal and the move

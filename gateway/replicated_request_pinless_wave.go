@@ -47,10 +47,11 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	if head.NextStepOrdinal != wave.Ordinal {
 		return DurableRequestWaveResult{}, ErrDurableRequestConflict
 	}
-	// The live route must still match the wave's command before any of its
-	// work becomes durable.
+	// The live route must still name the wave's group, with fences that
+	// cover the sealed ones, before any of its work becomes durable. The
+	// wave is proposed under the route's fences (durableRequestWaveProposal).
 	stage = "route"
-	route, err := runner.resolvePersistedRoute(ctx, wave, wave.Command)
+	route, proposal, err := runner.resolvePersistedRoute(ctx, wave, wave.Command)
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}
@@ -79,11 +80,11 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	}
 
 	stage = "participant work"
-	settled, err := runner.proposer.Propose(ctx, route, wave.Command)
+	settled, err := runner.proposer.Propose(ctx, route, proposal)
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}
-	if !validDurableRequestSettlement(wave.Command, settled) {
+	if !validDurableRequestSettlement(proposal, settled) {
 		return DurableRequestWaveResult{}, ErrDurableRequestConflict
 	}
 	observation := bytes.Clone(settled.Completion)

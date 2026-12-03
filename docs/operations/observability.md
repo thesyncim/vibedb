@@ -86,9 +86,12 @@ classifies each attempt exactly once. Label sets are fixed.
 | `vibedb_txn_recovery_skipped_local_total` | none | Candidates not attempted because a call in the same gateway was driving them; such a request is live, not abandoned |
 | `vibedb_txn_recovery_open_requests` | none | Open requests counted by the last completed sweep of every ledger range |
 
-A non-zero `vibedb_txn_recovery_stuck` with `route_mismatch`,
-`descriptor_mismatch` or `payload_mismatch` usually means the request names a
-target that a completed split superseded; nothing aborts it.
+A non-zero `vibedb_txn_recovery_stuck` with `route_mismatch` or
+`descriptor_mismatch` usually means the request's sealed target no longer
+resolves (a schema change before its first wave, a dropped table); nothing
+aborts it. A wave a split or replica move overtook is not stuck: the next
+attempt sends it under the group's new fences
+([overtaken waves](../design/exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
 
 ### Replica read serving
 

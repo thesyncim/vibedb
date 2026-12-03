@@ -417,7 +417,7 @@ func ReplicatedCoordinatorBindsTarget(
 		if ordinal >= uint64(len(record.Targets)) {
 			return false, false, ErrCorrupt
 		}
-		return true, equalTargetRef(record.Targets[ordinal], want), nil
+		return true, targetRefCoveredBy(record.Targets[ordinal], want), nil
 	}
 	if !equal4(payload[:4], manifestCoordinatorMagic) {
 		return false, false, ErrCorrupt
@@ -1049,6 +1049,28 @@ func openCanonicalManifestSegment(raw []byte) (manifestSegmentSummary, bool) {
 	return inspectCanonicalManifestSegment(raw, nil)
 }
 
+// targetRefCoveredBy reports that the coordinator group's own serving route
+// (want) is the route recorded for its target in the manifest, or the same
+// target after topology steps moved its ownership or routing forward: same
+// identity, allocation, mutations and state, and no generation lower. The
+// authority witness is compared only when neither generation moved, since a
+// step changes it. A wave staged before an ownership step on the coordinator
+// group is proposed later under the group's newer fences with its manifest
+// unchanged; the envelope's binding check already proves those fences
+// current.
+func targetRefCoveredBy(recorded, want TransactionTargetRef) bool {
+	if compareTargetIdentity(recorded, want) != 0 ||
+		recorded.AllocationGeneration != want.AllocationGeneration ||
+		recorded.MutationDigest != want.MutationDigest || recorded.State != want.State ||
+		want.RoutingVersion < recorded.RoutingVersion || want.OwnershipEpoch < recorded.OwnershipEpoch {
+		return false
+	}
+	if want.RoutingVersion == recorded.RoutingVersion && want.OwnershipEpoch == recorded.OwnershipEpoch {
+		return want.AuthorityWitness == recorded.AuthorityWitness
+	}
+	return true
+}
+
 // ManifestSegmentMatchesTarget validates a complete VTM1 page and exact-
 // matches one absolute target ordinal without a decoded-page arena.
 // present distinguishes an ordinal outside the page from a mismatch.
@@ -1166,7 +1188,7 @@ func inspectCanonicalManifestSegment(
 				MutationDigest:       mutationDigest,
 			}
 			if match.exact {
-				match.matched = equalTargetRef(current, match.want)
+				match.matched = targetRefCoveredBy(current, match.want)
 			} else {
 				match.matched = current.MutationDigest == match.want.MutationDigest
 			}

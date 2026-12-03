@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -253,6 +254,25 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
 			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
+	}
+	if buildRow.Found && build.Phase == requestledger.PayloadBuildSealed &&
+		build.CommandEpoch == commandEpoch && build.ContentRoot != root &&
+		durableRequestDynamicBuildMatches(build, head, build.ContentRoot, build.TotalBytes) {
+		// The wave was staged before, from an older catalog: its sealed bytes
+		// carry the serving fences, and for a coordinator begin the
+		// participants' route references, of that catalog. Once sealed they
+		// are the wave, whatever this rebuild derived; the proposal path
+		// sends them under the group's current fences
+		// (durableRequestWaveProposal). Only the target group must be the
+		// same.
+		staged, openErr := store.openPayloadBytes(ctx, home, key, build, headRow.Applied)
+		if openErr != nil {
+			return DurableRequestDynamicPayload{}, openErr
+		}
+		if uint64(len(staged)) <= uint64(len(target)) || !bytes.Equal(staged[:len(target)], target) {
+			return DurableRequestDynamicPayload{}, ErrDurableRequestPayloadMismatch
+		}
+		return durableRequestDynamicPayload(build, staged, uint64(len(target)))
 	}
 	if build.CommandEpoch != commandEpoch || !durableRequestDynamicBuildMatches(build, head, root, uint64(len(exact))) {
 		return DurableRequestDynamicPayload{}, ErrDurableRequestPayloadMismatch
