@@ -175,7 +175,9 @@ See [durability](durability.md) for per-platform sync barriers.
   A schema change or `DROP TABLE` waits for every transaction prepared on
   the table's groups: `ADD COLUMN` retries its shadow build while the group
   holds a transaction intent, and the drain each DDL takes stays pending
-  while a participant is prepared. An abandoned
+  while a participant is prepared or a coordinator is not yet retired. A
+  coordinated write that begins on the group during the drain votes no but
+  holds the drain until its gateway aborts and retires it. An abandoned
   transaction holds the DDL until the recovery driver settles it, once its
   execution-pin lease (5 s initial, 20 s renewed) lapses. While a drain is
   pending or active, a write that would prepare or apply on that group votes

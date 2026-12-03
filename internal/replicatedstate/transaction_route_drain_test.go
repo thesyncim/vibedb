@@ -2,6 +2,7 @@ package replicatedstate
 
 import (
 	"crypto/sha256"
+	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -15,9 +16,10 @@ import (
 // route gate until that participant's apply-release or abort-release, so a
 // drain begun in between stays pending and no DDL or topology step can
 // proceed past a prepared transaction. A prepare that arrives while a drain
-// is pending or active is refused with a no vote, so new work cannot starve
-// the drain. Who holds the gate, and through which entries, is not part of
-// the contract.
+// is pending or active is refused with a no vote and holds nothing. A
+// coordinator begun while a drain is pending or active also votes no, but
+// its control is active until its abort and retirement apply, and it holds
+// the drain until then: an active drain goes back to pending for that time.
 
 type drainParticipant struct {
 	fixture relationBundleFixture
@@ -185,12 +187,13 @@ func TestTransactionPreparedParticipantHoldsDrainUntilRelease(t *testing.T) {
 	requireDrainActive(t, "after abort-release", aborted)
 }
 
-// (ii) The drain is not starved: a prepare that arrives after the drain began
-// is refused with a no vote and holds nothing, so the drain completes as soon
-// as the transactions prepared before it are done, however many new ones
-// keep arriving. Refusing rather than queueing keeps a participant from
-// holding a request behind a drain of unbounded length; the refused request
-// aborts and its client retries.
+// (ii) A participant prepare that arrives after the drain began is refused
+// with a no vote and holds nothing, so new prepares never delay the drain:
+// it completes as soon as the transactions prepared before it are done.
+// Refusing rather than queueing keeps a participant from holding a request
+// behind a drain of unbounded length; the refused request aborts and its
+// client retries. A coordinator begun during the drain is different: it
+// holds the drain until its abort and retirement apply (iv).
 func TestTransactionPrepareAfterDrainBeganIsRefusedAndDrainCompletes(t *testing.T) {
 	participant := newDrainParticipant(t)
 	early := transactionCodecID(172)
@@ -226,4 +229,51 @@ func TestTransactionDrainCompletesAfterHolderTakeoverAndReplicaRestart(t *testin
 	requireDrainHeldByPrepared(t, "after the replica restarted", participant)
 	participant.finish(t, id, distributedtxn.ReplicatedAbortReleaseTarget, 8)
 	requireDrainActive(t, "after the replacement aborted it", participant)
+}
+
+// (iv) A drain that a DDL has already observed active goes back to pending
+// when a client's coordinated write begins on the group: the begin votes no,
+// but its coordinator control is active until the gateway's abort and
+// retirement apply. In that window a schema transition is refused at
+// admission. Once both apply, the drain is active again and the transition
+// is admissible.
+func TestTransactionCoordinatorBegunUnderActiveDrainReturnsItToPendingUntilRetired(t *testing.T) {
+	fixture := newSchemaPlacementFixture(t)
+	p := &drainParticipant{fixture: fixture, machine: fixture.machine, next: 3}
+	p.beginDrain(t)
+	requireDrainActive(t, "before the client write", p)
+	if err := fixture.machine.AdmitCommand(schemaTransitionCommand(t, fixture)); err != nil {
+		t.Fatalf("transition under an active drain with nothing held: %v", err)
+	}
+
+	id := transactionCodecID(91)
+	code, _, err := applyTransactionCommandCode(t, fixture.machine, p.index(),
+		fusedBeginCommand(t, fixture, id, []byte("client-write")))
+	if err != nil || !transactionRejectedVote(code) {
+		t.Fatalf("begin under an active drain: code=%d err=%v, want a no vote", code, err)
+	}
+	requireCoordinatorHoldsDrain(t, "after the client begin", fixture.machine)
+	if err = fixture.machine.AdmitCommand(schemaTransitionCommand(t, fixture)); !errors.Is(err, ErrSchemaTransition) {
+		t.Fatalf("transition admission while the coordinator holds the drain = %v, want ErrSchemaTransition", err)
+	}
+
+	for i, wave := range [][]byte{
+		transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedAbortCoordinator,
+			ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
+		}, nil),
+		transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
+			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator,
+			ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement,
+			Payload: transactionRetirementPayload(t, distributedtxn.ReplicatedRetirementSummary{}),
+		}, nil),
+	} {
+		if code, _, err := applyTransactionCommandCode(t, fixture.machine, p.index(), wave); err != nil || code != ResultApplied {
+			t.Fatalf("coordinator wave %d: code=%d err=%v", i, code, err)
+		}
+	}
+	requireDrainActive(t, "after the coordinator's abort and retirement", p)
+	if err = fixture.machine.AdmitCommand(schemaTransitionCommand(t, fixture)); err != nil {
+		t.Fatalf("transition after the coordinator retired: %v", err)
+	}
 }

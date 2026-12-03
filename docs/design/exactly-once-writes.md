@@ -169,8 +169,14 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   `TestCoordinatorHoldOnDrainSurvivesReopen`). A stage-prepare, coordinator
   begin or single-target direct apply that arrives while the drain is
   pending or active votes no (SQLSTATE 40001 to the client), so no new
-  participant prepares under a drain; a coordinator begun that way is active
-  until its gateway aborts and retires it, two more entries. A drain never
+  participant prepares under a drain and a new prepare holds nothing. A
+  coordinator begun that way is still an active control until its gateway
+  aborts and retires it, two more entries, and holds the drain until they
+  apply: a drain the DDL already observed active goes back to pending, and
+  a schema transition proposed in that window is refused
+  (`TestTransactionCoordinatorBegunUnderActiveDrainReturnsItToPendingUntilRetired`).
+  New coordinated writes on a drained group can therefore keep delaying the
+  DDL, each for its own abort and retirement. A drain never
   refuses a release-direction command (a decision, abort, apply-release,
   abort-release or retirement), so the controls that hold it always end;
   only a stale fence refuses one, and no schema transition can apply while

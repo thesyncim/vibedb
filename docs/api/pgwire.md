@@ -105,7 +105,9 @@ SELECT pg_stat_statements_reset();
   inside a block. The embedded engine implements all of these. A schema DDL
   or `DROP TABLE` returns only after every transaction prepared on the
   table's groups has settled; while it drains a group, a write that would
-  prepare or apply there fails with `40001`. An `ALTER TABLE ... ADD COLUMN`
+  prepare or apply there fails with `40001`. Such a write, if it coordinates
+  from that group, still delays the DDL until its abort is settled there.
+  An `ALTER TABLE ... ADD COLUMN`
   issued while writes to the same table are running can fail with `XX000`
   (`schemainstall: request conflicts with durable state`) and succeeds when
   retried ([exactly-once writes](../design/exactly-once-writes.md)).

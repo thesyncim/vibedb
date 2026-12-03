@@ -1048,7 +1048,9 @@ func (m *Machine) planTargetStagePrepared(
 	// failed condition does. It never waits: the vote is decided here, at
 	// apply, from the replicated intent rows alone. A prepare that arrives
 	// while the group's route gate is draining votes no the same way, so a
-	// pending drain never gains a held transaction.
+	// drain never gains a prepared participant. A coordinator begun in the
+	// same entry is still an active control, and holds the drain until its
+	// abort and retirement apply (syncRouteGateHolds).
 	foreignIntent := m.routeGate.Draining()
 	relations := command.RelationBatches()
 relationLoop:
