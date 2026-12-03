@@ -83,7 +83,12 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   (`TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite` abandons a
   prepared two-group write through `VIBEDB_QUALIFICATION_ABANDON_DECISION`;
   the `ALTER TABLE` waits while it is prepared and completes once the
-  recovery driver has settled it). A write that reaches the group while an
+  recovery driver has settled it). `DROP TABLE` copies nothing, so the
+  prepared transaction holds its drain itself:
+  `TestPostgreSQLDevDropTableDrainWaitsForAbandonedPreparedWrite` sees the
+  gate pending with the held transaction, writes to the group refused with
+  `40001`, and the `DROP TABLE` return only after recovery settles the
+  write. A write that reaches the group while an
   `ADD COLUMN` holds its drain can make that `ALTER TABLE` fail with
   `XX000` (its target build reports `schemainstall: request conflicts with
   durable state`). A committed table retirement keeps its drains active until
