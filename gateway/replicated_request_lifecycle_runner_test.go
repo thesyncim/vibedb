@@ -594,7 +594,7 @@ func TestDurableRequestLifecycleRunnerExpiredFenceDoesNotStage(t *testing.T) {
 func TestDurableRequestLifecycleRunnerDerivesCursorFromAuthenticatedSettlement(t *testing.T) {
 	wave, initial, route := lifecycleRunnerFixture(t)
 	wave.Transition, wave.Cursor = 0, nil
-	wave.Settle = func(observation []byte) (uint32, []byte, error) {
+	wave.Settle = func(_, observation []byte) (uint32, []byte, error) {
 		if len(observation) == 0 {
 			return 0, nil, ErrDurableRequestConflict
 		}

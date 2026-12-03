@@ -347,3 +347,46 @@ func TestRF3RacingDriversSettleAnOvertakenWaveOnce(t *testing.T) {
 		}
 	}
 }
+
+// TestRF3OvertakenFirstWaveCompletesOnRetry: a single-group write's
+// coordinator begin, fused with its own prepare, is overtaken by an
+// ownership step on its group. The retry under the new catalog proposes the
+// sealed begin under the group's new fences; the write applies once, its
+// row reads back and the request is closed.
+func TestRF3OvertakenFirstWaveCompletesOnRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	fixture := newOvertakenWaveRF3(t, ctx)
+	fixture.seed(t, ctx, map[int]string{0: "solo"})
+
+	through := fixture.newGateway(t)
+	fired := fixture.overtakeFirst(t, ctx, through, 0, overtakenBegin...)
+	key := fixture.freshKey(t, ctx)
+	query := []gateway.Query{overtakenWaveUpdate(0, "solo", "a")}
+	_, err := through.sql.Execute(fixture.callerContext(t, ctx, key), key, fixture.tenant, query)
+	select {
+	case <-fired:
+	default:
+		t.Fatalf("the begin was not overtaken; the write returned %v", err)
+	}
+	if err == nil {
+		t.Fatal("a begin sent under replaced fences applied")
+	}
+	through.client.mu.Lock()
+	through.client.beforeTransaction = nil
+	through.client.mu.Unlock()
+	fixture.publish(t, through)
+	result, err := through.sql.Execute(fixture.callerContext(t, ctx, key), key, fixture.tenant, query)
+	if err != nil {
+		t.Fatalf("retry after the coordinator group stepped: %v", err)
+	}
+	if result.Result == nil || result.Result.RowsAffected != 1 {
+		t.Fatalf("retry result %+v", result.Result)
+	}
+	if value, err := fixture.pointValue(t, ctx, 0, "solo"); err != nil || !strings.Contains(value, `"v":"a"`) {
+		t.Fatalf("row after retry = %s, %v", value, err)
+	}
+	if fixture.requestOpen(t, ctx, key) {
+		t.Fatal("the committed request is still open")
+	}
+}

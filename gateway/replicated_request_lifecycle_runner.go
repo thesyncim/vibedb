@@ -52,7 +52,11 @@ type DurableRequestWave struct {
 	Renewed func(executionpin.LeaseCertificate) (executionpin.LeaseCertificate, bool)
 }
 
-type DurableRequestWaveSettlement func(observation []byte) (transition uint32, cursor []byte, err error)
+// DurableRequestWaveSettlement settles the group's completion of proposal,
+// the exact bytes the runner proposed. Those are the staged wave, or the
+// staged wave under the group's newer fences (durableRequestWaveProposal);
+// never the bytes the caller rebuilt, which lose to the staged ones.
+type DurableRequestWaveSettlement func(proposal, observation []byte) (transition uint32, cursor []byte, err error)
 
 // DurableRequestWaveResult is the exact authenticated shard observation and
 // the ledger revision after the wave's continuation was installed.

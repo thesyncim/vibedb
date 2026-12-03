@@ -90,7 +90,7 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 	observation := bytes.Clone(settled.Completion)
 	transition, cursor := wave.Transition, wave.Cursor
 	if wave.Settle != nil {
-		transition, cursor, err = wave.Settle(observation)
+		transition, cursor, err = wave.Settle(proposal, observation)
 		if reason := ClassifyDurableRequestStall(err); reason != DurableRequestStallNone &&
 			reason != DurableRequestStallIdentityConflict {
 			return DurableRequestWaveResult{}, err
@@ -151,7 +151,7 @@ func (runner *DurableRequestLifecycleRunner) settledPinlessWave(
 		continuation.KeyDigest != head.KeyDigest || continuation.RequestDigest != head.RequestDigest ||
 		continuation.PlanRoot != head.PlanRoot || continuation.ContinuationDigest != head.ContinuationDigest ||
 		continuation.WaveRevision != head.ContinuationRevision ||
-		!nativeCompletionMatches(command, completion) {
+		!durableRequestWaveCompletionMatches(command, completion) {
 		return DurableRequestWaveResult{}, errors.Join(commandErr, completionErr, ErrDurableRequestConflict)
 	}
 	raw, err := requestledger.AppendHead(nil, head)

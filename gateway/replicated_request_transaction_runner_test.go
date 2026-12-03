@@ -296,7 +296,7 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 		binary.LittleEndian.PutUint32(result[32:36], uint32(ts.Logical))
 	}
 	observation := appendTransactionOrchestratorCompletion(command, code, result[:], wave.Ordinal+1)
-	transition, cursor, err := wave.Settle(observation)
+	transition, cursor, err := wave.Settle(wave.Command, observation)
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}

@@ -85,6 +85,32 @@ func durableRequestWaveProposal(exact []byte, route ReplicatedRoute) ([]byte, er
 	return proposal, nil
 }
 
+// durableRequestWaveCompletionMatches reports that completion answers the
+// staged wave: delivered as sealed, or delivered under newer fences by
+// durableRequestWaveProposal. A re-fenced delivery's completion carries the
+// fences it was proposed under, each no lower than the sealed one; every
+// other field must match the sealed command exactly, fingerprint included.
+func durableRequestWaveCompletionMatches(staged replication.CommandView, completion replication.CompletionView) bool {
+	if nativeCompletionMatches(staged, completion) {
+		return true
+	}
+	if staged.Kind() != replication.CommandTransaction ||
+		completion.ReplicaSetVersion < staged.ReplicaSetVersion ||
+		completion.ActivePolicyGeneration < staged.ActivePolicyGeneration ||
+		completion.ProtectionEpoch < staged.ProtectionEpoch ||
+		completion.RoutingVersion < staged.RoutingVersion ||
+		completion.RouteGeneration < staged.RouteGeneration {
+		return false
+	}
+	refenced := staged
+	refenced.ReplicaSetVersion = completion.ReplicaSetVersion
+	refenced.ActivePolicyGeneration = completion.ActivePolicyGeneration
+	refenced.ProtectionEpoch = completion.ProtectionEpoch
+	refenced.RoutingVersion = completion.RoutingVersion
+	refenced.RouteGeneration = completion.RouteGeneration
+	return nativeCompletionMatches(refenced, completion)
+}
+
 // commandViewIdentityMatchesRoute compares the immutable group identity of a
 // command with route's, leaving out the serving fences.
 func commandViewIdentityMatchesRoute(view replication.CommandView, route ReplicatedRoute) bool {

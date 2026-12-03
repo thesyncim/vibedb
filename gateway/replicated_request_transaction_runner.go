@@ -1090,8 +1090,11 @@ func (progress *durableDistributedProgress) command(
 	if progress.pinHold != nil {
 		wave.Renewed = progress.pinHold.Renewed
 	}
-	wave.Settle = func(observation []byte) (uint32, []byte, error) {
-		code, value, decodeErr := durableDistributedCompletion(exact, control, observation)
+	wave.Settle = func(proposal, observation []byte) (uint32, []byte, error) {
+		// The group answered proposal, which is the staged wave (perhaps
+		// under newer fences); exact is this attempt's rebuild, which can
+		// differ from it in route-derived content and lost to it.
+		code, value, decodeErr := durableDistributedCompletion(proposal, control, observation)
 		if decodeErr != nil {
 			return 0, nil, decodeErr
 		}

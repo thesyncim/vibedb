@@ -292,7 +292,7 @@ func TestDurableRequestLifecycleWaveCASNamesLedgerRefusal(t *testing.T) {
 func TestDurableRequestLifecycleSettlementPassesParticipantRefusal(t *testing.T) {
 	wave, initial, route := lifecycleRunnerFixture(t)
 	wave.Transition, wave.Cursor = 0, nil
-	wave.Settle = func([]byte) (uint32, []byte, error) {
+	wave.Settle = func(_, _ []byte) (uint32, []byte, error) {
 		return 0, nil, durableRequestParticipantRefusal(replicatedstate.ResultWrongShard)
 	}
 	events := new(lifecycleRunnerEvents)

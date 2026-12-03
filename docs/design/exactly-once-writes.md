@@ -119,15 +119,22 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   either refused as stale or answered as that control's duplicate. A
   stale-fence result at apply (the step applied between the wave's
   admission and its entry) is a route mismatch, and the next attempt
-  re-fences the wave. A coordinator checks its own target's entry in the
-  manifest against the begin's envelope; an entry whose ownership and
+  re-fences the wave. The group's completion is checked against the bytes
+  the runner proposed, never against the attempt's rebuild, which lost to
+  them (`DurableRequestWaveSettlement`); a single-group write's fused
+  coordinator begin differs from its rebuild in its own manifest route
+  reference. A settled wave read back from the ledger accepts a completion
+  of the staged wave under fences that cover the sealed ones
+  (`durableRequestWaveCompletionMatches`). A coordinator checks its own
+  target's entry in the manifest against the begin's envelope; an entry whose ownership and
   routing generations the envelope covers is the same target. A prepare
   vote of `ResultWrongShard` (the group no longer owns a key) takes the
   abort branch like a rejected vote
   (`TestDurableRequestPrepareWrongShardAbortsTheRequest`). The fault-free
   write is unchanged in proposals and round trips. The end-to-end tests are
-  `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep` and
-  `TestRF3RacingDriversSettleAnOvertakenWaveOnce`.
+  `TestRF3OvertakenFirstWaveCompletesOnRetry`,
+  `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep`
+  and `TestRF3RacingDriversSettleAnOvertakenWaveOnce`.
   Schema DDL and table retirement drain each group with the exclusive gate
   (`BeginExclusive`/`ReleaseExclusive`). Every active transaction control
   on the group holds that drain pending (`HeldTransactions` is the group's
