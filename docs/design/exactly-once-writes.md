@@ -179,14 +179,23 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   their fence references, in that same entry, with no extra proposal or
   scan. A session that never holds a pin (its gateway died after opening it,
   or its Recover lost) gets a lapse deadline 120 s after its Open on the
-  commit clock, kept in a deadline-ordered lapse row; every session Open
-  first deletes the sessions whose deadline its own entry's clock has
+  commit clock, kept in a deadline-ordered lapse row. Nothing deletes it at
+  its deadline: the next accepted session Open does, lazily. Every accepted
+  Open first deletes the sessions whose deadline its own entry's clock has
   reached, up to two and as many as fit the minimum hidden-collection
   profile for the group's retry window after the Open's own rows (always at
   least one full-ring session). That budget depends on the retry window
   alone, which the apply contract binds, so every replica reclaims the same
-  sessions whatever its local limits. A session that becomes
-  a holder drops its deadline and lapse row.
+  sessions whatever its local limits. A refused Open (stale fences, a
+  deadline past the clock's range, or the session bound) deletes nothing and
+  changes only the clock. At the session bound the leader proposes an Open
+  only when the earliest lapse deadline is not later than its estimate of the
+  clock the entry will apply at (its next stamp: the later of its physical
+  clock and the commit clock's successor); otherwise the Open is refused
+  before Raft with the session-bound refusal and commits nothing, so a group
+  whose sessions are all live or not yet lapsed refuses new pin sessions
+  until a deadline passes. Apply still decides on the entry's own clock. A
+  session that becomes a holder drops its deadline and lapse row.
   Reclaim never replays or forgets an outcome: the group's session-epoch
   high-water already covers the deleted epoch, so every later command of it,
   the gateway's exact pending retry included, is refused as retry-retired

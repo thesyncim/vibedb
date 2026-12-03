@@ -299,6 +299,44 @@ func (m *Machine) planLapsedExecutionSessionReclaim(
 	return plan, nil
 }
 
+// earliestExecutionSessionLapse returns the earliest lapse deadline, if any
+// execution session holds no pin.
+func earliestExecutionSessionLapse(snapshot pointSnapshot) (int64, bool, error) {
+	var deadline int64
+	found := false
+	err := snapshot.rangePrefixRaw(executionSessionLapsePrefix[:], func(key, value []byte) error {
+		first, _, _, err := openExecutionSessionLapseRow(key, value)
+		if err != nil {
+			return err
+		}
+		deadline, found = first, true
+		return errStopLapseScan
+	})
+	if err != nil && !errors.Is(err, errStopLapseScan) {
+		return 0, false, err
+	}
+	return deadline, found, nil
+}
+
+// admitOpenAtCapacity decides whether a session Open that the session bound
+// refuses at the planning clock is proposed anyway. Apply never proposes: it
+// planned the reclaim on the entry's own clock, so its refusal is final. At
+// admission, which plans on the last applied clock, the Open is proposed only
+// when the earliest lapse deadline is not later than the leader's estimate of
+// the clock the entry will apply at, which is a lower bound on that clock;
+// the entry's own reclaim then frees at least one session. Otherwise it is
+// refused before Raft and commits nothing.
+func (m *Machine) admitOpenAtCapacity(snapshot pointSnapshot) (bool, error) {
+	if !m.admitting || m.admissionClock.IsEmpty() {
+		return false, nil
+	}
+	deadline, found, err := earliestExecutionSessionLapse(snapshot)
+	if err != nil || !found {
+		return false, err
+	}
+	return deadline <= m.admissionClock.WallTime, nil
+}
+
 // planExecutionPinHolder names the session that proposed an applied
 // Acquire, Renew or Recover as the pin's holder, and reclaims the session the
 // record named before when it is another one; a terminal transition names no

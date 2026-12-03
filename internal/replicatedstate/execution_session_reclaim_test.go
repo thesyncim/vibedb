@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -278,10 +279,16 @@ func TestExecutionSessionThatNeverHeldAPinLapsesOnTheCommitClock(t *testing.T) {
 	if _, err := machine.LookupCompletion(lateOpen); !errors.Is(err, ErrCompletionNotFound) {
 		t.Fatalf("committed at-capacity Open lookup = %v, want ErrCompletionNotFound", err)
 	}
-	// Admission plans on the last applied clock, before the deadline, but a
-	// lapse row exists, so the Open is proposed and apply decides.
-	if err := machine.AdmitCommand(lateOpen); err != nil {
-		t.Fatalf("admission with lapse rows at capacity = %v", err)
+	// Admission plans on the last applied clock, before the deadline. It
+	// proposes the Open only when the leader's estimate of the clock the entry
+	// applies at has reached the earliest lapse deadline.
+	for _, estimate := range []hlc.Timestamp{{}, {WallTime: deadline - 1, Logical: 9}} {
+		if err := machine.AdmitCommandAt(lateOpen, estimate); !errors.Is(err, ErrAdmissionBound) {
+			t.Fatalf("admission at capacity with estimate %s = %v, want ErrAdmissionBound", estimate, err)
+		}
+	}
+	if err := machine.AdmitCommandAt(lateOpen, hlc.Timestamp{WallTime: deadline}); err != nil {
+		t.Fatalf("admission at capacity once the estimate reaches the deadline = %v", err)
 	}
 	r.apply(deadline, lateOpen)
 	if _, found := r.session(late); !found ||

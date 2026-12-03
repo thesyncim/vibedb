@@ -843,8 +843,20 @@ func (m *Machine) bundleSnapshotManifestMatches(manifest SnapshotArtifactManifes
 
 // AdmitCommand performs the complete non-reserving pre-proposal check.
 // Serving remains forbidden because a successful return does not reserve the
-// proved storage for the future committed entry.
+// proved storage for the future committed entry. It is AdmitCommandAt with no
+// leader clock estimate: a session Open the bound refuses on the last applied
+// clock is refused.
 func (m *Machine) AdmitCommand(data []byte) error {
+	return m.AdmitCommandAt(data, hlc.Timestamp{})
+}
+
+// AdmitCommandAt is AdmitCommand with the proposing leader's estimate of the
+// commit clock its entry will apply at: a lower bound on the stamp it will
+// give that entry. Only a session Open at the session bound reads it, to
+// propose the Open when the earliest execution-session lapse deadline is not
+// later than the estimate, so apply's own clock will reclaim a session. Apply
+// never reads it.
+func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 	if IsSchemaTransition(data) {
 		transition, err := OpenSchemaTransition(data)
 		if err != nil {
@@ -970,13 +982,13 @@ func (m *Machine) AdmitCommand(data []byte) error {
 			transactionPlan.rows,
 		)
 	}
-	m.admitting = true
+	m.admitting, m.admissionClock = true, leaderClock
 	plan, planErr := m.planBundleCommand(
 		command, m.state.Applied+1, m.state.CommitClock.Next(), m.state,
 		systemBase, relationSnapshots,
 		&m.commandPlanScratch,
 	)
-	m.admitting = false
+	m.admitting, m.admissionClock = false, hlc.Timestamp{}
 	if planErr != nil {
 		if errors.Is(planErr, ErrAdmissionBound) {
 			return planErr
@@ -1853,27 +1865,6 @@ func (m *Machine) planSessionOpen(
 		); err != nil {
 			return commandPlan{}, err
 		}
-		// Every Open first reclaims execution sessions whose lapse deadline
-		// this entry's clock has reached, so the bound counts live sessions.
-		var reapErr error
-		plan, reapErr = m.planLapsedExecutionSessionReclaim(systemSnapshot, clock, plan.sessionDigest, plan)
-		if reapErr != nil {
-			return commandPlan{}, reapErr
-		}
-		if state.SessionCount-plan.reclaimCounts.sessions >= m.options.MaxSessions {
-			// Admission plans on the last applied clock, which lags the clock
-			// the entry applies at. While a lapse row exists the Open is
-			// proposed and apply decides on its own clock; a refused entry
-			// still advances that clock for the next attempt.
-			lapsing, lapseErr := systemSnapshot.hasRawPrefix(executionSessionLapsePrefix[:])
-			if lapseErr != nil {
-				return commandPlan{}, lapseErr
-			}
-			if !m.admitting || !lapsing {
-				plan.refusal = ErrAdmissionBound
-				return plan, nil
-			}
-		}
 	}
 	if !m.mutableBindingMatchesState(command, state) {
 		// An Open completion carries the mutable fences used to mint its token.
@@ -1912,7 +1903,28 @@ func (m *Machine) planSessionOpen(
 			return plan, nil
 		}
 		next.LeaseDeadlineUnixNano = deadline
-		lapse := executionSessionLapseKey(deadline, plan.sessionDigest)
+	}
+	// An accepted Open first reclaims execution sessions whose lapse deadline
+	// this entry's clock has reached, so the bound counts live sessions. Every
+	// refusal is decided before or by the bound itself, and a refused Open
+	// reclaims nothing.
+	reclaimed, err := m.planLapsedExecutionSessionReclaim(systemSnapshot, clock, plan.sessionDigest, plan)
+	if err != nil {
+		return commandPlan{}, err
+	}
+	if state.SessionCount-reclaimed.reclaimCounts.sessions >= m.options.MaxSessions {
+		admit, err := m.admitOpenAtCapacity(systemSnapshot)
+		if err != nil {
+			return commandPlan{}, err
+		}
+		if !admit {
+			plan.refusal = ErrAdmissionBound
+			return plan, nil
+		}
+	}
+	plan = reclaimed
+	if command.AuthorityClass == replication.CommandAuthorityExecutionSession {
+		lapse := executionSessionLapseKey(next.LeaseDeadlineUnixNano, plan.sessionDigest)
 		plan.systemRows = append(plan.systemRows,
 			newTransactionPut(bytes.Clone(lapse[:]), appendExecutionSessionLapseValue(applied)))
 		plan.lapseRows = 1
@@ -1920,7 +1932,6 @@ func (m *Machine) planSessionOpen(
 	plan.newSession = true
 	plan.slotKey, _ = SessionSlotStorageKey(plan.sessionDigest, 0)
 	plan.newPhysicalSlot = true
-	var err error
 	plan.sessionRecord, err = scratch.appendSessionRecord(next)
 	if err != nil {
 		return commandPlan{}, err

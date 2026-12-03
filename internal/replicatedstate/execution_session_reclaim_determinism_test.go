@@ -1,9 +1,12 @@
 package replicatedstate
 
 import (
+	"errors"
+	"math"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -85,4 +88,98 @@ func TestLapseReclaimIsAFunctionOfReplicatedStateAlone(t *testing.T) {
 	}
 	small.reopen()
 	large.reopen()
+}
+
+// TestAtCapacityOpenIsRefusedBeforeRaftUntilALapseDeadlinePasses fills the
+// session bound with data sessions and one execution session whose lapse
+// deadline lies ahead. While the leader's estimate of the next entry's clock
+// is before that deadline, admission refuses every Open before Raft, so no
+// entry commits. Once the estimate reaches it, with no entry applied in
+// between, the Open is admitted, and the entry, applying at that clock,
+// reclaims the lapsed session and opens the new one.
+func TestAtCapacityOpenIsRefusedBeforeRaftUntilALapseDeadlinePasses(t *testing.T) {
+	r := newExecutionSessionReclaim(t)
+	machine := r.fixture.machine
+	maxSessions := machine.options.MaxSessions
+	for client := range maxSessions - 1 {
+		prototype := commandValue(r.fixture.binding, 1)
+		prototype.ClientID = id128(byte(0x80 + client))
+		r.apply(1_000, encodeCommand(t, sessionOpenFor(prototype)))
+	}
+	lapsing := id128(0x10)
+	r.open(1_000, lapsing)
+	if machine.state.SessionCount != maxSessions {
+		t.Fatalf("sessions %d, want %d", machine.state.SessionCount, maxSessions)
+	}
+	deadline := int64(1_000) + ExecutionSessionLapse
+	attempt := encodeCommand(t, sessionOpenFor(executionSessionPrototype(r.fixture.binding, id128(0x11))))
+	before := machine.state
+	for _, estimate := range []hlc.Timestamp{{}, {WallTime: 2_000}, {WallTime: deadline - 1, Logical: 1 << 20}} {
+		for range 50 {
+			if err := machine.AdmitCommandAt(attempt, estimate); !errors.Is(err, ErrAdmissionBound) {
+				t.Fatalf("admission at capacity with estimate %s = %v, want ErrAdmissionBound", estimate, err)
+			}
+		}
+	}
+	if !equalState(machine.state, before) {
+		t.Fatal("a refused admission changed the state")
+	}
+	// The group stayed idle: its commit clock is still 1,000 ns.
+	if err := machine.AdmitCommandAt(attempt, hlc.Timestamp{WallTime: deadline}); err != nil {
+		t.Fatalf("admission once the estimate reaches the deadline = %v", err)
+	}
+	r.apply(deadline, attempt)
+	if _, found := r.session(id128(0x11)); !found {
+		t.Fatal("the admitted Open did not open its session")
+	}
+	if _, found := r.session(lapsing); found || machine.state.SessionCount != maxSessions ||
+		machine.state.Applied != before.Applied+1 {
+		t.Fatalf("lapsed session found=%t sessions %d applied %d", found, machine.state.SessionCount, machine.state.Applied)
+	}
+	r.reopen()
+}
+
+// TestRefusedOpenReclaimsNothing applies, past two sessions' lapse deadline,
+// one Open refused for stale fences and one refused because its own lapse
+// deadline would overflow. Neither reclaims anything: a refused entry changes
+// only the clock.
+func TestRefusedOpenReclaimsNothing(t *testing.T) {
+	r := newMinimumProfileExecutionSessionReclaim(t)
+	machine := r.fixture.machine
+	orphans := [...]replication.ID128{id128(0x10), id128(0x30)}
+	for _, orphan := range orphans {
+		r.openAt(1_000, orphan)
+	}
+	r.fence(1)
+	stale := encodeCommand(t, sessionOpenFor(executionSessionPrototype(r.fixture.binding, id128(0x70))))
+	if err := machine.AdmitCommand(stale); !errors.Is(err, ErrStaleCommand) {
+		t.Fatalf("stale Open admission = %v", err)
+	}
+	overflow := encodeCommand(t, sessionOpenFor(executionSessionPrototype(machine.state.Binding, id128(0x71))))
+	for _, step := range []struct {
+		wall    int64
+		command []byte
+	}{
+		{1_000 + ExecutionSessionLapse + 5, stale},
+		{math.MaxInt64 - ExecutionSessionLapse, overflow},
+	} {
+		before := machine.state
+		r.apply(step.wall, step.command)
+		if _, err := machine.LookupCompletion(step.command); !errors.Is(err, ErrCompletionNotFound) {
+			t.Fatalf("refused Open completion = %v", err)
+		}
+		after := machine.state
+		if after.SessionCount != before.SessionCount || after.SessionSlotCount != before.SessionSlotCount ||
+			after.AuthorityBindingCount != before.AuthorityBindingCount ||
+			after.ExecutionSessionLapseCount != before.ExecutionSessionLapseCount ||
+			after.DataChainDigest != before.DataChainDigest {
+			t.Fatalf("a refused Open changed the sessions: %+v, before %+v", after, before)
+		}
+		for _, orphan := range orphans {
+			if _, found := r.session(orphan); !found {
+				t.Fatalf("a refused Open reclaimed %x", orphan)
+			}
+		}
+		r.reopen()
+	}
 }
