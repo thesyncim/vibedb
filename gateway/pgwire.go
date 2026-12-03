@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/nodemem"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -20,12 +21,58 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
+	"github.com/thesyncim/vibedb/store/durable"
 )
 
 const (
 	maxPostgresReadCacheSQLBytes   = 4 << 10
 	maxPostgresReadCacheParameters = 256
 )
+
+// The PostgreSQL class of a failed statement rests on what is proven about
+// its effects: 40001 means proven not applied, so the client may retry the
+// same statement unchanged; 40003 means it may have applied, so the client
+// must check before retrying.
+
+// postgresReadFailure classifies a failed read. A read applies nothing, so
+// once the gateway's own retries are spent a stale catalog generation or an
+// unavailable replica group (no reachable leader, a stale serving fence, a
+// replica below the requested applied index) is 40001. A read whose own
+// statement context ended keeps its cancellation or timeout class.
+func postgresReadFailure(ctx context.Context, err error) error {
+	if ctx.Err() == nil && (errors.Is(err, ErrStaleGeneration) || replicatedUnavailable(err)) {
+		return errors.Join(driver.ErrTransactionConflict, err)
+	}
+	return err
+}
+
+// postgresWriteFailure classifies a failed write whose error carries neither
+// an unknown outcome nor a durable abort; the caller has already returned
+// those. An unavailable replica group is 40001 only with positive proof that
+// nothing was admitted: notAdmitted reports that the error comes from one
+// durable request whose source tagged it ErrDurableSQLNotAdmitted. Without
+// that proof the write may have applied, so it is 40003. Every other error
+// keeps its own class.
+func postgresWriteFailure(ctx context.Context, err error, notAdmitted bool) error {
+	if !replicatedUnavailable(err) {
+		return err
+	}
+	if notAdmitted && errors.Is(err, ErrDurableSQLNotAdmitted) {
+		if ctx.Err() != nil {
+			// Nothing was admitted, so the cancellation or timeout is true.
+			return err
+		}
+		return errors.Join(driver.ErrTransactionConflict, err)
+	}
+	return errors.Join(durable.ErrCommitOutcomeUnknown, err)
+}
+
+// replicatedUnavailable reports a failure caused by a replica group that had
+// no reachable leader or refused the request's serving fence.
+func replicatedUnavailable(err error) bool {
+	return errors.Is(err, ErrReplicatedLeader) || errors.Is(err, errReplicatedLeaderUnobserved) ||
+		errors.Is(err, raftservice.ErrServingFence) || errors.Is(err, ErrReplicatedReadBehind)
+}
 
 // PostgreSQLBackend exposes distributed reads and optional durable autocommit
 // writes, never an embedded database or a replica-local mutation path.
@@ -391,18 +438,28 @@ func (s *postgresSession) Commit(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// A block's buffered writes are sent at COMMIT, several requests for one
+	// block, so no failure proves the block applied nothing: an unavailable
+	// group here is an unknown outcome.
 	if s.backend != nil && s.backend.WriteBatch != nil {
 		_, err = s.backend.WriteBatch(authCtx, s.authority, pending)
-		return err
+		return commitWriteFailure(ctx, err)
 	}
 	if s.backend != nil && s.backend.Write != nil {
 		for _, q := range pending {
 			if _, err = s.backend.Write(authCtx, s.authority, q); err != nil {
-				return err
+				return commitWriteFailure(ctx, err)
 			}
 		}
 	}
 	return nil
+}
+
+func commitWriteFailure(ctx context.Context, err error) error {
+	if err == nil || errors.Is(err, durable.ErrCommitOutcomeUnknown) || errors.Is(err, ErrDurableSQLAborted) {
+		return err
+	}
+	return postgresWriteFailure(ctx, err, false)
 }
 func (s *postgresSession) Rollback(ctx context.Context) error {
 	if s.state == driver.SessionClosed {
@@ -1092,16 +1149,11 @@ func (p *postgresStatement) QueryInto(ctx context.Context, args []any, rows *pgw
 		SQL: p.compiled.SQL(), Params: params, ParamTypes: p.paramTypes, Class: ClassBatch,
 	}, profile, p.compiled.NumParams(), &p.execution, &s.directTarget)
 	if err != nil {
-		// A failed read exposes no rows or effects. Once the certified catalog
-		// refresh is exhausted, report a serialization failure so the caller
-		// can retry the same statement after publication catches up.
+		// A failed read exposes no rows or effects.
 		if s.directTarget.Populated {
 			_ = s.releaseMaterialized()
 		}
-		if errors.Is(err, ErrStaleGeneration) {
-			return errors.Join(driver.ErrTransactionConflict, err)
-		}
-		return err
+		return postgresReadFailure(ctx, err)
 	}
 	materialized := &s.materialized
 	installed := false

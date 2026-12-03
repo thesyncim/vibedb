@@ -59,6 +59,11 @@ type followerReadTestTransport struct {
 	staleNotClosed bool
 	// barrierDelay delays every leader barrier answer.
 	barrierDelay time.Duration
+	// queryRefusal, when set, refuses every query leg with that class.
+	queryRefusal shardservice.ReplicatedRefusalCode
+	// strongNeedsLeader makes a member that is not the current leader answer
+	// a strong query leg with NotLeader, as a deposed leader does.
+	strongNeedsLeader bool
 }
 
 func (c *followerReadTestTransport) state(member uint64, applied uint64) shardservice.ReplicatedMemberState {
@@ -131,6 +136,17 @@ func (c *followerReadTestTransport) DoReplicated(ctx context.Context, endpoint R
 		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedReadBarrierResult, HasState: true,
 			State: state, ReadApplied: c.floor}, nil
 	case shardservice.ReplicatedQueryLeader:
+		if c.strongNeedsLeader && member != c.leader {
+			state := c.state(member, 5)
+			c.mu.Unlock()
+			return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedNotLeader, HasState: true, State: state}, nil
+		}
+		if c.queryRefusal != shardservice.ReplicatedRefusalNone {
+			state := c.state(member, 5)
+			c.mu.Unlock()
+			return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedRefusal, HasState: true,
+				State: state, Refusal: c.queryRefusal}, nil
+		}
 	default:
 		c.mu.Unlock()
 		return nil, ErrReplicatedRoute
