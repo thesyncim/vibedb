@@ -228,6 +228,52 @@ func TestExecutionSessionHolderWalkKeepsHeldSessionsNamedByTheirPin(t *testing.T
 	t.Logf("events: %v", events)
 }
 
+// TestReopenRefusesAPinRecordThatNoLongerNamesItsHeldSession rewrites a
+// held session's pin record (and its active-index digest, so every count and
+// digest still agrees) to name another epoch of the session: the session is
+// held, but no pin record names it at its epoch. Open refuses the image,
+// which the unchanged image opens.
+func TestReopenRefusesAPinRecordThatNoLongerNamesItsHeldSession(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		r := newExecutionSessionReclaim(t)
+		binding, pin := r.lifecyclePin(1)
+		client := id128(0x31)
+		epoch := r.open(2_000, client)
+		r.apply(3_000, executionSessionPinCommand(r.fixture.binding, client, epoch, 2, executionpin.Command{
+			Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
+			AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
+			NextController: executionpin.ID(client), NextControllerEpoch: 1, NextLeaseExpiry: 90_000,
+		}))
+		record, found, err := r.fixture.machine.LookupExecutionPin(pin)
+		if err != nil || !found || record.HolderEpoch != epoch {
+			t.Fatalf("acquire through the session: found=%t holder epoch %d err=%v", found, record.HolderEpoch, err)
+		}
+		if corrupt {
+			record.HolderEpoch++
+			encoded, err := executionpin.AppendRecord(nil, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recordKey, activeKey := executionPinRecordStorageKey(pin), executionPinActiveStorageKey(record)
+			digest := sha256.Sum256(encoded)
+			if _, err := r.fixture.system.Collection.Put(recordKey[:], encoded); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.fixture.system.Collection.Put(activeKey[:], digest[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, err = Open(r.fixture.binding, r.fixture.bootstrap, r.fixture.system,
+			UserCollection{Name: "docs", Target: r.fixture.user}, r.fixture.log, r.fixture.machine.options)
+		if corrupt && !errors.Is(err, ErrExecutionPinStateCorrupt) {
+			t.Fatalf("a held session its pin record no longer names opened: %v", err)
+		}
+		if !corrupt && err != nil {
+			t.Fatalf("the unchanged image: %v", err)
+		}
+	}
+}
+
 // TestReopenRefusesHeldSessionsAndPinRecordsThatDisagree checks the holder
 // cross-check reopen and snapshot install run over the sessions and pin
 // records their one scan collected: a held session no pin record names, a
