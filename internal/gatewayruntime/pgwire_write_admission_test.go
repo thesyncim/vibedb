@@ -12,7 +12,9 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/shardservice"
 )
 
 // barrierDeadlineRefusal is what the durable SQL executor returns when the
@@ -31,26 +33,55 @@ func barrierDeadlineRefusal() error {
 type admissionScriptStub struct {
 	postgresWriteServiceStub
 	// directRefusal, when set, is PrepareDirectBatch's error; otherwise the
-	// statement is direct-ineligible and takes the coordinated path.
+	// statement is direct-ineligible and takes the coordinated path, unless
+	// directPlans is set.
 	directRefusal error
-	// script answers coordinated executions in order; past its end every
-	// execution applies.
+	// directPlans makes PrepareDirectBatch return a direct plan, whose
+	// executions follow script. The plans carry no route, so a retained plan
+	// never rebinds to the current one, as after a split.
+	directPlans bool
+	// script answers executions in order; past its end every execution
+	// applies.
 	script   []error
 	executed []replication.ID128
 	applied  []replication.ID128
 	prepares int
 }
 
-func (s *admissionScriptStub) PrepareDirectBatch(context.Context, serviceauthz.Authority, durableExecBatchIdentity, []gateway.Query) (*gateway.DurableSQLDirectPlan, error) {
+func (s *admissionScriptStub) PrepareDirectBatch(_ context.Context, _ serviceauthz.Authority, id durableExecBatchIdentity, _ []gateway.Query) (*gateway.DurableSQLDirectPlan, error) {
 	s.prepares++
 	if s.directRefusal != nil {
 		return nil, s.directRefusal
 	}
+	if s.directPlans {
+		return &gateway.DurableSQLDirectPlan{
+			Key:           requestledger.RequestKey{Request: requestledger.RequestID(id.RequestID), IssuerSequence: id.IssuerSequence},
+			RequestDigest: replication.Digest{7}, CatalogGeneration: 1,
+			Target: gateway.ReplicatedTransactionTarget{Batches: []replication.RelationMutationBatch{{Relation: 1,
+				Mutations: []replication.Mutation{{Kind: replication.MutationPut, Key: []byte("a"), Value: []byte(`{"id":"a"}`)}}}}},
+		}, nil
+	}
 	return nil, errors.Join(gateway.ErrDurableSQLNotAdmitted, gateway.ErrDurableSQLDirectIneligible)
 }
 
-func (s *admissionScriptStub) ExecutePreparedDirectBatch(context.Context, serviceauthz.Authority, durableExecBatchIdentity, []gateway.Query, *gateway.DurableSQLDirectPlan, bool) (durableExecBatchExecuteResult, error) {
-	return durableExecBatchExecuteResult{}, errors.New("no direct plan is ever prepared")
+func (s *admissionScriptStub) ExecutePreparedDirectBatch(_ context.Context, _ serviceauthz.Authority, id durableExecBatchIdentity, _ []gateway.Query, plan *gateway.DurableSQLDirectPlan, _ bool) (durableExecBatchExecuteResult, error) {
+	if !s.directPlans || plan == nil {
+		return durableExecBatchExecuteResult{}, errors.New("no direct plan was prepared")
+	}
+	s.executed = append(s.executed, id.RequestID)
+	s.identity = id
+	if len(s.script) != 0 {
+		err := s.script[0]
+		s.script = s.script[1:]
+		return durableExecBatchExecuteResult{}, err
+	}
+	for _, applied := range s.applied {
+		if applied == id.RequestID {
+			return durableExecBatchExecuteResult{Result: &gateway.Result{Kind: shardservice.ResponseCompletion, RowsAffected: 2}, Direct: true}, nil
+		}
+	}
+	s.applied = append(s.applied, id.RequestID)
+	return durableExecBatchExecuteResult{Result: &gateway.Result{Kind: shardservice.ResponseCompletion, RowsAffected: 2}, Direct: true}, nil
 }
 
 func (s *admissionScriptStub) ExecBatchMode(_ context.Context, _ serviceauthz.Authority, id durableExecBatchIdentity, q []gateway.Query, mode gateway.DurableSQLExecutionMode) (durableExecBatchExecuteResult, error) {
@@ -195,6 +226,89 @@ func TestPostgreSQLRefusalAfterPossibleAdmissionIsUnknownAndRetained(t *testing.
 	}
 	stub.script = nil
 	succeeds(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'b')`)
+	if len(stub.applied) != 2 || stub.applied[0] != retained || stub.applied[1] == retained {
+		t.Fatalf("applied %x, want the retained identity once and then the new statement", stub.applied)
+	}
+}
+
+// A direct recipe whose plan no longer rebinds (its group changed) is
+// re-planned under a new identity only when every execution of the old one
+// proved it admitted nothing. Here the first execution may have been
+// admitted (it returned a leader change, not ErrDurableSQLNotAdmitted), so a
+// later pre-admission refusal of the same identity ends the statement as
+// SQLSTATE 40003 with the recipe retained; a new identity could apply the
+// write a second time. The next statement settles the retained identity
+// first, exactly once.
+func TestPostgreSQLUnrebindableDirectRecipeAfterPossibleAdmissionIsNotReplanned(t *testing.T) {
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 7
+	path := filepath.Join(t.TempDir(), "writes")
+	stub := &admissionScriptStub{directPlans: true,
+		script: []error{gateway.ErrReplicatedLeader, barrierDeadlineRefusal()}}
+	writer := openAdmissionWriter(t, path, authority, stub)
+	t.Cleanup(func() { _ = writer.Close() })
+	fails, succeeds := admissionTestEndpoint(t, authority, &writer)
+	if fields := fails(admissionTestInsert); fields['C'] != "40003" {
+		t.Fatalf("possibly admitted direct statement: fields=%q, want SQLSTATE 40003", fields)
+	}
+	if len(stub.executed) != 2 || stub.executed[0] != stub.executed[1] || len(stub.applied) != 0 {
+		t.Fatalf("executed %x and applied %x, want the one identity twice and nothing applied", stub.executed, stub.applied)
+	}
+	retained := writer.record.Identity.RequestID
+	if writer.record.Query == nil || writer.record.DirectPlan == nil || retained != stub.executed[0] {
+		t.Fatalf("40003 without the statement's retained direct recipe: %+v", writer.record)
+	}
+	succeeds(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'b')`)
+	if len(stub.applied) != 2 || stub.applied[0] != retained || stub.applied[1] == retained {
+		t.Fatalf("applied %x, want the retained identity once and then the new statement", stub.applied)
+	}
+}
+
+// A recipe reopened from the journal has an unknown history: an execution
+// before the restart may have been admitted. A refusal of its re-drive is
+// therefore not proof that it never applies: the statement that found it
+// answers SQLSTATE 40003 and the outbox keeps the recipe, which a later
+// statement settles exactly once. The writer's previous-recipe gate answers
+// that statement before its own exit reads the reopened recipe's admission
+// state, so the state is asserted on the reopened writer directly too.
+func TestPostgreSQLReopenedRecipeRefusalIsUnknownAndRetained(t *testing.T) {
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 7
+	path := filepath.Join(t.TempDir(), "writes")
+	// Before the restart: the statement's execution returns without a
+	// definite outcome, and the recipe stays in the journal.
+	stub := &admissionScriptStub{script: []error{errors.New("connection lost after the proposal")}}
+	writer := openAdmissionWriter(t, path, authority, stub)
+	fails, succeeds := admissionTestEndpoint(t, authority, &writer)
+	if fields := fails(admissionTestInsert); fields['C'] != "40003" {
+		t.Fatalf("unknown outcome: fields=%q, want SQLSTATE 40003", fields)
+	}
+	retained := writer.record.Identity.RequestID
+	if writer.record.Query == nil {
+		t.Fatal("unknown outcome left no recipe")
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writer = openAdmissionWriter(t, path, authority, stub)
+	t.Cleanup(func() { _ = writer.Close() })
+	if writer.record.Identity.RequestID != retained || !writer.recipeMayBeAdmitted {
+		t.Fatalf("reopened recipe %x may-be-admitted=%v, want %x treated as possibly admitted",
+			writer.record.Identity.RequestID, writer.recipeMayBeAdmitted, retained)
+	}
+
+	// After the restart every re-drive is refused before admission.
+	for range 16 {
+		stub.script = append(stub.script, barrierDeadlineRefusal())
+	}
+	if fields := fails(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'b')`); fields['C'] != "40003" {
+		t.Fatalf("refused re-drive of a reopened recipe: fields=%q, want SQLSTATE 40003", fields)
+	}
+	if writer.record.Query == nil || writer.record.Identity.RequestID != retained || len(stub.applied) != 0 {
+		t.Fatalf("refused re-drive dropped the reopened recipe %+v or applied %x", writer.record, stub.applied)
+	}
+	stub.script = nil
+	succeeds(`INSERT INTO messages (tenant_id, id) VALUES ('t', 'c')`)
 	if len(stub.applied) != 2 || stub.applied[0] != retained || stub.applied[1] == retained {
 		t.Fatalf("applied %x, want the retained identity once and then the new statement", stub.applied)
 	}
