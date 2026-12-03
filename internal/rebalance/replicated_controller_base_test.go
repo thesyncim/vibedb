@@ -26,7 +26,17 @@ type ownedMoveWorld struct {
 	stage       int
 	certificate bool
 	journal     *crashingMoveJournal
+	// installed is false until the snapshot step bootstraps the target.
+	// checkpointInStep makes the target checkpoint the installed base away
+	// before the controller observes it again.
+	installed        bool
+	checkpointInStep bool
+	// loseSnapshotReply makes the bootstrap complete on the target while
+	// its reply to the controller is lost.
+	loseSnapshotReply bool
 }
+
+var errSnapshotReplyLost = errors.New("snapshot bootstrap reply lost after the target installed the base")
 
 const (
 	ownedStagePromote = iota
@@ -76,6 +86,12 @@ func (world *ownedMoveWorld) ObserveReplicaMove(
 		cut.DrainedCatalogGeneration = world.post.Generation()
 		cut.RetiringReplicaRetired = world.stage == ownedStageRetired
 	}
+	if !world.installed {
+		// Before its bootstrap the target has no state and serves nothing.
+		cut.TargetState, cut.TargetStatus = replicatedstate.State{}, raftMemberStatus(0, 0)
+		cut.TargetProgress, cut.ProgressFound = raftmodel.MemberProgress{}, false
+		return cut, nil
+	}
 	if world.certificate {
 		cut.SnapshotBase = &replicatedstate.SnapshotBaseCertificate{
 			Manifest: replicatedstate.SnapshotArtifactManifest{State: plan.baseState}, Digest: plan.baseDigest,
@@ -93,6 +109,20 @@ var ownedStageAction = map[int]ActionKind{
 func (world *ownedMoveWorld) ExecuteReplicaMove(
 	_ context.Context, _ OperationID, plan *Plan, execution ReplicatedMoveExecution,
 ) error {
+	if execution.Action.Kind == ActionCreateSnapshotBase {
+		if plan.SnapshotBaseBound() || world.stage != ownedStagePromote {
+			return fmt.Errorf("snapshot step at stage %d with a bound plan %t", world.stage, plan.SnapshotBaseBound())
+		}
+		// The bootstrap is idempotent: a retry of the same step finds the
+		// target installed and changes nothing.
+		if !world.installed {
+			world.installed, world.certificate = true, !world.checkpointInStep
+			if world.loseSnapshotReply {
+				return errSnapshotReplyLost
+			}
+		}
+		return nil
+	}
 	if !plan.SnapshotBaseBound() || execution.SnapshotBaseDigest != world.plan.baseDigest {
 		return fmt.Errorf("executed %s without the move's snapshot base", execution.Action.Kind)
 	}
@@ -140,6 +170,7 @@ type crashingMoveJournal struct {
 	writes  int
 	crashAt int
 	onCrash func()
+	onWrite func(int)
 }
 
 var errControllerCrash = errors.New("controller crashed after a durable journal write")
@@ -147,10 +178,18 @@ var errControllerCrash = errors.New("controller crashed after a durable journal 
 func (journal *crashingMoveJournal) PublishOperation(
 	ctx context.Context, expected uint64, record gateway.ReplicatedOperationRecord,
 ) error {
+	if ActionKind(record.Cursor[0]) == ActionCreateSnapshotBase && record.Cursor[3] == replicaMoveCursorApplied &&
+		len(record.MoveBase) == 0 {
+		// Once acknowledged, nothing but this record would hold the base.
+		return fmt.Errorf("snapshot step acknowledged without its base at revision %d", record.Revision)
+	}
 	if err := journal.memoryMoveJournal.PublishOperation(ctx, expected, record); err != nil {
 		return err
 	}
 	journal.writes++
+	if journal.onWrite != nil {
+		journal.onWrite(journal.writes)
+	}
 	if journal.writes == journal.crashAt {
 		journal.onCrash()
 		return errControllerCrash
@@ -206,7 +245,7 @@ func newOwnedMoveWorld(t testing.TB) (*ownedMoveWorld, gateway.ReplicatedOperati
 	}
 	world := &ownedMoveWorld{t: t, plan: plan, source: source, pre: pre, post: post,
 		preReceipt:  receipt(gateway.TransitionPhasePreRemove, source, pre),
-		postReceipt: receipt(gateway.TransitionPhasePostRemove, pre, post), certificate: true}
+		postReceipt: receipt(gateway.TransitionPhasePostRemove, pre, post), certificate: true, installed: true}
 	// The controller has just bootstrapped the target: the journal holds the
 	// applied snapshot step, whose witness predates the bound base.
 	learner := ReplicatedMoveCut{Observation: Observation{
@@ -250,4 +289,88 @@ func TestReplicatedMoveRecoversAfterTargetReplacesSnapshotBase(t *testing.T) {
 	for crashAt := 1; crashAt <= writes; crashAt++ {
 		t.Run(fmt.Sprintf("crash-after-write-%d", crashAt), func(t *testing.T) { run(t, crashAt) })
 	}
+}
+
+// newSnapshotStepMoveWorld starts the owned move one step earlier than
+// newOwnedMoveWorld: the target is a learner, the snapshot step is planned,
+// and nothing has bootstrapped the target yet.
+func newSnapshotStepMoveWorld(t testing.TB) (*ownedMoveWorld, gateway.ReplicatedOperationRecord) {
+	t.Helper()
+	world, _ := newOwnedMoveWorld(t)
+	world.installed, world.certificate = false, false
+	initial, _ := ownedControllerTestPlan(t)
+	intent := mustOwnedControllerIntent(t, initial)
+	cut, err := world.ObserveReplicaMove(t.Context(), initial.OperationID(), gateway.ReplicatedOperationRecord{}, initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	action, err := Reconcile(initial, cut.Observation)
+	if err != nil || action.Kind != ActionCreateSnapshotBase {
+		t.Fatalf("snapshot-step fixture derives %+v: %v", action, err)
+	}
+	return world, newReplicaMoveRecord(initial.OperationID(), world.source.Generation(), intent, initial, cut, action)
+}
+
+// TestReplicatedMoveRecordsBaseWithSnapshotStep runs an owned move from its
+// snapshot step to completion. The target checkpoints, replacing the
+// certificate it serves, after any journal write; the controller crashes after
+// any journal write. The journal refuses every revision that acknowledges the
+// snapshot step without the base, so the base is durable in the move record
+// no later than the step that creates it completes. A target that replaces
+// the base inside the step itself, before the controller observes it, leaves
+// the step unacknowledged with ErrReplicaMoveBaseUnavailable: no replica
+// serves the base and no durable record holds it.
+func TestReplicatedMoveRecordsBaseWithSnapshotStep(t *testing.T) {
+	run := func(t *testing.T, checkpointAfter, crashAt int, loseReply bool) (writes int) {
+		world, record := newSnapshotStepMoveWorld(t)
+		world.loseSnapshotReply = loseReply
+		journal := &crashingMoveJournal{memoryMoveJournal: memoryMoveJournal{record: record, present: true}, crashAt: crashAt}
+		journal.onCrash = func() {}
+		journal.onWrite = func(write int) {
+			if write == checkpointAfter && world.installed {
+				world.certificate = false
+			}
+		}
+		operation := world.plan.OperationID()
+		for pass := 0; journal.present; pass++ {
+			if pass == 64 {
+				t.Fatalf("move did not complete: stage=%d record=%+v", world.stage, journal.record)
+			}
+			_, err := ExecuteReplicatedMoveStep(t.Context(), operation, nil, journal, world, world)
+			if err != nil && !errors.Is(err, errControllerCrash) && !errors.Is(err, errSnapshotReplyLost) {
+				t.Fatalf("checkpoint after write %d, crash after write %d: pass %d at stage %d: %v",
+					checkpointAfter, crashAt, pass, world.stage, err)
+			}
+		}
+		if world.stage != ownedStageRetired {
+			t.Fatalf("journal deleted at stage %d", world.stage)
+		}
+		return journal.writes
+	}
+	for _, loseReply := range []bool{false, true} {
+		writes := run(t, 0, 0, loseReply)
+		for checkpointAfter := 0; checkpointAfter <= writes; checkpointAfter++ {
+			for crashAt := 0; crashAt <= writes; crashAt++ {
+				t.Run(fmt.Sprintf("lost-reply-%t/checkpoint-after-write-%d/crash-after-write-%d", loseReply, checkpointAfter, crashAt), func(t *testing.T) {
+					run(t, checkpointAfter, crashAt, loseReply)
+				})
+			}
+		}
+	}
+
+	t.Run("checkpoint-inside-snapshot-step", func(t *testing.T) {
+		world, record := newSnapshotStepMoveWorld(t)
+		world.checkpointInStep = true
+		journal := &crashingMoveJournal{memoryMoveJournal: memoryMoveJournal{record: record, present: true}}
+		for pass := 0; pass < 4; pass++ {
+			action, err := ExecuteReplicatedMoveStep(t.Context(), world.plan.OperationID(), nil, journal, world, world)
+			if !errors.Is(err, ErrReplicaMoveBaseUnavailable) || !errors.Is(err, ErrReplicaMoveBaseReplaced) ||
+				action.Kind != ActionCreateSnapshotBase {
+				t.Fatalf("pass %d: action=%+v err=%v, want ErrReplicaMoveBaseReplaced", pass, action, err)
+			}
+			if journal.record.Cursor[3] != replicaMoveCursorExecuting || len(journal.record.MoveBase) != 0 {
+				t.Fatalf("pass %d: unbound snapshot step left cursor %v base %d bytes", pass, journal.record.Cursor, len(journal.record.MoveBase))
+			}
+		}
+	})
 }

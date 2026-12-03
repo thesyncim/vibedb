@@ -187,6 +187,7 @@ func TestControllerDiscoversOnlyMovesAndResumesFromJournal(t *testing.T) {
 			{1}: {ID: [32]byte{1}, Kind: gateway.ReplicatedOperationSplit},
 		},
 	}
+	fixture.bootstrapHook = func() { installTestSnapshotBase(t, &observer.cut, plan, fixture.cut.Catalog) }
 	controller, err := NewController(journal, journal, observer, executor)
 	if err != nil {
 		t.Fatal(err)

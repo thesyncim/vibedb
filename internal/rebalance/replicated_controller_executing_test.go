@@ -335,7 +335,7 @@ func TestReplicatedMoveExecutingLearnerEffectAdvancesToSnapshot(t *testing.T) {
 	}}}
 	journal := &memoryMoveJournal{}
 	firstFailure := errors.New("learner effect was delayed")
-	executor := &moveActionExecutor{journal: journal, fail: firstFailure}
+	executor := &moveActionExecutor{journal: journal, fail: firstFailure, target: observer}
 	action, err := ExecuteReplicatedMoveStep(
 		context.Background(), plan.OperationID(), plan, journal, observer, executor,
 	)
@@ -348,6 +348,9 @@ func TestReplicatedMoveExecutingLearnerEffectAdvancesToSnapshot(t *testing.T) {
 		Applied: 6, ReplicaSetVersion: 6, ConfState: plan.learnerConf,
 	}
 	observer.cut.LeaderStatus = leaderStatus(1, 6)
+	// The snapshot step's witness is frozen at the cut it was dispatched
+	// from, before the target installs the base.
+	dispatched := observer.cut
 	executor.fail = nil
 	action, err = ExecuteReplicatedMoveStep(
 		context.Background(), plan.OperationID(), nil, journal, observer, executor,
@@ -362,7 +365,7 @@ func TestReplicatedMoveExecutingLearnerEffectAdvancesToSnapshot(t *testing.T) {
 			executor.executions, journal.record)
 	}
 	expectedCursor, expectedProof := replicaMoveActionWitness(
-		plan.OperationID(), journal.record.IntentDigest, plan, observer.cut, action, replicaMoveCursorApplied,
+		plan.OperationID(), journal.record.IntentDigest, plan, dispatched, action, replicaMoveCursorApplied,
 	)
 	if journal.record.Cursor != expectedCursor || journal.record.Proof != expectedProof {
 		t.Fatalf("successor settlement rebound its execution witness: got cursor=%v proof=%x want cursor=%v proof=%x",
@@ -381,7 +384,7 @@ func TestReplicatedMoveExecutingLearnerSurvivesLeaderlessCut(t *testing.T) {
 	}}}
 	journal := &memoryMoveJournal{}
 	firstFailure := errors.New("learner result became uncertain")
-	executor := &moveActionExecutor{journal: journal, fail: firstFailure}
+	executor := &moveActionExecutor{journal: journal, fail: firstFailure, target: observer}
 	if action, err := ExecuteReplicatedMoveStep(
 		context.Background(), plan.OperationID(), plan, journal, observer, executor,
 	); !errors.Is(err, firstFailure) || action.Kind != ActionAddLearner {
@@ -527,7 +530,7 @@ func TestReplicatedMoveSuccessorPublicationFailureRetainsPlannedRecord(t *testin
 		memoryMoveJournal: baseJournal, rejectKind: ActionCreateSnapshotBase,
 		rejectNext: true, rejectErr: publicationFailure,
 	}
-	executor := &moveActionExecutor{journal: baseJournal}
+	executor := &moveActionExecutor{journal: baseJournal, target: observer}
 	if action, err := ExecuteReplicatedMoveStep(
 		context.Background(), plan.OperationID(), plan, journal, observer, executor,
 	); err != nil || action.Kind != ActionAddLearner {

@@ -195,6 +195,9 @@ type moveActionExecutor struct {
 	fail       error
 	unknown    bool
 	bound      bool
+	// target, when set, is the observer whose target installs the snapshot
+	// base a completed snapshot step creates, as a real target does.
+	target *fixedMoveObserver
 }
 
 func (executor *moveActionExecutor) ExecuteReplicaMove(
@@ -213,7 +216,29 @@ func (executor *moveActionExecutor) ExecuteReplicaMove(
 		executor.fail = nil
 		return err
 	}
+	if action.Kind == ActionCreateSnapshotBase && executor.target != nil {
+		installMoveTestBase(&executor.target.cut, plan)
+	}
 	return nil
+}
+
+// installMoveTestBase makes cut serve what a target serves right after its
+// snapshot bootstrap: its installed state and the certificate of that base,
+// a learner state at the learner publication it was exported from.
+func installMoveTestBase(cut *ReplicatedMoveCut, plan *Plan) {
+	bound := bindMoveTestPlan(plan)
+	state := bound.baseState
+	if cut.Publication.Applied == cut.Publication.ReplicaSetVersion {
+		// The export's read fence commits one entry after AddLearner.
+		cut.Publication.Applied++
+		cut.LeaderStatus.Applied, cut.LeaderStatus.Commit = cut.Publication.Applied, cut.Publication.Applied
+	}
+	state.Applied, state.ReplicaSetVersion = cut.Publication.Applied, cut.Publication.ReplicaSetVersion
+	cut.SnapshotBase = &replicatedstate.SnapshotBaseCertificate{
+		Manifest: replicatedstate.SnapshotArtifactManifest{State: state}, Digest: bound.baseDigest,
+	}
+	cut.TargetState = state
+	cut.TargetState.SnapshotBaseDigest = bound.baseDigest
 }
 
 func TestReplicatedMoveControllerSettlesEveryCrashBoundary(t *testing.T) {
@@ -228,7 +253,7 @@ func TestReplicatedMoveControllerSettlesEveryCrashBoundary(t *testing.T) {
 	journal := &memoryMoveJournal{unknownNext: true}
 	observer := &fixedMoveObserver{cut: cut}
 	executeErr := errors.New("crash after durable action outcome became unknown")
-	executor := &moveActionExecutor{journal: journal, fail: executeErr}
+	executor := &moveActionExecutor{journal: journal, fail: executeErr, target: observer}
 	action, err := ExecuteReplicatedMoveStep(
 		context.Background(), plan.OperationID(), plan, journal, observer, executor,
 	)
@@ -283,7 +308,7 @@ func TestReplicatedMoveSnapshotRetryRetainsExactExecution(t *testing.T) {
 		LeaderStatus: leaderStatus(1, 5),
 	}}}
 	journal := &memoryMoveJournal{}
-	executor := &moveActionExecutor{journal: journal}
+	executor := &moveActionExecutor{journal: journal, target: observer}
 	if _, err := ExecuteReplicatedMoveStep(t.Context(), plan.OperationID(), plan, journal, observer, executor); err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +588,7 @@ func TestReplicatedMoveResumesAdmittedLearnerAfterPartition(t *testing.T) {
 		journal := &memoryMoveJournal{record: record, present: true}
 		observer.cut.Publication = raftmodel.Publication{Applied: 7, ReplicaSetVersion: 6, ConfState: plan.learnerConf}
 		observer.cut.LeaderStatus = leaderStatus(1, 7)
-		executor := &moveActionExecutor{journal: journal}
+		executor := &moveActionExecutor{journal: journal, target: observer}
 		action, err := ExecuteReplicatedMoveStep(t.Context(), plan.OperationID(), nil, journal, observer, executor)
 		if badProof {
 			if err == nil || len(executor.calls) != 0 || journal.record.Revision != record.Revision {

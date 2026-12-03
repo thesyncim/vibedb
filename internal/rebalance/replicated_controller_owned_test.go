@@ -63,7 +63,7 @@ func TestReplicatedMoveOwnedExecutingSnapshotSurvivesUnrelatedHeadAdvance(t *tes
 	observer.cut.LeaderStatus.Commit = observer.cut.Publication.Applied
 	journal := &memoryMoveJournal{}
 	uncertain := errors.New("snapshot reply lost")
-	executor := &moveActionExecutor{journal: journal, fail: uncertain}
+	executor := &moveActionExecutor{journal: journal, fail: uncertain, target: observer}
 	action, err := ExecuteReplicatedMoveStep(t.Context(), plan.OperationID(), plan, journal, observer, executor)
 	if !errors.Is(err, uncertain) || action.Kind != ActionCreateSnapshotBase || len(executor.executions) != 1 {
 		t.Fatalf("start snapshot: action=%+v calls=%d err=%v", action, len(executor.executions), err)
