@@ -500,12 +500,15 @@ func TestRF3CatalogGenesisRetryableTransientOutcomes(t *testing.T) {
 		// submission, so the session reports it was not admitted.
 		fmt.Errorf("rf3 catalog genesis session retire: local owner: %w: %w",
 			raftmodel.ErrNotLeader, errors.New("replicated command was not admitted by this invocation")),
+		// The attempt's own probed fence moved before its read was admitted.
+		fmt.Errorf("existing catalog read: %w", raftservice.ErrServingFence),
+		raftservice.ErrServingAuthorization,
 	} {
 		if !rf3CatalogGenesisRetryable(err) {
 			t.Fatalf("transient error %v was not retryable", err)
 		}
 	}
-	for _, err := range []error{errRF3CatalogGenesis, context.Canceled, raftservice.ErrServingFence} {
+	for _, err := range []error{errRF3CatalogGenesis, context.Canceled, multiraft.ErrGroupNotFound} {
 		if rf3CatalogGenesisRetryable(err) {
 			t.Fatalf("terminal error %v became retryable", err)
 		}
