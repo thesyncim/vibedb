@@ -27,21 +27,26 @@ var (
 )
 
 const (
-	// An operation row carries two opaque byte fields, its immutable plan
-	// intent and the current remote-execution wave, both base64 in the
-	// canonical payload. The document bound is derived from their bounds, so
-	// a record whose intent and wave are each admissible always fits; a
-	// bound chosen beside them would strand an admitted operation at the
-	// first wave that, with its intent, exceeds it.
+	// An operation row carries its immutable plan intent and at most one
+	// kind-specific opaque field: a split's current remote-execution wave or
+	// a move's bound snapshot base, each base64 in the canonical payload. The
+	// document bound is derived from the intent and the wider of the two, so
+	// a record whose fields are each admissible always fits; a bound chosen
+	// beside them would strand an admitted operation at the first wave that,
+	// with its intent, exceeds it.
 	maxReplicatedOperationIntentBytes = 40 << 10
 	// MaxReplicatedOperationExecutionBytes bounds one remote-execution wave.
 	MaxReplicatedOperationExecutionBytes = 64 << 10
+	// MaxReplicatedOperationMoveBaseBytes bounds a move's snapshot-base
+	// evidence: one certificate digest and the replicated state it certifies.
+	// It is below the execution bound, so it adds nothing to the row bound.
+	MaxReplicatedOperationMoveBaseBytes = 4 << 10
 	// replicatedOperationScalarBytes covers the envelope, identifier, member
 	// names, the proof and intent digest, and every scalar at its widest.
 	replicatedOperationScalarBytes = 1 << 10
 	MaxReplicatedOperationBytes    = replicatedOperationScalarBytes +
 		(maxReplicatedOperationIntentBytes+2)/3*4 +
-		(MaxReplicatedOperationExecutionBytes+2)/3*4
+		(max(MaxReplicatedOperationExecutionBytes, MaxReplicatedOperationMoveBaseBytes)+2)/3*4
 	maxReplicatedOperations              = 64
 	maxReplicatedOperationDirectoryBytes = 16 << 10
 	maxReplicatedCatalogHeadWitnessBytes = 512
@@ -1038,6 +1043,12 @@ type ReplicatedOperationRecord struct {
 	Execution         []byte `json:"execution,omitempty"`
 	ExecutionRevision uint64 `json:"execution_revision,omitempty"`
 	ExecutionSettled  bool   `json:"execution_settled,omitempty"`
+	// MoveBase is a replica move's bound snapshot base: the certificate
+	// digest and the learner state it certifies. The move writes it once,
+	// with the first witness that commits to that digest, and never changes
+	// it, so recovery does not depend on a replica still retaining the
+	// certificate after a later checkpoint replaces its WAL base.
+	MoveBase []byte `json:"move_base,omitempty"`
 }
 
 func validReplicatedOperation(record ReplicatedOperationRecord) bool {
@@ -1047,7 +1058,9 @@ func validReplicatedOperation(record ReplicatedOperationRecord) bool {
 		record.Revision != 0 && record.CatalogGeneration != 0 && record.Proof != ([32]byte{}) &&
 		record.IntentDigest != ([32]byte{}) && len(record.Intent) != 0 &&
 		len(record.Intent) <= maxReplicatedOperationIntentBytes &&
-		sha256.Sum256(record.Intent) == record.IntentDigest && validReplicatedOperationExecution(record)
+		sha256.Sum256(record.Intent) == record.IntentDigest && validReplicatedOperationExecution(record) &&
+		(len(record.MoveBase) == 0 || record.Kind == ReplicatedOperationMove &&
+			len(record.MoveBase) <= MaxReplicatedOperationMoveBaseBytes)
 }
 
 func validReplicatedOperationExecution(record ReplicatedOperationRecord) bool {
@@ -1071,7 +1084,8 @@ func (record ReplicatedOperationRecord) Equal(other ReplicatedOperationRecord) b
 		record.CatalogGeneration == other.CatalogGeneration && record.Cursor == other.Cursor &&
 		record.Proof == other.Proof && record.IntentDigest == other.IntentDigest &&
 		bytes.Equal(record.Intent, other.Intent) && bytes.Equal(record.Execution, other.Execution) &&
-		record.ExecutionRevision == other.ExecutionRevision && record.ExecutionSettled == other.ExecutionSettled
+		record.ExecutionRevision == other.ExecutionRevision && record.ExecutionSettled == other.ExecutionSettled &&
+		bytes.Equal(record.MoveBase, other.MoveBase)
 }
 
 // ReplicatedOperationDigest binds the exact canonical durable operation
@@ -1102,6 +1116,7 @@ type replicatedOperationPayload struct {
 	Execution         []byte                   `json:"execution,omitempty"`
 	ExecutionRevision uint64                   `json:"execution_revision,omitempty"`
 	ExecutionSettled  bool                     `json:"execution_settled,omitempty"`
+	MoveBase          []byte                   `json:"move_base,omitempty"`
 }
 
 func appendReplicatedOperation(dst []byte, record ReplicatedOperationRecord) ([]byte, error) {
@@ -1117,6 +1132,7 @@ func appendReplicatedOperation(dst []byte, record ReplicatedOperationRecord) ([]
 		CatalogGeneration: record.CatalogGeneration, Cursor: record.Cursor,
 		Proof: record.Proof[:], IntentDigest: record.IntentDigest[:], Intent: record.Intent,
 		Execution: record.Execution, ExecutionRevision: record.ExecutionRevision, ExecutionSettled: record.ExecutionSettled,
+		MoveBase: record.MoveBase,
 	}
 	raw, err := vibejson.Marshal(&payload)
 	if err != nil {
@@ -1145,6 +1161,7 @@ func openReplicatedOperation(raw []byte) (ReplicatedOperationRecord, error) {
 		CatalogGeneration: payload.CatalogGeneration, Cursor: payload.Cursor,
 		Intent: payload.Intent, Execution: payload.Execution,
 		ExecutionRevision: payload.ExecutionRevision, ExecutionSettled: payload.ExecutionSettled,
+		MoveBase: payload.MoveBase,
 	}
 	copy(record.Proof[:], payload.Proof)
 	copy(record.IntentDigest[:], payload.IntentDigest)
@@ -1495,8 +1512,13 @@ const (
 // ValidReplicatedOperationSuccessor is the catalog's successor rule for one
 // operation row. An outcome-unknown wave can only be settled, never replaced.
 // A split cursor that names an action keeps a non-decreasing phase and a
-// write-once evidence owner, and never returns to preparation.
+// write-once evidence owner, and never returns to preparation. A move's
+// snapshot base is written once and then kept.
 func ValidReplicatedOperationSuccessor(prior, next ReplicatedOperationRecord) bool {
+	if len(prior.MoveBase) != 0 && !bytes.Equal(prior.MoveBase, next.MoveBase) {
+		// A move's bound snapshot base is written once and never replaced.
+		return false
+	}
 	if prior.Kind == ReplicatedOperationSplit && !validSplitCursorSuccessor(prior.Cursor, next.Cursor) {
 		return false
 	}
