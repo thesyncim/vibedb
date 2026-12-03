@@ -87,4 +87,4 @@ allocation are unchanged.
    removed with test 1.
 4. The two passing RF3 tests were not yet run against the old code to show
    they fail there.
-5. The Linux lab runs, full verify and generators are not done.
+5. Lab: hot-shard 9/9 passed at 299076fbc with no payload mismatch and no controller stall, but the baseline at cf03693d5 also passed 4/4 here, so this is weak evidence. The custom-table and multi-relation lab tests, the full verify suite and the generators are not run.
