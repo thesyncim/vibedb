@@ -296,7 +296,7 @@ func (reader *ReplicatedDataReader) Read(
 	for provesCatalogBehind(err) {
 		// The replica applied a route this catalog does not publish yet; the
 		// read executed nowhere. Wait for the covering publication, re-resolve.
-		if _, waitErr := awaitReplicatedRouteConvergence(ctx, reader.catalog, reader.refresh, err); waitErr != nil {
+		if _, waitErr := reader.awaitRouteConvergence(ctx, err); waitErr != nil {
 			return ReplicatedTableReadResult{}, waitErr
 		}
 		result, generation, err = reader.readPinned(ctx, request, minimumApplied, linearizable)
@@ -342,7 +342,7 @@ func (reader *ReplicatedDataReader) ReadBatch(
 	for provesCatalogBehind(err) {
 		// The replica applied a route this catalog does not publish yet; the
 		// read executed nowhere. Wait for the covering publication, re-resolve.
-		if _, waitErr := awaitReplicatedRouteConvergence(ctx, reader.catalog, reader.refresh, err); waitErr != nil {
+		if _, waitErr := reader.awaitRouteConvergence(ctx, err); waitErr != nil {
 			return ReplicatedTableBatchReadResult{}, waitErr
 		}
 		result, generation, err = reader.readBatchPinned(ctx, request)

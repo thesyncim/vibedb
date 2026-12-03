@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -202,4 +203,18 @@ func awaitReplicatedRouteConvergence(
 		case <-published:
 		}
 	}
+}
+
+// awaitRouteConvergence is the native reader's use of the barrier. A read
+// whose context carries no deadline of its own is bounded by the executor's
+// configured attempt budget, the same bound leader discovery uses while it
+// waits for an election.
+func (reader *ReplicatedDataReader) awaitRouteConvergence(ctx context.Context, err error) (bool, error) {
+	if _, bounded := ctx.Deadline(); !bounded && reader.executor != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx,
+			time.Duration(reader.executor.maxAttempts)*reader.executor.attemptTimeout)
+		defer cancel()
+	}
+	return awaitReplicatedRouteConvergence(ctx, reader.catalog, reader.refresh, err)
 }

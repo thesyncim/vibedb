@@ -63,7 +63,7 @@ func (reader *ReplicatedDataReader) ReadSQLBatch(
 	for provesCatalogBehind(err) {
 		// The replica applied a route this catalog does not publish yet; the
 		// read executed nowhere. Wait for the covering publication, re-resolve.
-		if _, waitErr := awaitReplicatedRouteConvergence(ctx, reader.catalog, reader.refresh, err); waitErr != nil {
+		if _, waitErr := reader.awaitRouteConvergence(ctx, err); waitErr != nil {
 			return ReplicatedTableScatterReadResult{}, waitErr
 		}
 		result, generation, err = reader.readSQLBatchPinned(ctx, request)
