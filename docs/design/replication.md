@@ -49,6 +49,20 @@ durability.
   is admitted like any other. A wave the log rejects for a bound names the
   bound, the store operation, the log's reservations, and each batch's range
   against the group's durable cuts.
+  A periodic application checkpoint ends in one of three ways besides
+  publication. Capacity backpressure on its log reference defers it: node
+  maintenance is woken, and the same capture is resubmitted one checkpoint
+  interval later, adopting the checkpoint object already written. A store refusal because the group moved past the capture (a
+  retired or replaced log key, a newer base, or an applied ConfState that
+  removed the local member) declines it with `ErrGroupSuperseded`. A replica
+  that applied its own removal skips the capture; it keeps its base until its
+  owner retires it. Only an invalid transition (above the durable commit, a
+  term the log contradicts, an unregistered log key), corruption, or an
+  unknown persistence outcome fails the runtime. Each refusal names the
+  operation, the log key, and the state that refused it, as do commit-hint,
+  group incarnation, and retirement refusals; an incarnation wave that meets
+  capacity backpressure reports it as `ErrDurabilityBackpressure`, not as an
+  invalid transition.
 - **Per-group WAL:** Preallocated, AES-256-GCM encrypted, digest-chained WAL
   with alternating current slots (`fdatasync` / `F_BARRIERFSYNC` + final
   `File.Sync`). Torn slots quarantine the root rather than guessing. Replaced
