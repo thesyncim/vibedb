@@ -208,9 +208,11 @@ its applied command. When that command covers the catalog's (no generation
 lower, at least one higher), the gateway's catalog is behind: reads, direct
 write preparation and durable SQL planning wait for the publication whose
 route for that shard covers it, then resolve the route again. The wait
-consumes the catalog holder's publications and one authority refresh; a
-publication that leaves the shard's route unchanged wakes it without any
-round trip. A replica whose command is behind the catalog's proves nothing
+consumes the catalog holder's publications and its own authority refreshes,
+repeated on a backoff from 25 ms to 250 ms (the coalesced refresh every
+caller shares), so it ends soon after the authority publishes even when no
+controller tick feeds the holder; a publication that leaves the shard's
+route unchanged wakes it without any data-group round trip. A replica whose command is behind the catalog's proves nothing
 about publication, and discovery moves on to a member that serves the
 published command.
 

@@ -162,9 +162,10 @@ var ErrReplicatedRouteNotConverged error = &durableSQLStateError{
 // Otherwise it returns once the published catalog covers every refused route,
 // so the caller re-plans the request against it. The wait is driven by catalog
 // publications into holder (by this gateway's controllers and DDL, and by its
-// authority refreshes): it asks refresh once for a newer generation, then
-// sleeps on publication and re-checks only the refused routes, sending nothing
-// to any data group meanwhile. Each satisfied wait needs a publication whose
+// authority refreshes): it asks refresh for a newer generation, then sleeps
+// until a publication or its next refresh (on a backoff from 25 ms to 250 ms)
+// and re-checks only the refused routes, sending nothing to any data group
+// meanwhile. Each satisfied wait needs a publication whose
 // route for the refused shard covers the replica's applied command, so a
 // caller that re-plans after it makes progress through strictly newer
 // catalogs. Only ctx bounds the wait; at its deadline the result is the
@@ -185,8 +186,17 @@ func awaitReplicatedRouteConvergence(
 		}
 		return true
 	}
-	refreshed := false
-	var refreshErr error
+	var (
+		refreshErr error
+		retry      *time.Timer
+		delay      time.Duration
+	)
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
+	refreshDue := true
 	for {
 		published := holder.publication()
 		current := holder.Current()
@@ -196,24 +206,46 @@ func awaitReplicatedRouteConvergence(
 		if cause := context.Cause(ctx); cause != nil {
 			return true, errors.Join(ErrReplicatedRouteNotConverged, err, refreshErr, cause)
 		}
-		if !refreshed && refresh != nil && current != nil {
-			// One authority read picks up a generation already published
-			// elsewhere. A refresh that finds nothing newer, or fails, leaves
-			// the publication pending; the wait below observes it, and a
-			// failure is reported only if the deadline arrives first.
-			refreshed = true
-			if err := holder.refreshAfter(ctx, current.Generation(), refresh); err != nil &&
-				!errors.Is(err, ErrStaleGeneration) {
-				refreshErr = err
+		if refreshDue && refresh != nil && current != nil {
+			// An authority read picks up a generation already published
+			// elsewhere; the holder coalesces it with every other refresh in
+			// flight. Nothing else may feed this holder for as long as its
+			// control loop's interval, so the waiter keeps asking on a bounded
+			// backoff while it also wakes on every publication. A refresh that
+			// finds nothing newer, or fails, leaves the publication pending, and
+			// a failure is reported only if the deadline arrives first.
+			refreshDue = false
+			refreshErr = holder.refreshAfter(ctx, current.Generation(), refresh)
+			if errors.Is(refreshErr, ErrStaleGeneration) {
+				refreshErr = nil
+			}
+			delay = min(max(2*delay, routeConvergenceFirstRefresh), routeConvergenceMaxRefresh)
+			if retry == nil {
+				retry = time.NewTimer(delay)
+			} else {
+				retry.Reset(delay)
 			}
 			continue
+		}
+		var retryDue <-chan time.Time
+		if retry != nil {
+			retryDue = retry.C
 		}
 		select {
 		case <-ctx.Done():
 		case <-published:
+		case <-retryDue:
+			refreshDue = true
 		}
 	}
 }
+
+// The convergence waiter's authority refresh backoff: liveness only, since
+// the wait ends on catalogCoversObservation and nothing else.
+const (
+	routeConvergenceFirstRefresh = 25 * time.Millisecond
+	routeConvergenceMaxRefresh   = 250 * time.Millisecond
+)
 
 // awaitRouteConvergence is the native reader's use of the barrier. A read
 // whose context carries no deadline of its own is bounded by the executor's

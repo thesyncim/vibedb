@@ -73,8 +73,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   replica that applied the step answers with its applied command, which
   covers the command in the gateway's catalog. The gateway then waits for
   the catalog publication whose route for
-  that shard covers the replica's command (one authority refresh, then the
-  catalog holder's publications, sending nothing to any data group), and
+  that shard covers the replica's command (waking on the catalog holder's
+  publications and asking the catalog authority again on a backoff from
+  25 ms to 250 ms, since nothing else may feed the holder for a whole
+  controller interval; it sends nothing to any data group,
+  `TestRouteConvergenceWaiterKeepsAskingTheAuthority`), and
   plans the statement again under the same identity. A refusal from a
   replica behind the catalog is not a reason to wait; leader discovery
   moves on to a member that serves the catalog's command. If the gateway's request
