@@ -144,7 +144,7 @@ func applySessionFenceDelta(state *State, d sessionFenceDelta) error {
 }
 
 func accountSessionFencePlan(state State, snapshot pointSnapshot, plan commandPlan) (commandPlan, error) {
-	if !plan.writeSlot && !plan.deleteSession {
+	if !plan.writeSlot && !plan.deleteSession && plan.reclaimVictimCount == 0 {
 		return plan, nil
 	}
 	if plan.writeSlot && plan.resultCode == ResultStaleFence {
@@ -153,84 +153,125 @@ func accountSessionFencePlan(state State, snapshot pointSnapshot, plan commandPl
 	if state.HistoricalFenceSlots == 0 && state.UnfencedSessionSlots == 0 {
 		return plan, nil
 	}
-	if plan.writeSlot && plan.newPhysicalSlot {
-		return plan, nil
+	// Only a release or a reclaim can drain several historical fences. Each
+	// ring already has a configured physical bound; the account coalesces each
+	// old-fence update once across every slot the entry removes or replaces.
+	var account sessionFenceAccount
+	switch {
+	case plan.deleteSession:
+		if err := account.removeSession(state, snapshot, sessionReclaimVictim{
+			digest: plan.sessionDigest, slots: plan.deleteSlots,
+		}); err != nil {
+			return commandPlan{}, err
+		}
+	case plan.writeSlot && !plan.newPhysicalSlot:
+		if err := account.removeSlot(state, snapshot, plan.slotKey[:]); err != nil {
+			return commandPlan{}, err
+		}
 	}
-	// Only a release can drain several historical fences. Its ring already has
-	// a configured physical bound; the map coalesces each old-fence update once.
-	var removals map[[18]byte]uint64
-	remove := func(slot SessionSlotView) error {
-		if slot.ResultCode == ResultStaleFence {
-			plan.fenceDelta.unfencedRemoved++
-			return nil
+	for index := 0; index < plan.reclaimVictimCount; index++ {
+		if err := account.removeSession(state, snapshot, plan.reclaimVictims[index]); err != nil {
+			return commandPlan{}, err
 		}
-		if slot.RoutingVersion == state.Binding.RoutingVersion && slot.RouteGeneration == state.Binding.RouteGeneration {
-			return nil
-		}
-		if removals == nil {
-			removals = make(map[[18]byte]uint64)
-		}
-		key := sessionFenceKey(slot.RoutingVersion, slot.RouteGeneration)
-		removals[key]++
-		plan.fenceDelta.historicalSlotsRemoved++
-		return nil
 	}
-	read := func(key []byte) error {
-		var buffer [MaxSessionSlotRecordBytes]byte
-		raw, found, err := snapshot.appendRaw(buffer[:0], key)
-		if err != nil || !found {
-			return ErrSessionCorrupt
-		}
-		slot, err := OpenSessionSlot(raw)
+	var err error
+	plan.systemRows, err = account.appendRows(state, snapshot, plan.systemRows)
+	if err != nil {
+		return commandPlan{}, err
+	}
+	plan.fenceDelta.historicalSlotsRemoved += account.delta.historicalSlotsRemoved
+	plan.fenceDelta.historicalRowsRemoved += account.delta.historicalRowsRemoved
+	plan.fenceDelta.unfencedRemoved += account.delta.unfencedRemoved
+	return plan, nil
+}
+
+// sessionFenceAccount accumulates the fence references of every stored slot
+// one entry removes or replaces, so each historical fence row is rewritten
+// once however many sessions the entry touches.
+type sessionFenceAccount struct {
+	removals map[[18]byte]uint64
+	delta    sessionFenceDelta
+}
+
+func (a *sessionFenceAccount) removeSession(state State, snapshot pointSnapshot, victim sessionReclaimVictim) error {
+	for slot := uint16(0); slot < victim.slots; slot++ {
+		key, err := SessionSlotStorageKey(victim.digest, slot)
 		if err != nil {
 			return err
 		}
-		want, err := SessionSlotStorageKey(slot.SessionDigest, slot.Slot)
-		if err != nil || !bytes.Equal(key, want[:]) {
-			return ErrSessionCorrupt
-		}
-		if err := validateStoredSessionSlot(state, slot, sessionFenceLookup{snapshot: snapshot}); err != nil {
+		if err := a.removeSlot(state, snapshot, key[:]); err != nil {
 			return err
 		}
-		return remove(slot)
 	}
-	if plan.deleteSession {
-		for i := uint16(0); i < plan.deleteSlots; i++ {
-			key, err := SessionSlotStorageKey(plan.sessionDigest, i)
-			if err != nil {
-				return commandPlan{}, err
-			}
-			if err := read(key[:]); err != nil {
-				return commandPlan{}, err
-			}
-		}
-	} else if err := read(plan.slotKey[:]); err != nil {
-		return commandPlan{}, err
+	return nil
+}
+
+func (a *sessionFenceAccount) removeSlot(state State, snapshot pointSnapshot, key []byte) error {
+	var buffer [MaxSessionSlotRecordBytes]byte
+	raw, found, err := snapshot.appendRaw(buffer[:0], key)
+	if err != nil || !found {
+		return ErrSessionCorrupt
 	}
-	keys := make([][18]byte, 0, len(removals))
-	for key := range removals {
+	slot, err := OpenSessionSlot(raw)
+	if err != nil {
+		return err
+	}
+	want, err := SessionSlotStorageKey(slot.SessionDigest, slot.Slot)
+	if err != nil || !bytes.Equal(key, want[:]) {
+		return ErrSessionCorrupt
+	}
+	if err := validateStoredSessionSlot(state, slot, sessionFenceLookup{snapshot: snapshot}); err != nil {
+		return err
+	}
+	if slot.ResultCode == ResultStaleFence {
+		a.delta.unfencedRemoved++
+		return nil
+	}
+	if slot.RoutingVersion == state.Binding.RoutingVersion && slot.RouteGeneration == state.Binding.RouteGeneration {
+		return nil
+	}
+	if a.removals == nil {
+		a.removals = make(map[[18]byte]uint64)
+	}
+	a.removals[sessionFenceKey(slot.RoutingVersion, slot.RouteGeneration)]++
+	a.delta.historicalSlotsRemoved++
+	return nil
+}
+
+// appendRows appends the rewrite or deletion of every historical fence row
+// the account drained, in key order.
+func (a *sessionFenceAccount) appendRows(
+	state State,
+	snapshot pointSnapshot,
+	rows []transactionRowMutation,
+) ([]transactionRowMutation, error) {
+	if len(a.removals) == 0 {
+		return rows, nil
+	}
+	keys := make([][18]byte, 0, len(a.removals))
+	for key := range a.removals {
 		keys = append(keys, key)
 	}
-	slices.SortFunc(keys, func(a, b [18]byte) int { return bytes.Compare(a[:], b[:]) })
+	slices.SortFunc(keys, func(left, right [18]byte) int { return bytes.Compare(left[:], right[:]) })
 	for _, key := range keys {
-		count := removals[key]
+		count := a.removals[key]
 		f, err := sessionFenceAt(snapshot, state, binary.BigEndian.Uint64(key[2:10]), binary.BigEndian.Uint64(key[10:18]))
 		if err != nil || f.refs < count {
-			return commandPlan{}, ErrSessionCorrupt
+			return rows, ErrSessionCorrupt
 		}
 		f.refs -= count
 		row := transactionRowMutation{key: bytes.Clone(key[:]), delete: f.refs == 0}
 		if f.refs == 0 {
-			plan.fenceDelta.historicalRowsRemoved++
+			a.delta.historicalRowsRemoved++
 		} else {
 			row.value, err = appendSessionFence(nil, f)
 			if err != nil {
-				return commandPlan{}, err
+				return rows, err
 			}
 		}
-		plan.systemRows = append(plan.systemRows, row)
+		rows = append(rows, row)
 	}
-	return plan, nil
+	return rows, nil
 }
 
 func archiveSessionFence(current State, next *State) ([]transactionRowMutation, error) {

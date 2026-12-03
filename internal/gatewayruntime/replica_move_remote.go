@@ -1419,12 +1419,14 @@ func (remote gatewayReplicaRemoteActions) ProposeReplicaMoveOwnership(
 		state.Fence.Command != route.Serving.Command || state.Fence.Term == 0 {
 		return errGatewayReplicaControl
 	}
+	// The request names the leader replica by durable identity only. Its live
+	// incarnation and term are runtime observations the leader binds itself,
+	// so a leader restart or term change between attempts is not a conflict.
 	return remote.actions.Execute(ctx, leader.Node, replicaaction.Request{
 		Operation: [32]byte(operation), Step: step, Kind: replicaaction.OwnershipTransition,
 		Fence: raftservice.ServingFence{Group: route.Serving.Group,
 			AllocationGeneration: route.Serving.AllocationGeneration, Command: route.Serving.Command,
-			MemberID: leader.Member, StoreID: leader.StoreID,
-			NodeIncarnation: state.Fence.NodeIncarnation, Term: state.Fence.Term},
+			MemberID: leader.Member, StoreID: leader.StoreID},
 		SourceMember: ownershipSource(command), TargetMember: target.Member,
 		Command: command,
 	})
@@ -1449,48 +1451,19 @@ func (remote gatewayReplicaRemoteActions) RetireReplicaSource(
 			return errors.Join(errGatewayReplicaControl, err)
 		}
 	}
-	action := replicaaction.Request{
+	// The source replica is named by its store and member, never by the
+	// catalog endpoint's runtime incarnation: that is the incarnation recorded
+	// at enrollment, and every later adoption of the group on the source node
+	// advances it. The source binds its live incarnation itself, so one
+	// attempt suffices and a retry after any source restart is the same
+	// operation.
+	return remote.actions.Execute(ctx, request.Source.Node, replicaaction.Request{
 		Operation: request.Operation, Step: request.Step, Kind: replicaaction.SourceRetirement,
 		Fence: raftservice.ServingFence{Group: request.Group,
 			AllocationGeneration: request.AllocationGeneration, Command: request.Command,
-			MemberID: request.Source.Member,
-			StoreID:  request.Source.StoreID, NodeIncarnation: request.Source.NodeIncarnation,
-			Term: request.Term},
+			MemberID: request.Source.Member, StoreID: request.Source.StoreID, Term: request.Term},
 		SourceMember: request.Source.Member, TargetMember: request.Target.Member, Command: command,
-	}
-	err := remote.actions.Execute(ctx, request.Source.Node, action)
-	if err == nil || !errors.Is(err, replicaaction.ErrOutcomeUnknown) || remote.observer == nil {
-		return err
-	}
-	// A source restart advances its per-group runtime incarnation while the
-	// catalog still retains the pre-restart endpoint. The first exact action
-	// attempt is deliberate: a completed source may already be serving the
-	// retired-control mux, which can settle that durable tombstone without a
-	// live observation. Refresh only after an unknown attempt, and retry once
-	// with an authenticated identity cut from the source itself. A removed
-	// source may stop at an older applied membership version; the survivors'
-	// post-remove proof remains the authority for the command fence below.
-	observation, observeErr := remote.observer.Observe(ctx, request.Source.Node, replicacontrol.Request{
-		Operation: request.Operation, Step: request.Step, Group: request.Group,
-		TargetMember: request.Target.Member,
 	})
-	if observeErr != nil {
-		return errors.Join(err, observeErr)
-	}
-	binding := observation.State.Binding
-	if observation.Status.MemberID != request.Source.Member ||
-		observation.StoreID != request.Source.StoreID ||
-		observation.NodeIncarnation <= request.Source.NodeIncarnation ||
-		observation.Publication.ReplicaSetVersion == 0 ||
-		observation.Publication.ReplicaSetVersion > request.Command.ReplicaSetVersion ||
-		binding.ClusterID != request.Group.ClusterID || binding.ClusterIncarnation != request.Group.ClusterIncarnation ||
-		binding.TopologyRecoveryEpoch != request.Group.TopologyRecoveryEpoch ||
-		binding.ShardIncarnation != request.Group.ShardIncarnation || binding.GroupID != request.Group.GroupID ||
-		binding.AllocationGeneration != request.AllocationGeneration {
-		return errors.Join(err, rebalanceexec.ErrExecutionFence)
-	}
-	action.Fence.NodeIncarnation = observation.NodeIncarnation
-	return remote.actions.Execute(ctx, request.Source.Node, action)
 }
 
 // These tiny decoders use the canonical replicated-state grammar rather than

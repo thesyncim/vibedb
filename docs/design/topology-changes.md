@@ -28,7 +28,19 @@ controller memory. For commands, see [scaling](../operations/scaling.md),
   artifact offset.
 - **Replica moves:** Admit move → grant membership → add learner + install
   snapshot → promote to RF4 → transfer leader if source leads → publish catalog
-  + drain old route → remove and retire source.
+  + drain old route → remove and retire source. The ownership step (on the
+  leader) and source retirement (on the source) are journaled on the node
+  that runs them under their durable identity only: operation, step, group,
+  allocation, command fence, member, store, and for retirement the removal
+  term. That node binds its own runtime incarnation, and for the ownership
+  step its current term, when it runs the action, so a retry after a restart,
+  a term change, or a lost reply is the same action, and retirement takes one
+  round trip. A retry that changes any identity field is refused as a
+  conflict, and the refusal names the field. The controller therefore
+  retries a dispatched ownership or retirement step under the step it was
+  dispatched with until it settles: a passive wait it derives meanwhile (the
+  target briefly behind the leader's publication on a busy group) does not
+  replace that step.
 
 ## Online scale-out, scale-in, and frontend drain
 

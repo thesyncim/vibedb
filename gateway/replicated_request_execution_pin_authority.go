@@ -218,6 +218,26 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 	if authErr != nil {
 		return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, authErr
 	}
+	// reopen replaces a session the ledger-home group reclaimed: it lapsed,
+	// or another controller's transition or the pin's release ended it. The
+	// shard refuses every command of a reclaimed epoch with ErrRetryRetired,
+	// so nothing of it can apply again; a fresh epoch continues the loop. A
+	// fresh session cannot be reclaimed again before it lapses or holds the
+	// pin, so two replacements bound the loop.
+	reopens := 0
+	reopen := func(err error) bool {
+		reclaimer, ok := authority.sessions.(durableRequestPinSessionReclaimer)
+		if !ok || reopens == 2 || session.pending || !errors.Is(err, replicatedstate.ErrRetryRetired) {
+			return false
+		}
+		reopened, reopenErr := reclaimer.ReopenReclaimedExecutionPinSession(ctx, execution, route, session)
+		if reopenErr != nil || reopened == nil {
+			return false
+		}
+		reopens++
+		session = reopened
+		return true
+	}
 
 	// A transition lost to another controller's, or refused because the
 	// replicated clock had not yet reached the expiry it needs, is retried
@@ -243,6 +263,9 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 					errors.Join(openCommandErr, nestedErr, ErrDurableRequestConflict)
 			}
 			if _, retryErr := session.RetryPending(authorizedCtx); retryErr != nil {
+				if reopen(retryErr) {
+					continue
+				}
 				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, retryErr
 			}
 		}
@@ -345,6 +368,9 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		}
 		result, proposeErr := session.ExecutionPin(authorizedCtx, transition)
 		if proposeErr != nil {
+			if reopen(proposeErr) {
+				continue
+			}
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, proposeErr
 		}
 		// An applied transition's own proof is the lease it installed: no
@@ -353,6 +379,14 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 			return route, acquire, lease, nil
 		}
 	}
+}
+
+// durableRequestPinSessionReclaimer is the part of a session factory that
+// replaces a session the ledger-home group reclaimed.
+type durableRequestPinSessionReclaimer interface {
+	ReopenReclaimedExecutionPinSession(
+		context.Context, DurableRequestTypedExecutionContext, ReplicatedRoute, *NativeSession,
+	) (*NativeSession, error)
 }
 
 // durableRequestPinSessionlessFactory is the part of a session factory that

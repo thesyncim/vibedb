@@ -148,6 +148,15 @@ See [durability](durability.md) for per-platform sync barriers.
   intents held (exported as `vibedb_txn_recovery_stuck`); interactive
   `BEGIN` transactions are not recovered
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
+  The ledger-home group deletes a lost gateway's pin session in the entry
+  that takes its pin over or releases it, and a pin session that never held
+  a pin can be reclaimed by the next accepted session Open from 120 s after
+  its own Open on the commit clock. A group whose session bound is full of
+  live sessions, or of ones not yet 120 s old, refuses new pin sessions, and
+  so durable writes homed there, until one is released, taken over or
+  lapses. Execution-pin records themselves are
+  never collected: a ledger-home group that retains 1,048,576 of them refuses
+  every further pin Acquire.
   A split's seal and a replica move's ownership step wait on barrier
   `source_transactions_active` while the group holds an open transaction and
   demand a recovery pass; a stuck request or an interactive transaction on

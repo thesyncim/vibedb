@@ -601,7 +601,7 @@ func (s *NodeStore) flushCommitHintsDecoupledLocked(groups []uint64) error {
 		if errors.Is(err, seglog.ErrBackpressure) {
 			return errors.Join(ErrDurabilityBackpressure, err)
 		}
-		return errors.Join(ErrInvalid, err)
+		return s.rejectedWave("flush commit hints", wave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
@@ -1013,7 +1013,7 @@ func (s *NodeStore) publishGroupCheckpointSequenced(group uint64, snapshot *pb.S
 		if errors.Is(err, seglog.ErrBackpressure) {
 			return errors.Join(ErrDurabilityBackpressure, err)
 		}
-		return errors.Join(ErrInvalid, err)
+		return s.rejectedWave("publish group checkpoint", wave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
@@ -1598,7 +1598,7 @@ func (s *NodeStore) persistWave(ready []NodeReady, sequenced bool) error {
 		if errors.Is(persistErr, seglog.ErrBackpressure) {
 			return errors.Join(ErrDurabilityBackpressure, persistErr)
 		}
-		return errors.Join(ErrInvalid, persistErr)
+		return s.rejectedWave("persist ready wave", wave, persistErr)
 	}
 	if err := s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
@@ -1844,12 +1844,13 @@ func (s *NodeStore) persistIncarnationsLocked(requests []GroupIncarnation) error
 	digest := sha256.Sum256(canonical[:mapped*16])
 	var id seglog.WaveID
 	copy(id[:], digest[:16])
-	if err := s.engine.PersistWave(seglog.Wave{ID: id, Batches: s.waveBatches[:mapped]}); err != nil {
+	wave := seglog.Wave{ID: id, Batches: s.waveBatches[:mapped]}
+	if err := s.engine.PersistWave(wave); err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
 			s.poisonWithStateLock(fatal)
 			return errors.Join(ErrPersistenceUnknown, err, fatal)
 		}
-		return errors.Join(ErrInvalid, err)
+		return s.rejectedWave("persist group incarnations", wave, err)
 	}
 	if err := s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
@@ -2205,7 +2206,8 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
 	if err = s.packWaveExtents(waveID, 2); err != nil {
 		return err
 	}
-	if err = s.engine.PersistWave(seglog.Wave{ID: waveID, Batches: s.waveBatches[:2], Blob: s.cipherArena}); err != nil {
+	retireWave := seglog.Wave{ID: waveID, Batches: s.waveBatches[:2], Blob: s.cipherArena}
+	if err = s.engine.PersistWave(retireWave); err != nil {
 		if fatal := s.engine.FatalError(); fatal != nil {
 			s.poisonWithStateLock(fatal)
 			return errors.Join(ErrPersistenceUnknown, err, fatal)
@@ -2213,7 +2215,7 @@ func (s *NodeStore) retireGroupLocked(groupID [16]byte) error {
 		if errors.Is(err, seglog.ErrBackpressure) {
 			return errors.Join(ErrDurabilityBackpressure, err)
 		}
-		return err
+		return s.describeRejectedWave("retire group", retireWave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonWithStateLock(err)
@@ -2944,4 +2946,21 @@ func replacementDescriptor(previous, next GroupDescriptor) bool {
 	}
 	next.LogKey, next.MemberID, next.StoreID = previous.LogKey, previous.MemberID, previous.StoreID
 	return next == previous
+}
+
+// rejectedWave classifies a deterministic append rejection as ErrInvalid and
+// names the store operation and the engine state behind a bounds rejection.
+func (s *NodeStore) rejectedWave(op string, wave seglog.Wave, err error) error {
+	return errors.Join(ErrInvalid, s.describeRejectedWave(op, wave, err))
+}
+
+// describeRejectedWave runs only after PersistWave rejected wave. A bounds
+// rejection is annotated with the operation, the seglog site that rejected it,
+// each batch's requested range, and the group cuts and reservations it was
+// checked against; other errors are returned unchanged.
+func (s *NodeStore) describeRejectedWave(op string, wave seglog.Wave, err error) error {
+	if !errors.Is(err, seglog.ErrBounds) {
+		return err
+	}
+	return fmt.Errorf("raftstore: %s: %w [%s]", op, err, s.engine.DescribeWave(wave))
 }

@@ -47,3 +47,23 @@ func TestClockAbsorbAllocatesNothing(t *testing.T) {
 		t.Fatalf("Absorb allocated %.1f times", allocs)
 	}
 }
+
+func TestClockPeekNowIsALowerBoundThatDoesNotAdvance(t *testing.T) {
+	physical := int64(1_000)
+	clock := NewClock(func() int64 { return physical }, 0)
+	if got := clock.PeekNow(); got != (Timestamp{WallTime: physical}) || !clock.Peek().IsEmpty() {
+		t.Fatalf("PeekNow = %s, Peek %s", got, clock.Peek())
+	}
+	issued := clock.Absorb(Timestamp{WallTime: 5_000, Logical: 3})
+	if got := clock.PeekNow(); got != issued {
+		t.Fatalf("PeekNow behind an issued %s = %s", issued, got)
+	}
+	if next := clock.Now(); !issued.Less(next) {
+		t.Fatalf("Now %s not above the estimate %s", next, issued)
+	}
+	physical = 9_000
+	estimate := clock.PeekNow()
+	if estimate != (Timestamp{WallTime: physical}) || clock.Absorb(Timestamp{}).Less(estimate) {
+		t.Fatalf("PeekNow with physical ahead = %s", estimate)
+	}
+}

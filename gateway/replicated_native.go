@@ -1376,8 +1376,8 @@ type MembershipTransferWitness struct {
 // ObserveMembershipLeader returns a fresh authenticated serving identity from
 // the certified voters or enrolled target. Placement authority must still
 // match exactly; only a restart of the same physical member may advance its
-// incarnation. Control proposals must use this identity, not the bootstrap
-// incarnation retained in the catalog.
+// incarnation. Control actions are routed to the replica this identity names,
+// not to the bootstrap incarnation retained in the catalog.
 func (executor *ReplicatedExecutor) ObserveMembershipLeader(ctx context.Context,
 	route ReplicatedMembershipRoute,
 ) (shardservice.ReplicatedMemberState, error) {

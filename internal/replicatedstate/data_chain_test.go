@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/routegate"
 )
@@ -218,11 +219,11 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDigestHex(t, "apply contract", contract,
-		"ad319719673fd37c901a75c4ee8bb470e596e0d6d1957138e7334b85481f99b0")
+		"458e1d469db9371bbe5750ef3dfe46525cbe492d64c4c8315299326609dc60d2")
 	assertDigestHex(t, "data-chain seed", seed,
-		"dad2770bc5fe99f3436986dc45b8ed30cc7d27fdec6e9c2fcd35984894edb077")
+		"29dd4df4cbf661cf48a46eff8075404cfe08d71166aa566e942a77cfe58b3d8f")
 	assertDigestHex(t, "data-chain transition", transition,
-		"c0db5b3effee985c6df05f8e06d08927287eee5543b88e45f931229dccaf46a0")
+		"2d0aa92d597a412b7e49bfc83d898a89cdfcc0c0ffb047bbb5145ac5149bfce2")
 }
 
 func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
@@ -263,6 +264,17 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 	binary.LittleEndian.PutUint64(limits[10:], MaxSessionRetryWindow)
 	binary.LittleEndian.PutUint64(limits[18:], routeGateMaxRecords)
 	_, _ = h.Write(limits[:])
+	// The execution-session frame: semantics, lapse term, reclaims per Open
+	// and the lapse-reclaim budget of the compact profile at retryWindow.
+	profile, _ := RequiredSystemCollectionLimits(retryWindow, false)
+	sessionSemantics := sha256.Sum256([]byte(executionSessionApplySemantics))
+	_, _ = h.Write(sessionSemantics[:])
+	var sessions [26]byte
+	binary.LittleEndian.PutUint64(sessions[:8], uint64(2*executionpin.MaxLeaseTermNanos))
+	binary.LittleEndian.PutUint16(sessions[8:10], 2)
+	binary.LittleEndian.PutUint64(sessions[10:18], uint64(profile.MaxDistinctMutations-sessionOpenBaseDocuments))
+	binary.LittleEndian.PutUint64(sessions[18:26], uint64(profile.MaxBatchBytes-sessionOpenBaseBytes()))
+	_, _ = h.Write(sessions[:])
 	var result [sha256.Size]byte
 	_ = h.Sum(result[:0])
 	return result

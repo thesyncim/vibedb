@@ -61,8 +61,8 @@ func TestRequiredBundleTransactionDocumentsIsCaptureExact(t *testing.T) {
 	}{
 		{"data_without_capture", 64, 8, false, 68},
 		{"data_with_capture", 64, 8, true, 69},
-		{"session_without_capture", 0, 1, false, 6},
-		{"session_with_capture", 0, 1, true, 7},
+		{"session_without_capture", 0, 1, false, 13},
+		{"session_with_capture", 0, 1, true, 14},
 		{"release_without_capture", 0, 8, false, 27},
 		{"release_with_capture", 0, 8, true, 28},
 		{"release_dominates_data", 22, 8, false, 27},
@@ -119,8 +119,8 @@ func TestBundleTransactionProfileHistoricalFenceBounds(t *testing.T) {
 				RetryWindow: test.retry,
 				TxnLimits: durable.TxnLimits{
 					MaxCollections: 2,
-					MaxDocuments:   max(test.relations+4, 3*int(test.retry)+3),
-					MaxBytes:       int64(max(hotBytes+1024, releaseBytes)),
+					MaxDocuments:   max(test.relations+4, 3*int(test.retry)+3, executionSessionReclaimFloor(test.retry)),
+					MaxBytes:       int64(max(hotBytes+1024, releaseBytes, sessionOpenBaseBytes()+executionSessionReclaimBytes(test.retry))),
 				},
 			}
 			if err := validateBundleTransactionProfile(CollectionTarget{}, relations, options); err != nil {

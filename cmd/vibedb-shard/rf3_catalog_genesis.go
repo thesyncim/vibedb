@@ -866,19 +866,28 @@ func startRF3CatalogGenesis(
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := runRF3CatalogGenesis(parent, config, owners, localNode, identity, command)
-		done <- finishRF3CatalogGenesis(parent, journal, identity, err)
+		done <- runRF3CatalogGenesis(parent,
+			func(ctx context.Context) error {
+				return initializeRF3CatalogGenesis(ctx, config, owners, localNode, identity, command)
+			},
+			func(ctx context.Context, err error) error {
+				return finishRF3CatalogGenesis(ctx, journal, identity, err)
+			})
 	}()
 	return done
 }
 
+// finishRF3CatalogGenesis settles an attempt that found the local catalog
+// replica gone or its probed fence moved. A follower may never lead before a
+// catalog self-move retires its local owner, and a retiring source refuses
+// every fence until it is removed. Only the durable removal proof for this
+// exact storage identity ends that initializer: the catalog then lives on the
+// move's target. A missing group without that proof remains a node failure,
+// and any other error is returned unchanged.
 func finishRF3CatalogGenesis(ctx context.Context, journal *replicaaction.FileJournal, identity raftmember.RuntimeIdentity, err error) error {
-	if !errors.Is(err, multiraft.ErrGroupNotFound) {
+	if !errors.Is(err, multiraft.ErrGroupNotFound) && !rf3CatalogGenesisFenceMoved(err) {
 		return err
 	}
-	// A follower may never lead before a catalog self-move retires its local
-	// owner. Only the durable removal proof for this exact storage identity
-	// ends that initializer; a missing group alone remains a node failure.
 	records, readErr := journal.SourceRetirements(ctx)
 	if readErr == nil && rf3ReplicaSourceRetired(records, identity.Group, identity.MemberID,
 		identity.StoreID, identity.AllocationGeneration) {
@@ -887,24 +896,25 @@ func finishRF3CatalogGenesis(ctx context.Context, journal *replicaaction.FileJou
 	return errors.Join(err, readErr)
 }
 
-// runRF3CatalogGenesis keeps the private initializer live across elections.
-// Only the local catalog voter that currently owns the leader fence may
-// publish; followers stay in the physical supervisor and retry without
-// opening any public bootstrap path.
+// runRF3CatalogGenesis keeps the private initializer live across elections
+// and catalog moves. Only the local catalog voter that currently owns the
+// leader fence may publish; followers stay in the physical supervisor and
+// retry without opening any public bootstrap path. finish settles each failed
+// attempt against durable state before it is classified.
 func runRF3CatalogGenesis(
 	ctx context.Context,
-	config *rf3CatalogGenesisConfig,
-	owners *raftservice.ExecutionOwners,
-	localNode rafttransport.NodeID,
-	identity raftmember.RuntimeIdentity,
-	command raftservice.CommandFence,
+	initialize func(context.Context) error,
+	finish func(context.Context, error) error,
 ) error {
-	if ctx == nil {
+	if ctx == nil || initialize == nil || finish == nil {
 		return errRF3CatalogGenesis
 	}
 	for {
-		err := initializeRF3CatalogGenesis(ctx, config, owners, localNode, identity, command)
+		err := initialize(ctx)
 		if err == nil {
+			return nil
+		}
+		if err = finish(ctx, err); err == nil {
 			return nil
 		}
 		if !rf3CatalogGenesisRetryable(err) {
@@ -929,7 +939,21 @@ func rf3CatalogGenesisRetryable(err error) bool {
 		errors.Is(err, raftmodel.ErrNotLeader) ||
 		errors.Is(err, raftmodel.ErrReadLeadershipLost) ||
 		errors.Is(err, raftservice.ErrOwnerClosed) ||
-		errors.Is(err, raftservice.ErrOutcomeUnknown)
+		errors.Is(err, raftservice.ErrOutcomeUnknown) ||
+		rf3CatalogGenesisFenceMoved(err)
+}
+
+// rf3CatalogGenesisFenceMoved reports a refusal of the attempt's own fence.
+// The initializer never carries a fence across attempts: every read fence,
+// the private session route, and the owned submission come from the Probe
+// that starts the same attempt, which matched the owner then. A stale-fence or
+// authorization refusal therefore means the owner moved after that Probe: a
+// membership or ownership command applied (a catalog move is under way, so
+// genesis has long committed), the runtime was adopted again or is retiring,
+// or a schema generation is quiescing. Each is a level-triggered state the
+// next attempt observes afresh; nothing was written under the stale fence.
+func rf3CatalogGenesisFenceMoved(err error) bool {
+	return errors.Is(err, raftservice.ErrServingFence) || errors.Is(err, raftservice.ErrServingAuthorization)
 }
 
 // Ensure the compile-time dependency remains explicit while this private

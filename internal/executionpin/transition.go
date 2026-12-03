@@ -150,6 +150,9 @@ func Apply(
 		current.LeaseRevision++
 		current.LeaseApplied = applied
 		current.LastOperation = OperationRecover
+		// The new holder's session is named by the replicated state machine
+		// that applies the command; the kernel knows no sessions.
+		current.HolderSession, current.HolderEpoch = Digest{}, 0
 		current.LastCommandDigest, current.LastApplied = commandDigest, applied
 		return Transition{Reason: ReasonApplied, Mutated: true, Record: current, Found: true}
 
@@ -178,6 +181,7 @@ func Apply(
 		current.TerminalApplied = applied
 		current.PrepareTerminalDigest = command.PrepareTerminalDigest
 		current.LastOperation = OperationRelease
+		current.HolderSession, current.HolderEpoch = Digest{}, 0
 		current.LastCommandDigest, current.LastApplied = commandDigest, applied
 		return Transition{Reason: ReasonApplied, Mutated: true, Record: current, Found: true}
 
@@ -218,6 +222,7 @@ func Apply(
 		current.TerminalAuthorityDigest = authority
 		current.TerminalApplied = applied
 		current.LastOperation = OperationExpire
+		current.HolderSession, current.HolderEpoch = Digest{}, 0
 		current.LastCommandDigest, current.LastApplied = commandDigest, applied
 		return Transition{Reason: ReasonApplied, Mutated: true, Record: current, Found: true}
 	default:

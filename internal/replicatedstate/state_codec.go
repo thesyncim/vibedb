@@ -25,6 +25,7 @@ const (
 	stateRelationPlacementHeaderBytes = 552
 	stateFenceHeaderBytes             = 616
 	stateRefusalHeaderBytes           = 664
+	stateExecutionSessionHeaderBytes  = 672
 	recordChecksumLen                 = sha256.Size
 )
 
@@ -83,6 +84,10 @@ type State struct {
 	// AuthorityBindingCount is the bounded number of class-independent stable
 	// identities whose authority survives session release.
 	AuthorityBindingCount uint64
+	// ExecutionSessionLapseCount counts execution-session lapse rows: one per
+	// execution session that holds no pin. Lapse rows sort before session
+	// rows, so the state row counts them like every other session row.
+	ExecutionSessionLapseCount uint64
 	// Transaction counters authenticate the complete hidden transaction image.
 	// The zero tuple retains the original compact state-envelope geometry.
 	TransactionControlCount  uint64
@@ -278,10 +283,13 @@ func appendStateWithConf(dst []byte, state State, conf []byte) ([]byte, error) {
 		binary.LittleEndian.PutUint64(frame[600:608], state.HistoricalFenceSlots)
 		binary.LittleEndian.PutUint64(frame[608:616], state.UnfencedSessionSlots)
 	}
-	if headerBytes == stateRefusalHeaderBytes {
+	if headerBytes >= stateRefusalHeaderBytes {
 		binary.LittleEndian.PutUint64(frame[616:624], state.TransitionRefusal.Applied)
 		binary.LittleEndian.PutUint64(frame[624:632], uint64(state.TransitionRefusal.Reason))
 		copy(frame[632:664], state.TransitionRefusal.Digest[:])
+	}
+	if headerBytes == stateExecutionSessionHeaderBytes {
+		binary.LittleEndian.PutUint64(frame[664:672], state.ExecutionSessionLapseCount)
 	}
 	cursor := headerBytes
 	cursor += copy(frame[cursor:], state.Binding.Distribution)
@@ -304,7 +312,8 @@ func OpenState(src []byte) (State, error) {
 			headerBytes != stateExecutionPinHeaderBytes &&
 			headerBytes != stateRelationPlacementHeaderBytes &&
 			headerBytes != stateFenceHeaderBytes &&
-			headerBytes != stateRefusalHeaderBytes) ||
+			headerBytes != stateRefusalHeaderBytes &&
+			headerBytes != stateExecutionSessionHeaderBytes) ||
 		binary.LittleEndian.Uint16(src[14:16]) != 0 {
 		return State{}, fmt.Errorf("%w: state header", ErrStateCorrupt)
 	}
@@ -408,7 +417,7 @@ func OpenState(src []byte) (State, error) {
 			return State{}, fmt.Errorf("%w: noncanonical empty fence extension", ErrStateCorrupt)
 		}
 	}
-	if headerBytes == stateRefusalHeaderBytes {
+	if headerBytes >= stateRefusalHeaderBytes {
 		state.TransitionRefusal.Applied = binary.LittleEndian.Uint64(src[616:624])
 		reason := binary.LittleEndian.Uint64(src[624:632])
 		if reason > uint64(maxTransitionRefusalReason) {
@@ -416,8 +425,14 @@ func OpenState(src []byte) (State, error) {
 		}
 		state.TransitionRefusal.Reason = TransitionRefusalReason(reason)
 		copy(state.TransitionRefusal.Digest[:], src[632:664])
-		if !stateHasTransitionRefusal(state) {
+		if headerBytes == stateRefusalHeaderBytes && !stateHasTransitionRefusal(state) {
 			return State{}, fmt.Errorf("%w: noncanonical empty refusal extension", ErrStateCorrupt)
+		}
+	}
+	if headerBytes == stateExecutionSessionHeaderBytes {
+		state.ExecutionSessionLapseCount = binary.LittleEndian.Uint64(src[664:672])
+		if state.ExecutionSessionLapseCount == 0 {
+			return State{}, fmt.Errorf("%w: noncanonical empty execution-session extension", ErrStateCorrupt)
 		}
 	}
 	cursor := headerBytes
@@ -473,6 +488,7 @@ func validateStateStructure(state State) error {
 		state.SessionCount > MaxRetainedSessions ||
 		state.AuthorityBindingCount > 2*MaxRetainedSessions ||
 		state.SessionCount > state.AuthorityBindingCount ||
+		state.ExecutionSessionLapseCount > state.SessionCount ||
 		state.SessionSlotCount > state.SessionCount*MaxSessionRetryWindow ||
 		state.DataChainDigest == ([32]byte{}) || state.ApplyContractDigest == ([32]byte{}) ||
 		state.SnapshotBaseDigest == ([32]byte{}) {
@@ -521,7 +537,8 @@ func validateStateRecord(state State) error {
 		if state.LastEntryType != pb.EntryNormal || state.Applied != 1 ||
 			state.LastTerm != 1 || state.ReplicaSetVersion != 1 || state.SessionCount != 0 ||
 			state.SessionSlotCount != 0 || state.SessionEpochHighWater != 0 ||
-			state.AuthorityBindingCount != 0 || stateHasTransactions(state) ||
+			state.AuthorityBindingCount != 0 || state.ExecutionSessionLapseCount != 0 ||
+			stateHasTransactions(state) ||
 			stateHasRequestLedger(state) ||
 			stateHasExecutionPins(state) ||
 			state.LastEntryDigest != state.BootstrapDigest {
@@ -564,7 +581,7 @@ func validateStateRecord(state State) error {
 		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
 			state.ReplicaSetVersion >= state.Applied || state.SessionCount != 0 ||
 			state.SessionSlotCount != 0 || state.SessionEpochHighWater != state.Applied ||
-			state.AuthorityBindingCount != 0 ||
+			state.AuthorityBindingCount != 0 || state.ExecutionSessionLapseCount != 0 ||
 			state.LastEntryDigest == ([sha256.Size]byte{}) {
 			return fmt.Errorf("%w: imported snapshot state", ErrStateCorrupt)
 		}
@@ -630,6 +647,7 @@ func equalState(left, right State) bool {
 		left.SessionSlotCount == right.SessionSlotCount &&
 		left.SessionEpochHighWater == right.SessionEpochHighWater &&
 		left.AuthorityBindingCount == right.AuthorityBindingCount &&
+		left.ExecutionSessionLapseCount == right.ExecutionSessionLapseCount &&
 		left.TransactionControlCount == right.TransactionControlCount &&
 		left.ActiveTransactionCount == right.ActiveTransactionCount &&
 		left.TransactionPayloadRows == right.TransactionPayloadRows &&
@@ -783,6 +801,7 @@ func validStateExecutionPinCounters(state State) bool {
 func stateSystemRowCount(state State) (uint64, bool) {
 	values := [...]uint64{
 		1, state.SessionCount, state.SessionSlotCount, state.AuthorityBindingCount,
+		state.ExecutionSessionLapseCount,
 		state.HistoricalFenceCount,
 		state.TransactionControlCount, state.TransactionPayloadRows, state.TransactionIntentRows,
 		state.RequestLedgerRows,

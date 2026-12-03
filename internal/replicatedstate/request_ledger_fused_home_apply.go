@@ -116,6 +116,7 @@ func planRequestLedgerPrepareReleaseComplete(
 	outer replication.CommandView,
 	command requestledger.CommandView,
 	rows requestLedgerRows,
+	state State,
 	snapshot pointSnapshot,
 	applied uint64,
 ) (requestLedgerCommandPlan, error) {
@@ -141,7 +142,7 @@ func planRequestLedgerPrepareReleaseComplete(
 	if err != nil {
 		return start, err
 	}
-	plan, err = planRequestLedgerReleaseSchemaPin(plan, outer, release, current, snapshot, applied)
+	plan, err = planRequestLedgerReleaseSchemaPin(plan, outer, release, current, state, snapshot, applied)
 	if err != nil {
 		return start, err
 	}

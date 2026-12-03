@@ -512,6 +512,7 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 	_, _ = hash.Write([]byte("fused-single-chunk-payload-build-stage-seal;"))
 	_, _ = hash.Write([]byte("fused-inline-create-execution-pin-acquire;fused-prepare-terminal-pin-release-complete;"))
 	_, _ = hash.Write([]byte("waves-carry-no-route-pin;"))
+	_, _ = hash.Write([]byte("schema-pin-release-reclaims-holder-execution-session;"))
 	_, _ = hash.Write(notExecutedDomain)
 	for _, magic := range [...][4]byte{
 		commandMagic, headMagic, pageMagic, planMagic, pageBatchMagic,

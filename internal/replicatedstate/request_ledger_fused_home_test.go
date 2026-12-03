@@ -158,7 +158,13 @@ func requireSameHomeLedger(t *testing.T, stage string, key requestledger.Request
 // gateway node pinNode proposes it.
 func homeLedgerOuter(t *testing.T, fixture machineFixture, sequence uint64, pinNode replication.ID128, inner []byte) []byte {
 	t.Helper()
-	outer := commandValue(fixture.binding, sequence)
+	return homeLedgerOuterAt(t, fixture.binding, sequence, pinNode, inner)
+}
+
+// homeLedgerOuterAt is homeLedgerOuter at the serving fence binding.
+func homeLedgerOuterAt(t *testing.T, binding Binding, sequence uint64, pinNode replication.ID128, inner []byte) []byte {
+	t.Helper()
+	outer := commandValue(binding, sequence)
 	outer.ClientID = pinNode
 	outer.Kind, outer.AuthorityClass, outer.Batches, outer.RequestLedger =
 		replication.CommandRequestLedger, replication.CommandAuthorityRequestLedger, nil, inner
@@ -409,6 +415,15 @@ func seedTerminalStage(t *testing.T, m *homeLedgerMachine, seed byte) (requestle
 	if err != nil || !found {
 		t.Fatal("acquire", err)
 	}
+	head, continuation := seedTerminalLedgerRows(t, m, head)
+	return head, continuation, pin
+}
+
+// seedTerminalLedgerRows writes, in one entry at m.next, the ledger records of
+// head at the stage where only the terminal remains: route pin acquired and
+// released, the final wave's continuation recorded.
+func seedTerminalLedgerRows(t *testing.T, m *homeLedgerMachine, head requestledger.HeadRecord) (requestledger.HeadRecord, requestledger.ContinuationRecord) {
+	t.Helper()
 	cursor := []byte("ledger-home fusion cursor")
 	step := requestledger.StepRef{
 		TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
@@ -467,7 +482,7 @@ func seedTerminalStage(t *testing.T, m *homeLedgerMachine, seed byte) (requestle
 		t.Fatal(err)
 	}
 	m.next++
-	return head, continuation, pin
+	return head, continuation
 }
 
 type terminalScript struct {

@@ -36,7 +36,7 @@ func newSessionReleaseFixture(
 		return targetOf(collection)
 	}
 
-	systemDocuments := max(7, 3*int(retryWindow)+3)
+	systemDocuments := max(7, 3*int(retryWindow)+3, executionSessionReclaimFloor(retryWindow))
 	system := openCollection("system", durable.Options{
 		OpaqueValues:      true,
 		MaxBatchDocuments: systemDocuments,

@@ -139,6 +139,12 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// applies are the transaction entries this caller saw a group apply
 	// that prepared or published a participant.
 	applies      []txnHistoryApply
+	// renewBeforeLoss, when set with dropBeforeDecision, holds the lost
+	// decision until this gateway's pin renewer has renewed the request's
+	// lease through its pin session; renewed is closed on the first answered
+	// Renew. The lost gateway then leaves an active pin session behind.
+	renewBeforeLoss bool
+	renewed         chan struct{}
 	// stallBeforeDecision stalls each commit decision this gateway is about
 	// to send, and only those calls, until its context ends: every participant
 	// holds its prepared intent, and the caller's deadline expires with the
@@ -216,6 +222,13 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) countPinOperation(
 	client.mu.Lock()
 	client.pinOperations[int(nested.Operation)%len(client.pinOperations)]++
 	client.pinCommands = append(client.pinCommands, nested)
+	if nested.Operation == executionpin.OperationRenew && client.renewed != nil {
+		select {
+		case <-client.renewed:
+		default:
+			close(client.renewed)
+		}
+	}
 	client.mu.Unlock()
 }
 
@@ -272,6 +285,44 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) armLostAfterDecision() {
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	client.dropAfterDecision = true
+}
+
+// armLostAfterRenewal loses this gateway for good at its first commit
+// decision, once its pin renewer has renewed the request's lease through a
+// pin session.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armLostAfterRenewal() {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.renewBeforeLoss = true
+	client.renewed = make(chan struct{})
+}
+
+// loseAfterRenewal blocks the commit decision an armed renewal loss
+// targets until the renewal is answered, then loses this gateway.
+func (client *multiGroupRequestLedgerRF3RoundTripper) loseAfterRenewal(ctx context.Context, command []byte) bool {
+	outer, err := replication.OpenCommand(command)
+	if err != nil || outer.Kind() != replication.CommandTransaction {
+		return false
+	}
+	control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes())
+	if err != nil || control.Operation != distributedtxn.ReplicatedCommitCoordinator {
+		return false
+	}
+	client.mu.Lock()
+	armed, renewed := client.renewBeforeLoss, client.renewed
+	client.mu.Unlock()
+	if !armed {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+	case <-renewed:
+	}
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.renewBeforeLoss, client.disconnected = false, true
+	client.markLostLocked()
+	return true
 }
 
 // armStallBeforeDecision stalls every commit decision this gateway is about
@@ -472,6 +523,9 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	if request.Operation == shardservice.ReplicatedPropose && client.takeLostDecision(request.Command, true) {
 		return nil, io.ErrUnexpectedEOF
 	}
+	if request.Operation == shardservice.ReplicatedPropose && client.loseAfterRenewal(ctx, request.Command) {
+		return nil, io.ErrUnexpectedEOF
+	}
 	if request.Operation == shardservice.ReplicatedPropose {
 		client.mu.Lock()
 		hook := client.beforeTransaction
@@ -654,6 +708,9 @@ type multiGroupRF3DurableGateway struct {
 	ledger   *gateway.DurableRequestLedgerRF3
 	topology *gateway.DurableRequestLedgerTopologyHolder
 	client   *multiGroupRequestLedgerRF3RoundTripper
+	// pinSessions is the directory of the gateway's execution-pin session
+	// journals.
+	pinSessions string
 }
 
 func multiGroupRF3DurableCallerContext(t testing.TB, parent context.Context,
@@ -750,8 +807,9 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 	if err != nil {
 		t.Fatal(err)
 	}
+	pinSessions := t.TempDir()
 	sessions, err := gateway.NewJournaledDurableRequestExecutionPinSessionFactory(
-		native, t.TempDir(), principal,
+		native, pinSessions, principal,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -810,6 +868,7 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 	}
 	return multiGroupRF3DurableGateway{
 		sql: sql, requests: requests, native: native, ledger: ledger, topology: topology, client: client,
+		pinSessions: pinSessions,
 	}
 }
 

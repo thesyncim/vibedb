@@ -105,7 +105,7 @@ func (s *NodeStore) flushCommitHintsLocked(groups []uint64) error {
 		if errors.Is(err, seglog.ErrBackpressure) {
 			return errors.Join(ErrDurabilityBackpressure, err)
 		}
-		return errors.Join(ErrInvalid, err)
+		return s.rejectedWave("flush commit hints", wave, err)
 	}
 	if err = s.proveNamespace(); err != nil {
 		s.poisonLocked(err)

@@ -494,3 +494,40 @@ func TestClockTickAdvancesTheCommitClockToItsStamp(t *testing.T) {
 			node.CommitClock(), machine.pub.CommitClock, secondTick)
 	}
 }
+
+// TestStampEstimateBoundsTheNextStampWithoutIssuingOne reads the estimate a
+// leader's admission uses: it issues no stamp, it is above the commit clock,
+// and the stamp the next append receives is never below it, with the
+// physical clock behind or ahead of the commit clock.
+func TestStampEstimateBoundsTheNextStampWithoutIssuingOne(t *testing.T) {
+	node, _, machine := newTestNode(t, 1, []uint64{1})
+	var readings []int64
+	node.BindEntryClock(hlc.NewClock(steppedPhysical(10, 1, &readings), 0))
+	ahead := hlc.Timestamp{WallTime: 9_000_000_000, Logical: 4}
+	machine.pub.CommitClock = ahead
+	node.published.CommitClock = ahead
+	driveCampaign(t, node)
+	driveAllReady(t, node)
+	for _, data := range []string{"behind", "again"} {
+		estimate := node.StampEstimate()
+		if again := node.StampEstimate(); again != estimate || !node.CommitClock().Less(estimate) {
+			t.Fatalf("estimate %s then %s over commit clock %s", estimate, again, node.CommitClock())
+		}
+		if err := node.Propose([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		driveAllReady(t, node)
+		if stamp := machine.stamps[len(machine.stamps)-1].stamp; stamp.Less(estimate) {
+			t.Fatalf("stamp %s below the estimate %s", stamp, estimate)
+		}
+	}
+	node.BindEntryClock(hlc.NewClock(steppedPhysical(20_000_000_000, 1, &readings), 0))
+	estimate := node.StampEstimate()
+	if err := node.Propose([]byte("physical ahead")); err != nil {
+		t.Fatal(err)
+	}
+	driveAllReady(t, node)
+	if stamp := machine.stamps[len(machine.stamps)-1].stamp; estimate.WallTime <= 20_000_000_000 || stamp.Less(estimate) {
+		t.Fatalf("estimate %s, stamp %s with the physical clock ahead", estimate, stamp)
+	}
+}

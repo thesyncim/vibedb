@@ -137,31 +137,56 @@ func TestReclaimResumesPreparedAndDurableCutsWithoutReopen(t *testing.T) {
 	reclaimMinSegments, reclaimMaxSegments = 2, 2
 	t.Cleanup(func() { reclaimMinSegments, reclaimMaxSegments, reclaimPublishHook = oldMin, oldMax, nil })
 	for _, phase := range []reclaimPublishPhase{reclaimPreparedPublished, reclaimCheckpointBPublished, reclaimDurablePublished} {
-		t.Run(string(rune('0'+phase)), func(t *testing.T) {
-			e, _, _ := newReclaimableEngine(t, t.TempDir())
-			defer e.Close()
-			injected := errors.New("same-process reclaim cut")
-			reclaimPublishHook = func(got reclaimPublishPhase) error {
-				if got == phase {
-					return injected
+		for _, tickFirst := range []bool{false, true} {
+			name := string(rune('0' + phase))
+			if tickFirst {
+				name += "/tick-first"
+			}
+			t.Run(name, func(t *testing.T) {
+				e, _, _ := newReclaimableEngine(t, t.TempDir())
+				defer e.Close()
+				injected := errors.New("same-process reclaim cut")
+				reclaimPublishHook = func(got reclaimPublishPhase) error {
+					if got == phase {
+						return injected
+					}
+					return nil
 				}
-				return nil
-			}
-			if err := e.ReclaimDeadPrefix(); !errors.Is(err, injected) {
-				t.Fatalf("phase %d=%v", phase, err)
-			}
-			reclaimPublishHook = nil
-			if err := e.ReclaimDeadPrefix(); err != nil {
-				t.Fatalf("phase %d resume=%v", phase, err)
-			}
-			if e.log.state.AnchorID != 2 || len(e.log.state.Segments) != 1 || e.log.state.Segments[0].ID != 3 || len(e.reclaimAfter) != len(e.log.state.Segments) {
-				t.Fatalf("phase %d state=%+v fences=%v", phase, e.log.state, e.reclaimAfter)
-			}
-			metadata, ok := e.Metadata(1)
-			if !ok || metadata.LastIndex != 2 || metadata.FirstIndex != 3 {
-				t.Fatalf("phase %d metadata=%+v ok=%v", phase, metadata, ok)
-			}
-		})
+				if err := e.ReclaimDeadPrefix(); !errors.Is(err, injected) {
+					t.Fatalf("phase %d=%v", phase, err)
+				}
+				reclaimPublishHook = nil
+				// The engine's one-second maintenance tick resumes the same cut on
+				// the same serial lane. When it wins, this request finds the cut
+				// complete (nothing left above the threshold) or its cleanup ticket
+				// still in flight; the state checks below hold once it settles.
+				// tick-first runs that maintenance pass before the request.
+				if tickFirst {
+					e.runMetadataMaintenance()
+				}
+				switch err := e.ReclaimDeadPrefix(); {
+				case err == nil, errors.Is(err, errBoundsReclaimThreshold):
+				case errors.Is(err, errBoundsReclaimBusy):
+					e.metaMu.Lock()
+					ticket := e.cleanupTicket
+					e.metaMu.Unlock()
+					if ticket != nil {
+						if cleanupErr := <-ticket.done; cleanupErr != nil {
+							t.Fatalf("phase %d tick cleanup=%v", phase, cleanupErr)
+						}
+					}
+				default:
+					t.Fatalf("phase %d resume=%v", phase, err)
+				}
+				if e.log.state.AnchorID != 2 || len(e.log.state.Segments) != 1 || e.log.state.Segments[0].ID != 3 || len(e.reclaimAfter) != len(e.log.state.Segments) {
+					t.Fatalf("phase %d state=%+v fences=%v", phase, e.log.state, e.reclaimAfter)
+				}
+				metadata, ok := e.Metadata(1)
+				if !ok || metadata.LastIndex != 2 || metadata.FirstIndex != 3 {
+					t.Fatalf("phase %d metadata=%+v ok=%v", phase, metadata, ok)
+				}
+			})
+		}
 	}
 }
 

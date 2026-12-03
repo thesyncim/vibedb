@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -144,26 +145,79 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) openExecutionP
 	release := func() {
 		releaseOnce.Do(stripe.release)
 	}
+	session, err := factory.openLocked(ctx, execution, route, identity, terminal)
+	if err != nil || session == nil {
+		release()
+		if err != nil {
+			return nil, serviceauthz.Authority{}, nil, err
+		}
+		return nil, factory.principal, nil, nil
+	}
+	return session, factory.principal, release, nil
+}
 
+// ReopenReclaimedExecutionPinSession replaces a session the ledger-home group
+// reclaimed, which the shard reports by refusing its next command with
+// ErrRetryRetired: the session lapsed, or another controller's transition or
+// the pin's release ended it. Its journal is destroyed and a fresh session is
+// opened at a new epoch. The caller holds the identity latch the
+// OpenExecutionPinSession that returned session took.
+func (factory *JournaledDurableRequestExecutionPinSessionFactory) ReopenReclaimedExecutionPinSession(
+	ctx context.Context,
+	execution DurableRequestTypedExecutionContext,
+	route ReplicatedRoute,
+	session *NativeSession,
+) (*NativeSession, error) {
+	if factory == nil || ctx == nil || session == nil || session.journal == nil || session.pending {
+		return nil, ErrDurableRequest
+	}
+	binding, err := BuildDurableRequestExecutionPinBinding(execution)
+	pin, pinErr := executionpin.DerivePinID(binding)
+	if err != nil || pinErr != nil {
+		return nil, errors.Join(err, pinErr, ErrDurableRequestConflict)
+	}
+	identity := durableExecutionPinSessionIdentity(pin, factory.principal)
+	if session.clientID != identity {
+		return nil, ErrDurableRequestConflict
+	}
+	if err := session.journal.destroyReclaimed(); err != nil {
+		return nil, err
+	}
+	reopened, err := factory.openLocked(ctx, execution, route, identity, false)
+	if err != nil {
+		return nil, err
+	}
+	if reopened == nil {
+		return nil, ErrDurableRequestConflict
+	}
+	return reopened, nil
+}
+
+// openLocked opens the identity's session under its latch. A terminal open
+// of an absent journal returns a nil session and no error.
+func (factory *JournaledDurableRequestExecutionPinSessionFactory) openLocked(
+	ctx context.Context,
+	execution DurableRequestTypedExecutionContext,
+	route ReplicatedRoute,
+	identity replication.ID128,
+	terminal bool,
+) (*NativeSession, error) {
 	resolver := BaseRelationResolver{Relation: 1}
 	journalBinding, err := NativeSessionJournalBinding(
 		route, string(route.Distribution), string(route.Shard), execution.Recipe.Tenant,
 		resolver.Relation, serviceauthz.CapabilityExecutionPin,
 	)
 	if err != nil {
-		release()
-		return nil, serviceauthz.Authority{}, nil, err
+		return nil, err
 	}
 	journalPath, scoped, present, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
 	if err != nil {
-		release()
-		return nil, serviceauthz.Authority{}, nil, err
+		return nil, err
 	}
 	if terminal && !present {
 		// Check under the same identity latch as deletion. Concurrent terminal
 		// replay must not recreate a session that another cleanup just removed.
-		release()
-		return nil, factory.principal, nil, nil
+		return nil, nil
 	}
 	if scoped {
 		journalBinding = scopedNativeSessionJournalBinding(journalBinding)
@@ -174,8 +228,7 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) openExecutionP
 		MaxCommandBytes: replication.MaxCommandBytes, Binding: journalBinding,
 	})
 	if err != nil {
-		release()
-		return nil, serviceauthz.Authority{}, nil, err
+		return nil, err
 	}
 	session, err := NewNativeSession(NativeSessionOptions{
 		Executor: factory.executor, Route: route,
@@ -189,44 +242,37 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) openExecutionP
 		MaxCommandBytes:     replication.MaxCommandBytes,
 	})
 	if err != nil {
-		release()
-		return nil, serviceauthz.Authority{}, nil, err
+		return nil, err
 	}
 	if session.phase == nativeSessionNew && !session.pending {
 		authorized, authErr := serviceauthz.WithAuthority(ctx, factory.principal)
 		if authErr != nil {
-			release()
-			return nil, serviceauthz.Authority{}, nil, authErr
+			return nil, authErr
 		}
 		if _, openErr := session.Open(authorized, math.MaxInt64); openErr != nil && !session.pending {
-			release()
-			return nil, serviceauthz.Authority{}, nil, openErr
+			return nil, openErr
 		}
 	}
 	if session.pending {
 		pending, pendingErr := replication.OpenCommand(session.command)
 		if pendingErr != nil {
-			release()
-			return nil, serviceauthz.Authority{}, nil, pendingErr
+			return nil, pendingErr
 		}
 		if pending.Kind() == replication.CommandSessionOpen {
 			authorized, authErr := serviceauthz.WithAuthority(ctx, factory.principal)
 			if authErr != nil {
-				release()
-				return nil, serviceauthz.Authority{}, nil, authErr
+				return nil, authErr
 			}
 			if _, retryErr := session.RetryPending(authorized); retryErr != nil {
-				release()
-				return nil, serviceauthz.Authority{}, nil, retryErr
+				return nil, retryErr
 			}
 		}
 	}
 	terminalPhase := terminal && (session.phase == nativeSessionRetired || session.phase == nativeSessionReleased)
 	if session.phase != nativeSessionActive && !session.pending && !terminalPhase {
-		release()
-		return nil, serviceauthz.Authority{}, nil, ErrDurableRequestConflict
+		return nil, ErrDurableRequestConflict
 	}
-	return session, factory.principal, release, nil
+	return session, nil
 }
 
 // ExecutionPinPrincipal is the controller every session of this factory
@@ -280,13 +326,23 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) RetireTerminal
 	if err != nil {
 		return err
 	}
+	// The release that ended the request reclaims the session its lease was
+	// installed through, and a session that held no pin lapses on its own:
+	// a retired-retry refusal proves the replicated session is gone, and only
+	// the local journal remains to remove.
 	if session.pending {
 		if _, err = session.RetryPending(authorized); err != nil {
+			if errors.Is(err, replicatedstate.ErrRetryRetired) && !session.pending {
+				return session.journal.destroyReclaimed()
+			}
 			return err
 		}
 	}
 	if session.phase == nativeSessionActive {
 		if _, err = session.Retire(authorized); err != nil {
+			if errors.Is(err, replicatedstate.ErrRetryRetired) && !session.pending {
+				return session.journal.destroyReclaimed()
+			}
 			return err
 		}
 	}
