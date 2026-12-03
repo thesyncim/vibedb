@@ -191,7 +191,8 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   previous holder's session: header, retry slots, authority binding and
   their fence references, in that same entry, with no extra proposal or
   scan. A pin session never ends its pin (see the next item), so a holder
-  session ends only that way. A pin transition that changes nothing applies
+  session ends by such a takeover, by that terminal entry, or by its own
+  gateway retiring and releasing it. A pin transition that changes nothing applies
   only as a replay of the command that last wrote the record; an Acquire
   that merely matches a lease another command installed (a sessionless
   Create-and-Acquire's) is refused as an index conflict, so every applied
@@ -240,14 +241,26 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   pin, or one that reuses a request key with another binding, is refused
   and writes nothing; a Renew or Recover finds no record and is refused. A
   pin session never releases or expires a pin: those commands are refused.
-  The fault-free write is unchanged in proposals and round trips; the
-  terminal entry deletes two rows it previously rewrote and deleted. The
-  shard refuses such an Acquire at admission (or apply refuses it as a
-  conflict when the terminal entry lands first); a gateway whose Acquire is
-  refused either way and that still reads no pin returns a conflict after
-  that one proposal, and the request is read again (finding it terminal).
+  The fault-free write is unchanged in proposals and round trips. The
+  shard refuses an Acquire, Renew or Recover its pin's state refuses at
+  admission with its own refusal, `ExecutionPinRefused`, which nothing
+  else answers; apply refuses the same transition as an index conflict
+  when the terminal entry lands between admission and apply. A gateway
+  whose transition is refused either way reads the pin again. A pin still
+  present means it lost a compare-and-set, and it continues from that read;
+  an absent pin means the request ended (its terminal entry deleted the
+  pin) or never sealed this binding, so the drive stops with a conflict
+  and the caller reads the request head again, returning the outcome the
+  terminal retained. A client call that races another controller's
+  terminal therefore gets the request's committed or aborted outcome, not
+  an error. A full proposal queue or apply profile is an admission bound,
+  a different refusal: nothing was proposed and it says nothing about the
+  pin, so the gateway retries the transition within the caller's deadline
+  and never reads it as an ended request.
   The group holds at most 1,048,576 pins at once (a bound on requests in
-  flight); an Acquire over it is refused until requests finish.
+  flight); an Acquire over it is refused before Raft as an admission bound
+  and retried like any other until requests finish or the call's deadline
+  ends.
 - **Session identities end with their sessions:** a session's authority
   binding records the class its identity is bound to and is deleted in the
   entry that releases or reclaims the session, so a client that churns
