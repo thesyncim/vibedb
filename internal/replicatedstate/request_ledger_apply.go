@@ -759,7 +759,12 @@ func planRequestLedgerPutPending(plan requestLedgerCommandPlan, command requestl
 	if rows.head.Revision != command.ExpectedRevision || rows.pendingFound || rows.head.Phase != requestledger.PhaseSealed {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
-	if !rows.routePinFound || rows.routePin.Phase != requestledger.RoutePinAcquired ||
+	// A pinless wave stages with no route-pin row for the request.
+	if pending.RoutePinDigest == (requestledger.Digest{}) {
+		if rows.routePinFound {
+			return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		}
+	} else if !rows.routePinFound || rows.routePin.Phase != requestledger.RoutePinAcquired ||
 		rows.routePin.AcquiredEvidenceDigest != pending.RoutePinDigest {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
@@ -990,8 +995,16 @@ func planRequestLedgerAdvance(plan requestLedgerCommandPlan, command requestledg
 		requestledger.SameContinuation(rows.continuation, continuation) {
 		return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.continuationRaw, true), nil
 	}
-	if rows.head.Revision != command.ExpectedRevision || !rows.pendingFound ||
-		!rows.routePinFound || rows.routePin.Phase != requestledger.RoutePinAcquired ||
+	if rows.head.Revision != command.ExpectedRevision || !rows.pendingFound {
+		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+	}
+	// A pinless wave settles with no route-pin row; a pinned one settles
+	// while its acquired pin is still outstanding.
+	if rows.pending.RoutePinDigest == (requestledger.Digest{}) {
+		if rows.routePinFound {
+			return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		}
+	} else if !rows.routePinFound || rows.routePin.Phase != requestledger.RoutePinAcquired ||
 		rows.routePin.AcquiredEvidenceDigest != rows.pending.RoutePinDigest {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
@@ -1268,7 +1281,7 @@ func planRequestLedgerPrepareTerminal(
 		rows.pendingFound || !rows.continuationFound || rows.payloadBuildFound ||
 		rows.preparedFound || rows.schemaPinFound || rows.head.CleanupBuildDigest != (requestledger.Digest{}) ||
 		rows.head.OutstandingRoutePinDigest != (requestledger.Digest{}) ||
-		!rows.routePinFound || rows.routePin.Phase != requestledger.RoutePinReleased {
+		rows.routePinFound && rows.routePin.Phase != requestledger.RoutePinReleased {
 		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
 	}
 	next, err := requestledger.MarkTerminalPrepared(rows.head, rows.continuation, prepared)
@@ -1287,10 +1300,15 @@ func planRequestLedgerPrepareTerminal(
 		return plan, ErrStateCorrupt
 	}
 	preparedKey := requestledger.AppendPreparedTerminalKey(nil, command.Home, command.KeyDigest)
-	routeKey := requestledger.AppendRoutePinKey(nil, command.Home, command.KeyDigest)
-	plan.rows = append(plan.rows, newTransactionPut(preparedKey, command.Payload), newTransactionDelete(routeKey))
-	plan.delta.residentBytes += int64(len(preparedKey)+len(command.Payload)) -
-		int64(len(routeKey)+len(rows.routePinRaw))
+	plan.rows = append(plan.rows, newTransactionPut(preparedKey, command.Payload))
+	plan.delta.residentBytes += int64(len(preparedKey) + len(command.Payload))
+	if rows.routePinFound {
+		routeKey := requestledger.AppendRoutePinKey(nil, command.Home, command.KeyDigest)
+		plan.rows = append(plan.rows, newTransactionDelete(routeKey))
+		plan.delta.residentBytes -= int64(len(routeKey) + len(rows.routePinRaw))
+	} else {
+		plan.delta.rows++
+	}
 	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	return replaceRequestLedgerHead(plan, rows, next)
 }

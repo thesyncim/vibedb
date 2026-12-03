@@ -50,12 +50,19 @@ func NewContinuation(
 	cursor, observation []byte,
 ) (ContinuationRecord, error) {
 	if err := validateHead(head); err != nil || errOrNil(validatePendingWave(pending, head.TotalPlanBytes)) != nil ||
-		errOrNil(validateRoutePin(routePin)) != nil || routePin.Phase != RoutePinAcquired ||
 		head.Phase != PhaseSealed || pending.KeyDigest != head.KeyDigest ||
 		pending.RequestDigest != head.RequestDigest || pending.PlanRoot != head.PlanRoot ||
 		pending.PriorContinuationDigest != head.ContinuationDigest ||
 		pending.Revision != head.Revision || pending.WaveOrdinal != head.NextStepOrdinal ||
-		!nextRevision(head.Revision, revision) || transitionTag == 0 ||
+		!nextRevision(head.Revision, revision) || transitionTag == 0 {
+		return ContinuationRecord{}, ErrInvalidState
+	}
+	// A pinless wave settles with no route-pin record.
+	if !nonzeroDigest(pending.RoutePinDigest) {
+		if routePin.Revision != 0 || routePin.Phase != RoutePinInvalid {
+			return ContinuationRecord{}, ErrInvalidState
+		}
+	} else if errOrNil(validateRoutePin(routePin)) != nil || routePin.Phase != RoutePinAcquired ||
 		pending.RoutePinDigest != routePin.AcquiredEvidenceDigest ||
 		routePin.KeyDigest != head.KeyDigest || routePin.RequestDigest != head.RequestDigest ||
 		routePin.PlanRoot != head.PlanRoot ||
@@ -168,7 +175,6 @@ func OpenContinuation(raw []byte) (ContinuationRecord, error) {
 func validateContinuation(record ContinuationRecord) error {
 	if !nonzeroDigest(record.KeyDigest) || !nonzeroDigest(record.RequestDigest) ||
 		!nonzeroDigest(record.PlanRoot) || !nonzeroDigest(record.WaveDigest) ||
-		!nonzeroDigest(record.RoutePinDigest) ||
 		record.Revision == 0 || record.WaveRevision == 0 || record.TransitionTag == 0 ||
 		(record.SettledOrdinal == 0) != !nonzeroDigest(record.PriorContinuationDigest) ||
 		len(record.Cursor) == 0 || len(record.Cursor) > MaxContinuationCursorBytes ||

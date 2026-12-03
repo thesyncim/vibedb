@@ -131,7 +131,7 @@ func TestDurableSQLRF3InitialLeaseFirstRenewalReachesFullTerm(t *testing.T) {
 			total += count
 		}
 	}
-	if !durableSQLRenewalRoundTripsWithin(total, renewals) ||
+	if !durableSQLRenewalRoundTripsWithin(total, durableSQLTwoGroupWriteRoundTrips, renewals) ||
 		counted[shardservice.ReplicatedPropose] != durableSQLTwoGroupWriteProposals+renewals+durableSQLPinSessionProposals {
 		t.Fatalf("write with %d renewals made %d round trips (%d proposals), want %d plus the renewals' cost (%d)",
 			renewals, total, counted[shardservice.ReplicatedPropose], durableSQLTwoGroupWriteRoundTrips,

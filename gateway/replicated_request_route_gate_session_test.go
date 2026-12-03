@@ -39,12 +39,7 @@ func (proposer *lifecycleRunnerProposer) prepareRelease(ctx context.Context, rou
 	return driver.prepareRelease(ctx, route, wave, pin)
 }
 
-func (proposer *lifecycleRunnerProposer) cleanup(_ context.Context, _ ReplicatedRoute, _ DurableRequestWave, pin requestledger.RoutePinRecord) error {
-	proposer.cleanups = append(proposer.cleanups, pin)
-	if proposer.cleanupFault {
-		proposer.cleanupFault = false
-		return errLifecycleRunnerFault
-	}
+func (*lifecycleRunnerProposer) cleanup(context.Context, ReplicatedRoute, DurableRequestWave, requestledger.RoutePinRecord) error {
 	return nil
 }
 

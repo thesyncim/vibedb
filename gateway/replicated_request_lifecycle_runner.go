@@ -197,7 +197,7 @@ func (runner *DurableRequestLifecycleRunner) RunWave(
 	if err = runner.fenceWaveSideEffect(ctx, wave); err != nil {
 		return DurableRequestWaveResult{}, err
 	}
-	return runner.runAdmittedWave(ctx, wave, keyDigest)
+	return runner.runPinlessWave(ctx, wave, keyDigest)
 }
 
 // RunStagedWave admits one invocation before its payload staging writes. The
@@ -247,19 +247,13 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 		}
 	}
 	if headRow.Head.NextStepOrdinal != wave.Ordinal {
-		stage = "advanced recovery"
+		// The wave already advanced: its continuation holds the settled
+		// observation, authenticated by the wave's own command.
+		stage = "settled wave"
 		if wave.Ordinal == ^uint64(0) || headRow.Head.NextStepOrdinal != wave.Ordinal+1 {
 			return DurableRequestWaveResult{}, ErrDurableRequestConflict
 		}
-		cut, openErr := runner.advancedWaveCut(ctx, wave)
-		if openErr != nil || cut.route.WaveOrdinal != wave.Ordinal {
-			return DurableRequestWaveResult{}, errors.Join(openErr, ErrDurableRequestConflict)
-		}
-		retained, openErr := runner.openAdvancedWave(ctx, wave, cut, uint64(len(wave.Target)))
-		if openErr != nil || !bytes.Equal(retained.Target, wave.Target) || !bytes.Equal(retained.Command, wave.Command) {
-			return DurableRequestWaveResult{}, errors.Join(openErr, ErrDurableRequestConflict)
-		}
-		return runner.runAdmittedWave(ctx, retained, keyDigest)
+		return runner.runPinlessWave(ctx, wave, keyDigest)
 	}
 	stage = "payload"
 	var payload DurableRequestDynamicPayload
@@ -279,7 +273,7 @@ func (runner *DurableRequestLifecycleRunner) RunStagedWave(ctx context.Context, 
 		return DurableRequestWaveResult{}, err
 	}
 	stage = "admitted work"
-	return runner.runAdmittedWave(ctx, wave, keyDigest)
+	return runner.runPinlessWave(ctx, wave, keyDigest)
 }
 
 func (runner *DurableRequestLifecycleRunner) runAdmittedWave(ctx context.Context, wave DurableRequestWave, keyDigest requestledger.Digest) (_ DurableRequestWaveResult, failure error) {

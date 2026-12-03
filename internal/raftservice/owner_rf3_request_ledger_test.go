@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
-	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -132,13 +132,20 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// its first commit decision: the decision wave is staged in the ledger and
 	// never reaches the coordinator group.
 	dropBeforeDecision bool
-	hidden             bool
-	hiddenMember       int
-	disconnected       bool
-	trace              []multiGroupRequestLedgerRF3Trace
-	nativeTrace        [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
-	nativeNext         int
-	nativeCount        int
+	// beforeTransaction, when set, runs before every transaction proposal
+	// this caller sends, with the target group and the operation; a test
+	// blocks in it to order other work between two waves.
+	beforeTransaction func(group int, operation distributedtxn.ReplicatedOperation)
+	// applies are the transaction entries this caller saw a group apply
+	// that prepared or published a participant.
+	applies      []txnHistoryApply
+	hidden       bool
+	hiddenMember int
+	disconnected bool
+	trace        []multiGroupRequestLedgerRF3Trace
+	nativeTrace  [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
+	nativeNext   int
+	nativeCount  int
 	// roundTrips counts, by operation, the round trips this caller made that
 	// a member answered for itself: a NotLeader redirect, an outcome-unknown
 	// reply or a transport failure is not counted.
@@ -360,6 +367,19 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	if request.Operation == shardservice.ReplicatedPropose && client.takeLostDecision(request.Command, true) {
 		return nil, io.ErrUnexpectedEOF
 	}
+	if request.Operation == shardservice.ReplicatedPropose {
+		client.mu.Lock()
+		hook := client.beforeTransaction
+		client.mu.Unlock()
+		if hook != nil {
+			if outer, err := replication.OpenCommand(request.Command); err == nil &&
+				outer.Kind() == replication.CommandTransaction {
+				if control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes()); err == nil {
+					hook(group, control.Operation)
+				}
+			}
+		}
+	}
 	var trace multiGroupRequestLedgerRF3Trace
 	ledgerProposal := false
 	if request.Operation == shardservice.ReplicatedPropose {
@@ -396,6 +416,10 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	}
 	if err != nil {
 		return nil, errors.Join(err, serverErr)
+	}
+	if request.Operation == shardservice.ReplicatedPropose && response != nil &&
+		response.Kind == shardservice.ReplicatedCompletion {
+		client.recordTransactionApply(group, request.Command, response.Completion)
 	}
 	if request.Operation == shardservice.ReplicatedPropose && response != nil &&
 		response.Kind == shardservice.ReplicatedCompletion && client.takeLostDecision(request.Command, false) {

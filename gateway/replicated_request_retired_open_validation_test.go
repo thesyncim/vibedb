@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -212,4 +213,41 @@ func TestDurableRequestSupersededOpenRefusalClassification(t *testing.T) {
 			t.Errorf("%s: recoverable=%t, want %t", test.name, got, test.want)
 		}
 	}
+}
+
+// retiredOpenWaveLedger adds the one atomic wave-cut read used by the
+// retired-Open recovery path to the lifecycle fixture and counts those reads.
+type retiredOpenWaveLedger struct {
+	*lifecycleRunnerLedger
+	mu    sync.Mutex
+	reads int
+}
+
+func (ledger *retiredOpenWaveLedger) ReadWaveCut(
+	_ context.Context,
+	_ DurableRequestLedgerHome,
+	key requestledger.RequestKey,
+	steps []requestledger.StepRef,
+) (durableRequestWaveReadCut, error) {
+	ledger.mu.Lock()
+	defer ledger.mu.Unlock()
+	if key != ledger.head.Key {
+		return durableRequestWaveReadCut{}, ErrDurableRequestConflict
+	}
+	ledger.reads++
+	route := ledger.route
+	route.Command, route.Completion = bytes.Clone(route.Command), bytes.Clone(route.Completion)
+	pending := ledger.pending
+	pending.Steps = append(steps[:0], pending.Steps...)
+	head := ledger.head
+	head.InlinePlan = bytes.Clone(head.InlinePlan)
+	return durableRequestWaveReadCut{
+		Head: head, Route: route, Pending: pending, Applied: ledger.head.Revision,
+	}, nil
+}
+
+func (ledger *retiredOpenWaveLedger) readCount() int {
+	ledger.mu.Lock()
+	defer ledger.mu.Unlock()
+	return ledger.reads
 }

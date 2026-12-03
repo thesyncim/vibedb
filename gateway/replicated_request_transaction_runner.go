@@ -194,7 +194,7 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 	// Require its retained payload witness explicitly; an acquired/pending route
 	// without that witness resumes through the current ordinal's staged path.
 	if head.CleanupBuildDigest != (requestledger.Digest{}) &&
-		(head.OutstandingRoutePinDigest != (requestledger.Digest{}) || head.CleanupNextChunk == 0) {
+		head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
 		stage = "advanced wave recovery"
 		execution, err = runner.refreshExecutionPin(ctx, execution)
 		if err != nil {

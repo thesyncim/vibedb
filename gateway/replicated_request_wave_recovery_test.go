@@ -4,13 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"github.com/thesyncim/vibedb/internal/routegate"
 )
 
 // Compose the real dynamic payload store with the existing deterministic
@@ -24,28 +23,6 @@ type advancedWaveLedger struct {
 
 func (l *advancedWaveLedger) ApplyCAS(ctx context.Context, home DurableRequestLedgerHome, key requestledger.RequestKey, cas DurableRequestLifecycleCAS) (DurableRequestLifecycleCASResult, error) {
 	switch cas.Operation {
-	case requestledger.OperationReleaseRoutePinCleanupPayload:
-		// The fused release and first cleanup chunk apply as one entry: an
-		// injected fault at either step loses the reply after both applied.
-		fault := l.fault
-		l.fault = requestledger.OperationInvalid
-		release := cas
-		release.Operation, release.Revision = requestledger.OperationRecordRoutePinReleased, cas.ExpectedRevision+1
-		result, err := l.lifecycleRunnerLedger.ApplyCAS(ctx, home, key, release)
-		if err == nil {
-			cleanup := cas
-			cleanup.Operation, cleanup.ExpectedRevision = requestledger.OperationCleanupPayload, cas.ExpectedRevision+1
-			cleanup.Head = l.head
-			l.payload.head = l.head
-			result, err = l.payload.ApplyCAS(ctx, home, key, cleanup)
-			l.head, l.build = l.payload.head, l.payload.build
-		}
-		if err == nil && (fault == requestledger.OperationRecordRoutePinReleased ||
-			fault == requestledger.OperationCleanupPayload || fault == cas.Operation) {
-			return DurableRequestLifecycleCASResult{}, errLifecycleRunnerFault
-		}
-		l.fault = fault
-		return result, err
 	case requestledger.OperationBeginPayloadBuild, requestledger.OperationStagePayloadChunk, requestledger.OperationSealPayload, requestledger.OperationCleanupPayload, requestledger.OperationStageSinglePayload:
 		if cas.Operation != requestledger.OperationCleanupPayload {
 			l.stageWrites++
@@ -69,52 +46,36 @@ func (l *advancedWaveLedger) ReadRow(ctx context.Context, home DurableRequestLed
 	}
 }
 
-type advancedWaveTargetStream struct {
-	target   DurableRequestLogicalTarget
-	consumed bool
-}
-
-func (s *advancedWaveTargetStream) Reset() error { s.consumed = false; return nil }
-func (s *advancedWaveTargetStream) Next() bool {
-	if s.consumed {
-		return false
+// newAdvancedWaveRunner returns a runner over the real payload store whose
+// ledger loses the reply of the first fault operation after applying it.
+func newAdvancedWaveRunner(t *testing.T, fault requestledger.Operation) (
+	*DurableRequestLifecycleRunner, *advancedWaveLedger, *lifecycleRunnerProposer, DurableRequestWave, ReplicatedRoute,
+) {
+	t.Helper()
+	wave, head, route := lifecycleRunnerFixture(t)
+	events := new(lifecycleRunnerEvents)
+	ledger := &advancedWaveLedger{lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events, fault: fault},
+		payload: dynamicPayloadLedger{chunks: make(map[uint64]requestledger.PayloadChunkRecord)}}
+	proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1, attempts: make(map[replication.CommandKind][][]byte)}
+	runner, err := newDurableRequestLifecycleRunner(ledger, &lifecycleRunnerResolver{route: route, events: events}, proposer)
+	if err != nil {
+		t.Fatal(err)
 	}
-	s.consumed = true
-	return true
-}
-func (s *advancedWaveTargetStream) Current() DurableRequestLogicalTarget {
-	return s.target
-}
-func (*advancedWaveTargetStream) Err() error         { return nil }
-func (*advancedWaveTargetStream) BufferedBytes() int { return 0 }
-func (s *advancedWaveTargetStream) Complete() bool   { return s.consumed }
-
-func advancedExecution(wave DurableRequestWave) DurableRequestTypedExecutionContext {
-	return DurableRequestTypedExecutionContext{
-		Home: wave.Home, Key: DurableRequestLedgerKey{RequestKey: wave.Key},
-		Recipe: DurableRequestRecipe{Identity: wave.Identity, Tenant: wave.Tenant, TargetCount: 1,
-			Contract: DurableRequestExecutionContract{PinID: wave.PinID, PinDigest: replication.Digest(wave.Binding)}},
-		Targets:           &advancedWaveTargetStream{target: wave.LogicalTarget},
-		ExecutionPinRoute: wave.ExecutionPinRoute, ExecutionPinLease: wave.ExecutionPinLease,
-	}
+	wave.Step, wave.Build = requestledger.StepRef{}, requestledger.PayloadBuildRecord{}
+	return runner, ledger, proposer, wave, route
 }
 
-// Observe the outer runner's recovery dispatch, then resume the exact fixture
-// wave through the real lifecycle and payload store. Stop after that wave: the
+// Observe the outer runner's dispatch, then resume the exact fixture wave
+// through the real lifecycle and payload store. Stop after that wave: the
 // fixture command is a mutation, not a complete distributed transaction.
-type preAdvanceDispatchWaves struct {
-	runner                     *DurableRequestLifecycleRunner
-	wave                       DurableRequestWave
-	advancedCalls, normalCalls int
+type pendingDispatchWaves struct {
+	runner *DurableRequestLifecycleRunner
+	wave   DurableRequestWave
+	calls  int
 }
 
-func (w *preAdvanceDispatchWaves) ResumeAdvancedWave(context.Context, DurableRequestTypedExecutionContext) error {
-	w.advancedCalls++
-	return ErrDurableRequestConflict
-}
-
-func (w *preAdvanceDispatchWaves) RunStagedWave(ctx context.Context, _ DurableRequestWave) (DurableRequestWaveResult, error) {
-	w.normalCalls++
+func (w *pendingDispatchWaves) RunStagedWave(ctx context.Context, _ DurableRequestWave) (DurableRequestWaveResult, error) {
+	w.calls++
 	result, err := w.runner.RunStagedWave(ctx, w.wave)
 	if err != nil {
 		return result, err
@@ -122,47 +83,32 @@ func (w *preAdvanceDispatchWaves) RunStagedWave(ctx context.Context, _ DurableRe
 	return result, errDynamicPayloadFault
 }
 
-func TestDurableRequestDistributedRunnerResumesPreAdvanceRoute(t *testing.T) {
-	for _, cut := range []requestledger.Operation{requestledger.OperationRecordRoutePinAcquiredPutPending} {
-		t.Run(fmt.Sprint(cut), func(t *testing.T) {
-			wave, head, route := lifecycleRunnerFixture(t)
-			events := new(lifecycleRunnerEvents)
-			ledger := &advancedWaveLedger{lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events, fault: cut},
-				payload: dynamicPayloadLedger{chunks: make(map[uint64]requestledger.PayloadChunkRecord)}}
-			proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1, attempts: make(map[replication.CommandKind][][]byte)}
-			resolver := &lifecycleRunnerResolver{route: route, events: events}
-			inner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wave.Step, wave.Build = requestledger.StepRef{}, requestledger.PayloadBuildRecord{}
-			if _, err = inner.RunStagedWave(t.Context(), wave); !errors.Is(err, errLifecycleRunnerFault) {
-				t.Fatal(err)
-			}
-			if ledger.route.Phase != requestledger.RoutePinAcquired || ledger.head.OutstandingRoutePinDigest != (requestledger.Digest{}) || ledger.head.CleanupBuildDigest != (requestledger.Digest{}) || ledger.head.NextStepOrdinal != wave.Ordinal {
-				t.Fatal("fixture did not retain the exact pre-advance route/head state")
-			}
-			inner, err = newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-			if err != nil {
-				t.Fatal(err)
-			}
-			waves := &preAdvanceDispatchWaves{runner: inner, wave: wave}
-			outer, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves,
-				distributedRunnerPayloads{}, &distributedRunnerTerminal{}, distributedRunnerAuthority{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			execution := typedExecutionFixture(t)
-			execution.Recipe.Contract.CommitFinalWaveCount, execution.Recipe.Contract.AbortFinalWaveCount = 8, 11
-			execution, _ = bindTypedExecutionPin(t, execution, route)
-			_, err = outer.RunTyped(t.Context(), execution)
-			if !errors.Is(err, errDynamicPayloadFault) || waves.advancedCalls != 0 || waves.normalCalls != 1 {
-				t.Fatalf("advanced=%d normal=%d err=%v", waves.advancedCalls, waves.normalCalls, err)
-			}
-			if ledger.head.NextStepOrdinal != wave.Ordinal+1 || ledger.route.Phase != requestledger.RoutePinReleased || ledger.head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
-				t.Fatal("ordinary retry did not finish retained wave")
-			}
-		})
+// TestDurableRequestDistributedRunnerResumesPendingWave proves a drive that
+// finds a staged wave's pending work resumes it through the ordinary staged
+// path: the payload store reproduces the identical step for the existing
+// pending row and the wave advances.
+func TestDurableRequestDistributedRunnerResumesPendingWave(t *testing.T) {
+	inner, ledger, _, wave, route := newAdvancedWaveRunner(t, requestledger.OperationPutPending)
+	if _, err := inner.RunStagedWave(t.Context(), wave); !errors.Is(err, errLifecycleRunnerFault) {
+		t.Fatal(err)
+	}
+	if ledger.pending.Revision == 0 || ledger.head.CleanupBuildDigest != (requestledger.Digest{}) || ledger.head.NextStepOrdinal != wave.Ordinal {
+		t.Fatal("fixture did not retain the exact pending head state")
+	}
+	waves := &pendingDispatchWaves{runner: inner, wave: wave}
+	outer, err := newDurableRequestDistributedRunner(ledger, distributedRunnerResolver{base: route}, waves,
+		distributedRunnerPayloads{}, &distributedRunnerTerminal{}, distributedRunnerAuthority{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execution := typedExecutionFixture(t)
+	execution.Recipe.Contract.CommitFinalWaveCount, execution.Recipe.Contract.AbortFinalWaveCount = 8, 11
+	execution, _ = bindTypedExecutionPin(t, execution, route)
+	if _, err = outer.RunTyped(t.Context(), execution); !errors.Is(err, errDynamicPayloadFault) || waves.calls != 1 {
+		t.Fatalf("staged calls=%d err=%v", waves.calls, err)
+	}
+	if ledger.head.NextStepOrdinal != wave.Ordinal+1 || ledger.pending.Revision != 0 {
+		t.Fatal("ordinary retry did not finish the pending wave")
 	}
 }
 
@@ -197,138 +143,102 @@ func TestDurableRequestStagedWaveRejectsByteBoundsBeforeAdmission(t *testing.T) 
 	}
 }
 
-func TestDurableRequestStagedWaveResumesAdvancedReleaseWithoutRestaging(t *testing.T) {
-	for _, cut := range []struct {
-		name      string
-		operation requestledger.Operation
-		proposal  bool
-	}{
-		{"advance-and-release-intent", requestledger.OperationAdvanceBeginRoutePinRelease, false},
-		{"release-proposal", requestledger.OperationInvalid, true},
-		{"release-proof", requestledger.OperationRecordRoutePinReleased, false},
-	} {
-		for _, typed := range []bool{false, true} {
-			t.Run(cut.name+map[bool]string{false: "/same-invocation", true: "/typed-restart"}[typed], func(t *testing.T) {
-				wave, head, route := lifecycleRunnerFixture(t)
-				events := new(lifecycleRunnerEvents)
-				ledger := &advancedWaveLedger{lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events, fault: cut.operation},
-					payload: dynamicPayloadLedger{chunks: make(map[uint64]requestledger.PayloadChunkRecord)}}
-				resolver := &lifecycleRunnerResolver{route: route, events: events}
-				proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1, attempts: make(map[replication.CommandKind][][]byte)}
-				if cut.proposal {
-					proposer.faultKind, proposer.faultGate = int(replication.CommandRouteGate), routegate.OperationReleaseShared
-				}
-				runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-				if err != nil {
-					t.Fatal(err)
-				}
-				settles := 0
-				transition, cursor := wave.Transition, wave.Cursor
-				wave.Step, wave.Build = requestledger.StepRef{}, requestledger.PayloadBuildRecord{}
-				wave.Transition, wave.Cursor = 0, nil
-				wave.Settle = func([]byte) (uint32, []byte, error) { settles++; return transition, cursor, nil }
-				if _, err = runner.RunStagedWave(t.Context(), wave); !errors.Is(err, errLifecycleRunnerFault) {
-					t.Fatalf("first: %v", err)
-				}
-				// A lost release proof lost the fused release-and-cleanup reply:
-				// the release and the first cleanup chunk both applied.
-				cleaned := cut.operation == requestledger.OperationRecordRoutePinReleased
-				if ledger.head.NextStepOrdinal != wave.Ordinal+1 ||
-					(ledger.head.CleanupBuildDigest == (requestledger.Digest{})) != cleaned || settles != 1 {
-					t.Fatal("did not reach retained advanced state")
-				}
-				if cleaned {
-					// Nothing is left for advanced recovery: the route is
-					// released, the payload reclaimed, and the settled result
-					// is durable in the continuation. A re-drive reads the head
-					// and moves to the next ordinal instead of resuming this one.
-					if ledger.head.OutstandingRoutePinDigest != (requestledger.Digest{}) ||
-						ledger.route.Phase != requestledger.RoutePinReleased ||
-						len(ledger.payload.chunks) != 0 || ledger.payload.build != (requestledger.PayloadBuildRecord{}) ||
-						ledger.continuation.SettledOrdinal != wave.Ordinal || len(ledger.continuation.Observation) == 0 {
-						t.Fatal("fused release left work for advanced recovery")
-					}
-					return
-				}
-				writes, work := ledger.stageWrites, len(proposer.attempts[replication.CommandMutationBatch])
-				observation := bytes.Clone(ledger.continuation.Observation)
-				// New runner has no process-local admission or staging state.
-				runner, err = newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-				if err != nil {
-					t.Fatal(err)
-				}
-				// A restarted call never inherits the old invocation's admission.
-				proposer.fenceFaultAt = proposer.fenceCalls + 1
-				if err = runner.ResumeAdvancedWave(t.Context(), advancedExecution(wave)); !errors.Is(err, ErrDurableRequestConflict) {
-					t.Fatalf("expired recovery admission: %v", err)
-				}
-				if ledger.stageWrites != writes || len(proposer.attempts[replication.CommandMutationBatch]) != work {
-					t.Fatal("expired recovery staged or submitted work")
-				}
-				proposer.fenceFaultAt = 0
-				if typed {
-					err = runner.ResumeAdvancedWave(t.Context(), advancedExecution(wave))
-				} else {
-					_, err = runner.RunStagedWave(t.Context(), wave)
-				}
-				if err != nil {
-					t.Fatalf("resume: %v", err)
-				}
-				if ledger.stageWrites != writes || len(proposer.attempts[replication.CommandMutationBatch]) != work || settles != 1 || !bytes.Equal(observation, ledger.continuation.Observation) {
-					t.Fatal("resume restaged, reproposed, or resettled work")
-				}
-				if ledger.head.OutstandingRoutePinDigest != (requestledger.Digest{}) || ledger.route.Phase != requestledger.RoutePinReleased {
-					t.Fatal("route not released")
-				}
-				store, _ := NewDurableRequestDynamicPayloadStore(ledger)
-				if _, err = store.Cleanup(t.Context(), wave.Home, wave.Key); err != nil {
-					t.Fatal(err)
-				}
-				if ledger.head.CleanupBuildDigest != (requestledger.Digest{}) || len(ledger.payload.chunks) != 0 || ledger.payload.build != (requestledger.PayloadBuildRecord{}) {
-					t.Fatal("payload not reclaimed")
-				}
-			})
+// TestDurableRequestStagedWaveResumesAdvancedWithoutRestaging loses the
+// Advance reply of a staged wave and proves a restarted runner answers the
+// retry from the continuation: it needs a fresh fence, never restages,
+// reproposes or resettles, returns the settled observation, and leaves the
+// payload for cleanup, after which the same retry still answers.
+func TestDurableRequestStagedWaveResumesAdvancedWithoutRestaging(t *testing.T) {
+	runner, ledger, proposer, wave, _ := newAdvancedWaveRunner(t, requestledger.OperationAdvance)
+	settles := 0
+	transition, cursor := wave.Transition, wave.Cursor
+	wave.Transition, wave.Cursor = 0, nil
+	wave.Settle = func([]byte) (uint32, []byte, error) { settles++; return transition, cursor, nil }
+	if _, err := runner.RunStagedWave(t.Context(), wave); !errors.Is(err, errLifecycleRunnerFault) {
+		t.Fatalf("first: %v", err)
+	}
+	if ledger.head.NextStepOrdinal != wave.Ordinal+1 || ledger.head.CleanupBuildDigest == (requestledger.Digest{}) || settles != 1 {
+		t.Fatal("did not reach the advanced state with a retained payload")
+	}
+	writes, work := ledger.stageWrites, len(proposer.attempts[replication.CommandMutationBatch])
+	observation := bytes.Clone(ledger.continuation.Observation)
+	// A new runner has no process-local admission or staging state, and a
+	// restarted call never inherits the old invocation's admission.
+	runner, err := newDurableRequestLifecycleRunner(ledger, runner.resolver, proposer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proposer.fenceFaultAt = proposer.fenceCalls + 1
+	if _, err = runner.RunStagedWave(t.Context(), wave); !errors.Is(err, ErrDurableRequestConflict) {
+		t.Fatalf("expired admission: %v", err)
+	}
+	proposer.fenceFaultAt = 0
+	store, err := NewDurableRequestDynamicPayloadStore(ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cleaned := range []bool{false, true} {
+		if cleaned {
+			if _, err = store.Cleanup(t.Context(), wave.Home, wave.Key); err != nil {
+				t.Fatal(err)
+			}
+			if ledger.head.CleanupBuildDigest != (requestledger.Digest{}) || len(ledger.payload.chunks) != 0 ||
+				ledger.payload.build != (requestledger.PayloadBuildRecord{}) {
+				t.Fatal("payload not reclaimed")
+			}
+		}
+		result, err := runner.RunStagedWave(t.Context(), wave)
+		if err != nil {
+			t.Fatalf("resume after cleanup=%t: %v", cleaned, err)
+		}
+		if ledger.stageWrites != writes || len(proposer.attempts[replication.CommandMutationBatch]) != work ||
+			settles != 1 || !bytes.Equal(result.Observation, observation) ||
+			result.Head.Head.NextStepOrdinal != wave.Ordinal+1 {
+			t.Fatalf("resume after cleanup=%t restaged, reproposed, resettled, or changed its answer", cleaned)
 		}
 	}
 }
 
-func TestDurableRequestAdvancedPayloadRejectsSubstitutedWitnesses(t *testing.T) {
-	wave, head, route := lifecycleRunnerFixture(t)
-	events := new(lifecycleRunnerEvents)
-	ledger := &advancedWaveLedger{lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events, fault: requestledger.OperationAdvanceBeginRoutePinRelease},
-		payload: dynamicPayloadLedger{chunks: make(map[uint64]requestledger.PayloadChunkRecord)}}
-	proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1, attempts: make(map[replication.CommandKind][][]byte)}
-	runner, err := newDurableRequestLifecycleRunner(ledger, &lifecycleRunnerResolver{route: route, events: events}, proposer)
+// TestDurableRequestSettledWaveRejectsSubstitutedWitnesses proves a retry of
+// an advanced wave answers only from a continuation whose settled ordinal,
+// revision, route witness and completion all match the wave's own command.
+func TestDurableRequestSettledWaveRejectsSubstitutedWitnesses(t *testing.T) {
+	runner, ledger, _, wave, route := newAdvancedWaveRunner(t, requestledger.OperationAdvance)
+	if _, err := runner.RunStagedWave(t.Context(), wave); !errors.Is(err, errLifecycleRunnerFault) {
+		t.Fatal(err)
+	}
+	// The same mutation at another client sequence: a valid command whose
+	// completion is not this wave's.
+	other := replicatedTransactionCommandHeader(route, wave.Tenant, wave.Identity.RetryHome, replication.ID128{7}, 1, 2)
+	other.Kind, other.Batches = replication.CommandMutationBatch, wave.LogicalTarget.Batches
+	other.Fingerprint = nativeCommandFingerprint(other)
+	otherCommand, err := replication.AppendCommand(nil, other)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wave.Step, wave.Build = requestledger.StepRef{}, requestledger.PayloadBuildRecord{}
-	if _, err = runner.RunStagedWave(t.Context(), wave); !errors.Is(err, errLifecycleRunnerFault) {
-		t.Fatal(err)
-	}
-	cut, err := runner.advancedWaveCut(t.Context(), wave)
+	otherView, err := replication.OpenCommand(otherCommand)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = runner.openAdvancedWave(t.Context(), wave, cut, uint64(len(wave.Target))); err != nil {
-		t.Fatal(err)
-	}
-	for _, mutate := range []func(*durableAdvancedWaveCut){
-		func(c *durableAdvancedWaveCut) { c.head.CleanupBuildDigest[0] ^= 1 },
-		func(c *durableAdvancedWaveCut) { c.head.NextStepOrdinal++ },
-		func(c *durableAdvancedWaveCut) { c.head.CleanupNextChunk++ },
-		func(c *durableAdvancedWaveCut) { c.route.PriorContinuationDigest[0] ^= 1 },
-		func(c *durableAdvancedWaveCut) { c.continuation.RoutePinDigest[0] ^= 1 },
-		func(c *durableAdvancedWaveCut) { c.continuation.WaveRevision++ },
-		func(c *durableAdvancedWaveCut) {
-			c.continuation.Observation = bytes.Clone(c.continuation.Observation)
-			c.continuation.Observation[0] ^= 1
-		},
+	otherCompletion := lifecycleRunnerCompletion(t, otherView)
+	settled := ledger.continuation
+	for name, substitute := range map[string]func(*requestledger.ContinuationRecord, *DurableRequestWave){
+		"ordinal":    func(c *requestledger.ContinuationRecord, _ *DurableRequestWave) { c.SettledOrdinal++ },
+		"revision":   func(c *requestledger.ContinuationRecord, _ *DurableRequestWave) { c.WaveRevision++ },
+		"route":      func(c *requestledger.ContinuationRecord, _ *DurableRequestWave) { c.RoutePinDigest[0] ^= 1 },
+		"completion": func(c *requestledger.ContinuationRecord, _ *DurableRequestWave) { c.Observation = otherCompletion },
+		"command":    func(_ *requestledger.ContinuationRecord, w *DurableRequestWave) { w.Command = otherCommand },
 	} {
-		bad := cut
-		mutate(&bad)
-		if _, err = runner.openAdvancedWave(t.Context(), wave, bad, uint64(len(wave.Target))); err == nil {
-			t.Fatal("substituted recovery witness accepted")
+		ledger.continuation, ledger.continuation.Observation = settled, bytes.Clone(settled.Observation)
+		retry := wave
+		substitute(&ledger.continuation, &retry)
+		if _, err = runner.RunStagedWave(t.Context(), retry); !errors.Is(err, ErrDurableRequestConflict) ||
+			!strings.Contains(err.Error(), "settled observation") {
+			t.Fatalf("%s: substituted witness accepted: %v", name, err)
 		}
+	}
+	ledger.continuation = settled
+	if _, err = runner.RunStagedWave(t.Context(), wave); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -154,6 +154,13 @@ See [durability](durability.md) for per-platform sync barriers.
   the group holds the split before its seal, or the move at four voters,
   until it settles
   ([transaction barriers](design/topology-changes.md#transaction-barriers)).
+  A schema change or `DROP TABLE` drains each of the table's groups and
+  waits for every transaction prepared there; an abandoned one holds the
+  drain until the recovery driver settles it (about the 20 s execution-pin
+  lease plus one pass). While a drain is pending or active, a write that
+  would prepare or apply on that group votes no and its client gets
+  `40001`
+  ([exactly-once writes](design/exactly-once-writes.md)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`

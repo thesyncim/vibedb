@@ -450,6 +450,11 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 		default:
 			return fmt.Errorf("%w: request ledger route pin phase", ErrStateCorrupt)
 		}
+	} else if scan.head.OutstandingRoutePinDigest != (requestledger.Digest{}) ||
+		scan.pendingFound && scan.pending.RoutePinDigest != (requestledger.Digest{}) {
+		// Without a route-pin row every wave is pinless: nothing is outstanding
+		// and the pending wave names no pin.
+		return fmt.Errorf("%w: request ledger pinless wave", ErrStateCorrupt)
 	}
 	if scan.preparedFound != (scan.head.Phase == requestledger.PhasePrepared) ||
 		scan.preparedFound && (scan.prepared.KeyDigest != scan.head.KeyDigest ||

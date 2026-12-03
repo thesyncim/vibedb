@@ -268,23 +268,25 @@ func (ledger *refusingLifecycleLedger) ApplyCAS(
 	return ledger.lifecycleRunnerLedger.ApplyCAS(ctx, home, key, cas)
 }
 
-func TestDurableRequestLifecycleRouteCASNamesLedgerRefusal(t *testing.T) {
-	wave, head, route := lifecycleRunnerFixture(t)
-	events := new(lifecycleRunnerEvents)
-	ledger := &refusingLifecycleLedger{
-		lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events},
-		operation:             requestledger.OperationBeginRoutePinAcquire,
-		code:                  replicatedstate.ResultRequestLedgerWrongRange,
+func TestDurableRequestLifecycleWaveCASNamesLedgerRefusal(t *testing.T) {
+	for _, operation := range []requestledger.Operation{requestledger.OperationPutPending, requestledger.OperationAdvance} {
+		wave, head, route := lifecycleRunnerFixture(t)
+		events := new(lifecycleRunnerEvents)
+		ledger := &refusingLifecycleLedger{
+			lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events},
+			operation:             operation,
+			code:                  replicatedstate.ResultRequestLedgerWrongRange,
+		}
+		resolver := &lifecycleRunnerResolver{route: route, events: events}
+		proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1,
+			attempts: make(map[replication.CommandKind][][]byte)}
+		runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = runner.RunWave(t.Context(), wave)
+		requireDurableRequestStall(t, err, DurableRequestStallLedgerWrongRange)
 	}
-	resolver := &lifecycleRunnerResolver{route: route, events: events}
-	proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1,
-		attempts: make(map[replication.CommandKind][][]byte)}
-	runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = runner.RunWave(t.Context(), wave)
-	requireDurableRequestStall(t, err, DurableRequestStallLedgerWrongRange)
 }
 
 func TestDurableRequestLifecycleSettlementPassesParticipantRefusal(t *testing.T) {

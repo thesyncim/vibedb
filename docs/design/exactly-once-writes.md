@@ -61,14 +61,25 @@ stateDiagram-v2
 
 Once **Sealed**, recovery replays immutable plan pages without re-planning SQL.
 Work executes in **waves** (≤256 steps/wave) fenced by:
-- **Route-gate sessions (`AcquireShared`/`ReleaseShared` vs `BeginExclusive`/
-  `ReleaseExclusive`):** Request waves take the shared gate; only schema DDL
-  takes the exclusive gate, so waves are ordered against schema drains.
-  Splits and replica moves take no route gate: a split waits at its seal
-  while the source holds exactly-once sessions (`sessions_held`), and both a
-  split's seal and a move's ownership step wait while the group holds an open
-  transaction (`source_transactions_active`). Route-pin rows in the ledger
-  make every step resumable.
+- **Participant fences:** a wave is PutPending,
+  the participant command, then Advance; it takes no route-gate pin. Every
+  participant command carries its group's schema, ownership, routing and
+  membership fences, so a command routed before a schema change, split or
+  ownership step is refused as stale at admission and applies nothing.
+  Schema DDL and table retirement drain each group with the exclusive gate
+  (`BeginExclusive`/`ReleaseExclusive`). A participant prepared on the group
+  holds that drain pending until its apply-release or abort-release, and a
+  stage-prepare, coordinator begin or single-target direct apply that
+  arrives while the drain is pending or active votes no (SQLSTATE 40001 to
+  the client), so new transactions never starve a drain and no wave of a
+  prepared transaction waits behind one. Release-direction commands are
+  never refused. A committed table retirement keeps its drains active until
+  the group is reclaimed. Splits and replica moves take no route gate: a
+  split waits at its seal while the source holds exactly-once sessions
+  (`sessions_held`), and both a split's seal and a move's ownership step
+  wait while the group holds an open transaction
+  (`source_transactions_active`). Pending and continuation rows in the
+  ledger make every step resumable.
 - **Execution pins:** A lease is a controller epoch and an expiry on the
   ledger-home group's replicated commit clock
   ([commit clock](reads-and-time.md#entry-timestamps-and-the-commit-clock)).
@@ -126,8 +137,7 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Fused ledger steps:** two sequences a fault-free wave always proposes
   back to back are one command each. A payload of one chunk is begun,
   staged and sealed by StageSinglePayload; a payload of more chunks keeps
-  the three-step path. The route-pin release and the first payload-cleanup
-  chunk are one ReleaseRoutePinCleanupPayload. Apply runs each replaced
+  the three-step path. Apply runs each replaced
   command's own transition, in order, against the rows the previous one
   left, so the durable records and byte accounting equal the sequence's; a
   step that does not apply leaves nothing. An exact replay after a lost
@@ -161,16 +171,14 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   three separately, so a head never rests in Prepared and there is no
   partial terminal to resume: the terminal is prepared, released and
   published by that one entry or not at all.
-- **Route-session cleanup once per drive:** a wave ends by retiring and
-  releasing its route session, and its released route-pin row stays the
-  cleanup witness until the next wave replaces it. The next wave of the same
-  drive carries the digest of the record it cleaned and skips the cleanup for
-  exactly that record; a drive without it (a replay, or another gateway that
-  took over after the release proof) retires and releases the session
-  before replacing the row.
+- **Settled waves answer from the continuation:** a wave retried after its
+  Advance applied proposes nothing; the continuation row holds the settled
+  completion, which the wave's own command authenticates, so the answer
+  needs neither the payload rows (cleanup may already have removed them)
+  nor another participant proposal.
 - **Replies that name the next head:** every ledger completion already
-  carries a state digest of the record its operation wrote. After a route
-  release or a payload-cleanup chunk the gateway derives the next head with
+  carries a state digest of the record its operation wrote. After an
+  Advance or a payload-cleanup chunk the gateway derives the next head with
   the same transition the replicas ran and accepts it only when its bytes
   hash to that digest; the next wave then starts from that head and from the
   build row the final cleanup chunk deleted, without reading either. A head

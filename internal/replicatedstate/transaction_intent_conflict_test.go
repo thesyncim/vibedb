@@ -223,6 +223,30 @@ func TestTransactionFusedPrepareMeetingForeignIntentVotesNo(t *testing.T) {
 	}
 }
 
+// A fused begin creates two controls in one entry, so a group's first
+// entries can each add two; back-to-back begins right after bootstrap admit
+// and apply, and the state survives a reopen.
+func TestTransactionFusedBeginsInConsecutiveFirstEntries(t *testing.T) {
+	fixture := newRelationBundleFixture(t, true)
+	for index, key := range []string{"first-begin", "second-begin"} {
+		batches := intentConflictPutBatches([]byte(key), `{"email":"`+key+`@example.com"}`)
+		begin := transactionCompletionCommand(
+			t, fixture.binding, fusedBeginControl(t, fixture, transactionCodecID(byte(205+index)), batches), batches,
+		)
+		if code, _, err := applyTransactionCommandCode(t, fixture.machine, uint64(3+index), begin); err != nil ||
+			code != ResultApplied {
+			t.Fatalf("begin at %d = %d, %v", 3+index, code, err)
+		}
+	}
+	if fixture.machine.state.TransactionControlCount != 4 || fixture.machine.state.Applied != 4 {
+		t.Fatalf("controls=%d applied=%d", fixture.machine.state.TransactionControlCount, fixture.machine.state.Applied)
+	}
+	reopened := reopenRelationBundleFixture(t, fixture)
+	if reopened.state.TransactionControlCount != 4 {
+		t.Fatalf("reopened controls=%d", reopened.state.TransactionControlCount)
+	}
+}
+
 // TestTransactionFusedBeginMeetingForeignIntentVotesNo shows the same vote
 // for the coordinator's fused begin: the coordinator is staged with the
 // rejected local vote, so its owner aborts deterministically.
