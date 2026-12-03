@@ -5,22 +5,27 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-func acquireActivePinForReopen(t *testing.T, machine *Machine, binding Binding, sequence uint64, pinBinding executionpin.Binding) ([]byte, executionpin.Record) {
+// acquireActivePinForReopen opens client's pin session at index, seals
+// pinBinding's request at index+1 and acquires its pin through that session
+// at index+2: one session per pin.
+func acquireActivePinForReopen(t *testing.T, machine *Machine, binding Binding, client replication.ID128, index uint64, pinBinding executionpin.Binding) ([]byte, executionpin.Record) {
 	t.Helper()
+	applySessionOpen(t, machine, index, executionPinSessionPrototype(binding, client))
+	pinBinding = sealExecutionPinRequest(t, machine, binding, index+1, pinBinding)
 	pin, err := executionpin.DerivePinID(pinBinding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := id128(0xd0)
-	command := executionPinCommand(binding, client, 2, sequence, executionpin.Command{
+	command := executionPinCommand(binding, client, index, 2, executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: pinBinding, PinID: pin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
-		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseExpiry: 97,
+		NextController: executionpin.ID(client), NextControllerEpoch: 1, NextLeaseExpiry: 97,
 	})
-	if _, err = machine.ApplyNormal(normalMeta(sequence+1), command); err != nil {
+	if _, err = machine.ApplyNormal(normalMeta(index+2), command); err != nil {
 		t.Fatal(err)
 	}
 	outer, proof := openExecutionPinProof(t, machine, command)
@@ -35,18 +40,18 @@ func acquireActivePinForReopen(t *testing.T, machine *Machine, binding Binding, 
 }
 
 func TestExecutionPinActiveIndexSurvivesDurableReopen(t *testing.T) {
-	store := newPersistentSessionLifecycleStore(t, 8)
+	store := newPersistentPinLedgerStore(t, 8, 2)
 	defer store.close(t)
 	if _, err := store.machine.InstallSnapshot(store.bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	applySessionOpen(t, store.machine, 2, executionPinSessionPrototype(store.binding, id128(0xd0)))
 	var commands [2][]byte
 	var records [2]executionpin.Record
 	for index := range records {
 		binding := executionPinTestBinding()
-		binding.LedgerHomeGroup[0] += byte(index)
-		commands[index], records[index] = acquireActivePinForReopen(t, store.machine, store.binding, uint64(index+2), binding)
+		binding.RequestKey = testExecutionPinRequestKey(byte(index + 1))
+		commands[index], records[index] = acquireActivePinForReopen(t, store.machine, store.binding,
+			id128(byte(0xd0+index)), uint64(2+3*index), binding)
 	}
 	wantState := store.machine.state
 	for restart := 0; restart < 2; restart++ {
@@ -62,7 +67,7 @@ func TestExecutionPinActiveIndexSurvivesDurableReopen(t *testing.T) {
 				t.Fatalf("reopened pin %d: found=%t err=%v", index, found, err)
 			}
 			active, err := store.machine.ScanActiveExecutionPins(record.Binding.LedgerHomeGroup, executionpin.PinID{}, 2, 1)
-			if err != nil || len(active.Records) != 1 || active.Records[0] != record {
+			if err != nil || len(active.Records) != 2 || active.Records[0] != record && active.Records[1] != record {
 				t.Fatalf("reopened active scope %d: rows=%d err=%v", index, len(active.Records), err)
 			}
 			outer, proof := openExecutionPinProof(t, store.machine, commands[index])
@@ -76,12 +81,11 @@ func TestExecutionPinActiveIndexSurvivesDurableReopen(t *testing.T) {
 func TestExecutionPinReopenRejectsAlteredActiveIndex(t *testing.T) {
 	for _, field := range []string{"scope", "pin", "digest"} {
 		t.Run(field, func(t *testing.T) {
-			fixture := newMachineFixture(t)
+			fixture := newRequestLedgerMachineFixture(t, 64<<20)
 			if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 				t.Fatal(err)
 			}
-			applySessionOpen(t, fixture.machine, 2, executionPinSessionPrototype(fixture.binding, id128(0xd0)))
-			_, record := acquireActivePinForReopen(t, fixture.machine, fixture.binding, 2, executionPinTestBinding())
+			_, record := acquireActivePinForReopen(t, fixture.machine, fixture.binding, id128(0xd0), 2, executionPinTestBinding())
 			key := executionPinActiveStorageKey(record)
 			value, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
 			if err != nil || !found {

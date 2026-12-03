@@ -198,8 +198,8 @@ func TestSessionReleaseReclaimsCapacityAndFencesResurrection(t *testing.T) {
 	if fixture.machine.state.SessionCount != 0 ||
 		fixture.machine.state.SessionSlotCount != 0 ||
 		fixture.machine.state.SessionEpochHighWater != 2 ||
-		fixture.machine.state.AuthorityBindingCount != 1 ||
-		fixture.system.Collection.Len() != 2 {
+		fixture.machine.state.AuthorityBindingCount != 0 ||
+		fixture.system.Collection.Len() != 1 {
 		t.Fatalf("release did not reclaim bounded image: state=%+v rows=%d",
 			fixture.machine.state, fixture.system.Collection.Len())
 	}
@@ -215,24 +215,26 @@ func TestSessionReleaseReclaimsCapacityAndFencesResurrection(t *testing.T) {
 		t.Fatalf("committed old retry refusal = %+v, %v", publication, err)
 	}
 	if fixture.machine.state.SessionCount != 0 ||
-		fixture.machine.state.SessionSlotCount != 0 || fixture.system.Collection.Len() != 2 {
+		fixture.machine.state.SessionSlotCount != 0 || fixture.system.Collection.Len() != 1 {
 		t.Fatalf("old retry recreated released image: state=%+v rows=%d",
 			fixture.machine.state, fixture.system.Collection.Len())
 	}
 
-	if err := fixture.machine.AdmitCommand(secondBytes); !errors.Is(err, ErrAdmissionBound) {
-		t.Fatalf("historical identity capacity admission: %v", err)
+	// The released identity left no binding, so the capacity serves another
+	// identity; the first identity then waits for that session in turn.
+	if err := fixture.machine.AdmitCommand(secondBytes); err != nil {
+		t.Fatalf("another identity after release: %v", err)
 	}
-	firstOpen := sessionOpenFor(first)
-	if err := fixture.machine.AdmitCommand(encodeCommand(t, firstOpen)); err != nil {
-		t.Fatalf("same identity reopen admission: %v", err)
-	}
-	applySessionReleaseCommand(t, fixture.machine, 8, firstOpen)
+	applySessionReleaseCommand(t, fixture.machine, 8, secondOpen)
 	if fixture.machine.state.SessionCount != 1 ||
 		fixture.machine.state.SessionSlotCount != 1 ||
 		fixture.machine.state.SessionEpochHighWater != 8 ||
 		fixture.machine.state.AuthorityBindingCount != 1 {
-		t.Fatalf("same identity capacity was not reusable: %+v", fixture.machine.state)
+		t.Fatalf("released capacity was not reusable: %+v", fixture.machine.state)
+	}
+	firstOpen := sessionOpenFor(first)
+	if err := fixture.machine.AdmitCommand(encodeCommand(t, firstOpen)); !errors.Is(err, ErrAdmissionBound) {
+		t.Fatalf("full-capacity reopen admission = %v, want ErrAdmissionBound", err)
 	}
 }
 
@@ -263,7 +265,7 @@ func TestSessionReleaseExactRetryIsIdempotent(t *testing.T) {
 	if fixture.machine.state.SessionCount != 0 ||
 		fixture.machine.state.SessionSlotCount != 0 ||
 		fixture.machine.state.SessionEpochHighWater != 2 ||
-		fixture.system.Collection.Len() != 2 ||
+		fixture.system.Collection.Len() != 1 ||
 		fixture.machine.Published().DataChainDigest != wantChain {
 		t.Fatalf("idempotent release changed durable postcondition: state=%+v rows=%d",
 			fixture.machine.state, fixture.system.Collection.Len())
@@ -409,7 +411,7 @@ func TestSessionReleaseReopensWithOnlyEpochFence(t *testing.T) {
 	}
 	if reopened.state.SessionCount != 0 || reopened.state.SessionSlotCount != 0 ||
 		reopened.state.SessionEpochHighWater != 2 || reopened.Applied() != 5 ||
-		fixture.system.Collection.Len() != 2 {
+		fixture.system.Collection.Len() != 1 {
 		t.Fatalf("reopened release state = %+v rows=%d",
 			reopened.state, fixture.system.Collection.Len())
 	}
@@ -543,7 +545,7 @@ func TestSessionReleaseFullRetryWindowIsBounded(t *testing.T) {
 		t.Fatalf("full-window release = %+v, %v", publication, err)
 	}
 	if machine.state.SessionCount != 0 || machine.state.SessionSlotCount != 0 ||
-		machine.state.SessionEpochHighWater != retirement.ClientEpoch || fixture.system.Collection.Len() != 2 {
+		machine.state.SessionEpochHighWater != retirement.ClientEpoch || fixture.system.Collection.Len() != 1 {
 		t.Fatalf("full-window release left rows: state=%+v rows=%d",
 			machine.state, fixture.system.Collection.Len())
 	}

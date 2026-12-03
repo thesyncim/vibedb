@@ -77,7 +77,7 @@ func (m *Machine) planRequestLedgerCreateAcquire(
 		// gateway reads before any side effect.
 		return createResult, nil
 	}
-	if found || state.ExecutionPinRecordCount >= MaxRetainedExecutionPins {
+	if found || state.ExecutionPinRecordCount >= m.executionPinBound() {
 		return refused, nil
 	}
 	authority, err := executionpin.LedgerAcquireAuthorityDigest(fused.PinCommand)

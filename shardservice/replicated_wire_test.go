@@ -709,7 +709,7 @@ func TestReplicatedProposalRequestLedgerCapabilityIsNarrow(t *testing.T) {
 
 func TestReplicatedProposalExecutionPinCapabilityIsClosedAndIndependent(t *testing.T) {
 	for _, class := range []replication.CommandAuthorityClass{
-		replication.CommandAuthorityExecutionPin, replication.CommandAuthorityExecutionSession,
+		replication.CommandAuthorityExecutionSession,
 	} {
 		t.Run(string(rune('0'+class)), func(t *testing.T) {
 			testExecutionPinCapability(t, class)
@@ -1299,7 +1299,7 @@ func testReplicatedTransactionCommandClass(
 
 func testReplicatedExecutionPinCommand(t testing.TB, fence ReplicatedFence, classes ...replication.CommandAuthorityClass) []byte {
 	t.Helper()
-	class := replication.CommandAuthorityExecutionPin
+	class := replication.CommandAuthorityExecutionSession
 	if len(classes) != 0 {
 		class = classes[0]
 	}

@@ -28,6 +28,13 @@ type kernelPinClient struct {
 	clock      int64
 	operations [8]int
 	reads      int
+	// admit, when set, judges each proposal before it is applied, as the
+	// shard's admission does: a nonzero refusal is answered instead of an
+	// apply. It runs under the client's lock and may change the pin.
+	admit func(c *kernelPinClient, nested executionpin.Command) shardservice.ReplicatedRefusalCode
+	// unknown answers that many next proposals with an unknown outcome and
+	// applies none of them, as a lost reply does.
+	unknown int
 }
 
 func (c *kernelPinClient) setClock(wall int64) {
@@ -76,6 +83,17 @@ func (c *kernelPinClient) DoReplicated(_ context.Context, endpoint ReplicatedEnd
 	authorityDigest, ok := replication.ExecutionPinAuthorityDigest(command)
 	if !ok {
 		return nil, errors.New("pin command without authority")
+	}
+	if c.unknown > 0 {
+		c.unknown--
+		return &shardservice.ReplicatedResponse{Kind: shardservice.ReplicatedOutcomeUnknown, HasState: true, State: state}, nil
+	}
+	if c.admit != nil {
+		if refusal := c.admit(c, nested); refusal != shardservice.ReplicatedRefusalNone {
+			return &shardservice.ReplicatedResponse{
+				Kind: shardservice.ReplicatedRefusal, Refusal: refusal, HasState: true, State: state,
+			}, nil
+		}
 	}
 	c.applied++
 	c.operations[nested.Operation]++
@@ -139,7 +157,7 @@ func newRenewerFixture(t *testing.T) *renewerFixture {
 		t.Fatal(err)
 	}
 	session, err := NewNativeSession(NativeSessionOptions{Executor: executor, Route: route, Distribution: string(route.Distribution), Shard: string(route.Shard), Tenant: execution.Recipe.Tenant,
-		ClientID: replication.ID128{3}, RetryHome: execution.Recipe.Identity.RetryHome, Resolver: BaseRelationResolver{Relation: 1}, ProposalCapability: serviceauthz.CapabilityExecutionPin})
+		ClientID: replication.ID128{3}, RetryHome: execution.Recipe.Identity.RetryHome, Resolver: BaseRelationResolver{Relation: 1}, ProposalCapability: serviceauthz.CapabilityExecutionPin, ScopedCoordination: true})
 	if err != nil {
 		t.Fatal(err)
 	}

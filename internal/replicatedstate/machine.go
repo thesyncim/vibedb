@@ -149,6 +149,9 @@ type SessionCapacityState struct {
 	SessionSlotCount      uint64
 	SessionEpochHighWater uint64
 	AuthorityBindingCount uint64
+	// ExecutionPinRecordCount is the number of pins the group holds; a
+	// pin's record ends with the terminal entry that releases it.
+	ExecutionPinRecordCount uint64
 }
 
 type openInputs struct {
@@ -921,6 +924,54 @@ type scannedExecutionPin struct {
 	activeSeen bool
 }
 
+// checkExecutionPinHolders cross-checks the session headers and pin records
+// one open scan collected, without reading the image again. A held
+// execution session (one that dropped its lapse deadline) is named, at its
+// epoch, by exactly one pin record, and a pin record whose holder session
+// exists at the epoch it names names a held one. An applied pin slot's
+// completion is rebuilt from the live record of the pin its session holds,
+// so a held session without that record would poison the machine when a
+// retry looks the slot up.
+func checkExecutionPinHolders(
+	sessions map[[sha256.Size]byte]scannedSession,
+	pins map[executionpin.PinID]*scannedExecutionPin,
+) error {
+	held := func(summary scannedSession) bool {
+		return summary.authorityClass == replication.CommandAuthorityExecutionSession &&
+			summary.leaseDeadline == executionSessionHeldDeadline
+	}
+	var named map[[sha256.Size]byte]struct{}
+	for _, pin := range pins {
+		holder := [sha256.Size]byte(pin.record.HolderSession)
+		if holder == ([sha256.Size]byte{}) {
+			continue
+		}
+		summary, ok := sessions[holder]
+		if !ok || summary.epoch != pin.record.HolderEpoch {
+			continue
+		}
+		if !held(summary) {
+			return fmt.Errorf("%w: pin record names a session that holds no pin", ErrExecutionPinStateCorrupt)
+		}
+		if named == nil {
+			named = make(map[[sha256.Size]byte]struct{}, len(pins))
+		}
+		if _, duplicate := named[holder]; duplicate {
+			return fmt.Errorf("%w: two pin records name one holder session", ErrExecutionPinStateCorrupt)
+		}
+		named[holder] = struct{}{}
+	}
+	for digest, summary := range sessions {
+		if !held(summary) {
+			continue
+		}
+		if _, ok := named[digest]; !ok {
+			return fmt.Errorf("%w: held execution session without its pin record", ErrExecutionPinStateCorrupt)
+		}
+	}
+	return nil
+}
+
 // scanSessionSystemSnapshot performs one ordered, bounded pass over the hidden
 // image. It validates state, collision-verifiable session headers, and every
 // compact physical ring slot before returning counts.
@@ -937,7 +988,7 @@ func scanSessionSystemSnapshot(
 ) (State, bool, uint64, uint64, uint64, *routegate.Machine, error) {
 	var state State
 	var statePresent bool
-	var sessionCount, slotCount, authorityCount, permanentAuthorityCount uint64
+	var sessionCount, slotCount, authorityCount uint64
 	var sessions map[[sha256.Size]byte]scannedSession
 	var authorities map[[sha256.Size]byte]replication.CommandAuthorityClass
 	var knownSessionDigests map[[sha256.Size]byte]struct{}
@@ -1019,7 +1070,7 @@ func scanSessionSystemSnapshot(
 			if err != nil {
 				return err
 			}
-			if state.SessionCount > maxSessions || state.AuthorityBindingCount > 2*maxSessions ||
+			if state.SessionCount > maxSessions || state.AuthorityBindingCount != state.SessionCount ||
 				retryWindow == 0 ||
 				state.SessionSlotCount > state.SessionCount*uint64(retryWindow) {
 				return fmt.Errorf("%w: bounded session counts", ErrStateCorrupt)
@@ -1195,18 +1246,12 @@ func scanSessionSystemSnapshot(
 			if err != nil || !bytes.Equal(key, want[:]) {
 				return errors.Join(err, fmt.Errorf("%w: authority binding key", ErrSessionCorrupt))
 			}
-			if _, duplicate := authorities[view.Digest]; duplicate || authorityCount >= 2*maxSessions {
+			if _, duplicate := authorities[view.Digest]; duplicate || authorityCount >= maxSessions {
 				return fmt.Errorf("%w: duplicate or excessive authority binding", ErrSessionCorrupt)
 			}
-			if replication.IsScopedSessionAuthority(view.AuthorityClass) {
-				if _, active := activeIdentities[view.Digest]; !active {
-					return fmt.Errorf("%w: scoped binding without session", ErrSessionCorrupt)
-				}
-			} else {
-				permanentAuthorityCount++
-				if permanentAuthorityCount > maxSessions {
-					return fmt.Errorf("%w: permanent authority bound", ErrSessionCorrupt)
-				}
+			// A binding lives exactly as long as its session.
+			if _, active := activeIdentities[view.Digest]; !active {
+				return fmt.Errorf("%w: authority binding without session", ErrSessionCorrupt)
 			}
 			if sessionDigest, active := activeIdentities[view.Digest]; active {
 				summary := sessions[sessionDigest]
@@ -1563,7 +1608,9 @@ func scanSessionSystemSnapshot(
 			}
 			record, openErr := executionpin.OpenRecord(value)
 			want := executionPinRecordStorageKey(record.PinID)
-			if openErr != nil || !bytes.Equal(key, want[:]) ||
+			// A pin record lives only while its pin is held: the terminal
+			// entry that releases it deletes it.
+			if openErr != nil || !bytes.Equal(key, want[:]) || record.Status != executionpin.StatusActive ||
 				record.LastApplied > state.Applied || record.AcquireApplied > state.Applied ||
 				record.LeaseApplied > state.Applied || record.TerminalApplied > state.Applied ||
 				executionPinRecordCount >= state.ExecutionPinRecordCount {
@@ -1650,6 +1697,9 @@ func scanSessionSystemSnapshot(
 			!executionSessionLapses(summary.authorityClass, summary.leaseDeadline) {
 			return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: execution-session lapse row", ErrSessionCorrupt)
 		}
+	}
+	if err := checkExecutionPinHolders(sessions, activeExecutionPins); err != nil {
+		return State{}, false, 0, 0, 0, nil, err
 	}
 	var historicalSlots uint64
 	for key, f := range historicalFences {
@@ -2121,8 +2171,9 @@ func (m *Machine) SessionCapacityState() (SessionCapacityState, error) {
 	return SessionCapacityState{
 		Initialized: m.initialized, Applied: m.state.Applied,
 		SessionCount: m.state.SessionCount, SessionSlotCount: m.state.SessionSlotCount,
-		SessionEpochHighWater: m.state.SessionEpochHighWater,
-		AuthorityBindingCount: m.state.AuthorityBindingCount,
+		SessionEpochHighWater:   m.state.SessionEpochHighWater,
+		AuthorityBindingCount:   m.state.AuthorityBindingCount,
+		ExecutionPinRecordCount: m.state.ExecutionPinRecordCount,
 	}, nil
 }
 

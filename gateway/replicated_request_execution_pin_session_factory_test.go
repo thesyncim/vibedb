@@ -177,7 +177,7 @@ func TestAcknowledgedExecutionPinJournalCleanupUsesExactFullPinIdentity(t *testi
 	identity := durableExecutionPinSessionIdentity(pin, principal)
 	base := filepath.Join(directory, fmt.Sprintf("%x", identity))
 	journal, err := OpenNativeSessionJournal(NativeSessionJournalOptions{
-		Path: base, ClientID: identity, RetryHome: replication.RetryHome{1},
+		Path: base + ".scoped", ClientID: identity, RetryHome: replication.RetryHome{1},
 		MaxCommandBytes: replication.MaxCommandBytes, Binding: replication.Digest{9},
 	})
 	if err != nil || journal == nil {
@@ -193,7 +193,7 @@ func TestAcknowledgedExecutionPinJournalCleanupUsesExactFullPinIdentity(t *testi
 		t.Fatal(err)
 	}
 	for slot := 0; slot < 2; slot++ {
-		if _, statErr := os.Stat(base + "." + string(rune('0'+slot))); !errors.Is(statErr, os.ErrNotExist) {
+		if _, statErr := os.Stat(base + ".scoped." + string(rune('0'+slot))); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("slot %d survived acknowledged cleanup: %v", slot, statErr)
 		}
 	}
