@@ -136,7 +136,7 @@ func (r *LazyRouteReader) Point(run sealedRunRef, index uint64) (routeEntry, err
 		routeFirst, routeLast = run.First, run.Last
 	}
 	if run.SegmentID != r.segmentID || index < run.First || index > run.Last || run.First == 0 {
-		return routeEntry{}, ErrBounds
+		return routeEntry{}, errBoundsRouteRun
 	}
 	if run.DescriptorCount == 0 {
 		if run.First != run.Last || !validRouteEntry(run.Inline) {

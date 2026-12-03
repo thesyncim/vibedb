@@ -158,13 +158,16 @@ func (l *Log) ReserveEvents(capacity int) error {
 	if capacity < len(l.events) {
 		return ErrBounds
 	}
-	if capacity <= cap(l.events) && capacity <= cap(l.eventSpare) {
-		return nil
+	// The active arena's capacity is the segment's event bound: appends and
+	// seal headroom are charged against it, and rotation swaps it with the
+	// spare. Recovery rebuilds the active arena by appending, so its capacity
+	// can exceed the reservation; resize both arenas to exactly capacity.
+	if cap(l.events) != capacity {
+		events := make([]segmentEvent, len(l.events), capacity)
+		copy(events, l.events)
+		l.events = events
 	}
-	events := make([]segmentEvent, len(l.events), capacity)
-	copy(events, l.events)
-	l.events = events
-	if capacity > cap(l.eventSpare) {
+	if cap(l.eventSpare) != capacity {
 		l.eventSpare = make([]segmentEvent, 0, capacity)
 	}
 	return nil
