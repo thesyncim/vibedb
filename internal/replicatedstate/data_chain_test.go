@@ -219,11 +219,11 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDigestHex(t, "apply contract", contract,
-		"57c484573828876d46fab0d3fd2c65242a5a7e7306f53491e84ba0e71a1c4bf9")
+		"9343120988a998ad9c004dd95aee14db5fa9fe11acf1e0dd518b9cd804a9947a")
 	assertDigestHex(t, "data-chain seed", seed,
-		"526bd89d255c325a5bed6d29cca92a06636669423e325e17a837fa4ed3f5a049")
+		"a347dcb8e3766bc9e4691403872ed81ad66013f490c244514ec1db4bcbc5fcbd")
 	assertDigestHex(t, "data-chain transition", transition,
-		"121da79c0d83df48b6b61c8b25b7c1824e9a5d4cb9750a29239aed2df2b09bdf")
+		"2aeb723d608491cc8e35c8ba64c24b445177f221ec9a1ae9068886a4f867f83a")
 }
 
 func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
@@ -265,8 +265,11 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 	binary.LittleEndian.PutUint64(limits[10:], MaxSessionRetryWindow)
 	binary.LittleEndian.PutUint64(limits[18:], routeGateMaxRecords)
 	_, _ = h.Write(limits[:])
-	// The execution-session frame: semantics, lapse term, reclaims per Open
-	// and the lapse-reclaim budget of the compact profile at retryWindow.
+	// The execution-session frame: semantics, lapse term, reclaims per Open,
+	// the lapse-reclaim budget of the compact profile at retryWindow, and a
+	// victim's cost at zero slots and a full ring: header, binding and lapse
+	// row deleted (4 documents with the state, 33+33+42 key bytes), plus per
+	// slot its delete and one rewritten fence (2 documents, 35+18+112 bytes).
 	profile, _ := RequiredSystemCollectionLimits(retryWindow, false)
 	sessionSemantics := sha256.Sum256([]byte(executionSessionApplySemantics))
 	_, _ = h.Write(sessionSemantics[:])
@@ -276,6 +279,12 @@ func deriveBundleContractForTest(manifest [sha256.Size]byte, maxSessions uint64,
 	binary.LittleEndian.PutUint64(sessions[10:18], uint64(profile.MaxDistinctMutations-sessionOpenBaseDocuments))
 	binary.LittleEndian.PutUint64(sessions[18:26], uint64(profile.MaxBatchBytes-sessionOpenBaseBytes()))
 	_, _ = h.Write(sessions[:])
+	var victim [32]byte
+	binary.LittleEndian.PutUint64(victim[0:8], 4)
+	binary.LittleEndian.PutUint64(victim[8:16], 4+2*uint64(retryWindow))
+	binary.LittleEndian.PutUint64(victim[16:24], 108)
+	binary.LittleEndian.PutUint64(victim[24:32], 108+165*uint64(retryWindow))
+	_, _ = h.Write(victim[:])
 	var result [sha256.Size]byte
 	_ = h.Sum(result[:0])
 	return result

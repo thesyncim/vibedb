@@ -358,6 +358,10 @@ func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16, ledger b
 	options := durable.Options{OpaqueValues: true, MaxKeyBytes: required.MaxKeyBytes,
 		MaxDocumentBytes: required.MaxDocumentBytes, MaxBatchDocuments: required.MaxDistinctMutations,
 		MaxBatchBytes: required.MaxBatchBytes}
+	if ledger {
+		// The ledger profile's batches outgrow the default resident bound.
+		options.ResidentBytes = 192 << 20
+	}
 	system := systemTargetOf(createProfileTarget(t, dir, "system", options).Collection)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})

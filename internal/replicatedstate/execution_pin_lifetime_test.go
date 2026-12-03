@@ -196,6 +196,7 @@ func TestExecutionPinRecordsEndWithTheirRequest(t *testing.T) {
 	m := newHomeLedgerMachine(t)
 	m.fixture.machine.options.executionPinBound = bound
 	const wall = int64(1_000_000_000)
+	baseline := m.fixture.machine.state
 	for request := uint16(1); request <= 5*bound; request++ {
 		if code := m.writeRequest(request, wall); code != ResultApplied {
 			state := m.fixture.machine.state
@@ -207,10 +208,19 @@ func TestExecutionPinRecordsEndWithTheirRequest(t *testing.T) {
 			t.Fatalf("after write %d: %d pin records (%d active, %d bytes) remain",
 				request, state.ExecutionPinRecordCount, state.ActiveExecutionPinCount, state.ExecutionPinResidentBytes)
 		}
+		if state := m.fixture.machine.state; state.SessionCount != baseline.SessionCount ||
+			state.SessionSlotCount != baseline.SessionSlotCount ||
+			state.AuthorityBindingCount != baseline.AuthorityBindingCount ||
+			state.ExecutionSessionLapseCount != baseline.ExecutionSessionLapseCount {
+			t.Fatalf("after write %d: sessions %d slots %d bindings %d lapse rows %d, baseline %+v",
+				request, state.SessionCount, state.SessionSlotCount, state.AuthorityBindingCount,
+				state.ExecutionSessionLapseCount, baseline)
+		}
 	}
 	reopened := m.reopened()
-	if state := reopened.state; state.ExecutionPinRecordCount != 0 || state.ActiveExecutionPinCount != 0 {
-		t.Fatalf("reopen rebuilt %d pin records", state.ExecutionPinRecordCount)
+	if !equalState(reopened.state, m.fixture.machine.state) ||
+		reopened.state.ExecutionPinRecordCount != 0 || reopened.state.ActiveExecutionPinCount != 0 {
+		t.Fatalf("reopened state %+v, applied %+v", reopened.state, m.fixture.machine.state)
 	}
 }
 

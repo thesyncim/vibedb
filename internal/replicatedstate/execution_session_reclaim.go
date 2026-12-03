@@ -221,15 +221,20 @@ const executionSessionApplySemantics = "execution-session-lapse-rows-counted-by-
 	"takeover-and-terminal-reclaim-the-previous-holder-session;" +
 	"accepted-open-reclaims-lapsed-in-deadline-digest-order;refused-open-reclaims-nothing;" +
 	"lapse-reclaim-budget-is-the-compact-system-profile-of-the-retry-window;" +
-	"execution-session-pin-transition-controller-is-its-authority-node"
+	"execution-session-pin-transition-controller-is-its-authority-node;" +
+	"pin-session-commands-acquire-renew-recover-only;execution-session-holds-at-most-one-pin;" +
+	"unchanged-pin-transition-applies-only-as-a-replay-of-the-records-last-command"
 
 var executionSessionApplySemanticsDigest = sha256.Sum256([]byte(executionSessionApplySemantics))
 
-const executionSessionContractFrameBytes = sha256.Size + 8 + 2 + 8 + 8
+const executionSessionContractFrameBytes = sha256.Size + 8 + 2 + 8 + 8 + 4*8
 
 // executionSessionContractFrame is the apply-contract frame of the
 // execution-session rules at retryWindow: the semantics digest, the lapse
-// term, the per-Open reclaim count and the lapse-reclaim budget.
+// term, the per-Open reclaim count, the lapse-reclaim budget, and the
+// per-victim cost the budget is spent in (executionSessionReclaimDocuments
+// and executionSessionReclaimBytes at zero slots and at a full ring), which
+// decides how many sessions a budget reclaims.
 func executionSessionContractFrame(retryWindow uint16) ([executionSessionContractFrameBytes]byte, bool) {
 	var frame [executionSessionContractFrameBytes]byte
 	documents, budgetBytes, ok := lapsedReclaimBudget(retryWindow)
@@ -241,6 +246,10 @@ func executionSessionContractFrame(retryWindow uint16) ([executionSessionContrac
 	binary.LittleEndian.PutUint16(frame[40:42], maxLapsedReclaimsPerOpen)
 	binary.LittleEndian.PutUint64(frame[42:50], uint64(documents))
 	binary.LittleEndian.PutUint64(frame[50:58], uint64(budgetBytes))
+	binary.LittleEndian.PutUint64(frame[58:66], uint64(executionSessionReclaimDocuments(0)))
+	binary.LittleEndian.PutUint64(frame[66:74], uint64(executionSessionReclaimDocuments(retryWindow)))
+	binary.LittleEndian.PutUint64(frame[74:82], uint64(executionSessionReclaimBytes(0)))
+	binary.LittleEndian.PutUint64(frame[82:90], uint64(executionSessionReclaimBytes(retryWindow)))
 	return frame, true
 }
 

@@ -190,7 +190,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   previous holder's session: header, retry slots, authority binding and
   their fence references, in that same entry, with no extra proposal or
   scan. A pin session never ends its pin (see the next item), so a holder
-  session ends only that way. A session that never holds a pin
+  session ends only that way. A pin transition that changes nothing applies
+  only as a replay of the command that last wrote the record; an Acquire
+  that merely matches a lease another command installed (a sessionless
+  Create-and-Acquire's) is refused as an index conflict, so every applied
+  slot's proof is one the record rebuilds. A session that never holds a pin
   (its gateway died after opening it, or its Recover lost) gets a lapse deadline 120 s after its Open on the
   commit clock, kept in a deadline-ordered lapse row. Nothing deletes it at
   its deadline: the next accepted session Open does, lazily. Every accepted

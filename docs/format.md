@@ -151,9 +151,16 @@ builds fail closed.
   32-byte session digest; value its little-endian epoch. The state document
   counts lapse rows in its execution-session extension (header 672, the
   little-endian count at bytes 664-672, present only when the count is
-  nonzero), and that count is part of the system-row total every snapshot
-  chunk and resume cursor is checked against; reopen and snapshot install
-  also match each lapse row to its session header. An authority binding (key
+  nonzero), and that count is part of the system-row total a snapshot is
+  checked against; reopen and snapshot install also match each lapse row to
+  its session header. Route-gate rows (prefix `0x20`) and the split-capture
+  activation row are the system rows the state document does not count. A
+  snapshot artifact's verifier tallies them wherever they sort (route-gate
+  rows sort before the counted ledger and pin rows), checks after every
+  chunk that the counted rows seen do not exceed the state's total, and
+  requires the exact total (counted plus tallied) once the system collection
+  ends and at the footer. A persisted resume cursor (448 fixed bytes) keeps
+  the tally as a little-endian u64 at bytes 440-448. An authority binding (key
   `0x03`, identity digest) names the class an identity's session was opened
   under; it exists exactly while that session does, so the state document's
   binding and session counts are equal and reopen refuses a binding without

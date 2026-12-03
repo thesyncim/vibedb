@@ -117,12 +117,20 @@ func (m *Machine) planExecutionPinCommand(
 		return plan, nil
 	}
 	authority := executionPinAuthorityDigest(command)
-	transition := executionpin.Apply(
-		current, found, nested, applied, clock, authority,
-		executionpin.Digest(LogicalCommandDigest(command)),
-	)
+	commandDigest := executionpin.Digest(LogicalCommandDigest(command))
+	transition := executionpin.Apply(current, found, nested, applied, clock, authority, commandDigest)
 	switch transition.Reason {
 	case executionpin.ReasonApplied:
+		// A transition that changes nothing applies only as a replay of the
+		// command that last wrote the record, whose proof the record still
+		// rebuilds. An Acquire that merely matches a lease another command
+		// installed (a Create-and-Acquire's, say) neither installed it nor
+		// names its session as holder: it is refused, so no applied slot
+		// ever points at a proof the record cannot rebuild.
+		if !transition.Mutated && current.LastCommandDigest != commandDigest {
+			plan.resultCode = ResultIndexConflict
+			return plan, nil
+		}
 		plan.resultCode = ResultApplied
 	case executionpin.ReasonConflict:
 		plan.resultCode = ResultIndexConflict
