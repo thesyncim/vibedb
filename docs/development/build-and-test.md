@@ -36,6 +36,8 @@ scripts/ci/storage-race.sh all                                   # storage race 
 GOEXPERIMENT=simd go test -race -p=4 -count=1 -timeout=30m \
   ./gateway ./internal/multiraft ./internal/snapshottransfer \
   ./internal/raftservice ./internal/replicatedstate              # distributed race
+GOEXPERIMENT=simd go test -race -p=4 -count=1 -timeout=25m \
+  ./cmd/vibedb-shard                                             # process race
 CGO_ENABLED=0 GOOS=windows GOARCH=386 GOEXPERIMENT=simd \
   go test -run '^$' -exec=true ./...                             # 32-bit cross-compile
 python3 -m unittest discover -s scripts/ci -p '*_test.py'        # CI script self-tests
