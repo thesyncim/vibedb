@@ -340,9 +340,11 @@ func TestServeRF3ReadAuthorityLiveAppendAndRetainedRestart(t *testing.T) {
 	// the data-read SQL above is the only CapabilityDataRead request in this
 	// interval, so the process-wide hit delta is evidence for this appended
 	// group rather than background catalog activity.
-	if _, ok := waitRF3ReadAuthoritySnapshot(t, diagnostics[leader], inputs[leader].Root, 3, beforeRead.AuthorityReadHits+1, newGroup); !ok {
+	appendedSnapshot, ok := waitRF3ReadAuthoritySnapshot(t, diagnostics[leader], inputs[leader].Root, 3, beforeRead.AuthorityReadHits+1, newGroup)
+	if !ok {
 		t.Fatal("new group did not publish a used authority round after live append")
 	}
+	rf3AssertDiagnosticRaftLeader(t, appendedSnapshot)
 
 	// Withdraw the appended group from a non-leader through the production
 	// reload path, then restore the exact prepared suffix. The owner must
@@ -1138,4 +1140,35 @@ func waitRF3ReadAuthoritySnapshot(t *testing.T, signal chan<- os.Signal, root st
 		time.Sleep(10 * time.Millisecond)
 	}
 	return rf3DiagnosticSnapshot{}, false
+}
+
+// rf3AssertDiagnosticRaftLeader checks that a diagnostic snapshot taken on a
+// node carries the Raft section of its groups, read through each group's
+// owner: every group has status and publication, and a group this node leads
+// has one found progress entry per member.
+func rf3AssertDiagnosticRaftLeader(t *testing.T, snapshot rf3DiagnosticSnapshot) {
+	t.Helper()
+	led := 0
+	for _, observed := range snapshot.RaftGroups {
+		if !observed.StatusAvailable || !observed.PublicationAvailable || observed.Term == 0 {
+			t.Fatalf("group diagnostics unavailable: %+v", observed)
+		}
+		if observed.LeaderID == 0 || observed.LeaderID != observed.MemberID {
+			continue
+		}
+		led++
+		members := len(observed.Voters) + len(observed.Learners)
+		if members == 0 || len(observed.Progress) != members {
+			t.Fatalf("leader diagnostics progress = %+v", observed)
+		}
+		for _, progress := range observed.Progress {
+			if !progress.Found || progress.Match == 0 {
+				t.Fatalf("leader diagnostics progress = %+v", observed.Progress)
+			}
+		}
+	}
+	if len(snapshot.RaftGroups) == 0 {
+		t.Fatal("diagnostic snapshot has no Raft section")
+	}
+	t.Logf("diagnostic Raft section: %d groups, %d led here", len(snapshot.RaftGroups), led)
 }

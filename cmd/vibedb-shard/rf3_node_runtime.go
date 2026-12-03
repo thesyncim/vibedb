@@ -89,6 +89,19 @@ func (runtime *rf3NodeRuntime) RegisterExecutionGroupWithGrant(
 	return nil
 }
 
+// diagnosticSource names the adopted groups and the peer owners that read
+// their Raft state for a diagnostic snapshot.
+func (runtime *rf3NodeRuntime) diagnosticSource() rf3RaftDiagnosticSource {
+	if runtime == nil {
+		return rf3RaftDiagnosticSource{}
+	}
+	source := rf3RaftDiagnosticSource{runtimes: runtime.diagnosticRuntimes()}
+	if runtime.peer != nil {
+		source.observer = runtime.peer.Owners()
+	}
+	return source
+}
+
 func (runtime *rf3NodeRuntime) diagnosticRuntimes() []*raftmember.Runtime {
 	if runtime == nil {
 		return nil

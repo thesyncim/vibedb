@@ -158,6 +158,7 @@ const (
 	requestFenceCommittedSchemaGeneration
 	requestReadAuthorityValidate
 	requestWakeGroup
+	requestRaftDiagnostics
 )
 
 const (
@@ -299,6 +300,9 @@ type ownerReply struct {
 	observation ReplicaObservation
 	health      ReplicaHealthObservation
 	committed   bool
+	// diagnostics is set only by a Raft diagnostics request; the owner
+	// allocates it, so a caller that gave up never shares it.
+	diagnostics *RaftGroupDiagnostics
 }
 
 // ReplicaObservation is one coherent control-plane cut collected by the sole
@@ -2703,6 +2707,8 @@ func (owner *Owner) handle(request ownerRequest) error {
 		if reply.err == nil {
 			reply.err = owner.syncCommandFenceFromState(request.group, reply.observation)
 		}
+	case requestRaftDiagnostics:
+		reply.diagnostics, reply.err = owner.observeRaftDiagnostics(request.group)
 	case requestReplicaHealthObservation:
 		if request.group == (raftmember.GroupKey{}) || request.targetMember == 0 {
 			reply.err = ErrInvalidOwner
