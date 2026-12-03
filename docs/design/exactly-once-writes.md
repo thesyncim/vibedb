@@ -69,6 +69,18 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   participant command carries its group's schema, ownership, routing and
   membership fences, so a command routed before a schema change, split or
   ownership step is refused as stale at admission and applies nothing.
+  Before admission the same step can meet a statement's planning reads: a
+  replica that applied the step answers with its applied command, which
+  covers the command in the gateway's catalog. The gateway then waits for
+  the catalog publication whose route for
+  that shard covers the replica's command (one authority refresh, then the
+  catalog holder's publications, sending nothing to any data group), and
+  plans the statement again under the same identity. A refusal from a
+  replica behind the catalog is not a reason to wait; leader discovery
+  moves on to a member that serves the catalog's command. If the gateway's request
+  deadline passes first, the statement fails `40001`
+  (`ErrReplicatedRouteNotConverged`, never admitted). After admission a
+  stale route is the request's own recovery and is never re-planned.
   Schema DDL and table retirement drain each group with the exclusive gate
   (`BeginExclusive`/`ReleaseExclusive`). A participant prepared on the group
   holds that drain pending until its apply-release or abort-release, and a

@@ -172,7 +172,11 @@ SELECT pg_stat_statements_reset();
   one durable request reports it was never admitted (including a request
   lane that could not be opened); a write that lost its group after the
   request was sent, a read-then-write rewrite, and a block's `COMMIT` are
-  `40003`. A statement whose own `statement_timeout` or cancellation fired
+  `40003`. A statement planned while its shard's replicas have applied a
+  split or move step that this gateway's catalog does not publish yet waits
+  for that publication and is planned again; if it does not arrive before
+  the gateway's request deadline the statement is `40001`, never admitted.
+  A statement whose own `statement_timeout` or cancellation fired
   keeps `57014`, except a write that may have applied, which is `40003`.
 
 ## Parameters, results, and default bounds

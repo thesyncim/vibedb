@@ -193,6 +193,21 @@ controller as an unnamed execution failure, because the replica-action
 control stream returns no reason, and is retried; the next pass reads the
 open transaction and records the barrier.
 
+### Gateways behind an applied step
+
+A source applies a split's or move's ownership step before the catalog
+publication that names the new route reaches every gateway. In that window
+a replica refuses a statement routed with the previous command and returns
+its applied command. When that command covers the catalog's (no generation
+lower, at least one higher), the gateway's catalog is behind: reads, direct
+write preparation and durable SQL planning wait for the publication whose
+route for that shard covers it, then resolve the route again. The wait
+consumes the catalog holder's publications and one authority refresh; a
+publication that leaves the shard's route unchanged wakes it without any
+round trip. A replica whose command is behind the catalog's proves nothing
+about publication, and discovery moves on to a member that serves the
+published command.
+
 ## Migration pacing
 
 One per-node `migrationbudget.Budget` paces all transfers (defaults: 2
@@ -318,4 +333,5 @@ bytes. Child roots follow the shard's rule,
 - Snapshot & moves: [internal/snapshottransfer/repository.go](../../internal/snapshottransfer/repository.go), [internal/rebalance/replicated_controller.go](../../internal/rebalance/replicated_controller.go)
 - Scaling & drain: [gateway/replicated_scaling.go](../../gateway/replicated_scaling.go), [internal/gatewayruntime/scaling_controller.go](../../internal/gatewayruntime/scaling_controller.go), [internal/gatewayruntime/frontend_drain.go](../../internal/gatewayruntime/frontend_drain.go)
 - Splits & pacing: [autosplit/sketch.go](../../autosplit/sketch.go), [internal/hotshard/controller.go](../../internal/hotshard/controller.go), [internal/splitcontroller/reconcile.go](../../internal/splitcontroller/reconcile.go), [internal/migrationbudget/pressure.go](../../internal/migrationbudget/pressure.go)
+- Catalog convergence: [gateway/replicated_route_convergence.go](../../gateway/replicated_route_convergence.go)
 - CI gates: [`seamless-scale-in-out.yml`](../../.github/workflows/seamless-scale-in-out.yml), [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml)
