@@ -125,7 +125,18 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   and the operation's own gate session, so a write's refused prepare, or
   any other entry the group applies in that window, ends the attempt. A
   committed table retirement keeps its drains active until the group is
-  reclaimed. Splits and replica moves take no route gate: a
+  reclaimed. A DDL that ends before its operation is Running (cancelled,
+  timed out, or failed while its drain waits) releases every drain it began,
+  including one it never got back from `BeginExclusive`, on a context its
+  cancellation does not end; a drain still held by transactions is released
+  too, since nothing relied on it yet
+  (`TestSchemaDDLCancelledDuringPendingDrainReleasesIt`). Every
+  `BeginExclusive` is preceded by the operation's local journal directory
+  and a gate-session file named after the group, so a gateway that crashed
+  (or whose release failed) before the operation record existed releases
+  those drains in its startup recovery
+  (`TestSchemaDDLRecoverReleasesDrainOrphanedBeforeItsOperationRecord`).
+  Splits and replica moves take no route gate: a
   split waits at its seal while the source holds exactly-once sessions
   (`sessions_held`), and both a split's seal and a move's ownership step
   wait while the group holds an open transaction

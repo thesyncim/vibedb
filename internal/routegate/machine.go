@@ -259,7 +259,11 @@ func (machine *Machine) releaseDrain(command Command) (Reason, bool) {
 		machine.drain.Epoch != command.Epoch {
 		return ReasonIdentityConflict, false
 	}
-	if machine.drain.State != DrainActive || machine.activePins != 0 || machine.held != 0 {
+	// A drain held only by the owner's active transactions is still released:
+	// its operation abandons it before it was ever reported active, so nothing
+	// relied on it, and keeping it would refuse the group's prepares until the
+	// operation came back.
+	if machine.drain.State != DrainActive || machine.activePins != 0 {
 		return ReasonDrainBusy, false
 	}
 	if !machine.canAdvanceEpoch() {

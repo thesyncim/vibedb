@@ -16,8 +16,6 @@ func TestHeldTransactionsKeepDrainPendingUntilReleased(t *testing.T) {
 	if status.Drain.State != DrainPending || status.ActivePins != 0 || status.HeldTransactions != 2 {
 		t.Fatalf("status with held transactions = %+v, want a pending drain", status)
 	}
-	release := testCommand(OperationReleaseExclusive, 3, 90)
-	requireReason(t, machine.Apply(release), ReasonDrainBusy, false)
 
 	head, err := AppendHead(nil, status)
 	if err != nil {
@@ -37,6 +35,13 @@ func TestHeldTransactionsKeepDrainPendingUntilReleased(t *testing.T) {
 	restored.SetHeldTransactions(2)
 	if restored.Status() != status {
 		t.Fatalf("restored status = %+v, want %+v", restored.Status(), status)
+	}
+	// An operation that abandons its drain while transactions still hold it
+	// releases it; the group stops refusing prepares at once.
+	release := testCommand(OperationReleaseExclusive, 3, 90)
+	requireReason(t, restored.Apply(release), ReasonDrainReleased, true)
+	if restored.Draining() || restored.Status().Drain.State != DrainReleased {
+		t.Fatalf("released held drain = %+v", restored.Status())
 	}
 
 	encoded, err := AppendOutcome(nil, Outcome{Reason: ReasonDrainBusy, Status: status})
