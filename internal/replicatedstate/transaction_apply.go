@@ -120,8 +120,7 @@ func (m *Machine) planTransactionCommand(
 	creation := control.Operation == distributedtxn.ReplicatedStagePrepareTarget ||
 		control.Operation == distributedtxn.ReplicatedAbortReleaseTarget &&
 			control.ExpectedRevision == 0
-	if direct && found && (!existing.FusedPath ||
-		existing.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
+	if direct && found && (existing.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
 		distributedtxn.TargetState(existing.State) != distributedtxn.TargetReleased ||
 		control.ExpectedRevision <= existing.Revision) {
 		plan.command.resultCode = ResultTransactionConflict
@@ -138,10 +137,6 @@ func (m *Machine) planTransactionCommand(
 		plan.command.resultCode = ResultTransactionConflict
 		plan.command.conflict = true
 		return plan, nil
-	}
-	if !direct && !creation && operationUsesFusedTransactionPath(control.Operation) &&
-		!existing.FusedPath {
-		return transactionConflict(plan), nil
 	}
 	if state.TransactionControlCount >= MaxRetainedTransactions && !found && (creation || direct) {
 		plan.command.refusal = ErrAdmissionBound
@@ -243,13 +238,13 @@ func (m *Machine) planTargetAbortFence(
 		CoordinatorAllocation: control.Target.CoordinatorAllocation,
 		MutationDigest:        control.Target.MutationDigest,
 		TargetOrdinal:         control.Target.TargetOrdinal,
-		FusedPath:             true, CancellationWitness: true,
-		ResidentControlBytes: controlBytes,
-		LastOperation:        control.Operation,
-		LastExpectedRevision: 0,
-		LastCommandDigest:    commandDigest,
-		LastResultCode:       ResultApplied,
-		LastAppliedIndex:     applied,
+		CancellationWitness:   true,
+		ResidentControlBytes:  controlBytes,
+		LastOperation:         control.Operation,
+		LastExpectedRevision:  0,
+		LastCommandDigest:     commandDigest,
+		LastResultCode:        ResultApplied,
+		LastAppliedIndex:      applied,
 	}
 	encoded, err := AppendTransactionControl(nil, durableControl)
 	if err != nil {
@@ -459,7 +454,6 @@ func (m *Machine) planInlineCoordinatorStage(
 		CoordinatorAllocation: command.AllocationGeneration, MutationDigest: payloadDigest,
 		CoordinatorTargetOrdinal: targetOrdinal,
 		PrepareResultCode:        prepareResult,
-		FusedPath:                true,
 		ResidentControlBytes:     controlBytes, ResidentPayloadBytes: payloadBytes,
 		LastOperation: control.Operation, LastExpectedRevision: 0,
 		LastCommandDigest: commandDigest, LastResultCode: transactionPrepareResultOrApplied(prepareResult),
@@ -544,7 +538,6 @@ func (m *Machine) planManifestCoordinatorStage(
 		MutationDigest:           transactionManifestStartDigest(coordinatorRaw, firstPage),
 		CoordinatorTargetOrdinal: targetOrdinal,
 		PrepareResultCode:        prepareResult,
-		FusedPath:                true,
 		ResidentControlBytes:     controlBytes, ResidentPayloadBytes: payloadBytes,
 		ResidentManifestBytes: manifestBytes,
 		LastOperation:         control.Operation, LastExpectedRevision: 0,
@@ -581,8 +574,7 @@ func (m *Machine) planManifestSegmentsStage(
 ) (transactionCommandPlan, error) {
 	if existing.Role != distributedtxn.ReplicatedRoleCoordinator ||
 		existing.PayloadKind != distributedtxn.ReplicatedPayloadManifestCoordinator ||
-		distributedtxn.CoordinatorState(existing.State) != distributedtxn.CoordinatorStaging ||
-		!existing.FusedPath {
+		distributedtxn.CoordinatorState(existing.State) != distributedtxn.CoordinatorStaging {
 		return transactionConflict(plan), nil
 	}
 	segments, err := distributedtxn.OpenManifestSegmentSequence(control.Payload)
@@ -1007,8 +999,8 @@ func (m *Machine) planSingleTargetApply(
 		BucketBits:                  control.Target.BucketBits, IntentScopes: control.Target.IntentScopes,
 		AffectedRows: affectedRows, AffectedRowsValid: resultCode == ResultApplied,
 		PrepareResultCode: resultCode, PrepareCommandDigest: commandDigest,
-		FusedPath: true, ResidentControlBytes: controlBytes,
-		LastOperation: control.Operation, LastExpectedRevision: control.ExpectedRevision,
+		ResidentControlBytes: controlBytes,
+		LastOperation:        control.Operation, LastExpectedRevision: control.ExpectedRevision,
 		LastCommandDigest: commandDigest, LastResultCode: resultCode, LastAppliedIndex: applied,
 	}
 	var controlDestination []byte
@@ -1173,7 +1165,6 @@ relationLoop:
 		ResidentIntentBytes:  residentIntent,
 		PrepareResultCode:    resultCode,
 		PrepareCommandDigest: commandDigest,
-		FusedPath:            true,
 		LastOperation:        control.Operation, LastExpectedRevision: 0,
 		LastCommandDigest: commandDigest, LastResultCode: resultCode,
 		LastAppliedIndex: applied,

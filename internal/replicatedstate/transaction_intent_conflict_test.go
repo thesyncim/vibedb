@@ -126,7 +126,7 @@ func assertRejectedVote(t testing.TB, fixture relationBundleFixture, id distribu
 	t.Helper()
 	vote, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleTarget, id)
 	if !found || vote.State != uint8(distributedtxn.TargetReleased) || vote.Revision != 3 ||
-		vote.PrepareResultCode != ResultIndexConflict || !vote.FusedPath ||
+		vote.PrepareResultCode != ResultIndexConflict ||
 		vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
 		t.Fatalf("rejected vote found=%v control=%+v", found, vote.TransactionControl)
 	}

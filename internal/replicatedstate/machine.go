@@ -1340,9 +1340,6 @@ func scanSessionSystemSnapshot(
 			// MaxManifestSegmentsPerCommand). Later appends must not change the
 			// immutable creation/retry digest. Pages are ordered by transaction
 			// and ordinal, allowing one streaming hash for the scan.
-			if !summary.control.FusedPath {
-				return ErrTransactionStateCorrupt
-			}
 			initialPages := min(summary.manifestDescriptor.SegmentCount,
 				distributedtxn.MaxManifestSegmentsPerCommand)
 			if view.Index < initialPages {

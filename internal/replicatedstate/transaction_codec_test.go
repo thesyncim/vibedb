@@ -95,7 +95,6 @@ func transactionCodecControl(t testing.TB) TransactionControl {
 		PrepareResultCode:    ResultApplied,
 		PrepareCommandDigest: transactionCodecCommandDigest(110),
 		PrepareTimestamp:     hlc.Timestamp{WallTime: 1_000_000_001},
-		FusedPath:            true,
 		LastOperation:        distributedtxn.ReplicatedStagePrepareTarget,
 		LastExpectedRevision: 0, LastCommandDigest: transactionCodecCommandDigest(110),
 		LastResultCode: 1, LastAppliedIndex: 91,
@@ -261,22 +260,18 @@ func TestTransactionControlRoundTripRetryWitnessAndTombstone(t *testing.T) {
 	}
 }
 
-func TestTransactionControlFusedPathBitIsDurableAndOperationBound(t *testing.T) {
-	fused := transactionCodecControl(t)
-	encoded, err := AppendTransactionControl(nil, fused)
+func TestTransactionControlReservedFlagBitIsZero(t *testing.T) {
+	control := transactionCodecControl(t)
+	encoded, err := AppendTransactionControl(nil, control)
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, err := OpenTransactionControl(encoded)
-	if err != nil || !opened.FusedPath ||
-		opened.LastOperation != distributedtxn.ReplicatedStagePrepareTarget {
-		t.Fatalf("fused control = %+v err=%v", opened.TransactionControl, err)
+	if encoded[15]&(1<<6) != 0 {
+		t.Fatalf("flag byte %08b sets reserved bit 6", encoded[15])
 	}
-
-	withoutFusedBit := fused
-	withoutFusedBit.FusedPath = false
-	if _, err := AppendTransactionControl(nil, withoutFusedBit); err == nil {
-		t.Fatal("control without the fused bit accepted a fused prepare witness")
+	opened, err := OpenTransactionControl(encoded)
+	if err != nil || opened.LastOperation != distributedtxn.ReplicatedStagePrepareTarget {
+		t.Fatalf("control = %+v err=%v", opened.TransactionControl, err)
 	}
 
 	id, payload := transactionCodecCoordinatorPayload(t)
@@ -293,7 +288,6 @@ func TestTransactionControlFusedPathBitIsDurableAndOperationBound(t *testing.T) 
 		MutationDigest:              sha256.Sum256(payload),
 		ResidentControlBytes:        controlBytes,
 		ResidentPayloadBytes:        payloadBytes,
-		FusedPath:                   true,
 		LastOperation:               distributedtxn.ReplicatedBeginPrepareCoordinator,
 		LastCommandDigest:           transactionCodecCommandDigest(96),
 		LastResultCode:              ResultApplied,
@@ -317,13 +311,13 @@ func TestTransactionControlCancellationWitnessIsExplicitCompactAndOrdinalBound(t
 		CoordinatorAllocation:       95,
 		MutationDigest:              mutationDigest,
 		TargetOrdinal:               4096,
-		FusedPath:                   true, CancellationWitness: true,
-		ResidentControlBytes: controlBytes,
-		LastOperation:        distributedtxn.ReplicatedAbortReleaseTarget,
-		LastExpectedRevision: 0,
-		LastCommandDigest:    transactionCodecCommandDigest(96),
-		LastResultCode:       ResultApplied,
-		LastAppliedIndex:     97,
+		CancellationWitness:         true,
+		ResidentControlBytes:        controlBytes,
+		LastOperation:               distributedtxn.ReplicatedAbortReleaseTarget,
+		LastExpectedRevision:        0,
+		LastCommandDigest:           transactionCodecCommandDigest(96),
+		LastResultCode:              ResultApplied,
+		LastAppliedIndex:            97,
 	}
 	control = fencedTransactionTestControl(control)
 	encoded, err := AppendTransactionControl(nil, control)
@@ -395,7 +389,6 @@ func TestTransactionManifestControlRoundTripIncrementalSealWitness(t *testing.T)
 		ResidentPayloadBytes:        payloadBytes,
 		ResidentManifestBytes:       manifestBytes,
 		PrepareResultCode:           ResultApplied,
-		FusedPath:                   true,
 		LastOperation:               distributedtxn.ReplicatedAppendManifestSegments,
 		LastExpectedRevision:        1,
 		LastCommandDigest:           transactionCodecCommandDigest(97),
@@ -478,6 +471,7 @@ func TestTransactionCoordinatorDecisionSurvivesRetiredTombstone(t *testing.T) {
 		CoordinatorAllocation:       67,
 		MutationDigest:              transactionCodecDigest(68),
 		CoordinatorDecision:         distributedtxn.CoordinatorCommitted,
+		PrepareResultCode:           ResultApplied,
 		CommitTimestamp:             hlc.Timestamp{WallTime: 1_000_000_007, Logical: 3},
 		AffectedRows:                17,
 		AffectedRowsValid:           true,

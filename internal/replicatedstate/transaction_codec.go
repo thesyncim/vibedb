@@ -131,9 +131,6 @@ type TransactionControl struct {
 	// CancellationWitness flag distinguishes that from a cancellation witness,
 	// which has no vote.
 	PrepareResultCode uint32
-	// FusedPath is set on every control a transaction operation creates. The
-	// bit survives finish/retire.
-	FusedPath bool
 	// CancellationWitness is the compact abort fence for a target whose
 	// stage+prepare outcome was never observed. It carries no mutation image or
 	// vote and permanently prevents a delayed creation command from installing
@@ -334,9 +331,6 @@ func AppendTransactionControl(dst []byte, control TransactionControl) ([]byte, e
 	if control.AffectedRowsValid {
 		frame[15] |= 1
 	}
-	if control.FusedPath {
-		frame[15] |= 1 << 6
-	}
 	if control.CancellationWitness {
 		frame[15] |= 1 << 7
 	}
@@ -440,7 +434,7 @@ func OpenTransactionControlInto(
 		!bytes.Equal(src[0:8], transactionControlMagic[:]) ||
 		src[8] != byte(transactionCodecSentinel) ||
 		src[9] > byte(ResultTypeViolation-ResultKeyExists)+1 ||
-		src[9] != 0 && (src[15]>>4)&3 != 2 ||
+		src[9] != 0 && (src[15]>>4)&3 != 2 || src[15]&(1<<6) != 0 ||
 		binary.LittleEndian.Uint16(src[16:18]) != transactionControlHeaderBytes ||
 		binary.LittleEndian.Uint32(src[20:24]) != uint32(len(src)) ||
 		!verifyRecord(src, transactionControlChecksumDomain) {
@@ -462,12 +456,11 @@ func OpenTransactionControlInto(
 		view.BucketBits = src[14]
 	}
 	view.AffectedRowsValid = src[15]&1 != 0
-	view.FusedPath = src[15]&(1<<6) != 0
 	view.CancellationWitness = src[15]&(1<<7) != 0
 	view.CoordinatorDecision = distributedtxn.CoordinatorState((src[15] >> 1) & 7)
 	switch (src[15] >> 4) & 3 {
 	case 0:
-		if view.FusedPath && !view.CancellationWitness {
+		if !view.CancellationWitness {
 			view.PrepareResultCode = ResultIntentBusy
 		}
 	case 1:
@@ -1000,9 +993,6 @@ func transactionControlValid(control TransactionControl) bool {
 			!transactionFailedFusedPrepareWitness(control)) {
 		return false
 	}
-	if operationUsesFusedTransactionPath(control.LastOperation) && !control.FusedPath {
-		return false
-	}
 	creation := control.LastOperation == distributedtxn.ReplicatedBeginPrepareCoordinator ||
 		control.LastOperation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator ||
 		control.LastOperation == distributedtxn.ReplicatedStagePrepareTarget ||
@@ -1046,10 +1036,7 @@ func transactionControlValid(control TransactionControl) bool {
 			control.PrepareResultCode != ResultWrongShard {
 			return false
 		}
-		if !control.FusedPath && control.PrepareResultCode != 0 {
-			return false
-		}
-		if control.FusedPath && control.PrepareResultCode == 0 {
+		if control.PrepareResultCode == 0 {
 			return false
 		}
 		if control.PrepareResultCode == 0 && control.CoordinatorTargetOrdinal != 0 {
@@ -1080,8 +1067,8 @@ func transactionControlValid(control TransactionControl) bool {
 		control.PayloadRelationCount > replication.MaxRelationsPerBundle ||
 		uint64(control.PayloadRelationCount) > control.PayloadCount ||
 		!distributedtxn.ValidateIntentScopes(control.IntentScopes, control.BucketBits) ||
-		control.State < uint8(distributedtxn.TargetStaged) ||
-		control.State > uint8(distributedtxn.TargetReleased) || control.AffectedRows < 0 ||
+		control.State != uint8(distributedtxn.TargetPrepared) &&
+			control.State != uint8(distributedtxn.TargetReleased) || control.AffectedRows < 0 ||
 		control.ResidentPayloadBytes != 0 || control.ResidentManifestBytes != 0 ||
 		!transactionManifestProgressZero(control) ||
 		control.CoordinatorDecision != distributedtxn.CoordinatorInvalid ||
@@ -1096,28 +1083,25 @@ func transactionControlValid(control TransactionControl) bool {
 		(control.PrepareCommandDigest != (replication.Digest{})) {
 		return false
 	}
-	if control.FusedPath && control.PrepareResultCode == 0 {
+	if control.PrepareResultCode == 0 {
 		return false
 	}
 	active := distributedtxn.TargetState(control.State) != distributedtxn.TargetReleased
 	if active != (control.ResidentMutationBytes != 0) || active != (control.ResidentIntentBytes != 0) {
 		return false
 	}
-	switch distributedtxn.TargetState(control.State) {
-	case distributedtxn.TargetApplied:
-		return control.AffectedRowsValid
-	case distributedtxn.TargetAborted:
-		return !control.AffectedRowsValid && control.AffectedRows == 0
-	case distributedtxn.TargetReleased:
+	// A replicated target control is only ever prepared or released: the
+	// fused operations stage and prepare in one entry and finish with the
+	// release.
+	if distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased {
 		return !control.AffectedRowsValid && control.AffectedRows == 0 || control.AffectedRowsValid
-	default:
-		return !control.AffectedRowsValid && control.AffectedRows == 0
 	}
+	return !control.AffectedRowsValid && control.AffectedRows == 0
 }
 
 func transactionDirectIntentBusyResult(control TransactionControl) bool {
 	return control.PrepareResultCode == ResultIntentBusy &&
-		control.Role == distributedtxn.ReplicatedRoleTarget && control.FusedPath &&
+		control.Role == distributedtxn.ReplicatedRoleTarget &&
 		!control.CancellationWitness &&
 		distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 		control.LastOperation == distributedtxn.ReplicatedApplySingleTarget &&
@@ -1137,7 +1121,7 @@ func transactionCoordinatorAffectedRowsValid(control TransactionControl) bool {
 }
 
 func transactionCancellationWitnessValid(control TransactionControl) bool {
-	return control.CancellationWitness && control.FusedPath &&
+	return control.CancellationWitness &&
 		control.Role == distributedtxn.ReplicatedRoleTarget &&
 		distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 		control.Revision == 1 &&
@@ -1154,21 +1138,6 @@ func transactionCancellationWitnessValid(control TransactionControl) bool {
 		transactionManifestProgressZero(control) &&
 		control.LastOperation == distributedtxn.ReplicatedAbortReleaseTarget &&
 		control.LastExpectedRevision == 0 && control.LastResultCode == ResultApplied
-}
-
-func operationUsesFusedTransactionPath(operation distributedtxn.ReplicatedOperation) bool {
-	switch operation {
-	case distributedtxn.ReplicatedBeginPrepareCoordinator,
-		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
-		distributedtxn.ReplicatedAppendManifestSegments,
-		distributedtxn.ReplicatedStagePrepareTarget,
-		distributedtxn.ReplicatedApplySingleTarget,
-		distributedtxn.ReplicatedApplyReleaseTarget,
-		distributedtxn.ReplicatedAbortReleaseTarget:
-		return true
-	default:
-		return false
-	}
 }
 
 func transactionFailedFusedPrepareWitness(control TransactionControl) bool {

@@ -274,7 +274,7 @@ func transactionCompletionDisposition(
 		case ResultIntentBusy:
 			if command.Role != distributedtxn.ReplicatedRoleTarget ||
 				command.Operation != distributedtxn.ReplicatedApplySingleTarget ||
-				!control.FusedPath || control.PrepareResultCode != ResultIntentBusy {
+				control.PrepareResultCode != ResultIntentBusy {
 				return transactionRetryUnknown, 0, ErrTransactionStateCorrupt
 			}
 			return transactionRetryExact, ResultIntentBusy, nil
@@ -325,22 +325,19 @@ func transactionHistoricalRetryExact(
 			command, commandDigest, control, snapshot,
 		)
 	case distributedtxn.ReplicatedAppendManifestSegments:
-		if !control.FusedPath {
-			return false, 0, nil
-		}
 		exact, err := transactionManifestSegmentsRetryExact(
 			snapshot, control.ID, command.Payload, command.ExpectedRevision,
 			distributedtxn.CoordinatorState(control.State) != distributedtxn.CoordinatorRetired,
 		)
 		return exact, ResultApplied, err
 	case distributedtxn.ReplicatedStagePrepareTarget:
-		return control.FusedPath && transactionTargetStageRetryExact(command, control) &&
+		return transactionTargetStageRetryExact(command, control) &&
 			control.PrepareCommandDigest == commandDigest &&
 			(control.PrepareResultCode == ResultApplied ||
 				transactionRejectedVote(control.PrepareResultCode) ||
 				control.PrepareResultCode == ResultWrongShard), control.PrepareResultCode, nil
 	case distributedtxn.ReplicatedApplySingleTarget:
-		return control.FusedPath && transactionTargetStageRetryExact(command, control) &&
+		return transactionTargetStageRetryExact(command, control) &&
 			control.PrepareCommandDigest == commandDigest &&
 			distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 			control.Revision == command.ExpectedRevision &&
@@ -366,7 +363,7 @@ func transactionHistoricalRetryExact(
 			control.AffectedRowsValid == summary.AffectedRowsValid &&
 			control.AffectedRows == summary.AffectedRows, ResultApplied, nil
 	case distributedtxn.ReplicatedApplyReleaseTarget:
-		return control.FusedPath && command.ExpectedRevision == 2 && control.AffectedRowsValid &&
+		return command.ExpectedRevision == 2 && control.AffectedRowsValid &&
 			distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 			control.Revision == 4, ResultApplied, nil
 	case distributedtxn.ReplicatedAbortReleaseTarget:
@@ -374,7 +371,7 @@ func transactionHistoricalRetryExact(
 			return transactionTargetAbortFenceRetryExact(command, control),
 				ResultApplied, nil
 		}
-		return control.FusedPath && command.ExpectedRevision == 2 && !control.AffectedRowsValid &&
+		return command.ExpectedRevision == 2 && !control.AffectedRowsValid &&
 			distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 			control.Revision == 4, ResultApplied, nil
 	default:
@@ -387,7 +384,7 @@ func transactionTargetAbortFenceRetryExact(
 	control TransactionControl,
 ) bool {
 	stage := command.Target
-	return control.CancellationWitness && control.FusedPath && control.Revision == 1 &&
+	return control.CancellationWitness && control.Revision == 1 &&
 		distributedtxn.TargetState(control.State) == distributedtxn.TargetReleased &&
 		control.PayloadKind == distributedtxn.ReplicatedPayloadTargetStage &&
 		control.PayloadDigest == stage.MutationDigest &&
@@ -459,7 +456,7 @@ func transactionCoordinatorBeginRetryExact(
 	if command.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator {
 		wantKind = distributedtxn.ReplicatedPayloadManifestCoordinator
 	}
-	if !control.FusedPath || control.PayloadKind != wantKind ||
+	if control.PayloadKind != wantKind ||
 		control.PayloadDigest != distributedtxn.Digest(sha256.Sum256(command.Payload)) ||
 		distributedtxn.CoordinatorState(control.State) != distributedtxn.CoordinatorRetired &&
 			control.CoordinatorTargetOrdinal != uint64(command.Target.TargetOrdinal) ||

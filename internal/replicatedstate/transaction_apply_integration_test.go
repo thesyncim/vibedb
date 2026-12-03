@@ -460,7 +460,7 @@ func TestTransactionSingleTargetAppliesAndRetainsExactResultInOneEntry(t *testin
 		retained.Revision != 9 || retained.ResidentMutationBytes != 0 ||
 		retained.ResidentIntentBytes != 0 || retained.ResidentControlBytes == 0 ||
 		retained.PrepareResultCode != ResultApplied || !retained.AffectedRowsValid ||
-		retained.AffectedRows != 1 || !retained.FusedPath {
+		retained.AffectedRows != 1 {
 		t.Fatalf("direct retained control = %+v err=%v", retained.TransactionControl, err)
 	}
 	if fixture.machine.state.TransactionControlCount != 1 ||
@@ -604,7 +604,7 @@ func TestSingleTargetIntentBusyIsRetainedAndReleasedRetryCanApply(t *testing.T) 
 	if err != nil || retained.PrepareResultCode != ResultIntentBusy ||
 		retained.LastResultCode != ResultIntentBusy ||
 		retained.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
-		!retained.FusedPath || retained.AffectedRowsValid {
+		retained.AffectedRowsValid {
 		t.Fatalf("intent-busy witness=%+v err=%v", retained.TransactionControl, err)
 	}
 
@@ -675,7 +675,7 @@ func TestTransactionFusedPrepareApplyReleaseIsOneAtomicFinish(t *testing.T) {
 	prepared, err := OpenTransactionControl(raw)
 	if err != nil || prepared.State != uint8(distributedtxn.TargetPrepared) ||
 		prepared.Revision != 2 || prepared.PrepareResultCode != ResultApplied ||
-		prepared.PrepareCommandDigest == (replication.Digest{}) || !prepared.FusedPath {
+		prepared.PrepareCommandDigest == (replication.Digest{}) {
 		t.Fatalf("fused prepared control = %+v err=%v", prepared.TransactionControl, err)
 	}
 	if _, err := fixture.machine.PointReadInto(
@@ -700,8 +700,7 @@ func TestTransactionFusedPrepareApplyReleaseIsOneAtomicFinish(t *testing.T) {
 	released, err := OpenTransactionControl(raw)
 	if err != nil || released.State != uint8(distributedtxn.TargetReleased) ||
 		released.Revision != 4 || released.ResidentMutationBytes != 0 ||
-		released.ResidentIntentBytes != 0 || released.PrepareResultCode != ResultApplied ||
-		!released.FusedPath {
+		released.ResidentIntentBytes != 0 || released.PrepareResultCode != ResultApplied {
 		t.Fatalf("fused released control = %+v err=%v", released.TransactionControl, err)
 	}
 	if fixture.machine.state.ActiveTransactionCount != 0 ||
@@ -888,7 +887,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	coordinator, err := OpenTransactionControl(coordinatorRaw)
 	if err != nil || coordinator.State != uint8(distributedtxn.CoordinatorStaging) ||
 		coordinator.PrepareResultCode != ResultApplied ||
-		coordinator.CoordinatorTargetOrdinal != 0 || !coordinator.FusedPath {
+		coordinator.CoordinatorTargetOrdinal != 0 {
 		t.Fatalf("fused coordinator = %+v err=%v", coordinator.TransactionControl, err)
 	}
 	targetRaw, found, err := fixture.system.Collection.AppendRaw(nil, targetKey[:])
@@ -897,8 +896,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	}
 	target, err := OpenTransactionControl(targetRaw)
 	if err != nil || target.State != uint8(distributedtxn.TargetPrepared) ||
-		target.Revision != 2 || target.PrepareResultCode != ResultApplied ||
-		!target.FusedPath {
+		target.Revision != 2 || target.PrepareResultCode != ResultApplied {
 		t.Fatalf("local participant = %+v err=%v", target.TransactionControl, err)
 	}
 	if fixture.machine.state.TransactionControlCount != 2 ||
@@ -1148,7 +1146,7 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 			t.Fatalf("read coordinator after refused append: found=%v err=%v", found, readErr)
 		}
 		view, openErr := OpenTransactionControl(raw)
-		if openErr != nil || view.Revision != want || !view.FusedPath {
+		if openErr != nil || view.Revision != want {
 			t.Fatalf("coordinator after refused append=%+v err=%v", view.TransactionControl, openErr)
 		}
 	}
@@ -1271,7 +1269,7 @@ func TestTransactionFusedPrepareConflictLeavesOnlyExactVote(t *testing.T) {
 	vote, err := OpenTransactionControl(raw)
 	if err != nil || vote.State != uint8(distributedtxn.TargetReleased) ||
 		vote.PrepareResultCode != ResultIndexConflict || vote.Revision != 3 ||
-		vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 || !vote.FusedPath {
+		vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
 		t.Fatalf("rejected vote = %+v err=%v", vote.TransactionControl, err)
 	}
 	if fixture.machine.state.ActiveTransactionCount != 0 ||
@@ -1381,7 +1379,7 @@ func TestTransactionPrepareNormalizesMutationRefusalsToExactConflictVote(t *test
 			beforeRetry, vote := readControl("fused refusal")
 			if vote.State != uint8(distributedtxn.TargetReleased) ||
 				vote.Revision != 3 || vote.PrepareResultCode != ResultIndexConflict ||
-				vote.LastResultCode != ResultIndexConflict || !vote.FusedPath ||
+				vote.LastResultCode != ResultIndexConflict ||
 				vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
 				t.Fatalf("fused refusal vote = %+v", vote.TransactionControl)
 			}
@@ -1472,7 +1470,7 @@ func TestTransactionTargetAbortFenceWinsDelayedPrepare(t *testing.T) {
 		t.Fatalf("abort fence control found=%v err=%v", found, err)
 	}
 	control, err := OpenTransactionControl(raw)
-	if err != nil || !control.CancellationWitness || !control.FusedPath ||
+	if err != nil || !control.CancellationWitness ||
 		control.State != uint8(distributedtxn.TargetReleased) || control.Revision != 1 ||
 		control.PrepareResultCode != 0 || control.MutationDigest != digest ||
 		control.TargetOrdinal != 4096 ||
