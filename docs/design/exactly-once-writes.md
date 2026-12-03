@@ -511,7 +511,18 @@ frontend maintains a local fsynced outbox (per-table serialized for coordinated
 writes, bounded pool for direct writes) so its own attempt is exactly-once
 across leader/membership transitions. An application retry on a new PostgreSQL
 connection creates a new identity; use native `exec_batch` for end-to-end
-client idempotency.
+client idempotency. A failed statement leaves the outbox in one of two
+states, and its SQLSTATE says which. If every execution of its identity
+reported `ErrDurableSQLNotAdmitted` (a refusal before the ledger Create,
+such as the route-convergence barrier's deadline), the outbox durably drops
+the recipe before answering, so `40001` leaves nothing that could apply the
+statement a second time. Otherwise the recipe is retained and the answer is
+`40003`; the outbox settles that identity through the ledger before the next
+statement. `ErrDurableSQLNotAdmitted` speaks only for the invocation that
+returned it, so one execution that may have been admitted keeps the recipe,
+as does a recipe reopened from the journal. Both rules are applied at the
+writer's single statement exit (`statementError` in
+[pgwire_write.go](../../internal/gatewayruntime/pgwire_write.go)).
 
 ## Limitations
 

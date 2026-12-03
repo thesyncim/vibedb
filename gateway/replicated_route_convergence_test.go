@@ -339,8 +339,17 @@ func TestDurableSQLWritePlannedBehindAnOwnershipStepFailsRetryablyAtItsDeadline(
 		t.Fatalf("a refused plan reached admission: proposals=%d applies=%d",
 			fixture.client.proposals, fixture.ledger.applies)
 	}
-	if failure := postgresWriteFailure(t.Context(), err, true); !errors.As(failure, &state) || state.SQLState() != "40001" {
-		t.Fatalf("PostgreSQL class=%v", failure)
+	// The same error returned by a durable write reaches the client as 40001
+	// through the PostgreSQL backend's own classification. The outbox-level
+	// contract (a 40001 leaves no retained recipe) is
+	// gatewayruntime.TestPostgreSQLBarrierDeadlineRefusalRetainsNoRecipe.
+	server, client := newWriteClassPGServer(t, func(Query) error { return err }, false)
+	client.mu.Lock()
+	client.leader = 2
+	client.mu.Unlock()
+	session := openSQLDiagnosticWireSession(t, server)
+	if fields := sqlDiagnosticErrorFields(t, session.query(t, `UPDATE messages SET body = 'x' WHERE id = 'a'`)); fields['C'] != "40001" {
+		t.Fatalf("PostgreSQL class=%q", fields)
 	}
 }
 

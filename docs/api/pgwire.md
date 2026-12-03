@@ -168,11 +168,14 @@ SELECT pg_stat_statements_reset();
   applied. A read is always `40001`, since a read applies nothing; inside a
   transaction block that buffers its writes the block's writes are only sent
   at `COMMIT`, so the `40001` aborts the block with nothing applied and the
-  whole block can be retried. An autocommit write is `40001` only when its
-  one durable request reports it was never admitted (including a request
-  lane that could not be opened); a write that lost its group after the
-  request was sent, a read-then-write rewrite, and a block's `COMMIT` are
-  `40003`. A statement planned while its shard's replicas have applied a
+  whole block can be retried. An autocommit write is `40001` only when every
+  execution of its one durable request reported it was never admitted
+  (including a request lane that could not be opened); the endpoint's write
+  outbox then holds nothing of the statement, so a retry is the only
+  application. A write whose request may have been admitted (one that lost
+  its group after the request was sent), a read-then-write rewrite, and a
+  block's `COMMIT` are `40003`; the outbox keeps such a request and settles
+  it exactly once before the next write. A statement planned while its shard's replicas have applied a
   split or move step that this gateway's catalog does not publish yet waits
   for that publication and is planned again; if it does not arrive before
   the gateway's request deadline the statement is `40001`, never admitted.

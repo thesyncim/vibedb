@@ -93,6 +93,15 @@ type postgresDurableWriter struct {
 	record     postgresWriteRecord
 	poison     error
 	needsDrain atomic.Bool
+	// recipeMayBeAdmitted reports that some execution of the retained
+	// recipe's identity may have attempted ledger admission: one returned
+	// without ErrDurableSQLNotAdmitted, or the recipe was reopened from the
+	// journal with its history unknown. While it is false every execution of
+	// the identity proved that it admitted nothing, so the recipe has nothing
+	// to recover.
+	recipeMayBeAdmitted bool
+	// recoveryWindow bounds the pre-admission retries of one statement.
+	recoveryWindow time.Duration
 }
 
 func (w *postgresDurableWriter) syncNeedsDrain() {
@@ -157,7 +166,8 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 		_ = lock.Close()
 		return nil, err
 	}
-	w := &postgresDurableWriter{path: path, lock: lock, gate: make(chan struct{}, 1), service: service}
+	w := &postgresDurableWriter{path: path, lock: lock, gate: make(chan struct{}, 1), service: service,
+		recoveryWindow: preAdmissionWriteRecoveryWindow}
 	w.gate <- struct{}{}
 	fail := func(err error) (*postgresDurableWriter, error) { _ = w.Close(); return nil, err }
 	file, err := os.Open(path)
@@ -206,6 +216,7 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 			w.record.Mode == gateway.DurableSQLDirectOnly) {
 			return fail(errInvalidDurableRequestAdapter)
 		}
+		w.recipeMayBeAdmitted = w.record.Query != nil
 		w.syncNeedsDrain()
 		return w, nil
 	}
@@ -361,6 +372,7 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 			ctx, w.record.Authority, w.record.Identity, queries, w.record.DirectPlan, !fresh,
 		)
 		region.End()
+		w.observeExecution(err)
 		found = true
 	} else if !fresh {
 		if service, ok := w.service.(postgresModeDurableService); ok {
@@ -381,6 +393,7 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 		} else {
 			result, err = w.service.ExecBatch(ctx, w.record.Authority, w.record.Identity, queries)
 		}
+		w.observeExecution(err)
 	}
 	if errors.Is(err, gateway.ErrDurableSQLExpired) {
 		return nil, errors.Join(w.retireExpiredRecipe(), err)
@@ -400,9 +413,12 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 			}
 		}
 		// A transient serving-fence or proposal refusal keeps the exact recipe
-		// and identity: under a topology change a racing path may still have
-		// admitted the attempt. Write retries this identity, which the request
+		// and identity: ErrDurableSQLNotAdmitted speaks only for the
+		// invocation that returned it, and an earlier one of this identity may
+		// have been admitted. Write retries this identity, which the request
 		// ledger settles exactly once; a new identity could apply it twice.
+		// Write's exit (statementError) drops the recipe only when every
+		// execution of the identity proved it admitted nothing.
 		return nil, err
 	}
 	if w.record.Mode == gateway.DurableSQLCoordinated && result.Direct ||
@@ -470,6 +486,47 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 		w.syncNeedsDrain()
 		w.gate <- struct{}{}
 	}()
+	result, err := w.write(ctx, authority, q)
+	if err != nil {
+		return nil, w.statementError(err)
+	}
+	return result, nil
+}
+
+// statementError is the one exit of a failed statement, and it keeps the
+// PostgreSQL class truthful about the outbox. A retained recipe is a write
+// that may still apply: the writer re-drives it before the next statement,
+// so the client must not resubmit it and the error is an unknown outcome
+// (SQLSTATE 40003). A recipe whose every execution proved that it admitted
+// nothing (ErrDurableSQLNotAdmitted on each) has nothing to recover; it is
+// dropped durably first, and the error then keeps its own class, so a 40001
+// leaves no retained recipe that could apply the statement a second time.
+func (w *postgresDurableWriter) statementError(err error) error {
+	var outcome *postgresWriteOutcomeError
+	if errors.As(err, &outcome) || w.record.Query == nil {
+		return err
+	}
+	id := w.record.Identity.RequestID
+	if w.poison == nil && !w.recipeMayBeAdmitted && w.record.Ack == nil &&
+		errors.Is(err, gateway.ErrDurableSQLNotAdmitted) &&
+		!errors.Is(err, durable.ErrCommitOutcomeUnknown) {
+		if dropErr := w.dropRefusedRecipe(); dropErr != nil {
+			return w.outcomeError(id, errors.Join(err, dropErr), false)
+		}
+		return err
+	}
+	return w.outcomeError(id, err, false)
+}
+
+// observeExecution records what one execution of the retained identity
+// proved about admission.
+func (w *postgresDurableWriter) observeExecution(err error) {
+	if err == nil || !errors.Is(err, gateway.ErrDurableSQLNotAdmitted) {
+		w.recipeMayBeAdmitted = true
+	}
+}
+
+func (w *postgresDurableWriter) write(ctx context.Context, authority serviceauthz.Authority, q gateway.Query) (*gateway.Result, error) {
 	if w.poison != nil {
 		return nil, w.poison
 	}
@@ -484,11 +541,7 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 	if _, ok := w.service.(postgresModeDurableService); ok {
 		mode = gateway.DurableSQLDirectOnly
 	}
-	result, err := w.writeFresh(ctx, authority, q, mode)
-	if mode == gateway.DurableSQLDirectOnly && errors.Is(err, gateway.ErrDurableSQLDirectIneligible) &&
-		errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && w.record.Query == nil && w.poison == nil {
-		return w.writeFresh(ctx, authority, q, gateway.DurableSQLCoordinated)
-	}
+	result, err := w.attempt(ctx, authority, q, &mode)
 	// A membership or ownership transition refuses the prepared fence before
 	// Raft admits the command, so the sequence was not consumed. Replicas fence
 	// the old route as soon as the transition applies, which precedes the
@@ -500,21 +553,20 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 	// A refused attempt that was executed keeps its recipe, and every retry
 	// re-drives that same identity: the ledger returns the retained outcome if
 	// it was in fact admitted, or applies it once. Only a statement that never
-	// reached execution (or a direct plan whose group changed, which recovery
-	// cannot rebind) is re-planned under a new identity.
-	deadline := time.Now().Add(preAdmissionWriteRecoveryWindow)
+	// reached execution, or a direct plan whose group changed (which recovery
+	// cannot rebind) and whose every execution proved it admitted nothing, is
+	// re-planned under a new identity.
+	deadline := time.Now().Add(w.recoveryWindow)
 	for attempt := 0; preAdmissionWriteRetry(err) && w.poison == nil &&
 		ctx.Err() == nil && time.Now().Before(deadline); attempt++ {
 		timer := time.NewTimer(preAdmissionWriteRetryDelay(attempt))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			if w.record.Query != nil {
-				// A refused attempt's recipe is retained because a racing path
-				// may have admitted it; the statement's outcome is unknown.
-				return nil, w.outcomeError(w.record.Identity.RequestID, errors.Join(err, ctx.Err()), false)
+			if w.record.Query == nil {
+				return nil, ctx.Err()
 			}
-			return nil, ctx.Err()
+			return nil, errors.Join(err, ctx.Err())
 		case <-timer.C:
 		}
 		if w.record.Query != nil && w.retainedIdentityRecoverable(ctx, authority) {
@@ -522,16 +574,30 @@ func (w *postgresDurableWriter) Write(ctx context.Context, authority serviceauth
 			continue
 		}
 		if w.record.Query != nil {
+			if w.recipeMayBeAdmitted {
+				// Neither re-drivable nor provably unadmitted: its outcome is
+				// unknown, and statementError reports it so.
+				break
+			}
+			id := w.record.Identity.RequestID
 			if dropErr := w.dropRefusedRecipe(); dropErr != nil {
-				return nil, w.outcomeError(w.record.Identity.RequestID, errors.Join(err, dropErr), false)
+				return nil, w.outcomeError(id, errors.Join(err, dropErr), false)
 			}
 		}
-		result, err = w.writeFresh(ctx, authority, q, mode)
+		result, err = w.attempt(ctx, authority, q, &mode)
 	}
-	if err != nil && w.record.Query != nil && !postgresWriteSettled(err) {
-		// The retained attempt could not be settled within the window. Its
-		// outcome is unknown; it is resolved before the next statement.
-		return nil, w.outcomeError(w.record.Identity.RequestID, err, false)
+	return result, err
+}
+
+// attempt runs the statement once under a new identity in mode. A direct-only
+// statement the planner proves direct-ineligible before admission falls back
+// to the coordinated mode, which stays in effect for the statement's retries.
+func (w *postgresDurableWriter) attempt(ctx context.Context, authority serviceauthz.Authority, q gateway.Query, mode *gateway.DurableSQLExecutionMode) (*gateway.Result, error) {
+	result, err := w.writeFresh(ctx, authority, q, *mode)
+	if *mode == gateway.DurableSQLDirectOnly && errors.Is(err, gateway.ErrDurableSQLDirectIneligible) &&
+		errors.Is(err, gateway.ErrDurableSQLNotAdmitted) && w.record.Query == nil && w.poison == nil {
+		*mode = gateway.DurableSQLCoordinated
+		result, err = w.writeFresh(ctx, authority, q, *mode)
 	}
 	return result, err
 }
@@ -676,6 +742,7 @@ func (w *postgresDurableWriter) writeFresh(ctx context.Context, authority servic
 	w.record.Mode = mode
 	w.record.DirectPlan = directPlan
 	w.record.Query, w.record.Identity = &owned, identity
+	w.recipeMayBeAdmitted = false
 	if err = w.save(); err != nil {
 		return nil, w.outcomeError(identity.RequestID, err, false)
 	}
