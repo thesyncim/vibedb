@@ -40,7 +40,8 @@ const (
 // replica below the requested applied index) is 40001. A read whose own
 // statement context ended keeps its cancellation or timeout class.
 func postgresReadFailure(ctx context.Context, err error) error {
-	if ctx.Err() == nil && (errors.Is(err, ErrStaleGeneration) || replicatedUnavailable(err)) {
+	if ctx.Err() == nil && (errors.Is(err, ErrStaleGeneration) || replicatedUnavailable(err) ||
+		replicatedTopologyRace(err)) {
 		return errors.Join(driver.ErrTransactionConflict, err)
 	}
 	return err
@@ -48,16 +49,20 @@ func postgresReadFailure(ctx context.Context, err error) error {
 
 // postgresWriteFailure classifies a failed write whose error carries neither
 // an unknown outcome nor a durable abort; the caller has already returned
-// those. An unavailable replica group is 40001 only with positive proof that
-// nothing was admitted: notAdmitted reports that the error comes from one
-// durable request whose source tagged it ErrDurableSQLNotAdmitted. Without
-// that proof the write may have applied, so it is 40003. Every other error
-// keeps its own class.
+// those. An unavailable replica group, or a route that a topology change
+// moved under the request, is 40001 only with positive proof that nothing
+// was admitted: notAdmitted reports that the error comes from one durable
+// request whose source tagged it ErrDurableSQLNotAdmitted. Without that
+// proof the write may have applied, so it is 40003. A request conflict
+// (such as a catalog generation that differs from the ledger's topology) is
+// 40001 with that proof; every other error keeps its own class.
 func postgresWriteFailure(ctx context.Context, err error, notAdmitted bool) error {
-	if !replicatedUnavailable(err) {
+	proven := notAdmitted && errors.Is(err, ErrDurableSQLNotAdmitted)
+	if !replicatedUnavailable(err) && !replicatedTopologyRace(err) &&
+		!(proven && errors.Is(err, ErrDurableRequestConflict)) {
 		return err
 	}
-	if notAdmitted && errors.Is(err, ErrDurableSQLNotAdmitted) {
+	if proven {
 		if ctx.Err() != nil {
 			// Nothing was admitted, so the cancellation or timeout is true.
 			return err
@@ -65,6 +70,13 @@ func postgresWriteFailure(ctx context.Context, err error, notAdmitted bool) erro
 		return errors.Join(driver.ErrTransactionConflict, err)
 	}
 	return errors.Join(durable.ErrCommitOutcomeUnknown, err)
+}
+
+// replicatedTopologyRace reports a failure caused by a route that no longer
+// names the request's group or allocation: a split, move or catalog step
+// that raced the request.
+func replicatedTopologyRace(err error) bool {
+	return errors.Is(err, ErrReplicatedRoute) || errors.Is(err, ErrDurableRequestRouteMismatch)
 }
 
 // replicatedUnavailable reports a failure caused by a replica group that had

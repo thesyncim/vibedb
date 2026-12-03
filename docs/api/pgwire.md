@@ -175,7 +175,13 @@ SELECT pg_stat_statements_reset();
   application. A write whose request may have been admitted (one that lost
   its group after the request was sent), a read-then-write rewrite, and a
   block's `COMMIT` are `40003`; the outbox keeps such a request and settles
-  it exactly once before the next write. A statement planned while its shard's replicas have applied a
+  it exactly once before the next write. A statement whose route a split,
+  move or catalog step changed under it (its shard now resolves to another
+  group or allocation, or its request's target route no longer matches)
+  follows the same rule: `40001` when nothing was admitted or for a read,
+  `40003` for a write that may have applied, and `40001` too for a request
+  refused before admission because its catalog generation differs from the
+  request ledger's topology. A statement planned while its shard's replicas have applied a
   split or move step that this gateway's catalog does not publish yet waits
   for that publication and is planned again; if it does not arrive before
   the gateway's request deadline the statement is `40001`, never admitted.
