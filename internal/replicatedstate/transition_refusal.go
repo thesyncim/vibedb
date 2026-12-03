@@ -22,7 +22,8 @@ type TransitionRefusalReason uint8
 const (
 	TransitionRefusedNone TransitionRefusalReason = iota
 	// TransitionRefusedActiveTransactions: a transaction stage or coordinator
-	// begin committed ahead of an ownership transition.
+	// begin committed ahead of an ownership transition, or a participant
+	// prepared ahead of a schema transition.
 	TransitionRefusedActiveTransactions
 	// TransitionRefusedCoordinates: the mutable serving coordinates (policy,
 	// protection, ownership, schema generation, routing, owned range) moved
@@ -189,6 +190,14 @@ func (m *Machine) schemaTransitionOutcome(transition SchemaTransitionView) (Tran
 	}
 	if transition.FromPlacementDigest != m.state.RelationPlacementDigest {
 		return TransitionRefusedPlacement, fmt.Errorf("%w: relation placement", ErrSchemaTransition)
+	}
+	// A participant prepared under the source schema publishes its rows at
+	// its apply-release; the schema never changes under it. The route-gate
+	// drain a schema change takes already waits for these, so this refusal
+	// is reached only by a transition proposed without that drain.
+	if held := len(m.preparedHolds.timestamps); held != 0 {
+		return TransitionRefusedActiveTransactions, fmt.Errorf(
+			"%w: %d prepared participant(s)", ErrSchemaTransition, held)
 	}
 	return TransitionRefusedNone, nil
 }

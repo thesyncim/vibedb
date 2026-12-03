@@ -112,7 +112,7 @@ func OpenSnapshot(raw []byte, maxRecords uint64) (*Machine, error) {
 	machine.drain.Epoch = binary.LittleEndian.Uint64(body[56:64])
 	copy(machine.drain.Identity[:], body[64:96])
 	copy(machine.drain.Binding[:], body[96:128])
-	if machine.epoch == 0 || !validDrainSnapshot(machine.drain, machine.epoch, machine.activePins) {
+	if machine.epoch == 0 || !validDrainSnapshot(machine.drain, machine.epoch, machine.activePins, 0) {
 		return nil, ErrCorrupt
 	}
 
@@ -152,16 +152,18 @@ func OpenSnapshot(raw []byte, maxRecords uint64) (*Machine, error) {
 	return machine, nil
 }
 
-func validDrainSnapshot(drain DrainRecord, epoch, activePins uint64) bool {
+// validDrainSnapshot checks a drain against the pins and held transactions
+// that gate it. A stored image has held zero: its pending drain waits on pins.
+func validDrainSnapshot(drain DrainRecord, epoch, activePins, held uint64) bool {
 	switch drain.State {
 	case DrainNone:
 		return drain == (DrainRecord{})
 	case DrainPending:
 		return drain.Identity != (Identity{}) && drain.Binding != (Binding{}) &&
-			drain.Epoch == epoch && activePins != 0
+			drain.Epoch == epoch && (activePins != 0 || held != 0)
 	case DrainActive:
 		return drain.Identity != (Identity{}) && drain.Binding != (Binding{}) &&
-			drain.Epoch == epoch && activePins == 0
+			drain.Epoch == epoch && activePins == 0 && held == 0
 	case DrainReleased:
 		return drain.Identity != (Identity{}) && drain.Binding != (Binding{}) &&
 			drain.Epoch != 0 && drain.Epoch < epoch

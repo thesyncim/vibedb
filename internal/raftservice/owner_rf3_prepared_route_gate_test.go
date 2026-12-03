@@ -42,8 +42,8 @@ func TestDurableSQLRF3PreparedTransactionHoldsRouteGates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("group %d route gate read: %v", group, err)
 		}
-		if result.Status.ActivePins == 0 {
-			t.Fatalf("group %d route gate %+v has no active pin while its participant is prepared", group, result.Status)
+		if result.Status.ActivePins+result.Status.HeldTransactions == 0 {
+			t.Fatalf("group %d route gate %+v is not held while its participant is prepared", group, result.Status)
 		}
 	}
 }

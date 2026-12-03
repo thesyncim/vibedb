@@ -88,13 +88,17 @@ type DrainRecord struct {
 }
 
 // Status is a constant-size state cut returned after every transition.
+// HeldTransactions is the owning group's count of transactions prepared as a
+// participant; Drain.State reports a stored active drain as pending while it
+// is nonzero, so a drain is active only once pins and holds are both zero.
 type Status struct {
-	Revision        uint64
-	Epoch           uint64
-	ActivePins      uint64
-	ReleasedPins    uint64
-	RetainedRecords uint64
-	Drain           DrainRecord
+	Revision         uint64
+	Epoch            uint64
+	ActivePins       uint64
+	ReleasedPins     uint64
+	RetainedRecords  uint64
+	HeldTransactions uint64
+	Drain            DrainRecord
 }
 
 // Outcome is the deterministic result of one replicated transition. Mutated
@@ -108,12 +112,21 @@ type Outcome struct {
 // Machine is one shard-local gate. It is intentionally not synchronized:
 // callers apply commands on the owning Raft state-machine lane. maxRecords is
 // a total retained-state admission bound, never a per-request target cap.
+//
+// The stored drain record tracks pins alone: it is pending while a pin is
+// held and active once none is. held is the owner's count of prepared
+// participant transactions, which the owner derives from its own replicated
+// state and keeps current with SetHeldTransactions; it is never stored here.
+// A stored active drain is reported, and behaves, as pending while held is
+// nonzero, so the entry that releases the last hold activates the drain
+// without writing a gate row.
 type Machine struct {
 	revision     uint64
 	epoch        uint64
 	activePins   uint64
 	releasedPins uint64
 	retainedPins uint64
+	held         uint64
 	maxRecords   uint64
 	pins         map[Identity]storedPin
 	drain        DrainRecord
@@ -131,16 +144,40 @@ func NewMachine(initialEpoch, maxRecords uint64) (*Machine, bool) {
 	}, true
 }
 
-// Status returns the current constant-size counters and drain record.
+// Status returns the current constant-size counters and the drain record as
+// it is in effect: a stored active drain is pending while transactions hold
+// the gate.
 func (machine *Machine) Status() Status {
 	if machine == nil {
 		return Status{}
 	}
+	drain := machine.drain
+	if drain.State == DrainActive && machine.held != 0 {
+		drain.State = DrainPending
+	}
 	return Status{
 		Revision: machine.revision, Epoch: machine.epoch,
 		ActivePins: machine.activePins, ReleasedPins: machine.releasedPins,
-		RetainedRecords: machine.retainedPins, Drain: machine.drain,
+		RetainedRecords: machine.retainedPins, HeldTransactions: machine.held,
+		Drain: drain,
 	}
+}
+
+// SetHeldTransactions records the owner's current count of transactions
+// prepared as a participant. The owner calls it whenever that count changes
+// and after every open, so the gate is a function of replicated state alone.
+// It writes nothing the gate stores.
+func (machine *Machine) SetHeldTransactions(held uint64) {
+	if machine != nil {
+		machine.held = held
+	}
+}
+
+// Draining reports whether a drain is pending or active, during which the
+// owner refuses every command that would add a held transaction.
+func (machine *Machine) Draining() bool {
+	return machine != nil &&
+		(machine.drain.State == DrainPending || machine.drain.State == DrainActive)
 }
 
 // Pin returns one retained shared record.
@@ -292,6 +329,8 @@ func (machine *Machine) beginDrain(command Command) (Reason, bool) {
 	state, reason := DrainActive, ReasonDrainAcquired
 	if machine.activePins != 0 {
 		state, reason = DrainPending, ReasonDrainPending
+	} else if machine.held != 0 {
+		reason = ReasonDrainPending
 	}
 	machine.drain = DrainRecord{
 		Identity: command.Identity, Binding: command.Binding,
@@ -317,7 +356,7 @@ func (machine *Machine) releaseDrain(command Command) (Reason, bool) {
 		machine.drain.Epoch != command.Epoch {
 		return ReasonIdentityConflict, false
 	}
-	if machine.drain.State != DrainActive || machine.activePins != 0 {
+	if machine.drain.State != DrainActive || machine.activePins != 0 || machine.held != 0 {
 		return ReasonDrainBusy, false
 	}
 	if !machine.canAdvanceEpoch() {

@@ -491,6 +491,7 @@ func OpenBundle(
 	}
 	m.splitCaptureActivation = activeActivation
 	m.routeGate = openedRouteGate
+	m.syncRouteGateHolds()
 	if sourceRecovery {
 		m.schemaTransitioned = true
 		return m, nil

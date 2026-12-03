@@ -111,7 +111,8 @@ func assertMachineInvariant(t testing.TB, machine *Machine) {
 		machine.retainedPins != uint64(len(machine.pins)) ||
 		machine.activePins > uint64(len(machine.pins)) ||
 		machine.releasedPins != uint64(len(machine.pins))-machine.activePins ||
-		!validDrainSnapshot(machine.drain, machine.epoch, machine.activePins) {
+		!validDrainSnapshot(machine.drain, machine.epoch, machine.activePins, 0) ||
+		!validStatus(machine.Status()) {
 		t.Fatalf("invalid machine header: %+v", machine.Status())
 	}
 	var active, released uint64

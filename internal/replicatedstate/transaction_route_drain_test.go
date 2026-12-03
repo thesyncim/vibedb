@@ -147,9 +147,10 @@ func requireDrainHeldByPrepared(t *testing.T, name string, participant *drainPar
 	if participant.machine.state.ActiveTransactionCount == 0 {
 		t.Fatalf("%s: no prepared transaction to hold the drain", name)
 	}
-	if status.Drain.State == routegate.DrainActive || status.ActivePins == 0 {
-		t.Fatalf("%s: drain %+v with %d active pins completed while %d transactions are prepared",
-			name, status.Drain, status.ActivePins, participant.machine.state.ActiveTransactionCount)
+	if status.Drain.State == routegate.DrainActive || status.ActivePins+status.HeldTransactions == 0 {
+		t.Fatalf("%s: drain %+v with %d active pins and %d held transactions completed while %d transactions are prepared",
+			name, status.Drain, status.ActivePins, status.HeldTransactions,
+			participant.machine.state.ActiveTransactionCount)
 	}
 }
 
@@ -157,7 +158,7 @@ func requireDrainActive(t *testing.T, name string, participant *drainParticipant
 	t.Helper()
 	status := participant.gate(t)
 	if status.Drain.State != routegate.DrainActive || status.ActivePins != 0 ||
-		participant.machine.state.ActiveTransactionCount != 0 {
+		status.HeldTransactions != 0 || participant.machine.state.ActiveTransactionCount != 0 {
 		t.Fatalf("%s: drain %+v with %d active pins and %d prepared transactions, want it active over none",
 			name, status.Drain, status.ActivePins, participant.machine.state.ActiveTransactionCount)
 	}

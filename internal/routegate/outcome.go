@@ -7,7 +7,7 @@ import (
 
 const (
 	// OutcomeBytes is the exact settlement-result size for every transition.
-	OutcomeBytes = 124
+	OutcomeBytes = 132
 
 	outcomeBodyBytes = OutcomeBytes - 4
 )
@@ -37,6 +37,7 @@ func AppendOutcome(dst []byte, outcome Outcome) ([]byte, error) {
 	binary.LittleEndian.PutUint64(encoded[48:56], outcome.Status.Drain.Epoch)
 	copy(encoded[56:88], outcome.Status.Drain.Identity[:])
 	copy(encoded[88:120], outcome.Status.Drain.Binding[:])
+	binary.LittleEndian.PutUint64(encoded[120:128], outcome.Status.HeldTransactions)
 	binary.LittleEndian.PutUint32(
 		encoded[outcomeBodyBytes:], crc32.Checksum(encoded[:outcomeBodyBytes], castagnoli),
 	)
@@ -55,11 +56,12 @@ func OpenOutcome(raw []byte) (Outcome, error) {
 	outcome := Outcome{
 		Reason: Reason(raw[4]), Mutated: raw[5] == 1,
 		Status: Status{
-			Revision:        binary.LittleEndian.Uint64(raw[8:16]),
-			Epoch:           binary.LittleEndian.Uint64(raw[16:24]),
-			ActivePins:      binary.LittleEndian.Uint64(raw[24:32]),
-			ReleasedPins:    binary.LittleEndian.Uint64(raw[32:40]),
-			RetainedRecords: binary.LittleEndian.Uint64(raw[40:48]),
+			Revision:         binary.LittleEndian.Uint64(raw[8:16]),
+			Epoch:            binary.LittleEndian.Uint64(raw[16:24]),
+			ActivePins:       binary.LittleEndian.Uint64(raw[24:32]),
+			ReleasedPins:     binary.LittleEndian.Uint64(raw[32:40]),
+			RetainedRecords:  binary.LittleEndian.Uint64(raw[40:48]),
+			HeldTransactions: binary.LittleEndian.Uint64(raw[120:128]),
 		},
 	}
 	outcome.Status.Drain.State = DrainState(raw[6])
@@ -80,6 +82,7 @@ func validOutcome(outcome Outcome) bool {
 			outcome.Status.RetainedRecords-outcome.Status.ActivePins ||
 		!validDrainSnapshot(
 			outcome.Status.Drain, outcome.Status.Epoch, outcome.Status.ActivePins,
+			outcome.Status.HeldTransactions,
 		) {
 		return false
 	}

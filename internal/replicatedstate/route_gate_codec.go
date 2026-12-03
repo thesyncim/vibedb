@@ -17,7 +17,7 @@ const (
 
 	routeGatePinKeyBytes    = 1 + sha256.Size
 	routeGateResultKeyBytes = 1 + sha256.Size + 2
-	routeGateResultBytes    = 224
+	routeGateResultBytes    = 232
 )
 
 var _ [int(systemkey.RouteGateLast) - int(routeGateResultPrefix)]struct{}

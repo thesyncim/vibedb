@@ -95,13 +95,13 @@ func TestMaxRouteGateCompletionBytesMatchesActualCodec(t *testing.T) {
 		ResultDigest: digest, InlineResult: resultBytes,
 	})
 	if err != nil || len(encoded) != MaxRouteGateCompletionEnvelopeBytes ||
-		MaxRouteGateCompletionEnvelopeBytes != 1185 ||
+		MaxRouteGateCompletionEnvelopeBytes != 1193 ||
 		MaxCompletionEnvelopeBytes != MaxExecutionPinCompletionEnvelopeBytes ||
 		requestledger.MaxExecutionPinCommandBytes != executionpin.CommandBytes ||
 		requestledger.MaxExecutionPinCompletionBytes != executionpin.CompletionBytes ||
 		replication.MaxExecutionPinCommandBytes != 1522 ||
 		MaxExecutionPinCompletionEnvelopeBytes != 2006 ||
-		replication.MaxRouteGateCommandBytes+MaxRouteGateCompletionEnvelopeBytes != 2298 {
+		replication.MaxRouteGateCommandBytes+MaxRouteGateCompletionEnvelopeBytes != 2306 {
 		t.Fatalf("max route-gate completion = %d/%d, %v",
 			len(encoded), MaxRouteGateCompletionEnvelopeBytes, err)
 	}

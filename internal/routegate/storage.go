@@ -18,11 +18,14 @@ var (
 	pinMagic  = [4]byte{'V', 'R', 'G', 'P'}
 )
 
-// AppendHead appends one canonical fixed gate status.
+// AppendHead appends one canonical fixed gate status in its stored form: the
+// held-transaction count is not stored, and a drain reported pending only
+// because transactions hold it is stored active.
 func AppendHead(dst []byte, status Status) ([]byte, error) {
 	if !validStatus(status) {
 		return dst, ErrCorrupt
 	}
+	status = storedStatus(status)
 	start := len(dst)
 	dst = append(dst, make([]byte, HeadBytes)...)
 	frame := dst[start:]
@@ -120,7 +123,7 @@ func (machine *Machine) Clone() *Machine {
 		return nil
 	}
 	clone := &Machine{
-		revision: machine.revision, epoch: machine.epoch,
+		revision: machine.revision, epoch: machine.epoch, held: machine.held,
 		activePins: machine.activePins, releasedPins: machine.releasedPins,
 		retainedPins: machine.retainedPins,
 		maxRecords:   machine.maxRecords, drain: machine.drain,
@@ -177,5 +180,16 @@ func RestoreMachine(status Status, maxRecords uint64, records []PinRecord) (*Mac
 func validStatus(status Status) bool {
 	return status.Epoch != 0 && status.ActivePins <= status.RetainedRecords &&
 		status.ReleasedPins == status.RetainedRecords-status.ActivePins &&
-		validDrainSnapshot(status.Drain, status.Epoch, status.ActivePins)
+		validDrainSnapshot(status.Drain, status.Epoch, status.ActivePins, status.HeldTransactions)
+}
+
+// storedStatus is the stored form of a valid status: the head never carries
+// the held-transaction count, and a drain pending with no active pin is
+// pending only on held transactions, so its stored state is active.
+func storedStatus(status Status) Status {
+	if status.Drain.State == DrainPending && status.ActivePins == 0 {
+		status.Drain.State = DrainActive
+	}
+	status.HeldTransactions = 0
+	return status
 }

@@ -86,6 +86,15 @@ func (holds *preparedHolds) apply(release, add hlc.Timestamp) error {
 	return nil
 }
 
+// syncRouteGateHolds gives the route gate the group's count of prepared
+// participants. A drain is active only once that count and the gate's pins
+// are both zero, so the entry that releases the last prepared participant
+// activates a pending drain. The count is derived from the replicated
+// transaction controls, so every replica and every reopen agrees on it.
+func (m *Machine) syncRouteGateHolds() {
+	m.routeGate.SetHeldTransactions(uint64(len(m.preparedHolds.timestamps)))
+}
+
 // publicationFromState is the reader publication of state under the current
 // prepared holds.
 func (m *Machine) publicationFromState(state State) raftmodel.Publication {

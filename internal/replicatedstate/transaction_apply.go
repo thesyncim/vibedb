@@ -1117,11 +1117,14 @@ func (m *Machine) planSingleTargetApply(
 		payloads = append(payloads, payload)
 		relationOrdinal++
 	}
+	// A direct apply that arrives while the route gate is draining keeps
+	// ResultIndexConflict, the no vote a prepare casts: it would publish rows
+	// the drain has stopped admitting.
 	resultCode := uint32(ResultIndexConflict)
 	var affectedRows int64
 	if blocked {
 		resultCode = ResultIntentBusy
-	} else {
+	} else if !m.routeGate.Draining() {
 		changes, spans, digest, rows, code, planErr := m.planStoredTransactionMutations(
 			command, payloads, plan.command.dataChainDigest, relationSnapshots, scratch,
 		)
@@ -1206,11 +1209,13 @@ func (m *Machine) planTargetStageWithVote(
 	seenIntents := make(map[[transactionIntentKeyBytes]byte][]byte, command.MutationCount())
 	// A fused prepare that meets another transaction's intent votes no, as a
 	// failed condition does. It never waits: the vote is decided here, at
-	// apply, from the replicated intent rows alone.
-	foreignIntent := false
+	// apply, from the replicated intent rows alone. A prepare that arrives
+	// while the group's route gate is draining votes no the same way, so a
+	// pending drain never gains a held transaction.
+	foreignIntent := prepare && m.routeGate.Draining()
 	relations := command.RelationBatches()
 relationLoop:
-	for relations.Next() {
+	for !foreignIntent && relations.Next() {
 		batch := relations.Batch()
 		relationRow, err := AppendTransactionRelationPayload(nil, control.ID, batch)
 		if err != nil {
@@ -1477,11 +1482,14 @@ func (m *Machine) planTargetTransition(
 		if err := validateTransactionIntentImage(snapshot, control.ID, batches); err != nil {
 			return transactionCommandPlan{}, err
 		}
-		_, _, _, _, code, err := m.planStoredTransactionMutations(
-			command, batches, plan.command.dataChainDigest, relationSnapshots, nil,
-		)
-		if err != nil {
-			return transactionCommandPlan{}, err
+		code := uint32(ResultIndexConflict)
+		if !m.routeGate.Draining() {
+			_, _, _, _, code, err = m.planStoredTransactionMutations(
+				command, batches, plan.command.dataChainDigest, relationSnapshots, nil,
+			)
+			if err != nil {
+				return transactionCommandPlan{}, err
+			}
 		}
 		if code != ResultApplied {
 			existing.PrepareResultCode = code
