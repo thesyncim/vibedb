@@ -21,11 +21,10 @@ const (
 	RequestLedgerReadContinuation RequestLedgerReadKind = RequestLedgerReadKind(requestledger.StorageContinuation)
 	RequestLedgerReadPayloadChunk RequestLedgerReadKind = RequestLedgerReadKind(requestledger.StoragePayloadChunk)
 	RequestLedgerReadPayloadBuild RequestLedgerReadKind = RequestLedgerReadKind(requestledger.StoragePayloadBuild)
-	RequestLedgerReadRoutePin     RequestLedgerReadKind = RequestLedgerReadKind(requestledger.StorageRoutePin)
 	RequestLedgerReadPrepared     RequestLedgerReadKind = RequestLedgerReadKind(requestledger.StoragePrepared)
 	RequestLedgerReadSchemaPin    RequestLedgerReadKind = RequestLedgerReadKind(requestledger.StorageSchemaPin)
-	// RequestLedgerReadWave is the coherent head/route-pin/pending recovery cut
-	// used at wave admission. It avoids three independent leader ReadIndex
+	// RequestLedgerReadWave is the coherent head/pending recovery cut
+	// used at wave admission. It avoids two independent leader ReadIndex
 	// rounds while retaining ACK precedence and one applied-index fence.
 	RequestLedgerReadWave RequestLedgerReadKind = 0xe0
 	// Progress and terminal cuts are phase-aware coherent recovery images. A
@@ -38,40 +37,32 @@ const (
 	RequestLedgerReadIssuerStatus RequestLedgerReadKind = 0xf0
 )
 
-const requestLedgerWaveReadHeaderBytes = 13
+const requestLedgerWaveReadHeaderBytes = 9
 
 const MaxRequestLedgerWaveReadBytes = requestLedgerWaveReadHeaderBytes +
-	requestledger.MaxHeadRecordBytes + requestledger.MaxRoutePinRecordBytes +
-	requestledger.MaxPendingWaveRecordBytes
+	requestledger.MaxHeadRecordBytes + requestledger.MaxPendingWaveRecordBytes
 
 type RequestLedgerWaveReadValue struct {
 	Head         []byte
-	RoutePin     []byte
-	RouteFound   bool
 	Pending      []byte
 	PendingFound bool
 }
 
 func OpenRequestLedgerWaveReadValue(raw []byte) (RequestLedgerWaveReadValue, error) {
 	if len(raw) < requestLedgerWaveReadHeaderBytes || len(raw) > MaxRequestLedgerWaveReadBytes ||
-		raw[0]&^byte(3) != 0 {
+		raw[0]&^byte(1) != 0 {
 		return RequestLedgerWaveReadValue{}, ErrRequestLedgerRead
 	}
 	headBytes := uint64(binary.LittleEndian.Uint32(raw[1:5]))
-	routeBytes := uint64(binary.LittleEndian.Uint32(raw[5:9]))
-	pendingBytes := uint64(binary.LittleEndian.Uint32(raw[9:13]))
-	total := uint64(requestLedgerWaveReadHeaderBytes) + headBytes + routeBytes + pendingBytes
+	pendingBytes := uint64(binary.LittleEndian.Uint32(raw[5:9]))
+	total := uint64(requestLedgerWaveReadHeaderBytes) + headBytes + pendingBytes
 	if headBytes == 0 || total != uint64(len(raw)) ||
-		(routeBytes != 0) != (raw[0]&1 != 0) ||
-		(pendingBytes != 0) != (raw[0]&2 != 0) {
+		(pendingBytes != 0) != (raw[0]&1 != 0) {
 		return RequestLedgerWaveReadValue{}, ErrRequestLedgerRead
 	}
 	offset := uint64(requestLedgerWaveReadHeaderBytes)
 	value := RequestLedgerWaveReadValue{Head: raw[offset : offset+headBytes : offset+headBytes]}
 	offset += headBytes
-	value.RouteFound = routeBytes != 0
-	value.RoutePin = raw[offset : offset+routeBytes : offset+routeBytes]
-	offset += routeBytes
 	value.PendingFound = pendingBytes != 0
 	value.Pending = raw[offset : offset+pendingBytes : offset+pendingBytes]
 	return value, nil
@@ -117,8 +108,6 @@ func RequestLedgerReadMaxBytes(kind RequestLedgerReadKind) int {
 		return requestledger.MaxPayloadChunkRecordBytes
 	case RequestLedgerReadPayloadBuild:
 		return requestledger.PayloadBuildRecordBytes
-	case RequestLedgerReadRoutePin:
-		return requestledger.MaxRoutePinRecordBytes
 	case RequestLedgerReadPrepared:
 		return requestledger.MaxPreparedTerminalRecordBytes
 	case RequestLedgerReadSchemaPin:
@@ -293,30 +282,16 @@ func requestLedgerWaveRead(
 	copy(value[requestLedgerWaveReadHeaderBytes:], headRaw)
 	clear(value[:requestLedgerWaveReadHeaderBytes])
 
-	routeStart := len(value)
-	var storageKey [requestledger.FixedStorageKeyBytes]byte
-	routeKey := requestledger.AppendRoutePinKey(storageKey[:0], home, keyDigest)
-	var routeFound bool
-	var err error
-	value, routeFound, err = snapshot.AppendRaw(value, routeKey)
-	if err != nil {
-		return nil, err
-	}
-	if routeFound {
-		value[0] |= 1
-		binary.LittleEndian.PutUint32(value[5:9], uint32(len(value)-routeStart))
-	}
-
 	pendingStart := len(value)
+	var storageKey [requestledger.FixedStorageKeyBytes]byte
 	pendingKey := requestledger.AppendPendingKey(storageKey[:0], home, keyDigest)
-	var pendingFound bool
-	value, pendingFound, err = snapshot.AppendRaw(value, pendingKey)
+	value, pendingFound, err := snapshot.AppendRaw(value, pendingKey)
 	if err != nil {
 		return nil, err
 	}
 	if pendingFound {
-		value[0] |= 2
-		binary.LittleEndian.PutUint32(value[9:13], uint32(len(value)-pendingStart))
+		value[0] |= 1
+		binary.LittleEndian.PutUint32(value[5:9], uint32(len(value)-pendingStart))
 	}
 	binary.LittleEndian.PutUint32(value[1:5], uint32(headBytes))
 	return value, nil
@@ -410,8 +385,6 @@ func requestLedgerReadStorageKey(
 		return requestledger.AppendPayloadChunkKey(dst, home, key, request.ContentRoot, request.Ordinal)
 	case RequestLedgerReadPayloadBuild:
 		return requestledger.AppendPayloadBuildKey(dst, home, key)
-	case RequestLedgerReadRoutePin:
-		return requestledger.AppendRoutePinKey(dst, home, key)
 	case RequestLedgerReadPrepared:
 		return requestledger.AppendPreparedTerminalKey(dst, home, key)
 	case RequestLedgerReadSchemaPin:

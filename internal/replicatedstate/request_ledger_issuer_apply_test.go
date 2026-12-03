@@ -55,35 +55,24 @@ func issuerPlannerGCComplete(t testing.TB, key requestledger.RequestKey) (
 ) {
 	t.Helper()
 	head := issuerPlannerHead(t, key)
-	pin, err := requestledger.NewRoutePinAcquiring(
-		head, requestledger.PinID{0x51}, issuerPlannerDigest(0x52), issuerPlannerDigest(0x53),
-		[]byte("exact-acquire-command"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, err = requestledger.RecordVerifiedRoutePinAcquired(pin, pin.Revision+1, []byte("exact-acquire-completion"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	steps := []requestledger.StepRef{{
 		TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
 		TargetOffset: 0, TargetLength: 8, CommandOffset: 8, CommandLength: 16,
 		TargetDigest: issuerPlannerDigest(0x54), CommandDigest: issuerPlannerDigest(0x55),
 	}}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(
-		head, requestledger.PayloadBuildRecord{}, 2, pin, steps,
+	pending, err := requestledger.NewPendingWave(
+		head, requestledger.PayloadBuildRecord{}, 2, steps,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}, pin)
+	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cursor := []byte("terminal-cursor")
 	continuation, err := requestledger.NewContinuation(
-		head, pending, pin, 3, head.TerminalTransitionTag, cursor, []byte("observation"),
+		head, pending, 3, head.TerminalTransitionTag, cursor, []byte("observation"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -92,22 +81,10 @@ func issuerPlannerGCComplete(t testing.TB, key requestledger.RequestKey) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin, err = requestledger.BeginRoutePinRelease(pin, pin.Revision+1, []byte("exact-release-command"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, err = requestledger.RecordVerifiedRoutePinReleased(pin, pin.Revision+1, []byte("exact-release-completion"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.MarkRoutePinReleased(head, pin, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var token requestledger.AckToken
 	token[0] = 0x61
 	prepared, err := requestledger.NewPreparedTerminal(
-		head, continuation, 5, requestledger.OutcomeCommitted, 1, true,
+		head, continuation, 4, requestledger.OutcomeCommitted, 1, true,
 		[]byte("result"), head.TerminalSummaryDigest, token,
 	)
 	if err != nil {
@@ -117,7 +94,7 @@ func issuerPlannerGCComplete(t testing.TB, key requestledger.RequestKey) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, err := requestledger.NewSchemaPinRelease(head, prepared, 6, []byte("schema-release-command"))
+	release, err := requestledger.NewSchemaPinRelease(head, prepared, 5, []byte("schema-release-command"))
 	if err != nil {
 		t.Fatal(err)
 	}

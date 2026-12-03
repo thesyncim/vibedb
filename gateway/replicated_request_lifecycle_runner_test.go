@@ -35,7 +35,6 @@ func (events *lifecycleRunnerEvents) add(value string) {
 
 type lifecycleRunnerLedger struct {
 	head         requestledger.HeadRecord
-	route        requestledger.RoutePinRecord
 	pending      requestledger.PendingWaveRecord
 	continuation requestledger.ContinuationRecord
 	build        requestledger.PayloadBuildRecord
@@ -64,7 +63,7 @@ func (ledger *lifecycleRunnerLedger) ApplyCAS(
 	switch cas.Operation {
 	case requestledger.OperationPutPending:
 		ledger.head, err = requestledger.InstallPendingWave(
-			ledger.head, cas.Pending, ledger.build, ledger.route,
+			ledger.head, cas.Pending, ledger.build,
 		)
 		ledger.pending = cas.Pending
 	case requestledger.OperationAdvance:
@@ -102,12 +101,6 @@ func (ledger *lifecycleRunnerLedger) ReadRow(
 		return DurableRequestLifecycleRow{
 			Applied: ledger.head.Revision, Found: true, Kind: read.Kind, Head: ledger.head,
 		}, nil
-	case replicatedstate.RequestLedgerReadRoutePin:
-		return DurableRequestLifecycleRow{
-			Applied: ledger.head.Revision,
-			Found:   ledger.route.Phase != requestledger.RoutePinInvalid,
-			Kind:    read.Kind, RoutePin: ledger.route,
-		}, nil
 	case replicatedstate.RequestLedgerReadPending:
 		row := DurableRequestLifecycleRow{
 			Applied: ledger.head.Revision,
@@ -137,7 +130,7 @@ func (ledger *lifecycleRunnerLedger) ReadWaveCut(
 	pending := ledger.pending
 	pending.Steps = append(steps[:0], pending.Steps...)
 	return durableRequestWaveReadCut{
-		Head: ledger.head, Route: ledger.route, Pending: pending, Applied: ledger.head.Revision,
+		Head: ledger.head, Pending: pending, Applied: ledger.head.Revision,
 	}, nil
 }
 
@@ -383,8 +376,7 @@ func lifecycleRunnerFixture(t testing.TB) (
 			ID: [16]byte{7}, RetryHome: retry, CatalogGeneration: 7,
 			RecoveryDeadline: 1, CoordinatorOrdinal: 0,
 		},
-		Tenant: tenant, PinID: head.PinID, GateEpoch: 1, CommandEpoch: 1,
-		Binding: lifecycleDigest("logical-binding"), Step: step,
+		Tenant: tenant, PinID: head.PinID, CommandEpoch: 1, Step: step,
 		ExecutionPinRoute: physical.Route, ExecutionPinLease: lease,
 		Target: target, Command: command, Transition: 9, Cursor: cursor,
 	}, head, physical.Route
@@ -436,7 +428,7 @@ func TestDurableRequestLifecycleRunnerResumesEveryDurableBoundary(t *testing.T) 
 			}
 			if err != nil || result.Revision != initial.Revision+2 ||
 				ledger.head.NextStepOrdinal != wave.Ordinal+1 || ledger.pending.Revision != 0 ||
-				ledger.route.Revision != 0 || ledger.continuation.SettledOrdinal != wave.Ordinal ||
+				ledger.continuation.SettledOrdinal != wave.Ordinal ||
 				!bytes.Equal(result.Observation, ledger.continuation.Observation) {
 				t.Fatalf("result=%+v head=%+v err=%v", result, ledger.head, err)
 			}
@@ -483,7 +475,6 @@ func TestDurableRequestLifecycleRunnerScopesPinAuthority(t *testing.T) {
 			proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1,
 				attempts: make(map[replication.CommandKind][][]byte)}
 			runner.proposer, runner.pinFencer = proposer, proposer
-			runner.gateSessions = proposer
 			ctx := t.Context()
 			if caller.Valid() {
 				ctx, err = serviceauthz.WithAuthority(ctx, caller)
@@ -688,7 +679,7 @@ func TestDurableRequestLifecycleRunnerUsesOneFencedWaveCutThroughRF3Adapter(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	waveRaw := make([]byte, 13, 13+len(headRaw))
+	waveRaw := make([]byte, 9, 9+len(headRaw))
 	binary.LittleEndian.PutUint32(waveRaw[1:5], uint32(len(headRaw)))
 	waveRaw = append(waveRaw, headRaw...)
 	minimums := make([]uint64, 0, 1)
@@ -728,10 +719,9 @@ func TestDurableRequestLifecycleRunnerUsesOneFencedWaveCutThroughRF3Adapter(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, routePin, pending, _, err := runner.openWaveRows(t.Context(), wave, keyDigest)
-	if err != nil || opened.Revision != head.Revision ||
-		routePin.Phase != requestledger.RoutePinInvalid || pending.Revision != 0 {
-		t.Fatalf("rows=%+v/%+v/%+v err=%v", opened, routePin, pending, err)
+	opened, pending, _, err := runner.openWaveRows(t.Context(), wave, keyDigest)
+	if err != nil || opened.Revision != head.Revision || pending.Revision != 0 {
+		t.Fatalf("rows=%+v/%+v err=%v", opened, pending, err)
 	}
 	if len(minimums) != 1 || minimums[0] != 1 {
 		t.Fatalf("minimum-applied fences = %v, want one [1] cut", minimums)

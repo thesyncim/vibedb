@@ -36,10 +36,6 @@ func planRequestLedgerFused(
 			plan, err = planRequestLedgerStagePayload(plan, step, current, snapshot)
 		case requestledger.OperationSealPayload:
 			plan, err = planRequestLedgerSealPayload(plan, step, current)
-		case requestledger.OperationRecordRoutePinReleased:
-			plan, err = planRequestLedgerRoutePin(plan, step, current)
-		case requestledger.OperationCleanupPayload:
-			plan, err = planRequestLedgerCleanupPayload(plan, step, current, snapshot)
 		default:
 			return start, ErrStateCorrupt
 		}
@@ -79,13 +75,6 @@ func requestLedgerFusedReplay(
 			bytes.Equal(rows.payloadBuildRaw, sealedRaw) {
 			return witnessedRequestLedgerApplied(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw, true), true
 		}
-		return plan, false
-	}
-	if fused, ok := command.ReleaseCleanup(); ok {
-		if rows.head.Revision == command.Revision && rows.routePinFound &&
-			bytes.Equal(rows.routePinRaw, fused.RouteRaw) {
-			return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.headRaw, true), true
-		}
 	}
 	return plan, false
 }
@@ -107,20 +96,6 @@ func requestLedgerRowsAfterStep(rows requestLedgerRows, step requestledger.Comma
 			return rows, ErrStateCorrupt
 		}
 		rows.payloadBuild, rows.payloadBuildRaw = next, raw
-	case requestledger.OperationRecordRoutePinReleased:
-		route, _ := step.RoutePin()
-		next, err := requestledger.MarkRoutePinReleased(rows.head, route, step.Revision)
-		if err != nil {
-			return rows, ErrStateCorrupt
-		}
-		raw, err := requestledger.AppendHead(nil, next)
-		if err != nil {
-			return rows, ErrStateCorrupt
-		}
-		rows.routePin, rows.routePinRaw, rows.routePinFound = route, step.Payload, true
-		rows.head, rows.headRaw = next, raw
-	case requestledger.OperationCleanupPayload:
-		// The last step of its sequence: nothing reads these rows again.
 	default:
 		return rows, ErrStateCorrupt
 	}

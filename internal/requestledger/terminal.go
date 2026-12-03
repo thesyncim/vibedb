@@ -95,7 +95,7 @@ func ValidateTerminalContinuation(
 	transitionTag, finalWaveCount, stateDigest := terminalTuple(head, outcome)
 	if err := validateHead(head); err != nil || errOrNil(validateContinuation(continuation)) != nil ||
 		!outcome.Valid() || head.Phase != PhaseSealed || head.NextStepOrdinal != finalWaveCount ||
-		nonzeroDigest(head.OutstandingRoutePinDigest) || nonzeroDigest(head.CleanupBuildDigest) ||
+		nonzeroDigest(head.CleanupBuildDigest) ||
 		continuation.SettledOrdinal == ^uint64(0) || continuation.SettledOrdinal+1 != finalWaveCount ||
 		continuation.TransitionTag != transitionTag ||
 		continuation.NextStateDigest != stateDigest ||

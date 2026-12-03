@@ -58,7 +58,7 @@ func validatePayloadCleanupRequest(r PayloadCleanupRequest) error {
 // choose budgets, never cursor or reclaimed accounting.
 func PlanPayloadCleanup(head HeadRecord, request PayloadCleanupRequest) (PayloadCleanupChunk, error) {
 	if err := validateHead(head); err != nil || errOrNil(validatePayloadCleanupRequest(request)) != nil ||
-		request.BuildDigest != head.CleanupBuildDigest || nonzeroDigest(head.OutstandingRoutePinDigest) {
+		request.BuildDigest != head.CleanupBuildDigest {
 		return PayloadCleanupChunk{}, ErrInvalidState
 	}
 	chunk := PayloadCleanupChunk{FirstOrdinal: head.CleanupNextChunk}

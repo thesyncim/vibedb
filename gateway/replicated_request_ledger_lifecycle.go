@@ -52,7 +52,6 @@ type DurableRequestLifecycleCAS struct {
 	PayloadChunk    requestledger.PayloadChunkRecord
 	PayloadBuild    requestledger.PayloadBuildRecord
 	PlanningExpiry  requestledger.PlanningExpiryRequest
-	RoutePin        requestledger.RoutePinRecord
 	PayloadCleanup  requestledger.PayloadCleanupRequest
 	Prepared        requestledger.PreparedTerminalRecord
 	SchemaPin       requestledger.SchemaPinReleaseRecord
@@ -106,7 +105,6 @@ type DurableRequestLifecycleRow struct {
 	Continuation requestledger.ContinuationRecord
 	PayloadChunk requestledger.PayloadChunkRecord
 	PayloadBuild requestledger.PayloadBuildRecord
-	RoutePin     requestledger.RoutePinRecord
 	Prepared     requestledger.PreparedTerminalRecord
 	SchemaPin    requestledger.SchemaPinReleaseRecord
 	IssuerStatus requestledger.IssuerLaneStatus
@@ -131,7 +129,6 @@ type DurableRequestLedgerRF3 struct {
 
 type durableRequestWaveReadCut struct {
 	Head    requestledger.HeadRecord
-	Route   requestledger.RoutePinRecord
 	Pending requestledger.PendingWaveRecord
 	Applied uint64
 }
@@ -327,25 +324,6 @@ func durableRequestLifecycleCommand(
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = cas.PlanningExpiry.PlanBuildID
 		command.Payload, err = requestledger.AppendPlanningExpiryRequest(nil, cas.PlanningExpiry)
-	case requestledger.OperationBeginRoutePinAcquire,
-		requestledger.OperationRecordRoutePinAcquired,
-		requestledger.OperationBeginRoutePinRelease,
-		requestledger.OperationRecordRoutePinReleased:
-		command.RequestDigest, command.PlanRoot = cas.RoutePin.RequestDigest, cas.RoutePin.PlanRoot
-		command.SubjectDigest = cas.RoutePin.RecordDigest
-		command.Payload, err = requestledger.AppendRoutePin(nil, cas.RoutePin)
-	case requestledger.OperationRecordRoutePinAcquiredPutPending:
-		command.RequestDigest, command.PlanRoot = cas.RoutePin.RequestDigest, cas.RoutePin.PlanRoot
-		command.SubjectDigest, err = requestledger.AcquiredPendingDigest(cas.RoutePin, cas.Pending)
-		if err == nil {
-			command.Payload, err = requestledger.AppendAcquiredPending(nil, cas.RoutePin, cas.Pending)
-		}
-	case requestledger.OperationAdvanceBeginRoutePinRelease:
-		command.RequestDigest, command.PlanRoot = cas.Continuation.RequestDigest, cas.Continuation.PlanRoot
-		command.SubjectDigest, err = requestledger.AdvanceReleaseDigest(cas.Continuation, cas.RoutePin)
-		if err == nil {
-			command.Payload, err = requestledger.AppendAdvanceRelease(nil, cas.Continuation, cas.RoutePin)
-		}
 	case requestledger.OperationCleanupPayload:
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = cas.PayloadCleanup.BuildDigest
@@ -354,12 +332,6 @@ func durableRequestLifecycleCommand(
 		command.RequestDigest, command.PlanRoot = cas.PayloadBuild.RequestDigest, cas.PayloadBuild.PlanRoot
 		command.SubjectDigest = cas.PayloadBuild.BuildDigest
 		command.Payload, err = requestledger.AppendSinglePayload(nil, cas.PayloadBuild, cas.PayloadChunk)
-	case requestledger.OperationReleaseRoutePinCleanupPayload:
-		command.RequestDigest, command.PlanRoot = cas.RoutePin.RequestDigest, cas.RoutePin.PlanRoot
-		command.SubjectDigest, err = requestledger.ReleaseCleanupDigest(cas.RoutePin, cas.PayloadCleanup)
-		if err == nil {
-			command.Payload, err = requestledger.AppendReleaseCleanup(nil, cas.RoutePin, cas.PayloadCleanup)
-		}
 	case requestledger.OperationCreateAcquireExecutionPin:
 		command.RequestDigest, command.PlanRoot = cas.Head.RequestDigest, cas.Head.PlanRoot
 		command.SubjectDigest = requestledger.CreateAcquireDigest(cas.Head, cas.ExecutionPin)
@@ -474,7 +446,7 @@ func (ledger *DurableRequestLedgerRF3) ReadRow(
 	return row, nil
 }
 
-// ReadWaveCut reopens the head, route pin, and pending wave from one state
+// ReadWaveCut reopens the head and pending wave from one state
 // machine snapshot behind one leader ReadIndex. The returned variable fields
 // alias the transferred RF3 response buffer; pendingSteps remains caller-owned.
 func (ledger *DurableRequestLedgerRF3) ReadWaveCut(
@@ -544,16 +516,6 @@ func (ledger *DurableRequestLedgerRF3) ReadWaveCut(
 		return durableRequestWaveReadCut{}, errors.Join(err, ErrDurableRequestConflict)
 	}
 	cut := durableRequestWaveReadCut{Head: head, Applied: result.Applied}
-	if value.RouteFound {
-		cut.Route, err = requestledger.OpenRoutePin(value.RoutePin)
-		if err != nil {
-			observation.Failed = true
-			if ledger.readCollector != nil {
-				ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-			}
-			return durableRequestWaveReadCut{}, errors.Join(err, ErrDurableRequestConflict)
-		}
-	}
 	if value.PendingFound {
 		view, openErr := requestledger.OpenPendingWaveInto(value.Pending, pendingSteps)
 		if openErr != nil {
@@ -719,8 +681,6 @@ func openDurableRequestLifecycleRow(
 		row.PayloadChunk, err = requestledger.OpenPayloadChunk(row.Raw)
 	case replicatedstate.RequestLedgerReadPayloadBuild:
 		row.PayloadBuild, err = requestledger.OpenPayloadBuild(row.Raw)
-	case replicatedstate.RequestLedgerReadRoutePin:
-		row.RoutePin, err = requestledger.OpenRoutePin(row.Raw)
 	case replicatedstate.RequestLedgerReadPrepared:
 		row.Prepared, err = requestledger.OpenPreparedTerminal(row.Raw)
 	case replicatedstate.RequestLedgerReadSchemaPin:

@@ -187,34 +187,6 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 	if err != nil {
 		return DurableRequestTerminalResult{}, err
 	}
-	// OperationAdvance moves the cursor before releasing its physical route.
-	// Recover that retained release first; neither payload cleanup nor skipping
-	// to the next ordinal is legal while the old route is still outstanding.
-	// Only Advance installs CleanupBuildDigest and OutstandingRoutePinDigest.
-	// Require its retained payload witness explicitly; an acquired/pending route
-	// without that witness resumes through the current ordinal's staged path.
-	if head.CleanupBuildDigest != (requestledger.Digest{}) &&
-		head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
-		stage = "advanced wave recovery"
-		execution, err = runner.refreshExecutionPin(ctx, execution)
-		if err != nil {
-			return DurableRequestTerminalResult{}, err
-		}
-		pinHold.Update(execution)
-		recovery, ok := runner.waves.(interface {
-			ResumeAdvancedWave(context.Context, DurableRequestTypedExecutionContext) error
-		})
-		if !ok {
-			return DurableRequestTerminalResult{}, ErrDurableRequestUnresolved
-		}
-		if err = recovery.ResumeAdvancedWave(ctx, execution); err != nil {
-			return DurableRequestTerminalResult{}, err
-		}
-		head, continuation, err = runner.openProgress(ctx, execution)
-		if err != nil {
-			return DurableRequestTerminalResult{}, err
-		}
-	}
 	if head.CleanupBuildDigest != (requestledger.Digest{}) {
 		stage = "payload cleanup"
 		if _, err = runner.payloads.Cleanup(ctx, execution.Home, execution.Key.RequestKey); err != nil {
@@ -849,10 +821,6 @@ type durableDistributedProgress struct {
 	// nextObservation is the head and build state the previous wave's
 	// verified cleanup left for the next ordinal.
 	nextObservation *DurableRequestPayloadObservation
-	// settledRoutePin names the released route pin whose session the previous
-	// wave of this drive retired and released, so the next wave does not
-	// clean it again.
-	settledRoutePin requestledger.Digest
 }
 
 func (progress *durableDistributedProgress) measureManifest(
@@ -1098,16 +1066,12 @@ func (progress *durableDistributedProgress) command(
 		LogicalTarget: logical, Identity: progress.execution.Recipe.Identity,
 		Tenant:            progress.execution.Recipe.Tenant,
 		PinID:             progress.execution.Recipe.Contract.PinID,
-		GateEpoch:         lease.ControllerEpoch,
-		Binding:           requestledger.Digest(progress.execution.Recipe.Contract.PinDigest),
 		ExecutionPinRoute: progress.execution.ExecutionPinRoute,
 		ExecutionPinLease: progress.execution.ExecutionPinLease,
 		CommandEpoch:      commandEpoch,
 		Observation:       observation,
-		SettledRoutePin:   progress.settledRoutePin,
 		Ordinal:           ordinal, Target: target, Command: exact,
 	}
-	progress.settledRoutePin = requestledger.Digest{}
 	wave.Settle = func(observation []byte) (uint32, []byte, error) {
 		code, value, decodeErr := durableDistributedCompletion(exact, control, observation)
 		if decodeErr != nil {
@@ -1148,9 +1112,7 @@ func (progress *durableDistributedProgress) command(
 		}
 		progress.pinHold.Update(progress.execution)
 		wave.ExecutionPinRoute, wave.ExecutionPinLease = progress.execution.ExecutionPinRoute, progress.execution.ExecutionPinLease
-		wave.GateEpoch = wave.ExecutionPinLease.ControllerEpoch
 	}
-	progress.settledRoutePin = waveResult.SettledRoutePin
 	stage = "payload cleanup"
 	if store, ok := progress.runner.payloads.(interface {
 		CleanupFrom(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, DurableRequestLifecycleRow) (DurableRequestLifecycleRow, bool, error)
@@ -1161,7 +1123,7 @@ func (progress *durableDistributedProgress) command(
 		}
 		// The next wave starts from the verified head and the build row this
 		// cleanup deleted, instead of reading both again.
-		if final.Found && (buildDeleted || waveResult.PayloadBuildDeleted) && final.Head.NextStepOrdinal == ordinal+1 {
+		if final.Found && buildDeleted && final.Head.NextStepOrdinal == ordinal+1 {
 			progress.nextObservation = &DurableRequestPayloadObservation{Ordinal: ordinal + 1, Head: final}
 		}
 	} else if _, err = progress.runner.payloads.Cleanup(ctx, progress.execution.Home, progress.execution.Key.RequestKey); err != nil {

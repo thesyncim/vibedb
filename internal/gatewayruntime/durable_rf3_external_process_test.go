@@ -1529,22 +1529,10 @@ func durableRF3ExternalLogLedgerCut(
 			stage, head.Found, head.Kind, head.Applied, headErr, key.IssuerEpoch, key.IssuerSequence)
 		return
 	}
-	t.Logf("external ledger cut stage=%s head_applied=%d phase=%d revision=%d next_step=%d continuation_revision=%d plan_build_generation=%d outstanding_route_pin=%x issuer_epoch=%d issuer_sequence=%d",
+	t.Logf("external ledger cut stage=%s head_applied=%d phase=%d revision=%d next_step=%d continuation_revision=%d plan_build_generation=%d issuer_epoch=%d issuer_sequence=%d",
 		stage, head.Applied, head.Head.Phase, head.Head.Revision, head.Head.NextStepOrdinal,
 		head.Head.ContinuationRevision, head.Head.PlanBuildGeneration,
-		head.Head.OutstandingRoutePinDigest, key.IssuerEpoch, key.IssuerSequence)
-	route, routeErr := fixture.ledger.ReadRow(readCtx, home, gateway.DurableRequestLifecycleRead{
-		Key: key, Kind: replicatedstate.RequestLedgerReadRoutePin, MinimumApplied: head.Applied,
-	})
-	if routeErr != nil || !route.Found || route.Kind != replicatedstate.RequestLedgerReadRoutePin {
-		t.Logf("external ledger cut stage=%s route_found=%t route_kind=%d route_applied=%d route_err=%v",
-			stage, route.Found, route.Kind, route.Applied, routeErr)
-	} else {
-		t.Logf("external ledger cut stage=%s route_applied=%d route_phase=%d route_revision=%d route_wave=%d route_command_digest=%x route_completion_digest=%x route_acquired_digest=%x",
-			stage, route.Applied, route.RoutePin.Phase, route.RoutePin.Revision,
-			route.RoutePin.WaveOrdinal, route.RoutePin.CommandDigest,
-			route.RoutePin.CompletionDigest, route.RoutePin.AcquiredEvidenceDigest)
-	}
+		key.IssuerEpoch, key.IssuerSequence)
 	pending := make([]requestledger.StepRef, requestledger.MaxPendingWaveSteps)
 	wave, waveErr := fixture.ledger.ReadRow(readCtx, home, gateway.DurableRequestLifecycleRead{
 		Key: key, Kind: replicatedstate.RequestLedgerReadPending, MinimumApplied: head.Applied,
@@ -1555,9 +1543,9 @@ func durableRF3ExternalLogLedgerCut(
 			stage, wave.Found, wave.Kind, wave.Applied, waveErr)
 		return
 	}
-	t.Logf("external ledger cut stage=%s pending_applied=%d pending_revision=%d pending_wave=%d pending_steps=%d pending_route_pin=%x pending_forwarding_witness=%x",
+	t.Logf("external ledger cut stage=%s pending_applied=%d pending_revision=%d pending_wave=%d pending_steps=%d",
 		stage, wave.Applied, wave.Pending.Revision, wave.Pending.WaveOrdinal,
-		len(wave.Pending.Steps), wave.Pending.RoutePinDigest, wave.Pending.ForwardingWitnessDigest)
+		len(wave.Pending.Steps))
 }
 
 func durableRF3ExternalDiagnosticIdentity(raw []byte) (durableExecBatchIdentity, error) {

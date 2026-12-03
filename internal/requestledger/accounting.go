@@ -2,7 +2,6 @@ package requestledger
 
 const (
 	CleanupReserveBytes              = FixedStorageKeyBytes + AckRecordBytes
-	RoutePinReservationBytes         = FixedStorageKeyBytes + MaxRoutePinRecordBytes
 	PreparedTerminalReservationBytes = FixedStorageKeyBytes + MaxPreparedTerminalRecordBytes
 	SchemaPinReleaseReservationBytes = FixedStorageKeyBytes + MaxSchemaPinReleaseRecordBytes
 	ReadyReservationBytes            = ReadyStorageKeyBytes + ReadyRecordBytes
@@ -79,7 +78,6 @@ func Reservation(head HeadRecord) (residentNow, future uint64, err error) {
 		pageFuture,
 		FixedStorageKeyBytes, head.MaxPendingWaveBytes,
 		FixedStorageKeyBytes, head.MaxContinuationBytes,
-		RoutePinReservationBytes,
 		FixedStorageKeyBytes, head.MaxTerminalBytes,
 		SchemaPinReleaseReservationBytes,
 		ReadyReservationBytes,

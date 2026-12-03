@@ -300,7 +300,7 @@ type DurableRequestLedgerEntry struct {
 
 // durableRequestCoarseLedger is the pre-fence executor seam retained only
 // while DurableRequestExecutor is migrated to the exact lifecycle below. It
-// cannot represent physical route-pin or logical execution-pin cuts and must
+// cannot represent logical execution-pin cuts and must
 // not be used by new shipped integrations.
 type durableRequestCoarseLedger interface {
 	Lookup(context.Context, DurableRequestLedgerHome, DurableRequestLedgerKey) (DurableRequestLedgerEntry, error)

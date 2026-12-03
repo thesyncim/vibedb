@@ -62,7 +62,7 @@ func (m *homeLedgerMachine) records(key requestledger.RequestKey) map[RequestLed
 	m.t.Helper()
 	records := make(map[RequestLedgerReadKind][]byte)
 	for _, kind := range []RequestLedgerReadKind{
-		RequestLedgerReadHead, RequestLedgerReadRoutePin, RequestLedgerReadContinuation,
+		RequestLedgerReadHead, RequestLedgerReadContinuation,
 		RequestLedgerReadPending, RequestLedgerReadTerminal, RequestLedgerReadPrepared,
 		RequestLedgerReadSchemaPin,
 	} {
@@ -396,8 +396,8 @@ func TestRequestLedgerCreateAcquireRefusedAcquireWritesNothing(t *testing.T) {
 	}
 }
 
-// preReleaseCut seeds a request at its terminal stage: the final wave
-// settled and its route released, the execution pin acquired.
+// seedTerminalStage seeds a request at its terminal stage: the final wave
+// settled, the execution pin acquired.
 func seedTerminalStage(t *testing.T, m *homeLedgerMachine, seed byte) (requestledger.HeadRecord, requestledger.ContinuationRecord, executionpin.Record) {
 	t.Helper()
 	head, binding := homeLedgerHead(t, m.fixture, seed)
@@ -410,60 +410,29 @@ func seedTerminalStage(t *testing.T, m *homeLedgerMachine, seed byte) (requestle
 		t.Fatal("acquire", err)
 	}
 	cursor := []byte("ledger-home fusion cursor")
-	acquiring, err := requestledger.NewRoutePinAcquiring(head, requestledger.PinID{0xb1},
-		requestLedgerStateTestDigest("route binding"), requestLedgerStateTestDigest("physical witness"),
-		[]byte("acquire route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.AdvanceHeadRoutePin(head, requestledger.RoutePinRecord{}, acquiring, 2); err != nil {
-		t.Fatal(err)
-	}
-	acquired, err := requestledger.RecordVerifiedRoutePinAcquired(acquiring, 2, []byte("acquired route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.AdvanceHeadRoutePin(head, acquiring, acquired, 3); err != nil {
-		t.Fatal(err)
-	}
 	step := requestledger.StepRef{
 		TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
 		TargetOffset: 0, TargetLength: 1, CommandOffset: 1, CommandLength: 1,
 		TargetDigest:  requestLedgerStateTestDigest("target"),
 		CommandDigest: requestLedgerStateTestDigest("command"),
 	}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(head, requestledger.PayloadBuildRecord{}, 4, acquired, []requestledger.StepRef{step})
+	pending, err := requestledger.NewPendingWave(head, requestledger.PayloadBuildRecord{}, 2, []requestledger.StepRef{step})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}, acquired); err != nil {
+	if head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}); err != nil {
 		t.Fatal(err)
 	}
-	continuation, err := requestledger.NewContinuation(head, pending, acquired, 5, 11, cursor, []byte("ledger-home fusion observation"))
+	continuation, err := requestledger.NewContinuation(head, pending, 3, 11, cursor, []byte("ledger-home fusion observation"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if head, err = requestledger.AdvancePending(head, pending, continuation); err != nil {
 		t.Fatal(err)
 	}
-	releasing, err := requestledger.BeginRoutePinRelease(acquired, 3, []byte("release route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.AdvanceHeadRoutePin(head, acquired, releasing, 6); err != nil {
-		t.Fatal(err)
-	}
-	released, err := requestledger.RecordVerifiedRoutePinReleased(releasing, 4, []byte("released route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.MarkRoutePinReleased(head, released, 7); err != nil {
-		t.Fatal(err)
-	}
 	home, _ := requestledger.Home(head.Key)
 	headRaw, _ := requestledger.AppendHead(nil, head)
 	continuationRaw, _ := requestledger.AppendContinuation(nil, continuation)
-	releasedRaw, _ := requestledger.AppendRoutePin(nil, released)
 	openKey, err := requestledger.AppendOpenRequestKey(nil, head.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -471,7 +440,6 @@ func seedTerminalStage(t *testing.T, m *homeLedgerMachine, seed byte) (requestle
 	rows := []transactionRowMutation{
 		newTransactionPut(requestledger.AppendHeadKey(nil, home, head.KeyDigest), headRaw),
 		newTransactionPut(requestledger.AppendContinuationKey(nil, home, head.KeyDigest), continuationRaw),
-		newTransactionPut(requestledger.AppendRoutePinKey(nil, home, head.KeyDigest), releasedRaw),
 		newTransactionPut(openKey, requestLedgerOpenRequestValue[:]),
 	}
 	sort.Slice(rows, func(i, j int) bool { return bytes.Compare(rows[i].key, rows[j].key) < 0 })

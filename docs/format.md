@@ -149,7 +149,7 @@ builds fail closed.
   123 bytes against the ledger's resident budget. A scan entry is 178
   bytes: request key, request digest, phase, then big-endian revision, next
   step ordinal, and planning-lease expiry index, then the 32-byte
-  execution-pin binding digest. RetireExpiredPlanning (ledger operation 26,
+  execution-pin binding digest. RetireExpiredPlanning (ledger operation 20,
   no payload, revision CAS from the head revision to revision plus two)
   requires a cleaned Expired head; it deletes the head and open-request rows
   and writes the request's ordinary 640-byte ACK record as a collected
@@ -157,18 +157,11 @@ builds fail closed.
   terminal-result length zero, and result, ACK-token and release certificate
   digests all equal to SHA-256 over the domain
   `vibedb/request-ledger/not-executed\x00` and the SHA-256 of the key digest.
-  StageSinglePayload (ledger operation 27, payload-build revision CAS from
+  StageSinglePayload (ledger operation 21, payload-build revision CAS from
   absent to 3) carries the 392-byte Staging build record at revision 1
-  followed by its only chunk record; ReleaseRoutePinCleanupPayload (ledger
-  operation 28, head revision CAS to revision plus two) carries the Released
-  route-pin record followed by the 80-byte cleanup request, and its subject
-  is SHA-256 over the domain
-  `vibedb/request-ledger/release-route-pin-cleanup-payload\x00`, the route
-  pin's record digest, the build digest, and the little-endian row and byte
-  budgets. Each applies as the commands it replaces (BeginPayloadBuild,
-  StagePayloadChunk and SealPayload; RecordRoutePinReleased and the first
-  CleanupPayload chunk), in order and in one entry, and leaves the same
-  records. CreateAcquireExecutionPin (ledger operation 29, head revision
+  followed by its only chunk record. It applies as the commands it replaces
+  (BeginPayloadBuild, StagePayloadChunk and SealPayload), in order and in one
+  entry, and leaves the same records. CreateAcquireExecutionPin (ledger operation 22, head revision
   from absent to 1, as Create) carries a Sealed Create head followed by the
   493-byte execution-pin Acquire command; its subject is SHA-256 over the
   domain `vibedb/request-ledger/create-acquire-execution-pin\x00`, the
@@ -185,7 +178,7 @@ builds fail closed.
   envelope to take them over). Its ledger records equal the sequence's. An
   Acquire it refuses writes nothing; over a head that already matches the
   Create, it answers as Create's exact duplicate and writes nothing. PrepareReleaseComplete
-  (ledger operation 30, head revision CAS to revision plus three) carries a
+  (ledger operation 23, head revision CAS to revision plus three) carries a
   little-endian 4-byte length, the prepared terminal record and the
   schema-pin release proposal; its subject is SHA-256 over the domain
   `vibedb/request-ledger/prepare-release-complete\x00`, the prepared digest

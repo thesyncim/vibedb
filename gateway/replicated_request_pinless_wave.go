@@ -32,12 +32,11 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 			failure = fmt.Errorf("gateway: wave %d %s: %w", wave.Ordinal, stage, failure)
 		}
 	}()
-	head, routePin, pending, readApplied, err := runner.openWaveRows(ctx, wave, keyDigest)
+	head, pending, readApplied, err := runner.openWaveRows(ctx, wave, keyDigest)
 	if err != nil {
 		return DurableRequestWaveResult{}, err
 	}
-	if routePin.Revision != 0 || head.OutstandingRoutePinDigest != (requestledger.Digest{}) ||
-		head.PinID != wave.PinID || head.RequestDigest == (requestledger.Digest{}) ||
+	if head.PinID != wave.PinID || head.RequestDigest == (requestledger.Digest{}) ||
 		head.PlanRoot == (requestledger.Digest{}) {
 		return DurableRequestWaveResult{}, ErrDurableRequestConflict
 	}
@@ -45,8 +44,7 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 		stage = "settled observation"
 		return runner.settledPinlessWave(ctx, wave, head, readApplied)
 	}
-	if head.NextStepOrdinal != wave.Ordinal ||
-		pending.Revision != 0 && pending.RoutePinDigest != (requestledger.Digest{}) {
+	if head.NextStepOrdinal != wave.Ordinal {
 		return DurableRequestWaveResult{}, ErrDurableRequestConflict
 	}
 	// The live route must still match the wave's command before any of its
@@ -74,7 +72,7 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 		if result.Ledger.ResultCode != replicatedstate.ResultApplied {
 			return DurableRequestWaveResult{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
-		head, err = requestledger.InstallPendingWave(head, pending, wave.Build, requestledger.RoutePinRecord{})
+		head, err = requestledger.InstallPendingWave(head, pending, wave.Build)
 		if err != nil {
 			return DurableRequestWaveResult{}, errors.Join(err, ErrDurableRequestConflict)
 		}
@@ -104,7 +102,7 @@ func (runner *DurableRequestLifecycleRunner) runPinlessWave(
 
 	stage = "continuation"
 	continuation, err := requestledger.NewContinuation(
-		head, pending, requestledger.RoutePinRecord{}, head.Revision+1, transition, cursor, observation,
+		head, pending, head.Revision+1, transition, cursor, observation,
 	)
 	if err != nil {
 		return DurableRequestWaveResult{}, errors.Join(err, ErrDurableRequestConflict)
@@ -149,7 +147,6 @@ func (runner *DurableRequestLifecycleRunner) settledPinlessWave(
 	completion, completionErr := replication.OpenCompletion(continuation.Observation)
 	if commandErr != nil || completionErr != nil ||
 		continuation.SettledOrdinal != wave.Ordinal ||
-		continuation.RoutePinDigest != (requestledger.Digest{}) ||
 		continuation.KeyDigest != head.KeyDigest || continuation.RequestDigest != head.RequestDigest ||
 		continuation.PlanRoot != head.PlanRoot || continuation.ContinuationDigest != head.ContinuationDigest ||
 		continuation.WaveRevision != head.ContinuationRevision ||

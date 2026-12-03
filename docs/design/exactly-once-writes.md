@@ -194,7 +194,7 @@ Create admits a request only if the ledger group's ordinary budget
 request may write; Terminal returns the reservation. A request's admission is
 its head and open-request index row, its plan (which carries every target's
 mutations), the live-wave payload, and fixed-size future rows (pending wave,
-continuation, route pin, terminal records, ACK, issuer sequence). The live-wave payload
+continuation, terminal records, ACK, issuer sequence). The live-wave payload
 (`MaxActivePayloadBytes`) is one wave's 16-byte target group ID plus its exact
 replicated command. The gateway derives
 it at Begin from the sealed program as the largest command any wave can stage
@@ -209,12 +209,12 @@ protocol and terminal contract digests bind it. A program with a wave above
 above the reservation is refused before any ledger write with
 `ErrDurableRequestPayloadOverReservation`; apply also refuses it.
 
-For the two-target test write, one request admits 14,213 bytes: its 1,670-byte
-inline plan, an 880-byte live payload, and 11,663 bytes of head, open-request
+For the two-target test write, one request admits 11,301 bytes: its 1,670-byte
+inline plan, an 880-byte live payload, and 8,751 bytes of head, open-request
 and fixed-size rows. The development budget (64 MiB capacity, 8 MiB cleanup reserve) admits
-⌊(58,720,256 − 545) / 14,213⌋ = 4,131 concurrent requests; 545 bytes is the
+⌊(58,720,256 − 545) / 11,301⌋ = 5,195 concurrent requests; 545 bytes is the
 issuer lane's one-time high-water row. Under a 16 MiB live-payload reservation
-the same request admitted 16,801,765 bytes, so three fit.
+the same request admitted 16,798,853 bytes, so three fit.
 
 ### Stalled requests
 

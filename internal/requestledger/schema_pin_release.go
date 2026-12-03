@@ -6,6 +6,10 @@ import (
 )
 
 const (
+	// The atomic ledger release stores only the fixed execution-pin command
+	// and proof; neither carries a separate replication/session envelope.
+	MaxExecutionPinCommandBytes    = 493
+	MaxExecutionPinCompletionBytes = 945
 	schemaPinReleaseHeaderBytes    = 448
 	MaxSchemaPinReleaseRecordBytes = schemaPinReleaseHeaderBytes + MaxExecutionPinCommandBytes + MaxExecutionPinCompletionBytes + checksumBytes
 )

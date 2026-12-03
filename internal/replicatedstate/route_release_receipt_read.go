@@ -5,16 +5,15 @@ import (
 	"errors"
 
 	"github.com/thesyncim/vibedb/internal/replication"
-	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/routegate"
 )
 
 var ErrRouteReleaseReceiptRead = errors.New("replicatedstate: invalid route-release receipt read")
 
-// MaxRouteReleaseReceiptReadCommandBytes is the existing bounded route-session
-// command ceiling. Receipt recovery never accepts an arbitrary command-sized
-// read surface.
-const MaxRouteReleaseReceiptReadCommandBytes = requestledger.MaxRouteGatePinCommandBytes
+// MaxRouteReleaseReceiptReadCommandBytes is the bounded route-session command
+// ceiling. Receipt recovery never accepts an arbitrary command-sized read
+// surface.
+const MaxRouteReleaseReceiptReadCommandBytes = 1113
 
 // ValidateRouteReleaseReceiptCommand accepts only the retained route-session
 // ReleaseShared command that can identify one committed receipt. It does not

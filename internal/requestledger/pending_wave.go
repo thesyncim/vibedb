@@ -7,7 +7,7 @@ import (
 
 const (
 	MaxPendingWaveSteps       = 256
-	pendingWaveHeaderBytes    = 288
+	pendingWaveHeaderBytes    = 224
 	stepRefBytes              = 104
 	MaxPendingWaveRecordBytes = pendingWaveHeaderBytes + MaxPendingWaveSteps*stepRefBytes + checksumBytes
 	// SingleStepPendingWaveRecordBytes permits serial runners to reserve only
@@ -49,47 +49,18 @@ type PendingWaveRecord struct {
 	PriorContinuationDigest Digest
 	WaveDigest              Digest
 	PayloadBuildDigest      Digest
-	RoutePinDigest          Digest
-	ForwardingWitnessDigest Digest
 	Revision                uint64
 	WaveOrdinal             uint64
 	Steps                   []StepRef
 }
 
-func NewPendingWaveWithRoutePin(
-	head HeadRecord,
-	build PayloadBuildRecord,
-	revision uint64,
-	routePin RoutePinRecord,
-	steps []StepRef,
-) (PendingWaveRecord, error) {
-	if errOrNil(validateRoutePin(routePin)) != nil || routePin.Phase != RoutePinAcquired ||
-		routePin.KeyDigest != head.KeyDigest || routePin.RequestDigest != head.RequestDigest ||
-		routePin.PlanRoot != head.PlanRoot || routePin.PriorContinuationDigest != head.ContinuationDigest ||
-		routePin.WaveOrdinal != head.NextStepOrdinal {
-		return PendingWaveRecord{}, ErrInvalidState
-	}
-	return newPendingWave(head, build, revision, routePin.AcquiredEvidenceDigest, routePin.PhysicalWitnessDigest, steps)
-}
-
-// NewPendingWave stages a pinless wave: both route digests are zero. The
-// wave's participant commands carry their own fences, and the participant
-// state machine refuses any that a schema, ownership, or drain change made
-// stale, so no route-gate pin is held across the wave.
+// NewPendingWave stages one wave. The wave holds no route-gate pin: its
+// participant commands carry their own fences, and the participant state
+// machine refuses any that a schema, ownership, or drain change made stale.
 func NewPendingWave(
 	head HeadRecord,
 	build PayloadBuildRecord,
 	revision uint64,
-	steps []StepRef,
-) (PendingWaveRecord, error) {
-	return newPendingWave(head, build, revision, Digest{}, Digest{}, steps)
-}
-
-func newPendingWave(
-	head HeadRecord,
-	build PayloadBuildRecord,
-	revision uint64,
-	routePinDigest, forwardingWitnessDigest Digest,
 	steps []StepRef,
 ) (PendingWaveRecord, error) {
 	if err := validateHead(head); err != nil || head.Phase != PhaseSealed ||
@@ -101,8 +72,6 @@ func newPendingWave(
 		KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
 		PriorContinuationDigest: head.ContinuationDigest,
 		Revision:                revision, WaveOrdinal: head.NextStepOrdinal, Steps: steps,
-		RoutePinDigest:          routePinDigest,
-		ForwardingWitnessDigest: forwardingWitnessDigest,
 	}
 	if build != (PayloadBuildRecord{}) {
 		if err := validatePayloadBuild(build); err != nil || build.Phase != PayloadBuildSealed ||
@@ -155,8 +124,6 @@ func AppendPendingWave(dst []byte, record PendingWaveRecord) ([]byte, error) {
 	putDigest(out[128:160], record.PriorContinuationDigest)
 	putDigest(out[160:192], record.WaveDigest)
 	putDigest(out[192:224], record.PayloadBuildDigest)
-	putDigest(out[224:256], record.RoutePinDigest)
-	putDigest(out[256:288], record.ForwardingWitnessDigest)
 	for i := range record.Steps {
 		step := &record.Steps[i]
 		dst = append(dst, byte(step.TargetSource), byte(step.CommandSource), 0, 0, 0, 0, 0, 0)
@@ -223,8 +190,7 @@ func OpenPendingWaveInto(raw []byte, scratch []StepRef) (PendingWaveView, error)
 		WaveOrdinal: binary.LittleEndian.Uint64(raw[16:24]),
 		KeyDigest:   readDigest(raw[32:64]), RequestDigest: readDigest(raw[64:96]),
 		PlanRoot: readDigest(raw[96:128]), PriorContinuationDigest: readDigest(raw[128:160]),
-		WaveDigest: readDigest(raw[160:192]), PayloadBuildDigest: readDigest(raw[192:224]),
-		RoutePinDigest: readDigest(raw[224:256]), ForwardingWitnessDigest: readDigest(raw[256:288]), Steps: steps,
+		WaveDigest: readDigest(raw[160:192]), PayloadBuildDigest: readDigest(raw[192:224]), Steps: steps,
 	}
 	if err := validatePendingWave(record, MaxPlanBytes); err != nil {
 		return PendingWaveView{}, ErrCorrupt
@@ -251,11 +217,9 @@ func ValidatePendingWaveBytes(raw []byte) error {
 		RequestDigest: readDigest(raw[64:96]), PlanRoot: readDigest(raw[96:128]),
 		PriorContinuationDigest: readDigest(raw[128:160]), WaveDigest: readDigest(raw[160:192]),
 		PayloadBuildDigest: readDigest(raw[192:224])}
-	record.RoutePinDigest = readDigest(raw[224:256])
-	record.ForwardingWitnessDigest = readDigest(raw[256:288])
 	if !nonzeroDigest(record.KeyDigest) || !nonzeroDigest(record.RequestDigest) ||
 		!nonzeroDigest(record.PlanRoot) ||
-		nonzeroDigest(record.RoutePinDigest) != nonzeroDigest(record.ForwardingWitnessDigest) || record.Revision == 0 ||
+		record.Revision == 0 ||
 		(record.WaveOrdinal == 0) != !nonzeroDigest(record.PriorContinuationDigest) {
 		return ErrCorrupt
 	}
@@ -293,7 +257,7 @@ func ValidatePendingWaveBytes(raw []byte) error {
 func validatePendingWave(record PendingWaveRecord, totalPlanBytes uint64) error {
 	if !nonzeroDigest(record.KeyDigest) || !nonzeroDigest(record.RequestDigest) ||
 		!nonzeroDigest(record.PlanRoot) ||
-		nonzeroDigest(record.RoutePinDigest) != nonzeroDigest(record.ForwardingWitnessDigest) || record.Revision == 0 ||
+		record.Revision == 0 ||
 		len(record.Steps) == 0 || len(record.Steps) > MaxPendingWaveSteps ||
 		(record.WaveOrdinal == 0) != !nonzeroDigest(record.PriorContinuationDigest) {
 		return ErrCorrupt
@@ -343,7 +307,7 @@ func pendingWaveDigest(record PendingWaveRecord) Digest {
 
 func pendingWaveSeed(record PendingWaveRecord, count uint64) Digest {
 	const domain = "vibedb/request-ledger/pending-wave\x00"
-	var seed [len(domain) + 24 + 7*sha256.Size]byte
+	var seed [len(domain) + 24 + 5*sha256.Size]byte
 	at := copy(seed[:], pendingWaveDigestDomain)
 	binary.LittleEndian.PutUint64(seed[at:at+8], record.Revision)
 	binary.LittleEndian.PutUint64(seed[at+8:at+16], record.WaveOrdinal)
@@ -352,7 +316,6 @@ func pendingWaveSeed(record PendingWaveRecord, count uint64) Digest {
 	for _, digest := range [...]Digest{
 		record.KeyDigest, record.RequestDigest, record.PlanRoot, record.PriorContinuationDigest,
 		record.PayloadBuildDigest,
-		record.RoutePinDigest, record.ForwardingWitnessDigest,
 	} {
 		at += copy(seed[at:], digest[:])
 	}
@@ -366,25 +329,13 @@ func validPayloadRef(source PayloadSource, offset, length, planBytes uint64) boo
 	return offset < planBytes && length <= planBytes-offset
 }
 
-func InstallPendingWave(head HeadRecord, pending PendingWaveRecord, build PayloadBuildRecord, routePin RoutePinRecord) (HeadRecord, error) {
+func InstallPendingWave(head HeadRecord, pending PendingWaveRecord, build PayloadBuildRecord) (HeadRecord, error) {
 	if err := validateHead(head); err != nil ||
 		errOrNil(validatePendingWave(pending, head.TotalPlanBytes)) != nil ||
 		head.Phase != PhaseSealed || pending.KeyDigest != head.KeyDigest ||
 		pending.RequestDigest != head.RequestDigest || pending.PlanRoot != head.PlanRoot ||
 		pending.PriorContinuationDigest != head.ContinuationDigest ||
 		pending.WaveOrdinal != head.NextStepOrdinal || !nextRevision(head.Revision, pending.Revision) {
-		return HeadRecord{}, ErrInvalidState
-	}
-	if !nonzeroDigest(pending.RoutePinDigest) {
-		if routePin.Revision != 0 || routePin.Phase != RoutePinInvalid {
-			return HeadRecord{}, ErrInvalidState
-		}
-	} else if errOrNil(validateRoutePin(routePin)) != nil || routePin.Phase != RoutePinAcquired ||
-		pending.RoutePinDigest != routePin.AcquiredEvidenceDigest ||
-		pending.ForwardingWitnessDigest != routePin.PhysicalWitnessDigest ||
-		routePin.KeyDigest != head.KeyDigest || routePin.RequestDigest != head.RequestDigest ||
-		routePin.PlanRoot != head.PlanRoot || routePin.PriorContinuationDigest != head.ContinuationDigest ||
-		routePin.WaveOrdinal != head.NextStepOrdinal {
 		return HeadRecord{}, ErrInvalidState
 	}
 	if nonzeroDigest(pending.PayloadBuildDigest) {

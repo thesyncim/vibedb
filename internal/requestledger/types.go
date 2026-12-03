@@ -255,7 +255,6 @@ type Usage struct {
 	PendingBytes      uint64
 	ContinuationBytes uint64
 	PayloadBytes      uint64
-	RoutePinBytes     uint64
 	PreparedBytes     uint64
 	SchemaPinBytes    uint64
 	ReadyBytes        uint64
@@ -269,7 +268,7 @@ func (usage Usage) DurableBytes() (uint64, error) {
 	total := uint64(0)
 	for _, value := range [...]uint64{
 		usage.HeadBytes, usage.PlanPageBytes, usage.PendingBytes,
-		usage.ContinuationBytes, usage.PayloadBytes, usage.RoutePinBytes,
+		usage.ContinuationBytes, usage.PayloadBytes,
 		usage.PreparedBytes, usage.SchemaPinBytes, usage.ReadyBytes, usage.ExpiryBytes,
 		usage.TerminalBytes, usage.AckBytes, usage.IssuerBytes,
 	} {

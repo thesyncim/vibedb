@@ -973,16 +973,6 @@ func (run *txnHistoryRun) describeRequest(key requestledger.RequestKey) string {
 	head := row.Head
 	out := fmt.Sprintf("head phase=%d revision=%d next-step=%d planning-lease-expiry=%d at applied %d",
 		head.Phase, head.Revision, head.NextStepOrdinal, head.PlanningLeaseExpiryIndex, row.Applied)
-	if head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
-		gate, gateErr := run.recovery.ledger.ReadRow(ctx, home, gateway.DurableRequestLifecycleRead{
-			Key: key, Kind: replicatedstate.RequestLedgerReadRoutePin,
-			ContentRoot: head.OutstandingRoutePinDigest, MinimumApplied: state.Status.Applied,
-		})
-		out += fmt.Sprintf("; route gate found=%t phase=%d wave=%d err=%v",
-			gate.Found, gate.RoutePin.Phase, gate.RoutePin.WaveOrdinal, gateErr)
-	} else {
-		out += "; no outstanding route gate"
-	}
 	pinID, err := executionpin.DerivePinIDFromBindingDigest(executionpin.Digest(head.PinDigest))
 	if err != nil {
 		return out + fmt.Sprintf("; execution pin: %v", err)

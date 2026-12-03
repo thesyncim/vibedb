@@ -9,7 +9,7 @@ import (
 const (
 	MaxContinuationCursorBytes      = 64 << 10
 	MaxContinuationObservationBytes = 256 << 10
-	continuationHeaderBytes         = 344
+	continuationHeaderBytes         = 312
 	MaxContinuationRecordBytes      = continuationHeaderBytes + MaxContinuationCursorBytes + MaxContinuationObservationBytes + checksumBytes
 )
 
@@ -32,7 +32,6 @@ type ContinuationRecord struct {
 	ObservationDigest       Digest
 	NextStateDigest         Digest
 	ContinuationDigest      Digest
-	RoutePinDigest          Digest
 	Revision                uint64
 	SettledOrdinal          uint64
 	WaveRevision            uint64
@@ -44,7 +43,6 @@ type ContinuationRecord struct {
 func NewContinuation(
 	head HeadRecord,
 	pending PendingWaveRecord,
-	routePin RoutePinRecord,
 	revision uint64,
 	transitionTag uint32,
 	cursor, observation []byte,
@@ -57,26 +55,12 @@ func NewContinuation(
 		!nextRevision(head.Revision, revision) || transitionTag == 0 {
 		return ContinuationRecord{}, ErrInvalidState
 	}
-	// A pinless wave settles with no route-pin record.
-	if !nonzeroDigest(pending.RoutePinDigest) {
-		if routePin.Revision != 0 || routePin.Phase != RoutePinInvalid {
-			return ContinuationRecord{}, ErrInvalidState
-		}
-	} else if errOrNil(validateRoutePin(routePin)) != nil || routePin.Phase != RoutePinAcquired ||
-		pending.RoutePinDigest != routePin.AcquiredEvidenceDigest ||
-		routePin.KeyDigest != head.KeyDigest || routePin.RequestDigest != head.RequestDigest ||
-		routePin.PlanRoot != head.PlanRoot ||
-		routePin.PriorContinuationDigest != pending.PriorContinuationDigest ||
-		routePin.WaveOrdinal != pending.WaveOrdinal {
-		return ContinuationRecord{}, ErrInvalidState
-	}
 	record := ContinuationRecord{
 		KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
 		WaveDigest: pending.WaveDigest, PriorContinuationDigest: pending.PriorContinuationDigest,
 		Revision: revision, SettledOrdinal: pending.WaveOrdinal, WaveRevision: pending.Revision,
-		TransitionTag:  transitionTag,
-		RoutePinDigest: pending.RoutePinDigest,
-		Cursor:         cursor, Observation: observation,
+		TransitionTag: transitionTag,
+		Cursor:        cursor, Observation: observation,
 		ObservationDigest: ObservationDigest(observation),
 		NextStateDigest:   NextStateDigest(transitionTag, cursor),
 	}
@@ -131,7 +115,6 @@ func AppendContinuation(dst []byte, record ContinuationRecord) ([]byte, error) {
 	putDigest(out[216:248], record.NextStateDigest)
 	putDigest(out[248:280], record.PriorContinuationDigest)
 	putDigest(out[280:312], record.ContinuationDigest)
-	putDigest(out[312:344], record.RoutePinDigest)
 	dst = append(dst, record.Cursor...)
 	dst = append(dst, record.Observation...)
 	dst = appendChecksum(dst, start)
@@ -162,7 +145,6 @@ func OpenContinuation(raw []byte) (ContinuationRecord, error) {
 		ObservationDigest: readDigest(raw[184:216]), NextStateDigest: readDigest(raw[216:248]),
 		PriorContinuationDigest: readDigest(raw[248:280]),
 		ContinuationDigest:      readDigest(raw[280:312]),
-		RoutePinDigest:          readDigest(raw[312:344]),
 		Cursor:                  raw[continuationHeaderBytes:cursorEnd:cursorEnd],
 		Observation:             raw[cursorEnd : len(raw)-checksumBytes : len(raw)-checksumBytes],
 	}
@@ -189,7 +171,7 @@ func validateContinuation(record ContinuationRecord) error {
 
 func continuationDigest(record ContinuationRecord) Digest {
 	const domain = "vibedb/request-ledger/continuation\x00"
-	var framed [len(domain) + 28 + 8*sha256.Size]byte
+	var framed [len(domain) + 28 + 7*sha256.Size]byte
 	at := copy(framed[:], continuationDigestDomain)
 	binary.LittleEndian.PutUint64(framed[at:at+8], record.Revision)
 	binary.LittleEndian.PutUint64(framed[at+8:at+16], record.SettledOrdinal)
@@ -199,7 +181,6 @@ func continuationDigest(record ContinuationRecord) Digest {
 	for _, digest := range [...]Digest{
 		record.KeyDigest, record.RequestDigest, record.PlanRoot, record.WaveDigest,
 		record.PriorContinuationDigest, record.ObservationDigest, record.NextStateDigest,
-		record.RoutePinDigest,
 	} {
 		at += copy(framed[at:], digest[:])
 	}
@@ -229,7 +210,6 @@ func AdvancePendingWithBuild(
 		pending.Revision != head.Revision || pending.WaveOrdinal != head.NextStepOrdinal ||
 		continuation.KeyDigest != head.KeyDigest || continuation.RequestDigest != head.RequestDigest ||
 		continuation.PlanRoot != head.PlanRoot || continuation.WaveDigest != pending.WaveDigest ||
-		continuation.RoutePinDigest != pending.RoutePinDigest ||
 		continuation.PriorContinuationDigest != pending.PriorContinuationDigest ||
 		continuation.SettledOrdinal != pending.WaveOrdinal ||
 		continuation.WaveRevision != pending.Revision || head.NextStepOrdinal == ^uint64(0) ||
@@ -262,27 +242,7 @@ func AdvancePendingWithBuild(
 	head.NextStepOrdinal++
 	head.ContinuationRevision = continuation.WaveRevision
 	head.ContinuationDigest = continuation.ContinuationDigest
-	head.OutstandingRoutePinDigest = pending.RoutePinDigest
 	return head, nil
-}
-
-// MarkRoutePinReleased clears the physical-route lifetime fence only after the
-// state machine has verified and durably stored the exact release completion.
-// Payload cleanup, the next wave, and terminal publication remain forbidden
-// while this digest is present in the head.
-func MarkRoutePinReleased(head HeadRecord, routePin RoutePinRecord, revision uint64) (HeadRecord, error) {
-	if err := validateHead(head); err != nil || errOrNil(validateRoutePin(routePin)) != nil ||
-		head.Phase != PhaseSealed || routePin.Phase != RoutePinReleased ||
-		!nonzeroDigest(head.OutstandingRoutePinDigest) ||
-		routePin.AcquiredEvidenceDigest != head.OutstandingRoutePinDigest ||
-		routePin.KeyDigest != head.KeyDigest || routePin.RequestDigest != head.RequestDigest ||
-		routePin.PlanRoot != head.PlanRoot || routePin.WaveOrdinal+1 != head.NextStepOrdinal ||
-		!nextRevision(head.Revision, revision) {
-		return HeadRecord{}, ErrInvalidState
-	}
-	head.OutstandingRoutePinDigest = Digest{}
-	head.Revision = revision
-	return head, validateHead(head)
 }
 
 func SameContinuation(left, right ContinuationRecord) bool {
@@ -291,7 +251,6 @@ func SameContinuation(left, right ContinuationRecord) bool {
 		left.PriorContinuationDigest == right.PriorContinuationDigest &&
 		left.ObservationDigest == right.ObservationDigest &&
 		left.NextStateDigest == right.NextStateDigest &&
-		left.RoutePinDigest == right.RoutePinDigest &&
 		left.ContinuationDigest == right.ContinuationDigest && left.Revision == right.Revision &&
 		left.SettledOrdinal == right.SettledOrdinal && left.WaveRevision == right.WaveRevision &&
 		left.TransitionTag == right.TransitionTag && bytes.Equal(left.Cursor, right.Cursor) &&

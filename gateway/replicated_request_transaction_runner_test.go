@@ -165,6 +165,9 @@ type distributedRunnerWaves struct {
 	admissionError       error
 	admissionCommands    [][]byte
 	wantMembershipStable bool
+	// pinDigest is the execution-pin binding every command of the request
+	// must carry; the first wave fixes it.
+	pinDigest distributedtxn.Digest
 }
 
 func (waves *distributedRunnerWaves) ReadTransactionRecovery(_ context.Context, route ReplicatedRoute, read replicatedstate.TransactionRecoveryReadRequest) (ReplicatedTransactionRecoveryResult, error) {
@@ -228,10 +231,11 @@ func (waves *distributedRunnerWaves) RunStagedWave(_ context.Context, wave Durab
 	}
 	control := controlView.Command()
 	if control.ControllerEpoch != wave.CommandEpoch || wave.CommandEpoch == 0 || wave.CommandEpoch > wave.ExecutionPinLease.ControllerEpoch ||
-		control.ExecutionPinDigest != distributedtxn.Digest(wave.Binding) ||
-		wave.GateEpoch != wave.ExecutionPinLease.ControllerEpoch {
+		control.ExecutionPinDigest == (distributedtxn.Digest{}) ||
+		waves.pinDigest != (distributedtxn.Digest{}) && control.ExecutionPinDigest != waves.pinDigest {
 		return DurableRequestWaveResult{}, fmt.Errorf("transaction command lacks exact execution-pin fence")
 	}
+	waves.pinDigest = control.ExecutionPinDigest
 	if control.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator {
 		coordinator, _, openErr := distributedtxn.OpenReplicatedManifestStart(control.Payload)
 		if openErr != nil {
