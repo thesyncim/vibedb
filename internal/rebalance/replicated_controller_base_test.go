@@ -430,4 +430,20 @@ func TestReplicatedMoveSurvivesTargetRecertifyingItsBase(t *testing.T) {
 	if recorded.snapshotInstalled(state) {
 		t.Fatal("recorded base accepted a target with no installed base")
 	}
+	// The record replaces only the digest comparison: a target behind the
+	// base, or under another group binding, is still not installed.
+	state.SnapshotBaseDigest = [32]byte{1}
+	if !recorded.snapshotInstalled(state) {
+		t.Fatal("recorded base refused a target at the base under another digest")
+	}
+	behind := state
+	behind.Applied = recorded.baseState.Applied - 1
+	if recorded.baseState.Applied == 0 || recorded.snapshotInstalled(behind) {
+		t.Fatalf("recorded base at applied %d accepted a target behind it", recorded.baseState.Applied)
+	}
+	foreign := state
+	foreign.Binding.AllocationGeneration++
+	if recorded.snapshotInstalled(foreign) {
+		t.Fatal("recorded base accepted a target under another allocation generation")
+	}
 }
