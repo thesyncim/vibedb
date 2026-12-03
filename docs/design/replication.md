@@ -95,7 +95,10 @@ idle leader is never deposed by a follower whose election timer kept running.
   The leader stops only after every other voter has echoed the marker it
   currently offers. A lost offer or echo leaves the leader awake and
   heartbeating. A quiesced follower treats a same-marker heartbeat as a
-  keepalive and does not wake.
+  keepalive and does not wake. "Every peer caught up" includes learners, so
+  a group never quiesces while a replica is being added: the learner is in the
+  configuration before its snapshot is cut, and it holds nothing until the
+  install and catch-up finish.
 - **Wake edges:** any other message wakes a quiesced group. This includes a
   plain or ReadIndex heartbeat, a marker differing in any field, a proposal, a
   campaign, a membership, transfer or schema operation, an authority round, a

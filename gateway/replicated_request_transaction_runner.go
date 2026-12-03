@@ -1072,6 +1072,9 @@ func (progress *durableDistributedProgress) command(
 		Observation:       observation,
 		Ordinal:           ordinal, Target: target, Command: exact,
 	}
+	if progress.pinHold != nil {
+		wave.Renewed = progress.pinHold.Renewed
+	}
 	wave.Settle = func(observation []byte) (uint32, []byte, error) {
 		code, value, decodeErr := durableDistributedCompletion(exact, control, observation)
 		if decodeErr != nil {

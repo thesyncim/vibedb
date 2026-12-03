@@ -1,8 +1,12 @@
 package buildgate
 
-//go:generate go run ./cmd/buildgategen -manifest manifest/current.txt -output manifest_generated.go
+import (
+	_ "embed"
+	"errors"
 
-import "errors"
+	"github.com/thesyncim/vibedb/internal/buildgate/manifestgen"
+	"github.com/thesyncim/vibedb/internal/requestledger"
+)
 
 const (
 	// CapabilityCount is the fixed number of independently addressable current
@@ -84,17 +88,33 @@ type Profile struct {
 	Required    CapabilitySet
 }
 
-var currentProfile = Profile{
-	// These opaque identities are generated from manifest/current.txt with the
-	// exact request-ledger semantics digest substituted into both domains.
-	WireGrammar: generatedWireGrammar,
-	DiskGrammar: generatedDiskGrammar,
-	Provided: CapabilitySet{
-		1<<CapabilityRaftTransport | 1<<CapabilityGatewayShardTransport,
-	},
-	Required: CapabilitySet{
-		1<<CapabilityRaftTransport | 1<<CapabilityGatewayShardTransport,
-	},
+// currentManifest is the canonical wire/disk grammar manifest of this source
+// tree.
+//
+//go:embed manifest/current.txt
+var currentManifest []byte
+
+var currentProfile = deriveCurrentProfile(currentManifest)
+
+// deriveCurrentProfile computes the opaque grammar identities from the
+// embedded manifest with the exact request-ledger semantics digest substituted
+// into both domains. A manifest that does not derive is a build defect, so it
+// panics during package initialization.
+func deriveCurrentProfile(manifest []byte) Profile {
+	wire, disk, err := manifestgen.Derive(manifest, [32]byte(requestledger.SemanticsDigest()))
+	if err != nil {
+		panic("buildgate: embedded manifest: " + err.Error())
+	}
+	return Profile{
+		WireGrammar: GrammarID(wire),
+		DiskGrammar: GrammarID(disk),
+		Provided: CapabilitySet{
+			1<<CapabilityRaftTransport | 1<<CapabilityGatewayShardTransport,
+		},
+		Required: CapabilitySet{
+			1<<CapabilityRaftTransport | 1<<CapabilityGatewayShardTransport,
+		},
+	}
 }
 
 // CurrentProfile returns the sole grammar and minimum capability contract

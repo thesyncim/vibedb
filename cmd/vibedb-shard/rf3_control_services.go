@@ -95,13 +95,14 @@ func newRF3ReplicaActionControl(journal replicaaction.Journal, owner replicaacti
 				return true
 			}
 			// A fenced source is deliberately omitted from runtime/transport
-			// admission on restart. Only its exact durable authority may retry.
+			// admission on restart. Only its durable retirement tombstone may
+			// answer a retry; the retry may name the catalog's older runtime
+			// incarnation because an unhosted source cannot be observed.
 			if request.Kind != replicaaction.SourceRetirement {
 				return false
 			}
 			record, readErr := journal.ReadReplicaAction(context.Background(), request.Operation, request.Kind)
-			return readErr == nil && (record.State == replicaaction.RetirementAuthorized || record.State == replicaaction.Complete) &&
-				replicaaction.SameRequestAuthority(record.Request, request)
+			return readErr == nil && replicaaction.RetirementTombstoneAnswers(record, request)
 		},
 		ReadDeadline: deadline, WriteDeadline: deadline, MaxConcurrent: 32,
 	})

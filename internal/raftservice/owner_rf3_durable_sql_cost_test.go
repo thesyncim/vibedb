@@ -23,18 +23,21 @@ import (
 // The execution-pin lease lives on the ledger-home group's commit clock, so
 // a fault-free write acquires its pin once, in the same ledger entry as its
 // Create, and never recovers it; it opens no pin session. The only pin
-// traffic that depends on elapsed time is renewal: the gateway's renewal
-// driver renews the 5 s initial lease once 2.5 s or less remains, and a
-// renewed 20 s lease once 10 s or less remains, and each renewal
-// costs a pin read and the Renew proposal, whose proof carries the renewed
-// lease. The first renewal also opens the request's pin session, which the
-// terminal then retires and releases. A renewal the driver lands while a
-// wave is in flight advances the lease that wave carries, so the wave's next
-// side-effect fence finds the revision moved and re-reads the pin once: a
-// renewal costs two or three round trips. A write in this in-process harness
-// usually finishes within the 2.5 s before its first renewal; the counts
-// below exclude renewal round trips, and the test checks each renewal's
-// cost.
+// traffic that depends on elapsed time is renewal: the gateway renews the
+// 5 s initial lease once 2.5 s or less remains, and a renewed 20 s lease once
+// 10 s or less remains. A renewal is one Renew proposal, whose proof carries
+// the renewed lease, plus the pin reads its path needs:
+//   - found due at a wave's admission: none beyond the admission's own read,
+//     which the Renew is built from;
+//   - by the renewal driver: the driver's read. A wave being built meanwhile
+//     pays nothing: its fence adopts the renewed lease from its own read;
+//   - found due by a wave's side-effect fence: the admission's read and the
+//     fence's repeated read after the Renew.
+//
+// The first renewal also opens the request's pin session, which the terminal
+// then retires and releases. A write in this harness usually finishes within
+// the 2.5 s before its first renewal; the counts below exclude renewal round
+// trips, and the test checks each renewal's cost.
 const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
 	// lifecycle CASes (the execution-pin acquisition and release among
@@ -50,9 +53,10 @@ const (
 	// one row into one group, a single-target direct apply.
 	durableSQLSingleGroupWriteProposals  = 22
 	durableSQLSingleGroupWriteRoundTrips = 39
-	// durableSQLPinRenewalRoundTrips is the cost of one lease renewal: the
-	// driver's pin read and the Renew proposal.
-	durableSQLPinRenewalRoundTrips = 2
+	// durableSQLPinRenewal{Min,Max}RoundTrips bound the cost of one lease renewal:
+	// the Renew proposal and at most two pin reads, by path.
+	durableSQLPinRenewalMinRoundTrips = 1
+	durableSQLPinRenewalMaxRoundTrips = 3
 	// durableSQLPinSessionProposals is the pin session a write's first
 	// renewal opens and its terminal retires and releases.
 	durableSQLPinSessionProposals = 3
@@ -60,14 +64,14 @@ const (
 
 // durableSQLRenewalRoundTripsWithin reports whether total, the round trips of
 // a write that renewed its pin renewals times, is the fault-free count plus
-// each renewal's read and Renew, the pin session its first renewal opens, and
-// at most one fence re-read per renewal by a wave that carried the
-// pre-renewal lease.
+// the pin session its first renewal opens and each renewal's cost.
 func durableSQLRenewalRoundTripsWithin(total, base, renewals int) bool {
-	if renewals != 0 {
-		base += renewals*durableSQLPinRenewalRoundTrips + durableSQLPinSessionProposals
+	if renewals == 0 {
+		return total == base
 	}
-	return total >= base && total <= base+renewals
+	base += durableSQLPinSessionProposals
+	return total >= base+renewals*durableSQLPinRenewalMinRoundTrips &&
+		total <= base+renewals*durableSQLPinRenewalMaxRoundTrips
 }
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of

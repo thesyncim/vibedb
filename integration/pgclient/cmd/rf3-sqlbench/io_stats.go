@@ -155,7 +155,11 @@ GROUP BY name`
 	return metrics
 }
 
-func captureIOSample(ctx context.Context, engine string, admin *pgconn.PgConn, cgroupPath string) ioSample {
+// captureIOSample reads cgroup I/O counters and, for CockroachDB, its engine
+// metrics over admin. With a nil admin the metrics are read over a
+// connection opened for this sample, so none is held idle across a trial.
+func captureIOSample(ctx context.Context, c config, admin *pgconn.PgConn) ioSample {
+	engine, cgroupPath := c.engine, c.ioStatPath
 	if cgroupPath == "" {
 		cgroupPath = defaultCgroupIOStatPath
 	}
@@ -173,6 +177,11 @@ func captureIOSample(ctx context.Context, engine string, admin *pgconn.PgConn, c
 	}
 	if engine == "cockroachdb" && admin != nil {
 		sample.EngineMetrics = captureCRDBMetrics(ctx, admin)
+	} else if engine == "cockroachdb" && c.adminEndpoint != "" {
+		_ = withConnection(ctx, c.adminEndpoint, func(conn *pgconn.PgConn) error {
+			sample.EngineMetrics = captureCRDBMetrics(ctx, conn)
+			return nil
+		})
 	}
 	return sample
 }

@@ -79,24 +79,26 @@ func TestPreLinearizableFollowerReadWireGrammarIsRejected(t *testing.T) {
 	}
 }
 
-func TestGeneratedManifestMatchesCurrentLedgerSemantics(t *testing.T) {
-	semantics := requestledger.SemanticsDigest()
-	if [32]byte(semantics) != generatedRequestLedgerSemantics {
-		t.Fatalf("generated request-ledger semantics = %x, current %x; run go generate ./internal/buildgate",
-			generatedRequestLedgerSemantics, semantics)
-	}
+// TestCurrentProfileDerivesFromManifestAndLedgerSemantics reads the manifest
+// from disk, independently of the embedded copy, and proves the current
+// identities are exactly its derivation under the live request-ledger
+// semantics digest.
+func TestCurrentProfileDerivesFromManifestAndLedgerSemantics(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("manifest", "current.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, disk, err := manifestgen.Derive(raw, [32]byte(semantics))
+	wire, disk, err := manifestgen.Derive(raw, [32]byte(requestledger.SemanticsDigest()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	current := CurrentProfile()
 	if current.WireGrammar != GrammarID(wire) || current.DiskGrammar != GrammarID(disk) {
-		t.Fatalf("generated identities are stale: got %x/%x want %x/%x; run go generate ./internal/buildgate",
+		t.Fatalf("current identities = %x/%x, manifest derives %x/%x",
 			current.WireGrammar, current.DiskGrammar, wire, disk)
+	}
+	if !current.Valid() {
+		t.Fatalf("current profile is invalid: %#v", current)
 	}
 	if !current.Required.Has(CapabilityRaftTransport) ||
 		!current.Required.Has(CapabilityGatewayShardTransport) {

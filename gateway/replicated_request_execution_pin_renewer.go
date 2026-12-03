@@ -142,6 +142,27 @@ func (hold *DurableRequestPinHold) Fresh(current executionpin.LeaseCertificate) 
 	return lease, true
 }
 
+// Renewed returns the lease this hold's last renewal installed when it is a
+// later lease of current's acquisition, controller and epoch. The driver
+// records the lease its Renew's own completion proof installed (or a leader
+// read of the pin when no renewal was due). A wave fence admits it only when
+// the fence's own pin read holds exactly that lease, so no second read is
+// needed and a stale or foreign lease is never admitted.
+func (hold *DurableRequestPinHold) Renewed(current executionpin.LeaseCertificate) (executionpin.LeaseCertificate, bool) {
+	if hold == nil || hold.renewer == nil || !current.Valid() {
+		return executionpin.LeaseCertificate{}, false
+	}
+	renewer := hold.renewer
+	renewer.mu.Lock()
+	known := hold.execution.ExecutionPinLease
+	released := hold.released
+	renewer.mu.Unlock()
+	if released || !durableRequestPinRenewalOf(current, known) {
+		return executionpin.LeaseCertificate{}, false
+	}
+	return known, true
+}
+
 func durableRequestPinRenewDue(lease executionpin.LeaseCertificate) int64 {
 	within := durableRequestPinRenewThreshold(lease)
 	if lease.LeaseExpiry <= within {

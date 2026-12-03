@@ -110,6 +110,7 @@ killer and `EMFILE` remain the hard ceilings.
 | `pgwire` stmts / portals / simple batch | 1,024 each | hard |
 | `pgwire` retained prepared-input and portal bytes / idle read buffer | 16 MiB each / 64 KiB | hard |
 | `pgwire` connections (standalone / dev gateway) | 128 (`-1` disables) / 16 (4 MiB result cap; no flag) | default |
+| `pgwire` startup / write / in-flight message timeouts; idle session | 10 s / 30 s / 5 min; none unless `idle_session_timeout` is set (TCP keepalive finds a dead peer within 150 s) | default |
 
 ## Routing and gateway profiles
 

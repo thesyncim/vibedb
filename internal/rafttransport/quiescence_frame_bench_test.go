@@ -16,7 +16,7 @@ func BenchmarkMarkedHeartbeatFrame(b *testing.B) {
 	marker := quiescenceTestMarker(from)
 	outbound := raftmember.OutboundMessage{
 		Group: group, From: from, To: to,
-		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: &marker,
+		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: marker,
 	}
 	frame, _, err := sender.EncodeOutbound(nil, outbound)
 	if err != nil {
