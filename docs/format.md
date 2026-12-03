@@ -153,7 +153,10 @@ builds fail closed.
   little-endian count at bytes 664-672, present only when the count is
   nonzero), and that count is part of the system-row total a snapshot is
   checked against; reopen and snapshot install also match each lapse row to
-  its session header. Route-gate rows (prefix `0x20`) and the split-capture
+  its session header, and check that every held execution session (one with
+  no lapse row) is named, digest and epoch, by exactly one pin record and
+  that a pin record whose holder session exists at the epoch it names names
+  a held one. Route-gate rows (prefix `0x20`) and the split-capture
   activation row are the system rows the state document does not count. A
   snapshot artifact's verifier tallies them wherever they sort (route-gate
   rows sort before the counted ledger and pin rows), checks after every

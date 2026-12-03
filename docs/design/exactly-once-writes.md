@@ -226,7 +226,10 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   for its pin session deletes the local journal and opens a fresh session,
   and its terminal cleanup, refused the same way, deletes only the journal.
   Reopen and snapshot
-  install check every lapse row against its session header.
+  install check every lapse row against its session header, and that every
+  held session is named, at its epoch, by exactly one pin record and every
+  pin record's holder that exists at the named epoch is held: an applied
+  pin slot's completion is rebuilt from that record.
 - **Pin-record lifetime is the request's:** a pin record exists from its
   request's acquisition to the terminal entry that releases the pin. That
   entry keeps the release proof in the schema-pin release row (Complete's
