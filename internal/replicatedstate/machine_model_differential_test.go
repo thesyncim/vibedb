@@ -297,9 +297,9 @@ type machineModelDriver struct {
 	orphanID  byte
 	pinClient byte
 	pins      []*machineModelPin
-	expects  map[uint64]machineModelExpect
-	held     []machineModelHeld
-	txns     []*machineModelTxn
+	expects   map[uint64]machineModelExpect
+	held      []machineModelHeld
+	txns      []*machineModelTxn
 	// closures is the closed timestamp the machine published at each
 	// applied index, the first time it was observed there.
 	closures map[uint64]hlc.Timestamp

@@ -204,11 +204,14 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   whose sessions are all live or not yet lapsed refuses new pin sessions
   until a deadline passes. Apply still decides on the entry's own clock. A
   session that becomes a holder drops its deadline and lapse row.
-  Reclaim never replays or forgets an outcome: the group's session-epoch
-  high-water already covers the deleted epoch, so every later command of it,
-  the gateway's exact pending retry included, is refused as retry-retired
-  and applies nothing; a lapsed or fenced holder has also lost the pin, whose
-  epoch CAS refuses its transitions anyway. A gateway that gets that refusal
+  Reclaim never replays an outcome, but it does destroy the retained ones:
+  the deleted retry slots held the session's outcomes, so a retry of a
+  command that applied through it is answered retry-retired, never with its
+  result. Nothing applies twice: the group's session-epoch high-water
+  already covers the deleted epoch, so every later command of it, the
+  gateway's exact pending retry included, is refused as retry-retired and
+  applies nothing, and a pin transition of a lapsed or fenced holder is
+  refused by the pin record's controller-epoch compare-and-set anyway. A gateway that gets that refusal
   for its pin session deletes the local journal and opens a fresh session,
   and its terminal cleanup, refused the same way, deletes only the journal.
   Reopen and snapshot
