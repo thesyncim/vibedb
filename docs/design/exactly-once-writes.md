@@ -259,11 +259,15 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   an error. A full proposal queue or apply profile is an admission bound,
   a different refusal: nothing was proposed and it says nothing about the
   pin, so the gateway retries the transition within the caller's deadline
-  and never reads it as an ended request.
+  (a call without one, or a recovery attempt, reports the bound at once)
+  and never reads it as an ended request. A transition retried from the
+  session journal after a lost reply cannot be settled by a refusal before
+  Raft, since the first attempt may still apply: it stays unknown, and the
+  caller's read of the request head shows the outcome of a request that
+  ended meanwhile.
   The group holds at most 1,048,576 pins at once (a bound on requests in
   flight); an Acquire over it is refused before Raft as an admission bound
-  and retried like any other until requests finish or the call's deadline
-  ends.
+  and handled like any other until requests finish.
 - **Session identities end with their sessions:** a session's authority
   binding records the class its identity is bound to and is deleted in the
   entry that releases or reclaims the session, so a client that churns

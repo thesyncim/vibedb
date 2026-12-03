@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -123,6 +124,28 @@ func TestDurableRequestPinAcquireOverloadIsRetriedAndThenApplies(t *testing.T) {
 	}
 }
 
+// A call whose deadline ends while an admission bound persists returns
+// without a terminal outcome: the error keeps the bound it met, is
+// unresolved, and is not read as an ended request.
+func TestDurableRequestPinAdmissionBoundThroughTheDeadlineIsUnresolved(t *testing.T) {
+	f := newRenewerFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	refusals := 0
+	f.client.admit = func(_ *kernelPinClient, _ executionpin.Command) shardservice.ReplicatedRefusalCode {
+		if refusals++; refusals == 3 {
+			cancel() // the caller's deadline ends during the third refusal
+		}
+		return shardservice.ReplicatedRefusalAdmissionBound
+	}
+	_, _, lease, err := f.authority.AcquireOrRecover(ctx, f.execution)
+	if !errors.Is(err, raftmodel.ErrAdmissionBound) || !errors.Is(err, ErrDurableRequestUnresolved) ||
+		!errors.Is(err, context.Canceled) || errors.Is(err, ErrDurableRequestConflict) ||
+		durableRequestStalled(err) || lease.Valid() || refusals != 3 {
+		t.Fatalf("bound through the deadline: err=%v lease=%t refusals=%d", err, lease.Valid(), refusals)
+	}
+}
+
 // endedRequestPins drives the real pin authority over the kernel client for
 // a fixed execution, whatever context the service built.
 type endedRequestPins struct {
@@ -142,8 +165,19 @@ func (pins *endedRequestPins) AcquireOrRecover(ctx context.Context, _ DurableReq
 // deletes the pin, so the group refuses the Recover at admission. The
 // authority re-reads, finds no pin, and reports the request ended; the
 // service re-reads the head and returns the request's retained committed
-// outcome to the client, not an error.
+// outcome to the client, not an error. With the Recover's first reply lost,
+// its journal retry meets the same refusal; a retry after an unknown
+// outcome cannot settle it, so it stays unknown, and the service's re-read
+// of the head returns the same outcome.
 func TestDurableRequestPinRecoverRacingAnotherControllersTerminalReturnsTheOutcome(t *testing.T) {
+	for _, lostReply := range []bool{false, true} {
+		t.Run(fmt.Sprintf("lost_reply_%t", lostReply), func(t *testing.T) {
+			requireRecoverRacingTerminalReturnsTheOutcome(t, lostReply)
+		})
+	}
+}
+
+func requireRecoverRacingTerminalReturnsTheOutcome(t *testing.T, lostReply bool) {
 	f := newRenewerFixture(t)
 	binding, err := BuildDurableRequestExecutionPinBinding(f.execution)
 	if err != nil {
@@ -164,6 +198,9 @@ func TestDurableRequestPinRecoverRacingAnotherControllersTerminalReturnsTheOutco
 	}
 	f.client.record, f.client.found = installed.Record, true
 	f.advance(25 * time.Second) // past the foreign lease's expiry
+	if lostReply {
+		f.client.unknown = 1
+	}
 
 	targets := durableFaultTargets(t)
 	request := durableFaultRequest(t, targets)
@@ -221,7 +258,11 @@ func TestDurableRequestPinRecoverRacingAnotherControllersTerminalReturnsTheOutco
 		outcome.TerminalRevision != ledger.head.Revision {
 		t.Fatalf("client racing another controller's terminal: outcome=%+v err=%v", outcome, err)
 	}
-	if len(refused) != 1 || refused[0] != executionpin.OperationRecover || pins.calls != 1 ||
+	wantCalls := 1
+	if lostReply {
+		wantCalls = 2 // the lost reply, then the journal retry
+	}
+	if len(refused) != 1 || refused[0] != executionpin.OperationRecover || pins.calls != wantCalls ||
 		counts[executionpin.OperationRecover] != 0 || counts[executionpin.OperationAcquire] != 0 {
 		t.Fatalf("refused=%v pin calls=%d applies=%v", refused, pins.calls, counts)
 	}

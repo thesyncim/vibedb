@@ -258,6 +258,26 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 	// bound is the admission bound the last proposal met, kept so a drive
 	// its deadline ends while retrying reports the backpressure it saw.
 	var bound error
+	// refusedBeforeRaft judges a definite refusal of a first proposal that
+	// never entered Raft. One
+	// the pin's state refused is re-read, and an absent pin ends the drive. A
+	// full proposal queue or apply profile says nothing about the pin: it is
+	// retried within the caller's deadline, and a call that cannot wait it
+	// out reports it.
+	refusedBeforeRaft := func(err error) bool {
+		switch {
+		case session.pending:
+			return false
+		case errors.Is(err, replicatedstate.ErrExecutionPinRefused):
+			refused = true
+			return true
+		case errors.Is(err, raftmodel.ErrAdmissionBound) && durableRequestPinCanWaitOut(ctx):
+			bound = err
+			return true
+		default:
+			return false
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if err := durableRequestPinRetryWait(authorizedCtx, attempt); err != nil {
@@ -265,6 +285,7 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 					errors.Join(bound, err, ErrDurableRequestUnresolved)
 			}
 		}
+		bound = nil
 		// A live ReadIndex observation proves the pin, not completion of this
 		// session's exact pending command. Settle the journal before deriving
 		// authority for more work.
@@ -277,6 +298,10 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
 					errors.Join(openCommandErr, nestedErr, ErrDurableRequestConflict)
 			}
+			// A retry follows an unknown outcome, so a refusal before Raft
+			// cannot settle it (the first attempt may still apply): it stays
+			// unknown, and the caller re-reads the request head, which shows
+			// the outcome of a request that ended meanwhile.
 			if _, retryErr := session.RetryPending(authorizedCtx); retryErr != nil {
 				if reopen(retryErr) {
 					continue
@@ -390,24 +415,10 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 			}
 		}
 		result, proposeErr := session.ExecutionPin(authorizedCtx, transition)
-		bound = nil
 		if proposeErr != nil {
-			if reopen(proposeErr) {
-				continue
-			}
-			// The shard plans each command at admission. A transition the
-			// pin's state refuses there was never proposed and is judged as
-			// one applied conflict: re-read, and an absent pin ends the drive.
-			if !session.pending && errors.Is(proposeErr, replicatedstate.ErrExecutionPinRefused) {
-				refused = true
-				continue
-			}
-			// A full proposal queue or apply profile refused admission:
-			// nothing was proposed and the pin's state says nothing. It is
-			// retried within the caller's deadline; a call that cannot wait
-			// it out reports it.
-			if !session.pending && errors.Is(proposeErr, raftmodel.ErrAdmissionBound) && durableRequestPinCanWaitOut(ctx) {
-				bound = proposeErr
+			// The shard plans each command at admission: a transition it
+			// refuses there was never proposed.
+			if reopen(proposeErr) || refusedBeforeRaft(proposeErr) {
 				continue
 			}
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, proposeErr
