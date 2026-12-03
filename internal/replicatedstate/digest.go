@@ -441,6 +441,11 @@ func bundleApplyContractDigest(
 	binary.LittleEndian.PutUint64(fixed[10:18], MaxSessionRetryWindow)
 	binary.LittleEndian.PutUint64(fixed[18:26], routeGateMaxRecords)
 	_, _ = h.Write(fixed[:])
+	executionSessions, ok := executionSessionContractFrame(retryWindow)
+	if !ok {
+		return [sha256.Size]byte{}, ErrInvalidCollection
+	}
+	_, _ = h.Write(executionSessions[:])
 	if requestLedgerCapacity != 0 || requestLedgerCleanupReserve != 0 {
 		if !requestLedgerRange.valid() {
 			return [sha256.Size]byte{}, ErrInvalidCollection

@@ -222,6 +222,39 @@ func sessionOpenBaseBytes() int {
 		executionSessionLapseKeyBytes + executionSessionLapseValueBytes
 }
 
+// executionSessionApplySemantics names the execution-session lifetime rules
+// apply follows. executionSessionContractFrame binds it, with the values that
+// decide those rules, into the apply contract, so two builds that differ in
+// any of them cannot apply one group's log.
+const executionSessionApplySemantics = "execution-session-lapse-rows-counted-by-state;" +
+	"lapse-deadline-from-open-entry-commit-clock;holder-session-never-lapses;" +
+	"takeover-and-terminal-reclaim-the-previous-holder-session;" +
+	"terminal-through-holder-returns-it-to-the-lapse-clock;" +
+	"accepted-open-reclaims-lapsed-in-deadline-digest-order;refused-open-reclaims-nothing;" +
+	"lapse-reclaim-budget-is-the-compact-system-profile-of-the-retry-window;" +
+	"execution-session-pin-transition-controller-is-its-authority-node"
+
+var executionSessionApplySemanticsDigest = sha256.Sum256([]byte(executionSessionApplySemantics))
+
+const executionSessionContractFrameBytes = sha256.Size + 8 + 2 + 8 + 8
+
+// executionSessionContractFrame is the apply-contract frame of the
+// execution-session rules at retryWindow: the semantics digest, the lapse
+// term, the per-Open reclaim count and the lapse-reclaim budget.
+func executionSessionContractFrame(retryWindow uint16) ([executionSessionContractFrameBytes]byte, bool) {
+	var frame [executionSessionContractFrameBytes]byte
+	documents, budgetBytes, ok := lapsedReclaimBudget(retryWindow)
+	if !ok || documents < 0 || budgetBytes < 0 {
+		return frame, false
+	}
+	copy(frame[:sha256.Size], executionSessionApplySemanticsDigest[:])
+	binary.LittleEndian.PutUint64(frame[32:40], uint64(ExecutionSessionLapse))
+	binary.LittleEndian.PutUint16(frame[40:42], maxLapsedReclaimsPerOpen)
+	binary.LittleEndian.PutUint64(frame[42:50], uint64(documents))
+	binary.LittleEndian.PutUint64(frame[50:58], uint64(budgetBytes))
+	return frame, true
+}
+
 // lapsedReclaimBudget is the documents and bytes one Open may spend on lapsed
 // sessions: what the minimum compact system profile leaves after the Open's
 // own rows. Every replica's hidden collection and transaction limits are at
