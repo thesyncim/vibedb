@@ -181,8 +181,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   or its Recover lost) gets a lapse deadline 120 s after its Open on the
   commit clock, kept in a deadline-ordered lapse row; every session Open
   first deletes the sessions whose deadline its own entry's clock has
-  reached, up to two and as many as the entry's transaction budget holds
-  (the hidden-collection profile always holds one). A session that becomes
+  reached, up to two and as many as fit the minimum hidden-collection
+  profile for the group's retry window after the Open's own rows (always at
+  least one full-ring session). That budget depends on the retry window
+  alone, which the apply contract binds, so every replica reclaims the same
+  sessions whatever its local limits. A session that becomes
   a holder drops its deadline and lapse row.
   Reclaim never replays or forgets an outcome: the group's session-epoch
   high-water already covers the deleted epoch, so every later command of it,

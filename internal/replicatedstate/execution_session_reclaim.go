@@ -212,19 +212,36 @@ func sessionOpenBaseBytes() int {
 		executionSessionLapseKeyBytes + executionSessionLapseValueBytes
 }
 
+// lapsedReclaimBudget is the documents and bytes one Open may spend on lapsed
+// sessions: what the minimum compact system profile leaves after the Open's
+// own rows. Every replica's hidden collection and transaction limits are at
+// least that profile, and it is a function of the retry window alone, which
+// the apply contract binds; a replica with larger local limits therefore
+// reclaims exactly what every other replica reclaims. It always holds one
+// full-ring session.
+func lapsedReclaimBudget(retryWindow uint16) (int, int64, bool) {
+	profile, ok := RequiredSystemCollectionLimits(retryWindow, false)
+	if !ok {
+		return 0, 0, false
+	}
+	return profile.MaxDistinctMutations - sessionOpenBaseDocuments,
+		int64(profile.MaxBatchBytes) - int64(sessionOpenBaseBytes()), true
+}
+
 // planLapsedExecutionSessionReclaim reclaims, in deadline order, up to
 // maxLapsedReclaimsPerOpen execution sessions whose lapse deadline the
-// entry's clock has reached, and only as many as the Open's transaction
-// budget holds; the system profile always holds one. It never reclaims
-// exclude, the session the entry itself opens.
+// entry's clock has reached, and only as many as lapsedReclaimBudget holds.
+// It never reclaims exclude, the session the entry itself opens.
 func (m *Machine) planLapsedExecutionSessionReclaim(
 	snapshot pointSnapshot,
 	clock hlc.Timestamp,
 	exclude [sha256.Size]byte,
 	plan commandPlan,
 ) (commandPlan, error) {
-	documents := min(m.system.Limits.MaxDistinctMutations, m.options.TxnLimits.MaxDocuments) - sessionOpenBaseDocuments
-	budgetBytes := min(int64(m.system.Limits.MaxBatchBytes), m.options.TxnLimits.MaxBytes) - int64(sessionOpenBaseBytes())
+	documents, budgetBytes, ok := lapsedReclaimBudget(m.options.RetryWindow)
+	if !ok {
+		return commandPlan{}, ErrInvalidOptions
+	}
 	type lapsed struct {
 		digest [sha256.Size]byte
 		epoch  uint64
