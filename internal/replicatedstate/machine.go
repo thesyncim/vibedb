@@ -924,6 +924,54 @@ type scannedExecutionPin struct {
 	activeSeen bool
 }
 
+// checkExecutionPinHolders cross-checks the session headers and pin records
+// one open scan collected, without reading the image again. A held
+// execution session (one that dropped its lapse deadline) is named, at its
+// epoch, by exactly one pin record, and a pin record whose holder session
+// exists at the epoch it names names a held one. An applied pin slot's
+// completion is rebuilt from the live record of the pin its session holds,
+// so a held session without that record would poison the machine when a
+// retry looks the slot up.
+func checkExecutionPinHolders(
+	sessions map[[sha256.Size]byte]scannedSession,
+	pins map[executionpin.PinID]*scannedExecutionPin,
+) error {
+	held := func(summary scannedSession) bool {
+		return summary.authorityClass == replication.CommandAuthorityExecutionSession &&
+			summary.leaseDeadline == executionSessionHeldDeadline
+	}
+	var named map[[sha256.Size]byte]struct{}
+	for _, pin := range pins {
+		holder := [sha256.Size]byte(pin.record.HolderSession)
+		if holder == ([sha256.Size]byte{}) {
+			continue
+		}
+		summary, ok := sessions[holder]
+		if !ok || summary.epoch != pin.record.HolderEpoch {
+			continue
+		}
+		if !held(summary) {
+			return fmt.Errorf("%w: pin record names a session that holds no pin", ErrExecutionPinStateCorrupt)
+		}
+		if named == nil {
+			named = make(map[[sha256.Size]byte]struct{}, len(pins))
+		}
+		if _, duplicate := named[holder]; duplicate {
+			return fmt.Errorf("%w: two pin records name one holder session", ErrExecutionPinStateCorrupt)
+		}
+		named[holder] = struct{}{}
+	}
+	for digest, summary := range sessions {
+		if !held(summary) {
+			continue
+		}
+		if _, ok := named[digest]; !ok {
+			return fmt.Errorf("%w: held execution session without its pin record", ErrExecutionPinStateCorrupt)
+		}
+	}
+	return nil
+}
+
 // scanSessionSystemSnapshot performs one ordered, bounded pass over the hidden
 // image. It validates state, collision-verifiable session headers, and every
 // compact physical ring slot before returning counts.
@@ -1649,6 +1697,9 @@ func scanSessionSystemSnapshot(
 			!executionSessionLapses(summary.authorityClass, summary.leaseDeadline) {
 			return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: execution-session lapse row", ErrSessionCorrupt)
 		}
+	}
+	if err := checkExecutionPinHolders(sessions, activeExecutionPins); err != nil {
+		return State{}, false, 0, 0, 0, nil, err
 	}
 	var historicalSlots uint64
 	for key, f := range historicalFences {
