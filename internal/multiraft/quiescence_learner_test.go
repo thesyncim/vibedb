@@ -56,7 +56,7 @@ func TestRealHostsLearnerProbesItsAgreedLeaderOnWake(t *testing.T) {
 	}
 	probes := 0
 	h.drop = func(from, to int, outbound raftmember.OutboundMessage) bool {
-		if from == 3 && to == 0 && outbound.Message.GetType() == pb.MsgHeartbeatResp && outbound.Quiescence == nil {
+		if from == 3 && to == 0 && outbound.Message.GetType() == pb.MsgHeartbeatResp && !outbound.Quiescence.Present() {
 			probes++
 		}
 		return false

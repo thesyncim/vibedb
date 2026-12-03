@@ -33,7 +33,7 @@ func FuzzDecodeInbound(f *testing.F) {
 	f.Add(wireBytes(nil, 14, []byte{0x80}))
 	marked, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
 		Group: group, From: from, To: to,
-		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: markerPtr(quiescenceTestMarker(from)),
+		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: quiescenceTestMarker(from),
 	})
 	if err != nil {
 		f.Fatal(err)
@@ -72,16 +72,12 @@ func FuzzDecodeInbound(f *testing.F) {
 			inbound.Message.GetFrom() != from || inbound.Message.GetTo() != to {
 			t.Fatalf("decoder admitted unexpected route: group=%+v message=%v", inbound.Group, inbound.Message)
 		}
-		var marker *raftmember.QuiescenceMarker
-		if inbound.Quiescence.Present() {
-			marker = &inbound.Quiescence
-		}
 		reencoded, destination, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
 			Group:      inbound.Group,
 			From:       inbound.Message.GetFrom(),
 			To:         inbound.Message.GetTo(),
 			Message:    inbound.Message,
-			Quiescence: marker,
+			Quiescence: inbound.Quiescence,
 		})
 		if err != nil {
 			t.Fatalf("accepted frame cannot be re-encoded: %v", err)

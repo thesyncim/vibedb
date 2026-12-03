@@ -359,28 +359,28 @@ func (host *Host) quiescenceKeepalive(
 	}
 }
 
-// outboundQuiescence returns a copy of the marker the Host stamps beside one
-// outbound message, or nil. Only agreement-phase heartbeats carry one, so the
-// copy is never on the ordinary path: the leader's current offer on its empty-context heartbeats, and the
-// agreed marker on a quiesced follower's response to that leader.
-func (host *Host) outboundQuiescence(group *groupState, message *pb.Message) *raftmember.QuiescenceMarker {
+// outboundQuiescence returns the marker the Host stamps beside one outbound
+// message, or the zero marker. Only agreement-phase heartbeats carry one: the
+// leader's current offer on its empty-context heartbeats, and the agreed
+// marker on a quiesced follower's response to that leader.
+func (host *Host) outboundQuiescence(group *groupState, message *pb.Message) raftmember.QuiescenceMarker {
 	if group == nil || !raftmember.CarriesQuiescence(message) {
-		return nil
+		return raftmember.QuiescenceMarker{}
 	}
 	switch message.GetType() {
 	case pb.MsgHeartbeat:
 		offer := group.agreement.offer
 		if offer.Present() && message.GetTerm() == offer.Term && message.GetFrom() == offer.Leader {
-			return &offer
+			return offer
 		}
 	case pb.MsgHeartbeatResp:
 		agreed := group.agreement.agreed
 		if group.idleQuiescent && agreed.Present() && message.GetTerm() == agreed.Term &&
 			message.GetTo() == agreed.Leader {
-			return &agreed
+			return agreed
 		}
 	}
-	return nil
+	return raftmember.QuiescenceMarker{}
 }
 
 // quiescenceBlocked reports host-side work or Runtime state that forbids any
