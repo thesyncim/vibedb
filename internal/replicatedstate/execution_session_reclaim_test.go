@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -50,11 +51,21 @@ type executionSessionReclaim struct {
 
 func newExecutionSessionReclaim(t *testing.T) *executionSessionReclaim {
 	t.Helper()
-	fixture := newMachineFixture(t)
+	fixture := newRequestLedgerMachineFixture(t, 1<<40)
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
 	return &executionSessionReclaim{t: t, fixture: fixture, index: 2}
+}
+
+// seal creates binding's request, Sealed, at wall and returns the binding
+// a session may acquire.
+func (r *executionSessionReclaim) seal(wall int64, binding executionpin.Binding) executionpin.Binding {
+	r.t.Helper()
+	sealed := sealExecutionPinRequestAt(r.t, r.fixture.machine, r.fixture.binding,
+		stampedMeta(r.index, absoluteStamp(wall, 0)), binding)
+	r.index++
+	return sealed
 }
 
 func (r *executionSessionReclaim) apply(wall int64, command []byte) {
@@ -152,7 +163,7 @@ func TestExecutionPinTakeoverReclaimsTheHolderSessionAndRefusesItsReplay(t *test
 	r := newExecutionSessionReclaim(t)
 	machine := r.fixture.machine
 	holder, taker := id128(0xd0), id128(0xd8)
-	binding := executionPinTestBinding()
+	binding := r.seal(900, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
@@ -342,7 +353,7 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 	for client := range extra {
 		r.open(1_000, id128(byte(0x10+client)))
 	}
-	binding := executionPinTestBinding()
+	binding := r.seal(1_050, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
@@ -401,7 +412,11 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 		}
 	}
 	stageRoot := t.TempDir()
-	system := systemTargetOf(createTargetAt(t, stageRoot, "system", durable.Options{}).Collection)
+	system := systemTargetOf(createTargetAt(t, stageRoot, "ledger-system", durable.Options{
+		OpaqueValues: true, MaxDocumentBytes: requestledger.MaxCommandBytes,
+		MaxBatchDocuments: requestledger.MaxAckGCDeleteRows + 8,
+		MaxBatchBytes:     128 << 20, ResidentBytes: 192 << 20,
+	}).Collection)
 	user := createTargetAt(t, stageRoot, "user", durable.Options{})
 	stage, err := NewSnapshotArtifactStage(manifest, system, user, nil)
 	if err != nil {
@@ -417,6 +432,9 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 	t.Cleanup(func() { _ = stageLog.Close() })
 	options := machineOptionsFor(user)
 	options.MaxSessions, options.RetryWindow = machine.options.MaxSessions, machine.options.RetryWindow
+	options.RequestLedgerCapacityBytes = machine.options.RequestLedgerCapacityBytes
+	options.RequestLedgerCleanupReserveBytes = machine.options.RequestLedgerCleanupReserveBytes
+	options.RequestLedgerRange = machine.options.RequestLedgerRange
 	staged, err := stage.OpenCandidate(r.fixture.bootstrap, stageLog, options)
 	if err != nil {
 		t.Fatalf("open staged candidate: %v", err)

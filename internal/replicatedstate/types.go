@@ -96,10 +96,14 @@ const (
 	// MaxRetainedSessions independently caps both live sessions and durable
 	// stable-identity authority bindings. The retry ring is additionally bounded
 	// by RetryWindow; neither structure grows with operation count.
-	MaxStateEnvelopeBytes           = 2 << 10
-	MaxRetainedSessions             = 1 << 20
-	MaxRetainedTransactions         = 1 << 20
-	MaxRetainedExecutionPins        = 1 << 20
+	MaxStateEnvelopeBytes   = 2 << 10
+	MaxRetainedSessions     = 1 << 20
+	MaxRetainedTransactions = 1 << 20
+	// MaxActiveExecutionPins caps the pins a ledger-home group holds at
+	// once. A pin record exists only from its request's acquisition to the
+	// terminal entry that releases it, so the cap bounds requests in flight;
+	// an Acquire over it is refused and succeeds once requests finish.
+	MaxActiveExecutionPins          = 1 << 20
 	MaxSessionRetryWindow           = 256
 	MaxStaticBootstrapBytes         = 1 << 20
 	MaxStaticBootstrapEnvelopeBytes = MaxStaticBootstrapBytes + MaxStateEnvelopeBytes
@@ -445,6 +449,9 @@ type Options struct {
 	// beforeImagePool replaces the process-wide before-image pool; only
 	// tests set it.
 	beforeImagePool *beforeImagePool
+	// executionPinBound replaces MaxActiveExecutionPins when nonzero; only
+	// tests set it.
+	executionPinBound uint64
 	// TransitionCaptureTarget reserves an authenticated target in the
 	// fixed checkpoint membership before capture begins. A non-nil capture must
 	// name this exact target. It may be installed later under the Machine lock.

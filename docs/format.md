@@ -141,8 +141,12 @@ builds fail closed.
   ledger-home group. The pin command is 493 bytes and the pin record 681;
   an active record names its lease's holder session, the 32-byte session
   digest and little-endian epoch of the execution session whose command
-  installed the lease (both zero for a ledger-borne Acquire and on every
-  terminal record). An execution session that holds no pin has a lapse row:
+  installed the lease (both zero for a ledger-borne Acquire). A pin record
+  exists only while its pin is held: the ledger's ReleaseSchemaPin step
+  (alone or inside PrepareReleaseComplete) deletes the record and its
+  active-index row in the entry that releases the pin, so every stored
+  record is active, and reopen and snapshot install refuse any other. An
+  execution session that holds no pin has a lapse row:
   key `0x00 0x02`, big-endian lapse deadline (commit-clock nanoseconds),
   32-byte session digest; value its little-endian epoch. Lapse rows are not
   counted by the state document; reopen and snapshot install match each to
@@ -199,7 +203,8 @@ builds fail closed.
   `vibedb/request-ledger/prepare-release-complete\x00`, the prepared digest
   and the release record digest. It applies PrepareTerminal,
   ReleaseSchemaPin and Complete in order, Complete with the terminal record
-  derived from the release proof the same entry installs.
+  derived from the release proof the same entry installs; the release proof
+  is kept in the schema-pin release row, and the pin record is deleted.
 - **Golden fixtures:** `internal/storeio/testdata/format0` holds byte-exact
   current-grammar fixtures (test oracles only, not backward-compatibility
   guarantees).

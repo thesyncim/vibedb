@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -243,6 +244,12 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 	// replicated clock had not yet reached the expiry it needs, is retried
 	// from a fresh read until the request's deadline; no fixed attempt count
 	// decides the outcome.
+	// acquireRefused records an Acquire the ledger-home group refused as a
+	// conflict. A pin is acquired only for a Sealed request, so a pin still
+	// absent after that refusal belongs to a request that is no longer open:
+	// it ended (its terminal entry deleted the pin) or never sealed this
+	// binding. The caller re-reads the request instead of acquiring again.
+	acquireRefused := false
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if err := durableRequestPinRetryWait(authorizedCtx, attempt); err != nil {
@@ -302,6 +309,9 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		renewClock := read.CommitClock
 		if now > renewClock.WallTime {
 			renewClock = hlc.Timestamp{WallTime: now}
+		}
+		if acquireRefused && !read.Found {
+			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, ErrDurableRequestConflict
 		}
 		if renewOnly && !read.Found {
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
@@ -371,6 +381,14 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 			if reopen(proposeErr) {
 				continue
 			}
+			// The shard plans each command at admission; an Acquire it
+			// refuses there was never proposed, and is judged as one apply
+			// refused: re-read, and a pin still absent ends the drive.
+			if transition.Operation == executionpin.OperationAcquire && !session.pending &&
+				errors.Is(proposeErr, raftmodel.ErrAdmissionBound) {
+				acquireRefused = true
+				continue
+			}
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, proposeErr
 		}
 		// An applied transition's own proof is the lease it installed: no
@@ -378,6 +396,8 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		if acquire, lease, ok := durableRequestPinProofLease(result, transition); ok {
 			return route, acquire, lease, nil
 		}
+		acquireRefused = transition.Operation == executionpin.OperationAcquire &&
+			result.Completion.ResultCode == replicatedstate.ResultIndexConflict
 	}
 }
 

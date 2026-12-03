@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
@@ -223,6 +224,38 @@ func newPersistentSessionLifecycleStore(
 		},
 		MaxSessions: 1,
 		RetryWindow: window,
+	}
+	store.create(t)
+	return store
+}
+
+// newPersistentPinLedgerStore is newPersistentSessionLifecycleStore on a
+// ledger-home group: its request ledger is enabled, so a test can seal the
+// requests whose execution pins it acquires.
+func newPersistentPinLedgerStore(t testing.TB, window uint16, maxSessions uint64) *persistentSessionLifecycleStore {
+	t.Helper()
+	systemDocuments := max(7, 3*int(window)+3, executionSessionReclaimFloor(window))
+	store := &persistentSessionLifecycleStore{
+		dir: t.TempDir(),
+		systemOptions: durable.Options{OpaqueValues: true,
+			MaxBatchDocuments: max(systemDocuments, requestledger.MaxAckGCDeleteRows+8),
+			MaxDocumentBytes:  requestledger.MaxCommandBytes, MaxBatchBytes: 128 << 20, ResidentBytes: 192 << 20},
+		userOptions: durable.Options{},
+		binding:     testBinding(),
+		bootstrap:   testBootstrap(),
+	}
+	store.systemPath = filepath.Join(store.dir, "system.vdb")
+	store.userPath = filepath.Join(store.dir, "user.vdb")
+	store.machineOptions = Options{
+		TxnLimits: durable.TxnLimits{
+			MaxCollections: 2,
+			MaxDocuments:   max(systemDocuments, 68),
+			MaxBytes:       64 << 20,
+		},
+		MaxSessions: maxSessions,
+		RetryWindow: window,
+		RequestLedgerCapacityBytes: 1 << 40, RequestLedgerCleanupReserveBytes: 1 << 20,
+		RequestLedgerRange: RequestLedgerRange{Identity: requestledger.Digest{0x91}},
 	}
 	store.create(t)
 	return store

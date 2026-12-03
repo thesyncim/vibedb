@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/systemkey"
 )
 
@@ -72,14 +73,36 @@ func (m *Machine) planExecutionPinCommand(
 	if err != nil {
 		return commandPlan{}, err
 	}
+	// A pin session only acquires, renews and recovers. A pin is released by
+	// its request's terminal ledger entry, which also deletes it.
+	switch nested.Operation {
+	case executionpin.OperationAcquire, executionpin.OperationRenew, executionpin.OperationRecover:
+	default:
+		plan.resultCode = ResultIndexConflict
+		return plan, nil
+	}
 	current, found, err := executionPinRecordAt(systemSnapshot, nested.PinID)
 	if err != nil {
 		return commandPlan{}, err
 	}
-	if !found && nested.Operation == executionpin.OperationAcquire &&
-		state.ExecutionPinRecordCount >= MaxRetainedExecutionPins {
-		plan.resultCode = ResultTargetBound
-		return plan, nil
+	if !found && nested.Operation == executionpin.OperationAcquire {
+		// A pin record exists only while its request holds it, so an absent
+		// pin is acquired only for a request that is open here and seals
+		// exactly this binding. A late or replayed Acquire of a pin whose
+		// request has ended, or of a binding no request seals, finds no such
+		// head and is refused; it never installs a lease afresh.
+		open, openErr := m.executionPinRequestSealed(systemSnapshot, command, nested.Binding)
+		if openErr != nil {
+			return commandPlan{}, openErr
+		}
+		if !open {
+			plan.resultCode = ResultIndexConflict
+			return plan, nil
+		}
+		if state.ExecutionPinRecordCount >= m.executionPinBound() {
+			plan.resultCode = ResultTargetBound
+			return plan, nil
+		}
 	}
 	authority := executionPinAuthorityDigest(command)
 	transition := executionpin.Apply(
@@ -135,6 +158,51 @@ func (m *Machine) planExecutionPinCommand(
 		plan.executionPinDelta.resident -= activeResident
 	}
 	return plan, nil
+}
+
+// executionPinRequestSealed reports whether the request a pin binding names
+// has a Sealed head on this ledger-home group whose request and pin digests
+// are the binding's.
+func (m *Machine) executionPinRequestSealed(
+	snapshot pointSnapshot,
+	command replication.CommandView,
+	binding executionpin.Binding,
+) (bool, error) {
+	if binding.LedgerHomeGroup != executionpin.ID(command.GroupID) || !m.options.RequestLedgerRange.enabled() {
+		return false, nil
+	}
+	key, keyDigest, err := replication.ExecutionPinRequestKey(binding)
+	if err != nil {
+		return false, nil
+	}
+	home, err := requestledger.Home(key)
+	if err != nil || !m.options.RequestLedgerRange.contains(home) {
+		return false, nil
+	}
+	pinDigest, err := executionpin.BindingDigest(binding)
+	if err != nil {
+		return false, nil
+	}
+	raw, found, err := snapshot.appendRaw(nil, requestledger.AppendHeadKey(nil, home, keyDigest))
+	if err != nil || !found {
+		return false, err
+	}
+	head, err := requestledger.OpenHead(raw)
+	if err != nil || head.KeyDigest != keyDigest {
+		return false, errors.Join(err, ErrStateCorrupt)
+	}
+	return head.Phase == requestledger.PhaseSealed &&
+		head.RequestDigest == requestledger.Digest(binding.RequestDigest) &&
+		head.PinDigest == requestledger.Digest(pinDigest), nil
+}
+
+// executionPinBound is the number of active pins at which an Acquire of a
+// new pin is refused.
+func (m *Machine) executionPinBound() uint64 {
+	if m.options.executionPinBound != 0 {
+		return m.options.executionPinBound
+	}
+	return MaxActiveExecutionPins
 }
 
 func executionPinAuthorityDigest(command replication.CommandView) executionpin.Digest {

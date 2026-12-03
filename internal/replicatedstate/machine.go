@@ -148,6 +148,9 @@ type SessionCapacityState struct {
 	SessionSlotCount      uint64
 	SessionEpochHighWater uint64
 	AuthorityBindingCount uint64
+	// ExecutionPinRecordCount is the number of pins the group holds; a
+	// pin's record ends with the terminal entry that releases it.
+	ExecutionPinRecordCount uint64
 }
 
 type openInputs struct {
@@ -1562,7 +1565,9 @@ func scanSessionSystemSnapshot(
 			}
 			record, openErr := executionpin.OpenRecord(value)
 			want := executionPinRecordStorageKey(record.PinID)
-			if openErr != nil || !bytes.Equal(key, want[:]) ||
+			// A pin record lives only while its pin is held: the terminal
+			// entry that releases it deletes it.
+			if openErr != nil || !bytes.Equal(key, want[:]) || record.Status != executionpin.StatusActive ||
 				record.LastApplied > state.Applied || record.AcquireApplied > state.Applied ||
 				record.LeaseApplied > state.Applied || record.TerminalApplied > state.Applied ||
 				executionPinRecordCount >= state.ExecutionPinRecordCount {
@@ -2120,8 +2125,9 @@ func (m *Machine) SessionCapacityState() (SessionCapacityState, error) {
 	return SessionCapacityState{
 		Initialized: m.initialized, Applied: m.state.Applied,
 		SessionCount: m.state.SessionCount, SessionSlotCount: m.state.SessionSlotCount,
-		SessionEpochHighWater: m.state.SessionEpochHighWater,
-		AuthorityBindingCount: m.state.AuthorityBindingCount,
+		SessionEpochHighWater:   m.state.SessionEpochHighWater,
+		AuthorityBindingCount:   m.state.AuthorityBindingCount,
+		ExecutionPinRecordCount: m.state.ExecutionPinRecordCount,
 	}, nil
 }
 

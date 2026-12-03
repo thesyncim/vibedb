@@ -5,16 +5,24 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-// newMinimumProfileExecutionSessionReclaim opens a machine whose hidden
-// collection has exactly RequiredSystemCollectionLimits, the tightest profile
-// an owner may configure.
+// newMinimumProfileExecutionSessionReclaim opens a ledger-home machine whose
+// hidden collection has exactly RequiredSystemCollectionLimits, the tightest
+// profile an owner may configure.
 func newMinimumProfileExecutionSessionReclaim(t *testing.T) *executionSessionReclaim {
 	t.Helper()
 	dir := t.TempDir()
-	system := createTargetAt(t, dir, "system", durable.Options{})
+	required, ok := RequiredSystemCollectionLimits(constructionRetryWindow, true)
+	if !ok {
+		t.Fatal("invalid ledger profile")
+	}
+	system := systemTargetOf(createTargetAt(t, dir, "ledger-system", durable.Options{
+		OpaqueValues: true, MaxKeyBytes: required.MaxKeyBytes, MaxDocumentBytes: required.MaxDocumentBytes,
+		MaxBatchDocuments: required.MaxDistinctMutations, MaxBatchBytes: required.MaxBatchBytes,
+	}).Collection)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
 	if err != nil {
@@ -22,7 +30,10 @@ func newMinimumProfileExecutionSessionReclaim(t *testing.T) *executionSessionRec
 	}
 	t.Cleanup(func() { _ = log.Close() })
 	binding, bootstrap := testBinding(), testBootstrap()
-	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, machineOptionsFor(user))
+	options := machineOptionsFor(user)
+	options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
+	options.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
+	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,18 +71,18 @@ func (r *executionSessionReclaim) openAt(wall int64, client replication.ID128) u
 // historical fence, the largest reclaim there is, on a machine whose hidden
 // collection has exactly the required limits: a takeover reclaims the
 // previous holder in its own entry, and an Open reclaims lapsed sessions only
-// as many as fit, one per Open here. Nothing is refused or poisoned, and every
+// as many as fit. Nothing is refused or poisoned, and every
 // fence reference is accounted, as each reopen proves.
 func TestExecutionSessionReclaimFitsTheMinimumSystemProfile(t *testing.T) {
 	r := newMinimumProfileExecutionSessionReclaim(t)
 	machine := r.fixture.machine
 	window := machine.options.RetryWindow
-	required, _ := RequiredSystemCollectionLimits(window, false)
+	required, _ := RequiredSystemCollectionLimits(window, true)
 	if machine.system.Limits.MaxDistinctMutations != required.MaxDistinctMutations ||
 		machine.system.Limits.MaxBatchBytes != required.MaxBatchBytes {
 		t.Fatalf("system limits %+v, required %+v", machine.system.Limits, required)
 	}
-	binding := executionPinTestBinding()
+	binding := r.seal(900, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
@@ -151,18 +162,16 @@ func TestExecutionSessionReclaimFitsTheMinimumSystemProfile(t *testing.T) {
 	}
 	r.reopen()
 
-	// Past the orphans' lapse deadline each Open reclaims as many full rings
-	// as its budget holds: one here.
+	// Past the orphans' lapse deadline an Open reclaims as many full rings as
+	// its budget holds: at the ledger-home minimum profile, both orphans.
 	lapsed := int64(record.LeaseExpiry) + ExecutionSessionLapse
-	for step, client := range []replication.ID128{id128(0x50), id128(0x70)} {
-		before := machine.state.SessionCount
-		r.openAt(lapsed+int64(step), client)
-		if machine.state.SessionCount != before {
-			t.Fatalf("Open %d at the minimum profile: sessions %d -> %d, want one reclaimed",
-				step, before, machine.state.SessionCount)
-		}
-		r.reopen()
+	before := machine.state.SessionCount
+	r.openAt(lapsed, id128(0x50))
+	if machine.state.SessionCount != before+1-uint64(len(orphans)) {
+		t.Fatalf("Open at the minimum profile: sessions %d -> %d, want %d reclaimed",
+			before, machine.state.SessionCount, len(orphans))
 	}
+	r.reopen()
 	for _, orphan := range orphans {
 		if _, found := r.session(orphan); found {
 			t.Fatalf("lapsed session %x was not reclaimed", orphan)

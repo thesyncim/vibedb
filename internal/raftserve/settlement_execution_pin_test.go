@@ -256,7 +256,12 @@ func TestRegistrySettlesExecutionPinAndExactRetry(t *testing.T) {
 	}
 }
 
-func TestServingRuntimeSettlesExecutionPinWithoutPoisoning(t *testing.T) {
+// A pin is acquired only for a request Sealed on its ledger-home group. This
+// group holds no request ledger, so the Acquire is refused before Raft, on
+// every attempt, and the runtime stays healthy. Applied pin proofs settle
+// through validateExecutionPinSettlement, exercised above and by the RF3
+// durable-write tests.
+func TestServingRuntimeRefusesUnsealedExecutionPinWithoutPoisoning(t *testing.T) {
 	runtime, base := newServingRuntime(t, 91)
 	registry := testRegistry(t, 4, 8, 8)
 	host, err := registry.NewHost(testServingHostLimits())
@@ -292,34 +297,16 @@ func TestServingRuntimeSettlesExecutionPinWithoutPoisoning(t *testing.T) {
 	}
 	pin := settlementPinAcquire(t)
 	data := settlementPinCommand(t, servingCommand(base, opened.ClientEpoch, 2), pin)
-	var original []byte
 	for attempt := 0; attempt < 2; attempt++ {
 		waiter, err = registry.Enqueue(host, runtime.Identity().Group, data)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if outcome := driveServingWaiter(t, host, waiter); outcome.Code != OutcomeCompletion {
-			t.Fatal(outcome)
-		}
-		raw, _, err = waiter.TakeCompletionInto(raw[:0])
-		if err != nil {
-			t.Fatal(err)
-		}
-		identity, err := openCommandIdentity(runtime.Identity().Group, data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		completion, err := replication.OpenCompletion(raw)
-		if err != nil || validateExecutionPinSettlement(identity, completion) != nil {
-			t.Fatal("invalid durable pin completion", err)
-		}
-		if attempt == 0 {
-			original = bytes.Clone(raw)
-		} else if !bytes.Equal(original, raw) {
-			t.Fatal("durable retry changed acquisition proof")
+		if outcome := driveServingWaiter(t, host, waiter); outcome.Code != OutcomeAdmissionBound {
+			t.Fatal("unsealed pin acquire", outcome)
 		}
 		if err := runtime.Failure(); err != nil {
-			t.Fatal("settlement poisoned runtime", err)
+			t.Fatal("refusal poisoned runtime", err)
 		}
 	}
 }

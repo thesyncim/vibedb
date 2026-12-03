@@ -9,10 +9,47 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 )
+
+// injectActivePin writes, at meta, the active pin record and active row that
+// acquire's apply leaves, with their counters: a fixture for a cut whose
+// request rows are seeded directly.
+func injectActivePin(t *testing.T, machine *Machine, meta raftmodel.ApplyMeta, acquire executionpin.Command) executionpin.Record {
+	t.Helper()
+	raw, err := executionpin.AppendCommand(nil, acquire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transition := executionpin.Apply(executionpin.Record{}, false, acquire, meta.Index,
+		hlc.Timestamp{Logical: 1}, executionpin.Digest(sha256.Sum256([]byte("injected pin authority"))),
+		executionpin.Digest(sha256.Sum256(raw)))
+	if transition.Reason != executionpin.ReasonApplied || transition.Record.Status != executionpin.StatusActive {
+		t.Fatalf("injected acquire %+v", transition)
+	}
+	encoded, err := executionpin.AppendRecord(nil, transition.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordKey, activeKey := executionPinRecordStorageKey(acquire.PinID), executionPinActiveStorageKey(transition.Record)
+	activeValue := sha256.Sum256(encoded)
+	rows := []transactionRowMutation{
+		newTransactionPut(recordKey[:], encoded), newTransactionPut(activeKey[:], activeValue[:]),
+	}
+	sort.Slice(rows, func(i, j int) bool { return bytes.Compare(rows[i].key, rows[j].key) < 0 })
+	next := machine.nextState(meta, RecordNormal, normalEntryDigest(meta, []byte("active-pin fixture")))
+	next.ExecutionPinRecordCount++
+	next.ActiveExecutionPinCount++
+	next.ExecutionPinResidentBytes += uint64(len(recordKey) + len(encoded) + len(activeKey) + len(activeValue))
+	if err = machine.persistTransitionRows(next, nil, commandPlan{dataChainDigest: next.DataChainDigest}, rows); err != nil {
+		t.Fatal(err)
+	}
+	return transition.Record
+}
 
 // Seed the fixture at a fully authenticated prepared cut; the tested atomic
 // release and takeover both execute through the real Machine.ApplyNormal and
@@ -28,13 +65,10 @@ func seedPreparedPinLedger(t *testing.T, f machineFixture) (requestledger.HeadRe
 	acquire := executionpin.Command{Operation: executionpin.OperationAcquire, Binding: binding, PinID: pinID,
 		AuthorityNode: executionpin.ID(id128(0xd0)), AuthorityGeneration: 7,
 		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseExpiry: 1}
-	if _, err := f.machine.ApplyNormal(normalMeta(3), executionPinCommand(f.binding, id128(0xd0), 2, 2, acquire)); err != nil {
-		t.Fatal(err)
-	}
-	pin, found, err := f.machine.LookupExecutionPin(pinID)
-	if err != nil || !found {
-		t.Fatal("acquire", err)
-	}
+	// The cut is seeded row by row: the pin as its acquisition at index 3
+	// leaves it, then the prepared request's ledger rows at index 4.
+	pin := injectActivePin(t, f.machine, normalMeta(3), acquire)
+	var err error
 	home, _ := requestledger.Home(head.Key)
 	headRaw, _ := requestledger.AppendHead(nil, head)
 	contRaw, _ := requestledger.AppendContinuation(nil, continuation)
@@ -113,7 +147,7 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			// contenders apply at stamps past it, so the takeover is admitted
 			// and only the order decides which one wins.
 			recover.NextController, recover.NextControllerEpoch, recover.NextLeaseExpiry = executionpin.ID(id128(0xe1)), 2, 100
-			recoverBytes := executionPinCommand(f.binding, id128(0xd0), 2, 3, recover)
+			recoverBytes := executionPinCommand(f.binding, id128(0xd0), 2, 2, recover)
 			first, second := atomicReleaseBytes, recoverBytes
 			if recoverFirst {
 				first, second = recoverBytes, atomicReleaseBytes
@@ -134,8 +168,8 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 				}
 			}
 			got, found, err := f.machine.LookupExecutionPin(pin.PinID)
-			if err != nil || !found {
-				t.Fatal(err)
+			if err != nil || found != recoverFirst {
+				t.Fatal("pin after both contenders: found", found, err)
 			}
 			intentKey := requestledger.AppendSchemaPinReleaseKey(nil, home, head.KeyDigest)
 			receiptBytes, intentFound, err := f.system.Collection.AppendRaw(nil, intentKey)
@@ -151,15 +185,15 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 				}
 				return
 			}
-			if !intentFound || got.Status != executionpin.StatusReleased || got.ControllerEpoch != 1 || got.PrepareTerminalDigest != release.PrepareTerminalDigest {
+			if !intentFound {
 				t.Fatal("atomic release did not fence takeover")
 			}
 			receipt, err := requestledger.OpenSchemaPinRelease(receiptBytes)
 			if err != nil || receipt.Phase != requestledger.SchemaPinReleased || !requestLedgerSchemaReleaseEvidenceAvailable(receipt) {
 				t.Fatal("atomic release lost its authenticated certificate", err)
 			}
-			if f.machine.state.ExecutionPinRecordCount != before.ExecutionPinRecordCount || f.machine.state.ActiveExecutionPinCount != 0 || f.machine.state.ExecutionPinResidentBytes != before.ExecutionPinResidentBytes-executionPinActiveStorageKeyBytes-executionPinActiveValueBytes {
-				t.Fatal("atomic release did not retire active-pin accounting")
+			if f.machine.state.ExecutionPinRecordCount != 0 || f.machine.state.ActiveExecutionPinCount != 0 || f.machine.state.ExecutionPinResidentBytes != 0 {
+				t.Fatal("atomic release did not delete the pin record and its accounting")
 			}
 			// Close the actual system collection and reopen its journal/image.
 			if err = f.system.Collection.Close(); err != nil {
@@ -188,8 +222,8 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			if _, err = reopened.ApplyNormal(normalMeta(8), atomicReleaseBytes); err != nil {
 				t.Fatal(err)
 			}
-			final, found, err := reopened.LookupExecutionPin(pin.PinID)
-			if err != nil || !found || final != got || reopened.state.ActiveExecutionPinCount != 0 || reopened.state.RequestLedgerResidentBytes != beforeRetry.RequestLedgerResidentBytes || reopened.state.RequestLedgerRows != beforeRetry.RequestLedgerRows {
+			_, found, err = reopened.LookupExecutionPin(pin.PinID)
+			if err != nil || found || reopened.state.ExecutionPinRecordCount != 0 || reopened.state.RequestLedgerResidentBytes != beforeRetry.RequestLedgerResidentBytes || reopened.state.RequestLedgerRows != beforeRetry.RequestLedgerRows {
 				t.Fatal("lost-reply replay after restart changed release or budgets", err)
 			}
 		})

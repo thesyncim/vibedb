@@ -193,6 +193,28 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   and its terminal cleanup, refused the same way, deletes only the journal.
   Reopen and snapshot
   install check every lapse row against its session header.
+- **Pin-record lifetime is the request's:** a pin record exists from its
+  request's acquisition to the terminal entry that releases the pin. That
+  entry keeps the release proof in the schema-pin release row (Complete's
+  terminal and the ACK bind it) and deletes the pin record and its active
+  row; nothing reads a released pin afterwards. A pin is acquired only for
+  a request that is Sealed on the ledger-home group: an Acquire through a
+  pin session of a pin that has no record applies only when the group holds
+  a Sealed head whose request and pin digests are the binding's, and a
+  Create-and-Acquire creates its head in the same entry. A request never
+  returns to Sealed after its terminal, and after ACK collection its issuer
+  high-water refuses its Create, so a late or replayed Acquire of a deleted
+  pin, or one that reuses a request key with another binding, is refused
+  and writes nothing; a Renew or Recover finds no record and is refused. A
+  pin session never releases or expires a pin: those commands are refused.
+  The fault-free write is unchanged in proposals and round trips; the
+  terminal entry deletes two rows it previously rewrote and deleted. The
+  shard refuses such an Acquire at admission (or apply refuses it as a
+  conflict when the terminal entry lands first); a gateway whose Acquire is
+  refused either way and that still reads no pin returns a conflict after
+  that one proposal, and the request is read again (finding it terminal).
+  The group holds at most 1,048,576 pins at once (a bound on requests in
+  flight); an Acquire over it is refused until requests finish.
 - **Route-session cleanup once per drive:** a wave ends by retiring and
   releasing its route session, and its released route-pin row stays the
   cleanup witness until the next wave replaces it. The next wave of the same

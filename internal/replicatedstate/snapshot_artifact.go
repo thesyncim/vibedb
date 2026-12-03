@@ -1904,7 +1904,7 @@ func consumeSnapshotArtifactRows(
 			case len(key) == executionPinRecordStorageKeyBytes && key[0] == executionPinRecordPrefix:
 				record, err := executionpin.OpenRecord(value)
 				want := executionPinRecordStorageKey(record.PinID)
-				if err != nil || !bytes.Equal(key, want[:]) {
+				if err != nil || !bytes.Equal(key, want[:]) || record.Status != executionpin.StatusActive {
 					return false, errors.Join(err,
 						fmt.Errorf("%w: execution-pin record", ErrSnapshotArtifact))
 				}
