@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -107,6 +108,9 @@ func bindMoveTestPlan(plan *Plan) *Plan {
 		},
 		Applied: 8, LastTerm: 2, ConfState: plan.learnerConf,
 		ReplicaSetVersion: 6, SnapshotBaseDigest: next.baseDigest,
+		// A certified base is a complete, encodable replicated state.
+		LastKind: replicatedstate.RecordNormal, DataChainDigest: [32]byte{0x92},
+		ApplyContractDigest: [32]byte{0x93}, CommitClock: hlc.Timestamp{WallTime: 1},
 	}
 	return &next
 }

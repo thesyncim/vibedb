@@ -79,7 +79,7 @@ func (executor *Executor) executeCatalogSet(ctx context.Context, operation rebal
 		if err != nil {
 			return true, err
 		}
-		sibling, err := rebalance.OpenReplicaMoveIntent(record.Intent, cut.Catalog, cut.Publication, cut.SnapshotBase)
+		sibling, err := rebalance.OpenReplicaMoveRecord(record, cut.Catalog, cut.Publication, cut.SnapshotBase)
 		if err != nil {
 			return true, err
 		}

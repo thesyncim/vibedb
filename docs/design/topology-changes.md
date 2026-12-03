@@ -40,7 +40,13 @@ controller memory. For commands, see [scaling](../operations/scaling.md),
   retries a dispatched ownership or retirement step under the step it was
   dispatched with until it settles: a passive wait it derives meanwhile (the
   target briefly behind the leader's publication on a busy group) does not
-  replace that step.
+  replace that step. A replica serves the move's snapshot-base certificate
+  only while it is that replica's current WAL base, and a node checkpoint can
+  replace it while the move is still running. The first journal write after
+  the controller binds the base therefore also records the base digest and
+  the learner state it certifies in the move's catalog operation record,
+  write-once, and recovery binds the move from that record from then on.
+  Before that write, recovery still needs a replica to serve the certificate.
 
 ## Online scale-out, scale-in, and frontend drain
 
