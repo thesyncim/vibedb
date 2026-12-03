@@ -750,6 +750,7 @@ func (m *Machine) nextBatchState(
 		SessionSlotCount:           current.SessionSlotCount,
 		SessionEpochHighWater:      current.SessionEpochHighWater,
 		AuthorityBindingCount:      current.AuthorityBindingCount,
+		ExecutionSessionLapseCount: current.ExecutionSessionLapseCount,
 		TransactionControlCount:    current.TransactionControlCount,
 		ActiveTransactionCount:     current.ActiveTransactionCount,
 		TransactionPayloadRows:     current.TransactionPayloadRows,

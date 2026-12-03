@@ -16,6 +16,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftstore"
@@ -1679,6 +1680,20 @@ func (a *ReplicatedApply) Applied() uint64 {
 	return a.machine.Applied()
 }
 
+// SessionCapacityState returns the replicated session counters of the
+// published state; see replicatedstate.Machine.SessionCapacityState.
+func (a *ReplicatedApply) SessionCapacityState() (replicatedstate.SessionCapacityState, error) {
+	if a == nil || a.database == nil {
+		return replicatedstate.SessionCapacityState{}, replicatedstate.ErrApplyPoisoned
+	}
+	a.database.mu.RLock()
+	defer a.database.mu.RUnlock()
+	if err := a.checkLocked(); err != nil {
+		return replicatedstate.SessionCapacityState{}, err
+	}
+	return a.machine.SessionCapacityState()
+}
+
 // BeginRangeSplitCapture installs or recovers the exact source transition log
 // in the capture target reserved at first apply activation. The database
 // lock orders this cold control operation before subsequent committed apply.
@@ -2319,6 +2334,12 @@ func (a *ReplicatedApply) InstallSnapshot(
 // AdmitCommand delegates the bounded, non-reserving pre-proposal check. A nil
 // result does not grant serving or reserve session capacity.
 func (a *ReplicatedApply) AdmitCommand(data []byte) error {
+	return a.AdmitCommandAt(data, hlc.Timestamp{})
+}
+
+// AdmitCommandAt is AdmitCommand with the proposing leader's estimate of the
+// commit clock its entry will apply at (replicatedstate.Machine.AdmitCommandAt).
+func (a *ReplicatedApply) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 	if a == nil || a.database == nil {
 		return ErrReplicatedApplyClosed
 	}
@@ -2330,7 +2351,7 @@ func (a *ReplicatedApply) AdmitCommand(data []byte) error {
 	if err := a.checkActivationBaseLocked(); err != nil {
 		return err
 	}
-	err := a.machine.AdmitCommand(data)
+	err := a.machine.AdmitCommandAt(data, leaderClock)
 	if err == nil {
 		return nil
 	}

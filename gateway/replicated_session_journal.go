@@ -159,6 +159,25 @@ func (journal *NativeSessionJournal) destroyReleased() error {
 	if journal.state.phase != nativeSessionReleased || journal.state.pending {
 		return ErrNativeSessionJournal
 	}
+	return journal.destroyLocked()
+}
+
+// destroyReclaimed removes the journal of a session the replicated state
+// machine reclaimed: the shard refused its next command with ErrRetryRetired,
+// so no command of its epoch can apply again and nothing is pending.
+func (journal *NativeSessionJournal) destroyReclaimed() error {
+	if journal == nil {
+		return ErrNativeSessionJournal
+	}
+	journal.mu.Lock()
+	defer journal.mu.Unlock()
+	if journal.state.pending {
+		return ErrNativeSessionJournal
+	}
+	return journal.destroyLocked()
+}
+
+func (journal *NativeSessionJournal) destroyLocked() error {
 	var joined error
 	for slot := 0; slot < 2; slot++ {
 		if err := os.Remove(journal.slotPath(slot)); err != nil && !errors.Is(err, os.ErrNotExist) {

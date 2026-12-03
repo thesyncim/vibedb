@@ -10,7 +10,7 @@ import (
 // and the 32-byte PinID.
 const (
 	recordBindingEnd = 48 + bindingBytes
-	RecordBytes      = recordBindingEnd + 320
+	RecordBytes      = recordBindingEnd + 352
 )
 
 var (
@@ -56,6 +56,15 @@ type Record struct {
 
 	LastCommandDigest Digest
 	LastApplied       uint64
+
+	// HolderSession and HolderEpoch name the execution session whose
+	// command installed the current lease of an active pin: the session's
+	// replicated digest and its epoch. Both are zero when the lease came
+	// from a sessionless ledger-borne Acquire and on every terminal record.
+	// The ledger-home group reclaims the named session in the entry that
+	// moves the lease to another session or releases the pin.
+	HolderSession Digest
+	HolderEpoch   uint64
 }
 
 func (record Record) Valid() bool {
@@ -65,7 +74,9 @@ func (record Record) Valid() bool {
 		record.Status < StatusActive || record.Status > StatusExpired ||
 		record.LastOperation < OperationAcquire || record.LastOperation > OperationExpire ||
 		record.Controller == (ID{}) || record.ControllerEpoch == 0 || record.LeaseExpiry == 0 ||
-		record.LastCommandDigest == (Digest{}) || record.LastApplied == 0 {
+		record.LastCommandDigest == (Digest{}) || record.LastApplied == 0 ||
+		(record.HolderSession == (Digest{})) != (record.HolderEpoch == 0) ||
+		record.Status != StatusActive && record.HolderEpoch != 0 {
 		return false
 	}
 	acquired := record.AcquireApplied != 0
@@ -133,16 +144,18 @@ func AppendRecord(dst []byte, record Record) ([]byte, error) {
 	binary.LittleEndian.PutUint64(tail[144:152], record.LeaseApplied)
 	binary.LittleEndian.PutUint64(tail[152:160], record.TerminalApplied)
 	copy(tail[160:192], record.PrepareTerminalDigest[:])
+	binary.LittleEndian.PutUint64(tail[192:200], record.HolderEpoch)
 	copy(tail[200:232], record.LastCommandDigest[:])
 	binary.LittleEndian.PutUint64(tail[232:240], record.LastApplied)
 	copy(tail[240:272], record.TerminalAuthorityDigest[:])
+	copy(tail[272:304], record.HolderSession[:])
 	sealSHA(frame, recordChecksumDomain)
 	return dst, nil
 }
 
 func OpenRecord(raw []byte) (Record, error) {
 	if len(raw) != RecordBytes || !bytes.Equal(raw[0:8], recordMagic[:]) ||
-		!allZero(raw[10:16]) || !allZero(raw[recordBindingEnd+272:recordBindingEnd+288]) ||
+		!allZero(raw[10:16]) || !allZero(raw[recordBindingEnd+304:recordBindingEnd+320]) ||
 		!verifySHA(raw, recordChecksumDomain) {
 		return Record{}, ErrCorrupt
 	}
@@ -166,12 +179,11 @@ func OpenRecord(raw []byte) (Record, error) {
 	record.LeaseApplied = binary.LittleEndian.Uint64(tail[144:152])
 	record.TerminalApplied = binary.LittleEndian.Uint64(tail[152:160])
 	copy(record.PrepareTerminalDigest[:], tail[160:192])
-	if !allZero(tail[192:200]) {
-		return Record{}, ErrCorrupt
-	}
+	record.HolderEpoch = binary.LittleEndian.Uint64(tail[192:200])
 	copy(record.LastCommandDigest[:], tail[200:232])
 	record.LastApplied = binary.LittleEndian.Uint64(tail[232:240])
 	copy(record.TerminalAuthorityDigest[:], tail[240:272])
+	copy(record.HolderSession[:], tail[272:304])
 	if !record.Valid() {
 		return Record{}, ErrCorrupt
 	}

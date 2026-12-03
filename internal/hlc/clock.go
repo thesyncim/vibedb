@@ -96,6 +96,17 @@ func (c *Clock) Peek() Timestamp {
 	}
 }
 
+// PeekNow returns the later of Peek and the physical clock reading, without
+// advancing the clock: a lower bound on the next timestamp Now, Update or
+// Absorb returns.
+func (c *Clock) PeekNow() Timestamp {
+	peeked := c.Peek()
+	if physical := (Timestamp{WallTime: c.physicalNow()}); peeked.Less(physical) {
+		return physical
+	}
+	return peeked
+}
+
 // Now advances the local clock and returns a strictly monotonically increasing Timestamp.
 // Even if the underlying physical clock jumps backwards or stalls, every call to Now
 // produces a Timestamp strictly greater than all previous timestamps from this Clock.

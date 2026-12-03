@@ -378,6 +378,23 @@ func (n *Node) stampNext() (hlc.Timestamp, EntryStamp) {
 	return stamp, EncodeEntryStamp(stamp, n.stamps.clock, n.stamps.valid)
 }
 
+// StampEstimate returns a lower bound on the stamp this Node's next append
+// receives, without advancing its clock: the later of the clock's reading and
+// the successor of the commit clock it would absorb. A leader's admission may
+// use it to predict the commit clock its entry applies at; apply never reads
+// it.
+func (n *Node) StampEstimate() hlc.Timestamp {
+	floor := n.published.CommitClock
+	if n.stamps.valid && floor.Less(n.stamps.clock) {
+		floor = n.stamps.clock
+	}
+	estimate := n.clock.PeekNow()
+	if next := floor.Next(); estimate.Less(next) {
+		estimate = next
+	}
+	return estimate
+}
+
 // AbsorbStampFloor raises the entry clock to floor, so the next stamp
 // exceeds it. A leader calls it before proposing a transaction commit that
 // publishes at floor: the commit entry's stamp is then at least floor, apply

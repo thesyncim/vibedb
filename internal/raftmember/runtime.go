@@ -1146,7 +1146,7 @@ func (runtime *Runtime) Propose(data []byte) error {
 	} else if err := runtime.requireEmptyInputWindow(); err != nil {
 		return err
 	}
-	if err := runtime.apply.AdmitCommand(data); err != nil {
+	if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
 		if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
 			errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
 			return runtime.fail(err)
@@ -1223,7 +1223,7 @@ func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 			return raftmodel.ErrAdmissionBound
 		}
 		total += dataBytes
-		if err := runtime.apply.AdmitCommand(data); err != nil {
+		if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
 			if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
 				errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
 				return runtime.fail(err)
