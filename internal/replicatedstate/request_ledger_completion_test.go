@@ -59,7 +59,8 @@ func TestRequestLedgerCompletionAcceptsEveryCanonicalOperation(t *testing.T) {
 			PlanRoot: requestledger.Digest{3}, RangeIdentity: requestledger.Digest{4},
 			StateDigest: requestledger.Digest{5},
 		}
-		if operation == requestledger.OperationCreate {
+		if operation == requestledger.OperationCreate ||
+			operation == requestledger.OperationCreateAcquireExecutionPin {
 			result.PlanningLeaseExpiryIndex = 100
 		}
 		encoded, err := AppendRequestLedgerCompletionResult(nil, result)

@@ -3,6 +3,8 @@ package replicatedstate
 import (
 	"errors"
 
+	"github.com/thesyncim/vibedb/internal/hlc"
+
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -15,8 +17,10 @@ func (m *Machine) lookupRequestLedgerCompletionAtSnapshot(
 	if workspace == nil || workspace.snapshot.live == nil {
 		return CompletionLookup{}, ErrCompletionWorkspaceBusy
 	}
+	// A lookup has no applying entry and so no commit clock. Every fused
+	// command's replay witness is decided before its pin needs one.
 	plan, err := m.planRequestLedgerCommand(
-		command, m.state.Applied+1, m.state, workspace.snapshot,
+		command, m.state.Applied+1, hlc.Timestamp{}, m.state, workspace.snapshot,
 	)
 	if err != nil {
 		if errors.Is(err, ErrAdmissionBound) {

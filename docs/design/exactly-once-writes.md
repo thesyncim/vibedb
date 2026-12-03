@@ -54,8 +54,7 @@ stateDiagram-v2
     Planning --> Sealed: immutable recipe pages (≤1 GiB)
     Planning --> Expired: planning lease passed (applied index)
     Expired --> Acked: retired as not executed
-    Sealed --> Prepared: result + ACK capability durable
-    Prepared --> Terminal: execution pin released w/ cert
+    Sealed --> Terminal: result, ACK capability and pin release w/ cert, one entry
     Terminal --> Acked: caller proves ACK capability
     Acked --> [*]: bounded GC (256 rows/step)
 ```
@@ -73,13 +72,18 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Execution pins:** A lease is a controller epoch and an expiry on the
   ledger-home group's replicated commit clock
   ([commit clock](reads-and-time.md#entry-timestamps-and-the-commit-clock)).
-  Unrelated writes never end it. The holder asks for a 20 s term and renews
-  it, keeping its epoch, once half the term or less remains: a per-gateway
-  renewal driver (one scheduler and sixteen workers, running only while some
-  pin is held, one entry per request in flight) renews each lease on the
-  request's own schedule, whichever wave is in flight, and a wave fence that
-  finds the lease due renews it too. A request that finishes within 10 s
-  proposes no renewal. The request stops its renewals at its terminal stage,
+  Unrelated writes never end it. The pin a request acquires at Begin, inside
+  its Create or through its pin session, has a 5 s initial term, so a request
+  abandoned right after Begin is taken over 5 s later on the commit clock.
+  The holder renews that initial lease, keeping its epoch, once 2.5 s or less
+  remains, and the renewal asks for the full 20 s term; a renewed or
+  recovered lease asks for 20 s and is renewed once 10 s or less remains,
+  which leaves a renewal under load time to land. A per-gateway renewal
+  driver (one scheduler and sixteen workers, running only while some pin is
+  held, one entry per request in flight) renews each lease on the request's
+  own schedule, whichever wave is in flight, and a wave fence that finds the
+  lease due renews it too. A request that finishes within 2.5 s proposes no
+  renewal; a longer one renews once at 2.5 s and then every 10 s. The request stops its renewals at its terminal stage,
   waiting out a renewal in flight so its Release matches the current lease,
   and on return or cancellation; a renewal that finds the lease lapsed or
   taken over stops, and the request's next acquisition recovers it. An
@@ -104,12 +108,13 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   PinID). No gateway component consumes the scan yet; the recovery driver
   point-reads the pin of each request it considers.
 - **Open-request index:** Active pins do not find every unfinished request:
-  Create precedes pin acquisition, and a Planning or Expired head has no pin.
+  Create can precede pin acquisition, and a Planning or Expired head has no pin.
   The ledger group therefore indexes every head that is not yet Terminal
-  (Planning, Expired, Sealed, Prepared), since each still holds ledger
+  (Planning, Expired, Sealed), since each still holds ledger
   reservation; an Expired head keeps its wave, terminal and payload
   reservation until it is retired. Create inserts the row; Complete, the
-  only transition into Terminal, and RetireExpiredPlanning delete it, each in
+  only transition into Terminal (alone or as the last step of
+  PrepareReleaseComplete), and RetireExpiredPlanning delete it, each in
   the same apply batch as the head. Each row is 123 resident bytes charged to the ledger's ordinary
   capacity; reopen and snapshot admission prove the rows equal the open
   heads. A leader-only, ReadIndex-fenced scan under the
@@ -128,6 +133,41 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   step that does not apply leaves nothing. An exact replay after a lost
   reply returns the applied result, and a stale or different command is a
   conflict that writes nothing.
+- **Ledger-home steps in the ledger's own entries:** the execution pin lives
+  in the ledger-home group, so a request whose plan is inline (Sealed at
+  Create) acquires its pin in its Create entry
+  (CreateAcquireExecutionPin), and every request prepares its result,
+  releases its pin and publishes its terminal in one entry
+  (PrepareReleaseComplete). Ledger commands need no session: each is a
+  revision CAS with its own replay witness. A request whose pin was acquired
+  this way therefore has no pin session; while it holds a live lease that is
+  not due, its gateway reads the pin and uses that lease, and only a renewal
+  or a takeover opens the session, which the terminal then retires. The
+  Create-and-Acquire's ledger records equal those of Create followed by the
+  pin Acquire; its pin record differs from the session Acquire's only in
+  naming one ledger entry (its applied index, and an authority digest and
+  last command digest over the pin command instead of the session
+  envelope). An Acquire apply refuses, such as an expiry the commit clock
+  does not admit, writes nothing and returns no head, and the gateway then
+  proposes Create alone and acquires through the session. A retry of the
+  same request (a lost reply, or any later Begin) carries a newer expiry and
+  finds the head it would create: apply answers it as Create's exact
+  duplicate and writes nothing, so the retry costs one entry, and the gateway
+  finds the pin the first acquisition left. The terminal command applies PrepareTerminal,
+  ReleaseSchemaPin and Complete as P1's fused steps do, with Complete's
+  terminal record derived at apply from the release proof the same entry
+  installs; it leaves the same records, pin record included, as the three
+  commands when it applies at the release's index. No gateway proposes the
+  three separately, so a head never rests in Prepared and there is no
+  partial terminal to resume: the terminal is prepared, released and
+  published by that one entry or not at all.
+- **Route-session cleanup once per drive:** a wave ends by retiring and
+  releasing its route session, and its released route-pin row stays the
+  cleanup witness until the next wave replaces it. The next wave of the same
+  drive carries the digest of the record it cleaned and skips the cleanup for
+  exactly that record; a drive without it (a replay, or another gateway that
+  took over after the release proof) retires and releases the session
+  before replacing the row.
 - **Replies that name the next head:** every ledger completion already
   carries a state digest of the record its operation wrote. After a route
   release or a payload-cleanup chunk the gateway derives the next head with
@@ -212,7 +252,7 @@ takeover predicate; the Recover's apply decides on the replicated clock). The
 observation map is bounded by the page and is not authority; losing it
 delays one pass.
 
-- **Sealed or Prepared:** `DurableRequestService.Replay`, the recovery a
+- **Sealed:** `DurableRequestService.Replay`, the recovery a
   client retry runs. Every step is a revision CAS that resumes, so the driver
   racing a live client or another driver converges on the one terminal the
   sealed program dictates. The driver never acknowledges a request. The pin
@@ -301,8 +341,8 @@ reclaimed, by a background or a capacity-demanded pass, until about a
 million other commands have applied there; and a live, slow upload of a large
 plan on a very busy ledger group can be expired before it seals (safe:
 nothing was executed, and its client gets `ErrDurableRequestExpired`).
-A capacity refusal therefore frees capacity only through abandoned Sealed or
-Prepared requests and Planning requests whose lease has already passed.
+A capacity refusal therefore frees capacity only through abandoned Sealed
+requests and Planning requests whose lease has already passed.
 Metrics are listed under
 [observability](../operations/observability.md#transaction-recovery).
 

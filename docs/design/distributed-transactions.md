@@ -116,7 +116,7 @@ lane).
   and whose active pin's lease has expired (the predicate execution-pin
   takeover uses: the ledger-home group's replicated commit clock, or on a
   quiet group the gateway's clock hint, has reached the expiry; apply decides
-  on the replicated clock). A Sealed or Prepared request
+  on the replicated clock). A Sealed request
   is replayed exactly as a client retry replays it, reaching the commit or
   abort its sealed program dictates; a Planning request whose planning lease
   expired by applied index (2^20 applies in production, not renewed by page

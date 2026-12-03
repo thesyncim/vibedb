@@ -530,9 +530,72 @@ func (service *DurableRequestService) create(
 	if err != nil {
 		return requestledger.HeadRecord{}, 0, false, errors.Join(err, ErrDurableRequestConflict)
 	}
-	result, applyErr := service.ledger.ApplyCAS(ctx, home, key.RequestKey, DurableRequestLifecycleCAS{
-		Operation: requestledger.OperationCreate, Revision: 1, Head: want,
+	cas := DurableRequestLifecycleCAS{Operation: requestledger.OperationCreate, Revision: 1, Head: want}
+	if pin := service.ledgerAcquireCommand(home, key, measurement, want); pin != nil {
+		// A plan sealed at Create acquires its execution pin in the same
+		// entry. An Acquire apply refuses leaves no head: the two steps are
+		// then proposed separately, as for a paged plan.
+		fused := cas
+		fused.Operation, fused.ExecutionPin = requestledger.OperationCreateAcquireExecutionPin, pin
+		result, applyErr := service.ledger.ApplyCAS(ctx, home, key.RequestKey, fused)
+		if durableRequestFusedCreateSettles(result, applyErr) {
+			return service.settleCreate(ctx, home, key, want, result, applyErr)
+		}
+	}
+	result, applyErr := service.ledger.ApplyCAS(ctx, home, key.RequestKey, cas)
+	return service.settleCreate(ctx, home, key, want, result, applyErr)
+}
+
+// durableRequestFusedCreateSettles reports whether a fused Create-and-Acquire
+// settlement is the Create's own: applied, refused for the ledger budget, or
+// of unknown outcome, which the head read settles. Any other definite result
+// wrote nothing (the Acquire was refused, or this exact command is not the
+// durable one), so the gateway proposes Create alone.
+func durableRequestFusedCreateSettles(result DurableRequestLifecycleCASResult, err error) bool {
+	return err != nil || result.Ledger.ResultCode == replicatedstate.ResultApplied ||
+		result.Ledger.ResultCode == replicatedstate.ResultRequestLedgerCapacity
+}
+
+// ledgerAcquireCommand returns the pin Acquire a Create of want carries, or
+// nil when the pin authority cannot build one or the plan is not sealed at
+// Create.
+func (service *DurableRequestService) ledgerAcquireCommand(
+	home DurableRequestLedgerHome,
+	key DurableRequestLedgerKey,
+	measurement durableRequestPlanMeasurement,
+	want requestledger.HeadRecord,
+) []byte {
+	acquirer, ok := service.pins.(interface {
+		ledgerAcquireCommand(DurableRequestTypedExecutionContext) ([]byte, error)
 	})
+	if !ok || want.Phase != requestledger.PhaseSealed || len(measurement.Inline) == 0 {
+		return nil
+	}
+	contract := measurement.contract
+	command, err := acquirer.ledgerAcquireCommand(DurableRequestTypedExecutionContext{
+		Home: home, Key: key,
+		Recipe: DurableRequestRecipe{
+			CatalogGeneration: contract.CatalogGeneration, Contract: contract,
+			KeyDigest: contract.KeyDigest, RequestDigest: contract.RequestDigest,
+			TargetCount: contract.TargetCount,
+		},
+	})
+	if err != nil {
+		return nil
+	}
+	return command
+}
+
+// settleCreate turns one Create proposal's settlement into the created head,
+// reading the head when the outcome is unknown or not this Create's.
+func (service *DurableRequestService) settleCreate(
+	ctx context.Context,
+	home DurableRequestLedgerHome,
+	key DurableRequestLedgerKey,
+	want requestledger.HeadRecord,
+	result DurableRequestLifecycleCASResult,
+	applyErr error,
+) (requestledger.HeadRecord, uint64, bool, error) {
 	minimum := uint64(1)
 	if applyErr == nil {
 		if result.Ledger.ResultCode == replicatedstate.ResultApplied {
@@ -855,7 +918,7 @@ func (service *DurableRequestService) driveOnce(
 		}
 		return durableRequestTypedOutcome(terminal)
 	}
-	if head.Phase != requestledger.PhaseSealed && head.Phase != requestledger.PhasePrepared {
+	if head.Phase != requestledger.PhaseSealed {
 		return DurableRequestOutcome{}, ErrDurableRequestUnresolved
 	}
 	descriptor := DurableRequestPlanDescriptor{
@@ -892,20 +955,6 @@ func (service *DurableRequestService) driveOnce(
 	execution, err := NewDurableRequestTypedExecutionContext(home, key, recipe)
 	if err != nil {
 		return DurableRequestOutcome{}, err
-	}
-	if head.Phase == requestledger.PhasePrepared {
-		reader, ok := service.ledger.(durableRequestTerminalCutReader)
-		if !ok {
-			return DurableRequestOutcome{}, ErrDurableRequestUnresolved
-		}
-		cut, readErr := reader.ReadTerminalCut(ctx, home, key.RequestKey)
-		if readErr != nil {
-			return DurableRequestOutcome{}, readErr
-		}
-		if err = validateDurableRequestPreparedCut(execution, cut); err != nil {
-			return DurableRequestOutcome{}, err
-		}
-		execution.terminalCut = &cut
 	}
 	route, acquire, lease, err := service.pins.AcquireOrRecover(ctx, execution)
 	if err != nil {

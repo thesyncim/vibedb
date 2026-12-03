@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
@@ -282,5 +283,113 @@ func TestRequestLedgerRF3SequenceFixtureFitsOrdinaryCapacity(t *testing.T) {
 	}
 	if _, err := requestledger.AdmitIssuerSequence(highwater, key2, head2.RequestDigest, highwater.Revision+1); err != nil {
 		t.Fatalf("contiguous second request rejected: %v", err)
+	}
+}
+
+// The reply of a fused Create-and-Acquire is lost after it committed. The same
+// gateway's retry builds the fused command again with a later lease expiry;
+// the ledger answers it as Create's exact duplicate, so the retry's Begin
+// costs one entry, and the gateway uses the pin the lost entry acquired as its
+// own live lease. It opens no pin session and takes nothing over, and the
+// request commits once.
+func TestDurableSQLRF3LostCreateAcquireReplyRetriesOnItsOwnPin(t *testing.T) {
+	cluster := newMultiGroupRF3Cluster(t, multiGroupRF3MaxGroups)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	for group := range cluster.groupCount {
+		if err := cluster.owners[0].Campaign(ctx, cluster.groups[group].key); err != nil {
+			t.Fatal(err)
+		}
+		waitRF3Leader(t, ctx, cluster.owners[:], nil, cluster.groups[group].key)
+	}
+	fixture := multiGroupRF3DurableCatalog(t, cluster)
+	gatewayA := newMultiGroupRF3DurableGatewayWithAttempts(t, cluster, fixture.Snapshot, fixture.AckKey,
+		serviceauthz.Authority{Node: [16]byte{0xa3}, Generation: 1}, 16)
+	tenant := []byte("tenant")
+	key := requestledger.RequestKey{
+		Scope: requestledger.ScopeAuthenticated, TenantDigest: requestledger.Digest(sha256.Sum256(tenant)),
+		Principal: requestledger.PrincipalID{0xc1}, Request: requestledger.RequestID{0xd3},
+		IssuerEpoch: 11, IssuerSequence: 1, IssuerLane: requestledger.IssuerLane{0xe3},
+	}
+	ctx = multiGroupRF3DurableCallerContext(t, ctx, key, cluster.route(0).Command.ActivePolicyGeneration)
+	point, err := requestledger.Home(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _, ok := gatewayA.topology.Lookup(point)
+	if !ok {
+		t.Fatal("missing ledger home")
+	}
+	highwater, err := requestledger.NewIssuerHighwater(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = gatewayA.ledger.ApplyCAS(ctx, home, key, gateway.DurableRequestLifecycleCAS{
+		Operation: requestledger.OperationOpenIssuerLane, Revision: 1, IssuerOpen: highwater,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	queries := []gateway.Query{
+		{SQL: `INSERT INTO orders_a VALUES (?)`, Class: gateway.ClassInteractive,
+			Params: []shardservice.Param{shardservice.DocumentParam(`{"id":"lost-create-a","group":0}`)}},
+		{SQL: `INSERT INTO orders_b VALUES (?)`, Class: gateway.ClassInteractive,
+			Params: []shardservice.Param{shardservice.DocumentParam(`{"id":"lost-create-b","group":1}`)}},
+	}
+	execute := func(removed map[int]bool) (gateway.DurableSQLRequestResult, error) {
+		for {
+			result, err := gatewayA.sql.Execute(ctx, key, tenant, queries)
+			if !errors.Is(err, gateway.ErrReplicatedLeader) || gatewayA.client.callerDisconnected() || ctx.Err() != nil {
+				return result, err
+			}
+			waitRequestLedgerRF3GroupsReady(t, ctx, cluster, removed)
+		}
+	}
+	waitRequestLedgerRF3GroupsReady(t, ctx, cluster, nil)
+	gatewayA.client.armLostResponse(requestledger.OperationCreateAcquireExecutionPin)
+	if _, err = execute(nil); err == nil || !gatewayA.client.callerDisconnected() {
+		gatewayA.client.logRecentSettlements(t)
+		t.Fatalf("did not lose the Create-and-Acquire reply: %v", err)
+	}
+	isolated := gatewayA.client.hiddenMember
+	removed := map[int]bool{isolated: true}
+	for group := range cluster.groupCount {
+		if err := cluster.owners[(isolated+1)%multiGroupRF3Voters].Campaign(ctx, cluster.groups[group].key); err != nil {
+			t.Fatal(err)
+		}
+		waitRF3Leader(t, ctx, cluster.owners[:], removed, cluster.groups[group].key)
+	}
+	waitRequestLedgerRF3GroupsReady(t, ctx, cluster, removed)
+	gatewayA.client.reconnectCaller()
+	gatewayA.client.countedPinOperations()
+	gatewayA.client.mu.Lock()
+	traced := len(gatewayA.client.trace)
+	gatewayA.client.mu.Unlock()
+	recovered, err := execute(removed)
+	if err != nil || recovered.Result == nil || recovered.TerminalRevision == 0 || recovered.Result.RowsAffected != 2 {
+		gatewayA.client.logRecentSettlements(t)
+		t.Fatalf("retry after the lost reply=%+v err=%v", recovered, err)
+	}
+	// The leader failover can outlast half the short initial term, so the
+	// retry may renew its own lease; it never acquires or takes a pin over.
+	if pins := gatewayA.client.countedPinOperations(); pins[executionpin.OperationAcquire] != 0 ||
+		pins[executionpin.OperationRecover] != 0 {
+		t.Fatalf("retry proposed pin-session commands %v instead of using the acquired pin", pins)
+	}
+	gatewayA.client.mu.Lock()
+	var creates []multiGroupRequestLedgerRF3Trace
+	for _, trace := range gatewayA.client.trace[traced:] {
+		if trace.operation == requestledger.OperationCreate ||
+			trace.operation == requestledger.OperationCreateAcquireExecutionPin {
+			creates = append(creates, trace)
+		}
+	}
+	gatewayA.client.mu.Unlock()
+	if len(creates) != 1 || creates[0].operation != requestledger.OperationCreateAcquireExecutionPin ||
+		creates[0].result.ResultCode != replicatedstate.ResultApplied || !creates[0].result.ExactDuplicate {
+		t.Fatalf("the retry's Begin made %d Create entries (%+v), want one exact duplicate", len(creates), creates)
+	}
+	replayed, found, err := gatewayA.sql.Replay(ctx, recovered.Key)
+	if err != nil || !found || replayed.ResultDigest != recovered.ResultDigest || replayed.AckToken != recovered.AckToken {
+		t.Fatalf("exact terminal replay=%+v found=%t err=%v", replayed, found, err)
 	}
 }
