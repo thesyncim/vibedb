@@ -257,8 +257,13 @@ func TestReplicatedCatalogAuthorityRF3QuorumReplayAndControllerRestart(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The restarted controller resumes from the journal and executes the
+	// snapshot step. This observer reports no target state, so the step is
+	// not acknowledged: its completion is recorded only together with the
+	// base the target installed.
 	movePass, err := restartedMoveController.RunPass(ctx)
-	if err != nil || movePass.Moves != 1 || movePass.Advanced != 1 ||
+	if !errors.Is(err, rebalance.ErrReplicaMoveTargetUnobserved) ||
+		movePass.Moves != 1 || movePass.Advanced != 0 ||
 		len(moveExecutor.actions) != 2 ||
 		moveExecutor.actions[1].Action.Kind != rebalance.ActionCreateSnapshotBase {
 		t.Fatalf("restarted move pass=%+v executed=%+v err=%v",
