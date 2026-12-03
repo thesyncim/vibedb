@@ -80,8 +80,8 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   until the transaction settles
   (`TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite` abandons a
   prepared two-group write through `VIBEDB_QUALIFICATION_ABANDON_DECISION`
-  and checks the ALTER completes only after the recovery driver settles
-  it). A committed table retirement keeps its drains active until
+  and checks the ALTER waits while it is prepared and completes once the
+  recovery driver has settled it). A committed table retirement keeps its drains active until
   the group is reclaimed. Splits and replica moves take no route gate: a
   split waits at its seal while the source holds exactly-once sessions
   (`sessions_held`), and both a split's seal and a move's ownership step

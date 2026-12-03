@@ -38,20 +38,18 @@ type preparedWriteDDLBlock struct {
 }
 
 // TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite runs a real online
-// ALTER TABLE ... ADD COLUMN on the development cluster while a two-group
-// durable write is prepared on the altered table's group and on a second
-// table's group, with two-table transaction blocks committing alongside. The
-// write is then abandoned before its decision
-// (VIBEDB_QUALIFICATION_ABANDON_DECISION). The ALTER does not complete while
-// the write is prepared: its online shadow copy, which runs before the schema
-// route gate is taken, is refused while the group holds a transaction intent,
-// so the gate stays undrained. It completes only after the recovery driver
-// settles the abandoned write, and every row reads consistently with the
-// schema it was written under.
+// ALTER TABLE ... ADD COLUMN of ddl_right on the development cluster while a
+// two-group durable write is prepared on ddl_left and ddl_right, and two-table
+// transaction blocks on ddl_left and ddl_other commit throughout. The write is
+// then abandoned before its decision (VIBEDB_QUALIFICATION_ABANDON_DECISION).
+// The ALTER does not complete while the write is prepared: its online shadow
+// copy, which runs before the schema route gate is taken, is refused while
+// the group holds a transaction intent, so the gate stays undrained. It
+// completes once the recovery driver has settled the abandoned write, and
+// every row reads consistently with the schema it was written under.
 //
-// The blocks stop before the write is released: a write that reaches the
-// altered group after its drain activates moves the group past the drain's
-// source cut and fails the schema build.
+// The blocks do not write ddl_right: a write that reaches the altered group
+// after its drain activates fails the ALTER's schema build.
 func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	root, err := os.MkdirTemp("/tmp", "vdb-ptd-")
 	if err != nil {
@@ -120,6 +118,12 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	expect(sql, "CREATE TABLE ddl_right (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
 	expect(sql, "INSERT INTO ddl_left (id,v) VALUES ('pre-1',1),('pre-2',2)", "INSERT 0 2")
 	expect(sql, "INSERT INTO ddl_right (id,v) VALUES ('pre-1',1),('pre-2',2)", "INSERT 0 2")
+	expect(sql, "CREATE TABLE ddl_other (id TEXT PRIMARY KEY, v INTEGER NOT NULL)", "CREATE TABLE")
+	// An unobstructed ALTER of a quiet table bounds how long the ALTER below
+	// must be seen waiting before its wait is attributed to the prepared write.
+	baselineStarted := time.Now()
+	expect(sql, "ALTER TABLE ddl_other ADD COLUMN tag TEXT", "ALTER TABLE")
+	baseline := time.Since(baselineStarted)
 
 	raw, err := os.ReadFile(filepath.Join(state, "cluster.vibejson"))
 	if err != nil {
@@ -204,8 +208,8 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 		}
 	}
 
-	// Two-table blocks run on their own connection while the write is
-	// prepared and the ALTER is waiting.
+	// Two-table blocks run on their own connection before, during and after
+	// the schema change.
 	var blocksMu sync.Mutex
 	var blocks []preparedWriteDDLBlock
 	committedBlocks := func() int {
@@ -234,7 +238,7 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 				block := preparedWriteDDLBlock{id: fmt.Sprintf("blk-%04d", ordinal)}
 				for _, statement := range []string{"BEGIN",
 					fmt.Sprintf("INSERT INTO ddl_left (id,v) VALUES ('%s',%d)", block.id, ordinal),
-					fmt.Sprintf("INSERT INTO ddl_right (id,v) VALUES ('%s',%d)", block.id, ordinal),
+					fmt.Sprintf("INSERT INTO ddl_other (id,v) VALUES ('%s',%d)", block.id, ordinal),
 					"COMMIT"} {
 					result, err := ddlWireQueryResult(blockConnection, statement, false)
 					if err != nil {
@@ -327,26 +331,26 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 		}
 	}
 
-	// While the write is prepared and the ALTER waits, two-table blocks keep
-	// committing and an autocommit write to the altered table lands under
-	// the old schema.
-	alterBlocks := committedBlocks()
-	waitFor("two-table blocks committing alongside the ALTER", time.Minute, func() bool {
-		stillPrepared()
-		return committedBlocks() >= alterBlocks+100
-	})
+	// An autocommit write to the altered table lands under the old schema.
 	expect(sql, "INSERT INTO ddl_right (id,v) VALUES ('during-1',7)", "INSERT 0 1")
-	stop()
-	// With the blocks stopped, the parked write is the one transaction left
-	// prepared on each group, and the altered group's gate was never drained.
-	for name, route := range map[string]gateway.ReplicatedRoute{"ddl_left": left, "ddl_right": right} {
-		if status := readGate(route); status.HeldTransactions != 1 || status.Drain.State != routegate.DrainNone {
-			t.Fatalf("%s gate while the write is prepared: %+v", name, status)
-		}
+	// The parked write is the only transaction on ddl_right: hold it while
+	// blocks keep committing on the other two groups, for several times as
+	// long as the unobstructed ALTER took, and see the ALTER still waiting
+	// with the gate undrained.
+	alterBlocks := committedBlocks()
+	waitFor("two-table blocks committing alongside the waiting ALTER", 2*time.Minute, func() bool {
+		stillPrepared()
+		return committedBlocks() >= alterBlocks+100 && time.Since(ddlStarted) > 5*baseline
+	})
+	if status := readGate(right); status.HeldTransactions != 1 || status.Drain.State != routegate.DrainNone {
+		t.Fatalf("ddl_right gate while the write is prepared: %+v", status)
+	}
+	if status := readGate(left); status.HeldTransactions == 0 {
+		t.Fatalf("ddl_left gate while the write is prepared: %+v", status)
 	}
 	stillPrepared()
-	t.Logf("ALTER still waiting %s after it was issued; %d blocks committed alongside it",
-		time.Since(ddlStarted).Round(time.Millisecond), committedBlocks()-alterBlocks)
+	t.Logf("ALTER still waiting %s after it was issued (unobstructed ALTER: %s); %d blocks committed alongside it",
+		time.Since(ddlStarted).Round(time.Millisecond), baseline.Round(time.Millisecond), committedBlocks()-alterBlocks)
 
 	// Abandon the write before its decision: only recovery settles it now.
 	resolvedBefore := preparedWriteDDLResolved(t, metrics)
@@ -379,6 +383,12 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	waitFor("the recovery driver to report the settled write", time.Minute, func() bool {
 		return preparedWriteDDLResolved(t, metrics) > resolvedBefore
 	})
+	// The blocks ran through the schema change.
+	afterBlocks := committedBlocks()
+	waitFor("two-table blocks committing after the ALTER", time.Minute, func() bool {
+		return committedBlocks() > afterBlocks
+	})
+	stop()
 
 	expect(sql, "INSERT INTO ddl_right (id,v,note) VALUES ('post-1',5,'after')", "INSERT 0 1")
 	expect(sql, "INSERT INTO ddl_right (id,v) VALUES ('post-2',6)", "INSERT 0 1")
@@ -416,22 +426,22 @@ func TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite(t *testing.T) {
 	committed, refused, other := 0, 0, 0
 	for _, block := range blocks {
 		inLeft := count(fmt.Sprintf("SELECT COUNT(*) FROM ddl_left WHERE id='%s'", block.id))
-		inRight := count(fmt.Sprintf("SELECT COUNT(*) FROM ddl_right WHERE id='%s' AND note IS NULL", block.id))
+		inRight := count(fmt.Sprintf("SELECT COUNT(*) FROM ddl_other WHERE id='%s'", block.id))
 		switch {
 		case block.committed:
 			committed++
 			if inLeft != 1 || inRight != 1 {
-				t.Fatalf("committed block %s left=%d right=%d", block.id, inLeft, inRight)
+				t.Fatalf("committed block %s ddl_left=%d ddl_other=%d", block.id, inLeft, inRight)
 			}
 		case block.code == "40001":
 			refused++
 			if inLeft != 0 || inRight != 0 {
-				t.Fatalf("refused block %s left=%d right=%d", block.id, inLeft, inRight)
+				t.Fatalf("refused block %s ddl_left=%d ddl_other=%d", block.id, inLeft, inRight)
 			}
 		default:
 			other++
 			if inLeft != inRight {
-				t.Fatalf("block %s (%s %s) is torn: left=%d right=%d", block.id, block.code, block.message, inLeft, inRight)
+				t.Fatalf("block %s (%s %s) is torn: ddl_left=%d ddl_other=%d", block.id, block.code, block.message, inLeft, inRight)
 			}
 			if block.code != "40003" {
 				t.Errorf("block %s failed with %s: %s", block.id, block.code, block.message)
