@@ -54,7 +54,12 @@ controller memory. For commands, see [scaling](../operations/scaling.md),
   naming the target's installed and served digests; a target that reports
   no installed state yields `ErrReplicaMoveTargetUnobserved` instead. The
   step is acknowledged on the first later pass whose observation binds the
-  target's installed base; until then nothing durable holds it.
+  target's installed base; until then nothing durable holds it. Once the base
+  is recorded, the record, not the target's current installed-base digest,
+  proves the install: a restart that replays the target's checkpoint through
+  `InstallSnapshot` re-certifies the same state under a new digest, so the
+  installed check then needs only the move's binding, an installed base, and
+  the target's applied index and term at or past the base.
 
 ## Online scale-out, scale-in, and frontend drain
 

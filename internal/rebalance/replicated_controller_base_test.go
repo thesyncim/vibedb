@@ -34,6 +34,9 @@ type ownedMoveWorld struct {
 	// loseSnapshotReply makes the bootstrap complete on the target while
 	// its reply to the controller is lost.
 	loseSnapshotReply bool
+	// recertified makes the target report a later certified base of its
+	// own state, as a restart that replays its checkpoint does.
+	recertified bool
 }
 
 var errSnapshotReplyLost = errors.New("snapshot bootstrap reply lost after the target installed the base")
@@ -62,6 +65,10 @@ func (world *ownedMoveWorld) ObserveReplicaMove(
 	}
 	target := plan.baseState
 	target.Applied, target.ConfState, target.ReplicaSetVersion = applied, conf, replicaSet
+	target.SnapshotBaseDigest = plan.baseDigest
+	if world.recertified {
+		target.SnapshotBaseDigest[0] ^= 0xff
+	}
 	if world.stage >= ownedStagePublish {
 		target.Binding.OwnershipEpoch++
 		target.Binding.RoutingVersion++
@@ -373,4 +380,70 @@ func TestReplicatedMoveRecordsBaseWithSnapshotStep(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestReplicatedMoveSurvivesTargetRecertifyingItsBase: once the record holds
+// the move's base, the target may replace its installed-base digest (a
+// restart that replays a later checkpoint through InstallSnapshot does) and
+// serve no certificate of the original. The move still completes: after the
+// base is recorded, the record, not the target's current digest, proves the
+// install. Before that, the digest alone is the proof, so a target that
+// reports another base is still awaited.
+func TestReplicatedMoveSurvivesTargetRecertifyingItsBase(t *testing.T) {
+	world, record := newSnapshotStepMoveWorld(t)
+	journal := &crashingMoveJournal{memoryMoveJournal: memoryMoveJournal{record: record, present: true}}
+	journal.onWrite = func(int) {
+		if len(journal.record.MoveBase) != 0 {
+			world.recertified, world.certificate = true, false
+		}
+	}
+	operation := world.plan.OperationID()
+	for pass := 0; journal.present; pass++ {
+		if pass == 64 {
+			t.Fatalf("move did not complete: stage=%d record=%+v", world.stage, journal.record)
+		}
+		if _, err := ExecuteReplicatedMoveStep(t.Context(), operation, nil, journal, world, world); err != nil {
+			t.Fatalf("pass %d at stage %d: %v", pass, world.stage, err)
+		}
+	}
+	if world.stage != ownedStageRetired || !world.recertified {
+		t.Fatalf("journal deleted at stage %d recertified=%t", world.stage, world.recertified)
+	}
+
+	unrecorded := bindMoveTestPlan(world.plan)
+	unrecorded.baseRecorded = false
+	state := unrecorded.baseState
+	state.SnapshotBaseDigest = unrecorded.baseDigest
+	if !unrecorded.snapshotInstalled(state) {
+		t.Fatal("installed base digest not accepted")
+	}
+	state.SnapshotBaseDigest[0] ^= 0xff
+	if unrecorded.snapshotInstalled(state) {
+		t.Fatal("unrecorded base accepted a target reporting another base")
+	}
+	recorded := *unrecorded
+	recorded.baseRecorded = true
+	if !recorded.snapshotInstalled(state) {
+		t.Fatal("recorded base refused a target that re-certified its state")
+	}
+	state.SnapshotBaseDigest = [32]byte{}
+	if recorded.snapshotInstalled(state) {
+		t.Fatal("recorded base accepted a target with no installed base")
+	}
+	// The record replaces only the digest comparison: a target behind the
+	// base, or under another group binding, is still not installed.
+	state.SnapshotBaseDigest = [32]byte{1}
+	if !recorded.snapshotInstalled(state) {
+		t.Fatal("recorded base refused a target at the base under another digest")
+	}
+	behind := state
+	behind.Applied = recorded.baseState.Applied - 1
+	if recorded.baseState.Applied == 0 || recorded.snapshotInstalled(behind) {
+		t.Fatalf("recorded base at applied %d accepted a target behind it", recorded.baseState.Applied)
+	}
+	foreign := state
+	foreign.Binding.AllocationGeneration++
+	if recorded.snapshotInstalled(foreign) {
+		t.Fatal("recorded base accepted a target under another allocation generation")
+	}
 }

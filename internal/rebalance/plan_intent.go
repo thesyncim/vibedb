@@ -250,6 +250,7 @@ func OpenReplicaMoveRecord(
 	if len(record.MoveBase) != 0 && (!plan.baseBound || plan.baseDigest != certificate.Digest) {
 		return nil, fmt.Errorf("%w: recovered plan does not bind the recorded snapshot base", ErrPlanIntent)
 	}
+	plan.baseRecorded = len(record.MoveBase) != 0
 	return plan, nil
 }
 

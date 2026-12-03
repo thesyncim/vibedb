@@ -271,6 +271,39 @@ func TestCertifiedLearnerBaseCatchesUpOnlyThroughAppendEntries(t *testing.T) {
 	if err != nil || last != tailIndex {
 		t.Fatalf("learner WAL last = %d, %v", last, err)
 	}
+
+	// The installed base digest is not a stable identity of the base a move
+	// installed. A later certified base of the learner's own state replaces
+	// it without any change to the replicated data: this is what a restart
+	// does when the learner's checkpoint is its WAL base and the state
+	// machine has applied no further (raftmodel.NewNode reconciles the
+	// durable snapshot through InstallSnapshot).
+	installedDigest := candidate.state.SnapshotBaseDigest
+	if installedDigest == ([32]byte{}) {
+		t.Fatalf("learner installed base digest is empty")
+	}
+	recut, err := candidate.Snapshot("docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recertified bytes.Buffer
+	remanifest, err := WriteSnapshotArtifact(&recertified, recut, SnapshotArtifactOptions{})
+	recutCloseErr := recut.Close()
+	if err != nil || recutCloseErr != nil {
+		t.Fatalf("learner artifact = %v, close=%v", err, recutCloseErr)
+	}
+	later, err := BuildSnapshotBase(remanifest, source.bootstrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied := candidate.state.Applied
+	if _, err := candidate.InstallSnapshot(later); err != nil {
+		t.Fatalf("install learner's own later base: %v", err)
+	}
+	if candidate.state.SnapshotBaseDigest == installedDigest || candidate.state.Applied != applied {
+		t.Fatalf("later base digest %x (installed %x) applied %d (was %d)",
+			candidate.state.SnapshotBaseDigest[:8], installedDigest[:8], candidate.state.Applied, applied)
+	}
 }
 
 func snapshotBaseTestCommand(
