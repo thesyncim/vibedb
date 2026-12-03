@@ -2716,7 +2716,7 @@ func (host *Host) enqueueOutbound(group *groupState, outbound raftmember.Outboun
 	if outbound.Group != group.key || outbound.From != group.memberID ||
 		outbound.To == 0 || outbound.To == group.memberID ||
 		(outbound.Message == nil && outbound.Authority == nil) ||
-		(outbound.Message != nil && outbound.Authority != nil) || outbound.Quiescence != nil {
+		(outbound.Message != nil && outbound.Authority != nil) || outbound.Quiescence.Present() {
 		// Quiescence markers are stamped below by the Host, which owns the
 		// agreement, never by a Runtime Ready.
 		return errors.New("multiraft: runtime returned a mismatched outbound message")
