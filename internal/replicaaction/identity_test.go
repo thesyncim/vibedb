@@ -3,6 +3,7 @@ package replicaaction
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/multiraft"
@@ -304,4 +305,31 @@ func TestRequestRejectsRuntimeFieldsInIdentity(t *testing.T) {
 func withFence(request Request, mutate func(*raftservice.ServingFence)) Request {
 	mutate(&request.Fence)
 	return request
+}
+
+// A conflict names the identity field that differs, so a stalled retry is
+// diagnosable from the executing node's log alone.
+func TestIdentityConflictNamesTheDifferingField(t *testing.T) {
+	for field, mutate := range map[string]func(*Request){
+		"step":          func(r *Request) { r.Step[1]++ },
+		"store":         func(r *Request) { r.Fence.StoreID[0]++ },
+		"command fence": func(r *Request) { r.Fence.Command.RelationManifestDigest[1]++ },
+		"target member": func(r *Request) { r.TargetMember++ },
+	} {
+		t.Run(field, func(t *testing.T) {
+			request := actionFixture(t, SourceRetirement)
+			journal := &memoryJournal{records: make(map[[32]byte]Record)}
+			owner := new(fakeOwner)
+			service := testService(t, journal, owner)
+			if _, err := service.Execute(t.Context(), request); !errors.Is(err, multiraft.ErrGroupNotFound) {
+				t.Fatalf("first attempt err=%v", err)
+			}
+			changed := request
+			mutate(&changed)
+			_, err := service.Execute(t.Context(), changed)
+			if !errors.Is(err, ErrConflict) || !strings.Contains(err.Error(), "request "+field+" differs") {
+				t.Fatalf("conflict err=%v, want it to name %q", err, field)
+			}
+		})
+	}
 }

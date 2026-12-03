@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"sync"
@@ -319,10 +320,11 @@ func (service *Service) loadOrCreate(ctx context.Context, request Request) (Reco
 	record, err := service.journal.ReadReplicaAction(ctx, request.Operation, request.Kind)
 	if err == nil {
 		if !validRecord(record) {
-			return Record{}, ErrConflict
+			return Record{}, fmt.Errorf("%w: journaled record is invalid", ErrConflict)
 		}
-		if !equalRequest(record.Request, request) {
-			return Record{}, ErrConflict
+		if field := requestIdentityDifference(record.Request, request); field != "" {
+			return Record{}, fmt.Errorf("%w: request %s differs from the journaled %s at revision %d state %d",
+				ErrConflict, field, field, record.Revision, record.State)
 		}
 		return record, nil
 	}
@@ -361,7 +363,7 @@ func (service *Service) ownershipSettled(
 	}
 	b := cut.State.Binding
 	if !bindingIdentityMatchesTransition(b, transition) {
-		return cut, false, ErrConflict
+		return cut, false, fmt.Errorf("%w: applied binding identity differs from the ownership transition", ErrConflict)
 	}
 	if b.OwnershipEpoch == transition.ToOwnershipEpoch &&
 		b.RoutingVersion == transition.ToRoutingVersion &&
@@ -372,7 +374,12 @@ func (service *Service) ownershipSettled(
 	if b.OwnershipEpoch != transition.OwnershipEpoch || b.RoutingVersion != transition.RoutingVersion ||
 		b.RouteGeneration != transition.RouteGeneration ||
 		cut.State.ReplicaSetVersion != transition.ExpectedReplicaSetVersion {
-		return cut, false, ErrConflict
+		return cut, false, fmt.Errorf("%w: applied ownership=%d routing=%d route=%d replica-set=%d is neither the "+
+			"transition's source %d/%d/%d nor its target %d/%d/%d at replica-set %d", ErrConflict,
+			b.OwnershipEpoch, b.RoutingVersion, b.RouteGeneration, cut.State.ReplicaSetVersion,
+			transition.OwnershipEpoch, transition.RoutingVersion, transition.RouteGeneration,
+			transition.ToOwnershipEpoch, transition.ToRoutingVersion, transition.ToRouteGeneration,
+			transition.ExpectedReplicaSetVersion)
 	}
 	return cut, false, nil
 }
@@ -473,9 +480,42 @@ func cloneRequest(request Request) Request {
 // equalRequest compares durable operation identity: every request field except
 // retirement locators, which are refreshed routing hints.
 func equalRequest(a, b Request) bool {
-	return a.Operation == b.Operation && a.Step == b.Step && a.Kind == b.Kind &&
-		a.Fence == b.Fence && a.SourceMember == b.SourceMember &&
-		a.TargetMember == b.TargetMember && (a.Kind == SourceRetirement || bytes.Equal(a.Command, b.Command))
+	return requestIdentityDifference(a, b) == ""
+}
+
+// requestIdentityDifference names the first identity field in which b differs
+// from a, or returns "" when they are the same operation. A conflict is
+// diagnosable only if it says which field moved.
+func requestIdentityDifference(a, b Request) string {
+	switch {
+	case a.Operation != b.Operation:
+		return "operation"
+	case a.Kind != b.Kind:
+		return "kind"
+	case a.Step != b.Step:
+		return "step"
+	case a.Fence.Group != b.Fence.Group:
+		return "group"
+	case a.Fence.AllocationGeneration != b.Fence.AllocationGeneration:
+		return "allocation"
+	case a.Fence.Command != b.Fence.Command:
+		return "command fence"
+	case a.Fence.MemberID != b.Fence.MemberID:
+		return "member"
+	case a.Fence.StoreID != b.Fence.StoreID:
+		return "store"
+	case a.Fence.NodeIncarnation != b.Fence.NodeIncarnation:
+		return "incarnation"
+	case a.Fence.Term != b.Fence.Term:
+		return "term"
+	case a.SourceMember != b.SourceMember:
+		return "source member"
+	case a.TargetMember != b.TargetMember:
+		return "target member"
+	case a.Kind != SourceRetirement && !bytes.Equal(a.Command, b.Command):
+		return "command"
+	}
+	return ""
 }
 func equalRecord(a, b Record) bool {
 	return a.Revision == b.Revision && a.State == b.State && equalRequest(a.Request, b.Request)
