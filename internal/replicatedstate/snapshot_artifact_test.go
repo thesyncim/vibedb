@@ -65,7 +65,7 @@ func TestSnapshotArtifactDeterministicRoundTripAndCheckpoints(t *testing.T) {
 	// mutations or JSON-relation affected-row semantics changes this vector.
 	// The source data-chain hashes canonical persisted afterimages, including
 	// this fixture's originally reverse-ordered sequence/payload command fields.
-	const golden = "0132035a8446fa9cb03cc44bc7fa338d674803a07d8300fac11a43ba8ee71950"
+	const golden = "32fc84e0764134cf2025869a1a97b038840636d6756d62945ffacfc13f315fd6"
 	if digest := fmt.Sprintf("%x", sha256.Sum256(first)); digest != golden {
 		t.Fatalf("artifact golden digest = %s, want %s", digest, golden)
 	}

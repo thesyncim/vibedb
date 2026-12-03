@@ -78,7 +78,8 @@ func TestScopedCoordinationSessionsRecoverFullCapacityWithoutChangingClientFence
 	}
 	for i := byte(1); i <= 8; i++ {
 		session := scopedCoordinationSession(t, executor, route, i)
-		session.scopedCoordination = false // Ordinary client identities keep a permanent fence.
+		// Data-class identities, released below.
+		session.scopedCoordination, session.proposalCapability = false, serviceauthz.CapabilityDataWrite
 		if _, err = session.Open(ctx, math.MaxInt64); err != nil {
 			t.Fatal(err)
 		}
@@ -116,8 +117,8 @@ func TestScopedCoordinationSessionsRecoverFullCapacityWithoutChangingClientFence
 	}
 	reopen()
 	capacity, err := client.machine.SessionCapacityState()
-	if err != nil || capacity.AuthorityBindingCount != 8 || capacity.SessionCount != 0 || capacity.SessionSlotCount != 0 {
-		t.Fatalf("client fences or bounded cleanup changed: %+v %v", capacity, err)
+	if err != nil || capacity.AuthorityBindingCount != 0 || capacity.SessionCount != 0 || capacity.SessionSlotCount != 0 {
+		t.Fatalf("released sessions left bindings or rows: %+v %v", capacity, err)
 	}
 }
 

@@ -832,6 +832,31 @@ func TestReplicatedServerCountsExceptionalProposalDowngrades(t *testing.T) {
 		}
 	})
 
+	t.Run("pre-admission pin refusal is named apart from the bound", func(t *testing.T) {
+		outcome := raftserve.Outcome{Code: raftserve.OutcomeExecutionPinRefused}
+		server := testReplicatedServer(&fakeReplicatedOwner{
+			state: state, result: raftservice.Result{Outcome: outcome}, err: outcome.Err(),
+		})
+		response := server.executeReplicated(context.Background(), request)
+		stats := server.Stats()
+		if response.Kind != ReplicatedRefusal ||
+			response.Refusal != ReplicatedRefusalExecutionPinRefused ||
+			response.Outcome != (raftserve.Outcome{}) || !response.HasState ||
+			stats.ProposalInvalidDeterministic != 0 || !validReplicatedResponse(response) {
+			t.Fatalf("response=%+v stats=%+v", response, stats)
+		}
+		// The response round-trips the native codec unchanged.
+		var encoded bytes.Buffer
+		if err := EncodeReplicatedResponse(&encoded, response); err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := DecodeReplicatedResponse(&encoded)
+		if err != nil || decoded.Kind != response.Kind || decoded.Refusal != response.Refusal ||
+			decoded.State != response.State {
+			t.Fatalf("decoded=%+v err=%v", decoded, err)
+		}
+	})
+
 	t.Run("invalid deterministic refusal remains distinct", func(t *testing.T) {
 		outcome := raftserve.Outcome{
 			Code: raftserve.OutcomeRequestConflict, AppliedIndex: 9, CompletionBytes: 1,

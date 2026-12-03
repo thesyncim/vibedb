@@ -20,7 +20,8 @@ func TestFusedTerminalReclaimsTheReleasedPinsHolderSession(t *testing.T) {
 	machine := m.fixture.machine
 	head, binding := homeLedgerHead(t, m.fixture, 0x63)
 	_, _, epoch := applySessionOpen(t, machine, 2, executionSessionPrototype(m.fixture.binding, homeLedgerPinNode))
-	m.next = 3
+	applyLedgerCreate(t, machine, m.fixture.binding, normalMeta(3), head)
+	m.next = 4
 	acquire, _ := homeLedgerAcquire(t, binding, 1_000)
 	m.applyAt(m.next, raftmodel.EntryStamp{}, executionSessionPinCommand(machine.state.Binding, homeLedgerPinNode, epoch, 2, acquire))
 	// Each Renew lands after a fence, so the holder's ring references the
@@ -58,7 +59,7 @@ func TestFusedTerminalReclaimsTheReleasedPinsHolderSession(t *testing.T) {
 		t.Fatalf("historical fences %d rows %d slots, want the holder's ring on two",
 			machine.state.HistoricalFenceCount, machine.state.HistoricalFenceSlots)
 	}
-	head, continuation := seedTerminalLedgerRows(t, m, head)
+	head, continuation := m.advanceToTerminalStage(head)
 	releaseIndex := m.next
 	script := newTerminalScript(t, m, head, continuation, pin, releaseIndex)
 	before := machine.state
@@ -67,9 +68,8 @@ func TestFusedTerminalReclaimsTheReleasedPinsHolderSession(t *testing.T) {
 	if completion := m.completion(fused); completion.ResultCode != ResultApplied {
 		t.Fatalf("fused terminal %+v", completion)
 	}
-	released, _, _ := machine.LookupExecutionPin(acquire.PinID)
-	if released.Status != executionpin.StatusReleased || released.HolderEpoch != 0 {
-		t.Fatalf("released pin %+v", released)
+	if _, found, err := machine.LookupExecutionPin(acquire.PinID); err != nil || found {
+		t.Fatalf("the released pin's record survived: found=%t err=%v", found, err)
 	}
 	if _, found, err := sessionAt(pointSnapshot{live: m.fixture.system.Collection}, SessionStorageKey(holder), nil); err != nil || found {
 		t.Fatalf("the released pin's holder session survived: found=%t err=%v", found, err)
@@ -79,7 +79,9 @@ func TestFusedTerminalReclaimsTheReleasedPinsHolderSession(t *testing.T) {
 		after.AuthorityBindingCount != before.AuthorityBindingCount-1 ||
 		after.SessionSlotCount != before.SessionSlotCount-uint64(min(uint64(machine.options.RetryWindow), 4)) ||
 		after.HistoricalFenceCount != 0 || after.HistoricalFenceSlots != 0 ||
-		after.ExecutionSessionLapseCount != 0 {
+		after.ExecutionSessionLapseCount != 0 ||
+		after.ExecutionPinRecordCount != before.ExecutionPinRecordCount-1 ||
+		after.ActiveExecutionPinCount != after.ExecutionPinRecordCount {
 		t.Fatalf("fused terminal counters %+v, before %+v", after, before)
 	}
 	reopened := m.reopened()

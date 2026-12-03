@@ -11,6 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
@@ -26,10 +27,10 @@ func TestWorstCaseTakeoverFitsTheMinimumProfileAtEveryWindow(t *testing.T) {
 }
 
 func worstCaseTakeover(t *testing.T, w uint16) {
-	r := newMinimumProfileExecutionSessionReclaimAt(t, w)
+	r := newMinimumProfileExecutionSessionReclaimAt(t, w, true)
 	machine := r.fixture.machine
 	window := machine.options.RetryWindow
-	binding := executionPinTestBinding()
+	binding := r.seal(900, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +102,7 @@ func worstCaseTakeover(t *testing.T, w uint16) {
 func TestAppliedRecoverReplayAfterASecondTakeoverAppliesNothing(t *testing.T) {
 	r := newExecutionSessionReclaim(t)
 	machine := r.fixture.machine
-	binding := executionPinTestBinding()
+	binding := r.seal(900, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
@@ -287,7 +288,8 @@ func TestLapseReclaimBatchLaneMatchesSingletonApply(t *testing.T) {
 }
 
 // newMinimumProfileBatchFixture is newNormalBatchFixture with the hidden collection
-// at exactly RequiredSystemCollectionLimits, on the checkpoint-group lane.
+// at exactly RequiredSystemCollectionLimits of a ledger-home group, the only
+// group a pin can be held on, on the checkpoint-group lane.
 func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 	t.Helper()
 	dir := t.TempDir()
@@ -304,7 +306,13 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 		t.Cleanup(func() { _ = collection.Close() })
 		return targetOf(collection)
 	}
-	systemOptions := constructionSystemOptions(durable.Options{})
+	required, ok := RequiredSystemCollectionLimits(constructionRetryWindow, true)
+	if !ok {
+		t.Fatal("invalid ledger profile")
+	}
+	systemOptions := durable.Options{OpaqueValues: true, MaxKeyBytes: required.MaxKeyBytes,
+		MaxDocumentBytes: required.MaxDocumentBytes, MaxBatchDocuments: required.MaxDistinctMutations,
+		MaxBatchBytes: required.MaxBatchBytes}
 	system := systemTargetOf(open("system", systemOptions).Collection)
 	userOptions := durable.Options{}
 	user := open("user", userOptions)
@@ -324,6 +332,8 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 	binding, bootstrap := testBinding(), testBootstrap()
 	options := machineOptionsFor(user)
 	options.CheckpointGroup = group
+	options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
+	options.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
 	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, options)
 	if err != nil {
 		t.Fatal(err)
@@ -338,16 +348,20 @@ func newMinimumProfileBatchFixture(t *testing.T) normalBatchFixture {
 // arbitrary retry window, with the hidden collection at exactly
 // RequiredSystemCollectionLimits and the transaction limits at exactly the
 // required floor plus one reserved capture row (not configured here).
-func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16) *executionSessionReclaim {
+func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16, ledger bool) *executionSessionReclaim {
 	t.Helper()
 	dir := t.TempDir()
-	required, ok := RequiredSystemCollectionLimits(w, false)
+	required, ok := RequiredSystemCollectionLimits(w, ledger)
 	if !ok {
 		t.Fatal("window")
 	}
 	options := durable.Options{OpaqueValues: true, MaxKeyBytes: required.MaxKeyBytes,
 		MaxDocumentBytes: required.MaxDocumentBytes, MaxBatchDocuments: required.MaxDistinctMutations,
 		MaxBatchBytes: required.MaxBatchBytes}
+	if ledger {
+		// The ledger profile's batches outgrow the default resident bound.
+		options.ResidentBytes = 192 << 20
+	}
 	system := systemTargetOf(createProfileTarget(t, dir, "system", options).Collection)
 	user := createTargetAt(t, dir, "user", durable.Options{})
 	log, err := durable.NewTxnLog(dir, durable.TxnLogOptions{})
@@ -363,6 +377,10 @@ func newMinimumProfileExecutionSessionReclaimAt(t *testing.T, w uint16) *executi
 		t.Fatal(err)
 	}
 	opts.TxnLimits.MaxDocuments = docs
+	if ledger {
+		opts.RequestLedgerCapacityBytes, opts.RequestLedgerCleanupReserveBytes = 1<<40, 1<<20
+		opts.RequestLedgerRange = RequestLedgerRange{Identity: requestledger.Digest{0x91}}
+	}
 	machine, err := Open(binding, bootstrap, system, UserCollection{Name: "docs", Target: user}, log, opts)
 	if err != nil {
 		t.Fatalf("open at w=%d: %v", w, err)
@@ -397,9 +415,9 @@ func createProfileTarget(t *testing.T, dir, name string, options durable.Options
 func TestLapseOpenAtTheMinimumProfileAtEveryWindow(t *testing.T) {
 	for _, w := range []uint16{2, 3, 5, 8, 12, 16, 27, 40} {
 		t.Run(fmt.Sprintf("w=%d", w), func(t *testing.T) {
-			r := newMinimumProfileExecutionSessionReclaimAt(t, w)
+			r := newMinimumProfileExecutionSessionReclaimAt(t, w, true)
 			machine := r.fixture.machine
-			binding := executionPinTestBinding()
+			binding := r.seal(900, executionPinTestBinding())
 			pin, err := executionpin.DerivePinID(binding)
 			if err != nil {
 				t.Fatal(err)
@@ -537,7 +555,7 @@ func minimumProfileFullRingSetup(t *testing.T, f normalBatchFixture) []raftmodel
 	}
 	r := &executionSessionReclaim{t: t, index: 2, fixture: f.machineFixture}
 	window := machine.options.RetryWindow
-	binding := executionPinTestBinding()
+	binding := r.seal(900, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
@@ -642,7 +660,7 @@ func TestTakeoverAfterTheHolderSessionIsGoneOrReopenedReclaimsNothing(t *testing
 		t.Run(name, func(t *testing.T) {
 			r := newExecutionSessionReclaim(t)
 			machine := r.fixture.machine
-			binding := executionPinTestBinding()
+			binding := r.seal(900, executionPinTestBinding())
 			pin, err := executionpin.DerivePinID(binding)
 			if err != nil {
 				t.Fatal(err)

@@ -300,8 +300,9 @@ func (fixture *pinSessionReclaimRF3) zombieReturns(t *testing.T, ctx context.Con
 // TestRF3AbandonedWritePinSessionsReturnToBaseline loses gateways that hold
 // an execution-pin session mid-request, round after round on one cluster,
 // and lets the production recovery driver settle each request. Every settled
-// round must leave the ledger group's replicated session count, slot count
-// and authority-binding count where they were before the round started.
+// round must leave the ledger group's replicated session count, slot count,
+// authority-binding count and execution-pin record count where they were
+// before the round started.
 //
 // VIBEDB_PIN_SESSION_RECLAIM_ROUNDS (default 2) and
 // VIBEDB_PIN_SESSION_RECLAIM_WRITES (default 8 per round) size the run; 12
@@ -318,11 +319,13 @@ func TestRF3AbandonedWritePinSessionsReturnToBaseline(t *testing.T) {
 		before := fixture.ledgerSessions(t)
 		last = fixture.abandonRound(t, ctx, writes)
 		after := fixture.ledgerSessions(t)
-		t.Logf("round %d (%d abandoned writes): sessions %d -> %d, slots %d -> %d, bindings %d -> %d", round, writes,
-			before.SessionCount, after.SessionCount, before.SessionSlotCount, after.SessionSlotCount,
-			before.AuthorityBindingCount, after.AuthorityBindingCount)
+		t.Logf("round %d (%d abandoned writes): sessions %d -> %d, slots %d -> %d, bindings %d -> %d, pins %d -> %d",
+			round, writes, before.SessionCount, after.SessionCount, before.SessionSlotCount, after.SessionSlotCount,
+			before.AuthorityBindingCount, after.AuthorityBindingCount,
+			before.ExecutionPinRecordCount, after.ExecutionPinRecordCount)
 		if after.SessionCount != before.SessionCount || after.SessionSlotCount != before.SessionSlotCount ||
-			after.AuthorityBindingCount != before.AuthorityBindingCount {
+			after.AuthorityBindingCount != before.AuthorityBindingCount ||
+			after.ExecutionPinRecordCount != before.ExecutionPinRecordCount {
 			t.Fatalf("round %d left sessions %+v, before %+v", round, after, before)
 		}
 	}

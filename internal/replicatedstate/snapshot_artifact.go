@@ -1207,13 +1207,10 @@ func ContinueSnapshotArtifact(
 			var priorRelationRows uint64
 			if chunk.Collection == SnapshotArtifactSystem {
 				candidate.manifest.SystemRows += chunk.Rows
-				if candidate.uncountedSystemRows != 0 {
-					baseRows, ok := stateSystemRowCount(candidate.manifest.State)
-					if !ok || baseRows > math.MaxUint64-candidate.uncountedSystemRows ||
-						candidate.manifest.SystemRows != baseRows+candidate.uncountedSystemRows {
-						return SnapshotArtifactManifest{}, &current,
-							fmt.Errorf("%w: uncounted system row accounting", ErrSnapshotArtifact)
-					}
+				if !snapshotSystemRowsWithinState(candidate.manifest.State,
+					candidate.manifest.SystemRows, candidate.uncountedSystemRows) {
+					return SnapshotArtifactManifest{}, &current,
+						fmt.Errorf("%w: uncounted system row accounting", ErrSnapshotArtifact)
 				}
 			} else if chunk.Collection == SnapshotArtifactUser {
 				candidate.manifest.UserRows += chunk.Rows
@@ -1429,15 +1426,9 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 		uint64(len(header)), cursor.manifest.Chunks, cursor.manifest.PayloadBytes,
 		uint64(completedRelations), false,
 	)
-	wantSystemRows, systemRowsOK := stateSystemRowCount(cursor.manifest.State)
-	if wantSystemRows > math.MaxUint64-cursor.uncountedSystemRows {
-		systemRowsOK = false
-	} else {
-		wantSystemRows += cursor.uncountedSystemRows
-	}
 	if err != nil || headerDigest != cursor.manifest.HeaderDigest ||
 		!encodedBytesOK || cursor.encodedBytes != wantEncodedBytes ||
-		!systemRowsOK || cursor.manifest.SystemRows > wantSystemRows {
+		!snapshotSystemRowsWithinState(cursor.manifest.State, cursor.manifest.SystemRows, cursor.uncountedSystemRows) {
 		return fmt.Errorf("%w: resume header identity", ErrSnapshotArtifact)
 	}
 	if cursor.manifest.Chunks == 0 && completedRelations == 0 {
@@ -1453,6 +1444,10 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor) error {
 		}
 		return nil
 	}
+	// Past the system collection every system row is behind the cursor: the
+	// rows are exactly the state's counted total plus the uncounted tally.
+	wantSystemRows, _ := stateSystemRowCount(cursor.manifest.State)
+	wantSystemRows += cursor.uncountedSystemRows
 	if cursor.encodedBytes <= uint64(len(header)) || cursor.previousKeyBytes == 0 ||
 		!cursor.stateRowSeen || cursor.manifest.SystemRows == 0 ||
 		cursor.currentCollection == SnapshotArtifactSystem &&
@@ -1894,7 +1889,7 @@ func consumeSnapshotArtifactRows(
 			case len(key) == executionPinRecordStorageKeyBytes && key[0] == executionPinRecordPrefix:
 				record, err := executionpin.OpenRecord(value)
 				want := executionPinRecordStorageKey(record.PinID)
-				if err != nil || !bytes.Equal(key, want[:]) {
+				if err != nil || !bytes.Equal(key, want[:]) || record.Status != executionpin.StatusActive {
 					return false, errors.Join(err,
 						fmt.Errorf("%w: execution-pin record", ErrSnapshotArtifact))
 				}
@@ -1906,7 +1901,7 @@ func consumeSnapshotArtifactRows(
 				// The opened candidate re-validates the row against its state
 				// and reattaches the capture through TransitionCaptureFactory.
 				// Like route-gate rows, the state document does not count it;
-				// it sorts after every row the document does count.
+				// it is tallied as uncounted, wherever it sorts.
 				if _, err := openSplitCaptureActivation(value); err != nil {
 					return false, errors.Join(err,
 						fmt.Errorf("%w: split capture activation", ErrSnapshotArtifact))
@@ -2144,4 +2139,16 @@ func readSnapshotArtifactBytes(r io.Reader, dst []byte, field string) error {
 		return fmt.Errorf("%w: truncated %s: %w", ErrSnapshotArtifact, field, err)
 	}
 	return nil
+}
+
+// snapshotSystemRowsWithinState reports whether a verified system-row prefix
+// of systemRows rows, uncounted of them of the kinds the state document does
+// not count (route-gate and split-capture rows), is consistent with state:
+// the counted rows seen never exceed the state's total. Counted and uncounted
+// rows interleave in key order (route-gate rows sort between session rows
+// and the ledger and pin rows), so no prefix is assumed complete; the footer
+// requires the exact total.
+func snapshotSystemRowsWithinState(state State, systemRows, uncounted uint64) bool {
+	baseRows, ok := stateSystemRowCount(state)
+	return ok && uncounted <= systemRows && systemRows-uncounted <= baseRows
 }

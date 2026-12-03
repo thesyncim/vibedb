@@ -72,9 +72,6 @@ type commandPlan struct {
 	// holdsExecutionPin marks an applied pin command whose lease names the
 	// proposing execution session as holder.
 	holdsExecutionPin bool
-	// leavesExecutionPin marks an applied terminal pin command proposed
-	// through the session the pin named as holder: the session lapses again.
-	leavesExecutionPin bool
 	// reclaimVictims are other sessions this entry deletes whole: the
 	// previous holder of a pin, or lapsed sessions an Open reclaims.
 	reclaimVictims     [maxLapsedReclaimsPerOpen]sessionReclaimVictim
@@ -1007,6 +1004,10 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
 	case plan.resultCode == ResultRouteGate:
 		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
+	case plan.resultCode == ResultIndexConflict && command.Kind() == replication.CommandExecutionPin:
+		// The pin's state refuses the transition. It is never proposed, and
+		// it is named apart from a bound so the proposer re-reads the pin.
+		return ErrExecutionPinRefused
 	case plan.resultCode != ResultApplied:
 		return ErrAdmissionBound
 	default:
@@ -1353,10 +1354,6 @@ func (m *Machine) planBundleCommandUnaccounted(
 		return plan, nil
 	}
 	if command.Kind() == replication.CommandSessionOpen {
-		if !authorityFound && !replication.IsScopedSessionAuthority(command.AuthorityClass) && state.AuthorityBindingCount >= m.options.MaxSessions {
-			plan.refusal = ErrAdmissionBound
-			return plan, nil
-		}
 		plan, err = m.planSessionOpen(
 			command, applied, clock, state, systemSnapshot, plan, session, found, scratch,
 		)
@@ -1598,6 +1595,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 			var executionErr error
 			plan, executionErr = m.planExecutionPinCommand(
 				plan, command, applied, clock, state, systemSnapshot,
+				next.LeaseDeadlineUnixNano == executionSessionHeldDeadline,
 			)
 			if executionErr != nil {
 				return commandPlan{}, executionErr
@@ -1719,14 +1717,6 @@ func (m *Machine) planBundleCommandUnaccounted(
 		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
 		plan.lapseRows = -1
 		next.LeaseDeadlineUnixNano = executionSessionHeldDeadline
-	} else if plan.leavesExecutionPin && next.LeaseDeadlineUnixNano == executionSessionHeldDeadline {
-		// The session ended the pin it held: it is a non-holder again, and
-		// lapses ExecutionSessionLapse after this entry's clock.
-		next.LeaseDeadlineUnixNano = executionSessionReturnDeadline(clock)
-		lapse := executionSessionLapseKey(next.LeaseDeadlineUnixNano, plan.sessionDigest)
-		plan.systemRows = append(plan.systemRows,
-			newTransactionPut(bytes.Clone(lapse[:]), appendExecutionSessionLapseValue(next.ClientEpoch)))
-		plan.lapseRows = 1
 	}
 	if isSessionTerminalResult(plan.resultCode) {
 		next.Status = SessionRetired
@@ -2061,12 +2051,39 @@ func (m *Machine) planSessionRelease(
 		return plan, nil
 	}
 	plan.deleteSession = true
-	plan.deleteAuthority = replication.IsScopedSessionAuthority(command.AuthorityClass)
+	// A binding lives exactly as long as its session: the identity's next
+	// Open binds it again, and the session-epoch high-water, not the
+	// binding, refuses every command of the released epoch.
+	plan.deleteAuthority = true
 	plan.deleteSlots = session.PhysicalSlotCount
 	if executionSessionLapses(session.AuthorityClass, session.LeaseDeadlineUnixNano) {
 		lapse := executionSessionLapseKey(session.LeaseDeadlineUnixNano, plan.sessionDigest)
 		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
 		plan.lapseRows = -1
+	}
+	{
+		// Route outcomes live beside the retry ring, for every class that
+		// orders route gates. They are no longer reachable after exact
+		// release and end with the session and its binding.
+		for slot := uint16(0); slot < session.RetryWindow; slot++ {
+			key, err := routeGateResultStorageKey(plan.sessionDigest, slot)
+			if err != nil {
+				return commandPlan{}, err
+			}
+			var buffer [routeGateResultBytes]byte
+			raw, found, err := systemSnapshot.appendRaw(buffer[:0], key[:])
+			if err != nil {
+				return commandPlan{}, err
+			}
+			if !found {
+				continue
+			}
+			record, err := openRouteGateResult(raw)
+			if err != nil || record.SessionDigest != plan.sessionDigest || record.Slot != slot || record.ClientEpoch > session.ClientEpoch || record.ClientSequence > session.HighSequence {
+				return commandPlan{}, errors.Join(err, ErrSessionCorrupt)
+			}
+			plan.routeGateRows = append(plan.routeGateRows, routeGateRowMutation{key: bytes.Clone(key[:]), delete: true})
+		}
 	}
 	return plan, nil
 }
@@ -2789,7 +2806,6 @@ func ensureNoAuthoritySessionRows(snapshot pointSnapshot, tenant []byte,
 	}
 	for _, class := range [...]replication.CommandAuthorityClass{
 		replication.CommandAuthorityData, replication.CommandAuthorityTopology,
-		replication.CommandAuthorityExecutionPin,
 		replication.CommandAuthorityMembershipStableData,
 	} {
 		digest := SessionKey(class, tenant, clientID)

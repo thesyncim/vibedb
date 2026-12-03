@@ -26,19 +26,12 @@ func scopedNativeSessionJournalBinding(binding replication.Digest) replication.D
 	return sha256.Sum256(raw[:])
 }
 
-func executionPinJournalPath(base string) (path string, scoped, present bool, err error) {
-	legacy, err := NativeSessionJournalPresent(base)
-	if err != nil {
-		return "", false, false, err
-	}
-	modern, err := NativeSessionJournalPresent(base + ".scoped")
-	if err != nil || legacy && modern {
-		return "", false, false, errors.Join(err, ErrNativeSessionJournal)
-	}
-	if legacy {
-		return base, false, true, nil
-	}
-	return base + ".scoped", true, modern, nil
+// executionPinJournalPath is the journal path of one request/controller
+// pin session; every pin session is a scoped execution session.
+func executionPinJournalPath(base string) (path string, present bool, err error) {
+	path = base + ".scoped"
+	present, err = NativeSessionJournalPresent(path)
+	return path, present, err
 }
 
 // JournaledDurableRequestExecutionPinSessionFactory opens one compact exact-
@@ -210,7 +203,7 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) openLocked(
 	if err != nil {
 		return nil, err
 	}
-	journalPath, scoped, present, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
+	journalPath, present, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
 	if err != nil {
 		return nil, err
 	}
@@ -219,9 +212,7 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) openLocked(
 		// replay must not recreate a session that another cleanup just removed.
 		return nil, nil
 	}
-	if scoped {
-		journalBinding = scopedNativeSessionJournalBinding(journalBinding)
-	}
+	journalBinding = scopedNativeSessionJournalBinding(journalBinding)
 	journal, err := OpenNativeSessionJournal(NativeSessionJournalOptions{
 		Path:     journalPath,
 		ClientID: identity, RetryHome: execution.Recipe.Identity.RetryHome,
@@ -236,7 +227,7 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) openLocked(
 		Tenant: execution.Recipe.Tenant, ClientID: identity,
 		RetryHome: execution.Recipe.Identity.RetryHome, Resolver: resolver,
 		Journal: journal, ProposalCapability: serviceauthz.CapabilityExecutionPin,
-		ScopedCoordination: scoped,
+		ScopedCoordination: true,
 		MaxRelationBatches: 1, MaxMutations: 1,
 		InitialCommandBytes: replication.MaxExecutionPinCommandBytes,
 		MaxCommandBytes:     replication.MaxCommandBytes,
@@ -300,7 +291,7 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) ExecutionPinSe
 		return false, errors.Join(err, pinErr, ErrDurableRequestConflict)
 	}
 	identity := durableExecutionPinSessionIdentity(pin, factory.principal)
-	_, _, present, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
+	_, present, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
 	return present, err
 }
 
@@ -383,7 +374,7 @@ func (factory *JournaledDurableRequestExecutionPinSessionFactory) RetireAcknowle
 		return err
 	}
 	defer stripe.release()
-	base, _, _, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
+	base, _, err := executionPinJournalPath(filepath.Join(factory.directory, hex.EncodeToString(identity[:])))
 	if err != nil {
 		return err
 	}

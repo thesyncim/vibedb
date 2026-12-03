@@ -54,10 +54,27 @@ func TestExecutionPinReadsDoNotCertify(t *testing.T) {
 				after.ReplicaSetVersion != before.ReplicaSetVersion || !proto.Equal(after.ConfState, before.ConfState) {
 				t.Fatalf("read changed logical publication, retained leases, or poisoned machine: before=%+v after=%+v cut=%d poison=%v", before, after, machine.applyCut.Len(), machine.poisonError())
 			}
-			_, record := acquireActivePinForReopen(t, machine, fixture.binding, 2, executionPinTestBinding())
-			got, err := machine.ExecutionPinRead(record.PinID, machine.Published().Applied)
-			if err != nil || !got.Found || got.Record != record {
-				t.Fatalf("pin write/read after uncertified read: found=%t err=%v", got.Found, err)
+			// Later pin work still applies. This group seals no request, so
+			// the Acquire is refused and leaves no pin.
+			binding := executionPinTestBinding()
+			pinID, err := executionpin.DerivePinID(binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			acquire := executionPinCommand(fixture.binding, id128(0xd0), 2, 2, executionpin.Command{
+				Operation: executionpin.OperationAcquire, Binding: binding, PinID: pinID,
+				AuthorityNode: executionpin.ID(id128(0xd0)), AuthorityGeneration: 7,
+				NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1, NextLeaseExpiry: 97,
+			})
+			if _, err = machine.ApplyNormal(normalMeta(3), acquire); err != nil {
+				t.Fatal(err)
+			}
+			if outer, _ := openExecutionPinProof(t, machine, acquire); outer.ResultCode != ResultIndexConflict {
+				t.Fatalf("acquire without a sealed request = %d", outer.ResultCode)
+			}
+			got, err := machine.ExecutionPinRead(pinID, machine.Published().Applied)
+			if err != nil || got.Found || got.Fence.Applied != 3 {
+				t.Fatalf("pin read after uncertified read: found=%t applied=%d err=%v", got.Found, got.Fence.Applied, err)
 			}
 		})
 	}

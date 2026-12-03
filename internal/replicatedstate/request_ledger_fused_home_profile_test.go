@@ -87,7 +87,8 @@ func TestFusedTerminalReclaimFitsTheMinimumLedgerProfile(t *testing.T) {
 	window := machine.options.RetryWindow
 	head, binding := homeLedgerHead(t, m.fixture, 0x64)
 	_, _, epoch := applySessionOpen(t, machine, 2, executionSessionPrototype(m.fixture.binding, homeLedgerPinNode))
-	m.next = 3
+	applyLedgerCreate(t, machine, m.fixture.binding, normalMeta(3), head)
+	m.next = 4
 	acquire, _ := homeLedgerAcquire(t, binding, 1_000)
 	m.applyAt(m.next, raftmodel.EntryStamp{}, executionSessionPinCommand(machine.state.Binding, homeLedgerPinNode, epoch, 2, acquire))
 	for sequence := uint64(3); sequence <= uint64(window); sequence++ {
@@ -123,7 +124,7 @@ func TestFusedTerminalReclaimFitsTheMinimumLedgerProfile(t *testing.T) {
 		t.Fatalf("%d historical fences, want one per renewed coordinate", machine.state.HistoricalFenceCount)
 	}
 	pin, _, _ := machine.LookupExecutionPin(acquire.PinID)
-	head, continuation := seedTerminalLedgerRows(t, m, head)
+	head, continuation := m.advanceToTerminalStage(head)
 	releaseIndex := m.next
 	script := newTerminalScript(t, m, head, continuation, pin, releaseIndex)
 	fused := homeLedgerOuterAt(t, machine.state.Binding, 1, homeLedgerPinNode, script.fused)

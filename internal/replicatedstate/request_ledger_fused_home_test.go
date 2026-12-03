@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
-	"sort"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
@@ -26,7 +25,14 @@ type homeLedgerMachine struct {
 
 func newHomeLedgerMachine(t *testing.T) *homeLedgerMachine {
 	t.Helper()
-	fixture := newRequestLedgerMachineFixture(t, 64<<20)
+	return newHomeLedgerMachineWithCapacity(t, 64<<20)
+}
+
+// newHomeLedgerMachineWithCapacity is newHomeLedgerMachine with a ledger
+// capacity for as many open requests at once as a test holds.
+func newHomeLedgerMachineWithCapacity(t *testing.T, capacity uint64) *homeLedgerMachine {
+	t.Helper()
+	fixture := newRequestLedgerMachineFixture(t, capacity)
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
@@ -191,14 +197,16 @@ func homeLedgerInner(t *testing.T, fixture machineFixture, head requestledger.He
 // recipe seals.
 func homeLedgerHead(t *testing.T, fixture machineFixture, seed byte) (requestledger.HeadRecord, executionpin.Binding) {
 	t.Helper()
-	plan, err := requestledger.AppendPlan(nil, []byte("ledger-home fusion recipe"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	return homeLedgerRequestHead(t, fixture, requestledger.RequestID{seed}, seed)
+}
+
+// homeLedgerRequestHead is homeLedgerHead for an explicit request ID.
+func homeLedgerRequestHead(t *testing.T, fixture machineFixture, request requestledger.RequestID, seed byte) (requestledger.HeadRecord, executionpin.Binding) {
+	t.Helper()
 	key := requestledger.RequestKey{
 		Scope:        requestledger.ScopeAuthenticated,
 		TenantDigest: requestLedgerStateTestDigest("ledger-home fusion tenant"),
-		Principal:    requestledger.PrincipalID{0x41}, Request: requestledger.RequestID{seed},
+		Principal:    requestledger.PrincipalID{0x41}, Request: request,
 	}
 	requestDigest := requestLedgerStateTestDigest("ledger-home fusion request")
 	binding := executionpin.Binding{
@@ -211,13 +219,24 @@ func homeLedgerHead(t *testing.T, fixture machineFixture, seed byte) (requestled
 		ExecutionContractDigest:   executionpin.Digest(requestLedgerStateTestDigest("fusion contract")),
 		LedgerHomeGroup:           executionpin.ID(fixture.binding.GroupID),
 	}
+	return inlineSealedPinHead(t, key, requestDigest, binding, seed), binding
+}
+
+// inlineSealedPinHead is one inline, Sealed request head for key whose
+// execution contract seals binding.
+func inlineSealedPinHead(t testing.TB, key requestledger.RequestKey, requestDigest requestledger.Digest, binding executionpin.Binding, seed byte) requestledger.HeadRecord {
+	t.Helper()
+	plan, err := requestledger.AppendPlan(nil, []byte("ledger-home fusion recipe"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	pinDigest, err := executionpin.BindingDigest(binding)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cursor := []byte("ledger-home fusion cursor")
 	contract := requestledger.ExecutionContract{
-		CatalogGeneration: 7, PinID: requestledger.PinID{0xa1, seed}, PinDigest: requestledger.Digest(pinDigest),
+		CatalogGeneration: binding.CatalogGeneration, PinID: requestledger.PinID{0xa1, seed}, PinDigest: requestledger.Digest(pinDigest),
 		RouteSchemaCertificateDigest: requestLedgerStateTestDigest("fusion route certificate"),
 		MaxPendingWaveBytes:          requestledger.MaxPendingWaveRecordBytes,
 		MaxContinuationBytes:         requestledger.MaxContinuationRecordBytes,
@@ -235,7 +254,7 @@ func homeLedgerHead(t *testing.T, fixture machineFixture, seed byte) (requestled
 	if err != nil || head.Phase != requestledger.PhaseSealed {
 		t.Fatalf("inline head phase=%d err=%v", head.Phase, err)
 	}
-	return head, binding
+	return head
 }
 
 var homeLedgerPinNode = id128(0xd4)
@@ -330,6 +349,7 @@ func TestRequestLedgerCreateAcquireMatchesItsSequence(t *testing.T) {
 		sequencePin.AcquireApplied, sequencePin.LeaseApplied, sequencePin.LastApplied
 	normalized.AcquireAuthorityDigest, normalized.CurrentAuthorityDigest, normalized.LastCommandDigest =
 		sequencePin.AcquireAuthorityDigest, sequencePin.CurrentAuthorityDigest, sequencePin.LastCommandDigest
+	normalized.HolderSession, normalized.HolderEpoch = sequencePin.HolderSession, sequencePin.HolderEpoch
 	if normalized != sequencePin {
 		t.Fatalf("fused pin %+v differs from the sequence's %+v beyond the named fields", fusedPin, sequencePin)
 	}
@@ -408,81 +428,16 @@ func seedTerminalStage(t *testing.T, m *homeLedgerMachine, seed byte) (requestle
 	t.Helper()
 	head, binding := homeLedgerHead(t, m.fixture, seed)
 	applySessionOpen(t, m.fixture.machine, 2, executionPinSessionPrototype(m.fixture.binding, homeLedgerPinNode))
-	m.next = 3
+	applyLedgerCreate(t, m.fixture.machine, m.fixture.binding, normalMeta(3), head)
+	m.next = 4
 	acquire, _ := homeLedgerAcquire(t, binding, 1)
-	m.applyAt(3, raftmodel.EntryStamp{}, executionPinCommand(m.fixture.binding, homeLedgerPinNode, 2, 2, acquire))
+	m.applyAt(4, raftmodel.EntryStamp{}, executionPinCommand(m.fixture.binding, homeLedgerPinNode, 2, 2, acquire))
 	pin, found, err := m.fixture.machine.LookupExecutionPin(acquire.PinID)
 	if err != nil || !found {
 		t.Fatal("acquire", err)
 	}
-	head, continuation := seedTerminalLedgerRows(t, m, head)
+	head, continuation := m.advanceToTerminalStage(head)
 	return head, continuation, pin
-}
-
-// seedTerminalLedgerRows writes, in one entry at m.next, the ledger records of
-// head at the stage where only the terminal remains: route pin acquired and
-// released, the final wave's continuation recorded.
-func seedTerminalLedgerRows(t *testing.T, m *homeLedgerMachine, head requestledger.HeadRecord) (requestledger.HeadRecord, requestledger.ContinuationRecord) {
-	t.Helper()
-	cursor := []byte("ledger-home fusion cursor")
-	step := requestledger.StepRef{
-		TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
-		TargetOffset: 0, TargetLength: 1, CommandOffset: 1, CommandLength: 1,
-		TargetDigest:  requestLedgerStateTestDigest("target"),
-		CommandDigest: requestLedgerStateTestDigest("command"),
-	}
-	pending, err := requestledger.NewPendingWave(head, requestledger.PayloadBuildRecord{}, 2, []requestledger.StepRef{step})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}); err != nil {
-		t.Fatal(err)
-	}
-	continuation, err := requestledger.NewContinuation(head, pending, 3, 11, cursor, []byte("ledger-home fusion observation"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.AdvancePending(head, pending, continuation); err != nil {
-		t.Fatal(err)
-	}
-	home, _ := requestledger.Home(head.Key)
-	headRaw, _ := requestledger.AppendHead(nil, head)
-	continuationRaw, _ := requestledger.AppendContinuation(nil, continuation)
-	openKey, err := requestledger.AppendOpenRequestKey(nil, head.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows := []transactionRowMutation{
-		newTransactionPut(requestledger.AppendHeadKey(nil, home, head.KeyDigest), headRaw),
-		newTransactionPut(requestledger.AppendContinuationKey(nil, home, head.KeyDigest), continuationRaw),
-		newTransactionPut(openKey, requestLedgerOpenRequestValue[:]),
-	}
-	sort.Slice(rows, func(i, j int) bool { return bytes.Compare(rows[i].key, rows[j].key) < 0 })
-	machine := m.fixture.machine
-	scan := newRequestLedgerImageScanner(machine.options.RequestLedgerCapacityBytes,
-		machine.options.RequestLedgerCleanupReserveBytes, machine.options.RequestLedgerRange)
-	for _, row := range rows {
-		if row.key[0] == requestledger.OpenRequestStoragePrefix {
-			err = scan.observeOpenRequest(row.key, row.value)
-		} else {
-			err = scan.observe(row.key, row.value)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err = scan.finish(State{RequestLedgerRows: scan.rows, RequestLedgerResidentBytes: scan.resident,
-		RequestLedgerReservedBytes: scan.reserved}); err != nil {
-		t.Fatal(err)
-	}
-	meta := normalMeta(m.next)
-	next := machine.nextState(meta, RecordNormal, normalEntryDigest(meta, []byte("terminal-stage fixture")))
-	next.RequestLedgerRows, next.RequestLedgerResidentBytes, next.RequestLedgerReservedBytes = scan.rows, scan.resident, scan.reserved
-	if err = machine.persistTransitionRows(next, nil, commandPlan{dataChainDigest: next.DataChainDigest}, rows); err != nil {
-		t.Fatal(err)
-	}
-	m.next++
-	return head, continuation
 }
 
 type terminalScript struct {
@@ -618,10 +573,11 @@ func TestRequestLedgerPrepareReleaseCompleteMatchesItsSequence(t *testing.T) {
 		t.Fatalf("fused completion %+v, Complete's %+v", got, want)
 	}
 	requireSameHomeLedger(t, "prepare-release-complete", head.Key, unfused, fused)
-	sequencePin, _, _ := unfused.fixture.machine.LookupExecutionPin(pin.PinID)
-	releasedPin, _, _ := fused.fixture.machine.LookupExecutionPin(pin.PinID)
-	if releasedPin != sequencePin || releasedPin.Status != executionpin.StatusReleased {
-		t.Fatalf("fused pin %+v, sequence's %+v", releasedPin, sequencePin)
+	// Both release the pin and delete its record.
+	_, sequenceFound, _ := unfused.fixture.machine.LookupExecutionPin(pin.PinID)
+	_, fusedFound, _ := fused.fixture.machine.LookupExecutionPin(pin.PinID)
+	if sequenceFound || fusedFound {
+		t.Fatalf("released pin retained: fused %t, sequence %t", fusedFound, sequenceFound)
 	}
 
 	// A lost reply: the exact command again is an exact duplicate.

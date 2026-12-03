@@ -71,7 +71,7 @@ func TestRouteGateCommandRequiresTopologyAuthority(t *testing.T) {
 	command.RouteGate = testRouteGateDrain(t)
 	for _, class := range []CommandAuthorityClass{
 		CommandAuthorityData, CommandAuthorityMembershipStableData,
-		CommandAuthorityRequestLedger, CommandAuthorityExecutionPin, CommandAuthorityExecutionSession,
+		CommandAuthorityRequestLedger, CommandAuthorityExecutionSession,
 	} {
 		command.AuthorityClass = class
 		if _, err := AppendCommand(nil, command); err == nil {

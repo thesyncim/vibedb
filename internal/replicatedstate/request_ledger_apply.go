@@ -1102,10 +1102,6 @@ func planRequestLedgerReleaseSchemaPin(
 	if err != nil {
 		return plan, err
 	}
-	encodedPin, err := executionpin.AppendRecord(nil, transition.Record)
-	if err != nil {
-		return plan, ErrExecutionPinStateCorrupt
-	}
 	materialized := materializedRequestLedgerRows(rows)
 	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
 	if !ok {
@@ -1117,8 +1113,12 @@ func planRequestLedgerReleaseSchemaPin(
 		return plan, ErrStateCorrupt
 	}
 	key := requestledger.AppendSchemaPinReleaseKey(nil, command.Home, command.KeyDigest)
+	// The release proof above is the pin's last use: the schema-pin release
+	// row keeps it, and the pin record and its active row end here. A later
+	// command for this pin finds no record and no Sealed head, so it is
+	// refused (see planExecutionPinCommand).
 	pinKey, activeKey := executionPinRecordStorageKey(pin.PinID), executionPinActiveStorageKey(pin)
-	plan.rows = append(plan.rows, newTransactionPut(key, encodedRelease), newTransactionPut(pinKey[:], encodedPin), newTransactionDelete(activeKey[:]))
+	plan.rows = append(plan.rows, newTransactionPut(key, encodedRelease), newTransactionDelete(pinKey[:]), newTransactionDelete(activeKey[:]))
 	// The released pin no longer needs the session its lease was installed
 	// through; reclaim it in this entry.
 	plan.rows, err = appendReleasedPinHolderReclaim(
@@ -1127,8 +1127,10 @@ func planRequestLedgerReleaseSchemaPin(
 	if err != nil {
 		return plan, err
 	}
+	plan.pinDelta.records = -1
 	plan.pinDelta.active = -1
-	plan.pinDelta.resident = -int64(executionPinActiveStorageKeyBytes + executionPinActiveValueBytes)
+	plan.pinDelta.resident = -int64(executionPinRecordStorageKeyBytes+executionpin.RecordBytes) -
+		int64(executionPinActiveStorageKeyBytes+executionPinActiveValueBytes)
 	plan.delta.rows++
 	plan.delta.residentBytes += int64(len(key) + len(encodedRelease))
 	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)

@@ -222,19 +222,30 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   answer an exact retry of the pin Acquire, Renew or Recover its gateway
   proposed. The ledger-home group ends it without that gateway. An applied
   Acquire, Renew or Recover names its session and epoch in the pin record as
-  the lease's holder. Through an execution session, an Acquire or Recover
-  must install its own authenticated proposer (the command's authority node)
-  as controller and a Renew must renew a lease that proposer holds; any
-  other is refused as an index conflict and moves neither the lease nor its
-  holder. The session rows bind no principal of their own, so this check on
-  the wire-authenticated authority node is what ties a holder session to
-  its controller. The entry that installs a lease through another session
-  (a takeover), and the terminal entry that releases the pin, delete the
+  the lease's holder. An Acquire or Recover must install the pin command's
+  authority node as controller and a Renew must renew a lease whose
+  recorded controller is that node; any other is refused as an index
+  conflict and moves neither the lease nor its holder. The shard service
+  admits a pin command only when its authority node and generation equal
+  the request's authority, and that authority must hold the execution-pin
+  capability under the service's authorization policy; the request's
+  authenticated peer is either that authority itself or holds the delegate
+  capability. The session rows bind no principal of their own, so this
+  check, against a node the shard service authorized for the request, is
+  what ties a holder session to its controller. An execution session holds at most one pin: a session that
+  already holds one is refused as an index conflict when it commands any pin
+  that does not name it as holder, so it never becomes the holder of a
+  second. The entry that installs a lease through another session (a
+  takeover), and the terminal entry that releases the pin, delete the
   previous holder's session: header, retry slots, authority binding and
   their fence references, in that same entry, with no extra proposal or
-  scan. A Release or Expire proposed through the holder's own session
-  instead returns that session to the non-holder state, with a lapse
-  deadline 120 s after that entry's clock. A session that never holds a pin
+  scan. A pin session never ends its pin (see the next item), so a holder
+  session ends by such a takeover, by that terminal entry, or by its own
+  gateway retiring and releasing it. A pin transition that changes nothing applies
+  only as a replay of the command that last wrote the record; an Acquire
+  that merely matches a lease another command installed (a sessionless
+  Create-and-Acquire's) is refused as an index conflict, so every applied
+  slot's proof is one the record rebuilds. A session that never holds a pin
   (its gateway died after opening it, or its Recover lost) gets a lapse deadline 120 s after its Open on the
   commit clock, kept in a deadline-ordered lapse row. Nothing deletes it at
   its deadline: the next accepted session Open does, lazily. Every accepted
@@ -264,7 +275,57 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   for its pin session deletes the local journal and opens a fresh session,
   and its terminal cleanup, refused the same way, deletes only the journal.
   Reopen and snapshot
-  install check every lapse row against its session header.
+  install check every lapse row against its session header, and that every
+  held session is named, at its epoch, by exactly one pin record and every
+  pin record's holder that exists at the named epoch is held: an applied
+  pin slot's completion is rebuilt from that record.
+- **Pin-record lifetime is the request's:** a pin record exists from its
+  request's acquisition to the terminal entry that releases the pin. That
+  entry keeps the release proof in the schema-pin release row (Complete's
+  terminal and the ACK bind it) and deletes the pin record and its active
+  row; nothing reads a released pin afterwards. A pin is acquired only for
+  a request that is Sealed on the ledger-home group: an Acquire through a
+  pin session of a pin that has no record applies only when the group holds
+  a Sealed head whose request and pin digests are the binding's, and a
+  Create-and-Acquire creates its head in the same entry. A request never
+  returns to Sealed after its terminal, and after ACK collection its issuer
+  high-water refuses its Create, so a late or replayed Acquire of a deleted
+  pin, or one that reuses a request key with another binding, is refused
+  and writes nothing; a Renew or Recover finds no record and is refused. A
+  pin session never releases or expires a pin: those commands are refused.
+  The fault-free write is unchanged in proposals and round trips. The
+  shard refuses an Acquire, Renew or Recover its pin's state refuses at
+  admission with its own refusal, `ExecutionPinRefused`, which nothing
+  else answers; apply refuses the same transition as an index conflict
+  when the terminal entry lands between admission and apply. A gateway
+  whose transition is refused either way reads the pin again. A pin still
+  present means it lost a compare-and-set, and it continues from that read;
+  an absent pin means the request ended (its terminal entry deleted the
+  pin) or never sealed this binding, so the drive stops with a conflict
+  and the caller reads the request head again, returning the outcome the
+  terminal retained. A client call that races another controller's
+  terminal therefore gets the request's committed or aborted outcome, not
+  an error. A full proposal queue or apply profile is an admission bound,
+  a different refusal: nothing was proposed and it says nothing about the
+  pin, so the gateway retries the transition within the caller's deadline
+  (a call without one, or a recovery attempt, reports the bound at once)
+  and never reads it as an ended request. A transition retried from the
+  session journal after a lost reply cannot be settled by a refusal before
+  Raft, since the first attempt may still apply: it stays unknown, and the
+  caller's read of the request head shows the outcome of a request that
+  ended meanwhile.
+  The group holds at most 1,048,576 pins at once (a bound on requests in
+  flight); an Acquire over it is refused before Raft as an admission bound
+  and handled like any other until requests finish.
+- **Session identities end with their sessions:** a session's authority
+  binding records the class its identity is bound to and is deleted in the
+  entry that releases or reclaims the session, so a client that churns
+  identities leaves nothing behind. Every session epoch is its Open's applied
+  index and the group's session-epoch high-water covers every epoch it ever
+  issued, so a command of a released session is refused as retry-retired
+  whether or not its identity was bound again, and a later Open of the
+  identity gets a later epoch. While a session lives its identity cannot
+  open a session of another class.
 - **Replies that name the next head:** every ledger completion already
   carries a state digest of the record its operation wrote. After an
   Advance or a payload-cleanup chunk the gateway derives the next head with

@@ -17,11 +17,8 @@ import (
 	"errors"
 )
 
-const MaxRetainedRecords = uint64(1 << 20)
-
 var (
 	ErrCorrupt = errors.New("executionpin: corrupt canonical record")
-	ErrBound   = errors.New("executionpin: bounded state exhausted")
 
 	pinIdentityDomain = []byte("vibedb/logical-execution-pin/identity\x00")
 	bindingDomain     = []byte("vibedb/logical-execution-pin/binding\x00")
