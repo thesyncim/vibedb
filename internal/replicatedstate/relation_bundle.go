@@ -193,7 +193,7 @@ func validateBundleTransactionProfile(
 	if err != nil {
 		return err
 	}
-	requiredBytes := int64(releaseSystemBytes)
+	requiredBytes := int64(max(releaseSystemBytes, sessionOpenBaseBytes()+executionSessionReclaimBytes(options.RetryWindow)))
 	if int64(hotSystemBytes) > math.MaxInt64-relationBytes {
 		return ErrInvalidOptions
 	}
@@ -219,8 +219,10 @@ func validateBundleTransactionProfile(
 // one historical fence when overwriting an old slot. Session open publishes
 // state, authority, session and slot but no relation batch. Release deletes one
 // session header and every retry slot, updates or deletes at most one historical
-// fence per slot, and publishes state. A reserved transition capture contributes
-// one additional private row to every shape.
+// fence per slot, and publishes state. A pin transition, and a session Open,
+// may also delete another execution session whole (executionSessionReclaimFloor).
+// A reserved transition capture contributes one additional private row to
+// every shape.
 func RequiredBundleTransactionDocuments(
 	relationDocuments int,
 	retryWindow uint16,
@@ -230,7 +232,7 @@ func RequiredBundleTransactionDocuments(
 		retryWindow == 0 || retryWindow > MaxSessionRetryWindow {
 		return 0, ErrInvalidOptions
 	}
-	required := max(3*int(retryWindow)+3, relationDocuments+4, 4)
+	required := max(3*int(retryWindow)+3, executionSessionReclaimFloor(retryWindow), relationDocuments+4, 4)
 	if reservedCapture {
 		required++
 	}

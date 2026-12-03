@@ -122,7 +122,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 			}
 		default:
 			e.metaMu.Unlock()
-			return nil, ErrBounds
+			return nil, errBoundsReclaimSealPending
 		}
 	}
 	if e.closing {
@@ -132,7 +132,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	if e.log != nil && e.log.metadata != nil && (e.log.metadata.slot.ReclaimPhase != reclaimNone || e.log.metadata.slot.RetiredCheckpointCount != 0) {
 		if e.cleanupTicket != nil || e.maintenanceBusy || e.log.usable() != nil || e.log.metadata.slot.HasPending {
 			e.metaMu.Unlock()
-			return nil, ErrBounds
+			return nil, errBoundsReclaimBusy
 		}
 		slot := e.log.metadata.slot
 		if slot.ReclaimPhase == reclaimPrepared {
@@ -201,7 +201,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	}
 	if e.maintenanceBusy || e.log == nil || e.log.usable() != nil || e.log.metadata == nil || e.log.metadata.needsHealing || e.log.metadata.slot.HasPending || e.log.metadata.slot.ReclaimPhase != reclaimNone {
 		e.metaMu.Unlock()
-		return nil, ErrBounds
+		return nil, errBoundsReclaimBusy
 	}
 	limit := min(e.reclaimMaxSegments, maxRetiredSegments)
 	cut := 0
@@ -220,7 +220,7 @@ func (e *Engine) beginReclaim() (*reclaimTicket, error) {
 	}
 	if !reclaimThresholdReachedWithMinimum(cut, limit, usedBytes, e.log.state.SegmentCapacity, e.reclaimMinSegments) {
 		e.metaMu.Unlock()
-		return nil, ErrBounds
+		return nil, errBoundsReclaimThreshold
 	}
 	e.maintenanceBusy = true
 	baseSlot := e.log.metadata.slot

@@ -205,7 +205,7 @@ func newPersistentSessionLifecycleStore(
 	window uint16,
 ) *persistentSessionLifecycleStore {
 	t.Helper()
-	systemDocuments := max(7, 3*int(window)+3)
+	systemDocuments := max(7, 3*int(window)+3, executionSessionReclaimFloor(window))
 	store := &persistentSessionLifecycleStore{
 		dir:           t.TempDir(),
 		systemOptions: durable.Options{OpaqueValues: true, MaxBatchDocuments: systemDocuments, MaxDocumentBytes: MaxStateEnvelopeBytes},

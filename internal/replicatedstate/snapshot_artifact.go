@@ -1756,6 +1756,13 @@ func consumeSnapshotArtifactRows(
 					return false, errors.Join(err,
 						fmt.Errorf("%w: historical session fence", ErrSnapshotArtifact))
 				}
+			case isExecutionSessionLapseKey(key):
+				// The state counts lapse rows; the opened candidate matches
+				// each to its session header.
+				if _, _, _, err := openExecutionSessionLapseRow(key, value); err != nil {
+					return false, errors.Join(err,
+						fmt.Errorf("%w: execution-session lapse row", ErrSnapshotArtifact))
+				}
 			case len(key) == sha256.Size+1 && key[0] == 1:
 			case len(key) == sha256.Size+3 && key[0] == 2:
 			case len(key) == sha256.Size+1 && key[0] == 3:
