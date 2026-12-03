@@ -859,7 +859,7 @@ func TestDurableRequestDistributedRunnerRecoversPrepareConflictWitnessBeforeDeci
 		wantConflict  bool
 	}{
 		{name: "target_released_conflict_witness"},
-		{name: "target_aborted_partial_abort", overrideState: distributedtxn.TargetAborted, overrideRev: 3},
+		{name: "corrupt_target_aborted_rejected", overrideState: distributedtxn.TargetAborted, overrideRev: 3, wantConflict: true},
 		{name: "corrupt_target_applied_rejected", overrideState: distributedtxn.TargetApplied, overrideRev: 3, wantConflict: true},
 		{name: "corrupt_target_staged_rejected", overrideState: distributedtxn.TargetStaged, overrideRev: 1, wantConflict: true},
 	} {

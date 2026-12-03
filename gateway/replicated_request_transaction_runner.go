@@ -570,12 +570,12 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 					if err := progress.state.notePrepare(result.Records[0].PrepareTimestamp); err != nil {
 						return err
 					}
-				case distributedtxn.TargetReleased, distributedtxn.TargetAborted:
+				case distributedtxn.TargetReleased:
 					// A fused prepare conflict (ResultIndexConflict) persists a
 					// compact TargetReleased witness (rev=3), and a partial abort
-					// may already have transitioned a target to TargetAborted or
-					// TargetReleased. Preserve the abort branch so decide() aborts
-					// the coordinator and finish() unlocks earlier prepared targets.
+					// may already have released a target. Preserve the abort
+					// branch so decide() aborts the coordinator and finish()
+					// unlocks earlier prepared targets.
 					progress.state.conflict = true
 				default:
 					return ErrDurableRequestConflict

@@ -76,10 +76,10 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   arrives while the drain is pending or active votes no (SQLSTATE 40001 to
   the client), so new transactions never starve a drain and no wave of a
   prepared transaction waits behind one. Release-direction commands are
-  never refused. A schema DDL that copies rows (`ADD COLUMN`,
-  `CREATE INDEX`) meets a prepared transaction before its drain: the shadow
-  copy it builds on every replica ahead of `BeginExclusive` is refused while
-  the group holds a transaction intent and is retried until none remains
+  never refused. `ADD COLUMN` meets a prepared transaction before its
+  drain: the shadow copy it builds on every replica ahead of
+  `BeginExclusive` is refused while the group holds a transaction intent
+  and is retried until none remains
   (`TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite` abandons a
   prepared two-group write through `VIBEDB_QUALIFICATION_ABANDON_DECISION`;
   the `ALTER TABLE` waits while it is prepared and completes once the

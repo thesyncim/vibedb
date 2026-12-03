@@ -1039,11 +1039,7 @@ func transactionControlValid(control TransactionControl) bool {
 		if control.PrepareResultCode == 0 {
 			return false
 		}
-		if control.PrepareResultCode == 0 && control.CoordinatorTargetOrdinal != 0 {
-			return false
-		}
-		if control.PrepareResultCode != 0 &&
-			control.CoordinatorTargetOrdinal >= control.PayloadCount {
+		if control.CoordinatorTargetOrdinal >= control.PayloadCount {
 			return false
 		}
 		return (control.PayloadKind == distributedtxn.ReplicatedPayloadCoordinator ||

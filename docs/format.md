@@ -142,10 +142,13 @@ builds fail closed.
   A route gate is one exclusive drain per group, driven by BeginExclusive
   (route-gate operation 1), ReleaseExclusive (2) and CompactReleased (3)
   under topology authority. Its status, every transition outcome and its
-  head row are 132 bytes each and carry the group's prepared-participant
-  count (`HeldTransactions`, at byte 120); the drain is active only once that
-  count and the pin counters are zero, and no command creates a pin. A
-  route-gate result row is 232 bytes. Request-ledger rows use storage
+  head row are 132 bytes each. The status and outcomes carry the group's
+  prepared-participant count (`HeldTransactions`, at byte 120); the head
+  row stores that field as zero and stores a drain held only by prepared
+  participants as active, because the count is rebuilt from the
+  transaction controls on every open. A drain is active once that count
+  and the pin counters are zero; no command creates a pin. A route-gate
+  result row is 232 bytes. Request-ledger rows use storage
   kinds head (1), plan page (2), pending wave (3), terminal (4), ACK (5),
   continuation (6), payload chunk (7), payload build (8), prepared terminal
   (9) and schema-pin release (10). A pending-wave record has a 224-byte
