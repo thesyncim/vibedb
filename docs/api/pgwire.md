@@ -118,7 +118,7 @@ SELECT pg_stat_statements_reset();
   single-copy, or distributed-snapshot reads) refuses `follower` and `stale`
   with `0A000`. A `follower` read, or a `stale` read whose cut no replica has
   closed, needs a leader barrier; while its group has no reachable leader it
-  fails with `XX000` (`gateway: replicated shard has no reachable leader`),
+  fails with `40001` (`gateway: replicated shard has no reachable leader`),
   never with a read-cut-not-closed error.
 - **Read staleness:** `SET vibedb.read_staleness = '3s'` is the bound `stale`
   reads use (default `3s`, minimum `700ms`). The syntax is
@@ -154,7 +154,20 @@ SELECT pg_stat_statements_reset();
   and a value of the wrong type `23514`. Such a write fails identically on
   every retry and is never retried by the gateway. `40001` stays the code for
   concurrency: a block that lost a write-write race, a row held by another
-  transaction's intent, or a failed compare-and-set.
+  transaction's intent, or a failed compare-and-set. When a replica group
+  stays unavailable through the gateway's own retries (no reachable leader,
+  a stale serving fence, or a replica below the requested applied index),
+  the class states what is proven: `40001` means proven not applied, so the
+  same statement can be retried unchanged; `40003` means it may have
+  applied. A read is always `40001`, since a read applies nothing; inside a
+  transaction block that buffers its writes the block's writes are only sent
+  at `COMMIT`, so the `40001` aborts the block with nothing applied and the
+  whole block can be retried. An autocommit write is `40001` only when its
+  one durable request reports it was never admitted (including a request
+  lane that could not be opened); a write that lost its group after the
+  request was sent, a read-then-write rewrite, and a block's `COMMIT` are
+  `40003`. A statement whose own `statement_timeout` or cancellation fired
+  keeps `57014`, except a write that may have applied, which is `40003`.
 
 ## Parameters, results, and default bounds
 
