@@ -294,6 +294,18 @@ func ExecuteReplicatedMoveStep(
 		record.Cursor[3] == replicaMoveCursorExecuting && action.Kind == ActionAwaitLeader && !executingEvidenceOK {
 		return Action{}, fmt.Errorf("%w: cannot replace executing action while leader is unavailable", ErrReplicatedMove)
 	}
+	// The ownership step and source retirement are journaled by step on the
+	// node that runs them, which refuses any other step for the same
+	// operation. Once dispatched, such an action settles only under the step
+	// it was dispatched with. A passive wait Reconcile derives meanwhile (a
+	// busy group briefly shows the target behind the leader's publication)
+	// proves neither that the action applied nor that it cannot: wait without
+	// replacing the witness, and retry or advance from the next observation.
+	if record.State == gateway.ReplicatedOperationRunning && record.Cursor[3] == replicaMoveCursorExecuting &&
+		stepJournaledReplicaMoveAction(ActionKind(record.Cursor[0])) && !sameAction &&
+		passiveReplicaMoveAction(action.Kind) {
+		return action, nil
+	}
 	if executingEvidenceOK && action.Kind == ActionAwaitLeader && !sameAction {
 		return action, nil
 	}
@@ -534,6 +546,12 @@ func replicaMoveActionCursor(
 
 func sameReplicaMoveAction(left, right [8]uint64) bool {
 	return left[0] == right[0] && left[1] == right[1] && left[2] == right[2]
+}
+
+// stepJournaledReplicaMoveAction reports the actions the executing node
+// journals under their exact step (replicaaction): a retry must reuse it.
+func stepJournaledReplicaMoveAction(kind ActionKind) bool {
+	return kind == ActionAdvanceOwnership || kind == ActionRetireSource
 }
 
 func passiveReplicaMoveAction(kind ActionKind) bool {

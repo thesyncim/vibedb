@@ -21,7 +21,7 @@ func rf3RetirementRecoveryRecord(intent gateway.GroupEnrollmentIntent) replicaac
 			Operation: [32]byte{31}, Step: [32]byte{32}, Kind: replicaaction.SourceRetirement,
 			Fence: raftservice.ServingFence{Group: intent.Group,
 				AllocationGeneration: uint64(intent.AllocationGeneration), Command: intent.ExpectedCommand,
-				MemberID: intent.Target.Member, StoreID: intent.Target.StoreID, NodeIncarnation: 2, Term: 3},
+				MemberID: intent.Target.Member, StoreID: intent.Target.StoreID, Term: 3},
 			SourceMember: intent.Target.Member, TargetMember: 5,
 		},
 		Revision: 1, State: replicaaction.Running,

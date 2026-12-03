@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -39,7 +40,7 @@ func (journal *memoryJournal) PublishReplicaAction(_ context.Context, expected u
 	if (!found && expected != 0) || (found && current.Revision != expected) {
 		return ErrConflict
 	}
-	if found && !equalRequest(current.Request, record.Request) && !restartRetirementRequest(current.Request, record.Request) {
+	if found && !equalRequest(current.Request, record.Request) {
 		return ErrConflict
 	}
 	journal.records[replicaActionJournalKey(record.Request.Operation, record.Request.Kind)] = Record{Request: cloneRequest(record.Request), Revision: record.Revision, State: record.State}
@@ -50,18 +51,29 @@ func (journal *memoryJournal) PublishReplicaAction(_ context.Context, expected u
 	return nil
 }
 
+// fakeOwner hosts one local runtime. identity and term are its live runtime
+// observations; a test restarts it by advancing identity.NodeIncarnation and
+// moves leadership by advancing term. A zero identity means the group is not
+// hosted. Every proposal records the fence it was bound to.
 type fakeOwner struct {
 	mu             sync.Mutex
 	state          replicatedstate.State
+	identity       raftmember.RuntimeIdentity
+	term           uint64
 	proposals      int
+	fences         []raftservice.ServingFence
 	applyOnPropose bool
 	retirements    int
 }
 
-func (owner *fakeOwner) ProposeOwnershipTransition(_ context.Context, _ raftservice.ServingFence, raw []byte) error {
+func (owner *fakeOwner) ProposeOwnershipTransition(_ context.Context, fence raftservice.ServingFence, raw []byte) error {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
 	owner.proposals++
+	owner.fences = append(owner.fences, fence)
+	if fence.NodeIncarnation != owner.identity.NodeIncarnation || fence.Term != owner.term {
+		return raftservice.ErrServingFence
+	}
 	if owner.applyOnPropose {
 		view, _ := replicatedstate.OpenOwnershipTransition(raw)
 		owner.state.Binding.OwnershipEpoch = view.ToOwnershipEpoch
@@ -74,7 +86,23 @@ func (owner *fakeOwner) ProposeOwnershipTransition(_ context.Context, _ raftserv
 func (owner *fakeOwner) ObserveReplica(_ context.Context, _ raftmember.GroupKey, _ uint64) (raftservice.ReplicaObservation, error) {
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	return raftservice.ReplicaObservation{Publication: raftmodel.Publication{ReplicaSetVersion: owner.state.ReplicaSetVersion}, State: owner.state}, nil
+	if owner.identity == (raftmember.RuntimeIdentity{}) {
+		return raftservice.ReplicaObservation{}, multiraft.ErrGroupNotFound
+	}
+	return raftservice.ReplicaObservation{Identity: owner.identity,
+		Status:      raftmember.RuntimeStatus{MemberID: owner.identity.MemberID, LeaderID: owner.identity.MemberID, Term: owner.term},
+		Publication: raftmodel.Publication{ReplicaSetVersion: owner.state.ReplicaSetVersion}, State: owner.state}, nil
+}
+
+// host makes owner serve the exact replica request names at incarnation and
+// term.
+func (owner *fakeOwner) host(request Request, incarnation, term uint64) {
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	owner.identity = raftmember.RuntimeIdentity{Group: request.Fence.Group,
+		AllocationGeneration: request.Fence.AllocationGeneration, MemberID: request.Fence.MemberID,
+		StoreID: request.Fence.StoreID, NodeIncarnation: incarnation}
+	owner.term = term
 }
 func (owner *fakeOwner) RetireReplicaSource(_ context.Context, _ raftservice.ReplicaRetirementRequest) error {
 	owner.mu.Lock()
@@ -84,6 +112,12 @@ func (owner *fakeOwner) RetireReplicaSource(_ context.Context, _ raftservice.Rep
 }
 
 func actionFixture(t *testing.T, kind Kind) Request {
+	return actionFixtureAt(t, kind, 43)
+}
+
+// actionFixtureAt builds the fixture fenced at replicaSet; an ownership
+// transition expects that replica-set version.
+func actionFixtureAt(t *testing.T, kind Kind, replicaSet uint64) Request {
 	t.Helper()
 	binding := replicatedstate.Binding{Distribution: "accounts", Shard: "s-7", TopologyRecoveryEpoch: 3,
 		AllocationGeneration: 5, ActivePolicyGeneration: 7, ProtectionEpoch: 11,
@@ -99,10 +133,10 @@ func actionFixture(t *testing.T, kind Kind) Request {
 	request.Fence = raftservice.ServingFence{Group: raftmember.GroupKey{ClusterID: binding.ClusterID,
 		ClusterIncarnation: binding.ClusterIncarnation, TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch,
 		ShardIncarnation: binding.ShardIncarnation, GroupID: binding.GroupID}, AllocationGeneration: binding.AllocationGeneration,
-		MemberID: 3, NodeIncarnation: 29, Term: 31}
+		MemberID: 3}
 	request.Fence.StoreID[0] = 41
 	request.Fence.Command = raftservice.CommandFence{
-		ReplicaSetVersion: 43, ActivePolicyGeneration: binding.ActivePolicyGeneration,
+		ReplicaSetVersion: replicaSet, ActivePolicyGeneration: binding.ActivePolicyGeneration,
 		ProtectionEpoch: binding.ProtectionEpoch, OwnershipEpoch: binding.OwnershipEpoch,
 		SchemaGeneration: binding.SchemaGeneration, RoutingVersion: binding.RoutingVersion,
 		RouteGeneration: binding.RouteGeneration}
@@ -118,12 +152,21 @@ func actionFixture(t *testing.T, kind Kind) Request {
 			t.Fatal(err)
 		}
 	} else {
+		// The retirement fence names the controller-journaled removal term.
 		request.Fence.MemberID = request.SourceMember
+		request.Fence.Term = 31
 	}
 	return request
 }
 
+// ownerFor hosts request's replica at incarnation 29 and term 31.
 func ownerFor(request Request) *fakeOwner {
+	owner := ownerState(request)
+	owner.host(request, 29, 31)
+	return owner
+}
+
+func ownerState(request Request) *fakeOwner {
 	view, _ := replicatedstate.OpenOwnershipTransition(request.Command)
 	return &fakeOwner{state: replicatedstate.State{Binding: replicatedstate.Binding{
 		ClusterID: view.ClusterID, ClusterIncarnation: view.ClusterIncarnation,
@@ -152,8 +195,8 @@ func TestRequestCodecCanonicalRoundTripAndBounds(t *testing.T) {
 		t.Fatalf("canonical rebuild differs: %v", err)
 	}
 	for _, corrupt := range []func([]byte){
-		func(b []byte) { b[9] = 1 }, func(b []byte) { b[152] = 1 }, func(b []byte) { b[324] = 1 },
-		func(b []byte) { b[320]++ },
+		func(b []byte) { b[9] = 1 }, func(b []byte) { b[152] = 1 }, func(b []byte) { b[316] = 1 },
+		func(b []byte) { b[312]++ },
 	} {
 		candidate := append([]byte(nil), raw...)
 		corrupt(candidate)
@@ -201,6 +244,7 @@ func TestOwnershipUnknownOutcomeSettlesOnExactReplay(t *testing.T) {
 func TestRetirementIsJournaledAndIdempotent(t *testing.T) {
 	request := actionFixture(t, SourceRetirement)
 	owner := new(fakeOwner)
+	owner.host(request, 29, 31)
 	journal := &memoryJournal{records: make(map[[32]byte]Record), publishUnknown: true}
 	service := testService(t, journal, owner)
 	record, err := service.Execute(context.Background(), request)

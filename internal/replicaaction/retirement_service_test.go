@@ -75,10 +75,15 @@ func TestRetirementServiceDurablyAuthorizesBeforeCloseAndCleanup(t *testing.T) {
 			return nil
 		},
 	}
+	owner.host(request, 29, 31)
 	service := testService(t, journal, owner)
 	service.retirementProof = func(_ context.Context, observed Request) (raftservice.ReplicaRetirementProof, error) {
 		requireRetirementJournalState(t, journal, request, Running, 1)
-		if !equalRequest(observed, request) {
+		// The proof is fetched for the fence the Owner validates: the request's
+		// identity bound to the live source incarnation.
+		identity := observed
+		identity.Fence.NodeIncarnation = 0
+		if observed.Fence.NodeIncarnation != 29 || !equalRequest(identity, request) {
 			t.Fatal("proof fetched for a different retirement")
 		}
 		events = append(events, "proof")
@@ -137,6 +142,7 @@ func TestRetirementServiceDoesNotCrossUncertainJournalBoundaries(t *testing.T) {
 					return nil
 				},
 			}
+			owner.host(request, 29, 31)
 			service := testService(t, journal, owner)
 			service.retirementProof = func(context.Context, Request) (raftservice.ReplicaRetirementProof, error) {
 				proofs++
@@ -176,157 +182,6 @@ func TestRetirementServiceDoesNotCrossUncertainJournalBoundaries(t *testing.T) {
 			record, err := service.Execute(t.Context(), retirementServiceRequest(t, "127.0.0.1:4321"))
 			if err != nil || record.State != Complete || record.Revision != 3 || closes != 1 || cleanups != 1 {
 				t.Fatalf("settled retry=%+v close=%d cleanup=%d err=%v", record, closes, cleanups, err)
-			}
-		})
-	}
-}
-
-func TestRetirementServiceRebindsNewerSourceIncarnationAfterStaleRetry(t *testing.T) {
-	journal, err := OpenFileJournal(t.TempDir(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer journal.Close()
-	request := retirementServiceRequest(t, "127.0.0.1:1234")
-	validations := 0
-	retirements := 0
-	owner := &retirementBoundaryOwner{
-		validate: func(_ context.Context, retirement raftservice.ReplicaRetirementRequest) error {
-			validations++
-			if validations == 1 {
-				return raftservice.ErrServingFence
-			}
-			if retirement.Fence.NodeIncarnation != request.Fence.NodeIncarnation+1 {
-				t.Fatalf("retry fence incarnation=%d", retirement.Fence.NodeIncarnation)
-			}
-			return nil
-		},
-		retire: func(_ context.Context, retirement raftservice.ReplicaRetirementRequest) error {
-			if !retirement.Authorized {
-				t.Fatal("successful retry reached close without durable authorization")
-			}
-			retirements++
-			return nil
-		},
-	}
-	service := testService(t, journal, owner)
-	service.retirementProof = func(context.Context, Request) (raftservice.ReplicaRetirementProof, error) {
-		return raftservice.ReplicaRetirementProof{}, nil
-	}
-	if _, err := service.Execute(t.Context(), request); !errors.Is(err, raftservice.ErrServingFence) {
-		t.Fatalf("initial stale retirement err=%v", err)
-	}
-	retry := request
-	retry.Fence.NodeIncarnation++
-	retry.Command, err = EncodeRetirementLocators([]RetirementLocator{{Member: retry.TargetMember, Address: "127.0.0.1:4321"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	record, err := service.Execute(t.Context(), retry)
-	if err != nil || record.State != Complete || record.Revision != 3 || validations != 2 || retirements != 1 {
-		t.Fatalf("refreshed retry record=%+v validations=%d retirements=%d err=%v", record, validations, retirements, err)
-	}
-	stored, err := journal.ReadReplicaAction(t.Context(), request.Operation, request.Kind)
-	if err != nil || stored.Request.Fence.NodeIncarnation != retry.Fence.NodeIncarnation {
-		t.Fatalf("stored refreshed fence=%+v err=%v", stored.Request.Fence, err)
-	}
-}
-
-func TestRetirementServiceRejectsOlderOrForeignSourceIdentityRetry(t *testing.T) {
-	for name, mutate := range map[string]func(*Request){
-		"older incarnation": func(request *Request) { request.Fence.NodeIncarnation = 1 },
-		"foreign store":     func(request *Request) { request.Fence.StoreID[0]++ },
-	} {
-		t.Run(name, func(t *testing.T) {
-			journal, err := OpenFileJournal(t.TempDir(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer journal.Close()
-			request := retirementServiceRequest(t, "127.0.0.1:1234")
-			validations := 0
-			owner := &retirementBoundaryOwner{validate: func(context.Context, raftservice.ReplicaRetirementRequest) error {
-				validations++
-				return raftservice.ErrServingFence
-			}}
-			service := testService(t, journal, owner)
-			service.retirementProof = func(context.Context, Request) (raftservice.ReplicaRetirementProof, error) {
-				return raftservice.ReplicaRetirementProof{}, nil
-			}
-			if _, err := service.Execute(t.Context(), request); !errors.Is(err, raftservice.ErrServingFence) {
-				t.Fatalf("initial stale retirement err=%v", err)
-			}
-			retry := request
-			retry.Fence.NodeIncarnation++
-			mutate(&retry)
-			if _, err := service.Execute(t.Context(), retry); !errors.Is(err, ErrConflict) {
-				t.Fatalf("mismatched retry err=%v", err)
-			}
-			if validations != 1 {
-				t.Fatalf("mismatched retry reached owner validations=%d", validations)
-			}
-		})
-	}
-}
-
-func TestRetirementServiceTombstoneAnswersOlderSourceIncarnationRetry(t *testing.T) {
-	for _, interrupted := range []bool{true, false} {
-		t.Run(map[bool]string{true: "authorized", false: "complete"}[interrupted], func(t *testing.T) {
-			journal, err := OpenFileJournal(t.TempDir(), 1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer journal.Close()
-			request := retirementServiceRequest(t, "127.0.0.1:1234")
-			validations, closes := 0, 0
-			owner := &retirementBoundaryOwner{
-				validate: func(_ context.Context, retirement raftservice.ReplicaRetirementRequest) error {
-					validations++
-					if retirement.Fence.NodeIncarnation != request.Fence.NodeIncarnation+2 {
-						return raftservice.ErrServingFence
-					}
-					return nil
-				},
-				retire: func(_ context.Context, retirement raftservice.ReplicaRetirementRequest) error {
-					closes++
-					if retirement.Fence.NodeIncarnation != request.Fence.NodeIncarnation+2 {
-						t.Fatalf("close used caller incarnation %d", retirement.Fence.NodeIncarnation)
-					}
-					return multiraft.ErrGroupNotFound
-				},
-			}
-			service := testService(t, journal, owner)
-			service.retirementProof = func(context.Context, Request) (raftservice.ReplicaRetirementProof, error) {
-				return raftservice.ReplicaRetirementProof{}, nil
-			}
-			fault := errors.New("source stopped before completion")
-			service.retired = func(context.Context, Request) error {
-				if interrupted {
-					return fault
-				}
-				return nil
-			}
-			if _, err := service.Execute(t.Context(), request); !errors.Is(err, raftservice.ErrServingFence) {
-				t.Fatalf("catalog-incarnation attempt err=%v", err)
-			}
-			refreshed := request
-			refreshed.Fence.NodeIncarnation += 2
-			if _, err := service.Execute(t.Context(), refreshed); interrupted != errors.Is(err, fault) || !interrupted && err != nil {
-				t.Fatalf("refreshed attempt err=%v", err)
-			}
-			service.retired = func(context.Context, Request) error { return nil }
-			record, err := service.Execute(t.Context(), request)
-			if err != nil || record.State != Complete || record.Revision != 3 || validations != 2 {
-				t.Fatalf("catalog-incarnation retry=%+v validations=%d err=%v", record, validations, err)
-			}
-			stored, err := journal.ReadReplicaAction(t.Context(), request.Operation, request.Kind)
-			if err != nil || stored.Request.Fence.NodeIncarnation != refreshed.Fence.NodeIncarnation {
-				t.Fatalf("tombstone fence=%+v err=%v", stored.Request.Fence, err)
-			}
-			changed := request
-			changed.Fence.Term++
-			if _, err := service.Execute(t.Context(), changed); !errors.Is(err, ErrConflict) {
-				t.Fatalf("changed-term retry err=%v", err)
 			}
 		})
 	}
@@ -389,6 +244,7 @@ func TestRetirementServiceLegacyRequestAuthorizesBeforeClose(t *testing.T) {
 			return nil
 		},
 	}
+	owner.host(request, 29, 31)
 	service := testService(t, journal, owner)
 	service.retirementProof = func(context.Context, Request) (raftservice.ReplicaRetirementProof, error) {
 		t.Fatal("legacy request attempted discovery without locators")
@@ -419,6 +275,7 @@ func TestRetirementServiceRetriesCleanupAfterAuthorizedRestartWithoutProof(t *te
 			return nil
 		},
 	}
+	owner.host(request, 29, 31)
 	service := testService(t, journal, owner)
 	service.retirementProof = func(context.Context, Request) (raftservice.ReplicaRetirementProof, error) {
 		return raftservice.ReplicaRetirementProof{}, nil
