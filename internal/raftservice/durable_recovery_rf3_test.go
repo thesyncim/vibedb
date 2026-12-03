@@ -64,7 +64,7 @@ func rf3RecoveryBound(renewed bool) time.Duration {
 		term = gateway.DurableRequestExecutionPinTerm
 	}
 	attempt := rf3RecoveryAttempt
-	if raceEnabled {
+	if raceDetectorEnabled {
 		attempt *= 3
 	}
 	return term + 2*rf3RecoveryInterval + attempt
