@@ -86,13 +86,18 @@ func (holds *preparedHolds) apply(release, add hlc.Timestamp) error {
 	return nil
 }
 
-// syncRouteGateHolds gives the route gate the group's count of prepared
-// participants. A drain is active only once that count and the gate's pins
-// are both zero, so the entry that releases the last prepared participant
-// activates a pending drain. The count is derived from the replicated
-// transaction controls, so every replica and every reopen agrees on it.
-func (m *Machine) syncRouteGateHolds() {
-	m.routeGate.SetHeldTransactions(uint64(len(m.preparedHolds.timestamps)))
+// syncRouteGateHolds gives the route gate the group's count of active
+// transaction controls: prepared participants and every coordinator that is
+// not yet retired. Each of them still has waves to apply here, sealed with
+// the group's current coordinates, so a schema transition or table
+// retirement under it would stale-fence those waves forever. A drain is
+// active only once that count and the gate's pins are both zero, so the entry
+// that retires or releases the last active control activates a pending
+// drain. active is State.ActiveTransactionCount of the state being published;
+// it is derived from the replicated transaction controls and checked against
+// them on every open, so every replica and every reopen agrees on it.
+func (m *Machine) syncRouteGateHolds(active uint64) {
+	m.routeGate.SetHeldTransactions(active)
 }
 
 // publicationFromState is the reader publication of state under the current

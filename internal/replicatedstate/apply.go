@@ -503,7 +503,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		if err := m.preparedHolds.apply(transactionPlan.holdRelease, transactionPlan.holdAdd); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
-		m.syncRouteGateHolds()
+		m.syncRouteGateHolds(next.ActiveTransactionCount)
 		if err := m.persistTransitionRows(
 			next, transactionPlan.command.changes, transactionPlan.command, transactionPlan.rows,
 		); err != nil {

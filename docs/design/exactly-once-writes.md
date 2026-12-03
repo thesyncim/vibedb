@@ -82,13 +82,30 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   (`ErrReplicatedRouteNotConverged`, never admitted). After admission a
   stale route is the request's own recovery and is never re-planned.
   Schema DDL and table retirement drain each group with the exclusive gate
-  (`BeginExclusive`/`ReleaseExclusive`). A participant prepared on the group
-  holds that drain pending until its apply-release or abort-release, and a
-  stage-prepare, coordinator begin or single-target direct apply that
-  arrives while the drain is pending or active votes no (SQLSTATE 40001 to
-  the client), so new transactions never starve a drain and no wave of a
-  prepared transaction waits behind one. Release-direction commands are
-  never refused. `ADD COLUMN` meets a prepared transaction before its
+  (`BeginExclusive`/`ReleaseExclusive`). Every active transaction control
+  on the group holds that drain pending (`HeldTransactions` is the group's
+  `ActiveTransactionCount`): a prepared participant until its apply-release
+  or abort-release, and a coordinator, whatever its decision, until its
+  retirement. Each of them still has waves to apply on the group, sealed
+  with its current coordinates; a schema transition under one would refuse
+  those waves as stale fences and leave the control active forever, so the
+  group's state machine also refuses a schema transition while any control
+  is active, the rule an ownership step already follows
+  (`TestCommittedUnretiredCoordinatorHoldsSchemaDrain`,
+  `TestCoordinatorStagedDuringDrainHoldsItUntilRetired`; the count is
+  rebuilt from the controls on every open,
+  `TestCoordinatorHoldOnDrainSurvivesReopen`). A stage-prepare, coordinator
+  begin or single-target direct apply that arrives while the drain is
+  pending or active votes no (SQLSTATE 40001 to the client), so no new
+  participant prepares under a drain; a coordinator begun that way is active
+  until its gateway aborts and retires it, two more entries. A drain never
+  refuses a release-direction command (a decision, abort, apply-release,
+  abort-release or retirement), so the controls that hold it always end;
+  only a stale fence refuses one, and no schema transition can apply while
+  one is pending. If a coordinating gateway dies, the recovery driver of
+  any gateway re-drives its open ledger request through the remaining
+  waves (the abandoned-write cases in the testing strategy), which bounds
+  how long its coordinator holds the drain. `ADD COLUMN` meets a prepared transaction before its
   drain: the shadow copy it builds on every replica ahead of
   `BeginExclusive` is refused while the group holds a transaction intent
   and is retried until none remains

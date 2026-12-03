@@ -177,10 +177,11 @@ builds fail closed.
   (route-gate operation 1), ReleaseExclusive (2) and CompactReleased (3)
   under topology authority. Its status, every transition outcome and its
   head row are 132 bytes each. The status and outcomes carry the group's
-  prepared-participant count (`HeldTransactions`, at byte 120); the head
-  row stores that field as zero and stores a drain held only by prepared
-  participants as active, because the count is rebuilt from the
-  transaction controls on every open. A drain is active once that count
+  count of active transaction controls (`HeldTransactions`, at byte 120:
+  prepared participants and unretired coordinators, the state document's
+  `ActiveTransactionCount`); the head row stores that field as zero and
+  stores a drain held only by transactions as active, because the count is
+  rebuilt from the transaction controls on every open. A drain is active once that count
   and the pin counters are zero; no command creates a pin. A route-gate
   result row is 232 bytes. Request-ledger rows use storage
   kinds head (1), plan page (2), pending wave (3), terminal (4), ACK (5),
