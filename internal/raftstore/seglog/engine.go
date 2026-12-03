@@ -674,14 +674,14 @@ func (e *Engine) prepareSegmentRLocked(segmentID uint64) error {
 	logID := e.log.state.LogID
 	dir := e.log.dir
 	if !ok {
-		return ErrBounds
+		return errBoundsReclaimedSegment
 	}
 
 	e.readerMu.Lock()
 	defer e.readerMu.Unlock()
 	e.ensureReaderCondLocked()
 	if e.closing || len(e.readers) == 0 {
-		return ErrBounds
+		return errBoundsNoReaders
 	}
 	for _, reader := range e.readers {
 		if reader != nil && reader.id == segmentID && reader.file != nil && reader.state == segmentReaderAccepting {
@@ -1356,7 +1356,7 @@ func (e *Engine) PersistWave(w Wave) error {
 	}
 	if w.ID == (WaveID{}) || len(w.Batches) == 0 {
 		e.metaMu.Unlock()
-		return ErrBounds
+		return errBoundsEmptyWave
 	}
 	if previous, ok := e.waves[w.ID]; ok {
 		encoded, _, _, err := e.prepareWave(w, false)
@@ -1376,7 +1376,7 @@ func (e *Engine) PersistWave(w Wave) error {
 	}
 	if e.waveLimit == 0 || len(e.waves)-e.reclaimedWaveStates(w.Batches)+1 > e.waveLimit {
 		e.metaMu.Unlock()
-		return ErrBounds
+		return errBoundsWaveIDs
 	}
 	frame, _, events, err := e.prepareWave(w, true)
 	if err != nil {
@@ -1391,7 +1391,7 @@ func (e *Engine) PersistWave(w Wave) error {
 				return ErrBackpressure
 			}
 			e.metaMu.Unlock()
-			return ErrBounds
+			return errBoundsWaveTooLarge
 		}
 		if err = e.rotateLocked(nil); err != nil {
 			e.metaMu.Unlock()
@@ -1408,7 +1408,7 @@ func (e *Engine) PersistWave(w Wave) error {
 	for i := range w.Batches {
 		if !e.activeBuild.touch(e.groups[w.Batches[i].GroupID], e.log.state.ActiveID) {
 			e.metaMu.Unlock()
-			return ErrBounds
+			return errBoundsBuildTouch
 		}
 	}
 	offset := e.log.activeOffset
@@ -1531,10 +1531,10 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 		return nil, [32]byte{}, nil, err
 	}
 	if validateState && (e.log == nil || e.activeBuild == nil) {
-		return nil, [32]byte{}, nil, ErrBounds
+		return nil, [32]byte{}, nil, errBoundsNoReservation
 	}
 	if encodedBytes > cap(e.frameBuf) || eventCount > cap(e.eventScratch) || validateState && eventCount > cap(e.log.events) {
-		return nil, [32]byte{}, nil, ErrBounds
+		return nil, [32]byte{}, nil, errBoundsScratch
 	}
 	if validateState {
 		missing := 0
@@ -1545,7 +1545,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 			}
 		}
 		if missing > cap(e.activeBuild.groups) {
-			return nil, [32]byte{}, nil, ErrBounds
+			return nil, [32]byte{}, nil, errBoundsBuildGroups
 		}
 	}
 	e.frameBuf = e.frameBuf[:72]
@@ -1560,7 +1560,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 		}
 		group := e.groups[batch.GroupID]
 		if validateState && group == nil {
-			return nil, [32]byte{}, nil, ErrBounds
+			return nil, [32]byte{}, nil, errBoundsUnknownGroup
 		}
 		flags := batchFlags(batch)
 		if validateState {
@@ -1590,7 +1590,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 			needed++
 		}
 		if len(e.eventScratch)+needed+1 > cap(e.eventScratch) || validateState && len(batch.Entries) > group.entryLimit {
-			return nil, [32]byte{}, nil, ErrBounds
+			return nil, [32]byte{}, nil, errBoundsGroupEntries
 		}
 		e.frameBuf = appendUvarint(e.frameBuf, batch.GroupID-previousGroup)
 		e.frameBuf = append(e.frameBuf, flags)
@@ -1650,7 +1650,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 		e.frameBuf = appendUvarint(e.frameBuf, uint64(len(batch.Entries)))
 		for _, entry := range batch.Entries {
 			if flags&batchBlob != 0 && (entry.ExtentOffset > uint64(len(w.Blob)) || entry.ExtentBytes > uint64(len(w.Blob))-entry.ExtentOffset) {
-				return nil, [32]byte{}, nil, ErrBounds
+				return nil, [32]byte{}, nil, errBoundsBlobExtent
 			}
 			e.frameBuf = appendUvarint(e.frameBuf, entry.Index)
 			e.frameBuf = appendUvarint(e.frameBuf, entry.Term)
@@ -1671,7 +1671,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 				e.frameBuf = append(e.frameBuf, entry.Data...)
 			}
 			if len(e.frameBuf) > cap(e.frameBuf) {
-				return nil, [32]byte{}, nil, ErrBounds
+				return nil, [32]byte{}, nil, errBoundsFrameGrowth
 			}
 			if validateState && flags&batchBlob == 0 {
 				e.eventScratch = append(e.eventScratch, segmentEvent{Kind: eventKindForType(entry.Type), GroupID: batch.GroupID, Index: entry.Index, Term: entry.Term, Offset: dataOffset, Bytes: uint64(len(entry.Data))})
@@ -1704,7 +1704,7 @@ func (e *Engine) prepareWave(w Wave, validateState bool) ([]byte, [32]byte, []se
 		}
 	}
 	if len(e.frameBuf) > maxRecordBytes || len(e.frameBuf) > cap(e.frameBuf) {
-		return nil, [32]byte{}, nil, ErrBounds
+		return nil, [32]byte{}, nil, errBoundsRecordBytes
 	}
 	digest := e.waveDigest(e.frameBuf[72:], e.sequence+1, w.ID)
 	copy(e.frameBuf[40:72], digest[:])
@@ -1775,7 +1775,7 @@ func waveSize(w Wave) (int, int, error) {
 		for j := range b.Entries {
 			entry := &b.Entries[j]
 			if len(entry.Data) > maxRecordBytes || bytes > maxRecordBytes-len(entry.Data) {
-				return 0, 0, ErrBounds
+				return 0, 0, errBoundsRecordBytes
 			}
 			bytes += uvarintBytes(entry.Index) + uvarintBytes(entry.Term)
 			if hasBlob {
@@ -1791,11 +1791,11 @@ func waveSize(w Wave) (int, int, error) {
 		previousGroup = b.GroupID
 	}
 	if len(w.Blob) > maxRecordBytes || bytes > maxRecordBytes-len(w.Blob) {
-		return 0, 0, ErrBounds
+		return 0, 0, errBoundsRecordBytes
 	}
 	bytes += uvarintBytes(uint64(len(w.Blob))) + len(w.Blob)
 	if bytes > maxRecordBytes {
-		return 0, 0, ErrBounds
+		return 0, 0, errBoundsRecordBytes
 	}
 	return bytes, events, nil
 }
@@ -2133,7 +2133,7 @@ func (g *engineGroup) sealedTerm(index uint64) (uint64, bool, error) {
 			continue
 		}
 		if g.owner == nil {
-			return 0, false, ErrBounds
+			return 0, false, errBoundsSealedTermOwner
 		}
 		if err := g.owner.prepareSegmentRLocked(run.SegmentID); err != nil {
 			return 0, false, err
@@ -2425,7 +2425,7 @@ func (e *Engine) rotateLocked(hook func(RotationPhase) error) error {
 		return ErrBackpressure
 	}
 	if cap(l.eventSpare) < cap(l.events) || e.activeBuild == nil || e.spareBuild == nil {
-		return ErrBounds
+		return errBoundsRotateArenas
 	}
 	if err := e.log.Sync(); err != nil {
 		return err

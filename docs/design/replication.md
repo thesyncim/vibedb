@@ -42,6 +42,9 @@ durability.
   batches per-group Ready series into checksummed node-level waves
   (`seglog.PersistWave`, one sync per wave). A sync error poisons the handle
   until reopen. A background checkpoint coordinator retires old segments.
+  A wave the log rejects for a bound names the bound, the store operation,
+  the log's reservations, and each batch's range against the group's
+  durable cuts.
 - **Per-group WAL:** Preallocated, AES-256-GCM encrypted, digest-chained WAL
   with alternating current slots (`fdatasync` / `F_BARRIERFSYNC` + final
   `File.Sync`). Torn slots quarantine the root rather than guessing. Replaced
