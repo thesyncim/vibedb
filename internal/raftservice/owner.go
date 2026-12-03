@@ -342,8 +342,8 @@ type readRequest struct {
 	checkClosedTimestamp bool
 	// waitApplied parks a follower read whose applied floor is still ahead
 	// of the local replica until apply reaches it (see parkFollowerRead).
-	waitApplied          bool
-	readCut              hlc.Timestamp
+	waitApplied bool
+	readCut     hlc.Timestamp
 	// staleReadDemand marks a leader barrier issued because a ReadStale read
 	// found the group's closed timestamp behind its cut; see
 	// noteStaleReadDemand.
@@ -983,19 +983,19 @@ type Owner struct {
 	// entries: it changes on every read.
 	uncountedEntries atomic.Uint64
 
-	mu                   sync.Mutex
-	publishMu            sync.RWMutex
-	ingressItems         atomic.Int64
-	ingressBytes         atomic.Int64
-	pendingProposalItems int
-	pendingProposalBytes int64
-	pendingProposalCount atomic.Int64
-	_                    [64]byte
-	pendingReadItems     atomic.Int64
-	pendingReadBytes     atomic.Int64
-	stateAtomic          atomic.Uint32
-	_                    [64]byte
-	readSequence         uint64
+	mu                    sync.Mutex
+	publishMu             sync.RWMutex
+	ingressItems          atomic.Int64
+	ingressBytes          atomic.Int64
+	pendingProposalItems  int
+	pendingProposalBytes  int64
+	pendingProposalCount  atomic.Int64
+	_                     [64]byte
+	pendingReadItems      atomic.Int64
+	pendingReadBytes      atomic.Int64
+	stateAtomic           atomic.Uint32
+	_                     [64]byte
+	readSequence          uint64
 	readAdmissionSequence atomic.Uint64
 	pendingReads          map[[16]byte]*readDelivery
 	// sharedBarrierWaiters attaches concurrent linearizable reads to one
@@ -5378,7 +5378,7 @@ func (owner *Owner) submit(
 	admissionRegion := trace.StartRegion(ctx, "raft.proposal.admission")
 	reply, err := owner.enqueue(ctx, ownerRequest{
 		kind: requestProposal, group: fence.Group, fence: fence, data: owned,
-		bytes: int64(cap(owned)),
+		bytes:    int64(cap(owned)),
 		delivery: delivery, authorize: authorize,
 	})
 	admissionRegion.End()

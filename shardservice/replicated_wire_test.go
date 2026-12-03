@@ -510,8 +510,8 @@ func TestReplicatedNativeWireRejectsSQLShapedAndCrossGroupPayloads(t *testing.T)
 func TestReplicatedProbeFenceRequiresExactCommandAndNoObservedIdentity(t *testing.T) {
 	fence := testReplicatedFence()
 	probe := &ReplicatedRequest{
-		Operation: ReplicatedProbe,
-		Authority: serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
+		Operation:  ReplicatedProbe,
+		Authority:  serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
 		Capability: serviceauthz.CapabilityDataRead,
 		Fence: ReplicatedFence{Group: fence.Group, AllocationGeneration: fence.AllocationGeneration,
 			Command: fence.Command},

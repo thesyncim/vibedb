@@ -138,7 +138,7 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	beforeTransaction func(group int, operation distributedtxn.ReplicatedOperation)
 	// applies are the transaction entries this caller saw a group apply
 	// that prepared or published a participant.
-	applies      []txnHistoryApply
+	applies []txnHistoryApply
 	// renewBeforeLoss, when set with dropBeforeDecision, holds the lost
 	// decision until this gateway's pin renewer has renewed the request's
 	// lease through its pin session; renewed is closed on the first answered

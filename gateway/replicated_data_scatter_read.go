@@ -397,7 +397,7 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 				groups = append(groups, replicatedScatterGroup{
 					route: route, routeID: replicatedRouteAuthorityDigest(route),
 					authority: authority,
-					source: replicatedDataPressureSource(snapshot, route),
+					source:    replicatedDataPressureSource(snapshot, route),
 				})
 			}
 		}
