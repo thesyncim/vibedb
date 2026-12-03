@@ -30,6 +30,9 @@ const (
 	OutcomeSessionLeaseDeadline
 	OutcomeStaleCommand
 	OutcomeAdmissionBound
+	// OutcomeExecutionPinRefused is an execution-pin transition the pin's
+	// replicated state refused at admission. Nothing was proposed.
+	OutcomeExecutionPinRefused
 	OutcomeProposalRefused
 	OutcomeNotLeader
 	OutcomeProposalAbandoned
@@ -74,6 +77,8 @@ func (outcome Outcome) Err() error {
 		return replicatedstate.ErrStaleCommand
 	case OutcomeAdmissionBound:
 		return replicatedstate.ErrAdmissionBound
+	case OutcomeExecutionPinRefused:
+		return replicatedstate.ErrExecutionPinRefused
 	case OutcomeProposalRefused:
 		return ErrProposalRefused
 	case OutcomeNotLeader:
@@ -122,6 +127,8 @@ func outcomeCode(err error) (OutcomeCode, bool) {
 		return OutcomeStaleCommand, true
 	case errors.Is(err, replicatedstate.ErrAdmissionBound):
 		return OutcomeAdmissionBound, true
+	case errors.Is(err, replicatedstate.ErrExecutionPinRefused):
+		return OutcomeExecutionPinRefused, true
 	default:
 		return OutcomePending, false
 	}

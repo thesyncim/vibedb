@@ -439,8 +439,8 @@ func TestDurableRequestLogicalContractGolden(t *testing.T) {
 		// The protocol binds the required persisted command epoch and atomic
 		// atomic terminal pin release via KernelSemanticsDigest; terminal binds protocol.
 		// Both bind MaxActivePayloadBytes, derived from the program's own waves.
-		{"protocol_program", program.Contract.ProtocolProgramDigest, "46576bdfeae4576a45e9b53784f2d1b7ae8c4dcc70895d5e064ab956221dced2"},
-		{"terminal_contract", program.Contract.TerminalContractDigest, "a745a7b655850d91fe60bd03384f1983bb59fad6745081e0b1904de265cbd1d0"},
+		{"protocol_program", program.Contract.ProtocolProgramDigest, "c9ebb8a58ab9dbc223348923d63eee7add8fd4ad2b1c88f1748331e5cd966f60"},
+		{"terminal_contract", program.Contract.TerminalContractDigest, "601edc63ae14c1b9c45b1cc42e7a308cb775d4f31934f42348db5177081cf35a"},
 		{"retry_home", program.Contract.RetryHomeDerivationDigest, "f8d18eb29f23cf552f4f74ab86fdf1717bcb18c8599c08692941e2dd2163f7a3"},
 		{"plan_build", program.Contract.PlanBuildID, "cd61dffcc1b2288c743473b7fac0ac8fcbdf2bffb64d214ef6a58cf857a24325"},
 	} {

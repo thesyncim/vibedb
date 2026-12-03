@@ -202,7 +202,12 @@ func TestSessionAuthorityBindingCorruptionAndMissingRowFailReopen(t *testing.T) 
 	}
 }
 
-func TestSessionAuthorityClassSurvivesReleaseAndSameClassReopen(t *testing.T) {
+// An identity is bound to its session's class only while that session
+// lives: release deletes the binding with the session. The released epoch
+// stays refused through the session-epoch high-water, under either class;
+// the identity may then open under another class, which binds it, and the
+// first class conflicts until that session is released in turn.
+func TestSessionAuthorityClassHoldsOnlyWhileBound(t *testing.T) {
 	for _, owner := range []replication.CommandAuthorityClass{
 		replication.CommandAuthorityData, replication.CommandAuthorityTopology,
 	} {
@@ -224,8 +229,8 @@ func TestSessionAuthorityClassSurvivesReleaseAndSameClassReopen(t *testing.T) {
 			applySessionReleaseCommand(t, fixture.machine, 3, retirement)
 			release := sessionRelease(retirement)
 			applySessionReleaseCommand(t, fixture.machine, 4, release)
-			if fixture.machine.state.AuthorityBindingCount != 1 ||
-				fixture.machine.state.SessionCount != 0 || fixture.system.Collection.Len() != 2 {
+			if fixture.machine.state.AuthorityBindingCount != 0 ||
+				fixture.machine.state.SessionCount != 0 || fixture.system.Collection.Len() != 1 {
 				t.Fatalf("released authority state=%+v rows=%d",
 					fixture.machine.state, fixture.system.Collection.Len())
 			}
@@ -238,46 +243,32 @@ func TestSessionAuthorityClassSurvivesReleaseAndSameClassReopen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			foreignRelease := release
-			foreignRelease.AuthorityClass = foreign
-			foreignReleaseBytes := encodeCommand(t, foreignRelease)
-			assertSessionAuthorityConflictKey(
-				t, reopened.AdmitCommand(foreignReleaseBytes), wantConflictKey,
-			)
-			if _, err := reopened.LookupCompletion(foreignReleaseBytes); err == nil {
-				t.Fatal("foreign release resolved the retained authority tombstone")
-			} else {
-				assertSessionAuthorityConflictKey(t, err, wantConflictKey)
+			for _, class := range []replication.CommandAuthorityClass{owner, foreign} {
+				if _, err := reopened.LookupSessionLease(
+					class, prototype.Tenant, prototype.ClientID, 2,
+				); !errors.Is(err, ErrSessionReleased) {
+					t.Fatalf("class %d released lease lookup=%v", class, err)
+				}
+				staleWrite := commandValue(fixture.binding, 1)
+				staleWrite.AuthorityClass = class
+				if err := reopened.AdmitCommand(encodeCommand(t, staleWrite)); !errors.Is(err, ErrRetryRetired) {
+					t.Fatalf("class %d released-epoch command admission=%v", class, err)
+				}
 			}
+
 			foreignOpen := prototype
 			foreignOpen.AuthorityClass = foreign
 			foreignOpenBytes := encodeCommand(t, sessionOpenFor(foreignOpen))
-			assertSessionAuthorityConflictKey(
-				t, reopened.AdmitCommand(foreignOpenBytes), wantConflictKey,
-			)
-			if _, err := reopened.LookupSessionLease(
-				foreign, prototype.Tenant, prototype.ClientID, 2,
-			); err == nil {
-				t.Fatal("foreign lease lookup crossed retained authority")
-			} else {
-				assertSessionAuthorityConflictKey(t, err, wantConflictKey)
+			if err := reopened.AdmitCommand(foreignOpenBytes); err != nil {
+				t.Fatalf("open under another class after release: %v", err)
 			}
-			if _, err := reopened.LookupSessionLease(
-				owner, prototype.Tenant, prototype.ClientID, 2,
-			); !errors.Is(err, ErrSessionReleased) {
-				t.Fatalf("owner released lease lookup=%v", err)
-			}
-
-			sameOpen := encodeCommand(t, sessionOpenFor(prototype))
-			if err := reopened.AdmitCommand(sameOpen); err != nil {
-				t.Fatalf("same-class reopen admission: %v", err)
-			}
-			if publication, err := reopened.ApplyNormal(normalMeta(5), sameOpen); err != nil ||
+			if publication, err := reopened.ApplyNormal(normalMeta(5), foreignOpenBytes); err != nil ||
 				publication.Applied != 5 || reopened.state.SessionCount != 1 ||
 				reopened.state.AuthorityBindingCount != 1 {
-				t.Fatalf("same-class reopen=%+v state=%+v err=%v",
-					publication, reopened.state, err)
+				t.Fatalf("rebinding open=%+v state=%+v err=%v", publication, reopened.state, err)
 			}
+			sameOpen := encodeCommand(t, sessionOpenFor(prototype))
+			assertSessionAuthorityConflictKey(t, reopened.AdmitCommand(sameOpen), wantConflictKey)
 		})
 	}
 }

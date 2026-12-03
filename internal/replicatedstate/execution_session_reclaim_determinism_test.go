@@ -18,7 +18,7 @@ func fullRingLapseScenario(t *testing.T, r *executionSessionReclaim) State {
 	t.Helper()
 	machine := r.fixture.machine
 	window := machine.options.RetryWindow
-	binding := executionPinTestBinding()
+	binding := r.seal(900, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
@@ -184,13 +184,12 @@ func TestRefusedOpenReclaimsNothing(t *testing.T) {
 	}
 }
 
-// TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock ends a
-// pin with Release, and with Expire, proposed through the very session the
-// pin names as holder. That entry returns the session to the non-holder
-// state: a lapse deadline ExecutionSessionLapse after the entry's clock and
-// its lapse row. Reopen validates it, and the first Open at that deadline
-// reclaims it.
-func TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock(t *testing.T) {
+// TestPinSessionTerminalTransitionIsRefusedAndKeepsTheHolder proposes a
+// Release, and an Expire after the lease, through the very session the pin
+// names as holder. A pin session never ends a pin: each is refused as an
+// index conflict, and the pin, its holder and the held session (no deadline,
+// no lapse row) are unchanged, across a reopen.
+func TestPinSessionTerminalTransitionIsRefusedAndKeepsTheHolder(t *testing.T) {
 	for _, operation := range []executionpin.Operation{executionpin.OperationRelease, executionpin.OperationExpire} {
 		t.Run(map[executionpin.Operation]string{
 			executionpin.OperationRelease: "release", executionpin.OperationExpire: "expire",
@@ -198,7 +197,7 @@ func TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock(t *testin
 			r := newExecutionSessionReclaim(t)
 			machine := r.fixture.machine
 			holder := id128(0xd0)
-			binding := executionPinTestBinding()
+			binding := r.seal(900, executionPinTestBinding())
 			pin, err := executionpin.DerivePinID(binding)
 			if err != nil {
 				t.Fatal(err)
@@ -210,11 +209,10 @@ func TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock(t *testin
 				NextController: executionpin.ID(holder), NextControllerEpoch: 1, NextLeaseExpiry: 5_000,
 			}
 			r.apply(1_100, executionSessionPinCommand(r.fixture.binding, holder, epoch, 2, acquire))
-			if view, _ := r.session(holder); view.LeaseDeadlineUnixNano != executionSessionHeldDeadline ||
-				machine.state.ExecutionSessionLapseCount != 0 {
-				t.Fatalf("holder deadline %d lapse rows %d", view.LeaseDeadlineUnixNano, machine.state.ExecutionSessionLapseCount)
+			record, found, _ := machine.LookupExecutionPin(pin)
+			if !found {
+				t.Fatal("acquire installed no pin")
 			}
-			record, _, _ := machine.LookupExecutionPin(pin)
 			terminal := executionpin.Command{
 				Operation: operation, Binding: binding, PinID: pin,
 				AuthorityNode: executionpin.ID(holder), AuthorityGeneration: 7,
@@ -232,23 +230,24 @@ func TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock(t *testin
 			} else {
 				wall = int64(record.LeaseExpiry) + 1
 			}
-			r.apply(wall, executionSessionPinCommand(r.fixture.binding, holder, epoch, 3, terminal))
-			ended, _, _ := machine.LookupExecutionPin(pin)
-			if ended.Status == executionpin.StatusActive || ended.HolderEpoch != 0 {
-				t.Fatalf("terminal pin %+v", ended)
+			before := machine.state
+			command := executionSessionPinCommand(r.fixture.binding, holder, epoch, 3, terminal)
+			r.apply(wall, command)
+			if completion := r.completion(command); completion.ResultCode != ResultIndexConflict {
+				t.Fatalf("%s through the holder = %d, want an index conflict", t.Name(), completion.ResultCode)
 			}
-			view, found := r.session(holder)
-			if !found || view.LeaseDeadlineUnixNano != wall+ExecutionSessionLapse ||
-				r.rowsFor(holder) != 1+3+1+1 || machine.state.ExecutionSessionLapseCount != 1 {
-				t.Fatalf("holder after its own %d: found=%t deadline %d rows %d lapse rows %d",
-					operation, found, view.LeaseDeadlineUnixNano, r.rowsFor(holder), machine.state.ExecutionSessionLapseCount)
+			for range 2 {
+				after, found, _ := machine.LookupExecutionPin(pin)
+				view, held := r.session(holder)
+				if !found || after != record || !held || view.LeaseDeadlineUnixNano != executionSessionHeldDeadline ||
+					machine.state.ExecutionSessionLapseCount != 0 ||
+					machine.state.ExecutionPinRecordCount != before.ExecutionPinRecordCount ||
+					machine.state.SessionCount != before.SessionCount {
+					t.Fatalf("after a refused %s: pin found=%t %+v, held=%t deadline %d, state %+v",
+						t.Name(), found, after, held, view.LeaseDeadlineUnixNano, machine.state)
+				}
+				machine = r.reopen()
 			}
-			r.reopen()
-			r.open(wall+ExecutionSessionLapse, id128(0x20))
-			if _, found := r.session(holder); found || r.rowsFor(holder) != 0 {
-				t.Fatal("the returned holder session did not lapse")
-			}
-			r.reopen()
 		})
 	}
 }
@@ -261,7 +260,7 @@ func TestTerminalPinTransitionThroughTheHolderReturnsItToTheLapseClock(t *testin
 func TestPinTransitionThroughAnotherPrincipalsSessionIsRefused(t *testing.T) {
 	r := newExecutionSessionReclaim(t)
 	machine := r.fixture.machine
-	binding := executionPinTestBinding()
+	binding := r.seal(900, executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)

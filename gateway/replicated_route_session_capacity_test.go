@@ -72,7 +72,7 @@ func TestScopedRouteSessionsRecoverFullLegacyCapacityWithoutChangingClientFences
 		if err != nil {
 			t.Fatal(err)
 		}
-		session.scopedCoordination = false // Retained pre-upgrade client identities.
+		session.scopedCoordination = false // Data-class identities, released below.
 		if _, err = session.Open(ctx, math.MaxInt64); err != nil {
 			t.Fatal(err)
 		}
@@ -116,7 +116,7 @@ func TestScopedRouteSessionsRecoverFullLegacyCapacityWithoutChangingClientFences
 	}
 	reopen()
 	capacity, err := client.machine.SessionCapacityState()
-	if err != nil || capacity.AuthorityBindingCount != 8 || capacity.SessionCount != 0 || capacity.SessionSlotCount != 0 {
-		t.Fatalf("legacy fences or bounded cleanup changed: %+v %v", capacity, err)
+	if err != nil || capacity.AuthorityBindingCount != 0 || capacity.SessionCount != 0 || capacity.SessionSlotCount != 0 {
+		t.Fatalf("released sessions left bindings or rows: %+v %v", capacity, err)
 	}
 }

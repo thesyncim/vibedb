@@ -341,12 +341,13 @@ func TestRequestLedgerSchemaReleaseEvidenceBindsFullExecutionPinProof(t *testing
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
 		NextController: controller, NextControllerEpoch: 1, NextLeaseExpiry: 97,
 	}
-	acquireBytes := executionPinCommand(fixture.binding, client, 2, 2, acquire)
-	if _, err = fixture.machine.ApplyNormal(normalMeta(3), acquireBytes); err != nil {
+	acquired := injectActivePin(t, fixture.machine, normalMeta(3), acquire)
+	acquireCertificate, _ := acquired.AcquireCertificate()
+	acquireProof, err := executionpin.CompletionFromRecord(executionpin.OperationAcquire, acquired)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, acquireProof := openExecutionPinProof(t, fixture.machine, acquireBytes)
-	acquireDigest, err := executionpin.AcquireCertificateDigest(acquireProof.Acquire)
+	acquireDigest, err := executionpin.AcquireCertificateDigest(acquireCertificate)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -169,10 +169,10 @@ const (
 	// authority for durable request lifecycle commands. It grants neither data
 	// writes nor topology mutation.
 	CommandAuthorityRequestLedger
-	// CommandAuthorityExecutionPin is isolated from topology mutation. A pin
-	// controller may retain/release one logical execution contract but cannot
-	// publish a catalog or operate physical route drains.
-	CommandAuthorityExecutionPin
+	// commandAuthorityRetired3 is a retired class code. It stays
+	// unassigned: a command naming it is refused at decode, and it is never
+	// given to a new class, so no later meaning can alias an old command.
+	commandAuthorityRetired3
 	// Scoped coordination sessions have class-separated identities and no
 	// authority beyond their narrow command family. Exact release reclaims
 	// their binding together with the retry ring; epochs still fence replay.
@@ -213,12 +213,12 @@ func IsScopedSessionAuthority(class CommandAuthorityClass) bool {
 }
 
 func IsExecutionPinAuthority(class CommandAuthorityClass) bool {
-	return class == CommandAuthorityExecutionPin || class == CommandAuthorityExecutionSession
+	return class == CommandAuthorityExecutionSession
 }
 
 func validCommandAuthorityClass(class CommandAuthorityClass) bool {
 	return IsDataAuthority(class) || class == CommandAuthorityTopology ||
-		class == CommandAuthorityRequestLedger || class == CommandAuthorityExecutionPin || IsScopedSessionAuthority(class)
+		class == CommandAuthorityRequestLedger || IsScopedSessionAuthority(class)
 }
 
 // CommandKind selects the command's state-machine operation. The zero value is

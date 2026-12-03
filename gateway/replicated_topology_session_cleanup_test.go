@@ -180,7 +180,7 @@ func TestNativeTopologySessionCleanupRecoversFromReplicatedCut(t *testing.T) {
 					t.Fatalf("replacement cleanup: %v", err)
 				}
 				state, err := machine.machine.SessionCapacityState()
-				if err != nil || state.SessionCount != 0 || state.SessionSlotCount != 0 || state.AuthorityBindingCount != 1 {
+				if err != nil || state.SessionCount != 0 || state.SessionSlotCount != 0 || state.AuthorityBindingCount != 0 {
 					t.Fatalf("retained cleanup state=%+v err=%v", state, err)
 				}
 				applied := machine.state.Applied

@@ -12,26 +12,35 @@ import (
 // clock reaches the expiry, and the bumped epoch still fences the old holder
 // after the machine reopens from disk.
 func TestExecutionPinTakeoverWaitsForCommitClockExpiryAcrossReopen(t *testing.T) {
-	store := newPersistentSessionLifecycleStore(t, 8)
+	store := newPersistentPinLedgerStore(t, 8, 1)
 	defer store.close(t)
 	if _, err := store.machine.InstallSnapshot(store.bootstrap); err != nil {
 		t.Fatal(err)
 	}
 	client := id128(0xd0)
 	applySessionOpen(t, store.machine, 2, executionPinSessionPrototype(store.binding, client))
-	binding := executionPinTestBinding()
+	binding := sealExecutionPinRequestAt(t, store.machine, store.binding,
+		stampedMeta(3, absoluteStamp(900, 0)), executionPinTestBinding())
 	pin, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		t.Fatal(err)
 	}
-	holder, taker := executionpin.ID(id128(0xe0)), executionpin.ID(id128(0xe1))
+	// A pin transition through an execution session installs its proposer.
+	holder, taker := executionpin.ID(client), executionpin.ID(client)
 	const expiry = uint64(5_000)
 	acquire := executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
 		NextController: holder, NextControllerEpoch: 1, NextLeaseExpiry: expiry,
 	}
-	sequence, index := uint64(2), uint64(3)
+	sequence, index := uint64(2), uint64(4)
+	seal := func(wall int64, binding executionpin.Binding) executionpin.Binding {
+		t.Helper()
+		sealed := sealExecutionPinRequestAt(t, store.machine, store.binding,
+			stampedMeta(index, absoluteStamp(wall, 0)), binding)
+		index++
+		return sealed
+	}
 	apply := func(wall int64, logical int32, nested executionpin.Command) []byte {
 		t.Helper()
 		command := executionPinCommand(store.binding, client, 2, sequence, nested)
@@ -56,12 +65,13 @@ func TestExecutionPinTakeoverWaitsForCommitClockExpiryAcrossReopen(t *testing.T)
 	// short of the expiry.
 	for other := range 6 {
 		unrelated := executionPinTestBinding()
-		unrelated.RequestDigest[1] = byte(other + 1)
+		unrelated.RequestKey = testExecutionPinRequestKey(byte(other + 2))
+		unrelated = seal(int64(1_500+500*other), unrelated)
 		unrelatedPin, deriveErr := executionpin.DerivePinID(unrelated)
 		if deriveErr != nil {
 			t.Fatal(deriveErr)
 		}
-		apply(int64(1_500+500*other), 0, executionpin.Command{
+		apply(int64(1_500+500*other), 1, executionpin.Command{
 			Operation: executionpin.OperationAcquire, Binding: unrelated, PinID: unrelatedPin,
 			AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
 			NextController: holder, NextControllerEpoch: 1, NextLeaseExpiry: 60_000,

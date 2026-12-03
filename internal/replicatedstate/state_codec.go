@@ -779,8 +779,8 @@ func validStateExecutionPinCounters(state State) bool {
 	}
 	if state.ExecutionPinRecordCount == 0 ||
 		state.ExecutionPinRecordCount > state.Applied-1 ||
-		state.ExecutionPinRecordCount > MaxRetainedExecutionPins ||
-		state.ActiveExecutionPinCount > state.ExecutionPinRecordCount {
+		state.ExecutionPinRecordCount > MaxActiveExecutionPins ||
+		state.ActiveExecutionPinCount != state.ExecutionPinRecordCount {
 		return false
 	}
 	const recordResident = uint64(executionPinRecordStorageKeyBytes + executionpin.RecordBytes)
