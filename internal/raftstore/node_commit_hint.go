@@ -69,7 +69,9 @@ func (s *NodeStore) flushCommitHintsLocked(groups []uint64) error {
 		}
 		state, ok := s.engine.Summary(group)
 		if !ok || state.NodeIncarnation != hint.incarnation || hint.readyID <= state.ReadyID || hint.readyID-state.ReadyID >= seglog.MaximumReadySpan {
-			return ErrInvalid
+			return groupRefusal("flush commit hints", group, ErrInvalid,
+				"hint incarnation %d ready %d against durable incarnation %d ready %d (summary %t)",
+				hint.incarnation, hint.readyID, state.NodeIncarnation, state.ReadyID, ok)
 		}
 		hard[count] = hint.hard
 		batches[count] = seglog.ReadyBatch{GroupID: group, NodeIncarnation: hint.incarnation, ReadyID: hint.readyID, ReadySpan: hint.readyID - state.ReadyID, ReadyDigest: hint.digest, Hard: &hard[count]}

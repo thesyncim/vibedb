@@ -3,6 +3,7 @@ package raftmember
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ import (
 var (
 	ErrNodeCheckpointCoordinator = errors.New("raftmember: node checkpoint coordinator unavailable")
 	ErrNodeCheckpointPanic       = errors.New("raftmember: node checkpoint capture panicked")
+	ErrNodeCheckpointDeclined    = errors.New("raftmember: node checkpoint declined")
 )
 
 // NodeCheckpointOptions enables asynchronous application checkpoints for one
@@ -304,6 +306,10 @@ type nodeCheckpointDriver struct {
 	task        nodeCheckpointTask
 	result      nodeCheckpointBuildResult
 	phase       nodeCheckpointPhase
+	// deferred marks a pending capture whose log reference met capacity
+	// backpressure. It is resubmitted one checkpoint interval later, not on
+	// every Ready, so a node log under maintenance is not hammered.
+	deferred bool
 }
 
 // ConfigureNodeCheckpointing attaches one Runtime to the node-wide checkpoint
@@ -337,12 +343,32 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 		if !done {
 			return nil
 		}
-		driver.phase = nodeCheckpointIdle
-		driver.result = nodeCheckpointBuildResult{}
-		if err != nil {
-			if driver.onError != nil {
-				driver.onError(err)
-			}
+		switch nodeCheckpointOutcome(err) {
+		case nodeCheckpointPublished:
+			driver.phase = nodeCheckpointIdle
+			driver.result = nodeCheckpointBuildResult{}
+			return nil
+		case nodeCheckpointDeferred:
+			// The log references nothing new; the same capture is
+			// revalidated and resubmitted after one interval, and the retry
+			// adopts the checkpoint object an earlier attempt already wrote.
+			runtime.reportNodeCheckpointError(err)
+			driver.phase = nodeCheckpointPending
+			driver.deferred = true
+			driver.ticks = 0
+			// Capacity is returned by node maintenance; wake it now rather
+			// than at the next idle interval, which a deferred capture skips.
+			driver.coordinator.sequencer.SignalNodeMaintenance()
+			return nil
+		case nodeCheckpointSuperseded:
+			runtime.reportNodeCheckpointError(errors.Join(ErrNodeCheckpointDeclined, err))
+			driver.phase = nodeCheckpointIdle
+			driver.result = nodeCheckpointBuildResult{}
+			return nil
+		default:
+			driver.phase = nodeCheckpointIdle
+			driver.result = nodeCheckpointBuildResult{}
+			runtime.reportNodeCheckpointError(err)
 			return err
 		}
 	case nodeCheckpointBuilding:
@@ -352,6 +378,17 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 		default:
 			return nil
 		}
+	}
+	if driver.phase == nodeCheckpointPending && driver.deferred {
+		if !advanceClock {
+			return nil
+		}
+		if driver.ticks++; driver.ticks < driver.interval {
+			return nil
+		}
+		driver.ticks = 0
+		driver.deferred = false
+		driver.coordinator.sequencer.SignalNodeMaintenance()
 	}
 	if driver.phase == nodeCheckpointPending {
 		result := &driver.result
@@ -374,6 +411,18 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 		}
 		if err := runtime.apply.ValidateWALBasePreparation(result.preparation); err != nil {
 			runtime.reportNodeCheckpointError(err)
+			driver.phase = nodeCheckpointIdle
+			driver.result = nodeCheckpointBuildResult{}
+			return nil
+		}
+		if !confStateHasMember(result.snapshot.GetMetadata().GetConfState(), runtime.identity.MemberID) {
+			// The capture applied this replica's own removal. The node base
+			// must name the local member, so a retiring replica keeps its
+			// current base until its owner retires the group.
+			runtime.reportNodeCheckpointError(fmt.Errorf(
+				"%w: checkpoint %d ConfState %v excludes local member %d",
+				ErrNodeCheckpointDeclined, result.snapshot.GetMetadata().GetIndex(),
+				result.snapshot.GetMetadata().GetConfState(), runtime.identity.MemberID))
 			driver.phase = nodeCheckpointIdle
 			driver.result = nodeCheckpointBuildResult{}
 			return nil
@@ -421,6 +470,10 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 	if base.GetMetadata() == nil || runtime.apply.Applied() <= base.GetMetadata().GetIndex() {
 		return nil
 	}
+	if !confStateHasMember(runtime.node.Published().ConfState, runtime.identity.MemberID) {
+		// A removed replica has no publishable base; skip the capture scan.
+		return nil
+	}
 	driver.task.apply = runtime.apply
 	if err = driver.coordinator.submit(&driver.task); err != nil {
 		if errors.Is(err, raftstore.ErrSubmissionBackpressure) {
@@ -432,6 +485,43 @@ func (runtime *Runtime) driveNodeCheckpoint(advanceClock bool) error {
 	}
 	driver.phase = nodeCheckpointBuilding
 	return nil
+}
+
+type nodeCheckpointResult uint8
+
+const (
+	nodeCheckpointPublished nodeCheckpointResult = iota
+	nodeCheckpointDeferred
+	nodeCheckpointSuperseded
+	nodeCheckpointFatal
+)
+
+// nodeCheckpointOutcome classifies a completed checkpoint submission. Capacity
+// backpressure defers the same capture; a store refusal because the group moved
+// past the capture (retired or replaced log key, newer base, removed local
+// member) declines it. Everything else, including an invalid transition,
+// corruption, and an unknown persistence outcome, fails the Runtime. A
+// checkpoint wave the log rejected for a bound arrives as ErrInvalid, as for
+// every group wave, and stays fatal; only the reclaim pass treats a bound as a
+// retry (nodeMaintenanceDeferred).
+func nodeCheckpointOutcome(err error) nodeCheckpointResult {
+	switch {
+	case err == nil:
+		return nodeCheckpointPublished
+	case errors.Is(err, raftstore.ErrPersistenceUnknown), errors.Is(err, raftstore.ErrCorrupt),
+		errors.Is(err, seglog.ErrCorrupt), errors.Is(err, raftstore.ErrInvalid):
+		return nodeCheckpointFatal
+	case errors.Is(err, raftstore.ErrGroupSuperseded):
+		return nodeCheckpointSuperseded
+	case errors.Is(err, raftstore.ErrDurabilityBackpressure), errors.Is(err, raftstore.ErrSubmissionBackpressure):
+		return nodeCheckpointDeferred
+	default:
+		return nodeCheckpointFatal
+	}
+}
+
+func confStateHasMember(conf *pb.ConfState, member uint64) bool {
+	return member != 0 && (slices.Contains(conf.GetVoters(), member) || slices.Contains(conf.GetLearners(), member))
 }
 
 func (runtime *Runtime) reportNodeCheckpointError(err error) {
@@ -453,6 +543,7 @@ func (driver *nodeCheckpointDriver) stopAndWait(persistence *NodeRuntimePersiste
 	}
 	driver.phase = nodeCheckpointIdle
 	driver.result = nodeCheckpointBuildResult{}
+	driver.deferred = false
 	driver.task.apply = nil
 	return err
 }
