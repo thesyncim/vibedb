@@ -48,4 +48,13 @@ the group's current fences (design in
   A ledger operation that replaces an unsealed build would close it.
 - Lab: the baseline `cf03693d5` did not reproduce the payload mismatch in
   24 runs, 12 serial and 12 in three parallel containers, all at
-  `--cpus=2` with a parallel replicatedstate test.
+  `--cpus=2` with a parallel replicatedstate test. Under the same
+  conditions the tip passed 22 of 24 runs with no payload mismatch and no
+  abort. The 2 failures were the known `shard-control replicas
+  unavailable … invalid control frame` error. The custom-table and
+  multi-relation lab tests were not run: the host disk filled up (3 GiB
+  free) and Docker Desktop stopped.
+- The full verify suite failed only for environmental reasons (`no space
+  left on device`, a build killed, one pipe i/o timeout under load).
+  Rerun it once the disk has room. Stale test temp directories under
+  `$TMPDIR` (several of 2.3 GiB) were not deleted.
