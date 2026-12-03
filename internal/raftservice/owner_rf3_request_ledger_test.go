@@ -132,13 +132,29 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// its first commit decision: the decision wave is staged in the ledger and
 	// never reaches the coordinator group.
 	dropBeforeDecision bool
-	hidden             bool
-	hiddenMember       int
-	disconnected       bool
-	trace              []multiGroupRequestLedgerRF3Trace
-	nativeTrace        [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
-	nativeNext         int
-	nativeCount        int
+	// stallBeforeDecision stalls each commit decision this gateway is about
+	// to send, and only those calls, until its context ends: every participant
+	// holds its prepared intent, and the caller's deadline expires with the
+	// decision never sent. The gateway's other calls, its pin renewals among
+	// them, go through while the request is in flight. stallFired is closed
+	// when the first decision stalls.
+	stallBeforeDecision bool
+	stallFired          chan struct{}
+	// holdDecisionForRenewal holds this gateway's first commit decision, and
+	// only that call, until one of its execution-pin renewals has been
+	// answered, so the request's pin lease is renewed while it is mid-flight.
+	holdDecisionForRenewal bool
+	// onLost, when set, is called the moment this gateway is lost, as its
+	// client giving up on the call; lostAt records that moment.
+	onLost       func()
+	lostAt       time.Time
+	hidden       bool
+	hiddenMember int
+	disconnected bool
+	trace        []multiGroupRequestLedgerRF3Trace
+	nativeTrace  [multiGroupRF3NativeTraceLimit]multiGroupRF3NativeTrace
+	nativeNext   int
+	nativeCount  int
 	// roundTrips counts, by operation, the round trips this caller made that
 	// a member answered for itself: a NotLeader redirect, an outcome-unknown
 	// reply or a transport failure is not counted.
@@ -251,6 +267,74 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) armLostAfterDecision() {
 	client.dropAfterDecision = true
 }
 
+// armStallBeforeDecision stalls every commit decision this gateway is about
+// to send until that call's context ends, so the decision is never sent. The
+// returned channel is closed when the first decision stalls.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armStallBeforeDecision() <-chan struct{} {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.stallBeforeDecision, client.stallFired = true, make(chan struct{})
+	return client.stallFired
+}
+
+// armHoldDecisionForRenewal holds this gateway's first commit decision until
+// one of its execution-pin renewals has been answered.
+func (client *multiGroupRequestLedgerRF3RoundTripper) armHoldDecisionForRenewal() {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	client.holdDecisionForRenewal = true
+}
+
+// renewedPin reports whether one of this gateway's execution-pin renewals
+// has been answered.
+func (client *multiGroupRequestLedgerRF3RoundTripper) renewedPin() bool {
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	for _, command := range client.pinCommands {
+		if command.Operation == executionpin.OperationRenew {
+			return true
+		}
+	}
+	return false
+}
+
+// beforeDecision applies an armed stall or renewal hold to a commit decision
+// about to be sent.
+func (client *multiGroupRequestLedgerRF3RoundTripper) beforeDecision(ctx context.Context, command []byte) error {
+	if !isCommitDecision(command) {
+		return nil
+	}
+	client.mu.Lock()
+	stall, hold := client.stallBeforeDecision, client.holdDecisionForRenewal
+	client.holdDecisionForRenewal = false
+	if stall {
+		select {
+		case <-client.stallFired:
+		default:
+			close(client.stallFired)
+		}
+	}
+	client.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if !hold {
+		return nil
+	}
+	// The renewer renews the initial lease once half its term remains; a
+	// hold longer than the whole initial term means no renewal is coming.
+	limit := time.Now().Add(gateway.DurableRequestExecutionPinInitialTerm)
+	for !client.renewedPin() && time.Now().Before(limit) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
 func (client *multiGroupRequestLedgerRF3RoundTripper) armLostBeforeDecision() {
 	client.mu.Lock()
 	defer client.mu.Unlock()
@@ -261,12 +345,7 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) armLostBeforeDecision() {
 // fault loses (before sending when before is true, after it committed
 // otherwise), and disconnects this gateway when it is.
 func (client *multiGroupRequestLedgerRF3RoundTripper) takeLostDecision(command []byte, before bool) bool {
-	outer, err := replication.OpenCommand(command)
-	if err != nil || outer.Kind() != replication.CommandTransaction {
-		return false
-	}
-	control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes())
-	if err != nil || control.Operation != distributedtxn.ReplicatedCommitCoordinator {
+	if !isCommitDecision(command) {
 		return false
 	}
 	client.mu.Lock()
@@ -279,7 +358,27 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) takeLostDecision(command [
 		return false
 	}
 	*armed, client.disconnected = false, true
+	client.markLostLocked()
 	return true
+}
+
+// isCommitDecision reports whether command is a coordinator commit decision.
+func isCommitDecision(command []byte) bool {
+	outer, err := replication.OpenCommand(command)
+	if err != nil || outer.Kind() != replication.CommandTransaction {
+		return false
+	}
+	control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes())
+	return err == nil && control.Operation == distributedtxn.ReplicatedCommitCoordinator
+}
+
+// markLostLocked records the moment this gateway was lost and tells its
+// client. The caller holds client.mu.
+func (client *multiGroupRequestLedgerRF3RoundTripper) markLostLocked() {
+	client.lostAt = time.Now()
+	if client.onLost != nil {
+		client.onLost()
+	}
 }
 
 func (client *multiGroupRequestLedgerRF3RoundTripper) proposalTrace() []multiGroupRequestLedgerRF3Trace {
@@ -318,6 +417,7 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) recordProposal(
 		client.hidden = true
 		client.hiddenMember = trace.member
 		client.disconnected = true
+		client.markLostLocked()
 		trace.hidden = true
 	}
 	client.trace = append(client.trace, trace)
@@ -357,6 +457,11 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 		return nil, errMultiGroupRF3Isolated
 	}
 
+	if request.Operation == shardservice.ReplicatedPropose {
+		if err := client.beforeDecision(ctx, request.Command); err != nil {
+			return nil, err
+		}
+	}
 	if request.Operation == shardservice.ReplicatedPropose && client.takeLostDecision(request.Command, true) {
 		return nil, io.ErrUnexpectedEOF
 	}
@@ -520,6 +625,8 @@ func newMultiGroupRF3DurableLedger(
 
 type multiGroupRF3DurableGateway struct {
 	sql      *gateway.DurableSQLRequestExecutor
+	requests *gateway.DurableRequestService
+	native   *gateway.ReplicatedExecutor
 	ledger   *gateway.DurableRequestLedgerRF3
 	topology *gateway.DurableRequestLedgerTopologyHolder
 	client   *multiGroupRequestLedgerRF3RoundTripper
@@ -678,7 +785,7 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 		t.Fatal(err)
 	}
 	return multiGroupRF3DurableGateway{
-		sql: sql, ledger: ledger, topology: topology, client: client,
+		sql: sql, requests: requests, native: native, ledger: ledger, topology: topology, client: client,
 	}
 }
 

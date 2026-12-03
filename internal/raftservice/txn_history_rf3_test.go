@@ -36,11 +36,14 @@ import (
 // to the terminal prepare is lost and the member that sent it is cut off),
 // and each round either moves leadership or cuts a leader off with no
 // election while every write of the round carries a deadline shorter than
-// the outage. Every operation is recorded with its logical invocation and
-// completion order. After the round every fault is healed, every group has a
-// leader, and each write whose outcome is unknown is resolved by
-// re-executing the same request identity through a recovery gateway; one
-// still unknown after that stays unknown in the history. Then every member
+// the outage. The production recovery driver runs throughout, as
+// gatewayruntime runs it, and settles abandoned writes on its own. Every
+// operation is recorded with its logical invocation and completion order.
+// After the round every fault is healed, every group has a leader, and each
+// write whose outcome is unknown is resolved by re-executing the same request
+// identity through a recovery gateway, which learns a settled outcome or
+// drives the write on; one still unknown after that stays unknown in the
+// history. Then every member
 // of every group is read, and the history and those quiescent states are
 // checked by txnHistoryCheck.
 //
@@ -409,6 +412,7 @@ func newTxnHistoryRun(t *testing.T, ctx context.Context, seed int64) *txnHistory
 		tenant: []byte("tenant"),
 	}
 	run.recovery = run.newGateway()
+	startRF3RecoveryDriver(t, ctx, cluster, fixture.Snapshot, fixture.AckKey)
 	run.readCtx = multiGroupRF3DurableCallerContext(t, ctx, requestledger.RequestKey{
 		Scope: requestledger.ScopeAuthenticated, Principal: requestledger.PrincipalID{0xc9},
 	}, cluster.route(0).Command.ActivePolicyGeneration)
@@ -721,9 +725,9 @@ func (run *txnHistoryRun) write(
 	case "lost-after-decision":
 		current.client.armLostAfterDecision()
 	case "lost-before-terminal":
-		// The decision is durable; the reply to the terminal prepare is lost
+		// The decision is durable; the reply to the fused terminal entry is lost
 		// and the member that answered it is cut off.
-		current.client.armLostResponse(requestledger.OperationPrepareTerminal)
+		current.client.armLostResponse(requestledger.OperationPrepareReleaseComplete)
 	}
 	op := txnHistoryOp{Client: client, Round: round, Write: true, Writes: plan.cells, Value: value, Fault: plan.fault}
 	invokeCtx := callerCtx
@@ -792,10 +796,11 @@ type txnHistoryUnresolved struct {
 //
 // A write that was never admitted re-plans on every re-execution, and its
 // planning read refuses on another unknown write's prepared intent until that
-// write is itself re-executed: no recovery driver runs here. So resolution
-// goes in passes, each re-executing every still-unknown write a few times,
-// until a pass resolves nothing. A write that needed a later pass, or never
-// resolves, has its state dumped.
+// write is settled, by the recovery driver once its execution pin lease
+// lapses or by its own re-execution here. So resolution goes in passes, each
+// re-executing every still-unknown write a few times, until a pass resolves
+// nothing. A write that needed a later pass, or never resolves, has its state
+// dumped.
 func (run *txnHistoryRun) resolve() {
 	run.mu.Lock()
 	pending := run.unresolved
@@ -1138,8 +1143,10 @@ func (run *txnHistoryRun) finish() {
 // against the current row before the ledger Create, its planning read is
 // refused by A's intent, and with no ledger record for B there is nothing to
 // replay. Every re-execution of B is refused the same way, for as long as A
-// is not driven on. Re-executing A by its own identity commits it and
-// releases the intents; B's next re-execution is admitted and applies.
+// is not driven on; no recovery driver runs here. Re-executing A by its own
+// identity commits it and releases the intents; B's next re-execution is
+// admitted and applies. TestRF3RecoverySettlesAnAbandonedWriteAndAdmitsTheBlockedOne
+// is the same schedule with the recovery driver doing that work instead.
 func TestRF3UnadmittedWriteWaitsForTheIntentHolder(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
