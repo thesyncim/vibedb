@@ -90,7 +90,13 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   applied Acquire, Renew or Recover returns its lease from its own
   completion proof, with no read after it, and a wave whose held lease is
   not yet due skips the pin re-read before admission; the side-effect fence
-  still reads the pin before every side effect. A different
+  still reads the pin before every side effect. When the renewal driver
+  renews while a wave is being built, the wave's fence finds only the lease
+  revision moved and adopts the renewed lease from that same read, provided
+  the read holds exactly the lease the renewal's completion proof installed
+  for the same acquisition, controller and epoch. A transition that follows
+  the sessionless check of a Create-acquired lease reuses that check's read.
+  A different
   controller takes over only with a Recover that applies once the commit
   clock has reached the expiry; the Recover bumps the epoch, and every
   pin-guarded command carries the epoch and is refused on a mismatch. The
