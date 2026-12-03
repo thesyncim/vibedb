@@ -186,6 +186,9 @@ func (executor *ReplicatedExecutor) discoverResponsiveLeader(
 			}
 			endpoint, err := bindReplicatedObservation(observedRoute, result.endpoint, result.response)
 			if err != nil {
+				if !catalog && provesCatalogBehind(err) {
+					return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, err
+				}
 				if catalog {
 					joined = errors.Join(joined, catalogProbeResultError(result.endpoint, result.response, err))
 				} else {

@@ -248,7 +248,8 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 			lease.release()
 			return DurableSQLRequestResult{}, err
 		}
-		if home.TopologyGeneration > lease.generation {
+		if home.TopologyGeneration > lease.generation &&
+			executor.planner.catalog.Current().Generation() >= home.TopologyGeneration {
 			// The ledger directory follows the catalog's current generation,
 			// so a publication between the pin and the lookup leaves it one
 			// step ahead. Pin the generation it follows and plan there.

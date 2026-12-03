@@ -2379,9 +2379,17 @@ func (executor *ReplicatedExecutor) discoverLeaderOnce(
 			!validReplicatedNonterminalResponse(response) ||
 			response.State.Fence.Group != route.Group ||
 			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			!replicatedObservedCommandMatches(route, response.State.Fence.Command) ||
 			response.State.Fence.MemberID != endpoint.Member {
 			joined = errors.Join(joined, ErrReplicatedRoute)
+			member = 0
+			continue
+		}
+		if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
+			stale := replicatedStaleRoute(route, response.State.Fence.Command)
+			if provesCatalogBehind(stale) {
+				return ReplicatedEndpoint{}, shardservice.ReplicatedMemberState{}, stale
+			}
+			joined = errors.Join(joined, stale)
 			member = 0
 			continue
 		}
