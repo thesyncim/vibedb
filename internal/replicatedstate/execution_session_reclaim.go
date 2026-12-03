@@ -118,17 +118,18 @@ type sessionReclaimVictim struct {
 
 // sessionReclaimCounts are the state counters whole-session reclaim removes.
 type sessionReclaimCounts struct {
-	sessions, slots, bindings uint64
+	sessions, slots, bindings, lapses uint64
 }
 
 func applySessionReclaimCounts(next *State, counts sessionReclaimCounts) error {
 	if next == nil || next.SessionCount < counts.sessions || next.SessionSlotCount < counts.slots ||
-		next.AuthorityBindingCount < counts.bindings {
+		next.AuthorityBindingCount < counts.bindings || next.ExecutionSessionLapseCount < counts.lapses {
 		return ErrSessionCorrupt
 	}
 	next.SessionCount -= counts.sessions
 	next.SessionSlotCount -= counts.slots
 	next.AuthorityBindingCount -= counts.bindings
+	next.ExecutionSessionLapseCount -= counts.lapses
 	return nil
 }
 
@@ -169,6 +170,7 @@ func planExecutionSessionReclaim(
 	if executionSessionLapses(session.AuthorityClass, session.LeaseDeadlineUnixNano) {
 		lapse := executionSessionLapseKey(session.LeaseDeadlineUnixNano, digest)
 		rows = append(rows, newTransactionDelete(bytes.Clone(lapse[:])))
+		counts.lapses++
 	}
 	counts.sessions++
 	counts.slots += uint64(session.PhysicalSlotCount)
@@ -210,19 +212,68 @@ func sessionOpenBaseBytes() int {
 		executionSessionLapseKeyBytes + executionSessionLapseValueBytes
 }
 
+// executionSessionApplySemantics names the execution-session lifetime rules
+// apply follows. executionSessionContractFrame binds it, with the values that
+// decide those rules, into the apply contract, so two builds that differ in
+// any of them cannot apply one group's log.
+const executionSessionApplySemantics = "execution-session-lapse-rows-counted-by-state;" +
+	"lapse-deadline-from-open-entry-commit-clock;holder-session-never-lapses;" +
+	"takeover-and-terminal-reclaim-the-previous-holder-session;" +
+	"accepted-open-reclaims-lapsed-in-deadline-digest-order;refused-open-reclaims-nothing;" +
+	"lapse-reclaim-budget-is-the-compact-system-profile-of-the-retry-window;" +
+	"execution-session-pin-transition-controller-is-its-authority-node"
+
+var executionSessionApplySemanticsDigest = sha256.Sum256([]byte(executionSessionApplySemantics))
+
+const executionSessionContractFrameBytes = sha256.Size + 8 + 2 + 8 + 8
+
+// executionSessionContractFrame is the apply-contract frame of the
+// execution-session rules at retryWindow: the semantics digest, the lapse
+// term, the per-Open reclaim count and the lapse-reclaim budget.
+func executionSessionContractFrame(retryWindow uint16) ([executionSessionContractFrameBytes]byte, bool) {
+	var frame [executionSessionContractFrameBytes]byte
+	documents, budgetBytes, ok := lapsedReclaimBudget(retryWindow)
+	if !ok || documents < 0 || budgetBytes < 0 {
+		return frame, false
+	}
+	copy(frame[:sha256.Size], executionSessionApplySemanticsDigest[:])
+	binary.LittleEndian.PutUint64(frame[32:40], uint64(ExecutionSessionLapse))
+	binary.LittleEndian.PutUint16(frame[40:42], maxLapsedReclaimsPerOpen)
+	binary.LittleEndian.PutUint64(frame[42:50], uint64(documents))
+	binary.LittleEndian.PutUint64(frame[50:58], uint64(budgetBytes))
+	return frame, true
+}
+
+// lapsedReclaimBudget is the documents and bytes one Open may spend on lapsed
+// sessions: what the minimum compact system profile leaves after the Open's
+// own rows. Every replica's hidden collection and transaction limits are at
+// least that profile, and it is a function of the retry window alone, which
+// the apply contract binds; a replica with larger local limits therefore
+// reclaims exactly what every other replica reclaims. It always holds one
+// full-ring session.
+func lapsedReclaimBudget(retryWindow uint16) (int, int64, bool) {
+	profile, ok := RequiredSystemCollectionLimits(retryWindow, false)
+	if !ok {
+		return 0, 0, false
+	}
+	return profile.MaxDistinctMutations - sessionOpenBaseDocuments,
+		int64(profile.MaxBatchBytes) - int64(sessionOpenBaseBytes()), true
+}
+
 // planLapsedExecutionSessionReclaim reclaims, in deadline order, up to
 // maxLapsedReclaimsPerOpen execution sessions whose lapse deadline the
-// entry's clock has reached, and only as many as the Open's transaction
-// budget holds; the system profile always holds one. It never reclaims
-// exclude, the session the entry itself opens.
+// entry's clock has reached, and only as many as lapsedReclaimBudget holds.
+// It never reclaims exclude, the session the entry itself opens.
 func (m *Machine) planLapsedExecutionSessionReclaim(
 	snapshot pointSnapshot,
 	clock hlc.Timestamp,
 	exclude [sha256.Size]byte,
 	plan commandPlan,
 ) (commandPlan, error) {
-	documents := min(m.system.Limits.MaxDistinctMutations, m.options.TxnLimits.MaxDocuments) - sessionOpenBaseDocuments
-	budgetBytes := min(int64(m.system.Limits.MaxBatchBytes), m.options.TxnLimits.MaxBytes) - int64(sessionOpenBaseBytes())
+	documents, budgetBytes, ok := lapsedReclaimBudget(m.options.RetryWindow)
+	if !ok {
+		return commandPlan{}, ErrInvalidOptions
+	}
 	type lapsed struct {
 		digest [sha256.Size]byte
 		epoch  uint64
@@ -280,11 +331,49 @@ func (m *Machine) planLapsedExecutionSessionReclaim(
 	return plan, nil
 }
 
-// planExecutionPinHolder names the session that proposed an applied
-// Acquire, Renew or Recover as the pin's holder, and reclaims the session the
-// record named before when it is another one; a terminal transition names no
-// holder and reclaims the last one. Only an execution session can hold; a
-// lease installed through any other class names no holder.
+// earliestExecutionSessionLapse returns the earliest lapse deadline, if any
+// execution session holds no pin.
+func earliestExecutionSessionLapse(snapshot pointSnapshot) (int64, bool, error) {
+	var deadline int64
+	found := false
+	err := snapshot.rangePrefixRaw(executionSessionLapsePrefix[:], func(key, value []byte) error {
+		first, _, _, err := openExecutionSessionLapseRow(key, value)
+		if err != nil {
+			return err
+		}
+		deadline, found = first, true
+		return errStopLapseScan
+	})
+	if err != nil && !errors.Is(err, errStopLapseScan) {
+		return 0, false, err
+	}
+	return deadline, found, nil
+}
+
+// admitOpenAtCapacity decides whether a session Open that the session bound
+// refuses at the planning clock is proposed anyway. Apply never proposes: it
+// planned the reclaim on the entry's own clock, so its refusal is final. At
+// admission, which plans on the last applied clock, the Open is proposed only
+// when the earliest lapse deadline is not later than the leader's estimate of
+// the clock the entry will apply at, which is a lower bound on that clock;
+// the entry's own reclaim then frees at least one session. Otherwise it is
+// refused before Raft and commits nothing.
+func (m *Machine) admitOpenAtCapacity(snapshot pointSnapshot) (bool, error) {
+	if !m.admitting || m.admissionClock.IsEmpty() {
+		return false, nil
+	}
+	deadline, found, err := earliestExecutionSessionLapse(snapshot)
+	if err != nil || !found {
+		return false, err
+	}
+	return deadline <= m.admissionClock.WallTime, nil
+}
+
+// planExecutionPinHolder names the execution session that proposed an
+// applied Acquire, Renew or Recover as the pin's holder, and reclaims the
+// session the record named before when it is another one (a takeover). The
+// terminal ledger entry that releases a pin reclaims its last holder
+// (appendReleasedPinHolderReclaim); a pin session never ends a pin.
 func planExecutionPinHolder(
 	snapshot pointSnapshot,
 	plan commandPlan,
@@ -293,12 +382,8 @@ func planExecutionPinHolder(
 	found bool,
 	next *executionpin.Record,
 ) (commandPlan, error) {
-	next.HolderSession, next.HolderEpoch = executionpin.Digest{}, 0
-	if next.Status == executionpin.StatusActive &&
-		command.AuthorityClass == replication.CommandAuthorityExecutionSession {
-		next.HolderSession, next.HolderEpoch = executionpin.Digest(plan.sessionDigest), command.ClientEpoch
-		plan.holdsExecutionPin = true
-	}
+	next.HolderSession, next.HolderEpoch = executionpin.Digest(plan.sessionDigest), command.ClientEpoch
+	plan.holdsExecutionPin = true
 	if !found || current.HolderEpoch == 0 ||
 		current.HolderSession == next.HolderSession && current.HolderEpoch == next.HolderEpoch ||
 		[sha256.Size]byte(current.HolderSession) == plan.sessionDigest {

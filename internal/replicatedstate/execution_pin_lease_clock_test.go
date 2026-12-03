@@ -25,7 +25,8 @@ func TestExecutionPinTakeoverWaitsForCommitClockExpiryAcrossReopen(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	holder, taker := executionpin.ID(id128(0xe0)), executionpin.ID(id128(0xe1))
+	// A pin transition through an execution session installs its proposer.
+	holder, taker := executionpin.ID(client), executionpin.ID(client)
 	const expiry = uint64(5_000)
 	acquire := executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,

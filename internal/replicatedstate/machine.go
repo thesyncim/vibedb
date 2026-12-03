@@ -43,43 +43,44 @@ var (
 type Machine struct {
 	mu sync.RWMutex
 
-	binding                Binding
-	bootstrap              []byte
-	bootstrapDigest        [32]byte
-	system                 CollectionTarget
-	userName               string
-	user                   CollectionTarget
-	relations              []relationCollection
-	manifestDigest         [sha256.Size]byte
-	members                []durable.NamedCollection
-	distribution           []byte
-	shard                  []byte
-	applyContract          [32]byte
-	dataChainHash          *dataChainHasher
-	mutationPlan           []finalMutation
-	canonicalMutations     canonicalMutationScratch
-	commandPlanScratch     commandPlanScratch
-	// admitting is set, under mu, while AdmitCommand plans a command: an
-	// Open at capacity is then proposed when a lapse row exists, for apply
-	// to decide on the entry's own clock.
-	admitting bool
-	mutationInline         [8]finalMutation
-	bundlePlan             []finalMutation
-	bundleRelations        []plannedRelationChanges
-	transitionMembers      []durable.NamedCollection
-	batchTelemetry         normalBatchTelemetry
-	txnLog                 *durable.TxnLog
-	checkpointGroup        *durable.CheckpointGroup
-	options                Options
-	transactionIntents     map[transactionIntentIdentity]reopenedTransactionIntentOwner
-	transactionIntentKeys  []byte
+	binding            Binding
+	bootstrap          []byte
+	bootstrapDigest    [32]byte
+	system             CollectionTarget
+	userName           string
+	user               CollectionTarget
+	relations          []relationCollection
+	manifestDigest     [sha256.Size]byte
+	members            []durable.NamedCollection
+	distribution       []byte
+	shard              []byte
+	applyContract      [32]byte
+	dataChainHash      *dataChainHasher
+	mutationPlan       []finalMutation
+	canonicalMutations canonicalMutationScratch
+	commandPlanScratch commandPlanScratch
+	// admitting is set, under mu, while AdmitCommandAt plans a command, with
+	// admissionClock the proposing leader's commit-clock estimate (zero when
+	// it gave none). Only admitOpenAtCapacity reads them; apply never does.
+	admitting             bool
+	admissionClock        hlc.Timestamp
+	mutationInline        [8]finalMutation
+	bundlePlan            []finalMutation
+	bundleRelations       []plannedRelationChanges
+	transitionMembers     []durable.NamedCollection
+	batchTelemetry        normalBatchTelemetry
+	txnLog                *durable.TxnLog
+	checkpointGroup       *durable.CheckpointGroup
+	options               Options
+	transactionIntents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
+	transactionIntentKeys []byte
 	// preparedHolds holds the prepare timestamps that keep the closed
 	// timestamp below them; see closed_timestamp.go.
 	preparedHolds preparedHolds
 	// beforeImages is the as-of window, nil while disarmed; see
 	// before_images.go.
 	beforeImages           *beforeImageWindow
-	routeGate             *routegate.Machine
+	routeGate              *routegate.Machine
 	routeGateMaxRecords    uint64
 	applyCut               durable.DatabaseSnapshot
 	capture                TransitionCapture
@@ -94,7 +95,7 @@ type Machine struct {
 	retiredCaptureBacklog bool
 	// captureDeferred marks a proof-only machine that opened over an
 	// activation row without attaching its capture.
-	captureDeferred bool
+	captureDeferred       bool
 	captureTarget         TransitionCaptureTarget
 	reservedCaptureTarget TransitionCaptureTarget
 	captureBuffer         []byte
@@ -1072,7 +1073,7 @@ func scanSessionSystemSnapshot(
 			return nil
 
 		case isExecutionSessionLapseKey(key):
-			if !statePresent || uint64(len(lapses)) >= state.SessionCount {
+			if !statePresent || uint64(len(lapses)) >= state.ExecutionSessionLapseCount {
 				return fmt.Errorf("%w: execution-session lapse row", ErrSessionCorrupt)
 			}
 			deadline, digest, epoch, err := openExecutionSessionLapseRow(key, value)
@@ -1080,7 +1081,7 @@ func scanSessionSystemSnapshot(
 				return err
 			}
 			if lapses == nil {
-				lapses = make([]scannedLapse, 0, int(min(state.SessionCount, uint64(1024))))
+				lapses = make([]scannedLapse, 0, int(min(state.ExecutionSessionLapseCount, uint64(1024))))
 			}
 			lapses = append(lapses, scannedLapse{deadline: deadline, digest: digest, epoch: epoch})
 			return nil
@@ -1639,7 +1640,7 @@ func scanSessionSystemSnapshot(
 	}
 	// Every execution session that holds no pin has exactly one lapse row,
 	// naming its own deadline and epoch; no other row exists.
-	if uint64(len(lapses)) != lapsingSessions {
+	if uint64(len(lapses)) != state.ExecutionSessionLapseCount || lapsingSessions != state.ExecutionSessionLapseCount {
 		return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: execution-session lapse rows", ErrSessionCorrupt)
 	}
 	for _, lapse := range lapses {

@@ -41,8 +41,12 @@ import (
 // conditional kinds; claims, digest replaces and deletes on the global
 // index) over overlapping key windows, exact retries, empty entries, session
 // opens, execution-pin acquires each after its request's ledger Create (the
-// bundle is a request-ledger home group), refused pin-session releases and
-// refused acquires of requests never created, fused single-group transactions
+// bundle is a request-ledger home group) through a fresh execution session
+// that becomes the holder, takeovers (the clock passes the lease and a
+// Recover through a fresh session reclaims the holder), refused pin-session
+// releases, refused acquires of requests never created and refused acquires
+// of a second pin through a session that holds one, data identity churn
+// (open, retire, release), fused single-group transactions
 // (begin-prepare, commit decision at a carried timestamp below or above the
 // prepare, apply-release, abort-release), ownership transitions from voter 1
 // to voter 2 (after a membership change at the start) and schema transitions
@@ -216,11 +220,16 @@ type machineModelPin struct {
 	binding executionpin.Binding
 	id      executionpin.PinID
 	acquire []byte
-	// The release proof inputs, read from the acquire completion, so a
-	// session release is refused for being a session release alone.
-	certificate executionpin.Digest
-	leaseExpiry uint64
-	revision    uint64
+	// holder is the execution session the lease was installed through, one
+	// per pin as a gateway opens it.
+	holder *machineModelSession
+	// The transition inputs: the acquire certificate, read from the
+	// acquire completion, and the current lease, read from the record.
+	certificate     executionpin.Digest
+	controller      executionpin.ID
+	controllerEpoch uint64
+	leaseExpiry     uint64
+	revision        uint64
 }
 
 // machineModelExpect is the completion a command must report once applied.
@@ -286,13 +295,12 @@ type machineModelDriver struct {
 	entries  map[uint64][]byte
 	next     uint64
 	sessions []*machineModelSession
-	pinOwner *machineModelSession
-	// pinHolds says the pin owner's session holds a pin, so it no longer
-	// lapses; jumps are the entries from which the clock jumps forward by
-	// one execution-session lapse.
-	pinHolds bool
-	jumps    []uint64
-	orphanID byte
+	// jumps are the entries from which the clock jumps forward by one
+	// execution-session lapse and a margin; pinClient is the last client
+	// byte given to a pin session.
+	jumps     []uint64
+	orphanID  byte
+	pinClient byte
 	// churnID numbers the data identities churnDataIdentity opened and
 	// released.
 	churnID byte
@@ -368,6 +376,11 @@ func TestMachineBundleMatchesModelAcrossReadLanesAndRecovery(t *testing.T) {
 const (
 	machineModelBaseWall = int64(1_900_000_000_000_000_000)
 	machineModelTick     = int64(1_000_000)
+	// machineModelJump is one execution-session lapse and a margin: a
+	// session opened, or returned to the clock, before a jump has lapsed at
+	// every entry after it even where a transaction commit raised the commit
+	// clock a few ticks above the stamps.
+	machineModelJump = ExecutionSessionLapse + 64*machineModelTick
 )
 
 // meta is the apply metadata of log entry index. The fixture applied the
@@ -385,7 +398,7 @@ func (d *machineModelDriver) wall(index uint64) int64 {
 	wall := machineModelBaseWall + int64(index)*machineModelTick
 	for _, jump := range d.jumps {
 		if jump <= index {
-			wall += ExecutionSessionLapse
+			wall += machineModelJump
 		}
 	}
 	return wall
@@ -422,29 +435,25 @@ func newMachineModelDriver(t *testing.T, seed int64) *machineModelDriver {
 	driver.appendConf(&pb.ConfState{Voters: []uint64{1, 2}})
 	initial.ReplicaSetVersion = driver.model.replicaSetVersion
 	driver.sessions = append(driver.sessions, &machineModelSession{prototype: initial, next: 2})
-	// One more data session and the execution-pin controller session.
+	// One more data session. Each pin gets its own execution session.
 	driver.openSession(commandValue(fixture.binding, 1), 101)
-	pinClient := id128(0xd0)
-	pinPrototype := executionPinSessionPrototype(fixture.binding, pinClient)
-	pinPrototype.AuthorityClass = replication.CommandAuthorityExecutionSession
-	driver.pinOwner = driver.openSession(pinPrototype, 0)
+	driver.pinClient = 0x8f
 	driver.applyPending(false)
 	return driver
 }
 
 // pinCommand is executionPinCommand at the current fence.
-func (d *machineModelDriver) pinCommand(nested executionpin.Command) []byte {
+func (d *machineModelDriver) pinCommand(session *machineModelSession, nested executionpin.Command) []byte {
 	raw, err := executionpin.AppendCommand(nil, nested)
 	if err != nil {
 		d.fatalf("pin command: %v", err)
 	}
-	owner := d.pinOwner
-	command := d.fence(owner.prototype)
+	command := d.fence(session.prototype)
 	command.Kind = replication.CommandExecutionPin
-	command.ClientSequence = owner.next
+	command.ClientSequence = session.next
 	command.Fingerprint = sha256.Sum256(append([]byte("execution-pin-test"), raw...))
 	command.ExecutionPin = raw
-	owner.next++
+	session.next++
 	return encodeCommand(d.t, command)
 }
 
@@ -981,64 +990,116 @@ func (d *machineModelDriver) ledgerCreate(binding executionpin.Binding, seed byt
 	return encodeCommand(d.t, command)
 }
 
-// pinAcquire is a pin-session acquire of binding at the current commit
-// clock.
-func (d *machineModelDriver) pinAcquire(binding executionpin.Binding) (executionpin.PinID, []byte) {
+// pinSession opens a fresh execution session for one pin transition, as a
+// gateway opens one per request and controller. It lapses like any other
+// until a lease it installs names it holder.
+func (d *machineModelDriver) pinSession() (*machineModelSession, bool) {
+	if d.pinClient == 0xff {
+		return nil, false
+	}
+	d.pinClient++
+	prototype := executionPinSessionPrototype(d.fixture.binding, id128(0))
+	prototype.AuthorityClass = replication.CommandAuthorityExecutionSession
+	return d.openSession(prototype, d.pinClient), true
+}
+
+func machineModelSessionDigest(session *machineModelSession) [sha256.Size]byte {
+	prototype := session.prototype
+	return SessionKey(prototype.AuthorityClass, prototype.Tenant, prototype.ClientID)
+}
+
+// holds records that a lease session installed names it holder: it no
+// longer lapses.
+func (d *machineModelDriver) holds(session *machineModelSession) {
+	digest := machineModelSessionDigest(session)
+	d.model.orphans = slices.DeleteFunc(d.model.orphans, func(orphan machineModelOrphan) bool {
+		return orphan.digest == digest
+	})
+}
+
+// pinAcquire is an acquire of binding through session, which names itself
+// controller, at the entry's commit clock.
+func (d *machineModelDriver) pinAcquire(session *machineModelSession, binding executionpin.Binding) (executionpin.PinID, []byte) {
 	id, err := executionpin.DerivePinID(binding)
 	if err != nil {
 		d.fatalf("derive pin: %v", err)
 	}
-	return id, d.pinCommand(executionpin.Command{
+	client := executionpin.ID(session.prototype.ClientID)
+	return id, d.pinCommand(session, executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: id,
-		AuthorityNode: executionpin.ID(d.pinOwner.prototype.ClientID), AuthorityGeneration: 7,
-		NextController: executionpin.ID(id128(0xe0)), NextControllerEpoch: 1,
-		// The expiry is on the replicated commit clock, read when the
-		// command is generated: the run stays a function of the seed.
-		NextLeaseExpiry: uint64(d.fixture.machine.CommitClock().WallTime) + machineModelPinTerm,
+		AuthorityNode: client, AuthorityGeneration: 7,
+		NextController: client, NextControllerEpoch: 1,
+		// The expiry is on the replicated commit clock at the entry's stamp:
+		// the run stays a function of the seed.
+		NextLeaseExpiry: uint64(d.wall(d.next)) + machineModelPinTerm,
 	})
 }
 
-// generatePin appends one pin step. An acquire follows its request's ledger
-// Create and holds the pin from then on: a terminal release needs request
-// waves the driver does not produce. The refusals change nothing: a release
-// through the pin session, and an acquire of a request never created.
+// generatePin takes one execution-pin step. On an active pin: a takeover
+// (the clock passes the lease, and a Recover through a fresh session
+// reclaims the holder and becomes it), or a Release through its holder,
+// refused because only the terminal ledger entry ends a pin. Otherwise a new
+// pin: its request's ledger Create, then sometimes a refused Acquire of it
+// through another pin's holder, which holds a pin already, then the Acquire
+// through a fresh session that becomes the holder. Or an Acquire of a
+// request never created, refused. A pin is held from its Acquire on: a
+// terminal release needs request waves the driver does not produce.
 func (d *machineModelDriver) generatePin() {
-	var learned []*machineModelPin
+	var active []*machineModelPin
 	for _, pin := range d.pins {
 		if pin.certificate != (executionpin.Digest{}) {
-			learned = append(learned, pin)
+			active = append(active, pin)
 		}
 	}
 	refused := []uint32{ResultIndexConflict}
-	switch roll := d.random.Intn(4); {
-	case roll == 0 && len(learned) != 0:
-		pin := learned[d.random.Intn(len(learned))]
-		command := d.pinCommand(executionpin.Command{
+	switch roll := d.random.Intn(5); {
+	case roll < 2 && len(active) != 0:
+		pin := active[d.random.Intn(len(active))]
+		if roll == 0 {
+			d.takeOverPin(pin)
+			return
+		}
+		command := d.pinCommand(pin.holder, executionpin.Command{
 			Operation: executionpin.OperationRelease, Binding: pin.binding, PinID: pin.id,
-			AuthorityNode: executionpin.ID(d.pinOwner.prototype.ClientID), AuthorityGeneration: 7,
-			ExpectedController: executionpin.ID(id128(0xe0)), ExpectedControllerEpoch: 1,
+			AuthorityNode: pin.controller, AuthorityGeneration: 7,
+			ExpectedController: pin.controller, ExpectedControllerEpoch: pin.controllerEpoch,
 			ExpectedLeaseExpiry: pin.leaseExpiry, ExpectedLeaseRevision: pin.revision,
 			PrepareTerminalDigest:    executionpin.Digest(sha256.Sum256([]byte(fmt.Sprintf("terminal-%x", pin.id)))),
 			AcquireCertificateDigest: pin.certificate,
 		})
 		d.append(command, machineModelExpect{command: command, codes: refused,
-			label: fmt.Sprintf("pin %x session release", pin.id[:4])})
+			label: fmt.Sprintf("pin %x release through its holder", pin.id[:4])})
 		d.counters["pin-release-refused"]++
-	case roll == 1 && len(d.refusedPins) < machineModelMaxPins:
-		binding := d.pinBinding(machineModelRefusedPinBase + len(d.refusedPins))
-		id, command := d.pinAcquire(binding)
+	case roll == 2 && len(d.refusedPins) < machineModelMaxPins:
+		session, ok := d.pinSession()
+		if !ok {
+			return
+		}
+		id, command := d.pinAcquire(session, d.pinBinding(machineModelRefusedPinBase+len(d.refusedPins)))
 		d.refusedPins = append(d.refusedPins, id)
 		d.append(command, machineModelExpect{command: command, codes: refused,
 			label: fmt.Sprintf("pin %x acquire without a request", id[:4])})
 		d.counters["pin-acquire-refused"]++
 	case len(d.pins) < machineModelMaxPins:
+		session, ok := d.pinSession()
+		if !ok {
+			return
+		}
 		binding := d.pinBinding(len(d.pins))
 		create := d.ledgerCreate(binding, byte(len(d.pins)+1))
 		label := fmt.Sprintf("ledger create of pin request %d", len(d.pins))
 		d.append(create, machineModelExpect{command: create, applied: true, ledgerCreate: true, label: label})
-		id, command := d.pinAcquire(binding)
-		d.pinHolds = true
-		d.pins = append(d.pins, &machineModelPin{binding: binding, id: id, acquire: command})
+		if len(active) != 0 && d.random.Intn(2) == 0 {
+			// A session that holds a pin commands only that pin.
+			other := active[d.random.Intn(len(active))]
+			id, second := d.pinAcquire(other.holder, binding)
+			d.append(second, machineModelExpect{command: second, codes: refused,
+				label: fmt.Sprintf("pin %x acquire through pin %x's holder", id[:4], other.id[:4])})
+			d.counters["pin-second-acquire-refused"]++
+		}
+		id, command := d.pinAcquire(session, binding)
+		d.holds(session)
+		d.pins = append(d.pins, &machineModelPin{binding: binding, id: id, acquire: command, holder: session})
 		d.model.pins[id] = true
 		d.append(command, machineModelExpect{command: command, applied: true,
 			label: fmt.Sprintf("pin %x acquire", id[:4])})
@@ -1051,6 +1112,35 @@ func (d *machineModelDriver) generatePin() {
 			d.counters["ledger-create-retry"]++
 		}
 	}
+}
+
+// takeOverPin moves the clock past pin's lease and recovers it through a
+// fresh session: that entry reclaims the previous holder.
+func (d *machineModelDriver) takeOverPin(pin *machineModelPin) {
+	if d.pinClient == 0xff {
+		return
+	}
+	d.jumps = append(d.jumps, d.next)
+	d.counters["clock-jump"]++
+	taker, _ := d.pinSession()
+	client := executionpin.ID(taker.prototype.ClientID)
+	recover := executionpin.Command{
+		Operation: executionpin.OperationRecover, Binding: pin.binding, PinID: pin.id,
+		AuthorityNode: client, AuthorityGeneration: 7,
+		ExpectedController: pin.controller, ExpectedControllerEpoch: pin.controllerEpoch,
+		ExpectedLeaseExpiry: pin.leaseExpiry, ExpectedLeaseRevision: pin.revision,
+		NextController: client, NextControllerEpoch: pin.controllerEpoch + 1,
+		NextLeaseExpiry:          uint64(d.wall(d.next)) + machineModelPinTerm,
+		AcquireCertificateDigest: pin.certificate,
+	}
+	command := d.pinCommand(taker, recover)
+	d.holds(taker)
+	d.model.sessions--
+	pin.holder = taker
+	pin.controller, pin.controllerEpoch = recover.NextController, recover.NextControllerEpoch
+	pin.leaseExpiry, pin.revision = recover.NextLeaseExpiry, pin.revision+1
+	d.append(command, machineModelExpect{command: command, applied: true, label: "pin takeover"})
+	d.counters["pin-takeover"]++
 }
 
 // generateTxn advances one fused transaction a step: begin (prepare an
@@ -1383,11 +1473,13 @@ func (d *machineModelDriver) learnPins() {
 		if err != nil {
 			d.fatalf("pin certificate: %v", err)
 		}
+		pin.certificate = digest
 		record, found, err := d.fixture.machine.LookupExecutionPin(pin.id)
 		if err != nil || !found {
 			d.fatalf("pin %x lookup found=%v err=%v", pin.id[:4], found, err)
 		}
-		pin.certificate, pin.leaseExpiry, pin.revision = digest, record.LeaseExpiry, record.LeaseRevision
+		pin.controller, pin.controllerEpoch = record.Controller, record.ControllerEpoch
+		pin.leaseExpiry, pin.revision = record.LeaseExpiry, record.LeaseRevision
 	}
 }
 
@@ -1418,7 +1510,7 @@ func (d *machineModelDriver) abandonExecutionSession() {
 	if d.orphanID == 64 {
 		return
 	}
-	if d.pinHolds && len(d.model.orphans) != 0 && d.random.Intn(2) == 0 {
+	if len(d.model.orphans) != 0 && d.random.Intn(2) == 0 {
 		d.jumps = append(d.jumps, d.next)
 		d.counters["clock-jump"]++
 	}

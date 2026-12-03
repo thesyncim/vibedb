@@ -17,8 +17,6 @@ func quiescenceTestHeartbeat(messageType pb.MessageType, from, to uint64) *pb.Me
 	}
 }
 
-func markerPtr(marker raftmember.QuiescenceMarker) *raftmember.QuiescenceMarker { return &marker }
-
 func quiescenceTestMarker(leader uint64) raftmember.QuiescenceMarker {
 	return raftmember.QuiescenceMarker{Term: 5, Commit: 7, Leader: leader, Incarnation: 0x1122334455667788, Epoch: 3}
 }
@@ -37,7 +35,7 @@ func TestQuiescenceMarkerFrameRoundTrip(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			frame, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-				Group: group, From: from, To: to, Message: test.message, Quiescence: &test.marker,
+				Group: group, From: from, To: to, Message: test.message, Quiescence: test.marker,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -89,7 +87,7 @@ func TestQuiescenceMarkerFrameRejectsMismatches(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
-				Group: group, From: from, To: to, Message: test.message, Quiescence: &test.marker,
+				Group: group, From: from, To: to, Message: test.message, Quiescence: test.marker,
 			})
 			if !errors.Is(err, ErrInvalidFrame) {
 				t.Fatalf("encode err=%v, want ErrInvalidFrame", err)
@@ -99,7 +97,7 @@ func TestQuiescenceMarkerFrameRejectsMismatches(t *testing.T) {
 
 	valid, _, err := sender.EncodeOutbound(nil, raftmember.OutboundMessage{
 		Group: group, From: from, To: to,
-		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: markerPtr(quiescenceTestMarker(from)),
+		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: quiescenceTestMarker(from),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -174,7 +172,7 @@ func TestQuiescenceAndPingFramesAllocateNothing(t *testing.T) {
 	identity := testPeerIdentity(receiver, sender.LocalNode())
 	outbound := raftmember.OutboundMessage{
 		Group: group, From: from, To: to,
-		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: markerPtr(quiescenceTestMarker(from)),
+		Message: quiescenceTestHeartbeat(pb.MsgHeartbeat, from, to), Quiescence: quiescenceTestMarker(from),
 	}
 	buffer := make([]byte, 0, 512)
 	if got := testing.AllocsPerRun(1000, func() {

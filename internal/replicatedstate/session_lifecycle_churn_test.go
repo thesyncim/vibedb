@@ -253,8 +253,8 @@ func newPersistentPinLedgerStore(t testing.TB, window uint16, maxSessions uint64
 			MaxDocuments:   max(systemDocuments, 68),
 			MaxBytes:       64 << 20,
 		},
-		MaxSessions: maxSessions,
-		RetryWindow: window,
+		MaxSessions:                maxSessions,
+		RetryWindow:                window,
 		RequestLedgerCapacityBytes: 1 << 40, RequestLedgerCleanupReserveBytes: 1 << 20,
 		RequestLedgerRange: RequestLedgerRange{Identity: requestledger.Digest{0x91}},
 	}

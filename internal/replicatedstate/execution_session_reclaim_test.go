@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -289,10 +290,16 @@ func TestExecutionSessionThatNeverHeldAPinLapsesOnTheCommitClock(t *testing.T) {
 	if _, err := machine.LookupCompletion(lateOpen); !errors.Is(err, ErrCompletionNotFound) {
 		t.Fatalf("committed at-capacity Open lookup = %v, want ErrCompletionNotFound", err)
 	}
-	// Admission plans on the last applied clock, before the deadline, but a
-	// lapse row exists, so the Open is proposed and apply decides.
-	if err := machine.AdmitCommand(lateOpen); err != nil {
-		t.Fatalf("admission with lapse rows at capacity = %v", err)
+	// Admission plans on the last applied clock, before the deadline. It
+	// proposes the Open only when the leader's estimate of the clock the entry
+	// applies at has reached the earliest lapse deadline.
+	for _, estimate := range []hlc.Timestamp{{}, {WallTime: deadline - 1, Logical: 9}} {
+		if err := machine.AdmitCommandAt(lateOpen, estimate); !errors.Is(err, ErrAdmissionBound) {
+			t.Fatalf("admission at capacity with estimate %s = %v, want ErrAdmissionBound", estimate, err)
+		}
+	}
+	if err := machine.AdmitCommandAt(lateOpen, hlc.Timestamp{WallTime: deadline}); err != nil {
+		t.Fatalf("admission at capacity once the estimate reaches the deadline = %v", err)
 	}
 	r.apply(deadline, lateOpen)
 	if _, found := r.session(late); !found ||
@@ -338,9 +345,9 @@ func TestExecutionSessionThatNeverHeldAPinLapsesOnTheCommitClock(t *testing.T) {
 
 // TestExecutionSessionLapseRowsSurviveSnapshotInstall installs a snapshot
 // artifact holding a lapsing session, a held session and a reclaimed one,
-// and opens the staged candidate: the lapse rows travel as authenticated
-// uncounted system rows and the candidate validates them against their
-// headers, so reclaim decisions stay a pure function of replicated state.
+// and opens the staged candidate: the state row counts the lapse rows, so the
+// system-row accounting of every chunk is exact, a persisted resume cursor
+// included, and the candidate validates each lapse row against its header.
 func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 	r := newExecutionSessionReclaim(t)
 	machine := r.fixture.machine
@@ -406,9 +413,21 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 		if !errors.Is(err, ErrSnapshotArtifact) || cursor == nil || cursor.Offset() != split.EndOffset {
 			t.Fatalf("prefix through chunk %d: cursor=%v err=%v", split.Sequence, cursor, err)
 		}
-		resumed, _, err := ContinueSnapshotArtifact(bytes.NewReader(artifact.Bytes()[split.EndOffset:]), cursor, SnapshotArtifactCallbacks{})
-		if err != nil || resumed.Digest != manifest.Digest {
-			t.Fatalf("resume after chunk %d: %+v, %v", split.Sequence, resumed.Digest, err)
+		// The cursor a receiver persists across a restart resumes exactly
+		// as the in-memory one does.
+		persisted, err := AppendSnapshotArtifactCursor(nil, cursor)
+		if err != nil {
+			t.Fatalf("encode cursor after chunk %d: %v", split.Sequence, err)
+		}
+		restored, err := OpenSnapshotArtifactCursor(persisted)
+		if err != nil {
+			t.Fatalf("decode cursor after chunk %d: %v", split.Sequence, err)
+		}
+		for _, from := range []*SnapshotArtifactCursor{cursor, restored} {
+			resumed, _, err := ContinueSnapshotArtifact(bytes.NewReader(artifact.Bytes()[split.EndOffset:]), from, SnapshotArtifactCallbacks{})
+			if err != nil || resumed.Digest != manifest.Digest {
+				t.Fatalf("resume after chunk %d: %+v, %v", split.Sequence, resumed.Digest, err)
+			}
 		}
 	}
 	stageRoot := t.TempDir()
@@ -439,8 +458,11 @@ func TestExecutionSessionLapseRowsSurviveSnapshotInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open staged candidate: %v", err)
 	}
-	if staged.state.SessionCount != 2+extra || staged.state.SessionCount != machine.state.SessionCount {
-		t.Fatalf("staged sessions %d, source %d", staged.state.SessionCount, machine.state.SessionCount)
+	if staged.state.SessionCount != 2+extra || staged.state.SessionCount != machine.state.SessionCount ||
+		staged.state.ExecutionSessionLapseCount != 1+extra ||
+		staged.state.ExecutionSessionLapseCount != machine.state.ExecutionSessionLapseCount {
+		t.Fatalf("staged sessions %d lapse rows %d, source %d and %d", staged.state.SessionCount,
+			staged.state.ExecutionSessionLapseCount, machine.state.SessionCount, machine.state.ExecutionSessionLapseCount)
 	}
 	record, found, err := staged.LookupExecutionPin(pin)
 	if err != nil || !found || record.HolderEpoch != heldEpoch {

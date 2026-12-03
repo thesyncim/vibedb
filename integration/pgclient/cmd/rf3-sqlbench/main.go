@@ -27,7 +27,8 @@ type config struct {
 	diagnostics                                  *diagnosticControl
 	ioStats                                      bool
 	ioStatPath                                   string
-	ioAdmin                                      *pgconn.PgConn
+	adminEndpoint                                string
+	cgroupRoot                                   string
 	engine, url, output, phase                   string
 	rows, operations, scans, warmup, repetitions int
 	seedBatch                                    int
@@ -57,6 +58,7 @@ type sample struct {
 type result struct {
 	Diagnostics           *diagnosticBracket `json:"diagnostics,omitempty"`
 	IOStats               *ioBracket         `json:"io_stats,omitempty"`
+	HostContention        *hostContention    `json:"host_contention"`
 	Engine                string             `json:"engine"`
 	Workload              string             `json:"workload"`
 	Clients               int                `json:"clients"`
@@ -151,6 +153,7 @@ func main() {
 	flag.StringVar(&c.urls, "urls", "", "comma-separated PostgreSQL URLs; clients use endpoint client index modulo this list")
 	flag.StringVar(&c.diagnosticTargets, "diagnostic-targets", "", "ready candidate PID/node/snapshot bindings for untimed acknowledged diagnostic brackets")
 	flag.BoolVar(&c.ioStats, "io-stats", false, "sample cgroup v2 io.stat and best-effort engine I/O counters around seed and each measured trial")
+	flag.StringVar(&c.cgroupRoot, "cgroup-root", defaultCgroupRoot, "cgroup v2 directory whose cpu.stat, cpu.pressure and io.pressure bracket each measured trial as host_contention")
 	flag.StringVar(&c.recoveryOracle, "recovery-oracle", "", "export final expected rows to a new file; phase recovery reads this file")
 	flag.Parse()
 	if err := run(c); err != nil {
@@ -277,20 +280,18 @@ func run(c config) (runErr error) {
 		}
 		return verify(ctx, admin, c, tables, scores)
 	}
-	if c.ioStats {
-		c.ioAdmin = admin
-	}
+	c.adminEndpoint = endpoints[0]
 	if c.phase != "run" {
 		var seedBefore ioSample
 		var seedStart time.Time
 		if c.ioStats {
-			seedBefore = captureIOSample(ctx, c.engine, admin, c.ioStatPath)
+			seedBefore = captureIOSample(ctx, c, admin)
 			seedStart = time.Now()
 		}
 		err = setup(ctx, admin, c, tables)
 		if c.ioStats {
 			seedElapsed := time.Since(seedStart).Nanoseconds()
-			seedAfter := captureIOSample(ctx, c.engine, admin, c.ioStatPath)
+			seedAfter := captureIOSample(ctx, c, admin)
 			seededRows := c.rows * len(tables)
 			if err != nil {
 				seededRows = 0
@@ -315,6 +316,10 @@ func run(c config) (runErr error) {
 	if err = verify(ctx, admin, c, tables, scores); err != nil {
 		return err
 	}
+	// The setup connection is not held across trials: a trial can outlast a
+	// server's idle-session bound, and verification must not depend on one
+	// connection surviving it. Each later verification opens its own.
+	_ = admin.Close(ctx)
 	// No planner tuning or stats commands in the timed region. CockroachDB's
 	// normal cost-based optimizer and VibeDB's normal gateway are both enabled.
 	for _, workload := range workloads {
@@ -344,18 +349,24 @@ func run(c config) (runErr error) {
 				var verifyErr error
 				verifyThisTrial := c.verifyEveryTrial || workload == "update_uniform" || workload == "mixed_uniform"
 				if verifyThisTrial {
-					verifyErr = verify(ctx, admin, c, tables, scores)
+					verifyErr = withConnection(ctx, c.adminEndpoint, func(conn *pgconn.PgConn) error {
+						return verify(ctx, conn, c, tables, scores)
+					})
 				}
 				if (workload == "update_hot" || workload == "update_multi_hot") && verifyErr == nil {
 					out.ExpectedHotScores = make([]int, len(scores))
 					for group := range scores {
 						out.ExpectedHotScores[group] = scores[group][0]
 					}
-					out.ObservedHotScores, verifyErr = readHotScores(ctx, admin, c, tables)
+					verifyErr = withConnection(ctx, c.adminEndpoint, func(conn *pgconn.PgConn) error {
+						var readErr error
+						out.ObservedHotScores, readErr = readHotScores(ctx, conn, c, tables)
+						return readErr
+					})
 				}
 				out.Verified = verifyThisTrial && verifyErr == nil && out.Errors == 0
 				r.Results[len(r.Results)-1] = out
-				fmt.Fprintf(os.Stderr, "%s %s c=%d rep=%d %.1f ops/s p99=%.3fms errors=%d verified=%v\n", c.engine, workload, n, rep, out.Throughput, float64(out.P99)/1e6, out.Errors, out.Verified)
+				fmt.Fprintf(os.Stderr, "%s %s c=%d rep=%d %.1f ops/s p99=%.3fms errors=%d verified=%v %s\n", c.engine, workload, n, rep, out.Throughput, float64(out.P99)/1e6, out.Errors, out.Verified, out.HostContention.summary())
 				if verifyErr != nil {
 					return verifyErr
 				}
@@ -374,7 +385,9 @@ func run(c config) (runErr error) {
 		if err := writeReport(c.output, r); err != nil {
 			return err
 		}
-		if err := verify(ctx, admin, c, tables, scores); err != nil {
+		if err := withConnection(ctx, c.adminEndpoint, func(conn *pgconn.PgConn) error {
+			return verify(ctx, conn, c, tables, scores)
+		}); err != nil {
 			return err
 		}
 		for i := range r.Results {
@@ -1099,8 +1112,9 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 	}
 	var ioBefore ioSample
 	if c.ioStats {
-		ioBefore = captureIOSample(ctx, c.engine, c.ioAdmin, c.ioStatPath)
+		ioBefore = captureIOSample(ctx, c, nil)
 	}
+	contentionBefore := readHostContention(c.cgroupRoot)
 	// Publish the anchor immediately before closing the start channel. A close
 	// synchronizes the write with every receiver, so worker launch time is
 	// outside the measured window while offsets remain monotonic and correlate
@@ -1112,9 +1126,11 @@ func trial(ctx context.Context, c config, workload string, clients, rep, count i
 		scores[group][0] += int(hotCounts[group].Load())
 	}
 	out.ElapsedNS = time.Since(measurementStart).Nanoseconds()
+	contentionAfter := readHostContention(c.cgroupRoot)
+	out.HostContention = hostContentionDelta(contentionBefore, contentionAfter)
 	var ioAfter ioSample
 	if c.ioStats {
-		ioAfter = captureIOSample(ctx, c.engine, c.ioAdmin, c.ioStatPath)
+		ioAfter = captureIOSample(ctx, c, nil)
 	}
 	// Formatting the wall-clock anchor after the measured work avoids adding
 	// RFC3339 formatting to any operation's critical path. The monotonic

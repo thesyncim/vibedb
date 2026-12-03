@@ -110,6 +110,7 @@ killer and `EMFILE` remain the hard ceilings.
 | `pgwire` stmts / portals / simple batch | 1,024 each | hard |
 | `pgwire` retained prepared-input and portal bytes / idle read buffer | 16 MiB each / 64 KiB | hard |
 | `pgwire` connections (standalone / dev gateway) | 128 (`-1` disables) / 16 (4 MiB result cap; no flag) | default |
+| `pgwire` startup / write / in-flight message timeouts; idle session | 10 s / 30 s / 5 min; none unless `idle_session_timeout` is set (TCP keepalive finds a dead peer within 150 s) | default |
 
 ## Routing and gateway profiles
 
@@ -142,10 +143,10 @@ killer and `EMFILE` remain the hard ceilings.
 | RF3 SQL point-read charge | the tier reservation (first tier 1 MiB); the located row's value bytes are added before it is copied, never the relation's document bound. A reservation larger than the SQL budget is refused as a buffer bound; a full budget as an admission bound | invariant |
 | RF3 frame-budget refusal | a request frame the in-flight frame budget cannot hold is read and discarded unparsed and answered with a state-free `FrameBudget` refusal; the connection stays open | invariant |
 | Replicated command / result / user relations / mutations | 16 MiB / 16 MiB / 59 / 65,536 | hard |
-| Exactly-once sessions per group (`max_sessions` in the RF3 apply profile) | 128 in the dev cluster (max 1,048,576); with that many live sessions a group refuses a new session Open until a session is released, reclaimed or lapses, and a gateway opens its pin session again on its next renewal or recovery attempt | default |
+| Exactly-once sessions per group (`max_sessions` in the RF3 apply profile) | 128 in the dev cluster (max 1,048,576); with that many sessions a group refuses a new session Open before Raft until a session is released or reclaimed, or until the leader's next-stamp estimate reaches the earliest execution-session lapse deadline (the Open is then proposed and reclaims that session at apply); a gateway opens its pin session again on its next renewal or recovery attempt | default |
 | Exactly-once client identities per group | no bound beyond live sessions: an identity's authority binding (the class it is bound to) is deleted with its session's release or reclaim, so released identities leave nothing; while its session lives, the identity cannot open a session of another class | invariant |
 | Execution pins held per ledger-home group | 1,048,576; a pin record exists from its request's acquisition to the terminal entry that releases it, so this bounds requests holding a pin at once. An Acquire over it is refused before Raft and the request's attempt ends with a retryable conflict; a later attempt succeeds once requests finish; each open request also reserves ledger capacity, which a group reaches first | invariant |
-| Execution-pin session lifetime | until its pin is released or taken over when it holds the pin; otherwise 120 s after its Open on the ledger-home group's commit clock, after which the next session Open reclaims it (up to 2 per Open, as many as the entry's transaction budget holds, at least 1) | invariant |
+| Execution-pin session lifetime | until its pin is released or taken over when it holds the pin; otherwise 120 s after its Open on the ledger-home group's commit clock, after which the next accepted session Open reclaims it (a refused Open reclaims nothing) (up to 2 per Open, as many as the minimum hidden-collection profile for the retry window holds after the Open's own rows, at least 1 full-ring session; never more on a replica with larger local limits) | invariant |
 | Frontend client conns / shard pool conns / RF3 control / retired-source control | 1,024 (64 hs) / 4,096 (64 hs) / 256 (32 hs) / 32 (8 hs) | default |
 | Control req/resp / `--wait` / rebalance defaults | 1 MiB / 4 MiB / 24 h / 4,096 moves & 1 GiB | hard / default |
 | Migration rates: CPU & disk / net / active / workspace | 64 MiB/s (4 MiB) / 32 MiB/s (2 MiB) / 2 / 16 MiB | default |

@@ -164,7 +164,13 @@ func requireSameHomeLedger(t *testing.T, stage string, key requestledger.Request
 // gateway node pinNode proposes it.
 func homeLedgerOuter(t *testing.T, fixture machineFixture, sequence uint64, pinNode replication.ID128, inner []byte) []byte {
 	t.Helper()
-	outer := commandValue(fixture.binding, sequence)
+	return homeLedgerOuterAt(t, fixture.binding, sequence, pinNode, inner)
+}
+
+// homeLedgerOuterAt is homeLedgerOuter at the serving fence binding.
+func homeLedgerOuterAt(t *testing.T, binding Binding, sequence uint64, pinNode replication.ID128, inner []byte) []byte {
+	t.Helper()
+	outer := commandValue(binding, sequence)
 	outer.ClientID = pinNode
 	outer.Kind, outer.AuthorityClass, outer.Batches, outer.RequestLedger =
 		replication.CommandRequestLedger, replication.CommandAuthorityRequestLedger, nil, inner

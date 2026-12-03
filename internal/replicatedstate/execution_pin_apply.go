@@ -64,6 +64,7 @@ func (m *Machine) planExecutionPinCommand(
 	clock hlc.Timestamp,
 	state State,
 	systemSnapshot pointSnapshot,
+	sessionHoldsPin bool,
 ) (commandPlan, error) {
 	if command.Kind() != replication.CommandExecutionPin ||
 		!replication.IsExecutionPinAuthority(command.AuthorityClass) {
@@ -85,6 +86,13 @@ func (m *Machine) planExecutionPinCommand(
 	if err != nil {
 		return commandPlan{}, err
 	}
+	// An execution session holds at most one pin: a session that holds one
+	// commands only the pin that names it as holder.
+	if sessionHoldsPin && (!found || [sha256.Size]byte(current.HolderSession) != plan.sessionDigest ||
+		current.HolderEpoch != command.ClientEpoch) {
+		plan.resultCode = ResultIndexConflict
+		return plan, nil
+	}
 	if !found && nested.Operation == executionpin.OperationAcquire {
 		// A pin record exists only while its request holds it, so an absent
 		// pin is acquired only for a request that is open here and seals
@@ -103,6 +111,10 @@ func (m *Machine) planExecutionPinCommand(
 			plan.resultCode = ResultTargetBound
 			return plan, nil
 		}
+	}
+	if !executionSessionNamesItsPrincipal(nested, current, found) {
+		plan.resultCode = ResultIndexConflict
+		return plan, nil
 	}
 	authority := executionPinAuthorityDigest(command)
 	transition := executionpin.Apply(
@@ -135,28 +147,20 @@ func (m *Machine) planExecutionPinCommand(
 	}
 	recordKey := executionPinRecordStorageKey(nested.PinID)
 	plan.systemRows = append(plan.systemRows, newTransactionPut(recordKey[:], encoded))
-	wasActive := found && current.Status == executionpin.StatusActive
-	isActive := transition.Record.Status == executionpin.StatusActive
-	const recordResident = int64(executionPinRecordStorageKeyBytes + executionpin.RecordBytes)
-	const activeResident = int64(executionPinActiveStorageKeyBytes + executionPinActiveValueBytes)
+	// Acquire, Renew and Recover leave the pin active: every stored record
+	// is active and has its active row.
+	if transition.Record.Status != executionpin.StatusActive || found && current.Status != executionpin.StatusActive {
+		return commandPlan{}, ErrExecutionPinStateCorrupt
+	}
 	if !found {
 		plan.executionPinDelta.records = 1
-		plan.executionPinDelta.resident = recordResident
+		plan.executionPinDelta.active = 1
+		plan.executionPinDelta.resident = int64(executionPinRecordStorageKeyBytes+executionpin.RecordBytes) +
+			int64(executionPinActiveStorageKeyBytes+executionPinActiveValueBytes)
 	}
 	activeKey := executionPinActiveStorageKey(transition.Record)
-	switch {
-	case isActive:
-		digest := sha256.Sum256(encoded)
-		plan.systemRows = append(plan.systemRows, newTransactionPut(activeKey[:], digest[:]))
-		if !wasActive {
-			plan.executionPinDelta.active = 1
-			plan.executionPinDelta.resident += activeResident
-		}
-	case wasActive:
-		plan.systemRows = append(plan.systemRows, newTransactionDelete(activeKey[:]))
-		plan.executionPinDelta.active = -1
-		plan.executionPinDelta.resident -= activeResident
-	}
+	digest := sha256.Sum256(encoded)
+	plan.systemRows = append(plan.systemRows, newTransactionPut(activeKey[:], digest[:]))
 	return plan, nil
 }
 
@@ -203,6 +207,30 @@ func (m *Machine) executionPinBound() uint64 {
 		return m.options.executionPinBound
 	}
 	return MaxActiveExecutionPins
+}
+
+// executionSessionNamesItsPrincipal reports whether a pin transition names
+// its proposer as the controller. The session rows bind no principal; the
+// command's AuthorityNode is the node the shard service validated for the
+// command's authority, and the pin record names the session that proposed
+// its lease as holder. So an Acquire or Recover must install AuthorityNode as
+// controller, and a Renew must renew a lease whose recorded controller is
+// AuthorityNode; otherwise the command is refused before the pin kernel sees
+// it, and moves neither the lease nor its holder.
+func executionSessionNamesItsPrincipal(
+	nested executionpin.Command,
+	current executionpin.Record,
+	found bool,
+) bool {
+	switch nested.Operation {
+	case executionpin.OperationAcquire, executionpin.OperationRecover:
+		return nested.NextController == nested.AuthorityNode
+	case executionpin.OperationRenew:
+		return nested.ExpectedController == nested.AuthorityNode &&
+			(!found || current.Controller == nested.AuthorityNode)
+	default:
+		return false
+	}
 }
 
 func executionPinAuthorityDigest(command replication.CommandView) executionpin.Digest {

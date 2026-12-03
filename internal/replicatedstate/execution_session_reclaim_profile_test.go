@@ -162,16 +162,18 @@ func TestExecutionSessionReclaimFitsTheMinimumSystemProfile(t *testing.T) {
 	}
 	r.reopen()
 
-	// Past the orphans' lapse deadline an Open reclaims as many full rings as
-	// its budget holds: at the ledger-home minimum profile, both orphans.
+	// Past the orphans' lapse deadline each Open reclaims as many full rings
+	// as its budget holds: one here.
 	lapsed := int64(record.LeaseExpiry) + ExecutionSessionLapse
-	before := machine.state.SessionCount
-	r.openAt(lapsed, id128(0x50))
-	if machine.state.SessionCount != before+1-uint64(len(orphans)) {
-		t.Fatalf("Open at the minimum profile: sessions %d -> %d, want %d reclaimed",
-			before, machine.state.SessionCount, len(orphans))
+	for step, client := range []replication.ID128{id128(0x50), id128(0x70)} {
+		before := machine.state.SessionCount
+		r.openAt(lapsed+int64(step), client)
+		if machine.state.SessionCount != before {
+			t.Fatalf("Open %d at the minimum profile: sessions %d -> %d, want one reclaimed",
+				step, before, machine.state.SessionCount)
+		}
+		r.reopen()
 	}
-	r.reopen()
 	for _, orphan := range orphans {
 		if _, found := r.session(orphan); found {
 			t.Fatalf("lapsed session %x was not reclaimed", orphan)

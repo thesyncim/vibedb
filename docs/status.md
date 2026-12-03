@@ -14,7 +14,7 @@ keep binaries, documentation, and data directories on the same build.
 | Full-text search (`tin`) | TINQL `==>` and BM25 `SCORE()` in Go, SQL, `pgwire`, and RF3 distributed gateway (exact global BM25, SIMD AVX2/NEON, Block-Max WAND); CRC32C-checksummed `.tin` sidecars with `io.ReaderAt` `SealedReader` streaming of every operator for `Collection.TinSearch` and SQL; mutations layer an in-memory delta over the on-disk postings | Each save rewrites the whole sidecar; per-generation key/slot tables and the delta index are copied; transactions with staged writes reject `==>` |
 | Typed queries (`query`) | Compiled plans over heap and durable stores with bounded workspaces | Source capabilities and result lifetimes differ |
 | `database/sql` | Embedded VibeDB SQL, DDL (sequences, `SERIAL`/identity, foreign keys, `GENERATED ... STORED`, `CREATE OR REPLACE VIEW`, materialized views, `ANALYZE` HLL stats, durable roles/COW RBAC), `MERGE INTO ... RETURNING`, transactions, savepoints (`COPY` exists only on the wire) | Bounded dialect; see [SQL reference](reference/sql.md) |
-| PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
+| PostgreSQL wire (`pgwire`) | v3 simple and extended protocol, TLS + SCRAM, `LISTEN`/`UNLISTEN`/`NOTIFY`/`pg_notify`, `COPY FROM`/`COPY TO`, native binary/text `DataRow` streaming, ORM/`psql` catalog introspection (`pg_sequences`, `pg_matviews`, `information_schema.*`), `statement_timeout`, `idle_in_transaction_session_timeout`, `idle_session_timeout` (idle sessions are never closed by default), `pg_stat_activity`, `pg_stat_statements`, `pg_cancel_backend`/`pg_terminate_backend`; real-driver CI with `pgx`/`lib/pq`/`psql` (embedded) and `pgx` (cluster endpoint) | Not full PostgreSQL SQL, catalog, extension, or ORM compatibility; plain projections are typed `json`; the cluster endpoint has a narrower DDL and transaction surface ([PostgreSQL wire](api/pgwire.md)) |
 | RF3 cluster | Physical nodes with embedded gateways, independent Multi-Raft groups (the manifest accepts up to 4,096 groups; the largest checked-in process test, `TestGatewayDevRepeatedSplitsOnDefaultTable`, serves seven; quiescent idle ranges), exactly-once writes, RF3 distributed DML (non-PK `UPDATE`/`DELETE`, `INSERT ... SELECT` with CAS fencing), distributed FTS, interactive multi-shard transactions with HLC global MVCC (`internal/hlc`, `internal/distributedtxn`), linearizable follower reads (`SET vibedb.read_policy = 'follower'`), closed timestamps derived from replicated state with bounded-staleness `ReadStale` reads (`internal/raftservice`, `shardservice`, `gateway`), per-node Raft log archiving with gap records and WAL export (`internal/pitr` `"VPIT"`; no point-in-time restore), shard-disjoint online splits/rebalance (one operation admitted per pressure cut), online 3↔4 scaling, opt-in active-standby controller lease (`-controller-lease-dir`, in-process tests only) | Development-grade; Linux process qualifications; no rolling mixed-build upgrades |
 | Kubernetes | Disposable Kind qualification lane: `cmd/vibedb-operator` renders, validates, bootstraps, and prepares a static RF3 topology | No reconciling operator |
 
@@ -45,7 +45,7 @@ evidence levels.
 | Unit, SQL, and SIMD suites (`scripts/ci/test-shard.sh`, `simd-tests`) | Yes | Yes | No |
 | Storage race suites (`storage-race`) | Yes | Yes | No |
 | Unit `process` shard (`cmd/vibedb-shard`, `cmd/vibedb-gateway`, `internal/gatewayruntime`; tests without an opt-in environment gate) | Yes | Yes | No |
-| Distributed race suites and env-gated process qualifications (fault, scaling, split, restore, replica replacement, stale read) | Yes | No | No |
+| Distributed and process (`cmd/vibedb-shard`) race suites, and env-gated process qualifications (fault, scaling, split, restore, replica replacement, stale read) | Yes | No | No |
 | `portable-rf3`: portable/sealed store tests in `internal/storeio`, `store/durable`, `sql/driver`; five named `multiraft`/`raftservice`/`rafttransport` tests; `TestPostgreSQLDevOnlineCreateTableAndRestart`; `TestServeRF3ShippedCompositionThreeProcesses` (learner add, restart, promotion, voter removal; `-count=3`) | Yes | No | Yes |
 
 No CI job builds or tests macOS amd64. `cross-compile` compiles packages and
@@ -150,8 +150,11 @@ See [durability](durability.md) for per-platform sync barriers.
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
   The ledger-home group deletes a lost gateway's pin session in the entry
   that takes its pin over or releases it, and a pin session that never held
-  a pin lapses 120 s after its Open on the commit clock, so lost gateways do
-  not use up the group's session bound.
+  a pin can be reclaimed by the next accepted session Open from 120 s after
+  its own Open on the commit clock. A group whose session bound is full of
+  live sessions, or of ones not yet 120 s old, refuses new pin sessions, and
+  so durable writes homed there, until one is released, taken over or
+  lapses.
   A split's seal and a replica move's ownership step wait on barrier
   `source_transactions_active` while the group holds an open transaction and
   demand a recovery pass; a stuck request or an interactive transaction on

@@ -269,6 +269,69 @@ func TestRetirementServiceRejectsOlderOrForeignSourceIdentityRetry(t *testing.T)
 	}
 }
 
+func TestRetirementServiceTombstoneAnswersOlderSourceIncarnationRetry(t *testing.T) {
+	for _, interrupted := range []bool{true, false} {
+		t.Run(map[bool]string{true: "authorized", false: "complete"}[interrupted], func(t *testing.T) {
+			journal, err := OpenFileJournal(t.TempDir(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer journal.Close()
+			request := retirementServiceRequest(t, "127.0.0.1:1234")
+			validations, closes := 0, 0
+			owner := &retirementBoundaryOwner{
+				validate: func(_ context.Context, retirement raftservice.ReplicaRetirementRequest) error {
+					validations++
+					if retirement.Fence.NodeIncarnation != request.Fence.NodeIncarnation+2 {
+						return raftservice.ErrServingFence
+					}
+					return nil
+				},
+				retire: func(_ context.Context, retirement raftservice.ReplicaRetirementRequest) error {
+					closes++
+					if retirement.Fence.NodeIncarnation != request.Fence.NodeIncarnation+2 {
+						t.Fatalf("close used caller incarnation %d", retirement.Fence.NodeIncarnation)
+					}
+					return multiraft.ErrGroupNotFound
+				},
+			}
+			service := testService(t, journal, owner)
+			service.retirementProof = func(context.Context, Request) (raftservice.ReplicaRetirementProof, error) {
+				return raftservice.ReplicaRetirementProof{}, nil
+			}
+			fault := errors.New("source stopped before completion")
+			service.retired = func(context.Context, Request) error {
+				if interrupted {
+					return fault
+				}
+				return nil
+			}
+			if _, err := service.Execute(t.Context(), request); !errors.Is(err, raftservice.ErrServingFence) {
+				t.Fatalf("catalog-incarnation attempt err=%v", err)
+			}
+			refreshed := request
+			refreshed.Fence.NodeIncarnation += 2
+			if _, err := service.Execute(t.Context(), refreshed); interrupted != errors.Is(err, fault) || !interrupted && err != nil {
+				t.Fatalf("refreshed attempt err=%v", err)
+			}
+			service.retired = func(context.Context, Request) error { return nil }
+			record, err := service.Execute(t.Context(), request)
+			if err != nil || record.State != Complete || record.Revision != 3 || validations != 2 {
+				t.Fatalf("catalog-incarnation retry=%+v validations=%d err=%v", record, validations, err)
+			}
+			stored, err := journal.ReadReplicaAction(t.Context(), request.Operation, request.Kind)
+			if err != nil || stored.Request.Fence.NodeIncarnation != refreshed.Fence.NodeIncarnation {
+				t.Fatalf("tombstone fence=%+v err=%v", stored.Request.Fence, err)
+			}
+			changed := request
+			changed.Fence.Term++
+			if _, err := service.Execute(t.Context(), changed); !errors.Is(err, ErrConflict) {
+				t.Fatalf("changed-term retry err=%v", err)
+			}
+		})
+	}
+}
+
 func TestRetirementServiceRunningMissingSourceIsNotCompletionProof(t *testing.T) {
 	journal, err := OpenFileJournal(t.TempDir(), 1)
 	if err != nil {

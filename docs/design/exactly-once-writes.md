@@ -173,22 +173,50 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   answer an exact retry of the pin Acquire, Renew or Recover its gateway
   proposed. The ledger-home group ends it without that gateway. An applied
   Acquire, Renew or Recover names its session and epoch in the pin record as
-  the lease's holder. The entry that installs a lease through another session
-  (a takeover), and the terminal entry that releases the pin, delete the
+  the lease's holder. An Acquire or Recover must install the pin command's
+  authority node as controller and a Renew must renew a lease whose
+  recorded controller is that node; any other is refused as an index
+  conflict and moves neither the lease nor its holder. The shard service
+  admits a pin command only when its authority node and generation equal
+  the request's authority, which its authorization policy must allow the
+  execution-pin capability; the connection's peer is authenticated and may
+  name another authority only as an allowed delegate. The session rows bind
+  no principal of their own, so this check is what ties a holder session to
+  its controller. An execution session holds at most one pin: a session that
+  already holds one is refused as an index conflict when it commands any pin
+  that does not name it as holder, so it never becomes the holder of a
+  second. The entry that installs a lease through another session (a
+  takeover), and the terminal entry that releases the pin, delete the
   previous holder's session: header, retry slots, authority binding and
   their fence references, in that same entry, with no extra proposal or
-  scan. A session that never holds a pin (its gateway died after opening it,
-  or its Recover lost) gets a lapse deadline 120 s after its Open on the
-  commit clock, kept in a deadline-ordered lapse row; every session Open
-  first deletes the sessions whose deadline its own entry's clock has
-  reached, up to two and as many as the entry's transaction budget holds
-  (the hidden-collection profile always holds one). A session that becomes
-  a holder drops its deadline and lapse row.
-  Reclaim never replays or forgets an outcome: the group's session-epoch
-  high-water already covers the deleted epoch, so every later command of it,
-  the gateway's exact pending retry included, is refused as retry-retired
-  and applies nothing; a lapsed or fenced holder has also lost the pin, whose
-  epoch CAS refuses its transitions anyway. A gateway that gets that refusal
+  scan. A pin session never ends its pin (see the next item), so a holder
+  session ends only that way. A session that never holds a pin
+  (its gateway died after opening it, or its Recover lost) gets a lapse deadline 120 s after its Open on the
+  commit clock, kept in a deadline-ordered lapse row. Nothing deletes it at
+  its deadline: the next accepted session Open does, lazily. Every accepted
+  Open first deletes the sessions whose deadline its own entry's clock has
+  reached, up to two and as many as fit the minimum hidden-collection
+  profile for the group's retry window after the Open's own rows (always at
+  least one full-ring session). That budget depends on the retry window
+  alone, which the apply contract binds, so every replica reclaims the same
+  sessions whatever its local limits. A refused Open (stale fences, a
+  deadline past the clock's range, or the session bound) deletes nothing and
+  changes only the clock. At the session bound the leader proposes an Open
+  only when the earliest lapse deadline is not later than its estimate of the
+  clock the entry will apply at (its next stamp: the later of its physical
+  clock and the commit clock's successor); otherwise the Open is refused
+  before Raft with the session-bound refusal and commits nothing, so a group
+  whose sessions are all live or not yet lapsed refuses new pin sessions
+  until a deadline passes. Apply still decides on the entry's own clock. A
+  session that becomes a holder drops its deadline and lapse row.
+  Reclaim never replays an outcome, but it does destroy the retained ones:
+  the deleted retry slots held the session's outcomes, so a retry of a
+  command that applied through it is answered retry-retired, never with its
+  result. Nothing applies twice: the group's session-epoch high-water
+  already covers the deleted epoch, so every later command of it, the
+  gateway's exact pending retry included, is refused as retry-retired and
+  applies nothing, and a pin transition of a lapsed or fenced holder is
+  refused by the pin record's controller-epoch compare-and-set anyway. A gateway that gets that refusal
   for its pin session deletes the local journal and opens a fresh session,
   and its terminal cleanup, refused the same way, deletes only the journal.
   Reopen and snapshot

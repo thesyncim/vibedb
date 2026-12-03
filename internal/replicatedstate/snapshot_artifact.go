@@ -1208,15 +1208,9 @@ func ContinueSnapshotArtifact(
 			if chunk.Collection == SnapshotArtifactSystem {
 				candidate.manifest.SystemRows += chunk.Rows
 				if candidate.uncountedSystemRows != 0 {
-					// Every chunk so far holds at most the state's counted
-					// rows plus the uncounted rows seen. Uncounted rows can
-					// precede counted ones (execution-session lapse rows sort
-					// before session rows), so equality is required only once
-					// the system image is complete: at the first user chunk of
-					// a resumed cursor and at the footer.
 					baseRows, ok := stateSystemRowCount(candidate.manifest.State)
 					if !ok || baseRows > math.MaxUint64-candidate.uncountedSystemRows ||
-						candidate.manifest.SystemRows > baseRows+candidate.uncountedSystemRows {
+						candidate.manifest.SystemRows != baseRows+candidate.uncountedSystemRows {
 						return SnapshotArtifactManifest{}, &current,
 							fmt.Errorf("%w: uncounted system row accounting", ErrSnapshotArtifact)
 					}
@@ -1763,16 +1757,12 @@ func consumeSnapshotArtifactRows(
 						fmt.Errorf("%w: historical session fence", ErrSnapshotArtifact))
 				}
 			case isExecutionSessionLapseKey(key):
-				// Like route-gate rows, the state document does not count
-				// lapse rows; the opened candidate matches each to its header.
+				// The state counts lapse rows; the opened candidate matches
+				// each to its session header.
 				if _, _, _, err := openExecutionSessionLapseRow(key, value); err != nil {
 					return false, errors.Join(err,
 						fmt.Errorf("%w: execution-session lapse row", ErrSnapshotArtifact))
 				}
-				if uncountedSystemRows == nil || *uncountedSystemRows == math.MaxUint64 {
-					return false, fmt.Errorf("%w: uncounted system row count", ErrSnapshotArtifactBound)
-				}
-				*uncountedSystemRows++
 			case len(key) == sha256.Size+1 && key[0] == 1:
 			case len(key) == sha256.Size+3 && key[0] == 2:
 			case len(key) == sha256.Size+1 && key[0] == 3:

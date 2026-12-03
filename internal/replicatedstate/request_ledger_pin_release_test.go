@@ -146,7 +146,7 @@ func TestRequestLedgerReleaseOrdersTakeoverAtomically(t *testing.T) {
 			// The acquisition's expiry is wall 1 on the commit clock; both
 			// contenders apply at stamps past it, so the takeover is admitted
 			// and only the order decides which one wins.
-			recover.NextController, recover.NextControllerEpoch, recover.NextLeaseExpiry = executionpin.ID(id128(0xe1)), 2, 100
+			recover.NextController, recover.NextControllerEpoch, recover.NextLeaseExpiry = executionpin.ID(id128(0xd0)), 2, 100
 			recoverBytes := executionPinCommand(f.binding, id128(0xd0), 2, 2, recover)
 			first, second := atomicReleaseBytes, recoverBytes
 			if recoverFirst {

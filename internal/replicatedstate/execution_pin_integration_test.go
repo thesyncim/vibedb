@@ -172,7 +172,7 @@ func TestExecutionPinAcquireIsSessionReleaseIsLedgerAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	controller := executionpin.ID(id128(0xe0))
+	controller := executionpin.ID(client)
 	acquire := executionpin.Command{
 		Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
 		AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,

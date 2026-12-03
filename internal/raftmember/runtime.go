@@ -138,9 +138,9 @@ type OutboundMessage struct {
 	To        uint64
 	Message   *pb.Message
 	Authority *raftauthority.Message
-	// Quiescence is nil unless a marker rides beside the heartbeat; it is a
-	// pointer so the common unmarked message carries one word, not the tuple.
-	Quiescence *QuiescenceMarker
+	// Quiescence is the zero marker unless one rides beside the heartbeat.
+	// It is a value so stamping it during an agreement allocates nothing.
+	Quiescence QuiescenceMarker
 }
 
 // QuiescenceMarker is the exact tuple an idle group agrees to quiesce under.
@@ -1146,7 +1146,7 @@ func (runtime *Runtime) Propose(data []byte) error {
 	} else if err := runtime.requireEmptyInputWindow(); err != nil {
 		return err
 	}
-	if err := runtime.apply.AdmitCommand(data); err != nil {
+	if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
 		if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
 			errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
 			return runtime.fail(err)
@@ -1223,7 +1223,7 @@ func (runtime *Runtime) ProposeBatch(commands [][]byte) error {
 			return raftmodel.ErrAdmissionBound
 		}
 		total += dataBytes
-		if err := runtime.apply.AdmitCommand(data); err != nil {
+		if err := runtime.apply.AdmitCommandAt(data, runtime.node.StampEstimate()); err != nil {
 			if errors.Is(err, replicatedstate.ErrApplyPoisoned) ||
 				errors.Is(err, sqldriver.ErrReplicatedApplyClosed) {
 				return runtime.fail(err)

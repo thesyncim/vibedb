@@ -148,14 +148,17 @@ builds fail closed.
   record is active, and reopen and snapshot install refuse any other. An
   execution session that holds no pin has a lapse row:
   key `0x00 0x02`, big-endian lapse deadline (commit-clock nanoseconds),
-  32-byte session digest; value its little-endian epoch. Lapse rows are not
-  counted by the state document; reopen and snapshot install match each to
-  its session header. An authority binding (key `0x03`, identity digest)
-  names the class an identity's session was opened under; it exists exactly
-  while that session does, so the state document's binding and session
-  counts are equal and reopen refuses a binding without its session. A
-  session's route-gate results, kept beside its retry ring for any class
-  that orders route gates, are deleted with it.
+  32-byte session digest; value its little-endian epoch. The state document
+  counts lapse rows in its execution-session extension (header 672, the
+  little-endian count at bytes 664-672, present only when the count is
+  nonzero), and that count is part of the system-row total every snapshot
+  chunk and resume cursor is checked against; reopen and snapshot install
+  also match each lapse row to its session header. An authority binding (key
+  `0x03`, identity digest) names the class an identity's session was opened
+  under; it exists exactly while that session does, so the state document's
+  binding and session counts are equal and reopen refuses a binding without
+  its session. A session's route-gate results, kept beside its retry ring for
+  any class that orders route gates, are deleted with it.
   Execution-pin commands and their sessions use only the execution-session
   class; class value 3 is reserved and refused.
   The request ledger's open-request index (prefix `0x46`) holds one row per
