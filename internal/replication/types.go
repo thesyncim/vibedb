@@ -169,10 +169,12 @@ const (
 	// authority for durable request lifecycle commands. It grants neither data
 	// writes nor topology mutation.
 	CommandAuthorityRequestLedger
-	// commandAuthorityReserved3 is not a valid class: execution-pin commands
-	// travel only in CommandAuthorityExecutionSession sessions. The value is
-	// kept so the classes after it keep their wire numbers.
-	commandAuthorityReserved3
+	// commandAuthorityRetired3 is a retired class code. It once carried
+	// execution-pin commands, which now travel only in
+	// CommandAuthorityExecutionSession sessions. A retired code stays
+	// unassigned: a command naming it is refused at decode, and it is never
+	// given to a new class, so no later meaning can alias an old command.
+	commandAuthorityRetired3
 	// Scoped coordination sessions have class-separated identities and no
 	// authority beyond their narrow command family. Exact release reclaims
 	// their binding together with the retry ring; epochs still fence replay.

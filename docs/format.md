@@ -167,7 +167,9 @@ builds fail closed.
   its session. A session's route-gate results, kept beside its retry ring for
   any class that orders route gates, are deleted with it.
   Execution-pin commands and their sessions use only the execution-session
-  class; class value 3 is reserved and refused.
+  class. Class value 3 is a retired code: a command naming it is refused at
+  decode, and the value is never assigned to another class, so no later
+  meaning can alias an old command.
   The request ledger's open-request index (prefix `0x46`) holds one row per
   head that is not yet Terminal (Planning, Expired or Sealed; a head passes
   through Prepared only inside the one PrepareReleaseComplete entry): a

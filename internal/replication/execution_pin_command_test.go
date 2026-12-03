@@ -43,7 +43,7 @@ func testExecutionPinNested(t testing.TB) []byte {
 
 func TestExecutionPinCommandKindAuthorityAndNestedBytesAreFrozen(t *testing.T) {
 	if CommandExecutionPin != 10 || commandWireExecutionPin != 10 ||
-		CommandAuthorityExecutionSession != 5 || validCommandAuthorityClass(commandAuthorityReserved3) {
+		CommandAuthorityExecutionSession != 5 || validCommandAuthorityClass(commandAuthorityRetired3) {
 		t.Fatalf("frozen assignments kind=%d wire=%d authority=%d",
 			CommandExecutionPin, commandWireExecutionPin, CommandAuthorityExecutionSession)
 	}
@@ -92,6 +92,22 @@ func TestExecutionPinCommandKindAuthorityAndNestedBytesAreFrozen(t *testing.T) {
 	wrong.Kind = CommandMutationBatch
 	if _, err := AppendCommand(nil, wrong); err == nil {
 		t.Fatal("ordinary mutation encoded a hidden execution-pin body")
+	}
+	// The retired class code 3 is refused on both sides of the codec: it
+	// cannot be encoded, and a correctly sealed envelope naming it does not
+	// decode, for an execution-pin command or any other kind.
+	wrong = command
+	wrong.AuthorityClass = commandAuthorityRetired3
+	if _, err := AppendCommand(nil, wrong); err == nil {
+		t.Fatal("retired authority class 3 encoded an execution-pin command")
+	}
+	for _, raw := range [][]byte{encoded, ordinaryBytes} {
+		retired := append([]byte(nil), raw...)
+		retired[11] = byte(commandAuthorityRetired3)
+		sealEnvelope(retired)
+		if _, err := OpenCommand(retired); err == nil {
+			t.Fatal("a sealed command naming retired authority class 3 decoded")
+		}
 	}
 
 	// A pin binding must name a canonical request key: executionpin checks
