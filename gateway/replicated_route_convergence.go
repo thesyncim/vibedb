@@ -28,15 +28,23 @@ type ReplicatedStaleRouteError struct {
 	AllocationGeneration uint64
 	Catalog              raftservice.CommandFence
 	Replica              raftservice.CommandFence
+	// refusal marks an observation carried by a stale-fence refusal of the
+	// request itself rather than by a probe; it is a serving-fence refusal,
+	// not an invalid route.
+	refusal bool
 }
 
 func (err *ReplicatedStaleRouteError) Error() string {
+	if err.refusal {
+		return fmt.Sprintf("%v: observed command differs: catalog=%+v replica=%+v",
+			raftservice.ErrServingFence, err.Catalog, err.Replica)
+	}
 	return fmt.Sprintf("%v: %v: observed command differs: catalog=%+v replica=%+v",
 		ErrReplicatedRoute, raftservice.ErrServingFence, err.Catalog, err.Replica)
 }
 
 func (err *ReplicatedStaleRouteError) Is(target error) bool {
-	return target == ErrReplicatedRoute || target == raftservice.ErrServingFence
+	return target == raftservice.ErrServingFence || target == ErrReplicatedRoute && !err.refusal
 }
 
 // CatalogBehind reports that the replica applied a command which covers the
@@ -81,7 +89,9 @@ func replicatedStaleFenceRefusal(route ReplicatedRoute, response *shardservice.R
 		response.State.Fence.Command == route.Command {
 		return refusal
 	}
-	return errors.Join(refusal, replicatedStaleRoute(route, response.State.Fence.Command))
+	observed := replicatedStaleRoute(route, response.State.Fence.Command).(*ReplicatedStaleRouteError)
+	observed.refusal = true
+	return errors.Join(refusal, observed)
 }
 
 // catalogBehindObservations collects every observation in err that proves the

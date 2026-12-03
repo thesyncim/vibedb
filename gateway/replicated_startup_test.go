@@ -337,7 +337,10 @@ func TestReplicatedExecutorInitialDiscoveryDoesNotRetryTerminalFailures(t *testi
 		probes int
 	}{
 		{"unauthorized", func(c *startupElectionClient) { c.unauthorized = true }, ErrReplicatedUnauthorized, 1},
-		{"command fence", func(c *startupElectionClient) { c.wrongFence = true }, ErrReplicatedRoute, 3},
+		// The replicas applied a newer schema generation than the route names:
+		// the first authenticated answer proves the catalog behind, so
+		// discovery asks no other member.
+		{"command fence", func(c *startupElectionClient) { c.wrongFence = true }, ErrReplicatedRoute, 1},
 		{"transport", func(c *startupElectionClient) { c.probeError = transportError }, transportError, 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
