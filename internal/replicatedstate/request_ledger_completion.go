@@ -94,8 +94,7 @@ func OpenRequestLedgerCompletionResult(
 }
 
 func validRequestLedgerCompletionResult(result RequestLedgerCompletionResult) bool {
-	if result.Operation < requestledger.OperationCreate ||
-		result.Operation > requestledger.LastOperation ||
+	if !result.Operation.Valid() ||
 		result.KeyDigest == (requestledger.Digest{}) ||
 		result.RequestDigest == (requestledger.Digest{}) ||
 		result.PlanRoot == (requestledger.Digest{}) ||

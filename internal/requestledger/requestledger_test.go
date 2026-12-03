@@ -338,7 +338,7 @@ func TestPlanningExpiryCleanupRestartFencesOldBuild(t *testing.T) {
 			t.Fatalf("planning op %d: append=%v open=%v", command.Operation, appendErr, openErr)
 		}
 	}
-	if OperationRestartPlanning != 16 || OperationCleanupPlanning != 17 {
+	if OperationRestartPlanning != 20 || OperationCleanupPlanning != 21 {
 		t.Fatal("planning restart operation codes changed")
 	}
 	overflow := cleaned
@@ -443,7 +443,7 @@ func TestPayloadCleanupCommandCanonical(t *testing.T) {
 		t.Fatal("payload cleanup accepted a mismatched build digest")
 	}
 
-	if OperationCleanupPayload != 13 {
+	if OperationCleanupPayload != 17 {
 		t.Fatal("payload-cleanup operation code changed")
 	}
 }
@@ -703,11 +703,22 @@ func TestIssuerHighwaterCanonicalAntiResurrection(t *testing.T) {
 	if !ok || openedAdvance != request1 {
 		t.Fatal("issuer advance command accessor")
 	}
-	if OperationAdvanceIssuerHighwater != 18 || OperationOpenIssuerLane != 19 ||
-		OperationRetireExpiredPlanning != 20 || OperationStageSinglePayload != 21 ||
-		OperationCreateAcquireExecutionPin != 22 || OperationPrepareReleaseComplete != 23 ||
+	if OperationAdvanceIssuerHighwater != 22 || OperationOpenIssuerLane != 23 ||
+		OperationRetireExpiredPlanning != 26 || OperationStageSinglePayload != 27 ||
+		OperationCreateAcquireExecutionPin != 29 || OperationPrepareReleaseComplete != 30 ||
 		LastOperation != OperationPrepareReleaseComplete {
 		t.Fatal("issuer highwater operation code changed")
+	}
+	// Retired operation codes stay unassigned and are refused.
+	for _, retired := range []Operation{13, 14, 15, 16, 24, 25, 28} {
+		reused := command
+		reused.Operation = retired
+		if retired.Valid() {
+			t.Fatalf("retired operation %d is valid", retired)
+		}
+		if _, err = AppendCommand(nil, reused); err == nil {
+			t.Fatalf("retired operation %d encoded", retired)
+		}
 	}
 	wrongSubject := command
 	wrongSubject.SubjectDigest[0] ^= 1
@@ -928,6 +939,13 @@ func TestRevisionMatrixAndSemanticsSentinels(t *testing.T) {
 	for op := OperationCreate; op <= LastOperation; op++ {
 		c := base
 		c.Operation = op
+		if !op.Valid() {
+			c.ExpectedRevision, c.Revision = 8, 9
+			if err := validateCommandShape(c); err == nil {
+				t.Fatalf("retired op %d accepted", op)
+			}
+			continue
+		}
 		if op == OperationCreate || op == OperationBeginPayloadBuild || op == OperationOpenIssuerLane ||
 			op == OperationCreateAcquireExecutionPin {
 			c.ExpectedRevision, c.Revision = 0, 1

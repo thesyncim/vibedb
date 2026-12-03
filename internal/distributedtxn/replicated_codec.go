@@ -60,13 +60,23 @@ const (
 )
 
 // ReplicatedOperation is one deterministic transaction state transition.
+// A retired operation keeps its code as a gap: no command can acquire another
+// operation's semantics by reusing a code.
 type ReplicatedOperation uint8
 
 const (
 	ReplicatedOperationInvalid ReplicatedOperation = iota
+	_                                              // 1 is retired; never reuse.
+	_                                              // 2 is retired; never reuse.
+	_                                              // 3 is retired; never reuse.
 	ReplicatedCommitCoordinator
 	ReplicatedAbortCoordinator
 	ReplicatedRetireCoordinator
+	_ // 7 is retired; never reuse.
+	_ // 8 is retired; never reuse.
+	_ // 9 is retired; never reuse.
+	_ // 10 is retired; never reuse.
+	_ // 11 is retired; never reuse.
 	// ReplicatedBeginPrepareCoordinator creates the coordinator and stages and
 	// prepares the coordinator group's own target in one proposal; the
 	// manifest form also carries the first manifest pages.
@@ -95,6 +105,7 @@ const (
 	ReplicatedPayloadNone ReplicatedPayloadKind = iota
 	ReplicatedPayloadCoordinator
 	ReplicatedPayloadManifestCoordinator
+	_ // payload kind 3 is retired; never reuse.
 	ReplicatedPayloadTargetStage
 	ReplicatedPayloadManifestSegments
 	ReplicatedPayloadRetirement

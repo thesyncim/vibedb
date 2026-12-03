@@ -30,6 +30,10 @@ const (
 	OperationSealPayload
 	OperationBeginPayloadBuild
 	OperationExpirePlanning
+	_ // 13 is retired; never reuse an operation code.
+	_ // 14 is retired; never reuse an operation code.
+	_ // 15 is retired; never reuse an operation code.
+	_ // 16 is retired; never reuse an operation code.
 	OperationCleanupPayload
 	OperationPrepareTerminal
 	OperationReleaseSchemaPin
@@ -37,8 +41,11 @@ const (
 	OperationCleanupPlanning
 	OperationAdvanceIssuerHighwater
 	OperationOpenIssuerLane
+	_ // 24 is retired; never reuse an operation code.
+	_ // 25 is retired; never reuse an operation code.
 	OperationRetireExpiredPlanning
 	OperationStageSinglePayload
+	_ // 28 is retired; never reuse an operation code.
 	OperationCreateAcquireExecutionPin
 	OperationPrepareReleaseComplete
 
@@ -47,6 +54,20 @@ const (
 	// operation ceiling in completion or apply validation.
 	LastOperation = OperationPrepareReleaseComplete
 )
+
+// Valid reports whether operation is a current command operation: within
+// [OperationCreate, LastOperation] and not a retired code.
+func (operation Operation) Valid() bool {
+	switch {
+	case operation < OperationCreate || operation > LastOperation:
+		return false
+	case operation > OperationExpirePlanning && operation < OperationCleanupPayload,
+		operation > OperationOpenIssuerLane && operation < OperationRetireExpiredPlanning,
+		operation > OperationStageSinglePayload && operation < OperationCreateAcquireExecutionPin:
+		return false
+	}
+	return true
+}
 
 type Command struct {
 	Operation             Operation
@@ -437,7 +458,7 @@ func ValidateCommand(raw []byte) error {
 }
 
 func validateCommandShape(command Command) error {
-	if command.Operation < OperationCreate || command.Operation > LastOperation ||
+	if !command.Operation.Valid() ||
 		!nonzeroDigest(command.KeyDigest) || !nonzeroDigest(command.RequestDigest) ||
 		!nonzeroDigest(command.PlanRoot) || !nonzeroDigest(command.SubjectDigest) ||
 		!nonzeroDigest(command.ExpectedRangeIdentity) || command.Home == (LedgerHome{}) {

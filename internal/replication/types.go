@@ -173,6 +173,7 @@ const (
 	// controller may retain/release one logical execution contract but cannot
 	// publish a catalog or operate physical route drains.
 	CommandAuthorityExecutionPin
+	_ // class 4 is retired; never reuse a wire identity.
 	// CommandAuthorityExecutionSession is the scoped coordination session of
 	// an execution-pin controller. It has a class-separated identity and no
 	// authority beyond execution-pin commands and its session lifecycle. Exact
@@ -185,6 +186,7 @@ const (
 	// command keeps its exact interpretation, and it grants no capability
 	// beyond data.
 	CommandAuthorityMembershipStableData
+	_ // class 7 is retired; never reuse a wire identity.
 )
 
 func IsDataAuthority(class CommandAuthorityClass) bool {

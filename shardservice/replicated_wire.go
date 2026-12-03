@@ -151,6 +151,7 @@ const (
 	ReplicatedExecutionPinRead
 	ReplicatedRouteGateRead
 	ReplicatedQueryLeader
+	_ // wire operation 13 is reserved; never reuse a published operation byte.
 	// ReplicatedReadBarrier runs the leader's linearizable read admission and
 	// returns only its applied floor (ReadApplied), never data. The body is
 	// the bare authenticated prefix with an exact serving fence.
@@ -281,6 +282,7 @@ const (
 	ReplicatedExecutionPinReadResult
 	ReplicatedRouteGateReadResult
 	ReplicatedQueryResult
+	_ // response kind 15 is reserved; never reuse a published response byte.
 	// ReplicatedReadBarrierResult carries a leader barrier's floor in
 	// ReadApplied with no value. The floor is a commit-domain index: it may
 	// exceed the leader's applied index but never its commit index.
