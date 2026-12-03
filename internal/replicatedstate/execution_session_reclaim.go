@@ -118,17 +118,18 @@ type sessionReclaimVictim struct {
 
 // sessionReclaimCounts are the state counters whole-session reclaim removes.
 type sessionReclaimCounts struct {
-	sessions, slots, bindings uint64
+	sessions, slots, bindings, lapses uint64
 }
 
 func applySessionReclaimCounts(next *State, counts sessionReclaimCounts) error {
 	if next == nil || next.SessionCount < counts.sessions || next.SessionSlotCount < counts.slots ||
-		next.AuthorityBindingCount < counts.bindings {
+		next.AuthorityBindingCount < counts.bindings || next.ExecutionSessionLapseCount < counts.lapses {
 		return ErrSessionCorrupt
 	}
 	next.SessionCount -= counts.sessions
 	next.SessionSlotCount -= counts.slots
 	next.AuthorityBindingCount -= counts.bindings
+	next.ExecutionSessionLapseCount -= counts.lapses
 	return nil
 }
 
@@ -169,6 +170,7 @@ func planExecutionSessionReclaim(
 	if executionSessionLapses(session.AuthorityClass, session.LeaseDeadlineUnixNano) {
 		lapse := executionSessionLapseKey(session.LeaseDeadlineUnixNano, digest)
 		rows = append(rows, newTransactionDelete(bytes.Clone(lapse[:])))
+		counts.lapses++
 	}
 	counts.sessions++
 	counts.slots += uint64(session.PhysicalSlotCount)

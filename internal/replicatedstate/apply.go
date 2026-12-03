@@ -11,13 +11,13 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibejson/x/jsoncmp"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/jsoncmp"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -30,45 +30,45 @@ var (
 )
 
 type commandPlan struct {
-	command            replication.CommandView
-	authorityDigest    [32]byte
-	authorityKey       [33]byte
-	authorityRecord    []byte
-	sessionDigest      [32]byte
-	sessionKey         [33]byte
-	slotKey            [35]byte
-	sessionRecord      []byte
-	slotRecord         []byte
-	routeGateResultKey [routeGateResultKeyBytes]byte
-	routeGateResult    []byte
-	routeGateCommand   routegate.Command
-	routeGateApply     bool
-	routeGateRows      []routeGateRowMutation
-	routeGateOutcome   routegate.Outcome
-	changes            []finalMutation
-	systemRows         []transactionRowMutation
-	executionPinDelta  executionPinStateDelta
-	fenceDelta         sessionFenceDelta
-	relations          []plannedRelationChanges
-	dataChainDigest    [32]byte
-	resultCode         uint32
-	affectedRows       int64
-	refusal            error
+	command               replication.CommandView
+	authorityDigest       [32]byte
+	authorityKey          [33]byte
+	authorityRecord       []byte
+	sessionDigest         [32]byte
+	sessionKey            [33]byte
+	slotKey               [35]byte
+	sessionRecord         []byte
+	slotRecord            []byte
+	routeGateResultKey    [routeGateResultKeyBytes]byte
+	routeGateResult       []byte
+	routeGateCommand      routegate.Command
+	routeGateApply        bool
+	routeGateRows         []routeGateRowMutation
+	routeGateOutcome      routegate.Outcome
+	changes               []finalMutation
+	systemRows            []transactionRowMutation
+	executionPinDelta     executionPinStateDelta
+	fenceDelta            sessionFenceDelta
+	relations             []plannedRelationChanges
+	dataChainDigest       [32]byte
+	resultCode            uint32
+	affectedRows          int64
+	refusal               error
 	writeSession          bool
 	splitCaptureActivated bool
 	splitCaptureRetired   bool
-	writeAuthority     bool
-	deleteAuthority    bool
-	writeSlot          bool
-	newSession         bool
-	newAuthority       bool
-	newPhysicalSlot    bool
-	advanceEpoch       uint64
-	deleteSession      bool
-	deleteSlots        uint16
-	release            bool
-	exactDuplicate     bool
-	conflict           bool
+	writeAuthority        bool
+	deleteAuthority       bool
+	writeSlot             bool
+	newSession            bool
+	newAuthority          bool
+	newPhysicalSlot       bool
+	advanceEpoch          uint64
+	deleteSession         bool
+	deleteSlots           uint16
+	release               bool
+	exactDuplicate        bool
+	conflict              bool
 	// holdsExecutionPin marks an applied pin command whose lease names the
 	// proposing execution session as holder.
 	holdsExecutionPin bool
@@ -77,6 +77,9 @@ type commandPlan struct {
 	reclaimVictims     [maxLapsedReclaimsPerOpen]sessionReclaimVictim
 	reclaimVictimCount int
 	reclaimCounts      sessionReclaimCounts
+	// lapseRows is the change this entry makes to the proposing session's
+	// own execution-session lapse row: +1 written, -1 deleted.
+	lapseRows int
 }
 
 type routeGateRowMutation struct {
@@ -1074,6 +1077,18 @@ func applyCommandPlanToState(next *State, plan commandPlan) error {
 		next.SessionCount--
 		next.SessionSlotCount -= uint64(plan.deleteSlots)
 	}
+	switch plan.lapseRows {
+	case 0:
+	case 1:
+		next.ExecutionSessionLapseCount++
+	case -1:
+		if next.ExecutionSessionLapseCount == 0 {
+			return ErrSessionCorrupt
+		}
+		next.ExecutionSessionLapseCount--
+	default:
+		return ErrSessionCorrupt
+	}
 	if err := applySessionReclaimCounts(next, plan.reclaimCounts); err != nil {
 		return err
 	}
@@ -1112,6 +1127,7 @@ func (m *Machine) nextState(meta raftmodel.ApplyMeta, kind RecordKind, digest [3
 		SessionCount: m.state.SessionCount, SessionSlotCount: m.state.SessionSlotCount,
 		SessionEpochHighWater:      m.state.SessionEpochHighWater,
 		AuthorityBindingCount:      m.state.AuthorityBindingCount,
+		ExecutionSessionLapseCount: m.state.ExecutionSessionLapseCount,
 		TransactionControlCount:    m.state.TransactionControlCount,
 		ActiveTransactionCount:     m.state.ActiveTransactionCount,
 		TransactionPayloadRows:     m.state.TransactionPayloadRows,
@@ -1723,6 +1739,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 		// longer lapses on the clock.
 		lapse := executionSessionLapseKey(next.LeaseDeadlineUnixNano, plan.sessionDigest)
 		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
+		plan.lapseRows = -1
 		next.LeaseDeadlineUnixNano = executionSessionHeldDeadline
 	}
 	if isSessionTerminalResult(plan.resultCode) {
@@ -1898,6 +1915,7 @@ func (m *Machine) planSessionOpen(
 		lapse := executionSessionLapseKey(deadline, plan.sessionDigest)
 		plan.systemRows = append(plan.systemRows,
 			newTransactionPut(bytes.Clone(lapse[:]), appendExecutionSessionLapseValue(applied)))
+		plan.lapseRows = 1
 	}
 	plan.newSession = true
 	plan.slotKey, _ = SessionSlotStorageKey(plan.sessionDigest, 0)
@@ -2063,6 +2081,7 @@ func (m *Machine) planSessionRelease(
 	if executionSessionLapses(session.AuthorityClass, session.LeaseDeadlineUnixNano) {
 		lapse := executionSessionLapseKey(session.LeaseDeadlineUnixNano, plan.sessionDigest)
 		plan.systemRows = append(plan.systemRows, newTransactionDelete(bytes.Clone(lapse[:])))
+		plan.lapseRows = -1
 	}
 	if replication.IsRouteSessionAuthority(command.AuthorityClass) {
 		// Route outcomes live beside the retry ring. They are no longer

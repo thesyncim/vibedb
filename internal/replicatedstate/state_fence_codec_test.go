@@ -276,3 +276,60 @@ func TestStateTransitionRefusalRoundTripAndBound(t *testing.T) {
 		}
 	}
 }
+
+// TestStateExecutionSessionLapseCountRoundTrip pins the execution-session
+// extension: a nonzero lapse count alone selects it, with or without the
+// lower extensions populated, and a zero count never uses it.
+func TestStateExecutionSessionLapseCountRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*State)
+	}{
+		{"lapse_only", func(s *State) {}},
+		{"with_refusal", func(s *State) {
+			s.FenceOriginDigest[0], s.FenceApplied = 1, 7
+			s.TransitionRefusal = TransitionRefusal{
+				Applied: 9, Reason: TransitionRefusedActiveTransactions, Digest: [32]byte{7},
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := fenceCodecState()
+			state.ExecutionSessionLapseCount = 1
+			tc.set(&state)
+			encoded, err := AppendState(nil, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := binary.LittleEndian.Uint16(encoded[12:14]); got != stateExecutionSessionHeaderBytes {
+				t.Fatalf("header = %d, want %d", got, stateExecutionSessionHeaderBytes)
+			}
+			if got := binary.LittleEndian.Uint64(encoded[664:672]); got != 1 {
+				t.Fatalf("lapse count bytes = %d", got)
+			}
+			decoded, err := OpenState(encoded)
+			if err != nil || !equalState(decoded, state) {
+				t.Fatalf("round trip state = %+v, err = %v", decoded, err)
+			}
+			base := decoded
+			base.ExecutionSessionLapseCount = 0
+			withLapse, okLapse := stateSystemRowCount(decoded)
+			without, okBase := stateSystemRowCount(base)
+			if !okLapse || !okBase || withLapse != without+1 {
+				t.Fatalf("system row count %d (%t), without lapse rows %d (%t)", withLapse, okLapse, without, okBase)
+			}
+			// The same envelope with a zero count is noncanonical.
+			empty := bytes.Clone(encoded)
+			clear(empty[664:672])
+			sealRecord(empty, stateChecksumDomain)
+			if _, err := OpenState(empty); !errors.Is(err, ErrStateCorrupt) {
+				t.Fatalf("empty execution-session extension opened: %v", err)
+			}
+		})
+	}
+	state := fenceCodecState()
+	state.ExecutionSessionLapseCount = state.SessionCount + 1
+	if _, err := AppendState(nil, state); !errors.Is(err, ErrStateCorrupt) {
+		t.Fatalf("lapse count above the session count: %v", err)
+	}
+}

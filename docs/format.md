@@ -144,9 +144,12 @@ builds fail closed.
   installed the lease (both zero for a ledger-borne Acquire and on every
   terminal record). An execution session that holds no pin has a lapse row:
   key `0x00 0x02`, big-endian lapse deadline (commit-clock nanoseconds),
-  32-byte session digest; value its little-endian epoch. Lapse rows are not
-  counted by the state document; reopen and snapshot install match each to
-  its session header.
+  32-byte session digest; value its little-endian epoch. The state document
+  counts lapse rows in its execution-session extension (header 672, the
+  little-endian count at bytes 664-672, present only when the count is
+  nonzero), and that count is part of the system-row total every snapshot
+  chunk and resume cursor is checked against; reopen and snapshot install
+  also match each lapse row to its session header.
   The request ledger's open-request index (prefix `0x46`) holds one row per
   head that is not yet Terminal (Planning, Expired or Sealed; a head passes
   through Prepared only inside the one PrepareReleaseComplete entry): a

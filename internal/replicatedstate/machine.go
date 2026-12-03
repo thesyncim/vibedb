@@ -1069,7 +1069,7 @@ func scanSessionSystemSnapshot(
 			return nil
 
 		case isExecutionSessionLapseKey(key):
-			if !statePresent || uint64(len(lapses)) >= state.SessionCount {
+			if !statePresent || uint64(len(lapses)) >= state.ExecutionSessionLapseCount {
 				return fmt.Errorf("%w: execution-session lapse row", ErrSessionCorrupt)
 			}
 			deadline, digest, epoch, err := openExecutionSessionLapseRow(key, value)
@@ -1077,7 +1077,7 @@ func scanSessionSystemSnapshot(
 				return err
 			}
 			if lapses == nil {
-				lapses = make([]scannedLapse, 0, int(min(state.SessionCount, uint64(1024))))
+				lapses = make([]scannedLapse, 0, int(min(state.ExecutionSessionLapseCount, uint64(1024))))
 			}
 			lapses = append(lapses, scannedLapse{deadline: deadline, digest: digest, epoch: epoch})
 			return nil
@@ -1640,7 +1640,7 @@ func scanSessionSystemSnapshot(
 	}
 	// Every execution session that holds no pin has exactly one lapse row,
 	// naming its own deadline and epoch; no other row exists.
-	if uint64(len(lapses)) != lapsingSessions {
+	if uint64(len(lapses)) != state.ExecutionSessionLapseCount || lapsingSessions != state.ExecutionSessionLapseCount {
 		return State{}, false, 0, 0, 0, nil, fmt.Errorf("%w: execution-session lapse rows", ErrSessionCorrupt)
 	}
 	for _, lapse := range lapses {
