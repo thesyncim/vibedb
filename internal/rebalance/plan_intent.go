@@ -225,6 +225,71 @@ func OpenReplicaMoveIntent(
 	return recoverPersistedPlanIntent(intent, request, catalog, publication, certificate)
 }
 
+// OpenReplicaMoveRecord reconstructs a journaled move from its immutable
+// intent and, once the move has bound its snapshot base, from the base the
+// record retains. A replica serves the base certificate only while that
+// certificate is its current WAL base; a later checkpoint replaces it, so
+// after binding the record, not the observed cut, supplies the base.
+func OpenReplicaMoveRecord(
+	record gateway.ReplicatedOperationRecord,
+	catalog *gateway.Snapshot,
+	publication raftmodel.Publication,
+	certificate *replicatedstate.SnapshotBaseCertificate,
+) (*Plan, error) {
+	if len(record.MoveBase) != 0 {
+		recorded, err := openReplicaMoveBase(record.MoveBase)
+		if err != nil {
+			return nil, err
+		}
+		certificate = &recorded
+	}
+	plan, err := OpenReplicaMoveIntent(record.Intent, catalog, publication, certificate)
+	if err != nil {
+		return nil, err
+	}
+	if len(record.MoveBase) != 0 && (!plan.baseBound || plan.baseDigest != certificate.Digest) {
+		return nil, fmt.Errorf("%w: recovered plan does not bind the recorded snapshot base", ErrPlanIntent)
+	}
+	return plan, nil
+}
+
+// appendReplicaMoveBase appends the bound base a move record retains: the
+// certificate digest followed by the canonical state the certificate
+// certifies. Recovery binds exactly these two values; the bulk certificate
+// stays with the replicas.
+func appendReplicaMoveBase(dst []byte, plan *Plan) ([]byte, error) {
+	if plan == nil || !plan.baseBound || plan.baseDigest == ([32]byte{}) {
+		return dst, ErrPlanIntent
+	}
+	start := len(dst)
+	dst = append(dst, plan.baseDigest[:]...)
+	dst, err := replicatedstate.AppendState(dst, plan.baseState)
+	if err != nil || len(dst)-start > gateway.MaxReplicatedOperationMoveBaseBytes {
+		return dst[:start], errors.Join(err, ErrPlanIntent)
+	}
+	return dst, nil
+}
+
+// openReplicaMoveBase returns the recorded base in certificate form. Only the
+// digest and certified state are present, which is all a plan binds.
+func openReplicaMoveBase(raw []byte) (replicatedstate.SnapshotBaseCertificate, error) {
+	if len(raw) <= len([32]byte{}) || len(raw) > gateway.MaxReplicatedOperationMoveBaseBytes {
+		return replicatedstate.SnapshotBaseCertificate{}, fmt.Errorf("%w: recorded snapshot base has %d bytes", ErrPlanIntent, len(raw))
+	}
+	var base replicatedstate.SnapshotBaseCertificate
+	copy(base.Digest[:], raw[:len(base.Digest)])
+	state, err := replicatedstate.OpenState(raw[len(base.Digest):])
+	if err != nil || base.Digest == ([32]byte{}) {
+		return replicatedstate.SnapshotBaseCertificate{}, errors.Join(err, ErrPlanIntent)
+	}
+	canonical, err := replicatedstate.AppendState(nil, state)
+	if err != nil || !bytes.Equal(canonical, raw[len(base.Digest):]) {
+		return replicatedstate.SnapshotBaseCertificate{}, errors.Join(err, ErrPlanIntent)
+	}
+	base.Manifest.State = state
+	return base, nil
+}
+
 // Both restart formats carry the same operation and transition provenance.
 // Only the source of their authenticated snapshot certificate differs.
 func recoverPersistedPlanIntent(
