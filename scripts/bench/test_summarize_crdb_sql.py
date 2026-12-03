@@ -419,6 +419,42 @@ class SummarizeCRDBSQLTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "delta.dbytes"):
                 MODULE.load(write_report(directory, value), "vibedb")
 
+    def test_host_contention_is_validated_and_marks_contended_rates(self):
+        vibe = report(new=True, engine="vibedb")
+        vibe["results"][0]["host_contention"] = {
+            "source": "cgroup_v2", "cpu_throttled_periods": 3, "cpu_throttled_usec": 42000,
+            "io_pressure_some_usec": 900, "io_pressure_full_usec": 100, "contended": True,
+        }
+        crdb = report(new=True, engine="cockroachdb")
+        crdb["results"][0]["host_contention"] = {
+            "source": "unavailable", "unavailable": "open /sys/fs/cgroup/cpu.stat: no such file or directory",
+            "cpu_throttled_periods": 0, "cpu_throttled_usec": 0, "contended": False,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            v_loaded, _ = MODULE.load(write_report(directory, vibe), "vibedb")
+            c_loaded, _ = MODULE.load(write_report(directory, crdb), "cockroachdb")
+        self.assertTrue(MODULE.contended(v_loaded["results"]))
+        self.assertFalse(MODULE.contended(c_loaded["results"]))
+        rendered = "\n".join(MODULE.render_host_contention(v_loaded, c_loaded))
+        self.assertIn("VibeDB: 1 of 1 trials contended", rendered)
+        self.assertIn("42.0 ms throttled", rendered)
+        self.assertIn("CRDB: not measured (open /sys/fs/cgroup/cpu.stat", rendered)
+
+    def test_host_contention_flag_must_match_throttling(self):
+        for contention, message in (
+            ({"source": "cgroup_v2", "cpu_throttled_periods": 1, "cpu_throttled_usec": 5, "contended": False},
+             "disagrees with throttling"),
+            ({"source": "unavailable", "unavailable": "", "cpu_throttled_periods": 0, "cpu_throttled_usec": 0,
+              "contended": False}, "names no reason"),
+            ({"source": "procfs", "cpu_throttled_periods": 0, "cpu_throttled_usec": 0, "contended": False},
+             "invalid host_contention source"),
+        ):
+            value = report(new=True)
+            value["results"][0]["host_contention"] = contention
+            with tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(ValueError, message):
+                    MODULE.load(write_report(directory, value), "vibedb")
+
 
 if __name__ == "__main__":
     unittest.main()
