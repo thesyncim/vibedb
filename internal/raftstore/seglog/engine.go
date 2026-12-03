@@ -817,10 +817,8 @@ func (e *Engine) reserve(frameBytes, events, waveIDs int, frame []byte) error {
 	if events > cap(e.eventScratch) {
 		e.eventScratch = make([]segmentEvent, 0, events)
 	}
-	if events > cap(e.log.events) {
-		if err := e.log.ReserveEvents(events); err != nil {
-			return err
-		}
+	if err := e.log.ReserveEvents(events); err != nil {
+		return err
 	}
 	if events > len(e.entryArenas[0]) {
 		first := make([]EntryLocation, events)
@@ -2742,7 +2740,11 @@ func (e *Engine) finishFrozenSeal(base metadataState, pending SegmentMeta, event
 	if e.liveSealed[pending.ID] == 0 {
 		e.setReclaimFence(pending.ID, header.LastSequence)
 	}
-	e.log.eventSpare = events[:0]
+	// The frozen arena becomes the spare unless a Reserve during the seal
+	// already installed one sized to the current reservation.
+	if cap(e.log.eventSpare) != cap(e.log.events) {
+		e.log.eventSpare = events[:0]
+	}
 	build.clear()
 	if e.spareBuild == nil || cap(e.spareBuild.groups) < cap(build.groups) {
 		e.spareBuild = build
