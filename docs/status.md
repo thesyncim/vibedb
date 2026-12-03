@@ -170,9 +170,10 @@ See [durability](durability.md) for per-platform sync barriers.
   transaction holds the DDL until the recovery driver settles it, once its
   execution-pin lease (5 s initial, 20 s renewed) lapses. While a drain is
   pending or active, a write that would prepare or apply on that group votes
-  no and its client gets `40001`. A write that reaches a group while an
-  `ADD COLUMN` holds its drain can make that `ALTER TABLE` fail with `XX000`
-  ([exactly-once writes](design/exactly-once-writes.md)).
+  no and its client gets `40001`. An `ALTER TABLE ... ADD COLUMN` issued
+  while writes to the same table are running can fail with `XX000`
+  (`schemainstall: request conflicts with durable state`) and succeeds when
+  retried ([exactly-once writes](design/exactly-once-writes.md)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`

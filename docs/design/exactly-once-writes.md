@@ -88,11 +88,15 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   `TestPostgreSQLDevDropTableDrainWaitsForAbandonedPreparedWrite` sees the
   gate pending with the held transaction, writes to the group refused with
   `40001`, and the `DROP TABLE` return only after recovery settles the
-  write. A write that reaches the group while an
-  `ADD COLUMN` holds its drain can make that `ALTER TABLE` fail with
-  `XX000` (its target build reports `schemainstall: request conflicts with
-  durable state`). A committed table retirement keeps its drains active until
-  the group is reclaimed. Splits and replica moves take no route gate: a
+  write. An `ALTER TABLE ... ADD COLUMN` issued while writes to the same
+  table are running can fail with `XX000` (`schemainstall: request
+  conflicts with durable state`) and succeeds when retried: the target is
+  built and staged at the exact log index at which the drain became
+  active, and its activation accepts after that index only empty entries
+  and the operation's own gate session, so a write's refused prepare, or
+  any other entry the group applies in that window, ends the attempt. A
+  committed table retirement keeps its drains active until the group is
+  reclaimed. Splits and replica moves take no route gate: a
   split waits at its seal while the source holds exactly-once sessions
   (`sessions_held`), and both a split's seal and a move's ownership step
   wait while the group holds an open transaction

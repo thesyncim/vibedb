@@ -203,9 +203,13 @@ func executionSessionReclaimBytes(slots uint16) int {
 // one lapsed session (sessionOpenBaseDocuments plus the reclaim), and a pin
 // transition with the previous holder's session (state, header, slot, lapse
 // row, pin record, active row, the replaced slot's fence and a capture, plus
-// the reclaim), each 2*retryWindow+10. The terminal ledger entry that
-// reclaims a released pin's holder runs only on a request-ledger group, whose
-// profile holds MaxDistinctMutations+1 documents.
+// the reclaim), each 2*retryWindow+10. The fused terminal ledger entry that
+// reclaims a released pin's holder writes the head, terminal and pin record,
+// deletes the prepared terminal, schema-pin release, active-pin and
+// open-request rows, and publishes state, plus a capture and a holder reclaim
+// without a lapse row (2*slots+2): at most 2*retryWindow+11, within this
+// floor; it runs only on a request-ledger group, whose profile also holds
+// MaxDistinctMutations+1 documents and a request-ledger command's bytes.
 func executionSessionReclaimFloor(retryWindow uint16) int {
 	return 2*int(retryWindow) + 11
 }

@@ -35,7 +35,7 @@ import (
 //     fence's repeated read after the Renew.
 //
 // The first renewal also opens the request's pin session, which the terminal
-// then retires and releases. A write in this harness usually finishes within
+// entry reclaims. A write in this harness usually finishes within
 // the 2.5 s before its first renewal; the counts below exclude renewal round
 // trips, and the test checks each renewal's cost.
 const (
