@@ -256,7 +256,10 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		targets, handled, err = executor.planner.planReplicatedSQLTransactionWithData(
 			opctx, lease.snapshot, queries, profile, executor.data,
 		)
-		if !errors.Is(err, ErrTableNotPlaced) || refreshedMiss {
+		// A planning read refused by a newer serving fence means the pinned
+		// catalog predates a topology step (a split's ownership step, a replica
+		// move); like a missing table, refresh once and plan again.
+		if !(errors.Is(err, ErrTableNotPlaced) || errors.Is(err, raftservice.ErrServingFence)) || refreshedMiss {
 			break
 		}
 		refreshedMiss = true
