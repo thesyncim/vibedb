@@ -367,7 +367,7 @@ func TestReplicatedDirectMutationPropagatesRetainedIntentBusy(t *testing.T) {
 	stageID := distributedtxn.ID{0x91}
 	stage, err := (&replicatedTransactionCommandEncoder{tenant: tenant}).appendExact(
 		nil, replication.RetryHome{1}, route, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStageTarget,
+			Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStagePrepareTarget,
 			ID: stageID, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
 			ControllerEpoch: 7, ExecutionPinDigest: distributedtxn.Digest{0x19},
 			Target: distributedtxn.TransactionTargetStage{

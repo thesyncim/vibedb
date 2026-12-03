@@ -42,7 +42,7 @@ type durableRequestLedgerReadCounters struct {
 	errors        atomic.Uint64
 }
 
-const durableRequestLedgerReadKindCount = 15
+const durableRequestLedgerReadKindCount = 14
 
 // DurableRequestLedgerReadMetrics is the optional lock-free collector shipped
 // with the gateway. It uses a dense closed-kind index rather than allocating a
@@ -107,20 +107,18 @@ func durableRequestLedgerReadKindIndex(kind replicatedstate.RequestLedgerReadKin
 		return 6, true
 	case replicatedstate.RequestLedgerReadPayloadBuild:
 		return 7, true
-	case replicatedstate.RequestLedgerReadRoutePin:
-		return 8, true
 	case replicatedstate.RequestLedgerReadPrepared:
-		return 9, true
+		return 8, true
 	case replicatedstate.RequestLedgerReadSchemaPin:
-		return 10, true
+		return 9, true
 	case replicatedstate.RequestLedgerReadWave:
-		return 11, true
+		return 10, true
 	case replicatedstate.RequestLedgerReadProgress:
-		return 12, true
+		return 11, true
 	case replicatedstate.RequestLedgerReadTerminalCut:
-		return 13, true
+		return 12, true
 	case replicatedstate.RequestLedgerReadIssuerStatus:
-		return 14, true
+		return 13, true
 	default:
 		return 0, false
 	}

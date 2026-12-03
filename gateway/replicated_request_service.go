@@ -765,8 +765,7 @@ func (service *DurableRequestService) drive(
 		if next.Revision >= minimumRevision && next.Revision > head.Revision {
 			// Strict durable revision progress and the caller's deadline bound
 			// this loop. Rebuild all execution state from the retained recipe,
-			// never from the losing invocation's route pin or partially staged
-			// payload.
+			// never from the losing invocation's partially staged payload.
 			head, applied, waits = next, nextApplied, 0
 			continue
 		}

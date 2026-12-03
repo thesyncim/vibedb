@@ -100,18 +100,14 @@ func TestMultiJSONTransactionAffectedRowsExactRetryAndReopen(t *testing.T) {
 	fixture := newMultiJSONRelationBundleFixture(t, true)
 	const mutationsPerRelation = 8
 	id := transactionCodecID(0xc1)
-	stage := transactionTargetStageCommand(
+	stage := transactionTargetStagePrepareCommand(
 		t, fixture, id, multiJSONMutationBatches('t', mutationsPerRelation),
 	)
 	applyTransactionCommand(t, fixture.machine, 3, stage)
-	prepare := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedPrepareTarget, 1,
-	)
-	applyTransactionCommand(t, fixture.machine, 4, prepare)
 	apply := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedApplyTarget, 2,
+		t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2,
 	)
-	result := applyTransactionCommand(t, fixture.machine, 5, apply)
+	result := applyTransactionCommand(t, fixture.machine, 4, apply)
 	if !result.AffectedRowsValid || result.AffectedRows != 2*mutationsPerRelation {
 		t.Fatalf("multi-JSON transaction result=%+v", result)
 	}
@@ -126,7 +122,7 @@ func TestMultiJSONTransactionAffectedRowsExactRetryAndReopen(t *testing.T) {
 		t.Fatalf("reopened transaction completion exact=%t err=%v",
 			bytes.Equal(reopenedWitness.Bytes, firstWitness.Bytes), err)
 	}
-	retry := applyTransactionCommand(t, reopened, 6, apply)
+	retry := applyTransactionCommand(t, reopened, 5, apply)
 	if !retry.AffectedRowsValid || retry.AffectedRows != result.AffectedRows {
 		t.Fatalf("retried multi-JSON transaction result=%+v", retry)
 	}
@@ -140,10 +136,6 @@ func TestMultiJSONTransactionAffectedRowsExactRetryAndReopen(t *testing.T) {
 		t.Fatalf("multi-JSON transaction cardinality base=%d second=%d",
 			fixture.base.Collection.Len(), fixture.global.Collection.Len())
 	}
-	release := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedReleaseTarget, 3,
-	)
-	applyTransactionCommand(t, reopened, 7, release)
 }
 
 func TestStrictInsertAndConditionalUpdateNormalApplyAndExactRetry(t *testing.T) {
@@ -297,30 +289,22 @@ func TestConditionalPutTransactionAffectedRowsAndConflict(t *testing.T) {
 			Kind: replication.MutationPutPresent, Key: missingKey, Value: []byte(`{"n":1}`),
 		}},
 	}}
-	stage := transactionTargetStageCommand(t, fixture, missingID, missingBatches)
+	stage := transactionTargetStagePrepareCommand(t, fixture, missingID, missingBatches)
 	applyTransactionCommand(t, fixture.machine, 3, stage)
-	prepare := transactionTargetTransitionCommand(
-		t, fixture, missingID, distributedtxn.ReplicatedPrepareTarget, 1,
-	)
-	applyTransactionCommand(t, fixture.machine, 4, prepare)
 	apply := transactionTargetTransitionCommand(
-		t, fixture, missingID, distributedtxn.ReplicatedApplyTarget, 2,
+		t, fixture, missingID, distributedtxn.ReplicatedApplyReleaseTarget, 2,
 	)
-	result := applyTransactionCommand(t, fixture.machine, 5, apply)
+	result := applyTransactionCommand(t, fixture.machine, 4, apply)
 	if !result.AffectedRowsValid || result.AffectedRows != 0 {
 		t.Fatalf("missing conditional update result=%+v", result)
 	}
-	release := transactionTargetTransitionCommand(
-		t, fixture, missingID, distributedtxn.ReplicatedReleaseTarget, 3,
-	)
-	applyTransactionCommand(t, fixture.machine, 6, release)
 
 	seed := fixture.command(t, 1, replication.RelationMutationBatch{
 		Relation: 1, Mutations: []replication.Mutation{{
 			Kind: replication.MutationPut, Key: missingKey, Value: []byte(`{"n":1}`),
 		}},
 	})
-	if _, err := fixture.machine.ApplyNormal(normalMeta(7), seed); err != nil {
+	if _, err := fixture.machine.ApplyNormal(normalMeta(5), seed); err != nil {
 		t.Fatal(err)
 	}
 	presentID := transactionCodecID(0xb2)
@@ -333,16 +317,12 @@ func TestConditionalPutTransactionAffectedRowsAndConflict(t *testing.T) {
 			Key:  []byte{0x91, 0x01, 't'}, Value: []byte(`["transaction-missing"]`),
 		}}},
 	}
-	stage = transactionTargetStageCommand(t, fixture, presentID, presentBatches)
-	applyTransactionCommand(t, fixture.machine, 8, stage)
-	prepare = transactionTargetTransitionCommand(
-		t, fixture, presentID, distributedtxn.ReplicatedPrepareTarget, 1,
-	)
-	applyTransactionCommand(t, fixture.machine, 9, prepare)
+	stage = transactionTargetStagePrepareCommand(t, fixture, presentID, presentBatches)
+	applyTransactionCommand(t, fixture.machine, 6, stage)
 	apply = transactionTargetTransitionCommand(
-		t, fixture, presentID, distributedtxn.ReplicatedApplyTarget, 2,
+		t, fixture, presentID, distributedtxn.ReplicatedApplyReleaseTarget, 2,
 	)
-	result = applyTransactionCommand(t, fixture.machine, 10, apply)
+	result = applyTransactionCommand(t, fixture.machine, 7, apply)
 	if !result.AffectedRowsValid || result.AffectedRows != 1 {
 		t.Fatalf("present conditional update result=%+v", result)
 	}
@@ -350,17 +330,13 @@ func TestConditionalPutTransactionAffectedRowsAndConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(11), apply); err != nil {
+	if _, err := fixture.machine.ApplyNormal(normalMeta(8), apply); err != nil {
 		t.Fatal(err)
 	}
 	secondRetry, err := fixture.machine.LookupCompletion(apply)
 	if err != nil || !bytes.Equal(firstRetry.Bytes, secondRetry.Bytes) {
 		t.Fatalf("transaction affected-row retry changed: err=%v", err)
 	}
-	release = transactionTargetTransitionCommand(
-		t, fixture, presentID, distributedtxn.ReplicatedReleaseTarget, 3,
-	)
-	applyTransactionCommand(t, fixture.machine, 12, release)
 
 	conflictID := transactionCodecID(0xb3)
 	conflictBatches := []replication.RelationMutationBatch{{
@@ -368,12 +344,8 @@ func TestConditionalPutTransactionAffectedRowsAndConflict(t *testing.T) {
 			Kind: replication.MutationPutAbsent, Key: missingKey, Value: []byte(`{"n":3}`),
 		}},
 	}}
-	stage = transactionTargetStageCommand(t, fixture, conflictID, conflictBatches)
-	applyTransactionCommand(t, fixture.machine, 13, stage)
-	prepare = transactionTargetTransitionCommand(
-		t, fixture, conflictID, distributedtxn.ReplicatedPrepareTarget, 1,
-	)
-	if _, err := fixture.machine.ApplyNormal(normalMeta(14), prepare); err != nil {
+	prepare := transactionTargetStagePrepareCommand(t, fixture, conflictID, conflictBatches)
+	if _, err := fixture.machine.ApplyNormal(normalMeta(9), prepare); err != nil {
 		t.Fatal(err)
 	}
 	completion, prepareResult := openTransactionCompletion(t, fixture.machine, prepare)

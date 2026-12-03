@@ -30,8 +30,6 @@ func testCommand(operation Operation, epoch, value uint64) Command {
 
 func TestCommandRoundTripCanonicalFixedAndAllocationFree(t *testing.T) {
 	commands := []Command{
-		testCommand(OperationAcquireShared, 1, 1),
-		testCommand(OperationReleaseShared, 2, 2),
 		testCommand(OperationBeginExclusive, 3, 3),
 		testCommand(OperationReleaseExclusive, 4, 4),
 		{Operation: OperationCompactReleased, Epoch: 5},
@@ -71,7 +69,7 @@ func TestCommandRoundTripCanonicalFixedAndAllocationFree(t *testing.T) {
 }
 
 func TestCommandRejectsEveryNoncanonicalShape(t *testing.T) {
-	valid, err := AppendCommand(nil, testCommand(OperationAcquireShared, 7, 9))
+	valid, err := AppendCommand(nil, testCommand(OperationBeginExclusive, 7, 9))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +124,7 @@ func TestCommandRejectsEveryNoncanonicalShape(t *testing.T) {
 }
 
 func BenchmarkCommandAppendOpen(b *testing.B) {
-	command := testCommand(OperationAcquireShared, 12, 34)
+	command := testCommand(OperationBeginExclusive, 12, 34)
 	raw := make([]byte, 0, CommandBytes)
 	b.ReportAllocs()
 	b.SetBytes(CommandBytes)

@@ -60,24 +60,26 @@ const (
 )
 
 // ReplicatedOperation is one deterministic transaction state transition.
+// A retired operation keeps its code as a gap: no command can acquire another
+// operation's semantics by reusing a code.
 type ReplicatedOperation uint8
 
 const (
 	ReplicatedOperationInvalid ReplicatedOperation = iota
-	ReplicatedStageCoordinator
-	ReplicatedStageManifestCoordinator
-	ReplicatedStageManifestSegment
+	_                                              // 1 is retired; never reuse.
+	_                                              // 2 is retired; never reuse.
+	_                                              // 3 is retired; never reuse.
 	ReplicatedCommitCoordinator
 	ReplicatedAbortCoordinator
 	ReplicatedRetireCoordinator
-	ReplicatedStageTarget
-	ReplicatedPrepareTarget
-	ReplicatedApplyTarget
-	ReplicatedAbortTarget
-	ReplicatedReleaseTarget
-	// Fused success-path operations use fresh codes. Existing split operations
-	// remain readable only while the unreleased legacy gateway is switched as one
-	// unit; no old command can acquire stronger fused semantics by aliasing a code.
+	_ // 7 is retired; never reuse.
+	_ // 8 is retired; never reuse.
+	_ // 9 is retired; never reuse.
+	_ // 10 is retired; never reuse.
+	_ // 11 is retired; never reuse.
+	// ReplicatedBeginPrepareCoordinator creates the coordinator and stages and
+	// prepares the coordinator group's own target in one proposal; the
+	// manifest form also carries the first manifest pages.
 	ReplicatedBeginPrepareCoordinator
 	ReplicatedBeginPrepareManifestCoordinator
 	ReplicatedAppendManifestSegments
@@ -103,7 +105,7 @@ const (
 	ReplicatedPayloadNone ReplicatedPayloadKind = iota
 	ReplicatedPayloadCoordinator
 	ReplicatedPayloadManifestCoordinator
-	ReplicatedPayloadManifestSegment
+	_ // payload kind 3 is retired; never reuse.
 	ReplicatedPayloadTargetStage
 	ReplicatedPayloadManifestSegments
 	ReplicatedPayloadRetirement
@@ -415,7 +417,7 @@ func ReplicatedCoordinatorBindsTarget(
 		if ordinal >= uint64(len(record.Targets)) {
 			return false, false, ErrCorrupt
 		}
-		return true, equalTargetRef(record.Targets[ordinal], want), nil
+		return true, targetRefCoveredBy(record.Targets[ordinal], want), nil
 	}
 	if !equal4(payload[:4], manifestCoordinatorMagic) {
 		return false, false, ErrCorrupt
@@ -607,10 +609,6 @@ func ValidateReplicatedCommand(src []byte) error {
 			) {
 			return ErrCorrupt
 		}
-		if operation == ReplicatedStageTarget &&
-			binary.LittleEndian.Uint32(src[124:128]) != 0 {
-			return ErrCorrupt
-		}
 		if abortFence && (src[120] != 0 || scopeCount != 0) {
 			return ErrCorrupt
 		}
@@ -745,10 +743,6 @@ func validateReplicatedCommand(command ReplicatedCommand) error {
 			!ValidateIntentScopes(command.Target.IntentScopes, command.Target.BucketBits) {
 			return ErrCorrupt
 		}
-		if command.Operation == ReplicatedStageTarget &&
-			command.Target.TargetOrdinal != 0 {
-			return ErrCorrupt
-		}
 		if abortFence && (command.Target.BucketBits != 0 ||
 			len(command.Target.IntentScopes) != 0) {
 			return ErrCorrupt
@@ -786,10 +780,7 @@ func validateReplicatedPayload(
 		); err != nil {
 			return err
 		}
-		if operation == ReplicatedBeginPrepareCoordinator {
-			return ValidateReplicatedCoordinatorAuthorityWitnesses(payload)
-		}
-		return nil
+		return ValidateReplicatedCoordinatorAuthorityWitnesses(payload)
 	case ReplicatedPayloadManifestCoordinator:
 		coordinator, segments, err := OpenReplicatedManifestStart(payload)
 		if err != nil {
@@ -799,49 +790,34 @@ func validateReplicatedPayload(
 		if err != nil || record.ID != id || record.State != CoordinatorStaging || record.Revision != 1 {
 			return ErrCorrupt
 		}
-		if operation == ReplicatedStageManifestCoordinator {
-			if segments.Count() != 1 {
-				return ErrCorrupt
-			}
-		} else {
-			want := int(record.Manifest.SegmentCount)
-			if want > MaxManifestSegmentsPerCommand {
-				want = MaxManifestSegmentsPerCommand
-			}
-			if operation != ReplicatedBeginPrepareManifestCoordinator || segments.Count() != want {
-				return ErrCorrupt
-			}
-			ordinal := uint64(targetOrdinal)
-			if ordinal >= record.Manifest.TargetCount {
-				return ErrCorrupt
-			}
-			iterator := segments.Iterator()
-			for iterator.Next() {
-				page := iterator.Segment()
-				if ordinal < page.FirstTarget ||
-					ordinal >= page.FirstTarget+uint64(page.TargetCount) {
-					continue
-				}
-				matched, matchErr := manifestSegmentMatchesTargetFields(
-					page.Raw, ordinal, TransactionTargetRef{MutationDigest: mutationDigest}, false,
-				)
-				if matchErr != nil || !matched {
-					return ErrCorrupt
-				}
-				break
-			}
-			if err = segments.ValidateAuthorityWitnesses(); err != nil {
-				return err
-			}
+		want := int(record.Manifest.SegmentCount)
+		if want > MaxManifestSegmentsPerCommand {
+			want = MaxManifestSegmentsPerCommand
 		}
-	case ReplicatedPayloadManifestSegment:
-		if len(payload) > ManifestSegmentBytes {
-			return ErrTooLarge
-		}
-		if !canonicalManifestSegment(payload) ||
-			binary.LittleEndian.Uint32(payload[8:12]) == 0 ||
-			binary.LittleEndian.Uint64(payload[16:24]) == 0 {
+		if operation != ReplicatedBeginPrepareManifestCoordinator || segments.Count() != want {
 			return ErrCorrupt
+		}
+		ordinal := uint64(targetOrdinal)
+		if ordinal >= record.Manifest.TargetCount {
+			return ErrCorrupt
+		}
+		iterator := segments.Iterator()
+		for iterator.Next() {
+			page := iterator.Segment()
+			if ordinal < page.FirstTarget ||
+				ordinal >= page.FirstTarget+uint64(page.TargetCount) {
+				continue
+			}
+			matched, matchErr := manifestSegmentMatchesTargetFields(
+				page.Raw, ordinal, TransactionTargetRef{MutationDigest: mutationDigest}, false,
+			)
+			if matchErr != nil || !matched {
+				return ErrCorrupt
+			}
+			break
+		}
+		if err = segments.ValidateAuthorityWitnesses(); err != nil {
+			return err
 		}
 	case ReplicatedPayloadManifestSegments:
 		segments, err := OpenManifestSegmentSequence(payload)
@@ -885,15 +861,14 @@ func validateReplicatedCoordinatorPayload(
 	var targetScratch [MaxInlineTargets]TransactionTargetRef
 	record, err := OpenCoordinatorInto(payload, targetScratch[:])
 	if err != nil || !canonicalCoordinatorBytes(payload) || record.ID != id ||
-		record.State != CoordinatorStaging || record.Revision != 1 {
+		record.State != CoordinatorStaging || record.Revision != 1 ||
+		operation != ReplicatedBeginPrepareCoordinator {
 		return ErrCorrupt
 	}
-	if operation == ReplicatedBeginPrepareCoordinator {
-		ordinal := uint64(targetOrdinal)
-		if ordinal >= uint64(len(record.Targets)) ||
-			record.Targets[ordinal].MutationDigest != mutationDigest {
-			return ErrCorrupt
-		}
+	ordinal := uint64(targetOrdinal)
+	if ordinal >= uint64(len(record.Targets)) ||
+		record.Targets[ordinal].MutationDigest != mutationDigest {
+		return ErrCorrupt
 	}
 	return nil
 }
@@ -907,7 +882,7 @@ func replicatedCommandShapeWithinBound(command ReplicatedCommand) bool {
 	case ReplicatedAppendManifestSegments:
 		return scopeBytes == 0 && len(command.Payload) <= MaxManifestSegmentSequenceBytes
 	case ReplicatedBeginPrepareCoordinator, ReplicatedStagePrepareTarget,
-		ReplicatedApplySingleTarget, ReplicatedStageTarget:
+		ReplicatedApplySingleTarget:
 		return scopeBytes <= MaxIntentScopes*8
 	default:
 		return scopeBytes == 0
@@ -949,23 +924,12 @@ func replicatedOperationShape(operation ReplicatedOperation) (
 	bool,
 ) {
 	switch operation {
-	case ReplicatedStageCoordinator:
-		return ReplicatedRoleCoordinator, ReplicatedPayloadCoordinator, true, true
-	case ReplicatedStageManifestCoordinator:
-		return ReplicatedRoleCoordinator, ReplicatedPayloadManifestCoordinator, true, true
-	case ReplicatedStageManifestSegment:
-		return ReplicatedRoleCoordinator, ReplicatedPayloadManifestSegment, false, true
 	case ReplicatedCommitCoordinator, ReplicatedAbortCoordinator:
 		return ReplicatedRoleCoordinator, ReplicatedPayloadNone, false, true
 	case ReplicatedPulseCoordinator:
 		return ReplicatedRoleCoordinator, ReplicatedPayloadNone, false, true
 	case ReplicatedRetireCoordinator:
 		return ReplicatedRoleCoordinator, ReplicatedPayloadRetirement, false, true
-	case ReplicatedStageTarget:
-		return ReplicatedRoleTarget, ReplicatedPayloadTargetStage, true, true
-	case ReplicatedPrepareTarget, ReplicatedApplyTarget,
-		ReplicatedAbortTarget, ReplicatedReleaseTarget:
-		return ReplicatedRoleTarget, ReplicatedPayloadNone, false, true
 	case ReplicatedBeginPrepareCoordinator:
 		return ReplicatedRoleCoordinator, ReplicatedPayloadCoordinator, true, true
 	case ReplicatedBeginPrepareManifestCoordinator:
@@ -991,7 +955,7 @@ func replicatedCommandCarriesTarget(
 	expectedRevision uint64,
 ) bool {
 	switch operation {
-	case ReplicatedStageTarget, ReplicatedBeginPrepareCoordinator,
+	case ReplicatedBeginPrepareCoordinator,
 		ReplicatedBeginPrepareManifestCoordinator, ReplicatedStagePrepareTarget,
 		ReplicatedApplySingleTarget:
 		return true
@@ -1081,13 +1045,30 @@ type manifestTargetMatch struct {
 	matched bool
 }
 
-func canonicalManifestSegment(raw []byte) bool {
-	_, ok := inspectCanonicalManifestSegment(raw, nil)
-	return ok
-}
-
 func openCanonicalManifestSegment(raw []byte) (manifestSegmentSummary, bool) {
 	return inspectCanonicalManifestSegment(raw, nil)
+}
+
+// targetRefCoveredBy reports that the coordinator group's own serving route
+// (want) is the route recorded for its target in the manifest, or the same
+// target after topology steps moved its ownership or routing forward: same
+// identity, allocation, mutations and state, and no generation lower. The
+// authority witness is compared only when neither generation moved, since a
+// step changes it. A wave staged before an ownership step on the coordinator
+// group is proposed later under the group's newer fences with its manifest
+// unchanged; the envelope's binding check already proves those fences
+// current.
+func targetRefCoveredBy(recorded, want TransactionTargetRef) bool {
+	if compareTargetIdentity(recorded, want) != 0 ||
+		recorded.AllocationGeneration != want.AllocationGeneration ||
+		recorded.MutationDigest != want.MutationDigest || recorded.State != want.State ||
+		want.RoutingVersion < recorded.RoutingVersion || want.OwnershipEpoch < recorded.OwnershipEpoch {
+		return false
+	}
+	if want.RoutingVersion == recorded.RoutingVersion && want.OwnershipEpoch == recorded.OwnershipEpoch {
+		return want.AuthorityWitness == recorded.AuthorityWitness
+	}
+	return true
 }
 
 // ManifestSegmentMatchesTarget validates a complete VTM1 page and exact-
@@ -1207,7 +1188,7 @@ func inspectCanonicalManifestSegment(
 				MutationDigest:       mutationDigest,
 			}
 			if match.exact {
-				match.matched = equalTargetRef(current, match.want)
+				match.matched = targetRefCoveredBy(current, match.want)
 			} else {
 				match.matched = current.MutationDigest == match.want.MutationDigest
 			}

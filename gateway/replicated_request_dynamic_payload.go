@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -254,6 +255,25 @@ func (store *DurableRequestDynamicPayloadStore) StageObserved(
 			return DurableRequestDynamicPayload{}, durableRequestLedgerRefusal(result.Ledger.ResultCode)
 		}
 	}
+	if buildRow.Found && build.Phase == requestledger.PayloadBuildSealed &&
+		build.CommandEpoch == commandEpoch && build.ContentRoot != root &&
+		durableRequestDynamicBuildMatches(build, head, build.ContentRoot, build.TotalBytes) {
+		// The wave was staged before, from an older catalog: its sealed bytes
+		// carry the serving fences, and for a coordinator begin the
+		// participants' route references, of that catalog. Once sealed they
+		// are the wave, whatever this rebuild derived; the proposal path
+		// sends them under the group's current fences
+		// (durableRequestWaveProposal). Only the target group must be the
+		// same.
+		staged, openErr := store.openPayloadBytes(ctx, home, key, build, headRow.Applied)
+		if openErr != nil {
+			return DurableRequestDynamicPayload{}, openErr
+		}
+		if uint64(len(staged)) <= uint64(len(target)) || !bytes.Equal(staged[:len(target)], target) {
+			return DurableRequestDynamicPayload{}, ErrDurableRequestPayloadMismatch
+		}
+		return durableRequestDynamicPayload(build, staged, uint64(len(target)))
+	}
 	if build.CommandEpoch != commandEpoch || !durableRequestDynamicBuildMatches(build, head, root, uint64(len(exact))) {
 		return DurableRequestDynamicPayload{}, ErrDurableRequestPayloadMismatch
 	}
@@ -349,52 +369,6 @@ func (store *DurableRequestDynamicPayloadStore) Open(
 		return DurableRequestDynamicPayload{}, err
 	}
 	return durableRequestDynamicPayloadWithStep(build, step, exact)
-}
-
-// OpenAdvanced reopens, without staging writes, the payload retained until an
-// advanced wave's physical route has been released. The head cleanup witness
-// and continuation bind the old build even though the head ordinal moved on.
-func (store *DurableRequestDynamicPayloadStore) OpenAdvanced(
-	ctx context.Context, home DurableRequestLedgerHome, key requestledger.RequestKey,
-	head requestledger.HeadRecord, route requestledger.RoutePinRecord,
-	continuation requestledger.ContinuationRecord, targetLength, minimumApplied uint64,
-) (DurableRequestDynamicPayload, error) {
-	if store == nil || store.ledger == nil || ctx == nil || !key.Valid() || minimumApplied == 0 ||
-		targetLength == 0 || targetLength > requestledger.MaxTargetBytes ||
-		head.CleanupBuildDigest == (requestledger.Digest{}) || head.CleanupNextChunk != 0 ||
-		route.WaveOrdinal == math.MaxUint64 || route.WaveOrdinal+1 != head.NextStepOrdinal ||
-		route.KeyDigest != head.KeyDigest || route.RequestDigest != head.RequestDigest || route.PlanRoot != head.PlanRoot ||
-		continuation.KeyDigest != head.KeyDigest || continuation.RequestDigest != head.RequestDigest ||
-		continuation.PlanRoot != head.PlanRoot || continuation.ContinuationDigest != head.ContinuationDigest ||
-		continuation.WaveRevision != head.ContinuationRevision ||
-		continuation.SettledOrdinal != route.WaveOrdinal || continuation.RoutePinDigest != route.AcquiredEvidenceDigest ||
-		continuation.PriorContinuationDigest != route.PriorContinuationDigest {
-		return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
-	}
-	keyDigest, err := requestledger.KeyDigest(key)
-	if err != nil || keyDigest != head.KeyDigest {
-		return DurableRequestDynamicPayload{}, errors.Join(err, ErrDurableRequestConflict)
-	}
-	row, err := store.ledger.ReadRow(ctx, home, DurableRequestLifecycleRead{
-		Key: key, Kind: replicatedstate.RequestLedgerReadPayloadBuild, MinimumApplied: minimumApplied,
-	})
-	if err != nil {
-		return DurableRequestDynamicPayload{}, err
-	}
-	build := row.PayloadBuild
-	if !row.Found || row.Kind != replicatedstate.RequestLedgerReadPayloadBuild ||
-		build.Phase != requestledger.PayloadBuildSealed || build.BuildDigest != head.CleanupBuildDigest ||
-		build.KeyDigest != head.KeyDigest || build.RequestDigest != head.RequestDigest || build.PlanRoot != head.PlanRoot ||
-		build.PriorContinuationDigest != route.PriorContinuationDigest || build.WaveOrdinal != route.WaveOrdinal ||
-		build.TotalBytes != head.CleanupTotalDataBytes || build.ChunkCount != head.CleanupChunkCount ||
-		build.TotalBytes > requestledger.MaxDynamicWavePayloadBytes || targetLength >= build.TotalBytes {
-		return DurableRequestDynamicPayload{}, ErrDurableRequestConflict
-	}
-	exact, err := store.openPayloadBytes(ctx, home, key, build, minimumApplied)
-	if err != nil {
-		return DurableRequestDynamicPayload{}, err
-	}
-	return durableRequestDynamicPayload(build, exact, targetLength)
 }
 
 func (store *DurableRequestDynamicPayloadStore) openPayloadBytes(

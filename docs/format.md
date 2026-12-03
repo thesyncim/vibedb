@@ -168,11 +168,27 @@ builds fail closed.
   under; it exists exactly while that session does, so the state document's
   binding and session counts are equal and reopen refuses a binding without
   its session. A session's route-gate results, kept beside its retry ring for
-  any class that orders route gates, are deleted with it.
+  the topology class that orders route gates, are deleted with it.
   Execution-pin commands and their sessions use only the execution-session
-  class. Class value 3 is a retired code: a command naming it is refused at
-  decode, and the value is never assigned to another class, so no later
-  meaning can alias an old command.
+  class. Class values 3, 4 and 7 are retired codes: a command naming one is
+  refused at decode, and the values are never assigned to another class, so
+  no later meaning can alias an old command.
+  A route gate is one exclusive drain per group, driven by BeginExclusive
+  (route-gate operation 1), ReleaseExclusive (2) and CompactReleased (3)
+  under topology authority. Its status, every transition outcome and its
+  head row are 132 bytes each. The status and outcomes carry the group's
+  count of active transaction controls (`HeldTransactions`, at byte 120:
+  prepared participants and unretired coordinators, the state document's
+  `ActiveTransactionCount`); the head row stores that field as zero and
+  stores a drain held only by transactions as active, because the count is
+  rebuilt from the transaction controls on every open. A drain is active once that count
+  and the pin counters are zero; no command creates a pin. A route-gate
+  result row is 232 bytes. Request-ledger rows use storage
+  kinds head (1), plan page (2), pending wave (3), terminal (4), ACK (5),
+  continuation (6), payload chunk (7), payload build (8), prepared terminal
+  (9) and schema-pin release (10). A pending-wave record has a 224-byte
+  header, a continuation record a 312-byte header and a head record an
+  856-byte header; a wave carries no route-gate pin.
   The request ledger's open-request index (prefix `0x46`) holds one row per
   head that is not yet Terminal (Planning, Expired or Sealed; a head passes
   through Prepared only inside the one PrepareReleaseComplete entry): a
@@ -193,16 +209,9 @@ builds fail closed.
   `vibedb/request-ledger/not-executed\x00` and the SHA-256 of the key digest.
   StageSinglePayload (ledger operation 27, payload-build revision CAS from
   absent to 3) carries the 392-byte Staging build record at revision 1
-  followed by its only chunk record; ReleaseRoutePinCleanupPayload (ledger
-  operation 28, head revision CAS to revision plus two) carries the Released
-  route-pin record followed by the 80-byte cleanup request, and its subject
-  is SHA-256 over the domain
-  `vibedb/request-ledger/release-route-pin-cleanup-payload\x00`, the route
-  pin's record digest, the build digest, and the little-endian row and byte
-  budgets. Each applies as the commands it replaces (BeginPayloadBuild,
-  StagePayloadChunk and SealPayload; RecordRoutePinReleased and the first
-  CleanupPayload chunk), in order and in one entry, and leaves the same
-  records. CreateAcquireExecutionPin (ledger operation 29, head revision
+  followed by its only chunk record. It applies as the commands it replaces
+  (BeginPayloadBuild, StagePayloadChunk and SealPayload), in order and in one
+  entry, and leaves the same records. CreateAcquireExecutionPin (ledger operation 29, head revision
   from absent to 1, as Create) carries a Sealed Create head followed by the
   493-byte execution-pin Acquire command; its subject is SHA-256 over the
   domain `vibedb/request-ledger/create-acquire-execution-pin\x00`, the

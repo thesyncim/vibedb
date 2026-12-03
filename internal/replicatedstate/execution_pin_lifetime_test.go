@@ -62,8 +62,8 @@ func ledgerImageTotals(t *testing.T, machine *Machine, rows []transactionRowMuta
 }
 
 // advanceToTerminalStage moves a Create-acquired request through one settled
-// wave whose route pin is released, as seedTerminalStage does, by writing the
-// ledger rows that wave leaves; the pin is the one Create acquired.
+// wave, as seedTerminalStage does, by writing the ledger rows that wave
+// leaves; the pin is the one Create acquired.
 func (m *homeLedgerMachine) advanceToTerminalStage(head requestledger.HeadRecord) (requestledger.HeadRecord, requestledger.ContinuationRecord) {
 	t := m.t
 	t.Helper()
@@ -78,63 +78,31 @@ func (m *homeLedgerMachine) advanceToTerminalStage(head requestledger.HeadRecord
 		newTransactionPut(openKey, requestLedgerOpenRequestValue[:]),
 	}
 	cursor := []byte("ledger-home fusion cursor")
-	acquiring, err := requestledger.NewRoutePinAcquiring(head, requestledger.PinID{0xb1},
-		requestLedgerStateTestDigest("route binding"), requestLedgerStateTestDigest("physical witness"),
-		[]byte("acquire route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.AdvanceHeadRoutePin(head, requestledger.RoutePinRecord{}, acquiring, 2); err != nil {
-		t.Fatal(err)
-	}
-	acquired, err := requestledger.RecordVerifiedRoutePinAcquired(acquiring, 2, []byte("acquired route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.AdvanceHeadRoutePin(head, acquiring, acquired, 3); err != nil {
-		t.Fatal(err)
-	}
 	step := requestledger.StepRef{
 		TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
 		TargetOffset: 0, TargetLength: 1, CommandOffset: 1, CommandLength: 1,
 		TargetDigest:  requestLedgerStateTestDigest("target"),
 		CommandDigest: requestLedgerStateTestDigest("command"),
 	}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(head, requestledger.PayloadBuildRecord{}, 4, acquired, []requestledger.StepRef{step})
+	pending, err := requestledger.NewPendingWave(head, requestledger.PayloadBuildRecord{}, 2, []requestledger.StepRef{step})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}, acquired); err != nil {
+	if head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}); err != nil {
 		t.Fatal(err)
 	}
-	continuation, err := requestledger.NewContinuation(head, pending, acquired, 5, 11, cursor, []byte("ledger-home fusion observation"))
+	continuation, err := requestledger.NewContinuation(head, pending, 3, 11, cursor, []byte("ledger-home fusion observation"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if head, err = requestledger.AdvancePending(head, pending, continuation); err != nil {
 		t.Fatal(err)
 	}
-	releasing, err := requestledger.BeginRoutePinRelease(acquired, 3, []byte("release route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.AdvanceHeadRoutePin(head, acquired, releasing, 6); err != nil {
-		t.Fatal(err)
-	}
-	released, err := requestledger.RecordVerifiedRoutePinReleased(releasing, 4, []byte("released route pin"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if head, err = requestledger.MarkRoutePinReleased(head, released, 7); err != nil {
-		t.Fatal(err)
-	}
 	headRaw, _ = requestledger.AppendHead(nil, head)
 	continuationRaw, _ := requestledger.AppendContinuation(nil, continuation)
-	releasedRaw, _ := requestledger.AppendRoutePin(nil, released)
 	after := []transactionRowMutation{
 		newTransactionPut(requestledger.AppendHeadKey(nil, home, head.KeyDigest), headRaw),
 		newTransactionPut(requestledger.AppendContinuationKey(nil, home, head.KeyDigest), continuationRaw),
-		newTransactionPut(requestledger.AppendRoutePinKey(nil, home, head.KeyDigest), releasedRaw),
 		newTransactionPut(openKey, requestLedgerOpenRequestValue[:]),
 	}
 	machine := m.fixture.machine

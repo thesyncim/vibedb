@@ -7,7 +7,7 @@ import (
 
 const (
 	// StatusBytes is the exact read-result size for a route-gate status.
-	StatusBytes = 124
+	StatusBytes = 132
 
 	statusBodyBytes = StatusBytes - 4
 )
@@ -33,6 +33,7 @@ func AppendStatus(dst []byte, status Status) ([]byte, error) {
 	binary.LittleEndian.PutUint64(encoded[48:56], status.Drain.Epoch)
 	copy(encoded[56:88], status.Drain.Identity[:])
 	copy(encoded[88:120], status.Drain.Binding[:])
+	binary.LittleEndian.PutUint64(encoded[120:128], status.HeldTransactions)
 	binary.LittleEndian.PutUint32(
 		encoded[statusBodyBytes:], crc32.Checksum(encoded[:statusBodyBytes], castagnoli),
 	)
@@ -49,11 +50,12 @@ func OpenStatus(raw []byte) (Status, error) {
 		return Status{}, ErrCorrupt
 	}
 	status := Status{
-		Revision:        binary.LittleEndian.Uint64(raw[8:16]),
-		Epoch:           binary.LittleEndian.Uint64(raw[16:24]),
-		ActivePins:      binary.LittleEndian.Uint64(raw[24:32]),
-		ReleasedPins:    binary.LittleEndian.Uint64(raw[32:40]),
-		RetainedRecords: binary.LittleEndian.Uint64(raw[40:48]),
+		Revision:         binary.LittleEndian.Uint64(raw[8:16]),
+		Epoch:            binary.LittleEndian.Uint64(raw[16:24]),
+		ActivePins:       binary.LittleEndian.Uint64(raw[24:32]),
+		ReleasedPins:     binary.LittleEndian.Uint64(raw[32:40]),
+		RetainedRecords:  binary.LittleEndian.Uint64(raw[40:48]),
+		HeldTransactions: binary.LittleEndian.Uint64(raw[120:128]),
 	}
 	status.Drain.State = DrainState(raw[6])
 	status.Drain.Epoch = binary.LittleEndian.Uint64(raw[48:56])

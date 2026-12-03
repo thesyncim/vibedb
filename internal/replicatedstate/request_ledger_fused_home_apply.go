@@ -181,7 +181,6 @@ func planRequestLedgerPrepareReleaseComplete(
 func requestLedgerRowsAfterWrites(rows requestLedgerRows, writes []transactionRowMutation) (requestLedgerRows, error) {
 	home, key := rows.home, rows.head.KeyDigest
 	headKey := requestledger.AppendHeadKey(nil, home, key)
-	routeKey := requestledger.AppendRoutePinKey(nil, home, key)
 	preparedKey := requestledger.AppendPreparedTerminalKey(nil, home, key)
 	schemaKey := requestledger.AppendSchemaPinReleaseKey(nil, home, key)
 	terminalKey := requestledger.AppendTerminalKey(nil, home, key)
@@ -194,13 +193,6 @@ func requestLedgerRowsAfterWrites(rows requestLedgerRows, writes []transactionRo
 			}
 			rows.headRaw = write.value
 			rows.head, err = requestledger.OpenHead(write.value)
-		case bytes.Equal(write.key, routeKey):
-			rows.routePinFound = !write.delete
-			rows.routePinRaw, rows.routePin = nil, requestledger.RoutePinRecord{}
-			if !write.delete {
-				rows.routePinRaw = write.value
-				rows.routePin, err = requestledger.OpenRoutePin(write.value)
-			}
 		case bytes.Equal(write.key, preparedKey):
 			rows.preparedFound = !write.delete
 			rows.preparedRaw, rows.prepared = nil, requestledger.PreparedTerminalRecord{}

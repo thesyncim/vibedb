@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -40,6 +42,16 @@ func openDDLWire(t *testing.T, ctx context.Context, address string) net.Conn {
 
 func ddlWireQuery(t *testing.T, connection net.Conn, sql string, extended bool) ddlWireResult {
 	t.Helper()
+	result, err := ddlWireQueryResult(connection, sql, extended)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+// ddlWireQueryResult is ddlWireQuery for a goroutine other than the test's:
+// it returns a transport failure instead of failing the test.
+func ddlWireQueryResult(connection net.Conn, sql string, extended bool) (ddlWireResult, error) {
 	var packet []byte
 	frame := func(tag byte, payload []byte) {
 		packet = append(packet, tag)
@@ -58,37 +70,45 @@ func ddlWireQuery(t *testing.T, connection net.Conn, sql string, extended bool) 
 		frame('Q', append([]byte(sql), 0))
 	}
 	if _, err := connection.Write(packet); err != nil {
-		t.Fatal(err)
+		return ddlWireResult{}, err
 	}
-	return readDDLWire(t, connection)
+	return readDDLWireResult(connection)
 }
 
 func readDDLWire(t *testing.T, connection net.Conn) ddlWireResult {
 	t.Helper()
+	result, err := readDDLWireResult(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func readDDLWireResult(connection net.Conn) (ddlWireResult, error) {
 	var result ddlWireResult
 	for {
 		var header [5]byte
 		if _, err := io.ReadFull(connection, header[:]); err != nil {
-			t.Fatal(err)
+			return result, err
 		}
 		size := int(binary.BigEndian.Uint32(header[1:])) - 4
 		if size < 0 || size > 4<<20 {
-			t.Fatalf("invalid wire frame: %d", size)
+			return result, fmt.Errorf("invalid wire frame: %d", size)
 		}
 		payload := make([]byte, size)
 		if _, err := io.ReadFull(connection, payload); err != nil {
-			t.Fatal(err)
+			return result, err
 		}
 		switch header[0] {
 		case 'Z':
-			return result
+			return result, nil
 		case 'C':
 			result.tag = strings.TrimSuffix(string(payload), "\x00")
 		case 'E':
 			for len(payload) > 1 {
 				end := bytes.IndexByte(payload[1:], 0)
 				if end < 0 {
-					t.Fatal("invalid ErrorResponse")
+					return result, errors.New("invalid ErrorResponse")
 				}
 				if payload[0] == 'C' {
 					result.code = string(payload[1 : 1+end])
@@ -100,14 +120,14 @@ func readDDLWire(t *testing.T, connection net.Conn) ddlWireResult {
 			}
 		case 'D':
 			if len(payload) < 2 {
-				t.Fatal("invalid DataRow")
+				return result, errors.New("invalid DataRow")
 			}
 			count := int(binary.BigEndian.Uint16(payload))
 			payload = payload[2:]
 			row := make([]string, count)
 			for i := range row {
 				if len(payload) < 4 {
-					t.Fatal("invalid DataRow field")
+					return result, errors.New("invalid DataRow field")
 				}
 				n := int(int32(binary.BigEndian.Uint32(payload)))
 				payload = payload[4:]
@@ -115,7 +135,7 @@ func readDDLWire(t *testing.T, connection net.Conn) ddlWireResult {
 					continue
 				}
 				if n > len(payload) {
-					t.Fatal("truncated DataRow")
+					return result, errors.New("truncated DataRow")
 				}
 				row[i] = string(payload[:n])
 				payload = payload[n:]

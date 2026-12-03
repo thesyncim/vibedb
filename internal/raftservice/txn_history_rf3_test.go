@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
@@ -332,6 +333,40 @@ func TestTxnHistoryCheckerCatchesEachViolation(t *testing.T) {
 			write(1, "w1", txnHistoryOK, 3, 4, a, b)}, state(5, "w1", "w0"), "half visible"},
 	} {
 		violations := txnHistoryCheck(test.ops, test.quiescent)
+		if !slices.ContainsFunc(violations, func(v string) bool { return strings.Contains(v, test.want) }) {
+			t.Errorf("%s: violations %v, want one naming %q", test.name, violations, test.want)
+		}
+	}
+
+	// The generation check: one schema change on group 0, drained over
+	// entries 10..20.
+	drains := [][]txnHistoryDrain{{{Begin: 10, Release: 20}}, nil}
+	txn := func(id byte, prepare, publish uint64) []txnHistoryApply {
+		applies := []txnHistoryApply{{Group: 0, Transaction: distributedtxn.ID{id}, Index: prepare, Prepare: true}}
+		if publish != 0 {
+			applies = append(applies, txnHistoryApply{Group: 0, Transaction: distributedtxn.ID{id}, Index: publish, Publish: true})
+		}
+		return applies
+	}
+	cleanApplies := slices.Concat(
+		txn(1, 5, 15),  // prepared before the drain; its release lets the drain activate
+		txn(2, 21, 22), // prepared and published after the change
+		txn(3, 8, 0),   // prepared, then aborted
+		[]txnHistoryApply{{Group: 0, Transaction: distributedtxn.ID{4}, Index: 9, Publish: true}},
+	)
+	if violations := txnHistoryGenerationCheck(cleanApplies, drains); len(violations) != 0 {
+		t.Fatalf("clean generation history: %v", violations)
+	}
+	for _, test := range []struct {
+		name    string
+		applies []txnHistoryApply
+		want    string
+	}{
+		{"published under a later generation", txn(5, 5, 25), "across the schema change"},
+		{"prepared during the drain", txn(6, 12, 14), "pending or active"},
+		{"direct apply during the drain", []txnHistoryApply{{Group: 0, Transaction: distributedtxn.ID{7}, Index: 13, Publish: true}}, "pending or active"},
+	} {
+		violations := txnHistoryGenerationCheck(test.applies, drains)
 		if !slices.ContainsFunc(violations, func(v string) bool { return strings.Contains(v, test.want) }) {
 			t.Errorf("%s: violations %v, want one naming %q", test.name, violations, test.want)
 		}
@@ -943,16 +978,6 @@ func (run *txnHistoryRun) describeRequest(key requestledger.RequestKey) string {
 	head := row.Head
 	out := fmt.Sprintf("head phase=%d revision=%d next-step=%d planning-lease-expiry=%d at applied %d",
 		head.Phase, head.Revision, head.NextStepOrdinal, head.PlanningLeaseExpiryIndex, row.Applied)
-	if head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
-		gate, gateErr := run.recovery.ledger.ReadRow(ctx, home, gateway.DurableRequestLifecycleRead{
-			Key: key, Kind: replicatedstate.RequestLedgerReadRoutePin,
-			ContentRoot: head.OutstandingRoutePinDigest, MinimumApplied: state.Status.Applied,
-		})
-		out += fmt.Sprintf("; route gate found=%t phase=%d wave=%d err=%v",
-			gate.Found, gate.RoutePin.Phase, gate.RoutePin.WaveOrdinal, gateErr)
-	} else {
-		out += "; no outstanding route gate"
-	}
 	pinID, err := executionpin.DerivePinIDFromBindingDigest(executionpin.Digest(head.PinDigest))
 	if err != nil {
 		return out + fmt.Sprintf("; execution pin: %v", err)

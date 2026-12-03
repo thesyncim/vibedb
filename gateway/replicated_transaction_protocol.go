@@ -85,7 +85,7 @@ func (encoder *replicatedTransactionCommandEncoder) appendExact(
 	}
 	command.Transaction = controlBytes
 	command.Batches = batches
-	command.Fingerprint = nativeCommandFingerprint(command)
+	command.Fingerprint = durableRequestWaveFingerprint(command)
 	commandSize, err := replication.CommandSize(command)
 	if err != nil {
 		return dst, err
@@ -104,6 +104,23 @@ func (encoder *replicatedTransactionCommandEncoder) appendExact(
 		return dst[:start], errors.Join(err, ErrReplicatedTransaction)
 	}
 	return dst, nil
+}
+
+// durableRequestWaveFingerprint is the fingerprint of a request wave: the
+// native fingerprint of the command with its serving fences left out. The
+// data group records the logical digest of the command that writes a
+// transaction control, fingerprint included, and answers a later delivery
+// with the same digest as that command's duplicate. A wave a topology step
+// overtook is delivered again under the group's newer fences
+// (durableRequestWaveProposal); keeping the fences out of the fingerprint
+// keeps that delivery the same command. The binding check refuses any
+// delivery whose fences the group does not serve, so the fences need no other
+// place in the identity.
+func durableRequestWaveFingerprint(command replication.Command) replication.Digest {
+	command.ReplicaSetVersion, command.ActivePolicyGeneration = 0, 0
+	command.ProtectionEpoch, command.OwnershipEpoch, command.SchemaGeneration = 0, 0, 0
+	command.RoutingVersion, command.RouteGeneration = 0, 0
+	return nativeCommandFingerprint(command)
 }
 
 func replicatedTransactionCommandHeader(

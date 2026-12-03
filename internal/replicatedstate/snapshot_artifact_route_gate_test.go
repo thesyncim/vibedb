@@ -18,22 +18,27 @@ import (
 func TestSnapshotArtifactVerifiesRouteGateRowsBeforeCountedRowsAcrossChunks(t *testing.T) {
 	r := newExecutionSessionReclaim(t)
 	machine := r.fixture.machine
-	prototype := commandValue(r.fixture.binding, 1)
-	dataEpoch := r.index
-	r.apply(1_000, encodeCommand(t, sessionOpenFor(prototype)))
-	identity := routegate.Identity(sha256.Sum256([]byte("request/participant/wave-1")))
+	topologyEpoch := r.index
+	r.apply(1_000, encodeCommand(t, sessionOpenFor(gateTopologyCommand(r.fixture.binding, 1))))
+	identity := routegate.Identity(sha256.Sum256([]byte("schema-drain-1")))
 	bind := routegate.Binding(sha256.Sum256([]byte("physical-route-and-command-fence")))
-	gateBytes, err := routegate.AppendCommand(nil, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1, Identity: identity, Binding: bind,
-	})
-	if err != nil {
-		t.Fatal(err)
+	for i, op := range []routegate.Operation{routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive} {
+		gateBytes, err := routegate.AppendCommand(nil, routegate.Command{
+			Operation: op, Epoch: 1, Identity: identity, Binding: bind,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := gateTopologyCommand(r.fixture.binding, uint64(i+1))
+		request.Kind, request.ClientEpoch, request.Batches, request.RouteGate = replication.CommandRouteGate, topologyEpoch, nil, gateBytes
+		request.Fingerprint = sha256.Sum256(gateBytes)
+		request.AckThrough = uint64(i + 1)
+		encoded := encodeCommand(t, request)
+		r.apply(1_001+int64(i), encoded)
+		if completion := r.completion(encoded); completion.ResultCode != ResultRouteGate {
+			t.Fatalf("route-gate step %d = %+v", i, completion)
+		}
 	}
-	request := commandValue(r.fixture.binding, 1)
-	request.Kind, request.ClientEpoch, request.Batches, request.RouteGate = replication.CommandRouteGate, dataEpoch, nil, gateBytes
-	request.Fingerprint = sha256.Sum256([]byte("route-gate/acquire/participant-wave-1"))
-	r.apply(1_001, encodeCommand(t, request))
-
 	const pins = 24
 	for i := 0; i < pins; i++ {
 		b, p := r.lifecyclePin(byte(i + 1))
@@ -70,4 +75,12 @@ func TestSnapshotArtifactVerifiesRouteGateRowsBeforeCountedRowsAcrossChunks(t *t
 	if verr != nil || systemChunks < 2 || manifest.Chunks < 2 {
 		t.Fatalf("verify of %d system chunks (%d in all): %v", systemChunks, manifest.Chunks, verr)
 	}
+}
+
+// gateTopologyCommand is a topology-class command under its own client
+// identity, apart from the data and execution sessions these fixtures open.
+func gateTopologyCommand(binding Binding, sequence uint64) replication.Command {
+	command := topologyCommandValue(binding, sequence)
+	command.ClientID = id128(0xee)
+	return command
 }

@@ -20,8 +20,6 @@ const (
 	ReadinessDispatchPending
 	ReadinessPlanningExpiry
 	ReadinessRestartPlanning
-	ReadinessPinAcquiring
-	ReadinessPinRelease
 	ReadinessDynamicBuild
 	ReadinessPayloadCleanup
 	ReadinessTerminalPrepared

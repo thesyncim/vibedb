@@ -626,6 +626,22 @@ type CatalogHolder struct {
 	// publication holder means callers sharing one holder cannot stampede the
 	// authority with duplicate reads.
 	refresh catalogRefreshCoordinator
+	// published is closed by the next installation of a generation. It exists
+	// only while a route-convergence barrier waits, so publication allocates
+	// nothing when no request is waiting.
+	published chan struct{}
+}
+
+// publication returns a channel closed by the next published generation.
+// Read Current after obtaining it: a generation installed in between closes
+// it, so no publication is missed.
+func (h *CatalogHolder) publication() <-chan struct{} {
+	h.leaseMu.Lock()
+	defer h.leaseMu.Unlock()
+	if h.published == nil {
+		h.published = make(chan struct{})
+	}
+	return h.published
 }
 
 // NewCatalogHolder returns a holder seeded with initial, which may be nil.
@@ -650,6 +666,10 @@ func (h *CatalogHolder) installSnapshotLocked(s *Snapshot) {
 	h.leaseSlots = append(h.leaseSlots, slot)
 	h.ptr.Store(s)
 	h.currentSlot.Store(slot)
+	if h.published != nil {
+		close(h.published)
+		h.published = nil
+	}
 }
 
 // Publish atomically installs s only when its generation is strictly newer

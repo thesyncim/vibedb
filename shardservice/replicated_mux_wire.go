@@ -267,8 +267,6 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 		payloadHint := 16
 		if request.Operation == ReplicatedMembership {
 			payloadHint = 80
-		} else if request.Operation == ReplicatedRouteSettlement {
-			payloadHint = len(request.RouteSettlement.Command) + 24
 		}
 		e = newFrameEncoder(f.arena, 260+payloadHint)
 		defer func() {
@@ -311,10 +309,6 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 		e.u64(request.MinimumApplied)
 	case ReplicatedExecutionPinRead:
 		encodeReplicatedExecutionPinRead(&e, request.ExecutionPinRead)
-	case ReplicatedRouteSettlement:
-		e.u8(uint8(request.RouteSettlement.Mode))
-		e.u64(request.RouteSettlement.MinimumApplied)
-		e.bytes(request.RouteSettlement.Command)
 	case ReplicatedExecutionPinScan:
 		encodeReplicatedExecutionPinScan(&e, request.ExecutionPinScan)
 	case ReplicatedOpenRequestScan:
@@ -596,7 +590,7 @@ func isReplicatedReadResponseKind(kind ReplicatedResponseKind) bool {
 		kind == ReplicatedTransactionReadResult ||
 		kind == ReplicatedRequestLedgerReadResult ||
 		kind == ReplicatedExecutionPinReadResult || kind == ReplicatedRouteGateReadResult ||
-		kind == ReplicatedRouteSettlementResult || kind == ReplicatedReadBarrierResult ||
+		kind == ReplicatedReadBarrierResult ||
 		kind == ReplicatedExecutionPinScanResult || kind == ReplicatedOpenRequestScanResult
 }
 
@@ -827,8 +821,6 @@ func decodeReplicatedMuxRequestIntoReuse(
 		req.MinimumApplied = d.u64()
 	case ReplicatedExecutionPinRead:
 		req.ExecutionPinRead = decodeReplicatedExecutionPinRead(&d)
-	case ReplicatedRouteSettlement:
-		req.RouteSettlement = decodeReplicatedRouteSettlement(&d)
 	case ReplicatedExecutionPinScan:
 		req.ExecutionPinScan = decodeReplicatedExecutionPinScan(&d)
 	case ReplicatedOpenRequestScan:
@@ -851,7 +843,6 @@ func decodeReplicatedMuxRequestIntoReuse(
 	req.Key = clipReplicatedPayload(req.Key)
 	req.BatchRead = clipReplicatedPayload(req.BatchRead)
 	req.Query = clipReplicatedPayload(req.Query)
-	req.RouteSettlement.Command = clipReplicatedPayload(req.RouteSettlement.Command)
 	if !validReplicatedRequest(req) {
 		if budget != nil {
 			budget.release(charged)

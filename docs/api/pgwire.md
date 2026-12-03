@@ -102,7 +102,15 @@ SELECT pg_stat_statements_reset();
   `REFERENCES`/`FOREIGN KEY`, `SERIAL`, `GENERATED ... AS IDENTITY`,
   `GENERATED ALWAYS AS (...) STORED`, composite or missing primary keys,
   `USING`, every `ALTER TABLE` action except `ADD COLUMN`, sequences, and DDL
-  inside a block. The embedded engine implements all of these.
+  inside a block. The embedded engine implements all of these. A schema DDL
+  or `DROP TABLE` returns only after every transaction prepared on the
+  table's groups has settled; while it drains a group, a write that would
+  prepare or apply there fails with `40001`. Such a write, if it coordinates
+  from that group, still delays the DDL until its abort is settled there.
+  An `ALTER TABLE ... ADD COLUMN`
+  issued while writes to the same table are running can fail with `XX000`
+  (`schemainstall: request conflicts with durable state`) and succeeds when
+  retried ([exactly-once writes](../design/exactly-once-writes.md)).
 - **Read policy:** `SET vibedb.read_policy = 'strong' | 'follower' | 'stale'`
   (case-insensitive, default `strong`; also `SHOW`, `RESET`, `RESET ALL`,
   `DISCARD ALL`, and the startup packet). `follower` serves the session's
@@ -162,11 +170,24 @@ SELECT pg_stat_statements_reset();
   applied. A read is always `40001`, since a read applies nothing; inside a
   transaction block that buffers its writes the block's writes are only sent
   at `COMMIT`, so the `40001` aborts the block with nothing applied and the
-  whole block can be retried. An autocommit write is `40001` only when its
-  one durable request reports it was never admitted (including a request
-  lane that could not be opened); a write that lost its group after the
-  request was sent, a read-then-write rewrite, and a block's `COMMIT` are
-  `40003`. A statement whose own `statement_timeout` or cancellation fired
+  whole block can be retried. An autocommit write is `40001` only when every
+  execution of its one durable request reported it was never admitted
+  (including a request lane that could not be opened); the endpoint's write
+  outbox then holds nothing of the statement, so a retry is the only
+  application. A write whose request may have been admitted (one that lost
+  its group after the request was sent), a read-then-write rewrite, and a
+  block's `COMMIT` are `40003`; the outbox keeps such a request and settles
+  it exactly once before the next write. A statement whose route a split,
+  move or catalog step changed under it (its shard now resolves to another
+  group or allocation, or its request's target route no longer matches)
+  follows the same rule: `40001` when nothing was admitted or for a read,
+  `40003` for a write that may have applied, and `40001` too for a request
+  refused before admission because its catalog generation differs from the
+  request ledger's topology. A statement planned while its shard's replicas have applied a
+  split or move step that this gateway's catalog does not publish yet waits
+  for that publication and is planned again; if it does not arrive before
+  the gateway's request deadline the statement is `40001`, never admitted.
+  A statement whose own `statement_timeout` or cancellation fired
   keeps `57014`, except a write that may have applied, which is `40003`.
 
 ## Parameters, results, and default bounds

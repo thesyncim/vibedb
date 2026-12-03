@@ -248,6 +248,14 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 			lease.release()
 			return DurableSQLRequestResult{}, err
 		}
+		if home.TopologyGeneration > lease.generation &&
+			executor.planner.catalog.Current().Generation() >= home.TopologyGeneration {
+			// The ledger directory follows the catalog's current generation,
+			// so a publication between the pin and the lookup leaves it one
+			// step ahead. Pin the generation it follows and plan there.
+			lease.release()
+			continue
+		}
 		if home.TopologyGeneration != lease.generation {
 			lease.release()
 			return DurableSQLRequestResult{}, fmt.Errorf("gateway: SQL catalog generation %d differs from ledger topology %d: %w",
@@ -256,6 +264,20 @@ func (executor *DurableSQLRequestExecutor) ExecuteMode(
 		targets, handled, err = executor.planner.planReplicatedSQLTransactionWithData(
 			opctx, lease.snapshot, queries, profile, executor.data,
 		)
+		if provesCatalogBehind(err) {
+			// A replica refused the planning read because it applied a route
+			// this catalog does not publish yet; nothing was admitted. Wait for
+			// the publication that covers it and plan the statement again.
+			lease.release()
+			if _, waitErr := awaitReplicatedRouteConvergence(
+				opctx, executor.planner.catalog, executor.planner.refresh, err,
+			); waitErr != nil {
+				err = waitErr
+				lease = catalogLease{}
+				break
+			}
+			continue
+		}
 		if !errors.Is(err, ErrTableNotPlaced) || refreshedMiss {
 			break
 		}

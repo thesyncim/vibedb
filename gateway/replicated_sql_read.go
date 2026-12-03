@@ -8,8 +8,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
@@ -59,6 +59,17 @@ func (reader *ReplicatedDataReader) ReadSQLBatch(
 		}
 		result, _, err = reader.readSQLBatchPinned(ctx, request)
 		return result, err
+	}
+	for provesCatalogBehind(err) {
+		// The replica applied a route this catalog does not publish yet; the
+		// read executed nowhere. Wait for the covering publication, re-resolve.
+		if _, waitErr := reader.awaitRouteConvergence(ctx, err); waitErr != nil {
+			return ReplicatedTableScatterReadResult{}, waitErr
+		}
+		result, generation, err = reader.readSQLBatchPinned(ctx, request)
+		if err == nil {
+			return result, nil
+		}
 	}
 	if !errors.Is(err, raftservice.ErrServingFence) {
 		return result, err

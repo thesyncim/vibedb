@@ -9,10 +9,8 @@ import (
 
 func TestSnapshotRoundTripCanonicalAndAllocationFreeAppend(t *testing.T) {
 	machine := mustMachine(t, 7, 16)
-	for _, value := range []uint64{9, 2, 7, 1} {
-		requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 7, value)), ReasonAcquired, true)
-	}
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 7, 2)), ReasonReleased, true)
+	seedPins(t, machine, testPin(7, 9, PinHeld), testPin(7, 2, PinReleased),
+		testPin(7, 7, PinHeld), testPin(7, 1, PinHeld))
 	requireReason(t, machine.Apply(testCommand(OperationBeginExclusive, 7, 99)), ReasonDrainPending, true)
 	scratch := make([]PinRecord, machine.Status().RetainedRecords)
 	raw, err := AppendSnapshot(nil, machine, scratch)
@@ -50,10 +48,10 @@ func TestSnapshotOrderingIndependentOfMapInsertion(t *testing.T) {
 	left := mustMachine(t, 3, 8)
 	right := mustMachine(t, 3, 8)
 	for _, value := range []uint64{1, 2, 3, 4} {
-		left.Apply(testCommand(OperationAcquireShared, 3, value))
+		seedPins(t, left, testPin(3, value, PinHeld))
 	}
 	for _, value := range []uint64{4, 3, 2, 1} {
-		right.Apply(testCommand(OperationAcquireShared, 3, value))
+		seedPins(t, right, testPin(3, value, PinHeld))
 	}
 	leftRaw, err := AppendSnapshot(nil, left, make([]PinRecord, 4))
 	if err != nil {
@@ -70,7 +68,7 @@ func TestSnapshotOrderingIndependentOfMapInsertion(t *testing.T) {
 
 func TestSnapshotRejectsBoundsCorruptionAndNoncanonicalRecords(t *testing.T) {
 	machine := mustMachine(t, 1, 2)
-	machine.Apply(testCommand(OperationAcquireShared, 1, 1))
+	seedPins(t, machine, testPin(1, 1, PinHeld))
 	raw, err := AppendSnapshot(nil, machine, make([]PinRecord, 1))
 	if err != nil {
 		t.Fatal(err)
@@ -122,12 +120,12 @@ func TestSnapshotExactGeometryBounds(t *testing.T) {
 	}
 }
 
-func TestSnapshotAcceptsNewEpochPinsAfterReleasedDrain(t *testing.T) {
+func TestSnapshotAcceptsReleasedDrainOverNewEpochRecords(t *testing.T) {
 	machine := mustMachine(t, 1, 4)
 	drain := testCommand(OperationBeginExclusive, 1, 10)
 	requireReason(t, machine.Apply(drain), ReasonDrainAcquired, true)
 	requireReason(t, machine.Apply(testCommand(OperationReleaseExclusive, 1, 10)), ReasonDrainReleased, true)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 2, 11)), ReasonAcquired, true)
+	seedPins(t, machine, testPin(2, 11, PinHeld))
 	raw, err := AppendSnapshot(nil, machine, make([]PinRecord, 1))
 	if err != nil {
 		t.Fatal(err)
@@ -148,9 +146,7 @@ func BenchmarkSnapshotAppend4096Pins(b *testing.B) {
 		b.Fatal("machine")
 	}
 	for value := uint64(1); value <= records; value++ {
-		if outcome := machine.Apply(testCommand(OperationAcquireShared, 1, value)); outcome.Reason != ReasonAcquired {
-			b.Fatal(outcome)
-		}
+		seedPins(b, machine, testPin(1, value, PinHeld))
 	}
 	scratch := make([]PinRecord, records)
 	encodedBytes, ok := SnapshotBytes(records)

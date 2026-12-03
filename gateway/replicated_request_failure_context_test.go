@@ -7,7 +7,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"github.com/thesyncim/vibedb/internal/routegate"
 )
 
 func TestDurableRequestWaveFailureContextPreservesCause(t *testing.T) {
@@ -15,13 +14,13 @@ func TestDurableRequestWaveFailureContextPreservesCause(t *testing.T) {
 		wave, head, route := lifecycleRunnerFixture(t)
 		events := new(lifecycleRunnerEvents)
 		ledger := &lifecycleRunnerLedger{head: head, events: events}
-		proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: int(replication.CommandRouteGate),
-			faultGate: routegate.OperationAcquireShared, attempts: make(map[replication.CommandKind][][]byte)}
+		proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: int(replication.CommandMutationBatch),
+			attempts: make(map[replication.CommandKind][][]byte)}
 		runner, err := newDurableRequestLifecycleRunner(ledger, &lifecycleRunnerResolver{route: route, events: events}, proposer)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantStage := "wave 0 acquire proposal and proof"
+		wantStage := "wave 0 participant work"
 		wantCause := errLifecycleRunnerFault
 		if staged {
 			wave.Step = requestledger.StepRef{}

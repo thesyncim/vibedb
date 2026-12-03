@@ -117,14 +117,10 @@ func (m *Machine) planTransactionCommand(
 		return plan, nil
 	}
 	direct := control.Operation == distributedtxn.ReplicatedApplySingleTarget
-	creation := control.Operation == distributedtxn.ReplicatedStageCoordinator ||
-		control.Operation == distributedtxn.ReplicatedStageManifestCoordinator ||
-		control.Operation == distributedtxn.ReplicatedStageTarget ||
-		control.Operation == distributedtxn.ReplicatedStagePrepareTarget ||
+	creation := control.Operation == distributedtxn.ReplicatedStagePrepareTarget ||
 		control.Operation == distributedtxn.ReplicatedAbortReleaseTarget &&
 			control.ExpectedRevision == 0
-	if direct && found && (!existing.FusedPath ||
-		existing.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
+	if direct && found && (existing.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
 		distributedtxn.TargetState(existing.State) != distributedtxn.TargetReleased ||
 		control.ExpectedRevision <= existing.Revision) {
 		plan.command.resultCode = ResultTransactionConflict
@@ -142,29 +138,12 @@ func (m *Machine) planTransactionCommand(
 		plan.command.conflict = true
 		return plan, nil
 	}
-	if !direct && !creation && operationHasExclusiveTransactionPath(control.Operation) &&
-		existing.FusedPath != operationUsesFusedTransactionPath(control.Operation) {
-		return transactionConflict(plan), nil
-	}
 	if state.TransactionControlCount >= MaxRetainedTransactions && !found && (creation || direct) {
 		plan.command.refusal = ErrAdmissionBound
 		return plan, nil
 	}
 
 	switch control.Operation {
-	case distributedtxn.ReplicatedStageCoordinator:
-		return m.planInlineCoordinatorStage(
-			plan, command, control, applied, commandDigest, storageKey, 0, 0,
-		)
-	case distributedtxn.ReplicatedStageManifestCoordinator:
-		return m.planManifestCoordinatorStage(
-			plan, command, control, applied, commandDigest, storageKey, 0, 0,
-		)
-	case distributedtxn.ReplicatedStageManifestSegment:
-		return m.planManifestPageStage(
-			plan, command, control, existing.TransactionControl, applied, commandDigest,
-			storageKey, systemSnapshot,
-		)
 	case distributedtxn.ReplicatedAppendManifestSegments:
 		return m.planManifestSegmentsStage(
 			plan, command, control, existing.TransactionControl, applied, commandDigest,
@@ -180,10 +159,6 @@ func (m *Machine) planTransactionCommand(
 	case distributedtxn.ReplicatedPulseCoordinator:
 		return m.planCoordinatorRecoveryPulse(
 			plan, control, existing.TransactionControl, applied, commandDigest, storageKey,
-		)
-	case distributedtxn.ReplicatedStageTarget:
-		return m.planTargetStage(
-			plan, command, control, applied, commandDigest, storageKey, systemSnapshot,
 		)
 	case distributedtxn.ReplicatedStagePrepareTarget:
 		return m.planTargetStagePrepared(
@@ -205,11 +180,7 @@ func (m *Machine) planTransactionCommand(
 			plan, command, control, existing.TransactionControl, applied,
 			commandDigest, storageKey, systemSnapshot, relationSnapshots,
 		)
-	case distributedtxn.ReplicatedPrepareTarget,
-		distributedtxn.ReplicatedApplyTarget,
-		distributedtxn.ReplicatedAbortTarget,
-		distributedtxn.ReplicatedReleaseTarget,
-		distributedtxn.ReplicatedApplyReleaseTarget:
+	case distributedtxn.ReplicatedApplyReleaseTarget:
 		return m.planTargetTransition(
 			plan, command, control, existing.TransactionControl, applied,
 			commandDigest, storageKey, systemSnapshot, relationSnapshots,
@@ -267,13 +238,13 @@ func (m *Machine) planTargetAbortFence(
 		CoordinatorAllocation: control.Target.CoordinatorAllocation,
 		MutationDigest:        control.Target.MutationDigest,
 		TargetOrdinal:         control.Target.TargetOrdinal,
-		FusedPath:             true, CancellationWitness: true,
-		ResidentControlBytes: controlBytes,
-		LastOperation:        control.Operation,
-		LastExpectedRevision: 0,
-		LastCommandDigest:    commandDigest,
-		LastResultCode:       ResultApplied,
-		LastAppliedIndex:     applied,
+		CancellationWitness:   true,
+		ResidentControlBytes:  controlBytes,
+		LastOperation:         control.Operation,
+		LastExpectedRevision:  0,
+		LastCommandDigest:     commandDigest,
+		LastResultCode:        ResultApplied,
+		LastAppliedIndex:      applied,
 	}
 	encoded, err := AppendTransactionControl(nil, durableControl)
 	if err != nil {
@@ -483,7 +454,6 @@ func (m *Machine) planInlineCoordinatorStage(
 		CoordinatorAllocation: command.AllocationGeneration, MutationDigest: payloadDigest,
 		CoordinatorTargetOrdinal: targetOrdinal,
 		PrepareResultCode:        prepareResult,
-		FusedPath:                control.Operation == distributedtxn.ReplicatedBeginPrepareCoordinator,
 		ResidentControlBytes:     controlBytes, ResidentPayloadBytes: payloadBytes,
 		LastOperation: control.Operation, LastExpectedRevision: 0,
 		LastCommandDigest: commandDigest, LastResultCode: transactionPrepareResultOrApplied(prepareResult),
@@ -568,7 +538,6 @@ func (m *Machine) planManifestCoordinatorStage(
 		MutationDigest:           transactionManifestStartDigest(coordinatorRaw, firstPage),
 		CoordinatorTargetOrdinal: targetOrdinal,
 		PrepareResultCode:        prepareResult,
-		FusedPath:                control.Operation == distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
 		ResidentControlBytes:     controlBytes, ResidentPayloadBytes: payloadBytes,
 		ResidentManifestBytes: manifestBytes,
 		LastOperation:         control.Operation, LastExpectedRevision: 0,
@@ -593,102 +562,6 @@ func (m *Machine) planManifestCoordinatorStage(
 	return plan, nil
 }
 
-func (m *Machine) planManifestPageStage(
-	plan transactionCommandPlan,
-	command replication.CommandView,
-	control distributedtxn.ReplicatedCommand,
-	existing TransactionControl,
-	applied uint64,
-	commandDigest replication.Digest,
-	controlKey [transactionControlStorageKeyBytes]byte,
-	snapshot pointSnapshot,
-) (transactionCommandPlan, error) {
-	if existing.Role != distributedtxn.ReplicatedRoleCoordinator ||
-		existing.PayloadKind != distributedtxn.ReplicatedPayloadManifestCoordinator ||
-		distributedtxn.CoordinatorState(existing.State) != distributedtxn.CoordinatorStaging ||
-		existing.FusedPath {
-		return transactionConflict(plan), nil
-	}
-	meta, ok := openTransactionManifestSegmentMeta(control.Payload)
-	if !ok || meta.Index != existing.ManifestNextPage ||
-		meta.FirstTarget != existing.ManifestNextTarget ||
-		existing.ManifestNextPage == math.MaxUint32 ||
-		uint64(meta.TargetCount) > existing.PayloadCount-existing.ManifestNextTarget ||
-		uint64(len(control.Payload)) > existing.PayloadBytes-existing.ManifestEncodedBytes {
-		return transactionConflict(plan), nil
-	}
-	sequence, sequenceErr := distributedtxn.OpenManifestSegmentSequence(control.Payload)
-	follows, followErr := transactionManifestSequenceFollowsRetained(
-		snapshot, control.ID, existing.ManifestNextPage, sequence,
-	)
-	if followErr != nil {
-		return transactionCommandPlan{}, followErr
-	}
-	if sequenceErr != nil || !follows {
-		return transactionConflict(plan), nil
-	}
-	if existing.PrepareResultCode != 0 &&
-		existing.CoordinatorTargetOrdinal >= meta.FirstTarget &&
-		existing.CoordinatorTargetOrdinal < meta.FirstTarget+uint64(meta.TargetCount) {
-		targetKey, _ := TransactionControlStorageKey(
-			distributedtxn.ReplicatedRoleTarget, control.ID,
-		)
-		target, found, targetErr := transactionControlAt(snapshot, targetKey)
-		if targetErr != nil || !found || target.PrepareResultCode != existing.PrepareResultCode {
-			return transactionCommandPlan{}, errors.Join(targetErr, ErrTransactionStateCorrupt)
-		}
-		want := distributedtxn.TransactionTargetRef{
-			Distribution: command.Distribution, Shard: command.Shard,
-			RoutingVersion:       command.RoutingVersion,
-			AllocationGeneration: command.AllocationGeneration,
-			OwnershipEpoch:       command.OwnershipEpoch,
-			AuthorityWitness:     m.transactionRouteAuthorityWitness(command),
-			MutationDigest:       target.MutationDigest,
-			State:                distributedtxn.TargetStaged,
-		}
-		present, matches, matchErr := distributedtxn.ManifestSegmentMatchesTarget(
-			control.Payload, existing.CoordinatorTargetOrdinal, want,
-		)
-		if matchErr != nil || !present {
-			return transactionCommandPlan{}, errors.Join(matchErr, ErrTransactionStateCorrupt)
-		}
-		if !matches {
-			plan.command.refusal = ErrAdmissionBound
-			return plan, nil
-		}
-	}
-	pageRecord, err := AppendTransactionManifestPage(nil, control.ID, distributedtxn.ManifestSegment{
-		Index: meta.Index, FirstTarget: meta.FirstTarget,
-		TargetCount: meta.TargetCount, Digest: meta.Digest, Raw: control.Payload,
-	})
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	pageKey, _ := TransactionManifestPageStorageKey(control.ID, meta.Index)
-	pageBytes, _ := TransactionManifestPageResidentBytes(len(control.Payload))
-	existing.Revision++
-	existing.ResidentManifestBytes += pageBytes
-	existing.ManifestNextPage++
-	existing.ManifestNextTarget += uint64(meta.TargetCount)
-	existing.ManifestEncodedBytes += uint64(len(control.Payload))
-	existing.ManifestChainDigest = advanceTransactionManifestChain(
-		existing.ManifestChainDigest, meta.Index, meta.Digest,
-	)
-	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
-	encodedControl, err := AppendTransactionControl(nil, existing)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(plan.rows,
-		newTransactionPut(controlKey[:], encodedControl),
-		newTransactionPut(pageKey[:], pageRecord),
-	)
-	plan.delta.payloadRows = 1
-	plan.delta.residentByte = int64(pageBytes)
-	plan.command.resultCode = ResultApplied
-	return plan, nil
-}
-
 func (m *Machine) planManifestSegmentsStage(
 	plan transactionCommandPlan,
 	command replication.CommandView,
@@ -701,8 +574,7 @@ func (m *Machine) planManifestSegmentsStage(
 ) (transactionCommandPlan, error) {
 	if existing.Role != distributedtxn.ReplicatedRoleCoordinator ||
 		existing.PayloadKind != distributedtxn.ReplicatedPayloadManifestCoordinator ||
-		distributedtxn.CoordinatorState(existing.State) != distributedtxn.CoordinatorStaging ||
-		!existing.FusedPath {
+		distributedtxn.CoordinatorState(existing.State) != distributedtxn.CoordinatorStaging {
 		return transactionConflict(plan), nil
 	}
 	segments, err := distributedtxn.OpenManifestSegmentSequence(control.Payload)
@@ -1027,37 +899,6 @@ func coordinatorCommitTimestamp(
 	return commitTimestamp, nil
 }
 
-func (m *Machine) planTargetStage(
-	plan transactionCommandPlan,
-	command replication.CommandView,
-	control distributedtxn.ReplicatedCommand,
-	applied uint64,
-	commandDigest replication.Digest,
-	controlKey [transactionControlStorageKeyBytes]byte,
-	snapshot pointSnapshot,
-) (transactionCommandPlan, error) {
-	return m.planTargetStageWithVote(
-		plan, command, control, applied, commandDigest, controlKey,
-		snapshot, relationPointSnapshots{}, false,
-	)
-}
-
-func (m *Machine) planTargetStagePrepared(
-	plan transactionCommandPlan,
-	command replication.CommandView,
-	control distributedtxn.ReplicatedCommand,
-	applied uint64,
-	commandDigest replication.Digest,
-	controlKey [transactionControlStorageKeyBytes]byte,
-	snapshot pointSnapshot,
-	relationSnapshots relationPointSnapshots,
-) (transactionCommandPlan, error) {
-	return m.planTargetStageWithVote(
-		plan, command, control, applied, commandDigest, controlKey,
-		snapshot, relationSnapshots, true,
-	)
-}
-
 // planSingleTargetApply is the one-consensus-round transaction kernel.
 // The command identity, user mutations, deterministic result, and compact
 // retry witness become durable in one state-machine transaction. Unlike the
@@ -1117,11 +958,14 @@ func (m *Machine) planSingleTargetApply(
 		payloads = append(payloads, payload)
 		relationOrdinal++
 	}
+	// A direct apply that arrives while the route gate is draining keeps
+	// ResultIndexConflict, the no vote a prepare casts: it would publish rows
+	// the drain has stopped admitting.
 	resultCode := uint32(ResultIndexConflict)
 	var affectedRows int64
 	if blocked {
 		resultCode = ResultIntentBusy
-	} else {
+	} else if !m.routeGate.Draining() {
 		changes, spans, digest, rows, code, planErr := m.planStoredTransactionMutations(
 			command, payloads, plan.command.dataChainDigest, relationSnapshots, scratch,
 		)
@@ -1155,8 +999,8 @@ func (m *Machine) planSingleTargetApply(
 		BucketBits:                  control.Target.BucketBits, IntentScopes: control.Target.IntentScopes,
 		AffectedRows: affectedRows, AffectedRowsValid: resultCode == ResultApplied,
 		PrepareResultCode: resultCode, PrepareCommandDigest: commandDigest,
-		FusedPath: true, ResidentControlBytes: controlBytes,
-		LastOperation: control.Operation, LastExpectedRevision: control.ExpectedRevision,
+		ResidentControlBytes: controlBytes,
+		LastOperation:        control.Operation, LastExpectedRevision: control.ExpectedRevision,
 		LastCommandDigest: commandDigest, LastResultCode: resultCode, LastAppliedIndex: applied,
 	}
 	var controlDestination []byte
@@ -1184,7 +1028,7 @@ func (m *Machine) planSingleTargetApply(
 	return plan, nil
 }
 
-func (m *Machine) planTargetStageWithVote(
+func (m *Machine) planTargetStagePrepared(
 	plan transactionCommandPlan,
 	command replication.CommandView,
 	control distributedtxn.ReplicatedCommand,
@@ -1193,24 +1037,24 @@ func (m *Machine) planTargetStageWithVote(
 	controlKey [transactionControlStorageKeyBytes]byte,
 	snapshot pointSnapshot,
 	relationSnapshots relationPointSnapshots,
-	prepare bool,
 ) (transactionCommandPlan, error) {
 	controlBytes, _ := TransactionControlResidentBytes(len(control.Target.IntentScopes))
 	residentMutation, residentIntent := uint64(0), uint64(0)
 	relationRows, intentRows := int64(0), int64(0)
 	var payloadArena [replication.MaxRelationsPerBundle]TransactionRelationPayloadView
-	var payloads []TransactionRelationPayloadView
-	if prepare {
-		payloads = payloadArena[:0]
-	}
+	payloads := payloadArena[:0]
 	seenIntents := make(map[[transactionIntentKeyBytes]byte][]byte, command.MutationCount())
 	// A fused prepare that meets another transaction's intent votes no, as a
 	// failed condition does. It never waits: the vote is decided here, at
-	// apply, from the replicated intent rows alone.
-	foreignIntent := false
+	// apply, from the replicated intent rows alone. A prepare that arrives
+	// while the group's route gate is draining votes no the same way, so a
+	// drain never gains a prepared participant. A coordinator begun in the
+	// same entry is still an active control, and holds the drain until its
+	// abort and retirement apply (syncRouteGateHolds).
+	foreignIntent := m.routeGate.Draining()
 	relations := command.RelationBatches()
 relationLoop:
-	for relations.Next() {
+	for !foreignIntent && relations.Next() {
 		batch := relations.Batch()
 		relationRow, err := AppendTransactionRelationPayload(nil, control.ID, batch)
 		if err != nil {
@@ -1220,13 +1064,11 @@ relationLoop:
 		plan.rows = append(
 			plan.rows, newTransactionPut(relationKey[:], relationRow),
 		)
-		if prepare {
-			payload, openErr := OpenTransactionRelationPayload(relationRow)
-			if openErr != nil {
-				return transactionCommandPlan{}, openErr
-			}
-			payloads = append(payloads, payload)
+		payload, openErr := OpenTransactionRelationPayload(relationRow)
+		if openErr != nil {
+			return transactionCommandPlan{}, openErr
 		}
+		payloads = append(payloads, payload)
 		relationResident, _ := TransactionRelationPayloadResidentBytes(len(batch.MutationBytes()))
 		if residentMutation > MaxTransactionResidentBytes-relationResident {
 			return transactionCommandPlan{}, ErrAdmissionBound
@@ -1251,12 +1093,8 @@ relationLoop:
 					return transactionCommandPlan{}, openErr
 				}
 				if intent.ID != control.ID {
-					if prepare {
-						foreignIntent = true
-						break relationLoop
-					}
-					plan.rows = plan.rows[:0]
-					return transactionConflict(plan), nil
+					foreignIntent = true
+					break relationLoop
 				}
 				return transactionCommandPlan{}, ErrTransactionStateCorrupt
 			}
@@ -1279,41 +1117,39 @@ relationLoop:
 	if uint64(controlBytes)+residentMutation+residentIntent > MaxTransactionResidentBytes {
 		return transactionCommandPlan{}, ErrAdmissionBound
 	}
-	resultCode := uint32(ResultApplied)
-	state, revision := distributedtxn.TargetStaged, uint64(1)
+	var changes []finalMutation
+	var spans []plannedRelationChanges
+	var digest [sha256.Size]byte
+	resultCode := uint32(ResultIndexConflict)
+	if !foreignIntent {
+		var err error
+		changes, spans, digest, _, resultCode, err = m.planStoredTransactionMutations(
+			command, payloads, plan.command.dataChainDigest, relationSnapshots, nil,
+		)
+		if err != nil {
+			return transactionCommandPlan{}, err
+		}
+	}
+	if resultCode != ResultApplied && !transactionRejectedVote(resultCode) &&
+		resultCode != ResultWrongShard {
+		return transactionCommandPlan{}, fmt.Errorf(
+			"%w: fused participant prepare result %d", ErrTransactionStateCorrupt, resultCode,
+		)
+	}
+	var state distributedtxn.TargetState
+	var revision uint64
 	var finishPlan commandPlan
-	if prepare {
-		var changes []finalMutation
-		var spans []plannedRelationChanges
-		var digest [sha256.Size]byte
-		code := uint32(ResultIndexConflict)
-		if !foreignIntent {
-			var err error
-			changes, spans, digest, _, code, err = m.planStoredTransactionMutations(
-				command, payloads, plan.command.dataChainDigest, relationSnapshots, nil,
-			)
-			if err != nil {
-				return transactionCommandPlan{}, err
-			}
-		}
-		if code != ResultApplied && !transactionRejectedVote(code) && code != ResultWrongShard {
-			return transactionCommandPlan{}, fmt.Errorf(
-				"%w: fused participant prepare result %d", ErrTransactionStateCorrupt, code,
-			)
-		}
-		resultCode = code
-		if code == ResultApplied {
-			state, revision = distributedtxn.TargetPrepared, 2
-			finishPlan = commandPlan{changes: changes, relations: spans, dataChainDigest: digest}
-		} else {
-			// A rejected vote, whether from a failed condition or a foreign
-			// intent, retains only the compact control witness. No intent or
-			// mutation row becomes durable, so cleanup needs no proposal.
-			state, revision = distributedtxn.TargetReleased, 3
-			plan.rows = plan.rows[:0]
-			residentMutation, residentIntent = 0, 0
-			relationRows, intentRows = 0, 0
-		}
+	if resultCode == ResultApplied {
+		state, revision = distributedtxn.TargetPrepared, 2
+		finishPlan = commandPlan{changes: changes, relations: spans, dataChainDigest: digest}
+	} else {
+		// A rejected vote, whether from a failed condition or a foreign
+		// intent, retains only the compact control witness. No intent or
+		// mutation row becomes durable, so cleanup needs no proposal.
+		state, revision = distributedtxn.TargetReleased, 3
+		plan.rows = plan.rows[:0]
+		residentMutation, residentIntent = 0, 0
+		relationRows, intentRows = 0, 0
 	}
 	durableControl := TransactionControl{
 		ID: control.ID, Role: control.Role, State: uint8(state),
@@ -1328,25 +1164,14 @@ relationLoop:
 		MutationDigest:              control.Target.MutationDigest,
 		BucketBits:                  control.Target.BucketBits, IntentScopes: control.Target.IntentScopes,
 		ResidentControlBytes: controlBytes, ResidentMutationBytes: residentMutation,
-		ResidentIntentBytes: residentIntent,
-		PrepareResultCode: func() uint32 {
-			if prepare {
-				return resultCode
-			}
-			return 0
-		}(),
-		PrepareCommandDigest: func() replication.Digest {
-			if prepare {
-				return commandDigest
-			}
-			return replication.Digest{}
-		}(),
-		FusedPath:     prepare,
-		LastOperation: control.Operation, LastExpectedRevision: 0,
+		ResidentIntentBytes:  residentIntent,
+		PrepareResultCode:    resultCode,
+		PrepareCommandDigest: commandDigest,
+		LastOperation:        control.Operation, LastExpectedRevision: 0,
 		LastCommandDigest: commandDigest, LastResultCode: resultCode,
 		LastAppliedIndex: applied,
 	}
-	if prepare && resultCode == ResultApplied {
+	if resultCode == ResultApplied {
 		durableControl.PrepareTimestamp = plan.entryClock
 		plan.holdAdd = plan.entryClock
 	}
@@ -1366,7 +1191,7 @@ relationLoop:
 		residentByte: int64(uint64(controlBytes) + residentMutation + residentIntent),
 	}
 	plan.command.resultCode = resultCode
-	if prepare && resultCode == ResultApplied {
+	if resultCode == ResultApplied {
 		// Finishing publishes the user mutations and deletes their durable
 		// intents/payloads atomically. A prepare that fits by itself can still
 		// exceed the frozen transaction budget at finish. Refuse before storing
@@ -1400,34 +1225,18 @@ func (m *Machine) planTargetTransition(
 	snapshot pointSnapshot,
 	relationSnapshots relationPointSnapshots,
 ) (transactionCommandPlan, error) {
-	state := distributedtxn.TargetState(existing.State)
-	var next distributedtxn.TargetState
+	// Apply-release and abort-release both finish a prepared yes vote and
+	// release the target.
 	applyRelease := control.Operation == distributedtxn.ReplicatedApplyReleaseTarget
-	abortRelease := control.Operation == distributedtxn.ReplicatedAbortReleaseTarget
-	switch control.Operation {
-	case distributedtxn.ReplicatedPrepareTarget:
-		next = distributedtxn.TargetPrepared
-	case distributedtxn.ReplicatedApplyTarget:
-		next = distributedtxn.TargetApplied
-	case distributedtxn.ReplicatedAbortTarget:
-		next = distributedtxn.TargetAborted
-	case distributedtxn.ReplicatedReleaseTarget:
-		next = distributedtxn.TargetReleased
-	case distributedtxn.ReplicatedApplyReleaseTarget,
-		distributedtxn.ReplicatedAbortReleaseTarget:
-		next = distributedtxn.TargetReleased
-	}
-	// A transition out of the prepared state releases its hold, but only
-	// once the transition is planned to publish: a refused or conflicting
-	// plan keeps it.
-	var releaseHold hlc.Timestamp
-	if targetHoldsClosure(existing) && next != distributedtxn.TargetPrepared {
-		releaseHold = existing.PrepareTimestamp
-	}
-	validFusedFinish := (applyRelease || abortRelease) &&
-		state == distributedtxn.TargetPrepared && existing.PrepareResultCode == ResultApplied
-	if (!validFusedFinish && !state.CanTransitionTo(next)) || state == next {
+	if distributedtxn.TargetState(existing.State) != distributedtxn.TargetPrepared ||
+		existing.PrepareResultCode != ResultApplied {
 		return transactionConflict(plan), nil
+	}
+	// Leaving the prepared state releases its hold, but only once the
+	// transition is planned to publish: a refused plan keeps it.
+	var releaseHold hlc.Timestamp
+	if targetHoldsClosure(existing) {
+		releaseHold = existing.PrepareTimestamp
 	}
 	if applyRelease && !control.CommitTimestamp.IsEmpty() {
 		// A participant never publishes below its own prepare timestamp: that
@@ -1444,7 +1253,7 @@ func (m *Machine) planTargetTransition(
 		plan.commitTimestamp = control.CommitTimestamp
 	}
 	var finishBatches []TransactionRelationPayloadView
-	if next == distributedtxn.TargetApplied || applyRelease {
+	if applyRelease {
 		batches, err := loadTransactionRelationPayloads(
 			snapshot, control.ID, existing.PayloadCount, existing.PayloadRelationCount,
 		)
@@ -1467,78 +1276,39 @@ func (m *Machine) planTargetTransition(
 		existing.AffectedRows, existing.AffectedRowsValid = affectedRows, true
 		finishBatches = batches
 	}
-	if next == distributedtxn.TargetPrepared {
-		batches, err := loadTransactionRelationPayloads(
+	existing.State = uint8(distributedtxn.TargetReleased)
+	existing.Revision += 2
+	batches := finishBatches
+	if batches == nil {
+		var err error
+		batches, err = loadTransactionRelationPayloads(
 			snapshot, control.ID, existing.PayloadCount, existing.PayloadRelationCount,
 		)
 		if err != nil {
 			return transactionCommandPlan{}, err
 		}
-		if err := validateTransactionIntentImage(snapshot, control.ID, batches); err != nil {
-			return transactionCommandPlan{}, err
-		}
-		_, _, _, _, code, err := m.planStoredTransactionMutations(
-			command, batches, plan.command.dataChainDigest, relationSnapshots, nil,
-		)
-		if err != nil {
-			return transactionCommandPlan{}, err
-		}
-		if code != ResultApplied {
-			existing.PrepareResultCode = code
-			existing.PrepareCommandDigest = commandDigest
-			stampTransactionWitness(&existing, control, commandDigest, applied, code)
-			encoded, encodeErr := AppendTransactionControl(nil, existing)
-			if encodeErr != nil {
-				return transactionCommandPlan{}, encodeErr
-			}
-			plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
-			plan.command.resultCode = code
-			return plan, nil
-		}
-		existing.PrepareResultCode = ResultApplied
-		existing.PrepareCommandDigest = commandDigest
-		existing.PrepareTimestamp = plan.entryClock
-		plan.holdAdd = plan.entryClock
 	}
-	existing.State = uint8(next)
-	if applyRelease || abortRelease {
-		existing.Revision += 2
-	} else {
-		existing.Revision++
+	intentKeys := make(map[[transactionIntentKeyBytes]byte]struct{}, int(existing.PayloadCount))
+	var relationRows int64
+	for _, payload := range batches {
+		key, _ := payload.StorageKey()
+		plan.rows = append(plan.rows, newTransactionDelete(key[:]))
+		relationRows++
+		mutations := payload.Batch.Mutations()
+		for mutations.Next() {
+			intentKey, _ := TransactionIntentStorageKey(payload.Relation, mutations.Mutation().Key)
+			intentKeys[intentKey] = struct{}{}
+		}
 	}
-	if next == distributedtxn.TargetReleased {
-		batches := finishBatches
-		if batches == nil {
-			var err error
-			batches, err = loadTransactionRelationPayloads(
-				snapshot, control.ID, existing.PayloadCount, existing.PayloadRelationCount,
-			)
-			if err != nil {
-				return transactionCommandPlan{}, err
-			}
-		}
-		intentKeys := make(map[[transactionIntentKeyBytes]byte]struct{}, int(existing.PayloadCount))
-		var relationRows int64
-		for _, payload := range batches {
-			key, _ := payload.StorageKey()
-			plan.rows = append(plan.rows, newTransactionDelete(key[:]))
-			relationRows++
-			mutations := payload.Batch.Mutations()
-			for mutations.Next() {
-				intentKey, _ := TransactionIntentStorageKey(payload.Relation, mutations.Mutation().Key)
-				intentKeys[intentKey] = struct{}{}
-			}
-		}
-		for key := range intentKeys {
-			plan.rows = append(plan.rows, newTransactionDelete(key[:]))
-		}
-		removed := existing.ResidentMutationBytes + existing.ResidentIntentBytes
-		existing.ResidentMutationBytes, existing.ResidentIntentBytes = 0, 0
-		plan.delta.active = -1
-		plan.delta.payloadRows = -relationRows
-		plan.delta.intentRows = -int64(len(intentKeys))
-		plan.delta.residentByte = -int64(removed)
+	for key := range intentKeys {
+		plan.rows = append(plan.rows, newTransactionDelete(key[:]))
 	}
+	removed := existing.ResidentMutationBytes + existing.ResidentIntentBytes
+	existing.ResidentMutationBytes, existing.ResidentIntentBytes = 0, 0
+	plan.delta.active = -1
+	plan.delta.payloadRows = -relationRows
+	plan.delta.intentRows = -int64(len(intentKeys))
+	plan.delta.residentByte = -int64(removed)
 	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)
 	if err != nil {
@@ -1629,8 +1399,8 @@ func (m *Machine) planStoredTransactionMutations(
 		if code == ResultInvalidDocument || code == ResultTargetBound {
 			// Invalid or relation-bounded mutation bytes are caller-data
 			// failures with no SQL class of their own, not corrupt transaction
-			// state; normalize them to the conflict vote before either fused or
-			// split prepare persists it. Data refusals (key present, NOT NULL,
+			// state; normalize them to the conflict vote before the prepare
+			// persists it. Data refusals (key present, NOT NULL,
 			// type, unique index) keep their own vote.
 			code = ResultIndexConflict
 		}
@@ -1664,37 +1434,6 @@ func (m *Machine) planStoredTransactionMutations(
 		}
 	}
 	return m.bundlePlan, m.bundleRelations, dataChain, affectedRows, ResultApplied, nil
-}
-
-func validateTransactionIntentImage(
-	snapshot pointSnapshot,
-	id distributedtxn.ID,
-	rows []TransactionRelationPayloadView,
-) error {
-	seen := make(map[[transactionIntentKeyBytes]byte]struct{})
-	for _, row := range rows {
-		mutations := row.Batch.Mutations()
-		for mutations.Next() {
-			mutation := mutations.Mutation()
-			key, err := TransactionIntentStorageKey(row.Relation, mutation.Key)
-			if err != nil {
-				return err
-			}
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			raw, found, err := snapshot.appendRaw(nil, key[:])
-			if err != nil || !found {
-				return errors.Join(err, ErrTransactionStateCorrupt)
-			}
-			intent, err := OpenTransactionIntentForKey(raw, row.Relation, mutation.Key)
-			if err != nil || intent.ID != id {
-				return errors.Join(err, ErrTransactionStateCorrupt)
-			}
-		}
-	}
-	return nil
 }
 
 func lookupTransactionIntentOwner(

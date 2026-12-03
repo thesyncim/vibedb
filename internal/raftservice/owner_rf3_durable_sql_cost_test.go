@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -33,19 +35,24 @@ import (
 //     fence's repeated read after the Renew.
 //
 // The first renewal also opens the request's pin session, which the terminal
-// then retires and releases. A write in this harness usually finishes within
+// entry reclaims. A write in this harness usually finishes within
 // the 2.5 s before its first renewal; the counts below exclude renewal round
 // trips, and the test checks each renewal's cost.
 const (
 	// durableSQLTwoGroupWriteProposals counts Propose round trips: ledger
 	// lifecycle CASes (the execution-pin acquisition and release among
-	// them), payload staging and cleanup, route-gate session and gate
-	// commands, and the six participant commands.
-	durableSQLTwoGroupWriteProposals = 68
+	// them), payload staging and cleanup, and the six participant commands.
+	// A wave takes no route-gate pin.
+	durableSQLTwoGroupWriteProposals = 32
 	// durableSQLTwoGroupWriteRoundTrips counts every answered round trip
-	// except probes: the proposals plus ledger, execution-pin and route-gate
-	// reads.
-	durableSQLTwoGroupWriteRoundTrips = 95
+	// except probes: the 32 proposals, 11 ledger reads and 10 execution-pin
+	// reads; a write reads no route gate.
+	durableSQLTwoGroupWriteRoundTrips = 53
+	// durableSQLSingleGroupWriteProposals and
+	// durableSQLSingleGroupWriteRoundTrips are the same counts for a write of
+	// one row into one group, a single-target direct apply.
+	durableSQLSingleGroupWriteProposals  = 22
+	durableSQLSingleGroupWriteRoundTrips = 39
 	// durableSQLPinRenewal{Min,Max}RoundTrips bound the cost of one lease renewal:
 	// the Renew proposal and at most two pin reads, by path.
 	durableSQLPinRenewalMinRoundTrips = 1
@@ -60,26 +67,50 @@ const (
 // durableSQLRenewalRoundTripsWithin reports whether total, the round trips of
 // a write that renewed its pin renewals times, is the fault-free count plus
 // the pin session its first renewal opens and each renewal's cost.
-func durableSQLRenewalRoundTripsWithin(total, renewals int) bool {
+func durableSQLRenewalRoundTripsWithin(total, base, renewals int) bool {
 	if renewals == 0 {
-		return total == durableSQLTwoGroupWriteRoundTrips
+		return total == base
 	}
-	base := durableSQLTwoGroupWriteRoundTrips + durableSQLPinSessionProposals
+	base += durableSQLPinSessionProposals
 	return total >= base+renewals*durableSQLPinRenewalMinRoundTrips &&
 		total <= base+renewals*durableSQLPinRenewalMaxRoundTrips
 }
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of
 // a fault-free coordinated autocommit write of two rows in two groups on real
-// RF3 owners, after a warm-up write has cached every leader. Probes are
-// reported, not compared: leader-hedge probes run beside a slow proposal and
-// their number depends on timing.
+// RF3 owners, after a warm-up write has cached every leader. The fault-free
+// write sends no probe.
 //
 // A write whose drive restarted from the request head (a proposal that
 // outlived its attempt, then transaction-recovery reads and a fresh
-// execution-pin Recover) is a recovery path, not the fault-free one; it is
-// reported and the write is repeated, at most twice.
+// execution-pin Recover), or that sent a leader-hedge probe beside a slow
+// proposal, took a timing path, not the fault-free one; it is reported and
+// the write is repeated, at most twice.
 func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
+	countDurableSQLWrites(t, "two-group", func(fixture intentConflictRF3, ctx context.Context, key requestledger.RequestKey, id string) error {
+		_, err := fixture.insertBoth(t, ctx, key, id+"-a", id+"-b")
+		return err
+	}, durableSQLTwoGroupWriteProposals, durableSQLTwoGroupWriteRoundTrips)
+}
+
+// TestDurableSQLRF3SingleGroupWriteRoundTrips counts the same fault-free
+// write of one row into one group: a single-target direct apply.
+func TestDurableSQLRF3SingleGroupWriteRoundTrips(t *testing.T) {
+	countDurableSQLWrites(t, "single-group", func(fixture intentConflictRF3, ctx context.Context, key requestledger.RequestKey, id string) error {
+		_, err := fixture.gateway.sql.Execute(fixture.callerContext(t, ctx, key), key, fixture.tenant, []gateway.Query{{
+			SQL: `INSERT INTO orders_a VALUES (?)`, Class: gateway.ClassInteractive,
+			Params: []shardservice.Param{shardservice.DocumentParam(`{"id":"` + id + `","group":0}`)},
+		}})
+		return err
+	}, durableSQLSingleGroupWriteProposals, durableSQLSingleGroupWriteRoundTrips)
+}
+
+func countDurableSQLWrites(
+	t *testing.T,
+	name string,
+	insert func(intentConflictRF3, context.Context, requestledger.RequestKey, string) error,
+	wantProposals, wantRoundTrips int,
+) {
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
 	fixture := newIntentConflictRF3(t, ctx)
@@ -93,7 +124,7 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 		fixture.gateway.client.countedRoundTrips()
 		fixture.gateway.client.countedPinOperations()
 		started := time.Now()
-		if _, err := fixture.insertBoth(t, ctx, key, id+"-a", id+"-b"); err != nil {
+		if err := insert(fixture, ctx, key, id); err != nil {
 			t.Fatalf("write %s: %v", id, err)
 		}
 		elapsed := time.Since(started)
@@ -119,11 +150,16 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 		}
 		t.Logf("round %d: %d round trips and %d probes:%s", round, total,
 			counted[shardservice.ReplicatedProbe], shape.String())
-		if counted[shardservice.ReplicatedTransactionRead] != 0 {
+		if counted[shardservice.ReplicatedTransactionRead] != 0 || counted[shardservice.ReplicatedProbe] != 0 {
+			// A re-drive from the request head, or a leader-hedge probe beside
+			// a proposal that outlived its hedge delay, is a timing path, not
+			// the fault-free one. The fault-free write sends no probe, so a
+			// probe in three writes fails the count.
 			if redrives++; redrives > 2 {
-				t.Fatalf("round %d re-drove from the request head; %d of %d writes did", round, redrives, round+1)
+				t.Fatalf("round %d re-drove from the request head or probed for a leader; %d of %d writes did",
+					round, redrives, round+1)
 			}
-			t.Logf("round %d re-drove from the request head; repeated", round)
+			t.Logf("round %d re-drove from the request head or probed for a leader; repeated", round)
 			round--
 			continue
 		}
@@ -135,13 +171,13 @@ func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 		if renewals != 0 {
 			session = durableSQLPinSessionProposals
 		}
-		if proposals := counted[shardservice.ReplicatedPropose] - renewals - session; proposals != durableSQLTwoGroupWriteProposals {
-			t.Errorf("round %d: a two-group write made %d proposals besides %d renewals, want %d",
-				round, proposals, renewals, durableSQLTwoGroupWriteProposals)
+		if proposals := counted[shardservice.ReplicatedPropose] - renewals - session; proposals != wantProposals {
+			t.Errorf("round %d: a %s write made %d proposals besides %d renewals, want %d",
+				round, name, proposals, renewals, wantProposals)
 		}
-		if !durableSQLRenewalRoundTripsWithin(total, renewals) {
-			t.Errorf("round %d: a two-group write with %d renewals made %d round trips, want %d plus the renewals' cost",
-				round, renewals, total, durableSQLTwoGroupWriteRoundTrips)
+		if !durableSQLRenewalRoundTripsWithin(total, wantRoundTrips, renewals) {
+			t.Errorf("round %d: a %s write with %d renewals made %d round trips, want %d plus the renewals' cost",
+				round, name, renewals, total, wantRoundTrips)
 		}
 	}
 }

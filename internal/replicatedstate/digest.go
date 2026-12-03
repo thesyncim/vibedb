@@ -383,7 +383,7 @@ func bundleApplyContractDigest(
 	_, _ = h.Write(manifest[:])
 	_, _ = h.Write(applySemanticsDigest[:])
 	_, _ = h.Write(bundleApplySemanticsDigest[:])
-	var grammar [4 + 44*4]byte
+	var grammar [4 + 42*4]byte
 	binary.LittleEndian.PutUint16(grammar[0:2], ResultFormatMutation)
 	binary.LittleEndian.PutUint16(grammar[2:4], ResultFormatRouteGate)
 	for index, code := range [...]uint32{
@@ -423,8 +423,6 @@ func bundleApplyContractDigest(
 		routegate.OutcomeBytes,
 		routegate.HeadBytes,
 		routegate.StoredPinBytes,
-		uint32(routegate.OperationAcquireShared),
-		uint32(routegate.OperationReleaseShared),
 		uint32(routegate.OperationBeginExclusive),
 		uint32(routegate.OperationReleaseExclusive),
 		uint32(routegate.OperationCompactReleased),

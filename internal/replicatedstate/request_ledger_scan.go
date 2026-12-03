@@ -33,7 +33,6 @@ type requestLedgerImageScanner struct {
 	continuation                                              requestledger.ContinuationRecord
 	terminal                                                  requestledger.TerminalRecord
 	payloadBuild                                              requestledger.PayloadBuildRecord
-	routePin                                                  requestledger.RoutePinRecord
 	prepared                                                  requestledger.PreparedTerminalRecord
 	schemaPin                                                 requestledger.SchemaPinReleaseRecord
 	headFound                                                 bool
@@ -42,9 +41,9 @@ type requestLedgerImageScanner struct {
 	continuationFound                                         bool
 	terminalFound                                             bool
 	payloadBuildFound                                         bool
-	routePinFound, preparedFound, schemaPinFound              bool
+	preparedFound, schemaPinFound                             bool
 	pendingBytes, continuationBytes                           int
-	routePinBytes, preparedBytes, schemaPinBytes              int
+	preparedBytes, schemaPinBytes                             int
 	payloadResident                                           uint64
 	pageCount, pageBytes, pageFirstOrdinal                    uint64
 	pageChain, pageRoot                                       requestledger.Digest
@@ -240,16 +239,6 @@ func (scan *requestLedgerImageScanner) observe(key, value []byte) error {
 			}
 			scan.payloadResident += rowBytes
 		}
-	case requestledger.StorageRoutePin:
-		if scan.routePinFound {
-			return ErrStateCorrupt
-		}
-		scan.routePin, err = requestledger.OpenRoutePin(value)
-		if err == nil && scan.routePin.KeyDigest != view.Key {
-			err = ErrStateCorrupt
-		}
-		scan.routePinBytes, scan.routePinFound = len(value), err == nil
-		scan.routePin.Command, scan.routePin.Completion = nil, nil
 	case requestledger.StoragePrepared:
 		if scan.preparedFound {
 			return ErrStateCorrupt
@@ -308,8 +297,6 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 				scan.terminal.ResultDigest != scan.ack.ResultDigest) ||
 			scan.payloadBuildFound && (scan.payloadBuild.KeyDigest != scan.ack.KeyDigest ||
 				scan.payloadBuild.RequestDigest != scan.ack.RequestDigest || scan.payloadBuild.PlanRoot != scan.ack.PlanRoot) ||
-			scan.routePinFound && (scan.routePin.KeyDigest != scan.ack.KeyDigest ||
-				scan.routePin.RequestDigest != scan.ack.RequestDigest || scan.routePin.PlanRoot != scan.ack.PlanRoot) ||
 			scan.preparedFound && (scan.prepared.KeyDigest != scan.ack.KeyDigest ||
 				scan.prepared.RequestDigest != scan.ack.RequestDigest || scan.prepared.PlanRoot != scan.ack.PlanRoot ||
 				scan.prepared.ResultDigest != scan.ack.ResultDigest) ||
@@ -362,7 +349,7 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 	}
 	if scan.head.Phase == requestledger.PhasePlanning &&
 		(scan.pendingFound || scan.continuationFound || scan.terminalFound || scan.payloadBuildFound ||
-			scan.routePinFound || scan.preparedFound || scan.schemaPinFound || scan.payloadChunkCount != 0) {
+			scan.preparedFound || scan.schemaPinFound || scan.payloadChunkCount != 0) {
 		return fmt.Errorf("%w: request ledger planning children", ErrStateCorrupt)
 	}
 	if scan.head.Phase == requestledger.PhasePlanning {
@@ -412,45 +399,6 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 	} else if scan.payloadChunkCount != 0 {
 		return fmt.Errorf("%w: request ledger orphan payload chunks", ErrStateCorrupt)
 	}
-	if scan.routePinFound {
-		pin := scan.routePin
-		if scan.head.Phase != requestledger.PhaseSealed || pin.KeyDigest != scan.head.KeyDigest ||
-			pin.RequestDigest != scan.head.RequestDigest || pin.PlanRoot != scan.head.PlanRoot {
-			return fmt.Errorf("%w: request ledger route pin", ErrStateCorrupt)
-		}
-		switch pin.Phase {
-		case requestledger.RoutePinAcquiring:
-			if scan.pendingFound || pin.WaveOrdinal != scan.head.NextStepOrdinal ||
-				pin.PriorContinuationDigest != scan.head.ContinuationDigest ||
-				scan.head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
-				return fmt.Errorf("%w: request ledger acquiring route pin", ErrStateCorrupt)
-			}
-		case requestledger.RoutePinAcquired:
-			beforeDispatch := pin.WaveOrdinal == scan.head.NextStepOrdinal &&
-				pin.PriorContinuationDigest == scan.head.ContinuationDigest &&
-				scan.head.OutstandingRoutePinDigest == (requestledger.Digest{})
-			afterDispatch := pin.WaveOrdinal != ^uint64(0) && pin.WaveOrdinal+1 == scan.head.NextStepOrdinal &&
-				scan.head.OutstandingRoutePinDigest == pin.AcquiredEvidenceDigest
-			if !beforeDispatch && !afterDispatch || scan.pendingFound && !beforeDispatch ||
-				scan.pendingFound && scan.pending.RoutePinDigest != pin.AcquiredEvidenceDigest {
-				return fmt.Errorf("%w: request ledger acquired route pin", ErrStateCorrupt)
-			}
-		case requestledger.RoutePinReleasing:
-			if scan.pendingFound || pin.WaveOrdinal == ^uint64(0) ||
-				pin.WaveOrdinal+1 != scan.head.NextStepOrdinal ||
-				scan.head.OutstandingRoutePinDigest != pin.AcquiredEvidenceDigest {
-				return fmt.Errorf("%w: request ledger releasing route pin", ErrStateCorrupt)
-			}
-		case requestledger.RoutePinReleased:
-			if scan.pendingFound || pin.WaveOrdinal == ^uint64(0) ||
-				pin.WaveOrdinal+1 != scan.head.NextStepOrdinal ||
-				scan.head.OutstandingRoutePinDigest != (requestledger.Digest{}) {
-				return fmt.Errorf("%w: request ledger released route pin", ErrStateCorrupt)
-			}
-		default:
-			return fmt.Errorf("%w: request ledger route pin phase", ErrStateCorrupt)
-		}
-	}
 	if scan.preparedFound != (scan.head.Phase == requestledger.PhasePrepared) ||
 		scan.preparedFound && (scan.prepared.KeyDigest != scan.head.KeyDigest ||
 			scan.prepared.RequestDigest != scan.head.RequestDigest || scan.prepared.PlanRoot != scan.head.PlanRoot ||
@@ -483,8 +431,8 @@ func (scan *requestLedgerImageScanner) finishRequest() error {
 	reserved, ok := requestLedgerReservedBytes(
 		scan.head, requestLedgerMaterialized{
 			pendingBytes: scan.pendingBytes, continuationBytes: scan.continuationBytes,
-			routePinBytes: scan.routePinBytes, preparedBytes: scan.preparedBytes,
-			schemaPinBytes: scan.schemaPinBytes, payloadResident: scan.payloadResident,
+			preparedBytes: scan.preparedBytes, schemaPinBytes: scan.schemaPinBytes,
+			payloadResident: scan.payloadResident,
 		},
 	)
 	if !ok || scan.reserved > math.MaxUint64-reserved {

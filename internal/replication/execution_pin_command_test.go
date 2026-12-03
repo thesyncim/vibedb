@@ -93,20 +93,22 @@ func TestExecutionPinCommandKindAuthorityAndNestedBytesAreFrozen(t *testing.T) {
 	if _, err := AppendCommand(nil, wrong); err == nil {
 		t.Fatal("ordinary mutation encoded a hidden execution-pin body")
 	}
-	// The retired class code 3 is refused on both sides of the codec: it
-	// cannot be encoded, and a correctly sealed envelope naming it does not
-	// decode, for an execution-pin command or any other kind.
-	wrong = command
-	wrong.AuthorityClass = commandAuthorityRetired3
-	if _, err := AppendCommand(nil, wrong); err == nil {
-		t.Fatal("retired authority class 3 encoded an execution-pin command")
-	}
-	for _, raw := range [][]byte{encoded, ordinaryBytes} {
-		retired := append([]byte(nil), raw...)
-		retired[11] = byte(commandAuthorityRetired3)
-		sealEnvelope(retired)
-		if _, err := OpenCommand(retired); err == nil {
-			t.Fatal("a sealed command naming retired authority class 3 decoded")
+	// The retired class codes 3, 4 and 7 are refused on both sides of the
+	// codec: they cannot be encoded, and a correctly sealed envelope naming
+	// one does not decode, for an execution-pin command or any other kind.
+	for _, class := range []CommandAuthorityClass{commandAuthorityRetired3, 4, 7} {
+		wrong = command
+		wrong.AuthorityClass = class
+		if _, err := AppendCommand(nil, wrong); err == nil {
+			t.Fatalf("retired authority class %d encoded an execution-pin command", class)
+		}
+		for _, raw := range [][]byte{encoded, ordinaryBytes} {
+			retired := append([]byte(nil), raw...)
+			retired[11] = byte(class)
+			sealEnvelope(retired)
+			if _, err := OpenCommand(retired); err == nil {
+				t.Fatalf("a sealed command naming retired authority class %d decoded", class)
+			}
 		}
 	}
 

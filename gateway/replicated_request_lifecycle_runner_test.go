@@ -16,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
@@ -35,12 +34,14 @@ func (events *lifecycleRunnerEvents) add(value string) {
 
 type lifecycleRunnerLedger struct {
 	head         requestledger.HeadRecord
-	route        requestledger.RoutePinRecord
 	pending      requestledger.PendingWaveRecord
 	continuation requestledger.ContinuationRecord
 	build        requestledger.PayloadBuildRecord
 	events       *lifecycleRunnerEvents
-	fault        requestledger.Operation
+	// fault loses the reply of that operation once after applying it; drop
+	// fails it once before it applies.
+	fault requestledger.Operation
+	drop  requestledger.Operation
 }
 
 func (ledger *lifecycleRunnerLedger) ApplyCAS(
@@ -49,76 +50,27 @@ func (ledger *lifecycleRunnerLedger) ApplyCAS(
 	_ requestledger.RequestKey,
 	cas DurableRequestLifecycleCAS,
 ) (DurableRequestLifecycleCASResult, error) {
-	ledger.events.add(fmt.Sprintf("cas:%d", cas.Operation))
-	nextRevision := ledger.head.Revision + 1
-	if cas.Operation == requestledger.OperationRecordRoutePinAcquiredPutPending ||
-		cas.Operation == requestledger.OperationAdvanceBeginRoutePinRelease {
-		nextRevision++
+	if ledger.drop == cas.Operation {
+		ledger.drop = requestledger.OperationInvalid
+		return DurableRequestLifecycleCASResult{}, errLifecycleRunnerFault
 	}
-	if cas.ExpectedRevision != ledger.head.Revision || cas.Revision != nextRevision {
+	ledger.events.add(fmt.Sprintf("cas:%d", cas.Operation))
+	if cas.ExpectedRevision != ledger.head.Revision || cas.Revision != ledger.head.Revision+1 {
 		return DurableRequestLifecycleCASResult{}, ErrDurableRequestConflict
 	}
 	var err error
 	switch cas.Operation {
-	case requestledger.OperationBeginRoutePinAcquire,
-		requestledger.OperationRecordRoutePinAcquired,
-		requestledger.OperationBeginRoutePinRelease:
-		prior := ledger.route
-		if cas.Operation == requestledger.OperationBeginRoutePinAcquire &&
-			prior.Phase == requestledger.RoutePinReleased {
-			// A new wave's acquire intent replaces the previous wave's
-			// released row, as the replicated ledger does.
-			prior = requestledger.RoutePinRecord{}
-		}
-		ledger.head, err = requestledger.AdvanceHeadRoutePin(
-			ledger.head, prior, cas.RoutePin, cas.Revision,
-		)
-		ledger.route = cas.RoutePin
-	case requestledger.OperationRecordRoutePinReleased:
-		ledger.head, err = requestledger.MarkRoutePinReleased(
-			ledger.head, cas.RoutePin, cas.Revision,
-		)
-		ledger.route = cas.RoutePin
 	case requestledger.OperationPutPending:
 		ledger.head, err = requestledger.InstallPendingWave(
-			ledger.head, cas.Pending, ledger.build, ledger.route,
+			ledger.head, cas.Pending, ledger.build,
 		)
 		ledger.pending = cas.Pending
-	case requestledger.OperationRecordRoutePinAcquiredPutPending:
-		var acquired requestledger.HeadRecord
-		acquired, err = requestledger.AdvanceHeadRoutePin(
-			ledger.head, ledger.route, cas.RoutePin, cas.ExpectedRevision+1,
-		)
-		if err == nil {
-			ledger.head, err = requestledger.InstallPendingWave(
-				acquired, cas.Pending, ledger.build, cas.RoutePin,
-			)
-		}
-		if err == nil {
-			ledger.route = cas.RoutePin
-			ledger.pending = cas.Pending
-		}
 	case requestledger.OperationAdvance:
 		ledger.continuation = cas.Continuation
 		ledger.head, err = requestledger.AdvancePendingWithBuild(
 			ledger.head, ledger.pending, cas.Continuation, ledger.build,
 		)
 		ledger.pending = requestledger.PendingWaveRecord{}
-	case requestledger.OperationAdvanceBeginRoutePinRelease:
-		var advanced requestledger.HeadRecord
-		advanced, err = requestledger.AdvancePendingWithBuild(
-			ledger.head, ledger.pending, cas.Continuation, ledger.build,
-		)
-		if err == nil {
-			ledger.head, err = requestledger.AdvanceHeadRoutePin(
-				advanced, ledger.route, cas.RoutePin, cas.Revision,
-			)
-		}
-		if err == nil {
-			ledger.continuation = cas.Continuation
-			ledger.route = cas.RoutePin
-			ledger.pending = requestledger.PendingWaveRecord{}
-		}
 	default:
 		err = ErrDurableRequestConflict
 	}
@@ -147,12 +99,6 @@ func (ledger *lifecycleRunnerLedger) ReadRow(
 	case replicatedstate.RequestLedgerReadHead:
 		return DurableRequestLifecycleRow{
 			Applied: ledger.head.Revision, Found: true, Kind: read.Kind, Head: ledger.head,
-		}, nil
-	case replicatedstate.RequestLedgerReadRoutePin:
-		return DurableRequestLifecycleRow{
-			Applied: ledger.head.Revision,
-			Found:   ledger.route.Phase != requestledger.RoutePinInvalid,
-			Kind:    read.Kind, RoutePin: ledger.route,
 		}, nil
 	case replicatedstate.RequestLedgerReadPending:
 		row := DurableRequestLifecycleRow{
@@ -183,7 +129,7 @@ func (ledger *lifecycleRunnerLedger) ReadWaveCut(
 	pending := ledger.pending
 	pending.Steps = append(steps[:0], pending.Steps...)
 	return durableRequestWaveReadCut{
-		Head: ledger.head, Route: ledger.route, Pending: pending, Applied: ledger.head.Revision,
+		Head: ledger.head, Pending: pending, Applied: ledger.head.Revision,
 	}, nil
 }
 
@@ -216,16 +162,11 @@ type lifecycleRunnerProposer struct {
 	t                   testing.TB
 	events              *lifecycleRunnerEvents
 	faultKind           int
-	faultGate           routegate.Operation
 	attempts            map[replication.CommandKind][][]byte
 	fenceCalls          int
 	fenceFaultAt        int
 	fenceAuthorities    []serviceauthz.Authority
 	proposalAuthorities []serviceauthz.Authority
-	// cleanups records every route-session cleanup in call order;
-	// cleanupFault fails the next one after recording it.
-	cleanups     []requestledger.RoutePinRecord
-	cleanupFault bool
 }
 
 func (proposer *lifecycleRunnerProposer) ValidateExecutionPinFence(
@@ -259,12 +200,7 @@ func (proposer *lifecycleRunnerProposer) Propose(
 	proposer.attempts[view.Kind()] = append(
 		proposer.attempts[view.Kind()], bytes.Clone(exact),
 	)
-	fault := proposer.faultKind == int(view.Kind())
-	if fault && proposer.faultGate != routegate.OperationInvalid {
-		gate, gateErr := view.OpenRouteGate()
-		fault = gateErr == nil && gate.Operation == proposer.faultGate
-	}
-	if fault {
+	if proposer.faultKind == int(view.Kind()) {
 		proposer.faultKind = -1
 		return ReplicatedResult{}, errLifecycleRunnerFault
 	}
@@ -286,23 +222,6 @@ func lifecycleRunnerCompletion(t testing.TB, command replication.CommandView) []
 	var result []byte
 	var err error
 	switch command.Kind() {
-	case replication.CommandRouteGate:
-		gate, err := command.OpenRouteGate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		status := routegate.Status{Revision: 1, Epoch: gate.Epoch, RetainedRecords: 1}
-		outcome := routegate.Outcome{Mutated: true, Status: status}
-		if gate.Operation == routegate.OperationAcquireShared {
-			outcome.Reason, outcome.Status.ActivePins = routegate.ReasonAcquired, 1
-		} else {
-			outcome.Reason, outcome.Status.ReleasedPins = routegate.ReasonReleased, 1
-		}
-		result, err = routegate.AppendOutcome(nil, outcome)
-		if err != nil {
-			t.Fatal(err)
-		}
-		code, format = replicatedstate.ResultRouteGate, replicatedstate.ResultFormatRouteGate
 	case replication.CommandMutationBatch:
 		result, err = replicatedstate.AppendMutationCompletionResult(
 			nil, replicatedstate.ResultApplied, 1,
@@ -439,38 +358,40 @@ func lifecycleRunnerFixture(t testing.TB) (
 			ID: [16]byte{7}, RetryHome: retry, CatalogGeneration: 7,
 			RecoveryDeadline: 1, CoordinatorOrdinal: 0,
 		},
-		Tenant: tenant, PinID: head.PinID, GateEpoch: 1, CommandEpoch: 1,
-		Binding: lifecycleDigest("logical-binding"), Step: step,
+		Tenant: tenant, PinID: head.PinID, CommandEpoch: 1, Step: step,
 		ExecutionPinRoute: physical.Route, ExecutionPinLease: lease,
 		Target: target, Command: command, Transition: 9, Cursor: cursor,
 	}, head, physical.Route
 }
 
+// TestDurableRequestLifecycleRunnerResumesEveryDurableBoundary loses the
+// reply at each durable boundary of a wave and proves a retry finishes it:
+// pending work and the continuation are each written once, the participant
+// command bytes never change, and a retry after the Advance answers from the
+// continuation without a new proposal.
 func TestDurableRequestLifecycleRunnerResumesEveryDurableBoundary(t *testing.T) {
 	wave, initial, route := lifecycleRunnerFixture(t)
 	faults := []struct {
 		name      string
+		drop      requestledger.Operation
 		operation requestledger.Operation
 		kind      int
-		gate      routegate.Operation
+		proposals int
 	}{
-		{"acquire_intent", requestledger.OperationBeginRoutePinAcquire, -1, 0},
-		{"acquire_proposal", requestledger.OperationInvalid, int(replication.CommandRouteGate), routegate.OperationAcquireShared},
-		{"acquire_proof_and_pending", requestledger.OperationRecordRoutePinAcquiredPutPending, -1, 0},
-		{"work_proposal", requestledger.OperationInvalid, int(replication.CommandMutationBatch), 0},
-		{"advance_and_release_intent", requestledger.OperationAdvanceBeginRoutePinRelease, -1, 0},
-		{"release_proposal", requestledger.OperationInvalid, int(replication.CommandRouteGate), routegate.OperationReleaseShared},
-		{"release_proof", requestledger.OperationRecordRoutePinReleased, -1, 0},
+		{"before_pending_work", requestledger.OperationPutPending, requestledger.OperationInvalid, -1, 1},
+		{"pending_work", requestledger.OperationInvalid, requestledger.OperationPutPending, -1, 1},
+		{"work_proposal", requestledger.OperationInvalid, requestledger.OperationInvalid, int(replication.CommandMutationBatch), 2},
+		{"continuation", requestledger.OperationInvalid, requestledger.OperationAdvance, -1, 1},
 	}
 	for _, testCase := range faults {
 		t.Run(testCase.name, func(t *testing.T) {
 			events := new(lifecycleRunnerEvents)
 			ledger := &lifecycleRunnerLedger{
-				head: initial, events: events, fault: testCase.operation,
+				head: initial, events: events, drop: testCase.drop, fault: testCase.operation,
 			}
 			resolver := &lifecycleRunnerResolver{route: route, events: events}
 			proposer := &lifecycleRunnerProposer{
-				t: t, events: events, faultKind: testCase.kind, faultGate: testCase.gate,
+				t: t, events: events, faultKind: testCase.kind,
 				attempts: make(map[replication.CommandKind][][]byte),
 			}
 			runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
@@ -487,126 +408,30 @@ func TestDurableRequestLifecycleRunnerResumesEveryDurableBoundary(t *testing.T) 
 					t.Fatalf("attempt %d: %v events=%v", attempt, err, events.values)
 				}
 			}
-			if err != nil || result.Revision != initial.Revision+6 ||
-				ledger.route.Phase != requestledger.RoutePinReleased ||
-				ledger.head.OutstandingRoutePinDigest != (requestledger.Digest{}) ||
-				ledger.pending.Revision != 0 {
-				t.Fatalf("result=%+v head=%+v route=%+v err=%v", result, ledger.head, ledger.route, err)
+			if err != nil || result.Revision != initial.Revision+2 ||
+				ledger.head.NextStepOrdinal != wave.Ordinal+1 || ledger.pending.Revision != 0 ||
+				ledger.continuation.SettledOrdinal != wave.Ordinal ||
+				!bytes.Equal(result.Observation, ledger.continuation.Observation) {
+				t.Fatalf("result=%+v head=%+v err=%v", result, ledger.head, err)
 			}
-			casCount, acquiredPendingCount, advanceReleaseCount := 0, 0, 0
-			legacyAcquireCount, legacyPendingCount, legacyAdvanceCount, legacyReleaseCount := 0, 0, 0, 0
+			applied := make(map[string]int)
 			for _, event := range events.values {
-				switch event {
-				case fmt.Sprintf("cas:%d", requestledger.OperationRecordRoutePinAcquiredPutPending):
-					acquiredPendingCount++
-				case fmt.Sprintf("cas:%d", requestledger.OperationAdvanceBeginRoutePinRelease):
-					advanceReleaseCount++
-				case fmt.Sprintf("cas:%d", requestledger.OperationRecordRoutePinAcquired):
-					legacyAcquireCount++
-				case fmt.Sprintf("cas:%d", requestledger.OperationPutPending):
-					legacyPendingCount++
-				case fmt.Sprintf("cas:%d", requestledger.OperationAdvance):
-					legacyAdvanceCount++
-				case fmt.Sprintf("cas:%d", requestledger.OperationBeginRoutePinRelease):
-					legacyReleaseCount++
-				}
-				if len(event) >= 4 && event[:4] == "cas:" {
-					casCount++
-				}
+				applied[event]++
 			}
-			if casCount != 4 || acquiredPendingCount != 1 || advanceReleaseCount != 1 ||
-				legacyAcquireCount != 0 || legacyPendingCount != 0 ||
-				legacyAdvanceCount != 0 || legacyReleaseCount != 0 {
-				t.Fatalf("ledger CAS events=%v; count=%d compounds=%d/%d legacy=%d/%d/%d/%d",
-					events.values, casCount, acquiredPendingCount, advanceReleaseCount,
-					legacyAcquireCount, legacyPendingCount, legacyAdvanceCount, legacyReleaseCount)
+			if applied[fmt.Sprintf("cas:%d", requestledger.OperationPutPending)] != 1 ||
+				applied[fmt.Sprintf("cas:%d", requestledger.OperationAdvance)] != 1 {
+				t.Fatalf("ledger CAS events=%v", events.values)
 			}
-			for kind, attempts := range proposer.attempts {
-				byCommand := make(map[[sha256.Size]byte][]byte)
-				for _, exact := range attempts {
-					digest := sha256.Sum256(exact)
-					if prior := byCommand[digest]; prior != nil && !bytes.Equal(prior, exact) {
-						t.Fatalf("kind %d digest collision changed retry bytes", kind)
-					}
-					byCommand[digest] = exact
-				}
-				if kind == replication.CommandRouteGate && len(byCommand) != 2 {
-					t.Fatalf("route-gate commands=%d, want acquire and release", len(byCommand))
-				}
+			work := proposer.attempts[replication.CommandMutationBatch]
+			if len(proposer.attempts) != 1 || len(work) != testCase.proposals {
+				t.Fatalf("proposals=%v, want %d participant commands", events.values, testCase.proposals)
 			}
-			if resolver.calls < 3 {
-				t.Fatalf("route resolutions=%d, want at least acquire/work/release", resolver.calls)
+			for _, exact := range work {
+				if !bytes.Equal(exact, wave.Command) {
+					t.Fatal("retry changed the participant command bytes")
+				}
 			}
 		})
-	}
-}
-
-func TestDurableRequestLifecycleRunnerResumesLegacyAcquiredWithoutPending(t *testing.T) {
-	wave, initial, route := lifecycleRunnerFixture(t)
-	events := new(lifecycleRunnerEvents)
-	ledger := &lifecycleRunnerLedger{head: initial, events: events}
-	resolver := &lifecycleRunnerResolver{route: route, events: events}
-	proposer := &lifecycleRunnerProposer{
-		t: t, events: events, faultKind: -1,
-		attempts: make(map[replication.CommandKind][][]byte),
-	}
-	runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	acquire, physical, err := runner.gateSessions.prepareAcquire(t.Context(), route, wave, initial)
-	if err != nil {
-		t.Fatal(err)
-	}
-	acquiring, err := requestledger.NewRoutePinAcquiring(
-		initial, wave.PinID, wave.Binding, physical, acquire,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	intentHead, err := requestledger.AdvanceHeadRoutePin(
-		initial, requestledger.RoutePinRecord{}, acquiring, initial.Revision+1,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	settled, err := proposer.Propose(t.Context(), route, acquire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	acquired, err := requestledger.RecordVerifiedRoutePinAcquired(
-		acquiring, acquiring.Revision+1, settled.Completion,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ledger.head, err = requestledger.AdvanceHeadRoutePin(
-		intentHead, acquiring, acquired, intentHead.Revision+1,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ledger.route = acquired
-	events.values = nil
-	clear(proposer.attempts)
-
-	result, err := runner.RunWave(t.Context(), wave)
-	if err != nil || result.Revision != initial.Revision+6 ||
-		ledger.route.Phase != requestledger.RoutePinReleased || ledger.pending.Revision != 0 {
-		t.Fatalf("legacy split recovery result=%+v head=%+v route=%+v err=%v",
-			result, ledger.head, ledger.route, err)
-	}
-	putPending, compound := 0, 0
-	for _, event := range events.values {
-		switch event {
-		case fmt.Sprintf("cas:%d", requestledger.OperationPutPending):
-			putPending++
-		case fmt.Sprintf("cas:%d", requestledger.OperationRecordRoutePinAcquiredPutPending):
-			compound++
-		}
-	}
-	if putPending != 1 || compound != 0 {
-		t.Fatalf("legacy recovery events=%v", events.values)
 	}
 }
 
@@ -632,7 +457,6 @@ func TestDurableRequestLifecycleRunnerScopesPinAuthority(t *testing.T) {
 			proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1,
 				attempts: make(map[replication.CommandKind][][]byte)}
 			runner.proposer, runner.pinFencer = proposer, proposer
-			runner.gateSessions = proposer
 			ctx := t.Context()
 			if caller.Valid() {
 				ctx, err = serviceauthz.WithAuthority(ctx, caller)
@@ -643,7 +467,7 @@ func TestDurableRequestLifecycleRunnerScopesPinAuthority(t *testing.T) {
 			if _, err := runner.RunWave(ctx, wave); err != nil {
 				t.Fatal(err)
 			}
-			if len(proposer.fenceAuthorities) != 1 || len(proposer.proposalAuthorities) != 3 {
+			if len(proposer.fenceAuthorities) != 1 || len(proposer.proposalAuthorities) != 1 {
 				t.Fatalf("fences=%d proposals=%d", len(proposer.fenceAuthorities), len(proposer.proposalAuthorities))
 			}
 			if proposer.fenceAuthorities[0] != service {
@@ -738,7 +562,7 @@ func TestDurableRequestLifecycleRunnerFencesBeforeStagingAndRefencesAfterError(t
 			if _, err := runner.RunStagedWave(t.Context(), wave); err != nil {
 				t.Fatal(err)
 			}
-			if stager.calls != proposer.fenceCalls || len(proposer.attempts[replication.CommandRouteGate]) != 2 || len(proposer.attempts[replication.CommandMutationBatch]) != 1 {
+			if stager.calls != proposer.fenceCalls || len(proposer.attempts) != 1 || len(proposer.attempts[replication.CommandMutationBatch]) != 1 {
 				t.Fatal("staged wave did not use exactly one fresh admission per invocation")
 			}
 		})
@@ -770,7 +594,7 @@ func TestDurableRequestLifecycleRunnerExpiredFenceDoesNotStage(t *testing.T) {
 func TestDurableRequestLifecycleRunnerDerivesCursorFromAuthenticatedSettlement(t *testing.T) {
 	wave, initial, route := lifecycleRunnerFixture(t)
 	wave.Transition, wave.Cursor = 0, nil
-	wave.Settle = func(observation []byte) (uint32, []byte, error) {
+	wave.Settle = func(_, observation []byte) (uint32, []byte, error) {
 		if len(observation) == 0 {
 			return 0, nil, ErrDurableRequestConflict
 		}
@@ -796,23 +620,38 @@ func TestDurableRequestLifecycleRunnerDerivesCursorFromAuthenticatedSettlement(t
 	}
 }
 
+// TestDurableRequestLifecycleRunnerRejectsCommandAfterRouteRefresh proves a
+// command built for a route the resolver no longer serves is never proposed
+// and never advances the wave. A staged wave refuses it before any ledger
+// write; a planned wave may hold its immutable pending work, never more.
 func TestDurableRequestLifecycleRunnerRejectsCommandAfterRouteRefresh(t *testing.T) {
-	wave, head, route := lifecycleRunnerFixture(t)
-	events := new(lifecycleRunnerEvents)
-	ledger := &lifecycleRunnerLedger{head: head, events: events}
-	route.Command.RouteGeneration++
-	resolver := &lifecycleRunnerResolver{route: route, events: events}
-	proposer := &lifecycleRunnerProposer{
-		t: t, events: events, attempts: make(map[replication.CommandKind][][]byte),
-	}
-	runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = runner.RunWave(t.Context(), wave)
-	requireDurableRequestStall(t, err, DurableRequestStallRouteMismatch)
-	if len(proposer.attempts) != 0 || ledger.head.Revision != head.Revision {
-		t.Fatal("mismatched live route crossed durable or proposal boundary")
+	for _, staged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staged_%t", staged), func(t *testing.T) {
+			wave, head, route := lifecycleRunnerFixture(t)
+			events := new(lifecycleRunnerEvents)
+			ledger := &lifecycleRunnerLedger{head: head, events: events}
+			route.Command.RouteGeneration++
+			resolver := &lifecycleRunnerResolver{route: route, events: events}
+			proposer := &lifecycleRunnerProposer{
+				t: t, events: events, attempts: make(map[replication.CommandKind][][]byte),
+			}
+			runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if staged {
+				runner.payloads = &lifecycleWaveStager{wave: wave, events: events, proposer: proposer}
+				wave.Step, wave.Build = requestledger.StepRef{}, requestledger.PayloadBuildRecord{}
+				_, err = runner.RunStagedWave(t.Context(), wave)
+			} else {
+				_, err = runner.RunWave(t.Context(), wave)
+			}
+			requireDurableRequestStall(t, err, DurableRequestStallRouteMismatch)
+			if len(proposer.attempts) != 0 || ledger.continuation.Revision != 0 ||
+				ledger.head.NextStepOrdinal != wave.Ordinal || staged && ledger.head.Revision != head.Revision {
+				t.Fatal("mismatched live route crossed durable or proposal boundary")
+			}
+		})
 	}
 }
 
@@ -822,7 +661,7 @@ func TestDurableRequestLifecycleRunnerUsesOneFencedWaveCutThroughRF3Adapter(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	waveRaw := make([]byte, 13, 13+len(headRaw))
+	waveRaw := make([]byte, 9, 9+len(headRaw))
 	binary.LittleEndian.PutUint32(waveRaw[1:5], uint32(len(headRaw)))
 	waveRaw = append(waveRaw, headRaw...)
 	minimums := make([]uint64, 0, 1)
@@ -862,10 +701,9 @@ func TestDurableRequestLifecycleRunnerUsesOneFencedWaveCutThroughRF3Adapter(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	opened, routePin, pending, _, err := runner.openWaveRows(t.Context(), wave, keyDigest)
-	if err != nil || opened.Revision != head.Revision ||
-		routePin.Phase != requestledger.RoutePinInvalid || pending.Revision != 0 {
-		t.Fatalf("rows=%+v/%+v/%+v err=%v", opened, routePin, pending, err)
+	opened, pending, _, err := runner.openWaveRows(t.Context(), wave, keyDigest)
+	if err != nil || opened.Revision != head.Revision || pending.Revision != 0 {
+		t.Fatalf("rows=%+v/%+v err=%v", opened, pending, err)
 	}
 	if len(minimums) != 1 || minimums[0] != 1 {
 		t.Fatalf("minimum-applied fences = %v, want one [1] cut", minimums)

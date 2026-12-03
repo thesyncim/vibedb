@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	headHeaderBytes             = 888
+	headHeaderBytes             = 856
 	pageHeaderBytes             = 208
 	PlanPageRecordOverheadBytes = pageHeaderBytes + checksumBytes
 	MaxHeadRecordBytes          = headHeaderBytes + MaxInlinePlanBytes + checksumBytes
@@ -75,7 +75,6 @@ type HeadRecord struct {
 	CleanupChunkCount                 uint64
 	CleanupPayloadBytes               uint64
 	CleanupTotalDataBytes             uint64
-	OutstandingRoutePinDigest         Digest
 	PreparedTerminalDigest            Digest
 	SchemaPinReleaseCertificateDigest Digest
 	ExpiredCleanupNextPage            uint64
@@ -345,12 +344,11 @@ func AppendHead(dst []byte, head HeadRecord) ([]byte, error) {
 	binary.LittleEndian.PutUint64(out[744:752], head.CleanupChunkCount)
 	binary.LittleEndian.PutUint64(out[752:760], head.CleanupPayloadBytes)
 	binary.LittleEndian.PutUint64(out[760:768], head.CleanupTotalDataBytes)
-	putDigest(out[768:800], head.OutstandingRoutePinDigest)
-	putDigest(out[800:832], head.PreparedTerminalDigest)
-	putDigest(out[832:864], head.SchemaPinReleaseCertificateDigest)
-	binary.LittleEndian.PutUint64(out[864:872], head.PlanBuildGeneration)
-	binary.LittleEndian.PutUint64(out[872:880], head.ExpiredCleanupNextPage)
-	binary.LittleEndian.PutUint64(out[880:888], head.PlanningLeaseSpan)
+	putDigest(out[768:800], head.PreparedTerminalDigest)
+	putDigest(out[800:832], head.SchemaPinReleaseCertificateDigest)
+	binary.LittleEndian.PutUint64(out[832:840], head.PlanBuildGeneration)
+	binary.LittleEndian.PutUint64(out[840:848], head.ExpiredCleanupNextPage)
+	binary.LittleEndian.PutUint64(out[848:856], head.PlanningLeaseSpan)
 	dst = append(dst, head.InlinePlan...)
 	dst = appendChecksum(dst, start)
 	return dst, nil
@@ -413,12 +411,11 @@ func OpenHead(raw []byte) (HeadRecord, error) {
 		CleanupChunkCount:                 binary.LittleEndian.Uint64(raw[744:752]),
 		CleanupPayloadBytes:               binary.LittleEndian.Uint64(raw[752:760]),
 		CleanupTotalDataBytes:             binary.LittleEndian.Uint64(raw[760:768]),
-		OutstandingRoutePinDigest:         readDigest(raw[768:800]),
-		PreparedTerminalDigest:            readDigest(raw[800:832]),
-		SchemaPinReleaseCertificateDigest: readDigest(raw[832:864]),
-		PlanBuildGeneration:               binary.LittleEndian.Uint64(raw[864:872]),
-		ExpiredCleanupNextPage:            binary.LittleEndian.Uint64(raw[872:880]),
-		PlanningLeaseSpan:                 binary.LittleEndian.Uint64(raw[880:888]),
+		PreparedTerminalDigest:            readDigest(raw[768:800]),
+		SchemaPinReleaseCertificateDigest: readDigest(raw[800:832]),
+		PlanBuildGeneration:               binary.LittleEndian.Uint64(raw[832:840]),
+		ExpiredCleanupNextPage:            binary.LittleEndian.Uint64(raw[840:848]),
+		PlanningLeaseSpan:                 binary.LittleEndian.Uint64(raw[848:856]),
 	}
 	copy(head.Key.Principal[:], raw[128:144])
 	copy(head.Key.Request[:], raw[144:160])
@@ -477,10 +474,6 @@ func validateHead(head HeadRecord) error {
 		}
 	} else if head.CleanupNextChunk != 0 || head.CleanupChunkCount != 0 ||
 		head.CleanupPayloadBytes != 0 || head.CleanupTotalDataBytes != 0 {
-		return ErrCorrupt
-	}
-	if (head.Phase == PhasePrepared || head.Phase == PhaseTerminal) &&
-		nonzeroDigest(head.OutstandingRoutePinDigest) {
 		return ErrCorrupt
 	}
 	inline := uint64(len(head.InlinePlan))

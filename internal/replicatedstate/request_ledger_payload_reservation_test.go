@@ -99,35 +99,13 @@ func TestRequestLedgerDynamicReservationSurvivesAdvanceAndCleanup(t *testing.T) 
 	}
 	setBuild()
 	check("sealed")
-	acquiring, err := requestledger.NewRoutePinAcquiring(head, head.PinID, requestLedgerStateTestDigest("binding"), requestLedgerStateTestDigest("physical"), []byte("acquire"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, requestledger.RoutePinRecord{}, acquiring, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	route, err := requestledger.RecordVerifiedRoutePinAcquired(acquiring, acquiring.Revision+1, []byte("acquired"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, acquiring, route, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	setRoute := func() {
-		raw, err := requestledger.AppendRoutePin(nil, route)
-		put(requestledger.AppendRoutePinKey(nil, home, head.KeyDigest), raw, err)
-	}
-	setRoute()
-	check("acquired")
 	step := requestledger.StepRef{TargetSource: requestledger.PayloadSourceDynamic, CommandSource: requestledger.PayloadSourceDynamic,
 		TargetLength: 1, CommandOffset: 1, CommandLength: 1, TargetDigest: requestLedgerStateTestDigest("target"), CommandDigest: requestLedgerStateTestDigest("command")}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(head, build, head.Revision+1, route, []requestledger.StepRef{step})
+	pending, err := requestledger.NewPendingWave(head, build, head.Revision+1, []requestledger.StepRef{step})
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err = requestledger.InstallPendingWave(head, pending, build, route)
+	head, err = requestledger.InstallPendingWave(head, pending, build)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +113,7 @@ func TestRequestLedgerDynamicReservationSurvivesAdvanceAndCleanup(t *testing.T) 
 	raw, err := requestledger.AppendPendingWave(nil, pending)
 	put(pendingKey, raw, err)
 	check("pending")
-	continuation, err := requestledger.NewContinuation(head, pending, route, head.Revision+1, head.TerminalTransitionTag, []byte("terminal"), []byte("observation"))
+	continuation, err := requestledger.NewContinuation(head, pending, head.Revision+1, head.TerminalTransitionTag, []byte("terminal"), []byte("observation"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,8 +132,8 @@ func TestRequestLedgerDynamicReservationSurvivesAdvanceAndCleanup(t *testing.T) 
 		t.Fatal(err)
 	}
 	rows := requestLedgerRows{home: home, head: head, headFound: true, headRaw: image[string(requestledger.AppendHeadKey(nil, home, head.KeyDigest))],
-		pending: pending, pendingFound: true, pendingRaw: image[string(pendingKey)], routePin: route, routePinFound: true,
-		routePinRaw: image[string(requestledger.AppendRoutePinKey(nil, home, head.KeyDigest))], payloadBuild: build, payloadBuildFound: true, payloadBuildRaw: image[string(buildKey)]}
+		pending: pending, pendingFound: true, pendingRaw: image[string(pendingKey)],
+		payloadBuild: build, payloadBuildFound: true, payloadBuildRaw: image[string(buildKey)]}
 	transition, err := planRequestLedgerAdvance(requestLedgerCommandPlan{}, command, rows)
 	if err != nil || transition.completion.ResultCode != ResultApplied {
 		t.Fatalf("actual dynamic advance planner: code=%d err=%v", transition.completion.ResultCode, err)
@@ -170,27 +148,6 @@ func TestRequestLedgerDynamicReservationSurvivesAdvanceAndCleanup(t *testing.T) 
 	delete(image, string(pendingKey))
 	image[string(requestledger.AppendContinuationKey(nil, home, head.KeyDigest))] = continuationRaw
 	check("advanced")
-	prior := route
-	route, err = requestledger.BeginRoutePinRelease(route, route.Revision+1, []byte("release"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, prior, route, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	setRoute()
-	check("releasing")
-	route, err = requestledger.RecordVerifiedRoutePinReleased(route, route.Revision+1, []byte("released"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.MarkRoutePinReleased(head, route, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	setRoute()
-	check("released")
 	for head.CleanupBuildDigest != (requestledger.Digest{}) {
 		maxRows := uint16(1)
 		if head.CleanupNextChunk == 1 {

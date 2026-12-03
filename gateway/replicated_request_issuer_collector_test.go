@@ -143,51 +143,28 @@ func issuerCollectorGCComplete(
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin, err := requestledger.NewRoutePinAcquiring(
-		head, requestledger.PinID{2}, lifecycleDigest("issuer-route-binding"),
-		lifecycleDigest("issuer-physical-route"), []byte("acquire"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, err = requestledger.RecordVerifiedRoutePinAcquired(pin, pin.Revision+1, []byte("acquired"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	step := requestledger.StepRef{
 		TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
 		TargetOffset: 0, TargetLength: 8, CommandOffset: 8, CommandLength: 16,
 		TargetDigest: lifecycleDigest("issuer-target"), CommandDigest: lifecycleDigest("issuer-command"),
 	}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(
-		head, requestledger.PayloadBuildRecord{}, head.Revision+1, pin, []requestledger.StepRef{step},
+	pending, err := requestledger.NewPendingWave(
+		head, requestledger.PayloadBuildRecord{}, head.Revision+1, []requestledger.StepRef{step},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}, pin)
+	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	continuation, err := requestledger.NewContinuation(
-		head, pending, pin, head.Revision+1, 9, cursor, []byte("settled"),
+		head, pending, head.Revision+1, 9, cursor, []byte("settled"),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	head, err = requestledger.AdvancePending(head, pending, continuation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, err = requestledger.BeginRoutePinRelease(pin, pin.Revision+1, []byte("release"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, err = requestledger.RecordVerifiedRoutePinReleased(pin, pin.Revision+1, []byte("released"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.MarkRoutePinReleased(head, pin, head.Revision+1)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -79,11 +79,9 @@ func TestConflictMutationAppliesAtSnapshotAndRetainsResult(t *testing.T) {
 	value, _ := replication.AppendConflictValue(nil, []byte(`{"n":5}`), []byte(`{"n":7}`))
 	id := transactionCodecID(0xd3)
 	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{Kind: replication.MutationPutConflict, Key: key, Value: value}}}}
-	applyTransactionCommand(t, fixture.machine, index, transactionTargetStageCommand(t, fixture, id, batches))
+	applyTransactionCommand(t, fixture.machine, index, transactionTargetStagePrepareCommand(t, fixture, id, batches))
 	index++
-	applyTransactionCommand(t, fixture.machine, index, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedPrepareTarget, 1))
-	index++
-	result := applyTransactionCommand(t, fixture.machine, index, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedApplyTarget, 2))
+	result := applyTransactionCommand(t, fixture.machine, index, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2))
 	if !result.AffectedRowsValid || result.AffectedRows != 1 {
 		t.Fatalf("participant result=%+v", result)
 	}
@@ -118,23 +116,21 @@ func TestConflictConditionNoopRetainsParticipantResultAndCurrentOwnershipFence(t
 		t.Fatalf("seed code=%d", code)
 	}
 	id := transactionCodecID(0xd5)
-	applyTransactionCommand(t, fixture.machine, 4, transactionTargetStageCommand(t, fixture, id, []replication.RelationMutationBatch{batch}))
-	applyTransactionCommand(t, fixture.machine, 5, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedPrepareTarget, 1))
-	apply := transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedApplyTarget, 2)
-	result := applyTransactionCommand(t, fixture.machine, 6, apply)
+	applyTransactionCommand(t, fixture.machine, 4, transactionTargetStagePrepareCommand(t, fixture, id, []replication.RelationMutationBatch{batch}))
+	apply := transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2)
+	result := applyTransactionCommand(t, fixture.machine, 5, apply)
 	if !result.AffectedRowsValid || result.AffectedRows != 0 {
 		t.Fatalf("participant no-op=%+v", result)
 	}
 	calls := validator.calls
-	retry := applyTransactionCommand(t, fixture.machine, 7, apply)
+	retry := applyTransactionCommand(t, fixture.machine, 6, apply)
 	if !retry.AffectedRowsValid || retry.AffectedRows != 0 || validator.calls != calls {
 		t.Fatalf("participant retry=%+v calls=%d/%d", retry, validator.calls, calls)
 	}
-	applyTransactionCommand(t, fixture.machine, 8, transactionTargetTransitionCommand(t, fixture, id, distributedtxn.ReplicatedReleaseTarget, 3))
 	fixture.machine.state.Binding.OwnedRange = distribution.KeyRange{End: distribution.KeyspaceEnd{Point: distribution.KeyspacePoint{0x80}}}
 	fixture.machine.binding.OwnedRange = fixture.machine.state.Binding.OwnedRange
 	outside := fixture.command(t, 2, batch)
-	if _, err := fixture.machine.ApplyNormal(normalMeta(9), outside); err != nil {
+	if _, err := fixture.machine.ApplyNormal(normalMeta(7), outside); err != nil {
 		t.Fatal(err)
 	}
 	if code := bundleCompletionResult(t, fixture.machine, outside); code != ResultWrongShard {

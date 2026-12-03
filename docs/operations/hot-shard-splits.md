@@ -66,9 +66,9 @@ measure and supply real capacity numbers for realistic workloads.
   over every ledger range
   (`vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`), which
   drives an abandoned request's transaction to its terminal and clears the
-  barrier. A request that names a target a completed split superseded stays
-  stuck and keeps its intents (`vibedb_txn_recovery_stuck`), and the split
-  waits before its seal until it settles
+  barrier. A request recovery classifies as stuck keeps its intents
+  (`vibedb_txn_recovery_stuck`), and the split waits before its seal until
+  it settles
   ([transaction barriers](../design/topology-changes.md#transaction-barriers)).
 - **Success check:** `split_completed` advances while existing keys remain
   readable.

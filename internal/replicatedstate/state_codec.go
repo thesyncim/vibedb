@@ -749,8 +749,11 @@ func validStateTransactionCounters(state State) bool {
 	if !stateHasTransactions(state) {
 		return true
 	}
-	if state.TransactionControlCount == 0 || state.TransactionControlCount > state.Applied-1 ||
-		state.TransactionControlCount > MaxRetainedTransactions ||
+	// One entry creates at most two controls (a fused coordinator begin
+	// creates the coordinator and its local participant), so a group that
+	// applied n entries after bootstrap holds at most 2n.
+	if state.TransactionControlCount == 0 || state.TransactionControlCount > MaxRetainedTransactions ||
+		(state.TransactionControlCount+1)/2 > state.Applied-1 ||
 		state.ActiveTransactionCount > state.TransactionControlCount ||
 		state.TransactionResidentBytes == 0 ||
 		state.TransactionPayloadRows > state.TransactionResidentBytes ||

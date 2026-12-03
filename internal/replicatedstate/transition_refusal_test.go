@@ -121,7 +121,7 @@ func testOwnershipTransitionRefusedByActiveTransaction(t *testing.T, capturing b
 		t.Fatal(err)
 	}
 	stage := transactionCommandAt(t, before, 3, distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStageTarget,
+		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStagePrepareTarget,
 		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
 		Target: distributedtxn.TransactionTargetStage{
 			CoordinatorGroup:            distributedtxn.ID(before.GroupID),
@@ -158,15 +158,14 @@ func testOwnershipTransitionRefusedByActiveTransaction(t *testing.T, capturing b
 	if err := machine.AdmitCommand(transition); !errors.Is(err, ErrOwnershipTransition) {
 		t.Fatalf("admission while the transaction is active = %v", err)
 	}
-	applyTransactionCommand(t, machine, 6, targetStep(distributedtxn.ReplicatedAbortTarget, 1))
-	applyTransactionCommand(t, machine, 7, targetStep(distributedtxn.ReplicatedReleaseTarget, 2))
+	applyTransactionCommand(t, machine, 6, targetStep(distributedtxn.ReplicatedAbortReleaseTarget, 2))
 	if machine.state.ActiveTransactionCount != 0 {
 		t.Fatalf("active transactions after release = %d", machine.state.ActiveTransactionCount)
 	}
 	if err := machine.AdmitCommand(transition); err != nil {
 		t.Fatalf("admit transition after drain: %v", err)
 	}
-	if _, err := machine.ApplyNormal(normalMeta(8), transition); err != nil {
+	if _, err := machine.ApplyNormal(normalMeta(7), transition); err != nil {
 		t.Fatalf("apply transition after drain: %v", err)
 	}
 	if machine.state.LastKind != RecordOwnership ||

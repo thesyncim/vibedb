@@ -26,6 +26,7 @@ import (
 type transactionRF3Cluster struct {
 	group      raftmember.GroupKey
 	bases      [3]sqldriver.ReplicatedShardStoreIdentity
+	fences     [3]CommandFence
 	reads      [3]*sqldriver.ReplicatedApply
 	owners     [3]*Owner
 	peers      [3]*AuthenticatedPeerRuntime
@@ -47,6 +48,9 @@ func newTransactionRF3Cluster(t testing.TB) *transactionRF3Cluster {
 			newRF3RuntimeWithGlobalIndex(t, uint64(index+1), true)
 	}
 	cluster.group = runtimes[0].Identity().Group
+	for index := range voters {
+		cluster.fences[index] = rf3CommandFence(runtimes[index].Identity(), cluster.bases[index])
+	}
 
 	var members [voters]rafttransport.Member
 	var nodes [voters]rafttransport.NodeID
@@ -128,7 +132,7 @@ func newTransactionRF3Cluster(t testing.TB) *transactionRF3Cluster {
 			Owner: Options{
 				Registry: serving, Host: host,
 				Members:       []raftmember.RuntimeIdentity{runtimes[index].Identity()},
-				CommandFences: []CommandFence{rf3CommandFence(runtimes[index].Identity(), cluster.bases[index])},
+				CommandFences: []CommandFence{cluster.fences[index]},
 				ReadSources:   []ReadSource{cluster.reads[index]},
 				TransactionRecoverySources: []TransactionRecoverySource{
 					cluster.reads[index],
@@ -259,21 +263,44 @@ func rf3TransactionCommand(
 	return appendRF3Command(t, command)
 }
 
+// rf3TransactionCoordinatorRecord is an inline coordinator whose sole target
+// is base's own group, bound to the route authority fence admits.
 func rf3TransactionCoordinatorRecord(
 	t testing.TB,
 	base sqldriver.ReplicatedShardStoreIdentity,
+	fence CommandFence,
 	id distributedtxn.ID,
 	digest distributedtxn.Digest,
 ) []byte {
 	t.Helper()
+	binding := base.Binding
+	authority := replication.RouteAuthorityDigest(replication.RouteAuthority{
+		ClusterID:              replication.ID128(binding.ClusterID),
+		ClusterIncarnation:     replication.ID128(binding.ClusterIncarnation),
+		TopologyRecoveryEpoch:  binding.TopologyRecoveryEpoch,
+		ShardIncarnation:       replication.ID128(binding.ShardIncarnation),
+		GroupID:                replication.ID128(binding.GroupID),
+		AllocationGeneration:   binding.AllocationGeneration,
+		ReplicaSetVersion:      fence.ReplicaSetVersion,
+		ActivePolicyGeneration: fence.ActivePolicyGeneration,
+		ProtectionEpoch:        fence.ProtectionEpoch,
+		OwnershipEpoch:         fence.OwnershipEpoch,
+		SchemaGeneration:       fence.SchemaGeneration,
+		RelationManifestDigest: replication.Digest(fence.RelationManifestDigest),
+		RoutingVersion:         fence.RoutingVersion,
+		RouteGeneration:        fence.RouteGeneration,
+	})
+	var witness distributedtxn.AuthorityWitness
+	copy(witness[:], authority[:len(witness)])
 	record, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
 		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
 		CatalogGeneration: 1, RecoveryDeadline: int64(distributedtxn.MaxRecoveryPulses),
 		Targets: []distributedtxn.TransactionTargetRef{{
-			Distribution: []byte(base.Binding.Distribution), Shard: []byte(base.Binding.Shard),
-			RoutingVersion:       base.Binding.Authority.RoutingVersion,
-			AllocationGeneration: base.Binding.AllocationGeneration,
-			OwnershipEpoch:       base.Binding.Authority.OwnershipEpoch,
+			Distribution: []byte(binding.Distribution), Shard: []byte(binding.Shard),
+			RoutingVersion:       binding.Authority.RoutingVersion,
+			AllocationGeneration: binding.AllocationGeneration,
+			OwnershipEpoch:       binding.Authority.OwnershipEpoch,
+			AuthorityWitness:     witness,
 			MutationDigest:       digest, State: distributedtxn.TargetStaged,
 		}},
 	})
@@ -281,6 +308,45 @@ func rf3TransactionCoordinatorRecord(
 		t.Fatal(err)
 	}
 	return record
+}
+
+// rf3TransactionBegin creates the coordinator and stages and prepares its
+// own-group target in one proposal.
+func rf3TransactionBegin(
+	t testing.TB,
+	base sqldriver.ReplicatedShardStoreIdentity,
+	fence CommandFence,
+	id distributedtxn.ID,
+	batches []replication.RelationMutationBatch,
+) []byte {
+	t.Helper()
+	digest, err := replication.TransactionMutationDigest(batches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rf3TransactionCommand(t, base, rf3TransactionBeginControl(t, base, fence, id, digest), batches)
+}
+
+func rf3TransactionBeginControl(
+	t testing.TB,
+	base sqldriver.ReplicatedShardStoreIdentity,
+	fence CommandFence,
+	id distributedtxn.ID,
+	digest distributedtxn.Digest,
+) distributedtxn.ReplicatedCommand {
+	t.Helper()
+	return distributedtxn.ReplicatedCommand{
+		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedBeginPrepareCoordinator,
+		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator,
+		Payload: rf3TransactionCoordinatorRecord(t, base, fence, id, digest),
+		Target: distributedtxn.TransactionTargetStage{
+			CoordinatorGroup:            distributedtxn.ID(base.Binding.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(base.Binding.ShardIncarnation),
+			CoordinatorAllocation:       base.Binding.AllocationGeneration,
+			BucketBits:                  8, IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 256}},
+			MutationDigest: digest,
+		},
+	}
 }
 
 func rf3TransactionGlobalKey(t testing.TB, relation sqldriver.ReplicatedShardRelationIdentity) []byte {
@@ -332,7 +398,12 @@ func TestRF3TransactionCommandFixturesPreflight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := rf3TransactionCoordinatorRecord(t, base, id, digest)
+	fence := CommandFence{
+		ReplicaSetVersion: 1, ActivePolicyGeneration: 5, ProtectionEpoch: 7,
+		OwnershipEpoch: 11, SchemaGeneration: 13, RelationManifestDigest: [32]byte{1},
+		RoutingVersion: 17, RouteGeneration: 19,
+	}
+	record := rf3TransactionCoordinatorRecord(t, base, fence, id, digest)
 	coordinator, err := distributedtxn.OpenCoordinator(record)
 	if err != nil || coordinator.RecoveryDeadline != int64(distributedtxn.MaxRecoveryPulses) {
 		t.Fatalf("logical recovery budget: %+v, %v", coordinator, err)
@@ -343,29 +414,16 @@ func TestRF3TransactionCommandFixturesPreflight(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, control := range []distributedtxn.ReplicatedCommand{
-		{Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedStageCoordinator,
-			ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: record},
-		{Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStageTarget,
-			ID: id, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
-			Target: distributedtxn.TransactionTargetStage{
-				CoordinatorGroup:            distributedtxn.ID(base.Binding.GroupID),
-				CoordinatorShardIncarnation: distributedtxn.ID(base.Binding.ShardIncarnation),
-				CoordinatorAllocation:       base.Binding.AllocationGeneration, BucketBits: 8,
-				IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 256}}, MutationDigest: digest,
-			}},
-		{Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedPrepareTarget,
-			ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone},
+		rf3TransactionBeginControl(t, base, fence, id, digest),
 		{Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedCommitCoordinator,
 			ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone},
-		{Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedApplyTarget,
+		{Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedApplyReleaseTarget,
 			ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone},
-		{Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedReleaseTarget,
-			ID: id, ExpectedRevision: 3, PayloadKind: distributedtxn.ReplicatedPayloadNone},
 		{Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedRetireCoordinator,
 			ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadRetirement, Payload: retirement},
 	} {
 		var mutations []replication.RelationMutationBatch
-		if control.Operation == distributedtxn.ReplicatedStageTarget {
+		if control.Operation == distributedtxn.ReplicatedBeginPrepareCoordinator {
 			mutations = batches
 		}
 		outer, err := replication.OpenCommand(rf3TransactionCommand(t, base, control, mutations))
@@ -507,29 +565,9 @@ func TestRF3TransactionSurvivesLeaderLossAndPublishesRelationBundleAtomically(t 
 			Kind: replication.MutationPutAbsentOrEqual, Key: globalKey, Value: globalValue,
 		}}},
 	}
-	mutationDigest, err := replication.TransactionMutationDigest(batches)
-	if err != nil {
-		t.Fatal(err)
-	}
 	id := distributedtxn.ID{0x74, 0x78, 0x6e, 0x2d, 0x72, 0x66, 0x33, 1}
-	coordinatorRecord := rf3TransactionCoordinatorRecord(t, cluster.bases[leader], id, mutationDigest)
-	stageCoordinator := rf3TransactionCommand(t, cluster.bases[leader], distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedStageCoordinator,
-		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: coordinatorRecord,
-	}, nil)
-	_, _, _ = submitRF3Transaction(t, ctx, cluster.owners[leader], cluster.group, stageCoordinator)
-	stageTarget := rf3TransactionCommand(t, cluster.bases[leader], distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStageTarget,
-		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
-		Target: distributedtxn.TransactionTargetStage{
-			CoordinatorGroup:            distributedtxn.ID(cluster.bases[leader].Binding.GroupID),
-			CoordinatorShardIncarnation: distributedtxn.ID(cluster.bases[leader].Binding.ShardIncarnation),
-			CoordinatorAllocation:       cluster.bases[leader].Binding.AllocationGeneration,
-			BucketBits:                  8, IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 256}},
-			MutationDigest: mutationDigest,
-		},
-	}, batches)
-	staged, _, _ := submitRF3Transaction(t, ctx, cluster.owners[leader], cluster.group, stageTarget)
+	begin := rf3TransactionBegin(t, cluster.bases[leader], cluster.fences[leader], id, batches)
+	staged, _, _ := submitRF3Transaction(t, ctx, cluster.owners[leader], cluster.group, begin)
 	waitRF3Applied(t, ctx, cluster.owners[:], nil, cluster.group, staged.Outcome.AppliedIndex)
 
 	follower := (leader + 1) % len(cluster.owners)
@@ -538,7 +576,7 @@ func TestRF3TransactionSurvivesLeaderLossAndPublishesRelationBundleAtomically(t 
 		PointReadRequest{Relation: 1, Key: baseKey, MinimumApplied: staged.Outcome.AppliedIndex,
 			MaxValueBytes: replication.MaxMutationValueBytes},
 	); !errors.Is(readErr, replicatedstate.ErrTransactionIntentActive) || lease != nil {
-		t.Fatalf("staged point read lease=%T err=%v", lease, readErr)
+		t.Fatalf("prepared point read lease=%T err=%v", lease, readErr)
 	}
 	blockedPut := rf3Command(cluster.bases[leader], replication.CommandMutationBatch,
 		openCompletion.ClientEpoch, 2, []replication.Mutation{{
@@ -556,11 +594,6 @@ func TestRF3TransactionSurvivesLeaderLossAndPublishesRelationBundleAtomically(t 
 		t.Fatalf("blocked write completion=%+v err=%v", blockedCompletion, err)
 	}
 
-	prepare := rf3TransactionCommand(t, cluster.bases[leader], distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedPrepareTarget,
-		ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-	}, nil)
-	_, _, _ = submitRF3Transaction(t, ctx, cluster.owners[leader], cluster.group, prepare)
 	commit := rf3TransactionCommand(t, cluster.bases[leader], distributedtxn.ReplicatedCommand{
 		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedCommitCoordinator,
 		ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
@@ -589,7 +622,7 @@ func TestRF3TransactionSurvivesLeaderLossAndPublishesRelationBundleAtomically(t 
 	}
 
 	apply := rf3TransactionCommand(t, cluster.bases[newLeader], distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedApplyTarget,
+		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedApplyReleaseTarget,
 		ID: id, ExpectedRevision: 2, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
 	_, applied, _, appliedResult := submitRF3TransactionAtCurrentLeader(
@@ -604,26 +637,6 @@ func TestRF3TransactionSurvivesLeaderLossAndPublishesRelationBundleAtomically(t 
 	if !bytes.Equal(appliedRetry.Completion, applied.Completion) || retryResult != appliedResult {
 		t.Fatalf("apply retry changed result: first=%+v retry=%+v", appliedResult, retryResult)
 	}
-	waitRF3Applied(t, ctx, cluster.owners[:], removed, cluster.group, applied.Outcome.AppliedIndex)
-
-	newLeader = waitRF3Leader(t, ctx, cluster.owners[:], removed, cluster.group)
-	follower = selectRF3Follower(t, newLeader, removed, len(cluster.owners))
-	if _, lease, _, readErr := readRF3PointAtFreshFence(
-		t, ctx, cluster.owners[follower], cluster.reads[follower], cluster.group,
-		PointReadRequest{Relation: 2, Key: globalKey, MinimumApplied: applied.Outcome.AppliedIndex,
-			MaxValueBytes: replication.MaxMutationValueBytes},
-	); !errors.Is(readErr, replicatedstate.ErrTransactionIntentActive) || lease != nil {
-		t.Fatalf("applied-before-release index read lease=%T err=%v", lease, readErr)
-	}
-
-	release := rf3TransactionCommand(t, cluster.bases[newLeader], distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedReleaseTarget,
-		ID: id, ExpectedRevision: 3, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-	}, nil)
-	var released Result
-	newLeader, released, _, _ = submitRF3TransactionAtCurrentLeader(
-		t, ctx, cluster, removed, cluster.group, release,
-	)
 	retirement, err := distributedtxn.AppendReplicatedRetirementSummary(
 		nil,
 		distributedtxn.ReplicatedRetirementSummary{AffectedRows: 1, AffectedRowsValid: true},
@@ -640,13 +653,13 @@ func TestRF3TransactionSurvivesLeaderLossAndPublishesRelationBundleAtomically(t 
 		t, ctx, cluster, removed, cluster.group, retire,
 	)
 	waitRF3Applied(t, ctx, cluster.owners[:], removed, cluster.group,
-		max(released.Outcome.AppliedIndex, retired.Outcome.AppliedIndex))
+		max(applied.Outcome.AppliedIndex, retired.Outcome.AppliedIndex))
 
 	newLeader = waitRF3Leader(t, ctx, cluster.owners[:], removed, cluster.group)
 	follower = selectRF3Follower(t, newLeader, removed, len(cluster.owners))
 	baseRead, baseLease, _, err := readRF3PointAtFreshFence(
 		t, ctx, cluster.owners[follower], cluster.reads[follower], cluster.group,
-		PointReadRequest{Relation: 1, Key: baseKey, MinimumApplied: released.Outcome.AppliedIndex,
+		PointReadRequest{Relation: 1, Key: baseKey, MinimumApplied: applied.Outcome.AppliedIndex,
 			MaxValueBytes: replication.MaxMutationValueBytes},
 	)
 	if err != nil || !baseRead.Found || !bytes.Equal(baseRead.Value, document) {
@@ -655,7 +668,7 @@ func TestRF3TransactionSurvivesLeaderLossAndPublishesRelationBundleAtomically(t 
 	baseLease.Release()
 	indexRead, indexLease, _, err := readRF3PointAtFreshFence(
 		t, ctx, cluster.owners[follower], cluster.reads[follower], cluster.group,
-		PointReadRequest{Relation: 2, Key: globalKey, MinimumApplied: released.Outcome.AppliedIndex,
+		PointReadRequest{Relation: 2, Key: globalKey, MinimumApplied: applied.Outcome.AppliedIndex,
 			MaxValueBytes: replication.MaxMutationValueBytes},
 	)
 	if err != nil || !indexRead.Found || !bytes.Equal(indexRead.Value, globalValue) {
@@ -674,13 +687,21 @@ func TestRF3TransactionRecoveryReadIsLeaderOnlyAndSurvivesGatewayReplacement(t *
 	leader := waitRF3Leader(t, ctx, cluster.owners[:], nil, cluster.group)
 
 	id := distributedtxn.ID{0x72, 0x65, 0x63, 0x6f, 0x76, 0x65, 0x72, 0x79, 1}
-	record := rf3TransactionCoordinatorRecord(t, cluster.bases[leader], id,
-		distributedtxn.Digest(sha256.Sum256([]byte("recovery-read"))))
-	stage := rf3TransactionCommand(t, cluster.bases[leader], distributedtxn.ReplicatedCommand{
-		Role:      distributedtxn.ReplicatedRoleCoordinator,
-		Operation: distributedtxn.ReplicatedStageCoordinator,
-		ID:        id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: record,
-	}, nil)
+	recoveryKey, ok := orderedkey.AppendJSONString(nil, []byte(`"recovery-doc"`), orderedkey.Ascending)
+	if !ok {
+		t.Fatal("encode recovery base key")
+	}
+	recoveryDocument, err := vibejson.AppendCanonicalize(nil, []byte(`{"id":"recovery-doc"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{{
+		Kind: replication.MutationPutAbsentOrEqual, Key: recoveryKey, Value: recoveryDocument,
+	}}}}
+	beginControl := rf3TransactionBeginControl(t, cluster.bases[leader], cluster.fences[leader], id,
+		mustRF3MutationDigest(t, batches))
+	record := beginControl.Payload
+	stage := rf3TransactionCommand(t, cluster.bases[leader], beginControl, batches)
 	staged, _, _ := submitRF3Transaction(t, ctx, cluster.owners[leader], cluster.group, stage)
 	waitRF3Applied(t, ctx, cluster.owners[:], nil, cluster.group, staged.Outcome.AppliedIndex)
 
@@ -786,6 +807,15 @@ func TestRF3IsolatedLeaderCannotCompleteTransactionRecoveryRead(t *testing.T) {
 		lease != nil || len(result.Records) != 0 {
 		t.Fatalf("isolated leader recovery result=%+v lease=%T err=%v", result, lease, err)
 	}
+}
+
+func mustRF3MutationDigest(t testing.TB, batches []replication.RelationMutationBatch) distributedtxn.Digest {
+	t.Helper()
+	digest, err := replication.TransactionMutationDigest(batches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return digest
 }
 
 func mustRF3State(

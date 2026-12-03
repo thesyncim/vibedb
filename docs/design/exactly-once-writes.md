@@ -61,14 +61,168 @@ stateDiagram-v2
 
 Once **Sealed**, recovery replays immutable plan pages without re-planning SQL.
 Work executes in **waves** (≤256 steps/wave) fenced by:
-- **Route-gate sessions (`AcquireShared`/`ReleaseShared` vs `BeginExclusive`/
-  `ReleaseExclusive`):** Request waves take the shared gate; only schema DDL
-  takes the exclusive gate, so waves are ordered against schema drains.
-  Splits and replica moves take no route gate: a split waits at its seal
-  while the source holds exactly-once sessions (`sessions_held`), and both a
-  split's seal and a move's ownership step wait while the group holds an open
-  transaction (`source_transactions_active`). Route-pin rows in the ledger
-  make every step resumable.
+- **Participant fences:** a wave is PutPending,
+  the participant command, then Advance; it takes no route-gate pin. A
+  fault-free coordinated write of one row into each of two groups takes 32
+  proposals and 53 round trips, and a write of one row into one group 22
+  and 39 (`owner_rf3_durable_sql_cost_test.go`). Every
+  participant command carries its group's schema, ownership, routing and
+  membership fences, so a command routed before a schema change, split or
+  ownership step is refused as stale at admission and applies nothing.
+  Before admission the same step can meet a statement's planning reads: a
+  replica that applied the step answers with its applied command, which
+  covers the command in the gateway's catalog. The gateway then waits for
+  the catalog publication whose route for
+  that shard covers the replica's command (waking on the catalog holder's
+  publications and asking the catalog authority again on a backoff from
+  25 ms to 250 ms, since nothing else may feed the holder for a whole
+  controller interval; it sends nothing to any data group,
+  `TestRouteConvergenceWaiterKeepsAskingTheAuthority`), and
+  plans the statement again under the same identity. A refusal from a
+  replica behind the catalog is not a reason to wait; leader discovery
+  moves on to a member that serves the catalog's command. If the gateway's request
+  deadline passes first, the statement fails `40001`
+  (`ErrReplicatedRouteNotConverged`, never admitted). After admission a
+  stale route is the request's own recovery and is never re-planned.
+- **Overtaken waves:** a topology step can apply on a group after a wave
+  for it was staged and before the wave applies. A split's seal or cutover
+  moves the retained group's fences, and a replica move's ownership step
+  does the same. Ownership and schema steps are refused while the group
+  holds an active transaction control, so only some waves can be
+  overtaken: a group's first wave (the coordinator begin, a participant's
+  stage-prepare, or the abort fence of a participant that never prepared),
+  and a wave sent after the group's control stopped being active (a
+  rejected vote, a participant release, or the coordinator retirement).
+  Every fence only moves forward, so the group refuses the staged bytes
+  forever. The request does not change them. The next attempt, a client
+  retry or the recovery driver, sends the staged wave with its envelope
+  carrying the fences of the gateway's current route
+  (`durableRequestWaveProposal`). It does so only when those fences cover
+  the staged ones and the group, shard and allocation are the staged ones
+  (`TestDurableRequestWaveProposalRefencesOnlyACoveredRouteOfTheSameGroup`).
+  The transaction body, controller epoch and mutations stay the staged
+  ones. A rebuilt wave that differs from the staged one only in what the
+  route contributed loses to the staged bytes. Those differences are the
+  fences, or for a coordinator begin the manifest's route references; a
+  rebuild that differs in a mutation, the participant stage or the
+  transaction step is a payload mismatch (`sameDurableRequestWaveIdentity`).
+  A wave's fingerprint leaves the fences out
+  (`durableRequestWaveFingerprint`); two waves that differ in a key, value,
+  transaction, operation, revision or retry home never share it or the
+  group's command digest
+  (`TestDurableRequestWaveFingerprintSeparatesEveryLogicalWave`). The group's transaction control
+  records the logical digest of the command that wrote it, and that digest
+  includes the fingerprint. A delivery under newer fences is therefore the
+  same command:
+  - If the staged bytes had applied before the step and the reply was lost,
+    the group answers the new delivery with the result it retained, and the
+    wave does not apply twice.
+  - If they had not applied, they never can, and the new delivery applies
+    the wave once.
+
+  Any number of gateways can race this way with any fences. Whichever
+  delivery applies first writes the control, and each of the others is
+  either refused as stale or answered as that control's duplicate. A
+  stale-fence result at apply (the step applied between the wave's
+  admission and its entry) is a route mismatch, and the next attempt
+  re-fences the wave. The group's completion is checked against the bytes
+  the runner proposed, never against the attempt's rebuild, which lost to
+  them (`DurableRequestWaveSettlement`); a single-group write's fused
+  coordinator begin differs from its rebuild in its own manifest route
+  reference. A settled wave read back from the ledger accepts a completion
+  of the staged wave under fences that cover the sealed ones
+  (`durableRequestWaveCompletionMatches`). A coordinator checks its own
+  target's entry in the manifest against the begin's envelope; an entry
+  whose ownership and routing generations the envelope covers is the same
+  target, and one with a newer generation, another shard, allocation,
+  mutation digest or state, or another authority witness under unchanged
+  generations is not
+  (`TestTargetRefCoveredByAcceptsOnlyTheSameTargetMovedForward`). When the
+  step also moved the wave's keys out of the group (a split's cutover hands
+  them to the child while the retained group keeps the shard), the
+  re-fenced first wave is admitted and applies as a `ResultWrongShard`
+  vote: the group keeps only the vote witness. Admission used to refuse it
+  before Raft as an admission bound, which left the wave with no answer
+  (`TestTransactionWrongShardFirstWaveIsAdmittedAsAVote`). The vote takes
+  the abort branch like a rejected vote
+  (`TestDurableRequestPrepareWrongShardAbortsTheRequest`), and the request
+  reaches the aborted terminal, `ErrDurableSQLAborted`, the bare `40001`
+  abort (`TestRF3OvertakenWaveWhoseKeysMovedAborts`). The fault-free
+  write is unchanged in proposals and round trips. The end-to-end tests are
+  `TestRF3OvertakenFirstWaveCompletesOnRetry`,
+  `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep`,
+  `TestRF3RacingDriversSettleAnOvertakenWaveOnce` and, with no client
+  retry, `TestRF3RecoverySettlesAnAbandonedOvertakenRequest`.
+  Schema DDL and table retirement drain each group with the exclusive gate
+  (`BeginExclusive`/`ReleaseExclusive`). Every active transaction control
+  on the group holds that drain pending (`HeldTransactions` is the group's
+  `ActiveTransactionCount`): a prepared participant until its apply-release
+  or abort-release, and a coordinator, whatever its decision, until its
+  retirement. Each of them still has waves to apply on the group, sealed
+  with its current coordinates; a schema transition under one would refuse
+  those waves as stale fences and leave the control active forever, so the
+  group's state machine also refuses a schema transition while any control
+  is active, the rule an ownership step already follows
+  (`TestCommittedUnretiredCoordinatorHoldsSchemaDrain`,
+  `TestCoordinatorStagedDuringDrainHoldsItUntilRetired`; the count is
+  rebuilt from the controls on every open,
+  `TestCoordinatorHoldOnDrainSurvivesReopen`). A stage-prepare, coordinator
+  begin or single-target direct apply that arrives while the drain is
+  pending or active votes no (SQLSTATE 40001 to the client), so no new
+  participant prepares under a drain and a new prepare holds nothing. A
+  coordinator begun that way is still an active control until its gateway
+  aborts and retires it, two more entries, and holds the drain until they
+  apply: a drain the DDL already observed active goes back to pending, and
+  a schema transition proposed in that window is refused
+  (`TestTransactionCoordinatorBegunUnderActiveDrainReturnsItToPendingUntilRetired`).
+  New coordinated writes on a drained group can therefore keep delaying the
+  DDL, each for its own abort and retirement. A drain never
+  refuses a release-direction command (a decision, abort, apply-release,
+  abort-release or retirement), so the controls that hold it always end;
+  only a stale fence refuses one, and no schema transition can apply while
+  one is pending. If a coordinating gateway dies, the recovery driver of
+  any gateway re-drives its open ledger request through the remaining
+  waves (the abandoned-write cases in the testing strategy), which ends its
+  coordinator's hold on the drain once the request's remaining waves
+  resolve; a request stuck on `route_mismatch`, `descriptor_mismatch` or
+  `payload_mismatch` after its coordinator began holds that group's drain
+  until an operator intervenes ([limitations](#limitations)). `ADD COLUMN` meets a prepared transaction before its
+  drain: the shadow copy it builds on every replica ahead of
+  `BeginExclusive` is refused while the group holds a transaction intent
+  and is retried until none remains
+  (`TestPostgreSQLDevAddColumnWaitsForAbandonedPreparedWrite` abandons a
+  prepared two-group write through `VIBEDB_QUALIFICATION_ABANDON_DECISION`;
+  the `ALTER TABLE` waits while it is prepared and completes once the
+  recovery driver has settled it). `DROP TABLE` copies nothing, so the
+  prepared transaction holds its drain itself:
+  `TestPostgreSQLDevDropTableDrainWaitsForAbandonedPreparedWrite` sees the
+  gate pending with the held transaction, writes to the group refused with
+  `40001`, and the `DROP TABLE` return only after recovery settles the
+  write. An `ALTER TABLE ... ADD COLUMN` issued while writes to the same
+  table are running can fail with `XX000` (`schemainstall: request
+  conflicts with durable state`) and succeeds when retried: the target is
+  built and staged at the exact log index at which the drain became
+  active, and its activation accepts after that index only empty entries
+  and the operation's own gate session, so a write's refused prepare, or
+  any other entry the group applies in that window, ends the attempt. A
+  committed table retirement keeps its drains active until the group is
+  reclaimed. A DDL that ends before its operation is Running (cancelled,
+  timed out, or failed while its drain waits) releases every drain it began,
+  including one it never got back from `BeginExclusive`, on a context its
+  cancellation does not end; a drain still held by transactions is released
+  too, since nothing relied on it yet
+  (`TestSchemaDDLCancelledDuringPendingDrainReleasesIt`). Every
+  `BeginExclusive` is preceded by the operation's local journal directory
+  and a gate-session file named after the group, so a gateway that crashed
+  (or whose release failed) before the operation record existed releases
+  those drains in its startup recovery
+  (`TestSchemaDDLRecoverReleasesDrainOrphanedBeforeItsOperationRecord`).
+  Splits and replica moves take no route gate: a
+  split waits at its seal while the source holds exactly-once sessions
+  (`sessions_held`), and both a split's seal and a move's ownership step
+  wait while the group holds an open transaction
+  (`source_transactions_active`). Pending and continuation rows in the
+  ledger make every step resumable.
 - **Execution pins:** A lease is a controller epoch and an expiry on the
   ledger-home group's replicated commit clock
   ([commit clock](reads-and-time.md#entry-timestamps-and-the-commit-clock)).
@@ -132,8 +286,7 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
 - **Fused ledger steps:** two sequences a fault-free wave always proposes
   back to back are one command each. A payload of one chunk is begun,
   staged and sealed by StageSinglePayload; a payload of more chunks keeps
-  the three-step path. The route-pin release and the first payload-cleanup
-  chunk are one ReleaseRoutePinCleanupPayload. Apply runs each replaced
+  the three-step path. Apply runs each replaced
   command's own transition, in order, against the rows the previous one
   left, so the durable records and byte accounting equal the sequence's; a
   step that does not apply leaves nothing. An exact replay after a lost
@@ -168,6 +321,11 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   three separately, so a head never rests in Prepared and there is no
   partial terminal to resume: the terminal is prepared, released and
   published by that one entry or not at all.
+- **Settled waves answer from the continuation:** a wave retried after its
+  Advance applied proposes nothing; the continuation row holds the settled
+  completion, which the wave's own command authenticates, so the answer
+  needs neither the payload rows (cleanup may already have removed them)
+  nor another participant proposal.
 - **Pin-session lifetime is replicated state:** a pin session (one per
   request and controller gateway, class `ExecutionSession`) exists only to
   answer an exact retry of the pin Acquire, Renew or Recover its gateway
@@ -277,16 +435,9 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   whether or not its identity was bound again, and a later Open of the
   identity gets a later epoch. While a session lives its identity cannot
   open a session of another class.
-- **Route-session cleanup once per drive:** a wave ends by retiring and
-  releasing its route session, and its released route-pin row stays the
-  cleanup witness until the next wave replaces it. The next wave of the same
-  drive carries the digest of the record it cleaned and skips the cleanup for
-  exactly that record; a drive without it (a replay, or another gateway that
-  took over after the release proof) retires and releases the session
-  before replacing the row.
 - **Replies that name the next head:** every ledger completion already
-  carries a state digest of the record its operation wrote. After a route
-  release or a payload-cleanup chunk the gateway derives the next head with
+  carries a state digest of the record its operation wrote. After an
+  Advance or a payload-cleanup chunk the gateway derives the next head with
   the same transition the replicas ran and accepts it only when its bytes
   hash to that digest; the next wave then starts from that head and from the
   build row the final cleanup chunk deleted, without reading either. A head
@@ -302,7 +453,7 @@ Create admits a request only if the ledger group's ordinary budget
 request may write; Terminal returns the reservation. A request's admission is
 its head and open-request index row, its plan (which carries every target's
 mutations), the live-wave payload, and fixed-size future rows (pending wave,
-continuation, route pin, terminal records, ACK, issuer sequence). The live-wave payload
+continuation, terminal records, ACK, issuer sequence). The live-wave payload
 (`MaxActivePayloadBytes`) is one wave's 16-byte target group ID plus its exact
 replicated command. The gateway derives
 it at Begin from the sealed program as the largest command any wave can stage
@@ -317,12 +468,12 @@ protocol and terminal contract digests bind it. A program with a wave above
 above the reservation is refused before any ledger write with
 `ErrDurableRequestPayloadOverReservation`; apply also refuses it.
 
-For the two-target test write, one request admits 14,213 bytes: its 1,670-byte
-inline plan, an 880-byte live payload, and 11,663 bytes of head, open-request
+For the two-target test write, one request admits 11,301 bytes: its 1,670-byte
+inline plan, an 880-byte live payload, and 8,751 bytes of head, open-request
 and fixed-size rows. The development budget (64 MiB capacity, 8 MiB cleanup reserve) admits
-⌊(58,720,256 − 545) / 14,213⌋ = 4,131 concurrent requests; 545 bytes is the
+⌊(58,720,256 − 545) / 11,301⌋ = 5,195 concurrent requests; 545 bytes is the
 issuer lane's one-time high-water row. Under a 16 MiB live-payload reservation
-the same request admitted 16,801,765 bytes, so three fit.
+the same request admitted 16,798,853 bytes, so three fit.
 
 ### Stalled requests
 
@@ -469,16 +620,70 @@ frontend maintains a local fsynced outbox (per-table serialized for coordinated
 writes, bounded pool for direct writes) so its own attempt is exactly-once
 across leader/membership transitions. An application retry on a new PostgreSQL
 connection creates a new identity; use native `exec_batch` for end-to-end
-client idempotency.
+client idempotency. A failed statement leaves the outbox in one of two
+states, and its SQLSTATE says which. If every execution of its identity
+reported `ErrDurableSQLNotAdmitted` (a refusal before the ledger Create,
+such as the route-convergence barrier's deadline), the outbox durably drops
+the recipe before answering, so `40001` leaves nothing that could apply the
+statement a second time. Otherwise the recipe is retained and the answer is
+`40003`; the outbox settles that identity through the ledger before the next
+statement. `ErrDurableSQLNotAdmitted` speaks only for the invocation that
+returned it, so one execution that may have been admitted keeps the recipe,
+as does a recipe reopened from the journal. Both rules are applied at the
+writer's single statement exit (`statementError` in
+[pgwire_write.go](../../internal/gatewayruntime/pgwire_write.go)).
 
 ## Limitations
 
 - Direct-lane retries cannot recover across a split of their target group.
-- A coordinated request naming a target that a completed split superseded
-  cannot advance and the recovery driver leaves it stuck with its stall
-  reason exported; nothing aborts it. Interactive `BEGIN` transactions are
-  not ledger-bound and the driver does not recover them. The planning lease
-  limits above apply.
+- A split or replica move that overtakes a coordinated request's wave no
+  longer stalls it ([overtaken waves](#request-identity-and-ledger-lifecycle)),
+  and one that also moved the wave's keys away aborts it. No operation
+  changes a live shard's group or allocation: a split's retained group keeps
+  its group, shard, allocation, range identity, lineage and forwarding rule
+  ([catalog_replicated_projection.go](../../internal/splitcontroller/catalog_replicated_projection.go)),
+  and a replica move steps only the fences. A route that names another
+  group or allocation is never re-fenced
+  (`TestDurableRequestWaveProposalRefencesOnlyACoveredRouteOfTheSameGroup`).
+  Some requests still cannot advance. The recovery driver leaves each one
+  stuck and exports its stall reason in `vibedb_txn_recovery_stuck{reason}`,
+  logging its key digest, phase and wave once. Nothing aborts them:
+  - `route_mismatch`: the sealed target no longer resolves. Either a schema
+    change applied on the group before the request's first wave there, or
+    the table was dropped. The logical target pins the schema generation
+    and relation manifest, so no catalog resolves it again.
+  - `descriptor_mismatch`: the coordinator manifest spans more than one
+    command (more than 15 manifest segments of up to 64 KiB each), and a
+    participant's group stepped between those commands. The later segment
+    commands are rebuilt with that participant's new route reference and no
+    longer seal to the descriptor the begin recorded. The coordinator would
+    accept an abort with an incomplete manifest, but the request's wave
+    sequence has no path that skips the remaining manifest commands.
+  - `payload_mismatch`: a wave's multi-chunk payload staging was cut off
+    before it sealed, and the retry rebuilt the wave with different bytes
+    under newer fences. A pending wave requires a sealed build, so the
+    partial build was never proposed. The ledger has no operation that
+    replaces an unsealed build, though.
+
+  A stuck request holds its ledger reservation and stays in the open-request
+  index. Each group where it holds an active transaction control keeps that
+  control: its coordinator from the begin on, and each participant that
+  prepared. That group's schema DDL and table retirement then wait on the
+  held drain, and its split's seal or replica move's ownership step waits on
+  `source_transactions_active`. The driver tries the request again only when
+  its head or the catalog generation changes, and neither makes it resolve.
+
+  One reachable sequence: a write to two tables begins its coordinator on
+  table A's group, and its gateway is lost before the request's waves for
+  table B's group. A schema change or `DROP TABLE` on table B then
+  completes; its drain on B's group is not held, because nothing of the
+  request was prepared there. The request's remaining waves for B no longer
+  resolve (`route_mismatch`), so it never retires, and group A's schema
+  changes, table retirement, split seal and replica moves wait until an
+  operator intervenes. No automatic abort exists for this yet.
+
+  Interactive `BEGIN` transactions are not ledger-bound and the driver does
+  not recover them. The planning lease limits above apply.
 - Coordinated waves run sequentially per target; ledger-home ranges do not
   split online.
 - RF3 writes support `INSERT VALUES`, branch-aware `ON CONFLICT DO NOTHING/UPDATE`

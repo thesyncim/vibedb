@@ -144,9 +144,22 @@ See [durability](durability.md) for per-platform sync barriers.
   is not reclaimed (a capacity-demanded pass does not change that), and a
   slow live upload on a very busy ledger can be expired before it seals
   (nothing executes; the client gets a retryable expired error). A request
-  naming a target that a completed split superseded stays stuck with its
-  intents held (exported as `vibedb_txn_recovery_stuck`); interactive
-  `BEGIN` transactions are not recovered
+  whose wave a split or replica move overtook completes on its next attempt
+  (the wave is sent under the group's new fences and the group answers it
+  as the same wave, or aborts when the step moved the wave's keys away);
+  one whose sealed target no longer resolves (a schema change before its
+  first wave, a dropped table) stays stuck with its intents held, as do the
+  two rarer cases in the
+  [limitations](design/exactly-once-writes.md#limitations) (exported as
+  `vibedb_txn_recovery_stuck`). A stuck request whose coordinator already
+  began keeps that group's drain and transaction barrier: a write to two
+  tables whose gateway is lost after its coordinator began on table A's
+  group and before its waves for table B, followed by a completed schema
+  change or `DROP TABLE` on B, leaves schema changes, table retirement,
+  split seals and replica moves on A's group waiting until an operator
+  intervenes. No automatic abort exists for this yet. Interactive `BEGIN`
+  transactions are not
+  recovered
   ([exactly-once writes](design/exactly-once-writes.md#abandoned-requests)).
   The ledger-home group deletes a lost gateway's pin session in the entry
   that takes its pin over or releases it, and a pin session that never held
@@ -166,6 +179,19 @@ See [durability](durability.md) for per-platform sync barriers.
   the group holds the split before its seal, or the move at four voters,
   until it settles
   ([transaction barriers](design/topology-changes.md#transaction-barriers)).
+  A schema change or `DROP TABLE` waits for every transaction prepared on
+  the table's groups: `ADD COLUMN` retries its shadow build while the group
+  holds a transaction intent, and the drain each DDL takes stays pending
+  while a participant is prepared or a coordinator is not yet retired. A
+  coordinated write that begins on the group during the drain votes no but
+  holds the drain until its gateway aborts and retires it. An abandoned
+  transaction holds the DDL until the recovery driver settles it, once its
+  execution-pin lease (5 s initial, 20 s renewed) lapses. While a drain is
+  pending or active, a write that would prepare or apply on that group votes
+  no and its client gets `40001`. An `ALTER TABLE ... ADD COLUMN` issued
+  while writes to the same table are running can fail with `XX000`
+  (`schemainstall: request conflicts with durable state`) and succeeds when
+  retried ([exactly-once writes](design/exactly-once-writes.md)).
 - **Cluster PKI & supervision:** `vibedb cluster init-operator`, `init-node`,
   `rotate-cert`, and `policy` bootstrap credentials from an existing CA.
   `rotate-cert --reuse-key` renews a leaf for its existing key and `SIGHUP`

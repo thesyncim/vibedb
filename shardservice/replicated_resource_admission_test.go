@@ -53,7 +53,6 @@ func TestReplicatedResourceAdmissionClassifiesOperations(t *testing.T) {
 		{ReplicatedRequestLedgerRead, serviceauthz.CapabilityRequestLedger, false, false},
 		{ReplicatedExecutionPinRead, serviceauthz.CapabilityExecutionPin, false, false},
 		{ReplicatedRouteGateRead, topology, false, false},
-		{ReplicatedRouteSettlement, topology, false, false},
 	} {
 		request := &ReplicatedRequest{Operation: test.operation, Capability: test.capability}
 		server := testReplicatedServer(&fakeReplicatedOwner{})

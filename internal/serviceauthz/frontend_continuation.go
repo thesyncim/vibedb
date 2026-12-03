@@ -57,11 +57,10 @@ const (
 	FrontendActionGatewayExecutionPin
 	FrontendActionGatewayTransactionRecovery
 	FrontendActionControllerMembership
-	FrontendActionGatewayRouteSettlement
 )
 
 func (action FrontendContinuationAction) Valid() bool {
-	return action >= FrontendActionForwardedData && action <= FrontendActionGatewayRouteSettlement
+	return action >= FrontendActionForwardedData && action <= FrontendActionControllerMembership
 }
 
 // FrontendContinuationScopeRecord is the exact scope committed for a
@@ -104,9 +103,6 @@ func (scope FrontendContinuationScopeRecord) Valid() bool {
 			scope.Relation != ([16]byte{}) && scope.IntentID != ([32]byte{}) && scope.FenceDigest != ([32]byte{})
 	case FrontendActionGatewayTransactionRecovery:
 		return scope.Operation == ServiceOperationTransactionRecovery && scope.Capability == CapabilityTransactionRecovery &&
-			scope.Relation != ([16]byte{}) && scope.IntentID != ([32]byte{}) && scope.FenceDigest != ([32]byte{})
-	case FrontendActionGatewayRouteSettlement:
-		return scope.Operation == ServiceOperationRouteSettlement && scope.Capability == CapabilityRequestLedger &&
 			scope.Relation != ([16]byte{}) && scope.IntentID != ([32]byte{}) && scope.FenceDigest != ([32]byte{})
 	case FrontendActionControllerMembership:
 		return scope.Operation == ServiceOperationMembership && scope.Capability == CapabilityMembership &&
@@ -603,7 +599,7 @@ func (state directoryState) serviceCutRefreshNeededInternal(
 		}
 	case ServiceActionGatewayCatalogRead, ServiceActionGatewayCatalogWrite,
 		ServiceActionGatewayRequestLedger, ServiceActionGatewayExecutionPin,
-		ServiceActionGatewayTransactionRecovery, ServiceActionGatewayRouteSettlement:
+		ServiceActionGatewayTransactionRecovery:
 		if binding.Roles&ServiceRoleGateway == 0 ||
 			(binding.Lifecycle != ServiceActive && binding.Lifecycle != ServiceDraining) {
 			return false
@@ -652,8 +648,6 @@ func internalScopeAction(scope FrontendContinuationScopeRecord) (ServiceAction, 
 		return ServiceActionGatewayExecutionPin, ServiceOperationExecutionPin, true
 	case FrontendActionGatewayTransactionRecovery:
 		return ServiceActionGatewayTransactionRecovery, ServiceOperationTransactionRecovery, true
-	case FrontendActionGatewayRouteSettlement:
-		return ServiceActionGatewayRouteSettlement, ServiceOperationRouteSettlement, true
 	case FrontendActionControllerMembership:
 		return ServiceActionControllerMembership, ServiceOperationMembership, true
 	}

@@ -168,9 +168,9 @@ func TestStateTransactionAccountingRoundTripBoundsAndCompactGeometry(t *testing.
 		t.Fatalf("transaction state round trip=%+v err=%v", decoded, err)
 	}
 	for name, mutate := range map[string]func(*State){
-		"active exceeds controls": func(s *State) { s.ActiveTransactionCount = 2 },
-		"controls exceed applies": func(s *State) { s.TransactionControlCount = s.Applied },
-		"missing resident bytes":  func(s *State) { s.TransactionResidentBytes = 0 },
+		"active exceeds controls":       func(s *State) { s.ActiveTransactionCount = 2 },
+		"controls exceed two per apply": func(s *State) { s.TransactionControlCount = 2*(s.Applied-1) + 1 },
+		"missing resident bytes":        func(s *State) { s.TransactionResidentBytes = 0 },
 		"resident overflow": func(s *State) {
 			s.TransactionResidentBytes = MaxTransactionResidentBytes + 1
 		},

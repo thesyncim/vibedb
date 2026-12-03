@@ -199,7 +199,7 @@ to a terminal; the next controller pass then proposes the step.
 
 A demand does not clear the barrier when the transaction belongs to a
 request recovery classifies as stuck (`vibedb_txn_recovery_stuck`, for
-example a request naming a target a completed split superseded), to a
+example a request whose sealed target a schema change made unresolvable), to a
 request whose execution pin is held under a live lease (recovery waits for
 the lease to expire on the group's commit clock), or to an interactive `BEGIN` transaction, which recovery does
 not drive. Until it settles, the split waits before its seal and the move
@@ -211,6 +211,23 @@ then settles as a definite conflict and the split decides again. A refused move 
 controller as an unnamed execution failure, because the replica-action
 control stream returns no reason, and is retried; the next pass reads the
 open transaction and records the barrier.
+
+### Gateways behind an applied step
+
+A source applies a split's or move's ownership step before the catalog
+publication that names the new route reaches every gateway. In that window
+a replica refuses a statement routed with the previous command and returns
+its applied command. When that command covers the catalog's (no generation
+lower, at least one higher), the gateway's catalog is behind: reads, direct
+write preparation and durable SQL planning wait for the publication whose
+route for that shard covers it, then resolve the route again. The wait
+consumes the catalog holder's publications and its own authority refreshes,
+repeated on a backoff from 25 ms to 250 ms (the coalesced refresh every
+caller shares), so it ends soon after the authority publishes even when no
+controller tick feeds the holder; a publication that leaves the shard's
+route unchanged wakes it without any data-group round trip. A replica whose command is behind the catalog's proves nothing
+about publication, and discovery moves on to a member that serves the
+published command.
 
 ## Migration pacing
 
@@ -337,4 +354,5 @@ bytes. Child roots follow the shard's rule,
 - Snapshot & moves: [internal/snapshottransfer/repository.go](../../internal/snapshottransfer/repository.go), [internal/rebalance/replicated_controller.go](../../internal/rebalance/replicated_controller.go)
 - Scaling & drain: [gateway/replicated_scaling.go](../../gateway/replicated_scaling.go), [internal/gatewayruntime/scaling_controller.go](../../internal/gatewayruntime/scaling_controller.go), [internal/gatewayruntime/frontend_drain.go](../../internal/gatewayruntime/frontend_drain.go)
 - Splits & pacing: [autosplit/sketch.go](../../autosplit/sketch.go), [internal/hotshard/controller.go](../../internal/hotshard/controller.go), [internal/splitcontroller/reconcile.go](../../internal/splitcontroller/reconcile.go), [internal/migrationbudget/pressure.go](../../internal/migrationbudget/pressure.go)
+- Catalog convergence: [gateway/replicated_route_convergence.go](../../gateway/replicated_route_convergence.go)
 - CI gates: [`seamless-scale-in-out.yml`](../../.github/workflows/seamless-scale-in-out.yml), [`dev-hot-split.yml`](../../.github/workflows/dev-hot-split.yml)

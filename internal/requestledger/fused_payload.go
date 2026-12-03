@@ -1,42 +1,12 @@
 package requestledger
 
-import (
-	"crypto/sha256"
-	"encoding/binary"
-)
-
-// Two fused lifecycle operations replace a fixed sequence of CASes that a
-// fault-free wave always proposes back to back. Each carries exactly the
-// records of the sequence it replaces and applies as that sequence, in order,
-// inside one replicated entry; it leaves the same durable records and returns
-// the completion of the sequence's last step.
-//
-//   - OperationStageSinglePayload: BeginPayloadBuild, StagePayloadChunk and
-//     SealPayload for a payload of one chunk. The payload is the Staging
-//     build record at revision 1 followed by its only chunk; the command
-//     moves the build from absent to revision 3.
-//   - OperationReleaseRoutePinCleanupPayload: RecordRoutePinReleased and the
-//     first CleanupPayload chunk. The payload is the Released route-pin
-//     record followed by the cleanup request; the command moves the head two
-//     revisions.
-
-var releaseCleanupDomain = []byte("vibedb/request-ledger/release-route-pin-cleanup-payload\x00")
-
-// ReleaseCleanupDigest binds the exact route-pin record and cleanup request
-// one fused release-and-cleanup command carries.
-func ReleaseCleanupDigest(route RoutePinRecord, request PayloadCleanupRequest) (Digest, error) {
-	if validateRoutePin(route) != nil || validatePayloadCleanupRequest(request) != nil ||
-		route.Phase != RoutePinReleased {
-		return Digest{}, ErrCorrupt
-	}
-	var material [len("vibedb/request-ledger/release-route-pin-cleanup-payload\x00") + 2*32 + 6]byte
-	at := copy(material[:], releaseCleanupDomain)
-	at += copy(material[at:], route.RecordDigest[:])
-	at += copy(material[at:], request.BuildDigest[:])
-	binary.LittleEndian.PutUint16(material[at:at+2], request.MaxRows)
-	binary.LittleEndian.PutUint32(material[at+2:at+6], request.MaxBytes)
-	return Digest(sha256.Sum256(material[:])), nil
-}
+// OperationStageSinglePayload replaces the fixed sequence BeginPayloadBuild,
+// StagePayloadChunk and SealPayload that a fault-free wave proposes back to
+// back for a payload of one chunk. The payload is the Staging build record at
+// revision 1 followed by its only chunk; the command applies as that
+// sequence, in order, inside one replicated entry, moves the build from
+// absent to revision 3, leaves the same durable records, and returns the
+// completion of the last step.
 
 // AppendSinglePayload encodes the fused single-chunk payload: the Staging
 // build at revision 1 and its only chunk.
@@ -109,53 +79,6 @@ func singlePayloadSteps(begin PayloadBuildRecord, chunk PayloadChunkRecord) (Pay
 	return staged, sealed, nil
 }
 
-// AppendReleaseCleanup encodes the fused release-and-cleanup payload: the
-// Released route-pin record and the cleanup request.
-func AppendReleaseCleanup(dst []byte, route RoutePinRecord, request PayloadCleanupRequest) ([]byte, error) {
-	if _, err := ReleaseCleanupDigest(route, request); err != nil {
-		return dst, err
-	}
-	start := len(dst)
-	dst, err := AppendRoutePin(dst, route)
-	if err != nil {
-		return dst[:start], err
-	}
-	dst, err = AppendPayloadCleanupRequest(dst, request)
-	if err != nil {
-		return dst[:start], err
-	}
-	if len(dst)-start > MaxLifecyclePayloadBytes {
-		return dst[:start], ErrTooLarge
-	}
-	return dst, nil
-}
-
-// ReleaseCleanupView is one decoded fused release-and-cleanup payload.
-type ReleaseCleanupView struct {
-	RouteRaw, CleanupRaw []byte
-	Route                RoutePinRecord
-	Cleanup              PayloadCleanupRequest
-}
-
-func openReleaseCleanup(raw []byte) (ReleaseCleanupView, error) {
-	if len(raw) <= PayloadCleanupRequestBytes {
-		return ReleaseCleanupView{}, ErrCorrupt
-	}
-	split := len(raw) - PayloadCleanupRequestBytes
-	route, err := OpenRoutePin(raw[:split])
-	if err != nil || route.Phase != RoutePinReleased {
-		return ReleaseCleanupView{}, ErrCorrupt
-	}
-	request, err := OpenPayloadCleanupRequest(raw[split:])
-	if err != nil {
-		return ReleaseCleanupView{}, ErrCorrupt
-	}
-	return ReleaseCleanupView{
-		RouteRaw: raw[:split:split], CleanupRaw: raw[split:len(raw):len(raw)],
-		Route: route, Cleanup: request,
-	}, nil
-}
-
 // FusedSteps returns the commands a fused operation applies, in order, each
 // exactly as the unfused gateway would have proposed it. It returns false for
 // any other operation.
@@ -181,19 +104,6 @@ func (view CommandView) FusedSteps() ([]CommandView, bool) {
 			{Command: stage, raw: view.raw, payloadChunk: single.Chunk},
 			{Command: seal, raw: view.raw, payloadBuild: single.Sealed},
 		}, true
-	case OperationReleaseRoutePinCleanupPayload:
-		fused := view.releaseCleanup
-		release, cleanup := base, base
-		release.Operation, release.ExpectedRevision, release.Revision = OperationRecordRoutePinReleased,
-			view.ExpectedRevision, view.ExpectedRevision+1
-		release.SubjectDigest, release.Payload = fused.Route.RecordDigest, fused.RouteRaw
-		cleanup.Operation, cleanup.ExpectedRevision, cleanup.Revision = OperationCleanupPayload,
-			view.ExpectedRevision+1, view.Revision
-		cleanup.SubjectDigest, cleanup.Payload = fused.Cleanup.BuildDigest, fused.CleanupRaw
-		return []CommandView{
-			{Command: release, raw: view.raw, routePin: fused.Route},
-			{Command: cleanup, raw: view.raw, cleanup: fused.Cleanup},
-		}, true
 	default:
 		return nil, false
 	}
@@ -202,9 +112,4 @@ func (view CommandView) FusedSteps() ([]CommandView, bool) {
 // SinglePayload returns the decoded fused single-chunk payload.
 func (view CommandView) SinglePayload() (SinglePayloadView, bool) {
 	return view.singlePayload, view.Operation == OperationStageSinglePayload
-}
-
-// ReleaseCleanup returns the decoded fused release-and-cleanup payload.
-func (view CommandView) ReleaseCleanup() (ReleaseCleanupView, bool) {
-	return view.releaseCleanup, view.Operation == OperationReleaseRoutePinCleanupPayload
 }

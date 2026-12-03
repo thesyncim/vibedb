@@ -132,6 +132,17 @@ type multiGroupRequestLedgerRF3RoundTripper struct {
 	// its first commit decision: the decision wave is staged in the ledger and
 	// never reaches the coordinator group.
 	dropBeforeDecision bool
+	// beforeTransaction, when set, runs before every transaction proposal
+	// this caller sends, with the target group and the operation; a test
+	// blocks in it to order other work between two waves.
+	beforeTransaction func(group int, operation distributedtxn.ReplicatedOperation)
+	// afterTransaction, when set, runs after a transaction proposal this
+	// caller sent was answered with a completion; returning true loses that
+	// answer, as a reply lost after the entry applied.
+	afterTransaction func(group int, operation distributedtxn.ReplicatedOperation) bool
+	// applies are the transaction entries this caller saw a group apply
+	// that prepared or published a participant.
+	applies []txnHistoryApply
 	// renewBeforeLoss, when set with dropBeforeDecision, holds the lost
 	// decision until this gateway's pin renewer has renewed the request's
 	// lease through its pin session; renewed is closed on the first answered
@@ -519,6 +530,19 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 	if request.Operation == shardservice.ReplicatedPropose && client.loseAfterRenewal(ctx, request.Command) {
 		return nil, io.ErrUnexpectedEOF
 	}
+	if request.Operation == shardservice.ReplicatedPropose {
+		client.mu.Lock()
+		hook := client.beforeTransaction
+		client.mu.Unlock()
+		if hook != nil {
+			if outer, err := replication.OpenCommand(request.Command); err == nil &&
+				outer.Kind() == replication.CommandTransaction {
+				if control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes()); err == nil {
+					hook(group, control.Operation)
+				}
+			}
+		}
+	}
 	var trace multiGroupRequestLedgerRF3Trace
 	ledgerProposal := false
 	if request.Operation == shardservice.ReplicatedPropose {
@@ -557,8 +581,27 @@ func (client *multiGroupRequestLedgerRF3RoundTripper) DoReplicated(
 		return nil, errors.Join(err, serverErr)
 	}
 	if request.Operation == shardservice.ReplicatedPropose && response != nil &&
+		response.Kind == shardservice.ReplicatedCompletion {
+		client.recordTransactionApply(group, request.Command, response.Completion)
+	}
+	if request.Operation == shardservice.ReplicatedPropose && response != nil &&
 		response.Kind == shardservice.ReplicatedCompletion && client.takeLostDecision(request.Command, false) {
 		return nil, io.ErrUnexpectedEOF
+	}
+	if request.Operation == shardservice.ReplicatedPropose && response != nil &&
+		response.Kind == shardservice.ReplicatedCompletion {
+		client.mu.Lock()
+		hook := client.afterTransaction
+		client.mu.Unlock()
+		if hook != nil {
+			if outer, err := replication.OpenCommand(request.Command); err == nil &&
+				outer.Kind() == replication.CommandTransaction {
+				if control, err := distributedtxn.OpenReplicatedCommand(outer.TransactionBytes()); err == nil &&
+					hook(group, control.Operation) {
+					return nil, io.ErrUnexpectedEOF
+				}
+			}
+		}
 	}
 
 	hide := false
@@ -683,6 +726,7 @@ type multiGroupRF3DurableGateway struct {
 	native   *gateway.ReplicatedExecutor
 	ledger   *gateway.DurableRequestLedgerRF3
 	topology *gateway.DurableRequestLedgerTopologyHolder
+	catalog  *gateway.CatalogHolder
 	client   *multiGroupRequestLedgerRF3RoundTripper
 	// pinSessions is the directory of the gateway's execution-pin session
 	// journals.
@@ -843,8 +887,8 @@ func newMultiGroupRF3DurableGatewayWithAttempts(
 		t.Fatal(err)
 	}
 	return multiGroupRF3DurableGateway{
-		sql: sql, requests: requests, native: native, ledger: ledger, topology: topology, client: client,
-		pinSessions: pinSessions,
+		sql: sql, requests: requests, native: native, ledger: ledger, topology: topology, catalog: catalog,
+		client: client, pinSessions: pinSessions,
 	}
 }
 

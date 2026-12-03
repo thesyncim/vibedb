@@ -31,7 +31,7 @@ func replicatedTestTarget() ReplicatedCommand {
 	group, incarnation := testID(), testID()
 	group[0], incarnation[0] = 1, 2
 	return ReplicatedCommand{
-		Role: ReplicatedRoleTarget, Operation: ReplicatedStageTarget,
+		Role: ReplicatedRoleTarget, Operation: ReplicatedStagePrepareTarget,
 		ID: testID(), PayloadKind: ReplicatedPayloadTargetStage,
 		ControllerEpoch: 7, ExecutionPinDigest: digest("execution-pin"),
 		Target: TransactionTargetStage{
@@ -47,6 +47,49 @@ func fencedReplicatedTestCommand(command ReplicatedCommand) ReplicatedCommand {
 	command.ControllerEpoch = 7
 	command.ExecutionPinDigest = digest("execution-pin")
 	return command
+}
+
+// replicatedTestInlineBegin is a fused inline coordinator begin whose own
+// target is the first participant of replicatedTestCoordinator. Its stage
+// carries no intent scopes, so the control body is header, payload, checksum.
+func replicatedTestInlineBegin(t testing.TB, payload []byte) ReplicatedCommand {
+	t.Helper()
+	stage := fusedTargetStage(ReplicatedBeginPrepareCoordinator, 0, digest("mutation"))
+	stage.BucketBits, stage.IntentScopes = 0, nil
+	return fencedReplicatedTestCommand(ReplicatedCommand{
+		Role: ReplicatedRoleCoordinator, Operation: ReplicatedBeginPrepareCoordinator,
+		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator,
+		Payload: payload, Target: stage,
+	})
+}
+
+// replicatedTestManifestBegin is a fused manifest coordinator begin carrying
+// the maximal initial page pack, bound to target ordinal zero.
+func replicatedTestManifestBegin(
+	t testing.TB,
+	coordinator []byte,
+	pages [][]byte,
+) ReplicatedCommand {
+	t.Helper()
+	count := min(len(pages), MaxManifestSegmentsPerCommand)
+	return fencedReplicatedTestCommand(ReplicatedCommand{
+		Role:      ReplicatedRoleCoordinator,
+		Operation: ReplicatedBeginPrepareManifestCoordinator,
+		ID:        testID(), PayloadKind: ReplicatedPayloadManifestCoordinator,
+		Payload: appendManifestPages(bytes.Clone(coordinator), pages[:count]),
+		Target: fusedTargetStage(
+			ReplicatedBeginPrepareManifestCoordinator, 0, manifestTarget(0).MutationDigest,
+		),
+	})
+}
+
+// replicatedTestAppendSegments appends the canonical page sequence pages.
+func replicatedTestAppendSegments(pages []byte) ReplicatedCommand {
+	return fencedReplicatedTestCommand(ReplicatedCommand{
+		Role: ReplicatedRoleCoordinator, Operation: ReplicatedAppendManifestSegments,
+		ID: testID(), ExpectedRevision: 1,
+		PayloadKind: ReplicatedPayloadManifestSegments, Payload: pages,
+	})
 }
 
 func TestReplicatedTargetStageRoundTripCanonicalAndCompact(t *testing.T) {
@@ -99,18 +142,18 @@ func TestReplicatedCoordinatorRecordGrammarsAndTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifestStart := append(bytes.Clone(manifestCoordinator), pages[0]...)
+	if len(pages) < 2 {
+		t.Fatalf("manifest pages=%d, want at least two", len(pages))
+	}
+	beginPages := appendManifestPages(nil, pages[:min(len(pages), MaxManifestSegmentsPerCommand)])
 	cases := []ReplicatedCommand{
-		{Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageCoordinator,
-			ID: testID(), PayloadKind: ReplicatedPayloadCoordinator, Payload: inline},
-		{Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestCoordinator,
-			ID: testID(), PayloadKind: ReplicatedPayloadManifestCoordinator, Payload: manifestStart},
-		{Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestSegment,
-			ID: testID(), ExpectedRevision: 1, PayloadKind: ReplicatedPayloadManifestSegment, Payload: pages[1]},
+		replicatedTestInlineBegin(t, inline),
+		replicatedTestManifestBegin(t, manifestCoordinator, pages),
+		replicatedTestAppendSegments(pages[1]),
 		{Role: ReplicatedRoleCoordinator, Operation: ReplicatedCommitCoordinator,
 			ID: testID(), ExpectedRevision: 2, PayloadKind: ReplicatedPayloadNone},
-		{Role: ReplicatedRoleTarget, Operation: ReplicatedPrepareTarget,
-			ID: testID(), ExpectedRevision: 1, PayloadKind: ReplicatedPayloadNone},
+		{Role: ReplicatedRoleTarget, Operation: ReplicatedApplyReleaseTarget,
+			ID: testID(), ExpectedRevision: 2, PayloadKind: ReplicatedPayloadNone},
 	}
 	for i, command := range cases {
 		command = fencedReplicatedTestCommand(command)
@@ -128,10 +171,11 @@ func TestReplicatedCoordinatorRecordGrammarsAndTransitions(t *testing.T) {
 		if !bytes.Equal(view.Payload, command.Payload) || !bytes.Equal(view.Bytes(), encoded) {
 			t.Fatalf("case %d did not borrow exact bytes", i)
 		}
-		if command.Operation == ReplicatedStageManifestCoordinator {
+		if command.Operation == ReplicatedBeginPrepareManifestCoordinator {
 			coordinator, sequence, splitErr := OpenReplicatedManifestStart(view.Payload)
 			if splitErr != nil || !bytes.Equal(coordinator, manifestCoordinator) ||
-				sequence.Count() != 1 || !bytes.Equal(sequence.Bytes(), pages[0]) ||
+				sequence.Count() != min(len(pages), MaxManifestSegmentsPerCommand) ||
+				!bytes.Equal(sequence.Bytes(), beginPages) ||
 				&coordinator[0] != &view.Payload[0] ||
 				&sequence.Bytes()[0] != &view.Payload[ReplicatedManifestCoordinatorRecordBytes] {
 				t.Fatalf("manifest-start borrowed split: %v", splitErr)
@@ -190,7 +234,7 @@ func TestReplicatedCommandRejectsNonCanonicalAndMismatchedInputs(t *testing.T) {
 	}
 	for _, bad := range [][]byte{
 		append(bytes.Clone(valid), 0),
-		mutate(10, 1), mutate(20, 1), mutate(121, 1), mutate(124, 1),
+		mutate(10, 1), mutate(20, 1), mutate(121, 1),
 		mutate(128, 0),
 		mutate(5, byte(ReplicatedRoleCoordinator)),
 		mutate(7, byte(ReplicatedPayloadNone)),
@@ -206,10 +250,9 @@ func TestReplicatedCommandRejectsNonCanonicalAndMismatchedInputs(t *testing.T) {
 	inline := replicatedTestCoordinator(t)
 	inline[51] = 1 // reserved byte in the first VTC1 participant entry
 	binary.LittleEndian.PutUint32(inline[len(inline)-4:], crc32.Checksum(inline[:len(inline)-4], castagnoli))
-	if _, appendErr := AppendReplicatedCommand(nil, ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator, Payload: inline,
-	}); appendErr == nil {
+	if _, appendErr := AppendReplicatedCommand(
+		nil, replicatedTestInlineBegin(t, inline),
+	); appendErr == nil {
 		t.Fatal("accepted noncanonical embedded coordinator record")
 	}
 
@@ -232,10 +275,7 @@ func TestReplicatedCommandRejectsNonCanonicalAndMismatchedInputs(t *testing.T) {
 	if appendErr != nil {
 		t.Fatal(appendErr)
 	}
-	manifestCommand := ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadManifestCoordinator,
-	}
+	manifestCommand := replicatedTestManifestBegin(t, coordinator, pages)
 	manifestCommand.Payload = coordinator
 	if _, appendErr = AppendReplicatedCommand(nil, manifestCommand); appendErr == nil {
 		t.Fatal("accepted VTCM without atomic page zero")
@@ -244,12 +284,9 @@ func TestReplicatedCommandRejectsNonCanonicalAndMismatchedInputs(t *testing.T) {
 	if _, appendErr = AppendReplicatedCommand(nil, manifestCommand); appendErr == nil {
 		t.Fatal("accepted later page as atomic page zero")
 	}
-	later := ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestSegment,
-		ID: testID(), ExpectedRevision: 1,
-		PayloadKind: ReplicatedPayloadManifestSegment, Payload: pages[0],
-	}
-	if _, appendErr = AppendReplicatedCommand(nil, later); appendErr == nil {
+	if _, appendErr = AppendReplicatedCommand(
+		nil, replicatedTestAppendSegments(pages[0]),
+	); appendErr == nil {
 		t.Fatal("accepted page zero as a later manifest segment")
 	}
 }
@@ -290,12 +327,7 @@ func TestReplicatedCommandPreSizedAppendAllocatesZero(t *testing.T) {
 	}
 
 	descriptor, pages := buildManifest(t, 2048)
-	segment := ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestSegment,
-		ID: testID(), ExpectedRevision: 1,
-		PayloadKind: ReplicatedPayloadManifestSegment, Payload: pages[1],
-	}
-	segment = fencedReplicatedTestCommand(segment)
+	segment := replicatedTestAppendSegments(pages[1])
 	segmentDst := make([]byte, 0, replicatedCommandHeaderBytes+len(pages[1])+4)
 	if got := testing.AllocsPerRun(1000, func() {
 		var err error
@@ -314,13 +346,9 @@ func TestReplicatedCommandPreSizedAppendAllocatesZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifestPayload := append(manifestCoordinator, pages[0]...)
-	manifestStart := ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadManifestCoordinator, Payload: manifestPayload,
-	}
-	manifestStart = fencedReplicatedTestCommand(manifestStart)
-	manifestDst := make([]byte, 0, replicatedCommandHeaderBytes+len(manifestPayload)+4)
+	manifestStart := replicatedTestManifestBegin(t, manifestCoordinator, pages)
+	manifestDst := make([]byte, 0, replicatedCommandHeaderBytes+
+		len(manifestStart.Target.IntentScopes)*8+len(manifestStart.Payload)+4)
 	if got := testing.AllocsPerRun(1000, func() {
 		var appendErr error
 		manifestDst, appendErr = AppendReplicatedCommand(manifestDst[:0], manifestStart)
@@ -360,11 +388,7 @@ func TestReplicatedCommandSizeExactParityAndAllocatesZero(t *testing.T) {
 
 func TestAppendReplicatedCommandRejectsPayloadAppendRegionOverlapWithoutMutation(t *testing.T) {
 	payload := replicatedTestCoordinator(t)
-	base := ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator,
-	}
-	base = fencedReplicatedTestCommand(base)
+	base := replicatedTestInlineBegin(t, nil)
 	total := replicatedCommandHeaderBytes + len(payload) + replicatedCommandChecksumBytes
 	tests := []struct {
 		name  string
@@ -411,20 +435,14 @@ func TestValidateReplicatedCommandAllocatesZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inline, err := AppendReplicatedCommand(nil, fencedReplicatedTestCommand(ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator,
-		Payload: replicatedTestCoordinator(t),
-	}))
+	inline, err := AppendReplicatedCommand(
+		nil, replicatedTestInlineBegin(t, replicatedTestCoordinator(t)),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	descriptor, pages := buildManifest(t, 2048)
-	segment, err := AppendReplicatedCommand(nil, fencedReplicatedTestCommand(ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestSegment,
-		ID: testID(), ExpectedRevision: 1,
-		PayloadKind: ReplicatedPayloadManifestSegment, Payload: pages[1],
-	}))
+	segment, err := AppendReplicatedCommand(nil, replicatedTestAppendSegments(pages[1]))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,11 +453,9 @@ func TestValidateReplicatedCommandAllocatesZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifestStart, err := AppendReplicatedCommand(nil, fencedReplicatedTestCommand(ReplicatedCommand{
-		Role: ReplicatedRoleCoordinator, Operation: ReplicatedStageManifestCoordinator,
-		ID: testID(), PayloadKind: ReplicatedPayloadManifestCoordinator,
-		Payload: append(manifestCoordinator, pages[0]...),
-	}))
+	manifestStart, err := AppendReplicatedCommand(
+		nil, replicatedTestManifestBegin(t, manifestCoordinator, pages),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,16 +493,7 @@ func appendManifestPages(dst []byte, pages [][]byte) []byte {
 	return dst
 }
 
-func TestFusedReplicatedOperationsUseFreshCanonicalCodes(t *testing.T) {
-	if ReplicatedBeginPrepareCoordinator <= ReplicatedReleaseTarget ||
-		ReplicatedBeginPrepareManifestCoordinator <= ReplicatedReleaseTarget ||
-		ReplicatedAppendManifestSegments <= ReplicatedReleaseTarget ||
-		ReplicatedStagePrepareTarget <= ReplicatedReleaseTarget ||
-		ReplicatedApplyReleaseTarget <= ReplicatedReleaseTarget ||
-		ReplicatedAbortReleaseTarget <= ReplicatedReleaseTarget ||
-		ReplicatedApplySingleTarget <= ReplicatedReleaseTarget {
-		t.Fatal("fused operation aliases an old split operation")
-	}
+func TestFusedReplicatedTargetOperationsEncodeCanonically(t *testing.T) {
 	target := ReplicatedCommand{
 		Role: ReplicatedRoleTarget, Operation: ReplicatedStagePrepareTarget,
 		ID: testID(), PayloadKind: ReplicatedPayloadTargetStage,
@@ -527,11 +534,6 @@ func TestFusedReplicatedOperationsUseFreshCanonicalCodes(t *testing.T) {
 	direct = fencedReplicatedTestCommand(direct)
 	if _, err := AppendReplicatedCommand(nil, direct); err != nil {
 		t.Fatalf("direct operation: %v", err)
-	}
-	old := target
-	old.Operation = ReplicatedStageTarget
-	if _, err := AppendReplicatedCommand(nil, old); err == nil {
-		t.Fatal("old stage accepted fused participant ordinal")
 	}
 }
 

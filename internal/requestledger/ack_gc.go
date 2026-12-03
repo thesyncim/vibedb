@@ -79,7 +79,7 @@ func AdvanceAckGC(
 	final bool,
 ) (AckRecord, error) {
 	if err := validateAck(record); err != nil || record.GCPhase != AckGCCollecting ||
-		errOrNil(validateGCRequest(request)) != nil || request.Action != GCActionCollect ||
+		errOrNil(validateGCRequest(request)) != nil ||
 		request.ExpectedAckDigest != record.AckDigest ||
 		!nextRevision(record.Revision, revision) || nextCursor < record.GCCursor || reclaimed == 0 ||
 		reclaimed > record.PriorEncodedBytes-record.ReclaimedBytes {

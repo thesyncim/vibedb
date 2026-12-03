@@ -83,6 +83,9 @@ const rf3RecoveryAttempt = 3 * time.Second
 type rf3RecoveryDriver struct {
 	*gateway.DurableRequestRecovery
 	requests *rf3RecoveryRequests
+	// gateway is the driver's own gateway; a test that moves the catalog
+	// publishes the new one to it.
+	gateway multiGroupRF3DurableGateway
 }
 
 // rf3RecoveryRequests passes the driver's calls through to the durable
@@ -179,7 +182,7 @@ func startRF3RecoveryDriver(t *testing.T, ctx context.Context, cluster *multiGro
 		cancel()
 		done.Wait()
 	})
-	return rf3RecoveryDriver{DurableRequestRecovery: recovery, requests: requests}
+	return rf3RecoveryDriver{DurableRequestRecovery: recovery, requests: requests, gateway: through}
 }
 
 // rf3RecoveryFixture issues fresh request identities and rows for repeated

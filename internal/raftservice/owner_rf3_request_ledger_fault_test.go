@@ -16,7 +16,26 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
+// A gateway lost right after one wave's PutPending, Advance, or payload
+// cleanup applied leaves the wave's ledger rows at exactly that cut. A
+// replacement gateway resumes the request from it: a wave lost after
+// PutPending proposes its participant command and advances, one lost after
+// Advance moves on from the settled continuation and cleans up the payload,
+// and one lost after cleanup starts the next wave.
 func TestTwoGatewayDurableSQLRF3RecoversUnfinishedWaveWithDefaultPinSpan(t *testing.T) {
+	for _, lost := range []struct {
+		name      string
+		operation requestledger.Operation
+	}{
+		{"after PutPending", requestledger.OperationPutPending},
+		{"after Advance", requestledger.OperationAdvance},
+		{"after payload cleanup", requestledger.OperationCleanupPayload},
+	} {
+		t.Run(lost.name, func(t *testing.T) { testTwoGatewayRecoversUnfinishedWave(t, lost.operation) })
+	}
+}
+
+func testTwoGatewayRecoversUnfinishedWave(t *testing.T, lost requestledger.Operation) {
 	cluster := newMultiGroupRF3Cluster(t, multiGroupRF3MaxGroups)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
@@ -78,11 +97,11 @@ func TestTwoGatewayDurableSQLRF3RecoversUnfinishedWaveWithDefaultPinSpan(t *test
 			waitRequestLedgerRF3GroupsReady(t, ctx, cluster, removed)
 		}
 	}
-	// Lose the caller after pin acquisition and durable route intent, before a
+	// Lose the caller after the selected wave step applied, before a
 	// terminal result exists. The replacement has a distinct controller and no
 	// copy of the old gateway's journals. No unrelated workload advances leases.
 	waitRequestLedgerRF3GroupsReady(t, ctx, cluster, nil)
-	gatewayA.client.armLostResponse(requestledger.OperationRecordRoutePinAcquiredPutPending)
+	gatewayA.client.armLostResponse(lost)
 	_, err = execute(gatewayA, nil)
 	if err == nil || !gatewayA.client.callerDisconnected() {
 		gatewayA.client.logRecentSettlements(t)

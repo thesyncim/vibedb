@@ -15,6 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -187,34 +188,6 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 	if err != nil {
 		return DurableRequestTerminalResult{}, err
 	}
-	// OperationAdvance moves the cursor before releasing its physical route.
-	// Recover that retained release first; neither payload cleanup nor skipping
-	// to the next ordinal is legal while the old route is still outstanding.
-	// Only Advance installs CleanupBuildDigest and OutstandingRoutePinDigest.
-	// Require its retained payload witness explicitly; an acquired/pending route
-	// without that witness resumes through the current ordinal's staged path.
-	if head.CleanupBuildDigest != (requestledger.Digest{}) &&
-		(head.OutstandingRoutePinDigest != (requestledger.Digest{}) || head.CleanupNextChunk == 0) {
-		stage = "advanced wave recovery"
-		execution, err = runner.refreshExecutionPin(ctx, execution)
-		if err != nil {
-			return DurableRequestTerminalResult{}, err
-		}
-		pinHold.Update(execution)
-		recovery, ok := runner.waves.(interface {
-			ResumeAdvancedWave(context.Context, DurableRequestTypedExecutionContext) error
-		})
-		if !ok {
-			return DurableRequestTerminalResult{}, ErrDurableRequestUnresolved
-		}
-		if err = recovery.ResumeAdvancedWave(ctx, execution); err != nil {
-			return DurableRequestTerminalResult{}, err
-		}
-		head, continuation, err = runner.openProgress(ctx, execution)
-		if err != nil {
-			return DurableRequestTerminalResult{}, err
-		}
-	}
 	if head.CleanupBuildDigest != (requestledger.Digest{}) {
 		stage = "payload cleanup"
 		if _, err = runner.payloads.Cleanup(ctx, execution.Home, execution.Key.RequestKey); err != nil {
@@ -331,7 +304,13 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		}
 	}
 	stage = "manifest begin"
-	if err = progress.beginManifest(ctx, descriptor, coordinator, coordinatorRoute); err != nil {
+	if head.NextStepOrdinal >= manifestCommands {
+		// The coordinator holds the manifest; its recorded descriptor is the
+		// one recovered above. A rebuild from the current routes could
+		// differ from it in a participant's route reference once that
+		// participant's group took a topology step, and nothing of it is sent.
+		progress.ordinal = manifestCommands
+	} else if err = progress.beginManifest(ctx, descriptor, coordinator, coordinatorRoute); err != nil {
 		return DurableRequestTerminalResult{}, err
 	}
 	stage = "participant prepare"
@@ -339,6 +318,10 @@ func (runner *DurableRequestDistributedRunner) RunTyped(
 		return DurableRequestTerminalResult{}, err
 	}
 	stage = "coordinator decision"
+	if execution.Recipe.TargetCount > 1 && !progress.state.conflict && progress.state.refusal == 0 &&
+		qualificationAbandonDecision() {
+		return DurableRequestTerminalResult{}, errDurableRequestQualificationAbandoned
+	}
 	if err = progress.decide(ctx, coordinator, coordinatorRoute, uint64(descriptor.SegmentCount)); err != nil {
 		return DurableRequestTerminalResult{}, err
 	}
@@ -509,7 +492,11 @@ func (progress *durableDistributedProgress) prepare(
 				switch code {
 				case replicatedstate.ResultApplied:
 					return progress.state.notePrepare(value.Timestamp)
-				case replicatedstate.ResultIndexConflict:
+				case replicatedstate.ResultIndexConflict, replicatedstate.ResultWrongShard:
+					// A wrong-shard vote is a group that no longer owns the
+					// wave's keys: a split moved them to a child after the wave
+					// was sealed. The group kept only a vote witness and wrote
+					// nothing, so the request takes the abort branch.
 					progress.state.conflict = true
 					return nil
 				default:
@@ -594,12 +581,12 @@ func (progress *durableDistributedProgress) recoverPreparedPrefix(
 					if err := progress.state.notePrepare(result.Records[0].PrepareTimestamp); err != nil {
 						return err
 					}
-				case distributedtxn.TargetReleased, distributedtxn.TargetAborted:
+				case distributedtxn.TargetReleased:
 					// A fused prepare conflict (ResultIndexConflict) persists a
 					// compact TargetReleased witness (rev=3), and a partial abort
-					// may already have transitioned a target to TargetAborted or
-					// TargetReleased. Preserve the abort branch so decide() aborts
-					// the coordinator and finish() unlocks earlier prepared targets.
+					// may already have released a target. Preserve the abort
+					// branch so decide() aborts the coordinator and finish()
+					// unlocks earlier prepared targets.
 					progress.state.conflict = true
 				default:
 					return ErrDurableRequestConflict
@@ -849,10 +836,6 @@ type durableDistributedProgress struct {
 	// nextObservation is the head and build state the previous wave's
 	// verified cleanup left for the next ordinal.
 	nextObservation *DurableRequestPayloadObservation
-	// settledRoutePin names the released route pin whose session the previous
-	// wave of this drive retired and released, so the next wave does not
-	// clean it again.
-	settledRoutePin requestledger.Digest
 }
 
 func (progress *durableDistributedProgress) measureManifest(
@@ -929,7 +912,7 @@ func (progress *durableDistributedProgress) beginManifest(
 		}
 		_, err = progress.command(ctx, coordinator, coordinatorRoute, control, coordinator.Batches,
 			func(code uint32, value replicatedstate.TransactionCompletionResult) error {
-				if code == replicatedstate.ResultIndexConflict {
+				if code == replicatedstate.ResultIndexConflict || code == replicatedstate.ResultWrongShard {
 					progress.state.conflict = true
 					return nil
 				}
@@ -1098,23 +1081,29 @@ func (progress *durableDistributedProgress) command(
 		LogicalTarget: logical, Identity: progress.execution.Recipe.Identity,
 		Tenant:            progress.execution.Recipe.Tenant,
 		PinID:             progress.execution.Recipe.Contract.PinID,
-		GateEpoch:         lease.ControllerEpoch,
-		Binding:           requestledger.Digest(progress.execution.Recipe.Contract.PinDigest),
 		ExecutionPinRoute: progress.execution.ExecutionPinRoute,
 		ExecutionPinLease: progress.execution.ExecutionPinLease,
 		CommandEpoch:      commandEpoch,
 		Observation:       observation,
-		SettledRoutePin:   progress.settledRoutePin,
 		Ordinal:           ordinal, Target: target, Command: exact,
 	}
 	if progress.pinHold != nil {
 		wave.Renewed = progress.pinHold.Renewed
 	}
-	progress.settledRoutePin = requestledger.Digest{}
-	wave.Settle = func(observation []byte) (uint32, []byte, error) {
-		code, value, decodeErr := durableDistributedCompletion(exact, control, observation)
+	wave.Settle = func(proposal, observation []byte) (uint32, []byte, error) {
+		// The group answered proposal, which is the staged wave (perhaps
+		// under newer fences); exact is this attempt's rebuild, which can
+		// differ from it in route-derived content and lost to it.
+		code, value, decodeErr := durableDistributedCompletion(proposal, control, observation)
 		if decodeErr != nil {
 			return 0, nil, decodeErr
+		}
+		if code == replicatedstate.ResultStaleFence {
+			// A topology step applied between the wave's admission and its
+			// apply. The group recorded nothing for the wave; the next
+			// attempt proposes it under the group's newer fences.
+			return 0, nil, fmt.Errorf("%w: %w: wave %d refused as a stale fence at apply",
+				ErrDurableRequestRouteMismatch, raftservice.ErrServingFence, ordinal)
 		}
 		if settleErr := settle(code, value); settleErr != nil {
 			return 0, nil, settleErr
@@ -1151,9 +1140,7 @@ func (progress *durableDistributedProgress) command(
 		}
 		progress.pinHold.Update(progress.execution)
 		wave.ExecutionPinRoute, wave.ExecutionPinLease = progress.execution.ExecutionPinRoute, progress.execution.ExecutionPinLease
-		wave.GateEpoch = wave.ExecutionPinLease.ControllerEpoch
 	}
-	progress.settledRoutePin = waveResult.SettledRoutePin
 	stage = "payload cleanup"
 	if store, ok := progress.runner.payloads.(interface {
 		CleanupFrom(context.Context, DurableRequestLedgerHome, requestledger.RequestKey, DurableRequestLifecycleRow) (DurableRequestLifecycleRow, bool, error)
@@ -1164,7 +1151,7 @@ func (progress *durableDistributedProgress) command(
 		}
 		// The next wave starts from the verified head and the build row this
 		// cleanup deleted, instead of reading both again.
-		if final.Found && (buildDeleted || waveResult.PayloadBuildDeleted) && final.Head.NextStepOrdinal == ordinal+1 {
+		if final.Found && buildDeleted && final.Head.NextStepOrdinal == ordinal+1 {
 			progress.nextObservation = &DurableRequestPayloadObservation{Ordinal: ordinal + 1, Head: final}
 		}
 	} else if _, err = progress.runner.payloads.Cleanup(ctx, progress.execution.Home, progress.execution.Key.RequestKey); err != nil {

@@ -310,7 +310,16 @@ func TestDurableRequestDynamicPayloadReopensExactChunksAndRejectsReplacement(t *
 		!bytes.Equal(reopened.Target, target) || !bytes.Equal(reopened.Command, command) {
 		t.Fatal("reopened payload changed exact bytes")
 	}
-	_, err = store.Stage(context.Background(), home, key, ledger.head.NextStepOrdinal, target, append(bytes.Clone(command), 1), 1)
+	// Different bytes for the same wave lose to the sealed build: the stage
+	// returns the bytes the ledger holds and writes nothing.
+	loser, err := store.Stage(context.Background(), home, key, ledger.head.NextStepOrdinal, target, append(bytes.Clone(command), 1), 1)
+	if err != nil || loser.Build != payload.Build || !bytes.Equal(loser.Bytes, payload.Bytes) {
+		t.Fatalf("replacement stage = %+v, %v; want the sealed build", loser.Build, err)
+	}
+	// A different target never adopts another group's wave.
+	otherTarget := bytes.Clone(target)
+	otherTarget[0] ^= 0xff
+	_, err = store.Stage(context.Background(), home, key, ledger.head.NextStepOrdinal, otherTarget, command, 1)
 	requireDurableRequestStall(t, err, DurableRequestStallPayloadMismatch)
 	chunk := ledger.chunks[1]
 	chunk.Data = bytes.Clone(chunk.Data)

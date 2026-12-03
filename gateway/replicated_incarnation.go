@@ -113,8 +113,7 @@ func bindReplicatedObservation(route ReplicatedRoute, endpoint ReplicatedEndpoin
 		// The authenticated physical identity matches, but its serving contract
 		// has changed. Reject this route and let the caller refresh the certified
 		// catalog; never adopt command authority from a probe response.
-		return ReplicatedEndpoint{}, fmt.Errorf("%w: observed command differs: catalog=%+v replica=%+v",
-			errors.Join(ErrReplicatedRoute, raftservice.ErrServingFence), route.Command, fence.Command)
+		return ReplicatedEndpoint{}, replicatedStaleRoute(route, fence.Command)
 	}
 	endpoint.NodeIncarnation = fence.NodeIncarnation
 	return endpoint, nil

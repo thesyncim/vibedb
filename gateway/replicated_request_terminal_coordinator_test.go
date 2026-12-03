@@ -239,35 +239,23 @@ func terminalCoordinatorFixture(t testing.TB) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	routePin, err := requestledger.NewRoutePinAcquiring(
-		head, head.PinID, lifecycleDigest("route-binding"), lifecycleDigest("physical"),
-		[]byte("acquire"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	routePin, err = requestledger.RecordVerifiedRoutePinAcquired(routePin, 2, []byte("acquired"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	step := requestledger.StepRef{
 		TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
 		TargetOffset: 0, TargetLength: 8, CommandOffset: 8, CommandLength: 16,
 		TargetDigest: lifecycleDigest("target"), CommandDigest: lifecycleDigest("command"),
 	}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(
-		head, requestledger.PayloadBuildRecord{}, head.Revision+1, routePin,
-		[]requestledger.StepRef{step},
+	pending, err := requestledger.NewPendingWave(
+		head, requestledger.PayloadBuildRecord{}, head.Revision+1, []requestledger.StepRef{step},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}, routePin)
+	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	continuation, err := requestledger.NewContinuation(
-		head, pending, routePin, head.Revision+1, 9, cursor, []byte("settled"),
+		head, pending, head.Revision+1, 9, cursor, []byte("settled"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -276,21 +264,6 @@ func terminalCoordinatorFixture(t testing.TB) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	intent := routePin
-	routePin, err = requestledger.BeginRoutePinRelease(routePin, 3, []byte("release"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	intent = routePin
-	routePin, err = requestledger.RecordVerifiedRoutePinReleased(routePin, 4, []byte("released"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.MarkRoutePinReleased(head, routePin, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = intent
 	homePoint, _ := requestledger.Home(key)
 	var ack requestledger.AckToken
 	copy(ack[:], []byte("terminal-ack-capability-00000001"))

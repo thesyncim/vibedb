@@ -17,9 +17,8 @@ const (
 	StorageContinuation byte = 6
 	StoragePayloadChunk byte = 7
 	StoragePayloadBuild byte = 8
-	StorageRoutePin     byte = 9
-	StoragePrepared     byte = 10
-	StorageSchemaPin    byte = 11
+	StoragePrepared     byte = 9
+	StorageSchemaPin    byte = 10
 
 	FixedStorageKeyBytes   = 2 + 32 + 32
 	PageStorageKeyBytes    = FixedStorageKeyBytes + 8
@@ -55,9 +54,6 @@ func AppendPayloadChunkKey(dst []byte, home LedgerHome, key, content Digest, ord
 
 func AppendPayloadBuildKey(dst []byte, home LedgerHome, key Digest) []byte {
 	return appendFixedStorageKey(dst, StoragePayloadBuild, home, key)
-}
-func AppendRoutePinKey(dst []byte, home LedgerHome, key Digest) []byte {
-	return appendFixedStorageKey(dst, StorageRoutePin, home, key)
 }
 func AppendPreparedTerminalKey(dst []byte, home LedgerHome, key Digest) []byte {
 	return appendFixedStorageKey(dst, StoragePrepared, home, key)
@@ -117,7 +113,7 @@ func OpenStorageKey(raw []byte) (StorageKeyView, error) {
 		}
 		view.Ordinal = binary.BigEndian.Uint64(raw[98:106])
 	case StorageHead, StoragePending, StorageTerminal, StorageAck, StorageContinuation,
-		StoragePayloadBuild, StorageRoutePin, StoragePrepared, StorageSchemaPin:
+		StoragePayloadBuild, StoragePrepared, StorageSchemaPin:
 		if len(raw) != FixedStorageKeyBytes {
 			return StorageKeyView{}, ErrCorrupt
 		}

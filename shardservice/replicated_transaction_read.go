@@ -423,8 +423,6 @@ func validReplicatedTargetAffectedRows(
 	record replicatedstate.TransactionRecoveryRecord,
 ) bool {
 	switch state {
-	case distributedtxn.TargetApplied:
-		return record.AffectedRowsValid
 	case distributedtxn.TargetReleased:
 		return record.AffectedRowsValid || record.AffectedRows == 0
 	default:

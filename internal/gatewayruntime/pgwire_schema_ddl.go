@@ -487,8 +487,18 @@ func (r *gatewaySchemaDDLRuntime) openGateSession(ctx context.Context,
 
 func (r *gatewaySchemaDDLRuntime) acquireGate(ctx context.Context,
 	operation [32]byte, route gateway.ReplicatedRoute,
-) (gatewaySchemaDDLGate, error) {
+) (acquired gatewaySchemaDDLGate, resultErr error) {
 	identity, binding := gatewaySchemaDDLGateIdentity(operation, route.Group)
+	// A gate this call fails to return is not in the caller's release list,
+	// so a drain it began (or may have begun) is released here, with a context
+	// that outlives the caller's cancellation. A failed release is retried by
+	// Recover from the operation's journal directory, which openGateSession
+	// creates before any BeginExclusive is sent.
+	defer func() {
+		if resultErr != nil {
+			resultErr = errors.Join(resultErr, r.releaseAbandonedDrain(ctx, operation, route.Group))
+		}
+	}()
 	observed, err := r.executor.ReadRouteGate(ctx, route, 1)
 	if err != nil {
 		return gatewaySchemaDDLGate{}, err
@@ -550,6 +560,141 @@ func (r *gatewaySchemaDDLRuntime) acquireGate(ctx context.Context,
 		case <-ticker.C:
 		}
 	}
+}
+
+// releaseAbandonedDrain releases operation's drain on group when no durable
+// step of the operation still needs it: the replicated operation record has
+// not reached Running (the no-return boundary, after which the source cut
+// stays fenced until activation) and the catalog holds no pending table
+// retirement of it (whose old gates stay fenced until publication). A drain
+// another operation owns, or none, is left alone. It runs on a context
+// detached from ctx's cancellation and bounded on its own.
+func (r *gatewaySchemaDDLRuntime) releaseAbandonedDrain(ctx context.Context,
+	operation [32]byte, group raftmember.GroupKey,
+) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	record, err := r.authority.ReadOperation(ctx, operation)
+	if err == nil && record.Kind == gateway.ReplicatedOperationSchema &&
+		record.State == gateway.ReplicatedOperationRunning {
+		return nil
+	}
+	if err != nil && !errors.Is(err, gateway.ErrReplicatedOperationMissing) {
+		return fmt.Errorf("read schema operation for abandoned drain release: %w", err)
+	}
+	current, err := r.authority.Read(ctx)
+	if err != nil {
+		return fmt.Errorf("read schema catalog for abandoned drain release: %w", err)
+	}
+	if _, pending, found := current.PendingProvisionedTableRetirement(); found && pending == operation {
+		return nil
+	}
+	for _, descriptor := range current.ReplicatedShardDescriptors() {
+		if descriptor.Group != group {
+			continue
+		}
+		var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
+		route, ok := current.ResolveReplicatedRoute(descriptor.Distribution, descriptor.Shard, replicas[:0])
+		if !ok || route.Group != group {
+			return gateway.ErrReplicatedRoute
+		}
+		observed, err := r.executor.ReadRouteGate(ctx, route, 1)
+		if err != nil {
+			return fmt.Errorf("observe abandoned schema drain: %w", err)
+		}
+		identity, binding := gatewaySchemaDDLGateIdentity(operation, group)
+		drain := observed.Status.Drain
+		if drain.Identity != identity || drain.Binding != binding ||
+			drain.State != routegate.DrainPending && drain.State != routegate.DrainActive {
+			return nil
+		}
+		session, err := r.openGateSession(ctx, operation, route, "release-abandoned")
+		if err != nil {
+			return err
+		}
+		command := routegate.Command{Operation: routegate.OperationReleaseExclusive,
+			Epoch: drain.Epoch, Identity: identity, Binding: binding}
+		releaseErr := r.retryDirectoryAuthorization(ctx, func() error {
+			_, routeErr := session.RouteGate(ctx, command)
+			return routeErr
+		})
+		if releaseErr = errors.Join(releaseErr, session.RetireReleaseAndDestroy(ctx)); releaseErr != nil {
+			return releaseErr
+		}
+		observed, err = r.executor.ReadRouteGate(ctx, route, observed.Applied)
+		if err != nil {
+			return fmt.Errorf("observe released schema drain: %w", err)
+		}
+		if after := observed.Status.Drain; after.Identity == identity &&
+			(after.State == routegate.DrainPending || after.State == routegate.DrainActive) {
+			return fmt.Errorf("abandoned schema drain refused its release: %w", gateway.ErrSchemaRolloutConflict)
+		}
+		return nil
+	}
+	return nil
+}
+
+// releaseOrphanedDrains is the reclaimer of drains whose DDL ended between
+// BeginExclusive and its operation record without releasing them (a crash,
+// or a release that failed). Every BeginExclusive is preceded by the
+// operation's journal directory and a gate-session journal named after the
+// group's ID, so the directory leads here to every group the operation may
+// have drained. A directory whose replicated operation record exists is the
+// main Recover loop's (or, for a table drop, recoverRetainedTableDrop's).
+func (r *gatewaySchemaDDLRuntime) releaseOrphanedDrains(ctx context.Context) error {
+	entries, err := os.ReadDir(r.journal)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	const maxRetainedSchemaOperations = 4096
+	if len(entries) > maxRetainedSchemaOperations {
+		return gateway.ErrSchemaRolloutConflict
+	}
+	current, err := r.authority.Read(ctx)
+	if err != nil {
+		return err
+	}
+	drops := make(map[[32]byte]struct{})
+	for _, profile := range current.ReplicatedTableProfiles() {
+		if operation, dropErr := gatewayTableDropOperation(current, profile.Table); dropErr == nil {
+			drops[operation] = struct{}{}
+		}
+	}
+	var releaseErr error
+	for _, entry := range entries {
+		raw, decodeErr := hex.DecodeString(entry.Name())
+		if !entry.IsDir() || decodeErr != nil || len(raw) != sha256.Size {
+			continue
+		}
+		operation := [32]byte(raw)
+		if _, drop := drops[operation]; drop {
+			continue
+		}
+		if _, readErr := r.authority.ReadOperation(ctx, operation); !errors.Is(readErr, gateway.ErrReplicatedOperationMissing) {
+			if readErr != nil {
+				releaseErr = errors.Join(releaseErr, readErr)
+			}
+			continue
+		}
+		sessions, readErr := os.ReadDir(filepath.Join(r.journal, entry.Name()))
+		if readErr != nil {
+			releaseErr = errors.Join(releaseErr, readErr)
+			continue
+		}
+		for _, descriptor := range current.ReplicatedShardDescriptors() {
+			prefix := hex.EncodeToString(descriptor.Group.GroupID[:]) + "-"
+			named := slices.ContainsFunc(sessions, func(session os.DirEntry) bool {
+				return len(session.Name()) > len(prefix) && session.Name()[:len(prefix)] == prefix
+			})
+			if named {
+				releaseErr = errors.Join(releaseErr, r.releaseAbandonedDrain(ctx, operation, descriptor.Group))
+			}
+		}
+	}
+	return releaseErr
 }
 
 // releaseCompletedSchemaGate reconciles the narrow crash cut where the target
@@ -636,6 +781,9 @@ func (r *gatewaySchemaDDLRuntime) Recover(ctx context.Context) error {
 	ctx, err := serviceauthz.WithAuthority(ctx, r.principal)
 	if err != nil {
 		return err
+	}
+	if err := r.releaseOrphanedDrains(ctx); err != nil {
+		return fmt.Errorf("release orphaned schema drains: %w", err)
 	}
 	operations, err := r.authority.ReadOperationIDs(ctx)
 	if err != nil {

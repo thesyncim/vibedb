@@ -22,71 +22,75 @@ func requireReason(t testing.TB, outcome Outcome, reason Reason, mutated bool) {
 	}
 }
 
-func TestReleaseTombstonePreventsDelayedAcquireResurrection(t *testing.T) {
-	machine := mustMachine(t, 1, 8)
-	acquire := testCommand(OperationAcquireShared, 1, 10)
-	release := testCommand(OperationReleaseShared, 1, 10)
-	requireReason(t, machine.Apply(release), ReasonReleased, true)
-	requireReason(t, machine.Apply(acquire), ReasonAlreadyReleased, false)
-	requireReason(t, machine.Apply(release), ReasonAlreadyReleased, false)
-	status := machine.Status()
-	if status.ActivePins != 0 || status.ReleasedPins != 1 ||
-		status.RetainedRecords != 1 || status.Revision != 1 {
-		t.Fatalf("status = %+v", status)
+// seedPins installs retained pin records directly. No command creates a pin;
+// the stored gate image still carries the record section, so its codecs,
+// restore checks, and compaction are exercised over seeded records.
+func seedPins(t testing.TB, machine *Machine, records ...PinRecord) {
+	t.Helper()
+	for _, record := range records {
+		if _, duplicate := machine.pins[record.Identity]; duplicate {
+			t.Fatalf("duplicate seeded pin %x", record.Identity)
+		}
+		machine.pins[record.Identity] = storedPin{
+			Binding: record.Binding, Epoch: record.Epoch, State: record.State,
+		}
+		switch record.State {
+		case PinHeld:
+			machine.activePins++
+		case PinReleased:
+			machine.releasedPins++
+		default:
+			t.Fatalf("seeded pin state %d", record.State)
+		}
+		machine.retainedPins++
 	}
-
-	conflict := acquire
-	conflict.Binding = testBinding(11)
-	requireReason(t, machine.Apply(conflict), ReasonIdentityConflict, false)
 }
 
-func TestExclusiveDrainWaitsBlocksAndAdvancesEpoch(t *testing.T) {
-	machine := mustMachine(t, 5, 16)
-	first := testCommand(OperationAcquireShared, 5, 1)
-	second := testCommand(OperationAcquireShared, 5, 2)
-	requireReason(t, machine.Apply(first), ReasonAcquired, true)
-	requireReason(t, machine.Apply(second), ReasonAcquired, true)
-	drain := testCommand(OperationBeginExclusive, 5, 99)
-	requireReason(t, machine.Apply(drain), ReasonDrainPending, true)
-	requireReason(t, machine.Apply(drain), ReasonIdempotent, false)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 5, 3)), ReasonBlockedByDrain, false)
-
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 5, 1)), ReasonReleased, true)
-	if machine.Status().Drain.State != DrainPending {
-		t.Fatalf("drain advanced before final pin: %+v", machine.Status())
+func testPin(epoch, value uint64, state PinState) PinRecord {
+	return PinRecord{
+		Identity: testIdentity(value), Binding: testBinding(value), Epoch: epoch, State: state,
 	}
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 5, 2)), ReasonReleased, true)
-	if machine.Status().Drain.State != DrainActive {
+}
+
+func TestExclusiveDrainActivatesReleasesAndAdvancesEpoch(t *testing.T) {
+	machine := mustMachine(t, 5, 16)
+	drain := testCommand(OperationBeginExclusive, 5, 99)
+	requireReason(t, machine.Apply(drain), ReasonDrainAcquired, true)
+	requireReason(t, machine.Apply(drain), ReasonIdempotent, false)
+	if !machine.Draining() || machine.Status().Drain.State != DrainActive {
 		t.Fatalf("drain did not activate: %+v", machine.Status())
 	}
 	requireReason(t, machine.Apply(testCommand(OperationBeginExclusive, 5, 100)), ReasonIdentityConflict, false)
+	conflict := testCommand(OperationReleaseExclusive, 5, 99)
+	conflict.Binding = testBinding(101)
+	requireReason(t, machine.Apply(conflict), ReasonIdentityConflict, false)
+	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 5}), ReasonDrainBusy, false)
 
 	finish := testCommand(OperationReleaseExclusive, 5, 99)
 	requireReason(t, machine.Apply(finish), ReasonDrainReleased, true)
 	requireReason(t, machine.Apply(finish), ReasonIdempotent, false)
 	status := machine.Status()
-	if status.Epoch != 6 || status.ActivePins != 0 || status.ReleasedPins != 2 ||
-		status.RetainedRecords != 2 || status.Drain.State != DrainReleased {
+	if status.Epoch != 6 || status.ActivePins != 0 || status.RetainedRecords != 0 ||
+		status.Drain.State != DrainReleased || machine.Draining() {
 		t.Fatalf("released drain status = %+v", status)
 	}
-	// The drain's epoch bump makes bounded incremental removal of old
-	// tombstones safe without making drain release proportional to concurrency.
-	requireReason(t, machine.Apply(first), ReasonStaleEpoch, false)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 6, 3)), ReasonAcquired, true)
+	requireReason(t, machine.Apply(drain), ReasonStaleEpoch, false)
+	requireReason(t, machine.Apply(testCommand(OperationReleaseExclusive, 6, 7)), ReasonIdentityConflict, false)
+	requireReason(t, machine.Apply(testCommand(OperationBeginExclusive, 6, 7)), ReasonDrainAcquired, true)
+}
+
+func TestReleaseExclusiveWithoutDrainIsNotFound(t *testing.T) {
+	machine := mustMachine(t, 2, 4)
+	requireReason(t, machine.Apply(testCommand(OperationReleaseExclusive, 2, 1)), ReasonNotFound, false)
+	requireReason(t, machine.Apply(testCommand(OperationReleaseExclusive, 1, 1)), ReasonStaleEpoch, false)
 }
 
 func TestCompactionReclaimsOneDeterministicTombstonePerTransition(t *testing.T) {
 	machine := mustMachine(t, 1, 8)
-	commands := []Command{
-		testCommand(OperationReleaseShared, 1, 3),
-		testCommand(OperationReleaseShared, 1, 1),
-		testCommand(OperationReleaseShared, 1, 2),
-	}
-	for i := range commands {
-		requireReason(t, machine.Apply(commands[i]), ReasonReleased, true)
-	}
+	seedPins(t, machine,
+		testPin(1, 3, PinReleased), testPin(1, 1, PinReleased), testPin(1, 2, PinReleased))
 	candidate, found := machine.CompactCandidate()
-	if !found || candidate != commands[1].Identity {
+	if !found || candidate != testIdentity(1) {
 		t.Fatalf("candidate = %x, %v", candidate, found)
 	}
 	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 1}), ReasonCompacted, true)
@@ -94,97 +98,50 @@ func TestCompactionReclaimsOneDeterministicTombstonePerTransition(t *testing.T) 
 	if status.Epoch != 2 || status.ReleasedPins != 2 || status.RetainedRecords != 2 {
 		t.Fatalf("one compact = %+v", status)
 	}
-	if _, retained := machine.Pin(candidate); retained {
+	if _, retained := machine.pins[candidate]; retained {
 		t.Fatal("deterministic candidate survived compact")
 	}
 }
 
-func TestEpochCompactionReclaimsOnlyReleasedPins(t *testing.T) {
+func TestCompactionReclaimsOnlyReleasedPinsAndClearsReleasedDrain(t *testing.T) {
 	machine := mustMachine(t, 1, 4)
-	held := testCommand(OperationAcquireShared, 1, 1)
-	released := testCommand(OperationAcquireShared, 1, 2)
-	requireReason(t, machine.Apply(held), ReasonAcquired, true)
-	requireReason(t, machine.Apply(released), ReasonAcquired, true)
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 1, 2)), ReasonReleased, true)
+	seedPins(t, machine, testPin(1, 1, PinHeld), testPin(1, 2, PinReleased))
 	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 1}), ReasonCompacted, true)
 	status := machine.Status()
 	if status.Epoch != 2 || status.ActivePins != 1 || status.ReleasedPins != 0 || status.RetainedRecords != 1 {
 		t.Fatalf("compacted status = %+v", status)
 	}
-	if _, found := machine.Pin(released.Identity); found {
-		t.Fatal("released tombstone survived compaction")
+	if record, found := machine.pins[testIdentity(1)]; !found || record.State != PinHeld {
+		t.Fatalf("held pin = %+v, %t", record, found)
 	}
-	if record, found := machine.Pin(held.Identity); !found || record.Epoch != 1 || record.State != PinHeld {
-		t.Fatalf("active old-epoch pin = %+v, %t", record, found)
-	}
-	// A delayed old acquire cannot resurrect the reclaimed record.
-	requireReason(t, machine.Apply(released), ReasonStaleEpoch, false)
-	// An existing old-epoch pin can still release after admission advanced.
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 1, 1)), ReasonReleased, true)
-	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 2}), ReasonCompacted, true)
-	if machine.Status().RetainedRecords != 0 || machine.Status().Epoch != 3 {
-		t.Fatalf("second compact = %+v", machine.Status())
+	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 1}), ReasonStaleEpoch, false)
+
+	empty := mustMachine(t, 3, 4)
+	requireReason(t, empty.Apply(testCommand(OperationBeginExclusive, 3, 9)), ReasonDrainAcquired, true)
+	requireReason(t, empty.Apply(testCommand(OperationReleaseExclusive, 3, 9)), ReasonDrainReleased, true)
+	requireReason(t, empty.Apply(Command{Operation: OperationCompactReleased, Epoch: 4}), ReasonCompacted, true)
+	if got := empty.Status(); got.Epoch != 5 || got.Drain != (DrainRecord{}) {
+		t.Fatalf("compaction kept the released drain: %+v", got)
 	}
 }
 
-func TestNewEpochDrainWaitsForActiveOldEpochPin(t *testing.T) {
-	machine := mustMachine(t, 1, 8)
-	oldHeld := testCommand(OperationAcquireShared, 1, 1)
-	oldReleased := testCommand(OperationReleaseShared, 1, 2)
-	requireReason(t, machine.Apply(oldHeld), ReasonAcquired, true)
-	requireReason(t, machine.Apply(oldReleased), ReasonReleased, true)
-	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 1}), ReasonCompacted, true)
-	if machine.Status().Epoch != 2 || machine.Status().ActivePins != 1 {
-		t.Fatalf("post-compact status = %+v", machine.Status())
-	}
-	// Compaction removed the old tombstone, but its epoch fence permanently
-	// rejects a delayed old acquire.
-	delayedAcquire := testCommand(OperationAcquireShared, 1, 2)
-	requireReason(t, machine.Apply(delayedAcquire), ReasonStaleEpoch, false)
-
-	// A drain in the new admission epoch still observes the older live pin.
-	drain := testCommand(OperationBeginExclusive, 2, 99)
+func TestDrainBegunOverHeldPinStaysPending(t *testing.T) {
+	machine := mustMachine(t, 1, 4)
+	seedPins(t, machine, testPin(1, 1, PinHeld))
+	drain := testCommand(OperationBeginExclusive, 1, 99)
 	requireReason(t, machine.Apply(drain), ReasonDrainPending, true)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 2, 3)), ReasonBlockedByDrain, false)
-	if machine.Status().Drain.State != DrainPending {
-		t.Fatalf("new-epoch drain skipped old pin: %+v", machine.Status())
+	if machine.Status().Drain.State != DrainPending || !machine.Draining() {
+		t.Fatalf("drain over a held pin = %+v", machine.Status())
 	}
-	// The old pin releases with the epoch durably stored in its own record.
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 1, 1)), ReasonReleased, true)
-	if machine.Status().Drain.State != DrainActive {
-		t.Fatalf("drain did not activate after old pin release: %+v", machine.Status())
-	}
-	requireReason(t, machine.Apply(testCommand(OperationReleaseExclusive, 2, 99)), ReasonDrainReleased, true)
-}
-
-func TestCapacityIsShardStateBoundNotRequestTargetField(t *testing.T) {
-	machine := mustMachine(t, 1, 2)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 1, 1)), ReasonAcquired, true)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 1, 2)), ReasonAcquired, true)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 1, 3)), ReasonCapacity, false)
-	// Control transitions for admitted records remain possible at capacity.
-	requireReason(t, machine.Apply(testCommand(OperationReleaseShared, 1, 1)), ReasonReleased, true)
-	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: 1}), ReasonCompacted, true)
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 2, 3)), ReasonAcquired, true)
-}
-
-func TestCommandsStreamBeyondSmallBatchWidths(t *testing.T) {
-	const targets = 4096
-	machine := mustMachine(t, 1, targets)
-	for ordinal := uint64(1); ordinal <= targets; ordinal++ {
-		requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 1, ordinal)), ReasonAcquired, true)
-	}
-	if machine.Status().ActivePins != targets {
-		t.Fatalf("active pins = %d, want %d", machine.Status().ActivePins, targets)
-	}
+	requireReason(t, machine.Apply(testCommand(OperationReleaseExclusive, 1, 99)), ReasonDrainBusy, false)
 }
 
 func TestPreviewIsAllocationFreeNonMutatingAndMatchesApply(t *testing.T) {
 	machine := mustMachine(t, 1, 8)
-	acquire := testCommand(OperationAcquireShared, 1, 1)
+	begin := testCommand(OperationBeginExclusive, 1, 9)
 	if allocs := testing.AllocsPerRun(1000, func() {
-		outcome := machine.Preview(acquire)
-		if outcome.Reason != ReasonAcquired || !outcome.Mutated {
+		outcome := machine.Preview(begin)
+		if outcome.Reason != ReasonDrainAcquired || !outcome.Mutated {
 			panic(outcome)
 		}
 	}); allocs != 0 {
@@ -194,13 +151,12 @@ func TestPreviewIsAllocationFreeNonMutatingAndMatchesApply(t *testing.T) {
 		t.Fatalf("preview mutated empty gate: %+v, pins=%d", machine.Status(), len(machine.pins))
 	}
 
+	seedPins(t, machine, testPin(1, 1, PinReleased), testPin(1, 2, PinReleased))
 	commands := []Command{
-		acquire,
-		testCommand(OperationReleaseShared, 1, 2),
-		testCommand(OperationBeginExclusive, 1, 9),
-		testCommand(OperationReleaseShared, 1, 1),
-		testCommand(OperationReleaseExclusive, 1, 9),
-		{Operation: OperationCompactReleased, Epoch: 2},
+		{Operation: OperationCompactReleased, Epoch: 1},
+		testCommand(OperationBeginExclusive, 2, 9),
+		testCommand(OperationReleaseExclusive, 2, 9),
+		{Operation: OperationCompactReleased, Epoch: 3},
 	}
 	for index, command := range commands {
 		beforeStatus := machine.Status()
@@ -232,7 +188,7 @@ func TestMachineRejectsInvalidGeometryAndExhaustion(t *testing.T) {
 	}
 	machine := mustMachine(t, 1, 2)
 	machine.revision = math.MaxUint64
-	requireReason(t, machine.Apply(testCommand(OperationAcquireShared, 1, 1)), ReasonExhausted, false)
+	requireReason(t, machine.Apply(testCommand(OperationBeginExclusive, 1, 1)), ReasonExhausted, false)
 	machine.revision = 0
 	machine.epoch = math.MaxUint64
 	requireReason(t, machine.Apply(Command{Operation: OperationCompactReleased, Epoch: math.MaxUint64}), ReasonExhausted, false)
@@ -250,12 +206,12 @@ func TestRetainedPinSpaceGeometry(t *testing.T) {
 	}
 }
 
-func BenchmarkMachineApplyIdempotentSharedPin(b *testing.B) {
+func BenchmarkMachineApplyIdempotentDrain(b *testing.B) {
 	machine, ok := NewMachine(1, 1)
 	if !ok {
 		b.Fatal("machine")
 	}
-	command := testCommand(OperationAcquireShared, 1, 1)
+	command := testCommand(OperationBeginExclusive, 1, 1)
 	if outcome := machine.Apply(command); !outcome.Mutated {
 		b.Fatal(outcome)
 	}
@@ -265,84 +221,5 @@ func BenchmarkMachineApplyIdempotentSharedPin(b *testing.B) {
 		if outcome.Reason != ReasonIdempotent {
 			b.Fatal(outcome)
 		}
-	}
-}
-
-const benchmarkPinBatch = 4096
-
-func benchmarkPinCommands() [benchmarkPinBatch]Command {
-	var commands [benchmarkPinBatch]Command
-	for index := range commands {
-		commands[index] = testCommand(OperationAcquireShared, 1, uint64(index+1))
-	}
-	return commands
-}
-
-func BenchmarkMachineApplyAcquireShared(b *testing.B) {
-	commands := benchmarkPinCommands()
-	machine, ok := NewMachine(1, benchmarkPinBatch)
-	if !ok {
-		b.Fatal("machine")
-	}
-	// Grow the map once outside measurement; the replicated machine retains
-	// these buckets across epoch-fenced tombstone reclamation.
-	for _, command := range commands {
-		machine.Apply(command)
-	}
-	clear(machine.pins)
-	machine.activePins = 0
-	machine.retainedPins = 0
-	b.ReportAllocs()
-	b.ResetTimer()
-	for completed := 0; completed < b.N; {
-		count := min(benchmarkPinBatch, b.N-completed)
-		for index := range count {
-			outcome := machine.Apply(commands[index])
-			if outcome.Reason != ReasonAcquired {
-				b.Fatal(outcome)
-			}
-		}
-		completed += count
-		b.StopTimer()
-		clear(machine.pins)
-		machine.activePins = 0
-		machine.retainedPins = 0
-		b.StartTimer()
-	}
-}
-
-func BenchmarkMachineApplyReleaseShared(b *testing.B) {
-	commands := benchmarkPinCommands()
-	machine, ok := NewMachine(1, benchmarkPinBatch)
-	if !ok {
-		b.Fatal("machine")
-	}
-	for _, command := range commands {
-		machine.Apply(command)
-	}
-	for index := range commands {
-		commands[index].Operation = OperationReleaseShared
-	}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for completed := 0; completed < b.N; {
-		count := min(benchmarkPinBatch, b.N-completed)
-		for index := range count {
-			outcome := machine.Apply(commands[index])
-			if outcome.Reason != ReasonReleased {
-				b.Fatal(outcome)
-			}
-		}
-		completed += count
-		b.StopTimer()
-		for index := range count {
-			identity := commands[index].Identity
-			record := machine.pins[identity]
-			record.State = PinHeld
-			machine.pins[identity] = record
-		}
-		machine.activePins = uint64(benchmarkPinBatch)
-		machine.releasedPins = 0
-		b.StartTimer()
 	}
 }

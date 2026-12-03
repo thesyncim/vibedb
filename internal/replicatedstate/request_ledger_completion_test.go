@@ -64,6 +64,12 @@ func TestRequestLedgerCompletionAcceptsEveryCanonicalOperation(t *testing.T) {
 			result.PlanningLeaseExpiryIndex = 100
 		}
 		encoded, err := AppendRequestLedgerCompletionResult(nil, result)
+		if !operation.Valid() {
+			if err == nil {
+				t.Fatalf("retired operation %d encoded", operation)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatalf("operation %d encode: %v", operation, err)
 		}

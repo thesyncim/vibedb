@@ -126,7 +126,7 @@ func assertRejectedVote(t testing.TB, fixture relationBundleFixture, id distribu
 	t.Helper()
 	vote, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleTarget, id)
 	if !found || vote.State != uint8(distributedtxn.TargetReleased) || vote.Revision != 3 ||
-		vote.PrepareResultCode != ResultIndexConflict || !vote.FusedPath ||
+		vote.PrepareResultCode != ResultIndexConflict ||
 		vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
 		t.Fatalf("rejected vote found=%v control=%+v", found, vote.TransactionControl)
 	}
@@ -223,6 +223,30 @@ func TestTransactionFusedPrepareMeetingForeignIntentVotesNo(t *testing.T) {
 	}
 }
 
+// A fused begin creates two controls in one entry, so a group's first
+// entries can each add two; back-to-back begins right after bootstrap admit
+// and apply, and the state survives a reopen.
+func TestTransactionFusedBeginsInConsecutiveFirstEntries(t *testing.T) {
+	fixture := newRelationBundleFixture(t, true)
+	for index, key := range []string{"first-begin", "second-begin"} {
+		batches := intentConflictPutBatches([]byte(key), `{"email":"`+key+`@example.com"}`)
+		begin := transactionCompletionCommand(
+			t, fixture.binding, fusedBeginControl(t, fixture, transactionCodecID(byte(205+index)), batches), batches,
+		)
+		if code, _, err := applyTransactionCommandCode(t, fixture.machine, uint64(3+index), begin); err != nil ||
+			code != ResultApplied {
+			t.Fatalf("begin at %d = %d, %v", 3+index, code, err)
+		}
+	}
+	if fixture.machine.state.TransactionControlCount != 4 || fixture.machine.state.Applied != 4 {
+		t.Fatalf("controls=%d applied=%d", fixture.machine.state.TransactionControlCount, fixture.machine.state.Applied)
+	}
+	reopened := reopenRelationBundleFixture(t, fixture)
+	if reopened.state.TransactionControlCount != 4 {
+		t.Fatalf("reopened controls=%d", reopened.state.TransactionControlCount)
+	}
+}
+
 // TestTransactionFusedBeginMeetingForeignIntentVotesNo shows the same vote
 // for the coordinator's fused begin: the coordinator is staged with the
 // rejected local vote, so its owner aborts deterministically.
@@ -259,25 +283,6 @@ func TestTransactionFusedBeginMeetingForeignIntentVotesNo(t *testing.T) {
 			Operation: distributedtxn.ReplicatedAbortCoordinator, ID: loser,
 			ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
 		}, nil))
-}
-
-// TestTransactionUnfusedStageMeetingForeignIntentStillConflicts keeps the
-// unfused stage unchanged: staging is not a vote, so it has nothing to reject
-// and still loses the control CAS without persisting anything.
-func TestTransactionUnfusedStageMeetingForeignIntentStillConflicts(t *testing.T) {
-	fixture := newRelationBundleFixture(t, true)
-	key := []byte("intent-collision-stage")
-	applyTransactionCommand(t, fixture.machine, 3, fusedPrepareCommand(
-		t, fixture, transactionCodecID(205), intentConflictPutBatches(key, `{"email":"holder@example.com"}`),
-	))
-	stage := transactionTargetStageCommand(t, fixture, transactionCodecID(206),
-		intentConflictPutBatches(key, `{"email":"loser@example.com"}`))
-	if code, _, err := applyTransactionCommandCode(t, fixture.machine, 4, stage); !errors.Is(err, ErrCompletionNotFound) {
-		t.Fatalf("unfused foreign-intent stage completion=%d err=%v", code, err)
-	}
-	if _, found := transactionControlFound(t, fixture, distributedtxn.ReplicatedRoleTarget, transactionCodecID(206)); found {
-		t.Fatal("unfused foreign-intent stage persisted a control")
-	}
 }
 
 func seedRelationDocument(t testing.TB, fixture relationBundleFixture, index, sequence uint64, key []byte, document string) []byte {
@@ -562,6 +567,44 @@ func TestCheckAbsentRunsOwnershipFenceFromKeyAlone(t *testing.T) {
 		}
 		if code := bundleCompletionResult(t, fixture.machine, command); code != test.want {
 			t.Fatalf("absence check on %x result=%d, want %d", test.key, code, test.want)
+		}
+	}
+}
+
+// TestTransactionWrongShardFirstWaveIsAdmittedAsAVote: a participant's
+// stage-prepare and a coordinator's fused begin whose key the group no
+// longer owns pass admission and apply as a wrong-shard vote, the group
+// keeping only the vote witness. A topology step that moved the key away
+// after the wave was staged is the only way a command under the group's
+// current fences names such a key; refusing it before Raft would give that
+// wave no answer at all, and its request no terminal.
+func TestTransactionWrongShardFirstWaveIsAdmittedAsAVote(t *testing.T) {
+	for index, fused := range []bool{false, true} {
+		fixture := newRelationBundleFixture(t, true)
+		fixture.machine.state.Binding.OwnedRange = distribution.KeyRange{
+			End: distribution.KeyspaceEnd{Point: distribution.KeyspacePoint{0x80}},
+		}
+		fixture.machine.binding.OwnedRange = fixture.machine.state.Binding.OwnedRange
+		fixture.machine.relations[0].target.Validator = mutationOwnershipValidator{
+			MutationValidator: fixture.machine.relations[0].target.Validator,
+		}
+		id := transactionCodecID(byte(220 + index))
+		batches := intentConflictPutBatches([]byte{0x90}, `{"email":"moved@example.com"}`)
+		command := fusedPrepareCommand(t, fixture, id, batches)
+		role := distributedtxn.ReplicatedRoleTarget
+		if fused {
+			command = transactionCompletionCommand(t, fixture.binding, fusedBeginControl(t, fixture, id, batches), batches)
+			role = distributedtxn.ReplicatedRoleCoordinator
+		}
+		if err := fixture.machine.AdmitCommand(command); err != nil {
+			t.Fatalf("fused=%t: admission refused the wrong-shard wave: %v", fused, err)
+		}
+		code, result, err := applyTransactionCommandCode(t, fixture.machine, 3, command)
+		if err != nil || code != ResultWrongShard || result.Role != role {
+			t.Fatalf("fused=%t: completion=%d %+v err=%v, want a wrong-shard vote", fused, code, result, err)
+		}
+		if fixture.machine.state.TransactionIntentRows != 0 {
+			t.Fatalf("fused=%t: the wrong-shard vote wrote intents: %+v", fused, fixture.machine.state)
 		}
 	}
 }

@@ -52,7 +52,10 @@ sequenceDiagram
     R->>R: publish terminal result in ledger
 ```
 
-Each arrow runs inside a [route-gate session](exactly-once-writes.md#request-identity-and-ledger-lifecycle).
+Each arrow is one replicated transaction command under membership-stable data
+authority; its client identity is the transaction ID and its sequence derives
+from the operation. A coordinated request runs the arrows as
+[ledger waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle).
 Single-group mutations skip coordination (`ApplySingleTarget` or the direct
 lane).
 
@@ -69,9 +72,7 @@ lane).
   (`PrepareResultCode` = `ResultIndexConflict`, revision 3), takes no intent,
   and never waits. Its coordinator then aborts like any failed condition. Two
   requests that collide on one key commit one and abort the other; requests
-  whose coordinators each meet the other's intent can both abort. The unfused
-  `StageTarget` is not a vote and still loses the control CAS without
-  persisting anything. The read-only `MutationCheckDigestEqual` (key present
+  whose coordinators each meet the other's intent can both abort. The read-only `MutationCheckDigestEqual` (key present
   with the expected length and SHA-256) and `MutationCheckAbsent` (key absent)
   run the ownership fence, change no row, count no affected row, and hold an
   intent until the decision; a failed check is the same rejected vote.
@@ -147,10 +148,17 @@ lane).
 - Targets prepare sequentially in the fused write-program lane (latency scales
   linearly with participant count).
 - Group-granular SQL read refusal while any intent is active on a group.
-- Abandoned-request recovery covers ledger-bound requests only. A request
-  naming a target that a completed split superseded stays stuck
-  (`vibedb_txn_recovery_stuck{reason="descriptor_mismatch"|"payload_mismatch"|"route_mismatch"}`)
-  with its intents held; no abort path exists for it. Interactive `BEGIN`
+- Abandoned-request recovery covers ledger-bound requests only. A wave a
+  split or replica move overtook is sent again under the group's new fences
+  and answered as the same wave; one whose keys the step moved away is a
+  wrong-shard vote and the request aborts
+  ([overtaken waves](exactly-once-writes.md#request-identity-and-ledger-lifecycle)).
+  A request whose sealed target no longer resolves, whose large manifest a
+  participant's step split, or whose unsealed staging was rebuilt
+  differently stays stuck
+  (`vibedb_txn_recovery_stuck{reason="route_mismatch"|"descriptor_mismatch"|"payload_mismatch"}`)
+  with its intents held; no abort path exists for it
+  ([limitations](exactly-once-writes.md#limitations)). Interactive `BEGIN`
   transactions are not ledger-bound and are not recovered by the driver.
 
 ## Source map

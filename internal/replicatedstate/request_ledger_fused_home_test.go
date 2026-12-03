@@ -68,7 +68,7 @@ func (m *homeLedgerMachine) records(key requestledger.RequestKey) map[RequestLed
 	m.t.Helper()
 	records := make(map[RequestLedgerReadKind][]byte)
 	for _, kind := range []RequestLedgerReadKind{
-		RequestLedgerReadHead, RequestLedgerReadRoutePin, RequestLedgerReadContinuation,
+		RequestLedgerReadHead, RequestLedgerReadContinuation,
 		RequestLedgerReadPending, RequestLedgerReadTerminal, RequestLedgerReadPrepared,
 		RequestLedgerReadSchemaPin,
 	} {
@@ -422,8 +422,8 @@ func TestRequestLedgerCreateAcquireRefusedAcquireWritesNothing(t *testing.T) {
 	}
 }
 
-// preReleaseCut seeds a request at its terminal stage: the final wave
-// settled and its route released, the execution pin acquired.
+// seedTerminalStage seeds a request at its terminal stage: the final wave
+// settled, the execution pin acquired.
 func seedTerminalStage(t *testing.T, m *homeLedgerMachine, seed byte) (requestledger.HeadRecord, requestledger.ContinuationRecord, executionpin.Record) {
 	t.Helper()
 	head, binding := homeLedgerHead(t, m.fixture, seed)

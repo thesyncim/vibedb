@@ -53,7 +53,9 @@ func transactionCommandWithFingerprint(
 	return encodeCommand(t, command)
 }
 
-func transactionTargetStageCommand(
+// transactionTargetStagePrepareCommand stages and prepares one target in a
+// single proposal. A yes vote leaves the target prepared at revision 2.
+func transactionTargetStagePrepareCommand(
 	t testing.TB,
 	fixture relationBundleFixture,
 	id distributedtxn.ID,
@@ -66,7 +68,7 @@ func transactionTargetStageCommand(
 	}
 	return transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:        distributedtxn.ReplicatedRoleTarget,
-		Operation:   distributedtxn.ReplicatedStageTarget,
+		Operation:   distributedtxn.ReplicatedStagePrepareTarget,
 		ID:          id,
 		PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
 		Target: distributedtxn.TransactionTargetStage{
@@ -140,7 +142,7 @@ func applyTransactionCommand(
 	return result
 }
 
-func TestTransactionTargetIntentBarrierPrepareApplyAndRelease(t *testing.T) {
+func TestTransactionTargetIntentBarrierPrepareAndApplyRelease(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	id := transactionCodecID(231)
 	documentKey := []byte("txn-document")
@@ -155,7 +157,7 @@ func TestTransactionTargetIntentBarrierPrepareApplyAndRelease(t *testing.T) {
 			Kind: replication.MutationPutAbsentOrEqual, Key: globalKey, Value: globalValue,
 		}}},
 	}
-	stage := transactionTargetStageCommand(t, fixture, id, batches)
+	stage := transactionTargetStagePrepareCommand(t, fixture, id, batches)
 	applyTransactionCommand(t, fixture.machine, 3, stage)
 	if fixture.machine.state.TransactionControlCount != 1 ||
 		fixture.machine.state.ActiveTransactionCount != 1 ||
@@ -206,14 +208,10 @@ func TestTransactionTargetIntentBarrierPrepareApplyAndRelease(t *testing.T) {
 		t.Fatalf("disjoint ordinary write result = %d, want %d", got, ResultApplied)
 	}
 
-	prepare := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedPrepareTarget, 1,
-	)
-	applyTransactionCommand(t, fixture.machine, 6, prepare)
 	apply := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedApplyTarget, 2,
+		t, fixture, id, distributedtxn.ReplicatedApplyReleaseTarget, 2,
 	)
-	result := applyTransactionCommand(t, fixture.machine, 7, apply)
+	result := applyTransactionCommand(t, fixture.machine, 6, apply)
 	if !result.AffectedRowsValid || result.AffectedRows != 1 {
 		t.Fatalf("participant apply result = %+v, want one base logical row", result)
 	}
@@ -232,18 +230,14 @@ func TestTransactionTargetIntentBarrierPrepareApplyAndRelease(t *testing.T) {
 		}
 	}
 
-	release := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedReleaseTarget, 3,
-	)
-	applyTransactionCommand(t, fixture.machine, 8, release)
 	read, err := fixture.machine.PointReadInto(
-		1, documentKey, 8, fixture.base.Limits.MaxDocumentBytes, nil,
+		1, documentKey, 6, fixture.base.Limits.MaxDocumentBytes, nil,
 	)
 	if err != nil || !read.Found || !bytes.Equal(read.Value, document) {
 		t.Fatalf("released point read = %+v err=%v", read, err)
 	}
 	state := fixture.machine.Published()
-	if state.Applied != 8 || fixture.machine.state.ActiveTransactionCount != 0 ||
+	if state.Applied != 6 || fixture.machine.state.ActiveTransactionCount != 0 ||
 		fixture.machine.state.TransactionPayloadRows != 0 ||
 		fixture.machine.state.TransactionIntentRows != 0 {
 		t.Fatalf("released transaction state = %+v", fixture.machine.state)
@@ -272,7 +266,7 @@ func TestTransactionTargetControllerEpochFencesStaleTakeover(t *testing.T) {
 		}
 		pinDigest := transactionCodecDigest(201)
 		command := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStageTarget,
+			Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStagePrepareTarget,
 			ID: id, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
 			ControllerEpoch: 7, ExecutionPinDigest: pinDigest,
 			Target: distributedtxn.TransactionTargetStage{
@@ -330,23 +324,26 @@ func TestTransactionTargetControllerEpochFencesStaleTakeover(t *testing.T) {
 		}
 	}
 	mismatch := stage(246, "pin-mismatch")
-	applyOnly(mismatch, 4, transition(mismatch, 8, transactionCodecDigest(202), distributedtxn.ReplicatedPrepareTarget, 1))
-	if got := readControl(mismatch); got.ControllerEpoch != 7 || got.Revision != 1 {
+	applyOnly(mismatch, 4, transition(mismatch, 8, transactionCodecDigest(202), distributedtxn.ReplicatedApplyReleaseTarget, 2))
+	if got := readControl(mismatch); got.ControllerEpoch != 7 || got.Revision != 2 ||
+		got.State != uint8(distributedtxn.TargetPrepared) {
 		t.Fatalf("mismatched pin digest mutated control=%+v", got.TransactionControl)
 	}
 	lower := stage(245, "lower-epoch")
-	applyOnly(lower, 4, transition(lower, 6, lower.pinDigest, distributedtxn.ReplicatedPrepareTarget, 1))
-	if got := readControl(lower); got.ControllerEpoch != 7 || got.Revision != 1 {
+	applyOnly(lower, 4, transition(lower, 6, lower.pinDigest, distributedtxn.ReplicatedApplyReleaseTarget, 2))
+	if got := readControl(lower); got.ControllerEpoch != 7 || got.Revision != 2 ||
+		got.State != uint8(distributedtxn.TargetPrepared) {
 		t.Fatalf("lower controller epoch mutated control=%+v", got.TransactionControl)
 	}
 	takeover := stage(244, "certified-takeover")
-	if got := applyAndResult(takeover, 4, transition(takeover, 8, takeover.pinDigest, distributedtxn.ReplicatedPrepareTarget, 1)); got != ResultApplied {
+	if got := applyAndResult(takeover, 4, transition(takeover, 8, takeover.pinDigest, distributedtxn.ReplicatedApplyReleaseTarget, 2)); got != ResultApplied {
 		t.Fatalf("certified takeover result=%d", got)
 	}
-	applyOnly(takeover, 5, transition(takeover, 7, takeover.pinDigest, distributedtxn.ReplicatedApplyTarget, 2))
+	applyOnly(takeover, 5, transition(takeover, 7, takeover.pinDigest, distributedtxn.ReplicatedAbortReleaseTarget, 2))
 	control := readControl(takeover)
 	if control.ControllerEpoch != 8 || control.ExecutionPinDigest != takeover.pinDigest ||
-		control.State != uint8(distributedtxn.TargetPrepared) || control.Revision != 2 {
+		control.State != uint8(distributedtxn.TargetReleased) || control.Revision != 4 ||
+		!control.AffectedRowsValid {
 		t.Fatalf("durable takeover fence=%+v", control.TransactionControl)
 	}
 }
@@ -383,6 +380,53 @@ func fusedTargetControl(
 	return control
 }
 
+// fusedLocalBeginControl is an inline coordinator begin whose sole target is
+// binding's own group, so the begin also stages and prepares batches.
+func fusedLocalBeginControl(
+	t testing.TB,
+	binding Binding,
+	manifestDigest [sha256.Size]byte,
+	id distributedtxn.ID,
+	batches []replication.RelationMutationBatch,
+) distributedtxn.ReplicatedCommand {
+	t.Helper()
+	digest, err := replication.TransactionMutationDigest(batches)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := distributedtxn.AppendCoordinator(nil, distributedtxn.CoordinatorRecord{
+		ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
+		CatalogGeneration: binding.SchemaGeneration, RecoveryDeadline: 1,
+		Targets: []distributedtxn.TransactionTargetRef{{
+			Distribution:         []byte(binding.Distribution),
+			Shard:                []byte(binding.Shard),
+			RoutingVersion:       binding.RoutingVersion,
+			AllocationGeneration: binding.AllocationGeneration,
+			OwnershipEpoch:       binding.OwnershipEpoch,
+			AuthorityWitness:     transactionRouteAuthorityWitness(binding, manifestDigest),
+			MutationDigest:       digest, State: distributedtxn.TargetStaged,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return distributedtxn.ReplicatedCommand{
+		Role:        distributedtxn.ReplicatedRoleCoordinator,
+		Operation:   distributedtxn.ReplicatedBeginPrepareCoordinator,
+		ID:          id,
+		PayloadKind: distributedtxn.ReplicatedPayloadCoordinator,
+		Payload:     payload,
+		Target: distributedtxn.TransactionTargetStage{
+			CoordinatorGroup:            distributedtxn.ID(binding.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(binding.ShardIncarnation),
+			CoordinatorAllocation:       binding.AllocationGeneration,
+			BucketBits:                  8,
+			IntentScopes:                []distributedtxn.IntentScope{{Start: 0, End: 256}},
+			MutationDigest:              digest,
+		},
+	}
+}
+
 func TestTransactionSingleTargetAppliesAndRetainsExactResultInOneEntry(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	id := transactionCodecID(240)
@@ -416,7 +460,7 @@ func TestTransactionSingleTargetAppliesAndRetainsExactResultInOneEntry(t *testin
 		retained.Revision != 9 || retained.ResidentMutationBytes != 0 ||
 		retained.ResidentIntentBytes != 0 || retained.ResidentControlBytes == 0 ||
 		retained.PrepareResultCode != ResultApplied || !retained.AffectedRowsValid ||
-		retained.AffectedRows != 1 || !retained.FusedPath {
+		retained.AffectedRows != 1 {
 		t.Fatalf("direct retained control = %+v err=%v", retained.TransactionControl, err)
 	}
 	if fixture.machine.state.TransactionControlCount != 1 ||
@@ -524,7 +568,7 @@ func TestSingleTargetIntentBusyIsRetainedAndReleasedRetryCanApply(t *testing.T) 
 			Kind: replication.MutationPutAbsentOrEqual, Key: key, Value: value,
 		}},
 	}}
-	stage := transactionTargetStageCommand(t, fixture, stageID, stageBatches)
+	stage := transactionTargetStagePrepareCommand(t, fixture, stageID, stageBatches)
 	applyTransactionCommand(t, fixture.machine, 3, stage)
 
 	makeDirect := func(id distributedtxn.ID, sequence uint64) []byte {
@@ -560,7 +604,7 @@ func TestSingleTargetIntentBusyIsRetainedAndReleasedRetryCanApply(t *testing.T) 
 	if err != nil || retained.PrepareResultCode != ResultIntentBusy ||
 		retained.LastResultCode != ResultIntentBusy ||
 		retained.LastOperation != distributedtxn.ReplicatedApplySingleTarget ||
-		!retained.FusedPath || retained.AffectedRowsValid {
+		retained.AffectedRowsValid {
 		t.Fatalf("intent-busy witness=%+v err=%v", retained.TransactionControl, err)
 	}
 
@@ -580,20 +624,16 @@ func TestSingleTargetIntentBusyIsRetainedAndReleasedRetryCanApply(t *testing.T) 
 	}
 
 	abort := transactionTargetTransitionCommand(
-		t, fixture, stageID, distributedtxn.ReplicatedAbortTarget, 1,
+		t, fixture, stageID, distributedtxn.ReplicatedAbortReleaseTarget, 2,
 	)
 	applyTransactionCommand(t, fixture.machine, 6, abort)
-	release := transactionTargetTransitionCommand(
-		t, fixture, stageID, distributedtxn.ReplicatedReleaseTarget, 2,
-	)
-	applyTransactionCommand(t, fixture.machine, 7, release)
 
 	newID := transactionCodecID(249)
 	newRequest := makeDirect(newID, 2)
 	if err := fixture.machine.AdmitCommand(newRequest); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(8), newRequest); err != nil {
+	if _, err := fixture.machine.ApplyNormal(normalMeta(7), newRequest); err != nil {
 		t.Fatal(err)
 	}
 	newCompletion, newResult := openTransactionCompletion(t, fixture.machine, newRequest)
@@ -635,7 +675,7 @@ func TestTransactionFusedPrepareApplyReleaseIsOneAtomicFinish(t *testing.T) {
 	prepared, err := OpenTransactionControl(raw)
 	if err != nil || prepared.State != uint8(distributedtxn.TargetPrepared) ||
 		prepared.Revision != 2 || prepared.PrepareResultCode != ResultApplied ||
-		prepared.PrepareCommandDigest == (replication.Digest{}) || !prepared.FusedPath {
+		prepared.PrepareCommandDigest == (replication.Digest{}) {
 		t.Fatalf("fused prepared control = %+v err=%v", prepared.TransactionControl, err)
 	}
 	if _, err := fixture.machine.PointReadInto(
@@ -660,8 +700,7 @@ func TestTransactionFusedPrepareApplyReleaseIsOneAtomicFinish(t *testing.T) {
 	released, err := OpenTransactionControl(raw)
 	if err != nil || released.State != uint8(distributedtxn.TargetReleased) ||
 		released.Revision != 4 || released.ResidentMutationBytes != 0 ||
-		released.ResidentIntentBytes != 0 || released.PrepareResultCode != ResultApplied ||
-		!released.FusedPath {
+		released.ResidentIntentBytes != 0 || released.PrepareResultCode != ResultApplied {
 		t.Fatalf("fused released control = %+v err=%v", released.TransactionControl, err)
 	}
 	if fixture.machine.state.ActiveTransactionCount != 0 ||
@@ -848,7 +887,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	coordinator, err := OpenTransactionControl(coordinatorRaw)
 	if err != nil || coordinator.State != uint8(distributedtxn.CoordinatorStaging) ||
 		coordinator.PrepareResultCode != ResultApplied ||
-		coordinator.CoordinatorTargetOrdinal != 0 || !coordinator.FusedPath {
+		coordinator.CoordinatorTargetOrdinal != 0 {
 		t.Fatalf("fused coordinator = %+v err=%v", coordinator.TransactionControl, err)
 	}
 	targetRaw, found, err := fixture.system.Collection.AppendRaw(nil, targetKey[:])
@@ -857,8 +896,7 @@ func TestTransactionFusedBeginPreparesLocalTargetAndSurvivesRetire(t *testing.T)
 	}
 	target, err := OpenTransactionControl(targetRaw)
 	if err != nil || target.State != uint8(distributedtxn.TargetPrepared) ||
-		target.Revision != 2 || target.PrepareResultCode != ResultApplied ||
-		!target.FusedPath {
+		target.Revision != 2 || target.PrepareResultCode != ResultApplied {
 		t.Fatalf("local participant = %+v err=%v", target.TransactionControl, err)
 	}
 	if fixture.machine.state.TransactionControlCount != 2 ||
@@ -1108,24 +1146,10 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 			t.Fatalf("read coordinator after refused append: found=%v err=%v", found, readErr)
 		}
 		view, openErr := OpenTransactionControl(raw)
-		if openErr != nil || view.Revision != want || !view.FusedPath {
+		if openErr != nil || view.Revision != want {
 			t.Fatalf("coordinator after refused append=%+v err=%v", view.TransactionControl, openErr)
 		}
 	}
-	singleton := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role:      distributedtxn.ReplicatedRoleCoordinator,
-		Operation: distributedtxn.ReplicatedStageManifestSegment, ID: id,
-		ExpectedRevision: uint64(initialCount),
-		PayloadKind:      distributedtxn.ReplicatedPayloadManifestSegment, Payload: pages[initialCount],
-	}, nil)
-	if err := fixture.machine.AdmitCommand(singleton); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(5), singleton); err != nil {
-		t.Fatal(err)
-	}
-	assertUnchangedRevision(uint64(initialCount))
-
 	shortPack := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleCoordinator,
 		Operation: distributedtxn.ReplicatedAppendManifestSegments, ID: id,
@@ -1135,7 +1159,7 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 	if err := fixture.machine.AdmitCommand(shortPack); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(6), shortPack); err != nil {
+	if _, err := fixture.machine.ApplyNormal(normalMeta(5), shortPack); err != nil {
 		t.Fatal(err)
 	}
 	assertUnchangedRevision(uint64(initialCount))
@@ -1183,13 +1207,13 @@ func TestTransactionFusedManifestDeferredTargetBinding(t *testing.T) {
 		ExpectedRevision: uint64(initialCount),
 		PayloadKind:      distributedtxn.ReplicatedPayloadManifestSegments, Payload: matchingPack,
 	}, nil)
-	applyTransactionCommand(t, fixture.machine, 7, matchingAppend)
+	applyTransactionCommand(t, fixture.machine, 6, matchingAppend)
 	commit := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
 		Role:      distributedtxn.ReplicatedRoleCoordinator,
 		Operation: distributedtxn.ReplicatedCommitCoordinator, ID: id,
 		ExpectedRevision: uint64(len(pages)), PayloadKind: distributedtxn.ReplicatedPayloadNone,
 	}, nil)
-	applyTransactionCommand(t, fixture.machine, 8, commit)
+	applyTransactionCommand(t, fixture.machine, 7, commit)
 }
 
 func appendManifestPageBytes(dst []byte, pages [][]byte) []byte {
@@ -1245,7 +1269,7 @@ func TestTransactionFusedPrepareConflictLeavesOnlyExactVote(t *testing.T) {
 	vote, err := OpenTransactionControl(raw)
 	if err != nil || vote.State != uint8(distributedtxn.TargetReleased) ||
 		vote.PrepareResultCode != ResultIndexConflict || vote.Revision != 3 ||
-		vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 || !vote.FusedPath {
+		vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
 		t.Fatalf("rejected vote = %+v err=%v", vote.TransactionControl, err)
 	}
 	if fixture.machine.state.ActiveTransactionCount != 0 ||
@@ -1295,235 +1319,93 @@ func TestTransactionPrepareNormalizesMutationRefusalsToExactConflictVote(t *test
 		},
 	}
 	for _, refusal := range refusals {
-		for _, fused := range []bool{true, false} {
-			mode := "split"
-			if fused {
-				mode = "fused"
+		t.Run(refusal.name, func(t *testing.T) {
+			fixture := refusal.fixture(t)
+			id := transactionCodecID(247)
+			key := []byte("normalized-" + refusal.name)
+			batches := []replication.RelationMutationBatch{{
+				Relation: 1,
+				Mutations: []replication.Mutation{{
+					Kind: replication.MutationPutAbsentOrEqual,
+					Key:  key, Value: refusal.value(fixture),
+				}},
+			}}
+			applyWant := func(index uint64, command []byte, want uint32) TransactionCompletionResult {
+				t.Helper()
+				if err := fixture.machine.AdmitCommand(command); err != nil {
+					t.Fatalf("admit transaction at %d: %v", index, err)
+				}
+				if _, err := fixture.machine.ApplyNormal(normalMeta(index), command); err != nil {
+					t.Fatalf("apply transaction at %d: %v", index, err)
+				}
+				completion, result := openTransactionCompletion(t, fixture.machine, command)
+				if completion.ResultCode != want {
+					t.Fatalf("transaction result at %d = %d, want %d", index, completion.ResultCode, want)
+				}
+				return result
 			}
-			t.Run(refusal.name+"/"+mode, func(t *testing.T) {
-				fixture := refusal.fixture(t)
-				id := transactionCodecID(247)
-				key := []byte("normalized-" + refusal.name + "-" + mode)
-				batches := []replication.RelationMutationBatch{{
-					Relation: 1,
-					Mutations: []replication.Mutation{{
-						Kind: replication.MutationPutAbsentOrEqual,
-						Key:  key, Value: refusal.value(fixture),
-					}},
-				}}
-				applyWant := func(index uint64, command []byte, want uint32) TransactionCompletionResult {
-					t.Helper()
-					if err := fixture.machine.AdmitCommand(command); err != nil {
-						t.Fatalf("admit transaction at %d: %v", index, err)
-					}
-					if _, err := fixture.machine.ApplyNormal(normalMeta(index), command); err != nil {
-						t.Fatalf("apply transaction at %d: %v", index, err)
-					}
-					completion, result := openTransactionCompletion(t, fixture.machine, command)
-					if completion.ResultCode != want {
-						t.Fatalf("transaction result at %d = %d, want %d", index, completion.ResultCode, want)
-					}
-					return result
+			assertAbsent := func(stage string) {
+				t.Helper()
+				if value, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || found {
+					t.Fatalf("%s published refused value %q found=%v err=%v", stage, value, found, err)
 				}
-				assertAbsent := func(stage string) {
-					t.Helper()
-					if value, found, err := fixture.base.Collection.AppendRaw(nil, key); err != nil || found {
-						t.Fatalf("%s published refused value %q found=%v err=%v", stage, value, found, err)
-					}
+			}
+			controlKey, _ := TransactionControlStorageKey(
+				distributedtxn.ReplicatedRoleTarget, id,
+			)
+			readControl := func(stage string) ([]byte, TransactionControlView) {
+				t.Helper()
+				raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
+				if err != nil || !found {
+					t.Fatalf("%s read participant vote: found=%v err=%v", stage, found, err)
 				}
-				controlKey, _ := TransactionControlStorageKey(
-					distributedtxn.ReplicatedRoleTarget, id,
-				)
-				readControl := func(stage string) ([]byte, TransactionControlView) {
-					t.Helper()
-					raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
-					if err != nil || !found {
-						t.Fatalf("%s read participant vote: found=%v err=%v", stage, found, err)
-					}
-					control, err := OpenTransactionControl(raw)
-					if err != nil {
-						t.Fatalf("%s open participant vote: %v", stage, err)
-					}
-					return raw, control
+				control, err := OpenTransactionControl(raw)
+				if err != nil {
+					t.Fatalf("%s open participant vote: %v", stage, err)
 				}
+				return raw, control
+			}
 
-				if fused {
-					prepare := transactionCompletionCommand(
-						t, fixture.binding, fusedTargetControl(
-							t, fixture, id,
-							distributedtxn.ReplicatedStagePrepareTarget, 0, batches,
-						), batches,
-					)
-					result := applyWant(3, prepare, ResultIndexConflict)
-					if result.Revision != 3 || result.AffectedRowsValid {
-						t.Fatalf("fused refusal result = %+v", result)
-					}
-					beforeRetry, vote := readControl("fused refusal")
-					if vote.State != uint8(distributedtxn.TargetReleased) ||
-						vote.Revision != 3 || vote.PrepareResultCode != ResultIndexConflict ||
-						vote.LastResultCode != ResultIndexConflict || !vote.FusedPath ||
-						vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
-						t.Fatalf("fused refusal vote = %+v", vote.TransactionControl)
-					}
-					assertAbsent("fused refusal")
-					if fixture.machine.state.ActiveTransactionCount != 0 ||
-						fixture.machine.state.TransactionPayloadRows != 0 ||
-						fixture.machine.state.TransactionIntentRows != 0 {
-						t.Fatalf("fused refusal accounting = %+v", fixture.machine.state)
-					}
-					result = applyWant(4, prepare, ResultIndexConflict)
-					if result.Revision != 3 || result.AffectedRowsValid {
-						t.Fatalf("fused refusal retry = %+v", result)
-					}
-					afterRetry, _ := readControl("fused refusal retry")
-					if !bytes.Equal(beforeRetry, afterRetry) {
-						t.Fatal("fused exact retry rewrote its released conflict vote")
-					}
-					assertAbsent("fused refusal retry")
-					return
-				}
-
-				stage := transactionTargetStageCommand(t, fixture, id, batches)
-				applyTransactionCommand(t, fixture.machine, 3, stage)
-				assertAbsent("split stage")
-				prepare := transactionTargetTransitionCommand(
-					t, fixture, id, distributedtxn.ReplicatedPrepareTarget, 1,
-				)
-				result := applyWant(4, prepare, ResultIndexConflict)
-				if result.Revision != 1 || result.AffectedRowsValid {
-					t.Fatalf("split refusal result = %+v", result)
-				}
-				beforeRetry, vote := readControl("split refusal")
-				if vote.State != uint8(distributedtxn.TargetStaged) ||
-					vote.Revision != 1 || vote.PrepareResultCode != ResultIndexConflict ||
-					vote.LastResultCode != ResultIndexConflict || vote.FusedPath ||
-					vote.ResidentMutationBytes == 0 || vote.ResidentIntentBytes == 0 {
-					t.Fatalf("split refusal vote = %+v", vote.TransactionControl)
-				}
-				assertAbsent("split refusal")
-				result = applyWant(5, prepare, ResultIndexConflict)
-				if result.Revision != 1 || result.AffectedRowsValid {
-					t.Fatalf("split refusal retry = %+v", result)
-				}
-				afterRetry, _ := readControl("split refusal retry")
-				if !bytes.Equal(beforeRetry, afterRetry) {
-					t.Fatal("split exact retry rewrote its staged conflict vote")
-				}
-
-				abort := transactionTargetTransitionCommand(
-					t, fixture, id, distributedtxn.ReplicatedAbortTarget, 1,
-				)
-				applyTransactionCommand(t, fixture.machine, 6, abort)
-				release := transactionTargetTransitionCommand(
-					t, fixture, id, distributedtxn.ReplicatedReleaseTarget, 2,
-				)
-				applyTransactionCommand(t, fixture.machine, 7, release)
-				beforeHistoricalRetry, released := readControl("split cleanup")
-				if released.State != uint8(distributedtxn.TargetReleased) ||
-					released.Revision != 3 || released.PrepareResultCode != ResultIndexConflict ||
-					released.ResidentMutationBytes != 0 || released.ResidentIntentBytes != 0 {
-					t.Fatalf("split released vote = %+v", released.TransactionControl)
-				}
-				if fixture.machine.state.ActiveTransactionCount != 0 ||
-					fixture.machine.state.TransactionPayloadRows != 0 ||
-					fixture.machine.state.TransactionIntentRows != 0 {
-					t.Fatalf("split release accounting = %+v", fixture.machine.state)
-				}
-				assertAbsent("split cleanup")
-				result = applyWant(8, prepare, ResultIndexConflict)
-				if result.Revision != 3 || result.AffectedRowsValid {
-					t.Fatalf("split historical retry = %+v", result)
-				}
-				afterHistoricalRetry, _ := readControl("split historical retry")
-				if !bytes.Equal(beforeHistoricalRetry, afterHistoricalRetry) {
-					t.Fatal("split historical retry rewrote its released conflict vote")
-				}
-				assertAbsent("split historical retry")
-			})
-		}
+			prepare := transactionCompletionCommand(
+				t, fixture.binding, fusedTargetControl(
+					t, fixture, id,
+					distributedtxn.ReplicatedStagePrepareTarget, 0, batches,
+				), batches,
+			)
+			result := applyWant(3, prepare, ResultIndexConflict)
+			if result.Revision != 3 || result.AffectedRowsValid {
+				t.Fatalf("fused refusal result = %+v", result)
+			}
+			beforeRetry, vote := readControl("fused refusal")
+			if vote.State != uint8(distributedtxn.TargetReleased) ||
+				vote.Revision != 3 || vote.PrepareResultCode != ResultIndexConflict ||
+				vote.LastResultCode != ResultIndexConflict ||
+				vote.ResidentMutationBytes != 0 || vote.ResidentIntentBytes != 0 {
+				t.Fatalf("fused refusal vote = %+v", vote.TransactionControl)
+			}
+			assertAbsent("fused refusal")
+			if fixture.machine.state.ActiveTransactionCount != 0 ||
+				fixture.machine.state.TransactionPayloadRows != 0 ||
+				fixture.machine.state.TransactionIntentRows != 0 {
+				t.Fatalf("fused refusal accounting = %+v", fixture.machine.state)
+			}
+			result = applyWant(4, prepare, ResultIndexConflict)
+			if result.Revision != 3 || result.AffectedRowsValid {
+				t.Fatalf("fused refusal retry = %+v", result)
+			}
+			afterRetry, _ := readControl("fused refusal retry")
+			if !bytes.Equal(beforeRetry, afterRetry) {
+				t.Fatal("fused exact retry rewrote its released conflict vote")
+			}
+			assertAbsent("fused refusal retry")
+		})
 	}
-}
-
-func TestTransactionPrepareConflictStaysStagedAndCanAbort(t *testing.T) {
-	fixture := newRelationBundleFixture(t, true)
-	key := []byte("prepare-conflict")
-	seed := fixture.command(t, 1, replication.RelationMutationBatch{
-		Relation: 1,
-		Mutations: []replication.Mutation{{
-			Kind: replication.MutationPut, Key: key,
-			Value: []byte(`{"email":"existing@example.com"}`),
-		}},
-	})
-	if _, err := fixture.machine.ApplyNormal(normalMeta(3), seed); err != nil {
-		t.Fatal(err)
-	}
-	id := transactionCodecID(232)
-	stage := transactionTargetStageCommand(t, fixture, id, []replication.RelationMutationBatch{{
-		Relation: 1,
-		Mutations: []replication.Mutation{{
-			Kind: replication.MutationPutAbsentOrEqual, Key: key,
-			Value: []byte(`{"email":"competing@example.com"}`),
-		}},
-	}})
-	applyTransactionCommand(t, fixture.machine, 4, stage)
-	prepare := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedPrepareTarget, 1,
-	)
-	if err := fixture.machine.AdmitCommand(prepare); err != nil {
-		t.Fatalf("admit deterministic prepare conflict: %v", err)
-	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(5), prepare); err != nil {
-		t.Fatal(err)
-	}
-	completion, result := openTransactionCompletion(t, fixture.machine, prepare)
-	if completion.ResultCode != ResultIndexConflict || result.AffectedRowsValid {
-		t.Fatalf("prepare conflict completion=%+v result=%+v", completion, result)
-	}
-	controlKey, _ := TransactionControlStorageKey(
-		distributedtxn.ReplicatedRoleTarget, id,
-	)
-	raw, found, err := fixture.system.Collection.AppendRaw(nil, controlKey[:])
-	if err != nil || !found {
-		t.Fatalf("read participant control: found=%v err=%v", found, err)
-	}
-	control, err := OpenTransactionControl(raw)
-	if err != nil || control.State != uint8(distributedtxn.TargetStaged) || control.Revision != 1 ||
-		control.LastResultCode != ResultIndexConflict {
-		t.Fatalf("failed prepare control=%+v err=%v", control.TransactionControl, err)
-	}
-	competingControl := distributedtxn.ReplicatedCommand{
-		Role:      distributedtxn.ReplicatedRoleTarget,
-		Operation: distributedtxn.ReplicatedPrepareTarget, ID: id,
-		ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadNone,
-	}
-	competing := transactionCommandWithFingerprint(
-		t, fixture, competingControl, nil, sha256.Sum256([]byte("competing-prepare")),
-	)
-	if err := fixture.machine.AdmitCommand(competing); err != nil {
-		t.Fatalf("admit deterministic competing prepare: %v", err)
-	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(6), competing); err != nil {
-		t.Fatal(err)
-	}
-	competingCompletion, _ := openTransactionCompletion(t, fixture.machine, competing)
-	if competingCompletion.ResultCode != ResultTransactionConflict {
-		t.Fatalf("competing prepare result=%d, want %d",
-			competingCompletion.ResultCode, ResultTransactionConflict)
-	}
-	abort := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedAbortTarget, 1,
-	)
-	applyTransactionCommand(t, fixture.machine, 7, abort)
-	release := transactionTargetTransitionCommand(
-		t, fixture, id, distributedtxn.ReplicatedReleaseTarget, 2,
-	)
-	applyTransactionCommand(t, fixture.machine, 8, release)
 }
 
 func TestTransactionCommandIsAnExplicitNormalBatchBoundary(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	id := transactionCodecID(233)
-	stage := transactionTargetStageCommand(t, fixture, id, []replication.RelationMutationBatch{{
+	stage := transactionTargetStagePrepareCommand(t, fixture, id, []replication.RelationMutationBatch{{
 		Relation: 1,
 		Mutations: []replication.Mutation{{
 			Kind: replication.MutationPut, Key: []byte("batch-boundary"),
@@ -1588,7 +1470,7 @@ func TestTransactionTargetAbortFenceWinsDelayedPrepare(t *testing.T) {
 		t.Fatalf("abort fence control found=%v err=%v", found, err)
 	}
 	control, err := OpenTransactionControl(raw)
-	if err != nil || !control.CancellationWitness || !control.FusedPath ||
+	if err != nil || !control.CancellationWitness ||
 		control.State != uint8(distributedtxn.TargetReleased) || control.Revision != 1 ||
 		control.PrepareResultCode != 0 || control.MutationDigest != digest ||
 		control.TargetOrdinal != 4096 ||

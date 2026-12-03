@@ -58,32 +58,20 @@ func TestTransactionRecoveryReadInlineTargetAndExclusiveScan(t *testing.T) {
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	coordinatorID, coordinatorPayload := transactionCodecCoordinatorPayload(t)
-	coordinatorCommand := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedStageCoordinator,
-		ID: coordinatorID, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: coordinatorPayload,
-	}, nil)
-	applyTransactionCommand(t, fixture.machine, 2, coordinatorCommand)
-
-	targetID := transactionCodecID(212)
-	mutation := replication.Mutation{Kind: replication.MutationPut, Key: []byte{1, 2}, Value: []byte{3}}
-	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{mutation}}}
-	mutationDigest, err := replication.TransactionMutationDigest(batches)
-	if err != nil {
-		t.Fatal(err)
+	applySessionOpen(t, fixture.machine, 2, commandValue(fixture.binding, 1))
+	coordinatorID := transactionCodecID(212)
+	targetID := coordinatorID
+	mutation := replication.Mutation{
+		Kind: replication.MutationPut, Key: []byte{1, 2}, Value: []byte(`{"n":3}`),
 	}
-	targetCommand := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleTarget, Operation: distributedtxn.ReplicatedStageTarget,
-		ID: targetID, PayloadKind: distributedtxn.ReplicatedPayloadTargetStage,
-		Target: distributedtxn.TransactionTargetStage{
-			CoordinatorGroup:            distributedtxn.ID(fixture.binding.GroupID),
-			CoordinatorShardIncarnation: distributedtxn.ID(fixture.binding.ShardIncarnation),
-			CoordinatorAllocation:       fixture.binding.AllocationGeneration,
-			BucketBits:                  8, IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 256}},
-			MutationDigest: mutationDigest,
-		},
-	}, batches)
-	applyTransactionCommand(t, fixture.machine, 3, targetCommand)
+	batches := []replication.RelationMutationBatch{{Relation: 1, Mutations: []replication.Mutation{mutation}}}
+	beginControl := fusedLocalBeginControl(
+		t, fixture.binding, fixture.machine.manifestDigest, coordinatorID, batches,
+	)
+	coordinatorPayload := beginControl.Payload
+	applyTransactionCommand(t, fixture.machine, 3, transactionCompletionCommand(
+		t, fixture.binding, beginControl, batches,
+	))
 
 	records := make([]TransactionRecoveryRecord, 0, MaxTransactionRecoveryScanRows)
 	payload := make([]byte, 0, MaxTransactionRecoveryPayloadArenaBytes)
@@ -200,7 +188,17 @@ func TestTransactionRecoveryReadManifestBeyondInlineTargetLimit(t *testing.T) {
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
+	applySessionOpen(t, fixture.machine, 2, commandValue(fixture.binding, 1))
 	id := transactionCodecID(213)
+	batches := []replication.RelationMutationBatch{{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPut, Key: []byte{1, 3}, Value: []byte(`{"n":4}`),
+		}},
+	}}
+	mutationDigest, err := replication.TransactionMutationDigest(batches)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pageScratch := make([]byte, distributedtxn.ManifestSegmentBytes)
 	var pageZero []byte
 	builder, err := distributedtxn.NewManifestBuilder(pageScratch, func(segment distributedtxn.ManifestSegment) error {
@@ -212,16 +210,28 @@ func TestTransactionRecoveryReadManifestBeyondInlineTargetLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for index := 0; index < distributedtxn.MaxInlineTargets+1; index++ {
+	for index := 0; index < distributedtxn.MaxInlineTargets; index++ {
 		var digest distributedtxn.Digest
 		digest[0] = byte(index + 1)
 		if err := builder.Append(distributedtxn.TransactionTargetRef{
 			Distribution: []byte{1}, Shard: []byte{byte(index + 1)},
 			RoutingVersion: 1, AllocationGeneration: 1, OwnershipEpoch: 1,
-			MutationDigest: digest, State: distributedtxn.TargetStaged,
+			AuthorityWitness: distributedtxn.AuthorityWitness(digest[:16]),
+			MutationDigest:   digest, State: distributedtxn.TargetStaged,
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := builder.Append(distributedtxn.TransactionTargetRef{
+		Distribution:         []byte(fixture.binding.Distribution),
+		Shard:                []byte(fixture.binding.Shard),
+		RoutingVersion:       fixture.binding.RoutingVersion,
+		AllocationGeneration: fixture.binding.AllocationGeneration,
+		OwnershipEpoch:       fixture.binding.OwnershipEpoch,
+		AuthorityWitness:     transactionRouteAuthorityWitness(fixture.binding, fixture.machine.manifestDigest),
+		MutationDigest:       mutationDigest, State: distributedtxn.TargetStaged,
+	}); err != nil {
+		t.Fatal(err)
 	}
 	descriptor, err := builder.Seal()
 	if err != nil || descriptor.TargetCount != distributedtxn.MaxInlineTargets+1 || len(pageZero) == 0 {
@@ -236,14 +246,22 @@ func TestTransactionRecoveryReadManifestBeyondInlineTargetLimit(t *testing.T) {
 	}
 	start := append(coordinator, pageZero...)
 	command := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedStageManifestCoordinator,
-		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadManifestCoordinator, Payload: start,
-	}, nil)
-	applyTransactionCommand(t, fixture.machine, 2, command)
+		Role:      distributedtxn.ReplicatedRoleCoordinator,
+		Operation: distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
+		ID:        id, PayloadKind: distributedtxn.ReplicatedPayloadManifestCoordinator, Payload: start,
+		Target: distributedtxn.TransactionTargetStage{
+			CoordinatorGroup:            distributedtxn.ID(fixture.binding.GroupID),
+			CoordinatorShardIncarnation: distributedtxn.ID(fixture.binding.ShardIncarnation),
+			CoordinatorAllocation:       fixture.binding.AllocationGeneration,
+			BucketBits:                  8, IntentScopes: []distributedtxn.IntentScope{{Start: 0, End: 256}},
+			MutationDigest: mutationDigest, TargetOrdinal: distributedtxn.MaxInlineTargets,
+		},
+	}, batches)
+	applyTransactionCommand(t, fixture.machine, 3, command)
 	records := make([]TransactionRecoveryRecord, 0, 1)
 	payload := make([]byte, 0, MaxTransactionRecoveryPayloadArenaBytes)
 	result, err := fixture.machine.TransactionRecoveryReadInto(TransactionRecoveryReadRequest{
-		Kind: TransactionRecoveryReadManifestPage, ID: id, ManifestPage: 0, MinimumApplied: 2,
+		Kind: TransactionRecoveryReadManifestPage, ID: id, ManifestPage: 0, MinimumApplied: 3,
 		MaxRows: 1, MaxBytes: MaxTransactionRecoveryReadBytes,
 	}, records, payload)
 	if err != nil || len(result.Records) != 1 ||
@@ -443,12 +461,20 @@ func TestTransactionRecoveryReadFailsClosedOnCorruptPayload(t *testing.T) {
 	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	id, coordinatorPayload := transactionCodecCoordinatorPayload(t)
-	command := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-		Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedStageCoordinator,
-		ID: id, PayloadKind: distributedtxn.ReplicatedPayloadCoordinator, Payload: coordinatorPayload,
-	}, nil)
-	applyTransactionCommand(t, fixture.machine, 2, command)
+	applySessionOpen(t, fixture.machine, 2, commandValue(fixture.binding, 1))
+	id := transactionCodecID(3)
+	batches := []replication.RelationMutationBatch{{
+		Relation: 1, Mutations: []replication.Mutation{{
+			Kind: replication.MutationPut, Key: []byte{1, 4}, Value: []byte(`{"n":5}`),
+		}},
+	}}
+	beginControl := fusedLocalBeginControl(
+		t, fixture.binding, fixture.machine.manifestDigest, id, batches,
+	)
+	coordinatorPayload := beginControl.Payload
+	applyTransactionCommand(t, fixture.machine, 3, transactionCompletionCommand(
+		t, fixture.binding, beginControl, batches,
+	))
 	key, _ := TransactionCoordinatorPayloadStorageKey(id)
 	row, found, err := fixture.system.Collection.AppendRaw(nil, key[:])
 	if err != nil || !found {
@@ -461,14 +487,14 @@ func TestTransactionRecoveryReadFailsClosedOnCorruptPayload(t *testing.T) {
 	records := make([]TransactionRecoveryRecord, 0, 1)
 	payload := make([]byte, 0, MaxTransactionRecoveryPayloadArenaBytes)
 	_, err = fixture.machine.TransactionRecoveryReadInto(TransactionRecoveryReadRequest{
-		Kind: TransactionRecoveryLookupCoordinator, ID: id, MinimumApplied: 2,
+		Kind: TransactionRecoveryLookupCoordinator, ID: id, MinimumApplied: 3,
 		MaxRows: 1, MaxBytes: uint32(TransactionRecoverySummaryBytes + len(coordinatorPayload)),
 	}, records, payload)
 	if !errors.Is(err, ErrTransactionStateCorrupt) {
 		t.Fatalf("corrupt coordinator payload error=%v", err)
 	}
 	if _, nextErr := fixture.machine.TransactionRecoveryReadInto(TransactionRecoveryReadRequest{
-		Kind: TransactionRecoveryLookupTarget, ID: transactionCodecID(251), MinimumApplied: 2,
+		Kind: TransactionRecoveryLookupTarget, ID: transactionCodecID(251), MinimumApplied: 3,
 		MaxRows: 1, MaxBytes: TransactionRecoverySummaryBytes,
 	}, records, nil); nextErr == nil {
 		t.Fatal("corrupt recovery read did not poison machine")

@@ -4,70 +4,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 )
-
-func TestTransactionManifestCreationRecoveryAfterNonfusedAppend(t *testing.T) {
-	fixture := newMachineFixture(t)
-	if _, err := fixture.machine.InstallSnapshot(fixture.bootstrap); err != nil {
-		t.Fatal(err)
-	}
-	var pages [][]byte
-	builder, err := distributedtxn.NewManifestBuilder(make([]byte, distributedtxn.ManifestSegmentBytes),
-		func(segment distributedtxn.ManifestSegment) error {
-			pages = append(pages, bytes.Clone(segment.Raw))
-			return nil
-		})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for index := 0; len(pages) == 0 && index <= distributedtxn.MaxManifestPageTargets; index++ {
-		if err := builder.Append(distributedtxn.TransactionTargetRef{
-			Distribution: []byte("dist"), Shard: []byte(fmt.Sprintf("shard-%08d", index)),
-			RoutingVersion: 1, AllocationGeneration: 1, OwnershipEpoch: 1,
-			MutationDigest: transactionCodecDigest(15), State: distributedtxn.TargetStaged,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	descriptor, err := builder.Seal()
-	if err != nil || len(pages) != 2 {
-		t.Fatalf("two-page fixture: pages=%d err=%v", len(pages), err)
-	}
-	applied := uint64(2)
-	// Two simultaneously retained coordinators also exercise reuse of the one
-	// streaming hash across adjacent transaction page ranges.
-	for _, identity := range []byte{61, 62} {
-		id := transactionCodecID(identity)
-		coordinator, err := distributedtxn.AppendManifestCoordinator(nil, distributedtxn.ManifestCoordinatorRecord{
-			ID: id, State: distributedtxn.CoordinatorStaging, Revision: 1,
-			CatalogGeneration: 1, RecoveryDeadline: 2, Manifest: descriptor,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		stage := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedStageManifestCoordinator,
-			ID: id, PayloadKind: distributedtxn.ReplicatedPayloadManifestCoordinator,
-			Payload: appendManifestPageBytes(bytes.Clone(coordinator), pages[:1]),
-		}, nil)
-		applyTransactionCommand(t, fixture.machine, applied, stage)
-		applied++
-		assertTransactionManifestSnapshotAndReopen(t, fixture)
-		appendPage := transactionCompletionCommand(t, fixture.binding, distributedtxn.ReplicatedCommand{
-			Role: distributedtxn.ReplicatedRoleCoordinator, Operation: distributedtxn.ReplicatedStageManifestSegment,
-			ID: id, ExpectedRevision: 1, PayloadKind: distributedtxn.ReplicatedPayloadManifestSegment,
-			Payload: pages[1],
-		}, nil)
-		applyTransactionCommand(t, fixture.machine, applied, appendPage)
-		applied++
-		assertTransactionManifestSnapshotAndReopen(t, fixture)
-		assertManifestCreationCorruptionRejected(t, fixture, id, coordinator, pages)
-	}
-}
 
 func assertManifestCreationCorruptionRejected(
 	t *testing.T, fixture machineFixture, id distributedtxn.ID, coordinator []byte, pages [][]byte,
@@ -96,10 +36,7 @@ func assertManifestCreationCorruptionRejected(
 			assertManifestRowCorruptionRejected(t, fixture, controlKey[:], encoded)
 		})
 	}
-	initialPages := 1
-	if control.FusedPath {
-		initialPages = min(len(pages), distributedtxn.MaxManifestSegmentsPerCommand)
-	}
+	initialPages := min(len(pages), distributedtxn.MaxManifestSegmentsPerCommand)
 	if initialPages != len(pages) || initialPages > 1 {
 		wrongPrefix := len(pages)
 		if initialPages == len(pages) {

@@ -30,10 +30,10 @@ const (
 	OperationSealPayload
 	OperationBeginPayloadBuild
 	OperationExpirePlanning
-	OperationBeginRoutePinAcquire
-	OperationRecordRoutePinAcquired
-	OperationBeginRoutePinRelease
-	OperationRecordRoutePinReleased
+	_ // 13 is retired; never reuse an operation code.
+	_ // 14 is retired; never reuse an operation code.
+	_ // 15 is retired; never reuse an operation code.
+	_ // 16 is retired; never reuse an operation code.
 	OperationCleanupPayload
 	OperationPrepareTerminal
 	OperationReleaseSchemaPin
@@ -41,11 +41,11 @@ const (
 	OperationCleanupPlanning
 	OperationAdvanceIssuerHighwater
 	OperationOpenIssuerLane
-	OperationRecordRoutePinAcquiredPutPending
-	OperationAdvanceBeginRoutePinRelease
+	_ // 24 is retired; never reuse an operation code.
+	_ // 25 is retired; never reuse an operation code.
 	OperationRetireExpiredPlanning
 	OperationStageSinglePayload
-	OperationReleaseRoutePinCleanupPayload
+	_ // 28 is retired; never reuse an operation code.
 	OperationCreateAcquireExecutionPin
 	OperationPrepareReleaseComplete
 
@@ -54,6 +54,20 @@ const (
 	// operation ceiling in completion or apply validation.
 	LastOperation = OperationPrepareReleaseComplete
 )
+
+// Valid reports whether operation is a current command operation: within
+// [OperationCreate, LastOperation] and not a retired code.
+func (operation Operation) Valid() bool {
+	switch {
+	case operation < OperationCreate || operation > LastOperation:
+		return false
+	case operation > OperationExpirePlanning && operation < OperationCleanupPayload,
+		operation > OperationOpenIssuerLane && operation < OperationRetireExpiredPlanning,
+		operation > OperationStageSinglePayload && operation < OperationCreateAcquireExecutionPin:
+		return false
+	}
+	return true
+}
 
 type Command struct {
 	Operation             Operation
@@ -126,7 +140,6 @@ type CommandView struct {
 	payloadChunk    PayloadChunkRecord
 	payloadBuild    PayloadBuildRecord
 	expiry          PlanningExpiryRequest
-	routePin        RoutePinRecord
 	cleanup         PayloadCleanupRequest
 	prepared        PreparedTerminalRecord
 	schemaPin       SchemaPinReleaseRecord
@@ -134,10 +147,7 @@ type CommandView struct {
 	planningCleanup PlanningCleanupRequest
 	issuerAdvance   IssuerAdvanceRequest
 	issuerOpen      IssuerHighwaterRecord
-	acquiredPending AcquiredPendingView
-	advanceRelease  AdvanceReleaseView
 	singlePayload   SinglePayloadView
-	releaseCleanup  ReleaseCleanupView
 	createAcquire   CreateAcquireView
 	// prepareReleaseComplete is the fused terminal payload.
 	prepareReleaseComplete PrepareReleaseCompleteView
@@ -172,10 +182,6 @@ func (view CommandView) PayloadBuild() (PayloadBuildRecord, bool) {
 func (view CommandView) PlanningExpiry() (PlanningExpiryRequest, bool) {
 	return view.expiry, view.Operation == OperationExpirePlanning
 }
-func (view CommandView) RoutePin() (RoutePinRecord, bool) {
-	return view.routePin, view.Operation >= OperationBeginRoutePinAcquire &&
-		view.Operation <= OperationRecordRoutePinReleased
-}
 func (view CommandView) PayloadCleanup() (PayloadCleanupRequest, bool) {
 	return view.cleanup, view.Operation == OperationCleanupPayload
 }
@@ -197,13 +203,6 @@ func (view CommandView) IssuerAdvance() (IssuerAdvanceRequest, bool) {
 func (view CommandView) IssuerOpen() (IssuerHighwaterRecord, bool) {
 	return view.issuerOpen, view.Operation == OperationOpenIssuerLane
 }
-func (view CommandView) AcquiredPending() (AcquiredPendingView, bool) {
-	return view.acquiredPending, view.Operation == OperationRecordRoutePinAcquiredPutPending
-}
-func (view CommandView) AdvanceRelease() (AdvanceReleaseView, bool) {
-	return view.advanceRelease, view.Operation == OperationAdvanceBeginRoutePinRelease
-}
-
 func AppendCommand(dst []byte, command Command) ([]byte, error) {
 	if err := validateCommandShape(command); err != nil {
 		return dst, err
@@ -323,8 +322,7 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 		}
 	case OperationGC:
 		view.gc, err = OpenGCRequest(payload)
-		if err == nil && (view.gc.ExpectedAckDigest != command.SubjectDigest ||
-			view.gc.Action != GCActionCollect) {
+		if err == nil && view.gc.ExpectedAckDigest != command.SubjectDigest {
 			err = ErrCorrupt
 		}
 	case OperationStagePayloadChunk:
@@ -349,25 +347,6 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 		view.expiry, err = OpenPlanningExpiryRequest(payload)
 		if err == nil && (view.expiry.KeyDigest != command.KeyDigest ||
 			view.expiry.PlanBuildID != command.SubjectDigest) {
-			err = ErrCorrupt
-		}
-	case OperationBeginRoutePinAcquire, OperationRecordRoutePinAcquired,
-		OperationBeginRoutePinRelease, OperationRecordRoutePinReleased:
-		view.routePin, err = OpenRoutePin(payload)
-		wantPhase := RoutePinAcquiring
-		switch command.Operation {
-		case OperationRecordRoutePinAcquired:
-			wantPhase = RoutePinAcquired
-		case OperationBeginRoutePinRelease:
-			wantPhase = RoutePinReleasing
-		case OperationRecordRoutePinReleased:
-			wantPhase = RoutePinReleased
-		}
-		if err == nil && (view.routePin.KeyDigest != command.KeyDigest ||
-			view.routePin.RequestDigest != command.RequestDigest ||
-			view.routePin.PlanRoot != command.PlanRoot ||
-			view.routePin.RecordDigest != command.SubjectDigest ||
-			view.routePin.Phase != wantPhase) {
 			err = ErrCorrupt
 		}
 	case OperationCleanupPayload:
@@ -420,26 +399,6 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 			view.issuerOpen.HighwaterSequence != 0 || view.issuerOpen.AdmittedSequence != 0) {
 			err = ErrCorrupt
 		}
-	case OperationRecordRoutePinAcquiredPutPending:
-		if len(stepScratch) == 0 {
-			_, pendingRaw, route, openErr := validateAcquiredPendingBytes(payload)
-			err = openErr
-			if err == nil && (route.KeyDigest != command.KeyDigest ||
-				route.RequestDigest != command.RequestDigest || route.PlanRoot != command.PlanRoot ||
-				acquiredPendingDigest(route.RecordDigest, readDigest(pendingRaw[160:192])) != command.SubjectDigest) {
-				err = ErrCorrupt
-			}
-		} else {
-			view.acquiredPending, err = OpenAcquiredPendingInto(payload, stepScratch)
-			if err == nil {
-				route, pending := view.acquiredPending.Route(), view.acquiredPending.Pending().Record()
-				if route.KeyDigest != command.KeyDigest || route.RequestDigest != command.RequestDigest ||
-					route.PlanRoot != command.PlanRoot ||
-					acquiredPendingDigest(route.RecordDigest, pending.WaveDigest) != command.SubjectDigest {
-					err = ErrCorrupt
-				}
-			}
-		}
 	case OperationRetireExpiredPlanning:
 		if len(payload) != RetireExpiredRequestBytes {
 			err = ErrCorrupt
@@ -450,17 +409,6 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 			begin := view.singlePayload.Begin
 			if begin.KeyDigest != command.KeyDigest || begin.RequestDigest != command.RequestDigest ||
 				begin.PlanRoot != command.PlanRoot || begin.BuildDigest != command.SubjectDigest {
-				err = ErrCorrupt
-			}
-		}
-	case OperationReleaseRoutePinCleanupPayload:
-		view.releaseCleanup, err = openReleaseCleanup(payload)
-		if err == nil {
-			route := view.releaseCleanup.Route
-			subject, digestErr := ReleaseCleanupDigest(route, view.releaseCleanup.Cleanup)
-			if digestErr != nil || route.KeyDigest != command.KeyDigest ||
-				route.RequestDigest != command.RequestDigest || route.PlanRoot != command.PlanRoot ||
-				subject != command.SubjectDigest {
 				err = ErrCorrupt
 			}
 		}
@@ -492,17 +440,6 @@ func OpenCommandInto(raw []byte, stepScratch []StepRef) (CommandView, error) {
 				err = ErrCorrupt
 			}
 		}
-	case OperationAdvanceBeginRoutePinRelease:
-		view.advanceRelease, err = OpenAdvanceRelease(payload)
-		if err == nil {
-			continuation, route := view.advanceRelease.Continuation(), view.advanceRelease.Route()
-			if continuation.KeyDigest != command.KeyDigest ||
-				continuation.RequestDigest != command.RequestDigest ||
-				continuation.PlanRoot != command.PlanRoot ||
-				advanceReleaseDigest(continuation.ContinuationDigest, route.RecordDigest) != command.SubjectDigest {
-				err = ErrCorrupt
-			}
-		}
 	default:
 		err = ErrCorrupt
 	}
@@ -521,7 +458,7 @@ func ValidateCommand(raw []byte) error {
 }
 
 func validateCommandShape(command Command) error {
-	if command.Operation < OperationCreate || command.Operation > LastOperation ||
+	if !command.Operation.Valid() ||
 		!nonzeroDigest(command.KeyDigest) || !nonzeroDigest(command.RequestDigest) ||
 		!nonzeroDigest(command.PlanRoot) || !nonzeroDigest(command.SubjectDigest) ||
 		!nonzeroDigest(command.ExpectedRangeIdentity) || command.Home == (LedgerHome{}) {
@@ -540,10 +477,7 @@ func validateCommandShape(command Command) error {
 		if command.ExpectedRevision >= ^uint64(0)-2 || command.Revision != command.ExpectedRevision+3 {
 			return ErrRevision
 		}
-	} else if command.Operation == OperationRecordRoutePinAcquiredPutPending ||
-		command.Operation == OperationAdvanceBeginRoutePinRelease ||
-		command.Operation == OperationRetireExpiredPlanning ||
-		command.Operation == OperationReleaseRoutePinCleanupPayload {
+	} else if command.Operation == OperationRetireExpiredPlanning {
 		if command.ExpectedRevision >= ^uint64(0)-1 || command.Revision != command.ExpectedRevision+2 {
 			return ErrRevision
 		}
@@ -575,8 +509,9 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 	_, _ = hash.Write([]byte("open-request-index-every-non-terminal-head-create-inserts-complete-deletes;"))
 	_, _ = hash.Write([]byte("restart-admits-planning-expiry-row;resident-inline-plan-once;"))
 	_, _ = hash.Write([]byte("retire-cleaned-expired-planning-deletes-head-installs-collected-not-executed-ack-releases-reservation;"))
-	_, _ = hash.Write([]byte("fused-single-chunk-payload-build-stage-seal;fused-route-release-first-payload-cleanup;"))
+	_, _ = hash.Write([]byte("fused-single-chunk-payload-build-stage-seal;"))
 	_, _ = hash.Write([]byte("fused-inline-create-execution-pin-acquire;fused-prepare-terminal-pin-release-complete;"))
+	_, _ = hash.Write([]byte("waves-carry-no-route-pin;"))
 	_, _ = hash.Write([]byte("schema-pin-release-reclaims-holder-execution-session;"))
 	_, _ = hash.Write([]byte("schema-pin-release-deletes-execution-pin-record;absent-pin-acquire-requires-sealed-head;"))
 	_, _ = hash.Write(notExecutedDomain)
@@ -584,11 +519,10 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		commandMagic, headMagic, pageMagic, planMagic, pageBatchMagic,
 		pendingWaveMagic, continuationMagic, terminalMagic, ackMagic,
 		gcRequestMagic, payloadBuildMagic, payloadChunkMagic,
-		routePinMagic, payloadCleanupMagic, preparedTerminalMagic, schemaPinReleaseMagic,
+		payloadCleanupMagic, preparedTerminalMagic, schemaPinReleaseMagic,
 		planningExpiryMagic, planningRestartMagic, planningCleanupMagic, planningExpiryIndexMagic,
 		readyMagic, principalQuotaMagic,
 		issuerHighwaterMagic, issuerSequenceMagic, issuerAdvanceMagic,
-		acquiredPendingMagic, advanceReleaseMagic,
 	} {
 		_, _ = hash.Write(magic[:])
 	}
@@ -599,10 +533,8 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		MaxContinuationObservationBytes, MaxContinuationRecordBytes,
 		MaxTerminalResultBytes, AckRequestBytes, AckRecordBytes,
 		MaxDynamicWavePayloadBytes, MaxDynamicWavePayloadChunks,
-		MaxRouteGateReleaseCommandBytes, MaxRouteGateReleaseCompletionBytes,
-		MaxGCRequestBytes, MaxAckGCDeleteRows,
-		MaxRouteGatePinCommandBytes, MaxRouteGatePinCompletionBytes,
-		MaxRoutePinRecordBytes, PayloadCleanupRequestBytes,
+		GCRequestBytes, MaxAckGCDeleteRows,
+		PayloadCleanupRequestBytes,
 		MaxPreparedTerminalResultBytes, MaxPreparedTerminalRecordBytes,
 		MaxSchemaPinReleaseRecordBytes,
 		PlanningExpiryRequestBytes, PlanningRestartRequestBytes, PlanningCleanupRequestBytes,
@@ -612,18 +544,15 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		IssuerHighwaterKeyBytes, IssuerHighwaterRecordBytes,
 		IssuerSequenceKeyBytes, IssuerSequenceRecordBytes, IssuerAdvanceRequestBytes,
 		IssuerSequenceReservationBytes, IssuerHighwaterResidentBytes,
-		MaxAcquiredPendingRecordBytes, acquiredPendingHeaderBytes,
-		MaxAdvanceReleaseRecordBytes, advanceReleaseHeaderBytes,
-		RoutePinReservationBytes, PreparedTerminalReservationBytes,
+		PreparedTerminalReservationBytes,
 		SchemaPinReleaseReservationBytes, ReadyReservationBytes,
 		commandHeaderBytes, headHeaderBytes, pageHeaderBytes, planHeaderBytes,
 		pageBatchHeaderBytes, pendingWaveHeaderBytes, stepRefBytes,
 		continuationHeaderBytes, terminalHeaderBytes, payloadBuildBytes,
-		payloadChunkHeaderBytes, gcRequestHeaderBytes, routePinHeaderBytes,
+		payloadChunkHeaderBytes,
 		preparedTerminalHeaderBytes, schemaPinReleaseHeaderBytes,
 		uint64(StoragePrefix), uint64(StorageHead), uint64(StoragePlanPage), uint64(StoragePending), uint64(StorageTerminal),
 		uint64(StorageAck), uint64(StorageContinuation), uint64(StoragePayloadChunk), uint64(StoragePayloadBuild),
-		uint64(StorageRoutePin),
 		uint64(StoragePrepared), uint64(StorageSchemaPin),
 		FixedStorageKeyBytes, PageStorageKeyBytes, PayloadStorageKeyBytes,
 		uint64(ScopeAuthenticated), uint64(ScopeLocalInstall),
@@ -633,26 +562,19 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		uint64(PayloadSourcePlan), uint64(PayloadSourceDynamic),
 		uint64(PayloadBuildStaging), uint64(PayloadBuildSealed),
 		uint64(AckGCCollecting), uint64(AckGCComplete),
-		uint64(GCActionReleasePin), uint64(GCActionCollect),
 		uint64(OperationCreate), uint64(OperationAppendPages), uint64(OperationSeal),
 		uint64(OperationPutPending), uint64(OperationAdvance), uint64(OperationComplete),
 		uint64(OperationAck), uint64(OperationGC), uint64(OperationStagePayloadChunk),
 		uint64(OperationSealPayload), uint64(OperationBeginPayloadBuild),
 		uint64(OperationExpirePlanning),
-		uint64(OperationBeginRoutePinAcquire), uint64(OperationRecordRoutePinAcquired),
-		uint64(OperationBeginRoutePinRelease), uint64(OperationRecordRoutePinReleased),
 		uint64(OperationCleanupPayload),
 		uint64(OperationPrepareTerminal), uint64(OperationReleaseSchemaPin),
 		uint64(OperationRestartPlanning), uint64(OperationCleanupPlanning),
 		uint64(OperationAdvanceIssuerHighwater),
 		uint64(OperationOpenIssuerLane),
-		uint64(OperationRecordRoutePinAcquiredPutPending),
-		uint64(OperationAdvanceBeginRoutePinRelease),
 		uint64(OperationRetireExpiredPlanning), RetireExpiredRequestBytes,
-		uint64(OperationStageSinglePayload), uint64(OperationReleaseRoutePinCleanupPayload),
+		uint64(OperationStageSinglePayload),
 		uint64(OperationCreateAcquireExecutionPin), uint64(OperationPrepareReleaseComplete),
-		uint64(RoutePinAcquiring), uint64(RoutePinAcquired),
-		uint64(RoutePinReleasing), uint64(RoutePinReleased),
 		uint64(SchemaPinReleaseProposal), uint64(SchemaPinReleased),
 		uint64(IssuerSequenceActive), uint64(IssuerSequenceGCComplete),
 		uint64(IssuerHighwaterStoragePrefix), uint64(IssuerSequenceStoragePrefix),
@@ -661,7 +583,6 @@ func semanticsDigestWithPerturbAndCount(perturb int, xor uint64) (Digest, int) {
 		uint64(OpenRequestValueMarker), OpenRequestBytes,
 		uint64(ReadinessDeriveWave), uint64(ReadinessDispatchPending),
 		uint64(ReadinessPlanningExpiry), uint64(ReadinessRestartPlanning),
-		uint64(ReadinessPinAcquiring), uint64(ReadinessPinRelease),
 		uint64(ReadinessDynamicBuild), uint64(ReadinessPayloadCleanup),
 		uint64(ReadinessTerminalPrepared), uint64(ReadinessComplete),
 	}

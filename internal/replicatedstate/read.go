@@ -41,23 +41,6 @@ func (m *Machine) RouteGateStatus() (routegate.Status, error) {
 	return m.routeGate.Status(), nil
 }
 
-// RouteGatePin returns one durable retained pin from the committed state cut.
-func (m *Machine) RouteGatePin(identity routegate.Identity) (routegate.PinRecord, bool, error) {
-	if m == nil || identity == (routegate.Identity{}) {
-		return routegate.PinRecord{}, false, ErrSessionCorrupt
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := m.checkUsable(); err != nil {
-		return routegate.PinRecord{}, false, err
-	}
-	if !m.initialized || m.routeGate == nil {
-		return routegate.PinRecord{}, false, ErrWrongBinding
-	}
-	record, found := m.routeGate.Pin(identity)
-	return record, found, nil
-}
-
 // LookupCompletionInto is LookupCompletion with caller-owned result storage.
 // dst is reused from length zero. It must have capacity for the command's
 // completion grammar so lookup never allocates result bytes.

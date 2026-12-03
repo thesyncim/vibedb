@@ -228,41 +228,6 @@ func (v CommandView) OpenRouteGate() (routegate.Command, error) {
 	return routegate.OpenCommand(v.routeGateBytes)
 }
 
-var routeGatePhysicalWitnessDomain = []byte(
-	"vibedb/replication/route-gate-physical-witness\x00",
-)
-
-// RouteGatePhysicalWitness returns the canonical physical shard authority
-// addressed by one route-gate command. It deliberately excludes request and
-// operation identity, so acquire and release of the same pin produce one
-// stable witness; those logical fields are bound by the nested gate command.
-func RouteGatePhysicalWitness(command CommandView) (Digest, bool) {
-	if command.Kind() != CommandRouteGate ||
-		(!IsDataAuthority(command.AuthorityClass) && !IsRouteSessionAuthority(command.AuthorityClass)) {
-		return Digest{}, false
-	}
-	var storage [2*MaxIdentityBytes + 256]byte
-	framed := append(storage[:0], routeGatePhysicalWitnessDomain...)
-	framed = append(framed, command.ClusterID[:]...)
-	framed = append(framed, command.ClusterIncarnation[:]...)
-	framed = binary.LittleEndian.AppendUint64(framed, command.TopologyRecoveryEpoch)
-	framed = binary.LittleEndian.AppendUint16(framed, uint16(len(command.Distribution)))
-	framed = append(framed, command.Distribution...)
-	framed = binary.LittleEndian.AppendUint16(framed, uint16(len(command.Shard)))
-	framed = append(framed, command.Shard...)
-	framed = append(framed, command.ShardIncarnation[:]...)
-	framed = append(framed, command.GroupID[:]...)
-	for _, value := range [...]uint64{
-		command.AllocationGeneration, command.ReplicaSetVersion,
-		command.ActivePolicyGeneration, command.ProtectionEpoch,
-		command.OwnershipEpoch, command.SchemaGeneration,
-		command.RoutingVersion, command.RouteGeneration,
-	} {
-		framed = binary.LittleEndian.AppendUint64(framed, value)
-	}
-	return Digest(sha256.Sum256(framed)), true
-}
-
 // TransactionIdentity reports the role and operation from the already
 // validated transaction control. It does not reopen the nested control or
 // materialize intent scopes. Non-transaction commands return ok=false.
@@ -954,9 +919,6 @@ func validateCommandHeader(command Command) error {
 			!commandKindIsSessionLifecycle(command.Kind)) {
 		return semantic("execution-pin authority class")
 	}
-	if IsRouteSessionAuthority(command.AuthorityClass) && command.Kind != CommandRouteGate && !commandKindIsSessionLifecycle(command.Kind) {
-		return semantic("route-session authority class")
-	}
 	switch command.Kind {
 	case CommandMutationBatch, CommandRetainedPrune:
 		if len(command.Transaction) != 0 || len(command.RequestLedger) != 0 ||
@@ -1121,8 +1083,7 @@ func transactionOperationCarriesRelationBatches(
 	operation distributedtxn.ReplicatedOperation,
 ) bool {
 	switch operation {
-	case distributedtxn.ReplicatedStageTarget,
-		distributedtxn.ReplicatedBeginPrepareCoordinator,
+	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
 		distributedtxn.ReplicatedStagePrepareTarget,
 		distributedtxn.ReplicatedApplySingleTarget:
@@ -1383,11 +1344,7 @@ func validatedTransactionControl(raw []byte) (transactionControlMetadata, error)
 	copy(control.id[:], raw[32:48])
 	copy(control.mutationDigest[:], raw[88:120])
 	headerBytes := int(binary.LittleEndian.Uint16(raw[8:10]))
-	if control.operation == distributedtxn.ReplicatedStageManifestSegment {
-		// Validated VTRC metadata guarantees this operation has no scopes and a
-		// canonical VTM1 payload beginning at the authenticated header boundary.
-		control.manifestIndex = binary.LittleEndian.Uint32(raw[headerBytes+8 : headerBytes+12])
-	} else if control.operation == distributedtxn.ReplicatedAppendManifestSegments {
+	if control.operation == distributedtxn.ReplicatedAppendManifestSegments {
 		segments, openErr := distributedtxn.OpenManifestSegmentSequence(
 			raw[headerBytes : len(raw)-4],
 		)
@@ -1413,10 +1370,7 @@ func TransactionClientSequence(control []byte) (uint64, error) {
 
 func transactionClientSequence(control transactionControlMetadata) (uint64, error) {
 	switch control.operation {
-	case distributedtxn.ReplicatedStageCoordinator,
-		distributedtxn.ReplicatedStageManifestCoordinator,
-		distributedtxn.ReplicatedStageTarget,
-		distributedtxn.ReplicatedBeginPrepareCoordinator,
+	case distributedtxn.ReplicatedBeginPrepareCoordinator,
 		distributedtxn.ReplicatedBeginPrepareManifestCoordinator,
 		distributedtxn.ReplicatedStagePrepareTarget:
 		return 1, nil
@@ -1425,8 +1379,7 @@ func transactionClientSequence(control transactionControlMetadata) (uint64, erro
 			return 0, semantic("direct participant issuer sequence")
 		}
 		return control.expectedRevision, nil
-	case distributedtxn.ReplicatedStageManifestSegment,
-		distributedtxn.ReplicatedAppendManifestSegments:
+	case distributedtxn.ReplicatedAppendManifestSegments:
 		// Page zero follows the atomic coordinator begin at sequence two.
 		return 2 + uint64(control.manifestIndex), nil
 	case distributedtxn.ReplicatedCommitCoordinator,
@@ -1442,11 +1395,7 @@ func transactionClientSequence(control transactionControlMetadata) (uint64, erro
 			return 0, semantic("transaction coordinator revision")
 		}
 		return transactionCoordinatorRetireTag | control.expectedRevision, nil
-	case distributedtxn.ReplicatedPrepareTarget,
-		distributedtxn.ReplicatedApplyTarget,
-		distributedtxn.ReplicatedAbortTarget,
-		distributedtxn.ReplicatedReleaseTarget,
-		distributedtxn.ReplicatedApplyReleaseTarget,
+	case distributedtxn.ReplicatedApplyReleaseTarget,
 		distributedtxn.ReplicatedAbortReleaseTarget:
 		if control.expectedRevision == ^uint64(0) {
 			return 0, semantic("transaction participant revision")
@@ -1597,9 +1546,6 @@ func OpenCommand(src []byte) (CommandView, error) {
 		(kind != CommandExecutionPin && IsExecutionPinAuthority(authorityClass) &&
 			!commandKindIsSessionLifecycle(kind)) {
 		return CommandView{}, semantic("execution-pin authority class")
-	}
-	if IsRouteSessionAuthority(authorityClass) && kind != CommandRouteGate && !commandKindIsSessionLifecycle(kind) {
-		return CommandView{}, semantic("route-session authority class")
 	}
 	count := binary.LittleEndian.Uint32(src[24:28])
 	relationCount := binary.LittleEndian.Uint16(src[28:30])
@@ -1836,8 +1782,6 @@ func OpenCommand(src []byte) (CommandView, error) {
 
 func routeGateAuthorityMatches(class CommandAuthorityClass, operation routegate.Operation) bool {
 	switch operation {
-	case routegate.OperationAcquireShared, routegate.OperationReleaseShared:
-		return IsDataAuthority(class) || IsRouteSessionAuthority(class)
 	case routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive,
 		routegate.OperationCompactReleased:
 		return class == CommandAuthorityTopology

@@ -26,20 +26,32 @@ func TestSnapshotCursorResumesAtEveryChunkWithUncountedRowsInterleaved(t *testin
 	prototype := commandValue(r.fixture.binding, 1)
 	dataEpoch := r.index
 	r.apply(1_000, encodeCommand(t, sessionOpenFor(prototype)))
-	for _, seed := range []byte{1, 2, 3} {
+	topologyEpoch := r.index
+	r.apply(1_001, encodeCommand(t, sessionOpenFor(gateTopologyCommand(r.fixture.binding, 1))))
+	// Two exclusive drains, each begun and released: route-gate head and
+	// result rows, all uncounted.
+	for i, step := range []struct {
+		op   routegate.Operation
+		seed byte
+	}{{routegate.OperationBeginExclusive, 1}, {routegate.OperationReleaseExclusive, 1},
+		{routegate.OperationBeginExclusive, 2}, {routegate.OperationReleaseExclusive, 2}} {
 		gate, err := routegate.AppendCommand(nil, routegate.Command{
-			Operation: routegate.OperationAcquireShared, Epoch: 1,
-			Identity: routegate.Identity(sha256.Sum256([]byte{'r', seed})),
-			Binding:  routegate.Binding(sha256.Sum256([]byte{'b', seed})),
+			Operation: step.op, Epoch: 1,
+			Identity: routegate.Identity(sha256.Sum256([]byte{'r', step.seed})),
+			Binding:  routegate.Binding(sha256.Sum256([]byte{'b', step.seed})),
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		request := commandValue(r.fixture.binding, uint64(seed))
-		request.Kind, request.ClientEpoch, request.Batches, request.RouteGate = replication.CommandRouteGate, dataEpoch, nil, gate
-		request.Fingerprint = sha256.Sum256([]byte{'f', seed})
-		request.AckThrough = uint64(seed)
-		r.apply(1_001+int64(seed), encodeCommand(t, request))
+		request := gateTopologyCommand(r.fixture.binding, uint64(i+1))
+		request.Kind, request.ClientEpoch, request.Batches, request.RouteGate = replication.CommandRouteGate, topologyEpoch, nil, gate
+		request.Fingerprint = sha256.Sum256(append([]byte{'f', byte(i)}, gate...))
+		request.AckThrough = uint64(i + 1)
+		encoded := encodeCommand(t, request)
+		r.apply(1_002+int64(i), encoded)
+		if completion := r.completion(encoded); completion.ResultCode != ResultRouteGate {
+			t.Fatalf("route-gate step %d = %+v", i, completion)
+		}
 	}
 	// Lapsing sessions: their counted lapse rows sort before everything else.
 	for client := range 6 {
@@ -57,8 +69,8 @@ func TestSnapshotCursorResumesAtEveryChunkWithUncountedRowsInterleaved(t *testin
 			}))
 		}
 	}
-	user := commandValue(r.fixture.binding, 4)
-	user.ClientEpoch, user.AckThrough = dataEpoch, 4
+	user := commandValue(r.fixture.binding, 1)
+	user.ClientEpoch, user.AckThrough = dataEpoch, 1
 	r.apply(4_500, encodeCommand(t, user))
 
 	snapshot, err := r.fixture.machine.Snapshot("docs")

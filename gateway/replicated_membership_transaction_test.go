@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,8 +12,34 @@ import (
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/shardservice"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
+
+// routeSessionDropClient applies one command of the chosen kind and then
+// loses its response, retaining the exact bytes that reached durable apply.
+type routeSessionDropClient struct {
+	base    *routeSessionMachineClient
+	drop    replication.CommandKind
+	dropped []byte
+}
+
+func (client *routeSessionDropClient) DoReplicated(ctx context.Context, endpoint ReplicatedEndpoint, request *shardservice.ReplicatedRequest) (*shardservice.ReplicatedResponse, error) {
+	response, err := client.base.DoReplicated(ctx, endpoint, request)
+	if err != nil || len(request.Command) == 0 {
+		return response, err
+	}
+	command, err := replication.OpenCommand(request.Command)
+	if err != nil {
+		return nil, err
+	}
+	if client.drop != 0 && command.Kind() == client.drop {
+		client.drop = 0
+		client.dropped = bytes.Clone(request.Command)
+		return nil, errors.New("lost committed session response")
+	}
+	return response, nil
+}
 
 // Use the real command encoder, wire validation, durable transaction machine,
 // and completion reconstruction. Only the Raft transport is replaced by the

@@ -141,23 +141,6 @@ func requestLedgerStateTestPrepared(t testing.TB) (
 ) {
 	t.Helper()
 	head, plan := requestLedgerStateTestHead(t, false)
-	acquiring, err := requestledger.NewRoutePinAcquiring(head, requestledger.PinID{4},
-		requestLedgerStateTestDigest("binding"), requestLedgerStateTestDigest("physical"), []byte("acquire"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, requestledger.RoutePinRecord{}, acquiring, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	acquired, err := requestledger.RecordVerifiedRoutePinAcquired(acquiring, 2, []byte("acquired"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, acquiring, acquired, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
 	step := requestledger.StepRef{TargetSource: requestledger.PayloadSourcePlan,
 		CommandSource: requestledger.PayloadSourcePlan, TargetOffset: 0, TargetLength: 1,
 		CommandOffset: 1, CommandLength: 1, TargetDigest: requestLedgerStateTestDigest("target"),
@@ -165,18 +148,18 @@ func requestLedgerStateTestPrepared(t testing.TB) (
 	if len(plan) < 2 {
 		t.Fatal("short plan")
 	}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(
-		head, requestledger.PayloadBuildRecord{}, 4, acquired, []requestledger.StepRef{step},
+	pending, err := requestledger.NewPendingWave(
+		head, requestledger.PayloadBuildRecord{}, 2, []requestledger.StepRef{step},
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}, acquired)
+	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	continuation, err := requestledger.NewContinuation(
-		head, pending, acquired, 5, head.TerminalTransitionTag, []byte("terminal"), []byte("observation"),
+		head, pending, 3, head.TerminalTransitionTag, []byte("terminal"), []byte("observation"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -185,23 +168,7 @@ func requestLedgerStateTestPrepared(t testing.TB) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	releasing, err := requestledger.BeginRoutePinRelease(acquired, 3, []byte("release"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, acquired, releasing, 6)
-	if err != nil {
-		t.Fatal(err)
-	}
-	released, err := requestledger.RecordVerifiedRoutePinReleased(releasing, 4, []byte("released"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.MarkRoutePinReleased(head, released, 7)
-	if err != nil {
-		t.Fatal(err)
-	}
-	prepared, err := requestledger.NewPreparedTerminal(head, continuation, 8,
+	prepared, err := requestledger.NewPreparedTerminal(head, continuation, 4,
 		requestledger.OutcomeCommitted, 1, true, []byte("result"),
 		head.TerminalSummaryDigest, requestledger.AckToken{5})
 	if err != nil {
@@ -236,7 +203,7 @@ func TestRequestLedgerImageScannerReopensSchemaReleasePhases(t *testing.T) {
 	t.Run("prepared", func(t *testing.T) {
 		scanRequestLedgerImage(t, preparedHead, base(preparedHead, nil))
 	})
-	intent, err := requestledger.NewSchemaPinRelease(preparedHead, prepared, 9, []byte("release-schema"))
+	intent, err := requestledger.NewSchemaPinRelease(preparedHead, prepared, preparedHead.Revision+1, []byte("release-schema"))
 	if err != nil {
 		t.Fatal(err)
 	}

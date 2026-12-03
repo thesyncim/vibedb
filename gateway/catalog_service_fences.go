@@ -119,7 +119,6 @@ func catalogServiceFencesForRoute(
 		if placed {
 			appendScope(serviceauthz.ServiceActionGatewayCatalogRead, serviceauthz.ServiceOperationCatalogRead)
 			appendScope(serviceauthz.ServiceActionGatewayCatalogWrite, serviceauthz.ServiceOperationCatalogWrite)
-			appendScope(serviceauthz.ServiceActionGatewayRouteSettlement, serviceauthz.ServiceOperationRouteSettlement)
 		}
 		if participant {
 			appendScope(serviceauthz.ServiceActionGatewayTransactionRecovery, serviceauthz.ServiceOperationTransactionRecovery)

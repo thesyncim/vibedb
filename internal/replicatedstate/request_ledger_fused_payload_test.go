@@ -2,34 +2,23 @@ package replicatedstate
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"math"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
-	"github.com/thesyncim/vibedb/internal/routegate"
 )
 
 // fusedLedgerScript is one dynamic-payload wave's ledger commands, built once
 // so that two machines apply the same records: the unfused sequence and the
-// fused commands that replace parts of it.
+// fused command that replaces it.
 type fusedLedgerScript struct {
-	key        requestledger.RequestKey
-	root       requestledger.Digest
-	create     []byte
-	begin      []byte
-	stage      []byte
-	seal       []byte
-	single     []byte
-	singleBad  []byte
-	acquire    []byte
-	acquired   []byte
-	advance    []byte
-	release    []byte
-	cleanup    []byte
-	fused      []byte
-	fusedStale []byte
+	key       requestledger.RequestKey
+	root      requestledger.Digest
+	create    []byte
+	begin     []byte
+	stage     []byte
+	seal      []byte
+	single    []byte
+	singleBad []byte
 }
 
 func newFusedLedgerScript(t *testing.T, fixture machineFixture) fusedLedgerScript {
@@ -147,158 +136,7 @@ func newFusedLedgerScript(t *testing.T, fixture machineFixture) fusedLedgerScrip
 	script.singleBad = inner(requestledger.Command{Operation: requestledger.OperationStageSinglePayload,
 		ExpectedRevision: 0, Revision: 3, SubjectDigest: otherBuild.BuildDigest, Payload: otherRaw})
 
-	// Route acquisition, the pending wave over the sealed build, and the
-	// fused settle-and-release intent, as a fault-free wave proposes them.
-	acquiring, acquired := requestLedgerAcquireEvidence(t, fixture, head)
-	intent, err := requestledger.AdvanceHeadRoutePin(head, requestledger.RoutePinRecord{}, acquiring, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	acquiringRaw, _ := requestledger.AppendRoutePin(nil, acquiring)
-	script.acquire = inner(requestledger.Command{Operation: requestledger.OperationBeginRoutePinAcquire,
-		ExpectedRevision: head.Revision, Revision: intent.Revision, SubjectDigest: acquiring.RecordDigest, Payload: acquiringRaw})
-	acquiredHead, err := requestledger.AdvanceHeadRoutePin(intent, acquiring, acquired, intent.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	step := requestledger.StepRef{
-		TargetSource: requestledger.PayloadSourceDynamic, CommandSource: requestledger.PayloadSourceDynamic,
-		TargetOffset: 0, TargetLength: 6, CommandOffset: 6, CommandLength: uint64(len(exact) - 6),
-		TargetDigest:  requestledger.Digest(sha256.Sum256(exact[:6])),
-		CommandDigest: requestledger.Digest(sha256.Sum256(exact[6:])),
-	}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(acquiredHead, sealed, acquiredHead.Revision+1, acquired, []requestledger.StepRef{step})
-	if err != nil {
-		t.Fatal(err)
-	}
-	installed, err := requestledger.InstallPendingWave(acquiredHead, pending, sealed, acquired)
-	if err != nil {
-		t.Fatal(err)
-	}
-	compound, err := requestledger.AppendAcquiredPending(nil, acquired, pending)
-	if err != nil {
-		t.Fatal(err)
-	}
-	subject, err := requestledger.AcquiredPendingDigest(acquired, pending)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script.acquired = inner(requestledger.Command{Operation: requestledger.OperationRecordRoutePinAcquiredPutPending,
-		ExpectedRevision: intent.Revision, Revision: pending.Revision, SubjectDigest: subject, Payload: compound})
-	continuation, err := requestledger.NewContinuation(installed, pending, acquired, installed.Revision+1, 7,
-		[]byte("fused payload cursor"), []byte("fused payload observation"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, acquireCommand, ok := openRequestLedgerRouteGateCommand(acquired.Command)
-	if !ok {
-		t.Fatal("open acquired route-gate command")
-	}
-	releaseCommand := requestLedgerRouteGateOuter(t, fixture.binding, 32, routegate.Command{
-		Operation: routegate.OperationReleaseShared, Epoch: acquireCommand.Epoch,
-		Identity: acquireCommand.Identity, Binding: acquireCommand.Binding,
-	})
-	releasing, err := requestledger.BeginRoutePinRelease(acquired, acquired.Revision+1, releaseCommand)
-	if err != nil {
-		t.Fatal(err)
-	}
-	advanced, err := requestledger.AdvancePendingWithBuild(installed, pending, continuation, sealed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	releaseIntent, err := requestledger.AdvanceHeadRoutePin(advanced, acquired, releasing, advanced.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	advanceRaw, err := requestledger.AppendAdvanceRelease(nil, continuation, releasing)
-	if err != nil {
-		t.Fatal(err)
-	}
-	advanceSubject, err := requestledger.AdvanceReleaseDigest(continuation, releasing)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script.advance = inner(requestledger.Command{Operation: requestledger.OperationAdvanceBeginRoutePinRelease,
-		ExpectedRevision: installed.Revision, Revision: releaseIntent.Revision, SubjectDigest: advanceSubject, Payload: advanceRaw})
-
-	// The route release, then the first payload-cleanup chunk, or one fused
-	// command.
-	released, err := requestledger.RecordVerifiedRoutePinReleased(
-		releasing, releasing.Revision+1, requestLedgerReleaseCompletion(t, releaseCommand),
-	)
-	if err != nil || !requestLedgerRouteCompletionEvidenceAvailable(releasing, released) {
-		t.Fatalf("release evidence: %v", err)
-	}
-	releasedHead, err := requestledger.MarkRoutePinReleased(releaseIntent, released, releaseIntent.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	releasedRaw, _ := requestledger.AppendRoutePin(nil, released)
-	script.release = inner(requestledger.Command{Operation: requestledger.OperationRecordRoutePinReleased,
-		ExpectedRevision: releaseIntent.Revision, Revision: releasedHead.Revision,
-		SubjectDigest: released.RecordDigest, Payload: releasedRaw})
-	request, err := requestledger.NewPayloadCleanupRequest(releasedHead, requestledger.MaxAckGCDeleteRows, math.MaxUint32)
-	if err != nil {
-		t.Fatal(err)
-	}
-	requestRaw, _ := requestledger.AppendPayloadCleanupRequest(nil, request)
-	script.cleanup = inner(requestledger.Command{Operation: requestledger.OperationCleanupPayload,
-		ExpectedRevision: releasedHead.Revision, Revision: releasedHead.Revision + 1,
-		SubjectDigest: request.BuildDigest, Payload: requestRaw})
-	fusedRaw, err := requestledger.AppendReleaseCleanup(nil, released, request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fusedSubject, err := requestledger.ReleaseCleanupDigest(released, request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script.fused = inner(requestledger.Command{Operation: requestledger.OperationReleaseRoutePinCleanupPayload,
-		ExpectedRevision: releaseIntent.Revision, Revision: releaseIntent.Revision + 2,
-		SubjectDigest: fusedSubject, Payload: fusedRaw})
-	script.fusedStale = inner(requestledger.Command{Operation: requestledger.OperationReleaseRoutePinCleanupPayload,
-		ExpectedRevision: releaseIntent.Revision + 1, Revision: releaseIntent.Revision + 3,
-		SubjectDigest: fusedSubject, Payload: fusedRaw})
 	return script
-}
-
-// requestLedgerReleaseCompletion is the authenticated route-gate completion
-// that settles one shared release.
-func requestLedgerReleaseCompletion(t *testing.T, commandRaw []byte) []byte {
-	t.Helper()
-	commandView, err := replication.OpenCommand(commandRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	outcomeRaw, err := routegate.AppendOutcome(nil, routegate.Outcome{
-		Reason: routegate.ReasonReleased, Mutated: true,
-		Status: routegate.Status{Revision: 2, Epoch: 1, ReleasedPins: 1, RetainedRecords: 1},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	completionRaw, err := replication.AppendCompletionBytes(nil, replication.CompletionBytes{
-		ClusterID: commandView.ClusterID, ClusterIncarnation: commandView.ClusterIncarnation,
-		TopologyRecoveryEpoch: commandView.TopologyRecoveryEpoch,
-		Distribution:          commandView.Distribution, Shard: commandView.Shard,
-		AllocationGeneration: commandView.AllocationGeneration,
-		ShardIncarnation:     commandView.ShardIncarnation, GroupID: commandView.GroupID,
-		ReplicaSetVersion:      commandView.ReplicaSetVersion,
-		ActivePolicyGeneration: commandView.ActivePolicyGeneration,
-		ProtectionEpoch:        commandView.ProtectionEpoch,
-		RoutingVersion:         commandView.RoutingVersion, RouteGeneration: commandView.RouteGeneration,
-		Tenant: commandView.Tenant, ClientID: commandView.ClientID, ClientEpoch: commandView.ClientEpoch,
-		ClientSequence: commandView.ClientSequence, Fingerprint: commandView.Fingerprint,
-		RetryHome: commandView.RetryHome, AppliedSequence: 12,
-		ResultCode: ResultRouteGate, ResultFormat: ResultFormatRouteGate,
-		Storage: replication.CompletionInline, ResultLength: uint64(len(outcomeRaw)),
-		ResultDigest: replication.CompletionResultDigest(ResultRouteGate, ResultFormatRouteGate, outcomeRaw),
-		InlineResult: outcomeRaw,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return completionRaw
 }
 
 // fusedLedgerMachine applies inner ledger commands to one machine, each under
@@ -346,7 +184,7 @@ func (m *fusedLedgerMachine) records(script fusedLedgerScript) (map[RequestLedge
 	records := make(map[RequestLedgerReadKind][]byte)
 	for _, kind := range []RequestLedgerReadKind{
 		RequestLedgerReadHead, RequestLedgerReadPayloadBuild, RequestLedgerReadPayloadChunk,
-		RequestLedgerReadRoutePin, RequestLedgerReadContinuation, RequestLedgerReadPending,
+		RequestLedgerReadContinuation, RequestLedgerReadPending,
 	} {
 		read := RequestLedgerReadRequest{
 			Key: script.key, ExpectedRangeIdentity: m.fixture.machine.options.RequestLedgerRange.Identity,
@@ -387,11 +225,12 @@ func requireSameLedgerRecords(t *testing.T, stage string, script fusedLedgerScri
 	}
 }
 
-// Each fused ledger operation leaves exactly the records, byte for byte, and
-// the row and byte accounting of the sequence it replaces, reports the same
-// completion as that sequence's last step, replays as an exact duplicate after
-// a lost reply, and refuses a stale or different command without writing.
-func TestRequestLedgerFusedPayloadOperationsMatchTheirSequences(t *testing.T) {
+// The fused single-chunk payload operation leaves exactly the records, byte for
+// byte, and the row and byte accounting of the sequence it replaces, reports
+// the same completion as that sequence's last step, replays as an exact
+// duplicate after a lost reply, and refuses a different command without
+// writing.
+func TestRequestLedgerFusedSinglePayloadMatchesItsSequence(t *testing.T) {
 	unfused, fused := newFusedLedgerMachine(t), newFusedLedgerMachine(t)
 	script := newFusedLedgerScript(t, unfused.fixture)
 	unfused.mustApply(script.create)
@@ -418,43 +257,4 @@ func TestRequestLedgerFusedPayloadOperationsMatchTheirSequences(t *testing.T) {
 		t.Fatalf("retries changed accounting: %+v want %+v", after, beforeRetry)
 	}
 	requireSameLedgerRecords(t, "single-chunk payload after retries", script, unfused, fused)
-
-	for _, machine := range []*fusedLedgerMachine{unfused, fused} {
-		machine.mustApply(script.acquire)
-		machine.mustApply(script.acquired)
-		machine.mustApply(script.advance)
-	}
-	requireSameLedgerRecords(t, "release intent", script, unfused, fused)
-
-	unfused.mustApply(script.release)
-	// CleanupPayload has no replay witness: a completion looked up after it
-	// applied re-plans it against the cleaned head. Its result is the head it
-	// wrote, which the fused command's completion must name.
-	unfused.apply(script.cleanup)
-	unfusedRecords, _ := unfused.records(script)
-	finalHead, err := requestledger.OpenHead(unfusedRecords[RequestLedgerReadHead])
-	if err != nil {
-		t.Fatal(err)
-	}
-	releaseCleanup := fused.mustApply(script.fused)
-	if releaseCleanup.Revision != finalHead.Revision || releaseCleanup.Phase != finalHead.Phase ||
-		releaseCleanup.StateDigest != RequestLedgerStateDigest(unfusedRecords[RequestLedgerReadHead]) {
-		t.Fatalf("release-and-cleanup completion %+v does not name the sequence's final head", releaseCleanup)
-	}
-	requireSameLedgerRecords(t, "release and cleanup", script, unfused, fused)
-	records, beforeRetry := fused.records(script)
-	if _, found := records[RequestLedgerReadPayloadBuild]; found {
-		t.Fatal("cleanup left the payload build row")
-	}
-	if replay := fused.apply(script.fused); replay.ResultCode != ResultApplied || !replay.ExactDuplicate ||
-		replay.StateDigest != releaseCleanup.StateDigest {
-		t.Fatalf("release-and-cleanup replay %+v", replay)
-	}
-	if stale := fused.apply(script.fusedStale); stale.ResultCode != ResultRequestLedgerConflict || stale.ExactDuplicate {
-		t.Fatalf("stale release-and-cleanup %+v", stale)
-	}
-	if _, after := fused.records(script); after != beforeRetry {
-		t.Fatalf("retries changed accounting: %+v want %+v", after, beforeRetry)
-	}
-	requireSameLedgerRecords(t, "release and cleanup after retries", script, unfused, fused)
 }

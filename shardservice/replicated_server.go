@@ -115,7 +115,7 @@ type ReplicatedResourceAdmission interface {
 // definite pre-admission, state-free ReplicatedRefusalUnavailable that
 // gateways already retry with backoff (proposals) or redirect to another
 // replica (reads), so nothing is ever admitted to Raft. Never gated: Probe,
-// Membership, RouteSettlement, the transaction, request-ledger, execution-pin
+// Membership, the transaction, request-ledger, execution-pin
 // and route-gate reads, and Topology, TransactionRecovery, RequestLedger and
 // ExecutionPin proposals and reads. They discover leaders, publish catalog
 // and controller state, repair membership, and resolve in-flight work
@@ -1413,9 +1413,6 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	if request.Operation == ReplicatedRouteGateRead {
 		return server.readRouteGate(ctx, request, wireState, readAuthorize)
 	}
-	if request.Operation == ReplicatedRouteSettlement {
-		return server.readRouteReleaseReceipt(ctx, request, wireState, readAuthorize)
-	}
 	if request.Operation == ReplicatedExecutionPinScan {
 		return server.scanExecutionPins(ctx, request, wireState, readAuthorize)
 	}
@@ -1650,7 +1647,7 @@ func replicatedReadOperation(operation ReplicatedOperation) bool {
 	switch operation {
 	case ReplicatedReadLeader, ReplicatedReadFollower, ReplicatedReadBatchLeader,
 		ReplicatedTransactionRead, ReplicatedRequestLedgerRead,
-		ReplicatedExecutionPinRead, ReplicatedRouteGateRead, ReplicatedRouteSettlement,
+		ReplicatedExecutionPinRead, ReplicatedRouteGateRead,
 		ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand, ReplicatedExecutionPinScan,
 		ReplicatedOpenRequestScan:
 		return true

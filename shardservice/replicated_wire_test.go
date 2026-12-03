@@ -510,8 +510,8 @@ func TestReplicatedNativeWireRejectsSQLShapedAndCrossGroupPayloads(t *testing.T)
 func TestReplicatedProbeFenceRequiresExactCommandAndNoObservedIdentity(t *testing.T) {
 	fence := testReplicatedFence()
 	probe := &ReplicatedRequest{
-		Operation: ReplicatedProbe,
-		Authority: serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
+		Operation:  ReplicatedProbe,
+		Authority:  serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
 		Capability: serviceauthz.CapabilityDataRead,
 		Fence: ReplicatedFence{Group: fence.Group, AllocationGeneration: fence.AllocationGeneration,
 			Command: fence.Command},
@@ -865,9 +865,9 @@ func TestReplicatedProposalResponseBoundCarriesTransactionCompletion(t *testing.
 
 	var result [36]byte
 	result[0] = byte(distributedtxn.ReplicatedRoleTarget)
-	result[1] = byte(distributedtxn.ReplicatedPrepareTarget)
+	result[1] = byte(distributedtxn.ReplicatedAbortReleaseTarget)
 	result[2] = 2
-	binary.LittleEndian.PutUint64(result[8:16], 2)
+	binary.LittleEndian.PutUint64(result[8:16], 4)
 	if _, err := replicatedstate.OpenTransactionCompletionResult(
 		replicatedstate.ResultApplied, result[:],
 	); err != nil {
@@ -959,7 +959,7 @@ func TestReplicatedCompletionWireValidatesFixedResultGrammar(t *testing.T) {
 		t.Fatal("construct route gate")
 	}
 	gateCommand := routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
+		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: routegate.Identity{1}, Binding: routegate.Binding{2},
 	}
 	var gateResult [routegate.OutcomeBytes]byte

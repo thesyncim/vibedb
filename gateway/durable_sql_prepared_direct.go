@@ -82,6 +82,18 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 				opctx, lease.snapshot, queries, profile, executor.data,
 			)
 		}
+		if provesCatalogBehind(err) {
+			// A replica applied a route this catalog does not publish yet and
+			// refused the planning read; nothing was proposed. Wait for the
+			// covering publication and plan again.
+			lease.release()
+			if _, waitErr := awaitReplicatedRouteConvergence(
+				opctx, executor.planner.catalog, executor.planner.refresh, err,
+			); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
 		if !(errors.Is(err, ErrTableNotPlaced) || errors.Is(err, raftservice.ErrServingFence)) || refreshedMiss {
 			break
 		}

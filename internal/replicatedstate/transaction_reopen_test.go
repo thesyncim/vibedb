@@ -48,8 +48,10 @@ func TestTransactionImageReopenAccountingIntentOwnershipAndTopologyFence(t *test
 		BucketBits: 8, IntentScopes: []distributedtxn.IntentScope{{Start: 1, End: 3}},
 		ResidentControlBytes: controlBytes, ResidentMutationBytes: mutationBytes,
 		ResidentIntentBytes:  intentBytes,
-		LastOperation:        distributedtxn.ReplicatedPrepareTarget,
-		LastExpectedRevision: 1, LastCommandDigest: transactionCodecCommandDigest(110),
+		PrepareResultCode:    ResultApplied,
+		PrepareCommandDigest: transactionCodecCommandDigest(110),
+		LastOperation:        distributedtxn.ReplicatedStagePrepareTarget,
+		LastExpectedRevision: 0, LastCommandDigest: transactionCodecCommandDigest(110),
 		LastResultCode: ResultApplied, LastAppliedIndex: 2,
 	}
 	controlValue, err := AppendTransactionControl(nil, fencedTransactionTestControl(control))
@@ -157,7 +159,6 @@ func TestFusedCoordinatorZeroVoteCannotReopenOrCommit(t *testing.T) {
 		MutationDigest:              payloadDigest,
 		CoordinatorTargetOrdinal:    0,
 		PrepareResultCode:           ResultApplied,
-		FusedPath:                   true,
 		ResidentControlBytes:        controlBytes,
 		ResidentPayloadBytes:        payloadBytes,
 		LastOperation:               distributedtxn.ReplicatedBeginPrepareCoordinator,
@@ -260,13 +261,13 @@ func TestTargetAbortFenceReopensAndSettlesExactRetry(t *testing.T) {
 		CoordinatorAllocation:       fixture.binding.AllocationGeneration,
 		MutationDigest:              mutationDigest,
 		TargetOrdinal:               4096,
-		FusedPath:                   true, CancellationWitness: true,
-		ResidentControlBytes: controlBytes,
-		LastOperation:        distributedtxn.ReplicatedAbortReleaseTarget,
-		LastExpectedRevision: 0,
-		LastCommandDigest:    LogicalCommandDigest(openedCommand),
-		LastResultCode:       ResultApplied,
-		LastAppliedIndex:     2,
+		CancellationWitness:         true,
+		ResidentControlBytes:        controlBytes,
+		LastOperation:               distributedtxn.ReplicatedAbortReleaseTarget,
+		LastExpectedRevision:        0,
+		LastCommandDigest:           LogicalCommandDigest(openedCommand),
+		LastResultCode:              ResultApplied,
+		LastAppliedIndex:            2,
 	}
 	controlValue, err := AppendTransactionControl(nil, fencedTransactionTestControl(control))
 	if err != nil {

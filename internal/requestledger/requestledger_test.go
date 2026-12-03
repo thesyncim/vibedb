@@ -65,76 +65,6 @@ func testHeadForKey(t testing.TB, key RequestKey) (HeadRecord, []byte, []byte) {
 	return head, plan, cursor
 }
 
-func testAcquiredRoutePin(t testing.TB, head HeadRecord) RoutePinRecord {
-	t.Helper()
-	pin, err := NewRoutePinAcquiring(
-		head, PinID{2}, testDigest("route-binding"), testDigest("physical-route"),
-		[]byte("exact-acquire-command"),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, err = RecordVerifiedRoutePinAcquired(pin, pin.Revision+1, []byte("exact-acquire-completion"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pin
-}
-
-func testReleasedRoutePin(t testing.TB, pin RoutePinRecord) RoutePinRecord {
-	t.Helper()
-	var err error
-	pin, err = BeginRoutePinRelease(pin, pin.Revision+1, []byte("exact-release-command"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	pin, err = RecordVerifiedRoutePinReleased(pin, pin.Revision+1, []byte("exact-release-completion"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pin
-}
-
-func TestRouteGateIdentityAndBindingDerivationIsExactAndAllocationFree(t *testing.T) {
-	key := testDigest("route-gate-key")
-	request := testDigest("route-gate-request")
-	plan := testDigest("route-gate-plan")
-	logical := testDigest("route-gate-logical-binding")
-	physical := testDigest("route-gate-physical-witness")
-	pin := PinID{1, 2, 3, 4}
-	identity, err := DeriveRouteGateIdentity(key, request, plan, Digest{}, pin, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	binding, err := DeriveRouteGateBinding(identity, logical, physical, 7)
-	if err != nil {
-		t.Fatal(err)
-	}
-	changedIdentity, _ := DeriveRouteGateIdentity(key, request, plan, Digest{}, PinID{2}, 0)
-	changedBinding, _ := DeriveRouteGateBinding(identity, logical, physical, 8)
-	if identity == (Digest{}) || binding == (Digest{}) || changedIdentity == identity ||
-		changedBinding == binding {
-		t.Fatal("route-gate derivation did not bind every semantic input")
-	}
-	if _, err = DeriveRouteGateIdentity(key, request, plan, testDigest("prior"), pin, 0); err == nil {
-		t.Fatal("wave zero accepted a prior continuation")
-	}
-	if _, err = DeriveRouteGateBinding(identity, logical, physical, 0); err == nil {
-		t.Fatal("route-gate binding accepted epoch zero")
-	}
-	if allocs := testing.AllocsPerRun(1000, func() {
-		gotIdentity, deriveErr := DeriveRouteGateIdentity(key, request, plan, Digest{}, pin, 0)
-		if deriveErr != nil {
-			panic(deriveErr)
-		}
-		if _, deriveErr = DeriveRouteGateBinding(gotIdentity, logical, physical, 7); deriveErr != nil {
-			panic(deriveErr)
-		}
-	}); allocs != 0 {
-		t.Fatalf("route-gate derivation allocations = %v", allocs)
-	}
-}
-
 func TestSequencedKeyHomeAndStorageKeys(t *testing.T) {
 	first := testKey(true)
 	second := first
@@ -161,7 +91,6 @@ func TestSequencedKeyHomeAndStorageKeys(t *testing.T) {
 		AppendPendingKey(nil, fh, fd), AppendContinuationKey(nil, fh, fd),
 		AppendTerminalKey(nil, fh, fd), AppendAckKey(nil, fh, fd),
 		AppendPayloadBuildKey(nil, fh, fd), AppendPayloadChunkKey(nil, fh, fd, testDigest("build"), 3),
-		AppendRoutePinKey(nil, fh, fd),
 		AppendPreparedTerminalKey(nil, fh, fd), AppendSchemaPinReleaseKey(nil, fh, fd),
 	}
 	for _, raw := range keys {
@@ -470,100 +399,24 @@ func TestPayloadBuildWinnerChunksAndDynamicIovecs(t *testing.T) {
 	if uint64(len(plan)) < 8 {
 		t.Fatal("bad fixture")
 	}
-	routePin := testAcquiredRoutePin(t, head)
-	pending, err := NewPendingWaveWithRoutePin(head, build, 2, routePin, steps)
+	pending, err := NewPendingWave(head, build, 2, steps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = InstallPendingWave(head, pending, PayloadBuildRecord{}, routePin); err == nil {
+	if _, err = InstallPendingWave(head, pending, PayloadBuildRecord{}); err == nil {
 		t.Fatal("dynamic pending installed without sealed build")
 	}
-	if _, err = InstallPendingWave(head, pending, build, routePin); err != nil {
+	if _, err = InstallPendingWave(head, pending, build); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestRoutePinAndPayloadCleanupCommandCanonical(t *testing.T) {
+func TestPayloadCleanupCommandCanonical(t *testing.T) {
 	head, _, _ := testHead(t, false)
 	home, err := Home(head.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pin, err := NewRoutePinAcquiring(head, PinID{3}, testDigest("route-binding"),
-		testDigest("physical-route"), bytes.Repeat([]byte{1}, MaxRouteGatePinCommandBytes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	acquired, err := RecordVerifiedRoutePinAcquired(
-		pin, pin.Revision+1, bytes.Repeat([]byte{2}, MaxRouteGatePinCompletionBytes),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	releasing, err := BeginRoutePinRelease(
-		acquired, acquired.Revision+1, bytes.Repeat([]byte{3}, MaxRouteGatePinCommandBytes),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	released, err := RecordVerifiedRoutePinReleased(
-		releasing, releasing.Revision+1, bytes.Repeat([]byte{4}, MaxRouteGatePinCompletionBytes),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tests := []struct {
-		op    Operation
-		phase RoutePinPhase
-		pin   RoutePinRecord
-	}{
-		{OperationBeginRoutePinAcquire, RoutePinAcquiring, pin},
-		{OperationRecordRoutePinAcquired, RoutePinAcquired, acquired},
-		{OperationBeginRoutePinRelease, RoutePinReleasing, releasing},
-		{OperationRecordRoutePinReleased, RoutePinReleased, released},
-	}
-	for _, test := range tests {
-		payload, appendErr := AppendRoutePin(nil, test.pin)
-		if appendErr != nil {
-			t.Fatalf("op %d append route pin: %v", test.op, appendErr)
-		}
-		command := Command{
-			Operation: test.op, ExpectedRevision: 8, Revision: 9,
-			KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
-			SubjectDigest: test.pin.RecordDigest, ExpectedRangeIdentity: testDigest("range"),
-			Home: home, Payload: payload,
-		}
-		raw, appendErr := AppendCommand(nil, command)
-		if appendErr != nil {
-			t.Fatalf("op %d append command: %v", test.op, appendErr)
-		}
-		opened, openErr := OpenCommandInto(raw, nil)
-		decoded, ok := opened.RoutePin()
-		if openErr != nil || !ok || decoded.Phase != test.phase ||
-			decoded.RecordDigest != test.pin.RecordDigest || !bytes.Equal(opened.Bytes(), raw) {
-			t.Fatalf("op %d route pin command: phase=%d ok=%v err=%v", test.op, decoded.Phase, ok, openErr)
-		}
-		if allocations := testing.AllocsPerRun(100, func() {
-			if _, openErr = OpenCommandInto(raw, nil); openErr != nil {
-				panic(openErr)
-			}
-		}); allocations != 0 {
-			t.Fatalf("op %d OpenCommandInto allocs=%v", test.op, allocations)
-		}
-	}
-
-	wrongPhasePayload, _ := AppendRoutePin(nil, pin)
-	wrongPhase, _ := AppendCommand(nil, Command{
-		Operation: OperationRecordRoutePinAcquired, ExpectedRevision: 8, Revision: 9,
-		KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
-		SubjectDigest: pin.RecordDigest, ExpectedRangeIdentity: testDigest("range"), Home: home,
-		Payload: wrongPhasePayload,
-	})
-	if _, err = OpenCommandInto(wrongPhase, nil); err == nil {
-		t.Fatal("route-pin operation accepted the wrong durable phase")
-	}
-
 	cleanup := PayloadCleanupRequest{BuildDigest: testDigest("cleanup-build"), MaxRows: 31, MaxBytes: 1 << 20}
 	cleanupPayload, err := AppendPayloadCleanupRequest(nil, cleanup)
 	if err != nil {
@@ -590,18 +443,8 @@ func TestRoutePinAndPayloadCleanupCommandCanonical(t *testing.T) {
 		t.Fatal("payload cleanup accepted a mismatched build digest")
 	}
 
-	if OperationBeginRoutePinAcquire != 13 || OperationRecordRoutePinAcquired != 14 ||
-		OperationBeginRoutePinRelease != 15 || OperationRecordRoutePinReleased != 16 ||
-		OperationCleanupPayload != 17 {
-		t.Fatal("route-pin/payload-cleanup operation codes changed")
-	}
-	if _, err = NewRoutePinAcquiring(head, PinID{3}, testDigest("route-binding"),
-		testDigest("physical-route"), make([]byte, MaxRouteGatePinCommandBytes+1)); err == nil {
-		t.Fatal("oversized route-gate command accepted")
-	}
-	if _, err = RecordVerifiedRoutePinAcquired(pin, pin.Revision+1,
-		make([]byte, MaxRouteGatePinCompletionBytes+1)); err == nil {
-		t.Fatal("oversized route-gate completion accepted")
+	if OperationCleanupPayload != 17 {
+		t.Fatal("payload-cleanup operation code changed")
 	}
 }
 
@@ -616,16 +459,15 @@ func terminalFixtureForKey(t *testing.T, key RequestKey) (HeadRecord, PreparedTe
 	if len(plan) < 24 {
 		t.Fatal("bad plan")
 	}
-	routePin := testAcquiredRoutePin(t, head)
-	pending, err := NewPendingWaveWithRoutePin(head, PayloadBuildRecord{}, 2, routePin, steps)
+	pending, err := NewPendingWave(head, PayloadBuildRecord{}, 2, steps)
 	if err != nil {
 		t.Fatal(err)
 	}
-	head, err = InstallPendingWave(head, pending, PayloadBuildRecord{}, routePin)
+	head, err = InstallPendingWave(head, pending, PayloadBuildRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	continuation, err := NewContinuation(head, pending, routePin, 3, head.TerminalTransitionTag, cursor, []byte("committed-observation"))
+	continuation, err := NewContinuation(head, pending, 3, head.TerminalTransitionTag, cursor, []byte("committed-observation"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,14 +475,9 @@ func terminalFixtureForKey(t *testing.T, key RequestKey) (HeadRecord, PreparedTe
 	if err != nil {
 		t.Fatal(err)
 	}
-	routePin = testReleasedRoutePin(t, routePin)
-	head, err = MarkRoutePinReleased(head, routePin, 4)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var token AckToken
 	copy(token[:], []byte("random-capability-token-000000001"))
-	prepared, err := NewPreparedTerminal(head, continuation, 5, OutcomeCommitted, 12, true,
+	prepared, err := NewPreparedTerminal(head, continuation, 4, OutcomeCommitted, 12, true,
 		[]byte("result"), head.TerminalSummaryDigest, token)
 	if err != nil {
 		t.Fatal(err)
@@ -649,7 +486,7 @@ func terminalFixtureForKey(t *testing.T, key RequestKey) (HeadRecord, PreparedTe
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, err := NewSchemaPinRelease(head, prepared, 6, []byte("exact-schema-release-command"))
+	release, err := NewSchemaPinRelease(head, prepared, 5, []byte("exact-schema-release-command"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -867,13 +704,21 @@ func TestIssuerHighwaterCanonicalAntiResurrection(t *testing.T) {
 		t.Fatal("issuer advance command accessor")
 	}
 	if OperationAdvanceIssuerHighwater != 22 || OperationOpenIssuerLane != 23 ||
-		OperationRecordRoutePinAcquiredPutPending != 24 ||
-		OperationAdvanceBeginRoutePinRelease != 25 ||
-		OperationRetireExpiredPlanning != 26 ||
-		OperationStageSinglePayload != 27 || OperationReleaseRoutePinCleanupPayload != 28 ||
+		OperationRetireExpiredPlanning != 26 || OperationStageSinglePayload != 27 ||
 		OperationCreateAcquireExecutionPin != 29 || OperationPrepareReleaseComplete != 30 ||
 		LastOperation != OperationPrepareReleaseComplete {
 		t.Fatal("issuer highwater operation code changed")
+	}
+	// Retired operation codes stay unassigned and are refused.
+	for _, retired := range []Operation{13, 14, 15, 16, 24, 25, 28} {
+		reused := command
+		reused.Operation = retired
+		if retired.Valid() {
+			t.Fatalf("retired operation %d is valid", retired)
+		}
+		if _, err = AppendCommand(nil, reused); err == nil {
+			t.Fatalf("retired operation %d encoded", retired)
+		}
 	}
 	wrongSubject := command
 	wrongSubject.SubjectDigest[0] ^= 1
@@ -993,11 +838,11 @@ func TestPreparedTerminalSchemaReleaseAndCompleteCanonical(t *testing.T) {
 		openedPreparedHead.PreparedTerminalDigest != prepared.PreparedDigest {
 		t.Fatalf("prepared head roundtrip: phase=%d err=%v", openedPreparedHead.Phase, err)
 	}
-	intent, err := NewSchemaPinRelease(preparedHead, prepared, 6, []byte("exact-schema-release-command"))
+	intent, err := NewSchemaPinRelease(preparedHead, prepared, 5, []byte("exact-schema-release-command"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = NewTerminal(preparedHead, prepared, intent, 7); err == nil {
+	if _, err = NewTerminal(preparedHead, prepared, intent, 6); err == nil {
 		t.Fatal("terminal published before authenticated schema release completion")
 	}
 
@@ -1012,9 +857,9 @@ func TestPreparedTerminalSchemaReleaseAndCompleteCanonical(t *testing.T) {
 		subject  Digest
 		payload  []byte
 	}{
-		{OperationPrepareTerminal, 4, 5, prepared.PreparedDigest, preparedRaw},
-		{OperationReleaseSchemaPin, 5, 6, intent.RecordDigest, intentRaw},
-		{OperationComplete, 6, 7, terminal.ResultDigest, terminalRaw},
+		{OperationPrepareTerminal, 3, 4, prepared.PreparedDigest, preparedRaw},
+		{OperationReleaseSchemaPin, 4, 5, intent.RecordDigest, intentRaw},
+		{OperationComplete, 5, 6, terminal.ResultDigest, terminalRaw},
 	}
 	for _, test := range tests {
 		command := Command{Operation: test.op, ExpectedRevision: test.expected, Revision: test.revision,
@@ -1054,7 +899,7 @@ func TestPreparedTerminalSchemaReleaseAndCompleteCanonical(t *testing.T) {
 	}
 
 	wrongPhase, _ := AppendCommand(nil, Command{
-		Operation: OperationReleaseSchemaPin, ExpectedRevision: 6, Revision: 7,
+		Operation: OperationReleaseSchemaPin, ExpectedRevision: 5, Revision: 6,
 		KeyDigest: head.KeyDigest, RequestDigest: head.RequestDigest, PlanRoot: head.PlanRoot,
 		SubjectDigest: released.RecordDigest, ExpectedRangeIdentity: rangeIdentity, Home: home,
 		Payload: releasedRaw,
@@ -1094,6 +939,13 @@ func TestRevisionMatrixAndSemanticsSentinels(t *testing.T) {
 	for op := OperationCreate; op <= LastOperation; op++ {
 		c := base
 		c.Operation = op
+		if !op.Valid() {
+			c.ExpectedRevision, c.Revision = 8, 9
+			if err := validateCommandShape(c); err == nil {
+				t.Fatalf("retired op %d accepted", op)
+			}
+			continue
+		}
 		if op == OperationCreate || op == OperationBeginPayloadBuild || op == OperationOpenIssuerLane ||
 			op == OperationCreateAcquireExecutionPin {
 			c.ExpectedRevision, c.Revision = 0, 1
@@ -1101,9 +953,7 @@ func TestRevisionMatrixAndSemanticsSentinels(t *testing.T) {
 			c.ExpectedRevision, c.Revision = 0, 3
 		} else if op == OperationPrepareReleaseComplete {
 			c.ExpectedRevision, c.Revision = 8, 11
-		} else if op == OperationRecordRoutePinAcquiredPutPending ||
-			op == OperationAdvanceBeginRoutePinRelease || op == OperationRetireExpiredPlanning ||
-			op == OperationReleaseRoutePinCleanupPayload {
+		} else if op == OperationRetireExpiredPlanning {
 			c.ExpectedRevision, c.Revision = 8, 10
 		} else {
 			c.ExpectedRevision, c.Revision = 8, 9
@@ -1112,9 +962,7 @@ func TestRevisionMatrixAndSemanticsSentinels(t *testing.T) {
 			t.Fatalf("op %d valid: %v", op, err)
 		}
 		invalid := [][2]uint64{{9, 9}, {9, 11}, {10, 9}, {math.MaxUint64, 0}}
-		if op == OperationRecordRoutePinAcquiredPutPending ||
-			op == OperationAdvanceBeginRoutePinRelease || op == OperationRetireExpiredPlanning ||
-			op == OperationReleaseRoutePinCleanupPayload {
+		if op == OperationRetireExpiredPlanning {
 			invalid = [][2]uint64{{9, 9}, {9, 10}, {10, 9}, {math.MaxUint64 - 1, 0}}
 		}
 		if op == OperationStageSinglePayload {
@@ -1149,7 +997,7 @@ func TestUsageAndReservationOverflow(t *testing.T) {
 	}
 	head, _, _ := testHead(t, false)
 	resident, future, err := Reservation(head)
-	minimumLifecycle := uint64(RoutePinReservationBytes + SchemaPinReleaseReservationBytes +
+	minimumLifecycle := uint64(SchemaPinReleaseReservationBytes +
 		ReadyReservationBytes + FixedStorageKeyBytes + AckRecordBytes)
 	if err != nil || resident == 0 || future < minimumLifecycle {
 		t.Fatalf("reservation %d %d %v", resident, future, err)

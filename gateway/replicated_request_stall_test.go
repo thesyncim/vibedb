@@ -268,29 +268,31 @@ func (ledger *refusingLifecycleLedger) ApplyCAS(
 	return ledger.lifecycleRunnerLedger.ApplyCAS(ctx, home, key, cas)
 }
 
-func TestDurableRequestLifecycleRouteCASNamesLedgerRefusal(t *testing.T) {
-	wave, head, route := lifecycleRunnerFixture(t)
-	events := new(lifecycleRunnerEvents)
-	ledger := &refusingLifecycleLedger{
-		lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events},
-		operation:             requestledger.OperationBeginRoutePinAcquire,
-		code:                  replicatedstate.ResultRequestLedgerWrongRange,
+func TestDurableRequestLifecycleWaveCASNamesLedgerRefusal(t *testing.T) {
+	for _, operation := range []requestledger.Operation{requestledger.OperationPutPending, requestledger.OperationAdvance} {
+		wave, head, route := lifecycleRunnerFixture(t)
+		events := new(lifecycleRunnerEvents)
+		ledger := &refusingLifecycleLedger{
+			lifecycleRunnerLedger: &lifecycleRunnerLedger{head: head, events: events},
+			operation:             operation,
+			code:                  replicatedstate.ResultRequestLedgerWrongRange,
+		}
+		resolver := &lifecycleRunnerResolver{route: route, events: events}
+		proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1,
+			attempts: make(map[replication.CommandKind][][]byte)}
+		runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = runner.RunWave(t.Context(), wave)
+		requireDurableRequestStall(t, err, DurableRequestStallLedgerWrongRange)
 	}
-	resolver := &lifecycleRunnerResolver{route: route, events: events}
-	proposer := &lifecycleRunnerProposer{t: t, events: events, faultKind: -1,
-		attempts: make(map[replication.CommandKind][][]byte)}
-	runner, err := newDurableRequestLifecycleRunner(ledger, resolver, proposer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = runner.RunWave(t.Context(), wave)
-	requireDurableRequestStall(t, err, DurableRequestStallLedgerWrongRange)
 }
 
 func TestDurableRequestLifecycleSettlementPassesParticipantRefusal(t *testing.T) {
 	wave, initial, route := lifecycleRunnerFixture(t)
 	wave.Transition, wave.Cursor = 0, nil
-	wave.Settle = func([]byte) (uint32, []byte, error) {
+	wave.Settle = func(_, _ []byte) (uint32, []byte, error) {
 		return 0, nil, durableRequestParticipantRefusal(replicatedstate.ResultWrongShard)
 	}
 	events := new(lifecycleRunnerEvents)
@@ -358,7 +360,10 @@ func durableStallRunnerFixture(t *testing.T) (DurableRequestTypedExecutionContex
 	}
 }
 
-func TestDurableRequestPrepareWrongShardIsParticipantRefusal(t *testing.T) {
+// A wrong-shard prepare vote is a group that no longer owns the wave's keys
+// (a split moved them after the wave was sealed). The group wrote only a vote
+// witness, so the request takes the abort branch to its aborted terminal.
+func TestDurableRequestPrepareWrongShardAbortsTheRequest(t *testing.T) {
 	execution, ledger, route, authority := durableStallRunnerFixture(t)
 	waves := &distributedRunnerWaves{ledger: ledger, prepareRefusal: replicatedstate.ResultWrongShard}
 	terminal := &distributedRunnerTerminal{}
@@ -367,10 +372,14 @@ func TestDurableRequestPrepareWrongShardIsParticipantRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = runner.RunTyped(t.Context(), execution)
-	requireDurableRequestStall(t, err, DurableRequestStallParticipantRefused)
-	if terminal.calls != 0 {
-		t.Fatal("refused prepare reached a terminal decision")
+	result, err := runner.RunTyped(t.Context(), execution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if terminal.calls != 1 || terminal.plan.Outcome != requestledger.OutcomeAborted ||
+		terminal.plan.AffectedRowsValid || ledger.head.NextStepOrdinal != 11 || result.AbortRefusal != 0 {
+		t.Fatalf("terminal=%+v calls=%d waves=%d refusal=%d", terminal.plan, terminal.calls,
+			ledger.head.NextStepOrdinal, result.AbortRefusal)
 	}
 }
 

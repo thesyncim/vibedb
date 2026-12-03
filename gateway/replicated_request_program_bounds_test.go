@@ -149,26 +149,10 @@ func settleProgramBoundWave(t *testing.T, head requestledger.HeadRecord, transit
 	cursor, observation []byte,
 ) (requestledger.HeadRecord, requestledger.ContinuationRecord) {
 	t.Helper()
-	route, err := requestledger.NewRoutePinAcquiring(head, head.PinID, head.PinDigest, requestledger.Digest{1}, []byte{1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, requestledger.RoutePinRecord{}, route, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	acquired, err := requestledger.RecordVerifiedRoutePinAcquired(route, route.Revision+1, []byte{2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, route, acquired, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
 	step := requestledger.StepRef{TargetSource: requestledger.PayloadSourcePlan, CommandSource: requestledger.PayloadSourcePlan,
 		TargetLength: 16, CommandOffset: 16, CommandLength: 1,
 		TargetDigest: requestledger.Digest(sha256.Sum256(head.InlinePlan[:16])), CommandDigest: requestledger.Digest(sha256.Sum256(head.InlinePlan[16:17]))}
-	pending, err := requestledger.NewPendingWaveWithRoutePin(head, requestledger.PayloadBuildRecord{}, head.Revision+1, acquired, []requestledger.StepRef{step})
+	pending, err := requestledger.NewPendingWave(head, requestledger.PayloadBuildRecord{}, head.Revision+1, []requestledger.StepRef{step})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,15 +160,15 @@ func settleProgramBoundWave(t *testing.T, head requestledger.HeadRecord, transit
 	if err != nil || uint64(len(encoded)) != head.MaxPendingWaveBytes {
 		t.Fatalf("single step must exactly fill pending bound: %d/%d %v", len(encoded), head.MaxPendingWaveBytes, err)
 	}
-	if _, err := requestledger.NewPendingWaveWithRoutePin(head, requestledger.PayloadBuildRecord{}, head.Revision+1, acquired,
+	if _, err := requestledger.NewPendingWave(head, requestledger.PayloadBuildRecord{}, head.Revision+1,
 		[]requestledger.StepRef{step, step}); !errors.Is(err, requestledger.ErrTooLarge) {
 		t.Fatalf("second live step was admitted: %v", err)
 	}
-	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{}, acquired)
+	head, err = requestledger.InstallPendingWave(head, pending, requestledger.PayloadBuildRecord{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	continuation, err := requestledger.NewContinuation(head, pending, acquired, head.Revision+1, transition, cursor, observation)
+	continuation, err := requestledger.NewContinuation(head, pending, head.Revision+1, transition, cursor, observation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,26 +186,10 @@ func settleProgramBoundWave(t *testing.T, head requestledger.HeadRecord, transit
 	}
 	short := head
 	short.MaxContinuationBytes--
-	if _, err := requestledger.NewContinuation(short, pending, acquired, short.Revision+1, transition, cursor, observation); !errors.Is(err, requestledger.ErrTooLarge) {
+	if _, err := requestledger.NewContinuation(short, pending, short.Revision+1, transition, cursor, observation); !errors.Is(err, requestledger.ErrTooLarge) {
 		t.Fatalf("one-byte-short continuation bound: %v", err)
 	}
 	head, err = requestledger.AdvancePending(head, pending, continuation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, err := requestledger.BeginRoutePinRelease(acquired, acquired.Revision+1, []byte{3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.AdvanceHeadRoutePin(head, acquired, release, head.Revision+1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	released, err := requestledger.RecordVerifiedRoutePinReleased(release, release.Revision+1, []byte{4})
-	if err != nil {
-		t.Fatal(err)
-	}
-	head, err = requestledger.MarkRoutePinReleased(head, released, head.Revision+1)
 	if err != nil {
 		t.Fatal(err)
 	}

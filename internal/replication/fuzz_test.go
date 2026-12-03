@@ -30,9 +30,9 @@ func FuzzOpenCommand(f *testing.F) {
 	f.Add(encodeCommand(f, revoke))
 	f.Add(encodeCommand(f, ordered))
 	route := testCommand()
-	route.Kind, route.Batches = CommandRouteGate, nil
+	route.Kind, route.Batches, route.AuthorityClass = CommandRouteGate, nil, CommandAuthorityTopology
 	route.RouteGate, _ = routegate.AppendCommand(nil, routegate.Command{
-		Operation: routegate.OperationAcquireShared, Epoch: 1,
+		Operation: routegate.OperationBeginExclusive, Epoch: 1,
 		Identity: routegate.Identity(sha256.Sum256([]byte("fuzz-route-request"))),
 		Binding:  routegate.Binding(sha256.Sum256([]byte("fuzz-route-binding"))),
 	})

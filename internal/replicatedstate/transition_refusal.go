@@ -22,7 +22,8 @@ type TransitionRefusalReason uint8
 const (
 	TransitionRefusedNone TransitionRefusalReason = iota
 	// TransitionRefusedActiveTransactions: a transaction stage or coordinator
-	// begin committed ahead of an ownership transition.
+	// begin committed ahead of an ownership or schema transition, and its
+	// control is not yet released or retired.
 	TransitionRefusedActiveTransactions
 	// TransitionRefusedCoordinates: the mutable serving coordinates (policy,
 	// protection, ownership, schema generation, routing, owned range) moved
@@ -189,6 +190,18 @@ func (m *Machine) schemaTransitionOutcome(transition SchemaTransitionView) (Tran
 	}
 	if transition.FromPlacementDigest != m.state.RelationPlacementDigest {
 		return TransitionRefusedPlacement, fmt.Errorf("%w: relation placement", ErrSchemaTransition)
+	}
+	// Every active transaction control still has waves to apply here, sealed
+	// with the source coordinates: a prepared participant's release, or a
+	// coordinator's decision, abort or retirement. After a schema transition
+	// each of them would be refused as a stale fence and the control would
+	// never end, so the schema never changes under one, the same rule an
+	// ownership step follows. The route-gate drain a schema change takes
+	// already waits for them; a refusal here means a control became active
+	// after the drain was observed active.
+	if active := m.state.ActiveTransactionCount; active != 0 {
+		return TransitionRefusedActiveTransactions, fmt.Errorf(
+			"%w: %d active transaction(s)", ErrSchemaTransition, active)
 	}
 	return TransitionRefusedNone, nil
 }

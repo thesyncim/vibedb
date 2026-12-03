@@ -12,13 +12,8 @@ func TestDurableHeadPinRestoreRoundTripAndCorruption(t *testing.T) {
 	}
 	identity := testIdentity(31)
 	binding := testBinding(67)
-	outcome := machine.Apply(Command{
-		Operation: OperationAcquireShared, Epoch: 7,
-		Identity: identity, Binding: binding,
-	})
-	if outcome.Reason != ReasonAcquired {
-		t.Fatalf("acquire = %+v", outcome)
-	}
+	pin := PinRecord{Identity: identity, Binding: binding, Epoch: 7, State: PinHeld}
+	seedPins(t, machine, pin)
 	head, err := AppendHead(make([]byte, 0, HeadBytes), machine.Status())
 	if err != nil || len(head) != HeadBytes {
 		t.Fatalf("AppendHead = %d, %v", len(head), err)
@@ -26,10 +21,6 @@ func TestDurableHeadPinRestoreRoundTripAndCorruption(t *testing.T) {
 	status, err := OpenHead(head)
 	if err != nil || status != machine.Status() {
 		t.Fatalf("OpenHead = %+v, %v", status, err)
-	}
-	pin, found := machine.Pin(identity)
-	if !found {
-		t.Fatal("missing pin")
 	}
 	stored, err := AppendStoredPin(make([]byte, 0, StoredPinBytes), pin)
 	if err != nil || len(stored) != StoredPinBytes {
@@ -43,8 +34,8 @@ func TestDurableHeadPinRestoreRoundTripAndCorruption(t *testing.T) {
 	if err != nil || restored.Status() != machine.Status() {
 		t.Fatalf("RestoreMachine = %+v, %v", restored, err)
 	}
-	if restoredPin, exists := restored.Pin(identity); !exists || restoredPin != pin {
-		t.Fatalf("restored pin = %+v, %v", restoredPin, exists)
+	if restoredPins := restored.Records(nil); len(restoredPins) != 1 || restoredPins[0] != pin {
+		t.Fatalf("restored pins = %+v", restoredPins)
 	}
 
 	for name, raw := range map[string][]byte{
@@ -71,11 +62,8 @@ func TestDurableHeadPinRestoreRoundTripAndCorruption(t *testing.T) {
 func TestDurableCodecsAreAllocationFreeWithCallerStorage(t *testing.T) {
 	machine, _ := NewMachine(1, 8)
 	identity, binding := testIdentity(9), testBinding(17)
-	machine.Apply(Command{
-		Operation: OperationAcquireShared, Epoch: 1,
-		Identity: identity, Binding: binding,
-	})
-	pin, _ := machine.Pin(identity)
+	pin := PinRecord{Identity: identity, Binding: binding, Epoch: 1, State: PinHeld}
+	seedPins(t, machine, pin)
 	var head [HeadBytes]byte
 	var stored [StoredPinBytes]byte
 	if allocs := testing.AllocsPerRun(1000, func() {
@@ -105,12 +93,9 @@ func TestDurableCodecsAreAllocationFreeWithCallerStorage(t *testing.T) {
 func FuzzDurableCodecsRejectNoncanonicalBytes(f *testing.F) {
 	machine, _ := NewMachine(1, 8)
 	identity, binding := testIdentity(21), testBinding(33)
-	machine.Apply(Command{
-		Operation: OperationAcquireShared, Epoch: 1,
-		Identity: identity, Binding: binding,
-	})
+	pin := PinRecord{Identity: identity, Binding: binding, Epoch: 1, State: PinHeld}
+	seedPins(f, machine, pin)
 	head, _ := AppendHead(nil, machine.Status())
-	pin, _ := machine.Pin(identity)
 	stored, _ := AppendStoredPin(nil, pin)
 	f.Add(head)
 	f.Add(stored)

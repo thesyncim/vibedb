@@ -173,30 +173,28 @@ const (
 	// unassigned: a command naming it is refused at decode, and it is never
 	// given to a new class, so no later meaning can alias an old command.
 	commandAuthorityRetired3
-	// Scoped coordination sessions have class-separated identities and no
-	// authority beyond their narrow command family. Exact release reclaims
-	// their binding together with the retry ring; epochs still fence replay.
-	CommandAuthorityRouteSession
+	_ // class 4 is retired; never reuse a wire identity.
+	// CommandAuthorityExecutionSession is the scoped coordination session of
+	// an execution-pin controller. It has a class-separated identity and no
+	// authority beyond execution-pin commands and its session lifecycle. Exact
+	// release reclaims its binding together with the retry ring; epochs still
+	// fence replay.
 	CommandAuthorityExecutionSession
-	// Membership-stable commands bind logical ownership separately from the
-	// live Raft membership. These distinct wire identities preserve the exact
-	// interpretation of legacy commands during WAL replay. They grant no
-	// additional operation capability: data remains data, and route sessions
-	// remain limited to shared gates and their session lifecycle.
+	// CommandAuthorityMembershipStableData binds logical ownership separately
+	// from the live Raft membership: a command admitted at one membership stays
+	// admissible at a later one. It is a distinct wire identity so a replayed
+	// command keeps its exact interpretation, and it grants no capability
+	// beyond data.
 	CommandAuthorityMembershipStableData
-	CommandAuthorityMembershipStableRouteSession
+	_ // class 7 is retired; never reuse a wire identity.
 )
 
 func IsDataAuthority(class CommandAuthorityClass) bool {
 	return class == CommandAuthorityData || class == CommandAuthorityMembershipStableData
 }
 
-func IsRouteSessionAuthority(class CommandAuthorityClass) bool {
-	return class == CommandAuthorityRouteSession || class == CommandAuthorityMembershipStableRouteSession
-}
-
 func IsMembershipStableAuthority(class CommandAuthorityClass) bool {
-	return class == CommandAuthorityMembershipStableData || class == CommandAuthorityMembershipStableRouteSession
+	return class == CommandAuthorityMembershipStableData
 }
 
 // CommandMembershipMatches compares only the membership coordinate. Callers
@@ -209,7 +207,7 @@ func CommandMembershipMatches(class CommandAuthorityClass, command, current uint
 }
 
 func IsScopedSessionAuthority(class CommandAuthorityClass) bool {
-	return IsRouteSessionAuthority(class) || class == CommandAuthorityExecutionSession
+	return class == CommandAuthorityExecutionSession
 }
 
 func IsExecutionPinAuthority(class CommandAuthorityClass) bool {
@@ -254,10 +252,9 @@ const (
 	// lifecycle transition. Its byte-native body is interpreted by the request
 	// ledger state machine and never carries user relation mutations.
 	CommandRequestLedger
-	// CommandRouteGate orders one durable request pin or topology drain on this
-	// data shard's own Raft log. It carries exactly one canonical routegate
-	// command. Shared pin operations require data authority; exclusive drains
-	// and compaction require topology authority.
+	// CommandRouteGate orders one exclusive topology drain on this data
+	// shard's own Raft log. It carries exactly one canonical routegate
+	// command, and every route-gate operation requires topology authority.
 	CommandRouteGate
 	// CommandExecutionPin orders one long-lived logical catalog/schema pin in
 	// the dedicated catalog RF3 group. It never carries user relation writes.
