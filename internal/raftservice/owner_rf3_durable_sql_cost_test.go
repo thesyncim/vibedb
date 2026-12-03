@@ -45,8 +45,8 @@ const (
 	// A wave takes no route-gate pin.
 	durableSQLTwoGroupWriteProposals = 32
 	// durableSQLTwoGroupWriteRoundTrips counts every answered round trip
-	// except probes: the proposals plus ledger, execution-pin and route-gate
-	// reads.
+	// except probes: the 32 proposals, 11 ledger reads and 10 execution-pin
+	// reads; a write reads no route gate.
 	durableSQLTwoGroupWriteRoundTrips = 53
 	// durableSQLSingleGroupWriteProposals and
 	// durableSQLSingleGroupWriteRoundTrips are the same counts for a write of
