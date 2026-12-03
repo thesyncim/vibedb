@@ -78,14 +78,14 @@ func durableSQLRenewalRoundTripsWithin(total, base, renewals int) bool {
 
 // TestDurableSQLRF3TwoGroupWriteRoundTrips counts the gateway round trips of
 // a fault-free coordinated autocommit write of two rows in two groups on real
-// RF3 owners, after a warm-up write has cached every leader. Probes are
-// reported, not compared: leader-hedge probes run beside a slow proposal and
-// their number depends on timing.
+// RF3 owners, after a warm-up write has cached every leader. The fault-free
+// write sends no probe.
 //
 // A write whose drive restarted from the request head (a proposal that
 // outlived its attempt, then transaction-recovery reads and a fresh
-// execution-pin Recover) is a recovery path, not the fault-free one; it is
-// reported and the write is repeated, at most twice.
+// execution-pin Recover), or that sent a leader-hedge probe beside a slow
+// proposal, took a timing path, not the fault-free one; it is reported and
+// the write is repeated, at most twice.
 func TestDurableSQLRF3TwoGroupWriteRoundTrips(t *testing.T) {
 	countDurableSQLWrites(t, "two-group", func(fixture intentConflictRF3, ctx context.Context, key requestledger.RequestKey, id string) error {
 		_, err := fixture.insertBoth(t, ctx, key, id+"-a", id+"-b")
@@ -150,11 +150,16 @@ func countDurableSQLWrites(
 		}
 		t.Logf("round %d: %d round trips and %d probes:%s", round, total,
 			counted[shardservice.ReplicatedProbe], shape.String())
-		if counted[shardservice.ReplicatedTransactionRead] != 0 {
+		if counted[shardservice.ReplicatedTransactionRead] != 0 || counted[shardservice.ReplicatedProbe] != 0 {
+			// A re-drive from the request head, or a leader-hedge probe beside
+			// a proposal that outlived its hedge delay, is a timing path, not
+			// the fault-free one. The fault-free write sends no probe, so a
+			// probe in three writes fails the count.
 			if redrives++; redrives > 2 {
-				t.Fatalf("round %d re-drove from the request head; %d of %d writes did", round, redrives, round+1)
+				t.Fatalf("round %d re-drove from the request head or probed for a leader; %d of %d writes did",
+					round, redrives, round+1)
 			}
-			t.Logf("round %d re-drove from the request head; repeated", round)
+			t.Logf("round %d re-drove from the request head or probed for a leader; repeated", round)
 			round--
 			continue
 		}
