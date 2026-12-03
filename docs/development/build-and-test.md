@@ -80,7 +80,7 @@ docker run --rm \
 git diff --check
 go vet ./...
 go run ./bench/gate
-go generate ./internal/buildgate ./internal/featurestate && git diff --exit-code
+go generate ./internal/featurestate && git diff --exit-code
 make docs-check
 ```
 
