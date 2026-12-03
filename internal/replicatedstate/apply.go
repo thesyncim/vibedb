@@ -1025,6 +1025,10 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
 	case plan.resultCode == ResultRouteGate:
 		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
+	case plan.resultCode == ResultIndexConflict && command.Kind() == replication.CommandExecutionPin:
+		// The pin's state refuses the transition. It is never proposed, and
+		// it is named apart from a bound so the proposer re-reads the pin.
+		return ErrExecutionPinRefused
 	case plan.resultCode != ResultApplied:
 		return ErrAdmissionBound
 	default:

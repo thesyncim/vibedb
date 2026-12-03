@@ -273,8 +273,9 @@ func TestDeletedExecutionPinIsNeverAcquiredAfresh(t *testing.T) {
 	before := m.fixture.machine.state
 	for sequence, command := range []executionpin.Command{acquire, renew, recover, reusedAcquire, neverAcquire} {
 		raw := executionPinCommand(m.fixture.binding, zombie, epoch, uint64(sequence)+2, command)
-		if err := m.fixture.machine.AdmitCommand(raw); !errors.Is(err, ErrAdmissionBound) {
-			t.Fatalf("operation %d admission = %v, want ErrAdmissionBound", command.Operation, err)
+		if err := m.fixture.machine.AdmitCommand(raw); !errors.Is(err, ErrExecutionPinRefused) ||
+			errors.Is(err, ErrAdmissionBound) {
+			t.Fatalf("operation %d admission = %v, want ErrExecutionPinRefused", command.Operation, err)
 		}
 		// Admission only predicts; a proposal admitted before the terminal
 		// entry applies after it, and apply refuses it the same way.

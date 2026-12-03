@@ -37,6 +37,7 @@ var proposalFailureCauses = [...]struct {
 	{raftstore.ErrPersistenceDefinite, "wal-persistence-refused"},
 	{replicatedstate.ErrAdmissionBound, "state-admission-bound"},
 	{replicatedstate.ErrRetryRetired, "retry-retired"},
+	{replicatedstate.ErrExecutionPinRefused, "execution-pin-refused"},
 	{replicatedstate.ErrStaleCommand, "stale-command"},
 }
 

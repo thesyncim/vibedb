@@ -1595,6 +1595,15 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalAdmissionBound,
 			HasState: true, State: wireState,
 		}
+	case result.Outcome == (raftserve.Outcome{Code: raftserve.OutcomeExecutionPinRefused}) &&
+		len(result.Completion) == 0 && errors.Is(err, replicatedstate.ErrExecutionPinRefused):
+		// The pin's replicated state refused the transition at admission:
+		// nothing entered Raft. It is named apart from an admission bound so
+		// the proposer re-reads the pin instead of treating it as overload.
+		return &ReplicatedResponse{
+			Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalExecutionPinRefused,
+			HasState: true, State: wireState,
+		}
 	case result.Outcome == (raftserve.Outcome{Code: raftserve.OutcomeRetryRetired}) &&
 		len(result.Completion) == 0 && errors.Is(err, replicatedstate.ErrRetryRetired):
 		// Admission observed the durable session retirement floor, so this

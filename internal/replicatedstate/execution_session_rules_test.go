@@ -1,6 +1,7 @@
 package replicatedstate
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
@@ -92,6 +93,56 @@ func TestAnExecutionSessionHoldsAtMostOnePin(t *testing.T) {
 		t.Fatal("the first pin's holder session was reclaimed")
 	}
 	r.reopen()
+}
+
+// TestExecutionPinAdmissionNamesARefusalApartFromTheBound checks the two
+// pre-admission answers a pin transition can get. One the pin's state
+// refuses (here, a holder session's Acquire of a second pin) is
+// ErrExecutionPinRefused; an Acquire of a Sealed request's pin at the
+// group's pin bound is ErrAdmissionBound, a bound the proposer waits out,
+// and never reads as a refused transition. Neither proposes anything.
+func TestExecutionPinAdmissionNamesARefusalApartFromTheBound(t *testing.T) {
+	r := newExecutionSessionReclaim(t)
+	machine := r.fixture.machine
+	machine.options.executionPinBound = 1
+	first := r.seal(900, executionPinTestBinding())
+	secondBinding := executionPinTestBinding()
+	secondBinding.RequestKey = testExecutionPinRequestKey(2)
+	second := r.seal(950, secondBinding)
+	firstPin, err := executionpin.DerivePinID(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondPin, err := executionpin.DerivePinID(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquire := func(binding executionpin.Binding, pin executionpin.PinID, client replication.ID128) executionpin.Command {
+		return executionpin.Command{
+			Operation: executionpin.OperationAcquire, Binding: binding, PinID: pin,
+			AuthorityNode: executionpin.ID(client), AuthorityGeneration: 7,
+			NextController: executionpin.ID(client), NextControllerEpoch: 1, NextLeaseExpiry: 50_000,
+		}
+	}
+	holder, other := id128(0xd0), id128(0xd8)
+	holderEpoch := r.open(1_000, holder)
+	r.apply(1_100, executionSessionPinCommand(r.fixture.binding, holder, holderEpoch, 2, acquire(first, firstPin, holder)))
+	if _, found, _ := machine.LookupExecutionPin(firstPin); !found {
+		t.Fatal("the first acquire installed no pin")
+	}
+	refused := executionSessionPinCommand(r.fixture.binding, holder, holderEpoch, 3, acquire(second, secondPin, holder))
+	if err := machine.AdmitCommand(refused); !errors.Is(err, ErrExecutionPinRefused) || errors.Is(err, ErrAdmissionBound) {
+		t.Fatalf("a holder's second pin at admission = %v, want ErrExecutionPinRefused", err)
+	}
+	otherEpoch := r.open(1_300, other)
+	bound := executionSessionPinCommand(r.fixture.binding, other, otherEpoch, 2, acquire(second, secondPin, other))
+	if err := machine.AdmitCommand(bound); !errors.Is(err, ErrAdmissionBound) || errors.Is(err, ErrExecutionPinRefused) {
+		t.Fatalf("a Sealed request's acquire at the pin bound = %v, want ErrAdmissionBound", err)
+	}
+	machine.options.executionPinBound = 2
+	if err := machine.AdmitCommand(bound); err != nil {
+		t.Fatalf("the same acquire under a larger bound = %v", err)
+	}
 }
 
 // TestDataOpenAtTheSessionBoundReclaimsLapsedExecutionSessions fills the

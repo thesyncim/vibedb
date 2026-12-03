@@ -28,6 +28,10 @@ type kernelPinClient struct {
 	clock      int64
 	operations [8]int
 	reads      int
+	// admit, when set, judges each proposal before it is applied, as the
+	// shard's admission does: a nonzero refusal is answered instead of an
+	// apply. It runs under the client's lock and may change the pin.
+	admit func(c *kernelPinClient, nested executionpin.Command) shardservice.ReplicatedRefusalCode
 }
 
 func (c *kernelPinClient) setClock(wall int64) {
@@ -76,6 +80,13 @@ func (c *kernelPinClient) DoReplicated(_ context.Context, endpoint ReplicatedEnd
 	authorityDigest, ok := replication.ExecutionPinAuthorityDigest(command)
 	if !ok {
 		return nil, errors.New("pin command without authority")
+	}
+	if c.admit != nil {
+		if refusal := c.admit(c, nested); refusal != shardservice.ReplicatedRefusalNone {
+			return &shardservice.ReplicatedResponse{
+				Kind: shardservice.ReplicatedRefusal, Refusal: refusal, HasState: true, State: state,
+			}, nil
+		}
 	}
 	c.applied++
 	c.operations[nested.Operation]++

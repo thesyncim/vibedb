@@ -244,17 +244,25 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 	// replicated clock had not yet reached the expiry it needs, is retried
 	// from a fresh read until the request's deadline; no fixed attempt count
 	// decides the outcome.
-	// acquireRefused records an Acquire the ledger-home group refused as a
-	// conflict. A pin is acquired only for a Sealed request, so a pin still
-	// absent after that refusal belongs to a request that is no longer open:
-	// it ended (its terminal entry deleted the pin) or never sealed this
-	// binding. The caller re-reads the request instead of acquiring again.
-	acquireRefused := false
+	// refused records a transition (Acquire, Renew or Recover) the pin's
+	// replicated state refused, at admission or as an applied conflict. A
+	// pin record exists only while its request is open (Sealed), and the
+	// request's terminal entry deletes it, so a pin absent on the read after
+	// a refusal belongs to a request that ended or never sealed this
+	// binding: the caller re-reads the request head, which holds the
+	// request's retained outcome, instead of transitioning again. A pin
+	// still present means the refusal lost a compare-and-set; the loop
+	// continues from that read. An admission bound is not a refusal: it is
+	// backpressure, retried without reading the pin as ended.
+	refused := false
+	// bound is the admission bound the last proposal met, kept so a drive
+	// its deadline ends while retrying reports the backpressure it saw.
+	var bound error
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			if err := durableRequestPinRetryWait(authorizedCtx, attempt); err != nil {
 				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
-					errors.Join(err, ErrDurableRequestUnresolved)
+					errors.Join(bound, err, ErrDurableRequestUnresolved)
 			}
 		}
 		// A live ReadIndex observation proves the pin, not completion of this
@@ -310,9 +318,14 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		if now > renewClock.WallTime {
 			renewClock = hlc.Timestamp{WallTime: now}
 		}
-		if acquireRefused && !read.Found {
-			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, ErrDurableRequestConflict
+		if refused && !read.Found {
+			if renewOnly {
+				return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
+			}
+			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{},
+				fmt.Errorf("%w: execution pin absent after its transition was refused: the request ended", ErrDurableRequestConflict)
 		}
+		refused = false
 		if renewOnly && !read.Found {
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, errDurableRequestPinNotHeld
 		}
@@ -377,16 +390,24 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 			}
 		}
 		result, proposeErr := session.ExecutionPin(authorizedCtx, transition)
+		bound = nil
 		if proposeErr != nil {
 			if reopen(proposeErr) {
 				continue
 			}
-			// The shard plans each command at admission; an Acquire it
-			// refuses there was never proposed, and is judged as one apply
-			// refused: re-read, and a pin still absent ends the drive.
-			if transition.Operation == executionpin.OperationAcquire && !session.pending &&
-				errors.Is(proposeErr, raftmodel.ErrAdmissionBound) {
-				acquireRefused = true
+			// The shard plans each command at admission. A transition the
+			// pin's state refuses there was never proposed and is judged as
+			// one applied conflict: re-read, and an absent pin ends the drive.
+			if !session.pending && errors.Is(proposeErr, replicatedstate.ErrExecutionPinRefused) {
+				refused = true
+				continue
+			}
+			// A full proposal queue or apply profile refused admission:
+			// nothing was proposed and the pin's state says nothing. It is
+			// retried within the caller's deadline; a call that cannot wait
+			// it out reports it.
+			if !session.pending && errors.Is(proposeErr, raftmodel.ErrAdmissionBound) && durableRequestPinCanWaitOut(ctx) {
+				bound = proposeErr
 				continue
 			}
 			return ReplicatedRoute{}, executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, proposeErr
@@ -396,8 +417,7 @@ func (authority *NativeDurableRequestExecutionPinAuthority) drive(
 		if acquire, lease, ok := durableRequestPinProofLease(result, transition); ok {
 			return route, acquire, lease, nil
 		}
-		acquireRefused = transition.Operation == executionpin.OperationAcquire &&
-			result.Completion.ResultCode == replicatedstate.ResultIndexConflict
+		refused = result.Completion.ResultCode == replicatedstate.ResultIndexConflict
 	}
 }
 
@@ -521,6 +541,15 @@ func durableRequestPinProofLease(
 		return executionpin.AcquireCertificate{}, executionpin.LeaseCertificate{}, false
 	}
 	return proof.Acquire, proof.Lease, true
+}
+
+// durableRequestPinCanWaitOut reports whether a pin drive may retry an
+// admission bound: a call with a deadline that is not a recovery attempt. A
+// context that can never end cannot bound the retries, and a recovery attempt
+// reports what it saw and moves on.
+func durableRequestPinCanWaitOut(ctx context.Context) bool {
+	_, bounded := ctx.Deadline()
+	return bounded && !durableRequestRecoveryAttempt(ctx)
 }
 
 // durableRequestPinRetryWaitCap bounds the pause between Recover rounds.

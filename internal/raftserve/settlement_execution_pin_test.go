@@ -302,7 +302,7 @@ func TestServingRuntimeRefusesUnsealedExecutionPinWithoutPoisoning(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if outcome := driveServingWaiter(t, host, waiter); outcome.Code != OutcomeAdmissionBound {
+		if outcome := driveServingWaiter(t, host, waiter); outcome.Code != OutcomeExecutionPinRefused {
 			t.Fatal("unsealed pin acquire", outcome)
 		}
 		if err := runtime.Failure(); err != nil {

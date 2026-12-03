@@ -352,6 +352,13 @@ const (
 	// body was read and discarded unparsed, so nothing was admitted and the
 	// connection stays usable; the request can be sent again later.
 	ReplicatedRefusalFrameBudget
+	// ReplicatedRefusalExecutionPinRefused is the pre-admission refusal of an
+	// execution-pin transition the pin's replicated state refuses: the pin
+	// is absent and no Sealed request names its binding, or the record no
+	// longer matches the transition's expectations. Nothing was proposed.
+	// It is distinct from ReplicatedRefusalAdmissionBound, which is
+	// backpressure: the proposer re-reads the pin instead of waiting.
+	ReplicatedRefusalExecutionPinRefused
 )
 
 // ResourcePressure reports whether code is a state-free resource refusal:
@@ -2060,6 +2067,10 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 		if response.Refusal == ReplicatedRefusalRetryRetired {
 			return response.HasState && response.RequestDigest != ([sha256.Size]byte{}) &&
 				response.Outcome == (raftserve.Outcome{Code: raftserve.OutcomeRetryRetired})
+		}
+		if response.Refusal == ReplicatedRefusalExecutionPinRefused {
+			return response.HasState && response.RequestDigest == ([sha256.Size]byte{}) &&
+				response.Outcome == (raftserve.Outcome{})
 		}
 		if response.Refusal.ResourcePressure() {
 			return !response.HasState && response.State == (ReplicatedMemberState{}) &&
