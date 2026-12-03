@@ -570,3 +570,41 @@ func TestCheckAbsentRunsOwnershipFenceFromKeyAlone(t *testing.T) {
 		}
 	}
 }
+
+// TestTransactionWrongShardFirstWaveIsAdmittedAsAVote: a participant's
+// stage-prepare and a coordinator's fused begin whose key the group no
+// longer owns pass admission and apply as a wrong-shard vote, the group
+// keeping only the vote witness. A topology step that moved the key away
+// after the wave was staged is the only way a command under the group's
+// current fences names such a key; refusing it before Raft would give that
+// wave no answer at all, and its request no terminal.
+func TestTransactionWrongShardFirstWaveIsAdmittedAsAVote(t *testing.T) {
+	for index, fused := range []bool{false, true} {
+		fixture := newRelationBundleFixture(t, true)
+		fixture.machine.state.Binding.OwnedRange = distribution.KeyRange{
+			End: distribution.KeyspaceEnd{Point: distribution.KeyspacePoint{0x80}},
+		}
+		fixture.machine.binding.OwnedRange = fixture.machine.state.Binding.OwnedRange
+		fixture.machine.relations[0].target.Validator = mutationOwnershipValidator{
+			MutationValidator: fixture.machine.relations[0].target.Validator,
+		}
+		id := transactionCodecID(byte(220 + index))
+		batches := intentConflictPutBatches([]byte{0x90}, `{"email":"moved@example.com"}`)
+		command := fusedPrepareCommand(t, fixture, id, batches)
+		role := distributedtxn.ReplicatedRoleTarget
+		if fused {
+			command = transactionCompletionCommand(t, fixture.binding, fusedBeginControl(t, fixture, id, batches), batches)
+			role = distributedtxn.ReplicatedRoleCoordinator
+		}
+		if err := fixture.machine.AdmitCommand(command); err != nil {
+			t.Fatalf("fused=%t: admission refused the wrong-shard wave: %v", fused, err)
+		}
+		code, result, err := applyTransactionCommandCode(t, fixture.machine, 3, command)
+		if err != nil || code != ResultWrongShard || result.Role != role {
+			t.Fatalf("fused=%t: completion=%d %+v err=%v, want a wrong-shard vote", fused, code, result, err)
+		}
+		if fixture.machine.state.TransactionIntentRows != 0 {
+			t.Fatalf("fused=%t: the wrong-shard vote wrote intents: %+v", fused, fixture.machine.state)
+		}
+	}
+}

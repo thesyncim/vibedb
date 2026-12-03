@@ -946,9 +946,16 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		if transactionPlan.command.resultCode == ResultStaleFence {
 			return ErrStaleCommand
 		}
+		// A wrong-shard prepare is a vote, recorded at apply like a rejected
+		// one: the group keeps only the vote witness, and the transaction
+		// aborts. Refusing it here instead would leave a wave whose keys a
+		// topology step moved away from the group (the only way a command
+		// under the group's current fences can name a key it does not own)
+		// with no answer at all.
 		if transactionPlan.command.resultCode != ResultApplied &&
 			transactionPlan.command.resultCode != ResultTransactionConflict &&
 			!transactionRejectedVote(transactionPlan.command.resultCode) &&
+			transactionPlan.command.resultCode != ResultWrongShard &&
 			transactionPlan.command.resultCode != ResultIntentBusy {
 			return ErrAdmissionBound
 		}

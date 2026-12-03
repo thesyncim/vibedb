@@ -2,6 +2,7 @@ package raftservice_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -490,4 +491,114 @@ func TestRF3RecoverySettlesAnAbandonedOvertakenRequest(t *testing.T) {
 			t.Logf("settled in %v (bound %v), committed=%t", settled, bound, committed != 0)
 		})
 	}
+}
+
+// TestRF3OvertakenWaveWhoseKeysMovedAborts: the ownership step that
+// overtakes a write's first wave on a group also moves the wave's keys out
+// of the group's owned range, the way a split's cutover hands them to its
+// child. The retry's re-fenced wave cannot apply there and never did: the
+// request reaches the aborted terminal, the client sees a retryable
+// serialization failure, the rows keep their old values and the request is
+// closed.
+func TestRF3OvertakenWaveWhoseKeysMovedAborts(t *testing.T) {
+	for _, shape := range []struct {
+		name      string
+		groups    []int
+		overtaken func(coordinator, group int, operation distributedtxn.ReplicatedOperation) bool
+	}{
+		{name: "single-group-begin", groups: []int{0},
+			overtaken: func(_, group int, operation distributedtxn.ReplicatedOperation) bool {
+				return group == 0 && slices.Contains(overtakenBegin, operation)
+			}},
+		{name: "two-group-participant-prepare", groups: []int{0, 1},
+			overtaken: func(coordinator, group int, operation distributedtxn.ReplicatedOperation) bool {
+				return operation == distributedtxn.ReplicatedStagePrepareTarget && group != coordinator
+			}},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			fixture := newOvertakenWaveRF3(t, ctx)
+			rows := make(map[int]string, len(shape.groups))
+			query := make([]gateway.Query, 0, len(shape.groups))
+			for _, group := range shape.groups {
+				rows[group] = fmt.Sprintf("moved-%d", group)
+				query = append(query, overtakenWaveUpdate(group, rows[group], "a"))
+			}
+			fixture.seed(t, ctx, rows)
+
+			through := fixture.newGateway(t)
+			coordinator := -1
+			stepped := make(chan int, 1)
+			var once sync.Once
+			through.client.mu.Lock()
+			through.client.beforeTransaction = func(group int, operation distributedtxn.ReplicatedOperation) {
+				if slices.Contains(overtakenBegin, operation) && coordinator < 0 {
+					coordinator = group
+				}
+				if !shape.overtaken(coordinator, group, operation) {
+					return
+				}
+				once.Do(func() {
+					fixture.step(t, ctx, group, fixture.emptyOwnedRange(t, ctx, group))
+					stepped <- group
+				})
+			}
+			through.client.mu.Unlock()
+			key := fixture.freshKey(t, ctx)
+			_, err := through.sql.Execute(fixture.callerContext(t, ctx, key), key, fixture.tenant, query)
+			select {
+			case moved := <-stepped:
+				stepped <- moved
+			default:
+				t.Fatalf("no first wave was overtaken; the write returned %v", err)
+			}
+			if err == nil {
+				t.Fatal("a wave sent under replaced fences applied")
+			}
+			through.client.mu.Lock()
+			through.client.beforeTransaction = nil
+			through.client.mu.Unlock()
+			fixture.publish(t, through)
+			_, err = through.sql.Execute(fixture.callerContext(t, ctx, key), key, fixture.tenant, query)
+			if !errors.Is(err, gateway.ErrDurableSQLAborted) {
+				t.Fatalf("retry after the keys moved = %v, want the request aborted", err)
+			}
+			if fixture.requestOpen(t, ctx, key) {
+				t.Fatal("the aborted request is still open")
+			}
+			moved := <-stepped
+			for _, group := range shape.groups {
+				if group == moved {
+					continue
+				}
+				if value, err := fixture.pointValue(t, ctx, group, rows[group]); err != nil || strings.Contains(value, `"v":"a"`) {
+					t.Fatalf("row %s after the abort = %s, %v", rows[group], value, err)
+				}
+			}
+		})
+	}
+}
+
+// emptyOwnedRange returns a one-point range at the start of group's owned
+// range: an ownership step to it moves every row the tests write out of the
+// group.
+func (fixture *overtakenWaveRF3) emptyOwnedRange(t testing.TB, ctx context.Context, group int) *distribution.KeyRange {
+	t.Helper()
+	cluster := fixture.cluster
+	key := cluster.groups[group].key
+	leader := waitRF3Leader(t, ctx, cluster.owners[:], nil, key)
+	observed, err := cluster.owners[leader].ObserveReplica(ctx, key, uint64(leader+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	owned := observed.State.Binding.OwnedRange
+	end := owned.Start
+	for index := len(end) - 1; index >= 0; index-- {
+		end[index]++
+		if end[index] != 0 {
+			break
+		}
+	}
+	return &distribution.KeyRange{Start: owned.Start, End: distribution.KeyspaceEnd{Point: end}}
 }

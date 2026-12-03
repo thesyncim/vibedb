@@ -127,10 +127,16 @@ Work executes in **waves** (≤256 steps/wave) fenced by:
   of the staged wave under fences that cover the sealed ones
   (`durableRequestWaveCompletionMatches`). A coordinator checks its own
   target's entry in the manifest against the begin's envelope; an entry whose ownership and
-  routing generations the envelope covers is the same target. A prepare
-  vote of `ResultWrongShard` (the group no longer owns a key) takes the
-  abort branch like a rejected vote
-  (`TestDurableRequestPrepareWrongShardAbortsTheRequest`). The fault-free
+  routing generations the envelope covers is the same target. When the
+  step also moved the wave's keys out of the group (a split's cutover hands
+  them to the child while the retained group keeps the shard), the
+  re-fenced first wave is admitted and applies as a `ResultWrongShard`
+  vote: the group keeps only the vote witness. Admission used to refuse it
+  before Raft as an admission bound, which left the wave with no answer
+  (`TestTransactionWrongShardFirstWaveIsAdmittedAsAVote`). The vote takes
+  the abort branch like a rejected vote
+  (`TestDurableRequestPrepareWrongShardAbortsTheRequest`), and the client
+  sees `40001` (`TestRF3OvertakenWaveWhoseKeysMovedAborts`). The fault-free
   write is unchanged in proposals and round trips. The end-to-end tests are
   `TestRF3OvertakenFirstWaveCompletesOnRetry`,
   `TestRF3AppliedWaveWithLostReplyIsAnsweredAfterOwnershipStep`,
