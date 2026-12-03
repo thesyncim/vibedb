@@ -504,14 +504,17 @@ func TestGatewayReplicaMoveObserverAdvancesAppliedLearnerToSnapshotBeforeBootstr
 		t.Fatalf("pre-bootstrap learner reconcile=%+v err=%v", action, err)
 	}
 
+	// The test target never answers, so after the snapshot step it serves no
+	// certificate of the base: the step runs but is not acknowledged without
+	// the base it created.
 	second, err := rebalance.ExecuteReplicatedMoveStep(
 		t.Context(), plan.OperationID(), nil, journal, observer, executor,
 	)
-	if err != nil || second.Kind != rebalance.ActionCreateSnapshotBase ||
+	if !errors.Is(err, rebalance.ErrReplicaMoveTargetUnobserved) || second.Kind != rebalance.ActionCreateSnapshotBase ||
 		len(executor.actions) != 2 || executor.actions[1] != rebalance.ActionCreateSnapshotBase ||
 		rebalance.ActionKind(journal.record.Cursor[0]) != rebalance.ActionCreateSnapshotBase ||
-		journal.record.Cursor[3] != 3 {
-		t.Fatalf("snapshot action=%+v actions=%v record=%+v err=%v", second, executor.actions, journal.record, err)
+		journal.record.Cursor[3] != 2 || len(journal.record.MoveBase) != 0 {
+		t.Fatalf("snapshot action=%+v actions=%v cursor=%v err=%v", second, executor.actions, journal.record.Cursor, err)
 	}
 }
 

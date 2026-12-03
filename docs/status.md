@@ -157,6 +157,11 @@ See [durability](durability.md) for per-platform sync barriers.
   lapses. Execution-pin records themselves are
   never collected: a ledger-home group that retains 1,048,576 of them refuses
   every further pin Acquire.
+  A replica move whose target checkpoints away the base it just installed
+  before the controller observes it again stays at its snapshot step: each
+  pass fails with `ErrReplicaMoveBaseReplaced` while the target serves no
+  certificate of its installed base, and its scale operation stays `moving`
+  ([topology changes](design/topology-changes.md)).
   A split's seal and a replica move's ownership step wait on barrier
   `source_transactions_active` while the group holds an open transaction and
   demand a recovery pass; a stuck request or an interactive transaction on
