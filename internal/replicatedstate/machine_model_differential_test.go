@@ -244,6 +244,10 @@ type machineModelExpect struct {
 	// ledgerCreate says the command is a request-ledger Create, whose
 	// completion is recomputed against the cut the lookup reads.
 	ledgerCreate bool
+	// reclaimable says the command's execution session may already be
+	// reclaimed (it lapsed or was taken over) when the completion is read;
+	// its lookup is then refused as retry-retired.
+	reclaimable bool
 }
 
 type machineModelTxnState uint8
@@ -1067,7 +1071,7 @@ func (d *machineModelDriver) generatePin() {
 			PrepareTerminalDigest:    executionpin.Digest(sha256.Sum256([]byte(fmt.Sprintf("terminal-%x", pin.id)))),
 			AcquireCertificateDigest: pin.certificate,
 		})
-		d.append(command, machineModelExpect{command: command, codes: refused,
+		d.append(command, machineModelExpect{command: command, codes: refused, reclaimable: true,
 			label: fmt.Sprintf("pin %x release through its holder", pin.id[:4])})
 		d.counters["pin-release-refused"]++
 	case roll == 2 && len(d.refusedPins) < machineModelMaxPins:
@@ -1077,7 +1081,7 @@ func (d *machineModelDriver) generatePin() {
 		}
 		id, command := d.pinAcquire(session, d.pinBinding(machineModelRefusedPinBase+len(d.refusedPins)))
 		d.refusedPins = append(d.refusedPins, id)
-		d.append(command, machineModelExpect{command: command, codes: refused,
+		d.append(command, machineModelExpect{command: command, codes: refused, reclaimable: true,
 			label: fmt.Sprintf("pin %x acquire without a request", id[:4])})
 		d.counters["pin-acquire-refused"]++
 	case len(d.pins) < machineModelMaxPins:
@@ -1093,7 +1097,7 @@ func (d *machineModelDriver) generatePin() {
 			// A session that holds a pin commands only that pin.
 			other := active[d.random.Intn(len(active))]
 			id, second := d.pinAcquire(other.holder, binding)
-			d.append(second, machineModelExpect{command: second, codes: refused,
+			d.append(second, machineModelExpect{command: second, codes: refused, reclaimable: true,
 				label: fmt.Sprintf("pin %x acquire through pin %x's holder", id[:4], other.id[:4])})
 			d.counters["pin-second-acquire-refused"]++
 		}
@@ -1430,6 +1434,9 @@ func (d *machineModelDriver) checkCompletions(machine *Machine, from, to uint64)
 			continue
 		}
 		lookup, err := machine.LookupCompletion(expect.command)
+		if expect.reclaimable && errors.Is(err, ErrRetryRetired) {
+			continue
+		}
 		if err != nil {
 			d.fatalf("index %d %s: completion lookup: %v", index, expect.label, err)
 		}
