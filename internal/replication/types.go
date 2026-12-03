@@ -169,9 +169,7 @@ const (
 	// authority for durable request lifecycle commands. It grants neither data
 	// writes nor topology mutation.
 	CommandAuthorityRequestLedger
-	// commandAuthorityRetired3 is a retired class code. It once carried
-	// execution-pin commands, which now travel only in
-	// CommandAuthorityExecutionSession sessions. A retired code stays
+	// commandAuthorityRetired3 is a retired class code. It stays
 	// unassigned: a command naming it is refused at decode, and it is never
 	// given to a new class, so no later meaning can alias an old command.
 	commandAuthorityRetired3

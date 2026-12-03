@@ -20,5 +20,5 @@ wire raft=ordinary+snapshot;identity=mtls;frames=3;ordinary=current-member-or-ex
 wire replica-action=request=320+locators;identity-only;runtime-fence=bound-by-executing-node;retirement=one-round-trip
 wire request-ledger=$REQUEST_LEDGER_SEMANTICS
 wire shard-control=identity=mtls;frames=current
-wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16;transaction-recovery-summary=146+prepare-ts-122+commit-ts-134;frame-budget-refusal=refusal-20+state-free+body-discarded;execution-pin-authority=execution-session-only;authority-class-3=retired-refused-at-decode;execution-pin-refusal=refusal-21+outcome-14+pre-admission+state-bound
+wire shard-native=identity=mtls;frames=current;read-barrier=op-14+result-16+commit-bounded-floor;stale-read-demand=op-15+result-16;transaction-recovery-summary=146+prepare-ts-122+commit-ts-134;frame-budget-refusal=refusal-20+state-free+body-discarded;execution-pin-authority=execution-session-only;authority-class-3=retired-refused-at-decode;execution-pin-refusal=refusal-21+pre-admission+state-bound
 wire shard-sql=identity=mtls;frames=current;mutation-images=marker-e4;read-follower=policy-3+marker-ea+u64-floor;sql-param-types=marker-e3+u32-count+u8-vector
